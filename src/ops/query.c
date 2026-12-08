@@ -8400,6 +8400,18 @@ static __attribute__((noinline, cold)) bool agg_head_reads_group_args(ray_t** el
 static bool query_expr_same(ray_t* a, ray_t* b, int depth);
 /* The first hidden slot of the output agg_arith_decompose rewrites. */
 static _Thread_local int g_agg_share_base;
+
+/* Is `fn` reverse, asc or desc, by the builtin object? */
+static inline bool fn_reorders_rows(const ray_t* fn) {
+    if (!fn || fn->type != RAY_UNARY) return false;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    return f == (const void*)ray_reverse_fn || f == (const void*)ray_asc_fn || f == (const void*)ray_desc_fn;
+}
+
+/* Set by agg_arith_rewrite when the wrapper it writes calls one of them or
+ * a helper: the post pass then looks at what it reads (compound_by_group) */
+static _Thread_local bool g_arith_verb;
+
 static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
                                 ray_t** hexprs, int64_t* hnames,
                                 int* n_hidden, int cap, int* ok, bool any_agg) {
@@ -8477,16 +8489,19 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
      * (til (count v)) is each group's til (#1429), not til of the column
      * of counts. */
     if (n > 0 && el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) &&
-        !query_head_col_hides(tbl, el[0]->i64) && !ray_query_rowwise_builtin(el[0]->i64)) {
+        !query_head_col_hides(tbl, el[0]->i64)) {
         ray_t* hf = ray_env_get_head(el[0]->i64);
-        if (hf && hf->type >= RAY_UNARY && hf->type <= RAY_VARY && !(hf->attrs & RAY_FN_ATOMIC))
+        /* ray_query_rowwise_builtin on the function already looked up */
+        bool rowwise = hf ? ray_fn_query_rowwise(hf) : ray_env_query_only_rowwise(el[0]->i64);
+        if (hf && (hf->type == RAY_LAMBDA || fn_reorders_rows(hf))) g_arith_verb = true;
+        if (!rowwise && hf && hf->type >= RAY_UNARY && hf->type <= RAY_VARY && !(hf->attrs & RAY_FN_ATOMIC))
             { *ok = 0; return NULL; }
         /* a helper whose body is a concat with a symbol operand answers as
          * that concat written in its place (#2051): not over the groups'
          * result.  A lambda written in place never gets here: its (fn ..)
          * head is refused above when the walk enters it, as a keyless
          * split (any_agg) refuses a helper. */
-        if (hf && hf->type == RAY_LAMBDA && helper_call_is_sym_concat_pair(NULL, el, n, tbl))
+        if (!rowwise && hf && hf->type == RAY_LAMBDA && helper_call_is_sym_concat_pair(NULL, el, n, tbl))
             { *ok = 0; return NULL; }
     }
     ray_t* out = ray_list_new(0);
@@ -37665,6 +37680,717 @@ static bool select_sorts_by_unread_col(ray_t* dict, ray_t* tbl) {
     return true;
 }
 
+/* compound_pos[ci]: the output's index in the select's dict, with this bit
+ * set when its wrapper calls reverse, asc, desc or a helper (#2150). */
+#define COMPOUND_VERB ((int64_t)1 << 62)
+
+/* ---- reverse, asc and desc of the groups' values (#2150) ----
+ * An arith-of-aggs output is its wrapper read once over the column of the
+ * groups' values.  reverse, asc and desc there would reorder the groups'
+ * values, in the wrapper or in a helper it calls.  verb_walk reads both
+ * and says what such verbs are applied to:
+ *
+ *  - VALUE, one atom of each group: the parameter handed one, a let of it
+ *    or elementwise builtins (RAY_FN_ATOMIC) of it;
+ *  - MADE, anything else that names a group's value: a collection, what a
+ *    condition picked, what another helper picked;
+ *  - OWN, nothing of the groups.
+ *
+ * A call with neither VALUE nor MADE is read as before.  A verb written in
+ * the output, of a group's value, is applied to each group's
+ * (verb_of_cells).  Any other call runs per group, which is the direct
+ * call, with the builtins as they are everywhere. */
+enum { VW_VALUE = 1, VW_MADE = 2, VW_VECTOR = 4 };   /* VECTOR: a collection of its own may be there (verb_mixes) */
+enum { VK_OWN, VK_VALUE, VK_VERB, VK_MADE };   /* what an expression is, in the same words; VERB, a VALUE out of a verb */
+typedef struct {
+    ray_t* names;   /* I64 pairs: a name of the body being read, its kind; the innermost last */
+    ray_t* seen;    /* I64 fours: a helper, the kinds of its arguments, its answer's kind, 0 */
+    int flags;
+    bool oom;       /* a push failed: what the walk says is not used */
+} verb_walk_t;
+
+/* False when out of memory, and from then on (*oom): a vector that lost
+ * pairs is not read. */
+static bool verb_push(ray_t** v, bool* oom, int64_t a, int64_t b) {
+    if (*oom) return false;
+    int64_t w[2] = { a, b };
+    ray_t* n = *v ? *v : ray_vec_new(RAY_I64, 16);
+    if (n && !RAY_IS_ERR(n)) n = ray_vec_append_raw_take(n, w, 2);
+    if (n && RAY_IS_ERR(n)) { ray_error_free(n); n = NULL; }
+    *v = n;
+    *oom = !n;
+    return n != NULL;
+}
+
+/* The kind of the body's own name `id`, or -1 */
+static int verb_name(const verb_walk_t* x, int64_t from, int64_t id) {
+    const int64_t* d = x->names ? (const int64_t*)ray_data(x->names) : NULL;
+    for (int64_t i = x->names ? x->names->len - 2 : -1; i >= from; i -= 2) if (d[i] == id) return (int)d[i + 1];
+    return -1;
+}
+
+static bool plain_builtin(const ray_t* f, int64_t argc);
+/* A builtin that gives a value for a value, and a vector only for one */
+static bool verb_each(const ray_t* f) {
+    return (f->attrs & RAY_FN_ATOMIC) || (f->type == RAY_UNARY && plain_builtin(f, 1)) ||
+           (f->type == RAY_BINARY && (ray_binary_fn)(uintptr_t)f->i64 == ray_cast_fn);
+}
+
+/* Reads `e`, whose names are those from `from`; its kind.  Out of memory,
+ * or with the C stack short, it says MADE, which runs per group. */
+static int verb_walk(ray_t* e, verb_walk_t* x, int64_t from) {
+    if (!e || (e->attrs & ATTR_QUOTED)) return VK_OWN;
+    if (e->type == -RAY_SYM) {
+        int k = verb_name(x, from, e->i64);
+        ray_t* v = k < 0 ? ray_env_get(e->i64) : NULL;
+        if (v && (ray_is_vec(v) || v->type == RAY_LIST)) x->flags |= VW_VECTOR;
+        return k > 0 ? k : VK_OWN;
+    }
+    if (ray_is_vec(e) && e->type != RAY_LIST) x->flags |= VW_VECTOR;
+    if (e->type == RAY_DICT) return VK_MADE;   /* a nested query */
+    if (e->type != RAY_LIST || !e->len) return VK_OWN;
+    if (ray_stack_short()) { x->flags |= VW_MADE; return VK_MADE; }
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    bool sym = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED);
+    ray_t* f = sym ? verb_name(x, from, h->i64) < 0 ? ray_env_get_head(h->i64) : NULL
+             : h && h->type >= RAY_LAMBDA && h->type <= RAY_VARY ? h : NULL;   /* verb_later_fn's */
+    bool builtin = f && f->type >= RAY_UNARY && f->type <= RAY_VARY;
+    const void* p = builtin ? (const void*)(uintptr_t)f->i64 : NULL;
+    if (p == (const void*)ray_quote_fn) return VK_OWN;
+    if (p == (const void*)ray_fn) return VK_MADE;   /* a lambda as a value */
+    bool lets = p == (const void*)ray_let_fn && e->len == 3 && es[1] && es[1]->type == -RAY_SYM;
+    ray_t* ps = f && f->type == RAY_LAMBDA ? LAMBDA_PARAMS(f) : NULL;
+    ray_t* body = ps ? LAMBDA_BODY(f) : NULL;
+    int64_t at = 0, inner = x->names ? x->names->len : 0;
+    if (h && h->type == RAY_LIST && h->len >= 3) {   /* a lambda called in place */
+        ray_t** hs = (ray_t**)ray_data(h);
+        ray_t* hf = hs[0] && hs[0]->type == -RAY_SYM ? ray_env_get_head(hs[0]->i64) : NULL;
+        if (hf && hf->type == RAY_VARY && query_lead_fn_is(hf, (const void*)ray_fn)) { ps = hs[1]; body = h; at = 2; }   /* not-a-table */
+    }
+    bool callee = ps && ps->type == RAY_SYM && body && body->type == RAY_LIST;
+    int any = VK_OWN, last = VK_OWN;
+    uint64_t kinds = 0;
+    int64_t args[32];
+    for (int64_t i = lets ? 2 : 1; i < e->len; i++) {
+        int k = last = verb_walk(es[i], x, from);
+        if (k > any) any = k;
+        if (i <= 32) { args[i - 1] = k; kinds |= (uint64_t)k << (2 * (i - 1)); }
+        else if (k) callee = false;
+    }
+    if (lets) {
+        /* one already there may keep its value, under a condition */
+        int was = verb_name(x, from, es[1]->i64);
+        if (!verb_push(&x->names, &x->oom, es[1]->i64, was > 0 && was != any ? VK_MADE : any)) x->flags |= VW_MADE;
+        return any;
+    }
+    if (fn_reorders_rows(f)) { x->flags |= any == VK_OWN ? 0 : any == VK_MADE ? VW_MADE : VW_VALUE; return any == VK_VALUE ? VK_VERB : any; }
+    if (callee) {
+        int64_t me = x->seen ? x->seen->len : 0;
+        const int64_t* d = !at && x->seen ? (const int64_t*)ray_data(x->seen) : NULL;
+        for (int64_t i = 0; d && i < me; i += 4)
+            if (d[i] == (int64_t)(uintptr_t)f && (uint64_t)d[i + 1] == kinds) return (int)d[i + 2];
+        /* one that calls itself: its answer is not known while it is read */
+        if (!at && (!verb_push(&x->seen, &x->oom, (int64_t)(uintptr_t)f, (int64_t)kinds) || !verb_push(&x->seen, &x->oom, any ? VK_MADE : VK_OWN, 0)))
+            x->flags |= VW_MADE;
+        for (int64_t i = 0; i < ps->len; i++)
+            if (!verb_push(&x->names, &x->oom, sym_cell_runtime_id(ps, i), i < e->len - 1 && i < 32 ? args[i] : VK_OWN)) x->flags |= VW_MADE;
+        int k = VK_OWN;
+        for (int64_t i = at; i < body->len; i++) k = verb_walk(((ray_t**)ray_data(body))[i], x, at ? from : inner);
+        if (x->names && x->names->len > inner) x->names->len = inner;
+        if (!at && x->seen && x->seen->len > me + 2) ((int64_t*)ray_data(x->seen))[me + 2] = k;
+        return k;
+    }
+    if (!builtin) { x->flags |= VW_VECTOR; return any ? VK_MADE : VK_OWN; }   /* a head of its own, or computed */
+    if (p == (const void*)ray_do_fn) return last;
+    bool form = ray_is_cond_fn(p) || p == (const void*)ray_try_fn || p == (const void*)ray_and_vary_fn || p == (const void*)ray_or_vary_fn;
+    if (!form && !(f->attrs & RAY_FN_AGGR) && !verb_each(f)) x->flags |= VW_VECTOR;   /* as (til 3) */
+    if (f->attrs & RAY_FN_ATOMIC) return any;
+    if (!form && (any == VK_VERB || (any == VK_MADE && (x->flags & VW_VALUE)))) x->flags |= VW_MADE;   /* (last (asc x)) reads the order */
+    return any ? VK_MADE : VK_OWN;
+}
+
+/* The verb `fn` of a column `x` of the groups' values, each group's own: an
+ * atom and a typed column of atoms as they are, as the verb of an atom is;
+ * a list cell by cell. */
+static ray_t* verb_of_cells(ray_t* fn, ray_t* x) {
+    ray_retain(x);
+    if (x->type != RAY_LIST) return x;
+    ray_t* out = ray_list_new(x->len);
+    for (int64_t i = 0; i < x->len && out && !RAY_IS_ERR(out); i++) {
+        ray_t* r = call_fn1(fn, ((ray_t**)ray_data(x))[i]);
+        if (r && !RAY_IS_ERR(r) && ray_is_lazy(r)) r = ray_lazy_materialize(r);
+        if (!r || RAY_IS_ERR(r)) { ray_release(out); out = r; break; }
+        out = ray_list_append_take(out, r);
+        ray_release(r);
+    }
+    ray_release(x);
+    return out ? out : ray_error("oom", NULL);
+}
+
+static ray_t* verb_once(ray_t* e) {
+    ray_t* v = ray_eval(e);
+    if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+    return v ? v : ray_error("oom", NULL);
+}
+
+/* A value or an error, let go */
+static void verb_drop(ray_t* v) {
+    if (v && RAY_IS_ERR(v)) ray_error_free(v);
+    else if (v) ray_release(v);
+}
+
+static bool verb_is_column(const ray_t* v, int64_t n_groups) {
+    return ray_is_vec(v) && v->type != RAY_LIST && v->len == n_groups;
+}
+
+/* The output being read: the names of its wrapper that hold a value, the
+ * hidden aggregates and the calls read before (verb_bind), with their kinds
+ * and values. */
+typedef struct {
+    ray_t* names;   /* as verb_walk_t's */
+    ray_t* vals;    /* a list, one for each name */
+    ray_t* rw; ray_t* result;
+    int64_t n_groups;
+    int k;
+    bool oom;
+    ray_t* err;
+    ray_t* later;      /* the verb_later_t blocks */
+    ray_t* later_fn;   /* verb_later_fn as a builtin */
+    int flags;         /* what verb_walk said of its calls */
+} verb_out_t;
+
+/* `e` evaluated once per group, as the direct call: each name of a group's
+ * value bound to the group's, an atom for all the groups as it is.  A
+ * vector when every group gives one value, else a list of the groups'
+ * values.  The names are bound back after. */
+static __attribute__((noinline, cold)) ray_t* verb_per_group(ray_t* e, verb_out_t* x) {
+    const int64_t* nm = (const int64_t*)ray_data(x->names);
+    ray_t** vals = (ray_t**)ray_data(x->vals);
+    ray_t* cells = ray_list_new(x->n_groups);
+    ray_t* err = NULL;
+    bool atoms = true;
+    for (int64_t g = 0; g < x->n_groups && !err; g++) {
+        if (!cells || RAY_IS_ERR(cells)) { err = cells ? cells : ray_error("oom", NULL); cells = NULL; break; }
+        for (int64_t i = 0; i < x->vals->len && !err; i++) {
+            if (nm[2 * i + 1] == VK_OWN || ray_is_atom(vals[i]) || vals[i]->len != x->n_groups) continue;
+            int alloc = 0;
+            ray_t* c = collection_elem(vals[i], g, &alloc);
+            if (!c || RAY_IS_ERR(c)) { err = c ? c : ray_error("oom", NULL); break; }
+            /* no row of the query's, as the direct call's argument is none */
+            if (ray_env_set_local_rows(nm[2 * i], c, 0) != RAY_OK) err = ray_error("oom", NULL);
+            if (alloc) ray_release(c);
+        }
+        if (err) break;
+        /* nor has the direct call the query's table, whose rows (count 5) would count */
+        ray_t* aqt = g_active_query_table;
+        g_active_query_table = NULL;
+        ray_t* v = ray_eval(e);
+        if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+        g_active_query_table = aqt;
+        if (!v || RAY_IS_ERR(v)) { err = v ? v : ray_error("oom", NULL); break; }
+        atoms &= ray_is_atom(v);
+        cells = ray_list_append_take(cells, v);
+        ray_release(v);
+    }
+    for (int64_t i = 0; i < x->vals->len; i++) (void)ray_env_set_local_rows(nm[2 * i], vals[i], 1);
+    if (!err && (!cells || RAY_IS_ERR(cells))) { err = cells ? cells : ray_error("oom", NULL); cells = NULL; }
+    if (err) { if (cells) ray_release(cells); return err; }
+    if (!atoms) return cells;
+    ray_t* v = ray_enlist_fn((ray_t**)ray_data(cells), ray_len(cells));
+    ray_release(cells);
+    return v ? v : ray_error("oom", NULL);
+}
+
+/* A new name, "__hr <j>", that no column of the result and no name of the
+ * wrapper holds, for `v` (consumed) of kind `kind`; NULL with x->err set. */
+static ray_t* verb_bind(verb_out_t* x, ray_t* v, int kind) {
+    if (!v || RAY_IS_ERR(v)) { x->err = v ? v : ray_error("oom", NULL); return NULL; }
+    int64_t id;
+    do {
+        char buf[32];
+        int n = snprintf(buf, sizeof buf, "__hr %d", x->k++);
+        id = ray_sym_intern(buf, (size_t)n);
+    } while (tbl_has_col(x->result, id) || expr_holds_sym(x->rw, id, 0));
+    x->vals = ray_list_append_take(x->vals, v);
+    x->oom |= !x->vals || RAY_IS_ERR(x->vals);   /* not read again: every later call is oom */
+    bool ok = verb_push(&x->names, &x->oom, id, kind) && ray_env_set_local_rows(id, v, 1) == RAY_OK;
+    ray_release(v);
+    ray_t* s = ok ? ray_sym(id) : NULL;
+    if (s && !RAY_IS_ERR(s)) return s;
+    x->err = s ? s : ray_error("oom", NULL);
+    return NULL;
+}
+
+/* What verb_walk says of `e`: its flags, and its kind in *kind */
+static int verb_flags(ray_t* e, verb_out_t* x, int* kind) {
+    verb_walk_t w = { x->names, NULL, 0, x->oom };
+    *kind = verb_walk(e, &w, 0);
+    x->names = w.names;
+    x->oom = w.oom;
+    if (x->oom && !x->err) x->err = ray_error("oom", NULL);
+    if (w.seen) ray_release(w.seen);
+    x->flags |= w.flags;
+    return w.flags;
+}
+
+/* A form that is handed its operands unevaluated, and may skip one: and,
+ * or, do, if, try and the rest the evaluator registers so.  One that holds
+ * such a call runs per group whole, as a guard is each group's own. */
+static bool verb_form(const ray_t* f) {
+    return f->type >= RAY_UNARY && f->type <= RAY_VARY && (f->attrs & RAY_FN_SPECIAL_FORM);
+}
+
+/* ---- a plain helper, written in ----
+ * A helper made of its parameters, lets that each bind a new name to such
+ * a value, hiding no parameter and no function it calls, I64, F64, BOOL
+ * literals, the verbs, the builtins of plain_builtin, (as 'I64 x) and
+ * (as 'F64 x), and calls of such helpers, handed one I64, F64 or BOOL value
+ * of each group: its body is evaluated here over the column.  Each group's
+ * value is an atom throughout, so a verb gives it back, and each builtin,
+ * the function object the body names, computes a cell from the group's
+ * cells alone, by the kernel whose cells are the atoms' answers.  Nothing
+ * is looked up by a name of the query's, and nothing is kept.
+ *
+ * Anything else, a vector of the helper's own or a captured name too, is
+ * NULL, and runs per group. */
+enum { PLAIN_NAMES = 12 };
+typedef struct { int left; ray_t* oom; } plain_run_t;   /* calls left; out of memory or cancelled, which is the query's */
+typedef struct { int64_t ids[PLAIN_NAMES]; ray_t* vals[PLAIN_NAMES]; int n; int64_t n_groups; plain_run_t* run; } plain_fn_t;
+
+/* The error `v` (consumed): the groups' calls raise it, or answer, but for
+ * one that is the query's */
+static void plain_error(ray_t* v, plain_run_t* run) {
+    if (!run->oom && (!v || strcmp(ray_err_code(v), "oom") == 0 || strcmp(ray_err_code(v), "cancel") == 0)) run->oom = v ? v : ray_error("oom", NULL);
+    else if (v) ray_error_free(v);
+}
+
+static bool plain_type(int8_t t) { return t == RAY_I64 || t == RAY_F64 || t == RAY_BOOL; }
+static bool plain_value(const ray_t* v, int64_t n_groups) {
+    return v->type < 0 ? plain_type((int8_t)-v->type) : plain_type(v->type) && v->len == n_groups;
+}
+
+/* The elementwise builtins whose column is their atoms' answers, each value
+ * and type, for those types (by_reverse_agg_2150.rfl) */
+static bool plain_builtin(const ray_t* f, int64_t argc) {
+    static const ray_binary_fn two[] = { ray_add_fn, ray_sub_fn, ray_mul_fn, ray_div_fn, ray_mod_fn, ray_idiv_fn, ray_pow_fn,
+                                         ray_eq_fn, ray_neq_fn, ray_lt_fn, ray_lte_fn, ray_gt_fn, ray_gte_fn };
+    static const ray_unary_fn one[] = { ray_neg_fn, ray_abs_fn, ray_not_fn, ray_sqrt_fn, ray_floor_fn, ray_ceil_fn, ray_round_fn,
+                                        ray_signum_fn, ray_exp_fn, ray_log_fn, ray_sin_fn, ray_cos_fn, ray_tan_fn, ray_reciprocal_fn };
+    if (f->type == RAY_BINARY && argc == 2)
+        for (size_t i = 0; i < sizeof two / sizeof *two; i++) if ((ray_binary_fn)(uintptr_t)f->i64 == two[i]) return true;
+    if (f->type == RAY_UNARY && argc == 1)
+        for (size_t i = 0; i < sizeof one / sizeof *one; i++) if ((ray_unary_fn)(uintptr_t)f->i64 == one[i]) return true;
+    return f->type == RAY_UNARY && argc == 2 &&   /* the larger or the smaller of two */
+           ((ray_unary_fn)(uintptr_t)f->i64 == ray_max_fn || (ray_unary_fn)(uintptr_t)f->i64 == ray_min_fn);
+}
+
+static ray_t* plain_eval(ray_t* e, plain_fn_t* x);
+
+/* Is `id` the head of a call in `e`, a body or a part of one? */
+static bool plain_calls(ray_t* e, int64_t id) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len) return false;
+    if (ray_stack_short()) return true;   /* not plain: the calls per group raise limit */
+    ray_t** es = (ray_t**)ray_data(e);
+    if (es[0] && es[0]->type == -RAY_SYM && es[0]->i64 == id) return true;
+    for (int64_t i = 0; i < e->len; i++) if (plain_calls(es[i], id)) return true;
+    return false;
+}
+
+/* The lambda `f` called with `args` (borrowed) */
+static ray_t* plain_call(ray_t* f, ray_t** args, int64_t n, int64_t n_groups, plain_run_t* run) {
+    ray_t* ps = LAMBDA_PARAMS(f);
+    ray_t* body = LAMBDA_BODY(f);
+    if (!ps || ps->type != RAY_SYM || ps->len != n || n > 4 || !body || body->type != RAY_LIST || !body->len || LAMBDA_CLOSURE(f)) return NULL;
+    plain_fn_t in = { .n = 0, .n_groups = n_groups, .run = run };
+    for (int64_t i = 0; i < n; i++) {
+        in.ids[in.n] = sym_cell_runtime_id(ps, i);
+        ray_retain(args[i]);
+        in.vals[in.n++] = args[i];
+    }
+    ray_t* v = NULL;
+    for (int64_t i = 0; i < body->len; i++) {
+        ray_t* e = ((ray_t**)ray_data(body))[i];
+        bool last = i + 1 == body->len;
+        if (!last) {   /* only a let before the last */
+            ray_t** es = e && e->type == RAY_LIST && e->len == 3 && !(e->attrs & ATTR_QUOTED) ? (ray_t**)ray_data(e) : NULL;
+            ray_t* lf = es && es[0] && es[0]->type == -RAY_SYM ? ray_env_get_head(es[0]->i64) : NULL;
+            if (!lf || !query_lead_fn_is(lf, (const void*)ray_let_fn) || !es[1] || es[1]->type != -RAY_SYM || in.n == PLAIN_NAMES) break;
+            /* a name bound once, that hides no parameter, no function the body
+             * calls and no global it has read */
+            bool hides = plain_calls(body, es[1]->i64);
+            for (int64_t k = 0; k <= i; k++) {
+                ray_t* l = ((ray_t**)ray_data(body))[k];
+                hides |= expr_holds_sym(((ray_t**)ray_data(l))[2], es[1]->i64, 0);
+            }
+            for (int k = 0; k < in.n; k++) hides |= in.ids[k] == es[1]->i64;
+            ray_t* b = hides ? NULL : plain_eval(es[2], &in);
+            if (!b) break;
+            in.ids[in.n] = es[1]->i64;
+            in.vals[in.n++] = b;
+        } else v = plain_eval(e, &in);
+    }
+    while (in.n > 0) ray_release(in.vals[--in.n]);
+    return v;
+}
+
+/* (as 'I64 x) or (as 'F64 x): the type, else 0 */
+static int8_t plain_cast(ray_t* f, ray_t* t) {
+    if (f->type != RAY_BINARY || (ray_binary_fn)(uintptr_t)f->i64 != ray_cast_fn || !t || t->type != -RAY_SYM || !(t->attrs & ATTR_QUOTED)) return 0;
+    return t->i64 == ray_sym_intern("I64", 3) ? RAY_I64 : t->i64 == ray_sym_intern("F64", 3) ? RAY_F64 : 0;
+}
+
+static ray_t* plain_eval(ray_t* e, plain_fn_t* x) {
+    if (!e || (e->attrs & ATTR_QUOTED) || x->run->oom || --x->run->left < 0 || ray_stack_short()) return NULL;
+    if (e->type != RAY_LIST && e->type != -RAY_SYM) {   /* a literal */
+        if (e->type >= 0 || !plain_value(e, x->n_groups)) return NULL;
+        ray_retain(e);
+        return e;
+    }
+    if (e->type == -RAY_SYM) {
+        for (int i = x->n; i-- > 0; ) if (x->ids[i] == e->i64) { ray_retain(x->vals[i]); return x->vals[i]; }
+        ray_t* g = ray_env_get_global(e->i64);
+        if (!g || RAY_IS_ERR(g) || ray_is_lazy(g) || g->type >= 0 || !plain_value(g, x->n_groups)) return NULL;
+        ray_retain(g);
+        return g;
+    }
+    if (e->type != RAY_LIST || e->len < 2 || e->len > 5) return NULL;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (!es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED)) return NULL;
+    for (int i = 0; i < x->n; i++) if (x->ids[i] == es[0]->i64) return NULL;
+    ray_t* f = ray_env_get_head(es[0]->i64);
+    int64_t n = e->len - 1;
+    bool verb = f && n == 1 && fn_reorders_rows(f), cast = f && n == 2 && plain_cast(f, es[1]);
+    if (!f || !(verb || cast || f->type == RAY_LAMBDA || plain_builtin(f, n))) return NULL;
+    ray_t* a[4];
+    int64_t k = 0;
+    if (cast) { a[k++] = es[1]; ray_retain(es[1]); }
+    while (k < n && (a[k] = plain_eval(es[k + 1], x))) k++;
+    ray_t* v = NULL;
+    if (k == n) {
+        /* a group's value is one value to the verb */
+        if (verb) { v = a[0]; ray_retain(v); }
+        else if (f->type == RAY_LAMBDA) v = plain_call(f, a, n, x->n_groups, x->run);
+        else if (n == 1) v = call_fn1(f, a[0]);
+        else if (!cast && f->type == RAY_BINARY && (is_collection(a[0]) || is_collection(a[1])))
+            v = atomic_map_binary_op((ray_binary_fn)(uintptr_t)f->i64, RAY_FN_OPCODE(f), a[0], a[1]);
+        else v = call_fn2(f, a[0], a[1]);
+    }
+    while (k > 0) ray_release(a[--k]);
+    if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+    if (v && RAY_IS_ERR(v)) { plain_error(v, x->run); v = NULL; }
+    if (v && !plain_value(v, x->n_groups)) { ray_release(v); v = NULL; }
+    return v;
+}
+
+/* ---- a helper that mixes a collection of its own with the groups' values ----
+ * The shape that keeps dev's answer (#2150): an elementwise builtin, an if or
+ * a try in the helper, or in one it calls, is handed a vector or a list of the
+ * helper's own, a literal, a global, an argument that is one or what a
+ * builtin makes of such, beside what is read from a group's value.  An
+ * output that calls one is read once over the groups' columns whole, as
+ * before, so no answer is part dev's and part the direct call's.  The text
+ * and the values the names hold are looked at once, before the output runs,
+ * and nothing is run to tell. */
+enum { MIX_GROUP = 1, MIX_OWN = 2 };   /* what an expression may be: a group's, or such a collection */
+typedef struct {
+    ray_t* names;   /* I64 pairs: a name of the body being read, and what it may be; the innermost last */
+    ray_t* seen;    /* I64 pairs: a helper, and what its arguments may be */
+    int body;       /* the bodies the walk is in: 0, the output's own text */
+    bool mixed, oom;
+} mix_walk_t;
+
+static int mix_of(const ray_t* v) { return v && !RAY_IS_ERR(v) && (ray_is_vec(v) || v->type == RAY_LIST) ? MIX_OWN : 0; }
+
+/* What the body's own name `id` may be, or -1 */
+static int mix_name(const mix_walk_t* x, int64_t from, int64_t id) {
+    const int64_t* d = x->names ? (const int64_t*)ray_data(x->names) : NULL;
+    for (int64_t i = x->names ? x->names->len - 2 : -1; i >= from; i -= 2) if (d[i] == id) return (int)d[i + 1];
+    return -1;
+}
+
+static int mix_walk(ray_t* e, mix_walk_t* x, int64_t from) {
+    if (!e || (e->attrs & ATTR_QUOTED) || x->mixed || x->oom) return 0;
+    if (e->type == -RAY_SYM) {
+        int k = mix_name(x, from, e->i64);
+        return k < 0 ? mix_of(x->body ? ray_env_get_global(e->i64) : ray_env_get(e->i64)) : k;
+    }
+    if (e->type != RAY_LIST) return mix_of(e);
+    if (!e->len || ray_stack_short()) return 0;   /* too deep to run either */
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    ray_t* f = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) ? mix_name(x, from, h->i64) < 0 ? ray_env_get_head(h->i64) : NULL
+             : h && h->type >= RAY_LAMBDA && h->type <= RAY_VARY ? h : NULL;
+    if (query_lead_fn_is(f, (const void*)ray_quote_fn)) return e->len == 2 ? mix_of(es[1]) : 0;
+    if (query_lead_fn_is(f, (const void*)ray_fn)) return 0;
+    bool lets = f && e->len == 3 && es[1] && es[1]->type == -RAY_SYM && (query_lead_fn_is(f, (const void*)ray_let_fn) || query_lead_fn_is(f, (const void*)ray_set_fn));
+    ray_t* ps = f && f->type == RAY_LAMBDA ? LAMBDA_PARAMS(f) : NULL;
+    ray_t* body = ps ? LAMBDA_BODY(f) : NULL;
+    int64_t at = 0, inner = x->names ? x->names->len : 0;
+    if (h && h->type == RAY_LIST && h->len >= 3) {   /* a lambda called in place */
+        ray_t** hs = (ray_t**)ray_data(h);
+        if (hs[0] && hs[0]->type == -RAY_SYM && query_lead_fn_is(ray_env_get_head(hs[0]->i64), (const void*)ray_fn)) { ps = hs[1]; body = h; at = 2; }   /* not-a-table */
+    }
+    int any = 0, last = 0, many = 0;
+    uint64_t args = 0;
+    bool built = f && f->type >= RAY_UNARY && f->type <= RAY_VARY, picks = built && (ray_is_cond_fn((const void*)(uintptr_t)f->i64) || query_lead_fn_is(f, (const void*)ray_try_fn));
+    bool each = built && verb_each(f);
+    for (int64_t i = lets ? 2 : 1; i < e->len; i++) {
+        int k = last = mix_walk(es[i], x, from);
+        /* a collection in one operand, a group's value in another */
+        if (x->body && (each || picks) && ((any & MIX_OWN && k & MIX_GROUP) || (any & MIX_GROUP && k & MIX_OWN))) x->mixed = true;
+        any |= k;
+        many++;
+        if (i <= 32) args |= (uint64_t)k << (2 * (i - 1));
+    }
+    if (x->mixed || x->oom) return any;
+    if (lets) {   /* a condition may keep what was there */
+        int was = mix_name(x, from, es[1]->i64);
+        verb_push(&x->names, &x->oom, es[1]->i64, was > 0 ? any | was : any);
+        return any;
+    }
+    if (ps && (ps->type == RAY_SYM || !ps->len) && body && body->type == RAY_LIST && many <= 32) {
+        const int64_t* d = !at && x->seen ? (const int64_t*)ray_data(x->seen) : NULL;
+        for (int64_t i = 0; d && i < x->seen->len; i += 2) if (d[i] == (int64_t)(uintptr_t)f && (uint64_t)d[i + 1] == args) return any;
+        if (!at) verb_push(&x->seen, &x->oom, (int64_t)(uintptr_t)f, (int64_t)args);
+        for (int64_t i = 0; i < ps->len; i++) verb_push(&x->names, &x->oom, sym_cell_runtime_id(ps, i), i < many ? (int64_t)(args >> (2 * i) & 3) : 0);
+        int k = 0;
+        x->body++;
+        for (int64_t i = at; i < body->len; i++) k = mix_walk(((ray_t**)ray_data(body))[i], x, at ? from : inner);
+        x->body--;
+        if (x->names && x->names->len > inner) x->names->len = inner;
+        return k;
+    }
+    if (query_lead_fn_is(f, (const void*)ray_do_fn)) return last;
+    /* written in the output, a vector beside a group's value is matched to the groups */
+    if (each && !x->body && (any & MIX_GROUP)) return MIX_GROUP;
+    if (each || fn_reorders_rows(f) || picks) return any;
+    /* what it makes: the group's, if it reads its value, else its own */
+    return any & MIX_GROUP ? MIX_GROUP : built && !(f->attrs & RAY_FN_AGGR) && (ray_unary_fn)(uintptr_t)f->i64 != ray_raise_fn ? MIX_OWN : 0;
+}
+
+/* Does the output's wrapper `rw` call a helper of that shape?  x->err is set
+ * when out of memory. */
+static bool verb_mixes(ray_t* rw, verb_out_t* x, const int64_t* names, int nh) {
+    mix_walk_t w = { 0 };
+    for (int i = 0; i < nh; i++) verb_push(&w.names, &w.oom, names[i], MIX_GROUP);
+    (void)mix_walk(rw, &w, 0);
+    if (w.oom && !x->err) x->err = ray_error("oom", NULL);
+    if (w.names) ray_release(w.names);
+    if (w.seen) ray_release(w.seen);
+    return w.mixed;
+}
+
+/* The value of `call`, of a verb or a helper whose verbs read a group's value */
+static ray_t* verb_value(ray_t* call, verb_out_t* x) {
+    const int64_t* nm = (const int64_t*)ray_data(x->names);
+    ray_t** vals = (ray_t**)ray_data(x->vals);
+    ray_t** cs = (ray_t**)ray_data(call);
+    ray_t* hf = cs[0];   /* the call's own object */
+    for (int64_t i = 0; i < x->vals->len && 2 * i + 1 < x->names->len; i++)
+        /* a verb written in the output, of a group's value */
+        if (fn_reorders_rows(hf) && call->len == 2 && cs[1]->type == -RAY_SYM && cs[1]->i64 == nm[2 * i] && nm[2 * i + 1])
+            return verb_of_cells(hf, vals[i]);
+    if (!x->n_groups) return verb_once(call);   /* no group to call it for: the column's type */
+    if (hf->type == RAY_LAMBDA && call->len <= 5) {   /* plain_call decides from the body */
+        ray_t* a[4];
+        int64_t n = 0;
+        for (; n < call->len - 1; n++) {   /* a group's value by its name, or a literal */
+            a[n] = cs[n + 1];
+            if (a[n]->type == -RAY_SYM) {
+                int64_t i = x->vals->len;
+                while (i-- > 0 && !(nm[2 * i] == a[n]->i64 && nm[2 * i + 1])) {}
+                if (i < 0) break;
+                a[n] = vals[i];
+            }
+            if (!plain_value(a[n], x->n_groups)) break;
+        }
+        plain_run_t run = { 256, NULL };
+        ray_t* v = n == call->len - 1 ? plain_call(hf, a, n, x->n_groups, &run) : NULL;
+        if (run.oom) return run.oom;
+        if (v && !ray_is_atom(v)) return v;
+        if (v) ray_release(v);
+    }
+    return verb_per_group(call, x);
+}
+
+/* A call of the wrapper whose verbs read a group's value: the wrapper holds
+ * (verb_later_fn <this>) in its place, so it runs when the evaluator
+ * reaches it, in its turn, and not at all where and, or or another form
+ * skips it. */
+typedef struct { verb_out_t* x; ray_t* call; } verb_later_t;
+
+static ray_t* verb_split(ray_t* e, verb_out_t* x);
+
+/* `*pe`, an operand in a form that runs per group, with each vector written
+ * as an operand of an elementwise builtin, and as long as the groups,
+ * replaced by a name of it: group g reads cell g, as the vector is matched
+ * to the groups everywhere in an output (#2137).  Lists are copied. */
+static void verb_cells_of(ray_t** pe, verb_out_t* x) {
+    ray_t* e = *pe;
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len || x->err) return;
+    if (ray_stack_short()) { x->err = query_stack_error("select"); return; }
+    ray_t* out = ray_alloc_copy(e);
+    if (!out || RAY_IS_ERR(out)) { x->err = out ? out : ray_error("oom", NULL); return; }
+    ray_release(e);
+    *pe = out;
+    ray_t** os = (ray_t**)ray_data(out);
+    ray_t* hf = !os[0] ? NULL : os[0]->type == -RAY_SYM ? ray_env_get_head(os[0]->i64) : os[0];
+    bool ew = hf && hf->type >= RAY_UNARY && hf->type <= RAY_VARY && (hf->attrs & RAY_FN_ATOMIC);
+    if (hf && query_lead_fn_is(hf, (const void*)ray_quote_fn)) return;
+    for (int64_t i = 1; i < out->len && !x->err; i++) {
+        ray_t* v = os[i];
+        if (v && v->type == -RAY_SYM && !(v->attrs & ATTR_QUOTED)) {
+            bool mine = false;
+            for (int64_t k = 0; k < x->names->len; k += 2) mine |= ((const int64_t*)ray_data(x->names))[k] == v->i64;
+            v = mine ? NULL : ray_env_get(v->i64);
+        }
+        if (ew && v && verb_is_column(v, x->n_groups)) {
+            ray_retain(v);
+            ray_t* s = verb_bind(x, v, VK_VALUE);
+            if (!s) return;
+            ray_release(os[i]);
+            os[i] = s;   /* owned */
+        } else verb_cells_of(&os[i], x);
+    }
+}
+
+static ray_t* verb_later_fn(ray_t* at) {
+    verb_later_t* l = (verb_later_t*)(uintptr_t)at->i64;
+    verb_out_t* x = l->x;
+    if (x->oom) return ray_error("oom", NULL);
+    ray_t* out = ray_alloc_copy(l->call);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    ray_t** os = (ray_t**)ray_data(out);
+    /* The function is the one its name holds now, before the arguments run,
+     * as the direct call takes it.  Its object stands in the call from here
+     * on, which holds it whatever the user's code rebinds or deletes, a
+     * builtin's name included. */
+    ray_t* hf = ray_env_get_head(os[0]->i64);
+    bool form = hf && verb_form(hf);
+    if (!hf || !(form || hf->type == RAY_LAMBDA || fn_reorders_rows(hf))) {   /* rebound since: an ordinary call */
+        ray_release(out);
+        return verb_once(l->call);
+    }
+    ray_retain(hf);
+    ray_release(os[0]);
+    os[0] = hf;   /* owned */
+    /* The arguments are read once first, as the wrapper reads them, so a
+     * vector beside an aggregate in one is matched to the groups; but not
+     * one made of a group's value, which is the group's to make. */
+    int kind, f;
+    for (int64_t i = 1; i < out->len && !x->err && !form; i++) {
+        if (!os[i] || os[i]->type != RAY_LIST || (os[i]->attrs & ATTR_QUOTED)) continue;
+        verb_flags(os[i], x, &kind);
+        if (x->err || kind == VK_MADE) continue;
+        ray_t* a = verb_split(os[i], x);
+        ray_t* s = a ? verb_bind(x, verb_once(a), kind) : NULL;
+        if (a) ray_release(a);
+        if (!s) break;
+        ray_release(os[i]);
+        os[i] = s;   /* owned */
+    }
+    if (form) verb_cells_of(&out, x);
+    f = x->err ? 0 : verb_flags(out, x, &kind);
+    ray_t* v = x->err ? NULL : f & (VW_VALUE | VW_MADE) ? verb_value(out, x) : verb_once(out);
+    ray_release(out);
+    if (v) return v;
+    v = x->err;   /* an error of this call alone: a try may take it */
+    x->err = NULL;
+    return v;
+}
+
+/* `e`, a part of the wrapper, with each call in it whose verbs read a
+ * group's value put off (verb_later_t).  A new reference, or NULL with
+ * x->err set. */
+static ray_t* verb_split(ray_t* e, verb_out_t* x) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len) { if (e) ray_retain(e); return e; }
+    if (ray_stack_short()) { x->err = query_stack_error("select"); return NULL; }
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* hf = es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) ? ray_env_get_head(es[0]->i64) : NULL;
+    if (hf && (hf->type == RAY_LAMBDA || fn_reorders_rows(hf) || verb_form(hf))) {
+        int kind, f = verb_flags(e, x, &kind);
+        if (x->err) return NULL;
+        if (f & (VW_VALUE | VW_MADE)) {
+            ray_t* l = ray_alloc(sizeof(verb_later_t));
+            if (!l || RAY_IS_ERR(l)) { x->err = l ? l : ray_error("oom", NULL); return NULL; }
+            *(verb_later_t*)ray_data(l) = (verb_later_t){ x, e };
+            x->later = ray_list_append_take(x->later, l);   /* held until the output is read */
+            ray_t* at = ray_i64((int64_t)(uintptr_t)ray_data(l));
+            ray_release(l);
+            ray_t* c = at && !RAY_IS_ERR(at) ? ray_list_new(2) : NULL;
+            if (c && !RAY_IS_ERR(c)) c = ray_list_append_take(c, x->later_fn);
+            if (c && !RAY_IS_ERR(c)) c = ray_list_append_take(c, at);
+            verb_drop(at);
+            if (c && !RAY_IS_ERR(c) && x->later && !RAY_IS_ERR(x->later)) return c;
+            verb_drop(c);
+            x->err = ray_error("oom", NULL);
+            return NULL;
+        }
+    }
+    ray_t* out = ray_alloc_copy(e);
+    if (!out || RAY_IS_ERR(out)) { x->err = out ? out : ray_error("oom", NULL); return NULL; }
+    ray_t** os = (ray_t**)ray_data(out);
+    for (int64_t i = 1; i < e->len; i++) {
+        ray_t* c = verb_split(os[i], x);
+        if (x->err) { ray_release(out); return NULL; }
+        if (os[i]) ray_release(os[i]);
+        os[i] = c;   /* owned */
+    }
+    return out;
+}
+
+/* True if `e` or a helper it calls names a verb, or past `*left` parts: a
+ * quick no for verb_walk, which decides. */
+static bool verb_reached(ray_t* e, int* left) {
+    if (!e || (e->attrs & ATTR_QUOTED)) return false;
+    if (e->type == RAY_DICT) return true;
+    if (e->type != RAY_LIST || !e->len) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (--*left < 0) return true;
+    ray_t* f = es[0] && es[0]->type == -RAY_SYM ? ray_env_get_head(es[0]->i64) : NULL;
+    if (fn_reorders_rows(f) || (f && f->type == RAY_LAMBDA && verb_reached(LAMBDA_BODY(f), left))) return true;
+    for (int64_t i = 0; i < e->len; i++) if (verb_reached(es[i], left)) return true;
+    return false;
+}
+
+/* `e` evaluated with the operands of its and and or calls checked, as the
+ * post-pass checks any output's (pp_logic_checked) */
+static ray_t* verb_logic_once(ray_t* e, ray_t* tbl, const int64_t* names, int nh) {
+    ray_t* w = e->type != RAY_LIST ? NULL : pp_logic_checked(e, tbl, names, nh);
+    if (w && RAY_IS_ERR(w)) return w;
+    ray_t* v = verb_once(w ? w : e);
+    if (w) ray_release(w);
+    return v;
+}
+
+/* The value of the wrapper `rw`, which calls a verb or a helper. */
+static __attribute__((noinline, cold)) ray_t* compound_by_group(ray_t* rw, ray_t* tbl, ray_t* result, int64_t hbase,
+                                                               const int64_t* names, int nh, int64_t n_groups) {
+    int left = 128;
+    /* the stand-in row of a query over no rows is no group: read as ever */
+    if (g_norows_probe_depth || !verb_reached(rw, &left)) return verb_logic_once(rw, tbl, names, nh);
+    verb_out_t x = { NULL, ray_list_new(nh + 2), rw, result, n_groups, 0, false, NULL,
+                     ray_list_new(2), ray_fn_unary("later", 0, verb_later_fn), 0 };
+    for (int hi = 0; hi < nh && x.vals && !RAY_IS_ERR(x.vals) && !x.err; hi++) {
+        ray_t* c = ray_table_col_idx(result, hbase + hi);
+        if (!c || RAY_IS_ERR(c)) x.err = c ? c : ray_error("oom", NULL);
+        else x.vals = ray_list_append_take(x.vals, c);
+        if (!verb_push(&x.names, &x.oom, names[hi], VK_VALUE) && !x.err) x.err = ray_error("oom", NULL);
+    }
+    if (!x.err && (!x.vals || RAY_IS_ERR(x.vals))) { x.err = x.vals ? x.vals : ray_error("oom", NULL); x.vals = NULL; }
+    if (!x.err && (!x.later || RAY_IS_ERR(x.later) || !x.later_fn || RAY_IS_ERR(x.later_fn))) x.err = ray_error("oom", NULL);
+    ray_t* w = x.err ? NULL : verb_split(rw, &x);
+    bool mixes = !x.err && (x.flags & VW_VECTOR) && verb_mixes(rw, &x, names, nh);
+    ray_t* v = x.err ? x.err : verb_logic_once(mixes ? rw : w, tbl, names, nh);
+    if (w) ray_release(w);
+    verb_drop(x.later);
+    verb_drop(x.later_fn);
+    verb_drop(x.names);
+    verb_drop(x.vals);
+    return v;
+}
+
 /* The passes of #2005, for a select that has an aggregate of an argument
  * reading no column (QT_FREE_AGG of the caller's walk of the clauses): the
  * count of an atom, then the keyless split or bind.  Out of
@@ -47985,6 +48711,7 @@ by_dict_done:
                     int h_before = n_hidden_aggs;
                     bool plan_oom0 = g_plan_oom;
                     g_plan_oom = false;
+                    g_arith_verb = false;
                     /* a do each group evaluates (#2240) is no arithmetic of aggregates */
                     ray_t* rw = hoist_do_per_group(expr, tbl) ? NULL : try_decompose_agg_arith(
                         expr, tbl, hidden_agg_exprs, hidden_agg_names,
@@ -48003,7 +48730,7 @@ by_dict_done:
                         for (int hi = h_before; hi < n_hidden_aggs; hi++)
                             if (!sg_agg_expr_ok(hidden_agg_exprs[hi]))
                                 sg_shapes_ok = 0;
-                        compound_pos[n_compound] = i;
+                        compound_pos[n_compound] = i | (g_arith_verb ? COMPOUND_VERB : 0);
                         compound_names[n_compound] = kid;
                         compound_rw[n_compound] = rw;
                         own->n_rw = ++n_compound;
@@ -48446,7 +49173,7 @@ by_dict_done:
                 {
                     bool pre_compound = false;
                     for (int ci = 0; ci < n_compound; ci++)
-                        if (compound_pos[ci] == i) { pre_compound = true; break; }
+                        if ((compound_pos[ci] & ~COMPOUND_VERB) == i) { pre_compound = true; break; }
                     if (pre_compound) continue;
                 }
                 nonagg_names[n_nonaggs] = kid;
@@ -50498,11 +51225,15 @@ by_dict_done:
                         int64_t dout = RAY_UNLIKELY(own->deferred) ? refold_deferred_out(compound_rw[ci], 0) : -1;
                         g_pp_deferred_out = dout;   /* the wrap reads it too */
                         /* an output that is no call list, as [+ __ha0 __ha1], calls no and or or */
-                        ray_t* w = compound_rw[ci]->type != RAY_LIST ? NULL :
+                        bool verb = RAY_UNLIKELY(compound_pos[ci] & COMPOUND_VERB) && n_groups > 0;
+                        ray_t* w = compound_rw[ci]->type != RAY_LIST || verb ? NULL :
                             pp_logic_checked(compound_rw[ci], tbl, hidden_agg_names, n_hidden_aggs);
                         if (w && RAY_IS_ERR(w)) { g_pp_deferred_out = prev_dout; cerr = w; break; }
                         g_pp_out = compound_names[ci];
-                        ray_t* v = ray_eval(w ? w : compound_rw[ci]);
+                        ray_t* v = verb
+                                 ? compound_by_group(compound_rw[ci], tbl, result, hbase,
+                                                     hidden_agg_names, n_hidden_aggs, n_groups)
+                                 : ray_eval(w ? w : compound_rw[ci]);
                         g_pp_out = prev_out;
                         g_pp_deferred_out = prev_dout;
                         if (w) ray_release(w);
@@ -50513,11 +51244,11 @@ by_dict_done:
                                    (!(v = ray_lazy_materialize(v)) || RAY_IS_ERR(v))) {
                             cerr = v ? v : ray_error("domain",
                                 "select by: failed to evaluate aggregate expression");
-                        } else if (RAY_UNLIKELY(v->type == -RAY_BOOL) && post_pass_bool_spreads(dict_elems[compound_pos[ci] + 1], tbl) &&
+                        } else if (RAY_UNLIKELY(v->type == -RAY_BOOL) && post_pass_bool_spreads(dict_elems[(compound_pos[ci] & ~COMPOUND_VERB) + 1], tbl) &&
                                    (v = compound_spread_bool(v, n_groups), !v || RAY_IS_ERR(v))) {
                             cerr = v ? v : ray_error("oom", NULL);
                         } else if (ray_is_atom(v) && n_groups > 0 &&
-                                   pp_literal_stop(dict_elems[compound_pos[ci] + 1], tbl, 0) >= 0 &&
+                                   pp_literal_stop(dict_elems[(compound_pos[ci] & ~COMPOUND_VERB) + 1], tbl, 0) >= 0 &&
                                    (v = compound_spread_bool(v, n_groups), !v || RAY_IS_ERR(v))) {
                             cerr = v ? v : ray_error("oom", NULL);
                         } else if (!(ray_is_vec(v) || v->type == RAY_LIST) ||

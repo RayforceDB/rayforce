@@ -1,0 +1,1223 @@
+;; Under by:, reverse, asc and desc of an aggregate give each group's one
+;; value, as the direct call over the group's rows: (reverse 3) is 3 (#2150).
+;; Evaluated over the column of the groups' values they reordered the groups.
+(set t (table [v g] (list [1 2 3 4] [1 1 2 2])))
+(at (select {r: (sum v) from: t by: g}) 'r) -- [3 7]
+(at (select {r: (reverse (sum v)) from: t by: g}) 'r) -- [3 7]
+(at (select {r: (desc (sum v)) from: t by: g}) 'r) -- [3 7]
+(at (select {r: (asc (sum v)) from: t by: g}) 'r) -- [3 7]
+(at (select {r: (reverse (first v)) from: t by: g}) 'r) -- [1 3]
+;; asc over groups' values already descending
+(set u (table [v g] (list [4 3 2 1] [1 1 2 2])))
+(at (select {r: (asc (sum v)) from: u by: g}) 'r) -- [7 3]
+;; an alias, a helper, a helper with a let, a lambda written in place
+(set rv reverse)
+(at (select {r: (rv (sum v)) from: t by: g}) 'r) -- [3 7]
+(set f (fn [x] (reverse x)))
+(at (select {r: (f (sum v)) from: t by: g}) 'r) -- [3 7]
+(set fl (fn [x] (let y 1) (desc x)))
+(at (select {r: (fl (sum v)) from: t by: g}) 'r) -- [3 7]
+(at (select {r: ((fn [x] (reverse x)) (sum v)) from: t by: g}) 'r) -- [3 7]
+;; inside arithmetic, around it, beside other outputs, under where: and two keys
+(at (select {r: (+ 1 (reverse (sum v))) from: t by: g}) 'r) -- [4 8]
+(at (select {r: (reverse (+ 1 (sum v))) from: t by: g}) 'r) -- [4 8]
+(at (select {r: (- (desc (sum v)) (asc (min v))) from: t by: g}) 'r) -- [2 4]
+(at (select {r: (reverse (sum v)) n: (count v) from: t by: g}) 'r) -- [3 7]
+(at (select {r: (reverse (max v)) from: t where: (> v 1) by: g}) 'r) -- [2 4]
+(set w (table [v g h] (list [1 2 3 4 5] [1 1 2 2 2] ['a 'b 'a 'a 'b])))
+(at (select {r: (reverse (sum v)) from: w by: [g h]}) 'r) -- [1 2 7 5]
+;; a text and a float value
+(set s (table [x w g] (list ["p" "q" "r" "z"] [1.5 2.5 0.5 3.0] [1 1 2 2])))
+(at (select {r: (reverse (last x)) from: s by: g}) 'r) -- ["q" "z"]
+(at (select {r: (desc (max w)) from: s by: g}) 'r) -- [2.5 3.0]
+;; the update gave each group's value already, and still does
+(at (update {r: (reverse (sum v)) from: t by: g}) 'r) -- [3 3 7 7]
+;; over no rows the column keeps its type
+(at (select {r: (reverse (sum v)) from: t where: (> v 100) by: g}) 'r) -- []
+(type (at (select {r: (reverse (sum v)) from: t where: (> v 100) by: g}) 'r)) -- 'I64
+(type (at (select {r: (desc (max w)) from: s where: (> w 100) by: g}) 'r)) -- 'F64
+;; and over rows it is a vector of the groups' type, not a list
+(type (at (select {r: (reverse (sum v)) from: t by: g}) 'r)) -- 'I64
+(type (at (select {r: (desc (max w)) from: s by: g}) 'r)) -- 'F64
+;; only a value an aggregate gives is reordered per group: a vector beside
+;; an aggregate is matched to the groups, as on dev (#2137), and a helper
+;; reordering a vector it does not read from its parameter keeps it so
+(at (select {r: (+ (sum v) (reverse [10 20])) from: t by: g}) 'r) -- [23 17]
+(set hz (fn [q] (+ q (reverse [10 20]))))
+(at (select {r: (hz (sum v)) from: t by: g}) 'r) -- [23 17]
+;; a vector beside the reordered value is matched to the groups as beside
+;; the aggregate: a global vector too, a helper in arithmetic, and a length
+;; error over three groups, where each group took the whole vector
+(at (select {r: (+ (reverse (sum v)) [10 20]) from: t by: g}) 'r) -- [13 27]
+(set W [10 20])
+(at (select {r: (* W (desc (sum v))) from: t by: g}) 'r) -- [30 140]
+(set t3 (table [v g] (list [1 2 3 4 5 6] [1 1 2 2 3 3])))
+(select {r: (+ (reverse (sum v)) [10 20]) from: t3 by: g}) !- length
+(select {r: (+ (sum v) [10 20]) from: t3 by: g}) !- length
+;; and so is a vector inside the reordering call: its operand is read over
+;; the groups first, then reordered per group, through a helper too
+(at (select {r: (reverse (+ (sum v) [10 20])) from: t by: g}) 'r) -- [13 27]
+(select {r: (reverse (+ (sum v) [10 20])) from: t3 by: g}) !- length
+(at (select {r: (+ W (desc (* W (max v)))) from: t by: g}) 'r) -- [30 100]
+(set hl1 (fn [q] (let y (+ q 1)) (reverse y)))
+(at (select {r: (hl1 (+ (sum v) [10 20])) from: t by: g}) 'r) -- [14 28]
+;; a helper of nine parameters as one of three
+(set h9 (fn [a b c d e f k l m] (reverse (+ a (+ b (+ c (+ d (+ e (+ f (+ k (+ l m)))))))))))
+(at (select {r: (h9 (+ (sum v) [10 20]) 0 0 0 0 0 0 0 1) from: t by: g}) 'r) -- [14 28]
+(select {r: (h9 (+ (sum v) [10 20]) 0 0 0 0 0 0 0 1) from: t3 by: g}) !- length
+;; a whole value that is not matched to the groups is each group's whole,
+;; and reordered as the direct call over the group's rows reorders it
+(at (select {r: (reverse (+ (sum v) (til 2))) from: t by: g}) 'r) -- (list [4 3] [8 7])
+;; a let read from the parameter, a helper calling one, and a helper whose
+;; arms give a vector and a reordered atom: the direct call per group, where
+;; dev reordered the groups' values or raised type
+(set hl (fn [q] (let y (+ q 1)) (reverse y)))
+(at (select {r: (hl (sum v)) from: t by: g}) 'r) -- [4 8]
+(set h2 (fn [q] (hl q)))
+(at (select {r: (h2 (sum v)) from: t by: g}) 'r) -- [4 8]
+(at (select {r: (- [10 20] (hl (sum v))) from: t by: g}) 'r) -- [6 12]
+(set t6 (table [v g] (list [1 2 3 4 5 6] [1 1 2 2 3 3])))
+(set hm (fn [q] (if (> q 5) (enlist q) (reverse q))))
+(at (select {r: (hm (sum v)) from: t6 by: g}) 'r) -- (list (hm 3) (hm 7) (hm 11))
+;; each helper's body is read once: one calling itself 400 times answers
+;; at once
+(set fr2 (fn [a] (if (> a 0) a (sum (list (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1) (fr2 1))))))
+(at (select {r: (+ 1 (fr2 (sum v))) from: t by: g}) 'r) -- [4 8]
+;; a chain of 66 helpers, the last reversing
+(set hc0 (fn [x] (hc1 x)))
+(set hc1 (fn [x] (hc2 x)))
+(set hc2 (fn [x] (hc3 x)))
+(set hc3 (fn [x] (hc4 x)))
+(set hc4 (fn [x] (hc5 x)))
+(set hc5 (fn [x] (hc6 x)))
+(set hc6 (fn [x] (hc7 x)))
+(set hc7 (fn [x] (hc8 x)))
+(set hc8 (fn [x] (hc9 x)))
+(set hc9 (fn [x] (hc10 x)))
+(set hc10 (fn [x] (hc11 x)))
+(set hc11 (fn [x] (hc12 x)))
+(set hc12 (fn [x] (hc13 x)))
+(set hc13 (fn [x] (hc14 x)))
+(set hc14 (fn [x] (hc15 x)))
+(set hc15 (fn [x] (hc16 x)))
+(set hc16 (fn [x] (hc17 x)))
+(set hc17 (fn [x] (hc18 x)))
+(set hc18 (fn [x] (hc19 x)))
+(set hc19 (fn [x] (hc20 x)))
+(set hc20 (fn [x] (hc21 x)))
+(set hc21 (fn [x] (hc22 x)))
+(set hc22 (fn [x] (hc23 x)))
+(set hc23 (fn [x] (hc24 x)))
+(set hc24 (fn [x] (hc25 x)))
+(set hc25 (fn [x] (hc26 x)))
+(set hc26 (fn [x] (hc27 x)))
+(set hc27 (fn [x] (hc28 x)))
+(set hc28 (fn [x] (hc29 x)))
+(set hc29 (fn [x] (hc30 x)))
+(set hc30 (fn [x] (hc31 x)))
+(set hc31 (fn [x] (hc32 x)))
+(set hc32 (fn [x] (hc33 x)))
+(set hc33 (fn [x] (hc34 x)))
+(set hc34 (fn [x] (hc35 x)))
+(set hc35 (fn [x] (hc36 x)))
+(set hc36 (fn [x] (hc37 x)))
+(set hc37 (fn [x] (hc38 x)))
+(set hc38 (fn [x] (hc39 x)))
+(set hc39 (fn [x] (hc40 x)))
+(set hc40 (fn [x] (hc41 x)))
+(set hc41 (fn [x] (hc42 x)))
+(set hc42 (fn [x] (hc43 x)))
+(set hc43 (fn [x] (hc44 x)))
+(set hc44 (fn [x] (hc45 x)))
+(set hc45 (fn [x] (hc46 x)))
+(set hc46 (fn [x] (hc47 x)))
+(set hc47 (fn [x] (hc48 x)))
+(set hc48 (fn [x] (hc49 x)))
+(set hc49 (fn [x] (hc50 x)))
+(set hc50 (fn [x] (hc51 x)))
+(set hc51 (fn [x] (hc52 x)))
+(set hc52 (fn [x] (hc53 x)))
+(set hc53 (fn [x] (hc54 x)))
+(set hc54 (fn [x] (hc55 x)))
+(set hc55 (fn [x] (hc56 x)))
+(set hc56 (fn [x] (hc57 x)))
+(set hc57 (fn [x] (hc58 x)))
+(set hc58 (fn [x] (hc59 x)))
+(set hc59 (fn [x] (hc60 x)))
+(set hc60 (fn [x] (hc61 x)))
+(set hc61 (fn [x] (hc62 x)))
+(set hc62 (fn [x] (hc63 x)))
+(set hc63 (fn [x] (hc64 x)))
+(set hc64 (fn [x] (hc65 x)))
+(set hc65 (fn [x] (reverse x)))
+(at (select {r: (hc0 (sum v)) from: t by: g}) 'r) -- [3 7]
+;; one helper calling 66 others side by side, the last reversing
+(set hw0 (fn [x] (+ x 0)))
+(set hw1 (fn [x] (+ x 0)))
+(set hw2 (fn [x] (+ x 0)))
+(set hw3 (fn [x] (+ x 0)))
+(set hw4 (fn [x] (+ x 0)))
+(set hw5 (fn [x] (+ x 0)))
+(set hw6 (fn [x] (+ x 0)))
+(set hw7 (fn [x] (+ x 0)))
+(set hw8 (fn [x] (+ x 0)))
+(set hw9 (fn [x] (+ x 0)))
+(set hw10 (fn [x] (+ x 0)))
+(set hw11 (fn [x] (+ x 0)))
+(set hw12 (fn [x] (+ x 0)))
+(set hw13 (fn [x] (+ x 0)))
+(set hw14 (fn [x] (+ x 0)))
+(set hw15 (fn [x] (+ x 0)))
+(set hw16 (fn [x] (+ x 0)))
+(set hw17 (fn [x] (+ x 0)))
+(set hw18 (fn [x] (+ x 0)))
+(set hw19 (fn [x] (+ x 0)))
+(set hw20 (fn [x] (+ x 0)))
+(set hw21 (fn [x] (+ x 0)))
+(set hw22 (fn [x] (+ x 0)))
+(set hw23 (fn [x] (+ x 0)))
+(set hw24 (fn [x] (+ x 0)))
+(set hw25 (fn [x] (+ x 0)))
+(set hw26 (fn [x] (+ x 0)))
+(set hw27 (fn [x] (+ x 0)))
+(set hw28 (fn [x] (+ x 0)))
+(set hw29 (fn [x] (+ x 0)))
+(set hw30 (fn [x] (+ x 0)))
+(set hw31 (fn [x] (+ x 0)))
+(set hw32 (fn [x] (+ x 0)))
+(set hw33 (fn [x] (+ x 0)))
+(set hw34 (fn [x] (+ x 0)))
+(set hw35 (fn [x] (+ x 0)))
+(set hw36 (fn [x] (+ x 0)))
+(set hw37 (fn [x] (+ x 0)))
+(set hw38 (fn [x] (+ x 0)))
+(set hw39 (fn [x] (+ x 0)))
+(set hw40 (fn [x] (+ x 0)))
+(set hw41 (fn [x] (+ x 0)))
+(set hw42 (fn [x] (+ x 0)))
+(set hw43 (fn [x] (+ x 0)))
+(set hw44 (fn [x] (+ x 0)))
+(set hw45 (fn [x] (+ x 0)))
+(set hw46 (fn [x] (+ x 0)))
+(set hw47 (fn [x] (+ x 0)))
+(set hw48 (fn [x] (+ x 0)))
+(set hw49 (fn [x] (+ x 0)))
+(set hw50 (fn [x] (+ x 0)))
+(set hw51 (fn [x] (+ x 0)))
+(set hw52 (fn [x] (+ x 0)))
+(set hw53 (fn [x] (+ x 0)))
+(set hw54 (fn [x] (+ x 0)))
+(set hw55 (fn [x] (+ x 0)))
+(set hw56 (fn [x] (+ x 0)))
+(set hw57 (fn [x] (+ x 0)))
+(set hw58 (fn [x] (+ x 0)))
+(set hw59 (fn [x] (+ x 0)))
+(set hw60 (fn [x] (+ x 0)))
+(set hw61 (fn [x] (+ x 0)))
+(set hw62 (fn [x] (+ x 0)))
+(set hw63 (fn [x] (+ x 0)))
+(set hw64 (fn [x] (+ x 0)))
+(set hw65 (fn [x] (reverse x)))
+(set hw (fn [x] (do (hw0 x) (hw1 x) (hw2 x) (hw3 x) (hw4 x) (hw5 x) (hw6 x) (hw7 x) (hw8 x) (hw9 x) (hw10 x) (hw11 x) (hw12 x) (hw13 x) (hw14 x) (hw15 x) (hw16 x) (hw17 x) (hw18 x) (hw19 x) (hw20 x) (hw21 x) (hw22 x) (hw23 x) (hw24 x) (hw25 x) (hw26 x) (hw27 x) (hw28 x) (hw29 x) (hw30 x) (hw31 x) (hw32 x) (hw33 x) (hw34 x) (hw35 x) (hw36 x) (hw37 x) (hw38 x) (hw39 x) (hw40 x) (hw41 x) (hw42 x) (hw43 x) (hw44 x) (hw45 x) (hw46 x) (hw47 x) (hw48 x) (hw49 x) (hw50 x) (hw51 x) (hw52 x) (hw53 x) (hw54 x) (hw55 x) (hw56 x) (hw57 x) (hw58 x) (hw59 x) (hw60 x) (hw61 x) (hw62 x) (hw63 x) (hw64 x) (hw65 x))))
+(at (select {r: (hw (sum v)) from: t by: g}) 'r) -- [3 7]
+;; chains built by name, 64, 65 and 1,200 helpers deep
+;; the texts of the chain, evaluated outside any lambda: one that eval makes in
+;; a lambda is a closure (#2202)
+(set mk (fn [p n last mid] (concat (list (format "(set %_0 %)" p last)) (map (fn [k] (format (format "(set %_% %)" p k mid) p (- k 1))) (+ 1 (til (- n 1)))))))
+(map eval (map parse (mk "cp" 1200 "(fn [a] (reverse a))" "(fn [a] (%_% a))")))
+(at (select {r: (cp_63 (sum v)) from: t by: g}) 'r) -- [3 7]
+(at (select {r: (cp_64 (sum v)) from: t by: g}) 'r) -- [3 7]
+;; 1,200 deep the evaluation runs out of stack, as the direct call does
+(cp_1199 3) !- limit
+(select {r: (cp_1199 (sum v)) from: t by: g}) !- limit
+;; a chain whose calls stop one deep at evaluation: each group's direct call
+(map eval (map parse (mk "cq" 1200 "(fn [a] (reverse a))" "(fn [a] (if (> a 0) (+ a 1) (%_% a)))")))
+(cq_1199 3) -- 4
+(at (select {r: (cq_1199 (sum v)) from: t by: g}) 'r) -- [4 8]
+;; 20,000 deep, where reading the chain to its end ran the C stack out
+(map eval (map parse (mk "cs" 20000 "(fn [a] (reverse a))" "(fn [a] (if (> a 0) (+ a 1) (%_% a)))")))
+(at (select {r: (cs_19999 (sum v)) from: t by: g}) 'r) -- [4 8]
+;; a chain that does not reorder keeps the vector beside it matched to the
+;; groups
+(map eval (map parse (mk "cn" 66 "(fn [a] (+ a 1))" "(fn [a] (%_% a))")))
+(at (select {r: (+ [10 20] (cn_63 (sum v))) from: t by: g}) 'r) -- [14 28]
+(at (select {r: (+ [10 20] (cn_65 (sum v))) from: t by: g}) 'r) -- [14 28]
+;; 64 helpers each 62 calls deep
+(set deep (fn [s L] (set dw s) (set kd 0) (while (< kd L) (do (set dw (format "(+ 0 %)" dw)) (set kd (+ kd 1)))) dw))
+(set mkd (fn [p n L tpl] (concat (list (format "(set %_0 (fn [a] (reverse a)))" p)) (map (fn [kz] (format "(set %_% %)" p kz (format tpl (deep (format "(%_% a)" p (- kz 1)) L)))) (+ 1 (til n))))))
+(map eval (map parse (mkd "pz" 64 62 "(fn [a] %)")))
+;; the evaluation runs out of stack, as the direct call does
+(pz_64 3) !- limit
+(select {r: (pz_64 (sum v)) from: t by: g}) !- limit
+;; calls that stop one deep at evaluation: each group's direct call
+(map eval (map parse (mkd "py" 64 62 "(fn [a] (if (> a 0) (+ a 1) %))")))
+(py_64 3) -- 4
+(at (select {r: (py_64 (sum v)) from: t by: g}) 'r) -- [4 8]
+;; a helper from which no verb is reached keeps dev's answer, the vector
+;; matched to the groups, 70 calls deep and through 10 helpers of 7 each
+(eval (parse (format "(set hn (fn [a] %))" (deep "(+ a [10 20])" 70))))
+(at (select {r: (hn (sum v)) from: t by: g}) 'r) -- [13 27]
+(set mkn (fn [p n L] (concat (list (format "(set %_0 (fn [a] (+ a [10 20])))" p)) (map (fn [kz] (format "(set %_% (fn [a] %))" p kz (deep (format "(%_% a)" p (- kz 1)) L))) (+ 1 (til n))))))
+(map eval (map parse (mkn "hm7" 10 7)))
+(at (select {r: (hm7_10 (sum v)) from: t by: g}) 'r) -- [13 27]
+;; two helpers calling each other, neither reordering, 70 calls deep:
+;; the select raises limit as on dev
+(eval (parse (format "(set mua (fn [a] (if (> a 100) (mub (- a 1)) %)))" (deep "(+ a [10 20])" 70))))
+(set mub (fn [a] (mua a)))
+(select {r: (mua (sum v)) from: t by: g}) !- limit
+;; the same with a reverse reached: each group's direct call
+(eval (parse (format "(set hr7 (fn [a] %))" (deep "(reverse a)" 70))))
+(at (select {r: (hr7 (sum v)) from: t by: g}) 'r) -- [3 7]
+;; an output nested as deep as it likes is split whole: a second reverse 70
+;; calls deep beside a split one, and asc of groups already ascending,
+;; whose vector stays matched to the groups as on dev
+(set dq (fn [L] (at (eval (parse (format "(select {r: (+ (reverse (sum v)) %) from: t6 by: g})" (deep "(reverse (max v))" L)))) 'r)))
+(dq 62) -- [5 11 17]
+(dq 64) -- [5 11 17]
+(dq 70) -- [5 11 17]
+(at (eval (parse (format "(select {r: (+ (+ (asc (sum v)) [10 20]) %) from: t by: g})" (deep "(max v)" 70)))) 'r) -- [15 31]
+(at (eval (parse (format "(select {r: % from: t by: g})" (deep "(+ (asc (sum v)) [10 20])" 70)))) 'r) -- [13 27]
+;; a reverse 70 levels deep in one body
+(set hd (fn [x] (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (reverse x)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+(at (select {r: (hd (sum v)) from: t by: g}) 'r) -- [3 7]
+;; a reordering call inside another: the inner one's column is matched to
+;; the groups, not split again
+(at (select {r: (reverse (+ (reverse (sum v)) [10 20])) from: t by: g}) 'r) -- [13 27]
+;; a helper whose body neither reorders nor is elementwise keeps its answer
+(set fr (fn [a] (if a a (fr true))))
+(select {r: (or (fr true) (> (max v) 2)) from: t by: g}) !- domain
+;; helpers of parameters, lets, literals, elementwise builtins and the verbs
+(set plA (fn [x] (let y (desc x)) (+ (asc y) 1)))
+(set plB (fn [x z] (- (plA x) (reverse z))))
+(at (select {r: (plB (sum v) (max v)) from: t by: g}) 'r) -- [2 4]
+(at (select {r: (plB (sum v) 1) from: t by: g}) 'r) -- [3 7]
+(set plS (fn [x] (let x (reverse x)) (let x (* x 2)) (desc x)))
+(at (select {r: (plS (sum v)) from: t by: g}) 'r) -- [6 14]
+;; the helper answers as it does with the verb left out, and as its body
+;; written in place: a vector in it, literal or global, is matched
+;; to the groups, and a length error over three
+(set plV (fn [x] (+ (asc x) [10 20])))
+(at (select {r: (plV (sum v)) from: t by: g}) 'r) -- [13 27]
+(at (select {r: (+ (asc (sum v)) [10 20]) from: t by: g}) 'r) -- [13 27]
+(set plR (fn [x] (+ (reverse x) [10 20])))
+(at (select {r: (plR (sum v)) from: t by: g}) 'r) -- [17 23]
+(select {r: (plR (sum v)) from: t6 by: g}) !- length
+(at (select {r: (reverse (plR (sum v))) from: t by: g}) 'r) -- [23 17]
+(set plW [10 20])
+(set plG (fn [x] (+ plW (reverse x))))
+(at (select {r: (plG (sum v)) from: t by: g}) 'r) -- [17 23]
+(set plK ((fn [k] (fn [x] (+ k (reverse x)))) [10 20]))
+(at (select {r: (plK (sum v)) from: t by: g}) 'r) -- (list [13 23] [17 27])
+(set plT true)
+(set plO (fn [x] (if plT (+ (desc x) [10 20]) 0)))
+(at (select {r: (plO (sum v)) from: t by: g}) 'r) -- [17 23]
+(eval (parse (format "(set plD (fn [x] %))" (deep "(+ (asc x) [10 20])" 70))))
+(at (select {r: (plD (sum v)) from: t by: g}) 'r) -- [13 27]
+;; a verb of anything but a group's value stays, at any depth
+(set plZ (fn [a] (+ a (reverse [10 20]))))
+(at (select {r: (plZ (sum v)) from: t by: g}) 'r) -- [23 17]
+(eval (parse (format "(set plZ7 (fn [a] %))" (deep "(+ a (reverse [10 20]))" 70))))
+(at (select {r: (plZ7 (sum v)) from: t by: g}) 'r) -- [23 17]
+(set plY (fn [a] (let y [10 20]) (+ (reverse a) (reverse y))))
+(at (select {r: (plY (sum v)) from: t by: g}) 'r) -- [27 13]
+;; a condition on a group's value is read group by group, a captured name
+;; is what it captured, and a verb of a collection made of the value is the
+;; direct call's
+(set plI (fn [x] (if (> x 5) (reverse x) 0)))
+(at (select {r: (plI (sum v)) from: t by: g}) 'r) -- [0 7]
+(set plC ((fn [neg] (fn [x] (neg (reverse x)))) (fn [z] (+ z 100))))
+(plC 3) -- 103
+(at (select {r: (plC (sum v)) from: t by: g}) 'r) -- [103 107]
+(set plL (fn [x] (reverse (list x 9))))
+(at (select {r: (plL (sum v)) from: t by: g}) 'r) -- (list [9 3] [9 7])
+(at (select {r: (reverse (plL (sum v))) from: t by: g}) 'r) -- (list [3 9] [7 9])
+;; an effect runs once per group, as the direct calls run it
+(set plN 0)
+(set plE (fn [x] (+ (do (set plN (+ plN 1)) 0) (reverse x))))
+(at (select {r: (plE (sum v)) from: t by: g}) 'r) -- [3 7]
+plN -- 2
+;; where the groups' values are vectors, first or last of a LIST column or a
+;; list read at a group's value, the verb is each group's own
+(set tL (table [v g L] (list [1 2 3 4] [1 1 2 2] (list [3 1 2] [9 8] [7 5 6] [1 2]))))
+(set vW (list [2 1] [4 3] [6 5] [8 7] [1 0] [1 0] [1 0] [9 2]))
+(set vR (fn [x] (reverse x)))
+(set vA (fn [x] (asc x)))
+(set vAR (fn [i] (reverse (at vW i))))
+(set vAA (fn [i] (asc (at vW i))))
+(at (select {r: (vR (first L)) from: tL by: g}) 'r) -- (list [2 1 3] [6 5 7])
+(at (select {r: (vA (first L)) from: tL by: g}) 'r) -- (list [1 2 3] [5 6 7])
+(at (select {r: (vAR (sum v)) from: tL by: g}) 'r) -- (list [7 8] [2 9])
+(at (select {r: (vAA (sum v)) from: tL by: g}) 'r) -- (list [7 8] [2 9])
+(set vR2 (fn [x] (let y x) (+ 1 (vR y))))
+(at (select {r: (vR2 (first L)) from: tL by: g}) 'r) -- (list [3 2 4] [7 6 8])
+(at (select {r: (vA (first L)) from: tL by: g where: (== g 2)}) 'r) -- (list [5 6 7])
+;; beside a builtin that reads the value whole it runs per group
+(set vC (fn [x] (let y x) (+ (asc y) (count x))))
+(at (select {r: (vC (last L)) from: tL by: g}) 'r) -- (list [10 11] [3 4])
+(set vN (fn [x] (let y x) (reverse (list y (count y)))))
+(at (select {r: (vN (sum v)) from: tL by: g}) 'r) -- (list [1 3] [1 7])
+;; a helper that calls itself follows the vector rule, and so do two that
+;; call each other
+(set vS (fn [a k] (if (> k 0) (vS a (- k 1)) (+ (reverse a) [10 20]))))
+(at (select {r: (vS (sum v) 0) from: t by: g}) 'r) -- [17 23]
+(at (select {r: (vS (sum v) 3) from: t by: g}) 'r) -- [17 23]
+(set vP (fn [a k] (if (> k 0) (vQ a (- k 1)) (+ (reverse a) [10 20]))))
+(set vQ (fn [a k] (vP a k)))
+(at (select {r: (vP (sum v) 1) from: t by: g}) 'r) -- [17 23]
+;; a vector of the helper's own that a condition picks in place of the
+;; group's value takes the verb whole, as on dev
+(set vB true)
+(set vV [10 20])
+(set vM (fn [x] (let y (if vB vV x)) (reverse y)))
+(at (select {r: (vM (sum v)) from: t by: g}) 'r) -- [20 10]
+;; also through what is computed of it, a try, a helper and an atom picked
+(set vM5 (fn [x] (reverse (neg (if vB vV x)))))
+(at (select {r: (vM5 (sum v)) from: t by: g}) 'r) -- [-20 -10]
+(set vM6 (fn [x] (reverse (+ (if vB 5 x) vV))))
+;; beside an own vector as long as the groups: dev's answer
+(at (select {r: (vM6 (sum v)) from: t by: g}) 'r) -- [25 15]
+(set vMp (fn [x] (if vB vV x)))
+(set vM7 (fn [x] (let y (+ 1 (vMp x))) (+ x (reverse y))))
+(at (select {r: (vM7 (sum v)) from: t by: g}) 'r) -- [24 18]
+(set vM8 (fn [x] (reverse (try (raise 1) vV))))
+(at (select {r: (vM8 (sum v)) from: t by: g}) 'r) -- [20 10]
+(set vM9 (fn [x] (reverse (try x vV))))
+(at (select {r: (vM9 (sum v)) from: t by: g}) 'r) -- [7 3]
+(set vMa (fn [x] (let y x) (asc (distinct y))))
+;; the direct call raises: distinct of one value
+(select {r: (vMa (sum v)) from: t by: g}) !- type
+;; a verb of a collection in an arm not taken changes nothing
+(set vMb (fn [x] (if vB vV (reverse (list x 9)))))
+(at (select {r: (vMb (sum v)) from: t by: g}) 'r) -- [10 20]
+(set vM2 (fn [x] (+ (reverse (if vB x (+ 1 2))) vV)))
+(at (select {r: (vM2 (sum v)) from: t by: g}) 'r) -- [17 23]
+;; two outputs of one helper
+(set vI (fn [x] (reverse x)))
+(set vO (fn [x] (vI x)))
+(select {p: (vO (sum v)) q: (vO (max v)) from: t by: g}) -- (table [g p q] (list [1 2] [3 7] [2 4]))
+;; a helper an output rebinds is read again by the next
+(set vX (fn [x] (reverse x)))
+(set vY (fn [x] (+ 0 (do (set vX (fn [x] (+ 100 (reverse x)))) (+ (asc x) (* 0 (count x)))))))
+(select {p: (vX (sum v)) q: (vY (sum v)) r: (vX (sum v)) from: t by: g}) -- (table [g p q r] (list [1 2] [3 7] [3 7] [103 107]))
+;; several helpers in one output, one of them with a collection of its own: the
+;; whole output as on dev, its effects and errors too
+(set tN 0)
+(set tF1 (fn [x] (reverse (if vB vV x))))
+(set tF2 (fn [x] (let y x) (+ (do (set tN (+ tN 1)) (asc y)) (count y))))
+(set tF3 (fn [x] (reverse x)))
+(set tF4 (fn [x] (reverse (if vB x vV))))
+(at (select {r: (+ (tF1 (sum v)) (+ (tF2 (sum v)) (tF3 (sum v)))) from: t by: g}) 'r) -- [32 22]
+(at (select {r: (+ (tF1 (sum v)) (+ (tF2 (sum v)) (tF4 (sum v)))) from: t by: g}) 'r) -- [32 22]
+tN -- 2
+(at (select {r: (+ (tF1 (sum v)) (cs_19999 (sum v))) from: t by: g}) 'r) !- limit
+;; a helper's own value is not a group's: a verb around it, by name or alias,
+;; or in a helper handed it, reads it as on dev
+(set oT (table [k x] (list [1 1 2 2 3 3] [1 2 3 4 5 6])))
+(set oK (fn [v] 7))
+(set oV (fn [v] [10 20]))
+(set oA 5)
+(set oG (fn [v] oA))
+(set oC ((fn [z] (fn [v] z)) 6))
+(set o2 (fn [a b] b))
+(set oR (fn [a] (reverse a)))
+(at (select {r: (+ (max x) (reverse (oK (max x)))) from: oT by: k}) 'r) -- [9 11 13]
+(at (select {r: (+ (max x) (rv (oG (max x)))) from: oT by: k}) 'r) -- [7 9 11]
+(at (select {r: (+ (max x) (desc (oC (max x)))) from: oT by: k}) 'r) -- [8 10 12]
+(at (select {r: (+ (max x) (oR (oK (max x)))) from: oT by: k}) 'r) -- [9 11 13]
+(at (select {r: (reverse (oV (sum v))) from: t by: g}) 'r) -- [20 10]
+(at (select {r: (oR (oV (sum v))) from: t by: g}) 'r) -- [20 10]
+(at (select {r: (reverse (o2 (sum v) [10 20])) from: t by: g}) 'r) -- [20 10]
+(at (select {r: (reverse (o2 [10 20] (sum v))) from: t by: g}) 'r) -- [3 7]
+(at (select {r: (reverse (vMp (sum v))) from: t by: g}) 'r) -- [20 10]
+;; one atom for all the groups beside a group's value, on the per-group route
+(set oL (fn [a b] (reverse (list a b))))
+(at (select {r: (oL (sum v) (oK (sum v))) from: t by: g}) 'r) -- (list [7 3] [7 7])
+(at (select {r: (oL (sum v) 4) from: t by: g}) 'r) -- (list [4 3] [4 7])
+;; a lambda called in place in a helper
+(set oI (fn [x] ((fn [z] (reverse z)) x)))
+(at (select {r: (oI (sum v)) from: t by: g}) 'r) -- [3 7]
+;; a condition on a group's value: atoms are each group's pick; where the
+;; arms are vectors of the helper's own, cell g of group g's direct call; on
+;; a group's vector, the direct call, where dev raised type
+(set cA (fn [x] (asc (if (> x 5) 1 x))))
+(at (select {r: (cA (sum v)) from: t by: g}) 'r) -- [3 1]
+(set cB (fn [x] (reverse (if (> x 5) 1 0))))
+(at (select {r: (cB (sum v)) from: t by: g}) 'r) -- [0 1]
+(set cW [20 10])
+(set cV (fn [x] (asc (if (> x 5) cW cW))))
+(at (select {r: (cV (sum v)) from: t by: g}) 'r) -- [10 20]
+(set cL (fn [x] (let y (+ cW 1)) (asc (if (> x 5) y (neg [5 6])))))
+(at (select {r: (cL (sum v)) from: t by: g}) 'r) -- [-5 11]
+(set cT (fn [x] (asc (if (> x 4) x (* x x)))))
+(at (select {r: (cT (first L)) from: tL by: g}) 'r) -- (list [1 4 9] [5 6 7])
+;; what a condition picked, joined, read by take and sorted: cell g of group
+;; g's direct call, (rJ2 3) being [23 13] and (rJ2 7) [27 17]
+(set rF false)
+(set rJ (fn [x] (reverse (+ (if vB vV x) (if rF x vV)))))
+(at (select {r: (rJ (sum v)) from: t by: g}) 'r) -- [40 20]
+(set rJ2 (fn [x] (reverse (+ (if vB vV x) (if rF vV x)))))
+(at (select {r: (rJ2 (sum v)) from: t by: g}) 'r) -- [27 13]
+(set rH (fn [x] (reverse (take (if vB vV x) 2))))
+(at (select {r: (rH (sum v)) from: t by: g}) 'r) -- [20 10]
+(set rH2 (fn [x] (reverse (take (if rF vV x) 2))))
+(at (select {r: (rH2 (sum v)) from: t by: g}) 'r) -- [7 3]
+(set rS (fn [x] (+ (asc (if vB cW x)) (desc (if vB vV x)))))
+(at (select {r: (rS (sum v)) from: t by: g}) 'r) -- [30 30]
+;; the groups' direct calls raise, and so does the select
+(set rO (fn [x] (let y (sums x)) (asc y)))
+(select {r: (rO (sum v)) from: t by: g}) !- type
+;; a head the helper computes
+(set rC (fn [x] (reverse ((at (list neg) 0) x))))
+(at (select {r: (rC (sum v)) from: t by: g}) 'r) -- [-3 -7]
+;; an argument that is not one value per group
+(set rT (fn [x] (take x 3)))
+(at (select {r: (oL (rT (sum v)) 1) from: t by: g}) 'r) -- (list (list 1 [3 3 3]) (list 1 [7 7 7]))
+;; a collection made of the value is each group's, whatever the number of
+;; groups, also when a second helper reverses it or its order is read after
+(set nT (fn [x] (asc (take x 2))))
+(at (select {r: (nT (sum v)) from: t by: g}) 'r) -- (list [3 3] [7 7])
+(at (select {r: (nT (sum v)) from: t6 by: g}) 'r) -- (list [3 3] [7 7] [11 11])
+(set nG (fn [y] (reverse y)))
+(set nH (fn [x] (let y (concat x 9)) (first (nG y))))
+(at (select {r: (+ (sum v) (nH (sum v))) from: t by: g}) 'r) -- [12 16]
+(set nL (fn [x] (let y (+ x (til 3))) (last (nG y))))
+(at (select {r: (nL (sum v)) from: t6 by: g}) 'r) !- domain
+(set nI (fn [y] (if (> (count y) 2) (reverse y) y)))
+(set nJ (fn [x] (let y (+ x (til 3))) (sum (sums (nI y)))))
+(at (select {r: (nJ (sum v)) from: t6 by: g}) 'r) !- domain
+;; where the direct call and dev's reading over the groups part, the direct
+;; call: the error, and one effect for each group; a helper that mixes the
+;; value with a collection of its own, in an elementwise builtin, an if or a
+;; try, keeps dev's answer
+(set w3 (table [v g] (list [1000 2000 3000] [1 2 3])))
+(set wU [3 5 9])
+(set wW [30 10 20])
+(set wN 0)
+(set w1 (fn [x] (asc (+ x (desc wU)))))
+(at (select {r: (w1 (sum v)) from: w3 by: g}) 'r) -- [1009 2005 3003]
+(at (select {r: (asc (+ (sum v) (desc wU))) from: w3 by: g}) 'r) -- [1009 2005 3003]
+(set w2 (fn [x] (asc (if (> x 1500) wW x))))
+(at (select {r: (w2 (sum v)) from: w3 by: g}) 'r) -- [10 20 1000]
+(set w4 (fn [x] (try (asc (distinct x)) wW)))
+(at (select {r: (w4 (sum v)) from: w3 by: g}) 'r) -- [1000 2000 3000]
+(set w5 (fn [x] (asc (distinct (do (set wN (+ wN 1)) x)))))
+(select {r: (w5 (sum v)) from: w3 by: g}) !- type
+(set wN 0)
+(set w6 (fn [x] (do (set wN (+ wN 1)) (asc (if false x wU)))))
+(at (select {r: (w6 (sum v)) from: w3 by: g}) 'r) -- [3 5 9]
+wN -- 1
+;; every other builtin in such a helper works as everywhere, those that sort
+;; inside included: top and bot with a count up to, at and past the length
+(set sT (table [v g] (list [1000 3000 2000] [1 2 3])))
+(set sU [3 1 5])
+(set s0 (fn [x] (let k (first (top sU 3))) (+ (asc x) k)))
+(at (select {r: (s0 (sum v)) from: sT by: g}) 'r) -- [1005 3005 2005]
+(set s1 (fn [x] (let k (first (top sU 3))) (+ (desc x) k)))
+(at (select {r: (s1 (sum v)) from: sT by: g}) 'r) -- [1005 3005 2005]
+(set s2 (fn [x] (let k (first (top sU 3))) (+ (reverse x) k)))
+(at (select {r: (s2 (sum v)) from: sT by: g}) 'r) -- [1005 3005 2005]
+(set s3 (fn [x] (let k (first (top sU 9))) (+ (asc x) k)))
+(at (select {r: (s3 (sum v)) from: sT by: g}) 'r) -- [1005 3005 2005]
+(set s4 (fn [x] (let k (first (top sU 9))) (+ (desc x) k)))
+(at (select {r: (s4 (sum v)) from: sT by: g}) 'r) -- [1005 3005 2005]
+(set s5 (fn [x] (let k (first (top sU 9))) (+ (reverse x) k)))
+(at (select {r: (s5 (sum v)) from: sT by: g}) 'r) -- [1005 3005 2005]
+(set s6 (fn [x] (let k (at (top sU 2) 1)) (+ (asc x) k)))
+(at (select {r: (s6 (sum v)) from: sT by: g}) 'r) -- [1003 2003 3003]
+(set s7 (fn [x] (let k (at (top sU 2) 1)) (+ (desc x) k)))
+(at (select {r: (s7 (sum v)) from: sT by: g}) 'r) -- [3003 2003 1003]
+(set s8 (fn [x] (let k (at (top sU 2) 1)) (+ (reverse x) k)))
+(at (select {r: (s8 (sum v)) from: sT by: g}) 'r) -- [2003 3003 1003]
+(set s9 (fn [x] (let k (first (bot sU 3))) (+ (asc x) k)))
+(at (select {r: (s9 (sum v)) from: sT by: g}) 'r) -- [1001 3001 2001]
+(set s10 (fn [x] (let k (first (bot sU 3))) (+ (desc x) k)))
+(at (select {r: (s10 (sum v)) from: sT by: g}) 'r) -- [1001 3001 2001]
+(set s11 (fn [x] (let k (first (bot sU 3))) (+ (reverse x) k)))
+(at (select {r: (s11 (sum v)) from: sT by: g}) 'r) -- [1001 3001 2001]
+(set s12 (fn [x] (let k (first (bot sU 9))) (+ (asc x) k)))
+(at (select {r: (s12 (sum v)) from: sT by: g}) 'r) -- [1001 3001 2001]
+(set s13 (fn [x] (let k (first (bot sU 9))) (+ (desc x) k)))
+(at (select {r: (s13 (sum v)) from: sT by: g}) 'r) -- [1001 3001 2001]
+(set s14 (fn [x] (let k (first (bot sU 9))) (+ (reverse x) k)))
+(at (select {r: (s14 (sum v)) from: sT by: g}) 'r) -- [1001 3001 2001]
+(set s15 (fn [x] (let k (first (distinct sU))) (+ (asc x) k)))
+(at (select {r: (s15 (sum v)) from: sT by: g}) 'r) -- [1003 3003 2003]
+(set s16 (fn [x] (let k (first (distinct sU))) (+ (desc x) k)))
+(at (select {r: (s16 (sum v)) from: sT by: g}) 'r) -- [1003 3003 2003]
+(set s17 (fn [x] (let k (first (distinct sU))) (+ (reverse x) k)))
+(at (select {r: (s17 (sum v)) from: sT by: g}) 'r) -- [1003 3003 2003]
+(set s18 (fn [x] (let k (first (rank sU))) (+ (asc x) k)))
+(at (select {r: (s18 (sum v)) from: sT by: g}) 'r) -- [1001 3001 2001]
+(set s19 (fn [x] (let k (first (rank sU))) (+ (desc x) k)))
+(at (select {r: (s19 (sum v)) from: sT by: g}) 'r) -- [1001 3001 2001]
+(set s20 (fn [x] (let k (first (rank sU))) (+ (reverse x) k)))
+(at (select {r: (s20 (sum v)) from: sT by: g}) 'r) -- [1001 3001 2001]
+(set s21 (fn [x] (let k (at (iasc sU) 0)) (+ (asc x) k)))
+(at (select {r: (s21 (sum v)) from: sT by: g}) 'r) -- [1001 2001 3001]
+(set s22 (fn [x] (let k (at (iasc sU) 0)) (+ (desc x) k)))
+(at (select {r: (s22 (sum v)) from: sT by: g}) 'r) -- [3001 2001 1001]
+(set s23 (fn [x] (let k (at (iasc sU) 0)) (+ (reverse x) k)))
+(at (select {r: (s23 (sum v)) from: sT by: g}) 'r) -- [2001 3001 1001]
+(set s24 (fn [x] (let k (count (group sU))) (+ (asc x) k)))
+(at (select {r: (s24 (sum v)) from: sT by: g}) 'r) -- [1003 3003 2003]
+(set s25 (fn [x] (let k (count (group sU))) (+ (desc x) k)))
+(at (select {r: (s25 (sum v)) from: sT by: g}) 'r) -- [1003 3003 2003]
+(set s26 (fn [x] (let k (count (group sU))) (+ (reverse x) k)))
+(at (select {r: (s26 (sum v)) from: sT by: g}) 'r) -- [1003 3003 2003]
+(set sm (fn [x] (let k (med sU)) (+ (asc x) k)))
+(at (select {r: (sm (sum v)) from: sT by: g}) 'r) -- [1003.0 3003.0 2003.0]
+;; nothing is evaluated that a group's direct call would not evaluate, nor
+;; ahead of its turn: an operand after a deciding literal, after a guard
+;; that decides for every group or for one, one that raises, under if and try
+(set oN 0)
+(set oH (fn [x] (do (set oN (+ oN 1)) (if (< x 3) (raise 1) (> (reverse x) 0)))))
+(at (select {r: (or true (> (reverse (+ (max v) [10 20])) 0)) from: t6 by: g}) 'r) -- [true true true]
+(at (select {r: (or true (oH (max v))) from: t6 by: g}) 'r) -- [true true true]
+(at (select {r: (and (> (max v) 100) (oH (max v))) from: t6 by: g}) 'r) -- [false false false]
+(at (select {r: (if true (max v) (oH (max v))) from: t6 by: g}) 'r) -- [2 4 6]
+(at (select {r: (try (reverse (max v)) (oH (max v))) from: t6 by: g}) 'r) -- [2 4 6]
+oN -- 0
+(at (select {r: (and (> (max v) 3) (oH (max v))) from: t6 by: g}) 'r) -- [false true true]
+oN -- 2
+(at (select {r: (or (< (max v) 3) (oH (max v))) from: t6 by: g}) 'r) -- [true true true]
+oN -- 4
+(at (select {r: (and (> (max v) 3) (> (min v) 3) (oH (max v))) from: t6 by: g}) 'r) -- [false false true]
+(at (select {r: (if (> (max v) 3) (oH (max v)) false) from: t6 by: g}) 'r) -- [false true true]
+oN -- 7
+(at (select {r: (+ 1 (try (+ 0 (oH (max v))) 5)) from: t6 by: g}) 'r) -- [6 2 2]
+(try (select {r: (or (> (max v) 3) (oH (max v))) from: t6 by: g}) (fn [e] e)) -- 1
+;; a vector in such an operand is matched to the groups, or a length error
+;; when a group reaches it
+(at (select {r: (or (> (max v) 100) (> (reverse (+ (max v) [10 20 30])) 14)) from: t6 by: g}) 'r) -- [false true true]
+(select {r: (or (> (max v) 100) (> (reverse (+ (max v) [10 20])) 14)) from: t6 by: g}) -- (table [g r] (list [1 2 3] (list [true false] [true false] [true true])))
+;; calls run in the order written
+(set oL 0)
+(set o1 (fn [x] (do (set oL (+ (* oL 10) 1)) x)))
+(set o3 (fn [x] (do (set oL (+ (* oL 10) 2)) (asc x))))
+(at (select {r: (+ (o1 (sum v)) (o3 (sum v))) from: t6 by: g}) 'r) -- [6 14 22]
+oL -- 1222
+;; a helper of one statement over I64 and F64 values is evaluated over the
+;; groups at once, and gives what its group calls give (the twin with a let)
+(set pT (table [g i f] (list [1 2 3 4 5] [0Nl 5 -7 9223372036854775807 0] [0.1 0Nf 1e308 -0.0 2.5])))
+(set pS (fn [x z] (- (* (reverse x) 3) (/ (abs z) (neg (asc x))))))
+(set pG (fn [x z] (let q 0) (- (* (reverse x) 3) (/ (abs z) (neg (asc x))))))
+(== (at (select {r: (pS (first i) (first f)) from: pT by: g}) 'r) (at (select {r: (pG (first i) (first f)) from: pT by: g}) 'r)) -- [true true true true true]
+(== (at (select {r: (pS (first f) (first i)) from: pT by: g}) 'r) (at (select {r: (pG (first f) (first i)) from: pT by: g}) 'r)) -- [true true true true true]
+;; a helper that rebinds itself, another helper or a global vector while the
+;; output runs: the call keeps the function and the vector it was reached
+;; with, taken before its arguments run, as the direct call takes them
+(set zF (fn [x] (do (set zF neg) (reverse x))))
+(at (select {r: (zF (sum v)) from: t by: g}) 'r) -- [3 7]
+(set zA (fn [x] (do (set zB neg) (reverse x))))
+(set zB (fn [x] (+ 100 (asc x))))
+(at (select {r: (+ (zA (sum v)) (zB (sum v))) from: t by: g}) 'r) -- [0 0]
+(set zB (fn [x] (+ 100 (asc x))))
+(select {r: (zA (sum v)) s: (zB (sum v)) from: t by: g}) -- (table [g r s] (list [1 2] [3 7] [-3 -7]))
+(set zM (fn [x] (+ 100 (reverse x))))
+(set zW (fn [x] (do (set zM 7) (asc x))))
+(zM (zW 3)) -- 103
+(set zM (fn [x] (+ 100 (reverse x))))
+(at (select {r: (zM (zW (sum v))) from: t by: g}) 'r) -- [103 107]
+(set zM (fn [x] (+ 100 (reverse x))))
+(set zD (fn [x] (do (del zM) (asc x))))
+(at (select {r: (zM (zD (sum v))) from: t by: g}) 'r) -- [103 107]
+(set zV (+ [10 20] 0))
+(set zU (fn [x] (do (set zV 0) (asc x))))
+(at (select {r: (or (> (zU (sum v)) 100) (> (reverse (+ zV (max v))) 13)) from: t by: g}) 'r) -- [false true]
+(set zC ((fn [k] (fn [x] (do (set zC neg) (+ k (reverse x))))) (+ [10 20] 0)))
+(at (select {r: (zC (sum v)) from: t by: g}) 'r) -- (list [13 23] -7)
+(set zH (fn [x] (do (set zH neg) (raise 1) (reverse x))))
+(at (select {r: (try (+ 1 (zH (sum v))) (do (set zH 0) 5)) from: t by: g}) 'r) -- [5 5]
+;; one value for each group, of several types
+(set yM (fn [x] (if (> x 5) (reverse x) 'lo)))
+(at (select {r: (yM (sum v)) from: t by: g}) 'r) -- (list 'lo 7)
+;; a form is taken when it is reached too, by a builtin's name or an alias
+;; the helper rebinds or deletes meanwhile
+(set yS and)
+(set yR reverse)
+(set yH (fn [x] (do (set and neg) (> (reverse x) 0))))
+(at (select {r: (and (yH (sum v)) (yH (max v))) from: t by: g}) 'r) -- [true true]
+(set and yS)
+(set yH (fn [x] (do (set and 7) (> (reverse x) 0))))
+(at (select {r: (not (and (> (sum v) 0) (yH (max v)))) from: t by: g}) 'r) -- [false false]
+(set and yS)
+(set yH (fn [x] (do (set reverse neg) (asc x))))
+(at (select {r: (reverse (yH (sum v))) from: t by: g}) 'r) -- [3 7]
+(set reverse yR)
+(set yA and)
+(set yH (fn [x] (do (set yA neg) (> (reverse x) 0))))
+(at (select {r: (yA (yH (sum v)) (yH (max v))) from: t by: g}) 'r) -- [true true]
+(set yA or)
+(set yH (fn [x] (do (del yA) (> (reverse x) 9))))
+(at (select {r: (yA (yH (sum v)) (yH (max v))) from: t by: g}) 'r) -- [false false]
+(set yI if)
+(set yH (fn [x] (do (set yI neg) (asc x))))
+(at (select {r: (yI (> (yH (sum v)) 5) 1 (yH (max v))) from: t by: g}) 'r) -- [2 1]
+;; a condition that picks a vector for some groups and one value for others
+;; gives each group's, wherever the verb is
+(set xT (table [v g] (list [1000 2000 3000] [1 2 3])))
+(set xW [30 10 20])
+(set x1 (fn [x] (if (> x 2500) xW (asc x))))
+(at (select {r: (x1 (sum v)) from: xT by: g}) 'r) -- [1000 2000 20]
+(set x2 (fn [x] (asc (if (> x 2500) xW x))))
+(at (select {r: (x2 (sum v)) from: xT by: g}) 'r) -- [20 1000 2000]
+(set x3 (fn [x] (if (> x 2500) (list 1 2) (asc x))))
+(at (select {r: (x3 (sum v)) from: xT by: g}) 'r) !- type
+;; over no group no call raises
+(set x4 (fn [x] (asc (distinct x))))
+(at (select {r: (x4 (sum v)) from: xT where: (> g 9) by: g}) 'r) -- []
+(at (select {r: (x4 (sum v)) from: (take xT 0) by: g}) 'r) -- []
+(select {r: (x4 (sum v)) from: xT by: g}) !- type
+;; each builtin a plain helper may name (plain_builtin) against the same
+;; helper run per group, which an effect makes it, over nulls, the limits,
+;; huge, tiny and negative-zero values and mixes of type
+(set vT (table [g i f j h b] (list [1 2 3 4 5 6 7 8] [0Nl 1 -7 9223372036854775807 -9223372036854775807 0 3037000500 5] [0.1 0Nf 1e308 -0.0 -2.5 1e-320 -1e308 3.0] [5 0 0Nl -1 2 9223372036854775807 7 -3] [-0.0 2.5 0.0 1e308 0Nf -1.5 0.1 7.0] [true false true false true false true false])))
+(set vQ 0)
+(set vS (fn [a b] (and (== (type a) (type b)) (== (format "%" a) (format "%" b)) (== 0 (count (where (!= a b)))))))
+(set vA (fn [x z] (let y 1) (+ (asc x) z)))
+(set vB (fn [x z] (do (set vQ 1) (+ (asc x) z))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (- (asc x) z)))
+(set vB (fn [x z] (do (set vQ 1) (- (asc x) z))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (* (asc x) z)))
+(set vB (fn [x z] (do (set vQ 1) (* (asc x) z))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (/ (asc x) z)))
+(set vB (fn [x z] (do (set vQ 1) (/ (asc x) z))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (% (asc x) z)))
+(set vB (fn [x z] (do (set vQ 1) (% (asc x) z))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (div (asc x) z)))
+(set vB (fn [x z] (do (set vQ 1) (div (asc x) z))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (pow (asc x) z)))
+(set vB (fn [x z] (do (set vQ 1) (pow (asc x) z))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (== (asc x) z)))
+(set vB (fn [x z] (do (set vQ 1) (== (asc x) z))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (!= (asc x) z)))
+(set vB (fn [x z] (do (set vQ 1) (!= (asc x) z))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (< (asc x) z)))
+(set vB (fn [x z] (do (set vQ 1) (< (asc x) z))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (<= (asc x) z)))
+(set vB (fn [x z] (do (set vQ 1) (<= (asc x) z))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (> (asc x) z)))
+(set vB (fn [x z] (do (set vQ 1) (> (asc x) z))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (>= (asc x) z)))
+(set vB (fn [x z] (do (set vQ 1) (>= (asc x) z))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (max (asc x) z)))
+(set vB (fn [x z] (do (set vQ 1) (max (asc x) z))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (min (asc x) z)))
+(set vB (fn [x z] (do (set vQ 1) (min (asc x) z))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (neg (asc x))))
+(set vB (fn [x z] (do (set vQ 1) (neg (asc x)))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (abs (asc x))))
+(set vB (fn [x z] (do (set vQ 1) (abs (asc x)))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (not (asc x))))
+(set vB (fn [x z] (do (set vQ 1) (not (asc x)))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (sqrt (asc x))))
+(set vB (fn [x z] (do (set vQ 1) (sqrt (asc x)))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (floor (asc x))))
+(set vB (fn [x z] (do (set vQ 1) (floor (asc x)))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (ceil (asc x))))
+(set vB (fn [x z] (do (set vQ 1) (ceil (asc x)))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (round (asc x))))
+(set vB (fn [x z] (do (set vQ 1) (round (asc x)))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (signum (asc x))))
+(set vB (fn [x z] (do (set vQ 1) (signum (asc x)))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (exp (asc x))))
+(set vB (fn [x z] (do (set vQ 1) (exp (asc x)))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (log (asc x))))
+(set vB (fn [x z] (do (set vQ 1) (log (asc x)))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (sin (asc x))))
+(set vB (fn [x z] (do (set vQ 1) (sin (asc x)))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (cos (asc x))))
+(set vB (fn [x z] (do (set vQ 1) (cos (asc x)))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (tan (asc x))))
+(set vB (fn [x z] (do (set vQ 1) (tan (asc x)))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (reciprocal (asc x))))
+(set vB (fn [x z] (do (set vQ 1) (reciprocal (asc x)))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (as 'I64 (asc x))))
+(set vB (fn [x z] (do (set vQ 1) (as 'I64 (asc x)))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+(set vA (fn [x z] (let y 1) (as 'F64 (asc x))))
+(set vB (fn [x z] (do (set vQ 1) (as 'F64 (asc x)))))
+(vS (try (at (select {r: (vA (first i) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first j)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first f) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first f) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first i) (first h)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first i) (first h)) from: vT by: g}) 'r) [0])) -- true
+(vS (try (at (select {r: (vA (first b) (first j)) from: vT by: g}) 'r) [0]) (try (at (select {r: (vB (first b) (first j)) from: vT by: g}) 'r) [0])) -- true
+;; a let in a plain helper binds a new name; one that binds a name twice,
+;; hides a parameter, a builtin or a global, is read as a call's head, or has
+;; an effect or a value that is not plain runs per group: the direct call
+(set wG 100)
+(set w1 (fn [x] (let y (+ x 1)) (let z (* y 2)) (- (reverse z) y)))
+(at (select {r: (w1 (sum v)) from: t by: g}) 'r) -- [4 8]
+(set w2 (fn [x] (let y (+ x 1)) (let y (* y 2)) (reverse y)))
+(at (select {r: (w2 (sum v)) from: t by: g}) 'r) -- [8 16]
+(set w3 (fn [x] (let x (+ x 1)) (reverse x)))
+(at (select {r: (w3 (sum v)) from: t by: g}) 'r) -- [4 8]
+(set w4 (fn [x] (let neg (+ x 1)) (reverse (- neg 1))))
+(at (select {r: (w4 (sum v)) from: t by: g}) 'r) -- [3 7]
+(set w5 (fn [x] (let y (+ x wG)) (let wG y) (reverse (+ wG 1))))
+(at (select {r: (w5 (sum v)) from: t by: g}) 'r) -- [104 108]
+(set w6 (fn [x] (let y neg) (y (reverse x))))
+(at (select {r: (w6 (sum v)) from: t by: g}) 'r) -- [-3 -7]
+(set wN 0)
+(set w7 (fn [x] (let y (do (set wN (+ wN 1)) x)) (reverse y)))
+(at (select {r: (w7 (sum v)) from: t by: g}) 'r) -- [3 7]
+wN -- 2
+(set w8 (fn [x] (let y (if (> x 5) 1 x)) (reverse (+ y 1))))
+(at (select {r: (w8 (sum v)) from: t by: g}) 'r) -- [4 2]
+;; a vector matched to the groups is taken a cell at a time as each group
+;; ends: the peak is within a small factor of the answer, not its square
+(set pN 2000)
+(set pT2 (table [a g] (list (til pN) (til pN))))
+(set pU (til pN))
+(set pk1 (fn [x] (+ (asc x) pU)))
+(set pk2 (fn [x] (asc (as 'F64 (+ x pU)))))
+(set pk3 (fn [x] (if (> x 5) (+ (asc x) pU) (+ x pU))))
+(== (at (select {r: (pk1 (sum a)) from: pT2 by: g}) 'r) (* 2 pU)) -- (== pU pU)
+(< (at (.mem.ts (select {r: (pk1 (sum a)) from: pT2 by: g})) 'peak-live-bytes) (* 50 (* 8 pN))) -- true
+(< (at (.mem.ts (select {r: (pk2 (sum a)) from: pT2 by: g})) 'peak-live-bytes) (* 50 (* 8 pN))) -- true
+(< (at (.mem.ts (select {r: (pk3 (sum a)) from: pT2 by: g})) 'peak-live-bytes) (* 50 (* 8 pN))) -- true
+;; a group of another shape after cells were taken: the groups' own values
+(set pk4 (fn [x] (if (> x 2500) (asc x) xW)))
+(at (select {r: (pk4 (sum v)) from: xT by: g}) 'r) -- [30 10 3000]
+(set pk5 (fn [x] (if (> x 2500) [1 2] (+ (asc x) xW))))
+(at (select {r: (pk5 (sum v)) from: xT by: g}) 'r) !- length
+(set pkN 0)
+(set pk6 (fn [x] (do (set pkN (+ pkN 1)) (if (> x 2500) (asc x) xW))))
+(at (select {r: (pk6 (sum v)) from: xT by: g}) 'r) -- [30 10 3000]
+pkN -- 1
+;; a let that hides a global the body does not read keeps the fast path
+(set wY 7)
+(set w9 (fn [x] (let wY (+ x 1)) (reverse (* wY 2))))
+(at (select {r: (w9 (sum v)) from: t by: g}) 'r) -- [8 16]
+;; a helper that mixes the group's value with its own vector as long as the
+;; groups is read once over the groups, as before, whatever else it does; the
+;; same calls written in the output match the vector to the groups (#2137)
+(set mU [10 20 30])
+(set mT (table [v g d] (list [300 100 200] [1 2 3] [2024.01.03 2024.01.01 2024.01.02])))
+(set mN 0)
+(at (select {r: (+ (asc (sum v)) mU) from: mT by: g}) 'r) -- [310 120 230]
+(set mF (fn [x] (+ (asc x) mU)))
+(at (select {r: (mF (sum v)) from: mT by: g}) 'r) -- [110 220 330]
+(set mF (fn [x] (do (set mN (+ mN 1)) (+ (asc x) mU))))
+(at (select {r: (mF (sum v)) from: mT by: g}) 'r) -- [110 220 330]
+(set mF (fn [x] (if (> x 0) (+ (asc x) mU) 0)))
+(at (select {r: (mF (sum v)) from: mT by: g}) 'r) -- [110 220 330]
+(at (select {r: (+ (reverse (sum v)) mU) from: mT by: g}) 'r) -- [310 120 230]
+(set mF (fn [x] (+ (reverse x) mU)))
+(at (select {r: (mF (sum v)) from: mT by: g}) 'r) -- [210 120 330]
+(set mF (fn [x] (do (set mN (+ mN 1)) (+ (reverse x) mU))))
+(at (select {r: (mF (sum v)) from: mT by: g}) 'r) -- [210 120 330]
+(set mF (fn [x] (if (> x 0) (+ (reverse x) mU) 0)))
+(at (select {r: (mF (sum v)) from: mT by: g}) 'r) -- [210 120 330]
+(at (select {r: (asc (+ (sum v) mU)) from: mT by: g}) 'r) -- [310 120 230]
+(set mF (fn [x] (asc (+ x mU))))
+(at (select {r: (mF (sum v)) from: mT by: g}) 'r) -- [120 230 310]
+(set mF (fn [x] (do (set mN (+ mN 1)) (asc (+ x mU)))))
+(at (select {r: (mF (sum v)) from: mT by: g}) 'r) -- [120 230 310]
+(set mF (fn [x] (if (> x 0) (asc (+ x mU)) 0)))
+(at (select {r: (mF (sum v)) from: mT by: g}) 'r) -- [120 230 310]
+(at (select {r: (reverse (+ (sum v) mU)) from: mT by: g}) 'r) -- [310 120 230]
+(set mF (fn [x] (reverse (+ x mU))))
+(at (select {r: (mF (sum v)) from: mT by: g}) 'r) -- [230 120 310]
+(set mF (fn [x] (do (set mN (+ mN 1)) (reverse (+ x mU)))))
+(at (select {r: (mF (sum v)) from: mT by: g}) 'r) -- [230 120 310]
+(set mF (fn [x] (if (> x 0) (reverse (+ x mU)) 0)))
+(at (select {r: (mF (sum v)) from: mT by: g}) 'r) -- [230 120 310]
+(at (select {r: (asc (+ (sum v) (desc mU))) from: mT by: g}) 'r) -- [330 120 210]
+(set mF (fn [x] (asc (+ x (desc mU)))))
+(at (select {r: (mF (sum v)) from: mT by: g}) 'r) -- [120 210 330]
+(set mF (fn [x] (do (set mN (+ mN 1)) (asc (+ x (desc mU))))))
+(at (select {r: (mF (sum v)) from: mT by: g}) 'r) -- [120 210 330]
+(set mF (fn [x] (if (> x 0) (asc (+ x (desc mU))) 0)))
+(at (select {r: (mF (sum v)) from: mT by: g}) 'r) -- [120 210 330]
+mN -- 5
+(set mC ((fn [k] (fn [x] (reverse (+ x k)))) [10 20 30]))
+;; an output that calls a closure is each group's direct call (#2202)
+(at (select {r: (mC (sum v)) from: mT by: g}) 'r) -- (list [330 320 310] [130 120 110] [230 220 210])
+(set mL (fn [x] (let u mU) (do (set mN 0) (reverse (+ x u)))))
+(at (select {r: (mL (sum v)) from: mT by: g}) 'r) -- [230 120 310]
+(set mI (fn [x] (+ x mU)))
+(set mJ (fn [x] (try (reverse (mI x)) 0)))
+(at (select {r: (mJ (sum v)) from: mT by: g}) 'r) -- [230 120 310]
+(set mD (fn [x] (reverse (+ x (as 'I32 [1 2 3])))))
+(set mE (fn [x] (reverse (+ x [1 2 3]))))
+(at (select {r: (mE (first d)) from: mT by: g}) 'r) -- [2024.01.05 2024.01.03 2024.01.04]
+;; so at 10,000 groups, at dev's cost: each group's call making the vector
+;; allocated 10 GB
+(set sT2 (table [a g] (list (til 10000) (til 10000))))
+(set sU2 (til 10000))
+(set sN 0)
+(set sF (fn [x] (asc (+ x sU2))))
+(set sE (fn [x] (do (set sN 1) (asc (+ x sU2)))))
+(== (at (select {r: (sF (sum a)) from: sT2 by: g}) 'r) (* 2 sU2)) -- (== sU2 sU2)
+(== (at (select {r: (sE (sum a)) from: sT2 by: g}) 'r) (* 2 sU2)) -- (== sU2 sU2)
+(< (at (.mem.ts (select {r: (sF (sum a)) from: sT2 by: g})) 'allocated-bytes) 100000000) -- true
+(< (at (.mem.ts (select {r: (sE (sum a)) from: sT2 by: g})) 'allocated-bytes) 100000000) -- true
+;; a helper it calls reads its own free names, not the caller's
+(set kT (table [v g] (list [100 200 300] [1 2 3])))
+(set kk 1000)
+(set kf neg)
+(set kI (fn [x] (+ (+ x mU) kk)))
+(set kO (fn [kk] (do (asc (kI kk)))))
+(at (select {r: (kO (sum v)) from: kT by: g}) 'r) -- [1110 1220 1330]
+(set kO (fn [x] (let kk 5) (do (asc (+ kk (kI x))))))
+(at (select {r: (kO (sum v)) from: kT by: g}) 'r) -- [1115 1225 1335]
+(set kI (fn [x] (kf (+ x mU))))
+(set kO (fn [x] (let kf abs) (do (asc (kI x)))))
+(at (select {r: (kO (sum v)) from: kT by: g}) 'r) -- [-330 -220 -110]
+(set kI (fn [x] (+ (+ x mU) kk)))
+(set kM (fn [kk] (do (reverse (kI (+ kk 1))))))
+(set kO (fn [kk] (let y (* kk 2)) (do (desc (kM y)))))
+(at (select {r: (kO (sum v)) from: kT by: g}) 'r) -- [1631 1421 1211]
+;; nor those of a lambda in place, which is each group's direct call, or of
+;; a do in the query
+(set kI (fn [x] (+ (+ x mU) kk)))
+(set kO (fn [x] (do (asc (kI x)))))
+(at (select {r: ((fn [kk] (kO kk)) (sum v)) from: kT by: g}) 'r) -- (list [1110 1120 1130] [1210 1220 1230] [1310 1320 1330])
+(at (select {r: ((fn [kk] (asc (kI kk))) (sum v)) from: kT by: g}) 'r) -- (list [1110 1120 1130] [1210 1220 1230] [1310 1320 1330])
+(at (select {r: (do (let kk 7) (kO (sum v))) from: kT by: g}) 'r) -- [1110 1220 1330]
+(at (select {r: (do (let kk 7) (+ kk (kO (sum v)))) from: kT by: g}) 'r) -- [1117 1227 1337]
+(at (update {r: (do (let kk 7) (kO (sum v))) from: kT by: g}) 'r) -- [1110 1220 1330]
+(set kC ((fn [kk mU] (fn [x] (do (asc (+ (+ x mU) kk))))) 4 [1 2 3]))
+(set kO (fn [kk] (do (asc (+ kk (kC kk))))))
+(at (select {r: (kO (sum v)) from: kT by: g}) 'r) -- (list [205 206 207] [405 406 407] [605 606 607])
+;; the vector is the one the name holds when it is read: one the helper has
+;; just set, or a helper it calls has
+(set wU [0 0])
+(set wF false)
+(set wH (fn [x] (set wU [10 20]) (asc (+ x wU))))
+(at (select {r: (wH (sum v)) from: t by: g}) 'r) -- [13 27]
+(set wU [0 0])
+(set wS (fn [z] (set wU (+ wU 5))))
+(set wH (fn [x] (wS 0) (asc (+ x wU))))
+(at (select {r: (wH (sum v)) from: t by: g}) 'r) -- [8 12]
+(set wU [0 0])
+(set wH (fn [x] (do (wS 0) (asc (+ x wU)))))
+(at (select {r: (wH (sum v)) from: t by: g}) 'r) -- [8 12]
+(set wU [0 0])
+(set wH (fn [x] (do (set wU [10 20]) (asc (+ x wU)))))
+(at (select {r: (wH (sum v)) from: t by: g}) 'r) -- [13 27]
+(set wU [0 0])
+(set wH (fn [x] (do (try (raise 1) (fn [e] (set wU [10 20]))) (asc (+ x wU)))))
+(at (select {r: (wH (sum v)) from: t by: g}) 'r) -- [13 27]
+(set wU [0 0])
+(set wH (fn [x] (do (and (> x 5) (set wU [10 20])) (asc (+ x wU)))))
+(at (select {r: (wH (sum v)) from: t by: g}) 'r) -- [13 27]
+(set wU [0 0])
+(set wH (fn [x] (do (or (> x 5) (set wU [10 20])) (asc (+ x wU)))))
+(at (select {r: (wH (sum v)) from: t by: g}) 'r) -- [13 27]
+(set wH (fn [x] (do (let u [10 20]) (try (do (let u [0 0]) (raise 1)) 0) (asc (+ x u)))))
+(at (select {r: (wH (sum v)) from: t by: g}) 'r) -- [13 27]
+(set wH (fn [x] (do (let u [10 20]) (and (> x 5) (let u [5 5])) (asc (+ x u)))))
+(at (select {r: (wH (sum v)) from: t by: g}) 'r) -- [8 12]
+;; a let in an arm binds when the arm is taken, one in a do ends with it
+(set wH (fn [x] (let u [10 20]) (if wF (let u [0 0]) 0) (asc (+ x u))))
+(at (select {r: (wH (sum v)) from: t by: g}) 'r) -- [13 27]
+(set wH (fn [x] (let u [10 20]) (if (> x 5) (let u [0 0]) 0) (asc (+ x u))))
+(at (select {r: (wH (sum v)) from: t by: g}) 'r) -- [3 7]
+(set wU [10 20])
+(set wH (fn [x] (do (let wU [0 0]) 1) (asc (+ x wU))))
+(at (select {r: (wH (sum v)) from: t by: g}) 'r) -- [13 27]
+;; a vector handed on to another helper is still its caller's own
+(set wA (fn [x y] (do (reverse (+ x y)))))
+(set wH (fn [x] (wA x [10 20])))
+(at (select {r: (wH (sum v)) from: t by: g}) 'r) -- [27 13]
+;; so for a recursive helper, alike at any depth
+(set rT (table [v g] (list [1000 2000 3000] [1 2 3])))
+(set rU [3 9 5])
+(set rf (fn [a k] (if (> k 0) (rf a (- k 1)) (reverse (+ a rU)))))
+(at (select {r: (rf (sum v) 0) from: rT by: g}) 'r) -- [3005 2009 1003]
+(at (select {r: (rf (sum v) 8) from: rT by: g}) 'r) -- [3005 2009 1003]
+(at (select {r: (rf (sum v) 9) from: rT by: g}) 'r) -- [3005 2009 1003]
+(at (select {r: (rf (sum v) 20) from: rT by: g}) 'r) -- [3005 2009 1003]
+(at (select {r: (rf (sum v) 200) from: rT by: g}) 'r) -- [3005 2009 1003]
+(set rp (fn [a k] (if (> k 0) (rq a (- k 1)) (reverse (+ a rU)))))
+(set rq (fn [a k] (if (> k 0) (rp a (- k 1)) (+ a rU))))
+(at (select {r: (rp (sum v) 8) from: rT by: g}) 'r) -- [3005 2009 1003]
+(at (select {r: (rp (sum v) 9) from: rT by: g}) 'r) -- [1003 2009 3005]
+;; and one that calls itself eight times in an arm that never runs
+(set rn (fn [a k] (if (> k 0) (+ (+ (+ (rn a (- k 1)) (rn a (- k 1))) (+ (rn a (- k 1)) (rn a (- k 1)))) (+ (+ (rn a (- k 1)) (rn a (- k 1))) (+ (rn a (- k 1)) (rn a (- k 1))))) (reverse (+ a rU)))))
+(at (select {r: (rn (sum v) 0) from: rT by: g}) 'r) -- [3005 2009 1003]
+(< (at (.mem.ts (select {r: (rn (sum v) 0) from: rT by: g})) 'allocated-bytes) 1000000) -- true
+;; one helper called twice, its own vector in another place each time
+(set rh (fn [a b] (reverse (+ a b))))
+(set rw (fn [a] (+ (rh a rU) (rh rU a))))
+(at (select {r: (rw (sum v)) from: rT by: g}) 'r) -- [6010 4018 2006]
+(set rw (fn [a] (list (rh a rU) (rh a a))))
+(at (select {r: (rw (sum v)) from: rT by: g}) 'r) !- domain
+;; a lambda written in place as a named helper
+(set rl (fn [a] ((fn [x z] (reverse (+ x z))) a rU)))
+(at (select {r: (rl (sum v)) from: rT by: g}) 'r) -- [3005 2009 1003]
+;; one that reads its helper's argument is a closure: the direct call (#2202)
+(set rl (fn [a] ((fn [z] (reverse (+ a z))) rU)))
+(at (select {r: (rl (sum v)) from: rT by: g}) 'r) -- (list [1005 1009 1003] [2005 2009 2003] [3005 3009 3003])
+(set rl (fn [a] ((fn [rU] (reverse (+ rU 1))) a)))
+(at (select {r: (rl (sum v)) from: rT by: g}) 'r) -- [1001 2001 3001]
+;; self with the arguments in other places
+(set rs (fn [a b k] (if (> k 0) (self b a 0) (reverse (+ a b)))))
+(at (select {r: (rs (sum v) rU 1) from: rT by: g}) 'r) -- [3005 2009 1003]
+(set rs (fn [a] ((fn [z k] (if (> k 0) (self (* 2 z) 0) (reverse (+ z rU)))) a 1)))
+(at (select {r: (rs (sum v)) from: rT by: g}) 'r) -- [6005 4009 2003]
+(set rs (fn [a self] (reverse (+ a self))))
+(at (select {r: (rs (sum v) rU) from: rT by: g}) 'r) -- [3005 2009 1003]
+;; the shape is told from the vectors' lengths when the call is reached: over
+;; 7 groups as long as the vector dev's answer, over 6 its length error
+(set s7 (table [v g] (list [70 10 60 20 50 30 40] (til 7))))
+(set sU7 [1 2 3 4 5 6 7])
+(set sM (fn [x] (reverse (+ x sU7))))
+(at (select {r: (sM (sum v)) from: s7 by: g}) 'r) -- [47 36 55 24 63 12 71]
+(at (select {r: (reverse (+ (sum v) sU7)) from: s7 by: g}) 'r) -- [71 12 63 24 55 36 47]
+(select {r: (sM (sum v)) from: s7 by: g where: (< g 6)}) !- length
+;; a parameter named as a builtin is no builtin, and one vector the helper only
+;; picks or reads alone is mixed with nothing
+(set sP (fn [x +] (asc x)))
+(at (select {r: (sP (sum v) sU7) from: s7 by: g}) 'r) -- [70 10 60 20 50 30 40]
+(set sP (fn [x] (+ (reverse x) (first (reverse sU7)))))
+(at (select {r: (sP (sum v)) from: s7 by: g}) 'r) -- [77 17 67 27 57 37 47]
+
+;; the group's value beside a collection of the helper's own, however it is
+;; spelled, as on dev, in a select and an update; nothing runs twice: kN counts
+;; the effects of a try's handler; then helpers that run once per group
+(set kT (table [g v] (list [1 1 2 3] [100 200 100 200])))
+(set kU [10 20 30])
+(set kW [30 10 20])
+(set kL (list 10 20 30))
+(set kG (fn [] kU))
+(set kN 0)
+(set kB (fn [e] (do (set kN (+ kN 1)) 5)))
+(set kH (fn [x] (reverse (+ x (til 3)))))
+(set kN 0)
+(at (select {r: (kH (sum v)) from: kT by: g}) 'r) -- [202 101 300]
+(set kN 0)
+(at (update {r: (kH (sum v)) from: kT by: g}) 'r) -- [202 202 101 300]
+(set kH (fn [x] (reverse (+ x (take kU 3)))))
+(set kN 0)
+(at (select {r: (kH (sum v)) from: kT by: g}) 'r) -- [230 120 310]
+(set kN 0)
+(at (update {r: (kH (sum v)) from: kT by: g}) 'r) -- [230 230 120 310]
+(set kH (fn [x] (reverse (+ x (kG)))))
+(set kN 0)
+(at (select {r: (kH (sum v)) from: kT by: g}) 'r) -- [230 120 310]
+(set kN 0)
+(at (update {r: (kH (sum v)) from: kT by: g}) 'r) -- [230 230 120 310]
+(set kH (fn [x] (reverse (+ x kL))))
+(set kN 0)
+(at (select {r: (kH (sum v)) from: kT by: g}) 'r) -- [230 120 310]
+(set kN 0)
+(update {r: (kH (sum v)) from: kT by: g}) !- length
+(set kH (fn [x] (try (reverse (distinct x)) kW)))
+(set kN 0)
+(at (select {r: (kH (sum v)) from: kT by: g}) 'r) -- [200 100 300]
+(set kN 0)
+(at (update {r: (kH (sum v)) from: kT by: g}) 'r) -- [200 200 100 300]
+(set kH (fn [x] (reverse (try x kW))))
+(set kN 0)
+(at (select {r: (kH (sum v)) from: kT by: g}) 'r) -- [200 100 300]
+(set kN 0)
+(at (update {r: (kH (sum v)) from: kT by: g}) 'r) -- [300 300 100 200]
+(set kH (fn [x] (asc (if (> x 150) kW x))))
+(set kN 0)
+(at (select {r: (kH (sum v)) from: kT by: g}) 'r) -- [20 30 100]
+(set kN 0)
+(at (update {r: (kH (sum v)) from: kT by: g}) 'r) -- [20 20 30 100]
+(set kH (fn [x] (asc (if true kW x))))
+(set kN 0)
+(at (select {r: (kH (sum v)) from: kT by: g}) 'r) -- [10 20 30]
+(set kN 0)
+(at (update {r: (kH (sum v)) from: kT by: g}) 'r) -- [10 10 20 30]
+(set kH (fn [x] (+ (asc x) (at kU 0))))
+(set kN 0)
+(at (select {r: (kH (sum v)) from: kT by: g}) 'r) -- [110 210 310]
+(set kN 0)
+(at (update {r: (kH (sum v)) from: kT by: g}) 'r) -- [310 310 110 210]
+(set kH (fn [x] (reverse (concat (try (raise 'a) kB) (+ x [1 2])))))
+(set kN 0)
+(select {r: (kH (sum v)) from: kT by: g}) !- length
+kN -- 1
+(set kN 0)
+(update {r: (kH (sum v)) from: kT by: g}) !- length
+kN -- 1
+(set kH (fn [x] (if (> x 150) (reverse (+ x (til 3))) (reverse (try (+ x 'a) kB)))))
+(set kN 0)
+(at (select {r: (kH (sum v)) from: kT by: g}) 'r) -- [202 5 300]
+kN -- 1
+(set kN 0)
+(update {r: (kH (sum v)) from: kT by: g}) !- length
+kN -- 0
+(set kH (fn [x] (reverse (try (+ x 'a) kB))))
+(set kN 0)
+(at (select {r: (kH (sum v)) from: kT by: g}) 'r) -- [5 5 5]
+kN -- 3
+(set kN 0)
+(at (update {r: (kH (sum v)) from: kT by: g}) 'r) -- [5 5 5 5]
+kN -- 3
+(set kH (fn [x] (asc (do (set kN (+ kN 1)) x))))
+(set kN 0)
+(at (select {r: (kH (sum v)) from: kT by: g}) 'r) -- [300 100 200]
+kN -- 3
+(set kN 0)
+(at (update {r: (kH (sum v)) from: kT by: g}) 'r) -- [300 300 100 200]
+kN -- 3
+(set kH (fn [x] (asc (take x 3))))
+(set kN 0)
+(at (select {r: (kH (sum v)) from: kT by: g}) 'r) -- (list [300 300 300] [100 100 100] [200 200 200])
+(set kN 0)
+(update {r: (kH (sum v)) from: kT by: g}) !- length
+(set kH (fn [x] (asc (distinct x))))
+(set kN 0)
+(select {r: (kH (sum v)) from: kT by: g}) !- type
+(set kN 0)
+(update {r: (kH (sum v)) from: kT by: g}) !- type
+(set kH (fn [x] (set kN 5) (reverse (+ x kU))))
+(set kN 0)
+(at (select {r: (kH (sum v)) from: kT by: g}) 'r) -- [310 120 230]
+kN -- 5
+(set kN 0)
+(at (update {r: (kH (sum v)) from: kT by: g}) 'r) -- [310 310 120 230]
+kN -- 5
+
+;; an output that calls a helper of that shape anywhere is dev's whole, in its
+;; value, its error and its effects; the other outputs are not affected
+(set mT (table [v g] (list [2 1] [1 2])))
+(set mU [10 20])
+(set mN 0)
+(set mK (fn [x] (reverse (+ x mU))))
+(set mF (fn [x] (do (set mN (+ mN 1)) (reverse x))))
+(at (select {r: (+ (mK (sum v)) (reverse (sum v))) from: mT by: g}) 'r) -- [22 14]
+(at (select {r: (+ (reverse (sum v)) (mK (sum v))) from: mT by: g}) 'r) -- [22 14]
+(at (select {r: (reverse (mK (sum v))) from: mT by: g}) 'r) -- [12 21]
+(at (select {r: (+ (mK (sum v)) (mF (sum v))) from: mT by: g}) 'r) -- [22 14]
+mN -- 1
+(select {r: (mK (sum v)) p: (reverse (sum v)) q: (mF (sum v)) from: mT by: g}) -- (table [g r p q] (list [1 2] [21 12] [2 1] [2 1]))
+mN -- 3
+;; one value made by a builtin that is neither elementwise nor an aggregate
+;; counts as such a collection: as on dev, where the direct calls give
+;; [315 115 215], [310 110 210], [301 101 201], [303 103 203] and [360 160 260]
+(set oA (fn [x] (+ (asc x) (xbar 17 5))))
+(at (select {r: (oA (sum v)) from: kT by: g}) 'r) -- [115 215 315]
+(set oA (fn [x] (+ (asc x) (at kU 0))))
+(at (select {r: (oA (sum v)) from: kT by: g}) 'r) -- [110 210 310]
+(set oA (fn [x] (+ (asc x) (find kU 20))))
+(at (select {r: (oA (sum v)) from: kT by: g}) 'r) -- [101 201 301]
+(set oA (fn [x] (+ (asc x) (strlen "abc"))))
+(at (select {r: (oA (sum v)) from: kT by: g}) 'r) -- [103 203 303]
+(set oA (fn [x] (+ (asc x) (fold + kU))))
+(at (select {r: (oA (sum v)) from: kT by: g}) 'r) -- [160 260 360]

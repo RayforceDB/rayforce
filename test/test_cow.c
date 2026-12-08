@@ -569,6 +569,46 @@ static test_result_t test_cow_in_by_fail(void) {
     PASS();
 }
 
+/* Under by:, a call whose verb reads a group's value is put off, and runs
+ * per group, over the column in C, or cell by cell (#2150).  A failed
+ * allocation anywhere answers the answer or `oom` and keeps nothing. */
+static test_result_t test_cow_by_verb_fail(void) {
+    static const char* const setup[] = {
+        "(set Tv (table [v g] (list [1 2 3 4 5 6] [1 1 2 2 3 3])))",
+        "(set Uv [3 1 5])",
+        "(set pv (fn [x] (let y (* x 2)) (% (asc y) 7)))",
+        "(set iv (fn [x] (if (> x 5) (reverse x) 0)))",
+        "(set mv (fn [x] (asc (as 'F64 (+ x (reverse Uv))))))",
+        "(set cv (fn [x] (reverse (list x 9))))",
+        "(set ov (fn [x] (if (> x 5) (reverse (+ x Uv)) (asc (+ x (desc Uv))))))",
+        "(set uv (fn [x] (asc (+ x Uv))))",
+        "(set nv (fn [x] (do (asc (uv x)))))",
+        "(pv 1)", "(iv 1)", "(mv 1)", "(cv 1)", "(ov 1)", "(uv 1)", "(nv 1)",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
+        ray_t* r = ray_eval_str(setup[i]);
+        TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+        ray_release(r);
+    }
+    static const char* const qs[] = {
+        "(select {r: (+ 1 (reverse (sum v))) from: Tv by: g})",
+        "(select {r: (pv (sum v)) from: Tv by: g})",
+        "(select {r: (iv (sum v)) s: (+ (iv (max v)) (pv (sum v))) from: Tv by: g})",
+        "(select {r: (mv (sum v)) from: Tv by: g})",
+        "(select {r: (cv (sum v)) from: Tv by: g})",
+        "(select {r: (and (> (max v) 3) (> (reverse (+ (max v) Uv)) 0)) from: Tv by: g})",
+        "(select {r: (iv (+ (sum v) (asc (max v)))) from: Tv where: (> v 1) by: g})",
+        "(select {r: (ov (sum v)) from: Tv by: g})",
+        "(select {r: (uv (sum v)) from: Tv by: g})",
+        "(select {r: (nv (sum v)) from: Tv by: g})",
+    };
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++)
+        TEST_ASSERT_FMT(take_sweep_one(qs[i], false) > 0, "%s: an allocation failure answered other than the answer or oom keeping nothing", qs[i]);
+    ray_t* z = ray_eval_str("(do (set Tv 0) (set Uv 0) (set pv 0) (set iv 0) (set mv 0) (set cv 0) (set ov 0) (set uv 0) (set nv 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    PASS();
+}
+
 /* A failed allocation while a query is planned answers `oom` and keeps
  * nothing: a classifier that could not build what it reads is not told
  * "not this shape" (#2301), and a helper whose inlining fails keeps none of
@@ -1431,6 +1471,7 @@ const test_entry_t cow_entries[] = {
     { "cow/in_by_fail", test_cow_in_by_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/if_twin_fail", test_cow_if_twin_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/fold_fail", test_cow_fold_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/by_verb_fail", test_cow_by_verb_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail", test_cow_plan_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/closure_fail", test_cow_closure_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail_write", test_cow_plan_fail_write, cow_rt_setup, cow_rt_teardown },

@@ -2474,6 +2474,14 @@ static inline __attribute__((always_inline)) ray_t* lazy_append_refusal(ray_op_t
     return NULL;
 }
 
+/* The error for a handle with no plan: what building it failed with, which
+ * its graph holds, or that it has been read. */
+static ray_t* lazy_unbuilt(ray_graph_t* g) {
+    ray_t* err = g ? g->compile_err : NULL;
+    if (g) g->compile_err = NULL;
+    return err ? err : ray_error("domain", "lazy handle already materialized");
+}
+
 ray_t* ray_lazy_append(ray_t* lazy, uint16_t opcode) {
     if (__builtin_expect(lazy_needs_settle(lazy), 0)) return lazy_append_shared(lazy, opcode, false, 0);
     ray_t* perr = ray_lazy_promote(lazy);
@@ -2481,7 +2489,7 @@ ray_t* ray_lazy_append(ray_t* lazy, uint16_t opcode) {
     ray_graph_t* g    = RAY_LAZY_GRAPH(lazy);
     ray_op_t*    prev = RAY_LAZY_OP(lazy);
     if (!g || !prev)
-        return ray_error("domain", "lazy handle already materialized");
+        return lazy_unbuilt(g);
 
     /* Determine output type based on opcode; `check` marks the opcodes
      * lazy_append_refusal checks. */
@@ -2560,7 +2568,7 @@ ray_t* ray_lazy_append_param(ray_t* lazy, uint16_t opcode, int64_t param) {
     ray_graph_t* g    = RAY_LAZY_GRAPH(lazy);
     ray_op_t*    prev = RAY_LAZY_OP(lazy);
     if (!g || !prev)
-        return ray_error("domain", "lazy handle already materialized");
+        return lazy_unbuilt(g);
 
     int8_t out_type;
     bool check = true;                            /* as in ray_lazy_append */
@@ -2617,10 +2625,12 @@ ray_t* ray_lazy_materialize(ray_t* val) {
     ray_graph_t* g  = RAY_LAZY_GRAPH(val);
     ray_op_t*    op = RAY_LAZY_OP(val);
     if (!g || !op) {
+        ray_t* err = lazy_unbuilt(g);
+        if (g) ray_graph_free(g);
         RAY_LAZY_GRAPH(val) = NULL;
         RAY_LAZY_OP(val) = NULL;
         ray_release(val);
-        return ray_error("domain", "lazy handle already materialized");
+        return err;
     }
 
     /* Run the full optimizer pipeline before execution. ray_optimize

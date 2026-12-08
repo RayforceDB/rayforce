@@ -926,7 +926,8 @@ Sorting and ranking operations for vectors and tables.
 ### `(asc x)`
 
 Sort a vector in ascending order. One value, an atom, is itself; in a
-query output it answers as that value written alone
+query output it answers as that value written alone, under `by:` each
+group's own
 ([whole-column projections](../queries/select.md#whole-column-projections)).
 
 ```lisp
@@ -1015,7 +1016,9 @@ Reverse a vector, a table's rows, or a dictionary's entries. A table keeps
 its column names and types; a dictionary's keys and values move together.
 One value, an atom, is itself: in a query output `(reverse 5)` is `5` in
 every row and `(reverse (sum v))` is `(sum v)`
-([#2117](https://github.com/RayforceDB/rayforce/issues/2117)).
+([#2117](https://github.com/RayforceDB/rayforce/issues/2117)), under
+`by:` each group's own
+([#2150](https://github.com/RayforceDB/rayforce/issues/2150)).
 
 ```lisp
 (reverse [1 2 3])  ; [3 2 1]

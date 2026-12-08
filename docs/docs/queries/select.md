@@ -266,7 +266,35 @@ constant such as `(reverse 5)` or `(asc (at [5 6] 0))` is `5` in every row,
 alone, beside a column, in `update` and under `by:`, and an aggregate's
 value such as `(reverse (sum v))` is one row alone and spread beside a row
 output, as `(sum v)` is
-([#2117](https://github.com/RayforceDB/rayforce/issues/2117)).
+([#2117](https://github.com/RayforceDB/rayforce/issues/2117)). Under
+`by:` each group's value is that group's, in the groups' order:
+`(reverse (sum v))`, `(desc (sum v))` and `(asc (sum v))` answer as
+`(sum v)` does, through an alias, inside arithmetic and in a helper whose
+body reverses or sorts a value read from its argument, where they
+reordered the groups' values or raised
+([#2150](https://github.com/RayforceDB/rayforce/issues/2150)). Only a
+value an aggregate gives is taken per group: in
+`(+ (sum v) (reverse [10 20]))` the vector is matched to the groups, as
+a vector beside an aggregate is, and so is a vector beside the reordered
+value or inside the reordering call, so `(+ (reverse (sum v)) [10 20])`
+and `(reverse (+ (sum v) [10 20]))` are `(+ (sum v) [10 20])`, a
+`length` error over three groups as that is. A value each group reads
+whole, such as `(til 2)`, is reordered as each group's direct call
+reorders it: `(reverse (+ (sum v) (til 2)))` reverses each group's
+vector. A helper whose verb reads a
+value made of its argument runs once per group, its effects included, and
+answers each group's direct call, so it raises where that raises. One
+shape of helper is still read once over the groups: one that hands an
+elementwise builtin, an `if` or a `try` a collection of its own (a literal,
+a global, or one it makes, such as `(til 3)`) beside the group's value. Over
+groups 300, 100 and 200 `(fn [x] (reverse (+ x [10 20 30])))` gives
+`[230 120 310]`, where the same calls written in the output give
+`[310 120 230]`, and it raises `length` over another number of groups. What
+a builtin that is neither elementwise nor an aggregate gives counts as such
+a collection, one value too: `(fn [x] (+ (asc x) (at [10 20] 0)))` gives
+`[110 210 310]`. An output that calls such a helper is read that way whole,
+so `(+ (h (sum v)) (reverse (sum v)))` reorders the groups' values if `h` is
+one.
 
 A `where:` clause is applied first, so the verb only sees the surviving rows.
 The positions `where` returns count those rows, not the table's:
@@ -494,9 +522,7 @@ effect, whose written form holds a `reverse`, `asc` or `desc` of a value not
 known to be a vector (only a column, a vector literal, a `let` of one, a
 `prior` over one and an atomic builtin such as `+` over one are known;
 written in place, the body can answer apart from the direct call, as
-`(asc (sum x))` handed `5` reads `(sum 5)` over the rows, or a `desc` of a
-group's value under `by:` reorders the groups,
-[#2150](https://github.com/RayforceDB/rayforce/issues/2150)) or a `prior`
+`(asc (sum x))` handed `5` reads `(sum 5)` over the rows) or a `prior`
 under `if`, `and`, `or` or another form that evaluates its operands as it
 goes, or, in an `update`, anywhere beside an `if` (under another such form
 the written form raises `type` in a `select` and `nyi` or `type` in an
