@@ -1,0 +1,271 @@
+;; An if whose condition reads an aggregate and no row column is one value
+;; of the rows: the direct call tests it once and runs only the arm it
+;; takes (#2179).  In a select, the aggregates of every arm were reduced
+;; before the condition, so an arm no row takes raised: (sum s) over a
+;; symbol column is the type error.  Now the condition is reduced first and
+;; only the taken arm is; a helper's body written in place reaches the same.
+(set T (table [i s k] (list [3 1 4 1] ['p 'q 'p 'q] [1 2 1 2])))
+(set h0 (fn [] (if (> (sum i) 5) i (sum s))))
+(set h1 (fn [o] (if (> (sum i) 5) i (sum s))))
+(set g0 (fn [] (if (> (sum i) 5) (sum i) (sum s))))
+(set g1 (fn [o] (if (> (sum i) 5) (sum i) (sum s))))
+(if (> (sum (at T 'i)) 5) (at T 'i) (sum (at T 's))) -- [3 1 4 1]
+(if (> (sum (at T 'i)) 5) (sum (at T 'i)) (sum (at T 's))) -- 9
+
+;; the taken arm is a row column: the column, on every spelling
+(at (select {r: (if (> (sum i) 5) i (sum s)) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (h0) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (h1 0) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: ((fn [] (if (> (sum i) 5) i (sum s)))) from: T}) 'r) -- [3 1 4 1]
+(at (select {a: k r: (if (> (sum i) 5) i (sum s)) from: T}) 'r) -- [3 1 4 1]
+(at (select {a: k r: (h0) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (if (> (sum i) 5) i (sum s)) from: T where: (> i 1)}) 'r) -- [3 4]
+(at (select {r: (h1 0) from: T where: (> i 1)}) 'r) -- [3 4]
+(at (update {r: (if (> (sum i) 5) i (sum s)) from: T}) 'r) -- [3 1 4 1]
+(at (update {r: (h0) from: T}) 'r) -- [3 1 4 1]
+;; the arm not taken may be the first
+(at (select {r: (if (> (sum i) 50) (sum s) i) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (if (> (sum i) 5) i (first (sum s))) from: T}) 'r) -- [3 1 4 1]
+
+;; the taken arm is an aggregate: one value, as written in place
+(at (select {r: (if (> (sum i) 5) (sum i) (sum s)) from: T}) 'r) -- [9]
+(at (select {r: (g0) from: T}) 'r) -- [9]
+(at (select {r: (g1 0) from: T}) 'r) -- [9]
+(at (select {r: ((fn [] (if (> (sum i) 5) (sum i) (sum s)))) from: T}) 'r) -- [9]
+(at (select {a: k r: (g0) from: T}) 'r) -- [9 9 9 9]
+(at (select {a: k r: ((fn [] (if (> (sum i) 5) (sum i) (sum s)))) from: T}) 'r) -- [9 9 9 9]
+(at (select {r: (g0) from: T where: (> i 1)}) 'r) -- [7]
+(at (select {r: (g1 0) from: T where: (> i 1)}) 'r) -- (at (select {r: (if (> (sum i) 5) (sum i) (sum s)) from: T where: (> i 1)}) 'r)
+(at (update {r: (g0) from: T}) 'r) -- [9 9 9 9]
+
+;; a taken arm of several values: the value the if written in place gives,
+;; alone and under where: (it was a copy per row)
+(set ht (fn [] (if (> (sum i) 5) (til 4) 0)))
+(at (select {r: (ht) from: T}) 'r) -- [0 1 2 3]
+(at (select {r: (ht) from: T}) 'r) -- (at (select {r: (if (> (sum i) 5) (til 4) 0) from: T}) 'r)
+(at (select {r: (ht) from: T where: (> i 1)}) 'r) -- (at (select {r: (if (> (sum i) 5) (til 4) 0) from: T where: (> i 1)}) 'r)
+
+;; inside a call, and along a chain: each condition until one is taken
+(at (select {r: (+ 1 (if (> (sum i) 5) i (sum s))) from: T}) 'r) -- [4 2 5 2]
+(at (select {r: (if (> (sum i) 50) (sum s) (> (sum i) 5) i (sum s)) from: T}) 'r) -- [3 1 4 1]
+;; a chain that goes on to a condition per row, or takes no arm, raises as
+;; before
+(at (select {r: (if (> (sum i) 50) (sum s) (> i 2) i 0) from: T}) 'r) !- type
+(at (select {r: (if (> (sum i) 50) (sum s) (> (sum i) 60) i) from: T}) 'r) !- type
+
+;; an arm with an effect: as before, and the effect does not run
+(set cnt 0)
+(at (select {r: (if (> (sum i) 5) i (do (set cnt (+ cnt 1)) (sum s))) from: T}) 'r) !- type
+cnt -- 0
+
+;; a condition giving a vector: as before
+(if (til (count (at T 'i))) (at T 'i) (sum (at T 's))) -- [3 1 4 1]
+(at (select {r: (if (til (count i)) i (sum s)) from: T}) 'r) !- type
+
+;; unchanged: a condition that raises, a condition per row, and a
+;; condition of the aggregates giving a boolean vector, which chooses per
+;; row and runs every arm, as the direct call does
+(if (enlist (> (sum (at T 'i)) 5)) (at T 'i) (sum (at T 's))) !- type
+(select {r: (if (enlist (> (sum i) 5)) i (sum s)) from: T}) !- type
+(select {r: (if (> (sum s) 5) i 0) from: T}) !- type
+(select {r: (h0) from: T by: k}) !- type
+(at (select {r: (if (> (sum i) 5) i 0) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (if (> i (avg i)) i (sum i)) from: T}) 'r) -- [3 9 4 9]
+(at (select {r: (if (> (sum i) [1 20 3 4]) i (sum i)) from: T}) 'r) -- (if (> (sum (at T 'i)) [1 20 3 4]) (at T 'i) (sum (at T 'i)))
+;; a condition that reads a row column is per row, and its arms are
+;; reduced first as before, even one no row takes (dev's answer, as for
+;; (if (> i 9) (sum s) i))
+(select {a: k r: (if (in (sum i) i) (sum s) i) from: T}) !- type
+;; a condition with no aggregate keeps dev's answer: the arms are reduced
+;; first
+(select {r: (if true i (sum s)) from: T}) !- type
+;; a helper whose if has no aggregate is not one value: per row, as on dev
+(at (select {r: ((fn [] (if (> 2 1) 7 'x))) from: T}) 'r) -- [7 7 7 7]
+
+;; a column named if does not hide the special form
+(set U (table [i s if] (list [3 1 4 1] ['p 'q 'p 'q] [0 0 0 0])))
+(at (select {r: (if (> (sum i) 5) i (sum s)) from: U}) 'r) -- [3 1 4 1]
+(at (select {r: (g0) from: U}) 'r) -- [9]
+
+;; past the 64th output a helper ending in such an if answers as it does
+;; before it: one value, the taken arm's, and over no rows the type error
+;; of the if written in place (past the 64th it took row 0 alone, and over
+;; no rows read a cell no row holds)
+(set Q (fn [n e w] (eval (parse (format "(at (select {% r: % from: T%}) (quote r))" (fold concat "" (map (fn [j] (format "a%: (sum i) " j)) (til n))) e w)))))
+(set ht (fn [] (if (> (sum i) 5) (til 4) 0)))
+(Q 63 "(g0)" "") -- [9]
+(Q 64 "(g0)" "") -- [9]
+(Q 65 "(g0)" "") -- [9]
+(Q 130 "(g0)" "") -- [9]
+(Q 64 "(g1 i)" "") -- [9]
+(Q 65 "((fn [] (if (> (sum i) 5) (sum i) (sum s))))" "") -- [9]
+(Q 63 "(g0)" " where: (> i 1)") -- [7]
+(Q 64 "(g0)" " where: (> i 1)") -- [7]
+(Q 65 "(g0)" " where: (> i 1)") -- [7]
+(Q 130 "(g0)" " where: (> i 1)") -- [7]
+(Q 64 "(ht)" "") -- [0 1 2 3]
+(Q 130 "(ht)" " where: (> i 1)") -- [0 1 2 3]
+(Q 64 "(if (> (sum i) 5) (sum i) (sum s))" " where: (> i 99)") !- type
+(count (Q 63 "(g0)" " where: (> i 99)")) -- 0
+(count (Q 64 "(g0)" " where: (> i 99)")) -- 0
+(count (Q 65 "(g0)" " where: (> i 99)")) -- 0
+(count (Q 130 "(g0)" " where: (> i 99)")) -- 0
+(count (Q 130 "(g1 i)" " where: (> i 99)")) -- 0
+
+;; a helper whose taken arm raises keeps its answer, where the if written in
+;; place and the direct call raise (#2223)
+(set hy (fn [] (if (> (sum i) 5) (sum s) (sum i))))
+(at (select {r: (hy) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (hy) from: T where: (> i 1)}) 'r) -- [3 4]
+(at (select {a: i r: (hy) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: ((fn [] (if (> (sum i) 5) (sum s) 0))) from: T}) 'r) -- [0 0 0 0]
+(select {r: (if (> (sum i) 5) (sum s) (sum i)) from: T}) !- type
+(set hz (fn [] (if (> (count i) 2) (max i) (sum s))))
+(at (select {r: (hz) from: T}) 'r) -- [4]
+(at (select {r: (hz) from: T where: (> i 1)}) 'r) -- ['p 'p]
+
+;; a helper whose if has an effect or a raise, or whose taken arm raises
+;; while an arm reads a row column, still runs row by row, as on dev; the if written in place and the direct
+;; call run only the arm taken (#2223)
+(set cnt 0)
+(set he (fn [] (if (> (sum i) 5) i (do (set cnt (+ cnt 1)) (sum i)))))
+(at (select {r: (he) from: T}) 'r) -- [3 1 4 1]
+cnt -- 4
+(set hr (fn [] (if (> (sum i) 5) i (raise "boom"))))
+(try (at (select {r: (hr) from: T}) 'r) (fn [e] e)) -- "boom"
+(set cnt 0)
+(set htk (fn [] (if (> (sum i) 5) (do (set cnt (+ cnt 1)) i) 0)))
+(at (select {r: (htk) from: T}) 'r) -- [0 0 0 0]
+cnt -- 0
+(set cnt 0)
+(set hcd (fn [] (if (do (set cnt (+ cnt 1)) (> (sum i) 5)) i (sum s))))
+(at (select {r: (hcd) from: T}) 'r) -- ['p 'q 'p 'q]
+cnt -- 4
+(set hx (fn [] (if (> (sum i) 5) (sum s) i)))
+(at (select {r: (hx) from: T}) 'r) -- [3 1 4 1]
+(select {r: (if (> (sum i) 5) (sum s) i) from: T}) !- type
+(set hm (fn [] (if (> (sum i) 50) i (> (sum i) 5) (raise "mid") 0)))
+(at (select {r: (hm) from: T}) 'r) -- [0 0 0 0]
+
+;; such a helper inside a call is the call written in place: one value of
+;; the rows, the taken arm's, and over no rows the type error
+(at (select {r: (+ 1 (g0)) from: T}) 'r) -- [10]
+(at (select {r: (+ 1 (g0)) from: T}) 'r) -- (at (select {r: (+ 1 (if (> (sum i) 5) (sum i) (sum s))) from: T}) 'r)
+(at (select {r: (+ 1 (g0)) from: T where: (> i 1)}) 'r) -- [8]
+(at (select {r: (+ 1 ((fn [] (if (> (sum i) 5) (avg i) (sum s))))) from: T}) 'r) -- [3.25]
+(at (select {a: i r: (+ 1 (g0)) from: T}) 'r) -- [10 10 10 10]
+(count (select {r: (+ 1 (g0)) from: T where: (> i 99)})) -- 0
+(select {r: (+ 1 (if (> (sum i) 5) (sum i) (sum s))) from: T where: (> i 99)}) !- type
+
+;; a chain through a helper, and a taken arm of first: the direct call's
+(set c0 (fn [] (if (> (sum i) 50) (sum s) (> (sum i) 5) (sum i) 0)))
+(at (select {r: (c0) from: T}) 'r) -- [9]
+(at (select {r: (c0) from: T where: (> i 1)}) 'r) -- [7]
+(at (select {r: (+ 1 (c0)) from: T}) 'r) -- [10]
+(set f0 (fn [] (if (> (sum i) 5) (first s) (sum i))))
+(set f1 (fn [o] (if (> (sum i) 5) (first s) (sum i))))
+(at (select {r: (f0) from: T}) 'r) -- ['p]
+;; beside a row output, before or after it, its one value on every row, as
+;; the if written in place (arms of no common type gave one value unspread)
+(at (select {a: i r: (f0) from: T}) 'r) -- ['p 'p 'p 'p]
+(at (select {a: i r: (f1 i) from: T}) 'r) -- ['p 'p 'p 'p]
+(at (select {r: (f1 i) a: i from: T}) 'r) -- ['p 'p 'p 'p]
+(at (select {a: i r: ((fn [] (if (> (sum i) 5) 'p (sum i)))) from: T}) 'r) -- ['p 'p 'p 'p]
+(at (select {a: i r: (if (> (sum i) 5) (first s) (sum i)) from: T}) 'r) -- ['p 'p 'p 'p]
+
+;; over no rows: the chain's helper is the direct call's [0], and a call
+;; around an if whose condition takes a row column is I64 [], as the if
+;; alone and the direct call
+(at (select {r: (c0) from: T where: (> i 99)}) 'r) -- [0]
+(set E (select {i: i s: s k: k from: T where: (> i 99)}))
+(select {r: (if (> (sum i) 50) (sum s) i) from: E}) !- type
+(select {r: (+ 1 (if (> (sum i) 50) (sum s) i)) from: E}) !- type
+
+;; a helper moves only onto the answer its body gives written in the query;
+;; a written form that raises, and every form below, stays as before
+(set ha (fn [o] (if (> (sum i) 5) (sum i) (first s))))
+(at (select {a: k r: (* (ha i) (sum i)) from: T}) 'r) -- [81 81 81 81]
+(at (select {r: (* (ha i) (sum i)) from: T}) 'r) -- [81 81 81 81]
+(select {r: (+ (max i) (g1 i)) from: T}) !- type
+(at (select {r: (g1 (sum i)) from: T}) 'r) -- [9]
+(set hc (fn [] (if (> (sum i) 5) (til 4) (> (sum i) 50) i 0)))
+(at (select {r: (hc) from: T}) 'r) -- [0 1 2 3]
+(set ht4 (fn [] (if (> (sum i) 5) (til 4) 0)))
+(at (select {a: k r: (ht4) from: T where: (> i 1)}) 'r) -- (list [0 1 2 3] [0 1 2 3])
+(set h7 (fn [] (if (> (count i) 2) 7 [1 2])))
+(at (select {a: k r: (try (h7) (fn [e] -1)) from: T}) 'r) -- [7 7 7 7]
+(set hb (fn [] (if (enlist (> (sum i) 5)) 7 (sum s))))
+(select {r: (hb) from: T}) !- type
+(set hv (fn [] (if (> (count i) 2) (reverse i) 0)))
+(at (select {r: (hv) from: T}) 'r) -- [1 4 1 3]
+(set hs (fn [] (if (> (sum i) 5) (sums i) 0)))
+(at (select {r: (hs) from: T}) 'r) -- [3 4 8 9]
+(set hsc (fn [] (if (> (sum i) 5) (sums i) (concat i 9))))
+(at (select {r: (hsc) from: T where: (> i 1)}) 'r) -- [3 7]
+(set hn (fn [] (if (> (count (til 3)) 2) (- i (avg i)) (til 4))))
+(type (at (select {r: (+ (hn) (hn)) from: T where: (> i 99)}) 'r)) -- 'F64
+(set hz0 (fn [] (if (> (count i) 2) i (> (count (til 3)) 2) 0 (+ i 1))))
+(at (select {r: (hz0) from: (take T 0)}) 'r) -- [0]
+;; written in the query, an answer does not move
+(at (select {r: (if (> (count i) 2) i (> (sum i) 5) (first s) 0) from: (take T 0)}) 'r) -- [0]
+(at (select {r: (if (> (sum i) 5) (if (> (count i) 2) (reverse i) (til 4)) (if (> (max i) 3) 7 (> (count i) 2) (first s) (+ i 1))) from: T}) 'r) -- [1 4 1 3]
+(select {r: (if (> (sum i) 5) (reverse i) (+ i (sum s))) from: T}) !- type
+
+;; the aggregate may be over a constant
+(set hk (fn [] (if (> (count (til 3)) 2) (til 3) 0)))
+(at (select {r: (hk) from: T}) 'r) -- [0 1 2]
+(at (select {r: (hk) from: T where: (> i 99)}) 'r) -- [0 1 2]
+(set h5 (fn [] (if (> (count (enlist 5)) 2) (enlist 5) 0)))
+(at (select {r: (h5) from: T}) 'r) -- [0]
+(at (select {r: (h5) from: (take T 0)}) 'r) -- [0]
+
+;; of several helpers, one whose written form raises stays as before and
+;; the others move
+(at (select {a: (hy) r: (h0) from: T where: (> i 1)}) 'a) -- [3 4]
+(at (select {a: (hy) r: (g0) from: T}) 'a) -- [3 1 4 1]
+(at (select {a: (hy) r: (g0) from: T}) 'r) -- [9 9 9 9]
+(at (select {r: (g0) a: (hy) from: T}) 'r) -- [9 9 9 9]
+;; a helper reads the source column, never an output of that name
+(at (select {i: k r: (g0) from: T}) 'r) -- ['p 'q 'p 'q]
+(at (select {i: i r: (g0) from: T}) 'r) -- [9 9 9 9]
+;; a helper a parameter or a let holds, and an alias of if
+(at ((fn [f] (select {r: (f) from: T})) g0) 'r) -- [9]
+(set cif if)
+(set gi (fn [] (cif (> (sum i) 5) (sum i) (sum s))))
+(at (select {r: (gi) from: T}) 'r) -- [9]
+
+;; twenty such helpers with one whose written form raises, first or last:
+;; each is tried once on its own, so the work grows with their number (a
+;; retry inside the retry took minutes for ten)
+(set bd (fn [] (if (> (sum i) 5) (sum s) 0)))
+(set q0 (fn [] (if (> (sum i) 5) (sum i) 0)))
+(set q1 (fn [] (if (> (sum i) 5) (sum i) 1)))
+(set q2 (fn [] (if (> (sum i) 5) (sum i) 2)))
+(set q3 (fn [] (if (> (sum i) 5) (sum i) 3)))
+(set q4 (fn [] (if (> (sum i) 5) (sum i) 4)))
+(set q5 (fn [] (if (> (sum i) 5) (sum i) 5)))
+(set q6 (fn [] (if (> (sum i) 5) (sum i) 6)))
+(set q7 (fn [] (if (> (sum i) 5) (sum i) 7)))
+(set q8 (fn [] (if (> (sum i) 5) (sum i) 8)))
+(set q9 (fn [] (if (> (sum i) 5) (sum i) 9)))
+(set q10 (fn [] (if (> (sum i) 5) (sum i) 10)))
+(set q11 (fn [] (if (> (sum i) 5) (sum i) 11)))
+(set q12 (fn [] (if (> (sum i) 5) (sum i) 12)))
+(set q13 (fn [] (if (> (sum i) 5) (sum i) 13)))
+(set q14 (fn [] (if (> (sum i) 5) (sum i) 14)))
+(set q15 (fn [] (if (> (sum i) 5) (sum i) 15)))
+(set q16 (fn [] (if (> (sum i) 5) (sum i) 16)))
+(set q17 (fn [] (if (> (sum i) 5) (sum i) 17)))
+(set q18 (fn [] (if (> (sum i) 5) (sum i) 18)))
+(set q19 (fn [] (if (> (sum i) 5) (sum i) 19)))
+(at (select {r: (bd) a0: (q0) a1: (q1) a2: (q2) a3: (q3) a4: (q4) a5: (q5) a6: (q6) a7: (q7) a8: (q8) a9: (q9) a10: (q10) a11: (q11) a12: (q12) a13: (q13) a14: (q14) a15: (q15) a16: (q16) a17: (q17) a18: (q18) a19: (q19) from: T}) 'a19) -- [9 9 9 9]
+(at (select {a0: (q0) a1: (q1) a2: (q2) a3: (q3) a4: (q4) a5: (q5) a6: (q6) a7: (q7) a8: (q8) a9: (q9) a10: (q10) a11: (q11) a12: (q12) a13: (q13) a14: (q14) a15: (q15) a16: (q16) a17: (q17) a18: (q18) a19: (q19) r: (bd) from: T}) 'r) -- [0 0 0 0]
+(< (timeit (select {r: (bd) a0: (q0) a1: (q1) a2: (q2) a3: (q3) a4: (q4) a5: (q5) a6: (q6) a7: (q7) a8: (q8) a9: (q9) a10: (q10) a11: (q11) a12: (q12) a13: (q13) a14: (q14) a15: (q15) a16: (q16) a17: (q17) a18: (q18) a19: (q19) from: T})) 2000) -- true
+(< (timeit (select {a0: (q0) a1: (q1) a2: (q2) a3: (q3) a4: (q4) a5: (q5) a6: (q6) a7: (q7) a8: (q8) a9: (q9) a10: (q10) a11: (q11) a12: (q12) a13: (q13) a14: (q14) a15: (q15) a16: (q16) a17: (q17) a18: (q18) a19: (q19) r: (bd) from: T})) 2000) -- true
+;; one whose collection does not stand beside rows stays as before, and the
+;; others move
+(at (select {z: k r: (ht4) a: (g0) from: T where: (> i 1)}) 'r) -- (list [0 1 2 3] [0 1 2 3])
+(at (select {z: k r: (ht4) a: (g0) from: T where: (> i 1)}) 'a) -- [7 7]
+;; over no rows, and for a vector arm, the error stays
+(select {r: (+ 1 (* 2 (if (== (first s) 'p) (sum s) s))) from: E}) !- type
+(select {a: k r: (+ 1 (if (sum i) [1 2] (> (avg i) 2) (sum s) i)) from: T where: (> i 1)}) !- type
