@@ -4514,6 +4514,8 @@ static RAY_TLS int tl_filter_depth;
 
 ray_t* exec_node(ray_graph_t* g, ray_op_t* op) {
     if (!op) return ray_error("nyi", "execute: no plan node");
+    /* on an ample stack the planner stops first */
+    if (RAY_UNLIKELY(!ray_stack_ample() && ray_stack_short())) return ray_error("limit", "execute: plan nested too deep for this thread's stack");
 
     /* Shared node already computed: hand out a ref (the memo's own ref goes
      * at exec_memo_end). */

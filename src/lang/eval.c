@@ -123,6 +123,7 @@ void ray_closure_note_text(ray_t* e) { if (!ray_closures_made() && text_makes_la
  * level costs depends on the build (over 11 KB a frame under ASan at -O0),
  * and a secondary thread's stack can be far smaller than the main one's. */
 #define RAY_EVAL_MAX_DEPTH 512
+#define EVAL_REFUSED (1 << 24)   /* added to the depth: past the maximum */
 
 typedef struct {
     ray_t* vec;  /* owned until this evaluation root finishes */
@@ -363,6 +364,7 @@ void ray_eval_request_interrupt(void) { ray_request_interrupt(); }
 void ray_eval_clear_interrupt(void)   { ray_clear_interrupt(); }
 int  ray_eval_is_interrupted(void)    { return ray_interrupted(); }
 int  ray_eval_depth(void)             { return __VM ? (int)__VM->eval_depth : 0; }
+void ray_eval_refuse(bool on) { if (__VM) __VM->eval_depth += on ? EVAL_REFUSED : -EVAL_REFUSED; }
 
 ray_t* ray_eval_get_nfo(void) { return __VM ? __VM->nfo : NULL; }
 void   ray_eval_set_nfo(ray_t* nfo) { if (__VM) __VM->nfo = nfo; }
@@ -6590,7 +6592,7 @@ static ray_t* vm_exec_rows(ray_t* lambda, ray_t** call_args, int64_t argc,
      * lambda back (map, fold, a sort key...) re-enters here on the C stack,
      * a frame per level with no count of its own: a body recursing through
      * one stops at the thread's stack reserve, as the evaluator does. */
-    if (RAY_UNLIKELY(ray_stack_short()))
+    if (RAY_UNLIKELY(ray_stack_short() || __VM->eval_depth >= EVAL_REFUSED))
         return ray_error("limit", "stack overflow");
 
     /* Scope-stack baseline: OP_SCOPE_BEGIN windows that error out before

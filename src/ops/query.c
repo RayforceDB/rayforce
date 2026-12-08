@@ -3593,7 +3593,13 @@ static __attribute__((noinline)) int64_t form_notes_open(ray_t* e, int64_t at, f
 }
 /* walk(e, at, arg) of a shared form `e`.  It goes no deeper than the walk
  * did, whose levels are those of the text. */
+static inline bool walk_short(void);
 static __attribute__((noinline)) int64_t form_once_v(ray_t* e, uintptr_t key, int64_t at, form_walk_t walk, void* arg, bool own) {
+    /* with this frame and the walk's a level takes more than QUERY_WALK_FRAME */
+    if (RAY_UNLIKELY(walk_short())) {
+        if (own) ray_retain(e);
+        return own ? (int64_t)(intptr_t)e : 0;
+    }
     form_notes_t* f = g_form_notes;
     if (!f || f->walk != walk) return form_notes_open(e, at, walk, arg, own);
     int64_t v;
@@ -3825,20 +3831,40 @@ static ray_t* or_eq_as_in(ray_t* e, ray_graph_t* g, bool framed) {
  * whatever came of it (query_depth_end). */
 static _Thread_local bool g_query_stack_short;
 static _Thread_local int g_query_under_way;   /* queries nested in one another */
+/* From here to the end of the outermost query nothing more of it is
+ * evaluated: what it raises, it has not half run. */
+__attribute__((noinline, cold))
+static void query_stack_spent(void) {
+    if (g_query_under_way <= 0 || g_query_stack_short) return;
+    g_query_stack_short = true;
+    ray_eval_refuse(true);
+}
 __attribute__((noinline, cold))
 static ray_op_t* compile_expr_too_deep(ray_graph_t* g) {
-    if (g_query_under_way > 0) g_query_stack_short = true;
+    query_stack_spent();
     if (!g->compile_err) g->compile_err = ray_error("limit", "query: expression nested too deep for this thread's stack");
     return NULL;
 }
 static ray_t* query_stack_error(const char* verb) {
     return ray_error("limit", "%s: expression nested too deep for this thread's stack", verb);
 }
+/* Is the stack too short for one more level of a walk over a query?  The
+ * walk then answers anything: the outermost query raises limit.  Asked by
+ * the walks with large frames; a small one (QUERY_WALK_FRAME at most) has
+ * its room kept by query_enter. */
+static bool walk_short_any(void) {
+    if (RAY_LIKELY(!ray_stack_short())) return false;
+    query_stack_spent();
+    return true;
+}
+/* The same for a walk whose own bound fits an ample reserve. */
+static inline bool walk_short(void) { return !ray_stack_ample() && walk_short_any(); }
 /* The query's answer `r`, or limit when an expression of it was nested too
  * deep to plan. */
 __attribute__((noinline, cold))
 static ray_t* query_depth_limit(ray_t* r, const char* verb) {
     g_query_stack_short = false;
+    ray_eval_refuse(false);
     if (r && RAY_IS_ERR(r)) {
         /* oom too: the evaluator answers it when its scopes run out */
         if (strcmp(ray_err_code(r), "cancel") == 0) return r;
@@ -3851,7 +3877,9 @@ static ray_t* query_depth_limit(ray_t* r, const char* verb) {
 /* Every query runs between g_query_under_way++ and this.  A named table is
  * written before it, so an update and a delete ask g_query_stack_short
  * before they write one. */
-static inline ray_t* query_depth_end(ray_t* r, const char* verb) {
+#define QUERY_KEPT_NONE SIZE_MAX
+static inline ray_t* query_depth_end(ray_t* r, const char* verb, size_t kept) {
+    if (kept != QUERY_KEPT_NONE) ray_stack_unkeep(kept);
     if (--g_query_under_way != 0) return r;
     g_form_reads = 0;
     return RAY_UNLIKELY(g_query_stack_short) ? query_depth_limit(r, verb) : r;
@@ -5602,7 +5630,7 @@ enum { KEY_PURE_MAX_BIND = 32 };
  * no error path, and an expression can be built at run time nested
  * arbitrarily deep (a dict passed to `select` through `eval`): a query
  * nested deeper than text can be (the parser's 1024 levels) is refused
- * (query_too_deep), so no walk ever meets one (#1591).  The walks that
+ * (query_enter), so no walk ever meets one (#1591).  The walks that
  * decide a membership (in, not-in) read the query's text to this depth, so
  * how deep an atom is nested never changes its answer (#2176); a lambda's
  * body they follow is bounded by the lambdas on the way, not by depth. */
@@ -5735,6 +5763,7 @@ static bool key_bind_params(ray_t* params, ray_t** args, int64_t nargs, uint8_t 
  * effect). */
 static _Thread_local int g_probe_body;   /* the bodies of lambda values the walk is in (probe_head_hidden) */
 static bool key_lambda_call_pure(ray_t* lam, ray_t** args, int64_t nargs, int depth, const key_pure_ctx_t* caller) {
+    if (walk_short()) return false;
     /* A trusted lambda (.sys.trust) is opaque: called by restricted code,
      * it runs isolated from the query, so its body does not say what the
      * call reads.  An effect, which also keeps query_inline_walk from
@@ -5760,6 +5789,7 @@ static bool key_lambda_call_pure(ray_t* lam, ray_t** args, int64_t nargs, int de
  * bound to its parameters, or each parameter bound to `kind`. */
 static bool key_literal_call_kind(ray_t* lit, ray_t** args, int64_t nargs, uint8_t kind, int depth,
                                   const key_pure_ctx_t* outer) {
+    if (walk_short()) return false;
     ray_t** le = ray_data(lit);
     if (outer->n > KEY_PURE_MAX_BIND) return false;
     key_bind_t binds[KEY_PURE_MAX_BIND];
@@ -6710,6 +6740,7 @@ static clo_row_val_t clo_row_call(clo_row_val_t f, const clo_row_val_t* args, in
  * name may be a column. */
 static clo_row_val_t clo_row(ray_t* e, clo_row_t* c, const clo_row_env_t* env, bool text, int depth) {
     if (!e || depth > 32 || --c->steps <= 0) return clo_row_not;
+    if ((depth & 7) == 7 && walk_short()) return clo_row_not;
     if (e->type == -RAY_I64 || e->type == -RAY_F64) return clo_row_is(CR_ATOM, (int8_t)-e->type);
     if (e->type == RAY_LAMBDA) return clo_row_fn(e, NULL, NULL);
     if (e->type == -RAY_SYM) {
@@ -7076,6 +7107,7 @@ static int key_head_builtins(int64_t id, const key_pure_ctx_t* ctx, ray_t** out,
 static int key_higher_order_pure(int64_t id, ray_t** es, int64_t n, int depth, key_pure_ctx_t* ctx) {
     ray_t* cand[4];
     int nc = key_head_builtins(id, ctx, cand, 0, 4, 0);
+    if (nc > 0 && walk_short()) return 0;
     int shortcut = -1;   /* the one candidate's shortcut kind, when there is one */
     bool any = false;
     for (int c = 0; c < nc; c++) {
@@ -7160,6 +7192,7 @@ static bool key_collect_lets(ray_t* expr, int64_t* names, int* nn, int depth, co
 static bool key_expr_pure(ray_t* expr, int depth, key_pure_ctx_t* ctx) {
     if (!expr) return true;
     if (depth > 16) return false;
+    if ((depth & 7) == 0 && walk_short()) return false;
     if (expr->type == -RAY_SYM) {
         if (expr->attrs & ATTR_QUOTED) return true;
         return key_name_pure(expr->i64, NULL, 0, depth, ctx);
@@ -7591,6 +7624,7 @@ static bool query_lead_written_bug(ray_t* e, ray_t* tbl, const lead_lets_t* L, b
         return query_lead_written_bug(ray_dict_vals(e), tbl, L, in_cond, depth + 1);
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len) return false;
     if (depth > 64) return true;
+    if ((depth & 7) == 7 && walk_short()) return true;
     ray_t** el = (ray_t**)ray_data(e);
     ray_t* f = query_lead_head_fn(e);
     int n = L ? L->n : 0;
@@ -7655,6 +7689,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
                        int depth, int* budget, bool named_body, query_inline_scope_t* scope,
                        const bool lead_walk) {
     if (!expr || depth > 24 || --*budget < 0) return NULL;
+    if ((depth & 3) == 3 && walk_short()) return NULL;
     /* A literal symbol in a named helper's body is the symbol, as in
      * bytecode; text written in the query, inline lambdas included, keeps
      * the query's column rule. */
@@ -11085,6 +11120,7 @@ static bool wv_walk_stmts(ray_t* const* sts, int64_t nst, ray_t* tbl, int depth,
                           bool do_forms);
 static bool wv_walk_lambda(ray_t* fnv, const wv_scope_t* lex, ray_t* const* args, int64_t nargs,
                            bool passed, ray_t* tbl, int depth, const wv_scope_t* sc, bool agg) {
+    if (walk_short()) return false;
     ray_t* lparams = NULL;
     ray_t* const* lbody = NULL;
     int64_t nlbody = 0;
@@ -11183,6 +11219,7 @@ static bool wv_no_param_lambda(ray_t* fnv, const wv_scope_t* lex) {
  * count, they are classified as written. */
 static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_scope_t* sc, bool agg) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > WV_MAX_DEPTH) return false;
+    if ((depth & 3) == 3 && walk_short()) return false;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     ray_t* fnv = NULL;
@@ -11388,6 +11425,7 @@ static bool hr_bind(wv_scope_t* inner, int64_t ps, int s) {
 static bool hr_lambda_one_value(ray_t* fnv, const wv_scope_t* lex, ray_t* lparams, ray_t* const* lbody,
                                 int64_t nlbody, ray_t* const* args, int64_t nargs, const signed char* shp,
                                 ray_t* tbl, const wv_scope_t* sc, int depth) {
+    if (walk_short()) return false;
     if (nlbody < 1) return false;
     /* a recursive call: what the rest of its body gives decides */
     for (const wv_scope_t* s = sc; s; s = s->caller) if (s->body_id == fnv) return true;
@@ -11604,6 +11642,7 @@ static int hr_hof_one_value(ray_t* e, ray_t* fn, ray_t* tbl, const wv_scope_t* s
 
 static bool helper_result_one_value(ray_t* e, ray_t* tbl, const wv_scope_t* sc, int depth) {
     if (!e || depth > WV_MAX_DEPTH) return false;
+    if ((depth & 3) == 3 && walk_short()) return false;
     if (e->type == -RAY_SYM) {
         if (e->attrs & ATTR_QUOTED) return true;
         if (sc) {
@@ -18967,6 +19006,7 @@ typedef struct {
 static bool ifc_expr_ok(ray_t* e, ray_t* tbl, const int64_t* names, ray_t* const* exprs, int n_al,
                         int64_t* bound, int nbound, ifc_reads_t* rd, int depth) {
     if (!e || depth > 64) return false;
+    if ((depth & 7) == 7 && walk_short()) return false;
     if (e->type == -RAY_SYM) {
         bool quoted = (e->attrs & ATTR_QUOTED) != 0;
         if (!quoted)
@@ -27422,7 +27462,7 @@ static __attribute__((noinline)) ray_t* win_shift_rows(ray_t* e, const char* nam
  * row.
  * `funcs:` is a nested RAY_DICT whose values are list expressions (fn col).
  */
-static ray_t* query_too_deep(ray_t** args, int64_t n, const char* verb);
+static ray_t* query_enter(ray_t** args, int64_t n, const char* verb, size_t* kept);
 static __attribute__((noinline)) ray_t* window_run(ray_t** args, int64_t n) {
     ray_t* dict = args[0];
     if (!dict || dict->type != RAY_DICT)
@@ -27711,10 +27751,10 @@ static __attribute__((noinline)) ray_t* window_run(ray_t** args, int64_t n) {
 ray_t* ray_window_fn(ray_t** args, int64_t n) {
     if (n < 1)
         return ray_error("arity", "window: expects a query dict, got %lld args", (long long)n);
-    ray_t* deep = query_too_deep(args, n, "window");
+    size_t kept;
+    ray_t* deep = query_enter(args, n, "window", &kept);
     if (deep) return deep;
-    g_query_under_way++;
-    return query_depth_end(window_run(args, n), "window");
+    return query_depth_end(window_run(args, n), "window", kept);
 }
 
 typedef enum {
@@ -31946,10 +31986,33 @@ static ray_t* select_check_key_named_outputs(ray_t* dict) {
     return NULL;
 }
 
-static ray_t* query_too_deep(ray_t** args, int64_t n, const char* verb) {
+/* A query `args` begins: NULL, or limit when it nests deeper than a query
+ * may, or than this thread's stack holds.  The evaluator and the planner
+ * check the stack as they recurse, down to its reserve.  From there a walk
+ * over the text may still start, some 250 of them with small frames and no
+ * check: for a text nested deeper than the reserve covers, the room for one
+ * is kept free while the query runs (*kept, for query_depth_end).  And the
+ * engine's own functions, which nest to a fixed depth (about 200 KB in a
+ * dense grouping, whose tables are on the stack), must fit below here. */
+#if defined(RAY_STACK_SANITIZED)
+enum { QUERY_WALK_FRAME = 4096, QUERY_ENGINE_ROOM = 384 << 10 };
+#elif defined(__OPTIMIZE__)
+enum { QUERY_WALK_FRAME = 256, QUERY_ENGINE_ROOM = 192 << 10 };
+#else
+enum { QUERY_WALK_FRAME = 1024, QUERY_ENGINE_ROOM = 256 << 10 };
+#endif
+enum { QUERY_NEST_FREE = 64 };   /* levels the reserve covers */
+static __attribute__((noinline)) ray_t* query_enter(ray_t** args, int64_t n, const char* verb, size_t* kept) {
+    int64_t deep = 0;
     for (int64_t i = 0; i < n; i++)
-        if (ray_nests_deeper_than(args[i], QUERY_MAX_NEST))
-            return ray_error("limit", "%s: query nested deeper than %d levels", verb, QUERY_MAX_NEST);
+        for (int64_t d = deep ? deep : QUERY_NEST_FREE; ray_nests_deeper_than(args[i], d); d = deep) {
+            if (d == QUERY_MAX_NEST) return ray_error("limit", "%s: query nested deeper than %d levels", verb, QUERY_MAX_NEST);
+            deep = 2 * d;
+        }
+    /* an ample reserve holds the engine's functions: nothing to ask or keep */
+    if (deep == 0 && RAY_LIKELY(ray_stack_ample())) *kept = QUERY_KEPT_NONE;
+    else if (!ray_stack_keep((size_t)deep * QUERY_WALK_FRAME, ray_stack_ample() ? 0 : QUERY_ENGINE_ROOM, kept)) return query_stack_error(verb);
+    g_query_under_way++;
     return NULL;
 }
 
@@ -32089,6 +32152,7 @@ static void hoist_ren_drop(hoist_ren_t* r, int64_t sym) {
 static ray_t* hoist_rename(ray_t* e, hoist_ren_t r, int depth) {
     if (!e) return NULL;
     if (r.n == 0) { ray_retain(e); return e; }
+    if ((depth & 7) == 7 && walk_short()) { ray_retain(e); return e; }
     if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) {
         for (int k = 0; k < r.n; k++)
             if (r.from[k] == e->i64) { ray_t* s = ray_sym(r.to[k]); return s ? s : ray_error("oom", NULL); }
@@ -32596,6 +32660,7 @@ static bool hoist_heads_name(ray_t* x, const int64_t* nm, int n, int depth) {
 static bool hoist_nested_group_let(ray_t* x, ray_t* tbl, const int64_t* rn, int nr, int depth) {
     if (!x || x->type != RAY_LIST || x->len < 2 || (x->attrs & ATTR_QUOTED)) return false;
     if (depth > 64) return true;   /* too deep to tell: per group, the direct call */
+    if ((depth & 7) == 7 && walk_short()) return true;
     ray_t** xs = (ray_t**)ray_data(x);
     switch (hoist_head_kind(x)) {
     case HK_DO: break;
@@ -32854,6 +32919,7 @@ static ray_t* hoist_do_group(ray_t* e, hoist_ctx_t* c, int depth) {
  * verb pushed).  Owned, or the error an earlier form raised. */
 static ray_t* hoist_do_expr(ray_t* e, hoist_ctx_t* c, int depth) {
     if (!hoist_has_do(e, depth)) { ray_retain(e); return e; }
+    if (walk_short_any()) return query_stack_error("do");
     ray_t** es = (ray_t**)ray_data(e);
     int kind = hoist_head_kind(e);
     if (kind == HK_DO) {
@@ -33769,10 +33835,10 @@ ray_t* select_with_leads(ray_t** args, int64_t n, unsigned plan, const bool entr
 }
 
 static __attribute__((noinline)) ray_t* ray_select_forms(ray_t** args, int64_t n) {
-    ray_t* deep = query_too_deep(args, n, "select");
+    size_t kept;
+    ray_t* deep = query_enter(args, n, "select", &kept);
     if (deep) return deep;
-    g_query_under_way++;
-    return query_depth_end(select_with_leads(args, n, 0, true), "select");
+    return query_depth_end(select_with_leads(args, n, 0, true), "select", kept);
 }
 
 /* A global is bound to a form: the query is planned with the forms written
@@ -46196,6 +46262,7 @@ static ray_t* wfold_with(ray_t* e, int64_t i, ray_t* v) {
  * folded (or an allocation fails: the where: then runs as written). */
 static ray_t* wfold_where(ray_t* e, ray_t* tbl, ray_t* dict, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || depth > 64) return NULL;
+    if ((depth & 7) == 7 && walk_short()) return NULL;
     int64_t n = ray_len(e);
     if (n < 2) return NULL;
     ray_t** el = (ray_t**)ray_data(e);
@@ -46340,6 +46407,7 @@ static ray_t* select_closure_place(ray_t* v, int64_t nrows, bool* one) {
 }
 
 static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan) {
+    if (walk_short()) return query_stack_error("select");
     select_owned_t own = {0};
     ray_t* r = ray_select_body(args, n, plan, &own);
     if (RAY_UNLIKELY(own.deferred)) {
@@ -56656,10 +56724,10 @@ static __attribute__((noinline)) ray_t* update_forms_run(ray_t** args, int64_t n
     return r;
 }
 static __attribute__((noinline)) ray_t* ray_update_forms(ray_t** args, int64_t n) {
-    ray_t* deep = query_too_deep(args, n, "update");
+    size_t kept;
+    ray_t* deep = query_enter(args, n, "update", &kept);
     if (deep) return deep;
-    g_query_under_way++;
-    return query_depth_end(update_forms_run(args, n), "update");
+    return query_depth_end(update_forms_run(args, n), "update", kept);
 }
 
 /* ray_select_qfa for an update. */
@@ -57074,6 +57142,7 @@ static ray_t* ray_update_lowered(ray_t** args, int64_t n, bool user_fn) {
     return r;
 }
 static ray_t* ray_update_lowered_in(ray_t** args, int64_t n, bool user_fn) {
+    if (walk_short()) return query_stack_error("update");
     if (n < 1) return ray_error("arity", "update: expects a query dict, got %lld args", (long long)n);
     ray_t* dict = args[0];
     if (!dict || dict->type != RAY_DICT)
@@ -65326,14 +65395,14 @@ static __attribute__((noinline)) ray_t* delete_run(ray_t** args, int64_t n) {
 }
 ray_t* ray_delete(ray_t** args, int64_t n) {
     if (n < 1) return ray_error("arity", "delete: expects a query dict, got %lld args", (long long)n);
-    ray_t* deep = query_too_deep(args, n, "delete");
+    size_t kept;
+    ray_t* deep = query_enter(args, n, "delete", &kept);
     if (deep) return deep;
-    g_query_under_way++;
     /* planned as an update is: the plan's oom flag read as there (#2330) */
     bool was = plan_oom_begin();
     ray_t* outer = g_query_clauses;
     g_query_clauses = NULL;   /* a delete is planned as before #2370 */
-    ray_t* r = query_depth_end(delete_run(args, n), "delete");
+    ray_t* r = query_depth_end(delete_run(args, n), "delete", kept);
     g_query_clauses = outer;
     return plan_oom_end(r, was);
 }

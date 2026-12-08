@@ -323,6 +323,29 @@ bool     ray_thread_stack_bounds(uintptr_t* lo, uintptr_t* hi);
  * the levels between. */
 bool ray_stack_short(void);
 
+/* Keeps `bytes` more than the reserve free until ray_stack_unkeep: for a
+ * walk of known depth that makes no check of its own and may start at any
+ * point in between.  *was is for ray_stack_unkeep; keeping less than is
+ * kept already changes nothing.  False, with nothing changed, when that and
+ * `room` more are not free here; of a small stack no more than half is
+ * asked for `room` and the reserve. */
+bool ray_stack_keep(size_t bytes, size_t room, size_t* was);
+void ray_stack_unkeep(size_t was);
+/* Are `bytes` left to the end of the stack, the reserve included?  For a
+ * function whose own tables are on the stack. */
+bool ray_stack_has(size_t bytes);
+/* Is the reserve itself 384 KB or more, as on an 8 MB stack?  It then holds
+ * what the engine's functions and the bounded walks take. */
+extern RAY_TLS bool ray_stack_ample_tl;        /* false until the floor is read */
+static inline bool ray_stack_ample(void) { return ray_stack_ample_tl; }
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+  #define RAY_STACK_SANITIZED 1
+#elif defined(__has_feature)
+  #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+    #define RAY_STACK_SANITIZED 1
+  #endif
+#endif
+
 /* The CPUs this process may run on: the affinity mask on Linux (taskset, a
  * cpuset or docker --cpuset-cpus narrow it), ray_thread_count elsewhere. */
 uint32_t ray_cpu_set_count(void);

@@ -365,6 +365,10 @@ void ray_eval_clear_interrupt(void);
 int  ray_eval_is_interrupted(void);
 /* Depth of the evaluation in progress on this thread: 0 between statements. */
 int  ray_eval_depth(void);
+/* From `on` to off nothing is evaluated on this thread: each evaluation and
+ * call raises limit.  For a query that is to raise limit and must not run
+ * what is left of it. */
+void ray_eval_refuse(bool on);
 
 /* Return the current eval context's nfo (source location) object, or NULL. */
 /* A top-level request has ended and released its parsed text: sweep the
