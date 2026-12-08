@@ -233,7 +233,9 @@ holds for a global bound to `if`, `try`, `fn`, `quote`, `and` or `or`
 - **A `let`'s value is a binding of the query.** Its provenance decides how the
   last form reads it, not its length. A value computed from the rows is
   column-like: it lines up with the selected rows, beside an aggregate, under
-  `by:` and in `update … where:` alike, on in-memory and partitioned tables. Any
+  `by:` and in `update … where:` alike, on in-memory and partitioned tables
+  (under `where:` and `by:` together too: each group reads its own kept rows,
+  [#2306](https://github.com/RayforceDB/rayforce/issues/2306)). Any
   other value follows the rule for a vector written in the query (a global, a
   parameter): it is a constant, and in an aggregate one as long as the table
   is read as a column ([Aggregate sources](../queries/select.md#aggregate-sources)).

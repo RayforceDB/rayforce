@@ -29828,7 +29828,17 @@ static ray_t* hoist_need_rows(hoist_ctx_t* c) {
             bool want = c->keep_all;
             for (int r = 0; r < c->nkeep && !want; r++) want = c->keep[r] == cn;
             if (!want) continue;
-            ray_t* g = ray_at_fn(ray_table_col_idx(src, ci), idx);
+            ray_t* col = ray_table_col_idx(src, ci);
+            ray_t* flat = NULL;
+            ray_col_meta_t cm;
+            if (ray_table_col_meta_idx(src, ci, &cm) && (RAY_IS_PARTED(cm.type) || cm.type == RAY_MAPCOMMON)) {
+                /* a parted table's kept rows, as hoist_rows_table reads them (#2306) */
+                flat = query_materialize_parted_col(col, src);
+                if (!flat || RAY_IS_ERR(flat)) { ray_release(out); return flat ? flat : ray_error("oom", NULL); }
+                col = flat;
+            }
+            ray_t* g = ray_at_fn(col, idx);
+            if (flat) ray_release(flat);
             if (!g || RAY_IS_ERR(g)) { ray_release(out); return g ? g : ray_error("oom", NULL); }
             out = ray_table_add_col(out, cn, g);
             ray_release(g);
@@ -30363,7 +30373,9 @@ static ray_t* hoist_do_expr(ray_t* e, hoist_ctx_t* c, int depth) {
             int64_t hid = ray_sym_intern(nm, (size_t)ln);
             bool as_col = c->cols && brows[k] == 1 && (ray_is_vec(v) || v->type == RAY_LIST) &&
                           ray_len(v) == (c->kept_only && c->idx ? ray_table_nrows(*c->cols)
-                                                                 : ray_table_nrows(c->tbl));
+                                                                 : ray_table_nrows(c->tbl)) &&
+                          /* a parted table read as it stands takes no column */
+                          (*c->cols != c->tbl || !table_has_parted_columns(c->tbl));
             if (as_col) {
                 /* a column of the table the query reads, beside its own */
                 ray_t* t2 = ray_table_add_col(*c->cols, hid, v);
@@ -30578,9 +30590,26 @@ static ray_t* query_hoist_do_dict(ray_t* dict, bool* pushed, int64_t* key_names,
     int64_t next = 0;
     /* hidden columns go to a copy of the table, read in place of `from:` */
     ray_t* coltbl = NULL;
-    if (!from_sym && !table_has_parted_columns(tbl)) { ray_retain(tbl); coltbl = tbl; }
+    /* a parted table takes no column: a select with where: whose output
+     * binds a let the hoist binds (any without by:, one of no group's value
+     * under it, hoist_do_shape) reads the kept rows of it as a table in
+     * memory (hoist_need_rows), as it reads an in-memory table's; the rest
+     * bind locals (#2306) */
+    bool parted = table_has_parted_columns(tbl);
+    bool parted_rows = false;
+    if (parted && !from_sym && kept_only && rest && where_i >= 0) {
+        parted_rows = !by;
+        for (int64_t i = 0; i < nd && !parted_rows; i++) {
+            int64_t k = sym_cell_runtime_id(keys, i);
+            if (hoist_clause_skipped(k) || k == id_from || k == id_where || k == id_by ||
+                !(i < 64 ? (hasm >> i) & 1 : hoist_value_has_do(vs[i])))
+                continue;
+            parted_rows = hoist_head_kind(vs[i]) != HK_DO || hoist_do_shape(vs[i], tbl) == HD_ORDERED;
+        }
+    }
+    if (!from_sym && (!parted || parted_rows)) { ray_retain(tbl); coltbl = tbl; }
     hoist_ctx_t whole = { .tbl = tbl, .where = NULL, .mask = NULL, .idx = NULL, .pos = NULL, .next = &next,
-                          .cols = coltbl ? &coltbl : NULL };
+                          .cols = coltbl && !parted ? &coltbl : NULL };
     if (where_i >= 0) {
         ray_t* w = hoist_do_expr(ns[where_i], &whole, 0);
         if (!w || RAY_IS_ERR(w)) err = w ? w : ray_error("oom", NULL);
