@@ -80,6 +80,20 @@ int main(int argc, char** argv) {
 }
 ```
 
+#### What ends with the runtime
+
+What a runtime gave out is valid until `ray_runtime_destroy`. Release everything before calling it. Afterwards the following are invalid, whatever their reference counts and whichever thread made or holds them, a copy kept in static or thread-local storage included:
+
+- every `ray_t*`, owned or borrowed: values, results of `ray_fmt`, error objects, tables mapped from disk, and what `ray_sym_str` and `ray_env_get` answer. No function may be given one, `ray_retain`, `ray_release`, `ray_free` and `ray_error_free` included;
+- every pointer borrowed from one, by `ray_data`, `ray_data_slice_path`, `ray_vec_get`, `ray_str_ptr`, `ray_str_vec_get`, `ray_err_msg` or `ray_sym_vec_domain`;
+- buffers of `ray_alloc_raw`, `ray_calloc_raw` and `ray_realloc_raw`, which may not be given to `ray_free_raw` or `ray_realloc_raw` either;
+- the array of `ray_sym_strings_borrow`;
+- symbol ids, unless the next runtime is created from this one's symbol table, saved with `ray_sym_save` (`ray_runtime_create_with_sym`): the saved ids are kept then.
+
+A poll, and the connection handles that live in it, inbound or outbound, end earlier: detach it with `ray_runtime_set_poll(NULL)` and destroy it with `ray_poll_destroy` before destroying the runtime.
+
+Still valid afterwards are the static `RAY_NULL_OBJ` and `RAY_OOM_OBJ`, the static texts of `ray_err_code`, `ray_err_code_str`, `ray_error_usage`, `ray_version_string` and `ray_git_commit`, and `ray_error_msg` under its own rule (until the next error on the thread, or `ray_error_clear`). A callback given to `ray_progress_set_callback` stays registered, in the next runtime too, until it is replaced: keep its `user` valid as long. Append-only logs (`ray_aof_*`) do not depend on a runtime.
+
 #### Processes and `fork()`
 
 A child that an embedding process `fork()`s and that runs Rayforce code must `exec` a fresh program, which then calls `ray_runtime_create` itself.  Calling `ray_runtime_create` in the forked copy does not give it an allocator of its own: the copy keeps the parent's heaps.  Memory that has spilled to files is not inherited by a forked child at all, so a forked copy that reaches it faults.  See [the memory guide on spilling](../guides/memory.md#8-total-ram-and-out-of-core-spill).

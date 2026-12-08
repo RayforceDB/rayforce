@@ -942,9 +942,11 @@ bool     ray_sym_ensure_cap(uint32_t needed);
  * the whole process-global intern table to `path` (tmp + fsync + atomic
  * rename, replacing whatever was there; single-writer contract);
  * ray_sym_load restores it, requiring every entry to land at the id equal
- * to its file position so ids from the saved session stay valid (see
- * ray_runtime_create_with_sym).  Stored tables do not use these: their
- * symbols live in per-table symfiles managed by the storage layer. */
+ * to its file position so ids from the saved session stay valid in a
+ * runtime created from that file (ray_runtime_create_with_sym); in any
+ * other later runtime they are not (ray_runtime_destroy).  Stored tables
+ * do not use these: their symbols live in per-table symfiles managed by
+ * the storage layer. */
 ray_err_t ray_sym_save(const char* path);
 ray_err_t ray_sym_load(const char* path);
 
@@ -957,7 +959,8 @@ ray_err_t ray_sym_load(const char* path);
 /* Borrowed: the binding's own value, NULL when the name is unbound.  Valid
  * until the name is rebound or removed (a later ray_env_set, or Rayfall
  * that sets it), and for a dotted name (`a.b`) also until its head `a` is
- * rebound or written; retain it to keep it past that. */
+ * rebound or written; retain it to keep it past that, never past
+ * ray_runtime_destroy. */
 ray_t*    ray_env_get(int64_t sym_id);
 /* Binds sym_id to val, retained (the caller keeps and releases its own
  * reference), releasing the value bound before.  Either way the caller
@@ -1113,7 +1116,35 @@ ray_runtime_t* ray_runtime_create_with_sym_err(const char* sym_path,
                                                 ray_err_t*  out_sym_err);
 
 /* Tear down the runtime: lang state, env, VMs, heap.  Always pair with
- * exactly one ray_runtime_create* call. */
+ * exactly one ray_runtime_create* call.
+ *
+ * What a runtime gave out is valid until this call.  Release everything
+ * before making it; afterwards these are invalid, whatever their reference
+ * counts and whichever thread made or holds them, a copy kept in static or
+ * thread-local storage included:
+ *   - every ray_t*, owned or borrowed: values, results of ray_fmt, error
+ *     objects, tables mapped from disk, what ray_sym_str and ray_env_get
+ *     answer.  No function may be given one, ray_retain, ray_release,
+ *     ray_free and ray_error_free included;
+ *   - every pointer borrowed from one: ray_data, ray_data_slice_path,
+ *     ray_vec_get, ray_str_ptr, ray_str_vec_get, ray_err_msg,
+ *     ray_sym_vec_domain;
+ *   - buffers of ray_alloc_raw, ray_calloc_raw and ray_realloc_raw, which
+ *     may not be given to ray_free_raw or ray_realloc_raw either;
+ *   - the array of ray_sym_strings_borrow;
+ *   - symbol ids, unless the next runtime is created from this one's symbol
+ *     table, saved with ray_sym_save (ray_runtime_create_with_sym): the
+ *     saved ids are kept then.
+ * A poll, and the connection handles that live in it, inbound or outbound,
+ * end earlier: detach and destroy it before this call (Host-Driven Event
+ * Loop API, below).
+ *
+ * Still valid afterwards: the static RAY_NULL_OBJ and RAY_OOM_OBJ; the
+ * static texts of ray_err_code, ray_err_code_str, ray_error_usage,
+ * ray_version_string and ray_git_commit; and ray_error_msg under its own
+ * rule.  A callback given to ray_progress_set_callback stays registered, in
+ * the next runtime too, until it is replaced: keep its `user` valid as long.
+ * Append-only logs (ray_aof_*) do not depend on a runtime. */
 void ray_runtime_destroy(ray_runtime_t* rt);
 
 /* ===== Host-Driven Event Loop API =====
