@@ -63,6 +63,10 @@
 #include <sys/un.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <poll.h>
+#ifdef __APPLE__
+#include <sys/event.h>
+#endif
 #include <unistd.h>
 #endif
 #include <rayforce.h>
@@ -6179,6 +6183,57 @@ static test_result_t serve_rx_replaced(void) {
     PASS();
 }
 
+/* A client writes a message and closes while the server still has output
+ * queued to it: the message is read before the connection ends. */
+static test_result_t test_ipc_read_before_close(void) {
+    ray_poll_t* p = (ray_poll_t*)ray_runtime_get_poll();
+    int64_t l = ray_ipc_listen_at(p, "127.0.0.1", 0);
+    TEST_ASSERT_TRUE(l >= 0);
+    TEST_ASSERT_EQ_I(HK_EVAL("(do (set Z 0) (set C 0) (set H -1) (set .ipc.on.open (fn [h] (set H h)))"
+                             " (set .ipc.on.close (fn [h] (set C (+ C 1)))) 1)"), 1);
+    ray_t* big = ray_eval_str("(til 100000)");
+    ray_t* msg = ray_str("(set Z (+ Z 1))", 15);
+    ray_poll_frame_t *out = NULL, *in = NULL;
+    TEST_ASSERT_EQ_I(ray_ipc_frame_async_at(big, RAY_IPC_COMPRESS_NEVER, &out), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_ipc_frame_async(msg, &in), RAY_OK);
+    for (int k = 1; k <= 20; k++) {
+        TEST_ASSERT_EQ_I(HK_EVAL("(set H -1)"), -1);
+        ray_sock_t c = ray_sock_connect("127.0.0.1", get_listen_port((ray_sock_t)ray_poll_get(p, l)->fd), 1000);
+        TEST_ASSERT_TRUE(c != RAY_INVALID_SOCK);
+        uint8_t hello[2] = { RAY_SERDE_WIRE_VERSION, 0 };
+        TEST_ASSERT_EQ_I(ray_sock_send(c, hello, 2), 2);
+        int64_t h = -1;
+        for (int i = 0; i < 1000 && (h = HK_EVAL("H")) < 0; i++) ray_poll_run_for(p, 10);
+        ray_selector_t* sel = ray_poll_get(p, h);
+        TEST_ASSERT_NOT_NULL(sel);
+        for (int i = 0; i < 1000 && !sel->tx.buf; i++)
+            TEST_ASSERT_EQ_I(ray_ipc_try_send_frame(h, out), RAY_OK);
+        TEST_ASSERT_NOT_NULL(sel->tx.buf);
+        TEST_ASSERT_EQ_I(ray_sock_send(c, in->data, (size_t)in->size), in->size);
+        ray_sock_close(c);   /* with output unread: a reset */
+        struct pollfd gone = { (int)sel->fd, POLLOUT, 0 };
+        for (int i = 0; i < 10000 && !(gone.revents & (POLLHUP | POLLERR)); i++)
+            if (poll(&gone, 1, 1) > 0 && gone.revents == POLLOUT) sleep_ms(1);
+        TEST_ASSERT_TRUE(gone.revents & (POLLHUP | POLLERR));
+#ifdef __APPLE__
+        /* Reading and writing are two events: the one for writing first. */
+        struct kevent ev[2];
+        EV_SET(&ev[0], (uintptr_t)sel->fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+        EV_SET(&ev[1], (uintptr_t)sel->fd, EVFILT_READ, EV_ADD, 0, 0, (void*)(uintptr_t)h);
+        TEST_ASSERT_EQ_I(kevent((int)p->fd, ev, 2, NULL, 0, NULL), 0);
+#endif
+        for (int i = 0; i < 1000 && HK_EVAL("C") < k; i++) ray_poll_run_for(p, 10);
+        TEST_ASSERT_EQ_I(HK_EVAL("C"), k);
+        TEST_ASSERT_EQ_I(HK_EVAL("Z"), k);
+    }
+    ray_poll_frame_release(out);
+    ray_poll_frame_release(in);
+    ray_release(big);
+    ray_release(msg);
+    TEST_ASSERT_EQ_I(HK_EVAL("(do (set .ipc.on.open 0) (set .ipc.on.close 0) 1)"), 1);
+    PASS();
+}
+
 #ifdef __linux__
 /* This process's eventfds and ring mappings. */
 static int rings_held(void) {
@@ -6312,10 +6367,12 @@ static test_result_t test_ipc_timer_fills_table(void) {
 #else
 static test_result_t test_ipc_callbacks_close_open(void) { SKIP("test/serve.sh needs a POSIX shell"); }
 static test_result_t test_ipc_timer_fills_table(void)    { SKIP("shares the helpers above"); }
+static test_result_t test_ipc_read_before_close(void)    { SKIP("shares the helpers above"); }
 #endif
 
 const test_entry_t ipc_entries[] = {
     { "ipc/callbacks_close_open",        test_ipc_callbacks_close_open,           ipc_setup, ipc_teardown },
+    { "ipc/read_before_close",           test_ipc_read_before_close,              ipc_setup, ipc_teardown },
     { "ipc/timer_fills_table",           test_ipc_timer_fills_table,              ipc_setup, ipc_teardown },
     { "ipc/error_message_roundtrip", test_ipc_error_message_roundtrip, ipc_setup, ipc_teardown },
     { "ipc/connect/no_poll", test_ipc_connect_no_poll, ipc_setup, ipc_teardown },

@@ -247,57 +247,21 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
             /* Process readable data first — even if EOF is also set.
              * A client may send a message and close simultaneously. */
             if (events[i].filter == EVFILT_READ) {
-                for (;;) {
-                    if (sel->rx.recv_fn && sel->rx.buf) {
-                        while (sel->rx.buf->offset < sel->rx.buf->size) {
-                            int64_t nr = sel->rx.recv_fn(
-                                sel->fd,
-                                sel->rx.buf->data + sel->rx.buf->offset,
-                                sel->rx.buf->size - sel->rx.buf->offset);
-                            if (nr <= 0) {
-                                if (nr < 0 && errno == EINTR) continue;
-                                if (nr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-                                    break;
-                                if (sel->error_fn)
-                                    sel->error_fn(poll, sel);
-                                else
-                                    ray_poll_deregister(poll, sel->id);
-                                goto next_event;
-                            }
-                            sel->rx.buf->offset += nr;
-                        }
-                    }
-                    if (sel->rx.buf && sel->rx.buf->offset < sel->rx.buf->size)
-                        break;
-                    if (!sel->rx.read_fn) break;
-                    ray_t* obj = sel->rx.read_fn(poll, sel);
-
-                    /* Re-validate: read_fn may have deregistered this selector */
-                    sel = ray_poll_event_sel(poll, eid);
-                    if (!sel) goto next_event;
-
-                    if (obj && sel->data_fn)
-                        sel->data_fn(poll, sel, obj);
-                    sel = ray_poll_event_sel(poll, eid);
-                    if (!sel) goto next_event;
-                    if (!sel->rx.buf) break;
-                    if (sel->rx.buf->offset >= sel->rx.buf->size) continue;
-                }
+                if (ray_poll_serve_rx(poll, (int64_t)eid) < 0) goto next_event;
             }
 
+            /* The peer may have written before it went, and that is an event
+             * of its own, which can come after this one: read it before the
+             * connection ends. */
             if (events[i].filter == EVFILT_WRITE) {
+                if (ray_poll_tx_flush(poll, sel) >= 0 && !(events[i].flags & EV_EOF))
+                    goto next_event;
+                if (ray_poll_serve_rx(poll, (int64_t)eid) < 0) goto next_event;
                 sel = ray_poll_event_sel(poll, eid);
                 if (!sel) goto next_event;
-                if (ray_poll_tx_flush(poll, sel) < 0) {
-                    sel = ray_poll_event_sel(poll, eid);
-                    if (sel) {
-                        if (sel->error_fn)
-                            sel->error_fn(poll, sel);
-                        else
-                            ray_poll_deregister(poll, sel->id);
-                    }
-                    goto next_event;
-                }
+                if (sel->error_fn) sel->error_fn(poll, sel);
+                else ray_poll_deregister(poll, sel->id);
+                goto next_event;
             }
 
             /* EOF / error — after data is drained */
