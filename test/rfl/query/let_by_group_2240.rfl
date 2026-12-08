@@ -1,0 +1,410 @@
+;; #2240: under by:, a `let` in an output's `do` bound from the rows to a
+;; value that is not one per row (an aggregate, a cell, a count) is bound by
+;; each group from its own rows, as the direct call over the group's rows
+;; binds it.  Group 1 is rows a c (v 1 3), group 2 rows b d (v 2 4).
+(set t (table [v w s d g] (list [1 2 3 4] [5 6 7 8] ['a 'b 'c 'd] [2024.01.01 2024.01.02 2024.01.03 2024.01.04] [1 2 1 2])))
+(set D (fn [f] (list (f [1 3] [5 7] ['a 'c]) (f [2 4] [6 8] ['b 'd]))))
+
+;; the issue's forms: each group's direct call
+(D (fn [v w s] (do (let c (sum v)) c))) -- (list 4 6)
+(at (select {r: (do (let c (sum v)) c) from: t by: g}) 'r) -- [4 6]
+(at (select {r: (do (let c (first s)) c) from: t by: g}) 'r) -- ['a 'b]
+(at (select {r: (do (let c (== (first s) 'a)) (if c v w)) from: t by: g}) 'r) -- (list [1 3] [6 8])
+(at (update {r: (do (let c (sum v)) c) from: t by: g}) 'r) -- [4 6 4 6]
+(at (update {r: (do (let c (== (first s) 'a)) (if c v w)) from: t by: g}) 'r) -- [1 6 3 8]
+
+;; the value beside the rows, a let read by a later let, where:
+(at (select {r: (do (let c (sum v)) (- v c)) from: t by: g}) 'r) -- (list [-3 -1] [-4 -2])
+(at (update {r: (do (let c (sum v)) (- v c)) from: t by: g}) 'r) -- [-3 -4 -1 -2]
+(at (select {r: (do (let c (sum v)) (let e (* c 2)) (+ e c)) from: t by: g}) 'r) -- [12 18]
+(at (select {r: (do (let c (count v)) c) from: t where: (> v 1) by: g}) 'r) -- [2 1]
+(at (select {r: (+ (sum v) (do (let c (max w)) c)) from: t by: g}) 'r) -- [11 14]
+
+;; read twice, bound again, a let of a let, a column's name, a name under
+;; an aggregate: each group's
+(at (select {r: (do (let c (sum v)) (+ c c)) from: t by: g}) 'r) -- [8 12]
+(at (update {r: (do (let c (sum v)) (+ c c)) from: t by: g}) 'r) -- [8 12 8 12]
+(at (select {r: (do (let c (sum v)) (let c (max w)) (- c 1)) from: t by: g}) 'r) -- [6 7]
+(at (select {r: (do (let c (sum v)) (let e (+ c 1)) (* e 2)) from: t by: g}) 'r) -- [10 14]
+(at (select {r: (do (let v (sum v)) (- w v)) from: t by: g}) 'r) -- (list [1 3] [0 2])
+(at (select {r: (do (let c (sum v)) (count c)) from: t by: g}) 'r) -- [1 1]
+(at (select {r: (do (let c (sum v)) (list c)) from: t by: g}) 'r) -- (list [4] [6])
+
+;; a let of an aggregate with an effect is bound per group, by each group's
+;; direct call, and not first over the whole table, with where: or not
+(set k 0)
+(set hk (fn [x] (set k (+ k 1)) x))
+(at (select {r: (do (let c (sum (hk v))) (+ c c)) from: t by: g}) 'r) -- [8 12]
+k -- 2
+(set k 0)
+(at (select {r: (do (let c (sum (hk v))) c) from: t where: (> v 1) by: g}) 'r) -- [6 3]
+k -- 2
+(set k 0)
+(at (select {r: (do (let c (hk (sum v))) c) from: t by: g}) 'r) -- [4 6]
+k -- 2
+
+;; a let never read still raises, as the direct call does (#1653)
+(select {r: (do (let c (sum nosuch)) (sum v)) from: t by: g}) !- name
+(select {r: (do (let c (sum v)) (let e (sum s)) (+ c 1)) from: t by: g}) !- type
+(select {r: (do (let c (sum s)) (if false c 0)) from: t by: g}) !- type
+(update {r: (do (let c (sum s)) c) from: t by: {k: g}}) !- type
+
+;; each group evaluates the do in turn, as its direct call: a set one
+;; group runs is what the next group's let reads
+(set kk 100)
+(at (select {r: (do (let a kk) (let c (sum v)) (set kk 99) (+ a c)) from: t by: g}) 'r) -- [104 105]
+kk -- 99
+(set kk 100)
+(at (select {r: (do (let a kk) (set kk (+ kk 1)) (let c (sum v)) (+ a c)) from: t by: g}) 'r) -- [104 107]
+kk -- 102
+
+;; a group's let reads the column, not a later let of its name
+(set kk 0)
+(at (select {r: (do (let c (sum v)) (set kk 1) (let v (+ v 1)) (+ c (sum v))) from: t by: g}) 'r) -- [10 14]
+
+;; a query that raises after a do is written in runs nothing twice: an
+;; effect in another output, in from:, in where: or in by: runs once
+(set cnt 0)
+(select {a: (do (set cnt (+ cnt 1)) (sum v)) r: (do (let c (sum s)) c) from: t by: g}) !- type
+cnt -- 1
+(set cnt 0)
+(set ft (fn [] (set cnt (+ cnt 1)) t))
+(select {r: (do (let c (sum s)) c) from: (ft) by: g}) !- type
+cnt -- 1
+(set cnt 0)
+(select {r: (do (let c (sum s)) c) from: t where: (do (set cnt (+ cnt 1)) (> v 0)) by: g}) !- type
+cnt -- 1
+(set cnt 0)
+(select {r: (do (let c (sum s)) c) from: t by: (do (set cnt (+ cnt 1)) g)}) !- type
+cnt -- 1
+(set cnt 0)
+(select {a: (do (set cnt (+ cnt 1)) (sum v)) r: (do (let c (sum v)) (+ c (sum s))) from: t by: g}) !- type
+cnt -- 1
+
+;; an effect beside a do that raises: in another output after it, and in
+;; by:, it runs once, before the do's let raises in its group; a query that
+;; answers runs it once, as on dev
+(set kk 0)
+(set hk2 (fn [x] (set kk (+ kk 1)) x))
+(set t3 (table [v w s g] (list [1 2 3 4 5 6] [5 6 7 8 9 10] ['a 'b 'c 'd 'e 'f] [1 2 3 1 2 3])))
+(select {r: (do (let c (sum s)) c) a: (sum (hk2 v)) from: t3 by: g}) !- type
+kk -- 1
+(set kk 0)
+(select {r: (do (let c (sum s)) c) from: t3 by: (hk2 g)}) !- type
+kk -- 1
+(set kk 0)
+(at (select {r: (do (let c (sum v)) c) from: t3 by: (hk2 g)}) 'r) -- [5 7 9]
+kk -- 1
+
+;; a query inside the last form reads the group's let, as the direct call
+;; does: each group's sum against the whole column of T
+(set T (table [v] (list [1 5 9])))
+(at (select {r: (do (let c (sum v)) (count (select {from: T where: (> v c)}))) from: t3 by: g}) 'r) -- [1 1 0]
+
+;; a set beside a lambda in the last form: each group evaluates the do,
+;; the set too, as its direct call
+(set cnt 0)
+(at (select {r: (do (set cnt (+ cnt 1)) (let c (sum v)) ((fn [x] (+ x c)) 1)) from: t by: g}) 'r) -- [5 7]
+cnt -- 2
+
+;; nothing is kept from one query to the next: live memory is flat over
+;; repeated queries of each shape
+(set M (fn [f] (f) (let a (at (.sys.mem) 'bytes-allocated)) (do (map (fn [i] (f)) (til 300)) 0) (- (at (.sys.mem) 'bytes-allocated) a)))
+(<= (M (fn [] (select {r: (do (let c (sum v)) (- v c)) from: t by: g}))) 1024) -- true
+(<= (M (fn [] (select {r: (do (let c (sum v)) (list c)) from: t by: g}))) 1024) -- true
+(<= (M (fn [] (select {r: (do (set cnt (+ cnt 1)) (let c (sum v)) c) from: t by: g}))) 1024) -- true
+(<= (M (fn [] (select {r: (do (let a v) (let c (sum v)) (set cnt 99) (+ a c)) from: t by: g}))) 1024) -- true
+(<= (M (fn [] (select {r: (do (let a cnt) (set cnt (+ cnt 1)) (let c (+ a (sum v))) (+ a c)) from: t by: g}))) 1024) -- true
+(<= (M (fn [] (select {r: (do (set cnt (+ cnt 1)) (let c (sum v)) ((fn [x] (+ x c)) 1)) from: t by: g}))) 1024) -- true
+(<= (M (fn [] (update {r: (do (let c (sum v)) c) from: t by: g}))) 1024) -- true
+
+;; a name bound again inside another form: each group binds it so
+(at (select {r: (do (let c (sum v)) (if true (let c (max w))) c) from: t by: g}) 'r) -- [7 8]
+(at (select {r: (do (let c (sum v)) (let d (count v)) (if true (let c 5)) (+ c d)) from: t by: g}) 'r) -- [7 7]
+(at (select {r: (do (let c (sum v)) (do (let c 5) c) c) from: t by: g}) 'r) -- [4 6]
+(at (select {r: (do (let c (sum v)) ((fn [x] (let c x) c) 5) c) from: t by: g}) 'r) -- [4 6]
+
+;; a group's value bound again to one per row: each group's rows
+(at (select {r: (do (let c (sum v)) (let c (+ c w)) (sum c)) from: t by: g}) 'r) -- [20 26]
+
+;; one aggregate written twice is one slot; two that call a helper with an
+;; effect or draw random numbers are each their own
+(at (select {r: (+ (sum v) (sum v)) from: t by: g}) 'r) -- [8 12]
+(at (select {r: (- (avg w) (avg w)) from: t by: g}) 'r) -- [0.0 0.0]
+(at (select {r: (* (max d) (max d)) from: t by: g}) 'r) !- type
+(set k 0)
+(at (select {r: (+ (sum (hk v)) (sum (hk v))) from: t by: g}) 'r) -- [8 12]
+k -- 2
+(at (select {r: (== (sum (rand 4 1000000)) (sum (rand 4 1000000))) from: t by: g}) 'r) -- [false false]
+
+;; outputs that each write the same aggregate keep their own slots, as on
+;; dev: several outputs, several keys, a GUID key, an update
+(set tq (table [v w g h] (list [1 2 3 4 5 6] [5 6 7 8 9 10] [1 2 1 2 1 2] [0 0 1 1 0 1])))
+(set tq (update {from: tq k: (at [d8fdf21f-78eb-4dca-b74e-5d41712f5668 e8fdf21f-78eb-4dca-b74e-5d41712f5668] (- g 1))}))
+(at (select {a: (+ (sum v) 1) b: (* (sum v) 2) from: tq by: g}) 'b) -- [18 24]
+(at (select {a: (+ (sum v) 1) b: (* (sum v) 2) c: (- (sum v) 3) from: tq by: g}) 'c) -- [6 9]
+(at (select {a: (+ (sum v) 1) b: (* (sum v) 2) from: tq by: [g h]}) 'b) -- [12 4 6 20]
+(at (select {a: (+ (sum v) 1) b: (* (sum v) 2) from: tq by: k}) 'b) -- [18 24]
+(at (select {a: (+ (sum v) (sum v)) b: (* (sum v) 2) from: tq by: g}) 'a) -- [18 24]
+(at (update {a: (+ (sum v) 1) b: (* (sum v) 2) from: tq by: g}) 'b) -- [18 24 18 24 18 24]
+
+;; a helper whose let binds a group's value: each group's, as on dev
+(set hs (fn [x] (let m (sum x)) (- x m)))
+(at (select {r: (hs v) from: t by: g}) 'r) -- (list [-3 -1] [-4 -2])
+
+;; an earlier form with an effect runs in each group, as its direct call
+(set cnt 0)
+(at (select {r: (do (set cnt (+ cnt 1)) (let c (sum v)) c) from: t by: g}) 'r) -- [4 6]
+cnt -- 2
+
+;; unchanged: a let of one value per row, a let of no row, no by:, no rows
+(at (select {r: (do (let c (+ v 1)) (sum c)) from: t by: g}) 'r) -- [6 8]
+(at (select {r: (do (let c 5) (+ c (sum v))) from: t by: g}) 'r) -- [9 11]
+(at (select {r: (do (let c (sum v)) c) from: t}) 'r) -- [10 10 10 10]
+(set t0 (select {from: t where: (> v 100)}))
+(at (select {r: (do (let c (sum v)) (if c v w)) from: t0 by: g}) 'r) -- (at (select {r: (if true v w) from: t0 by: g}) 'r)
+
+;; groups taking arms of two types still raise in an update
+(update {r: (do (let c (== (first s) 'a)) (if c v (any (== s 'b)) d v)) from: t by: g}) !- type
+;; an aggregate of a group's value, which the planner refuses written out,
+;; is each group's direct call: the max of the group's one sum
+(at (select {r: (do (let c (max (sum v))) c) from: t by: g}) 'r) -- [4 6]
+(at (select {r: (do (let c (sum v)) (- (max c) 1)) from: t by: g}) 'r) -- [3 5]
+(at (select {r: (do (let c (sum v)) (sum (- v (avg v)))) from: t by: g}) 'r) -- [0.0 0.0]
+
+;; a chain of lets each reading the one before is not the shape written
+;; in: each group's direct call
+(at (select {r: (do (let x (sum v)) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (> x 0)) from: t by: g}) 'r) -- (D (fn [v w s] (do (let x (sum v)) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (let x (* x (- 2 x))) (> x 0))))
+(at (select {r: (do (let x (* v 2)) (let x (* x (- 2 (* w x)))) (let x (* x (- 2 (* w x)))) (let x (* x (- 2 (* w x)))) (let x (* x (- 2 (* w x)))) (let x (* x (- 2 (* w x)))) (let x (* x (- 2 (* w x)))) (let x (* x (- 2 (* w x)))) (let x (* x (- 2 (* w x)))) (let x (* x (- 2 (* w x)))) (let x (* x (- 2 (* w x)))) (let x (* x (- 2 (* w x)))) (let x (* x (- 2 (* w x)))) (let x (* x (- 2 (* w x)))) (let x (* x (- 2 (* w x)))) (let x (* x (- 2 (* w x)))) (count x)) from: t by: g}) 'r) -- [2 2]
+
+;; a do of lets one value per row, whatever they call, keeps the hoist's
+;; route: each answers as on dev
+(set G 10)
+(set rw (fn [x] (* x 3)))
+(at (select {r: (do (let r (/ v w)) (sum r)) from: t by: g}) 'r) -- (at (select {r: (sum (/ v w)) from: t by: g}) 'r)
+(at (select {r: (do (let r (+ v G)) (sum r)) from: t by: g}) 'r) -- [24 26]
+(at (select {r: (do (let r (% v 3)) (sum r)) from: t by: g}) 'r) -- [1 3]
+(at (select {r: (do (let r (if (> v 2) v 0)) (sum r)) from: t by: g}) 'r) -- [3 4]
+(at (select {r: (do (let r (rw v)) (sum r)) from: t by: g}) 'r) -- [12 18]
+(at (select {r: (do (let r (* v 2)) (sum r)) from: t by: g}) 'r) -- [8 12]
+
+;; beside a group's let, a let one value per row: the do is evaluated per
+;; group, each let over the group's rows
+(at (select {r: (do (let r (/ v w)) (let c (sum v)) (+ c (sum r))) from: t by: g}) 'r) -- (at (select {r: (+ (sum v) (sum (/ v w))) from: t by: g}) 'r)
+(at (select {r: (do (let r (* v 2)) (let c (sum r)) (- r c)) from: t by: g}) 'r) -- (list [-6 -2] [-8 -4])
+(set k 0)
+(at (select {r: (do (let r (rw v)) (let c (hk (sum v))) (+ c (sum r))) from: t by: g}) 'r) -- [16 24]
+k -- 2
+(at (select {r: (do (let r (* v 2)) (let c (sum r)) (- r c)) from: t where: (> v 1) by: g}) 'r) -- (at (select {r: (- (* v 2) (sum (* v 2))) from: t where: (> v 1) by: g}) 'r)
+(at (update {r: (do (let r (* v 2)) (let c (sum r)) (- r c)) from: t by: g}) 'r) -- [-6 -8 -2 -4]
+(at (select {r: (do (set kk 1) (let c (sum v)) (- v c)) from: t where: (> v 1) by: g}) 'r) -- (list [-4 -2] [0])
+
+;; a group's let reading a global: the do is evaluated per group, a set
+;; beside it run by each group
+(set cnt 0)
+(at (select {r: (do (set cnt (+ cnt 1)) (let c (* G (sum v))) c) from: t by: g}) 'r) -- [40 60]
+cnt -- 2
+
+;; a do evaluated per group keeps nothing from one query to the next
+(<= (M (fn [] (select {r: (do (let r (* v 2)) (let c (sum r)) (- r c)) from: t by: g}))) 1024) -- true
+(<= (M (fn [] (select {r: (do (let r (rw v)) (let c (max (sum v))) (+ c (sum r))) from: t by: g}))) 1024) -- true
+
+;; a do of any length: each form is read, under by: its sets run in each
+;; group as the direct call, in where: once, and its group's let is each
+;; group's
+(set cnt 0)
+(at (select {r: (do (let c (sum v)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) c) from: t by: g}) 'r) -- [4 6]
+cnt -- 126
+(set cnt 0)
+(at (select {r: (do (let c (sum v)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) c) from: t}) 'r) -- [10 10 10 10]
+cnt -- 63
+(set cnt 0)
+(count (select {from: t where: (do (let c (avg v)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (> v c))})) -- 2
+cnt -- 63
+(set cnt 0)
+(at (select {r: (do (let c (sum v)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) c) from: t where: (> v 1) by: g}) 'r) -- [6 3]
+cnt -- 126
+(set cnt 0)
+(at (select {r: (do (let c (sum v)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) c) from: t by: g}) 'r) -- [4 6]
+cnt -- 128
+(set cnt 0)
+(at (select {r: (do (let c (sum v)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) c) from: t}) 'r) -- [10 10 10 10]
+cnt -- 64
+(set cnt 0)
+(count (select {from: t where: (do (let c (avg v)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (> v c))})) -- 2
+cnt -- 64
+(set cnt 0)
+(at (select {r: (do (let c (sum v)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) c) from: t where: (> v 1) by: g}) 'r) -- [6 3]
+cnt -- 128
+(set cnt 0)
+(at (select {r: (do (let c (sum v)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) c) from: t by: g}) 'r) -- [4 6]
+cnt -- 130
+(set cnt 0)
+(at (select {r: (do (let c (sum v)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) c) from: t}) 'r) -- [10 10 10 10]
+cnt -- 65
+(set cnt 0)
+(count (select {from: t where: (do (let c (avg v)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (> v c))})) -- 2
+cnt -- 65
+(set cnt 0)
+(at (select {r: (do (let c (sum v)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) c) from: t where: (> v 1) by: g}) 'r) -- [6 3]
+cnt -- 130
+(set cnt 0)
+(at (select {r: (do (let c (sum v)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) c) from: t by: g}) 'r) -- [4 6]
+cnt -- 132
+(set cnt 0)
+(at (select {r: (do (let c (sum v)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) c) from: t}) 'r) -- [10 10 10 10]
+cnt -- 66
+(set cnt 0)
+(count (select {from: t where: (do (let c (avg v)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (> v c))})) -- 2
+cnt -- 66
+(set cnt 0)
+(at (select {r: (do (let c (sum v)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) c) from: t where: (> v 1) by: g}) 'r) -- [6 3]
+cnt -- 132
+(set cnt 0)
+(at (select {r: (do (let c (sum v)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) c) from: t by: g}) 'r) -- [4 6]
+cnt -- 398
+(set cnt 0)
+(at (select {r: (do (let c (sum v)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) c) from: t}) 'r) -- [10 10 10 10]
+cnt -- 199
+(set cnt 0)
+(count (select {from: t where: (do (let c (avg v)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (> v c))})) -- 2
+cnt -- 199
+(set cnt 0)
+(at (select {r: (do (let c (sum v)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) (set cnt (+ cnt 1)) c) from: t where: (> v 1) by: g}) 'r) -- [6 3]
+cnt -- 398
+
+;; however many lets beside it, a group's let is each group's: the do is
+;; evaluated per group, past 32 names too
+(at (select {r: (do (let c (* G (sum v))) (let x0 0) (let x1 1) (let x2 2) (let x3 3) (let x4 4) (let x5 5) (let x6 6) (let x7 7) (let x8 8) (let x9 9) (let x10 10) (let x11 11) (let x12 12) (let x13 13) (let x14 14) (let x15 15) c) from: t by: g}) 'r) -- [40 60]
+(set k 0)
+(at (select {r: (do (let c (sum (hk v))) (let x0 0) (let x1 1) (let x2 2) (let x3 3) (let x4 4) (let x5 5) (let x6 6) (let x7 7) (let x8 8) (let x9 9) (let x10 10) (let x11 11) (let x12 12) (let x13 13) (let x14 14) (let x15 15) c) from: t by: g}) 'r) -- [4 6]
+k -- 2
+(at (select {r: (do (let c (* G (sum v))) (let x0 0) (let x1 1) (let x2 2) (let x3 3) (let x4 4) (let x5 5) (let x6 6) (let x7 7) (let x8 8) (let x9 9) (let x10 10) (let x11 11) (let x12 12) (let x13 13) (let x14 14) (let x15 15) (let x16 16) c) from: t by: g}) 'r) -- [40 60]
+(set k 0)
+(at (select {r: (do (let c (sum (hk v))) (let x0 0) (let x1 1) (let x2 2) (let x3 3) (let x4 4) (let x5 5) (let x6 6) (let x7 7) (let x8 8) (let x9 9) (let x10 10) (let x11 11) (let x12 12) (let x13 13) (let x14 14) (let x15 15) (let x16 16) c) from: t by: g}) 'r) -- [4 6]
+k -- 2
+(at (select {r: (do (let c (* G (sum v))) (let x0 0) (let x1 1) (let x2 2) (let x3 3) (let x4 4) (let x5 5) (let x6 6) (let x7 7) (let x8 8) (let x9 9) (let x10 10) (let x11 11) (let x12 12) (let x13 13) (let x14 14) (let x15 15) (let x16 16) (let x17 17) (let x18 18) (let x19 19) (let x20 20) (let x21 21) (let x22 22) (let x23 23) (let x24 24) (let x25 25) (let x26 26) (let x27 27) (let x28 28) (let x29 29) (let x30 30) c) from: t by: g}) 'r) -- [40 60]
+(set k 0)
+(at (select {r: (do (let c (sum (hk v))) (let x0 0) (let x1 1) (let x2 2) (let x3 3) (let x4 4) (let x5 5) (let x6 6) (let x7 7) (let x8 8) (let x9 9) (let x10 10) (let x11 11) (let x12 12) (let x13 13) (let x14 14) (let x15 15) (let x16 16) (let x17 17) (let x18 18) (let x19 19) (let x20 20) (let x21 21) (let x22 22) (let x23 23) (let x24 24) (let x25 25) (let x26 26) (let x27 27) (let x28 28) (let x29 29) (let x30 30) c) from: t by: g}) 'r) -- [4 6]
+k -- 2
+(at (select {r: (do (let c (* G (sum v))) (let x0 0) (let x1 1) (let x2 2) (let x3 3) (let x4 4) (let x5 5) (let x6 6) (let x7 7) (let x8 8) (let x9 9) (let x10 10) (let x11 11) (let x12 12) (let x13 13) (let x14 14) (let x15 15) (let x16 16) (let x17 17) (let x18 18) (let x19 19) (let x20 20) (let x21 21) (let x22 22) (let x23 23) (let x24 24) (let x25 25) (let x26 26) (let x27 27) (let x28 28) (let x29 29) (let x30 30) (let x31 31) (let x32 32) (let x33 33) (let x34 34) (let x35 35) (let x36 36) (let x37 37) (let x38 38) (let x39 39) c) from: t by: g}) 'r) -- [40 60]
+(at (select {r: (do (let c (sum (hk v))) (let x0 0) (let x1 1) (let x2 2) (let x3 3) (let x4 4) (let x5 5) (let x6 6) (let x7 7) (let x8 8) (let x9 9) (let x10 10) (let x11 11) (let x12 12) (let x13 13) (let x14 14) (let x15 15) (let x16 16) (let x17 17) (let x18 18) (let x19 19) (let x20 20) (let x21 21) (let x22 22) (let x23 23) (let x24 24) (let x25 25) (let x26 26) (let x27 27) (let x28 28) (let x29 29) (let x30 30) (let x31 31) (let x32 32) (let x33 33) (let x34 34) (let x35 35) (let x36 36) (let x37 37) (let x38 38) (let x39 39) c) from: t by: g}) 'r) -- [4 6]
+
+;; a let too deep for the scan to read whole is evaluated per group
+(at (select {r: (do (let c (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (sum v)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) c) from: t by: g}) 'r) -- [4 6]
+
+;; written in only as (let NAME (AGG EXPR)) read through arithmetic and
+;; comparisons; every other do holding a group's let is each group's
+;; direct call, all its forms over the group's rows
+(at (select {r: (do (let c (sum v)) (let m (max w)) (+ (* c 2) (- m v))) from: t by: g}) 'r) -- (list [14 12] [18 16])
+(at (select {r: (do (let c (avg (* v 2))) (> v c)) from: t by: g}) 'r) -- (list [false false] [false false])
+(at (select {r: (do (let a (sum v)) (let b (count w)) (/ a b)) from: t by: g}) 'r) -- [2.0 3.0]
+(at (update {r: (do (let c (sum v)) (let m (max w)) (- m c)) from: t by: g}) 'r) -- [3 2 3 2]
+(at (select {r: (do (let r (- v (sum v))) (let c (sum v)) (+ c r)) from: t by: g}) 'r) -- (list [1 3] [2 4])
+(at (select {r: (do (let r (- v (sum v))) (let c (sum v)) (+ c (sum r))) from: t by: g}) 'r) -- [0 0]
+(at (select {r: (do (let d (- v (avg v))) (let n (count v)) (/ (sum (* d d)) n)) from: t by: g}) 'r) -- [1.0 1.0]
+(at (select {r: (do (let v 5) (let c (sum v)) c) from: t by: g}) 'r) -- [5 5]
+(at (select {r: (do (let k 2) (let c (+ (sum v) (sum k))) c) from: t by: g}) 'r) -- [6 8]
+(set k 100)
+(at (update {r: (do (let k 2) (let c (+ (sum v) (sum k))) c) from: t by: g}) 'r) -- [6 8 6 8]
+(at (select {r: (do (let c (sum v)) (if (> c 4) v w)) from: t by: g}) 'r) -- (list [5 7] [2 4])
+(at (select {r: (do (let c (sum (+ v k))) (- v c)) from: t by: g}) 'r) -- (list [-203 -201] [-204 -202])
+(at (select {r: (do (let c (sum v)) (do (let e (* c 2)) (- v e))) from: t by: g}) 'r) -- (list [-7 -5] [-10 -8])
+
+;; a name the do binds that a call uses as its function is that name's
+;; value when the call runs: the do is each group's direct call, which
+;; raises as calling a number does
+(select {r: (do (let sum (max v)) (let c (sum v)) (+ c sum)) from: t by: g}) !- type
+(select {r: (do (let max (sum v)) (let c (max w)) (- c max)) from: t by: g}) !- type
+(update {r: (do (let sum (max v)) (let c (sum v)) (+ c sum)) from: t by: g}) !- type
+(set H2 (fn [x] (* x 10)))
+(at (select {r: (do (let H2 (sum v)) (let c (H2 v)) c) from: t by: g}) 'r) !- type
+(at (select {r: (do (let H2 (sum v)) (let c (max w)) (+ c H2)) from: t by: g}) 'r) -- [11 14]
+
+;; a do whose last form is a do binding a group's value of the names the
+;; outer do binds one per row is each group's direct call, as is its update
+(at (select {r: (do (let r (* v 2)) (do (let c (sum r)) (- r c))) from: t by: g}) 'r) -- (list [-6 -2] [-8 -4])
+(at (update {r: (do (let r (* v 2)) (do (let c (sum r)) (- r c))) from: t by: g}) 'r) -- [-6 -8 -2 -4]
+(at (select {r: (do (let r (* v 2)) (do (let q (+ r 1)) (let c (sum q)) (- q c))) from: t by: g}) 'r) -- (list [-7 -3] [-9 -5])
+(at (select {r: (do (let r (* v 2)) (+ 1 (do (let c (max r)) (- c r)))) from: t by: g}) 'r) -- (list [5 1] [5 1])
+
+;; an update by: hands each group a do it evaluates per group: read once
+;; over the group's columns, each `if` choosing per row and an effect run
+;; once, never row by row, with an effect or past any depth the purity
+;; walk reads, and written so to a named table
+(set t4 (table [v w g] (list [1 2 3 4] [5 6 7 8] [1 2 1 2])))
+(set cnt 0)
+(at (update {r: (do (set cnt (+ cnt 1)) (let x (* v 2)) (let c (sum x)) (if (< (* v 3) c) v w)) from: t4 by: g}) 'r) -- [1 2 7 8]
+cnt -- 2
+(set cnt 0)
+(at (update {r: (do (set cnt (+ cnt 1)) (let c (avg v)) (if (> v c) v 0)) from: t4 by: g}) 'r) -- [0 0 3 4]
+cnt -- 2
+(set tn t4)
+(set cnt 0)
+(update {r: (do (set cnt (+ cnt 1)) (let x (* v 2)) (let c (sum x)) (if (< (* v 3) c) v w)) from: 'tn by: g})
+(at tn 'r) -- [1 2 7 8]
+cnt -- 2
+(set cnt 0)
+(update {r: (do (set cnt (+ cnt 1)) (let c (avg v)) (if (> v c) v 0)) from: 'tn by: g})
+(at tn 'r) -- [0 0 3 4]
+cnt -- 2
+(at (update {r: (do (let c (avg v)) (if (> v (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 c))))))))))))))))))))) v 0)) from: t4 by: g}) 'r) -- [0 0 3 4]
+(at (select {r: (do (let c (avg v)) (if (> v (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 c))))))))))))))))))))) v 0)) from: t4 by: g}) 'r) -- (list [0 3] [0 4])
+(set cnt 0)
+(at (select {r: (do (set cnt (+ cnt 1)) (let c (avg v)) (if (> v c) v 0)) from: t4 by: g}) 'r) -- (list [0 3] [0 4])
+cnt -- 2
+(at (select {r: (do (let c (avg v)) (rank (if (> v c) v 0))) from: t4 by: g}) 'r) -- (list [0 1] [0 1])
+
+;; first and last bound as names raise as calling a number does, as every
+;; other name: a group's do is evaluated as written, no head of it read
+;; before the do binds it
+(select {r: (do (let first (max v)) (let c (first v)) (+ c first)) from: t4 by: g}) !- type
+(select {r: (do (let last (max v)) (let c (last v)) (+ c last)) from: t4 by: g}) !- type
+(update {r: (do (let first (max v)) (let c (first v)) (+ c first)) from: t4 by: g}) !- type
+(update {r: (do (let last (max v)) (let c (last v)) (+ c last)) from: t4 by: g}) !- type
+
+;; a do evaluated per group is the output itself: inside a call, an if arm
+;; or a helper's argument it keeps the hoist and answers as before, an
+;; effect in it run once; the written-in shape is written in anywhere,
+;; inside a call too, so it reads each group's value there
+(set t6 (table [v w g] (list [1 2 3 4 5 6] [5 6 7 8 9 10] [1 2 1 2 1 2])))
+(set N 0)
+(at (update {r: (+ 0 (do (set N (+ N 1)) (let c (sum v)) (if (> v c) v w))) from: t6 by: g}) 'r) -- [5 6 7 8 9 10]
+N -- 1
+(set N 0)
+(at (select {r: (+ 0 (do (set N (+ N 1)) (let c (sum v)) (if (> v c) v w))) from: t6 by: g}) 'r) -- (list [5 7 9] [6 8 10])
+N -- 1
+(at (update {r: (+ 0 (do (let c (sum v)) (if (> v c) v w))) from: t6 by: g}) 'r) -- [5 6 7 8 9 10]
+(at (select {r: (sum (do (let c (sum v)) (- v c))) from: t6 by: g}) 'r) -- [-18 -24]
+(at (update {r: (first (do (let c (sum v)) (- v c))) from: t6 by: g}) 'r) -- [-8 -10 -8 -10 -8 -10]
+
+;; first and last not bound by the do skip a group's nulls as they do
+;; outside a do: on a column and on a computed argument, in a let and in
+;; the last form, written in and evaluated per group, select and update.
+;; An update reads a computed argument's nulls as an update outside a do
+;; reads them.  Group a is rows 1 2 5 (v 0N 3 4), group b rows 3 4 6.
+(set N (table [k i v] (list ['a 'a 'b 'b 'a 'b] [1 2 3 4 5 6] [0Nl 3 0Nl 5 4 6])))
+(at (select {r: (first v) from: N by: k}) 'r) -- [3 5]
+(at (select {r: (first (asc v)) from: N by: k}) 'r) -- [3 5]
+(at (update {r: (last (reverse v)) from: N by: k}) 'r) -- (at (update {r: (do (let c (sum i)) (last (reverse v))) from: N by: k}) 'r)
+(at (select {r: (do (let c (first v)) (- i c)) from: N by: k}) 'r) -- (list [-2 -1 2] [-2 -1 1])
+(at (update {r: (do (let c (first v)) (- i c)) from: N by: k}) 'r) -- [-2 -1 -2 -1 2 1]
+(at (select {r: (do (let c (sum i)) (first v)) from: N by: k}) 'r) -- [3 5]
+(at (update {r: (do (let c (sum i)) (first v)) from: N by: k}) 'r) -- [3 3 5 5 3 5]
+(at (select {r: (do (let c (first v)) (if (> c 0) c 0)) from: N by: k}) 'r) -- [3 5]
+(at (update {r: (do (let c (first v)) (if (> c 0) c 0)) from: N by: k}) 'r) -- [3 3 5 5 3 5]
+(at (select {r: (do (let c (first (asc v))) (if (> c 0) c 0)) from: N by: k}) 'r) -- [3 5]
+(at (select {r: (do (let c (sum i)) (last (reverse v))) from: N by: k}) 'r) -- [3 5]
+(at (select {r: (do (let c (sum i)) (first (asc v))) from: N by: k}) 'r) -- [3 5]
+(at (select {r: (do (let c (last (reverse v))) (+ c (sum i))) from: N by: k}) 'r) -- [11 18]
+(at (select {r: (do (let c (sum i)) (+ c (last v))) from: N by: k}) 'r) -- [12 19]
+(at (update {r: (do (let c (sum i)) (+ c (last v))) from: N by: k}) 'r) -- [12 12 19 19 12 19]
+
+;; a helper's name the do binds is the bound value in an update too, and a
+;; helper it does not bind is the helper, each group's direct call
+(set H3 (fn [x] (* x 100)))
+(at (update {r: (do (let H3 (fn [x] (+ x 1))) (let c (sum v)) (H3 c)) from: t4 by: g}) 'r) -- [5 7 5 7]
+(at (select {r: (do (let H3 (fn [x] (+ x 1))) (let c (sum v)) (H3 c)) from: t4 by: g}) 'r) -- [5 7]
+(at (update {r: (do (let c (sum v)) (H3 c)) from: t4 by: g}) 'r) -- [400 600 400 600]
+(at (select {r: (do (let c (sum v)) (H3 c)) from: t4 by: g}) 'r) -- [400 600]
+(update {r: (do (let H3 (sum v)) (let c (H3 v)) c) from: t4 by: g}) !- type

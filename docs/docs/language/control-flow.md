@@ -226,7 +226,8 @@ holds for a global bound to `if`, `try`, `fn`, `quote`, `and` or `or`
 
 - **Effects happen once.** A `set`, a helper that writes a global or a
   `println` among the earlier forms runs once for the query, not once per row
-  or per group.
+  or per group, except in a `do` evaluated for each group under `by:`
+  (below), where it runs once per group.
 - **Errors are raised.** A `raise`, a type error or an unknown name in an
   earlier form fails the query, as it would outside one.
 - **A `let`'s value is a binding of the query.** Its provenance decides how the
@@ -239,20 +240,52 @@ holds for a global bound to `if`, `try`, `fn`, `quote`, `and` or `or`
   The name is never read as a column, and a `let` of a name the query also has
   as a column or a global hides it in that `do`'s last form only: the other
   clauses still read the column or the global.
-- **Under `by:`, the earlier forms run over the whole selection, not per
-  group.** A `let` bound to an aggregate is therefore the aggregate of every
-  selected row:
+- **Under `by:`, a `do` holding a `let` of a group's value is each
+  group's.** A `let` in an output's `do` whose expression reads the rows
+  only inside an aggregate (`(sum v)`, `(hk (sum v))`), or reads such a
+  name, binds a group's value
+  ([#2240](https://github.com/RayforceDB/rayforce/issues/2240)). A `do`
+  holding one is evaluated as the direct call over each group's rows binds
+  and reads it:
+  - When every earlier form is `(let NAME (AGG EXPR))`, with `AGG` a
+    builtin aggregate (`sum`, `avg`, `min`, `max`, `count`, `first`,
+    `last`, `med`, `dev`, `var`) and `EXPR` a numeric column or arithmetic
+    of numeric columns and numbers, each `NAME` bound once and no column's
+    name nor called as a function, and the last form reads each `NAME`
+    only through arithmetic (`+ - * / %`) and comparisons of numbers,
+    never inside an aggregate or an `if`, the output is planned as its last
+    form with each `let`'s expression written where its name is read:
+    `(do (let c (sum v)) (- v c))` runs as `(- v (sum v))` does. It is
+    written in inside a call too: `(sum (do (let c (sum v)) (- v c)))` is
+    each group's `(sum (- v (sum v)))`.
+  - Every other such `do` is evaluated for each group, all its forms over
+    the group's rows: an effect in it runs once per group, in group order.
+    An `update` with `by:` reads it so too, once over each group's
+    columns, each `if` in it choosing per row, never row by row.
+    It is evaluated as written: `first`, `last` or a helper's name bound
+    by the `do` and then called is the bound value, as in the direct call.
+    Only an output that is the `do` itself is evaluated so; such a `do`
+    inside a call, as `(+ 0 (do ...))`, is evaluated as before, its
+    earlier forms once over the whole selection.
+    A name bound and then called is its value when the call runs, so
+    `(do (let sum (max v)) (let c (sum v)) (+ c sum))` raises `type`, as
+    calling a number does.
+  - A `do` whose last form is, or holds, a `do` binding a group's value,
+    of the columns or of a name the outer `do` binds one per row, is such
+    a `do` too: `(do (let r (* v 2)) (do (let c (sum r)) (- r c)))` is
+    each group's `r` less its sum.
+
+  A `do` whose `let`s bind no group's value (`(/ v w)`, `(+ v G)`, a
+  row-wise helper's call) is evaluated as before, its earlier forms once
+  over the whole selection, and so is a `do` over no rows.
 
   ```text
   ‣ (set T6 (table [i g] (list (til 6) (% (til 6) 2))))
   ‣ (at (select {v: (do (let s (sum i)) (+ (sum i) s)) from: T6 by: g}) 'v)
-  [21 24]
+  [12 18]
   ```
 
-  `s` is 15, the sum over all six rows, so each group gets its own sum (6, 9)
-  plus 15, not twice its own sum (`[12 18]`). To use each group's value, write
-  the aggregate in the last form, or call a helper of more than one statement,
-  which runs once per group.
+  `s` is each group's sum (6, 9), so each group gets twice its own sum.
 
 These are the forms a clause always evaluates: the clause itself, a call's
 arguments, the first argument of `and` and `or`, the condition of an `if`, and
