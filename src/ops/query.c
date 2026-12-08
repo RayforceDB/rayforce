@@ -6424,7 +6424,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
     }
     if (nleads > 0) {
         /* (do <statements> <value>) */
-        ray_t* seq = ray_list_new((int32_t)(nleads + 2));
+        ray_t* seq = ray_list_new(nleads + 2);
         if (!seq || RAY_IS_ERR(seq)) {
             if (seq) ray_error_free(seq);
             ray_release(expanded);
@@ -45344,7 +45344,7 @@ by_dict_done:
                             dst = ray_str_vec_append_take(dst, sp ? sp : "", sp ? slen : 0);
                         }
                     } else if (sct == RAY_LIST) {
-                        dst = ray_list_new((int32_t)ngroups);
+                        dst = ray_list_new(ngroups);
                         if (dst && !RAY_IS_ERR(dst)) {
                             ray_t** sitems = (ray_t**)ray_data(sc);
                             ray_t** dout = (ray_t**)ray_data(dst);
@@ -52360,15 +52360,18 @@ static ray_t* update_by_select_col(ray_t* tbl, ray_t* by_expr, ray_t* expr, ray_
  * column, which stores it cast (a promotion casts the groups before it).
  * Keep, in *kept (two slots a group, null until kept), what the groups'
  * direct calls gave, so that a LIST from a later group boxes them as given,
- * without evaluating them again (#2230): this group's own result, and, before
+ * without evaluating them again (#2230), for a new column only and before
+ * its last group (`tbl` has no column `kid`): this group's own result, and, before
  * a promotion (`promote`), the column itself for the groups before it that
  * hold their own values there.  Out of line and cold: only a group of another
  * type comes here.  NULL, or the error, owned; `col` and `res` are borrowed. */
 __attribute__((noinline, cold))
 static ray_t* update_by_keep(ray_t** kept, int64_t ngroups, int64_t gi, ray_t* col, ray_t* res,
-                             bool promote) {
+                             bool promote, ray_t* tbl, int64_t kid) {
+    ray_col_meta_t m;
+    if (gi + 1 >= ngroups || (!*kept && ray_table_col_meta(tbl, kid, &m))) return NULL;
     if (!*kept) {
-        ray_t* k = ray_list_new((int32_t)(ngroups * 2));
+        ray_t* k = ray_list_new(ngroups * 2);
         if (!k || RAY_IS_ERR(k)) return k ? k : ray_error("oom", NULL);
         ray_t** d = (ray_t**)ray_data(k);
         for (int64_t i = 0; i < ngroups * 2; i++) { ray_retain(RAY_NULL_OBJ); d[i] = RAY_NULL_OBJ; }
@@ -52407,7 +52410,7 @@ static ray_t* update_by_list_col(ray_t* tbl, int64_t kid, ray_t* col, ray_t* res
         return ray_error("type", "update by: a group gives a LIST, which a typed column cannot hold");
     int64_t gsize = ray_len(gdata[gi * 2 + 1]);
     if (ray_len(res) != gsize && ray_len(res) != 1) return NULL;   /* the length error */
-    ray_t* out = ray_list_new((int32_t)nrows);
+    ray_t* out = ray_list_new(nrows);
     if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
     ray_t** d = (ray_t**)ray_data(out);
     for (int64_t r = 0; r < nrows; r++) { ray_retain(RAY_NULL_OBJ); d[r] = RAY_NULL_OBJ; }
@@ -52659,9 +52662,13 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                     char* dst = (char*)ray_data(sub_col);
                     int64_t* idxs = (int64_t*)ray_data(idx_vec);
                     bool copied_null = false;
+                    /* the null test before the copy: so ordered, the
+                     * loop keeps its pointers in registers across both
+                     * calls (clang spilled `src` around them, two moves a
+                     * row a column) */
                     for (int64_t r = 0; r < gsize; r++) {
-                        memcpy(dst + r * esz, src + idxs[r] * esz, esz);
                         copied_null |= ray_vec_is_null(full_col, idxs[r]);
+                        memcpy(dst + r * esz, src + idxs[r] * esz, esz);
                     }
                     /* Raw payload gathers do not carry vector metadata.  The
                      * aggregate kernels use HAS_NULLS as their fast-path gate,
@@ -52714,7 +52721,7 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                 if (target_list) {
                     if (first_group) {
                         ray_release(out_col);
-                        out_col = ray_list_new((int32_t)nrows2);
+                        out_col = ray_list_new(nrows2);
                         if (RAY_IS_ERR(out_col)) { ray_release(agg_result); UPDATE_BY_CLEANUP_COLS(); ray_release(groups); ray_release(tbl); DICT_VIEW_CLOSE(updv); return out_col; }
                         ray_t** d0 = (ray_t**)ray_data(out_col);
                         for (int64_t r = 0; r < nrows2; r++) { ray_retain(RAY_NULL_OBJ); d0[r] = RAY_NULL_OBJ; }
@@ -52770,8 +52777,10 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                             return ray_error("type", "update by: output `%.*s` group result type %s does not match %s", (int)(ray_sym_str(kid) ? ray_str_len(ray_sym_str(kid)) : 1), ray_sym_str(kid) ? ray_str_ptr(ray_sym_str(kid)) : "?", ray_type_name(rt), ray_type_name(out_type));
                         }
                         /* each group's own values, in case a later group
-                         * gives a LIST (#2230) */
-                        ray_t* ke = update_by_keep(&by_kept, ngroups, gi, out_col, agg_result, rr > orr);
+                         * gives a LIST (#2230): only a new column takes one,
+                         * and only a group after this one can give it */
+                        ray_t* ke = update_by_keep(&by_kept, ngroups, gi, out_col, agg_result, rr > orr,
+                                                   tbl, kid);
                         if (RAY_UNLIKELY(ke != NULL)) { ray_release(agg_result); ray_release(out_col); UPDATE_BY_CLEANUP_COLS(); ray_release(groups); ray_release(tbl); DICT_VIEW_CLOSE(updv); return ke; }
                         if (rr > orr) {
                             ray_t* promoted = update_by_promote(out_col, rt);
@@ -53022,7 +53031,7 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                  * (#1458).  Allocating it as a typed vector failed (#1468). */
                 if (ct == RAY_LIST) {
                     ray_release(new_col);
-                    ray_t* new_list = ray_list_new((int32_t)nrows);
+                    ray_t* new_list = ray_list_new(nrows);
                     if (RAY_IS_ERR(new_list)) { ray_release(expr_vec); ray_release(result); ray_release(mask_vec); ray_release(tbl); DICT_VIEW_CLOSE(updw); return new_list; }
                     ray_t** orig_elems = (ray_t**)ray_data(orig_col);
                     bool atom = expr_vec->type < 0;
