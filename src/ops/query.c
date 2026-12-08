@@ -10015,9 +10015,18 @@ static bool expr_nests_agg(ray_t* expr, ray_t* tbl, bool inside_agg) {
 }
 static bool expr_calls_whole_col_verb(ray_t* e);
 
+/* Is `fn` list or type, one value for the group's rows and not one a row, so
+ * that a count of its call is each group's own (#2250)?  An enlist of a
+ * column is read as a value a row, with and without by:, and stays so. */
+static inline bool fn_is_list_or_type(const ray_t* fn) {
+    return (fn->type == RAY_VARY && (const void*)(uintptr_t)fn->i64 == (const void*)ray_list_fn) ||
+           (fn->type == RAY_UNARY && (const void*)(uintptr_t)fn->i64 == (const void*)ray_type_fn);
+}
+
 /* Does the expression `e` call a set verb -- except, sect, union -- by a
- * name still bound to it?  Its result keeps no row's position. */
-static bool expr_calls_set_verb(ray_t* e) {
+ * name still bound to it?  Its result keeps no row's position.  With
+ * `one`, is `e` itself a call of list or type too. */
+static bool expr_calls_set_verb_or(ray_t* e, bool one) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
     ray_t** es = (ray_t**)ray_data(e);
     if (es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)) {
@@ -10027,11 +10036,21 @@ static bool expr_calls_set_verb(ray_t* e) {
             if (fp == (const void*)ray_except_fn || fp == (const void*)ray_sect_fn ||
                 fp == (const void*)ray_union_fn)
                 return true;
-        }
+        } else if (one && fn && fn_is_list_or_type(fn)) return true;
     }
     for (int64_t i = 0; i < e->len; i++)
-        if (expr_calls_set_verb(es[i])) return true;
+        if (expr_calls_set_verb_or(es[i], false)) return true;
     return false;
+}
+
+static bool count_of_list_or_type(ray_t* e) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (!es[0] || es[0]->type != -RAY_SYM || !es[1] || es[1]->type != RAY_LIST || (es[1]->attrs & ATTR_QUOTED) ||
+        es[1]->len < 1 || resolve_agg_opcode(es[0]->i64) != OP_COUNT) return false;
+    ray_t* h = ((ray_t**)ray_data(es[1]))[0];
+    ray_t* fn = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) ? ray_env_get_head(h->i64) : NULL;
+    return fn && fn_is_list_or_type(fn);
 }
 
 /* True when an aggregate's input must be evaluated per group rather than
@@ -10061,14 +10080,15 @@ static bool agg_input_needs_group_eval(ray_t* arg, ray_t* tbl, bool collections)
              * result is no row-aligned input, so aggregate what it returns
              * within each group. */
             return true;
-        } else if (expr_calls_whole_col_verb(arg) || expr_calls_set_verb(arg) ||
+        } else if (expr_calls_whole_col_verb(arg) || expr_calls_set_verb_or(arg, collections) ||
                    expr_reads_group_whole(arg, tbl)) {
             /* `(rank v)`, `(asc v)`: a whole-column verb over the whole
              * table, sliced by group, ranks or orders across the groups;
              * written in a grouped aggregate it sees its group's rows.  So
              * does a set verb, `(except s 'aa)`: its result is no value per
              * row, and sliced by the group's rows it read the cells of
-             * other groups, and count counted the group (#1404). */
+             * other groups, and count counted the group (#1404).  A list or
+             * a type of columns is one value a group (#2250). */
             return true;
         } else if (!expr_contains_call_named(arg, "concat", 6) && !query_expr_has_helper(arg)) {
             if (expr_refs_row_column(arg, tbl)) return false;
@@ -24528,9 +24548,10 @@ static ray_t* grouped_nonagg_empty(ray_t* result, ray_t* tbl, ray_t* const* expr
     for (int64_t ni = 0; ni < n; ni++) {
         ray_t* expr = exprs[ni];
         ray_t* typed = grouped_if_output_empty(expr, tbl);
-        /* an aggregate of an atom's membership read as one row (#2238):
+        /* an aggregate of an atom's membership read as one row (#2238), a
+         * count of a list or a type, which a group evaluates itself (#2250):
          * the type its value has over the empty columns */
-        if (!typed && RAY_UNLIKELY(in_by_has_one_row(expr, 0)))
+        if (!typed && RAY_UNLIKELY(in_by_has_one_row(expr, 0) || count_of_list_or_type(expr)))
             typed = nonagg_eval_per_group_buf(expr, tbl, NULL, NULL, NULL, 0);
         ray_t* empty_list = typed ? typed : match_count_distinct(expr, tbl) ? ray_vec_new(RAY_I64, 0)
             : is_streaming_aggr_unary_call(expr, tbl) ? aggr_unary_per_group_buf(expr, tbl, NULL, NULL, NULL, 0)
@@ -37610,7 +37631,8 @@ static bool expr_one_value(ray_t* e, ray_t* tbl, int depth) {
         return expr_one_value(es[2], tbl, depth + 1);
     /* not, and a cast, of one value is one value: (not (== (first y) 'q)),
      * (as 'SYM "q") */
-    bool one_of_one = (fn->type == RAY_UNARY && (ray_unary_fn)(uintptr_t)fn->i64 == ray_not_fn) ||
+    bool one_of_one = rw_if_kind(e, tbl) == 1 ||                     /* an if with a fallback (#2250) */
+                      (fn->type == RAY_UNARY && (ray_unary_fn)(uintptr_t)fn->i64 == ray_not_fn) ||
                       (fn->type == RAY_BINARY && (ray_binary_fn)(uintptr_t)fn->i64 == ray_cast_fn);
     if (fn->type < RAY_UNARY || fn->type > RAY_VARY || !(one_of_one || (fn->attrs & RAY_FN_ATOMIC))) return false;
     for (int64_t i = 1; i < e->len; i++)
@@ -38470,6 +38492,8 @@ static bool if_twin_elementwise(ray_t* e, ray_t* tbl, bool cols, int depth) {
  * it over the column where the written if may read it row by row. */
 static bool if_twin_arm(ray_t* a, ray_t* tbl) {
     return if_twin_elementwise(a, tbl, true, 0) ||
+           /* one value of the column, (at c 2) (#2250) */
+           (expr_reads_group_whole(a, tbl) && expr_one_value(a, tbl, 0)) ||
            (a && a->type == RAY_LIST && !(a->attrs & ATTR_QUOTED) && a->len > 0 &&
             !if_twin_has_if(a) && !expr_refs_row_column(a, tbl));
 }

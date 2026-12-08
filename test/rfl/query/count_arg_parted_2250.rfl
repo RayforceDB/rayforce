@@ -1,0 +1,26 @@
+;; @requires: posix
+;; A count under by: over a parted table gives the error its argument
+;; raises, on the route that reads the segments in place too (#2250).
+(.sys.exec "rm -rf /tmp/rf_count_arg_2250")
+(set t (table [v w d k] (list [1 2 4 7 11] [0 2 4 7 11] [2024.01.01 2024.02.02 2024.03.03 2024.04.04 2024.05.05] [1 2 1 2 1])))
+(.db.splayed.set "/tmp/rf_count_arg_2250/2024.01.01/t/" t)
+(.db.splayed.set "/tmp/rf_count_arg_2250/2024.01.02/t/" t)
+(set P (.db.parted.get "/tmp/rf_count_arg_2250/" 't))
+(select {r: (sum (ss v)) from: P by: k}) !- type
+(select {r: (count (ss v)) from: P by: k}) !- type
+(select {r: (count (upper v)) from: P by: date}) !- type
+(select {a: (med v) r: (count (ss v)) from: P by: k}) !- type
+(select {r: (count (xbar v w)) from: P by: k}) !- domain
+(set V2 [1 2])
+(select {r: (count (trunc 'hour d)) from: P by: k}) !- type
+(at (select {r: (count (trunc 'month d)) from: P by: k}) 'r) -- [6 4]
+(select {r: (count (+ v [1 2])) from: P by: k}) !- length
+(select {r: (count (+ v V2)) from: P by: k}) !- length
+(select {r: (count (+ v V2)) from: P by: date}) !- length
+(select {r: (count (substr v 0 1)) from: P by: k}) !- type
+(at (select {r: (count (sin v)) from: P by: k}) 'r) -- [6 4]
+(at (select {r: (count (xbar v w)) from: P by: k where: (> w 0)}) 'r) -- [4 4]
+(at (select {r: (count (+ v 1)) from: P by: k}) 'r) -- [6 4]
+(at (select {r: (count (xbar v 2)) from: P by: k}) 'r) -- [6 4]
+(at (select {r: (count (list v)) from: P by: k}) 'r) -- [1 1]
+(.sys.exec "rm -rf /tmp/rf_count_arg_2250")
