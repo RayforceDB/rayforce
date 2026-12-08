@@ -909,6 +909,22 @@ typedef struct ray_graph {
      * (NULL when one was there); compile_if_mix clears it */
     bool            if_mix;
     ray_t*          if_mix_err;
+    /* Set when compile_if_mix kept that refusal only because a select by:
+     * is running and its one-value condition reads a column: over the
+     * whole table it cannot say which arm each group takes, which the
+     * group's own evaluation can (#2162) */
+    bool            if_mix_by;
+    /* Set by compile_if_typed around its ray_if: a refusal of arms of no
+     * common type records their types (if_mix_tt, if_mix_et) and no error
+     * yet, built (ray_if_mix_refuse) only when compile_if_mix keeps it, so
+     * an `if` left to the evaluator builds none (#2162) */
+    bool            if_mix_defer;
+    int8_t          if_mix_tt, if_mix_et;
+    /* Set when compile_if_mix left an `if` to the evaluator only because
+     * an update by: reads one group's rows, where its condition that reads
+     * a column is one value (#2162): its arm stands as the group's direct
+     * call gives it, not spread over the rows (rw_if_mix_left) */
+    bool            if_mix_group;
     /* The rows that reach the `if` being executed: the conditions and
      * sides of the enclosing `if`s whose arm it runs in, up to the first
      * arm that is not row-wise (if_reach_end), or NULL for every row.
@@ -1082,6 +1098,8 @@ ray_op_t* ray_max2(ray_graph_t* g, ray_op_t* a, ray_op_t* b);
 ray_op_t* ray_in(ray_graph_t* g, ray_op_t* col, ray_op_t* set);
 ray_op_t* ray_not_in(ray_graph_t* g, ray_op_t* col, ray_op_t* set);
 ray_op_t* ray_if(ray_graph_t* g, ray_op_t* cond, ray_op_t* then_val, ray_op_t* else_val);
+/* ray_if's refusal of arms of the types tt and et: the error, recorded */
+void ray_if_mix_refuse(ray_graph_t* g, int8_t tt, int8_t et);
 ray_op_t* ray_like(ray_graph_t* g, ray_op_t* input, ray_op_t* pattern);
 ray_op_t* ray_ilike(ray_graph_t* g, ray_op_t* input, ray_op_t* pattern);
 ray_op_t* ray_upper(ray_graph_t* g, ray_op_t* a);

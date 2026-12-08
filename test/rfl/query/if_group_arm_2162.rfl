@@ -1,0 +1,120 @@
+;; #2162: under by:, an `if` whose arms have no common type and whose
+;; condition is one value that reads a column, such as (== (first s) 'a),
+;; takes each group's arm, as the direct call over that group's rows does.
+;; Group 1 (rows a c) takes v, group 2 (rows b d) takes d.
+(set t (table [v w s d g] (list [1 2 3 4] [5 6 7 8] ['a 'b 'c 'd] [2024.01.01 2024.01.02 2024.01.03 2024.01.04] [1 2 1 2])))
+(set t1 (select {from: t where: (== g 1)}))
+(set t0 (select {from: t where: (> v 100)}))
+(set Ms (fn [q] (try (eval q) (fn [e] (at e 'msg)))))
+
+;; the direct call over each group's rows: the reference
+(set D (fn [f] (list (f [1 3] ['a 'c] [2024.01.01 2024.01.03]) (f [2 4] ['b 'd] [2024.01.02 2024.01.04]))))
+(D (fn [v s d] (first (if (== (first s) 'a) v d)))) -- (list 1 2024.01.02)
+(D (fn [v s d] (count (if (== (first s) 'a) v d)))) -- [2 2]
+
+;; select by: the if bare (already per group), and under an aggregate
+(at (select {r: (if (== (first s) 'a) v d) from: t by: g}) 'r) -- (list [1 3] [2024.01.02 2024.01.04])
+(at (select {r: (first (if (== (first s) 'a) v d)) from: t by: g}) 'r) -- (list 1 2024.01.02)
+(at (select {r: (last (if (== (first s) 'a) v d)) from: t by: g}) 'r) -- (list 3 2024.01.04)
+(at (select {r: (count (if (== (first s) 'a) v d)) from: t by: g}) 'r) -- [2 2]
+(at (select {r: (max (if (== (first s) 'a) v d)) from: t by: g}) 'r) -- (list 3 2024.01.04)
+;; beside another output, and in a call beside a column's aggregate
+(at (select {r: (first (if (== (first s) 'a) v d)) x: (sum w) from: t by: g}) 'r) -- (list 1 2024.01.02)
+(at (select {r: (first (if (== (first s) 'a) v d)) x: (sum w) from: t by: g}) 'x) -- [12 14]
+(at (select {r: (+ (count (if (== (first s) 'a) v d)) (sum w)) from: t by: g}) 'r) -- [14 16]
+;; one group, no rows
+(at (select {r: (first (if (== (first s) 'a) v d)) from: t1 by: g}) 'r) -- [1]
+(count (select {r: (first (if (== (first s) 'a) v d)) from: t0 by: g})) -- 0
+(count (select {r: (count (if (== (first s) 'a) v d)) from: t0 by: g})) -- 0
+;; under where:, by a dict, by a computed key
+(at (select {r: (first (if (== (first s) 'a) v d)) from: t where: (> v 1) by: g}) 'r) -- [2024.01.02 2024.01.03]
+(at (select {r: (first (if (== (first s) 'a) v d)) from: t by: {k: g}}) 'r) -- (list 1 2024.01.02)
+(at (select {r: (first (if (== (first s) 'a) v d)) from: t by: {k: (% v 2)}}) 'r) -- (list 1 2024.01.02)
+;; a chain whose conditions are all such values
+(at (select {r: (first (if (== (first s) 'a) v (== (first s) 'b) d w)) from: t by: g}) 'r) -- (list 1 2024.01.02)
+;; through a helper
+(set H (fn [s v d] (if (== (first s) 'a) v d)))
+(at (select {r: (first (H s v d)) from: t by: g}) 'r) -- (list 1 2024.01.02)
+(at (select {r: (count (H s v d)) from: t by: g}) 'r) -- [2 2]
+
+;; update by: one type per column: groups of one type answer, spread over
+;; each group's rows; arms of two types taken raise its group type error
+(at (update {r: (count (if (== (first s) 'a) v d)) from: t by: g}) 'r) -- [2 2 2 2]
+;; arms of different lengths: each group's count is its own arm's
+(at (update {r: (count (if (== (first s) 'b) v [2024.01.01])) from: t by: g}) 'r) -- [1 2 1 2]
+(at (select {r: (count (if (== (first s) 'b) v [2024.01.01])) from: t by: g}) 'r) -- [1 2]
+;; a second if with a condition per row still raises
+(update {r: (+ (count (if (== (first s) 'a) v d)) (count (if (== s 'a) v d))) from: t by: g}) !- type
+(select {r: (+ (count (if (== (first s) 'a) v d)) (count (if (== s 'a) v d))) from: t by: g}) !- type
+(at (update {r: (count (if (== (first s) 'a) v (== (first s) 'b) d w)) from: t by: g}) 'r) -- [2 2 2 2]
+(at (update {r: (count (if (> (count v) 3) v d)) from: t by: g}) 'r) -- [2 2 2 2]
+(at (update {r: (+ (count (if (== (first s) 'a) v d)) (sum w)) from: t by: g}) 'r) -- [14 16 14 16]
+(at (update {r: (count (H s v d)) from: t by: g}) 'r) -- [2 2 2 2]
+(at (update {r: (first (if (== (first s) 'a) v d)) from: t1 by: g}) 'r) -- [1 1]
+(at (update {r: (max (if (== (first s) 'a) v d)) from: t1 by: g}) 'r) -- [3 3]
+(at (update {r: (if (== (first s) 'a) v d) from: t1 by: g}) 'r) -- [1 3]
+(count (update {r: (count (if (== (first s) 'a) v d)) from: t0 by: g})) -- 0
+(Ms (quote (update {r: (first (if (== (first s) 'a) v d)) from: t by: g}))) -- "update by: output `r` group result type DATE does not match I64"
+
+;; a condition per row still needs a common type, as does a chain with one
+(select {r: (first (if (== s 'a) v d)) from: t by: g}) !- type
+(update {r: (first (if (== s 'a) v d)) from: t by: g}) !- type
+(select {r: (first (if (== (first s) 'a) v (== s 'b) d w)) from: t by: g}) !- type
+(update {r: (count (if (== (first s) 'a) v (== s 'b) d w)) from: t by: g}) !- type
+;; text arms keep the planner's answer
+(at (select {r: (first (if (== (first s) 'a) v 'x)) from: t by: g}) 'r) -- (list 1 'x)
+(at (select {r: (first (if (> 2 1) v d)) from: t by: g}) 'r) -- [1 2]
+
+;; a select without by: run inside an update by: reads its own whole table,
+;; where the condition is one value: it answers as it does alone
+(at (select {x: (if (== (first s) 'a) v d) from: t}) 'x) -- [1 2 3 4]
+(set F (fn [] (count (at (select {x: (if (== (first s) 'a) v d) from: t}) 'x))))
+(at (update {r: (F) from: t by: g}) 'r) -- [4 4 4 4]
+
+;; a `let` in a query's `do` binds over the whole table before the groups
+;; (#2240), so a group does not read it from its own rows: an update by:
+;; output that reads such a local keeps the refusal, as on dev
+(update {r: (do (let c (== (first s) 'a)) (if c v (any (== s 'b)) d v)) from: t by: g}) !- type
+(update {r: (first (do (let c (== (first s) 'a)) (if c v (any (== s 'b)) d v))) from: t by: g}) !- type
+
+;; the arm an update by: group takes stands as the group's direct call
+;; gives it: one value is one cell, not spread over the group's rows
+(at (update {r: (count (if (== (first s) 'a) 2024.05.05 v)) from: t by: g}) 'r) -- [1 2 1 2]
+(at (update {r: (try (count (if (== (first s) 'a) 2024.05.05 v)) (fn [e] -1)) from: t by: g}) 'r) -- [1 2 1 2]
+(at (select {r: (count (if (== (first s) 'a) 2024.05.05 v)) from: t by: g}) 'r) -- [1 2]
+(set t6 (table [v w s d g] (list [1 2 3 4 5 6] [5 6 7 8 9 10] ['a 'b 'c 'd 'a 'b] [2024.01.01 2024.01.02 2024.01.03 2024.01.04 2024.01.05 2024.01.06] [1 2 1 2 1 2])))
+(at (update {r: (+ (max (if (any (== s 'b)) 1 (reverse v))) (count (if (> (count v) 2) 2024.05.05 (+ v w)))) from: t6 by: g}) 'r) -- [6 2 6 2 6 2]
+;; a chain answers each group's direct call, whatever the number of groups
+;; (group 2 takes the one-value 0Nl, as (if false w true 0Nl d) gives it)
+(set u2 (table [w s d g] (list [5 6 7 8] ['a 'b 'a 'b] [2024.01.01 2024.01.02 2024.01.03 2024.01.04] [1 2 1 2])))
+(set u3 (table [w s d g] (list [5 6 9 7 8 9] ['a 'b 'b 'a 'b 'b] [2024.01.01 2024.01.02 2024.01.03 2024.01.04 2024.01.05 2024.01.06] [1 2 3 1 2 3])))
+(at (update {r: (if (== (first s) 'a) w (== (first s) 'b) 0Nl d) from: u2 by: g}) 'r) -- [5 0Nl 7 0Nl]
+(at (update {r: (if (== (first s) 'a) w (== (first s) 'b) 0Nl d) from: u3 by: g}) 'r) -- [5 0Nl 0Nl 7 0Nl 0Nl]
+(at (update {r: (first (if (== (first s) 'a) w (== (first s) 'b) 0Nl d)) from: u3 by: g}) 'r) -- [5 0Nl 0Nl 5 0Nl 0Nl]
+;; written nested, the inner if compiles whole to a DATE null: it raises, as on dev
+(Ms (quote (update {r: (if (== (first s) 'a) w (if (== (first s) 'b) 0Nl d)) from: u2 by: g}))) -- "update by: output `r` group result type DATE does not match I64"
+;; a chain whose first condition is per row and whose later one is one
+;; value: every group's arms are dates here, so the select answers
+(at (select {r: (count (if (> w 6) d (> (count v) 1) 2024.05.05 v)) from: t by: g}) 'r) -- [2 2]
+;; a one-value if in an arm of an if whose condition is per row keeps
+;; dev's answer in an update by: (blended with the other arm over the
+;; group's rows), here where each group's direct call takes the handler
+(set t7 (table [v w s d f g] (list [1 2 3 4 5 6 7] [5 6 7 8 9 10 11] ['a 'b 'c 'a 'b 'c 'a] [2024.01.01 2024.01.02 2024.01.03 2024.01.04 2024.01.05 2024.01.06 2024.01.07] [1.0 2.0 3.0 4.0 5.0 6.0 7.0] [1 2 1 2 1 2 3])))
+(at (update {r: (try (count (if (> f 3.0) 'x (if (> (first v) 1) d (first v) (sum v) f))) (fn [e] -1)) from: t7 by: g}) 'r) -- [3 3 3 3 3 3 1]
+(at (update {r: (try (last (if (> w 6) 'x (if (> (first v) 1) d w))) (fn [e] -1)) from: t7 by: g}) 'r) -- ['x 'x 'x 'x 'x 'x 'x]
+;; a select or update run inside an update by: reads its own table, not one
+;; group's rows: it answers as it does alone, a scalar arm spread over its
+;; rows under count and sum, and in a chain
+(set NUc (fn [] (first (at (update {x: (count (if (== (first s) 'a) 2024.05.05 v)) from: t}) 'x))))
+(set NSc (fn [] (first (at (select {x: (count (if (== (first s) 'a) 2024.05.05 v)) from: t}) 'x))))
+(set NUs (fn [] (first (at (update {x: (sum (if (== (first s) 'a) 7 d)) from: t}) 'x))))
+(set NSs (fn [] (first (at (select {x: (sum (if (== (first s) 'a) 7 d)) from: t}) 'x))))
+(set NUch (fn [] (first (at (update {x: (count (if (== (first s) 'b) d (== (first s) 'a) 2024.05.05 v)) from: t}) 'x))))
+(set NSch (fn [] (first (at (select {x: (count (if (== (first s) 'b) d (== (first s) 'a) 2024.05.05 v)) from: t}) 'x))))
+(list (NUc) (NSc) (NUs) (NSs) (NUch) (NSch)) -- (list 4 4 28 28 4 4)
+(at (update {r: (NUc) from: t by: g}) 'r) -- [4 4 4 4]
+(at (update {r: (NSc) from: t by: g}) 'r) -- [4 4 4 4]
+(at (update {r: (NUs) from: t by: g}) 'r) -- [28 28 28 28]
+(at (update {r: (NSs) from: t by: g}) 'r) -- [28 28 28 28]
+(at (update {r: (NUch) from: t by: g}) 'r) -- [4 4 4 4]
+(at (update {r: (NSch) from: t by: g}) 'r) -- [4 4 4 4]
