@@ -30962,8 +30962,14 @@ static ray_t* hoist_need_rows(hoist_ctx_t* c) {
     ray_t* idx = ray_vec_new(RAY_I64, kept);
     if (!idx || RAY_IS_ERR(idx)) { ray_release(mask); return idx ? idx : ray_error("oom", NULL); }
     int64_t* id = (int64_t*)ray_data(idx);
+    /* the kept rows' positions, kept of them, written up to the last kept
+     * row only: before it j stays below the kept rows still to come, so
+     * no element at or past the vector's length is written */
+    int64_t last = n0 - 1;
+    for (uint64_t w; last >= 7 && (memcpy(&w, m + last - 7, 8), w == 0);) last -= 8;
+    while (last >= 0 && !m[last]) last--;
     int64_t j = 0;
-    for (int64_t r = 0; r < n0; r++) { id[j] = r; j += m[r] != 0; }
+    for (int64_t r = 0; r <= last; r++) { id[j] = r; j += m[r] != 0; }
     idx->len = kept;
     c->mask = mask; c->idx = idx;
     if (c->kept_only && c->cols && *c->cols) {
