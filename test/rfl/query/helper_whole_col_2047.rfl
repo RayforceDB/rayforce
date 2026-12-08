@@ -54,13 +54,13 @@
 (set ef (fn [z] (do (set G (+ G 1)) (sum n))))
 (r (select {r: (ef 0) from: t})) -- [10]
 G -- 1
-;; what the walk cannot see keeps the per-row call: an if testing a row,
-;; a closure, a callee computed inside the body
+;; what the walk cannot see keeps the per-row call: an if testing a row, a
+;; callee computed inside the body; a closure reads the column (#2202)
 (set rowif (fn [z] (do (id 1) (if (> n 2) (sum n) 0))))
 (r (select {r: (rowif 0) from: t})) -- [0 0 3 4]
 (set mk (fn [k] (fn [z] (+ k (sum n)))))
 (set clo (mk 0))
-(r (select {r: (clo 0) from: t})) -- [1 2 3 4]
+(r (select {r: (clo 0) from: t})) -- [10 10 10 10]
 (set L (list sn))
 (set fromlist (fn [z] (do (id 1) ((at L 0) 0))))
 (r (select {r: (fromlist 0) from: t})) -- [1 2 3 4]

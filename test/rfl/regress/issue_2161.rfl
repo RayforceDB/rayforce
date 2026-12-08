@@ -88,30 +88,30 @@ g3 -- 0
 (at (update {r: (gc (first (list 'b (set gc 0)))) from: t where: (> n 1)}) 'r) -- [false true true]
 gc -- 0
 
-;; kept as before, dev's answer: a capture of a vector (written as its
-;; value, it would raise length under an aggregate, where the direct call
-;; answers: #2216), a list, a table, a function or a string, a
-;; capture as a call's head, by:
+;; not written in place: a capture of a vector (written as its value, it
+;; would raise length under an aggregate), a list, a table, a function or a
+;; string, and a capture as a call's head.  In a select without by: the
+;; closure is called once over the kept rows (#2202, #2216)
 (set mkvs (fn [u] (fn [v] (and (in v s) (== (count u) 2)))))
 (set gvs (mkvs [1 2]))
-(at (select {r: (gvs 'x) from: t}) 'r) -- [true false false]
+(at (select {r: (gvs 'x) from: t}) 'r) -- [true true true]
 (at (update {r: (gvs 'b) from: t where: (> n 1)}) 'r) -- [false true true]
 (set mkv (fn [u] (fn [v] (if (first u) (first v) (first v)))))
 (set hg (mkv [true true]))
-(at (select {r: (in (hg s) s) from: t}) 'r) -- [true true true]
+(at (select {r: (in (hg s) s) from: t}) 'r) -- [true]
 (set gsv (mk2 ['b 'q]))
 (at (select {r: (gsv 'b) from: t where: (> n 1)}) 'r) -- [true true]
 (set mkl (fn [w] (fn [v] (and (in v s) (== (count w) 2)))))
 (set gl (mkl (list 1 'a)))
-(at (select {r: (gl 'b) from: t where: (> n 1)}) 'r) -- [true false]
+(at (select {r: (gl 'b) from: t where: (> n 1)}) 'r) -- [true true]
 (set mkt (fn [w] (fn [v] (and (in v s) (== (count w) 3)))))
 (set gt (mkt t))
-(at (select {r: (gt 'b) from: t where: (> n 1)}) 'r) -- [true false]
+(at (select {r: (gt 'b) from: t where: (> n 1)}) 'r) -- [true true]
 (set mkg (fn [h] (fn [v] (and (in v s) (h 1)))))
 (set gg (mkg (fn [x] (== x 1))))
-(at (select {r: (gg 'b) from: t where: (> n 1)}) 'r) -- [true false]
+(at (select {r: (gg 'b) from: t where: (> n 1)}) 'r) -- [true true]
 ;; a capture as a call's head is the captured function, not a global of
-;; its name: kept
+;; its name
 (set h in)
 (set mkm2 (fn [h] (fn [v] (and (in v s) (h v s)))))
 (set gm2 (mkm2 (fn [a b] false)))
@@ -121,30 +121,30 @@ gc -- 0
 (set gq2 (mkq (fn [x] false)))
 (at (select {r: (gq2 'b) from: t where: (> n 1)}) 'r) -- [false false]
 ;; a captured atom named like in or like a global lambda, as a head: the
-;; atom is called, a type error, as the direct call raises
+;; atom is called, a type error, where and reaches it, as in the direct call
 (set mki (fn [in] (fn [v] (and (not-in v s) (in v s)))))
 (set gi1 (mki 1))
-(at (select {r: (gi1 'b) from: t where: (> n 1)}) 'r) !- type
+(at (select {r: (gi1 'b) from: t where: (> n 1)}) 'r) -- [false false]
+(at (select {r: (gi1 'q) from: t where: (> n 1)}) 'r) !- type
 (set mkq1 (fn [hh2] (fn [v] (and (not-in v s) (hh2 v)))))
 (set gq1 (mkq1 1))
 (at (select {r: (gq1 'q) from: t where: (> n 1)}) 'r) !- type
 (set h 0)
 (set mkm (fn [h] (fn [v] (h v s))))
 (set gm (mkm in))
-(at (select {r: (gm 'b) from: t where: (> n 1)}) 'r) -- [true false]
+(at (select {r: (gm 'b) from: t where: (> n 1)}) 'r) -- [true true]
 ;; a string, which a query's in does not take where the direct call does
 (set gstr (mk2 "ab"))
-(at (select {r: (gstr "a") from: t}) 'r) -- (list [true] [true] [true])
+(at (select {r: (gstr "a") from: t}) 'r) -- [true]
 (set g3s (mk3 "x"))
 (at (select {r: (g3s 0) from: t where: (> n 1)}) 'r) -- [false false]
-;; a lambda written in place inside the closure's body, as inside a
-;; global helper's, is not written: dev's answer, the capture shadowed by
-;; the inner parameter too
+;; a lambda written in place inside the closure's body: as inside a global
+;; helper's, the capture shadowed by the inner parameter too
 (set mkz (fn [a] (fn [v] ((fn [z] (and (in z s) (== a 1))) v))))
 (set gz (mkz 1))
-(at (select {r: (gz 'b) from: t where: (> n 1)}) 'r) -- [true false]
+(at (select {r: (gz 'b) from: t where: (> n 1)}) 'r) -- [true true]
 (set mkz2 (fn [a] (fn [v] ((fn [a] (in a s)) v))))
 (set gz2 (mkz2 'x))
-(at (select {r: (gz2 'b) from: t where: (> n 1)}) 'r) -- [true false]
+(at (select {r: (gz2 'b) from: t where: (> n 1)}) 'r) -- [true true]
 (set gc (mk 1))
 (at (select {r: (gc 'b) from: t by: k}) 'r) -- [true false]

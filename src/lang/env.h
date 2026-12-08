@@ -81,6 +81,13 @@ static inline bool ray_fn_query_rowwise(const ray_t* fn) {
     return fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY && (fn->aux[15] & RAY_FNQ_ROWWISE);
 }
 
+/* Set once a lambda with captures is made or read, and never cleared: a
+ * select of a process that made none asks no call's head for one (#2202). */
+extern uint8_t g_closures_made;
+static inline void ray_closures_note(void) {
+    if (!__atomic_load_n(&g_closures_made, __ATOMIC_RELAXED)) __atomic_store_n(&g_closures_made, 1, __ATOMIC_RELAXED);
+}
+
 /* Global environment: symbol -> function object dict */
 ray_err_t ray_env_init(void);
 void     ray_env_destroy(void);

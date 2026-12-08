@@ -345,7 +345,7 @@ or a scan, or as the head of the call: `(callf (fn [q] (sum q)) h)` and
 projection such a helper receives the whole column (the rows `where:` keeps),
 as it does in `update` and under `by:`, so it gives what the verb written in
 place gives; an effect in it happens once, not once per row. Otherwise the
-helper keeps its per-row call, and a verb in it sees one cell: a closure, a
+helper keeps its per-row call, and a verb in it sees one cell: a
 verb only reached through an `if` arm whose test reads a row, a verb applied
 to a constant or a global (`(fn [x] (let k (reverse [1 2])) (+ x (count k)))`
 adds 2 to each row's cell), a verb passed in as an argument, a lambda taken
@@ -378,8 +378,8 @@ over one on the right, gives what that call gives, and a fold its last
 call's value, one value when that is; over collections `map` and its kin,
 the scans and `prior` give one value per element, a list read as rows.
 Where planning cannot tell an atom from a collection, an operand that is a
-parameter or a `let` given a constant, the helper keeps the per-row call. A
-closure, an aggregate reached only through an `if` arm whose test reads a
+parameter or a `let` given a constant, the helper keeps the per-row call. An
+aggregate reached only through an `if` arm whose test reads a
 row, one applied to a constant or a global, or passed in as an argument, and
 one nested more than 64 forms deep in the body keep the per-row call
 ([#1673](https://github.com/RayforceDB/rayforce/issues/1673)).
@@ -865,12 +865,11 @@ that made it) is an atom, each written into the twin as that value
 `(set mk (fn [a] (fn [v] (and (in v s) (== a 1)))))` and
 `(set gc (mk 1))`, `(gc 'x)` answers as `(and (in 'x s) (== 1 1))`, and a
 capture is read before a column or a global of its name, as the call reads
-it. These keep their answers too: a capture the body reads that holds a
-vector (written as its value under an aggregate it would raise `length`
-where the direct call answers,
-[#2216](https://github.com/RayforceDB/rayforce/issues/2216)), a list, a
-dict, a table, a function or a string (a string in a query's `in` is not
-supported), a capture as a call's head, a lambda made inside a
+it. A closure that captures anything else
+(a vector, a list, a dict, a table, a function or a string), or calls a
+capture, is not written so: without `by:` a `select` calls it once over the
+kept rows ([closures](#closures-in-a-select)), and an `update` and `by:`
+answer as before. These keep their answers too: a lambda made inside a
 query, a helper reaching one of these through another, recursion and mutual
 recursion, a body with a `let` or an effect, a
 body naming a local of the function the query is written in, an argument
@@ -915,6 +914,36 @@ read once, however many values there are. This covers integer, temporal and
 symbol columns. It does not cover an `or` over different columns, a float
 column, a null literal, or a literal symbol that names a column (which reads
 that column). Those keep the `or`, with the same rows.
+
+### Closures in a select
+
+A closure, a lambda that captures a value of the function that made it, reads
+the whole column in a `select` without `by:`, as it does in an `update` and
+under `by:` ([#2202](https://github.com/RayforceDB/rayforce/issues/2202)):
+
+```lisp
+(set pct (fn [scale] (fn [x] (* scale (/ x (sum x))))))
+(set share (pct 100))
+(select {size: size share: (share size) from: trades})   ; each size's percent of the total
+```
+
+An output that calls a closure is evaluated once, in its turn, over the rows
+the `where:` keeps, and gives what the call gives outside the query on their
+values, save that a query's `first` and `last` skip nulls. The value says what
+the output is. One value is one row, or is spread beside a row output; a
+function, a dict, a table or null is one value too. A value as long as the
+rows is a row output. A value of another length is the output when it stands
+alone, and a `length` error beside a row output or when a later output reads
+it. A call that names no column, `(share 5)`, keeps the rows, as a literal
+does. A closure that calls itself on a smaller argument does not end over a
+column, here as in an `update`: call it per value, `(map fact n)`.
+
+A running function in the closure's body reads the kept rows too, as the
+direct call does, where a named helper's reads the whole table (below). What
+the output writes around the call follows the rules of any output: a running
+function written there reads the whole table, and an aggregate of the
+closure's one value counts it for every row. A lambda made inside the query
+keeps its per-row call.
 
 ### Running functions under `where:`
 

@@ -1823,13 +1823,15 @@ static uint8_t head_reads_of_fn(const ray_t* fn) {
  * frames and the globals it was read from have not moved, as
  * ray_env_resolve_compiled caches a resolution, so a repeated question is
  * a few compares. */
-typedef struct { int64_t sym; uint64_t fe, ge; uint16_t op; uint8_t reads; } head_cache_t;
+typedef struct { int64_t sym; uint64_t fe, ge; uint16_t op; uint8_t reads; bool closure; } head_cache_t;
 enum { AGG_CACHE_BITS = 6 };
 static _Thread_local head_cache_t g_head_cache[1 << AGG_CACHE_BITS];
 static __attribute__((noinline)) head_cache_t* head_cache_fill(head_cache_t* e, int64_t sym_id,
                                                                uint64_t ge) {
     e->sym = sym_id; e->fe = g_frame_epoch; e->ge = ge;
-    e->op = agg_kernel_of_fn(agg_head_fn(sym_id)); e->reads = HEAD_READS_UNREAD;
+    ray_t* fn = agg_head_fn(sym_id);
+    e->op = agg_kernel_of_fn(fn); e->reads = HEAD_READS_UNREAD;
+    e->closure = fn && fn->type == RAY_LAMBDA && LAMBDA_CLOSURE(fn);
     return e;
 }
 static inline __attribute__((always_inline)) head_cache_t* head_cache_entry(int64_t sym_id) {
@@ -24512,6 +24514,7 @@ enum {
     SELECT_IN_BY               = 2048, /* by: aggregates of an atom's membership read as one row (#2238) */
 };
 static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan);
+static bool expr_calls_closure(ray_t* e, ray_t* tbl);
 ray_t* ray_update(ray_t** args, int64_t n);
 ray_t* ray_insert(ray_t** args, int64_t n);
 ray_t* ray_upsert(ray_t** args, int64_t n);
@@ -27100,7 +27103,7 @@ static ray_t* select_fallback_broadcast(ray_t* v, int64_t n) {
 static ray_t* select_fallback_finish_columns(ray_t* result, uint32_t* scalar_cols,
                                             int64_t nrows) {
     for (int64_t c = 0; c < ray_table_ncols(result); c++) {
-        if (!scalar_cols[c]) continue;
+        if (!(scalar_cols[c] & 1)) continue;   /* GOT_ONE */
         ray_t* col = ray_table_col_idx(result, c);   /* a computed column: plain */
         if (!col || RAY_IS_ERR(col)) { ray_release(result); return col ? col : ray_error("domain", "select: lost a column"); }
         ray_retain(col);
@@ -33636,6 +33639,8 @@ static ray_t* query_in_atoms(ray_t* dict, ray_t* tbl, bool update) {
         if (select_clause_key(rid, kid)) continue;
         x.dict = engine ? engine : dict;
         ray_t* v = ((ray_t**)ray_data(ray_dict_vals(x.dict)))[i];
+        /* an output that calls a closure runs whole, at its turn (#2202) */
+        if (!update && RAY_UNLIKELY(__atomic_load_n(&g_closures_made, __ATOMIC_RELAXED)) && expr_calls_closure(v, tbl)) continue;
         int n = 0;
         ray_t* w = in_atom_walk(&x, v, i, &n, 0);
         if (!w || RAY_IS_ERR(w)) { err = w ? w : ray_error("oom", NULL); break; }
@@ -34521,6 +34526,189 @@ static ray_t* select_plan_named_heads(ray_t* dict, ray_t* tbl) {
     if (!pure) { ray_release(engine); return NULL; }
     engine = named_heads_upsert(engine, rid[0], tbl);
     return engine ? engine : ray_error("oom", NULL);
+}
+
+/* ---- A closure in a select without by: (#2202) ----
+ * Its output is evaluated at its turn, once, over the kept rows, and the
+ * value says what it is: one value, or a column (the keyless eval fallback
+ * of ray_select_body).  Nothing is told from the closure's code, and
+ * nothing of it runs ahead. */
+
+/* Does the code `e` bind `id` by a let or a set, wherever it stands? */
+static bool expr_binds_name(ray_t* e, int64_t id) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return false;
+    if (ray_stack_short()) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (e->len >= 2 && es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) && es[1] &&
+        es[1]->type == -RAY_SYM && es[1]->i64 == id &&
+        (wv_head_is_let(es[0]) || wv_head_is_form(es[0], NULL, (const void*)ray_set_fn))) return true;
+    for (int64_t i = 0; i < e->len; i++) if (expr_binds_name(es[i], id)) return true;
+    return false;
+}
+
+/* Is `id` one of the query's outputs before position `upto` of its keys? */
+static bool output_before(ray_t* keys, int64_t upto, int64_t id) {
+    for (int64_t i = 0; i < upto; i++)
+        if (sym_cell_runtime_id(keys, i) == id) return !select_clause_key(select_clause_ids(), id);
+    return false;
+}
+/* Does `e` name one? */
+static bool expr_names_before(ray_t* e, ray_t* keys, int64_t upto) {
+    if (!e || ray_stack_short()) return false;
+    if (e->type == -RAY_SYM) return output_before(keys, upto, e->i64);
+    for (int64_t i = 0; e->type == RAY_LIST && i < e->len; i++)
+        if (expr_names_before(((ray_t**)ray_data(e))[i], keys, upto)) return true;
+    return false;
+}
+
+/* The closure the head `h` of a call in `e` holds, or NULL: one made
+ * outside a query, whose captures are no values of its rows, through a name
+ * no column hides and no let or set of `e` binds. */
+static ray_t* closure_head(ray_t* h, ray_t* e, ray_t* tbl) {
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || !head_cache_entry(h->i64)->closure) return NULL;
+    ray_t* f = ray_env_get_head(h->i64);
+    return f && f->type == RAY_LAMBDA && LAMBDA_CLOSURE(f) && !LAMBDA_CAPQ(f) && !LAMBDA_CAPROWS(f) &&
+           !query_head_col_hides(tbl, h->i64) && !expr_binds_name(e, h->i64) ? f : NULL;
+}
+
+/* Does `e`, part of the output `top`, call a closure? */
+static bool expr_calls_closure_in(ray_t* e, ray_t* top, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || ray_stack_short()) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (closure_head(es[0], top, tbl)) return true;
+    if (wv_head_is_form(es[0], NULL, (const void*)ray_fn) ||
+        wv_head_is_form(es[0], NULL, (const void*)ray_quote_fn)) return false;
+    for (int64_t i = 0; i < e->len; i++)
+        if (expr_calls_closure_in(es[i], top, tbl)) return true;
+    return false;
+}
+/* The same, by the cache of what a name holds (head_cache_entry) first. */
+static bool expr_names_closure(ray_t* e) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || ray_stack_short()) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (es[0] && es[0]->type == -RAY_SYM && head_cache_entry(es[0]->i64)->closure) return true;
+    for (int64_t i = 0; i < e->len; i++)
+        if (es[i] && es[i]->type == RAY_LIST && expr_names_closure(es[i])) return true;
+    return false;
+}
+static __attribute__((noinline, cold)) bool expr_calls_closure(ray_t* e, ray_t* tbl) {
+    return expr_names_closure(e) && expr_calls_closure_in(e, e, tbl);
+}
+
+/* Does `e` name a column of `tbl`, or hold a nested query, which may? */
+static bool expr_names_col(ray_t* e, ray_t* tbl) {
+    if (!e) return false;
+    if (e->type == -RAY_SYM) return tbl_has_col(tbl, e->i64);
+    if (e->type == RAY_DICT || ray_stack_short()) return true;
+    for (int64_t i = 0; e->type == RAY_LIST && i < e->len; i++)
+        if (expr_names_col(((ray_t**)ray_data(e))[i], tbl)) return true;
+    return false;
+}
+
+/* Does `e` read the name `id`, no parameter of a lambda written around it
+ * and no let or set of `e`'s? */
+static bool expr_reads_name(ray_t* e, int64_t id) {
+    if (!e || ray_stack_short()) return false;
+    if (e->type == -RAY_SYM) return e->i64 == id;
+    if (e->type != RAY_LIST || e->len < 1) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (wv_head_is_form(es[0], NULL, (const void*)ray_quote_fn)) return false;
+    bool lam = e->len >= 3 && wv_head_is_form(es[0], NULL, (const void*)ray_fn);
+    if (lam && whole_verb_is_param(es[1], id)) return false;
+    for (int64_t i = lam ? 2 : 0; i < e->len; i++) if (expr_reads_name(es[i], id)) return true;
+    return false;
+}
+
+/* What the keyless eval fallback knows of its outputs.  `helper_one` marks
+ * those found one value by their helper, `got` what each evaluated output
+ * was (GOT_*), in output order: decided once, from its value.  any_row and
+ * any_agg are only ever set.  `closures`: some output calls one; what it is,
+ * is known once it has run, and so is what names it. */
+enum { GOT_ONE = 1, GOT_CLOSURE = 2, GOT_LITERAL = 4 /* a closure's, naming no column */ };
+typedef struct {
+    ray_t* keys; ray_t** elems; int64_t n; const int64_t* clauses;
+    int64_t* scalars; int64_t ns;   /* the outputs that are one value */
+    uint32_t* got;
+    uint64_t helper_one;
+    int any_row, any_agg;
+    bool closures;
+} fallback_shape_t;
+
+/* Find them, the first `done` outputs evaluated. */
+static void select_fallback_shape(fallback_shape_t* c, ray_t* tbl, int64_t done) {
+    bool live = RAY_UNLIKELY(__atomic_load_n(&g_closures_made, __ATOMIC_RELAXED)), unknown = false;
+    int64_t at = 0;
+    c->ns = 0;
+    for (int64_t i = 0; i + 1 < c->n && !c->any_row; i += 2) {
+        int64_t kid = c->elems[i]->i64;
+        bool clause = false;
+        for (int k = 0; k < 7; k++) clause |= kid == c->clauses[k];
+        if (clause) continue;
+        ray_t* e = c->elems[i + 1];
+        int64_t o = at++;
+        if (live) {
+            if (o < done) {
+                if (!(c->got[o] & GOT_ONE)) { c->any_row = 1; continue; }
+                c->scalars[c->ns++] = kid;
+                c->any_agg |= (c->got[o] & GOT_CLOSURE) && !(c->got[o] & GOT_LITERAL);
+                continue;
+            }
+            if (expr_calls_closure(e, tbl) || (unknown && expr_names_before(e, c->keys, i / 2))) {
+                c->closures = unknown = true;
+                continue;
+            }
+        }
+        int nests = expr_nests_helper_agg_sj(e, tbl, -1);
+        /* a helper's str-join: the output written in place */
+        ray_t* e_in = RAY_UNLIKELY(nests & 4) ? select_out_sj_inlined(e, tbl, tbl, &nests) : NULL;
+        if (e_in) e = e_in;
+        bool nests_agg = nests & 1, has_sj = nests & 2;
+        int has_agg = select_fallback_has_agg_bound(e) || has_sj;
+        /* fold over a column, at of one at a one-value index:
+         * one value of the (kept) column, as an aggregate is
+         * (#1429) */
+        /* a helper whose body aggregates its argument and
+         * ends in one value: an aggregate, as written
+         * inline (#1673) */
+        bool helper_one = nests_agg && helper_one_decided(e, tbl);
+        /* a helper whose body is a whole enlist of aggregates:
+         * one value, as written alone (#2166) */
+        bool helper_enlist = nests_agg && !helper_one && helper_whole_enlist(e, tbl);
+        bool group_scalar = helper_one || helper_enlist || (ray_table_nrows(tbl) > 0 &&
+            (expr_reads_group_whole(e, tbl) || helper_reads_group_whole(e, tbl) ||
+             /* at a one-value index of a whole-column verb's
+              * value, `(at (reverse c) 0)`: one value too (#1654) */
+             (!has_agg && !is_whole_column_projection(e, tbl) &&
+              expr_nests_whole_verb(e, tbl, 0))) &&
+            expr_one_value(e, tbl, 0));
+        if (helper_one && i / 2 < 64) c->helper_one |= 1ull << (i / 2);
+        c->any_agg |= has_agg || group_scalar;
+        c->any_row = group_scalar ? 0
+                     : has_agg ? (has_sj ? select_refs_row_past_str_join(e, tbl, 0)
+                                         : expr_refs_row_column(e, tbl))
+                               : !select_fallback_scalar_proj(e, c->scalars, c->ns);
+        if (!c->any_row) c->scalars[c->ns++] = kid;
+        if (e_in) ray_release(e_in);
+    }
+    if (!c->any_agg && !unknown) c->any_row = 1;   /* literals alone keep the rows */
+}
+
+/* `tbl` (consumed) with the one-value outputs already in `result` bound as
+ * columns of `n` rows; an owned error on failure. */
+static ray_t* select_fallback_rebind(ray_t* tbl, ray_t* result, const uint32_t* got, int64_t n) {
+    for (int64_t c = 0; c < ray_table_ncols(result); c++) {
+        if (!(got[c] & GOT_ONE)) continue;
+        ray_t* bound = ray_table_slot(tbl, ray_table_col_name(result, c));
+        if (bound && ray_len(bound) == n) continue;   /* bound so already */
+        ray_t* col = ray_table_col_idx(result, c);
+        ray_retain(col);
+        col = select_fallback_broadcast(col, n);
+        if (!col || RAY_IS_ERR(col)) { ray_release(tbl); return col ? col : ray_error("oom", NULL); }
+        tbl = select_fallback_bind_alias(tbl, ray_table_col_name(result, c), col);
+        ray_release(col);
+        if (!tbl || RAY_IS_ERR(tbl)) return tbl ? tbl : ray_error("oom", NULL);
+    }
+    return tbl;
 }
 
 #ifdef DEBUG
@@ -45039,60 +45227,11 @@ by_dict_done:
                  * A literal, or an expression over earlier one-value
                  * outputs, carries no rows either (#698); a select of
                  * literals alone keeps the input's rows. */
-                int any_row_proj = 0, any_agg = 0;
-                ray_t* scal_hdr = NULL;
-                int64_t* scalars = (int64_t*)scratch_alloc(&scal_hdr,
-                        (size_t)(dict_n / 2 + 1) * sizeof(int64_t));
-                if (!scalars) {
-                    ray_release(result);
-                    if (nearest_handle_owned) ray_release(nearest_handle_owned);
-                    if (nearest_query_owned)  ray_free_raw(nearest_query_owned);
-                    ray_graph_free(g); ray_release(tbl);
-                    scratch_free(colops_hdr);
-                    scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("oom", NULL);
-                }
-                int64_t n_scalars = 0;
-                uint64_t helper_one_mask = 0;   /* outputs found one value */
-                for (int64_t i = 0; i + 1 < dict_n && !any_row_proj; i += 2) {
-                    int64_t kid = dict_elems[i]->i64;
-                    if (kid == from_id || kid == where_id || kid == by_id ||
-                        kid == take_id || kid == asc_id || kid == desc_id ||
-                        kid == nearest_id) continue;
-                    ray_t* e = dict_elems[i + 1];
-                    int nests = expr_nests_helper_agg_sj(e, tbl, -1);
-                    /* a helper's str-join: the output written in place */
-                    ray_t* e_in = RAY_UNLIKELY(nests & 4) ? select_out_sj_inlined(e, tbl, tbl, &nests) : NULL;
-                    if (e_in) e = e_in;
-                    bool nests_agg = nests & 1, has_sj = nests & 2;
-                    int has_agg = select_fallback_has_agg_bound(e) || has_sj;
-                    /* fold over a column, at of one at a one-value index:
-                     * one value of the (kept) column, as an aggregate is
-                     * (#1429) */
-                    /* a helper whose body aggregates its argument and
-                     * ends in one value: an aggregate, as written
-                     * inline (#1673) */
-                    bool helper_one = nests_agg && helper_one_decided(e, tbl);
-                    /* a helper whose body is a whole enlist of aggregates:
-                     * one value, as written alone (#2166) */
-                    bool helper_enlist = nests_agg && !helper_one && helper_whole_enlist(e, tbl);
-                    bool group_scalar = helper_one || helper_enlist || (ray_table_nrows(tbl) > 0 &&
-                        (expr_reads_group_whole(e, tbl) || helper_reads_group_whole(e, tbl) ||
-                         /* at a one-value index of a whole-column verb's
-                          * value, `(at (reverse c) 0)`: one value too (#1654) */
-                         (!has_agg && !is_whole_column_projection(e, tbl) &&
-                          expr_nests_whole_verb(e, tbl, 0))) &&
-                        expr_one_value(e, tbl, 0));
-                    if (helper_one && i / 2 < 64) helper_one_mask |= 1ull << (i / 2);
-                    any_agg |= has_agg || group_scalar;
-                    any_row_proj = group_scalar ? 0
-                                 : has_agg ? (has_sj ? select_refs_row_past_str_join(e, tbl, 0)
-                                                     : expr_refs_row_column(e, tbl))
-                                           : !select_fallback_scalar_proj(e, scalars, n_scalars);
-                    if (!any_row_proj) scalars[n_scalars++] = kid;
-                    if (e_in) ray_release(e_in);
-                }
-                scratch_free(scal_hdr);
-                if (!any_agg) any_row_proj = 1;
+                fallback_shape_t shape = { .keys = ray_dict_keys(dict), .elems = dict_elems, .n = dict_n, .clauses = clause_ids,
+                                           .scalars = alias_syms,   /* compilation was abandoned */
+                                           .got = alias_ids };
+                select_fallback_shape(&shape, tbl, 0);
+                int any_row_proj = shape.any_row;
                 int64_t bcast_len = any_row_proj ? nrows : 1;
                 int64_t out_len = -1;   /* common non-scalar column length */
                 bool empty_one_seen = false;   /* an output of one value reading a column, over no rows */
@@ -45116,6 +45255,75 @@ by_dict_done:
                      * alias bound below as a one-row column must not be read
                      * per row.  A bare column name is the column itself. */
                     ray_t* expr = dict_elems[i + 1];
+                    ray_t* col;
+                    bool scalar_col = false;
+                    int empty_one = 0;   /* select_fallback_empty_col's one value (#2134) */
+                    /* An output that calls a closure is evaluated once over
+                     * the kept rows, one over one-value outputs alone at
+                     * their one row (#698); its value says what it is.  The
+                     * outputs before it are bound as the columns it reads,
+                     * and after it as what is known then (#2202). */
+                    uint32_t got_closure = 0;
+                    bool shape_planned = true;   /* not told from a closure's value */
+                    if (RAY_UNLIKELY(shape.closures) || (RAY_UNLIKELY(__atomic_load_n(&g_closures_made, __ATOMIC_RELAXED)) &&
+                                                         expr_calls_closure(expr, tbl))) {
+                        /* a one-row column of a select with no row output is
+                         * one value, whatever the closure gives */
+                        for (int64_t c = 0; !shape.closures && !any_row_proj && c < output_col; c++)
+                            if (ray_len(ray_table_slot_idx(result, c)) == 1) scalar_cols[c] |= GOT_ONE;
+                        shape.closures = true;
+                        select_fallback_shape(&shape, tbl, output_col);
+                        any_row_proj = shape.any_row;
+                        bcast_len = any_row_proj ? nrows : 1;
+                        bool row0 = false;
+                        if (expr_calls_closure(expr, tbl)) {
+                            got_closure = GOT_CLOSURE;
+                            shape.ns = 0;
+                            for (int64_t c = 0; c < output_col; c++)
+                                if (scalar_cols[c] & GOT_ONE) shape.scalars[shape.ns++] = ray_table_col_name(result, c);
+                            row0 = select_fallback_scalar_proj(expr, shape.scalars, shape.ns);
+                            /* (c 5) alone keeps the rows, as 5 does */
+                            if (row0 || !expr_names_col(expr, g->table)) got_closure |= GOT_LITERAL;
+                        }
+                        tbl = select_fallback_rebind(tbl, result, scalar_cols, got_closure && !row0 ? nrows : row0 && nrows ? 1 : bcast_len);
+                        /* a closure's value of another length than the rows
+                         * is no column a later output can read */
+                        for (int64_t c = 0; c < output_col && !RAY_IS_ERR(tbl); c++) {
+                            int64_t id = ray_table_col_name(result, c), len = ray_len(ray_table_slot_idx(result, c));
+                            if (!(scalar_cols[c] & GOT_CLOSURE) || (scalar_cols[c] & GOT_ONE) || len == nrows ||
+                                !expr_reads_name(expr, id) || expr_binds_name(expr, id)) continue;
+                            ray_release(tbl);
+                            tbl = ray_error("length", "select: an output reads one of length %lld over %lld rows", (long long)len, (long long)nrows);
+                        }
+                        if (RAY_IS_ERR(tbl)) {
+                            ray_release(result);
+                            if (nearest_handle_owned) ray_release(nearest_handle_owned);
+                            if (nearest_query_owned)  ray_free_raw(nearest_query_owned);
+                            ray_graph_free(g);
+                            scratch_free(colops_hdr);
+                            scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return tbl;
+                        }
+                        /* evaluated below, as any output over them */
+                        if (row0) any_row_proj = nrows == 0 && (any_row_proj || !shape.any_agg);
+                        else if (got_closure) {
+                            shape_planned = false;
+                            ray_t* source = g_query_source_table;
+                            g_query_source_table = g->table;
+                            col = eval_whole_edge_skip(expr, tbl);
+                            g_query_source_table = source;
+                            if (col && !RAY_IS_ERR(col) && ((col->type >= RAY_TABLE && col->type <= RAY_VARY) || col->type == RAY_NULL)) {
+                                ray_t* cell = ray_list_new(1);   /* no column: one value, a cell */
+                                if (cell && !RAY_IS_ERR(cell)) cell = ray_list_append_take(cell, col);
+                                ray_release(col);
+                                col = cell ? cell : ray_error("oom", NULL);
+                                scalar_col = true;
+                            } else if (col && !RAY_IS_ERR(col) && ray_is_atom(col)) {
+                                col = select_fallback_broadcast(col, 1);
+                                scalar_col = true;
+                            }
+                            goto output_done;
+                        }
+                    }
                     /* a verb below the top (#1654): its value may be one
                      * value, `(at (reverse c) 0)`, taken as such below */
                     /* a helper whose body aggregates its argument: over the
@@ -45140,7 +45348,7 @@ by_dict_done:
                      * cannot tell keeps the per-row call */
                     bool helper_one = false;
                     if (helper_agg) {
-                        if (i / 2 < 64 && (helper_one_mask >> (i / 2) & 1)) {
+                        if (i / 2 < 64 && (shape.helper_one >> (i / 2) & 1)) {
                             helper_one = true;
                         } else {
                             g_hr_unsure = false;
@@ -45161,8 +45369,6 @@ by_dict_done:
                                      (expr_agg && !(expr_sj ? select_refs_row_past_str_join(expr, tbl, 0)
                                                             : expr_refs_row_column(expr, tbl))) ||
                                      (ray_is_atom(expr) && expr->type != -RAY_SYM));
-                    bool scalar_col = false;
-                    int empty_one = 0;   /* select_fallback_empty_col's one value (#2134) */
                     /* A row column mixed with an aggregate in one
                      * expression: its aggregates are reduced once over
                      * the whole table before the scatter, which would
@@ -45174,7 +45380,6 @@ by_dict_done:
                         reduced = select_fallback_prereduce(expr, &pc);
                         if (reduced && !RAY_IS_ERR(reduced)) expr = reduced;
                     }
-                    ray_t* col;
                     ray_t* expanded = NULL;
                     ray_t* expanded_src = NULL;   /* a helper's body in place, before its aggregates fold */
                     query_inline_scope_t scope = { .table = tbl };
@@ -45305,6 +45510,7 @@ by_dict_done:
                     if (expr_in) ray_release(expr_in);
                     g_query_source_table = prev_source;
                     g_rowif_pre_rows = prev_pre_rows;
+                output_done:
                     if (!col || RAY_IS_ERR(col)) {
                         ray_t* err = col ? col : ray_error("domain", "select: failed to evaluate output column expression");
                         ray_release(result);
@@ -45318,7 +45524,10 @@ by_dict_done:
                      * projection (e.g. distinct) beside a full-length column would
                      * yield a ragged table.  Reject rather than emit one. */
                     int64_t col_len = ray_len(col);
-                    scalar_cols[output_col++] = scalar_col;
+                    /* planned as one value beside a closure: one cell, spread
+                     * when the closure's value is a column */
+                    if (RAY_UNLIKELY(shape.closures) && !any_row_proj && shape_planned && col_len == 1) scalar_col = true;
+                    scalar_cols[output_col++] = scalar_col | got_closure;
                     /* beside an `if`'s one value over no rows, an
                      * output of one value that reads a column, such as
                      * (count i), gives one row too (#2134) */
@@ -45344,7 +45553,7 @@ by_dict_done:
                      * table and stays unbound.  In an all-aggregate select
                      * the one-row value is what a later projection reads
                      * (`{m: (max ts) y: (+ m 1)}`), and nothing scatters it. */
-                    if (scalar_col || col_len == bcast_len) {
+                    if (scalar_col || col_len == (RAY_UNLIKELY(shape.closures) ? nrows : bcast_len)) {
                         ray_t* alias_col = col;
                         ray_retain(alias_col);
                         if (scalar_col) alias_col = select_fallback_broadcast(alias_col, bcast_len);
@@ -45371,6 +45580,10 @@ by_dict_done:
                         scratch_free(colops_hdr);
                         scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return result;
                     }
+                }
+                if (RAY_UNLIKELY(shape.closures)) {
+                    select_fallback_shape(&shape, tbl, output_col);
+                    bcast_len = shape.any_row ? nrows : 1;
                 }
                 /* outputs of one value each, one of them an `if`'s taken
                  * over no rows: one row, as with an arm of its type (#2134) */

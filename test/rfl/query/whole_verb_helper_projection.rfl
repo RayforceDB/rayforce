@@ -8,8 +8,8 @@
 ;; saw one cell: reverse, asc and desc returned the column as it was, the
 ;; others raised type.  A lambda literal is such a helper too.  Only a verb
 ;; applied to the helper's argument (a parameter, or a value derived from one
-;; through lets and calls) counts.  A closure, a verb in an if arm, a verb on
-;; a constant or a global, and a let-bound lambda keep the row-by-row reading.
+;; through lets and calls) counts.  A verb in an if arm, a verb on a constant
+;; or a global, and a let-bound lambda keep the row-by-row reading.
 
 (set T (table [i g c] (list (til 6) (% (til 6) 2) [3 1 4 1 5 9])))
 (set cnt 0)
@@ -264,9 +264,9 @@ cnt -- 1
 ;; answers equal update and by: for the same expression
 (at (update {v: (H c) from: T}) 'v) -- [9 5 1 4 1 3]
 (at (select {v: (H c) from: T by: g}) 'v) -- (list [5 4 3] [9 1 1])
-;; unchanged: a closure is called per row
+;; a closure reads the column as the helper does (#2202)
 (set H ((fn [z] (fn [v] (let q z) (reverse v))) 1))
-(at (select {v: (H c) from: T}) 'v) -- [3 1 4 1 5 9]
+(at (select {v: (H c) from: T}) 'v) -- [9 5 1 4 1 3]
 ;; a verb in the arm an if of a one-value condition takes reads the whole
 ;; column, as update and the direct call read it (#2131)
 (set H (fn [v] (let q 1) (if (> (count v) 0) (reverse v) v)))

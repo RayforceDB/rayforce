@@ -1,0 +1,272 @@
+;; @also-unfused
+;; #2202, #2216: a closure in a select without by: is called once, at its
+;; output's turn, over the kept rows, as outside the query.  It was called
+;; once per row.
+(set T (table [i y] (list [3 1 4 1] ['p 'q 'p 'q])))
+(set G 2)
+(set mk (fn [n] (fn [x] (+ n (sum x)))))
+(set A (mk 2))
+(set hA (fn [x] (+ G (sum x))))
+(at (select {r: (A i) from: T}) 'r) -- [11]
+(at (select {r: (A i) from: T}) 'r) -- (at (select {r: (hA i) from: T}) 'r)
+(at (select {a: i r: (A i) from: T}) 'r) -- [11 11 11 11]
+(at (select {r: (A i) from: T where: (> i 1)}) 'r) -- [9]
+(at (select {r: (A i) from: (take T 0)}) 'r) -- [2]
+(at (select {r: (sum (A i)) q: (+ i (A i)) from: T}) 'q) -- [14 12 15 12]
+;; a share, reverse, a moving sum (of the kept rows), a let, an inner lambda
+(set P ((fn [n] (fn [x] (* n (/ x (sum x))))) 9))
+(at (select {r: (P i) from: T}) 'r) -- [3.0 1.0 4.0 1.0]
+(at (select {r: (P i) from: T}) 'r) -- (P (at T 'i))
+(set R ((fn [n] (fn [x] (+ n (reverse x)))) 0))
+(at (select {r: (R i) from: T}) 'r) -- [1 4 1 3]
+(set M ((fn [n] (fn [x] (msum n x))) 2))
+(at (select {r: (M i) from: T}) 'r) -- [3 4 5 5]
+(at (select {r: (M i) from: T where: (> i 1)}) 'r) -- [3 7]
+(set L ((fn [n] (fn [x] (let m (avg x)) (* n (- x m)))) 2))
+(at (select {r: (L i) from: T}) 'r) -- [1.5 -2.5 3.5 -2.5]
+(set I ((fn [n] (fn [x] ((fn [n] (+ n (sum n))) x))) 5))
+(at (select {r: (I i) from: T}) 'r) -- [12 10 13 10]
+;; a body that names a column in a quote, and a caller's local of a name the
+;; body reads
+(set Q ((fn [n] (fn [x] (concat x 'i))) 5))
+(at (select {r: (Q y) from: T}) 'r) -- ['p 'q 'p 'q 'i]
+(set GL ((fn [n] (fn [x] (+ G (* n (sum x))))) 1))
+((fn [G] (first (at (select {r: (GL i) z: G from: T}) 'r))) 100) -- 11
+
+;; captures that are no atoms: the direct call over the kept rows
+(set V ((fn [u] (fn [x] (- x (* (count u) (avg x))))) [7]))
+(at (select {r: (V i) from: T}) 'r) -- (V (at T 'i))
+(at (select {r: (V i) from: T where: (> i 1)}) 'r) -- (V [3 4])
+(set F ((fn [f] (fn [x] (- x (f x)))) max))
+(at (select {r: (F i) from: T}) 'r) -- [-1 -3 0 -3]
+(set W ((fn [f] (fn [x] (f x))) (fn [z] (reverse z))))
+(at (select {r: (W i) from: T}) 'r) -- [1 4 1 3]
+(set H ((fn [need] (fn [c] (all (in need c)))) ['p 'q]))
+(at (select {r: (H y) from: T}) 'r) -- [true]
+(at (select {r: (H y) from: T where: (> i 1)}) 'r) -- [false]
+(set N ((fn [u] (fn [v] (and (in v y) (in v u)))) ['p 'z]))
+(at (select {r: (N 'p) from: T}) 'r) -- [true true true true]
+(at (select {a: i r: (N 'p) from: T}) 'r) -- [true true true true]
+;; a value of another length than the rows: alone, the column; beside a row
+;; output, length, where each row had its own list
+(set C ((fn [u] (fn [x] (concat x u))) [8 9]))
+(at (select {r: (C i) from: T}) 'r) -- [3 1 4 1 8 9]
+(select {a: i r: (C i) from: T}) !- length
+(set X ((fn [u] (fn [x] (+ x u))) [1 2]))
+(select {r: (X i) from: T}) !- length
+(X (at T 'i)) !- length
+;; two one-value outputs, one read by a later output, one beside a column
+(set S1 ((fn [u] (fn [x] (+ (count u) (sum x)))) [7]))
+(value (select {a: (S1 i) b: (S1 (* i 2)) from: T})) -- (list [10] [19])
+(value (select {a: (S1 i) b: (+ a 1) from: T})) -- (list [10] [11])
+(value (select {a: (S1 i) b: (V i) from: T})) -- (list [10 10 10 10] [0.75 -1.25 1.75 -1.25])
+;; an effect runs once, an error is raised once
+(set cnt 0)
+(set E ((fn [u] (fn [x] (set cnt (+ cnt 1)) (+ (count u) (sum x)))) [7]))
+(at (select {b: i r: (E i) from: T}) 'r) -- [10 10 10 10]
+cnt -- 1
+(set B ((fn [u] (fn [x] (set cnt (+ cnt 1)) (raise "no"))) [7]))
+(try (select {r: (B i) from: T}) (fn [e] e)) -- "no"
+cnt -- 2
+
+;; unchanged: by:, update, and a lambda made inside the query
+(at (select {r: (A i) from: T by: y}) 'r) -- [9 4]
+(at (update {r: (A i) from: T}) 'r) -- [11 11 11 11]
+(at (select {v: (do (let A (fn [x] (let k 1) (reverse x))) (A i)) from: T}) 'v) -- [3 1 4 1]
+
+;; an output that reads an earlier one: one value as one value, a column as
+;; a column, whatever the closure captures
+(set D1 ((fn [u] (fn [x] (+ (count u) x))) [7]))
+(value (select {m: (max i) r: (S1 m) from: T})) -- (list [4] [5])
+(value (select {m: (max i) r: (D1 m) from: T})) -- (list [4] [5])
+(value (select {m: (max i) r: (A m) from: T})) -- (list [4] [6])
+(value (select {m: (max i) r: (R m) from: T})) -- (list [4] [4])
+(value (select {m: (S1 i) r: (S1 m) q: (A m) from: T})) -- (list [10] [11] [12])
+(value (select {m: (max i) r: (S1 (+ m 1)) from: T where: (> i 1)})) -- (list [4] [6])
+(at (select {m: (+ i 1) r: (S1 m) from: T}) 'r) -- [14 14 14 14]
+(at (select {m: (+ i 1) r: (P m) from: T}) 'r) -- (P [4 2 5 2])
+(at (select {m: (D1 i) r: (S1 m) from: T}) 'r) -- [14 14 14 14]
+;; more than 64 outputs
+(set wide (fn [c] (eval (parse (concat "(select {" (concat (str-join (map (fn [k] (concat (concat "a" (format "%" k)) c)) (til 70)) " ") " from: T})"))))))
+(count (wide ": (S1 i)")) -- 1
+(count (wide ": (A i)")) -- 1
+(at (wide ": (S1 i)") 'a69) -- [10]
+
+;; many lets, nested in one value and side by side in one, and lambdas
+;; nested as deep
+(set NL ((fn [k] (fn [x] (let a (let b (let c (let d (let e (let f (let g (let h (let p (let q k)))))))))) (+ a (sum x)))) 1))
+(at (select {r: (NL i) from: T}) 'r) -- [10]
+(set SL ((fn [k] (fn [x] (let a (+ (let b k) (+ (let c k) (+ (let d k) (+ (let e k) (+ (let f k) (+ (let g k) (+ (let h k) (+ (let p k) (let q k)))))))))) (+ a (sum x)))) 1))
+(at (select {r: (SL i) from: T}) 'r) -- [18]
+(set NF ((fn [k] (fn [x] ((fn [a] ((fn [b] ((fn [c] ((fn [d] ((fn [e] ((fn [f] ((fn [g] ((fn [h] ((fn [p] (+ k (sum p))) h)) g)) f)) e)) d)) c)) b)) a)) x))) 1))
+(at (select {r: (NF i) from: T}) 'r) -- [10]
+
+;; a closure that calls itself is called once too: over a column its test
+;; never ends, as in an update and in the direct call
+(set fa ((fn [k] (fn [x] (if (< x k) 1 (* x (fa (- x 1)))))) 2))
+(set raised (fn [e] 'raised))
+(try (select {r: (fa i) from: T}) raised) -- 'raised
+(try (update {r: (fa i) from: T}) raised) -- 'raised
+(at (select {r: (map fa i) from: T}) 'r) -- [6 1 24 1]
+;; one that calls a helper that recurses on one value, in either place
+(set fact (fn [n] (if (< n 2) 1 (* n (fact (- n 1))))))
+(set FC ((fn [u] (fn [x] (* x (fact (count u))))) [7 8 9]))
+(at (select {r: (FC i) from: T}) 'r) -- [18 6 24 6]
+(value (select {a: i r: (FC i) from: T})) -- (list [3 1 4 1] [18 6 24 6])
+(value (select {r: (FC i) a: i from: T})) -- (list [18 6 24 6] [3 1 4 1])
+;; one value or a column is known when the closure has run: the outputs
+;; before it and after it fit either
+(value (select {m: (max i) q: (+ m 1) r: (FC i) z: (+ m r) from: T})) -- (list [4 4 4 4] [5 5 5 5] [18 6 24 6] [22 10 28 10])
+(value (select {k: 5 q: (+ k 1) r: (S1 i) z: (+ q r) from: T})) -- (list [5] [6] [10] [16])
+(value (select {r: (S1 i) z: (+ r i) from: T})) -- (list [10 10 10 10] [13 11 14 11])
+
+;; outputs run in the order written, each once: a set before the closure, a
+;; function it calls rebound before and after it, its own effect counted
+(set GV 0)
+(set SG ((fn [u] (fn [x] (+ GV (* (count u) (sum x))))) [7]))
+(value (select {a: (set GV (sum i)) b: (SG i) from: T})) -- (list [9] [18])
+(set GV 0)
+(value (select {b: (SG i) a: (set GV (sum i)) from: T})) -- (list [9] [9])
+(set ag (fn [x] (sum x)))
+(set SF ((fn [u] (fn [x] (+ (count u) (ag x)))) [7]))
+(value (select {a: (do (set ag (fn [x] (* 100 (sum x)))) (max i)) b: (SF i) from: T})) -- (list [4] [901])
+(set ag (fn [x] (sum x)))
+(value (select {b: (SF i) a: (count (list (set ag (fn [x] (* 100 (sum x)))))) from: T})) -- (list [10] [1])
+(set LG [])
+(set nt (fn [k v] (do (set LG (concat LG k)) v)))
+(set SE ((fn [u] (fn [x] (nt (count u) (sum x)))) [7]))
+(value (select {a: (nt 5 (max i)) b: (SE i) c: (nt 6 (min i)) d: (SE i) from: T})) -- (list [4] [9] [1] [9])
+LG -- [5 1 6 1]
+;; a constant is one value; a call naming no column keeps the rows, as a
+;; literal does
+(set KV ((fn [u] (fn [x] (count u))) [7 8]))
+(at (select {r: (KV i) from: T}) 'r) -- [2]
+(at (select {r: (KV 0) from: T}) 'r) -- [2 2 2 2]
+
+;; what a closure captures is data: neither its size nor a symbol in it
+;; decides how the closure is called
+(set mw (fn [w] (fn [x] (+ (count w) (sum x)))))
+(set sz (fn [w] (do (set CW (mw w)) (at (select {r: (CW i) from: T}) 'r))))
+(sz (list 1 'a)) -- [11]
+(sz (map (fn [k] (list k)) (til 2047))) -- [2056]
+(sz (map (fn [k] (list k)) (til 2049))) -- [2058]
+(sz (map (fn [k] (list k)) (til 100000))) -- [100009]
+(sz (til 100000)) -- [100009]
+(sz (table [a] (list (til 100000)))) -- [100009]
+(sz (take "ab" 100000)) -- [100009]
+(sz ['CW 'self]) -- [11]
+(sz (list (first ['CW]) (first ['self]))) -- [11]
+(set CS ((fn [a] (fn [x] (+ (sum x) (if (== a 'CS) 1 0)))) (first ['CS])))
+(at (select {r: (CS i) from: T}) 'r) -- [10]
+;; a parameter and a let named as the closure are not the closure
+(set PN ((fn [u] (fn [x PN] (+ (count u) (+ PN (sum x))))) [7]))
+(at (select {r: (PN i 5) from: T}) 'r) -- [15]
+(set LN ((fn [u] (fn [x] (let LN 5) (+ (count u) (+ LN (sum x))))) [7]))
+(at (select {r: (LN i) from: T}) 'r) -- [15]
+;; a body nested past any depth the walks stop at, a chain of forty helpers,
+;; and twenty parameters
+(set nest (fn [n u] (eval (parse (concat "((fn [u] (fn [x] " (concat (fold (fn [a k] (concat (concat "(+ 1 " a) ")")) "(+ (count u) (sum x))" (til n)) ")) u)"))))))
+(set DP (nest 40 [7]))
+(at (select {r: (DP i) from: T}) 'r) -- [50]
+(set DP (nest 200 [7]))
+(at (select {r: (DP i) from: T}) 'r) -- [210]
+(set z0 (fn [x] (sum x)))
+(map (fn [k] (eval (parse (format "(set z% (fn [x] (z% x)))" (+ k 1) k)))) (til 40))
+(set CH ((fn [u] (fn [x] (+ (count u) (z40 x)))) [7]))
+(at (select {r: (CH i) from: T}) 'r) -- [10]
+(set MP ((fn [u] (fn [a b c d e f g h j k l m n o p q r s t v] (+ (count u) (sum a)))) [7]))
+(at (select {r: (MP i 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1) from: T}) 'r) -- [10]
+
+;; fold, and an enlist after a do
+(set fo ((fn [u] (fn [x] (fold + u x))) 2))
+(at (select {r: (fo i) from: T}) 'r) -- [11]
+(at (select {r: (sum (fo i)) from: T}) 'r) -- [11]
+(set de ((fn [u] (fn [x] (do u (enlist (count x))))) 2))
+(at (select {r: (sum (de i)) from: T}) 'r) -- [4]
+;; a global named as the closure's parameter has nothing to do with it
+(set S100 ((fn [u] (fn [x] (+ u (sum x)))) 100))
+(at (select {b: (S100 i) from: T}) 'b) -- [109]
+(set x (fn [q] (S100 q)))
+(at (select {b: (S100 i) from: T}) 'b) -- [109]
+(del x)
+;; a value that is a function, a dict, a table or null: one value
+(set id1 (fn [u] (fn [x] u)))
+(set KF (id1 sum))
+(count (at (select {r: (KF i) from: T}) 'r)) -- 1
+(count (at (select {a: i r: (KF i) from: T}) 'r)) -- 4
+((first (at (select {r: (KF i) from: T}) 'r)) [1 2]) -- 3
+(set KD (id1 {a: 1}))
+(at (select {a: i r: (KD i) from: T}) 'r) -- (list {a: 1} {a: 1} {a: 1} {a: 1})
+(set KN ((fn [u] (fn [x] (do u null))) [1 2]))
+(count (at (select {r: (KN i) from: T}) 'r)) -- 1
+(count (at (select {a: i r: (KN i) from: T}) 'r)) -- 4
+(set KT (id1 (table ['a] (list [1 2]))))
+(count (at (select {r: (KT i) from: T}) 'r)) -- 1
+(count (at (select {a: i r: (KT i) from: T}) 'r)) -- 4
+
+;; a later output that reads a closure's value: a column when it is as long
+;; as the rows, else length, whatever its length (one included) and kind
+(set rd (fn [n v q] (do (set T5 (table [i] (list (til n)))) (set GC ((fn [u] (fn [x] (first (list u)))) v)) (try (q 0) (fn [e] (at e 'code))))))
+(set r1 (fn [z] (at (select {r: (GC i) z: (+ r 1) from: T5}) 'z)))
+(set r2 (fn [z] (at (select {r: (GC i) z: (first (list r)) from: T5}) 'z)))
+(set r3 (fn [z] (at (select {m: (max i) r: (GC i) z: (count r) from: T5}) 'z)))
+(set r4 (fn [z] (at (select {r: (GC i) z: (S1 r) k: i from: T5}) 'z)))
+(set r5 (fn [z] (at (select {r: (GC i) z: r from: T5}) 'z)))
+(set kinds (list [5 6] ['p 'q] ["a" "bbbbbbbbbbbbbbbbbbbb"] (list 1 'a) (list (list 1 'a) (list 2 'b))))
+(set off (fn [n l] (distinct (raze (map (fn [v] (map (fn [q] (rd n (take v l) q)) (list r2 r3 r4))) kinds)))))
+(map (fn [l] (off 4 l)) [0 1 2 5 12]) -- (list ['length] ['length] ['length] ['length] ['length])
+(map (fn [l] (off 5000 l)) [0 1 2 4999 5001]) -- (list ['length] ['length] ['length] ['length] ['length])
+(rd 4 [5] r1) -- 'length
+(rd 5000 [5] r1) -- 'length
+(rd 4 [5 6 7 8] r1) -- [6 7 8 9]
+(rd 5000 (til 5000) r1) -- (+ 1 (til 5000))
+(rd 1 [5] r1) -- [6]
+(map (fn [v] (count (rd 5000 (take v 5000) r2))) kinds) -- [5000 5000 5000 5000 5000]
+(rd 4 "abc" r5) -- ["abc"]
+(rd 5000 {a: 1} r5) -- (list {a: 1})
+(count (rd 5000 (table [q] (list (til 3))) r5)) -- 1
+;; a parameter of that name is not that output, and one value planned before
+;; the closure is spread when the closure gives a column
+(set EN ((fn [u] (fn [x] (enlist (+ (count u) (sum x))))) [7]))
+(select {r: (EN i) z: (+ r 1) from: T}) !- length
+(value (select {r: (EN i) z: ((fn [r] (sum r)) i) from: T})) -- (list [10] [9])
+(value (select {m: (max i) q: (list m 1) r: (D1 i) from: T})) -- (list [4 4 4 4] (list [4 1] [4 1] [4 1] [4 1]) [4 2 5 2])
+
+;; a closure reads the kept rows, a running function in it too, the same
+;; whatever it captures and whatever stands beside it; the named helper's
+;; running function reads the whole table
+(set R1 ((fn [u] (fn [x] (+ u (sums x)))) 10))
+(set RV ((fn [u] (fn [x] (+ (* 10 (count u)) (sums x)))) [7]))
+(set hR (fn [x] (+ 10 (sums x))))
+(set ef 0)
+(set hx (fn [x] (do (set ef (+ ef 1)) (max x))))
+(at (select {r: (hR i) from: T where: (> i 1)}) 'r) -- [13 18]
+(at (select {r: (R1 i) from: T where: (> i 1)}) 'r) -- [13 17]
+(at (select {r: (RV i) from: T where: (> i 1)}) 'r) -- [13 17]
+(at (select {r: (R1 i) q: i from: T where: (> i 1)}) 'r) -- [13 17]
+(at (select {r: (R1 i) q: (hx i) from: T where: (> i 1)}) 'r) -- [13 17]
+(at (select {q: (hx i) r: (R1 i) from: T where: (> i 1)}) 'r) -- [13 17]
+(at (select {q: (do (set z1 (fn [x] 1)) (max i)) s: (+ 1 (sums i)) r: (R1 i) from: T where: (> i 1)}) 'r) -- [13 17]
+(at (select {sums: (do (let sums 5) (max i)) r: (R1 i) from: T where: (> i 1)}) 'r) -- [13 17]
+;; what an output before it sets is read in its arguments too, and what one
+;; after it sets is not: a global, a helper, the closure's own name
+(set GV 0)
+(value (select {a: (set GV (sum i)) b: (A (+ i GV)) c: (S1 (+ i GV)) from: T})) -- (list [9] [47] [46])
+(set GV 0)
+(value (select {b: (A (+ i GV)) c: (S1 (+ i GV)) a: (set GV (sum i)) from: T})) -- (list [11] [10] [9])
+(set hh (fn [x] (+ x 0)))
+(set rebind (fn [x] (do (set hh (fn [x] (* x 10))) (max x))))
+(value (select {b: (A (hh i)) a: (rebind i) c: (A (hh i)) from: T})) -- (list [11] [4] [92])
+(set RB ((fn [u] (fn [x] (+ u (sum x)))) 1))
+(at (select {q: (do (set RB (fn [x] 99)) (max i)) r: (RB i) from: T}) 'r) -- [99 99 99 99]
+;; where: runs once
+(set ef 0)
+(value (select {a: (A i) b: (S1 i) c: (R1 i) from: T where: (do (set ef (+ ef 1)) (> i 1))})) -- (list [9 9] [8 8] [13 17])
+ef -- 1
+;; an atom's membership in what a closure gives runs at its turn too, and
+;; runs no earlier output again
+(set GV 0)
+(set ef 0)
+(set sv (fn [x] (do (set ef (+ ef 1)) (set GV 5) (max x))))
+(value (select {a: (sv i) b: (in GV (D1 i)) from: T})) -- (list [4] [true])
+ef -- 1

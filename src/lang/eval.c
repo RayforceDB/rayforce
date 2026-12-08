@@ -5736,6 +5736,7 @@ ray_t* ray_fn(ray_t** args, int64_t n) {
     }
     LAMBDA_DBG(lambda) = NULL;
     LAMBDA_CLOSURE(lambda) = closure;
+    if (closure) ray_closures_note();
 
     /* Share the literal's compiled template unless the lambda is query text
      * or has a closure the compiler cannot bind (the compiler's own gate). */
@@ -7657,6 +7658,7 @@ op_mkclosure: {
     LAMBDA_NLOCALS(lam) = LAMBDA_NLOCALS(tmpl);
     if (keys->len > 0) {
         LAMBDA_CLOSURE(lam) = ray_dict_new(keys, vals);   /* consumes both */
+        ray_closures_note();
         if (!LAMBDA_CLOSURE(lam) || RAY_IS_ERR(LAMBDA_CLOSURE(lam))) {
             ray_t* cerr = LAMBDA_CLOSURE(lam);   /* its error, ours */
             LAMBDA_CLOSURE(lam) = NULL; ray_release(flags); ray_release(lam);

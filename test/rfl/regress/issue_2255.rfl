@@ -51,11 +51,11 @@
 (at (update {r: (KU x) from: t where: (> x 200)}) 'r) -- [0Nf -110.0 210.0 680.0 1270.0 1910.0]
 (first (at (select {r: (KU x) from: t by: g}) 'r)) -- [-160.0 70.0 860.0]
 
-;; unchanged, as a naming closure that uses its capture: called row by row
-;; in a select without by: (#2202), and an aggregate of it under by: answers
+;; as a naming closure that uses its capture: the whole column in a select
+;; without by: (#2202), and, unchanged, an aggregate of it under by: answers
 (set CN ((fn [n] (fn [x] (* n (sum x)))) 1))
-(at (select {r: (C x) from: t}) 'r) -- [110 230 320 470 590 640]
-(at (select {r: (CN x) from: t}) 'r) -- [110 230 320 470 590 640]
+(at (select {r: (C x) from: t}) 'r) -- [2360]
+(at (select {r: (CN x) from: t}) 'r) -- [2360]
 (at (select {r: (sum (C x)) from: t by: g}) 'r) -- [2430 4650]
 (at (select {r: (sum (CN x)) from: t by: g}) 'r) -- [2430 4650]
 

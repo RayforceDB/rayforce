@@ -382,6 +382,7 @@ bool ray_env_query_scope_above(int32_t depth) {
         if (__VM->scope_stack[d].kind == RAY_SCOPE_QUERY) return true;
     return false;
 }
+uint8_t g_closures_made;
 int32_t ray_env_global_count(void) { return g_env.count; }
 
 /* Reverse-map a builtin function object to the symbol it is bound under in the
