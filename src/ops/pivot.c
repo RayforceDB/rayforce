@@ -1704,9 +1704,21 @@ static ray_t* exec_if_untaken(ray_graph_t* g, ray_op_t* arm) {
     memset(ray_rowsel_flags(none), RAY_SEL_NONE, m->n_segs);
     memset(ray_rowsel_offsets(none), 0, (size_t)(m->n_segs + 1) * sizeof(uint32_t));
     ray_t* saved = g->selection;
+    ray_t* saved_none = g->if_none_sel;
+    ray_t* saved_outer = g->if_none_outer;
+    bool saved_try = g->if_try_outer;
+    /* a shared node first reached under it is made over the rows the
+     * other consumers read (exec_node): those an enclosing such arm set
+     * aside, when this one runs under its selection */
+    if (!saved_none || saved != saved_none) g->if_none_outer = saved;
+    g->if_none_sel = none;
     g->selection = none;
+    g->if_try_outer = false;   /* what raises in the arm raised over no rows */
     ray_t* v = exec_node(g, arm);
     g->selection = saved;
+    g->if_none_sel = saved_none;
+    g->if_none_outer = saved_outer;
+    g->if_try_outer = saved_try;
     ray_rowsel_release(none);
     return v;
 }

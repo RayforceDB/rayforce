@@ -893,6 +893,24 @@ typedef struct ray_graph {
      * value of that table's length, so the memo neither serves nor stores
      * while g->table differs. */
     ray_t*          memo_table;
+    /* While an untaken arm that holds an xbar runs under a selection that
+     * keeps no row (pivot.c, exec_if_untaken): that selection, and the
+     * rows the query's other consumers read (the selection it set aside,
+     * NULL for every row).  A shared node first reached there is made over
+     * those rows, as when another consumer comes first (#2373). */
+    ray_t*          if_none_sel;
+    ray_t*          if_none_outer;
+    /* For the life of the memo: each shared node's value over no rows,
+     * kept for every reader under such a selection, and the rows a node
+     * raised over while if_try_outer is set (if_none_outer when it raised,
+     * retained; IF_ALL_ROWS for every row) with the error's code and
+     * message, given again to its next reader over those rows: neither is
+     * made twice.  One block, allocated when first needed: memo_n of each. */
+    ray_t**         if_none_vals;
+    ray_t**         if_none_over;
+    const char**    if_none_code;
+    char**          if_none_msg;
+    bool            if_try_outer;
 
     /* Set when an `if` refuses its operands (a text result with a numeric
      * branch, a condition with no truth value, arms of two temporal

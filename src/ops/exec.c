@@ -4351,9 +4351,42 @@ void ray_exec_memo_seed(ray_graph_t* g, const ray_exec_memo_save_t* outer, ray_o
     scratch_free(vhdr);
 }
 
+/* The rows a shared node raised over, for if_none_over: the selection,
+ * or every row. */
+#define IF_ALL_ROWS ((ray_t*)(uintptr_t)1)
+#define IF_OVER(sel) ((sel) ? (sel) : IF_ALL_ROWS)
+static void if_none_mark(ray_graph_t* g, uint32_t id, ray_t* outer, ray_t* err) {
+    ray_t* old = g->if_none_over[id];
+    if (old == IF_OVER(outer)) return;
+    if (outer) ray_retain(outer);
+    if (old && old != IF_ALL_ROWS) ray_release(old);
+    g->if_none_over[id] = IF_OVER(outer);
+    const char* msg = ray_err_msg(err);
+    ray_sys_free(g->if_none_msg[id]);
+    g->if_none_msg[id] = msg && *msg ? ray_sys_strdup(msg) : NULL;
+    g->if_none_code[id] = ray_err_code(err);
+}
+/* The error a shared node raised over these rows, again. */
+static ray_t* if_none_raise(ray_graph_t* g, uint32_t id) {
+    const char* msg = g->if_none_msg[id];
+    return msg ? ray_error(g->if_none_code[id], "%s", msg) : ray_error(g->if_none_code[id], NULL);
+}
+static void if_none_free(ray_graph_t* g) {
+    for (uint32_t i = 0; i < g->memo_n; i++) {
+        if (g->if_none_vals[i]) ray_release(g->if_none_vals[i]);
+        ray_t* o = g->if_none_over[i];
+        if (o && o != IF_ALL_ROWS) ray_release(o);
+        ray_sys_free(g->if_none_msg[i]);
+    }
+    ray_sys_free(g->if_none_vals);   /* the other three in the same block */
+    g->if_none_vals = NULL; g->if_none_over = NULL;
+    g->if_none_code = NULL; g->if_none_msg = NULL;
+}
+
 static void exec_memo_end(ray_graph_t* g) {
     if (!g || !g->memo_uses) return;
     if (g->if_taint) ray_if_taint_free(g);
+    if (g->if_none_vals) if_none_free(g);
     for (uint32_t i = 0; i < g->memo_n; i++)
         if (g->memo_vals[i]) ray_release(g->memo_vals[i]);
     scratch_free(g->memo_hdr);
@@ -4370,9 +4403,14 @@ void ray_exec_memo_push(ray_graph_t* g, ray_op_t* root, ray_exec_memo_save_t* sa
     save->vals = g->memo_vals; save->uses = g->memo_uses; save->n = g->memo_n;
     save->hdr = g->memo_hdr; save->table = g->memo_table;
     save->taint = g->if_taint; save->taint_hdr = g->if_taint_hdr; save->nrec = g->if_nrec;
+    save->none_vals = g->if_none_vals; save->none_over = g->if_none_over;
+    save->none_code = g->if_none_code; save->none_msg = g->if_none_msg;
+    save->try_outer = g->if_try_outer;
     g->memo_vals = NULL; g->memo_uses = NULL; g->memo_n = 0; g->memo_hdr = NULL;
     g->memo_table = NULL;
     g->if_taint = NULL; g->if_taint_hdr = NULL;
+    g->if_none_vals = NULL; g->if_none_over = NULL; g->if_try_outer = false;
+    g->if_none_code = NULL; g->if_none_msg = NULL;
     g->if_sub++;
     (void)exec_memo_begin(g, root);
 }
@@ -4382,11 +4420,65 @@ void ray_exec_memo_pop(ray_graph_t* g, const ray_exec_memo_save_t* save) {
     g->memo_vals = save->vals; g->memo_uses = save->uses; g->memo_n = save->n;
     g->memo_hdr = save->hdr; g->memo_table = save->table;
     g->if_taint = save->taint; g->if_taint_hdr = save->taint_hdr;
+    g->if_none_vals = save->none_vals; g->if_none_over = save->none_over;
+    g->if_none_code = save->none_code; g->if_none_msg = save->none_msg;
+    g->if_try_outer = save->try_outer;
     /* a stand-in made over the sub-evaluation's rows: the rows of the
      * shared values being made from it are not told */
     if (RAY_UNLIKELY(g->if_nrec != save->nrec)) ray_if_recs_opaque(g, save->nrec);
     /* none set aside under it: no value is made under a memo */
     if (--g->if_sub == 0 && !g->memo_uses && g->if_nrec) ray_if_recs_free(g);
+}
+
+/* A shared node first reached in an untaken arm, under the arm's selection
+ * of no rows (pivot.c, exec_if_untaken), is made over the rows its other
+ * consumers read and kept for them, as when one of them comes first: a
+ * value made over no rows would be handed to them (#2373).  One that
+ * raises over those rows (an xbar's zero bucket the arm does not take) is
+ * made over no rows for the arm alone and kept for no one: a consumer that
+ * reads it over the rows raises, as the direct evaluation does. */
+__attribute__((noinline, cold))
+static ray_t* exec_shared_untaken(ray_graph_t* g, ray_op_t* op) {
+    uint32_t id = op->id;
+    if (!g->if_none_vals) {   /* zero-filled; none: made as often as read */
+        g->if_none_vals = ray_sys_alloc((size_t)g->memo_n * 4 * sizeof(void*));
+        if (g->if_none_vals) {
+            g->if_none_over = g->if_none_vals + g->memo_n;
+            g->if_none_code = (const char**)(g->if_none_vals + 2 * (size_t)g->memo_n);
+            g->if_none_msg = (char**)(g->if_none_vals + 3 * (size_t)g->memo_n);
+        }
+    }
+    bool keep = g->if_none_vals != NULL;
+    ray_t* none = g->if_none_sel;
+    ray_t* outer = g->if_none_outer;
+    bool refused = g->if_refused;
+    if (!keep || g->if_none_over[id] != IF_OVER(outer)) {
+        bool tried = g->if_try_outer;
+        g->if_none_sel = NULL;
+        g->if_try_outer = true;   /* a shared node that raises is marked (exec_node) */
+        /* the node's own ref of it: a FILTER in it releases the selection
+         * it replaces, and the one it installs is its own */
+        if (outer) ray_retain(outer);
+        g->selection = outer;
+        ray_t* v = exec_node(g, op);
+        if (g->selection != outer) { if (g->selection) ray_release(g->selection); }
+        else if (outer) ray_release(outer);
+        g->selection = none;
+        g->if_none_sel = none;
+        g->if_try_outer = tried;
+        if (v && !RAY_IS_ERR(v)) return v;
+        if (keep && v) if_none_mark(g, id, outer, v);
+        if (v) ray_error_free(v);
+    }
+    /* raised over these rows: its value over no rows */
+    if (keep && g->if_none_vals[id]) { ray_retain(g->if_none_vals[id]); return g->if_none_vals[id]; }
+    g->if_refused = refused;   /* the evaluation below says its own */
+    uint32_t uses = g->memo_uses[id];
+    g->memo_uses[id] = 1;   /* not in the memo: a reader over the rows raises */
+    ray_t* v = exec_node(g, op);
+    g->memo_uses[id] = uses;
+    if (keep && v && !RAY_IS_ERR(v) && !ray_is_lazy(v)) { ray_retain(v); g->if_none_vals[id] = v; }
+    return v;
 }
 
 /* Row filters being executed on this thread, the outermost first. */
@@ -4408,14 +4500,22 @@ ray_t* exec_node(ray_graph_t* g, ray_op_t* op) {
         return v;
     }
     bool memo_shared = memo_on && g->memo_uses[op->id] > 1;
-    if (memo_shared && RAY_UNLIKELY(g->if_nrec != 0)) {
-        /* An `if` has had a stand-in (#2268): a value kept with rows made
-         * from one is checked against this consumer's reach; the
-         * stand-ins added from here on are in the value, their count so
-         * far kept, marked, in its count of consumers (read only as more
-         * than one from here). */
-        if (g->if_taint && g->if_taint[op->id].val) return ray_if_taint_hit(g, op);
-        g->memo_uses[op->id] = 0x80000000u | g->if_nrec;
+    if (memo_shared && RAY_UNLIKELY((g->if_nrec != 0) | (g->if_none_sel != NULL) | g->if_try_outer)) {
+        if (g->if_none_sel && g->selection == g->if_none_sel) return exec_shared_untaken(g, op);
+        /* raised over the rows an untaken arm tries: the same error, not
+         * made again for each reader */
+        if (g->if_try_outer && g->if_none_vals &&
+            g->if_none_over[op->id] == IF_OVER(g->if_none_outer))
+            return if_none_raise(g, op->id);
+        if (g->if_nrec != 0) {
+            /* An `if` has had a stand-in (#2268): a value kept with rows
+             * made from one is checked against this consumer's reach; the
+             * stand-ins added from here on are in the value, their count
+             * so far kept, marked, in its count of consumers (read only as
+             * more than one from here). */
+            if (g->if_taint && g->if_taint[op->id].val) return ray_if_taint_hit(g, op);
+            g->memo_uses[op->id] = 0x80000000u | g->if_nrec;
+        }
     }
 
     /* Per-op cancellation checkpoint. Long fused pipelines iterate
@@ -4480,7 +4580,9 @@ ray_t* exec_node(ray_graph_t* g, ray_op_t* op) {
             ray_retain(_prof_result);
             g->memo_vals[op->id] = _prof_result;
         }
-    }
+    } else if (memo_shared && RAY_UNLIKELY(g->if_try_outer) && g->if_none_vals &&
+               _prof_result && RAY_IS_ERR(_prof_result))
+        if_none_mark(g, op->id, g->if_none_outer, _prof_result);   /* raised over an untaken arm's rows */
 
     if (profiling) {
         ray_prof_span_t* ep = ray_profile_span_end(oname);
