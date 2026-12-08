@@ -257,28 +257,32 @@ static bool is_const(ray_op_t* n) {
 
 /* The builders add extended nodes in the order of their ids, and the passes
  * below add a few for older nodes: g->ext_sorted is how many lead in order.
- * Past EXT_FEW of them those are searched by halves, or every pass takes
+ * Past RAY_EXT_FEW of them those are searched by halves, or every pass takes
  * quadratic time on a large plan (#2284). */
-#define EXT_FEW 64
 __attribute__((noinline))
-static uint32_t find_ext_sorted(ray_graph_t* g, uint32_t node_id) {
-    uint32_t n = g->ext_sorted;
+ray_op_ext_t* ray_graph_ext_many(ray_graph_t* g, uint32_t node_id) {
+    /* the executor's threads search one graph at once: each finds a count
+     * that is right, whichever is kept */
+    uint32_t had = __atomic_load_n(&g->ext_sorted, __ATOMIC_RELAXED), n = had;
     while (n < g->ext_count && g->ext_nodes[n] &&
            (n == 0 || g->ext_nodes[n]->base.id > g->ext_nodes[n - 1]->base.id)) n++;
-    g->ext_sorted = n;
+    if (n != had) __atomic_store_n(&g->ext_sorted, n, __ATOMIC_RELAXED);
     uint32_t lo = 0, hi = n;
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2;
         if (g->ext_nodes[mid]->base.id < node_id) lo = mid + 1;
         else hi = mid;
     }
-    return lo < n && g->ext_nodes[lo]->base.id == node_id ? lo : n;
+    if (lo < n && g->ext_nodes[lo]->base.id == node_id) return g->ext_nodes[lo];
+    for (; n < g->ext_count; n++)
+        if (g->ext_nodes[n] && g->ext_nodes[n]->base.id == node_id) return g->ext_nodes[n];
+    return NULL;
 }
-/* L2: intentional duplication to keep files self-contained — the linear
- * search is also in internal.h. */
+/* L2: intentional duplication to keep files self-contained — the search is
+ * also in internal.h. */
 ray_op_ext_t* find_ext(ray_graph_t* g, uint32_t node_id) {
-    uint32_t i = RAY_UNLIKELY(g->ext_count > EXT_FEW) ? find_ext_sorted(g, node_id) : 0;
-    for (; i < g->ext_count; i++) {
+    if (RAY_UNLIKELY(g->ext_count > RAY_EXT_FEW)) return ray_graph_ext_many(g, node_id);
+    for (uint32_t i = 0; i < g->ext_count; i++) {
         if (g->ext_nodes[i] && g->ext_nodes[i]->base.id == node_id)
             return g->ext_nodes[i];
     }
