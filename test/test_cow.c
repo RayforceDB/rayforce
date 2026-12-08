@@ -25,6 +25,7 @@
 #include <rayforce.h>
 #include <rayforce.h>
 #include "mem/heap.h"
+#include "table/table.h"
 #include <stdatomic.h>
 #include <string.h>
 #include <stdlib.h>
@@ -761,10 +762,37 @@ static bool plan_fail_same_text(ray_t* a, ray_t* b) {
  * and has written nothing, and a run that answers answers as with none
  * failing and has written the table exactly once (#2301).  -1 on a
  * failure, else the number of runs that raised. */
+/* Run after each evaluation of a sweep's setup when set: a state the
+ * language does not write (share_index_setup). */
+static bool (*g_pfw_setup_hook)(void);
+
+/* T over private copies of S's columns, each sharing its index and pool
+ * with S's (as ray_alloc_copy shares them): a column of T whose rows are
+ * its own, whose index and pool another holds. */
+static bool share_index_setup(void) {
+    ray_t* S = ray_env_get(ray_sym_intern("S", 1));
+    if (!S || S->type != RAY_TABLE) return false;
+    ray_t* t = ray_table_new(3);
+    const char* nm[] = { "s", "w", "v" };
+    for (int i = 0; i < 3 && t && !RAY_IS_ERR(t); i++) {
+        int64_t id = ray_sym_intern(nm[i], 1);
+        ray_t* c = ray_table_slot(S, id);
+        ray_t* cp = c ? ray_alloc_copy(c) : NULL;
+        if (!cp || RAY_IS_ERR(cp)) { ray_release(t); return false; }
+        t = ray_table_add_col(t, id, cp);
+        ray_release(cp);
+    }
+    if (!t || RAY_IS_ERR(t)) return false;
+    ray_env_set(ray_sym_intern("T", 1), t);
+    ray_release(t);
+    return true;
+}
+
 static int plan_fail_write_sweep(const char* setup, const char* q, const char* name) {
     ray_t* r = ray_eval_str(setup);
     if (!r || RAY_IS_ERR(r)) { fprintf(stderr, "  %s: no setup\n", setup); return -1; }
     ray_release(r);
+    if (g_pfw_setup_hook && !g_pfw_setup_hook()) return -1;
     ray_t* before = plan_fail_text_of(name);
     ray_t* ans = ray_eval_str(q);
     ray_t* ansf = ans && !RAY_IS_ERR(ans) ? ray_fmt(ans, 1) : NULL;
@@ -781,6 +809,7 @@ static int plan_fail_write_sweep(const char* setup, const char* q, const char* n
         r = ray_eval_str(setup);
         if (!r || RAY_IS_ERR(r)) { bad = 1; break; }
         ray_release(r);
+        if (g_pfw_setup_hook && !g_pfw_setup_hook()) { bad = 1; break; }
         ray_clear_error_trace();
         ray_raise_clear();
         ray_alloc_fail_set_for_test(n, 1);
@@ -888,6 +917,22 @@ static test_result_t test_cow_plan_fail_write(void) {
         "(set T (table [v s] (list (.idx.hash (til 300))"
         " (.idx.hash (take [\"alpha\" \"beta\" \"a string longer than twelve\"] 300)))))",
     };
+    /* a string column whose index another table's column shares, and
+     * whose pool the write replaces (shared too) before a later column
+     * fails: the failed write puts the pool back and leaves the index as
+     * it was (T is made in C: share_index_setup) */
+    static const char* const sts =
+        "(do (.idx.uses T) (list T S (map (fn [x] (find (at T 's) x)) (at T 's)) (.idx.uses T)"
+        " (map (fn [c] (do (let i (.idx.info (at T c))) (if (nil? i) i (at i ['kind 'length 'n_keys 'n_groups 'delta])))) (key T))"
+        " (map (fn [c] (.attr.get (at T c))) (key T))))";
+    static const char* const mks =
+        "(set S (table [s w v] (list (.idx.hash [\"a string longer than twelve bytes\" \"b\" \"c\" \"d\" \"e\"])"
+        " [\"p\" \"q\" \"r\" \"s\" \"t\"] [1 2 3 4 5])))";
+    g_pfw_setup_hook = share_index_setup;
+    if (plan_fail_write_sweep(mks, "(update {s: \"x\" w: \"another string beyond the cell\" from: 'T where: (> v 1)})", sts) <= 0) bad++;
+    if (plan_fail_write_sweep(mks, "(update {s: \"a second string beyond the cell\" w: \"another string beyond the cell\" from: 'T where: (> v 1)})", sts) <= 0) bad++;
+    if (plan_fail_write_sweep(mks, "(insert 'T (list \"a third string beyond the cell\" \"another string beyond the cell\" 9))", sts) <= 0) bad++;
+    g_pfw_setup_hook = NULL;
     static const char* const qi[] = {
         "(update {v: (+ v 10) s: \"%s\" from: 'T where: (> v 2)})",
         "(update {s: \"%s\" v: (+ v 1) from: 'T where: (> v 2)})",
@@ -937,6 +982,98 @@ static test_result_t test_cow_plan_fail_write(void) {
     if (z && !RAY_IS_ERR(z)) ray_release(z);
     (void)ray_test_rm_rf(dir);
     TEST_ASSERT_FMT(bad == 0, "%d updates raised having written, or wrote other than once", bad);
+    PASS();
+}
+
+/* A large insert of a few repeated keys into a small indexed table holds no
+ * delta in proportion to the batch: the extension folds it once it is due,
+ * as an append does, and can still undo the write (#2332).  The peak bytes
+ * the indexed insert of 1,000,000 rows of 10 keys holds beyond the same
+ * insert into a plain table are what they were before #2332. */
+static int64_t insert_peak(const char* mk) {
+    ray_t* r = ray_eval_str(mk);
+    if (!r || RAY_IS_ERR(r)) return -1;
+    ray_release(r);
+    r = ray_eval_str("(set B (table [k v] (list (% (til 1000000) 10) (til 1000000))))");
+    if (!r || RAY_IS_ERR(r)) return -1;
+    ray_release(r);
+    ray_heap_gc();
+    if (!ray_mem_trace_begin()) return -1;
+    r = ray_eval_str("(insert 'G B)");
+    ray_mem_trace_t tr = {0};
+    ray_mem_trace_end(&tr);
+    if (!r || RAY_IS_ERR(r)) { if (r) ray_error_free(r); return -1; }
+    ray_release(r);
+    return (int64_t)tr.peak_live_bytes;
+}
+
+static test_result_t test_cow_insert_delta_bounded(void) {
+    int64_t plain = insert_peak("(set G (table [k v] (list (til 10) (til 10))))");
+    int64_t indexed = insert_peak("(set G (table [k v] (list (.idx.hash (til 10)) (til 10))))");
+    ray_t* i = ray_eval_str("(at (.idx.info (at G 'k)) 'n_keys)");
+    bool kept = i && !RAY_IS_ERR(i) && i->type == -RAY_I64 && i->i64 == 1000010;
+    if (i) { if (RAY_IS_ERR(i)) ray_error_free(i); else ray_release(i); }
+    ray_t* z = ray_eval_str("(do (set G 0) (set B 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    TEST_ASSERT_FMT(plain > 0 && indexed > 0 && kept, "the inserts ran and the index was kept");
+    /* the index's rows, their fold's copy and a delta of at most half the
+     * rows: 28,426,112 bytes before #2332; a delta of the whole batch,
+     * folded at the commit, held 36,815,104 */
+    TEST_ASSERT_FMT(indexed - plain < 31 * 1000000,
+                    "the indexed insert holds %lld bytes beyond the plain one's %lld",
+                    (long long)(indexed - plain), (long long)plain);
+    PASS();
+}
+
+/* The bytes kept by a whole round: the table made, q run with allocation
+ * n failing (0: none), the table dropped.  *fired: the failure was reached. */
+static int64_t undo_round_net(const char* mk, const char* q, int64_t n, bool* fired) {
+    ray_heap_gc();
+    if (!ray_mem_trace_begin()) return -1;
+    ray_clear_error_trace();
+    ray_raise_clear();
+    ray_t* r = ray_eval_str(mk);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_alloc_fail_set_for_test(n, 1);
+    r = ray_eval_str(q);
+    *fired = n && ray_alloc_fail_armed_for_test() == 0;
+    ray_alloc_fail_set_for_test(0, 0);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    r = ray_eval_str("(set G 0)");
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_clear_error_trace();
+    ray_heap_gc();
+    ray_mem_trace_t tr = {0};
+    ray_mem_trace_end(&tr);
+    return (int64_t)tr.net_bytes;
+}
+
+/* An extension undone frees the delta it made: an insert whose repeated
+ * key enters a delta the index did not have, then whose numeric null
+ * makes the index drop, keeps nothing once the table goes, and so does
+ * an insert that folded with no delta before it and then failed (#2332). */
+static test_result_t test_cow_insert_undo_frees_delta(void) {
+    static const char* const mk[] = {
+        "(set G (table [k v] (list (.idx.hash [1 2 3]) [1 2 3])))",
+        "(set G (table [k v] (list (.idx.hash (til 4)) (til 4))))",
+    };
+    static const char* const q[] = {
+        "(insert 'G (list [1 0N] [4 5]))",
+        "(insert 'G (list (% (til 9000) 4) (til 9000)))",
+    };
+    int bad = 0;
+    bool fired;
+    for (size_t i = 0; i < 2; i++) {
+        (void)undo_round_net(mk[i], q[i], 0, &fired);   /* warms what a round caches */
+        int64_t net = undo_round_net(mk[i], q[i], 0, &fired);
+        if (net != 0) { fprintf(stderr, "  %s: %lld bytes kept\n", q[i], (long long)net); bad++; }
+    }
+    for (int64_t n = 1; n <= 20000; n++) {
+        int64_t net = undo_round_net(mk[1], q[1], n, &fired);
+        if (net != 0) { fprintf(stderr, "  %s, allocation %lld fails: %lld bytes kept\n", q[1], (long long)n, (long long)net); bad++; break; }
+        if (!fired) break;
+    }
+    TEST_ASSERT_FMT(bad == 0, "%d rounds kept bytes", bad);
     PASS();
 }
 
@@ -1047,6 +1184,16 @@ static test_result_t test_cow_write_fail(void) {
         if (plan_fail_write_sweep(mkh, qh[i], sth) <= 0) bad++;
     for (size_t i = 0; i < sizeof qh2 / sizeof *qh2; i++)
         if (plan_fail_write_sweep(mkh2, qh2[i], sth2) <= 0) bad++;
+    /* a write large enough that the index's delta is due while it is
+     * extended: folded then, and undone exactly, with and without a delta
+     * the index held before the write */
+    static const char* const mkhd =
+        "(do (set G (table [k v w] (list (.idx.hash [1 2 3]) (.attr.set 'sorted [10 20 30]) [1.5 2.5 3.5])))"
+        " (insert 'G (list 2 40 4.5)) (insert 'G (list 3 50 5.5)))";
+    static const char* const qhd =
+        "(insert 'G (table [k v w] (list (% (til 9000) 4) (+ 100 (til 9000)) (take [0.5] 9000))))";
+    if (plan_fail_write_sweep(mkh, qhd, sth) <= 0) bad++;
+    if (plan_fail_write_sweep(mkhd, qhd, sth) <= 0) bad++;
 
     /* splayed on disk, and parted: the files are never written */
     const char* dir = ray_test_tmp("/tmp/rf_cow_wfail");
@@ -1476,6 +1623,8 @@ const test_entry_t cow_entries[] = {
     { "cow/closure_fail", test_cow_closure_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail_write", test_cow_plan_fail_write, cow_rt_setup, cow_rt_teardown },
     { "cow/write_fail", test_cow_write_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/insert_delta_bounded", test_cow_insert_delta_bounded, cow_rt_setup, cow_rt_teardown },
+    { "cow/insert_undo_frees_delta", test_cow_insert_undo_frees_delta, cow_rt_setup, cow_rt_teardown },
     { "cow/take_forms_fail", test_cow_take_forms_fail, cow_setup, cow_teardown },
     { "cow/insert_inplace_fail", test_cow_insert_inplace_fail, cow_rt_setup, cow_rt_teardown },
 #endif
