@@ -195,10 +195,11 @@ static inline void ray_test_server_stop(ray_test_server_t* s) {
 /* A ./rayforce server on a free port of its own, through test/serve.sh (as
  * the .rfl tests start theirs, #1140): `dir` (a "/tmp/..." path, moved under
  * this process's root) receives its port and pid, and its watchdog stops it
- * if this process ends first.  The port, or 0 when it did not come up. */
-static inline uint16_t serve_server(const char* dir) {
-    char cmd[512], path[512];
-    snprintf(cmd, sizeof cmd, "rm -rf %s; test/serve.sh %s", dir, dir);
+ * if this process ends first.  The port, or 0 when it did not come up.
+ * `opts` are serve.sh's own (--listen), `args` the server's. */
+static inline uint16_t serve_server_args(const char* opts, const char* dir, const char* args) {
+    char cmd[1024], path[512];
+    snprintf(cmd, sizeof cmd, "rm -rf %s; test/serve.sh %s %s %s", dir, opts, dir, args);
     if (system(ray_test_tmp(cmd)) != 0) return 0;
     snprintf(path, sizeof path, "%s/port", dir);
     FILE* f = fopen(ray_test_tmp(path), "r");
@@ -206,6 +207,8 @@ static inline uint16_t serve_server(const char* dir) {
     if (f) { if (fscanf(f, "%u", &port) != 1) port = 0; fclose(f); }
     return (uint16_t)port;
 }
+
+static inline uint16_t serve_server(const char* dir) { return serve_server_args("", dir, ""); }
 
 /* Stop the server serve_server started in `dir`, by its pid, and wait. */
 static inline void serve_stop(const char* dir) {
