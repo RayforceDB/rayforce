@@ -346,7 +346,7 @@ or a scan, or as the head of the call: `(callf (fn [q] (sum q)) h)` and
 projection such a helper receives the whole column (the rows `where:` keeps),
 as it does in `update` and under `by:`, so it gives what the verb written in
 place gives; an effect in it happens once, not once per row. Otherwise the
-helper keeps its per-row call, and a verb in it sees one cell: a closure, a
+helper keeps its per-row call, and a verb in it sees one cell: a
 verb only reached through an `if` arm whose test reads a row, a verb applied
 to a constant or a global (`(fn [x] (let k (reverse [1 2])) (+ x (count k)))`
 adds 2 to each row's cell), a verb passed in as an argument, a lambda taken
@@ -379,8 +379,8 @@ over one on the right, gives what that call gives, and a fold its last
 call's value, one value when that is; over collections `map` and its kin,
 the scans and `prior` give one value per element, a list read as rows.
 Where planning cannot tell an atom from a collection, an operand that is a
-parameter or a `let` given a constant, the helper keeps the per-row call. A
-closure, an aggregate reached only through an `if` arm whose test reads a
+parameter or a `let` given a constant, the helper keeps the per-row call. An
+aggregate reached only through an `if` arm whose test reads a
 row, one applied to a constant or a global, or passed in as an argument, and
 one nested more than 64 forms deep in the body keep the per-row call
 ([#1673](https://github.com/RayforceDB/rayforce/issues/1673)).
@@ -526,10 +526,10 @@ name, when that name holds it there. A lambda it gives with nothing captured
 (no closure) is called as its text written in place. So
 `(sum ((at D 'f) i c))` with `D` holding `filter` gives what
 `(sum (filter i c))` gives, and `(first ((at D 'r) i))` under a `where:`
-gives the first of the kept rows reversed, not one cell. Any other computed
+gives the first of the kept rows reversed, not one cell. A head that gives a
+closure, `((mk 0) i)`, is a [call of that closure](#closures). Any other computed
 head is called row by row: one that reads a column, or a name the select
-itself binds (an earlier output, a `let`), has an effect, fails, or gives a
-closure, and every computed head of a select that can have an effect in any
+itself binds (an earlier output, a `let`), has an effect or fails, and every computed head of a select that can have an effect in any
 clause (a helper that sets a global, a lambda the head gives that does) ([#1815](https://github.com/RayforceDB/rayforce/issues/1815)).
 
 Under `by:` the same holds for a head that gives a builtin, outside an
@@ -622,6 +622,78 @@ full-length column in the same query — pairing `(distinct price)` with a plain
 `sym` column raises a `length` error. Project the single reshaped column on its
 own, then compose further clauses (`asc:`, `take:`) or an outer `xasc`/`xdesc`
 around it.
+
+### Closures
+
+A closure is a lambda that holds a value of the function that made it, as `hs`
+below holds `n`. An output that calls one is evaluated as it is written, once,
+over the rows the direct call would be given: every row, the rows `where:`
+keeps, or each group's rows under `by:`. So it answers as the same expression
+outside the query does on those rows, in a `select` and in an `update`
+([#2202](https://github.com/RayforceDB/rayforce/issues/2202)).
+
+```lisp
+(set T (table [i k] (list [3 1 4 1] [1 1 2 2])))
+(set hs ((fn [n] (fn [x] (+ n (sum x)))) 0))
+(at (select {r: (hs i) from: T}) 'r)                    ; [9]
+(at (select {r: (hs i) from: T where: (> i 1)}) 'r)     ; [7]
+(at (select {r: (hs i) from: T by: k}) 'r)              ; [4 5]
+(at (select {r: (- i (hs i)) from: T}) 'r)              ; [-6 -8 -5 -8]
+(at (select {r: (if (> i 1) (hs i) 0) from: T}) 'r)     ; [9 0 9 0]
+```
+
+- **It is called once**, at its output's turn: an effect in it runs once for the
+  query, once per group under `by:`, and not at all when there is no group.
+- **It is known by the function the call reaches**, not by a name: a closure bound
+  to a name, held by a list or a dict, made by a helper, `((mk 0) i)`, made and
+  called inside one, `(fn [x] ((mk 0) x))`, handed over by an expression,
+  `(ap (if true hs f) i)`, called by a helper, a lambda in place, `map`, `apply`
+  or a fold, in an `if`'s arm, under another call, or by `eval` of a quoted
+  call. A lambda a helper makes is a closure when it mentions a parameter or a
+  `let` of the helper. An output that calls a closure in one arm of an `if` is
+  evaluated so whichever arm runs.
+- **These calls are not found**, and the output is evaluated as one that calls no
+  closure, row by row without `by:`: a function picked by a value known only
+  inside the call, `(at fs (count i))` or a helper's `(at fs n)`; one read out
+  by `get` or `resolve`, or by `eval` of text `parse` made; the functions in a
+  list that `map` or a fold passes to its function one by one; a `try`'s
+  handler; a closure that a fold gives, `((fold (fn [a b] (mk b)) 0 [1 2]) i)`,
+  or a `try`, `((try (mk 0) 0) i)`, or one read out of a dict made in the query,
+  `((at (dict [a] (list (mk 0))) 'a) i)`; a lambda that a helper wraps around
+  its argument and hands to itself by `self`; a ninth or later argument of a
+  helper. The search stops at 128
+  helpers (each counted once for the functions it is handed), 256 names in
+  scope and 65,536 forms.
+- **Under `by:`, an output that reads a closure's output reads its value**, each
+  group's own: in `{m: (hs i) n: (+ m 1)}` the closure runs once per group.
+- **An aggregate around the call** reads the closure's value: `(sum (hs i))` is 9.
+- **Without `by:`, its value has its place by its length.** One value, or a
+  collection of one element, is one row, or is spread beside a row output. A
+  collection as long as the rows is a row output. One of another length is the
+  output when no row output stands beside it and no later output reads it;
+  otherwise it is a `length` error.
+- **One value keeps the rows, as a literal does**, when the output names no
+  column, `(hs 5)`, or names one outside the closure's call and any aggregate,
+  as the membership `(in (hs i) i)` does. Beside an aggregate it is one row.
+- **An earlier output that is one value** is read as that value.
+  `{m: (max i) r: (hs (+ m i))}` adds 4 to each row's `i`, then sums.
+- **A running function in a closure**, or in an argument of its call, runs over
+  the kept rows or the group's rows, not the whole table as it does elsewhere
+  in a query ([Running functions under `where:`](#running-functions-under-where)).
+- **A vector as long as the table** that the closure itself reads is the whole
+  vector, so adding it to fewer rows is a `length` error. Read beside the call,
+  `(* W (hs i))`, it lines up with the rows, over a parted table too; an update
+  with `by:` raises `length` for it, as for any expression. Where the same
+  output reads it whole, `(at W 3)`, it is the whole vector.
+- **A closure that calls itself** on a smaller argument is handed the column, so
+  a test meant for one value does not end it. Call it per element with `map`.
+
+Three things keep their own rule. A closure whose body calls `in` or `not-in`,
+or that stands in the atom of one, and captures only atoms is written as its
+body ([Membership of an atom in a column](#membership-of-an-atom-in-a-column)).
+A lambda written in the query's own text is a lambda in place, not a closure.
+And a `do` of several forms around the call keeps the rule of a `do`
+([`do` inside a query](../language/control-flow.md#do-inside-a-query)).
 
 ### Joining text with `concat`
 
@@ -1090,12 +1162,10 @@ a column of indexes), and an aggregate inside a call such as
 - `update` with `by:`, the group, its answer written back to its rows;
   `update` with `where:`, the kept rows, written back to them.
 
-Under `by:` and in an `update` with `where:`, a closure that captures an
-aggregate, `fold` or `at` reads the rows the same closure naming it reads:
-with
+Under `by:` and in an `update` with `where:`, a closure reads the group's rows
+or the kept rows, whatever it captures or calls ([Closures](#closures)): with
 `(set d ((fn [f] (fn [x] (- x (f x)))) avg))`, `(d v)` by `g` subtracts each
-group's own mean. It read the whole table
-([#2255](https://github.com/RayforceDB/rayforce/issues/2255),
+group's own mean ([#2255](https://github.com/RayforceDB/rayforce/issues/2255),
 [#2259](https://github.com/RayforceDB/rayforce/issues/2259)).
 
 Each answers what the same expression gives outside the query on those rows'
@@ -2048,8 +2118,9 @@ with `a` `[10 20 30]` and `where: (> a 10)`,
 ([#2100](https://github.com/RayforceDB/rayforce/issues/2100)). A pure
 helper whose body is that expression answers the same, since the planner
 writes it in place; a helper the planner does not write in place keeps the
-`length` error, such as a closure (`(mk 0)` with `mk` bound to
-`(fn [k] (fn [x] (+ x k)))`) or a helper that calls itself.
+`length` error, such as a closure that reads such a vector itself or a
+helper that calls itself. Beside a closure's call, `(+ [100 200 300] (c a))`,
+the vector is read as beside any other.
 
 An arm has a type when it is written (a vector, a name, a literal atom, a
 column), or when it is a call the `select`'s `if` reads row by row: a call

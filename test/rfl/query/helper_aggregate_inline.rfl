@@ -57,10 +57,11 @@
 (at (select {v: (HE h) from: T}) 'v) -- [16]
 cnt -- 1
 
-;; ── unchanged: called once per row, as on dev ──
-;; a closure, whose captures the walk cannot see
+;; a closure is called once, with the column (#2202)
 (set Hc ((fn [z] (fn [x] (let q z) (sum x))) 1))
-(at (select {v: (Hc h) from: T}) 'v) -- [0N 2 3 0N 5 6]
+(at (select {v: (Hc h) from: T}) 'v) -- [16]
+
+;; ── unchanged: called once per row, as on dev ──
 ;; an aggregate reached only through an if arm (the first statement names
 ;; the parameter, so the call is not written in place as a do, #2092)
 (set Hi (fn [x] x (let q 1) (if (> (count x) 100) (sum x) 0)))

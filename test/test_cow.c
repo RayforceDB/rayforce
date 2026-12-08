@@ -647,6 +647,54 @@ static test_result_t test_cow_plan_fail(void) {
     PASS();
 }
 
+/* An output that calls a closure (#2202), however it is reached: with each
+ * allocation failed in turn, the search for the call included, the answer
+ * is the answer or oom, keeping nothing. */
+static test_result_t test_cow_closure_fail(void) {
+    static const char* const setup[] = {
+        "(set Tc (table [x k g] (list [3 1 4 1 5 2] [1 2 3 4 5 6] [1 2 1 2 1 2])))",
+        "(set L [1 2 3 4 5 6])",
+        "(set mk (fn [n] (fn [x] (+ n (sum x)))))",
+        "(set me (fn [n] (fn [x] (+ n x))))",
+        "(set cS (mk 2))",
+        "(set cE (me 2))",
+        "(set pS (fn [x] (+ 2 (sum x))))",
+        "(set ap (fn [f y] (f y)))",
+        "(set H (fn [x] (let f (mk 2)) (f x)))",
+        "(set fs (list pS cS))",
+        /* each run once: its compiled body is its own, not the query's */
+        "(list (cS L) (cE L) (pS L) (ap cS L) (H L) ((mk 3) L))",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
+        ray_t* r = ray_eval_str(setup[i]);
+        TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+        ray_release(r);
+    }
+    static const char* const qs[] = {
+        "(select {r: ((mk 3) x) from: Tc})",
+        "(select {r: (cS x) from: Tc})",
+        "(select {r: (+ x (cS x)) from: Tc})",
+        "(select {m: (cS x) n: (cE x) o: (+ n m) from: Tc})",
+        "(select {r: (H x) from: Tc where: (> k 2)})",
+        "(select {r: (ap (if true cS pS) x) from: Tc})",
+        "(select {r: (ap (at fs 1) x) from: Tc})",
+        "(select {r: (eval (quote (cS x))) from: Tc})",
+        "(select {r: (+ L (cS x)) from: Tc where: (> k 2)})",
+        "(select {m: (cE x) s: (sum x) n: (+ s (sum m)) o: (+ m 1) from: Tc by: g})",
+        "(select {r: (+ L (cE x)) from: Tc by: g})",
+        "(update {r: (cE x) from: Tc})",
+        "(update {x: (+ L (cE x)) from: Tc where: (> k 2)})",
+        "(update {r: ((mk 3) x) from: Tc by: g})",
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++)
+        if (take_sweep_one(qs[i], false) <= 0) bad++;
+    ray_t* z = ray_eval_str("(do (set Tc 0) (set L 0) (set cS 0) (set cE 0) (set fs 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    TEST_ASSERT_FMT(bad == 0, "%d queries answered other than the answer or oom keeping nothing", bad);
+    PASS();
+}
+
 /* The text of the value `name` holds, owned; NULL when it cannot be made. */
 static ray_t* plan_fail_text_of(const char* name) {
     ray_t* v = ray_eval_str(name);
@@ -1213,6 +1261,7 @@ const test_entry_t cow_entries[] = {
     { "cow/in_by_fail", test_cow_in_by_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/if_twin_fail", test_cow_if_twin_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail", test_cow_plan_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/closure_fail", test_cow_closure_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail_write", test_cow_plan_fail_write, cow_rt_setup, cow_rt_teardown },
     { "cow/write_fail", test_cow_write_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/take_forms_fail", test_cow_take_forms_fail, cow_setup, cow_teardown },
