@@ -25177,6 +25177,7 @@ static ray_t* atom_broadcast_vec(ray_t* a, int64_t n) {
             memcpy((char*)dst + (size_t)i * 16, ray_data(a->obj), 16);
         break;
     case RAY_STR:
+        memset(dst, 0, (size_t)n * sizeof(ray_str_t));   /* the set reads the slot it replaces */
         for (int64_t i = 0; i < n; i++) {
             ray_t* next = ray_str_vec_set(v, i, ray_str_ptr(a), ray_str_len(a));
             if (!next || RAY_IS_ERR(next)) { ray_release(v); return next ? next : ray_error("oom", NULL); }

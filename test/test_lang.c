@@ -18604,7 +18604,51 @@ static test_result_t test_insert_str_vec_takes(void) {
     PASS();
 }
 
+/* A string given to every group is spread into a STR vector whose slots
+ * are cleared first: its pool holds live bytes only, whatever the block it
+ * is made in held before. */
+static test_result_t test_str_broadcast_slots_clear(void) {
+    static const char* const queries[] = {
+        "(at (select {r: \"a string longer than a cell\" from: T by: k}) 'r)",
+        "(at (select {r: \"a string longer than a cell\" s: (sum x) from: T by: k}) 'r)",
+    };
+    ray_t* t = ray_eval_str("(set T (table [k x] (list (til 64) (til 64))))");
+    TEST_ASSERT_FALSE(RAY_IS_ERR(t));
+    ray_release(t);
+    for (size_t q = 0; q < sizeof queries / sizeof *queries; q++) {
+        /* freed blocks of a 64-cell column's size that hold pooled cells */
+        ray_t* used[32];
+        for (int b = 0; b < 32; b++) {
+            used[b] = ray_alloc(64 * sizeof(ray_str_t));
+            TEST_ASSERT_TRUE(used[b] && !RAY_IS_ERR(used[b]));
+            used[b]->type = RAY_U8;
+            used[b]->len = 64 * (int64_t)sizeof(ray_str_t);
+            ray_str_t* cells = (ray_str_t*)ray_data(used[b]);
+            memset(cells, 0, 64 * sizeof *cells);
+            for (int i = 0; i < 64; i++) cells[i].len = 40;
+        }
+        for (int b = 0; b < 32; b++) ray_release(used[b]);
+        ray_t* r = ray_eval_str(queries[q]);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_EQ_I(r->type, RAY_STR);
+        TEST_ASSERT_EQ_I(r->len, 64);
+        TEST_ASSERT_NOT_NULL(r->str_pool);
+        uint32_t dead;                       /* str_pool_dead, vec.c */
+        memcpy(&dead, r->str_pool->aux, sizeof dead);
+        TEST_ASSERT_EQ_U(dead, 0);
+        size_t len;
+        for (int64_t i = 0; i < 64; i++) {
+            const char* c = ray_str_vec_get(r, i, &len);
+            TEST_ASSERT_EQ_U(len, 27);
+            TEST_ASSERT_MEM_EQ(27, c, "a string longer than a cell");
+        }
+        ray_release(r);
+    }
+    PASS();
+}
+
 const test_entry_t lang_entries[] = {
+    { "lang/str_broadcast_slots_clear", test_str_broadcast_slots_clear, lang_setup, lang_teardown },
     { "lang/env/set_same_value", test_env_set_same_value, lang_setup, lang_teardown },
     { "lang/env/set_local_same_value", test_env_set_local_same_value, lang_setup, lang_teardown },
     { "lang/env/set_same_value_rayfall", test_env_set_same_value_rayfall, lang_setup, lang_teardown },
