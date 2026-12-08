@@ -373,7 +373,50 @@ static _Atomic(uint64_t) g_mem_trace_freed = 0;
 static _Atomic(int64_t)  g_mem_trace_live = 0;
 static _Atomic(uint64_t) g_mem_trace_peak = 0;
 
+/* --query-mem: the bytes the request being evaluated has allocated less
+ * those it freed, over every thread.  Counted only between ray_query_mem_begin
+ * and ray_query_mem_end, and only while a limit is set: one relaxed load
+ * otherwise.  The first allocation past the limit requests an interrupt, so
+ * the request stops at its next cancel checkpoint. */
+static _Atomic(int64_t)  g_query_limit = 0;   /* 0 = none */
+static _Atomic(uint32_t) g_query_armed = 0;
+static _Atomic(int64_t)  g_query_live  = 0;
+static _Atomic(int64_t)  g_query_over  = 0;   /* live bytes at the trip; 0 = none */
+
+__attribute__((noinline)) static void query_mem_note_alloc(int64_t bytes) {
+    int64_t live = atomic_fetch_add_explicit(&g_query_live, bytes,
+                                             memory_order_relaxed) + bytes;
+    int64_t none = 0;
+    if (live > atomic_load_explicit(&g_query_limit, memory_order_relaxed) &&
+        atomic_compare_exchange_strong_explicit(&g_query_over, &none, live,
+                                                memory_order_relaxed,
+                                                memory_order_relaxed))
+        ray_request_interrupt();
+}
+
+void ray_query_mem_set_limit(int64_t bytes) {
+    atomic_store_explicit(&g_query_limit, bytes < 0 ? 0 : bytes, memory_order_relaxed);
+}
+int64_t ray_query_mem_limit(void) {
+    return atomic_load_explicit(&g_query_limit, memory_order_relaxed);
+}
+/* shortcut: one scope, not a stack: a request served while another waits in a
+ * sync send restarts the count and ends the limit for the outer one; nest
+ * the scopes if that case has to be bounded. */
+void ray_query_mem_begin(void) {
+    if (!ray_query_mem_limit()) return;
+    atomic_store_explicit(&g_query_live, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_query_over, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_query_armed, 1, memory_order_release);
+}
+int64_t ray_query_mem_end(void) {
+    atomic_store_explicit(&g_query_armed, 0, memory_order_release);
+    return atomic_exchange_explicit(&g_query_over, 0, memory_order_relaxed);
+}
+
 static inline void mem_trace_note_alloc(size_t bytes) {
+    if (RAY_UNLIKELY(atomic_load_explicit(&g_query_armed, memory_order_relaxed)))
+        query_mem_note_alloc((int64_t)bytes);
     if (RAY_LIKELY(atomic_load_explicit(&g_mem_trace_active,
                                         memory_order_relaxed) != 1)) return;
     atomic_fetch_add_explicit(&g_mem_trace_alloc_count, 1, memory_order_relaxed);
@@ -391,6 +434,8 @@ static inline void mem_trace_note_alloc(size_t bytes) {
 }
 
 static inline void mem_trace_note_free(size_t bytes) {
+    if (RAY_UNLIKELY(atomic_load_explicit(&g_query_armed, memory_order_relaxed)))
+        atomic_fetch_sub_explicit(&g_query_live, (int64_t)bytes, memory_order_relaxed);
     if (RAY_LIKELY(atomic_load_explicit(&g_mem_trace_active,
                                         memory_order_relaxed) != 1)) return;
     atomic_fetch_add_explicit(&g_mem_trace_free_count, 1, memory_order_relaxed);

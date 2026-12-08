@@ -361,6 +361,10 @@ int  ray_eval_depth(void);
  * when the request made none).  Every entry point that parses and
  * evaluates text, or evaluates a received object, calls it. */
 void   ray_eval_request_end(void);
+/* End a request's --query-mem scope (ray_query_mem_begin).  When the request
+ * crossed the limit, the interrupt that stopped it is cleared and its result,
+ * whatever it is, is released and a limit error returned; else `result`. */
+ray_t* ray_query_mem_result(ray_t* result);
 ray_t* ray_eval_get_nfo(void);
 void   ray_eval_set_nfo(ray_t* nfo);
 

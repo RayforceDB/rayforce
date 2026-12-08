@@ -91,7 +91,7 @@ static int64_t parse_size_arg(const char* s) {
 static const char* const k_known_flags[] = {
     "-i", "--interactive", "-p", "--port", "-c", "--cores",
     "-t", "--timeit", "-Q", "--querylog", "-f", "--file",
-    "-u", "-U", "-l", "-L", "--log-posts", "-m", "--mem", "-h", "--help",
+    "-u", "-U", "-l", "-L", "--log-posts", "-m", "--mem", "--query-mem", "-h", "--help",
     "--",   /* the app-args terminator is not a value either */
     NULL
 };
@@ -275,10 +275,22 @@ int main(int argc, char** argv) {
             }
             ray_heap_set_anon_watermark(wm);
         }
+        else if (strcmp(argv[i], "--query-mem") == 0) {
+            const char* mv = flag_value(argc, argv, &i, argv[i]);
+            if (!mv) { ray_runtime_destroy(rt); return 2; }
+            int64_t qm = parse_size_arg(mv);
+            if (qm <= 0) {
+                fprintf(stderr, "error: --query-mem expects a size like 4G, 512M, or a byte count\n");
+                ray_runtime_destroy(rt);
+                return 1;
+            }
+            ray_query_mem_set_limit(qm);
+        }
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             fprintf(stdout,
                 "usage: %s [-f file] [-p port] [-c cores] [-t 0|1] [-Q 0|1] [-i]"
-                " [-u PW | -U PW] [-l BASE | -L BASE] [--log-posts N] [-m SIZE] [file.rfl] [-- app args]\n"
+                " [-u PW | -U PW] [-l BASE | -L BASE] [--log-posts N] [-m SIZE] [--query-mem SIZE]"
+                " [file.rfl] [-- app args]\n"
                 "  -f, --file FILE     run script file (or pass as a positional arg);\n"
                 "                      FILE may be a pipe or FIFO, and - is stdin\n"
                 "  -p, --port PORT     listen for IPC clients on PORT (all interfaces)\n"
@@ -301,6 +313,10 @@ int main(int argc, char** argv) {
                 "  -m, --mem SIZE      RAM budget (e.g. 4G, 512M); allocations past it\n"
                 "                      spill to disk instead of OOM (default: RAM or the\n"
                 "                      cgroup limit, less a quarter: 3G to half of it)\n"
+                "      --query-mem SIZE  most heap one request (a REPL line, an IPC\n"
+                "                      message) may hold above what it started with;\n"
+                "                      past it the request ends with a limit error.\n"
+                "                      The startup script is not limited (default: none)\n"
                 "  -h, --help          show this message\n"
                 "  --                  pass following args to the app; read\n"
                 "                      them in Rayfall via (.sys.args)\n"

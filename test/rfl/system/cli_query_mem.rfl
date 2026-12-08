@@ -1,0 +1,26 @@
+;; @requires: posix  (fixtures/checks run through a POSIX shell via .sys.exec)
+;; cli_query_mem.rfl — --query-mem SIZE bounds the heap one request may hold
+;; above what it started with: a REPL line or an IPC message past it ends
+;; with a limit error, the next request runs, and the startup script is
+;; not limited.
+
+;; ---- a REPL line past the limit is refused; the lines after it run ----
+(.sys.exec "printf '(sum (* 2 (til 1000000)))\\n(count (til 1000000))\\n(+ 1 2)\\n' | ./rayforce --query-mem 1M >/tmp/rfl_cqm.out 2>&1; [ $(grep -c 'limit: query memory .* exceeds --query-mem 1048576' /tmp/rfl_cqm.out) -eq 2 ] || exit 99; grep -qx 3 /tmp/rfl_cqm.out") -- 0
+
+;; ---- a request that is refused binds nothing it had not bound yet ----
+(.sys.exec "printf '(set v (* 2 (til 1000000)))\\n(count v)\\n' | ./rayforce --query-mem 1M 2>&1 | grep -q \"'v' undefined\"") -- 0
+
+;; ---- under the limit, and without the flag, the same lines answer ----
+(.sys.exec "printf '(count (til 1000000))\\n' | ./rayforce --query-mem 1G 2>&1 | grep -qx 1000000") -- 0
+(.sys.exec "printf '(count (til 1000000))\\n' | ./rayforce 2>&1 | grep -qx 1000000") -- 0
+
+;; ---- the startup script is not limited; IPC requests after it are ----
+;; both payload shapes: a string, and an expression list
+(.sys.exec "P=$(test/serve.sh --port); printf '(set big (til 1000000))\\n(println \"script ran\")\\n' > /tmp/rfl_cqm.rfl; ./rayforce --query-mem 1M -p $P /tmp/rfl_cqm.rfl </dev/null >/tmp/rfl_cqm_srv.out 2>&1 & p=$!; for i in $(seq 50); do grep -q 'script ran' /tmp/rfl_cqm_srv.out && break; sleep 0.1; done; printf '(set h (.ipc.open \"127.0.0.1:%s\"))\\n(println (try (.ipc.send h \"(sum (* 2 (til 1000000)))\") (fn [e] e)))\\n(println (try (.ipc.send h (list (quote count) (list (quote til) 1000000))) (fn [e] e)))\\n(println (.ipc.send h \"(count big)\"))\\n' $P > /tmp/rfl_cqm_cl.rfl; ./rayforce /tmp/rfl_cqm_cl.rfl </dev/null >/tmp/rfl_cqm.out 2>&1; kill $p 2>/dev/null; [ $(grep -c 'code:limit msg:\"query memory .* exceeds --query-mem 1048576\"' /tmp/rfl_cqm.out) -eq 2 ] || exit 99; grep -qx 1000000 /tmp/rfl_cqm.out") -- 0
+
+;; ---- a value that is not a size is refused; --help lists the flag ----
+(.sys.exec "./rayforce --query-mem abc </dev/null >/tmp/rfl_cqm.out 2>&1; rc=$?; grep -q 'query-mem expects a size' /tmp/rfl_cqm.out || exit 98; [ $rc -eq 1 ]") -- 0
+(.sys.exec "./rayforce --query-mem -p 19971 </dev/null 2>&1 | grep -q \"expects a value, got flag '-p'\"") -- 0
+(.sys.exec "./rayforce --help 2>&1 | grep -q -- '--query-mem SIZE'") -- 0
+
+(.sys.exec "rm -f /tmp/rfl_cqm.rfl /tmp/rfl_cqm_cl.rfl /tmp/rfl_cqm.out /tmp/rfl_cqm_srv.out; true")
