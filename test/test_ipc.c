@@ -5977,6 +5977,15 @@ static test_result_t post_to_stuck_peer(uint16_t port) {
         shutdown((int)ray_poll_get((ray_poll_t*)ray_runtime_get_poll(), a)->fd, SHUT_WR);
         TEST_ASSERT_EQ_I(hk_wait(hc, "E", 7), 7);
         ray_ipc_close(a);
+        /* a message refused for its size leaves the handle to the next one */
+        TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (set E 0) (set .ipc.on.close (fn [h] (set E (try (do (.ipc.post h (til 34000000)) 1) (fn [e] 7)))"
+                                     " (.ipc.post h \"(set G 1)\"))) 1)"), 1);
+        TEST_ASSERT_EQ_I(HK_EVAL("(set G 0)"), 0);
+        a = connect_retry(port);
+        shutdown((int)ray_poll_get((ray_poll_t*)ray_runtime_get_poll(), a)->fd, SHUT_WR);
+        TEST_ASSERT_EQ_I(pump_until("G", 1), 1);
+        TEST_ASSERT_EQ_I(HK_SEND(hc, "E"), 7);
+        ray_ipc_close(a);
         TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (set .ipc.on.close (fn [h] 0)) 1)"), 1);
         ray_ipc_close(hc);
     }

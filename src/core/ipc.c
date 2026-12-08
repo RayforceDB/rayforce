@@ -3495,7 +3495,7 @@ ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg)
     if (rc == RAY_OK && conn_write_msg(sel, msg, RAY_IPC_MSG_ASYNC, 0,
                                        conn_threshold(sel), deadline) < 0) {
         rc = RAY_ERR_IO;
-        if (now) ray_poll_deregister(poll, sel->id);
+        if (now && sel->tx_cut) ray_poll_deregister(poll, sel->id);   /* not for a message refused unwritten */
     }
     if (owned) ray_release(msg);
     return rc;
