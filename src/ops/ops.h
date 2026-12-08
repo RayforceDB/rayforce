@@ -844,6 +844,7 @@ typedef struct ray_graph {
      * bytecode; a lambda written inline in the query keeps the query's
      * column rule for literals. */
     int             cexpr_helper_depth;
+    uint32_t        cexpr_depth;   /* nested compile_expr_dag calls under way */
 
     /* Output aliases of the select being compiled (src/ops/query.c):
      * the projections compiled so far, in order.  A name reference or a
