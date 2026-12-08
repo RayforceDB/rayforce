@@ -5749,9 +5749,10 @@ static test_result_t test_const_beside_parted_group(void) {
         { "(select {c: (sum v) one: 1 from: T by: k desc: c take: 5})",
           "(select {c: (sum v) from: T by: k desc: c take: 5})",
           "(all (== (at R 'one) (take 1 5)))", 0 },
-        { "(select {one: (+ 1 2) c: (count k) from: T by: g})",                 /* a scalar expression */
+        /* a scalar expression: the typed column its literal gives (#2163) */
+        { "(select {one: (+ 1 2) c: (count k) from: T by: g})",
           "(select {c: (count k) from: T by: g})",
-          "(and (== (type (at R 'one)) 'LIST) (== 7 (count (at R 'one))) (== 3 (first (at R 'one))))", 0 },
+          "(and (== (type (at R 'one)) 'I64) (all (== (at R 'one) (take 3 7))))", 0 },
     };
     for (size_t i = 0; i < sizeof shapes / sizeof shapes[0]; i++) {
         int64_t s0 = ray_group_segstream_runs();

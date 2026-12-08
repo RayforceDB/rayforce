@@ -32137,7 +32137,7 @@ static inline bool select_clause_key(const int64_t* rid, int64_t kid);
  * (lead, query_head_is_lead).  `user`: the query may call a user function,
  * so an output may call a closure (#2202): a head is no builtin, or one that
  * calls an argument.  An argument that is a name is called by no other. */
-typedef struct { bool has_do, lead, user; } query_scan_t;
+typedef struct { bool has_do, lead, user, by; } query_scan_t;
 static bool clo_runs_arg(const ray_t* fn) {
     return key_hof_builtin(fn) || (const void*)(uintptr_t)fn->i64 == (const void*)ray_eval_builtin_fn;
 }
@@ -32186,7 +32186,7 @@ static void query_scan_value(ray_t* e, int depth, bool hpos, bool want, uint64_t
 /* The query dict `dict` read once before it runs: has_do as
  * query_hoist_do_dict's own test finds a `do` to hoist, lead when an output
  * or the by: key calls a helper with statements before its value
- * (query_write_lead_helpers) */
+ * (query_write_lead_helpers), by when it has a by: */
 static void query_scan_dict(ray_t* dict, query_scan_t* s) {
     if (!dict || dict->type != RAY_DICT) return;
     ray_t* keys = ray_dict_keys(dict);
@@ -32198,6 +32198,7 @@ static void query_scan_dict(ray_t* dict, query_scan_t* s) {
     for (int64_t i = 0; i < vals->len; i++) {
         int64_t k = sym_cell_runtime_id(keys, i);
         if (hoist_clause_skipped(k)) continue;
+        s->by |= k == rid[2];
         if (vs[i] && vs[i]->type == RAY_DICT) {
             if (!s->has_do && hoist_value_has_do(vs[i])) s->has_do = s->user = true;
             /* a by: dict's values that are calls (#2092), when such a
@@ -32342,6 +32343,141 @@ static __attribute__((noinline)) ray_t* ray_select_aliased(ray_t** args, int64_t
     return r;
 }
 
+/* The cells of a grouped output, every one an atom of one type a vector
+ * holds, as the vector of that type (#2163); NULL when they are not, or
+ * hold a null the vector cannot. */
+static ray_t* grouped_cells_vec(ray_t* list) {
+    int64_t n = list->len;
+    ray_t** e = (ray_t**)ray_data(list);
+    ray_t* a0 = e[0];
+    if (!a0 || !ray_is_atom(a0)) return NULL;
+    if (a0->type == -RAY_BOOL || a0->type == -RAY_U8)   /* their vectors hold no null */
+        for (int64_t i = 0; i < n; i++) if (e[i] && RAY_ATOM_IS_NULL(e[i])) return NULL;
+    int64_t same = 1;   /* a constant's groups hold one atom */
+    while (same < n && e[same] == a0) same++;
+    if (same == n) return atom_broadcast_vec(a0, n);
+    int8_t t = a0->type, vt = (int8_t)-t;
+    uint64_t sym_max = 0;
+    for (int64_t i = 0; i < n; i++) {
+        if (!e[i] || e[i]->type != t) return NULL;
+        if (t == -RAY_SYM && (uint64_t)e[i]->i64 > sym_max) sym_max = (uint64_t)e[i]->i64;
+    }
+    ray_t* v;
+    switch (vt) {
+    case RAY_BOOL: case RAY_U8: case RAY_I16: case RAY_I32: case RAY_DATE: case RAY_TIME:
+    case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP: case RAY_F32: case RAY_F64:
+    case RAY_GUID: case RAY_STR:
+        v = ray_vec_new(vt, n);
+        break;
+    case RAY_SYM:
+        v = ray_sym_vec_new(sym_max <= 0xFFu ? RAY_SYM_W8 : sym_max <= 0xFFFFu ? RAY_SYM_W16
+                            : sym_max <= 0xFFFFFFFFu ? RAY_SYM_W32 : RAY_SYM_W64, n);
+        break;
+    default:
+        return NULL;
+    }
+    if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
+    v->len = n;
+    void* d = ray_data(v);
+    switch (vt) {
+    case RAY_BOOL: case RAY_U8: for (int64_t i = 0; i < n; i++) ((uint8_t*)d)[i] = e[i]->b8; break;
+    case RAY_I16: for (int64_t i = 0; i < n; i++) ((int16_t*)d)[i] = e[i]->i16; break;
+    case RAY_I32: case RAY_DATE: case RAY_TIME:
+        for (int64_t i = 0; i < n; i++) ((int32_t*)d)[i] = e[i]->i32;
+        break;
+    case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP:
+        for (int64_t i = 0; i < n; i++) ((int64_t*)d)[i] = e[i]->i64;
+        break;
+    case RAY_F32: for (int64_t i = 0; i < n; i++) ((float*)d)[i] = (float)e[i]->f64; break;
+    case RAY_F64: for (int64_t i = 0; i < n; i++) ((double*)d)[i] = e[i]->f64; break;
+    case RAY_GUID:
+        for (int64_t i = 0; i < n; i++) memcpy((char*)d + (size_t)i * 16, ray_data(e[i]->obj), 16);
+        break;
+    case RAY_SYM:
+        for (int64_t i = 0; i < n; i++) ray_write_sym(d, i, (uint64_t)e[i]->i64, RAY_SYM, v->attrs);
+        break;
+    default:   /* RAY_STR: the set reads the slot it replaces */
+        memset(d, 0, (size_t)n * sizeof(ray_str_t));
+        for (int64_t i = 0; i < n; i++) {
+            ray_t* next = ray_str_vec_set(v, i, ray_str_ptr(e[i]), ray_str_len(e[i]));
+            if (!next || RAY_IS_ERR(next)) { ray_release(v); return next ? next : ray_error("oom", NULL); }
+            v = next;
+        }
+        break;
+    }
+    for (int64_t i = 0; i < n; i++)
+        if (RAY_ATOM_IS_NULL(e[i])) { v->attrs |= RAY_ATTR_HAS_NULLS; break; }
+    return v;
+}
+
+/* Does the by: `by` (a name, a vector of names or a by-dict) name a key
+ * `nm`?  An output of that name is that key (select_check_key_named_outputs). */
+static bool by_names_key(ray_t* by, int64_t nm) {
+    if (by && by->type == -RAY_SYM) return by->i64 == nm;
+    ray_t* kv = by && by->type == RAY_DICT ? ray_dict_keys(by) : by;
+    for (int64_t i = 0; kv && kv->type == RAY_SYM && i < kv->len; i++)
+        if (sym_cell_runtime_id(kv, i) == nm) return true;
+    return false;
+}
+
+/* The hidden output of the select an update by: runs for its groups'
+ * values (update_by_group_values), which reads the column as the groups
+ * gave it: a LIST is declined there.  -1 for none. */
+static _Thread_local int64_t g_by_cells_kept = -1;
+
+/* A select under by: types each output from the values its groups give:
+ * a LIST whose cells are atoms of one type is the vector of that type,
+ * whatever expression gave them and whatever stands beside it (#2163).
+ * No group keeps the column as it is, as does a column of cells of
+ * several types; a key column is no output and is left as it is, also
+ * when an output projects it, `k: k`. */
+__attribute__((noinline))
+static ray_t* select_by_cells_typed(ray_t* r, ray_t* dict) {
+    /* the slots as stored, read inline from the table's {schema, cols}
+     * (ray_table_slot0): most results hold no column of cells */
+    ray_t* cols = ((ray_t**)r->data)[1];
+    int64_t nc = cols ? cols->len : 0, c0 = 0;
+    for (; c0 < nc; c0++) {
+        ray_t* col = ((ray_t**)cols->data)[c0];
+        if (col && col->type == RAY_LIST && col->len > 0) break;
+    }
+    if (c0 == nc) return r;
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return r;
+    const int64_t* rid = select_clause_ids();
+    for (int64_t c = c0; c < nc; c++) {
+        ray_t* col = ray_table_col_idx(r, c);
+        if (!col || col->type != RAY_LIST || col->len == 0) continue;
+        ray_t* e0 = ((ray_t**)ray_data(col))[0];
+        if (!e0 || !ray_is_atom(e0)) continue;      /* a vector per group */
+        int64_t nm = ray_table_col_name(r, c);
+        bool out = false, key = false;
+        for (int64_t i = 0; i < keys->len; i++) {
+            int64_t kid = sym_cell_runtime_id(keys, i);
+            if (kid == nm) out = !select_clause_key(rid, kid);
+            else if (kid == rid[2]) key = by_names_key(((ray_t**)ray_data(vals))[i], nm);
+        }
+        if (!out || key || nm == g_by_cells_kept) continue;
+        ray_t* v = grouped_cells_vec(col);
+        if (!v) continue;
+        if (RAY_IS_ERR(v)) {
+            /* more string bytes than a STR column holds stay the LIST */
+            if (strcmp(ray_err_code(v), "range") == 0) { ray_error_free(v); continue; }
+            ray_release(r);
+            return v;
+        }
+        ray_t* own = ray_cow(r);                  /* leaves r when it fails */
+        bool ok = own && !RAY_IS_ERR(own);
+        if (ok) r = own;
+        else if (own) ray_error_free(own);
+        ok = ok && ray_table_set_col_idx(r, c, v) == RAY_OK;
+        ray_release(v);
+        if (!ok) { ray_release(r); return ray_error("oom", NULL); }
+    }
+    return r;
+}
+
 /* The select `args` with the helpers that have statements before their
  * value written in place and its `do`s hoisted, then run: from its entry
  * (`entry`, ray_select_lowered), or re-entered with the planning `plan`
@@ -32378,10 +32514,11 @@ static bool hoist_binds_out(int64_t kid) {
 }
 static inline __attribute__((always_inline))
 ray_t* select_with_leads(ray_t** args, int64_t n, unsigned plan, const bool entry) {
+    ray_t* dict0 = n == 1 ? args[0] : NULL;
     bool pushed = false;
     int64_t key_names[2] = { -1, -1 };
     /* helpers with statements before their value written in place (#2074) */
-    query_scan_t scan = { false, false, n != 1 };
+    query_scan_t scan = { false, false, n != 1, false };
     if (n == 1) query_scan_dict(args[0], &scan);
     bool has_do = scan.has_do, lead = scan.lead;
     ray_t* leads = lead ? query_write_lead_helpers(args[0], true) : NULL;
@@ -32413,6 +32550,8 @@ ray_t* select_with_leads(ray_t** args, int64_t n, unsigned plan, const bool entr
     if (hoisted && !RAY_IS_ERR(hoisted)) ray_release(hoisted);
     if (pushed) ray_env_pop_scope();
     if (leads) ray_release(leads);
+    if (entry && scan.by && r && r->type == RAY_TABLE)
+        r = select_by_cells_typed(r, dict0);
     return r;
 }
 
@@ -55106,7 +55245,7 @@ static __attribute__((noinline)) ray_t* ray_update_aliased(ray_t** args, int64_t
 static __attribute__((noinline)) ray_t* update_forms_run(ray_t** args, int64_t n) {
     bool pushed = false;
     /* helpers with statements before their value written in place (#2074) */
-    query_scan_t scan = { false, false, n != 1 };
+    query_scan_t scan = { false, false, n != 1, false };
     if (n == 1) query_scan_dict(args[0], &scan);
     bool has_do = scan.has_do, lead = scan.lead;
     ray_t* leads = lead ? query_write_lead_helpers(args[0], false) : NULL;
@@ -55649,7 +55788,10 @@ static ray_t* update_by_group_values(ray_t* tbl, ray_t* by_expr, ray_t* expr,
         if (d) ray_error_free(d);
         return NULL;
     }
+    int64_t kept = g_by_cells_kept;
+    g_by_cells_kept = hid;
     ray_t* r = ray_select(&d, 1);
+    g_by_cells_kept = kept;
     ray_release(d);
     if (r && !RAY_IS_ERR(r) && ray_is_lazy(r)) r = ray_lazy_materialize(r);
     if (!r || RAY_IS_ERR(r)) {

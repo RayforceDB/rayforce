@@ -190,15 +190,15 @@
 (format "%" (Y (select {e: (sum b) r: (first (at Wfrom 0)) from: G0 by: (+ g 1)}))) -- "(list SYM [from from from])"
 (format "%" (Y (select {e: (sum b) r: (first (at (at Wfrom 0) 0)) from: G0 by: (+ g 1)}))) -- "(list SYM [from from from])"
 ;; beside an output of each group's rows, a cell a group
-(format "%" (Y (select {e: (reverse b) r: (first (at Wq 0)) from: Gq by: g}))) -- "(list LIST [q q q])"
+(format "%" (Y (select {e: (reverse b) r: (first (at Wq 0)) from: Gq by: g}))) -- "(list SYM [q q q])"
 (format "%" (Y (select {e: (reverse b) r: (first (at (at Wq 0) 0)) from: Gq by: g}))) -- "(list SYM [q q q])"
-(format "%" (Y (select {e: (reverse b) r: (first (at We 0)) from: G0 by: g}))) -- "(list LIST [e e e])"
+(format "%" (Y (select {e: (reverse b) r: (first (at We 0)) from: G0 by: g}))) -- "(list SYM [e e e])"
 (format "%" (Y (select {e: (reverse b) r: (first (at (at We 0) 0)) from: G0 by: g}))) -- "(list SYM [e e e])"
-(format "%" (Y (select {e: (reverse b) r: (first (at Wr 0)) from: G0 by: g}))) -- "(list LIST [r r r])"
+(format "%" (Y (select {e: (reverse b) r: (first (at Wr 0)) from: G0 by: g}))) -- "(list SYM [r r r])"
 (format "%" (Y (select {e: (reverse b) r: (first (at (at Wr 0) 0)) from: G0 by: g}))) -- "(list SYM [r r r])"
-(format "%" (Y (select {e: (reverse b) r: (first (at Wg 0)) from: G0 by: g}))) -- "(list LIST [g g g])"
+(format "%" (Y (select {e: (reverse b) r: (first (at Wg 0)) from: G0 by: g}))) -- "(list SYM [g g g])"
 (format "%" (Y (select {e: (reverse b) r: (first (at (at Wg 0) 0)) from: G0 by: g}))) -- "(list SYM [g g g])"
-(format "%" (Y (select {e: (reverse b) r: (first (at Wfrom 0)) from: G0 by: g}))) -- "(list LIST [from from from])"
+(format "%" (Y (select {e: (reverse b) r: (first (at Wfrom 0)) from: G0 by: g}))) -- "(list SYM [from from from])"
 (format "%" (Y (select {e: (reverse b) r: (first (at (at Wfrom 0) 0)) from: G0 by: g}))) -- "(list SYM [from from from])"
 ;; the same over no group
 (format "%" (Y (select {e: (reverse b) r: (first (at Wq 0)) from: Gq where: (> b 9) by: g}))) -- "(list SYM [])"
@@ -212,15 +212,15 @@
 (format "%" (Y (select {e: (reverse b) r: (first (at Wfrom 0)) from: G0 where: (> b 9) by: g}))) -- "(list SYM [])"
 (format "%" (Y (select {e: (reverse b) r: (first (at (at Wfrom 0) 0)) from: G0 where: (> b 9) by: g}))) -- "(list SYM [])"
 ;; beside a running function
-(format "%" (Y (select {e: (sum b) r: (first (at Wq 0)) l: (sums b) from: Gq by: g}))) -- "(list LIST [q q q])"
+(format "%" (Y (select {e: (sum b) r: (first (at Wq 0)) l: (sums b) from: Gq by: g}))) -- "(list SYM [q q q])"
 (format "%" (Y (select {e: (sum b) r: (first (at (at Wq 0) 0)) l: (sums b) from: Gq by: g}))) -- "(list SYM [q q q])"
-(format "%" (Y (select {e: (sum b) r: (first (at We 0)) l: (sums b) from: G0 by: g}))) -- "(list LIST [e e e])"
+(format "%" (Y (select {e: (sum b) r: (first (at We 0)) l: (sums b) from: G0 by: g}))) -- "(list SYM [e e e])"
 (format "%" (Y (select {e: (sum b) r: (first (at (at We 0) 0)) l: (sums b) from: G0 by: g}))) -- "(list SYM [e e e])"
-(format "%" (Y (select {e: (sum b) r: (first (at Wr 0)) l: (sums b) from: G0 by: g}))) -- "(list LIST [r r r])"
+(format "%" (Y (select {e: (sum b) r: (first (at Wr 0)) l: (sums b) from: G0 by: g}))) -- "(list SYM [r r r])"
 (format "%" (Y (select {e: (sum b) r: (first (at (at Wr 0) 0)) l: (sums b) from: G0 by: g}))) -- "(list SYM [r r r])"
-(format "%" (Y (select {e: (sum b) r: (first (at Wg 0)) l: (sums b) from: G0 by: g}))) -- "(list LIST [g g g])"
+(format "%" (Y (select {e: (sum b) r: (first (at Wg 0)) l: (sums b) from: G0 by: g}))) -- "(list SYM [g g g])"
 (format "%" (Y (select {e: (sum b) r: (first (at (at Wg 0) 0)) l: (sums b) from: G0 by: g}))) -- "(list SYM [g g g])"
-(format "%" (Y (select {e: (sum b) r: (first (at Wfrom 0)) l: (sums b) from: G0 by: g}))) -- "(list LIST [from from from])"
+(format "%" (Y (select {e: (sum b) r: (first (at Wfrom 0)) l: (sums b) from: G0 by: g}))) -- "(list SYM [from from from])"
 (format "%" (Y (select {e: (sum b) r: (first (at (at Wfrom 0) 0)) l: (sums b) from: G0 by: g}))) -- "(list SYM [from from from])"
 ;; beside an and that a literal stops
 (format "%" (Y (select {e: (and false (> (sum b) 1)) r: (first (at Wq 0)) from: Gq by: g}))) -- "(list SYM [q q q])"
@@ -234,15 +234,16 @@
 (format "%" (Y (select {e: (and false (> (sum b) 1)) r: (first (at Wfrom 0)) from: G0 by: g}))) -- "(list SYM [from from from])"
 (format "%" (Y (select {e: (and false (> (sum b) 1)) r: (first (at (at Wfrom 0) 0)) from: G0 by: g}))) -- "(list SYM [from from from])"
 ;; beside a count of distinct values
-(format "%" (Y (select {e: (count (distinct b)) r: (first (at Wq 0)) from: Gq by: g}))) -- "(list LIST [q q q])"
+(format "%" (Y (select {e: (count (distinct b)) r: (first (at Wq 0)) from: Gq by: g}))) -- "(list SYM [q q q])"
 (format "%" (Y (select {e: (count (distinct b)) r: (first (at (at Wq 0) 0)) from: Gq by: g}))) -- "(list SYM [q q q])"
-(format "%" (Y (select {e: (count (distinct b)) r: (first (at We 0)) from: G0 by: g}))) -- "(list LIST [e e e])"
+(format "%" (Y (select {e: (count (distinct b)) r: (first (at We 0)) from: G0 by: g}))) -- "(list SYM [e e e])"
 (format "%" (Y (select {e: (count (distinct b)) r: (first (at (at We 0) 0)) from: G0 by: g}))) -- "(list SYM [e e e])"
-(format "%" (Y (select {e: (count (distinct b)) r: (first (at Wr 0)) from: G0 by: g}))) -- "(list LIST [r r r])"
+(format "%" (Y (select {e: (count (distinct b)) r: (first (at Wr 0)) from: G0 by: g}))) -- "(list SYM [r r r])"
 (format "%" (Y (select {e: (count (distinct b)) r: (first (at (at Wr 0) 0)) from: G0 by: g}))) -- "(list SYM [r r r])"
-(format "%" (Y (select {e: (count (distinct b)) r: (first (at Wg 0)) from: G0 by: g}))) -- "(list LIST [g g g])"
+(format "%" (Y (select {e: (count (distinct b)) r: (first (at Wg 0)) from: G0 by: g}))) -- "(list SYM [g g g])"
 (format "%" (Y (select {e: (count (distinct b)) r: (first (at (at Wg 0) 0)) from: G0 by: g}))) -- "(list SYM [g g g])"
-(format "%" (Y (select {e: (count (distinct b)) r: (first (at Wfrom 0)) from: G0 by: g}))) -- "(list LIST [from from from])"
+(format "%" (Y (select {e: (count (distinct b)) r: (first (at Wfrom 0)) from: G0 by: g}))) -- "(list SYM [from from from])"
 (format "%" (Y (select {e: (count (distinct b)) r: (first (at (at Wfrom 0) 0)) from: G0 by: g}))) -- "(list SYM [from from from])"
-;; a (quote x) the program writes as an output keeps its type
-(type (at (select {n: (count b) r: (quote x) from: G0 by: g}) 'r)) -- 'LIST
+;; a (quote x) the program writes as an output is one symbol per group: a
+;; typed SYM column (#2163)
+(type (at (select {n: (count b) r: (quote x) from: G0 by: g}) 'r)) -- 'SYM
