@@ -71,19 +71,18 @@
 (set fx (fn [a] (set N (+ N 1)) a))
 (at (select {r: (or (fx true) (> (max x) 2)) from: T by: k}) 'r) -- [true true]
 N -- 1
-;; one boolean from anything else, a helper not written in place (here a
-;; recursive one) or a helper's call alone, keeps the error
+;; one boolean from a helper not written in place, here a recursive one,
+;; keeps the error
 (set fr (fn [a] (if a a (fr true))))
 (select {r: (or (fr true) (> (max x) 2)) from: T by: k}) !- domain
-(select {r: (f3 (max x)) from: T by: k}) !- domain
-;; an operand it reaches whose builtins read every group's value at once
-;; (here in's set, a helper's argument) would give one boolean over every
-;; group: it keeps the error, before or after the stop is decided
-(select {r: (and true (f3 (max x))) from: T by: k}) !- domain
-(select {r: (or false (f3 (max x))) from: T by: k}) !- domain
+;; a helper whose builtin takes the group's value whole, here as in's set, is
+;; each group's direct call (#2111)
+(at (select {r: (f3 (max x)) from: T by: k}) 'r) -- [false true]
+(at (select {r: (and true (f3 (max x))) from: T by: k}) 'r) -- [false true]
+(at (select {r: (or false (f3 (max x))) from: T by: k}) 'r) -- [false true]
 (set f4 (fn [v] (not-in 2 v)))
-(select {r: (and true (f4 (max x))) from: T by: k}) !- domain
-(select {r: (or (f3 (max x)) true) from: T by: k}) !- domain
+(at (select {r: (and true (f4 (max x))) from: T by: k}) 'r) -- [false true]
+(at (select {r: (or (f3 (max x)) true) from: T by: k}) 'r) -- [true true]
 (at (select {r: (and false (> (max x) 2)) n: (count x) from: T where: (> x 1) by: k}) 'r) -- [false false]
 (set TE (select {from: T where: (> x 100)}))
 (at (select {r: (and true (> (max x) 2)) from: TE by: k}) 'r) -- (as 'B8 [])

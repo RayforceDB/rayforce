@@ -101,22 +101,39 @@ written in place: `(or (f true) (> (max n) 2))` with `f` the identity is
 `(or true ...)`, and statements before a helper's value run once where it is
 read. One value from anything else keeps the `domain` error: a recursive
 helper, or an operand it reaches that reads every group's value at once, as
-`(and true (g (max n)))` does with `g` bound to `(fn [v] (in 4 v))`
+`(and true (> (g (max n)) 5))` does with `g` bound to `(fn [v] (sum v))`
 ([#2106](https://github.com/RayforceDB/rayforce/issues/2106)). That operand
 is the `domain` error wherever it stands in the `and` or the `or`, after an
 operand that gives one value per group too, when a group reaches it:
-`(or false (> (max n) 2) (g (max n)))` raises as `(or false (g (max n)) (>
-(max n) 2))` does, rather than spreading the one value `g` gives over every
+`(or false (> (max n) 2) (> (g (max n)) 5))` raises as `(or false (> (g (max
+n)) 5) (> (max n) 2))` does, rather than spreading the one value `g` gives over every
 group's values. It raises over one group, and over no group, as the operand
 alone does. An operand no group reaches is not checked: one after a literal
-or after operands that decided every group, as in `(or (> (max n) 0) (g (max
-n)))` where every maximum is above `0`. A name bound to `and` or `or` is
+or after operands that decided every group, as in `(or (> (max n) 0) (> (g
+(max n)) 5))` where every maximum is above `0`. A name bound to `and` or `or` is
 checked as they are, and a helper whose body names none of its
 parameters, `(fn [v] true)`, `(fn [v] (count 'x))` or a lambda another
 made, `((fn [n] (fn [v] n)) true)`, is the one value its body gives, as
 the lambda written in place is
 ([#2136](https://github.com/RayforceDB/rayforce/issues/2136)). The rule is
 `select`'s; `update` with `by:` answers each group's direct call.
+
+A named helper given a group's value is each group's direct call too when a
+builtin in it takes that value whole: `til`, `take`, `type`, `except`,
+`dict`, `concat` of numbers, and the arguments listed above, such as the set
+of `in`. With `h` bound to `(fn [a] (til a))`, `r: (h (count n))` is each
+group's `til` of its own count, and `(fn [v] (in 4 v))` over `(max n)` is
+`true` in the groups whose maximum is `4`, alone, inside a call and in an
+`and` or an `or`. The helper may call others, or itself. Statements before its
+value run once, as above, and an effect in the value runs for each group. The
+same holds for one whose value reads no group's value, `(fn [a] 7)`,
+when it is the output's value. Such an output is evaluated group by group, at
+the cost of its body written in place; a helper that reads the value cell by
+cell, `(fn [a] (* a 2))`, is still called once over the groups. Two kinds
+keep the call over the groups: a helper that reads a global whose name is
+also a column of the table, and one past the size the planner reads (32
+helpers, 64 names, 4,096 calls, 8 arguments)
+([#2111](https://github.com/RayforceDB/rayforce/issues/2111)).
 
 A builtin read row by row over the column, such as `deltas`, `sums`,
 `fills`, `lag`, `reverse` or `asc`, given a group's value, reads the column

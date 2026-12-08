@@ -457,10 +457,11 @@ tN -- 2
 (at (select {r: (rJ (sum v)) from: t by: g}) 'r) -- [40 20]
 (set rJ2 (fn [x] (reverse (+ (if vB vV x) (if rF vV x)))))
 (at (select {r: (rJ2 (sum v)) from: t by: g}) 'r) -- [27 13]
+;; a take of a group's value is each group's direct call (#2111)
 (set rH (fn [x] (reverse (take (if vB vV x) 2))))
-(at (select {r: (rH (sum v)) from: t by: g}) 'r) -- [20 10]
+(at (select {r: (rH (sum v)) from: t by: g}) 'r) -- (list [20 10] [20 10])
 (set rH2 (fn [x] (reverse (take (if rF vV x) 2))))
-(at (select {r: (rH2 (sum v)) from: t by: g}) 'r) -- [7 3]
+(at (select {r: (rH2 (sum v)) from: t by: g}) 'r) -- (list [3 3] [7 7])
 (set rS (fn [x] (+ (asc (if vB cW x)) (desc (if vB vV x)))))
 (at (select {r: (rS (sum v)) from: t by: g}) 'r) -- [30 30]
 ;; the groups' direct calls raise, and so does the select
@@ -1062,7 +1063,7 @@ mN -- 5
 (set rw (fn [a] (+ (rh a rU) (rh rU a))))
 (at (select {r: (rw (sum v)) from: rT by: g}) 'r) -- [6010 4018 2006]
 (set rw (fn [a] (list (rh a rU) (rh a a))))
-(at (select {r: (rw (sum v)) from: rT by: g}) 'r) !- domain
+(at (select {r: (rw (sum v)) from: rT by: g}) 'r) -- (list (list [1005 1009 1003] 2000) (list [2005 2009 2003] 4000) (list [3005 3009 3003] 6000))
 ;; a lambda written in place as a named helper
 (set rl (fn [a] ((fn [x z] (reverse (+ x z))) a rU)))
 (at (select {r: (rl (sum v)) from: rT by: g}) 'r) -- [3005 2009 1003]
@@ -1150,8 +1151,8 @@ mN -- 5
 (at (update {r: (kH (sum v)) from: kT by: g}) 'r) -- [310 310 110 210]
 (set kH (fn [x] (reverse (concat (try (raise 'a) kB) (+ x [1 2])))))
 (set kN 0)
-(select {r: (kH (sum v)) from: kT by: g}) !- length
-kN -- 1
+(at (select {r: (kH (sum v)) from: kT by: g}) 'r) -- (list [302 301 5] [102 101 5] [202 201 5])
+kN -- 3
 (set kN 0)
 (update {r: (kH (sum v)) from: kT by: g}) !- length
 kN -- 1
