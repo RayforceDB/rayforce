@@ -163,12 +163,21 @@ holds a builtin of another name and stays hidden
 ([#2225](https://github.com/RayforceDB/rayforce/issues/2225)). Over no
 rows, and under a `where:` that keeps none, such a call raises what its
 rows raise ([#2052](https://github.com/RayforceDB/rayforce/issues/2052)):
-an alias of `if` a column hides, `(gif (> i 2) 1 0)` with `(set gif if)`
-over a table with a column `gif`, raises `head is not callable` as each row
-does (a dotted alias, `my.gif` under a column `my`, the `name` error), and
-an `if` a parameter or a `let` holds raises its condition's error, where
-each gave the empty column. A column of lists may hold a function a row
-calls, so a head it hides is left to the rows.
+a head a column hides, `(gif (> i 2) 1 0)` with `(set gif if)` over a table
+with a column `gif`, raises `head is not callable` as each row does (a
+dotted name, `my.gif` under a column `my`, the `name` error), and an `if` a
+parameter or a `let` holds raises its condition's error, where each gave
+the empty column. So it is whatever the global holds, `(rv n)` with
+`(set rv reverse)`, and wherever every row makes the call: inside another
+call, an aggregate, a helper or a lambda written in place
+([#2371](https://github.com/RayforceDB/rayforce/issues/2371)). An arm of an
+`if` is run only for a row that takes it, so over no rows it raises
+nothing. Left to the rows are a column of lists, which may hold a function
+a row calls, a closure under `by:`, an `and` or an `or`, and a helper whose
+body calls a hidden alias of a builtin such as `reverse`. So is, in a
+`select` with `by:`, an output that reads an earlier output or holds an
+aggregate, which is evaluated over the groups, where the column is not bound
+and the global is called, and a hidden global with an effect.
 
 A global bound to the special form `if`, `do`, `try`, `fn`, `quote`, `and`
 or `or`, such as `(set myif if)`, is that form in a query as it is outside

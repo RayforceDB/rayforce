@@ -5401,6 +5401,7 @@ static bool key_bind_params(ray_t* params, ray_t** args, int64_t nargs, uint8_t 
  * Called: the parameters mean the arguments, written in `caller`; passed as
  * a value: its parameters are unknown values (a call through one is an
  * effect). */
+static _Thread_local int g_probe_body;   /* the bodies of lambda values the walk is in (probe_head_hidden) */
 static bool key_lambda_call_pure(ray_t* lam, ray_t** args, int64_t nargs, int depth, const key_pure_ctx_t* caller) {
     /* A trusted lambda (.sys.trust) is opaque: called by restricted code,
      * it runs isolated from the query, so its body does not say what the
@@ -5415,9 +5416,11 @@ static bool key_lambda_call_pure(ray_t* lam, ray_t** args, int64_t nargs, int de
     if (!key_bind_params(LAMBDA_PARAMS(lam), args, nargs, KB_UNKNOWN, caller, &ctx)) return false;
     ray_t** es = ray_data(body);
     if (depth < 0) depth = 0;   /* query_text_effect_free: out of the query's text */
-    for (int64_t i = 0; i < body->len; i++)
-        if (!key_expr_pure(es[i], depth + 1, &ctx)) return false;
-    return true;
+    bool pure = true;
+    g_probe_body++;
+    for (int64_t i = 0; i < body->len && pure; i++) pure = key_expr_pure(es[i], depth + 1, &ctx);
+    g_probe_body--;
+    return pure;
 }
 
 /* A call of a lambda literal written in `outer`: its body, with the
@@ -5448,6 +5451,11 @@ static bool key_literal_call_pure(ray_t* lit, ray_t** args, int64_t nargs, int d
 /* Set by empty_probe_effect_free: a call of a name bound nowhere is the
  * name error it raises, not an effect. */
 static _Thread_local bool g_key_unbound_call_pure;
+/* Set by empty_probe_effect_free: the table whose typed columns hide the
+ * heads they name (probe_head_hidden).  A row raises at such a head, so
+ * the global of its name does not run (#2371). */
+static _Thread_local ray_t* g_key_hidden_tbl;
+static int key_head_hidden(int64_t id, const key_pure_ctx_t* ctx);
 
 static bool key_name_pure(int64_t id, ray_t** args, int64_t nargs, int depth, const key_pure_ctx_t* ctx) {
     bool called = args != NULL;
@@ -6835,6 +6843,13 @@ static bool key_expr_pure(ray_t* expr, int depth, key_pure_ctx_t* ctx) {
         } else if (!key_literal_call_pure(head, es + 1, expr->len - 1, depth, ctx)) return false;
     } else if (head->type == -RAY_SYM && !(head->attrs & ATTR_QUOTED)) {
         int64_t id = head->i64;
+        if (g_key_hidden_tbl) {
+            int hid = key_head_hidden(id, ctx);
+            if (hid == 1) return true;
+            for (int64_t i = 1; hid && i < expr->len; i++)
+                if (!key_expr_pure(es[i], depth + 1, ctx)) return false;
+            if (hid) return true;
+        }
         if (key_pure_form(id) && key_is_form_here(id, ctx)) {
             const int64_t* lf = lead_form_ids();
             if (id == lf[LF_QUOTE]) return true;
@@ -7712,16 +7727,6 @@ static bool query_text_effect_free(ray_t* expr) {
     key_bind_t binds[KEY_PURE_MAX_BIND];
     key_pure_ctx_t ctx = { NULL, binds, 0, 0, false };
     return key_expr_pure(expr, -QUERY_MAX_NEST, &ctx);
-}
-
-/* query_expr_effect_free for a probe of a query over no rows (#2052): a
- * call of a name bound nowhere raises its name error and does nothing else,
- * so it does not keep the expression from being probed. */
-static bool empty_probe_effect_free(ray_t* expr) {
-    g_key_unbound_call_pure = true;
-    bool pure = query_expr_effect_free(expr);
-    g_key_unbound_call_pure = false;
-    return pure;
 }
 
 /* An expression with an effect is written in place only when every effect
@@ -19104,16 +19109,157 @@ static bool empty_probe_call_reads_plain(ray_t* f, ray_t** es, int64_t n, ray_t*
  * not). */
 static bool empty_probe_walk(ray_t* e, ray_t* tbl, int depth, bool row);
 
+/* The texts the walk is in, innermost first: the expression and the
+ * lambdas it entered, each with its parameters. */
+typedef struct probe_text_s { ray_t* params; ray_t* body; struct probe_text_s* up; } probe_text_t;
+static _Thread_local probe_text_t* g_probe_text;
+
+/* Does `e` hold `sym` where it could be bound: in a vector of symbols, as
+ * a lambda's parameters are written, or as the name of a `let`? */
+static bool probe_text_binds(ray_t* e, int64_t sym, int depth) {
+    if (!e) return false;
+    if (depth > 32) return true;
+    if (e->type == RAY_SYM) {
+        for (int64_t i = 0; i < e->len; i++) if (sym_cell_runtime_id(e, i) == sym) return true;
+        return false;
+    }
+    if (e->type == RAY_LAMBDA)
+        return probe_text_binds(LAMBDA_PARAMS(e), sym, depth + 1) || probe_text_binds(QBODY(e), sym, depth + 1);
+    if (e->type != RAY_LIST) return false;
+    ray_t** es = (ray_t**)ray_data(e);   /* not-a-table */
+    if (e->len > 2 && es[0] && es[0]->type == -RAY_SYM && es[1] && es[1]->type == -RAY_SYM && es[1]->i64 == sym) {
+        ray_t* f = ray_env_get(es[0]->i64);
+        if (f && f->type >= RAY_UNARY && f->type <= RAY_VARY && (void*)(uintptr_t)f->i64 == (void*)ray_let_fn)
+            return true;
+    }
+    for (int64_t i = 0; i < e->len; i++) if (probe_text_binds(es[i], sym, depth + 1)) return true;
+    return false;
+}
+
+static bool norows_shadowed(int64_t id);
+static int64_t norows_head_col_name(ray_t* tbl, int64_t sym);
+
+/* The columns found to hide a head (probe_head_hidden), when the run's
+ * rows hold only some columns (select_norows_probe_impl): they must hold
+ * these, or the run would call the globals of those names. */
+enum { PROBE_HIDDEN_CAP = 16 };
+typedef struct { int64_t id[PROBE_HIDDEN_CAP]; int n; } probe_hidden_t;
+static _Thread_local probe_hidden_t* g_probe_hidden;
+
+/* An output of a select with by: may be evaluated over the groups, where
+ * the source columns are not bound and a call reaches the global a column
+ * hides elsewhere.  PROBE_BY_GROUPS: it may be (probe_over_groups), so no
+ * column hides a head in it.  PROBE_BY_ROWS: no sign of it, but a global
+ * with an effect still keeps it from being run; so are a where: and a by:
+ * judged.  take: and the other clauses are evaluated with no column bound,
+ * so they are judged as over the groups. */
+enum { PROBE_BY_NONE, PROBE_BY_ROWS, PROBE_BY_GROUPS };
+static _Thread_local int g_probe_by;
+
+/* Does `e`, or a lambda it names or holds, mention an earlier output or a
+ * by: key (norows_shadowed), or an aggregate, by the function a name holds?
+ * Also true for what the walk does not follow: a closure, a text too deep. */
+static bool probe_over_groups(ray_t* e, int depth) {
+    if (!e) return false;
+    if (depth > 16) return true;
+    if (e->type == -RAY_SYM) {
+        if (norows_shadowed(e->i64)) return true;
+        if (ray_sym_is_dotted(e->i64)) {
+            const int64_t* segs;
+            if (ray_sym_segs(e->i64, &segs) >= 1 && norows_shadowed(segs[0])) return true;
+        }
+        ray_t* v = ray_env_get(e->i64);
+        if (!v || RAY_IS_ERR(v)) return false;
+        if (v->type == RAY_LAMBDA) return probe_over_groups(v, depth + 1);
+        return v->type >= RAY_UNARY && v->type <= RAY_VARY && (v->attrs & RAY_FN_AGGR);
+    }
+    if (e->type == RAY_LAMBDA) return LAMBDA_CLOSURE(e) || probe_over_groups(QBODY(e), depth + 1);
+    if (e->type >= RAY_UNARY && e->type <= RAY_VARY) return (e->attrs & RAY_FN_AGGR) != 0;
+    if (e->type == RAY_DICT) return true;
+    if (e->type != RAY_LIST) return false;
+    ray_t** es = (ray_t**)ray_data(e);   /* not-a-table */
+    for (int64_t i = 0; i < e->len; i++) if (probe_over_groups(es[i], depth + 1)) return true;
+    return false;
+}
+
+/* Is the head `sym` of a call one that raises for every row of `tbl`: a
+ * typed column hides it (#2070), the name or a dotted name's first segment,
+ * so a row calls a cell that is no function?  Not a name a local, an
+ * earlier output or the text around the call may bind, nor a column of
+ * lists, whose cell may be a function (#2371).  0: no; 1: yes, before an
+ * argument is evaluated; 2: yes, after them.  The body of a lambda value is
+ * compiled: it evaluates the arguments first, unless the global is a special
+ * form, and may call a builtin the global holds although the column hides
+ * it, so such a head is not known to raise. */
+static int probe_head_hidden(ray_t* tbl, int64_t sym) {
+    if (g_probe_by == PROBE_BY_GROUPS) return 0;
+    int64_t hc = norows_head_col_name(tbl, sym);
+    ray_col_meta_t m;
+    if (!ray_table_col_meta(tbl, hc, &m)) return 0;
+    int8_t t = RAY_IS_PARTED(m.type) ? (int8_t)RAY_PARTED_BASETYPE(m.type) : m.type;
+    if (t < RAY_BOOL || t > RAY_TIMESPAN || (hc == sym && !query_head_col_hides(tbl, sym)) ||
+        ray_env_has_lexical_local(hc) || ray_env_has_lexical_local(sym) || norows_shadowed(hc)) return 0;
+    for (probe_text_t* x = g_probe_text; x; x = x->up)
+        if (probe_text_binds(x->params, hc, 0) || probe_text_binds(x->body, hc, 0)) return 0;
+    int how = 1;
+    if (g_probe_body) {
+        ray_t* g = ray_env_get(sym);
+        bool fn = g && g->type >= RAY_UNARY && g->type <= RAY_VARY;
+        if (fn && !(g->attrs & RAY_FN_SPECIAL_FORM)) return 0;
+        if (!fn) how = 2;
+    }
+    probe_hidden_t* ph = g_probe_hidden;
+    if (!ph) return how;
+    for (int i = 0; i < ph->n; i++) if (ph->id[i] == hc) return how;
+    if (ph->n == PROBE_HIDDEN_CAP) return 0;
+    ph->id[ph->n++] = hc;
+    return how;
+}
+
+/* probe_head_hidden for key_expr_pure, which also knows the parameters and
+ * `let`s of the bodies it is in. */
+static int key_head_hidden(int64_t id, const key_pure_ctx_t* ctx) {
+    int how = ctx->closure ? 0 : probe_head_hidden(g_key_hidden_tbl, id);
+    if (!how) return 0;
+    int64_t hc = norows_head_col_name(g_key_hidden_tbl, id);
+    for (int i = 0; i < ctx->n; i++)
+        if (ctx->binds[i].name == id || ctx->binds[i].name == hc) return 0;
+    return how;
+}
+
+/* query_expr_effect_free for a probe of a query over no rows of `tbl`
+ * (#2052): a call of a name bound nowhere raises its name error and does
+ * nothing else, and so does a call whose head a typed column hides, so
+ * neither keeps the expression from being probed. */
+static bool empty_probe_effect_free(ray_t* expr, ray_t* tbl) {
+    probe_text_t text = { NULL, expr, g_probe_text };
+    g_probe_text = &text;
+    g_key_unbound_call_pure = true;
+    g_key_hidden_tbl = g_probe_by == PROBE_BY_NONE ? tbl : NULL;
+    bool pure = query_expr_effect_free(expr);
+    g_key_hidden_tbl = NULL;
+    g_key_unbound_call_pure = false;
+    g_probe_text = text.up;
+    return pure;
+}
+
 /* The body of the lambda `lam`: its forms, each walked as empty_probe_walk
  * walks an expression (the body is the list of them, not a call). */
 static bool empty_probe_walk_body(ray_t* lam, ray_t* tbl, int depth, bool row) {
     ray_t* body = QBODY(lam);
     if (!body) return false;
-    if (body->type != RAY_LIST) return empty_probe_walk(body, tbl, depth, row);
-    ray_t** forms = (ray_t**)ray_data(body);
-    for (int64_t i = 0; i < body->len; i++)
-        if (!empty_probe_walk(forms[i], tbl, depth, row)) return false;
-    return true;
+    probe_text_t text = { LAMBDA_PARAMS(lam), body, g_probe_text };
+    g_probe_text = &text;
+    g_probe_body++;
+    bool ok = true;
+    if (body->type != RAY_LIST) ok = empty_probe_walk(body, tbl, depth, row);
+    else {
+        ray_t** forms = (ray_t**)ray_data(body);
+        for (int64_t i = 0; i < body->len && ok; i++) ok = empty_probe_walk(forms[i], tbl, depth, row);
+    }
+    g_probe_body--;
+    g_probe_text = text.up;
+    return ok;
 }
 
 static bool empty_probe_walk(ray_t* e, ray_t* tbl, int depth, bool row) {
@@ -19133,7 +19279,14 @@ static bool empty_probe_walk(ray_t* e, ray_t* tbl, int depth, bool row) {
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return true;
     ray_t** es = (ray_t**)ray_data(e);
     if (e->len > 0 && es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)) {
-        /* a column's cell called: what runs, and the error, is the value */
+        /* a column's cell called: every row raises at the head when the
+         * column is typed, before an argument or after them; else what
+         * runs, and the error, is the value */
+        int hid = row ? probe_head_hidden(tbl, es[0]->i64) : 0;
+        if (hid == 1) return true;
+        for (int64_t i = 1; hid && i < e->len; i++)
+            if (!empty_probe_walk(es[i], tbl, depth + 1, row)) return false;
+        if (hid) return true;
         if (tbl_has_col(tbl, es[0]->i64)) return false;
         bool local = ray_env_has_lexical_local(es[0]->i64);
         ray_t* v = local ? NULL : ray_env_get(es[0]->i64);
@@ -19163,7 +19316,11 @@ static bool empty_probe_walk(ray_t* e, ray_t* tbl, int depth, bool row) {
 /* No branch a value chooses, and no value read as a key, a name, a type or
  * a pattern: an expression a row of ones (zero_rows_table) may be run for. */
 static bool empty_probe_row_safe(ray_t* e, ray_t* tbl) {
-    return empty_probe_walk(e, tbl, 0, true);
+    probe_text_t text = { NULL, e, g_probe_text };
+    g_probe_text = &text;
+    bool ok = empty_probe_walk(e, tbl, 0, true);
+    g_probe_text = text.up;
+    return ok;
 }
 
 /* Is `e` a call?  A name or a constant reads a value and raises nothing
@@ -32912,7 +33069,7 @@ static bool norows_clause_probeable(ray_t* v, ray_t* tbl, bool* reads_list) {
             if (!norows_clause_probeable(((ray_t**)ray_data(dv))[i], tbl, reads_list)) return false;
         return true;
     }
-    if (!empty_probe_effect_free(v) || !empty_probe_row_safe(v, tbl)) return false;
+    if (!empty_probe_effect_free(v, tbl) || !empty_probe_row_safe(v, tbl)) return false;
     if (expr_reads_untyped_col(v, tbl)) *reads_list = true;
     return true;
 }
@@ -33485,6 +33642,8 @@ static ray_t* select_norows_probe_impl(ray_t* dict, ray_t* tbl, int64_t skip, in
      * key spells is no column the if reads, which is only more run */
     norows_shadow_t sh;
     norows_shadow_reset(&sh, dict);
+    probe_hidden_t hidden = { .n = 0 };
+    bool by = kind != NOROWS_UPDATE && dict_get(dict, "by");
     if (RAY_UNLIKELY(ray_closures_made()) && kind != NOROWS_COUNT && kind != NOROWS_DELETE &&
         !norows_drop_closures(&run, dict, tbl, kind)) return NULL;
     for (int64_t i = 0; i < nd; i++) {
@@ -33495,7 +33654,18 @@ static ray_t* select_norows_probe_impl(ray_t* dict, ray_t* tbl, int64_t skip, in
             norows_shadow_add(&sh, kid);
             continue;
         }
-        if (norows_clause_probeable(v, tbl, &reads_list)) {
+        g_nq_shadow = &sh;
+        g_probe_hidden = &hidden;
+        const int64_t* rid = select_clause_ids();
+        int by_out = select_clause_key(rid, kid) ? (kid == rid[1] || kid == rid[2] ? PROBE_BY_ROWS : PROBE_BY_GROUPS)
+                   : !by ? PROBE_BY_NONE
+                   : probe_over_groups(v, 0) ? PROBE_BY_GROUPS : PROBE_BY_ROWS;
+        g_probe_by = by_out;
+        bool probeable = norows_clause_probeable(v, tbl, &reads_list);
+        g_probe_by = PROBE_BY_NONE;
+        g_probe_hidden = NULL;
+        g_nq_shadow = NULL;
+        if (probeable) {
             norows_shadow_add(&sh, kid);
             continue;
         }
@@ -33507,12 +33677,20 @@ static ray_t* select_norows_probe_impl(ray_t* dict, ray_t* tbl, int64_t skip, in
             quiet = norows_value_quiet(v, tbl, kind == NOROWS_UPDATE && tbl_has_col(tbl, kid), false);
             g_nq_shadow = NULL;
         }
-        norows_shadow_add(&sh, kid);
         if (quiet) {
+            norows_shadow_add(&sh, kid);
             if (!norows_without(&run, dict, kid)) return NULL;
             continue;
         }
-        if (!norows_if_output(&run, dict, v, tbl, skip, kid, kind, &reads_list)) {
+        g_nq_shadow = &sh;
+        g_probe_hidden = &hidden;
+        g_probe_by = by_out;
+        bool cond = norows_if_output(&run, dict, v, tbl, skip, kid, kind, &reads_list);
+        g_probe_by = PROBE_BY_NONE;
+        g_probe_hidden = NULL;
+        g_nq_shadow = NULL;
+        norows_shadow_add(&sh, kid);
+        if (!cond) {
             if (run) ray_release(run);
             return NULL;
         }
@@ -33535,6 +33713,11 @@ static ray_t* select_norows_probe_impl(ray_t* dict, ray_t* tbl, int64_t skip, in
             for (int j = 0; j < ns && !seen; j++) seen = syms[j] == kid;
             if (!seen && ns < nc) syms[ns++] = kid;
         }
+    }
+    for (int i = 0; i < hidden.n; i++) {
+        bool seen = false;
+        for (int j = 0; j < ns && !seen; j++) seen = syms[j] == hidden.id[i];
+        if (!seen && ns < nc) syms[ns++] = hidden.id[i];
     }
     if (ns < 1) { syms[0] = ray_table_col_name(src, 0); ns = 1; }
     /* one row, then, when that raises, two: an error that one row gives
@@ -33572,8 +33755,7 @@ static _Thread_local int g_norows_probe_depth;
 
 /* The walk that admits the run, and the run, add no symbol: a name not in
  * the table is none the select's clauses hold (ray_sym_freeze). */
-static __attribute__((noinline, cold)) ray_t* select_norows_probe(ray_t* dict, ray_t* tbl, int64_t skip,
-                                                                  int kind) {
+static ray_t* select_norows_probe_one(ray_t* dict, ray_t* tbl, int64_t skip, int kind) {
     if (!dict || dict->type != RAY_DICT || !norows_any_call(dict, tbl, skip, kind)) return NULL;
 #ifdef DEBUG
     uint32_t syms0 = ray_sym_count();
@@ -33587,6 +33769,24 @@ static __attribute__((noinline, cold)) ray_t* select_norows_probe(ray_t* dict, r
     ray_select_norows_syms_for_test += (int64_t)ray_sym_count() - (int64_t)syms0;
     if (raised) ray_select_norows_raised_for_test++;
 #endif
+    return raised;
+}
+
+/* A part of an if is probed while the query's own outputs are judged
+ * (norows_if_parts_quiet_runs): as a query of its own, and what the next
+ * part is judged by is put back after it. */
+static __attribute__((noinline, cold)) ray_t* select_norows_probe(ray_t* dict, ray_t* tbl, int64_t skip,
+                                                                  int kind) {
+    norows_shadow_t* shadow = g_nq_shadow;
+    probe_hidden_t* hidden = g_probe_hidden;
+    int by = g_probe_by;
+    g_nq_shadow = NULL;
+    g_probe_hidden = NULL;
+    g_probe_by = PROBE_BY_NONE;
+    ray_t* raised = select_norows_probe_one(dict, tbl, skip, kind);
+    g_nq_shadow = shadow;
+    g_probe_hidden = hidden;
+    g_probe_by = by;
     return raised;
 }
 
@@ -54574,13 +54774,19 @@ static bool update_widens(int8_t ct, int8_t vt) {
  * error is dropped with the VM's state (empty_probe_err_drop), so no later
  * `try` sees it.  *probed: whether the condition was run; it is not when
  * it has an effect, reads a value as a key or chooses by a value
- * (empty_probe_row_safe), or no such row can be built. */
+ * (empty_probe_row_safe), or no such row can be built; nor is it said to
+ * be when a column hides a head in it (#2371) and the run gives no error of
+ * the rows, so the update keeps its own. */
 static ray_t* update_no_rows_row_err(ray_t* expr, ray_t* tbl, bool* probed) {
     *probed = false;
     ray_t* c = ((ray_t**)ray_data(expr))[1];   /* not-a-table */
     /* An effect the row-safe walk lets through, such as a print in a
      * lambda given to map, is not run for a row that does not exist. */
-    if (!empty_probe_effect_free(c) || !empty_probe_row_safe(c, tbl)) return NULL;
+    probe_hidden_t hidden = { .n = 0 };
+    g_probe_hidden = &hidden;
+    bool run = empty_probe_effect_free(c, tbl) && empty_probe_row_safe(c, tbl);
+    g_probe_hidden = NULL;
+    if (!run) return NULL;
     int64_t nc = ray_table_ncols(tbl);
     if (nc <= 0) return NULL;
     ray_t* hdr = NULL;
@@ -54597,6 +54803,8 @@ static ray_t* update_no_rows_row_err(ray_t* expr, ray_t* tbl, bool* probed) {
     }
     ray_sym_freeze(was);
     if (one) { if (RAY_IS_ERR(one)) empty_probe_err_drop(one); else ray_release(one); }
+    /* with a call whose head a column hides, only the rows' error counts */
+    if (hidden.n) *probed = false;
     if (!r) return NULL;
     if (!RAY_IS_ERR(r)) { ray_release(r); return NULL; }
     bool raises = expr_reads_untyped_col(c, tbl)
