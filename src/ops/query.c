@@ -1536,9 +1536,11 @@ _Static_assert(RAY_FNQ_LOWER_UNARY == 0x80 && RAY_FNQ_LOWER_SHIFT == 1 &&
                "a variadic builtin's unary place reads past every binary place");
 
 #ifdef DEBUG
+#ifndef NDEBUG   /* read by the assert below only */
 static bool dag_place_unary(ray_t* fn) {
     return fn->type == RAY_UNARY || (fn->type == RAY_VARY && (fn->aux[15] & RAY_FNQ_LOWER_UNARY));
 }
+#endif
 
 /* Each place's builtin, under its own name, carries that place: the
  * registration's RAY_REG_LOWER agrees with the tables. */
