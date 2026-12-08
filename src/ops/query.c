@@ -8466,6 +8466,8 @@ static inline bool fn_reorders_rows(const ray_t* fn) {
  * a helper: the post pass then looks at what it reads (compound_by_group) */
 static _Thread_local bool g_arith_verb;
 
+/* The output agg_arith_decompose rewrites calls a named helper. */
+static _Thread_local bool g_agg_calls_helper;
 static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
                                 ray_t** hexprs, int64_t* hnames,
                                 int* n_hidden, int cap, int* ok, bool any_agg) {
@@ -8555,8 +8557,10 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
          * result.  A lambda written in place never gets here: its (fn ..)
          * head is refused above when the walk enters it, as a keyless
          * split (any_agg) refuses a helper. */
-        if (!rowwise && hf && hf->type == RAY_LAMBDA && helper_call_is_sym_concat_pair(NULL, el, n, tbl))
-            { *ok = 0; return NULL; }
+        if (!rowwise && hf && hf->type == RAY_LAMBDA) {
+            if (helper_call_is_sym_concat_pair(NULL, el, n, tbl)) { *ok = 0; return NULL; }
+            g_agg_calls_helper = true;
+        }
     }
     ray_t* out = ray_list_new(0);
     if (!out || RAY_IS_ERR(out)) { ray_error_free(out); g_plan_oom = true; *ok = 0; return NULL; }   /* NULL: ineligible, the error is not returned */
@@ -8594,6 +8598,258 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
     return out;
 }
 
+/* ---- a named helper that reads a group's value whole (#2111) ----
+ * The post-pass calls a named helper once, with each parameter the column
+ * of every group's value.  A helper whose builtins read that column cell by
+ * cell gives each group its own answer; one that reads it whole, (til a),
+ * (in 4 a), does not.  hw_walk follows the groups' values through
+ * the output and the helpers it calls and says whether such a builtin is
+ * handed one.  The output then keeps the per-group evaluation, as the same
+ * body as a lambda written in place does.
+ *
+ * The builtins that count are til, take, type, except, dict, concat of
+ * numbers, and the argument in, not-in, substr, replace, str-find and at
+ * read whole.  An aggregate of a group's value is refused in each spelling
+ * (#1682), and the running and whole-column verbs (sums, reverse, rank)
+ * answer over the groups as they do written in the output.  A walk that gives up (HW_STEPS, HW_NAMES, HW_SEEN, the
+ * stack) leaves the output to the post-pass. */
+enum { HW_OWN = 0, HW_GROUP = 1 /* holds a group's value */, HW_BOX = 2 /* in a list made of it */,
+       HW_TEXT = 4 /* which may be text; told apart only when `typed` */, HW_KIND_BITS = 3 };
+enum { HW_STEPS = 4096, HW_NAMES = 64, HW_SEEN = 32, HW_ARGS = 8 };
+typedef struct { int64_t id; ray_t* fn /* or the text atom it holds */; int kind; } hw_name_t;
+typedef struct {
+    ray_t* tbl;
+    ray_t** hexprs;          /* the output's hidden aggregates and their names */
+    const int64_t* hnames;
+    int nh;
+    int steps, nn, ns;
+    bool whole, vector, quit, helper;
+    bool typed;              /* the walk tells text apart, for concat */
+    bool concat;             /* a concat is handed a group's value: read again, typed */
+    bool free_name;          /* a helper read a name not its own */
+    bool stored;             /* a set is handed a group's value: a free name may hold one */
+    hw_name_t names[HW_NAMES];
+    struct { ray_t* fn; uint64_t kinds; int kind; bool free_name; } seen[HW_SEEN];
+} hw_t;
+
+/* Planning asks about one output several times: the last helpers found to
+ * read what they are handed cell by cell, and what they give.  Kept for a
+ * function a global holds, while no global is written, as head_cache_t. */
+typedef struct { ray_t* fn; uint64_t ge, kinds; int kind; } hw_cache_t;
+static _Thread_local hw_cache_t g_hw_cache[1 << 4];
+
+static const hw_name_t* hw_name(const hw_t* w, int from, int64_t id) {
+    for (int i = w->nn - 1; i >= from; i--) if (w->names[i].id == id) return &w->names[i];
+    return NULL;
+}
+static void hw_bind(hw_t* w, int64_t id, int kind, ray_t* fn) {
+    if (w->nn == HW_NAMES) { w->quit = true; return; }
+    w->names[w->nn++] = (hw_name_t){ id, fn, kind };
+}
+/* The function the name `id` holds.  A helper's own free name is a global,
+ * never a local of the query's caller. */
+static ray_t* hw_fn(const hw_t* w, int from, int64_t id, bool out) {
+    const hw_name_t* n = hw_name(w, from, id);
+    ray_t* f = n ? n->fn : out ? ray_env_get_head(id) : ray_env_get_global(id);
+    return f && f->type >= RAY_LAMBDA && f->type <= RAY_VARY ? f : NULL;
+}
+
+/* What the argument `e` hands a helper's name that the walk follows: a
+ * function, or a text atom written there; NULL for anything else */
+static ray_t* hw_given(const hw_t* w, int from, ray_t* e, bool out) {
+    if (!e || e->type == -RAY_STR) return e;
+    if (e->type != -RAY_SYM || (e->attrs & ATTR_QUOTED)) return NULL;
+    const hw_name_t* n = hw_name(w, from, e->i64);
+    return n ? n->fn : hw_fn(w, from, e->i64, out);
+}
+
+/* The kind of the hidden aggregate `he`.  Text is joined cell by cell by
+ * concat, numbers are not: one not known to give no text may be text. */
+static int hw_agg_kind(ray_t* he, ray_t* tbl) {
+    ray_t** el = (ray_t**)ray_data(he);
+    uint16_t op = resolve_agg_opcode(el[0]->i64);
+    if (op == OP_COUNT || op == OP_AVG) return HW_GROUP;
+    ray_graph_t* g = ray_graph_new(tbl);
+    if (!g) { g_plan_oom = true; return HW_GROUP | HW_TEXT; }
+    ray_op_t* a = compile_agg_arg_dag(g, el[1]);
+    int8_t t = a ? dag_operand_type(g, a) : 0;
+    ray_graph_free(g);
+    return t > 0 && t != RAY_STR && t != RAY_SYM && t != RAY_LIST ? HW_GROUP : HW_GROUP | HW_TEXT;
+}
+
+/* May `e`, an if's arm that holds no group's value, be text?  Only a
+ * number, a boolean or a time written there is known not to be. */
+static bool hw_own_text(const ray_t* e) {
+    return !e || !ray_is_atom(e) || e->type == -RAY_STR || e->type == -RAY_SYM;
+}
+
+/* Is the source of an at, which holds no group's value, a text atom? */
+static bool hw_text_source(const hw_t* w, int from, ray_t* e) {
+    const hw_name_t* n = e && e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED) ? hw_name(w, from, e->i64) : NULL;
+    return n ? n->fn && n->fn->type == -RAY_STR : agg_arg_text_atom(e, w->tbl);
+}
+
+/* Does the cast to `t` give text?  A type not written there may be. */
+static bool hw_cast_text(const ray_t* t) {
+    ray_t* n = t && t->type == -RAY_SYM && (t->attrs & ATTR_QUOTED) ? ray_sym_str(t->i64) : NULL;
+    if (!n || ray_str_len(n) < 1) return true;
+    char c = ray_str_ptr(n)[0];
+    return c == 's' || c == 'S';   /* STR, SYM */
+}
+
+static int hw_walk(ray_t* e, hw_t* w, int from, bool out);
+
+/* The helper `f` called by `e`, its arguments of the kinds `kinds` */
+static int hw_helper(ray_t* f, ray_t* e, hw_t* w, int from, bool out, const int* kinds, uint64_t key, int any) {
+    ray_t* ps = LAMBDA_PARAMS(f);
+    ray_t* body = LAMBDA_BODY(f);
+    if (!ps || ps->type != RAY_SYM || !body || body->type != RAY_LIST || ps->len != e->len - 1 || LAMBDA_CLOSURE(f)) {
+        w->quit = true;
+        return HW_OWN;
+    }
+    ray_t** el = (ray_t**)ray_data(e);
+    bool fns = false;   /* handed a function or text, a helper is read again for each */
+    ray_t* fa[HW_ARGS];
+    for (int64_t i = 1; i < e->len; i++) {
+        fa[i - 1] = hw_given(w, from, el[i], out);
+        fns |= fa[i - 1] != NULL;
+    }
+    /* read before: what it gave, and whether that stood on a free name, so
+     * that a helper calling it is kept (g_hw_cache) only when it may be */
+    for (int i = 0; i < w->ns && !fns; i++)
+        if (w->seen[i].fn == f && w->seen[i].kinds == key) { w->free_name |= w->seen[i].free_name; return w->seen[i].kind; }
+    if (w->ns == HW_SEEN) { w->quit = true; return HW_OWN; }
+    int me = w->ns++, inner = w->nn;
+    /* one that calls itself gives what it is handed, until it is read */
+    w->seen[me].fn = f; w->seen[me].kinds = key; w->seen[me].kind = any; w->seen[me].free_name = true;
+    bool was = w->free_name;
+    w->free_name = fns;
+    for (int64_t i = 0; i < ps->len; i++) hw_bind(w, sym_cell_runtime_id(ps, i), kinds[i], fa[i]);
+    int k = HW_OWN;
+    for (int64_t i = 0; i < body->len; i++) k = hw_walk(((ray_t**)ray_data(body))[i], w, inner, false);
+    w->nn = inner;
+    w->seen[me].kind = k;
+    w->seen[me].free_name = w->free_name;
+    w->free_name |= was;
+    return k;
+}
+
+/* What `e` holds of the groups' values; the names it sees are those from
+ * `from`.  `out`: it stands in the rewritten output, whose hidden names are
+ * the groups' values, not in a helper. */
+static int hw_walk(ray_t* e, hw_t* w, int from, bool out) {
+    if (!e || w->quit || w->whole || (e->attrs & ATTR_QUOTED)) return HW_OWN;
+    if (e->type == -RAY_SYM) {
+        const hw_name_t* n = hw_name(w, from, e->i64);
+        if (n) return n->kind;
+        for (int i = 0; out && i < w->nh; i++) if (w->hnames[i] == e->i64) return w->typed ? hw_agg_kind(w->hexprs[i], w->tbl) : HW_GROUP;
+        /* a helper's free name: the per-group evaluation would read a column
+         * of that name, where the post-pass and the direct call read the
+         * global */
+        if (!out && tbl_has_col(w->tbl, e->i64)) { w->quit = true; return HW_OWN; }
+        w->free_name = true;
+        ray_t* v = out ? ray_env_get(e->i64) : ray_env_get_global(e->i64);
+        if (v && ray_is_vec(v)) w->vector = true;
+        return HW_OWN;
+    }
+    if (e->type != RAY_LIST) {
+        if (e->type == RAY_DICT) w->quit = true;   /* a nested query */
+        if (ray_is_vec(e)) w->free_name = w->vector = true;
+        return HW_OWN;
+    }
+    if (!e->len) return HW_OWN;
+    if (++w->steps > HW_STEPS || ray_stack_short()) { w->quit = true; return HW_OWN; }
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* h = el[0];
+    ray_t* f = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) ? hw_fn(w, from, h->i64, out) : NULL;
+    if (!f) { w->quit = true; return HW_OWN; }
+    bool lambda = f->type == RAY_LAMBDA;
+    const void* p = lambda ? NULL : (const void*)(uintptr_t)f->i64;
+    if (p == (const void*)ray_quote_fn) return HW_OWN;
+    if (p == (const void*)ray_fn) {   /* a lambda as a value: what it captures */
+        for (int i = from; i < w->nn; i++)
+            if (w->names[i].kind && expr_holds_sym(e, w->names[i].id, 0)) return HW_GROUP | HW_TEXT;
+        return HW_OWN;
+    }
+    if (lambda && e->len > HW_ARGS + 1) { w->quit = true; return HW_OWN; }
+    bool lets = p == (const void*)ray_let_fn, sets = p == (const void*)ray_set_fn;
+    int any = HW_OWN, last = HW_OWN, first = HW_OWN;
+    int kinds[HW_ARGS];
+    uint64_t key = 0;
+    for (int64_t i = lets || sets ? 2 : 1; i < e->len; i++) {
+        last = hw_walk(el[i], w, from, out);
+        if (i == 1) first = last;
+        if (i <= HW_ARGS) { kinds[i - 1] = last; key |= (uint64_t)last << (HW_KIND_BITS * (i - 1)); }
+        any |= last;
+    }
+    if (w->quit || w->whole) return HW_OWN;
+    if (lets) {
+        if (e->len != 3 || !el[1] || el[1]->type != -RAY_SYM) { w->quit = true; return HW_OWN; }
+        hw_bind(w, el[1]->i64, any, hw_given(w, from, el[2], out));
+        return any;
+    }
+    if (lambda) {
+        w->helper = true;
+        if (!out) return hw_helper(f, e, w, from, out, kinds, key, any);
+        uint64_t ge = atomic_load_explicit(&g_global_epoch, memory_order_relaxed);
+        hw_cache_t* c = &g_hw_cache[((uintptr_t)f >> 5) & 15];
+        if (!w->typed && c->fn == f && c->ge == ge && c->kinds == key && ray_env_get_global(h->i64) == f) return c->kind;
+        bool was = w->free_name;
+        w->free_name = false;
+        int k = hw_helper(f, e, w, from, out, kinds, key, any);
+        if (!w->typed && !w->concat && !w->stored && !w->quit && !w->whole && !w->free_name && ray_env_get_global(h->i64) == f) *c = (hw_cache_t){ f, ge, key, k };
+        w->free_name |= was;
+        return k;
+    }
+    if (sets && last) {
+        /* read back, the name holds the groups' values, which the value of
+         * (set tmp a) (+ tmp 1) is made of */
+        w->stored = true;
+        if (e->len == 3 && el[1] && el[1]->type == -RAY_SYM) hw_bind(w, el[1]->i64, last, NULL);
+    }
+    if (p == (const void*)ray_do_fn || sets) return last;
+    if (!any) return HW_OWN;
+    if (f->attrs & RAY_FN_ATOMIC) return HW_GROUP | (any & HW_TEXT);
+    if (ray_is_cond_fn(p) || p == (const void*)ray_try_fn) {
+        /* an arm of its own may be text where the groups' values are not */
+        for (int64_t i = ray_is_cond_fn(p) ? 2 : 1; w->typed && i < e->len; i++)
+            if (i <= HW_ARGS && !kinds[i - 1] && hw_own_text(el[i])) any |= HW_TEXT;
+        return any;
+    }
+    if (p == (const void*)ray_list_fn || p == (const void*)ray_enlist_fn) return HW_GROUP | HW_BOX | (any & HW_TEXT);
+    if (p == (const void*)ray_cast_fn) return HW_GROUP | (hw_cast_text(el[1]) ? HW_TEXT : 0);
+    if (p == (const void*)ray_til_fn || p == (const void*)ray_take_fn || p == (const void*)ray_type_fn ||
+        p == (const void*)ray_except_fn || p == (const void*)ray_dict_fn) w->whole = true;
+    if (p == (const void*)ray_concat_fn) { w->concat = true; w->whole = w->typed && !(any & HW_TEXT); }
+    switch (head_reads_of_fn(f)) {
+    case HEAD_READS_FIRST:  w->whole = !first; break;
+    case HEAD_READS_TESTED: w->whole = last != HW_OWN; break;
+    case HEAD_READS_INDEX:  w->whole = first ? !(first & HW_BOX) : hw_text_source(w, from, el[1]); break;
+    default: break;
+    }
+    return HW_GROUP | (any & HW_TEXT);
+}
+
+/* Does the output rewritten as `rw`, which the post-pass would take, call a
+ * helper that reads a group's value whole, or give through one a value that
+ * holds none, (fn [a] 7), which the post-pass has no row for?  One that
+ * holds a vector is matched to the groups there (#2137). */
+static __attribute__((noinline)) bool agg_helper_reads_whole(ray_t* rw, ray_t* tbl, ray_t** hexprs,
+                                                             const int64_t* hnames, int nh) {
+    hw_t w;
+    w.tbl = tbl; w.hexprs = hexprs; w.hnames = hnames; w.nh = nh;
+    w.typed = w.concat = false;
+    int k;
+    do {
+        w.typed = w.concat;
+        w.steps = w.nn = w.ns = 0;
+        w.whole = w.vector = w.quit = w.helper = w.free_name = w.stored = false;
+        k = hw_walk(rw, &w, 0, true);
+    } while (w.concat && !w.typed && !w.whole && !w.quit);
+    if (w.quit) return false;
+    return w.whole || (w.helper && (k == HW_OWN ? !w.vector && !(w.stored && w.free_name) : (k & HW_BOX) != 0));
+}
+
 static ray_t* agg_arith_decompose(ray_t* val_expr, ray_t* tbl,
                                   ray_t** hexprs, int64_t* hnames,
                                   int* n_hidden, int cap, bool any_agg) {
@@ -8605,10 +8861,13 @@ static ray_t* agg_arith_decompose(ray_t* val_expr, ray_t* tbl,
     int saved = *n_hidden;
     int base0 = g_agg_share_base;
     g_agg_share_base = saved;
+    g_agg_calls_helper = false;
     ray_t* rw = agg_arith_rewrite(val_expr, tbl, hexprs, hnames,
                                   n_hidden, cap, &ok, any_agg);
     g_agg_share_base = base0;
     if (rw && RAY_IS_ERR(rw)) { g_plan_oom = true; ray_error_free(rw); rw = NULL; }
+    if (RAY_UNLIKELY(g_agg_calls_helper) && ok && rw && !any_agg &&   /* #2111 */
+        agg_helper_reads_whole(rw, tbl, hexprs + saved, hnames + saved, *n_hidden - saved)) ok = 0;
     if (!ok || !rw || *n_hidden == saved) {
         *n_hidden = saved;
         if (rw) ray_release(rw);

@@ -1,0 +1,170 @@
+;; Under by:, a named helper over the groups' aggregates in which a builtin
+;; takes a group's value whole is each group's direct call, as the same body
+;; as a lambda written in place is (#2111).  The helper was called once, with
+;; the column of every group's value.
+(set T (table [k x s] (list [1 1 2 2 3] [1 2 3 4 0Nl] ["ab" "c" "de" "f" "g"])))
+(set E (fn [e] (at e 'code)))
+(set ht (fn [a] (til a)))
+(at (select {r: (ht (count x)) from: T by: k}) 'r) -- (list [0 1] [0 1] [0])
+(at (select {r: ((fn [a] (til a)) (count x)) from: T by: k}) 'r) -- (list [0 1] [0 1] [0])
+(at (select {r: (til (count x)) from: T by: k}) 'r) -- (list [0 1] [0 1] [0])
+(set h1 (fn [a] (substr "abcdefgh" a 3)))
+(at (select {r: (h1 (max x)) from: T by: k}) 'r) -- ["bcd" "def" ""]
+(at (select {r: (h1 (max x)) n: (count x) from: T by: k}) 'r) -- ["bcd" "def" ""]
+(at (select {r: (h1 (max x)) from: T where: (> x 1) by: k}) 'r) -- ["bcd" "def"]
+(at (update {r: (h1 (max x)) from: T by: k}) 'r) -- ["bcd" "bcd" "def" "def" ""]
+(set h2 (fn [s a] (substr s a 3)))
+(at (select {r: (h2 "abcdefgh" (max x)) from: T by: k}) 'r) -- ["bcd" "def" ""]
+
+(set t (table [k x s] (list [1 1 2 2 2 3] [1 2 3 4 5 6] ["ab" "c" "de" "f" "g" "h"])))
+(set D (fn [h] (map h [2 5 6])))
+(set f3 (fn [v] (in 5 v)))
+(at (select {r: (f3 (max x)) from: t by: k}) 'r) -- (D f3)
+(set f4 (fn [v] (not-in 5 v)))
+(at (select {r: (f4 (max x)) from: t by: k}) 'r) -- (D f4)
+(set fa (fn [v] (at "abcdefgh" v)))
+(at (select {r: (fa (max x)) from: t by: k}) 'r) -- (D fa)
+(set fk (fn [v] (take v 2)))
+(at (select {r: (fk (max x)) from: t by: k}) 'r) -- (D fk)
+(set fy (fn [v] (type v)))
+(at (select {r: (fy (max x)) from: t by: k}) 'r) -- (D fy)
+(set fe (fn [v] (except [1 2 6] v)))
+(at (select {r: (fe (max x)) from: t by: k}) 'r) -- (D fe)
+(set fl (fn [v] (list v 1)))
+(at (select {r: (fl (max x)) from: t by: k}) 'r) -- (D fl)
+(set fd (fn [v] (dict [a b] (list v 1))))
+(at (select {r: (fd (max x)) from: t by: k}) 'r) -- (D fd)
+(set fc (fn [v] (concat v 1)))
+(at (select {r: (fc (max x)) from: t by: k}) 'r) -- (D fc)
+;; concat of text joins cell by cell, over the groups at once
+(set fz (fn [v] (concat v "z")))
+(at (select {r: (fz (first s)) from: t by: k}) 'r) -- ["abz" "dez" "hz"]
+;; what another output or another aggregate of this one gives does not
+;; decide: a computed argument, text, before it and after it
+(set FC (list [2 1] [5 1] [6 1]))
+(at (select {a: (+ 1 (max (* x 2))) r: (fc (max x)) from: t by: k}) 'r) -- FC
+(at (select {r: (fc (max x)) a: (+ 1 (max (* x 2))) from: t by: k}) 'r) -- FC
+(at (select {a: (concat (first s) "q") r: (fc (max x)) from: t by: k}) 'r) -- FC
+(at (select {r: (fc (max x)) a: (concat (first s) "q") from: t by: k}) 'r) -- FC
+(at (select {a: (fz (first s)) r: (fc (max x)) from: t by: k}) 'r) -- FC
+(at (select {a: (fz (first s)) r: (fc (max x)) from: t by: k}) 'a) -- ["abz" "dez" "hz"]
+(at (select {r: (fc (max x)) a: (fz (first s)) from: t by: k}) 'r) -- FC
+(at (select {r: (fc (max x)) a: (fz (first s)) from: t by: k}) 'a) -- ["abz" "dez" "hz"]
+(at (select {r: (fc (max (* x 2))) from: t by: k}) 'r) -- (list [4 1] [10 1] [12 1])
+(set f2 (fn [v s] (list (concat v 1) (concat s "z"))))
+(at (select {r: (f2 (max x) (first s)) from: t by: k}) 'r) -- (list (f2 2 "ab") (f2 5 "de") (f2 6 "h"))
+(set f5 (fn [v s] (if (== s "de") (concat v 1) [0 0])))
+(at (select {r: (f5 (max x) (first s)) from: t by: k}) 'r) -- (list [0 0] [5 1] [0 0])
+;; nor does a query before it: the text query, then the numeric one
+(set cc (fn [v] (concat v v)))
+(set cg (fn [v] (cc v)))
+(at (select {r: (== (cc (first s)) (cg (first s))) from: t by: k}) 'r) -- [true true true]
+(at (select {r: (cg (max x)) from: t by: k}) 'r) -- (list [2 2] [5 5] [6 6])
+(at (select {r: (cc (max x)) from: t by: k}) 'r) -- (list [2 2] [5 5] [6 6])
+(at (select {r: (cg (first s)) from: t by: k}) 'r) -- ["abab" "dede" "hh"]
+;; text made of a group's number joins cell by cell too
+(set ci (fn [v] (concat (if (> v 2) "a" "b") "z")))
+(at (select {r: (ci (max x)) from: t by: k}) 'r) -- ["bz" "az" "az"]
+(set cs (fn [v] (concat (as 'STR v) "z")))
+(at (select {r: (cs (max x)) from: t by: k}) 'r) -- ["2z" "5z" "6z"]
+(set cf (fn [v] (concat (as 'F64 v) 1.5)))
+(at (select {r: (cf (max x)) from: t by: k}) 'r) -- (list [2.0 1.5] [5.0 1.5] [6.0 1.5])
+
+;; under an if, a try, a let, through another helper, a function handed in,
+;; a helper that calls itself
+(set gi (fn [v] (if (> v 2) (til v) 0)))
+(at (select {r: (gi (max x)) from: t by: k}) 'r) -- (D gi)
+(set gt (fn [v] (try (til (- v 5)) (fn [e] 0))))
+(at (select {r: (gt (max x)) from: t by: k}) 'r) -- (D gt)
+(set gl (fn [v] (let y (* v 2)) (in 10 y)))
+(at (select {r: (gl (max x)) from: t by: k}) 'r) -- (D gl)
+(set gh (fn [v] (f3 (+ v 0))))
+(at (select {r: (gh (max x)) from: t by: k}) 'r) -- (D gh)
+(set ap (fn [f a] (f a)))
+(at (select {r: (ap til (max x)) from: t by: k}) 'r) -- (D til)
+(at (select {r: (ap neg (max x)) from: t by: k}) 'r) -- [-2 -5 -6]
+(set gr (fn [v n] (if (> n 0) (gr v (- n 1)) (in 5 v))))
+(at (select {r: (gr (max x) 2) from: t by: k}) 'r) -- [false true false]
+;; inside a call it was one value of every group's, spread over them
+(at (select {r: (+ (max x) (f3 (max x))) from: t by: k}) 'r) -- [2 6 6]
+(at (select {r: (+ (max x) (f4 (max x))) from: t by: k}) 'r) -- [3 5 7]
+(map (fn [v] (+ v (f3 v))) [2 5 6]) -- [2 6 6]
+
+;; a value that reads no group's value
+(set h7 (fn [a] 7))
+(at (select {r: (h7 (count x)) from: t by: k}) 'r) -- [7 7 7]
+(set hs (fn [a] 'q))
+(at (select {r: (hs (count x)) from: t by: k}) 'r) -- [q q q]
+(set hc (fn [a] (+ 1 2)))
+(at (select {r: (+ 1 (hc (sum x))) from: t by: k}) 'r) -- [4 4 4]
+(at (select {r: (+ (max x) (h7 (max x))) from: t by: k}) 'r) -- [9 12 13]
+(count (select {r: (h7 (count x)) from: t where: (> x 99) by: k})) -- 0
+
+;; statements before the value run once, as in a lambda written in place
+;; (#2074); an effect in the value runs for each group
+(set z 0)
+(set he (fn [a] (set z (+ z 1)) (til a)))
+(at (select {r: (he (max x)) from: t by: k}) 'r) -- (list [0 1] [0 1 2 3 4] [0 1 2 3 4 5])
+z -- 1
+(set z 0)
+(set hv (fn [a] (til (do (set z (+ z 1)) a))))
+(at (select {r: (hv (max x)) from: t by: k}) 'r) -- (D til)
+z -- 3
+(set z 0)
+(set lv (at (select {r: ((fn [a] (til (do (set z (+ z 1)) a))) (max x)) from: t by: k}) 'r))
+z -- 3
+(set z 0)
+(set hm (fn [a] (set z (+ z 1)) (* a 2)))
+(at (select {r: (hm (max x)) from: t by: k}) 'r) -- [4 10 12]
+z -- 1
+
+;; a global the helper sets from a group's value and reads back holds the
+;; groups' values: the helper is called once, as before, here and when
+;; another helper sets it
+(set z 0)
+(set st (fn [a] (set tmp (* a 2)) (set z (+ z 1)) (+ tmp 1)))
+(at (select {r: (st (max x)) from: t by: k}) 'r) -- [5 11 13]
+(list z tmp) -- (list 1 [4 10 12])
+(set z 0)
+(set si (fn [a] (set z (+ z 1)) (set tmp (* a 3))))
+(set su (fn [a] (si a) (+ tmp 1)))
+(at (select {r: (su (max x)) from: t by: k}) 'r) -- [7 16 19]
+(at (select {r: (su (max x)) from: t by: k}) 'r) -- [7 16 19]
+(list z tmp) -- (list 2 [6 15 18])
+(set s7 (fn [a] (set tmp a) 7))
+(at (select {r: (+ 1 (s7 (max x))) from: t by: k}) 'r) -- [8 8 8]
+;; a text handed to the helper, which at picks a character of
+(set a2 (fn [s v] (at s v)))
+(at (select {r: (a2 "abcdefgh" (max x)) from: t by: k}) 'r) -- ["c" "f" "g"]
+(set a3 (fn [v] (let q "abcdefgh") (a2 q v)))
+(at (select {r: (a3 (max x)) from: t by: k}) 'r) -- ["c" "f" "g"]
+
+;; a helper is read by what its names hold now, in one query after another
+(set op neg)
+(set ho (fn [v] (op v)))
+(at (select {r: (ho (max x)) from: t by: k}) 'r) -- [-2 -5 -6]
+(at (select {r: (ho (max x)) from: t by: k}) 'r) -- [-2 -5 -6]
+(set op til)
+(at (select {r: (ho (max x)) from: t by: k}) 'r) -- (D til)
+(set ho (fn [v] (* v 3)))
+(at (select {r: (ho (max x)) from: t by: k}) 'r) -- [6 15 18]
+((fn [ho] (at (select {r: (ho (max x)) from: t by: k}) 'r)) (fn [v] (til v))) -- (D til)
+;; and in the global's sense, not a local's where the query stands
+((fn [op] (at (select {r: (ho (max x)) from: t by: k}) 'r)) neg) -- [6 15 18]
+
+;; a helper's free name that is a column too: the global's value, over the
+;; groups, or the error as before
+(set tg (table [k x G] (list [1 1 2 2 2 3] [1 2 3 4 5 6] [9 9 9 9 9 9])))
+(set G 5)
+(set hg (fn [a] (+ a G)))
+(at (select {r: (hg (sum x)) from: tg by: k}) 'r) -- [8 17 11]
+(set hw (fn [a] (+ G (til a))))
+(try (at (select {r: (hw (max x)) from: tg by: k}) 'r) E) -- 'type
+
+;; #2215: beside a helper that calls itself, and over one group
+(set T4 (table [k x] (list [1 1 2 2 3 3 4] [1 2 3 4 5 6 9])))
+(set i4 (fn [v] (in 4 v)))
+(set r4 (fn [v] (if (> 0 1) (r4 v) (in 4 v))))
+(set ct (fn [v] (first (reverse (til v)))))
+(at (select {r: (and (i4 (max x)) (r4 (max x))) from: T4 by: k}) 'r) -- [false true false false]
+(at (select {r: (or (i4 (max x)) (r4 (max x))) from: T4 where: (< x 3) by: k}) 'r) -- [false]
