@@ -40,12 +40,14 @@
 (nil? (at (at (update {from: T p: (lag l)}) 'p) 0)) -- true
 (at (at (select {from: T p: (lag l) where: (> o 1)}) 'p) 0) -- [1 2]
 (count (at (select {from: T p: (lag l) by: k}) 'p)) -- 2
-;; a LIST written as a new column under update where: or by: still
-;; raises, as on dev for any LIST there
+;; a LIST written as a new column under update where: still raises, as
+;; for any LIST there; under by: each group's lag or lead, as its direct
+;; call gives it, is boxed into its rows (#2230)
 (update {from: T p: (lag l) where: (> o 1)}) !- type
 (update {from: T p: l where: (> o 1)}) !- type
-(update {from: T p: (lag l) by: k}) !- type
-(update {from: T p: l by: k}) !- type
+(at (update {from: T p: (lag l) by: k}) 'p) -- (list null [1 2] null)
+(at (update {from: T p: (lead l) by: k}) 'p) -- (list "two" null null)
+(at (update {from: T p: l by: k}) 'p) -- (list [1 2] "two" 'three)
 
 ;; the types that answered still answer the same
 (lag (at T 'v)) -- [0Nl 10 20]
