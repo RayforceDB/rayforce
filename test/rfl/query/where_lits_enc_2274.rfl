@@ -1,0 +1,50 @@
+;; @requires: posix  (fixtures are written through a POSIX shell via .sys.exec)
+;; #2274: a where: the planner declines (an equality on a GUID column) binds
+;; the compressed columns it names.  A symbol literal in it reads at most the
+;; column of its name: 'ZZ beside a SYM column and the 'GUID of a cast bind
+;; nothing more, 'a binds column a, and eval, a helper or a table read by
+;; name still bind every column.  Every answer is the uncompressed one.
+;; Fixtures use the rf_test_encwhere_ prefix.
+(.sys.exec "rm -rf rf_test_encwhere_a rf_test_encwhere_b rf_test_encwhere_c rf_test_encwhere_u") -- 0
+(set n 65536)
+(set mk (fn [p] (table [g s a b c d e f] (list (guid n) (at ['AA 'BB 'a] (% (til n) 3)) (% (til n) 7) (rand n 1000000) (+ (* p n) (til n)) (as 'f64 (rand n 1000)) (rand n 1000000000) (as 'f64 (rand n 1000000))))))
+(set X (map mk (til 2)))
+(set wr (fn [r o] (map (fn [p] (.db.splayed.set (format "rf_test_encwhere_%/%/t" r (+ 2024.01.01 p)) (at X p) (format "rf_test_encwhere_%/.sym" r) o)) (til 2))))
+(count (wr "a" {compress: true})) -- 2
+(count (wr "b" {compress: true})) -- 2
+(count (wr "c" {compress: true})) -- 2
+(count (wr "u" {compress: false})) -- 2
+(set A (.db.parted.get "rf_test_encwhere_a/" 't))
+(set B (.db.parted.get "rf_test_encwhere_b/" 't))
+(set C (.db.parted.get "rf_test_encwhere_c/" 't))
+(set U (.db.parted.get "rf_test_encwhere_u/" 't))
+(set T 'GUID)
+(set ZS 'ZZ)
+(set G (at (at (at X 1) 'g) 7))
+
+;; each root is first read by its own measurement: a decoded column is kept
+;; between statements
+(set held (at (.mem.ts (select {from: A where: (or (== g (as T "d8fdf21f-78eb-4dca-b74e-5d41712f5668")) (== s ZS)) take: 10})) 'peak-live-bytes))
+(set lit (at (.mem.ts (select {from: B where: (or (== g (as T "d8fdf21f-78eb-4dca-b74e-5d41712f5668")) (== s 'ZZ)) take: 10})) 'peak-live-bytes))
+(<= lit (* 2 held)) -- true
+(set cast (at (.mem.ts (select {from: C where: (== g (as 'GUID "d8fdf21f-78eb-4dca-b74e-5d41712f5668"))})) 'peak-live-bytes))
+(<= cast (* 2 held)) -- true
+
+;; the answers, against the uncompressed table
+(identical (select {from: B where: (or (== g (as 'GUID "d8fdf21f-78eb-4dca-b74e-5d41712f5668")) (== s 'ZZ))}) (select {from: U where: (or (== g (as 'GUID "d8fdf21f-78eb-4dca-b74e-5d41712f5668")) (== s 'ZZ))})) -- true
+(identical (select {from: B where: (or (== g G) (== s 'AA))}) (select {from: U where: (or (== g G) (== s 'AA))})) -- true
+(identical (select {from: B where: (or (== g G) (in s ['AA 'BB]))}) (select {from: U where: (or (== g G) (in s ['AA 'BB]))})) -- true
+(identical (select {from: B where: (or (== g G) (== s 'x.y))}) (select {from: U where: (or (== g G) (== s 'x.y))})) -- true
+(identical (select {from: B where: (or (== g G) (> 'a 5))}) (select {from: U where: (or (== g G) (> 'a 5))})) -- true
+(identical (select {from: B where: (or (== g G) (in 'a [1 2]))}) (select {from: U where: (or (== g G) (in 'a [1 2]))})) -- true
+(identical (select {from: B where: (or (== g G) (> (first (eval 'c)) -1))}) (select {from: U where: (or (== g G) (> (first (eval 'c)) -1))})) -- true
+(identical (select {from: B where: (or (== g G) (> (first (eval (as 'sym "c"))) -1))}) (select {from: U where: (or (== g G) (> (first (eval (as 'sym "c"))) -1))})) -- true
+(set hc (fn [x] (> x 100000)))
+(identical (select {from: B where: (or (== g G) (hc c))}) (select {from: U where: (or (== g G) (hc c))})) -- true
+(set TB B)
+(identical (select {from: B where: (or (== g G) (> (count (at TB 'c)) 0))}) (select {from: U where: (or (== g G) (> (count (at TB 'c)) 0))})) -- true
+(identical (select {from: B where: (or (== g G) (like (as 'STR s) "A*"))}) (select {from: U where: (or (== g G) (like (as 'STR s) "A*"))})) -- true
+;; 'a reads column a, an I64, as on the uncompressed table
+(select {from: B where: (or (== g G) (== s 'a))}) !- type
+(select {from: U where: (or (== g G) (== s 'a))}) !- type
+(.sys.exec "rm -rf rf_test_encwhere_a rf_test_encwhere_b rf_test_encwhere_c rf_test_encwhere_u") -- 0

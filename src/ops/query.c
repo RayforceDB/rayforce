@@ -26140,29 +26140,51 @@ static bool expr_reads_named_columns_only(ray_t* e, ray_t* tbl) {
 
 /* Bind the columns of `tbl` as query locals for evaluating exprs[0..n): every
  * plain column, as always, and an encoded one only when some expression names
- * it (collect_col_refs_set) and no expression can reach a column otherwise
- * (expr_reads_named_columns_only), so the evaluation decodes just the columns
- * it reads.  NULL, or the owned error of a column that fails to materialize
+ * it (collect_col_refs_set, and a symbol literal's name, collect_sym_lits) and
+ * no expression can reach a column otherwise (expr_reads_named_columns_only,
+ * or its RN_LITS | RN_CALLS rule where a symbol literal declined that), so
+ * the evaluation decodes just the columns it reads.  NULL, or the owned error of a column that fails to materialize
  * (or of the scratch carve).  The caller has pushed the query scope. */
+static int collect_sym_lits(ray_t* e, int64_t* out, int max, int n);
+static int64_t count_sym_lits(ray_t* e);
 static ray_t* bind_referenced_columns(ray_t* tbl, ray_t* const* exprs, int64_t n) {
     int64_t nc = ray_table_ncols(tbl);
     ray_t* refs_hdr = NULL;
     int64_t* refs = NULL;
     int n_refs = -1;                          /* collected on the first encoded slot */
     bool narrow = true;
+    bool lits = false;                        /* judged with the symbol literals as data */
     for (int64_t c = 0; c < nc; c++) {
         int64_t cn = ray_table_col_name(tbl, c);
         if (narrow && ray_table_get_col_enc_idx(tbl, c)) {
             if (n_refs < 0) {
                 for (int64_t e = 0; e < n && narrow; e++)
                     narrow = expr_reads_named_columns_only(exprs[e], tbl);
+                /* A symbol literal, 'ZZ beside a SYM column or the 'GUID
+                 * of a cast, is judged as projection pushdown judges it
+                 * (#1746): it reads at most the column it names, which is
+                 * bound, and every call is to a builtin known by identity,
+                 * so eval, a helper or a table reached by name still binds
+                 * every column (#2274) */
+                if (!narrow) {
+                    narrow = lits = true;
+                    for (int64_t e = 0; e < n && narrow; e++)
+                        narrow = expr_reads_named_columns_only_at(exprs[e], NULL, RN_LITS | RN_CALLS);
+                }
             }
             if (narrow && n_refs < 0) {
-                refs = (int64_t*)scratch_alloc(&refs_hdr, (size_t)nc * sizeof(int64_t));
+                int64_t cap = nc;
+                for (int64_t e = 0; lits && e < n; e++) cap += count_sym_lits(exprs[e]);
+                if (cap > INT32_MAX) cap = INT32_MAX;
+                refs = (int64_t*)scratch_alloc(&refs_hdr, (size_t)cap * sizeof(int64_t));
                 if (!refs) return ray_error("oom", NULL);
                 n_refs = 0;
                 for (int64_t e = 0; e < n; e++)
                     n_refs = collect_col_refs_set(exprs[e], tbl, refs, (int)nc, n_refs);
+                for (int64_t e = 0; lits && e < n; e++)
+                    n_refs = collect_sym_lits(exprs[e], refs, (int)cap, n_refs);
+                /* full: a name may have been dropped, so every column */
+                if (lits && n_refs >= cap) narrow = false;
             }
             bool named = !narrow;
             for (int i = 0; i < n_refs && !named; i++) named = refs[i] == cn;
