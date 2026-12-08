@@ -147,7 +147,14 @@ is the column; a user's global, an alias of a builtin included
 (`(set rv reverse)`), stays hidden by a column of its name
 ([#2070](https://github.com/RayforceDB/rayforce/issues/2070)); and a
 parameter or `let` of the name is what it holds, called as the head
-([#2072](https://github.com/RayforceDB/rayforce/issues/2072)):
+([#2072](https://github.com/RayforceDB/rayforce/issues/2072)), and a
+select or update without `by:` answers as it does over a table without
+that column: with a column `pq`, `((fn [pq] (select {r: (pq n) from: t})) reverse)`
+reverses the whole column `n`. Not so when the query uses a function
+written elsewhere, the one `pq` holds included, that is recursive or whose
+body has a name, other than its parameters, that the caller has a local
+for: that query calls `pq` row by row where it did before
+([#2370](https://github.com/RayforceDB/rayforce/issues/2370)):
 
 ```lisp
 (set t (table [n g reverse] (list [1 2 3] ['p 'q 'p] [10 20 30])))
