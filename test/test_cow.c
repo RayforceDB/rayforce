@@ -737,6 +737,35 @@ static test_result_t test_cow_plan_fail_write(void) {
     PASS();
 }
 
+/* A helper whose if a select may write in place (#2203), with a function
+ * under an aggregate (#2328): a failed allocation anywhere answers the answer or `oom` and keeps
+ * nothing. */
+static test_result_t test_cow_if_twin_fail(void) {
+    static const char* const setup[] = {
+        "(set Tw (table [x] (list [11 23 32 45])))",
+        "(set gw +)",
+        "(set fw (list + neg))",
+        "(set w3 (fn [x] (if (== 1 (count (at fw 0))) x 0)))",
+        "(set w4 (fn [x] (if (> (max x) 3) (+ x 1) (count gw))))",
+        "(w3 [1 2])", "(w4 [1 2])",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
+        ray_t* r = ray_eval_str(setup[i]);
+        TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+        ray_release(r);
+    }
+    static const char* const qs[] = {
+        "(select {r: (w3 x) from: Tw})",
+        "(select {r: (w4 x) from: Tw})",
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++) if (take_sweep_one(qs[i], false) <= 0) bad++;
+    ray_t* z = ray_eval_str("(do (set Tw 0) (set gw 0) (set fw 0) (set w3 0) (set w4 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    TEST_ASSERT_FMT(bad == 0, "%d queries answered other than the answer or oom keeping nothing", bad);
+    PASS();
+}
+
 /* The consuming `_take` writes in the overwrite form (#1864), a site of
  * each file that has one and that a query reaches: on a failure the input
  * is released, never kept, and the answer is the answer or `oom`. */
@@ -1005,6 +1034,7 @@ const test_entry_t cow_entries[] = {
     { "cow/take_sites_fail", test_cow_take_sites_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/by_compound_fail", test_cow_by_compound_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/in_by_fail", test_cow_in_by_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/if_twin_fail", test_cow_if_twin_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail", test_cow_plan_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail_write", test_cow_plan_fail_write, cow_rt_setup, cow_rt_teardown },
     { "cow/take_forms_fail", test_cow_take_forms_fail, cow_setup, cow_teardown },
