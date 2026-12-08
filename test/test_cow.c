@@ -502,6 +502,12 @@ static test_result_t test_cow_by_compound_fail(void) {
         "(select {s: (- (max v) (min v)) from: T8 where: (> v 1) by: g})",
         "(select {r: (neg (sum v)) s: (pl8 (max v)) from: T8 where: (> v 1) by: g})",
         "(select {r: (neg (sum v)) s: (hh8 (max v) (min v)) from: T8 where: (> v 1) by: g})",
+        /* a where: that keeps no row (#2286) */
+        "(select {r: (neg (sum v)) s: (pl8 (max v)) from: T8 where: (> v 100) by: g})",
+        "(select {r: (neg (sum v)) from: T8 where: (> v 100) by: g})",
+        "(select {r: (pl8 (sum v)) from: T8 where: (> v 100) by: g})",
+        "(select {a: (sum v) r: (+ (neg (sum v)) (abs (max v))) from: T8 where: (> v 100) by: g})",
+        "(select {r: (neg (sum v)) s: (hh8 (max v) (min v)) from: T8 where: (> v 100) by: [g h]})",
     };
     for (size_t i = 0; i < sizeof qs / sizeof *qs; i++)
         TEST_ASSERT_FMT(take_sweep_one(qs[i], false) > 0, "%s: an allocation failure answered other than the answer or oom keeping nothing", qs[i]);

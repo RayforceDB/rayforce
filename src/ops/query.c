@@ -7267,6 +7267,11 @@ static __attribute__((noinline, cold)) bool agg_head_reads_group_args(ray_t** el
     }
     return reads_group;
 }
+/* Set when agg_arith_rewrite gave up because an allocation failed, not
+ * because the expression is ineligible: a caller that must not read an
+ * oom as "not decomposable" clears it first and reads it after. */
+static _Thread_local bool g_agg_arith_oom;
+
 static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
                                 ray_t** hexprs, int64_t* hnames,
                                 int* n_hidden, int cap, int* ok, bool any_agg) {
@@ -7351,7 +7356,7 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
             { *ok = 0; return NULL; }
     }
     ray_t* out = ray_list_new(0);
-    if (!out || RAY_IS_ERR(out)) { ray_error_free(out); *ok = 0; return NULL; }   /* NULL: ineligible, the error is not returned */
+    if (!out || RAY_IS_ERR(out)) { ray_error_free(out); g_agg_arith_oom = true; *ok = 0; return NULL; }   /* NULL: ineligible, the error is not returned */
     for (int64_t i = 0; i < n && *ok; i++) {
         ray_t* child = el[i];
         ray_t* rep = NULL;
@@ -7362,7 +7367,7 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
             rep_owned = 1;
             /* a hidden name that failed to allocate: ineligible, never an
              * element of the rewrite */
-            if (rep && RAY_IS_ERR(rep)) { ray_error_free(rep); rep = NULL; *ok = 0; }
+            if (rep && RAY_IS_ERR(rep)) { ray_error_free(rep); rep = NULL; g_agg_arith_oom = true; *ok = 0; }
         } else if (child && child->type == -RAY_SYM &&
                    !(child->attrs & ATTR_QUOTED) && i > 0) {
             /* bare symbol argument: a table column reference outside an
@@ -7377,7 +7382,7 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
         }
         if (*ok && rep) {
             ray_t* grown = ray_list_append(out, rep);   /* a failed append leaves out */
-            if (!grown || RAY_IS_ERR(grown)) { ray_error_free(grown); *ok = 0; }
+            if (!grown || RAY_IS_ERR(grown)) { ray_error_free(grown); g_agg_arith_oom = true; *ok = 0; }
             else out = grown;
         }
         if (rep_owned && rep) ray_release(rep);
@@ -7397,6 +7402,7 @@ static ray_t* agg_arith_decompose(ray_t* val_expr, ray_t* tbl,
     int saved = *n_hidden;
     ray_t* rw = agg_arith_rewrite(val_expr, tbl, hexprs, hnames,
                                   n_hidden, cap, &ok, any_agg);
+    if (rw && RAY_IS_ERR(rw)) g_agg_arith_oom = true;
     if (!ok || !rw || *n_hidden == saved) {
         *n_hidden = saved;
         if (rw && !RAY_IS_ERR(rw)) ray_release(rw);
@@ -28811,8 +28817,8 @@ static ray_t* select_strip_key_projections(ray_t* dict) {
     ray_t* ck = ray_vec_new(RAY_SYM, nd - n_drop);
     ray_t* cv = ray_list_new((int32_t)(nd - n_drop));
     if (!ck || RAY_IS_ERR(ck) || !cv || RAY_IS_ERR(cv)) {
-        if (ck && !RAY_IS_ERR(ck)) ray_release(ck);
-        if (cv && !RAY_IS_ERR(cv)) ray_release(cv);
+        if (ck && RAY_IS_ERR(ck)) ray_error_free(ck); else if (ck) ray_release(ck);
+        if (cv && RAY_IS_ERR(cv)) ray_error_free(cv); else if (cv) ray_release(cv);
         return ray_error("oom", NULL);
     }
     for (int64_t i = 0; i < nd && cv && !RAY_IS_ERR(cv); i++) {
@@ -30068,8 +30074,8 @@ static ray_t* select_dict_with_from(ray_t* dict, ray_t* tbl) {
     ray_t* ck = ray_vec_new(RAY_SYM, nd);
     ray_t* cv = ray_list_new((int32_t)nd);
     if (!ck || RAY_IS_ERR(ck) || !cv || RAY_IS_ERR(cv)) {
-        if (ck && !RAY_IS_ERR(ck)) ray_release(ck);
-        if (cv && !RAY_IS_ERR(cv)) ray_release(cv);
+        if (ck && RAY_IS_ERR(ck)) ray_error_free(ck); else if (ck) ray_release(ck);
+        if (cv && RAY_IS_ERR(cv)) ray_error_free(cv); else if (cv) ray_release(cv);
         return ray_error("oom", NULL);
     }
     for (int64_t i = 0; i < nd && cv && !RAY_IS_ERR(cv); i++) {
@@ -30367,8 +30373,13 @@ static ray_t* select_zero_rows_run(ray_t* dict, ray_t* tbl, const int64_t* syms,
     ray_release(rows);
     if (pd && !RAY_IS_ERR(pd) && skip >= 0) {   /* the clause `skip` left out */
         ray_t* key = ray_sym(skip);
-        pd = key && !RAY_IS_ERR(key) ? ray_dict_remove(pd, key) : pd;
-        if (key && !RAY_IS_ERR(key)) ray_release(key);
+        if (!key || RAY_IS_ERR(key)) {   /* the clause stays: not the run */
+            ray_release(pd);
+            pd = key ? key : ray_error("oom", NULL);
+        } else {
+            pd = ray_dict_remove(pd, key);
+            ray_release(key);
+        }
     }
     if (!pd || RAY_IS_ERR(pd)) { if (pd) empty_probe_err_drop(pd); return NULL; }
     ray_t* r = kind == NOROWS_UPDATE ? ray_update(&pd, 1)
@@ -43492,12 +43503,17 @@ by_dict_done:
                 if (is_simple_cd) { has_cd_output = 1; continue; }
                 if (n_compound < n_out_max) {
                     int h_before = n_hidden_aggs;
+                    g_agg_arith_oom = false;
                     ray_t* rw = try_decompose_agg_arith(
                         expr, tbl, hidden_agg_exprs, hidden_agg_names,
                         &n_hidden_aggs, (int)hidden_max);
-                    if (rw) {
-                        if (!(compound_rw = select_owned_rw(own, n_out_max))) {
-                            ray_release(rw);
+                    /* out of memory, not ineligible: the other routes
+                     * answer otherwise (a LIST column over no rows) */
+                    bool rw_oom = g_agg_arith_oom || (rw && RAY_IS_ERR(rw));
+                    g_agg_arith_oom = false;
+                    if (rw || rw_oom) {
+                        if (rw_oom || !(compound_rw = select_owned_rw(own, n_out_max))) {
+                            if (rw && RAY_IS_ERR(rw)) ray_error_free(rw); else if (rw) ray_release(rw);
                             ray_graph_free(g); ray_release(tbl);
                             scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv);
                             return ray_error("oom", NULL);
