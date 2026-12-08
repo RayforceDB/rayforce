@@ -1869,6 +1869,35 @@ static ray_t* hxd_grow(ray_t* d, int64_t cap, int64_t slots) {
     return nd;
 }
 
+/* Enter entry e (its row and group already in erow / egid) in the table of
+ * the delta laid out at w, which has room: a group's first entry takes a
+ * slot, a later one joins its chain. */
+static inline void hxd_place(int64_t* w, int64_t e, int64_t gid) {
+    int64_t* tab = hxd_tab(w);
+    int64_t s;
+    if (w[4]) {
+        s = gid;
+        if (tab[s * 4] == 0) {
+            tab[s * 4] = gid + 1; tab[s * 4 + 1] = e; tab[s * 4 + 2] = e; tab[s * 4 + 3] = 1;
+            w[3]++;
+            return;
+        }
+    } else {
+        s = hxd_slot(w, gid);
+        if (s < 0) {
+            uint64_t m = (uint64_t)w[2];
+            uint64_t t = mix64((uint64_t)gid) & m;
+            while (tab[t * 4] != 0) t = (t + 1) & m;
+            tab[t * 4] = gid + 1; tab[t * 4 + 1] = e; tab[t * 4 + 2] = e; tab[t * 4 + 3] = 1;
+            w[3]++;
+            return;
+        }
+    }
+    hxd_enext(w)[tab[s * 4 + 2]] = (uint32_t)e;
+    tab[s * 4 + 2] = e;
+    tab[s * 4 + 3]++;
+}
+
 static inline uint64_t hxd_pow2(uint64_t n) {
     uint64_t p = 64;
     while (p < n) p <<= 1;
@@ -1903,32 +1932,9 @@ static bool hxd_add(ray_index_t* ix, int64_t gid, int64_t row, int64_t hint) {
         w = hxd_w(d);
     }
     int64_t e = w[0]++;
-    uint32_t* enext = hxd_enext(w);
     hxd_erow(w)[e] = (uint32_t)row;
     hxd_egid(w)[e] = (uint32_t)gid;
-    int64_t* tab = hxd_tab(w);
-    int64_t s;
-    if (w[4]) {
-        s = gid;
-        if (tab[s * 4] == 0) {
-            tab[s * 4] = gid + 1; tab[s * 4 + 1] = e; tab[s * 4 + 2] = e; tab[s * 4 + 3] = 1;
-            w[3]++;
-            return true;
-        }
-    } else {
-        s = hxd_slot(w, gid);
-        if (s < 0) {
-            uint64_t m = (uint64_t)w[2];
-            uint64_t t = mix64((uint64_t)gid) & m;
-            while (tab[t * 4] != 0) t = (t + 1) & m;
-            tab[t * 4] = gid + 1; tab[t * 4 + 1] = e; tab[t * 4 + 2] = e; tab[t * 4 + 3] = 1;
-            w[3]++;
-            return true;
-        }
-    }
-    enext[tab[s * 4 + 2]] = (uint32_t)e;
-    tab[s * 4 + 2] = e;
-    tab[s * 4 + 3]++;
+    hxd_place(w, e, gid);
     return true;
 }
 
@@ -6311,7 +6317,8 @@ static void hx_key_words(ray_t* v, int64_t r0, int64_t r1, uint64_t* kw, int8_t*
  * numeric column (a SYM or STR null is left out, as the builder leaves it
  * out; GUID's index keys the zero guid like any value), row ids past a
  * narrow table's width, a malformed payload, OOM. */
-static bool hash_extend(ray_index_t* ix, ray_t* v, int64_t n0, int64_t n1) {
+static bool hash_extend(ray_index_t* ix, ray_t* v, int64_t n0, int64_t n1,
+                        bool undoable, bool* oom) {
     if (ix->kind != RAY_IDX_HASH || ix->built_for_len != n0 || n1 < n0) return false;
     ray_t* gkeys = ix->u.hash.gkeys;
     ray_t* offs  = ix->u.hash.offs;
@@ -6344,7 +6351,7 @@ static bool hash_extend(ray_index_t* ix, ray_t* v, int64_t n0, int64_t n1) {
     if ((uint64_t)ncap > (SIZE_MAX - KW_BLK * 9) / per_group) return false;
     ray_t* sc_hdr = NULL;
     int64_t* nkw = (int64_t*)scratch_alloc(&sc_hdr, (size_t)ncap * per_group + KW_BLK * 9);
-    if (!nkw) return false;
+    if (!nkw) { *oom = true; return false; }
     int64_t* nrow = nkw + ncap;
     uint32_t* narrow = (uint32_t*)(nrow + ncap);
     uint64_t* kwb = (uint64_t*)(narrow + ncap + (ncap & 1));   /* 8-aligned */
@@ -6353,7 +6360,10 @@ static bool hash_extend(ray_index_t* ix, ray_t* v, int64_t n0, int64_t n1) {
     int64_t na = 0;
     bool repeat = false;
     bool ok = true;
-    bool fold_failed = false;   /* OOM folding: keep the delta, stop trying */
+    /* OOM folding: keep the delta, stop trying.  An extension that may be
+     * undone (undoable: ray_index_write_extend) folds nothing, as a fold
+     * re-lays the CSR. */
+    bool fold_failed = undoable;
     int64_t dn = ray_index_hash_delta_rows(ix);
     int64_t due = hxd_due_at(ix, 0);
     const ray_t* tab = ix->u.hash.table;
@@ -6434,7 +6444,7 @@ static bool hash_extend(ray_index_t* ix, ray_t* v, int64_t n0, int64_t n1) {
                     if (hint < 4096) hint = 4096;
                     if (hint > due - dn + 1) hint = due - dn + 1;
                     HX_DELTA_SYNC();
-                    if (!hxd_add(ix, g_hit, r, hint)) { ok = false; break; }
+                    if (!hxd_add(ix, g_hit, r, hint)) { ok = false; *oom = true; break; }
                     HX_DELTA_LOAD();
                 }
                 /* Fold as soon as the delta is due, not at the end: one
@@ -6444,7 +6454,7 @@ static bool hash_extend(ray_index_t* ix, ray_t* v, int64_t n0, int64_t n1) {
                  * either way. */
                 if (++dn > due && !fold_failed) {
                     HX_DELTA_SYNC();
-                    if (!hx_commit_groups(ix, nkw, nrow, narrow, na)) { ok = false; break; }
+                    if (!hx_commit_groups(ix, nkw, nrow, narrow, na)) { ok = false; *oom = true; break; }
                     na = 0;
                     fold_failed = !hx_fold(ix, true);
                     ng0 = ix->u.hash.n_groups;
@@ -6461,7 +6471,7 @@ static bool hash_extend(ray_index_t* ix, ray_t* v, int64_t n0, int64_t n1) {
             if (na == ncap) { ok = false; break; }
             /* keep the table at most half full */
             if ((uint64_t)(ng0 + na + 1) * 2 > mask + 1) {
-                if (!hx_table_grow(ix, gk, ng0, nkw, na)) { ok = false; break; }
+                if (!hx_table_grow(ix, gk, ng0, nkw, na)) { ok = false; *oom = true; break; }
                 tab = ix->u.hash.table;
                 tabd = ray_data((ray_t*)tab);
                 tab32 = tab->type == RAY_I32;
@@ -6480,7 +6490,7 @@ static bool hash_extend(ray_index_t* ix, ray_t* v, int64_t n0, int64_t n1) {
     HX_DELTA_SYNC();
 #undef HX_DELTA_LOAD
 #undef HX_DELTA_SYNC
-    if (ok) ok = hx_commit_groups(ix, nkw, nrow, narrow, na);
+    if (ok && !hx_commit_groups(ix, nkw, nrow, narrow, na)) { ok = false; *oom = true; }
     scratch_free(sc_hdr);
     if (!ok) return false;
     ix->built_for_len   = n1;
@@ -6524,7 +6534,7 @@ void ray_index_append_extend(ray_t* v, ray_t* idx, int64_t n0) {
     if (!v || RAY_IS_ERR(v) || !ray_is_vec(v) ||
         (v->attrs & (RAY_ATTR_SLICE | RAY_ATTR_HAS_INDEX)) ||
         ray_index_payload(idx)->parent_type != v->type ||
-        !hash_extend(ray_index_payload(idx), v, n0, v->len)) {
+        !hash_extend(ray_index_payload(idx), v, n0, v->len, false, &(bool){false})) {
         ray_release(idx);
         return;
     }
@@ -6535,23 +6545,168 @@ void ray_index_append_extend(ray_t* v, ray_t* idx, int64_t n0) {
  * followed by appended rows: a copy of the index, extended over the tail.
  * Without an index the result is a plain vector, as every concat result was
  * before the carry. */
-void ray_index_carry_append(ray_t* src, ray_t* dst) {
-    if (!src || RAY_IS_ERR(src) || !dst || RAY_IS_ERR(dst)) return;
-    if (!ray_is_vec(dst) || dst->type != src->type || dst->len < src->len) return;
-    if (dst->attrs & (RAY_ATTR_SLICE | RAY_ATTR_HAS_INDEX)) return;
-    if (!idx_find_fresh(src)) return;
+ray_err_t ray_index_carry_append(ray_t* src, ray_t* dst) {
+    if (!src || RAY_IS_ERR(src) || !dst || RAY_IS_ERR(dst)) return RAY_OK;
+    if (!ray_is_vec(dst) || dst->type != src->type || dst->len < src->len) return RAY_OK;
+    if (dst->attrs & (RAY_ATTR_SLICE | RAY_ATTR_HAS_INDEX)) return RAY_OK;
+    if (!idx_find_fresh(src)) return RAY_OK;
     int8_t t = src->type;
-    if (t == RAY_F32 || t == RAY_F64) return;
-    if (t == RAY_SYM && ray_sym_vec_domain(src) != ray_sym_vec_domain(dst)) return;
+    if (t == RAY_F32 || t == RAY_F64) return RAY_OK;
+    if (t == RAY_SYM && ray_sym_vec_domain(src) != ray_sym_vec_domain(dst)) return RAY_OK;
     ray_index_t* sx = ray_index_payload(src->index);
-    if (!sx->u.hash.table || !sx->u.hash.gkeys || !sx->u.hash.offs || !sx->u.hash.rows) return;
+    if (!sx->u.hash.table || !sx->u.hash.gkeys || !sx->u.hash.offs || !sx->u.hash.rows) return RAY_OK;
     ray_t* idx = hash_index_copy(sx);
-    if (!idx) return;
-    if (!hash_extend(ray_index_payload(idx), dst, src->len, dst->len)) {
+    if (!idx) return RAY_ERR_OOM;
+    bool oom = false;
+    if (!hash_extend(ray_index_payload(idx), dst, src->len, dst->len, false, &oom)) {
         ray_release(idx);
-        return;
+        return oom ? RAY_ERR_OOM : RAY_OK;
     }
     attach_finalize(dst, idx);
+    return RAY_OK;
+}
+
+/* ---- An index kept through a write that may be undone (#2327) ----------- */
+
+/* Put the saved state of hash index ix back: the groups, keys and delta
+ * entries an extension added are cut off, so the index answers for the
+ * rows it was built for.  An extension only adds (tx folds nothing): a new
+ * group's slot, a new group's key, offset and row at the CSR's end, a delta
+ * entry at its end.  Linear probing places a slot only in a free one, so
+ * clearing the added groups' slots leaves the others where a probe finds
+ * them.  A slot table the extension grew stays: hx_table_grow lays the
+ * groups in their order, the kept ones before the added, so clearing the
+ * added leaves every kept probe whole; only the capacity differs.  The
+ * delta's table is laid again from the entries kept.  Allocates nothing. */
+static void hx_undo(ray_index_t* ix, ray_index_keep_t* k) {
+    ray_t* tab = ix->u.hash.table;
+    for (int64_t s = 0; s < tab->len; s++)
+        if (hx_get(tab, s) > k->ng) hx_set(tab, s, 0);
+    ix->u.hash.gkeys->len = k->ng;
+    ix->u.hash.offs->len  = k->ng + 1;
+    ix->u.hash.rows->len  = k->nk;
+    ix->u.hash.n_groups   = k->ng;
+    ix->u.hash.n_keys     = k->nk;
+    ray_t* d = ray_index_hash_delta(ix);
+    if (d && !k->had_delta) {
+        ray_release(d);
+        *ray_index_delta_slot(ix) = NULL;
+    } else if (d) {
+        int64_t* w = hxd_w(d);
+        memset(hxd_tab(w), 0, (size_t)(w[2] + 1) * 4 * sizeof(int64_t));
+        w[0] = k->dn;
+        w[3] = 0;
+        const uint32_t* egid = hxd_egid(w);
+        for (int64_t e = 0; e < k->dn; e++) hxd_place(w, e, (int64_t)egid[e]);
+    }
+    ix->markers         = k->markers;
+    ix->u.hash.order_sym = k->order_sym;
+    ix->built_for_len   = k->n0;
+}
+
+void ray_index_write_take_slow(ray_t* v, ray_index_keep_t* k) {
+    ray_t* idx = v->index;
+    /* Detached as vec_drop_index_inplace detaches it, its reference (none
+     * for a mapped one) moving to k.  The saved aux holds no reference. */
+    memcpy(v->aux, ray_index_payload(idx)->saved_aux, 16);
+    v->attrs &= (uint8_t)~RAY_ATTR_HAS_INDEX;
+    k->idx = idx;
+    k->ext = NULL;
+    k->grown = false;
+    k->cells = false;
+    k->n0 = v->len;
+}
+
+ray_err_t ray_index_write_extend_slow(ray_t* v, ray_index_keep_t* k) {
+    ray_t* idx = k->idx;
+    ray_index_t* sx = ray_index_payload(idx);
+    if (v->len == k->n0) { k->ext = idx; return RAY_OK; }   /* no row added */
+    /* what an in-place append keeps (ray_index_append_take); any other
+     * index is dropped at the commit, as an append drops it */
+    if (v->type == RAY_STR || sx->kind != RAY_IDX_HASH || sx->parent_type != v->type ||
+        sx->built_for_len != k->n0 || (v->attrs & RAY_ATTR_SLICE) ||
+        !sx->u.hash.table || !sx->u.hash.gkeys || !sx->u.hash.offs || !sx->u.hash.rows)
+        return RAY_OK;
+    bool own = idx->mmod != 1 && !(sx->markers & RAY_MARK_MMAP) &&
+               ray_atomic_load(&idx->rc) == 1 &&
+               hx_sole(sx->u.hash.table) && hx_sole(sx->u.hash.gkeys) &&
+               hx_sole(sx->u.hash.offs) && hx_sole(sx->u.hash.rows) &&
+               (!ray_index_hash_delta(sx) || hx_sole(ray_index_hash_delta(sx)));
+    ray_t* ext = own ? idx : hash_index_copy(sx);
+    if (!ext) return RAY_ERR_OOM;
+    ray_index_t* ix = ray_index_payload(ext);
+    ray_t* d = ray_index_hash_delta(ix);
+    k->ng = ix->u.hash.n_groups;
+    k->nk = ix->u.hash.n_keys;
+    k->had_delta = d != NULL;
+    k->dn = d ? hxd_w(d)[0] : 0;
+    k->markers = ix->markers;
+    k->order_sym = ix->u.hash.order_sym;
+    bool oom = false;
+    if (hash_extend(ix, v, k->n0, v->len, true, &oom)) { k->ext = ext; k->grown = true; return RAY_OK; }
+    /* not extended: the index as it was, dropped at the commit (a null in
+     * a numeric column) or put back with the rows (OOM) */
+    if (own) hx_undo(ix, k);
+    else ray_release(ext);
+    return oom ? RAY_ERR_OOM : RAY_OK;
+}
+
+/* Attach idx to v without writing a shared snapshot: a shared or mapped
+ * index whose saved aux is not v's is dropped instead. */
+static void write_reattach(ray_t* v, ray_t* idx) {
+    ray_index_t* ix = ray_index_payload(idx);
+    bool mapped = idx->mmod == 1;
+    if (memcmp(ix->saved_aux, v->aux, 16) != 0) {
+        if (mapped || (ix->markers & RAY_MARK_MMAP) || ray_atomic_load(&idx->rc) > 1) {
+            if (!mapped) ray_release(idx);
+            return;
+        }
+        memcpy(ix->saved_aux, v->aux, 16);
+    }
+    v->index = idx;
+    if (!(v->attrs & RAY_ATTR_HAS_LINK) && v->type != RAY_STR && v->type != RAY_SYM)
+        v->_idx_pad = NULL;
+    v->attrs |= RAY_ATTR_HAS_INDEX;
+}
+
+void ray_index_write_restore_slow(ray_t* v, ray_index_keep_t* k) {
+    ray_t* idx = k->idx;
+    if (k->ext && k->ext != idx) ray_release(k->ext);      /* a private copy, extended */
+    else if (k->grown) hx_undo(ray_index_payload(idx), k);
+    k->ext = NULL;
+    k->grown = false;
+    k->idx = NULL;
+    write_reattach(v, idx);
+}
+
+void ray_index_write_commit_slow(ray_t* v, ray_index_keep_t* k) {
+    ray_t* idx = k->idx;
+    ray_t* ext = k->cells ? NULL : k->ext;
+    if (k->ext && k->ext != idx && !ext) ray_release(k->ext);
+    bool grown = k->grown;
+    k->idx = k->ext = NULL;
+    k->grown = false;
+    if (ext && ext != idx && idx->mmod != 1) ray_release(idx);
+    if (!ext) {                       /* dropped, as the write drops it */
+        if (idx->mmod != 1) ray_release(idx);
+        return;
+    }
+    ray_index_t* ix = ray_index_payload(ext);
+    if (ext != idx) {
+        memcpy(ix->saved_aux, v->aux, 16);
+        ix->saved_attrs = v->attrs & RAY_ATTR_HAS_NULLS;
+        v->index = ext;
+        if (!(v->attrs & RAY_ATTR_HAS_LINK) && v->type != RAY_STR && v->type != RAY_SYM)
+            v->_idx_pad = NULL;
+        v->attrs |= RAY_ATTR_HAS_INDEX;
+    } else {
+        write_reattach(v, ext);
+        if (!(v->attrs & RAY_ATTR_HAS_INDEX)) return;
+    }
+    /* the fold the extension put off, as an append folds a due delta, on
+     * the index it extended (its own); one that fails keeps the delta,
+     * which is complete */
+    if (grown && ray_index_hash_delta_rows(ix) > hxd_due_at(ix, 0)) (void)hx_fold(ix, true);
 }
 
 /* ---- Lazy in-memory HASH (index policy) ----------------------------------

@@ -3289,16 +3289,15 @@ static int64_t rb_eval_i64(const char* e) {
 /* ---- Test: a failed in-place insert or upsert leaves the key's index right ----
  * An in-place insert appends column by column, and the append of an indexed
  * key extends its hash over the new rows.  When a later column's append
- * then fails, the rollback truncates every column and must drop that
- * extension, or the index would cover rows that are gone.  Fail each
+ * then fails, the rollback truncates every column and puts the index back
+ * as it was, or it would cover rows that are gone (#2327).  Fail each
  * allocation of a 200-row insert, and of a 200-row upsert whose I32 payload
  * takes the row-at-a-time path (its rollback is upsert_rollback_appends),
  * in turn: 200 rows outgrow both columns' capacity, so the value column's
  * growth can fail after the key's index was extended.  After a failure the
  * key has its 100 rows, or all of them when only the call's result could
- * not be allocated; either way it is unindexed or indexed over exactly its
- * rows, and find agrees with the plain column.  Some failure must be the
- * rollback dropping an extended index.  The call is parsed once and only
+ * not be allocated; either way it is indexed over exactly its rows, and
+ * find agrees with the plain column.  The call is parsed once and only
  * its evaluation fails allocations. */
 static test_result_t test_eval_insert_upsert_rollback_index(void) {
     const char* reset = "(set _rt (table ['k 'v] (list (.idx.hash (til 100)) (til 100))))";
@@ -3340,7 +3339,7 @@ static test_result_t test_eval_insert_upsert_rollback_index(void) {
                 int64_t len = rb_eval_i64("(at (.idx.info (at _rt 'k)) 'length)");
                 TEST_ASSERT_FMT(len == n, "case %zu, allocation %lld: the index covers %lld of %lld rows",
                                 c, (long long)nth, (long long)len, (long long)n);
-            } else if (err && n == 100) {
+            } else {
                 dropped++;
             }
             if (err) failed++;
@@ -3349,7 +3348,7 @@ static test_result_t test_eval_insert_upsert_rollback_index(void) {
         }
         ray_release(op);
         TEST_ASSERT_FMT(failed > 0, "case %zu: no allocation failed the call", c);
-        TEST_ASSERT_FMT(dropped > 0, "case %zu: no rollback dropped an extended index", c);
+        TEST_ASSERT_FMT(dropped == 0, "case %zu: %lld runs left the key without its index", c, (long long)dropped);
     }
     PASS();
 }
