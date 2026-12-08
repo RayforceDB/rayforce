@@ -103,6 +103,19 @@ void ray_eval_set_rows(int8_t rows) { g_eval_rows = rows; }
 #include <signal.h>
 #include <time.h>
 
+int32_t g_closures_made;
+static bool text_makes_lambda(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED)) return false;
+    if (depth > 256) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* f = es[0] && es[0]->type == -RAY_SYM ? ray_env_get_global(es[0]->i64) : es[0];
+    if (f && ((f->type == RAY_VARY && (void*)(uintptr_t)f->i64 == (void*)ray_fn) ||
+              (f->type == RAY_UNARY && (void*)(uintptr_t)f->i64 == (void*)ray_eval_builtin_fn))) return true;
+    for (int64_t i = 0; i < e->len; i++) if (text_makes_lambda(es[i], depth + 1)) return true;
+    return false;
+}
+void ray_closure_note_text(ray_t* e) { if (!ray_closures_made() && text_makes_lambda(e, 0)) ray_closure_note(); }
+
 /* Maximum recursion depth for ray_eval() to prevent stack overflow.
  * The depth counter lives on the per-thread VM (__VM->eval_depth).  The
  * evaluation also stops, with the same error, once the thread's stack is
@@ -5736,6 +5749,8 @@ ray_t* ray_fn(ray_t** args, int64_t n) {
     }
     LAMBDA_DBG(lambda) = NULL;
     LAMBDA_CLOSURE(lambda) = closure;
+    if (closure) ray_closure_note();
+    else if (!capq) ray_closure_note_text(body);
 
     /* Share the literal's compiled template unless the lambda is query text
      * or has a closure the compiler cannot bind (the compiler's own gate). */
@@ -7664,6 +7679,7 @@ op_mkclosure: {
             vm_err_obj = cerr ? cerr : ray_error("oom", NULL);
             goto vm_error;
         }
+        ray_closure_note();
     } else { ray_release(keys); ray_release(vals); }
     if (any_flag) { LAMBDA_CAPROWS(lam) = flags; LAMBDA_CAPQ(lam) = ray_env_query_serial(); }
     else ray_release(flags);

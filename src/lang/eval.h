@@ -247,6 +247,17 @@ enum {
 #define LAMBDA_QTBL(lam)      (*((uint32_t*)&((ray_t**)ray_data(lam))[LAMBDA_SLOT_NLOCALS] + 1))
 #define LAMBDA_TRUSTED(lam)   (*((uint64_t*)&((ray_t**)ray_data(lam))[LAMBDA_SLOT_TRUSTED]))
 
+/* Set once the process has made a closure (a lambda with LAMBDA_CLOSURE) or
+ * a function whose text may make one, and never cleared: until then a query
+ * looks for no call of one (#2202). */
+extern int32_t g_closures_made;
+static inline bool ray_closures_made(void) { return __atomic_load_n(&g_closures_made, __ATOMIC_RELAXED) != 0; }
+static inline void ray_closure_note(void) {
+    if (!ray_closures_made()) __atomic_store_n(&g_closures_made, 1, __ATOMIC_RELAXED);
+}
+/* Notes one when `e`, a function's text, writes a lambda or calls eval. */
+void ray_closure_note_text(ray_t* e);
+
 #define LAMBDA_IS_COMPILED(lam) ((lam)->attrs & RAY_FN_COMPILED)
 
 /* ===== Bytecode execution state =====

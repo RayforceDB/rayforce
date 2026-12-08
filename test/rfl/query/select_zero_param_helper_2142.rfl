@@ -80,7 +80,7 @@
 (select {r: (ta) from: U}) !- type
 
 ;; a running call is read from a helper with one statement made by no other
-;; function: one with two statements, or a closure, answers as its twin, as
+;; function: one with two statements answers as its twin, as
 ;; on dev (where the twin and the body written in place differ, that split
 ;; is not this issue's)
 (set hc (fn [] (msum 2 i) (prior - i)))
@@ -91,7 +91,8 @@
 (select {r: (hc1 0) from: T}) !- type
 (set mc ((fn [n] (fn [] (msum n i))) 2))
 (set mc1 ((fn [n] (fn [o] (msum n i))) 2))
-(select {r: (mc) from: T}) !- type
-(select {r: (mc1 0) from: T}) !- type
-(select {r: (mc) from: T where: (> i 1)}) !- type
-(select {r: (mc1 0) from: T where: (> i 1)}) !- type
+;; a closure is called once, over the rows where: keeps (#2202)
+(at (select {r: (mc) from: T}) 'r) -- (msum 2 (at T 'i))
+(at (select {r: (mc1 0) from: T}) 'r) -- (msum 2 (at T 'i))
+(at (select {r: (mc) from: T where: (> i 1)}) 'r) -- (msum 2 (at (select {i: i from: T where: (> i 1)}) 'i))
+(at (select {r: (mc1 0) from: T where: (> i 1)}) 'r) -- (msum 2 (at (select {i: i from: T where: (> i 1)}) 'i))

@@ -1,0 +1,35 @@
+;; #2202: over a parted and a splayed table an output that calls a closure
+;; answers as over the table in memory, a vector as long as the table beside
+;; the call lined up with the rows where: keeps and each group's.
+(.db.splayed.set "/tmp/rf_i2202/p/2024.01.01/t/" (table [x k g] (list [3 1 4] [1 2 3] [1 2 1])))
+(.db.splayed.set "/tmp/rf_i2202/p/2024.01.02/t/" (table [x k g] (list [1 5 2] [4 5 6] [2 1 2])))
+(.db.splayed.set "/tmp/rf_i2202/s/" (table [x k g] (list [3 1 4 1 5 2] [1 2 3 4 5 6] [1 2 1 2 1 2])))
+(set p (.db.parted.get "/tmp/rf_i2202/p/" 't))
+(set s (.db.splayed.get "/tmp/rf_i2202/s/"))
+(set L [1 2 3 4 5 6])
+(set cS ((fn [n] (fn [x] (+ n (sum x)))) 2))
+(set cE ((fn [n] (fn [x] (+ n x))) 2))
+(set cK ((fn [n] (fn [x] n)) 2))
+(set col (fn [r] (at r 'r)))
+(col (select {r: (+ L (cE x)) from: p by: g})) -- (list [6 9 12] [5 7 10])
+(col (select {r: (+ L (cE x)) from: s by: g})) -- (list [6 9 12] [5 7 10])
+(col (select {r: (+ L (cK x)) from: p by: g})) -- (list [3 5 7] [4 6 8])
+(col (select {r: (+ L (cK x)) from: p by: date})) -- (list [3 4 5] [6 7 8])
+(col (select {r: (+ L (cS x)) from: p where: (> k 2)})) -- [17 18 19 20]
+(col (select {r: (+ L (cS x)) from: s where: (> k 2)})) -- [17 18 19 20]
+(col (select {r: (+ L (cS x)) from: p where: (== date 2024.01.02)})) -- [14 15 16]
+(col (select {r: (+ [1 2 3 4 5 6] (cS x)) from: p where: (and (== date 2024.01.02) (> x 1))})) -- [14 15]
+(col (select {r: (cS x) from: p where: (== date 2024.01.02)})) -- [10]
+(col (select {r: (+ L (cS x)) from: p})) -- [19 20 21 22 23 24]
+(col (update {r: (+ L (cS x)) from: p where: (== date 2024.01.02)})) -- [0N 0N 0N 14 15 16]
+(col (update {r: (+ L (cS x)) from: s where: (> k 2)})) -- [0N 0N 17 18 19 20]
+(col (update {r: (cS x) from: p by: date})) -- [10 10 10 10 10 10]
+;; a where: that keeps no partition, or a row of some; a symbol vector; the
+;; vector also read whole
+(count (select {r: (+ L (cE x)) from: p where: (== date 2025.01.01)})) -- 0
+(col (select {r: (+ L (cE x)) from: p where: (and (== date 2024.01.02) (> x 1))})) -- [12 10]
+(col (select {r: (+ (at L 5) (+ L (cS x))) from: p where: (== date 2024.01.02)})) -- [20 21 22]
+(col (select {r: (+ L (cE x)) from: p where: (== date 2024.01.02) by: g})) -- (list [7 10] [12])
+(set Y ['a 'b 'a 'b 'a 'b])
+(set cY ((fn [n] (fn [x] n)) 'a))
+(col (select {r: (== Y (cY x)) from: p where: (== date 2024.01.02)})) -- [false true false]

@@ -225,7 +225,9 @@ OUT -- ['p 'q 'r 'a 'b 'c]
 ;; handler's value used inside the helper.
 (set mk (fn [a] (fn [b] ((fn [z] (concat z (concat 'x a))) b))))
 (set cl (mk 'k))
-(at (select {r: (cl s) e: (reverse x) from: T}) 'r) -- (list ['a 'x 'k] ['b 'x 'k] ['c 'x 'k])
+;; The closure is called once, with the column (#2202).
+(at (select {r: (cl s) from: T}) 'r) -- ['a 'b 'c 'x 'k]
+(at (select {r: (cl s) e: (reverse x) from: T}) 'r) !- length
 (at (select {r: ((fn [v] (concat (set G v) "!")) s) e: (reverse x) from: T}) 'r) -- (list (list 'a "!") (list 'b "!") (list 'c "!"))
 (as 'SYM (at (select {r: ((fn [v] (concat (set G v) "!")) s) e: (reverse x) from: TT}) 'r)) -- ['a! 'b! 'c!]
 (set hy (fn [v] 1 (concat (try (+ v 's) (fn [e] v)) "!")))

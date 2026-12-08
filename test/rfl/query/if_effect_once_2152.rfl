@@ -99,7 +99,8 @@ N -- 44
 (at (select {r: (if true (do (set N 1) (P2 1)) i) from: T}) 'r) -- (list [0 1] [0 1] [0 1] [0 1])
 (select {r: (if true (do (set N 1) ((fn [a] (distinct a)) i)) 0) from: T}) !- length
 (set cl ((fn [z] (fn [a] (+ a z))) [5 6]))
-(at (select {r: (if true (do (set N 1) (cl 1)) i) from: T}) 'r) -- (list [6 7] [6 7] [6 7] [6 7])
+;; a closure's value is the output, as the direct call gives it (#2202)
+(at (select {r: (if true (do (set N 1) (cl 1)) i) from: T}) 'r) -- [6 7]
 ;; one that reads a column and gives another length raises length, also
 ;; where each row had a value of its own
 (select {r: (if true (do (set N 1) (take i 2)) i) from: T}) !- length
