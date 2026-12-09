@@ -453,7 +453,11 @@ with it, and a one-statement helper the value calls is written in place
 inside it, as the planner writes one: with `hb` bound to `(fn [x] (concat x
 9))`, `((fn [x] 1 (hb x)) v)` is `(concat v 9)`. Over three rows, `(h v)` with `h` bound to `(fn [x] 1 (concat x
 9))` is `(concat v 9)`: `[1 2 3 9]`, and beside a row output the `length`
-error; `((fn [x] 1 (at x 0)) v)` is `[1]`, as `(at v 0)`. A statement with
+error; `((fn [x] 1 (at x 0)) v)` is `[1]`, as `(at v 0)`. So is the lambda
+with no statement before its value, `((fn [x] (at x 0)) v)`, and one whose
+value folds, `((fn [x] (fold + x)) v)`: one value, under `where:` and beside
+an output such as `(count v)` too, as the helper by its name gives
+([#2221](https://github.com/RayforceDB/rayforce/issues/2221)). A statement with
 an effect runs once for the query, as in a `do` written in the query: in a
 `select`, beside the rows, under `where:` and `by:`, and in an `update`. A
 global the value reads is read after the statements, as written in place
