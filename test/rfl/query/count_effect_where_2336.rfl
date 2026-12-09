@@ -1,0 +1,37 @@
+;; The count of a select whose where: has an effect is the select's: its
+;; rows, or its error.  The count read such a where: with the evaluator, so
+;; an if whose arm gives a cell of a LIST column the if cannot hold answered
+;; where the select raises type (#2336).
+
+(set U (update {l: (concat (list 'three) (list [5] "two")) from: (table [k v] (list ['a 'a 'b] [1 2 3]))}))
+(set UE (take U 0))
+(set GT true)
+(set N 0)
+
+;; the select raises type; so does its count, the effect run once in each
+(select {from: U where: (== (if (do (set N (+ N 1)) GT) (last l) v) (if true (last l) v))}) !- type
+N -- 1
+(count (select {from: U where: (== (if (do (set N (+ N 1)) GT) (last l) v) (if true (last l) v))})) !- type
+N -- 2
+;; as without the effect
+(count (select {from: U where: (== (if GT (last l) v) (if true (last l) v))})) !- type
+
+;; where the select answers, the count is its rows, the effect run once
+(set N 0)
+(count (select {from: U where: (do (set N (+ N 1)) (== (last l) 5))})) -- 0
+N -- 1
+(count (select {from: U where: (do (set N (+ N 1)) (> v 1))})) -- 2
+N -- 2
+(count (select {from: U where: (> v (do (set N (+ N 1)) 1))})) -- 2
+N -- 3
+(set E (fn [x] (do (set N (+ N 1)) (> x 1))))
+(count (select {from: U where: (E v)})) -- 2
+N -- 4
+(count (select {from: U where: (do (set N (+ N 1)) [true false true])})) -- 2
+N -- 5
+;; over no rows too, as the select
+(count (select {from: UE where: (do (set N (+ N 1)) [true false true])})) -- 0
+(count (select {from: UE where: (== (if (do (set N (+ N 1)) GT) (last l) v) (if true (last l) v))})) -- 0
+;; and its error
+(count (select {from: U where: (do (set N (+ N 1)) [true false])})) !- length
+(count (select {from: U where: (do (set N (+ N 1)) (at v "zz"))})) !- type

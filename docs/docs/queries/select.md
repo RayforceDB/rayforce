@@ -1105,6 +1105,16 @@ symbol columns. It does not cover an `or` over different columns, a float
 column, a null literal, or a literal symbol that names a column (which reads
 that column). Those keep the `or`, with the same rows.
 
+The `count` of a select of `from:` and `where:` alone,
+`(count (select {from: t where: (> price 200)}))`, is the number of rows
+the select keeps, and raises the error the select raises. A `where:` with
+an effect, such as `(do (set n (+ n 1)) (> price 200))`, is read the way
+the select reads it, and its effect runs once. So when such a `where:` holds
+an `if` whose arm gives a cell of a LIST column that the `if` cannot hold,
+the select raises `type`, and its count now raises `type` too; before, the
+count answered
+([#2336](https://github.com/RayforceDB/rayforce/issues/2336)).
+
 ### Running functions under `where:`
 
 A running, moving or shift function in a projection (`sums`, `deltas`,
