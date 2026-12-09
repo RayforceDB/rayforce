@@ -23781,7 +23781,11 @@ static bool rw_may_read_column(ray_t* e, ray_t* tbl, int depth) {
     return false;
 }
 
+/* Set by select_if_one_whole when its answer is one value of another length
+ * than the rows standing whole in each row's cell, clear otherwise. */
+static _Thread_local bool g_if_one_spread;
 static __attribute__((noinline, cold)) ray_t* select_if_one_whole(ray_t* expr, ray_t* tbl, int64_t nrows) {
+    g_if_one_spread = false;
     if (if_cond_names_column(expr, tbl) || !rw_has_if(expr, tbl, 0) ||
         update_if_reads_row(expr, tbl, 0)) return NULL;
     bool pure = rw_pure(expr, tbl, 0);
@@ -23805,6 +23809,7 @@ static __attribute__((noinline, cold)) ray_t* select_if_one_whole(ray_t* expr, r
     ray_t* v = update_eval_on_impl(tbl, read, false, NULL, NULL);
     g_rw_took = outer;
     g_active_query_row = aqr;
+    g_if_one_spread = false;   /* not a nested select's */
     if (pure) {
         if (v && RAY_IS_ERR(v)) { rw_swallow(v); return NULL; }
         if (v && (ray_is_vec(v) || v->type == RAY_LIST) && v->len == nrows) return v;
@@ -23839,10 +23844,12 @@ static __attribute__((noinline, cold)) ray_t* select_if_one_whole(ray_t* expr, r
     if (!out) out = ray_error("oom", NULL);
     for (int64_t r = 0; r < nrows && !RAY_IS_ERR(out); r++) out = ray_list_append_take(out, v);
     ray_release(v);
+    g_if_one_spread = !RAY_IS_ERR(out);
     return out;
 }
 
 static ray_t* agg_if_one_whole(ray_t* e, ray_t* tbl, int64_t nrows);
+static ray_t* agg_call_if_one_whole(ray_t* e, ray_t* tbl, int64_t nrows);
 
 /* The output `expr` of a select its evaluator reads (a neighbour, or one
  * of its `if`s, left the plan), alone over `tbl`, when it holds an `if`
@@ -31914,6 +31921,58 @@ static ray_t* agg_if_one_whole(ray_t* e, ray_t* tbl, int64_t nrows) {
     ray_t* src = select_if_one_whole(red, tbl, nrows);
     ray_release(red);
     return src;
+}
+
+/* An output that is an aggregate of one argument, by the function its head
+ * holds, whose argument is such an if (agg_if_one_whole), beside an output
+ * read row by row: the aggregate of the argument as that reads it, the arm
+ * taken once standing for every row, as the update and the select without
+ * that output give it (#2512).  Its one value, a collection as one cell;
+ * NULL when it is no such output, or an error. */
+__attribute__((noinline, cold))
+static ray_t* agg_call_if_one_whole(ray_t* e, ray_t* tbl, int64_t nrows) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2 || nrows <= 0 || !is_agg_expr(e)) return NULL;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64) ||
+        ray_env_has_lexical_local(h->i64)) return NULL;
+    ray_t* fn = agg_head_fn(h->i64);
+    if (!fn || fn->type != RAY_UNARY) return NULL;
+    /* first and last, whose nulls the routes read apart, as before */
+    ray_unary_fn uf = (ray_unary_fn)(uintptr_t)fn->i64;
+    if (uf == ray_first_fn || uf == ray_last_fn) return NULL;
+    ray_t* arg = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+    if (!arg || arg->type != RAY_LIST || query_expr_effect_free(arg) || !rw_has_if(arg, tbl, 0)) return NULL;
+    g_if_one_spread = false;
+    ray_t* src = agg_if_one_whole(arg, tbl, nrows);
+    if (!src || RAY_IS_ERR(src)) return src;
+    /* a value of another length than the rows stands whole in each row's
+     * cell (select_if_one_whole spread it): the aggregate is of that value,
+     * as the update reads it; a list column of the rows' length is the
+     * rows, whatever its cells share */
+    if (g_if_one_spread && src->type == RAY_LIST && src->len > 0) {
+        g_if_one_spread = false;
+        ray_t** cs = (ray_t**)ray_data(src);
+        bool whole = cs[0] && !ray_is_atom(cs[0]);
+        for (int64_t i = 1; i < src->len && whole; i++) whole = cs[i] == cs[0];
+        if (whole) {
+            ray_t* one = cs[0];
+            ray_retain(one);
+            ray_release(src);
+            src = one;
+        }
+    }
+    ray_t* v = ray_sig_note(ray_fn_name(fn), uf(src));
+    ray_release(src);
+    if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+    if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
+    if (!ray_is_atom(v)) {                         /* a collection: one cell */
+        ray_t* box = ray_list_new(1);
+        if (box && !RAY_IS_ERR(box)) box = ray_list_append_take(box, v);
+        ray_release(v);
+        if (!box || RAY_IS_ERR(box)) return box ? box : ray_error("oom", NULL);
+        v = box;
+    }
+    return v;
 }
 
 /* An if whose condition reads an aggregate and no row column (#2179): one
@@ -55200,7 +55259,8 @@ by_dict_done:
                                               !ray_is_atom(expr) && !expr_agg;
                                 col = at_row0 ? eval_expr_per_row_impl(expr, eval_tbl, 1)
                                     : (one_value && !whole_verb && expr_agg) || helper_agg
-                                    ? eval_whole_edge_skip(expr, eval_tbl)   /* #1674, #1673 */
+                                    ? (RAY_UNLIKELY(one_value && expr_agg) && (col = agg_call_if_one_whole(expr, eval_tbl, nrows))
+                                       ? col : eval_whole_edge_skip(expr, eval_tbl))   /* #1674, #1673, #2512 */
                                     : (whole_verb || one_value)
                                     ? eval_expr_whole_column_impl(expr, eval_tbl)
                                     : nrows == 0 ? select_fallback_empty_col(expr, expanded_src ? expanded_src : dict_elems[i + 1], eval_tbl, rowif_pre_rows,

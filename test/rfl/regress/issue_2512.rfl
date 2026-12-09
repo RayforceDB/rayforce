@@ -1,0 +1,77 @@
+;; A select's aggregate of an if whose conditions are one value and that has
+;; an effect, beside an output read row by row, gives the update's value on
+;; every row: the arm taken runs once and its one value stands for every
+;; row, as the select without that output reads it (#2512).  It gave the
+;; taken arm's own aggregate, (sum 2), on every row.
+(set t (table [v] (list [1 2 3 4])))
+(set n 0)
+(set H (fn [x] (set n (+ n 1)) x))
+(at (select {q: (+ v 1) r: (sum (if (> (sum v) 5) (do (set n (+ n 1)) 2) v)) from: t}) 'r) -- [8 8 8 8]
+n -- 1
+(set n 0)
+(at (update {q: (+ v 1) r: (sum (if (> (sum v) 5) (do (set n (+ n 1)) 2) v)) from: t}) 'r) -- [8 8 8 8]
+n -- 1
+(at (select {q: (+ v 1) r: (sum (if (> (sum v) 5) 2 v)) from: t}) 'r) -- [8 8 8 8]
+(set n 0)
+(at (select {q: (+ v 1) r: (prod (if (> (sum v) 5) (do (set n (+ n 1)) 2) v)) from: t}) 'r) -- [16 16 16 16]
+n -- 1
+(set n 0)
+(at (select {q: (+ v 1) r: (count (if (> (sum v) 5) (do (set n (+ n 1)) 2) v)) from: t}) 'r) -- [4 4 4 4]
+n -- 1
+(set n 0)
+(at (select {q: (+ v 1) r: (prod (if true (H 2) v)) from: t}) 'r) -- [16 16 16 16]
+n -- 1
+;; beside a one-value output too
+(set n 0)
+(at (select {q: 7 r: (sum (if (> (sum v) 5) (do (set n (+ n 1)) 2) v)) from: t}) 'r) -- [8]
+n -- 1
+;; under where:, the kept rows, as the update gives them
+(set n 0)
+(at (select {q: (+ v 1) r: (sum (if (> (sum v) 5) (do (set n (+ n 1)) 2) v)) from: t where: (> v 1)}) 'r) -- [6 6 6]
+n -- 1
+(set n 0)
+(at (update {q: (+ v 1) r: (sum (if (> (sum v) 5) (do (set n (+ n 1)) 2) v)) from: t where: (> v 1)}) 'r) -- [0Nl 6 6 6]
+n -- 1
+;; an arm not taken is not run; max and avg as before
+(set n 0)
+(at (select {q: (+ v 1) r: (sum (if (> (sum v) 5) 2 (do (set n (+ n 1)) v))) from: t}) 'r) -- [8 8 8 8]
+n -- 0
+(set n 0)
+(at (select {q: (+ v 1) r: (max (if (> (sum v) 5) (do (set n (+ n 1)) 2) v)) from: t}) 'r) -- [2 2 2 2]
+n -- 1
+(at (select {q: (+ v 1) r: (avg (if (> (sum v) 5) (do (set n (+ n 1)) 2) v)) from: t}) 'r) -- [2.0 2.0 2.0 2.0]
+;; a condition that reads a row column keeps the old route
+(set n 0)
+(at (select {q: (+ v 1) r: (sum (if (> v 2) (do (set n (+ n 1)) 1) 0)) from: t}) 'r) -- (at (update {q: (+ v 1) r: (sum (if (> v 2) (do (set n (+ n 1)) 1) 0)) from: t}) 'r)
+;; first and last keep the route they took (#2515): a taken arm whose one
+;; value is a null is that null on every row
+(set n 0)
+(at (select {q: (+ v 1) r: (first (if (> (sum v) 5) (do (set n (+ n 1)) 0N) v)) from: t}) 'r) -- [0Nl 0Nl 0Nl 0Nl]
+n -- 1
+(at (select {q: (+ v 1) r: (last (if (> (sum v) 5) (do (set n (+ n 1)) 0Nf) v)) from: t}) 'r) -- [0Nf 0Nf 0Nf 0Nf]
+(at (select {q: 7 r: (first (if (> (sum v) 5) (do (set n (+ n 1)) 0N) v)) from: t}) 'r) -- [0Nl]
+(at (select {q: (+ v 1) r: (first (if (> (sum v) 5) (do (set n (+ n 1)) 2) v)) from: t}) 'r) -- [2 2 2 2]
+(at (select {q: (+ v 1) r: (last (if (> (sum v) 5) (do (set n (+ n 1)) 2) v)) from: t where: (> v 1)}) 'r) -- [2 2 2]
+(at (select {q: (+ v 1) r: (first (if (> (sum v) 5) (do (set n (+ n 1)) [0N 5 6 7]) 0)) from: t}) 'r) -- [5 5 5 5]
+(at (select {q: (+ v 1) r: (first (if true (do (set n (+ n 1)) [0N 2 3 0N]) 0)) from: t}) 'r) -- [0Nl 0Nl 0Nl 0Nl]
+;; a taken arm of the table's length under where: stands whole, as the
+;; update reads it
+(set n 0)
+(at (select {q: (+ v 1) r: (sum (if (> (sum v) 5) (do (set n (+ n 1)) [1 2 3 4]) 0)) from: t where: (> v 1)}) 'r) -- [10 10 10]
+n -- 1
+(at (update {q: (+ v 1) r: (sum (if (> (sum v) 5) (do (set n (+ n 1)) [1 2 3 4]) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 10 10 10]
+(at (select {q: 7 r: (count (if true (do (set n (+ n 1)) [1 2 3 4]) 0)) from: t where: (> v 1)}) 'r) -- [4]
+(at (select {q: (+ v 1) r: (avg (if true (do (set n (+ n 1)) [0N 5 6 7]) 0)) from: t where: (> v 1)}) 'r) -- [6.0 6.0 6.0]
+;; an if that reads no column: a sum of a null arm is the update's 0 on
+;; every row
+(set n 0)
+(at (select {q: (+ v 1) r: (sum (if true (do (set n (+ n 1)) 0N) 0)) from: t}) 'r) -- [0 0 0 0]
+n -- 1
+(at (update {q: (+ v 1) r: (sum (if true (do (set n (+ n 1)) 0N) 0)) from: t}) 'r) -- [0 0 0 0]
+;; a list column of the rows' length is the rows, whatever its cells share
+(set L (take (enlist [1 2]) 4))
+(set n 0)
+(at (select {q: (+ v 1) r: (count (if true (do (set n (+ n 1)) L) 0)) from: t}) 'r) -- [4 4 4 4]
+n -- 1
+(at (update {q: (+ v 1) r: (count (if true (do (set n (+ n 1)) L) 0)) from: t}) 'r) -- [4 4 4 4]
+(at (select {q: (+ v 1) r: (count (if true (do (set n (+ n 1)) (take (enlist [1 2]) 4)) 0)) from: t}) 'r) -- [4 4 4 4]
