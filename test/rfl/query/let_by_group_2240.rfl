@@ -363,17 +363,17 @@ cnt -- 2
 (update {r: (do (let first (max v)) (let c (first v)) (+ c first)) from: t4 by: g}) !- type
 (update {r: (do (let last (max v)) (let c (last v)) (+ c last)) from: t4 by: g}) !- type
 
-;; a do evaluated per group is the output itself: inside a call, an if arm
-;; or a helper's argument it keeps the hoist and answers as before, an
-;; effect in it run once; the written-in shape is written in anywhere,
-;; inside a call too, so it reads each group's value there
+;; a do evaluated per group inside a call, an if arm or a helper's
+;; argument makes the whole output the direct call over each group's rows
+;; (#2311), an effect in it run once per group; the written-in shape is
+;; written in anywhere, inside a call too, so it reads each group's value
 (set t6 (table [v w g] (list [1 2 3 4 5 6] [5 6 7 8 9 10] [1 2 1 2 1 2])))
 (set N 0)
 (at (update {r: (+ 0 (do (set N (+ N 1)) (let c (sum v)) (if (> v c) v w))) from: t6 by: g}) 'r) -- [5 6 7 8 9 10]
-N -- 1
+N -- 2
 (set N 0)
 (at (select {r: (+ 0 (do (set N (+ N 1)) (let c (sum v)) (if (> v c) v w))) from: t6 by: g}) 'r) -- (list [5 7 9] [6 8 10])
-N -- 1
+N -- 2
 (at (update {r: (+ 0 (do (let c (sum v)) (if (> v c) v w))) from: t6 by: g}) 'r) -- [5 6 7 8 9 10]
 (at (select {r: (sum (do (let c (sum v)) (- v c))) from: t6 by: g}) 'r) -- [-18 -24]
 (at (update {r: (first (do (let c (sum v)) (- v c))) from: t6 by: g}) 'r) -- [-8 -10 -8 -10 -8 -10]

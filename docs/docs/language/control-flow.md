@@ -288,9 +288,21 @@ holds for a global bound to `if`, `try`, `fn`, `quote`, `and` or `or`
     columns, each `if` in it choosing per row, never row by row.
     It is evaluated as written: `first`, `last` or a helper's name bound
     by the `do` and then called is the bound value, as in the direct call.
-    Only an output that is the `do` itself is evaluated so; such a `do`
-    inside a call, as `(+ 0 (do ...))`, is evaluated as before, its
-    earlier forms once over the whole selection.
+    So is an output that holds such a `do`: in a call's argument, an
+    aggregate's argument, an `if`'s arm, an `and` or `or` operand, a
+    single-form `do` or a helper's argument, the whole output is evaluated
+    as the direct call over each group's rows
+    ([#2311](https://github.com/RayforceDB/rayforce/issues/2311)):
+    `(sum (do (let c (sum v)) (if (> v 2) c 0)))` is each group's sum of
+    its own arm, and an effect in the `do` runs once per group. A running
+    call of a group's value raises as the direct call does:
+    `(sums (do (let c (sum v)) (sum c)))` is `type`, `sums` of a number.
+    An aggregate of a helper's call holding such a `do`, as
+    `(sum (h (do (let c (sum v)) (sum c))))`, still raises `domain`, as an
+    aggregate of an aggregate of the group. A `do`
+    in a pure helper's argument still reads a running call, a
+    whole-column verb or a helper call in its `let` over the whole table
+    ([#2358](https://github.com/RayforceDB/rayforce/issues/2358)).
     A name bound and then called is its value when the call runs, so
     `(do (let sum (max v)) (let c (sum v)) (+ c sum))` raises `type`, as
     calling a number does.

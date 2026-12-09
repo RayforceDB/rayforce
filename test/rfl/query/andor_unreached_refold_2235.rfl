@@ -110,11 +110,13 @@
 (try (at (select {r: (do (let z 1) (and false (> (sum (max x)) 5))) from: T by: k}) 'r) M) -- "select by: output `r` aggregates an aggregate of the group"
 (set G2 (fn [v] (let w (< v 9)) w))
 (try (at (select {r: (and (G2 (sum x)) (> (count (til (count x))) 1)) from: T by: k}) 'r) M) -- "select by: output `r` aggregates an aggregate of the group"
-;; a do that binds a group's value (#2281), before, inside or around the
-;; and/or, reached or not: the refusal, as on dev, where its twin answers
+;; a do that binds a group's value (#2281) and is the output itself,
+;; around the and/or, reached or not: the refusal, as on dev, where its
+;; twin answers; one inside an and/or operand makes the output each
+;; group's direct call (#2311), which stops before the operand
 (try (at (select {r: (do (let w (max x)) (and (< (max x) 0) (> (sum (max x)) 5))) from: T by: k}) 'r) E) -- 'domain
 (at (select {r: (do (let w (max x)) (and (< (max x) 0) true)) from: T by: k}) 'r) -- [false false false false]
-(try (at (select {r: (and (< (max x) 0) (do (let w (max x)) (> (sum (max x)) 5))) from: T by: k}) 'r) E) -- 'domain
+(at (select {r: (and (< (max x) 0) (do (let w (max x)) (> (sum (max x)) 5))) from: T by: k}) 'r) -- [false false false false]
 (try (at (select {r: (do (let w (max x)) (and (or (< (max x) 0) (< w -100)) (> (sum (max x)) 5))) from: T by: k}) 'r) E) -- 'domain
 (try (at (select {r: (do (let w (sum x)) (and (> (max x) 2) (> (sum (max x)) 5))) from: T by: k}) 'r) E) -- 'domain
 ;; a statement that binds nothing is no let
