@@ -1695,6 +1695,39 @@ static uint16_t resolve_moving_opcode(int64_t sym_id) {
     return 0;
 }
 
+/* The moving opcode the function `fn` itself is, by its object: the head is
+ * lowered only when the name holds the moving builtin, not when it is the
+ * name alone (#2397).  A name rebound to another function keeps that
+ * function's answer through the evaluator. */
+static uint16_t moving_fn_opcode(const ray_t* fn) {
+    if (!fn || fn->type != RAY_BINARY) return 0;
+    const void* p = (const void*)(uintptr_t)fn->i64;
+    return p == (const void*)ray_msum_fn   ? OP_MSUM
+         : p == (const void*)ray_mavg_fn   ? OP_MAVG
+         : p == (const void*)ray_mmin_fn   ? OP_MMIN
+         : p == (const void*)ray_mmax_fn   ? OP_MMAX
+         : p == (const void*)ray_mcount_fn ? OP_MCOUNT
+         : p == (const void*)ray_mvar_fn   ? OP_MVAR
+         : p == (const void*)ray_mdev_fn   ? OP_MDEV : 0;
+}
+
+/* Is the head `sym_id` the `list` or `enlist` builtin by the function it
+ * holds?  within's bounds `(list lo hi)` / `(enlist lo hi)` are read by the
+ * function the name holds, not its spelling (#2397): a name rebound to
+ * another function leaves the bounds to the evaluator's within. */
+static bool dag_head_is_list_ctor(int64_t sym_id, ray_t* tbl) {
+    bool framed;
+    ray_t* fn = dag_head_fn_framed(sym_id, &framed);
+    if (!fn || fn->type != RAY_VARY) return false;
+    const void* p = (const void*)(uintptr_t)fn->i64;
+    if (p != (const void*)ray_list_fn && p != (const void*)ray_enlist_fn) return false;
+    if (framed) return false;   /* a parameter or let of the name holds the builtin elsewhere */
+    /* the builtin's own name wins over a column of that name (#2072); an
+     * alias of another name is hidden by a column, as dag_head_lowers does */
+    if (sym_id != ray_env_builtin_own_sym(fn) && member_col_hides(tbl, sym_id)) return false;
+    return true;
+}
+
 static bool const_op_is_bool(ray_graph_t* g, ray_op_t* op) {
     ray_op_ext_t* ext = op && op->opcode == OP_CONST ? find_ext(g, op->id) : NULL;
     return ext && ext->literal && !RAY_IS_ERR(ext->literal) && ext->literal->type == -RAY_BOOL;
@@ -4842,12 +4875,20 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
             /* Form 1: 2-element (list …) / (enlist …) constructor. */
             if (range_ast->type == RAY_LIST && ray_len(range_ast) == 3) {
                 ray_t** re = (ray_t**)ray_data(range_ast);
-                if (re[0]->type == -RAY_SYM) {
-                    ray_t* hs = ray_sym_str(re[0]->i64);
-                    size_t hl = hs ? ray_str_len(hs) : 0;
-                    const char* hp = hs ? ray_str_ptr(hs) : NULL;
-                    if ((hl == 4 && memcmp(hp, "list", 4) == 0) ||
-                        (hl == 6 && memcmp(hp, "enlist", 6) == 0)) {
+                if (re[0]->type == -RAY_SYM && !(re[0]->attrs & ATTR_QUOTED)) {
+                    bool ctor = dag_head_is_list_ctor(re[0]->i64, g->table);
+                    /* over no rows within gives the same empty B8 for every
+                     * bound, so a head spelled list or enlist types it even
+                     * when the name holds another function; its value, which
+                     * no row reads, stays what the bounds would give (#2458) */
+                    if (!ctor && g->table && g->table->type == RAY_TABLE && ray_table_nrows(g->table) == 0) {
+                        ray_t* hs = ray_sym_str(re[0]->i64);
+                        size_t hl = hs ? ray_str_len(hs) : 0;
+                        const char* hp = hs ? ray_str_ptr(hs) : NULL;
+                        ctor = (hl == 4 && memcmp(hp, "list", 4) == 0) ||
+                               (hl == 6 && memcmp(hp, "enlist", 6) == 0);
+                    }
+                    if (ctor) {
                         ray_op_t* lo = compile_expr_dag(g, re[1]);
                         if (!lo) return NULL;
                         lo_id = lo->id;
@@ -5037,7 +5078,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
         /* Binary op? */
         if (n == 3) {
             uint16_t mov_op = resolve_moving_opcode(fn_sym);
-            if (mov_op) {
+            if (mov_op && moving_fn_opcode(hfn) == mov_op) {
                 ray_op_t* wop = compile_expr_dag(g, elems[1]);
                 int64_t window = 0;
                 /* a boolean window is the builtin's type error (#1796):
