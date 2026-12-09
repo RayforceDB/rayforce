@@ -802,6 +802,15 @@ an alias runs as written ([#2250](https://github.com/RayforceDB/rayforce/issues/
 does one whose alias is also the name of a column or of an earlier output. A name a frame around the select binds to another function is not
 the helper's: the body still calls the global builtin.
 
+A lambda written in the query reads the names of the frame the query runs
+in, as its direct call does. A `let` or a parameter there holding a builtin
+with no effect that calls no function it is given (`neg`, `count`,
+`reverse`, `+`) is that builtin in such a lambda, as a global bound to it
+is: with `G` bound by a `let` to `neg`, `(fn [] (G (sum i)))` over the
+column `[3 1 4 1]` is `[-9]`, one value, as with `neg` itself and as the
+direct call's `-9`, where it was one value per row
+([#2503](https://github.com/RayforceDB/rayforce/issues/2503)).
+
 In a query (`where:`, an output, `update` or `by:`) the direct call's
 value is then read by the query's own rules: a list mixing strings and
 symbols is a set of symbols to `in`, each string the symbol it spells
