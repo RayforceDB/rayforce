@@ -44715,7 +44715,10 @@ static ray_t* if_once_write(ray_t* e, ray_t* tbl, const if_twin_frames_t* fr, in
         /* no parameter: a helper that takes one is called with the rows it
          * is handed, as the direct call (#2198) */
         if (e->len != 1 || (ps && ray_len(ps) != 0)) return NULL;
-        if (if_once_reads_local(st, 0)) return NULL;
+        /* a named helper's body written into the query would read a local
+         * of the function the query runs in; one written in place reads
+         * the query's locals already, as its direct call does (#2496) */
+        if (!(h && h->type == RAY_LIST) && if_once_reads_local(st, 0)) return NULL;
         ray_t* w = if_once_subst(st, NULL, NULL, 0);
         if (w) *any = true;
         return w;
