@@ -4176,6 +4176,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
         if (local && ray_is_lazy(local)) return compile_lazy_name(g, expr->i64, local);
         if (local) {
             if (local->type >= RAY_LAMBDA && local->type <= RAY_VARY) return NULL;   /* a function: as a global one, below */
+            if (RAY_IS_NULL(local)) return NULL;   /* the generic null: as the null keyword, below */
             if (ray_is_atom(local)) return ray_const_atom(g, local);
             if (ray_is_vec(local))  return ray_const_vec(g, local);
             return NULL;
@@ -4256,6 +4257,11 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
              * node holds: the const read the function's own pointer as an
              * I64.  No node, so the evaluator answers it, as it reads it. */
             if (gv->type >= RAY_LAMBDA && gv->type <= RAY_VARY) return NULL;
+            /* A name holding the generic null is no node either, as the
+             * written null below is not: the evaluator answers it, and
+             * refuses it where a builtin takes it, as the direct call
+             * does (#2466). */
+            if (RAY_IS_NULL(gv)) return NULL;
             if (ray_is_atom(gv)) return ray_const_atom(g, gv);
             if (ray_is_vec(gv))  return ray_const_vec(g, gv);
             /* A name bound to a table, a dict or a list is that global, one
@@ -4329,7 +4335,8 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
      * (which the fast-path branches above rejected via
      * RAY_ATOM_IS_NULL). */
     if (ray_is_atom(expr) && !(expr->attrs & ATTR_QUOTED))
-        return expr->type >= RAY_LAMBDA && expr->type <= RAY_VARY ? NULL : ray_const_atom(g, expr);
+        return (expr->type >= RAY_LAMBDA && expr->type <= RAY_VARY) || RAY_IS_NULL(expr)
+               ? NULL : ray_const_atom(g, expr);
 
     /* Typed-vector literal (e.g. [1 2 3], [AAPL MSFT], ["a" "b"]) →
      * const vector node.  ray_const_vec already stores any ray_t*
@@ -4516,6 +4523,9 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
              * the node would read the function's pointer as an I64 (#2285).
              * The evaluator then runs the call. */
             if (q->type >= RAY_LAMBDA && q->type <= RAY_VARY) return NULL;
+            /* nor does the generic null, a helper's global holding it
+             * among them: the evaluator refuses it as an argument (#2466) */
+            if (RAY_IS_NULL(q)) return NULL;
             if (ray_is_vec(q))       return ray_const_vec(g, q);
             if (ray_is_atom(q))      return ray_const_atom(g, q);
             return NULL;
@@ -7744,6 +7754,9 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
                 ray_retain(expr);
                 return expr;
             }
+            /* the null keyword, no global's name: the generic null it
+             * reads, quoted as a global's value is (#2466) */
+            if (!value && query_sym_is_null_keyword(expr->i64)) value = RAY_NULL_OBJ;
             if (!value || !(ray_is_atom(value) || ray_is_vec(value))) return NULL;
             g_inline_quoted++;
             return query_quote_value(value);
@@ -43767,6 +43780,10 @@ static ray_t* select_plan_column_free_aggs(ray_t* dict, ray_t* tbl) {
         if (!take) { ray_release(src); continue; }
         ray_t* val = eval_expr_whole_column_impl(src, tbl);
         ray_release(src);
+        /* the generic null is no argument of an aggregate, as the direct
+         * call refuses it (#2466) */
+        if (val && !RAY_IS_ERR(val) && RAY_IS_NULL(val))
+            val = ray_error("type", "%s: the generic null is not an argument; only nil?, type and ser take it", ray_fn_name(fn_obj));
         if (!val || RAY_IS_ERR(val)) { if (engine) ray_release(engine); return val ? val : ray_error("oom", NULL); }
         ray_t* out;
         if (ray_is_atom(val)) {
@@ -51508,6 +51525,8 @@ by_dict_done:
                 bool kfn = kv && kv->type >= RAY_LAMBDA && kv->type <= RAY_VARY;
                 ray_graph_free(g); ray_release(tbl); scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv);
                 if (kfn) return ray_error("domain", "by: the key is a function, not a value");
+                /* nor does one holding the generic null (#2466) */
+                if (kv && RAY_IS_NULL(kv)) return ray_error("domain", "by: the key is null, not a value");
                 if (kn) return ray_error("schema", "column '%.*s' not found", (int)ray_str_len(kn), ray_str_ptr(kn));
                 return cerr ? cerr : ray_error("domain", "select by: failed to compile group key expression");
             }

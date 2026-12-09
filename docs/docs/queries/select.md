@@ -1634,6 +1634,19 @@ written in place or in a helper, as the direct call, `update` and `by:`
 raise it. Until 2026-12 a keyless select answered them
 ([#2333](https://github.com/RayforceDB/rayforce/issues/2333)).
 
+The same holds wherever a query reads the generic null, not only where
+`null` is written: a global or a parameter holding it, a named helper whose
+body reads `null` or such a global, a helper that returns it, and an
+aggregate's argument under `by:` that the query computes once, such as
+`(count (at (list null) 0))`. With `N` bound to `null`, `(count N)`,
+`(update {r: (+ x (first N)) from: t})` and `(select {r: (first (hn)) from:
+t})` with `hn` returning `null` raise `type`, in `select` and `update`,
+with and without `by:` and over no rows, as the direct call does. Anywhere
+else such a name reads as the written `null`: `(nil? N)`, `(type N)` and
+`(identical x N)` keep their answers, and `N` alone is the output that
+`null` alone is. Until 2026-12 these spellings answered or raised another
+error ([#2466](https://github.com/RayforceDB/rayforce/issues/2466)).
+
 `count` of an atom that reads no column is the exception: it counts the
 atom, not the rows, since the atom is no column. The atom is a number, a
 temporal value, a symbol or a GUID, and the argument is one the query can
