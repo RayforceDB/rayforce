@@ -1,0 +1,14 @@
+;; An if per row with a null B8 or U8 arm beside an arm of the other of the
+;; two types: the null's rows hold its value, 0, every time, as the direct
+;; call gives (#2410).  Other queries run first, so a cell left unwritten
+;; would show what they left.
+(set t (table [x u b k] (list [1 2 3 4 5 6] (as 'U8 [1 2 3 4 5 6]) [true false true false true true] [1 1 2 2 3 3])))
+(set w (map (fn [i] (as 'U8 (take [7 9 11 13] 6))) (til 64)))
+(at (select {r: (if (> x 2) (at [true] 5) (first u)) from: t}) 'r) -- (if (> [1 2 3 4 5 6] 2) (at [true] 5) (as 'U8 1))
+(set w (map (fn [i] (as 'U8 (take [7 9 11 13] 6))) (til 64)))
+(at (select {r: (if (> x 2) (at [true] 5) (first u)) from: t}) 'r) -- (as 'U8 [1 1 0 0 0 0])
+(at (select {r: (if (> x 2) (at [true] 5) u) from: t}) 'r) -- (as 'U8 [1 2 0 0 0 0])
+(at (select {r: (if (> x 2) (at (as 'U8 [1]) 5) b) from: t}) 'r) -- (as 'U8 [1 0 0 0 0 0])
+(at (select {r: (if (> (sum x) 3) (at [true] 5) (first u)) from: t by: k}) 'r) -- (as 'U8 [1 0 0])
+;; a null of a type with one keeps it
+(at (select {r: (if (> x 2) (at [1] 5) u) from: t}) 'r) -- [1 2 0Nl 0Nl 0Nl 0Nl]

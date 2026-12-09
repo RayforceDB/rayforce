@@ -21192,7 +21192,8 @@ static ray_t* rw_cells_as_numeric(ray_t* res) {
     out->len = res->len;
     for (int64_t i = 0; i < res->len; i++) {
         ray_t* c = cells[i];
-        if (RAY_ATOM_IS_NULL(c)) { ray_vec_set_null(out, i, true); continue; }
+        /* a B8 or U8 vector holds no null: the null's value, 0, is the cell */
+        if (RAY_ATOM_IS_NULL(c) && pt != RAY_BOOL && pt != RAY_U8) { ray_vec_set_null(out, i, true); continue; }
         void* d = ray_data(out);
         switch (pt) {
         case RAY_F64: ((double*)d)[i] = rw_num_atom_f64(c); break;
