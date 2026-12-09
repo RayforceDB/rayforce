@@ -856,6 +856,18 @@ takes, as with `distinct` itself, where it read the `if` row by row and
 gave the column
 ([#2510](https://github.com/RayforceDB/rayforce/issues/2510)).
 
+Such a `let` or parameter called in the query's own clauses, outside a
+lambda, is written there with the builtin's own name and answers as it,
+unless the query binds either name again, a column has either name, the
+own name holds another function where the query runs, or the query has an
+effect in a clause or a helper it calls, which could bind the own name
+again; such a query reads the local's call as before. With `G` bound by a
+`let` to `neg`, `(G [7 7 3])` is `[-7 -7 -3]` once, as `(neg [7 7 3])` is,
+where it was that value in every row, and over a table with no rows it is
+the same value, not an empty column; with `G` bound to `at`,
+`(G i [1 3])` is `[1 1]`, where it read each row's cell and raised `type`
+([#2529](https://github.com/RayforceDB/rayforce/issues/2529)).
+
 In a query (`where:`, an output, `update` or `by:`) the direct call's
 value is then read by the query's own rules: a list mixing strings and
 symbols is a set of symbols to `in`, each string the symbol it spells
