@@ -106,55 +106,56 @@ cnt -- 0
 (Q 64 "(ht)" "") -- [0 1 2 3]
 (Q 130 "(ht)" " where: (> i 1)") -- [0 1 2 3]
 (Q 64 "(if (> (sum i) 5) (sum i) (sum s))" " where: (> i 99)") !- type
-(count (Q 63 "(g0)" " where: (> i 99)")) -- 0
-(count (Q 64 "(g0)" " where: (> i 99)")) -- 0
-(count (Q 65 "(g0)" " where: (> i 99)")) -- 0
-(count (Q 130 "(g0)" " where: (> i 99)")) -- 0
+(Q 63 "(g0)" " where: (> i 99)") !- type
+(Q 64 "(g0)" " where: (> i 99)") !- type
+(Q 65 "(g0)" " where: (> i 99)") !- type
+(Q 130 "(g0)" " where: (> i 99)") !- type
 (count (Q 130 "(g1 i)" " where: (> i 99)")) -- 0
 
-;; a helper whose taken arm raises keeps its answer, where the if written in
-;; place and the direct call raise (#2223)
+;; a helper with no parameters whose taken arm raises raises it, as the if
+;; written in place and the direct call do (#2223)
 (set hy (fn [] (if (> (sum i) 5) (sum s) (sum i))))
-(at (select {r: (hy) from: T}) 'r) -- [3 1 4 1]
-(at (select {r: (hy) from: T where: (> i 1)}) 'r) -- [3 4]
-(at (select {a: i r: (hy) from: T}) 'r) -- [3 1 4 1]
-(at (select {r: ((fn [] (if (> (sum i) 5) (sum s) 0))) from: T}) 'r) -- [0 0 0 0]
+(at (select {r: (hy) from: T}) 'r) !- type
+(at (select {r: (hy) from: T where: (> i 1)}) 'r) !- type
+(at (select {a: i r: (hy) from: T}) 'r) !- type
+(at (select {r: ((fn [] (if (> (sum i) 5) (sum s) 0))) from: T}) 'r) !- type
 (select {r: (if (> (sum i) 5) (sum s) (sum i)) from: T}) !- type
 (set hz (fn [] (if (> (count i) 2) (max i) (sum s))))
 (at (select {r: (hz) from: T}) 'r) -- [4]
-(at (select {r: (hz) from: T where: (> i 1)}) 'r) -- ['p 'p]
+(at (select {r: (hz) from: T where: (> i 1)}) 'r) !- type
 
-;; a helper whose if has an effect or a raise, or whose taken arm raises
-;; while an arm reads a row column, still runs row by row, as on dev; the if written in place and the direct
-;; call run only the arm taken (#2223)
+;; a helper with no parameters whose if has an effect or a raise runs only
+;; the arm taken, its effect once, as the if written in place and the direct
+;; call do (#2223)
 (set cnt 0)
 (set he (fn [] (if (> (sum i) 5) i (do (set cnt (+ cnt 1)) (sum i)))))
 (at (select {r: (he) from: T}) 'r) -- [3 1 4 1]
-cnt -- 4
+cnt -- 0
 (set hr (fn [] (if (> (sum i) 5) i (raise "boom"))))
-(try (at (select {r: (hr) from: T}) 'r) (fn [e] e)) -- "boom"
+(try (at (select {r: (hr) from: T}) 'r) (fn [e] e)) -- [3 1 4 1]
 (set cnt 0)
 (set htk (fn [] (if (> (sum i) 5) (do (set cnt (+ cnt 1)) i) 0)))
-(at (select {r: (htk) from: T}) 'r) -- [0 0 0 0]
-cnt -- 0
+(at (select {r: (htk) from: T}) 'r) -- [3 1 4 1]
+cnt -- 1
 (set cnt 0)
 (set hcd (fn [] (if (do (set cnt (+ cnt 1)) (> (sum i) 5)) i (sum s))))
-(at (select {r: (hcd) from: T}) 'r) -- ['p 'q 'p 'q]
-cnt -- 4
+(at (select {r: (hcd) from: T}) 'r) -- [3 1 4 1]
+cnt -- 1
 (set hx (fn [] (if (> (sum i) 5) (sum s) i)))
-(at (select {r: (hx) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (hx) from: T}) 'r) !- type
 (select {r: (if (> (sum i) 5) (sum s) i) from: T}) !- type
 (set hm (fn [] (if (> (sum i) 50) i (> (sum i) 5) (raise "mid") 0)))
-(at (select {r: (hm) from: T}) 'r) -- [0 0 0 0]
+(try (at (select {r: (hm) from: T}) 'r) (fn [e] e)) -- "mid"
 
 ;; such a helper inside a call is the call written in place: one value of
-;; the rows, the taken arm's, and over no rows the type error
+;; the rows, the taken arm's, and over no kept rows the type error, as the
+;; call written in place raises it (#2223)
 (at (select {r: (+ 1 (g0)) from: T}) 'r) -- [10]
 (at (select {r: (+ 1 (g0)) from: T}) 'r) -- (at (select {r: (+ 1 (if (> (sum i) 5) (sum i) (sum s))) from: T}) 'r)
 (at (select {r: (+ 1 (g0)) from: T where: (> i 1)}) 'r) -- [8]
 (at (select {r: (+ 1 ((fn [] (if (> (sum i) 5) (avg i) (sum s))))) from: T}) 'r) -- [3.25]
 (at (select {a: i r: (+ 1 (g0)) from: T}) 'r) -- [10 10 10 10]
-(count (select {r: (+ 1 (g0)) from: T where: (> i 99)})) -- 0
+(select {r: (+ 1 (g0)) from: T where: (> i 99)}) !- type
 (select {r: (+ 1 (if (> (sum i) 5) (sum i) (sum s))) from: T where: (> i 99)}) !- type
 
 ;; a chain through a helper, and a taken arm of first: the direct call's
@@ -191,7 +192,8 @@ cnt -- 4
 (set hc (fn [] (if (> (sum i) 5) (til 4) (> (sum i) 50) i 0)))
 (at (select {r: (hc) from: T}) 'r) -- [0 1 2 3]
 (set ht4 (fn [] (if (> (sum i) 5) (til 4) 0)))
-(at (select {a: k r: (ht4) from: T where: (> i 1)}) 'r) -- (list [0 1 2 3] [0 1 2 3])
+(at (select {a: k r: (ht4) from: T where: (> i 1)}) 'r) !- length
+(at (select {a: k r: (if (> (sum i) 5) (til 4) 0) from: T where: (> i 1)}) 'r) !- length
 (set h7 (fn [] (if (> (count i) 2) 7 [1 2])))
 (at (select {a: k r: (try (h7) (fn [e] -1)) from: T}) 'r) -- [7 7 7 7]
 (set hb (fn [] (if (enlist (> (sum i) 5)) 7 (sum s))))

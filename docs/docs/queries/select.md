@@ -617,14 +617,19 @@ aggregates answers as that `if` written in the query, alone or inside
 elementwise builtins: with `g` = `(fn [] (if (> (sum i) 5) (sum i) (sum s)))`
 over a symbol column `s`, `(g)` is `[9]`, `[7]` under `where: (> i 1)`,
 `(+ 1 (g))` is `[10]`, and beside a row output the value stands on every row
-([#2179](https://github.com/RayforceDB/rayforce/issues/2179)). The helper keeps
-its old route, mostly row by row, when the `if` written in the query raises
-(`(fn [] (if (> (sum i) 5) (sum s) i))` is `[3 1 4 1]`), when an arm holds an
-`if` or reads a column other than elementwise (`(reverse i)`, `(sums i)`),
-when the output holds an aggregate of its own (`(+ (max i) (h i))`), when the
-body names an earlier output, when the helper has an effect, or over an empty
-table when an arm reads a column
-([#2223](https://github.com/RayforceDB/rayforce/issues/2223)). An `if` with a
+([#2179](https://github.com/RayforceDB/rayforce/issues/2179)). Such a helper
+with no parameters answers as that `if` written in the query also when it
+has an effect or a `raise`, the effect running once and only in the arm
+taken, and when the `if` written in the query raises, the select then raising
+that error, as the direct call does: `(fn [] (if (> (sum i) 5) (sum s) i))`
+raises `type`, `(fn [] (if (> (sum i) 5) (do (set n (+ n 1)) i) 0))` is `i`
+with `n` counted once
+([#2223](https://github.com/RayforceDB/rayforce/issues/2223)). Otherwise the
+helper keeps its old route, mostly row by row, when an arm holds an `if` or
+reads a column other than elementwise (`(reverse i)`, `(sums i)`), when the
+output holds an aggregate of its own (`(+ (max i) (h i))`), when the body
+names an earlier output, or, with neither an effect nor a `raise`, over an
+empty table when an arm reads a column. An `if` with a
 fallback whose condition and arms are each one value, `(at i 2)` or a
 constant, is one value, written in the query or in a helper: over five rows
 `(if (> (count (at v 2)) 2) (at v 2) 0)` is `[0]`, where it gave `0` on
