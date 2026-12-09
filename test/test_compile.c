@@ -1918,6 +1918,32 @@ static test_result_t test_compile_symbol_head_restricted(void) {
 }
 
 /* ════════════════════════════════════════════════════════════════════
+ * 35. An if over a cell of a LIST column under -U (#2264)
+ *     The plan stops at a cell it does not read, and the query runs once
+ *     more with the if left to the evaluator: under the restriction it
+ *     answers as before, and a restricted call in an arm is refused with
+ *     access, as the direct call is.
+ * ════════════════════════════════════════════════════════════════════ */
+static test_result_t test_compile_if_cell_restricted(void) {
+    EVAL_OK("(set T2264u (table [k v l] (list ['a 'a 'b] [1 2 3] (list [1 2] \"two\" 'three))))");
+    static const char* q[] = {
+        "(at (select {p: (if true (first l) \"q\") from: T2264u}) 'p)",
+        "(at (update {p: (if true (first l) \"q\") from: T2264u}) 'p)",
+        "(select {p: (if (> v 2) (first l) ('read \"/nonexistent-2264\")) from: T2264u})",
+        "(select {p: (if (> v 2) ('read \"/nonexistent-2264\") (first l)) from: T2264u})",
+        "(if (> [1 2 3] 2) (first (list [1 2])) ('read \"/nonexistent-2264\"))",
+    };
+    static const char* want[] = { "[1 2]", "err:length", "err:access", "err:access", "err:access" };
+    char got[5][64];
+    ray_restrict_save_t saved;
+    ray_eval_restrict_enter(true, &saved);
+    for (int i = 0; i < 5; i++) u26_code(ray_eval_str(q[i]), got[i], sizeof got[i]);
+    ray_eval_restrict_leave(&saved);
+    for (int i = 0; i < 5; i++) TEST_ASSERT_STR_EQ(got[i], want[i]);
+    PASS();
+}
+
+/* ════════════════════════════════════════════════════════════════════
  * Entry table
  * ════════════════════════════════════════════════════════════════════ */
 /* One lazy handle shared by many owners on many workers (#1860), with 2 and
@@ -2134,6 +2160,7 @@ const test_entry_t compile_entries[] = {
     { "compile/let_shadow_parallel_pmap", test_compile_let_shadow_parallel_pmap, compile_setup, compile_teardown },
     { "compile/rebound_builtin_parallel_pmap", test_compile_rebound_builtin_parallel_pmap, compile_setup, compile_teardown },
     { "compile/symbol_head_restricted", test_compile_symbol_head_restricted, compile_setup, compile_teardown },
+    { "compile/if_cell_restricted",     test_compile_if_cell_restricted,     compile_setup, compile_teardown },
     { "compile/default_switch_case", test_compile_default_switch_case, compile_setup, compile_teardown },
     { "compile/depth_guard_small_stack", test_compile_depth_guard_small_stack, compile_setup, compile_teardown },
     { "compile/plan_depth_small_stack", test_compile_plan_depth_small_stack, compile_setup, compile_teardown },

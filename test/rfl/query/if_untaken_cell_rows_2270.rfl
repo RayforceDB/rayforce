@@ -51,8 +51,8 @@
 (at (select {p: (if (> v 2) (last l) (last l)) from: T}) 'p) !- length
 
 ;; the length is the cell's own, of an arm a row takes: an arm no row takes
-;; is not counted, and keeps its type error as before
-(at (select {p: (if (> v 99) (last l) (last l)) from: U}) 'p) !- type
+;; is not counted, and the if answers as the direct call does
+(at (select {p: (if (> v 99) (last l) (last l)) from: U}) 'p) -- ["two" "two" "two"]
 ;; an update by: reads a group's cell by the plan's reduction of the group,
 ;; which is not always the direct call's: its type error stands
 (at (update {p: (if (> v 2) (first l) 'x) from: T by: k}) 'p) !- type

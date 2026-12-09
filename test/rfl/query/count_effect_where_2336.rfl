@@ -8,13 +8,14 @@
 (set GT true)
 (set N 0)
 
-;; the select raises type; so does its count, the effect run once in each
-(select {from: U where: (== (if (do (set N (+ N 1)) GT) (last l) v) (if true (last l) v))}) !- type
+;; the select keeps the rows the direct call keeps, "two" beside "two"
+;; (#2264); its count is its rows, the effect run once in each
+(at (select {from: U where: (== (if (do (set N (+ N 1)) GT) (last l) v) (if true (last l) v))}) 'v) -- [1 2 3]
 N -- 1
-(count (select {from: U where: (== (if (do (set N (+ N 1)) GT) (last l) v) (if true (last l) v))})) !- type
+(count (select {from: U where: (== (if (do (set N (+ N 1)) GT) (last l) v) (if true (last l) v))})) -- 3
 N -- 2
 ;; as without the effect
-(count (select {from: U where: (== (if GT (last l) v) (if true (last l) v))})) !- type
+(count (select {from: U where: (== (if GT (last l) v) (if true (last l) v))})) -- 3
 
 ;; where the select answers, the count is its rows, the effect run once
 (set N 0)

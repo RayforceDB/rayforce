@@ -5501,6 +5501,13 @@ ray_t* exec_elementwise_unary(ray_graph_t* g, ray_op_t* op, ray_t* input) {
                 }
             }
         }
+    } else {
+        /* No kernel for this input: the result was never written.  A value
+         * of a type the node was not planned for (a text column where a
+         * number was planned) raises as the builtin does. */
+        ray_release(result);
+        return ray_error("type", "%s: expects a numeric argument, got %s",
+                         ray_opcode_name(op->opcode), ray_type_name(input->type));
     }
 
     /* Propagate null bitmap from input to result.  OP_ISNULL never reaches

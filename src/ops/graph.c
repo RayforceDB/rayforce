@@ -870,6 +870,8 @@ void ray_if_mix_refuse(ray_graph_t* g, int8_t tt, int8_t et) {
     graph_compile_failure(g, err);
 }
 
+_Thread_local uint32_t ray_if_cell_decline;
+
 ray_op_t* ray_if(ray_graph_t* g, ray_op_t* cond, ray_op_t* then_val, ray_op_t* else_val) {
     if (!cond || !then_val || !else_val) return NULL;   /* an input that failed to build */
     /* 3-input node: cond, then, else — needs ext node */
@@ -912,9 +914,33 @@ ray_op_t* ray_if(ray_graph_t* g, ray_op_t* cond, ray_op_t* then_val, ray_op_t* e
      * type.  A BOOL literal condition reads only the branch it takes. */
     if (RAY_UNLIKELY(tt == RAY_LIST || et == RAY_LIST)) {
         int c = if_const_bool(g, cond_id);
-        if ((c != 0 && if_branch_is_list_shift(g, then_val)) ||
-            (c != 1 && if_branch_is_list_shift(g, else_val)))
+        bool t_shift = if_branch_is_list_shift(g, then_val);
+        bool e_shift = if_branch_is_list_shift(g, else_val);
+        if ((c != 0 && t_shift) || (c != 1 && e_shift))
             return NULL;
+        /* Any other arm typed LIST gives a cell of a LIST column (first,
+         * last, at, a helper over them): one value of any type (#2264,
+         * #2268).  The plan runs as before; OP_IF reads a taken cell only
+         * when it is one value of the `if`'s type, and leaves the output to
+         * the evaluator otherwise (exec_if).  g->if_cell marks the plan;
+         * under ray_if_cell_decline (a select's outputs over the rows it
+         * kept, select_cell_rows) the `if` goes to the evaluator from here. */
+        if ((tt == RAY_LIST && !t_shift) || (et == RAY_LIST && !e_shift)) {
+            if (!g->if_cell_catch) {   /* no caller reads its signal */
+                g->if_cell_left = true;
+                return NULL;
+            }
+            g->if_cell = true;
+            /* the text type the planner gives such an `if` from its other
+             * arm, which an update by: keeps across its groups */
+            if (tt != et) {
+                ray_op_t* o = tt == RAY_LIST ? else_val : then_val;
+                int8_t ot = o->out_type;
+                if (ot == RAY_STR || (ot == RAY_SYM && if_const_str_atom(g, o->id))) g->if_cell_text = RAY_STR;
+                else if (ot == RAY_SYM) g->if_cell_text = RAY_SYM;
+            }
+            if (RAY_UNLIKELY(ray_if_cell_decline)) return NULL;
+        }
     }
     /* IF preserves string types: promote() handles RAY_STR (wins over SYM);
      * SYM override only applies when neither side is RAY_STR */

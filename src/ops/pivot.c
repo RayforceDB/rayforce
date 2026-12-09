@@ -2129,6 +2129,30 @@ done:
     return got;
 }
 
+
+#define IF_CELL_MSG "if: an arm gives a cell of a LIST column that the plan does not read"
+
+/* if_cell_check's error has a code of its own, which a copy of the error
+ * keeps (the error a pool worker or a shared lazy value hands back), so
+ * that the caller knows it by its code and never by its text: "ifcell",
+ * or "ifcell1" when each cell left is one value. */
+#define IF_CELL_CODE "ifcell"
+#define IF_CELL_ONE_CODE "ifcell1"
+
+/* Is `e` the error if_cell_check returns? */
+bool ray_if_cell_is(ray_t* e) {
+    if (!e || !RAY_IS_ERR(e)) return false;
+    const char* c = ray_err_code(e);
+    return c && (strcmp(c, IF_CELL_CODE) == 0 || strcmp(c, IF_CELL_ONE_CODE) == 0);
+}
+
+/* Is `e` that error for cells that are each one value, of a type the plan
+ * does not hold (a string in a SYM `if`)? */
+bool ray_if_cell_one(ray_t* e) {
+    const char* c = ray_if_cell_is(e) ? ray_err_code(e) : NULL;
+    return c && strcmp(c, IF_CELL_ONE_CODE) == 0;
+}
+
 /* Does the fill read a cell of type `t` as the value of an `if` of type
  * `out`, as it reads the cell written in place: its own type, a number the
  * type holds, as 7 in an F64 `if` (the type the two give,
@@ -2146,7 +2170,16 @@ static bool if_cell_reads(int8_t t, int8_t out, bool one) {
 
 /* The type error of an `if` over a cell its fill does not read (#2268):
  * the expression's answer, no retry by the evaluator. */
-static ray_t* if_cell_err(ray_graph_t* g, int8_t t, int8_t out, int side) {
+static ray_t* if_cell_err(ray_graph_t* g, int8_t t, int8_t out, int side, bool one) {
+    (void)t; (void)out; (void)side;
+    /* a plan compiled for a caller that reads the signal (if_cell_catch,
+     * which marks it g->if_cell) leaves the `if` to the evaluator (#2264);
+     * any other keeps #2308's type error, as does an update by:, whose
+     * groups' cells the plan reduces otherwise than the direct call (a
+     * first of a group skips its null cells) */
+    if (g->if_cell && !ray_if_in_update_by()) {
+        return ray_error(one ? IF_CELL_ONE_CODE : IF_CELL_CODE, IF_CELL_MSG);
+    }
     g->if_refused = true;
     ray_if_cell_seen++;
     return ray_error("type", "if: the %s arm gives a cell of a LIST column, %s, that an if of %s does not hold",
@@ -2322,7 +2355,7 @@ ray_t* ray_if_taint_hit(ray_graph_t* g, ray_op_t* op) {
     ray_if_taint_t tn = g->if_taint[op->id];
     bool all = ray_is_atom(tn.mask);
     int got = if_side_taken(g, op, tn.mask, all, 1);
-    if (got == IF_TAKEN) return if_cell_err(g, tn.t, tn.out, tn.side);
+    if (got == IF_TAKEN) return if_cell_err(g, tn.t, tn.out, tn.side, false);
     /* read by none of this consumer's rows: they are rows of the shared
      * values being made from it */
     if (got == IF_UNREACHED && !if_record(g, op, tn.mask, 1, all, tn.t, tn.out, tn.side))
@@ -2428,7 +2461,7 @@ ray_t* if_cell_check(ray_graph_t* g, ray_op_t* op, ray_t* cond_v, int untaken,
                 return ray_error("length", "if: condition has %lld rows, %s arm has %lld",
                                  (long long)cond_v->len, k ? "then" : "else", (long long)a->len);
             }
-        if (taken == IF_TAKEN) return if_cell_err(g, t, op->out_type, side);
+        if (taken == IF_TAKEN) return if_cell_err(g, t, op->out_type, side, ray_is_atom(v) || v->len == 1);
         /* no row takes it: the fill is given zeros of the if's type in its
          * place (the empty symbol or text in a SYM or STR if), as many as
          * the cell holds, and never reads the cell.  Not nulls: the rows
@@ -2893,6 +2926,17 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
 
 static bool if_type_is_text(int8_t t) { return t == RAY_STR || t == RAY_SYM; }
 
+/* Is an arm of the `if` `op` typed LIST, a cell of a LIST column, in an
+ * `if` of another type? */
+static __attribute__((noinline, cold)) bool if_op_has_cell_arm(ray_graph_t* g, ray_op_t* op) {
+    if (op->out_type == RAY_LIST) return false;
+    ray_op_t* t_arm = op_child(g, op, 1);
+    if (t_arm && t_arm->out_type == RAY_LIST) return true;
+    ray_op_ext_t* x_ext = find_ext(g, op->id);
+    ray_op_t* e_arm = x_ext ? op_node(g, x_ext->third_in) : NULL;
+    return e_arm && e_arm->out_type == RAY_LIST;
+}
+
 /* A branch that can stand in a text result: a text column or literal, a
  * boxed list, an untyped node, or a null literal such as `0N`, which the
  * fills write as the text null. */
@@ -2937,7 +2981,11 @@ ray_t* exec_if(ray_graph_t* g, ray_op_t* op) {
     ray_t* cond_v = exec_node(g, op_child(g, op, 0));
     if (!cond_v || RAY_IS_ERR(cond_v)) return cond_v;
 
-    ray_t* selected = exec_if_selected(g, op, cond_v);
+    /* an arm that gives a cell of a LIST column is checked in the eager
+     * arm, which reads it whole (if_cell_check); only a plan that holds
+     * such an `if` (g->if_cell) looks */
+    ray_t* selected = RAY_UNLIKELY(g->if_cell) && if_op_has_cell_arm(g, op)
+                    ? NULL : exec_if_selected(g, op, cond_v);
     if (selected) {
         ray_release(cond_v);
         return selected;
