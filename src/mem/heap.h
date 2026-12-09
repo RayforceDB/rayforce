@@ -822,6 +822,8 @@ static inline int heap_find_pool(const ray_heap_t* h, const void* ptr) {
  * Thread-local state
  * -------------------------------------------------------------------------- */
 extern RAY_TLS ray_heap_t*     ray_tl_heap;
+/* Sets ray_tl_heap and the heap the free path reads with it (NULL: none). */
+void ray_heap_set_tl(ray_heap_t* h);
 
 /* --------------------------------------------------------------------------
  * Global heap registry: look up any heap by ID so foreign blocks can be

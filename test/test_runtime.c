@@ -708,12 +708,12 @@ static test_result_t test_runtime_destroy_adopted_reuse_bounded(void) {
     PASS();
 }
 
-/* A block released on a thread with no heap is left: live, its pool kept.
- * The free path does not hand it back to its owner (that branch costs the
- * hot free path), so the next thread to take that heap finds the block
- * still in use, keeps it through its runtime's destroy, and reads it as
- * written.  A leak, and a known one (#2132); it never reads freed memory. */
-static test_result_t test_runtime_heapless_release_left(void) {
+/* A block released on a thread with no heap goes back to its owner, as a
+ * release on any other thread does (#2132): onto the foreign list of the
+ * heap the ended thread left, which the next thread to take that heap
+ * drains.  That thread does not record the block as live, and its
+ * runtime's destroy keeps nothing of it. */
+static test_result_t test_runtime_heapless_release_returned(void) {
     (void)ray_pool_get();
     ray_heap_abandon();
     ray_thread_t t;
@@ -724,12 +724,10 @@ static test_result_t test_runtime_heapless_release_left(void) {
     ray_release(g_kept_blk);   /* no heap on this thread */
     g_kept_blk = NULL;
     ray_heap_init();
-    TEST_ASSERT_TRUE(own_heap_records(blk));   /* still live */
+    TEST_ASSERT_FALSE(own_heap_records(blk));   /* freed, not live */
     TEST_ASSERT_TRUE(adopted_runtime_cycle());
-    TEST_ASSERT_TRUE(kept_blk_intact(blk));    /* its pool kept */
     ray_heap_init();
-    TEST_ASSERT_TRUE(own_heap_records(blk));
-    ray_release(blk);                          /* with a heap: freed */
+    TEST_ASSERT_FALSE(own_heap_records(blk));
     PASS();
 }
 
@@ -925,7 +923,7 @@ static test_result_t test_runtime_merge_carries_adopted_record(void) {
     ray_heap_init();                       /* takes the ended thread's heap */
     ray_heap_t* adopted = ray_tl_heap;
     TEST_ASSERT_TRUE(own_heap_records(g_kept_blk));
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     ray_heap_init();                       /* another heap for this thread */
     TEST_ASSERT_TRUE(ray_tl_heap != adopted);
     ray_heap_push_pending(adopted);
@@ -2529,7 +2527,7 @@ const test_entry_t runtime_entries[] = {
     { "runtime/vm_exec_area_freed_with_adopted_heap", test_vm_exec_area_freed_with_adopted_heap, NULL, NULL },
     { "runtime/destroy_keeps_adopted_live_block", test_runtime_destroy_keeps_adopted_live_block, NULL, NULL },
     { "runtime/destroy_adopted_reuse_bounded", test_runtime_destroy_adopted_reuse_bounded, NULL, NULL },
-    { "runtime/heapless_release_left", test_runtime_heapless_release_left, NULL, NULL },
+    { "runtime/heapless_release_returned", test_runtime_heapless_release_returned, NULL, NULL },
     { "runtime/destroy_adopted_inflight_keeps_pool", test_runtime_destroy_adopted_inflight_keeps_pool, NULL, inflight_teardown },
     { "runtime/destroy_adopted_release_race", test_runtime_destroy_adopted_release_race, NULL, NULL },
     { "runtime/merge_carries_adopted_record", test_runtime_merge_carries_adopted_record, NULL, NULL },

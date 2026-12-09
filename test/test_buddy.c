@@ -384,7 +384,7 @@ static test_result_t test_cross_heap_free(void) {
     uint16_t heap_a_id = heap_a->id;
 
     /* Create heap_b by switching thread-local pointer */
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     ray_heap_init();
     ray_heap_t* heap_b = ray_tl_heap;
     TEST_ASSERT_NOT_NULL(heap_b);
@@ -403,7 +403,7 @@ static test_result_t test_cross_heap_free(void) {
     TEST_ASSERT_EQ_U(ray_pool_of(blk2)->heap_id, heap_b->id);
 
     /* Switch to heap_a and free blocks from the wrong heap */
-    ray_tl_heap = heap_a;
+    ray_heap_set_tl(heap_a);
     ray_free(blk1);  /* routed to heap_b — the owner — not to heap_a */
     ray_free(blk2);
     ray_free(blk3);
@@ -412,16 +412,16 @@ static test_result_t test_cross_heap_free(void) {
 
     /* heap_a has nothing of its own queued; heap_b takes its blocks back. */
     ray_heap_flush_foreign();
-    ray_tl_heap = heap_b;
+    ray_heap_set_tl(heap_b);
     ray_heap_flush_foreign();
     TEST_ASSERT_NULL(atomic_load(&heap_b->foreign));
 
     /* Cleanup: destroy heap_b */
-    ray_tl_heap = heap_b;
+    ray_heap_set_tl(heap_b);
     ray_heap_destroy();
 
     /* Restore heap_a for teardown */
-    ray_tl_heap = heap_a;
+    ray_heap_set_tl(heap_a);
     PASS();
 }
 
@@ -433,7 +433,7 @@ static test_result_t test_heap_pending_merge(void) {
     uint32_t pools_before = heap_a->pool_count;
 
     /* Create heap_b */
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     ray_heap_init();
     ray_heap_t* heap_b = ray_tl_heap;
     TEST_ASSERT_NOT_NULL(heap_b);
@@ -445,7 +445,7 @@ static test_result_t test_heap_pending_merge(void) {
     TEST_ASSERT((heap_b_pools) > (0), "heap_b_pools > 0");
 
     /* Push heap_b onto pending queue (simulating worker teardown) */
-    ray_tl_heap = heap_a;
+    ray_heap_set_tl(heap_a);
     ray_heap_push_pending(heap_b);
 
     /* Drain pending — merges heap_b into heap_a, destroys heap_b */
