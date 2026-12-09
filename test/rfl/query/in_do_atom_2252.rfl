@@ -1,0 +1,32 @@
+;; The atom of in or not-in written as a do of one statement answers as the
+;; statement written alone: a helper or lambda call there is written in
+;; place as it is without the do, so the membership is one value spread
+;; over the rows the where: keeps (#2252).
+(set t (table [s n k] (list ['x 'b 'ax] [1 2 3] [1 1 2])))
+(set hf (fn [z] (first z)))
+(set hk (fn [z] (first k)))
+
+;; a do of a helper call, as the call alone
+(at (select {r: (in (do (hf n)) n) from: t}) 'r) -- [true true true]
+(at (select {r: (in (hf n) n) from: t}) 'r) -- [true true true]
+(at (select {r: (in (do ((fn [z] (first z)) n)) n) from: t}) 'r) -- [true true true]
+(at (select {r: (in (do (do (hf n))) n) from: t}) 'r) -- [true true true]
+(at (select {r: (in (do (hk n)) n) from: t}) 'r) -- [true true true]
+
+;; under where:, over the kept rows, none kept giving none
+(at (select {r: (not-in (do (hf n)) n) from: t where: (> n 1)}) 'r) -- [false false]
+(at (select {r: (not-in (hf n) n) from: t where: (> n 1)}) 'r) -- [false false]
+(count (at (select {r: (not-in (do (hf n)) n) from: t where: (> n 9)}) 'r)) -- 0
+
+;; beside an aggregate one row, beside a column the rows, under by: each
+;; group, and update, as before
+(at (select {r: (in (do (hf n)) n) b: (sum n) from: t}) 'r) -- [true]
+(at (select {r: (in (do (hf n)) n) b: s from: t}) 'r) -- [true true true]
+(at (select {r: (in (do (hf n)) n) from: t by: k}) 'r) -- [true true]
+(at (update {r: (in (do (hf n)) n) from: t}) 'r) -- [true true true]
+
+;; a helper with an effect still runs once
+(set cnt 0)
+(set g (fn [z] (set cnt (+ cnt 1)) (first z)))
+(at (select {r: (in (do (g n)) n) from: t}) 'r) -- [true true true]
+cnt -- 1
