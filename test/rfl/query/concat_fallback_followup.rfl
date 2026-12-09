@@ -6,10 +6,10 @@
 (at (select {c: (count (til 2)) m: (sum x) by: k from: T asc: k}) 'c) -- [2 2 2]
 ;; Multi-key/top-N count must count the computed collection, not group rows.
 (at (select {c: (count (til 2)) by: [k s] take: 2 from: T}) 'c) -- [2 2]
-;; A written vector of another length than the table's is a length error in
-;; count as in every aggregate (#1462, #1471).
-(select {c: (count L) m: (sum x) by: k from: T}) !- length
-(select {c: (count L) by: [k s] take: 2 from: T}) !- length
+;; A written vector of another length than the table's is aggregated whole,
+;; as the direct call, in count as in every aggregate (#2360).
+(select {c: (count L) m: (sum x) by: k from: T}) -- (table [k c m] (list [0 1 2] [2 2 2] [3 7 5]))
+(select {c: (count L) by: [k s] take: 2 from: T}) -- (table [k s c] (list [0 0] [a b] [2 2]))
 ;; An in-place update's fallback WHERE binds the query's source columns.
 ;; A symbol cast beside a string is the direct call's type error (#2051).
 (update {x: 0 from: 'T where: (in (concat (as 'SYM x) "!") ['1! '3!])}) !- type

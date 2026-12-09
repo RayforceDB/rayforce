@@ -33,7 +33,7 @@ cnt -- 1
 cnt -- 2
 ;; an aggregate atom answers as the output (first [1 9]) does, over a
 ;; where: keeping no partition too
-(value (select {r: (in (first [1 9]) n) from: P where: (== date 2024.02.01)})) !- length
+(value (select {r: (in (first [1 9]) n) from: P where: (== date 2024.02.01)})) -- (list [])
 (value (select {r: (in 3 n) from: P where: (wf n)})) -- (list [true true])
 (value (select {r: (in 1 n) from: P where: (wf n)})) -- (list [false false])
 (value (select {r: (in 1 n) from: P by: k})) -- (list [a b] [true false])

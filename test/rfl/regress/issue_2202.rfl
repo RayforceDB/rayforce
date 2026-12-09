@@ -152,9 +152,9 @@ LOG -- [1 1 1 1]
 (select {r: (UG i) from: T by: k}) !- length
 (update {r: (UG i) from: T where: (> i 1)}) !- length
 (UG [3 4]) !- length
-;; one of another length is a value, where an aggregate of it alone raises
+;; one of another length is a value, as an aggregate of it alone is (#2360)
 (col (select {r: (+ (sum [1 2]) (HS i)) from: T})) -- [12]
-(select {a: (sum [1 2]) r: (HS i) from: T}) !- length
+(select {a: (sum [1 2]) r: (HS i) from: T}) -- (table [a r] (list [3] [9]))
 
 ;; beside a helper whose if is one value of the rows, read as written in
 ;; place (#2179)

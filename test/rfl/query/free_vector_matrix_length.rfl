@@ -1,109 +1,110 @@
 ;; The free-vector rule (#1462): a vector of another length than the
-;; table is a length error in every aggregate, on every route.  One case per line.
+;; table is aggregated whole in every aggregate, on every route, as the
+;; direct call (#2360).  One case per line.
 (set t (table [g v] (list [a a b b b c c c c c] (til 10))))
 (set W [1 2 3])
-(select {s: (sum W) from: t }) !- length
-(select {s: (sum W) from: t where: (> v 5)}) !- length
-(select {s: (sum W) from: t by: g}) !- length
-(update {s: (sum W) from: t }) !- length
-(update {s: (sum W) from: t where: (> v 5)}) !- length
-(update {s: (sum W) from: t by: g}) !- length
-(select {s: (count W) from: t }) !- length
-(select {s: (count W) from: t where: (> v 5)}) !- length
-(select {s: (count W) from: t by: g}) !- length
-(update {s: (count W) from: t }) !- length
-(update {s: (count W) from: t where: (> v 5)}) !- length
-(update {s: (count W) from: t by: g}) !- length
-(select {s: (avg W) from: t }) !- length
-(select {s: (avg W) from: t where: (> v 5)}) !- length
-(select {s: (avg W) from: t by: g}) !- length
-(update {s: (avg W) from: t }) !- length
-(update {s: (avg W) from: t where: (> v 5)}) !- length
-(update {s: (avg W) from: t by: g}) !- length
-(select {s: (min W) from: t }) !- length
-(select {s: (min W) from: t where: (> v 5)}) !- length
-(select {s: (min W) from: t by: g}) !- length
-(update {s: (min W) from: t }) !- length
-(update {s: (min W) from: t where: (> v 5)}) !- length
-(update {s: (min W) from: t by: g}) !- length
-(select {s: (max W) from: t }) !- length
-(select {s: (max W) from: t where: (> v 5)}) !- length
-(select {s: (max W) from: t by: g}) !- length
-(update {s: (max W) from: t }) !- length
-(update {s: (max W) from: t where: (> v 5)}) !- length
-(update {s: (max W) from: t by: g}) !- length
-(select {s: (first W) from: t }) !- length
-(select {s: (first W) from: t where: (> v 5)}) !- length
-(select {s: (first W) from: t by: g}) !- length
-(update {s: (first W) from: t }) !- length
-(update {s: (first W) from: t where: (> v 5)}) !- length
-(update {s: (first W) from: t by: g}) !- length
-(select {s: (last W) from: t }) !- length
-(select {s: (last W) from: t where: (> v 5)}) !- length
-(select {s: (last W) from: t by: g}) !- length
-(update {s: (last W) from: t }) !- length
-(update {s: (last W) from: t where: (> v 5)}) !- length
-(update {s: (last W) from: t by: g}) !- length
-(select {s: (med W) from: t }) !- length
-(select {s: (med W) from: t where: (> v 5)}) !- length
-(select {s: (med W) from: t by: g}) !- length
-(update {s: (med W) from: t }) !- length
-(update {s: (med W) from: t where: (> v 5)}) !- length
-(update {s: (med W) from: t by: g}) !- length
-(select {s: (dev W) from: t }) !- length
-(select {s: (dev W) from: t where: (> v 5)}) !- length
-(select {s: (dev W) from: t by: g}) !- length
-(update {s: (dev W) from: t }) !- length
-(update {s: (dev W) from: t where: (> v 5)}) !- length
-(update {s: (dev W) from: t by: g}) !- length
-(select {s: (var W) from: t }) !- length
-(select {s: (var W) from: t where: (> v 5)}) !- length
-(select {s: (var W) from: t by: g}) !- length
-(update {s: (var W) from: t }) !- length
-(update {s: (var W) from: t where: (> v 5)}) !- length
-(update {s: (var W) from: t by: g}) !- length
-(select {s: (stddev W) from: t }) !- length
-(select {s: (stddev W) from: t where: (> v 5)}) !- length
-(select {s: (stddev W) from: t by: g}) !- length
-(update {s: (stddev W) from: t }) !- length
-(update {s: (stddev W) from: t where: (> v 5)}) !- length
-(update {s: (stddev W) from: t by: g}) !- length
-(select {s: (var_pop W) from: t }) !- length
-(select {s: (var_pop W) from: t where: (> v 5)}) !- length
-(select {s: (var_pop W) from: t by: g}) !- length
-(update {s: (var_pop W) from: t }) !- length
-(update {s: (var_pop W) from: t where: (> v 5)}) !- length
-(update {s: (var_pop W) from: t by: g}) !- length
-(select {s: (prod W) from: t }) !- length
-(select {s: (prod W) from: t where: (> v 5)}) !- length
-(select {s: (prod W) from: t by: g}) !- length
-(update {s: (prod W) from: t }) !- length
-(update {s: (prod W) from: t where: (> v 5)}) !- length
-(update {s: (prod W) from: t by: g}) !- length
-(select {s: (all W) from: t }) !- length
-(select {s: (all W) from: t where: (> v 5)}) !- length
-(select {s: (all W) from: t by: g}) !- length
-(update {s: (all W) from: t }) !- length
-(update {s: (all W) from: t where: (> v 5)}) !- length
-(update {s: (all W) from: t by: g}) !- length
-(select {s: (any W) from: t }) !- length
-(select {s: (any W) from: t where: (> v 5)}) !- length
-(select {s: (any W) from: t by: g}) !- length
-(update {s: (any W) from: t }) !- length
-(update {s: (any W) from: t where: (> v 5)}) !- length
-(update {s: (any W) from: t by: g}) !- length
-(select {s: (mode W) from: t }) !- length
-(select {s: (mode W) from: t where: (> v 5)}) !- length
-(select {s: (mode W) from: t by: g}) !- length
-(update {s: (mode W) from: t }) !- length
-(update {s: (mode W) from: t where: (> v 5)}) !- length
-(update {s: (mode W) from: t by: g}) !- length
-(select {s: (count (distinct W)) from: t }) !- length
-(select {s: (count (distinct W)) from: t where: (> v 5)}) !- length
-(select {s: (count (distinct W)) from: t by: g}) !- length
-(update {s: (count (distinct W)) from: t }) !- length
-(update {s: (count (distinct W)) from: t where: (> v 5)}) !- length
-(update {s: (count (distinct W)) from: t by: g}) !- length
+(select {s: (sum W) from: t }) -- (table [s] (list [6]))
+(select {s: (sum W) from: t where: (> v 5)}) -- (table [s] (list [6]))
+(select {s: (sum W) from: t by: g}) -- (table [g s] (list [a b c] [6 6 6]))
+(update {s: (sum W) from: t }) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [6 6 6 6 6 6 6 6 6 6]))
+(update {s: (sum W) from: t where: (> v 5)}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [0Nl 0Nl 0Nl 0Nl 0Nl 0Nl 6 6 6 6]))
+(update {s: (sum W) from: t by: g}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [6 6 6 6 6 6 6 6 6 6]))
+(select {s: (count W) from: t }) -- (table [s] (list [3]))
+(select {s: (count W) from: t where: (> v 5)}) -- (table [s] (list [3]))
+(select {s: (count W) from: t by: g}) -- (table [g s] (list [a b c] [3 3 3]))
+(update {s: (count W) from: t }) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [3 3 3 3 3 3 3 3 3 3]))
+(update {s: (count W) from: t where: (> v 5)}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [0Nl 0Nl 0Nl 0Nl 0Nl 0Nl 3 3 3 3]))
+(update {s: (count W) from: t by: g}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [3 3 3 3 3 3 3 3 3 3]))
+(select {s: (avg W) from: t }) -- (table [s] (list [2.0]))
+(select {s: (avg W) from: t where: (> v 5)}) -- (table [s] (list [2.0]))
+(select {s: (avg W) from: t by: g}) -- (table [g s] (list [a b c] [2.0 2.0 2.0]))
+(update {s: (avg W) from: t }) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0]))
+(update {s: (avg W) from: t where: (> v 5)}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 2.0 2.0 2.0 2.0]))
+(update {s: (avg W) from: t by: g}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0]))
+(select {s: (min W) from: t }) -- (table [s] (list [1]))
+(select {s: (min W) from: t where: (> v 5)}) -- (table [s] (list [1]))
+(select {s: (min W) from: t by: g}) -- (table [g s] (list [a b c] [1 1 1]))
+(update {s: (min W) from: t }) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [1 1 1 1 1 1 1 1 1 1]))
+(update {s: (min W) from: t where: (> v 5)}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [0Nl 0Nl 0Nl 0Nl 0Nl 0Nl 1 1 1 1]))
+(update {s: (min W) from: t by: g}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [1 1 1 1 1 1 1 1 1 1]))
+(select {s: (max W) from: t }) -- (table [s] (list [3]))
+(select {s: (max W) from: t where: (> v 5)}) -- (table [s] (list [3]))
+(select {s: (max W) from: t by: g}) -- (table [g s] (list [a b c] [3 3 3]))
+(update {s: (max W) from: t }) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [3 3 3 3 3 3 3 3 3 3]))
+(update {s: (max W) from: t where: (> v 5)}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [0Nl 0Nl 0Nl 0Nl 0Nl 0Nl 3 3 3 3]))
+(update {s: (max W) from: t by: g}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [3 3 3 3 3 3 3 3 3 3]))
+(select {s: (first W) from: t }) -- (table [s] (list [1]))
+(select {s: (first W) from: t where: (> v 5)}) -- (table [s] (list [1]))
+(select {s: (first W) from: t by: g}) -- (table [g s] (list [a b c] [1 1 1]))
+(update {s: (first W) from: t }) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [1 1 1 1 1 1 1 1 1 1]))
+(update {s: (first W) from: t where: (> v 5)}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [0Nl 0Nl 0Nl 0Nl 0Nl 0Nl 1 1 1 1]))
+(update {s: (first W) from: t by: g}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [1 1 1 1 1 1 1 1 1 1]))
+(select {s: (last W) from: t }) -- (table [s] (list [3]))
+(select {s: (last W) from: t where: (> v 5)}) -- (table [s] (list [3]))
+(select {s: (last W) from: t by: g}) -- (table [g s] (list [a b c] [3 3 3]))
+(update {s: (last W) from: t }) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [3 3 3 3 3 3 3 3 3 3]))
+(update {s: (last W) from: t where: (> v 5)}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [0Nl 0Nl 0Nl 0Nl 0Nl 0Nl 3 3 3 3]))
+(update {s: (last W) from: t by: g}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [3 3 3 3 3 3 3 3 3 3]))
+(select {s: (med W) from: t }) -- (table [s] (list [2.0]))
+(select {s: (med W) from: t where: (> v 5)}) -- (table [s] (list [2.0]))
+(select {s: (med W) from: t by: g}) -- (table [g s] (list [a b c] [2.0 2.0 2.0]))
+(update {s: (med W) from: t }) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0]))
+(update {s: (med W) from: t where: (> v 5)}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 2.0 2.0 2.0 2.0]))
+(update {s: (med W) from: t by: g}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0]))
+(select {s: (dev W) from: t }) -- (table [s] (list [0.82]))
+(select {s: (dev W) from: t where: (> v 5)}) -- (table [s] (list [0.82]))
+(select {s: (dev W) from: t by: g}) -- (table [g s] (list [a b c] [0.82 0.82 0.82]))
+(update {s: (dev W) from: t }) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [0.82 0.82 0.82 0.82 0.82 0.82 0.82 0.82 0.82 0.82]))
+(update {s: (dev W) from: t where: (> v 5)}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0.82 0.82 0.82 0.82]))
+(update {s: (dev W) from: t by: g}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [0.82 0.82 0.82 0.82 0.82 0.82 0.82 0.82 0.82 0.82]))
+(select {s: (var W) from: t }) -- (table [s] (list [1.0]))
+(select {s: (var W) from: t where: (> v 5)}) -- (table [s] (list [1.0]))
+(select {s: (var W) from: t by: g}) -- (table [g s] (list [a b c] [1.0 1.0 1.0]))
+(update {s: (var W) from: t }) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0]))
+(update {s: (var W) from: t where: (> v 5)}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 1.0 1.0 1.0 1.0]))
+(update {s: (var W) from: t by: g}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0]))
+(select {s: (stddev W) from: t }) -- (table [s] (list [1.0]))
+(select {s: (stddev W) from: t where: (> v 5)}) -- (table [s] (list [1.0]))
+(select {s: (stddev W) from: t by: g}) -- (table [g s] (list [a b c] [1.0 1.0 1.0]))
+(update {s: (stddev W) from: t }) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0]))
+(update {s: (stddev W) from: t where: (> v 5)}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 1.0 1.0 1.0 1.0]))
+(update {s: (stddev W) from: t by: g}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0]))
+(select {s: (var_pop W) from: t }) -- (table [s] (list [0.67]))
+(select {s: (var_pop W) from: t where: (> v 5)}) -- (table [s] (list [0.67]))
+(select {s: (var_pop W) from: t by: g}) -- (table [g s] (list [a b c] [0.67 0.67 0.67]))
+(update {s: (var_pop W) from: t }) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [0.67 0.67 0.67 0.67 0.67 0.67 0.67 0.67 0.67 0.67]))
+(update {s: (var_pop W) from: t where: (> v 5)}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 0.67 0.67 0.67 0.67]))
+(update {s: (var_pop W) from: t by: g}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [0.67 0.67 0.67 0.67 0.67 0.67 0.67 0.67 0.67 0.67]))
+(select {s: (prod W) from: t }) -- (table [s] (list [6]))
+(select {s: (prod W) from: t where: (> v 5)}) -- (table [s] (list [6]))
+(select {s: (prod W) from: t by: g}) -- (table [g s] (list [a b c] [6 6 6]))
+(update {s: (prod W) from: t }) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [6 6 6 6 6 6 6 6 6 6]))
+(update {s: (prod W) from: t where: (> v 5)}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [0Nl 0Nl 0Nl 0Nl 0Nl 0Nl 6 6 6 6]))
+(update {s: (prod W) from: t by: g}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [6 6 6 6 6 6 6 6 6 6]))
+(select {s: (all W) from: t }) -- (table [s] (list [true]))
+(select {s: (all W) from: t where: (> v 5)}) -- (table [s] (list [true]))
+(select {s: (all W) from: t by: g}) -- (table [g s] (list [a b c] [true true true]))
+(update {s: (all W) from: t }) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [true true true true true true true true true true]))
+(update {s: (all W) from: t where: (> v 5)}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [false false false false false false true true true true]))
+(update {s: (all W) from: t by: g}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [true true true true true true true true true true]))
+(select {s: (any W) from: t }) -- (table [s] (list [true]))
+(select {s: (any W) from: t where: (> v 5)}) -- (table [s] (list [true]))
+(select {s: (any W) from: t by: g}) -- (table [g s] (list [a b c] [true true true]))
+(update {s: (any W) from: t }) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [true true true true true true true true true true]))
+(update {s: (any W) from: t where: (> v 5)}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [false false false false false false true true true true]))
+(update {s: (any W) from: t by: g}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [true true true true true true true true true true]))
+(select {s: (mode W) from: t }) -- (table [s] (list [1]))
+(select {s: (mode W) from: t where: (> v 5)}) -- (table [s] (list [1]))
+(select {s: (mode W) from: t by: g}) -- (table [g s] (list [a b c] [1 1 1]))
+(update {s: (mode W) from: t }) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [1 1 1 1 1 1 1 1 1 1]))
+(update {s: (mode W) from: t where: (> v 5)}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [0Nl 0Nl 0Nl 0Nl 0Nl 0Nl 1 1 1 1]))
+(update {s: (mode W) from: t by: g}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [1 1 1 1 1 1 1 1 1 1]))
+(select {s: (count (distinct W)) from: t }) -- (table [s] (list [3]))
+(select {s: (count (distinct W)) from: t where: (> v 5)}) -- (table [s] (list [3]))
+(select {s: (count (distinct W)) from: t by: g}) -- (table [g s] (list [a b c] [3 3 3]))
+(update {s: (count (distinct W)) from: t }) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [3 3 3 3 3 3 3 3 3 3]))
+(update {s: (count (distinct W)) from: t where: (> v 5)}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [0Nl 0Nl 0Nl 0Nl 0Nl 0Nl 3 3 3 3]))
+(update {s: (count (distinct W)) from: t by: g}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [3 3 3 3 3 3 3 3 3 3]))
 (select {s: (cov W v) from: t }) !- length
 (select {s: (cov W v) from: t where: (> v 5)}) !- length
 (select {s: (cov W v) from: t by: g}) !- length
@@ -134,21 +135,21 @@
 (update {s: (pearson_corr W v) from: t }) !- length
 (update {s: (pearson_corr W v) from: t where: (> v 5)}) !- length
 (update {s: (pearson_corr W v) from: t by: g}) !- length
-(select {s: (quantile W 0.5) from: t }) !- length
-(select {s: (quantile W 0.5) from: t where: (> v 5)}) !- length
-(select {s: (quantile W 0.5) from: t by: g}) !- length
-(update {s: (quantile W 0.5) from: t }) !- length
-(update {s: (quantile W 0.5) from: t where: (> v 5)}) !- length
-(update {s: (quantile W 0.5) from: t by: g}) !- length
-(select {s: (top W 2) from: t }) !- length
-(select {s: (top W 2) from: t where: (> v 5)}) !- length
-(select {s: (top W 2) from: t by: g}) !- length
+(select {s: (quantile W 0.5) from: t }) -- (table [s] (list [2.0]))
+(select {s: (quantile W 0.5) from: t where: (> v 5)}) -- (table [s] (list [2.0]))
+(select {s: (quantile W 0.5) from: t by: g}) -- (table [g s] (list [a b c] [2.0 2.0 2.0]))
+(update {s: (quantile W 0.5) from: t }) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0]))
+(update {s: (quantile W 0.5) from: t where: (> v 5)}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 2.0 2.0 2.0 2.0]))
+(update {s: (quantile W 0.5) from: t by: g}) -- (table [g v s] (list [a a b b b c c c c c] [0 1 2 3 4 5 6 7 8 9] [2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0]))
+(select {s: (top W 2) from: t }) -- (table [s] (list (list [3 2])))
+(select {s: (top W 2) from: t where: (> v 5)}) -- (table [s] (list (list [3 2])))
+(select {s: (top W 2) from: t by: g}) -- (table [g s] (list [a b c] (list [3 2] [3 2] [3 2])))
 (update {s: (top W 2) from: t }) !- length
 (update {s: (top W 2) from: t where: (> v 5)}) !- length
 (update {s: (top W 2) from: t by: g}) !- length
-(select {s: (bot W 2) from: t }) !- length
-(select {s: (bot W 2) from: t where: (> v 5)}) !- length
-(select {s: (bot W 2) from: t by: g}) !- length
+(select {s: (bot W 2) from: t }) -- (table [s] (list (list [1 2])))
+(select {s: (bot W 2) from: t where: (> v 5)}) -- (table [s] (list (list [1 2])))
+(select {s: (bot W 2) from: t by: g}) -- (table [g s] (list [a b c] (list [1 2] [1 2] [1 2])))
 (update {s: (bot W 2) from: t }) !- length
 (update {s: (bot W 2) from: t where: (> v 5)}) !- length
 (update {s: (bot W 2) from: t by: g}) !- length

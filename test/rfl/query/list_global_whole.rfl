@@ -52,11 +52,11 @@
 (select {r: (count v) from: T by: L}) !- schema
 (update {r: (count v) from: T by: L}) !- domain
 (at (select {r: (count v) from: T by: V}) 'r) -- [1 1 1 1 1]
-;; an update that fails after a list output was read whole (a free vector of
-;; another length beside it) frees what it built: the live bytes do not grow
-;; with the number of failed calls
+;; an update that fails after a list output was read whole (a sum over a
+;; vector of another length added to a column) frees what it built: the live
+;; bytes do not grow with the number of failed calls
 (set V3 [1 2 3])
-(set leakf (fn [] (try (update {r: L x: (sum V3) from: T}) (fn [e] 0))))
+(set leakf (fn [] (try (update {r: L x: (sum (+ V3 v)) from: T}) (fn [e] 0))))
 (leakf) -- 0
 (times 100 (leakf))
 (set m0 (at (.sys.mem) 'bytes-allocated))
