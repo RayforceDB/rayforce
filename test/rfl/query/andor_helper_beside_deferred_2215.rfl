@@ -1,0 +1,50 @@
+;; Under by:, an and or an or whose operand aggregates an aggregate of the
+;; group, (> (f6 (max x)) 5), is not refused where no group reaches it,
+;; and a helper or an in over a group's aggregate beside it is read as
+;; each group's own call (#2215, #2235, #2138).
+(set T (table [k x] (list [1 1 2 2 3 3 4] [1 2 3 4 5 6 9])))
+(set f3 (fn [v] (in 4 v)))
+(set f5 (fn [v] (> v 2)))
+(set f6 (fn [v] (sum v)))
+(set fe (fn [v] (set N (+ N 1)) (in 4 v)))
+(set E (fn [e] (at e 'code)))
+
+;; over one group whose maximum is 2, no group reaches the operand: by
+;; name, written in place, as lambdas, and the issue's f5
+(try (at (select {r: (and (f3 (max x)) (> (f6 (max x)) 5)) from: T where: (< x 3) by: k}) 'r) E) -- [false]
+(try (at (select {r: (and (in 4 (max x)) (> (sum (max x)) 5)) from: T where: (< x 3) by: k}) 'r) E) -- [false]
+(try (at (select {r: (and ((fn [v] (in 4 v)) (max x)) (> ((fn [v] (sum v)) (max x)) 5)) from: T where: (< x 3) by: k}) 'r) E) -- [false]
+(try (at (select {r: (and (f5 (max x)) (> (f6 (max x)) 5)) from: T where: (< x 3) by: k}) 'r) E) -- [false]
+(map (fn [x] (and (f3 (max x)) (> (f6 (max x)) 5))) (list [1 2])) -- [false]
+;; two groups that do not reach it, and an or that decides them
+(try (at (select {r: (and (f3 (max x)) (> (f6 (max x)) 5)) from: T where: (> x 4) by: k}) 'r) E) -- [false false]
+(try (at (select {r: (or (not (in 4 (max x))) (> (sum (max x)) 5)) from: T where: (> x 4) by: k}) 'r) E) -- [true true]
+(try (at (select {r: (and true (and (f3 (max x)) (> (f6 (max x)) 5))) from: T where: (> x 4) by: k}) 'r) E) -- [false false]
+(try (at (select {r: (and (not-in 4 (max x)) (> (sum (max x)) 5)) from: T where: (< x 5) by: k}) 'r) E) -- 'domain
+;; a written in beside it, over groups whose maxima differ: each group's
+;; own membership, not one over every group's maximum
+(try (at (select {r: (+ (as 'I64 (in 4 (max x))) (as 'I64 (and false (> (sum (max x)) 5)))) from: T by: k}) 'r) E) -- [0 1 0 0]
+(try (at (select {r: (+ (as 'I64 (in 4 (max x))) (as 'I64 (and false (> (sum (max x)) 5)))) from: T where: (> x 3) by: k}) 'r) E) -- [1 0 0]
+(try (at (select {r: (or (in 4 (max x)) (and false (> (sum (max x)) 5))) from: T where: (> x 3) by: k}) 'r) E) -- [true false false]
+;; the same select inside a lambda
+(try ((fn [] (at (select {r: (and (f3 (max x)) (> (f6 (max x)) 5)) from: T where: (< x 3) by: k}) 'r))) E) -- [false]
+
+;; a group that reaches the operand, and no group at all: refused as before
+(try (at (select {r: (and (f3 (max x)) (> (f6 (max x)) 5)) from: T by: k}) 'r) E) -- 'domain
+(try (at (select {r: (and (f3 (max x)) (> (f6 (max x)) 5)) from: T where: (< x 5) by: k}) 'r) E) -- 'domain
+(try (at (select {r: (and (f3 (max x)) (> (f6 (max x)) 5)) from: T where: (> x 100) by: k}) 'r) E) -- 'domain
+;; a builtin off the list beside it keeps the refusal: sums reads every
+;; group's value at once
+(try (at (select {r: (and (or (> (max x) 0) (> (sum (max x)) 5)) (> (sums (max x)) 3)) from: T where: (> x 4) by: k}) 'r) E) -- 'domain
+
+;; a sibling output answers as the select answers without the operand: a
+;; running sum over the groups, a helper's statement before its value
+;; once
+(at (select {r: true s: (sums (max x)) from: T where: (> x 4) by: k}) 's) -- [6 15]
+(at (select {r: (and (in 4 (max x)) (> (sum (max x)) 5)) s: (sums (max x)) from: T where: (> x 4) by: k}) 's) -- [6 15]
+(set N 0)
+(at (select {r: (and (in 4 (max x)) (> (sum (max x)) 5)) s: (fe (max x)) from: T where: (> x 4) by: k}) 's) -- [false false]
+N -- 1
+(set N 0)
+(at (select {r: true s: (fe (max x)) from: T where: (> x 4) by: k}) 's) -- [false false]
+N -- 1
