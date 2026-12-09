@@ -56,8 +56,9 @@
 (set cnt 0)
 (at (select {r: (g (do (set cnt (+ cnt 1)) 'x)) from: t}) 'r) -- [true false false]
 cnt -- 3
-;; a closure whose captures are all atoms is written in place, each
-;; capture as its value (#2161), its argument rebinding the name too
+;; a closure is called once over the rows, as the direct call (#2312), and
+;; answers as the query written with its body; its argument rebinding the
+;; name too
 (set mk (fn [a] (fn [v] (and (in v s) (== a 1)))))
 (set gc (mk 1))
 (at (select {r: (gc 'x) m: n from: t}) 'r) -- (at (select {r: (and (in 'x s) (== 1 1)) m: n from: t}) 'r)

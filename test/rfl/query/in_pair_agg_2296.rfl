@@ -29,14 +29,16 @@
 ;; raised where the aggregate runs: not in an arm an if never takes
 (at (select {r: (if false (wavg (in 4 j) j) 0.0) from: T by: k}) 'r) -- [0.0 0.0 0.0]
 (at (select {r: (if false (top (in 4 j) 1) 0) from: T}) 'r) -- [0 0 0 0 0]
-;; over no rows read, keyless or by:, every spelling keeps its answer
+;; over no rows read, keyless or by:, every spelling written in the query
+;; keeps its answer; a closure answers as its direct call over the rows read,
+;; none, as any closure does (#2437)
 (set T0 (take T 0))
 (set clo ((fn [c] (fn [v] (in c v))) 4))
 (at (select {r: (wavg (in 4 j) j) from: T0}) 'r) -- [0Nf]
-(at (select {r: (wavg (clo j) j) from: T0}) 'r) -- [0Nf]
+(select {r: (wavg (clo j) j) from: T0}) !- type
 (at (select {r: (wavg (in (if true 4 5) j) j) from: T0}) 'r) -- [0Nf]
-(at (select {r: (wsum (clo j) w) from: T0}) 'r) -- [0.0]
-(at (select {r: (wavg (clo j) j) from: T where: (> j 100)}) 'r) -- [0Nf]
+(select {r: (wsum (clo j) w) from: T0}) !- type
+(select {r: (wavg (clo j) j) from: T where: (> j 100)}) !- type
 (at (select {r: (wavg (in 4 j) j) from: T where: (> j 100) by: k}) 'r) -- []
 (count (at (select {r: (wavg (clo j) j) from: T0 by: k}) 'r)) -- 0
 ;; over rows the closure and the if atom raise as the others do
