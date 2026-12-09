@@ -85,9 +85,9 @@
 (set ns.Mif if)
 (set lam (fn [a b c] 99))
 (at (select {ns: (first (list {Mif: lam})) r: (ns.Mif (> v 2) 1 0) from: t}) 'r) -- [99 99 99 99]
-;; a let of the first segment leaves ns.Mif to the let (its eval through the
-;; global is tracked by #2463): the query is not rewritten to the global form
-(at (select {r: (do (let ns (first (list {Mif: lam}))) (ns.Mif (> v 2) 1 0)) from: t}) 'r) -- [0 0 1 1]
+;; a let of the first segment reads ns.Mif through the let's dict, not the
+;; global form, as the direct call does (#2463)
+(at (select {r: (do (let ns (first (list {Mif: lam}))) (ns.Mif (> v 2) 1 0)) from: t}) 'r) -- [99 99 99 99]
 
 ;; a flat alias is not hidden by an output or a clause key of its name, so
 ;; its answer stays exactly as without the dotted pass (#2189)
