@@ -5160,7 +5160,7 @@ void ray_cond_rowif_hook(bool on) {
 /* (do expr1 expr2 ...) — evaluate in sequence, return last. Pushes local scope. */
 ray_t* ray_do_fn(ray_t** args, int64_t n) {
     if (n == 0) return make_i64(0);
-    if (ray_env_push_scope() != RAY_OK) return ray_error("oom", NULL);
+    if (ray_env_push_scope() != RAY_OK) return ray_env_scope_limit();
     ray_t* result = NULL;
     for (int64_t i = 0; i < n; i++) {
         if (result) {
@@ -5945,7 +5945,7 @@ static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
          * query's aliases and locals; source columns stay visible through
          * its table, then the globals, as in a body the planner inlines. */
         if (ray_env_push_call_scope(ray_query_helper_table(), named) != RAY_OK)
-            return ray_error("oom", NULL);
+            return ray_env_scope_limit();
         uint8_t result_rows = 0;
         ray_t* result = vm_exec_counted(lambda, call_args, argc, row_args, &result_rows);
         ray_env_pop_scope();
@@ -5969,16 +5969,17 @@ static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
      * a column: the captures' frame for a closure, an empty call frame
      * otherwise, as a compiled helper keeps its locals in VM slots. */
     bool call_frame = has_closure || query;
-    if (has_closure && ray_env_push_capture(LAMBDA_CLOSURE(lambda), LAMBDA_CAPROWS(lambda),
-                                            LAMBDA_CAPQ(lambda)) != RAY_OK)
-        return ray_error("oom", NULL);
+    ray_err_t captured = has_closure ? ray_env_push_capture(LAMBDA_CLOSURE(lambda), LAMBDA_CAPROWS(lambda),
+                                                          LAMBDA_CAPQ(lambda)) : RAY_OK;
+    if (captured != RAY_OK)
+        return captured == RAY_ERR_LIMIT ? ray_env_scope_limit() : ray_error("oom", NULL);
     if (query && has_closure) ray_env_mark_call_scope(ray_query_helper_table(), named);
     if (query && !has_closure &&
         ray_env_push_call_scope(ray_query_helper_table(), named) != RAY_OK)
-        return ray_error("oom", NULL);
+        return ray_env_scope_limit();
     if (ray_env_push_scope() != RAY_OK) {
         if (call_frame) ray_env_pop_scope();
-        return ray_error("oom", NULL);
+        return ray_env_scope_limit();
     }
     /* Closures made inside the body capture down to this call's frames
      * (its captures or columns, and its parameters), never the caller's
