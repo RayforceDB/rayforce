@@ -2399,6 +2399,14 @@ ray_t* if_cell_check(ray_graph_t* g, ray_op_t* op, ray_t* cond_v, int untaken,
     return NULL;
 }
 
+/* An arm's value the `if` does not answer with: released, or freed when
+ * it is an error. */
+static void if_arm_drop(ray_t* v) {
+    if (!v) return;
+    if (RAY_IS_ERR(v)) ray_error_free(v);
+    else ray_release(v);
+}
+
 static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
     /* cond = inputs[0], then = inputs[1], else_id stored in ext->third_in */
     ray_t* cond_v = cond_in ? cond_in : exec_node(g, op_child(g, op, 0));
@@ -2444,15 +2452,17 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
         un_raised = !un_v || RAY_IS_ERR(un_v);
     }
 
+    /* the error answered is the first; an arm's value, or the unused
+     * arm's error, which the refcount does not track, is freed */
     if (!cond_v || RAY_IS_ERR(cond_v)) {
-        if (then_v && !RAY_IS_ERR(then_v)) ray_release(then_v);
-        if (else_v && !RAY_IS_ERR(else_v)) ray_release(else_v);
+        if_arm_drop(then_v);
+        if_arm_drop(else_v);
         return cond_v;
     }
     if ((!then_v || RAY_IS_ERR(then_v)) &&
         !(untaken == 1 && if_untaken_err(g, &then_v, else_v, refused))) {
         ray_release(cond_v);
-        if (else_v && !RAY_IS_ERR(else_v)) ray_release(else_v);
+        if_arm_drop(else_v);
         return then_v;
     }
     if ((!else_v || RAY_IS_ERR(else_v)) &&
