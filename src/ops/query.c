@@ -5563,15 +5563,21 @@ static bool expr_contains_call_id2(ray_t* expr, int64_t a, int64_t b) {
 
 /* Fallback can inline pure expressions even when the DAG cannot lower
  * their types or shapes. Never move effects or opaque user calls. */
-static bool query_inline_pure_form(ray_t* expr, int depth);
-static int64_t query_inline_pure_walk(ray_t* e, int64_t at, void* arg) { (void)arg; return query_inline_pure_form(e, (int)at); }
-static bool query_inline_pure(ray_t* expr, int depth) {
-    return RAY_UNLIKELY(form_shared(expr)) ? (form_once(expr, NULL, depth, query_inline_pure_walk, NULL)) != 0
-                                        : query_inline_pure_form(expr, depth);
+static bool query_inline_pure_form(ray_t* expr, ray_t* tbl, int depth);
+static int64_t query_inline_pure_walk(ray_t* e, int64_t at, void* arg) { return query_inline_pure_form(e, (ray_t*)arg, (int)at); }
+/* query_inline_pure over the table `tbl` (NULL: none) the query reads */
+static bool query_inline_pure_in(ray_t* expr, ray_t* tbl, int depth) {
+    return RAY_UNLIKELY(form_shared(expr)) ? (form_once(expr, tbl, depth, query_inline_pure_walk, tbl)) != 0
+                                        : query_inline_pure_form(expr, tbl, depth);
 }
-static bool query_inline_pure_form(ray_t* expr, int depth) {
+static bool query_inline_pure(ray_t* expr, int depth) { return query_inline_pure_in(expr, NULL, depth); }
+static bool query_inline_pure_form(ray_t* expr, ray_t* tbl, int depth) {
     if (!expr || depth > 24) return false;
     if (expr->type == -RAY_SYM && !(expr->attrs & ATTR_QUOTED)) {
+        /* A column of `tbl` no local of the caller has the name of is what
+         * the name reads in the query: a value, whatever the global of its
+         * name holds (#2346). */
+        if (tbl && tbl_has_col(tbl, expr->i64) && !ray_env_has_lexical_local(expr->i64)) return true;
         /* A name standing for a user function may be called by whatever
          * receives it; its effects cannot be moved or duplicated.  Globals
          * only: a scoped lookup here would bind a column into a helper's
@@ -5587,7 +5593,7 @@ static bool query_inline_pure_form(ray_t* expr, int depth) {
     if (id == lead_form_ids()[LF_QUOTE]) return expr->len == 2;
     if (!query_inline_pure_builtin(id)) return false;
     for (int64_t i = 1; i < expr->len; i++)
-        if (!query_inline_pure(es[i], depth + 1)) return false;
+        if (!query_inline_pure_in(es[i], tbl, depth + 1)) return false;
     return true;
 }
 
@@ -5624,6 +5630,7 @@ typedef struct key_pure_ctx {
     int n;
     int cond;                            /* walking a branch that may not run */
     bool clo;                            /* in an output that calls a closure (#2202) */
+    bool top;                            /* the query's own text, over g_key_col_tbl */
 } key_pure_ctx_t;
 
 enum { KEY_PURE_MAX_BIND = 32 };
@@ -5693,8 +5700,8 @@ static bool key_literal_is_fn(ray_t* v) {
 
 /* The context `b` resolves in: the bindings that were in scope there. */
 static key_pure_ctx_t key_bind_view(const key_bind_t* b) {
-    key_pure_ctx_t v = { NULL, NULL, 0, 0, false };
-    if (b->at) { v.closure = b->at->closure; v.binds = b->at->binds; v.n = b->at_n; }
+    key_pure_ctx_t v = { NULL, NULL, 0, 0, false, false };
+    if (b->at) { v.closure = b->at->closure; v.binds = b->at->binds; v.n = b->at_n; v.top = b->at->top; }
     return v;
 }
 
@@ -5774,7 +5781,7 @@ static bool key_lambda_call_pure(ray_t* lam, ray_t** args, int64_t nargs, int de
     ray_t* body = QBODY(lam);
     if (!body || body->type != RAY_LIST) return false;
     key_bind_t binds[KEY_PURE_MAX_BIND];
-    key_pure_ctx_t ctx = { LAMBDA_CLOSURE(lam), binds, 0, 0, false };
+    key_pure_ctx_t ctx = { LAMBDA_CLOSURE(lam), binds, 0, 0, false, false };
     ctx.clo = caller && caller->clo;
     if (!key_bind_params(LAMBDA_PARAMS(lam), args, nargs, KB_UNKNOWN, caller, &ctx)) return false;
     ray_t** es = ray_data(body);
@@ -5795,7 +5802,7 @@ static bool key_literal_call_kind(ray_t* lit, ray_t** args, int64_t nargs, uint8
     ray_t** le = ray_data(lit);
     if (outer->n > KEY_PURE_MAX_BIND) return false;
     key_bind_t binds[KEY_PURE_MAX_BIND];
-    key_pure_ctx_t ctx = { outer->closure, binds, outer->n, 0, outer->clo };
+    key_pure_ctx_t ctx = { outer->closure, binds, outer->n, 0, outer->clo, false };
     for (int i = 0; i < outer->n; i++) binds[i] = outer->binds[i];
     if (!key_bind_params(le[1], args, nargs, kind, outer, &ctx)) return false;
     if (depth < 0) depth = 0;   /* as in key_lambda_call_pure */
@@ -5820,6 +5827,10 @@ static _Thread_local bool g_key_unbound_call_pure;
  * the global of its name does not run (#2371). */
 static _Thread_local ray_t* g_key_hidden_tbl;
 static int key_head_hidden(int64_t id, const key_pure_ctx_t* ctx);
+/* Set by query_inline_helpers: the table the query reads.  In the query's
+ * own text a name of its column that no local has is the column, a value,
+ * whatever the global of its name holds (#2346). */
+static _Thread_local ray_t* g_key_col_tbl;
 
 static bool key_name_pure(int64_t id, ray_t** args, int64_t nargs, int depth, const key_pure_ctx_t* ctx) {
     bool called = args != NULL;
@@ -5856,6 +5867,9 @@ static bool key_name_pure(int64_t id, ray_t** args, int64_t nargs, int depth, co
         for (int64_t i = 0; keys && vals && i < keys->len; i++)
             if (ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs) == id) { v = ((ray_t**)ray_data(vals))[i]; break; }
     }
+    if (!v && !called && ctx->top && g_key_col_tbl && tbl_has_col(g_key_col_tbl, id) &&
+        !ray_env_has_lexical_local(id))
+        return true;
     if (!v) v = ray_env_get_local(id);       /* a parameter or let of a frame in scope */
     if (!v) v = ray_env_get_global(id);
     if (!v && ray_sym_is_dotted(id)) v = ray_env_get(id);   /* D.f: through the dict */
@@ -7134,7 +7148,7 @@ static int key_higher_order_pure(int64_t id, ray_t** es, int64_t n, int depth, k
     if (np > 0 && params->type != RAY_SYM) return 0;
     if (ctx->n + np > KEY_PURE_MAX_BIND) return 0;
     key_bind_t binds[KEY_PURE_MAX_BIND];
-    key_pure_ctx_t lctx = { ctx->closure, binds, ctx->n, 0, false };
+    key_pure_ctx_t lctx = { ctx->closure, binds, ctx->n, 0, false, false };
     for (int i = 0; i < ctx->n; i++) binds[i] = ctx->binds[i];
     for (int64_t i = 0; i < np; i++)
         binds[lctx.n++] = (key_bind_t){ ray_read_sym(ray_data(params), i, RAY_SYM, params->attrs),
@@ -7849,7 +7863,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
             if (param || nlet == LET_CAP || tbl_has_col(tbl, ln) ||
                 expr_contains_call_id2(le, lf[LF_LET], fn_id) ||
                 query_lead_names_param(le, params, 0) ||
-                !query_inline_pure(le, 0))
+                !query_inline_pure_in(le, tbl, 0))
                 return out;
             lets[nlet++] = (query_inline_binding_t){ ln, ((ray_t**)ray_data(leads[i]))[1] };   /* not-a-table */
             continue;
@@ -7857,7 +7871,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
         if (expr_contains_call_id2(leads[i], lf[LF_LET], fn_id) ||
             query_lead_names_param(leads[i], params, 0))
             return out;
-        bool pure = query_inline_pure(leads[i], 0);
+        bool pure = query_inline_pure_in(leads[i], tbl, 0);
         if (pure && i < 64) purebits |= 1ull << i;
         if (!pure) {
             /* copied as written: no name of it may read a local of the
@@ -7883,9 +7897,9 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
         ray_t* expanded = (lead_walk ? query_lead_walk : query_inline_walk)(body, tbl, formals, (int)params->len,
                                            depth + 1, budget, named || named_body, scope);
         if (!expanded) return out;
-        if (!query_inline_pure(expanded, 0)) { ray_release(expanded); return out; }
+        if (!query_inline_pure_in(expanded, tbl, 0)) { ray_release(expanded); return out; }
         for (int64_t i = 1; i < out->len; i++)
-            if (!query_inline_pure(dst[i], 0)) { ray_release(expanded); return out; }
+            if (!query_inline_pure_in(dst[i], tbl, 0)) { ray_release(expanded); return out; }
         ray_release(out);
         return expanded;
     }
@@ -7926,13 +7940,13 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
             value = ((ray_t**)ray_data(expanded))[expanded->len - 1];
     }
     /* a prior argument or value (#2092) */
-    bool prior = !query_inline_pure(value, 0);
+    bool prior = !query_inline_pure_in(value, tbl, 0);
     if (prior && !query_lead_arg_pure(value, 0)) {
         ray_release(expanded);
         return query_watch_keep(out, snap, nw);
     }
     for (int64_t i = 1; i < out->len; i++)
-        if (!query_inline_pure(dst[i], 0)) {
+        if (!query_inline_pure_in(dst[i], tbl, 0)) {
             if (!query_lead_arg_pure(dst[i], 0)) {
                 ray_release(expanded);
                 return query_watch_keep(out, snap, nw);
@@ -8000,7 +8014,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
                 }
                 if (x) ray_release(x);
                 seen++;
-            } else if (i < 64 ? (purebits >> i) & 1 : query_inline_pure(leads[i], 0)) {
+            } else if (i < 64 ? (purebits >> i) & 1 : query_inline_pure_in(leads[i], tbl, 0)) {
                 l = (lead_walk ? query_lead_walk : query_inline_walk)(leads[i], tbl, lets, seen, depth + 1, budget, named || named_body, scope);
             } else if (g_inline_lead_fx == 1) {
                 continue;                          /* left out: the check */
@@ -8020,7 +8034,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
             int64_t had = expr_name_count(body, lets[k].name, 0);
             for (int64_t i = 0; i < nleads; i++)
                 if (g_inline_lead_fx != 1 || (i < 64 ? (letbits >> i) & 1 : query_lead_let_name(leads[i]) >= 0) ||
-                    (i < 64 ? (purebits >> i) & 1 : query_inline_pure(leads[i], 0)))
+                    (i < 64 ? (purebits >> i) & 1 : query_inline_pure_in(leads[i], tbl, 0)))
                     had += expr_name_count(leads[i], lets[k].name, 0);   /* a statement written */
             if (expr_name_count(seq, lets[k].name, 0) != had) {
                 ray_release(seq);
@@ -8092,7 +8106,7 @@ static bool query_expr_has_helper_form(ray_t* expr) {
  * written, its helpers called each time, as the tree walker does. */
 static bool query_expr_effect_free(ray_t* expr) {
     key_bind_t binds[KEY_PURE_MAX_BIND];
-    key_pure_ctx_t ctx = { NULL, binds, 0, 0, false };
+    key_pure_ctx_t ctx = { NULL, binds, 0, 0, false, false };
     return key_expr_pure(expr, 0, &ctx);
 }
 
@@ -8102,7 +8116,7 @@ static bool query_expr_effect_free(ray_t* expr) {
  * at zero (#2176). */
 static bool query_text_effect_free(ray_t* expr) {
     key_bind_t binds[KEY_PURE_MAX_BIND];
-    key_pure_ctx_t ctx = { NULL, binds, 0, 0, false };
+    key_pure_ctx_t ctx = { NULL, binds, 0, 0, false, false };
     return key_expr_pure(expr, -QUERY_MAX_NEST, &ctx);
 }
 
@@ -8129,8 +8143,19 @@ static ray_t* query_inline_lead_effects(ray_t* expr, ray_t* tbl) {
     return y;
 }
 
+/* query_expr_effect_free of the text of a query over `tbl` */
+static bool query_expr_effect_free_over(ray_t* expr, ray_t* tbl) {
+    key_bind_t binds[KEY_PURE_MAX_BIND];
+    key_pure_ctx_t ctx = { NULL, binds, 0, 0, false, tbl != NULL };
+    ray_t* saved = g_key_col_tbl;
+    g_key_col_tbl = tbl;
+    bool r = key_expr_pure(expr, 0, &ctx);
+    g_key_col_tbl = saved;
+    return r;
+}
+
 static ray_t* query_inline_helpers(ray_t* expr, ray_t* tbl) {
-    if (!query_expr_has_helper(expr) || !query_expr_effect_free(expr)) {
+    if (!query_expr_has_helper(expr) || !query_expr_effect_free_over(expr, tbl)) {
         ray_retain(expr);
         return expr;
     }
@@ -41256,7 +41281,7 @@ static ray_t* select_plan_computed_key(ray_t* dict, ray_t* tbl, int64_t* key_nam
              * from every partition, as a by-dict key with an effect is
              * (prune_by_ok declines it): no partition pruning (#1661). */
             key_bind_t pure_binds[KEY_PURE_MAX_BIND];
-            key_pure_ctx_t pure_ctx = { NULL, pure_binds, 0, 0, false };
+            key_pure_ctx_t pure_ctx = { NULL, pure_binds, 0, 0, false, false };
             bool effect_free = key_expr_pure(by_expr, 0, &pure_ctx);
             if (where_expr) {
                 ray_t* fk = ray_vec_new(RAY_SYM, 2);
@@ -52326,7 +52351,7 @@ by_dict_done:
                         form_reads_begin();
                         bool was_alias = g_inline_alias;
                         g_inline_alias = true;
-                        expanded = !(reduced ? query_expr_has_helper(expr) : has_helper) || query_expr_effect_free(expr)
+                        expanded = !(reduced ? query_expr_has_helper(expr) : has_helper) || query_expr_effect_free_over(expr, g->table)
                                  ? query_inline_walk(expr, g->table, NULL, 0, 0, &inline_budget, false, &scope)
                                  : NULL;
                         g_inline_alias = was_alias;

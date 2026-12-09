@@ -93,7 +93,10 @@
 ;; A lambda written inline in the query that reaches the runtime (several
 ;; statements, so the planner does not substitute it) is still query text:
 ;; its literals follow the column rule, which bytecode constants could not.
-(at (select {v: ((fn [v] 1 (concat v 's)) s) e: (reverse x) from: T}) 'v) -- (list ['a 'a] ['b 'b] ['c 'c])
+;; the argument s is the column whatever the global s holds, so the body
+;; written in place is (concat s s), six values beside three rows, as with
+;; no global s and as the update raises (#2346)
+(at (select {v: ((fn [v] 1 (concat v 's)) s) e: (reverse x) from: T}) 'v) !- length
 (as 'SYM (at (select {v: ((fn [v] 1 (concat v 's)) s) e: (reverse x) from: TT}) 'v)) -- ['aa 'bb 'cc]
 (at (update {v: ((fn [v] 1 (concat v 's)) s) from: T}) 'v) !- length
 (as 'SYM (at (update {v: ((fn [v] 1 (concat v 's)) s) from: TT}) 'v)) -- ['aa 'bb 'cc]
@@ -101,7 +104,10 @@
 ;; A free source column keeps its provenance on every read, not only the
 ;; first, through concat and through a row-wise builtin.
 (set h2 (fn [v] 1 (concat (concat s v) s)))
-(at (select {v: (h2 s) from: T}) 'v) -- (list ['a 'a 'a] ['b 'b 'b] ['c 'c 'c])
+;; the argument s is the column whatever the global s holds: the body
+;; written in place is one concat of the whole column, as with no global s
+;; (#2346)
+(at (select {v: (h2 s) from: T}) 'v) -- ['a 'b 'c 'a 'b 'c 'a 'b 'c]
 (as 'SYM (at (select {v: (h2 s) from: TT}) 'v)) -- ['aaa 'bbb 'ccc]
 (at (update {v: (h2 s) from: T}) 'v) !- length
 (as 'SYM (at (update {v: (h2 s) from: TT}) 'v)) -- ['aaa 'bbb 'ccc]
@@ -110,10 +116,14 @@
 (at (update {v: (h3 x) from: T}) 'v) !- length
 (as 'SYM (at (update {v: (h3 x) from: TT}) 'v)) -- ['Aa 'Bb 'Cc]
 (at (select {n: (count (h3 x)) by: x from: T asc: x}) 'n) -- [2 2 2]
-;; Per group, a free source column is the group's rows, like a parameter.
+;; Per group, a free source column is the group's rows, like a parameter:
+;; the helper is written in place whatever the global s holds, so its
+;; (count s) is an aggregate of the group, and first of it is the domain
+;; error every spelling written in place raises (#2346)
 (set h4 (fn [v] 1 (count s)))
-(at (select {n: (first (h4 x)) by: x from: T asc: x}) 'n) -- [1 1 1]
-(at (update {n: (first (h4 x)) by: x from: T}) 'n) -- [1 1 1]
+(at (select {n: (first (h4 x)) by: x from: T asc: x}) 'n) !- domain
+(at (select {n: (first ((fn [v] 1 (count s)) x)) by: x from: T asc: x}) 'n) !- domain
+(at (update {n: (first (h4 x)) by: x from: T}) 'n) !- domain
 ;; An opaque helper can be the group key: it is evaluated once over the
 ;; table and grouped as a hidden column named after its column argument.
 (key (select {n: (count x) by: (mb s) from: T})) !- length
@@ -286,7 +296,10 @@ OUT4 -- ['p 'q 'r 'a 'b 'c]
 (set TS2 (table [x t] (list [1 2] (list "a" "b"))))
 (at (select {r: (concat t "") e: (reverse x) from: TS2}) 'r) -- (as 'STR ["a" "b"])
 (set hz (fn [v] 1 (concat v 'zz)))
-(at (select {r: (hz s) e: (reverse x) from: T4}) 'r) -- (list ['a 'zz] [' 'zz] ['c 'zz] ['d 'zz])
+;; the argument s is the column whatever the global s holds: the body
+;; written in place appends 'zz to the whole column, longer than the rows
+;; beside (reverse x), as with no global s (#2346)
+(at (select {r: (hz s) e: (reverse x) from: T4}) 'r) !- length
 (at (select {r: ((fn [v] 1 (concat (return v) "!")) s) e: (reverse x) from: T}) 'r) -- ['a 'b 'c]
 (at (select {r: ((fn [v] 1 (return (concat v "!")) 'never) s) e: (reverse x) from: T}) 'r) -- (list (list 'a "!") (list 'b "!") (list 'c "!"))
 (as 'SYM (at (select {r: ((fn [v] 1 (return (concat v "!")) 'never) s) e: (reverse x) from: TT}) 'r)) -- ['a! 'b! 'c!]
