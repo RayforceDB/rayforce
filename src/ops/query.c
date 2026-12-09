@@ -35658,6 +35658,10 @@ typedef struct {
     const int64_t* scan_cols;
     int64_t        scan_nc;
     bool           cand;
+    /* inside an aggregate whose argument reads no row (fv_agg_direct):
+     * the function a free vector of another length than the rows is read
+     * through, where it was the length error (#2360) */
+    ray_t*         agg_vf;
 } fv_cols_t;
 
 static void fv_cols_free(fv_cols_t* fc) {
@@ -35855,6 +35859,81 @@ static bool fv_scan_row_vector(ray_t* a, ray_t* tbl, fv_cols_t* fc) {
     return a->type > 0 && a->type != RAY_LIST && ray_is_vec(a) && a->len == nr;
 }
 
+/* May the argument `e` of an aggregate be evaluated as written, before
+ * the query runs: it reads no row, being literals, written symbols, free
+ * vectors (a dotted name holding a vector among them, which fv_value reads
+ * as its vector) and undotted names holding atoms (no column, output or
+ * private name) under builtins that run no code of the user's, each judged
+ * by the object its head holds?
+ * *other is set when a free vector in it is of neither one value nor the
+ * table's `nr` rows. */
+static bool fv_agg_scan(ray_t* e, ray_t* tbl, const fv_cols_t* fc, int64_t nr, bool* other, int depth) {
+    if (!e || RAY_IS_ERR(e) || depth > 32) return false;
+    if (e->type != RAY_LIST) {
+        ray_t* b = fv_value(e, tbl, fc);
+        if (b) {
+            if (b->len != 1 && b->len != nr) *other = true;
+            return b->len != nr;   /* one as long as the table is rows */
+        }
+        if (e->type != -RAY_SYM) return e->type < 0;   /* a literal atom */
+        if (e->attrs & ATTR_QUOTED) return true;   /* a written symbol */
+        int64_t s = e->i64;
+        if (ray_sym_is_private(s) || ray_sym_is_dotted(s)) return false;
+        for (int64_t i = 0; i < fc->naliases; i++)
+            if (fc->aliases[i] == s) return false;
+        ray_t* v = ray_env_get_lexical_local(s);
+        if (!v) {
+            if (tbl_has_col(tbl, s)) return false;
+            v = ray_env_get(s);
+        }
+        return v && v->type < 0;   /* an atom; a function, a list or none is not */
+    }
+    if ((e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    if (fv_value(e, tbl, fc)) return fv_agg_scan(((ray_t**)ray_data(e))[1], tbl, fc, nr, other, depth + 1);   /* not-a-table */
+    ray_t* f = fv_head_fn(e);
+    if (!f || fv_head_shadowed(e, tbl) || (f->attrs & RAY_FN_SPECIAL_FORM) || builtin_runs_code(f)) return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (!fv_agg_scan(((ray_t**)ray_data(e))[i], tbl, fc, nr, other, depth + 1)) return false;
+    return true;
+}
+
+/* The vector a free vector of another length than the rows stands for
+ * under an aggregate (#2360): the value itself, through a function no name
+ * reaches, which the planner lowers no call of, so the aggregate reads a
+ * vector the query computes, as it reads (til 2). */
+static ray_t* fv_vec_value_fn(ray_t* x) {
+    if (x) ray_retain(x);
+    return x;
+}
+
+/* The aggregate call `e`, whose arguments read no row (fv_agg_scan) and
+ * hold a free vector of another length than the table's rows, walked as
+ * fv_subst walks it, with each such vector it reads as rows, where it was
+ * the length error, read through fv_vec_value_fn: a vector the query
+ * computes, which the aggregate reads whole, as the direct call and as
+ * (sum (til 2)) (#2360).  NULL when `e` is no such call, or when the walk
+ * changes nothing; it keeps its route.  Over no row nothing is read, as
+ * before. */
+static ray_t* fv_subst(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc);
+static ray_t* fv_agg_direct(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
+    int64_t nr = ray_table_nrows(tbl);
+    if (nr <= 0 || fc->agg_vf) return NULL;
+    ray_t* f = fv_head_fn(e);
+    if (!f || fv_head_shadowed(e, tbl) || !agg_kernel_of_fn(f)) return NULL;
+    bool other = false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (!fv_agg_scan(((ray_t**)ray_data(e))[i], tbl, fc, nr, &other, 1)) return NULL;
+    if (!other) return NULL;
+    ray_t* vf = ray_fn_unary("vector", RAY_FN_NONE, fv_vec_value_fn);
+    if (!vf || RAY_IS_ERR(vf)) return vf ? vf : ray_error("oom", NULL);
+    fc->agg_vf = vf;
+    ray_t* r = fv_subst(e, tbl, rows, fc);
+    fc->agg_vf = NULL;
+    ray_release(vf);
+    if (r == e) { ray_release(r); return NULL; }
+    return r;
+}
+
 /* `e` with each free vector it reads as rows (`rows`: `e` itself is read
  * so) replaced by the private id of a column holding it, registered in
  * `fc`; a free vector there of neither one value nor the table's length is
@@ -35868,6 +35947,12 @@ static ray_t* fv_subst(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
         /* one value is spread as an atom, and over no row nothing is read,
          * whatever the table's length: both keep their answers */
         if (b->len == 1 || nr == 0 || (fc->proj && b->len != nr)) { ray_retain(e); return e; }
+        if (b->len != nr && fc->agg_vf) {
+            ray_t* c = ray_list_new(2);
+            if (c && !RAY_IS_ERR(c)) c = ray_list_append_take(c, fc->agg_vf);
+            if (c && !RAY_IS_ERR(c)) c = ray_list_append_take(c, b);
+            return c ? c : ray_error("oom", NULL);
+        }
         if (b->len != nr)
             return ray_error("length", "aggregate input has %lld values for %lld rows",
                              (long long)b->len, (long long)nr);
@@ -35907,6 +35992,10 @@ static ray_t* fv_subst(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 ||
         select_alias_skip_form(((ray_t**)ray_data(e))[0])) { ray_retain(e); return e; }
+    if (RAY_UNLIKELY(is_agg_expr(e)) && !fc->agg_vf) {
+        ray_t* d = fv_agg_direct(e, tbl, rows, fc);
+        if (d) return d;
+    }
     ray_t** el = (ray_t**)ray_data(e);
     ray_t* out = NULL;
     /* A vector of paths of a JSON read of a column is a column of paths, as

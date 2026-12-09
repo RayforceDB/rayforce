@@ -6,7 +6,7 @@
 ;; called per row, and through a helper in an aggregate under by:.  A LIST
 ;; global stays one whole value; a vector of one value, or in a projection
 ;; of another length, keeps its per-row reading; in an aggregate another
-;; length is the length error, as before.
+;; length is aggregated whole, as the direct call (#2360).
 (.sys.exec "rm -rf /tmp/rf_issue_1760") -- 0
 (set TS [2024.03.01D10:00:00.000 2024.01.05D09:30:00.000 2024.03.01D23:59:00.000 2024.02.07D11:00:00.000])
 (set SS ["a,b" "c" "d,e,f" "g,h"])
@@ -41,13 +41,13 @@
 (at (select {from: P where: (> v 15) r: (split WS ",")}) 'r) -- (list ["c"] ["d" "e" "f"] ["g" "h"])
 ;; a LIST global is one whole value; one value and another length keep
 ;; their per-row reading in a projection; another length in an aggregate
-;; is the length error
+;; is aggregated whole, as the direct call (#2360)
 (set WL (list "a,b" "c" "d,e,f" "g,h"))
 (at (select {from: t r: (split WL ",")}) 'r) -- (list (list ["a" "b"] ["c"] ["d" "e" "f"] ["g" "h"]) (list ["a" "b"] ["c"] ["d" "e" "f"] ["g" "h"]) (list ["a" "b"] ["c"] ["d" "e" "f"] ["g" "h"]) (list ["a" "b"] ["c"] ["d" "e" "f"] ["g" "h"]))
 (at (select {from: t r: (date [2024.03.01D10:00:00.000])}) 'r) -- (list [2024.03.01] [2024.03.01] [2024.03.01] [2024.03.01])
 (set W3 (take TS 3))
 (at (select {from: t r: (date W3)}) 'r) -- (list [2024.03.01 2024.01.05 2024.03.01] [2024.03.01 2024.01.05 2024.03.01] [2024.03.01 2024.01.05 2024.03.01] [2024.03.01 2024.01.05 2024.03.01])
-(select {from: t by: k r: (first (date W3))}) !- length
+(select {from: t by: k r: (first (date W3))}) -- (table [k r] (list [1 2] [2024.03.01 2024.03.01]))
 ;; under a constructor or type, as the column form (review of 7822e2d10)
 (at (select {from: t r: (list (date W))}) 'r) -- (at (select {from: t r: (list (date ts))}) 'r)
 (at (select {from: t r: (enlist (split WS ","))}) 'r) -- (at (select {from: t r: (enlist (split s ","))}) 'r)

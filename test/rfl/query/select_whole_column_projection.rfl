@@ -102,10 +102,10 @@
 (at (select {x: (count (til 3)) from: TPW}) 'x) -- [3]
 (at (select {x: (first (asc [3 1 2])) from: TPW}) 'x) -- [1]
 (select {x: (count (til 3)) y: (first (asc [3 1 2])) from: TPW}) -- (select {x: (count (til 3)) y: (first (asc [3 1 2])) from: TFW})
-;; a written vector of another length than the table's is a length error,
-;; in count as in every aggregate (#1462)
-(select {x: (count [1 2 3]) from: TPW}) !- length
-(select {x: (count [1 2 3]) from: TFW}) !- length
+;; a written vector of another length than the table's is aggregated whole,
+;; as the direct call, in count as in every aggregate (#2360)
+(select {x: (count [1 2 3]) from: TPW}) -- (table [x] (list [3]))
+(select {x: (count [1 2 3]) from: TFW}) -- (table [x] (list [3]))
 
 ;; An aggregate source that reads no column and has no DAG node, `(til 5)`,
 ;; is one collection whatever the row: `(count (til 5))` is 5, as outside a
@@ -178,7 +178,7 @@ ticks -- 1
 ;; A vector constant in an aggregate stands for a column: one of the
 ;; table's length is sliced per group and filtered by where: (the table's
 ;; rows before the filter; a parted table's rows across its partitions).
-;; Any other length is a length error; it was read past its end.  One
+;; Any other length is aggregated whole, as the direct call (#2360).  One
 ;; value spreads over the rows, and count keeps the vector's own length.
 (set W6 [10 20 30 40 50 60])
 (at (select {x: (sum W6) from: TFW}) 'x) -- [210]
@@ -190,16 +190,16 @@ ticks -- 1
 (at (select {x: (sum W6) from: TPW by: s where: (> k 2) asc: s}) 'x) -- [50 40 10 60]
 (at (select {x: (sum [7]) from: TFW}) 'x) -- [42]
 (set L3 [5 1 9])
-(select {x: (sum [1 2 3]) from: TFW}) !- length
-(select {x: (sum [1 2 3]) from: TPW}) !- length
-(select {x: (avg L3) from: TFW}) !- length
-(select {x: (sum (+ 1 L3)) from: TFW}) !- length
-(select {x: (max [1 2 3]) from: TFW by: s}) !- length
-(select {x: (max L3) from: TPW by: s}) !- length
-(select {x: (first L3) from: TFW by: s}) !- length
-(select {x: (sum [1 2 3 4]) from: TFW where: (> k 2)}) !- length
-(select {x: (count L3) from: TFW}) !- length
-(select {x: (count L3) from: TPW by: s asc: s}) !- length
+(select {x: (sum [1 2 3]) from: TFW}) -- (table [x] (list [6]))
+(select {x: (sum [1 2 3]) from: TPW}) -- (table [x] (list [6]))
+(select {x: (avg L3) from: TFW}) -- (table [x] (list [5.0]))
+(select {x: (sum (+ 1 L3)) from: TFW}) -- (table [x] (list [18]))
+(select {x: (max [1 2 3]) from: TFW by: s}) -- (table [s x] (list [b a c ' d] [3 3 3 3 3]))
+(select {x: (max L3) from: TPW by: s}) -- (table [s x] (list [b a c ' d] [9 9 9 9 9]))
+(select {x: (first L3) from: TFW by: s}) -- (table [s x] (list [b a c ' d] [5 5 5 5 5]))
+(select {x: (sum [1 2 3 4]) from: TFW where: (> k 2)}) -- (table [x] (list [10]))
+(select {x: (count L3) from: TFW}) -- (table [x] (list [3]))
+(select {x: (count L3) from: TPW by: s asc: s}) -- (table [s x] (list [' a b c d] [3 3 3 3 3]))
 
 (set ticks 0)
 (at (select {x: (sum (do (set ticks (+ ticks 1)) (at [1 2 3] 0))) from: TFW}) 'x) -- [6]
@@ -286,8 +286,8 @@ ticks -- 1
 (at (select {s: (sum V2) m: (sum (+ a 1)) by: k from: T3 where: (> a 990) asc: k}) 's) -- [5976 5964 5970]
 (at (select {s: (sum (+ a V2)) by: k from: T3 where: (> a 990) asc: k}) 's) -- [8964 8946 8955]
 (at (select {s: (+ a V2) m: (* a 2) from: T3 where: (> a 990)}) 's) -- [2973 2976 2979 2982 2985 2988 2991 2994 2997]
-(select {s: (sum [1 2]) m: (sum (+ a 1)) by: k from: T3 where: (> a 990)}) !- length
-(select {s: (sum [1 2]) m: (sum (+ a 1)) by: k from: T3 where: (> a 99999)}) !- length
+(select {s: (sum [1 2]) m: (sum (+ a 1)) by: k from: T3 where: (> a 990)}) -- (table [k s m] (list [1 2 0] [3 3 3] [2985 2988 2991]))
+(select {s: (sum [1 2]) m: (sum (+ a 1)) by: k from: T3 where: (> a 99999)}) -- (table [k s m] (list [] [] []))
 ;; take: and a dict computed key filter the rows before grouping too:
 ;; the vector meets them unfiltered, the where: as their selection (both
 ;; raised `length`; dev read the vector's first cells).
@@ -304,7 +304,7 @@ ticks -- 1
 (count (select {f: (sum [1 2]) by: k from: (take T7 0)})) -- 0
 (key (select {f: (sum [1 2]) from: (take T7 0)})) -- [f]
 (count (select {f: (sum [1 2]) from: (take T7 0)})) -- 1
-(select {f: (sum [1 2]) by: k from: T7 where: (> a 100)}) !- length
+(select {f: (sum [1 2]) by: k from: T7 where: (> a 100)}) -- (table [k f] (list [] []))
 ;; A collection-valued aggregate of a column-free source is one cell
 ;; without by: too, as each group takes it (it raised `length`).
 (set M5 (table [k v] (list [1 1 2 2 2] [10 20 30 40 50])))

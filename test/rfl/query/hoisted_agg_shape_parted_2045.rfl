@@ -23,7 +23,7 @@
 (at (select {from: P a: (sums n) r: (+ n (count v3)) where: (> n 1)}) 'r) -- [4 5]
 (at (select {from: P a: n r: (+ (sum k) (count v3)) where: (> n 1)}) 'r) -- [8 8]
 (at (select {from: P r: (* 2 (count v3)) where: (> n 1)}) 'r) -- [4]
-(select {from: P a: n r: (+ n (count v2)) where: (> n 1)}) !- length
+(select {from: P a: n r: (+ n (count v2)) where: (> n 1)}) -- (table [a r] (list [2 3] [4 5]))
 ;; an output beside the aggregate that reads a free vector: the kept rows'
 ;; count, then the select over the partitions, as over a table in memory:
 ;; the aggregate keeps its spread value (#1975)

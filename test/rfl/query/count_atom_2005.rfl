@@ -33,12 +33,12 @@
 (value (select {r: (count (do 7)) by: k from: t})) -- (list ['a 'b] [2 1])
 (at (update {r: (count (do 7)) from: t}) 'r) -- [3 3 3]
 ;; controls, so before: a column, a vector by the free-vector rule (one
-;; element 1, the table's length its rows, another length the error), a
+;; element 1, the table's length its rows, another length its own), a
 ;; computed collection, a quoted symbol (the row count), sum of a scalar
 (value (select {r: (count n) from: t})) -- (list [3])
 (value (select {r: (count v1) from: t})) -- (list [1])
 (value (select {r: (count v3) from: t})) -- (list [3])
-(select {r: (count v2) from: t}) !- length
+(select {r: (count v2) from: t}) -- (table [r] (list [2]))
 (value (select {r: (count (til 5)) from: t})) -- (list [5])
 (value (select {r: (count 'x) from: t})) -- (list [3])
 (value (select {r: (sum c) from: t})) -- (list [6])

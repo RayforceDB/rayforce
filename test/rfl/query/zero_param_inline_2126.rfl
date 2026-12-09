@@ -50,9 +50,9 @@ cnt -- 5
 (set N1 [1 2 3])
 (set hl (fn [] (let q N1) q))
 (set hl1 (fn [z] (let q N1) q))
-(select {from: tg by: g r: (count (hl))}) !- length
-(select {from: tg by: g r: (count (hl1 0))}) !- length
-(select {from: tg by: g r: (count (do (let q N1) q))}) !- length
+(select {from: tg by: g r: (count (hl))}) -- (table [g r] (list [a b] [3 3]))
+(select {from: tg by: g r: (count (hl1 0))}) -- (table [g r] (list [a b] [3 3]))
+(select {from: tg by: g r: (count (do (let q N1) q))}) -- (table [g r] (list [a b] [3 3]))
 ;; only an empty vector is no parameters: an atom as the parameter list is
 ;; not one, and the call is left as it stands
 (at (select {r: ((fn 0 (count i))) from: T}) 'r) -- [1 1 1 1]

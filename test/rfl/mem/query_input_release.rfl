@@ -36,9 +36,9 @@
 (set pk0 (at (.sys.mem) 'peak-bytes))
 (at (select {x: (count (til 3)) from: Pmw}) 'x) -- [3]
 (< (- (at (.sys.mem) 'peak-bytes) pk0) (/ Bmw 4)) -- true
-;; a written vector of another length is refused before anything is read
+;; a written vector of another length is aggregated whole before any row is read (#2360)
 (set pk0 (at (.sys.mem) 'peak-bytes))
-(select {x: (count [1 2 3]) from: Pmw}) !- length
+(select {x: (count [1 2 3]) from: Pmw}) -- (table [x] (list [3]))
 (< (- (at (.sys.mem) 'peak-bytes) pk0) (/ Bmw 4)) -- true
 ;; a free vector as long as the table (#1462): keyless it is read whole and
 ;; flattens nothing; under where: only the columns the select names are

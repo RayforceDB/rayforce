@@ -52,15 +52,15 @@ k -- 100
 ;; ── 4. provenance decides, not length: a value bound from the rows is
 ;; aligned with the selected rows whatever their count; any other value is
 ;; a written vector, under the rule for one (a global, a parameter, a let):
-;; one as long as the table is read as a column, one of another length is a
-;; `length` error in an aggregate, as the global written in place is ──
+;; one as long as the table is read as a column, one of another length is
+;; aggregated whole, as the global written in place is (#2360) ──
 (at (select {v: (do (let kk (* i 1)) (count kk)) from: T where: (> i 2)}) 'v) -- [3]
 (set V6 [9 9 9 9 9 9])
 (at (select {v: (do (let kk V6) (+ i kk)) from: T where: (> i 2)}) 'v) -- (at (select {v: (+ i V6) from: T where: (> i 2)}) 'v)
 (at (select {v: (do (let kk V6) (count kk)) from: T where: (> i 2)}) 'v) -- (at (select {v: (count V6) from: T where: (> i 2)}) 'v)
 (set V4 (til 4))
-(select {v: (do (let kk V4) (count kk)) from: T where: (> i 2)}) !- length
-(select {v: (count V4) from: T where: (> i 2)}) !- length
+(select {v: (do (let kk V4) (count kk)) from: T where: (> i 2)}) -- (table [v] (list [4]))
+(select {v: (count V4) from: T where: (> i 2)}) -- (table [v] (list [4]))
 (at (select {v: (do (let kk V4) (at kk 1)) from: T where: (> i 2)}) 'v) -- [1 1 1]
 
 ;; ── 5. from: and where: are evaluated once ──

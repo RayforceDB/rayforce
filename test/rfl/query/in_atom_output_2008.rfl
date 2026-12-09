@@ -43,7 +43,7 @@
 (value (select {r: (in (min n) w) from: t where: (> n 1)})) -- (list [false false])
 (value (select {r: (in 2 w) from: t where: (> n 1)})) -- (list [false false])
 (value (select {r: (in (max n) w) from: t where: (< n 3)})) -- (list [true true])
-(value (select {r: (in (first [1 9]) n) from: t})) !- length
+(value (select {r: (in (first [1 9]) n) from: t})) -- (list [true true true])
 ;; a column computed from the rows, and an output naming an earlier one
 (value (select {r: (in 3 (+ n 1)) from: t})) -- (list [true true true])
 (value (select {a: (+ n 1) r: (in (at [2] 0) a) from: t})) -- (list [2 3 4] [true true true])

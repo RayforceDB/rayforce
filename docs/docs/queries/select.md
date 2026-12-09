@@ -1055,8 +1055,8 @@ that made it) is an atom, each written into the twin as that value
 `(set gc (mk 1))`, `(gc 'x)` answers as `(and (in 'x s) (== 1 1))`, and a
 capture is read before a column or a global of its name, as the call reads
 it. These keep their answers too: a capture the body reads that holds a
-vector (written as its value under an aggregate it would raise `length`
-where the direct call answers,
+vector (written as its value under an aggregate, one as long as the table
+would be read as the rows where the direct call reads it whole,
 [#2216](https://github.com/RayforceDB/rayforce/issues/2216)), a list, a
 dict, a table, a function or a string (a string in a query's `in` is not
 supported), a capture as a call's head, a lambda made inside a
@@ -1699,16 +1699,21 @@ aggregate, `count` included, in `select` and `update`, keyless, under
   `8` and `4`, and `(== j (sum [4]))` compares with them. Until 2026-12 a
   select read the vector's own `4` there
   ([#2292](https://github.com/RayforceDB/rayforce/issues/2292));
-- a vector of any other length raises a `length` error, `count` included:
-  `(count [1 2 3])` over ten rows is an error, as `(sum [1 2 3])` is
-  (count kept the vector's own length until 2026-11; a computed
-  collection such as `(count (til 3))` still counts its values, see
-  below); over an empty table nothing of the vector is read:
-  `(count (til 0))` and a bound empty vector both count `0`.
+- a vector of any other length is aggregated whole, as the direct call
+  aggregates it and as a computed collection such as `(sum (til 3))` is
+  (see below): over ten rows `(sum [1 2 3])` is `6` and `(count [1 2 3])`
+  is `3`, one value, under `by:` each group's, and `(max (* 2 V))` with `V`
+  bound to `[1 2]` is `4`. This holds where the argument reads no row:
+  literals, vectors and atoms held by names, and builtins over them. An
+  argument that also reads the rows, `(count (+ v [1 2]))`, is still the
+  `length` error. Until 2026-12 every such vector was the `length` error
+  ([#2360](https://github.com/RayforceDB/rayforce/issues/2360)); over an
+  empty table nothing of the vector is read: `(count (til 0))` and a bound
+  empty vector both count `0`.
 
 The rule is by length alone: over a three-row table with `g` `[a b b]`,
-`(sum [1 2 3])` by `g` is `[1 5]`, while over ten rows it is a `length`
-error. A list is never read this way: a name holding one is one whole
+`(sum [1 2 3])` by `g` is `[1 5]`, while over ten rows it is `6` in every
+group. A list is never read this way: a name holding one is one whole
 value (see above). A vector meant as one whole value that happens to be as long as the
 table is read as a column too; read it through a call that takes it whole,
 `(sum (raze W))`, or a helper of several statements. An earlier output's alias is that output, not a vector of
@@ -1761,8 +1766,8 @@ table of `n` rows:
 (select {s: (count W) by: g from: t})                ; s [2 3 5]
 (select {s: (count W) from: t where: (> x 4)})       ; s [5]
 (update {s: (sum W) from: t where: (> x 4)})         ; s [0N 0N 0N 0N 0N 350 350 350 350 350]
-(select {s: (sum [1 2 3]) by: g from: t})            ; error: length
-(select {s: (count [1 2 3]) by: g from: t})          ; error: length
+(select {s: (sum [1 2 3]) by: g from: t})            ; s [6 6 6]
+(select {s: (count [1 2 3]) by: g from: t})          ; s [3 3 3]
 ((fn [v] (select {d: (count (distinct v)) by: g from: t})) [1 1 2 2 3 3 4 4 5 5])
 ; d [1 2 3]
 ```
@@ -1774,7 +1779,7 @@ effect in it runs once. A helper with several statements is not inlined;
 one whose statements before its value bind nothing but a `let` of a pure
 expression and name no parameter is written in place as a `do` of its
 statements and answers as its body written in place, so under `by:`
-`((fn [x] 1 (count x)) [1 2 3])` raises `length` as `(count [1 2 3])` does
+`((fn [x] 1 (count x)) [1 2 3])` is `3` in every group, as `(count [1 2 3])` is
 ([#2074](https://github.com/RayforceDB/rayforce/issues/2074),
 [#2092](https://github.com/RayforceDB/rayforce/issues/2092)). Any other,
 given no argument that reads the rows, runs once per group; given one, it
@@ -1791,9 +1796,12 @@ value in every group; a scalar stands for every row, as `1` does in
 (select {s: (sum (at [1 2 3] 0)) by: g from: t}) ; s [2 3 5], the group sizes
 ```
 
-The two rules answer differently for equal values: over the ten rows above,
-`(sum (til 3))` is `3` while `(sum [0 1 2])` raises `length`, and
-`(sum (take [7 8] 1))` is `7` while `(sum [7])` is `70`.
+The two rules answer differently for equal values where the vector has one
+value or as many as the table: over the ten rows above,
+`(sum (take [7 8] 1))` is `7` while `(sum [7])` is `70`, and
+`(sum (til 10))` is `45` while `(sum W)` is each group's slice. A vector of
+any other length answers alike either way: `(sum (til 3))` and
+`(sum [0 1 2])` are both `3`.
 
 The probability of `quantile` and `percentile` is not a source: it is one
 value for the whole aggregate, as the builtin's second argument is. It is
@@ -1830,8 +1838,8 @@ null or a negative count and whole groups above 1024, as `top` does outside
 a query. A count taken over a column, `(top price (count price))`, is each
 group's. The atom side of the binary aggregates computed from a column,
 `(wsum (first size) size)`, is a `type` error, and an aggregate of a
-literal vector, `(top price (count [1 2]))`, is the `length` error it is
-without `by:`.
+literal vector of another length than the table,
+`(top price (count [1 2]))`, is its direct call, `2`, as without `by:`.
 
 ```lisp
 (set n 2)
