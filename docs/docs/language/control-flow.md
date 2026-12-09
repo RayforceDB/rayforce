@@ -218,7 +218,9 @@ without one. Its last form is then planned as if it stood alone, and the names a
 still evaluated once each. A global bound to `do`, `(set mydo do)`, is `do`
 here too: `(mydo s v)` runs `s` once per query, as `(do s v)` does, and the same
 holds for a global bound to `if`, `try`, `fn`, `quote`, `and` or `or`
-([#2148](https://github.com/RayforceDB/rayforce/issues/2148)).
+([#2148](https://github.com/RayforceDB/rayforce/issues/2148)). A `let` or a
+parameter around the query holding `if`, `and` or `or` is that form too
+([#2513](https://github.com/RayforceDB/rayforce/issues/2513)).
 
 ```text
 ‣ (set T (table [a i g] (list ['x 'y 'x 'y] [1 2 3 4] [0 1 0 1])))

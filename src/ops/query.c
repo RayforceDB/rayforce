@@ -121,6 +121,30 @@ static int qfa_form_of(ray_t* v) {
     return -1;
 }
 
+/* The form if, and or or that a local of the frames the query runs in
+ * holds under the flat name `id`, as the evaluator resolves the head: its
+ * index in qfa_names, or -1.  The query is then planned with the form
+ * written in, as for a global bound to it (#2513). */
+static int qfa_local_form(int64_t id) {
+    if (ray_sym_is_dotted(id) || (!ray_env_get_local(id) && !ray_env_has_lexical_local(id))) return -1;
+    int kf = qfa_form_of(ray_env_get_head(id));
+    return kf == QFA_IF || kf == QFA_AND || kf == QFA_OR ? kf : -1;
+}
+
+/* Does a frame the query runs in hold if, and or or at all?  Nothing is
+ * looked up by name when none does. */
+static bool qfa_frames_hold_form(void) {
+    if (!__VM) return false;
+    for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
+        ray_scope_frame_t* f = &__VM->scope_stack[d];
+        for (int32_t i = 0; i < f->count; i++) {
+            int kf = qfa_form_of(f->vals[i]);
+            if (kf == QFA_IF || kf == QFA_AND || kf == QFA_OR) return true;
+        }
+    }
+    return false;
+}
+
 __attribute__((noinline))
 static void qfa_refresh(uint64_t be, uint64_t se) {
     if (g_qfa) ray_sys_free(g_qfa);
@@ -192,9 +216,12 @@ static inline bool qfa_none(void) {
  * parameters, an output), so a dotted head whose first segment is one is
  * left to that binding, not read as the global of the dotted name (#2189);
  * `bfull` (too many to list) leaves every dotted head as written. */
-typedef struct { uint8_t inl[64]; uint8_t* kept; int64_t b[48]; int32_t nb; bool full, bfull; } qfa_keep_t;
+/* `lb`/`nlb` hold the names a let or a lambda's parameters bind in the
+ * query, which a local holding a form does not reach (`lbfull`: too many
+ * to list, every one kept). */
+typedef struct { uint8_t inl[64]; uint8_t* kept; int64_t b[48]; int32_t nb; int64_t lb[16]; int32_t nlb; bool full, bfull, lbfull; } qfa_keep_t;
 static void qfa_keep_init(qfa_keep_t* k) {
-    k->full = false; k->bfull = false; k->nb = 0;
+    k->full = false; k->bfull = false; k->nb = 0; k->nlb = 0; k->lbfull = false;
     k->kept = g_qfa_n <= (int32_t)sizeof k->inl ? k->inl : (uint8_t*)ray_sys_alloc((size_t)g_qfa_n);
     if (!k->kept) { k->kept = k->inl; k->full = true; return; }
     memset(k->kept, 0, g_qfa_n <= (int32_t)sizeof k->inl ? sizeof k->inl : (size_t)g_qfa_n);
@@ -227,6 +254,12 @@ static _Thread_local ray_t* g_qfa_tbl;
  * rewritten to an `at` chain here (#2463). */
 static _Thread_local bool g_qfa_in_body;
 static void qfa_keep_add(qfa_keep_t* k, int64_t id) {
+    bool lb = k->lbfull;
+    for (int32_t i = 0; i < k->nlb && !lb; i++) lb = k->lb[i] == id;
+    if (!lb) {
+        if (k->nlb < (int32_t)(sizeof k->lb / sizeof k->lb[0])) k->lb[k->nlb++] = id;
+        else k->lbfull = true;
+    }
     /* record the bound name for a dotted head's first-segment check (#2189) */
     if (!qfa_name_bound(k, id)) {
         if (k->nb < (int32_t)(sizeof k->b / sizeof k->b[0])) k->b[k->nb++] = id;
@@ -281,6 +314,17 @@ static void qfa_keep_walk(qfa_keep_t* k, ray_t* e, int depth) {
  * leaves it to that binding (#2189). */
 static int64_t qfa_head_form(ray_t* h, const qfa_keep_t* k) {
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || k->full) return -1;
+    /* A local of the frames holding if, and or or, in the query's own text
+     * (a helper's body reads a free name as the global): that form, as a
+     * global bound to it is, unless the query binds the name again or a
+     * column has it, or the form's own name holds another function (#2513) */
+    int kl = g_qfa_in_body ? -1 : qfa_local_form(h->i64);
+    if (kl >= 0) {
+        bool hid = k->lbfull || (g_qfa_tbl && ray_table_has_col(g_qfa_tbl, h->i64)) ||
+                   (kl != QFA_IF && qfa_form_of(ray_env_get_global(g_qfa_ids[kl])) != kl);
+        for (int32_t i = 0; i < k->nlb && !hid; i++) hid = k->lb[i] == h->i64;
+        return hid ? -1 : g_qfa_ids[kl];
+    }
     for (int32_t i = 0; i < g_qfa_n; i++)
         if (g_qfa[i].alias == h->i64) {
             bool hid = k->kept[i] || ray_env_get_local(h->i64) || ray_env_has_lexical_local(h->i64) ||
@@ -35618,10 +35662,33 @@ static bool query_dotted_form_head(ray_t* e, int depth) {
     return false;
 }
 
+/* Does a call in `e`, the query's own text, have a head naming a local
+ * that holds if, and or or (qfa_local_form)?  Asked only while a frame holds
+ * one of them: the query is then planned with the form written in (#2513). */
+static bool query_local_form_head_in(ray_t* e, int depth) {
+    if (!e || depth > 64) return false;
+    if (e->type == RAY_DICT) {
+        ray_t* vs = ray_dict_vals(e);
+        for (int64_t i = 0; vs && vs->type == RAY_LIST && i < vs->len; i++)
+            if (query_local_form_head_in(((ray_t**)ray_data(vs))[i], depth + 1)) return true;
+        return false;
+    }
+    if (e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && qfa_local_form(h->i64) >= 0) return true;
+    for (int64_t i = 0; i < e->len; i++)
+        if (query_local_form_head_in(es[i], depth + 1)) return true;
+    return false;
+}
+static bool query_local_form_head(ray_t* e) {
+    return RAY_UNLIKELY(qfa_frames_hold_form()) && query_local_form_head_in(e, 0);
+}
+
 static __attribute__((noinline, cold)) ray_t* ray_select_qfa(ray_t** args, int64_t n) {
     if (n == 1 && args[0]) {
         qfa_count_slow();
-        if (qfa_query_mentions(args[0])) return ray_select_aliased(args, n);
+        if (qfa_query_mentions(args[0]) || query_local_form_head(args[0])) return ray_select_aliased(args, n);
     }
     return ray_select_forms(args, n);
 }
@@ -35674,7 +35741,8 @@ ray_t* ray_select(ray_t** args, int64_t n) {
     bool was = plan_oom_begin();
     ray_t* outer = g_query_clauses;
     g_query_clauses = n == 1 ? args[0] : NULL;
-    ray_t* r = RAY_UNLIKELY(!qfa_none() || (n == 1 && args[0] && query_dotted_form_head(args[0], 0))) ? ray_select_qfa(args, n) : ray_select_forms(args, n);
+    ray_t* r = RAY_UNLIKELY(!qfa_none() || (n == 1 && args[0] && (query_dotted_form_head(args[0], 0) || query_local_form_head(args[0]))))
+             ? ray_select_qfa(args, n) : ray_select_forms(args, n);
     g_query_clauses = outer;
     return plan_oom_end(r, was);
 }
@@ -60034,7 +60102,7 @@ static __attribute__((noinline)) ray_t* ray_update_forms(ray_t** args, int64_t n
 static __attribute__((noinline, cold)) ray_t* ray_update_qfa(ray_t** args, int64_t n) {
     if (n == 1 && args[0]) {
         qfa_count_slow();
-        if (qfa_query_mentions(args[0])) return ray_update_aliased(args, n);
+        if (qfa_query_mentions(args[0]) || query_local_form_head(args[0])) return ray_update_aliased(args, n);
     }
     return ray_update_forms(args, n);
 }
@@ -60043,7 +60111,8 @@ ray_t* ray_update(ray_t** args, int64_t n) {
     bool was = plan_oom_begin();
     ray_t* outer = g_query_clauses;
     g_query_clauses = n == 1 ? args[0] : NULL;
-    ray_t* r = RAY_UNLIKELY(!qfa_none() || (n == 1 && args[0] && query_dotted_form_head(args[0], 0))) ? ray_update_qfa(args, n) : ray_update_forms(args, n);
+    ray_t* r = RAY_UNLIKELY(!qfa_none() || (n == 1 && args[0] && (query_dotted_form_head(args[0], 0) || query_local_form_head(args[0]))))
+             ? ray_update_qfa(args, n) : ray_update_forms(args, n);
     g_query_clauses = outer;
     return plan_oom_end(if_cell_escaped(r), was);
 }
