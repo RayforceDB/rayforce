@@ -5060,17 +5060,23 @@ ray_t* cond_body(ray_t** args, int64_t n, bool rowif) {
                 ray_release(cond);
                 return ray_error("domain", "if: a boolean-vector condition needs an else arm");
             }
+            /* the choice is per row: its value is of the rows when the
+             * condition or an arm is (#2347) */
+            int8_t rows = g_eval_rows;
             ray_t* tv = ray_eval(args[i + 1]);
+            rows = rows_join(rows, g_eval_rows);
             if (tv && !RAY_IS_ERR(tv) && ray_is_lazy(tv)) tv = ray_lazy_materialize(tv);
             if (!tv || RAY_IS_ERR(tv)) { ray_release(cond); return tv ? tv : ray_error("oom", NULL); }
             ray_t* ev = (n - i - 2 == 1) ? ray_eval(args[i + 2])
                                             : ray_cond_fn(args + i + 2, n - i - 2);
+            rows = rows_join(rows, g_eval_rows);
             if (ev && !RAY_IS_ERR(ev) && ray_is_lazy(ev)) ev = ray_lazy_materialize(ev);
             ray_t* out = (!ev || RAY_IS_ERR(ev)) ? (ev ? ev : ray_error("oom", NULL))
                                                  : ray_cond_rows(cond, tv, ev);
             ray_release(cond);
             ray_release(tv);
             if (ev && !RAY_IS_ERR(ev)) ray_release(ev);
+            g_eval_rows = rows;
             return out;
         }
         /* A non-boolean vector condition is still tested whole: the

@@ -33254,6 +33254,47 @@ static ray_t* hoist_value(ray_t* v, hoist_ctx_t* c) {
 
 static ray_t* update_where_mask_vec(ray_t* tbl, ray_t* where_expr);
 
+/* The parted table `tbl` read into memory for the clauses `ns` (but
+ * `from:` at `from_i`): each column they read, flattened from its
+ * partitions; every column when `all`, a clause may read any, or a key
+ * is neither a name nor a list of names.  Owned, or an error. */
+static ray_t* hoist_parted_read(ray_t* tbl, ray_t** ns, int64_t nd, int64_t from_i, bool all) {
+    int64_t refs[256];
+    int nref = 0;
+    for (int64_t i = 0; i < nd && !all; i++) {
+        ray_t* x = ns[i];
+        if (i == from_i || !x) continue;
+        if (x->type == RAY_SYM) {
+            /* by: [g h], the names of its keys */
+            for (int64_t j = 0; j < x->len && nref < 256; j++) {
+                int64_t id = ray_read_sym(ray_data(x), j, x->type, x->attrs);
+                if (ray_table_has_col(tbl, id)) refs[nref++] = id;
+            }
+            all = nref >= 256;
+            continue;
+        }
+        if (x->type == RAY_DICT || x->type == RAY_TABLE) { all = true; break; }
+        nref = collect_col_refs_set(x, tbl, refs, 256, nref);
+        all = nref >= 256 || clause_runs_code_in(x, tbl, false);
+    }
+    int64_t nc = ray_table_ncols(tbl);
+    ray_t* out = ray_table_new(nc);
+    for (int64_t c = 0; c < nc && out && !RAY_IS_ERR(out); c++) {
+        int64_t cn = ray_table_col_name(tbl, c);
+        bool want = all;
+        for (int r = 0; r < nref && !want; r++) want = refs[r] == cn;
+        ray_col_meta_t m;
+        if (!want || !ray_table_col_meta_idx(tbl, c, &m)) continue;
+        ray_t* col = ray_table_col_idx(tbl, c);
+        if (!col || RAY_IS_ERR(col)) { ray_release(out); return col ? col : ray_error("oom", NULL); }
+        ray_t* v = RAY_IS_PARTED(m.type) || m.type == RAY_MAPCOMMON ? query_materialize_parted_col(col, tbl) : col;
+        if (!v || RAY_IS_ERR(v)) { ray_release(out); return v ? v : ray_error("oom", NULL); }
+        out = ray_table_add_col(out, cn, v);
+        if (v != col) ray_release(v);
+    }
+    return out ? out : ray_error("oom", NULL);
+}
+
 /* The query `dict` with its multi-form `do`s hoisted (hoist_do_expr): the
  * where: predicate's over the `from:` table, every other clause's over the
  * rows where: keeps.  `from:` and `where:` are evaluated once: when another
@@ -33396,6 +33437,27 @@ static ray_t* query_hoist_do_dict(ray_t* dict, bool* pushed, int64_t* key_names,
                 !(i < 64 ? (hasm >> i) & 1 : hoist_value_has_do(vs[i])))
                 continue;
             parted_rows = hoist_head_kind(vs[i]) != HK_DO || hoist_do_shape(vs[i], tbl) == HD_ORDERED;
+        }
+    }
+    if (parted && !from_sym && rest && by && where_i < 0) {
+        /* under by: without where:, an output binding a let the hoist binds
+         * reads the table in memory, the let a column of it each group
+         * reads its own rows of, as over an in-memory table (#2347, #2348) */
+        bool read = false;
+        for (int64_t i = 0; i < nd && !read; i++) {
+            int64_t k = sym_cell_runtime_id(keys, i);
+            if (hoist_clause_skipped(k) || k == id_from || k == id_by ||
+                !(i < 64 ? (hasm >> i) & 1 : hoist_value_has_do(vs[i])))
+                continue;
+            read = hoist_head_kind(vs[i]) != HK_DO || hoist_do_shape(vs[i], tbl) == HD_ORDERED;
+        }
+        if (read) {
+            /* an update keeps every column */
+            ray_t* ft = hoist_parted_read(tbl, ns, nd, from_i, !kept_only);
+            if (!ft || RAY_IS_ERR(ft)) { ray_release(tbl); ray_release(nv); return ft ? ft : ray_error("oom", NULL); }
+            ray_release(ns[from_i]); ray_retain(ft); ns[from_i] = ft;
+            ray_release(tbl); tbl = ft;
+            parted = false;
         }
     }
     if (!from_sym && (!parted || parted_rows)) { ray_retain(tbl); coltbl = tbl; }
