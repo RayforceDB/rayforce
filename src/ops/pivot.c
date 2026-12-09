@@ -2331,6 +2331,13 @@ ray_t* ray_if_taint_hit(ray_graph_t* g, ray_op_t* op) {
     return tn.val;
 }
 
+/* Is `v` a null the fill gives as the if's null: a null, an atom null, or
+ * the one element of a vector, a null? */
+static bool if_val_one_null(ray_t* v) {
+    if (!v || RAY_IS_ERR(v) || RAY_IS_NULL(v)) return v != NULL && !RAY_IS_ERR(v);
+    return ray_is_atom(v) ? RAY_ATOM_IS_NULL(v) : v->type > 0 && v->len == 1 && ray_vec_is_null(v, 0);
+}
+
 /* An arm planned as a cell of a LIST column (first, last, at, a helper
  * over them, #2268): `v`, its value.  The fill reads the cell as the
  * `if`'s type, which is right only for a cell it reads as it reads the
@@ -2351,6 +2358,22 @@ ray_t* if_cell_check(ray_graph_t* g, ray_op_t* op, ray_t* cond_v, int untaken,
         ray_t* v = *vp;
         if (!arm || arm->out_type != RAY_LIST || !v) continue;
         if (if_branch_is_list_shift(g, arm)) continue;   /* the column's cells, #2251 */
+        /* the arm a condition of one value does not take: never run, as
+         * the interpreter's `if` never runs it, so its cell sets no row
+         * count; the fill is given one zero of the if's type in its place.
+         * An atom or a null sets none, and is filled as before.  Beside a
+         * taken null, which the fill gives as the if's null rather than
+         * the direct call's, the untaken cell is filled as before too. */
+        if (untaken && (side ? untaken == 1 : untaken == 2) &&
+            !ray_is_atom(v) && !RAY_IS_NULL(v) && !if_val_one_null(side ? *else_v : *then_v)) {
+            ray_t* z = ray_null_fill(op->out_type, 1, NULL);
+            if (!z || RAY_IS_ERR(z)) return z ? z : ray_error("oom", NULL);
+            memset(ray_data(z), 0, ray_sym_elem_size(z->type, z->attrs));
+            z->attrs &= (uint8_t)~RAY_ATTR_HAS_NULLS;
+            ray_release(v);
+            *vp = z;
+            continue;
+        }
         /* a null, typed or not, alone or the one element of a vector, is
          * the if's null (false, 0x00 in an if of a type with none), as the
          * null written in place gives: the fill is given that null */
@@ -2378,6 +2401,33 @@ ray_t* if_cell_check(ray_graph_t* g, ray_op_t* op, ray_t* cond_v, int untaken,
         }
         int taken = (untaken && (side ? untaken != 2 : untaken != 1))
                         ? IF_UNTAKEN : if_side_taken(g, op, cond_v, untaken != 0, side);
+        /* a condition per row: the if answers as the interpreter's, which
+         * checks its arms' lengths before their types, the then arm first.
+         * Only an arm that is a cell some row takes: an arm no row takes
+         * is a stand-in by now, and an arm of one value reaches here as a
+         * vector of one, which the interpreter sees as an atom.  The error
+         * stands, as if_cell_err's does: row by row an update would read
+         * each row's own cell, which the direct if never reads.  Not in an
+         * update by:, whose groups' cells the plan reduces otherwise than
+         * the direct call (a first of a group skips its null cells): the
+         * type error stands there, as before.  Nor under a where: the
+         * plan reads as a selection: the condition has the table's rows,
+         * not the rows the where: keeps, against which the direct if
+         * checks the cell, so the type error stands there too. */
+        if (taken == IF_TAKEN && !untaken && !g->selection && !ray_if_in_update_by())
+            for (int k = 1; k >= 0; k--) {
+                ray_op_t* ao = k ? then_op : else_op;
+                ray_t* a = k ? *then_v : *else_v;
+                if (!ao || ao->out_type != RAY_LIST || if_branch_is_list_shift(g, ao)) continue;
+                if (!a || RAY_IS_ERR(a) || RAY_IS_NULL(a) || ray_is_atom(a) ||
+                    a->len == cond_v->len)
+                    continue;
+                if (k != side && if_side_taken(g, op, cond_v, false, k) != IF_TAKEN) continue;
+                g->if_refused = true;
+                ray_if_cell_seen++;
+                return ray_error("length", "if: condition has %lld rows, %s arm has %lld",
+                                 (long long)cond_v->len, k ? "then" : "else", (long long)a->len);
+            }
         if (taken == IF_TAKEN) return if_cell_err(g, t, op->out_type, side);
         /* no row takes it: the fill is given zeros of the if's type in its
          * place (the empty symbol or text in a SYM or STR if), as many as
@@ -2405,6 +2455,39 @@ static void if_arm_drop(ray_t* v) {
     if (!v) return;
     if (RAY_IS_ERR(v)) ray_error_free(v);
     else ray_release(v);
+}
+
+/* Does a condition read its rows one by one: a path from it to a column
+ * that passes through no reduction?  A condition of one cell is then a
+ * condition per row over one row, which the interpreter checks against its
+ * arms' lengths, not one value as a reduction's is.  Too large to walk:
+ * read as per row. */
+static bool if_cond_per_row(ray_graph_t* g, ray_op_t* n, int* budget) {
+    if (!n) return false;
+    if (--*budget < 0) return true;
+    switch (n->opcode) {
+    case OP_SCAN: return true;
+    case OP_CONST: return false;
+    case OP_SUM: case OP_PROD: case OP_MIN: case OP_MAX: case OP_COUNT:
+    case OP_AVG: case OP_FIRST: case OP_LAST: case OP_COUNT_DISTINCT:
+    case OP_STDDEV: case OP_STDDEV_POP: case OP_VAR: case OP_VAR_POP:
+    case OP_MEDIAN: case OP_ALL: case OP_ANY:
+        return false;
+    default: break;
+    }
+    for (uint8_t i = 0; i < n->arity && i < 2; i++)
+        if (n->in_id[i] != RAY_OP_NONE && if_cond_per_row(g, op_child(g, n, i), budget))
+            return true;
+    ray_op_ext_t* ext = find_ext(g, n->id);
+    if ((n->opcode == OP_IF || n->opcode == OP_SUBSTR || n->opcode == OP_REPLACE) && ext &&
+        ext->third_in != RAY_OP_NONE && if_cond_per_row(g, op_node(g, ext->third_in), budget))
+        return true;
+    if (n->opcode == OP_CONCAT && ext) {
+        uint32_t* trail = (uint32_t*)((char*)(ext + 1));
+        for (int i = 2; i < (int)ext->sym; i++)
+            if (if_cond_per_row(g, op_node(g, trail[i - 2]), budget)) return true;
+    }
+    return false;
 }
 
 static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
@@ -2476,7 +2559,12 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
          * would keep them in memory on every path */
         ray_t* tv = then_v;
         ray_t* ev = else_v;
-        ray_t* d = if_cell_check(g, op, cond_v, untaken, then_op, &tv, else_op, &ev);
+        /* a condition of one cell read row by row is a condition per row
+         * over one row: no arm of it is untaken */
+        int budget = 256;
+        int cu = untaken && !ray_is_atom(cond_v) &&
+                 if_cond_per_row(g, op_child(g, op, 0), &budget) ? 0 : untaken;
+        ray_t* d = if_cell_check(g, op, cond_v, cu, then_op, &tv, else_op, &ev);
         then_v = tv;
         else_v = ev;
         if (d) {

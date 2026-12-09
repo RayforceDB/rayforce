@@ -6,8 +6,8 @@
 (set Q (fn [] (try (select {p: (if (> v 2) (if (> v 1) (first l) 'x) (if (> v 1) (first l) 'y)) from: U}) (fn [e] (at e 'code)))))
 (set R (fn [] (try (update {p: (if (> v 2) (if (> v 1) (first l) 'x) (if (> v 1) (first l) 'y)) from: U}) (fn [e] (at e 'code)))))
 (set C (fn [] (try (select {p: (if (> v 2) (+ v 1) (+ v 2)) from: U}) (fn [e] (at e 'code)))))
-(Q) -- 'type
-(R) -- 'type
+(Q) -- 'length
+(R) -- 'length
 
 ;; the same loop over arms that answer, as the control
 (C)

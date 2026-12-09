@@ -1495,6 +1495,10 @@ extern _Thread_local int64_t ray_if_len_arm;
  * the fill does not read (pivot.c if_cell_check): that error is the
  * expression's answer, never retried row by row. */
 extern _Thread_local uint32_t ray_if_cell_seen;
+/* Is an update by: running on this thread (query.c)?  Its groups read a
+ * cell by the plan's reduction of each group, which is not always the
+ * direct call's cell (if_cell_check). */
+bool ray_if_in_update_by(void);
 /* A shared value kept with rows made from a stand-in (#2268): `mask`, a
  * BOOL vector of its rows or a BOOL atom for every row; t, out and side,
  * the cell's type, the `if`'s, the arm, for the error */

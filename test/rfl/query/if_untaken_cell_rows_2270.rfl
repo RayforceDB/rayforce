@@ -1,0 +1,77 @@
+;; #2270: an if over a cell of a LIST column (first, last, a helper over
+;; them).  The arm a condition of one value does not take is never run, as
+;; the direct if never runs it, so its cell sets no row count; with a
+;; condition per row, an arm that is neither one value nor one per row
+;; raises length, as the direct if does (it checks lengths before types).
+
+(set T (table [k v l s] (list ['a 'a 'b 'c 'c] [1 2 3 4 5] (list [1 2] "two" 'three 0N [7 8 9]) ["s1" "s2" "s3" "s4" "s5"])))
+(set U (table [k v l] (list ['a 'a 'b] [1 2 3] (list [5] 'three "two"))))
+(set Y (table [k v l] (list ['a 'a 'b 'c] [1 2 3 4] (list [1.5] 7 'x [3 4]))))
+(set F (fn [x] (first x)))
+
+;; the untaken arm's cell, two values, set the select's rows and the
+;; update's column length: as (if true 0 (first v)) gives
+(at (select {p: (if true 0 (first l)) from: T}) 'p) -- [0]
+(at (select {p: (if true 0 (first v)) from: T}) 'p) -- [0]
+(at (update {p: (if true 0 (first l)) from: T}) 'p) -- [0 0 0 0 0]
+(at (update {p: (if true 0 (first v)) from: T}) 'p) -- [0 0 0 0 0]
+(at (select {p: (if false (last l) 0) from: T}) 'p) -- [0]
+
+;; a condition per row over a cell: length, as the direct if
+(if (> (at T 'v) 2) (first (at T 'l)) (first (at T 'l))) !- length
+(at (select {p: (if (> v 2) (first l) (first l)) from: T}) 'p) !- length
+(at (select {p: (if (> v 2) (last l) (first l)) from: U}) 'p) !- length
+(at (select {p: (if (> v 2) (F l) 'x) from: T}) 'p) !- length
+(at (select {p: (if (> v 2) (F l) 0) from: T}) 'p) !- length
+(at (select {p: (if (> v 2) (first l) 0) from: T}) 'p) !- length
+(if (> (at Y 'v) 2) (first (at Y 'l)) (at Y 'v)) !- length
+(select {from: Y where: (> v (if (> v 2) (first l) v))}) !- length
+(count (select {from: Y where: (> v (if (> v 2) (first l) v))})) !- length
+(update {v: 0 from: Y where: (> v (if (> v 2) (first l) v))}) !- length
+(delete {from: Y where: (> v (if (> v 2) (first l) v))}) !- length
+(select {s: (sum v) from: Y by: (if (> v 2) (first l) v)}) !- length
+(select {s: (sum v) from: Y by: {b: (if (> v 2) (first l) v)}}) !- length
+
+;; a cell of one value whose type the if does not hold: an update raises
+;; length too, as its select and the direct if do; one whose type the if
+;; holds is the one value
+(update {p: (if (> v 2) (F l) v) from: Y}) !- length
+(update {p: (if (> v 2) (first l) v) from: Y}) !- length
+(at (update {p: (if (> v 2) (first l) v) from: (table [v l] (list [1 2 3] (list [5] [6] [7])))}) 'p) -- [1 2 5]
+
+;; an update raises length too, row by row it read each row's own cell
+(update {p: (if (> v 2) (F l) 'x) from: T}) !- length
+(update {p: (if (> v 2) (first l) 'x) from: T}) !- length
+
+;; a condition of one cell from a reduction is one value; one read row by
+;; row over one row is a condition per row, whose arms are both run
+(at (select {p: (if (> (sum v) 0) 0 (first l)) from: (table [v l] (list [1] (list [1 2])))}) 'p) -- [0]
+(at (select {p: (if (> (sum v) 0) 0 (first l)) from: T}) 'p) -- [0]
+(if (> (at T 'v) 2) (last (at T 'l)) (last (at T 'l))) !- length
+(at (select {p: (if (> v 2) (last l) (last l)) from: T}) 'p) !- length
+
+;; the length is the cell's own, of an arm a row takes: an arm no row takes
+;; is not counted, and keeps its type error as before
+(at (select {p: (if (> v 99) (last l) (last l)) from: U}) 'p) !- type
+;; an update by: reads a group's cell by the plan's reduction of the group,
+;; which is not always the direct call's: its type error stands
+(at (update {p: (if (> v 2) (first l) 'x) from: T by: k}) 'p) !- type
+
+;; a by: key whose untaken cell is as long as the table: the key is [0], as
+;; by: {b: [0]} gives
+(set X (table [v l] (list [1 2 3] (list (list 1 'a "b") 2 3))))
+(select {s: (sum v) from: X by: {b: (if true [0] (first l))}}) !- length
+(select {s: (sum v) from: X by: {b: [0]}}) !- length
+
+;; beside a taken null cell, which the fill gives as the if's null, the
+;; untaken cell is filled as before
+(set N (table [v l] (list [1 2 3] (list [0N] [1 2] [4 5 6]))))
+(at (select {p: (if true (first l) (last l)) from: N}) 'p) -- [false false false]
+(at (select {p: (if false (last l) (first l)) from: N}) 'p) -- [false false false]
+(at (update {p: (if true (first l) (last l)) from: N}) 'p) -- [false false false]
+
+;; under a where:, the direct if checks the cell against the rows kept:
+;; a cell as long as them passes, and the arms' types raise, as on dev
+(set V (table [k v l] (list ['a 'a 'b] [1 2 3] (list [7] 'q [10 20]))))
+(at (select {p: (if (> v 2) (last l) 'x) from: V where: (> v 1)}) 'p) !- type
+(at (select {p: (if (> v 2) (last l) 'x) from: (select {from: V where: (> v 1)})}) 'p) !- type

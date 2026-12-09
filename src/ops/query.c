@@ -3367,6 +3367,8 @@ static bool expr_reads_rows_local(ray_t* e, ray_t* tbl, int depth) {
     return false;
 }
 static _Thread_local if_mix_state_t g_if_mix;
+/* Is an update by: running on this thread (pivot.c if_cell_check)? */
+bool ray_if_in_update_by(void) { return g_if_mix.by != 0; }
 /* The conditions of the `if`s whose arms the planner is compiling,
  * innermost first (compile_if_chain_dag), read only by compile_if_mix;
  * a nested select or update starts its own (ray_select_lowered,
