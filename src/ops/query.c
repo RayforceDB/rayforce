@@ -23452,6 +23452,8 @@ static __attribute__((noinline, cold)) ray_t* select_if_one_whole(ray_t* expr, r
     return out;
 }
 
+static ray_t* agg_if_one_whole(ray_t* e, ray_t* tbl, int64_t nrows);
+
 /* Does the call `e` name a column of `tbl` among its arguments, or theirs,
  * outside a quoted form?  A head is the function called, not read. */
 static bool empty_if_names_column(ray_t* e, ray_t* tbl, int depth) {
@@ -27559,6 +27561,13 @@ static ray_t* eval_scalar_agg_outputs(ray_t** dict_elems, int64_t dict_n,
                     src = eval_expr_whole_column_impl(agg_src_expr, tbl);
                 g_wv_binds = false;
             }
+            /* an if with one-value conditions and an effect: read over the
+             * whole columns once, its taken arm's effect once, a one value
+             * standing for every row, as the update and the direct call read
+             * it (#2265) */
+            if (!src && !empty_whole && nrows > 0 && agg_src_expr->type == RAY_LIST && !query_expr_effect_free(agg_src_expr) &&
+                rw_has_if(agg_src_expr, tbl, 0))
+                src = agg_if_one_whole(agg_src_expr, tbl, nrows);
             if (!src) src = rw_if_mix_err(agg_src_expr, tbl);
             if (!src) {
                 src = eval_expr_per_row_impl(agg_src_expr, tbl, nrows);
@@ -31166,6 +31175,32 @@ static ray_t* select_fallback_prereduce(ray_t* expr, void* vctx) {
         v = a;
     }
     return query_value_literal(v, c->tbl, NULL);
+}
+
+/* An aggregate's argument `e`, an if with an effect: its aggregates (the
+ * conditions') reduced once over the table, then read as a select output's
+ * if is (select_if_one_whole), the arm taken once (#2265).  NULL when it is
+ * no such if, or an error. */
+__attribute__((noinline, cold))
+static ray_t* agg_if_one_whole(ray_t* e, ray_t* tbl, int64_t nrows) {
+    /* only the arms the conditions take, as prereduce_if_taken reduces
+     * them: an aggregate in an arm not taken is not read, its effect does
+     * not run, its error is no error */
+    if (!e || e->type != RAY_LIST || e->len < 3 || !ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(e))[0]))) return NULL;
+    for (int64_t j = 1; j + 1 < e->len; j += 2) {       /* each condition one value of the rows */
+        ray_t* c = ((ray_t**)ray_data(e))[j];
+        if (expr_refs_row_column(c, tbl)) return NULL;
+    }
+    select_fallback_prereduce_ctx_t pc = { .tbl = tbl, .taken = true };
+    ray_t* red = select_fallback_has_agg(e) ? select_fallback_prereduce(e, &pc) : (ray_retain(e), e);
+    if (!red || RAY_IS_ERR(red)) {
+        if (red && (!strcmp(ray_err_code(red), "oom") || !strcmp(ray_err_code(red), "cancel"))) return red;
+        if (red) rw_swallow(red);
+        return NULL;                                /* the old route */
+    }
+    ray_t* src = select_if_one_whole(red, tbl, nrows);
+    ray_release(red);
+    return src;
 }
 
 /* An if whose condition reads an aggregate and no row column (#2179): one
