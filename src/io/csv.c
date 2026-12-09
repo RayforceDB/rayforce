@@ -2511,6 +2511,13 @@ static bool csv_finalize_run(csv_finalize_ctx_t* ctx, int* fill_cols,
     if (prog_len) ray_progress_span_phase("intern", prog_base + w1, w2);
     ctx->intern_ok = csv_intern_dicts(&ctx->dd, n_sym, ctx->sym_max_ids,
                                       prog_base + w1, w2);
+    /* The batch intern gives up on a cancel's flag even when a dispatch of
+     * its own skipped nothing (ray_sym_domain_intern_batch), as when the
+     * cancel came after the finalize dispatch above ran whole: the load
+     * answers cancel then, not a failure of its own (#2210). */
+    if (!ctx->intern_ok && pool &&
+        atomic_load_explicit(&pool->cancelled, memory_order_relaxed))
+        ctx->skipped = true;
     if (!ctx->intern_ok || ray_interrupted()) goto fail;
 
     if (n_sym > 0) {

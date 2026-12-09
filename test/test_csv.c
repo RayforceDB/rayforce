@@ -2987,10 +2987,13 @@ static test_result_t test_csv_read_cancel_pool(void) {
         TEST_ASSERT_TRUE(ref && !RAY_IS_ERR(ref) && ray_table_nrows(ref) == 200000);
         TEST_ASSERT_TRUE(ray_table_get_col_idx(ref, 0)->type == types[0]);
         ray_heap_test_scribble(true);
-        for (int mode = 0; mode < 2; mode++)
+        /* mode 2: the pool's flag set as dispatch k returns, its tasks all
+         * run, so the load's next step finds it with nothing skipped */
+        for (int mode = 0; mode < 3; mode++)
             for (uint32_t k = 1; k <= 16; k++) {
                 uint64_t skips = ray_pool_skips(ray_pool_get());
-                ray_pool_test_cancel_at(k, mode == 1);
+                if (mode == 2) ray_pool_test_cancel_after(k, true);
+                else ray_pool_test_cancel_at(k, mode == 1);
                 ray_t* got = NULL;
                 ray_err_t e = RAY_OK;
                 if (routes[r].splayed)
@@ -3014,8 +3017,9 @@ static test_result_t test_csv_read_cancel_pool(void) {
                 if (got && !RAY_IS_ERR(got)) ray_release(got);
                 else if (got) ray_error_free(got);
                 TEST_ASSERT_FMT(ok, "route %zu, mode %d, cancel at dispatch %u: not the table", r, mode, k);
-                /* no task skipped: the load made fewer than k dispatches */
-                if (!ray_pool_skipped(ray_pool_get(), skips)) break;
+                /* no task skipped: the load made fewer than k dispatches
+                 * (after its last, a cancel at its end skips nothing) */
+                if (mode < 2 && !ray_pool_skipped(ray_pool_get(), skips)) break;
             }
         ray_heap_test_scribble(false);
         ray_release(ref);

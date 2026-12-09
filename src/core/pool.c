@@ -1072,7 +1072,8 @@ static void pool_dispatch_at(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
         if (batch > (int64_t)cap) batch = cap;
         dispatch_round(pool, fn, ctx, total_elems, grain, first, (uint32_t)batch, prog);
         first += batch;
-    }    pool_test_cancel_tick(pool, true);
+    }
+    pool_test_cancel_tick(pool, true);
 }
 
 void ray_pool_dispatch(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
@@ -1155,7 +1156,8 @@ void ray_pool_dispatch_n(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
         if (batch > pool->task_cap) batch = pool->task_cap;
         dispatch_n_round(pool, fn, ctx, first, batch, prog);
         first += batch;
-    }    pool_test_cancel_tick(pool, true);
+    }
+    pool_test_cancel_tick(pool, true);
 }
 
 /* --------------------------------------------------------------------------
