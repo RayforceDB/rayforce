@@ -222,6 +222,10 @@ static void qfa_keep_free(qfa_keep_t* k) {
 /* The source table of the query being planned: a column of it hides a
  * global alias as a call's head, in a helper too (#2070). */
 static _Thread_local ray_t* g_qfa_tbl;
+/* Set while a helper's body is canonicalised: its parameters are substituted
+ * by the inliner, so a dotted head on a parameter is left for that, not
+ * rewritten to an `at` chain here (#2463). */
+static _Thread_local bool g_qfa_in_body;
 static void qfa_keep_add(qfa_keep_t* k, int64_t id) {
     /* record the bound name for a dotted head's first-segment check (#2189) */
     if (!qfa_name_bound(k, id)) {
@@ -335,6 +339,51 @@ static bool qfa_put(ray_t* e, ray_t** out, int64_t i, ray_t* sub) {
     return true;
 }
 
+/* A dotted head whose first segment a query frame binds is read through that
+ * binding, not the global dict of the name: `(ns.Mif …)` under `(let ns D)`
+ * becomes `((at ns 'Mif) …)`, so `ns` resolves to the frame's value and its
+ * member is the head, as the direct call reads it (#2463).  The head is the
+ * global `at`'s object, the one the direct call reads, not the symbol `at`,
+ * so a column or a local named `at` cannot hide it (a global rebind of `at`
+ * the direct call would read too).  A new reference to the `(at …)` chain,
+ * or NULL.
+ * The builtin is borrowed (not released); each `ray_sym` atom is owned and
+ * released after it is appended — on success the append keeps its own
+ * reference, on failure it keeps none, so the release frees it either way. */
+static ray_t* qfa_dotted_to_at(int64_t id) {
+    const int64_t* segs;
+    int ns = ray_sym_segs(id, &segs);
+    if (ns < 2) return NULL;
+    int64_t at_id = ray_sym_intern("at", 2);
+    if (at_id < 0) return NULL;
+    ray_t* at_fn = ray_env_get_global(at_id);   /* the global `at`, borrowed */
+    bool head_fn = at_fn && !RAY_IS_ERR(at_fn) && at_fn->type >= RAY_LAMBDA && at_fn->type <= RAY_VARY;
+    ray_t* acc = ray_sym(segs[0]);
+    if (!acc || RAY_IS_ERR(acc)) { if (acc) ray_error_free(acc); return NULL; }
+    for (int i = 1; i < ns; i++) {
+        ray_t* head = head_fn ? at_fn : ray_sym(at_id);   /* borrowed, or an owned fallback symbol */
+        ray_t* key = ray_sym(segs[i]);
+        ray_t* call = head && !RAY_IS_ERR(head) && key && !RAY_IS_ERR(key) ? ray_list_new(3) : NULL;
+        if (key && !RAY_IS_ERR(key)) key->attrs |= ATTR_QUOTED;
+        if (!call || RAY_IS_ERR(call)) {
+            if (!head_fn && head && !RAY_IS_ERR(head)) ray_release(head);
+            if (key && !RAY_IS_ERR(key)) ray_release(key);
+            if (call) ray_error_free(call);
+            ray_release(acc);
+            return NULL;
+        }
+        call = ray_list_append_take(call, head);
+        call = ray_list_append_take(call, acc);
+        call = ray_list_append_take(call, key);
+        if (!head_fn) ray_release(head);   /* owned fallback symbol */
+        ray_release(acc);                  /* owned (ray_sym, or the previous (at …)) */
+        ray_release(key);                  /* owned */
+        if (!call || RAY_IS_ERR(call)) { if (call) ray_error_free(call); return NULL; }
+        acc = call;
+    }
+    return acc;
+}
+
 /* `e` with each head naming a form's alias written as the form, or NULL
  * when nothing changes; an error on oom.  `stmts`: `e` is a list of
  * statements (a lambda's body), not a call. */
@@ -361,6 +410,26 @@ static ray_t* qfa_canon(ray_t* e, const qfa_keep_t* k, bool stmts, int depth) {
             ray_t* s = ray_sym(form);
             if (!s || RAY_IS_ERR(s)) return s ? s : ray_error("oom", NULL);
             if (!qfa_put(e, &out, 0, s)) return ray_error("oom", NULL);
+        } else if (head >= 0 && !g_qfa_in_body && ray_sym_is_dotted(head)) {
+            /* a dotted head whose first segment a let or output of the query
+             * binds reads through that binding, not the global dict of the
+             * name (#2463); a helper parameter is left to the inliner.  Past
+             * the frame's binding cap `qfa_name_bound` reports every name
+             * bound, including a column of the first segment's name, so the
+             * rewrite is skipped there and the head keeps dev's answer. */
+            const int64_t* segs;
+            if (!k->bfull && ray_sym_segs(head, &segs) >= 2 && qfa_name_bound(k, segs[0])) {
+                ray_t* at = qfa_dotted_to_at(head);
+                if (!at) return ray_error("oom", NULL);
+                if (!qfa_put(e, &out, 0, at)) return ray_error("oom", NULL);
+                for (int64_t i = 1; i < e->len; i++) {
+                    ray_t* sub = qfa_canon(es[i], k, false, depth + 1);
+                    if (!sub) continue;
+                    if (RAY_IS_ERR(sub)) { if (out) ray_release(out); return sub; }
+                    if (!qfa_put(e, &out, i, sub)) return ray_error("oom", NULL);
+                }
+                return out;
+            }
         }
         if (head >= 0 && head == g_qfa_ids[QFA_QUOTE]) return out;   /* data */
         i0 = head >= 0 ? 1 : 0;
@@ -390,7 +459,10 @@ static ray_t* qfa_body(ray_t* lam) {
     qfa_keep_init(&k);
     qfa_keep_syms(&k, LAMBDA_PARAMS(lam));
     qfa_keep_walk(&k, body, 0);
+    bool was_in_body = g_qfa_in_body;
+    g_qfa_in_body = true;
     ray_t* nb = qfa_canon(body, &k, true, 0);
+    g_qfa_in_body = was_in_body;
     qfa_keep_free(&k);
     if (nb && RAY_IS_ERR(nb)) { ray_error_free(nb); return body; }
     if (!nb) { nb = body; ray_retain(nb); }   /* unchanged: kept, so it is walked once */

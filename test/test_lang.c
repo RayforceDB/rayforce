@@ -1212,6 +1212,50 @@ static test_result_t test_closure_tmpl_live_entry_own_nfo(void) {
     PASS();
 }
 
+/* The dotted-head rewrite (#2463) builds an `(at …)` chain for each run of a
+ * query whose dotted head a frame binds.  Live memory must stay flat over
+ * many runs: `ray_list_append_take` retains the item, so the builder has to
+ * release its own references (the audit found a leak of three atoms per
+ * `ns.Mif`, plus the intermediate lists for a longer head). */
+static test_result_t test_dotted_let_frame_no_leak(void) {
+    static const char* const setup[] = {
+        "(set ns.Mif if)", "(set lam (fn [a b c] 99))", "(set D99 {Mif: lam})",
+        "(set deepD {a: {b: {Mif: lam}}})",
+        "(set t (table [v g] (list [1 2 3 4] ['p 'q 'p 'q])))",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof setup[0]; i++) {
+        ray_t* r = ray_eval_str(setup[i]);
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "setup %zu: %s", i, ray_error_msg());
+        ray_release(r);
+    }
+    /* a deep head so the chain has intermediate `(at …)` lists; warm up once
+     * so the symbols it interns are kept before the trace */
+    const char* q = "(at (select {r: (do (let ns deepD) (ns.a.b.Mif (> v 2) 1 0)) from: t}) 'r)";
+    ray_t* w = ray_eval_str(q);
+    TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "warmup: %s", ray_error_msg());
+    ray_release(w);
+    ray_clear_error_trace();
+    ray_heap_gc();
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    for (int n = 0; n < 500; n++) {
+        ray_t* r = ray_eval_str(q);
+        bool ok = r && !RAY_IS_ERR(r);
+        if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+        if (!ok) { ray_mem_trace_t tr; ray_mem_trace_end(&tr); TEST_ASSERT_FMT(false, "run %d failed", n); }
+    }
+    ray_clear_error_trace();
+    ray_heap_gc();
+    ray_mem_trace_t tr;
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT_FMT(tr.net_bytes == 0, "the dotted-head rewrite leaks: %lld bytes over 500 runs", (long long)tr.net_bytes);
+    const char* const drop[] = { "(set ns 0)", "(set lam 0)", "(set D99 0)", "(set deepD 0)", "(set t 0)" };
+    for (size_t i = 0; i < sizeof drop / sizeof drop[0]; i++) {
+        ray_t* r = ray_eval_str(drop[i]);
+        if (r && !RAY_IS_ERR(r)) ray_release(r); else if (r) ray_error_free(r);
+    }
+    PASS();
+}
+
 /* ---- #1615: a like pattern's dropped plan-time error leaves no trace ----
  * A pattern computed from no column is evaluated once when the query is
  * planned; when that raises, the error is dropped and the pattern keeps its
@@ -18743,6 +18787,7 @@ const test_entry_t lang_entries[] = {
     { "lang/query/group_wide_null_masks", test_group_wide_null_masks, lang_setup, lang_teardown },
     { "lang/callprof/error_unwinds", test_callprof_error_unwinds, lang_setup, lang_teardown },
     { "lang/query/like_pattern_probe_leaves_no_trace", test_like_pattern_probe_leaves_no_trace, lang_setup, lang_teardown },
+    { "lang/query/dotted_let_frame_no_leak", test_dotted_let_frame_no_leak, lang_setup, lang_teardown },
     { "lang/callprof/repeated_requests", test_callprof_repeated_requests, lang_setup, lang_teardown },
     { "lang/callprof/repl_calls", test_callprof_repl_calls, lang_setup, lang_teardown },
     { "lang/query/group_classifier_owned_oom", test_query_group_classifier_owned_oom, lang_setup, lang_teardown },

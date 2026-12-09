@@ -1,0 +1,34 @@
+;; A let (or output or parameter) of a dotted head's first segment inside a
+;; query is read through that binding, not the global dict of the name, as
+;; the flat spelling and the direct call are (#2463, #2419).  ns holds the
+;; dict D, so ns.Mif is D's Mif (a lambda), the head, not the global ns.Mif.
+(set ns.Mif if)
+(set lam (fn [a b c] 99))
+(set D99 {Mif: lam})
+(set deepD {a: {Mif: lam}})
+(set t (table [v g] (list [1 2 3 4] ['p 'q 'p 'q])))
+;; a let of the first segment, over select, update, by:, where: and nested
+(at (select {r: (do (let ns D99) (ns.Mif (> v 2) 1 0)) from: t}) 'r) -- [99 99 99 99]
+(at (update {r: (do (let ns D99) (ns.Mif (> v 2) 1 0)) from: t}) 'r) -- [99 99 99 99]
+(at (select {r: (do (let ns D99) (ns.Mif (> v 2) 1 0)) from: t by: g}) 'r) -- [99 99]
+(at (select {from: t where: (do (let ns D99) (> (ns.Mif v 0 0) 50))}) 'v) -- [1 2 3 4]
+(at (select {r: (do (let ns deepD) (ns.a.Mif (> v 2) 1 0)) from: t}) 'r) -- [99 99 99 99]
+;; the direct call and the flat spelling agree
+(do (let ns D99) (ns.Mif 1 2 3)) -- 99
+(do (let Mif lam) (Mif 1 2 3)) -- 99
+;; an output of the first segment reads through the output, a parameter
+;; through the inliner; both give the member, not the global form
+(at (select {ns: (first (list {Mif: lam})) r: (ns.Mif (> v 2) 1 0) from: t}) 'r) -- [99 99 99 99]
+(at (select {r: ((fn [ns] (ns.Mif (> v 2) 1 0)) D99) from: t}) 'r) -- [99 99 99 99]
+;; a global dotted form with no shadow is still the form
+(at (select {r: (ns.Mif (> v 2) 1 0) from: t}) 'r) -- [0 0 1 1]
+;; the rewritten head is the `at` builtin's object, so a column or a let
+;; named `at` does not hide it: the member access still answers the lambda
+(at (select {r: (do (let ns D99) (ns.Mif (> v 2) 1 0)) from: (table [v at] (list [1 2 3 4] [9 9 9 9]))}) 'r) -- [99 99 99 99]
+(at (select {r: (do (let ns D99) (let at 7) (ns.Mif (> v 2) 1 0)) from: t}) 'r) -- [99 99 99 99]
+
+;; Past the frame's binding cap (over 48 outputs) qfa_name_bound reports every
+;; name bound, so a column named like the first segment must not trigger the
+;; rewrite: with a column `ns`, `ns.Mif` keeps dev's answer, the name error,
+;; not the `type` error `(at ns 'Mif)` would raise on the column.
+(select {a0: v a1: v a2: v a3: v a4: v a5: v a6: v a7: v a8: v a9: v a10: v a11: v a12: v a13: v a14: v a15: v a16: v a17: v a18: v a19: v a20: v a21: v a22: v a23: v a24: v a25: v a26: v a27: v a28: v a29: v a30: v a31: v a32: v a33: v a34: v a35: v a36: v a37: v a38: v a39: v a40: v a41: v a42: v a43: v a44: v a45: v a46: v a47: v a48: v a49: v r: (ns.Mif (> v 2) 1 0) from: (table [v ns] (list [1 2 3 4] [9 9 9 9]))}) !- name
