@@ -21893,8 +21893,37 @@ ray_t* ray_query_rowif_check(ray_t** args, int64_t slot) {
  * took, rather than boxed (#2104).  Otherwise, or when that pass declines,
  * the per-row pass. */
 static bool rw_arm_mix_one(ray_t* x, ray_t* tbl);
-static ray_t* select_per_row_mix(ray_t* expr, ray_t* tbl, int64_t nrows) {
-    if (rw_has_if(expr, tbl, 0) && rw_pure(expr, tbl, 0) && rw_arm_mix_one(expr, tbl)) {
+/* Is `e`, an output as written, an `if` whose arms are each a literal or a
+ * column?  Beside an `if` of arms of no common type, one with no such mix
+ * of its own is read as it is alone, not by that `if`'s per-row pass
+ * (#2467). */
+static __attribute__((noinline, cold)) bool select_if_plain_arms(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 4 || (e->len & 1) ||
+        !rw_if_kind(e, tbl)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 2; i < e->len; i += (i + 1 < e->len - 1) ? 2 : 1) {
+        ray_t* a = es[i];
+        bool plain = a && (a->type == -RAY_SYM ? (a->attrs & ATTR_QUOTED) || tbl_has_col(tbl, a->i64)
+                                               : a->type < 0 || (a->type > 0 && a->type != RAY_LIST));
+        if (!plain) return false;
+    }
+    return true;
+}
+/* `flag`: the graph's g->if_mix_one; `written`: the output as written.
+ * An output holding such an `if` of its own takes the pass whatever the
+ * flag says: the flag is set only for an output the planner compiled
+ * before another stopped it, so beside a neighbour the planner cannot
+ * compile it answered by the order of the two (#2290).  NULL when the
+ * output takes neither pass: it holds no arm mix of its own and the flag
+ * is not set, or it is an `if` of plain arms, read as it is alone (#2467).
+ * The mix is worked out once, and the arms are looked at only when there
+ * is none. */
+static ray_t* select_per_row_mix(ray_t* expr, ray_t* tbl, int64_t nrows, ray_t* written, bool flag) {
+    bool gate = expr && expr->type == RAY_LIST && rw_has_if(expr, tbl, 0) && rw_pure(expr, tbl, 0);
+    bool mix = gate && rw_arm_mix_one(expr, tbl);
+    if (!mix && (!flag || (select_if_plain_arms(written, tbl) && (gate || !rw_arm_mix_one(expr, tbl)))))
+        return NULL;
+    if (mix) {
         if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
         ray_t* bind_err = NULL;
         ray_t* aqt = bind_referenced_query(tbl, &expr, 1, &bind_err);
@@ -21910,18 +21939,8 @@ static ray_t* select_per_row_mix(ray_t* expr, ray_t* tbl, int64_t nrows) {
             v = scalar_atom_rows(v, nrows);
         if (v) return v;
     }
-    return eval_expr_per_row_impl(expr, tbl, nrows);
-}
-
-/* Does the select output `expr` hold an `if` whose arms have no common
- * type, left to the evaluator for its one-value condition, read here over
- * `tbl` alone (select_per_row_mix)?  g->if_mix_one says it only for an
- * output the planner compiled before another stopped it, so an output
- * read beside a neighbour the planner cannot compile answered by the
- * order of the two (#2290). */
-static bool select_out_mix_one(ray_t* expr, ray_t* tbl) {
-    return expr && expr->type == RAY_LIST && rw_has_if(expr, tbl, 0) && rw_pure(expr, tbl, 0) &&
-           rw_arm_mix_one(expr, tbl);
+    ray_t* r = eval_expr_per_row_impl(expr, tbl, nrows);
+    return r ? r : ray_error("oom", NULL);   /* NULL is the plain `if`'s alone read */
 }
 
 /* The per-row pass.  The views of its cells that map and its kin made go
@@ -52983,7 +53002,8 @@ by_dict_done:
                                     ? eval_expr_whole_column_impl(expr, eval_tbl)
                                     : nrows == 0 ? select_fallback_empty_col(expr, expanded_src ? expanded_src : dict_elems[i + 1], eval_tbl, rowif_pre_rows,
                                                                                  expr_agg || helper_agg, &empty_one)
-                                    : g->if_mix_one || select_out_mix_one(expr, eval_tbl) ? select_per_row_mix(expr, eval_tbl, nrows)
+                                    : (col = select_per_row_mix(expr, eval_tbl, nrows, dict_elems[i + 1], g->if_mix_one))
+                                    ? col
                                     : RAY_UNLIKELY(expr->type == RAY_LIST) && (col = select_if_one_whole(expr, eval_tbl, nrows))
                                     ? col
                                     : eval_expr_per_row_impl(expr, eval_tbl, nrows);
