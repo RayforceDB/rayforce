@@ -251,6 +251,18 @@ holds for a global bound to `if`, `try`, `fn`, `quote`, `and` or `or`
   The name is never read as a column, and a `let` of a name the query also has
   as a column or a global hides it in that `do`'s last form only: the other
   clauses still read the column or the global.
+- **A `do` in a helper's argument binds over the rows too.** Without
+  `by:`, a `let`, or a `do` holding one, in the argument of a helper the
+  planner does not inline (a named lambda, a closure or a lambda written in
+  place) binds its value over the selected rows, and the helper is called
+  once with the column, as `update` and the direct call call it:
+  `(h (do (let c (sum v)) (- v c)))` reads the column's sum, and an
+  aggregate of such a call, `(sum (h (do (let c (sums v)) c)))`, folds the
+  direct call's value. So does a `let` below a builtin's call:
+  `(- v (let c (sum v)))` subtracts the column's sum from each row. A
+  helper with an effect then runs once. A `do`
+  binding nothing, an effect and then a value, is still read row by row
+  ([#2460](https://github.com/RayforceDB/rayforce/issues/2460)).
 - **A nested `do` reads the outer `do`'s names.** When the last form is,
   or holds, another `do`, that `do`'s earlier forms run once over the
   selected rows too, after the outer ones, and read the names the outer

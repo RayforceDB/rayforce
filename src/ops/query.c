@@ -11141,6 +11141,9 @@ static bool wv_rowfree(ray_t* e, const wv_scope_t* sc, int depth) {
 }
 
 static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_scope_t* sc, bool agg);
+/* Set when expr_nests_whole_verb_in answers for a `let`, or a `do` holding
+ * one, below a call in the query's own expression (#2460). */
+static _Thread_local bool g_wv_binds;
 
 /* Walk the body of the lambda `fnv` (written in `lex`) as called from `sc`
  * with the arguments `args` (none for a builtin that calls it): does it
@@ -11317,6 +11320,17 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
     }
     if (fn->attrs & RAY_FN_SPECIAL_FORM) {
         WV_SJ_SKIP();
+        /* in the query's own expression, below a call (a helper's argument,
+         * where no do is hoisted): a `let`, or a `do` holding one, binds
+         * what it reads; read once per row, a row's value, so the call
+         * runs over the whole column, as the direct call and update run
+         * it (#2460).  A `do` binding nothing (an effect, then a value)
+         * keeps its per-row reading (#2062) */
+        if (!sc && depth > 0 &&
+            (wv_head_is_let(h) ? e->len == 3
+                               : (const void*)(uintptr_t)fn->i64 == (const void*)ray_do_fn && e->len > 2 &&
+                                 wv_do_has_let(e, NULL)))
+            return g_wv_binds = true;
         /* a `let`'s value is evaluated wherever the `let` is */
         if (wv_head_is_let_in(h, sc))
             return e->len == 3 && expr_nests_whole_verb_in(es[2], tbl, depth + 1, sc, agg);
@@ -27449,6 +27463,16 @@ static ray_t* eval_scalar_agg_outputs(ray_t** dict_elems, int64_t dict_n,
                 /* enlist stays the per-row constructor it is in a query,
                  * under by: too: (count (enlist x)) counts the rows */
                 src = scalar_edge_src_whole(agg_src_expr, tbl, nrows, spread);
+            }
+            /* a `let`, or a `do` holding one, below a call (a helper's
+             * argument): read per row it binds a row's value, so the source
+             * is evaluated once over the column, as the direct call
+             * evaluates it, its one value the aggregate's (#2460) */
+            if (!src && !vconst && !empty_whole) {
+                g_wv_binds = false;
+                if (expr_nests_whole_verb(agg_src_expr, tbl, 0) && g_wv_binds)
+                    src = eval_expr_whole_column_impl(agg_src_expr, tbl);
+                g_wv_binds = false;
             }
             if (!src) src = rw_if_mix_err(agg_src_expr, tbl);
             if (!src) {
