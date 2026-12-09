@@ -331,6 +331,18 @@ _Static_assert(sizeof(ray_pool_hdr_t) <= 16,
  * Thread-local state
  * -------------------------------------------------------------------------- */
 RAY_TLS ray_heap_t*     ray_tl_heap  = NULL;
+/* The heap a thread with none frees through: it holds no pool, so every
+ * block it frees misses the local search and goes to its owner's foreign
+ * list, as any other thread's free of a block it does not own does (#2132).
+ * Never registered, never drained.  ray_tl_free_heap is ray_tl_heap, or
+ * this one while that is NULL (ray_heap_set_tl keeps the two together), so
+ * the free path reads one pointer and tests nothing. */
+static ray_heap_t g_heap_none;
+RAY_TLS ray_heap_t*     ray_tl_free_heap = &g_heap_none;
+void ray_heap_set_tl(ray_heap_t* h) {
+    ray_tl_heap = h;
+    ray_tl_free_heap = h ? h : &g_heap_none;
+}
 
 /* Stats tracking — gated by RAY_MEM_STATS (1 in DEBUG builds, 0 in release).
  * All stats go through the per-heap struct (ray_tl_heap->stats) so that
@@ -2621,7 +2633,7 @@ void ray_file_map_release(ray_file_map_t* m) {
  * free walk needs: the walk only takes heap blocks (mmod 0), for which the
  * mapped-block arms of ray_free_node have nothing to do. */
 RAY_INLINE void ray_free_block(ray_t* v) {
-    ray_heap_t* h = ray_tl_heap;
+    ray_heap_t* h = ray_tl_free_heap;
 
     /* Legacy mmod==2 guard */
     if (v->mmod == 2) return;
@@ -2640,7 +2652,7 @@ RAY_INLINE void ray_free_block(ray_t* v) {
             atomic_fetch_sub_explicit(&g_direct_huge_outstanding, (int64_t)map_size,
                                       memory_order_relaxed);
         mem_trace_note_free(map_size);
-        if (h) RAY_STAT(h->stats.free_count++);
+        if (h != &g_heap_none) RAY_STAT(h->stats.free_count++);
         atomic_fetch_sub_explicit(&g_direct_bytes, (int64_t)map_size, memory_order_relaxed);
         atomic_fetch_sub_explicit(&g_direct_count, 1, memory_order_relaxed);
 #if RAY_HEAP_FILE_SPILL
@@ -2668,14 +2680,6 @@ RAY_INLINE void ray_free_block(ray_t* v) {
         }
         return;
     }
-
-    /* A thread with no heap (it handed its heap on with ray_heap_abandon,
-     * or destroyed it) leaves the block: live, its pool kept by whichever
-     * heap holds it, never reused.  Handing it to its owner's foreign list
-     * would free it, but every placement of that branch measured so far
-     * costs the hot free path an instruction per block, so the leak stays
-     * until a level one is found (#2132). */
-    if (!h) return;
 
     uint8_t order = v->order;
 
@@ -2755,6 +2759,9 @@ RAY_INLINE void ray_free_block(ray_t* v) {
      * Dropping it instead would strand the block and pin its pool against
      * reclamation for the life of the process. */
     if (RAY_UNLIKELY(!owner || owner->id != owner_id)) owner = h;
+    /* On a thread with no heap h is g_heap_none, whose list nothing
+     * drains: such a block stays live, its pool kept, as no owner is left
+     * to take it. */
 
     dfd_add(v);
     ray_t* head = atomic_load_explicit(&owner->foreign, memory_order_relaxed);
@@ -2763,7 +2770,7 @@ RAY_INLINE void ray_free_block(ray_t* v) {
     } while (!atomic_compare_exchange_weak_explicit(
                  &owner->foreign, &head, v,
                  memory_order_release, memory_order_relaxed));
-    RAY_STAT(h->stats.free_count++);
+    if (h != &g_heap_none) RAY_STAT(h->stats.free_count++);
 }
 
 /* The one-node free: v's owned references through ray_release_owned_refs,
@@ -2794,11 +2801,11 @@ RAY_INLINE void ray_free_node(ray_t* v) {
 
     ray_release_owned_refs(v);
 
-    ray_heap_t* h = ray_tl_heap;
+    ray_heap_t* h = ray_tl_free_heap;
 
     if (owned_map) {
         ray_file_map_release(owned_map);
-        if (h) RAY_STAT(h->stats.free_count++);
+        if (h != &g_heap_none) RAY_STAT(h->stats.free_count++);
         return;
     }
 
@@ -2825,7 +2832,7 @@ RAY_INLINE void ray_free_node(ray_t* v) {
         if (!m) m = ray_file_map_lookup(v);
         if (m) {
             ray_file_map_release(m);
-            if (h) RAY_STAT(h->stats.free_count++);
+            if (h != &g_heap_none) RAY_STAT(h->stats.free_count++);
             return;
         }
         if (v->type > 0 && v->type < RAY_TYPE_COUNT) {
@@ -2856,7 +2863,7 @@ RAY_INLINE void ray_free_node(ray_t* v) {
         } else {
             ray_vm_unmap_file(v, 4096);
         }
-        if (h) RAY_STAT(h->stats.free_count++);
+        if (h != &g_heap_none) RAY_STAT(h->stats.free_count++);
         return;
     }
 
@@ -3368,7 +3375,7 @@ void ray_heap_init(void) {
         reuse->idle_next = NULL;
         /* Environment belongs to the adopting thread, not the old owner. */
         heap_swap_dir(reuse->swap_path, sizeof(reuse->swap_path));
-        ray_tl_heap = reuse;
+        ray_heap_set_tl(reuse);
         /* Blocks of this heap freed by other threads while it was idle sat
          * on its foreign list, which only an owner drains: take them back
          * now, as its thread did when it left, so the adopter starts with
@@ -3443,7 +3450,7 @@ void ray_heap_init(void) {
      * the next option. */
     heap_swap_dir(h->swap_path, sizeof(h->swap_path));
 
-    ray_tl_heap = h;
+    ray_heap_set_tl(h);
 }
 
 /* Forward decl — released before this heap's pools are munmap'd so a
@@ -3487,7 +3494,7 @@ void ray_heap_abandon(void) {
     g_heap_idle = h;
     ray_registry_unlock();
 
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
 }
 
 /* Real teardown: unregisters the heap and munmaps its pools.
@@ -3567,7 +3574,7 @@ void ray_heap_destroy(void) {
 
     size_t heap_sz = (sizeof(ray_heap_t) + 4095) & ~(size_t)4095;
     ray_vm_free(h, heap_sz);
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
 
     /* Release bitmap ID after all memory is freed */
     heap_id_release(saved_id);
@@ -4241,7 +4248,7 @@ static bool heap_destroy_hand_on(ray_heap_t* h) {
     h->idle_next = g_heap_idle;
     g_heap_idle = h;
     ray_registry_unlock();
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     return true;
 }
 

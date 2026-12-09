@@ -721,7 +721,7 @@ static test_result_t test_heap_gc_parallel(void) {
 static test_result_t test_free_routes_to_owner_list(void) {
     ray_heap_t* heap_a = ray_tl_heap;
 
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     ray_heap_init();
     ray_heap_t* heap_b = ray_tl_heap;
     TEST_ASSERT_NOT_NULL(heap_b);
@@ -729,7 +729,7 @@ static test_result_t test_free_routes_to_owner_list(void) {
     ray_t* blk = ray_alloc(0);
     TEST_ASSERT_NOT_NULL(blk);
 
-    ray_tl_heap = heap_a;
+    ray_heap_set_tl(heap_a);
     ray_free(blk);
     TEST_ASSERT_NULL(atomic_load(&heap_a->foreign));
     TEST_ASSERT_EQ_U((uintptr_t)atomic_load(&heap_b->foreign), (uintptr_t)blk);
@@ -743,12 +743,12 @@ static test_result_t test_free_routes_to_owner_list(void) {
     TEST_ASSERT_EQ_U((uintptr_t)atomic_load(&heap_b->foreign), (uintptr_t)blk);
 
     /* The owner takes it back. */
-    ray_tl_heap = heap_b;
+    ray_heap_set_tl(heap_b);
     ray_heap_flush_foreign();
     TEST_ASSERT_NULL(atomic_load(&heap_b->foreign));
 
     ray_heap_destroy();
-    ray_tl_heap = heap_a;
+    ray_heap_set_tl(heap_a);
     PASS();
 }
 
@@ -767,7 +767,7 @@ static test_result_t test_free_routes_to_owner_list(void) {
 static test_result_t test_reclaim_worker_drains_owner_list(void) {
     ray_heap_t* heap_a = ray_tl_heap;
 
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     ray_heap_init();
     ray_heap_t* heap_b = ray_tl_heap;
     TEST_ASSERT_NOT_NULL(heap_b);
@@ -785,7 +785,7 @@ static test_result_t test_reclaim_worker_drains_owner_list(void) {
     TEST_ASSERT(booked1 > booked0, "allocation charged to heap_b");
 #endif
 
-    ray_tl_heap = heap_a;
+    ray_heap_set_tl(heap_a);
     ray_free(blk);
     TEST_ASSERT_EQ_U((uintptr_t)atomic_load(&heap_b->foreign), (uintptr_t)blk);
 #if RAY_MEM_STATS
@@ -807,9 +807,9 @@ static test_result_t test_reclaim_worker_drains_owner_list(void) {
     TEST_ASSERT_EQ_U(heap_b->stats.bytes_allocated, booked0);
 #endif
 
-    ray_tl_heap = heap_b;
+    ray_heap_set_tl(heap_b);
     ray_heap_destroy();
-    ray_tl_heap = heap_a;
+    ray_heap_set_tl(heap_a);
     PASS();
 }
 
@@ -829,34 +829,34 @@ static test_result_t test_cross_heap_cycle_bounds_pools(void) {
     enum { WARMUP = 32, ROUNDS = 128, BLOCK = 1u << 20 };  /* 1 MB blocks */
     ray_heap_t* heap_a = ray_tl_heap;
 
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     ray_heap_init();
     ray_heap_t* heap_b = ray_tl_heap;
     TEST_ASSERT_NOT_NULL(heap_b);
 
     /* Warm-up: let heap_b map whatever pools its steady state needs. */
     for (int i = 0; i < WARMUP; i++) {
-        ray_tl_heap = heap_b;
+        ray_heap_set_tl(heap_b);
         ray_t* v = ray_alloc(BLOCK);
         TEST_ASSERT_NOT_NULL(v);
-        ray_tl_heap = heap_a;
+        ray_heap_set_tl(heap_a);
         ray_free(v);
     }
-    ray_tl_heap = heap_b;
+    ray_heap_set_tl(heap_b);
     uint32_t pools_before = heap_b->pool_count;
     TEST_ASSERT((pools_before) > (0), "heap_b mapped a pool");
 
     /* 128 MB more through a heap whose pools are 32 MB. */
     bool saw_queued = false;
     for (int i = 0; i < ROUNDS; i++) {
-        ray_tl_heap = heap_b;
+        ray_heap_set_tl(heap_b);
         ray_t* v = ray_alloc(BLOCK);
         TEST_ASSERT_NOT_NULL(v);
-        ray_tl_heap = heap_a;
+        ray_heap_set_tl(heap_a);
         ray_free(v);
         if (atomic_load(&heap_b->foreign) != NULL) saw_queued = true;
     }
-    ray_tl_heap = heap_b;
+    ray_heap_set_tl(heap_b);
 
     /* Guards the assertion below against passing vacuously: if the frees had
      * never reached heap_b's list there would be nothing for it to take back
@@ -866,7 +866,7 @@ static test_result_t test_cross_heap_cycle_bounds_pools(void) {
     TEST_ASSERT_NULL(atomic_load(&heap_a->foreign));
 
     ray_heap_destroy();
-    ray_tl_heap = heap_a;
+    ray_heap_set_tl(heap_a);
     PASS();
 }
 
@@ -882,7 +882,7 @@ static test_result_t test_cross_heap_cycle_bounds_pools(void) {
 static test_result_t test_heap_abandon_is_adopted(void) {
     ray_heap_t* heap_a = ray_tl_heap;
 
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     ray_heap_init();
     ray_heap_t* heap_b = ray_tl_heap;
     TEST_ASSERT_NOT_NULL(heap_b);
@@ -900,18 +900,18 @@ static test_result_t test_heap_abandon_is_adopted(void) {
     TEST_ASSERT_EQ_U(ray_pool_of(blk)->heap_id, bid);
 
     /* A block of the abandoned heap, freed from elsewhere, still finds it. */
-    ray_tl_heap = heap_a;
+    ray_heap_set_tl(heap_a);
     ray_free(blk);
     TEST_ASSERT_EQ_U((uintptr_t)atomic_load(&heap_b->foreign), (uintptr_t)blk);
 
     /* The next thread adopts it rather than mapping a new one. */
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     ray_heap_init();
     TEST_ASSERT_EQ_U((uintptr_t)ray_tl_heap, (uintptr_t)heap_b);
     TEST_ASSERT_EQ_U(ray_tl_heap->pool_count, bpools);
 
     ray_heap_destroy();   /* real teardown — no thread owns heap_b now */
-    ray_tl_heap = heap_a;
+    ray_heap_set_tl(heap_a);
     PASS();
 }
 
@@ -923,7 +923,7 @@ static test_result_t test_heap_abandon_is_adopted(void) {
 static test_result_t test_heap_adopt_drains_foreign(void) {
     ray_heap_t* heap_a = ray_tl_heap;
 
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     ray_heap_init();
     ray_heap_t* heap_b = ray_tl_heap;
     TEST_ASSERT_NOT_NULL(heap_b);
@@ -931,16 +931,16 @@ static test_result_t test_heap_adopt_drains_foreign(void) {
     TEST_ASSERT_NOT_NULL(blk);
     ray_heap_abandon();
 
-    ray_tl_heap = heap_a;
+    ray_heap_set_tl(heap_a);
     ray_free(blk);                                   /* to heap_b, idle */
     TEST_ASSERT_EQ_U((uintptr_t)atomic_load(&heap_b->foreign), (uintptr_t)blk);
 
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     ray_heap_init();
     bool adopted = ray_tl_heap == heap_b;
     bool drained = atomic_load(&heap_b->foreign) == NULL;
     if (adopted) ray_heap_destroy();
-    ray_tl_heap = heap_a;
+    ray_heap_set_tl(heap_a);
     TEST_ASSERT(adopted, "the idle heap was adopted");
     TEST_ASSERT(drained, "its foreign list was taken back on adoption");
     PASS();
@@ -966,11 +966,11 @@ static test_result_t test_heap_thread_exit_abandons(void) {
     TEST_ASSERT_EQ_I(ray_thread_create(&tid, heap_thread_allocates, &theirs), RAY_OK);
     ray_thread_join(tid);
     TEST_ASSERT_NOT_NULL(theirs);
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     ray_heap_init();                    /* the idle list is LIFO: theirs first */
     bool adopted = ray_tl_heap == theirs;
     ray_heap_destroy();
-    ray_tl_heap = heap_a;
+    ray_heap_set_tl(heap_a);
     TEST_ASSERT(adopted, "the thread's heap went idle when it ended");
     PASS();
 }
@@ -985,7 +985,7 @@ static test_result_t test_heap_abandon_refreshes_swap_path(void) {
     char* saved_tmp = old_tmp ? strdup(old_tmp) : NULL;
     bool saved = (!old_swap || saved_swap) && (!old_tmp || saved_tmp);
 
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     unsetenv("RAY_HEAP_SWAP");
     setenv("TMPDIR", "/tmp/rayforce_adopt_old", 1);
     ray_heap_init();
@@ -998,7 +998,7 @@ static test_result_t test_heap_abandon_refreshes_swap_path(void) {
     bool fresh = ray_tl_heap &&
         strcmp(ray_tl_heap->swap_path, "/tmp/rayforce_adopt_new/") == 0;
     ray_heap_destroy();
-    ray_tl_heap = base;
+    ray_heap_set_tl(base);
 
     unsetenv("RAY_HEAP_SWAP");
     unsetenv("TMPDIR");
@@ -1277,7 +1277,7 @@ static test_result_t test_merge_with_slabs_and_freelist(void) {
     ray_heap_t* heap_a = ray_tl_heap;
 
     /* Build heap_b. */
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     ray_heap_init();
     ray_heap_t* heap_b = ray_tl_heap;
     TEST_ASSERT_NOT_NULL(heap_b);
@@ -1311,16 +1311,16 @@ static test_result_t test_merge_with_slabs_and_freelist(void) {
 
     /* Drive a block onto heap_b->foreign: allocate it on heap_b and free it
      * while heap_a is current — a cross-thread free goes to the owner. */
-    ray_tl_heap = heap_b;
+    ray_heap_set_tl(heap_b);
     ray_t* fblk = ray_alloc(0);
     TEST_ASSERT_NOT_NULL(fblk);
-    ray_tl_heap = heap_a;
+    ray_heap_set_tl(heap_a);
     ray_free(fblk);
     TEST_ASSERT_NOT_NULL(atomic_load(&heap_b->foreign));
 
     /* Capture pool count AFTER any allocs heap_a has performed for fblk —
      * lazy heap_add_pool may have grown the count. */
-    ray_tl_heap = heap_a;
+    ray_heap_set_tl(heap_a);
     uint32_t pools_before = heap_a->pool_count;
 
     /* Push & drain pending — exercises ray_heap_merge with all of:
@@ -1404,7 +1404,7 @@ static test_result_t test_alloc_copy_table_block(void) {
 
 static test_result_t test_mem_stats_no_heap(void) {
     ray_heap_t* save = ray_tl_heap;
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
 
     ray_mem_stats_t s;
     ray_mem_stats(&s);
@@ -1413,7 +1413,7 @@ static test_result_t test_mem_stats_no_heap(void) {
     TEST_ASSERT_EQ_U(s.bytes_allocated, 0);
     /* sys_* are filled from the system allocator, not gated on tl_heap. */
 
-    ray_tl_heap = save;
+    ray_heap_set_tl(save);
     PASS();
 }
 
@@ -1702,7 +1702,7 @@ static test_result_t test_free_owner_unregistered(void) {
     TEST_ASSERT_NOT_NULL(heap_a);
 
     /* Create heap_b and allocate a block on it. */
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     ray_heap_init();
     ray_heap_t* heap_b = ray_tl_heap;
     TEST_ASSERT_NOT_NULL(heap_b);
@@ -1720,7 +1720,7 @@ static test_result_t test_free_owner_unregistered(void) {
      * waiting to be merged — whose pools are still mapped.  So the block is
      * kept on the freeing heap's own list rather than dropped: dropping it
      * would strand it and pin its pool against reclamation for good. */
-    ray_tl_heap = heap_a;
+    ray_heap_set_tl(heap_a);
     ray_free(blk);
     TEST_ASSERT_NOT_NULL(atomic_load(&heap_a->foreign));
     TEST_ASSERT_NULL(atomic_load(&heap_b->foreign));
@@ -1732,7 +1732,7 @@ static test_result_t test_free_owner_unregistered(void) {
     /* Re-register heap_b and clean up via push_pending/drain_pending so
      * its pools are properly transferred and no address space leaks. */
     ray_heap_registry[bid % RAY_HEAP_REGISTRY_SIZE] = heap_b;
-    ray_tl_heap = heap_a;
+    ray_heap_set_tl(heap_a);
     ray_heap_push_pending(heap_b);
     ray_heap_drain_pending();
 
@@ -1762,7 +1762,7 @@ static test_result_t test_merge_slab_overflow(void) {
     TEST_ASSERT_EQ_U(heap_a->slabs[0].count, RAY_SLAB_CACHE_SIZE);
 
     /* Build heap_b and allocate + free some order-6 blocks there. */
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     ray_heap_init();
     ray_heap_t* heap_b = ray_tl_heap;
     TEST_ASSERT_NOT_NULL(heap_b);
@@ -1781,7 +1781,7 @@ static test_result_t test_merge_slab_overflow(void) {
 
     /* Merge heap_b into heap_a.  dst slab is full, so overflow blocks
      * fall through to heap_coalesce (the uncovered lines 1457-1471). */
-    ray_tl_heap = heap_a;
+    ray_heap_set_tl(heap_a);
     ray_heap_push_pending(heap_b);
     ray_heap_drain_pending();
 
@@ -1807,7 +1807,7 @@ static test_result_t test_gc_after_merge(void) {
     /* Build heap_b, populate it, merge into heap_a, then run GC. */
     ray_heap_t* heap_a = ray_tl_heap;
 
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     ray_heap_init();
     ray_heap_t* heap_b = ray_tl_heap;
     TEST_ASSERT_NOT_NULL(heap_b);
@@ -1823,7 +1823,7 @@ static test_result_t test_gc_after_merge(void) {
     }
     for (int i = 0; i < 16; i++) ray_free(blks[i]);
 
-    ray_tl_heap = heap_a;
+    ray_heap_set_tl(heap_a);
     ray_heap_push_pending(heap_b);
     ray_heap_drain_pending();
 
@@ -2067,7 +2067,7 @@ static test_result_t test_merge_foreign_pool_fallback(void) {
         ray_heap_t* made[2] = { NULL, NULL };
         ray_t* kept[2] = { NULL, NULL };
         for (int i = 0; i < idle; i++) {
-            ray_tl_heap = NULL;
+            ray_heap_set_tl(NULL);
             ray_heap_init();
             made[i] = ray_tl_heap;
             TEST_ASSERT_NOT_NULL(made[i]);
@@ -2077,16 +2077,16 @@ static test_result_t test_merge_foreign_pool_fallback(void) {
             for (int j = 0; j < 8; j++) if (j != 3) ray_free(run[j]);
         }
         for (int i = 0; i < idle; i++) {
-            ray_tl_heap = made[i];
+            ray_heap_set_tl(made[i]);
             ray_heap_abandon();
         }
 
         /* heap_b, the heap merged; heap_c, the foreign block's owner. */
-        ray_tl_heap = NULL;
+        ray_heap_set_tl(NULL);
         ray_heap_init();
         ray_heap_t* heap_b = ray_tl_heap;
         TEST_ASSERT_NOT_NULL(heap_b);
-        ray_tl_heap = NULL;
+        ray_heap_set_tl(NULL);
         ray_heap_init();
         ray_heap_t* heap_c = ray_tl_heap;
         TEST_ASSERT_NOT_NULL(heap_c);
@@ -2100,7 +2100,7 @@ static test_result_t test_merge_foreign_pool_fallback(void) {
 
         /* Merge heap_b into heap_a: heap_c's pool is in neither table, so
          * heap_find_pool(heap_a, cblk) is -1 and the merge reads phdr. */
-        ray_tl_heap = heap_a;
+        ray_heap_set_tl(heap_a);
         ray_heap_push_pending(heap_b);
         ray_heap_drain_pending();
 
@@ -2118,7 +2118,7 @@ static test_result_t test_merge_foreign_pool_fallback(void) {
          * idle heap neither adopted). */
         for (int i = 0; i < idle; i++) ray_free(kept[i]);
     }
-    ray_tl_heap = heap_a;
+    ray_heap_set_tl(heap_a);
     PASS();
 }
 
@@ -2709,9 +2709,9 @@ static test_result_t test_free_no_heap(void) {
     v->type = -RAY_I64;
 
     ray_heap_t* save = ray_tl_heap;
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     ray_free(v);            /* L944: !h → return (block intentionally leaked) */
-    ray_tl_heap = save;
+    ray_heap_set_tl(save);
 
     /* Block was not freed: still readable. */
     TEST_ASSERT_EQ_I(v->type, -RAY_I64);
@@ -3605,7 +3605,7 @@ typedef struct {
  * off the idle list on the way and put back by relieve_env_end. */
 static ray_heap_t* relieve_heap_new(relieve_env_t* e) {
     for (;;) {
-        ray_tl_heap = NULL;
+        ray_heap_set_tl(NULL);
         ray_heap_init();
         ray_heap_t* h = ray_tl_heap;
         if (!h || h->pool_count == 0) return h;
@@ -3634,7 +3634,7 @@ static bool relieve_spill_elsewhere(relieve_env_t* e) {
     bool spilled = b && relieve_pool_is_backed(s, b);
     if (s) ray_heap_destroy();
     ray_heap_set_anon_watermark(wm);
-    ray_tl_heap = cur;
+    ray_heap_set_tl(cur);
     return spilled;
 }
 
@@ -3713,13 +3713,13 @@ static void relieve_cgroup_clean(relieve_env_t* e) {
 }
 /* Destroy the test's heaps (current first), then put the parked ones back. */
 static void relieve_env_end(relieve_env_t* e, ray_heap_t* h1, ray_heap_t* h2) {
-    if (h1) { ray_tl_heap = h1; ray_heap_destroy(); }
-    if (h2) { ray_tl_heap = h2; ray_heap_destroy(); }
+    if (h1) { ray_heap_set_tl(h1); ray_heap_destroy(); }
+    if (h2) { ray_heap_set_tl(h2); ray_heap_destroy(); }
     for (int i = e->n; i-- > 0; ) {
-        ray_tl_heap = e->parked[i];
+        ray_heap_set_tl(e->parked[i]);
         ray_heap_abandon();
     }
-    ray_tl_heap = e->base;
+    ray_heap_set_tl(e->base);
     relieve_cgroup_ok(e);
     relieve_cgroup_clean(e);
     ray_heap_set_anon_watermark(e->wm);
@@ -4005,9 +4005,9 @@ static test_result_t test_relieve_drains_and_flushes(void) {
                && heap_find_pool(h, y) != heap_find_pool(h, x);
     ray_free(s);                                   /* into h's slab cache */
     bool cached = h->slabs[SLAB_INDEX(s->order)].count == 1;
-    ray_tl_heap = e.base;
+    ray_heap_set_tl(e.base);
     ray_free(x);                                   /* onto h's foreign list */
-    ray_tl_heap = h;
+    ray_heap_set_tl(h);
     bool queued = atomic_load(&h->foreign) == x;
 
     relieve_pressure(RELIEVE_POOL);
@@ -4603,7 +4603,7 @@ static test_result_t test_relieve_skips_other_heaps(void) {
     if (!other || !h || !o1 || !o3 || !x || !y) {
         if (x) ray_free(x);
         if (y) ray_free(y);
-        if (other) { ray_tl_heap = other; if (o1) ray_free(o1); if (o3) ray_free(o3); }
+        if (other) { ray_heap_set_tl(other); if (o1) ray_free(o1); if (o3) ray_free(o3); }
         relieve_env_end(&e, h, other);
         SKIP("heaps unavailable");
     }
@@ -4629,7 +4629,7 @@ static test_result_t test_relieve_skips_other_heaps(void) {
                      && atomic_load(&other->foreign) == o3;
 
     ray_free(x);
-    ray_tl_heap = other;
+    ray_heap_set_tl(other);
     ray_free(o1);
     relieve_env_end(&e, h, other);
     if (!spill) SKIP("no spill file");
@@ -4745,12 +4745,12 @@ static test_result_t test_relieve_needs_spill(void) {
     /* An off-heap block spills — mapped with no heap on the thread, so that
      * nothing is handed back for it — and there is room. */
     ray_heap_set_anon_watermark(c0 + 3 * RELIEVE_POOL / 4);
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     int64_t c1 = ray_heap_anon_committed();
     void* s = ray_sys_alloc((size_t)24 << 20);
     bool sys = s && ray_heap_anon_committed() == c1;
     if (s) ray_sys_free(s);
-    ray_tl_heap = h;
+    ray_heap_set_tl(h);
     ray_heap_relieve();
     bool relieved = h->pool_count == 1 && relieve_parked(h) == 0;
 
@@ -4830,7 +4830,7 @@ static test_result_t test_relieve_no_spill_file(void) {
         ram = b && heap_find_pool(s, b) >= 0 && !relieve_pool_is_backed(s, b);
         ray_heap_destroy();
     }
-    ray_tl_heap = h;
+    ray_heap_set_tl(h);
     ray_heap_relieve();
     bool pool = h->pool_count == 1;
 
@@ -4847,7 +4847,7 @@ static test_result_t test_relieve_no_spill_file(void) {
         if (d) ray_free(d);
         ray_heap_destroy();
     }
-    ray_tl_heap = h;
+    ray_heap_set_tl(h);
     ray_heap_direct_cache_drain();
     ray_heap_relieve();
     bool large = h->pool_count == 1;
@@ -4863,12 +4863,12 @@ static test_result_t test_relieve_no_spill_file(void) {
     bool had = old && strlen(old) < sizeof(saved);
     if (had) memcpy(saved, old, strlen(old) + 1);
     setenv("RAY_HEAP_SWAP", "/nonexistent-rayforce-spill/", 1);
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     int64_t c2 = ray_heap_anon_committed();
     void* sb = ray_sys_alloc((size_t)40 << 20);
     ram3 = sb && ray_heap_anon_committed() > c2;
     if (sb) ray_sys_free(sb);
-    ray_tl_heap = h;
+    ray_heap_set_tl(h);
     if (had) setenv("RAY_HEAP_SWAP", saved, 1);
     else unsetenv("RAY_HEAP_SWAP");
     ray_heap_relieve();
@@ -4898,7 +4898,7 @@ static bool relieve_large_spill_elsewhere(relieve_env_t* e) {
     if (d) ray_free(d);
     if (s) ray_heap_destroy();
     ray_heap_set_anon_watermark(wm);
-    ray_tl_heap = cur;
+    ray_heap_set_tl(cur);
     return spilled;
 }
 
@@ -5094,9 +5094,9 @@ static test_result_t test_relieve_abandon_spill(void) {
     bool kept = h->pool_count == 1 && relieve_backed_pools(h) == 0
              && heap_find_pool(h, live) == 0;
     int64_t dropped = held - ray_heap_anon_committed();
-    ray_tl_heap = e.base;
+    ray_heap_set_tl(e.base);
     ray_free(live);                              /* to the idle heap's foreign list */
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     ray_heap_init();                             /* adopts it back */
     bool back = ray_tl_heap == h;
     relieve_env_end(&e, back ? h : NULL, NULL);
@@ -5622,7 +5622,7 @@ static test_result_t test_relieve_make_room(void) {
         if (x) ray_free(x);
         if (y) ray_free(y);
         if (z) ray_free(z);
-        if (other) { ray_tl_heap = other; if (o1) ray_free(o1); }
+        if (other) { ray_heap_set_tl(other); if (o1) ray_free(o1); }
         relieve_env_end(&e, h, other);
         SKIP("heaps unavailable");
     }
@@ -5658,7 +5658,7 @@ static test_result_t test_relieve_make_room(void) {
 
     bool spared = other->pool_count == other_pools;
     ray_free(x);
-    ray_tl_heap = other;
+    ray_heap_set_tl(other);
     ray_free(o1);
     relieve_env_end(&e, h, other);
     TEST_ASSERT(layout, "one empty pool parked, one on the lists");
@@ -5696,9 +5696,9 @@ static test_result_t test_relieve_make_room_drains(void) {
                && heap_find_pool(h, y) != heap_find_pool(h, x);
     ray_free(s);                                   /* into h's slab cache */
     bool cached = h->slabs[SLAB_INDEX(s->order)].count == 1;
-    ray_tl_heap = e.base;
+    ray_heap_set_tl(e.base);
     ray_free(x);                                   /* onto h's foreign list */
-    ray_tl_heap = h;
+    ray_heap_set_tl(h);
     bool queued = atomic_load(&h->foreign) == x;
 
     /* 48 MB fits once pool 1 goes. */
@@ -5740,9 +5740,9 @@ static test_result_t test_relieve_visit_drains(void) {
                && heap_find_pool(h, y) != heap_find_pool(h, x);
     ray_free(s);                                   /* into h's slab cache */
     bool cached = h->slabs[SLAB_INDEX(s->order)].count == 1;
-    ray_tl_heap = e.base;
+    ray_heap_set_tl(e.base);
     ray_free(x);                                   /* onto h's foreign list */
-    ray_tl_heap = h;
+    ray_heap_set_tl(h);
     bool queued = atomic_load(&h->foreign) == x;
 
     ray_heap_set_anon_watermark(ray_heap_anon_committed());
@@ -6596,7 +6596,7 @@ static test_result_t test_lock_not_past_watermark(void) {
     }
     if (saved_dir) setenv("RAY_HEAP_SWAP", saved, 1);
     else unsetenv("RAY_HEAP_SWAP");
-    ray_tl_heap = h;
+    ray_heap_set_tl(h);
     if (d1) ray_free(d1);
     if (s1) ray_free(s1);
     /* Under the watermark: a direct block, a sys block. */
@@ -6666,7 +6666,7 @@ static test_result_t test_lock_bound(void) {
         if (a) ray_free(a);
         __RUNTIME->ram_limit = INT64_C(1) << 40;
         ray_heap_destroy();
-        ray_tl_heap = e.base;
+        ray_heap_set_tl(e.base);
     }
     lock_env_end(&e, NULL);
     if (missing) SKIP("no fresh heap, or its block unavailable");
@@ -7532,7 +7532,7 @@ static test_result_t test_calloc_raw_never_dispatches(void) {
  * spills; it is abandoned empty; one child adopts it and allocates, and a
  * second child adopts the parent's copy and allocates as well. */
 static int abandon_spill_child_allocs(ray_heap_t* want) {
-    ray_tl_heap = NULL;
+    ray_heap_set_tl(NULL);
     ray_heap_init();                       /* adopts the abandoned heap */
     if (ray_tl_heap != want) return 2;
     ray_t* v[64];
@@ -7579,13 +7579,13 @@ static test_result_t test_abandon_drops_last_spill_pool(void) {
 
     /* Take s back off the idle list and destroy it; put the rest back. */
     if (s) {
-        ray_tl_heap = NULL;
+        ray_heap_set_tl(NULL);
         ray_heap_init();
         if (ray_tl_heap == s) ray_heap_destroy();
         else if (ray_tl_heap) ray_heap_abandon();
     }
-    for (int i = e.n; i-- > 0; ) { ray_tl_heap = e.parked[i]; ray_heap_abandon(); }
-    ray_tl_heap = e.base;
+    for (int i = e.n; i-- > 0; ) { ray_heap_set_tl(e.parked[i]); ray_heap_abandon(); }
+    ray_heap_set_tl(e.base);
     ray_heap_set_anon_watermark(wm);
 
     TEST_ASSERT_NOT_NULL(s);
