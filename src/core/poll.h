@@ -135,6 +135,12 @@ struct ray_selector {
     struct {
         ray_poll_buf_t* buf;
         ray_io_fn       send_fn;
+        /* A publication behind a standing queue on a socket tries the queue
+         * again only once `retry_skip` later ones have passed; the gap
+         * doubles on each try that moves nothing, up to a bound, and is
+         * zero again once one does (ray_ipc_try_send_frame). */
+        uint16_t        retry_gap;
+        uint16_t        retry_skip;
         int64_t         limit_bytes;   /* per-connection backlog override; 0 = process default */
         int64_t         limit_frames;  /* idem; 0 = process default (which may be unlimited) */
         int64_t         hwm_bytes;     /* largest backlog ever queued on this connection */
