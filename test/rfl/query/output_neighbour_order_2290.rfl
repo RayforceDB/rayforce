@@ -1,0 +1,41 @@
+;; A select output answers alone, beside a neighbour and in either order
+;; alike, or raises the same error (#2290).  A neighbour the planner cannot
+;; compile ((as 'STR k)) takes the select to the evaluator.
+(set T2290 (table [k v s] (list ['a 'a 'b 'c 'c] [1 2 3 4 5] ["s1" "s2" "s3" "s4" "s5"])))
+
+;; an `if` of a condition of one value and arms of no common type: its arm,
+;; of two values, beside five rows raises length in both orders
+(at (select {p: (if true [1 2] k) from: T2290}) 'p) -- [1 2]
+(select {p: (if true [1 2] k) q: (as 'STR k) from: T2290}) !- length
+(select {q: (as 'STR k) p: (if true [1 2] k) from: T2290}) !- length
+(select {p: (if true [1 2] "q") q: (as 'SYM (if (> v 0) "z" [7 8 9])) from: T2290}) !- length
+(select {q: (as 'SYM (if (> v 0) "z" [7 8 9])) p: (if true [1 2] "q") from: T2290}) !- length
+;; under a where:, where the planner reads the written vector arm against
+;; the rows before the filter, the same if raises type alone and beside a
+;; neighbour, in either order
+(select {p: (if true [1 2] k) from: T2290 where: (> v 1)}) !- type
+(select {p: (if true [1 2] k) q: v from: T2290 where: (> v 1)}) !- type
+(select {p: (if true [1 2] k) q: (as 'STR k) from: T2290 where: (> v 1)}) !- type
+(select {q: (as 'STR k) p: (if true [1 2] k) from: T2290 where: (> v 1)}) !- type
+(select {p: (if true [1 2] k) q: (reverse v) from: T2290 where: (> v 1)}) !- type
+(select {p: (if false k [1 2]) q: (as 'STR k) from: T2290 where: (> v 1)}) !- type
+(select {p: (if true [1 2] 'x) q: (as 'STR k) from: T2290 where: (> v 1)}) !- type
+;; an arm of one type keeps its answer
+(at (select {p: (if true "ab" k) q: (as 'STR k) from: T2290 where: (> v 1)}) 'p) -- (at (select {p: (if true "ab" k) from: T2290 where: (> v 1)}) 'p)
+
+;; an `if` per row with a text arm beside a number raises type alone and
+;; beside a neighbour, in either order, with where: too
+(select {p: (if (> v 2) "two" v) from: T2290 where: (> v 1)}) !- type
+(select {p: (if (> v 2) "two" v) q: (as 'STR k) from: T2290 where: (> v 1)}) !- type
+(select {q: (as 'STR k) p: (if (> v 2) "two" v) from: T2290 where: (> v 1)}) !- type
+(select {p: (if (> v 2) 'two v) q: (as 'STR k) from: T2290}) !- type
+(select {p: (if (> v 2) s v) q: (as 'STR k) from: T2290}) !- type
+(select {p: (if (> v 2) (if (> v 4) "a" v) 0) q: (as 'STR k) from: T2290}) !- type
+
+;; arms of a common type, and an `if` under a call, answer as before
+(at (select {p: (if (> v 2) 1.5 v) q: (as 'STR k) from: T2290}) 'p) -- [1.0 2.0 1.5 1.5 1.5]
+(at (select {q: (as 'SYM (if (> v 0) "z" [7 8 9])) from: T2290}) 'q) -- [z z z z z]
+(at (select {p: (if (> v 2) "two" "one") q: (as 'STR k) from: T2290}) 'p) -- (list "one" "one" "two" "two" "two")
+;; a condition of one value runs one arm: an `if` in the arm it does not
+;; take is not run
+(at (select {p: (if (> (count v) 9) (if (> v 2) s 0) v) q: (as 'STR k) from: T2290}) 'p) -- [1 2 3 4 5]

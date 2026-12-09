@@ -82,13 +82,13 @@
 
 ;; beside other outputs: an `if` whose arms mix a symbol and a number raises
 ;; as it does alone, where the difference used to take the whole select to
-;; the per-row evaluator, which made it a LIST column; an output the DAG still
-;; declines (TIME minus TIME) takes the select there as before
+;; the per-row evaluator, which made it a LIST column; beside an output the
+;; DAG still declines (TIME minus TIME) it raises there too (#2290)
 (R "(select {n: (if (> v 1) 'hi 0) from: Q})") -- "ERR type"
 (R "(select {n: (if (> v 1) 'hi 0) d: (- d1 d2) from: Q})") -- "ERR type"
 (R "(select {d: (- t1 t2) n: (if b \"a\" 0) from: Q})") -- "ERR type"
 (R "(select {n: (if (> v 1) 'hi 0) d: (- d1 2024.01.01) from: Q where: (> v 3)})") -- "ERR type"
-(type (at (select {n: (if (> v 1) 'hi 0) d: (- d1 d2) e: (- (as 'TIME v) (as 'TIME v)) from: Q}) 'n)) -- 'LIST
+(select {n: (if (> v 1) 'hi 0) d: (- d1 d2) e: (- (as 'TIME v) (as 'TIME v)) from: Q}) !- type
 
 ;; readers, grouped aggregates and zero rows, as the select answered before
 (R "(select {r: (max (- d1 d2)) from: Q by: s})") -- "(table (as 'SYM (list \"s\" \"r\")) (list (as 'SYM (list \"x\" \"y\" \"z\")) [-2147474649i 0i 766i]))"

@@ -25,8 +25,9 @@
 (type (at (select {w: (if (> i 2) g g) x: (- m m) from: T}) 'w)) -- 'GUID
 (at (select {w: (if (> i 2) g g) x: (- m m) from: T}) 'w) -- (at T 'g)
 
-;; ─── mixed types still demote to LIST ───────────────────────────────────────
-(type (at (select {w: (if (> i 2) str 0) x: (- m m) from: T}) 'w)) -- 'LIST
+;; ─── mixed types raise type, as the output alone does (#2290) ──────────────
+(select {w: (if (> i 2) str 0) x: (- m m) from: T}) !- type
+(select {w: (if (> i 2) str 0) from: T}) !- type
 
 ;; ─── per-group fallback ─────────────────────────────────────────────────────
 (set G (table [k str d m] (list [a a b b] (list "a" "" "ccc" "dd") [2001.01.01 2002.01.01 2003.01.01 2004.01.01] [01:00:00.000 02:00:00.000 03:00:00.000 04:00:00.000])))

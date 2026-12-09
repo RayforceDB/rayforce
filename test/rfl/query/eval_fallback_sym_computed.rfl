@@ -19,8 +19,9 @@
 (type (at (select {from: t n: 'name x: (- m m)}) 'n)) -- 'SYM
 (at (select {from: t n: 'name x: (- m m)}) 'n) -- [Alice Bob Carol]
 
-;; a mixed-type projection still demotes to LIST rather than mis-typing
-(type (at (select {from: t n: (if (> i 1) 'hi 0) x: (- m m)}) 'n)) -- 'LIST
+;; a mixed-type projection raises type, as it does alone (#2290)
+(select {from: t n: (if (> i 1) 'hi 0) x: (- m m)}) !- type
+(select {from: t n: (if (> i 1) 'hi 0)}) !- type
 
 ;; ─── per-group fallback: a sym-valued non-aggregate output ──────────────────
 (set g (table [k name ts m] (list [a a b] [Alice Bob Carol] [2001.01.01D01:01:01.000000000 2002.02.02D02:02:02.000000000 2003.03.03D03:03:03.000000000] [01:00:00.000 02:00:00.000 03:00:00.000])))
