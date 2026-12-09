@@ -5537,6 +5537,11 @@ static _Thread_local bool g_inline_str_join;
  * helpers or writes them in place: a name bound to a builtin of the pure list is then
  * that builtin (#2201). */
 static _Thread_local bool g_inline_alias;
+/* Set while the body of a lambda written in the query (not a named helper's,
+ * nor inside one) is judged to be written in place: a call there of a let
+ * or a parameter of the caller holding a pure builtin is read where the
+ * query is, as the lambda reads it, so it is that builtin (#2510). */
+static _Thread_local bool g_inline_lit_local;
 /* the keyless select's own fallback walks its outputs: a body with a prior
  * under an if, and no and or or, is written in place (#2236) */
 static _Thread_local bool g_inline_prior_if;
@@ -5582,7 +5587,9 @@ static bool query_inline_pure_builtin(int64_t id) {
         (const void*)(uintptr_t)fn->i64 == (const void*)ray_str_join_fn)
         return true;
     int64_t own = ray_env_builtin_own_sym(fn);
-    if (own != id && !(g_inline_alias && fn == ray_env_get_global(id))) return false;
+    if (own != id && !(g_inline_alias && fn == ray_env_get_global(id)) &&
+        !(g_inline_alias && g_inline_lit_local && fn == ray_env_get_lexical_local(id) && dag_lit_local_builtin(fn, id)))
+        return false;
     for (size_t i = 1; i < NPURE; i++)
         if (pure_ids[i] == own) return true;
     return false;
@@ -8187,8 +8194,11 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
         /* a keyless select reads a prior under an if over the whole column,
          * as written in the query (#2118): such a body is written in place
          * there too, its arguments pure (#2236) */
+        bool was_lit = g_inline_lit_local;
+        g_inline_lit_local = !named && !named_body;
         bool pure = query_inline_pure_in(expanded, tbl, 0) ||
                     (g_inline_prior_if && query_prior_under_if(expanded, false, 0) && query_lead_arg_pure(expanded, 0));
+        g_inline_lit_local = was_lit;
         if (!pure) { ray_release(expanded); return out; }
         for (int64_t i = 1; i < out->len; i++)
             if (!query_inline_pure_in(dst[i], tbl, 0)) { ray_release(expanded); return out; }
