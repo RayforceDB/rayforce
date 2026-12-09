@@ -1,0 +1,35 @@
+;; @requires: posix  (a server is started through a POSIX shell via .sys.exec)
+;; #2496: a helper written in place whose one statement is an if on
+;; aggregates, the taken arm calling a builtin through a let-bound name,
+;; answers as the direct call does: on a restricted server a restricted
+;; builtin there raises access, alone and beside another output, and runs
+;; nothing.  Fixtures use the rf_test_hlr2496 prefix.
+(.sys.exec "rm -rf rf_test_hlr2496; mkdir -p rf_test_hlr2496") -- 0
+(write "rf_test_hlr2496/boot.rfl" "(set T (table [i s k] (list [3 1 4 1] ['p 'q 'p 'q] [1 2 1 2])))\n(set g0 (fn [] (if (> (sum i) 5) (sum i) (sum s))))\n")
+(.sys.exec "test/serve.sh rf_test_hlr2496/s -U pw rf_test_hlr2496/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "rf_test_hlr2496/s/port")) ":u:pw"))))
+(set ask (fn [q] (try (do (.ipc.send h q) 'answered) (fn [e] (at e 'code)))))
+(ask "(value (do (let G .sys.exec) (select {r: ((fn [] (if (> (sum i) 5) (G \"touch rf_test_hlr2496/ran\") i))) from: T})))") -- 'access
+(ask "(value (do (let G .sys.exec) (select {a: (g0) r: ((fn [] (if (> (sum i) 5) (G \"touch rf_test_hlr2496/ran\") i))) from: T})))") -- 'access
+(ask "(do (let G .sys.exec) (G \"touch rf_test_hlr2496/ran\"))") -- 'access
+;; an arm not taken raises nothing
+(.ipc.send h "(value (do (let G .sys.exec) (select {r: ((fn [] (if (> (sum i) 50) (G \"touch rf_test_hlr2496/ran\") i))) from: T})))") -- (list [3 1 4 1])
+(.sys.exec "test ! -e rf_test_hlr2496/ran") -- 0
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop rf_test_hlr2496/s") -- 0
+;; unrestricted, the taken arm runs once, as the direct call and the global
+(set T (table [i s k] (list [3 1 4 1] ['p 'q 'p 'q] [1 2 1 2])))
+(set cnt 0)
+(set bump (fn [x] (do (set cnt (+ cnt 1)) x)))
+(value (do (let G .sys.exec) (select {r: ((fn [] (if (> (sum i) 5) (G "true") i))) from: T}))) -- (list [0 0 0 0])
+(value (do (let G bump) (select {r: ((fn [] (if (> (sum i) 5) (G 7) i))) from: T}))) -- (list [7 7 7 7])
+cnt -- 1
+(set cnt 0)
+(value ((fn [G] (select {r: ((fn [] (if (> (sum i) 5) (G 7) i))) from: T where: (> i 1)})) bump)) -- (list [7 7])
+cnt -- 1
+(try (do (let G raise) (select {r: ((fn [] (if (> (sum i) 5) (G 'oops) i))) from: T})) (fn [e] e)) -- 'oops
+;; a caller local named like a column: the helper answers as the if
+;; written in the query does
+(value (do (let i [10 20 30 40]) (let G .sys.exec) (select {r: ((fn [] (if (> (sum i) 50) (G "true") i))) from: T}))) -- (list [0])
+(value (do (let i [10 20 30 40]) (let G .sys.exec) (select {r: (if (> (sum i) 50) (G "true") i) from: T}))) -- (list [0])
+(.sys.exec "rm -rf rf_test_hlr2496; true") -- 0
