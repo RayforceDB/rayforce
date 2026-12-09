@@ -42682,7 +42682,7 @@ static int64_t query_count_running(ray_t* e, ray_t* tbl, bool grouped, int depth
                                         : query_count_running_form(e, tbl, grouped, depth);
 }
 static int64_t query_count_running_form(ray_t* e, ray_t* tbl, bool grouped, int depth) {
-    int k = depth > 32 ? -1 : query_running_call_kind(e, tbl, grouped);
+    int k = depth > QUERY_MAX_NEST ? -1 : query_running_call_kind(e, tbl, grouped);
     if (k > 0 && query_expr_effect_free(e)) return 1;
     if (k < 0) return 0;
     /* a call with an effect stays: the calls in its arguments are taken */
@@ -42696,7 +42696,7 @@ static int64_t query_count_running_form(ray_t* e, ray_t* tbl, bool grouped, int 
  * included: a bound on the calls of any walk that leaves some of them
  * where they stand (query_hoist_running descends into those). */
 static int64_t query_count_running_all(ray_t* e, ray_t* tbl, bool grouped, int depth) {
-    int k = depth > 32 ? -1 : query_running_call_kind(e, tbl, grouped);
+    int k = depth > QUERY_MAX_NEST ? -1 : query_running_call_kind(e, tbl, grouped);
     if (k < 0) return 0;
     ray_t** es = (ray_t**)ray_data(e);
     int64_t c = k > 0 ? 1 : 0;
@@ -42709,7 +42709,7 @@ static int64_t query_count_running_all(ray_t* e, ray_t* tbl, bool grouped, int d
 static bool query_may_run(ray_t* e, ray_t* tbl, int depth) {
     /* a lambda written in place may run, whatever it is (below): not
      * looked into (query_inplace_running) */
-    int k = depth > 32 ? -1 : rw_if_kind(e, tbl) ? 0 : query_running_call_kind_in(e, tbl, false, false);
+    int k = depth > QUERY_MAX_NEST ? -1 : rw_if_kind(e, tbl) ? 0 : query_running_call_kind_in(e, tbl, false, false);
     if (k > 0) return true;
     if (k < 0) return false;
     ray_t** es = (ray_t**)ray_data(e);
@@ -42782,7 +42782,7 @@ typedef struct {
  * is never the same. */
 static bool query_expr_same(ray_t* a, ray_t* b, int depth) {
     if (a == b) return true;
-    if (!a || !b || depth > 32 || a->type != b->type || a->attrs != b->attrs) return false;
+    if (!a || !b || depth > QUERY_MAX_NEST || a->type != b->type || a->attrs != b->attrs) return false;
     if (a->type == RAY_LIST) {
         if (a->len != b->len) return false;
         ray_t** ae = (ray_t**)ray_data(a);
@@ -42805,7 +42805,7 @@ static bool query_expr_same(ray_t* a, ray_t* b, int depth) {
  * call whose evaluation may have an effect stays, as do the calls under a
  * form the walk does not enter.  NULL on OOM. */
 static ray_t* query_hoist_running(ray_t* e, run_hoist_t* h, int depth) {
-    int k = depth > 32 ? -1 : query_running_call_kind(e, h->tbl, h->grouped);
+    int k = depth > QUERY_MAX_NEST ? -1 : query_running_call_kind(e, h->tbl, h->grouped);
     /* a call left where it stands, or one with an effect: the calls in its
      * arguments are taken */
     for (int64_t j = 0; k > 0 && j < h->nexcl; j++)
