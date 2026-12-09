@@ -43068,6 +43068,193 @@ static ray_t* if_twin_alone(ray_t* dict, ray_t* tbl, int64_t kid, ray_t* x, bool
     return r;
 }
 
+/* The one statement of the helper the call headed `h` calls, a global
+ * lambda by its name or a lambda written in place, and its parameters (*ps),
+ * or NULL: a closure, a trusted lambda, a body of several statements, or a
+ * head the frames or a column, local or gate say holds no such lambda. */
+static ray_t* if_once_helper_stmt(ray_t* h, ray_t* tbl, const if_twin_frames_t* fr, ray_t** ps) {
+    *ps = NULL;
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && !tbl_has_col(tbl, h->i64) && !ray_env_has_lexical_local(h->i64)) {
+        bool may = in_call_gate(h->i64) || fr->n < 0;
+        for (int i = 0; i < fr->n; i++) may |= fr->id[i] == h->i64;
+        ray_t* f = may ? ray_env_get_head(h->i64) : NULL;
+        ray_t* b = f && f->type == RAY_LAMBDA && !LAMBDA_CLOSURE(f) && !LAMBDA_TRUSTED(f) ? QBODY(f) : NULL;
+        if (!b || b->type != RAY_LIST || b->len != 1) return NULL;
+        *ps = LAMBDA_PARAMS(f);
+        return ((ray_t**)ray_data(b))[0];
+    }
+    if (h && h->type == RAY_LIST && key_literal_is_fn(h) && h->len == 3) {
+        *ps = ((ray_t**)ray_data(h))[1];   /* not-a-table */
+        return ((ray_t**)ray_data(h))[2];
+    }
+    return NULL;
+}
+
+/* Does `e` name, outside a quote, a local of the function the query runs
+ * in?  Written into the query, the helper's body would read that local,
+ * where the helper reads a column or a global. */
+static bool if_once_reads_local(ray_t* e, int depth) {
+    if (!e || depth > 64) return true;
+    if (e->type == -RAY_SYM) return !(e->attrs & ATTR_QUOTED) && ray_env_has_lexical_local(e->i64);
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (e->len > 0 && walk_head_form(el[0]) == (const void*)ray_quote_fn) return false;
+    for (int64_t i = 0; i < e->len; i++) if (if_once_reads_local(el[i], depth + 1)) return true;
+    return false;
+}
+
+/* `e` with each name in `ps` written as the argument at its place in
+ * `args`, or NULL when the body binds a name or makes a lambda: (fn ..),
+ * let, and set of a parameter. */
+static ray_t* if_once_subst(ray_t* e, ray_t* ps, ray_t** args, int depth) {
+    if (!e || depth > 64) return NULL;
+    if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) {
+        for (int64_t k = 0; ps && k < ps->len; k++)
+            if (sym_cell_runtime_id(ps, k) == e->i64) { ray_retain(args[k]); return args[k]; }
+        ray_retain(e);
+        return e;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) { ray_retain(e); return e; }
+    ray_t** el = (ray_t**)ray_data(e);
+    const void* form = walk_head_form(el[0]);
+    if (form == (const void*)ray_quote_fn) { ray_retain(e); return e; }
+    if (form == (const void*)ray_fn || form == (const void*)ray_let_fn) return NULL;
+    if (form == (const void*)ray_set_fn && e->len > 1 && el[1] && el[1]->type == -RAY_SYM)
+        for (int64_t k = 0; ps && k < ps->len; k++) if (sym_cell_runtime_id(ps, k) == el[1]->i64) return NULL;
+    ray_t* out = ray_list_new((int32_t)e->len);
+    for (int64_t i = 0; i < e->len && out && !RAY_IS_ERR(out); i++) {
+        ray_t* c = if_once_subst(el[i], ps, args, depth + 1);
+        if (!c) { ray_release(out); return NULL; }
+        out = ray_list_append_take(out, c);
+        ray_release(c);
+    }
+    if (!out || RAY_IS_ERR(out)) { if (out) ray_error_free(out); return NULL; }
+    out->attrs = e->attrs;
+    return out;
+}
+
+/* The output `e` with each call of a helper, named or written in place,
+ * whose one statement is an if whose first condition reads an aggregate
+ * and no row column, written as that statement in its place (#2223): its
+ * effects and raises are the if's, which the select runs as written.  Its
+ * arguments are names or atoms, read where its parameters are.  Owned; NULL
+ * when `e` holds no such call or one cannot be written. */
+static ray_t* if_once_write(ray_t* e, ray_t* tbl, const if_twin_frames_t* fr, int depth, bool* any) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) { if (e) ray_retain(e); return e; }
+    if (depth > 24) return NULL;
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* h = el[0];
+    ray_t* ps;
+    ray_t* st = if_once_helper_stmt(h, tbl, fr, &ps);
+    bool is_if = st && st->type == RAY_LIST && !(st->attrs & ATTR_QUOTED) && st->len >= 3 &&
+                 ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(st))[0])) &&
+                 select_fallback_has_agg(((ray_t**)ray_data(st))[1] /* not-a-table */) &&
+                 !expr_refs_row_column(((ray_t**)ray_data(st))[1] /* not-a-table */, tbl);
+    if (is_if) {
+        /* no parameter: a helper that takes one is called with the rows it
+         * is handed, as the direct call (#2198) */
+        if (e->len != 1 || (ps && ray_len(ps) != 0)) return NULL;
+        if (if_once_reads_local(st, 0)) return NULL;
+        ray_t* w = if_once_subst(st, NULL, NULL, 0);
+        if (w) *any = true;
+        return w;
+    }
+    ray_t* out = ray_list_new((int32_t)e->len);
+    for (int64_t i = 0; i < e->len && out && !RAY_IS_ERR(out); i++) {
+        ray_t* c = i == 0 ? (ray_retain(el[0]), el[0]) : if_once_write(el[i], tbl, fr, depth + 1, any);
+        if (!c) { ray_release(out); return NULL; }
+        out = ray_list_append_take(out, c);
+        ray_release(c);
+    }
+    if (!out || RAY_IS_ERR(out)) { if (out) ray_error_free(out); return NULL; }
+    out->attrs = e->attrs;
+    return out;
+}
+
+/* The select `base` with each output `xs` holds written so, run once, its
+ * answer or its error the select's: an effect has run, or the run raised
+ * already (#2223). */
+__attribute__((noinline, cold))
+static ray_t* if_once_run(ray_t* base, ray_t* keys, ray_t** xs, int64_t nd, unsigned plan) {
+    ray_t* engine = base;
+    ray_retain(engine);
+    for (int64_t i = 0; i < nd && !RAY_IS_ERR(engine); i++)
+        if (xs[i]) engine = if_twin_put(engine, sym_cell_runtime_id(keys, i), xs[i]);
+    if (RAY_IS_ERR(engine)) return engine;
+    ray_t* r = select_reenter_leads(&engine, plan | SELECT_IF_TWINS);
+    ray_release(engine);
+    if (r && !RAY_IS_ERR(r) && ray_is_lazy(r)) r = ray_lazy_materialize(r);
+    return r ? r : ray_error("oom", NULL);
+}
+
+/* Does `e` call raise, by the function the name holds? */
+static bool if_once_raises(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 64) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* f = el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) ? ray_env_get_head(el[0]->i64) : NULL;
+    if (f && f->type == RAY_UNARY && (ray_unary_fn)(uintptr_t)f->i64 == ray_raise_fn) return true;
+    for (int64_t i = 0; i < e->len; i++) if (if_once_raises(el[i], depth + 1)) return true;
+    return false;
+}
+
+/* Does `e` call a helper with no parameters, named or written in place,
+ * whose one statement calls raise?  The text only, before anything is
+ * written (if_once_select). */
+static bool if_once_helper_raises(ray_t* e, ray_t* tbl, const if_twin_frames_t* fr, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 24) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* ps;
+    ray_t* st = e->len == 1 ? if_once_helper_stmt(el[0], tbl, fr, &ps) : NULL;
+    if (st && if_once_raises(st, 0)) return true;
+    for (int64_t i = 1; i < e->len; i++) if (if_once_helper_raises(el[i], tbl, fr, depth + 1)) return true;
+    return false;
+}
+
+/* The keyless select `dict` over `tbl` with each output that calls a helper
+ * whose one statement is an if of one value written as that if
+ * (if_once_write) and run once, its answer or error the select's (#2223):
+ * when the select has an effect (`fx`), which no other run may repeat, when
+ * a written form calls raise, or `late`, after the twin pass's written run
+ * raised.  NULL when none applies.  `xs`: scratch of the outputs' count. */
+static ray_t* if_once_select(ray_t* dict, ray_t* tbl, ray_t** xs, bool fx, bool late, unsigned plan) {
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t** vs = (ray_t**)ray_data(ray_dict_vals(dict));
+    const int64_t* rid = select_clause_ids();
+    int64_t nd = ray_dict_len(dict);
+    if_twin_frames_t f1 = if_twin_frames();
+    bool some = false, raises = false;
+    for (int64_t i = 0; i < nd; i++) xs[i] = NULL;
+    if (!fx && !late) {
+        for (int64_t i = 0; i < nd && !raises; i++) raises = if_once_helper_raises(vs[i], tbl, &f1, 0);
+        if (!raises) return NULL;
+    }
+    /* the select runs once whatever else in it has an effect: its own
+     * outputs and clauses run once in that run, as they would row by row */
+    for (int64_t i = 0; i < nd; i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (kid == rid[0] || select_clause_key(rid, kid)) continue;
+        bool any = false;
+        ray_t* w = vs[i] && vs[i]->type == RAY_LIST ? if_once_write(vs[i], tbl, &f1, 0, &any) : NULL;
+        if (w && any && !if_twin_captured(w, keys, vs, i, rid, 0)) {
+            xs[i] = w;
+            some = true;
+            raises |= if_once_raises(w, 0);
+            continue;
+        }
+        if (w) ray_release(w);
+    }
+    ray_t* out = NULL;
+    if (some && (fx || raises || late)) {
+        ray_t* fb = dict;
+        ray_retain(fb);
+        fb = if_twin_put(fb, rid[0], tbl);
+        out = RAY_IS_ERR(fb) ? fb : if_once_run(fb, keys, xs, nd, plan);
+        if (!RAY_IS_ERR(fb)) ray_release(fb);
+    }
+    for (int64_t i = 0; i < nd; i++) if (xs[i]) { ray_release(xs[i]); xs[i] = NULL; }
+    return out;
+}
+
 /* The keyless select `dict` over `tbl`, about to be evaluated row by row,
  * with each output that calls a helper whose if is one value of the rows
  * (if_twin_one) written as the helper's body in place, and run as that
@@ -43081,16 +43268,22 @@ static ray_t* select_if_twins_run(ray_t* dict, ray_t* tbl, unsigned plan) {
     ray_t** vs = (ray_t**)ray_data(ray_dict_vals(dict));
     const int64_t* rid = select_clause_ids();
     int64_t nd = ray_dict_len(dict), nx = 0;
-    /* run again when a written form raises: nothing may have an effect */
+    /* run again when a written form raises: nothing may have an effect.  An
+     * output with one that calls a helper whose if is one value is written
+     * so and the select run once (#2223), when nothing else has one */
+    bool fx = false;
     for (int64_t i = 0; i < nd; i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (kid == rid[2] || kid == rid[6]) return NULL;      /* by:, nearest: */
-        if (kid != rid[0] && !query_expr_effect_free(vs[i])) return NULL;
+        if (kid != rid[0] && !query_expr_effect_free(vs[i])) fx = true;
     }
     ray_t* hdr = NULL;
     ray_t** xs = (ray_t**)scratch_alloc(&hdr, (size_t)nd * sizeof(ray_t*));
     if (!xs) return ray_error("oom", NULL);
+    ray_t* out = if_once_select(dict, tbl, xs, fx, false, plan);
+    if (out || fx) { scratch_free(hdr); return out; }
     ray_t* r = NULL;
+    bool nx_taken = false;
     ray_t* base = dict;
     ray_retain(base);
     base = if_twin_put(base, rid[0], tbl);
@@ -43114,6 +43307,7 @@ static ray_t* select_if_twins_run(ray_t* dict, ray_t* tbl, unsigned plan) {
         if (x && !r) x = if_twin_form(x, dict, tbl, sym_cell_runtime_id(keys, i), plan, &r);
         xs[i] = x;
         nx += x != NULL;
+        nx_taken |= x != NULL;
     }
     if (RAY_IS_ERR(base)) { if (r) ray_error_free(base); else r = base; base = NULL; }
     if (nx && base && !r) {
@@ -43137,6 +43331,11 @@ static ray_t* select_if_twins_run(ray_t* dict, ray_t* tbl, unsigned plan) {
         }
     }
     if (base) ray_release(base);
+    for (int64_t i = 0; i < nd; i++) if (xs[i]) { ray_release(xs[i]); xs[i] = NULL; }
+    /* a written form raised: the helpers written as their ifs and run once,
+     * the error the select's, as the direct call raises it (#2223); nothing
+     * has an effect */
+    if (!r && nx_taken) r = if_once_select(dict, tbl, xs, false, true, plan);
     for (int64_t i = 0; i < nd; i++) if (xs[i]) ray_release(xs[i]);
     scratch_free(hdr);
     return r;
