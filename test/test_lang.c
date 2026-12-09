@@ -2880,6 +2880,7 @@ static test_result_t test_eval_in_guid_unflagged_nulls(void) {
     u = ray_vec_append(u, g3);
     u = ray_vec_append(u, z);
     TEST_ASSERT_TRUE(u && !RAY_IS_ERR(u));
+    u->attrs &= (uint8_t)~RAY_ATTR_HAS_NULLS;   /* as written directly: the append flags it (#2520) */
     TEST_ASSERT_TRUE((u->attrs & RAY_ATTR_HAS_NULLS) == 0);
     ray_env_set(ray_sym_intern("_gf", 3), f);
     ray_env_set(ray_sym_intern("_gu", 3), u);
@@ -2917,6 +2918,8 @@ static test_result_t test_eval_find_guid_unflagged_nulls(void) {
     ray_t* u1 = ray_vec_append(ray_vec_new(RAY_GUID, 1), z); /* 0 */
     TEST_ASSERT_TRUE(f && !RAY_IS_ERR(f) && f1 && !RAY_IS_ERR(f1));
     TEST_ASSERT_TRUE(u && !RAY_IS_ERR(u) && u1 && !RAY_IS_ERR(u1));
+    u->attrs &= (uint8_t)~RAY_ATTR_HAS_NULLS;    /* as written directly: the append */
+    u1->attrs &= (uint8_t)~RAY_ATTR_HAS_NULLS;   /* flags them (#2520) */
     TEST_ASSERT_TRUE((f->attrs & RAY_ATTR_HAS_NULLS) != 0);
     TEST_ASSERT_TRUE((f1->attrs & RAY_ATTR_HAS_NULLS) != 0);
     TEST_ASSERT_TRUE((u->attrs & RAY_ATTR_HAS_NULLS) == 0);
