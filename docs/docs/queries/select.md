@@ -633,7 +633,11 @@ taken, and when the `if` written in the query raises, the select then raising
 that error, as the direct call does: `(fn [] (if (> (sum i) 5) (sum s) i))`
 raises `type`, `(fn [] (if (> (sum i) 5) (do (set n (+ n 1)) i) 0))` is `i`
 with `n` counted once
-([#2223](https://github.com/RayforceDB/rayforce/issues/2223)). A helper
+([#2223](https://github.com/RayforceDB/rayforce/issues/2223)). So it raises
+beside another such helper that answers, as both written in the query do:
+`{a: (g) r: (h)}` with `h` the helper raising `type` raises `type`, where
+it gave `g`'s value and `h`'s rows
+([#2481](https://github.com/RayforceDB/rayforce/issues/2481)). A helper
 written in place reads the names its caller binds, as its direct call does,
 so a builtin it calls through a `let` or a parameter of that caller is that
 builtin there too: with `G` a `let` of `.sys.exec`, the taken arm
