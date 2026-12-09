@@ -2019,7 +2019,14 @@ selects are not run again, so they answer as before:
   and reads one row by row where its first condition alone does not do
   both (its rows may raise `nyi`); the arm a
   condition of one value takes is the query's as
-  [control flow](../language/control-flow.md) describes;
+  [control flow](../language/control-flow.md) describes.
+  In a lambda the clause calls, named or written in place, an `if` whose
+  conditions read no column, local or lambda, such as
+  `(if (nil? 1) "a" x)`, takes the branch every row takes, so it is run as
+  the rest of the lambda is: a keyless query, or one whose `where:` keeps
+  no row, raises over no rows the error its rows raise
+  ([#2474](https://github.com/RayforceDB/rayforce/issues/2474)); under
+  `by:` the lambda answers as before;
 - a clause that reads a value as a key, a name, a type or a pattern: `at`,
   `get`, `value`, `eval`, `resolve`, `parse`, `load`, a dict or list
   applied, a call of a local's value, and `as` or `format` whose type or

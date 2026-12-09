@@ -5889,6 +5889,7 @@ static bool key_bind_params(ray_t* params, ray_t** args, int64_t nargs, uint8_t 
  * a value: its parameters are unknown values (a call through one is an
  * effect). */
 static _Thread_local int g_probe_body;   /* the bodies of lambda values the walk is in (probe_head_hidden) */
+static _Thread_local bool g_probe_grouped;   /* the query run over no rows has a by: (#2474) */
 static bool key_lambda_call_pure(ray_t* lam, ray_t** args, int64_t nargs, int depth, const key_pure_ctx_t* caller) {
     if (walk_short()) return false;
     /* A trusted lambda (.sys.trust) is opaque: called by restricted code,
@@ -20196,6 +20197,28 @@ static bool empty_probe_walk_body(ray_t* lam, ray_t* tbl, int depth, bool row) {
     return ok;
 }
 
+/* Does `e`, a condition, read nothing a row gives: no column of `tbl`, no
+ * local, no name the texts the walk is in bind (a parameter, a let), and
+ * call no lambda?  Then every row, and the row of ones, takes the same
+ * branch of its `if` (#2474). */
+static bool empty_probe_row_free(ray_t* e, ray_t* tbl, int depth) {
+    if (!e) return true;
+    if (depth > 32) return false;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return !tbl_has_col(tbl, e->i64);
+        if (tbl_has_col(tbl, e->i64) || ray_env_has_lexical_local(e->i64)) return false;
+        for (probe_text_t* x = g_probe_text; x; x = x->up)
+            if (probe_text_binds(x->params, e->i64, 0) || probe_text_binds(x->body, e->i64, 0)) return false;
+        ray_t* v = ray_env_get(e->i64);
+        return !v || RAY_IS_ERR(v) || v->type != RAY_LAMBDA;
+    }
+    if (e->type == RAY_LAMBDA) return false;
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++) if (!empty_probe_row_free(es[i], tbl, depth + 1)) return false;
+    return true;
+}
+
 static bool empty_probe_walk(ray_t* e, ray_t* tbl, int depth, bool row) {
     if (!e || depth > 16) return false;
     if (e->type == -RAY_SYM) {
@@ -20225,6 +20248,19 @@ static bool empty_probe_walk(ray_t* e, ray_t* tbl, int depth, bool row) {
         bool local = ray_env_has_lexical_local(es[0]->i64);
         ray_t* v = local ? NULL : ray_env_get(es[0]->i64);
         if (v && v->type == RAY_VARY && (void*)(uintptr_t)v->i64 == (void*)ray_quote_fn) return true;
+        /* in a lambda's body, named or written in place, an if whose
+         * conditions read nothing a row gives: every row takes the branch
+         * the row of ones takes (#2474).  An if written in the query keeps
+         * its own route (norows_if_output); under by: the lambda answers
+         * as before. */
+        if (g_probe_body && !g_probe_grouped && v && v->type == RAY_VARY && (v->attrs & RAY_FN_SPECIAL_FORM) &&
+            ray_is_cond_fn((const void*)(uintptr_t)v->i64) && e->len >= 3) {
+            for (int64_t i = 1; i + 1 < e->len; i += 2)
+                if (!empty_probe_row_free(es[i], tbl, 0)) return false;
+            for (int64_t i = 1; i < e->len; i++)
+                if (!empty_probe_walk(es[i], tbl, depth + 1, row)) return false;
+            return true;
+        }
         /* a local's value is not known here: it may be a dict looked up */
         if (row && local) return false;
         if (row && v && !RAY_IS_ERR(v)) {
@@ -20239,6 +20275,19 @@ static bool empty_probe_walk(ray_t* e, ray_t* tbl, int depth, bool row) {
                     !ray_env_has_lexical_local(h->i64) ? ray_env_get(h->i64) : NULL;
         if (!hv || hv->type < RAY_UNARY || hv->type > RAY_VARY ||
             (void*)(uintptr_t)hv->i64 != (void*)ray_fn) return false;
+        /* its body is walked as a helper's is, its parameters bound (#2474) */
+        ray_t** hs = (ray_t**)ray_data(es[0]);
+        probe_text_t text = { es[0]->len > 1 ? hs[1] : NULL, es[0], g_probe_text };
+        g_probe_text = &text;
+        g_probe_body++;
+        bool ok = true;
+        for (int64_t i = 2; i < es[0]->len && ok; i++) ok = empty_probe_walk(hs[i], tbl, depth + 1, row);
+        g_probe_body--;
+        g_probe_text = text.up;
+        if (!ok) return false;
+        for (int64_t i = 1; i < e->len; i++)
+            if (!empty_probe_walk(es[i], tbl, depth + 1, row)) return false;
+        return true;
     } else if (row && e->len > 0 && es[0] && es[0]->type != RAY_LAMBDA && es[0]->type != -RAY_SYM) {
         return false;   /* a dict, list or vector written in place, applied */
     }
@@ -35829,7 +35878,13 @@ static _Thread_local int g_norows_probe_depth;
 /* The walk that admits the run, and the run, add no symbol: a name not in
  * the table is none the select's clauses hold (ray_sym_freeze). */
 static ray_t* select_norows_probe_one(ray_t* dict, ray_t* tbl, int64_t skip, int kind) {
-    if (!dict || dict->type != RAY_DICT || !norows_any_call(dict, tbl, skip, kind)) return NULL;
+    if (!dict || dict->type != RAY_DICT) return NULL;
+    bool grouped0 = g_probe_grouped;
+    g_probe_grouped = grouped0 || dict_get(dict, "by") != NULL;   /* a part of a grouped query too */
+    if (!norows_any_call(dict, tbl, skip, kind)) {
+        g_probe_grouped = grouped0;
+        return NULL;
+    }
 #ifdef DEBUG
     uint32_t syms0 = ray_sym_count();
 #endif
@@ -35838,6 +35893,7 @@ static ray_t* select_norows_probe_one(ray_t* dict, ray_t* tbl, int64_t skip, int
     ray_t* raised = select_norows_probe_impl(dict, tbl, skip, kind);
     g_norows_probe_depth--;
     ray_sym_freeze(was);
+    g_probe_grouped = grouped0;
 #ifdef DEBUG
     ray_select_norows_syms_for_test += (int64_t)ray_sym_count() - (int64_t)syms0;
     if (raised) ray_select_norows_raised_for_test++;
