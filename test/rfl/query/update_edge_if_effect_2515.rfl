@@ -1,0 +1,49 @@
+;; first and last of a one-value if whose arm has an effect skip the nulls
+;; of the arm taken in an update, as a query's first and last skip them
+;; (select.md), as the select reads the same if and as the update reads it
+;; without the effect: the arm a literal or a global of the table's length
+;; (#2515).  The effect runs once.
+(set t (table [v k wi wf] (list [1 2 3 4] [1 2 1 2] [0N 5 6 0N] [0Nf 1.5 2.5 0Nf])))
+(set Gi [0N 5 6 0N])
+(set n 0)
+;; the issue's form: a literal arm with an effect
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) [0N 5 6 0N]) 0)) from: t}) 'r) -- [5 5 5 5]
+n -- 1
+(at (update {r: (last (if (> (sum v) 5) (do (set n (+ n 1)) [0N 5 6 0N]) 0)) from: t}) 'r) -- [6 6 6 6]
+n -- 2
+;; as the select and the update without the effect read it
+(at (select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) [0N 5 6 0N]) 0)) from: t}) 'r) -- [5]
+(at (update {r: (first (if (> (sum v) 5) [0N 5 6 0N] 0)) from: t}) 'r) -- [5 5 5 5]
+(first [0N 5 6 0N]) -- 0N
+;; a float literal, a global, a column arm, and an else arm taken
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) [0Nf 1.5 2.5 0Nf]) 0)) from: t}) 'r) -- [1.5 1.5 1.5 1.5]
+(at (update {r: (last (if (> (sum v) 5) (do (set n (+ n 1)) Gi) 0)) from: t}) 'r) -- [6 6 6 6]
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) wi) 0)) from: t}) 'r) -- [5 5 5 5]
+(at (update {r: (first (if (> (sum v) 50) 0 (do (set n (+ n 1)) Gi))) from: t}) 'r) -- [5 5 5 5]
+;; under where: the value is the kept rows' and the row not kept stays null,
+;; as for the column arm
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) [0N 5 6 0N]) 0)) from: t where: (> v 1)}) 'r) -- [0N 5 5 5]
+(at (update {r: (last (if (> (sum v) 5) (do (set n (+ n 1)) wi) 0)) from: t where: (> v 1)}) 'r) -- [0N 6 6 6]
+(at (update {r: (last (if (> (sum v) 5) (do (set n (+ n 1)) (+ wi 1)) 0)) from: t where: (> v 1)}) 'r) -- [0N 7 7 7]
+;; under where: the literal is read at the kept rows, as without the
+;; effect, so its edges are the kept rows' edges
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) [3 5 6 7]) 0)) from: t where: (> v 1)}) 'r) -- [0N 5 5 5]
+(at (update {r: (first (if (> (sum v) 5) [3 5 6 7] 0)) from: t where: (> v 1)}) 'r) -- [0N 5 5 5]
+(at (update {r: (last (if (> (sum v) 5) (do (set n (+ n 1)) [3 5 6 0N]) 0)) from: t where: (< v 4)}) 'r) -- [6 6 6 0N]
+(at (update {r: (last (if (> (sum v) 5) [3 5 6 0N] 0)) from: t where: (< v 4)}) 'r) -- [6 6 6 0N]
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) ['a 'b 'c 'd]) 0)) from: t where: (> v 2)}) 'r) -- (at (update {r: (first (if (> (sum v) 5) ['a 'b 'c 'd] 0)) from: t where: (> v 2)}) 'r)
+;; an update the effect runs on another table reads that table's rows
+(set u (table [w] (list [7 8 9])))
+(set inner (fn [] (at (update {r: (first (if (> (sum w) 5) (do (set n (+ n 1)) [0N 5 6]) 0)) from: u}) 'r)))
+(set R 0)
+(at (update {r: (first (if (> (sum v) 5) (do (set R (inner)) [0N 5 6 7]) 0)) from: t where: (> v 1)}) 'r) -- [0N 5 5 5]
+R -- [5 5 5]
+(inner) -- [5 5 5]
+;; the effect runs once for each of the outputs above
+(set n 0)
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) [0N 5 6 0N]) 0)) from: t}) 'r) -- [5 5 5 5]
+n -- 1
+;; a value of another length is the builtin's, as before
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) [0N 5 6]) 0)) from: t}) 'r) -- [0N 0N 0N 0N]
+;; a test that reads a row: not this form
+(at (update {r: (first (if (> v 2) (do (set n (+ n 1)) v) 0)) from: t}) 'r) -- (at (update {r: (first (if (> v 2) v 0)) from: t}) 'r)
