@@ -1565,6 +1565,9 @@ void    ray_pmap_test_clock(int64_t (*fn)(void));
 void    ray_pmap_test_task_clock(int64_t (*fn)(void));
 ray_t* ray_active_query_literal(int64_t sym);
 bool ray_query_expr_reads_rows(ray_t* expr);
+/* Is an update's output being evaluated, with no query opened inside it?
+ * There a literal symbol handed to a named helper is the symbol (#2517). */
+bool ray_query_update_named_syms(void);
 
 #ifdef __cplusplus
 }

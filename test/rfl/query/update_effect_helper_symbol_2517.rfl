@@ -1,0 +1,38 @@
+;; In an update, a named helper with an effect handed a literal symbol named
+;; like a column gets the symbol, as the direct call does (#2517).  Such an
+;; expression is not inlined: the evaluator called the helper with 'x
+;; evaluated in the query, where it read the column, so (he (sum x) 'x)
+;; compared numbers with a symbol and raised type.  A helper without an
+;; effect has done this since #2155; select is unchanged.
+(set t (table [k x] (list [1 1 2 2 2 3] [1 2 3 4 5 6])))
+(set z 0)
+(set he (fn [a q] (if (== q 'x) (do (set z 1) a) 0)))
+(set hf (fn [a q] (do (set z 1) (if (== q 'x) a 0))))
+(set h3 (fn [q] (do (set z 1) q)))
+(set h4 (fn [a q] (do (set z 1) (+ a (count q)))))
+(he 3 'x) -- 3
+(h4 [1 2] 'x) -- [2 3]
+
+(at (update {r: (he (sum x) 'x) from: t by: k}) 'r) -- [3 3 12 12 12 6]
+(at (update {r: (hf (sum x) 'x) from: t by: k}) 'r) -- [3 3 12 12 12 6]
+(at (update {r: (he (sum x) 'x) from: t}) 'r) -- [21 21 21 21 21 21]
+(at (update {r: (hf (sum x) 'x) from: t where: (> x 2)}) 'r) -- [0Nl 0Nl 18 18 18 18]
+(at (update {r: (he x 'x) from: t by: k}) 'r) -- [1 2 3 4 5 6]
+(at (update {r: (h3 'x) from: t by: k}) 'r) -- ['x 'x 'x 'x 'x 'x]
+(at (update {r: (h3 'x) from: t}) 'r) -- ['x 'x 'x 'x 'x 'x]
+(at (update {r: (h4 (sum x) 'x) from: t}) 'r) -- [22 22 22 22 22 22]
+(at (update {r: (h4 x 'x) from: t where: (> x 2)}) 'r) -- [0Nl 0Nl 4 5 6 7]
+(do (set z 0) (update {r: (he (sum x) 'x) from: t}) z) -- 1
+
+;; a symbol naming no column answers as before
+(at (update {r: (he (sum x) 'z) from: t by: k}) 'r) -- [0 0 0 0 0 0]
+
+;; a lambda written in place is query text: 'x there is the column
+(at (update {r: ((fn [q] (do (set z 1) q)) 'x) from: t by: k}) 'r) -- [1 2 3 4 5 6]
+(at (update {r: ((fn [a q] (do (set z 1) (+ a (count q)))) x 'x) from: t}) 'r) -- [7 8 9 10 11 12]
+
+;; select keeps its answers, and so does a select inside an update's output
+(at (select {r: (he (sum x) 'x) from: t by: k}) 'r) -- [3 12 6]
+(at (select {r: (h3 'x) from: t}) 'r) -- (at (select {r: ((fn [q] (do (set z 1) q)) 'x) from: t}) 'r)
+(at (update {r: (first (at (select {y: (h3 'x) from: (table [x] (list [10 20]))}) 'y)) from: t}) 'r) -- [10 10 10 10 10 10]
+((fn [] (at (update {r: (he (sum x) 'x) from: t by: k}) 'r))) -- [3 3 12 12 12 6]
