@@ -28553,6 +28553,15 @@ static ray_t* count_select_on(ray_t* tbl, ray_t* where_expr, int* handled) {
         ray_release(tbl);
         return cerr;
     }
+    /* A where: with an effect the select lowers before it plans (its
+     * leads) and then reads as planned, so the count of the select is the
+     * select's own, counted off its rows: read here by the evaluator, an
+     * if's cell of a LIST column answered where the select raises (#2336). */
+    if (!pred && !query_text_effect_free(where_expr)) {
+        ray_graph_free(g);
+        ray_release(tbl);
+        return NULL;
+    }
     if (!pred) {
         ray_t* pred_vec = eval_where_mask(where_expr, tbl, "select count");
         if (!pred_vec || RAY_IS_ERR(pred_vec)) {
