@@ -28028,6 +28028,7 @@ enum {
     SELECT_IN_BY               = 2048, /* by: aggregates of an atom's membership read as one row (#2238) */
     SELECT_IF_TWINS            = 4096, /* helpers whose if is one value tried as written in place (#2179) */
     SELECT_NO_USER_FN          = 8192, /* no clause calls a user function: no closure to look for (#2202) */
+    SELECT_ROW_VECS_COLS       = 16384, /* the fallback's vectors read as rows made columns (#2443) */
 };
 /* Each flag is one bit of its own: as many disjoint flags as low bits they
  * fill.  A new flag is added to both sums. */
@@ -28035,14 +28036,14 @@ _Static_assert((SELECT_ALIASES_RESOLVED + SELECT_COLUMN_FREE_PLANNED + SELECT_RU
                 + SELECT_FREE_VECS_PLANNED + SELECT_NO_PRUNE + SELECT_HEADS_NAMED
                 + SELECT_CAST_BOUNDS_FOLDED + SELECT_SCALAR_AGGS_SPLIT + SELECT_COUNT_ATOMS
                 + SELECT_IN_ATOMS + SELECT_AGG_ATOMS_FOLDED + SELECT_IN_BY + SELECT_IF_TWINS
-                + SELECT_NO_USER_FN) ==
-               (1 << 14) - 1 &&
+                + SELECT_NO_USER_FN + SELECT_ROW_VECS_COLS) ==
+               (1 << 15) - 1 &&
                (SELECT_ALIASES_RESOLVED | SELECT_COLUMN_FREE_PLANNED | SELECT_RUNNING_PLANNED
                 | SELECT_FREE_VECS_PLANNED | SELECT_NO_PRUNE | SELECT_HEADS_NAMED
                 | SELECT_CAST_BOUNDS_FOLDED | SELECT_SCALAR_AGGS_SPLIT | SELECT_COUNT_ATOMS
                 | SELECT_IN_ATOMS | SELECT_AGG_ATOMS_FOLDED | SELECT_IN_BY | SELECT_IF_TWINS
-                | SELECT_NO_USER_FN) ==
-               (1 << 14) - 1,
+                | SELECT_NO_USER_FN | SELECT_ROW_VECS_COLS) ==
+               (1 << 15) - 1,
                "select: two plan flags share a bit, or one is not a single bit");
 static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan);
 ray_t* ray_update(ray_t** args, int64_t n);
@@ -37688,12 +37689,24 @@ static bool row_globals_arm_rowwise(ray_t* a, ray_t* tbl, int depth) {
  * the value has no one type (a LIST, an error) or the arm is read whole.
  * The run leaves the VM as it found it: a raise, a return, an error trace
  * or a tested condition of the arm's is dropped, the caller's kept. */
+/* Set while the select left to the evaluator looks for its vectors read as
+ * rows (#2443): an arm's type is taken only where it shows without running
+ * the arm, a column's from the table; the query then runs each arm once. */
+static _Thread_local bool g_row_globals_static;
 static int8_t row_globals_arm_type(ray_t* a, ray_t* tbl) {
     if (!a) return 0;
     ray_t* b = row_global_value(a, tbl);
     if (b) return b->type;
     if (a->type < 0 && a->type != -RAY_SYM) return (int8_t)-a->type;
     if (a->type == -RAY_SYM && (a->attrs & ATTR_QUOTED)) return RAY_SYM;
+    if (g_row_globals_static) {
+        ray_col_meta_t m;
+        if (a->type != -RAY_SYM || !tbl || tbl->type != RAY_TABLE || !ray_table_col_meta(tbl, a->i64, &m))
+            return 0;
+        /* a parted column's type is its partitions' */
+        int8_t t = RAY_IS_PARTED(m.type) ? (int8_t)RAY_PARTED_BASETYPE(m.type) : m.type;
+        return t > 0 && t != RAY_LIST ? t : 0;
+    }
     if (!tbl || tbl->type != RAY_TABLE || !row_globals_arm_rowwise(a, tbl, 0)) return 0;
     /* and one the plan holds, as the select's if reads it: one it declines
      * (a DATE vector plus a number) the select runs per kept row, each
@@ -42709,6 +42722,97 @@ static ray_t* select_plan_row_globals(ray_t* dict, ray_t* tbl) {
         ray_t* k = ray_sym(kid);
         engine = query_dict_upsert_key(engine, k, nv);
         ray_release(nv);
+    }
+    if (engine && !RAY_IS_ERR(engine))
+        engine = query_dict_upsert_key(engine, ray_sym(rid[0]), base);
+    ray_release(base);
+    return engine ? engine : ray_error("oom", NULL);
+}
+
+/* A select left to the evaluator reads each output row by row, where a
+ * vector as long as the table that an output reads elementwise, or as an
+ * if's arm of one type with the other, was each row's whole vector.  The
+ * planner reads it as a column, and so does the update (#2443).  So that is
+ * the select this runs: each such vector a private column of the table,
+ * which the where: filters, and each output reading its column.  NULL when
+ * no output reads one. */
+/* Does `e` read a vector as long as the table (row_global_value), outside
+ * a quoted form?  The cheap test before the walk that types the arms. */
+static bool fallback_reads_row_vec(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || depth > 64) return false;
+    if (row_global_value(e, tbl)) return true;
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 ||
+        select_alias_skip_form(((ray_t**)ray_data(e))[0])) return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (fallback_reads_row_vec(((ray_t**)ray_data(e))[i], tbl, depth + 1)) return true;
+    return false;
+}
+static __attribute__((noinline, cold)) ray_t* select_fallback_row_vecs(ray_t* dict, ray_t* tbl) {
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST || !tbl ||
+        tbl->type != RAY_TABLE || ray_table_nrows(tbl) < 2) return NULL;
+    const int64_t* rid = select_clause_ids();
+    int64_t nd = ray_dict_len(dict);
+    ray_t* vecs[16];
+    int nv = 0;
+    for (int64_t i = 0; i < nd; i++) {
+        if (select_clause_key(rid, sym_cell_runtime_id(keys, i))) continue;
+        ray_t* v = ((ray_t**)ray_data(vals))[i];
+        if (!v || v->type != RAY_LIST || (v->attrs & ATTR_QUOTED)) continue;
+        if (!fallback_reads_row_vec(v, tbl, 0)) continue;
+        ray_t* rg[16];
+        g_row_globals_static = true;
+        int n = row_globals_of(v, tbl, rg, 16, true);
+        g_row_globals_static = false;
+        /* at 16 more may have been left out: the select keeps its route */
+        if (n == 16) return NULL;
+        for (int j = 0; j < n; j++) {
+            bool seen = false;
+            for (int k = 0; k < nv; k++) seen |= vecs[k] == rg[j];
+            if (seen) continue;
+            if (nv == 16) return NULL;
+            vecs[nv++] = rg[j];
+        }
+    }
+    if (nv == 0) return NULL;
+    ray_t* base = table_has_parted_columns(tbl) ? query_materialize_parted_table(tbl)
+                                                : (ray_retain(tbl), tbl);
+    if (!base || RAY_IS_ERR(base)) return base ? base : ray_error("oom", NULL);
+    /* Private ids (table/sym.h): no name a program writes, casts or evals
+     * can read or shadow one.  Their slots are kept in kinds of 1 << 24:
+     * 0 the free vectors (fv_subst), 1 to 5 and 7 the planner's hidden
+     * names (#2361), 6 the if cells (#2462), and 8, these, which skip any
+     * the table holds. */
+    int64_t names[16];
+    int64_t k = (int64_t)8 << 24;
+    for (int i = 0; i < nv && base && !RAY_IS_ERR(base); i++) {
+        while (tbl_has_col(base, ray_sym_private(k))) k++;
+        names[i] = ray_sym_private(k++);
+        base = ray_table_add_col(base, names[i], vecs[i]);
+    }
+    if (!base || RAY_IS_ERR(base)) return base ? base : ray_error("oom", NULL);
+    ray_t* engine = dict;
+    ray_retain(engine);
+    for (int64_t i = 0; i < nd && engine && !RAY_IS_ERR(engine); i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (select_clause_key(rid, kid)) continue;
+        ray_t* v = ((ray_t**)ray_data(vals))[i];
+        if (!v || v->type != RAY_LIST || (v->attrs & ATTR_QUOTED)) continue;
+        /* each output reads as columns only the vectors it reads as rows */
+        if (!fallback_reads_row_vec(v, tbl, 0)) continue;
+        ray_t* rg[16];
+        int64_t nm[16] = { 0 };   /* each is set: the first walk found every vector */
+        g_row_globals_static = true;
+        int n = row_globals_of(v, tbl, rg, 16, true);
+        g_row_globals_static = false;
+        if (n == 0) continue;
+        for (int j = 0; j < n; j++)
+            for (int q = 0; q < nv; q++) if (vecs[q] == rg[j]) nm[j] = names[q];
+        ray_t* x = row_globals_subst(v, tbl, rg, nm, n);
+        if (!x || RAY_IS_ERR(x)) { ray_release(engine); engine = x ? x : ray_error("oom", NULL); break; }
+        engine = query_dict_upsert_key(engine, ray_sym(kid), x);
+        ray_release(x);
     }
     if (engine && !RAY_IS_ERR(engine))
         engine = query_dict_upsert_key(engine, ray_sym(rid[0]), base);
@@ -54173,6 +54277,17 @@ by_dict_done:
                     ray_graph_free(g); ray_release(tbl);
                     scratch_free(colops_hdr);
                     scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return hoisted;
+                }
+                /* a vector read as rows is a column of the table (#2443) */
+                ray_t* rv = nearest_expr || (plan & SELECT_ROW_VECS_COLS) ? NULL : select_fallback_row_vecs(dict, tbl);
+                if (rv) {
+                    ray_graph_free(g); ray_release(tbl);
+                    scratch_free(colops_hdr);
+                    scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv);
+                    if (RAY_IS_ERR(rv)) return rv;
+                    ray_t* r = ray_select_impl(&rv, 1, plan | SELECT_ROW_VECS_COLS);
+                    ray_release(rv);
+                    return fv_strip_private(r);
                 }
                 /* The fallback evaluates projections directly over `tbl`,
                  * bypassing the DAG's ray_execute — so a WHERE clause (wired
