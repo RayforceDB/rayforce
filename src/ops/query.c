@@ -19718,15 +19718,57 @@ static ray_t* helper_spread_fn(ray_t* x) {
  * (one query_inline_helpers could not expand) wrapped in `sp`; `e` itself
  * (retained) when none is.  A lambda, a quoted form or a nested query keeps
  * its own rule and is not entered. */
-static ray_t* helper_spread_walk_form(ray_t* e, ray_t* sp);
+static bool expr_reads_rows_outside_agg(ray_t* e, ray_t* tbl, bool elementwise);
+
+/* Is `e` a call of a named helper with statements before its value, whose
+ * value aggregates one of its parameters, (fn [x] 1 x (sum x)), given the
+ * rows for that parameter?  Under by: it answers each group's direct call,
+ * as a closure doing the same does, and its value is not spread over the
+ * group's rows (#2263).  The aggregate is told by the builtin its name
+ * holds in the helper's global scope.  A helper the planner opens never
+ * reaches here: its body is written in place. */
+static bool helper_aggs_param(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) ||
+        query_head_col_hides(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || fn->type != RAY_LAMBDA || LAMBDA_CLOSURE(fn)) return false;
+    ray_t* bodies = LAMBDA_BODY(fn);
+    ray_t* ps = query_lambda_params(LAMBDA_PARAMS(fn));
+    if (!bodies || bodies->type != RAY_LIST || bodies->len < 2 || !ps || ps->type != RAY_SYM ||
+        ps->len != e->len - 1) return false;
+    ray_t** bs = (ray_t**)ray_data(bodies);
+    ray_t* v = bs[bodies->len - 1];
+    if (!v || v->type != RAY_LIST || (v->attrs & ATTR_QUOTED) || v->len != 2) return false;
+    ray_t** vs = (ray_t**)ray_data(v);
+    if (!vs[0] || vs[0]->type != -RAY_SYM || (vs[0]->attrs & ATTR_QUOTED) ||
+        !vs[1] || vs[1]->type != -RAY_SYM || (vs[1]->attrs & ATTR_QUOTED)) return false;
+    ray_t* agg = ray_env_get_global(vs[0]->i64);
+    if (!agg || agg->type != RAY_UNARY || !(agg->attrs & RAY_FN_AGGR)) return false;
+    int64_t j = -1;
+    for (int64_t i = 0; i < ps->len; i++) if (sym_cell_runtime_id(ps, i) == vs[1]->i64) j = i;
+    if (j < 0) return false;
+    /* a statement before the value that binds a name, the parameter's
+     * perhaps, leaves the value's argument unknown here */
+    for (int64_t i = 0; i + 1 < bodies->len; i++)
+        if (bs[i] && bs[i]->type == RAY_LIST && !(bs[i]->attrs & ATTR_QUOTED)) return false;
+    return expr_reads_rows_outside_agg(es[j + 1], tbl, true);
+}
+
+typedef struct { ray_t* sp; ray_t* tbl; } helper_spread_t;
+static ray_t* helper_spread_walk_form(ray_t* e, const helper_spread_t* hs);
 static int64_t helper_spread_walk_walk(ray_t* e, int64_t at, void* arg) {
     (void)at;
-    return (int64_t)(intptr_t)helper_spread_walk_form(e, (ray_t*)arg);
+    return (int64_t)(intptr_t)helper_spread_walk_form(e, (const helper_spread_t*)arg);
 }
-static ray_t* helper_spread_walk(ray_t* e, ray_t* sp) {
-    return RAY_UNLIKELY(form_shared(e)) ? form_once_text(e, sp, 0, helper_spread_walk_walk, sp) : helper_spread_walk_form(e, sp);
+static ray_t* helper_spread_walk(ray_t* e, const helper_spread_t* hs) {
+    return RAY_UNLIKELY(form_shared(e)) ? form_once_text(e, hs->sp, 0, helper_spread_walk_walk, (void*)hs)
+                                        : helper_spread_walk_form(e, hs);
 }
-static ray_t* helper_spread_walk_form(ray_t* e, ray_t* sp) {
+static ray_t* helper_spread_walk_form(ray_t* e, const helper_spread_t* hs) {
+    ray_t* sp = hs->sp;
     if (!e || e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED)) { ray_retain(e); return e; }
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
@@ -19741,8 +19783,9 @@ static ray_t* helper_spread_walk_form(ray_t* e, ray_t* sp) {
     ray_t** os = (ray_t**)ray_data(out);
     bool changed = false;
     for (int64_t k = 0; k < e->len; k++) {
-        ray_t* c = k == 0 ? (ray_retain(es[0]), es[0]) : helper_spread_walk(es[k], sp);
-        if (c && !RAY_IS_ERR(c) && k > 0 && agg && query_expr_has_helper(es[k])) {
+        ray_t* c = k == 0 ? (ray_retain(es[0]), es[0]) : helper_spread_walk(es[k], hs);
+        if (c && !RAY_IS_ERR(c) && k > 0 && agg && query_expr_has_helper(es[k]) &&
+            !helper_aggs_param(es[k], hs->tbl)) {
             ray_t* w = ray_list_new(2);
             if (w && !RAY_IS_ERR(w)) w = ray_list_append_take(w, sp);
             if (w && !RAY_IS_ERR(w)) w = ray_list_append_take(w, c);
@@ -20843,7 +20886,8 @@ static ray_t* nonagg_eval_per_group_core(ray_t* expr, ray_t* tbl,
             g_query_dependencies = prev; do_bound_pop(&db);
             return sp ? sp : ray_error("oom", NULL);
         }
-        ray_t* spread = helper_spread_walk(edged, sp);
+        helper_spread_t hsw = { .sp = sp, .tbl = tbl };
+        ray_t* spread = helper_spread_walk(edged, &hsw);
         ray_release(sp);
         ray_release(edged);
         edged = spread;
@@ -36658,7 +36702,8 @@ static ray_t* update_spread_walk(ray_t* e, ray_t* tbl, ray_t** sp, int depth) {
     for (int64_t k = 0; k < e->len; k++) {
         ray_t* c = k == 0 ? (ray_retain(es[0]), es[0]) : update_spread_walk(es[k], tbl, sp, depth + 1);
         bool keep_null = agg && sp[2] && resolve_agg_opcode(es[0]->i64) == OP_PROD;   /* grouped prod */
-        if (c && !RAY_IS_ERR(c) && k == 1 && agg && update_spread_arg(es[1], tbl)) {
+        if (c && !RAY_IS_ERR(c) && k == 1 && agg && update_spread_arg(es[1], tbl) &&
+            !(sp[2] && helper_aggs_param(es[1], tbl))) {   /* under by:, as select's (#2263) */
             /* a name or a vector literal: a value written, sp[3] / sp[4] */
             bool written = ((es[1]->type == -RAY_SYM && !(es[1]->attrs & ATTR_QUOTED)) ||
                             (es[1]->type > 0 && es[1]->type != RAY_LIST)) &&
