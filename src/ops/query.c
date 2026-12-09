@@ -2057,6 +2057,31 @@ static __attribute__((noinline)) int64_t plan_name_intern(const char* name, int 
     return id;
 }
 
+/* The names the planner binds or adds a column under for a value of its
+ * own: private ids (table/sym.h), which no string a program writes, casts
+ * or evals can name, so no column, global, let, parameter or output of a
+ * program is read for one, nor one for a program's (#2361).  Each kind has
+ * its own range, far above the slots of the free vectors an aggregate reads
+ * (fv_subst), so no two kinds meet. */
+enum { QH_DO = 1, QH_RUN, QH_IFCOL, QH_HA, QH_BY_KEY,
+       /* 6: the binding of an in written as its twin's (#2462),
+        * ray_sym_private((6 << 24) + n): no kind here takes it */
+       QH_AD = 7 };
+#define QH_SPAN ((int64_t)1 << 24)
+_Static_assert((QH_AD + 1) * QH_SPAN <= RAY_SYM_PRIVATE_HI - RAY_SYM_PRIVATE_LO,
+               "the hidden kinds' ranges stay inside the private ids");
+static inline int64_t query_hidden_id(int kind, int64_t k) {
+    return ray_sym_private((int64_t)kind * QH_SPAN + (k & (QH_SPAN - 1)));
+}
+static inline bool query_hidden_is(int64_t id, int kind) {
+    return ray_sym_is_private(id) && (RAY_SYM_PRIVATE_HI - id) / QH_SPAN == kind;
+}
+/* A free vector's private column (fv_subst), not a hidden name: those
+ * read as the names they stand for. */
+static inline bool query_fv_private(int64_t id) {
+    return ray_sym_is_private(id) && RAY_SYM_PRIVATE_HI - id < QH_SPAN;
+}
+
 /* Column presence by name, from metadata: an encoded column stays encoded. */
 static bool tbl_has_col(ray_t* tbl, int64_t sym) {
     ray_col_meta_t m;
@@ -2810,16 +2835,15 @@ static ray_t* apply_sort_take(ray_t* result, ray_t** dict_elems, int64_t dict_n,
             else if (kid == desc_id) is_desc = 1;
             else continue;
             ray_t* val = dict_elems[i + 1];
+            /* scanned by id: a hidden column (query_hidden_id) has no string */
             if (val->type == -RAY_SYM) {
-                ray_t* s = ray_sym_str(val->i64);
-                sort_keys[n_sort] = ray_scan(g, ray_str_ptr(s));
+                sort_keys[n_sort] = ray_scan_sym(g, val->i64);
                 sort_descs[n_sort] = is_desc;
                 n_sort++;
             } else if (ray_is_vec(val) && val->type == RAY_SYM) {
                 for (int64_t c = 0; c < val->len; c++) {
                     /* cell-data: resolve through the vec's domain */
-                    ray_t* s = ray_sym_vec_cell(val, c);
-                    sort_keys[n_sort] = ray_scan(g, ray_str_ptr(s));
+                    sort_keys[n_sort] = ray_scan_sym(g, sym_cell_runtime_id(val, c));
                     sort_descs[n_sort] = is_desc;
                     n_sort++;
                 }
@@ -9179,9 +9203,8 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
             if (query_expr_same(hexprs[j], expr, 0) && query_inline_pure(expr, 0))
                 return ray_sym(hnames[j]);
         if (*n_hidden >= cap) { *ok = 0; return NULL; }
-        char buf[24];
-        int bn = snprintf(buf, sizeof buf, "__ha%d", *n_hidden);
-        int64_t hn = ray_sym_intern(buf, (size_t)bn);
+        /* a hidden name (query_hidden_id), no name a program has */
+        int64_t hn = query_hidden_id(QH_HA, *n_hidden);
         hexprs[*n_hidden] = expr;      /* borrowed from the query dict */
         hnames[*n_hidden] = hn;
         (*n_hidden)++;
@@ -20800,10 +20823,8 @@ static ray_t* nonagg_hoist_if(ray_t* e, if_hoist_t* h, int depth) {
         }
         int64_t sym = -1;
         while (sym < 0) {
-            char nm[32];
-            int ln = snprintf(nm, sizeof nm, "#ifcol%lld", (long long)h->next++);
-            int64_t cand = plan_name_intern(nm, ln);
-            if (cand < 0) { ray_release(v); return ray_error("oom", NULL); }
+            /* a hidden name (query_hidden_id), no name a program has */
+            int64_t cand = query_hidden_id(QH_IFCOL, h->next++);
             if (!tbl_has_col(h->tbl, cand)) sym = cand;
         }
         if (!h->out) { ray_retain(h->tbl); h->out = h->tbl; }
@@ -31699,9 +31720,8 @@ static ray_t* select_extract_aggs(ray_t* expr, void* vctx) {
         return out;
     }
     if (is_agg_expr(expr) && !select_expr_mentions(expr, c->shadow, c->n_shadow)) {
-        char buf[24];
-        int bn = snprintf(buf, sizeof buf, "__ad%lld", (long long)c->plan->n_hidden);
-        int64_t hn = ray_sym_intern(buf, (size_t)bn);
+        /* a hidden name (query_hidden_id), no name a program has (#2361) */
+        int64_t hn = query_hidden_id(QH_AD, c->plan->n_hidden);
         ray_t* key = ray_sym(hn);
         if (!key || RAY_IS_ERR(key)) return key ? key : ray_error("oom", NULL);
         *c->engine = ray_dict_upsert(*c->engine, key, expr);   /* retains expr */
@@ -33933,10 +33953,7 @@ static ray_t* hoist_do_expr(ray_t* e, hoist_ctx_t* c, int depth) {
                 bv[k] = v = full;
                 if (!v || RAY_IS_ERR(v)) { err = v ? v : ray_error("oom", NULL); bv[k] = NULL; break; }
             }
-            char nm[40];
-            int ln = snprintf(nm, sizeof nm, "#do%lld", (long long)(*c->next)++);
-            int64_t hid = plan_name_intern(nm, ln);
-            if (hid < 0) { err = ray_error("oom", NULL); break; }
+            int64_t hid = query_hidden_id(QH_DO, (*c->next)++);
             bool as_col = c->cols && brows[k] == 1 && (ray_is_vec(v) || v->type == RAY_LIST) &&
                           ray_len(v) == (c->kept_only && c->idx ? ray_table_nrows(*c->cols)
                                                                  : ray_table_nrows(c->tbl)) &&
@@ -34326,16 +34343,12 @@ static ray_t* hoist_strip_cols(ray_t* r) {
     if (!r || RAY_IS_ERR(r) || r->type != RAY_TABLE) return r;
     int64_t nc = ray_table_ncols(r);
     bool any = false;
-    for (int64_t c = 0; c < nc && !any; c++) {
-        ray_t* nm = ray_sym_str(ray_table_col_name(r, c));
-        any = nm && ray_str_len(nm) > 3 && memcmp(ray_str_ptr(nm), "#do", 3) == 0;
-    }
+    for (int64_t c = 0; c < nc && !any; c++) any = query_hidden_is(ray_table_col_name(r, c), QH_DO);
     if (!any) return r;
     ray_t* out = ray_table_new(nc);
     for (int64_t c = 0; c < nc && out && !RAY_IS_ERR(out); c++) {
         int64_t cn = ray_table_col_name(r, c);
-        ray_t* nm = ray_sym_str(cn);
-        if (nm && ray_str_len(nm) > 3 && memcmp(ray_str_ptr(nm), "#do", 3) == 0) continue;
+        if (query_hidden_is(cn, QH_DO)) continue;
         out = ray_table_add_col(out, cn, ray_table_slot_idx(r, c));
     }
     ray_release(r);
@@ -34829,6 +34842,10 @@ ray_t* select_with_leads(ray_t** args, int64_t n, unsigned plan, const bool entr
         if (r && !RAY_IS_ERR(r)) query_rename_col(&r, 0, key_names[1]);
     }
     if (hoisted && !RAY_IS_ERR(hoisted)) r = hoist_strip_cols(r);
+    /* the result the program gets: a select re-entered under one (the
+     * running calls of a computed key's grouping) still holds the key's
+     * hidden column, which the outer select names (select_name_computed_key) */
+    if (entry) fv_assert_no_private(r);
     if (hoisted && !RAY_IS_ERR(hoisted)) ray_release(hoisted);
     if (pushed) ray_env_pop_scope();
     if (leads) ray_release(leads);
@@ -35214,7 +35231,16 @@ static ray_t* ray_select_lowered_in(ray_t** args, int64_t n, unsigned plan) {
     ray_t* r = ray_select_impl(args, n, merged ? 0 : plan);   /* the inner select's outputs were not scanned */
     g_if_mix = mix_prev;
     g_if_conds = conds_prev;
-    fv_assert_no_private(r);
+#ifdef DEBUG
+    /* the columns a hoisted do added (query_hidden_id) leave at the verb's
+     * exit (hoist_strip_cols), which checks again */
+    if (r && !RAY_IS_ERR(r)) {
+        ray_retain(r);
+        ray_t* chk = hoist_strip_cols(r);
+        fv_assert_no_private(chk);
+        if (chk && !RAY_IS_ERR(chk)) ray_release(chk);
+    }
+#endif
     t_select_scan = prev_ss;
     ray_pool_scan_set(prev_scan);
     if (ss.gate_hdr) scratch_free(ss.gate_hdr);
@@ -35236,8 +35262,9 @@ static ray_t* ray_select_lowered_in(ray_t** args, int64_t n, unsigned plan) {
     return r;
 }
 
-/* The hidden name a bare computed by: key is grouped under (#707). */
-#define SELECT_COMPUTED_KEY "__by_key"
+/* The hidden name a bare computed by: key is grouped under (#707): no
+ * name a program has (query_hidden_id, #2361). */
+#define SELECT_COMPUTED_KEY_ID query_hidden_id(QH_BY_KEY, 0)
 
 /* The select dict with `from:` set to `tbl` (owned; `tbl` retained). */
 static ray_t* select_dict_with_from(ray_t* dict, ray_t* tbl) {
@@ -36271,7 +36298,7 @@ static ray_t* fv_value(ray_t* e, ray_t* tbl, const fv_cols_t* fc) {
     ray_t* b = NULL;
     if (e->type == -RAY_SYM) {
         int64_t s = e->i64;
-        if ((e->attrs & ATTR_QUOTED) || ray_sym_is_private(s)) return NULL;
+        if ((e->attrs & ATTR_QUOTED) || query_fv_private(s)) return NULL;
         for (int64_t i = 0; i < fc->naliases; i++)
             if (fc->aliases[i] == s) return NULL;
         b = ray_env_get_lexical_local(s);
@@ -42484,7 +42511,7 @@ static ray_t* select_plan_computed_key(ray_t* dict, ray_t* tbl, int64_t* key_nam
     int64_t rid[7];
     for (int i = 0; i < 7; i++) rid[i] = ray_sym_intern(reserved[i], strlen(reserved[i]));
     int64_t nd = ray_dict_len(dict);
-    int64_t hidden = ray_sym_intern(SELECT_COMPUTED_KEY, strlen(SELECT_COMPUTED_KEY));
+    int64_t hidden = SELECT_COMPUTED_KEY_ID;
     int64_t kname = derived_key_name(by_expr);
     /* A key the planner cannot lower (an opaque helper, a concat of
      * collections, which the planner keeps for text, a builtin it has no
@@ -43526,15 +43553,11 @@ static ray_t* query_hoist_running(ray_t* e, run_hoist_t* h, int depth) {
     if (k > 0) {
         /* sized by query_count_running over the same walk */
         if (h->n >= h->cap) { h->full = true; ray_retain(e); return e; }
-        /* `#` is no name character (parse.c parse_name), so no expression
-         * the parser reads names the hidden column; a column or an output
-         * of that name, made from a string, is stepped over. */
+        /* a hidden name (query_hidden_id), no name a program has; one a
+         * select this one re-enters already added is stepped over */
         int64_t s = -1;
         while (s < 0) {
-            char nm[32];
-            int ln = snprintf(nm, sizeof nm, "#run%lld", (long long)h->next++);
-            int64_t c = plan_name_intern(nm, ln);
-            if (c < 0) return ray_error("oom", NULL);
+            int64_t c = query_hidden_id(QH_RUN, h->next++);
             bool used = tbl_has_col(h->src, c);
             for (int64_t j = 0; h->keys && j < h->keys->len && !used; j++)
                 used = sym_cell_runtime_id(h->keys, j) == c;
@@ -44727,7 +44750,7 @@ static ray_t* select_plan_column_free_aggs(ray_t* dict, ray_t* tbl) {
 static ray_t* select_name_computed_key(ray_t* r, int64_t key_name) {
     if (r && !RAY_IS_ERR(r) && ray_is_lazy(r)) r = ray_lazy_materialize(r);
     if (!r || RAY_IS_ERR(r) || r->type != RAY_TABLE) return r;
-    int64_t hidden = ray_sym_intern(SELECT_COMPUTED_KEY, strlen(SELECT_COMPUTED_KEY));
+    int64_t hidden = SELECT_COMPUTED_KEY_ID;
     int64_t nc = ray_table_ncols(r);
     int64_t key_at = -1;
     for (int64_t c = 0; c < nc; c++)
@@ -49455,7 +49478,7 @@ by_dict_done:
 
     /* A by: name that reads no column but holds one value per row of the
      * table (a lambda parameter, a let, a global vector) is carried under a
-     * where: as the hidden column __by_key, so the filter keeps its rows in
+     * where: as the hidden key column (SELECT_COMPUTED_KEY_ID), so the filter keeps its rows in
      * the one run of where: (the eval-level grouping, which outputs the
      * grouping DAG does not serve take, groups on it; the DAG route reads
      * the name itself).  A parted table is flattened first, to the columns
@@ -49484,7 +49507,7 @@ by_dict_done:
         by_key_carry = true;
     if (where_expr && by_key_carry && by_expr && by_expr->type == -RAY_SYM &&
         !(by_expr->attrs & ATTR_QUOTED) && !sym_names_col(tbl, by_expr->i64) &&
-        !tbl_has_col(tbl, ray_sym_intern("__by_key", 8))) {
+        !tbl_has_col(tbl, SELECT_COMPUTED_KEY_ID)) {
         ray_t* kv = sym_binding(by_expr->i64);
         if (kv && !ray_is_atom(kv) && (ray_is_vec(kv) || kv->type == RAY_LIST) &&
             ray_len(kv) == ray_table_nrows(tbl)) {
@@ -49498,7 +49521,7 @@ by_dict_done:
                 }
                 tbl = flat;
             }
-            ray_t* keyed = ray_table_add_col(tbl, ray_sym_intern("__by_key", 8), kv);   /* consumes tbl */
+            ray_t* keyed = ray_table_add_col(tbl, SELECT_COMPUTED_KEY_ID, kv);   /* consumes tbl */
             if (!keyed || RAY_IS_ERR(keyed)) {
                 scratch_free(dep_src_hdr);
                 DICT_VIEW_CLOSE(dv); return keyed ? keyed : ray_error("oom", NULL);
@@ -50348,7 +50371,7 @@ by_dict_done:
                                                    take_id, asc_id, desc_id,
                                                    filt_buf, (int)filt_cap);
                         if (fk_n > 0 && by_key_carried) {
-                            int64_t hidden = ray_sym_intern("__by_key", 8);
+                            int64_t hidden = SELECT_COMPUTED_KEY_ID;
                             bool found = false;
                             for (int j = 0; j < fk_n; j++) found |= filt_buf[j] == hidden;
                             if (!found) filt_buf[fk_n++] = hidden;
@@ -51172,7 +51195,7 @@ by_dict_done:
              * it names a global vector) is evaluated the same way. */
             bool key_is_value = by_key_sym >= 0 && by_expr->type == -RAY_SYM &&
                                 !sym_names_col(eval_tbl, by_key_sym);
-            int64_t key_col_sym = ray_sym_intern("__by_key", 8);
+            int64_t key_col_sym = SELECT_COMPUTED_KEY_ID;
             if (key_is_value && by_key_carried && tbl_has_col(eval_tbl, key_col_sym)) {
                 by_key_sym = key_col_sym;   /* filtered with the rows (by_key_carried) */
             } else if ((by_key_sym < 0 && by_expr->type != RAY_SYM) || key_is_value) {
@@ -51208,13 +51231,13 @@ by_dict_done:
                     ray_release(tbl);
                     scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return kv ? kv : ray_error("domain", "by: key produced no result");
                 }
-                by_key_sym = ray_sym_intern("__by_key", 8);
+                by_key_sym = SELECT_COMPUTED_KEY_ID;
                 if (tbl_has_col(eval_tbl, by_key_sym)) {
                     ray_release(kv);
                     if (eval_tbl != tbl) ray_release(eval_tbl);
                     ray_release(tbl);
                     scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv);
-                    return ray_error("domain", "by: the input has a column named __by_key");
+                    return ray_error("domain", "by: the input already holds the hidden key column");
                 }
                 ray_retain(eval_tbl);   /* add_col consumes it: copy, never edit the input */
                 ray_t* keyed = ray_table_add_col(eval_tbl, by_key_sym, kv);
@@ -52301,7 +52324,7 @@ by_dict_done:
                                           take_id, asc_id, desc_id, filt_buf, (int)filt_cap)
                         : 0;
                     if (fk_n > 0 && by_key_carried) {
-                        int64_t hidden = ray_sym_intern("__by_key", 8);
+                        int64_t hidden = SELECT_COMPUTED_KEY_ID;
                         bool found = false;
                         for (int j = 0; j < fk_n; j++) found |= filt_buf[j] == hidden;
                         if (!found) filt_buf[fk_n++] = hidden;
@@ -52354,9 +52377,12 @@ by_dict_done:
              * cell-data resolved through the vec's domain. */
             int64_t nk = ray_len(by_expr);
             for (int64_t i = 0; i < nk && n_keys < nk_max; i++) {
-                ray_t* name_str = ray_sym_vec_cell(by_expr, i);
-                if (!name_str) { ray_graph_free(g); ray_release(tbl); scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("domain", "select by: unknown group key symbol"); }
-                key_ops[n_keys] = ray_scan(g, ray_str_ptr(name_str));
+                /* a hidden key column (SELECT_COMPUTED_KEY_ID) is scanned by
+                 * its id: it has no string */
+                int64_t kid_i = sym_cell_runtime_id(by_expr, i);
+                ray_t* name_str = ray_sym_is_private(kid_i) ? NULL : ray_sym_vec_cell(by_expr, i);
+                if (!name_str && !ray_sym_is_private(kid_i)) { ray_graph_free(g); ray_release(tbl); scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("domain", "select by: unknown group key symbol"); }
+                key_ops[n_keys] = name_str ? ray_scan(g, ray_str_ptr(name_str)) : ray_scan_sym(g, kid_i);
                 if (!key_ops[n_keys]) { ray_graph_free(g); ray_release(tbl); scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("domain", "select by: group key column not found"); }
                 n_keys++;
             }
@@ -52372,7 +52398,7 @@ by_dict_done:
                 /* This is still a value key, not a source-column key.
                  * Keep its constant-key grouping route, using the values
                  * already narrowed by the filter. */
-                ray_t* carried = ray_table_col(tbl, ray_sym_intern("__by_key", 8));
+                ray_t* carried = ray_table_col(tbl, SELECT_COMPUTED_KEY_ID);
                 key_ops[0] = carried && !RAY_IS_ERR(carried) ? ray_const_vec(g, carried) : NULL;
                 if (carried && RAY_IS_ERR(carried)) {
                     if (!g->compile_err) g->compile_err = carried;
@@ -52836,7 +52862,7 @@ by_dict_done:
                 ray_release(grouped);
                 int64_t tbl_ncols = ray_table_ncols(filtered_tbl);
                 ray_t* computed_key = NULL;
-                int64_t carried_sym = ray_sym_intern("__by_key", 8);
+                int64_t carried_sym = SELECT_COMPUTED_KEY_ID;
                 if (by_key_carried && tbl_has_col(filtered_tbl, carried_sym)) {
                     /* This value key has already followed the where mask. */
                     computed_key = ray_table_col(filtered_tbl, carried_sym);
@@ -58407,6 +58433,7 @@ static __attribute__((noinline)) ray_t* update_forms_run(ray_t** args, int64_t n
         r = ray_update_lowered(hoisted ? &hoisted : args, n, scan.user);
     }
     if (hoisted && !RAY_IS_ERR(hoisted)) r = hoist_strip_cols(r);
+    fv_assert_no_private(r);
     if (hoisted && !RAY_IS_ERR(hoisted)) ray_release(hoisted);
     if (pushed) ray_env_pop_scope();
     if (leads) ray_release(leads);
@@ -67093,6 +67120,7 @@ static __attribute__((noinline)) ray_t* delete_run(ray_t** args, int64_t n) {
     if (hoisted && RAY_IS_ERR(hoisted)) r = hoisted;
     else r = ray_delete_hoisted(hoisted ? &hoisted : args, n);
     if (hoisted && !RAY_IS_ERR(hoisted)) r = hoist_strip_cols(r);
+    fv_assert_no_private(r);
     if (hoisted && !RAY_IS_ERR(hoisted)) ray_release(hoisted);
     if (pushed) ray_env_pop_scope();
     return r;

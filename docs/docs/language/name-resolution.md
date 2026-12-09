@@ -250,6 +250,16 @@ when no output has that name.
 A quoted symbol used as data can also name a column in query context. See
 [Select](../queries/select.md) for these query-specific rules.
 
+Every name a program writes is its own in a query. The values the planner
+keeps for itself (a `do`'s `let`s, a running call, an `if`, a decomposed
+aggregate, an aggregate read beside an alias under `by:`, a computed
+`by:` key) are kept under names no program can write, so a column, a
+global, a `let`, a parameter or an output named `#do0`, `#run0`,
+`#ifcol0`, `__ha0`, `__ad0` or `__by_key` is an ordinary name: the
+query answers as with any other name, and an output or a column of that
+name stays in the result
+([#2361](https://github.com/RayforceDB/rayforce/issues/2361)).
+
 ## Closures
 
 A closure captures the local bindings visible where its `fn` is written. A

@@ -58,5 +58,6 @@
 (at (select {c: (count (distinct v)) from: P where: (> v 2) by: (% v 2) asc: v}) 'c) -- [2 3]
 (.sys.exec "rm -rf /tmp/rfl_q707_parted")
 
-;; the hidden key column's name is refused rather than shadowed
-(select {c: (count (distinct v)) from: (table [__by_key v] (list [1 2] [3 4])) by: (% v 2)}) !- domain
+;; the hidden key column has no name a program can write (#2361): a column
+;; named as it once was is an ordinary column
+(select {c: (count (distinct v)) from: (table [__by_key v] (list [1 2] [3 4])) by: (% v 2)}) -- (select {c: (count (distinct v)) from: (table [z v] (list [1 2] [3 4])) by: (% v 2)})
