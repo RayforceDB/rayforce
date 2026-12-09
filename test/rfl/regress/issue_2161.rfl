@@ -1,9 +1,8 @@
-;; #2161: a closure whose body calls in or not-in answers as the query
-;; written with its twin, each capture the body reads written as its value
-;; when that value is an atom, by name, through a helper, through apply
-;; and in in's atom.  A capture of any other value (a vector, a list, a
-;; table, a function, a string), a capture as a call's head and a closure
-;; made in a query keep the call as before.
+;; #2161, #2312: a closure whose body calls in or not-in, or that stands
+;; in in's atom, by name, through a helper, through apply, whatever it
+;; captures, is called once over the rows, as the direct call (#2202).  It
+;; is not written as its body.  Where a line compares with a query, that
+;; query is written with the body and answers alike.
 (set t (table [s n k] (list ['x 'b 'ax] [1 2 3] [1 1 2])))
 (set mk (fn [a] (fn [v] (and (in v s) (== a 1)))))
 (set gc (mk 1))
@@ -24,7 +23,7 @@
 (set mk3 (fn [a] (fn [v] (in a s))))
 (set g3 (mk3 'b))
 (at (select {r: (g3 0) from: t where: (> n 1)}) 'r) -- [true true]
-;; a symbol made at run time is written quoted too
+;; a symbol made at run time
 (set g3c (mk3 (as 'SYM "b")))
 (at (select {r: (g3c 0) from: t where: (> n 1)}) 'r) -- [true true]
 (set mk2 (fn [w] (fn [v] (in v w))))
@@ -32,19 +31,20 @@
 (set gn (mkn 7))
 (at (update {r: (gn 3) from: t where: (> n 1)}) 'r) -- (at (update {r: (and (in 3 n) (== 7 7)) from: t where: (> n 1)}) 'r)
 
-;; a captured symbol naming a column of the table: a query reads such a
-;; literal as the column, the closure reads the symbol: kept as before
+;; a captured symbol naming a column of the table: the closure reads the
+;; symbol
 (set g3n (mk3 (as 'SYM "s")))
 (at (select {r: (g3n 0) from: t where: (> n 1)}) 'r) -- [false false]
 (set g3q (mk3 's))
 (at (update {r: (g3q 0) from: t where: (> n 1)}) 'r) -- [false false false]
-;; a capture read before an argument that may raise: the argument is still
-;; read first, so the call is written
+;; a capture read before an argument that may raise: the argument is read
+;; first
 (set mkr (fn [a] (fn [v] (in (+ a v) n))))
 (set gr (mkr 1))
 (at (select {r: (gr (abs 1)) from: t where: (> n 1)}) 'r) -- [true true]
 
-;; a capture is read before a column or a global of its name
+;; a capture is read before a column or a global of its name, as the call
+;; reads it
 (set mks (fn [s] (fn [v] (in v s))))
 (set gs (mks 'b))
 (at (select {r: (gs 'b) from: t where: (> n 1)}) 'r) -- [true true]
@@ -79,8 +79,8 @@
 (set ga (mka 'b))
 (at (select {r: (in (ga 0) s) from: t where: (> n 1)}) 'r) -- [true true]
 
-;; an argument that rebinds the closure's name: the twin holds the values
-;; it read, the call answers as written
+;; an argument that rebinds the closure's name: the call holds the closure
+;; it read
 (set g3 (mk3 'b))
 (at (select {r: (g3 (first (list 0 (set g3 0)))) m: n from: t}) 'r) -- [true true true]
 g3 -- 0
@@ -88,11 +88,8 @@ g3 -- 0
 (at (update {r: (gc (first (list 'b (set gc 0)))) from: t where: (> n 1)}) 'r) -- [false true true]
 gc -- 0
 
-;; not written as the twin: a capture of a vector (written as its value, it
-;; would raise length under an aggregate, where the direct call answers:
-;; #2216), a list, a table, a function or a string, a capture as a call's
-;; head.  The closure is called once over the kept rows (#2202), so each
-;; answers as its twin does above.
+;; a capture of a vector, a list, a table, a function or a string, a
+;; capture as a call's head: called once over the kept rows too
 (set mkvs (fn [u] (fn [v] (and (in v s) (== (count u) 2)))))
 (set gvs (mkvs [1 2]))
 (at (select {r: (gvs 'x) from: t}) 'r) -- [true true true]
@@ -112,7 +109,7 @@ gc -- 0
 (set gg (mkg (fn [x] (== x 1))))
 (at (select {r: (gg 'b) from: t where: (> n 1)}) 'r) -- [true true]
 ;; a capture as a call's head is the captured function, not a global of
-;; its name: kept
+;; its name
 (set h in)
 (set mkm2 (fn [h] (fn [v] (and (in v s) (h v s)))))
 (set gm2 (mkm2 (fn [a b] false)))
@@ -141,9 +138,8 @@ gc -- 0
 (at (select {r: (gstr "a") from: t}) 'r) -- [true true true]
 (set g3s (mk3 "x"))
 (at (select {r: (g3s 0) from: t where: (> n 1)}) 'r) -- [false false]
-;; a lambda written in place inside the closure's body, as inside a
-;; global helper's, is not written: the direct call's answer, the capture
-;; shadowed by the inner parameter too
+;; a lambda written in place inside the closure's body: the direct call's
+;; answer, the capture shadowed by the inner parameter too
 (set mkz (fn [a] (fn [v] ((fn [z] (and (in z s) (== a 1))) v))))
 (set gz (mkz 1))
 (at (select {r: (gz 'b) from: t where: (> n 1)}) 'r) -- [true true]

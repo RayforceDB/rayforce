@@ -749,10 +749,8 @@ outside the query does on those rows, in a `select` and in an `update`
 - **A closure that calls itself** on a smaller argument is handed the column, so
   a test meant for one value does not end it. Call it per element with `map`.
 
-Three things keep their own rule. A closure whose body calls `in` or `not-in`,
-or that stands in the atom of one, and captures only atoms is written as its
-body ([Membership of an atom in a column](#membership-of-an-atom-in-a-column)).
-A lambda written in the query's own text is a lambda in place, not a closure.
+Two things keep their own rule. A lambda written in the query's own text is a
+lambda in place, not a closure.
 And a `do` of several forms around the call keeps the rule of a `do`
 ([`do` inside a query](../language/control-flow.md#do-inside-a-query)).
 
@@ -1073,20 +1071,14 @@ alone raises that error beside the outputs too, as the direct call does:
 beside `w: b`, `(in 'q (where (in 'q (distinct s))))` raises `type`, over
 rows and over none, where it raised `length` over rows and answered an
 empty column over none
-([#2469](https://github.com/RayforceDB/rayforce/issues/2469)). A lambda that
-captures values of the function that made it is taken in the same class
-when every value it captures (the names its body reads from the function
-that made it) is an atom, each written into the twin as that value
-([#2161](https://github.com/RayforceDB/rayforce/issues/2161)): with
-`(set mk (fn [a] (fn [v] (and (in v s) (== a 1)))))` and
-`(set gc (mk 1))`, `(gc 'x)` answers as `(and (in 'x s) (== 1 1))`, and a
-capture is read before a column or a global of its name, as the call reads
-it. These keep their answers too: a capture the body reads that holds a
-vector (written as its value under an aggregate, one as long as the table
-would be read as the rows where the direct call reads it whole,
-[#2216](https://github.com/RayforceDB/rayforce/issues/2216)), a list, a
-dict, a table, a function or a string (a string in a query's `in` is not
-supported), a capture as a call's head, a lambda made inside a
+([#2469](https://github.com/RayforceDB/rayforce/issues/2469)).
+A closure, a lambda that captures values of the function that made it, is not
+written as its body: it is called once over the rows, as the direct call
+([Closures](#closures),
+[#2312](https://github.com/RayforceDB/rayforce/issues/2312)). With
+`(set ca ((fn [a] (fn [x] (+ a (count (filter x (in x [1 3])))))) 0))`,
+`(count (ca i))` over `i` `[3 1 4 1]` is 1, as `(count (ca [3 1 4 1]))` is.
+These keep their answers too: a lambda made inside a
 query, a helper reaching one of these through another, recursion and mutual
 recursion, a body with a `let` or an effect, a
 body naming a local of the function the query is written in, an argument

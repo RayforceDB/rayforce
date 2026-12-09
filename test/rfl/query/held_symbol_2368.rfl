@@ -176,13 +176,16 @@
 (format "%" (TY (at (select {q: (sum b) r: (l7 s) from: T0}) 'r))) -- "(list B8 [false])"
 (format "%" (TY (at (select {r: (l7 s) from: Tq by: g}) 'r))) -- "(list B8 [false false])"
 
-;; a closure's captured symbol: a column of its name, as called once; an
-;; earlier output, an aggregate of it under by: in its type
-(format "%" (TY (at (select {q: (sum b) r: (sum (mc s)) from: T0}) 'r))) -- "(list I64 [4])"
+;; a closure's captured symbol: the symbol, the closure called once over the
+;; rows or each group's rows, as the direct call (#2312): the sum of one
+;; boolean is the boolean
+(format "%" (TY (at (select {q: (sum b) r: (sum (mc s)) from: T0}) 'r))) -- "(list B8 [true])"
 (format "%" (TY (at (select {r: (sum (mc s)) from: Tq by: g}) 'r))) -- "(list B8 [true true])"
-(format "%" (TY (at (select {q: (sum b) r: (sum (mc s)) from: T0 by: g}) 'r))) -- "(list I64 [1 1])"
-(format "%" (TY (at (select {q: (+ b 100) r: (sum (mc s)) from: T0 by: g}) 'r))) -- "(list I64 [1 1])"
-(format "%" (TY (at (select {q: (sum b) r: (sum (in (me) s)) from: T0}) 'r))) -- "(list I64 [4])"
+(format "%" (TY (at (select {q: (sum b) r: (sum (mc s)) from: T0 by: g}) 'r))) -- "(list B8 [true true])"
+(format "%" (TY (at (select {q: (+ b 100) r: (sum (mc s)) from: T0 by: g}) 'r))) -- "(list B8 [true true])"
+;; in in's atom, the in written in the query: one value, the membership of
+;; that atom; under by: each group's, as an aggregate of a column (#2238)
+(format "%" (TY (at (select {q: (sum b) r: (sum (in (me) s)) from: T0}) 'r))) -- "(list B8 [true])"
 (format "%" (TY (at (select {r: (sum (in (me) s)) from: Tq by: g}) 'r))) -- "(list I64 [1 1])"
 (format "%" (TY (at (select {q: (sum b) r: (sum (in (me) s)) from: T0 by: g}) 'r))) -- "(list I64 [1 1])"
 (format "%" (TY (at (select {q: (+ b 100) r: (sum (in (me) s)) from: T0 by: g}) 'r))) -- "(list I64 [1 1])"

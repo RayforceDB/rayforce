@@ -32,7 +32,9 @@
 (at (select {r: (sum (in ((fn [z] z) 'q) y)) from: Tk by: k}) 'r) -- [0 1]
 (set mk (fn [a] (fn [] (in a y))))
 (set gc (mk 'q))
-(at (select {r: (sum (gc)) from: Tk by: k}) 'r) -- [0 1]
+;; a closure is called once over each group's rows, as the direct call
+;; (#2202, #2312): the sum of that one boolean is the boolean
+(at (select {r: (sum (gc)) from: Tk by: k}) 'r) -- [false true]
 
 ;; each builtin aggregate in its own column type, a user aggregate as called
 (at (select {r: (count (in 'q y)) from: Tk by: k}) 'r) -- [1 1]
@@ -63,7 +65,7 @@
 (at (update {r: (count (g1 'q)) from: Tk by: k}) 'r) -- [1 1 1 1 1]
 (at (update {r: (U (in 'q y)) from: Tk by: k}) 'r) -- [false true false true true]
 (at (update {r: (U (g1 'q)) from: Tk by: k}) 'r) -- [false true false true true]
-(at (update {r: (sum (gc)) from: Tk by: k}) 'r) -- [0 1 0 1 1]
+(at (update {r: (sum (gc)) from: Tk by: k}) 'r) -- [false true false true true]
 
 ;; every builtin aggregate, an integer column, and the atom of another
 ;; type, which the group's own evaluation reads
@@ -192,7 +194,8 @@
 (at (update {r: (sum (g0)) from: T0 by: k}) 'r) -- []
 (at (update {r: (sum (gc)) from: T0 by: k}) 'r) -- []
 (at (update {r: (count (gc)) c: (count 7) from: T0 by: k}) 'r) -- []
-(type (at (select {r: (sum (gc)) from: T0 by: k}) 'r)) -- 'I64
+;; a closure over no groups: an empty list, as for any closure
+(type (at (select {r: (sum (gc)) from: T0 by: k}) 'r)) -- 'LIST
 
 ;; unchanged: the membership alone, a vector's membership, and a keyless
 ;; query, where it is one value over the kept rows (#2008)

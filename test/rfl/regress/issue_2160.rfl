@@ -45,7 +45,8 @@
 (set mk (fn [a] (fn [v] (and (in v s) (== a 1)))))
 (set gc (mk 1))
 (set gc2 (fn [v] (gc v)))
-;; a closure of atoms is written in place too (#2161)
+;; a helper calling a closure: the closure is called once over the rows,
+;; as the direct call (#2312), and answers as the query written with its body
 (at (select {r: (gc2 'x) n: n from: t}) 'r) -- (at (select {r: (and (in 'x s) (== 1 1)) n: n from: t}) 'r)
 (set cnt 0)
 (set ge (fn [v] (do (set cnt (+ cnt 1)) (in v s))))
