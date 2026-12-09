@@ -237,7 +237,14 @@ holds for a global bound to `if`, `try`, `fn`, `quote`, `and` or `or`
   column-like: it lines up with the selected rows, beside an aggregate, under
   `by:` and in `update … where:` alike, on in-memory and partitioned tables
   (under `where:` and `by:` together too: each group reads its own kept rows,
-  [#2306](https://github.com/RayforceDB/rayforce/issues/2306)). Any
+  [#2306](https://github.com/RayforceDB/rayforce/issues/2306); under `by:`
+  of any keys and in `update … by:` over a partitioned table, which the
+  query then reads in memory, the columns it reads, as its flat copy,
+  [#2347](https://github.com/RayforceDB/rayforce/issues/2347),
+  [#2348](https://github.com/RayforceDB/rayforce/issues/2348)). An `if`
+  whose condition is a boolean vector chooses per row, so its value is
+  computed from the rows when its condition or an arm is:
+  `(let c (if (> v 2) v 0))` is column-like as `(let c (* v 2))` is. Any
   other value follows the rule for a vector written in the query (a global, a
   parameter): it is a constant, and in an aggregate one as long as the table
   is read as a column ([Aggregate sources](../queries/select.md#aggregate-sources)).
