@@ -58354,6 +58354,16 @@ static __attribute__((noinline, cold)) ray_t* update_spread_if_effect(ray_t* exp
     return out;
 }
 
+/* The scope depth at which an update's output is evaluated (its own query
+ * scope is the one at that depth), or -1: there the evaluator hands a named
+ * helper a literal symbol as the symbol, as the direct call does and as
+ * update_inline_helpers writes it (#2517).  A query opened inside the
+ * output has its own reading. */
+static _Thread_local int32_t g_upd_named_syms_at = -1;
+bool ray_query_update_named_syms(void) {
+    return g_upd_named_syms_at >= 0 && !ray_env_query_scope_above(g_upd_named_syms_at + 1);
+}
+
 /* query_inline_helpers as an update reads its outputs: a literal symbol
  * handed to a named helper is that symbol, as the direct call hands it
  * (#2155).  A select keeps its own reading. */
@@ -58566,6 +58576,8 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
             ray_t* read = !bind_err && !spread && RAY_UNLIKELY(cell) && rw_pure(expr, sub, 0)
                         ? if_cell_spread(expr, sub, nrows, &next, 0) : NULL;
             ray_t* x = read && !RAY_IS_ERR(read) ? read : expr;
+            int32_t syms_at0 = g_upd_named_syms_at;
+            g_upd_named_syms_at = ray_env_scope_depth() - 1;   /* our own query scope */
             if (spread && RAY_IS_ERR(spread)) out = spread;
             else if (bind_err) out = NULL;
             else if (read && RAY_IS_ERR(read)) out = read;
@@ -58591,6 +58603,7 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
                 g_rw_kept_tbl = kept_tbl0;
             }
             if (read && !RAY_IS_ERR(read)) ray_release(read);
+            g_upd_named_syms_at = syms_at0;
             if (spread && !RAY_IS_ERR(spread)) ray_release(spread);
             g_active_query_table = prev_table;
             ray_env_pop_scope();

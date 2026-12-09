@@ -142,7 +142,10 @@ to `(fn [a q] (if (== q 'x) a 0))` over a table with a column `x`,
 `(hq (sum x) 'x)` in its rows, and the same holds without `by:` and under
 `where:`. A lambda written in place is query text, so there `'x` reads the
 column `x`, as everywhere else in the query
-([#2155](https://github.com/RayforceDB/rayforce/issues/2155)).
+([#2155](https://github.com/RayforceDB/rayforce/issues/2155)). A named
+helper with an effect, `(fn [a q] (if (== q 'x) (do (set z 1) a) 0))`, is
+called rather than written in place, and it gets the symbol the same way
+([#2517](https://github.com/RayforceDB/rayforce/issues/2517)).
 
 A builtin read row by row over the column, such as `deltas`, `sums`,
 `fills`, `lag`, `reverse` or `asc`, given a group's value, reads the column

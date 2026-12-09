@@ -9384,8 +9384,19 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
             if (argc > 64) { ray_release(head); ret = ray_error("domain", "call: too many args, max 64, got %lld", (long long)argc); goto out; }
             ray_t* args[64];
             int8_t arg_rows[64];
+            bool named = elems[0]->type == -RAY_SYM && !(elems[0]->attrs & ATTR_QUOTED);
             for (int64_t i = 0; i < argc; i++) {
-                args[i] = ray_eval(elems[i + 1]);
+                /* an update's output hands a named helper a literal symbol
+                 * as the symbol, as the direct call does (#2517) */
+                ray_t* ai = elems[i + 1];
+                if (named && ai && ai->type == -RAY_SYM && (ai->attrs & ATTR_QUOTED) &&
+                    ray_query_update_named_syms()) {
+                    ray_retain(ai);
+                    args[i] = ai;
+                    arg_rows[i] = 0;
+                    continue;
+                }
+                args[i] = ray_eval(ai);
                 arg_rows[i] = g_eval_rows;
                 if (!args[i] || RAY_IS_ERR(args[i])) {
                     ray_t* err = (!args[i]) ? ray_error("type", "call: an argument answered no value") : args[i];
@@ -9402,7 +9413,6 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                 bool r = arg_rows[i] >= 0 ? arg_rows[i] > 0 : ray_query_expr_reads_rows(elems[i + 1]);
                 if (r) row_args |= UINT64_C(1) << i;
             }
-            bool named = elems[0]->type == -RAY_SYM && !(elems[0]->attrs & ATTR_QUOTED);
             int8_t result_rows = -1;
             ray_t* result = call_lambda_impl(head, args, argc, query, row_args, named, &result_rows);
             rows = result_rows;
