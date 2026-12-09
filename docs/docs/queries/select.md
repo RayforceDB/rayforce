@@ -1694,8 +1694,13 @@ value was spread over the group's rows and aggregated again
 `update` spreads a scalar the same way, on every route
 ([#1682](https://github.com/RayforceDB/rayforce/issues/1682)), and so does
 a one-element vector written as a value (a name's, a parameter's, a
-literal), as `select` does; a one-element collection a call computes is
-aggregated as it stands, `(sum (take v1 1))`: with `C`
+literal, or what an element-wise call such as `(* 2 [4])`, `(neg [4])`,
+`(as 'F64 [4])` or an `if` gives from such values), as `select` does; a
+one-element collection a call computes is aggregated as it stands,
+`(sum (take v1 1))`. Over groups of two rows and one,
+`(update {r: (sum (* 2 [4])) from: T by: k})` writes `16`, `16` and `8`,
+as the select's `[16 8]`, where until 2026-12 it wrote `8` to every row
+([#2436](https://github.com/RayforceDB/rayforce/issues/2436)). With `C`
 bound to `4`, or to `[4]`, over five rows, `(update {n: (sum C) from: t})` writes `20` to
 every row; under a `where:` keeping four rows, `16` to those rows; under
 `by:`, each group's `4` times its rows (`8` and `12` for groups of 2 and 3).
@@ -1745,7 +1750,11 @@ aggregate, `count` included, in `select` and `update`, keyless, under
   in an `update`: over groups of two rows and one, `(+ j (sum [4]))` adds
   `8` and `4`, and `(== j (sum [4]))` compares with them. Until 2026-12 a
   select read the vector's own `4` there
-  ([#2292](https://github.com/RayforceDB/rayforce/issues/2292));
+  ([#2292](https://github.com/RayforceDB/rayforce/issues/2292)). An atom a
+  call computes there spreads too, as the aggregate alone spreads it:
+  `(+ 0 (sum (at [4 5] 0)))` by `k` is `[8 4]`, as `(sum (at [4 5] 0))` is,
+  where it was `[4 4]`
+  ([#2436](https://github.com/RayforceDB/rayforce/issues/2436));
 - a vector of any other length is aggregated whole, as the direct call
   aggregates it and as a computed collection such as `(sum (til 3))` is
   (see below): over ten rows `(sum [1 2 3])` is `6` and `(count [1 2 3])`
