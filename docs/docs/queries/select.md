@@ -1627,6 +1627,13 @@ the rest, `7` on each row. A select whose outputs read no row but whose
 7)` with `desc: n` is the schema error a one-row answer sorted by a column
 it does not hold gives, as `(sum n)` with `desc: n` is.
 
+The generic null `null` is no aggregate's argument:
+`(first null)` and `(count null)` raise `type` in a keyless select, and so
+does an `if` whose condition is such an aggregate, alone, in a lambda
+written in place or in a helper, as the direct call, `update` and `by:`
+raise it. Until 2026-12 a keyless select answered them
+([#2333](https://github.com/RayforceDB/rayforce/issues/2333)).
+
 `count` of an atom that reads no column is the exception: it counts the
 atom, not the rows, since the atom is no column. The atom is a number, a
 temporal value, a symbol or a GUID, and the argument is one the query can
