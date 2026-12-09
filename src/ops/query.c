@@ -38755,6 +38755,7 @@ typedef struct {
     uint64_t old;   /* the outputs kept to the limits before #2176 (IN_OLD_BIT) */
     bool oom;       /* the source could not be prepared for lack of memory */
     int8_t kept;    /* the where: keeps a row: 1, none: -1, 0 not asked */
+    bool top;       /* the membership being taken is its output's whole value */
 } in_atom_ctx_t;
 
 /* Prepares the rows read: false when the where: cannot be evaluated here,
@@ -39003,6 +39004,133 @@ static bool in_output_before(in_atom_ctx_t* x, int64_t upto) {
     return false;
 }
 
+/* ── An atom's membership in an earlier output, read after the select (#2297) ──
+ *
+ * A keyless select's output that is `(in v a)` or `(not-in v a)`, `v` one
+ * atom and `a` the name of an earlier output, reads the value the select
+ * gives `a`: the select runs with a placeholder there, and the membership
+ * of `v` in the result's column `a` takes its place, spread over the rows
+ * as the atom it is.  The output `a` is so evaluated once, and its effect
+ * runs once.  Taken only with no take:, asc:, desc: or nearest:, and when
+ * no later output names it or runs code that could; past IN_POST_CAP such outputs in one select,
+ * the others evaluate `a` again, as before. */
+#define IN_POST_CAP 16
+typedef struct {
+    int     n;
+    int64_t out[IN_POST_CAP];     /* the output holding the membership */
+    int64_t alias[IN_POST_CAP];   /* the earlier output it reads */
+    bool    neg[IN_POST_CAP];     /* not-in */
+    ray_t*  v[IN_POST_CAP];       /* the atom (owned) */
+} in_post_t;
+static _Thread_local in_post_t* g_in_post;
+
+/* Does `e` name `id` anywhere: as a name, plain or quoted, in a symbol
+ * vector, or inside a list or a dict literal (keys and values), a nested
+ * query's clauses included?  Too deep is yes. */
+static bool expr_has_sym(ray_t* e, int64_t id, int depth) {
+    if (!e || RAY_IS_ERR(e)) return false;
+    if (depth > 64) return true;
+    if (e->type == -RAY_SYM) return e->i64 == id;
+    if (e->type == RAY_SYM) {
+        for (int64_t j = 0; j < e->len; j++) if (sym_cell_runtime_id(e, j) == id) return true;
+        return false;
+    }
+    if (e->type == RAY_DICT)
+        return expr_has_sym(ray_dict_keys(e), id, depth + 1) || expr_has_sym(ray_dict_vals(e), id, depth + 1);
+    if (e->type != RAY_LIST) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++) if (expr_has_sym(el[i], id, depth + 1)) return true;
+    return false;
+}
+
+static __attribute__((noinline, cold)) ray_t* in_post_take(in_atom_ctx_t* x, ray_t* (*mf)(ray_t*, ray_t*),
+                                                         ray_t* v, ray_t* c, int64_t at) {
+    in_post_t* p = g_in_post;
+    if (p->n >= IN_POST_CAP || !c || c->type != -RAY_SYM || (c->attrs & ATTR_QUOTED) ||
+        ray_env_has_lexical_local(c->i64)) return NULL;
+    ray_t* keys = ray_dict_keys(x->dict);
+    ray_t* vals = ray_dict_vals(x->dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST || at < 0 || at >= ray_len(keys)) return NULL;
+    const int64_t* rid = select_clause_ids();
+    int64_t out = sym_cell_runtime_id(keys, at);
+    bool earlier = false;
+    for (int64_t i = 0; i < ray_len(keys); i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (kid == rid[3] || kid == rid[4] || kid == rid[5] || kid == rid[6]) return NULL;
+        if (select_clause_key(rid, kid) || i == at) continue;
+        if (i < at && kid == c->i64) earlier = true;
+        /* a later output that names it, anywhere, or runs code that may read
+         * it (a lambda, a helper, text evaluated at run time, a computed
+         * callee, a name bound to a container): it would read the
+         * placeholder */
+        ray_t* later = i > at ? ((ray_t**)ray_data(vals))[i] : NULL;
+        if (later && (kid == c->i64 || expr_has_sym(later, out, 0) || clause_runs_code_in(later, x->tbl, true))) return NULL;
+    }
+    if (!earlier) return NULL;
+    ray_t* ph = make_bool(0);
+    if (!ph || RAY_IS_ERR(ph)) return ph ? ph : ray_error("oom", NULL);
+    ray_retain(v);
+    p->out[p->n] = out;
+    p->alias[p->n] = c->i64;
+    p->neg[p->n] = mf == ray_not_in_fn;
+    p->v[p->n] = v;
+    p->n++;
+    return ph;
+}
+
+/* The result `r` of the select with each membership taken by in_post_take
+ * written in: the membership of its atom in the column the select gave the
+ * earlier output.  Consumes `r`; frees the set's atoms. */
+static __attribute__((noinline, cold)) ray_t* in_post_apply(ray_t* r, in_post_t* p) {
+    for (int k = 0; k < p->n; k++) {
+        if (!r || RAY_IS_ERR(r)) break;
+        if (r->type != RAY_TABLE) {   /* never left as the placeholder */
+            ray_release(r);
+            r = ray_error("domain", "select: an output a membership reads is missing");
+            break;
+        }
+        ray_t* col = ray_table_col(r, p->alias[k]);
+        int64_t idx = -1;
+        for (int64_t c = 0; c < ray_table_ncols(r); c++)
+            if (ray_table_col_name(r, c) == p->out[k]) { idx = c; break; }
+        if (!col || RAY_IS_ERR(col) || idx < 0) {   /* never left as the placeholder */
+            ray_release(r);
+            r = ray_error("domain", "select: an output a membership reads is missing");
+            break;
+        }
+        ray_t* m = p->neg[k] ? ray_not_in_fn(p->v[k], col) : ray_in_fn(p->v[k], col);
+        if (m && !RAY_IS_ERR(m) && ray_is_lazy(m)) m = ray_lazy_materialize(m);
+        if (!m || RAY_IS_ERR(m)) { ray_release(r); r = m ? m : ray_error("oom", NULL); break; }
+        int64_t nr = ray_table_nrows(r);
+        ray_t* w = ray_is_atom(m) ? atom_broadcast_vec(m, nr) : (ray_retain(m), m);
+        if (!w && ray_is_atom(m)) w = broadcast_scalar(m, nr);
+        ray_release(m);
+        if (w && !RAY_IS_ERR(w) && (!ray_is_vec(w) || w->len != nr)) {
+            ray_release(w);
+            w = ray_error("length", "select: membership has another length than the rows");
+        }
+        if (!w || RAY_IS_ERR(w)) { ray_release(r); r = w ? w : ray_error("oom", NULL); break; }
+        ray_t* own = ray_cow(r);   /* releases r only when it copies */
+        if (!own || RAY_IS_ERR(own)) {
+            ray_release(w);
+            ray_release(r);
+            r = own ? own : ray_error("oom", NULL);
+            break;
+        }
+        r = own;
+        if (ray_table_set_col_idx(r, idx, w) != RAY_OK) {
+            ray_release(w);
+            ray_release(r);
+            r = ray_error("oom", NULL);
+            break;
+        }
+        ray_release(w);
+    }
+    for (int k = 0; k < p->n; k++) ray_release(p->v[k]);
+    p->n = 0;
+    return r;
+}
+
 /* The membership of the atom `v` in `c` over the rows read, for `mf`: the
  * equality scan of the planner, (count c) of the rows where (== c v) holds
  * too, for a column of a type it reads as the membership does; else the
@@ -39013,6 +39141,10 @@ static ray_t* in_atom_member(in_atom_ctx_t* x, ray_t* (*mf)(ray_t*, ray_t*), ray
     if (alias && x->update) return NULL;
     /* in a query, a null atom is a member of no column, nor its negation */
     if (RAY_ATOM_IS_NULL(v)) return make_bool(0);
+    if (alias && g_in_post && x->top) {
+        ray_t* ph = in_post_take(x, mf, v, c, upto);
+        if (ph) return ph;
+    }
     bool named = !alias && c->type == -RAY_SYM && !(c->attrs & ATTR_QUOTED) && sym_names_col(x->src, c->i64);
     int small = named ? in_atom_scan_small(x, v, c->i64) : -1;
     if (small >= 0) return make_bool((mf == ray_not_in_fn) != (small == 1) ? 1 : 0);
@@ -39354,7 +39486,9 @@ static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int d
         }
         if (v && RAY_IS_ERR(v)) return v;
         bool atom = v && v->type < 0 && !(v->type <= -RAY_LAMBDA && v->type >= -RAY_VARY);
+        x->top = depth == 0;
         ray_t* b = atom ? in_atom_member(x, mf, v, el[2], at) : NULL;
+        x->top = false;
         if (b && RAY_IS_ERR(b)) { ray_release(v); return b; }
         if (b) { ray_release(v); (*n)++; return b; }
         if (!ran) { if (v) ray_release(v); ray_retain(e); return e; }
@@ -48778,14 +48912,20 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
 
     /* An atom's membership in a column: one value over the kept rows (#2008). */
     if (qt_seen & QT_IN_ATOM) {
+        in_post_t post;
+        post.n = 0;
+        in_post_t* was_post = g_in_post;
+        g_in_post = &post;
         ray_t* engine = query_in_atoms(dict, tbl, false, in_left);
+        g_in_post = was_post;
         if (engine) {
             ray_release(tbl);
-            if (RAY_IS_ERR(engine)) return engine;
+            if (RAY_IS_ERR(engine)) { (void)in_post_apply(NULL, &post); return engine; }
             ray_t* r = ray_select_impl(&engine, 1, plan | SELECT_IN_ATOMS);
             ray_release(engine);
-            return r;
+            return post.n ? in_post_apply(r, &post) : r;
         }
+        (void)in_post_apply(NULL, &post);
     }
 
     /* An aggregate of one value spread over its rows (#2005). */

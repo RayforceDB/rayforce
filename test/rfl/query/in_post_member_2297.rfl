@@ -1,0 +1,74 @@
+;; In a keyless select, an output that is an atom's membership in an
+;; earlier output reads the value the select gave that output: the output
+;; is evaluated once and the membership is the direct call on its value
+;; (#2297).
+(set T (table [k n] (list [1 1 2 2] [3 1 4 1])))
+(set cnt 0)
+(set cs (fn [x] (do (set cnt (+ cnt 1)) (max x))))
+(set cc (fn [x] (do (set cnt (+ cnt 1)) cnt)))
+(select {a: (cs n) r: (in 2 a) from: T}) -- (table [a r] (list [4] [false]))
+cnt -- 1
+(set cnt 0)
+(select {a: (cs n) r: (not-in 2 a) q: (in 4 a) from: T}) -- (table [a r q] (list [4] [true] [true]))
+cnt -- 1
+(set cnt 0)
+(select {a: (cs n) r: (in 4 a) from: T where: (> n 1)}) -- (table [a r] (list [4] [true]))
+cnt -- 1
+(set cnt 0)
+(select {a: (cs n) r: (in 4 a) from: T where: (> n 9)}) -- (table [a r] (list [0Nl] [false]))
+cnt -- 1
+;; a helper whose value changes per call: r reads the a shown
+(set cnt 0)
+(select {a: (cc n) r: (in 1 a) q: (in 2 a) from: T}) -- (table [a r q] (list [1 2 3 4] [true true true true] [true true true true]))
+cnt -- 4
+(set cnt 0)
+(select {a: (cc n) r: (in 4 a) q: (in 2 a) from: T where: (> n 1)}) -- (table [a r q] (list [1 2] [false false] [true true]))
+cnt -- 2
+;; an output of another length is read as it is
+(select {a: (distinct n) r: (in 4 a) from: T}) -- (table [a r] (list [3 1 4] [true true true]))
+;; a null atom is a member of nothing, as before
+(select {a: (cs n) r: (not-in 0Nl a) from: T}) -- (table [a r] (list [4] [false]))
+;; shapes left as before: a later output naming it, take:, by:
+(set cnt 0)
+(select {a: (cs n) r: (in 2 a) s: (not r) from: T}) -- (table [a r s] (list [4] [false] [true]))
+cnt -- 2
+(set cnt 0)
+(select {a: (cs n) r: (in 2 a) from: T take: 1}) -- (table [a r] (list [4] [false]))
+cnt -- 2
+(set cnt 0)
+(select {a: (cs n) r: (in 2 a) from: T asc: a}) -- (table [a r] (list [4] [false]))
+cnt -- 2
+(set cnt 0)
+(select {a: (cs n) r: (in 2 a) from: T desc: a}) -- (table [a r] (list [4] [false]))
+cnt -- 2
+;; past sixteen such outputs, the others evaluate a again
+(set cnt 0)
+(count (select {a: (cs n) r1: (in 1 a) r2: (in 2 a) r3: (in 3 a) r4: (in 4 a) r5: (in 5 a) r6: (in 6 a) r7: (in 7 a) r8: (in 8 a) r9: (in 9 a) r10: (in 10 a) r11: (in 11 a) r12: (in 12 a) r13: (in 13 a) r14: (in 14 a) r15: (in 15 a) r16: (in 16 a) r17: (in 4 a) from: T})) -- 1
+cnt -- 2
+(at (select {a: (cs n) r1: (in 1 a) r2: (in 2 a) r3: (in 3 a) r4: (in 4 a) r5: (in 5 a) r6: (in 6 a) r7: (in 7 a) r8: (in 8 a) r9: (in 9 a) r10: (in 10 a) r11: (in 11 a) r12: (in 12 a) r13: (in 13 a) r14: (in 14 a) r15: (in 15 a) r16: (in 16 a) r17: (in 4 a) from: T}) 'r17) -- [true]
+;; a later output that may read the membership output, in any container or
+;; through code, leaves the query as before: it reads the membership's value
+(set U (table [r] (list [true false true])))
+(set hr (fn [] r))
+(set hq (fn [x] (+ x 0)))
+(set cnt 0)
+(select {a: (cs n) r: (in 4 a) q: (count (select {from: U where: r})) from: T}) -- (table [a r q] (list [4] [true] [2]))
+cnt -- 2
+(set cnt 0)
+(at (select {a: (cs n) r: (in 4 a) q: (dict ['x] (list r)) from: T}) 'r) -- [true true true true]
+cnt -- 2
+(set cnt 0)
+(select {a: (cs n) r: (in 4 a) q: (list r 1) from: T}) -- (table [a r q] (list [4] [true] (list (list true 1))))
+cnt -- 2
+(set cnt 0)
+(at (select {a: (cs n) r: (in 4 a) q: (at {x: r} 'x) from: T}) 'q) -- ['r 'r 'r 'r]
+cnt -- 2
+(set cnt 0)
+(at (select {a: (cs n) r: (in 4 a) q: ((fn [] r)) from: T}) 'q) -- [true true true true]
+cnt -- 2
+(set cnt 0)
+(select {a: (cs n) r: (in 4 a) q: (hq r) from: T}) -- (table [a r q] (list [4] [true] [1]))
+cnt -- 2
+(set cnt 0)
+(at (select {a: (cs n) r: (in 4 a) q: (map (fn [z] r) [1]) from: T}) 'r) -- [true true true true]
+cnt -- 2
