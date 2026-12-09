@@ -1193,6 +1193,9 @@ static void collect_jobs(const char* filter, bool quick) {
             /* large/ tests need several GiB of RAM and disk: only on request */
             if (strncmp(g[i].name, "large/", 6) == 0 &&
                 !(filter && strncmp(filter, "large/", 6) == 0)) continue;
+            /* hang/ tests never return: only for the child runs that
+             * check --timeout (pool/watchdog_*), which set RAY_TEST_HANG */
+            if (strncmp(g[i].name, "hang/", 5) == 0 && !getenv("RAY_TEST_HANG")) continue;
             if (quick && quick_skipped(g[i].name)) continue;
             job_add(g[i], NULL);
         }
@@ -1689,7 +1692,68 @@ static void replay_note(const worker_t* me, int job) {
            before, before == 1 ? "" : "s", g_argv0, path);
 }
 
-static double g_test_timeout_ms = 600e3;   /* --timeout: per test, -j only */
+static double g_test_timeout_ms = 600e3;   /* --timeout: per test */
+
+/* --timeout in a serial run.  Under -j the driver kills a worker whose test
+ * runs too long; a serial run has no driver above the test, so a thread of
+ * its own watches the clock.  It does not depend on what the test's threads
+ * do: a signal can land on any of them, and a test can block or take it over,
+ * while a thread with every signal blocked only reads the clock and the test
+ * in flight.  When that test runs past the limit it prints its name and ends
+ * the process with status 124. */
+#include <pthread.h>
+#include <stdatomic.h>
+
+static _Atomic(const char*) g_watch_name;   /* the test in flight, NULL after the last */
+static _Atomic int64_t      g_watch_t0_us;  /* its start, now_ms() in microseconds */
+
+/* t0 first, then the name.  The watchdog reads the name, then t0, and fires
+ * only if both still hold after the deadline passed.  A t0 it reads is never
+ * older than the start of the test whose name it read, so a test that just
+ * began is never judged by its predecessor's start; a reading torn between
+ * two tests fails the recheck. */
+static void watch_test(const char* name) {
+    atomic_store(&g_watch_t0_us, (int64_t)(now_ms() * 1e3));
+    atomic_store(&g_watch_name, name);
+}
+
+static void* watchdog_main(void* arg) {
+    (void)arg;
+    for (;;) {
+        const char* name = atomic_load(&g_watch_name);
+        int64_t t0 = atomic_load(&g_watch_t0_us);
+        double left = name ? (double)t0 / 1e3 + g_test_timeout_ms - now_ms() : g_test_timeout_ms;
+        if (left > 0) {
+            long long ms = (long long)left + 1;
+            struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        /* still the same run of the same test: it hangs */
+        if (atomic_load(&g_watch_name) != name || atomic_load(&g_watch_t0_us) != t0) continue;
+        char msg[800];
+        int n = snprintf(msg, sizeof msg,
+                         "\n        %sFAIL%s  %s ran past --timeout %g s; exiting with status 124\n",
+                         C_RED, C_RESET, name, g_test_timeout_ms / 1e3);
+        if (n > (int)sizeof msg - 1) n = (int)sizeof msg - 1;
+        /* write(2), not stdio: a hung thread may hold the stdout lock */
+        if (n > 0 && write(STDOUT_FILENO, msg, (size_t)n) < 0) { /* nowhere to report it */ }
+        _exit(124);
+    }
+    return NULL;
+}
+
+static void watchdog_start(void) {
+    if (g_test_timeout_ms >= 1e12) return;   /* --timeout 0 */
+    sigset_t all, old;
+    sigfillset(&all);
+    /* the thread inherits this mask: no signal meant for a test lands on it */
+    pthread_sigmask(SIG_BLOCK, &all, &old);
+    pthread_t t;
+    if (pthread_create(&t, NULL, watchdog_main, NULL) == 0) pthread_detach(t);
+    else fprintf(stderr, "test driver: no watchdog thread; --timeout is not enforced\n");
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+}
 
 static int run_parallel(int nworkers, const char* times_path,
                         int* pass, int* fail, int* skip) {
@@ -1828,7 +1892,7 @@ int main(int argc, char** argv) {
         } else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) {
 #if !defined(_WIN32)
             g_test_timeout_ms = atof(argv[i + 1]) * 1e3;
-            if (g_test_timeout_ms <= 0) g_test_timeout_ms = 1e12;
+            if (!(g_test_timeout_ms > 0)) g_test_timeout_ms = 1e12;   /* 0, negative or nan: none */
 #endif
             i++;
         } else if (strcmp(argv[i], "--replay") == 0 && i + 1 < argc) {
@@ -1837,7 +1901,8 @@ int main(int argc, char** argv) {
             printf("Usage: %s [-f SUBSTR] [-j N] [--quick] [--census PATH]\n", argv[0]);
             printf("  -f, --filter SUBSTR   Only run tests whose name contains SUBSTR.\n");
             printf("  -j, --jobs N          Run tests in N worker processes (0 = one per CPU).\n");
-            printf("  --timeout SEC         With -j: fail a test that runs longer (default 600; 0 = none).\n");
+            printf("  --timeout SEC         Fail a test that runs longer (default 600; 0 = none).\n");
+            printf("                        A serial run (no -j, or one test) stops there, status 124.\n");
             printf("  --quick               Leave out the equivalence pass and the slow tests\n");
             printf("                        listed in quick_skip (test/main.c).\n");
             printf("  --replay FILE         Run the tests named in FILE (one a line), in that order,\n");
@@ -1889,7 +1954,18 @@ int main(int argc, char** argv) {
 #endif
     } else {
         if (private_cwd_enter() != 0) { fprintf(stderr, "cannot enter a private working directory\n"); return 2; }
-        for (int i = 0; i < g_njobs; i++) run_job(&g_jobs[i], &pass, &fail, &skip);
+#if !defined(_WIN32)
+        watchdog_start();
+#endif
+        for (int i = 0; i < g_njobs; i++) {
+#if !defined(_WIN32)
+            watch_test(g_jobs[i].e.name);
+#endif
+            run_job(&g_jobs[i], &pass, &fail, &skip);
+        }
+#if !defined(_WIN32)
+        watch_test(NULL);
+#endif
     }
 
     private_cwd_leave();
