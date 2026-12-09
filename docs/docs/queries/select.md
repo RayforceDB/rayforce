@@ -845,7 +845,17 @@ into the query in its place the same way: with `G` bound to `distinct`,
 `(fn [] (if (> (sum i) 5) (G [7 7]) i))` takes the arm the whole column
 takes, as with `distinct` itself, where it read the `if` row by row and
 gave the column
-([#2510](https://github.com/RayforceDB/rayforce/issues/2510)).
+([#2510](https://github.com/RayforceDB/rayforce/issues/2510)). So it is
+in such a lambda for a global alias of a builtin the planner lowers row by
+row (`reverse`, `asc`, `desc`, `at`): with `GR` bound to `reverse`,
+`(fn [] (if (> (sum i) 5) (GR [7 7 3]) i))` takes the arm the whole column
+takes, as with `reverse` itself, where it read the `if` row by row and gave
+the column, and `(fn [] (GR [7 7 3]))` is `[3 7 7]`, the direct call's
+value, where it was one per row. A `let` or a parameter holding such a
+builtin is that builtin there too, except one holding `at`, whose call
+stays as written while its bare call is read row by row
+([#2529](https://github.com/RayforceDB/rayforce/issues/2529),
+[#2535](https://github.com/RayforceDB/rayforce/issues/2535)).
 
 In a query (`where:`, an output, `update` or `by:`) the direct call's
 value is then read by the query's own rules: a list mixing strings and
