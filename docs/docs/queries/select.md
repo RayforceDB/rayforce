@@ -1693,7 +1693,12 @@ aggregate, `count` included, in `select` and `update`, keyless, under
   count to its own slice;
 - a one-element vector, like an atom, is spread over the rows: `(sum [7])`
   and `(sum 7)` over ten rows are `70`, and `(count [7])` is `1`, as
-  `(count 7)` is, even over a one-row table;
+  `(count 7)` is, even over a one-row table. Under `by:` the aggregate
+  spreads it over each group's rows beside a column too, in a select as
+  in an `update`: over groups of two rows and one, `(+ j (sum [4]))` adds
+  `8` and `4`, and `(== j (sum [4]))` compares with them. Until 2026-12 a
+  select read the vector's own `4` there
+  ([#2292](https://github.com/RayforceDB/rayforce/issues/2292));
 - a vector of any other length raises a `length` error, `count` included:
   `(count [1 2 3])` over ten rows is an error, as `(sum [1 2 3])` is
   (count kept the vector's own length until 2026-11; a computed

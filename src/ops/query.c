@@ -19745,6 +19745,22 @@ static ray_t* helper_spread_walk_form(ray_t* e, ray_t* sp) {
     return out;
 }
 
+static ray_t* group_value_spread_fn(ray_t* x);
+static ray_t* group_value_spread_keep_null_fn(ray_t* x);
+/* The aggregate calls of an output's own text that group_value_walk may
+ * spread, found before its helpers are written in place: one a helper's
+ * body holds is not among them (#2292). */
+enum { GV_MARKS = 64 };
+typedef struct { const ray_t* at[GV_MARKS]; int n; } gv_marks_t;
+static void group_value_mark(ray_t* e, ray_t* tbl, gv_marks_t* m, int depth);
+/* The marks of the select being run when its entry (select_with_leads)
+ * wrote helpers with statements in place: taken from its text as written,
+ * before that; NULL else, where the output's own text is read before the
+ * helpers left are written in place. */
+static _Thread_local const gv_marks_t* g_gv_written;
+static void group_value_mark_dict(ray_t* dict, gv_marks_t* m);
+static ray_t* group_value_walk(ray_t* e, ray_t* tbl, ray_t** sp, const gv_marks_t* m, int depth);
+
 /* Test hook (#1729): expressions evaluated once per group by the grouped
  * select's fallbacks (an output or an aggregate argument that must see its
  * group's rows), counted in debug builds.  A shape planned onto the group
@@ -20780,6 +20796,11 @@ static ray_t* nonagg_eval_per_group_core(ray_t* expr, ray_t* tbl,
         g_query_dependencies = prev;
         return ray_error("oom", NULL);
     }
+    /* the aggregates of written values in the output's own text, before a
+     * helper's body is written in place beside them */
+    gv_marks_t gvm = { .n = 0 };
+    if (!group_do && !g_gv_written) group_value_mark(expr, tbl, &gvm, 0);
+    const gv_marks_t* gvp = g_gv_written ? g_gv_written : &gvm;
     ray_t* expanded = query_inline_helpers(expr, tbl);
     ray_t* fsk = ray_fn_unary("first", RAY_FN_NONE, first_skip_fn);
     ray_t* lsk = ray_fn_unary("last", RAY_FN_NONE, last_skip_fn);
@@ -20812,6 +20833,22 @@ static ray_t* nonagg_eval_per_group_core(ray_t* expr, ray_t* tbl,
         ray_release(sp);
         ray_release(edged);
         edged = spread;
+        if (!edged || RAY_IS_ERR(edged)) {
+            if (hoisted) ray_release(hoisted);
+            if (hs.out) ray_release(hs.out);
+            for (int i = 0; i < cache.n; i++) ray_release(cache.exprs[i]);
+            g_query_dependencies = prev; do_bound_pop(&db);
+            return edged ? edged : ray_error("oom", NULL);
+        }
+    }
+    /* a value written in an aggregate's argument stands for every row of
+     * the group (#2292); a group's do is its direct call (#2240) */
+    if (!group_do && gvp->n > 0 && edged && !RAY_IS_ERR(edged)) {
+        ray_t* gsp[2] = { NULL, NULL };
+        ray_t* gv = group_value_walk(edged, tbl, gsp, gvp, 0);
+        for (int i = 0; i < 2; i++) if (gsp[i]) { if (RAY_IS_ERR(gsp[i])) ray_error_free(gsp[i]); else ray_release(gsp[i]); }
+        ray_release(edged);
+        edged = gv;
         if (!edged || RAY_IS_ERR(edged)) {
             if (hoisted) ray_release(hoisted);
             if (hs.out) ray_release(hs.out);
@@ -32681,6 +32718,168 @@ static bool hoist_rowwise(ray_t* x, ray_t* tbl, const int64_t* rn, int nr, int d
     return true;
 }
 
+/* A value written in an aggregate's argument, read by the per-group pass
+ * of an output that also reads the rows: one value (an atom, or a vector
+ * of one written as a value) stands for every row of the group, as on the
+ * select's aggregate route and in update (#2292).  `(+ j (sum [4]))` over
+ * a group of two rows adds 8, as `(+ 0 (sum [4]))` gives 8 for it. */
+static ray_t* group_value_spread_in(ray_t* x, bool keep_null) {
+    if (!x || RAY_IS_ERR(x) || !g_active_query_group_idx) { if (x) ray_retain(x); return x; }
+    if (ray_is_vec(x) && x->type != RAY_STR && ray_len(x) == 1) {
+        int alloc = 0;
+        ray_t* a = collection_elem(x, 0, &alloc);
+        if (!a || RAY_IS_ERR(a)) return a ? a : ray_error("oom", NULL);
+        if (!alloc) ray_retain(a);
+        if (!ray_is_atom(a)) return a;
+        x = a;
+    } else {
+        ray_retain(x);
+        if (!ray_is_atom(x)) return x;
+    }
+    if (x->type == -RAY_STR) return x;   /* text stays one value */
+    if (keep_null && ray_atom_is_null_fn(x)) return x;
+    return scalar_atom_rows(x, ray_len(g_active_query_group_idx));
+}
+static ray_t* group_value_spread_fn(ray_t* x) { return group_value_spread_in(x, false); }
+static ray_t* group_value_spread_keep_null_fn(ray_t* x) { return group_value_spread_in(x, true); }
+
+/* Is `x`, an aggregate's argument that reads no column, written values
+ * read element by element: a constant, a name that is no column, or an
+ * element-wise builtin (hoist_fn_elementwise) or an `if` over such values?
+ * A call that computes a collection (`take`, `at`, `enlist`) is aggregated
+ * as it stands, as on the aggregate route. */
+static bool group_value_written(ray_t* x, ray_t* tbl, int depth) {
+    if (!x) return false;
+    if (depth > 64) return false;
+    if (x->attrs & ATTR_QUOTED) return true;
+    if (x->type == -RAY_SYM)
+        return !tbl_has_col(tbl, x->i64) && !ray_sym_is_dotted(x->i64);
+    if (x->type != RAY_LIST) return true;
+    if (x->len == 0) return false;
+    ray_t** xs = (ray_t**)ray_data(x);
+    int kind = hoist_head_kind(x);
+    bool ok = kind == HK_IF;
+    if (!ok && kind == HK_BUILTIN) {
+        ray_t* h = xs[0];
+        ok = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) &&
+             !query_head_col_hides(tbl, h->i64) && !ray_env_has_lexical_local(h->i64) &&
+             hoist_fn_elementwise(ray_env_get_head(h->i64));
+    }
+    if (!ok) return false;
+    for (int64_t i = 1; i < x->len; i++)
+        if (!group_value_written(xs[i], tbl, depth + 1)) return false;
+    return true;
+}
+
+/* 0, or the spread for `e`, a call of a builtin aggregate whose answer
+ * over one repeated value depends on how many rows hold it (sum, prod and
+ * the deviations), judged by the function its head resolves to: 2 for
+ * prod, whose group of nulls is null, as on the aggregate route and in
+ * update; 1 for the others.  `(count 7)` is 1 on every route, and the
+ * other aggregates give the value itself. */
+static int group_value_agg(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return 0;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(h->i64) ||
+        query_head_col_hides(tbl, h->i64) || query_head_bound(h->i64)) return 0;
+    ray_t* f = ray_env_get_head(h->i64);
+    if (!f || f->type != RAY_UNARY || !(f->attrs & RAY_FN_AGGR)) return 0;
+    const void* fp = (const void*)(uintptr_t)f->i64;
+    if (fp == (const void*)ray_prod_fn) return 2;
+    return fp == (const void*)ray_sum_fn || fp == (const void*)ray_dev_fn ||
+           fp == (const void*)ray_stddev_fn || fp == (const void*)ray_var_fn ||
+           fp == (const void*)ray_var_pop_fn;
+}
+
+/* `e` with the argument of each aggregate group_value_agg accepts that
+ * reads no column and is written values (group_value_written) wrapped in
+ * `sp`; `e` itself (retained) when none is.  A lambda, a quoted form or a
+ * nested query keeps its own rule and is not entered. */
+/* Is `h` a head whose text the walk keeps: a lambda, a quoted form or a
+ * nested query? */
+static bool group_value_keeps(ray_t* h) {
+    return h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) &&
+           (h->i64 == ray_sym_intern("fn", 2) || h->i64 == ray_sym_intern("quote", 5) ||
+            h->i64 == ray_sym_intern("select", 6) || h->i64 == ray_sym_intern("update", 6) ||
+            h->i64 == ray_sym_intern("exec", 4));
+}
+
+/* Each aggregate call in `e`, the output's own text, that group_value_agg
+ * accepts over an argument that reads no column and is written values
+ * (group_value_written), into `m`; past GV_MARKS none more is. */
+static void group_value_mark(ray_t* e, ray_t* tbl, gv_marks_t* m, int depth) {
+    if (!e || e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED) || depth > 256 || m->n == GV_MARKS) return;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (group_value_keeps(es[0])) return;
+    if (group_value_agg(e, tbl) && expr_reads_no_column(es[1], tbl) &&
+        !query_expr_has_helper(es[1]) && group_value_written(es[1], tbl, 0)) {
+        m->at[m->n++] = e;
+        return;
+    }
+    for (int64_t k = 1; k < e->len; k++) group_value_mark(es[k], tbl, m, depth + 1);
+}
+
+/* group_value_mark over each output of the select `dict` as written, read
+ * against its from: when that is a table. */
+static void group_value_mark_dict(ray_t* dict, gv_marks_t* m) {
+    if (!dict || dict->type != RAY_DICT) return;
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return;
+    const int64_t* rid = select_clause_ids();
+    ray_t* tbl = NULL;
+    for (int64_t i = 0; i < ray_len(vals); i++)
+        if (sym_cell_runtime_id(keys, i) == rid[0]) {
+            ray_t* f = ((ray_t**)ray_data(vals))[i];
+            if (f && f->type == -RAY_SYM && !(f->attrs & ATTR_QUOTED)) f = ray_env_get(f->i64);
+            if (f && f->type == RAY_TABLE) tbl = f;
+        }
+    if (!tbl) return;
+    for (int64_t i = 0; i < ray_len(vals); i++)
+        if (!select_clause_key(rid, sym_cell_runtime_id(keys, i)))
+            group_value_mark(((ray_t**)ray_data(vals))[i], tbl, m, 0);
+}
+
+static ray_t* group_value_walk(ray_t* e, ray_t* tbl, ray_t** sp, const gv_marks_t* m, int depth) {
+    if (!e || e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED) || depth > 256) { if (e) ray_retain(e); return e; }
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (group_value_keeps(h)) { ray_retain(e); return e; }
+    int kind = group_value_agg(e, tbl);
+    bool marked = false;
+    for (int i = 0; kind && i < m->n && !marked; i++) marked = m->at[i] == e;
+    if (marked) {
+        ray_t** fp = &sp[kind - 1];
+        if (!*fp) *fp = ray_fn_unary("spread", RAY_FN_NONE,
+                                     kind == 2 ? group_value_spread_keep_null_fn : group_value_spread_fn);
+        if (!*fp || RAY_IS_ERR(*fp)) return ray_error("oom", NULL);
+        ray_t* w = ray_list_new(2);
+        if (w && !RAY_IS_ERR(w)) w = ray_list_append_take(w, *fp);
+        if (w && !RAY_IS_ERR(w)) w = ray_list_append_take(w, es[1]);
+        if (!w || RAY_IS_ERR(w)) return w ? w : ray_error("oom", NULL);
+        ray_t* out = ray_list_new(2);
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, h);
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, w);
+        ray_release(w);
+        if (out && !RAY_IS_ERR(out)) out->attrs = e->attrs;
+        return out ? out : ray_error("oom", NULL);
+    }
+    ray_t* out = ray_list_new(e->len);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    ray_t** os = (ray_t**)ray_data(out);
+    bool changed = false;
+    for (int64_t k = 0; k < e->len; k++) {
+        ray_t* c = k == 0 ? (ray_retain(es[0]), es[0]) : group_value_walk(es[k], tbl, sp, m, depth + 1);
+        if (!c || RAY_IS_ERR(c)) { out->len = k; ray_release(out); return c ? c : ray_error("oom", NULL); }
+        if (c != es[k]) changed = true;
+        os[k] = c;
+    }
+    out->len = e->len;
+    out->attrs = e->attrs;
+    if (!changed) { ray_release(out); ray_retain(e); return e; }
+    return out;
+}
+
 /* The builtins the written-in shape is made of (hoist_do_shape), judged
  * by the function object a head resolves to: a local, a lambda or a name
  * rebound to another builtin is none of them.  HW_ARITH and HW_CMP of two
@@ -34055,7 +34254,15 @@ ray_t* select_with_leads(ray_t** args, int64_t n, unsigned plan, const bool entr
         bool nodo = !scan.may_do && !has_do && !scan.skip && !leads;
         if (entry) {
             g_hoist_nodo_next = nodo;
+            /* helpers with statements written in place above: the
+             * aggregates of written values as the query writes them,
+             * before that (#2292) */
+            gv_marks_t gvm = { .n = 0 };
+            const gv_marks_t* gv_prev = g_gv_written;
+            if (leads && scan.by) group_value_mark_dict(dict0, &gvm);
+            g_gv_written = leads ? &gvm : NULL;
             r = ray_select_lowered(hoisted ? &hoisted : args, n, scan.user ? 0 : SELECT_NO_USER_FN);
+            g_gv_written = gv_prev;
         } else {
             bool nodo_prev = g_hoist_nodo;
             g_hoist_nodo = nodo;
