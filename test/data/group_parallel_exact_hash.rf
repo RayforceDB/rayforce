@@ -5,10 +5,14 @@
 (set wide (concat (as 'LIST (+ B offsets)) (list 'tail)))
 (set g (group wide))
 (set expected (concat (as 'LIST (+ B (til 5000))) (list 'tail)))
-(set best (fn [f] (min (map (fn [i] (f)) (til 3)))))
 (set ordered (and (identical (key g) expected) (identical (value g) (value (group small)))))
-(set ms (best (fn [] (timeit (group small)))))
-(set mw (best (fn [] (timeit (group wide)))))
+;; The wide grouping must not fall back to hashing by double, which
+;; collides every wide key: it stays within eight times one plus the small
+;; one.  Each pair times the two back to back, so a load on a shared runner
+;; slows both of a pair alike, and the best pair's ratio is judged: a load
+;; only slows a run, and the fallback slows every pair (#2490).
+(set pair (fn [i] (do (let s (timeit (group small))) (let w (timeit (group wide))) (/ w (+ 1.0 s)))))
+(set ratios (map pair (til 7)))
 ;; Each shape independently exercises fallback with no wide integers or spans.
 (set pad (as 'LIST (% (til 100000) 3)))
 (set tail-pair (fn [pair] (last (value (group (concat pad pair))))))
@@ -47,4 +51,4 @@
 (set span (as 'TIMESPAN 2))
 (set spans (value (group (concat (list 0.0) (concat pad (list span))))))
 (set late-taint (all (list (identical wide (list [0 70001 70002] g0 g1 g2)) (identical spans (list (concat [0] g0) g1 (concat g2 [70001]))))))
-(println (if (and late-taint (and dict-fallback (and floats (and ordered (< mw (* 8 (+ 1.0 ms))))))) "ok" (list ordered floats dict-fallback late-taint ms mw)))
+(println (if (and late-taint (and dict-fallback (and floats (and ordered (< (min ratios) 8))))) "ok" (list ordered floats dict-fallback late-taint ratios)))
