@@ -26749,6 +26749,41 @@ static ray_t* grouped_if_output_empty(ray_t* expr, ray_t* tbl) {
  * expression is an empty LIST.  Consumes `result`; returns it extended, or
  * an error. */
 static bool in_by_has_one_row(ray_t* e, int depth);
+/* A builtin aggregate of one argument holding a do, which a group
+ * evaluates as its direct call (#2311), over no group: the empty column of
+ * the type the aggregate's own route gives it, its argument evaluated over
+ * the selected rows (none) as that route evaluates it (#2358).  NULL when
+ * it has an effect, or no such column comes of it: a LIST column then. */
+static bool do_in_helper_arg(ray_t* e, int depth, bool arg);
+static ray_t* zero_rows_table(ray_t* tbl, const int64_t* names, int64_t nc, int64_t nr);
+static ray_t* grouped_agg_do_empty(ray_t* expr, ray_t* tbl) {
+    ray_t** es = (ray_t**)ray_data(expr);
+    if (expr->len != 2 || !es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) ||
+        ray_env_has_lexical_local(es[0]->i64) || !query_expr_effect_free(expr)) return NULL;
+    ray_t* fn = ray_env_get(es[0]->i64);
+    if (!fn || fn->type != RAY_UNARY) return NULL;
+    ray_t* src = select_eval_over_table(es[1], tbl);
+    if (src && RAY_IS_ERR(src)) {
+        /* a value the empty columns give no type for, (prior + v) among
+         * them: its type over one row of each column's type */
+        ray_error_free(src);
+        src = NULL;
+        int64_t nc = ray_table_ncols(tbl);
+        int64_t names[64];
+        if (nc < 1 || nc > 64) return NULL;
+        for (int64_t c = 0; c < nc; c++) names[c] = ray_table_col_name(tbl, c);
+        ray_t* one = zero_rows_table(tbl, names, nc, 1);
+        if (!one) return NULL;
+        src = select_eval_over_table(es[1], one);
+        ray_release(one);
+    }
+    if (!src || RAY_IS_ERR(src)) { if (src) ray_error_free(src); return NULL; }
+    ray_t* r = empty_unary_group_result((ray_unary_fn)(uintptr_t)fn->i64, src);
+    ray_release(src);
+    if (r && RAY_IS_ERR(r)) { ray_error_free(r); return NULL; }
+    return r;
+}
+
 static ray_t* grouped_nonagg_empty(ray_t* result, ray_t* tbl, ray_t* const* exprs,
                                    const int64_t* names, int64_t n) {
     for (int64_t ni = 0; ni < n; ni++) {
@@ -26759,6 +26794,8 @@ static ray_t* grouped_nonagg_empty(ray_t* result, ray_t* tbl, ray_t* const* expr
          * the type its value has over the empty columns */
         if (!typed && RAY_UNLIKELY(in_by_has_one_row(expr, 0) || count_of_list_or_type(expr)))
             typed = nonagg_eval_per_group_buf(expr, tbl, NULL, NULL, NULL, 0);
+        if (!typed && RAY_UNLIKELY(is_agg_expr(expr) && do_in_helper_arg(expr, 0, false)))
+            typed = grouped_agg_do_empty(expr, tbl);
         ray_t* empty_list = typed ? typed : match_count_distinct(expr, tbl) ? ray_vec_new(RAY_I64, 0)
             : is_streaming_aggr_unary_call(expr, tbl) ? aggr_unary_per_group_buf(expr, tbl, NULL, NULL, NULL, 0)
             : can_atom_broadcast(expr) ? atom_broadcast_vec(expr, 0) : ray_list_new(0);
@@ -32246,6 +32283,24 @@ static bool hoist_has_do_any(ray_t* e, int depth) {
     return false;
 }
 
+/* Does `e` hold a do of several forms in a helper's argument, not inside a
+ * try, where the evaluator runs it (hoist_has_do_any's paths)? */
+static bool do_in_helper_arg(ray_t* e, int depth, bool arg) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 256) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    switch (hoist_head_kind(e)) {
+    case HK_DO:  if (e->len > 2) return arg; return do_in_helper_arg(es[1], depth + 1, arg);
+    case HK_LET: return e->len == 3 && do_in_helper_arg(es[2], depth + 1, arg);
+    case HK_IF: case HK_AND: case HK_OR: case HK_BUILTIN: break;
+    default:
+        if (!hoist_lambda_call(e)) return false;   /* a try: each group's, as before */
+        arg = true;
+    }
+    for (int64_t i = 1; i < e->len; i++)
+        if (do_in_helper_arg(es[i], depth + 1, arg)) return true;
+    return false;
+}
+
 static bool hoist_is_head(ray_t* h, const char* nm, size_t nl) {
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
     /* the few names asked, interned once per symbol epoch */
@@ -32931,7 +32986,8 @@ static bool hoist_holds_group_do_in(ray_t* e, ray_t* tbl, int depth, bool stands
     ray_t** es = (ray_t**)ray_data(e);
     switch (hoist_head_kind(e)) {
     case HK_DO:
-        /* inside a try, where no do is written in, any group's let */
+        /* inside a try or a helper's argument, where no do is written
+         * in, any group's let */
         if (e->len > 2) {
             int shape = hoist_do_shape(e, tbl);
             return stands ? shape != HD_ORDERED : shape == HD_PER_GROUP;
@@ -32940,8 +32996,10 @@ static bool hoist_holds_group_do_in(ray_t* e, ray_t* tbl, int depth, bool stands
     case HK_LET: return e->len == 3 && hoist_holds_group_do_in(es[2], tbl, depth + 1, stands);
     case HK_IF: case HK_AND: case HK_OR: case HK_BUILTIN: break;
     default:
-        if (hoist_try_call(e)) stands = true;
-        else if (!hoist_lambda_call(e)) return false;
+        /* a try's body and handler and a helper's arguments are never
+         * written in (hoist_has_do) */
+        if (!hoist_try_call(e) && !hoist_lambda_call(e)) return false;
+        stands = true;
     }
     for (int64_t i = 1; i < e->len; i++)
         if (hoist_holds_group_do_in(es[i], tbl, depth + 1, stands)) return true;
@@ -32966,8 +33024,9 @@ static bool hoist_do_per_group(ray_t* e, ray_t* tbl) {
 }
 
 /* Does `e` call a helper whose argument holds a do each group evaluates
- * (hoist_holds_group_do)?  Inside an aggregate, that helper's value is
- * spread over the group's rows and aggregated again. */
+ * (hoist_holds_group_do_in, as a helper's argument stands)?  Inside an
+ * aggregate, that helper's value is spread over the group's rows and
+ * aggregated again. */
 static bool hoist_helper_holds_group_do(ray_t* e, ray_t* tbl, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 256) return false;
     ray_t** es = (ray_t**)ray_data(e);
@@ -32978,7 +33037,7 @@ static bool hoist_helper_holds_group_do(ray_t* e, ray_t* tbl, int depth) {
         if (hoist_try_call(e)) break;
         if (!hoist_lambda_call(e)) return false;
         for (int64_t i = 1; i < e->len; i++)
-            if (hoist_holds_group_do(es[i], tbl, depth + 1)) return true;
+            if (hoist_holds_group_do_in(es[i], tbl, depth + 1, true)) return true;
         return false;
     }
     for (int64_t i = 1; i < e->len; i++)
@@ -42394,6 +42453,9 @@ static ray_t* select_plan_running_where(ray_t* dict, ray_t* tbl, bool grouped, u
     for (int64_t i = 0; i < nd; i++) {
         xs[i] = NULL;
         if (select_clause_key(rid, sym_cell_runtime_id(keys, i)) || !vs[i] || vs[i]->type != RAY_LIST) continue;
+        /* grouped, an output each group evaluates as its direct call is
+         * left where it stands (select_grouped_running_needed, #2358) */
+        if (grouped && hoist_output_per_group(vs[i], tbl)) continue;
         ray_t* x = query_inline_helpers(vs[i], tbl);
         if (!x || RAY_IS_ERR(x)) { engine = x ? x : ray_error("oom", NULL); goto out; }
         xs[i] = x;
@@ -43097,7 +43159,10 @@ static bool select_grouped_running_needed(ray_t* dict, ray_t* tbl, ray_t* by_exp
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (select_clause_key(rid, kid) || !vs[i]) continue;
         ray_t* v = vs[i];
-        if (v->type == RAY_LIST && query_may_run(v, tbl, 0)) {
+        /* an output each group evaluates as its direct call, a do binding
+         * a group's value in a helper's argument too, runs its calls over
+         * the group's rows (#2358) */
+        if (v->type == RAY_LIST && query_may_run(v, tbl, 0) && !hoist_output_per_group(v, tbl)) {
             ray_t* x = query_inline_helpers(v, tbl);
             if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return false; }
             bool run = query_count_running(x, tbl, true, 0) > 0;
