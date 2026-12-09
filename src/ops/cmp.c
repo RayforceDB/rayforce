@@ -593,13 +593,17 @@ ray_t* ray_neq_fn(ray_t* a, ray_t* b) {
     return r;                                              \
 } while(0)
 
+/* The atom's truth `sv` is read once, before the loop: written in the
+ * loop it was read again for every element.  op is bitwise, as above. */
 #define BOOL_VEC_SCALAR_L(vec, sv, op) do {                 \
     int64_t n = vec->len;                                  \
+    uint8_t s_ = (sv) ? 1 : 0;                             \
     ray_t* r = ray_vec_new(RAY_BOOL, n);                   \
     if (RAY_IS_ERR(r)) return r;                           \
-    bool* dv = (bool*)ray_data(vec);                       \
-    bool* dr = (bool*)ray_data(r);                         \
-    for (int64_t i = 0; i < n; i++) dr[i] = dv[i] op sv;  \
+    const uint8_t* restrict dv = (const uint8_t*)ray_data(vec); \
+    uint8_t* restrict dr = (uint8_t*)ray_data(r);          \
+    for (int64_t i = 0; i < n; i++)                        \
+        dr[i] = (uint8_t)((dv[i] != 0) op s_);             \
     r->len = n;                                            \
     return r;                                              \
 } while(0)
@@ -668,9 +672,9 @@ ray_t* ray_and_fn(ray_t* a, ray_t* b) {
     }
     /* Scalar broadcast: vec and scalar */
     if (is_bool_vec(a) && ray_is_atom(b))
-        BOOL_VEC_SCALAR_L(a, is_truthy(b), &&);
+        BOOL_VEC_SCALAR_L(a, is_truthy(b), &);
     if (ray_is_atom(a) && is_bool_vec(b))
-        BOOL_VEC_SCALAR_L(b, is_truthy(a), &&);
+        BOOL_VEC_SCALAR_L(b, is_truthy(a), &);
     if (is_collection(a) || is_collection(b))
         return logic_map(ray_and_fn, "and", a, b);
     return make_bool((is_truthy(a) && is_truthy(b)) ? 1 : 0);
@@ -686,9 +690,9 @@ ray_t* ray_or_fn(ray_t* a, ray_t* b) {
     }
     /* Scalar broadcast */
     if (is_bool_vec(a) && ray_is_atom(b))
-        BOOL_VEC_SCALAR_L(a, is_truthy(b), ||);
+        BOOL_VEC_SCALAR_L(a, is_truthy(b), |);
     if (ray_is_atom(a) && is_bool_vec(b))
-        BOOL_VEC_SCALAR_L(b, is_truthy(a), ||);
+        BOOL_VEC_SCALAR_L(b, is_truthy(a), |);
     if (is_collection(a) || is_collection(b))
         return logic_map(ray_or_fn, "or", a, b);
     return make_bool((is_truthy(a) || is_truthy(b)) ? 1 : 0);
