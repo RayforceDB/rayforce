@@ -1999,11 +1999,16 @@ more spellings of such an `if` answer the same way
   row by row still reads no row, and so does a named helper whose body
   reads a free name that is also a column of the table.
 
-Deeper spellings still give `()` and run nothing: such an `if` two calls
-down, `(+ 1 (neg (if (> (count i) 99) (at i "zq9") 1.5)))`, and a helper
-with an effect inside a call, `(+ 1 (H2 i))` with `H2` set to the helper
-above, `(fn [x] (if (> (count x) 99) (at x "zq9") (do (set n 1) 1.5)))`
-([#2242](https://github.com/RayforceDB/rayforce/issues/2242)).
+The same holds at any depth: such an `if`, or such a helper, as an
+argument of an elementwise builtin that is itself an argument of one,
+is evaluated once with the call around it, so
+`(+ 1 (neg (if (> (count i) 99) (at i "zq9") 1.5)))` is `[-0.5]`, and
+`(+ 1 (H2 i))`, with `H2` set to the helper above,
+`(fn [x] (if (> (count x) 99) (at x "zq9") (do (set n 1) 1.5)))`, is
+`[2.5]`, its effect run once
+([#2242](https://github.com/RayforceDB/rayforce/issues/2242)). An effect in
+another argument runs once, as one call down. A call with more than one
+such argument answers as before.
 
 An `update`, a `delete` and the `count` of a select over an empty table
 are run once more the same way, over a table of their own: the run writes

@@ -74,7 +74,6 @@ N -- 2
 (set H6 (fn [x] (if (> (count x) 99) (at x "zq9") (do (set N (+ N 1)) y))))
 (at (select {r: (H6 i) from: TE}) 'r) -- ()
 N -- 0
-;; deeper spellings still read no row: two calls down, and a helper with an
-;; effect inside a call (#2242)
-(at (select {r: (+ 1 (neg (if (> (count i) 99) (at i "zq9") 1.5))) from: TE}) 'r) -- ()
-(at (select {r: (+ 1 (H2 i)) from: TE}) 'r) -- ()
+;; deeper spellings answer the same (#2242)
+(at (select {r: (+ 1 (neg (if (> (count i) 99) (at i "zq9") 1.5))) from: TE}) 'r) -- [-0.5]
+(at (select {r: (+ 1 (H2 i)) from: TE}) 'r) -- [2.5]
