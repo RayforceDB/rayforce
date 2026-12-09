@@ -35858,7 +35858,13 @@ static bool update_spread_arg(ray_t* a, ray_t* tbl) {
 /* What fv_bind's walk of an update's outputs saw, so the passes after it
  * run only when an output needs them (#1682). */
 enum { UPD_BY = 1, UPD_SPREAD = 2, UPD_REFOLD = 4, UPD_IN_ATOM = 8, UPD_IN_LAMBDA = 16,
-       UPD_IN_BOTH = UPD_IN_ATOM | UPD_IN_LAMBDA };
+       UPD_IN_BOTH = UPD_IN_ATOM | UPD_IN_LAMBDA,
+       /* out: the walk stopped at the first output that marks
+        * UPD_IN_LAMBDA, binding nothing, for the twins to be tried first,
+        * the outputs it scanned counted from UPD_IN_AT up; in, with those
+        * flags: the twins were tried and none was written, so it walks on,
+        * scanning only the outputs past them (#2254) */
+       UPD_IN_STOP = 32, UPD_IN_AT = 8 };
 
 /* A call of in or not-in in an update output whose first argument is no
  * column's name and whose second is a name or a call: maybe an atom's
@@ -36175,8 +36181,20 @@ static ray_t* fv_bind_ex(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work, un
 static ray_t* fv_bind(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work) {
     return fv_bind_ex(dict, tbl, aliases, work, NULL);
 }
+/* Is one of the `nd` keys by: or nearest:, under which no twin is written
+ * (query_in_twins_walk)? */
+__attribute__((noinline, cold))
+static bool fv_names_by(ray_t* keys, int64_t nd, const int64_t* rid) {
+    for (int64_t i = 0; i < nd; i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (kid == rid[2] || kid == rid[6]) return true;
+    }
+    return false;
+}
 static ray_t* fv_bind_ex(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work, unsigned* uflags) {
     *work = NULL;
+    unsigned in_flags = uflags ? *uflags : 0;
+    int64_t scanned = in_flags & UPD_IN_STOP ? (int64_t)(in_flags >> UPD_IN_AT) : 0;
     ray_t* keys = ray_dict_keys(dict);
     ray_t* vals = ray_dict_vals(dict);
     if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
@@ -36190,19 +36208,29 @@ static ray_t* fv_bind_ex(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work, un
     ray_t* err = NULL;
     upd_in_gate_t in_gate;   /* member by member: `atoms` is written before it is read */
     in_gate.mask = uflags ? in_head_gate_mask() : 0; in_gate.no_in = -1; in_gate.no_call = NULL;
-    in_gate.seen = 0; in_gate.natoms = 0;
+    /* walked again after the twins: what the scan saw is known */
+    in_gate.seen = (uint8_t)(in_flags & UPD_IN_BOTH); in_gate.natoms = 0;
     for (int64_t i = 0; i < nd && !err; i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (uflags && kid == rid[2]) *uflags |= UPD_BY;
         if (select_clause_key(rid, kid)) continue;
         ray_t* ov = ((ray_t**)ray_data(vals))[i];
-        if (uflags && ov && ov->type == RAY_LIST &&
+        if (uflags && i >= scanned && ov && ov->type == RAY_LIST &&
             ((*uflags & (UPD_SPREAD | UPD_REFOLD)) != (UPD_SPREAD | UPD_REFOLD) || !UPD_IN_FOUND(&in_gate))) {
             unsigned sc = UPD_IN_FOUND(&in_gate) ? update_scan(ov, tbl, false, 0)
                                         : update_scan_in(ov, tbl, false, 0, in_gate.mask, &in_gate);
             if (sc & 1) *uflags |= UPD_SPREAD;
             if (sc & 2) *uflags |= UPD_REFOLD;
             if (in_gate.seen) *uflags |= in_gate.seen;
+            /* A twin may be written for the whole update (update_in_twins),
+             * and the binding is then for a form it replaces: stop here,
+             * unless the twins were tried, or a by: or nearest: leaves
+             * none to write (#2254). */
+            if (RAY_UNLIKELY(in_gate.seen & UPD_IN_LAMBDA) && !(*uflags & UPD_IN_STOP) &&
+                i < (INT64_C(1) << 23) && !fv_names_by(keys, nd, rid)) {
+                *uflags |= UPD_IN_STOP | (unsigned)(i + 1) << UPD_IN_AT;
+                break;
+            }
         }
         /* update (no aliases): a name holding a list is the whole list in
          * every row (#1570) */
@@ -36220,7 +36248,7 @@ static ray_t* fv_bind_ex(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work, un
     }
     scratch_free(al_hdr);
     fc.aliases = NULL;
-    if (err || !engine) {
+    if (err || !engine || (uflags && (*uflags & UPD_IN_STOP) && !(in_flags & UPD_IN_STOP))) {
         if (engine) ray_release(engine);
         fv_cols_free(&fc);
         return err;
@@ -57141,6 +57169,14 @@ static inline __attribute__((always_inline)) ray_t* ray_update_planned(ray_t* di
      * (#1682), which select declines to fold again. */
     unsigned uflags = 0;
     ray_t* fv_dict = fv_bind_ex(dict, tbl, false, &work, &uflags);
+    in_left_t left = { 0 };
+    if (RAY_UNLIKELY(uflags & UPD_IN_STOP)) {
+        /* the walk stopped at a call a twin may be written for: the twin
+         * first, and the walk again, to its end, only when none is */
+        ray_t* r = update_in_twins(dict, &tbl, inplace_sym, &left);   /* fv_dict is NULL */
+        if (r) return r;
+        fv_dict = fv_bind_ex(dict, tbl, false, &work, &uflags);
+    }
     if (RAY_UNLIKELY((uflags & UPD_BY) && (uflags & UPD_IN_BOTH)) && !marked) {
         ray_t* r = update_in_by_run(dict, tbl, inplace_sym);
         if (r) {
@@ -57157,8 +57193,7 @@ static inline __attribute__((always_inline)) ray_t* ray_update_planned(ray_t* di
         /* the twins first (#2054), then dev's pass where the walk saw an atom */
         ray_t* r;
         if (__builtin_expect((uflags & UPD_IN_LAMBDA) != 0, 0)) {
-            in_left_t left = { 0 };
-            r = update_in_twins(dict, &tbl, inplace_sym, &left);
+            r = uflags & UPD_IN_STOP ? NULL : update_in_twins(dict, &tbl, inplace_sym, &left);
             if (!r && (uflags & UPD_IN_ATOM)) r = update_in_atoms(dict, &tbl, inplace_sym, left);
         } else {
             r = update_in_atoms(dict, &tbl, inplace_sym, (in_left_t){ 0 });
