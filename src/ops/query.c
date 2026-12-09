@@ -21666,6 +21666,48 @@ static void rowif_arm_mix(ray_t** es, int64_t len, ray_t* tbl, int8_t* a, int8_t
     }
 }
 
+/* The planner's `type` error for the output `e` when it is an `if` (or
+ * one in an arm of it) whose condition is per row and whose arms have no
+ * common type the planner can join (rowif_arm_mix), such as a text arm
+ * beside a number: exec_if refuses it before a row is read, as the output
+ * alone raises.  Under a `where:` (`filtered`) an `if` whose conditions
+ * are each one value raises it too when an arm is a written vector, as
+ * compile_if_mix keeps the refusal for the output alone there.  NULL when
+ * there is none.  An `if` under another call raises only when it gives
+ * the other type (rw_if_cells_check). */
+static ray_t* rowif_mix_err(ray_t* e, ray_t* tbl, bool filtered, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || depth > 32 || e->len < 3 ||
+        !rw_if_chain_kind(e, tbl) || e->len > 64) return NULL;
+    ray_t** es = (ray_t**)ray_data(e);
+    int8_t ma, mb;
+    /* a condition of one value runs one arm, which the rows do not tell
+     * here: the rest of its chain, and an `if` in the arm it does not
+     * take, is not run (#2104) */
+    bool rows = true, one = true;
+    for (int64_t i = 1; i + 1 < e->len; i += 2) {
+        bool r = expr_refs_row_column(es[i], tbl) != 0;
+        rows = rows && r;
+        one = one && !r;
+    }
+    if (!rows) {
+        if (!filtered || !one) return NULL;
+        bool vec = false;
+        for (int64_t i = 2; i < e->len && !vec; i += 2) vec = rowif_written_vec(es[i], tbl) != NULL;
+        if (!vec && !(e->len & 1)) vec = rowif_written_vec(es[e->len - 1], tbl) != NULL;
+        if (!vec) return NULL;
+        rowif_arm_mix(es, e->len, tbl, &ma, &mb);
+        return ma ? ray_error("type", "if: branches mix %s and %s", ray_type_name(ma), ray_type_name(mb)) : NULL;
+    }
+    rowif_arm_mix(es, e->len, tbl, &ma, &mb);
+    if (ma) return ray_error("type", "if: branches mix %s and %s", ray_type_name(ma), ray_type_name(mb));
+    /* the arms at the even slots, and the fallback last */
+    for (int64_t i = 2; i < e->len; i += 2) {
+        ray_t* r = rowif_mix_err(es[i], tbl, filtered, depth + 1);
+        if (r) return r;
+    }
+    return (e->len & 1) ? NULL : rowif_mix_err(es[e->len - 1], tbl, filtered, depth + 1);
+}
+
 static void rowif_collect(ray_t* e, ray_t* tbl, int64_t nrows, rowif_bad_t* out, int* n, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || depth > 32 || *n >= ROWIF_MAX) return;
     ray_t** es = (ray_t**)ray_data(e);
@@ -21764,6 +21806,17 @@ static ray_t* select_per_row_mix(ray_t* expr, ray_t* tbl, int64_t nrows) {
         if (v) return v;
     }
     return eval_expr_per_row_impl(expr, tbl, nrows);
+}
+
+/* Does the select output `expr` hold an `if` whose arms have no common
+ * type, left to the evaluator for its one-value condition, read here over
+ * `tbl` alone (select_per_row_mix)?  g->if_mix_one says it only for an
+ * output the planner compiled before another stopped it, so an output
+ * read beside a neighbour the planner cannot compile answered by the
+ * order of the two (#2290). */
+static bool select_out_mix_one(ray_t* expr, ray_t* tbl) {
+    return expr && expr->type == RAY_LIST && rw_has_if(expr, tbl, 0) && rw_pure(expr, tbl, 0) &&
+           rw_arm_mix_one(expr, tbl);
 }
 
 /* The per-row pass.  The views of its cells that map and its kin made go
@@ -52364,6 +52417,11 @@ by_dict_done:
                                                                 helper_reads_group_whole(expr, eval_tbl))))
                                 whole_verb = is_whole_column_projection(expr, eval_tbl);
                             col = select_fallback_passthrough_col(expr, eval_tbl, nrows);
+                            /* an `if` per row whose arms the planner refuses
+                             * (text beside a number) raises as the output
+                             * alone does, not boxed per row (#2290) */
+                            if (!col && !one_value && !whole_verb && nrows > 0)
+                                col = rowif_mix_err(expr, eval_tbl, where_expr != NULL, 0);
                             if (!col) {
                                 /* An expression over earlier one-value outputs
                                  * with no aggregate of its own reads them at
@@ -52379,7 +52437,7 @@ by_dict_done:
                                     ? eval_expr_whole_column_impl(expr, eval_tbl)
                                     : nrows == 0 ? select_fallback_empty_col(expr, expanded_src ? expanded_src : dict_elems[i + 1], eval_tbl, rowif_pre_rows,
                                                                                  expr_agg || helper_agg, &empty_one)
-                                    : g->if_mix_one ? select_per_row_mix(expr, eval_tbl, nrows)
+                                    : g->if_mix_one || select_out_mix_one(expr, eval_tbl) ? select_per_row_mix(expr, eval_tbl, nrows)
                                     : RAY_UNLIKELY(expr->type == RAY_LIST) && (col = select_if_one_whole(expr, eval_tbl, nrows))
                                     ? col
                                     : eval_expr_per_row_impl(expr, eval_tbl, nrows);

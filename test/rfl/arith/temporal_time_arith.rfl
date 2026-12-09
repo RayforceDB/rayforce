@@ -72,8 +72,8 @@
 ;; beside other outputs: an `if` raises the error it raises on the planned
 ;; route (type for mixed branch types, length for a vector arm of another
 ;; length), where the pair used to take the whole select to the per-row
-;; evaluator, which made it a LIST column; an output the DAG still declines
-;; (TIME minus TIME) takes the select there as before
+;; evaluator, which made it a LIST column; beside an output the DAG still
+;; declines (TIME minus TIME) it raises there too (#2290)
 (R "(select {n: (if (> v 1) 'hi 0) from: Q})") -- "ERR type"
 (R "(select {n: (if (> v 1) 'hi 0) from: Q where: (> v 3)})") -- "ERR type"
 (R "(select {n: (if (> v 1) 'hi 0) d: (+ d1 m1) from: Q})") -- "ERR type"
@@ -84,7 +84,7 @@
 (R "(select {n: (if (> v 1) [1 2] 0) d: (+ d1 m1) from: Q})") -- "ERR length"
 (R "(select {d: (- t1 m1) n: (if b [1 2] 0) from: Q where: (> v 0)})") -- "ERR length"
 (R "(select {n: (if (> v 1) [1 2] 0) d: (+ d1 m1) from: Q take: 2})") -- "ERR length"
-(type (at (select {n: (if (> v 1) 'hi 0) d: (+ d1 m1) e: (- m1 m2) from: Q}) 'n)) -- 'LIST
+(select {n: (if (> v 1) 'hi 0) d: (+ d1 m1) e: (- m1 m2) from: Q}) !- type
 
 ;; readers, grouped aggregates and zero rows, as the select answered before;
 ;; a comparison the rows refuse is refused over zero rows too (#2052)
