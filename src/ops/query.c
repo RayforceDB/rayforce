@@ -253,6 +253,19 @@ static _Thread_local ray_t* g_qfa_tbl;
  * by the inliner, so a dotted head on a parameter is left for that, not
  * rewritten to an `at` chain here (#2463). */
 static _Thread_local bool g_qfa_in_body;
+/* The parameters of the helper whose body is canonicalised (a SYM vector or
+ * atom), or NULL: only a dotted head on one of them is left to the inliner;
+ * one on a let of the body reads through it as in the query's frame (#2507). */
+static _Thread_local ray_t* g_qfa_body_params;
+static bool qfa_body_param(int64_t id) {
+    ray_t* p = g_qfa_body_params;
+    if (!p) return false;
+    if (p->type == -RAY_SYM) return p->i64 == id;
+    if (p->type != RAY_SYM) return false;
+    for (int64_t i = 0; i < p->len; i++)
+        if (ray_read_sym(ray_data(p), i, RAY_SYM, p->attrs) == id) return true;
+    return false;
+}
 static void qfa_keep_add(qfa_keep_t* k, int64_t id) {
     bool lb = k->lbfull;
     for (int32_t i = 0; i < k->nlb && !lb; i++) lb = k->lb[i] == id;
@@ -454,15 +467,17 @@ static ray_t* qfa_canon(ray_t* e, const qfa_keep_t* k, bool stmts, int depth) {
             ray_t* s = ray_sym(form);
             if (!s || RAY_IS_ERR(s)) return s ? s : ray_error("oom", NULL);
             if (!qfa_put(e, &out, 0, s)) return ray_error("oom", NULL);
-        } else if (head >= 0 && !g_qfa_in_body && ray_sym_is_dotted(head)) {
+        } else if (head >= 0 && ray_sym_is_dotted(head)) {
             /* a dotted head whose first segment a let or output of the query
              * binds reads through that binding, not the global dict of the
-             * name (#2463); a helper parameter is left to the inliner.  Past
+             * name (#2463); a helper's parameter is left to the inliner, a
+             * let in a helper's body reads through it as well (#2507).  Past
              * the frame's binding cap `qfa_name_bound` reports every name
              * bound, including a column of the first segment's name, so the
              * rewrite is skipped there and the head keeps dev's answer. */
             const int64_t* segs;
-            if (!k->bfull && ray_sym_segs(head, &segs) >= 2 && qfa_name_bound(k, segs[0])) {
+            if (!k->bfull && ray_sym_segs(head, &segs) >= 2 && qfa_name_bound(k, segs[0]) &&
+                !(g_qfa_in_body && (!g_qfa_body_params || qfa_body_param(segs[0])))) {
                 ray_t* at = qfa_dotted_to_at(head);
                 if (!at) return ray_error("oom", NULL);
                 if (!qfa_put(e, &out, 0, at)) return ray_error("oom", NULL);
@@ -504,9 +519,12 @@ static ray_t* qfa_body(ray_t* lam) {
     qfa_keep_syms(&k, LAMBDA_PARAMS(lam));
     qfa_keep_walk(&k, body, 0);
     bool was_in_body = g_qfa_in_body;
+    ray_t* was_params = g_qfa_body_params;
     g_qfa_in_body = true;
+    g_qfa_body_params = LAMBDA_PARAMS(lam);
     ray_t* nb = qfa_canon(body, &k, true, 0);
     g_qfa_in_body = was_in_body;
+    g_qfa_body_params = was_params;
     qfa_keep_free(&k);
     if (nb && RAY_IS_ERR(nb)) { ray_error_free(nb); return body; }
     if (!nb) { nb = body; ray_retain(nb); }   /* unchanged: kept, so it is walked once */
