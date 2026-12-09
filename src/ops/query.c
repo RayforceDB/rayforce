@@ -19998,12 +19998,17 @@ static ray_t* helper_spread_walk_form(ray_t* e, const helper_spread_t* hs) {
 
 static ray_t* group_value_spread_fn(ray_t* x);
 static ray_t* group_value_spread_keep_null_fn(ray_t* x);
+static ray_t* group_value_spread_atom_fn(ray_t* x);
+static ray_t* group_value_spread_atom_keep_null_fn(ray_t* x);
 /* The aggregate calls of an output's own text that group_value_walk may
  * spread, found before its helpers are written in place: one a helper's
  * body holds is not among them (#2292). */
 enum { GV_MARKS = 64 };
-typedef struct { const ray_t* at[GV_MARKS]; int n; } gv_marks_t;
+/* `over`: an aggregate found past GV_MARKS; `no_atom`: a call's value is
+ * not marked, as before #2436 */
+typedef struct { const ray_t* at[GV_MARKS]; bool atom[GV_MARKS]; int n; bool over, no_atom; } gv_marks_t;
 static void group_value_mark(ray_t* e, ray_t* tbl, gv_marks_t* m, int depth);
+static bool group_value_mark_again(gv_marks_t* m);
 /* The marks of the select being run when its entry (select_with_leads)
  * wrote helpers with statements in place: taken from its text as written,
  * before that; NULL else, where the output's own text is read before the
@@ -21096,7 +21101,8 @@ static ray_t* nonagg_eval_per_group_core(ray_t* expr, ray_t* tbl,
     /* the aggregates of written values in the output's own text, before a
      * helper's body is written in place beside them */
     gv_marks_t gvm = { .n = 0 };
-    if (!group_do && !g_gv_written) group_value_mark(expr, tbl, &gvm, 0);
+    if (!group_do && !g_gv_written)
+        do group_value_mark(expr, tbl, &gvm, 0); while (group_value_mark_again(&gvm));
     const gv_marks_t* gvp = g_gv_written ? g_gv_written : &gvm;
     ray_t* expanded = query_inline_helpers(expr, tbl);
     ray_t* fsk = ray_fn_unary("first", RAY_FN_NONE, first_skip_fn);
@@ -21142,9 +21148,9 @@ static ray_t* nonagg_eval_per_group_core(ray_t* expr, ray_t* tbl,
     /* a value written in an aggregate's argument stands for every row of
      * the group (#2292); a group's do is its direct call (#2240) */
     if (!group_do && gvp->n > 0 && edged && !RAY_IS_ERR(edged)) {
-        ray_t* gsp[2] = { NULL, NULL };
+        ray_t* gsp[4] = { NULL, NULL, NULL, NULL };
         ray_t* gv = group_value_walk(edged, tbl, gsp, gvp, 0);
-        for (int i = 0; i < 2; i++) if (gsp[i]) { if (RAY_IS_ERR(gsp[i])) ray_error_free(gsp[i]); else ray_release(gsp[i]); }
+        for (int i = 0; i < 4; i++) if (gsp[i]) { if (RAY_IS_ERR(gsp[i])) ray_error_free(gsp[i]); else ray_release(gsp[i]); }
         ray_release(edged);
         edged = gv;
         if (!edged || RAY_IS_ERR(edged)) {
@@ -33290,9 +33296,9 @@ static bool hoist_rowwise(ray_t* x, ray_t* tbl, const int64_t* rn, int nr, int d
  * of one written as a value) stands for every row of the group, as on the
  * select's aggregate route and in update (#2292).  `(+ j (sum [4]))` over
  * a group of two rows adds 8, as `(+ 0 (sum [4]))` gives 8 for it. */
-static ray_t* group_value_spread_in(ray_t* x, bool keep_null) {
+static ray_t* group_value_spread_in(ray_t* x, bool keep_null, bool vec) {
     if (!x || RAY_IS_ERR(x) || !g_active_query_group_idx) { if (x) ray_retain(x); return x; }
-    if (ray_is_vec(x) && x->type != RAY_STR && ray_len(x) == 1) {
+    if (vec && ray_is_vec(x) && x->type != RAY_STR && ray_len(x) == 1) {
         int alloc = 0;
         ray_t* a = collection_elem(x, 0, &alloc);
         if (!a || RAY_IS_ERR(a)) return a ? a : ray_error("oom", NULL);
@@ -33307,8 +33313,13 @@ static ray_t* group_value_spread_in(ray_t* x, bool keep_null) {
     if (keep_null && ray_atom_is_null_fn(x)) return x;
     return scalar_atom_rows(x, ray_len(g_active_query_group_idx));
 }
-static ray_t* group_value_spread_fn(ray_t* x) { return group_value_spread_in(x, false); }
-static ray_t* group_value_spread_keep_null_fn(ray_t* x) { return group_value_spread_in(x, true); }
+static ray_t* group_value_spread_fn(ray_t* x) { return group_value_spread_in(x, false, true); }
+static ray_t* group_value_spread_keep_null_fn(ray_t* x) { return group_value_spread_in(x, true, true); }
+/* For an argument a call computes, (at [4 5] 0): an atom stands for every
+ * row of the group, as on the aggregate route, while a collection it
+ * computes, (at [4 5] [0]), is aggregated as it stands (#2436). */
+static ray_t* group_value_spread_atom_fn(ray_t* x) { return group_value_spread_in(x, false, false); }
+static ray_t* group_value_spread_atom_keep_null_fn(ray_t* x) { return group_value_spread_in(x, true, false); }
 
 /* Is `x`, an aggregate's argument that reads no column, written values
  * read element by element: a constant, a name that is no column, or an
@@ -33358,10 +33369,6 @@ static int group_value_agg(ray_t* e, ray_t* tbl) {
            fp == (const void*)ray_var_pop_fn;
 }
 
-/* `e` with the argument of each aggregate group_value_agg accepts that
- * reads no column and is written values (group_value_written) wrapped in
- * `sp`; `e` itself (retained) when none is.  A lambda, a quoted form or a
- * nested query keeps its own rule and is not entered. */
 /* Is `h` a head whose text the walk keeps: a lambda, a quoted form or a
  * nested query? */
 static bool group_value_keeps(ray_t* h) {
@@ -33372,18 +33379,34 @@ static bool group_value_keeps(ray_t* h) {
 }
 
 /* Each aggregate call in `e`, the output's own text, that group_value_agg
- * accepts over an argument that reads no column and is written values
- * (group_value_written), into `m`; past GV_MARKS none more is. */
+ * accepts over an argument that reads no column and calls no helper, into
+ * `m`, noting whether that argument is written values
+ * (group_value_written) or a call's value, of which only an atom is spread
+ * (#2436); past GV_MARKS none more is, and `over` is set. */
 static void group_value_mark(ray_t* e, ray_t* tbl, gv_marks_t* m, int depth) {
-    if (!e || e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED) || depth > 256 || m->n == GV_MARKS) return;
+    if (!e || e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED) || depth > 256 || m->over) return;
     ray_t** es = (ray_t**)ray_data(e);
     if (group_value_keeps(es[0])) return;
-    if (group_value_agg(e, tbl) && expr_reads_no_column(es[1], tbl) &&
-        !query_expr_has_helper(es[1]) && group_value_written(es[1], tbl, 0)) {
-        m->at[m->n++] = e;
-        return;
+    if (group_value_agg(e, tbl) && expr_reads_no_column(es[1], tbl) && !query_expr_has_helper(es[1])) {
+        bool atom = !group_value_written(es[1], tbl, 0);
+        if (!atom || !m->no_atom) {
+            if (m->n == GV_MARKS) { m->over = true; return; }
+            m->atom[m->n] = atom;
+            m->at[m->n++] = e;
+            return;
+        }
     }
     for (int64_t k = 1; k < e->len; k++) group_value_mark(es[k], tbl, m, depth + 1);
+}
+
+/* Past GV_MARKS with a call's value marked: marked again without one, so
+ * the outputs keep the answer they had before #2436 */
+static bool group_value_mark_again(gv_marks_t* m) {
+    bool any = false;
+    for (int i = 0; i < m->n; i++) any |= m->atom[i];
+    if (!m->over || !any) return false;
+    *m = (gv_marks_t){ .n = 0, .no_atom = true };
+    return true;
 }
 
 /* group_value_mark over each output of the select `dict` as written, read
@@ -33402,23 +33425,31 @@ static void group_value_mark_dict(ray_t* dict, gv_marks_t* m) {
             if (f && f->type == RAY_TABLE) tbl = f;
         }
     if (!tbl) return;
-    for (int64_t i = 0; i < ray_len(vals); i++)
-        if (!select_clause_key(rid, sym_cell_runtime_id(keys, i)))
-            group_value_mark(((ray_t**)ray_data(vals))[i], tbl, m, 0);
+    do {
+        for (int64_t i = 0; i < ray_len(vals); i++)
+            if (!select_clause_key(rid, sym_cell_runtime_id(keys, i)))
+                group_value_mark(((ray_t**)ray_data(vals))[i], tbl, m, 0);
+    } while (group_value_mark_again(m));
 }
 
+/* `e` with the argument of each aggregate group_value_mark marked wrapped
+ * in `sp`: the spread of written values, or of an atom only for a call's
+ * value (#2436); `e` itself (retained) when none is.  A lambda, a quoted
+ * form or a nested query keeps its own rule and is not entered. */
 static ray_t* group_value_walk(ray_t* e, ray_t* tbl, ray_t** sp, const gv_marks_t* m, int depth) {
     if (!e || e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED) || depth > 256) { if (e) ray_retain(e); return e; }
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     if (group_value_keeps(h)) { ray_retain(e); return e; }
     int kind = group_value_agg(e, tbl);
-    bool marked = false;
-    for (int i = 0; kind && i < m->n && !marked; i++) marked = m->at[i] == e;
-    if (marked) {
-        ray_t** fp = &sp[kind - 1];
+    int mi = -1;
+    for (int i = 0; kind && i < m->n && mi < 0; i++) if (m->at[i] == e) mi = i;
+    if (mi >= 0) {
+        bool atom = m->atom[mi];
+        ray_t** fp = &sp[kind - 1 + (atom ? 2 : 0)];
         if (!*fp) *fp = ray_fn_unary("spread", RAY_FN_NONE,
-                                     kind == 2 ? group_value_spread_keep_null_fn : group_value_spread_fn);
+                                     atom ? (kind == 2 ? group_value_spread_atom_keep_null_fn : group_value_spread_atom_fn)
+                                          : (kind == 2 ? group_value_spread_keep_null_fn : group_value_spread_fn));
         if (!*fp || RAY_IS_ERR(*fp)) return ray_error("oom", NULL);
         ray_t* w = ray_list_new(2);
         if (w && !RAY_IS_ERR(w)) w = ray_list_append_take(w, *fp);
@@ -37172,7 +37203,8 @@ static ray_t* update_spread_walk(ray_t* e, ray_t* tbl, ray_t** sp, int depth) {
             !(sp[2] && helper_aggs_param(es[1], tbl))) {   /* under by:, as select's (#2263) */
             /* a name or a vector literal: a value written, sp[3] / sp[4] */
             bool written = ((es[1]->type == -RAY_SYM && !(es[1]->attrs & ATTR_QUOTED)) ||
-                            (es[1]->type > 0 && es[1]->type != RAY_LIST)) &&
+                            (es[1]->type > 0 && es[1]->type != RAY_LIST) ||
+                            (es[1]->type == RAY_LIST && group_value_written(es[1], tbl, 0))) &&
                            resolve_agg_opcode(es[0]->i64) != OP_COUNT;   /* (count [7]) is 1 */
             ray_t** fp = &sp[(written ? 3 : 0) + (keep_null ? 1 : 0)];
             if (!*fp) *fp = ray_fn_unary("spread", RAY_FN_NONE,
