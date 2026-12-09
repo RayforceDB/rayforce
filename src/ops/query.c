@@ -63618,14 +63618,24 @@ static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
             if (!lo_vec || !hi_vec || RAY_IS_ERR(lo_vec) || RAY_IS_ERR(hi_vec) ||
                 !ray_is_vec(lo_vec) || !ray_is_vec(hi_vec) ||
                 ray_len(lo_vec) != left_nrows || ray_len(hi_vec) != left_nrows) {
-                if (alloc_lo_v && lo_vec) ray_release(lo_vec);
-                if (alloc_hi_v && hi_vec) ray_release(hi_vec);
+                /* an endpoint that could not be made for lack of memory
+                 * raises that oom; any other error is freed */
+                ray_t* oom = NULL;
+                ray_t* end[2] = { lo_vec, hi_vec };
+                int    own[2] = { alloc_lo_v, alloc_hi_v };
+                for (int e = 0; e < 2; e++) {
+                    if (!end[e]) continue;
+                    if (!RAY_IS_ERR(end[e])) { if (own[e]) ray_release(end[e]); }
+                    else if (!oom && strcmp(ray_err_code(end[e]), "oom") == 0) oom = end[e];
+                    else ray_error_free(end[e]);
+                }
                 if (lo_hdr) scratch_free(lo_hdr);
                 if (hi_hdr) scratch_free(hi_hdr);
                 WJ_CLEANUP_TEMP();
                 for (int64_t a = 0; a < n_agg; a++) ray_release(agg_result_vecs[a]);
                 for (int i = 0; i < 4; i++) ray_release(eargs[i]);
                 scratch_free(agg_hdr); scratch_free(eq_hdr);
+                if (oom) return oom;
                 return ray_error("domain", "window-join: intervals must be [lo hi] vectors matching left row count");
             }
             const void* lo_d = ray_data(lo_vec);
