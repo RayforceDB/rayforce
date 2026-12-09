@@ -1143,6 +1143,15 @@ is `[0 1 3 5]`, and under `where:` the kept rows' part of it, as
 ([#2186](https://github.com/RayforceDB/rayforce/issues/2186); before, it
 ran row by row, a list per row).
 
+`lag` and `lead` of a LIST column run over the whole table the same way,
+under `where:` and `by:`, whatever reads them: alone, in an `if` arm, or in
+`reverse` or `distinct`. An aggregate of their cells that is no `count`,
+`first` or `last`, `(sum (lag l))` for instance, raises `type` as the direct
+call does ([#2424](https://github.com/RayforceDB/rayforce/issues/2424),
+[#2395](https://github.com/RayforceDB/rayforce/issues/2395); before, under
+`where:` they read the kept rows, and such an aggregate gave a value that
+changed from run to run).
+
 A running call inside an `if`, an `and` or an `or`
 reads the same rows as written outside it, as the direct call over the
 column does: the call runs over the whole column, and the `if` then picks

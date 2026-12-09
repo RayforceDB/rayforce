@@ -21,7 +21,7 @@
 (at (update {p: (if true (lag l) v) from: T}) 'p) -- Lag
 (at (update {p: (if false v (lead l)) from: T}) 'p) -- Lead
 (at (select {p: (if true (lag (lead l)) v) from: T}) 'p) -- (lag Lead)
-(at (select {p: (if true (lag l) v) from: T where: (> v 1)}) 'p) -- (list null "two")
+(at (select {p: (if true (lag l) v) from: T where: (> v 1)}) 'p) -- (list [1 2] "two")
 (type (at (select {p: (if true (lag l) v) from: (take T 0)}) 'p)) -- 'LIST
 
 ;; the arm not taken is a value of the data, never a pointer
