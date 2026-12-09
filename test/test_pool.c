@@ -1827,6 +1827,21 @@ static test_result_t test_epoll_hup_no_errfn(void) {
  * Suite definition
  * -------------------------------------------------------------------------- */
 
+/* Many workers start and leave at once: each adopts or creates a heap as
+ * it starts and abandons it as it leaves, under the heap registry lock, so
+ * a pool of 64 made and freed again has 64 threads contend for that lock
+ * twice a round (#2518). */
+static test_result_t test_registry_lock_churn(void) {
+    for (int round = 0; round < 8; round++) {
+        ray_pool_t local;
+        ray_err_t rc = ray_pool_create(&local, 64);
+        TEST_ASSERT_EQ_I(rc, RAY_OK);
+        TEST_ASSERT_EQ_I(ray_pool_total_workers(&local), 65);
+        ray_pool_free(&local);
+    }
+    PASS();
+}
+
 #if defined(__linux__) || defined(__APPLE__)
 static test_result_t test_auto_all_logical_cpus(void) {
     const char* current = getenv("RAYFORCE_CORES");
@@ -2782,6 +2797,7 @@ static test_result_t test_watchdog_hung_main(void)    { return watchdog_fires("h
 #endif
 
 const test_entry_t pool_entries[] = {
+    { "pool/registry_lock_churn", test_registry_lock_churn, NULL, NULL },
 #if defined(__linux__) || defined(__APPLE__)
     { "pool/auto_all_logical_cpus", test_auto_all_logical_cpus, NULL, NULL },
 #endif

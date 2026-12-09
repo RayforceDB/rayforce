@@ -47,6 +47,7 @@
 #include <string.h>
 #include <stdlib.h>     /* getenv */
 #include <stdio.h>      /* snprintf */
+#include <sched.h>      /* sched_yield: a waiter on the registry lock */
 #include <unistd.h>     /* getpid, close, ftruncate, unlink */
 #include <fcntl.h>      /* open, fcntl, F_PREALLOCATE on macOS */
 #include <errno.h>
@@ -826,9 +827,24 @@ ray_heap_t* ray_heap_registry[RAY_HEAP_REGISTRY_SIZE];
  * The free path deliberately does NOT take this lock: it only READS a
  * registry slot, and a heap in the registry is never freed while a thread
  * could still be freeing into it (see ray_heap_abandon). */
-static atomic_flag ray_registry_lock_flag = ATOMIC_FLAG_INIT;
-static void ray_registry_lock(void)   { while (atomic_flag_test_and_set_explicit(&ray_registry_lock_flag, memory_order_acquire)) {} }
-static void ray_registry_unlock(void) { atomic_flag_clear_explicit(&ray_registry_lock_flag, memory_order_release); }
+/* Every worker of a pool takes it as the pool is freed (ray_heap_abandon),
+ * all at once.  A waiter retries the exchange only once a plain read sees
+ * the lock free, with a CPU pause between reads and a yield every 1024: a
+ * waiter that kept exchanging would keep the holder's release from landing
+ * on a busy machine (under ThreadSanitizer it never landed, #2518).
+ * Acquire on the exchange that takes it, release on the store that frees
+ * it, as before; the reads in between order nothing. */
+static _Atomic(int) ray_registry_lock_flag = 0;
+static void ray_registry_lock(void) {
+    while (atomic_exchange_explicit(&ray_registry_lock_flag, 1, memory_order_acquire)) {
+        uint32_t spins = 0;
+        while (atomic_load_explicit(&ray_registry_lock_flag, memory_order_relaxed)) {
+            RAY_CPU_RELAX();
+            if (++spins % 1024 == 0) sched_yield();
+        }
+    }
+}
+static void ray_registry_unlock(void) { atomic_store_explicit(&ray_registry_lock_flag, 0, memory_order_release); }
 
 /* Pending-merge queue head (lock-free LIFO) */
 _Atomic(ray_heap_t*) ray_heap_pending_merge = NULL;
