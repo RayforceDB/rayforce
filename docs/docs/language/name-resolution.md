@@ -178,7 +178,12 @@ a head a column hides, `(gif (> i 2) 1 0)` with `(set gif if)` over a table
 with a column `gif`, raises `head is not callable` as each row does (a
 dotted name, `my.gif` under a column `my`, the `name` error), and an `if` a
 parameter or a `let` holds raises its condition's error, where each gave
-the empty column. So it is whatever the global holds, `(rv n)` with
+the empty column. A parameter or a `let` holding another builtin is that
+builtin here too: with `G` bound to `til`, `(G [7 7 3])` over no rows raises
+`type`, as `(til [7 7 3])`, a global bound to `til` and the same query over
+rows do, where it gave the empty column; one holding a dict, a list or a
+lambda is left to the rows
+([#2523](https://github.com/RayforceDB/rayforce/issues/2523)). So it is whatever the global holds, `(rv n)` with
 `(set rv reverse)`, and wherever every row makes the call: inside another
 call, an aggregate, a helper or a lambda written in place
 ([#2371](https://github.com/RayforceDB/rayforce/issues/2371)). An arm of an

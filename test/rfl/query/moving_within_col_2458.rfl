@@ -26,11 +26,13 @@
 ;; within over no rows gives an empty B8 for every bound (#2458): a head
 ;; spelled list or enlist types the empty result even when the name holds
 ;; another function, since no row reads the bound.  Over rows the function
-;; the name holds decides, not the spelling.
+;; the name holds decides, not the spelling.  A parameter holding a builtin
+;; whose bound raises over rows raises over no rows too, as the global
+;; spelling does (#2523).
 (set T0 (take (table [x] (list [1 2 3])) 0))
 (type (at ((fn [list] (select {r: (within x (list 2 5)) from: T0})) (fn [a b] [4 6])) 'r)) -- 'B8
 (type (at ((fn [enlist] (select {r: (within x (enlist 2 5)) from: T0})) (fn [a b] [4 6])) 'r)) -- 'B8
-(type (at ((fn [list] (select {r: (within x (list 2 5)) from: T0})) +) 'r)) -- 'B8
+(type (at ((fn [list] (select {r: (within x (list 2 5)) from: T0})) +) 'r)) !- type
 (type (at ((fn [list] (update {r: (within x (list 2 5)) from: T0})) (fn [a b] [4 6])) 'r)) -- 'B8
 (set T1 (table [x] (list [1 2 3 4 5 6])))
 (at ((fn [list] (select {r: (within x (list 2 5)) from: T1})) (fn [a b] [4 6])) 'r) -- [false false false true true true]

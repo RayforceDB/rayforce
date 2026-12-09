@@ -1,0 +1,33 @@
+;; Over no rows, a call of a let or a parameter holding a builtin raises
+;; as the same query over rows does, as the global spelling and the direct
+;; call raise (#2523).
+(set T (table [i k] (list [3 1 4 1] [1 2 1 2])))
+(set T0 (select {from: T where: (> i 99)}))
+(set GA til)
+
+;; the direct call, the global over no rows, and the local over rows
+(til [7 7 3]) !- type
+(at (select {r: ((fn [] (GA [7 7 3]))) from: T0}) 'r) !- type
+(do (let G til) (at (select {r: ((fn [] (G [7 7 3]))) from: T}) 'r)) !- type
+
+;; the issue's rows: a let and a parameter, in a lambda and written bare
+(do (let G til) (at (select {r: ((fn [] (G [7 7 3]))) from: T0}) 'r)) !- type
+((fn [G] (at (select {r: ((fn [] (G [7 7 3]))) from: T0}) 'r)) til) !- type
+(do (let G key) (at (select {r: (G [7 7 3]) from: T0}) 'r)) !- type
+;; beside a column, under where:, under by: and in an update
+(do (let G flip) (select {r: ((fn [] (G [7 7 3]))) b: i from: T0})) !- type
+(do (let G where) (at (select {r: ((fn [] (G [7 7 3]))) from: T0 where: (> i 1)}) 'r)) !- type
+(do (let G drop) (select {r: (G [7 7 3] [7 1]) from: T0 by: k})) !- type
+(do (let G til) (update {r: ((fn [] (G [7 7 3]))) from: T0})) !- type
+
+;; a binary builtin given one argument raises arity, as its direct call does
+(take [7 7 3]) !- arity
+(do (let G take) (at (select {r: ((fn [] (G [7 7 3]))) from: T0}) 'r)) !- arity
+(do (let G union) (at (select {r: (G [7 7 3]) from: T0}) 'r)) !- arity
+
+;; a call that raises nothing answers as before
+(do (let G til) (at (select {r: (G 3) from: T0}) 'r)) -- (at (select {r: (til 3) from: T0}) 'r)
+(do (let G neg) (at (select {r: (G i) from: T0}) 'r)) -- []
+;; a local holding a dict or a lambda is not known to the probe: as before
+(do (let D (dict [a b] [1 2])) (count (at (select {r: (D 'a) from: T0}) 'r))) -- 0
+(do (let G (fn [v] (til v))) (count (at (select {r: (G [7 7 3]) from: T0}) 'r))) -- 0
