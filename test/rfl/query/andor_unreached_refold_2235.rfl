@@ -29,21 +29,24 @@
 (try (at (select {r: (or (< (sum x) 9) (> (f6 (max x)) 5)) from: T where: (< x 3) by: k}) 'r) E) -- [true]
 
 ;; a helper or a lambda over the groups' aggregates beside the operand,
-;; in the first operand too: the post-pass gives it every group's values
-;; at once, so the refusal stays, dev's answer (#2111)
-(try (at (select {r: (and (f5 (max x)) (> (f6 (max x)) 5)) from: T where: (< x 3) by: k}) 'r) E) -- 'domain
-(try (at (select {r: (and ((fn [v] (in 4 v)) (max x)) (> ((fn [v] (sum v)) (max x)) 5)) from: T where: (< x 3) by: k}) 'r) E) -- 'domain
+;; in the first operand too: called as the select calls it without the
+;; operand, each group's own call (#2138, #2215)
+(try (at (select {r: (and (f5 (max x)) (> (f6 (max x)) 5)) from: T where: (< x 3) by: k}) 'r) E) -- [false]
+(try (at (select {r: (and ((fn [v] (in 4 v)) (max x)) (> ((fn [v] (sum v)) (max x)) 5)) from: T where: (< x 3) by: k}) 'r) E) -- [false]
+;; an operand that is itself an aggregate of an aggregate is refused
 (try (at (select {r: (+ (f6 (max x)) (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5)))) from: T by: k}) 'r) E) -- 'domain
 (try (at (select {r: (+ (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5))) (f6 (max x))) from: T by: k}) 'r) E) -- 'domain
-(try (at (select {r: (+ (as 'I64 (f3 (max x))) (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5)))) from: T by: k}) 'r) E) -- 'domain
 (try (at (select {r: (f6 (+ (max x) (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5))))) from: T by: k}) 'r) E) -- 'domain
 (try (at (select {r: (and (> (f6 (max x)) 5) (< (max x) 0) (> (sum (max x)) 5)) from: T by: k}) 'r) E) -- 'domain
 (try (at (select {r: (+ (apply (fn [a b] (sum a)) (max x) 0) (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5)))) from: T by: k}) 'r) E) -- 'domain
 (try (select {r: (and (< (max x) 0) (> (sum (max x)) 5)) s: (f6 (max x)) from: T by: k}) E) -- 'domain
-(try (select {r: (and (< (max x) 0) (> (sum (max x)) 5)) s: (as 'I64 (f3 (max x))) from: T by: k}) E) -- 'domain
+;; a helper beside it, or in a sibling output, that reads no aggregate of
+;; an aggregate answers as each group's call
+(try (at (select {r: (+ (as 'I64 (f3 (max x))) (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5)))) from: T by: k}) 'r) E) -- [0 1 0 0]
+(try (at (select {r: (and (< (max x) 0) (> (sum (max x)) 5)) s: (as 'I64 (f3 (max x))) from: T by: k}) 's) E) -- [0 1 0 0]
 ;; beside it, over a group's aggregate, a builtin that is not known to
-;; read the groups' values one by one: a running call, a set or a range
-;; read whole, any builtin off the list (norm): it would read every
+;; read the groups' values one by one: a running call, a range read
+;; whole, any builtin off the list (norm): it would read every
 ;; group's value, where each group's call reads its own
 (set W within)
 (try (at (select {r: (and (or (> (max x) 0) (> (sum (max x)) 5)) (within 7 (max x))) from: T where: (> x 4) by: k}) 'r) E) -- 'domain
@@ -51,7 +54,6 @@
 (try (at (select {r: (+ (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5))) (norm (max x))) from: T by: k}) 'r) E) -- 'domain
 (try (at (select {r: (and (or (> (max x) 0) (> (sum (max x)) 5)) (> (sums (max x)) 3)) from: T by: k}) 'r) E) -- 'domain
 (try (at (select {r: (+ (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5))) (reverse (max x))) from: T by: k}) 'r) E) -- 'domain
-(try (at (select {r: (and (in 4 (max x)) (> (sum (max x)) 5)) from: T where: (< x 3) by: k}) 'r) E) -- 'domain
 (try (at (select {r: (+ (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5))) (msum 2 (max x))) from: T by: k}) 'r) E) -- 'domain
 (try (at (select {r: (+ (as 'I64 (and (< (max x) 0) (> (sum (max x)) 5))) (as 'I64 (apply sums (list (max x))))) from: T by: k}) 'r) E) -- 'domain
 ;; in a sibling output, not beside the operand: as its twin, its error
@@ -207,11 +209,11 @@ n -- 1
 (at (select {r: (and false (> (sum (max x)) 5)) s: (sum x) from: T by: k desc: s take: [1 2]}) 'k) -- [4 2]
 (at (select {r: (and false (> (sum (max x)) 5)) s: (sum x) from: T by: {kk: k} asc: kk take: 2}) 'kk) -- [1 2]
 
-;; a raise in a helper beside a deferred operand: the helper keeps the
-;; refusal, as on dev; a raise written in place is the select's error, as
-;; its twin's
+;; a raise beside a deferred operand, in a helper or written in place, is
+;; the select's error, as its twin's and as each group's call that
+;; reaches it (#2215)
 (set B (fn [v] (raise 'boom)))
-(try (at (select {r: (and (> (max x) 2) (B 1) (> (sum (max x)) 5)) from: T by: k}) 'r) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (at (select {r: (and (> (max x) 2) (B 1) (> (sum (max x)) 5)) from: T by: k}) 'r) (fn [e] e)) -- 'boom
 (try (at (select {r: (and (> (max x) 2) (raise 'boom) (> (sum (max x)) 5)) from: T by: k}) 'r) (fn [e] e)) -- 'boom
 (try (at (select {r: (and (> (max x) 2) (raise 'boom) true) from: T by: k}) 'r) (fn [e] e)) -- 'boom
 

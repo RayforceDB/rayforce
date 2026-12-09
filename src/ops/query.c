@@ -41574,29 +41574,6 @@ static ray_t* refold_lit_walk(ray_t* e, int depth) {
     return out;
 }
 
-/* Does `e` call a user function, by its value: a lambda as a call's head,
- * written in place or named, or passed to a builtin as `apply` takes it?
- * Over the groups' aggregates the post-pass gives it every group's values
- * at once, where each group's direct call gives it its own (#2111). */
-static bool refold_user_fn_in(ray_t* e, int depth) {
-    if (!e || depth > 64) return depth > 64;
-    if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) {
-        ray_t* f = ray_env_has_lexical_local(e->i64) ? NULL : ray_env_get(e->i64);
-        return f && f->type == RAY_LAMBDA;
-    }
-    if (e->type == RAY_LAMBDA) return true;
-    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
-    ray_t** el = (ray_t**)ray_data(e);
-    if (el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED)) {
-        const int64_t* lf = lead_form_ids();
-        if (el[0]->i64 == lf[LF_FN]) return true;   /* a lambda written in place */
-        if (el[0]->i64 == lf[LF_QUOTE]) return false;
-    }
-    for (int64_t i = 0; i < e->len; i++)
-        if (refold_user_fn_in(el[i], depth + 1)) return true;
-    return false;
-}
-
 /* Is `e` a call of quote, known by the function its head holds?  Its
  * value is its argument, however it is spelled: 'I64 or (quote I64). */
 static bool refold_quote_call(ray_t* e, ray_t* tbl) {
@@ -41630,9 +41607,9 @@ static bool refold_elementwise_in(ray_t* e, ray_t* tbl, int depth);
 /* Does the builtin `fn` over `args` read the groups' values one by one,
  * each group's as its own call does?  Known by its function object: an
  * atomic builtin (arithmetic, comparison), an aggregate of the group's
- * rows, and, or, do, not, as, nil?, an element-wise unary, in, not-in
- * and within with the value tested, and apply of one of these.  Any other builtin
- * reads them so only when its arguments are known from the text. */
+ * rows, and, or, do, not, as, nil?, an element-wise unary, in and not-in,
+ * within with the value tested, and apply of one of these.  Any other
+ * builtin reads them so only when its arguments are known from the text. */
 static bool refold_fn_elementwise(ray_t* fn, ray_t** args, int64_t na, ray_t* tbl, int depth) {
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return false;
     const void* f = (const void*)(uintptr_t)fn->i64;
@@ -41646,9 +41623,12 @@ static bool refold_fn_elementwise(ray_t* fn, ray_t** args, int64_t na, ray_t* tb
     bool listed = (fn->attrs & (RAY_FN_ATOMIC | RAY_FN_AGGR)) != 0;
     for (size_t k = 0; !listed && k < sizeof one_by_one / sizeof *one_by_one; k++)
         listed = one_by_one[k] == f;
-    if (!listed && (f == (const void*)ray_in_eval_fn || f == (const void*)ray_not_in_fn ||
-                    f == (const void*)ray_within_fn))
-        listed = na == 2 && !refold_reads_group(args[1], tbl, 0);   /* the set or range read whole */
+    /* a membership over a group's value as its set is each group's call
+     * (#2111), so it reads them one by one whatever its set (#2215) */
+    if (!listed && (f == (const void*)ray_in_eval_fn || f == (const void*)ray_not_in_fn))
+        listed = na == 2;
+    if (!listed && f == (const void*)ray_within_fn)
+        listed = na == 2 && !refold_reads_group(args[1], tbl, 0);   /* the range read whole */
     if (!listed && f == (const void*)ray_apply_fn && na >= 1) {
         ray_t* g = args[0];
         if (g && g->type == -RAY_SYM && !(g->attrs & ATTR_QUOTED) &&
@@ -41665,7 +41645,8 @@ static bool refold_fn_elementwise(ray_t* fn, ray_t** args, int64_t na, ray_t* tb
     return true;
 }
 /* Does every builtin `e` calls read the groups' values one by one
- * (refold_fn_elementwise)?  A helper is judged by refold_user_fn_in. */
+ * (refold_fn_elementwise)?  A helper is called as the select calls it,
+ * so only its arguments are judged. */
 static bool refold_elementwise_in(ray_t* e, ray_t* tbl, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return true;
     if (refold_quote_call(e, tbl)) return true;   /* data */
@@ -41687,8 +41668,8 @@ static bool refold_elementwise_in(ray_t* e, ray_t* tbl, int depth) {
 
 /* Does the refold check still refuse the select `dict` (its keys) with the
  * values `nv`, the deferred operands taken out?  Then something beside
- * them, a helper over the groups' aggregates or another refold, is what
- * it refused too, and the select keeps the refusal.  -1 on oom. */
+ * them, another refold, is what it refused too, and the select keeps the
+ * refusal.  -1 on oom. */
 static int refold_beside_deferred(ray_t* dict, ray_t* nv, ray_t* tbl) {
     int64_t nd = ray_len(nv);
     ray_t* lv = ray_list_new((int32_t)nd);
@@ -41699,9 +41680,11 @@ static int refold_beside_deferred(ray_t* dict, ray_t* nv, ray_t* tbl) {
         ray_release(c);
     }
     if (!lv || RAY_IS_ERR(lv)) { if (lv) ray_error_free(lv); return -1; }
-    /* a user function, or a builtin not known to read the groups' values
-     * one by one, beside the deferred operands, over the groups'
-     * aggregates: the refusal covered what it gives, so it stays */
+    /* a builtin not known to read the groups' values one by one, beside
+     * the deferred operands, over the groups' aggregates: the refusal
+     * covered what it gives, so it stays.  A user function is called as
+     * the select calls it without them, each group's own call for one
+     * that reads a group's value whole (#2111, #2215) */
     ray_t* dk = ray_dict_keys(dict);
     const int64_t* rid = select_clause_ids();
     for (int64_t j = 0; j < nd; j++) {
@@ -41709,9 +41692,8 @@ static int refold_beside_deferred(ray_t* dict, ray_t* nv, ray_t* tbl) {
         if (select_clause_key(rid, sym_cell_runtime_id(dk, j))) continue;
         /* a builtin judged only where it stands beside a deferred operand
          * in one output: a sibling output's value is its twin's */
-        if (expr_contains_agg(v) &&
-            (refold_user_fn_in(v, 0) ||
-             (refold_deferred_out(((ray_t**)ray_data(nv))[j], 0) >= 0 && !refold_elementwise_in(v, tbl, 0)))) {
+        if (expr_contains_agg(v) && refold_deferred_out(((ray_t**)ray_data(nv))[j], 0) >= 0 &&
+            !refold_elementwise_in(v, tbl, 0)) {
             ray_release(lv);
             return 1;
         }

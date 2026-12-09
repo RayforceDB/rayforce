@@ -1287,25 +1287,33 @@ each group's own values:
   operands decide only the groups the outer one leaves, as
   `(and (> (max x) 2) (and (<= (max x) 2) (> (sum (max x)) 5)))`: the
   inner one runs over every group's values at once;
-- beside the operand in its output, over a group's aggregate: a helper
-  or a lambda the select writes in place, a one-statement helper such
-  as `(fn [v] (> v 2))` (by name, in place, or through `apply`), or a
+- beside the operand in its output, over a group's aggregate: a
   builtin not known to read the groups' values one by one. Known by
   their function object, those that do are the atomic builtins
   (arithmetic, comparison), the aggregates, `and`, `or`, `do`, `not`,
-  `as`, `nil?`, the element-wise unaries (`sin`, `signum`, ...), `in`,
-  `not-in` and `within` with that value tested, and `apply` of one of
-  these. Any
-  other builtin, a running call (`sums`), `within` or `in` reading that
-  value as its range or set, `norm`, would read every group's value at
-  once, where each group's call reads its own. A builtin over values
-  known from the text, `(count (til 3))`, is no such reading.
+  `as`, `nil?`, the element-wise unaries (`sin`, `signum`, ...), `in`
+  and `not-in` (a group's value as the set is read as each group's
+  own call reads it), `within` with that value tested, and `apply` of
+  one of these. Any other builtin, a running call (`sums`), `within`
+  reading that value as its range, `norm`, would read every group's
+  value at once, where each group's call reads its own. A builtin over
+  values known from the text, `(count (til 3))`, is no such reading.
 
-A helper the select calls on each group's own value, as one of more than
-one statement, `(fn [v] 1 (> v 2))`, is not refused. In a sibling output,
-an output that holds no such operand, a builtin is not judged, as it
-gives that output's value as the select does without the operand; a
-helper there keeps the refusal.
+A helper or a lambda beside the operand, or in a sibling output, is not
+refused: it is called as the select calls it without the operand, each
+group's own call for one that reads a group's value whole, such as
+`(fn [v] (in 4 v))` ([#2138](https://github.com/RayforceDB/rayforce/issues/2138)).
+With `f3` bound to `(fn [v] (in 4 v))` and `f6` to `(fn [v] (sum v))`,
+`(and (f3 (max x)) (> (f6 (max x)) 5))` over one group whose maximum is
+`2` is `[false]`, written in place, by name or as lambdas, and so is
+`(and (f5 (max x)) (> (f6 (max x)) 5))` with `f5` bound to
+`(fn [v] (> v 2))`. Over every group,
+`(+ (as 'I64 (in 4 (max x))) (as 'I64 (and false (> (sum (max x)) 5))))`
+is `[0 1 0 0]`, each group's own membership ([#2215](https://github.com/RayforceDB/rayforce/issues/2215)). In a
+sibling output, an output that holds no such operand, nothing is judged:
+it gives that output's value as the select does without the operand,
+`(sums (max x))` the running sum over the groups and a helper's
+statements before its value run once, as the rules above say.
 
 Any other error such a select raises is its own, as the same select with
 the operand a literal raises it: a sort key that is no output, or a
