@@ -19660,6 +19660,13 @@ static ray_t* eval_whole_edge_skip(ray_t* expr, ray_t* tbl) {
 }
 
 static ray_t* scalar_atom_rows(ray_t* a, int64_t nrows);
+/* scalar_atom_rows of an aggregate's argument: a function is one value, not
+ * a scalar of the rows, and stays itself, so its count is 1, as of a lambda
+ * (#2329). */
+static ray_t* scalar_agg_rows(ray_t* a, int64_t nrows) {
+    if (RAY_UNLIKELY(a && a->type >= RAY_LAMBDA && a->type <= RAY_VARY)) return a;
+    return scalar_atom_rows(a, nrows);
+}
 
 /* A scalar that a helper the planner does not inline gives as an
  * aggregate's argument stands for every row of the group, as `1` does in
@@ -19672,7 +19679,7 @@ static ray_t* helper_spread_fn(ray_t* x) {
     if (!x || RAY_IS_ERR(x) || !ray_is_atom(x) || !g_active_query_group_idx) return x;
     int64_t n = ray_len(g_active_query_group_idx);
     if (x->type == -RAY_STR && n != 0) return x;   /* text stays one value, as on the fallback */
-    return scalar_atom_rows(x, n);
+    return scalar_agg_rows(x, n);
 }
 
 /* `e` with each argument of an aggregate call that still calls a helper
@@ -23714,13 +23721,15 @@ static ray_t* aggr_unary_per_group_buf(ray_t* expr, ray_t* tbl,
     ray_t* agg_vec = NULL;
     int8_t agg_atom_t = 0;
 
+    bool one_fn = src->type >= RAY_LAMBDA && src->type <= RAY_VARY;
     for (int64_t gi = 0; gi < n_groups; gi++) {
         idx_vec->len = grp_cnt[gi];
         if (grp_cnt[gi] > 0) {
             memcpy(ray_data(idx_vec), &idx_buf[offsets[gi]],
                    (size_t)grp_cnt[gi] * sizeof(int64_t));
         }
-        ray_t* subset = ray_at_fn(src, idx_vec);
+        /* a function is one value, each group's whole (#2329) */
+        ray_t* subset = one_fn ? (ray_retain(src), src) : ray_at_fn(src, idx_vec);
         ray_t* agg_val = subset && !RAY_IS_ERR(subset) ? ray_sig_note(ray_fn_name(fn_obj), uf(subset)) : subset;
         if (subset && !RAY_IS_ERR(subset)) ray_release(subset);
         if (agg_val && !RAY_IS_ERR(agg_val) && ray_is_lazy(agg_val))
@@ -26974,7 +26983,7 @@ static ray_t* scalar_edge_src_whole(ray_t* e, ray_t* tbl, int64_t nrows, bool sp
      * as 1 does in (sum 1): (sum (h v)) with h giving (count v) is the count
      * times the rows (#1571, #1576).  Otherwise the aggregate folds the one
      * value the source gave. */
-    if (spread && ray_is_atom(src) && (src->type != -RAY_STR || nrows == 0)) src = scalar_atom_rows(src, nrows);
+    if (spread && ray_is_atom(src) && (src->type != -RAY_STR || nrows == 0)) src = scalar_agg_rows(src, nrows);
     return src;
 }
 
@@ -27078,7 +27087,7 @@ ray_t* ray_query_edge_value(void* fnp, ray_t* arg, uint8_t rows) {
 static ray_t* scalar_binary_agg_arg(ray_t* e, ray_t* tbl, int64_t nrows) {
     ray_t* v = eval_expr_whole_column_impl(e, tbl);
     if (!v || RAY_IS_ERR(v) || ray_is_atom(v) || !expr_reads_no_column(e, tbl)) {
-        if (v && !RAY_IS_ERR(v) && ray_is_atom(v)) return scalar_atom_rows(v, nrows);
+        if (v && !RAY_IS_ERR(v) && ray_is_atom(v)) return scalar_agg_rows(v, nrows);
         return v;
     }
     if (nrows == 0 || v->len == 1) {
@@ -27088,7 +27097,7 @@ static ray_t* scalar_binary_agg_arg(ray_t* e, ray_t* tbl, int64_t nrows) {
         if (x && !RAY_IS_ERR(x) && !alloc) ray_retain(x);
         ray_release(v);
         if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
-        return scalar_atom_rows(x, nrows);
+        return scalar_agg_rows(x, nrows);
     }
     return v;
 }
@@ -27124,6 +27133,19 @@ static ray_t* scalar_binary_agg_eval(ray_t* call, ray_t* tbl, int64_t nrows) {
     ray_release(x);
     ray_release(y);
     return r;
+}
+
+/* Is `e` a lambda written in place, by the fn form's function object,
+ * whose body reads no column?  It is then one value whatever the rows, as
+ * a global holding it is (#2329): (count (fn [a] a)) is 1. */
+static bool expr_is_free_fn_literal(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 3) return false;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(h->i64) ||
+        query_head_col_hides(tbl, h->i64)) return false;
+    ray_t* f = ray_env_get_head(h->i64);
+    return f && f->type == RAY_VARY && (const void*)(uintptr_t)f->i64 == (const void*)ray_fn &&
+           !expr_refs_row_column(e, tbl) && !expr_helper_arg_reads_column(e, tbl, 0);
 }
 
 /* `tbl` holds the rows where: keeps; `src_tbl` and `sel`, when where: ran
@@ -27196,8 +27218,8 @@ static ray_t* eval_scalar_agg_outputs(ray_t** dict_elems, int64_t dict_n,
              * scalar edge source gives it (scalar_edge_src_whole) */
             if (edge && src && !RAY_IS_ERR(src) && ray_is_atom(src) && nrows == 0 &&
                 expr_reads_group_whole(agg_src_expr, tbl))
-                src = scalar_atom_rows(src, nrows);
-        } else if (expr_reads_no_column(agg_src_expr, tbl)) {
+                src = scalar_agg_rows(src, nrows);
+        } else if (expr_reads_no_column(agg_src_expr, tbl) || expr_is_free_fn_literal(agg_src_expr, tbl)) {
             column_free = true;
             /* A source that reads no column (`(til 5)`, which the planner
              * does not lower) has one value whatever the row: a collection
@@ -27208,7 +27230,7 @@ static ray_t* eval_scalar_agg_outputs(ray_t** dict_elems, int64_t dict_n,
              * it runs once. */
             src = eval_expr_whole_column_impl(agg_src_expr, tbl);
             if (src && !RAY_IS_ERR(src) && ray_is_atom(src))
-                src = scalar_atom_rows(src, nrows);
+                src = scalar_agg_rows(src, nrows);
         }
         else {
             /* A builtin-call or lambda-call source: its column in one
@@ -35852,7 +35874,7 @@ static ray_t* update_spread_fn(ray_t* x) {
     if (!x || RAY_IS_ERR(x) || !ray_is_atom(x) || !t || t->type != RAY_TABLE) return x;
     int64_t n = ray_table_nrows(t);
     if (x->type == -RAY_STR && n != 0) return x;   /* text stays one value, as select's helper spread */
-    return scalar_atom_rows(x, n);
+    return scalar_agg_rows(x, n);
 }
 
 /* 0: `e` is a form the walk does not enter; 1: a spreading aggregate of one
@@ -38632,7 +38654,7 @@ static ray_t* query_in_atoms(ray_t* dict, ray_t* tbl, bool update, in_left_t lef
 static ray_t* in_by_one_row_fn(ray_t* x) {
     if (x) ray_retain(x);
     if (!x || RAY_IS_ERR(x) || !ray_is_atom(x)) return x;
-    return scalar_atom_rows(x, 1);
+    return scalar_agg_rows(x, 1);
 }
 
 /* Is `e` a call of in_by_one_row_fn, the function object its head? */
@@ -56195,6 +56217,15 @@ static bool update_agg_is_cell(ray_t* expr, ray_t* tbl) {
     return false;
 }
 
+/* A function as an update's value is no column: it has no rows to count,
+ * so it is refused as a type, before any length is read of it (#2329). */
+static ray_t* update_fn_value(ray_t* v) {
+    if (RAY_LIKELY(!v || RAY_IS_ERR(v) || v->type < RAY_LAMBDA || v->type > RAY_VARY)) return v;
+    int8_t t = v->type;
+    ray_release(v);
+    return ray_error("type", "update: a column value must be data, got %s", ray_type_name(t));
+}
+
 /* `val` (owned), the value of such an output, as a column of `n` rows that
  * each hold it: a boxed list.  Any other value is returned as it is. */
 static ray_t* update_cell_rows(ray_t* expr, ray_t* tbl, ray_t* val, int64_t n) {
@@ -58171,7 +58202,7 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                 if (RAY_IS_ERR(new_col)) { ray_release(result); ray_release(mask_vec); ray_release(tbl); DICT_VIEW_CLOSE(updw); return new_col; }
 
                 /* DAG first, then the interpreter (update_eval_on). */
-                ray_t* expr_vec = update_where_value(tbl, update_expr, mask_vec, ct == RAY_LIST);
+                ray_t* expr_vec = update_fn_value(update_where_value(tbl, update_expr, mask_vec, ct == RAY_LIST));
                 if (!expr_vec || RAY_IS_ERR(expr_vec)) { ray_release(new_col); ray_release(result); ray_release(mask_vec); ray_release(tbl); DICT_VIEW_CLOSE(updw); return expr_vec ? expr_vec : ray_error("type", "update: failed to evaluate column update expression"); }
                 if (expr_vec->type >= 0 && ray_len(expr_vec) != nrows) {
                     int64_t got = ray_len(expr_vec);
@@ -58374,7 +58405,7 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                 if (ray_table_col_name(tbl, c) == kid) { exists = true; break; }
             if (exists) continue;
             /* a new column: a LIST cell is refused (update_cell_collapse) */
-            ray_t* v = update_where_value_c(tbl, dict_elems[d + 1], mask_vec, false, false);
+            ray_t* v = update_fn_value(update_where_value_c(tbl, dict_elems[d + 1], mask_vec, false, false));
             if (v && !RAY_IS_ERR(v) && ray_is_atom(v)) {
                 ray_t* wide;
                 if (v->type == -RAY_STR) {
@@ -58497,7 +58528,7 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
             /* DAG first, then the interpreter (update_eval_on). */
             ray_t* expr_vec = update_eval_on(tbl, update_expr);
             /* first/last of a LIST column: one cell, for every row */
-            expr_vec = update_cell_rows(update_expr, tbl, expr_vec, ray_table_nrows(tbl));
+            expr_vec = update_fn_value(update_cell_rows(update_expr, tbl, expr_vec, ray_table_nrows(tbl)));
             if (!expr_vec || RAY_IS_ERR(expr_vec)) { ray_release(result); ray_release(tbl); DICT_VIEW_CLOSE(upda); return expr_vec ? expr_vec : ray_error("type", "update: failed to evaluate column update expression"); }
             if (expr_vec->type >= 0 && ray_len(expr_vec) != ray_table_nrows(tbl)) {
                 /* A column of another length has no row-aligned meaning; it
@@ -58644,7 +58675,7 @@ no_where_add_col:
          * existing-column update but not as a new column. */
         ray_t* update_expr = dict_elems[d + 1];
         ray_t* expr_vec = update_eval_on(tbl, update_expr);
-        expr_vec = update_cell_rows(update_expr, tbl, expr_vec, ray_table_nrows(tbl));
+        expr_vec = update_fn_value(update_cell_rows(update_expr, tbl, expr_vec, ray_table_nrows(tbl)));
         if (!expr_vec || RAY_IS_ERR(expr_vec)) { ray_release(result); ray_release(tbl); DICT_VIEW_CLOSE(upda); return expr_vec ? expr_vec : ray_error("type", "update: failed to evaluate new column expression"); }
         if (expr_vec->type >= 0 && ray_len(expr_vec) != ray_table_nrows(tbl)) {
             /* A column of another length has no row-aligned meaning; it

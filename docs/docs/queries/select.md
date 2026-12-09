@@ -1515,6 +1515,17 @@ five rows `(count (+ v [1 2]))` raises `length`. Until
 ([#2250](https://github.com/RayforceDB/rayforce/issues/2250)). An argument that reads no column follows one of two rules,
 depending on whether it is written as a value or computed.
 
+A function is one value, not a scalar of the rows: with `gb` bound to `+`,
+`(count gb)`, `(count +)` and `(count (fn [a] a))` are `1`, keyless and
+under `by:`, in `select` and `update`, and `(sum gb)` or `(first (fn [a]
+a))` is the function, as the direct call gives; a keyless select gives the
+same over no rows, a `where:` keeping none or a table with none. An `if`
+testing such a count takes the arm the direct call takes. An `update` whose
+value is a function, such as `gb`, `(sum gb)` or `(fn [a] a)`, raises
+`type`, new or existing column, under `where:` and over no rows too: a
+function is no column value
+([#2329](https://github.com/RayforceDB/rayforce/issues/2329)).
+
 A keyless select of aggregates answers one row whatever rows it reads.
 Over a table with no rows, with or without `where:`, and over a `where:`
 that keeps no row, each aggregate gives its answer over no values:

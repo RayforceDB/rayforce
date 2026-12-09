@@ -1,0 +1,52 @@
+;; A function is one value in a query, not a scalar of the rows: its count
+;; is 1, as the direct call's and a lambda's, so an if that tests it takes
+;; the arm the direct call takes (#2329).
+(set t (table [k x] (list [1 1 2] [110 230 320])))
+(set gb +)
+(set gl (fn [a] a))
+(set h (fn [x] (if (== 1 (count gb)) x 0)))
+(set hc (fn [] gb))
+(count gb) -- 1
+(h [110 230 320]) -- [110 230 320]
+(at (select {r: (if (== 1 (count gb)) x 0) from: t}) 'r) -- [110 230 320]
+(at (update {r: (if (== 1 (count gb)) x 0) from: t}) 'r) -- [110 230 320]
+(at (select {r: (h x) from: t}) 'r) -- [110 230 320]
+(at (update {r: (h x) from: t}) 'r) -- [110 230 320]
+(at (select {r: (count gb) from: t}) 'r) -- [1]
+(at (select {r: (count +) from: t}) 'r) -- [1]
+(at (select {r: (count (hc)) from: t}) 'r) -- [1]
+(at (update {r: (count gb) from: t}) 'r) -- [1 1 1]
+(at (update {r: (count gl) from: t}) 'r) -- [1 1 1]
+(at (select {r: (count gb) from: t by: k}) 'r) -- [1 1]
+(at (update {r: (count gb) from: t by: k}) 'r) -- [1 1 1]
+;; a scalar of the rows keeps its rule: (sum 1) is the row count
+(at (select {r: (sum 1) from: t}) 'r) -- [3]
+;; a sum of it is the function, as the direct call's; a by: dict key of it
+;; groups the rows as one, as before
+(at (select {r: (sum gb) from: t}) 'r) -- (list +)
+(count (select {r: (sum x) from: t by: {g: gb}})) -- 1
+;; a lambda written in place is one value too, as a global holding it: its
+;; count is 1 and another aggregate of it is the lambda, over no rows too
+(at (select {r: (count (fn [a] a)) from: t}) 'r) -- [1]
+(at (select {r: (count (fn [a] a)) from: t where: (> x 200)}) 'r) -- [1]
+(at (select {r: (count (fn [a] a)) from: t where: (> x 999)}) 'r) -- [1]
+(at (select {r: (count (fn [a] a)) from: (take t 0)}) 'r) -- [1]
+(at (select {r: (count gl) from: (take t 0)}) 'r) -- [1]
+(type (first (at (select {r: (sum (fn [a] a)) from: t where: (> x 999)}) 'r))) -- 'LAMBDA
+(type (first (at (select {r: (first (fn [a] a)) from: (take t 0)}) 'r))) -- 'LAMBDA
+(type (first (at (select {r: (last (fn [a] a)) from: (take t 0)}) 'r))) -- 'LAMBDA
+(type (first (at (select {r: (avg (fn [a] a)) from: t where: (> x 999)}) 'r))) -- 'LAMBDA
+(at (select {r: (sum gb) from: t where: (> x 999)}) 'r) -- (list +)
+;; a function is no column value: an update of one raises type, written,
+;; named or given by an aggregate, new or existing column, under where:
+;; and over no rows
+(update {r: gb from: t}) !- type
+(update {r: (sum gb) from: t}) !- type
+(update {r: (first gl) from: t}) !- type
+(update {r: (fn [a] a) from: t}) !- type
+(update {x: gb from: t}) !- type
+(update {r: (sum gb) from: t where: (> x 200)}) !- type
+(update {x: gl from: t where: (> x 200)}) !- type
+(update {r: gb from: (take t 0)}) !- type
+(update {r: (first gl) from: (take t 0)}) !- type
+(update {r: gb from: t by: k}) !- type
