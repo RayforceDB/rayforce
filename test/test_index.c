@@ -54,10 +54,18 @@ static ray_t* make_i64_vec(const int64_t* xs, int64_t n) {
     return v;
 }
 
+/* A vector holding sentinels without HAS_NULLS, as one written directly or
+ * read from an older file holds them: an append raises the flag (#2520), so
+ * these builders clear it to keep covering the index's value-sentinel arms. */
+static ray_t* unflag(ray_t* v) {
+    if (v && !RAY_IS_ERR(v)) v->attrs &= (uint8_t)~RAY_ATTR_HAS_NULLS;
+    return v;
+}
+
 static ray_t* make_f64_vec(const double* xs, int64_t n) {
     ray_t* v = ray_vec_new(RAY_F64, n);
     for (int64_t i = 0; i < n; i++) v = ray_vec_append(v, &xs[i]);
-    return v;
+    return unflag(v);
 }
 
 /* Snapshot the 16-byte aux union and attrs bits we care about. */
@@ -1599,6 +1607,7 @@ static test_result_t test_index_i16_zone_and_hash(void) {
     int16_t xs[] = { -100, 0, 200, -32768, 32767 };
     ray_t* v = ray_vec_new(RAY_I16, 5);
     for (int i = 0; i < 5; i++) v = ray_vec_append(v, &xs[i]);
+    unflag(v);
     TEST_ASSERT_FALSE(RAY_IS_ERR(v));
 
     ray_t* w = v;
@@ -1627,6 +1636,7 @@ static test_result_t test_index_i32_hash(void) {
     int32_t xs[] = { 1000000, -1, 0, 2147483647, -2147483648 };
     ray_t* v = ray_vec_new(RAY_I32, 5);
     for (int i = 0; i < 5; i++) v = ray_vec_append(v, &xs[i]);
+    unflag(v);
     TEST_ASSERT_FALSE(RAY_IS_ERR(v));
 
     ray_t* w = v;
@@ -2248,6 +2258,7 @@ static test_result_t test_index_hash_f32_nan(void) {
     float xs[] = { 1.0f, (float)NAN, 2.0f, (float)NAN };
     ray_t* v = ray_vec_new(RAY_F32, 4);
     for (int i = 0; i < 4; i++) v = ray_vec_append(v, &xs[i]);
+    unflag(v);
     TEST_ASSERT_FALSE(RAY_IS_ERR(v));
 
     ray_t* w = v;
@@ -2269,6 +2280,7 @@ static test_result_t test_index_zone_f32_nan(void) {
     float xs[] = { 1.0f, (float)NAN, 3.0f, (float)NAN };
     ray_t* v = ray_vec_new(RAY_F32, 4);
     for (int i = 0; i < 4; i++) v = ray_vec_append(v, &xs[i]);
+    unflag(v);
 
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);
@@ -2480,6 +2492,7 @@ static test_result_t test_index_i16_sort_and_bloom(void) {
     int16_t xs[] = { 300, -100, 0, 200, -32768 };
     ray_t* v = ray_vec_new(RAY_I16, 5);
     for (int i = 0; i < 5; i++) v = ray_vec_append(v, &xs[i]);
+    unflag(v);
 
     /* sort */
     ray_t* w = v;
@@ -3015,6 +3028,7 @@ static test_result_t test_index_bloom_f32_nan(void) {
     float xs[] = { 1.0f, (float)NAN, 3.0f, (float)NAN };
     ray_t* v = ray_vec_new(RAY_F32, 4);
     for (int i = 0; i < 4; i++) v = ray_vec_append(v, &xs[i]);
+    unflag(v);
 
     ray_t* w = v;
     ray_t* r = ray_index_attach_bloom(&w);
@@ -3487,6 +3501,7 @@ static test_result_t test_index_zone_f32_only_nan(void) {
     float xs[] = { (float)NAN, (float)NAN };
     ray_t* v = ray_vec_new(RAY_F32, 2);
     for (int i = 0; i < 2; i++) v = ray_vec_append(v, &xs[i]);
+    unflag(v);
 
     ray_t* w = v;
     ray_t* r = ray_index_attach_zone(&w);

@@ -81,6 +81,13 @@ static inline bool ray_vec_has_nulls(const ray_t* v) {
 /* Sentinel null test on a raw generation-0 element array (range views,
  * scan pieces); SYM at the width class in `attrs`. */
 bool ray_raw_is_null(int8_t type, uint8_t attrs, const void* base, int64_t idx);
+/* ray_vec_append without raising HAS_NULLS for a written sentinel (#2520).
+ * Internal only, never in the public header: it may skip the per-cell
+ * check only for a caller that scans its finished vector and raises the
+ * flag itself before anyone reads it, as the JSON parser does when an
+ * array ends.  A vector built with it and left unscanned reads a sentinel
+ * as a value, the bug the check fixes. */
+ray_t* ray_vec_append_unmarked(ray_t* vec, const void* elem);
 
 /* Room for len more bytes in the STR pool *pool, created on first use and
  * grown as ray_str_vec_append grows it: RAY_OK with the bytes' offset in

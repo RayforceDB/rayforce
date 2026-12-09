@@ -75,6 +75,27 @@ static inline bool sentinel_is_null(const ray_t* v, int64_t idx) {
     return ray_raw_is_null(v->type, v->attrs, ray_data((ray_t*)v), idx);
 }
 
+/* Raise HAS_NULLS when `cell`, just written into `v`, holds its type's
+ * null sentinel.  A written sentinel is a null from the moment it is
+ * written (#2520), as it is from ray_vec_from_raw and the #841 and #1340
+ * producers; without the flag it read as a value until some other cell
+ * was nulled.  Types without a null (BOOL, U8, LIST, TABLE) never raise. */
+static inline __attribute__((always_inline)) void vec_mark_written_null(ray_t* v, const void* cell) {
+    if (v->attrs & RAY_ATTR_HAS_NULLS) return;
+    bool null;
+    switch (v->type) {
+        case RAY_F64: { double x; memcpy(&x, cell, 8); null = x != x; break; }
+        case RAY_F32: { float x; memcpy(&x, cell, 4); null = x != x; break; }
+        case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP: { int64_t x; memcpy(&x, cell, 8); null = x == NULL_I64; break; }
+        case RAY_I32: case RAY_DATE: case RAY_TIME: { int32_t x; memcpy(&x, cell, 4); null = x == NULL_I32; break; }
+        case RAY_I16: { int16_t x; memcpy(&x, cell, 2); null = x == NULL_I16; break; }
+        case RAY_GUID: { uint64_t a, b; memcpy(&a, cell, 8); memcpy(&b, (const char*)cell + 8, 8); null = (a | b) == 0; break; }
+        case RAY_SYM: null = ray_read_sym(cell, 0, RAY_SYM, v->attrs) == 0; break;
+        default: return;   /* BOOL, U8, LIST, TABLE hold no null */
+    }
+    if (null) v->attrs |= RAY_ATTR_HAS_NULLS;
+}
+
 /* In-place drop of attached index — caller must hold a unique ref (rc==1)
  * on `v` itself.  Used by mutation paths to invalidate the (now stale)
  * index before writing.  HAS_NULLS was preserved through the attachment
@@ -284,7 +305,8 @@ ray_t* vec_splice_slice_cow(ray_t* vec, int64_t idx, const void* src,
  * ray_vec_append
  * -------------------------------------------------------------------------- */
 
-ray_t* ray_vec_append(ray_t* vec, const void* elem) {
+static inline __attribute__((always_inline))
+ray_t* vec_append_one(ray_t* vec, const void* elem, bool mark) {
     if (!vec || RAY_IS_ERR(vec)) return vec;
     if (!ray_is_vec(vec))
         return ray_error("type", "vec_append: expects a concrete vector type, got %s", ray_type_name(vec->type));
@@ -322,14 +344,22 @@ ray_t* ray_vec_append(ray_t* vec, const void* elem) {
     /* Append element */
     char* dst = (char*)ray_data(vec) + vec->len * esz;
     memcpy(dst, elem, esz);
-    if (vec->type == RAY_SYM &&
-        ray_read_sym(elem, 0, RAY_SYM, vec->attrs) == 0)
-        vec->attrs |= RAY_ATTR_HAS_NULLS;
+    if (mark) vec_mark_written_null(vec, dst);
     vec->len++;
     if (keep) ray_index_append_extend(vec, keep, n0);
 
     return vec;
 
+}
+
+ray_t* ray_vec_append(ray_t* vec, const void* elem) {
+    return vec_append_one(vec, elem, true);
+}
+
+/* As ray_vec_append without the per-cell sentinel check: for an internal
+ * caller that raises HAS_NULLS itself once its run is written (#2520). */
+ray_t* ray_vec_append_unmarked(ray_t* vec, const void* elem) {
+    return vec_append_one(vec, elem, false);
 }
 
 /* --------------------------------------------------------------------------
@@ -448,9 +478,7 @@ ray_t* ray_vec_set(ray_t* vec, int64_t idx, const void* elem) {
     uint8_t esz = ray_sym_elem_size(vec->type, vec->attrs);
     char* dst = (char*)ray_data(vec) + idx * esz;
     memcpy(dst, elem, esz);
-    if (vec->type == RAY_SYM &&
-        ray_read_sym(elem, 0, RAY_SYM, vec->attrs) == 0)
-        vec->attrs |= RAY_ATTR_HAS_NULLS;
+    vec_mark_written_null(vec, dst);
 
     return vec;
 }
@@ -812,17 +840,16 @@ ray_t* ray_vec_insert_at(ray_t* vec, int64_t idx, const void* elem) {
 
     /* Write the new element */
     memcpy(base + (size_t)idx * esz, elem, esz);
+    vec_mark_written_null(vec, base + (size_t)idx * esz);
 
     vec->len = old_len + 1;
 
     /* Null info for every type that accepts HAS_NULLS is sentinel-encoded
      * in the payload (see ray_vec_is_null + ray_vec_set_null_checked).
      * The memmove above moved the data — including any null sentinels —
-     * to their new slots, so no separate bitmap shift is needed.  The
-     * caller-supplied `elem` lands at idx; if it carries a NULL_*
-     * sentinel the HAS_NULLS bit is already set on `vec` (we don't clear
-     * it — we have no cheap way to detect "this insert removed the last
-     * null"; HAS_NULLS being a strict over-approximation is harmless). */
+     * to their new slots, so no separate bitmap shift is needed.  A
+     * sentinel in the caller's `elem` raised HAS_NULLS above (#2520); the
+     * flag is never cleared here, since an over-approximation is harmless. */
 
     return vec;
 

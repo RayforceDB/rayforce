@@ -2443,6 +2443,72 @@ static test_result_t test_vec_from_raw_sentinel_nulls(void) {
     PASS();
 }
 
+/* ---- #2520: a written sentinel is a null from the moment it is written --- */
+
+static test_result_t test_vec_written_sentinel_nulls(void) {
+    /* The issue's sequence: an appended INT64_MIN read as a value until
+     * another cell was nulled, then read as null. */
+    int64_t two[] = { 1, 2 }, m = NULL_I64;
+    ray_t* v = ray_vec_from_raw(RAY_I64, two, 2);
+    v = ray_vec_append(v, &m);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(v));
+    TEST_ASSERT_TRUE(ray_vec_is_null(v, 2));
+    TEST_ASSERT_EQ_I(ray_vec_set_null_checked(v, 0, true), RAY_OK);
+    TEST_ASSERT_TRUE(ray_vec_is_null(v, 2));
+    TEST_ASSERT_FALSE(ray_vec_is_null(v, 1));
+    ray_release(v);
+
+    /* Every type with a null, through each one-cell write: the sentinel
+     * cell is null at once, a value cell beside it is not, and a vector
+     * written only with values keeps the flag clear. */
+    int64_t sym = 1;   /* any nonzero id is a value; nothing resolves it */
+    static const int8_t types[] = { RAY_I64, RAY_TIMESPAN, RAY_TIMESTAMP, RAY_I32, RAY_DATE,
+                                    RAY_TIME, RAY_I16, RAY_F64, RAY_F32, RAY_GUID, RAY_SYM };
+    for (size_t t = 0; t < sizeof types / sizeof types[0]; t++) {
+        int8_t ty = types[t];
+        uint8_t nul[16] = { 0 }, val[16];
+        memset(val, 0x11, sizeof val);
+        switch (ty) {
+            case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP: { int64_t x = NULL_I64; memcpy(nul, &x, 8); break; }
+            case RAY_I32: case RAY_DATE: case RAY_TIME: { int32_t x = NULL_I32; memcpy(nul, &x, 4); break; }
+            case RAY_I16: { int16_t x = NULL_I16; memcpy(nul, &x, 2); break; }
+            case RAY_F64: { double x = (double)NAN; memcpy(nul, &x, 8); double y = 1.5; memcpy(val, &y, 8); break; }
+            case RAY_F32: { float x = (float)NAN; memcpy(nul, &x, 4); float y = 1.5f; memcpy(val, &y, 4); break; }
+            case RAY_SYM: memcpy(val, &sym, 8); break;
+            default: break;   /* GUID: sixteen zero bytes */
+        }
+        for (int op = 0; op < 3; op++) {
+            ray_t* w = ty == RAY_SYM ? ray_sym_vec_new(RAY_SYM_W64, 4) : ray_vec_new(ty, 4);
+            TEST_ASSERT_FALSE(RAY_IS_ERR(w));
+            w = ray_vec_append(w, val);
+            w = ray_vec_append(w, val);
+            TEST_ASSERT_FALSE(RAY_IS_ERR(w));
+            TEST_ASSERT_FALSE(w->attrs & RAY_ATTR_HAS_NULLS);
+            switch (op) {
+                case 0: w = ray_vec_append(w, nul); break;
+                case 1: w = ray_vec_append(w, val); w = ray_vec_set(w, 2, nul); break;
+                default: w = ray_vec_insert_at(w, 2, nul); break;
+            }
+            TEST_ASSERT_FALSE(RAY_IS_ERR(w));
+            TEST_ASSERT_EQ_I(w->len, 3);
+            TEST_ASSERT_FMT(w->attrs & RAY_ATTR_HAS_NULLS, "no HAS_NULLS: type %d op %d", (int)ty, op);
+            TEST_ASSERT_FMT(ray_vec_is_null(w, 2), "cell not null: type %d op %d", (int)ty, op);
+            TEST_ASSERT_FALSE(ray_vec_is_null(w, 1));
+            ray_release(w);
+        }
+        ray_t* c = ty == RAY_SYM ? ray_sym_vec_new(RAY_SYM_W64, 4) : ray_vec_new(ty, 4);
+        c = ray_vec_append(c, val);
+        c = ray_vec_append(c, val);
+        c = ray_vec_insert_at(c, 0, val);
+        c = ray_vec_set(c, 1, val);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(c));
+        TEST_ASSERT_FALSE(c->attrs & RAY_ATTR_HAS_NULLS);
+        ray_release(c);
+    }
+
+    PASS();
+}
+
 /* ---- slice: NULL/error passthrough + zero-length ----------------------- */
 
 static test_result_t test_vec_slice_guards(void) {
@@ -3528,6 +3594,7 @@ const test_entry_t vec_entries[] = {
     { "vec/insert_many_guards", test_vec_insert_many_guards, vec_setup, vec_teardown },
     { "vec/from_raw_sym", test_vec_from_raw_sym, vec_setup, vec_teardown },
     { "vec/from_raw_sentinel_nulls", test_vec_from_raw_sentinel_nulls, vec_setup, vec_teardown },
+    { "vec/written_sentinel_nulls", test_vec_written_sentinel_nulls, vec_setup, vec_teardown },
     { "vec/slice_guards", test_vec_slice_guards, vec_setup, vec_teardown },
 #ifdef DEBUG
     { "vec/concat_alloc_fail", test_vec_concat_alloc_fail, vec_rt_setup, vec_rt_teardown },
