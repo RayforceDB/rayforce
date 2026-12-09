@@ -1,0 +1,80 @@
+;; #2311: under by:, an output holding a do that binds a group's value,
+;; in a call, an aggregate, an if's arm, a single-form do or a helper's
+;; argument, is evaluated as the direct call over each group's rows
+(set t (table [v w g] (list [1 2 3 4 5 6] [5 6 7 8 9 10] [1 2 1 2 3 3])))
+(at (select {r: (+ 0 (do (let c (sum v)) (if (> v 2) c 0))) from: t by: g}) 'r) -- (list [0 4] [0 6] [11 11])
+(at (select {r: (sum (do (let c (sum v)) (if (> v 2) c 0))) from: t by: g}) 'r) -- [4 6 22]
+(at (select {r: (max (do (let c (sum v)) (if (> v 2) c 0))) from: t by: g}) 'r) -- [4 6 11]
+(at (update {r: (sum (do (let c (sum v)) (if (> v 2) c 0))) from: t by: g}) 'r) -- [4 6 4 6 22 22]
+(at (select {r: (do (do (let c (sum v)) (if (> v 2) c 0))) from: t by: g}) 'r) -- (list [0 4] [0 6] [11 11])
+(at (update {r: (do (do (let c (sum v)) (if (> v 2) c 0))) from: t by: g}) 'r) -- [0 0 4 6 11 11]
+(at (select {r: (if (> (count v) 0) (do (let c (sum v)) (if (> v 2) c 0)) 0) from: t by: g}) 'r) -- (list [0 4] [0 6] [11 11])
+(at (select {r: (+ 0 (do (let c (sum v)) (if (> v 2) c 0))) from: t where: (> w 5) by: g}) 'r) -- (list [0 6] [3] [11 11])
+;; an effect in it runs once per group
+(set N 0)
+(at (select {r: (+ 0 (do (set N (+ N 1)) (let c (sum v)) (if (> v 2) c 0))) from: t by: g}) 'r) -- (list [0 4] [0 6] [11 11])
+N -- 3
+;; an aggregate of it answers as the direct call
+(set f (fn [x] (sum x)))
+(at (select {r: (count (do (let c (f v)) (sum c))) from: t by: g}) 'r) -- [1 1 1]
+;; the written-in shape, and no by:, are unchanged
+(at (select {r: (sum (do (let c (sum v)) (- v c))) from: t by: g}) 'r) -- [-4 -6 -11]
+(at (select {r: (+ 0 (do (let c (sum v)) (if (> v 2) c 0))) from: t}) 'r) -- [0 0 21 21 21 21]
+;; a let reading a nested select of an outer column under in, not-in or
+;; within is each group's, in select and update
+(set t2 (table [g m] (list ['a 'a 'a 'b 'b] [1 2 3 4 5])))
+(set u2 (table [q] (list [1 2 3 4 5])))
+(at (select {r: (do (let c (in m (at (select {from: u2 x: q where: (> q (first m))}) 'x))) (sum c)) from: t2 by: g}) 'r) -- [2 1]
+(at (update {r: (do (let c (in m (at (select {from: u2 x: q where: (> q (first m))}) 'x))) (sum c)) from: t2 by: g}) 'r) -- [2 2 2 1 1]
+(at (select {r: (do (let c (not-in m (at (select {from: u2 x: q where: (> q (first m))}) 'x))) (sum c)) from: t2 by: g}) 'r) -- [1 1]
+(at (update {r: (do (let c (not-in m (at (select {from: u2 x: q where: (> q (first m))}) 'x))) (sum c)) from: t2 by: g}) 'r) -- [1 1 1 1 1]
+(at (select {r: (do (let c (within m (take (at (select {from: u2 x: q where: (> q (first m))}) 'x) 2))) (sum c)) from: t2 by: g}) 'r) -- [2 1]
+(at (update {r: (do (let c (within m (take (at (select {from: u2 x: q where: (> q (first m))}) 'x) 2))) (sum c)) from: t2 by: g}) 'r) -- [2 2 2 1 1]
+;; a do in a helper's argument under an aggregate, and an update by a list
+;; of keys, keep the refusal
+(set h (fn [a] (* a 2)))
+(at (select {r: (sum (h (do (let c (sum v)) (sum c)))) from: t by: g}) 'r) !- domain
+(at (update {r: (sum (if (> (count v) 0) (do (let c (sum v)) (sum c)) 0)) from: t by: [g w]}) 'r) !- domain
+;; a running call of a group's value raises, as the direct call
+(at (select {r: (sums (do (let c (sum v)) (sum c))) from: t by: g}) 'r) !- type
+;; over no rows the do is evaluated once, as written: the column's type
+(set e (table [v g] (list (take [1 2] 0) (take [1 2] 0))))
+(type (at (select {r: (+ 0 (do (let c (sum v)) (max c))) from: e by: g}) 'r)) -- 'I64
+(type (at (update {r: (+ 0 (do (let c (sum v)) (max c))) from: e by: g}) 'r)) -- 'I64
+;; a later argument of a two-argument aggregate holding such a do
+(set t3 (table [v w g] (list [1 2 3 4] [6 5 4 3] [1 2 1 2])))
+(at (select {r: (wsum w (do (let c (sum v)) (if (> v 2) c 0))) from: t3 by: g}) 'r) -- [16.0 18.0]
+(at (select {r: (wavg w (do (let c (sum v)) (if (> v 2) c 0))) from: t3 by: g}) 'r) -- [1.6 2.25]
+(at (update {r: (wsum (do (let c (sum v)) (if (> v 2) c 0)) w) from: t3 by: g}) 'r) -- [16.0 18.0 16.0 18.0]
+(at (update {r: (list (do (let c (sum v)) (sum c)) (do (let c (sum v)) (sum c))) from: t3 by: g}) 'r) -- [4 6 4 6]
+;; an if of a symbol and a number per row raises, as the direct call
+(set t4 (table [v g s] (list [1 5 3 8] [1 2 1 2] ['a 'b 'a 'b])))
+(at (update {r: (if (> v 4) (do (let c (first s)) c) 0) from: t4 by: g}) 'r) !- type
+;; over no rows by a list of keys, the column's type as before
+(set e2 (table [v g k] (list (take [1 2] 0) (take [1 2] 0) (take ['a] 0))))
+(type (at (select {r: (if (> v 2) (do (let c (sums v)) c) 0) from: e2 by: [g k]}) 'r)) -- 'I64
+;; a from: that rebinds a helper of an output to one binding a group's
+;; value: each group's direct call still
+(set t5 (table [v g] (list [1 2 3 4] [1 2 1 2])))
+(set f5 (fn [x] (+ x 0)))
+(at (select {r: (+ 0 (f5 v)) from: (do (set f5 (fn [x] (do (let c (sum x)) (if (> x 2) c 0)))) t5) by: g}) 'r) -- (list [0 4] [0 6])
+(set f5 (fn [x] (+ x 0)))
+(at (update {r: (sum (f5 v)) from: (do (set f5 (fn [x] (do (let c (sum x)) (if (> x 2) c 0)))) t5) by: g}) 'r) -- [4 6 4 6]
+;; a helper of several statements is written in as a do: its let of a
+;; column binds each group's value, whole, in a call or an aggregate
+(set t6 (table [v g] (list [1 2 3 4] [1 2 1 2])))
+(set f6 (fn [x] (let c (sum v)) (if (> x 2) c 0)))
+(set N6 0)
+(set e6 (fn [x] (set N6 (+ N6 1)) (let c (sum v)) (if (> x 2) c 0)))
+(at (select {r: (f6 v) from: t6 by: g}) 'r) -- (list [0 4] [0 6])
+(at (update {r: (f6 v) from: t6 by: g}) 'r) -- [0 0 4 6]
+(at (select {r: (+ 0 (f6 v)) from: t6 by: g}) 'r) -- (list [0 4] [0 6])
+(at (update {r: (+ 0 (f6 v)) from: t6 by: g}) 'r) -- [0 0 4 6]
+(at (select {r: (sum (f6 v)) from: t6 by: g}) 'r) -- [4 6]
+(at (update {r: (sum (f6 v)) from: t6 by: g}) 'r) -- [4 6 4 6]
+(at (select {r: (+ 0 (e6 v)) from: t6 by: g}) 'r) -- (list [0 4] [0 6])
+N6 -- 2
+(at (update {r: (+ 0 (e6 v)) from: t6 by: g}) 'r) -- [0 0 4 6]
+(at (select {r: (sum (e6 v)) from: t6 by: g}) 'r) -- [4 6]
+(at (update {r: (e6 v) from: t6 by: g}) 'r) -- [0 0 4 6]
+N6 -- 8
