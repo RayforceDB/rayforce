@@ -1,0 +1,44 @@
+;; Under by:, and in an update with where:, a lambda written in place whose
+;; value folds or indexes its argument reads the group's rows or the kept
+;; rows, as the helper by its name, the form written inline and the direct
+;; call do (#2478, #2449).  It read the whole column.
+(set T (table [i y z] (list [3 1 4 1] ['p 'q 'p 'q] [0 1 0 1])))
+(set x 5)
+(set hf (fn [x] (- x (fold + x))))
+(set ha (fn [x] (+ x (at x 0))))
+(set hF (fn [x] (fold + x)))
+(list (hf [3 4]) (hf [1 1])) -- (list [-4 -3] [-1 -1])
+(at (select {r: (hf i) from: T by: y}) 'r) -- (list [-4 -3] [-1 -1])
+(at (select {r: (- i (fold + i)) from: T by: y}) 'r) -- (list [-4 -3] [-1 -1])
+(at (select {r: ((fn [x] (- x (fold + x))) i) from: T by: y}) 'r) -- (list [-4 -3] [-1 -1])
+(list (ha [3 4]) (ha [1 1])) -- (list [6 7] [2 2])
+(at (select {r: ((fn [x] (+ x (at x 0))) i) from: T by: y}) 'r) -- (list [6 7] [2 2])
+(at (select {r: ((fn [x] (do (+ x (at x 0)))) i) from: T by: y}) 'r) -- (list [6 7] [2 2])
+(at (select {r: ((fn [x] (* 2 (- x (fold + x)))) i) from: T by: y}) 'r) -- (list [-8 -6] [-2 -2])
+;; by two keys, and an update by:, already so
+(at (select {r: ((fn [x] (- x (fold + x))) i) from: T by: [y z]}) 'r) -- (list [-4 -3] [-1 -1])
+(at (update {r: ((fn [x] (- x (fold + x))) i) from: T by: y}) 'r) -- [-4 -1 -3 -1]
+;; update with where: the kept rows (#2449)
+(hF [3 4]) -- 7
+(at (update {r: (hF i) from: T where: (> i 1)}) 'r) -- [7 0Nl 7 0Nl]
+(at (update {r: ((fn [x] (fold + x)) i) from: T where: (> i 1)}) 'r) -- [7 0Nl 7 0Nl]
+(at (update {r: ((fn [x] (- x (fold + x))) i) from: T where: (> i 1)}) 'r) -- [-4 0Nl -3 0Nl]
+(at (update {r: ((fn [x] (let q (fold + x)) q) i) from: T where: (> i 1)}) 'r) -- [7 0Nl 7 0Nl]
+(at (update {r: ((fn [x] (+ (fold + x) (at x 1))) i) from: T where: (> i 1)}) 'r) -- [11 0Nl 11 0Nl]
+;; a body that reads only its own row stays row by row
+(at (select {r: ((fn [x] (+ x 1)) i) from: T by: y}) 'r) -- (list [4 5] [2 2])
+;; a lambda written in place with no parameter, reading the column by name:
+;; each group's rows and the kept rows, as before and as the named helper
+(set h0 (fn [] (- i (fold + i))))
+(at (select {r: ((fn [] (- i (fold + i)))) from: T by: y}) 'r) -- (list [-4 -3] [-1 -1])
+(at (select {r: (h0) from: T by: y}) 'r) -- (list [-4 -3] [-1 -1])
+(at (update {r: ((fn [] (- i (fold + i)))) from: T where: (> i 1)}) 'r) -- [-4 0Nl -3 0Nl]
+;; a helper the enclosing function holds as a let or a parameter, called by
+;; the lambda written in place: that helper, each group's or the kept rows
+(set Tk (table [k i] (list ['p 'q 'p 'q 'p 'r] [3 1 4 1 5 9])))
+((fn [] (let g (fn [z] (sum z))) (at (select {r: ((fn [x] (- x (g x))) i) from: Tk by: k}) 'r))) -- (list [-9 -8 -7] [-1 -1] [0])
+((fn [g] (at (select {r: ((fn [x] (- x (g x))) i) from: Tk by: k}) 'r)) (fn [z] (sum z))) -- (list [-9 -8 -7] [-1 -1] [0])
+((fn [] (let g (fn [z] (fold + z))) (at (update {r: ((fn [x] (- x (g x))) i) from: Tk where: (> i 1)}) 'r))) -- [-18 0Nl -17 0Nl -16 -12]
+(set C 0)
+((fn [] (let g (fn [z] (sum z))) (at (select {r: ((fn [x] (set C (+ C 1)) (- x (g x))) i) from: Tk by: k}) 'r))) -- (list [-9 -8 -7] [-1 -1] [0])
+C -- 3

@@ -42972,6 +42972,34 @@ static bool expr_names_group_code(ray_t* e, ray_t* tbl, bool head, int depth) {
     return false;
 }
 
+/* The parameters of the lambda written in place whose body
+ * query_code_needs_group walks (qcng_inplace), or NULL. */
+static _Thread_local ray_t* g_qcng_inplace_params;
+static bool qcng_inplace_param(int64_t id) {
+    ray_t* ps = g_qcng_inplace_params;
+    if (ps && ps->type != RAY_SYM) return ray_len(ps) > 0;
+    for (int64_t k = 0; ps && k < ps->len; k++) if (sym_cell_runtime_id(ps, k) == id) return true;
+    return false;
+}
+
+/* query_code_needs_group of the call `e` of a lambda written in place */
+__attribute__((noinline, cold))
+static bool qcng_inplace(ray_t* e, ray_t* tbl, int depth, int* budget, bool verbs) {
+    ray_t** es = (ray_t**)ray_data(e);
+    /* a name of the body its parameters do not shadow and the enclosing
+     * function holds as a local is that local, read as on dev (#2478) */
+    ray_t* was = g_qcng_inplace_params;
+    g_qcng_inplace_params = ((ray_t**)ray_data(es[0]))[1];   /* not-a-table */
+    bool hit = false;
+    for (int64_t i = 2; i < es[0]->len && !hit; i++)
+        hit = query_code_needs_group(((ray_t**)ray_data(es[0]))[i], NULL, false, depth + 1, budget, verbs);
+    g_qcng_inplace_params = was;
+    if (hit) return true;
+    for (int64_t i = 1; i < e->len; i++)
+        if (query_code_needs_group(es[i], tbl, false, depth + 1, budget, verbs)) return true;
+    return false;
+}
+
 /* Does the code `e` (a helper's statement, or a value it names) need the
  * group's rows: does it use a whole-column verb, called or passed as a
  * value, or an aggregate (is_agg_expr, as the planner reads one inline; by
@@ -42986,12 +43014,13 @@ static bool expr_names_group_code(ray_t* e, ray_t* tbl, bool head, int depth) {
  * and a walk that exhausts it says yes, which only keeps the helper per
  * group.  Without `verbs` only an aggregate, or str-join (#2120), counts
  * (update under where:, #1435). */
+
 static bool query_code_needs_group(ray_t* e, ray_t* tbl, bool head, int depth, int* budget, bool verbs) {
     if (!e) return false;
     if (--*budget < 0 || depth > 16) return true;
     if (e->type == -RAY_SYM) {
         if (e->attrs & ATTR_QUOTED) return false;
-        bool local = tbl && ray_env_has_lexical_local(e->i64);
+        bool local = (tbl || (g_qcng_inplace_params && !qcng_inplace_param(e->i64))) && ray_env_has_lexical_local(e->i64);
         if (!local && tbl && (head ? query_head_col_hides(tbl, e->i64) : tbl_has_col(tbl, e->i64))) return false;
         /* an aggregate passed as a value: `max`/`min` also name the
          * pairwise verbs, so only their unary calls count */
@@ -43024,6 +43053,11 @@ static bool query_code_needs_group(ray_t* e, ray_t* tbl, bool head, int depth, i
                     ((const void*)(uintptr_t)f0->i64 == (const void*)ray_fn ||
                      (const void*)(uintptr_t)f0->i64 == (const void*)ray_quote_fn);
         if (!form) return true;
+        /* a lambda written in place: its body is read as a helper's by its
+         * name is, its names its parameters, so a fold or an at of one reads
+         * the group's rows (#2478); its arguments as the query's text */
+        if ((const void*)(uintptr_t)f0->i64 == (const void*)ray_fn && es[0]->len >= 3)
+            return qcng_inplace(e, tbl, depth, budget, verbs);
     }
     for (int64_t i = 0; i < e->len; i++)
         if (query_code_needs_group(es[i], tbl, i == 0, depth + 1, budget, verbs)) return true;
@@ -43104,7 +43138,13 @@ static bool query_code_needs_group_v(ray_t* e, ray_t* tbl, int depth, int* budge
         }
         if (builtin && closure_capture_reads_whole(e, c, budget)) return true;
         ray_t* body = QBODY(e);
-        return body && query_code_needs_group(body, NULL, false, depth + 1, budget, verbs);
+        /* a helper's body reads its own names and globals, not the query's
+         * frames, whoever calls it */
+        ray_t* was = g_qcng_inplace_params;
+        g_qcng_inplace_params = NULL;
+        bool r = body && query_code_needs_group(body, NULL, false, depth + 1, budget, verbs);
+        g_qcng_inplace_params = was;
+        return r;
     }
     return false;
 }
