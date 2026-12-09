@@ -926,6 +926,18 @@ on the left, `(in n [1 5])`, is one answer per row as before, and so is `in`
 used as a `where:` filter
 ([#2008](https://github.com/RayforceDB/rayforce/issues/2008)).
 
+In a select without `by:`, an output that is the membership of an atom in
+an earlier output, `{a: (cs n) r: (in 2 a)}`, reads the value the select
+gave `a`: `a` is evaluated once, so a helper's effect in it runs once, and
+`r` is the membership in the `a` shown, spread over the rows, as the
+direct call on that value gives. This holds for `in` and `not-in` written
+as the whole output, with no `take:`, `asc:`, `desc:` or `nearest:`, and
+when no later output names `r`, anywhere in it (a list, a dict literal, a
+nested select), or runs code that could read it (a lambda or a helper); a null atom is still a member of nothing.
+Other shapes, and such outputs past the sixteenth in one select, evaluate
+`a` again for the membership, as before
+([#2297](https://github.com/RayforceDB/rayforce/issues/2297)).
+
 Under `by:` an atom written as a cast, a quoted form or a call of pure
 builtins that are no aggregates, such as `(as 'I32 1)`, `(quote q)` or
 `(+ 0 1)`, is the atom its value is: an `update` writes
