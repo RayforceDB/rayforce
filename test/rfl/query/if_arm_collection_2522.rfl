@@ -1,0 +1,79 @@
+;; An if whose test is one value, the same for every row, is the arm it
+;; takes: a taken arm that reads the whole column or gives a whole value is
+;; read as that arm alone is, once, as the direct call gives it, never a
+;; copy per row (issue 2522)
+(set T (table [i k] (list [3 1 4 1] [1 2 1 2])))
+(set GD distinct)
+(set GR reverse)
+(set GC concat)
+(set H (fn [x] (if (> (sum x) 5) (distinct [7 7]) x)))
+
+;; the issue's forms: a lambda written in place, the if written in place,
+;; a lambda given the column, a named helper
+(at (select {r: ((fn [] (if (> (sum i) 5) (distinct [7 7]) i))) from: T}) 'r) -- [7]
+((fn [i] (if (> (sum i) 5) (distinct [7 7]) i)) [3 1 4 1]) -- [7]
+(at (select {r: ((fn [] (distinct [7 7]))) from: T}) 'r) -- [7]
+(at (select {r: (if (> (sum i) 5) (distinct [7 7]) i) from: T}) 'r) -- [7]
+(at (select {r: ((fn [x] (if (> (sum x) 5) (distinct [7 7]) x)) i) from: T}) 'r) -- [7]
+(at (select {r: (H i) from: T}) 'r) -- [7]
+(at (select {r: (if (> (sum i) 5) (distinct [7 7 3]) i) from: T}) 'r) -- [7 3]
+
+;; a global alias, a let, and the other whole-column builtins
+(at (select {r: (if (> (sum i) 5) (GD [7 7 3]) i) from: T}) 'r) -- [7 3]
+(at (select {r: (if (> (sum i) 5) (GR [7 7 3]) i) from: T}) 'r) -- [3 7 7]
+(do (let G reverse) (at (select {r: (if (> (sum i) 5) (G [7 7 3]) i) from: T}) 'r)) -- [3 7 7]
+(at (select {r: (if (> (sum i) 5) (asc [7 7 3]) i) from: T}) 'r) -- [3 7 7]
+(at (select {r: (if (> (sum i) 5) (idesc [7 7 3]) i) from: T}) 'r) -- [0 1 2]
+(at (select {r: (if (> (sum i) 5) (where [true false true]) i) from: T}) 'r) -- [0 2]
+(at (select {r: (if (> (sum i) 5) (GC [7 7 3] [7 1]) i) from: T}) 'r) -- [7 7 3 7 1]
+(at (select {r: (if (> (sum i) 5) (distinct i) 0) from: T}) 'r) -- [3 1 4]
+
+;; a literal test, a test of literals and builtins, the arm after a false
+;; test, a chain, and the if in the arm taken
+(at (select {r: (if true (distinct [7 7]) i) from: T}) 'r) -- [7]
+(at (select {r: (if (> 3 1) (distinct [7 7]) i) from: T}) 'r) -- [7]
+(at (select {r: (if (< 3 1) (distinct [7 7]) i) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (if (< 3 1) i (distinct [7 7 3])) from: T}) 'r) -- [7 3]
+(at (select {r: (if (> (sum i) 50) i (distinct [7 7])) from: T}) 'r) -- [7]
+(at (select {r: (if (> (sum i) 50) i (> (sum i) 5) (distinct [7 7]) i) from: T}) 'r) -- [7]
+(at (select {r: (if (> (sum i) 5) (if true (reverse [1 2]) i) i) from: T}) 'r) -- [2 1]
+
+;; under a where:, the rows it keeps decide the test
+(at (select {r: (if (> (sum i) 5) (distinct [7 7]) i) from: T where: (> i 1)}) 'r) -- [7]
+(at (select {r: (if (> (sum i) 5) (distinct [7 7]) i) from: T where: (< i 2)}) 'r) -- [1 1]
+
+;; beside another output, the length the arm alone raises
+(select {r: (if (> (sum i) 5) (distinct [7 7 3]) i) s: i from: T}) !- length
+(select {r: (distinct [7 7 3]) s: i from: T}) !- length
+
+;; unchanged: the arm not taken, an arm that is no whole-column builtin,
+;; a test that reads the row, an atom of one value, and by:
+(at (select {r: (if (> (sum i) 50) (distinct [7 7]) i) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (if (> (sum i) 5) (til 3) i) from: T}) 'r) -- (list [0 1 2] [0 1 2] [0 1 2] [0 1 2])
+(at (select {r: (til 3) from: T}) 'r) -- (list [0 1 2] [0 1 2] [0 1 2] [0 1 2])
+(at (select {r: (if (> i 2) (distinct [7 7]) i) from: T}) 'r) -- (list [7] 1 [7] 1)
+(at (select {r: (if (> (sum i) 5) (sum k) i) from: T}) 'r) -- [6 6 6 6]
+(at (select {r: (if (> (sum i) 5) (distinct [7 7]) i) from: T by: k}) 'r) -- (list [7] [1 1])
+
+;; a condition with an effect: it already runs once when the query folds
+;; it to a value, and the if is read row by row as before, in place, in a
+;; lambda written in place and one if deeper, its effect run as often
+(set N 0)
+(set ef (fn [x] (set N (+ N 1)) x))
+(at (select {r: (if (ef true) (distinct [7 7 3]) i) from: T}) 'r) -- (list [7 3] [7 3] [7 3] [7 3])
+N -- 1
+(set N 0)
+(at (select {r: (if (do (set N (+ N 1)) true) (distinct [7 7 3]) i) from: T}) 'r) -- (list [7 3] [7 3] [7 3] [7 3])
+N -- 1
+(set N 0)
+(at (select {r: (if (> (ef (sum i)) 5) (distinct [7 7 3]) i) from: T}) 'r) -- (list [7 3] [7 3] [7 3] [7 3])
+N -- 1
+(set N 0)
+(at (select {r: ((fn [] (if (ef (> (sum i) 5)) (distinct [7 7 3]) i))) from: T}) 'r) -- (list [7 3] [7 3] [7 3] [7 3])
+N -- 1
+(set N 0)
+(at (select {r: (if true (if (ef true) (distinct [7 7 3]) i) i) from: T}) 'r) -- (list [7 3] [7 3] [7 3] [7 3])
+N -- 4
+(set N 0)
+(at (select {r: (if (> (sum i) 5) (distinct (do (set N (+ N 1)) [7 7 3])) i) from: T}) 'r) -- (list [7 3] [7 3] [7 3] [7 3])
+N -- 1
