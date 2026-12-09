@@ -2664,6 +2664,123 @@ out:
 }
 #endif
 
+#if defined(__linux__) || defined(__APPLE__)
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
+/* --------------------------------------------------------------------------
+ * The runner's --timeout without -j (test/main.c, watchdog_main).
+ *
+ * The hang/ tests never return; the runner lists them only when
+ * RAY_TEST_HANG is set.  pool/watchdog_* runs one in a child process of
+ * this binary, serially, under a 1 s limit, and expects the child to name
+ * it and end with status 124.  Before the watchdog a serial run had no
+ * limit at all, and the child never ended.
+ * -------------------------------------------------------------------------- */
+static _Atomic int hang_stuck;   /* a pool worker is in hang_task */
+
+/* Workers stay in it for good; main (worker 0) returns to the pool once one
+ * of them is in, and waits there for the window to end. */
+static void hang_task(void* ctx, uint32_t worker_id, int64_t start, int64_t end) {
+    (void)ctx; (void)start; (void)end;
+    if (worker_id == 0) {
+        while (!atomic_load(&hang_stuck)) {}
+        return;
+    }
+    atomic_store(&hang_stuck, 1);
+    for (;;) (void)atomic_load(&hang_stuck);
+}
+
+static test_result_t test_hang_pool_workers(void) {
+    ray_heap_init();
+    ray_pool_t pool;
+    TEST_ASSERT_EQ_I(ray_pool_create(&pool, 3), RAY_OK);
+    ray_pool_dispatch_n(&pool, hang_task, NULL, 64);
+    ray_pool_free(&pool);
+    PASS();
+}
+
+static _Atomic int hang_release;   /* never set */
+
+static test_result_t test_hang_main_thread(void) {
+    while (!atomic_load(&hang_release)) {}
+    PASS();
+}
+
+/* Run `./rayforce.test --quick --timeout 1 -f <hang>` and check its end. */
+static test_result_t watchdog_fires(const char* hang) {
+    static char got[1024];   /* a FAIL message quotes it */
+    char out[600], tmp[600];
+    snprintf(out, sizeof out, "%s/watchdog.out", ray_test_tmp_root());
+    snprintf(tmp, sizeof tmp, "%s/watchdog_tmp", ray_test_tmp_root());
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(tmp), 0);
+    setenv("RAY_TEST_HANG", "1", 1);   /* the runner restores the environment */
+    setenv("TMPDIR", tmp, 1);          /* the child's scratch, left behind by _exit */
+    int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    TEST_ASSERT(fd >= 0, "an output file for the child");
+    const char* argv[] = { test_self_exe(), "--quick", "--timeout", "1", "-f", hang, NULL };
+    fflush(stdout); fflush(stderr);
+#if defined(__linux__)
+    pid_t parent = getpid();
+#endif
+    pid_t pid = fork();
+    if (pid == 0) {
+#if defined(__linux__)
+        /* should this worker be killed while the child spins, the child
+         * goes with it; a parent already gone before prctl sends nothing */
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != parent) _exit(127);
+#endif
+        dup2(fd, STDOUT_FILENO);
+        dup2(fd, STDERR_FILENO);
+        execv(argv[0], (char* const*)argv);
+        _exit(127);
+    }
+    close(fd);
+    TEST_ASSERT(pid > 0, "fork");
+    /* A wait of its own, far above the child's 1 s: should the watchdog not
+     * fire, this run would otherwise wait on the child as long as it spins
+     * (for good in a serial run, whose own watchdog is the one under test). */
+    int st = 0;
+    pid_t w;
+    bool late = false;
+    int64_t until = ray_profile_now_ns() + (int64_t)30 * 1000000000;
+    for (;;) {
+        w = waitpid(pid, &st, WNOHANG);
+        if (w != 0 && !(w < 0 && errno == EINTR)) break;
+        if (ray_profile_now_ns() > until) {
+            late = true;
+            kill(pid, SIGKILL);
+            while ((w = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
+            break;
+        }
+        struct timespec nap = { 0, 10 * 1000000L };
+        nanosleep(&nap, NULL);
+    }
+    got[0] = '\0';
+    fd = open(out, O_RDONLY);
+    if (fd >= 0) {
+        ssize_t n = read(fd, got, sizeof got - 1);
+        got[n > 0 ? n : 0] = '\0';
+        close(fd);
+    }
+    (void)ray_test_rm_rf(tmp);
+    (void)unlink(out);
+    TEST_ASSERT_EQ_I(w, pid);
+    TEST_ASSERT(!late, "the child still ran 30 s after its start with --timeout 1 and was killed: the watchdog did not fire");
+    TEST_ASSERT(WIFEXITED(st) && WEXITSTATUS(st) == 124, got);
+    TEST_ASSERT(strstr(got, hang) && strstr(got, "ran past --timeout 1 s"), got);
+    PASS();
+}
+
+static test_result_t test_watchdog_hung_workers(void) { return watchdog_fires("hang/pool_workers"); }
+static test_result_t test_watchdog_hung_main(void)    { return watchdog_fires("hang/main_thread"); }
+#endif
+
 const test_entry_t pool_entries[] = {
 #if defined(__linux__) || defined(__APPLE__)
     { "pool/auto_all_logical_cpus", test_auto_all_logical_cpus, NULL, NULL },
@@ -2713,6 +2830,10 @@ const test_entry_t pool_entries[] = {
     { "pool/steal_forced_cursor",   test_steal_forced_cursor,   NULL, NULL },
     { "pool/poll_run_for_zero_drains_ready_event", test_poll_run_for_zero_drains_ready_event, NULL, NULL },
     { "pool/poll_run_for_positive_timeout", test_poll_run_for_positive_timeout, NULL, NULL },
+    { "pool/watchdog_hung_workers", test_watchdog_hung_workers, NULL, NULL },
+    { "pool/watchdog_hung_main",    test_watchdog_hung_main,    NULL, NULL },
+    { "hang/pool_workers",          test_hang_pool_workers,     NULL, NULL },
+    { "hang/main_thread",           test_hang_main_thread,      NULL, NULL },
 #endif
 #if defined(__linux__)
     { "pool/epoll_sel_cap_growth",  test_epoll_sel_cap_growth,  NULL, NULL },

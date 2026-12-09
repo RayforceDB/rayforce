@@ -23,10 +23,13 @@ jobs:
       - name: Deep randomized stress
         run: |
           # 10 date-derived seeds, 50k ops each, printed for reproduction.
+          # A seed test at 50k ops runs past the 600 s per-test default
+          # under ASan, so the soak runs without that limit; the job's own
+          # time limit bounds it.
           for s in $(seq 1 10); do
             echo "::group::stress seed $s"
             RAYFORCE_CORES=4 RAY_STRESS_SEED=$s RAY_STRESS_ITERS=50000 \
-              ./rayforce.test -f stress || exit 1
+              ./rayforce.test --timeout 0 -f stress || exit 1
             echo "::endgroup::"
           done
 
