@@ -32188,8 +32188,17 @@ static bool hoist_lambda_call(ray_t* e) {
     return fn && fn->type == RAY_LAMBDA;
 }
 
-/* hoist_has_do over every path the evaluator may run, an if's arms and a
- * helper's arguments too */
+/* Is `e` a call of `try`, whose body and handler the evaluator runs where
+ * they stand, as it runs an if's arms?  Judged by the function its head
+ * names (#2375). */
+static bool hoist_try_call(ray_t* e) {
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(h->i64)) return false;
+    return qfa_form_of(ray_env_get_head(h->i64)) == QFA_TRY;
+}
+
+/* hoist_has_do over every path the evaluator may run, an if's arms, a
+ * try's body and handler and a helper's arguments too */
 static bool hoist_has_do_any(ray_t* e, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 256) return false;
     ray_t** es = (ray_t**)ray_data(e);
@@ -32197,7 +32206,7 @@ static bool hoist_has_do_any(ray_t* e, int depth) {
     case HK_DO:  return e->len > 2 || hoist_has_do_any(es[1], depth + 1);
     case HK_LET: return e->len == 3 && hoist_has_do_any(es[2], depth + 1);
     case HK_IF: case HK_AND: case HK_OR: case HK_BUILTIN: break;
-    default: if (!hoist_lambda_call(e)) return false;
+    default: if (!hoist_lambda_call(e) && !hoist_try_call(e)) return false;
     }
     for (int64_t i = 1; i < e->len; i++)
         if (hoist_has_do_any(es[i], depth + 1)) return true;
@@ -32880,23 +32889,33 @@ static int hoist_do_shape(ray_t* e, ray_t* tbl) {
 }
 
 /* Does `e` hold, where the evaluator runs it (a call's argument, an `if`'s
- * condition or arm, an and/or operand, a single-form do, a let's value;
+ * condition or arm, an and/or operand, a try's body or handler, a
+ * single-form do, a let's value;
  * not a lambda, a quote or a nested query), a do each group evaluates
  * (HD_PER_GROUP)? */
-static bool hoist_holds_group_do(ray_t* e, ray_t* tbl, int depth) {
+static bool hoist_holds_group_do_in(ray_t* e, ray_t* tbl, int depth, bool stands) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 256) return false;
     ray_t** es = (ray_t**)ray_data(e);
     switch (hoist_head_kind(e)) {
     case HK_DO:
-        if (e->len > 2) return hoist_do_shape(e, tbl) == HD_PER_GROUP;
-        return hoist_holds_group_do(es[1], tbl, depth + 1);
-    case HK_LET: return e->len == 3 && hoist_holds_group_do(es[2], tbl, depth + 1);
+        /* inside a try, where no do is written in, any group's let */
+        if (e->len > 2) {
+            int shape = hoist_do_shape(e, tbl);
+            return stands ? shape != HD_ORDERED : shape == HD_PER_GROUP;
+        }
+        return hoist_holds_group_do_in(es[1], tbl, depth + 1, stands);
+    case HK_LET: return e->len == 3 && hoist_holds_group_do_in(es[2], tbl, depth + 1, stands);
     case HK_IF: case HK_AND: case HK_OR: case HK_BUILTIN: break;
-    default: if (!hoist_lambda_call(e)) return false;
+    default:
+        if (hoist_try_call(e)) stands = true;
+        else if (!hoist_lambda_call(e)) return false;
     }
     for (int64_t i = 1; i < e->len; i++)
-        if (hoist_holds_group_do(es[i], tbl, depth + 1)) return true;
+        if (hoist_holds_group_do_in(es[i], tbl, depth + 1, stands)) return true;
     return false;
+}
+static bool hoist_holds_group_do(ray_t* e, ray_t* tbl, int depth) {
+    return hoist_holds_group_do_in(e, tbl, depth, false);
 }
 
 /* Is `e` an output's `do` that each group evaluates as its direct call
@@ -32923,6 +32942,7 @@ static bool hoist_helper_holds_group_do(ray_t* e, ray_t* tbl, int depth) {
     case HK_DO: case HK_IF: case HK_AND: case HK_OR: case HK_BUILTIN: break;
     case HK_LET: return e->len == 3 && hoist_helper_holds_group_do(es[2], tbl, depth + 1);
     default:
+        if (hoist_try_call(e)) break;
         if (!hoist_lambda_call(e)) return false;
         for (int64_t i = 1; i < e->len; i++)
             if (hoist_holds_group_do(es[i], tbl, depth + 1)) return true;
