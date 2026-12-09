@@ -23813,7 +23813,7 @@ static __attribute__((noinline, cold)) ray_t* empty_if_find(ray_t* expr, ray_t* 
  * rows before a where: that kept none of them, or -1 with no where:.
  * `agg`: empty_if_one_value's.  `*one`: 2 when an `if`'s one value taken
  * reads a column, 1 when not. */
-static ray_t* select_fallback_empty_col(ray_t* expr, ray_t* src, ray_t* tbl, int64_t pre_rows, bool agg, int* one) {
+static ray_t* select_fallback_empty_col(ray_t* expr, ray_t* src, ray_t* tbl, int64_t pre_rows, bool agg, int* one, bool lone) {
     ray_t* sf = sf_sym_atom_err(expr, tbl, 0);
     if (sf) return sf;
     /* an `if` taking one arm for every row: that arm over the empty
@@ -23909,6 +23909,56 @@ static ray_t* select_fallback_empty_col(ray_t* expr, ray_t* src, ray_t* tbl, int
         } else if (col) {
             ray_release(col);
         }
+    } else if (lone && query_expr_effect_free(expr)) {
+        /* a non-element-wise output the evaluator handles still keeps the
+         * builtin's own empty type over no rows: evaluate it once over the
+         * empty columns, as the direct call and the element-wise path do,
+         * and keep a typed empty vector it yields (#2475).  The probe runs
+         * the output once, the same count the per-row pass runs it over no
+         * rows, so it only settles the type; the empty LIST stands when the
+         * probe cannot type it.  The gate is the key-purity walk the
+         * if-without-a-fallback case already probes behind, so an output it
+         * rejects is left to that pass.  Only a lone output probes: typing
+         * one a later output or clause reads would change that reader's own
+         * run over no rows, so such an output keeps its empty LIST.
+         *
+         * The probe is speculative — its result is dropped unless it is a
+         * typed empty vector — so it must leave no trace: keep the thread's
+         * last-error state and the VM's trace, pending raise and pending
+         * return and put them back, as the if-one-value and const-fold
+         * probes do. */
+        ray_error_state_t es;
+        ray_error_state_save(&es);
+        ray_t* trace0 = __VM ? __VM->trace : NULL;
+        ray_t* raise0 = __VM ? __VM->raise_val : NULL;
+        ray_t* ret0 = __VM ? __VM->return_val : NULL;
+        if (trace0) ray_retain(trace0);
+        if (raise0) ray_retain(raise0);
+        if (ret0) ray_retain(ret0);
+        ray_t* probe = empty_if_eval(expr, tbl);
+        bool typed = probe && !RAY_IS_ERR(probe) && ray_is_vec(probe) &&
+                     probe->type != RAY_LIST && ray_len(probe) == 0;
+        if (probe && !typed) { if (RAY_IS_ERR(probe)) ray_error_free(probe); else ray_release(probe); }
+        ray_error_state_restore(&es);
+        if (__VM && __VM->trace != trace0) {
+            if (__VM->trace) ray_release(__VM->trace);
+            __VM->trace = trace0;             /* takes the hold */
+            trace0 = NULL;
+        }
+        if (__VM && __VM->raise_val != raise0) {
+            if (__VM->raise_val) ray_release(__VM->raise_val);
+            __VM->raise_val = raise0;         /* takes the hold */
+            raise0 = NULL;
+        }
+        if (__VM && __VM->return_val != ret0) {
+            if (__VM->return_val) ray_release(__VM->return_val);
+            __VM->return_val = ret0;          /* takes the hold */
+            ret0 = NULL;
+        }
+        if (trace0) ray_release(trace0);
+        if (raise0) ray_release(raise0);
+        if (ret0) ray_release(ret0);
+        if (typed) return probe;
     }
     return eval_expr_per_row_impl(expr, tbl, 0);
 }
@@ -53423,6 +53473,35 @@ by_dict_done:
                                      (ray_is_atom(expr) && expr->type != -RAY_SYM));
                     bool scalar_col = false;
                     int empty_one = 0;   /* select_fallback_empty_col's one value (#2134) */
+                    /* Over no rows, this output is typed from a run over the
+                     * empty columns only when it is lone: no later output and
+                     * no clause reads its name (#2475).  Typing one a reader
+                     * sees would change that reader's own run over no rows, so
+                     * a read output keeps its empty LIST. */
+                    bool empty_lone = false;
+                    if (nrows == 0) {
+                        empty_lone = true;
+                        ray_t* myexpr = dict_elems[i + 1];
+                        for (int64_t j = 0; empty_lone && j + 1 < dict_n; j += 2) {
+                            if (j == i) continue;
+                            int64_t jk = dict_elems[j] ? dict_elems[j]->i64 : -1;
+                            if (jk == from_id) continue;
+                            bool is_clause = jk == where_id || jk == by_id || jk == take_id ||
+                                             jk == asc_id || jk == desc_id || jk == nearest_id;
+                            if (is_clause || j > i) {
+                                /* a clause, or a later output, that reads this
+                                 * output's name: typing it would change that
+                                 * reader's own run over no rows */
+                                if (expr_reads_name(dict_elems[j + 1], kid, 0)) empty_lone = false;
+                            } else if (expr_reads_name(myexpr, jk, 0)) {
+                                /* an earlier output this one reads: the earlier
+                                 * output's empty LIST stands in for its column,
+                                 * so a run over the empty columns would mistype
+                                 * this output (#2475) */
+                                empty_lone = false;
+                            }
+                        }
+                    }
                     /* A row column mixed with an aggregate in one
                      * expression: its aggregates are reduced once over
                      * the whole table before the scatter, which would
@@ -53521,7 +53600,7 @@ by_dict_done:
                                     : (whole_verb || one_value)
                                     ? eval_expr_whole_column_impl(expr, eval_tbl)
                                     : nrows == 0 ? select_fallback_empty_col(expr, expanded_src ? expanded_src : dict_elems[i + 1], eval_tbl, rowif_pre_rows,
-                                                                                 expr_agg || helper_agg, &empty_one)
+                                                                                 expr_agg || helper_agg, &empty_one, empty_lone)
                                     : (col = select_per_row_mix(expr, eval_tbl, nrows, dict_elems[i + 1], g->if_mix_one))
                                     ? col
                                     : RAY_UNLIKELY(expr->type == RAY_LIST) && (col = select_if_one_whole(expr, eval_tbl, nrows))

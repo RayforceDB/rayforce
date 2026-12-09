@@ -1,0 +1,61 @@
+;; A select or update output that is a non-element-wise call the planner
+;; leaves to the evaluator keeps the builtin's own empty type over no rows,
+;; not an empty LIST (#2475).  A shadowed `list` (or an argument that is a
+;; call) defeats lowering, so `within`, `like` and `in` reach the per-row
+;; fallback; over no rows that pass runs nothing and gave an empty LIST.
+;; The output is now evaluated once over the empty columns, as the direct
+;; call and the element-wise path do, and its typed empty vector stands.
+;; An output with an effect still does not probe (no row runs the effect),
+;; and an output whose own value is a LIST stays a LIST.
+
+(set T3 (table [x] (list [1 2 3])))
+(set T0 (take T3 0))
+
+;; within, the issue's repro: over no rows B8, as the direct call is.
+(type (within (at T0 'x) ((fn [a b] [4 6]) 2 5))) -- 'B8
+(type (at (select {r: (do (let list (fn [a b] [4 6])) (within x (list 2 5))) from: T0}) 'r)) -- 'B8
+(at (select {r: (do (let list (fn [a b] [4 6])) (within x (list 2 5))) from: T0}) 'r) -- []
+(type (at (update {r: (do (let list (fn [a b] [4 6])) (within x (list 2 5))) from: T0}) 'r)) -- 'B8
+
+;; An argument that is a call, not only a shadowed `list`.
+(type (at (select {r: (do (let f (fn [] [2 5])) (within x (f))) from: T0}) 'r)) -- 'B8
+
+;; like and in reach the same fallback and keep B8 too.
+(type (at (select {r: (do (let s (fn [] "a*")) (like (as 'STR x) (s))) from: T0}) 'r)) -- 'B8
+(type (at (select {r: (do (let c (fn [] [2 5])) (in x (c))) from: T0}) 'r)) -- 'B8
+
+;; A where: that keeps none of the rows is the same no-rows case.
+(type (at (select {r: (do (let list (fn [a b] [4 6])) (within x (list 2 5))) from: T3 where: (> x 100)}) 'r)) -- 'B8
+(at (select {r: (do (let list (fn [a b] [4 6])) (within x (list 2 5))) from: T3 where: (> x 100)}) 'r) -- []
+
+;; Over rows the output is unchanged: the shadowed `list` is [4 6], so
+;; `within x [4 6]` is all false; like and in answer as they do alone.
+(at (select {r: (do (let list (fn [a b] [4 6])) (within x (list 2 5))) from: T3}) 'r) -- [false false false]
+(at (select {r: (do (let s (fn [] "a*")) (like (as 'STR x) (s))) from: T3}) 'r) -- [false false false]
+(at (select {r: (do (let c (fn [] [2 5])) (in x (c))) from: T3}) 'r) -- [false true false]
+
+;; No regression: a plain column is still I64 over no rows (element-wise
+;; route), and an output whose own value is a LIST stays a LIST.
+(type (at (select {r: x from: T0}) 'r)) -- 'I64
+(type (at (select {r: (do (let z 0) (enlist x)) from: T0}) 'r)) -- 'LIST
+
+;; An output with an effect is not probed at all (the effect gate), so its
+;; effect runs once, through the per-row pass, as on dev -- not twice, and
+;; not zero times.
+(set cnt 0)
+(select {r: (do (set cnt (+ cnt 1)) (let list (fn [a b] [4 6])) (within x (list 2 5))) from: T0})
+cnt -- 1
+
+;; An output that reads an earlier output is not lone: the earlier output's
+;; empty LIST stands in for its column, so the reader keeps its own empty
+;; LIST (dev's answer), not a type a run over that LIST would give. Over rows
+;; this twin raises type, which no rows do not (#2052, #2135, #2475).
+(type (at (select {b: (as 'STR x) r: (if (> x 1) (sum b) 0) from: T0}) 'r)) -- 'LIST
+(at (select {b: (as 'STR x) r: (if (> x 1) (sum b) 0) from: T0}) 'r) -- ()
+;; An output a later output reads is not lone either, so it keeps its LIST.
+(type (at (select {r: (do (let list (fn [a b] [4 6])) (within x (list 2 5))) q: (count r) from: T0}) 'r)) -- 'LIST
+
+;; In an update over no rows a lone builtin-call output types the same as in
+;; a select, while an update's `if` keeps its empty LIST: both in one update.
+(type (at (update {r: (do (let list (fn [a b] [4 6])) (within x (list 2 5))) s: (if (> x 1) (reverse x) (reverse x)) from: T0}) 'r)) -- 'B8
+(type (at (update {r: (do (let list (fn [a b] [4 6])) (within x (list 2 5))) s: (if (> x 1) (reverse x) (reverse x)) from: T0}) 's)) -- 'LIST
