@@ -1,0 +1,27 @@
+;; A membership's collection that names no output is read alone, as the
+;; direct call reads it, whatever outputs stand before it: an output beside
+;; it would read the collection as rows and raise its length (#2469).  An
+;; output answers the same beside a neighbour as alone (#1989).
+(set T (table [b s k] (list [1 2 3 4] ['q 'q 'z 'q] [1 1 2 2])))
+(set T0 (select {from: T where: (> b 99)}))
+
+;; the issue's rows: the nest raises the direct call's type, alone or beside
+(select {r: (in 'q (where (in 'q (distinct (where (in 'q (distinct s))))))) from: T}) !- type
+(select {w: b r: (in 'q (where (in 'q (distinct (where (in 'q (distinct s))))))) from: T}) !- type
+(in 'q (where (in 'q (distinct (where (in 'q (distinct (at T 's)))))))) !- type
+(select {w: b r: (in 'q (where (in 'q (distinct s)))) from: T}) !- type
+(select {w: s r: (in 'q (where (in 'q (distinct s)))) from: T where: (> b 1)}) !- type
+
+;; a collection of another length beside an output: the value, as alone
+(at (select {r: (in 'q (distinct s)) from: T}) 'r) -- [true true true true]
+(at (select {w: b r: (in 'q (distinct s)) from: T}) 'r) -- [true true true true]
+(at (select {w: s r: (not-in 'z (distinct s)) from: T}) 'r) -- [false false false false]
+(at (select {w: b r: (in 'q (distinct s)) from: T where: (> b 1)}) 'r) -- [true true true]
+(in 'q (distinct (at T 's))) -- true
+
+;; over no rows, the nest raises as alone
+(select {w: b r: (in (first s) (where (in 'q (distinct s)))) from: T0}) !- type
+(select {r: (in (first s) (where (in 'q (distinct s)))) from: T0}) !- type
+
+;; a collection naming an output is still read beside it
+(at (select {w: s r: (in 'q w) from: T}) 'r) -- [true true true true]

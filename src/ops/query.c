@@ -38516,20 +38516,13 @@ static ray_t* in_atom_member(in_atom_ctx_t* x, ray_t* (*mf)(ray_t*, ray_t*), ray
     /* `c` names no output, so one that runs no code of the user's and has
      * no effect is read with no output beside it: a row output there gave
      * its length to a collection of another length, which raised (#2386).
-     * One that raises alone is read beside the outputs before it, as
-     * before, so the query's error is the one it raised.  A membership
-     * nested in `c` is read as before while `c` is, so a nest of them is
-     * read again at most once in all, not once a level. */
+     * One that raises alone raises that error, the one it raises with no
+     * output before it and as the direct call (#2469, #1989).  A membership
+     * nested in `c` is read as before while `c` is. */
     bool alone = !g_in_alone && !alias && !x->update && in_output_before(x, upto) && !in_runs_user(c, x->tbl) &&
                  query_text_effect_free(c);
     if (alone) g_in_alone = true;
     ray_t* r = in_atom_select(x, in_atom_where(x, NULL), alone ? 0 : upto, hid, c);
-    if (alone && r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "cancel") != 0 && strcmp(ray_err_code(r), "oom") != 0) {
-        ray_error_free(r);
-        ray_clear_error_trace();
-        ray_error_clear();
-        r = in_atom_select(x, in_atom_where(x, NULL), upto, hid, c);
-    }
     if (alone) g_in_alone = false;
     if (!r || RAY_IS_ERR(r)) return r ? r : ray_error("oom", NULL);
     ray_t* rows = ray_table_col(r, hid);
