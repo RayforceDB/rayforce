@@ -43,7 +43,8 @@ N -- 1
 ;; and so is a nest of them: the clauses before it are no output, in the
 ;; query and in the select that reads the collection
 (select {r: (in 'q (where (in 'q (distinct (where (in 'q (distinct s))))))) from: T}) !- type
-(select {w: b r: (in 'q (where (in 'q (distinct (where (in 'q (distinct s))))))) from: T}) !- length
+;; beside an output the nest raises the error it raises alone (issue 2469)
+(select {w: b r: (in 'q (where (in 'q (distinct (where (in 'q (distinct s))))))) from: T}) !- type
 (at (select {from: T r: (in true (enlist (in 'q (distinct s))))}) 'r) -- [true true true true]
 (at (select {from: T w: b r: (in true (enlist (in 'q (distinct s))))}) 'r) -- [true true true true]
 (at (select {from: T where: (> b 1) w: b r: (in true (enlist (in 'q (distinct s))))}) 'r) -- [true true true]

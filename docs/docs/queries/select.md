@@ -1050,7 +1050,12 @@ has an effect or runs a lambda that is not written in place keeps its answer. So
 collection of another length than the rows, the membership of an atom in it being one value:
 over `s` `['q 'q 'z 'q]`, `(select {w: b r: (in 'q (distinct s)) from: T})` gives
 `[true true true true]` for `r`, as without `w: b`, where it raised `length`
-([#2386](https://github.com/RayforceDB/rayforce/issues/2386)). A lambda that
+([#2386](https://github.com/RayforceDB/rayforce/issues/2386)). One that raises
+alone raises that error beside the outputs too, as the direct call does:
+beside `w: b`, `(in 'q (where (in 'q (distinct s))))` raises `type`, over
+rows and over none, where it raised `length` over rows and answered an
+empty column over none
+([#2469](https://github.com/RayforceDB/rayforce/issues/2469)). A lambda that
 captures values of the function that made it is taken in the same class
 when every value it captures (the names its body reads from the function
 that made it) is an atom, each written into the twin as that value
