@@ -1,0 +1,97 @@
+;; A global bound to a special form under a dotted name is that form in a
+;; query, as a flat global of the form is and as the name is outside a query
+;; (#2189).  `(set ns.Xdo do)` makes `ns` the dict {Xdo: <do>}; the member
+;; holds the form, so `(ns.Xdo stmts v)` runs its statements once per query,
+;; not once per row.  `(set ns {Xdo: do})` holds the symbol `do`, which is
+;; the form as a head; it answers the same.  A nested dict is reached too.
+(set t (table [v] (list [1 2 3 4])))
+
+;; do under a dotted name: the statement runs once (cnt 1), not per row (4)
+(set ns.Xdo do)
+(do (set cnt 0) (at (select {r: (ns.Xdo (set cnt (+ cnt 1)) v) from: t}) 'r)) -- [1 2 3 4]
+(do (set cnt 0) (at (select {r: (ns.Xdo (set cnt (+ cnt 1)) v) from: t}) 'r) cnt) -- 1
+;; as a head outside a query it is `do`
+(ns.Xdo 1 2) -- 2
+
+;; the dict-literal spelling holds the symbol `do`; the same answer
+(set ns {Xdo: do})
+(do (set cnt 0) (at (select {r: (ns.Xdo (set cnt (+ cnt 1)) v) from: t}) 'r) cnt) -- 1
+(ns.Xdo 1 2) -- 2
+
+;; a nested dict
+(set deep {a: {Xdo: do}})
+(do (set cnt 0) (at (select {r: (deep.a.Xdo (set cnt (+ cnt 1)) v) from: t}) 'r) cnt) -- 1
+
+;; other forms under a dotted name
+(set m.iff if)
+(at (select {r: (m.iff (> v 2) 100 200) from: t}) 'r) -- [200 200 100 100]
+(set p.aa and)
+(at (select {r: (p.aa (> v 1) (> v 2)) from: t}) 'r) -- [false false true true]
+
+;; a dotted member that is not a form keeps its own meaning, per element
+(set ns3.f +)
+(at (select {r: (ns3.f v 10) from: t}) 'r) -- [11 12 13 14]
+(set ns4.g (fn [a b] 7))
+(at (select {r: (ns4.g v 1) from: t}) 'r) -- [7 7 7 7]
+
+;; a dict global with no form member does not disturb a plain query
+(set cfg {lo: 2 hi: 3})
+(at (select {from: t where: (> v 1)}) 'v) -- [2 3 4]
+
+;; the flat `do` is untouched
+(do 1 2) -- 2
+
+;; the dotted alias is found however the flat aliases pack: a flat alias
+;; bound after the dotted dict global does not take its name (#2189 audit)
+(set ns.Xdo do)
+(set myif if)
+(do (set cnt 0) (at (select {r: (ns.Xdo (set cnt (+ cnt 1)) v) from: t}) 'r) cnt) -- 1
+
+;; a fresh global bound to {Xdo: do}, read after a query has settled the
+;; listing, moves the builtin epoch so the query re-reads it
+(count (select {r: (+ v 1) from: t})) -- 4
+(set fresh {Xdo: do})
+(do (set cnt 0) (at (select {r: (fresh.Xdo (set cnt (+ cnt 1)) v) from: t}) 'r) cnt) -- 1
+
+;; a name bound in a frame whose first segment is the alias's hides it, so
+;; the member the binding holds is the head, as the direct call reads it
+(set ns.Mif if)
+(set lam (fn [a b c] 99))
+(set D99 {Mif: lam})
+(set t2 (table [v g] (list [1 2 3 4] ['p 'q 'p 'q])))
+;; a helper parameter
+(set H2 (fn [ns v] (ns.Mif (> v 2) 1 0)))
+(H2 D99 [1 2 3 4]) -- 99
+(at (select {r: (H2 D99 v) from: t2}) 'r) -- [99 99 99 99]
+(at (update {r: (H2 D99 v) from: t2}) 'r) -- [99 99 99 99]
+(at (select {r: (H2 D99 v) from: t2 by: g}) 'r) -- [99 99]
+;; a lambda written in the query
+(at (select {r: ((fn [ns] (ns.Mif (> v 2) 1 0)) D99) from: t2}) 'r) -- [99 99 99 99]
+(at (update {r: ((fn [ns] (ns.Mif (> v 2) 1 0)) D99) from: t2}) 'r) -- [99 99 99 99]
+(at (select {r: ((fn [ns] (ns.Mif (> v 2) 1 0)) D99) from: t2 by: g}) 'r) -- [99 99]
+;; the flat spelling of ns before an output still hides, as a flat alias does
+(at (select {r: (H2 D99 v) from: t2 where: (> v 1)}) 'r) -- [99 99 99]
+
+;; a form nested at any depth of dicts is found, the name resolved by its
+;; path through the evaluator at plan time, so the statement runs once
+(set d8 {a: {a: {a: {a: {a: {a: {a: {a: {Xdo: do}}}}}}}}})
+(do (set cnt 0) (at (select {r: (d8.a.a.a.a.a.a.a.a.Xdo (set cnt (+ cnt 1)) v) from: t}) 'r) cnt) -- 1
+(set d9 {a: {a: {a: {a: {a: {a: {a: {a: {a: {Xdo: do}}}}}}}}}})
+(do (set cnt 0) (at (select {r: (d9.a.a.a.a.a.a.a.a.a.Xdo (set cnt (+ cnt 1)) v) from: t}) 'r) cnt) -- 1
+(at (select {r: (d9.a.a.a.a.a.a.a.a.a.Xdo 0 v) from: t}) 'r) -- [1 2 3 4]
+
+;; an output's name hides a dotted alias whose first segment it is, as a
+;; later output reads it: ns.Mif is the output ns's member, not the global
+(set ns.Mif if)
+(set lam (fn [a b c] 99))
+(at (select {ns: (first (list {Mif: lam})) r: (ns.Mif (> v 2) 1 0) from: t}) 'r) -- [99 99 99 99]
+;; a let of the first segment leaves ns.Mif to the let (its eval through the
+;; global is tracked by #2463): the query is not rewritten to the global form
+(at (select {r: (do (let ns (first (list {Mif: lam}))) (ns.Mif (> v 2) 1 0)) from: t}) 'r) -- [0 0 1 1]
+
+;; a flat alias is not hidden by an output or a clause key of its name, so
+;; its answer stays exactly as without the dotted pass (#2189)
+(set Mif if)
+(at (select {Mif: v r: (Mif (> v 2) 1 0) from: t}) 'r) -- [0 0 1 1]
+(set from do)
+(do (set cnt 0) (at (select {r: (from (set cnt (+ cnt 1)) v) from: t}) 'r) cnt) -- 1

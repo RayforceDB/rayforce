@@ -188,13 +188,34 @@ static inline bool qfa_none(void) {
  * are aliases: those keep their own meaning wherever the expression is.
  * One flag per alias of g_qfa, so every alias bound fits; `full` (a walk
  * too deep, or no room for the flags) plans the expression as written. */
-typedef struct { uint8_t inl[64]; uint8_t* kept; bool full; } qfa_keep_t;
+/* `b`/`nb` hold the names a frame of the query binds (a let, a lambda's
+ * parameters, an output), so a dotted head whose first segment is one is
+ * left to that binding, not read as the global of the dotted name (#2189);
+ * `bfull` (too many to list) leaves every dotted head as written. */
+typedef struct { uint8_t inl[64]; uint8_t* kept; int64_t b[48]; int32_t nb; bool full, bfull; } qfa_keep_t;
 static void qfa_keep_init(qfa_keep_t* k) {
-    k->full = false;
+    k->full = false; k->bfull = false; k->nb = 0;
     k->kept = g_qfa_n <= (int32_t)sizeof k->inl ? k->inl : (uint8_t*)ray_sys_alloc((size_t)g_qfa_n);
     if (!k->kept) { k->kept = k->inl; k->full = true; return; }
     memset(k->kept, 0, g_qfa_n <= (int32_t)sizeof k->inl ? sizeof k->inl : (size_t)g_qfa_n);
 }
+/* Is `id` a name a frame of the query binds? */
+static bool qfa_name_bound(const qfa_keep_t* k, int64_t id) {
+    if (k->bfull) return true;
+    for (int32_t i = 0; i < k->nb; i++) if (k->b[i] == id) return true;
+    return false;
+}
+/* Record `id` as a frame binding for a dotted head's first-segment check
+ * only, without hiding a flat alias of that name: an output binds a name a
+ * later output reads, hiding a dotted head whose first segment it is, but it
+ * does not hide a flat alias (#2189). */
+static void qfa_keep_bind_dotted(qfa_keep_t* k, int64_t id) {
+    if (qfa_name_bound(k, id)) return;
+    if (k->nb < (int32_t)(sizeof k->b / sizeof k->b[0])) k->b[k->nb++] = id;
+    else k->bfull = true;
+}
+static const int64_t* select_clause_ids(void);
+static bool select_clause_key(const int64_t* rid, int64_t kid);
 static void qfa_keep_free(qfa_keep_t* k) {
     if (k->kept != k->inl) ray_sys_free(k->kept);
 }
@@ -202,11 +223,14 @@ static void qfa_keep_free(qfa_keep_t* k) {
  * global alias as a call's head, in a helper too (#2070). */
 static _Thread_local ray_t* g_qfa_tbl;
 static void qfa_keep_add(qfa_keep_t* k, int64_t id) {
-    for (int32_t i = 0; i < g_qfa_n; i++) {
-        if (g_qfa[i].alias != id) continue;
-        k->kept[i] = 1;
-        return;
+    /* record the bound name for a dotted head's first-segment check (#2189) */
+    if (!qfa_name_bound(k, id)) {
+        if (k->nb < (int32_t)(sizeof k->b / sizeof k->b[0])) k->b[k->nb++] = id;
+        else k->bfull = true;
     }
+    /* a flat alias of this name keeps its own meaning wherever bound */
+    for (int32_t i = 0; i < g_qfa_n; i++)
+        if (g_qfa[i].alias == id) k->kept[i] = 1;
 }
 static void qfa_keep_syms(qfa_keep_t* k, ray_t* v) {
     if (!v) return;
@@ -218,6 +242,17 @@ static void qfa_keep_syms(qfa_keep_t* k, ray_t* v) {
 static void qfa_keep_walk(qfa_keep_t* k, ray_t* e, int depth) {
     if (!e || depth > 256) { k->full = true; return; }
     if (e->type == RAY_DICT) {
+        /* an output's name hides a dotted head whose first segment it is, as
+         * a later output reads it (#2189), but hides no flat alias; a clause
+         * key (from:, where:, by:, take:) hides nothing */
+        ray_t* ks = ray_dict_keys(e);
+        if (ks && ks->type == RAY_SYM) {
+            const int64_t* cid = select_clause_ids();
+            for (int64_t i = 0; i < ks->len; i++) {
+                int64_t kid = ray_read_sym(ray_data(ks), i, RAY_SYM, ks->attrs);
+                if (!select_clause_key(cid, kid)) qfa_keep_bind_dotted(k, kid);
+            }
+        }
         ray_t* vs = ray_dict_vals(e);
         if (vs && vs->type == RAY_LIST)
             for (int64_t i = 0; i < vs->len; i++) qfa_keep_walk(k, ((ray_t**)ray_data(vs))[i], depth + 1);
@@ -235,13 +270,40 @@ static void qfa_keep_walk(qfa_keep_t* k, ray_t* e, int depth) {
     for (int64_t i = 0; i < e->len; i++) qfa_keep_walk(k, es[i], depth + 1);
 }
 
-/* The form a head names, or -1. */
+/* The form a head names, or -1.  A flat name is a form by the global the
+ * listing found; a dotted name (ns.Xdo) is resolved here, once, by its path
+ * through the evaluator's lookup with the frames the query sees — a column,
+ * a lexical local, a let, a parameter or an output of its first segment
+ * leaves it to that binding (#2189). */
 static int64_t qfa_head_form(ray_t* h, const qfa_keep_t* k) {
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || k->full) return -1;
     for (int32_t i = 0; i < g_qfa_n; i++)
-        if (g_qfa[i].alias == h->i64)
-            return k->kept[i] || ray_env_get_local(h->i64) || ray_env_has_lexical_local(h->i64) ||
-                   (g_qfa_tbl && ray_table_has_col(g_qfa_tbl, h->i64)) ? -1 : g_qfa[i].form;
+        if (g_qfa[i].alias == h->i64) {
+            bool hid = k->kept[i] || ray_env_get_local(h->i64) || ray_env_has_lexical_local(h->i64) ||
+                       (g_qfa_tbl && ray_table_has_col(g_qfa_tbl, h->i64));
+            return hid ? -1 : g_qfa[i].form;
+        }
+    if (ray_sym_is_dotted(h->i64)) {
+        const int64_t* segs;
+        if (ray_sym_segs(h->i64, &segs) < 1) return -1;
+        int64_t seg0 = segs[0], full = h->i64;
+        /* the whole name as a column, or the first segment — the dict the
+         * name resolves through — bound by a column, a local or a frame */
+        if (qfa_name_bound(k, seg0) || qfa_name_bound(k, full) ||
+            ray_env_get_local(seg0) || ray_env_has_lexical_local(seg0) ||
+            ray_env_get_local(full) || ray_env_has_lexical_local(full) ||
+            (g_qfa_tbl && (ray_table_has_col(g_qfa_tbl, seg0) || ray_table_has_col(g_qfa_tbl, full))))
+            return -1;
+        ray_t* v = ray_env_get(full);                /* the path through the global dict */
+        int kf = qfa_form_of(v);
+        /* a member written as the form's name holds the symbol, not the
+         * function (`{Xdo: do}`); it is that form as a head (#2189) */
+        if (kf < 0 && v && v->type == -RAY_SYM) kf = qfa_form_of(ray_env_get_global(v->i64));
+        if (kf < 0) return -1;
+        /* quote, and and or are a form only while their own name holds it */
+        if (kf >= QFA_QUOTE && qfa_form_of(ray_env_get_global(g_qfa_ids[kf])) != kf) return -1;
+        return g_qfa_ids[kf];
+    }
     return -1;
 }
 
@@ -34602,9 +34664,45 @@ static __attribute__((noinline)) ray_t* ray_select_forms(ray_t** args, int64_t n
 
 /* A global is bound to a form: the query is planned with the forms written
  * in when it names one (qfa_query_mentions). */
+/* Does a call in `e` have a dotted head that the global path makes a form?
+ * A dotted head is the only way a global under a dotted name reaches a query
+ * as a form, so the alias pass runs only for one whose first segment is a
+ * global dict and whose path holds a form (#2189) — a dotted non-form name
+ * stops at the first segment and the query plans without the pass.  One walk
+ * of the query's calls, short on the first such head. */
+static bool query_dotted_form_head(ray_t* e, int depth) {
+    if (!e || depth > 64) return false;
+    if (e->type == RAY_DICT) {
+        ray_t* vs = ray_dict_vals(e);
+        for (int64_t i = 0; vs && vs->type == RAY_LIST && i < vs->len; i++)
+            if (query_dotted_form_head(((ray_t**)ray_data(vs))[i], depth + 1)) return true;
+        return false;
+    }
+    if (e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && ray_sym_is_dotted(h->i64)) {
+        const int64_t* segs;
+        if (ray_sym_segs(h->i64, &segs) >= 1) {
+            ray_t* root = ray_env_get_global(segs[0]);
+            if (root && root->type == RAY_DICT) {   /* stop here when it is not a global dict */
+                ray_t* v = ray_env_get(h->i64);
+                int kf = qfa_form_of(v);
+                if (kf < 0 && v && v->type == -RAY_SYM) kf = qfa_form_of(ray_env_get_global(v->i64));
+                if (kf >= 0) return true;
+            }
+        }
+    }
+    for (int64_t i = 0; i < e->len; i++)
+        if (query_dotted_form_head(es[i], depth + 1)) return true;
+    return false;
+}
+
 static __attribute__((noinline, cold)) ray_t* ray_select_qfa(ray_t** args, int64_t n) {
-    if (n == 1 && args[0] && qfa_count_slow() > 0 && qfa_query_mentions(args[0]))
-        return ray_select_aliased(args, n);
+    if (n == 1 && args[0]) {
+        qfa_count_slow();
+        if (qfa_query_mentions(args[0])) return ray_select_aliased(args, n);
+    }
     return ray_select_forms(args, n);
 }
 
@@ -34656,7 +34754,7 @@ ray_t* ray_select(ray_t** args, int64_t n) {
     bool was = plan_oom_begin();
     ray_t* outer = g_query_clauses;
     g_query_clauses = n == 1 ? args[0] : NULL;
-    ray_t* r = RAY_UNLIKELY(!qfa_none()) ? ray_select_qfa(args, n) : ray_select_forms(args, n);
+    ray_t* r = RAY_UNLIKELY(!qfa_none() || (n == 1 && args[0] && query_dotted_form_head(args[0], 0))) ? ray_select_qfa(args, n) : ray_select_forms(args, n);
     g_query_clauses = outer;
     return plan_oom_end(r, was);
 }
@@ -57929,8 +58027,10 @@ static __attribute__((noinline)) ray_t* ray_update_forms(ray_t** args, int64_t n
 
 /* ray_select_qfa for an update. */
 static __attribute__((noinline, cold)) ray_t* ray_update_qfa(ray_t** args, int64_t n) {
-    if (n == 1 && args[0] && qfa_count_slow() > 0 && qfa_query_mentions(args[0]))
-        return ray_update_aliased(args, n);
+    if (n == 1 && args[0]) {
+        qfa_count_slow();
+        if (qfa_query_mentions(args[0])) return ray_update_aliased(args, n);
+    }
     return ray_update_forms(args, n);
 }
 
@@ -57938,7 +58038,7 @@ ray_t* ray_update(ray_t** args, int64_t n) {
     bool was = plan_oom_begin();
     ray_t* outer = g_query_clauses;
     g_query_clauses = n == 1 ? args[0] : NULL;
-    ray_t* r = RAY_UNLIKELY(!qfa_none()) ? ray_update_qfa(args, n) : ray_update_forms(args, n);
+    ray_t* r = RAY_UNLIKELY(!qfa_none() || (n == 1 && args[0] && query_dotted_form_head(args[0], 0))) ? ray_update_qfa(args, n) : ray_update_forms(args, n);
     g_query_clauses = outer;
     return plan_oom_end(r, was);
 }
