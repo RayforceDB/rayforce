@@ -23341,7 +23341,8 @@ static __attribute__((noinline, cold)) ray_t* empty_if_subst(ray_t* e, ray_t* ps
 
 /* The `if` of one value an output over no rows holds where the per-row
  * pass, reading no row, neither raises nor answers it (#2198): an argument
- * of an elementwise builtin's call, whose other arguments have no effect,
+ * of an elementwise builtin's call, or of such a call in an argument, at
+ * any depth (#2242), whose other arguments have no effect,
  * or the body of a helper the planner does not write in place (one with
  * an effect), read with its arguments in place.  The output is then
  * evaluated once over the empty columns, as the direct call evaluates it.
@@ -23350,31 +23351,63 @@ static __attribute__((noinline, cold)) ray_t* empty_if_subst(ray_t* e, ray_t* ps
  * `*held`: the helper's body in place, the caller's to release;
  * `*nofb`: the `if` has no fallback. */
 static __attribute__((noinline, cold)) ray_t* empty_if_find(ray_t* expr, ray_t* src, ray_t* tbl, bool agg,
-                                                            ray_t** isrc, int* rest, ray_t** held, bool* nofb) {
+                                                            ray_t** isrc, int* rest, ray_t** held, bool* nofb,
+                                                            int depth) {
+    if (!expr || expr->type != RAY_LIST || (expr->attrs & ATTR_QUOTED) || expr->len < 2 || depth > 16) return NULL;
     ray_t** es = (ray_t**)ray_data(expr);
     if (rw_call_kind(expr, tbl) == RW_CALL_BUILTIN) {
         ray_t* fn = ray_env_get_head(es[0]->i64);
         if (!fn || !(fn->attrs & RAY_FN_ATOMIC)) return NULL;
+        ray_t** ss = src && src->type == RAY_LIST && !(src->attrs & ATTR_QUOTED) && src->len == expr->len
+                   ? (ray_t**)ray_data(src) : es;
         int64_t k = -1;
         bool nf = false;
+        /* or deeper: an argument that is such a call itself, or a helper
+         * with an effect (#2242) */
+        ray_t* deep = NULL;
+        ray_t* deep_src = NULL;
+        ray_t* deep_held = NULL;
+        bool deep_nf = false;
         for (int64_t i = 1; i < expr->len; i++) {
             ray_t* x = es[i];
             if (!x || x->type != RAY_LIST) continue;
             bool one = empty_if_one_value(x, tbl, agg);
             bool none = !one && empty_if_no_fallback(x, tbl, agg);
-            if (!one && !none) continue;
-            if (k >= 0) return NULL;
+            ray_t* d = NULL;
+            ray_t* dsrc = NULL;
+            ray_t* dheld = NULL;
+            bool dnf = false;
+            if (!one && !none) {
+                d = empty_if_find(x, ss[i], tbl, agg, &dsrc, rest, &dheld, &dnf, depth + 1);
+                if (!d) continue;
+            }
+            if (k >= 0) {
+                if (dheld) ray_release(dheld);
+                if (deep_held) ray_release(deep_held);
+                return NULL;
+            }
             k = i;
-            nf = none;
+            nf = d ? dnf : none;
+            deep = d;
+            deep_src = dsrc;
+            deep_held = dheld;
+            deep_nf = dnf;
         }
         if (k < 0) return NULL;
-        ray_t** ss = src && src->type == RAY_LIST && !(src->attrs & ATTR_QUOTED) && src->len == expr->len
-                   ? (ray_t**)ray_data(src) : es;
         for (int64_t i = 1; i < expr->len; i++) {
             if (i == k) continue;
-            if (!query_expr_effect_free(es[i])) return NULL;
+            if (!query_expr_effect_free(es[i])) {
+                if (deep_held) ray_release(deep_held);
+                return NULL;
+            }
             if (!expr_reads_no_column(ss[i], tbl)) *rest |= 1;
             if (expr_refs_row_column(ss[i], tbl)) *rest |= 2;
+        }
+        if (deep) {
+            *isrc = deep_src;
+            *held = deep_held;
+            *nofb = deep_nf;
+            return deep;
         }
         ray_t* s = ss[k];
         *isrc = s && s->type == RAY_LIST && s->len == es[k]->len &&
@@ -23444,7 +23477,7 @@ static ray_t* select_fallback_empty_col(ray_t* expr, ray_t* src, ray_t* tbl, int
             /* one level down, or a helper's body, or no fallback (#2198) */
             ray_t* isrc = NULL;
             iff = empty_if_no_fallback(expr, tbl, agg) ? (nofb = true, expr)
-                : empty_if_find(expr, src, tbl, agg, &isrc, &rest, &held, &nofb);
+                : empty_if_find(expr, src, tbl, agg, &isrc, &rest, &held, &nofb, 0);
             src = isrc ? isrc : expr;
             /* without a fallback only the error moves: an output with an
              * effect is left as it was, which runs none of it */
