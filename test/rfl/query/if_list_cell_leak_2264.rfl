@@ -1,0 +1,40 @@
+;; #2264: an if with an arm that gives a cell of a LIST column, which the
+;; plan leaves to the evaluator for a second run of the query
+
+(set T (table [k v l] (list ['a 'a 'b 'c 'c] [1 2 3 4 5] (list [1 2] "two" 'three 0N [7 8 9]))))
+(set F (fn [x] (first x)))
+
+;; an aggregate of such an if of one value reads the direct call's value:
+;; it counts the rows only beside an arm that reads them (#2144)
+(at (update {p: (first (if true (first l) 0)) from: T where: (> v 1)}) 'p) -- ["" "t" "t" "t" "t"]
+(at (update {p: (first (if true (F l) 2.5)) from: T where: (> v 1)}) 'p) -- ["" "t" "t" "t" "t"]
+(at (select {p: (first (if true (first l) [0])) from: T where: (> v 1)}) 'p) -- ["t"]
+(at (select {p: (first (if (> (sum v) 0) (first l) 0)) from: T where: (> v 1)}) 'p) -- ["t"]
+(at (select {p: (count (if (> (sum v) 0) (first l) 0)) from: T where: (> v 1)}) 'p) -- [3]
+(at (select {p: (count (if true (first l) v)) from: T where: (> v 1)}) 'p) -- [4]
+(set P (table [k v l] (list ['a 'a 'b 'c 'c] [1 2 3 4 5] (list [1 2] [3] 'three 0N [7 8 9]))))
+(at (select {p: (count (if true (first l) "q")) from: P where: (> v 1)}) 'p) -- [1]
+(at (select {p: (count (if false 'x (F l))) from: P where: (> v 1)}) 'p) -- [1]
+
+;; the second run keeps nothing: live memory stays flat over repeated
+;; queries, where it grew by 64 bytes a query or more
+(set MF (fn [q n] (do (set i 0) (while (< i n) (do (try (q 0) (fn [e] 0)) (set i (+ i 1)))) (at (.sys.mem) 'bytes-allocated))))
+(set QS (fn [x] (select {p: (if true (first l) "q") from: T})))
+(set QW (fn [x] (select {p: (if true (first l) v) from: T where: (> v 1)})))
+(set QU (fn [x] (update {p: (if true (first l) "q") from: T})))
+(set QV (fn [x] (update {p: (if true (first l) v) from: T where: (> v 1)})))
+(set GROW (fn [q] (do (set a (MF q 1000)) (- (MF q 1000) a))))
+(< (GROW QS) 16384) -- true
+(< (GROW QW) 16384) -- true
+(< (GROW QU) 16384) -- true
+(< (GROW QV) 16384) -- true
+
+;; the value such an if binds for the call around it has a private id: a
+;; column or a global named #ic0 beside it reads its own value
+(set TC (update {l: (concat (list "two") (list [5] 'x)) from: (table [v #ic0] (list [1 2 3] [10 20 30]))}))
+(at (select {p: (+ #ic0 (count (if true (first l) v))) from: TC}) 'p) -- [13 23 33]
+(at (update {p: (+ #ic0 (count (if true (first l) v))) from: TC where: (> v 1)}) 'p) -- [0Nl 22 32]
+(set #ic0 100)
+(at (select {p: (+ #ic0 (count (if true (first l) v))) from: (select {v: v l: l from: TC})}) 'p) -- [103]
+;; beside a let of a do, whose hidden names are private ids too
+(at (select {p: (do (let q (sum v)) (+ q (count (if true (first l) v)))) from: TC}) 'p) -- [9]

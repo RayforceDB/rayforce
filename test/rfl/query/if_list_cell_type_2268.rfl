@@ -7,6 +7,8 @@
 ;; value of the other text type); any other such cell raises type, in
 ;; every clause and statement.  A cell no row takes is not read, and every
 ;; cell read rightly keeps its answer.
+;; #2264: a cell a row takes that the fill does not read is now the
+;; direct call's: its value, or the length or type error it raises.
 
 (set T (table [k v l] (list ['a 'a 'b 'c 'c] [1 2 3 4 5] (list [1 2] "two" 'three 0N [7 8 9]))))
 (set U (table [k v l] (list ['a 'a 'b] [1 2 3] (list [5] 'three "two"))))
@@ -16,23 +18,23 @@
 
 ;; #2268: both arms a cell, a condition per row: the pair was planned as
 ;; BOOL and the fill read "two" as booleans
-(select {p: (if (> v 2) (first l) (first l)) from: T where: (> v 1)}) !- type
-(update {p: (if (> v 2) (first l) (first l)) from: T where: (> v 1)}) !- type
+(at (select {p: (if (> v 2) (first l) (first l)) from: T where: (> v 1)}) 'p) -- ["two" "two" "two" "two"]
+(at (update {p: (if (> v 2) (first l) (first l)) from: T where: (> v 1)}) 'p) -- ["" "two" "two" "two" "two"]
 (update {p: (if (> v 2) (first l) (first l)) from: T by: k}) !- type
 (select {p: (if (== k 'a) (last l) (F l)) from: T}) !- length
 
 ;; a cell of another type than the if's: a number in a SYM if ended the
 ;; process, a vector in a STR if read its bytes as text
-(select {p: (if true (first l) 'x) from: W}) !- type
-(update {p: (if true (first l) 'x) from: W}) !- type
-(select {p: (if true (first l) "q") from: T}) !- type
-(select {p: (if GT (F l) "q") from: (do (set GT true) T)}) !- type
+(at (select {p: (if true (first l) 'x) from: W}) 'p) -- [2.5]
+(at (update {p: (if true (first l) 'x) from: W}) 'p) -- [2.5 2.5 2.5 2.5]
+(at (select {p: (if true (first l) "q") from: T}) 'p) -- [1 2]
+(at (select {p: (if GT (F l) "q") from: (do (set GT true) T)}) 'p) -- [1 2]
 (select {p: (if (> v 2) (first l) 'x) from: W}) !- type
 
 ;; a cell that is itself a LIST as long as the table is a cell, not a lag
 ;; of the column: its pointers were read as numbers
-(select {p: (if true (first l) 0) from: X}) !- type
-(update {p: (if true (first l) 0) from: X}) !- type
+(at (select {p: (if true (first l) 0) from: X}) 'p) -- (list 1 'a "b")
+(at (update {p: (if true (first l) 0) from: X}) 'p) -- (list 1 'a "b")
 (at (select {p: (if true (lag l) 0) from: X}) 'p) -- (list null (list 1 'a "b") 2)
 
 ;; a cell the fill reads rightly keeps its answer
@@ -83,7 +85,7 @@
 (at (select {p: (if (> v 1) 'x (first l)) from: S2}) 'p) -- ['abcdefghijklmnopqrs 'x]
 
 ;; 2.5 in an I64 if was read as 2
-(select {p: (if true (first l) 0) from: W}) !- type
+(at (select {p: (if true (first l) 0) from: W}) 'p) -- [2.5]
 
 ;; a cell no row takes is not read, nor run: it sets no row count, as
 ;; (if true 0 (first v)) gives (#2270)
@@ -96,23 +98,23 @@
 
 ;; in a clause or a statement a readable cell answers as before, and any
 ;; other raises type as in an output
-(at (select {from: U where: (< v (if true (first l) 0))}) 'v) -- [1 2 3]
-(count (select {from: U where: (< v (if true (first l) 0))})) -- 3
-(at (update {v: 0 from: U where: (< v (if true (first l) 0))}) 'v) -- [0 0 0]
-(at (delete {from: U where: (< v (if true (first l) 0))}) 'v) -- []
-(at (select {s: (sum v) from: U by: (if true (first l) 0)}) 's) -- [6]
+(at (select {from: U where: (< v (if true (first l) 0))}) 'v) !- length
+(count (select {from: U where: (< v (if true (first l) 0))})) !- length
+(at (update {v: 0 from: U where: (< v (if true (first l) 0))}) 'v) !- length
+(at (delete {from: U where: (< v (if true (first l) 0))}) 'v) !- length
+(at (select {s: (sum v) from: U by: (if true (first l) 0)}) 's) !- length
 (select {from: W where: (== 'x (if true (first l) 'x))}) !- type
 (count (select {from: W where: (== 'x (if true (first l) 'x))})) !- type
 (delete {from: W where: (== 'x (if true (first l) 'x))}) !- type
-(select {s: (sum v) from: W by: (if true (first l) 'x)}) !- type
+(value (select {s: (sum v) from: W by: (if true (first l) 'x)})) -- (list [2.5] [10])
 ;; a key over such an if is not taken again row by row
-(select {s: (sum v) from: W by: (type (if true (first l) v))}) !- type
+(value (select {s: (sum v) from: W by: (type (if true (first l) v))})) -- (list ['f64] [10])
 (at (select {s: (sum v) from: U by: (type (if true (first l) v))}) 's) -- [6]
 
 ;; an effect in the condition: the select raises, and the effect runs once
 (set GT true)
 (set N 0)
-(select {from: U where: (== (if (do (set N (+ N 1)) GT) (last l) v) (if true (last l) v))}) !- type
+(at (select {from: U where: (== (if (do (set N (+ N 1)) GT) (last l) v) (if true (last l) v))}) 'v) -- [1 2 3]
 N -- 1
 
 ;; an inner if in an arm no row takes does not read its cell, at any
@@ -124,7 +126,7 @@ N -- 1
 (at (update {q: (if (> v 2) (if true (first l) 7) 0) from: W where: (< v 3)}) 'q) -- [0 0 0Nl 0Nl]
 (count (select {from: W where: (== 0 (if (> v 9) (if GT (first l) 7) 0))})) -- 4
 ;; and one a row takes raises, as the if alone does
-(select {q: (if (> v 2) (if true (first l) 7) 0) from: W}) !- type
+(at (select {q: (if (> v 2) (if true (first l) 7) 0) from: W}) 'q) -- [0.0 0.0 2.5 2.5]
 
 ;; a cell no row takes is not read, however the conditions combine: in Z
 ;; (> v 1) and (< v 2) and the like hold for some row, never the same one
@@ -143,17 +145,18 @@ N -- 1
 (count (select {from: Z where: (== 7 (if (> v 2) 0 (> v 1) (first l) 7))})) -- 1
 (count (select {n: (count v) from: Z by: (if (> v 2) 0 (> v 1) (first l) 7)})) -- 2
 ;; a row that takes the cell through every if raises, as the direct call reads it
-(select {q: (if (> v 3) 0 (> v 2) (first l) 7) from: Z}) !- type
-(select {q: (if (> v 2) 0 (+ 0 (if (> v 0) (first l) 7))) from: Z}) !- type
-(select {q: (if (> v 2) (sum (if (> v 3) (first l) 7)) 0) from: Z}) !- type
+(at (select {q: (if (> v 3) 0 (> v 2) (first l) 7) from: Z}) 'q) -- [7.0 2.5 0.0]
+(at (select {q: (if (> v 2) 0 (+ 0 (if (> v 0) (first l) 7))) from: Z}) 'q) -- [2.5 0.0 0.0]
+(at (select {q: (if (> v 2) (sum (if (> v 3) (first l) 7)) 0) from: Z}) 'q) -- [0.0 16.5 16.5]
 ;; an untaken one-text vector in a SYM if is not read
 (set S3 (table [v l] (list [1 2] (list ["two"] 7))))
 (at (select {p: (if (> v 5) (first l) 'x) from: S3}) 'p) -- ['x 'x]
 
-;; the cell in place of a row no if takes leaves the output's null mark,
-;; and so a by: key's group order, as on dev
+;; a by: key with such a cell is the direct call over the table: its groups
+;; come in the order dev gives the same key with the cell's arm written as
+;; 7, where dev gave [0 7] [7 3]
 (set Y (update {l: (concat (list 5) (list 7 'x [3 4])) from: (table [k v] (list ['a 'b 'b 'c] [1 2 3 4]))}))
-(value (select {s: (sum v) from: Y by: (if (> v 2) 0 (+ 0 (if (> v 2) (first l) 7)))})) -- (list [0 7] [7 3])
+(value (select {s: (sum v) from: Y by: (if (> v 2) 0 (+ 0 (if (> v 2) (first l) 7)))})) -- (list [7 0] [3 7])
 
 ;; a value the plan shares is read under each consumer's reach: a let name,
 ;; a lambda's formal and a helper's argument holding such an if, read by two
@@ -161,19 +164,19 @@ N -- 1
 (set U (table [v l] (list [1 2 3] (list [5] [6] [7]))))
 (set U2 (table [v l] (list [1 2 3] (list [2.5] [6] [7]))))
 (at (select {q: (let x (+ 1 (if (> v 2) (first l) 7)) (+ (if (< v 2) x 0) (if (> v 2) x 0))) from: U}) 'q) -- [8 0 6]
-(select {q: (let x (+ 1 (if (> v 2) (first l) 7)) (+ (if (< v 2) x 0) (if (> v 2) x 0))) from: U2}) !- type
+(select {q: (let x (+ 1 (if (> v 2) (first l) 7)) (+ (if (< v 2) x 0) (if (> v 2) x 0))) from: U2}) !- length
 (at (select {q: (let x (+ 1 (if (> v 2) (first l) 7)) (+ (if (< v 2) x 0) (if (== v 2) x 0))) from: U2}) 'q) -- [8 8 0]
 (at (select {q: (let x (+ 1 (if (> v 2) (first l) 7)) (if (< v 2) (+ (sum x) x) 0)) from: U}) 'q) -- [30 0 0]
 (select {q: (let x (+ 1 (if (> v 2) (first l) 7)) (if (< v 2) (+ (sum x) x) 0)) from: U2}) !- length
 (at (select {q: (let x (+ 1 (if (> v 5) (first l) 7)) (if (< v 2) (+ (sum x) x) 0)) from: U2}) 'q) -- [32 0 0]
 (set F2 (fn [x w] (+ (if (< w 2) x 0) (if (> w 2) x 0))))
 (at (select {q: (F2 (+ 1 (if (> v 2) (first l) 7)) v) from: U}) 'q) -- [8 0 6]
-(select {q: (F2 (+ 1 (if (> v 2) (first l) 7)) v) from: U2}) !- type
+(select {q: (F2 (+ 1 (if (> v 2) (first l) 7)) v) from: U2}) !- length
 (set F3 (fn [x w] (+ (if (< w 2) x 0) (if (== w 2) x 0))))
 (at (select {q: (F3 (+ 1 (if (> v 2) (first l) 7)) v) from: U2}) 'q) -- [8 8 0]
 (set G2 (fn [x c] (if c x 0)))
 (at (select {q: (let x (+ 1 (if (> v 2) (first l) 7)) (+ (G2 x (< v 2)) (G2 x (> v 2)))) from: U}) 'q) -- [8 0 6]
-(select {q: (let x (+ 1 (if (> v 2) (first l) 7)) (+ (G2 x (< v 2)) (G2 x (> v 2)))) from: U2}) !- type
+(select {q: (let x (+ 1 (if (> v 2) (first l) 7)) (+ (G2 x (< v 2)) (G2 x (> v 2)))) from: U2}) !- length
 (at (select {q: (let x (+ 1 (if (> v 2) (first l) 7)) (+ (G2 x (< v 2)) (G2 x (== v 2)))) from: U2}) 'q) -- [8 8 0]
 (at (select {q: (let x (+ 1 (if (> v 2) (first l) 7)) (+ (G2 (sum x) (< v 2)) (G2 x (> v 2)))) from: U}) 'q) -- [22 0 6]
 
@@ -192,9 +195,9 @@ N -- 1
 (at (select {p: (let a0 (+ 1 (if (> v 2) (first l) 7)) (let a1 (+ (if (< v 3) a0 0) (+ (if (< v 2) a0 0) (+ (if (> v 0) a0 0) (if (!= v 3) a0 0)))) (let a2 (+ (if (< v 3) a1 0) (+ (if (< v 2) a1 0) (+ (if (> v 0) a1 0) (if (!= v 3) a1 0)))) (let a3 (+ (if (< v 3) a2 0) (+ (if (< v 2) a2 0) (+ (if (> v 0) a2 0) (if (!= v 3) a2 0)))) (let a4 (+ (if (< v 3) a3 0) (+ (if (< v 2) a3 0) (+ (if (> v 0) a3 0) (if (!= v 3) a3 0)))) (let a5 (+ (if (< v 3) a4 0) (+ (if (< v 2) a4 0) (+ (if (> v 0) a4 0) (if (!= v 3) a4 0)))) (let a6 (+ (if (< v 3) a5 0) (+ (if (< v 2) a5 0) (+ (if (> v 0) a5 0) (if (!= v 3) a5 0)))) a6))))))) from: U}) 'p) -- [32768 5832 6]
 (at (select {p: (let a0 (+ 1 (if (> v 2) (first l) 7)) (let a1 (+ (if (< v 3) a0 0) (+ (if (< v 2) a0 0) (if (> v 0) a0 0))) (let a2 (+ (if (< v 3) a1 0) (+ (if (< v 2) a1 0) (if (> v 0) a1 0))) (let a3 (+ (if (< v 3) a2 0) (+ (if (< v 2) a2 0) (if (> v 0) a2 0))) (let a4 (+ (if (< v 3) a3 0) (+ (if (< v 2) a3 0) (if (> v 0) a3 0))) (let a5 (+ (if (< v 3) a4 0) (+ (if (< v 2) a4 0) (if (> v 0) a4 0))) (let a6 (+ (if (< v 3) a5 0) (+ (if (< v 2) a5 0) (if (> v 0) a5 0))) (let a7 (+ (if (< v 3) a6 0) (+ (if (< v 2) a6 0) (if (> v 0) a6 0))) a7)))))))) from: U}) 'p) -- [17496 1024 6]
 ;; a cell one reader's rows take raises, as that reader alone does
-(select {p: (let a0 (+ 1 (if (> v 2) (first l) 7)) (let a1 (+ (if (< v 3) a0 0) (+ (if (< v 2) a0 0) (+ (if (> v 0) a0 0) (+ (if (!= v 3) a0 0) (if (< v 4) a0 0))))) (let a2 (+ (if (< v 3) a1 0) (+ (if (< v 2) a1 0) (+ (if (> v 0) a1 0) (+ (if (!= v 3) a1 0) (if (< v 4) a1 0))))) (let a3 (+ (if (< v 3) a2 0) (+ (if (< v 2) a2 0) (+ (if (> v 0) a2 0) (+ (if (!= v 3) a2 0) (if (< v 4) a2 0))))) (let a4 (+ (if (< v 3) a3 0) (+ (if (< v 2) a3 0) (+ (if (> v 0) a3 0) (+ (if (!= v 3) a3 0) (if (< v 4) a3 0))))) (let a5 (+ (if (< v 3) a4 0) (+ (if (< v 2) a4 0) (+ (if (> v 0) a4 0) (+ (if (!= v 3) a4 0) (if (< v 4) a4 0))))) a5)))))) from: U2}) !- type
+(select {p: (let a0 (+ 1 (if (> v 2) (first l) 7)) (let a1 (+ (if (< v 3) a0 0) (+ (if (< v 2) a0 0) (+ (if (> v 0) a0 0) (+ (if (!= v 3) a0 0) (if (< v 4) a0 0))))) (let a2 (+ (if (< v 3) a1 0) (+ (if (< v 2) a1 0) (+ (if (> v 0) a1 0) (+ (if (!= v 3) a1 0) (if (< v 4) a1 0))))) (let a3 (+ (if (< v 3) a2 0) (+ (if (< v 2) a2 0) (+ (if (> v 0) a2 0) (+ (if (!= v 3) a2 0) (if (< v 4) a2 0))))) (let a4 (+ (if (< v 3) a3 0) (+ (if (< v 2) a3 0) (+ (if (> v 0) a3 0) (+ (if (!= v 3) a3 0) (if (< v 4) a3 0))))) (let a5 (+ (if (< v 3) a4 0) (+ (if (< v 2) a4 0) (+ (if (> v 0) a4 0) (+ (if (!= v 3) a4 0) (if (< v 4) a4 0))))) a5)))))) from: U2}) !- length
 ;; a stand-in holds for the values made from it alone: another column,
 ;; or the where: before it, is shared as on dev
 (flip (value (select {a: (if (< v 2) (+ 0 (if (> v 2) (first l) 7)) 0) b: (let b0 (+ 1 v) (let b1 (+ (if (> v 0) b0 0) (if (> v 1) b0 0)) (let b2 (+ (if (> v 0) b1 0) (if (> v 1) b1 0)) (let b3 (+ (if (> v 0) b2 0) (if (> v 1) b2 0)) (let b4 (+ (if (> v 0) b3 0) (if (> v 1) b3 0)) (let b5 (+ (if (> v 0) b4 0) (if (> v 1) b4 0)) (let b6 (+ (if (> v 0) b5 0) (if (> v 1) b5 0)) (let b7 (+ (if (> v 0) b6 0) (if (> v 1) b6 0)) (let b8 (+ (if (> v 0) b7 0) (if (> v 1) b7 0)) (let b9 (+ (if (> v 0) b8 0) (if (> v 1) b8 0)) (let b10 (+ (if (> v 0) b9 0) (if (> v 1) b9 0)) (let b11 (+ (if (> v 0) b10 0) (if (> v 1) b10 0)) b11)))))))))))) from: U2}))) -- (list [7 2] [0 6144] [0 8192])
-(at (select {a: (let a0 (+ 1 (if (> v 2) (first l) 7)) (let a1 (+ (if (< v 3) a0 0) (if (< v 2) a0 0)) (let a2 (+ (if (< v 3) a1 0) (if (< v 2) a1 0)) (let a3 (+ (if (< v 3) a2 0) (if (< v 2) a2 0)) (let a4 (+ (if (< v 3) a3 0) (if (< v 2) a3 0)) (let a5 (+ (if (< v 3) a4 0) (if (< v 2) a4 0)) (let a6 (+ (if (< v 3) a5 0) (if (< v 2) a5 0)) (let a7 (+ (if (< v 3) a6 0) (if (< v 2) a6 0)) (let a8 (+ (if (< v 3) a7 0) (if (< v 2) a7 0)) (let a9 (+ (if (< v 3) a8 0) (if (< v 2) a8 0)) (let a10 (+ (if (< v 3) a9 0) (if (< v 2) a9 0)) (let a11 (+ (if (< v 3) a10 0) (if (< v 2) a10 0)) a11)))))))))))) from: U2 where: (> (if (< v 2) (+ 0 (if (> v 2) (first l) 7)) 0) -1)}) 'a) -- [16384 8 0]
-(count (select {a: (let a0 (+ 1 (if (> v 2) (first l) 7)) (let a1 (+ (if (< v 3) a0 0) (if (< v 2) a0 0)) (let a2 (+ (if (< v 3) a1 0) (if (< v 2) a1 0)) (let a3 (+ (if (< v 3) a2 0) (if (< v 2) a2 0)) (let a4 (+ (if (< v 3) a3 0) (if (< v 2) a3 0)) (let a5 (+ (if (< v 3) a4 0) (if (< v 2) a4 0)) (let a6 (+ (if (< v 3) a5 0) (if (< v 2) a5 0)) (let a7 (+ (if (< v 3) a6 0) (if (< v 2) a6 0)) (let a8 (+ (if (< v 3) a7 0) (if (< v 2) a7 0)) (let a9 (+ (if (< v 3) a8 0) (if (< v 2) a8 0)) (let a10 (+ (if (< v 3) a9 0) (if (< v 2) a9 0)) (let a11 (+ (if (< v 3) a10 0) (if (< v 2) a10 0)) a11)))))))))))) from: U2 where: (> (if (< v 2) (+ 0 (if (> v 2) (first l) 7)) 0) -1)})) -- 3
+(at (select {a: (let a0 (+ 1 (if (> v 2) (first l) 7)) (let a1 (+ (if (< v 3) a0 0) (if (< v 2) a0 0)) (let a2 (+ (if (< v 3) a1 0) (if (< v 2) a1 0)) (let a3 (+ (if (< v 3) a2 0) (if (< v 2) a2 0)) (let a4 (+ (if (< v 3) a3 0) (if (< v 2) a3 0)) (let a5 (+ (if (< v 3) a4 0) (if (< v 2) a4 0)) (let a6 (+ (if (< v 3) a5 0) (if (< v 2) a5 0)) (let a7 (+ (if (< v 3) a6 0) (if (< v 2) a6 0)) (let a8 (+ (if (< v 3) a7 0) (if (< v 2) a7 0)) (let a9 (+ (if (< v 3) a8 0) (if (< v 2) a8 0)) (let a10 (+ (if (< v 3) a9 0) (if (< v 2) a9 0)) (let a11 (+ (if (< v 3) a10 0) (if (< v 2) a10 0)) a11)))))))))))) from: U2 where: (> (if (< v 2) (+ 0 (if (> v 2) (first l) 7)) 0) -1)}) 'a) !- length
+(count (select {a: (let a0 (+ 1 (if (> v 2) (first l) 7)) (let a1 (+ (if (< v 3) a0 0) (if (< v 2) a0 0)) (let a2 (+ (if (< v 3) a1 0) (if (< v 2) a1 0)) (let a3 (+ (if (< v 3) a2 0) (if (< v 2) a2 0)) (let a4 (+ (if (< v 3) a3 0) (if (< v 2) a3 0)) (let a5 (+ (if (< v 3) a4 0) (if (< v 2) a4 0)) (let a6 (+ (if (< v 3) a5 0) (if (< v 2) a5 0)) (let a7 (+ (if (< v 3) a6 0) (if (< v 2) a6 0)) (let a8 (+ (if (< v 3) a7 0) (if (< v 2) a7 0)) (let a9 (+ (if (< v 3) a8 0) (if (< v 2) a8 0)) (let a10 (+ (if (< v 3) a9 0) (if (< v 2) a9 0)) (let a11 (+ (if (< v 3) a10 0) (if (< v 2) a10 0)) a11)))))))))))) from: U2 where: (> (if (< v 2) (+ 0 (if (> v 2) (first l) 7)) 0) -1)})) !- length

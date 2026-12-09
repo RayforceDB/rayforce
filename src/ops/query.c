@@ -8584,7 +8584,15 @@ static ray_t* eval_query_bound(ray_t* where_expr, ray_t* tbl) {
     return result;
 }
 
-static ray_t* eval_where_mask(ray_t* where_expr, ray_t* tbl, const char* label) {
+static __attribute__((noinline, cold)) ray_t* if_cell_direct(ray_t* expr, ray_t* tbl);
+/* `cell`: the plan left an `if` of a LIST column's cell in `where_expr` to
+ * the evaluator (g->if_cell_left): its direct call (if_cell_direct). */
+static ray_t* eval_where_mask_c(ray_t* where_expr, ray_t* tbl, const char* label, bool cell) {
+    ray_t* cm = RAY_UNLIKELY(cell) && !table_has_parted_columns(tbl) ? if_cell_direct(where_expr, tbl) : NULL;
+    if (cm) {
+        if (RAY_IS_ERR(cm)) return cm;
+        return ray_where_mask_coerce(cm, ray_table_nrows(tbl), label);
+    }
     ray_t* etbl = tbl;
     if (table_has_parted_columns(tbl)) {
         etbl = parted_flatten_expr_cols(where_expr, tbl);
@@ -8612,6 +8620,10 @@ static ray_t* eval_where_mask(ray_t* where_expr, ray_t* tbl, const char* label) 
     return ray_where_mask_coerce(mask, ray_table_nrows(tbl), label);
 }
 
+static ray_t* eval_where_mask(ray_t* where_expr, ray_t* tbl, const char* label) {
+    return eval_where_mask_c(where_expr, tbl, label, false);
+}
+
 static ray_op_t* compile_where_predicate(ray_graph_t* g, ray_t* tbl,
                                          ray_t* where_expr,
                                          const char* label,
@@ -8628,7 +8640,7 @@ static ray_op_t* compile_where_predicate(ray_graph_t* g, ray_t* tbl,
         return NULL;
     }
 
-    ray_t* mask = eval_where_mask(where_expr, tbl, label);
+    ray_t* mask = eval_where_mask_c(where_expr, tbl, label, g->if_cell_left);
     if (!mask || RAY_IS_ERR(mask)) {
         if (out_err) *out_err = mask ? mask :
             ray_error("domain", "%s: WHERE predicate evaluation failed", label);
@@ -8920,6 +8932,7 @@ static bool expr_has_collection_concat(ray_t* expr, ray_t* tbl) {
     if (concat || helper) {
         if (!tbl) return true;
         ray_graph_t* g = ray_graph_new(tbl);
+        if (g) g->if_cell_catch = true;   /* compiled, never run: as an output's plan */
         if (!g) return true;
         ray_op_t* op = compile_expr_dag(g, expr);
         bool collection = !op || (concat && op->opcode != OP_CONCAT);
@@ -9043,6 +9056,7 @@ static bool hidden_agg_arg_declines(ray_t* arg, ray_t* tbl) {
                  !(arg->type == -RAY_SYM && !(arg->attrs & ATTR_QUOTED) && !tbl_has_col(tbl, arg->i64))))
         return false;
     ray_graph_t* g = ray_graph_new(tbl);
+    if (g) g->if_cell_catch = true;   /* compiled, never run: as an output's plan */
     if (!g) return false;
     bool declined = !compile_agg_arg_dag(g, arg) && !g->compile_err;
     ray_graph_free(g);
@@ -9057,6 +9071,7 @@ static bool hidden_agg_arg_declines(ray_t* arg, ray_t* tbl) {
  * evaluation error stands. */
 static ray_t* nested_agg_compile_err(ray_t* expr, ray_t* tbl) {
     ray_graph_t* g = ray_graph_new(tbl);
+    if (g) g->if_cell_catch = true;   /* compiled, never run: as an output's plan */
     if (!g) return ray_error("oom", NULL);
     ray_op_t* op = compile_expr_dag(g, expr);
     /* an `if` refused only for a condition that is one value per group:
@@ -9819,6 +9834,7 @@ static bool expr_is_sym_concat_pair(ray_t* e, ray_t* tbl) {
         ray_env_has_lexical_local(h->i64)) return false;
     if (!head_is_builtin_binary(ray_env_get(h->i64), (ray_binary_fn)ray_concat_fn)) return false;
     ray_graph_t* g = ray_graph_new(tbl);
+    if (g) g->if_cell_catch = true;   /* compiled, never run: as an output's plan */
     if (!g) return false;
     bool sym = false;
     for (int64_t i = 1; i < 3 && !sym; i++) sym = concat_text_operand_sym(g, es[i], tbl, 0);
@@ -10904,6 +10920,7 @@ static __attribute__((noinline)) bool substr_call_whole_of(ray_t* expr, ray_t* t
     if (!(text_rows ? same : per_row) || !query_expr_effect_free(ae[1]) ||
         !query_expr_effect_free(ae[2]) || !query_expr_effect_free(ae[3])) return false;
     ray_graph_t* g = ray_graph_new(tbl);
+    if (g) g->if_cell_catch = true;   /* compiled, never run: as an output's plan */
     if (!g) return false;
     bool whole = !text_rows || compile_expr_dag(g, ae[1]) != NULL;
     for (int k = 0; k < 2 && whole; k++)
@@ -10954,6 +10971,7 @@ static int is_whole_column_projection(ray_t* expr, ray_t* tbl) {
     if (head_sym < 0) return 0;
     if (fn && fn->type == RAY_LAMBDA) {
         ray_graph_t* g = ray_graph_new(tbl);
+        if (g) g->if_cell_catch = true;   /* compiled, never run: as an output's plan */
         if (!g) return 0;
         ray_op_t* op = compile_expr_dag(g, expr);
         ray_op_ext_t* ext = op && op->opcode == OP_CONST ? find_ext(g, op->id) : NULL;
@@ -10974,6 +10992,7 @@ static int is_whole_column_projection(ray_t* expr, ray_t* tbl) {
          * forces fallback, but evaluate collection concat once. Compilation
          * only inspects types/literals; it does not run user expressions. */
         ray_graph_t* g = ray_graph_new(tbl);
+        if (g) g->if_cell_catch = true;   /* compiled, never run: as an output's plan */
         if (!g) return 0;
         ray_op_t* op = compile_expr_dag(g, expr);
         int whole = 0;
@@ -12143,6 +12162,7 @@ static bool expr_reads_no_column(ray_t* expr, ray_t* tbl) {
  * per-group eval fallback so `distinct` sees each group's slice. */
 static bool expr_is_constant_collection(ray_t* expr, ray_t* tbl, bool* lowered) {
     ray_graph_t* g = ray_graph_new(tbl);
+    if (g) g->if_cell_catch = true;   /* compiled, never run: as an output's plan */
     if (!g) { g_plan_oom = true; return false; }
     ray_op_t* op = compile_expr_dag(g, expr);
     /* a plan it could not build for lack of memory is no argument it
@@ -12340,6 +12360,7 @@ static bool expr_dag_result_is_temporal(ray_t* expr, ray_t* tbl) {
     if (expr_literal_is_temporal(expr)) return true;
 
     ray_graph_t* pg = ray_graph_new(tbl);
+    if (pg) pg->if_cell_catch = true;   /* compiled, never run: as an output's plan */
     if (!pg) return false;
 
     ray_op_t* op = compile_expr_dag(pg, expr);
@@ -12457,6 +12478,7 @@ static int is_group_dag_agg_expr_dag_safe(ray_t* expr, ray_t* tbl, ray_t** out_e
         /* an atom's membership read as one row: each group's own (#2238) */
         if (RAY_UNLIKELY(in_by_one_row_call(agg_arg))) return 0;
         ray_graph_t* g = ray_graph_new(tbl);
+        if (g) g->if_cell_catch = true;   /* compiled, never run: as an output's plan */
         if (!g) { *out_err = ray_error("oom", NULL); return 0; }
 #ifdef DEBUG
         bool inject = g_group_dag_probe_fail_target > 0 &&
@@ -12490,6 +12512,7 @@ static bool group_agg_arg_has_no_node(ray_t* expr, ray_t* tbl) {
     if (simplify_agg_idiom(expr, tbl, &op, &sarg)) arg = sarg;
     if (!arg || arg->type != RAY_LIST) return false;
     ray_graph_t* g = ray_graph_new(tbl);
+    if (g) g->if_cell_catch = true;   /* compiled, never run: as an output's plan */
     if (!g) return false;
     bool none = !compile_agg_arg_dag(g, arg);
     ray_t* err = graph_take_compile_err(g);
@@ -18873,6 +18896,7 @@ static ray_t* derived_key_over_values_al(ray_t* by_expr, ray_t* tbl, ray_t* col,
  * runs), 0 when it does not compile. */
 static int8_t select_proj_type(ray_t* e, ray_t* tbl) {
     ray_graph_t* g = ray_graph_new(tbl);
+    if (g) g->if_cell_catch = true;   /* compiled, never run: as an output's plan */
     if (!g) return 0;
     ray_op_t* op = compile_expr_dag(g, e);
     int8_t t = op ? op->out_type : 0;
@@ -21421,6 +21445,7 @@ static bool query_expr_reads_rows_on(ray_t* expr, ray_t* tbl) {
             /* The planner inlines what it can; a helper it cannot lower
              * yields row data when it was given row data. */
             ray_graph_t* g = ray_graph_new(tbl);
+            if (g) g->if_cell_catch = true;   /* compiled, never run: as an output's plan */
             if (!g) return false;
             ray_op_t* op = compile_expr_dag(g, expr);
             bool reads_rows = op && !op_tree_is_scalar(g, op->id);
@@ -21437,6 +21462,7 @@ static bool query_expr_reads_rows_on(ray_t* expr, ray_t* tbl) {
         for (int i = 0; i < cache->n; i++)
             if (cache->exprs[i] == expr) return cache->reads_rows[i];
     ray_graph_t* g = ray_graph_new(tbl);
+    if (g) g->if_cell_catch = true;   /* compiled, never run: as an output's plan */
     if (!g) return false;
     ray_op_t* op = compile_expr_dag(g, expr);
     bool reads_rows = op && !op_tree_is_scalar(g, op->id);
@@ -22856,10 +22882,34 @@ static bool rw_if_mix_left(ray_t* e, ray_t* tbl) {
     ray_t* x = edge_skip_unwrap(e, 0);   /* the planner reads first and last by name */
     if (!x) return false;
     ray_graph_t* g = ray_graph_new(tbl);
+    if (g) g->if_cell_catch = true;   /* compiled, never run: as an output's plan */
     bool mix = g && !compile_expr_dag(g, x) && g->if_mix_one && !g->if_mix_group;
     if (g) ray_graph_free(g);
     ray_release(x);
     return mix;
+}
+
+static ray_t* update_by_text_as(ray_t* v, int8_t t);
+static bool expr_reads_list_col(ray_t* e, ray_t* tbl, int depth);
+/* `out`, the value of the `if` `e` over a LIST column's cell (#2264) whose
+ * rows took one arm only, `other` the arm none took.  The direct call reads
+ * both arms, and its `if` gives a symbol beside a string as the string:
+ * (if (> [1 2] 2) "q" 'x) is ["x" "x"].  So a symbol `out` is a string when
+ * `other`, without an effect, gives a string.  Cold: only such an `if`
+ * comes here.  Owned. */
+static __attribute__((noinline, cold)) ray_t* rw_if_text_other(ray_t* e, ray_t* out, ray_t* other,
+                                                              rw_ctx_t* c, int depth) {
+    int8_t ot = ray_is_atom(out) ? (int8_t)-out->type : out->type;
+    if (ot != RAY_SYM || !expr_reads_list_col(e, c->tbl, 0) || !rw_pure(other, c->tbl, 0)) return out;
+    ray_t* ov = rw_value(other, c, depth + 1);
+    if (!ov) return out;
+    if (RAY_IS_ERR(ov)) { rw_swallow(ov); return out; }
+    int8_t vt = ray_is_atom(ov) ? (int8_t)-ov->type : ov->type;
+    ray_release(ov);
+    if (vt != RAY_STR) return out;
+    ray_t* cv = update_by_text_as(out, RAY_STR);
+    ray_release(out);
+    return cv;
 }
 
 /* The `if` chain `e` from its pair `i` on, over the rows `reach` marks (the
@@ -22952,6 +23002,8 @@ static ray_t* rw_chain(ray_t* e, int64_t i, const uint8_t* reach, rw_ctx_t* c, i
     }
     g_if_mix.rowarm--;
     scratch_free(thdr);
+    if (RAY_UNLIKELY(n == 4 && (!sel_t || !sel_f)) && out && !RAY_IS_ERR(out))
+        out = rw_if_text_other(e, out, sel_t ? es[3] : es[2], c, depth);
     return out;
 }
 
@@ -23186,11 +23238,18 @@ static __attribute__((noinline)) ray_t* rw_one_value(ray_t* e, ray_t* out) {
 static ray_t* rw_value(ray_t* e, rw_ctx_t* c, int depth) {
     ray_graph_t* g = ray_graph_new(c->tbl);
     if (!g) return ray_error("oom", NULL);
+    /* `e`'s own plan, whatever the query around it met (#2264): an `if`
+     * in it with a cell of a LIST column the plan does not read is read
+     * below, piece by piece; `e` has no effect */
+    uint32_t sv = ray_if_cell_decline;
+    ray_if_cell_decline = 0;
+    g->if_cell_catch = true;
     ray_op_t* op = compile_expr_dag(g, e);
     ray_t* out = NULL;
     if (op) {
         op = ray_optimize(g, op);
         out = op ? rw_force(ray_execute(g, op)) : NULL;
+        if (RAY_UNLIKELY(g->if_cell) && ray_if_cell_is(out)) { ray_error_free(out); out = NULL; }
     } else {
         ray_t* cerr = graph_take_compile_err(g);
         /* not compiled for lack of memory: oom, not another route's
@@ -23198,6 +23257,7 @@ static ray_t* rw_value(ray_t* e, rw_ctx_t* c, int depth) {
         if (cerr && strcmp(ray_err_code(cerr), "oom") == 0) out = cerr;
         else if (cerr) ray_error_free(cerr);
     }
+    ray_if_cell_decline = sv;
     ray_graph_free(g);
     /* A value of no row the plan gives as one element is one value when
      * the evaluator's is an atom, decided from the value rather than from
@@ -23311,6 +23371,7 @@ static ray_t* rw_if_mix_err(ray_t* e, ray_t* tbl) {
      * read as "no refusal", the per-row pass boxed the cells the planner
      * would have refused. */
     ray_graph_t* g = ray_graph_new(tbl);
+    if (g) g->if_cell_catch = true;   /* compiled, never run: as an output's plan */
     if (!g) return ray_error("oom", NULL);
     ray_t* err = NULL;
     if (!compile_expr_dag(g, e) && g->compile_err &&
@@ -23542,7 +23603,15 @@ static void zero_row_col_names(ray_t* e, ray_t* tbl, int64_t* syms, int* n, int 
 
 
 static bool update_if_reads_row(ray_t* e, ray_t* tbl, int depth);
-static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* dag_declined, ray_t* mask);
+/* One output of an update by: over its groups (update_eval_on_impl):
+ * `declined`, the planner declined it for a group, and so would for the
+ * next; `cell`, what it declined was an `if` with an arm that gives a cell
+ * of a LIST column (ray_if, #2264), with `text` the text type the planner
+ * gave that `if` from its other arm (RAY_SYM, RAY_STR), else 0; `one`,
+ * the cell the plan met is one value of a type the plan does not hold
+ * (ray_if_cell_one), which the evaluator reads whole, as the plan would. */
+typedef struct { bool declined; bool cell; bool one; int8_t text; } update_decl_t;
+static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_decl_t* dag_declined, ray_t* mask);
 
 /* Does an `if` in `e` have a condition naming a column of `tbl`, in it or
  * in a call in it, outside a quoted form?  With the output's aggregates
@@ -23774,6 +23843,238 @@ static __attribute__((noinline, cold)) ray_t* select_if_one_whole(ray_t* expr, r
 }
 
 static ray_t* agg_if_one_whole(ray_t* e, ray_t* tbl, int64_t nrows);
+
+/* The output `expr` of a select its evaluator reads (a neighbour, or one
+ * of its `if`s, left the plan), alone over `tbl`, when it holds an `if`
+ * with an arm that gives a cell of a LIST column (#2264): its own plan, so
+ * that its answer is the one it gives alone, whatever its neighbours.
+ * 0: it holds none, or its plan declines for another reason: the
+ * evaluator; 1: *out, owned, is its plan's value or error; 2: its plan
+ * does not read such a cell, or it has an effect: the direct call.
+ * Cold: only a select whose plan holds such an `if` asks. */
+static __attribute__((noinline, cold)) int select_cell_plan(ray_t* expr, ray_t* tbl, ray_t** out) {
+    *out = NULL;
+    if (!expr || expr->type != RAY_LIST || !tbl || tbl->type != RAY_TABLE) return 0;
+    /* such an `if` in a helper's argument: the helper's body in place */
+    ray_t* inl = NULL;
+    if (!rw_has_if(expr, tbl, 0)) {
+        inl = query_inline_helpers(expr, tbl);
+        if (!inl || RAY_IS_ERR(inl) || inl == expr || !rw_has_if(inl, tbl, 0)) {
+            if (inl && !RAY_IS_ERR(inl)) ray_release(inl);
+            return 0;
+        }
+        expr = inl;
+    }
+    uint32_t sv = ray_if_cell_decline;
+    ray_if_cell_decline = 0;
+    ray_graph_t* g = ray_graph_new(tbl);
+    if (g) g->if_cell_catch = true;
+    ray_op_t* op = g ? compile_expr_dag(g, expr) : NULL;
+    int r = 0;
+    /* a plan declined for another reason (arms of no common type around
+     * the `if`) is read by the evaluator, whose plans of its pieces read
+     * such a cell or leave it (rw_value) */
+    if (g && g->if_cell && op) {
+        r = 2;
+        if (rw_pure(expr, tbl, 0)) {
+            op = ray_optimize(g, op);
+            ray_t* v = ray_execute(g, op);
+            if (ray_if_cell_is(v)) {
+                ray_error_free(v);
+            } else {
+                if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+                *out = v ? v : ray_error("oom", NULL);
+                r = 1;
+            }
+        }
+    }
+    if (g) ray_graph_free(g);
+    ray_if_cell_decline = sv;
+    if (inl) ray_release(inl);
+    return r;
+}
+
+/* Is `x` one value: an atom, or a typed vector of one element? */
+static bool if_cell_single(ray_t* x) {
+    return ray_is_atom(x) || (x->type > 0 && x->type != RAY_LIST && x->len == 1);
+}
+
+/* `x`, one value (if_cell_single), as an atom, owned. */
+static ray_t* if_cell_atom(ray_t* x) {
+    if (ray_is_atom(x)) { ray_retain(x); return x; }
+    int alloc = 0;
+    ray_t* a = collection_elem(x, 0, &alloc);
+    if (a && !RAY_IS_ERR(a) && !alloc) ray_retain(a);
+    return a ? a : ray_error("oom", NULL);
+}
+
+/* Is `arm`, an arm of an `if` over `tbl`, planned as a cell of a LIST
+ * column (first, last, at, a helper over them), not a column, nor a lag or
+ * lead of one?  The plan gives such an arm no row takes one zero in its
+ * place (if_cell_check, #2422), so its length is not the rows'. */
+static __attribute__((noinline, cold)) bool if_cell_arm_is_cell(ray_t* arm, ray_t* tbl) {
+    if (!arm || arm->type != RAY_LIST) return false;
+    ray_graph_t* g = ray_graph_new(tbl);
+    if (!g) return false;
+    uint32_t sv = ray_if_cell_decline;
+    ray_if_cell_decline = 0;
+    g->if_cell_catch = true;
+    ray_op_t* op = compile_expr_dag(g, arm);
+    bool r = op && op->out_type == RAY_LIST && !if_branch_is_list_shift(g, op);
+    ray_t* err = graph_take_compile_err(g);
+    if (err) ray_error_free(err);
+    ray_if_cell_decline = sv;
+    ray_graph_free(g);
+    return r;
+}
+
+/* Is `v` one null: a null atom, or a vector of one null element? */
+static bool if_cell_one_null(ray_t* v) {
+    return ray_is_atom(v) ? RAY_ATOM_IS_NULL(v) : v->type > 0 && v->len == 1 && ray_vec_is_null(v, 0);
+}
+
+/* The value of the `if` `x` (two arms, its parts written again by
+ * if_cell_spread) as the plan reads it when an arm gives one value (#2264):
+ * one value its condition of one value takes stands for every row beside
+ * an arm that reads the rows.  NULL for the direct call: an aggregate of
+ * such an `if` reads the value the call gives. */
+static ray_t* if_cell_read(ray_t* x, ray_t* tbl, int64_t nrows) {
+    ray_t** xs = (ray_t**)ray_data(x);
+    ray_t* cv = rw_force(ray_eval(xs[1]));
+    if (RAY_IS_ERR(cv)) { rw_swallow(cv); return NULL; }
+    ray_t* tv = rw_force(ray_eval(xs[2]));
+    if (RAY_IS_ERR(tv)) { rw_swallow(tv); ray_release(cv); return NULL; }
+    ray_t* ev = rw_force(ray_eval(xs[3]));
+    if (RAY_IS_ERR(ev)) { rw_swallow(ev); ray_release(cv); ray_release(tv); return NULL; }
+    ray_t* v = NULL;
+    bool rows_t = !ray_is_atom(tv) && ray_len(tv) == nrows, rows_e = !ray_is_atom(ev) && ray_len(ev) == nrows;
+    if (ray_is_atom(cv) || (ray_is_vec(cv) && cv->len == 1)) {
+        ray_t* c0 = if_cell_atom(cv);
+        if (c0 && !RAY_IS_ERR(c0)) {
+            bool then = is_truthy(c0);
+            ray_release(c0);
+            ray_t* tk = then ? tv : ev;
+            /* an untaken arm that is a cell reads no rows, unless the
+             * taken value is one null (if_cell_check) */
+            bool rows = then ? rows_e : rows_t;
+            if (rows && if_cell_single(tk) && !if_cell_one_null(tk) &&
+                if_cell_arm_is_cell(xs[then ? 3 : 2], tbl))
+                rows = false;
+            if (if_cell_single(tk) && rows && nrows != 1) {
+                ray_t* a = if_cell_atom(tk);
+                v = a && !RAY_IS_ERR(a) ? scalar_atom_rows(a, nrows) : a;
+            }
+        } else if (c0) {
+            ray_error_free(c0);
+        }
+    }
+    ray_release(cv); ray_release(tv); ray_release(ev);
+    if (v && RAY_IS_ERR(v)) { rw_swallow(v); return NULL; }
+    return v;
+}
+
+/* `e`, a pure output holding an `if` with an arm that gives a cell of a
+ * LIST column, with each such `if` of two arms whose value the plan reads
+ * (if_cell_read) bound to a local of a private id, so that a call over
+ * it reads that value, as it does in the plan.  Builtin calls are
+ * entered; `e` itself, retained, when nothing is bound.  The caller's
+ * scope holds the locals. */
+static ray_t* if_cell_spread(ray_t* e, ray_t* tbl, int64_t nrows, int64_t* next, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 32) {
+        if (e) ray_retain(e);
+        return e;
+    }
+    bool is_if = e->len == 4 && rw_if_kind(e, tbl);
+    if (!is_if && rw_call_kind(e, tbl) != RW_CALL_BUILTIN) { ray_retain(e); return e; }
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* x = ray_list_new((int32_t)e->len);
+    if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
+    bool changed = false;
+    for (int64_t i = 0; i < e->len; i++) {
+        ray_t* a = i ? if_cell_spread(es[i], tbl, nrows, next, depth + 1) : es[0];
+        if (!a || RAY_IS_ERR(a)) { ray_release(x); return a ? a : ray_error("oom", NULL); }
+        if (!i) ray_retain(a);
+        changed |= a != es[i];
+        x = ray_list_append_take(x, a);
+        ray_release(a);   /* the list holds its own reference */
+        if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
+    }
+    x->attrs = e->attrs;
+    ray_t* v = is_if ? if_cell_read(x, tbl, nrows) : NULL;
+    if (!v) {
+        if (changed) return x;
+        ray_release(x);
+        ray_retain(e);
+        return e;
+    }
+    ray_release(x);
+    /* a private id (table/sym.h): no name a program writes can read or
+     * shadow it, as a column or a global named #ic0 could.  Its slots
+     * start at 6 << 24, past those of a query's private columns
+     * (fv_subst, below 1 << 24) and of the hidden names of #2493
+     * (query_hidden_id: kinds 1 to 5, each a span of 1 << 24), and skip
+     * any the table holds. */
+    int64_t s;
+    do s = ray_sym_private(((int64_t)6 << 24) + (*next)++);
+    while (tbl && tbl->type == RAY_TABLE && tbl_has_col(tbl, s));
+    ray_err_t berr = ray_env_set_local_rows(s, v, 1);
+    ray_release(v);
+    if (berr != RAY_OK) return ray_error(ray_err_code_str(berr), "if: cannot bind a local (%s)", ray_err_code_str(berr));
+    ray_t* hid = ray_sym(s);
+    return hid ? hid : ray_error("oom", NULL);
+}
+
+/* `expr`, an output holding an `if` with an arm that gives a cell of a
+ * LIST column, which ray_if left to the evaluator (#2264): the direct
+ * call with `tbl`'s columns bound, its value or its error, each `if` in it
+ * of one-value arms read as the plan reads it (if_cell_spread).
+ * Otherwise an `if` of one value
+ * takes its arm untouched; one per row blends its arms or raises as the
+ * call does.  NULL when `expr` has an effect, for the per-row pass. */
+static __attribute__((noinline, cold)) ray_t* if_cell_direct(ray_t* expr, ray_t* tbl) {
+    if (!rw_pure(expr, tbl, 0)) return NULL;
+    if (ray_env_push_query_scope() != RAY_OK) return ray_error("oom", NULL);
+    ray_t* bind_err = NULL;
+    ray_t* aqt = bind_referenced_query(tbl, &expr, 1, &bind_err);
+    int64_t aqr = g_active_query_row;
+    g_active_query_row = -1;
+    int64_t next = 0;
+    ray_t* sx = bind_err ? NULL : if_cell_spread(expr, tbl, ray_table_nrows(tbl), &next, 0);
+    ray_t* v = bind_err ? bind_err : RAY_IS_ERR(sx) ? sx : ray_eval(sx);
+    if (sx && !RAY_IS_ERR(sx)) ray_release(sx);
+    if (v && !RAY_IS_ERR(v)) v = ray_lazy_materialize(v);
+    g_active_query_table = aqt;
+    g_active_query_row = aqr;
+    ray_env_pop_scope();
+    return v ? v : ray_error("oom", NULL);
+}
+
+/* A by: key `e` over `tbl`: its direct call (if_cell_direct) when it holds
+ * an `if` that ray_if leaves to the evaluator, an arm giving a cell of a
+ * LIST column (the plan is compiled, never run); NULL otherwise, for the
+ * key's own evaluation.  Read row by row, such an `if` gave each row its
+ * cell where the direct call answers or raises as a where: does. */
+static __attribute__((noinline)) ray_t* if_cell_key(ray_t* e, ray_t* tbl) {
+    if (!rw_has_if(e, tbl, 0) || table_has_parted_columns(tbl)) return NULL;
+    ray_graph_t* g = ray_graph_new(tbl);
+    if (!g) return NULL;
+    (void)compile_expr_dag(g, e);
+    bool left = g->if_cell_left;
+    ray_t* err = graph_take_compile_err(g);
+    if (err) ray_error_free(err);
+    ray_graph_free(g);
+    return left ? if_cell_direct(e, tbl) : NULL;
+}
+
+static __attribute__((noinline, cold)) ray_t* select_if_cell(ray_t* expr, ray_t* tbl, int64_t nrows) {
+    ray_t* v = if_cell_direct(expr, tbl);
+    /* one value spreads over the rows beside an arm that reads them, as a
+     * typed arm's does: (if true (first v) v) is a column of it, and
+     * (if true 0 (first v)) one row */
+    if (v && !RAY_IS_ERR(v) && ray_is_atom(v))
+        return scalar_atom_rows(v, expr_refs_row_column(expr, tbl) ? nrows : 1);
+    return v;
+}
 
 /* Does the call `e` name a column of `tbl` among its arguments, or theirs,
  * outside a quoted form?  A head is the function called, not read. */
@@ -27819,7 +28120,7 @@ static ray_t* eval_scalar_agg_outputs(ray_t** dict_elems, int64_t dict_n,
                                       int64_t from_id, int64_t where_id,
                                       int64_t by_id, int64_t take_id,
                                       int64_t asc_id, int64_t desc_id,
-                                      int64_t nearest_id) {
+                                      int64_t nearest_id, bool if_cell) {
     ray_t* result = ray_table_new(0);
     if (!result || RAY_IS_ERR(result))
         return result ? result : ray_error("oom", NULL);
@@ -27874,7 +28175,13 @@ static ray_t* eval_scalar_agg_outputs(ray_t** dict_elems, int64_t dict_n,
         bool edge = uf == ray_first_fn || uf == ray_last_fn;
         bool empty_group_whole = nrows == 0 && !edge &&
             (expr_reads_group_whole(agg_src_expr, tbl) || helper_reads_group_whole(agg_src_expr, tbl));
-        if (!empty_group_whole && (is_whole_column_projection(agg_src_expr, tbl) ||
+        /* an `if` with an arm that gives a cell of a LIST column, left to
+         * the evaluator (#2264): the aggregate's argument is the direct
+         * call over the rows, its value or its error */
+        int cell_r = RAY_UNLIKELY(if_cell) ? select_cell_plan(agg_src_expr, tbl, &src) : 0;
+        if (cell_r == 1 || (cell_r == 2 && (src = if_cell_direct(agg_src_expr, tbl)))) {
+            column_free = true;
+        } else if (!empty_group_whole && (is_whole_column_projection(agg_src_expr, tbl) ||
                                    expr_is_constant_collection(agg_src_expr, tbl, NULL))) {
             src = eval_expr_whole_column_impl(agg_src_expr, tbl);
             /* (first (at v 0)) over no row: the null of its type, as a
@@ -29314,7 +29621,7 @@ static ray_t* count_select_on(ray_t* tbl, ray_t* where_expr, int* handled) {
         return NULL;
     }
     if (!pred) {
-        ray_t* pred_vec = eval_where_mask(where_expr, tbl, "select count");
+        ray_t* pred_vec = eval_where_mask_c(where_expr, tbl, "select count", g->if_cell_left);
         if (!pred_vec || RAY_IS_ERR(pred_vec)) {
             if (handled) *handled = 1;  /* where ran: its error is the query's */
             ray_graph_free(g);
@@ -37713,6 +38020,7 @@ static int8_t row_globals_arm_type(ray_t* a, ray_t* tbl) {
      * reading the vector whole */
     if (a->type == RAY_LIST) {
         ray_graph_t* g = ray_graph_new(tbl);
+        if (g) g->if_cell_catch = true;   /* compiled, never run: as an output's plan */
         if (!g) return 0;
         bool planned = compile_expr_dag(g, a) != NULL;
         ray_graph_free(g);
@@ -40911,6 +41219,7 @@ static ray_t* select_plan_scalar_agg_bind(ray_t* dict, ray_t* tbl, unsigned plan
     bool drop_where = false;
     if (where) {
         ray_graph_t* pg = ray_graph_new(tbl);
+        if (pg) pg->if_cell_catch = true;   /* compiled, never run: as an output's plan */
         bool rejected = false;
         if (pg) { (void)compile_expr_dag(pg, where); rejected = pg->compile_err != NULL; ray_graph_free(pg); }
         if (rejected || where_names_missing_col(where, tbl)) { ray_release(nv); return NULL; }
@@ -43087,9 +43396,11 @@ static ray_t* select_plan_computed_key(ray_t* dict, ray_t* tbl, int64_t* key_nam
             bool json_whole = json_rowwise(by_expr, base) == 1;
             bool pure = json_whole || effect_free;
             uint32_t cell_seen = ray_if_cell_seen;
-            ray_t* keyvec = pure ? eval_expr_whole_column(by_expr, base) : NULL;
+            ray_t* keyvec = pure && !json_whole ? if_cell_key(by_expr, base) : NULL;
+            bool direct = keyvec != NULL;
+            if (pure && !direct) keyvec = eval_expr_whole_column(by_expr, base);
             if (!pure) keyvec = eval_expr_per_row(by_expr, base, nrows);
-            else if (!json_whole && g_if_mixes == mixes &&
+            else if (!json_whole && !direct && g_if_mixes == mixes &&
                      /* an `if` over a cell it does not read: its type error
                       * is the key's, as in an output */
                      !(keyvec && RAY_IS_ERR(keyvec) && ray_if_cell_seen != cell_seen) &&
@@ -45229,6 +45540,7 @@ static bool select_agg_arg_group_local(ray_t* a, ray_t* tbl, bool running) {
      * (is_group_dag_agg_expr_dag_safe), and evaluates it over the kept rows */
     if (expr_contains_temporal_arith(a, tbl)) return false;
     ray_graph_t* pg = ray_graph_new(tbl);
+    if (pg) pg->if_cell_catch = true;   /* compiled, never run: as an output's plan */
     if (!pg) return false;
     ray_op_t* op = compile_agg_arg_dag(pg, a);
     bool ok = op && (running ? ray_group_expr_whole_table_ok(pg, op->id)
@@ -45384,6 +45696,7 @@ static ray_t* select_plan_column_free_aggs(ray_t* dict, ray_t* tbl) {
         }
         if (take) {
             ray_graph_t* pg = ray_graph_new(tbl);
+            if (pg) pg->if_cell_catch = true;   /* compiled, never run: as an output's plan */
             take = pg && compile_expr_dag(pg, src) == NULL;
             if (pg) ray_graph_free(pg);
         }
@@ -48736,10 +49049,185 @@ static ray_t* select_closure_place(ray_t* v, int64_t nrows, bool* one) {
     return col ? col : ray_error("oom", NULL);
 }
 
+/* A select whose plan met a cell of a LIST column its `if` does not read
+ * (exec_if, #2264): its outputs, once more, over `kept`, the rows its
+ * where: already kept, as a select of that table, with its take: the value
+ * already evaluated (`tp`, none when `has_take` is false) and its sort
+ * keys.  Each such `if` leaves the plan for the evaluator there
+ * (ray_if_cell_decline); from:, where: and take: are not evaluated again.
+ * Cold.  `kept` is consumed. */
+/* The query's own `let`, (let x v body), which the plan reduces at compile
+ * (x stands for v in body, v made once): the evaluator's let binds a name
+ * and takes two arguments.  An output an `if` of a cell leaves to the
+ * evaluator (select_cell_rows) is reduced the same way first, so the let
+ * answers as in the plan.  Only a v without an effect, which the reduction
+ * may make more than once, and a body that binds no name v reads (no
+ * capture); any other let is left as written. */
+static bool cell_let_form(ray_t* e) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 4) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    return select_head_is_builtin(el[0], "let") && el[1]->type == -RAY_SYM &&
+           !(el[1]->attrs & ATTR_QUOTED);
+}
+
+/* Does `e` read the plain name `x`, past no quote? */
+static bool cell_let_reads(ray_t* e, int64_t x, int depth) {
+    if (!e || (e->attrs & ATTR_QUOTED) || depth > 256) return depth > 256;
+    if (e->type == -RAY_SYM) return e->i64 == x;
+    if (e->type != RAY_LIST) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++) if (cell_let_reads(el[i], x, depth + 1)) return true;
+    return false;
+}
+
+/* Does `e` bind a name `v` reads: a let's name, or a lambda's parameter? */
+static bool cell_let_captures(ray_t* e, ray_t* v, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    if (depth > 256) return true;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (e->len >= 3 && select_head_is_builtin(el[0], "let") && el[1]->type == -RAY_SYM &&
+        cell_let_reads(v, el[1]->i64, 0))
+        return true;
+    if (select_lambda_form(e))
+        for (int64_t i = 0; i < el[1]->len; i++)
+            if (cell_let_reads(v, ((int64_t*)ray_data(el[1]))[i], 0)) return true;
+    for (int64_t i = 0; i < e->len; i++) if (cell_let_captures(el[i], v, depth + 1)) return true;
+    return false;
+}
+
+/* `e` with each read of the plain name `x` as `v`, past no quote and into
+ * no form that binds `x` again (that form's value still is).  Owned. */
+static ray_t* cell_let_subst(ray_t* e, int64_t x, ray_t* v, int depth) {
+    if (!e) return NULL;
+    if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED) && e->i64 == x) { ray_retain(v); return v; }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || depth > 256) { ray_retain(e); return e; }
+    ray_t** el = (ray_t**)ray_data(e);
+    if (select_lambda_form(e))
+        for (int64_t i = 0; i < el[1]->len; i++)
+            if (((int64_t*)ray_data(el[1]))[i] == x) { ray_retain(e); return e; }
+    /* a let of x again: its value reads this x, its body its own */
+    int64_t upto = e->len >= 3 && select_head_is_builtin(el[0], "let") &&
+                   el[1]->type == -RAY_SYM && el[1]->i64 == x ? 3 : e->len;
+    ray_t* out = ray_list_new((int32_t)e->len);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    for (int64_t i = 0; i < e->len; i++) {
+        ray_t* c = i < upto ? cell_let_subst(el[i], x, v, depth + 1) : (ray_retain(el[i]), el[i]);
+        if (!c || RAY_IS_ERR(c)) { ray_release(out); return c ? c : ray_error("oom", NULL); }
+        out = ray_list_append_take(out, c);
+        ray_release(c);   /* the list holds its own reference */
+        if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    }
+    out->attrs = e->attrs;
+    return out;
+}
+
+/* `e` with each such let reduced, innermost first.  Owned. */
+static ray_t* cell_let_reduce(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || depth > 256 ||
+        select_lambda_form(e)) {
+        if (e) ray_retain(e);
+        return e;
+    }
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* out = ray_list_new((int32_t)e->len);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    bool changed = false;
+    for (int64_t i = 0; i < e->len; i++) {
+        ray_t* c = i ? cell_let_reduce(el[i], depth + 1) : (ray_retain(el[i]), el[i]);
+        if (!c || RAY_IS_ERR(c)) { ray_release(out); return c ? c : ray_error("oom", NULL); }
+        changed |= c != el[i];
+        out = ray_list_append_take(out, c);
+        ray_release(c);   /* the list holds its own reference */
+        if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    }
+    out->attrs = e->attrs;
+    if (!cell_let_form(out)) {
+        /* nothing reduced: `e` itself, so the evaluator reads the form it
+         * has read before rather than a new copy of it */
+        if (changed) return out;
+        ray_release(out);
+        ray_retain(e);
+        return e;
+    }
+    ray_t** ol = (ray_t**)ray_data(out);
+    if (!query_expr_effect_free(ol[2]) || cell_let_captures(ol[3], ol[2], 0)) return out;
+    ray_t* r = cell_let_subst(ol[3], ol[1]->i64, ol[2], 0);
+    ray_release(out);
+    return r;
+}
+
+/* The outputs of the select dict `q` (consumed) with their lets reduced
+ * (cell_let_reduce); its clauses as they are. */
+static ray_t* cell_let_outputs(ray_t* q) {
+    if (!q || RAY_IS_ERR(q) || q->type != RAY_DICT) return q;
+    const int64_t* rid = select_clause_ids();
+    ray_t* keys = ray_dict_keys(q);
+    ray_t* vals = ray_dict_vals(q);
+    if (!keys || !vals || keys->type != RAY_SYM || vals->type != RAY_LIST) return q;
+    for (int64_t i = 0; i < keys->len && q && !RAY_IS_ERR(q); i++) {
+        int64_t k = ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);
+        bool clause = select_clause_key(rid, k);
+        ray_t* v = ((ray_t**)ray_data(vals))[i];
+        if (clause || !v || v->type != RAY_LIST) continue;
+        ray_t* r = cell_let_reduce(v, 0);
+        if (!r || RAY_IS_ERR(r)) { ray_release(q); return r ? r : ray_error("oom", NULL); }
+        if (r == v) { ray_release(r); continue; }
+        ray_t* ka = ray_sym(k);
+        if (!ka || RAY_IS_ERR(ka)) { ray_release(r); ray_release(q); return ka ? ka : ray_error("oom", NULL); }
+        q = ray_dict_upsert(q, ka, r);
+        ray_release(ka);
+        ray_release(r);
+        if (q && !RAY_IS_ERR(q)) { keys = ray_dict_keys(q); vals = ray_dict_vals(q); }
+    }
+    return q;
+}
+
+static __attribute__((noinline, cold))
+ray_t* select_cell_rows(ray_t* dict, ray_t* kept, const take_pre_t* tp, bool has_take, unsigned plan) {
+    const int64_t* rid = select_clause_ids();   /* from where by take ... */
+    ray_retain(dict);
+    ray_t* q = named_heads_upsert(dict, rid[0], kept);
+    ray_release(kept);
+    ray_t* wk = q && !RAY_IS_ERR(q) && dict_key_id(q, "where") >= 0 ? ray_sym(rid[1]) : NULL;
+    if (wk && !RAY_IS_ERR(wk)) { q = ray_dict_remove(q, wk); ray_release(wk); }
+    if (q && !RAY_IS_ERR(q) && has_take) {
+        ray_t* tv = NULL;
+        if (tp->kind == TAKE_PRE_ATOM) tv = ray_i64(tp->a);
+        else if (tp->kind == TAKE_PRE_RANGE) {
+            tv = ray_vec_new(RAY_I64, 2);
+            if (tv && !RAY_IS_ERR(tv)) {
+                ((int64_t*)ray_data(tv))[0] = tp->a;
+                ((int64_t*)ray_data(tv))[1] = tp->b;
+                tv->len = 2;
+            }
+        }
+        if (!tv || RAY_IS_ERR(tv)) { ray_release(q); return tv ? tv : ray_error("oom", NULL); }
+        q = named_heads_upsert(q, rid[3], tv);
+        ray_release(tv);
+    }
+    q = cell_let_outputs(q);
+    if (!q || RAY_IS_ERR(q)) return q ? q : ray_error("oom", NULL);
+    ray_if_cell_decline++;
+    ray_t* r = ray_select_impl(&q, 1, plan);
+    ray_if_cell_decline--;
+    ray_release(q);
+    return r;
+}
+
+/* exec_if's signal for a cell of a LIST column is made only in a plan
+ * whose caller reads it (if_cell_catch), each inside a select or an
+ * update; should one get past them it is a type error, never the
+ * signal's own code. */
+static ray_t* if_cell_escaped(ray_t* r) {
+    if (RAY_LIKELY(!r || !RAY_IS_ERR(r)) || !ray_if_cell_is(r)) return r;
+    ray_error_free(r);
+    return ray_error("type", "if: an arm gives a cell of a LIST column that the query cannot read");
+}
+
 static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan) {
     if (walk_short()) return query_stack_error("select");
     select_owned_t own = {0};
-    ray_t* r = ray_select_body(args, n, plan, &own);
+    ray_t* r = if_cell_escaped(ray_select_body(args, n, plan, &own));
     if (RAY_UNLIKELY(own.deferred)) {
         g_refold_deferring = own.prev_deferring;
         g_refold_deferred_ran = 1;   /* the select that ran this one lays out its result */
@@ -50119,15 +50607,18 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
             /* one key per row: (or n 5) is not folded to one value (#2006) */
             bool and_or_rows = ray_opt_and_or_rows;
             ray_opt_and_or_rows = true;
-            ray_t* col_vec = per_row ? eval_expr_per_row(v, tbl, ray_table_nrows(tbl))
-                                     : group_key_eval_bound_x(v, tbl, n_out > 0);
+            ray_t* col_vec = per_row ? NULL : if_cell_key(v, tbl);
+            bool direct = col_vec != NULL;
+            if (!direct)
+                col_vec = per_row ? eval_expr_per_row(v, tbl, ray_table_nrows(tbl))
+                                  : group_key_eval_bound_x(v, tbl, n_out > 0);
             ray_opt_and_or_rows = and_or_rows;
             g_active_query_table = aqt;
             if (col_vec && !RAY_IS_ERR(col_vec) && ray_is_lazy(col_vec)) col_vec = ray_lazy_materialize(col_vec);
             /* A value that is no key of one value per row is its direct
              * call (#2149): (if true 5 6) is 5 and (if (> (count v) 2) 5 6)
              * is 5 or 6, where the row-wise evaluation gave each one cell. */
-            if (!per_row && col_vec && !RAY_IS_ERR(col_vec) && !ray_is_atom(col_vec) &&
+            if (!per_row && !direct && col_vec && !RAY_IS_ERR(col_vec) && !ray_is_atom(col_vec) &&
                 ray_len(col_vec) != expected_len) {
                 ray_release(col_vec);
                 col_vec = ray_eval(v);
@@ -50321,6 +50812,7 @@ by_dict_done:
     }
 
     ray_op_t* root = ray_const_table(g, tbl);
+    uint32_t cell_in_id = RAY_OP_NONE;   /* the rows the outputs read, under an if of a cell (#2264) */
     if (!root) {   /* its node failed to allocate */
         ray_graph_free(g);
         scratch_free(dep_src_hdr);
@@ -53918,6 +54410,9 @@ by_dict_done:
             int        s_has_binary = 0;
             int        s_has_param = 0;
             int        s_use_eval_fallback = 0;
+            /* an output's `if` of a cell: its signal read after execution
+             * (select_cell_rows) */
+            g->if_cell_catch = true;
             /* No row to aggregate: the table is empty or the where: keeps none */
             bool s_no_rows = ray_table_nrows(tbl) == 0 ||
                 (g->selection && ray_rowsel_meta(g->selection)->total_pass == 0);
@@ -54045,6 +54540,7 @@ by_dict_done:
                 }
                 s_n_aggs++;
             }
+            g->if_cell_catch = false;
             if (s_use_eval_fallback) {
                 ray_t* hoisted = select_running_fallback(dict, tbl, plan, false);
                 if (hoisted) {
@@ -54102,7 +54598,8 @@ by_dict_done:
                                                         g->selection,
                                                         from_id, where_id, by_id,
                                                         take_id, asc_id, desc_id,
-                                                        nearest_id);
+                                                        nearest_id,
+                                                        g->if_cell);   /* an if left for a cell (#2264) */
                 if (release_eval_tbl) ray_release(eval_tbl);
                 if (g->selection) { ray_release(g->selection); g->selection = NULL; }
                 ray_graph_free(g); ray_release(tbl);
@@ -54130,6 +54627,7 @@ by_dict_done:
                 s_agg_ins2[a] = agg_in2_ids[a] != RAY_OP_NONE
                     ? &g->nodes[agg_in2_ids[a]] : NULL;
             }
+            if (RAY_UNLIKELY(g->if_cell) && !nearest_expr) cell_in_id = root->id;
             if (s_has_binary || s_has_param)
                 root = ray_group_build(g, NULL, 0, s_agg_ops, s_agg_ins,
                                        s_has_binary ? s_agg_ins2 : NULL,
@@ -54193,6 +54691,7 @@ by_dict_done:
             int na = 0;   /* aliases published: every output, emitted or not */
             int n_read = 0;   /* outputs the select above names */
             const int64_t clause_ids[7] = { from_id, where_id, by_id, take_id, asc_id, desc_id, nearest_id };
+            g->if_cell_catch = true;   /* an output's `if` of a cell: read after execution (select_cell_rows) */
             for (int64_t i = 0; i + 1 < dict_n; i += 2) {
                 int64_t kid = dict_elems[i]->i64;
                 if (kid == from_id || kid == where_id || kid == by_id || kid == take_id || kid == asc_id || kid == desc_id || kid == nearest_id) continue;
@@ -54219,6 +54718,7 @@ by_dict_done:
                     proj_dropped[ord >> 6] |= 1ull << (ord & 63);
                 else col_ops[nc++] = cop;
             }
+            g->if_cell_catch = false;
             /* no output read by the select above: emit them all, as before */
             if (!use_eval_fallback && pk && n_read == 0) {
                 for (int j = 0; j < na; j++) col_ops[j] = &g->nodes[alias_ids[j]];
@@ -54299,6 +54799,7 @@ by_dict_done:
                     root = ray_optimize(g, root);
                     ray_t* fres = ray_execute(g, root);
                     bool mix_one = g->if_mix_one;   /* carried to the graph rebuilt below (#2104) */
+                    bool cell_if = g->if_cell;      /* and an if left for a cell (#2264) */
                     ray_graph_free(g); g = NULL;
                     if (fres && !RAY_IS_ERR(fres) && ray_is_lazy(fres))
                         fres = ray_lazy_materialize(fres);
@@ -54320,6 +54821,7 @@ by_dict_done:
                         scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("oom", NULL);
                     }
                     g->if_mix_one = mix_one;
+                    g->if_cell = cell_if;
                 }
                 /* The per-row reader has no arm for segmented columns, so a
                  * projection over a .db.parted.get table raised `type` here.
@@ -54337,6 +54839,7 @@ by_dict_done:
                     ray_release(tbl);
                     tbl = flat;
                     bool mix_one = g->if_mix_one;   /* carried to the graph rebuilt below (#2104) */
+                    bool cell_if = g->if_cell;      /* and an if left for a cell (#2264) */
                     ray_graph_free(g);
                     g = ray_graph_new(tbl);
                     if (!g) {
@@ -54347,6 +54850,7 @@ by_dict_done:
                         scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("oom", NULL);
                     }
                     g->if_mix_one = mix_one;
+                    g->if_cell = cell_if;
                 }
                 ray_t* result = ray_table_new(0);
                 if (!result || RAY_IS_ERR(result)) {
@@ -54581,7 +55085,15 @@ by_dict_done:
                      * otherwise fold a single cell (`(+ i (max i))` came
                      * back as `(* 2 i)`; select_fallback_prereduce). */
                     ray_t* reduced = NULL;
-                    if (!whole_verb && !one_value && (expr_sj || select_fallback_has_agg(expr))) {
+                    /* An `if` with an arm that gives a cell of a LIST column, left to
+                     * the evaluator (ray_if, #2264): its aggregates are read
+                     * where it reads them (select_if_cell), not folded to
+                     * values first, which the planner then typed: an untaken
+                     * F64 cell made a taken I64 column F64. */
+                    ray_t* cell_col = NULL;   /* its own plan's value (select_cell_plan) */
+                    int cell_r = RAY_UNLIKELY(g->if_cell) ? select_cell_plan(expr, tbl, &cell_col) : 0;
+                    bool if_cell = cell_r != 0;
+                    if (!whole_verb && !one_value && !if_cell && (expr_sj || select_fallback_has_agg(expr))) {
                         select_fallback_prereduce_ctx_t pc = { .tbl = tbl };
                         reduced = select_fallback_prereduce(expr, &pc);
                         if (RAY_UNLIKELY(reduced && RAY_IS_ERR(reduced))) reduced = select_prereduce_taken(expr, tbl, reduced);
@@ -54628,7 +55140,7 @@ by_dict_done:
                          * aggregate of a source column it reads by name,
                          * such as an if's condition (#2142): reduced once
                          * over the whole table, as written in place */
-                        if (RAY_UNLIKELY(expanded != expr) && !whole_verb && !one_value &&
+                        if (RAY_UNLIKELY(expanded != expr) && !whole_verb && !one_value && !if_cell &&
                             select_fallback_has_agg(expanded)) {
                             select_fallback_prereduce_ctx_t pc2 = { .tbl = tbl };
                             ray_t* r2 = select_fallback_prereduce(expanded, &pc2);
@@ -54657,6 +55169,14 @@ by_dict_done:
                                                                 helper_reads_group_whole(expr, eval_tbl))))
                                 whole_verb = is_whole_column_projection(expr, eval_tbl);
                             col = select_fallback_passthrough_col(expr, eval_tbl, nrows);
+                            if (!col && if_cell) {
+                                col = cell_r == 1 ? cell_col : select_if_cell(expr, eval_tbl, nrows);
+                                cell_col = NULL;
+                                /* one value, no row read: spread as an aggregate is */
+                                scalar_col = col && !RAY_IS_ERR(col) && !expr_refs_row_column(expr, eval_tbl) &&
+                                             (ray_is_atom(col) || (ray_is_vec(col) && ray_len(col) == 1));
+                                if (scalar_col) col = select_fallback_broadcast(col, 1);
+                            }
                             /* an `if` per row whose arms the planner refuses
                              * (text beside a number) raises as the output
                              * alone does, not boxed per row (#2290) */
@@ -54744,6 +55264,7 @@ by_dict_done:
                         if (reduced) ray_release(reduced);
                     }
                     if (scope.owned && scope.table) ray_release(scope.table);
+                    if (RAY_UNLIKELY(cell_col != NULL)) ray_release(cell_col);
                     if (expanded) ray_release(expanded);
                     if (RAY_UNLIKELY(expanded_src != NULL)) ray_release(expanded_src);
                     if (expr_in) ray_release(expr_in);
@@ -54842,6 +55363,7 @@ by_dict_done:
                 scratch_free(colops_hdr);
                 scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return result;
             } else {
+                if (RAY_UNLIKELY(g->if_cell) && !nearest_expr) cell_in_id = root->id;
                 root = ray_select_op(g, root, col_ops, nc);
                 scratch_free(colops_hdr);
             }
@@ -54946,6 +55468,7 @@ by_dict_done:
      * a trim it can skip, and the take is a no-op there anyway. */
     ray_t* take_range = NULL;
     take_pre_t take_pre = {0};   /* decoded take: value, reused by apply_sort_take */
+    take_pre_t cell_take = {0};  /* and by select_cell_rows */
     bool group_take_push = (take_expr && by_expr && !nearest_expr && !has_sort
                             && !post_group_where_expr && !has_list_agg
                             && (parted_bydict_deferred || computed_single_key || named_value_key
@@ -54956,6 +55479,8 @@ by_dict_done:
         if (!tv || RAY_IS_ERR(tv)) { ray_graph_free(g); ray_release(tbl); scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return tv ? tv : ray_error("domain", "select: failed to evaluate `take:`"); }
         if (ray_is_atom(tv) && (tv->type == -RAY_I64 || tv->type == -RAY_I32)) {
             int64_t n_take = (tv->type == -RAY_I64) ? tv->i64 : tv->i32;
+            cell_take.kind = TAKE_PRE_ATOM;
+            cell_take.a = n_take;
             /* INT64_MIN (0N) negated for a tail pushdown is signed-overflow UB;
              * reject it before it reaches ray_tail / the TAIL kernel. */
             if (n_take == INT64_MIN) {
@@ -54990,7 +55515,12 @@ by_dict_done:
                     root = ray_head(g, root, take_pre.a + take_pre.b);
                     group_head_pushed = true;
                 }
-            } else take_range = tv;  /* apply after DAG execution */
+            } else {
+                take_range = tv;  /* apply after DAG execution */
+                cell_take.kind = TAKE_PRE_RANGE;
+                if (tv->type == RAY_I64) { cell_take.a = ((int64_t*)ray_data(tv))[0]; cell_take.b = ((int64_t*)ray_data(tv))[1]; }
+                else { cell_take.a = ((int32_t*)ray_data(tv))[0]; cell_take.b = ((int32_t*)ray_data(tv))[1]; }
+            }
         } else {
             int8_t tv_t = tv->type;            /* capture BEFORE free */
             ray_release(tv);
@@ -55070,6 +55600,22 @@ by_dict_done:
                  fo_vm->filt_depth = fo_sv_d; }
     scratch_free(fo_hdr);
     if (prev_first_seen != -2) ray_group_first_seen_set(prev_first_seen);
+    /* An `if` met a cell of a LIST column its plan does not read: the
+     * outputs once more over the rows kept, nothing evaluated again */
+    if (RAY_UNLIKELY(cell_in_id != RAY_OP_NONE && ray_if_cell_is(result))) {
+        ray_error_free(result);
+        ray_t* kept = ray_execute(g, &g->nodes[cell_in_id]);
+        if (kept && !RAY_IS_ERR(kept) && ray_is_lazy(kept)) kept = ray_lazy_materialize(kept);
+        result = !kept || RAY_IS_ERR(kept) ? (kept ? kept : ray_error("oom", NULL))
+               : select_cell_rows(dict, kept, &cell_take, take_expr != NULL, plan);
+        if (self_emit_set) ray_group_emit_filter_set(prev_self_emit);
+        ray_graph_free(g);
+        if (nearest_query_owned) ray_free_raw(nearest_query_owned);
+        if (nearest_handle_owned) ray_release(nearest_handle_owned);
+        if (take_range) ray_release(take_range);
+        ray_release(tbl);
+        scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return result;
+    }
     if (n_hidden_sort > 0 && result && !RAY_IS_ERR(result)) {
         if (ray_is_lazy(result)) result = ray_lazy_materialize(result);
         if (result && !RAY_IS_ERR(result) && result->type == RAY_TABLE) {
@@ -57092,6 +57638,11 @@ static ray_t* update_where_mask_vec(ray_t* tbl, ray_t* where_expr) {
             /* rejected outright, not declined: no interpreter retry */
             mask_vec = graph_take_compile_err(g);
             rejected = true;
+        } else if (RAY_UNLIKELY(g->if_cell_left) && !table_has_parted_columns(tbl)) {
+            /* an `if` of a LIST column's cell: its direct call
+             * (if_cell_direct), its value or its error, no retry */
+            mask_vec = if_cell_direct(where_expr, tbl);
+            rejected = mask_vec != NULL;
         }
         ray_graph_free(g);
     }
@@ -57161,6 +57712,32 @@ static void update_atom_cell(const ray_t* a, int8_t ct, size_t esz, uint8_t elem
  * string per group came out as "".  Returns the column, or an error. */
 /* Rank of a numeric column type for update by:'s promotion of a group
  * result of another type; 0 for a non-numeric type. */
+/* `v`, a symbol or a string, atom or vector, as text of type `t`
+ * (RAY_SYM, RAY_STR), as the cast builtin gives it.  Owned. */
+__attribute__((noinline, cold))
+static ray_t* update_by_text_as(ray_t* v, int8_t t) {
+    const char* name = ray_type_name(ray_is_atom(v) ? (int8_t)-t : t);
+    ray_t* target = ray_sym(ray_sym_intern(name, strlen(name)));
+    if (!target || RAY_IS_ERR(target)) return target ? target : ray_error("oom", NULL);
+    ray_t* r = ray_cast_fn(target, v);
+    ray_release(target);
+    return r;
+}
+
+/* A group's value `r` of an update by: output `e` that is itself an `if`
+ * left for a cell (#2264), owned: as text of type `t` when it is text of
+ * the other type, else itself.  Cold, so the column's fill keeps its
+ * registers. */
+__attribute__((noinline, cold))
+static ray_t* update_by_text_keep(ray_t* r, ray_t* e, ray_t* tbl, int8_t t) {
+    if (!rw_if_kind(e, tbl)) return r;
+    int8_t at = ray_is_atom(r) ? (int8_t)-r->type : r->type;
+    if ((at != RAY_SYM && at != RAY_STR) || at == t) return r;
+    ray_t* c = update_by_text_as(r, t);
+    ray_release(r);
+    return c;
+}
+
 static int update_by_num_rank(int8_t t) {
     switch (t) {
         case RAY_BOOL: return 1;
@@ -57511,19 +58088,46 @@ static ray_t* update_inline_helpers_do(ray_t* expr, ray_t* tbl) {
     return r;
 }
 
-static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* dag_declined,
+/* An `if` in `expr` met a cell of a LIST column its plan does not read
+ * (exec_if, #2264): `expr` once more with such an `if` left to the
+ * evaluator (ray_if_cell_decline), its value or error.  The plan it ran has
+ * no effect.  A by: group after this one still tries its plan: its cells
+ * may be read.  `one`: each cell was one value (ray_if_cell_one). */
+static __attribute__((noinline, cold))
+ray_t* update_eval_cell_again(ray_t* sub, ray_t* expr, bool expand, update_decl_t* dag_declined,
+                              ray_t* mask, bool one) {
+    update_decl_t own = {0};
+    if (!dag_declined) dag_declined = &own;
+    update_decl_t keep = *dag_declined;
+    dag_declined->one = one;
+    ray_t* red = cell_let_reduce(expr, 0);   /* the query's lets, as the plan reads them */
+    if (!red || RAY_IS_ERR(red)) return red ? red : ray_error("oom", NULL);
+    ray_if_cell_decline++;
+    ray_t* r = update_eval_on_impl(sub, red, expand, dag_declined, mask);
+    ray_if_cell_decline--;
+    ray_release(red);
+    dag_declined->declined = keep.declined;
+    dag_declined->cell = keep.cell;
+    dag_declined->one = keep.one;
+    return r;
+}
+
+static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_decl_t* dag_declined,
                                   ray_t* mask) {
     ray_t* out = closure_out(expr);
     if (RAY_UNLIKELY(out != NULL))
         return update_scalar_vec(closure_out_eval(out, sub, NULL, NULL), ray_table_nrows(sub));
     ray_t* cerr = NULL;
     bool if_refused = false, mix_one = false;
-    bool declined = dag_declined && *dag_declined;
+    bool declined = dag_declined && dag_declined->declined;
+    bool cell = declined && dag_declined->cell;   /* this expression's own (#2264) */
+    bool cell_one = dag_declined && dag_declined->one;
     ray_graph_t* g = declined ? NULL : ray_graph_new(sub);
     /* A graph that failed to allocate is the failure, not the planner
      * declining: the interpreter below reads every row, not the where: rows */
     if (!g && !declined) return ray_error("oom", NULL);
     if (g) {
+        g->if_cell_catch = true;   /* read below (update_eval_cell_again) */
         ray_op_t* op = compile_expr_dag(g, expr);
         if (op) {
             op = ray_optimize(g, op);
@@ -57542,10 +58146,24 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* da
                 g->xbar_rows = NULL;
                 if (rows) ray_rowsel_release(rows);
             }
+            /* an `if` met a cell of a LIST column its plan does not read
+             * (exec_if, #2264): this expression goes to the evaluator */
+            if (dag_declined && RAY_UNLIKELY(g->if_cell)) dag_declined->text = g->if_cell_text;
+            if (RAY_UNLIKELY(out && RAY_IS_ERR(out)) && ray_if_cell_is(out)) {
+                bool one = ray_if_cell_one(out);
+                ray_error_free(out);
+                ray_graph_free(g);
+                return update_eval_cell_again(sub, expr, expand, dag_declined, mask, one);
+            }
         } else {
             cerr = graph_take_compile_err(g);
-            if (dag_declined) *dag_declined = true;
             mix_one = g->if_mix_one;   /* an `if` left to the evaluator ends the compile */
+            cell = g->if_cell;
+            if (dag_declined) {
+                dag_declined->declined = true;
+                dag_declined->cell = g->if_cell;
+                dag_declined->text = g->if_cell ? g->if_cell_text : 0;
+            }
         }
         if_refused = g->if_refused;
         ray_graph_free(g);
@@ -57589,6 +58207,18 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* da
         /* an output holding such a do (#2311) is the direct call itself:
          * an if in it chooses as ray_if does, its arms of one type */
         bool direct = group_do && g_if_mix.by && !hoist_do_per_group(expr, sub);
+        /* An `if` with an arm that gives a cell of a LIST column, left to
+         * the evaluator (ray_if, #2264), whose arm aggregates a column,
+         * which row by row is the error below: read as in a select, each
+         * `if` choosing per row over its arms' whole values, so the
+         * aggregate reads the whole column.  A by: group after the first,
+         * which does not compile again, has it from the first. */
+        if (per_row && RAY_UNLIKELY(cell) && rw_pure(expr, sub, 0))
+            per_row = 0;
+        /* one such cell, one value of a type the plan does not hold (a
+         * string in a SYM `if`): read whole, as the plan reads one value,
+         * with the evaluator's type */
+        if (per_row && RAY_UNLIKELY(cell_one) && rw_pure(expr, sub, 0)) per_row = 0;
         /* a running call (prior, deltas, msum, ...) in it reads the whole
          * column, as written alone: the if then chooses per row over its
          * arms' whole values (query_eval_rowwise_if), as in a select (#2118) */
@@ -57630,21 +58260,37 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* da
             /* under by: an aggregate is never expanded: it counts the one
              * value, as select by: does */
             ray_t* spread = !bind_err && expand ? update_spread_if_effect(expr, sub) : NULL;
+            /* an `if` the plan left for a cell it does not read: what the
+             * plan reads of one value, as in a select (if_cell_spread) */
+            int64_t next = 0;
+            ray_t* read = !bind_err && !spread && RAY_UNLIKELY(cell) && rw_pure(expr, sub, 0)
+                        ? if_cell_spread(expr, sub, nrows, &next, 0) : NULL;
+            ray_t* x = read && !RAY_IS_ERR(read) ? read : expr;
             if (spread && RAY_IS_ERR(spread)) out = spread;
             else if (bind_err) out = NULL;
+            else if (read && RAY_IS_ERR(read)) out = read;
             else if (direct) {
                 out = ray_eval(spread ? spread : expr);
                 if (out && !RAY_IS_ERR(out) && ray_is_lazy(out)) out = ray_lazy_materialize(out);
+            } else if (read) {
+                /* the direct call over the rows, as in a select
+                 * (if_cell_direct): an `if` per row blends its arms or
+                 * raises as the call does */
+                int64_t aqr = g_active_query_row;
+                g_active_query_row = -1;
+                out = rw_force(ray_eval(x));
+                g_active_query_row = aqr;
             } else {
                 ray_t* kept0 = g_rw_kept;
                 ray_t* kept_tbl0 = g_rw_kept_tbl;
                 g_rw_kept = mask && mask->type == RAY_BOOL ? mask : NULL;
                 g_rw_kept_tbl = sub;
-                out = expand ? eval_query_bound(spread ? spread : expr, sub)
-                             : query_eval_bound(expr, sub);
+                out = expand ? eval_query_bound(spread ? spread : x, sub)
+                             : query_eval_bound(x, sub);
                 g_rw_kept = kept0;
                 g_rw_kept_tbl = kept_tbl0;
             }
+            if (read && !RAY_IS_ERR(read)) ray_release(read);
             if (spread && !RAY_IS_ERR(spread)) ray_release(spread);
             g_active_query_table = prev_table;
             ray_env_pop_scope();
@@ -57661,6 +58307,14 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* da
                          : eval_expr_per_row_impl(expr, sub, nrows);
             g_rw_kept = kept0;
             g_rw_kept_tbl = kept_tbl0;
+        }
+        /* an `if` the evaluator planned (rw_chain) met such a cell: the
+         * expression once more with every such `if` left to the evaluator */
+        if (RAY_UNLIKELY(out && RAY_IS_ERR(out)) && !ray_if_cell_decline && ray_if_cell_is(out)) {
+            bool one = ray_if_cell_one(out);
+            ray_error_free(out);
+            if (cerr) ray_error_free(cerr);
+            return update_eval_cell_again(sub, expr, expand, dag_declined, mask, one);
         }
         if ((!out || RAY_IS_ERR(out)) && cerr) {
             if (out) ray_error_free(out);
@@ -57954,8 +58608,8 @@ static ray_t* update_eval_kept_once(ray_t* tbl, ray_t* expr, ray_t* kept) {
         /* names no column but spreads a scalar (#1682): one column carries
          * the kept rows' count */
         else if (n == 0 && update_expr_has_spread(x, 0)) {
-            int64_t c0 = ray_table_col_name(src, 0);
-            narrow = project_table_cols(src, &c0, 1);
+            int64_t c0[1] = { ray_table_col_name(src, 0) };
+            narrow = project_table_cols(src, c0, 1);
         }
         if (refs_hdr) scratch_free(refs_hdr);
         if (narrow && RAY_IS_ERR(narrow)) { if (plan) ray_release(plan); return narrow; }
@@ -59209,7 +59863,7 @@ ray_t* ray_update(ray_t** args, int64_t n) {
     g_query_clauses = n == 1 ? args[0] : NULL;
     ray_t* r = RAY_UNLIKELY(!qfa_none() || (n == 1 && args[0] && query_dotted_form_head(args[0], 0))) ? ray_update_qfa(args, n) : ray_update_forms(args, n);
     g_query_clauses = outer;
-    return plan_oom_end(r, was);
+    return plan_oom_end(if_cell_escaped(r), was);
 }
 
 /* (count x) of an atom that reads no column is 1, as in select (#2005):
@@ -59681,7 +60335,7 @@ static ray_t* ray_update_lowered_in(ray_t** args, int64_t n, bool user_fn) {
  * long as the group, which no row of it takes: the group's value still has
  * the arm's length, as `select ... by:` reads it (#1991). */
 __attribute__((noinline))
-static ray_t* update_eval_group(ray_t* sub, ray_t* expr, bool expand, bool* dag_declined,
+static ray_t* update_eval_group(ray_t* sub, ray_t* expr, bool expand, update_decl_t* dag_declined,
                                 int64_t gsize) {
     uint32_t len_seen = ray_if_len_seen;
     if (RAY_UNLIKELY(g_if_mix.upd_do < 0)) {
@@ -60042,7 +60696,7 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                 pure_expansion = query_inline_pure(candidate, 0);
             }
             bool cache_dependencies = (prepared_expr ? pure_expansion : query_inline_pure(agg_expr, 0));
-            bool dag_declined = false;   /* the planner declined this expression for a group */
+            update_decl_t dag_declined = {0};   /* the planner declined this expression for a group */
             g_if_mix.upd_out = agg_expr;  /* the output its groups compile (compile_if_mix) */
             g_if_mix.upd_rows = -1;
             g_if_mix.upd_do = -1;  /* its group do's names, at its first group */
@@ -60163,7 +60817,7 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                  * binds a `let`: its groups bind it from their own rows
                  * (hoist_do_shape), which the whole table does not give
                  * the `if`, and a select by: reads it per group too (#2240). */
-                if (gi == 0 && dag_declined && !RAY_IS_ERR(agg_result) &&
+                if (gi == 0 && dag_declined.declined && !RAY_IS_ERR(agg_result) &&
                     rw_has_if(agg_expr, tbl, 0) && !expr_binds_let(agg_expr, tbl, 0)) {
                     ray_t* x = expand ? query_inline_helpers(agg_expr, tbl) : (ray_retain(agg_expr), agg_expr);
                     ray_t* err = rw_inner_ifs_check(x, tbl, nrows2, 0, true);
@@ -60202,6 +60856,19 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                     continue;
                 }
 
+                /* An output that is itself an `if` left for a cell (#2264)
+                 * gives each group the text its rows take, a symbol or a
+                 * string: the column keeps the text type the planner gave
+                 * the `if`, as before.  A call over it gets its value as
+                 * the if gives it. */
+                if (RAY_UNLIKELY(dag_declined.text) && agg_result && !RAY_IS_ERR(agg_result)) {
+                    agg_result = update_by_text_keep(agg_result, agg_expr, tbl, dag_declined.text);
+                    if (!agg_result || RAY_IS_ERR(agg_result)) {
+                        ray_release(out_col);
+                        UPDATE_BY_CLEANUP_COLS(); ray_release(groups); ray_release(tbl); DICT_VIEW_CLOSE(updv);
+                        return agg_result ? agg_result : ray_error("oom", NULL);
+                    }
+                }
                 /* Determine output type from first group */
                 if (first_group) {
                     if (ray_is_atom(agg_result)) out_type = -agg_result->type;
@@ -60394,6 +61061,11 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                 /* rejected outright, not declined: no interpreter retry */
                 mask_vec = graph_take_compile_err(g);
                 rejected = true;
+            } else if (RAY_UNLIKELY(g->if_cell_left) && !table_has_parted_columns(tbl)) {
+                /* an `if` of a LIST column's cell: its direct call
+                 * (if_cell_direct), its value or its error, no retry */
+                mask_vec = if_cell_direct(where_expr, tbl);
+                rejected = mask_vec != NULL;
             }
             ray_graph_free(g);
         }
