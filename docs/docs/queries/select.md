@@ -1641,6 +1641,16 @@ row too, here and under
 count of its argument in two statements, `(sum (hq v))` over the same four
 rows is `16`, `9` over a `where:` keeping three, and under `by:` each
 group's count times its rows ([#1576](https://github.com/RayforceDB/rayforce/issues/1576)).
+Under `by:` one such helper is the exception: a helper with statements
+before a value that aggregates one of its parameters, given the rows for
+it, answers each group's direct call, as a closure doing the same does.
+With `h2` written `(fn [x] 1 x (sum x))`, `(sum (h2 v))` under `by:` is
+each group's sum of `v`, in `select` and in `update`, with and without
+`where:`; without `by:` its scalar still stands for every row. Written in
+place, or as a helper of one statement the planner opens, `(sum (sum v))`
+under `by:` still raises `domain`. Until 2026-12 such a helper's group
+value was spread over the group's rows and aggregated again
+([#2263](https://github.com/RayforceDB/rayforce/issues/2263)).
 `update` spreads a scalar the same way, on every route
 ([#1682](https://github.com/RayforceDB/rayforce/issues/1682)), and so does
 a one-element vector written as a value (a name's, a parameter's, a
