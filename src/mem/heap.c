@@ -103,12 +103,17 @@ static uint32_t     dfd_bits;
 static uint32_t     dfd_count;
 static atomic_flag  dfd_lock_flag = ATOMIC_FLAG_INIT;
 
+/* A cache of the environment's answer: threads that ask first at the same
+ * time each read it and store the same value, so the reads and the store
+ * are atomic and need no ordering (#2532). */
 static bool dfd_enabled(void) {
-    static int on = -1;
-    if (on < 0) {
-        on = ray_env_flag("RAY_DFD") ? 1 : 0;
+    static _Atomic(int) on = -1;
+    int v = atomic_load_explicit(&on, memory_order_relaxed);
+    if (v < 0) {
+        v = ray_env_flag("RAY_DFD") ? 1 : 0;
+        atomic_store_explicit(&on, v, memory_order_relaxed);
     }
-    return on == 1;
+    return v == 1;
 }
 
 static void dfd_lock(void)   { while (atomic_flag_test_and_set_explicit(&dfd_lock_flag, memory_order_acquire)) {} }
