@@ -1,0 +1,23 @@
+;; In an update with by:, a helper that adds a function to a column raises
+;; type, as its direct call does: the function is no value a planned
+;; constant holds (#2285).  An arm no row takes answers as before.
+(set t2285 (table [g x] (list ['a 'a 'b 'b] [110 230 320 450])))
+(set f2285 (fn [x] (+ + x)))
+(set m2285 (fn [x] (* x -)))
+(set c2285 ((fn [c0] (fn [x] (+ + x))) 1))
+
+(f2285 [110 230 320 450]) !- type
+(at (update {r: (f2285 x) from: t2285 by: g}) 'r) !- type
+(at (update {r: (m2285 x) from: t2285 by: g}) 'r) !- type
+(at (update {r: (c2285 x) from: t2285 by: g}) 'r) !- type
+(at (update {r: (+ 1 (f2285 x)) from: t2285 by: g}) 'r) !- type
+(at (update {r: (if (> x 300) (f2285 x) x) from: t2285 by: g}) 'r) !- type
+(at (update {r: (f2285 x) from: t2285}) 'r) !- type
+(at (select {r: (f2285 x) from: t2285 by: g}) 'r) !- type
+
+;; an arm no row takes
+(at (update {r: (if (> x 1000) (f2285 x) x) from: t2285 by: g}) 'r) -- [110 230 320 450]
+(at (update {r: (if (> x 1000) (m2285 x) 0) from: t2285 by: g}) 'r) -- [0 0 0 0]
+
+;; a helper of numbers is unchanged
+(at (update {r: ((fn [x] (+ x 1)) x) from: t2285 by: g}) 'r) -- [111 231 321 451]
