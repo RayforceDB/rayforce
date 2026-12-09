@@ -1,0 +1,58 @@
+;; An aggregate that pairs an atom's membership in a column with another
+;; argument, or counts it, raises type, as the direct call does for one
+;; boolean: keyless and under by:, select and update, every spelling (#2296).
+;; The one-argument aggregates read it as one row (#2238).
+(set T (table [k j w] (list ['a 'a 'b 'b 'c] [4 0 4 4 7] [1.0 2.0 3.0 1.0 2.0])))
+(set hi (fn [v] (in 4 v)))
+(set IN in)
+(wavg (in 4 [4 0]) [4 0]) !- type
+(select {r: (wavg (in 4 j) j) from: T by: k}) !- type
+(update {r: (wavg (in 4 j) j) from: T by: k}) !- type
+(select {r: (wsum (in 4 j) j) from: T by: k}) !- type
+(update {r: (wsum j (not-in 4 j)) from: T by: k}) !- type
+(select {r: (wavg j (in 4 j)) from: T by: k}) !- type
+(select {r: (cov (in 4 j) w) from: T by: k}) !- type
+(select {r: (scov w (in 4 j)) from: T}) !- type
+(select {r: (pearson_corr (in 4 j) w) from: T where: (> j 0)}) !- type
+(select {r: (top (in 4 j) 1) from: T by: k}) !- type
+(select {r: (bot (in 4 j) 2) from: T}) !- type
+(select {r: (wavg (in 4 j) j) from: T}) !- type
+(select {r: (wavg (hi j) j) from: T by: k}) !- type
+(select {r: (wavg (IN 4 j) j) from: T by: k}) !- type
+(select {r: (wavg ((fn [v] (in 4 v)) j) j) from: T by: k}) !- type
+;; as before: one argument, a membership inside another call, the column
+;; on the left
+(at (select {r: (sum (in 4 j)) from: T by: k}) 'r) -- [1 1 0]
+(at (select {r: (med (in 4 j)) from: T by: k}) 'r) -- [1.0 1.0 0.0]
+(at (select {r: (wavg (in j [4]) w) from: T by: k}) 'r) -- [1.0 2.0 0Nf]
+(at (select {r: (wsum j w) from: T by: k}) 'r) -- [4.0 16.0 14.0]
+;; raised where the aggregate runs: not in an arm an if never takes
+(at (select {r: (if false (wavg (in 4 j) j) 0.0) from: T by: k}) 'r) -- [0.0 0.0 0.0]
+(at (select {r: (if false (top (in 4 j) 1) 0) from: T}) 'r) -- [0 0 0 0 0]
+;; over no rows read, keyless or by:, every spelling keeps its answer
+(set T0 (take T 0))
+(set clo ((fn [c] (fn [v] (in c v))) 4))
+(at (select {r: (wavg (in 4 j) j) from: T0}) 'r) -- [0Nf]
+(at (select {r: (wavg (clo j) j) from: T0}) 'r) -- [0Nf]
+(at (select {r: (wavg (in (if true 4 5) j) j) from: T0}) 'r) -- [0Nf]
+(at (select {r: (wsum (clo j) w) from: T0}) 'r) -- [0.0]
+(at (select {r: (wavg (clo j) j) from: T where: (> j 100)}) 'r) -- [0Nf]
+(at (select {r: (wavg (in 4 j) j) from: T where: (> j 100) by: k}) 'r) -- []
+(count (at (select {r: (wavg (clo j) j) from: T0 by: k}) 'r)) -- 0
+;; over rows the closure and the if atom raise as the others do
+(select {r: (wavg (clo j) j) from: T}) !- type
+(select {r: (wavg (in (if true 4 5) j) j) from: T by: k}) !- type
+;; the aggregate is named by the builtin it is, beside a column of its name
+(set Tc (table [k j wavg] (list ['a 'a 'b] [4 0 4] [1 2 3])))
+(try (select {r: (wavg (in 4 j) j) from: Tc by: k}) (fn [e] (at e 'msg))) -- "wavg expects two numeric vectors, got an atom's membership, one b8"
+;; both arguments are read first, as in the direct call: an error of the
+;; other argument is the answer
+(select {r: (wavg (in 4 j) undefined_name_2296) from: T by: k}) !- name
+;; an empty list argument is no membership: the call is the direct call's
+;; type error, keyless and under by:
+(wavg () (in 4 [4 0])) !- type
+(select {r: (wavg () (in 4 j)) from: T}) !- type
+(select {r: (wavg (in 4 j) ()) from: T}) !- type
+(select {r: (wavg () (in 4 j)) from: T by: k}) !- type
+(update {r: (wsum () (in 4 j)) from: T}) !- type
+(update {r: (wavg () (in 4 j)) from: T by: k}) !- type

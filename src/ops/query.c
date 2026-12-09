@@ -37336,6 +37336,7 @@ typedef struct {
     bool big;       /* an atom may be too big to write in place (in_big_atom) */
     uint64_t old;   /* the outputs kept to the limits before #2176 (IN_OLD_BIT) */
     bool oom;       /* the source could not be prepared for lack of memory */
+    int8_t kept;    /* the where: keeps a row: 1, none: -1, 0 not asked */
 } in_atom_ctx_t;
 
 /* Prepares the rows read: false when the where: cannot be evaluated here,
@@ -37767,6 +37768,67 @@ static ray_t* in_big_value(in_atom_ctx_t* x, ray_t* a, int64_t at) {
  * text, as count_atom_walk keeps it.  An atom with an effect is evaluated
  * once: its value stands in the call's text when the membership is not
  * taken here. */
+static ray_t* in_pair_member_refused(ray_t* e, ray_t* tbl, in_atom_ctx_t* x);
+static bool in_by_quantile_rows(ray_t* tbl);
+/* Does the keyless query read a row: its table has one and its where:,
+ * evaluated here, keeps one?  Not inside a run over no rows' probe row. */
+static __attribute__((noinline, cold)) bool in_atom_rows_read(in_atom_ctx_t* x) {
+    if (g_norows_probe_depth != 0 || ray_table_nrows(x->tbl) == 0) return false;
+    if (!x->where) return true;
+    if (!in_atom_prepare(x) || !x->src) return false;
+    if (x->kept != 0) return x->kept > 0;
+    if (!x->wsym && !x->update && table_has_parted_columns(x->src)) {
+        /* a parted source with a pure where: has no mask here: the rows it
+         * keeps, read over the partitions once.  When it keeps none, the
+         * query reads those rows (none) with an empty mask, as a where:
+         * that is not pure reads them (in_atom_prepare), so the where: is
+         * not evaluated again. */
+        ray_t* k = parted_kept_rows(x->dict, x->tbl, x->where, false);
+        if (!k || RAY_IS_ERR(k)) {
+            if (k) ray_error_free(k);
+            x->kept = -1;
+            return false;
+        }
+        if (ray_table_nrows(k) > 0) { ray_release(k); x->kept = 1; return true; }
+        x->kept = -1;
+        ray_t* mask = ray_vec_new(RAY_BOOL, 0);
+        int64_t wid = split_hidden_id(k, SPLIT_HIDDEN_HB, 0);
+        ray_t* sym = ray_sym(wid);
+        ray_t* src = mask && !RAY_IS_ERR(mask) && sym && !RAY_IS_ERR(sym) ? ray_table_add_col(k, wid, mask) : NULL;
+        if (mask && !RAY_IS_ERR(mask)) ray_release(mask); else if (mask) ray_error_free(mask);
+        if (!src || RAY_IS_ERR(src)) {   /* the query then runs as written */
+            if (!src) ray_release(k); else ray_error_free(src);
+            if (sym && !RAY_IS_ERR(sym)) ray_release(sym); else if (sym) ray_error_free(sym);
+            return false;
+        }
+        ray_release(x->src);
+        x->src = src;
+        x->wsym = sym;
+        return false;
+    }
+    ray_t* m = x->wsym ? ray_table_col(x->src, x->wsym->i64) : NULL;
+    if (!m || RAY_IS_ERR(m) || m->type != RAY_BOOL) return ray_table_nrows(x->src) > 0;
+    /* any kept row, 128 bytes at a time */
+    typedef uint64_t rows_v4_t __attribute__((vector_size(32)));
+    const uint8_t* b = (const uint8_t*)ray_data(m);
+    int64_t len = m->len, i = 0;
+    bool any = false;
+    for (; i + 128 <= len && !any; i += 128) {
+        rows_v4_t w[4];
+        memcpy(w, b + i, sizeof w);
+        rows_v4_t o = (w[0] | w[1]) | (w[2] | w[3]);
+        any = (o[0] | o[1] | o[2] | o[3]) != 0;
+    }
+    for (; i + 8 <= len && !any; i += 8) {
+        uint64_t w;
+        memcpy(&w, b + i, sizeof w);
+        any = w != 0;
+    }
+    for (; i < len && !any; i++) any = b[i] != 0;
+    x->kept = any ? 1 : -1;
+    return any;
+}
+
 static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > QUERY_MAX_NEST) {
         if (e) ray_retain(e);
@@ -37775,6 +37837,10 @@ static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int d
     ray_t** el = (ray_t**)ray_data(e);
     ray_t* h = el[0];
     if (head_calls_user_fn(h) || walk_keeps_form(h)) { ray_retain(e); return e; }
+    if (e->len == 3) {
+        ray_t* refused = in_pair_member_refused(e, x->tbl, x);
+        if (refused) { if (!RAY_IS_ERR(refused)) (*n)++; return refused; }
+    }
     ray_t* (*mf)(ray_t*, ray_t*) = e->len == 3 ? in_atom_head_fn(h, x->tbl) : NULL;
     int64_t ref;
     ray_t* a = mf ? el[1] : NULL;
@@ -38403,9 +38469,10 @@ static bool in_big_reads(ray_t* a, ray_t* tbl) {
 /* in_lambda_walk of `e`, an output or a part of one, with the limits there
  * were before #2176. */
 static ray_t* in_lambda_walk_old(ray_t* e, ray_t* tbl, int* n) {
+    bool was = g_in_twin_old;   /* a walk may run inside another (#2296) */
     g_in_twin_old = true;
     ray_t* w = in_lambda_walk(e, tbl, n, 0, false);
-    g_in_twin_old = false;
+    g_in_twin_old = was;
     return w;
 }
 
@@ -38530,6 +38597,9 @@ static ray_t* query_in_atoms(ray_t* dict, ray_t* tbl, bool update, in_left_t lef
         ray_release(w);
         if (!engine || RAY_IS_ERR(engine)) { err = engine ? engine : ray_error("oom", NULL); engine = NULL; }
     }
+    /* a parted source whose where: keeps no row: the query reads the rows
+     * read (in_atom_rows_read), not the partitions again */
+    if (!err && !engine && x.kept < 0 && x.wsym && x.src && x.src != tbl && !update) { engine = dict; ray_retain(engine); }
     /* the query reads the rows the where: was evaluated for */
     if (!err && engine && x.src && (x.wsym || x.src != tbl)) {
         ray_t* mask = x.wsym && update ? ray_table_col(x.src, x.wsym->i64) : NULL;
@@ -38816,6 +38886,102 @@ static bool in_by_quantile_head(ray_t* h, ray_t* p) {
             (const void*)(uintptr_t)fn->i64 == (const void*)ray_quantile_fn);
 }
 
+/* Is `e` an aggregate that pairs its argument with another, wavg, wsum,
+ * cov, scov, pearson_corr, or counts it, top and bot, by the function its
+ * head holds, one of whose arguments is an atom's membership in a column?
+ * That membership is one boolean, and each call over the rows raises type
+ * for it, as the direct call does (#2296); the one-argument aggregates read
+ * it as one row (#2238).  The call that raises it when it runs, an oom
+ * error, or NULL. */
+static ray_t* in_lambda_walk_old(ray_t* e, ray_t* tbl, int* n);
+/* The type error such an aggregate raises when it runs, as its direct call
+ * raises it: args are its name (a string) and its two arguments,
+ * evaluated first, so an error of theirs comes first.  Under by: it is
+ * each group's call. */
+static ray_t* in_pair_member_raise(ray_t** args, int64_t n, bool count) {
+    ray_t* nm = n > 0 && args[0] && args[0]->type == -RAY_STR ? args[0] : NULL;
+    int nl = nm ? (int)ray_str_len(nm) : 1;
+    const char* np = nm ? ray_str_ptr(nm) : "?";
+    return count ? ray_error("type", "%.*s expects a vector, got an atom's membership, one b8", nl, np)
+                 : ray_error("type", "%.*s expects two numeric vectors, got an atom's membership, one b8", nl, np);
+}
+static ray_t* in_pair_member_raise_fn(ray_t** args, int64_t n)  { return in_pair_member_raise(args, n, false); }
+static ray_t* in_count_member_raise_fn(ray_t** args, int64_t n) { return in_pair_member_raise(args, n, true); }
+
+static __attribute__((noinline, cold)) ray_t* in_pair_member_refused(ray_t* e, ray_t* tbl, in_atom_ctx_t* x) {
+    ray_t** el = (ray_t**)ray_data(e);
+    if (!el[0] || el[0]->type != -RAY_SYM || (el[0]->attrs & ATTR_QUOTED) ||
+        query_head_col_hides(tbl, el[0]->i64) || ray_env_has_lexical_local(el[0]->i64)) return NULL;
+    ray_t* fn = ray_env_get_head(el[0]->i64);
+    if (!fn || fn->type != RAY_BINARY) return NULL;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    bool pair = f == (const void*)ray_wavg_fn || f == (const void*)ray_wsum_fn || f == (const void*)ray_cov_fn ||
+                f == (const void*)ray_scov_fn || f == (const void*)ray_pearson_corr_fn;
+    bool count = f == (const void*)ray_top_fn || f == (const void*)ray_bot_fn;
+    if (!pair && !count) return NULL;
+    for (int64_t i = 1; i < 3; i++) {
+        if (!el[i] || el[i]->type != RAY_LIST || (el[i]->attrs & ATTR_QUOTED) || el[i]->len == 0) continue;
+        /* a helper or a lambda in place is read as its twin, as the
+         * aggregates of one argument read it */
+        int k = 0;
+        ray_t* a = el[i];
+        if (head_calls_user_fn(((ray_t**)ray_data(a))[0])) {
+            a = in_lambda_walk_old(a, tbl, &k);
+            if (!a || RAY_IS_ERR(a)) return a ? a : ray_error("oom", NULL);
+        } else {
+            ray_retain(a);
+        }
+        ray_t** ae = (ray_t**)ray_data(a);
+        bool member = a->type == RAY_LIST && !(a->attrs & ATTR_QUOTED) && a->len == 3 &&
+                      ae[0] && ae[0]->type == -RAY_SYM && ((in_atom_gate_mask() >> ((uint64_t)ae[0]->i64 & 63)) & 1) &&
+                      in_atom_head_fn(ae[0], tbl) && in_by_atom(ae[1], tbl);
+        if (!member) { ray_release(a); continue; }
+        /* keyless, over no rows read the query keeps its answer: no row says
+         * how the membership would be read (#2296); asked before the call
+         * is built */
+        if (x && !in_atom_rows_read(x)) { ray_release(a); return NULL; }
+        /* the membership as the call reads it: the twin, its atom's value
+         * when that is a call reading no column and with no effect, so
+         * that over no rows it is read as the written one is (#2052) */
+        if (ae[1] && ae[1]->type == RAY_LIST && query_text_effect_free(ae[1]) && expr_reads_no_column(ae[1], tbl)) {
+            ray_t* v = in_atom_eval(ae[1], false);
+            if (v && RAY_IS_ERR(v)) { ray_release(a); return v; }
+            ray_t* lit = v && ray_is_atom(v) ? query_value_literal(v, NULL, NULL) : NULL;
+            if (!lit && v) ray_release(v);
+            if (lit && RAY_IS_ERR(lit)) { ray_release(a); return lit; }
+            if (lit) {
+                ray_t* m = ray_list_new(3);
+                if (m && !RAY_IS_ERR(m)) m = ray_list_append_take(m, ae[0]);
+                if (m && !RAY_IS_ERR(m)) m = ray_list_append_take(m, lit);
+                if (m && !RAY_IS_ERR(m)) m = ray_list_append_take(m, ae[2]);
+                ray_release(lit);
+                if (!m || RAY_IS_ERR(m)) { ray_release(a); return m ? m : ray_error("oom", NULL); }
+                m->attrs = a->attrs;
+                ray_release(a);
+                a = m;
+            }
+        }
+        /* the call that raises it when it runs, named by the builtin the
+         * head holds: an arm never taken never raises, as the direct
+         * call's */
+        const char* fname = ray_fn_name(fn);
+        ray_t* rf = ray_fn_vary(count ? "top" : "wavg", RAY_FN_NONE,
+                                count ? in_count_member_raise_fn : in_pair_member_raise_fn);
+        ray_t* nm = ray_str(fname, strlen(fname));
+        ray_t* call = rf && !RAY_IS_ERR(rf) && nm && !RAY_IS_ERR(nm) ? ray_list_new(4) : NULL;
+        if (call && !RAY_IS_ERR(call)) call = ray_list_append_take(call, rf);
+        if (call && !RAY_IS_ERR(call)) call = ray_list_append_take(call, nm);
+        if (call && !RAY_IS_ERR(call)) call = ray_list_append_take(call, i == 1 ? a : el[1]);
+        if (call && !RAY_IS_ERR(call)) call = ray_list_append_take(call, i == 2 ? a : el[2]);
+        ray_release(a);
+        if (rf) { if (RAY_IS_ERR(rf)) ray_error_free(rf); else ray_release(rf); }
+        if (nm) { if (RAY_IS_ERR(nm)) ray_error_free(nm); else ray_release(nm); }
+        if (call && !RAY_IS_ERR(call)) call->attrs = e->attrs;
+        return call ? call : ray_error("oom", NULL);
+    }
+    return NULL;
+}
+
 /* `e`, a by: output, with the argument of each builtin aggregate that
  * holds such a membership read as one row through `one`, the argument's
  * helper calls written as their twins; `e` itself (retained) when none
@@ -38827,6 +38993,12 @@ static ray_t* in_by_walk(ray_t* e, ray_t* tbl, ray_t* one, int* n, int depth) {
     }
     ray_t** el = (ray_t**)ray_data(e);
     if (walk_keeps_form(el[0])) { ray_retain(e); return e; }
+    if (e->len == 3) {
+        ray_t* refused = in_pair_member_refused(e, tbl, NULL);
+        /* over no group the query keeps its answer (#2296) */
+        if (refused && !RAY_IS_ERR(refused) && !in_by_quantile_rows(tbl)) { ray_release(refused); refused = NULL; }
+        if (refused) { if (!RAY_IS_ERR(refused)) (*n)++; return refused; }
+    }
     /* an aggregate, its first argument the values: a second only for
      * percentile and quantile with a literal probability, kept as written
      * (with any other probability the planner already evaluates each

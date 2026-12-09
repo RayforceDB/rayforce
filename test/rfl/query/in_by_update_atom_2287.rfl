@@ -75,18 +75,21 @@
 cnt -- 1
 (at (select {r: (percentile (in 4 j) 50) from: T where: (> j 0) by: k}) 'r) -- [1.0 1.0 0.0]
 
-;; the other aggregates of two arguments are not rewritten: as on dev,
-;; apart from each group's direct call (#2296)
-(at (select {r: (wavg (in 4 j) j) from: T by: k}) 'r) -- [2.0 4.0 7.0]
-(at (select {r: (top (in 4 j) 1) from: T by: k}) 'r) -- (list [true] [true] [true])
-(at (update {r: (wsum (in 4 j) j) from: T by: k}) 'r) -- [4.0 4.0 8.0 8.0 7.0]
+;; the other aggregates of two arguments raise type for the membership, one
+;; boolean, as each group's direct call does (#2296)
+(select {r: (wavg (in 4 j) j) from: T by: k}) !- type
+(select {r: (top (in 4 j) 1) from: T by: k}) !- type
+(update {r: (wsum (in 4 j) j) from: T by: k}) !- type
 
 ;; nor is an atom of theirs read ahead in an update: an if is evaluated
-;; with each group's call, as on dev
+;; with each group's call.  The select of the groups' values now raises
+;; type for wavg and wsum of the membership (#2296), and the update's
+;; per-group call, which reads it as one row beside the group's two rows,
+;; raises length; top and bot keep each group's call
 (at (update {r: (top (in (if true 4 5) j) 1) from: T by: k}) 'r) -- [true true true true false]
 (at (update {r: (bot (in (if true 4 5) j) 1) from: T by: k}) 'r) -- [true true true true false]
-(at (update {r: (wavg j (in (if true 4 5) j)) from: T by: k}) 'r) -- [1.0 1.0 1.0 1.0 1.0]
-(at (update {r: (wsum j (in (if true 4 5) j)) from: T by: k}) 'r) -- [4.0 4.0 8.0 8.0 7.0]
+(update {r: (wavg j (in (if true 4 5) j)) from: T by: k}) !- length
+(update {r: (wsum j (in (if true 4 5) j)) from: T by: k}) !- length
 
 ;; an aggregate over a constant set is a constant's, spread over the
 ;; group's rows as (sum true) is: no column, no membership to read

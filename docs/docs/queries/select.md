@@ -905,7 +905,15 @@ aggregate reads the group's one value as one row, in the type it gives over
 any other argument, so `(sum (in 1 n))` is `[1 0]` and `(count (in 1 n))`
 is `[1 1]`, and a user aggregate is called with the value itself, `false`
 or `true`; an `update` writes each group's value to its rows
-([#2238](https://github.com/RayforceDB/rayforce/issues/2238)). The same holds over parted and splayed tables. The column
+([#2238](https://github.com/RayforceDB/rayforce/issues/2238)). The same holds over parted and splayed tables. An aggregate that pairs
+the membership with another argument, `wavg`, `wsum`, `cov`, `scov` or
+`pearson_corr`, or counts it, `top` and `bot`, raises `type`, as the direct
+call does for one boolean, keyless and under `by:`, in a select and an
+`update`, on every spelling of the membership, where the query reads a row
+(over no rows it answers as before); an `update` under `by:` with
+an atom it does not read ahead, an `if`, takes each group's call, which
+raises `length` for `wavg` and `wsum`
+([#2296](https://github.com/RayforceDB/rayforce/issues/2296)). The column
 on the left, `(in n [1 5])`, is one answer per row as before, and so is `in`
 used as a `where:` filter
 ([#2008](https://github.com/RayforceDB/rayforce/issues/2008)).

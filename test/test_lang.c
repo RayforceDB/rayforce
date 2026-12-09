@@ -4762,21 +4762,30 @@ static test_result_t test_eval_in_by_where_runs(void) {
     ray_t* t = ray_eval_str("(set _WT (table [k j p q] (list [1 1 2 2 3] [4 0 4 4 7] [1 2 3 4 5] [5 4 3 2 1])))");
     TEST_ASSERT_FMT(t && !RAY_IS_ERR(t), "setup");
     ray_release(t);
-    static const struct { const char* q; int64_t runs; } cases[] = {
-        { "(select {r: (sum j) from: _WT where: (> j 0) by: k})", 0 },
-        { "(select {r: (- 10 (sum (in 4 j))) from: _WT where: (> j 0) by: k})", 0 },
-        { "(select {r: (sum (* p q)) from: _WT where: (in (% j 10) [4 7]) by: k})", 0 },
-        { "(select {r: (percentile j 50) from: _WT where: (> j 0) by: k})", 0 },
-        { "(select {r: (wavg j (in 4 j)) from: _WT where: (> j 0) by: k})", 0 },
-        { "(select {r: (percentile (in 4 j) 50) from: _WT by: k})", 0 },
-        { "(select {r: (percentile (in 4 j) 50) from: _WT where: (> j 0) by: k})", 1 },
-        { "(select {r: (quantile (in 4 j) 0.5) from: _WT where: (> j 100) by: k})", 1 },
+    /* `err`: the query raises it.  A paired aggregate of a membership asks
+     * once, as a percentile does, whether the where: keeps a row (#2296) */
+    static const struct { const char* q; int64_t runs; const char* err; } cases[] = {
+        { "(select {r: (sum j) from: _WT where: (> j 0) by: k})", 0, NULL },
+        { "(select {r: (- 10 (sum (in 4 j))) from: _WT where: (> j 0) by: k})", 0, NULL },
+        { "(select {r: (sum (* p q)) from: _WT where: (in (% j 10) [4 7]) by: k})", 0, NULL },
+        { "(select {r: (percentile j 50) from: _WT where: (> j 0) by: k})", 0, NULL },
+        { "(select {r: (wavg j (in 4 j)) from: _WT where: (> j 0) by: k})", 1, "type" },
+        { "(select {r: (percentile (in 4 j) 50) from: _WT by: k})", 0, NULL },
+        { "(select {r: (percentile (in 4 j) 50) from: _WT where: (> j 0) by: k})", 1, NULL },
+        { "(select {r: (quantile (in 4 j) 0.5) from: _WT where: (> j 100) by: k})", 1, NULL },
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         int64_t runs0 = ray_in_by_where_runs_for_test;
         ray_t* r = ray_eval_str(cases[i].q);
-        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "%s: no answer", cases[i].q);
-        ray_release(r);
+        TEST_ASSERT_FMT(r != NULL, "%s: no value", cases[i].q);
+        if (cases[i].err) {
+            TEST_ASSERT_FMT(RAY_IS_ERR(r) && strcmp(ray_err_code(r), cases[i].err) == 0, "%s: not %s", cases[i].q, cases[i].err);
+            ray_error_free(r);
+            ray_error_clear();
+        } else {
+            TEST_ASSERT_FMT(!RAY_IS_ERR(r), "%s: no answer", cases[i].q);
+            ray_release(r);
+        }
         int64_t runs = ray_in_by_where_runs_for_test - runs0;
         TEST_ASSERT_FMT(runs == cases[i].runs, "%s: the where: mask evaluated %lld times, not %lld",
                         cases[i].q, (long long)runs, (long long)cases[i].runs);
