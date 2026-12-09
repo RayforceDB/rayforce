@@ -1,0 +1,61 @@
+;; The generic null is no argument of a builtin wherever a query reads it
+;; (#2466): held by a global, by a parameter, read by a named helper's body,
+;; given by a helper, or computed once for an aggregate under by:.  Each
+;; raises type, as the direct call does, and as the written null already
+;; did.  A name holding the generic null otherwise reads as the written null:
+;; nil?, type and identical take it, and alone it is the output's value.
+(set t (table [x k] (list [110 230 320 450] [1 1 2 2])))
+(set T0 (select {from: t where: (> x 9999)}))
+(set N null)
+(set H (fn [x] (if (first N) x 0)))
+(set H0 (fn [x] (if (first null) x 0)))
+(set hn (fn [] null))
+
+;; a global holding null
+(select {r: (count N) from: t}) !- type
+(select {r: ((fn [x] (if (first N) x 0)) x) from: t}) !- type
+(select {r: (H x) from: t}) !- type
+(update {r: (H x) from: t}) !- type
+(update {r: (if (first N) x 0) from: t}) !- type
+(update {r: (+ x (first N)) from: t}) !- type
+(update {r: (first N) from: t}) !- type
+(select {r: (first (if true N N)) from: t}) !- type
+(select {r: (+ x N) from: t}) !- type
+(update {r: (neg N) from: t}) !- type
+(select {r: (first N) from: t by: k}) !- type
+(select {r: (count N) from: T0}) !- type
+(H (at t 'x)) !- type
+(count N) !- type
+
+;; a parameter holding null
+(select {r: ((fn [x n] (first n)) x N) from: t}) !- type
+(select {r: ((fn [x n] (count n)) x N) from: t}) !- type
+
+;; count of null under by:, computed once
+(select {r: (count (at (list null) 0)) from: t by: k}) !- type
+(select {r: (count (if true null null)) from: t by: k}) !- type
+(select {r: (first (at (list null) 0)) from: T0 by: k}) !- type
+(count (at (list null) 0)) !- type
+
+;; a named helper over no rows, and a helper giving null
+(select {r: (H0 x) from: T0}) !- type
+(select {r: (H x) from: T0}) !- type
+(H0 (at T0 'x)) !- type
+(select {r: (first (hn)) from: t}) !- type
+(select {r: (count (hn)) from: t}) !- type
+(first (hn)) !- type
+
+;; what takes the generic null keeps its answer, as the written null's
+(at (select {r: (nil? N) from: t}) 'r) -- [true true true true]
+(at (select {r: (nil? null) from: t}) 'r) -- [true true true true]
+(at (select {r: (if (nil? N) x 0) from: t}) 'r) -- [110 230 320 450]
+(at (select {r: (identical x N) from: t}) 'r) -- [false false false false]
+(at (select {r: (== x N) from: t}) 'r) -- [false false false false]
+(at (select {r: N from: t}) 'r) -- (at (select {r: null from: t}) 'r)
+(at (select {r: (if N x 0) from: t by: k}) 'r) -- (at (select {r: (if null x 0) from: t by: k}) 'r)
+(at (select {r: (nil? N) from: T0}) 'r) -- (at (select {r: (nil? null) from: T0}) 'r)
+(select {from: t where: (nil? N)}) -- t
+(type N) -- 'null
+
+;; a key holding null is refused as before
+(select {c: (count x) from: t by: N}) !- domain
