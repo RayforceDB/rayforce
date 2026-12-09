@@ -844,6 +844,10 @@ typedef struct ray_graph {
      * bytecode; a lambda written inline in the query keeps the query's
      * column rule for literals. */
     int             cexpr_helper_depth;
+    /* Depth of lambdas written in the query whose bodies are being
+     * inlined outside any named helper's body: a local of the frame the
+     * query runs in is what their call reads (#2503). */
+    int             cexpr_lit_depth;
     uint32_t        cexpr_depth;   /* nested compile_expr_dag calls under way */
     /* The nodes of the forms the text compiled so far shares, NULL until it
      * has shared many (query.c, compile_shared, #2271); dropped by

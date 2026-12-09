@@ -3676,6 +3676,23 @@ static ray_op_t* compile_if_chain_dag(ray_graph_t* g, ray_t** a, int64_t nargs) 
 
 static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr);
 
+static bool key_impure_builtin(ray_t* fn, int64_t id);
+static bool key_hof_builtin(const ray_t* fn);
+/* Is `lv`, the value the local `id` holds, a builtin the planner lowers as
+ * a call head in a lambda written in the query: no effect, no input but its
+ * arguments, no function it calls, and a name no global binds to another
+ * function (#2503)?  Not in or not-in: the select writes a lambda calling
+ * either with its twin first (#2054), and a local holding one is left to
+ * the call, as there. */
+static bool dag_lit_local_builtin(ray_t* lv, int64_t id) {
+    if (!lv || RAY_IS_ERR(lv) || lv->type < RAY_UNARY || lv->type > RAY_VARY) return false;
+    ray_t* gv = ray_env_get_global(id);
+    if ((gv && gv != lv) || ray_env_query_only_fn(id)) return false;
+    const void* f = (const void*)(uintptr_t)lv->i64;
+    if (f == (const void*)ray_in_eval_fn || f == (const void*)ray_not_in_fn) return false;
+    return !key_impure_builtin(lv, id) && !key_hof_builtin(lv);
+}
+
 /* The symbol X of a call (quote X), as written or as the query
  * writes a value (query_value_fn), or -1 for anything else. */
 static int64_t quote_call_sym(ray_t* e) {
@@ -4547,12 +4564,20 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
         /* A head bound as a value where the text is (a formal of a lambda
          * inlined here, a local of the frame the query runs in) is a call
          * through that value, however it is spelled (quote, if, count):
-         * the planner cannot lower it, and the evaluator calls it. */
-        if (head && head->type == -RAY_SYM && !(head->attrs & ATTR_QUOTED) &&
-            (cexpr_env_lookup(g, head->i64) ||
-             (g->cexpr_helper_depth > 0 ? ray_env_get_lexical_local_callee(head->i64)
-                                        : ray_env_get_lexical_local(head->i64))))
-            return NULL;
+         * the planner cannot lower it, and the evaluator calls it.  In
+         * the body of a lambda written in the query, a local holding a
+         * builtin with no effect that calls no function is that builtin,
+         * judged by the function it holds, as a global bound to it is
+         * (#2503); not when the name is a global holding another function,
+         * as quote, if or in, which the planner reads by name. */
+        if (head && head->type == -RAY_SYM && !(head->attrs & ATTR_QUOTED)) {
+            if (cexpr_env_lookup(g, head->i64)) return NULL;
+            ray_t* lv = g->cexpr_helper_depth > 0 ? ray_env_get_lexical_local_callee(head->i64)
+                                                  : ray_env_get_lexical_local(head->i64);
+            if (lv && !(g->cexpr_lit_depth > 0 && g->cexpr_helper_depth == 0 &&
+                        dag_lit_local_builtin(lv, head->i64)))
+                return NULL;
+        }
 
         /* Lambda invocation: `((fn [formals] body) a1 a2 …)`.
          * β-reduce at the DAG-node level — compile each actual
@@ -4603,7 +4628,9 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                 g->cexpr_env_top++;
                 pushed++;
             }
+            g->cexpr_lit_depth++;
             ray_op_t* result = compile_expr_dag(g, body);
+            g->cexpr_lit_depth--;
             cexpr_env_pop(g, pushed);
             return result;
         }
@@ -11109,6 +11136,23 @@ struct wv_scope_s {
     int     n;
 };
 
+/* What the name `id` holds where the walk reads it: in the query's own
+ * expression the frame's binding first; in a body a free name is a global,
+ * but in a lambda written in the query a local of the frame the query runs
+ * in holding a builtin the planner lowers there (dag_lit_local_builtin) is
+ * that builtin, as the call reads it (#2503).  A local holding a lambda or
+ * a builtin with an effect is read as before. */
+static ray_t* wv_head_value(int64_t id, const wv_scope_t* sc) {
+    if (!sc) return ray_env_get_head(id);
+    bool ql = false;
+    for (const wv_scope_t* s = sc; s && !ql; s = s->up) ql = s->query_lex;
+    if (ql && ray_env_has_lexical_local(id)) {
+        ray_t* lv = ray_env_get_head(id);
+        if (dag_lit_local_builtin(lv, id)) return lv;
+    }
+    return ray_env_get_global(id);
+}
+
 static int64_t wv_let_sym(const wv_scope_t* sc);
 /* Start the scope of a walk into the lambda `id` (written in `lex`) from
  * `caller`, with no name bound yet. */
@@ -11221,7 +11265,7 @@ static bool wv_name_set(wv_scope_t* sc, int64_t sym, bool d) {
 static const void* wv_head_native(ray_t* h, const wv_scope_t* sc) {
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return NULL;
     if (sc && wv_bound(sc, h->i64)) return NULL;
-    ray_t* fn = sc ? ray_env_get_global(h->i64) : ray_env_get_head(h->i64);
+    ray_t* fn = wv_head_value(h->i64, sc);
     return fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY ? (const void*)(uintptr_t)fn->i64 : NULL;
 }
 
@@ -11363,7 +11407,7 @@ static bool wv_fn_of(ray_t* a, ray_t* tbl, const wv_scope_t* sc, ray_t** fnv, co
         return true;
     }
     if (tbl_has_col(tbl, a->i64) && !(!sc && ray_env_has_lexical_local(a->i64))) return false;
-    ray_t* v = sc ? ray_env_get_global(a->i64) : ray_env_get(a->i64);
+    ray_t* v = sc ? wv_head_value(a->i64, sc) : ray_env_get(a->i64);
     if (!v || v->type != RAY_LAMBDA || !wv_lambda_value(v, true, &p, &b, &nb)) return false;
     *fnv = v; *lex = NULL;
     return true;
@@ -11390,7 +11434,7 @@ static bool wv_rowfree(ray_t* e, const wv_scope_t* sc, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || wv_bound(sc, h->i64)) return false;
-    ray_t* fn = ray_env_get_global(h->i64);
+    ray_t* fn = sc ? wv_head_value(h->i64, sc) : ray_env_get_global(h->i64);
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || (fn->attrs & RAY_FN_SPECIAL_FORM) ||
         key_hof_builtin(fn))
         return false;
@@ -11536,7 +11580,7 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
         } else {
             bool col = query_head_col_hides_in(tbl, h->i64, sc != NULL);
             if (col && (sc || !ray_env_has_lexical_local(h->i64))) { WV_SJ_SKIP(); return false; }
-            ray_t* v = sc ? ray_env_get_global(h->i64) : ray_env_get_head(h->i64);
+            ray_t* v = wv_head_value(h->i64, sc);
             if (!v) { WV_SJ_SKIP(); return false; }
             if (v->type == RAY_LAMBDA) {
                 ray_t* p_; ray_t* const* b_; int64_t nb_;
@@ -11812,7 +11856,7 @@ static int wv_operand_atom(ray_t* a, ray_t* tbl, const wv_scope_t* sc, int depth
     ray_t* h = as[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64)) return -1;
     if (sc && wv_bound(sc, h->i64)) return -1;
-    ray_t* fn = sc ? ray_env_get_global(h->i64) : ray_env_get_head(h->i64);
+    ray_t* fn = wv_head_value(h->i64, sc);
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || (fn->attrs & RAY_FN_SPECIAL_FORM)) return -1;
     const void* f = (const void*)(uintptr_t)fn->i64;
     if (f == (const void*)ray_enlist_fn || f == (const void*)ray_list_fn) return 0;
@@ -11852,7 +11896,7 @@ static int wv_elem_atom(ray_t* xs, ray_t* tbl, const wv_scope_t* sc, int depth) 
     ray_t* h = xe[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64)) return -1;
     if (sc && wv_bound(sc, h->i64)) return -1;
-    ray_t* fn = sc ? ray_env_get_global(h->i64) : ray_env_get_head(h->i64);
+    ray_t* fn = wv_head_value(h->i64, sc);
     if (!fn || fn->type != RAY_VARY) return -1;
     const void* f = (const void*)(uintptr_t)fn->i64;
     if (f != (const void*)ray_enlist_fn && f != (const void*)ray_list_fn) return -1;
@@ -11938,7 +11982,7 @@ static int hr_hof_one_value(ray_t* e, ray_t* fn, ray_t* tbl, const wv_scope_t* s
     /* a builtin called on atoms: an atomic one gives an atom */
     ray_t* h = es[fi];
     ray_t* b = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && !(sc && wv_bound(sc, h->i64))
-             ? (sc ? ray_env_get_global(h->i64) : ray_env_get_head(h->i64)) : NULL;
+             ? wv_head_value(h->i64, sc) : NULL;
     if (b && b->type >= RAY_UNARY && b->type <= RAY_VARY && (b->attrs & RAY_FN_ATOMIC) && shp[0] && shp[1])
         return 1;
     g_hr_unsure = true;
@@ -11987,7 +12031,7 @@ static bool helper_result_one_value(ray_t* e, ray_t* tbl, const wv_scope_t* sc, 
     if (sc && wv_bound(sc, h->i64)) return false;
     /* what the head holds: in the query's own expression a parameter or a
      * let of its caller is read first (ray_env_get) */
-    ray_t* fn = sc ? ray_env_get_global(h->i64) : ray_env_get_head(h->i64);
+    ray_t* fn = wv_head_value(h->i64, sc);
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return false;
     if (fn->attrs & RAY_FN_SPECIAL_FORM) {
         if (wv_head_is_let_in(h, sc))
