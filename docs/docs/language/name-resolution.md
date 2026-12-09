@@ -117,7 +117,11 @@ value subsequent reads see.
 A source column takes precedence over a global of the same name. To use a
 global, bind it to a different local name before the query, or pass it as a
 parameter to a helper. A local parameter or `let` named like a column hides
-that column. A call's head is the function its name holds, as outside a
+that column. A column handed to a helper is the column whatever the global of
+its name holds: with `(set f (fn [x] x))`, a column `f` passed to a helper,
+`(h f x)`, answers as with no global `f`, where it was read row by row
+([#2346](https://github.com/RayforceDB/rayforce/issues/2346)).
+A call's head is the function its name holds, as outside a
 query: an aggregate is an aggregate under any name (an alias, a parameter, a
 `let`), and a name rebound to another function is that function. In a
 `where:` and the outputs the planner compiles, the arithmetic, the
