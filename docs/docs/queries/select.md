@@ -439,7 +439,20 @@ over one on the right, gives what that call gives, and a fold its last
 call's value, one value when that is; over collections `map` and its kin,
 the scans and `prior` give one value per element, a list read as rows.
 Where planning cannot tell an atom from a collection, an operand that is a
-parameter or a `let` given a constant, the helper keeps the per-row call. An
+parameter or a `let` given a constant, the helper keeps the per-row call. A
+name a `let` binds in the arm of an `if` whose test is the same for every
+row counts as the value it is given, as the direct call binds it:
+`(fn [x] (if true (let q x) 0) (- q (sum q)))` over `[3 1 4 1]` gives
+`[-6 -8 -5 -8]`, not `[0 0 0 0]`. Planning reads a `let` in an arm as run
+whether the test takes that arm or not, so a name the helper bound before such an
+`if` is read row by row as before: `(let q x) (if false (let q 5) 0)`
+followed by `(- q (sum q))` still gives `[0 0 0 0]`, where the direct call
+gives `[-6 -8 -5 -8]`. When the arms bind the name
+to different values, it counts as the argument's if any arm gives it that,
+so the select answers as the direct call in either order of the arms:
+`(fn [x] (if true (let q x) (let q 5)) (- q (sum q)))` gives
+`[-6 -8 -5 -8]`, and with the arms swapped `[0 0 0 0]`
+([#2509](https://github.com/RayforceDB/rayforce/issues/2509)). An
 aggregate reached only through an `if` arm whose test reads a
 row, one applied to a constant or a global, or passed in as an argument, and
 one nested more than 64 forms deep in the body keep the per-row call

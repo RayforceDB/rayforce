@@ -1,0 +1,70 @@
+;; A helper whose let sits in the arm of an if the same for every row, and
+;; whose value aggregates the name that let binds, answers in a select as
+;; its direct call does: over the whole column, never one row at a time
+;; (#2509).
+(set T (table [i k] (list [3 1 4 1] [1 2 1 2])))
+(set T0 (select {from: T where: (> i 99)}))
+(set q [10 20])
+(set h3 (fn [x] (if true (let q x) 0) (- q (sum q))))
+(set hs (fn [x] (if true (let q x) 0) (sum q)))
+(set hc (fn [x] (if true (let q x) 0) (count q)))
+(set hm (fn [x] (if true (let q (+ x 1)) 0) (- q (max q))))
+(set hr (fn [x] (if true (let q x) 0) (reverse q)))
+(set hf (fn [x] (if false (let q x) 0) (- q (sum q))))
+(set G h3)
+
+;; the issue's row
+(at (select {r: (h3 i) from: T}) 'r) -- [-6 -8 -5 -8]
+(at (select {r: (h3 i) from: T}) 'r) -- (h3 [3 1 4 1])
+;; a global alias and the lambda written in place, as the helper
+(at (select {r: (G i) from: T}) 'r) -- [-6 -8 -5 -8]
+(at (select {r: ((fn [x] (if true (let q x) 0) (- q (sum q))) i) from: T}) 'r) -- [-6 -8 -5 -8]
+;; under where:, the kept rows
+(at (select {r: (h3 i) from: T where: (> i 1)}) 'r) -- (h3 [3 4])
+;; beside a column, and inside a larger expression
+(select {r: (h3 i) b: i from: T}) -- (table [r b] (list [-6 -8 -5 -8] [3 1 4 1]))
+(at (select {r: (+ (h3 i) 1) from: T}) 'r) -- [-5 -7 -4 -7]
+;; an aggregate is one value, as the direct call
+(at (select {r: (hs i) from: T}) 'r) -- [9]
+(at (select {r: (hc i) from: T}) 'r) -- [4]
+(at (select {r: (hc i) from: T where: (> i 1)}) 'r) -- [2]
+(at (select {r: (hm i) from: T}) 'r) -- (hm [3 1 4 1])
+(at (select {r: (hr i) from: T}) 'r) -- [1 4 1 3]
+;; the other arm reading the name, a chain of tests, a nested if
+(set ha (fn [x] (if true (let q x) (sum q)) (- q (sum q))))
+(at (select {r: (ha i) from: T}) 'r) -- (ha [3 1 4 1])
+(set hc2 (fn [x] (if false 0 true (let q x) 1) (- q (sum q))))
+(at (select {r: (hc2 i) from: T}) 'r) -- (hc2 [3 1 4 1])
+(set hn (fn [x] (if true (if true (let q x) 0) 0) (- q (sum q))))
+(at (select {r: (hn i) from: T}) 'r) -- (hn [3 1 4 1])
+;; an arm not taken binds nothing: the global, as the direct call reads it
+(at (select {r: (hf i) from: T}) 'r) -- (hf [3 1 4 1])
+(select {r: (hf i) b: i from: T}) !- length
+;; over no rows, the direct call's value over the empty column
+(at (select {r: (hs i) from: T0}) 'r) -- [0]
+(at (select {r: (hc i) from: T0}) 'r) -- [0]
+;; the update and by: answer as before
+(at (update {r: (h3 i) from: T}) 'r) -- [-6 -8 -5 -8]
+(at (select {r: (h3 i) from: T by: k}) 'r) -- (list [-4 -3] [-1 -1])
+;; an if on the rows chooses per element: a let in its arm binds nothing
+;; past it in the direct call, and the select reads the helper as before
+(set hv (fn [x] (if (> x 2) (let q x) 0) (- q (sum q))))
+(hv [3 1 4 1]) -- [-20 -10]
+(at (select {r: (hv i) from: T}) 'r) -- (at (select {r: ((fn [x] (if (> x 2) (let q x) 0) (- q (sum q))) i) from: T}) 'r)
+;; the arms in either order, the test true or false: a name any arm
+;; derives is read whole, as the direct call reads it
+(set hA1 (fn [x] (if true (let q x) (let q 5)) (- q (sum q))))
+(set hA2 (fn [x] (if true (let q 5) (let q x)) (- q (sum q))))
+(set hA3 (fn [x] (if false (let q x) (let q 5)) (- q (sum q))))
+(set hA4 (fn [x] (if false (let q 5) (let q x)) (- q (sum q))))
+(hA1 [3 1 4 1]) -- [-6 -8 -5 -8]
+(at (select {r: (hA1 i) from: T}) 'r) -- [-6 -8 -5 -8]
+(at (select {r: ((fn [x] (if true (let q x) (let q 5)) (- q (sum q))) i) from: T}) 'r) -- [-6 -8 -5 -8]
+(at (select {r: (hA1 i) from: T where: (> i 1)}) 'r) -- [-4 -3]
+(at (select {r: (hA2 i) from: T}) 'r) -- [0 0 0 0]
+(at (select {r: (hA3 i) from: T}) 'r) -- [0 0 0 0]
+(at (select {r: (hA4 i) from: T}) 'r) -- [-6 -8 -5 -8]
+;; a let before the if, and a taken arm that binds the name again to a
+;; constant: read per row, as a let of a constant out of an if is
+(set hA6 (fn [x] (let q x) (if true (let q 5) 0) (- q (sum q))))
+(at (select {r: (hA6 i) from: T}) 'r) -- [0 0 0 0]

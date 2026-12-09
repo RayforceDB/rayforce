@@ -11295,10 +11295,12 @@ static bool wv_head_is_let(ray_t* h) {
 /* A name a `let` or `set` binds inside `e` (a nested `do`, an `if` arm, an
  * argument, a `try`, a loop), where the in-order walk of the body's
  * statements cannot follow which binding a later read sees: from here on it
- * does not derive from the arguments.  Not inside a lambda literal or a
+ * does not derive from the arguments, except in an `if` arm the same for
+ * every row (wv_drop_nested_in, #2509).  Not inside a lambda literal or a
  * quote, which keep their own; `skip_top`: `e` is a `let` statement whose own
  * name the caller tracks.  False when there are too many names to track. */
 static bool wv_drop_nested_as(ray_t* e, wv_scope_t* sc, bool skip_top, int depth, bool as, bool in_do);
+static bool wv_derives_as(ray_t* e, const wv_scope_t* sc, int depth, bool rows);
 static bool wv_drop_nested(ray_t* e, wv_scope_t* sc, bool skip_top, int depth) {
     return wv_drop_nested_as(e, sc, skip_top, depth, false, false);
 }
@@ -11309,22 +11311,70 @@ static bool wv_drop_nested_rows(ray_t* e, wv_scope_t* sc, bool skip_top, int dep
 /* `in_do`: inside a `do`, whose `let`s end with it (#2060) and so bind
  * nothing past it; its forms are walked as statements where it is read
  * (wv_do_has_let).  A `set` there still binds past it. */
-static bool wv_drop_nested_as(ray_t* e, wv_scope_t* sc, bool skip_top, int depth, bool as, bool in_do) {
+static bool wv_rowfree(ray_t* e, const wv_scope_t* sc, int depth);
+/* The names the arms of the if being walked bind, each with whether one
+ * of those arms derives it (and its rows): `ag`, NULL outside such an if. */
+typedef struct { int64_t names[WV_MAX_NAMES]; bool d[WV_MAX_NAMES], r[WV_MAX_NAMES]; int n; } wv_arm_group_t;
+/* `arm`: `e` is the statement, or an arm of an `if` in it whose conditions
+ * are the same for every row (wv_rowfree), reached only through such arms:
+ * a `let` there binds its name, from the arguments when its value is, as
+ * the direct call binds it when it takes that arm, and a name one arm of
+ * the if derives stays derived, whatever the order of the arms (#2509).  An `if` on the
+ * rows chooses per element, and a `let` in its arm binds nothing past it. */
+static bool wv_drop_nested_in(ray_t* e, wv_scope_t* sc, bool skip_top, int depth, bool as, bool in_do, bool arm,
+                              wv_arm_group_t* ag) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > WV_MAX_DEPTH) return true;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
+    bool arms = false;
     if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
         const void* nat = wv_head_native(h, sc);
         if (nat == (const void*)ray_fn || nat == (const void*)ray_quote_fn) return true;
         if (nat == (const void*)ray_do_fn) in_do = true;
         if ((nat == (const void*)ray_set_fn || (!in_do && wv_head_is_let_in(h, sc))) &&
-            e->len == 3 && es[1]->type == -RAY_SYM && !skip_top &&
-            !wv_name_set(sc, es[1]->i64, as))
-            return false;
+            e->len == 3 && es[1]->type == -RAY_SYM && !skip_top) {
+            bool d = as || (arm && !in_do && depth > 0 && wv_derives_as(es[2], sc, 0, false));
+            bool r = as || (d && wv_derives_as(es[2], sc, 0, true));
+            /* in an arm, a name another arm of the same if derives stays
+             * derived: whichever arm the whole column takes, it is read
+             * whole, as the direct call reads it */
+            if (arm && !as && depth > 0 && ag) {
+                int j = 0;
+                while (j < ag->n && ag->names[j] != es[1]->i64) j++;
+                if (j < ag->n) { d = d || ag->d[j]; r = r || ag->r[j]; ag->d[j] = d; ag->r[j] = r; }
+                else if (ag->n < WV_MAX_NAMES) { ag->names[j] = es[1]->i64; ag->d[j] = d; ag->r[j] = r; ag->n++; }
+            }
+            if (!wv_name_set(sc, es[1]->i64, d)) return false;
+            for (int k = 0; k < sc->n; k++) if (sc->names[k] == es[1]->i64) sc->rows[k] = r;
+        }
+        if (arm && !as && !in_do && nat && ray_is_cond_fn(nat) && e->len >= 3) {
+            arms = true;
+            for (int64_t i = 1; i + 1 < e->len && arms; i += 2) arms = wv_rowfree(es[i], sc, 0);
+        }
     }
-    for (int64_t i = 1; i < e->len; i++)
-        if (!wv_drop_nested_as(es[i], sc, false, depth + 1, as, in_do)) return false;
-    return true;
+    /* the names the arms of this if bind, each derived when one arm
+     * derives it; an if nested in an arm adds its own to the enclosing */
+    wv_arm_group_t grp, *outer = ag;
+    grp.n = 0;
+    bool ok = true;
+    for (int64_t i = 1; i < e->len && ok; i++) {
+        bool in_arm = arms && (i == e->len - 1 || !(i & 1));
+        ok = wv_drop_nested_in(es[i], sc, false, depth + 1, as, in_do, in_arm, arms ? &grp : ag);
+    }
+    if (arms) {
+        for (int j = 0; ok && outer && j < grp.n; j++) {
+            int m = 0;
+            while (m < outer->n && outer->names[m] != grp.names[j]) m++;
+            if (m < outer->n) { outer->d[m] = outer->d[m] || grp.d[j]; outer->r[m] = outer->r[m] || grp.r[j]; }
+            else if (outer->n < WV_MAX_NAMES) {
+                outer->names[m] = grp.names[j]; outer->d[m] = grp.d[j]; outer->r[m] = grp.r[j]; outer->n++;
+            }
+        }
+    }
+    return ok;
+}
+static bool wv_drop_nested_as(ray_t* e, wv_scope_t* sc, bool skip_top, int depth, bool as, bool in_do) {
+    return wv_drop_nested_in(e, sc, skip_top, depth, as, in_do, !as && depth == 0, NULL);
 }
 
 /* Does `e` derive from the helper's arguments: a parameter, a name bound
