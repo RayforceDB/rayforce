@@ -44016,6 +44016,9 @@ static bool lambda_value_rows(ray_t* v, ray_t* ps, ray_t* tbl, ray_t** st, int64
     }
     return rows;
 }
+/* Set when expr_one_value found a helper one value only by a fold in its
+ * body, which it could not write in place (#2497). */
+static _Thread_local bool g_one_by_fold;
 
 /* Is `e` one value of the (kept) rows, as an aggregate is: an aggregate, a
  * fold, at at a one-value index, a constant, a name that is no column, a
@@ -44047,6 +44050,9 @@ static bool expr_one_value(ray_t* e, ray_t* tbl, int depth) {
                  !lambda_value_rows(((ray_t**)ray_data(xh))[xh->len - 1], ((ray_t**)ray_data(xh))[1] /* not-a-table */, tbl,
                                     (ray_t**)ray_data(xh) + 2, xh->len - 3, 0) &&
                  !lambda_enlist_one(((ray_t**)ray_data(xh))[1] /* not-a-table */, (ray_t**)ray_data(xh) + 2, xh->len - 2, tbl);
+        /* not inlined, one value only by its body's fold: placed by the
+         * value its call gives, as the named helper's is (#2497) */
+        if (r && xh && xh->type == RAY_LIST) g_one_by_fold = true;
         ray_release(x);
         return r;
     }
@@ -44070,6 +44076,10 @@ static bool expr_one_value(ray_t* e, ray_t* tbl, int depth) {
                                     body->len - 1, 0) &&
                  !lambda_enlist_one(LAMBDA_PARAMS(fn), (ray_t**)ray_data(body), body->len, tbl);
         ray_release(x);
+        /* a fold in the body says nothing of its value: (- x (fold + x)),
+         * or a name a nested let binds, is rows; a keyless select places
+         * such an output by the value its call gives (#2497) */
+        if (r && same) g_one_by_fold = true;
         return r;
     }
     if (fn->type == RAY_VARY && fn_is_fold((const void*)(uintptr_t)fn->i64)) return true;
@@ -55008,6 +55018,7 @@ by_dict_done:
                 }
                 int64_t n_scalars = 0;
                 uint64_t helper_one_mask = 0;   /* outputs found one value */
+                uint64_t by_value_mask = 0;     /* ... only by a helper's fold: placed by value */
                 for (int64_t i = 0; i + 1 < dict_n && !any_row_proj; i += 2) {
                     int64_t kid = dict_elems[i]->i64;
                     if (kid == from_id || kid == where_id || kid == by_id ||
@@ -55031,8 +55042,11 @@ by_dict_done:
                         continue;
                     }
                     bool helper_one;
+                    g_one_by_fold = false;
                     any_row_proj = select_fallback_row_proj(e, tbl, dict_elems, i, scalars, n_scalars, &any_agg, &helper_one);
                     if (helper_one && i / 2 < 64) helper_one_mask |= 1ull << (i / 2);
+                    if (g_one_by_fold && !any_row_proj && i / 2 < 64) by_value_mask |= 1ull << (i / 2);
+                    g_one_by_fold = false;
                     if (!any_row_proj) scalars[n_scalars++] = kid;
                 }
                 scratch_free(scal_hdr);
@@ -55109,6 +55123,13 @@ by_dict_done:
                             scratch_free(colops_hdr);
                             scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return err;
                         }
+                    }
+                    /* one value only by a fold in a helper's body: evaluated
+                     * once, as its direct call, and placed by its value, one
+                     * value or the rows (#2497) */
+                    if (RAY_UNLIKELY(!marked && i / 2 < 64 && (by_value_mask >> (i / 2) & 1))) {
+                        marked = expr;
+                        expr = RAY_NULL_OBJ;
                     }
                     /* a verb below the top (#1654): its value may be one
                      * value, `(at (reverse c) 0)`, taken as such below */
