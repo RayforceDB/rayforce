@@ -241,7 +241,11 @@ holds for a global bound to `if`, `try`, `fn`, `quote`, `and` or `or`
   of any keys and in `update … by:` over a partitioned table, which the
   query then reads in memory, the columns it reads, as its flat copy,
   [#2347](https://github.com/RayforceDB/rayforce/issues/2347),
-  [#2348](https://github.com/RayforceDB/rayforce/issues/2348)). An `if`
+  [#2348](https://github.com/RayforceDB/rayforce/issues/2348); over a
+  partitioned table, such a query reads only the partitions its `where:`
+  keeps, then the kept rows partition by partition, as the same select
+  without the `do` does,
+  [#2349](https://github.com/RayforceDB/rayforce/issues/2349)). An `if`
   whose condition is a boolean vector chooses per row, so its value is
   computed from the rows when its condition or an arm is:
   `(let c (if (> v 2) v 0))` is column-like as `(let c (* v 2))` is. Any

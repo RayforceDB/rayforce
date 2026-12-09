@@ -33086,6 +33086,65 @@ static bool hoist_forms_read_rows(ray_t* tbl, ray_t* const* es, int64_t n) {
     return false;
 }
 
+/* The selection of the rows at the ascending positions `idx` among
+ * `nrows`, built from the positions alone: no pass over the rows.  NULL
+ * when every row is kept (or a position is past the rows: the caller
+ * reads the columns whole), else owned, or the error. */
+static ray_t* hoist_rowsel_from_idx(int64_t nrows, ray_t* idx) {
+    int64_t kept = idx->len;
+    const int64_t* id = (const int64_t*)ray_data(idx);
+    if (kept >= nrows || (kept > 0 && id[kept - 1] >= nrows)) return NULL;
+    int64_t n_segs = (nrows + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS;
+    int64_t mixed = 0;
+    for (int64_t sg = 0, k = 0; sg < n_segs; sg++) {
+        int64_t end = (sg + 1) * RAY_MORSEL_ELEMS < nrows ? (sg + 1) * RAY_MORSEL_ELEMS : nrows, k0 = k;
+        while (k < kept && id[k] < end) k++;
+        if (k > k0 && k - k0 != end - sg * RAY_MORSEL_ELEMS) mixed += k - k0;
+    }
+    ray_t* sel = ray_rowsel_new(nrows, kept, mixed);
+    if (!sel) return ray_error("oom", NULL);
+    uint8_t* flags = ray_rowsel_flags(sel);
+    uint32_t* offs = ray_rowsel_offsets(sel);
+    uint16_t* out = ray_rowsel_idx(sel);
+    uint32_t cum = 0;
+    for (int64_t sg = 0, k = 0; sg < n_segs; sg++) {
+        int64_t start = sg * RAY_MORSEL_ELEMS;
+        int64_t end = start + RAY_MORSEL_ELEMS < nrows ? start + RAY_MORSEL_ELEMS : nrows, k0 = k;
+        while (k < kept && id[k] < end) k++;
+        offs[sg] = cum;
+        if (k == k0) flags[sg] = RAY_SEL_NONE;
+        else if (k - k0 == end - start) flags[sg] = RAY_SEL_ALL;
+        else {
+            flags[sg] = RAY_SEL_MIX;
+            for (int64_t q = k0; q < k; q++) out[cum++] = (uint16_t)(id[q] - start);
+        }
+    }
+    offs[n_segs] = cum;
+    return sel;
+}
+
+/* The columns `keep[0..nkeep)` of a table holding parted columns, `tbl`, at
+ * the ascending positions `idx` of its rows, read partition by partition:
+ * a partition no row of which is kept is not read, as a select's where:
+ * reads it (#2349).  NULL when every row is kept, or the table is one
+ * sel_compact does not gather (the caller reads the columns whole), else
+ * the table, owned, or the error. */
+static ray_t* hoist_parted_kept(ray_t* tbl, ray_t* idx, const int64_t* keep, int nkeep) {
+    ray_t* sel = hoist_rowsel_from_idx(ray_table_nrows(tbl), idx);
+    if (!sel || RAY_IS_ERR(sel)) return sel;
+    ray_t* out = sel_compact(NULL, tbl, sel, keep, nkeep);
+    ray_rowsel_release(sel);
+    /* a table sel_compact does not gather (a ragged one, whose rows it
+     * counts otherwise; one wider than its column limit): the columns are
+     * read whole, as before.  Out of memory and a cancel are the query's. */
+    if (out && RAY_IS_ERR(out) && strcmp(ray_err_code(out), "oom") != 0 &&
+        strcmp(ray_err_code(out), "cancel") != 0) {
+        ray_error_free(out);
+        return NULL;
+    }
+    return out ? out : ray_error("oom", NULL);
+}
+
 static ray_t* update_where_mask_vec(ray_t* tbl, ray_t* where_expr);
 /* The rows `c->where` keeps, computed once: its mask, their positions and
  * each row's place among them.  NULL, or the error. */
@@ -33113,6 +33172,11 @@ static ray_t* hoist_need_rows(hoist_ctx_t* c) {
     c->mask = mask; c->idx = idx;
     if (c->kept_only && c->cols && *c->cols) {
         ray_t* src = *c->cols;
+        if ((c->keep_all || c->nkeep > 0) && table_has_parted_columns(src)) {
+            ray_t* out = hoist_parted_kept(src, idx, c->keep_all ? NULL : c->keep, c->keep_all ? 0 : c->nkeep);
+            if (out && RAY_IS_ERR(out)) return out;
+            if (out) { ray_release(src); *c->cols = out; return NULL; }
+        }
         int64_t nc = ray_table_ncols(src);
         ray_t* out = ray_table_new(nc);
         for (int64_t ci = 0; ci < nc && out && !RAY_IS_ERR(out); ci++) {
@@ -33199,6 +33263,10 @@ static ray_t* hoist_rows_table(hoist_ctx_t* c, ray_t* const* es, int64_t n) {
     for (int64_t i = 0; i < n && !all; i++) {
         nref = collect_col_refs_set(es[i], tbl, refs, 256, nref);
         all = nref >= 256 || clause_runs_code_in(es[i], tbl, false);
+    }
+    if (c->idx && (all || nref > 0) && table_has_parted_columns(tbl)) {
+        ray_t* out = hoist_parted_kept(tbl, c->idx, all ? NULL : refs, all ? 0 : nref);
+        if (out) return out;
     }
     int64_t nc = ray_table_ncols(tbl);
     ray_t* out = ray_table_new(nc);
@@ -34174,6 +34242,34 @@ static ray_t* hoist_parted_read(ray_t* tbl, ray_t** ns, int64_t nd, int64_t from
     return out ? out : ray_error("oom", NULL);
 }
 
+/* The parted table `tbl` with the partitions the where: `w` rules out
+ * pruned, as a select of its rows alone prunes them
+ * (select_prune_partitions): their stand-in row fails `w` as the rows it
+ * replaces.  For a select whose clauses then read only the kept rows (the
+ * hoist's kept_only), so no output's shape keeps a partition.  NULL when
+ * nothing is pruned, or the error. */
+static ray_t* hoist_prune_parted(ray_t* tbl, ray_t* w) {
+    int64_t id_from = select_clause_ids()[0], id_where = ray_sym_intern("where", 5);
+    ray_t* ks = ray_vec_new(RAY_SYM, 2);
+    ray_t* vs = ks && !RAY_IS_ERR(ks) ? ray_list_new(2) : NULL;
+    if (vs && !RAY_IS_ERR(vs)) {
+        ks = ray_vec_append_take(ks, &id_from);
+        if (ks && !RAY_IS_ERR(ks)) ks = ray_vec_append_take(ks, &id_where);
+        vs = ray_list_append_take(vs, tbl);
+        if (vs && !RAY_IS_ERR(vs)) vs = ray_list_append_take(vs, w);
+    }
+    if (!ks || RAY_IS_ERR(ks) || !vs || RAY_IS_ERR(vs)) {
+        if (ks && RAY_IS_ERR(ks)) ray_error_free(ks); else if (ks) ray_release(ks);
+        if (vs && RAY_IS_ERR(vs)) ray_error_free(vs); else if (vs) ray_release(vs);
+        return ray_error("oom", NULL);
+    }
+    ray_t* q = ray_dict_new(ks, vs);
+    if (!q || RAY_IS_ERR(q)) return q ? q : ray_error("oom", NULL);
+    ray_t* pruned = select_prune_partitions(q, tbl, w);
+    ray_release(q);
+    return pruned;
+}
+
 /* The query `dict` with its multi-form `do`s hoisted (hoist_do_expr): the
  * where: predicate's over the `from:` table, every other clause's over the
  * rows where: keeps.  `from:` and `where:` are evaluated once: when another
@@ -34316,6 +34412,17 @@ static ray_t* query_hoist_do_dict(ray_t* dict, bool* pushed, int64_t* key_names,
                 !(i < 64 ? (hasm >> i) & 1 : hoist_value_has_do(vs[i])))
                 continue;
             parted_rows = hoist_head_kind(vs[i]) != HK_DO || hoist_do_shape(vs[i], tbl) == HD_ORDERED;
+        }
+        /* the partitions where: rules out are not read: the select's own
+         * pruned source, its stand-in row failing where: as the rows it
+         * replaces (#2349) */
+        if (parted_rows && !hoist_value_has_do(ns[where_i])) {
+            ray_t* pruned = hoist_prune_parted(tbl, ns[where_i]);
+            if (pruned && RAY_IS_ERR(pruned)) { ray_release(tbl); ray_release(nv); return pruned; }
+            if (pruned) {
+                ray_release(ns[from_i]); ray_retain(pruned); ns[from_i] = pruned;
+                ray_release(tbl); tbl = pruned;
+            }
         }
     }
     if (parted && !from_sym && rest && by && where_i < 0) {

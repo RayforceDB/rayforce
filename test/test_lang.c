@@ -8160,6 +8160,91 @@ static test_result_t test_eval_select_parted_stats(void) {
     return result;
 }
 
+/* ---- Test: a hoisted do over a parted table prunes its partitions (#2349) --
+ * A select whose output is a multi-form do (hoisted) under a where: on the
+ * partition key reads the partitions the where: keeps, as the select
+ * without the do: the pruning counters move, and the answer is the flat
+ * table's.  It used to decode each column the do reads from every
+ * partition. */
+static test_result_t test_eval_hoisted_do_parted_prune_impl(const char* root) {
+    const char* days[] = { "2024.01.01", "2024.01.02", "2024.01.03" };
+    const char* rows[] = {
+        "(list [1 2 3] [1 2 1])",
+        "(list [4 5] [2 1])",
+        "(list [6 7 8 9] [1 2 2 1])",
+    };
+    char src[1024];
+    int n;
+    for (int i = 0; i < 3; i++) {
+        n = snprintf(src, sizeof(src), "(.db.splayed.set \"%s/%s/t/\" (table ['v 'g] %s))", root, days[i], rows[i]);
+        TEST_ASSERT(n > 0 && (size_t)n < sizeof(src), "format splayed set");
+        ray_t* w = ray_eval_str(src);
+        TEST_ASSERT_NOT_NULL(w);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(w));
+        ray_release(w);
+    }
+    n = snprintf(src, sizeof(src), "(set p (.db.parted.get \"%s\" 't))", root);
+    TEST_ASSERT(n > 0 && (size_t)n < sizeof(src), "format parted get");
+    ray_t* setup = ray_eval_str(src);
+    TEST_ASSERT_NOT_NULL(setup);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(setup));
+    ray_release(setup);
+    setup = ray_eval_str("(set f (table ['date 'v 'g] (list [2024.01.01 2024.01.01 2024.01.01 2024.01.02 2024.01.02 "
+                         "2024.01.03 2024.01.03 2024.01.03 2024.01.03] [1 2 3 4 5 6 7 8 9] [1 2 1 2 1 1 2 2 1])))");
+    TEST_ASSERT_NOT_NULL(setup);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(setup));
+    ray_release(setup);
+
+    /* the select over `t`, its where:, partitions pruned; under the
+     * equivalence pass every save is generation 2, whose column statistics
+     * prune by a column's range too: (> v 4) drops the partition whose v is
+     * [1 2 3], each row of which it rejects */
+    struct { const char* q; const char* where; uint64_t pruned, pruned_gen2; } cases[] = {
+        { "(select {r: (do (let c (* v 2)) (sum c)) from: t where: %s by: g})", "(== date 2024.01.03)", 2, 2 },
+        { "(select {r: (do (let c (* v 2)) (sum c)) from: t where: %s})", "(== date 2024.01.03)", 2, 2 },
+        { "(select {r: (do (let c (sums v)) c) from: t where: %s})", "(> date 2024.01.01)", 1, 1 },
+        { "(select {r: (do (let c (* v 2)) (sum c)) from: t where: %s by: g})", "(and (== date 2024.01.03) (> v 6))", 2, 2 },
+        { "(update {r: (do (let c (* v 2)) (sum c)) from: t where: %s})", "(== date 2024.01.03)", 0, 0 },
+        { "(select {r: (do (let c (* v 2)) (sum c)) from: t where: %s by: g})", "(> v 4)", 0, 1 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char q[512];
+        n = snprintf(q, sizeof(q), cases[i].q, cases[i].where);
+        TEST_ASSERT(n > 0 && (size_t)n < sizeof(q), "format query");
+        n = snprintf(src, sizeof(src), "(set a (at ((fn [t] %s) p) 'r))", q);
+        TEST_ASSERT(n > 0 && (size_t)n < sizeof(src), "format parted query");
+        uint64_t runs0, parts0, runs1, parts1;
+        ray_query_test_part_prune(&runs0, &parts0);
+        ray_t* r = ray_eval_str(src);
+        ray_query_test_part_prune(&runs1, &parts1);
+        TEST_ASSERT_NOT_NULL(r);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        ray_release(r);
+        uint64_t want = ray_test_equiv_pass() ? cases[i].pruned_gen2 : cases[i].pruned;
+        TEST_ASSERT_EQ_U(parts1 - parts0, want);
+        TEST_ASSERT(want == 0 || runs1 > runs0, "a pruning run");
+        n = snprintf(src, sizeof(src), "(identical a (at ((fn [t] %s) f) 'r))", q);
+        TEST_ASSERT(n > 0 && (size_t)n < sizeof(src), "format flat query");
+        r = ray_eval_str(src);
+        TEST_ASSERT_NOT_NULL(r);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_EQ_I(r->b8, 1);
+        ray_release(r);
+    }
+    PASS();
+}
+
+static test_result_t test_eval_hoisted_do_parted_prune(void) {
+    char root[512];
+    int n = snprintf(root, sizeof(root), "/tmp/rayforce_lang_hoisted_do_prune_%ld", (long)getpid());
+    if (n <= 0 || (size_t)n >= sizeof(root))
+        return (test_result_t){ TEST_FAIL, "parted fixture path overflow" };
+    lang_parted_insert_rm_rf(root);
+    test_result_t result = test_eval_hoisted_do_parted_prune_impl(root);
+    lang_parted_insert_rm_rf(root);
+    return result;
+}
+
 /* ---- Test: a partition key plus or minus an integer lowers (#1989) ----
  * A partition key scans as its wrapper (RAY_MAPCOMMON), typed as the key's
  * values (dag_operand_type); dag_temporal_int_arith lowers it beside an
@@ -18962,6 +19047,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/insert_parted_e2e", test_eval_insert_parted_e2e, lang_setup, lang_teardown },
     { "lang/eval/if_workers_same", test_eval_if_workers_same, lang_setup, lang_teardown },
     { "lang/eval/select_parted_stats", test_eval_select_parted_stats, lang_setup, lang_teardown },
+    { "lang/eval/hoisted_do_parted_prune", test_eval_hoisted_do_parted_prune, lang_setup, lang_teardown },
     { "lang/eval/select_parted_stats_absent", test_eval_select_parted_stats_absent, lang_setup, lang_teardown },
     { "lang/eval/part_skip_keyless", test_eval_part_skip_keyless, lang_setup, lang_teardown },
     { "lang/eval/part_skip_count_select", test_eval_part_skip_count_select, lang_setup, lang_teardown },
