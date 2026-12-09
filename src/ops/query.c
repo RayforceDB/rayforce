@@ -4329,7 +4329,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
      * (which the fast-path branches above rejected via
      * RAY_ATOM_IS_NULL). */
     if (ray_is_atom(expr) && !(expr->attrs & ATTR_QUOTED))
-        return ray_const_atom(g, expr);
+        return expr->type >= RAY_LAMBDA && expr->type <= RAY_VARY ? NULL : ray_const_atom(g, expr);
 
     /* Typed-vector literal (e.g. [1 2 3], [AAPL MSFT], ["a" "b"]) →
      * const vector node.  ray_const_vec already stores any ray_t*
@@ -4511,6 +4511,11 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
             ray_t* q = elems[1];
             if (!q) return NULL;
             if (q->type == -RAY_SYM) return ray_const_atom(g, q);
+            /* A quoted function, such as a helper's `+` read as a value,
+             * gets no const node, as a name bound to a function gets none:
+             * the node would read the function's pointer as an I64 (#2285).
+             * The evaluator then runs the call. */
+            if (q->type >= RAY_LAMBDA && q->type <= RAY_VARY) return NULL;
             if (ray_is_vec(q))       return ray_const_vec(g, q);
             if (ray_is_atom(q))      return ray_const_atom(g, q);
             return NULL;
