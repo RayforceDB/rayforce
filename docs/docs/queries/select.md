@@ -135,6 +135,15 @@ also a column of the table, and one past the size the planner reads (32
 helpers, 64 names, 4,096 calls, 8 arguments)
 ([#2111](https://github.com/RayforceDB/rayforce/issues/2111)).
 
+In an `update`, a literal symbol handed to a named helper is that symbol, as
+the direct call hands it, even when a column has its name. With `hq` bound
+to `(fn [a q] (if (== q 'x) a 0))` over a table with a column `x`,
+`(update {r: (hq (sum x) 'x) from: t by: k})` gives each group's
+`(hq (sum x) 'x)` in its rows, and the same holds without `by:` and under
+`where:`. A lambda written in place is query text, so there `'x` reads the
+column `x`, as everywhere else in the query
+([#2155](https://github.com/RayforceDB/rayforce/issues/2155)).
+
 A builtin read row by row over the column, such as `deltas`, `sums`,
 `fills`, `lag`, `reverse` or `asc`, given a group's value, reads the column
 of every group's value: `r: (deltas (max n))` by `k` is the `deltas` of the

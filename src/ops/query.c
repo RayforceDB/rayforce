@@ -3675,6 +3675,10 @@ static ray_op_t* compile_if_chain_dag(ray_graph_t* g, ray_t** a, int64_t nargs) 
 }
 
 static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr);
+/* The graph an update's output compiles into, or NULL: there a literal
+ * symbol handed to a named helper is the symbol, as the direct call hands
+ * it (#2155) */
+static _Thread_local const ray_graph_t* g_upd_dag_syms;
 
 /* The symbol X of a call (quote X), as written or as the query
  * writes a value (query_value_fn), or -1 for anything else. */
@@ -4639,7 +4643,9 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                         ray_t* body = ((ray_t**)ray_data(body_lst))[0];
                         uint32_t actual_ids[16];
                         for (int64_t i = 0; i < nf; i++) {
-                            ray_op_t* a = compile_expr_dag(g, elems[i + 1]);
+                            ray_t* ai = elems[i + 1];
+                            ray_op_t* a = g == g_upd_dag_syms && ai->type == -RAY_SYM && (ai->attrs & ATTR_QUOTED)
+                                        ? ray_const_atom(g, ai) : compile_expr_dag(g, ai);
                             if (!a) return NULL;
                             actual_ids[i] = a->id;
                         }
@@ -7956,6 +7962,10 @@ static ray_t* query_lead_walk(ray_t* expr, ray_t* tbl,
  * the one-statement helpers the planner inlines in place, query_lead_walk
  * only the helpers with statements before their value (#2074) and those
  * whose value calls one; its checks are not compiled into the first. */
+/* Set while an update inlines its helpers: a literal symbol it hands a
+ * named helper is that symbol, as in the direct call (#2155) */
+static _Thread_local bool g_inline_arg_syms;
+
 static inline __attribute__((always_inline))
 ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
                        query_inline_binding_t* bindings, int nb,
@@ -8089,6 +8099,11 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
             dst[i] = es[i]; ray_retain(dst[i]);
             if (lead_walk) query_watch(es[0], 1, 0);   /* dropped if the call is written in place */
         }
+        /* in an update, a literal symbol handed to a named helper is that
+         * symbol, as the direct call hands it; a lambda written in place is
+         * query text and keeps the query's column rule (#2155) */
+        else if (named && g_inline_arg_syms && es[i] && es[i]->type == -RAY_SYM && (es[i]->attrs & ATTR_QUOTED))
+            dst[i] = query_quote_value(es[i]);
         else dst[i] = (lead_walk ? query_lead_walk : query_inline_walk)(es[i], tbl, bindings, nb, depth + 1, budget, named_body, scope);
         if (!dst[i]) { ray_release(out); return NULL; }
         out->len++;
@@ -57904,11 +57919,12 @@ static ray_t* grouped_cells_vec(ray_t* list);
  * holds, that vector, the others its null (false or 0x00 for B8 and U8,
  * which have none), as the planned column is.  Else `v` as it is. */
 static int rw_if_chain_kind(ray_t* e, ray_t* tbl);
+static ray_t* update_inline_helpers(ray_t* expr, ray_t* tbl);
 static __attribute__((noinline, cold)) ray_t* update_where_cells_typed(ray_t* v, ray_t* mask, ray_t* expr, ray_t* tbl) {
     ray_t** c = (ray_t**)ray_data(v);
     const uint8_t* m = mask && mask->type == RAY_BOOL && mask->len == v->len ? (const uint8_t*)ray_data(mask) : NULL;
     if (!m) return v;
-    ray_t* x = query_inline_helpers(expr, tbl);
+    ray_t* x = update_inline_helpers(expr, tbl);
     if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return v; }
     bool row_if = rw_if_chain_kind(x, tbl) != 0;
     ray_release(x);
@@ -58077,13 +58093,24 @@ static __attribute__((noinline, cold)) ray_t* update_spread_if_effect(ray_t* exp
     return out;
 }
 
+/* query_inline_helpers as an update reads its outputs: a literal symbol
+ * handed to a named helper is that symbol, as the direct call hands it
+ * (#2155).  A select keeps its own reading. */
+static ray_t* update_inline_helpers(ray_t* expr, ray_t* tbl) {
+    bool saved = g_inline_arg_syms;
+    g_inline_arg_syms = true;
+    ray_t* r = query_inline_helpers(expr, tbl);
+    g_inline_arg_syms = saved;
+    return r;
+}
+
 /* query_inline_helpers of an update by:'s output, a group's do with the
  * names it binds read as bound (query_head_bound) */
 static ray_t* update_inline_helpers_do(ray_t* expr, ray_t* tbl) {
-    if (!hoist_output_per_group(expr, tbl)) return query_inline_helpers(expr, tbl);
+    if (!hoist_output_per_group(expr, tbl)) return update_inline_helpers(expr, tbl);
     do_bound_t db;
     if (!do_bound_push(&db, expr)) return ray_error("oom", NULL);
-    ray_t* r = query_inline_helpers(expr, tbl);
+    ray_t* r = update_inline_helpers(expr, tbl);
     do_bound_pop(&db);
     return r;
 }
@@ -58112,6 +58139,15 @@ ray_t* update_eval_cell_again(ray_t* sub, ray_t* expr, bool expand, update_decl_
     return r;
 }
 
+/* eval_query_bound of an update's output, its helpers inlined as an
+ * update reads them (update_inline_helpers) */
+static ray_t* update_eval_bound(ray_t* expr, ray_t* tbl) {
+    ray_t* expanded = update_inline_helpers(expr, tbl);
+    ray_t* result = query_eval_bound(expanded, tbl);
+    ray_release(expanded);
+    return result;
+}
+
 static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_decl_t* dag_declined,
                                   ray_t* mask) {
     ray_t* out = closure_out(expr);
@@ -58128,7 +58164,10 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
     if (!g && !declined) return ray_error("oom", NULL);
     if (g) {
         g->if_cell_catch = true;   /* read below (update_eval_cell_again) */
+        const ray_graph_t* dg0 = g_upd_dag_syms;
+        g_upd_dag_syms = g;
         ray_op_t* op = compile_expr_dag(g, expr);
+        g_upd_dag_syms = dg0;
         if (op) {
             op = ray_optimize(g, op);
             /* Under where: (mask, one BOOL per row) an xbar buckets the
@@ -58285,7 +58324,7 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
                 ray_t* kept_tbl0 = g_rw_kept_tbl;
                 g_rw_kept = mask && mask->type == RAY_BOOL ? mask : NULL;
                 g_rw_kept_tbl = sub;
-                out = expand ? eval_query_bound(spread ? spread : x, sub)
+                out = expand ? update_eval_bound(spread ? spread : x, sub)
                              : query_eval_bound(x, sub);
                 g_rw_kept = kept0;
                 g_rw_kept_tbl = kept_tbl0;
@@ -58442,7 +58481,7 @@ static bool update_expr_aggregates(ray_t* e, ray_t* tbl) {
     /* a helper, or a call of str-join, which joins the rows of a column
      * into one text as an aggregate reduces them: the kept rows (#2120) */
     if (!update_helper_or_str_join(e)) return false;
-    ray_t* x = query_inline_helpers(e, tbl);
+    ray_t* x = update_inline_helpers(e, tbl);
     if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return false; }
     bool agg = update_inlined_aggregates(x, tbl);
     if (!agg && query_expr_has_helper(x)) {
@@ -58474,7 +58513,7 @@ static ray_t* update_kept_row_globals(ray_t* src, ray_t* x, ray_t** x_out) {
     /* a helper's body is read as written in its place, as select reads it */
     ray_t* xi = NULL;
     if (query_expr_has_helper(x)) {
-        xi = query_inline_helpers(x, src);
+        xi = update_inline_helpers(x, src);
         if (!xi || RAY_IS_ERR(xi)) { if (xi) ray_error_free(xi); xi = NULL; }
         else x = xi;
     }
@@ -60150,6 +60189,15 @@ static __attribute__((noinline, cold)) ray_t* update_in_by_run(ray_t* dict, ray_
     if (kids) ray_release(kids);
     return r;
 }
+/* fv_bind_ex of an update, its outputs' helpers inlined as an update reads
+ * them (update_inline_helpers) */
+static ray_t* update_fv_bind(ray_t* dict, ray_t* tbl, ray_t** work, unsigned* uflags) {
+    bool saved = g_inline_arg_syms;
+    g_inline_arg_syms = true;
+    ray_t* r = fv_bind_ex(dict, tbl, false, work, uflags);
+    g_inline_arg_syms = saved;
+    return r;
+}
 static inline __attribute__((always_inline)) ray_t* ray_update_planned(ray_t* dict, ray_t* tbl, int64_t inplace_sym, bool marked, bool user_fn) {
     /* A free vector an update expression's aggregate reads is a private
      * column of the working table, planned as select plans it (fv_bind);
@@ -60161,14 +60209,14 @@ static inline __attribute__((always_inline)) ray_t* ray_update_planned(ray_t* di
      * as select refuses it: its scalar would stand for the group's rows
      * (#1682), which select declines to fold again. */
     unsigned uflags = 0;
-    ray_t* fv_dict = fv_bind_ex(dict, tbl, false, &work, &uflags);
+    ray_t* fv_dict = update_fv_bind(dict, tbl, &work, &uflags);
     in_left_t left = { 0 };
     if (RAY_UNLIKELY(uflags & UPD_IN_STOP)) {
         /* the walk stopped at a call a twin may be written for: the twin
          * first, and the walk again, to its end, only when none is */
         ray_t* r = update_in_twins(dict, &tbl, inplace_sym, &left);   /* fv_dict is NULL */
         if (r) return r;
-        fv_dict = fv_bind_ex(dict, tbl, false, &work, &uflags);
+        fv_dict = update_fv_bind(dict, tbl, &work, &uflags);
     }
     if (RAY_UNLIKELY((uflags & UPD_BY) && (uflags & UPD_IN_BOTH)) && !marked) {
         ray_t* r = update_in_by_run(dict, tbl, inplace_sym);
