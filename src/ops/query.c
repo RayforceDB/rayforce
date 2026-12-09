@@ -8227,7 +8227,7 @@ static ray_t* bind_referenced_columns(ray_t* tbl, ray_t* const* exprs, int64_t n
  * is materialized, since the per-group ray_at_fn consumes lazy arguments.
  * Owned ref, or an error. */
 static ray_t* select_eval_over_table(ray_t* expr, ray_t* tbl) {
-    if (ray_env_push_query_scope() != RAY_OK) return ray_error("oom", NULL);
+    if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
     ray_t* bind_err_ = NULL;
     ray_t* _aqt = bind_referenced_query(tbl, &expr, 1, &bind_err_);   /* decodes what expr reads */
     ray_t* v = bind_err_ ? bind_err_ : group_key_eval(expr, tbl);
@@ -8302,7 +8302,7 @@ static ray_t* eval_where_mask(ray_t* where_expr, ray_t* tbl, const char* label) 
     }
     if (ray_env_push_query_scope() != RAY_OK) {
         if (etbl != tbl) ray_release(etbl);
-        return ray_error("oom", NULL);
+        return ray_env_scope_limit();
     }
     ray_t* bind_err_ = NULL;
     ray_t* _aqt = bind_referenced_query(etbl, &where_expr, 1, &bind_err_);   /* decodes what it reads */
@@ -13450,7 +13450,7 @@ static ray_t* key_range_piece(ray_t* v, const key_range_plan_t* p, ray_col_src_t
     /* the range's columns are the query's locals while it runs, as
      * bind_referenced_columns binds the whole ones */
     ray_t* r = NULL;
-    if (ray_env_push_query_scope() != RAY_OK) r = ray_error("oom", NULL);
+    if (ray_env_push_query_scope() != RAY_OK) r = ray_env_scope_limit();
     else {
         ray_t* prev = g_active_query_table;
         g_active_query_table = ct;
@@ -20063,7 +20063,7 @@ static ray_t* nonagg_eval_per_group_impl(ray_t* expr, ray_t* tbl,
         }
     }
 
-    if (ray_env_push_query_scope() != RAY_OK) { scratch_free(refs_hdr); return ray_error("oom", NULL); }
+    if (ray_env_push_query_scope() != RAY_OK) { scratch_free(refs_hdr); return ray_env_scope_limit(); }
 
     /* B3 Part 2: publish `tbl` as the active query table so a literal
      * column-name symbol inside `expr` resolves to its column during the
@@ -20327,7 +20327,7 @@ static ray_t* nonagg_rowwise_if_split(ray_t* expr, ray_t* tbl,
                                       idx_feeder_fn feeder, void* fstate,
                                       int64_t n_groups) {
     if (!rw_has_if(expr, tbl, 0) || !expr_reads_own_row(expr, tbl)) return NULL;
-    if (ray_env_push_query_scope() != RAY_OK) return ray_error("oom", NULL);
+    if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
     ray_t* bind_err = NULL;
     ray_t* aqt = bind_referenced_query(tbl, &expr, 1, &bind_err);
     uint32_t len_seen = ray_if_len_seen;
@@ -20458,7 +20458,7 @@ static ray_t* nonagg_hoist_if(ray_t* e, if_hoist_t* h, int depth) {
         if (rw_hoist_let_conflict(e, h) ||
             !expr_reads_own_row(e, h->tbl) || !expr_refs_row_column(e, h->tbl) ||
             !rw_pure(e, h->tbl, 0)) { ray_retain(e); return e; }
-        if (ray_env_push_query_scope() != RAY_OK) return ray_error("oom", NULL);
+        if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
         ray_t* bind_err = NULL;
         ray_t* aqt = bind_referenced_query(h->tbl, &e, 1, &bind_err);
         uint32_t len_seen = ray_if_len_seen;
@@ -21345,7 +21345,7 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
         }
     }
 
-    if (ray_env_push_query_scope() != RAY_OK) { scratch_free(refs_hdr); return ray_error("oom", NULL); }
+    if (ray_env_push_query_scope() != RAY_OK) { scratch_free(refs_hdr); return ray_env_scope_limit(); }
 
     /* B3 Part 2: publish `tbl` as the active query table so a literal
      * column-name symbol inside `expr` resolves to its column during the
@@ -21747,7 +21747,7 @@ ray_t* ray_query_rowif_check(ray_t** args, int64_t slot) {
 static bool rw_arm_mix_one(ray_t* x, ray_t* tbl);
 static ray_t* select_per_row_mix(ray_t* expr, ray_t* tbl, int64_t nrows) {
     if (rw_has_if(expr, tbl, 0) && rw_pure(expr, tbl, 0) && rw_arm_mix_one(expr, tbl)) {
-        if (ray_env_push_query_scope() != RAY_OK) return ray_error("oom", NULL);
+        if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
         ray_t* bind_err = NULL;
         ray_t* aqt = bind_referenced_query(tbl, &expr, 1, &bind_err);
         int64_t aqr = g_active_query_row;
@@ -21836,7 +21836,7 @@ static bool query_has_closure_out(ray_t* dict) {
  * those marked in `one`, each one value: `e` reads such an output as that
  * value, or as a column of one row when it reads no row at all. */
 static ray_t* closure_out_eval(ray_t* e, ray_t* tbl, ray_t* ones, const uint32_t* one) {
-    if (ray_env_push_query_scope() != RAY_OK) return ray_error("oom", NULL);
+    if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
     ray_t* v = NULL;
     ray_t* aqt = bind_referenced_query(tbl, &e, 1, &v);
     int64_t aqr = g_active_query_row;
@@ -21880,7 +21880,7 @@ static ray_t* closure_out_eval(ray_t* e, ray_t* tbl, ray_t* ones, const uint32_t
  * `(count (distinct (if c d (+ d 1))))` counts the values the rows take,
  * not the `then` column's (#1305). */
 static ray_t* eval_expr_whole_column_impl(ray_t* expr, ray_t* tbl) {
-    if (ray_env_push_query_scope() != RAY_OK) return ray_error("oom", NULL);
+    if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
     ray_t* bind_err_ = NULL;
     ray_t* _aqt = bind_referenced_query(tbl, &expr, 1, &bind_err_);   /* decodes what expr reads */
     /* Whole columns here, even when a per-row evaluation of an outer select
@@ -22515,7 +22515,7 @@ static ray_t* rw_eval_logic(ray_t* e, rw_ctx_t* c, int depth) {
  * value; an error stops it. */
 static ray_t* rw_eval_do(ray_t* e, rw_ctx_t* c, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
-    if (ray_env_push_scope() != RAY_OK) return ray_error("oom", NULL);
+    if (ray_env_push_scope() != RAY_OK) return ray_env_scope_limit();
     ray_t* v = NULL;
     for (int64_t i = 1; i < e->len; i++) {
         if (v) ray_release(v);
@@ -22695,7 +22695,7 @@ static ray_t* query_eval_rowwise_if(ray_t* e, ray_t* tbl) {
     if (!pure) return NULL;
     rw_ctx_t c = { .tbl = tbl, .nrows = ray_table_nrows(tbl) };
     /* the scope of the hidden names and of a `let` in `e` (rw_eval_call) */
-    if (ray_env_push_scope() != RAY_OK) return ray_error("oom", NULL);
+    if (ray_env_push_scope() != RAY_OK) return ray_env_scope_limit();
     ray_t* v = rw_value(e, &c, 0);
     ray_env_pop_scope();
     return v;
@@ -23260,7 +23260,7 @@ static __attribute__((noinline, cold)) bool empty_if_reads_column(ray_t* e, ray_
  * whatever arm it takes, (if (> (count d) 99) (upper d) 1.5) [] where the
  * direct call gives 1.5, and which costs a plan. */
 static __attribute__((noinline, cold)) ray_t* empty_if_eval(ray_t* e, ray_t* tbl) {
-    if (ray_env_push_query_scope() != RAY_OK) return ray_error("oom", NULL);
+    if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
     ray_t* bind_err = NULL;
     ray_t* aqt = bind_referenced_query(tbl, &e, 1, &bind_err);
     int64_t aqr = g_active_query_row;
@@ -23627,7 +23627,7 @@ static ray_t* aggr_unary_per_group_buf(ray_t* expr, ray_t* tbl,
     }
     if (!src) {
         /* Bind table cols and eval — same pattern as the existing path. */
-        if (ray_env_push_query_scope() != RAY_OK) return ray_error("oom", NULL);
+        if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
         ray_t* bind_err_ = NULL;
         ray_t* _aqt = bind_referenced_query(tbl, &col_expr, 1, &bind_err_);   /* decodes what col_expr reads */
         uint32_t len_errs = ray_if_len_seen;
@@ -23773,7 +23773,7 @@ static ray_t* aggr_med_per_group_buf(ray_t* expr, ray_t* tbl,
         if (src) ray_retain(src);
     }
     if (!src) {
-        if (ray_env_push_query_scope() != RAY_OK) return ray_error("oom", NULL);
+        if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
         ray_t* bind_err_ = NULL;
         ray_t* _aqt = bind_referenced_query(tbl, &col_expr, 1, &bind_err_);   /* decodes what col_expr reads */
         src = bind_err_ ? bind_err_ : query_eval_bound(col_expr, tbl);
@@ -25128,7 +25128,7 @@ static ray_t* count_distinct_per_group_buf(ray_t* inner_expr, ray_t* tbl,
     if (src && RAY_IS_ERR(src)) return src;
     if (src) ray_retain(src);
     if (!src) {
-        if (ray_env_push_query_scope() != RAY_OK) return ray_error("oom", NULL);
+        if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
         ray_t* bind_err_ = NULL;
         ray_t* _aqt = bind_referenced_query(tbl, &inner_expr, 1, &bind_err_);   /* decodes what inner_expr reads */
         src = bind_err_ ? bind_err_ : query_eval_bound(inner_expr, tbl);
@@ -25353,7 +25353,7 @@ static ray_t* count_distinct_per_group_groups(ray_t* inner_expr, ray_t* tbl,
         if (src) ray_retain(src);
     }
     if (!src) {
-        if (ray_env_push_query_scope() != RAY_OK) return ray_error("oom", NULL);
+        if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
         ray_t* bind_err_ = NULL;
         ray_t* _aqt = bind_referenced_query(tbl, &inner_expr, 1, &bind_err_);   /* decodes what inner_expr reads */
         src = bind_err_ ? bind_err_ : query_eval_bound(inner_expr, tbl);
@@ -26697,7 +26697,7 @@ static int const_output_expr(ray_t* e, ray_t* tbl, int depth) {
  * when the table has rows or the output is no such `if`. */
 static ray_t* grouped_if_output_empty(ray_t* expr, ray_t* tbl) {
     if (ray_table_nrows(tbl) != 0 || !rw_has_if(expr, tbl, 0) || expr_contains_agg(expr)) return NULL;
-    if (ray_env_push_query_scope() != RAY_OK) return ray_error("oom", NULL);
+    if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
     ray_t* bind_err = NULL;
     ray_t* aqt = bind_referenced_query(tbl, &expr, 1, &bind_err);
     ray_t* v = bind_err ? bind_err : query_eval_rowwise_if(expr, tbl);
@@ -26911,7 +26911,7 @@ static ray_t* scalar_edge_src_whole(ray_t* e, ray_t* tbl, int64_t nrows, bool sp
     /* eval_expr_whole_column_impl, the DAG tried before the evaluator over
      * a LIST column */
     bool dag = expr_reads_list_col(e, tbl, 0);
-    if (ray_env_push_query_scope() != RAY_OK) return ray_error("oom", NULL);
+    if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
     ray_t* bind_err = NULL;
     ray_t* aqt = bind_referenced_query(tbl, &e, 1, &bind_err);
     int64_t aqr = g_active_query_row;
@@ -29984,7 +29984,7 @@ static ray_t* try_temporal_group_materialize(ray_t* dict, ray_t* tbl, unsigned p
         for (int arg = 1; arg <= argc; arg++) {
             if (arg >= expr->len || !expr_contains_temporal_arith(es[arg], tbl) ||
                 !temporal_materialize_pure(es[arg], tbl)) continue;
-            if (ray_env_push_query_scope() != RAY_OK) goto oom;
+            if (ray_env_push_query_scope() != RAY_OK) { failure = ray_env_scope_limit(); goto oom; }
             ray_t* bind_err_ = NULL;
             ray_t* previous = bind_referenced_query(tbl, &es[arg], 1, &bind_err_);   /* decodes what the argument reads */
             ray_t* value = bind_err_ ? bind_err_ : query_eval_bound(es[arg], tbl);
@@ -33057,7 +33057,7 @@ static ray_t* hoist_do_expr(ray_t* e, hoist_ctx_t* c, int depth) {
             ray_retain(rows);
         }
         int64_t nrows_seen = ray_table_nrows(rows);
-        if (ray_env_push_query_scope() != RAY_OK) { ray_release(rows); return ray_error("oom", NULL); }
+        if (ray_env_push_query_scope() != RAY_OK) { ray_release(rows); return ray_env_scope_limit(); }
         ray_t* bind_err = NULL;
         ray_t* aqt = bind_referenced_query(rows, es + 1, nforms, &bind_err);
         ray_t* before[HOIST_MAX_LETS];
@@ -33293,7 +33293,7 @@ static ray_t* query_hoist_do_dict(ray_t* dict, bool* pushed, int64_t* key_names,
         }
     }
     /* the scope the hidden names are bound in, popped by the verb */
-    if (ray_env_push_scope() != RAY_OK) return ray_error("oom", NULL);
+    if (ray_env_push_scope() != RAY_OK) return ray_env_scope_limit();
     *pushed = true;
 
     /* `from:`, evaluated once */
@@ -37623,21 +37623,12 @@ static ray_t* in_atom_member(in_atom_ctx_t* x, ray_t* (*mf)(ray_t*, ray_t*), ray
             b = mf(v, rows);
             ray_env_pop_scope();
         } else {
-            b = ray_error("oom", NULL);
+            b = ray_env_scope_limit();
         }
     }
     ray_release(r);
     if (b && !RAY_IS_ERR(b) && b->type != -RAY_BOOL) { ray_release(b); b = NULL; }
     return b;
-}
-
-/* The dos nested in one another in `e`. */
-static int in_do_nest(ray_t* e) {
-    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return 0;
-    ray_t** el = (ray_t**)ray_data(e);
-    int most = 0;
-    for (int64_t i = 0; i < e->len; i++) { int d = in_do_nest(el[i]); if (d > most) most = d; }
-    return most + (walk_head_form(el[0]) == (const void*)ray_do_fn);
 }
 
 /* The value of the pure atom `a`, evaluated once.  The limit error when it
@@ -37658,10 +37649,7 @@ static ray_t* in_atom_eval(ray_t* a, bool update) {
     if (!v || RAY_IS_ERR(v)) {
         if (v) {
             oom = strcmp(ray_err_code(v), "oom") == 0;
-            /* the evaluator answers oom too when its scopes run out, one a
-             * nested do */
-            if (oom && __VM && __VM->scope_depth + in_do_nest(a) >= RAY_SCOPE_CAP) { oom = false; deep = true; }
-            else deep = strcmp(ray_err_code(v), "limit") == 0;
+            deep = strcmp(ray_err_code(v), "limit") == 0;
             deep = deep && ray_nests_deeper_than(a, 32);
             ray_error_free(v);
         }
@@ -39323,7 +39311,7 @@ static ray_t* select_plan_scalar_agg_bind(ray_t* dict, ray_t* tbl, unsigned plan
         ray_release(one); ray_release(nv);
         if (work) ray_release(work);
         if (wsym) ray_release(wsym);
-        return ray_error("oom", NULL);
+        return ray_env_scope_limit();
     }
     for (int h = 0; h < n && !result; h++) {
         ray_t* col = ray_table_col(one, hn[h]);
@@ -47769,7 +47757,10 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
             }
         }
 
-        ray_env_push_query_scope();
+        if (ray_env_push_query_scope() != RAY_OK) {
+            ray_release(tbl);
+            DICT_VIEW_CLOSE(dv); DICT_VIEW_CLOSE(byv); return ray_env_scope_limit();
+        }
         {
             /* The by-vals the loop below evaluates (a self-alias {x: x} is
              * not evaluated): an encoded column is bound only when one of
@@ -49665,7 +49656,7 @@ by_dict_done:
             } else if ((by_key_sym < 0 && by_expr->type != RAY_SYM) || key_is_value) {
                 int64_t kn = ray_table_nrows(eval_tbl);
                 ray_t* kv = NULL;
-                if (ray_env_push_query_scope() != RAY_OK) kv = ray_error("oom", NULL);
+                if (ray_env_push_query_scope() != RAY_OK) kv = ray_env_scope_limit();
                 else {
                     kv = group_key_eval_bound(by_expr, eval_tbl);   /* an error is the query's */
                     ray_env_pop_scope();
@@ -50187,7 +50178,7 @@ by_dict_done:
                         for (int ai = 0; ai < n_agg_out; ai++) { if (agg_results[ai]) ray_release(agg_results[ai]); }
                         scratch_free(aggnames_hdr); scratch_free(aggres_hdr);
                         ray_release(groups); if (eval_tbl != tbl) ray_release(eval_tbl); ray_release(tbl);
-                        scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("oom", NULL);
+                        scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_env_scope_limit();
                     }
                     ray_t* bind_err_ = NULL;
                     ray_t* _aqt = bind_referenced_query(eval_tbl, &val_expr_item, 1, &bind_err_);
@@ -51266,10 +51257,11 @@ by_dict_done:
                         /* Evaluate by_expr against the (empty) filtered table
                          * to get a length-0 key vector typed like the
                          * non-empty path would produce it. */
-                        ray_env_push_query_scope();
-                        ray_t* ck_vec = bind_referenced_columns(filtered_tbl, &by_expr, 1);
+                        bool pushed = ray_env_push_query_scope() == RAY_OK;
+                        ray_t* ck_vec = pushed ? bind_referenced_columns(filtered_tbl, &by_expr, 1)
+                                               : ray_env_scope_limit();
                         if (ck_vec) {                    /* a column that cannot materialize */
-                            ray_env_pop_scope();
+                            if (pushed) ray_env_pop_scope();
                             ray_release(empty);
                             if (filtered_tbl != tbl) ray_release(filtered_tbl);
                             ray_release(tbl);
@@ -51325,8 +51317,9 @@ by_dict_done:
                     /* This value key has already followed the where mask. */
                     computed_key = ray_table_col(filtered_tbl, carried_sym);
                     if (computed_key && !RAY_IS_ERR(computed_key)) ray_retain(computed_key);
+                } else if (ray_env_push_query_scope() != RAY_OK) {
+                    computed_key = ray_env_scope_limit();
                 } else {
-                    ray_env_push_query_scope();
                     computed_key = bind_referenced_columns(filtered_tbl, &by_expr, 1);
                     if (!computed_key) computed_key = derived_key_over_sym_domain(by_expr, filtered_tbl, NULL);
                     if (!computed_key && pool_cancelled(ray_pool_get())) computed_key = ray_error("cancel", NULL);
@@ -53050,7 +53043,7 @@ by_dict_done:
             bool layout_ok = hbase + n_hidden_aggs <= rnc;
             if (layout_ok) {
                 if (ray_env_push_query_scope() != RAY_OK) {
-                    cerr = ray_error("oom", NULL);
+                    cerr = ray_env_scope_limit();
                 } else {
                     /* One value per group, each derived from the group's
                      * rows: the flag lets `concat` treat a reduced text cell
@@ -53241,7 +53234,7 @@ by_dict_done:
                     int all_atoms = 1;
                     /* One query scope for them all: a constant binds no
                      * column (const_output_expr admits no column name). */
-                    if (ray_env_push_query_scope() != RAY_OK) cerr = ray_error("oom", NULL);
+                    if (ray_env_push_query_scope() != RAY_OK) cerr = ray_env_scope_limit();
                     else {
                         ray_t* bind_err_ = NULL;
                         ray_t* _aqt = bind_referenced_query(tbl, nonagg_exprs, n_nonaggs, &bind_err_);
@@ -54031,7 +54024,7 @@ by_dict_done:
                     }
 
                     if (ray_env_push_query_scope() != RAY_OK) {
-                        scatter_err = ray_error("oom", NULL); break;
+                        scatter_err = ray_env_scope_limit(); break;
                     }
                     ray_t* bind_err_ = NULL;
                     ray_t* _aqt = bind_referenced_query(tbl, &nonagg_exprs[ni], 1, &bind_err_);
@@ -54799,12 +54792,14 @@ static ray_t* update_where_mask_vec(ray_t* tbl, ray_t* where_expr) {
         /* The graph's error is replaced by whatever the interpreter says;
          * left alone it was a block per failing update or delete. */
         if (mask_vec) ray_error_free(mask_vec);
-        ray_env_push_query_scope();
-        ray_t* bind_err = NULL;
-        ray_t* prev_table = bind_referenced_query(tbl, &where_expr, 1, &bind_err);
-        mask_vec = bind_err ? bind_err : eval_query_bound(where_expr, tbl);
-        g_active_query_table = prev_table;
-        ray_env_pop_scope();
+        if (ray_env_push_query_scope() != RAY_OK) mask_vec = ray_env_scope_limit();
+        else {
+            ray_t* bind_err = NULL;
+            ray_t* prev_table = bind_referenced_query(tbl, &where_expr, 1, &bind_err);
+            mask_vec = bind_err ? bind_err : eval_query_bound(where_expr, tbl);
+            g_active_query_table = prev_table;
+            ray_env_pop_scope();
+        }
     }
     if (!mask_vec) return ray_error("type", "update: `where:` predicate evaluation failed");
     if (RAY_IS_ERR(mask_vec)) return mask_vec;
@@ -55280,7 +55275,10 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* da
             return ray_error("nyi", "update: an if over a column that also aggregates is not supported without the planner");
         }
         if (!per_row) {
-            ray_env_push_query_scope();
+            if (ray_env_push_query_scope() != RAY_OK) {
+                if (cerr) ray_error_free(cerr);
+                return ray_env_scope_limit();
+            }
             ray_t* bind_err = NULL;
             ray_t* prev_table = bind_referenced_query(sub, &expr, 1, &bind_err);
             /* An `if` under an aggregate, `(first (if c a b))`, chooses
@@ -58027,12 +58025,14 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
         if (!rejected && (!mask_vec || RAY_IS_ERR(mask_vec))) {
             if (mask_vec) ray_error_free(mask_vec);   /* the interpreter's answer replaces it */
             /* Bind column names to column vectors in env, then eval */
-            ray_env_push_query_scope();
-            ray_t* bind_err = NULL;
-            ray_t* prev_table = bind_referenced_query(tbl, &where_expr, 1, &bind_err);
-            mask_vec = bind_err ? bind_err : eval_query_bound(where_expr, tbl);
-            g_active_query_table = prev_table;
-            ray_env_pop_scope();
+            if (ray_env_push_query_scope() != RAY_OK) mask_vec = ray_env_scope_limit();
+            else {
+                ray_t* bind_err = NULL;
+                ray_t* prev_table = bind_referenced_query(tbl, &where_expr, 1, &bind_err);
+                mask_vec = bind_err ? bind_err : eval_query_bound(where_expr, tbl);
+                g_active_query_table = prev_table;
+                ray_env_pop_scope();
+            }
         }
         if (!mask_vec || RAY_IS_ERR(mask_vec)) { ray_release(tbl); return mask_vec ? mask_vec : ray_error("type", "update: `where:` predicate evaluation failed"); }
         mask_vec = where_mask_spread(mask_vec, nrows, "update");

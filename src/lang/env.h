@@ -235,8 +235,11 @@ int64_t ray_env_builtin_sym(const ray_t* fn);
 #define RAY_FN_NAME_INLINE 13
 int64_t ray_env_builtin_own_sym(const ray_t* fn);
 
-/* Local scope stack for lexical binding (let, do, lambda) */
+/* Local scope stack for lexical binding (let, do, lambda).  A push fails
+ * only when the RAY_SCOPE_CAP scopes are in use: RAY_ERR_LIMIT, raised as
+ * ray_env_scope_limit(). */
 ray_err_t ray_env_push_scope(void);
+ray_t*    ray_env_scope_limit(void);
 void      ray_env_mark_lexical_scope(int32_t below);
 /* A named-call boundary: lookups below it see only `table`'s columns
  * (NULL for none) and then the globals. */

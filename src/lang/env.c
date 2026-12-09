@@ -710,7 +710,8 @@ ray_t* ray_env_capture_locals_rows(ray_t** flags_out, uint32_t* serial_out) {
 
 
 ray_err_t ray_env_push_capture(ray_t* capture, ray_t* flags, uint32_t serial) {
-    if (ray_env_push_scope() != RAY_OK) return RAY_ERR_OOM;
+    ray_err_t pushed = ray_env_push_scope();
+    if (pushed != RAY_OK) return pushed;
     if (!capture) return RAY_OK;
     if (capture->type != RAY_DICT) {
         ray_env_pop_scope();
@@ -2223,8 +2224,14 @@ bool ray_env_target_sole(const ray_env_target_t* target, ray_t* value,
     return v == value && target_writable(value, 1 + refs);
 }
 
+/* The error a scope push that fails answers: the scopes are full, memory
+ * is not short (#2385). */
+ray_t* ray_env_scope_limit(void) {
+    return ray_error("limit", "scopes: nested deeper than %d", RAY_SCOPE_CAP);
+}
+
 static ray_err_t env_push_scope(uint8_t kind) {
-    if (__VM->scope_depth >= RAY_SCOPE_CAP) return RAY_ERR_OOM;
+    if (__VM->scope_depth >= RAY_SCOPE_CAP) return RAY_ERR_LIMIT;
     ray_scope_frame_t* f = &__VM->scope_stack[__VM->scope_depth];
     f->keys = f->keys_inline;
     f->vals = f->vals_inline;
@@ -2607,7 +2614,7 @@ static __attribute__((noinline, cold)) ray_t* env_spill_window(const int64_t* sy
             ray_err_t pe = rec && !RAY_IS_ERR(rec) ? ray_env_push_scope() : RAY_ERR_OOM;
             if (pe != RAY_OK) {
                 if (rec && !RAY_IS_ERR(rec)) ray_release(rec); else if (rec) ray_error_free(rec);
-                err = pe == RAY_ERR_OOM ? ray_error("oom", NULL) : ray_error("limit", "stack overflow");
+                err = pe == RAY_ERR_OOM ? ray_error("oom", NULL) : ray_env_scope_limit();
                 k = nk;   /* nothing bound */
             } else {
                 uint32_t next_id = atomic_fetch_add_explicit(&g_spill_ids, 1, memory_order_relaxed) + 1;
