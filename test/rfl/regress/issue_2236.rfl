@@ -1,0 +1,57 @@
+;; In a select without by:, a helper whose value holds a prior under an if
+;; on one value, named, with a statement before it, or a lambda written in
+;; place, answers as the if written in the query and the direct call over
+;; the column, or the kept rows (#2236).
+(set t (table [v k] (list [1 2 4 7 11] [1 2 1 2 1])))
+(set V [1 2 4 7 11])
+(set hn (fn [x] (if (> (count x) 2) (prior - x) 0)))
+(set hs (fn [x] (set Q 1) (if (> (count x) 2) (prior - x) 0)))
+(set hd (fn [x] (if (> (count x) 2) (deltas x) 0)))
+(hn V) -- [0 1 2 3 4]
+(at (select {r: (if (> (count v) 2) (prior - v) 0) from: t}) 'r) -- [0 1 2 3 4]
+(at (select {r: (hn v) from: t}) 'r) -- [0 1 2 3 4]
+(at (select {r: (hs v) from: t}) 'r) -- [0 1 2 3 4]
+(at (select {r: ((fn [x] (if (> (count x) 2) (prior - x) 0)) v) from: t}) 'r) -- [0 1 2 3 4]
+(at (select {r: (hn v) from: t where: (> v 1)}) 'r) -- (hn [2 4 7 11])
+(at (select {r: (hn v) from: t where: (> v 9)}) 'r) -- [0]
+(at (select {a: k r: (hn v) from: t}) 'r) -- [0 1 2 3 4]
+(at (select {r: (+ 1 (hn v)) from: t}) 'r) -- [1 2 3 4 5]
+;; the arm a condition does not take is not run: the other arm, as the if
+;; written in the query gives it
+(set hm (fn [x] (if (> (count x) 99) (prior - x) 7)))
+(at (select {r: (hm v) from: t}) 'r) -- (at (select {r: (if (> (count v) 99) (prior - v) 7) from: t}) 'r)
+;; the update and by: answer so already
+(at (update {r: (hn v) from: t}) 'r) -- [0 1 2 3 4]
+(at (select {r: (hn v) from: t by: k}) 'r) -- (list (hn [1 4 11]) 0)
+;; a helper with a statement before its value moves in a select without
+;; where: and by: only; under where:, by: and in an update with where: it
+;; keeps its route and its effect count, as before
+(at (select {r: (hs v) from: t where: (> v 1)}) 'r) -- [0 0 0 0]
+(at (select {r: (hs v) from: t by: k}) 'r) -- (list [0 3 7] 0)
+(at (update {r: ((fn [x] (set Q 1) (if (> (count x) 2) (prior - x) 0)) v) from: t where: (> v 1)}) 'r) -- [0Nl 0 2 3 4]
+(set C 0)
+(set hc (fn [x] (set C (+ C 1)) (if (> (count x) 2) (prior - x) 0)))
+(at (select {r: (hc v) from: t by: k}) 'r) -- (list [0 3 7] 0)
+C -- 2
+;; a let before the value keeps its route, named or written in place
+(set hl2 (fn [x] (let y 0) (if (> (count x) 2) (prior - x) y)))
+(at (select {r: (hl2 v) from: t}) 'r) -- [0 0 0 0 0]
+(at (select {r: ((fn [x] (let y 0) (if (> (count x) 2) (prior - x) y)) v) from: t}) 'r) -- [0 0 0 0 0]
+(at (select {r: ((fn [x] (let y 0) (if (> (count x) 2) (prior - x) y)) v) from: t where: (> v 1)}) 'r) -- [0 0 0 0]
+(at (select {r: (hl2 v) from: t by: k}) 'r) -- (list [0 3 7] 0)
+(at (update {r: (hl2 v) from: t where: (> v 1)}) 'r) -- [0Nl 0 2 3 4]
+;; a statement before an and or an or holding the prior, in a select
+;; without where: and by:: the direct call
+(set hsa (fn [x] (set Q 1) (and (> (count x) 2) (prior - x))))
+(set hso (fn [x] (set Q 1) (or (< (count x) 2) (prior - x))))
+(hsa V) -- [false true true true true]
+(at (select {r: (hsa v) from: t}) 'r) -- [false true true true true]
+(at (select {r: (hso v) from: t}) 'r) -- [false true true true true]
+(at (update {r: (hsa v) from: t}) 'r) -- [false true true true true]
+;; a running call other than prior under an if: deltas, as the direct call
+(hd V) -- [0Nl 1 2 3 4]
+(at (select {r: (hd v) from: t}) 'r) -- [0Nl 1 2 3 4]
+;; the statement before the value runs once in the select without where:
+(set C 0)
+(at (select {r: (hc v) from: t}) 'r) -- [0 1 2 3 4]
+C -- 1

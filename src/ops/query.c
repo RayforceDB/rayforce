@@ -5301,6 +5301,9 @@ static _Thread_local bool g_inline_str_join;
  * helpers or writes them in place: a name bound to a builtin of the pure list is then
  * that builtin (#2201). */
 static _Thread_local bool g_inline_alias;
+/* the keyless select's own fallback walks its outputs: a body with a prior
+ * under an if, and no and or or, is written in place (#2236) */
+static _Thread_local bool g_inline_prior_if;
 
 /* A builtin whose call can move from a helper body into the query
  * expression without changing what the program does: deterministic, no
@@ -6947,6 +6950,7 @@ static __attribute__((noinline)) ray_t* query_mark_closures(ray_t* dict, ray_t* 
  * written once or in each place the body reads it.  The scans, folds and
  * maps are not: in a select a fold is one value where the call spread it,
  * and a scan or a map is handed a cell per row (#2103). */
+static bool query_lead_hoist_enters(const ray_t* f);
 static bool query_lead_arg_pure(ray_t* e, int depth) {
     if (!e || depth > 24) return false;
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len) return query_inline_pure(e, depth);
@@ -6961,6 +6965,13 @@ static bool query_lead_arg_pure(ray_t* e, int depth) {
     if (e->len < 2 || (el[0]->attrs & ATTR_QUOTED)) return false;
     ray_t* h = ray_env_get(el[0]->i64);
     if (!h || !(h->type == RAY_UNARY || h->type == RAY_BINARY || h->type == RAY_VARY)) return false;
+    /* an if, an and or an or of pure operands, which the select and the
+     * update read over the whole column, a prior in them too (#2118, #2236) */
+    if (query_lead_hoist_enters(h) && ray_env_builtin_sym(h) == el[0]->i64) {
+        for (int64_t i = 1; i < e->len; i++)
+            if (!query_lead_arg_pure(el[i], depth + 1)) return false;
+        return true;
+    }
     int k = 0;
     while (k < KEY_HOF_N && key_hof_table[k].fn != (void*)(uintptr_t)h->i64) k++;
     if (k == KEY_HOF_N || key_hof_table[k].fn != (void*)ray_prior_fn ||
@@ -6968,11 +6979,21 @@ static bool query_lead_arg_pure(ray_t* e, int depth) {
     for (int64_t i = 1; i < e->len; i++) {
         bool fnpos = i - 1 < 8 && ((key_hof_table[k].calls >> (i - 1)) & 1);
         if (fnpos) {
-            /* a function argument: a pure builtin by its own name */
-            if (!el[i] || el[i]->type != -RAY_SYM || (el[i]->attrs & ATTR_QUOTED)) return false;
-            ray_t* f = ray_env_get(el[i]->i64);
-            if (!f || !(f->type == RAY_UNARY || f->type == RAY_BINARY || f->type == RAY_VARY) ||
-                key_hof_builtin(f) || !query_inline_pure_builtin(el[i]->i64))
+            /* a function argument: a pure builtin by its own name, or the
+             * builtin itself as a helper's body written in place quotes it */
+            ray_t* f = NULL;
+            int64_t fid = -1;
+            if (el[i] && el[i]->type == -RAY_SYM && !(el[i]->attrs & ATTR_QUOTED)) {
+                f = ray_env_get(el[i]->i64);
+                fid = el[i]->i64;
+            } else if (el[i] && el[i]->type == RAY_LIST && el[i]->len == 2 && !(el[i]->attrs & ATTR_QUOTED) &&
+                       ((ray_t**)ray_data(el[i]))[0] && ((ray_t**)ray_data(el[i]))[0]->type == -RAY_SYM &&
+                       ((ray_t**)ray_data(el[i]))[0]->i64 == lead_form_ids()[LF_QUOTE]) {
+                f = ((ray_t**)ray_data(el[i]))[1];   /* not-a-table */
+                fid = f && f->type >= RAY_UNARY && f->type <= RAY_VARY ? ray_env_builtin_sym(f) : -1;
+            }
+            if (!f || fid < 0 || !(f->type == RAY_UNARY || f->type == RAY_BINARY || f->type == RAY_VARY) ||
+                key_hof_builtin(f) || !query_inline_pure_builtin(fid))
                 return false;
         } else if (!query_lead_arg_pure(el[i], depth + 1)) {
             return false;
@@ -7639,6 +7660,24 @@ static bool query_lead_hoist_enters(const ray_t* f) {
  * operands the query evaluates row by row, raises type in a select and
  * nyi in an update (#2118).  Builtins are known by their function
  * objects.  A call written only since #2092 is left as written then. */
+/* Does `e` hold a prior under an if (`under`), by their function objects,
+ * outside a quote, and no and or or?  The select reads the if over the
+ * whole column (#2118); an and or an or with the prior's function written
+ * as the builtin itself it reads row by row. */
+static bool query_prior_under_if(ray_t* e, bool under, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len || depth > 64) return false;
+    ray_t* f = query_lead_head_fn(e);
+    if (query_lead_fn_is(f, (const void*)ray_quote_fn)) return false;
+    if (f && (query_lead_fn_is(f, (const void*)ray_and_vary_fn) || query_lead_fn_is(f, (const void*)ray_or_vary_fn))) return false;
+    if (under && query_lead_fn_is(f, (const void*)ray_prior_fn)) return true;
+    under = under || (f && ray_is_cond_fn((const void*)(uintptr_t)f->i64));
+    ray_t** el = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++) if (query_prior_under_if(el[i], under, depth + 1)) return true;
+    return false;
+}
+
+/* the lead pass of a select without where: and by: (#2236) */
+static _Thread_local bool g_lead_prior_ok;
 static bool query_lead_written_bug(ray_t* e, ray_t* tbl, const lead_lets_t* L, bool in_cond,
                                    int depth) {
     if (e && e->type == RAY_DICT)              /* a by: dict */
@@ -7672,7 +7711,10 @@ static bool query_lead_written_bug(ray_t* e, ray_t* tbl, const lead_lets_t* L, b
             }
             return false;
         }
-        if (f->attrs & RAY_FN_SPECIAL_FORM) in_cond = true;
+        /* an if, an and or an or is read over the whole column in a select
+         * without where: and by: (#2236), not over the kept rows or a group */
+        if ((f->attrs & RAY_FN_SPECIAL_FORM) && !(g_lead_prior_ok && (!L || L->n == 0) && query_lead_hoist_enters(f)))
+            in_cond = true;
     }
     for (int64_t i = 0; i < e->len; i++)
         if (query_lead_written_bug(el[i], tbl, L, in_cond, depth + 1)) return true;
@@ -7902,7 +7944,12 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
         ray_t* expanded = (lead_walk ? query_lead_walk : query_inline_walk)(body, tbl, formals, (int)params->len,
                                            depth + 1, budget, named || named_body, scope);
         if (!expanded) return out;
-        if (!query_inline_pure_in(expanded, tbl, 0)) { ray_release(expanded); return out; }
+        /* a keyless select reads a prior under an if over the whole column,
+         * as written in the query (#2118): such a body is written in place
+         * there too, its arguments pure (#2236) */
+        bool pure = query_inline_pure_in(expanded, tbl, 0) ||
+                    (g_inline_prior_if && query_prior_under_if(expanded, false, 0) && query_lead_arg_pure(expanded, 0));
+        if (!pure) { ray_release(expanded); return out; }
         for (int64_t i = 1; i < out->len; i++)
             if (!query_inline_pure_in(dst[i], tbl, 0)) { ray_release(expanded); return out; }
         ray_release(out);
@@ -41384,7 +41431,15 @@ static bool query_value_calls_lead(ray_t* v, uint64_t mask) {
     return query_calls_lead_helper(v, mask, 0, false);
 }
 
+static ray_t* query_write_lead_helpers_impl(ray_t* dict, bool select);
 static ray_t* query_write_lead_helpers(ray_t* dict, bool select) {
+    bool was = g_lead_prior_ok;
+    g_lead_prior_ok = select && !dict_get(dict, "where") && !dict_get(dict, "by");
+    ray_t* r = query_write_lead_helpers_impl(dict, select);
+    g_lead_prior_ok = was;
+    return r;
+}
+static ray_t* query_write_lead_helpers_impl(ray_t* dict, bool select) {
     uint64_t mask = __atomic_load_n(&g_env_leads_mask, __ATOMIC_ACQUIRE);
     g_lead_fx_nstmts = 0;
     ray_t* keys = ray_dict_keys(dict);
@@ -52925,9 +52980,12 @@ by_dict_done:
                         form_reads_begin();
                         bool was_alias = g_inline_alias;
                         g_inline_alias = true;
+                        bool was_pi = g_inline_prior_if;
+                        g_inline_prior_if = true;
                         expanded = !(reduced ? query_expr_has_helper(expr) : has_helper) || query_expr_effect_free_over(expr, g->table)
                                  ? query_inline_walk(expr, g->table, NULL, 0, 0, &inline_budget, false, &scope)
                                  : NULL;
+                        g_inline_prior_if = was_pi;
                         g_inline_alias = was_alias;
                         if (!expanded) { ray_retain(expr); expanded = expr; }
                         /* a helper's body written in place may bring in an
