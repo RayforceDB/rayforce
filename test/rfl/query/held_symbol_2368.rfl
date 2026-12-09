@@ -187,9 +187,10 @@
 (format "%" (TY (at (select {q: (sum b) r: (sum (in (me) s)) from: T0 by: g}) 'r))) -- "(list I64 [1 1])"
 (format "%" (TY (at (select {q: (+ b 100) r: (sum (in (me) s)) from: T0 by: g}) 'r))) -- "(list I64 [1 1])"
 
-;; the membership in a distinct, after an output that reads rows (issue 2386)
-(at (select {w: b r: (in (l0) (distinct s)) from: Tq}) 'r) !- length
-(at (select {w: b r: (in (l0) (distinct s)) from: T0}) 'r) !- length
+;; the membership in a distinct, after an output that reads rows, is the
+;; one value of the direct call, the held symbol and not the column (#2386)
+(at (select {w: b r: (in (l0) (distinct s)) from: Tq}) 'r) -- [true true true true]
+(at (select {w: b r: (in (l0) (distinct s)) from: T0}) 'r) -- [true true true true]
 
 ;; the name of the output itself, a later one or a clause is not taken
 (set Ts (table [b s] (list [1 2 3 4] ['r 'r 'from 'l])))

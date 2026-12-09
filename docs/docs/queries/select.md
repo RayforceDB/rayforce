@@ -1043,7 +1043,11 @@ atom or 1,024 outside one: such a call is left as written. Beside a column an at
 aggregates answers as without that column: over `n` `[2 1 3]`,
 `(select {a: n r: (in (first (asc n)) n) from: t})` gives `[true true true]` for `r`, as
 without `a: n` ([#2252](https://github.com/RayforceDB/rayforce/issues/2252)); one that
-has an effect or runs a lambda that is not written in place keeps its answer. A lambda that
+has an effect or runs a lambda that is not written in place keeps its answer. So does a
+collection of another length than the rows, the membership of an atom in it being one value:
+over `s` `['q 'q 'z 'q]`, `(select {w: b r: (in 'q (distinct s)) from: T})` gives
+`[true true true true]` for `r`, as without `w: b`, where it raised `length`
+([#2386](https://github.com/RayforceDB/rayforce/issues/2386)). A lambda that
 captures values of the function that made it is taken in the same class
 when every value it captures (the names its body reads from the function
 that made it) is an atom, each written into the twin as that value

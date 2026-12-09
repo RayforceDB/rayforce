@@ -1,0 +1,49 @@
+;; The membership of an atom in a collection of another length than the
+;; rows, (distinct s) or (concat s s), is one value.  After an output that
+;; reads rows it raised length, since the collection was read beside that
+;; output (#2386).  It answers as without that output, as the direct call.
+
+(set T (table [b s] (list [1 2 3 4] ['q 'q 'z 'q])))
+(set TE (take T 0))
+
+(in 'q (distinct (at T 's))) -- true
+(at (select {r: (in 'q (distinct s)) from: T}) 'r) -- [true true true true]
+(at (select {w: b r: (in 'q (distinct s)) from: T}) 'r) -- [true true true true]
+(at (select {w: b r: (not-in 'q (distinct s)) from: T}) 'r) -- [false false false false]
+(at (select {w: b r: (in 'm (distinct s)) from: T}) 'r) -- [false false false false]
+(at (select {w: (* b 2) r: (in 'q (concat s s)) from: T}) 'r) -- [true true true true]
+(at (select {w: b r: (in 'q (reverse (distinct s))) from: T}) 'r) -- [true true true true]
+(at (select {w: b r: (in 2 (where (> b 1))) from: T}) 'r) -- [true true true true]
+(at (select {w: s r: (in 'q (enlist (distinct s))) from: T}) 'r) -- [false false false false]
+;; under a where:, over the rows it keeps
+(in 'z (distinct (at (select {s: s from: T where: (> b 3)}) 's))) -- false
+(at (select {w: b r: (in 'z (distinct s)) from: T where: (> b 3)}) 'r) -- [false]
+(at (select {w: b r: (in 'q (distinct s)) from: T where: (> b 1)}) 'r) -- [true true true]
+;; over no rows, the empty column
+(at (select {w: b r: (in 'q (distinct s)) from: TE}) 'r) -- []
+(at (select {w: b r: (in 'q (enlist (distinct s))) from: TE}) 'r) -- []
+;; the outputs beside it keep their values
+(at (select {w: b r: (in 'q (distinct s)) from: T}) 'w) -- [1 2 3 4]
+;; an update answered already, and still does
+(at (update {w: b r: (in 'q (distinct s)) from: T}) 'r) -- [true true true true]
+
+;; errors stay where they were: an output before that raises raises first,
+;; and a collection that raises raises its own error
+(select {w: (at b "zq") r: (in 'q (distinct s)) from: T}) !- type
+(select {w: b r: (in 'q (at s "zz")) from: T}) !- type
+
+;; an effect in the collection runs once, as before
+(set N 0)
+(at (select {w: b r: (in 'q (do (set N (+ N 1)) (distinct s))) from: T}) 'r) -- [true true true true]
+N -- 1
+;; a membership nested in the collection, 24 deep, with an error at the
+;; bottom: the nest is read again once at most, not twice a level
+(select {w: b r: (in 'q (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (where (in 'q (distinct (at s "zz")))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) from: T}) !- type
+;; a membership in a collection with no output before it is read as before,
+;; and so is a nest of them: the clauses before it are no output, in the
+;; query and in the select that reads the collection
+(select {r: (in 'q (where (in 'q (distinct (where (in 'q (distinct s))))))) from: T}) !- type
+(select {w: b r: (in 'q (where (in 'q (distinct (where (in 'q (distinct s))))))) from: T}) !- length
+(at (select {from: T r: (in true (enlist (in 'q (distinct s))))}) 'r) -- [true true true true]
+(at (select {from: T w: b r: (in true (enlist (in 'q (distinct s))))}) 'r) -- [true true true true]
+(at (select {from: T where: (> b 1) w: b r: (in true (enlist (in 'q (distinct s))))}) 'r) -- [true true true]
