@@ -1,0 +1,19 @@
+;; @requires: posix
+;; A parameter or lambda named like a dotted alias's first segment hides it
+;; over a parted table too: the member the binding holds is the head, as the
+;; direct call reads it (#2189).
+(.sys.exec "rm -rf /tmp/rfl_dotted_form_parted") -- 0
+(.db.splayed.set "/tmp/rfl_dotted_form_parted/2024.01.01/t/" (table [v g] (list [1 2] ['p 'q])) "/tmp/rfl_dotted_form_parted/.sym")
+(.db.splayed.set "/tmp/rfl_dotted_form_parted/2024.01.02/t/" (table [v g] (list [3 4] ['p 'q])) "/tmp/rfl_dotted_form_parted/.sym")
+(set P (.db.parted.get "/tmp/rfl_dotted_form_parted" 't))
+(set ns.Mif if)
+(set lam (fn [a b c] 99))
+(set D99 {Mif: lam})
+(set H2 (fn [ns v] (ns.Mif (> v 2) 1 0)))
+(at (select {r: (H2 D99 v) from: P}) 'r) -- [99 99 99 99]
+(at (update {r: (H2 D99 v) from: P}) 'r) -- [99 99 99 99]
+(at (select {r: (H2 D99 v) from: P by: g}) 'r) -- [99 99]
+(at (select {r: ((fn [ns] (ns.Mif (> v 2) 1 0)) D99) from: P}) 'r) -- [99 99 99 99]
+;; the dotted alias itself is still the form over a parted table
+(do (set cnt 0) (at (select {r: (ns.Mif (> v 2) 1 0) from: P}) 'r)) -- [0 0 1 1]
+(.sys.exec "rm -rf /tmp/rfl_dotted_form_parted") -- 0
