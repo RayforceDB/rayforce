@@ -1,0 +1,82 @@
+;; #2373: an if whose condition is one value runs its untaken arm, when the
+;; arm holds an xbar with a bucket that is no literal, under a selection
+;; that keeps no row (#1355).  A value the query shares (a let name, or
+;; the same expression written twice) first reached there was made over
+;; no rows and handed to its later readers: (first w) over no rows is a
+;; null.  It is now made over the query's rows, as when a later reader
+;; comes first; one that raises over them is made over no rows for the arm
+;; alone and kept for no one.
+
+(set N (table [k v w] (list ['a 'a 'b 'b] [1 2 3 4] [10 20 30 40])))
+(set W (update {l: (concat (list 'x) (list 1 'y [3 4])) from: (table [k v] (list ['a 'a 'b 'b] [1 2 3 4]))}))
+(set B false)
+(set T true)
+(set Z 0)
+(set Z2 2)
+
+;; the direct statements
+(set V [1 2 3 4])
+(set D (if (> V 2) (first [10 20 30 40]) V))
+(+ (if B (+ (xbar V Z) D) 0) D) -- [1 2 10 10]
+
+;; a let name read after the arm, in select and update, keyless, where:
+;; and by:
+(at (select {q: (let x (if (> v 2) (first w) v) (+ (if B (+ (xbar v Z) x) 0) x)) from: N}) 'q) -- [1 2 10 10]
+(at (update {q: (let x (if (> v 2) (first w) v) (+ (if B (+ (xbar v Z) x) 0) x)) from: N}) 'q) -- [1 2 10 10]
+(at (select {q: (let x (if (> v 2) (first w) v) (+ (if B (+ (xbar v Z) x) 0) x)) from: N where: (> v 1)}) 'q) -- [2 20 20]
+(at (update {q: (let x (if (> v 2) (first w) v) (+ (if B (+ (xbar v Z) x) 0) x)) from: N where: (> v 1)}) 'q) -- [0Nl 2 20 20]
+(at (update {q: (let x (if (> v 2) (first w) v) (+ (if B (+ (xbar v Z) x) 0) x)) from: N by: k}) 'q) -- [1 2 30 30]
+(at (update {q: (let x (+ (first w) v) (+ (if B (+ (xbar v Z) x) 0) x)) from: N by: k}) 'q) -- [11 12 33 34]
+(at (select {q: (let x (if (> v 2) (first w) v) (+ (if (== (sum v) 0) (+ (xbar v Z) x) 0) x)) from: N}) 'q) -- [1 2 10 10]
+(at (select {q: (let x (if (> v 2) (first w) v) (if B (+ (xbar v Z) x) x)) from: N}) 'q) -- [1 2 10 10]
+
+;; the same expression written in two outputs
+(at (select {a: (if B (+ (xbar v Z) (+ (first w) v)) 0) b: (+ (first w) v) from: N}) 'b) -- [11 12 13 14]
+(at (select {a: (if B (+ (xbar v Z) (+ (first w) v)) 0) b: (+ (first w) v) from: N where: (> v 1)}) 'b) -- [22 23 24]
+(at (update {a: (if B (+ (xbar v Z) (+ (first w) v)) 0) b: (+ (first w) v) from: N by: k}) 'b) -- [11 12 33 34]
+
+;; an untaken arm inside another
+(at (select {q: (let x (if (> v 2) (first w) v) (+ (if B (+ (xbar v Z) (if B (+ (xbar v Z) x) 0)) 0) x)) from: N}) 'q) -- [1 2 10 10]
+(at (select {q: (let x (+ (first w) v) (+ (if B (if B (+ (xbar v Z) x) (+ (xbar v Z) x)) 0) x)) from: N}) 'q) -- [11 12 13 14]
+
+;; a cell of a LIST column an if of I64 cannot hold, taken by the reader
+;; after the arm: the if raises type, as its direct call does (#2268)
+(select {q: (let x (if (> v 2) (first l) v) (+ (if B (+ (xbar v Z) x) 0) x)) from: W}) !- type
+(at (select {q: (let x (if (> v 9) (first l) v) (+ (if B (+ (xbar v Z) x) 0) x)) from: W}) 'q) -- [1 2 3 4]
+
+;; what already answered keeps its answer: a reader before the arm, a
+;; literal bucket, a bucket that is not zero
+(at (select {q: (let x (if (> v 2) (first w) v) (+ x (if B (+ (xbar v Z) x) 0))) from: N}) 'q) -- [1 2 10 10]
+(at (select {q: (let x (if (> v 2) (first w) v) (+ (if B (+ (xbar v 2) x) 0) x)) from: N}) 'q) -- [1 2 10 10]
+(at (select {q: (let x (if (> v 2) (first w) v) (+ (if B (+ (xbar v Z2) x) 0) x)) from: N}) 'q) -- [1 2 10 10]
+
+;; a shared xbar of a zero bucket: in the untaken arm alone it raises
+;; nothing; read over the rows it raises, as the let's direct binding does
+(at (select {a: (if B (+ (xbar v Z) (xbar v Z)) 0) from: N}) 'a) -- [0 0 0 0]
+(select {q: (let x (xbar v Z) (+ (if B (+ x x) 0) x)) from: N}) !- domain
+(select {q: (let x (+ (xbar v Z) (first w)) (+ (if B x 0) x)) from: N}) !- domain
+
+;; a chain of shared values that raise over the rows, read only in the arm:
+;; each is made over the rows once, where it raises, and over no rows once,
+;; for every reader in the arm.  Made again for each reader, 24 levels took
+;; 2^24 times one level's work.
+(set hh (fn [a] (+ a (sum a))))
+(set hm (fn [a] (+ (max a) (min a))))
+(at (select {q: (if B (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (xbar v Z))))))))))))))))))))))))) 0) from: N}) 'q) -- [0 0 0 0]
+(at (select {q: (if B (hm (hm (hm (hm (hm (hm (hm (hm (hm (hm (hm (hm (hm (hm (hm (hm (hm (hm (hm (hm (hm (hm (hm (hm (xbar v Z))))))))))))))))))))))))) 0) from: N}) 'q) -- [0]
+(at (update {q: (if B (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (xbar v Z))))))))))))))))))))))))) 0) from: N by: k}) 'q) -- [0 0 0 0]
+(at (select {q: (if B (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (hh (xbar v Z))))))))))))))))))))))))) 0) from: N where: (> v 1)}) 'q) -- [0 0 0]
+(at (select {q: (if B (let x0 (xbar v Z) (let x1 (+ x0 (sum x0)) (let x2 (+ x1 (sum x1)) (let x3 (+ x2 (sum x2)) (let x4 (+ x3 (sum x3)) (let x5 (+ x4 (sum x4)) (let x6 (+ x5 (sum x5)) (let x7 (+ x6 (sum x6)) (let x8 (+ x7 (sum x7)) (let x9 (+ x8 (sum x8)) (let x10 (+ x9 (sum x9)) (let x11 (+ x10 (sum x10)) (let x12 (+ x11 (sum x11)) (let x13 (+ x12 (sum x12)) (let x14 (+ x13 (sum x13)) (let x15 (+ x14 (sum x14)) (let x16 (+ x15 (sum x15)) (let x17 (+ x16 (sum x16)) (let x18 (+ x17 (sum x17)) (let x19 (+ x18 (sum x18)) (let x20 (+ x19 (sum x19)) (let x21 (+ x20 (sum x20)) (let x22 (+ x21 (sum x21)) (let x23 (+ x22 (sum x22)) (let x24 (+ x23 (sum x23)) x24))))))))))))))))))))))))) 0) from: N}) 'q) -- [0 0 0 0]
+;; read over the rows as well: the direct call's error
+(select {q: (let x (hh (hh (hh (xbar v Z)))) (+ (if B x 0) x)) from: N}) !- domain
+
+;; the chain through an untaken arm in each level, and through a per-row if
+;; whose arm raises over the rows (it reads its other arm then): each value
+;; is made once over the rows and once over no rows, and an error it raised
+;; over the rows is given again to its other readers there
+(set hu (fn [a] (+ (sum (if B (+ a (sum a)) 0)) (sum (xbar v Z)))))
+(set hr (fn [a] (if (> v 2) (+ a (sum a)) (max a))))
+(at (select {q: (if B (hu (hu (hu (hu (hu (hu (hu (hu (hu (hu (hu (hu (hu (hu (hu (hu (hu (hu (hu (hu (hu (hu (hu (hu (xbar v Z))))))))))))))))))))))))) 0) from: N}) 'q) -- [0]
+(at (select {q: (if B (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (xbar v Z))))))))))))))))))))))))) 0) from: N}) 'q) -- [0 0 0 0]
+(at (update {q: (if B (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (hr (xbar v Z))))))))))))))))))))))))) 0) from: N by: k}) 'q) -- [0 0 0 0]
+(select {q: (hr (hr (hr (xbar v Z)))) from: N}) !- domain

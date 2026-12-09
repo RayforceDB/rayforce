@@ -2840,6 +2840,13 @@ typedef struct {
     struct ray_if_taint_s* taint;
     ray_t*    taint_hdr;
     uint32_t  nrec;
+    /* the values over no rows and the rows raised over (#2373), of the
+     * outer table's rows */
+    ray_t**   none_vals;
+    ray_t**   none_over;
+    const char** none_code;
+    char**    none_msg;
+    bool      try_outer;
 } ray_exec_memo_save_t;
 void ray_exec_memo_push(ray_graph_t* g, ray_op_t* root, ray_exec_memo_save_t* save);
 void ray_exec_memo_pop(ray_graph_t* g, const ray_exec_memo_save_t* save);
