@@ -1220,14 +1220,16 @@ Not yet covered
 `update` under `where:`, a helper or a lambda written in place whose body
 holds `prior`, a windowed call (`msum`, `mavg`, ...), an alias of `deltas`
 or `prior`, or a `let` beside a `prior`, is not written in place, so its
-running call reads only the kept rows. In a `select` without `by:`
-([#2236](https://github.com/RayforceDB/rayforce/issues/2236)), a helper or
-a lambda written in place holding a `prior` under an `if`, an `and` or an
-`or` is left as written and evaluated row by row, apart from its direct
-call: `(select {r: (hn v) from: t})` with `hn` bound to `(fn [x] (if (>
-(count x) 2) (prior - x) 0))` gives `[0 0 0 0 0]` where `(hn v)` over the
-column gives `[0 1 2 3 4]`; in an `update` and under `by:` such a call
-answers as the direct call.
+running call reads only the kept rows. In a `select` without `by:`, a
+helper or a lambda written in place whose value holds a `prior` under an
+`if` is written in place and answers as the direct call:
+`(select {r: (hn v) from: t})` with `hn` bound to `(fn [x] (if (> (count x) 2)
+(prior - x) 0))` gives `[0 1 2 3 4]`, as `(hn v)` over the column does
+([#2236](https://github.com/RayforceDB/rayforce/issues/2236)). One with a
+`let` before its value, a `prior` under an `and` or an `or`, or a statement
+before its value under `where:`, is still left as written and evaluated row
+by row there; in an `update` and under `by:` such a call answers as the
+direct call.
 
 The [whole-column verbs](#whole-column-projections) (`distinct`, `asc`,
 `desc`, `reverse`, `iasc`, `idesc`, `rank`, `xrank`, `rotate`, `take`, `drop`,
