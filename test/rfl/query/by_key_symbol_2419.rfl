@@ -1,0 +1,78 @@
+;; A symbol a query computes, or a function it calls holds, is the symbol under a
+;; by: dict that gives a key its name, never the key (issue 2419): each answer is
+;; the one with the key named qq.
+(set T (table [b s g] (list [1 2 3 4] ['q 'q 'z 'q] [1 1 2 2])))
+(set V ['q 'z])
+(set W (list ['q 'z]))
+(set idq (fn [] 'q))
+(set hi (fn [x] (in 'q x)))
+(set l2 (fn [x] (if (in 'q x) 'q 'z)))
+(set mc ((fn [c] (fn [x] (in c x))) 'q))
+(set TY (fn [x] (list (type x) x)))
+
+(format "%" (TY (at (select {r: (first (at V 0)) from: T by: {q: g}}) 'r))) -- "(list SYM [q q])"
+(format "%" (TY (at (select {w: (sum b) r: (first (at V 0)) from: T by: {q: g}}) 'r))) -- "(list SYM [q q])"
+(format "%" (TY (at (select {w: (reverse b) r: (first (at V 0)) from: T by: {q: g}}) 'r))) -- "(list SYM [q q])"
+(format "%" (TY (at (select {r: (first (at V 0)) from: T where: (> b 9) by: {q: g}}) 'r))) -- "(list SYM [])"
+(format "%" (TY (at (select {r: (first (at V 0)) from: T by: {q: (+ g 1)}}) 'r))) -- "(list SYM [q q])"
+(format "%" (TY (at (select {r: (first (at V 0)) from: T by: {q: g b: b}}) 'r))) -- "(list SYM [q q q q])"
+(format "%" (TY (at (select {r: (first (at W 0)) from: T by: {q: g}}) 'r))) -- "(list SYM [q q])"
+(format "%" (TY (at (select {w: (sum b) r: (first (at W 0)) from: T by: {q: g}}) 'r))) -- "(list SYM [q q])"
+(format "%" (TY (at (select {w: (reverse b) r: (first (at W 0)) from: T by: {q: g}}) 'r))) -- "(list SYM [q q])"
+(format "%" (TY (at (select {r: (first (at W 0)) from: T where: (> b 9) by: {q: g}}) 'r))) -- "(list SYM [])"
+(format "%" (TY (at (select {r: (first (at W 0)) from: T by: {q: (+ g 1)}}) 'r))) -- "(list SYM [q q])"
+(format "%" (TY (at (select {r: (first (at W 0)) from: T by: {q: g b: b}}) 'r))) -- "(list SYM [q q q q])"
+(format "%" (TY (at (select {r: (sum (hi s)) from: T by: {q: g}}) 'r))) -- "(list I64 [1 1])"
+(format "%" (TY (at (select {w: (sum b) r: (sum (hi s)) from: T by: {q: g}}) 'r))) -- "(list I64 [1 1])"
+(format "%" (TY (at (select {w: (reverse b) r: (sum (hi s)) from: T by: {q: g}}) 'r))) -- "(list I64 [1 1])"
+(format "%" (TY (at (select {r: (sum (hi s)) from: T where: (> b 9) by: {q: g}}) 'r))) -- "(list I64 [])"
+(format "%" (TY (at (select {r: (sum (hi s)) from: T by: {q: (+ g 1)}}) 'r))) -- "(list I64 [1 1])"
+(format "%" (TY (at (select {r: (sum (hi s)) from: T by: {q: g b: b}}) 'r))) -- "(list I64 [1 1 0 1])"
+(format "%" (TY (at (select {r: (max (hi s)) from: T by: {q: g}}) 'r))) -- "(list B8 [true true])"
+(format "%" (TY (at (select {w: (sum b) r: (max (hi s)) from: T by: {q: g}}) 'r))) -- "(list B8 [true true])"
+(format "%" (TY (at (select {w: (reverse b) r: (max (hi s)) from: T by: {q: g}}) 'r))) -- "(list B8 [true true])"
+(format "%" (TY (at (select {r: (max (hi s)) from: T where: (> b 9) by: {q: g}}) 'r))) -- "(list B8 [])"
+(format "%" (TY (at (select {r: (max (hi s)) from: T by: {q: (+ g 1)}}) 'r))) -- "(list B8 [true true])"
+(format "%" (TY (at (select {r: (max (hi s)) from: T by: {q: g b: b}}) 'r))) -- "(list B8 [true true false true])"
+(format "%" (TY (at (select {r: (sum (in (idq) s)) from: T by: {q: g}}) 'r))) -- "(list I64 [1 1])"
+(format "%" (TY (at (select {w: (sum b) r: (sum (in (idq) s)) from: T by: {q: g}}) 'r))) -- "(list I64 [1 1])"
+(format "%" (TY (at (select {w: (reverse b) r: (sum (in (idq) s)) from: T by: {q: g}}) 'r))) -- "(list I64 [1 1])"
+(format "%" (TY (at (select {r: (sum (in (idq) s)) from: T where: (> b 9) by: {q: g}}) 'r))) -- "(list I64 [])"
+(format "%" (TY (at (select {r: (sum (in (idq) s)) from: T by: {q: (+ g 1)}}) 'r))) -- "(list I64 [1 1])"
+(format "%" (TY (at (select {r: (sum (in (idq) s)) from: T by: {q: g b: b}}) 'r))) -- "(list I64 [1 1 0 1])"
+(format "%" (TY (at (select {r: (sum (mc s)) from: T by: {q: g}}) 'r))) -- "(list I64 [1 1])"
+(format "%" (TY (at (select {w: (sum b) r: (sum (mc s)) from: T by: {q: g}}) 'r))) -- "(list I64 [1 1])"
+(format "%" (TY (at (select {w: (reverse b) r: (sum (mc s)) from: T by: {q: g}}) 'r))) -- "(list I64 [1 1])"
+(format "%" (TY (at (select {r: (sum (mc s)) from: T where: (> b 9) by: {q: g}}) 'r))) -- "(list I64 [])"
+(format "%" (TY (at (select {r: (sum (mc s)) from: T by: {q: (+ g 1)}}) 'r))) -- "(list I64 [1 1])"
+(format "%" (TY (at (select {r: (sum (mc s)) from: T by: {q: g b: b}}) 'r))) -- "(list I64 [1 1 0 1])"
+(format "%" (TY (at (select {r: (avg (hi s)) from: T by: {q: g}}) 'r))) -- "(list F64 [1.0 1.0])"
+(format "%" (TY (at (select {w: (sum b) r: (avg (hi s)) from: T by: {q: g}}) 'r))) -- "(list F64 [1.0 1.0])"
+(format "%" (TY (at (select {w: (reverse b) r: (avg (hi s)) from: T by: {q: g}}) 'r))) -- "(list F64 [1.0 1.0])"
+(format "%" (TY (at (select {r: (avg (hi s)) from: T where: (> b 9) by: {q: g}}) 'r))) -- "(list F64 [])"
+(format "%" (TY (at (select {r: (avg (hi s)) from: T by: {q: (+ g 1)}}) 'r))) -- "(list F64 [1.0 1.0])"
+(format "%" (TY (at (select {r: (avg (hi s)) from: T by: {q: g b: b}}) 'r))) -- "(list F64 [1.0 1.0 0.0 1.0])"
+(format "%" (TY (at (select {r: (+ 1 (sum (hi s))) from: T by: {q: g}}) 'r))) -- "(list I64 [2 2])"
+(format "%" (TY (at (select {w: (sum b) r: (+ 1 (sum (hi s))) from: T by: {q: g}}) 'r))) -- "(list I64 [2 2])"
+(format "%" (TY (at (select {w: (reverse b) r: (+ 1 (sum (hi s))) from: T by: {q: g}}) 'r))) -- "(list I64 [2 2])"
+(format "%" (TY (at (select {r: (+ 1 (sum (hi s))) from: T where: (> b 9) by: {q: g}}) 'r))) -- "(list I64 [])"
+(format "%" (TY (at (select {r: (+ 1 (sum (hi s))) from: T by: {q: (+ g 1)}}) 'r))) -- "(list I64 [2 2])"
+(format "%" (TY (at (select {r: (+ 1 (sum (hi s))) from: T by: {q: g b: b}}) 'r))) -- "(list I64 [2 2 1 2])"
+(format "%" (TY (at (select {r: (count (l2 s)) from: T by: {q: g}}) 'r))) -- "(list I64 [1 1])"
+(format "%" (TY (at (select {w: (sum b) r: (count (l2 s)) from: T by: {q: g}}) 'r))) -- "(list I64 [1 1])"
+(format "%" (TY (at (select {w: (reverse b) r: (count (l2 s)) from: T by: {q: g}}) 'r))) -- "(list I64 [1 1])"
+(format "%" (TY (at (select {r: (count (l2 s)) from: T where: (> b 9) by: {q: g}}) 'r))) -- "(list I64 [])"
+(format "%" (TY (at (select {r: (count (l2 s)) from: T by: {q: (+ g 1)}}) 'r))) -- "(list I64 [1 1])"
+(format "%" (TY (at (select {r: (count (l2 s)) from: T by: {q: g b: b}}) 'r))) -- "(list I64 [1 1 1 1])"
+
+;; the name as the second key of the dict
+(format "%" (TY (at (select {r: (first (at V 0)) from: T by: {gg: g q: b}}) 'r))) -- "(list SYM [q q q q])"
+(format "%" (TY (at (select {r: (first (at V 0)) from: T by: {gg: (+ g 1) q: (> b 2)}}) 'r))) -- "(list SYM [q q])"
+(format "%" (TY (at (select {r: (sum (hi s)) from: T by: {gg: g q: b}}) 'r))) -- "(list I64 [1 1 0 1])"
+(format "%" (TY (at (select {r: (sum (hi s)) from: T by: {gg: (+ g 1) q: (> b 2)}}) 'r))) -- "(list I64 [1 1])"
+(format "%" (TY (at (select {r: (sum (mc s)) from: T by: {gg: g q: b}}) 'r))) -- "(list I64 [1 1 0 1])"
+(format "%" (TY (at (select {r: (sum (mc s)) from: T by: {gg: (+ g 1) q: (> b 2)}}) 'r))) -- "(list I64 [1 1])"
+(format "%" (TY (at (select {r: (count (l2 s)) from: T by: {gg: g q: b}}) 'r))) -- "(list I64 [1 1 1 1])"
+(format "%" (TY (at (select {r: (count (l2 s)) from: T by: {gg: (+ g 1) q: (> b 2)}}) 'r))) -- "(list I64 [1 1])"
+(format "%" (TY (at (select {r: (first (at W 0)) from: T by: {gg: g q: b}}) 'r))) -- "(list SYM [q q q q])"
+(format "%" (TY (at (select {r: (first (at W 0)) from: T by: {gg: (+ g 1) q: (> b 2)}}) 'r))) -- "(list SYM [q q])"
