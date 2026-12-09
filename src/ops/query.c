@@ -27082,7 +27082,8 @@ static bool win_name_bound(const win_names_t* w, int64_t name) {
 
 /* Does the row count `e` of a window's lag or lead read a column of `tbl`:
  * by a name in it, or in the body of a helper it names, which sees the
- * columns before the globals?  A name the body binds itself is its own.
+ * columns before the globals?  A name the body binds itself is its own,
+ * and a builtin's own name at a call's head is the builtin (#2072).
  * `left` bounds the read of helpers that call helpers. */
 static bool win_count_reads_col(ray_t* e, ray_t* tbl, const win_names_t* w, int64_t* left) {
     if (!e || --*left < 0) return false;
@@ -27098,7 +27099,11 @@ static bool win_count_reads_col(ray_t* e, ray_t* tbl, const win_names_t* w, int6
         for (const win_names_t* c = w; c; c = c->caller) if (c->id == f) return false;
         ray_t* cap = LAMBDA_CLOSURE(f);
         win_names_t in = { NULL, w, f, LAMBDA_PARAMS(f), cap && cap->type == RAY_DICT ? ray_dict_keys(cap) : NULL, LAMBDA_BODY(f) };
-        return win_count_reads_col(LAMBDA_BODY(f), tbl, &in, left);
+        ray_t* body = LAMBDA_BODY(f);   /* statements, not a call */
+        if (!body || body->type != RAY_LIST) return win_count_reads_col(body, tbl, &in, left);
+        for (int64_t i = 0; i < body->len; i++)
+            if (win_count_reads_col(((ray_t**)ray_data(body))[i], tbl, &in, left)) return true;
+        return false;
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
     ray_t** es = (ray_t**)ray_data(e);
@@ -27108,6 +27113,9 @@ static bool win_count_reads_col(ray_t* e, ray_t* tbl, const win_names_t* w, int6
     win_names_t in = { w, w, NULL, lit ? es[1] : NULL, NULL, e };
     for (int64_t i = lit ? 2 : 0; i < e->len; i++) {
         if (lit) in.body = es[i];
+        /* unless a local has the name: that is what is called */
+        if (i == 0 && es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) &&
+            ray_env_global_builtin(es[0]->i64) && !ray_env_has_lexical_local(es[0]->i64)) continue;
         if (win_count_reads_col(es[i], tbl, lit ? &in : w, left)) return true;
     }
     return false;

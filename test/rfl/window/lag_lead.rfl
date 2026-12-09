@@ -134,3 +134,21 @@
 (set calls 0)
 (at (window {from: V part: [k] funcs: {r: (lag i (do (set calls (+ calls 1)) 1))}}) 'r) -- [0Nl 5 0Nl 0Nl 8]
 calls -- 1
+;; a builtin's own name at a call's head is the builtin, also beside a column
+;; of that name; the column is read, and refused, anywhere else
+(set VS (table [i sum al] (list [5 0Nl 7 8 9] [1 1 1 1 1] [1 1 1 1 1])))
+(set al sum)
+(set hs (fn [] (sum [1 1])))
+(set hn (fn [] sum))
+(at (window {from: VS funcs: {r: (lag i (sum [1 1]))}}) 'r) -- [0Nl 0Nl 5 0Nl 7]
+(at (window {from: VS funcs: {r: (lead i (+ 1 (sum [0 1])))}}) 'r) -- (lead (at VS 'i) 2)
+(at (window {from: VS funcs: {r: (lag i (hs))}}) 'r) -- [0Nl 0Nl 5 0Nl 7]
+(window {from: VS funcs: {r: (lag i (first sum))}}) !- domain
+(window {from: VS funcs: {r: (lag i (sum sum))}}) !- domain
+(window {from: VS funcs: {r: (lag i (first (hn)))}}) !- domain
+(window {from: VS funcs: {r: (lag i (al [1 1]))}}) !- domain
+;; a local of a builtin's name is what is called: a helper in it that reads a
+;; column is refused, one that reads none answers
+(set i 2)
+((fn [sum] (window {from: V funcs: {r: (lag i (sum 1))}})) (fn [x] i)) !- domain
+((fn [sum] (at (window {from: V funcs: {r: (lag i (sum 1))}}) 'r)) (fn [x] (+ x 1))) -- [0Nl 0Nl 5 0Nl 7]
