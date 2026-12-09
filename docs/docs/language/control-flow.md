@@ -310,10 +310,20 @@ holds for a global bound to `if`, `try`, `fn`, `quote`, `and` or `or`
     `c` that group's, as the `try` alone is
     ([#2375](https://github.com/RayforceDB/rayforce/issues/2375)).
     An aggregate of a helper's call holding such a `do`, as
-    `(sum (h (do (let c (sum v)) (sum c))))`, still raises `domain`, as an
-    aggregate of an aggregate of the group. A `do`
-    in a pure helper's argument still reads a running call, a
-    whole-column verb or a helper call in its `let` over the whole table
+    `(sum (h (do (let c (sum v)) (sum c))))` or
+    `(sum (h (do (let c (reverse v)) (sum c))))`, still raises `domain`, as
+    an aggregate of an aggregate of the group, as its builtin twin
+    `(sum (* (do (let c (reverse v)) (sum c)) 2))` does. Over no rows,
+    a `where:` keeping none or an empty table, an aggregate of a helper's
+    call holding such a `do` is the empty column of its aggregate's type,
+    the builtin twin's: `(sum (h (do (let c (sums v)) c)))` is an empty
+    `I64` column, and with `(let c (- v (avg v)))` an empty `F64` column.
+    A `do` in a helper's argument
+    is never written in either, so there too any `do` binding a group's
+    value makes the output each group's direct call, a running call, a
+    whole-column verb or a helper call in its `let` reading the group's
+    rows: `(h (do (let c (reverse v)) c))` is each group's reversal, and a
+    running call around such a `do` runs over the group's rows
     ([#2358](https://github.com/RayforceDB/rayforce/issues/2358)).
     A name bound and then called is its value when the call runs, so
     `(do (let sum (max v)) (let c (sum v)) (+ c sum))` raises `type`, as
