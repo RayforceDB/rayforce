@@ -2140,6 +2140,24 @@ is evaluated once with the call around it, so
 another argument runs once, as one call down. A call with more than one
 such argument answers as before.
 
+A lone `select` output that is a non-element-wise call the planner leaves to
+the evaluator — `within`, `like`, `in`, `nil?`, `as`, `xbar`, or an `if`
+whose arms share a type — takes over no rows the type the direct call gives
+over the empty columns, which for a count-independent output is the type its
+rows give, not the empty `LIST` it gave before
+([#2475](https://github.com/RayforceDB/rayforce/issues/2475)). The output is
+evaluated once over the empty columns, as the direct call and the lowered
+`==` beside it are, and keeps the typed empty vector it yields, so
+`(select {r: (nil? (- d1 d2)) from: e})` is an empty `B8` column, as
+`(select {r: (== (- d1 d2) 0) from: e})` already was. An `update` output of
+one of those builtin calls types the same; an `update`'s `if` over no rows
+keeps its empty `LIST`. An output a later output or clause reads keeps its
+empty `LIST`, since typing it would change that reader's own run over no
+rows; so does an output that reads an earlier output, whose empty `LIST`
+stands in for its column; so does one whose arms mix types and raise over
+rows, such as `(if b (- d1 d2) sp)`, which the run over the empty columns
+cannot type, and one with an effect, which no row runs.
+
 An `update`, a `delete` and the `count` of a select over an empty table
 are run once more the same way, over a table of their own: the run writes
 no named table, and when it raises, the query raises before it writes. The
