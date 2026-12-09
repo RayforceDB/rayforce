@@ -20606,6 +20606,12 @@ static bool empty_probe_walk(ray_t* e, ray_t* tbl, int depth, bool row) {
         if (tbl_has_col(tbl, es[0]->i64)) return false;
         bool local = ray_env_has_lexical_local(es[0]->i64);
         ray_t* v = local ? NULL : ray_env_get(es[0]->i64);
+        /* a local holding a builtin is that builtin, judged as a global
+         * holding it is (#2523); one holding anything else is not known */
+        if (local) {
+            ray_t* lv = ray_env_get_head(es[0]->i64);
+            if (lv && !RAY_IS_ERR(lv) && lv->type >= RAY_UNARY && lv->type <= RAY_VARY) { v = lv; local = false; }
+        }
         if (v && v->type == RAY_VARY && (void*)(uintptr_t)v->i64 == (void*)ray_quote_fn) return true;
         /* in a lambda's body, named or written in place, an if whose
          * conditions read nothing a row gives: every row takes the branch
@@ -20620,7 +20626,7 @@ static bool empty_probe_walk(ray_t* e, ray_t* tbl, int depth, bool row) {
                 if (!empty_probe_walk(es[i], tbl, depth + 1, row)) return false;
             return true;
         }
-        /* a local's value is not known here: it may be a dict looked up */
+        /* a local's other value: it may be a dict looked up */
         if (row && local) return false;
         if (row && v && !RAY_IS_ERR(v)) {
             /* a dict, a list or another value applied is a lookup */
@@ -36300,10 +36306,11 @@ static int norows_quiet_kind(ray_t* e, ray_t* tbl, int depth) {
     if (!kb && !kv) return 0;
     int ka = e->len == 3 ? norows_quiet_kind(es[1], tbl, depth + 1) : kb;
     if (!ka || (e->len == 3 && ka != kb && ka != kv)) return 0;
-    if (norows_shadowed(es[0]->i64) || query_head_col_hides(tbl, es[0]->i64) ||
-        ray_env_has_lexical_local(es[0]->i64)) return 0;
+    if (norows_shadowed(es[0]->i64) || query_head_col_hides(tbl, es[0]->i64)) return 0;
+    /* the function the head holds, a let's or a parameter's first, as the
+     * rows call it: a local holding neg is neg (#2523) */
     ray_t* f = ray_env_get_head(es[0]->i64);
-    if (!f) return 0;
+    if (!f || RAY_IS_ERR(f) || f->type < RAY_UNARY || f->type > RAY_VARY) return 0;
     const void* fp = (const void*)(uintptr_t)f->i64;
     if (e->len == 2) {
         if (f->type != RAY_UNARY) return 0;
