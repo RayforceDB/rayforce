@@ -5009,6 +5009,20 @@ ray_t* ray_cond_rows(ray_t* mask, ray_t* then_v, ray_t* else_v) {
     ray_t* arms[2] = { then_v, else_v };
     for (int k = 0; k < 2; k++) {
         ray_t* a = arms[k];
+        if (a->type >= RAY_LAMBDA && a->type <= RAY_VARY) {
+            /* a function has no cell to give a row: a row that takes it is
+             * the type error a dict or a table is; when none does, the
+             * answer is the other arm's */
+            const uint8_t* b = (const uint8_t*)ray_data(mask);
+            int64_t i = 0;
+            while (i < len && (b[i] != 0) == (k == 1)) i++;
+            if (i < len)
+                return ray_error("type", "if: an arm of a vector condition must be a vector or an atom, got %s",
+                                 ray_type_name(a->type));
+            ray_t* o = arms[1 - k];
+            if (o->type >= RAY_LAMBDA && o->type <= RAY_VARY) continue;   /* both: as before */
+            return ray_cond_rows(mask, o, o);
+        }
         if (ray_is_atom(a)) continue;
         if (!ray_is_vec(a))
             return ray_error("type", "if: an arm of a vector condition must be a vector or an atom, got %s",

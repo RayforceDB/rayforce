@@ -21206,9 +21206,47 @@ static ray_t* rw_cells_as_numeric(ray_t* res) {
     ray_release(res);
     return out;
 }
+/* The rows an update's where: keeps, while its value is read over every
+ * row of g_rw_kept_tbl: a row it drops may take a function arm (#2294).
+ * A query over another table, nested in a helper, is not masked. */
+static _Thread_local ray_t* g_rw_kept;
+static _Thread_local ray_t* g_rw_kept_tbl;
+
+/* Does a cell of `res` that the where: keeps (g_rw_kept) hold a function? */
+static bool rw_cells_take_fn(ray_t* res, ray_t* tbl) {
+    ray_t** cells = (ray_t**)ray_data(res);
+    const uint8_t* kept = g_rw_kept && g_rw_kept_tbl == tbl && g_rw_kept->len == res->len
+                        ? (const uint8_t*)ray_data(g_rw_kept) : NULL;
+    for (int64_t i = 0; i < res->len; i++)
+        if (cells[i] && cells[i]->type >= RAY_LAMBDA && cells[i]->type <= RAY_VARY && (!kept || kept[i])) return true;
+    return false;
+}
+
+/* Is the output `expr`, or the body of a helper it calls, an if one of
+ * whose conditions is a value per row, not one for the whole column? */
+static bool rw_if_rows_cond(ray_t* expr, ray_t* tbl) {
+    ray_t* x = query_inline_helpers(expr, tbl);
+    if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return true; }
+    bool rows = false;
+    if (rw_if_chain_kind(x, tbl)) {
+        ray_t** es = (ray_t**)ray_data(x);
+        for (int64_t i = 1; i + 1 < x->len && !rows; i += 2)
+            rows = !expr_one_value(es[i], tbl, 0);
+    }
+    ray_release(x);
+    return rows;
+}
+
 static ray_t* rw_if_cells_check(ray_t* expr, ray_t* tbl, ray_t* res) {
     if (!res || RAY_IS_ERR(res) || res->type != RAY_LIST || res->len == 0 || !tbl ||
-        tbl->type != RAY_TABLE || !rw_if_chain_kind(expr, tbl)) return res;
+        tbl->type != RAY_TABLE) return res;
+    if (RAY_UNLIKELY(rw_cells_take_fn(res, tbl)) && rw_if_rows_cond(expr, tbl)) {
+        /* a row that takes a function has no cell to give, as the direct
+         * call's if over the rows raises (#2294) */
+        ray_release(res);
+        return ray_error("type", "if: an arm of a vector condition must be a vector or an atom, got a function");
+    }
+    if (!rw_if_chain_kind(expr, tbl)) return res;
     uint64_t nt = 0;
     rw_if_null_arms(expr, tbl, &nt, 0);
     ray_t** cells = (ray_t**)ray_data(res);
@@ -22102,6 +22140,14 @@ static ray_t* rw_list_blend(ray_t* cv, ray_t* tv, ray_t* ev, rw_ctx_t* c) {
         int va = 0;
         ray_t* cell = !ray_is_atom(side) && rw_row_shaped(side, c) ? collection_elem(side, r, &va) : side;
         if (!cell || RAY_IS_ERR(cell)) { ray_release(out); return cell ? cell : ray_error("oom", NULL); }
+        /* a row of a condition per row that takes a function has no cell
+         * to give, as the direct call's if over the rows raises (#2294) */
+        if (RAY_UNLIKELY(cell->type >= RAY_LAMBDA && cell->type <= RAY_VARY) && !ray_is_atom(cv) &&
+            (!g_rw_kept || g_rw_kept_tbl != c->tbl || g_rw_kept->len != n || ((const uint8_t*)ray_data(g_rw_kept))[r])) {
+            if (va) ray_release(cell);
+            ray_release(out);
+            return ray_error("type", "if: an arm of a vector condition must be a vector or an atom, got a function");
+        }
         if (r == 0) ct = ray_is_atom(cell) ? cell->type : 0;
         one = one && ct < 0 && cell->type == ct;
         ray_t* nx = ray_list_append(out, cell);
@@ -55018,6 +55064,42 @@ static int expr_contains_agg_over_column_form(ray_t* expr, ray_t* tbl) {
     return 0;
 }
 
+static ray_t* grouped_cells_vec(ray_t* list);
+/* A new column under where:, every row's cell read row by row, `mask` the
+ * rows where: keeps, of an output that is an if read row by row: when the
+ * kept cells are atoms of one type a vector
+ * holds, that vector, the others its null (false or 0x00 for B8 and U8,
+ * which have none), as the planned column is.  Else `v` as it is. */
+static int rw_if_chain_kind(ray_t* e, ray_t* tbl);
+static __attribute__((noinline, cold)) ray_t* update_where_cells_typed(ray_t* v, ray_t* mask, ray_t* expr, ray_t* tbl) {
+    ray_t** c = (ray_t**)ray_data(v);
+    const uint8_t* m = mask && mask->type == RAY_BOOL && mask->len == v->len ? (const uint8_t*)ray_data(mask) : NULL;
+    if (!m) return v;
+    ray_t* x = query_inline_helpers(expr, tbl);
+    if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return v; }
+    bool row_if = rw_if_chain_kind(x, tbl) != 0;
+    ray_release(x);
+    if (!row_if) return v;
+    int8_t t = 0;
+    for (int64_t i = 0; i < v->len; i++) {
+        if (!m[i] || !c[i] || c[i] == RAY_NULL_OBJ) continue;
+        if (!ray_is_atom(c[i]) || (t && c[i]->type != t)) return v;
+        t = c[i]->type;
+    }
+    if (!t) return v;
+    ray_t* fill = t == -RAY_BOOL ? make_bool(0) : t == -RAY_U8 ? ray_u8(0) : ray_typed_null(t);
+    if (!fill || RAY_IS_ERR(fill)) { if (fill) ray_error_free(fill); return v; }
+    ray_t* w = ray_list_new((int32_t)v->len);
+    for (int64_t i = 0; i < v->len && w && !RAY_IS_ERR(w); i++)
+        w = ray_list_append_take(w, !m[i] || !c[i] || c[i] == RAY_NULL_OBJ ? fill : c[i]);
+    ray_release(fill);
+    ray_t* tv = w && !RAY_IS_ERR(w) ? grouped_cells_vec(w) : NULL;
+    if (w && !RAY_IS_ERR(w)) ray_release(w); else if (w) ray_error_free(w);
+    if (!tv || RAY_IS_ERR(tv)) { if (tv) ray_error_free(tv); return v; }
+    ray_release(v);
+    return tv;
+}
+
 /* Whether a DAG error must stand rather than hand the expression to the
  * interpreter: only when an `if` refused its operands (g->if_refused), at
  * run time (`out`) or at compile time (`cerr`: arms of two temporal types,
@@ -55294,8 +55376,16 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* da
             else if (direct) {
                 out = ray_eval(spread ? spread : expr);
                 if (out && !RAY_IS_ERR(out) && ray_is_lazy(out)) out = ray_lazy_materialize(out);
-            } else out = expand ? eval_query_bound(spread ? spread : expr, sub)
-                                : query_eval_bound(expr, sub);
+            } else {
+                ray_t* kept0 = g_rw_kept;
+                ray_t* kept_tbl0 = g_rw_kept_tbl;
+                g_rw_kept = mask && mask->type == RAY_BOOL ? mask : NULL;
+                g_rw_kept_tbl = sub;
+                out = expand ? eval_query_bound(spread ? spread : expr, sub)
+                             : query_eval_bound(expr, sub);
+                g_rw_kept = kept0;
+                g_rw_kept_tbl = kept_tbl0;
+            }
             if (spread && !RAY_IS_ERR(spread)) ray_release(spread);
             g_active_query_table = prev_table;
             ray_env_pop_scope();
@@ -55304,8 +55394,14 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, bool* da
                 return bind_err;
             }
         } else {
+            ray_t* kept0 = g_rw_kept;
+            ray_t* kept_tbl0 = g_rw_kept_tbl;
+            g_rw_kept = mask && mask->type == RAY_BOOL ? mask : NULL;
+            g_rw_kept_tbl = sub;
             out = expand ? eval_expr_per_row(expr, sub, nrows)
                          : eval_expr_per_row_impl(expr, sub, nrows);
+            g_rw_kept = kept0;
+            g_rw_kept_tbl = kept_tbl0;
         }
         if ((!out || RAY_IS_ERR(out)) && cerr) {
             if (out) ray_error_free(out);
@@ -58316,6 +58412,10 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                 ray_release(v);
                 v = wide;
             }
+            /* the rows' cells, atoms of one type a vector holds, as the
+             * typed column a select gives them (#2294) */
+            if (v && !RAY_IS_ERR(v) && v->type == RAY_LIST && v->len == nrows)
+                v = update_where_cells_typed(v, mask_vec, dict_elems[d + 1], tbl);
             if (v && !RAY_IS_ERR(v) && !ray_is_vec(v)) {
                 int8_t vt = v->type;
                 ray_release(v);

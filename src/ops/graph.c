@@ -900,6 +900,9 @@ ray_op_t* ray_if(ray_graph_t* g, ray_op_t* cond, ray_op_t* then_val, ray_op_t* e
         return NULL;
     }
     if (out_type < 0) return NULL;
+    /* A function arm has no cell to fill a row with (#2294): the evaluator's
+     * if decides, which raises type for a row that takes it. */
+    if ((tt >= RAY_LAMBDA && tt <= RAY_VARY) || (et >= RAY_LAMBDA && et <= RAY_VARY)) return NULL;
     /* A LIST column scans as the untyped node (out_type 0), which promote()
      * also folds to BOOL and the fill then reads the cell pointers as bytes.
      * No fill exists for ragged cells: decline so the projection falls back. */

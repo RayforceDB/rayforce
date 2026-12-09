@@ -1,0 +1,34 @@
+;; An if whose condition holds a value per row: a row that takes a function
+;; raises type, outside a query and in one, as a row that takes a dict does;
+;; when no row takes it the answer is the other arm's (#2294).
+(set T (table [g k x] (list ['a 'a 'b 'b] [1 2 3 4] [5 6 7 8])))
+(set h (fn [k x] (if (> k 2) + x)))
+(h [1 2 3 4] [5 6 7 8]) !- type
+(if [true true] + [1 2]) !- type
+(if [true false] + -) !- type
+(if [true false] 1 [false true] + 3) !- type
+(if [true false] {a: 1} [1 2]) !- type
+(if [false false] + [2024.01.01 2024.01.02]) -- [2024.01.01 2024.01.02]
+(if [false false] (fn [x] x) 'a) -- ['a 'a]
+(select {r: (h k x) from: T}) !- type
+(select {r: (if (> k 2) + x) from: T}) !- type
+(select {r: (if (> k 2) + x) from: T by: g}) !- type
+(update {r: (h k x) from: T}) !- type
+(update {r: (h k x) from: T by: g}) !- type
+(update {r: (if (> k 2) + x) from: T}) !- type
+;; rows a where: drops are not asked
+(at (update {r: (h k x) from: T where: (< k 3)}) 'r) -- [5 6 0Nl 0Nl]
+(at (update {r: (if (> k 2) + x) from: T where: (< k 3)}) 'r) -- [5 6 0Nl 0Nl]
+(at (select {r: (h k x) from: T where: (< k 3)}) 'r) -- [5 6]
+;; a condition of one value takes the function whole, as the direct call does
+(at (select {r: (if (> (count k) 1) + x) from: T}) 'r) -- (list + + + +)
+(at (select {r: (if (> (count k) 9) + x) from: T}) 'r) -- [5 6 7 8]
+;; under by: with a where:, a group the where: keeps a row of that takes a
+;; function raises
+(select {r: (h k x) from: T where: (> k 1) by: g}) !- type
+;; a query over another table inside the value is not masked by the where:
+(set U (table [k x] (list [3 4 5 6] [1 2 3 4])))
+(set hu (fn [n] (count (select {r: (h k x) from: U}))))
+(update {r: (+ k (hu k)) from: T where: (< k 3)}) !- type
+;; both arms functions, a row taking one
+(if [false false] + -) !- type
