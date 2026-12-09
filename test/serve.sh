@@ -16,18 +16,51 @@
 # serve.sh [--owner PID] --tie PID DIR
 #   Give an already started process (a test's helper) the same lifetime as a
 #   server: stopped when the test that asked for it is gone.
-# serve.sh --port
-#   Print a port nothing listens on, for a test that needs a refused connect or
-#   starts a one-shot process on a port of its own.  Drawn from 10000-18999,
-#   apart from the servers' range, so no server of another suite takes it.
+# serve.sh [--owner PID] --port
+#   Print a port no socket uses, reserved for the test that asked for it until
+#   that process is gone, for a test that needs a refused connect or starts a
+#   one-shot process on a port of its own.  Exit 1 when none could be had.
 #
 # For .rfl tests that spawn servers (`(.sys.exec "test/serve.sh /tmp/x ...")`):
 # a fixed port is shared by every suite on the host, so two suites running at
-# once connected to, and killed, each other's servers (#1140).  A candidate is
-# drawn at random in 20000-31999, below the Linux ephemeral range; one another
-# process takes first makes our server's bind fail and the server exit, and the
-# next one is tried.  The listener is checked to be ours alone, not merely
-# open, so a client never reaches another suite's server.
+# once connected to, and killed, each other's servers (#1140).  A port is drawn
+# at random instead; one another process takes first makes our server's bind
+# fail and the server exit, and the next one is tried.  The listener is checked
+# to be ours alone, not merely open, so a client never reaches another suite's
+# server.
+#
+# A port found free can be taken before the test binds it, and the bind fails
+# with EADDRINUSE.  Two takers did that:
+#  - the kernel, for the local port of each outgoing connection.  Its
+#    ephemeral range can cover any fixed draw range (8192-65535 on some hosts),
+#    and a port a client socket holds, open or in TIME_WAIT, refuses a connect,
+#    so it looked free, yet fails the listener's bind;
+#  - another worker of the run, or another suite on the host, drawing the same
+#    port before the first one bound it.
+# So a port is drawn outside the host's ephemeral range (procfs on Linux,
+# sysctl on macOS; the whole unprivileged range only where nothing is left
+# outside it), is skipped while any socket uses it (ss, where there is one;
+# else while something listens on it), and is reserved first.
+#
+# A reservation is a symlink PORTS/PORT/GEN, PORTS = /tmp/rayforce_portres.UID,
+# naming the test process by pid and start time ("free" once dropped).  Each
+# port has a directory of its own, so reading its reservations is one small
+# readdir, whatever the number of ports.  The newest GEN of a port is the
+# one that counts; a draw takes the port, when that one is free or names a
+# process that is gone, by creating GEN+1 with ln -s, which fails if it
+# exists: of two draws that found it so, one gets it.  A draw that stalled
+# between reading GEN and its ln can still create GEN+1 after a newer one
+# was made (GEN+1 taken and removed meanwhile), so the port is its own only
+# if its GEN is still the newest once made.  The newest GEN is never removed
+# (only older ones are), so a GEN made late lands below it and is seen to.
+# Nothing is deleted to take a port over, so a draw killed at any point
+# leaves nothing that blocks the next one; the taker removes the older GENs.
+# A --port reservation lasts as long as its test process; a server's is
+# dropped by its watchdog, which adds a free GEN, once the server is gone.
+# (Earlier versions kept PORT or PORT.GEN entries in /tmp/rayforce_ports.UID;
+# a PORT that is not a directory is never reserved.)  RAY_SERVE_PORTS=LO-HI
+# narrows the draw to those ports and RAY_SERVE_PORTS_DIR replaces PORTS
+# (serve.sh's own test).
 #
 # Cleanup does not depend on the test reaching its last line: a test stops at
 # its first failing assertion, and a run can be interrupted.  Until the server
@@ -72,13 +105,14 @@ owner_of() {
 }
 
 # Stop pid $1, which started at $2, once owner $3 is gone, $1 is gone, or the
-# lifetime runs out; then remove the files in dir $4 (none for --tie), if they
-# are still this server's, DIR/watch last: --stop waits for that.  kill -0 every
-# 0.2 s, and every second the start times, which catch a reused pid.
+# lifetime runs out; then drop the reservation of port $5 (none for --tie) and
+# remove the files in dir $4 (none for --tie), if they are still this
+# server's, DIR/watch last: --stop waits for that.  kill -0 every 0.2 s, and
+# every second the start times, which catch a reused pid.
 # Detached, with INT/TERM/HUP of its group ignored: it outlives the test it
 # guards.
 watch() {
-    local pid=$1 pstart=$2 owner=$3 d=$4 ostart
+    local pid=$1 pstart=$2 owner=$3 d=$4 port=$5 ostart
     ostart=$(started "$owner")
     (
         trap '' INT TERM HUP
@@ -100,6 +134,7 @@ watch() {
             done
             same "$pid" "$pstart" && kill -KILL "$pid" 2>/dev/null
         fi
+        [ -n "$port" ] && release "$port"
         if [ -n "$d" ] && [ "$(cat "$d/pid")" = "$pid" ]; then
             rm -f "$d/port" "$d/start" "$d/pid" "$d/watch"
         fi
@@ -119,16 +154,117 @@ unwatched() {
     return 1
 }
 
-# Whether nothing listens on TCP port $1 of the loopback.
-free() { ! (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+# Whether no socket uses TCP port $1 as its local port: listening, connected
+# or in TIME_WAIT (ss).  Without ss, whether nothing listens on it.
+if command -v ss >/dev/null 2>&1 && ss -Htan >/dev/null 2>&1; then
+    free() { [ -z "$(ss -Htan "sport = :$1" 2>/dev/null)" ]; }
+else
+    free() { ! (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+fi
+
+# The ports a draw takes: lo1-hi1 and lo2-hi2, n1 + n2 of them.  Outside the
+# kernel's ephemeral range, unless RAY_SERVE_PORTS names them.
+ports_init() {
+    local a b
+    case "$RAY_SERVE_PORTS" in
+        *[!0-9-]*|'') ;;
+        [0-9]*-[0-9]*)
+            lo1=${RAY_SERVE_PORTS%-*} hi1=${RAY_SERVE_PORTS#*-} lo2=1 hi2=0
+            n1=$((hi1 >= lo1 ? hi1 - lo1 + 1 : 0)) n2=0
+            return ;;
+    esac
+    if [ -r /proc/sys/net/ipv4/ip_local_port_range ]; then
+        # cat, not read: a shell reading it a byte at a time (dash) gets "8"
+        set -- $(cat /proc/sys/net/ipv4/ip_local_port_range)
+        a=$1 b=$2
+    else
+        a=$(sysctl -n net.inet.ip.portrange.first 2>/dev/null)
+        b=$(sysctl -n net.inet.ip.portrange.last 2>/dev/null)
+    fi
+    case "$a" in ''|*[!0-9]*) a=32768 ;; esac
+    case "$b" in ''|*[!0-9]*) b=65535 ;; esac
+    lo1=1024 hi1=$((a - 1)) lo2=$((b + 1)) hi2=65535
+    n1=$((hi1 >= lo1 ? hi1 - lo1 + 1 : 0))
+    n2=$((hi2 >= lo2 ? hi2 - lo2 + 1 : 0))
+    if [ $((n1 + n2)) -lt 1024 ]; then                # no room outside it
+        lo1=1024 hi1=65535 n1=64512 n2=0
+    fi
+}
+
+PORTS=${RAY_SERVE_PORTS_DIR:-/tmp/rayforce_portres.$(id -u)}
+
+# The newest reservation of port $1: its GEN in gen (-1 when there is none)
+# and what it names in cur (empty when it went meanwhile).
+top() {
+    local f g
+    gen=-1 cur=
+    for f in "$PORTS/$1"/*; do
+        g=${f##*/}
+        case "$g" in ''|*[!0-9]*) continue ;; esac
+        [ "$g" -gt "$gen" ] && gen=$g
+    done
+    [ "$gen" -lt 0 ] || cur=$(readlink "$PORTS/$1/$gen" 2>/dev/null)
+}
+
+# Reserve port $1 for this draw (tag): 0 when it now holds it.  It can be had
+# when it has no reservation, or a free one, or one whose process is gone.
+reserve() {
+    local d=$PORTS/$1 o s f g n
+    [ -d "$d" ] || mkdir "$d" 2>/dev/null || [ -d "$d" ] || return 1
+    top "$1"
+    if [ "$gen" -ge 0 ]; then
+        [ -n "$cur" ] || return 1                   # another draw moved it on
+        if [ "$cur" != free ]; then
+            o=${cur%%,*}; s=${cur#*,}; s=${s%,*}
+            same "$o" "$s" && return 1
+        fi
+    fi
+    n=$((gen + 1))
+    ln -sn "$tag" "$d/$n" 2>/dev/null || return 1
+    top "$1"                                         # still the newest?
+    if [ "$gen" != "$n" ] || [ "$cur" != "$tag" ]; then
+        [ "$gen" -gt "$n" ] && rm -f "$d/$n"         # made late, below the newest
+        return 1
+    fi
+    for f in "$d"/*; do                              # the older ones count no more
+        g=${f##*/}
+        case "$g" in ''|*[!0-9]*) continue ;; esac
+        [ "$g" -lt "$n" ] && rm -f "$f"
+    done
+    return 0
+}
+
+# Drop the reservation of port $1, if it is still this draw's.
+release() {
+    top "$1"
+    [ "$cur" = "$tag" ] && ln -sn free "$PORTS/$1/$((gen + 1))" 2>/dev/null &&
+        rm -f "$PORTS/$1/$gen"
+}
+
+# Draw a free port and reserve it for owner $owner: port, held; 1 when 200
+# candidates gave none, or when no reservation can be made in PORTS (said on
+# stderr).
+draw() {
+    local c r
+    [ -n "$n1" ] || ports_init
+    [ $((n1 + n2)) -gt 0 ] || return 1
+    mkdir -p "$PORTS" 2>/dev/null
+    if [ ! -d "$PORTS" ] || [ ! -O "$PORTS" ] || [ ! -w "$PORTS" ]; then
+        echo "serve.sh: no port can be reserved: $PORTS is not a directory this user owns and can write" >&2
+        return 1
+    fi
+    tag="$owner,$(started "$owner"),$$"
+    for _ in $(seq 200); do
+        r=$(( (RANDOM << 15 | RANDOM) % (n1 + n2) ))
+        if [ "$r" -lt "$n1" ]; then c=$((lo1 + r)); else c=$((lo2 + r - n1)); fi
+        reserve "$c" || continue
+        free "$c" && { port=$c; return 0; }
+        release "$c"
+    done
+    return 1
+}
 
 case "$1" in
-    --port)
-        for _ in $(seq 100); do
-            p=$((10000 + RANDOM % 9000))
-            free "$p" && { echo "$p"; exit 0; }
-        done
-        exit 1 ;;
     --stop)
         d=$2; sig=${3:-TERM}
         p=$(cat "$d/pid" 2>/dev/null); s=$(cat "$d/start" 2>/dev/null)
@@ -153,6 +289,13 @@ while :; do
         *) break ;;
     esac
 done
+
+if [ "$1" = "--port" ]; then
+    [ -n "$owner" ] || owner=$(owner_of "")
+    draw || exit 1
+    echo "$port"
+    exit 0
+fi
 
 if [ "$1" = "--tie" ]; then
     [ -n "$2" ] && [ -n "$3" ] || exit 1
@@ -199,19 +342,20 @@ answers() {
 }
 
 pid=
+port=
 cleanup() {
     if [ -n "$pid" ]; then
         kill -KILL "$pid" 2>/dev/null
         wait "$pid" 2>/dev/null
     fi
+    [ -n "$port" ] && release "$port"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
 for _ in $(seq 40); do
-    port=$((20000 + RANDOM % 12000))
-    free "$port" || continue
+    draw || break
     ./rayforce -p "$port" "$@" </dev/null >>"$dir/server.log" 2>&1 &
     pid=$!
     for _ in $(seq 200); do
@@ -230,13 +374,13 @@ for _ in $(seq 40); do
             echo "$port" > "$dir/port"
             echo "$pid" > "$dir/pid"
             echo "$start" > "$dir/start"
-            watch "$pid" "$start" "$owner" "$dir"
-            pid=                                                     # handed over
+            watch "$pid" "$start" "$owner" "$dir" "$port"
+            pid= port=                                               # handed over
             exit 0
         fi
         sleep 0.05
     done
     cleanup
-    pid=
+    pid= port=
 done
 exit 1
