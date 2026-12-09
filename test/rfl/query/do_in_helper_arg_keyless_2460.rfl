@@ -1,0 +1,38 @@
+;; #2460: without by:, a let, or a do holding one, in a helper's argument
+;; reads the selected rows' columns, as the same do in a builtin's
+;; argument, update and the direct call read them
+(set T (table [g s v w] (list [1 2 1 2 1 2 2 1] ['a 'b 'a 'a 'b 'b 'a 'b] [1 2 3 4 5 6 7 8] [10 20 30 40 50 60 70 80])))
+(set h (fn [x] (* x 2)))
+(set mk (fn [m] (fn [x] (* x m))))
+(set hc (mk 2))
+(at (select {r: (h (do (let c (sum v)) (- v c))) from: T}) 'r) -- [-70 -68 -66 -64 -62 -60 -58 -56]
+(at (select {r: (h (do (let c (sums v)) c)) from: T}) 'r) -- [2 6 12 20 30 42 56 72]
+(at (select {r: ((fn [x] (* x 2)) (do (let c (sum v)) (- v c))) from: T}) 'r) -- [-70 -68 -66 -64 -62 -60 -58 -56]
+(at (select {r: (hc (do (let c (sum v)) (- v c))) from: T}) 'r) -- [-70 -68 -66 -64 -62 -60 -58 -56]
+(at (select {r: (h (+ 1 (do (let c (sum v)) (- v c)))) from: T}) 'r) -- [-68 -66 -64 -62 -60 -58 -56 -54]
+(at (select {r: (h (let c (sum v))) from: T}) 'r) -- (at (select {r: (h (sum v)) from: T}) 'r)
+(at (select {r: (h (do (let c (* v 2)) (sum c))) from: T}) 'r) -- [144]
+;; as the builtin's argument and update give it, with where: too
+(at (select {r: (h (do (let c (sum v)) (- v c))) from: T where: (> v 2)}) 'r) -- (at (select {r: (* (do (let c (sum v)) (- v c)) 2) from: T where: (> v 2)}) 'r)
+(at (select {r: (h (do (let c (sums v)) c)) from: T where: (> v 2)}) 'r) -- (at (update {r: (h (do (let c (sums v)) c)) from: (select {v: v from: T where: (> v 2)})}) 'r)
+(at (select {r: (h (do (let c (first v)) (+ c v))) from: T}) 'r) -- (at (update {r: (h (do (let c (first v)) (+ c v))) from: T}) 'r)
+;; an aggregate of such a call folds the direct call's value
+(at (select {r: (sum (h (do (let c (sum v)) (- v c)))) from: T}) 'r) -- [-504]
+(at (select {r: (sum (h (do (let c (sums v)) c))) from: T}) 'r) -- [240]
+(at (select {r: (max (h (do (let c (first v)) (+ c v)))) from: T}) 'r) -- [18]
+;; a helper with an effect runs once, as in update and the direct call
+(set n 0)
+(set he (fn [x] (set n (+ n 1)) (* x 2)))
+(at (select {r: (he (do (let c (sum v)) (- v c))) from: T}) 'r) -- [-70 -68 -66 -64 -62 -60 -58 -56]
+n -- 1
+;; over no rows, the typed empty column the builtin's argument gives
+(type (at (select {r: (h (do (let c (sum v)) (- v c))) from: (take T 0)}) 'r)) -- 'I64
+(type (at (select {r: (h (do (let c (sums v)) c)) from: T where: (> v 99)}) 'r)) -- 'I64
+;; unchanged: a do binding nothing (an effect, then a value) is read per row
+(set k 0)
+(at (select {r: (h (do (set k (+ k 1)) v)) from: T}) 'r) -- [2 4 6 8 10 12 14 16]
+k -- 8
+;; a let below a builtin's call, without a helper, reads the column too
+(at (select {r: (- v (let c (sum v))) from: T}) 'r) -- [-35 -34 -33 -32 -31 -30 -29 -28]
+(at (select {r: (* (let c (sums v)) 2) from: T}) 'r) -- [2 6 12 20 30 42 56 72]
+(at (select {r: (* (let c (sum v)) 2) from: T}) 'r) -- [72]
