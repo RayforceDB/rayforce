@@ -890,7 +890,10 @@ runs them once for the query, as they run written in place
 runs as before. An
 expression that reads a row's cell outside
 an aggregate, `(in (+ n 0) w)`, is no one atom: it is compared row by row as
-before.
+before. An atom written as a `do` of one statement is that statement:
+`(in (do (hf n)) n)` answers as `(in (hf n) n)` does, a helper call there
+written in place as it is without the `do`
+([#2252](https://github.com/RayforceDB/rayforce/issues/2252)).
 
 Beside an aggregate it is one value as a constant is, so the select is one
 row: `{r: (in 1 n) s: (sum n)}` gives `[true]` and `[6]`, as

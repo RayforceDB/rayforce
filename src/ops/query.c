@@ -38443,7 +38443,12 @@ static ray_t* in_lambda_walk(ray_t* e, ray_t* tbl, int* n, int depth, bool atom)
     }
     if (RAY_UNLIKELY(depth == IN_OLD_WALK + 1) && expr_holds_running(e, tbl)) { ray_retain(e); return e; }
     ray_t** el = (ray_t**)ray_data(e);
-    if (walk_keeps_form(el[0])) { ray_retain(e); return e; }
+    /* a do of one statement in the atom is that statement's value, its
+     * names read as there (#2252) */
+    if (walk_keeps_form(el[0]) && !(atom && e->len == 2 && walk_head_form(el[0]) == (const void*)ray_do_fn)) {
+        ray_retain(e);
+        return e;
+    }
     /* a call of in or not-in: its first argument is the atom */
     bool member = e->len == 3 && el[0] && el[0]->type == -RAY_SYM &&
                   ((in_atom_gate_mask() >> ((uint64_t)el[0]->i64 & 63)) & 1) && in_atom_head_fn(el[0], tbl);
