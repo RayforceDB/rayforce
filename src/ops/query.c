@@ -38068,6 +38068,20 @@ static int in_atom_scan_small(in_atom_ctx_t* x, ray_t* v, int64_t id) {
     }
 }
 
+/* A collection of a membership is being read with no output beside it
+ * (in_atom_member). */
+static _Thread_local bool g_in_alone;
+
+/* Does an output stand before the one at `upto` in the select read through
+ * `x`?  Its clauses do not: in the select that reads a collection, the
+ * clauses alone stand before that collection. */
+static bool in_output_before(in_atom_ctx_t* x, int64_t upto) {
+    const int64_t* rid = select_clause_ids();
+    for (int64_t i = 0; i < upto; i++)
+        if (!select_clause_key(rid, sym_cell_runtime_id(x->keys, i))) return true;
+    return false;
+}
+
 /* The membership of the atom `v` in `c` over the rows read, for `mf`: the
  * equality scan of the planner, (count c) of the rows where (== c v) holds
  * too, for a column of a type it reads as the membership does; else the
@@ -38112,7 +38126,24 @@ static ray_t* in_atom_member(in_atom_ctx_t* x, ray_t* (*mf)(ray_t*, ray_t*), ray
         ray_release(r);
         if (ok) return make_bool((mf == ray_not_in_fn) != found ? 1 : 0);
     }
-    ray_t* r = in_atom_select(x, in_atom_where(x, NULL), upto, hid, c);
+    /* `c` names no output, so one that runs no code of the user's and has
+     * no effect is read with no output beside it: a row output there gave
+     * its length to a collection of another length, which raised (#2386).
+     * One that raises alone is read beside the outputs before it, as
+     * before, so the query's error is the one it raised.  A membership
+     * nested in `c` is read as before while `c` is, so a nest of them is
+     * read again at most once in all, not once a level. */
+    bool alone = !g_in_alone && !alias && !x->update && in_output_before(x, upto) && !in_runs_user(c, x->tbl) &&
+                 query_text_effect_free(c);
+    if (alone) g_in_alone = true;
+    ray_t* r = in_atom_select(x, in_atom_where(x, NULL), alone ? 0 : upto, hid, c);
+    if (alone && r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "cancel") != 0 && strcmp(ray_err_code(r), "oom") != 0) {
+        ray_error_free(r);
+        ray_clear_error_trace();
+        ray_error_clear();
+        r = in_atom_select(x, in_atom_where(x, NULL), upto, hid, c);
+    }
+    if (alone) g_in_alone = false;
     if (!r || RAY_IS_ERR(r)) return r ? r : ray_error("oom", NULL);
     ray_t* rows = ray_table_col(r, hid);
     ray_t* b = NULL;
