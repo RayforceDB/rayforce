@@ -11904,32 +11904,88 @@ static bool calls_hidden_alias(ray_t* e, ray_t** elems, int64_t n) {
  * enlist of the rows' aggregates and reads no row, as (enlist (count i))
  * written alone is?  Then it is one value, as written alone, and not one
  * per row (#2166).  Only a helper whose one statement calls enlist is
- * written in place to tell. */
+ * written in place to tell; one with lets before it, by lambda_enlist_one. */
+static bool lambda_value_one(ray_t* v, ray_t* ps, ray_t* tbl, ray_t** st, int64_t ns, int depth);
+static bool lambda_body_folds(ray_t* e, int depth);
+static bool lambda_frame_binds(int64_t id, ray_t* ps, ray_t** st, int64_t ns);
+static bool lambda_rebinds_head(ray_t* ps, ray_t** st, int64_t ns);
+/* Is each operand of the enlist `x` one value of the rows, a fold or an at
+ * at one index among them, (enlist (fold + i)) (#2221)?  Its one caller
+ * asks of an enlist of one operand, one element. */
+static bool enlist_args_one_value(ray_t* x, ray_t* tbl) {
+    for (int64_t i = 1; i < x->len; i++)
+        if (!expr_one_value(((ray_t**)ray_data(x))[i], tbl, 0)) return false;
+    return true;
+}
+
+/* Are the statements `st[0..ns)` of a lambda an enlist last, after lets of
+ * values with no effect, each name read as the value it binds (#2221)? */
+static bool lambda_enlist_lets(ray_t** st, int64_t ns, ray_t* tbl) {
+    if (ns < 1 || !expr_is_enlist_call(st[ns - 1], tbl)) return false;
+    for (int64_t j = 0; j + 1 < ns; j++) {
+        ray_t* s0 = st[j];
+        if (!s0 || s0->type != RAY_LIST || (s0->attrs & ATTR_QUOTED) || s0->len != 3 ||
+            walk_head_form(((ray_t**)ray_data(s0))[0]) != (const void*)ray_let_fn ||
+            !query_expr_effect_free(((ray_t**)ray_data(s0))[2])) return false;
+    }
+    return true;
+}
+
+/* Is the lambda with the parameters `ps` and the statements `st[0..ns)`,
+ * not written in place (a fold is not), a whole enlist of one value
+ * (lambda_enlist_lets): its one operand one value of what it folds or
+ * indexes, as the helper's value is judged, (enlist (fold + x)) (#2221)?
+ * Over no rows, and when its frame rebinds a call's head, as before. */
+static bool lambda_enlist_one(ray_t* ps, ray_t** st, int64_t ns, ray_t* tbl) {
+    if (!lambda_enlist_lets(st, ns, tbl) || lambda_rebinds_head(ps, st, ns) || ray_table_nrows(tbl) <= 0) return false;
+    ray_t* body = st[ns - 1];
+    bool folds = false;
+    for (int64_t j = 0; j < ns && !folds; j++)
+        folds = lambda_body_folds(j + 1 < ns ? ((ray_t**)ray_data(st[j]))[2] : body, 0);
+    if (!folds || body->len != 2) return false;   /* one operand: one element */
+    for (int64_t k = 1; k < body->len; k++)
+        if (!lambda_value_one(((ray_t**)ray_data(body))[k], ps, tbl, st, ns - 1, 0)) return false;
+    return true;
+}
+
 __attribute__((noinline, cold))
 static bool helper_whole_enlist(ray_t* e, ray_t* tbl, ray_t** elems, int64_t n) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return false;
     ray_t* h = ((ray_t**)ray_data(e))[0];
-    ray_t* body = NULL;
+    ray_t* ps = NULL;
+    ray_t** st = NULL;   /* its statements, the enlist last */
+    int64_t ns = 0;
     if (h && h->type == RAY_LIST && !(h->attrs & ATTR_QUOTED)) {        /* ((fn [x] ..) i) */
-        if (!key_literal_is_fn(h) || h->len != 3) return false;
-        body = ((ray_t**)ray_data(h))[2];
+        if (!key_literal_is_fn(h) || h->len < 3) return false;
+        st = (ray_t**)ray_data(h) + 2;
+        ns = h->len - 2;
+        ps = ((ray_t**)ray_data(h))[1];   /* not-a-table */
     } else if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) &&
                !ray_env_has_lexical_local(h->i64) && !query_head_col_hides(tbl, h->i64)) {
         ray_t* fn = ray_env_get_head(h->i64);
         ray_t* bodies = fn && fn->type == RAY_LAMBDA && !LAMBDA_CLOSURE(fn) ? LAMBDA_BODY(fn) : NULL;
-        if (!bodies || bodies->type != RAY_LIST || bodies->len != 1) return false;
-        body = ((ray_t**)ray_data(bodies))[0];
+        if (!bodies || bodies->type != RAY_LIST || bodies->len < 1) return false;
+        st = (ray_t**)ray_data(bodies);
+        ns = bodies->len;
+        ps = LAMBDA_PARAMS(fn);
     }
-    if (!expr_is_enlist_call(body, tbl)) return false;
+    if (!lambda_enlist_lets(st, ns, tbl)) return false;
+    /* a body whose frame rebinds a call's head takes the route it took
+     * before: written in place, aggregates only (#2419) */
+    bool rebinds = lambda_rebinds_head(ps, st, ns);
     /* as the eval fallback writes it: an alias of enlist too (#2201) */
     bool was = g_inline_alias;
     g_inline_alias = true;
     ray_t* x = query_inline_helpers(e, tbl);
     g_inline_alias = was;
     if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return false; }
-    bool one = x != e && !calls_hidden_alias(x, elems, n) && expr_is_enlist_call(x, tbl) && x->len >= 2 &&
-               select_fallback_has_agg_bound(x) && !expr_refs_row_column(x, tbl);
+    bool written = x != e && expr_is_enlist_call(x, tbl);
+    bool one = written && !calls_hidden_alias(x, elems, n) && x->len >= 2 &&
+               ((select_fallback_has_agg_bound(x) && !expr_refs_row_column(x, tbl)) ||
+                (!rebinds && x->len == 2 && ray_table_nrows(tbl) > 0 && expr_reads_group_whole(x, tbl) &&
+                 enlist_args_one_value(x, tbl)));
     ray_release(x);
+    if (!written && lambda_enlist_one(ps, st, ns, tbl)) one = true;
     return one;
 }
 
@@ -42569,6 +42625,175 @@ static bool expr_group_scalar(ray_t* e, ray_t* tbl) {
 
 static bool helper_reads_group_whole(ray_t* e, ray_t* tbl);
 static bool lambda_body_folds(ray_t* e, int depth);
+/* Is the computed head `h` a lambda written in place, (fn ..), by the
+ * function the name holds? */
+static bool head_is_fn_literal(ray_t* h) {
+    ray_t* h0 = h && h->type == RAY_LIST && !(h->attrs & ATTR_QUOTED) && h->len >= 3 ? ((ray_t**)ray_data(h))[0] : NULL;
+    return h0 && h0->type == -RAY_SYM && !(h0->attrs & ATTR_QUOTED) && walk_head_form(h0) == (const void*)ray_fn;
+}
+
+/* Does the lambda's own frame bind the name `id`: a parameter of `ps` or a
+ * let of the statements `st[0..ns)`?  Then it is not the global builtin of
+ * that name (#2419). */
+static bool lambda_frame_binds(int64_t id, ray_t* ps, ray_t** st, int64_t ns) {
+    if (ps && ps->type != RAY_SYM && ray_len(ps) > 0) return true;   /* parameters not read as names */
+    for (int64_t k = 0; ps && ps->type == RAY_SYM && k < ps->len; k++)
+        if (sym_cell_runtime_id(ps, k) == id) return true;
+    for (int64_t j = 0; j < ns; j++) {
+        ray_t* s0 = st[j];
+        if (!s0 || s0->type != RAY_LIST || (s0->attrs & ATTR_QUOTED) || s0->len != 3) continue;
+        ray_t* nm = ((ray_t**)ray_data(s0))[1];   /* not-a-table */
+        if (walk_head_form(((ray_t**)ray_data(s0))[0]) == (const void*)ray_let_fn && nm && nm->type == -RAY_SYM &&
+            nm->i64 == id) return true;
+    }
+    return false;
+}
+
+/* Does a call in the statements `st[0..ns)` of a lambda with the parameters
+ * `ps` have a head its own frame binds, a parameter or a let of them?  Such
+ * a lambda is not judged by its value: what that function gives is not
+ * known before it runs, so it takes the route it took before (#2221). */
+static bool lambda_rebinds_head_in(ray_t* e, ray_t* ps, ray_t** st, int64_t ns, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    if (depth > 64) return true;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) && lambda_frame_binds(el[0]->i64, ps, st, ns))
+        return true;
+    for (int64_t i = 0; i < e->len; i++) if (lambda_rebinds_head_in(el[i], ps, st, ns, depth + 1)) return true;
+    return false;
+}
+static bool lambda_rebinds_head(ray_t* ps, ray_t** st, int64_t ns) {
+    for (int64_t i = 0; i < ns; i++) if (lambda_rebinds_head_in(st[i], ps, st, ns, 0)) return true;
+    return false;
+}
+
+/* Is `v`, the value of a lambda whose statements before it are
+ * `st[0..ns)`, one value of what it folds or indexes over `tbl` (#1429,
+ * #2221): a fold, an aggregate, an at at an index of one value, a do's last
+ * form, an if whose arms are each such, a helper whose value is such,
+ * elementwise builtins over such values, atoms, a global atom no column
+ * hides, or a name a let of those statements binds to such a value?  A
+ * parameter (of `ps`), a column and any other call are not: (- x (fold + x)) keeps
+ * the rows. */
+static bool lambda_value_one(ray_t* v, ray_t* ps, ray_t* tbl, ray_t** st, int64_t ns, int depth) {
+    if (!v || depth > 16) return false;
+    if (v->type == -RAY_SYM) {
+        if (v->attrs & ATTR_QUOTED) return true;
+        for (int64_t j = ns - 1; j >= 0; j--) {
+            ray_t* s0 = st[j];
+            if (!s0 || s0->type != RAY_LIST || (s0->attrs & ATTR_QUOTED) || s0->len != 3) continue;
+            ray_t** sl = (ray_t**)ray_data(s0);
+            if (walk_head_form(sl[0]) == (const void*)ray_let_fn && sl[1] && sl[1]->type == -RAY_SYM && sl[1]->i64 == v->i64)
+                return lambda_value_one(sl[2], ps, tbl, st, j, depth + 1);
+        }
+        /* a parameter is the argument, whatever a global of its name holds;
+         * a column hides a global in the body */
+        if (ps && ps->type != RAY_SYM && ray_len(ps) > 0) return false;   /* parameters not read as names */
+        for (int64_t k = 0; ps && ps->type == RAY_SYM && k < ps->len; k++)
+            if (sym_cell_runtime_id(ps, k) == v->i64) return false;
+        if (tbl_has_col(tbl, v->i64)) return false;
+        /* a global a statement before the value sets: not what it holds now */
+        for (int64_t j = 0; j < ns; j++) {
+            ray_t* s0 = st[j];
+            if (!s0 || s0->type != RAY_LIST || (s0->attrs & ATTR_QUOTED) || s0->len != 3) continue;
+            ray_t* nm = ((ray_t**)ray_data(s0))[1];   /* not-a-table */
+            if (walk_head_form(((ray_t**)ray_data(s0))[0]) == (const void*)ray_set_fn &&
+                nm && nm->type == -RAY_SYM && nm->i64 == v->i64) return false;
+        }
+        ray_t* g = ray_env_get_global(v->i64);
+        return g && ray_is_atom(g) && !ray_env_has_lexical_local(v->i64);
+    }
+    if (v->type != RAY_LIST) return ray_is_atom(v);
+    if ((v->attrs & ATTR_QUOTED) || v->len == 0) return false;
+    ray_t** es = (ray_t**)ray_data(v);
+    /* a head a column of the table names is that column, not the builtin */
+    if (es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) && query_head_col_hides(tbl, es[0]->i64)) return false;
+    /* one the lambda's own frame binds, its parameter or let, is not the
+     * builtin, and what it gives is not known: not judged (#2419) */
+    if (es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) && lambda_frame_binds(es[0]->i64, ps, st, ns))
+        return false;
+    if (is_agg_expr(v)) return true;
+    if (call_is_fold_or_at(v)) {
+        ray_t* f = ray_env_get_head(es[0]->i64);
+        return f->type == RAY_VARY || lambda_value_one(es[2], ps, tbl, st, ns, depth + 1);   /* fold; at one index */
+    }
+    const void* form = walk_head_form(es[0]);
+    if (form == (const void*)ray_do_fn) return v->len > 1 && lambda_value_one(es[v->len - 1], ps, tbl, st, ns, depth + 1);
+    if (ray_is_cond_fn(form)) {
+        if (v->len < 3) return false;
+        for (int64_t j = 2; j < v->len; j += j + 2 < v->len ? 2 : 1)
+            if (!lambda_value_one(es[j], ps, tbl, st, ns, depth + 1)) return false;
+        return true;
+    }
+    ray_t* fn = es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) && !tbl_has_col(tbl, es[0]->i64)
+              ? ray_env_get_head(es[0]->i64) : NULL;
+    if (fn && fn->type == RAY_LAMBDA && !LAMBDA_CLOSURE(fn)) {
+        ray_t* body = QBODY(fn);
+        return body && body->type == RAY_LIST && body->len > 0 &&
+               !lambda_rebinds_head(LAMBDA_PARAMS(fn), (ray_t**)ray_data(body), body->len) &&
+               lambda_value_one(((ray_t**)ray_data(body))[body->len - 1], LAMBDA_PARAMS(fn), tbl, (ray_t**)ray_data(body), body->len - 1,
+                                depth + 1);
+    }
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || !(fn->attrs & RAY_FN_ATOMIC)) return false;
+    for (int64_t i = 1; i < v->len; i++) if (!lambda_value_one(es[i], ps, tbl, st, ns, depth + 1)) return false;
+    return true;
+}
+
+/* Is `v`, the value of a lambda whose statements before it are
+ * `st[0..ns)`, the rows of what it is given (#2221): a parameter of `ps`,
+ * a column, a global one of those statements sets, a name a let of them
+ * binds to such a value, a do's last form, an if whose arms are each such,
+ * an elementwise builtin over such values and one values
+ * (lambda_value_one) with one of them such, or reverse, asc or desc of such
+ * a value?  (- x (fold + x)) is; anything else, (enlist (fold + x)) or
+ * (take 2 x), is not known to be, and a helper whose value folds is one
+ * value, as before. */
+static bool lambda_value_rows(ray_t* v, ray_t* ps, ray_t* tbl, ray_t** st, int64_t ns, int depth) {
+    if (!v || depth > 16) return false;
+    if (v->type == -RAY_SYM) {
+        if (v->attrs & ATTR_QUOTED) return false;
+        for (int64_t j = ns - 1; j >= 0; j--) {
+            ray_t* s0 = st[j];
+            if (!s0 || s0->type != RAY_LIST || (s0->attrs & ATTR_QUOTED) || s0->len != 3) continue;
+            ray_t** sl = (ray_t**)ray_data(s0);
+            if (walk_head_form(sl[0]) == (const void*)ray_let_fn && sl[1] && sl[1]->type == -RAY_SYM && sl[1]->i64 == v->i64)
+                return lambda_value_rows(sl[2], ps, tbl, st, j, depth + 1);
+        }
+        if (ps && ps->type != RAY_SYM && ray_len(ps) > 0) return true;   /* parameters not read as names */
+        for (int64_t k = 0; ps && ps->type == RAY_SYM && k < ps->len; k++)
+            if (sym_cell_runtime_id(ps, k) == v->i64) return true;
+        /* a global a statement before the value sets may hold the rows */
+        for (int64_t j = 0; j < ns; j++) {
+            ray_t* s0 = st[j];
+            if (!s0 || s0->type != RAY_LIST || (s0->attrs & ATTR_QUOTED) || s0->len != 3) continue;
+            ray_t* nm = ((ray_t**)ray_data(s0))[1];   /* not-a-table */
+            if (walk_head_form(((ray_t**)ray_data(s0))[0]) == (const void*)ray_set_fn &&
+                nm && nm->type == -RAY_SYM && nm->i64 == v->i64) return true;
+        }
+        return tbl_has_col(tbl, v->i64);
+    }
+    if (v->type != RAY_LIST || (v->attrs & ATTR_QUOTED) || v->len == 0) return false;
+    ray_t** es = (ray_t**)ray_data(v);
+    if (!es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, es[0]->i64) ||
+        lambda_frame_binds(es[0]->i64, ps, st, ns)) return false;
+    const void* form = walk_head_form(es[0]);
+    if (form == (const void*)ray_do_fn) return v->len > 1 && lambda_value_rows(es[v->len - 1], ps, tbl, st, ns, depth + 1);
+    if (ray_is_cond_fn(form)) {
+        if (v->len < 3) return false;
+        for (int64_t j = 2; j < v->len; j += j + 2 < v->len ? 2 : 1)
+            if (!lambda_value_rows(es[j], ps, tbl, st, ns, depth + 1)) return false;
+        return true;
+    }
+    ray_t* fn = ray_env_get_head(es[0]->i64);
+    if (fn_reorders_rows(fn)) return v->len == 2 && lambda_value_rows(es[1], ps, tbl, st, ns, depth + 1);
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || !(fn->attrs & RAY_FN_ATOMIC)) return false;
+    bool rows = false;
+    for (int64_t i = 1; i < v->len; i++) {
+        if (lambda_value_rows(es[i], ps, tbl, st, ns, depth + 1)) rows = true;
+        else if (!lambda_value_one(es[i], ps, tbl, st, ns, depth + 1)) return false;
+    }
+    return rows;
+}
 
 /* Is `e` one value of the (kept) rows, as an aggregate is: an aggregate, a
  * fold, at at a one-value index, a constant, a name that is no column, a
@@ -42589,10 +42814,17 @@ static bool expr_one_value(ray_t* e, ray_t* tbl, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     if (h && h->type == RAY_LIST && !(h->attrs & ATTR_QUOTED)) {
-        /* a lambda called in place, ((fn [] ..)): its body, inlined */
+        /* a lambda called in place, ((fn [] ..)): its body, inlined; not
+         * inlined, its body says, as a helper's by its name does (#2221) */
         ray_t* x = query_inline_helpers(e, tbl);
         if (!x || RAY_IS_ERR(x)) { if (x && RAY_IS_ERR(x)) ray_error_free(x); return false; }
-        bool r = x != e && expr_one_value(x, tbl, depth + 1);
+        ray_t* xh = x->type == RAY_LIST && x->len > 0 ? ((ray_t**)ray_data(x))[0] : NULL;
+        bool r = !xh || xh->type != RAY_LIST ? expr_one_value(x, tbl, depth + 1)
+               : head_is_fn_literal(xh) && lambda_body_folds(xh, 0) &&
+                 !lambda_rebinds_head(((ray_t**)ray_data(xh))[1] /* not-a-table */, (ray_t**)ray_data(xh) + 2, xh->len - 2) &&
+                 !lambda_value_rows(((ray_t**)ray_data(xh))[xh->len - 1], ((ray_t**)ray_data(xh))[1] /* not-a-table */, tbl,
+                                    (ray_t**)ray_data(xh) + 2, xh->len - 3, 0) &&
+                 !lambda_enlist_one(((ray_t**)ray_data(xh))[1] /* not-a-table */, (ray_t**)ray_data(xh) + 2, xh->len - 2, tbl);
         ray_release(x);
         return r;
     }
@@ -42606,7 +42838,15 @@ static bool expr_one_value(ray_t* e, ray_t* tbl, int depth) {
         /* not inlined (the same call back): the helper's body says */
         bool same = x->type == RAY_LIST && x->len > 0 && ((ray_t**)ray_data(x))[0] &&
                     ((ray_t**)ray_data(x))[0]->type == -RAY_SYM && ((ray_t**)ray_data(x))[0]->i64 == h->i64;
-        bool r = !same ? expr_one_value(x, tbl, depth + 1) : lambda_body_folds(QBODY(fn), 0);
+        ray_t* body = QBODY(fn);
+        /* a body whose frame rebinds a call's head: as before, by its folds */
+        bool rebinds = body && body->type == RAY_LIST && lambda_rebinds_head(LAMBDA_PARAMS(fn), (ray_t**)ray_data(body), body->len);
+        bool r = !same ? expr_one_value(x, tbl, depth + 1)
+               : rebinds ? lambda_body_folds(body, 0)
+               : lambda_body_folds(body, 0) && body && body->type == RAY_LIST && body->len > 0 &&
+                 !lambda_value_rows(((ray_t**)ray_data(body))[body->len - 1], LAMBDA_PARAMS(fn), tbl, (ray_t**)ray_data(body),
+                                    body->len - 1, 0) &&
+                 !lambda_enlist_one(LAMBDA_PARAMS(fn), (ray_t**)ray_data(body), body->len, tbl);
         ray_release(x);
         return r;
     }
@@ -42655,8 +42895,26 @@ static bool lambda_body_folds(ray_t* e, int depth) {
     return false;
 }
 
+/* expr_refs_row_column, save that a lambda written in place reads the
+ * columns its arguments read, as a helper bound to a name and called the
+ * same way does (#2221). */
+static bool expr_inplace_reads_row_column(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 32 || is_agg_expr(e)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    /* only a lambda written in place: any other computed head as before */
+    if (es[0] && es[0]->type == RAY_LIST && !head_is_fn_literal(es[0])) return false;
+    /* one whose frame rebinds a call's head: as before (#2419) */
+    if (es[0] && es[0]->type == RAY_LIST &&
+        lambda_rebinds_head(((ray_t**)ray_data(es[0]))[1] /* not-a-table */, (ray_t**)ray_data(es[0]) + 2, es[0]->len - 2))
+        return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (expr_refs_row_column(es[i], tbl) || expr_inplace_reads_row_column(es[i], tbl, depth + 1)) return true;
+    return false;
+}
+
 static bool helper_reads_group_whole(ray_t* e, ray_t* tbl) {
-    if (!e || e->type != RAY_LIST || !tbl || !query_expr_has_helper(e) || !expr_refs_row_column(e, tbl)) return false;
+    if (!e || e->type != RAY_LIST || !tbl || !query_expr_has_helper(e)) return false;
+    if (!expr_refs_row_column(e, tbl) && !expr_inplace_reads_row_column(e, tbl, 0)) return false;
     ray_t* x = query_inline_helpers(e, tbl);
     if (!x || RAY_IS_ERR(x)) { if (x && RAY_IS_ERR(x)) ray_error_free(x); return false; }
     bool hit = !expr_contains_agg(x) &&
@@ -47550,7 +47808,7 @@ int select_fallback_row_proj(ray_t* e, ray_t* tbl, ray_t** dict_elems, int64_t i
     bool helper_one = nests_agg && helper_one_decided(e, tbl);
     /* a helper whose body is a whole enlist of aggregates:
      * one value, as written alone (#2166) */
-    bool helper_enlist = nests_agg && !helper_one && helper_whole_enlist(e, tbl, dict_elems, i);
+    bool helper_enlist = !helper_one && (nests_agg || query_expr_has_helper(e)) && helper_whole_enlist(e, tbl, dict_elems, i);
     bool group_scalar = helper_one || helper_enlist || (ray_table_nrows(tbl) > 0 &&
         (expr_reads_group_whole(e, tbl) || helper_reads_group_whole(e, tbl) ||
          /* at a one-value index of a whole-column verb's
@@ -53404,11 +53662,15 @@ by_dict_done:
                                                    (!(nrows == 0 && (expr_reads_group_whole(expr, tbl) ||
                                                                      helper_reads_group_whole(expr, tbl))) &&
                                                     (is_whole_column_projection(expr, tbl) || nested_whole))));
+                    /* a helper whose value is a whole enlist of one-value
+                     * operands, (enlist (fold + x)): one element, as written
+                     * alone, spread beside rows (#2221) */
+                    bool helper_enl = has_helper && !expr_agg && helper_whole_enlist(expr, tbl, dict_elems, i);
                     int one_value = !whole_verb &&
                                     (!any_row_proj ||
                                      (expr_agg && !(expr_sj ? select_refs_row_past_str_join(expr, tbl, 0)
                                                             : expr_refs_row_column(expr, tbl))) ||
-                                     (ray_is_atom(expr) && expr->type != -RAY_SYM));
+                                     (ray_is_atom(expr) && expr->type != -RAY_SYM) || helper_enl);
                     bool scalar_col = false;
                     int empty_one = 0;   /* select_fallback_empty_col's one value (#2134) */
                     /* A row column mixed with an aggregate in one
@@ -53562,7 +53824,7 @@ by_dict_done:
                                     col = cell ? cell : ray_error("oom", NULL);
                                     whole_atom = col && !RAY_IS_ERR(col);
                                 }
-                                scalar_col = col && !RAY_IS_ERR(col) && (one_value || enlist_scalar || whole_atom || empty_one) &&
+                                scalar_col = col && !RAY_IS_ERR(col) && (one_value || enlist_scalar || whole_atom || empty_one || helper_enl) &&
                                     (ray_is_atom(col) || (ray_is_vec(col) && ray_len(col) == 1) ||
                                      (whole_atom && col->type == RAY_LIST && col->len == 1));
                                 /* read of one-value outputs at row 0, beside a
