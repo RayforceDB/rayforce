@@ -597,7 +597,12 @@ to a name does: over `g` of `['a 'b 'a]` and `v` of `[1 2 3]`,
 group. An effect in its body runs as often as the named lambda's, once
 over the table and once per group. A call whose argument has an effect
 is left as it was, and runs its effects once
-([#2078](https://github.com/RayforceDB/rayforce/issues/2078)).
+([#2078](https://github.com/RayforceDB/rayforce/issues/2078)). So does one whose
+value folds or indexes its argument, and in an `update` with `where:` it
+reads the kept rows: by `y` over `i` `[3 1 4 1]`, `((fn [x] (- x (fold + x)))
+i)` is each group's `i` less that group's sum, as the helper by its name gives
+([#2478](https://github.com/RayforceDB/rayforce/issues/2478),
+[#2449](https://github.com/RayforceDB/rayforce/issues/2449)).
 
 A helper with no parameters, `(fn [] (count i))`, is written in place as one
 with parameters is: written in place, `((fn [] (count i)))` over four rows is
