@@ -45433,8 +45433,10 @@ static ray_t* if_once_select(ray_t* dict, ray_t* tbl, ray_t** xs, bool fx, bool 
  * (if_twin_one) written as the helper's body in place, and run as that
  * select (#2179): the answer is the written form's, whatever its shape.
  * The helper ran row by row, its condition an aggregate of one cell.  A
- * written form that raises leaves its output as it was, so nothing that
- * answered raises.  NULL when no output is such. */
+ * written form that raises makes the select raise, as the ifs written in
+ * the query do (#2481): the select runs once more with every output
+ * written so, and that run's answer, the error, is the select's.  NULL
+ * when no output is such. */
 __attribute__((noinline, cold))
 static ray_t* select_if_twins_run(ray_t* dict, ray_t* tbl, unsigned plan) {
     ray_t* keys = ray_dict_keys(dict);
@@ -45456,7 +45458,7 @@ static ray_t* select_if_twins_run(ray_t* dict, ray_t* tbl, unsigned plan) {
     ray_t* out = if_once_select(dict, tbl, xs, fx, false, plan);
     if (out || fx) { scratch_free(hdr); return out; }
     ray_t* r = NULL;
-    bool nx_taken = false;
+    bool nx_taken = false, dropped = false;
     ray_t* base = dict;
     ray_retain(base);
     base = if_twin_put(base, rid[0], tbl);
@@ -45489,7 +45491,8 @@ static ray_t* select_if_twins_run(ray_t* dict, ray_t* tbl, unsigned plan) {
          * select run with those that answer; when that raises too, a
          * collection of one standing beside rows, each is asked once more
          * beside a column.  So n such outputs cost 2n selects of one
-         * output and three of them all, at most. */
+         * output and three of them all, at most, and one more of every
+         * written form when an output was dropped (below, #2481). */
         for (int beside = 0; beside < 2 && !r && nx > 1; beside++) {
             int64_t kept = 0;
             for (int64_t i = 0; i < nd && !r; i++) {
@@ -45497,7 +45500,7 @@ static ray_t* select_if_twins_run(ray_t* dict, ray_t* tbl, unsigned plan) {
                 ray_t* t = if_twin_alone(dict, tbl, sym_cell_runtime_id(keys, i), xs[i], beside, plan);
                 if (t && RAY_IS_ERR(t)) r = t;
                 else if (t) { ray_release(t); kept++; }
-                else { ray_release(xs[i]); xs[i] = NULL; }
+                else { ray_release(xs[i]); xs[i] = NULL; dropped = true; }
             }
             nx = kept;
             if (!r && nx) r = if_twin_all(base, keys, xs, nd, plan);
@@ -45507,8 +45510,13 @@ static ray_t* select_if_twins_run(ray_t* dict, ray_t* tbl, unsigned plan) {
     for (int64_t i = 0; i < nd; i++) if (xs[i]) { ray_release(xs[i]); xs[i] = NULL; }
     /* a written form raised: the helpers written as their ifs and run once,
      * the error the select's, as the direct call raises it (#2223); nothing
-     * has an effect */
+     * has an effect.  So too when the others answered without the one
+     * whose written form raised alone (#2481) */
     if (!r && nx_taken) r = if_once_select(dict, tbl, xs, false, true, plan);
+    else if (dropped && r && !RAY_IS_ERR(r)) {
+        ray_t* once = if_once_select(dict, tbl, xs, false, true, plan);
+        if (once) { ray_release(r); r = once; }
+    }
     for (int64_t i = 0; i < nd; i++) if (xs[i]) ray_release(xs[i]);
     scratch_free(hdr);
     return r;

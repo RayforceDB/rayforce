@@ -221,12 +221,12 @@ cnt -- 1
 (at (select {r: (h5) from: T}) 'r) -- [0]
 (at (select {r: (h5) from: (take T 0)}) 'r) -- [0]
 
-;; of several helpers, one whose written form raises stays as before and
-;; the others move
-(at (select {a: (hy) r: (h0) from: T where: (> i 1)}) 'a) -- [3 4]
-(at (select {a: (hy) r: (g0) from: T}) 'a) -- [3 1 4 1]
-(at (select {a: (hy) r: (g0) from: T}) 'r) -- [9 9 9 9]
-(at (select {r: (g0) a: (hy) from: T}) 'r) -- [9 9 9 9]
+;; of several helpers, one whose written form raises raises it beside the
+;; others, as the ifs written in the query do (#2481)
+(select {a: (hy) r: (h0) from: T where: (> i 1)}) !- type
+(select {a: (if (> (sum i) 5) (sum s) (sum i)) r: (if (> (sum i) 5) i (sum s)) from: T where: (> i 1)}) !- type
+(select {a: (hy) r: (g0) from: T}) !- type
+(select {r: (g0) a: (hy) from: T}) !- type
 ;; a helper reads the source column, never an output of that name
 (at (select {i: k r: (g0) from: T}) 'r) -- ['p 'q 'p 'q]
 (at (select {i: i r: (g0) from: T}) 'r) -- [9 9 9 9]
@@ -238,7 +238,8 @@ cnt -- 1
 
 ;; twenty such helpers with one whose written form raises, first or last:
 ;; each is tried once on its own, so the work grows with their number (a
-;; retry inside the retry took minutes for ten)
+;; retry inside the retry took minutes for ten); the select raises as the
+;; ifs written in the query do (#2481)
 (set bd (fn [] (if (> (sum i) 5) (sum s) 0)))
 (set q0 (fn [] (if (> (sum i) 5) (sum i) 0)))
 (set q1 (fn [] (if (> (sum i) 5) (sum i) 1)))
@@ -260,14 +261,14 @@ cnt -- 1
 (set q17 (fn [] (if (> (sum i) 5) (sum i) 17)))
 (set q18 (fn [] (if (> (sum i) 5) (sum i) 18)))
 (set q19 (fn [] (if (> (sum i) 5) (sum i) 19)))
-(at (select {r: (bd) a0: (q0) a1: (q1) a2: (q2) a3: (q3) a4: (q4) a5: (q5) a6: (q6) a7: (q7) a8: (q8) a9: (q9) a10: (q10) a11: (q11) a12: (q12) a13: (q13) a14: (q14) a15: (q15) a16: (q16) a17: (q17) a18: (q18) a19: (q19) from: T}) 'a19) -- [9 9 9 9]
-(at (select {a0: (q0) a1: (q1) a2: (q2) a3: (q3) a4: (q4) a5: (q5) a6: (q6) a7: (q7) a8: (q8) a9: (q9) a10: (q10) a11: (q11) a12: (q12) a13: (q13) a14: (q14) a15: (q15) a16: (q16) a17: (q17) a18: (q18) a19: (q19) r: (bd) from: T}) 'r) -- [0 0 0 0]
-(< (timeit (select {r: (bd) a0: (q0) a1: (q1) a2: (q2) a3: (q3) a4: (q4) a5: (q5) a6: (q6) a7: (q7) a8: (q8) a9: (q9) a10: (q10) a11: (q11) a12: (q12) a13: (q13) a14: (q14) a15: (q15) a16: (q16) a17: (q17) a18: (q18) a19: (q19) from: T})) 2000) -- true
-(< (timeit (select {a0: (q0) a1: (q1) a2: (q2) a3: (q3) a4: (q4) a5: (q5) a6: (q6) a7: (q7) a8: (q8) a9: (q9) a10: (q10) a11: (q11) a12: (q12) a13: (q13) a14: (q14) a15: (q15) a16: (q16) a17: (q17) a18: (q18) a19: (q19) r: (bd) from: T})) 2000) -- true
-;; one whose collection does not stand beside rows stays as before, and the
-;; others move
-(at (select {z: k r: (ht4) a: (g0) from: T where: (> i 1)}) 'r) -- (list [0 1 2 3] [0 1 2 3])
-(at (select {z: k r: (ht4) a: (g0) from: T where: (> i 1)}) 'a) -- [7 7]
+(select {r: (bd) a0: (q0) a1: (q1) a2: (q2) a3: (q3) a4: (q4) a5: (q5) a6: (q6) a7: (q7) a8: (q8) a9: (q9) a10: (q10) a11: (q11) a12: (q12) a13: (q13) a14: (q14) a15: (q15) a16: (q16) a17: (q17) a18: (q18) a19: (q19) from: T}) !- type
+(select {a0: (q0) a1: (q1) a2: (q2) a3: (q3) a4: (q4) a5: (q5) a6: (q6) a7: (q7) a8: (q8) a9: (q9) a10: (q10) a11: (q11) a12: (q12) a13: (q13) a14: (q14) a15: (q15) a16: (q16) a17: (q17) a18: (q18) a19: (q19) r: (bd) from: T}) !- type
+(< (timeit (try (select {r: (bd) a0: (q0) a1: (q1) a2: (q2) a3: (q3) a4: (q4) a5: (q5) a6: (q6) a7: (q7) a8: (q8) a9: (q9) a10: (q10) a11: (q11) a12: (q12) a13: (q13) a14: (q14) a15: (q15) a16: (q16) a17: (q17) a18: (q18) a19: (q19) from: T}) (fn [e] 0))) 2000) -- true
+(< (timeit (try (select {a0: (q0) a1: (q1) a2: (q2) a3: (q3) a4: (q4) a5: (q5) a6: (q6) a7: (q7) a8: (q8) a9: (q9) a10: (q10) a11: (q11) a12: (q12) a13: (q13) a14: (q14) a15: (q15) a16: (q16) a17: (q17) a18: (q18) a19: (q19) r: (bd) from: T}) (fn [e] 0))) 2000) -- true
+;; one whose collection does not stand beside rows raises length beside the
+;; others, as the ifs written in the query do (#2481)
+(select {z: k r: (ht4) a: (g0) from: T where: (> i 1)}) !- length
+(select {z: k r: (if (> (sum i) 5) (til 4) 0) a: (if (> (sum i) 5) (sum i) (sum s)) from: T where: (> i 1)}) !- length
 ;; over no rows, and for a vector arm, the error stays
 (select {r: (+ 1 (* 2 (if (== (first s) 'p) (sum s) s))) from: E}) !- type
 (select {a: k r: (+ 1 (if (sum i) [1 2] (> (avg i) 2) (sum s) i)) from: T where: (> i 1)}) !- type
