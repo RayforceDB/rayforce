@@ -86,8 +86,11 @@ listed by its subject's description. The commit also stays in its own
 section.
 
 Only the trailer block is read: the message's last paragraph, by git's trailer
-rules (`git interpret-trailers`). A line starting with whitespace continues the
-trailer above it, and the next `Key: value` line or any other line ends it.
+rules (`git interpret-trailers`). Paragraphs of nothing but credit lines
+(`Co-authored-by:` and the like), which a merge adds below the message, are
+passed over. A line starting with whitespace continues the trailer above it.
+The text of a `BREAKING CHANGE:` also goes on over unindented lines, up to the
+next `BREAKING CHANGE:`, a hyphenated key (`Signed-off-by:`) or a closing line.
 The words `BREAKING CHANGE:` in an earlier paragraph, or in a code block, are
 prose and are not listed. The closing lines (`Fixes #n`, `Refs #n`,
 `Closes #n`, `Part of #n`) may share that paragraph. The queue squash-merges

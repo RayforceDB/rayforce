@@ -205,19 +205,42 @@ def unfenced(body):
     return '\n'.join(out)
 
 
-def trailers(body):
-    """The (key, value) trailers of a commit body: its last paragraph, when
-    at least a quarter of that paragraph's lines are trailers (git's rule; a
-    line starting with whitespace continues the trailer above it).  Nothing
-    else in the body is read: not an earlier paragraph, nothing inside a
-    fenced code block (unfenced)."""
+BREAKING = re.compile(r'^BREAKING[ -]CHANGE$', re.I)
+# The credit lines added below a message (`Co-authored-by: A <a@b>`).  A last
+# paragraph of nothing else is not the message's own trailer block.
+CREDIT = re.compile(r'^(?:[A-Za-z]+-)+by[ \t]*:', re.I)
+# What ends the text of a BREAKING CHANGE written over several lines: another
+# one, a credit, a hyphenated key (`Change-Id:`) or a closing reference.  The
+# text itself may start a line with `by:` or `where:`, a query's clause, or
+# with `closed`, so neither any `key:` nor any closing word will do.
+ENDS = re.compile(r'^(?:BREAKING[ -]CHANGE[ \t]*:|[A-Z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+[ \t]*:'
+                  r'|(?:Fixes|Fixed|Closes|Closed|Resolves|Resolved|Refs|Part of)[ \t]*:?[ \t]+(?:[\w./-]*#[0-9]|https?://))')
+
+
+def message_end(body):
+    """The last paragraph of a commit body that is the message's own: below
+    it there may be paragraphs of credit lines, which the merge adds, and a
+    rule of dashes above them."""
     paragraphs = re.split(r'\n[ \t]*\n', unfenced(body).strip())
-    if not paragraphs or not paragraphs[-1].strip():
-        return []
-    lines = paragraphs[-1].split('\n')
+    while len(paragraphs) > 1 and all(CREDIT.match(line) or re.fullmatch(r'-{3,}[ \t]*', line)
+                                      for line in paragraphs[-1].strip().split('\n')):
+        paragraphs.pop()
+    return paragraphs[-1].strip('\n')
+
+
+def trailers(body):
+    """The (key, value) trailers of a commit body: its last paragraph
+    (message_end), when at least a quarter of that paragraph's lines are
+    trailers (git's rule; a line starting with whitespace continues the
+    trailer above it).  The text of a BREAKING CHANGE may also go on over
+    unindented lines, up to the next trailer (ENDS); those are its own and
+    count on neither side.  Nothing else in the body is read: not an earlier
+    paragraph, nothing inside a fenced code block (unfenced)."""
+    lines = message_end(body).split('\n')
     found, own, closing = [], 0, 0
     for line in lines:
-        if line[:1] in (' ', '\t'):
+        text = bool(found) and found[-1] is not None and BREAKING.match(found[-1][0]) and not ENDS.match(line)
+        if text or line[:1] in (' ', '\t'):
             if found and found[-1] is not None:
                 found[-1] = (found[-1][0], found[-1][1] + ' ' + line.strip())
             continue
@@ -239,7 +262,7 @@ def breaking(commits):
     for subject, body in commits:
         ref = re.search(r'\(#[0-9]+\)\s*$', subject)   # the pull request the queue appended
         notes = [' '.join(v.split()) for k, v in trailers(body)
-                 if k.upper() in ('BREAKING CHANGE', 'BREAKING-CHANGE')]
+                 if BREAKING.match(k)]
         notes = [n + (' ' + ref[0].strip() if ref else '') for n in notes if n]
         if notes:
             found += notes
