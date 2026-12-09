@@ -1,0 +1,37 @@
+;; A column of the name hides an alias as the head, as binary_entry_of does
+;; for the lowered builtins (#2458): within's list/enlist bounds and the
+;; moving functions take the same member_col_hides check.  The builtin's own
+;; name still wins over a column of that name (#2072, #2225).
+(set TC (table [x g LL] (list [1 2 3 4 5 6] ['p 'q 'p 'q 'p 'q] [0 0 0 0 0 0])))
+(set LL list)
+(select {r: (within x (LL 2 5)) from: TC}) !- type
+(update {r: (within x (LL 2 5)) from: TC}) !- type
+(select {from: TC where: (within x (LL 2 5))}) !- type
+(select {r: (within x (LL 2 5)) from: TC by: g}) !- type
+(select {r: (within x (LL 2 5)) from: (take TC 0)}) !- type
+
+;; an alias of a moving function under a column of its name is hidden too
+(set TM2 (table [x g M] (list [1 2 3 4 5 6] ['p 'q 'p 'q 'p 'q] [0 0 0 0 0 0])))
+(set M msum)
+(select {r: (M 2 x) from: TM2}) !- type
+(update {r: (M 2 x) from: TM2}) !- type
+(select {from: TM2 where: (> (M 2 x) 6)}) !- type
+(select {r: (M 2 x) from: TM2 by: g}) !- type
+
+;; the moving builtin's own name wins over a column of that name: moving sum
+(set TMS (table [x msum] (list [1 2 3 4 5 6] [0 0 0 0 0 0])))
+(at (select {r: (msum 2 x) from: TMS}) 'r) -- [1 3 5 7 9 11]
+(at (update {r: (msum 2 x) from: TMS}) 'r) -- [1 3 5 7 9 11]
+
+;; within over no rows gives an empty B8 for every bound (#2458): a head
+;; spelled list or enlist types the empty result even when the name holds
+;; another function, since no row reads the bound.  Over rows the function
+;; the name holds decides, not the spelling.
+(set T0 (take (table [x] (list [1 2 3])) 0))
+(type (at ((fn [list] (select {r: (within x (list 2 5)) from: T0})) (fn [a b] [4 6])) 'r)) -- 'B8
+(type (at ((fn [enlist] (select {r: (within x (enlist 2 5)) from: T0})) (fn [a b] [4 6])) 'r)) -- 'B8
+(type (at ((fn [list] (select {r: (within x (list 2 5)) from: T0})) +) 'r)) -- 'B8
+(type (at ((fn [list] (update {r: (within x (list 2 5)) from: T0})) (fn [a b] [4 6])) 'r)) -- 'B8
+(set T1 (table [x] (list [1 2 3 4 5 6])))
+(at ((fn [list] (select {r: (within x (list 2 5)) from: T1})) (fn [a b] [4 6])) 'r) -- [false false false true true true]
+(at ((fn [list] (select {from: T1 where: (within x (list 2 5))})) (fn [a b] [4 6])) 'x) -- [4 5 6]

@@ -1,0 +1,10 @@
+;; @requires: posix
+;; within over a parted table with no rows gives an empty B8 whatever bound
+;; a parameter holds, as over an in-memory empty table (#2458).
+(.sys.exec "rm -rf /tmp/rfl_within_norows_parted") -- 0
+(.db.splayed.set "/tmp/rfl_within_norows_parted/2024.01.01/t/" (table [x] (list [1 2])) "/tmp/rfl_within_norows_parted/.sym")
+(set P (.db.parted.get "/tmp/rfl_within_norows_parted" 't))
+(set E (take P 0))
+(type (at ((fn [list] (select {r: (within x (list 2 5)) from: E})) (fn [a b] [4 6])) 'r)) -- 'B8
+(type (at ((fn [list] (select {r: (within x (list 2 5)) from: E})) +) 'r)) -- 'B8
+(.sys.exec "rm -rf /tmp/rfl_within_norows_parted") -- 0

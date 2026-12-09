@@ -1,0 +1,54 @@
+;; The moving functions (msum, mavg, mmin, mmax, mcount, mvar, mdev) and the
+;; list / enlist bounds of within are lowered by the function the name holds,
+;; never by its spelling (#2397), as #2157/#2389 ask for the eight others.
+;; A name rebound to another function, or to a lambda, answers as the direct
+;; call on every route; an alias set before the rebind still answers right.
+(set T (table [x] (list [1 2 3 4 5 6])))
+(set x (at T 'x))
+
+;; msum, by its own name: lowered as the moving sum, on every route
+(at (select {r: (msum 2 x) from: T}) 'r) -- [1 3 5 7 9 11]
+(at (select {from: T where: (> (msum 2 x) 6)}) 'x) -- [4 5 6]
+(at (update {r: (msum 2 x) from: T}) 'r) -- [1 3 5 7 9 11]
+
+;; an alias holding msum, before any rebind, answers as msum
+(set M msum)
+(at (select {from: T where: (> (M 2 x) 6)}) 'x) -- [4 5 6]
+(at (select {r: (M 2 x) from: T}) 'r) -- [1 3 5 7 9 11]
+
+;; msum rebound to another builtin is that builtin, not the moving sum
+(set msum +)
+(at (select {from: T where: (> (msum 2 x) 6)}) 'x) -- [5 6]
+(at (select {r: (msum 2 x) from: T}) 'r) -- [3 4 5 6 7 8]
+(at (update {r: (msum 2 x) from: T}) 'r) -- [3 4 5 6 7 8]
+(msum 2 x) -- [3 4 5 6 7 8]
+;; the alias still holds the moving sum
+(at (select {r: (M 2 x) from: T}) 'r) -- [1 3 5 7 9 11]
+
+;; msum rebound to a lambda runs the lambda
+(set msum (fn [a b] [9 9 9 9 9 9]))
+(at (select {r: (msum 2 x) from: T}) 'r) -- [9 9 9 9 9 9]
+(at (select {from: T where: (> (msum 2 x) 6)}) 'x) -- [1 2 3 4 5 6]
+
+;; the other six, each rebound to +, keep the + rows and value, not the moving one
+(set mavg +)   (at (select {from: T where: (> (mavg 2 x) 6)}) 'x) -- [5 6]
+(set mmin +)   (at (select {r: (mmin 2 x) from: T}) 'r) -- [3 4 5 6 7 8]
+(set mmax +)   (at (select {from: T where: (> (mmax 2 x) 6)}) 'x) -- [5 6]
+(set mcount +) (at (select {r: (mcount 2 x) from: T}) 'r) -- [3 4 5 6 7 8]
+(set mvar +)   (at (select {from: T where: (> (mvar 2 x) 6)}) 'x) -- [5 6]
+(set mdev +)   (at (select {r: (mdev 2 x) from: T}) 'r) -- [3 4 5 6 7 8]
+
+;; within's bounds by the function list / enlist holds
+(set T2 (table [x] (list [1 2 3 4 5 6])))
+(set x (at T2 'x))
+(at (select {from: T2 where: (within x (list 2 5))}) 'x) -- [2 3 4 5]
+(at (select {r: (within x (enlist 2 5)) from: T2}) 'r) -- [false true true true true false]
+;; an alias of list holds the constructor
+(set LL list)
+(at (select {from: T2 where: (within x (LL 2 5))}) 'x) -- [2 3 4 5]
+
+;; list rebound to a lambda gives the lambda's bounds [4 6] (keep this last:
+;; the global list is now the lambda, so later constructors would use it)
+(set list (fn [a b] [4 6]))
+(at (select {from: T2 where: (within x (list 2 5))}) 'x) -- [4 5 6]
+(at (select {r: (within x (list 2 5)) from: T2}) 'r) -- [false false false true true true]
