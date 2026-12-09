@@ -291,6 +291,14 @@ hides it, in the whole query: a `(fn [myif] ...)` in one output leaves
 `(myif c a b)` in every other clause as written, while another alias is still
 its form. A global bound to `let` binds nothing, as outside a query
 ([#2148](https://github.com/RayforceDB/rayforce/issues/2148)).
+A `let` or a parameter around the query that holds `if`, `and` or `or` is
+that form in the query's own clauses and in a lambda written there, as a
+global bound to it is, unless the query binds the name again or a column
+has it. With `G` bound by a `let` to `if`, `((fn [x] (G (> (sum x) 5) 7 x)) i)`
+over the column `[3 1 4 1]` is `7` in every row, as with `if` itself and as
+the direct call's `7`; before, it ran row by row and gave the column. A named
+helper's free name is still the global
+([#2513](https://github.com/RayforceDB/rayforce/issues/2513)).
 
 `reverse`, `asc` and `desc` of one value give the value itself, as the
 direct call does, and the output answers as that value written alone: a
