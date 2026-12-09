@@ -297,6 +297,11 @@ holds for a global bound to `if`, `try`, `fn`, `quote`, `and` or `or`
     its own arm, and an effect in the `do` runs once per group. A running
     call of a group's value raises as the direct call does:
     `(sums (do (let c (sum v)) (sum c)))` is `type`, `sums` of a number.
+    So is a `try` around such a `do`, or around any `do` binding a group's
+    value, since a `do` in a `try` is never written in: under `by:`,
+    `(sum (try (do (let c (sum v)) (- c v)) 0))` is each group's sum, its
+    `c` that group's, as the `try` alone is
+    ([#2375](https://github.com/RayforceDB/rayforce/issues/2375)).
     An aggregate of a helper's call holding such a `do`, as
     `(sum (h (do (let c (sum v)) (sum c))))`, still raises `domain`, as an
     aggregate of an aggregate of the group. A `do`
@@ -358,7 +363,10 @@ each time the code around it runs, and its earlier forms run with it:
   (`(do (let s (sum i)) (+ i s))`), as an `if` over a column that also
   aggregates does there;
 - in a later argument of `and` or `or`, once, when that argument is evaluated;
-- in a `try`, with the `try`: once per row in a projection;
+- in a `try`, with the `try`: once per row in a projection, and, when it
+  binds a group's value, once per group under `by:`, inside an aggregate or
+  a call too
+  ([#2375](https://github.com/RayforceDB/rayforce/issues/2375));
 - in a helper's body, each time the helper is called: once per row in a
   projection when the planner does not inline it, once per group under `by:`.
   A helper whose earlier forms bind nothing but a `let` of a pure
