@@ -113,21 +113,22 @@
 (at (select {r: (hes i) from: T}) 'r) -- [9]
 ;; a lambda whose own frame binds a call's head, a parameter or a let named
 ;; fold, at or enlist, or a function handed as a parameter, is not judged by
-;; its value: it takes the route it took before, never a new answer
+;; its value: it takes the route it took before; a named one whose body folds
+;; gives the value its direct call gives, placed by that value (#2497)
 (set hl (fn [x] (let fold (fn [f v] v)) (fold + x)))
 (set hp (fn [x fold] (fold + x)))
 (set hla (fn [x] (let at (fn [v k] v)) (at x 0)))
 (set hpa (fn [x at] (at x 0)))
-(at (select {r: (hl i) from: T}) 'r) -- (list [3 1 4 1])
+(at (select {r: (hl i) from: T}) 'r) -- (hl [3 1 4 1])
 (at (select {r: ((fn [x] (let fold (fn [f v] v)) (fold + x)) i) from: T}) 'r) -- [3 1 4 1]
-(at (select {r: (hp i (fn [f v] v)) from: T}) 'r) -- (list [3 1 4 1])
+(at (select {r: (hp i (fn [f v] v)) from: T}) 'r) -- (hp [3 1 4 1] (fn [f v] v))
 (at (select {r: ((fn [x fold] (fold + x)) i (fn [f v] v)) from: T}) 'r) -- [3 1 4 1]
-(at (select {r: (hla i) from: T}) 'r) -- (list [3 1 4 1])
-(at (select {r: (hpa i (fn [v k] v)) from: T}) 'r) -- (list [3 1 4 1])
+(at (select {r: (hla i) from: T}) 'r) -- (hla [3 1 4 1])
+(at (select {r: (hpa i (fn [v k] v)) from: T}) 'r) -- (hpa [3 1 4 1] (fn [v k] v))
 (at (select {r: ((fn [x fold] (fold + x)) i fold) from: T}) 'r) !- type
 (at (select {r: ((fn [x at] (at x 0)) i at) from: T}) 'r) !- type
 (set hf2 (fn [x f] (f (fold + x))))
-(at (select {r: (hf2 i til) from: T}) 'r) -- (list [0 1 2 3 4 5 6 7 8])
+(at (select {r: (hf2 i til) from: T}) 'r) -- (hf2 [3 1 4 1] til)
 (at (select {r: ((fn [x enlist] (enlist (fold + x))) i (fn [v] (list v v))) from: T}) 'r) !- type
 ;; a let bound to a one value read by enlist: the same one-value enlist, as
 ;; the helper without the let, named and written in place

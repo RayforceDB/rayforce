@@ -1,0 +1,72 @@
+;; A named helper whose body folds and still gives the rows, as
+;; (- x (fold + x)) or a name a nested let binds, answers in a select
+;; without by: as its direct call does, a column, never one cell holding
+;; the vector (#2497).
+(set T (table [i k] (list [3 1 4 1] [1 2 1 2])))
+(set q [10 20])
+(set H1 (fn [x] (- x (fold + x))))
+(set H2 (fn [x] (if true (let q x) 0) (- q (fold + q))))
+(set H3 (fn [x] (let q x) (- q (fold + q))))
+(set H4 (fn [x] (if false (let q x) 0) (- q (fold + x))))
+(set H5 (fn [x] (- x (fold + q))))
+(set H6 (fn [x] (* x (fold max x))))
+(set H7 (fn [x] (let s (fold + x)) (- x s)))
+(set F1 (fn [x] (fold + x)))
+
+;; the issue's row: the global q is hidden by the let the if runs
+(at (select {r: (H2 i) from: T}) 'r) -- [-6 -8 -5 -8]
+(H2 [3 1 4 1]) -- [-6 -8 -5 -8]
+;; one statement, a let before the value, a global the fold reads
+(at (select {r: (H1 i) from: T}) 'r) -- (H1 [3 1 4 1])
+(at (select {r: (H3 i) from: T}) 'r) -- (H3 [3 1 4 1])
+(at (select {r: (H5 i) from: T}) 'r) -- (H5 [3 1 4 1])
+(at (select {r: (H6 i) from: T}) 'r) -- (H6 [3 1 4 1])
+(at (select {r: (H7 i) from: T}) 'r) -- (H7 [3 1 4 1])
+;; under where: the kept rows
+(at (select {r: (H2 i) from: T where: (> i 1)}) 'r) -- (H2 [3 4])
+(at (select {r: (H1 i) from: T where: (> i 1)}) 'r) -- (H1 [3 4])
+;; beside a column, the helper's column
+(select {r: (H2 i) b: i from: T}) -- (table [r b] (list [-6 -8 -5 -8] [3 1 4 1]))
+;; a vector of another length than the rows beside a column, as written in place
+(select {r: (H4 i) b: i from: T}) !- length
+(select {r: (- q (fold + i)) b: i from: T}) !- length
+;; alone, the vector its call gives, of another length than the rows
+(at (select {r: (H4 i) from: T}) 'r) -- (H4 [3 1 4 1])
+;; a fold that is the value stays one value, as before
+(at (select {r: (F1 i) from: T}) 'r) -- [9]
+;; inside a larger expression, the expression answers as its direct call
+(at (select {r: (+ (H1 i) 1) from: T}) 'r) -- (+ (H1 [3 1 4 1]) 1)
+(at (select {r: (+ (H2 i) 1) from: T where: (> i 1)}) 'r) -- (+ (H2 [3 4]) 1)
+(at (select {r: (+ (H1 i) 1) b: i from: T}) 'r) -- [-5 -7 -4 -7]
+;; the same lambdas written in place answer as the named helpers
+(at (select {r: ((fn [x] (if true (let q x) 0) (- q (fold + q))) i) from: T}) 'r) -- (at (select {r: (H2 i) from: T}) 'r)
+(at (select {r: ((fn [x] (if true (let q x) 0) (- q (fold + q))) i) from: T}) 'r) -- [-6 -8 -5 -8]
+(at (select {r: ((fn [x] (if true (let q x) 0) (- q (fold + q))) i) from: T where: (> i 1)}) 'r) -- (H2 [3 4])
+(select {r: ((fn [x] (if true (let q x) 0) (- q (fold + q))) i) b: i from: T}) -- (table [r b] (list [-6 -8 -5 -8] [3 1 4 1]))
+(at (select {r: ((fn [x] (if false (let q x) 0) (- q (fold + x))) i) from: T}) 'r) -- (H4 [3 1 4 1])
+(select {r: ((fn [x] (if false (let q x) 0) (- q (fold + x))) i) b: i from: T}) !- length
+(at (select {r: ((fn [x] (if (> (fold + x) 5) x 0)) i) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (+ ((fn [x] (if true (let q x) 0) (- q (fold + q))) i) 1) from: T}) 'r) -- (+ (H2 [3 1 4 1]) 1)
+(at (select {r: ((fn [x] (fold + x)) i) from: T}) 'r) -- [9]
+;; over no kept rows, no rows, as the fold written in place, as before; the
+;; direct call over the empty column raises domain, as a fold of none does
+(at (select {r: (F1 i) from: T where: (> i 100)}) 'r) -- (at (select {r: (fold + i) from: T where: (> i 100)}) 'r)
+(at (select {r: (H1 i) from: T where: (> i 100)}) 'r) -- (at (select {r: (- i (fold + i)) from: T where: (> i 100)}) 'r)
+(at (select {r: (H2 i) from: T where: (> i 100)}) 'r) -- (at (select {r: (- i (fold + i)) from: T where: (> i 100)}) 'r)
+(count (at (select {r: (H2 i) from: T where: (> i 100)}) 'r)) -- 0
+(F1 (at (select {from: T where: (> i 100)}) 'i)) !- domain
+;; a frame that rebinds a call's head, or a function handed as a parameter:
+;; alone, the direct call's value; beside a row output, as before
+(set U (table [i] (list [3 1 4 1])))
+(set hle (fn [x] (let enlist (fn [v] (list v v))) (enlist (fold + x))))
+(set hpe (fn [x enlist] (enlist (fold + x))))
+(set hpf (fn [x f] (f (fold + x))))
+(set h123 (fn [v] [1 2 3]))
+(at (select {r: (hle i) from: U}) 'r) -- (hle [3 1 4 1])
+(at (select {r: (hpe i (fn [v] (list v v))) from: U}) 'r) -- (hpe [3 1 4 1] (fn [v] (list v v)))
+(at (select {r: (hpf i til) from: U}) 'r) -- (hpf [3 1 4 1] til)
+(at (select {r: (hpf i h123) from: U}) 'r) -- (hpf [3 1 4 1] h123)
+(at (select {r: (hpf i enlist) from: U}) 'r) -- (hpf [3 1 4 1] enlist)
+(at (select {r: (hpf i til) from: U where: (> i 1)}) 'r) -- (hpf [3 4] til)
+(at (select {q: i r: (hpf i enlist) from: U}) 'r) -- (list [9] [9] [9] [9])
+(at (select {q: i r: (hle i) from: U}) 'r) -- (list [9 9] [9 9] [9 9] [9 9])

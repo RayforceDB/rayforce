@@ -1255,6 +1255,10 @@ a column of indexes), and an aggregate inside a call such as
 - keyless, every row the `where:` keeps (all rows without one):
   `(fold + v)` is the sum of the kept rows, one value as an aggregate is,
   and so is an expression built from such values, `(+ (fold + v) 1)`;
+  a named helper whose body folds but whose value is still the rows, as
+  `(fn [x] (- x (fold + x)))` or one returning a name a nested `let` binds,
+  gives the column its direct call gives, never one cell holding that
+  vector, and so does the same lambda written in place ([#2497](https://github.com/RayforceDB/rayforce/issues/2497));
   over no rows the output has no rows, as before;
 - `update` with `by:`, the group, its answer written back to its rows;
   `update` with `where:`, the kept rows, written back to them.
