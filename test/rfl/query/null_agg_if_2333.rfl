@@ -1,0 +1,46 @@
+;; The generic null is no argument of an aggregate in a keyless select, as
+;; in the direct call, update and by: (#2333): an if whose condition
+;; aggregates it raises type, written in the output, in a lambda written in
+;; place or in a helper; so does the aggregate alone.  Over no rows too, and
+;; over a parted table (null_agg_if_parted_2333.rfl).  A typed null keeps its
+;; answer.
+(set t (table [x k] (list [110 230 320 450] [1 1 2 2])))
+(set h (fn [x] (if (first null) x 0)))
+
+;; the issue's rows
+(select {r: ((fn [x] (if (first null) x 0)) x) from: t}) !- type
+(select {r: (if (first null) x 0) from: t}) !- type
+(select {r: (h x) from: t}) !- type
+(update {r: ((fn [x] (if (first null) x 0)) x) from: t}) !- type
+(update {r: (h x) from: t}) !- type
+((fn [x] (if (first null) x 0)) [110 230 320 450]) !- type
+
+;; every aggregate, the routes of a keyless select
+(select {r: (if (last null) x 0) from: t}) !- type
+(select {r: (if (count null) x 0) from: t}) !- type
+(select {r: (if (med null) x 0) from: t}) !- type
+(select {r: (if (> (first null) 1) x 0) from: t}) !- type
+(select {r: (if (first null) x 0) from: t where: (> x 200)}) !- type
+(select {r: (if (first null) x 0) b: (sum x) from: t}) !- type
+(select {r: (if (first null) x 0) from: t by: k}) !- type
+(select {r: (first null) from: t}) !- type
+(select {r: (count null) from: t}) !- type
+(select {r: (+ x (first null)) from: t}) !- type
+(select {r: (first (if true null null)) from: t}) !- type
+(select {r: (first (at (list null) 0)) from: t}) !- type
+(select {r: (sum null) from: t}) !- type
+(update {r: (first null) from: t}) !- type
+(first null) !- type
+(count null) !- type
+
+;; over no rows the direct call's refusal holds as well
+(set T0 (select {from: t where: (> x 9999)}))
+(select {r: (first null) from: T0}) !- type
+(select {r: (sum null) from: T0}) !- type
+(select {r: (if (first null) x 0) from: t where: (> x 9999)}) !- type
+
+;; a typed null keeps its answer
+(at (select {r: (if (first 0Nl) x 0) from: t}) 'r) -- [0 0 0 0]
+(at (select {r: (first 0Nl) from: t}) 'r) -- [0Nl]
+(at (select {r: (if null x 0) from: t}) 'r) -- [0 0 0 0]
+(at (select {r: (if (nil? null) 1 0) from: t}) 'r) -- [1 1 1 1]

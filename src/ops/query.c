@@ -27207,6 +27207,15 @@ static ray_t* eval_scalar_agg_outputs(ray_t** dict_elems, int64_t dict_n,
              * this one value.  Evaluated once either way, so an effect in
              * it runs once. */
             src = eval_expr_whole_column_impl(agg_src_expr, tbl);
+            /* the generic null is no argument of an aggregate, as the
+             * direct call, update and by: refuse it (#2333): spread over
+             * the rows it was a list of nulls that first, last, count and
+             * med answered */
+            if (src && !RAY_IS_ERR(src) && RAY_IS_NULL(src)) {
+                ray_release(src);
+                src = ray_error("type", "%s: the generic null is not an argument; only nil?, type and ser take it",
+                                ray_fn_name(fn_obj));
+            }
             if (src && !RAY_IS_ERR(src) && ray_is_atom(src))
                 src = scalar_atom_rows(src, nrows);
         }
