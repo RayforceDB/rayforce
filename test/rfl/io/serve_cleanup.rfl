@@ -32,5 +32,14 @@
 (.sys.exec "D=/tmp/rfl_serve_cleanup/c; mkdir -p $D; sleep 120 </dev/null >/dev/null 2>&1 & echo $! > $D/pid; echo 'Thu Jan  1 00:00:00 1970' > $D/start; test/serve.sh --stop $D KILL && kill -0 $(cat $D/pid)") -- 0
 (.sys.exec "D=/tmp/rfl_serve_cleanup/c; P=$(cat $D/pid); ps -o lstart= -p $P > $D/start; test/serve.sh --stop $D KILL && ! kill -0 $P 2>/dev/null") -- 0
 
+;; --stop is back only when the watchdog is done with the directory, so the
+;; next server can have it at once: its files stay, and --stop stops it
+(.sys.exec "D=/tmp/rfl_serve_cleanup/d; for i in 1 2 3 4 5; do test/serve.sh $D && test/serve.sh --stop $D || exit 1; for f in pid port start watch; do [ ! -e $D/$f ] || exit 2; done; done") -- 0
+(.sys.exec "D=/tmp/rfl_serve_cleanup/d; test/serve.sh $D || exit 1; sleep 0.5; P=$(cat $D/pid) && [ -s $D/port ] && test/serve.sh --stop $D && ! kill -0 $P 2>/dev/null") -- 0
+
+;; a directory that names another server by the time the watchdog looks (one
+;; started without --stop in between) keeps its files
+(.sys.exec "D=/tmp/rfl_serve_cleanup/e; test/serve.sh $D || exit 1; P=$(cat $D/pid); W=$(head -n 1 $D/watch); echo 1 > $D/pid; kill $P; for i in $(seq 100); do kill -0 $W 2>/dev/null || break; sleep 0.1; done; ! kill -0 $W 2>/dev/null && [ -e $D/pid ] && [ -e $D/port ] && [ -e $D/start ]") -- 0
+
 ;; owner2 is the one process still running (the others were waited for above)
 (.sys.exec "D=/tmp/rfl_serve_cleanup; kill $(cat $D/owner2) 2>/dev/null; rm -rf $D; exit 0") -- 0

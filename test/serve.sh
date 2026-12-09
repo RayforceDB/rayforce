@@ -10,7 +10,9 @@
 # serve.sh --stop DIR [SIG]
 #   Send SIG (default TERM) to the server DIR names, only if it is still the
 #   process that was started (its start time is unchanged), and wait until it
-#   is gone.  Exit 0 when it is gone (or was already), 1 when it is not.
+#   is gone and its watchdog has removed the files named after it, so DIR can
+#   hold the next server at once.  Exit 0 when both are gone (or were already),
+#   1 when not.
 # serve.sh [--owner PID] --tie PID DIR
 #   Give an already started process (a test's helper) the same lifetime as a
 #   server: stopped when the test that asked for it is gone.
@@ -30,9 +32,10 @@
 # Cleanup does not depend on the test reaching its last line: a test stops at
 # its first failing assertion, and a run can be interrupted.  Until the server
 # is handed over, a trap stops it on any exit of this script; after, a watchdog
-# stops it (TERM, then KILL) and removes DIR/pid, DIR/port and DIR/start as soon
-# as the test process that asked for it is gone, or after RAY_SERVE_MAX_S
-# seconds.  A pid is taken for the same process only while its start time is
+# stops it (TERM, then KILL) as soon as the test process that asked for it is
+# gone, or after RAY_SERVE_MAX_S seconds.  Once the server is gone, however it
+# went, the watchdog removes DIR/port, DIR/start, DIR/pid and, last, DIR/watch
+# (its own pid and start time), unless DIR/pid names another server by then.  A pid is taken for the same process only while its start time is
 # the one recorded, so neither the watchdog nor --stop signals a process that
 # reused the pid.  A test that ends normally stops its server itself
 # (--stop), never by pattern.
@@ -69,13 +72,13 @@ owner_of() {
 }
 
 # Stop pid $1, which started at $2, once owner $3 is gone, $1 is gone, or the
-# lifetime runs out; then remove the files named after them.  kill -0 every
+# lifetime runs out; then remove the files in dir $4 (none for --tie), if they
+# are still this server's, DIR/watch last: --stop waits for that.  kill -0 every
 # 0.2 s, and every second the start times, which catch a reused pid.
 # Detached, with INT/TERM/HUP of its group ignored: it outlives the test it
 # guards.
 watch() {
-    local pid=$1 pstart=$2 owner=$3 ostart
-    shift 3
+    local pid=$1 pstart=$2 owner=$3 d=$4 ostart
     ostart=$(started "$owner")
     (
         trap '' INT TERM HUP
@@ -97,8 +100,23 @@ watch() {
             done
             same "$pid" "$pstart" && kill -KILL "$pid" 2>/dev/null
         fi
-        rm -f "$@"
+        if [ -n "$d" ] && [ "$(cat "$d/pid")" = "$pid" ]; then
+            rm -f "$d/port" "$d/start" "$d/pid" "$d/watch"
+        fi
     ) </dev/null >/dev/null 2>&1 &
+    if [ -n "$d" ]; then { echo $!; started $!; } > "$d/watch"; fi
+}
+
+# Wait, 10 s at most, until the watchdog DIR $1 names has removed its files.
+# There is none once DIR/watch is gone, or when the watchdog itself is.
+unwatched() {
+    local w s
+    for _ in $(seq 200); do
+        { read -r w && IFS= read -r s; } 2>/dev/null < "$1/watch" || return 0
+        same "$w" "$s" || return 0
+        sleep 0.05
+    done
+    return 1
 }
 
 # Whether nothing listens on TCP port $1 of the loopback.
@@ -113,15 +131,17 @@ case "$1" in
         exit 1 ;;
     --stop)
         d=$2; sig=${3:-TERM}
-        [ -f "$d/pid" ] || exit 0
-        p=$(cat "$d/pid"); s=$(cat "$d/start" 2>/dev/null)
-        same "$p" "$s" || exit 0
-        kill -"$sig" "$p" 2>/dev/null
-        for _ in $(seq 200); do
-            same "$p" "$s" || exit 0
-            sleep 0.05
-        done
-        exit 1 ;;
+        p=$(cat "$d/pid" 2>/dev/null); s=$(cat "$d/start" 2>/dev/null)
+        if [ -n "$p" ] && same "$p" "$s"; then
+            kill -"$sig" "$p" 2>/dev/null
+            for _ in $(seq 200); do
+                same "$p" "$s" || break
+                sleep 0.05
+            done
+            same "$p" "$s" && exit 1
+        fi
+        unwatched "$d"
+        exit ;;
 esac
 
 owner=
@@ -210,7 +230,7 @@ for _ in $(seq 40); do
             echo "$port" > "$dir/port"
             echo "$pid" > "$dir/pid"
             echo "$start" > "$dir/start"
-            watch "$pid" "$start" "$owner" "$dir/pid" "$dir/port" "$dir/start"
+            watch "$pid" "$start" "$owner" "$dir"
             pid=                                                     # handed over
             exit 0
         fi
