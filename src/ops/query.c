@@ -31068,10 +31068,29 @@ static bool agg_source_is_scalar(ray_t* e, ray_t* tbl) {
 }
 
 static bool refold_is_deferred(ray_t* e);
+/* Is `e` first or last of a list or enlist of one value written in place,
+ * (first (list x)): x itself, which aggregates nothing of the group.  Each
+ * head is the builtin it holds (fv_head_builtin). */
+static bool refold_one_list_pick(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2) return false;
+    ray_t* a = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+    if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len != 2) return false;
+    ray_t* f = fv_head_builtin(e, tbl);
+    if (!f || f->type != RAY_UNARY ||
+        ((const void*)(uintptr_t)f->i64 != (const void*)ray_first_fn &&
+         (const void*)(uintptr_t)f->i64 != (const void*)ray_last_fn)) return false;
+    ray_t* l = fv_head_builtin(a, tbl);
+    return l && l->type == RAY_VARY &&
+           ((const void*)(uintptr_t)l->i64 == (const void*)ray_list_fn ||
+            (const void*)(uintptr_t)l->i64 == (const void*)ray_enlist_fn);
+}
 static ray_t* grouped_output_refolds_agg_in(ray_t* expr, ray_t* root, ray_t* tbl) {
     if (!expr || expr->type != RAY_LIST || expr->len < 1) return NULL;
     ray_t** el = (ray_t**)ray_data(expr);
     if (select_alias_skip_form(el[0]) || refold_is_deferred(expr)) return NULL;
+    /* (first (list x)) is x: only what x aggregates is asked (#2446) */
+    if (RAY_UNLIKELY(refold_one_list_pick(expr, tbl)))
+        return grouped_output_refolds_agg_in(((ray_t**)ray_data(el[1]))[1], root, tbl);   /* not-a-table */
     if (is_agg_expr(expr) && grouped_output_nested_agg(expr, false)) {
         bool rows = false;
         for (int64_t i = 1; i < expr->len && !rows; i++)
