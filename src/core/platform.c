@@ -2136,13 +2136,9 @@ void ray_io_counters(bool thread, ray_io_counters_t* out) {
 
 /* ---- The stack floor for recursion guards (platform.h) ------------------- */
 static RAY_TLS uintptr_t ray_stack_floor_tl;   /* 0: not read yet; 1: no bound */
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-  #define RAY_STACK_SANITIZED 1
-#elif defined(__has_feature)
-  #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
-    #define RAY_STACK_SANITIZED 1
-  #endif
-#endif
+static RAY_TLS uintptr_t ray_stack_end_tl;      /* the lowest address of the stack */
+static RAY_TLS size_t ray_stack_room_tl;       /* half the stack less the reserve */
+RAY_TLS bool ray_stack_ample_tl;
 /* The reserve is a sixteenth of the stack, between 64 KB and 512 KB.  A
  * sanitizer build's frames reach 64 KB and more (the bytecode VM's, under
  * ASan at -O0), so there it is an eighth, between 256 KB and 1 MB: one
@@ -2172,6 +2168,9 @@ static uintptr_t ray_stack_floor_read(void) {
     if (reserve < rmin) reserve = rmin;
     if (reserve > rmax) reserve = rmax;
     if (reserve > size / 2) reserve = size / 2;
+    ray_stack_room_tl = size / 2 - reserve;
+    ray_stack_end_tl = lo;
+    ray_stack_ample_tl = reserve >= (uintptr_t)384 << 10;
     return ray_stack_floor_tl = lo + reserve;
 }
 
@@ -2187,6 +2186,43 @@ bool ray_stack_short(void) {
     uintptr_t pos = (uintptr_t)&here;
 #endif
     return pos < floor;
+}
+
+static RAY_TLS size_t ray_stack_kept_tl;       /* added to the floor by ray_stack_keep */
+bool ray_stack_keep(size_t bytes, size_t room, size_t* was) {
+    uintptr_t floor = ray_stack_floor_tl;
+    if (RAY_UNLIKELY(!floor)) floor = ray_stack_floor_read();
+    *was = ray_stack_kept_tl;
+    if (floor == 1) return true;
+#if defined(__GNUC__) || defined(__clang__)
+    uintptr_t pos = (uintptr_t)__builtin_frame_address(0);
+#else
+    volatile char here = 0;
+    uintptr_t pos = (uintptr_t)&here;
+#endif
+    size_t more = bytes > *was ? bytes - *was : 0;
+    if (room > ray_stack_room_tl) room = ray_stack_room_tl;
+    if (pos < floor || pos - floor < more + room) return false;
+    ray_stack_kept_tl += more;
+    ray_stack_floor_tl = floor + more;
+    return true;
+}
+bool ray_stack_has(size_t bytes) {
+    if (ray_stack_ample_tl) return true;
+    if (RAY_UNLIKELY(!ray_stack_floor_tl)) ray_stack_floor_read();
+    if (ray_stack_floor_tl == 1) return true;
+#if defined(__GNUC__) || defined(__clang__)
+    uintptr_t pos = (uintptr_t)__builtin_frame_address(0);
+#else
+    volatile char here = 0;
+    uintptr_t pos = (uintptr_t)&here;
+#endif
+    return pos > ray_stack_end_tl && pos - ray_stack_end_tl >= bytes;
+}
+void ray_stack_unkeep(size_t was) {
+    if (RAY_LIKELY(ray_stack_kept_tl == was)) return;
+    ray_stack_floor_tl -= ray_stack_kept_tl - was;
+    ray_stack_kept_tl = was;
 }
 
 bool ray_env_flag(const char* name) {

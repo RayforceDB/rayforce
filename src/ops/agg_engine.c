@@ -11993,6 +11993,33 @@ static bool agg_shared_sample(ray_graph_t* g, ray_op_ext_t* ext, ray_t* tbl,
  * compact table of the selected rows once and recurse with sel=NULL — the
  * unmodified strategy then runs over the compact table.  This is the documented
  * compact fallback the design permits for the non-chunked shapes. */
+/* The stack a grouping takes from exec_group_v2_run to its deepest function,
+ * the tasks this thread runs itself included: the engine's buffers and bounds
+ * are on it.  Measured in optimised builds, KB, clang / gcc: 54 / 93 below the
+ * parallel threshold and 168 / 201 from it on, 110 / 126 when an aggregate is
+ * indexed, 208 / 94 when one is top or bot.  A selection compacted first comes
+ * back here for its rows and asks again. */
+static size_t agg_stack_need(ray_graph_t* g, const ray_op_ext_t* ext, ray_t* tbl, int64_t nrows) {
+#if defined(__clang__)
+    enum { FEW = 72, MANY = 184, INDEXED = 128, TOP = 224 };
+#else
+    enum { FEW = 112, MANY = 216, INDEXED = 144, TOP = 144 };
+#endif
+    size_t kb = nrows < RAY_PARALLEL_THRESHOLD ? FEW : MANY, held = 0;
+    for (uint32_t a = 0; a < ext->n_aggs; a++) {
+        uint16_t op = ext->agg_ops[a];
+        ray_op_ext_t* ie = find_ext(g, ext->agg_ins[a]);
+        ray_col_meta_t cm;
+        if (!ie || !agg_col_meta(g, tbl, ie->sym, &cm) || !agg_indexed_supported(op, cm.type)) continue;
+        size_t k = op == OP_TOP_N || op == OP_BOT_N ? TOP : INDEXED;
+        if (k > held) held = k;
+    }
+    if (held) kb = held;
+#if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
+    kb *= 2;
+#endif
+    return kb << 10;
+}
 static ray_t* exec_group_v2_run_inner(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                                 int64_t nrows, ray_t* sel,
                                 const int64_t* sel_prefix, int64_t n_sel,
@@ -12102,6 +12129,8 @@ static ray_t* exec_group_v2_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                                 const ray_group_emit_filter_t* efp) {
     ray_op_ext_t* ext = find_ext(g, op->id);
     if (!agg_emit_filter_targets(efp, ext)) efp = NULL;   /* one decision for routing AND trim */
+    if (RAY_UNLIKELY(!ray_stack_ample()) && !ray_stack_has(agg_stack_need(g, ext, tbl, nrows)))
+        return ray_error("limit", "group: too little of this thread's stack is left to group %lld rows", (long long)nrows);
     ray_t* r = exec_group_v2_run_inner(g, op, tbl, nrows, sel, sel_prefix, n_sel,
                                        group_limit, efp);
     if (efp && r && !RAY_IS_ERR(r) && !route_stats.topn_native)
