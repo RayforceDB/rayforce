@@ -74,7 +74,10 @@ typedef struct {
      *   bit stays clear, so future interns of the same name retry.
      * `segments` holds cached segment sym_ids; segs == NULL when dotted
      *   bit is clear. */
-    uint64_t*   dotted;       /* (str_cap + 63) / 64 words */
+    uint64_t*   dotted;       /* (str_cap + 63) / 64 words; read without the
+                               * lock (ray_sym_is_dotted), so published and
+                               * set atomically, see sym_dotted_publish */
+    uint32_t    dotted_words; /* the words `dotted` holds, published after it */
     uint64_t*   scanned;      /* (str_cap + 63) / 64 words */
     sym_segs_t* segments;     /* length str_cap */
 
@@ -94,6 +97,41 @@ typedef struct {
 
 static sym_table_t g_sym;
 static _Atomic(bool) g_sym_inited = false;
+
+/* The dotted bitmaps a grow or a load replaced.  ray_sym_is_dotted reads the
+ * bitmap without the lock, so one that loaded the old pointer may still read
+ * it: it is kept until ray_sym_destroy.  The capacity doubles on each grow,
+ * so they hold at most as many words as the current one. */
+#define SYM_DOTTED_RETIRED 64
+static uint64_t* g_sym_dotted_retired[SYM_DOTTED_RETIRED];
+static int       g_sym_dotted_nretired;
+
+/* Makes `nd` (`words` words, filled) the dotted bitmap, the lock held: the
+ * pointer first, then its size, so a reader that sees the size sees the
+ * bitmap that has it. */
+static void sym_dotted_publish(uint64_t* nd, uint32_t words) {
+    uint64_t* old = g_sym.dotted;
+    __atomic_store_n(&g_sym.dotted, nd, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_sym.dotted_words, words, __ATOMIC_RELEASE);
+    if (old && old != nd) {
+        if (g_sym_dotted_nretired < SYM_DOTTED_RETIRED) g_sym_dotted_retired[g_sym_dotted_nretired++] = old;
+        else ray_sys_free(old);   /* unreachable: a 32-bit capacity doubles fewer times */
+    }
+}
+
+/* Frees the dotted bitmap and every retired one, once no reader runs. */
+static void sym_dotted_free_all(void) {
+    for (int i = 0; i < g_sym_dotted_nretired; i++) ray_sys_free(g_sym_dotted_retired[i]);
+    g_sym_dotted_nretired = 0;
+    if (g_sym.dotted) ray_sys_free(g_sym.dotted);
+    __atomic_store_n(&g_sym.dotted_words, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_sym.dotted, NULL, __ATOMIC_RELEASE);
+}
+
+/* Sets the dotted bit of `id`, the lock held. */
+static inline void sym_dotted_set(uint32_t id) {
+    __atomic_fetch_or(&g_sym.dotted[id >> 6], (uint64_t)1 << (id & 63), __ATOMIC_RELAXED);
+}
 static bool sym_lazy_materialize_to_locked(uint32_t target_id);
 
 /* Spinlock protecting g_sym mutations in ray_sym_intern.  On its own
@@ -192,14 +230,14 @@ ray_err_t ray_sym_init(void) {
      * structs start {nsegs:0, segs:NULL}.  Failures free prior allocations
      * and roll the sym table back to uninitialised. */
     uint32_t bm_words = (g_sym.str_cap + 63) / 64;
-    g_sym.dotted = (uint64_t*)ray_sys_alloc((size_t)bm_words * sizeof(uint64_t));
+    uint64_t* dotted0 = (uint64_t*)ray_sys_alloc((size_t)bm_words * sizeof(uint64_t));
+    if (dotted0) sym_dotted_publish(dotted0, bm_words);
     g_sym.scanned = (uint64_t*)ray_sys_alloc((size_t)bm_words * sizeof(uint64_t));
     g_sym.segments = (sym_segs_t*)ray_sys_alloc((size_t)g_sym.str_cap * sizeof(sym_segs_t));
     if (!g_sym.dotted || !g_sym.scanned || !g_sym.segments) {
-        if (g_sym.dotted) ray_sys_free(g_sym.dotted);
+        sym_dotted_free_all();
         if (g_sym.scanned) ray_sys_free(g_sym.scanned);
         if (g_sym.segments) ray_sys_free(g_sym.segments);
-        g_sym.dotted = NULL;
         g_sym.scanned = NULL;
         g_sym.segments = NULL;
         ray_arena_destroy(g_sym.arena);
@@ -226,11 +264,11 @@ ray_err_t ray_sym_init(void) {
         ray_arena_destroy(g_sym.arena);
         ray_sys_free(g_sym.segments);
         ray_sys_free(g_sym.scanned);
-        ray_sys_free(g_sym.dotted);
+        sym_dotted_free_all();
         ray_sys_free(g_sym.strings);
         ray_sys_free(g_sym.buckets);
         g_sym.arena = NULL;
-        g_sym.segments = NULL; g_sym.scanned = NULL; g_sym.dotted = NULL;
+        g_sym.segments = NULL; g_sym.scanned = NULL;
         g_sym.strings = NULL; g_sym.buckets = NULL;
         atomic_store_explicit(&g_sym_inited, false, memory_order_release);
         return RAY_ERR_OOM;
@@ -271,7 +309,7 @@ void ray_sym_destroy(void) {
 
     if (g_sym.segments) ray_sys_free(g_sym.segments);
     if (g_sym.scanned)  ray_sys_free(g_sym.scanned);
-    if (g_sym.dotted)   ray_sys_free(g_sym.dotted);
+    sym_dotted_free_all();
     ray_sys_free(g_sym.strings);
     ray_sys_free(g_sym.buckets);
 
@@ -344,12 +382,13 @@ static bool sym_grow_str_cap(uint32_t new_cap) {
     uint32_t old_bm_words = (old_cap + 63) / 64;
     uint32_t new_bm_words = (new_cap + 63) / 64;
     if (new_bm_words > old_bm_words) {
-        uint64_t* new_dotted = (uint64_t*)ray_sys_realloc(g_sym.dotted,
-                                                          (size_t)new_bm_words * sizeof(uint64_t));
+        /* a copy, not a realloc: a reader may still hold the old one */
+        uint64_t* new_dotted = (uint64_t*)ray_sys_alloc((size_t)new_bm_words * sizeof(uint64_t));
         if (!new_dotted) return false;
+        if (g_sym.dotted) memcpy(new_dotted, g_sym.dotted, (size_t)old_bm_words * sizeof(uint64_t));
         memset(new_dotted + old_bm_words, 0,
                (size_t)(new_bm_words - old_bm_words) * sizeof(uint64_t));
-        g_sym.dotted = new_dotted;
+        sym_dotted_publish(new_dotted, new_bm_words);
 
         uint64_t* new_scanned = (uint64_t*)ray_sys_realloc(g_sym.scanned,
                                                            (size_t)new_bm_words * sizeof(uint64_t));
@@ -487,7 +526,7 @@ static bool sym_cache_segments(uint32_t new_id, const char* str, size_t len) {
 
     g_sym.segments[new_id].nsegs = nsegs;
     g_sym.segments[new_id].segs  = segs;
-    g_sym.dotted[word]  |= bit;
+    sym_dotted_set(new_id);
     g_sym.scanned[word] |= bit;
     return true;
 }
@@ -794,7 +833,7 @@ static int64_t sym_intern_nolock(uint32_t hash, const char* str, size_t len,
         for (uint8_t i = 0; i < nsegs; i++) segs[i] = descs[i].id;
         g_sym.segments[main_id].nsegs = nsegs;
         g_sym.segments[main_id].segs  = segs;
-        g_sym.dotted[main_id >> 6] |= ((uint64_t)1 << (main_id & 63));
+        sym_dotted_set((uint32_t)main_id);
     }
     g_sym.scanned[main_id >> 6] |= ((uint64_t)1 << (main_id & 63));
 
@@ -936,17 +975,30 @@ ray_err_t ray_sym_rebuild_segments(void) {
  * Dotted-name accessors
  * -------------------------------------------------------------------------- */
 
+/* Without the lock, on any thread: the bitmap is published and its bits set
+ * atomically, and one a grow replaced stays readable (sym_dotted_publish).
+ * An id past the names interned has no bit set. */
 bool ray_sym_is_dotted(int64_t sym_id) {
     if (!atomic_load_explicit(&g_sym_inited, memory_order_acquire)) return false;
-    if (sym_id < 0 || (uint32_t)sym_id >= g_sym.str_count) return false;
-    uint64_t word = g_sym.dotted[(uint32_t)sym_id >> 6];
-    return (word >> ((uint32_t)sym_id & 63)) & 1;
+    /* a negative id is past any bound as unsigned */
+    uint32_t words = __atomic_load_n(&g_sym.dotted_words, __ATOMIC_ACQUIRE);
+    if ((uint64_t)sym_id >= (uint64_t)words << 6) return false;
+    const uint64_t* d = __atomic_load_n(&g_sym.dotted, __ATOMIC_ACQUIRE);
+    uint64_t word = __atomic_load_n(&d[(uint64_t)sym_id >> 6], __ATOMIC_RELAXED);
+    return (word >> ((uint64_t)sym_id & 63)) & 1;
 }
 
+/* Under the lock: an intern may grow the segments array on another thread.
+ * The segments themselves live in the arena and never move.  Its callers
+ * are the paths that resolve or write a dotted name; a plain name has no
+ * segments and gives 0. */
 int ray_sym_segs(int64_t sym_id, const int64_t** out_segs) {
     if (!atomic_load_explicit(&g_sym_inited, memory_order_acquire)) return 0;
-    if (sym_id < 0 || (uint32_t)sym_id >= g_sym.str_count) return 0;
+    if (sym_id < 0) return 0;
+    sym_lock();
+    if ((uint64_t)sym_id >= g_sym.str_count) { sym_unlock(); return 0; }
     sym_segs_t s = g_sym.segments[sym_id];
+    sym_unlock();
     if (s.nsegs == 0 || !s.segs) return 0;
     if (out_segs) *out_segs = s.segs;
     return (int)s.nsegs;
@@ -1683,9 +1735,10 @@ bool ray_sym_publish_values(ray_read_budget_t* b,
         ray_read_sys_transfer(b, buckets); buckets = NULL;
     }
     if (names) {
-        ray_sys_free(g_sym.strings); ray_sys_free(g_sym.dotted);
+        ray_sys_free(g_sym.strings);
         ray_sys_free(g_sym.scanned); ray_sys_free(g_sym.segments);
-        g_sym.strings = names; g_sym.dotted = dotted;
+        sym_dotted_publish(dotted, (uint32_t)(((size_t)str_cap + 63) / 64));
+        g_sym.strings = names;
         g_sym.scanned = scanned; g_sym.segments = segments; g_sym.str_cap = str_cap;
         ray_read_sys_transfer(b, names); ray_read_sys_transfer(b, dotted);
         ray_read_sys_transfer(b, scanned); ray_read_sys_transfer(b, segments);
@@ -1721,7 +1774,7 @@ bool ray_sym_publish_values(ray_read_budget_t* b,
             }
             g_sym.segments[id].nsegs = nsegs;
             g_sym.segments[id].segs  = segs;
-            g_sym.dotted[id >> 6] |= (uint64_t)1 << (id & 63);
+            sym_dotted_set(id);
         }
         g_sym.scanned[id >> 6] |= (uint64_t)1 << (id & 63);
     }
