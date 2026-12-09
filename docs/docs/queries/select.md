@@ -818,7 +818,13 @@ with no effect that calls no function it is given (`neg`, `count`,
 is: with `G` bound by a `let` to `neg`, `(fn [] (G (sum i)))` over the
 column `[3 1 4 1]` is `[-9]`, one value, as with `neg` itself and as the
 direct call's `-9`, where it was one value per row
-([#2503](https://github.com/RayforceDB/rayforce/issues/2503)).
+([#2503](https://github.com/RayforceDB/rayforce/issues/2503)). Such a
+lambda whose calls are of pure builtins, as an alias of one is, is written
+into the query in its place the same way: with `G` bound to `distinct`,
+`(fn [] (if (> (sum i) 5) (G [7 7]) i))` takes the arm the whole column
+takes, as with `distinct` itself, where it read the `if` row by row and
+gave the column
+([#2510](https://github.com/RayforceDB/rayforce/issues/2510)).
 
 In a query (`where:`, an output, `update` or `by:`) the direct call's
 value is then read by the query's own rules: a list mixing strings and
