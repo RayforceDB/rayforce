@@ -70480,7 +70480,15 @@ static ray_t* asof_carry_recompute(ray_t* qtab, ray_t* template,
     vals->len = nslot;
     int64_t* kids = (int64_t*)ray_data(keys);
 
+    /* The carry takes the registered `last` (#2599): by its name, which
+     * the select plans as its group-last kernel, only while the name holds
+     * that builtin, as #2553's rewrites do; when a global or a frame binds
+     * `last` to anything else, by the builtin's object, which the select
+     * calls per group to the same answer. */
+    ray_t* last_fn = ray_registered_builtin(RAY_BI_LAST);
+    if (!last_fn) { if (by_vec) ray_release(by_vec); ray_release(keys); ray_release(vals); return ray_error("nyi", "asof carry: last is not registered"); }
     int64_t last_sym = ray_sym_intern("last", 4);
+    bool last_named = ray_env_get_head(last_sym) == last_fn;
     int64_t s = 0;
     ray_t* build_err = NULL;
     for (int64_t c = 0; c < ncols && !build_err; c++) {
@@ -70489,8 +70497,9 @@ static ray_t* asof_carry_recompute(ray_t* qtab, ray_t* template,
         for (int64_t k = 0; k < n_eq; k++) if (eq_names[k] == nm) { is_eq = true; break; }
         if (is_eq) continue;   /* eq keys enter the output via by: */
         if (s >= n_proj) { build_err = ray_error("schema", "asof carry: projection overflow"); break; }
-        /* (last <col>) — head + column ref are both unquoted name syms. */
-        ray_t* head = ray_sym(last_sym);
+        /* (last <col>): the head as above, the column by name. */
+        ray_t* head = last_named ? ray_sym(last_sym) : last_fn;
+        if (!last_named) ray_retain(head);
         ray_t* cref = ray_sym(nm);
         ray_t* agg  = ray_list_new(2);
         if (!head || RAY_IS_ERR(head) || !cref || RAY_IS_ERR(cref) || !agg || RAY_IS_ERR(agg)) {

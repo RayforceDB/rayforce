@@ -1,0 +1,30 @@
+;; #2599: the parted asof carry takes each key's last quote with the
+;; registered last, not by name, so rebinding `last` changes nothing; the
+;; answer is the flat in-memory asof over the same rows.
+(.sys.exec "rm -rf /tmp/rfl_asof_2599_q /tmp/rfl_asof_2599_t")
+(.db.splayed.set "/tmp/rfl_asof_2599_q/2024.01.01/quote/" (table [ID Time Bid last] (list [1 1 2] [2024.01.01D10:00:00.000000000 2024.01.01D10:00:02.000000000 2024.01.01D10:00:01.000000000] [99.0 100.5 7.0] [1 2 3])))
+(.db.splayed.set "/tmp/rfl_asof_2599_q/2024.01.02/quote/" (table [ID Time Bid last] (list [2] [2024.01.02D09:00:00.000000000] [8.0] [4])))
+(.db.splayed.set "/tmp/rfl_asof_2599_t/2024.01.02/trade/" (table [ID Time Price] (list [1 1 2] [2024.01.02D10:00:01.000000000 2024.01.02D10:00:03.000000000 2024.01.02D08:00:00.000000000] [200.0 201.0 5.0])))
+(set Pt (.db.parted.get "/tmp/rfl_asof_2599_t/" 'trade))
+(set Pq (.db.parted.get "/tmp/rfl_asof_2599_q/" 'quote))
+(set Ft (table [ID Time Price] (list [1 1 2] [2024.01.02D10:00:01.000000000 2024.01.02D10:00:03.000000000 2024.01.02D08:00:00.000000000] [200.0 201.0 5.0])))
+(set Fq (table [ID Time Bid last] (list [1 1 2 2] [2024.01.01D10:00:00.000000000 2024.01.01D10:00:02.000000000 2024.01.01D10:00:01.000000000 2024.01.02D09:00:00.000000000] [99.0 100.5 7.0 8.0] [1 2 3 4])))
+
+(at (asof-join [ID Time] (select {from: Pt}) (select {from: Pq})) 'Bid) -- [100.5 100.5 7.0]
+(at (asof-join [ID Time] (select {from: Pt}) (select {from: Pq})) 'last) -- [2 2 3]
+(at (asof-join [Time] (select {from: Pt}) (select {from: Pq})) 'Bid) -- (at (asof-join [Time] Ft Fq) 'Bid)
+
+;; `last` rebound to another builtin, then to a lambda: the same answers
+(set last first)
+(at (asof-join [ID Time] (select {from: Pt}) (select {from: Pq})) 'Bid) -- [100.5 100.5 7.0]
+(at (asof-join [ID Time] (select {from: Pt}) (select {from: Pq})) 'Bid) -- (at (asof-join [ID Time] Ft Fq) 'Bid)
+(at (asof-join [ID Time] (select {from: Pt}) (select {from: Pq})) 'last) -- [2 2 3]
+(at (asof-join [Time] (select {from: Pt}) (select {from: Pq})) 'Bid) -- (at (asof-join [Time] Ft Fq) 'Bid)
+(set last (fn [x] 0))
+(at (asof-join [ID Time] (select {from: Pt}) (select {from: Pq})) 'Bid) -- [100.5 100.5 7.0]
+(at (asof-join [Time] (select {from: Pt}) (select {from: Pq})) 'Bid) -- (at (asof-join [Time] Ft Fq) 'Bid)
+
+;; a frame binding `last`: the join inside a lambda with a parameter last
+(set last first)
+((fn [last] (at (asof-join [ID Time] (select {from: Pt}) (select {from: Pq})) 'Bid)) first) -- [100.5 100.5 7.0]
+(.sys.exec "rm -rf /tmp/rfl_asof_2599_q /tmp/rfl_asof_2599_t")
