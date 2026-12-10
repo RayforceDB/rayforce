@@ -1410,6 +1410,45 @@ static test_result_t test_in_hash(void) {
     PASS();
 }
 
+/* One atom `in` an indexed vector probes the index once, as an atom find
+ * does: present, absent, a wider int and a float needle (the float keeps
+ * the scan), over I64 and SYM. */
+static test_result_t test_in_atom_hash(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    int64_t cells[] = { 7, 5, 9, 5 };
+    ray_t* v = ray_vec_from_raw(RAY_I64, cells, 4);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(v));
+    TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_hash(&v)));
+    TEST_ASSERT_EQ_I(ray_index_kind(v), RAY_IDX_HASH);
+    int64_t ids[] = { ray_sym_intern("in_ix_b", 7), ray_sym_intern("in_ix_a", 7) };
+    ray_t* s = ray_vec_from_raw(RAY_SYM, ids, 2);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(s));
+    TEST_ASSERT_FALSE(RAY_IS_ERR(ray_index_attach_hash(&s)));
+    struct { ray_t* hay; ray_t* needle; bool want; int hits; } cs[] = {
+        { v, ray_i64(5), true, 1 }, { v, ray_i64(6), false, 1 },
+        { v, ray_i32(9), true, 1 }, { v, ray_f64(5.0), true, 0 },
+        { s, ray_sym(ids[1]), true, 1 },
+        { s, ray_sym(ray_sym_intern("in_ix_zz", 8)), false, 1 },
+    };
+    for (size_t i = 0; i < sizeof(cs) / sizeof(cs[0]); i++) {
+        uint64_t c0 = ray_idx_consults[IDX_SITE_IN], h0 = ray_idx_hits[IDX_SITE_IN];
+        ray_t* r = ray_in_fn(cs[i].needle, cs[i].hay);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == -RAY_BOOL);
+        TEST_ASSERT_FMT((r->b8 != 0) == cs[i].want, "case %zu: wrong answer", i);
+        TEST_ASSERT_FMT((int)(ray_idx_hits[IDX_SITE_IN] - h0) == cs[i].hits &&
+                        ray_idx_consults[IDX_SITE_IN] - c0 >= (uint64_t)cs[i].hits,
+                        "case %zu: index route", i);
+        ray_release(r);
+        ray_release(cs[i].needle);
+    }
+    ray_release(v);
+    ray_release(s);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
 /* A part index should keep dense unions as physical spans.  The chosen
  * blocks select 2496/4096 rows, which deliberately exceeds the hash route's
  * density guard, and exercise both full and partial morsels. */
@@ -3182,7 +3221,8 @@ cleanup:
 }
 
 /* Atom needle: the answer against an independent `want`, plus which route
- * ran -- 0 boxed fallback (or index), 1 SORTED lower_bound, 2 typed scan.
+ * ran -- 0 neither integer kernel (the index, or the scan of other pairs),
+ * 1 SORTED lower_bound, 2 same-type integer scan.
  * Borrows h and a; releases the result, owned errors included. */
 static bool sorted_find_atom_check(ray_t* h, ray_t* a, int64_t want, int route, bool indexed) {
     if (!h || !a || RAY_IS_ERR(h) || RAY_IS_ERR(a)) return false;
@@ -3528,6 +3568,7 @@ const test_entry_t idx_route_entries[] = {
     { "idx_route/sorted_marker_mutation_invalidates", test_sorted_marker_mutation_invalidates, NULL, NULL },
     { "idx_route/hash_eq_dense_dups",        test_hash_eq_dense_dups,        NULL, NULL },
     { "idx_route/in_hash",                   test_in_hash,                   NULL, NULL },
+    { "idx_route/in_atom_hash",              test_in_atom_hash,              NULL, NULL },
     { "idx_route/in_part_sym_dense",         test_in_part_sym_dense,         NULL, NULL },
     { "idx_route/eq_part_sym_dense",         test_eq_part_sym_dense,         NULL, NULL },
     { "idx_route/eq_part_sym_absent",        test_eq_part_sym_absent,        NULL, NULL },
