@@ -1,0 +1,101 @@
+;; #2567: in a select or an update, a dotted segment named like a let of
+;; the query's do, or like a parameter of a lambda written there, calls
+;; what that name holds, as the call (seg head) written in the same place,
+;; or the direct call, does; not the global of that name.
+(set d 2024.03.02)
+(set v [1 2 3])
+(set t (table [w] (list [1 2])))
+;; a let of the query's do
+(at (select {r: (do (let dd (fn [x] 42)) d.dd) from: t}) 'r) -- (at (select {r: (do (let dd (fn [x] 42)) (dd d)) from: t}) 'r)
+(at (select {r: (do (let dd count) d.dd) from: t}) 'r) -- (at (select {r: (do (let dd count) (dd d)) from: t}) 'r)
+(at (select {r: (do (let mm reverse) v.mm) from: t}) 'r) -- (at (select {r: (do (let mm reverse) (mm v)) from: t}) 'r)
+(at (update {r: (do (let dd (fn [x] 42)) d.dd) from: t}) 'r) -- [42 42]
+(at (select {r: (do (let dd (fn [x] 42)) d.dd) from: t by: w}) 'r) -- [42 42]
+(at (select {r: (do (let mm count) v.mm) from: t by: w}) 'r) -- [3 3]
+;; a binding that holds no function of one argument: undefined
+(at (select {r: (do (let dd +) d.dd) from: t}) 'r) !- name
+(at (select {r: (do (let dd (fn [x y] 1)) d.dd) from: t}) 'r) !- name
+(at (update {r: (do (let mm 5) v.mm) from: t}) 'r) !- name
+;; a parameter of a lambda written in the select or the update
+(at (select {r: ((fn [dd] d.dd) count) from: t}) 'r) -- (at (select {r: ((fn [dd] (dd d)) count) from: t}) 'r)
+(at (select {r: ((fn [mm] v.mm) count) from: t}) 'r) -- [3 3]
+(at (select {r: ((fn [mm] v.mm) reverse) from: t}) 'r) -- (at (select {r: ((fn [mm] (mm v)) reverse) from: t}) 'r)
+(at (update {r: ((fn [dd] d.dd) count) from: t}) 'r) -- [1 1]
+(at (select {r: ((fn [] (let dd count) d.dd)) from: t}) 'r) -- (at (select {r: ((fn [] (let dd count) (dd d))) from: t}) 'r)
+;; below an aggregate in such a lambda: as the same lambda named as a
+;; helper, and undefined when the parameter holds no such function
+(at (select {r: ((fn [dd] (first d.dd)) count) from: t}) 'r) -- (at (select {r: ((fn [dd] (first (dd d))) count) from: t}) 'r)
+(at (select {r: ((fn [dd] (+ w d.dd)) count) from: t}) 'r) -- [2 3]
+(set ta (table [c v] (list [2024.03.02 2024.05.05 2024.06.07 2024.08.09] [1 2 3 4])))
+(set hc (fn [dd] (count c.dd)))
+(set hs (fn [mm] (sum c.mm)))
+(set hf (fn [dd] (first c.dd)))
+(select {r: ((fn [dd] (count c.dd)) count) from: ta}) -- (select {r: (hc count) from: ta})
+(select {r: ((fn [dd] (first c.dd)) (fn [x] 42)) from: ta}) -- (select {r: (hf (fn [x] 42)) from: ta})
+(select {r: ((fn [mm] (sum c.mm)) reverse) from: ta}) -- (select {r: (hs reverse) from: ta})
+(select {r: ((fn [dd] (count c.dd)) 5) from: ta}) !- name
+(select {r: ((fn [dd] (sum c.dd)) 5) from: ta}) !- name
+(select {r: ((fn [dd] (first c.dd)) 5) from: ta}) !- name
+(select {r: ((fn [mm] (count c.mm)) +) from: ta}) !- name
+(select {r: ((fn [dd] (count c.dd)) 5) from: ta by: v}) !- name
+(update {r: ((fn [dd] (count c.dd)) 5) from: ta}) !- name
+(select {r: v from: ta where: (> ((fn [dd] (count c.dd)) 5) 0)}) !- name
+(select {r: (hc 5) from: ta}) !- name
+;; a parameter that names no segment: the accessor
+(at (select {r: ((fn [zz] (count c.dd)) 5) from: ta}) 'r) -- [4]
+(at (select {r: ((fn [zz] (first c.dd)) 5) from: ta}) 'r) -- [2]
+(at (select {r: ((fn [dd] d.dd) +) from: t}) 'r) !- name
+;; a member of the head's value, or a link, is read first, as in the walk
+(set dk {dd: 7})
+(at (select {r: (do (let dd count) dk.dd) from: t}) 'r) -- [7 7]
+(at (select {r: ((fn [dd] dk.dd) count) from: t}) 'r) -- [7 7]
+;; a head that is a column of the query's table
+(set tc (table [c] (list [2024.03.02 2024.04.05])))
+(at (select {r: (do (let dd count) c.dd) from: tc}) 'r) -- (at (select {r: (do (let dd count) (dd c)) from: tc}) 'r)
+(at (select {r: ((fn [dd] c.dd) (fn [x] 42)) from: tc}) 'r) -- (at (select {r: ((fn [dd] (dd c)) (fn [x] 42)) from: tc}) 'r)
+;; below an aggregate, and in a lambda written inside the do: as written
+(at (select {r: (do (let dd count) (first d.dd)) from: t}) 'r) -- (at (select {r: (first d.dd) from: t}) 'r)
+(at (select {r: (do (let dd count) ((fn [] d.dd))) from: t}) 'r) -- (at (select {r: d.dd from: t}) 'r)
+;; no such binding: the global accessor
+(at (select {r: (do (let zz count) d.dd) from: t}) 'r) -- [2 2]
+(at (select {r: ((fn [z] d.dd) 0) from: t}) 'r) -- [2 2]
+;; a query in a lambda's body, whose parameter or `let` the segment names
+(set tf (table [c i g] (list [2024.03.02 2024.05.05 2024.07.07] [1 2 3] ['a 'b 'a])))
+((fn [dd] (at (select {r: c.dd from: tf}) 'r)) (fn [x] 42)) -- [42 42 42]
+((fn [dd] (at (select {r: c.dd from: tf}) 'r)) count) -- ((fn [dd] (at (select {r: (dd c) from: tf}) 'r)) count)
+((fn [dd] (at (select {r: c.dd from: tf}) 'r)) reverse) -- ((fn [dd] (at (select {r: (dd c) from: tf}) 'r)) reverse)
+((fn [mm] (at (select {r: c.mm from: tf where: (> i 1)}) 'r)) (fn [x] 42)) -- [42 42]
+((fn [mm] (at (select {r: c.mm from: tf where: (> i 1)}) 'r)) count) -- ((fn [mm] (at (select {r: (mm c) from: tf where: (> i 1)}) 'r)) count)
+((fn [dd] (at (select {r: (+ 1 c.dd) from: tf}) 'r)) count) -- ((fn [dd] (at (select {r: (+ 1 (dd c)) from: tf}) 'r)) count)
+((fn [dd] (at (select {r: (first c.dd) from: tf}) 'r)) reverse) -- ((fn [dd] (at (select {r: (first (dd c)) from: tf}) 'r)) reverse)
+((fn [dd] (at (update {r: c.dd from: tf}) 'r)) (fn [x] 42)) -- [42 42 42]
+((fn [] (let dd count) (at (select {r: c.dd from: tf}) 'r))) -- ((fn [] (let dd count) (at (select {r: (dd c) from: tf}) 'r)))
+(set hq (fn [yyyy] (at (select {r: c.yyyy from: tf}) 'r)))
+(hq (fn [x] 42)) -- [42 42 42]
+(hq count) -- ((fn [yyyy] (at (select {r: (yyyy c) from: tf}) 'r)) count)
+;; on a column that has no such date part, the same
+((fn [dd] (at (select {r: i.dd from: tf}) 'r)) (fn [x] 42)) -- [42 42 42]
+((fn [dd] (at (select {r: i.dd from: tf}) 'r)) reverse) -- [3 2 1]
+;; under by:, each group's call
+((fn [dd] (at (select {r: c.dd from: tf by: g}) 'r)) count) -- ((fn [dd] (at (select {r: (dd c) from: tf by: g}) 'r)) count)
+;; a binding that holds no function of one argument: undefined
+((fn [dd] (at (select {r: c.dd from: tf}) 'r)) 5) !- name
+((fn [dd] (at (select {r: c.dd from: tf}) 'r)) +) !- name
+(at (select {r: ((fn [dd] c.dd) 5) from: tc}) 'r) !- name
+;; no such binding: the date part
+((fn [zz] (at (select {r: c.dd from: tf}) 'r)) count) -- [2 5 7]
+;; a computed from:, or one a let or a parameter names: as the plain
+;; spelling there; a computed from: is evaluated once
+((fn [dd] (at (select {r: c.dd from: (take tf 3)}) 'r)) count) -- ((fn [dd] (at (select {r: (dd c) from: (take tf 3)}) 'r)) count)
+((fn [dd] (at (select {r: c.dd from: (select {c: c from: tf where: (> i 1)})}) 'r)) count) -- ((fn [dd] (at (select {r: (dd c) from: (select {c: c from: tf where: (> i 1)})}) 'r)) count)
+((fn [dd] (let u tf) (at (select {r: c.dd from: u}) 'r)) count) -- ((fn [dd] (let u tf) (at (select {r: (dd c) from: u}) 'r)) count)
+((fn [dd u] (at (select {r: c.dd from: u}) 'r)) count tf) -- [3]
+(set nf 0)
+((fn [dd] (at (select {r: c.dd from: (do (set nf (+ nf 1)) tf)}) 'r)) (fn [x] 42)) -- [42 42 42]
+nf -- 1
+((fn [dd] (select {r: c.dd from: (+ 1 2)})) count) !- type
+;; a computed from: whose value is no table raises type, as the plain
+;; spelling does; the value is not given back to the query
+((fn [dd] (select {r: c.dd from: (take [1 2 3] 2)})) count) !- type
+((fn [dd] (select {r: (dd c) from: (take [1 2 3] 2)})) count) !- type
+((fn [dd] (select {r: c.dd from: (enlist 1)})) (fn [x] 42)) !- type

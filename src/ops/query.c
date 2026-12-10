@@ -39,6 +39,7 @@
 #include "ops/agg_engine.h"   /* agg_select_distinct — dict-linked pure-distinct path */
 #include "core/runtime.h"     /* __VM — per-thread query/eval context */
 #include "ops/rowsel.h"
+#include "ops/linkop.h"       /* ray_link_has — a dotted head read through a link (#2567) */
 #include "ops/opt.h"          /* ray_part_prune_mask — select prunes partitions before fetch */
 #include "store/col.h"      /* ray_col_want_rows — group-gather read-ahead */
 #include "store/part.h"     /* ray_null_fill — the row an empty select is probed with */
@@ -2209,9 +2210,12 @@ static __attribute__((noinline)) int64_t plan_name_intern(const char* name, int 
 enum { QH_DO = 1, QH_RUN, QH_IFCOL, QH_HA, QH_BY_KEY,
        /* 6: the binding of an in written as its twin's (#2462),
         * ray_sym_private((6 << 24) + n): no kind here takes it */
-       QH_AD = 7 };
+       QH_AD = 7,
+       /* the value of a lambda's parameter or a `let` a segment of a
+        * dotted name past the first is named like (#2567) */
+       QH_SEG = 8 };
 #define QH_SPAN ((int64_t)1 << 24)
-_Static_assert((QH_AD + 1) * QH_SPAN <= RAY_SYM_PRIVATE_HI - RAY_SYM_PRIVATE_LO,
+_Static_assert((QH_SEG + 1) * QH_SPAN <= RAY_SYM_PRIVATE_HI - RAY_SYM_PRIVATE_LO,
                "the hidden kinds' ranges stay inside the private ids");
 static inline int64_t query_hidden_id(int kind, int64_t k) {
     return ray_sym_private((int64_t)kind * QH_SPAN + (k & (QH_SPAN - 1)));
@@ -4496,6 +4500,14 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
             ray_op_t* op = ray_scan(g, ray_str_ptr(head_name));
             if (!op) return NULL;
             for (int i = 1; i < nsegs; i++) {
+                /* a segment a lambda's parameter or a `let` in scope binds
+                 * calls what it holds, as the walk does (#2559): not the
+                 * accessor its spelling names, so no node, and the
+                 * evaluator walks the name (#2567) */
+                if (cexpr_env_lookup(g, segs[i]) ||
+                    (g->cexpr_helper_depth > 0 ? ray_env_get_lexical_local_callee(segs[i])
+                                               : ray_env_get_lexical_local(segs[i])))
+                    return NULL;
                 int field = ray_temporal_field_from_sym(segs[i]);
                 if (field >= 0) {
                     op = ray_extract(g, op, field);
@@ -8213,6 +8225,16 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
             if (bindings[i].expr->type == RAY_LIST) g_form_reads++;
             ray_retain(bindings[i].expr);
             return bindings[i].expr;
+        }
+        /* a dotted name a segment of which, past the first, is named like
+         * a formal of the body: the call's walk reads the formal's value
+         * there (#2567), which no text written in place holds, so the
+         * helper is called instead, as for a call through a formal */
+        if (nb > 0 && ray_sym_is_dotted(expr->i64)) {
+            const int64_t* segs;
+            int ns = ray_sym_segs(expr->i64, &segs);
+            for (int j = 1; j < ns; j++)
+                for (int i = nb - 1; i >= 0; i--) if (bindings[i].name == segs[j]) return NULL;
         }
         /* slots: identity and a column carried as it is, never decoded */
         ray_t* source_col = named_body ? ray_table_slot(tbl, expr->i64) : NULL;
@@ -34098,6 +34120,12 @@ typedef struct {
     const int64_t* kept; int nkept; bool all_kept;
     /* the call's head being renamed: computed where the call runs (#2544) */
     bool head;
+    /* the table the query reads: a dotted name whose head is a column of
+     * it is walked where it is read (#2567) */
+    ray_t* tbl;
+    /* only the segments past the first of dotted names are renamed, and
+     * no lambda written in place is entered (query_frame_segs) */
+    bool segs_only;
 } hoist_ren_t;
 
 /* The name an entry renames reads: itself, or a dotted name's first
@@ -34115,6 +34143,18 @@ static void hoist_ren_drop(hoist_ren_t* r, int64_t sym) {
         r->from[w] = r->from[k]; r->to[w] = r->to[k]; w++;
     }
     r->n = w;
+}
+
+/* Is any segment of the dotted name `id` one of `names[0..nn)`: its first,
+ * which the walk starts from (#2549), or one past it, whose name's binding
+ * decides it (#2567)? */
+static bool hoist_dotted_names(int64_t id, const int64_t* names, int nn) {
+    const int64_t* segs;
+    int ns = ray_sym_segs(id, &segs);
+    if (ns < 2) return false;
+    for (int i = 0; i < ns; i++)
+        for (int k = 0; k < nn; k++) if (names[k] == segs[i]) return true;
+    return false;
 }
 
 /* A dotted name read below a `let` a do binds, which the do's hoist binds
@@ -34152,6 +34192,55 @@ static ray_t* hoist_rename_path(int64_t id, int64_t hid) {
     return call;
 }
 
+enum { HOIST_SEGS_MAX = 16 };
+/* A dotted name read below `let`s a do binds, some of them named like its
+ * segments past the first (#2567): args are the head's value (the first
+ * segment's `let`, or the first segment read as its own name), the dotted
+ * name's id, then pairs of a segment's index and the value of the `let`
+ * of its name.  The walk is the direct read's, each such segment deciding
+ * by that value as a `let` of its name does (ray_env_path_get_bound).  The
+ * function object is the planner's own: no program can name it. */
+static ray_t* hoist_seg_fn(ray_t** a, int64_t n) {
+    if (n < 2 || !a[0] || !a[1] || a[1]->type != -RAY_I64 || n % 2 || (n - 2) / 2 > HOIST_SEGS_MAX)
+        return ray_error("type", NULL);
+    int64_t bidx[HOIST_SEGS_MAX]; ray_t* bval[HOIST_SEGS_MAX]; int nb = 0;
+    for (int64_t i = 2; i + 1 < n; i += 2) {
+        if (!a[i] || a[i]->type != -RAY_I64) return ray_error("type", NULL);
+        bidx[nb] = a[i]->i64; bval[nb] = a[i + 1]; nb++;
+    }
+    /* no binding: no table is passed, none of which is read */
+    ray_t* v = ray_env_path_get_bound(a[0], a[1]->i64, nb ? bidx : NULL, nb ? bval : NULL, nb);
+    if (v) return v;
+    ray_t* s = ray_sym_str(a[1]->i64);   /* borrowed */
+    if (!s) return ray_error("name", "name: undefined name with no text (symbol %lld)", (long long)a[1]->i64);
+    return ray_error("name", "'%.*s' undefined", (int)ray_str_len(s), ray_str_ptr(s));
+}
+
+/* `(<hoist_seg_fn> <head> <id> <i> <hidden>...)` for the dotted name `id`,
+ * its head read as the name `head`, its segments at idx[0..nb) renamed to
+ * hn[0..nb).  Owned, or NULL on oom. */
+static ray_t* hoist_rename_segs(int64_t id, int64_t head, const int64_t* idx, const int64_t* hn, int nb) {
+    ray_t* fn = ray_fn_vary("path", RAY_FN_NONE, hoist_seg_fn);
+    ray_t* call = fn && !RAY_IS_ERR(fn) ? ray_list_new(3 + 2 * nb) : NULL;
+    ray_t* parts[3 + 2 * HOIST_SEGS_MAX];
+    int np = 0;
+    parts[np++] = fn;
+    parts[np++] = ray_sym(head);
+    parts[np++] = ray_i64(id);
+    for (int k = 0; k < nb; k++) { parts[np++] = ray_i64(idx[k]); parts[np++] = ray_sym(hn[k]); }
+    for (int i = 0; i < np && call && !RAY_IS_ERR(call); i++) {
+        if (!parts[i] || RAY_IS_ERR(parts[i])) { ray_release(call); call = NULL; break; }
+        ray_t* nx = ray_list_append(call, parts[i]);   /* a failed append leaves call */
+        if (!nx || RAY_IS_ERR(nx)) { ray_release(call); call = nx ? nx : ray_error("oom", NULL); break; }
+        call = nx;
+    }
+    /* each part made, an error (oom) too, is released here */
+    for (int i = 0; i < np; i++)
+        if (parts[i]) { if (RAY_IS_ERR(parts[i])) ray_error_free(parts[i]); else ray_release(parts[i]); }
+    if (!call || RAY_IS_ERR(call)) { if (call) ray_error_free(call); return NULL; }
+    return call;
+}
+
 /* `e` with each read of a name in `r` renamed to its hidden name.  Not the
  * name a `let` or `set` binds, not a lambda literal's parameters in its
  * body, not inside a quote; and once a form among a call's arguments (or a
@@ -34168,17 +34257,81 @@ static ray_t* hoist_rename(ray_t* e, hoist_ren_t r, int depth) {
             for (int k = 0; k < r.nkept && !kept; k++) kept = r.kept[k] == e->i64;
         }
         if (kept) { ray_retain(e); return e; }
-        for (int k = 0; k < r.n; k++)
+        for (int k = 0; k < r.n && !r.segs_only; k++)
             if (r.from[k] == e->i64) { ray_t* s = ray_sym(r.to[k]); return s ? s : ray_error("oom", NULL); }
         /* a dotted name below such a name reads through its hidden binding,
-         * not the global of the first segment (#2549) */
+         * not the global of the first segment (#2549); a segment past the
+         * first named like one decides by its binding, not by the global
+         * of its name (#2567) */
         const int64_t* segs;
-        if (ray_sym_is_dotted(e->i64) && ray_sym_segs(e->i64, &segs) >= 2)
-            for (int k = 0; k < r.n; k++)
-                if (r.from[k] == segs[0]) {
-                    ray_t* p = hoist_rename_path(e->i64, r.to[k]);
-                    return p ? p : ray_error("oom", NULL);
+        int ns;
+        if (ray_sym_is_dotted(e->i64) && (ns = ray_sym_segs(e->i64, &segs)) >= 2) {
+            int64_t hid = 0, idx[HOIST_SEGS_MAX], hn[HOIST_SEGS_MAX];
+            int nb = 0;
+            for (int k = 0; k < r.n && !r.segs_only; k++) if (r.from[k] == segs[0]) { hid = r.to[k]; break; }
+            bool over = false;
+            for (int i = 1; i < ns && !over; i++)
+                for (int k = 0; k < r.n; k++)
+                    if (r.from[k] == segs[i]) {
+                        if (nb == HOIST_SEGS_MAX) { over = true; break; }
+                        idx[nb] = i; hn[nb] = r.to[k]; nb++; break;
+                    }
+            if (over) { ray_retain(e); return e; }   /* more than the walk takes: as written */
+            /* a name of two segments whose second names a let holding a
+             * function of one argument, over a head with no member or link
+             * of that name: the walk is the call (seg head), so that call
+             * is written, read as the plain spelling is read there (#2567) */
+            if (ns == 2 && nb == 1) {
+                ray_t* f = ray_env_get(hn[0]);
+                /* a column of the query's table: a plain typed vector with
+                 * no link, whose rows hold no member; an encoded or a
+                 * parted one is walked where it is read */
+                bool col = !hid && r.tbl && tbl_has_col(r.tbl, segs[0]);
+                ray_t* hv = col ? ray_table_slot(r.tbl, segs[0]) : ray_env_get(hid ? hid : segs[0]);
+                if (col && hv && (hv->type <= 0 || hv->type == RAY_LIST || ray_table_get_col_enc(r.tbl, segs[0]) ||
+                                  table_has_parted_columns(r.tbl))) hv = NULL;
+                /* a function the call (f head) takes as the walk does: of
+                 * one argument; any other raises its arity there, where the
+                 * walk leaves the name undefined, so it is walked */
+                bool one = f && !RAY_IS_ERR(f) &&
+                    (f->type == RAY_UNARY ||
+                     (f->type == RAY_VARY && (f->aux[15] & RAY_FNQ_LOWER_UNARY)) ||
+                     (f->type == RAY_LAMBDA && LAMBDA_PARAMS(f) && ray_len(LAMBDA_PARAMS(f)) == 1));
+                if (one &&
+                    hv && !RAY_IS_ERR(hv) && !ray_is_lazy(hv) && !ray_link_has(hv) &&
+                    hv->type != RAY_DICT && hv->type != RAY_TABLE) {
+                    ray_t* call = ray_list_new(2);
+                    ray_t* a = ray_sym(hn[0]);
+                    ray_t* b = ray_sym(hid ? hid : segs[0]);
+                    if (call && !RAY_IS_ERR(call) && a && !RAY_IS_ERR(a) && b && !RAY_IS_ERR(b)) {
+                        ray_t* nx = ray_list_append(call, a);
+                        if (nx && !RAY_IS_ERR(nx)) nx = ray_list_append(call = nx, b);
+                        ray_release(a); ray_release(b);
+                        if (!nx || RAY_IS_ERR(nx)) { ray_release(call); return nx ? nx : ray_error("oom", NULL); }
+                        return nx;
+                    }
+                    if (a && !RAY_IS_ERR(a)) ray_release(a);
+                    if (b && !RAY_IS_ERR(b)) ray_release(b);
+                    if (call && !RAY_IS_ERR(call)) ray_release(call);
+                    return ray_error("oom", NULL);
                 }
+            }
+            /* the first segment read as its own name when no let binds it,
+             * as the call (seg head) reads it, unless the whole dotted name
+             * is a binding of its own, which the direct read takes */
+            if (nb > 0 && !hid && !ray_env_get(e->i64)) {
+                ray_t* p = hoist_rename_segs(e->i64, segs[0], idx, hn, nb);
+                return p ? p : ray_error("oom", NULL);
+            }
+            if (nb > 0 && hid) {
+                ray_t* p = hoist_rename_segs(e->i64, hid, idx, hn, nb);
+                return p ? p : ray_error("oom", NULL);
+            }
+            if (hid) {
+                ray_t* p = hoist_rename_path(e->i64, hid);
+                return p ? p : ray_error("oom", NULL);
+            }
+        }
         ray_retain(e); return e;
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > 256) {
@@ -34189,6 +34342,7 @@ static ray_t* hoist_rename(ray_t* e, hoist_ren_t r, int depth) {
     if (hoist_is_head(h, "quote", 5) || value_fn_head(h)) { ray_retain(e); return e; }
     r.head = false;
     int64_t from = 0;
+    if (r.segs_only && hoist_is_head(h, "fn", 2)) { ray_retain(e); return e; }
     if (hoist_is_head(h, "fn", 2) && e->len >= 2) {
         /* the parameters are the lambda's own */
         ray_t* ps = es[1];
@@ -35232,9 +35386,14 @@ static int hoist_dotted_reads(ray_t* e, const int64_t* names, int nn, int64_t* o
     if (!e || n >= cap || depth > 64) return n;
     if (e->type == -RAY_SYM) {
         if ((e->attrs & ATTR_QUOTED) || !ray_sym_is_dotted(e->i64)) return n;
-        int64_t key = hoist_ren_key(e->i64);
+        const int64_t* segs;
+        int ns = ray_sym_segs(e->i64, &segs);
         bool hit = false;
-        for (int k = 0; k < nn && !hit; k++) hit = names[k] == key;
+        for (int k = 0; k < nn && !hit && ns >= 2; k++) hit = names[k] == segs[0];
+        /* a segment past the first named like a let: walked where it is
+         * read, with that let's value (hoist_rename_segs, #2567) */
+        for (int i = 1; i < ns && hit; i++)
+            for (int k = 0; k < nn && hit; k++) hit = names[k] != segs[i];
         for (int k = 0; k < n && hit; k++) hit = out[k] != e->i64;
         if (hit) out[n++] = e->i64;
         return n;
@@ -35270,10 +35429,7 @@ static int hoist_dotted_kept(ray_t* e, const int64_t* names, int nn, int64_t* ou
     if (depth > 64) { *over = true; return n; }
     if (e->type == -RAY_SYM) {
         if (!kept || (e->attrs & ATTR_QUOTED) || !ray_sym_is_dotted(e->i64)) return n;
-        const int64_t* segs;
-        if (ray_sym_segs(e->i64, &segs) < 2) return n;
-        bool hit = false;
-        for (int k = 0; k < nn && !hit; k++) hit = names[k] == segs[0];
+        bool hit = hoist_dotted_names(e->i64, names, nn);
         for (int k = 0; k < n && hit; k++) hit = out[k] != e->i64;
         if (!hit) return n;
         if (n >= cap) { *over = true; return n; }
@@ -35303,10 +35459,7 @@ static bool hoist_has_dotted_below(ray_t* e, const int64_t* names, int nn, int d
     if (!e || depth > 64) return false;
     if (e->type == -RAY_SYM) {
         if ((e->attrs & ATTR_QUOTED) || !ray_sym_is_dotted(e->i64)) return false;
-        const int64_t* segs;
-        if (ray_sym_segs(e->i64, &segs) < 2) return false;
-        for (int k = 0; k < nn; k++) if (names[k] == segs[0]) return true;
-        return false;
+        return hoist_dotted_names(e->i64, names, nn);
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return false;
     ray_t** es = (ray_t**)ray_data(e);
@@ -35434,7 +35587,7 @@ static ray_t* hoist_do_expr(ray_t* e, hoist_ctx_t* c, int depth) {
         if (err) { for (int k = 0; k < nb; k++) ray_release(bv[k]); return err; }
         /* bound under hidden names, in the verb's scope; a value of the rows
          * as long as the kept rows stands for them over the whole table */
-        hoist_ren_t ren = { .n = 0, .kept = kept, .nkept = nkept, .all_kept = all_kept };
+        hoist_ren_t ren = { .n = 0, .kept = kept, .nkept = nkept, .all_kept = all_kept, .tbl = c->tbl };
         for (int k = 0; k < nb && !err; k++) {
             ray_t* v = bv[k];
             if (brows[k] == 1 && c->idx && !c->kept_only && (ray_is_vec(v) || v->type == RAY_LIST) && ray_len(v) == nrows_seen) {
@@ -36320,8 +36473,169 @@ static bool hoist_binds_out(int64_t kid) {
     for (int i = 0; i < g_hoist_binds.n; i++) if (g_hoist_binds.ids[i] == kid) return true;
     return false;
 }
+/* The walk of query_frame_seg_names: the names found, and the ids of the
+ * heads it does not enter. */
+typedef struct {
+    int64_t* names;   /* NULL: only asked whether there is one (n = 1) */
+    int      n;
+    bool     over;
+    int64_t  id_quote, id_fn;
+} frame_segs_t;
+
+/* The names, past a dotted name's first segment, that a select's outputs
+ * read and a lambda's parameter or a `let` in scope binds: added to
+ * w->names once each, up to HOIST_MAX_LETS (then w->over).  Not in a
+ * quote, nor in a lambda written in the query, whose frame reads them
+ * where it runs. */
+/* The segments past the first of the dotted name `id` that a lambda's
+ * parameter or a `let` binds, added to w. */
+static __attribute__((noinline)) void query_frame_seg_add(int64_t id, frame_segs_t* w) {
+    const int64_t* segs;
+    int ns = ray_sym_segs(id, &segs);
+    for (int i = 1; i < ns && !w->over; i++) {
+        if (!ray_env_has_lexical_local(segs[i])) continue;
+        if (!w->names) { w->n = 1; w->over = true; return; }
+        bool seen = false;
+        for (int k = 0; k < w->n && !seen; k++) seen = w->names[k] == segs[i];
+        if (seen) continue;
+        if (w->n == HOIST_MAX_LETS) { w->over = true; break; }
+        w->names[w->n++] = segs[i];
+    }
+}
+static void query_frame_seg_names(ray_t* e, frame_segs_t* w, int depth) {
+    if (!e) return;
+    if (e->type == -RAY_SYM) {
+        if (!(e->attrs & ATTR_QUOTED) && ray_sym_is_dotted(e->i64)) query_frame_seg_add(e->i64, w);
+        return;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return;
+    if (depth > 64) { w->over = true; return; }
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && (h->i64 == w->id_quote || h->i64 == w->id_fn)) return;
+    if (value_fn_head(h)) return;
+    /* a name read here is tested in place; a call is walked */
+    for (int64_t i = 0; i < e->len && !w->over; i++) {
+        ray_t* x = es[i];
+        if (!x) continue;
+        if (x->type == -RAY_SYM) {
+            if (!(x->attrs & ATTR_QUOTED) && ray_sym_is_dotted(x->i64)) query_frame_seg_add(x->i64, w);
+        } else if (x->type == RAY_LIST) query_frame_seg_names(x, w, depth + 1);
+    }
+}
+
+/* The select `dict` with each dotted name of its outputs whose segment past
+ * the first a lambda's parameter or a `let` in scope binds read through
+ * that binding (#2567), as the walk reads it and as the plain spelling
+ * (seg head) reads it: the binding's value is bound under a hidden name in
+ * a scope pushed here (*pushed; the verb pops it), and the name is
+ * rewritten by hoist_rename to call it.  A planner lowering the segment by
+ * its spelling, a date part, read the accessor of that name instead.  NULL
+ * when nothing is rewritten; else owned, or an error.  Not under by:, where
+ * each group's call already reads the binding, and not past the names a
+ * rename holds, left as written. */
+static __attribute__((noinline, cold))
+ray_t* query_frame_segs_rw(ray_t* keys, ray_t* vals, const int64_t* ids, bool* pushed) {
+    int64_t names[HOIST_MAX_LETS];
+    frame_segs_t w = { .names = names, .n = 0, .over = false, .id_quote = ids[0], .id_fn = ids[1] };
+    const int64_t* rid = select_clause_ids();
+    ray_t** vs = (ray_t**)ray_data(vals);
+    for (int64_t i = 0; i < vals->len; i++)
+        if (sym_cell_runtime_id(keys, i) == rid[2]) return NULL;   /* by: */
+    for (int64_t i = 0; i < vals->len; i++) {
+        int64_t k = sym_cell_runtime_id(keys, i);
+        if (!select_clause_key(rid, k)) query_frame_seg_names(vs[i], &w, 0);
+    }
+    if (w.n == 0 || w.over) return NULL;
+    /* the table: a computed from: is evaluated here, once, and the query
+     * is given its value, so a select there reads the binding too */
+    ray_t* tbl = NULL;
+    ray_t* fromv = NULL;   /* owned */
+    int64_t from_at = -1;
+    for (int64_t i = 0; i < vals->len; i++) {
+        if (sym_cell_runtime_id(keys, i) != rid[0]) continue;
+        ray_t* v = vs[i];
+        if (v && v->type == RAY_LIST && !(v->attrs & ATTR_QUOTED)) {
+            fromv = ray_eval(v);
+            if (!fromv || RAY_IS_ERR(fromv)) return fromv ? fromv : ray_error("oom", NULL);
+            /* a value that is no table is not given back to the query,
+             * which would read a list as code to evaluate again */
+            if (fromv->type != RAY_TABLE) {
+                int8_t ft = fromv->type;
+                ray_release(fromv);
+                return ray_error("type", "select: `from:` must evaluate to a table, got %s", ray_type_name(ft));
+            }
+            tbl = fromv; from_at = i;
+        } else {
+            tbl = !v || v->type == RAY_TABLE ? v
+                : v->type == -RAY_SYM && !(v->attrs & ATTR_QUOTED) ? ray_env_get(v->i64) : NULL;
+        }
+        break;
+    }
+    /* nothing to rename: as written, the from: given as its value */
+    int nn = !tbl || RAY_IS_ERR(tbl) || tbl->type != RAY_TABLE ? 0 : w.n;
+    if (nn == 0 && !fromv) return NULL;
+    ray_t* bv[HOIST_MAX_LETS];
+    for (int k = 0; k < nn; k++) {
+        bv[k] = ray_env_get_lexical_local(names[k]);   /* borrowed */
+        if (!bv[k] || RAY_IS_ERR(bv[k])) nn = 0;
+    }
+    hoist_ren_t ren = { .n = 0, .tbl = tbl, .segs_only = true };
+    ray_t* out = NULL;
+    if (nn > 0) {
+        if (ray_env_push_scope() != RAY_OK) { out = ray_env_scope_limit(); goto done; }
+        *pushed = true;
+        for (int k = 0; k < nn; k++) {
+            /* numbered per query, as the do's are: the scope pushed here
+             * holds them, and a query inside reads its own */
+            int64_t hid = query_hidden_id(QH_SEG, k);
+            ray_err_t be = ray_env_set_local_rows(hid, bv[k], 0);
+            if (be != RAY_OK) {
+                out = ray_error(ray_err_code_str(be), "select: cannot bind a hidden local (%s)", ray_err_code_str(be));
+                goto done;
+            }
+            ren.from[ren.n] = names[k]; ren.to[ren.n] = hid; ren.n++;
+        }
+    }
+    ray_t* nv = ray_list_new((int32_t)vals->len);
+    for (int64_t i = 0; i < vals->len && nv && !RAY_IS_ERR(nv); i++) {
+        int64_t k = sym_cell_runtime_id(keys, i);
+        ray_t* v = vs[i];
+        ray_t* x = i == from_at ? (ray_retain(fromv), fromv)
+                 : select_clause_key(rid, k) ? (ray_retain(v), v) : hoist_rename(v, ren, 0);
+        if (!x || RAY_IS_ERR(x)) { ray_release(nv); out = x ? x : ray_error("oom", NULL); goto done; }
+        nv = ray_list_append_take(nv, x);   /* the list holds its own ref */
+        ray_release(x);
+    }
+    if (!nv || RAY_IS_ERR(nv)) { out = nv ? nv : ray_error("oom", NULL); goto done; }
+    ray_retain(keys);
+    out = ray_dict_new(keys, nv);
+    if (!out) out = ray_error("oom", NULL);
+done:
+    if (fromv) ray_release(fromv);
+    return out;
+}
+static __attribute__((noinline, cold)) ray_t* query_frame_segs(ray_t* dict, bool* pushed) {
+    *pushed = false;
+    if (!dict || dict->type != RAY_DICT) return NULL;
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
+    static _Thread_local int64_t ids[2];
+    static _Thread_local uint64_t epoch;
+    if (epoch != ray_sym_epoch() || !epoch) {
+        ids[0] = ray_sym_intern("quote", 5);
+        ids[1] = ray_sym_intern("fn", 2);
+        epoch = ray_sym_epoch();
+    }
+    /* first only whether there is one, in any clause: most queries have none */
+    frame_segs_t w = { .names = NULL, .n = 0, .over = false, .id_quote = ids[0], .id_fn = ids[1] };
+    for (int64_t i = 0; i < vals->len && !w.over; i++) query_frame_seg_names(((ray_t**)ray_data(vals))[i], &w, 0);
+    return w.n ? query_frame_segs_rw(keys, vals, ids, pushed) : NULL;
+}
+
 static inline __attribute__((always_inline))
-ray_t* select_with_leads(ray_t** args, int64_t n, unsigned plan, const bool entry) {
+ray_t* select_with_leads_run(ray_t** args, int64_t n, unsigned plan, const bool entry) {
     ray_t* dict0 = n == 1 ? args[0] : NULL;
     bool pushed = false;
     int64_t key_names[2] = { -1, -1 };
@@ -36381,6 +36695,30 @@ ray_t* select_with_leads(ray_t** args, int64_t n, unsigned plan, const bool entr
     if (entry && scan.by && r && r->type == RAY_TABLE)
         r = select_by_cells_typed(r, dict0);
     return r;
+}
+
+/* The select with each dotted name whose segment past the first a lambda's
+ * parameter or a `let` binds read through that binding (#2567). */
+static __attribute__((noinline, cold)) ray_t* select_frame_segs(ray_t* dict, unsigned plan, bool entry) {
+    bool pushed = false;
+    ray_t* segd = query_frame_segs(dict, &pushed);
+    ray_t* r;
+    if (!segd || RAY_IS_ERR(segd)) r = segd;
+    else {
+        r = entry ? select_with_leads_run(&segd, 1, plan, true) : select_with_leads_run(&segd, 1, plan, false);
+        ray_release(segd);
+    }
+    if (pushed) ray_env_pop_scope();
+    return r;
+}
+
+static inline __attribute__((always_inline))
+ray_t* select_with_leads(ray_t** args, int64_t n, unsigned plan, const bool entry) {
+    if (RAY_UNLIKELY(n == 1 && ray_env_any_lexical_local())) {
+        ray_t* r = select_frame_segs(args[0], plan, entry);
+        if (r) return r;
+    }
+    return select_with_leads_run(args, n, plan, entry);
 }
 
 static __attribute__((noinline)) ray_t* ray_select_forms(ray_t** args, int64_t n) {
