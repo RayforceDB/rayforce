@@ -244,6 +244,27 @@ parameter around the query holding `if`, `and` or `or` is that form too
   the `do`, and one of another length is the same `length` error
   ([#2569](https://github.com/RayforceDB/rayforce/issues/2569),
   [#2571](https://github.com/RayforceDB/rayforce/issues/2571)).
+- **A `do` with an effect stays a `do`.** An effect among the earlier forms
+  keeps the `do`, and the effect runs once. In an `update` under `where:`,
+  `first` or `last` of a one-value `if` whose tests read no column reads
+  the arm it takes as the same `if` without the effect does. When that arm
+  is such a `do`, its other earlier forms literals, and its last form is a
+  written vector as long as the table (a literal, a quoted vector, a name
+  holding one that is no column, a parameter or a local even of a column's
+  name, or an inner `if` taking one), the vector is read at the rows
+  `where:` keeps: with `where: (> v 1)` keeping the last three of four
+  rows, `(first (if (> Z 0) (do (set n 1) [3 5 6 7]) (til 4)))` with `Z` 1
+  is 5. When the tests are known before the `if` runs, the arm is the one
+  they pick before the effect runs; a test with no effect may be evaluated
+  again for this, an effect never is. A last form that is a call,
+  `(set G2 [3 5 6 7])` or `(til 4)` among them, is read whole, as is a
+  `do` that keeps a `let`, a call or a name before its last form without
+  the effect, a vector of another length, and, unless each arm it may take
+  is written, an `if` whose test is not known before it runs: one the
+  planner does not judge free of effects (an `(eval …)`, say), or one of
+  an inner `if` with an effect of its own, after another effect, that is
+  not a literal
+  ([#2571](https://github.com/RayforceDB/rayforce/issues/2571)).
 - **A `let`'s value is a binding of the query.** Its provenance decides how the
   last form reads it, not its length. A value computed from the rows is
   column-like: it lines up with the selected rows, beside an aggregate, under
