@@ -546,7 +546,7 @@ Signature: `(.sys.cmd "name args")`. Parses a colon-style command name (without 
 
 Signature: `(.sys.listen port)`. Binds an IPC listener on `port` using the runtime's main poll. Returns the listener id (i64).
 
-Errors: `type` (port not an int / not parseable from string), `domain` (port outside `[1, 65535]`), `nyi` (no main loop — embedded library without a poll), `io` (`bind` failure, e.g. port already in use).
+Errors: `type` (port not an int / not parseable from string), `domain` (port outside `[1, 65535]`), `nyi` (no main loop — embedded library without a poll), `io` (`bind` failure, e.g. port already in use). On every OS a port another socket holds on the same address, or on the wildcard against a specific address in either order, is refused; a port whose previous listener just exited can be bound at once, even while its old connections are still open or in `TIME_WAIT`.
 
 ```text
 (.sys.listen 5000)
