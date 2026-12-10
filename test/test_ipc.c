@@ -51,6 +51,9 @@
 #endif
 
 #define _GNU_SOURCE
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE   /* TCP_KEEPALIVE / TCP_KEEPINTVL / TCP_KEEPCNT */
+#endif
 
 #include "test.h"
 #include "ipc_harness.h"
@@ -2966,6 +2969,71 @@ static test_result_t test_ipc_keepalive_sockopts(void) {
     ray_ipc_close(h);
 
     ray_test_server_stop(&srv);
+    PASS();
+}
+#endif
+
+/* ---- keepalive range (#2587) ------------------------------------------
+ * A budget large enough that budget/2 or budget/6 passes 32767 s sets
+ * 32767 s, the largest Linux accepts, instead of leaving the system's
+ * value in place, and the call answers 0 only when every option landed.
+ * Read back on a fresh socket wherever the options exist. */
+#ifndef RAY_OS_WINDOWS
+#include <netinet/tcp.h>
+static int ka_opt(int fd, int name) {
+    int v = -1;
+    socklen_t l = sizeof(v);
+    if (getsockopt(fd, IPPROTO_TCP, name, &v, &l) < 0) return -1;
+    return v;
+}
+
+static test_result_t test_ipc_keepalive_range(void) {
+    /* budget ms, idle s, interval s */
+    const int cases[][3] = {
+        { 1000,       1,     1     },
+        { 4000,       2,     1     },
+        { 65534000,   32767, 10922 },
+        { 65536000,   32767, 10922 },
+        { 86400000,   32767, 14400 },
+        { 196602000,  32767, 32767 },
+        { 196608000,  32767, 32767 },
+        { 2147483647, 32767, 32767 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        TEST_ASSERT(fd >= 0, "socket");
+        int rc = ray_sock_set_keepalive((ray_sock_t)fd, cases[i][0], false);
+#if defined(TCP_KEEPIDLE)
+        int idle = ka_opt(fd, TCP_KEEPIDLE);
+#elif defined(TCP_KEEPALIVE)
+        int idle = ka_opt(fd, TCP_KEEPALIVE);
+#else
+        int idle = cases[i][1];
+#endif
+#ifdef TCP_KEEPINTVL
+        int intvl = ka_opt(fd, TCP_KEEPINTVL);
+#else
+        int intvl = cases[i][2];
+#endif
+#ifdef TCP_KEEPCNT
+        int cnt = ka_opt(fd, TCP_KEEPCNT);
+#else
+        int cnt = 3;
+#endif
+        close(fd);
+        TEST_ASSERT_FMT(rc == 0, "budget %d: returned %d", cases[i][0], rc);
+        TEST_ASSERT_FMT(idle == cases[i][1], "budget %d: idle %d, want %d", cases[i][0], idle, cases[i][1]);
+        TEST_ASSERT_FMT(intvl == cases[i][2], "budget %d: interval %d, want %d", cases[i][0], intvl, cases[i][2]);
+        TEST_ASSERT_EQ_I(cnt, 3);
+    }
+
+    /* a datagram socket takes SO_KEEPALIVE and refuses the TCP options:
+     * the refusal is answered with -1, once every option was tried */
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    TEST_ASSERT(fd >= 0, "socket");
+    int rc = ray_sock_set_keepalive((ray_sock_t)fd, 60000, false);
+    close(fd);
+    TEST_ASSERT_EQ_I(rc, -1);
     PASS();
 }
 #endif
@@ -6449,6 +6517,9 @@ const test_entry_t ipc_entries[] = {
     { "ipc/open_opts/keepalive_parse",     test_ipc_open_opts_keepalive_parse,      ipc_setup, ipc_teardown },
 #if defined(__linux__)
     { "ipc/keepalive_sockopts",            test_ipc_keepalive_sockopts,             ipc_setup, ipc_teardown },
+#endif
+#ifndef RAY_OS_WINDOWS
+    { "ipc/keepalive_range",               test_ipc_keepalive_range,                NULL,      NULL },
 #endif
 #ifndef RAY_OS_WINDOWS
     { "ipc/send_deadline/expires",         test_ipc_send_deadline_expires,          ipc_setup, ipc_teardown },

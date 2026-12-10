@@ -83,7 +83,10 @@ ray_err_t  ray_sock_set_nonblocking(ray_sock_t s);
  * budget_ms > 0 turns on kernel keepalive tuned so that a silent peer is
  * declared dead about budget_ms after the last thing it sent: the first
  * probe goes out at budget_ms/2 of idle, then three more at budget_ms/6
- * (whole seconds, at least 1 each — the kernel's granularity).  Keepalive
+ * (whole seconds, at least 1 each — the kernel's granularity — and at
+ * most RAY_SOCK_KEEPALIVE_MAX_S each, the largest Linux accepts: from a
+ * budget of 65,534,000 ms the first probe waits 32767 s, and from
+ * 196,602,000 ms so does each later one).  Keepalive
  * only probes while nothing is in flight, so a live peer that is merely
  * slow to read or to answer is never affected.
  *
@@ -93,9 +96,10 @@ ray_err_t  ray_sock_set_nonblocking(ray_sock_t s);
  * flight, but it fires on a live peer that stops reading for budget_ms
  * too (a zero receive window), so it is opt-in only.
  *
- * budget_ms <= 0 turns keepalive off.  Best-effort: an option the
- * platform lacks is skipped.  Returns 0, or -1 if keepalive itself could
- * not be enabled. */
+ * budget_ms <= 0 turns keepalive off.  An option the platform lacks is
+ * skipped.  Every option is tried; returns 0, or -1 if the system refuses
+ * any option it has (the others are still set). */
+#define RAY_SOCK_KEEPALIVE_MAX_S 32767
 int        ray_sock_set_keepalive(ray_sock_t s, int budget_ms, bool user_timeout);
 ray_err_t  ray_sock_set_blocking(ray_sock_t s);
 

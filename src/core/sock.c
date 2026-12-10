@@ -170,36 +170,43 @@ int ray_sock_set_keepalive(ray_sock_t s, int budget_ms, bool user_timeout)
         return -1;
     if (!on) return 0;
 
+    /* Linux refuses TCP_KEEPIDLE and TCP_KEEPINTVL above 32767 s, and a
+     * refused option would leave the system's value in place (#2587). */
     int idle  = budget_ms / 2000;       /* seconds */
     int intvl = budget_ms / 6000;
     int cnt   = 3;
     if (idle  < 1) idle  = 1;
     if (intvl < 1) intvl = 1;
+    if (idle  > RAY_SOCK_KEEPALIVE_MAX_S) idle  = RAY_SOCK_KEEPALIVE_MAX_S;
+    if (intvl > RAY_SOCK_KEEPALIVE_MAX_S) intvl = RAY_SOCK_KEEPALIVE_MAX_S;
+    /* Every option is tried, and a refused one is reported at the end:
+     * one the system refuses leaves the others set. */
+    int rc = 0;
 #if defined(TCP_KEEPIDLE)
-    setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, (const char*)&idle, sizeof(idle));
+    if (setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, (const char*)&idle, sizeof(idle)) < 0) rc = -1;
 #elif defined(TCP_KEEPALIVE)            /* macOS spelling */
-    setsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE, (const char*)&idle, sizeof(idle));
+    if (setsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE, (const char*)&idle, sizeof(idle)) < 0) rc = -1;
 #endif
 #ifdef TCP_KEEPINTVL
-    setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, (const char*)&intvl, sizeof(intvl));
+    if (setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, (const char*)&intvl, sizeof(intvl)) < 0) rc = -1;
 #endif
 #ifdef TCP_KEEPCNT
-    setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, (const char*)&cnt, sizeof(cnt));
+    if (setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, (const char*)&cnt, sizeof(cnt)) < 0) rc = -1;
 #endif
 
     if (user_timeout) {
 #if defined(TCP_USER_TIMEOUT)
         unsigned int ut = (unsigned int)budget_ms;
-        setsockopt(s, IPPROTO_TCP, TCP_USER_TIMEOUT, (const char*)&ut, sizeof(ut));
+        if (setsockopt(s, IPPROTO_TCP, TCP_USER_TIMEOUT, (const char*)&ut, sizeof(ut)) < 0) rc = -1;
 #elif defined(TCP_RXT_CONNDROPTIME)     /* macOS */
         int ut = budget_ms < 1000 ? 1 : budget_ms / 1000;
-        setsockopt(s, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, (const char*)&ut, sizeof(ut));
+        if (setsockopt(s, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, (const char*)&ut, sizeof(ut)) < 0) rc = -1;
 #elif defined(TCP_MAXRT)                /* Windows */
         int ut = budget_ms < 1000 ? 1 : budget_ms / 1000;
-        setsockopt(s, IPPROTO_TCP, TCP_MAXRT, (const char*)&ut, sizeof(ut));
+        if (setsockopt(s, IPPROTO_TCP, TCP_MAXRT, (const char*)&ut, sizeof(ut)) < 0) rc = -1;
 #endif
     }
-    return 0;
+    return rc;
 }
 
 /* Connect an already-created socket `fd` to one resolved address.  With
