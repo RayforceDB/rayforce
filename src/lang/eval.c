@@ -571,6 +571,8 @@ static inline bool fn_is_restricted(ray_t* fn_obj) {
     return __VM->restricted && (fn_obj->attrs & RAY_FN_RESTRICTED) && !ray_fn_restricted_named(fn_obj);
 }
 
+bool ray_fn_refused(ray_t* fn) { return fn_is_restricted(fn); }
+
 /* A lambda the server marked with .sys.trust, called by restricted code:
  * its body runs with the restriction lifted, isolated from the caller's
  * scope frames and query.  call_lambda_impl lifts and isolates it, and

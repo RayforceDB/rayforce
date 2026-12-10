@@ -30,6 +30,7 @@
 #include "ops/linkop.h"
 #include "ops/ops.h"       /* ray_is_lazy, ray_lazy_materialize — lazy captures */
 #include "lang/eval.h"     /* ray_in_eval_fn, ray_not_in_fn: the member names */
+#include "lang/internal.h" /* call_fn1, ray_fn_refused: an accessor segment's call */
 #include "mem/sys.h"
 #include "table/table.h"   /* ray_table_slot: a helper frame's columns */
 #include "mem/heap.h"   /* the cell marks: RAY_ATTR_STR_CELL and its kin */
@@ -1306,10 +1307,24 @@ RAY_INLINE ray_t* env_walk_path(ray_t* v, const int64_t* segs, int n) {
             if (g && env_fn_takes_one(g)) fn = g;
         }
         if (fn) {
-            ray_t* r = fn->type == RAY_UNARY ? ((ray_unary_fn)(uintptr_t)fn->i64)(v)
-                                             : ((ray_vary_fn)(uintptr_t)fn->i64)(&v, 1);
+            /* The evaluator's call path: a builtin a restricted session may
+             * not call is refused here as it is in (f v), a lazy value is
+             * materialised for a builtin that does not take one, and an
+             * atomic builtin maps over a collection.  A unary builtin with
+             * none of those to do is the plain call call_fn1 itself makes,
+             * made here without its setup (it runs once per row in a
+             * select).  The refusal is the answer; any other error leaves
+             * the segment undefined, as before. */
+            ray_t* r;
+            if (fn->type == RAY_UNARY && !(fn->attrs & RAY_FN_RESTRICTED) &&
+                (v->type < 0 ||   /* an atom: neither lazy nor a collection */
+                 (!ray_is_lazy(v) && !((fn->attrs & RAY_FN_ATOMIC) && is_collection(v)))))
+                r = ((ray_unary_fn)(uintptr_t)fn->i64)(v);   /* what call_fn1 calls for these */
+            else
+                r = call_fn1(fn, v);
             if (fresh) ray_release(v);
-            if (!r || RAY_IS_ERR(r)) return NULL;
+            if (r && RAY_IS_ERR(r) && ray_fn_refused(fn)) return r;
+            if (!r || RAY_IS_ERR(r)) { if (r) ray_error_free(r); return NULL; }
             v = r;
             fresh = true;
             continue;
