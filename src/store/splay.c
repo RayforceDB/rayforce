@@ -1006,14 +1006,15 @@ static int64_t splay_path_extra(const char* path) {
 #endif
 }
 
-/* The longest name a column's files take after dir: the file itself, its
- * .tmp (generations 0 and 1), a streamed (parted) column's
- * .stream-<name>.pool, a linked column's .link.tmp (written only while the
- * path is one byte shorter than the buffer allows) and a per-column
- * symfile's .tmp. */
+/* The longest name a column's files take after dir: the file itself and
+ * its .tmp (every generation writes one, the compressed too), a streamed
+ * (parted) column's .stream-<name>.pool, or its .stream-<name>.col.g2 when
+ * it is compressed (generation 2),
+ * a linked column's .link.tmp (written only while the path is one byte
+ * shorter than the buffer allows) and a per-column symfile's .tmp. */
 static size_t splay_col_path_need(ray_t* col, size_t len, uint8_t gen, bool sym_col) {
     bool streamed = splay_slot_parted(col);
-    size_t need = streamed ? len + 14 : gen != 2 ? len + 5 : len + 1;
+    size_t need = streamed ? (gen == 2 ? len + 16 : len + 14) : len + 5;
     if (!streamed && gen != 2 && col && !RAY_IS_ERR(col) &&
         (col->type == RAY_I32 || col->type == RAY_I64) &&
         (col->attrs & RAY_ATTR_HAS_LINK) && need < len + 11)
@@ -2108,7 +2109,9 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
                         "symfile %s: unreadable or invalid (bad magic, torn "
                         "record, or missing \"\" at position 0)", spath);
                 }
-            } else if (errno != ENOENT) {
+            } else if (errno != ENOENT && errno != ENAMETOOLONG) {
+                /* a path longer than the system takes names no file: a save
+                 * leaves no symfile there (macOS takes 1023 bytes) */
                 ray_release(schema);
                 ray_release(tbl);
                 return ray_error("io", "symfile %s: cannot stat", spath);

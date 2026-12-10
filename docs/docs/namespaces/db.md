@@ -267,10 +267,10 @@ A path argument of `.db.splayed.set`, `.db.splayed.append`, `.db.splayed.get`, `
 
 A save builds longer paths under its directory, and each of them must fit in 1023 bytes too. So the longest directory a save takes is 1023 bytes less the longest name it writes there. For a column of an `L`-byte name, that name is:
 
-- `/<column>.tmp` (`L` + 5), or `/<column>` (`L` + 1) for a compressed (generation-2) file;
+- `/<column>.tmp` (`L` + 5), compressed (generation-2) or not;
 - `/<column>.link.tmp` (`L` + 11) for a linked column;
 - `/.<column>.sym.tmp` (`L` + 10) for a `SYM` column with its own symbol file (`{symfile: 'column}`);
-- `/.stream-<column>.pool` (`L` + 14) for a column written a segment at a time: every column of a parted table, and every column of an append to a table already there.
+- `/.stream-<column>.pool` (`L` + 14) for a column written a segment at a time: every column of a parted table, and every column of an append to a table already there; `/.stream-<column>.col.g2` (`L` + 16) when that column is compressed.
 
 The longest also counts `/.write.lock` (12) and `/.d.tmp` (7). A save over a table already there, and an append to one, writes into a new generation, `dir/.generations/g-<time>-<pid>-<n>`. There the longest name, or `/.current.tmp` (13) if longer, comes after the generation's own name, about 35 bytes more. With a 20-byte column name, a first save takes a directory of up to 998 bytes, and a save over that table up to about 963.
 
