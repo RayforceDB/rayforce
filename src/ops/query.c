@@ -37692,6 +37692,7 @@ static ray_t* parted_flatten_read_cols(ray_t* dict, ray_t* tbl, bool keep_unread
 /* The free vectors read as rows, each a private column, and the output
  * aliases in scope (a select's earlier outputs), which name no free
  * vector. */
+#define FV_ARM_MAX 16   /* fv_cols_t.arm */
 typedef struct {
     ray_t*         vecs;     /* LIST of the vectors, or NULL */
     ray_t*         names;    /* I64 vector of their private ids, or NULL */
@@ -37710,6 +37711,23 @@ typedef struct {
      * the function a free vector of another length than the rows is read
      * through, where it was the length error (#2360) */
     ray_t*         agg_vf;
+    /* under by:, a vector written as the last form of a do that is a live
+     * arm of an if is read where the do is, as the same form without its
+     * statements reads it (#2555) */
+    bool           by;
+    /* the if arms entered, innermost last: a do arm that is live (arm_live)
+     * or an arm that is not, inside which every do keeps its old route;
+     * past FV_ARM_MAX every do keeps it */
+    ray_t*         arm[FV_ARM_MAX];
+    bool           arm_live[FV_ARM_MAX];
+    int            n_arm;
+    bool           by_off;
+    /* an update by: reads a count of such an if by another route than the
+     * select: there a do keeps its old route, the refusal (#2555, #2563);
+     * as does a do beside an arm of another type, which the form without
+     * the effect types by both arms.  in_count: the counts entered. */
+    bool           upd;
+    int            in_count;
 } fv_cols_t;
 
 static void fv_cols_free(fv_cols_t* fc) {
@@ -37954,6 +37972,116 @@ static ray_t* fv_vec_value_fn(ray_t* x) {
     return x;
 }
 
+/* Is `t` the literal bool `v`, written so? */
+static bool fv_lit_bool(ray_t* t, bool v) {
+    return t && t->type == -RAY_BOOL && !(t->attrs & ATTR_QUOTED) && (t->b8 != 0) == v;
+}
+/* Is element `i` of the if `e` an arm its literal tests never take: one
+ * whose test is false, or one after a test that is true? */
+static bool fv_if_arm_dead(ray_t* e, int64_t i) {
+    ray_t** el = (ray_t**)ray_data(e);
+    bool is_else = (i & 1) == 1 && i == e->len - 1;
+    if (i < 2 || ((i & 1) == 1 && !is_else)) return false;      /* a test */
+    if (!is_else && fv_lit_bool(el[i - 1], false)) return true;
+    for (int64_t j = 1; j < (is_else ? i : i - 1); j += 2)
+        if (fv_lit_bool(el[j], true)) return true;
+    return false;
+}
+
+/* The type of the values an if's arm `a` gives, as written: a literal, a
+ * global's value, a do's last form; 0 when only running it tells. */
+static int8_t fv_type_abs(int8_t t) { return t < RAY_UNARY ? (int8_t)(t < 0 ? -t : t) : 0; }
+static int8_t fv_arm_type(ray_t* a, int depth) {
+    if (!a || depth > 32) return 0;
+    if (a->type == -RAY_SYM) {
+        if (a->attrs & ATTR_QUOTED) return -RAY_SYM;
+        if (ray_env_has_lexical_local(a->i64)) return 0;
+        ray_t* g = ray_env_get_global(a->i64);
+        return g && !RAY_IS_ERR(g) && g->type != RAY_LIST ? fv_type_abs(g->type) : 0;
+    }
+    if (a->type != RAY_LIST) return fv_type_abs(a->type);
+    if ((a->attrs & ATTR_QUOTED) || a->len < 2) return 0;
+    if (walk_head_form(((ray_t**)ray_data(a))[0]) == (const void*)ray_do_fn)
+        return fv_arm_type(((ray_t**)ray_data(a))[a->len - 1], depth + 1);
+    return 0;
+}
+
+/* Does an arm of the if `e` other than element `i` give values of
+ * another type than arm `i` (both known)? */
+static bool fv_arm_types_differ(ray_t* e, int64_t i) {
+    int8_t ti = fv_arm_type(((ray_t**)ray_data(e))[i], 0);
+    if (!ti) return false;
+    for (int64_t j = 2; j < e->len; j++) {
+        bool arm = (j & 1) == 0 || j == e->len - 1;
+        if (!arm || j == i) continue;
+        int8_t tj = fv_arm_type(((ray_t**)ray_data(e))[j], 0);
+        if (tj && tj != ti) return true;
+    }
+    return false;
+}
+
+/* The by: reading of a do's value (#2555), out of line and with its state
+ * in `fc`: fv_subst's frame recurses as deep as the expression. */
+static bool fv_by_count(ray_t* e, const fv_cols_t* fc) {
+    if (!fc->by) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    return fc->upd && is_agg_expr(e) && el[0] && el[0]->type == -RAY_SYM &&
+           resolve_agg_opcode(el[0]->i64) == OP_COUNT;
+}
+/* On entering and leaving the call `e`: the counts an update by: is in. */
+static __attribute__((noinline)) void fv_by_enter(ray_t* e, fv_cols_t* fc) {
+    if (fv_by_count(e, fc)) fc->in_count++;
+}
+static __attribute__((noinline)) void fv_by_leave(ray_t* e, fv_cols_t* fc) {
+    if (fv_by_count(e, fc)) fc->in_count--;
+}
+
+/* Is argument `i` of the call `e`, read as rows, read as rows for the by:
+ * reading: the last form, a vector written, of a do that is itself a live
+ * arm of an if (#2555).  Such an arm is one whose if has only tests that
+ * are literals or hold an aggregate of the group, that the literal tests
+ * may take, and beside no arm of another type.  Before an arm of an if
+ * read as rows, a live do arm is marked as such, and an arm that is not
+ * live (a test that is the same for every group, (< 0 1), whose arms the
+ * evaluator reads whole; an arm the literal tests never take) is marked
+ * as one inside which every do keeps its old route.  A do anywhere else,
+ * nested deeper in an arm, keeps it too. */
+static __attribute__((noinline)) bool fv_by_arg(ray_t* e, int64_t i, bool rows, fv_cols_t* fc) {
+    if (!fc->by || !rows) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    const void* cf = walk_head_form(el[0]);
+    if (cf && e->len >= 3 && i >= 2 && ray_is_cond_fn(cf)) {
+        if (!el[i] || ((i & 1) && i != e->len - 1)) return false;   /* a test */
+        bool is_do = el[i]->type == RAY_LIST && el[i]->len >= 2 &&
+                     walk_head_form(((ray_t**)ray_data(el[i]))[0]) == (const void*)ray_do_fn;
+        bool tests = true;
+        for (int64_t j = 1; j + 1 < e->len && tests; j += 2)
+            tests = (el[j] && el[j]->type == -RAY_BOOL && !(el[j]->attrs & ATTR_QUOTED)) ||
+                    select_fallback_has_agg(el[j]);
+        bool live = tests && !fv_if_arm_dead(e, i);
+        if (live && !is_do) return false;
+        if (fc->n_arm < FV_ARM_MAX) {
+            fc->arm[fc->n_arm] = el[i];
+            fc->arm_live[fc->n_arm++] = live && !fv_arm_types_differ(e, i);
+        } else fc->by_off = true;
+        return false;
+    }
+    if (cf != (const void*)ray_do_fn || i != e->len - 1 || fc->by_off || (fc->upd && fc->in_count) ||
+        fc->n_arm == 0 || fc->arm[fc->n_arm - 1] != e) return false;
+    for (int k = 0; k < fc->n_arm; k++) if (!fc->arm_live[k]) return false;
+    /* only a vector written as the do's last form: a name, or a form
+     * reading one, is read when the statements before it have run */
+    ray_t* last = el[i];
+    return last && ray_is_vec(last) && last->type != RAY_LIST && !(last->attrs & ATTR_QUOTED);
+}
+/* After argument `i`: its mark, if any, is done. */
+static __attribute__((noinline)) void fv_by_after(ray_t* e, int64_t i, fv_cols_t* fc) {
+    if (!fc->by) return;
+    if (fc->n_arm > 0 && fc->arm[fc->n_arm - 1] == ((ray_t**)ray_data(e))[i]) fc->n_arm--;
+}
+
+static ray_t* fv_subst(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc);
+
 /* The aggregate call `e`, whose arguments read no row (fv_agg_scan) and
  * hold a free vector of another length than the table's rows, walked as
  * fv_subst walks it, with each such vector it reads as rows, where it was
@@ -37962,7 +38090,6 @@ static ray_t* fv_vec_value_fn(ray_t* x) {
  * (sum (til 2)) (#2360).  NULL when `e` is no such call, or when the walk
  * changes nothing; it keeps its route.  Over no row nothing is read, as
  * before. */
-static ray_t* fv_subst(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc);
 static ray_t* fv_agg_direct(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
     int64_t nr = ray_table_nrows(tbl);
     if (nr <= 0 || fc->agg_vf) return NULL;
@@ -38095,12 +38222,16 @@ static ray_t* fv_subst(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
                   (hfn && hfn->type == RAY_VARY && fn_is_fold((const void*)(uintptr_t)hfn->i64)) ||
                   (hfn && hfn->type == RAY_BINARY && (void*)(uintptr_t)hfn->i64 == (void*)ray_filter_fn)))
         fc->proj = false;
+    fv_by_enter(e, fc);
     for (int64_t i = 1; i < e->len; i++) {
-        bool r = fv_arg_rows(e, i, tbl, rows, hfn) || (json_path && i == 2) ||
+        /* first: it marks the dos the by: reading leaves */
+        bool r = fv_by_arg(e, i, rows, fc) ||
+                 fv_arg_rows(e, i, tbl, rows, hfn) || (json_path && i == 2) ||
                  (rows && !hfn && fv_helper_arg_rows(e, i, tbl)) ||   /* #1760 */
                  (rows_fn && ray_fn_row_arg(fv_head_fn(e), e->len - 1, i));
         ray_t* c = fv_subst(el[i], tbl, r, fc);
-        if (!c || RAY_IS_ERR(c)) { fc->proj = proj0; if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
+        fv_by_after(e, i, fc);
+        if (!c || RAY_IS_ERR(c)) { fc->proj = proj0; fv_by_leave(e, fc); if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
         if (!out && c == el[i]) { ray_release(c); continue; }
         if (!out) {
             out = ray_list_new(e->len);
@@ -38108,9 +38239,10 @@ static ray_t* fv_subst(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
         }
         if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, c);
         ray_release(c);
-        if (!out || RAY_IS_ERR(out)) { fc->proj = proj0; return out ? out : ray_error("oom", NULL); }
+        if (!out || RAY_IS_ERR(out)) { fc->proj = proj0; fv_by_leave(e, fc); return out ? out : ray_error("oom", NULL); }
     }
     fc->proj = proj0;
+    fv_by_leave(e, fc);
     if (!out) { ray_retain(e); return e; }
     out->attrs = e->attrs;
     return out;
@@ -38695,7 +38827,7 @@ static ray_t* fv_bind_ex(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work, un
     ray_t* al_hdr = NULL;
     int64_t* al = (int64_t*)scratch_alloc(&al_hdr, (size_t)(nd > 0 ? nd : 1) * sizeof(int64_t));
     if (!al) return ray_error("oom", NULL);
-    fv_cols_t fc = { .aliases = al };
+    fv_cols_t fc = { .aliases = al, .by = dict_get(dict, "by") != NULL, .upd = !aliases };
     ray_t* engine = NULL;
     ray_t* err = NULL;
     upd_in_gate_t in_gate;   /* member by member: `atoms` is written before it is read */
