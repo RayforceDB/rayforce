@@ -912,29 +912,29 @@ static const char* client_run(bool restricted, const char* body) {
     ray_poll_set_restricted(poll, restricted);
     int64_t id = ray_ipc_listen(poll, 0);
     if (id < 0) return NULL;
-    char base[200], path[300], cmd[1000];
-    snprintf(base, sizeof base, "%s", ray_test_tmp("/tmp/ipc_client"));
-    snprintf(path, sizeof path, "%s.done", base);
+    char base[1024], path[1024], cmd[1024];
+    TEST_PATHF(base, "%s", ray_test_tmp("/tmp/ipc_client"));
+    TEST_PATHF(path, "%s.done", base);
     remove(path);
-    snprintf(path, sizeof path, "%s.rfl", base);
+    TEST_PATHF(path, "%s.rfl", base);
     FILE* f = fopen(path, "w");
     if (!f) return NULL;
     fprintf(f, "(set P \"127.0.0.1:%u\")\n%s\n", (unsigned)get_listen_port((ray_sock_t)ray_poll_get(poll, id)->fd), body);
     fclose(f);
-    snprintf(cmd, sizeof cmd, "(./rayforce %s.rfl </dev/null >%s.out 2>&1; touch %s.done) &", base, base, base);
+    TEST_PATHF(cmd, "(./rayforce %s.rfl </dev/null >%s.out 2>&1; touch %s.done) &", base, base, base);
     if (system(cmd) != 0) return NULL;
-    snprintf(path, sizeof path, "%s.done", base);
+    TEST_PATHF(path, "%s.done", base);
     for (int i = 0; i < 3000 && access(path, F_OK) != 0; i++) ray_poll_run_for(poll, 10);
     bool done = access(path, F_OK) == 0;
     ray_poll_run_for(poll, 0);
     ray_poll_deregister(poll, id);
     remove(path);
-    snprintf(path, sizeof path, "%s.out", base);
+    TEST_PATHF(path, "%s.out", base);
     f = fopen(path, "r");
     text[f ? fread(text, 1, sizeof text - 1, f) : 0] = 0;
     if (f) fclose(f);
     remove(path);
-    snprintf(path, sizeof path, "%s.rfl", base);
+    TEST_PATHF(path, "%s.rfl", base);
     remove(path);
     return done ? text : NULL;
 }
@@ -1007,8 +1007,8 @@ static test_result_t test_ipc_restricted_trusted_verb(void) {
 #if !defined(RAY_OS_WINDOWS)
     static const char dir[] = "/tmp/ipc_trust_srv", dir2[] = "/tmp/ipc_trust_peer";
     uint16_t peer = serve_server(dir2);
-    char boot[300];
-    snprintf(boot, sizeof boot, "%s", ray_test_tmp("/tmp/ipc_trust_boot.rfl"));
+    char boot[1024];
+    TEST_PATHF(boot, "%s", ray_test_tmp("/tmp/ipc_trust_boot.rfl"));
     FILE* f = fopen(boot, "w");
     TEST_ASSERT_NOT_NULL(f);
     fprintf(f,
@@ -1383,9 +1383,9 @@ static test_result_t test_ipc_send_large_compressible(void) {
  */
 /* Drop a journal's <base>.log / <base>.qdb pair (no shell). */
 static void ipc_rm_journal(const char* jbase) {
-    char path[256];
-    snprintf(path, sizeof(path), "%s.log", jbase); (void)remove(path);
-    snprintf(path, sizeof(path), "%s.qdb", jbase); (void)remove(path);
+    char path[1024];
+    TEST_PATHF(path, "%s.log", jbase); (void)remove(path);
+    TEST_PATHF(path, "%s.qdb", jbase); (void)remove(path);
 }
 
 static test_result_t test_ipc_journal_path(void) {
@@ -1485,8 +1485,8 @@ static test_result_t j1006_run(void) {
 
     /* .log.replay of the same file */
     j1006_boot();
-    char q[512];
-    snprintf(q, sizeof q, "(.log.replay \"%s.log\")", jbase);
+    char q[1024];
+    TEST_PATHF(q, "(.log.replay \"%s.log\")", jbase);
     ray_t* rr = ray_eval_str(q);
     if (rr && RAY_IS_ERR(rr)) ray_error_free(rr); else if (rr) ray_release(rr);
     ray_t* rep = j1006_state();
@@ -1658,8 +1658,8 @@ static test_result_t test_ipc_journal_async_requests(void) {
     /* .log.replay_report: one entry per request, eight, of which the
      * unparsable post is the one evaluation error, as it was live */
     j1608_boot();
-    char q[512];
-    snprintf(q, sizeof q, "(.log.replay_report \"%s.log\")", jbase);
+    char q[1024];
+    TEST_PATHF(q, "(.log.replay_report \"%s.log\")", jbase);
     ray_t* rep = j1608_eval(q);
     TEST_ASSERT_TRUE(rep && !RAY_IS_ERR(rep));
     ray_t* ent = ray_dict_get(rep, ray_sym(ray_sym_intern("entries", 7)));
@@ -1717,8 +1717,8 @@ static test_result_t test_ipc_journal_async_off(void) {
     TEST_ASSERT_EQ_I(ray_journal_close(), RAY_OK);
 
     j1608_boot();
-    char q[512];
-    snprintf(q, sizeof q, "(.log.replay_report \"%s.log\")", jbase);
+    char q[1024];
+    TEST_PATHF(q, "(.log.replay_report \"%s.log\")", jbase);
     ray_t* rep = j1608_eval(q);
     ray_t* ent = rep && !RAY_IS_ERR(rep) ? ray_dict_get(rep, ray_sym(ray_sym_intern("entries", 7))) : NULL;
     ray_t* errs = rep && !RAY_IS_ERR(rep) ? ray_dict_get(rep, ray_sym(ray_sym_intern("eval_errors", 11))) : NULL;
@@ -1765,8 +1765,8 @@ static test_result_t test_ipc_journal_async_restricted(void) {
     bool off = j1608_posts(0);
     TEST_ASSERT_EQ_I(ray_journal_close(), RAY_OK);
     TEST_ASSERT_TRUE(off);
-    char q[512];
-    snprintf(q, sizeof q, "(.log.replay_report \"%s.log\")", jbase);
+    char q[1024];
+    TEST_PATHF(q, "(.log.replay_report \"%s.log\")", jbase);
     ray_t* rep = j1608_eval(q);
     ray_t* ent = rep && !RAY_IS_ERR(rep) ? ray_dict_get(rep, ray_sym(ray_sym_intern("entries", 7))) : NULL;
     ray_t* errs = rep && !RAY_IS_ERR(rep) ? ray_dict_get(rep, ray_sym(ray_sym_intern("eval_errors", 11))) : NULL;
@@ -4827,11 +4827,11 @@ static uint16_t serve_server_urg_blocked(const char* dir, pid_t* pid_out) {
     *pid_out = -1;
     /* log has room for any path plus its suffix, and cmd for the path plus
      * the command around it: none of them can truncate */
-    char path[512], log[sizeof path + sizeof "/server.log"], cmd[sizeof path + 64];
-    if ((size_t)snprintf(path, sizeof path, "%s", ray_test_tmp(dir)) >= sizeof path) return 0;
+    char path[1024], log[sizeof path + sizeof "/server.log"], cmd[sizeof path + 64];
+    if ((size_t)TEST_PATHF(path, "%s", ray_test_tmp(dir)) >= sizeof path) return 0;
     ray_test_rm_rf(path);
     if (ray_test_mkdir_p(path) != 0) return 0;
-    snprintf(log, sizeof log, "%s/server.log", path);
+    TEST_PATHF(log, "%s/server.log", path);
     for (int attempt = 0; attempt < 5; attempt++) {
         FILE* pf = popen("test/serve.sh --port", "r");
         unsigned port = 0;
@@ -4855,7 +4855,7 @@ static uint16_t serve_server_urg_blocked(const char* dir, pid_t* pid_out) {
             execl("./rayforce", "./rayforce", "-p", portstr, (char*)NULL);
             _exit(127);
         }
-        snprintf(cmd, sizeof cmd, "test/serve.sh --tie %ld %s", (long)pid, path);
+        TEST_PATHF(cmd, "test/serve.sh --tie %ld %s", (long)pid, path);
         if (system(cmd) != 0) { /* the kill below still stops it */ }
         /* Up once it answers the handshake; gone (the port was taken
          * meanwhile, or the mask did not take) and another port is tried. */
@@ -5084,11 +5084,11 @@ static test_result_t scoped_cancel_run(const char* dir, bool ctrl_c) {
     uint16_t pport = serve_server(dir);
     int64_t h = pport ? connect_retry(pport) : -1;
     ray_sock_t x = wire_connect(sport);
-    char buf[256], p_run[256], s_run[256];
+    char buf[256], p_run[1024], s_run[1024];
     snprintf(buf, sizeof buf, "%s_p_running", dir);
-    snprintf(p_run, sizeof p_run, "%s", ray_test_tmp(buf));
+    TEST_PATHF(p_run, "%s", ray_test_tmp(buf));
     snprintf(buf, sizeof buf, "%s_s_running", dir);
-    snprintf(s_run, sizeof s_run, "%s", ray_test_tmp(buf));
+    TEST_PATHF(s_run, "%s", ray_test_tmp(buf));
     unlink(p_run); unlink(s_run);
     bool up = pport && h >= 0 && x != RAY_INVALID_SOCK;
     static scoped_cancel_t c;
@@ -5097,9 +5097,9 @@ static test_result_t scoped_cancel_run(const char* dir, bool ctrl_c) {
     if (up) {
         /* S's request: the long sleep X's cancel byte must end, or the
          * (+ 1 2) a Ctrl-C must not stop S from answering. */
-        char q[320];
+        char q[1024];
         if (ctrl_c) snprintf(q, sizeof q, "(+ 1 2)");
-        else snprintf(q, sizeof q, "(do (write \"%s\" \"1\") (.time.sleep 20000))", s_run);
+        else TEST_PATHF(q, "(do (write \"%s\" \"1\") (.time.sleep 20000))", s_run);
         ray_t* m = ray_str(q, strlen(q));
         c.frame = wire_frame(m, &c.frame_len);
         ray_release(m);
@@ -5117,9 +5117,9 @@ static test_result_t scoped_cancel_run(const char* dir, bool ctrl_c) {
     }
     pthread_t tid;
     pthread_create(&tid, NULL, scoped_cancel_fn, &c);
-    char pq[320];
-    if (ctrl_c) snprintf(pq, sizeof pq, "(do (write \"%s\" \"1\") (.time.sleep 9223372036854775807))", p_run);
-    else snprintf(pq, sizeof pq, "(do (write \"%s\" \"1\") (.time.sleep 1500) 42)", p_run);
+    char pq[1024];
+    if (ctrl_c) TEST_PATHF(pq, "(do (write \"%s\" \"1\") (.time.sleep 9223372036854775807))", p_run);
+    else TEST_PATHF(pq, "(do (write \"%s\" \"1\") (.time.sleep 1500) 42)", p_run);
     ray_t* msg = ray_str(pq, strlen(pq));
     ray_t* r = ray_ipc_send_timeout(h, msg, 10000);
     ray_release(msg);
@@ -5731,19 +5731,19 @@ static int64_t hk_wait(int64_t h, const char* q, int64_t want) {
 #define HK_HOLD "(.sys.exec \"touch %s.in%d; i=0; while [ ! -e %s.go%d ] && [ $i -lt 1000 ]; do sleep 0.01; i=$((i+1)); done\")"
 static int  g_hk_step;
 static const char* hk_base(void) {
-    static char base[256];
-    snprintf(base, sizeof base, "%s", ray_test_tmp("/tmp/ipc_cb_close/step"));
+    static char base[1024];
+    TEST_PATHF(base, "%s", ray_test_tmp("/tmp/ipc_cb_close/step"));
     return base;
 }
 static bool hk_in(int n) {
-    char path[300];
-    snprintf(path, sizeof path, "%s.in%d", hk_base(), n);
+    char path[1024];
+    TEST_PATHF(path, "%s.in%d", hk_base(), n);
     for (int i = 0; i < 1000 && access(path, F_OK) != 0; i++) sleep_ms(10);
     return access(path, F_OK) == 0;
 }
 static void hk_go(int n) {
-    char path[300];
-    snprintf(path, sizeof path, "%s.go%d", hk_base(), n);
+    char path[1024];
+    TEST_PATHF(path, "%s.go%d", hk_base(), n);
     FILE* f = fopen(path, "w");
     if (f) fclose(f);
 }
@@ -5754,10 +5754,10 @@ static void hk_post(int64_t h, const char* q) {
     if (e != RAY_OK) fprintf(stderr, "%.60s: not sent\n", q);
 }
 static int hk_hold(int64_t h, const char* then) {
-    char hold[900], src[1000];
+    char hold[1024], src[1024];
     int n = ++g_hk_step;
-    snprintf(hold, sizeof hold, HK_HOLD, hk_base(), n, hk_base(), n);
-    snprintf(src, sizeof src, "(do %s %s)", hold, then);
+    TEST_PATHF(hold, HK_HOLD, hk_base(), n, hk_base(), n);
+    TEST_PATHF(src, "(do %s %s)", hold, then);
     hk_post(h, src);
     return n;
 }
@@ -5937,9 +5937,9 @@ static test_result_t send_after_cut(uint16_t port) {
     for (int tcp = 0; tcp < 2; tcp++) {
         ray_ipc_xport_policy_set(tcp ? RAY_IPC_XPORT_TCP : RAY_IPC_XPORT_AUTO);
         int64_t hc = connect_retry(port), a = connect_retry(port);
-        char src[1600];
+        char src[2048];
         int step = ++g_hk_step;
-        snprintf(src, sizeof src, "(do (.ipc.transport 'auto) (.ipc.txlimit 65536) (set C 0) (set E 0)"
+        TEST_PATHF(src, "(do (.ipc.transport 'auto) (.ipc.txlimit 65536) (set C 0) (set E 0)"
             " (set .ipc.on.close (fn [h] " HK_HOLD " (try (do (.ipc.send h (til 2300000) 3000) (set E (+ E 100))) (fn [e] 0))"
             " (map (fn [i] (.time.sleep 10) (try (do (.ipc.post h (til 200000)) (set E (+ E 1))) (fn [e] 0))) (til 12)) (set C 1))) 1)",
             hk_base(), step, hk_base(), step);
@@ -5980,8 +5980,8 @@ static test_result_t send_after_expiry(uint16_t port) {
         int step = hk_hold(hc, "0");
         TEST_ASSERT_TRUE(hk_in(step));
         /* two answers on hc: between them the server has looked at a */
-        char src[800];
-        snprintf(src, sizeof src, "(do (set E 0) (set .ipc.on.close (fn [h] (.sys.exec \"touch %s.go%d\")"
+        char src[2048];
+        TEST_PATHF(src, "(do (set E 0) (set .ipc.on.close (fn [h] (.sys.exec \"touch %s.go%d\")"
                  " (.ipc.send %lld \"1\") (.ipc.send %lld \"1\") %s)) 1)", hk_base(), step, (long long)hc, (long long)hc,
                  send ? "(try (do (.ipc.send h (til 2300000) 1000) (set E 1)) (fn [e] 0))"
                       : "(map (fn [i] (.ipc.send H \"1\") (try (do (.ipc.post h (til 200000)) (set E (+ E 1))) (fn [e] 0))) (til 12))");
@@ -6035,9 +6035,9 @@ static test_result_t cancel_after_reopen(uint16_t port, uint16_t peer) {
         bool tcp = k & 1, nested = k & 2;
         ray_ipc_xport_policy_set(tcp ? RAY_IPC_XPORT_TCP : RAY_IPC_XPORT_AUTO);
         int64_t hc = connect_retry(port);
-        char src[1600];
+        char src[2048];
         int step = ++g_hk_step;
-        snprintf(src, sizeof src, "(do (.ipc.transport 'auto) (set A 0) (set W (.ipc.open \"127.0.0.1:%u\"))"
+        TEST_PATHF(src, "(do (.ipc.transport 'auto) (set A 0) (set W (.ipc.open \"127.0.0.1:%u\"))"
                  " (set IN (fn [x] (.ipc.close X) (set N (.ipc.open \"127.0.0.1:%u\")) 1))"
                  " (set R (fn [x] (set X (.ipc.handle)) %s (.sys.exec \"touch %s.in%d\") (set i 0)"
                  " (while (and (< i 1000) (!= 0 (.sys.exec \"test -e %s.go%d\"))) (.time.sleep 5) (set i (+ i 1))) (set A 2))) 1)",
@@ -6067,7 +6067,7 @@ static test_result_t cancel_after_reopen(uint16_t port, uint16_t peer) {
 static test_result_t kept_handles(uint16_t port, uint16_t peer) {
     ray_ipc_xport_policy_set(RAY_IPC_XPORT_TCP);
     int64_t hc = connect_retry(port), hp = connect_retry(peer);
-    char src[1600];
+    char src[2048];
     int step = ++g_hk_step;
     /* one publication drops two subscribers; the close hook of the first
      * closes the second and opens a connection, which stays */
@@ -6107,7 +6107,7 @@ static test_result_t kept_handles(uint16_t port, uint16_t peer) {
     }
     ray_release(addr);
     TEST_ASSERT_EQ_I(HK_SEND(hp, "(set P 0)"), 0);
-    snprintf(src, sizeof src, "(echo '(set .ipc.on.close (fn [h] (.time.timer.set 1 1 (fn [x] (.ipc.open \"127.0.0.1:%u\") (.sys.exec \"touch %s.in%d\")))))';"
+    TEST_PATHF(src, "(echo '(set .ipc.on.close (fn [h] (.time.timer.set 1 1 (fn [x] (.ipc.open \"127.0.0.1:%u\") (.sys.exec \"touch %s.in%d\")))))';"
              " echo '(.repl.connect \"127.0.0.1:%u\")'; echo '(.ipc.close (.ipc.handle))';"
              " i=0; while [ ! -e %s.in%d ] && [ $i -lt 1000 ]; do sleep 0.01; i=$((i+1)); done; echo '(set P 99)'; echo '(.repl.disconnect)'; echo '(exit 0)')"
              " | ./rayforce >/dev/null 2>&1", (unsigned)peer, hk_base(), step, (unsigned)port, hk_base(), step);

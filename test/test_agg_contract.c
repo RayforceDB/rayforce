@@ -5205,10 +5205,10 @@ static bool pfs_evict(void) {
     DIR* d = opendir(ray_test_tmp(PFS_DIR));
     if (!d) return false;
     bool ok = true;
-    char path[512];
+    char path[1024];
     for (struct dirent* e; (e = readdir(d)); ) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        snprintf(path, sizeof path, "%s%s", ray_test_tmp(PFS_DIR), e->d_name);
+        TEST_PATHF(path, "%s%s", ray_test_tmp(PFS_DIR), e->d_name);
         int fd = open(path, O_RDONLY);
         if (fd < 0) continue;
         if (fdatasync(fd) != 0 || posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) != 0) ok = false;

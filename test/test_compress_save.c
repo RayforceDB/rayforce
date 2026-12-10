@@ -76,15 +76,15 @@ static ray_t* i64_col(int64_t n, int64_t mul) {
 
 /* A loaded table whose column `a` is generation 2 and `b` generation 0. */
 static ray_t* mixed_table(void) {
-    char p[256];
+    char p[1024];
     (void)ray_test_mkdir_p(ray_test_tmp(CS_TMP "/mix"));
     ray_t* a = i64_col(3000, 3); ray_t* b = i64_col(3000, 5);
-    snprintf(p, sizeof p, "%s/mix/a", ray_test_tmp(CS_TMP)); ray_col_save_gen(a, p, 2);
-    snprintf(p, sizeof p, "%s/mix/b", ray_test_tmp(CS_TMP)); ray_col_save_gen(b, p, 0);
+    TEST_PATHF(p, "%s/mix/a", ray_test_tmp(CS_TMP)); ray_col_save_gen(a, p, 2);
+    TEST_PATHF(p, "%s/mix/b", ray_test_tmp(CS_TMP)); ray_col_save_gen(b, p, 0);
     ray_release(a); ray_release(b);
     ray_t* names = ray_vec_new(RAY_STR, 2);
     names = ray_str_vec_append(names, "a", 1); names = ray_str_vec_append(names, "b", 1);
-    snprintf(p, sizeof p, "%s/mix/.d", ray_test_tmp(CS_TMP)); ray_col_save(names, p); ray_release(names);
+    TEST_PATHF(p, "%s/mix/.d", ray_test_tmp(CS_TMP)); ray_col_save(names, p); ray_release(names);
     return ray_read_splayed(ray_test_tmp(CS_TMP "/mix"), NULL);
 }
 
@@ -235,16 +235,16 @@ static void rt_teardown(void) { ray_test_hooks_off(); (void)ray_test_rm_rf(ray_t
  * generation 2, loaded and bound to the global `t`.  Returns the retained
  * loaded table. */
 static ray_t* bind_gen2_table(const char* name) {
-    char dir[256], p[300];
-    snprintf(dir, sizeof dir, "%s/%s", ray_test_tmp(CS_TMP), name);
+    char dir[1024], p[1024];
+    TEST_PATHF(dir, "%s/%s", ray_test_tmp(CS_TMP), name);
     (void)ray_test_mkdir_p(dir);
     ray_t* k = i64_col(3000, 1); ray_t* v = i64_col(3000, 10);
-    snprintf(p, sizeof p, "%s/k", dir); if (ray_col_save_gen(k, p, 2) != RAY_OK) return NULL;
-    snprintf(p, sizeof p, "%s/v", dir); if (ray_col_save_gen(v, p, 2) != RAY_OK) return NULL;
+    TEST_PATHF(p, "%s/k", dir); if (ray_col_save_gen(k, p, 2) != RAY_OK) return NULL;
+    TEST_PATHF(p, "%s/v", dir); if (ray_col_save_gen(v, p, 2) != RAY_OK) return NULL;
     ray_release(k); ray_release(v);
     ray_t* names = ray_vec_new(RAY_STR, 2);
     names = ray_str_vec_append(names, "k", 1); names = ray_str_vec_append(names, "v", 1);
-    snprintf(p, sizeof p, "%s/.d", dir);
+    TEST_PATHF(p, "%s/.d", dir);
     ray_err_t de = ray_col_save(names, p); ray_release(names);
     if (de != RAY_OK) return NULL;
     ray_t* t = ray_read_splayed(dir, NULL);
@@ -411,8 +411,8 @@ static test_result_t test_serde_byte_identity(void) {
     (void)ray_test_mkdir_p(ray_test_tmp(CS_TMP "/g2"));
     ray_t* names = ray_vec_new(RAY_STR, 2);
     for (int64_t c = 0; c < 2; c++) {
-        char p[300]; ray_t* nm = ray_sym_str(ray_table_col_name(ref, c));
-        snprintf(p, sizeof p, "%s/g2/%.*s", ray_test_tmp(CS_TMP), (int)ray_str_len(nm), ray_str_ptr(nm));
+        char p[1024]; ray_t* nm = ray_sym_str(ray_table_col_name(ref, c));
+        TEST_PATHF(p, "%s/g2/%.*s", ray_test_tmp(CS_TMP), (int)ray_str_len(nm), ray_str_ptr(nm));
         TEST_ASSERT_EQ_I(ray_col_save_gen(ray_table_get_col_idx(ref, c), p, 2), RAY_OK);
         names = ray_str_vec_append(names, ray_str_ptr(nm), ray_str_len(nm));
     }
@@ -485,14 +485,14 @@ static test_result_t test_has_nulls_parted(void) {
 /* .db.parted.get loads partitions of either generation, mixed, and
  * decodes a generation-2 segment only on materialization. */
 static void write_part(const char* day, int gen) {
-    char dir[256], p[300];
-    snprintf(dir, sizeof dir, "%s/pdb/%s/tb", ray_test_tmp(CS_TMP), day);
+    char dir[1024], p[1024];
+    TEST_PATHF(dir, "%s/pdb/%s/tb", ray_test_tmp(CS_TMP), day);
     (void)ray_test_mkdir_p(dir);
     ray_t* a = i64_col(3000, 3);
-    snprintf(p, sizeof p, "%s/a", dir); ray_col_save_gen(a, p, gen);
+    TEST_PATHF(p, "%s/a", dir); ray_col_save_gen(a, p, gen);
     ray_release(a);
     ray_t* names = ray_vec_new(RAY_STR, 1); names = ray_str_vec_append(names, "a", 1);
-    snprintf(p, sizeof p, "%s/.d", dir); ray_col_save(names, p); ray_release(names);
+    TEST_PATHF(p, "%s/.d", dir); ray_col_save(names, p); ray_release(names);
 }
 static test_result_t test_parted_gen2_loads(void) {
     write_part("2024.01.01", 0); write_part("2024.01.02", 0);
@@ -960,7 +960,7 @@ static test_result_t test_forced_generation0(void) {
  * linked columns stay generation 0 with their sidecar. */
 static test_result_t test_matrix_parted_indexed(void) {
     for (int p = 0; p < 2; p++) {
-        char dir[256]; snprintf(dir, sizeof dir, ray_test_tmp(CS_TMP "/mp/2024.01.0%d/t"), p + 1);
+        char dir[1024]; TEST_PATHF(dir, "%s/mp/2024.01.0%d/t", ray_test_tmp(CS_TMP), p + 1);
         ray_t* z = i64_col(3000, 3 + p);
         ray_t* zi = ray_index_attach_zone(&z); TEST_ASSERT_TRUE(zi && !RAY_IS_ERR(zi)); z = zi;
         ray_t* u = i64_col(3000, 1);
@@ -981,10 +981,10 @@ static test_result_t test_matrix_parted_indexed(void) {
         TEST_ASSERT_EQ_I(col_gen_in(dir, "l"), 0);
     }
     for (int p = 0; p < 2; p++) {
-        char src[256], d2[256], d0[256], cur[1024], lp[1200];
-        snprintf(src, sizeof src, ray_test_tmp(CS_TMP "/mp/2024.01.0%d/t"), p + 1);
-        snprintf(d2, sizeof d2, ray_test_tmp(CS_TMP "/mp2/2024.01.0%d/t"), p + 1);
-        snprintf(d0, sizeof d0, ray_test_tmp(CS_TMP "/mp0/2024.01.0%d/t"), p + 1);
+        char src[1024], d2[1024], d0[1024], cur[1024], lp[1200];
+        TEST_PATHF(src, "%s/mp/2024.01.0%d/t", ray_test_tmp(CS_TMP), p + 1);
+        TEST_PATHF(d2, "%s/mp2/2024.01.0%d/t", ray_test_tmp(CS_TMP), p + 1);
+        TEST_PATHF(d0, "%s/mp0/2024.01.0%d/t", ray_test_tmp(CS_TMP), p + 1);
         ray_t* t = ray_read_splayed(src, NULL);
         TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
         ray_enc_counters_reset();
@@ -1278,11 +1278,11 @@ static test_result_t test_absent_byte_identity(void) {
     for (int pass = 0; pass < 2; pass++) {
         if (pass == 1)   /* again, onto the generation-0 destination */
             TEST_ASSERT_EQ_I(ray_splay_save(t, ray_test_tmp(CS_TMP "/bi"), ray_test_tmp(CS_TMP "/bi.sym")), RAY_OK);
-        char cur[1024], p[1200], r[256];
+        char cur[1024], p[1200], r[1024];
         TEST_ASSERT_EQ_I(ray_splay_resolve_dir(ray_test_tmp(CS_TMP "/bi"), cur, sizeof cur), RAY_OK);
         for (int f = 0; f < 4; f++) {
             snprintf(p, sizeof p, "%s/%s", cur, files[f]);
-            snprintf(r, sizeof r, ray_test_tmp(CS_TMP "/ref/%s"), files[f]);
+            TEST_PATHF(r, "%s/ref/%s", ray_test_tmp(CS_TMP), files[f]);
             TEST_ASSERT_TRUE(files_eq(p, r));
         }
     }
@@ -1727,9 +1727,9 @@ static test_result_t test_stream_stage_mem(void) {
         TEST_ASSERT_FALSE(staged);
         TEST_ASSERT_EQ_I(stream_staged(names[t][1], type, t ? d : NULL, true, &staged), RAY_OK);
         TEST_ASSERT_TRUE(staged == mem_files);
-        char a[256], b[256];
-        snprintf(a, sizeof a, "%s/%s", ray_test_tmp(CS_TMP), names[t][0]);
-        snprintf(b, sizeof b, "%s/%s", ray_test_tmp(CS_TMP), names[t][1]);
+        char a[1024], b[1024];
+        TEST_PATHF(a, "%s/%s", ray_test_tmp(CS_TMP), names[t][0]);
+        TEST_PATHF(b, "%s/%s", ray_test_tmp(CS_TMP), names[t][1]);
         size_t na, nb; uint8_t* pa = slurp(a, &na); uint8_t* pb = slurp(b, &nb);
         TEST_ASSERT_TRUE(pa && pb && na == nb && memcmp(pa, pb, na) == 0);
         free(pa); free(pb);
@@ -1757,8 +1757,8 @@ static test_result_t test_stream_stage_mem(void) {
     ray_release(v);
     const char* gone[] = { "g0", "st", "ap", "ab" };
     for (int i = 0; i < 4; i++) {
-        char p[256];
-        snprintf(p, sizeof p, "%s/%s", ray_test_tmp(CS_TMP), gone[i]);
+        char p[1024];
+        TEST_PATHF(p, "%s/%s", ray_test_tmp(CS_TMP), gone[i]);
         TEST_ASSERT_TRUE(access(p, F_OK) != 0);
     }
 #ifdef RAY_OS_LINUX
@@ -2021,14 +2021,14 @@ static test_result_t test_first_asc_parted_text_nulls(void) {
 /* A parted STR column whose generation-0 segment holds the null beside a
  * generation-2 segment: the encoded wrapper reports it too. */
 static void write_str_part(const char* day, int gen, bool with_null) {
-    char dir[256], p[300];
-    snprintf(dir, sizeof dir, "%s/pdt/%s/tb", ray_test_tmp(CS_TMP), day);
+    char dir[1024], p[1024];
+    TEST_PATHF(dir, "%s/pdt/%s/tb", ray_test_tmp(CS_TMP), day);
     (void)ray_test_mkdir_p(dir);
     ray_t* a = text_seg(RAY_STR, 3000, with_null ? 7 : -1);
-    snprintf(p, sizeof p, "%s/a", dir); ray_col_save_gen(a, p, gen);
+    TEST_PATHF(p, "%s/a", dir); ray_col_save_gen(a, p, gen);
     ray_release(a);
     ray_t* names = ray_vec_new(RAY_STR, 1); names = ray_str_vec_append(names, "a", 1);
-    snprintf(p, sizeof p, "%s/.d", dir); ray_col_save(names, p); ray_release(names);
+    TEST_PATHF(p, "%s/.d", dir); ray_col_save(names, p); ray_release(names);
 }
 
 static test_result_t test_parted_text_nulls_mixed_gen(void) {
@@ -2047,15 +2047,15 @@ static test_result_t test_parted_text_nulls_mixed_gen(void) {
 }
 
 static void write_null_part(const char* day, int gen, bool with_null) {
-    char dir[256], p[300];
-    snprintf(dir, sizeof dir, "%s/pdb/%s/tb", ray_test_tmp(CS_TMP), day);
+    char dir[1024], p[1024];
+    TEST_PATHF(dir, "%s/pdb/%s/tb", ray_test_tmp(CS_TMP), day);
     (void)ray_test_mkdir_p(dir);
     ray_t* a = i64_col(3000, 3);
     if (with_null) ray_vec_set_null(a, 7, true);
-    snprintf(p, sizeof p, "%s/a", dir); ray_col_save_gen(a, p, gen);
+    TEST_PATHF(p, "%s/a", dir); ray_col_save_gen(a, p, gen);
     ray_release(a);
     ray_t* names = ray_vec_new(RAY_STR, 1); names = ray_str_vec_append(names, "a", 1);
-    snprintf(p, sizeof p, "%s/.d", dir); ray_col_save(names, p); ray_release(names);
+    TEST_PATHF(p, "%s/.d", dir); ray_col_save(names, p); ray_release(names);
 }
 
 static test_result_t test_first_asc_parted_nulls_gen2(void) {
@@ -2184,9 +2184,9 @@ static ray_t* fq_table(void) {
 }
 
 static bool fq_save(const char* name) {
-    char d0[128], d2[128], s0[136], s2[136];
-    snprintf(d0, sizeof d0, "%s/%s0", ray_test_tmp(CS_TMP), name); snprintf(s0, sizeof s0, "%s.sym", d0);
-    snprintf(d2, sizeof d2, "%s/%s2", ray_test_tmp(CS_TMP), name); snprintf(s2, sizeof s2, "%s.sym", d2);
+    char d0[1024], d2[1024], s0[1024], s2[1024];
+    TEST_PATHF(d0, "%s/%s0", ray_test_tmp(CS_TMP), name); TEST_PATHF(s0, "%s.sym", d0);
+    TEST_PATHF(d2, "%s/%s2", ray_test_tmp(CS_TMP), name); TEST_PATHF(s2, "%s.sym", d2);
     ray_t* t = fq_table();
     bool ok = ray_splay_save_mode(t, d0, s0, RAY_COMPRESS_OFF) == RAY_OK &&
               ray_splay_save_mode(t, d2, s2, RAY_COMPRESS_ON) == RAY_OK;
@@ -2195,8 +2195,8 @@ static bool fq_save(const char* name) {
 }
 
 static ray_t* fq_run(const char* name, int gen, const char* where, const char* tail) {
-    char q[512];
-    snprintf(q, sizeof q, "(select {i:i v:v d:d from: (.db.splayed.get \"%s/%s%d\" \"%s/%s%d.sym\") where: %s %s})",
+    char q[2048];
+    TEST_PATHF(q, "(select {i:i v:v d:d from: (.db.splayed.get \"%s/%s%d\" \"%s/%s%d.sym\") where: %s %s})",
              ray_test_tmp(CS_TMP), name, gen, ray_test_tmp(CS_TMP), name, gen, where, tail);
     return ray_eval_str(q);
 }
@@ -2392,9 +2392,9 @@ static test_result_t test_compile_paths_bound(void) {
         NULL,
     };
     for (int i = 0; q[i]; i++) {
-        char a2[512], a0[512];
-        snprintf(a2, sizeof a2, q[i], ray_test_tmp(CS_TMP "/cp2"));
-        snprintf(a0, sizeof a0, q[i], ray_test_tmp(CS_TMP "/cp0"));
+        char a2[1024], a0[1024];
+        TEST_PATHF(a2, q[i], ray_test_tmp(CS_TMP "/cp2"));
+        TEST_PATHF(a0, q[i], ray_test_tmp(CS_TMP "/cp0"));
         uint64_t ok0 = ray_expr_compile_ok, ran0, dec0, ran1, dec1;
         ray_fused_topk_counters(&ran0, &dec0);
         ray_t* x = ray_eval_str(a2); ray_t* y = ray_eval_str(a0);
@@ -2415,8 +2415,8 @@ static test_result_t test_compile_paths_bound(void) {
         NULL,
     };
     for (int i = 0; qb[i]; i++) {
-        char a0[512];
-        snprintf(a0, sizeof a0, qb[i], ray_test_tmp(CS_TMP "/cp0"));
+        char a0[1024];
+        TEST_PATHF(a0, qb[i], ray_test_tmp(CS_TMP "/cp0"));
         int n = 1;
         for (; n < 20; n++) {
             ray_graph_bind_test_fail_alloc(n);
@@ -3127,16 +3127,16 @@ static test_result_t test_topk_bound(void) {
 
 /* `n` rows of a (generation 2, 3 i) and b (generation 0, 5 i). */
 static ray_t* ex_table(int64_t n) {
-    char p[256];
+    char p[1024];
     (void)ray_test_rm_rf(ray_test_tmp(CS_TMP "/ex"));
     (void)ray_test_mkdir_p(ray_test_tmp(CS_TMP "/ex"));
     ray_t* a = i64_col(n, 3); ray_t* b = i64_col(n, 5);
-    snprintf(p, sizeof p, "%s/ex/a", ray_test_tmp(CS_TMP)); ray_col_save_gen(a, p, 2);
-    snprintf(p, sizeof p, "%s/ex/b", ray_test_tmp(CS_TMP)); ray_col_save_gen(b, p, 0);
+    TEST_PATHF(p, "%s/ex/a", ray_test_tmp(CS_TMP)); ray_col_save_gen(a, p, 2);
+    TEST_PATHF(p, "%s/ex/b", ray_test_tmp(CS_TMP)); ray_col_save_gen(b, p, 0);
     ray_release(a); ray_release(b);
     ray_t* names = ray_vec_new(RAY_STR, 2);
     names = ray_str_vec_append(names, "a", 1); names = ray_str_vec_append(names, "b", 1);
-    snprintf(p, sizeof p, "%s/ex/.d", ray_test_tmp(CS_TMP)); ray_col_save(names, p); ray_release(names);
+    TEST_PATHF(p, "%s/ex/.d", ray_test_tmp(CS_TMP)); ray_col_save(names, p); ray_release(names);
     return ray_read_splayed(ray_test_tmp(CS_TMP "/ex"), NULL);
 }
 
@@ -3240,8 +3240,8 @@ static test_result_t test_exec_sites_gen2_equal(void) {
 
 /* Rows of a graph FILTER on column s (SYM) or v over the fixture table, run on generation 0 or 2. */
 static int64_t fq_filter_rows(const char* name, int gen, const char* col, ray_t* atom, ray_enc_counters_t* c) {
-    char d[160], sy[170];
-    snprintf(d, sizeof d, "%s/%s%d", ray_test_tmp(CS_TMP), name, gen); snprintf(sy, sizeof sy, "%s.sym", d);
+    char d[1024], sy[1024];
+    TEST_PATHF(d, "%s/%s%d", ray_test_tmp(CS_TMP), name, gen); TEST_PATHF(sy, "%s.sym", d);
     ray_t* t = ray_read_splayed(d, sy);
     if (!t || RAY_IS_ERR(t)) return -1;
     ray_graph_t* g = ray_graph_new(t);
@@ -3287,7 +3287,7 @@ static test_result_t test_filter_absent_symbol(void) {
  * generation 2, and `ragged` drops column b from the last partition. */
 static ray_t* pdb_make_rows(const char* root, unsigned gen2, bool ragged, const int64_t rows[3]) {
     for (int p = 0; p < 3; p++) {
-        char dir[256]; snprintf(dir, sizeof dir, "%s/2024.01.0%d/t", root, p + 1);
+        char dir[1024]; TEST_PATHF(dir, "%s/2024.01.0%d/t", root, p + 1);
         ray_t* t = ray_table_new(2);
         ray_t* a = i64_col(rows[p], 3 + p);
         ray_t* b = i64_col(rows[p], 5);
@@ -3441,9 +3441,9 @@ static test_result_t test_parted_pruning_mixed(void) {
     static const unsigned masks[] = { 0x5, 0x2 };
     for (int k = 0; k < 2; k++) {
         for (int rag = 0; rag < 2; rag++) {
-            char r0[128], rm[128];
-            snprintf(r0, sizeof r0, ray_test_tmp(CS_TMP "/x0_%d_%d"), k, rag);
-            snprintf(rm, sizeof rm, ray_test_tmp(CS_TMP "/xm_%d_%d"), k, rag);
+            char r0[1024], rm[1024];
+            TEST_PATHF(r0, "%s/x0_%d_%d", ray_test_tmp(CS_TMP), k, rag);
+            TEST_PATHF(rm, "%s/xm_%d_%d", ray_test_tmp(CS_TMP), k, rag);
             ray_t* t0 = pdb_make(r0, 0, rag);
             ray_t* tm = pdb_make(rm, masks[k], rag);
             TEST_ASSERT_TRUE(t0 && tm);
@@ -3600,10 +3600,10 @@ static test_result_t gp_slice_route(const char* dir, bool compress, ray_t** out)
     TEST_ASSERT_STR_EQ(ev_code("(set KS (as 'SYM (at SY (% (til 4000) 8))))"), "");
     TEST_ASSERT_STR_EQ(ev_code("(set FF (* 0.5 (as 'F64 (% (til 4000) 64))))"), "");
     TEST_ASSERT_STR_EQ(ev_code("(set TI (table [s f] (list (.attr.set 'grouped KS) FF)))"), "");
-    char cmd[400];
-    snprintf(cmd, sizeof cmd, "(.db.splayed.set \"%s\" TI {compress: %s})", dir, compress ? "true" : "false");
+    char cmd[1024];
+    TEST_PATHF(cmd, "(.db.splayed.set \"%s\" TI {compress: %s})", dir, compress ? "true" : "false");
     TEST_ASSERT_STR_EQ(ev_code(cmd), "");
-    snprintf(cmd, sizeof cmd, "(set TL (.db.splayed.get \"%s\"))", dir);
+    TEST_PATHF(cmd, "(set TL (.db.splayed.get \"%s\"))", dir);
     TEST_ASSERT_STR_EQ(ev_code(cmd), "");
     uint64_t hits0 = ray_idx_hits[IDX_SITE_GROUP_SLICE];
     *out = ray_eval_str("(select {sv: (sum f) c: (count f) from: TL by: s asc: s where: (in s ['aa 'cc])})");
@@ -3701,18 +3701,18 @@ static test_result_t test_group_sites_parted(void) {
  * loaded back. */
 static ray_t* t29_disk(const char* dir, const char* const* names, const int64_t* mul, int nc, int64_t n,
                        int gen) {
-    char p[300];
+    char p[1024];
     (void)ray_test_rm_rf(dir);
     (void)ray_test_mkdir_p(dir);
     ray_t* nm = ray_vec_new(RAY_STR, nc);
     for (int j = 0; j < nc; j++) {
         ray_t* c = i64_col(n, mul[j]);
-        snprintf(p, sizeof p, "%s/%s", dir, names[j]);
+        TEST_PATHF(p, "%s/%s", dir, names[j]);
         ray_col_save_gen(c, p, gen);
         ray_release(c);
         nm = ray_str_vec_append(nm, names[j], strlen(names[j]));
     }
-    snprintf(p, sizeof p, "%s/.d", dir);
+    TEST_PATHF(p, "%s/.d", dir);
     ray_col_save(nm, p);
     ray_release(nm);
     return ray_read_splayed(dir, NULL);
@@ -4263,7 +4263,7 @@ static test_result_t test_select_slice_probe_route(void) {
         TEST_ASSERT_STR_EQ(ev_code("(set FF (* 0.5 (as 'F64 (% (til 4000) 64))))"), "");
         TEST_ASSERT_STR_EQ(ev_code("(set TI (table [s f] (list (.attr.set 'grouped KS) FF)))"), "");
         TEST_ASSERT_STR_EQ(ev_code(ray_test_tmp("(.db.splayed.set \"" CS_TMP "/sp\" TI {compress: true})")), "");
-        char p[128]; snprintf(p, sizeof p, "%s/sp/%s", ray_test_tmp(CS_TMP), cols[c]);
+        char p[1024]; TEST_PATHF(p, "%s/sp/%s", ray_test_tmp(CS_TMP), cols[c]);
         TEST_ASSERT_EQ_U(file_gen(p), 2);
         TEST_ASSERT_EQ_U(file_gen(ray_test_tmp(CS_TMP "/sp/s")), 2);   /* the HASH-indexed SYM key */
         TEST_ASSERT_STR_EQ(ev_code(ray_test_tmp("(set TL (.db.splayed.get \"" CS_TMP "/sp\"))")), "");
@@ -4573,8 +4573,8 @@ static test_result_t test_select_parted_prunes_local_shapes(void) {
         { "a: a", "(and (== date 2024.01.02) (> (if (< a 8) b (sum a)) 10))", 2998, false },
     };
     for (int gen = 0; gen < 2; gen++) {
-        char path[256];
-        snprintf(path, sizeof path, "%s/local%d", ray_test_tmp(CS_TMP), gen);
+        char path[1024];
+        TEST_PATHF(path, "%s/local%d", ray_test_tmp(CS_TMP), gen);
         ray_t* t = pdb_make(path, gen ? 7 : 0, false);
         TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
         sp_bind(t);
@@ -4614,8 +4614,8 @@ static test_result_t test_select_parted_prunes_local_shapes(void) {
  * trees and deep atomic output trees must not inherit those proof limits. */
 static test_result_t test_select_parted_prunes_ordinary_uncapped(void) {
     for (int gen = 0; gen < 2; gen++) {
-        char path[256];
-        snprintf(path, sizeof path, "%s/ordinary_limits%d", ray_test_tmp(CS_TMP), gen);
+        char path[1024];
+        TEST_PATHF(path, "%s/ordinary_limits%d", ray_test_tmp(CS_TMP), gen);
         ray_t* t = pdb_make(path, gen ? 7 : 0, false);
         TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
         sp_bind(t);
@@ -4661,11 +4661,11 @@ static test_result_t test_select_parted_prunes_ordinary_uncapped(void) {
 /* Two groups in each DATE partition. Values are deliberately small and
  * nullable; symbol NULL is the existing empty-symbol representation. */
 static ray_t* pdb_make_grouped_if(const char* root, bool compressed) {
-    char sym_path[512];
-    snprintf(sym_path, sizeof sym_path, "%s/.sym", root);
+    char sym_path[1024];
+    TEST_PATHF(sym_path, "%s/.sym", root);
     for (int p = 0; p < 3; p++) {
-        char dir[512];
-        snprintf(dir, sizeof dir, "%s/2024.01.0%d/t", root, p + 1);
+        char dir[1024];
+        TEST_PATHF(dir, "%s/2024.01.0%d/t", root, p + 1);
         ray_t* t = ray_eval_str(
             "(table [g x a b act qty] (list [7 7 7 7 8 8 8 8] "
             "[-1 1 0 2 -1 1 0 2] [10 20 0Nl 40 0Nl 2 0Nl 4] "
@@ -4747,8 +4747,8 @@ static test_result_t test_select_parted_prunes_if_limits(void) {
         { 32, true, 0, true }, { 33, true, 0, false },
     };
     for (int gen = 0; gen < 2; gen++) {
-        char path[256];
-        snprintf(path, sizeof path, "%s/if_limits%d", ray_test_tmp(CS_TMP), gen);
+        char path[1024];
+        TEST_PATHF(path, "%s/if_limits%d", ray_test_tmp(CS_TMP), gen);
         ray_t* t = pdb_make_grouped_if(path, gen != 0);
         TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t)); sp_bind(t);
         for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
@@ -4826,12 +4826,12 @@ static test_result_t test_select_parted_prunes_if_f64_sym(void) {
         { "by: {k: (if (> px 1.0) 1 0.5)} n: (count qty)", false, NULL, 2 },
     };
     for (int gen = 0; gen < 2; gen++) {
-        char root[256], sym_path[512];
-        snprintf(root, sizeof root, "%s/if_f64_sym%d", ray_test_tmp(CS_TMP), gen);
-        snprintf(sym_path, sizeof sym_path, "%s/.sym", root);
+        char root[1024], sym_path[1024];
+        TEST_PATHF(root, "%s/if_f64_sym%d", ray_test_tmp(CS_TMP), gen);
+        TEST_PATHF(sym_path, "%s/.sym", root);
         for (int p = 0; p < 3; p++) {
-            char dir[512], src[1024];
-            snprintf(dir, sizeof dir, "%s/2024.01.0%d/t", root, p + 1);
+            char dir[1024], src[1024];
+            TEST_PATHF(dir, "%s/2024.01.0%d/t", root, p + 1);
             snprintf(src, sizeof src,
                 "(table [g px qty act side] (list [7 7 7 7 8 8 8 8] "
                 "(+ %d.0 [0.5 1.5 0Nf 2.0 -0.0 1.0 0.25 0Nf]) [1 3 0Nl 4 5 0Nl 2 9] "
@@ -4894,8 +4894,8 @@ static test_result_t test_select_parted_prunes_if_symbols(void) {
         { "(== 'act act)", NULL, false },
     };
     for (int gen = 0; gen < 2; gen++) {
-        char path[256];
-        snprintf(path, sizeof path, "%s/if_symbols%d", ray_test_tmp(CS_TMP), gen);
+        char path[1024];
+        TEST_PATHF(path, "%s/if_symbols%d", ray_test_tmp(CS_TMP), gen);
         ray_t* t = pdb_make_grouped_if(path, gen != 0);
         TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
         sp_bind(t);
@@ -4948,8 +4948,8 @@ static test_result_t test_select_parted_prunes_group_limits(void) {
         { 32, 0, 28, true }, { 32, 0, 29, false },
     };
     for (int gen = 0; gen < 2; gen++) {
-        char path[256];
-        snprintf(path, sizeof path, "%s/group_limits%d", ray_test_tmp(CS_TMP), gen);
+        char path[1024];
+        TEST_PATHF(path, "%s/group_limits%d", ray_test_tmp(CS_TMP), gen);
         ray_t* t = pdb_make_grouped_if(path, gen != 0);
         TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
         sp_bind(t);
@@ -5051,8 +5051,8 @@ static test_result_t test_select_parted_prunes_grouped_if(void) {
           {420, 22, 70, 6}, false, false },
     };
     for (int gen = 0; gen < 2; gen++) {
-        char path[256];
-        snprintf(path, sizeof path, "%s/group_if%d", ray_test_tmp(CS_TMP), gen);
+        char path[1024];
+        TEST_PATHF(path, "%s/group_if%d", ray_test_tmp(CS_TMP), gen);
         ray_t* t = pdb_make_grouped_if(path, gen != 0);
         TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
         pdb_grouped_if_bind(t);
@@ -5109,11 +5109,11 @@ static const char* const pdb_mix_parts[3] = {
 /* The same rows three ways: parted (_pm_p), splayed (_pm_s, the partition
  * key a column) and in memory (_pm_f). */
 static bool pdb_mix_bind(const char* root, bool compressed) {
-    char path[512], src[2048];
-    snprintf(path, sizeof path, "%s/.sym", root);
+    char path[1024], src[2048];
+    TEST_PATHF(path, "%s/.sym", root);
     for (int p = 0; p < 3; p++) {
-        char dir[512];
-        snprintf(dir, sizeof dir, "%s/2024.01.0%d/t", root, p + 1);
+        char dir[1024];
+        TEST_PATHF(dir, "%s/2024.01.0%d/t", root, p + 1);
         ray_t* t = ray_eval_str(pdb_mix_parts[p]);
         if (!t || RAY_IS_ERR(t) || t->type != RAY_TABLE) { drop_out(t); return false; }
         ray_err_t err = ray_splay_save_mode(t, dir, path, compressed ? RAY_COMPRESS_ON : RAY_COMPRESS_OFF);
@@ -5167,8 +5167,8 @@ static test_result_t test_select_parted_in_by_where_prunes(void) {
         { "(== date 2024.01.09)", 1 },
         { "(> x 0)", 24 },
     };
-    char root[256];
-    snprintf(root, sizeof root, "%s/in_by_where", ray_test_tmp(CS_TMP));
+    char root[1024];
+    TEST_PATHF(root, "%s/in_by_where", ray_test_tmp(CS_TMP));
     if (!pdb_mix_bind(root, false)) { pdb_mix_unbind(); FAIL("parted fixture"); }
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         char q[512], f[512];
@@ -5233,8 +5233,8 @@ static test_result_t test_select_parted_in_by_prunes(void) {
         { "(== date 2024.01.02)", "act", "s:(sum (in 7 g)) w:(sum (+ x _pm_w))", 0, 0, false },
         { "(== date 2030.01.01)", "act", "s:(sum (in 7 g))", 1, 3, true },   /* keeps no partition */
     };
-    char root[256];
-    snprintf(root, sizeof root, "%s/in_by_prunes", ray_test_tmp(CS_TMP));
+    char root[1024];
+    TEST_PATHF(root, "%s/in_by_prunes", ray_test_tmp(CS_TMP));
     if (!pdb_mix_bind(root, false)) { pdb_mix_unbind(); FAIL("parted fixture"); }
     ray_t* pp = ray_eval_str("(set _pm_pp 50)");
     drop_out(pp);
@@ -5295,12 +5295,12 @@ static test_result_t test_select_parted_prunes_grouped_if_ts_key(void) {
     };
     static const char* const dirs[] = { "2024.01.15.10.00.00", "2024.01.16.00.00.00", "2024.01.17.00.00.00" };
     for (int gen = 0; gen < 2; gen++) {
-        char root[256], sym_path[512];
-        snprintf(root, sizeof root, "%s/group_if_ts%d", ray_test_tmp(CS_TMP), gen);
-        snprintf(sym_path, sizeof sym_path, "%s/.sym", root);
+        char root[1024], sym_path[1024];
+        TEST_PATHF(root, "%s/group_if_ts%d", ray_test_tmp(CS_TMP), gen);
+        TEST_PATHF(sym_path, "%s/.sym", root);
         for (int p = 0; p < 3; p++) {
-            char dir[512];
-            snprintf(dir, sizeof dir, "%s/%s/t", root, dirs[p]);
+            char dir[1024];
+            TEST_PATHF(dir, "%s/%s/t", root, dirs[p]);
             ray_t* t = ray_eval_str(
                 "(table [g x a b act qty] (list [7 7 7 7 8 8 8 8] "
                 "[-1 1 0 2 -1 1 0 2] [10 20 0Nl 40 0Nl 2 0Nl 4] "
@@ -5377,8 +5377,8 @@ static test_result_t test_select_parted_prunes_grouped_if_mixed(void) {
         { "(== date 2024.01.02)", "date", "s:(sum (if (> x 0) a b)) m:(sum qty)", 0, NULL },
     };
     for (int gen = 0; gen < 2; gen++) {
-        char root[256];
-        snprintf(root, sizeof root, "%s/group_mix%d", ray_test_tmp(CS_TMP), gen);
+        char root[1024];
+        TEST_PATHF(root, "%s/group_mix%d", ray_test_tmp(CS_TMP), gen);
         if (!pdb_mix_bind(root, gen != 0)) { pdb_mix_unbind(); FAIL("grouped mix fixture"); }
         for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
             /* sorted by the whole key: a composite one sorts by its columns */
@@ -5451,8 +5451,8 @@ static test_result_t test_select_parted_prunes_cast_bound(void) {
         { "(== date (as (quote DATE) 0Nl))", 0 },
     };
     for (int gen = 0; gen < 2; gen++) {
-        char root[256];
-        snprintf(root, sizeof root, "%s/cast_bound%d", ray_test_tmp(CS_TMP), gen);
+        char root[1024];
+        TEST_PATHF(root, "%s/cast_bound%d", ray_test_tmp(CS_TMP), gen);
         if (!pdb_mix_bind(root, gen != 0)) { pdb_mix_unbind(); FAIL("cast bound fixture"); }
         for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
             char q[512], ref[768];
@@ -5508,8 +5508,8 @@ static test_result_t test_select_parted_prunes_grouped_if_captures(void) {
         { "not", false, { 370, 13, 300, 13 } },
     };
     for (int gen = 0; gen < 2; gen++) {
-        char path[256];
-        snprintf(path, sizeof path, "%s/group_capture%d", ray_test_tmp(CS_TMP), gen);
+        char path[1024];
+        TEST_PATHF(path, "%s/group_capture%d", ray_test_tmp(CS_TMP), gen);
         ray_t* t = pdb_make_grouped_if(path, gen != 0);
         TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
         pdb_grouped_if_bind(t);
@@ -5603,8 +5603,8 @@ static test_result_t test_select_parted_prunes_head_bindings(void) {
         { "f", "(fn [x] (do (set _prune_hits (+ _prune_hits 1)) x))", "(== date 2024.01.02)", "a: (f a)" },
     };
     for (int gen = 0; gen < 2; gen++) {
-        char path[256];
-        snprintf(path, sizeof path, "%s/heads%d", ray_test_tmp(CS_TMP), gen);
+        char path[1024];
+        TEST_PATHF(path, "%s/heads%d", ray_test_tmp(CS_TMP), gen);
         ray_t* t = pdb_make(path, gen ? 7 : 0, false);
         TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
         sp_bind(t);
@@ -5696,8 +5696,8 @@ static test_result_t test_select_parted_prunes_mixed(void) {
     TEST_ASSERT_NOT_NULL(t0);
     for (int rag = 0; rag < 2; rag++) {
         for (int m = 0; m < 2; m++) {
-            char rm[128];
-            snprintf(rm, sizeof rm, ray_test_tmp(CS_TMP "/sxm_%d_%d"), m, rag);
+            char rm[1024];
+            TEST_PATHF(rm, "%s/sxm_%d_%d", ray_test_tmp(CS_TMP), m, rag);
             ray_t* tm = pdb_make(rm, masks[m], rag);
             TEST_ASSERT_NOT_NULL(tm);
             for (int i = 0; sp_shapes[i]; i++) {
@@ -5729,7 +5729,7 @@ static ray_t* pdb_make_head_columns(const char* root, unsigned gen2) {
     static const char* const names[] = { "not", "if", "first", "distinct" };
     for (int p = 0; p < 3; p++) {
         /* The caller has a 256-byte root; leave room for the date suffix. */
-        char dir[512]; snprintf(dir, sizeof dir, "%s/2024.01.0%d/t", root, p + 1);
+        char dir[1024]; TEST_PATHF(dir, "%s/2024.01.0%d/t", root, p + 1);
         ray_t* t = ray_table_new(6);
         ray_t* a = i64_col(3000, 3 + p);
         ray_t* b = i64_col(3000, 5);
@@ -5758,7 +5758,7 @@ static test_result_t test_select_parted_prunes_table_heads(void) {
         { "(== date 2024.01.02)", "by: b q: (last a)", 1 },
     };
     for (int gen = 0; gen < 2; gen++) {
-        char path[256]; snprintf(path, sizeof path, "%s/tableheads%d", ray_test_tmp(CS_TMP), gen);
+        char path[1024]; TEST_PATHF(path, "%s/tableheads%d", ray_test_tmp(CS_TMP), gen);
         ray_t* t = pdb_make_head_columns(path, gen ? 7 : 0);
         TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
         sp_bind(t);
@@ -5838,7 +5838,7 @@ static ray_t* pdb_select_key_width(const char* clauses, uint8_t width) {
 static test_result_t test_select_parted_prunes_dictionary_key_widths(void) {
     static const uint8_t widths[] = { RAY_SYM_W16, RAY_SYM_W32 };
     for (int gen = 0; gen <= 1; gen++) {
-        char path[256]; snprintf(path, sizeof(path), "%s/compact_keys%d", ray_test_tmp(CS_TMP), gen);
+        char path[1024]; TEST_PATHF(path, "%s/compact_keys%d", ray_test_tmp(CS_TMP), gen);
         ray_t* t = pdb_make(path, gen ? 7u : 0u, false);
         TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
         sp_bind(t);
@@ -5886,7 +5886,7 @@ static test_result_t test_select_parted_prunes_dictionary_key_widths(void) {
  * effective behavior and exactly-once effect even if TAKE changes a head. */
 static test_result_t test_select_parted_prunes_take_head_effects(void) {
     for (int gen = 0; gen <= 1; gen++) {
-        char path[256]; snprintf(path, sizeof(path), "%s/take_heads%d", ray_test_tmp(CS_TMP), gen);
+        char path[1024]; TEST_PATHF(path, "%s/take_heads%d", ray_test_tmp(CS_TMP), gen);
         ray_t* t = pdb_make(path, gen ? 7u : 0u, false);
         TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
         sp_bind(t);
@@ -6035,7 +6035,7 @@ static test_result_t test_select_parted_prunes_by_key_uneven(void) {
     for (int g = 0; g < 2; g++) {
         const char* root = g ? ray_test_tmp(CS_TMP "/bu2") : ray_test_tmp(CS_TMP "/bu0");
         for (int p = 0; p < 5; p++) {
-            char dir[256]; snprintf(dir, sizeof dir, "%s/2024.01.0%d/t", root, p + 1);
+            char dir[1024]; TEST_PATHF(dir, "%s/2024.01.0%d/t", root, p + 1);
             ray_t* x = ray_table_new(2);
             ray_t* a = i64_col(rows[p], 1);
             ray_t* b = i64_col(rows[p], 7);
@@ -6185,8 +6185,8 @@ static test_result_t test_select_parted_bydict_streams(void) {
     static const char* const gens[] = { "true", "false" };
     ray_t* res[2] = { NULL, NULL };
     for (int g = 0; g < 2; g++) {
-        char q[900];
-        snprintf(q, sizeof q,
+        char q[2048];
+        TEST_PATHF(q,
                  "(do (set P (table [ts sg v] (list (til 400) (as 'SYM (%% (til 400) 2)) (as 'F64 (til 400)))))"
                  " (.db.splayed.set \"%s/pb%d/1/t/\" P {compress: %s})"
                  " (.db.splayed.set \"%s/pb%d/2/t/\" P {compress: %s})"
@@ -6233,8 +6233,8 @@ static test_result_t test_select_parted_empty_nullable(void) {
     ray_t* tb[2] = { NULL, NULL };
     static const char* const gens[] = { "true", "false" };
     for (int g = 0; g < 2; g++) {
-        char q[900];
-        snprintf(q, sizeof q,
+        char q[2048];
+        TEST_PATHF(q,
                  "(do (set P (table [sg v n s] (list (as 'SYM (%% (til 400) 2)) (as 'F64 (til 400))"
                  " (concat [0N 0N] (til 398)) (at [\"a\" \"\" \"c\"] (%% (til 400) 3)))))"
                  " (.db.splayed.set \"%s/pe%d/1/t/\" P {compress: %s})"
@@ -6267,8 +6267,8 @@ static test_result_t test_select_parted_empty_nullable(void) {
 static test_result_t test_parted_group_null_i64_estimate(void) {
     static const char* const gens[] = { "true", "false" };
     for (int g = 0; g < 2; g++) {
-        char q[900];
-        snprintf(q, sizeof q,
+        char q[2048];
+        TEST_PATHF(q,
                  "(do (set P (table [n v] (list (concat [0N 0N] (%% (til 398) 3)) (as 'F64 (til 400)))))"
                  " (.db.splayed.set \"%s/pn%d/1/t/\" P {compress: %s})"
                  " (.db.splayed.set \"%s/pn%d/2/t/\" P {compress: %s})"
@@ -6294,10 +6294,10 @@ static test_result_t test_parted_group_null_i64_estimate(void) {
  * decoded both columns whole before, 3.2 MB).  The same for each spelling
  * of the cast, an alias of `as` included, and the same rows. */
 static test_result_t test_select_parted_cast_bound_skips_chunks(void) {
-    char root[256], q[2048];
-    snprintf(root, sizeof root, "%.200s/cast_chunks", ray_test_tmp(CS_TMP));
+    char root[1024], q[2048];
+    TEST_PATHF(root, "%s/cast_chunks", ray_test_tmp(CS_TMP));
     (void)ray_test_rm_rf(root);
-    snprintf(q, sizeof q,
+    TEST_PATHF(q,
              "(do (set _cc_n 200000)"
              " (set _cc_mk (fn [d] (table [ts s v] (list (+ d (* 60000000000 (til _cc_n))) (at ['x 'y 'z] (%% (til _cc_n) 3)) (til _cc_n)))))"
              " (.db.splayed.set \"%s/2026.01.05/t/\" (_cc_mk 2026.01.05D00:00:00.000) \"%s/.sym\" {compress: true})"

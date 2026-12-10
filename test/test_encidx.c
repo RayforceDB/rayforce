@@ -42,6 +42,7 @@
 #include "lang/env.h"       /* ray_env_get */
 #include "mem/cow.h"       /* ray_rc_sync */
 #include "lang/format.h"    /* ray_fmt */
+#include "core/errpath.h"    /* ray_err_path: a path as a message shows it */
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -1078,12 +1079,13 @@ static test_result_t test_save_nyi_names_kind(void) {
     ray_error_clear();
     ray_err_t e = ray_col_save_gen(v, p, 2);
     const char* m = ray_error_msg();
-    char msg[256]; snprintf(msg, sizeof msg, "%s", m ? m : "");
+    char msg[1024]; TEST_PATHF(msg, "%s", m ? m : "");
     ix->u.part.keys = keys;
     ray_release(fake); ray_release(v);
     TEST_ASSERT_EQ_I(e, RAY_ERR_NYI);
     TEST_ASSERT_FMT(strstr(msg, "PART") != NULL, "message: %s", msg);
-    char want[300]; snprintf(want, sizeof want, "column %s: index region:", p);
+    char pe[RAY_ERR_PATH_MAX + 1];                     /* a long path shows elided (#1883) */
+    char want[1024]; TEST_PATHF(want, "column %s: index region:", ray_err_path(p, pe));
     TEST_ASSERT_FMT(strncmp(msg, want, strlen(want)) == 0, "message: %s", msg);
     FILE* f = fopen(p, "rb");                                 TEST_ASSERT_NULL(f);
     f = fopen(ray_test_tmp(IDX_TMP "/nyi.tmp"), "rb");        TEST_ASSERT_NULL(f);
@@ -1140,7 +1142,7 @@ static ray_err_t idx_golden_sym(const char* dir, const char* name, uint8_t kind)
         ids[k] = kind == RAY_IDX_PART ? (uint8_t)(1 + k / 100) : (uint8_t)(1 + (k * 7) % 40);
     ray_t* iv = with_index(v, kind == RAY_IDX_PART ? ray_index_attach_part : ray_index_attach_hash);
     if (!iv) return RAY_ERR_TYPE;
-    char path[512]; snprintf(path, sizeof path, "%s/%s.bin", dir, name);
+    char path[1024]; TEST_PATHF(path, "%s/%s.bin", dir, name);
     FILE* f = fopen(path, "wb+");
     if (!f) { ray_release(iv); return RAY_ERR_IO; }
     ray_encw_t w;
@@ -1155,8 +1157,8 @@ static ray_err_t idx_golden_sym(const char* dir, const char* name, uint8_t kind)
 static const char* idx_golden_emit(const char* dir) {
     static char why[256];
     (void)ray_test_mkdir_p(dir);
-    char path[512];
-    #define GOLD(name, vec) do { ray_t* gv_ = (vec); snprintf(path, sizeof path, "%s/%s.bin", dir, name); \
+    char path[1024];
+    #define GOLD(name, vec) do { ray_t* gv_ = (vec); TEST_PATHF(path, "%s/%s.bin", dir, name); \
         ray_err_t ge_ = gv_ ? ray_col_save_gen(gv_, path, 2) : RAY_ERR_TYPE; \
         if (gv_) ray_release(gv_); \
         if (ge_ != RAY_OK) { ray_encw_test_force(-1); snprintf(why, sizeof why, "%s: %d", name, (int)ge_); return why; } } while (0)
@@ -1193,7 +1195,7 @@ static const char* idx_golden_emit(const char* dir) {
             ds = ray_str_vec_append(ds, b, (size_t)n);
         }
         if (!ds || RAY_IS_ERR(ds)) return "idx_dict_str";
-        snprintf(path, sizeof path, "%s/idx_dict_str.bin", dir);
+        TEST_PATHF(path, "%s/idx_dict_str.bin", dir);
         FILE* f = fopen(path, "wb+");
         ray_encw_t w; memset(&w, 0, sizeof w);
         ray_encw_test_force_str(RAY_ENC_RAW);                  /* the subject is the region */
@@ -1221,9 +1223,9 @@ static test_result_t test_idx_golden_match(void) {
     const char* why = idx_golden_emit(ray_test_tmp(IDX_TMP "/golden"));
     TEST_ASSERT_FMT(why == NULL, "%s", why);
     for (int i = 0; g_idx_golden[i]; i++) {
-        char a[512], b[512];
+        char a[512], b[1024];
         snprintf(a, sizeof a, "%s/%s.bin", IDX_GOLDEN_DIR, g_idx_golden[i]);
-        snprintf(b, sizeof b, "%s/golden/%s.bin", ray_test_tmp(IDX_TMP), g_idx_golden[i]);
+        TEST_PATHF(b, "%s/golden/%s.bin", ray_test_tmp(IDX_TMP), g_idx_golden[i]);
         size_t na = 0, nb = 0; uint8_t* pa = ix_slurp(a, &na); uint8_t* pb = ix_slurp(b, &nb);
         bool have = pa != NULL;
         bool same = pa && pb && na == nb && memcmp(pa, pb, na) == 0;
@@ -1432,6 +1434,8 @@ static test_result_t test_materialize_unique(void) {
  * would trip at the start of materialization first). */
 static test_result_t test_parse_oom_retry(void) {
     const char* p = ray_test_tmp(IDX_TMP "/o");
+    char pe[RAY_ERR_PATH_MAX + 1];
+    const char* pm = ray_err_path(p, pe);          /* as the message names it (#1883) */
     ray_t* v = ix_hash_col(3000);
     TEST_ASSERT_EQ_I(ray_col_save_gen(v, p, 2), RAY_OK);
     ray_mem_stats_t m0, m1, m2; ray_mem_stats(&m0);
@@ -1445,7 +1449,7 @@ static test_result_t test_parse_oom_retry(void) {
         TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
         TEST_ASSERT_STR_EQ(ray_err_code(r), "oom");
         TEST_ASSERT_TRUE(ray_error_msg() && strstr(ray_error_msg(), "index parse") != NULL);
-        TEST_ASSERT_TRUE(strstr(ray_error_msg(), p) != NULL);
+        TEST_ASSERT_TRUE(strstr(ray_error_msg(), pm) != NULL);
         ray_error_free(r);
         /* The first attempt leaves caches owned by the column object (they
          * go with it, checked below); the second allocates nothing that
@@ -1469,6 +1473,8 @@ static test_result_t test_parse_oom_retry(void) {
  * "materialize", before the region. */
 static test_result_t test_materialize_oom_sweep(void) {
     const char* p = ray_test_tmp(IDX_TMP "/sw");
+    char pe[RAY_ERR_PATH_MAX + 1];
+    const char* pm = ray_err_path(p, pe);          /* as the message names it (#1883) */
     ray_t* v = ix_hash_col(3000);
     TEST_ASSERT_EQ_I(ray_col_save_gen(v, p, 2), RAY_OK);
     ray_mem_stats_t base, m0, m1; ray_mem_stats(&base);
@@ -1493,8 +1499,8 @@ static test_result_t test_materialize_oom_sweep(void) {
         /* every parse failure names the column (the materializer's rewrap
          * of the parse's own path-less errors) */
         if (msg && strstr(msg, "index parse"))
-            TEST_ASSERT_FMT(strstr(msg, p) != NULL, "nth %lld: %s names no path", (long long)nth, msg);
-        if (msg && strstr(msg, "index parse") && strstr(msg, p)) parse_hit = true;
+            TEST_ASSERT_FMT(strstr(msg, pm) != NULL, "nth %lld: %s names no path", (long long)nth, msg);
+        if (msg && strstr(msg, "index parse") && strstr(msg, pm)) parse_hit = true;
         ray_error_free(r);
         ray_mem_stats(&m1);
         TEST_ASSERT_FMT(m1.bytes_allocated == m0.bytes_allocated, "nth %lld leaked %lld bytes (%s)", (long long)nth,

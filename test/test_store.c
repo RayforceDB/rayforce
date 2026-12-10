@@ -1900,9 +1900,9 @@ static test_result_t test_dict_acc_spill(void) {
     int64_t n = 200000;
     ray_t* v = dict_test_col(n, 3000, false);
     TEST_ASSERT_NOT_NULL(v);
-    char spill[256], got_path[256];
-    snprintf(spill, sizeof spill, "%s", ray_test_tmp("/tmp/dict_spill.codes"));
-    snprintf(got_path, sizeof got_path, "%s", ray_test_tmp("/tmp/dict_spill.region"));
+    char spill[1024], got_path[1024];
+    TEST_PATHF(spill, "%s", ray_test_tmp("/tmp/dict_spill.codes"));
+    TEST_PATHF(got_path, "%s", ray_test_tmp("/tmp/dict_spill.region"));
     ray_dict_acc_t acc;
     TEST_ASSERT_EQ_I(ray_dict_acc_init(&acc), RAY_OK);
     TEST_ASSERT_EQ_I(ray_dict_acc_spill(&acc, spill), RAY_OK);
@@ -2545,7 +2545,7 @@ static ray_err_t store_hash_append_legacy(const char* path);
  * passes today (the staged path builds no index); vacuous when the legacy
  * getter decodes a generation-2 column in the equivalence pass. */
 static test_result_t test_staged_bulk_no_hash(void) {
-    char dir[160]; snprintf(dir, sizeof(dir), "%s", ray_test_tmp("/tmp/rayforce-staged-nohash"));
+    char dir[1024]; TEST_PATHF(dir, "%s", ray_test_tmp("/tmp/rayforce-staged-nohash"));
     (void)ray_test_rm_rf(dir);
     int64_t n = 300000;
     ray_t* v = ray_vec_new(RAY_I64, n); v->len = n;
@@ -3352,9 +3352,9 @@ static int store_slot_kind(ray_t* t, int64_t c) {
     return ray_table_col_meta_idx(t, c, &m) ? (int)m.index_kind : -1;
 }
 static test_result_t test_resave_keeps_hash(void) {
-    char dirs[2][160];
-    snprintf(dirs[0], sizeof(dirs[0]), "%s", ray_test_tmp("/tmp/rayforce-resave-hash0"));
-    snprintf(dirs[1], sizeof(dirs[1]), "%s", ray_test_tmp("/tmp/rayforce-resave-hash1"));
+    char dirs[2][1024];
+    TEST_PATHF(dirs[0], "%s", ray_test_tmp("/tmp/rayforce-resave-hash0"));
+    TEST_PATHF(dirs[1], "%s", ray_test_tmp("/tmp/rayforce-resave-hash1"));
     for (int i = 0; i < 2; i++) (void)ray_test_rm_rf(dirs[i]);
     int64_t n = 300000;
     ray_t* v = ray_vec_new(RAY_I64, n); v->len = n;
@@ -5614,9 +5614,9 @@ static test_result_t test_serde_error_list_own_messages(void) {
 static test_result_t test_journal_error_list_own_messages(void) {
     ray_runtime_t* rt = ray_runtime_create(0, NULL);
     TEST_ASSERT_NOT_NULL(rt);
-    char base[128], path[160];
-    snprintf(base, sizeof base, "%s/jrn_err_list", ray_test_tmp_root());
-    snprintf(path, sizeof path, "%s.log", base);
+    char base[1024], path[1024];
+    TEST_PATHF(base, "%s/jrn_err_list", ray_test_tmp_root());
+    TEST_PATHF(path, "%s.log", base);
     unlink(path);
     ray_err_t opened = ray_journal_open(base, RAY_JOURNAL_SYNC);
     ray_t* l = err_list_new();
@@ -5631,7 +5631,7 @@ static test_result_t test_journal_error_list_own_messages(void) {
     FILE* f = fopen(path, "rb");
     if (f) { n = (int64_t)fread(buf, 1, sizeof buf, f); fclose(f); }
     unlink(path);
-    snprintf(path, sizeof path, "%s.lk", base);
+    TEST_PATHF(path, "%s.lk", base);
     unlink(path);
     ray_runtime_destroy(rt);
 
@@ -7972,9 +7972,9 @@ static test_result_t test_parted_cache_limit(void) {
     ray_t* src = parted_remount_part(10);
     ray_t* views[1025];
     for (int i = 0; i < 1025; i++) {
-        char path[128], name[24];
+        char path[1024], name[24];
         snprintf(name, sizeof(name), "t%d", i);
-        snprintf(path, sizeof(path), "%s/1/%s", TMP_PARTED_ROOT, name);
+        TEST_PATHF(path, "%s/1/%s", TMP_PARTED_ROOT, name);
         TEST_ASSERT_EQ_I(ray_splay_save_bulk_mode(src, path, NULL, RAY_COMPRESS_OFF), RAY_OK);
         views[i] = ray_read_parted(TMP_PARTED_ROOT, name);
         TEST_ASSERT_TRUE(views[i] && !RAY_IS_ERR(views[i]));
@@ -8018,10 +8018,10 @@ static int64_t parted_gen_first(ray_t* view, int64_t part) {
 
 static test_result_t test_parted_generation_check(void) {
     (void)ray_test_rm_rf(TMP_PARTED_ROOT);
-    char p1[256], p2[256], gen[1024], path[1200];
+    char p1[1024], p2[1024], gen[1024], path[1200];
     FILE* f;
-    snprintf(p1, sizeof p1, "%s/1/t", TMP_PARTED_ROOT);
-    snprintf(p2, sizeof p2, "%s/2/t", TMP_PARTED_ROOT);
+    TEST_PATHF(p1, "%s/1/t", TMP_PARTED_ROOT);
+    TEST_PATHF(p2, "%s/2/t", TMP_PARTED_ROOT);
     ray_t* a = parted_remount_part(10);
     ray_t* b = parted_remount_part(20);
     ray_t* c = parted_remount_part(30);
@@ -8146,10 +8146,10 @@ static test_result_t parted_generation_relinked(bool during_load) {
     const char* db = ray_test_tmp(TMP_PARTED_ROOT_LIT "_b");
     (void)ray_test_rm_rf(da);
     (void)ray_test_rm_rf(db);
-    char ta[256], tb[256], ga[1024], gb[1024], gb2[1200], link[256], cur[300];
-    snprintf(ta, sizeof ta, "%s/1/t", da);
-    snprintf(tb, sizeof tb, "%s/1/t", db);
-    snprintf(link, sizeof link, "%s/1", TMP_PARTED_ROOT);
+    char ta[1024], tb[1024], ga[1024], gb[1024], gb2[1200], link[1024], cur[1024];
+    TEST_PATHF(ta, "%s/1/t", da);
+    TEST_PATHF(tb, "%s/1/t", db);
+    TEST_PATHF(link, "%s/1", TMP_PARTED_ROOT);
     ray_t* a = parted_remount_part(10);
     ray_t* b = parted_remount_part(20);
     TEST_ASSERT_EQ_I(parted_gen_save(a, ta), RAY_OK);
@@ -8162,16 +8162,16 @@ static test_result_t parted_generation_relinked(bool during_load) {
     const char* name = ga + strlen(ta) + 1;   /* ".generations/g-..." */
     snprintf(gb2, sizeof gb2, "%s/%s", tb, name);
     TEST_ASSERT_EQ_I(rename(gb, gb2), 0);
-    snprintf(cur, sizeof cur, "%s/.current", tb);
+    TEST_PATHF(cur, "%s/.current", tb);
     FILE* f = fopen(cur, "wb");
     TEST_ASSERT_NOT_NULL(f);
     TEST_ASSERT_TRUE(fprintf(f, "%s\n", name) > 0);
     TEST_ASSERT_EQ_I(fclose(f), 0);
 
     TEST_ASSERT_EQ_I(ray_test_mkdir_p(TMP_PARTED_ROOT), 0);
-    char target_a[300], target_b[300];
-    snprintf(target_a, sizeof target_a, "%s/1", da);
-    snprintf(target_b, sizeof target_b, "%s/1", db);
+    char target_a[1024], target_b[1024];
+    TEST_PATHF(target_a, "%s/1", da);
+    TEST_PATHF(target_b, "%s/1", db);
     TEST_ASSERT_EQ_I(symlink(target_a, link), 0);
     parted_relink_t relink = { link, target_b, false };
     if (during_load) ray_parted_test_after_load(parted_relink_hook, &relink);
@@ -8236,8 +8236,8 @@ static bool parted_cache_remount(ray_t** views, int i, bool* reused) {
 static test_result_t parted_cache_recency(void) {
     (void)ray_test_rm_rf(TMP_PARTED_ROOT);
     for (int i = 0; i < 5; i++) {
-        char path[128];
-        snprintf(path, sizeof(path), "%s/1/t%d", TMP_PARTED_ROOT, i);
+        char path[1024];
+        TEST_PATHF(path, "%s/1/t%d", TMP_PARTED_ROOT, i);
         ray_t* src = parted_remount_part(10 * i);
         TEST_ASSERT_EQ_I(ray_splay_save_mode(src, path, NULL, RAY_COMPRESS_OFF), RAY_OK);
         ray_release(src);

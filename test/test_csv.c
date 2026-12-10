@@ -1911,7 +1911,8 @@ static test_result_t test_csv_native_pooled_batches(void) {
     ray_heap_init(); (void)ray_sym_init();
     FILE* fp = fopen(TMP_CSV,"wb"); TEST_ASSERT_NOT_NULL(fp);
     fprintf(fp,"id,text\n1,first long pooled string\n2,second long pooled string\n3,\n4,fourth long pooled string\n5,last long pooled string\n"); fclose(fp);
-    char dir[128]; snprintf(dir,sizeof(dir),"/tmp/rayforce-csv-stream-%d",(int)getpid());
+    const char* dir = ray_test_tmp("/tmp/rayforce-csv-stream");
+    (void)ray_test_rm_rf(dir);
     const int8_t types[] = {RAY_I32,RAY_STR};
     TEST_ASSERT_EQ_I(ray_csv_save_splayed_named_opts(TMP_CSV,',',true,types,2,NULL,0,dir,2),RAY_OK);
     ray_t* table = ray_read_splayed(dir,NULL); TEST_ASSERT_FALSE(RAY_IS_ERR(table));
@@ -1923,9 +1924,7 @@ static test_result_t test_csv_native_pooled_batches(void) {
         TEST_ASSERT_EQ_I(((int32_t*)ray_data(ray_table_get_col_idx(table,0)))[i],i+1);
     }
     ray_release(table);
-    const char* files[] = {"id","text",".d"}; char path[160];
-    for (int i = 0; i < 3; i++) { snprintf(path,sizeof(path),"%s/%s",dir,files[i]); unlink(path); }
-    rmdir(dir); unlink(TMP_CSV); ray_sym_destroy(); ray_heap_destroy();
+    (void)ray_test_rm_rf(dir); unlink(TMP_CSV); ray_sym_destroy(); ray_heap_destroy();
     PASS();
 }
 
@@ -1997,8 +1996,9 @@ static test_result_t test_csv_streaming_infers_like_read(void) {
 
 static test_result_t test_csv_parted_zones(void) {
     ray_heap_init(); (void)ray_sym_init();
-    char root[128],leaf[160],path[200];
-    snprintf(root,sizeof(root),"/tmp/rayforce-csv-zones-%d",(int)getpid());
+    const char* root = ray_test_tmp("/tmp/rayforce-csv-zones");
+    char leaf[1024],path[1024];
+    (void)ray_test_rm_rf(root);
     FILE* f=fopen(TMP_CSV,"w"); TEST_ASSERT_TRUE(f != NULL);
     fputs("x,y,s\n",f);
     for(int i=0;i<65539;i++) fprintf(f,"%d,%d,value-%d\n",i,65538-i,i%257);
@@ -2006,8 +2006,8 @@ static test_result_t test_csv_parted_zones(void) {
     int8_t types[]={RAY_I32,RAY_I64,RAY_SYM};
     TEST_ASSERT_EQ_I(ray_csv_save_parted_named_opts(TMP_CSV,',',true,types,3,NULL,0,root,"hits",65536),RAY_OK);
     for(int p=0;p<2;p++) {
-        snprintf(leaf,sizeof(leaf),"%s/%d/hits",root,p);
-        snprintf(path,sizeof(path),"%s/.sym",root);
+        TEST_PATHF(leaf,"%s/%d/hits",root,p);
+        TEST_PATHF(path,"%s/.sym",root);
         ray_t* t=ray_read_splayed(leaf,path); TEST_ASSERT_FALSE(RAY_IS_ERR(t));
         TEST_ASSERT_EQ_I(ray_table_nrows(t),p ? 3 : 65536);
         for(int c=0;c<2;c++) {
@@ -2031,11 +2031,8 @@ static test_result_t test_csv_parted_zones(void) {
             TEST_ASSERT_TRUE(!strcmp(ray_str_ptr(cell),expected));
         }
         ray_release(t);
-        const char* names[]={"x","y","s",".d"};
-        for(int c=0;c<4;c++) { snprintf(path,sizeof(path),"%s/%s",leaf,names[c]); unlink(path); }
-        rmdir(leaf); snprintf(path,sizeof(path),"%s/%d",root,p); rmdir(path);
     }
-    snprintf(path,sizeof(path),"%s/.sym",root); unlink(path); rmdir(root); unlink(TMP_CSV);
+    (void)ray_test_rm_rf(root); unlink(TMP_CSV);
     ray_sym_destroy(); ray_heap_destroy(); PASS();
 }
 
@@ -2046,10 +2043,10 @@ static test_result_t test_csv_parted_zones(void) {
  * existing root (non-staged path, which runs ray_splay_build_indexes).
  * A guard that passes today; it cannot go red until the policy changes. */
 static test_result_t csv_parted_assert_no_hash(const char* root) {
-    char leaf[200], sym[200];
-    snprintf(sym, sizeof(sym), "%s/.sym", root);
+    char leaf[1024], sym[1024];
+    TEST_PATHF(sym, "%s/.sym", root);
     for (int p = 0; p < 2; p++) {
-        snprintf(leaf, sizeof(leaf), "%s/%d/t", root, p);
+        TEST_PATHF(leaf, "%s/%d/t", root, p);
         ray_t* t = ray_read_splayed(leaf, sym);
         TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
         for (int c = 0; c < 2; c++) {
@@ -2063,8 +2060,8 @@ static test_result_t csv_parted_assert_no_hash(const char* root) {
 }
 static test_result_t test_csv_parted_no_segment_hash(void) {
     ray_heap_init(); (void)ray_sym_init();
-    char root[160];
-    snprintf(root, sizeof(root), "%s", ray_test_tmp("/tmp/rayforce-csv-nohash"));
+    char root[1024];
+    TEST_PATHF(root, "%s", ray_test_tmp("/tmp/rayforce-csv-nohash"));
     (void)ray_test_rm_rf(root);
     FILE* f = fopen(TMP_CSV, "w"); TEST_ASSERT_TRUE(f != NULL);
     fputs("u,c\n", f);

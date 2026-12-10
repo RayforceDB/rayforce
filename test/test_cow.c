@@ -649,14 +649,14 @@ static test_result_t test_cow_plan_fail(void) {
     {
         const char* dir = ray_test_tmp("/tmp/rf_cow_planp");
         (void)ray_test_rm_rf(dir);
-        char q[512];
+        char q[2048];
         for (int p = 1; p <= 2; p++) {
-            snprintf(q, sizeof q, "(.db.splayed.set \"%s/2024.01.0%d/t/\" (table [i y k j] (list [3 1 4 1 5] ['p 'q 'p 'q 'q] [1 2 1 2 2] [4 0 4 4 7])) \"%s/.sym\")", dir, p, dir);
+            TEST_PATHF(q, "(.db.splayed.set \"%s/2024.01.0%d/t/\" (table [i y k j] (list [3 1 4 1 5] ['p 'q 'p 'q 'q] [1 2 1 2 2] [4 0 4 4 7])) \"%s/.sym\")", dir, p, dir);
             ray_t* w = ray_eval_str(q);
             TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "a partition is written");
             ray_release(w);
         }
-        snprintf(q, sizeof q, "(set Tp (.db.parted.get \"%s\" 't))", dir);
+        TEST_PATHF(q, "(set Tp (.db.parted.get \"%s\" 't))", dir);
         ray_t* w = ray_eval_str(q);
         TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "the parted table is read");
         ray_release(w);
@@ -976,13 +976,13 @@ static test_result_t test_cow_plan_fail_write(void) {
     /* the same over a splayed table read from disk */
     const char* dir = ray_test_tmp("/tmp/rf_cow_planw");
     (void)ray_test_rm_rf(dir);
-    char q[512];
-    snprintf(q, sizeof q, "(.db.splayed.set \"%s/t/\" (table [i y k j v] (list [3 1 4 1 5] ['p 'q 'p 'q 'q] [1 2 1 2 2] [4 0 4 4 7] [10 20 30 40 50])))", dir);
+    char q[1024];
+    TEST_PATHF(q, "(.db.splayed.set \"%s/t/\" (table [i y k j v] (list [3 1 4 1 5] ['p 'q 'p 'q 'q] [1 2 1 2 2] [4 0 4 4 7] [10 20 30 40 50])))", dir);
     ray_t* w = ray_eval_str(q);
     TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "the splayed table is written");
     ray_release(w);
-    char mkd[512];
-    snprintf(mkd, sizeof mkd, "(set T (.db.splayed.get \"%s/t/\"))", dir);
+    char mkd[1024];
+    TEST_PATHF(mkd, "(set T (.db.splayed.get \"%s/t/\"))", dir);
     for (size_t i = 0; i < 2; i++)
         if (plan_fail_write_sweep(mkd, qs[i], "T") < 0) bad++;
     ray_t* z = ray_eval_str("(set T 0)");
@@ -1215,22 +1215,22 @@ static test_result_t test_cow_write_fail(void) {
     /* splayed on disk, and parted: the files are never written */
     const char* dir = ray_test_tmp("/tmp/rf_cow_wfail");
     (void)ray_test_rm_rf(dir);
-    char q[512];
-    snprintf(q, sizeof q, "(.db.splayed.set \"%s/s/\" (table [k s v] (list [1 2 3] ['a 'b 'c] [10 20 30])))", dir);
+    char q[2048];
+    TEST_PATHF(q, "(.db.splayed.set \"%s/s/\" (table [k s v] (list [1 2 3] ['a 'b 'c] [10 20 30])))", dir);
     ray_t* w = ray_eval_str(q);
     TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "the splayed table is written");
     ray_release(w);
     for (int p = 1; p <= 2; p++) {
-        snprintf(q, sizeof q, "(.db.splayed.set \"%s/p/2024.01.0%d/t/\" (table [k s v] (list [1 2 3] ['a 'b 'c] [10 20 30])) \"%s/p/.sym\")", dir, p, dir);
+        TEST_PATHF(q, "(.db.splayed.set \"%s/p/2024.01.0%d/t/\" (table [k s v] (list [1 2 3] ['a 'b 'c] [10 20 30])) \"%s/p/.sym\")", dir, p, dir);
         w = ray_eval_str(q);
         TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "a partition is written");
         ray_release(w);
     }
-    char mks[512], mkp[512], mkl[512];
-    snprintf(mks, sizeof mks, "(set G (.db.splayed.get \"%s/s/\"))", dir);
-    snprintf(mkp, sizeof mkp, "(set G (.db.parted.get \"%s/p\" 't))", dir);
+    char mks[1024], mkp[1024], mkl[1024];
+    TEST_PATHF(mks, "(set G (.db.splayed.get \"%s/s/\"))", dir);
+    TEST_PATHF(mkp, "(set G (.db.parted.get \"%s/p\" 't))", dir);
     /* a live tail the binding alone holds: a same-key insert appends in place */
-    snprintf(mkl, sizeof mkl, "(do (set G (.db.parted.get \"%s/p\" 't)) (insert 'G 2024.01.03 (list 9 'z 90)))", dir);
+    TEST_PATHF(mkl, "(do (set G (.db.parted.get \"%s/p\" 't)) (insert 'G 2024.01.03 (list 9 'z 90)))", dir);
     static const char* const qsp[] = {
         "(insert 'G (list 4 'd 40))",
         "(insert 'G (table [k s v] (list [4 5] ['d 'e] [40 50])))",
@@ -1252,23 +1252,23 @@ static test_result_t test_cow_write_fail(void) {
         if (plan_fail_write_sweep(mkl, qp[i], "G") <= 0) bad++;
     }
     /* the same with a hash index on k and a sorted v, written with them */
-    snprintf(q, sizeof q, "(.db.splayed.set \"%s/hs/\" (table [k v w] (list (.idx.hash [1 2 3]) (.attr.set 'sorted [10 20 30]) [1.5 2.5 3.5])))", dir);
+    TEST_PATHF(q, "(.db.splayed.set \"%s/hs/\" (table [k v w] (list (.idx.hash [1 2 3]) (.attr.set 'sorted [10 20 30]) [1.5 2.5 3.5])))", dir);
     w = ray_eval_str(q);
     TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "the indexed splayed table is written");
     ray_release(w);
     for (int p = 1; p <= 2; p++) {
-        snprintf(q, sizeof q, "(.db.splayed.set \"%s/hp/2024.01.0%d/t/\" (table [k v] (list (.idx.hash [1 2 3]) (.attr.set 'sorted [10 20 30]))) \"%s/hp/.sym\")", dir, p, dir);
+        TEST_PATHF(q, "(.db.splayed.set \"%s/hp/2024.01.0%d/t/\" (table [k v] (list (.idx.hash [1 2 3]) (.attr.set 'sorted [10 20 30]))) \"%s/hp/.sym\")", dir, p, dir);
         w = ray_eval_str(q);
         TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "an indexed partition is written");
         ray_release(w);
     }
-    snprintf(mks, sizeof mks, "(set G (.db.splayed.get \"%s/hs/\"))", dir);
+    TEST_PATHF(mks, "(set G (.db.splayed.get \"%s/hs/\"))", dir);
     for (size_t i = 0; i < 5; i++)
         if (plan_fail_write_sweep(mks, qh[i], sth) <= 0) bad++;
     static const char* const stp =
         "(list G (find (at G 'k) 2) (map (fn [c] (.attr.get (at G c))) (key G)))";
-    snprintf(mkp, sizeof mkp, "(set G (.db.parted.get \"%s/hp\" 't))", dir);
-    snprintf(mkl, sizeof mkl, "(do (set G (.db.parted.get \"%s/hp\" 't)) (insert 'G 2024.01.03 (list 9 90)))", dir);
+    TEST_PATHF(mkp, "(set G (.db.parted.get \"%s/hp\" 't))", dir);
+    TEST_PATHF(mkl, "(do (set G (.db.parted.get \"%s/hp\" 't)) (insert 'G 2024.01.03 (list 9 90)))", dir);
     static const char* const qhp[] = {
         "(insert 'G 2024.01.03 (list 4 40))",
         "(insert 'G 2024.01.03 (table [k v] (list [4 5] [40 50])))",
@@ -1389,8 +1389,8 @@ static test_result_t test_cow_asof_join_fail(void) {
         "(set Pr (.db.parted.get \"%s/q/\" 'q))",
     };
     for (size_t i = 0; i < sizeof parts / sizeof *parts; i++) {
-        char q[512];
-        snprintf(q, sizeof q, parts[i], dir);
+        char q[1024];
+        TEST_PATHF(q, parts[i], dir);
         ray_t* r = ray_eval_str(q);
         TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "the parted tables are written");
         ray_release(r);
@@ -1581,20 +1581,20 @@ static test_result_t test_cow_take_sites_fail(void) {
     const char* dir = ray_test_tmp("/tmp/rf_cow_take9");
     (void)ray_test_rm_rf(dir);
     TEST_ASSERT_EQ_I(ray_test_mkdir_p(dir), 0);
-    char path[512], q[1024];
-    snprintf(path, sizeof path, "%s/j.log", dir);
+    char path[1024], q[1024];
+    TEST_PATHF(path, "%s/j.log", dir);
     FILE* f = fopen(path, "wb");
     TEST_ASSERT(f != NULL, "fixture");
     fclose(f);
-    snprintf(q, sizeof q, "(.log.validate \"%s\")", path);                           /* ops/journal.c */
+    TEST_PATHF(q, "(.log.validate \"%s\")", path);                                   /* ops/journal.c */
     TEST_ASSERT_FMT(take_sweep_one(q, false) >= 0, "%s", q);
-    snprintf(q, sizeof q, "(.db.splayed.set \"%s/s/\" (table [a b] (list (list [1 2] [3]) (list \"p\" \"q\"))))", dir);
+    TEST_PATHF(q, "(.db.splayed.set \"%s/s/\" (table [a b] (list (list [1 2] [3]) (list \"p\" \"q\"))))", dir);
     ray_t* r = ray_eval_str(q);
     TEST_ASSERT(r && !RAY_IS_ERR(r), "fixture");
     ray_release(r);
-    snprintf(q, sizeof q, "(.db.splayed.get \"%s/s/\")", dir);                         /* store/col.c */
+    TEST_PATHF(q, "(.db.splayed.get \"%s/s/\")", dir);                                 /* store/col.c */
     TEST_ASSERT_FMT(take_sweep_one(q, false) >= 0, "%s", q);
-    snprintf(q, sizeof q, "(count (.db.splayed.set \"%s/w/\" T9))", dir);               /* store/splay.c */
+    TEST_PATHF(q, "(count (.db.splayed.set \"%s/w/\" T9))", dir);                       /* store/splay.c */
     TEST_ASSERT_FMT(take_sweep_one(q, false) >= 0, "%s", q);
     (void)ray_test_rm_rf(dir);
     ray_t* z = ray_eval_str("(do (set T9 0) (set Db9 0) (set E9 0) (set V9 0) (set Z9 0))");

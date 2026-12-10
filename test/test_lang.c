@@ -18789,15 +18789,15 @@ static test_result_t test_read_os_reason(void) {
         fputs("x", f);
         fclose(f);
         TEST_ASSERT_EQ_I(chmod(path, 0), 0);
-        char src[512];
-        snprintf(src, sizeof src, "(read \"%s\")", path);
+        char src[2048];
+        TEST_PATHF(src, "(read \"%s\")", path);
         ray_t* r = ray_eval_str(src);
         bool io = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "io") == 0;
         const char* m = io ? ray_err_msg(r) : NULL;
         /* the path by its file name: a long temp root shows it by its tail */
         bool named = m && strncmp(m, "read \"", 6) == 0 && strstr(m, "rf_read_noperm\": ") && strstr(m, strerror(EACCES));
-        char mcopy[512];
-        snprintf(mcopy, sizeof mcopy, "%s", m ? m : "(none)");
+        char mcopy[1024];
+        TEST_PATHF(mcopy, "%s", m ? m : "(none)");
         if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
         /* a CSV import of the same unreadable file says so too, not the
          * reason a later call of the import's cleanup left (review of #1884) */
@@ -18808,7 +18808,7 @@ static test_result_t test_read_os_reason(void) {
         bool imp_ok[2] = { false, false };
         char imp_msg[2][512];
         for (int k = 0; k < 2; k++) {
-            snprintf(src, sizeof src, imports[k], path, path);
+            TEST_PATHF(src, imports[k], path, path);
             ray_t* ri = ray_eval_str(src);
             const char* mi = ri && RAY_IS_ERR(ri) ? ray_err_msg(ri) : NULL;
             imp_ok[k] = ri && RAY_IS_ERR(ri) && strcmp(ray_err_code(ri), "io") == 0 &&
@@ -18900,14 +18900,14 @@ static test_result_t test_col_file_messages(void) {
     TEST_ASSERT_EQ_I(truncate(path, 40), 0);
     ray_t* r = ray_col_load(path);
     bool corrupt = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "corrupt") == 0;
-    char m1[256];
-    snprintf(m1, sizeof m1, "%s", corrupt && ray_err_msg(r) ? ray_err_msg(r) : "(none)");
+    char m1[1024];
+    TEST_PATHF(m1, "%s", corrupt && ray_err_msg(r) ? ray_err_msg(r) : "(none)");
     if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
     (void)unlink(path);
     ray_t* r2 = ray_col_load(path);
     bool io = r2 && RAY_IS_ERR(r2) && strcmp(ray_err_code(r2), "io") == 0;
-    char m2[256];
-    snprintf(m2, sizeof m2, "%s", io && ray_err_msg(r2) ? ray_err_msg(r2) : "(none)");
+    char m2[1024];
+    TEST_PATHF(m2, "%s", io && ray_err_msg(r2) ? ray_err_msg(r2) : "(none)");
     if (r2) { if (RAY_IS_ERR(r2)) ray_error_free(r2); else ray_release(r2); }
     TEST_ASSERT_TRUE(corrupt);
     TEST_ASSERT_FMT(strstr(m1, "column") && strstr(m1, "shorter than its data"), "truncated: %s", m1);

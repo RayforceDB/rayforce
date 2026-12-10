@@ -96,6 +96,17 @@ void ray_test_fatal(const char* fmt, ...) {
     abort();
 }
 
+int ray_test_pathf(const char* file, int line, char* buf, size_t cap, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, cap, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= cap)
+        ray_test_fatal("%s:%d: a path needs %d bytes, its buffer holds %zu (a long TMPDIR?)",
+                       file, line, n, cap);
+    return n;
+}
+
 /* ─── ANSI colors (disabled when not a TTY) ──────────────────────── */
 
 static int g_color = 0;
@@ -1280,7 +1291,9 @@ static test_status_t run_job(const test_job_t* j, int* pass, int* fail, int* ski
 static int tmp_root_init(void) {
     const char* test_tmp = getenv("TMPDIR");
     if (!test_tmp || !*test_tmp) test_tmp = "/tmp";
-    int tmp_len = snprintf(g_tmp_root, sizeof g_tmp_root, "%s/rayforce_t.%ld", test_tmp, (long)getpid());
+    int dir_len = (int)strlen(test_tmp);
+    while (dir_len > 0 && test_tmp[dir_len - 1] == '/') dir_len--;   /* TMPDIR=/x/ names /x/rayforce_t.<pid>, not /x//... */
+    int tmp_len = snprintf(g_tmp_root, sizeof g_tmp_root, "%.*s/rayforce_t.%ld", dir_len, test_tmp, (long)getpid());
     if (tmp_len < 0 || (size_t)tmp_len >= sizeof g_tmp_root) {
         fprintf(stderr, "TMPDIR path too long\n"); return -1;
     }
