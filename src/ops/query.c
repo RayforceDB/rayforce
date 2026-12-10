@@ -37357,8 +37357,9 @@ static __attribute__((noinline)) ray_t* update_bind_named(int64_t sym, ray_t* r)
 static ray_t* query_dict_upsert_key(ray_t* d, ray_t* k, ray_t* v);
 /* `e` with each `do` whose earlier forms are all literals (an atom, a
  * vector, a quoted form: no name, no call), which can neither raise nor
- * have an effect, replaced by its last form; NULL when there is none.
- * Owned.  A select and an update read such a do as its last form (#1650):
+ * have an effect, replaced by its last form when that binds no name; NULL
+ * when there is none.  Owned.  A select and an update read such a do as
+ * its last form (#1650):
  * (do 0 [3 5 6 7]) is [3 5 6 7], a free vector as long as the table read
  * as a column (#1492, #2569, #2571). */
 typedef struct { int64_t do_id, quote_id, fn_id; } literal_do_syms_t;
@@ -37376,6 +37377,52 @@ static const literal_do_syms_t* literal_do_syms(void) {
     return &ids;
 }
 
+static bool builtin_runs_code(const ray_t* b);
+static ray_t* sym_binding(int64_t s);
+/* Is name `id` (a dotted path too) bound, local before global and through
+ * one name, to let or to a builtin that runs code it does not show (eval,
+ * parse and their kin); or, when it is called (`callee`), to a container
+ * that may hold one? */
+static bool literal_do_name_binds(int64_t id, bool callee) {
+    ray_t* b = sym_binding(id);
+    if (b && b->type == -RAY_SYM) b = sym_binding(b->i64);
+    if (!b) return false;
+    if (b->type == RAY_DICT || b->type == RAY_LIST || b->type == RAY_TABLE) return callee;
+    return (b->type >= RAY_UNARY && b->type <= RAY_VARY && query_lead_fn_is(b, (const void*)ray_let_fn)) ||
+           builtin_runs_code(b);
+}
+/* May the last form `e` of a do bind a name the do scopes, outside a quote
+ * and a lambda: a name in it bound to let or to eval and its kin, a call
+ * whose callee (its head, or a function given to map, fold and their kin)
+ * is computed, a dotted path or a container?  Best effort: a lambda can
+ * still hand eval back.  `callee`: `e` is called. */
+static bool literal_do_last_binds(ray_t* e, bool callee, int depth) {
+    if (!e) return false;
+    /* a symbol called, 'f as (f ...), is the name it holds */
+    if (e->type == -RAY_SYM) return (callee || !(e->attrs & ATTR_QUOTED)) && literal_do_name_binds(e->i64, callee);
+    if (e->type >= RAY_UNARY && e->type <= RAY_VARY)   /* a builtin object */
+        return query_lead_fn_is(e, (const void*)ray_let_fn) || builtin_runs_code(e);
+    if (e->type == RAY_LAMBDA) return false;
+    if (e->type != RAY_LIST || !e->len) return callee;
+    if (e->attrs & ATTR_QUOTED) return false;
+    if (depth > 32) return true;
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* h = el[0];
+    ray_t* f = query_lead_head_fn(e);
+    /* a lambda written in place scopes its own let */
+    if (query_lead_fn_is(f, (const void*)ray_fn)) return false;
+    /* any other value computed and then called, a quoted one too */
+    if (callee) return true;
+    if (query_lead_fn_is(f, (const void*)ray_quote_fn)) return false;
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && ray_sym_is_dotted(h->i64)) return true;
+    uint8_t calls = f ? lit_call_hof_args(f) : 0;
+    for (int64_t i = 0; i < e->len; i++) {
+        bool called = i == 0 || (i <= 8 && (calls & (1u << (i - 1))));
+        if (literal_do_last_binds(el[i], called, depth + 1)) return true;
+    }
+    return false;
+}
+
 static ray_t* select_strip_literal_do(ray_t* e, const literal_do_syms_t* ids, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > 256) return NULL;
     ray_t** es = (ray_t**)ray_data(e);
@@ -37391,9 +37438,11 @@ static ray_t* select_strip_literal_do(ray_t* e, const literal_do_syms_t* ids, in
                 ray_t* last = select_strip_literal_do(es[e->len - 1], ids, depth + 1);
                 if (last && RAY_IS_ERR(last)) return last;
                 if (!last) { ray_retain(es[e->len - 1]); last = es[e->len - 1]; }
-                /* only a literal or a bare name: a call (a let among them)
-                 * is the do's to scope (#2575 review) */
-                if (last->type != RAY_LIST || (last->attrs & ATTR_QUOTED)) return last;
+                /* a literal, a bare name or a call binding no name: a
+                 * let, or code run through eval, is the do's to scope
+                 * (#2575 review) */
+                if (last->type != RAY_LIST || (last->attrs & ATTR_QUOTED) || !literal_do_last_binds(last, false, 0))
+                    return last;
                 ray_release(last);
             }
         }
@@ -37405,10 +37454,14 @@ static ray_t* select_strip_literal_do(ray_t* e, const literal_do_syms_t* ids, in
         if (!x) continue;
         if (RAY_IS_ERR(x)) { if (out) ray_release(out); return x; }
         if (!out) {
-            out = ray_list_new((int32_t)e->len);
-            for (int64_t j = 0; j < e->len && out && !RAY_IS_ERR(out); j++) out = ray_list_append_take(out, es[j]);
+            /* one copy of the list, its items retained */
+            if (!(e->attrs & (RAY_ATTR_SLICE | RAY_ATTR_ARENA | RAY_ATTR_HAS_INDEX))) out = ray_alloc_copy(e);
+            else {
+                out = ray_list_new((int32_t)e->len);
+                for (int64_t j = 0; j < e->len && out && !RAY_IS_ERR(out); j++) out = ray_list_append_take(out, es[j]);
+                if (out && !RAY_IS_ERR(out)) out->attrs = e->attrs;
+            }
             if (!out || RAY_IS_ERR(out)) { ray_release(x); return out ? out : ray_error("oom", NULL); }
-            out->attrs = e->attrs;
         }
         ray_t** os = (ray_t**)ray_data(out);
         ray_release(os[i]); os[i] = x;
@@ -37458,9 +37511,10 @@ static bool expr_binds_name(ray_t* e, int64_t sym, int depth) {
 static bool query_do_unbound(ray_t* q, ray_t* keys, ray_t** vs, int64_t nq, int64_t do_sym) {
     if (ray_env_has_lexical_local(do_sym)) return false;
     ray_t* from = NULL;
+    int64_t from_id = select_clause_ids()[0];
     for (int64_t i = 0; i < nq; i++) {
         if (expr_binds_name(vs[i], do_sym, 0)) return false;
-        if (sym_cell_runtime_id(keys, i) == ray_sym_intern("from", 4)) from = vs[i];
+        if (sym_cell_runtime_id(keys, i) == from_id) from = vs[i];
     }
     ray_t* tbl = from;
     if (tbl && tbl->type == -RAY_SYM) tbl = ray_env_get(tbl->i64);   /* a local, then a global */
@@ -37483,19 +37537,42 @@ static __attribute__((noinline)) ray_t* select_strip_literal_dos(ray_t* q) {
     if (RAY_LIKELY(i0 == nq)) return NULL;
     if (!query_do_unbound(q, keys, vs, nq, do_sym)) return NULL;
     const int64_t* rid = select_clause_ids();
-    ray_t* out = NULL;
+    /* Runtime keys with no index: the new values go into one copy of the
+     * value list, at the slot an upsert finds (the key's first), under a
+     * copy of `q`.  Other keys take ray_dict_upsert as before. */
+    bool copy = ray_sym_vec_domain(keys) == ray_sym_runtime_domain() && !ray_index_has(keys) &&
+                !((q->attrs | keys->attrs | vals->attrs) & (RAY_ATTR_SLICE | RAY_ATTR_ARENA));
+    ray_t* nvals = NULL;   /* copy: the copied values */
+    ray_t* out = NULL;     /* otherwise: the upserted dict */
     for (int64_t i = i0; i < nq; i++) {
         ray_t* v = vs[i];
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (!expr_has_literal_do(v, do_sym, 0) || select_clause_key(rid, kid)) continue;
         ray_t* nv = select_strip_literal_do(v, ids, 0);
         if (!nv) continue;
-        if (RAY_IS_ERR(nv)) { if (out) ray_release(out); return nv; }
+        if (RAY_IS_ERR(nv)) { if (out) ray_release(out); if (nvals) ray_release(nvals); return nv; }
+        if (copy) {
+            if (!nvals && (!(nvals = ray_alloc_copy(vals)) || RAY_IS_ERR(nvals))) {
+                ray_release(nv);
+                return nvals ? nvals : ray_error("oom", NULL);
+            }
+            int64_t j = 0;
+            while (sym_cell_runtime_id(keys, j) != kid) j++;   /* j <= i */
+            ray_t** ns = (ray_t**)ray_data(nvals);
+            if (ns[j]) ray_release(ns[j]);
+            ns[j] = nv;   /* takes nv */
+            continue;
+        }
         if (!out) { out = q; ray_retain(out); }
         out = query_dict_upsert_key(out, ray_sym(kid), nv);   /* takes the key */
         ray_release(nv);
         if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
     }
+    if (!nvals) return out;
+    out = ray_alloc_copy(q);   /* its keys and values retained, its attrs kept */
+    if (!out || RAY_IS_ERR(out)) { ray_release(nvals); return out ? out : ray_error("oom", NULL); }
+    ray_t** sl = ray_dict_slots(out);
+    ray_release(sl[1]); sl[1] = nvals;
     return out;
 }
 /* A select output named twice makes two columns of that name (#2607): that

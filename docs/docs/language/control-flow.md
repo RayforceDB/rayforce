@@ -238,12 +238,18 @@ parameter around the query holding `if`, `and` or `or` is that form too
   earlier form fails the query, as it would outside one.
 - **A `do` of literals is its last form.** When every earlier form is a
   literal (an atom, a vector or a quoted form, no name and no call), a
-  `select` or an `update` reads the `do` as its last form written alone:
-  in `(first (if (> (sum v) 5) (do 0 [3 5 6 7]) 0))` the vector, as long as
+  `select` or an `update` reads the `do` as its last form written alone,
+  unless that form may bind a name the `do` scopes (outside a `quote`
+  and a `fn`): it names `let` or a builtin that runs code, such as
+  `eval`, by any name, or calls a computed value, a dotted name or a
+  container, a lambda written in place aside. In
+  `(first (if (> (sum v) 5) (do 0 [3 5 6 7]) 0))` the vector, as long as
   the table, is read as a column, at the rows `where:` keeps, as without
   the `do`, and one of another length is the same `length` error
   ([#2569](https://github.com/RayforceDB/rayforce/issues/2569),
-  [#2571](https://github.com/RayforceDB/rayforce/issues/2571)).
+  [#2571](https://github.com/RayforceDB/rayforce/issues/2571)). So is a
+  name, a quoted form or a call: `(do 0 G)`, `(do 0 (+ G 1))` and
+  `(do 0 (if (> Z 0) G (til 4)))` read as `G`, `(+ G 1)` and the `if`.
 - **A `do` with an effect stays a `do`.** An effect among the earlier forms
   keeps the `do`, and the effect runs once. In an `update` under `where:`,
   `first` or `last` of a one-value `if` whose tests read no column reads
