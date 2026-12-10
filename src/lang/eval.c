@@ -5140,6 +5140,10 @@ bool ray_is_cond_fn(const void* f) {
 }
 
 static ray_t* g_if_builtin;        /* the `if` builtin's object */
+/* The `at` builtin's object as registered, held whatever the global `at`
+ * is later bound to: a rewrite the planner makes calls it (#2548). */
+static ray_t* g_at_builtin;
+ray_t* ray_at_builtin(void) { return g_at_builtin; }
 static int    g_cond_hooks;        /* passes that asked for the hook */
 static volatile int g_cond_hook_lock;
 
@@ -8305,6 +8309,8 @@ static void ray_register_builtins(void) {
     register_binary("cut",     RAY_FN_NONE, ray_cut_fn);
     register_binary("cross",   RAY_FN_NONE, ray_cross_fn);
     register_binary("at",      RAY_REG_ROWWISE, ray_at_fn);
+    g_at_builtin = ray_env_get(ray_sym_intern("at", 2));
+    if (g_at_builtin) ray_retain(g_at_builtin);
     register_binary("find",    RAY_FN_NONE, ray_find_fn);
     register_binary("fill",    RAY_FN_ATOMIC, ray_fill_fn);
     register_unary("reverse",  RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_reverse_fn);
@@ -8771,6 +8777,7 @@ void ray_lang_destroy(void) {
     ray_callprof_destroy();
     /* Reset global Datalog rule storage */
     ray_dl_reset_rules();
+    if (g_at_builtin) { ray_release(g_at_builtin); g_at_builtin = NULL; }
     ray_env_destroy();
     ray_compile_reset();
     g_call_self_sym = -1;

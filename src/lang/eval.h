@@ -526,6 +526,9 @@ ray_t* ray_rotate_fn(ray_t* vec, ray_t* n_obj);
 ray_t* ray_cut_fn(ray_t* vec, ray_t* idxs);
 ray_t* ray_cross_fn(ray_t* a, ray_t* b);
 ray_t* ray_at_fn(ray_t* vec, ray_t* idx);
+/* The registered `at` builtin's object (borrowed), whatever the global
+ * `at` holds now; NULL before the builtins are registered. */
+ray_t* ray_at_builtin(void);
 ray_t* ray_find_fn(ray_t* vec, ray_t* val);
 ray_t* ray_fill_fn(ray_t* replacement, ray_t* value);
 ray_t* ray_til_fn(ray_t* x);

@@ -387,10 +387,10 @@ static bool qfa_put(ray_t* e, ray_t** out, int64_t i, ray_t* sub) {
  * binding, not the global dict of the name: `(ns.Mif …)` under `(let ns D)`
  * becomes `((at ns 'Mif) …)`, so `ns` resolves to the frame's value and its
  * member is the head, as the direct call reads it (#2463).  The head is the
- * global `at`'s object, the one the direct call reads, not the symbol `at`,
- * so a column or a local named `at` cannot hide it (a global rebind of `at`
- * the direct call would read too).  A new reference to the `(at …)` chain,
- * or NULL.
+ * `at` builtin's object as registered, not the symbol `at` nor the global's
+ * value, so a column, a local or a global rebind of `at` cannot change it:
+ * the direct call reads the member without `at` (#2548).  A new reference
+ * to the `(at …)` chain, or NULL.
  * The builtin is borrowed (not released); each `ray_sym` atom is owned and
  * released after it is appended — on success the append keeps its own
  * reference, on failure it keeps none, so the release frees it either way. */
@@ -400,8 +400,8 @@ static ray_t* qfa_dotted_to_at(int64_t id) {
     if (ns < 2) return NULL;
     int64_t at_id = ray_sym_intern("at", 2);
     if (at_id < 0) return NULL;
-    ray_t* at_fn = ray_env_get_global(at_id);   /* the global `at`, borrowed */
-    bool head_fn = at_fn && !RAY_IS_ERR(at_fn) && at_fn->type >= RAY_LAMBDA && at_fn->type <= RAY_VARY;
+    ray_t* at_fn = ray_at_builtin();   /* the registered builtin, borrowed */
+    bool head_fn = at_fn != NULL;
     ray_t* acc = ray_sym(segs[0]);
     if (!acc || RAY_IS_ERR(acc)) { if (acc) ray_error_free(acc); return NULL; }
     for (int i = 1; i < ns; i++) {
