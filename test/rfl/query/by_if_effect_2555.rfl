@@ -48,23 +48,30 @@ n -- 0
 (at (select {r: (count (if (not false) 0 (do (set n (+ n 1)) [0N 5 6]))) from: t by: k}) 'r) -- [1 1]
 (at (select {r: (count (if (not false) 0 [0N 5 6])) from: t by: k}) 'r) -- [1 1]
 n -- 0
-;; only a vector written as the do's last form: a name, or a form that
-;; reads one, keeps the refusal, whatever the statements before it do
+;; a global named as the do's last form is read when the do runs, after
+;; its statements, per group, as written without the do (#2572); a form
+;; that reads a name, (do S), keeps the refusal
 (set G4 [0N 5 6 0N])
-(select {r: (first (if (> (sum v) 5) (do (+ 1 2) G4) 0)) from: t by: k}) !- domain
+(at (select {r: (first (if (> (sum v) 5) (do (+ 1 2) G4) 0)) from: t by: k}) 'r) -- [0 5]
 (at (select {r: (first (if (> (sum v) 5) G4 0)) from: t by: k}) 'r) -- [0 5]
 (set S [0N 5 6 0N])
-(select {r: (first (if (> (sum v) 5) (do (set S [0N 5 6]) S) 0)) from: t by: k}) !- domain
+(select {r: (first (if (> (sum v) 5) (do (set S [0N 5 6]) S) 0)) from: t by: k}) !- length
+(set S [0N 5 6 0N])
 (select {r: (first (if (> (sum v) 1) (do (set S [1 2 3 4]) (do S)) 0)) from: t by: k}) !- domain
 (set S [0N 5 6 0N])
-(select {r: (first (if (> (sum v) 1) (do (let S [9 8 7 6]) S) 0)) from: t by: k}) !- domain
-(set hs (fn [] (set S [0N 5 6])))
-(select {r: (first (if (> (sum v) 5) (do (hs) S) 0)) from: t by: k}) !- domain
-(select {r: (first (if (> (sum v) 5) (do (alter 'S set 1 9) S) 0)) from: t by: k}) !- domain
+(at (select {r: (first (if (> (sum v) 1) (do (let S [9 8 7 6]) S) 0)) from: t by: k}) 'r) -- [9 8]
 S -- [0N 5 6 0N]
-(select {r: (first (if (> (sum v) 5) (do (eval (parse "(set S [1 9 9 9])")) S) 0)) from: t by: k}) !- domain
+(set hs (fn [] (set S [0N 5 6])))
+(select {r: (first (if (> (sum v) 5) (do (hs) S) 0)) from: t by: k}) !- length
+(set S [0N 5 6 0N])
+(at (select {r: (first (if (> (sum v) 5) (do (alter 'S set 1 9) S) 0)) from: t by: k}) 'r) -- [0 9]
+S -- [0N 9 6 0N]
+(set S [0N 5 6 0N])
+(at (select {r: (first (if (> (sum v) 5) (do (eval (parse "(set S [1 9 9 9])")) S) 0)) from: t by: k}) 'r) -- [0 9]
+(set S [0N 5 6 0N])
 (set T (table [a] (list [1 2])))
-(select {r: (first (if (> (sum v) 5) (do (insert 'T (list 3)) S) 0)) from: t by: k}) !- domain
+(at (select {r: (first (if (> (sum v) 5) (do (insert 'T (list 3)) S) 0)) from: t by: k}) 'r) -- [0 5]
+(count T) -- 3
 ;; arms of different types keep the refusal: the form without the effect
 ;; types the column by both arms ((+ 1 F) of a symbol arm raises type)
 (set n 0)
