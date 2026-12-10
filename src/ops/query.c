@@ -24595,6 +24595,72 @@ static __attribute__((noinline, cold)) ray_t* if_taken_arm(ray_t* expr, ray_t* w
     return NULL;
 }
 
+/* `e` with each `if` that if_taken_arm reads as one arm that is a
+ * whole-column projection put as that arm, where the `if` is `e` or an
+ * argument, at any depth, of a call of a builtin (#2537): the call reads the arm, as the call written with the
+ * arm in place of the `if` does.  A special form, a lambda or a helper is
+ * not entered, its names being its own.  Owned; `e` itself, retained,
+ * when no `if` is put as its arm (`*any` false). */
+static ray_t* if_arms_in_call(ray_t* e, ray_t* written, int64_t kid, ray_t* tbl, int depth, bool* any) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 32) {
+        if (e) ray_retain(e);
+        return e;
+    }
+    ray_t** es = (ray_t**)ray_data(e);
+    const void* form = walk_head_form(es[0]);
+    if (form && ray_is_cond_fn(form) && !query_head_col_hides(tbl, es[0]->i64)) {
+        ray_t* arm = if_taken_arm(e, written, kid, tbl);
+        /* the arm taken is the collection: another arm is read by row as
+         * before, over no rows too (#2198) */
+        if (!arm || !is_whole_column_projection(arm, tbl)) { ray_retain(e); return e; }
+        *any = true;
+        return if_arms_in_call(arm, written, kid, tbl, depth + 1, any);
+    }
+    ray_t* h = es[0];
+    ray_t* f = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && !tbl_has_col(tbl, h->i64) &&
+               !query_head_col_hides(tbl, h->i64) && !ray_env_has_lexical_local(h->i64)
+             ? ray_env_get_head(h->i64) : NULL;
+    if (!f || RAY_IS_ERR(f) || f->type < RAY_UNARY || f->type > RAY_VARY || (f->attrs & RAY_FN_SPECIAL_FORM)) {
+        ray_retain(e);
+        return e;
+    }
+    bool sub = false;
+    ray_t* out = ray_list_new((int32_t)e->len);
+    if (!out) return ray_error("oom", NULL);
+    for (int64_t i = 0; i < e->len; i++) {
+        ray_t* a = i == 0 ? (ray_retain(es[0]), es[0]) : if_arms_in_call(es[i], written, kid, tbl, depth + 1, &sub);
+        if (!a || RAY_IS_ERR(a)) { ray_release(out); return a ? a : ray_error("oom", NULL); }
+        out = ray_list_append_take(out, a);
+        ray_release(a);
+        if (RAY_IS_ERR(out)) return out;
+    }
+    if (!sub) {
+        ray_release(out);
+        ray_retain(e);
+        return e;
+    }
+    *any = true;
+    return out;
+}
+
+/* Is there, in `e` a call of a builtin, an `if` with an arm that is a
+ * whole-column projection (if_has_whole_arm), as an argument at any depth
+ * of calls of builtins (if_arms_in_call)?  Read before any condition. */
+static bool if_has_arm_in_call(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 32) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || tbl_has_col(tbl, h->i64) ||
+        query_head_col_hides(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return false;
+    ray_t* f = ray_env_get_head(h->i64);
+    if (!f || RAY_IS_ERR(f) || f->type < RAY_UNARY || f->type > RAY_VARY) return false;
+    if (depth > 0 && ray_is_cond_fn((const void*)(uintptr_t)f->i64)) return if_has_whole_arm(e, tbl, 0);
+    if (f->attrs & RAY_FN_SPECIAL_FORM) return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (if_has_arm_in_call(es[i], tbl, depth + 1)) return true;
+    return false;
+}
+
 static ray_t* agg_if_one_whole(ray_t* e, ray_t* tbl, int64_t nrows);
 /* `src`, select_if_one_whole's spread of one value of another length than
  * the `nrows` rows (each row's cell holds it), released: what first or last
@@ -37285,6 +37351,100 @@ static ray_t* select_output_twice(ray_t* dict) {
     return NULL;
 }
 
+static bool if_has_arm_in_call(ray_t* e, ray_t* tbl, int depth);
+static ray_t* if_arms_in_call(ray_t* e, ray_t* written, int64_t kid, ray_t* tbl, int depth, bool* any);
+
+/* The select's or update's clauses `q` with each output that calls a
+ * builtin over an `if` the same for every row, with an arm that is a
+ * whole-column projection (if_has_arm_in_call), written with the arm it
+ * takes in the if's place: the call reads that arm, as the direct call
+ * does (#2537), and as an output that is such an `if` reads it (#2522).
+ * Only over a table a name holds, with no clause but from: and a where:
+ * with no effect whose value is a boolean per row: its conditions are
+ * read over the rows the where: keeps, of which there is one or more.
+ * A by: reads them per group, and another clause over other rows.  NULL
+ * when no output has such an `if`. */
+/* Shape alone, before any name is looked up: has `e`, a call, an argument
+ * at any depth that is a call of three or more items with a list past its
+ * first argument, as an `if` with a whole-column projection arm is? */
+static bool if_arm_in_call_shape(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 32) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (!es[0] || es[0]->type != -RAY_SYM) return false;
+    for (int64_t i = 1; i < e->len; i++) {
+        ray_t* a = es[i];
+        if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len < 2) continue;
+        ray_t** as = (ray_t**)ray_data(a);
+        if (a->len >= 3 && as[0] && as[0]->type == -RAY_SYM)
+            for (int64_t j = 2; j < a->len; j++)
+                if (as[j] && as[j]->type == RAY_LIST) return true;
+        if (if_arm_in_call_shape(a, depth + 1)) return true;
+    }
+    return false;
+}
+
+static __attribute__((noinline)) ray_t* select_if_arms_in_calls(ray_t* q, bool update) {
+    if (!q || q->type != RAY_DICT) return NULL;
+    ray_t* keys = ray_dict_keys(q);
+    ray_t* vals = ray_dict_vals(q);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
+    int64_t nq = ray_dict_len(q);
+    ray_t** vs = (ray_t**)ray_data(vals);
+    const int64_t* rid = select_clause_ids();
+    int64_t from_sym = rid[0], where_sym = rid[1];   /* select_clause_ids' order */
+    ray_t* from = NULL;
+    ray_t* where = NULL;
+    bool shape = false;
+    for (int64_t i = 0; i < nq; i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (kid == from_sym) from = vs[i];
+        else if (kid == where_sym) where = vs[i];
+        else if (select_clause_key(rid, kid)) return NULL;
+        else shape = shape || if_arm_in_call_shape(vs[i], 0);
+    }
+    if (RAY_LIKELY(!shape)) return NULL;
+    /* an update names its target quoted, to write it in place */
+    if (!from || from->type != -RAY_SYM || ((from->attrs & ATTR_QUOTED) && !update)) return NULL;
+    /* before any condition runs: an output with such an `if` */
+    ray_t* src = ray_env_get(from->i64);   /* a local, then a global */
+    if (!src || RAY_IS_ERR(src) || src->type != RAY_TABLE) return NULL;
+    int64_t i0 = 0;
+    while (i0 < nq && (sym_cell_runtime_id(keys, i0) == from_sym || sym_cell_runtime_id(keys, i0) == where_sym ||
+                       !vs[i0] || vs[i0]->type != RAY_LIST || !if_has_arm_in_call(vs[i0], src, 0))) i0++;
+    if (RAY_LIKELY(i0 == nq)) return NULL;
+    ray_t* tbl = src;
+    if (where) {
+        /* the kept rows: a where: with no effect, a boolean per row */
+        if (!query_expr_effect_free(where)) return NULL;
+        ray_t* m = eval_expr_whole_column_impl(where, src);
+        if (m && !RAY_IS_ERR(m) && ray_is_lazy(m)) m = ray_lazy_materialize(m);
+        if (!m || RAY_IS_ERR(m)) { if (m) rw_swallow(m); return NULL; }
+        bool ok = !ray_is_atom(m) && m->type == RAY_BOOL && m->len == ray_table_nrows(src);
+        tbl = ok ? ray_filter_fn(src, m) : NULL;
+        ray_release(m);
+        if (!tbl || RAY_IS_ERR(tbl)) { if (tbl) rw_swallow(tbl); return NULL; }
+    } else ray_retain(tbl);
+    /* over no rows an output answers as the direct call (#2134, #2198) */
+    if (ray_table_nrows(tbl) == 0) { ray_release(tbl); return NULL; }
+    ray_t* out = NULL;
+    for (int64_t i = i0; i < nq; i++) {
+        ray_t* v = vs[i];
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (kid == from_sym || kid == where_sym || !v || v->type != RAY_LIST || !if_has_arm_in_call(v, tbl, 0)) continue;
+        bool any = false;
+        ray_t* nv = if_arms_in_call(v, v, kid, tbl, 0, &any);
+        if (!nv) continue;
+        if (RAY_IS_ERR(nv)) { if (out) ray_release(out); ray_release(tbl); return nv; }
+        if (!any) { ray_release(nv); continue; }
+        if (!out) { out = q; ray_retain(out); }
+        out = query_dict_upsert_key(out, ray_sym(kid), nv);   /* takes the key */
+        ray_release(nv);
+        if (!out || RAY_IS_ERR(out)) { ray_release(tbl); return out ? out : ray_error("oom", NULL); }
+    }
+    ray_release(tbl);
+    return out;
+}
+
 ray_t* ray_select(ray_t** args, int64_t n) {
     if (n == 1) {
         ray_t* bad = select_output_twice(args[0]);
@@ -37299,9 +37459,20 @@ ray_t* ray_select(ray_t** args, int64_t n) {
     bool was = plan_oom_begin();
     ray_t* outer = g_query_clauses;
     g_query_clauses = n == 1 ? args[0] : NULL;
+    /* an if the same for every row inside a call: its arm in its place (#2537) */
+    ray_t* arms = n == 1 ? select_if_arms_in_calls(args[0], false) : NULL;
+    if (RAY_UNLIKELY(arms != NULL)) {
+        if (RAY_IS_ERR(arms)) {
+            g_query_clauses = outer;
+            if (strip) ray_release(strip);
+            return plan_oom_end(arms, was);
+        }
+        args = &arms;
+    }
     ray_t* r = RAY_UNLIKELY(!qfa_none() || (n == 1 && args[0] && (query_dotted_form_head(args[0], 0) || query_local_form_head(args[0]))))
              ? ray_select_qfa(args, n) : ray_select_forms(args, n);
     g_query_clauses = outer;
+    if (arms) ray_release(arms);
     if (strip) ray_release(strip);
     r = plan_oom_end(r, was);
     /* two outputs of one name, or an output and a by: key, would make two
@@ -62331,9 +62502,20 @@ ray_t* ray_update(ray_t** args, int64_t n) {
     bool was = plan_oom_begin();
     ray_t* outer = g_query_clauses;
     g_query_clauses = n == 1 ? args[0] : NULL;
+    /* an if the same for every row inside a call: its arm in its place (#2537) */
+    ray_t* arms = n == 1 ? select_if_arms_in_calls(args[0], true) : NULL;
+    if (RAY_UNLIKELY(arms != NULL)) {
+        if (RAY_IS_ERR(arms)) {
+            g_query_clauses = outer;
+            if (strip) ray_release(strip);
+            return plan_oom_end(arms, was);
+        }
+        args = &arms;
+    }
     ray_t* r = RAY_UNLIKELY(!qfa_none() || (n == 1 && args[0] && (query_dotted_form_head(args[0], 0) || query_local_form_head(args[0]))))
              ? ray_update_qfa(args, n) : ray_update_forms(args, n);
     g_query_clauses = outer;
+    if (arms) ray_release(arms);
     if (strip) ray_release(strip);
     return plan_oom_end(if_cell_escaped(r), was);
 }
