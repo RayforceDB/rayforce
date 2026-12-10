@@ -452,13 +452,22 @@ int ray_poll_tx_flush(ray_poll_t* poll, ray_selector_t* sel)
             }
             if (nw == 0) return -1;
             buf->offset += nw;
+            sel->tx.queued_bytes -= nw;
         }
 
-        sel->tx.buf = buf->next;
-        buf->next = NULL;
-        ray_poll_buf_free(buf);
+        ray_poll_tx_pop(sel);
     }
 
     ray_poll_tx_cancel(poll, sel);
     return 1;
+}
+
+void ray_poll_tx_pop(ray_selector_t* sel)
+{
+    ray_poll_buf_t* buf = sel->tx.buf;
+    sel->tx.buf = buf->next;
+    sel->tx.queued_bytes -= buf->size - buf->offset;
+    sel->tx.queued_frames--;
+    buf->next = NULL;
+    ray_poll_buf_free(buf);
 }
