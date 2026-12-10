@@ -171,3 +171,70 @@
 (find (sym-name [300 44]) (sym-name 65580)) -- 0Nl
 (in (sym-name 65580) (sym-name [300 44])) -- false
 (find (sym-name [300 44]) (sym-name 44)) -- 1
+
+;; ========== DATE, TIME AND TIMESTAMP OF DIFFERENT TYPES ==========
+;; find meets a DATE, TIME and TIMESTAMP of different types as == does: the
+;; first cell holding the needle's instant, of whichever type, and a null
+;; finds the first null.  Every pair of the three types is checked against
+;; == cell by cell, atom and vector, typed and list operands on either side,
+;; list haystacks past the hash cutoff, and over an attached hash index.
+(set L (fn [x] (as 'LIST x)))
+(set NONULL (fn [x] (at x (where (not (nil? x))))))
+;; the oracle: the first cell of B that == meets with each cell of A
+(set EQFIND (fn [B A] (L (map (fn [x] (find (== x B) true)) (L A)))))
+(set CHKFIND (fn [B A] (and (identical (L (find B A)) (EQFIND B A)) (identical (L (find (L B) A)) (EQFIND B A)) (identical (L (find B (L A))) (EQFIND B A)) (identical (L (find (L B) (L A))) (EQFIND B A)) (identical (L (map (fn [x] (find B x)) (L A))) (EQFIND B A)) (identical (L (map (fn [x] (find (L B) x)) (L A))) (EQFIND B A)))))
+(set IXFIND (fn [B A] (and (identical (find (.idx.hash B) A) (find B A)) (identical (L (map (fn [x] (find (.idx.hash B) x)) (L A))) (EQFIND B A)))))
+(set ALLF (fn [A B] (and (CHKFIND A B) (CHKFIND B A) (IXFIND (NONULL A) B) (IXFIND (NONULL B) A))))
+
+(set D [2000.01.01 2000.01.02 2000.01.03 1999.12.31 2024.01.01 2000.01.01 0Nd])
+(set T (concat [00:00:00.000 24:00:00.000 48:00:00.000 01:00:00.000 00:00:00.001] (as 'TIME [-86400000 0N])))
+(set P [2000.01.01D00:00:00.000000000 2000.01.02D00:00:00.000000000 2000.01.01D01:00:00.000000000 1999.12.31D00:00:00.000000000 2000.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000 2000.01.01D00:00:00.001000000 0Np])
+(ALLF D T) -- true
+(ALLF D P) -- true
+(ALLF T P) -- true
+;; list haystacks past the hash cutoff, needles sparse and dense
+(ALLF (take D 80) P) -- true
+(ALLF (take T 80) D) -- true
+(ALLF (take P 80) T) -- true
+(ALLF (take D 20) (take P 80)) -- true
+
+;; the examples
+(find [2024.01.01D00:00:00.000000000 2024.01.02D00:00:00.000000000] 2024.01.02) -- 1
+(find [2024.01.01 2024.01.02] [2024.01.02D00:00:00.000000000 2024.01.02D00:00:00.000000001 0Np]) -- [1 0Nl 0Nl]
+(find [2024.01.01 0Nd] 0Np) -- 1
+(find [2000.01.02 2000.01.03] 48:00:00.000) -- 1
+(find (.idx.hash [2024.01.01D00:00:00.000000000 2024.01.02D00:00:00.000000000]) 2024.01.02) -- 1
+(find (.idx.hash [2024.01.01D00:00:00.000000000 2024.01.02D00:00:00.000000000]) [2024.01.02 2024.01.03]) -- [1 0Nl]
+;; a list haystack: the earliest cell of any temporal type
+(find (list 1 2024.01.02D00:00:00.000000000 2024.01.02) 2024.01.02) -- 1
+(find (list 1 2024.01.02 2024.01.02D00:00:00.000000000) [2024.01.02D00:00:00.000000000]) -- [1]
+(set BIG (concat (as 'LIST (til 100)) (list 2024.01.02D00:00:00.000000000 2024.01.02)))
+(take (find BIG (take (list 2024.01.02 7) 110)) 2) -- [100 7]
+(take (find BIG (take (list 2024.01.02 7) 10)) 2) -- [100 7]
+
+;; exact at the ends of the ranges: a date past the TIMESTAMP range is no
+;; timestamp, not the range's last one
+(find (as 'TIMESTAMP [9223372036854775807]) 2300.01.01) -- 0Nl
+(find (as 'TIMESTAMP [0 9223372036854775807]) [2300.01.01 2000.01.01]) -- [0Nl 0]
+(find (.idx.hash (as 'TIMESTAMP [0 9223372036854775807])) [2300.01.01 2000.01.01]) -- [0Nl 0]
+(find [2000.01.01] 2000.01.01D00:00:00.000000001) -- 0Nl
+;; one atom over a typed vector of another temporal type: the needle in
+;; the vector's type, then the typed scan (past the first block of rows, a
+;; vector with nulls) or the index
+(set PD (concat (take 2024.01.01 300) [2024.01.02 0Nd]))
+(set PT (concat (take 00:00:00.000 300) [12:00:00.000 0Nt]))
+(set PP (concat (take 2024.01.01D00:00:00.000000001 300) [2024.01.02D00:00:00.000000000 0Np]))
+(find PD 2024.01.02D00:00:00.000000000) -- 300
+(find PD 2024.01.02D00:00:00.000000001) -- 0Nl
+(find PD 0Np) -- 301
+(find PD 0Nt) -- 301
+(in 2024.01.02D00:00:00.000000000 PD) -- true
+(in 2024.01.02D00:00:00.000000001 PD) -- false
+(find PT 2000.01.01D12:00:00.000000000) -- 300
+(in 2000.01.01D12:00:00.000000000 PT) -- true
+(in 0Nd PT) -- true
+(find PP 2024.01.02) -- 300
+(in 2024.01.02 PP) -- true
+(in 2024.01.01 PP) -- false
+(in 2024.01.02 (.idx.hash [2024.01.01D00:00:00.000000000 2024.01.02D00:00:00.000000000])) -- true
+(in 2024.01.03 (.idx.hash [2024.01.01D00:00:00.000000000 2024.01.02D00:00:00.000000000])) -- false
