@@ -60643,44 +60643,115 @@ static void update_if_path(ray_t* a, ray_t* tbl, upd_if_path_t* p) {
     }
 }
 
-/* Is the value the if `a` gives written as a value: a literal, a quote, or
- * a name the evaluator does not read as a column of `tbl` (a global, a
- * dotted name, or a local, even of a column's name), through a do's last
- * form and the arms of an inner if?  An if reads the arm it takes: one with
- * an effect by the arm `p` holds for it (update_if_path, `at` the next),
- * one with none by its tests evaluated now, after it has run, since nothing
- * runs after it; a test not known leaves each arm it may take to be read.
- * A call's value is the call's own, read whole as without the effect.
- * Deeper than 32 forms the value is read whole, as before (#2571). */
-static bool update_if_arm_written(ray_t* a, ray_t* tbl, int depth, const upd_if_path_t* p, int* at) {
-    if (!a || depth > 32) return false;
+/* How update_edge_if_one reads the value an arm gives, as the same if
+ * without the effect reads it (#2571): UPD_ARM_WRITTEN a vector written
+ * as a value, read at the rows where: keeps; UPD_ARM_WHOLE a value the
+ * arm computes from no vector of the rows, read whole; UPD_ARM_UNKNOWN
+ * any other, read as before. */
+typedef enum { UPD_ARM_UNKNOWN, UPD_ARM_WRITTEN, UPD_ARM_WHOLE } upd_arm_t;
+
+/* The core's builtin a call's head `h` names, as the evaluator finds it;
+ * NULL for any other head, and for a local's or a column's name.  A call
+ * whose head a column names is read as before: for some heads (til) the
+ * query does not judge it free of effects, so the if without an effect
+ * comes here as well. */
+static ray_t* update_head_builtin(ray_t* h, ray_t* tbl) {
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || tbl_has_col(tbl, h->i64) ||
+        ray_env_has_lexical_local(h->i64)) return NULL;
+    ray_t* fn = ray_env_get_head(h->i64);
+    return ray_env_builtin_own_sym(fn) >= 0 ? fn : NULL;
+}
+
+/* Is each call in the text of `e` one the same if without the effect
+ * reads whole under a test on an aggregate: an elementwise builtin's (its
+ * function's atomic flag, no aggregate), til's or a cast's (as)?  A
+ * running or window builtin over (til 4), as sums or lead, it reads at
+ * the kept rows. */
+static bool update_text_calls_whole(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return true;
+    if (e->len == 0 || depth > 32 || is_agg_expr(e)) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* fn = update_head_builtin(el[0], tbl);
+    if (!fn) return false;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    if (f == (const void*)ray_quote_fn && (fn->attrs & RAY_FN_SPECIAL_FORM)) return true;
+    if (!(fn->attrs & RAY_FN_ATOMIC) && f != (const void*)ray_til_fn && f != (const void*)ray_cast_fn) return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (!update_text_calls_whole(el[i], tbl, depth + 1)) return false;
+    return true;
+}
+
+/* Is `e` an aggregate of one value: a reduction or a selector of one
+ * element (no top, no bot) whose arguments are each a column of `tbl`
+ * holding atoms?  An aggregate of a list, (first (list G H)), is not. */
+static bool update_agg_one_value(ray_t* e, ray_t* tbl) {
+    if (!is_agg_expr(e)) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    uint16_t op = agg_kernel_of_fn(update_head_builtin(el[0], tbl));
+    if (!op || op == OP_TOP_N || op == OP_BOT_N) return false;
+    for (int64_t i = 1; i < e->len; i++) {
+        ray_t* c = el[i];
+        ray_col_meta_t m;
+        if (!c || c->type != -RAY_SYM || (c->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(c->i64) ||
+            !ray_table_col_meta(tbl, c->i64, &m)) return false;
+        int t = m.type >= RAY_PARTED_BASE && m.type < RAY_MAPCOMMON ? RAY_PARTED_BASETYPE(m.type) : m.type;
+        if (t < RAY_BOOL || t > RAY_STR) return false;
+    }
+    return true;
+}
+
+/* `r`, the arms read so far (-1 none), with an arm read as `s`: alike, or
+ * UPD_ARM_UNKNOWN */
+static int update_arm_join(int r, upd_arm_t s) { return r < 0 || r == (int)s ? (int)s : (int)UPD_ARM_UNKNOWN; }
+
+/* How the value the if `a` gives is read (upd_arm_t).  UPD_ARM_WRITTEN:
+ * a literal, a quote, a name the evaluator does not read as a column of
+ * `tbl` (a global, a dotted name, or a local, even of a column's name),
+ * and a call of an elementwise builtin (its function's atomic flag, no
+ * aggregate) or a cast (as) whose operands are each such a value or an
+ * aggregate of one value (update_agg_one_value).  UPD_ARM_WHOLE: a call
+ * whose text holds no vector of other than one value (text_has_free_vec)
+ * and calls only elementwise builtins, til and as
+ * (update_text_calls_whole), as (+ (til 4) 1), and a do that keeps a
+ * form before its last without the effect (a call with none, a name, a
+ * let), as the do without the effect (#2575).  Through a do's last form
+ * and the arms of an inner if.  An if reads the arm it takes: one with an
+ * effect by the arm `p` holds for it (update_if_path, `at` the next), one with none by its tests evaluated
+ * now, after it has run, since nothing runs after it; a test not known
+ * leaves each arm it may take to be read, all alike or UPD_ARM_UNKNOWN.
+ * Any other call (reverse, at, sums, lead, distinct, a lambda), a column,
+ * and a form deeper than 32 are UPD_ARM_UNKNOWN (#2571). */
+static upd_arm_t update_if_arm_reads(ray_t* a, ray_t* tbl, int depth, const upd_if_path_t* p, int* at) {
+    if (!a || depth > 32) return UPD_ARM_UNKNOWN;
     if (a->type == -RAY_SYM && !(a->attrs & ATTR_QUOTED))
-        return !tbl_has_col(tbl, a->i64) || ray_env_has_lexical_local(a->i64);
-    if (a->type != RAY_LIST || (a->attrs & ATTR_QUOTED)) return true;
-    if (a->len == 0) return false;
+        return !tbl_has_col(tbl, a->i64) || ray_env_has_lexical_local(a->i64) ? UPD_ARM_WRITTEN : UPD_ARM_UNKNOWN;
+    if (a->type != RAY_LIST || (a->attrs & ATTR_QUOTED)) return UPD_ARM_WRITTEN;
+    if (a->len == 0) return UPD_ARM_UNKNOWN;
     ray_t** as = (ray_t**)ray_data(a);
     const void* hf = walk_head_form(as[0]);
-    if (hf == (const void*)ray_quote_fn) return true;
+    if (hf == (const void*)ray_quote_fn) return UPD_ARM_WRITTEN;
     if (hf && ray_is_cond_fn(hf)) {
-        if (a->len < 3) return false;
+        if (a->len < 3) return UPD_ARM_UNKNOWN;
         int64_t arm = -1;
         if (query_expr_effect_free(a)) arm = update_if_arm_now(a, tbl);
         else if (p && *at < p->n) arm = p->arm[(*at)++];
-        if (arm == 0) return true;   /* none taken: its value 0 */
-        if (arm > 0) return update_if_arm_written(as[arm], tbl, depth + 1, p, at);
+        if (arm == 0) return UPD_ARM_WRITTEN;   /* none taken: its value 0 */
+        if (arm > 0) return update_if_arm_reads(as[arm], tbl, depth + 1, p, at);
         /* not known: each arm it may take, past the arms known.  An inner
          * if with no effect in an arm the run never took has its tests
          * evaluated here all the same (update_if_arm_now): no effect, an
          * error dropped, only work on a cold path. */
+        int r = -1;
         int64_t j = 1;
         for (; j + 1 < a->len; j += 2) {
             ray_t* c = as[j];
             bool lit = c && c->type == -RAY_BOOL && !(c->attrs & ATTR_QUOTED);
             if (lit && !c->b8) continue;
-            if (!update_if_arm_written(as[j + 1], tbl, depth + 1, NULL, at)) return false;
-            if (lit) return true;
+            r = update_arm_join(r, update_if_arm_reads(as[j + 1], tbl, depth + 1, NULL, at));
+            if (r == UPD_ARM_UNKNOWN || lit) return (upd_arm_t)r;
         }
-        return j >= a->len || update_if_arm_written(as[j], tbl, depth + 1, NULL, at);
+        return (upd_arm_t)update_arm_join(r, j >= a->len ? UPD_ARM_WRITTEN
+                                                         : update_if_arm_reads(as[j], tbl, depth + 1, NULL, at));
     }
     if (hf == (const void*)ray_do_fn && a->len >= 2) {
         /* each earlier form a literal or an effect: a form the do keeps
@@ -60688,15 +60759,26 @@ static bool update_if_arm_written(ray_t* a, ray_t* tbl, int depth, const upd_if_
          * read whole, as the do without the effect (#2575) */
         for (int64_t i = 1; i + 1 < a->len; i++) {
             ray_t* f = as[i];
-            if (!f) return false;
+            if (!f) return UPD_ARM_UNKNOWN;
             if (f->attrs & ATTR_QUOTED) continue;
-            if (f->type == -RAY_SYM) return false;
-            if (f->type == RAY_LIST && (query_expr_effect_free(f) || query_text_lets(f, 0))) return false;
+            if (f->type == -RAY_SYM) return UPD_ARM_WHOLE;
+            if (f->type == RAY_LIST && (query_expr_effect_free(f) || query_text_lets(f, 0))) return UPD_ARM_WHOLE;
         }
         /* past an effect no arm is known before it runs */
-        return update_if_arm_written(as[a->len - 1], tbl, depth + 1, update_do_literal_lead(a) ? p : NULL, at);
+        return update_if_arm_reads(as[a->len - 1], tbl, depth + 1, update_do_literal_lead(a) ? p : NULL, at);
     }
-    return false;
+    if (hf || is_agg_expr(a)) return UPD_ARM_UNKNOWN;
+    /* an elementwise builtin's call or a cast over written values and
+     * aggregates, as the free-vector rule reads it without the effect */
+    ray_t* fn = update_head_builtin(as[0], tbl);
+    if (fn && ((fn->attrs & RAY_FN_ATOMIC) || (a->len == 3 && fn->i64 == (int64_t)(uintptr_t)ray_cast_fn))) {
+        int64_t i = 1;
+        while (i < a->len && (update_agg_one_value(as[i], tbl) ||
+                              update_if_arm_reads(as[i], tbl, depth + 1, NULL, at) == UPD_ARM_WRITTEN))
+            i++;
+        if (i == a->len) return UPD_ARM_WRITTEN;
+    }
+    return !text_has_free_vec(a, tbl, 0) && update_text_calls_whole(a, tbl, 0) ? UPD_ARM_WHOLE : UPD_ARM_UNKNOWN;
 }
 
 /* `(first X)` or `(last X)`, by the function the head holds, whose X is an
@@ -60722,24 +60804,30 @@ static __attribute__((noinline, cold)) ray_t* update_edge_if_one(ray_t* e, ray_t
         if (expr_refs_row_column(((ray_t**)ray_data(x))[j], tbl)) return NULL;
     /* over the whole table under a where: (update_eval_where): the arms
      * its ifs take, known before the effect runs (#2571) */
-    bool masked = !(g_upd_where.sub == tbl && g_upd_where.kept) && g_rw_kept && g_rw_kept_tbl == tbl &&
-                  g_rw_kept->type == RAY_BOOL && g_rw_kept->len == ray_table_nrows(tbl);
+    bool under = g_upd_where.sub == tbl && g_upd_where.kept;
+    bool masked = !under && g_rw_kept && g_rw_kept_tbl == tbl && g_rw_kept->type == RAY_BOOL &&
+                  g_rw_kept->len == ray_table_nrows(tbl);
     upd_if_path_t path = { .n = 0 };
-    if (masked) update_if_path(x, tbl, &path);
+    if (masked || under) update_if_path(x, tbl, &path);
     ray_t* v = query_eval_bound(x, tbl);
     if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
     bool of_rows = ray_eval_last_rows() == 1;   /* the evaluator's row flag: a column's rows */
     /* the rows a literal of the free-vector rule is read against: the
      * table's, under a where: too, and then its kept rows, as the update
      * reads it without the effect */
-    bool under = g_upd_where.sub == tbl && g_upd_where.kept;
     int64_t rows = under ? g_upd_where.rows : ray_table_nrows(tbl);
     ray_t* kept = under ? g_upd_where.kept : NULL;
     ray_t* own = NULL;
-    /* over the whole table under a where: the rows its mask keeps, for an
-     * arm written as a value (#2571) */
+    /* the arm the if takes read as without the effect (#2571): a written
+     * vector at the kept rows, over the whole table from its mask, the
+     * row flag an aggregate among its operands leaves aside; a value
+     * computed from no vector of the rows whole */
     int at = 0;
-    if (masked && !of_rows && ray_is_vec(v) && v->len == rows && update_if_arm_written(x, tbl, 0, &path, &at)) {
+    upd_arm_t how = (masked || under) && ray_is_vec(v) && v->len == rows ? update_if_arm_reads(x, tbl, 0, &path, &at)
+                                                                         : UPD_ARM_UNKNOWN;
+    if (how == UPD_ARM_WRITTEN) of_rows = false;
+    if (how == UPD_ARM_WHOLE) kept = NULL;
+    if (masked && how == UPD_ARM_WRITTEN) {
         own = ray_where_fn(g_rw_kept);
         if (!own || RAY_IS_ERR(own)) { ray_release(v); return own ? own : ray_error("oom", NULL); }
         if (own->len > 0) kept = own;   /* no row kept: no row takes it, the value as before */

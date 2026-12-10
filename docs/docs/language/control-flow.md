@@ -254,10 +254,12 @@ parameter around the query holding `if`, `and` or `or` is that form too
   name, or an inner `if` taking one), the vector is read at the rows
   `where:` keeps: with `where: (> v 1)` keeping the last three of four
   rows, `(first (if (> Z 0) (do (set n 1) [3 5 6 7]) (til 4)))` with `Z` 1
-  is 5. When the tests are known before the `if` runs, the arm is the one
-  they pick before the effect runs; a test with no effect may be evaluated
-  again for this, an effect never is. A last form that is a call,
-  `(set G2 [3 5 6 7])` or `(til 4)` among them, is read whole, as is a
+  is 5. So is an elementwise builtin's call or a cast (`as`) over such
+  vectors and aggregates of a column: `(+ G 1)` there is 6. When the
+  tests are known before the `if` runs, the arm is the one they pick before the effect
+  runs; a test with no effect may be evaluated again for this, an effect
+  never is. A last form that is another call, `(set G2 [3 5 6 7])` or
+  `(til 4)` among them, is read whole, as is a
   `do` that keeps a `let`, a call or a name before its last form without
   the effect, a vector of another length, and, unless each arm it may take
   is written, an `if` whose test is not known before it runs: one the
@@ -265,6 +267,11 @@ parameter around the query holding `if`, `and` or `or` is that form too
   an inner `if` with an effect of its own, after another effect, that is
   not a literal
   ([#2571](https://github.com/RayforceDB/rayforce/issues/2571)).
+- **Under a test on an aggregate as well.** With a test such as
+  `(> (sum v) 5)`, the update reads the rows `where:` keeps, and an effect
+  arm's value is read as without the effect there too: a call of
+  elementwise builtins, `til` and `as` that reads no vector of the rows,
+  as `(til 4)`, and a `do` that keeps a `let`, a call or a name, whole.
 - **A `let`'s value is a binding of the query.** Its provenance decides how the
   last form reads it, not its length. A value computed from the rows is
   column-like: it lines up with the selected rows, beside an aggregate, under
