@@ -1156,7 +1156,8 @@ ray_t* ray_env_resolve(int64_t sym_id) {
 }
 
 static ray_t* env_resolve_impl(int64_t sym_id, uint8_t* rows, bool in_callee);
-RAY_INLINE ray_t* env_walk_path(ray_t* v, const int64_t* segs, int n, bool (*admit)(ray_t*));
+RAY_INLINE ray_t* env_walk_path(ray_t* v, const int64_t* segs, int n, bool (*admit)(ray_t*),
+                                 const int64_t* bidx, ray_t* const* bval, int nb);
 ray_t* ray_env_resolve_rows(int64_t sym_id, uint8_t* rows) {
     return env_resolve_impl(sym_id, rows, false);
 }
@@ -1228,7 +1229,7 @@ static ray_t* env_resolve_impl(int64_t sym_id, uint8_t* rows, bool in_callee) {
         root = env_force_binding(segs[0], root);
         if (RAY_IS_ERR(root)) return root;       /* owned: the root's forcing failed */
     }
-    return env_walk_path(root, segs, n, NULL);
+    return env_walk_path(root, segs, n, NULL, NULL, NULL, 0);
 }
 
 /* Is `fn` an accessor a dotted name calls: a unary builtin, or a variadic
@@ -1237,12 +1238,58 @@ RAY_INLINE bool env_fn_takes_one(const ray_t* fn) {
     return fn->type == RAY_UNARY || (fn->type == RAY_VARY && (fn->aux[15] & RAY_FNQ_LOWER_UNARY));
 }
 
+/* A segment's call that raised `r` or answered nothing: a refusal is the
+ * answer, the segment's own or one a lambda's body met (#2559), as in its
+ * direct call; any other error leaves the segment undefined (NULL). */
+static __attribute__((noinline, cold)) ray_t* env_seg_error(ray_t* fn, ray_t* r) {
+    if (r && (ray_fn_refused(fn) || strcmp(ray_err_code(r), "access") == 0)) return r;
+    if (r) ray_error_free(r);
+    return NULL;
+}
+/* What a binding of a segment's name handed to the walk calls: the
+ * function it holds, or NULL, the segment undefined (#2559). */
+static inline ray_t* env_bound_fn(ray_t* v) {
+    return v && v->type >= RAY_LAMBDA && v->type <= RAY_VARY ? v : NULL;
+}
+/* The segment `seg`'s function when a frame binds its name to something
+ * other than a function of one argument: innermost first, a lambda's
+ * parameter or a `let` decides it, the function it holds or NULL (the
+ * segment undefined), as in (seg v); a query's frame and the columns a call
+ * binds keep to functions of one argument, so a column named like an
+ * accessor does not hide it.  When no frame decides, a global function of
+ * one argument, as the walk takes it. */
+static __attribute__((noinline, cold)) ray_t* env_seg_bound_fn(int64_t seg) {
+    for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
+        ray_scope_frame_t* f = &__VM->scope_stack[d];
+        for (int32_t k = 0; k < f->count; k++) {
+            if (f->keys[k] != seg || !f->vals[k]) continue;
+            if (env_fn_takes_one(f->vals[k])) return f->vals[k];
+            if (f->kind == RAY_SCOPE_LEXICAL || (f->kind == RAY_SCOPE_CALL && k < f->table_from))
+                return env_bound_fn(f->vals[k]);
+        }
+        if (f->kind == RAY_SCOPE_CALL) break;
+    }
+    ray_t* g = env_global_lookup(seg);
+    return g && env_fn_takes_one(g) ? g : NULL;
+}
+/* The walk's segment `seg` applied to `v` (borrowed) when a frame not a
+ * query's binds its name to something other than a function of one
+ * argument: an owned result, NULL (undefined) or the refusal its call
+ * answers, as in (seg v). */
+static __attribute__((noinline, cold)) ray_t* env_seg_other(int64_t seg, ray_t* v, bool (*admit)(ray_t*)) {
+    ray_t* fn = env_seg_bound_fn(seg);
+    if (!fn || (admit && !admit(fn))) return NULL;   /* undefined, or an accessor the caller does not call */
+    ray_t* r = call_fn1(fn, v);
+    return !r || RAY_IS_ERR(r) ? env_seg_error(fn, r) : r;
+}
+
 /* The dotted walk below a resolved head `v` (borrowed): segs[1..n-1] as
  * linked-column derefs, container probes or unary accessors, in that
  * order.  An owned result, NULL when a segment names nothing, or the error
  * a column load raised.  Inlined: as a call of its own it cost a resolve
  * of a global dotted name about 4% in a loop of such reads. */
-RAY_INLINE ray_t* env_walk_path(ray_t* v, const int64_t* segs, int n, bool (*admit)(ray_t*)) {
+RAY_INLINE ray_t* env_walk_path(ray_t* v, const int64_t* segs, int n, bool (*admit)(ray_t*),
+                                 const int64_t* bidx, ray_t* const* bval, int nb) {
     /* `v` is either a borrowed env/container pointer (fresh=false) or a
      * fresh temporal-extract result (fresh=true).  When switching between
      * the two we must release the previous fresh value to avoid leaks. */
@@ -1291,13 +1338,14 @@ RAY_INLINE ray_t* env_walk_path(ray_t* v, const int64_t* segs, int n, bool (*adm
          * pushed into scope by the select fallback) must not shadow
          * the globally-registered accessor function. */
         ray_t* fn = NULL;
+        for (int b = 0; b < nb; b++)
+            if (bidx[b] == i) { fn = env_bound_fn(bval[b]); goto bound; }
         for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base && !fn; d--) {
             ray_scope_frame_t* f = &__VM->scope_stack[d];
             for (int32_t k = 0; k < f->count; k++) {
-                if (f->keys[k] == segs[i] && f->vals[k]
-                    && env_fn_takes_one(f->vals[k])) {
-                    fn = f->vals[k];
-                    break;
+                if (f->keys[k] == segs[i] && f->vals[k]) {
+                    if (env_fn_takes_one(f->vals[k])) { fn = f->vals[k]; break; }
+                    if (RAY_UNLIKELY(f->kind != RAY_SCOPE_QUERY)) goto other;
                 }
             }
             if (f->kind == RAY_SCOPE_CALL) break;
@@ -1306,6 +1354,7 @@ RAY_INLINE ray_t* env_walk_path(ray_t* v, const int64_t* segs, int n, bool (*adm
             ray_t* g = env_global_lookup(segs[i]);
             if (g && env_fn_takes_one(g)) fn = g;
         }
+    bound:
         if (fn && admit && !admit(fn)) {   /* an accessor the caller does not call */
             if (fresh) ray_release(v);
             return NULL;
@@ -1327,8 +1376,9 @@ RAY_INLINE ray_t* env_walk_path(ray_t* v, const int64_t* segs, int n, bool (*adm
             else
                 r = call_fn1(fn, v);
             if (fresh) ray_release(v);
-            if (r && RAY_IS_ERR(r) && ray_fn_refused(fn)) return r;
-            if (!r || RAY_IS_ERR(r)) { if (r) ray_error_free(r); return NULL; }
+            /* a refusal is the answer, the segment's own or one a lambda's
+             * body met (#2559), as in its direct call */
+            if (RAY_UNLIKELY(!r || RAY_IS_ERR(r))) return env_seg_error(fn, r);
             v = r;
             fresh = true;
             continue;
@@ -1337,6 +1387,16 @@ RAY_INLINE ray_t* env_walk_path(ray_t* v, const int64_t* segs, int n, bool (*adm
         /* Nothing matched — propagate "undefined". */
         if (fresh) ray_release(v);
         return NULL;
+
+    other: {
+            /* a frame not a query's binds the name to something else: a
+             * lambda's parameter or a `let` decides the segment (#2559) */
+            ray_t* r = env_seg_other(segs[i], v, admit);
+            if (fresh) ray_release(v);
+            if (!r || RAY_IS_ERR(r)) return r;
+            v = r;
+            fresh = true;
+        }
     }
 
     if (!v) return NULL;
@@ -1351,7 +1411,7 @@ ray_t* ray_env_path_get(ray_t* head, int64_t sym_id) {
     const int64_t* segs;
     int n = ray_sym_segs(sym_id, &segs);
     if (n < 2 || !head) return NULL;
-    return env_walk_path(head, segs, n, NULL);
+    return env_walk_path(head, segs, n, NULL, NULL, NULL, 0);
 }
 
 /* ray_env_path_get calling only the accessors `admit` admits: NULL, and
@@ -1360,7 +1420,37 @@ ray_t* ray_env_path_get_if(ray_t* head, int64_t sym_id, bool (*admit)(ray_t*)) {
     const int64_t* segs;
     int n = ray_sym_segs(sym_id, &segs);
     if (n < 2 || !head) return NULL;
-    return env_walk_path(head, segs, n, admit);
+    return env_walk_path(head, segs, n, admit, NULL, NULL, 0);
+}
+
+/* A dotted name compiled code resolves (OP_RESOLVE's ray_env_resolve_compiled)
+ * with the bindings of some segments' names handed in, as
+ * ray_env_path_get_bound takes them (#2559); *rows is the head's row flag,
+ * as OP_RESOLVE's. */
+ray_t* ray_env_resolve_bound(int64_t sym_id, uint8_t* rows, const int64_t* bidx, ray_t* const* bval, int nb) {
+    if (rows) *rows = 0;
+    ray_t* flat = env_lookup_flat_impl(sym_id, rows, true);
+    if (flat) { ray_retain(flat); return flat; }
+    const int64_t* segs;
+    int n = ray_sym_segs(sym_id, &segs);
+    if (n < 2) return NULL;
+    ray_t* root = env_lookup_flat_impl(segs[0], rows, true);
+    if (__builtin_expect(root && ray_is_lazy(root), 0)) {
+        root = env_force_binding(segs[0], root);
+        if (RAY_IS_ERR(root)) return root;
+    }
+    return env_walk_path(root, segs, n, NULL, bidx, bval, nb);
+}
+
+/* ray_env_path_get with the bindings of some segments' names handed in:
+ * segment bidx[k] (1 and up) takes bval[k] as a lambda's parameter or a
+ * `let` of its name would be taken (#2559).  Compiled code passes the
+ * locals its segments name, which no frame holds. */
+ray_t* ray_env_path_get_bound(ray_t* head, int64_t sym_id, const int64_t* bidx, ray_t* const* bval, int nb) {
+    const int64_t* segs;
+    int n = ray_sym_segs(sym_id, &segs);
+    if (n < 2 || !head) return NULL;
+    return env_walk_path(head, segs, n, NULL, bidx, bval, nb);
 }
 
 /* Flat-binding helpers: mutate a specific scope (global or top frame) by

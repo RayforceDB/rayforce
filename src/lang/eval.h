@@ -189,8 +189,22 @@ enum {
                        * bound slot, else resolves as OP_LOADENVG does; with
                        * the name given as -1 - name (a closure's capture),
                        * else pushes NULL for an OP_STOREENV */
+    OP_PATHGETB,      /* a dotted name a segment of which, past the first,
+                       * names a local (#2559): operand 2-byte constant
+                       * index of an I64 vector {name, head, segment...}.
+                       * Pops one value per segment listed, the last on
+                       * top, each the first bound slot of that segment's
+                       * name or NULL (compile_shadowed_load's capture
+                       * form), and below them, when head is 1, the head
+                       * loaded as the name alone loads; when head is 0 the
+                       * name resolves as OP_RESOLVE resolves it.  Each
+                       * bound value is its segment's binding in the walk
+                       * (ray_env_path_get_bound); pushes the value, or a
+                       * name error when it is undefined */
     OP__COUNT
 };
+/* The most segments one OP_PATHGETB binds; a name with more takes a window. */
+enum { PATHGETB_MAX = 16 };
 
 
 /* ===== Compiled Lambda Layout =====
