@@ -199,6 +199,8 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.ipc.post` | Send a message asynchronously (fire-and-forget); return the null object |
 | `.mc.pub` | Publish a payload to every subscriber of a topic as an async `(upd topic seq payload)`; returns the sequence number, or `0` when the topic has no subscribers |
 | `.os.setenv` | Set environment variable |
+| `.time.tz.local` | A UTC timestamp on a time zone's wall clock, as a timestamp |
+| `.time.tz.offset` | A time zone's offset from UTC at a timestamp, as a timespan |
 | `/` | Float division (always returns f64) |
 | `<` | Less than |
 | `<=` | Less than or equal |
@@ -358,6 +360,8 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.time.local` | Current wall-clock timestamp in local time (a timestamp carries no zone), at the system clock's full resolution |
 | `.time.mono` | Monotonic clock in milliseconds from a platform-defined epoch, for intervals and timer deadlines |
 | `.time.timer.set` | Schedule callback every `ms`, `num` times (0 = forever); returns id |
+| `.time.tz.utc` | The UTC timestamp at which a time zone's wall clock read `wall`; `'earlier` or `'later` picks between the two candidates of a repeated or skipped hour |
+| `.time.tz.version` | Release of the IANA time zone database built in |
 | `.time.utc` | Current wall-clock timestamp in UTC, at the system clock's full resolution (nanoseconds on Linux) |
 | `alter` | Amend a named local or global binding and return its name |
 | `and` | Logical AND; element-wise on vectors and lists, each element by its truthiness (zero, null and NaN are false), in a query too (lengths must match) |
