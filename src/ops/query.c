@@ -5692,9 +5692,18 @@ static bool pmap_is_builtin(const ray_t* fn) {
     return fn && (fn->type == RAY_UNARY || fn->type == RAY_BINARY || fn->type == RAY_VARY);
 }
 
+/* One of the core's own builtins: registration (reg_bind) gives the object
+ * its registered name, ray_fn_unary / ray_fn_binary / ray_fn_vary give
+ * none.  A native an embedder makes carries any name it is given, so a
+ * name read from the object says what it is only for an object the core
+ * registered (#2577). */
+static bool pmap_core_builtin(const ray_t* fn) {
+    return pmap_is_builtin(fn) && ray_fn_own_sym(fn) >= 0;
+}
+
 /* A builtin object pmap may call on a worker: pure by its own object. */
 static bool pmap_fnobj_ok(const ray_t* fn) {
-    if (!pmap_is_builtin(fn) || (fn->attrs & (RAY_FN_RESTRICTED | RAY_FN_SPECIAL_FORM))) return false;
+    if (!pmap_core_builtin(fn) || (fn->attrs & (RAY_FN_RESTRICTED | RAY_FN_SPECIAL_FORM))) return false;
     static const char* const extra[] = {
         "concat", "distinct", "reverse", "asc", "desc", "iasc", "idesc", "rank",
         "til", "take", "drop", "enlist", "list", "count", "first", "last", "at", "in",
@@ -5738,7 +5747,8 @@ static int pmap_form_named(const char* name) {
 
 /* The form `id` names where it is written: if, do and let are the forms
  * whatever their global binding (the compiler wires them); and, or
- * and quote resolve, so the object bound to the name must be that form. */
+ * and quote resolve, so the object bound to the name must be the core's
+ * form registered under it. */
 static int pmap_form(int64_t id, const pmap_scope_t* sc) {
     if (pmap_local(sc, id)) return PF_NONE;
     ray_t* na = ray_sym_str(id);
@@ -5751,7 +5761,7 @@ static int pmap_form(int64_t id, const pmap_scope_t* sc) {
     int kind = pmap_form_named(name);
     if (kind == PF_IF || kind == PF_DO || kind == PF_LET || kind == PF_NONE) return kind;
     ray_t* g = ray_env_get_global(id);
-    return pmap_is_builtin(g) && strcmp(ray_fn_name(g), name) == 0 ? kind : PF_NONE;
+    return pmap_core_builtin(g) && ray_fn_own_sym(g) == id ? kind : PF_NONE;
 }
 
 /* A value a call may reach: a builtin object must be pure (or one of the
@@ -5760,7 +5770,8 @@ static bool pmap_callee_ok(const ray_t* v) {
     if (!v || RAY_IS_ERR(v)) return true;
     if (v->type == RAY_LAMBDA) return false;
     if (!pmap_is_builtin(v)) return true;                  /* data */
-    if (v->attrs & RAY_FN_SPECIAL_FORM) return pmap_form_named(ray_fn_name(v)) != PF_NONE;
+    if (v->attrs & RAY_FN_SPECIAL_FORM)
+        return pmap_core_builtin(v) && pmap_form_named(ray_fn_name(v)) != PF_NONE;
     return pmap_fnobj_ok(v);
 }
 
