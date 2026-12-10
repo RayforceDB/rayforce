@@ -2218,14 +2218,13 @@ static test_result_t test_builtin_by_own_object(void) {
                         k, made_as[k], ans[0], other, ans[1]);
     }
     /* A native the core did not make may have an effect (#2585): a query
-     * calls it as often as a Rayfall function with one, never whole
-     * before per row, and never over no rows. */
+     * never calls it whole before per row, and calls it as often as a
+     * Rayfall function with one where both run per row.  Elsewhere it
+     * takes its arguments whole, once, as update does (#2586,
+     * native_takes_whole). */
     char a[512];
     static const char* const eff[] = {
         "(select {from: t2 by: ((fn [x] (if (> x 3) (CALL x) 0)) s) c: (count v)})",
-        "(select {from: t2 where: (> s 100) o: (first (CALL s))})",
-        "(select {o: ((fn [x] (CALL x)) s) from: t2 where: (> s 4)})",
-        "(count (select {o: (CALL s) c: (count v) from: t2}))",
     };
     r = ray_eval_str("(do (set t2 (table [s v] (list [1 2 3 4 5 6] [10 20 30 40 50 60])))"
                      " (set n 0) (set e (fn [x] (do (set n (+ n 1)) x))) 0)");
@@ -2253,6 +2252,70 @@ static test_result_t test_builtin_by_own_object(void) {
     TEST_ASSERT_STR_EQ(a, "(table [r] (list [-4 -5 -6]))");
     own_answer("(select {r: (concat (do s) (do s)) from: t})", a, sizeof a);
     TEST_ASSERT_STR_EQ(a, "(table [r] (list [\"xx\" \"yy\" \"yy\" \"zz\"]))");
+    PASS();
+}
+
+/* A native the core did not make takes its arguments whole on every route
+ * of a select (#2586), as the direct call and update give them: the
+ * column once without by:, each group's rows under by:, the rows a where:
+ * keeps.  RAY_FN_ATOMIC still asks for a call per row. */
+static int64_t g_whole_calls;
+static ray_t* whole_rev(ray_t* x) {
+    g_whole_calls++;
+    if (!x || x->type != RAY_I64) { ray_retain(x); return x; }
+    ray_t* r = ray_vec_new(RAY_I64, x->len);
+    if (!r || RAY_IS_ERR(r)) return r;
+    for (int64_t i = 0; i < x->len; i++) ((int64_t*)ray_data(r))[i] = ((int64_t*)ray_data(x))[x->len - 1 - i];
+    r->len = x->len;
+    return r;
+}
+static ray_t* whole_len(ray_t* x) { g_whole_calls++; return ray_i64(x && x->type >= 0 ? ray_len(x) : 1); }
+static ray_t* whole_rev2(ray_t* x, ray_t* y) { (void)y; return whole_rev(x); }
+static test_result_t test_native_takes_whole(void) {
+    static const struct { const char* name; int kind; uint8_t attrs; } fs[] = {
+        { "hrev", 0, RAY_FN_NONE }, { "hl", 1, RAY_FN_NONE }, { "hb", 2, RAY_FN_NONE }, { "ha", 0, RAY_FN_ATOMIC } };
+    for (size_t k = 0; k < sizeof fs / sizeof *fs; k++) {
+        ray_t* o = fs[k].kind == 0 ? ray_fn_unary(fs[k].name, fs[k].attrs, whole_rev)
+                 : fs[k].kind == 1 ? ray_fn_unary(fs[k].name, fs[k].attrs, whole_len)
+                 : ray_fn_binary(fs[k].name, fs[k].attrs, whole_rev2);
+        TEST_ASSERT_TRUE(o && !RAY_IS_ERR(o));
+        TEST_ASSERT_TRUE(ray_env_bind(ray_sym_intern(fs[k].name, strlen(fs[k].name)), o) == RAY_OK);
+        ray_release(o);
+    }
+    ray_t* r = ray_eval_str("(set g (table [k v] (list [1 2 1 2] [10 20 30 40])))");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    static const struct { const char* q; const char* want; int64_t calls; } cs[] = {
+        { "(select {r: (hrev v) from: g})", "(table [r] (list [40 30 20 10]))", 1 },
+        { "(select {r: (hrev v) by: k from: g})", "(table [k r] (list [1 2] (list [30 10] [40 20])))", 2 },
+        { "(select {r: (hrev v) from: g where: (> v 15)})", "(table [r] (list [40 30 20]))", 1 },
+        { "(select {r: (first (hrev v)) from: g where: (> v 100)})", "(table [r] (list [0Nl]))", 1 },
+        { "(select {c: ((fn [x] (hrev x)) v) from: g where: (> v 15)})", "(table [c] (list [40 30 20]))", 1 },
+        { "(select {c: (+ 1 (hrev v)) from: g})", "(table [c] (list [41 31 21 11]))", 1 },
+        { "(select {c: ((fn [x] (hrev x)) v) by: k from: g})", "(table [k c] (list [1 2] (list [30 10] [40 20])))", 2 },
+        { "(select {c: (hl v) from: g})", "(table [c] (list [4 4 4 4]))", 1 },
+        { "(select {c: (hl v) by: k from: g})", "(table [k c] (list [1 2] [2 2]))", 2 },
+        { "(select {r: (hb v 1) from: g})", "(table [r] (list [40 30 20 10]))", 1 },
+        { "(select {r: (hb v 1) by: k from: g})", "(table [k r] (list [1 2] (list [30 10] [40 20])))", 2 },
+        { "(select {r: (ha v) from: g})", "(table [r] (list [10 20 30 40]))", 4 },
+        { "(select {r: (ha v) by: k from: g})", "(table [k r] (list [1 2] (list [10 30] [20 40])))", 4 },
+    };
+    for (size_t k = 0; k < sizeof cs / sizeof *cs; k++) {
+        char a[512];
+        g_whole_calls = 0;
+        own_answer(cs[k].q, a, sizeof a);
+        TEST_ASSERT_FMT(strcmp(a, cs[k].want) == 0, "case %zu: %s", k, a);
+        TEST_ASSERT_FMT(g_whole_calls == cs[k].calls, "case %zu: %lld calls", k, (long long)g_whole_calls);
+    }
+    /* the direct call and update, which the select now matches */
+    char a[512], b[512];
+    own_answer("(hrev (at g 'v))", a, sizeof a);
+    TEST_ASSERT_STR_EQ(a, "[40 30 20 10]");
+    own_answer("(at (update {r: (hrev v) from: g}) 'r)", a, sizeof a);
+    own_answer("(at (select {r: (hrev v) from: g}) 'r)", b, sizeof b);
+    TEST_ASSERT_STR_EQ(a, b);
+    own_answer("(select {r: (reverse v) by: k from: g})", a, sizeof a);
+    own_answer("(select {r: (hrev v) by: k from: g})", b, sizeof b);
+    TEST_ASSERT_STR_EQ(a, b);
     PASS();
 }
 
@@ -19174,6 +19237,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/map_whole_vector", test_map_whole_vector, lang_setup, lang_teardown },
     { "lang/eval/pmap", test_eval_pmap, lang_setup, lang_teardown },
     { "lang/eval/builtin_by_own_object", test_builtin_by_own_object, lang_setup, lang_teardown },
+    { "lang/eval/native_takes_whole", test_native_takes_whole, lang_setup, lang_teardown },
     { "lang/eval/pmap_parallel", test_pmap_parallel, lang_setup, lang_teardown },
     { "lang/eval/pmap_embedder_fn", test_pmap_embedder_fn, lang_setup, lang_teardown },
     { "lang/eval/pmap_proof_identity", test_pmap_proof_identity, lang_setup, lang_teardown },

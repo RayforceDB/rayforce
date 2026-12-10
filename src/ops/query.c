@@ -10410,10 +10410,25 @@ static bool as_target_is_list(ray_t* t) {
 
 /* Is `fn` one of the whole-column projection verbs (distinct, where,
  * reverse, asc, desc, iasc, idesc, rank), by the builtin object: a head a
- * parameter or a let holds is judged by what it holds (#1810). */
+ * parameter or a let holds is judged by what it holds (#1810)?  Or a
+ * native the core did not make, which takes its arguments whole
+ * (fn_is_native_whole). */
 typedef struct wv_scope_s wv_scope_t;
 static bool wv_head_is_form(ray_t* h, const wv_scope_t* sc, const void* native);
+/* A native the core did not make (an embedder's, ray_fn_unary and its
+ * kin: no own name, ray_fn_own_sym) that asks for no call per element
+ * (RAY_FN_ATOMIC and its sides, RAY_FN_ROWWISE), and is no aggregate and
+ * no special form: it takes its arguments whole, as the direct call and
+ * update give it them, so a query reads it as a whole-column verb: the
+ * column once without by:, each group's rows under by: (#2586). */
+static bool fn_is_native_whole(const ray_t* fn) {
+    return fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY && ray_fn_own_sym(fn) < 0 &&
+           !(fn->attrs & (RAY_FN_ATOMIC | RAY_FN_LEFT_ATOMIC | RAY_FN_RIGHT_ATOMIC | RAY_FN_ROWWISE |
+                          RAY_FN_AGGR | RAY_FN_SPECIAL_FORM));
+}
+
 static bool fn_is_whole_col_projection_verb(const ray_t* fn) {
+    if (RAY_UNLIKELY(fn_is_native_whole(fn))) return true;
     if (!fn || fn->type != RAY_UNARY) return false;
     const void* f = (const void*)(uintptr_t)fn->i64;
     return f == (const void*)ray_distinct_fn || f == (const void*)ray_where_fn ||
@@ -45644,6 +45659,7 @@ static bool expr_calls_whole_col_verb(ray_t* e) {
             const void* fp = (const void*)(uintptr_t)fn->i64;
             for (size_t i = 0; i < sizeof query_whole_col_verbs / sizeof *query_whole_col_verbs; i++)
                 if (query_whole_col_verbs[i] == fp) return true;
+            if (RAY_UNLIKELY(fn_is_native_whole(fn))) return true;
         }
     }
     for (int64_t i = 0; i < e->len; i++)
@@ -46384,7 +46400,7 @@ static bool query_code_needs_group_v(ray_t* e, ray_t* tbl, int depth, int* budge
         if (RAY_UNLIKELY(fp == (const void*)ray_str_join_fn) && e->type == RAY_BINARY) g_qcng_sj = true;
         for (size_t i = 0; i < sizeof query_whole_col_verbs / sizeof *query_whole_col_verbs; i++)
             if (query_whole_col_verbs[i] == fp) return true;
-        return false;
+        return RAY_UNLIKELY(fn_is_native_whole(e));
     }
     if (e->type == RAY_LAMBDA) {
         ray_t* c = LAMBDA_CLOSURE(e);
