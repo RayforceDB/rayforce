@@ -87,6 +87,13 @@ bool ray_splay_has_schema(const char* dir);
  * what it points to.  Whether it went is the caller's to check. */
 void ray_splay_remove_tree(const char* path);
 
+/* The last save on this thread refused a path longer than the store's
+ * 1024-byte buffers hold: which (0 the table directory, 1 the symfile) and
+ * by how many bytes.  Reading clears it. */
+bool ray_splay_path_over(int* which, int64_t* over);
+/* Does tbl hold SYM data a shared symfile encodes? */
+bool ray_splay_has_sym_cols(ray_t* tbl);
+
 /* Splayed table I/O.
  *
  * sym_path names the table's symfile (domain): save distinct-merges the

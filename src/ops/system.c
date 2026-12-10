@@ -186,6 +186,30 @@ static const char* str_to_cpath(ray_t* s, char* buf, size_t bufsz) {
     return buf;
 }
 
+/* A path argument str_to_cpath refused: a string empty or too long for the
+ * buffer is a domain error, as .fs.size reports it; anything else is the
+ * wrong type (#2588). */
+static ray_t* path_arg_error(const char* fn, const char* what, ray_t* a) {
+    if (a->type == -RAY_STR)
+        return ray_error("domain", "%s path is empty or too long, got %lld bytes", fn,
+                         (long long)ray_str_len(a));
+    return ray_error("type", "%s expects %s, got %s", fn, what, ray_type_name(a->type));
+}
+
+/* A save the store refused because a path it builds under dir (which 0) or
+ * from the symfile path (which 1) runs over bytes past its buffers: the
+ * same domain error, with the longest that fits for this table (#2588). */
+static ray_t* path_over_error(const char* fn, int which, const char* path, int64_t over) {
+    int64_t got = (int64_t)strlen(path);
+    /* the store measured the directory without its trailing slashes; the
+     * longest that fits is said of the directory so written */
+    int64_t trail = 0;
+    while (!which && got - trail > 1 && path[got - trail - 1] == '/') trail++;
+    return ray_error("domain", "%s %spath is empty or too long, got %lld bytes (at most %lld for this table%s)",
+                     fn, which ? "symfile " : "", (long long)got, (long long)(got - trail - over),
+                     trail ? ", without the trailing /" : "");
+}
+
 /* (.db.splayed.set "dir" table), (... "sym_path"), (... opts), (... "sym_path" opts) */
 ray_t* ray_set_splayed_fn(ray_t** args, int64_t n) {
     if (n < 2 || n > 4)
@@ -193,7 +217,7 @@ ray_t* ray_set_splayed_fn(ray_t** args, int64_t n) {
 
     char dir[1024];
     if (!str_to_cpath(args[0], dir, sizeof(dir)))
-        return ray_error("type", ".db.splayed.set expects a string dir path, got %s", ray_type_name(args[0]->type));
+        return path_arg_error(".db.splayed.set", "a string dir path", args[0]);
 
     ray_t* tbl = args[1];
     if (!tbl || tbl->type != RAY_TABLE)
@@ -203,6 +227,7 @@ ray_t* ray_set_splayed_fn(ray_t** args, int64_t n) {
     const char* sym_path = NULL;
     ray_t* opts = NULL;
     bool sym_given = false;
+    int64_t sym_long = 0;   /* an explicit symfile path too long to hold */
     for (int64_t i = 2; i < n; i++) {
         ray_t* a = args[i];
         if (a && a->type == RAY_DICT) {
@@ -214,6 +239,7 @@ ray_t* ray_set_splayed_fn(ray_t** args, int64_t n) {
             if (a && a->type == -RAY_STR) {
                 sym_given = true;   /* an empty or over-long path stays NULL */
                 sym_path = str_to_cpath(a, sym, sizeof(sym));
+                if (!sym_path && ray_str_len(a) > 0) sym_long = (int64_t)ray_str_len(a);
             }
         } else {
             return ray_error("domain", ".db.splayed.set: argument 4 must be an options dict, got %s",
@@ -265,8 +291,21 @@ ray_t* ray_set_splayed_fn(ray_t** args, int64_t n) {
                 : ".db.splayed.set: symfile 'column for a partition of a parted table");
     }
 
+    /* an over-long symfile path fails where the save would use it: a
+     * table without SYM columns needs none and saves as before */
+    if (sym_long && ray_splay_has_sym_cols(tbl))
+        return ray_error("domain", ".db.splayed.set symfile path is empty or too long, got %lld bytes",
+                         (long long)sym_long);
+
     (void)ray_col_limit_msg();   /* a stale reason from an earlier save */
+    int over_which;
+    int64_t over;
+    (void)ray_splay_path_over(&over_which, &over);
     ray_err_t err = ray_splay_save_layout(tbl, dir, sym_path, mode, layout, index, durable);
+    if (err != RAY_OK && ray_splay_path_over(&over_which, &over))
+        return path_over_error(".db.splayed.set", over_which,
+                               over_which ? sym_path : dir,
+                               over);
     if (err == RAY_ERR_LIMIT) {
         const char* why = ray_col_limit_msg();
         if (why) return ray_error("limit", "%s", why);
@@ -289,7 +328,7 @@ ray_t* ray_append_splayed_fn(ray_t** args, int64_t n) {
 
     char dir[1024];
     if (!str_to_cpath(args[0], dir, sizeof(dir)))
-        return ray_error("type", ".db.splayed.append expects a string dir path, got %s", ray_type_name(args[0]->type));
+        return path_arg_error(".db.splayed.append", "a string dir path", args[0]);
 
     ray_t* tbl = args[1];
     if (!tbl || tbl->type != RAY_TABLE)
@@ -336,7 +375,16 @@ ray_t* ray_append_splayed_fn(ray_t** args, int64_t n) {
     if (oerr) return oerr;
     if (!sym_given) sym_path = splay_resolve_sym(dir, sym, sizeof(sym), true);
 
+    int over_which;
+    int64_t over;
+    (void)ray_splay_path_over(&over_which, &over);
     ray_t* err = ray_splay_append(tbl, dir, sym_path, sym_given, index, durable);
+    if (err && ray_splay_path_over(&over_which, &over)) {
+        ray_error_free(err);
+        return path_over_error(".db.splayed.append", over_which,
+                               over_which ? sym_path : dir,
+                               over);
+    }
     if (err) return err;
     ray_retain(tbl);
     return tbl;
@@ -349,20 +397,30 @@ ray_t* ray_get_splayed_fn(ray_t** args, int64_t n) {
 
     char dir[1024];
     if (!str_to_cpath(args[0], dir, sizeof(dir)))
-        return ray_error("type", ".db.splayed.get expects a string dir path, got %s", ray_type_name(args[0]->type));
+        return path_arg_error(".db.splayed.get", "a string dir path", args[0]);
 
     char sym[1024];
     const char* sym_path = NULL;
-    if (n == 2 && args[1] && args[1]->type == -RAY_STR)
+    int64_t sym_long = 0;   /* an explicit symfile path too long to hold */
+    if (n == 2 && args[1] && args[1]->type == -RAY_STR) {
         sym_path = str_to_cpath(args[1], sym, sizeof(sym));
-    else
+        if (!sym_path && ray_str_len(args[1]) > 0) sym_long = (int64_t)ray_str_len(args[1]);
+    } else {
         sym_path = splay_resolve_sym(dir, sym, sizeof(sym), false);
+    }
 
     /* sym_path == NULL: no symfile resolvable (no explicit arg, no
      * dir/sym, no partition root/sym).  The load layer raises the loud
      * "sym" error if the table actually has SYM columns; symbol-free
-     * tables load fine without one. */
-    return ray_read_splayed(dir, sym_path);
+     * tables load fine without one.  An over-long explicit path is that
+     * case too, reported as the path it is (#2588). */
+    ray_t* r = ray_read_splayed(dir, sym_path);
+    if (sym_long && r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "sym") == 0) {
+        ray_error_free(r);
+        return ray_error("domain", ".db.splayed.get symfile path is empty or too long, got %lld bytes",
+                         (long long)sym_long);
+    }
+    return r;
 }
 
 /* (.db.parted.get "db_root" `table_name) -- load partitioned table */
@@ -372,7 +430,7 @@ ray_t* ray_get_parted_fn(ray_t** args, int64_t n) {
 
     char root[1024];
     if (!str_to_cpath(args[0], root, sizeof(root)))
-        return ray_error("type", ".db.parted.get expects a string db root path, got %s", ray_type_name(args[0]->type));
+        return path_arg_error(".db.parted.get", "a string db root path", args[0]);
 
     /* Table name as symbol atom */
     if (!args[1] || args[1]->type != -RAY_SYM)
@@ -398,7 +456,7 @@ ray_t* ray_get_parted_tables_fn(ray_t** args, int64_t n) {
 
     char root[1024];
     if (!str_to_cpath(args[0], root, sizeof(root)))
-        return ray_error("type", ".db.parted.tables expects a string db root path, got %s", ray_type_name(args[0]->type));
+        return path_arg_error(".db.parted.tables", "a string db root path", args[0]);
 
     return ray_parted_tables(root);
 }
@@ -412,7 +470,7 @@ ray_t* ray_fill_parted_fn(ray_t** args, int64_t n) {
 
     char root[1024];
     if (!str_to_cpath(args[0], root, sizeof(root)))
-        return ray_error("type", ".db.parted.fill expects a string db root path, got %s", ray_type_name(args[0]->type));
+        return path_arg_error(".db.parted.fill", "a string db root path", args[0]);
 
     return ray_parted_fill(root);
 }
