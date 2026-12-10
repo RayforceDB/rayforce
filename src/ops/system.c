@@ -2178,6 +2178,9 @@ ray_t* ray_hopen_fn(ray_t** args, int64_t n) {
     const char* us_ptr = (n_parts >= 4) ? user : NULL;
 
     int64_t h = ray_ipc_connect_with(host, (uint16_t)port, us_ptr, pw_ptr, &opts);
+    int     connect_errno = errno;
+    ray_wipe_secret("open password", password, sizeof password);
+    errno = connect_errno;
     /* One message per code (include/rayforce.h lists them): "refused" only
      * for a refused connection, and a code this build does not name says
      * its number rather than guess (#1939). */

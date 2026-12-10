@@ -23,7 +23,10 @@
 
 /* Feature test macros must come before any includes */
 #if defined(__linux__)
-  #define _GNU_SOURCE
+  #define _GNU_SOURCE                 /* explicit_bzero: ray_secure_zero */
+#endif
+#if defined(__APPLE__)
+  #define __STDC_WANT_LIB_EXT1__ 1    /* memset_s: ray_secure_zero */
 #endif
 
 #include "platform.h"
@@ -2229,3 +2232,27 @@ bool ray_env_flag(const char* name) {
     const char* v = getenv(name);
     return v && *v && strcmp(v, "0") != 0;
 }
+
+/* A secret's copy cleared before its memory is let go (#2589): a store the
+ * compiler may not drop as dead, as it may a plain memset. */
+#ifdef DEBUG
+void (*ray_wipe_secret_test_hook)(const char* copy, const void* p, size_t n);
+#endif
+#if defined(RAY_OS_WINDOWS)
+void ray_secure_zero(void* p, size_t n) {
+    if (p && n) SecureZeroMemory(p, n);
+}
+#elif defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 25))
+void ray_secure_zero(void* p, size_t n) {
+    if (p && n) explicit_bzero(p, n);
+}
+#elif defined(RAY_OS_MACOS)
+void ray_secure_zero(void* p, size_t n) {
+    if (p && n) memset_s(p, n, 0, n);
+}
+#else
+void ray_secure_zero(void* p, size_t n) {
+    volatile unsigned char* b = (volatile unsigned char*)p;
+    for (size_t i = 0; b && i < n; i++) b[i] = 0;
+}
+#endif

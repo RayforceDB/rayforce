@@ -25,6 +25,7 @@
 #include "core/mcast.h"
 #include "core/runtime.h"   /* ray_runtime_get_poll */
 #include "core/timer.h"
+#include "core/platform.h"   /* ray_secure_zero */
 #include "mem/sys.h"
 #include <errno.h>
 #include <string.h>
@@ -98,6 +99,7 @@ bool ray_poll_auth_check(const ray_poll_t* poll, const uint8_t* credentials, siz
     }
     size_t dl = n ^ secret_len;
     different |= (uint8_t)(dl != 0);
+    ray_wipe_secret("supplied", supplied, sizeof supplied);
     return different == 0;
 }
 

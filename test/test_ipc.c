@@ -4026,6 +4026,198 @@ static test_result_t test_ipc_auth_exact_length(void) {
 }
 #endif
 
+/* ---- credential copies are cleared (#2589) ------------------------------
+ * Every copy of a password the handshake makes is cleared once it is no
+ * longer needed, the login accepted or refused: the client's buffer, the
+ * server's compare buffer, the received bytes in the connection's receive
+ * buffer (reused for the next reads, which overwrite only its first
+ * bytes), the string .ipc.on.auth was given unless the hook kept it,
+ * .ipc.open's copy, and the poll's secret when the poll goes. */
+#ifdef DEBUG
+static const char* const wipe_names[] = {
+    "cred", "supplied", "received", "hook password", "open password", "auth_secret",
+    "partial"
+};
+#define WIPE_N ((int)(sizeof wipe_names / sizeof wipe_names[0]))
+static _Atomic int wipe_seen[WIPE_N];
+static _Atomic int wipe_dirty;
+static _Atomic int wipe_unknown;
+static void wipe_record(const char* copy, const void* p, size_t n) {
+    const unsigned char* b = (const unsigned char*)p;
+    for (size_t i = 0; i < n; i++)
+        if (b[i]) { atomic_fetch_add(&wipe_dirty, 1); break; }
+    for (int k = 0; k < WIPE_N; k++)
+        if (strcmp(copy, wipe_names[k]) == 0) { atomic_fetch_add(&wipe_seen[k], 1); return; }
+    atomic_fetch_add(&wipe_unknown, 1);
+}
+static void wipe_reset(void) {
+    for (int k = 0; k < WIPE_N; k++) atomic_store(&wipe_seen[k], 0);
+    atomic_store(&wipe_dirty, 0);
+    atomic_store(&wipe_unknown, 0);
+}
+
+static test_result_t test_ipc_auth_clears_credentials(void) {
+    const char* pw = "a-password-of-24-bytes!!";
+    ray_t* r = ray_eval_str("(set .ipc.on.auth (fn [u p] (!= u \"ban\")))");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    if (r != RAY_NULL_OBJ) ray_release(r);
+    wipe_reset();
+    ray_wipe_secret_test_hook = wipe_record;
+
+    ray_test_server_t srv;
+    RAY_TEST_SERVER_START_OPTS(srv, pw, false);
+    int64_t ok   = ray_ipc_connect("127.0.0.1", srv.port, "ok", pw, 0);
+    int64_t bad  = ray_ipc_connect("127.0.0.1", srv.port, "ok", "not-the-password-at-all!", 0);
+    int64_t ban  = ray_ipc_connect("127.0.0.1", srv.port, "ban", pw, 0);
+    if (ok >= 0) ray_ipc_close(ok);
+    char src[160];
+    snprintf(src, sizeof src, "(.ipc.close (.ipc.open \"127.0.0.1:%u:ok:%s\"))", (unsigned)srv.port, pw);
+    ray_t* o = ray_eval_str(src);
+    bool opened = o && !RAY_IS_ERR(o);
+    if (o && !RAY_IS_ERR(o) && o != RAY_NULL_OBJ) ray_release(o);
+    else if (o && RAY_IS_ERR(o)) ray_error_free(o);
+    int seen[WIPE_N];
+    for (int k = 0; k < WIPE_N; k++) seen[k] = atomic_load(&wipe_seen[k]);
+    ray_test_server_stop(&srv);
+    int destroyed = atomic_load(&wipe_seen[5]);
+    ray_wipe_secret_test_hook = NULL;
+
+    TEST_ASSERT_TRUE(ok >= 0);
+    TEST_ASSERT_EQ_I(bad, RAY_IPC_ERR_AUTH_FAILED);
+    TEST_ASSERT_EQ_I(ban, RAY_IPC_ERR_AUTH_FAILED);
+    TEST_ASSERT_TRUE(opened);
+    /* four logins, one refused by the password and one by the hook */
+    TEST_ASSERT_EQ_I(seen[0], 4);                       /* the client's buffer */
+    TEST_ASSERT_EQ_I(seen[1], 4);                       /* the compare buffer */
+    TEST_ASSERT_EQ_I(seen[2], 4);                       /* the receive buffer */
+    TEST_ASSERT_EQ_I(seen[3], 3);                       /* the hook's string: right password only */
+    TEST_ASSERT_EQ_I(seen[4], 1);                       /* .ipc.open's copy */
+    TEST_ASSERT_TRUE(destroyed >= 1);                   /* the server poll's secret */
+    TEST_ASSERT_EQ_I(atomic_load(&wipe_dirty), 0);
+    TEST_ASSERT_EQ_I(atomic_load(&wipe_unknown), 0);
+
+    /* A hook that keeps the password keeps it whole. */
+    r = ray_eval_str("(set .ipc.on.auth (fn [u p] (set kept_pw p) true))");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    if (r != RAY_NULL_OBJ) ray_release(r);
+    wipe_reset();
+    ray_wipe_secret_test_hook = wipe_record;
+    RAY_TEST_SERVER_START_OPTS(srv, pw, false);
+    ok = ray_ipc_connect("127.0.0.1", srv.port, "ok", pw, 0);
+    if (ok >= 0) ray_ipc_close(ok);
+    ray_test_server_stop(&srv);
+    int hooked = atomic_load(&wipe_seen[3]);
+    ray_wipe_secret_test_hook = NULL;
+    TEST_ASSERT_TRUE(ok >= 0);
+    TEST_ASSERT_EQ_I(hooked, 0);
+    ray_t* kept = ray_eval_str("kept_pw");
+    TEST_ASSERT_TRUE(kept && !RAY_IS_ERR(kept) && kept->type == -RAY_STR);
+    bool whole = ray_str_len(kept) == strlen(pw) && memcmp(ray_str_ptr(kept), pw, strlen(pw)) == 0;
+    ray_release(kept);
+    TEST_ASSERT_TRUE(whole);
+    PASS();
+}
+
+#ifndef RAY_OS_WINDOWS
+/* A hook that answers its password holds it in the answer: the string is
+ * cleared once the answer goes, accepted or refused (#2589). */
+static test_result_t test_ipc_auth_clears_answered_password(void) {
+    static const char* const hooks[] = {
+        "(set .ipc.on.auth (fn [u p] p))",          /* accepted */
+        "(set .ipc.on.auth (fn [u p] (list p)))",   /* accepted */
+        "(set .ipc.on.auth (fn [u p] (raise p)))",  /* refused by the hook */
+    };
+    static const char* const pws[] = { "a-password-of-24-bytes!!", "pw-5!" };
+    int bad = 0;
+    for (int h = 0; h < 3; h++) {
+        ray_t* r = ray_eval_str(hooks[h]);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+        if (r != RAY_NULL_OBJ) ray_release(r);
+        for (int w = 0; w < 2; w++) {
+            ray_test_server_t srv;
+            RAY_TEST_SERVER_START_OPTS(srv, pws[w], false);
+            wipe_reset();
+            ray_wipe_secret_test_hook = wipe_record;
+            int64_t c = ray_ipc_connect("127.0.0.1", srv.port, "u", pws[w], 0);
+            int hooked = atomic_load(&wipe_seen[3]);
+            ray_wipe_secret_test_hook = NULL;
+            if (c >= 0) ray_ipc_close(c);
+            ray_test_server_stop(&srv);
+            bool want_ok = h < 2;
+            if (hooked != 1 || atomic_load(&wipe_dirty) != 0 ||
+                (want_ok ? c < 0 : c != RAY_IPC_ERR_AUTH_FAILED)) {
+                fprintf(stderr, "  %s, %d-byte password: login %lld, hook password cleared %d time(s)\n",
+                        hooks[h], (int)strlen(pws[w]), (long long)c, hooked);
+                bad++;
+            }
+        }
+    }
+    TEST_ASSERT_EQ_I(bad, 0);
+    PASS();
+}
+
+/* Wait up to two seconds for the copy `k` to have been cleared. */
+static int wipe_wait(int k) {
+    for (int i = 0; i < 200 && atomic_load(&wipe_seen[k]) == 0; i++) sleep_ms(10);
+    return atomic_load(&wipe_seen[k]);
+}
+
+/* A raw client that sends the length byte and only part of the
+ * credentials: the socket after the handshake, or -1. */
+static ray_sock_t raw_partial_login(uint16_t port) {
+    ray_sock_t s = ray_sock_connect("127.0.0.1", port, 2000);
+    if (s == RAY_INVALID_SOCK) return RAY_INVALID_SOCK;
+    uint8_t hs[2] = { RAY_SERDE_WIRE_VERSION, 0x00 }, resp[2], len = 27;
+    if (ray_sock_send(s, hs, 2) < 0 || wire_recv_exact(s, resp, 2) != 0 || resp[1] != 0x01 ||
+        ray_sock_send(s, &len, 1) < 0 || ray_sock_send(s, "u:a-passwo", 10) < 0) {
+        ray_sock_close(s);
+        return RAY_INVALID_SOCK;
+    }
+    return s;
+}
+
+/* A login that stops partway leaves its bytes in the receive buffer: they
+ * are cleared when the connection goes, the peer closing or the server
+ * stopping (#2589). */
+static test_result_t test_ipc_auth_clears_partial_login(void) {
+    const char* pw = "a-password-of-24-bytes!!";
+    ray_test_server_t srv;
+    RAY_TEST_SERVER_START_OPTS(srv, pw, false);
+    wipe_reset();
+    ray_wipe_secret_test_hook = wipe_record;
+    ray_sock_t s = raw_partial_login(srv.port);
+    bool sent = s != RAY_INVALID_SOCK;
+    if (sent) ray_sock_close(s);
+    int closed = wipe_wait(6);
+    int dirty = atomic_load(&wipe_dirty);
+    int checked = atomic_load(&wipe_seen[1]) + atomic_load(&wipe_seen[2]);
+
+    /* The same with the server stopped while the login waits: a full login
+     * after it is answered only once the loop has read what came before. */
+    wipe_reset();
+    s = raw_partial_login(srv.port);
+    bool sent2 = s != RAY_INVALID_SOCK;
+    int64_t c = ray_ipc_connect("127.0.0.1", srv.port, "u", pw, 0);
+    if (c >= 0) ray_ipc_close(c);
+    ray_test_server_stop(&srv);
+    int stopped = atomic_load(&wipe_seen[6]);
+    int dirty2 = atomic_load(&wipe_dirty);
+    ray_wipe_secret_test_hook = NULL;
+    if (sent2) ray_sock_close(s);
+
+    TEST_ASSERT_TRUE(sent);
+    TEST_ASSERT_EQ_I(closed, 1);
+    TEST_ASSERT_EQ_I(checked, 0);     /* nothing was checked: no compare ran */
+    TEST_ASSERT_EQ_I(dirty, 0);
+    TEST_ASSERT_TRUE(sent2);
+    TEST_ASSERT_TRUE(c >= 0);
+    TEST_ASSERT_EQ_I(stopped, 1);
+    TEST_ASSERT_EQ_I(dirty2, 0);
+    PASS();
+}
+#endif
+#endif
+
 /* The server compares the whole password, never a prefix, and takes none
  * longer than a client can send (RAY_POLL_PASSWORD_MAX, 253 bytes): set
  * longer, it refuses every login rather than match on a cut (#1947). */
@@ -6474,6 +6666,13 @@ const test_entry_t ipc_entries[] = {
     { "ipc/hooks_lifecycle",             test_ipc_hooks_lifecycle,                ipc_setup, ipc_teardown },
     { "ipc/outbound_close_hook",         test_ipc_outbound_close_hook,            ipc_setup, ipc_teardown },
     { "ipc/hooks_auth_narrow",           test_ipc_hooks_auth_narrow,              ipc_setup, ipc_teardown },
+#ifdef DEBUG
+    { "ipc/auth_clears_credentials",     test_ipc_auth_clears_credentials,        ipc_setup, ipc_teardown },
+#ifndef RAY_OS_WINDOWS
+    { "ipc/auth_clears_answered_password", test_ipc_auth_clears_answered_password, ipc_setup, ipc_teardown },
+    { "ipc/auth_clears_partial_login",   test_ipc_auth_clears_partial_login,      ipc_setup, ipc_teardown },
+#endif
+#endif
     { "ipc/post_delivery",               test_ipc_post_delivery,                  ipc_setup, ipc_teardown },
     { "ipc/post_invalid_handle",         test_ipc_post_invalid_handle,            ipc_setup, ipc_teardown },
     { "ipc/post_non_serializable",       test_ipc_post_non_serializable,          ipc_setup, ipc_teardown },
