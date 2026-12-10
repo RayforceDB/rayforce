@@ -34451,7 +34451,7 @@ static ray_t* hoist_seg_fn(ray_t** a, int64_t n) {
  * its head read as the name `head`, its segments at idx[0..nb) renamed to
  * hn[0..nb).  Owned, or NULL on oom. */
 static ray_t* hoist_rename_segs(int64_t id, int64_t head, const int64_t* idx, const int64_t* hn, int nb) {
-    ray_t* fn = ray_fn_vary("path", RAY_FN_NONE, hoist_seg_fn);
+    ray_t* fn = ray_fn_core_vary("path", RAY_FN_NONE, hoist_seg_fn);
     ray_t* call = fn && !RAY_IS_ERR(fn) ? ray_list_new(3 + 2 * nb) : NULL;
     ray_t* parts[3 + 2 * HOIST_SEGS_MAX];
     int np = 0;
