@@ -24352,6 +24352,100 @@ static __attribute__((noinline, cold)) ray_t* select_if_one_whole(ray_t* expr, r
     return out;
 }
 
+/* Is `e` an `if` one of whose arms, or an arm of an `if` in an arm, is a
+ * whole-column projection (is_whole_column_projection)?  Read before any
+ * condition, so an `if` with no such arm runs none of them twice. */
+static bool if_has_whole_arm(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 3 || depth > 32) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    const void* f = walk_head_form(es[0]);
+    if (!f || !ray_is_cond_fn(f) || query_head_col_hides(tbl, es[0]->i64)) return false;
+    for (int64_t j = 2; j <= e->len; j += 2) {
+        ray_t* a = es[j < e->len ? j : e->len - 1];
+        if (a && a->type == RAY_LIST && (is_whole_column_projection(a, tbl) || if_has_whole_arm(a, tbl, depth + 1)))
+            return true;
+        if (j >= e->len) break;
+    }
+    return false;
+}
+
+/* Is `c`, a condition that reads no row, closed: literals and calls of
+ * builtins (no special form) on them, no name a column, a local or a
+ * global value could give?  It is evaluated as it stands, with no query
+ * scope to set up (if_taken_arm). */
+static bool if_cond_closed(ray_t* c, ray_t* tbl, int depth) {
+    if (!c || depth > 16) return false;
+    if (c->type == -RAY_SYM) return (c->attrs & ATTR_QUOTED) != 0;
+    if (c->type != RAY_LIST) return !(c->type < 0 && (c->attrs & RAY_HANDLE_ATTRS)) && c->type != RAY_LAMBDA;
+    if ((c->attrs & ATTR_QUOTED) || c->len < 1) return false;
+    ray_t** cs = (ray_t**)ray_data(c);
+    ray_t* h = cs[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || tbl_has_col(tbl, h->i64) ||
+        query_head_col_hides(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return false;
+    ray_t* f = ray_env_get_head(h->i64);
+    if (!f || RAY_IS_ERR(f) || f->type < RAY_UNARY || f->type > RAY_VARY || (f->attrs & RAY_FN_SPECIAL_FORM))
+        return false;
+    for (int64_t i = 1; i < c->len; i++)
+        if (!if_cond_closed(cs[i], tbl, depth + 1)) return false;
+    return true;
+}
+
+/* The output `kid` as the query's text has it (g_query_clauses), before
+ * any rewrite folded a part of it to a value; NULL when the clauses being
+ * run have no such key. */
+static ray_t* query_output_as_written(int64_t kid) {
+    ray_t* d = g_query_clauses;
+    if (!d || d->type != RAY_DICT) return NULL;
+    ray_t* keys = ray_dict_keys(d);
+    ray_t* vals = ray_dict_vals(d);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
+    for (int64_t i = 0; i < keys->len && i < vals->len; i++)
+        if (sym_cell_runtime_id(keys, i) == kid) return ((ray_t**)ray_data(vals))[i];
+    return NULL;
+}
+
+/* The arm `expr`, the select's output `kid` (`written` in the clauses
+ * being run), takes when it is an `if` with an arm that is a whole-column
+ * projection, no effect anywhere in the output as the query's text has it,
+ * and conditions that read no row: each is one value, the same for every
+ * row, so the output is that arm, read as the arm alone is (#2522).
+ * Followed through an `if` in the arm taken.  NULL for anything else: no
+ * such `if`, an effect (a condition with one already ran once, when the
+ * query folded it to a value, and is read row by row as before), a
+ * condition that reads a row, raises or is no atom, an `if` that takes no
+ * arm.  The conditions run here; having no effect, reading them once more
+ * changes nothing. */
+static __attribute__((noinline, cold)) ray_t* if_taken_arm(ray_t* expr, ray_t* written, int64_t kid, ray_t* tbl) {
+    if (!if_has_whole_arm(expr, tbl, 0)) return NULL;
+    ray_t* text = query_output_as_written(kid);
+    if (!text) text = written;
+    if (!text || !query_expr_effect_free(text)) return NULL;
+    ray_t* arm = NULL;
+    for (int depth = 0; depth < 32; depth++) {
+        if (!expr || expr->type != RAY_LIST || (expr->attrs & ATTR_QUOTED) || expr->len < 3) return arm;
+        ray_t** es = (ray_t**)ray_data(expr);
+        const void* f = walk_head_form(es[0]);
+        if (!f || !ray_is_cond_fn(f) || query_head_col_hides(tbl, es[0]->i64)) return arm;
+        ray_t* took = NULL;
+        int64_t j = 1;
+        for (; j + 1 < expr->len; j += 2) {
+            ray_t* c = es[j];
+            if (!c || expr_refs_row_column(c, tbl) || !query_expr_effect_free(c)) return NULL;
+            ray_t* v = if_cond_closed(c, tbl, 0) ? ray_eval(c) : eval_expr_whole_column_impl(c, tbl);
+            if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+            if (!v || RAY_IS_ERR(v)) { if (v) rw_swallow(v); return NULL; }
+            bool atom = ray_is_atom(v), t = atom && is_truthy(v);
+            ray_release(v);
+            if (!atom) return NULL;
+            if (t) { took = es[j + 1]; break; }
+        }
+        if (!took && j < expr->len) took = es[j];
+        if (!took) return NULL;
+        arm = expr = took;
+    }
+    return NULL;
+}
+
 static ray_t* agg_if_one_whole(ray_t* e, ray_t* tbl, int64_t nrows);
 /* `src`, select_if_one_whole's spread of one value of another length than
  * the `nrows` rows (each row's cell holds it), released: what first or last
@@ -56973,8 +57067,16 @@ by_dict_done:
                              * per row, so nothing (#1429 leaves empty
                              * inputs as they were) */
                             if (!whole_verb && !(nrows == 0 && (expr_reads_group_whole(expr, eval_tbl) ||
-                                                                helper_reads_group_whole(expr, eval_tbl))))
+                                                                helper_reads_group_whole(expr, eval_tbl)))) {
                                 whole_verb = is_whole_column_projection(expr, eval_tbl);
+                                /* an `if` the same for every row whose arm
+                                 * is such a projection: that arm (#2522).
+                                 * Only on this keyless route: a select with
+                                 * by: reads its outputs per group elsewhere
+                                 * and never reaches here */
+                                ray_t* arm = !whole_verb && expr->type == RAY_LIST ? if_taken_arm(expr, dict_elems[i + 1], kid, eval_tbl) : NULL;
+                                if (arm && is_whole_column_projection(arm, eval_tbl)) { expr = arm; whole_verb = 1; }
+                            }
                             /* a collection made of operands that read no row,
                              * (except [7 7 3] [7 1]): once, as the direct call
                              * and as distinct of such an operand (#2534).

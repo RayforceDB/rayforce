@@ -34,12 +34,13 @@ N -- 1
 N -- 1
 
 ;; another length raises length as the update does, the effect run once;
-;; without the effect the select still reads it row by row and raises type
+;; without the effect the select reads the arm it takes as that arm alone,
+;; the direct call's [3 1 4] (issue 2522)
 (set N 0)
 (select {r: (if (> (count i) 0) (do (set N (+ N 1)) (distinct i)) 0) from: T}) !- length
 N -- 1
 (update {r: (if (> (count i) 0) (do (set N (+ N 1)) (distinct i)) 0) from: T}) !- length
-(select {r: (if (> (count i) 0) (distinct i) 0) from: T}) !- type
+(at (select {r: (if (> (count i) 0) (distinct i) 0) from: T}) 'r) -- [3 1 4]
 
 ;; an expression that reads no column past its conditions gives its value
 ;; to every row, a condition that calls a lambda too

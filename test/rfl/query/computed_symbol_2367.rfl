@@ -29,9 +29,11 @@
 (at (select {r: (+ b (at D (first s))) from: T where: (> b 1)}) 'r) -- [12 13 14]
 (at (update {r: (+ b (at D (first s))) from: T}) 'r) -- [11 12 13 14]
 (at (select {q: (+ b 100) r: (+ b (at D (first s))) from: T0}) 'r) -- [11 12 13 14]
-(at (select {r: (if (> (first b) 0) (concat (first s) 'z) b) from: T}) 'r) -- (list ['q 'z] ['q 'z] ['q 'z] ['q 'z])
-(at (select {r: (if (> (first b) 0) (concat (first s) 'z) b) from: T where: (> b 1)}) 'r) -- (list ['q 'z] ['q 'z] ['q 'z])
-(at (select {q: (+ b 100) r: (if (> (first b) 0) (concat (first s) 'z) b) from: T0}) 'r) -- (list ['q 'z] ['q 'z] ['q 'z] ['q 'z])
+;; the if's test is one value, so it is the arm it takes, read as that
+;; concat alone is: once, not a copy per row (issue 2522)
+(at (select {r: (if (> (first b) 0) (concat (first s) 'z) b) from: T}) 'r) -- ['q 'z]
+(at (select {r: (if (> (first b) 0) (concat (first s) 'z) b) from: T where: (> b 1)}) 'r) -- ['q 'z]
+(at (select {q: (+ b 100) r: (if (> (first b) 0) (concat (first s) 'z) b) from: T0}) 'r) !- length
 (at (select {r: (in (first s) s) from: T}) 'r) -- [true true true true]
 (at (select {r: (in (first s) s) from: T where: (> b 1)}) 'r) -- [true true true]
 (at (update {r: (in (first s) s) from: T}) 'r) -- [true true true true]
@@ -64,7 +66,7 @@
 (at (select {r: (if (> (max b) 3) (first s) b) from: Tq}) 'r) -- ['q 'q 'q 'q]
 (at (select {r: (list b (first s) (last s)) from: Tq}) 'r) -- (list (list 1 'q 'q) (list 2 'q 'q) (list 3 'q 'q) (list 4 'q 'q))
 (at (select {r: (+ b (at D (first s))) from: Tq}) 'r) -- [11 12 13 14]
-(at (select {r: (if (> (first b) 0) (concat (first s) 'z) b) from: Tq}) 'r) -- (list ['q 'z] ['q 'z] ['q 'z] ['q 'z])
+(at (select {r: (if (> (first b) 0) (concat (first s) 'z) b) from: Tq}) 'r) -- ['q 'z]
 (at (select {r: (in (first s) s) from: Tq}) 'r) -- [true true true true]
 (at (select {r: (not-in (first s) s) from: Tq}) 'r) -- [false false false false]
 (at (select {r: (in (at V 0) s) from: Tq}) 'r) -- [true true true true]
