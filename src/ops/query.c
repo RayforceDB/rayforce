@@ -7843,6 +7843,7 @@ static void query_watch(ray_t* e, int64_t sign, int depth) {
 /* Does `e` name one of the parameters `params` (a SYM vector), quoted or
  * not, anywhere? */
 static int64_t expr_name_count(ray_t* e, int64_t id, int depth);
+static bool lead_body_aggs_const(ray_t* e, int depth);
 
 /* The builtin a form's head names, by its function object, or NULL */
 static ray_t* query_lead_head_fn(ray_t* e) {
@@ -8419,8 +8420,13 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
     bool inner = g_inline_wrote_leads;
     g_inline_wrote_leads = saved_w || inner;
     if (expanded && nleads == 0 && !inner && !g_inline_in_lead_body) {
-        ray_release(expanded);
-        expanded = NULL;
+        /* a body that aggregates a constant is written in place too: the
+         * aggregate reads the query's rows, as written there (#2552) */
+        if (lead_body_aggs_const(body, 0)) g_inline_wrote_leads = true;
+        else {
+            ray_release(expanded);
+            expanded = NULL;
+        }
     }
     if (expanded && nleads == 0) g_inline_lead_calls++;
     if (!expanded) return query_watch_keep(out, snap, nw);
@@ -43885,6 +43891,49 @@ static int64_t expr_name_count(ray_t* e, int64_t id, int depth) {
  * in place with more than one statement?  Only the names whose bits are set
  * are looked up. */
 static bool query_calls_lead_helper(ray_t* e, uint64_t mask, int depth, bool in_body);
+
+/* Is `e` literal text of one atom: a number or a temporal written as it
+ * is, or a call of an atomic builtin over such text, with no name to read?
+ * A vector, or a call that may give one (til), is not: its aggregate reads
+ * no row, written in place or not. */
+static bool lead_literal_text(ray_t* e, int depth) {
+    if (!e || depth > 16) return false;
+    if (e->type == -RAY_SYM || e->type == -RAY_STR) return false;
+    if (e->type != RAY_LIST) return e->type < 0;
+    if ((e->attrs & ATTR_QUOTED) || e->len < 2) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (!es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED)) return false;
+    ray_t* fn = ray_env_get_global(es[0]->i64);
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || (fn->attrs & RAY_FN_SPECIAL_FORM) ||
+        !(fn->attrs & RAY_FN_ATOMIC)) return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (!lead_literal_text(es[i], depth + 1)) return false;
+    return true;
+}
+
+/* Does `e`, a helper's one statement, aggregate literal text of atoms (a
+ * constant), which the aggregate written in place reads over the query's
+ * rows, as (sum 5) counts them (#2552)?  A body's free names are globals; a lambda
+ * written in it or a quoted form is not looked into. */
+static bool lead_body_aggs_const(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 32) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+        const int64_t* lf = lead_form_ids();
+        if (h->i64 == lf[LF_QUOTE] || h->i64 == lf[LF_FN]) return false;
+        ray_t* fn = ray_env_get_global(h->i64);
+        if (fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY && fn_is_planner_agg(fn)) {
+            bool lit = true;
+            for (int64_t i = 1; i < e->len && lit; i++) lit = lead_literal_text(es[i], 0);
+            if (lit) return true;
+        }
+    }
+    for (int64_t i = 1; i < e->len; i++)
+        if (lead_body_aggs_const(es[i], depth + 1)) return true;
+    return false;
+}
+
 static bool query_head_is_lead(ray_t* h, uint64_t mask, int depth, bool in_body) {
     if (!h || (h->attrs & ATTR_QUOTED)) return false;
     if (h->type == -RAY_SYM) {
@@ -43905,14 +43954,17 @@ static bool query_head_is_lead(ray_t* h, uint64_t mask, int depth, bool in_body)
             bool lead = b && b->type == RAY_LIST &&
                         (b->len > 1 ||
                          /* a helper whose value calls one */
-                         (b->len == 1 && query_calls_lead_helper(((ray_t**)ray_data(b))[0], mask, depth + 16, true)));
+                         (b->len == 1 && query_calls_lead_helper(((ray_t**)ray_data(b))[0], mask, depth + 16, true)) ||
+                         /* or aggregates a constant (#2552) */
+                         (b->len == 1 && lead_body_aggs_const(((ray_t**)ray_data(b))[0], 0)));
             *m = (lead_memo_t){ h->i64, gen, lead };
         }
         return m->lead && (in_body || !ray_env_has_lexical_local(h->i64));
     }
-    if (h->type == RAY_LIST && h->len > 3) {
+    if (h->type == RAY_LIST && h->len >= 3) {
         ray_t* h0 = ((ray_t**)ray_data(h))[0];
-        return h0 && h0->type == -RAY_SYM && !(h0->attrs & ATTR_QUOTED) && h0->i64 == ray_sym_intern("fn", 2);
+        if (!h0 || h0->type != -RAY_SYM || (h0->attrs & ATTR_QUOTED) || h0->i64 != ray_sym_intern("fn", 2)) return false;
+        return h->len > 3 || lead_body_aggs_const(((ray_t**)ray_data(h))[2], 0);
     }
     return false;
 }
