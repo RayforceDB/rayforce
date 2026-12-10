@@ -164,7 +164,7 @@ A `where:` comparison of a parted integer or temporal data column with a literal
 
 Use `(insert parted partition-key rows)` to build a fresh logical view containing immutable history and a growing current partition; the source value remains unchanged. Quote a bound symbol, as in `(insert 'parted partition-key rows)`, to rebind it to that fresh view. A validated zero-row batch returns the existing view without rebinding or creating a partition. The source is normally a table returned by `.db.parted.get`.
 
-The row payload describes the physical splayed schema only: omit the virtual `date` or `part` column, and supply exactly one matching value per physical column. A list follows physical column order. A table or dictionary may reorder its payload, but must contain every physical column name exactly once. Atoms append one row; equal-length vectors append a batch, with atom values broadcast across that batch. Concrete vector types must match exactly. Generic `null` is accepted for sentinel-nullable columns; it becomes the empty value for `SYM`/`STR`, while non-nullable `BOOL`/`U8` reject it.
+The row payload describes the physical splayed schema only: omit the virtual `date` or `part` column, and supply exactly one matching value per physical column. A list follows physical column order. A table or dictionary may reorder its payload, but must contain every physical column name exactly once. Every physical column adds the same number of rows: atoms append one row, equal-length vectors a batch; an atom beside vectors of another length, or vectors of different lengths, is a `length` error, as for a flat table. Concrete vector types must match exactly. Generic `null` is accepted for sentinel-nullable columns; it becomes the empty value for `SYM`/`STR`, while non-nullable `BOOL`/`U8` reject it.
 
 The key may equal the table's last partition key, growing the current segment, or be strictly later, starting a new current segment. Inserts into any earlier or non-last partition are rejected; historical partitions are immutable. The loaded partition keys must already be strictly increasing in their logical type. Integer directory names are ordered by value, so `1`, `2`, `10` need no zero-padding; two spellings of one value (`1` and `01`) load as equal keys and are rejected here as `corrupt`. All historical physical segments must be present. A missing segment in the last partition can be repaired only by a non-empty same-key append; until repaired it blocks advancing the key. Missing `BOOL`/`U8` cannot be null-backfilled when the partition already has rows, but a zero-row segment needs no backfill.
 
@@ -192,9 +192,10 @@ A typical production cycle loads history once, batches rows into the live tail d
    price: [151.0 410.0]})
 
 ;; A positional list follows physical order: [sym price qty].
-;; The scalar price broadcasts across the two-row vector batch.
+;; Every column adds the same rows: an atom adds one, so a price shared by
+;; the two-row batch is written as a two-element vector.
 (insert 'trades 2024.01.16
-  (list ['AAPL 'GOOG] 151.25 [50 25]))
+  (list ['AAPL 'GOOG] [151.25 151.25] [50 25]))
 
 ;; Disk history and the heap-backed current day query as one table.
 (select {from: trades where: (== date 2024.01.16)})

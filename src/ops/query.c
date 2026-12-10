@@ -64745,28 +64745,40 @@ static ray_t* validate_parted_payload_atom(int8_t dst, ray_t* atom,
                      ray_type_name(atom->type));
 }
 
-/* Scalar physical columns broadcast. Every collection column establishes the
- * same batch length, including zero. */
+/* Every column of a table grows by the same rows: a payload column adding
+ * another count is refused, never kept as a ragged table.  For a parted
+ * target the column numbers count its physical columns, the partition key
+ * (MAPCOMMON) not counted. */
+__attribute__((noinline, cold))
+static ray_t* insert_rows_error(int64_t c, int64_t got, int64_t want) {
+    return ray_error("length", "insert: column %lld adds %lld rows, column 0 adds %lld",
+                     (long long)c, (long long)got, (long long)want);
+}
+
+/* Every physical column adds the same number of rows, as in a table insert:
+ * an atom adds one, a collection its length (zero included).  An atom beside
+ * vectors of another length is refused, never repeated across the batch. */
 static ray_t* validate_parted_payloads(ray_t* tbl,
                                        parted_insert_view_t* v,
                                        ray_t* vals,
                                        int64_t* out_batch) {
     ray_t** pv = (ray_t**)ray_data(vals);
-    bool have_collection = false;
-    int64_t batch = 1;
+    int64_t batch = 0;
     for (int64_t c = 0; c < v->ndata; c++) {
         ray_t* payload = pv[c];
-        if (parted_value_is_scalar(payload)) continue;
-        if (!payload || RAY_IS_ERR(payload) ||
-            (payload->type != RAY_LIST && !ray_is_vec(payload)))
-            return ray_error("type", "insert: physical column %lld payload must be an atom or an exactly typed vector",
-                             (long long)c);
-        if (payload->len < 0)
-            return ray_error("corrupt", "insert: physical column %lld payload has a negative vector length",
-                             (long long)c);
-        if (!have_collection) { batch = payload->len; have_collection = true; }
-        else if (payload->len != batch)
-            return ray_error("length", "insert: all non-scalar physical payload columns must have the same length");
+        int64_t adds = 1;
+        if (!parted_value_is_scalar(payload)) {
+            if (!payload || RAY_IS_ERR(payload) ||
+                (payload->type != RAY_LIST && !ray_is_vec(payload)))
+                return ray_error("type", "insert: physical column %lld payload must be an atom or an exactly typed vector",
+                                 (long long)c);
+            if (payload->len < 0)
+                return ray_error("corrupt", "insert: physical column %lld payload has a negative vector length",
+                                 (long long)c);
+            adds = payload->len;
+        }
+        if (c == 0) batch = adds;
+        else if (adds != batch) return insert_rows_error(c, adds, batch);
     }
 
     for (int64_t c = 0; c < v->ndata; c++) {
@@ -65243,7 +65255,7 @@ static ray_t* append_parted_payload_inplace(ray_t** slot, int8_t base,
     ray_t* seg = *slot;
     ray_t* res = seg;
     if (base == RAY_LIST) {
-        bool boxed = payload->type == RAY_LIST;       /* else one cell, broadcast */
+        bool boxed = payload->type == RAY_LIST;       /* else the one cell */
         ray_t** cells = boxed ? (ray_t**)ray_data(payload) : NULL;
         for (int64_t r = 0; r < batch; r++) {
             res = ray_list_append(seg, boxed ? cells[r] : payload);
@@ -65561,14 +65573,6 @@ static __attribute__((noinline)) ray_t* write_target_bind(const ray_env_target_t
 
 ray_t* ray_insert_fn(ray_t** args, int64_t n) {
     return ray_insert(args, n);
-}
-
-/* Every column of a table grows by the same rows: a payload column adding
- * another count is refused, never kept as a ragged table. */
-__attribute__((noinline, cold))
-static ray_t* insert_rows_error(int64_t c, int64_t got, int64_t want) {
-    return ray_error("length", "insert: column %lld adds %lld rows, column 0 adds %lld",
-                     (long long)c, (long long)got, (long long)want);
 }
 
 ray_t* ray_insert(ray_t** args, int64_t n) {

@@ -7644,7 +7644,7 @@ static test_result_t test_eval_insert_parted_e2e_impl(const char* root) {
               "[5]");
 
     /* Symbol target returns the symbol and rebinds only that name.  The
-     * exact DICT schema is order-independent and its atoms broadcast. */
+     * exact DICT schema is order-independent and its atoms add one row. */
     ASSERT_EQ("(insert 'p 2024.01.02 "
               "        {qty: 0Nl note: \"six\" ticker: 'delta id: 6})",
               "'p");
@@ -7659,8 +7659,8 @@ static test_result_t test_eval_insert_parted_e2e_impl(const char* root) {
     ray_release(mid_set);
 
     ASSERT_EQ("(insert 'p 2024.01.02 "
-              "        {note: \"bulk\" qty: [70 80] "
-              "         ticker: 'alpha id: [7 8]})",
+              "        {note: [\"bulk\" \"bulk\"] qty: [70 80] "
+              "         ticker: ['alpha 'alpha] id: [7 8]})",
               "'p");
     ASSERT_EQ("(count mid)", "5");
     ASSERT_EQ("(count (at (select {id: id from: mid where: (>= id 7)}) 'id))",
@@ -7764,14 +7764,14 @@ static test_result_t test_eval_insert_parted_e2e_impl(const char* root) {
     TEST_ASSERT_TRUE(ray_vec_is_null(live_qty[1], 2));
     TEST_ASSERT_TRUE(ray_vec_is_null(live_qty[2], 1));
 
-    /* A positional LIST batch is column-oriented.  Scalar physical values
-     * broadcast across the vector-established batch length.  Building a
-     * fourth partition functionally also proves that more than one heap-only
-     * date can coexist without changing the published source binding. */
+    /* A positional LIST batch is column-oriented: every physical column
+     * adds the same rows.  Building a fourth partition functionally also
+     * proves that more than one heap-only date can coexist without changing
+     * the published source binding. */
     ray_t* future_set = ray_eval_str(
         "(set future (insert p 2024.01.04 "
         "                    (list [11 12] ['epsilon 'alpha] "
-        "                          \"future\" [110 120])))");
+        "                          [\"future\" \"future\"] [110 120])))");
     TEST_ASSERT_NOT_NULL(future_set);
     TEST_ASSERT_FALSE(RAY_IS_ERR(future_set));
     ray_release(future_set);
@@ -8988,10 +8988,15 @@ static test_result_t test_eval_insert_parted_errors_impl(const char* root) {
               "        (table ['id 'id 'ticker 'note 'qty] "
               "               (list [5] [6] ['alpha] [\"five\"] [50])))", "");
 
-    /* Collections determine batch cardinality; atoms broadcast, but two
-     * different collection lengths and wrong physical types fail loudly. */
+    /* Every physical column adds the same rows, as in a table insert: an
+     * atom adds one, a collection its length.  An atom beside a longer
+     * collection, two different collection lengths and wrong physical types
+     * fail loudly. */
     ASSERT_ER_CODE("(insert p 2024.01.02 "
                    "        (list [5 6] ['alpha 'beta 'alpha] \"bulk\" [50 60]))",
+                   "length");
+    ASSERT_ER_CODE("(insert p 2024.01.02 "
+                   "        (list [5 6] ['alpha 'beta] \"bulk\" [50 60]))",
                    "length");
     ASSERT_ER_CODE("(insert p 2024.01.02 (list 5 'alpha \"five\" 'bad))",
                    "type");
@@ -9356,15 +9361,21 @@ static test_result_t test_eval_insert_parted_physical_types_impl(
     TEST_ASSERT_EQ_PTR(bound_before, live);
     ASSERT_ER_CODE(
         "(insert 'wide 2024.01.02 "
-        "        (list 0N wide_u8v wide_i16v wide_i32v wide_f32v "
-        "              wide_f64v wide_dv wide_tmv wide_tsv wide_gv))",
+        "        (list 0N (take wide_u8v 1) (take wide_i16v 1) "
+        "              (take wide_i32v 1) (take wide_f32v 1) "
+        "              (take wide_f64v 1) (take wide_dv 1) "
+        "              (take wide_tmv 1) (take wide_tsv 1) "
+        "              (take wide_gv 1)))",
         "type");
     TEST_ASSERT_EQ_PTR(ray_env_get(wide_id), bound_before);
     TEST_ASSERT_EQ_I(ray_table_nrows(ray_env_get(wide_id)), 4);
     ASSERT_ER_CODE(
         "(insert 'wide 2024.01.02 "
-        "        (list wide_bv 0N wide_i16v wide_i32v wide_f32v "
-        "              wide_f64v wide_dv wide_tmv wide_tsv wide_gv))",
+        "        (list (take wide_bv 1) 0N (take wide_i16v 1) "
+        "              (take wide_i32v 1) (take wide_f32v 1) "
+        "              (take wide_f64v 1) (take wide_dv 1) "
+        "              (take wide_tmv 1) (take wide_tsv 1) "
+        "              (take wide_gv 1)))",
         "type");
     TEST_ASSERT_EQ_PTR(ray_env_get(wide_id), bound_before);
     TEST_ASSERT_EQ_I(ray_table_nrows(ray_env_get(wide_id)), 4);

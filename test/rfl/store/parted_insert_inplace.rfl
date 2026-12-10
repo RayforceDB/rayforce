@@ -21,9 +21,8 @@
 ;; the first insert copies the mapped segment; every later one appends
 (grow (mk 5 200)) -- 12
 (grow (mk 5 300)) -- 17
-;; a batch with a long string (pooled), symbols new to the FILE domain,
-;; and a scalar broadcast across it
-(grow (list [400 401] 9.5 ['zz 'yy] ["a string well past the inline limit" ""] [true false] 2026.02.02)) -- 19
+;; a batch with a long string (pooled) and symbols new to the FILE domain
+(grow (list [400 401] [9.5 9.5] ['zz 'yy] ["a string well past the inline limit" ""] [true false] [2026.02.02 2026.02.02])) -- 19
 ;; one row of atoms
 (grow (list 500 5.5 'aa "one" true 2026.03.03)) -- 20
 ;; a dict reorders its columns
@@ -117,7 +116,7 @@
 (count (select {from: N where: (< s 'bb)})) -- 6
 (at (select {m: (first (asc s)) from: N}) 'm) -- ['aa]
 (at (select {m: (first (asc x)) from: N}) 'm) -- ["row-0"]
-(insert 'N 2026.08.05 (list [1 2 3] 1.5 [' 'aa '] ["" "n" ""] true 2026.07.07)) -- 'N
+(insert 'N 2026.08.05 (list [1 2 3] [1.5 1.5 1.5] [' 'aa '] ["" "n" ""] [true true true] [2026.07.07 2026.07.07 2026.07.07])) -- 'N
 (count (select {from: N where: (nil? s)})) -- 2
 (count (select {from: N where: (== x "")})) -- 2
 (count (select {from: N where: (< s 'bb)})) -- 9
