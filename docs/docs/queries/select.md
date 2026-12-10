@@ -2504,6 +2504,13 @@ The `insert` function appends rows to a table. It accepts rows as a list of atom
 (set t (insert t (list [5 6] ['Eve 'Frank] [50.0 60.0])))
 ```
 
+Every column grows by the same number of rows: an atom or a left-out column
+adds one, a vector or a list one per cell, and a list column takes the value
+as one cell. A payload whose columns add different counts raises `length`
+before any row is written, ahead of any other error of the payload, so
+`(insert 't (list [7 8] ['Gina] [70.0 80.0]))` leaves `t` as it was, in place or by value
+([#2606](https://github.com/RayforceDB/rayforce/issues/2606)).
+
 ### Insert from Dictionary
 
 Dictionaries allow columns in any order. Missing columns are filled with null:

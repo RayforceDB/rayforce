@@ -585,7 +585,7 @@ static const ray_sig_entry_t own_sigs[] = {
      "Pivot table — reshape long to wide format"},
     {"insert", "(insert <target: quoted name of a table, list or vector> <value: row or values>)",
      "Append rows, or grow a parted table's in-memory live tail with an explicit partition key"},
-    /* docs: ; every column of the payload adds the same number of rows (`length` otherwise, and a named table keeps its value); a quoted target names the innermost visible local or parameter before a global, through a literal `insert` head or a global alias of it */
+    /* docs: ; every column of the payload adds the same number of rows (`length` otherwise, raised before any other error of the payload and before a row is written, so a named table keeps its value); a quoted target names the innermost visible local or parameter before a global, through a literal `insert` head or a global alias of it */
     {"upsert", "(upsert <t: table> <key: sym or sym vector> <row: dict>)",
      "Insert or update flat-table rows by key match (target, key, row); a null key matches a null-keyed row for every key type, and a key value the key column cannot hold is a `domain` error"},
     {"select", "(select <query: dict with from:, and optionally by:, where:, take:, and named columns>)",

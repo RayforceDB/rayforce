@@ -1,0 +1,53 @@
+;; insert counts the rows each column of the payload adds before it writes
+;; one: columns adding different counts raise length ahead of any other
+;; error, by value or in place, and the table is left as it was (#2606)
+(set T (table [a b] (list [1] [2])))
+;; the issue's rows
+(insert T (list [10 11] [20])) !- length
+(insert T (list [10] [20 21 22])) !- length
+(insert 'T (list [10 11] [20])) !- length
+(insert 'T (list [10] [20 21 22])) !- length
+T -- (table [a b] (list [1] [2]))
+(count (at T 'b)) -- 1
+(select {from: T where: (== b 22)}) -- (take T 0)
+;; length ahead of a cell of the wrong type, in either column, by list
+;; and by dict, by value and in place
+(insert T (list [10 11] ['x])) !- length
+(insert T (list ['x] [10 11])) !- length
+(insert T (list [10 11] ["s"])) !- length
+(insert T (list 10 [1.5 2.5])) !- length
+(insert T (dict [a b] (list ['x 'y] [20]))) !- length
+(insert 'T (list [10 11] ['x])) !- length
+(insert 'T (list ['x] [10 11])) !- length
+(insert 'T (dict [a b] (list ['x 'y] [20]))) !- length
+T -- (table [a b] (list [1] [2]))
+;; a payload of one count still raises its type error
+(insert T (list [10 11] ['x 'y])) !- type
+(insert 'T (list 'x 20)) !- type
+T -- (table [a b] (list [1] [2]))
+;; text, guid and a third column
+(set S (table [a b] (list ['x] ["p"])))
+(insert 'S (list ['y 'z] [1])) !- length
+(insert 'S (list [1] ["q" "r"])) !- length
+S -- (table [a b] (list ['x] ["p"]))
+(set G (table [a b] (list [1.5] (guid 1))))
+(insert 'G (list ['y] (guid 2))) !- length
+(count G) -- 1
+(set C (table [a b c] (list [1] [2] [3])))
+(insert 'C (list [4 5] ['x] [6 7])) !- length
+(insert C (list 4 5 ['x 'y])) !- length
+C -- (table [a b c] (list [1] [2] [3]))
+;; an empty typeless table counts the type it would take
+(set E (table [a b] (list () ())))
+(insert 'E (list [1 2] ['x])) !- length
+(count E) -- 0
+(insert 'E (list [1 2] [3 4]))
+E -- (table [a b] (list [1 2] [3 4]))
+;; a list column takes a payload as one cell, so the counts agree
+(set L (table [a b] (list [1] (list [1 2]))))
+(insert 'L (list 2 ['x 'y]))
+(count L) -- 2
+(insert 'L (list [2 3] ['x 'y])) !- length
+(count L) -- 2
+;; a named local is left as it was too
+((fn [] (let z (table [a b] (list [1] [2]))) (try (insert 'z (list [3 4] ['x])) (fn [e] 0)) z)) -- (table [a b] (list [1] [2]))

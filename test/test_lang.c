@@ -18490,6 +18490,36 @@ static test_result_t test_eval_restricted_query_forms(void) {
     PASS();
 }
 
+/* Under -U an insert by value whose columns add different counts of rows
+ * raises length, as unrestricted, before a row is copied; the named
+ * spelling stays refused with access.  The global it reads keeps its
+ * columns, bytes and index (#2606). */
+static test_result_t test_eval_restricted_insert_ragged(void) {
+    ray_t* r = ray_eval_str("(do (set __rf_rg_t (table [a b s] (list (.idx.zone [1 2 3]) [10 20 30] ['x 'y 'z]))) 0)");
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+    ray_release(r);
+    rq_snap_t snap;
+    rq_snap(&snap, "__rf_rg_t");
+    static const char* const ragged[] = {
+        "(insert __rf_rg_t (list [4 5] [40] 'w))",
+        "(insert __rf_rg_t (list 4 [40 50] 'w))",
+        "(insert __rf_rg_t (list [4 5] [40 50] ['w]))",
+        "(insert __rf_rg_t (dict [a b s] (list [4 5] [40] ['w 'v])))",
+        "(insert __rf_rg_t (list [4 5] ['q] ['w 'v 'u]))",
+    };
+    for (size_t i = 0; i < sizeof ragged / sizeof *ragged; i++) {
+        ray_t* e = eval_restricted_expr(ragged[i]);
+        bool len = e && RAY_IS_ERR(e) && strcmp(ray_err_code(e), "length") == 0;
+        if (e) { if (RAY_IS_ERR(e)) ray_error_free(e); else ray_release(e); }
+        TEST_ASSERT_FMT(len, "%s: not refused with length", ragged[i]);
+    }
+    TEST_ASSERT(restricted_expr_returns_access("(insert '__rf_rg_t (list [4 5] [40] 'w))"), "named ragged insert refused with access");
+    TEST_ASSERT(rq_same(&snap, "__rf_rg_t"), "the global table is the object it was, its columns unwritten");
+    r = ray_eval_str("(set __rf_rg_t 0)");
+    if (r && !RAY_IS_ERR(r)) ray_release(r);
+    PASS();
+}
+
 /* An FNV digest of every file under `dir`, names and bytes. */
 static uint64_t rq_dir_digest(const char* dir, uint64_t h) {
     DIR* d = opendir(dir);
@@ -19549,6 +19579,7 @@ const test_entry_t lang_entries[] = {
     { "lang/query/cell_alloc_fail", test_query_cell_alloc_fail, lang_setup, lang_teardown },
 #endif
     { "lang/eval/restricted_query_forms", test_eval_restricted_query_forms, lang_setup, lang_teardown },
+    { "lang/eval/restricted_insert_ragged", test_eval_restricted_insert_ragged, lang_setup, lang_teardown },
     { "lang/eval/restricted_query_mapped", test_eval_restricted_query_mapped, lang_setup, lang_teardown },
     { "lang/read_os_reason", test_read_os_reason, lang_setup, lang_teardown },
     { "lang/csv_import_cause_kept", test_csv_import_cause_kept, lang_setup, lang_teardown },

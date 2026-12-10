@@ -64575,6 +64575,67 @@ static ray_t* insert_rows_error(int64_t c, int64_t got, int64_t want) {
                      (long long)c, (long long)got, (long long)want);
 }
 
+/* The rows payload `pay` adds to a column of type `ct` holding `clen`
+ * rows, as the append of either path makes them: a vector or a list one
+ * per cell, an atom or a left-out column one, a boxed column one cell
+ * unless a table row splices its list; -1 when the append raises on this
+ * payload itself.  An empty typeless column counts as the type it adopts. */
+static __attribute__((noinline)) int64_t insert_payload_rows(int8_t ct, int64_t clen, ray_t* pay, bool table_row) {
+    if (ct == RAY_LIST && clen == 0) ct = typeless_col_type(pay);
+    if (ct == RAY_LIST) {
+        if (!table_row) return 1;
+        return pay && !RAY_IS_ERR(pay) && pay->type == RAY_LIST ? pay->len : -1;
+    }
+    if (!pay || ray_is_atom(pay)) return 1;
+    if (pay->type == ct || ray_is_vec(pay) || pay->type == RAY_LIST) return ray_len(pay);
+    return 1;
+}
+
+/* A payload of atoms and left-out columns only adds one row to each
+ * column, or is left to a column's append, so it is not counted. */
+static inline bool insert_cells_atoms(ray_t** row_elems, int64_t ncols) {
+    for (int64_t c = 0; c < ncols; c++)
+        if (row_elems[c] && !ray_is_atom(row_elems[c])) return false;
+    return true;
+}
+
+/* Every column of a table grows by the same rows: the length error when
+ * the payload's columns add different counts, found before a row is
+ * appended or a column copied (#2606), else NULL.  `cols` are the
+ * target's columns, plain; a payload an append raises on itself is left
+ * to that append.  insert_rows_check counts the common cells, an atom or
+ * a vector of its column's own type into a typed column, with no call,
+ * and hands any other cell to insert_rows_check_from, which counts the
+ * rest from that column. */
+static __attribute__((noinline))
+ray_t* insert_rows_check_from(ray_t** cols, int64_t ncols, ray_t** row_elems, bool table_row,
+                              int64_t c, int64_t want) {
+    for (; c < ncols; c++) {
+        int64_t m = insert_payload_rows(cols[c]->type, cols[c]->len, row_elems[c], table_row);
+        if (m < 0) return NULL;
+        if (want < 0) want = m;
+        else if (m != want) return insert_rows_error(c, m, want);
+    }
+    return NULL;
+}
+
+static ray_t* insert_rows_check(ray_t** cols, int64_t ncols, ray_t** row_elems, bool table_row) {
+    int64_t want = -1;
+    for (int64_t c = 0; c < ncols; c++) {
+        int8_t ct = cols[c]->type;
+        ray_t* pay = row_elems[c];
+        int64_t m;
+        if (ct <= RAY_LIST || ct >= RAY_LAMBDA)
+            return insert_rows_check_from(cols, ncols, row_elems, table_row, c, want);
+        if (!pay || ray_is_atom(pay)) m = 1;
+        else if (pay->type == ct) m = pay->len;
+        else return insert_rows_check_from(cols, ncols, row_elems, table_row, c, want);
+        if (want < 0) want = m;
+        else if (m != want) return insert_rows_error(c, m, want);
+    }
+    return NULL;
+}
+
 ray_t* ray_insert(ray_t** args, int64_t n) {
     bool via_callee = ray_env_mutator_callee_take();   /* before anything else runs */
     if (n < 2) return ray_error("arity", "insert: expects a target and a value, got %lld args", (long long)n);
@@ -65060,6 +65121,8 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
         ray_t* keep_hdr = NULL;
         ray_index_keep_t* keep = NULL;
         bool any_idx = false;
+        if (!err && !insert_cells_atoms(row_elems, ncols))
+            err = insert_rows_check(slots, ncols, row_elems, tbl_row_list != NULL);
         if (!err) {
             keep = write_keep_take(slots, ncols, col_attrs, &keep_hdr, &any_idx);
             if (keep == WRITE_KEEP_OOM) { keep = NULL; err = ray_error("oom", NULL); }
@@ -65238,11 +65301,32 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
         ray_release(tbl);                                                       \
         ray_release(row_orig);                                                  \
     } while (0)
-    for (int64_t c = 0; c < ncols; c++) {
-        ray_t* col = ray_table_col_idx(tbl, c);
-        if (!col || !RAY_IS_ERR(col)) continue;
-        INSERT_REBUILD_FREE();
-        return col;
+    /* each column read once: a column that fails to read raises, and the
+     * rows each adds are counted before one is copied (#2606) */
+    {
+        int64_t want = -1;
+        bool counted = !insert_cells_atoms(row_elems, ncols);
+        ray_t* rerr = NULL;
+        for (int64_t c = 0; c < ncols; c++) {
+            ray_t* col = ray_table_col_idx(tbl, c);
+            if (col && RAY_IS_ERR(col)) {
+                if (rerr) ray_error_free(rerr);
+                INSERT_REBUILD_FREE();
+                return col;
+            }
+            if (!counted || rerr) continue;
+            int64_t m = -1;
+            if (col) {
+                ray_t* pay = row_elems[c];
+                if (col->type > RAY_LIST && col->type < RAY_LAMBDA && (!pay || ray_is_atom(pay))) m = 1;
+                else if (pay && pay->type == col->type && col->type > RAY_LIST && col->type < RAY_LAMBDA) m = pay->len;
+                else m = insert_payload_rows(col->type, col->len, pay, tbl_row_list != NULL);
+            }
+            if (m < 0) counted = false;
+            else if (want < 0) want = m;
+            else if (m != want) rerr = insert_rows_error(c, m, want);
+        }
+        if (rerr) { INSERT_REBUILD_FREE(); return rerr; }
     }
 
     ray_t* result = ray_table_new(ncols);
