@@ -2323,12 +2323,16 @@ static ray_t* update_whole_list_value(ray_t* e, ray_t* tbl) {
     for (int64_t c = 0; c < ncols && cnt_col < 0; c++)
         if (!ray_env_has_lexical_local(ray_table_col_name(tbl, c))) cnt_col = ray_table_col_name(tbl, c);
     if (cnt_col < 0) return NULL;
+    /* the registered builtins' objects, not their names: a global
+     * enlist, count or take rebound later is not what this calls (#2553) */
+    ray_t* h_en = ray_registered_builtin(RAY_BI_ENLIST);
+    ray_t* h_cn = ray_registered_builtin(RAY_BI_COUNT);
+    ray_t* h_tk = ray_registered_builtin(RAY_BI_TAKE);
+    if (!h_en || !h_cn || !h_tk) return NULL;
+    ray_retain(h_en); ray_retain(h_cn); ray_retain(h_tk);
     ray_t* en = ray_list_new(2);
     ray_t* cn = ray_list_new(2);
     ray_t* tk = ray_list_new(3);
-    ray_t* h_en = ray_sym(ray_sym_intern("enlist", 6));
-    ray_t* h_cn = ray_sym(ray_sym_intern("count", 5));
-    ray_t* h_tk = ray_sym(ray_sym_intern("take", 4));
     ray_t* col = ray_sym(cnt_col);
     bool ok = en && cn && tk && h_en && h_cn && h_tk && col &&
               !RAY_IS_ERR(en) && !RAY_IS_ERR(cn) && !RAY_IS_ERR(tk);
@@ -7563,6 +7567,15 @@ static bool key_collect_lets(ray_t* expr, int64_t* names, int* nn, int depth, co
     return true;
 }
 
+/* Is `h` the object of a builtin a rewrite calls by it
+ * (ray_registered_builtin, #2553)? */
+static bool registered_builtin_head(const ray_t* h) {
+    if (!h || h->type < RAY_UNARY || h->type > RAY_VARY) return false;
+    for (int i = 0; i < RAY_BI_N; i++)
+        if (h == ray_registered_builtin((ray_builtin_id_t)i)) return true;
+    return false;
+}
+
 static bool key_expr_pure(ray_t* expr, int depth, key_pure_ctx_t* ctx) {
     if (!expr) return true;
     if (depth > 16) return false;
@@ -7612,6 +7625,9 @@ static bool key_expr_pure(ray_t* expr, int depth, key_pure_ctx_t* ctx) {
             if (ho >= 0) return ho == 1;
             if (!key_name_pure(id, es + 1, expr->len - 1, depth, ctx)) return false;
         }
+    } else if (registered_builtin_head(head)) {
+        /* a builtin a rewrite calls by its object (#2553): pure, as its
+         * name is; its operands decide */
     } else {
         if (value_fn_head(head)) return true;
         ray_t* marked = closure_out(expr);
@@ -20278,7 +20294,8 @@ static bool edge_skip_call(ray_t* e) {
 
 /* `e` with each edge_skip_call in it written back as the call of first or
  * last it stands for (eval_whole_edge_skip swapped only a head naming that
- * builtin), or `e` itself; retained, NULL when a list fails to allocate. */
+ * builtin), or `e` itself; retained, NULL when a list fails to allocate.
+ * The text is read, never evaluated. */
 static ray_t* edge_skip_unwrap(ray_t* e, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 64) {
         if (e) ray_retain(e);
@@ -20290,8 +20307,18 @@ static ray_t* edge_skip_unwrap(ray_t* e, int depth) {
         ray_t* x;
         if (i == 0 && edge_skip_call(e)) {
             bool last = (ray_unary_fn)(uintptr_t)es[0]->i64 == last_skip_fn;
-            x = ray_sym(last ? ray_sym_intern("last", 4) : ray_sym_intern("first", 5));
-            if (x && RAY_IS_ERR(x)) { ray_error_free(x); x = NULL; }
+            /* the name, which the checks reading this text resolve, only
+             * while it holds the registered builtin: a first or last bound
+             * to anything else leaves the skip call, which they read as
+             * having an effect and no one-value condition (#2553) */
+            int64_t id = last ? ray_sym_intern("last", 4) : ray_sym_intern("first", 5);
+            if (ray_env_get_head(id) == ray_registered_builtin(last ? RAY_BI_LAST : RAY_BI_FIRST)) {
+                x = ray_sym(id);
+                if (x && RAY_IS_ERR(x)) { ray_error_free(x); x = NULL; }
+            } else {
+                x = es[0];
+                ray_retain(x);
+            }
         } else {
             x = edge_skip_unwrap(es[i], depth + 1);
         }
@@ -41518,7 +41545,8 @@ static bool in_big_reads(ray_t* a, ray_t* tbl) {
     ray_t* call = ray_list_new((int32_t)a->len);
     for (int64_t i = 0; i < a->len && call && !RAY_IS_ERR(call); i++) {
         if (i == 0 || !el[i] || el[i]->type != RAY_LIST) { call = ray_list_append_take(call, el[i]); continue; }
-        ray_t* plus = ray_sym(ray_sym_intern("+", 1));
+        ray_t* plus = ray_registered_builtin(RAY_BI_ADD);   /* not the name a global may rebind (#2553) */
+        if (plus) ray_retain(plus);
         ray_t* one = ray_i64(1);
         ray_t* arg = plus && !RAY_IS_ERR(plus) && one && !RAY_IS_ERR(one) ? in_by_list(plus, one, one) : ray_error("oom", NULL);
         if (plus) ray_release(plus);
