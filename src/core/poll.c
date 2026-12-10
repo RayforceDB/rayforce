@@ -113,7 +113,8 @@ bool ray_poll_auth_restricted(const ray_poll_t* poll)
 
 ray_selector_t* ray_poll_get(ray_poll_t* poll, int64_t id)
 {
-    if (!poll || id < 0 || (uint32_t)id >= poll->n_sels)
+    /* the whole id: its low 32 bits alone pass for a handle of 2^32 + 1 */
+    if (!poll || id < 0 || id >= (int64_t)poll->n_sels)
         return NULL;
     ray_selector_t* sel = poll->sels[id];
     return sel && !sel->gone ? sel : NULL;
@@ -139,7 +140,7 @@ ray_selector_t* ray_poll_event_sel(ray_poll_t* poll, uint64_t id)
 
 ray_selector_t* ray_poll_close_begin(ray_poll_t* poll, int64_t id)
 {
-    if (!poll || id < 0 || (uint32_t)id >= poll->n_sels) return NULL;
+    if (!poll || id < 0 || id >= (int64_t)poll->n_sels) return NULL;
     ray_selector_t* sel = poll->sels[id];
     if (!sel) return NULL;
     if (sel->closing) { sel->gone = true; return NULL; }
