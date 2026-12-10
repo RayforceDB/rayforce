@@ -38,7 +38,28 @@
 
 ray_sock_t ray_sock_listen(uint16_t port);
 /* Bind to a specific IPv4 address; host NULL/empty means INADDR_ANY.  An
- * unparseable host fails the listen (errno EINVAL), never falls back. */
+ * unparseable host fails the listen (errno EINVAL), never falls back.
+ * Port 0 asks for a free port.  IPv4 only (#2600).
+ *
+ * On every OS the listen fails with EADDRINUSE while another socket
+ * listens on the port, or is bound to it (not as a connection), on an
+ * overlapping address: the same address, or the wildcard and a specific
+ * address in either order (two different specific addresses do not
+ * overlap).  It succeeds right after a restart, while the old server's
+ * connections are still open or in TIME_WAIT.  How (#2612):
+ *  - Linux: SO_REUSEADDR; the kernel refuses an overlap.
+ *  - macOS: SO_REUSEADDR there compares exact addresses only, so the bind
+ *    is tried without it first; when that is refused it is repeated with
+ *    the option, and the overlapping addresses are probed (the wildcard for
+ *    a specific host, each local IPv4 address for the wildcard).  A
+ *    listener on an address the host no longer has is not seen; a
+ *    dual-stack [::] listener counts as the wildcard.  Another process's
+ *    probe (the same fallback, for another address of the port) holds the
+ *    wildcard for microseconds, so a hit is checked again 1, 2 and 3 ms
+ *    later and refuses only if every check hits; a probe held across all
+ *    four (its process stalled mid-probe) can still refuse a listen that
+ *    would have succeeded.
+ *  - Windows: SO_EXCLUSIVEADDRUSE. */
 ray_sock_t ray_sock_listen_at(const char* host, uint16_t port);
 ray_sock_t ray_sock_accept(ray_sock_t srv);
 /* Connect to host:port.  timeout_ms > 0 bounds the connect: the socket

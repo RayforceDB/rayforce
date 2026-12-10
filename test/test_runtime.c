@@ -45,6 +45,8 @@
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <time.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -54,6 +56,9 @@
 #else
 #include <sys/socket.h>
 #include <netinet/in.h>
+#endif
+#ifdef RAY_OS_MACOS
+#include <pthread.h>
 #endif
 
 static char* make_tmpdir(void) {
@@ -1102,6 +1107,279 @@ static test_result_t test_sock_listen_bind_fails_eaddrinuse(void) {
 
     TEST_ASSERT_EQ_I((int)srv, (int)RAY_INVALID_SOCK);
     PASS();
+}
+
+#ifndef RAY_OS_WINDOWS
+/* A listener of our own on addr (host order) and a port the kernel picks,
+ * with SO_REUSEADDR as most servers set it.  Its fd, or -1. */
+static int sock_raw_listener(uint32_t addr, uint16_t* port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family      = AF_INET;
+    sa.sin_addr.s_addr = htonl(addr);
+    socklen_t alen = sizeof(sa);
+    if (bind(fd, (struct sockaddr*)&sa, sizeof(sa)) < 0 || listen(fd, 8) < 0 ||
+        getsockname(fd, (struct sockaddr*)&sa, &alen) < 0) {
+        close(fd);
+        return -1;
+    }
+    *port = ntohs(sa.sin_port);
+    return fd;
+}
+
+/* A blocking connection to 127.0.0.1:port.  Its fd, or -1. */
+static int sock_raw_client(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family      = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port        = htons(port);
+    if (connect(fd, (struct sockaddr*)&sa, sizeof(sa)) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static uint16_t sock_port_of(int fd) {
+    struct sockaddr_in sa;
+    socklen_t alen = sizeof(sa);
+    memset(&sa, 0, sizeof(sa));
+    if (getsockname(fd, (struct sockaddr*)&sa, &alen) < 0) return 0;
+    return ntohs(sa.sin_port);
+}
+#endif
+
+/* A specific address on a port another socket listens on through the
+ * wildcard is in use: the listen fails with EADDRINUSE.  On macOS
+ * SO_REUSEADDR alone let it bind, and the two split the clients (#2612). */
+static test_result_t test_sock_listen_refused_under_wildcard(void) {
+#ifdef RAY_OS_WINDOWS
+    SKIP("POSIX sockets");
+#else
+    uint16_t port = 0;
+    int raw = sock_raw_listener(INADDR_ANY, &port);
+    TEST_ASSERT(raw >= 0, "wildcard listener");
+    ray_sock_t srv = ray_sock_listen_at("127.0.0.1", port);
+    int err = errno;
+    if (srv != RAY_INVALID_SOCK) ray_sock_close(srv);
+    close(raw);
+    TEST_ASSERT(srv == RAY_INVALID_SOCK, "127.0.0.1 bound under a wildcard listener");
+    TEST_ASSERT_EQ_I(err, EADDRINUSE);
+    PASS();
+#endif
+}
+
+/* The reverse order: the wildcard on a port a specific address listens on
+ * is in use too (#2612). */
+static test_result_t test_sock_listen_wildcard_refused_under_specific(void) {
+#ifdef RAY_OS_WINDOWS
+    SKIP("POSIX sockets");
+#else
+    uint16_t port = 0;
+    int raw = sock_raw_listener(INADDR_LOOPBACK, &port);
+    TEST_ASSERT(raw >= 0, "127.0.0.1 listener");
+    ray_sock_t srv = ray_sock_listen(port);
+    int err = errno;
+    if (srv != RAY_INVALID_SOCK) ray_sock_close(srv);
+    close(raw);
+    TEST_ASSERT(srv == RAY_INVALID_SOCK, "wildcard bound under a 127.0.0.1 listener");
+    TEST_ASSERT_EQ_I(err, EADDRINUSE);
+    PASS();
+#endif
+}
+
+#ifndef RAY_OS_WINDOWS
+/* Whether a socket that is not a connection holds port on 127.0.0.1 or the
+ * wildcard: a bind with SO_REUSEADDR there is refused. */
+static bool sock_port_held(uint16_t port) {
+    uint32_t addrs[2] = { INADDR_LOOPBACK, INADDR_ANY };
+    bool held = false;
+    for (int i = 0; i < 2 && !held; i++) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) continue;
+        int yes = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family      = AF_INET;
+        sa.sin_addr.s_addr = htonl(addrs[i]);
+        sa.sin_port        = htons(port);
+        held = bind(fd, (struct sockaddr*)&sa, sizeof(sa)) < 0 && errno == EADDRINUSE;
+        close(fd);
+    }
+    return held;
+}
+
+/* One restart: listen on host, take a connection, close the listener (and,
+ * when closed, the connection, server side first so the server's end sits
+ * in TIME_WAIT), then listen on the same port again.  NULL when the second
+ * listen succeeds and takes a new client, else what went wrong, with *err
+ * the errno of a refused second listen and *taken set when another socket
+ * holds the port by then: once the listener is closed, the kernel may hand
+ * the port to another process's bind to port 0 (another test worker's),
+ * and the refusal is then right. */
+static const char* sock_restart_case(const char* host, bool closed,
+                                     int* err, bool* taken) {
+    const char* why = NULL;
+    *err = 0;
+    *taken = false;
+    int cli = -1, cli2 = -1;
+    ray_sock_t conn = RAY_INVALID_SOCK, conn2 = RAY_INVALID_SOCK;
+    ray_sock_t srv2 = RAY_INVALID_SOCK;
+
+    ray_sock_t srv = ray_sock_listen_at(host, 0);
+    if (srv == RAY_INVALID_SOCK) return "first listen";
+    uint16_t port = sock_port_of((int)srv);
+    if (port == 0) { why = "first listen's port"; goto out; }
+    cli = sock_raw_client(port);
+    if (cli < 0) { why = "first connect"; goto out; }
+    conn = ray_sock_accept(srv);
+    if (conn == RAY_INVALID_SOCK) { why = "first accept"; goto out; }
+    if (closed) {
+        ray_sock_close(conn);
+        conn = RAY_INVALID_SOCK;
+        char b;
+        if (recv(cli, &b, 1, 0) != 0) { why = "client saw no EOF"; goto out; }
+        close(cli);
+        cli = -1;
+    }
+    ray_sock_close(srv);
+    srv = RAY_INVALID_SOCK;
+
+#ifdef RAY_OS_MACOS
+    /* The old connection must still hold the port against a bind without
+     * SO_REUSEADDR, or this would not test the rebind after a refusal. */
+    {
+        int probe = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family      = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sa.sin_port        = htons(port);
+        int rc = probe < 0 ? 0 : bind(probe, (struct sockaddr*)&sa, sizeof(sa));
+        int err = errno;
+        if (probe >= 0) close(probe);
+        if (probe < 0 || rc == 0 || err != EADDRINUSE) {
+            why = "the old connection did not hold the port";
+            goto out;
+        }
+    }
+#endif
+
+    srv2 = ray_sock_listen_at(host, port);
+    if (srv2 == RAY_INVALID_SOCK) {
+        *err = errno;
+        *taken = *err == EADDRINUSE && sock_port_held(port);
+        why = "listen right after a restart";
+        goto out;
+    }
+    cli2 = sock_raw_client(port);
+    if (cli2 < 0) { why = "connect after the restart"; goto out; }
+    conn2 = ray_sock_accept(srv2);
+    if (conn2 == RAY_INVALID_SOCK) why = "accept after the restart";
+
+out:
+    if (conn2 != RAY_INVALID_SOCK) ray_sock_close(conn2);
+    if (cli2 >= 0) close(cli2);
+    if (srv2 != RAY_INVALID_SOCK) ray_sock_close(srv2);
+    if (conn != RAY_INVALID_SOCK) ray_sock_close(conn);
+    if (cli >= 0) close(cli);
+    if (srv != RAY_INVALID_SOCK) ray_sock_close(srv);
+    return why;
+}
+#endif
+
+/* A restarted server listens again at once: the connections the old one
+ * left behind, still open or in TIME_WAIT, do not hold the port against
+ * it, on a specific address or the wildcard (#2612). */
+static test_result_t test_sock_listen_rebinds_over_old_connections(void) {
+#ifdef RAY_OS_WINDOWS
+    SKIP("POSIX sockets");
+#else
+    const char* hosts[2] = { "127.0.0.1", NULL };
+    for (int h = 0; h < 2; h++) {
+        for (int closed = 0; closed < 2; closed++) {
+            /* A port another socket took meanwhile is tried again on a
+             * fresh one, a few times. */
+            for (int attempt = 1; ; attempt++) {
+                int err;
+                bool taken;
+                const char* why = sock_restart_case(hosts[h], closed != 0, &err, &taken);
+                if (!why) break;
+                if (!taken || attempt == 5)
+                    FAILF("%s (host %s, connection %s, attempt %d, errno %d%s)",
+                          why, hosts[h] ? hosts[h] : "*",
+                          closed ? "closed" : "open", attempt, err,
+                          taken ? ", port taken by another socket" : "");
+            }
+        }
+    }
+    PASS();
+#endif
+}
+
+#ifdef RAY_OS_MACOS
+static void* sock_close_soon(void* arg) {
+    struct timespec ts = { 0, 500000 };     /* 0.5 ms */
+    nanosleep(&ts, NULL);
+    close(*(int*)arg);
+    return NULL;
+}
+#endif
+
+/* On macOS a listen refused at first (here by a socket bound to the
+ * wildcard) is bound again with SO_REUSEADDR and the overlap probed.  Two
+ * processes doing that at once for different addresses of one port see
+ * each other's probe, a socket bound to the wildcard for microseconds; a
+ * probe hit is checked again 1, 2 and 3 ms later, so a holder gone within
+ * that does not refuse the listen.  Here the holder is released 0.5 ms
+ * after the listen starts.  Measured on a 12-core Mac, idle and with every
+ * core twice oversubscribed, 30 rounds of 20: with the re-checks 18 to 20
+ * listens of 20 were taken, without them 0 to 2; at least 10 must be. */
+static test_result_t test_sock_listen_outlasts_a_transient_probe(void) {
+#ifndef RAY_OS_MACOS
+    SKIP("the probe fallback is macOS only");
+#else
+    int taken = 0;
+    for (int i = 0; i < 20; i++) {
+        int holder = socket(AF_INET, SOCK_STREAM, 0);
+        TEST_ASSERT(holder >= 0, "holder socket");
+        int yes = 1;
+        setsockopt(holder, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family      = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_ANY);
+        socklen_t alen = sizeof(sa);
+        if (bind(holder, (struct sockaddr*)&sa, sizeof(sa)) < 0 ||
+            getsockname(holder, (struct sockaddr*)&sa, &alen) < 0) {
+            close(holder);
+            FAIL("holder bind");
+        }
+        uint16_t port = ntohs(sa.sin_port);
+        pthread_t t;
+        if (pthread_create(&t, NULL, sock_close_soon, &holder) != 0) {
+            close(holder);
+            FAIL("pthread_create");
+        }
+        ray_sock_t srv = ray_sock_listen_at("127.0.0.1", port);
+        pthread_join(t, NULL);
+        if (srv != RAY_INVALID_SOCK) {
+            taken++;
+            ray_sock_close(srv);
+        }
+    }
+    TEST_ASSERT_FMT(taken >= 10, "a holder gone after 0.5 ms refused %d of 20 listens",
+                    20 - taken);
+    PASS();
+#endif
 }
 
 /* ray_sock_connect with an unresolvable hostname must return
@@ -2537,6 +2815,10 @@ const test_entry_t runtime_entries[] = {
     { "runtime/ram_limit_caps_total_ram", test_ram_limit_caps_total_ram, NULL, NULL },
     { "runtime/sock_close_invalid",                  test_sock_close_invalid,                  NULL, NULL },
     { "runtime/sock_listen_bind_fails_eaddrinuse",   test_sock_listen_bind_fails_eaddrinuse,   NULL, NULL },
+    { "runtime/sock_listen_refused_under_wildcard",  test_sock_listen_refused_under_wildcard,  NULL, NULL },
+    { "runtime/sock_listen_wildcard_refused_under_specific", test_sock_listen_wildcard_refused_under_specific, NULL, NULL },
+    { "runtime/sock_listen_rebinds_over_old_connections", test_sock_listen_rebinds_over_old_connections, NULL, NULL },
+    { "runtime/sock_listen_outlasts_a_transient_probe", test_sock_listen_outlasts_a_transient_probe, NULL, NULL },
     { "runtime/sock_connect_bad_host",               test_sock_connect_bad_host,               NULL, NULL },
     { "runtime/sock_connect_no_timeout",             test_sock_connect_no_timeout,             NULL, NULL },
 

@@ -1,0 +1,18 @@
+;; @requires: posix  (fixtures/checks run through a POSIX shell via .sys.exec)
+;; listen_overlap.rfl — a port in use on the wildcard is in use for a
+;; specific address too (#2612).
+;;
+;; Regression: on macOS SO_REUSEADDR only compares exact addresses, so
+;; `-p 127.0.0.1:P` bound and listened on a port another server already
+;; listened on through the wildcard, and the two split the clients.
+;;
+;; A first rayforce holds a free port on the wildcard (test/serve.sh runs
+;; `./rayforce -p PORT`); a second one asked for 127.0.0.1 on that port must
+;; exit 1 with the diagnostic.  Should it listen instead, it is killed after
+;; a bounded wait and the check fails.
+(.sys.exec "rm -rf /tmp/rfl_lo")
+(.sys.exec "test/serve.sh /tmp/rfl_lo") -- 0
+
+(.sys.exec "P=$(cat /tmp/rfl_lo/port); ./rayforce -p 127.0.0.1:$P </dev/null >/tmp/rfl_lo.out 2>&1 & p=$!; for i in $(seq 100); do kill -0 $p 2>/dev/null || break; sleep 0.1; done; if kill -0 $p 2>/dev/null; then kill $p; wait $p; exit 97; fi; wait $p; rc=$?; grep -q \"failed to listen on 127.0.0.1:$P\" /tmp/rfl_lo.out || exit 98; [ $rc -eq 1 ]") -- 0
+
+(.sys.exec "test/serve.sh --stop /tmp/rfl_lo; rm -rf /tmp/rfl_lo /tmp/rfl_lo.out; true")

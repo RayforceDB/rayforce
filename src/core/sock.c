@@ -46,6 +46,10 @@
   #include <netinet/tcp.h>
   #include <poll.h>
   #include <unistd.h>
+  #ifdef RAY_OS_MACOS
+    #include <ifaddrs.h>
+    #include <time.h>
+  #endif
 #endif
 
 /* ===== Socket Implementation ===== */
@@ -88,6 +92,94 @@ static void sock_win_errno(void)
 }
 #endif
 
+#ifdef RAY_OS_MACOS
+/* macOS keeps the BSD meaning of SO_REUSEADDR: bind() then compares the
+ * exact address only, so a specific address and the wildcard can both
+ * listen on one port and split its clients (#2612).  Without the option a
+ * bind is refused by anything on the port, the old connections a restarted
+ * server leaves behind included.  So the helpers below ask the question
+ * Linux answers in the kernel: is a socket that is not a connection bound
+ * to an address overlapping ours? */
+
+/* 1 when such a socket holds exactly addr:port, 0 when none does, -1 when
+ * the probe itself failed (errno set).  The probe binds with SO_REUSEADDR,
+ * so connections (open or in TIME_WAIT) do not count.  A bind refused for
+ * any other reason than EADDRINUSE (EADDRNOTAVAIL for an address the host
+ * has just lost, say) reads as not held. */
+static int sock_addr_held(struct in_addr addr, uint16_t port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr   = addr;
+    sa.sin_port   = htons(port);
+    int held = 0;
+    if (bind(fd, (struct sockaddr*)&sa, sizeof(sa)) < 0 && errno == EADDRINUSE)
+        held = 1;
+    close(fd);
+    return held;
+}
+
+/* Whether a bind the kernel accepted for addr:port overlaps another
+ * socket's: the wildcard for a specific address, every local IPv4 address
+ * for the wildcard.  1 yes, 0 no, -1 on failure (errno set). */
+static int sock_bind_overlaps(struct in_addr addr, uint16_t port)
+{
+    struct in_addr any;
+    any.s_addr = htonl(INADDR_ANY);
+    if (addr.s_addr != any.s_addr) return sock_addr_held(any, port);
+
+    struct ifaddrs* ifs = NULL;
+    if (getifaddrs(&ifs) < 0) return -1;
+    int r = 0;
+    for (struct ifaddrs* i = ifs; i && r == 0; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+        struct sockaddr_in sin;
+        memcpy(&sin, i->ifa_addr, sizeof(sin));
+        if (sin.sin_addr.s_addr == any.s_addr) continue;
+        r = sock_addr_held(sin.sin_addr, port);
+    }
+    int e = errno;
+    freeifaddrs(ifs);
+    errno = e;
+    return r;
+}
+
+/* bind() for a listener: refused (EADDRINUSE) while the port is in use on
+ * an overlapping address, accepted right after a restart.  The first try
+ * has no SO_REUSEADDR, so the kernel refuses every overlap; when it does,
+ * and only then, the bind is repeated with the option and the overlap is
+ * looked for by hand.  Our own bind comes before the probes, so of two
+ * processes racing for overlapping addresses at most one can pass.  Port 0
+ * needs none of it: the kernel hands out a port nothing is bound to. */
+static int sock_bind_listener(int fd, const struct sockaddr_in* addr)
+{
+    if (bind(fd, (const struct sockaddr*)addr, sizeof(*addr)) == 0) return 0;
+    if (errno != EADDRINUSE || addr->sin_port == 0) return -1;
+
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    if (bind(fd, (const struct sockaddr*)addr, sizeof(*addr)) < 0) return -1;
+
+    /* A hit may be another process's probe: the same fallback, run at the
+     * same moment for another address of the port, binds the wildcard for
+     * microseconds.  A holder that is still there 1, 2 and 3 ms later is
+     * one. */
+    int r = sock_bind_overlaps(addr->sin_addr, ntohs(addr->sin_port));
+    for (int i = 0; r > 0 && i < 3; i++) {
+        struct timespec ms = { 0, 1000000 };
+        nanosleep(&ms, NULL);
+        r = sock_bind_overlaps(addr->sin_addr, ntohs(addr->sin_port));
+    }
+    if (r > 0) errno = EADDRINUSE;
+    return r == 0 ? 0 : -1;
+}
+#endif
+
 ray_sock_t ray_sock_listen_at(const char* host, uint16_t port)
 {
     /* NULL/empty host keeps the historical INADDR_ANY bind.  A host that
@@ -107,14 +199,17 @@ ray_sock_t ray_sock_listen_at(const char* host, uint16_t port)
     ray_sock_t fd = (ray_sock_t)socket(AF_INET, SOCK_STREAM, 0);
     if (fd == RAY_INVALID_SOCK) return RAY_INVALID_SOCK;
 
-    int yes = 1;
-#ifdef RAY_OS_WINDOWS
+#if defined(RAY_OS_WINDOWS)
     /* Windows SO_REUSEADDR lets a second socket bind a port another one is
      * actively listening on (the bind "steals" it).  The POSIX meaning —
      * rebind right after a restart, but fail while the port is in use — is
      * SO_EXCLUSIVEADDRUSE here (TIME_WAIT never blocks a Windows bind). */
+    int yes = 1;
     setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&yes, sizeof(yes));
-#else
+#elif !defined(RAY_OS_MACOS)
+    /* Linux: rebind right after a restart, but fail while the port is in
+     * use.  macOS needs more than the option: sock_bind_listener. */
+    int yes = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&yes, sizeof(yes));
 #endif
 
@@ -124,7 +219,12 @@ ray_sock_t ray_sock_listen_at(const char* host, uint16_t port)
     addr.sin_addr        = bind_addr;
     addr.sin_port        = htons(port);
 
-    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+#ifdef RAY_OS_MACOS
+    int brc = sock_bind_listener((int)fd, &addr);
+#else
+    int brc = bind(fd, (struct sockaddr*)&addr, sizeof(addr));
+#endif
+    if (brc < 0) {
 #ifdef RAY_OS_WINDOWS
         sock_win_errno();   /* e.g. EADDRINUSE for a taken port */
 #endif
