@@ -7848,6 +7848,19 @@ static inline ray_t* plan_oom_end(ray_t* r, bool was) {
     return r;
 }
 
+/* The head of a `(quote v)` the planner writes (#2617): the name while it
+ * holds the registered quote, so the form reads as the query's own text,
+ * and otherwise the query's quote object (query_value_fn), so a global or
+ * frame rebinding `quote` changes nothing.  Owned; NULL or an error on
+ * oom. */
+static ray_t* query_quote_head(void) {
+    int64_t id = ray_sym_intern("quote", 5);
+    ray_t* fn = ray_env_get_head(id);
+    if (fn && fn->type == RAY_VARY && (const void*)(uintptr_t)fn->i64 == (const void*)ray_quote_fn)
+        return ray_sym(id);
+    return ray_fn_core_vary("quote", RAY_FN_SPECIAL_FORM, query_value_fn);
+}
+
 static ray_t* query_quote_value(ray_t* value) {
     ray_t* quoted = ray_list_new(2);
     if (!quoted || RAY_IS_ERR(quoted)) {
@@ -7856,7 +7869,7 @@ static ray_t* query_quote_value(ray_t* value) {
         return NULL;
     }
     ray_t** q = ray_data(quoted);
-    q[0] = ray_sym(ray_sym_intern("quote", 5));
+    q[0] = query_quote_head();
     if (!q[0] || RAY_IS_ERR(q[0])) {
         if (q[0]) ray_error_free(q[0]);
         g_plan_oom = true;
@@ -32607,7 +32620,7 @@ static ray_t* select_where_shield_alias_literals(ray_t* e, void* vctx) {
                           !ray_table_has_col(c->tbl, k->i64);
         }
         if (!names_alias) { ray_retain(e); return e; }
-        ray_t* head = ray_sym(ray_sym_intern("quote", 5));
+        ray_t* head = query_quote_head();
         ray_t* wrap = head && !RAY_IS_ERR(head) ? ray_list_new(2) : NULL;
         if (wrap && !RAY_IS_ERR(wrap)) wrap = ray_list_append_take(wrap, head);
         if (wrap && !RAY_IS_ERR(wrap)) wrap = ray_list_append_take(wrap, e);
