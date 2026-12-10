@@ -20301,6 +20301,29 @@ static ray_t* edge_skip_walk_form(ray_t* e, ray_t* tbl, ray_t* fsk, ray_t* lsk) 
 static ray_t* eval_expr_whole_column_impl(ray_t* expr, ray_t* tbl);
 static ray_t* edge_if_one_whole(ray_t* e, ray_t* tbl);
 static bool if_arm_values(ray_t* a, ray_t* whole, ray_t* tbl, int64_t nrows, bool* off, int depth);
+static bool if_tests_literal(ray_t* a);
+static bool query_expr_effect_free(ray_t* expr);
+/* Is `x` an if whose tests are all literals, with an effect, and an arm
+ * value off the `nrows` rows (a vector as long as the table before the
+ * where:)?  It reads no column, yet first and last of it read that arm as
+ * the same if without the effect does: the route of an if with an effect
+ * (agg_if_one_whole, at the kept rows), not one value (#2569). */
+static __attribute__((noinline, cold)) bool edge_literal_if_rows(ray_t* x, ray_t* tbl, int64_t nrows) {
+    if (!x || x->type != RAY_LIST || (x->attrs & ATTR_QUOTED) || x->len < 3 || nrows <= 0 ||
+        !ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(x))[0])) || !if_tests_literal(x) ||
+        query_expr_effect_free(x)) return false;
+    bool off = false;
+    return if_arm_values(x, NULL, tbl, nrows, &off, 0) && off;
+}
+/* Is `e` (f X), X an if whose tests are all literals?  Such an if reads no
+ * column, so edge_skip_walk leaves f, yet its arm taken may be a value of
+ * the rows (#2569). */
+static bool edge_literal_if_call(ray_t* e) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2) return false;
+    ray_t* x = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+    return x && x->type == RAY_LIST && !(x->attrs & ATTR_QUOTED) && x->len >= 3 &&
+           ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(x))[0])) && if_tests_literal(x);
+}
 static ray_t* eval_whole_edge_skip(ray_t* expr, ray_t* tbl) {
     ray_t* fsk = ray_fn_unary("first", RAY_FN_NONE, first_skip_fn);
     ray_t* lsk = ray_fn_unary("last", RAY_FN_NONE, last_skip_fn);
@@ -20311,7 +20334,8 @@ static ray_t* eval_whole_edge_skip(ray_t* expr, ray_t* tbl) {
         ray_t* edged = edge_skip_walk(expr, tbl, fsk, lsk);
         /* (first|last X) the walk reads as the rows', X an if with an
          * effect: X once, its value's length checked (#2554) */
-        ray_t* one = edged && !RAY_IS_ERR(edged) && edge_skip_call(edged) ? edge_if_one_whole(expr, tbl) : NULL;
+        ray_t* one = edged && !RAY_IS_ERR(edged) && (edge_skip_call(edged) || edge_literal_if_call(expr))
+                   ? edge_if_one_whole(expr, tbl) : NULL;
         if (one) {
             ray_release(edged);
             ray_release(fsk);
@@ -28559,7 +28583,8 @@ static ray_t* eval_scalar_agg_outputs(ray_t** dict_elems, int64_t dict_n,
             if (edge && src && !RAY_IS_ERR(src) && ray_is_atom(src) && nrows == 0 &&
                 expr_reads_group_whole(agg_src_expr, tbl))
                 src = scalar_agg_rows(src, nrows);
-        } else if (expr_reads_no_column(agg_src_expr, tbl) || expr_is_free_fn_literal(agg_src_expr, tbl)) {
+        } else if ((expr_reads_no_column(agg_src_expr, tbl) || expr_is_free_fn_literal(agg_src_expr, tbl)) &&
+                   !(edge && edge_literal_if_rows(agg_src_expr, tbl, nrows))) {
             column_free = true;
             /* A source that reads no column (`(til 5)`, which the planner
              * does not lower) has one value whatever the row: a collection
@@ -32398,6 +32423,16 @@ static bool select_edge_if_effect(ray_t* dict) {
         if (edge_if_effect_in(((ray_t**)ray_data(vals))[i], 0)) return true;
     }
     return false;
+}
+
+/* Is every test of the if `a` a literal bool, true or false as written?
+ * Such an if is no row if (rw_has_if), and its arm taken is read as the
+ * same if without the effect reads it (#2569). */
+static bool if_tests_literal(ray_t* a) {
+    ray_t** as = (ray_t**)ray_data(a);   /* not-a-table */
+    for (int64_t j = 1; j + 1 < a->len; j += 2)
+        if (!as[j] || as[j]->type != -RAY_BOOL || (as[j]->attrs & ATTR_QUOTED)) return false;
+    return true;
 }
 
 /* `(first X)` or `(last X)`, by the function the head holds, whose X is an
@@ -36374,13 +36409,164 @@ static __attribute__((noinline)) ray_t* update_bind_named(int64_t sym, ray_t* r)
     if (RAY_UNLIKELY(g_plan_oom)) return plan_oom_raise(r);
     return write_bind_named(sym, r);
 }
+static ray_t* query_dict_upsert_key(ray_t* d, ray_t* k, ray_t* v);
+/* `e` with each `do` whose earlier forms are all literals (an atom, a
+ * vector, a quoted form: no name, no call), which can neither raise nor
+ * have an effect, replaced by its last form; NULL when there is none.
+ * Owned.  A select and an update read such a do as its last form (#1650):
+ * (do 0 [3 5 6 7]) is [3 5 6 7], a free vector as long as the table read
+ * as a column (#1492, #2569, #2571). */
+typedef struct { int64_t do_id, quote_id, fn_id; } literal_do_syms_t;
+
+/* The ids of do, quote and fn, interned once per symbol epoch. */
+static const literal_do_syms_t* literal_do_syms(void) {
+    static _Thread_local literal_do_syms_t ids;
+    static _Thread_local uint64_t epoch;
+    if (RAY_UNLIKELY(epoch != ray_sym_epoch() || !epoch)) {
+        ids.do_id = ray_sym_intern("do", 2);
+        ids.quote_id = ray_sym_intern("quote", 5);
+        ids.fn_id = ray_sym_intern("fn", 2);
+        epoch = ray_sym_epoch();
+    }
+    return &ids;
+}
+
+static ray_t* select_strip_literal_do(ray_t* e, const literal_do_syms_t* ids, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > 256) return NULL;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+        if (h->i64 == ids->quote_id || h->i64 == ids->fn_id) return NULL;
+        if (h->i64 == ids->do_id && e->len > 2 && !ray_env_has_lexical_local(h->i64) &&
+            walk_head_form(h) == (const void*)ray_do_fn) {
+            bool lit = true;
+            for (int64_t i = 1; i < e->len - 1 && lit; i++)
+                lit = es[i] && ((es[i]->type != RAY_LIST && es[i]->type != -RAY_SYM) || (es[i]->attrs & ATTR_QUOTED));
+            if (lit) {
+                ray_t* last = select_strip_literal_do(es[e->len - 1], ids, depth + 1);
+                if (last && RAY_IS_ERR(last)) return last;
+                if (!last) { ray_retain(es[e->len - 1]); last = es[e->len - 1]; }
+                /* only a literal or a bare name: a call (a let among them)
+                 * is the do's to scope (#2575 review) */
+                if (last->type != RAY_LIST || (last->attrs & ATTR_QUOTED)) return last;
+                ray_release(last);
+            }
+        }
+    }
+    ray_t* out = NULL;
+    for (int64_t i = 0; i < e->len; i++) {
+        if (!es[i] || es[i]->type != RAY_LIST) continue;
+        ray_t* x = select_strip_literal_do(es[i], ids, depth + 1);
+        if (!x) continue;
+        if (RAY_IS_ERR(x)) { if (out) ray_release(out); return x; }
+        if (!out) {
+            out = ray_list_new((int32_t)e->len);
+            for (int64_t j = 0; j < e->len && out && !RAY_IS_ERR(out); j++) out = ray_list_append_take(out, es[j]);
+            if (!out || RAY_IS_ERR(out)) { ray_release(x); return out ? out : ray_error("oom", NULL); }
+            out->attrs = e->attrs;
+        }
+        ray_t** os = (ray_t**)ray_data(out);
+        ray_release(os[i]); os[i] = x;
+    }
+    return out;
+}
+
+/* Does `e` hold a do whose earlier forms are all literals?  The cheap
+ * test, with no allocation, before select_strip_literal_do. */
+static bool expr_has_literal_do(ray_t* e, int64_t do_sym, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > 256) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) && es[0]->i64 == do_sym && e->len > 2) {
+        bool lit = true;
+        for (int64_t i = 1; i < e->len - 1 && lit; i++)
+            lit = es[i] && ((es[i]->type != RAY_LIST && es[i]->type != -RAY_SYM) || (es[i]->attrs & ATTR_QUOTED));
+        if (lit) return true;
+    }
+    for (int64_t i = 0; i < e->len; i++)
+        if (es[i] && es[i]->type == RAY_LIST && expr_has_literal_do(es[i], do_sym, depth + 1)) return true;
+    return false;
+}
+
+/* Does `e` bind the name `sym`: a let or a set of it, or a parameter
+ * list (a symbol vector) naming it? */
+static bool expr_binds_name(ray_t* e, int64_t sym, int depth) {
+    if (!e || depth > 256) return false;
+    if (e->type == RAY_SYM) {
+        for (int64_t i = 0; i < e->len; i++)
+            if (((int64_t*)ray_data(e))[i] == sym) return true;
+        return false;
+    }
+    if (e->type != RAY_LIST || e->len < 1) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (e->len >= 2 && es[0] && es[0]->type == -RAY_SYM && es[1] && es[1]->type == -RAY_SYM &&
+        es[1]->i64 == sym && (es[0]->i64 == ray_sym_intern("let", 3) || es[0]->i64 == ray_sym_intern("set", 3)))
+        return true;
+    for (int64_t i = 0; i < e->len; i++)
+        if (es[i] && (es[i]->type == RAY_LIST || es[i]->type == RAY_SYM) && expr_binds_name(es[i], sym, depth + 1))
+            return true;
+    return false;
+}
+
+/* May the select or update `q` read a do of literals as its last form:
+ * nothing in it binds do, and its from: is a table, named or written,
+ * with no column of that name (#2575 review)? */
+static bool query_do_unbound(ray_t* q, ray_t* keys, ray_t** vs, int64_t nq, int64_t do_sym) {
+    if (ray_env_has_lexical_local(do_sym)) return false;
+    ray_t* from = NULL;
+    for (int64_t i = 0; i < nq; i++) {
+        if (expr_binds_name(vs[i], do_sym, 0)) return false;
+        if (sym_cell_runtime_id(keys, i) == ray_sym_intern("from", 4)) from = vs[i];
+    }
+    ray_t* tbl = from;
+    if (tbl && tbl->type == -RAY_SYM) tbl = ray_env_get(tbl->i64);   /* a local, then a global */
+    return tbl && !RAY_IS_ERR(tbl) && tbl->type == RAY_TABLE && !tbl_has_col(tbl, do_sym);
+}
+
+/* The select's or update's clauses `q` with every output's literal do read as its last
+ * form (select_strip_literal_do); NULL when no output has one. */
+static __attribute__((noinline)) ray_t* select_strip_literal_dos(ray_t* q) {
+    if (!q || q->type != RAY_DICT) return NULL;
+    ray_t* keys = ray_dict_keys(q);
+    ray_t* vals = ray_dict_vals(q);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
+    const literal_do_syms_t* ids = literal_do_syms();
+    int64_t do_sym = ids->do_id;
+    int64_t nq = ray_dict_len(q);
+    ray_t** vs = (ray_t**)ray_data(vals);
+    int64_t i0 = 0;
+    while (i0 < nq && !expr_has_literal_do(vs[i0], do_sym, 0)) i0++;
+    if (RAY_LIKELY(i0 == nq)) return NULL;
+    if (!query_do_unbound(q, keys, vs, nq, do_sym)) return NULL;
+    const int64_t* rid = select_clause_ids();
+    ray_t* out = NULL;
+    for (int64_t i = i0; i < nq; i++) {
+        ray_t* v = vs[i];
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (!expr_has_literal_do(v, do_sym, 0) || select_clause_key(rid, kid)) continue;
+        ray_t* nv = select_strip_literal_do(v, ids, 0);
+        if (!nv) continue;
+        if (RAY_IS_ERR(nv)) { if (out) ray_release(out); return nv; }
+        if (!out) { out = q; ray_retain(out); }
+        out = query_dict_upsert_key(out, ray_sym(kid), nv);   /* takes the key */
+        ray_release(nv);
+        if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    }
+    return out;
+}
 ray_t* ray_select(ray_t** args, int64_t n) {
+    /* a do of literals and its last form: one value (#1650, #2569) */
+    ray_t* strip = n == 1 ? select_strip_literal_dos(args[0]) : NULL;
+    if (RAY_UNLIKELY(strip != NULL)) {
+        if (RAY_IS_ERR(strip)) return strip;
+        args = &strip;
+    }
     bool was = plan_oom_begin();
     ray_t* outer = g_query_clauses;
     g_query_clauses = n == 1 ? args[0] : NULL;
     ray_t* r = RAY_UNLIKELY(!qfa_none() || (n == 1 && args[0] && (query_dotted_form_head(args[0], 0) || query_local_form_head(args[0]))))
              ? ray_select_qfa(args, n) : ray_select_forms(args, n);
     g_query_clauses = outer;
+    if (strip) ray_release(strip);
     return plan_oom_end(r, was);
 }
 
@@ -61012,12 +61198,19 @@ static __attribute__((noinline, cold)) ray_t* ray_update_qfa(ray_t** args, int64
 }
 
 ray_t* ray_update(ray_t** args, int64_t n) {
+    /* a do of literals is its last form, as in a select (#2571) */
+    ray_t* strip = n == 1 ? select_strip_literal_dos(args[0]) : NULL;
+    if (RAY_UNLIKELY(strip != NULL)) {
+        if (RAY_IS_ERR(strip)) return strip;
+        args = &strip;
+    }
     bool was = plan_oom_begin();
     ray_t* outer = g_query_clauses;
     g_query_clauses = n == 1 ? args[0] : NULL;
     ray_t* r = RAY_UNLIKELY(!qfa_none() || (n == 1 && args[0] && (query_dotted_form_head(args[0], 0) || query_local_form_head(args[0]))))
              ? ray_update_qfa(args, n) : ray_update_forms(args, n);
     g_query_clauses = outer;
+    if (strip) ray_release(strip);
     return plan_oom_end(if_cell_escaped(r), was);
 }
 
