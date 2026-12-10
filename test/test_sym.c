@@ -33,6 +33,8 @@
 #include "store/serde.h"
 #include "vec/vec.h"
 #include "ops/glob.h"
+#include "core/pool.h"
+#include "core/platform.h"
 #include <string.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -406,6 +408,41 @@ static test_result_t test_sym_load_truncated(void) {
     snprintf(lk_path, sizeof(lk_path), "%s.lk", sym_path);
     remove(lk_path);
 
+    PASS();
+}
+
+/* A file mapped lazily whose first names differ from the ids already in
+ * memory is refused, and it leaves the table as it was: the count stays, so
+ * a save (which settles every id below the count) still finishes. */
+static test_result_t test_sym_load_lazy_mismatch(void) {
+    const char* sym_path = ray_test_tmp("/tmp/test_sym_lazy_mismatch.sym");
+    const char* out_path = ray_test_tmp("/tmp/test_sym_lazy_mismatch_out.sym");
+    for (int i = 0; i < 300; i++) {
+        char nm[32];
+        int n = snprintf(nm, sizeof nm, "lazy_file_%d", i);
+        (void)ray_sym_intern(nm, (size_t)n);
+    }
+    TEST_ASSERT_EQ_I(ray_sym_save(sym_path), RAY_OK);
+    ray_sym_destroy();
+    (void)ray_sym_init();
+    int64_t other = ray_sym_intern("not_in_the_file", 15);
+    TEST_ASSERT_EQ_I(other, 1);
+
+    ray_sym_test_set_lazy_min_bytes(1);
+    ray_err_t err = ray_sym_load(sym_path);
+    ray_sym_test_set_lazy_min_bytes(0);
+    TEST_ASSERT_EQ_I(err, RAY_ERR_CORRUPT);
+    TEST_ASSERT_EQ_U(ray_sym_count(), 2);
+    TEST_ASSERT_EQ_I(ray_sym_save(out_path), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_sym_find("not_in_the_file", 15), 1);
+
+    remove(sym_path);
+    remove(out_path);
+    char lk_path[4096];
+    snprintf(lk_path, sizeof(lk_path), "%s.lk", sym_path);
+    remove(lk_path);
+    snprintf(lk_path, sizeof(lk_path), "%s.lk", out_path);
+    remove(lk_path);
     PASS();
 }
 
@@ -2943,6 +2980,393 @@ static test_result_t test_sym_serde_vec_unterminated(void) {
     PASS();
 }
 
+/* Pool workers that intern (a pure pmap body making symbols) grow the
+ * table while other workers read a dotted name's data and strings without
+ * the lock.  Every task interns names of its own and, between interns,
+ * reads the dotted data of `grow.probe.path` and the string of an early id,
+ * so the reads run while other tasks cross capacity boundaries (from 256
+ * ids up past 2^15).  A table that moved or freed an array under its
+ * readers crashed, or raced as TSan reports. */
+#define SYM_GROW_PER_TASK 12000
+typedef struct {
+    int64_t dotted, early, head, tail;
+    _Atomic(int64_t) bad;
+} sym_grow_ctx_t;
+
+static void sym_grow_task(void* arg, uint32_t worker_id, int64_t start, int64_t end) {
+    (void)worker_id; (void)end;
+    sym_grow_ctx_t* c = arg;
+    char name[48];
+    for (int64_t j = 0; j < SYM_GROW_PER_TASK; j++) {
+        int n = snprintf(name, sizeof name, "grow_%lld_%lld", (long long)start, (long long)j);
+        if (ray_sym_intern(name, (size_t)n) < 0) atomic_fetch_add(&c->bad, 1);
+        for (int r = 0; r < 4; r++) {
+            const int64_t* segs = NULL;
+            if (!ray_sym_is_dotted(c->dotted) || ray_sym_segs(c->dotted, &segs) != 3 ||
+                segs[0] != c->head || segs[2] != c->tail)
+                atomic_fetch_add(&c->bad, 1);
+            ray_t* s = ray_sym_str(c->early);
+            if (!s || ray_str_len(s) != 5) atomic_fetch_add(&c->bad, 1);
+        }
+    }
+}
+
+static test_result_t test_sym_grow_under_readers(void) {
+    ray_pool_t* pool = ray_pool_get();
+    if (!pool || pool->n_workers == 0) SKIP("needs pool workers");
+    sym_grow_ctx_t c = { .bad = 0 };
+    c.early  = ray_sym_intern("early", 5);
+    c.dotted = ray_sym_intern("grow.probe.path", 15);
+    c.head   = ray_sym_find("grow", 4);
+    c.tail   = ray_sym_find("path", 4);
+    TEST_ASSERT_TRUE(c.early >= 0 && c.dotted >= 0 && c.head >= 0 && c.tail >= 0);
+    uint32_t tasks = ray_pool_total_workers(pool);
+    if (tasks > 8) tasks = 8;
+    uint32_t before = ray_sym_count();
+    ray_pool_dispatch_n(pool, sym_grow_task, &c, tasks);
+    TEST_ASSERT_EQ_I(atomic_load(&c.bad), 0);
+    TEST_ASSERT_EQ_U(ray_sym_count(), before + tasks * SYM_GROW_PER_TASK);
+    /* every name the workers made resolves to its own string */
+    char name[48];
+    for (uint32_t t = 0; t < tasks; t++)
+        for (int64_t j = 0; j < SYM_GROW_PER_TASK; j += 997) {
+            int n = snprintf(name, sizeof name, "grow_%u_%lld", t, (long long)j);
+            int64_t id = ray_sym_find(name, (size_t)n);
+            TEST_ASSERT_TRUE(id >= 0);
+            ray_t* s = ray_sym_str(id);
+            TEST_ASSERT_TRUE(s && ray_str_len(s) == (size_t)n &&
+                             memcmp(ray_str_ptr(s), name, (size_t)n) == 0);
+        }
+    PASS();
+}
+
+/* Threads outside the pool (an embedder's, an IPC server's) may read a
+ * symbol's string and look names up while another thread interns
+ * (include/rayforce.h on ray_sym_str).  Nothing they read is moved or
+ * freed, so they take no lock: with the symbol lock held here (as a thread
+ * loading a mapped file's names holds it), a reader thread's ray_sym_str,
+ * ray_sym_find, ray_sym_intern (of a name the table has, and of a new one),
+ * ray_sym_is_dotted and ray_sym_segs all return.  A reader that waited for
+ * the lock would never set `done`, and the join below would not return. */
+typedef struct {
+    int64_t id, dotted;
+    _Atomic(int) done;
+    _Atomic(int) bad;
+} sym_lockfree_t;
+
+static void sym_lockfree_reader(void* arg) {
+    sym_lockfree_t* w = arg;
+    int bad = 0;
+    ray_t* s = ray_sym_str(w->id);
+    bad += !(s && ray_str_len(s) == 5);
+    bad += ray_sym_find("watch", 5) != w->id;
+    bad += ray_sym_intern("watch", 5) != w->id;
+    int64_t fresh = ray_sym_intern("watch_new_name", 14);
+    bad += fresh < 0 || ray_sym_find("watch_new_name", 14) != fresh;
+    const int64_t* segs = NULL;
+    bad += !ray_sym_is_dotted(w->dotted) || ray_sym_segs(w->dotted, &segs) != 2;
+    atomic_store(&w->bad, bad);
+    atomic_store_explicit(&w->done, 1, memory_order_release);
+}
+
+static test_result_t test_sym_thread_readers_lock_free(void) {
+    sym_lockfree_t w = { .done = 0, .bad = 0 };
+    w.id = ray_sym_intern("watch", 5);
+    w.dotted = ray_sym_intern("watch.path", 10);
+    TEST_ASSERT_TRUE(w.id >= 0 && w.dotted >= 0);
+    _Atomic(int)* lock = (_Atomic(int)*)ray_sym_test_lock_addr();
+    while (atomic_exchange_explicit(lock, 1, memory_order_acquire)) RAY_CPU_RELAX();
+    ray_thread_t th;
+    if (ray_thread_create(&th, sym_lockfree_reader, &w) != RAY_OK) {
+        atomic_store_explicit(lock, 0, memory_order_release);
+        SKIP("no thread");
+    }
+    while (!atomic_load_explicit(&w.done, memory_order_acquire)) RAY_CPU_RELAX();
+    atomic_store_explicit(lock, 0, memory_order_release);
+    ray_thread_join(th);
+    TEST_ASSERT_EQ_I(atomic_load(&w.bad), 0);
+    PASS();
+}
+
+/* Pool tasks and threads outside the pool intern at the same time: every
+ * one of them the same new names (in the same order, so they race for each)
+ * and names of its own in between.  A name gets one id whoever interns it
+ * first, an id handed out has its string at once, and the ids stay dense:
+ * the count grows by exactly the number of distinct names, every id below
+ * it has a string, and that string interns back to the id. */
+#define SYM_RACE_SHARED 6000
+#define SYM_RACE_PARTS  10            /* 8 tasks and 2 threads at most */
+static int64_t sym_race_ids[SYM_RACE_PARTS][SYM_RACE_SHARED];
+typedef struct {
+    _Atomic(int64_t) bad;
+    _Atomic(uint32_t) next_slot;
+    _Atomic(int) go;
+    uint32_t parts;            /* participants expected */
+    int64_t* ids;              /* per participant, SYM_RACE_SHARED each */
+} sym_race_ctx_t;
+/* Participants that have reached shared name j: each waits a moment for
+ * the others before interning it, so that they intern it at once.  The
+ * wait is bounded (two tasks may run on one thread, one after the other)
+ * and nothing depends on it but how hard the name is raced for. */
+static _Atomic(uint32_t) sym_race_arrived[SYM_RACE_SHARED];
+static inline void sym_race_meet(sym_race_ctx_t* c, int j) {
+    atomic_fetch_add(&sym_race_arrived[j], 1);
+    for (int w = 0; w < 3000 && atomic_load_explicit(&sym_race_arrived[j], memory_order_relaxed) < c->parts; w++)
+        RAY_CPU_RELAX();
+}
+
+static void sym_race_body(sym_race_ctx_t* c) {
+    uint32_t me = atomic_fetch_add(&c->next_slot, 1);
+    int64_t* ids = c->ids + (size_t)me * SYM_RACE_SHARED;
+    char name[64];
+    int64_t bad = 0;
+    for (int j = 0; j < SYM_RACE_SHARED; j++) {
+        int n = snprintf(name, sizeof name, "race_shared_name_%d", j);
+        sym_race_meet(c, j);
+        int64_t id = ray_sym_intern(name, (size_t)n);
+        ids[j] = id;
+        ray_t* s = id >= 0 ? ray_sym_str(id) : NULL;
+        bad += !s || ray_str_len(s) != (size_t)n || memcmp(ray_str_ptr(s), name, (size_t)n) != 0;
+        bad += ray_sym_find(name, (size_t)n) != id;
+        if (j & 1) continue;
+        n = snprintf(name, sizeof name, "race_own_%u_%d", me, j);
+        id = ray_sym_intern(name, (size_t)n);
+        s = id >= 0 ? ray_sym_str(id) : NULL;
+        bad += !s || ray_str_len(s) != (size_t)n || memcmp(ray_str_ptr(s), name, (size_t)n) != 0;
+    }
+    atomic_fetch_add(&c->bad, bad);
+}
+static void sym_race_task(void* arg, uint32_t worker_id, int64_t start, int64_t end) {
+    (void)worker_id; (void)start; (void)end;
+    sym_race_body(arg);
+}
+static void sym_race_thread(void* arg) {
+    sym_race_ctx_t* c = arg;
+    while (!atomic_load_explicit(&c->go, memory_order_acquire)) RAY_CPU_RELAX();
+    sym_race_body(c);
+}
+
+static test_result_t test_sym_intern_race_exact_ids(void) {
+    ray_pool_t* pool = ray_pool_get();
+    if (!pool || pool->n_workers == 0) SKIP("needs pool workers");
+    enum { OUTSIDE = 2 };
+    uint32_t tasks = ray_pool_total_workers(pool);
+    if (tasks > 8) tasks = 8;
+    sym_race_ctx_t c = { .bad = 0, .next_slot = 0, .go = 0, .parts = tasks + OUTSIDE };
+    c.ids = &sym_race_ids[0][0];
+    memset(sym_race_arrived, 0, sizeof sym_race_arrived);
+    uint32_t before = ray_sym_count();
+    ray_thread_t th[OUTSIDE];
+    int started = 0;
+    for (; started < OUTSIDE; started++)
+        if (ray_thread_create(&th[started], sym_race_thread, &c) != RAY_OK) break;
+    atomic_store_explicit(&c.go, 1, memory_order_release);
+    ray_pool_dispatch_n(pool, sym_race_task, &c, tasks);
+    for (int i = 0; i < started; i++) ray_thread_join(th[i]);
+    uint32_t parts = tasks + (uint32_t)started;
+    TEST_ASSERT_EQ_U(atomic_load(&c.next_slot), parts);
+    TEST_ASSERT_EQ_I(atomic_load(&c.bad), 0);
+    /* one id per shared name, the same in every participant's eyes */
+    for (uint32_t p = 1; p < parts; p++)
+        TEST_ASSERT_TRUE(memcmp(c.ids, c.ids + (size_t)p * SYM_RACE_SHARED,
+                                SYM_RACE_SHARED * sizeof(int64_t)) == 0);
+    uint32_t after = ray_sym_count();
+    TEST_ASSERT_EQ_U(after, before + SYM_RACE_SHARED + parts * (SYM_RACE_SHARED / 2));
+    for (uint32_t id = before; id < after; id++) {
+        ray_t* s = ray_sym_str(id);
+        TEST_ASSERT_NOT_NULL(s);
+        TEST_ASSERT_EQ_I(ray_sym_find(ray_str_ptr(s), ray_str_len(s)), (int64_t)id);
+        TEST_ASSERT_EQ_I(ray_sym_intern(ray_str_ptr(s), ray_str_len(s)), (int64_t)id);
+    }
+    TEST_ASSERT_EQ_U(ray_sym_count(), after);
+    PASS();
+}
+
+/* The same with dotted names: every participant interns the same new
+ * dotted names, whose segments are new too and shared between names.  A
+ * dotted name's id is never seen without its dotted data: right after the
+ * intern returns, on whichever thread, the name is dotted and its segments
+ * are the ids of its parts. */
+#define SYM_DOT_NAMES 3000
+static void sym_dot_task(void* arg, uint32_t worker_id, int64_t start, int64_t end) {
+    (void)worker_id; (void)start; (void)end;
+    sym_race_ctx_t* c = arg;
+    uint32_t me = atomic_fetch_add(&c->next_slot, 1);
+    int64_t* ids = c->ids + (size_t)me * SYM_RACE_SHARED;
+    char name[64], seg[32];
+    int64_t bad = 0;
+    for (int j = 0; j < SYM_DOT_NAMES; j++) {
+        int n = snprintf(name, sizeof name, "dz%d.dm%d.dleaf", j % 7, j);
+        sym_race_meet(c, j);
+        int64_t id = ray_sym_intern(name, (size_t)n);
+        ids[j] = id;
+        const int64_t* segs = NULL;
+        if (id < 0 || !ray_sym_is_dotted(id) || ray_sym_segs(id, &segs) != 3) { bad++; continue; }
+        int sn = snprintf(seg, sizeof seg, "dz%d", j % 7);
+        bad += segs[0] != ray_sym_find(seg, (size_t)sn);
+        sn = snprintf(seg, sizeof seg, "dm%d", j);
+        bad += segs[1] != ray_sym_find(seg, (size_t)sn);
+        bad += segs[2] != ray_sym_find("dleaf", 5);
+        bad += ray_sym_is_dotted(segs[1]);
+        ray_t* s = ray_sym_str(segs[1]);
+        bad += !s || ray_str_len(s) != (size_t)sn || memcmp(ray_str_ptr(s), seg, (size_t)sn) != 0;
+    }
+    atomic_fetch_add(&c->bad, bad);
+}
+
+static test_result_t test_sym_intern_race_dotted(void) {
+    ray_pool_t* pool = ray_pool_get();
+    if (!pool || pool->n_workers == 0) SKIP("needs pool workers");
+    uint32_t tasks = ray_pool_total_workers(pool);
+    if (tasks > 8) tasks = 8;
+    sym_race_ctx_t c = { .bad = 0, .next_slot = 0, .go = 0, .parts = tasks };
+    c.ids = &sym_race_ids[0][0];
+    memset(sym_race_arrived, 0, sizeof sym_race_arrived);
+    uint32_t before = ray_sym_count();
+    ray_pool_dispatch_n(pool, sym_dot_task, &c, tasks);
+    TEST_ASSERT_EQ_I(atomic_load(&c.bad), 0);
+    for (uint32_t p = 1; p < tasks; p++)
+        TEST_ASSERT_TRUE(memcmp(c.ids, c.ids + (size_t)p * SYM_RACE_SHARED,
+                                SYM_DOT_NAMES * sizeof(int64_t)) == 0);
+    /* the names, a middle segment each, seven heads and one leaf */
+    TEST_ASSERT_EQ_U(ray_sym_count(), before + 2 * SYM_DOT_NAMES + 7 + 1);
+    PASS();
+}
+
+/* Threads outside the pool read while pool tasks grow the table: strings,
+ * lookups, dotted data, and the flat array of ray_sym_strings_borrow, which
+ * must stay valid and unchanged below the count it came with however far
+ * the table grows afterwards. */
+typedef struct {
+    sym_grow_ctx_t* g;
+    _Atomic(int) stop;
+    _Atomic(int64_t) bad, rounds;
+} sym_outside_ctx_t;
+
+static void sym_outside_reader(void* arg) {
+    sym_outside_ctx_t* o = arg;
+    sym_grow_ctx_t* c = o->g;
+    ray_t** first = NULL; uint32_t first_n = 0;
+    ray_sym_strings_borrow(&first, &first_n);
+    int64_t bad = 0, rounds = 0;
+    do {
+        const int64_t* segs = NULL;
+        bad += !ray_sym_is_dotted(c->dotted) || ray_sym_segs(c->dotted, &segs) != 3 ||
+               segs[0] != c->head || segs[2] != c->tail;
+        ray_t* s = ray_sym_str(c->early);
+        bad += !s || ray_str_len(s) != 5;
+        bad += ray_sym_find("early", 5) != c->early;
+        ray_t** now = NULL; uint32_t n = 0;
+        ray_sym_strings_borrow(&now, &n);
+        bad += n < first_n || !now;
+        /* a newer array and the first one agree on every id the first has */
+        for (uint32_t i = 0; now && i < first_n; i += 37)
+            bad += first[i] != now[i] || first[i] != ray_sym_str(i);
+        /* the newest ids are there too */
+        if (now && n) bad += now[n - 1] != ray_sym_str(n - 1) || !now[n - 1];
+        rounds++;
+    } while (!atomic_load_explicit(&o->stop, memory_order_acquire));
+    atomic_fetch_add(&o->bad, bad);
+    atomic_fetch_add(&o->rounds, rounds);
+}
+
+static test_result_t test_sym_grow_under_thread_borrowers(void) {
+    ray_pool_t* pool = ray_pool_get();
+    if (!pool || pool->n_workers == 0) SKIP("needs pool workers");
+    sym_grow_ctx_t c = { .bad = 0 };
+    c.early  = ray_sym_intern("early", 5);
+    c.dotted = ray_sym_intern("grow.probe.path", 15);
+    c.head   = ray_sym_find("grow", 4);
+    c.tail   = ray_sym_find("path", 4);
+    TEST_ASSERT_TRUE(c.early >= 0 && c.dotted >= 0 && c.head >= 0 && c.tail >= 0);
+    sym_outside_ctx_t o = { .g = &c, .stop = 0, .bad = 0, .rounds = 0 };
+    enum { READERS = 3 };
+    ray_thread_t th[READERS];
+    int started = 0;
+    for (; started < READERS; started++)
+        if (ray_thread_create(&th[started], sym_outside_reader, &o) != RAY_OK) break;
+    uint32_t tasks = ray_pool_total_workers(pool);
+    if (tasks > 8) tasks = 8;
+    uint32_t before = ray_sym_count();
+    ray_pool_dispatch_n(pool, sym_grow_task, &c, tasks);
+    atomic_store_explicit(&o.stop, 1, memory_order_release);
+    for (int i = 0; i < started; i++) ray_thread_join(th[i]);
+    TEST_ASSERT_EQ_I(atomic_load(&c.bad), 0);
+    TEST_ASSERT_EQ_I(atomic_load(&o.bad), 0);
+    TEST_ASSERT_TRUE(atomic_load(&o.rounds) >= started);
+    TEST_ASSERT_EQ_U(ray_sym_count(), before + tasks * SYM_GROW_PER_TASK);
+    PASS();
+}
+
+/* An id is published last.  A thread that finds a new name in the table
+ * learns its id the moment the interning thread stores it into the name's
+ * atom, and may use it at once: by then strings[id] and, for a dotted name,
+ * the dotted bit and the segments must be there.  The seam runs on the
+ * interning thread right before that store. */
+static _Atomic(int64_t) sym_gap_calls, sym_gap_bad;
+static void sym_gap_check(uint32_t id) {
+    atomic_fetch_add(&sym_gap_calls, 1);
+    ray_t* s = ray_sym_str(id);
+    if (!s) { atomic_fetch_add(&sym_gap_bad, 1); return; }
+    bool has_dot = ray_str_len(s) > 2 && memchr(ray_str_ptr(s) + 1, '.', ray_str_len(s) - 2) != NULL;
+    const int64_t* segs = NULL;
+    if (has_dot && (!ray_sym_is_dotted(id) || ray_sym_segs(id, &segs) < 2 || !ray_sym_str(segs[0])))
+        atomic_fetch_add(&sym_gap_bad, 1);
+}
+
+static test_result_t test_sym_id_published_last(void) {
+    atomic_store(&sym_gap_calls, 0);
+    atomic_store(&sym_gap_bad, 0);
+    ray_sym_test_assign_gap(sym_gap_check);
+    char name[48];
+    for (int j = 0; j < 2000; j++) {
+        int n = snprintf(name, sizeof name, j % 3 ? "gap_plain_%d_%d" : "gap%d.mid%d.leaf", j % 11, j);
+        if (ray_sym_intern(name, (size_t)n) < 0) { ray_sym_test_assign_gap(NULL); FAIL("intern"); }
+    }
+    ray_sym_test_assign_gap(NULL);
+    TEST_ASSERT_TRUE(atomic_load(&sym_gap_calls) >= 2000);
+    TEST_ASSERT_EQ_I(atomic_load(&sym_gap_bad), 0);
+    PASS();
+}
+
+/* A hash table that is full to the last slot, with no larger one to move
+ * into (out of memory, here a test seam that refuses new tables): a search
+ * for a name it does not hold wraps the whole table and must end there,
+ * and an intern of a new name must fail rather than spin.  Once tables can
+ * be made again the same interns succeed, and every name interned before,
+ * in the full table, is still found from the table that follows it. */
+static test_result_t test_sym_full_table_wraps(void) {
+    uint32_t before = ray_sym_count();
+    char name[32];
+    ray_sym_test_refuse_tables(true);
+    int made = 0;
+    for (; made < 4096; made++) {
+        int n = snprintf(name, sizeof name, "wrap_%d", made);
+        if (ray_sym_intern(name, (size_t)n) < 0) break;
+    }
+    /* the first table has 256 slots; it took names until none was free */
+    TEST_ASSERT_EQ_U(before + (uint32_t)made, 256);
+    TEST_ASSERT_EQ_U(ray_sym_count(), 256);
+    TEST_ASSERT_EQ_I(ray_sym_find("wrap_absent", 11), -1);
+    TEST_ASSERT_EQ_I(ray_sym_intern("wrap_absent", 11), -1);
+    TEST_ASSERT_EQ_U(ray_sym_count(), 256);
+    for (int j = 0; j < made; j++) {
+        int n = snprintf(name, sizeof name, "wrap_%d", j);
+        TEST_ASSERT_EQ_I(ray_sym_find(name, (size_t)n), (int64_t)before + j);
+    }
+    ray_sym_test_refuse_tables(false);
+    TEST_ASSERT_EQ_I(ray_sym_intern("wrap_absent", 11), 256);
+    for (int j = made; j < made + 3000; j++) {
+        int n = snprintf(name, sizeof name, "wrap_%d", j);
+        TEST_ASSERT_EQ_I(ray_sym_intern(name, (size_t)n), (int64_t)before + j + 1);
+    }
+    for (int j = 0; j < made + 3000; j++) {
+        int n = snprintf(name, sizeof name, "wrap_%d", j);
+        TEST_ASSERT_EQ_I(ray_sym_find(name, (size_t)n), (int64_t)before + j + (j >= made));
+    }
+    PASS();
+}
+
 /* Ruling 8-2: the symbol lock shares a 64-byte line with neither the
  * table nor the init flag. */
 static test_result_t test_sym_lock_own_line(void) {
@@ -2968,6 +3392,7 @@ const test_entry_t sym_entries[] = {
     { "sym/save_rewrite_stable_ids", test_sym_save_rewrite_stable_ids, sym_setup, sym_teardown },
     { "sym/load_corrupt", test_sym_load_corrupt, sym_setup, sym_teardown },
     { "sym/load_truncated", test_sym_load_truncated, sym_setup, sym_teardown },
+    { "sym/load_lazy_mismatch", test_sym_load_lazy_mismatch, sym_setup, sym_teardown },
     { "sym/load_missing", test_sym_load_missing, sym_setup, sym_teardown },
     { "sym/dotted_detect", test_sym_dotted_detect, sym_setup, sym_teardown },
     { "sym/dotted_segments", test_sym_dotted_segments, sym_setup, sym_teardown },
@@ -3082,6 +3507,13 @@ const test_entry_t sym_entries[] = {
     { "sym/serde/vec_single",              test_sym_serde_vec_single,             sym_setup, sym_teardown },
     { "sym/serde/vec_empty",               test_sym_serde_vec_empty,              sym_setup, sym_teardown },
     { "sym/lock_own_line", test_sym_lock_own_line, sym_setup, sym_teardown },
+    { "sym/grow_under_readers", test_sym_grow_under_readers, sym_setup, sym_teardown },
+    { "sym/thread_readers_lock_free", test_sym_thread_readers_lock_free, sym_setup, sym_teardown },
+    { "sym/intern_race_exact_ids", test_sym_intern_race_exact_ids, sym_setup, sym_teardown },
+    { "sym/intern_race_dotted", test_sym_intern_race_dotted, sym_setup, sym_teardown },
+    { "sym/grow_under_thread_borrowers", test_sym_grow_under_thread_borrowers, sym_setup, sym_teardown },
+    { "sym/id_published_last", test_sym_id_published_last, sym_setup, sym_teardown },
+    { "sym/full_table_wraps", test_sym_full_table_wraps, sym_setup, sym_teardown },
     { "sym/serde/vec_unterminated",        test_sym_serde_vec_unterminated,       sym_setup, sym_teardown },
 
     { NULL, NULL, NULL, NULL },

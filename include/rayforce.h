@@ -938,13 +938,12 @@ uint32_t ray_sym_count(void);
 /* Bytes of string storage the global symbol table holds (its arena). */
 size_t   ray_sym_bytes(void);
 
-/* Borrow a snapshot of the sym → string array.  Returns a pointer to
- * the underlying ray_t** strings table along with its length; valid
- * only while no concurrent ray_sym_intern occurs (i.e. read-only
- * execution phases): interning can move the array, though never the
- * atoms it points to.  Lock is taken once for the snapshot and dropped
- * before return — caller may iterate freely.  Both *out_strings and
- * *out_count must be non-NULL. */
+/* Borrow the sym → string array: a flat ray_t** indexed by symbol id,
+ * along with its length.  The array and every index below that length stay
+ * valid until ray_sym_destroy or ray_runtime_destroy, whatever is interned
+ * meanwhile, on any thread: interning never moves the array handed out,
+ * nor the atoms it points to.  Symbols interned later are not in it; borrow
+ * again for them.  Both *out_strings and *out_count must be non-NULL. */
 void ray_sym_strings_borrow(ray_t*** out_strings, uint32_t* out_count);
 bool     ray_sym_ensure_cap(uint32_t needed);
 
