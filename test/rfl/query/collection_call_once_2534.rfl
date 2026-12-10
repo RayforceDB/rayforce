@@ -1,0 +1,52 @@
+;; In a keyless select, except, union, sect, take, drop and raze whose
+;; operands read no row give the direct call's collection once, as
+;; distinct and reverse of such an operand do, not that collection in
+;; every row (#2534).
+(set T (table [i k] (list [3 1 4 1] [1 2 1 2])))
+(at (select {r: (except [7 7 3] [7 1]) from: T}) 'r) -- [3]
+(at (select {r: (except [7 7 3] 7) from: T}) 'r) -- [3]
+(at (select {r: (union [7 7 3] [7 1]) from: T}) 'r) -- [7 3 1]
+(at (select {r: (sect [7 7 3] [7 1]) from: T}) 'r) -- [7 7]
+(at (select {r: (take [7 7 3] 2) from: T}) 'r) -- [7 7]
+(at (select {r: (take ['a 'b 'c] 2) from: T}) 'r) -- ['a 'b]
+(at (select {r: (drop [7 7 3] 1) from: T}) 'r) -- [7 3]
+(at (select {r: (raze (list [7] [3])) from: T}) 'r) -- [7 3]
+(at (select {r: (reverse [3]) from: T}) 'r) -- [3]
+;; a value as long as the table is a column, as with reverse
+(at (select {r: (take [7 7 3] 4) from: T}) 'r) -- [7 7 3 7]
+(at (select {r: (except [7 7 3] [7 1 3]) from: T}) 'r) -- (take [0] 0)
+;; a global or a parameter as an operand
+(set X [7 7 3])
+(at (select {r: (except X [7 1]) from: T}) 'r) -- [3]
+((fn [L] (at (select {r: (except L [7 1]) from: T}) 'r)) [7 7 3]) -- [3]
+;; under where:, the collection whole, as distinct reads it
+(at (select {r: (union [7 7 3] [7 1]) from: T where: (> i 1)}) 'r) -- [7 3 1]
+(at (select {r: (union [7 7 3] [7 1]) from: T where: (> i 100)}) 'r) -- [7 3 1]
+(at (select {r: (distinct [7 7 3]) from: T where: (> i 1)}) 'r) -- [7 3]
+;; beside an aggregate, one row
+(select {r: (except [7 7 3] [7 1]) c: (sum i) from: T}) -- (table [r c] (list [3] [9]))
+;; beside a column read row by row, in every row as before (distinct
+;; raises length there)
+(at (select {r: (except [7 7 3] [7 1]) c: i from: T}) 'r) -- (list [3] [3] [3] [3])
+(select {r: (distinct [7 7 3]) c: i from: T}) !- length
+;; beside an atom or another such call as long, each once; beside a
+;; vector written, a global or such a call of another length, in every row
+;; as before (a whole read would raise length)
+(select {r: (except [7 7 3] [7]) s: 5 from: T}) -- (table [r s] (list [3] [5]))
+(select {r: (take [7 7 3] 2) s: (take [8 8 3] 2) from: T}) -- (table [r s] (list [7 7] [8 8]))
+(at (select {r: (take [7 7 3] 2) s: (take [7 7 3] 3) from: T}) 'r) -- (list [7 7] [7 7] [7 7] [7 7])
+(at (select {r: (except [7 7 3] [7]) s: (union [1] [2 3]) from: T}) 's) -- (list [1 2 3] [1 2 3] [1 2 3] [1 2 3])
+(at (select {r: (except [7 7 3] [7]) s: [7 3] from: T}) 'r) -- (list [3] [3] [3] [3])
+(at (select {r: (except [7 7 3] [7]) s: X from: T}) 'r) -- (list [3] [3] [3] [3])
+;; a dict is no column: in every row, as a dict literal is
+(at (select {r: (group [7 7 3]) from: T}) 'r) -- (list (group [7 7 3]) (group [7 7 3]) (group [7 7 3]) (group [7 7 3]))
+(at (select {r: {a: 1} from: T}) 'r) -- (list {a: 1} {a: 1} {a: 1} {a: 1})
+;; a helper written in place reads as written: (+ [6 6 2] 1)
+(set g2 (fn [x] (+ x 1)))
+(at (select {r: (except (g2 [6 6 2]) [7 1]) from: T}) 'r) -- [3]
+(at (select {r: (except (+ [6 6 2] 1) [7 1]) from: T}) 'r) -- [3]
+;; an operand that reads a row, by:, update and a call around it, as before
+(at (select {r: (take k 2) from: T}) 'r) -- (list [1 1] [2 2] [1 1] [2 2])
+(at (select {r: (except [7 7 3] [7 1]) from: T by: k}) 'r) -- (list [3] [3])
+(at (update {r: (except [7 7 3] [7 1]) from: T}) 'r) -- [3 3 3 3]
+(at (select {r: (count (except [7 7 3] [7 1])) from: T}) 'r) -- [1]

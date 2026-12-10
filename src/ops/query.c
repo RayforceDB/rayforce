@@ -11171,6 +11171,77 @@ static __attribute__((noinline, cold)) bool expr_is_str_join_call(ray_t* expr, r
     return head_is_builtin_binary(ray_env_get_head(h->i64), ray_str_join_fn);
 }
 
+static const int64_t* select_clause_ids(void);
+static inline bool select_clause_key(const int64_t* rid, int64_t kid);
+static ray_t* eval_expr_whole_column_impl(ray_t* expr, ray_t* tbl);
+static bool collection_call_reads_no_row(ray_t* expr, ray_t* tbl);
+static int select_fallback_has_agg(ray_t* expr);
+/* The length of the call `e`'s value over `tbl`, read once whole, or -1
+ * when it is no vector or raises.  Its operands read no row and have no
+ * effect (collection_call_reads_no_row): reading it again is safe. */
+static int64_t collection_call_len(ray_t* e, ray_t* tbl) {
+    ray_t* v = eval_expr_whole_column_impl(e, tbl);
+    if (!v) return -1;
+    if (RAY_IS_ERR(v)) { ray_error_free(v); return -1; }
+    int64_t n = ray_is_vec(v) || v->type == RAY_LIST ? ray_len(v) : -1;
+    ray_release(v);
+    return n;
+}
+
+/* May the keyless select's output `i`, such a collection call, be read
+ * once (#2534)?  Only when every other output is one value (an atom
+ * written, or an aggregate that reads no row) or such a call whose value
+ * is as long: beside an output read row by row, a helper's, a vector
+ * written or a collection of another length, the select gave a table of
+ * the rows, each holding the collection, which stays (a whole read would
+ * raise length). */
+static __attribute__((noinline, cold))
+bool collection_call_alone(ray_t* expr, ray_t* tbl, ray_t** de, int64_t dn, int64_t i) {
+    const int64_t* rid = select_clause_ids();
+    int64_t len = -2;
+    for (int64_t j = 0; j + 1 < dn; j += 2) {
+        if (j == i || select_clause_key(rid, de[j]->i64)) continue;
+        ray_t* ej = de[j + 1];
+        if (!ej || query_expr_has_helper(ej) || expr_refs_row_column(ej, tbl)) return false;
+        if (ray_is_atom(ej) && ej->type != -RAY_SYM) continue;
+        if (ej->type == RAY_LIST && !(ej->attrs & ATTR_QUOTED) && select_fallback_has_agg(ej)) continue;
+        if (ej->type != RAY_LIST || !collection_call_reads_no_row(ej, tbl)) return false;
+        if (len == -2) len = collection_call_len(expr, tbl);
+        if (len < 0 || collection_call_len(ej, tbl) != len) return false;
+    }
+    return true;
+}
+
+/* Is `fn` except, union, sect, take, drop, raze or group: a collection
+ * made of its operands' values, of any length (#2534)? */
+static bool fn_is_collection_of_operands(const ray_t* fn) {
+    if (!fn) return false;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    if (fn->type == RAY_BINARY)
+        return f == (const void*)ray_except_fn || f == (const void*)ray_union_fn ||
+               f == (const void*)ray_sect_fn || f == (const void*)ray_take_fn ||
+               f == (const void*)ray_drop_fn;
+    return fn->type == RAY_UNARY &&
+           (f == (const void*)ray_raze_fn || f == (const void*)ray_group_indices_fn);
+}
+
+/* Is `expr` a call of except, union, sect, take, drop, raze or group
+ * whose operands read no row of `tbl`, have no effect and call no helper,
+ * (except [7 7 3] [7 1])?  Its value is the same at every row: one collection, the direct
+ * call's, which a keyless select reads once, as distinct of such an
+ * operand (#2534). */
+static __attribute__((noinline, cold)) bool collection_call_reads_no_row(ray_t* expr, ray_t* tbl) {
+    if (!expr || expr->type != RAY_LIST || (expr->attrs & ATTR_QUOTED) || ray_len(expr) < 2) return false;
+    ray_t** ae = (ray_t**)ray_data(expr);   /* not-a-table */
+    ray_t* h = ae[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64) ||
+        !fn_is_collection_of_operands(ray_env_get_head(h->i64))) return false;
+    for (int64_t i = 1; i < ray_len(expr); i++)
+        if (!ae[i] || expr_refs_row_column(ae[i], tbl) || !query_expr_effect_free(ae[i]) ||
+            query_expr_has_helper(ae[i])) return false;   /* a helper's reads only its run shows */
+    return true;
+}
+
 static int is_whole_column_projection(ray_t* expr, ray_t* tbl) {
     if (!expr || expr->type != RAY_LIST) return 0;
     if (ray_len(expr) < 2) return 0;
@@ -56226,6 +56297,16 @@ by_dict_done:
                             if (!whole_verb && !(nrows == 0 && (expr_reads_group_whole(expr, eval_tbl) ||
                                                                 helper_reads_group_whole(expr, eval_tbl))))
                                 whole_verb = is_whole_column_projection(expr, eval_tbl);
+                            /* a collection made of operands that read no row,
+                             * (except [7 7 3] [7 1]): once, as the direct call
+                             * and as distinct of such an operand (#2534).
+                             * Beside an output read row by row (or a helper's,
+                             * whose shape only its run shows) it stays in
+                             * every row, as before. */
+                            bool coll_whole = false;
+                            if (!whole_verb && expr->type == RAY_LIST && collection_call_reads_no_row(expr, eval_tbl))
+                                coll_whole = collection_call_alone(expr, eval_tbl, dict_elems, dict_n, i);
+                            if (coll_whole) whole_verb = 1;
                             col = select_fallback_passthrough_col(expr, eval_tbl, nrows);
                             if (!col && if_cell) {
                                 col = cell_r == 1 ? cell_col : select_if_cell(expr, eval_tbl, nrows);
@@ -56261,6 +56342,13 @@ by_dict_done:
                                     : RAY_UNLIKELY(expr->type == RAY_LIST) && (col = select_if_one_whole(expr, eval_tbl, nrows))
                                     ? col
                                     : eval_expr_per_row_impl(expr, eval_tbl, nrows);
+                                /* a dict, a table or an atom is no column: in
+                                 * every row, as such a literal is and as before */
+                                if (RAY_UNLIKELY(coll_whole) && col && !RAY_IS_ERR(col) && !ray_is_vec(col) &&
+                                    col->type != RAY_LIST) {
+                                    ray_release(col);
+                                    col = eval_expr_per_row_impl(expr, eval_tbl, nrows);
+                                }
                                 bool enlist_scalar = whole_verb && expr_is_enlist_call(expr, eval_tbl);
                                 /* fold over a column, (at v 0): one value of
                                  * the whole (kept) column, as an aggregate
