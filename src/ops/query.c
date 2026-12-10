@@ -40571,6 +40571,33 @@ static bool walk_keeps_form(ray_t* h) {
  * quoted form, a nested query and the forms that bind names keep their
  * text.  `e` itself
  * (retained) when nothing is written. */
+/* query_inline_pure for the argument of a count, with a global alias of a
+ * builtin judged as its own name (#2545): the call of a name whose global
+ * holds a builtin, which no frame binds and whose own name holds the same
+ * function here, is pure when the own name's call is.  A count of it then
+ * answers as the count of the own name's call does. */
+static bool count_arg_pure(ray_t* e, int depth) {
+    if (!e || depth > 24) return false;
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return query_inline_pure(e, depth);
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return query_inline_pure(e, depth);
+    int64_t id = h->i64;
+    bool pure_head = false;
+    if (!ray_env_has_lexical_local(id) && !ray_env_get_local(id)) {
+        ray_t* fn = ray_env_get_global(id);
+        if (fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY && !(fn->attrs & RAY_FN_SPECIAL_FORM)) {
+            int64_t own = ray_env_builtin_own_sym(fn);
+            pure_head = own >= 0 && own != id && ray_env_get_head(own) == fn &&
+                        query_inline_pure_builtin(own);
+        }
+    }
+    if (!pure_head) return query_inline_pure(e, depth);
+    for (int64_t i = 1; i < e->len; i++)
+        if (!count_arg_pure(es[i], depth + 1)) return false;
+    return true;
+}
+
 static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int* n, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 32) {
         if (e) ray_retain(e);
@@ -40591,7 +40618,7 @@ static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int* n, int dep
              * count, as documented */
             !(a->type == RAY_LIST && a->len >= 1 &&
               walk_head_form(((ray_t**)ray_data(a))[0]) == (const void*)ray_quote_fn) &&
-            !(a->type > 0) && query_inline_pure(a, 0) && expr_reads_no_column(a, tbl) &&
+            !(a->type > 0) && count_arg_pure(a, 0) && expr_reads_no_column(a, tbl) &&
             !expr_names_output(a, outs, 0)) {
             int64_t c = count_atom_value(a);
             if (c >= 0) {
