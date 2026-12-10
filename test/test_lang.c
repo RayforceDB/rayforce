@@ -2253,6 +2253,94 @@ static test_result_t test_pmap_parallel(void) {
     PASS();
 }
 
+/* An embedder's native function is never parallel-safe by its name
+ * (#2577): one made through ray_fn_unary / ray_fn_vary and bound under a
+ * builtin's name (upper, a special form named and) runs on the calling
+ * thread only, each element once, whether pmap is handed it or a lambda
+ * calls it.  The proof refuses it and any lambda calling it, and proves
+ * the core's own objects under those names: asked directly, as whether a
+ * proven body is dispatched hangs on the host's clock and pool. */
+static pthread_mutex_t g_emb_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t g_emb_tid[64];
+static int g_emb_ntid;
+static _Atomic(int64_t) g_emb_calls;
+static void emb_note(void) {
+    struct timespec t0, t;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    do clock_gettime(CLOCK_MONOTONIC, &t);
+    while ((t.tv_sec - t0.tv_sec) * 1000000000L + (t.tv_nsec - t0.tv_nsec) < 20000);
+    atomic_fetch_add(&g_emb_calls, 1);
+    pthread_t me = pthread_self();
+    pthread_mutex_lock(&g_emb_mu);
+    int k = 0;
+    while (k < g_emb_ntid && !pthread_equal(g_emb_tid[k], me)) k++;
+    if (k == g_emb_ntid && k < 64) g_emb_tid[g_emb_ntid++] = me;
+    pthread_mutex_unlock(&g_emb_mu);
+}
+static ray_t* emb_unary(ray_t* x) { emb_note(); return ray_i64(x && x->type == -RAY_I64 ? x->i64 : 0); }
+static ray_t* emb_vary(ray_t** args, int64_t n) { (void)args; (void)n; emb_note(); return ray_i64(1); }
+static void emb_reset(void) { g_emb_ntid = 0; atomic_store(&g_emb_calls, 0); }
+static bool emb_calling_thread_only(void) {
+    return g_emb_ntid == 1 && pthread_equal(g_emb_tid[0], pthread_self());
+}
+static test_result_t test_pmap_embedder_fn(void) {
+    ray_pool_t* pool = ray_pool_get();
+    if (!pool || pool->n_workers == 0) SKIP("no pool workers");
+    int64_t up = ray_sym_intern("upper", 5), an = ray_sym_intern("and", 3);
+    ray_t* up0 = ray_env_get_global(up);
+    ray_t* an0 = ray_env_get_global(an);
+    TEST_ASSERT_TRUE(up0 && an0);
+    ray_retain(up0); ray_retain(an0);
+    ray_t* fu = ray_fn_unary("upper", RAY_FN_NONE, emb_unary);
+    ray_t* fa = ray_fn_vary("and", RAY_FN_SPECIAL_FORM, emb_vary);
+    TEST_ASSERT_TRUE(ray_env_bind(up, fu) == RAY_OK && ray_env_bind(an, fa) == RAY_OK);
+    ray_release(fu); ray_release(fa);
+    const char* qs[] = {
+        "(pmap upper (til 2000))",
+        "(pmap (fn [x] (upper x)) (til 2000))",
+        "(pmap (fn [x] (and x 1)) (til 2000))",
+    };
+    for (size_t k = 0; k < sizeof qs / sizeof *qs; k++) {
+        emb_reset();
+        int64_t c = ray_pmap_test_parallel_elems();
+        ray_t* r = pm_eval(qs[k]);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_len(r) == 2000);
+        ray_release(r);
+        TEST_ASSERT_FMT(ray_pmap_test_parallel_elems() == c, "case %zu ran on the workers", k);
+        TEST_ASSERT_FMT(emb_calling_thread_only(), "case %zu ran on %d threads", k, g_emb_ntid);
+        TEST_ASSERT_FMT(atomic_load(&g_emb_calls) == 2000, "case %zu: %lld calls",
+                        k, (long long)atomic_load(&g_emb_calls));
+    }
+    /* the proof, which no clock or pool decides: the embedder's objects
+     * and a lambda calling them are not proven ... */
+    static const char* const lams[] = {
+        "(fn [x] (upper x))", "(fn [x] (and x 1))", "(fn [v] (and (count (distinct v)) (upper \"a\")))" };
+    TEST_ASSERT_FALSE(ray_pmap_fn_pure(ray_env_get_global(up)));
+    TEST_ASSERT_FALSE(ray_pmap_fn_pure(ray_env_get_global(an)));
+    for (size_t k = 0; k < sizeof lams / sizeof *lams; k++) {
+        ray_t* f = pm_eval(lams[k]);
+        TEST_ASSERT_TRUE(f && !RAY_IS_ERR(f) && f->type == RAY_LAMBDA);
+        ray_lambda_ready(f);   /* judged as compiled, as pmap judges it */
+        bool pure = ray_pmap_fn_pure(f);
+        ray_release(f);
+        TEST_ASSERT_FMT(!pure, "embedder lambda %zu proven", k);
+    }
+    /* ... the core's own objects under those names, bound back, are */
+    TEST_ASSERT_TRUE(ray_env_bind(up, up0) == RAY_OK && ray_env_bind(an, an0) == RAY_OK);
+    ray_release(up0); ray_release(an0);
+    TEST_ASSERT_TRUE(ray_pmap_fn_pure(ray_env_get_global(up)));
+    TEST_ASSERT_TRUE(ray_pmap_fn_pure(ray_env_get_global(ray_sym_intern("distinct", 8))));
+    for (size_t k = 0; k < sizeof lams / sizeof *lams; k++) {
+        ray_t* f = pm_eval(lams[k]);
+        TEST_ASSERT_TRUE(f && !RAY_IS_ERR(f) && f->type == RAY_LAMBDA);
+        ray_lambda_ready(f);
+        bool pure = ray_pmap_fn_pure(f);
+        ray_release(f);
+        TEST_ASSERT_FMT(pure, "core lambda %zu not proven", k);
+    }
+    PASS();
+}
+
 /* The probe's clock (review of #1728): scripted readings decide the route
  * for a cheap body alone.  The first call is never measured; a window one
  * stall stretched is outvoted by the next; a clock that does not move on
@@ -18961,6 +19049,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/map_whole_vector", test_map_whole_vector, lang_setup, lang_teardown },
     { "lang/eval/pmap", test_eval_pmap, lang_setup, lang_teardown },
     { "lang/eval/pmap_parallel", test_pmap_parallel, lang_setup, lang_teardown },
+    { "lang/eval/pmap_embedder_fn", test_pmap_embedder_fn, lang_setup, lang_teardown },
     { "lang/eval/pmap_proof_identity", test_pmap_proof_identity, lang_setup, lang_teardown },
     { "lang/eval/pmap_probe_clock", test_pmap_probe_clock, lang_setup, lang_teardown },
     { "lang/eval/pmap_cheap_after_dispatch", test_pmap_cheap_after_dispatch, lang_setup, lang_teardown },
