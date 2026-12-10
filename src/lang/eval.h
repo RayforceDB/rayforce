@@ -543,6 +543,16 @@ ray_t* ray_at_fn(ray_t* vec, ray_t* idx);
 /* The registered `at` builtin's object (borrowed), whatever the global
  * `at` holds now; NULL before the builtins are registered. */
 ray_t* ray_at_builtin(void);
+
+/* Builtins a planner rewrite calls by their registered object, whatever a
+ * global of that name is later bound to (#2553). */
+typedef enum {
+    RAY_BI_ENLIST, RAY_BI_COUNT, RAY_BI_TAKE, RAY_BI_FIRST, RAY_BI_LAST, RAY_BI_ADD,
+    RAY_BI_N
+} ray_builtin_id_t;
+/* The registered builtin's object (borrowed); NULL before the builtins are
+ * registered. */
+ray_t* ray_registered_builtin(ray_builtin_id_t id);
 ray_t* ray_find_fn(ray_t* vec, ray_t* val);
 ray_t* ray_fill_fn(ray_t* replacement, ray_t* value);
 ray_t* ray_til_fn(ray_t* x);

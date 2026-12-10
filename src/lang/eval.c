@@ -5146,6 +5146,12 @@ static ray_t* g_if_builtin;        /* the `if` builtin's object */
  * is later bound to: a rewrite the planner makes calls it (#2548). */
 static ray_t* g_at_builtin;
 ray_t* ray_at_builtin(void) { return g_at_builtin; }
+/* The objects ray_registered_builtin hands out, held from registration on
+ * (#2553). */
+static ray_t* g_registered_builtins[RAY_BI_N];
+ray_t* ray_registered_builtin(ray_builtin_id_t id) {
+    return (unsigned)id < RAY_BI_N ? g_registered_builtins[id] : NULL;
+}
 static int    g_cond_hooks;        /* passes that asked for the hook */
 static volatile int g_cond_hook_lock;
 
@@ -8288,6 +8294,7 @@ static void ray_register_builtins(void) {
     register_binary("let", RAY_FN_SPECIAL_FORM, ray_let_fn);
     register_vary("if",    RAY_FN_SPECIAL_FORM | RAY_REG_ROWWISE, ray_cond_fn);
     g_if_builtin = ray_env_get(ray_sym_intern("if", 2));
+    if (g_if_builtin) ray_retain(g_if_builtin);
     register_vary("do",    RAY_FN_SPECIAL_FORM, ray_do_fn);
     register_vary("while", RAY_FN_SPECIAL_FORM, ray_while_fn);
     register_vary("times", RAY_FN_SPECIAL_FORM, ray_times_fn);
@@ -8787,6 +8794,15 @@ static void ray_register_builtins(void) {
      * that fell through to the eager paths and errored.  Without the
      * flag eval materializes lazy args before the call. */
     register_unary("strlen",               RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_STRLEN), ray_strlen_fn);
+    static const char* const registered_names[RAY_BI_N] = {
+        [RAY_BI_ENLIST] = "enlist", [RAY_BI_COUNT] = "count", [RAY_BI_TAKE] = "take",
+        [RAY_BI_FIRST] = "first", [RAY_BI_LAST] = "last", [RAY_BI_ADD] = "+",
+    };
+    for (int i = 0; i < RAY_BI_N; i++) {
+        ray_t* f = ray_env_get(ray_sym_intern(registered_names[i], strlen(registered_names[i])));
+        if (f && !RAY_IS_ERR(f)) ray_retain(f); else f = NULL;
+        g_registered_builtins[i] = f;
+    }
 #ifdef DEBUG
     ray_query_check_lowered();
 #endif
@@ -8810,6 +8826,9 @@ void ray_lang_destroy(void) {
     /* Reset global Datalog rule storage */
     ray_dl_reset_rules();
     if (g_at_builtin) { ray_release(g_at_builtin); g_at_builtin = NULL; }
+    if (g_if_builtin) { ray_release(g_if_builtin); g_if_builtin = NULL; }
+    for (int i = 0; i < RAY_BI_N; i++)
+        if (g_registered_builtins[i]) { ray_release(g_registered_builtins[i]); g_registered_builtins[i] = NULL; }
     ray_env_destroy();
     ray_compile_reset();
     g_call_self_sym = -1;
