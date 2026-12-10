@@ -29,6 +29,7 @@
 #include "table/dict.h"  /* ray_dict_probe_sym_borrowed — captured heads */
 #include "core/block.h"  /* ray_block_size — a literal's weight */
 #include "core/platform.h"  /* ray_stack_short — the depth guard */
+#include "vec/vec.h"       /* ray_vec_append_raw_unmarked */
 #include <stdbool.h>
 #include <string.h>
 
@@ -154,7 +155,7 @@ static void head_append(compiler_t *c, int32_t ip, int64_t sym) {
         c->heads_obj = v;
     }
     int64_t pair[2] = { (int64_t)ip, sym };
-    ray_t *nv = ray_vec_append_raw(c->heads_obj, pair, 2);
+    ray_t *nv = ray_vec_append_raw_unmarked(c->heads_obj, pair, 2);   /* an offset and a symbol id, never a sentinel */
     if (!nv || RAY_IS_ERR(nv)) { ray_error_free(nv); return; }
     c->heads_obj = nv;
     c->n_heads++;
@@ -171,7 +172,7 @@ static void dbg_append(compiler_t* c, int32_t offset, int64_t span_id) {
         c->dbg_obj = v;
     }
     int64_t pair[2] = { (int64_t)offset, span_id };
-    ray_t* nv = ray_vec_append_raw(c->dbg_obj, pair, 2);
+    ray_t* nv = ray_vec_append_raw_unmarked(c->dbg_obj, pair, 2);   /* an offset and a span id, never a sentinel */
     if (!nv || RAY_IS_ERR(nv)) {
         ray_error_free(nv);
         ray_release(c->dbg_obj);

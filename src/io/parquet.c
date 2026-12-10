@@ -2382,7 +2382,8 @@ static ray_t* pq_append_table(ray_t** vectors, ray_t* batch, int64_t ncols) {
                 vectors[c] = v;
             }
         } else {
-            ray_t* v = ray_vec_append_raw(vectors[c],ray_data(src),nr);
+            /* unscanned: the flag is raised from src's own below */
+            ray_t* v = ray_vec_append_raw_unmarked(vectors[c],ray_data(src),nr);
             if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom",NULL);
             vectors[c] = v;
         }

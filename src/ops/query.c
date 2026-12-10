@@ -40,6 +40,7 @@
 #include "core/runtime.h"     /* __VM — per-thread query/eval context */
 #include "ops/rowsel.h"
 #include "ops/linkop.h"       /* ray_link_has — a dotted head read through a link (#2567) */
+#include "vec/vec.h"         /* ray_vec_append_raw_unmarked */
 #include "ops/opt.h"          /* ray_part_prune_mask — select prunes partitions before fetch */
 #include "store/col.h"      /* ray_col_want_rows — group-gather read-ahead */
 #include "store/part.h"     /* ray_null_fill — the row an empty select is probed with */
@@ -24303,7 +24304,9 @@ static ray_t* rw_took_write(ray_t* e, ray_t* tbl, int depth, ray_t* took, ray_t*
         if (c && is_if && i > 0 && (!(i & 1) || i == e->len - 1)) {
             rw_took_t r = { (int64_t)(uintptr_t)e, i, 0 };
             ray_t* id = ray_i64((*recs)->len / RW_TOOK_N);
-            ray_t* v = ray_vec_append_raw_take(*recs, &r, RW_TOOK_N);
+            /* unscanned: an if's address, an arm index and a flag, never the
+             * I64 null sentinel */
+            ray_t* v = ray_vec_append_raw_unmarked_take(*recs, &r, RW_TOOK_N);
             *recs = v && !RAY_IS_ERR(v) ? v : NULL;
             if (v && !*recs) ray_error_free(v);
             ray_t* w = ray_list_new(3);
@@ -43463,7 +43466,9 @@ static bool verb_push(ray_t** v, bool* oom, int64_t a, int64_t b) {
     if (*oom) return false;
     int64_t w[2] = { a, b };
     ray_t* n = *v ? *v : ray_vec_new(RAY_I64, 16);
-    if (n && !RAY_IS_ERR(n)) n = ray_vec_append_raw_take(n, w, 2);
+    /* unscanned: a symbol id or a function's address with its kind bits,
+     * never the I64 null sentinel */
+    if (n && !RAY_IS_ERR(n)) n = ray_vec_append_raw_unmarked_take(n, w, 2);
     if (n && RAY_IS_ERR(n)) { ray_error_free(n); n = NULL; }
     *v = n;
     *oom = !n;
@@ -62015,7 +62020,8 @@ static ray_t* update_where_inplace(ray_t* tbl, int64_t inplace_sym, ray_t* dict,
         idxv = ray_vec_new(RAY_I64, k);
         if (RAY_IS_ERR(idxv)) { err = idxv; idxv = NULL; }
         else {
-            ray_t* r2 = ray_vec_append_raw(idxv, rows, k);
+            /* unscanned: row ids, never the I64 null sentinel */
+            ray_t* r2 = ray_vec_append_raw_unmarked(idxv, rows, k);
             if (RAY_IS_ERR(r2)) { err = r2; } else idxv = r2;
         }
         if (!err && any_rowwise) {
@@ -65064,7 +65070,8 @@ static ray_t* append_parted_payload_inplace(ray_t** slot, int8_t base,
         static const int64_t zeros[256] = {0};
         for (int64_t done = 0; done < batch; ) {
             int64_t n = batch - done < 256 ? batch - done : 256;
-            res = ray_vec_append_raw(seg, zeros, n);
+            /* unscanned: placeholders, written over below */
+            res = ray_vec_append_raw_unmarked(seg, zeros, n);
             if (!res || RAY_IS_ERR(res)) return res ? res : ray_error("oom", NULL);
             *slot = seg = res;
             done += n;
@@ -65086,7 +65093,9 @@ static ray_t* append_parted_payload_inplace(ray_t** slot, int8_t base,
             *slot = seg = res;
         }
     } else {
-        res = ray_vec_append_raw(seg, ray_data(payload), batch);
+        /* unscanned: the caller scans the appended tail
+         * (finalize_parted_tail_nulls) */
+        res = ray_vec_append_raw_unmarked(seg, ray_data(payload), batch);
         if (!res || RAY_IS_ERR(res)) return res ? res : ray_error("oom", NULL);
         *slot = seg = res;
     }
@@ -65934,7 +65943,7 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
                  * flag with them.  A SYM payload is asked whether it holds
                  * a null cell: may_have_nulls is true for every text vector,
                  * which flagged a null-free column (#1024). */
-                res = ray_vec_append_raw(col, ray_data(pay), ray_len(pay));
+                res = ray_vec_append_raw_unmarked(col, ray_data(pay), ray_len(pay));   /* flagged below */
                 if (!RAY_IS_ERR(res) && (ct == RAY_SYM ? ray_vec_has_nulls(pay)
                                                        : ray_vec_may_have_nulls(pay)))
                     res->attrs |= RAY_ATTR_HAS_NULLS;
@@ -67076,7 +67085,8 @@ static ray_t* upsert_apply_vectors(ray_t** slots, int64_t ncols,
                 }
             }
             int64_t tail = slots[c]->len;
-            ray_t* res = ray_vec_append_raw(slots[c], buf, napp);
+            /* unscanned: placeholders, moved over by upsert_vec_move */
+            ray_t* res = ray_vec_append_raw_unmarked(slots[c], buf, napp);
             if (RAY_IS_ERR(res)) { if (keep) ray_release(keep); err = res; goto out; }
             slots[c] = res;
             upsert_vec_move(res, NULL, tail, src[c], app, napp);

@@ -2509,6 +2509,77 @@ static test_result_t test_vec_written_sentinel_nulls(void) {
     PASS();
 }
 
+/* ---- #2594: a sentinel appended raw is a null ---------------------------- */
+
+static test_result_t test_vec_append_raw_sentinel_nulls(void) {
+    /* The issue's case through the public API: a null appended with
+     * ray_vec_append_raw read as a value until another cell was nulled. */
+    int64_t two[] = { 1, 2 }, run[] = { 3, NULL_I64, 5 };
+    ray_t* v = ray_vec_from_raw(RAY_I64, two, 2);
+    v = ray_vec_append_raw(v, run, 3);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(v));
+    TEST_ASSERT_EQ_I(v->len, 5);
+    TEST_ASSERT_TRUE(ray_vec_is_null(v, 3));
+    TEST_ASSERT_FALSE(ray_vec_is_null(v, 2));
+    TEST_ASSERT_FALSE(ray_vec_is_null(v, 4));
+    ray_release(v);
+
+    /* Every type with a null: a run of values with one sentinel in it, onto
+     * a vector of values and onto a slice of one (its own copy path); the
+     * sentinel is null at once and its neighbours are not.  A run of values
+     * only leaves every cell a value. */
+    int64_t sym = 1;   /* any nonzero id is a value; nothing resolves it */
+    static const int8_t types[] = { RAY_I64, RAY_TIMESPAN, RAY_TIMESTAMP, RAY_I32, RAY_DATE,
+                                    RAY_TIME, RAY_I16, RAY_F64, RAY_F32, RAY_GUID, RAY_SYM };
+    for (size_t t = 0; t < sizeof types / sizeof types[0]; t++) {
+        int8_t ty = types[t];
+        uint8_t nul[16] = { 0 }, val[16];
+        memset(val, 0x11, sizeof val);
+        switch (ty) {
+            case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP: { int64_t x = NULL_I64; memcpy(nul, &x, 8); break; }
+            case RAY_I32: case RAY_DATE: case RAY_TIME: { int32_t x = NULL_I32; memcpy(nul, &x, 4); break; }
+            case RAY_I16: { int16_t x = NULL_I16; memcpy(nul, &x, 2); break; }
+            case RAY_F64: { double x = (double)NAN; memcpy(nul, &x, 8); double y = 1.5; memcpy(val, &y, 8); break; }
+            case RAY_F32: { float x = (float)NAN; memcpy(nul, &x, 4); float y = 1.5f; memcpy(val, &y, 4); break; }
+            case RAY_SYM: memcpy(val, &sym, 8); break;
+            default: break;   /* GUID: sixteen zero bytes */
+        }
+        size_t esz = ty == RAY_GUID ? 16 : ty == RAY_SYM ? 8 : (size_t)ray_type_sizes[ty];
+        /* a run past one scan block, its sentinel last */
+        int64_t nrun = 5000;
+        uint8_t* buf = malloc((size_t)nrun * esz);
+        TEST_ASSERT_NOT_NULL(buf);
+        for (int64_t i = 0; i < nrun; i++) memcpy(buf + (size_t)i * esz, val, esz);
+        for (int mode = 0; mode < 4; mode++) {
+            bool slice = mode & 1, with_null = mode < 2;
+            int64_t at = nrun - 1;   /* the sentinel's place in the run */
+            if (with_null) memcpy(buf + (size_t)at * esz, nul, esz);
+            else memcpy(buf + (size_t)at * esz, val, esz);
+            ray_t* w = ty == RAY_SYM ? ray_sym_vec_new(RAY_SYM_W64, 4) : ray_vec_new(ty, 4);
+            w = ray_vec_append(w, val);
+            w = ray_vec_append(w, val);
+            w = ray_vec_append(w, val);
+            TEST_ASSERT_FALSE(RAY_IS_ERR(w));
+            ray_t* tgt = w;
+            if (slice) { tgt = ray_vec_slice(w, 1, 2); TEST_ASSERT_FALSE(RAY_IS_ERR(tgt)); }
+            int64_t base = tgt->len;
+            tgt = ray_vec_append_raw(tgt, buf, nrun);
+            TEST_ASSERT_FALSE(RAY_IS_ERR(tgt));
+            TEST_ASSERT_EQ_I(tgt->len, base + nrun);
+            TEST_ASSERT_FMT(ray_vec_is_null(tgt, base + at) == with_null,
+                            "type %d slice %d null %d: cell %lld", (int)ty, (int)slice, (int)with_null,
+                            (long long)(base + at));
+            TEST_ASSERT_FALSE(ray_vec_is_null(tgt, base + at - 1));
+            TEST_ASSERT_FALSE(ray_vec_is_null(tgt, 0));
+            ray_release(tgt);
+            if (slice) ray_release(w);
+        }
+        free(buf);
+    }
+
+    PASS();
+}
+
 /* ---- slice: NULL/error passthrough + zero-length ----------------------- */
 
 static test_result_t test_vec_slice_guards(void) {
@@ -3595,6 +3666,7 @@ const test_entry_t vec_entries[] = {
     { "vec/from_raw_sym", test_vec_from_raw_sym, vec_setup, vec_teardown },
     { "vec/from_raw_sentinel_nulls", test_vec_from_raw_sentinel_nulls, vec_setup, vec_teardown },
     { "vec/written_sentinel_nulls", test_vec_written_sentinel_nulls, vec_setup, vec_teardown },
+    { "vec/append_raw_sentinel_nulls", test_vec_append_raw_sentinel_nulls, vec_setup, vec_teardown },
     { "vec/slice_guards", test_vec_slice_guards, vec_setup, vec_teardown },
 #ifdef DEBUG
     { "vec/concat_alloc_fail", test_vec_concat_alloc_fail, vec_rt_setup, vec_rt_teardown },
