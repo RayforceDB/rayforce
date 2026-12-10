@@ -1,0 +1,75 @@
+;; #2549: in a select or an update, a dotted name read below a let that a
+;; lambda written in place, or the query's own do, binds reads through that
+;; let, as the named helper and the direct call do.
+(set t (table [v g] (list [1 2 3 4] [1 1 2 2])))
+(at (select {r: ((fn [zz] (let ns {k: 10}) (+ zz ns.k)) v) from: t}) 'r) -- [11 12 13 14]
+(set hk (fn [zz] (let ns {k: 10}) (+ zz ns.k)))
+(at (select {r: (hk v) from: t}) 'r) -- [11 12 13 14]
+((fn [zz] (let ns {k: 10}) (+ zz ns.k)) [1 2 3 4]) -- [11 12 13 14]
+;; the query's own do reads it the same way
+(at (select {r: (do (let ns {k: 10}) (+ v ns.k)) from: t}) 'r) -- [11 12 13 14]
+;; a global of the same name is not read
+(set ns {k: 99})
+(at (select {r: ((fn [zz] (let ns {k: 10}) (+ zz ns.k)) v) from: t}) 'r) -- [11 12 13 14]
+(at (update {r: ((fn [zz] (let ns {k: 10}) (+ zz ns.k)) v) from: t}) 'r) -- [11 12 13 14]
+(at (select {r: (do (let ns {k: 10}) (+ v ns.k)) from: t}) 'r) -- [11 12 13 14]
+;; under where: and by:
+(at (select {r: ((fn [zz] (let ns {k: 10}) (+ zz ns.k)) v) from: t where: (> v 2)}) 'r) -- [13 14]
+(at (select {r: ((fn [zz] (let ns {k: 10}) (+ zz ns.k)) v) from: t by: g}) 'r) -- (list [11 12] [13 14])
+;; a nested key, a table column and a date part
+(at (select {r: ((fn [zz] (let ns {a: {b: 5}}) (+ zz ns.a.b)) v) from: t}) 'r) -- [6 7 8 9]
+(set hq (fn [zz] (let q (table [a] (list [10 20 30 40]))) (+ zz q.a)))
+(at (select {r: ((fn [zz] (let q (table [a] (list [10 20 30 40]))) (+ zz q.a)) v) from: t}) 'r) -- (at (select {r: (hq v) from: t}) 'r)
+(at (select {r: ((fn [zz] (let e 2024.03.05) (+ zz e.dd)) v) from: t}) 'r) -- [6 7 8 9]
+;; below an aggregate the name is left as written, read as before
+(at (select {r: (do (let e 2024.03.05) (count e.dd)) from: t}) 'r) !- name
+;; a key the let does not hold is undefined, as in the direct call
+(at (select {r: ((fn [zz] (let ns {k: 10}) (+ zz ns.z)) v) from: t}) 'r) !- name
+((fn [zz] (let ns {k: 10}) (+ zz ns.z)) [1 2 3 4]) !- name
+;; a dotted read that calls a builtin with an effect runs only when its arm
+;; is taken, as in the direct call
+(.sys.exec "rm -rf rf_test_i2549; mkdir -p rf_test_i2549") -- 0
+(write "rf_test_i2549/bump.rfl" "(set cnt (+ cnt 1))\n")
+(set cnt 0)
+(at (select {r: ((fn [zz] (let p "rf_test_i2549/bump.rfl") (if (> 0 1) p.load 0)) v) from: t}) 'r) -- [0 0 0 0]
+cnt -- 0
+(at (select {r: (do (let p "rf_test_i2549/bump.rfl") (if (> 0 1) p.load 0)) from: t}) 'r) -- [0 0 0 0]
+cnt -- 0
+;; and, taken, as often as (load p) runs there
+(set cnt 0)
+(at (select {r: ((fn [zz] (let p "rf_test_i2549/bump.rfl") (load p)) v) from: t}) 'r) -- [1 2 3 4]
+(set cnt 0)
+(at (select {r: ((fn [zz] (let p "rf_test_i2549/bump.rfl") p.load) v) from: t}) 'r) -- [1 2 3 4]
+(.sys.exec "rm -rf rf_test_i2549; true") -- 0
+;; in the written do, a key the let does not hold is undefined, as in its
+;; direct call, a global of the same name aside
+(do (let ns {k: 10}) ns.z) !- name
+(set ns {z: 7})
+(at (select {r: (do (let ns {k: 10}) (+ v ns.z)) from: t}) 'r) !- name
+(at (update {r: (do (let ns {k: 10}) (+ v ns.z)) from: t where: (> v 2)}) 'r) !- name
+(set ns 0)
+;; a read inside an if arm is not read ahead of the arm: the arm not taken
+;; leaves the answer as (at ns 'k) leaves it
+(at (select {r: (do (let ns {k: [10 20 30 40]}) (if (> (count v) 100) ns.k 0)) from: t}) 'r) -- (at (select {r: (do (let ns {k: [10 20 30 40]}) (if (> (count v) 100) (at ns 'k) 0)) from: t}) 'r)
+(at (select {r: (do (let ns {k: [10 20 30]}) (if (> (count v) 100) ns.k 0)) from: t}) 'r) -- (at (select {r: (do (let ns {k: [10 20 30]}) (if (> (count v) 100) (at ns 'k) 0)) from: t}) 'r)
+(at (select {r: (do (let q (table [a] (list [10 20 30 40]))) (if (> (count v) 100) q.a 0)) from: t}) 'r) -- (at (select {r: (do (let q (table [a] (list [10 20 30 40]))) (if (> (count v) 100) (at q 'a) 0)) from: t}) 'r)
+;; a let-bound table column beside a column of the rows, as (at q 'a) is
+(at (select {r: (do (let q (table [a] (list [10 20 30 40]))) (+ v q.a)) from: t}) 'r) -- (at (select {r: (do (let q (table [a] (list [10 20 30 40]))) (+ v (at q 'a))) from: t}) 'r)
+;; below an aggregate, or in a lambda written inside the do, a dotted name
+;; that is no atom bound ahead still reads as before: the global of its
+;; first segment's name, or undefined
+(set ns {k: 99})
+(at (update {r: (do (let ns {k: 10}) (if (> (count v) 2) (count ns.k) 0)) from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (do (let ns {k: [1 2 3]}) (count ns.k)) from: t by: g}) 'r) -- [1 1]
+(at (select {r: (do (let ns {k: 10}) (+ v ((fn [y] (+ y ns.k)) 1))) from: t}) 'r) -- [101 102 103 104]
+;; every dotted name there, an atom key included: one expression does not
+;; mix the let and the global
+(set ms {k: [1000 1000 1000 1000]})
+(at (select {r: (do (let ns {k: 1}) (let ms {k: [10 20 30 40]}) (sum (+ v (+ ms.k ns.k)))) from: t}) 'r) -- [4406]
+(at (select {r: ((fn [z] (let ns {k: 1}) (let ms {k: [10 20 30 40]}) (sum (+ z (+ ms.k ns.k)))) v) from: t}) 'r) -- [4406]
+(at (select {r: (do (let ns {k: 10}) (+ ns.k ((fn [y] (+ y ns.k)) v))) from: t}) 'r) -- [199 200 201 202]
+(set ms 0)
+(set ns 0)
+;; a key holding an atom, read ahead, takes the let's provenance under by:
+(at (select {r: (do (let ns (dict ['k] (list (sum v)))) (* 2 ns.k)) from: t by: g}) 'r) -- (at (select {r: (do (let ns (dict ['k] (list (sum v)))) (* 2 (at ns 'k))) from: t by: g}) 'r)
+(at (update {r: (do (let ns (dict ['k] (list (sum v)))) (+ v ns.k)) from: t by: g}) 'r) -- (at (update {r: (do (let ns (dict ['k] (list (sum v)))) (+ v (at ns 'k))) from: t by: g}) 'r)
