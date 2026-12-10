@@ -27,9 +27,9 @@
 /*
  * sym.h -- Global symbol intern table.
  *
- * Sequential mode: simple hash map + array. wyhash (truncated to 32-bit),
- * open addressing with linear probing. Stores (hash32 << 32) | (id + 1)
- * so that 0 means empty bucket.
+ * One table for the process, interned into and read from any thread without
+ * a lock (sym.c, the top of the file).  wyhash (truncated to 32-bit), open
+ * addressing with linear probing; ids are dense, from 0.
  */
 
 #include <rayforce.h>
@@ -132,14 +132,13 @@ static inline int64_t ray_sym_vec_lookup(ray_t* vec, const char* s, size_t n) {
     return ray_sym_domain_find(ray_sym_vec_domain(vec), s, n);
 }
 
-/* Intern with pre-computed wyhash, no lock.
- * Caller must guarantee single-threaded access. */
+/* Intern with pre-computed wyhash.  Any thread, as ray_sym_intern. */
 int64_t ray_sym_intern_prehashed(uint32_t hash, const char* str, size_t len);
 
-/* Intern n pre-hashed, already-deduplicated strings under a single lock.
+/* Intern n pre-hashed, already-deduplicated strings.
  * Semantically identical to n ray_sym_intern calls (same ids, same dotted-
- * segment caching); it only amortizes the lock round-trip, which matters
- * for decoders that intern a whole column at once.  Returns 0, or -1 if
+ * segment caching), for decoders that intern a whole column at once and
+ * have the hashes.  Returns 0, or -1 if
  * any intern failed, in which case out_ids is only partially filled. */
 int64_t ray_sym_intern_batch(const uint32_t* hashes, const char* const* strs,
                              const size_t* lens, int64_t n, int64_t* out_ids);
@@ -147,7 +146,7 @@ int64_t ray_sym_intern_batch(const uint32_t* hashes, const char* const* strs,
 int64_t ray_sym_intern_batch_no_split(const uint32_t* hashes, const char* const* strs,
                                       const size_t* lens, int64_t n, int64_t* out_ids);
 
-/* The atoms of n runtime ids under one lock (NULL where unknown); borrowed. */
+/* The atoms of n runtime ids (NULL where unknown); borrowed. */
 void ray_sym_str_batch(const int64_t* ids, int64_t n, ray_t** out);
 
 /* Monotonic counter bumped by ray_sym_init and ray_sym_destroy.  A cache
@@ -216,6 +215,12 @@ size_t    ray_sym_test_table_size(void);
 size_t    ray_sym_test_arena_chunks(void);
 uintptr_t ray_sym_test_inited_addr(void);
 void      ray_sym_test_set_lazy_min_bytes(size_t bytes);
+/* While on, no further hash table is made, as when out of memory. */
+void      ray_sym_test_refuse_tables(bool on);
+/* fn is called by a thread interning a new name at the last moment before it
+ * publishes the name's id: whatever the id answers for must be in place by
+ * then.  NULL takes it away. */
+void      ray_sym_test_assign_gap(void (*fn)(uint32_t id));
 
 typedef struct ray_read_budget ray_read_budget_t;
 /* Loads any names a mapped symbol file still backs only by the mapping, so a

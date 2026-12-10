@@ -63,3 +63,22 @@ order -- (til 300)
 ;; a user function called from the body
 (set inner (fn [x] (count (distinct (% B (+ 1 (% x 97)))))))
 (pmap (fn [x] (inner x)) N) -- (map inner N)
+
+;; Bodies that make new symbols on the workers while other workers resolve a
+;; dotted name: the symbol table grows (past several capacities) under its
+;; lock-free readers, whose arrays must stay where they are.
+(set pcfg {a: 1 b: 2})
+(set mksym (fn [k] (+ (+ pcfg.a pcfg.b) (+ (count (as 'SYM (as 'STR (+ (* k 16) (til 16))))) (sum (% B (+ 1 (% k 97))))))))
+(pmap mksym (til 8000)) -- (map mksym (til 8000))
+(set PC (as 'SYM (concat "w" (as 'STR (til 8000)))))
+(set upsym (fn [k] (+ pcfg.b (+ (count (upper (at PC k))) (sum (% B (+ 1 (% k 89))))))))
+(pmap upsym (til 8000)) -- (map upsym (til 8000))
+
+;; Every task interns the same new names at once: a name has one id,
+;; whichever task interned it first, and a dotted one its segments.
+(set samesym (fn [k] (as 'SYM (concat "pz" (as 'STR (% k 61))))))
+(pmap samesym (til 6000)) -- (map samesym (til 6000))
+(count (distinct (pmap samesym (til 6000)))) -- 61
+(set dotsym (fn [k] (as 'SYM (concat "pq" (concat (as 'STR (% k 5)) (concat ".pm" (as 'STR (% k 97))))))))
+(pmap dotsym (til 6000)) -- (map dotsym (til 6000))
+(count (distinct (pmap dotsym (til 6000)))) -- 485

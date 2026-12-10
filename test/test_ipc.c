@@ -436,9 +436,17 @@ static test_result_t test_ipc_eval_non_string_msg(void) {
 }
 
 static test_result_t test_ipc_send_list_select_msg(void) {
+    /* The client evaluates too, so on POSIX the server is a process of its
+     * own: a runtime has one evaluating thread. */
+#if !defined(RAY_OS_WINDOWS)
+    static const char dir[] = "/tmp/ipc_list_select_srv";
+    uint16_t port = serve_server(dir);
+    TEST_ASSERT(port != 0, "server up");
+#else
     ray_test_server_t srv;
     RAY_TEST_SERVER_START(srv);
     uint16_t port = srv.port;
+#endif
 
     int64_t h = ray_ipc_connect("127.0.0.1", port, NULL, NULL, 0);
     TEST_ASSERT((h) >= (0), "h >= 0");
@@ -466,7 +474,11 @@ static test_result_t test_ipc_send_list_select_msg(void) {
     ray_release(result);
 
     ray_ipc_close(h);
+#if !defined(RAY_OS_WINDOWS)
+    serve_stop(dir);
+#else
     ray_test_server_stop(&srv);
+#endif
     PASS();
 }
 
@@ -507,9 +519,17 @@ static test_result_t test_ipc_send_compiled_lambda_msg(void) {
 }
 
 static test_result_t test_ipc_send_list_dict_arg_literal(void) {
+    /* The client evaluates too, so on POSIX the server is a process of its
+     * own: a runtime has one evaluating thread. */
+#if !defined(RAY_OS_WINDOWS)
+    static const char dir[] = "/tmp/ipc_dict_arg_srv";
+    uint16_t port = serve_server(dir);
+    TEST_ASSERT(port != 0, "server up");
+#else
     ray_test_server_t srv;
     RAY_TEST_SERVER_START(srv);
     uint16_t port = srv.port;
+#endif
 
     int64_t h = ray_ipc_connect("127.0.0.1", port, NULL, NULL, 0);
     TEST_ASSERT((h) >= (0), "h >= 0");
@@ -612,7 +632,11 @@ static test_result_t test_ipc_send_list_dict_arg_literal(void) {
     ray_release(result2);
 
     ray_ipc_close(h);
+#if !defined(RAY_OS_WINDOWS)
+    serve_stop(dir);
+#else
     ray_test_server_stop(&srv);
+#endif
     PASS();
 }
 
@@ -2314,6 +2338,37 @@ static test_result_t test_ipc_hooks_auth_narrow(void) {
  * local send.
  */
 static test_result_t test_ipc_post_delivery(void) {
+#if !defined(RAY_OS_WINDOWS)
+    /* The client evaluates the post, so the server is a process of its own:
+     * a runtime has one evaluating thread.  The value the async hook set is
+     * read back from the server with a sync request on the same handle,
+     * which also orders it after the post (TCP drains the post first). */
+    static const char dir[] = "/tmp/ipc_post_delivery_srv";
+    uint16_t port = serve_server(dir);
+    TEST_ASSERT(port != 0, "server up");
+    int64_t h = ray_ipc_connect("127.0.0.1", port, NULL, NULL, 0);
+    TEST_ASSERT((h) >= (0), "h >= 0");
+    int64_t set_ok = send_i64(h,
+        "(do (set _async_got 0) (set .ipc.on.async (fn [m] (eval (parse m)))) 1)");
+
+    char post_expr[96];
+    snprintf(post_expr, sizeof(post_expr),
+             "(.ipc.post %lld \"(set _async_got 42)\")", (long long)h);
+    ray_t* pr = ray_eval_str(post_expr);
+    bool pr_is_null = (pr == RAY_NULL_OBJ);
+    bool pr_is_err  = (pr == NULL) || RAY_IS_ERR(pr);
+    if (pr && pr != RAY_NULL_OBJ && !RAY_IS_ERR(pr)) ray_release(pr);
+
+    int64_t got = send_i64(h, "_async_got");
+    ray_ipc_close(h);
+    serve_stop(dir);
+
+    TEST_ASSERT_EQ_I(set_ok, 1);
+    TEST_ASSERT_FALSE(pr_is_err);
+    TEST_ASSERT_TRUE(pr_is_null);
+    TEST_ASSERT_EQ_I(got, 42);
+    PASS();
+#else
     const char* setup =
         "(set _async_got 0)"
         "(set .ipc.on.async (fn [m] (eval (parse m))))";
@@ -2365,6 +2420,7 @@ static test_result_t test_ipc_post_delivery(void) {
     TEST_ASSERT_EQ_I(v_got->type, -RAY_I64);
     TEST_ASSERT_EQ_I(v_got->i64, 42);
     PASS();
+#endif
 }
 
 /* ---- test_ipc_post_invalid_handle --------------------------------------- */
