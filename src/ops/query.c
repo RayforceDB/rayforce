@@ -20617,31 +20617,36 @@ static ray_t* edge_skip_walk_form(ray_t* e, ray_t* tbl, ray_t* fsk, ray_t* lsk) 
  * fallback, not the builtin's first cell (#1674).  Over `expr` as given,
  * helpers already inlined; returns the value, owned, or an error. */
 static ray_t* eval_expr_whole_column_impl(ray_t* expr, ray_t* tbl);
-static ray_t* edge_if_one_whole(ray_t* e, ray_t* tbl);
+static ray_t* edge_if_one_whole(ray_t* e, ray_t* tbl, bool tests);
 static bool if_arm_values(ray_t* a, ray_t* whole, ray_t* tbl, int64_t nrows, bool* off, int depth);
+static bool if_arms_values(ray_t* a, ray_t* tbl, int64_t nrows, bool* off, int depth);
+static bool if_tests_row_free(ray_t* a, ray_t* tbl);
 static bool if_tests_literal(ray_t* a);
+static bool edge_if_as_before(ray_t* tbl);
 static bool query_expr_effect_free(ray_t* expr);
-static bool edge_str_if_call(ray_t* e, ray_t* tbl);
-/* Is `x` an if whose tests are all literals, with an effect, and an arm
- * value off the `nrows` rows (a vector as long as the table before the
- * where:)?  It reads no column, yet first and last of it read that arm as
- * the same if without the effect does: the route of an if with an effect
- * (agg_if_one_whole, at the kept rows), not one value (#2569). */
+/* Is `x` an if whose tests read no row column and have no effect, with an
+ * effect, and an arm value off the `nrows` rows (a vector as long as the
+ * table before the where:)?  It reads no column, yet first and last of it
+ * read that arm as the same if without the effect does: the route of an if
+ * with an effect (agg_if_one_whole, at the kept rows), not one value
+ * (#2569). */
 static __attribute__((noinline, cold)) bool edge_literal_if_rows(ray_t* x, ray_t* tbl, int64_t nrows) {
     if (!x || x->type != RAY_LIST || (x->attrs & ATTR_QUOTED) || x->len < 3 || nrows <= 0 ||
-        !ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(x))[0])) || !if_tests_literal(x) ||
-        query_expr_effect_free(x)) return false;
+        !ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(x))[0]))) return false;
+    /* the arms first: most such ifs have none off the rows */
     bool off = false;
-    return if_arm_values(x, NULL, tbl, nrows, &off, 0) && off;
+    return if_arms_values(x, tbl, nrows, &off, 0) && off && if_tests_row_free(x, tbl) &&
+           !query_expr_effect_free(x);
 }
-/* Is `e` (f X), X an if whose tests are all literals?  Such an if reads no
- * column, so edge_skip_walk leaves f, yet its arm taken may be a value of
- * the rows (#2569). */
+/* Is `e` (f X), X an if?  One whose tests read no row column and have no
+ * effect reads no column, so edge_skip_walk leaves f, yet its arm taken
+ * may be a value of the rows (#2569): edge_if_one_whole reads its tests
+ * (`tests`) once its arms may be off the rows. */
 static bool edge_literal_if_call(ray_t* e) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2) return false;
     ray_t* x = ((ray_t**)ray_data(e))[1];   /* not-a-table */
     return x && x->type == RAY_LIST && !(x->attrs & ATTR_QUOTED) && x->len >= 3 &&
-           ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(x))[0])) && if_tests_literal(x);
+           ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(x))[0]));
 }
 static ray_t* eval_whole_edge_skip(ray_t* expr, ray_t* tbl) {
     ray_t* fsk = ray_fn_core_unary("first", RAY_FN_NONE, first_skip_fn);
@@ -20653,9 +20658,9 @@ static ray_t* eval_whole_edge_skip(ray_t* expr, ray_t* tbl) {
         ray_t* edged = edge_skip_walk(expr, tbl, fsk, lsk);
         /* (first|last X) the walk reads as the rows', X an if with an
          * effect: X once, its value's length checked (#2554) */
-        ray_t* one = edged && !RAY_IS_ERR(edged) && (edge_skip_call(edged) || edge_literal_if_call(expr) ||
-                                                         edge_str_if_call(expr, tbl))
-                   ? edge_if_one_whole(expr, tbl) : NULL;
+        bool skip = edged && !RAY_IS_ERR(edged) && edge_skip_call(edged);
+        ray_t* one = skip || (edged && !RAY_IS_ERR(edged) && edge_literal_if_call(expr))
+                   ? edge_if_one_whole(expr, tbl, !skip) : NULL;
         if (one) {
             ray_release(edged);
             ray_release(fsk);
@@ -22797,6 +22802,9 @@ static _Thread_local int64_t g_rowif_pre_rows = -1;
  * the rows its `where:` kept, as indices into the source table, or -1
  * (#2561). */
 static _Thread_local int64_t g_rowif_kept_id = -1;
+/* Was that source table parted?  Its first and last of an if with an
+ * effect read as before #2650 (edge_if_as_before). */
+static _Thread_local bool g_rowif_parted;
 
 static ray_t* rowif_written_vec(ray_t* arm, ray_t* tbl) {
     if (!arm || (arm->attrs & ATTR_QUOTED)) return NULL;
@@ -24465,7 +24473,17 @@ static bool rw_may_read_column(ray_t* e, ray_t* tbl, int depth) {
  * `edge` (its value read only by first or last), an atom is one cell, not
  * one per row: first and last of copies of one value are that value's. */
 static _Thread_local bool g_if_one_spread;
-static __attribute__((noinline, cold)) ray_t* select_if_one_whole(ray_t* expr, ray_t* tbl, int64_t nrows, bool edge) {
+/* Set while edge_if_one_whole reads an if that is text in every arm
+ * (if_str_judged): with `edge`, a string atom it gives is one cell, the
+ * string (#2652).  Clear, a string atom with `edge` stands as it is: first
+ * and last read its characters, as the same if without the effect does. */
+static _Thread_local bool g_edge_if_text;
+/* select_if_one_whole's answer before the spread: with *one set, `v`, the
+ * one value of another length than the rows that each row's cell would
+ * hold (if_one_spread spreads it); anything else is the answer itself. */
+static __attribute__((noinline, cold)) ray_t* select_if_one_value(ray_t* expr, ray_t* tbl, int64_t nrows, bool* one,
+                                                                  bool edge) {
+    *one = false;
     g_if_one_spread = false;
     if (if_cond_names_column(expr, tbl) || !rw_has_if(expr, tbl, 0) ||
         update_if_reads_row(expr, tbl, 0)) return NULL;
@@ -24504,6 +24522,7 @@ static __attribute__((noinline, cold)) ray_t* select_if_one_whole(ray_t* expr, r
     if (!v || RAY_IS_ERR(v) || (ray_is_atom(v) && !boxed) || row_each) {
         ray_release(recs);
         return !v ? ray_error("oom", NULL) : RAY_IS_ERR(v) || row_each ? v
+             : edge && v->type == -RAY_STR && !g_edge_if_text ? v
              : select_fallback_broadcast(v, edge && nrows > 1 ? 1 : nrows);
     }
     ray_t* body = boxed ? NULL : rw_if_taken(expr, tbl, 0, recs);
@@ -24522,7 +24541,13 @@ static __attribute__((noinline, cold)) ray_t* select_if_one_whole(ray_t* expr, r
         return ray_error("length", "select: an if with an effect gives %lld values for %lld rows",
                          (long long)len, (long long)nrows);
     }
-    /* zero rows (edge_if_one_whole only): the value in one cell, for first or last */
+    *one = true;
+    return v;
+}
+
+/* `v` standing whole in each of the `nrows` rows' cells, consumed. */
+static ray_t* if_one_spread(ray_t* v, int64_t nrows) {
+    /* zero rows: the value in one cell, for first or last */
     int64_t cells = nrows > 0 ? nrows : 1;
     ray_t* out = ray_list_new((int32_t)cells);
     if (!out) out = ray_error("oom", NULL);
@@ -24530,6 +24555,12 @@ static __attribute__((noinline, cold)) ray_t* select_if_one_whole(ray_t* expr, r
     ray_release(v);
     g_if_one_spread = !RAY_IS_ERR(out);
     return out;
+}
+
+static __attribute__((noinline, cold)) ray_t* select_if_one_whole(ray_t* expr, ray_t* tbl, int64_t nrows, bool edge) {
+    bool one = false;
+    ray_t* v = select_if_one_value(expr, tbl, nrows, &one, edge);
+    return one ? if_one_spread(v, nrows) : v;
 }
 
 /* Is `e` an `if` one of whose arms, or an arm of an `if` in an arm, is a
@@ -24692,24 +24723,28 @@ static bool if_has_arm_in_call(ray_t* e, ray_t* tbl, int depth) {
     return false;
 }
 
-static ray_t* agg_if_one_whole(ray_t* e, ray_t* tbl, int64_t nrows, bool edge);
-/* `src`, select_if_one_whole's spread of one value of another length than
- * the `nrows` rows (each row's cell holds it), released: what first or last
- * reads of that value as the same if without an effect reads it (#2554).
- * A typed vector as long as the table before a where: (`full`) is read at
- * the rows it keeps (`sel`), or as a whole when `sel` is NULL (the route
- * has no selection, as before); a list, an empty vector or no vector is
- * the value itself, for the builtin, as is one of one value, an atom's
- * spread; any other vector is the arm's length error (#1492). */
+static ray_t* agg_if_one_whole(ray_t* e, ray_t* tbl, int64_t nrows, bool* one, bool tests_free, bool edge);
+/* `v`, select_if_one_value's one value of another length than the `nrows`
+ * rows, consumed: what first (last when `last`) reads of that value as
+ * the same if without an effect reads it (#2554).  A typed vector as long
+ * as the table before a where: (`full`) is read at the rows it keeps
+ * (`sel`): the one row first or last reads, its first (last) kept row not
+ * null (rowsel_edge_row), as a vector of that one cell; or as a whole when
+ * `sel` is NULL (the route has no selection, as before).  A list, an empty
+ * vector or no vector is the value itself, for the builtin, as is one of
+ * one value, an atom's spread; any other vector is the arm's length error
+ * (#1492). */
 static ray_t* scalar_edge_keep_rows(ray_t* src, int64_t nrows, ray_t* sel);
-static __attribute__((noinline, cold)) ray_t* agg_if_edge_spread(ray_t* src, int64_t nrows, int64_t full, ray_t* sel) {
-    ray_t** cs = (ray_t**)ray_data(src);
-    ray_t* v = src->type == RAY_LIST && src->len > 0 ? cs[0] : NULL;
-    if (v) ray_retain(v);
-    ray_release(src);
+static int64_t rowsel_edge_row(ray_t* sel, ray_t* v, bool last);
+static ray_t* edge_at_row(ray_t* v, int64_t r);
+static __attribute__((noinline, cold)) ray_t* agg_if_edge_spread(ray_t* v, int64_t nrows, int64_t full, ray_t* sel, bool last) {
     if (!v) return NULL;
     if (!ray_is_vec(v) || v->type == RAY_LIST || v->len <= 1) return v;   /* one value is as an atom (#1492) */
-    if (full >= 0 && full != nrows && v->len == full) return sel ? scalar_edge_keep_rows(v, full, sel) : v;
+    if (full >= 0 && full != nrows && v->len == full) {
+        if (!sel) return v;
+        int64_t r = rowsel_edge_row(sel, v, last);
+        return r >= 0 ? edge_at_row(v, r) : scalar_edge_keep_rows(v, full, sel);
+    }
     int64_t len = v->len;
     ray_release(v);
     return ray_error("length", "select: an if with an effect gives %lld values for %lld rows",
@@ -28881,6 +28916,59 @@ static ray_t* scalar_edge_keep_rows(ray_t* src, int64_t nrows, ray_t* sel) {
     return col ? col : ray_error("oom", NULL);
 }
 
+/* The row of `v` (as long as the rows `sel` was built for) that first, or
+ * last when `last`, of its kept rows reads in a select: the first (last)
+ * kept row whose cell is not null, else the first (last) kept row, as
+ * scalar_edge_skip_nulls then the builtin read the kept cells.  -1 when
+ * `sel` keeps no row or is not of `v`'s rows: the caller compacts. */
+static int64_t rowsel_edge_row(ray_t* sel, ray_t* v, bool last) {
+    ray_rowsel_t* m = ray_rowsel_meta(sel);
+    int64_t n = m->nrows;
+    if (n != v->len || m->total_pass <= 0) return -1;
+    bool nulls = ray_vec_may_have_nulls(v);
+    if (m->total_pass == n) {                     /* every row kept */
+        for (int64_t i = 0; nulls && i < n; i++) {
+            int64_t r = last ? n - 1 - i : i;
+            if (!ray_vec_is_null(v, r)) return r;
+        }
+        return last ? n - 1 : 0;
+    }
+    const uint8_t* flags = ray_rowsel_flags(sel);
+    const uint32_t* offsets = ray_rowsel_offsets(sel);
+    const uint16_t* sidx = ray_rowsel_idx(sel);
+    uint32_t ns = m->n_segs;
+    int64_t pos = -1;                             /* the first (last) kept row */
+    for (uint32_t k = 0; k < ns; k++) {
+        uint32_t seg = last ? ns - 1 - k : k;
+        uint8_t f = flags[seg];
+        if (f == RAY_SEL_NONE) continue;
+        int64_t s0 = (int64_t)seg * RAY_MORSEL_ELEMS;
+        int64_t s1 = s0 + RAY_MORSEL_ELEMS < n ? s0 + RAY_MORSEL_ELEMS : n;
+        int64_t c = f == RAY_SEL_ALL ? s1 - s0 : (int64_t)(offsets[seg + 1] - offsets[seg]);
+        const uint16_t* sl = sidx + offsets[seg];
+        for (int64_t i = 0; i < c; i++) {
+            int64_t j = last ? c - 1 - i : i;
+            int64_t r = f == RAY_SEL_ALL ? s0 + j : s0 + sl[j];
+            if (pos < 0) pos = r;
+            if (!nulls || !ray_vec_is_null(v, r)) return r;
+        }
+    }
+    return pos;
+}
+
+/* `v` at the one row `r`: a vector of that one cell, as the kept rows
+ * hold it.  Consumes `v`. */
+static ray_t* edge_at_row(ray_t* v, int64_t r) {
+    ray_t* ix = ray_vec_new(RAY_I64, 1);
+    if (!ix || RAY_IS_ERR(ix)) { ray_release(v); return ix ? ix : ray_error("oom", NULL); }
+    ((int64_t*)ray_data(ix))[0] = r;
+    ix->len = 1;
+    ray_t* at = ray_at_fn(v, ix);
+    ray_release(ix);
+    ray_release(v);
+    return at ? at : ray_error("oom", NULL);
+}
+
 /* The per-row pass over no rows evaluates nothing and leaves an empty LIST,
  * so first/last would answer the untyped null 0Nl.  The argument evaluated
  * once over the empty columns gives its result type, as the compiled route
@@ -29052,6 +29140,7 @@ static ray_t* eval_scalar_agg_outputs(ray_t** dict_elems, int64_t dict_n,
         ray_t* agg_src_expr = query_inline_helpers(agg_elems[1], tbl);
         ray_t* src = NULL;
         bool column_free = false;
+        bool if_rows = false;   /* edge_literal_if_rows: off the column-free route */
         ray_unary_fn uf = (ray_unary_fn)(uintptr_t)fn_obj->i64;
         bool edge = uf == ray_first_fn || uf == ray_last_fn;
         bool empty_group_whole = nrows == 0 && !edge &&
@@ -29071,7 +29160,8 @@ static ray_t* eval_scalar_agg_outputs(ray_t** dict_elems, int64_t dict_n,
                 expr_reads_group_whole(agg_src_expr, tbl))
                 src = scalar_agg_rows(src, nrows);
         } else if ((expr_reads_no_column(agg_src_expr, tbl) || expr_is_free_fn_literal(agg_src_expr, tbl)) &&
-                   !(edge && edge_literal_if_rows(agg_src_expr, tbl, nrows))) {
+                   !(edge && (if_rows = edge_literal_if_rows(agg_src_expr, tbl, nrows)))) {
+        if_column_free:
             column_free = true;
             /* A source that reads no column (`(til 5)`, which the planner
              * does not lower) has one value whatever the row: a collection
@@ -29140,20 +29230,32 @@ static ray_t* eval_scalar_agg_outputs(ray_t** dict_elems, int64_t dict_n,
              * whole columns once, its taken arm's effect once, a one value
              * standing for every row, as the update and the direct call read
              * it (#2265) */
-            if (!src && !empty_whole && nrows > 0 && agg_src_expr->type == RAY_LIST && !query_expr_effect_free(agg_src_expr) &&
-                rw_has_if(agg_src_expr, tbl, 0)) {
+            /* (edge_literal_if_rows proved it has an effect, its tests
+             * free of the rows) */
+            if (!src && !empty_whole && nrows > 0 && agg_src_expr->type == RAY_LIST &&
+                (if_rows || !query_expr_effect_free(agg_src_expr)) && rw_has_if(agg_src_expr, tbl, 0)) {
                 g_if_one_spread = false;
-                src = agg_if_one_whole(agg_src_expr, tbl, nrows, false);
+                bool one = false;
+                src = agg_if_one_whole(agg_src_expr, tbl, nrows, edge ? &one : NULL, if_rows, false);
                 /* first or last of a value of another length than the rows:
                  * the arm's length error, as the same if without the effect
-                 * raises it (#1492, #2554) */
+                 * raises it (#1492, #2554); at the kept rows, the one row
+                 * read, not the value spread over the rows */
                 bool off = false;
-                if (edge && g_if_one_spread && src && !RAY_IS_ERR(src) &&
-                    ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(agg_src_expr))[0])) &&
-                    if_arm_values(agg_src_expr, NULL, tbl, -1, &off, 0))
-                    src = agg_if_edge_spread(src, nrows, src_tbl ? ray_table_nrows(src_tbl) : -1, sel);
+                if (one && ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(agg_src_expr))[0])) &&
+                    if_arms_values(agg_src_expr, tbl, -1, &off, 0))
+                    /* the rows before the where:: the source table's, or
+                     * over a parted table (no source table) the selection's */
+                    src = agg_if_edge_spread(src, nrows,
+                                             src_tbl ? ray_table_nrows(src_tbl) : sel ? ray_rowsel_meta(sel)->nrows : -1,
+                                             sel, uf == ray_last_fn);
+                else if (one) src = if_one_spread(src, nrows);
                 g_if_one_spread = false;
             }
+            /* an if edge_literal_if_rows took off the column-free route
+             * that the route of an if with an effect declines (its test
+             * not one it reads): the column-free route, the effect once */
+            if (!src && if_rows) { if_rows = false; goto if_column_free; }
             if (!src) src = rw_if_mix_err(agg_src_expr, tbl);
             if (!src) {
                 src = eval_expr_per_row_impl(agg_src_expr, tbl, nrows);
@@ -32804,14 +32906,18 @@ static ray_t* select_fallback_prereduce(ray_t* expr, void* vctx) {
 /* An aggregate's argument `e`, an if with an effect: its aggregates (the
  * conditions') reduced once over the table, then read as a select output's
  * if is (select_if_one_whole), the arm taken once (#2265).  NULL when it is
- * no such if, or an error. */
+ * no such if, or an error.  With `one`, a value to spread is not spread
+ * (select_if_one_value, *one set).  `tests_free`: the caller proved no
+ * condition refers to a row column.  `edge`: its value is read only by
+ * first or last (select_if_one_whole). */
 __attribute__((noinline, cold))
-static ray_t* agg_if_one_whole(ray_t* e, ray_t* tbl, int64_t nrows, bool edge) {
+static ray_t* agg_if_one_whole(ray_t* e, ray_t* tbl, int64_t nrows, bool* one, bool tests_free, bool edge) {
+    if (one) *one = false;
     /* only the arms the conditions take, as prereduce_if_taken reduces
      * them: an aggregate in an arm not taken is not read, its effect does
      * not run, its error is no error */
     if (!e || e->type != RAY_LIST || e->len < 3 || !ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(e))[0]))) return NULL;
-    for (int64_t j = 1; j + 1 < e->len; j += 2) {       /* each condition one value of the rows */
+    for (int64_t j = 1; !tests_free && j + 1 < e->len; j += 2) {   /* each condition one value of the rows */
         ray_t* c = ((ray_t**)ray_data(e))[j];
         if (expr_refs_row_column(c, tbl)) return NULL;
     }
@@ -32822,7 +32928,7 @@ static ray_t* agg_if_one_whole(ray_t* e, ray_t* tbl, int64_t nrows, bool edge) {
         if (red) rw_swallow(red);
         return NULL;                                /* the old route */
     }
-    ray_t* src = select_if_one_whole(red, tbl, nrows, edge);
+    ray_t* src = one ? select_if_one_value(red, tbl, nrows, one, edge) : select_if_one_whole(red, tbl, nrows, edge);
     ray_release(red);
     return src;
 }
@@ -32845,20 +32951,84 @@ static bool if_arm_sets(ray_t* e, int64_t name, int depth) {
     return false;
 }
 
+/* if_arm_sets of `whole`, an arm if_arm_values reads through: a do, an
+ * elementwise builtin or a cast by the function its head holds, so its
+ * head is no lambda and no set; only its arguments are read. */
+static bool if_arm_sets_in(ray_t* whole, int64_t name) {
+    if (whole->type != RAY_LIST || (whole->attrs & ATTR_QUOTED)) return false;
+    ray_t** es = (ray_t**)ray_data(whole);
+    for (int64_t i = 1; i < whole->len; i++) if (if_arm_sets(es[i], name, 1)) return true;
+    return false;
+}
+
+/* Does `e` bind `name` with a let, the builtin judged by the function its
+ * head holds?  The name then reads that value, not the one bound now. */
+static bool if_arm_lets(ray_t* e, int64_t name, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 32) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (e->len == 3 && h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) &&
+        es[1] && es[1]->type == -RAY_SYM && es[1]->i64 == name) {
+        ray_t* f = ray_env_get_head(h->i64);
+        if (f && f->type == RAY_BINARY && (const void*)(uintptr_t)f->i64 == (const void*)ray_let_fn) return true;
+    }
+    for (int64_t i = 0; i < e->len; i++) if (if_arm_lets(es[i], name, depth + 1)) return true;
+    return false;
+}
+
+/* Is the quoted symbol `t` a cast target of a typed vector of numbers,
+ * booleans or times, (as 'F64 G) read element by element?  Told by the
+ * type of the cast of one integer to it. */
+static bool cast_target_typed(ray_t* t) {
+    if (!t || t->type != -RAY_SYM || !(t->attrs & ATTR_QUOTED)) return false;
+    ray_t* one = ray_i64(1);
+    if (!one || RAY_IS_ERR(one)) { if (one) ray_error_free(one); return false; }
+    ray_t* r = ray_cast_fn(t, one);
+    ray_release(one);
+    if (!r) return false;
+    if (RAY_IS_ERR(r)) { rw_swallow(r); return false; }
+    int8_t ty = r->type;
+    ray_release(r);
+    return ty == -RAY_I64 || ty == -RAY_I32 || ty == -RAY_I16 || ty == -RAY_U8 || ty == -RAY_F64 ||
+           ty == -RAY_F32 || ty == -RAY_BOOL || ty == -RAY_DATE || ty == -RAY_TIME ||
+           ty == -RAY_TIMESPAN || ty == -RAY_TIMESTAMP;
+}
+
 /* The issue's form (#2554): is every arm value of the if `a` (a do's last
- * form, an inner if's arms) written as a value, a literal or a name no
- * column or local holds?  `whole` is the arm read so far, for a set of the
- * name in it.  With `nrows` >= 0, also: can one of them be a collection of
- * another length than the rows and of more than one value, so that the
- * evaluator's one pass cannot read it (a global by its length now, or set
- * in its arm)?  A call is no such value: its arm keeps the route it had. */
+ * form, an inner if's arms) written as a value: a literal, a quoted
+ * value, a name no column holds (a global or a local), or an elementwise
+ * builtin over such values and aggregates?  `whole` is the arm read so
+ * far, for a set of the name in it.  With `nrows` >= 0, also: can one of
+ * them be a collection of another length than the rows and of more than
+ * one value, so that the evaluator's one pass cannot read it (a name by
+ * its length now, or set in its arm; an elementwise call when one of its
+ * operands can)?  Any other call is no such value: its arm keeps the
+ * route it had. */
+/* Set while if_arm_values reads as before #2569's values: a global or a
+ * literal, no local, quoted value or call (edge_if_one_whole, the kept
+ * rows not at hand). */
+static _Thread_local bool g_if_arm_as_before;
+/* if_arm_values of `a`, an if by the function its head holds: its arms. */
+static bool if_arms_values(ray_t* a, ray_t* tbl, int64_t nrows, bool* off, int depth) {
+    ray_t** as = (ray_t**)ray_data(a);
+    if (a->len < 3) return false;
+    for (int64_t i = 2; i < a->len; i += 2)
+        if (!if_arm_values(as[i], as[i], tbl, nrows, off, depth + 1)) return false;
+    return (a->len & 1) == 1 || if_arm_values(as[a->len - 1], as[a->len - 1], tbl, nrows, off, depth + 1);
+}
 static bool if_arm_values(ray_t* a, ray_t* whole, ray_t* tbl, int64_t nrows, bool* off, int depth) {
     if (!a || depth > 32) return false;
     if (a->type == -RAY_SYM && !(a->attrs & ATTR_QUOTED)) {
-        if (tbl_has_col(tbl, a->i64) || ray_env_has_lexical_local(a->i64)) return false;
-        ray_t* g = ray_env_get_global(a->i64);
-        if (g && !RAY_IS_ERR(g) && (ray_is_vec(g) || g->type == RAY_LIST) && g->len != nrows && g->len > 1) *off = true;
-        if (whole && if_arm_sets(whole, a->i64, 0)) *off = true;
+        if (tbl_has_col(tbl, a->i64)) return false;
+        bool local = ray_env_has_lexical_local(a->i64);
+        if (g_if_arm_as_before && local) return false;
+        if (*off) return true;   /* already off: the name adds nothing */
+        ray_t* g = local ? ray_env_get(a->i64) : ray_env_get_global(a->i64);
+        if (((g && !RAY_IS_ERR(g) && (ray_is_vec(g) || g->type == RAY_LIST) && g->len != nrows && g->len > 1) ||
+             (whole && if_arm_sets_in(whole, a->i64))) &&
+            /* a let in the arm binds the name: its value is not the one bound now */
+            (g_if_arm_as_before || !whole || !if_arm_lets(whole, a->i64, 0)))
+            *off = true;
         return true;
     }
     if (a->type != RAY_LIST || (a->attrs & ATTR_QUOTED)) {
@@ -32868,15 +33038,41 @@ static bool if_arm_values(ray_t* a, ray_t* whole, ray_t* tbl, int64_t nrows, boo
     if (a->len == 0) return false;
     ray_t** as = (ray_t**)ray_data(a);
     const void* hf = walk_head_form(as[0]);
-    if (hf && ray_is_cond_fn(hf)) {
-        if (a->len < 3) return false;
-        for (int64_t i = 2; i < a->len; i += 2)
-            if (!if_arm_values(as[i], as[i], tbl, nrows, off, depth + 1)) return false;
-        return (a->len & 1) == 1 || if_arm_values(as[a->len - 1], as[a->len - 1], tbl, nrows, off, depth + 1);
-    }
+    if (hf && ray_is_cond_fn(hf)) return if_arms_values(a, tbl, nrows, off, depth);
     if (hf == (const void*)ray_do_fn && a->len >= 2)
         return if_arm_values(as[a->len - 1], whole ? whole : a, tbl, nrows, off, depth + 1);
-    return false;
+    ray_t* h = as[0];
+    if (g_if_arm_as_before || !h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || a->len < 2) return false;
+    /* (quote V): V, as written (#2569) */
+    if (h->i64 == ray_sym_intern("quote", 5)) {
+        if (a->len != 2 || !as[1] || as[1]->type == -RAY_SYM || as[1]->type == RAY_LIST) return false;
+        if (ray_is_vec(as[1]) && as[1]->len != nrows && as[1]->len > 1) *off = true;
+        return true;
+    }
+    /* a builtin of the core that reads its operands element by element, or
+     * (as 'T X): as long as its operands, off when one is */
+    if (query_head_col_hides(tbl, h->i64) || ray_env_has_lexical_local(h->i64) || is_agg_expr(a)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || ray_fn_own_sym(fn) < 0) return false;
+    bool cast = a->len == 3 && fn->type == RAY_BINARY && (ray_binary_fn)(uintptr_t)fn->i64 == ray_cast_fn &&
+                cast_target_typed(as[1]);
+    if (!cast && !(fn->attrs & RAY_FN_ATOMIC)) return false;
+    for (int64_t i = cast ? 2 : 1; i < a->len; i++) {
+        ray_t* o = as[i];
+        if (o && o->type == RAY_LIST && !(o->attrs & ATTR_QUOTED) && o->len > 0) {
+            if (is_agg_expr(o)) {                       /* one value: an aggregate of columns */
+                for (int64_t j = 1; j < o->len; j++) {
+                    ray_t* c = ((ray_t**)ray_data(o))[j];
+                    if (!c || c->type != -RAY_SYM || (c->attrs & ATTR_QUOTED) || !tbl_has_col(tbl, c->i64)) return false;
+                }
+                continue;
+            }
+            const void* of = walk_head_form(((ray_t**)ray_data(o))[0]);
+            if (of && (ray_is_cond_fn(of) || of == (const void*)ray_do_fn)) return false;
+        }
+        if (!if_arm_values(o, whole ? whole : a, tbl, nrows, off, depth + 1)) return false;
+    }
+    return true;
 }
 
 /* Does an arm of the if `a` (a do's whole form; through inner ifs) read as
@@ -32930,9 +33126,7 @@ static bool select_edge_if_effect(ray_t* dict) {
     return false;
 }
 
-/* Is every test of the if `a` a literal bool, true or false as written?
- * Such an if is no row if (rw_has_if), and its arm taken is read as the
- * same if without the effect reads it (#2569). */
+/* Is every test of the if `a` a literal bool, true or false as written? */
 static bool if_tests_literal(ray_t* a) {
     ray_t** as = (ray_t**)ray_data(a);   /* not-a-table */
     for (int64_t j = 1; j + 1 < a->len; j += 2)
@@ -33045,15 +33239,17 @@ static bool if_str_judged(ray_t* x, ray_t* tbl) {
     return if_fallback_may_str(x) && if_arms_str(x, NULL, tbl, 0) && if_tests_judged(x, tbl, 0);
 }
 
-/* Is `e` (f X), X an if with tests that read no row column, every test
- * and arm judged (if_str_judged)?  The arm it takes is one value,
- * a test of a global as of a literal (#2569). */
-static __attribute__((noinline, cold)) bool edge_str_if_call(ray_t* e, ray_t* tbl) {
-    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2) return false;
-    ray_t* x = ((ray_t**)ray_data(e))[1];   /* not-a-table */
-    return x && x->type == RAY_LIST && !(x->attrs & ATTR_QUOTED) && x->len >= 3 &&
-           ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(x))[0])) && if_fallback_may_str(x) &&
-           if_tests_row_free(x, tbl) && if_str_judged(x, tbl);
+/* Did a where: of the select fallback drop rows of `tbl` over a parted
+ * table, or rows whose indices it does not hold (g_rowif_kept_id: a where:
+ * with an effect)?  First and last of an if with an effect then read as
+ * before #2650: literal tests, a global or literal arm. */
+static bool edge_if_as_before(ray_t* tbl) {
+    if (g_rowif_pre_rows < 0 || !tbl || tbl->type != RAY_TABLE) return false;
+    int64_t nrows = ray_table_nrows(tbl);
+    if (g_rowif_pre_rows == nrows) return false;
+    if (g_rowif_parted) return true;
+    ray_t* kept = g_rowif_kept_id >= 0 ? ray_table_slot(tbl, g_rowif_kept_id) : NULL;
+    return !(kept && kept->type == RAY_I64 && kept->len == nrows);
 }
 
 /* `(first X)` or `(last X)`, by the function the head holds, whose X is an
@@ -33061,12 +33257,28 @@ static __attribute__((noinline, cold)) bool edge_str_if_call(ray_t* e, ray_t* tb
  * the whole table as the keyless select reads it: the arm taken once, a
  * value of the rows with its nulls skipped, and a value of another length
  * the length error the same if without the effect raises (#1492, #2554).
- * Its one value; NULL when `e` is no such call. */
+ * With `tests`, also its tests read no row column and have no effect, or,
+ * under a where: whose kept rows are not at hand (edge_if_as_before), are
+ * literals, as before (#2569).  Its one value; NULL when `e` is no such
+ * call. */
 __attribute__((noinline, cold))
-static ray_t* edge_if_one_whole(ray_t* e, ray_t* tbl) {
+static ray_t* edge_if_one_whole(ray_t* e, ray_t* tbl, bool tests) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2 || !tbl || tbl->type != RAY_TABLE) return NULL;
     int64_t nrows = ray_table_nrows(tbl);
     if (nrows < 0) return NULL;   /* zero rows: text in every arm only */
+    ray_t* arg = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+    /* the cheap test first: an if (edge_literal_if_call read it, with
+     * `tests`) whose arms may be off the rows */
+    if (!tests && (!arg || arg->type != RAY_LIST || (arg->attrs & ATTR_QUOTED) || arg->len < 3 ||
+                   !ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(arg))[0])))) return NULL;
+    bool off = false;
+    bool before = edge_if_as_before(tbl);
+    g_if_arm_as_before = before;   /* the kept rows not at hand: as before */
+    bool vals = if_arms_values(arg, tbl, nrows, &off, 0);
+    g_if_arm_as_before = false;
+    /* arms off the rows, or text in every arm (if_str_judged) */
+    bool str = false;
+    if (!vals || !((off && nrows > 0) || (str = if_str_judged(arg, tbl)))) return NULL;
     ray_t* h = ((ray_t**)ray_data(e))[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64) ||
         ray_env_has_lexical_local(h->i64)) return NULL;
@@ -33074,37 +33286,40 @@ static ray_t* edge_if_one_whole(ray_t* e, ray_t* tbl) {
     if (!fn || fn->type != RAY_UNARY) return NULL;
     ray_unary_fn uf = (ray_unary_fn)(uintptr_t)fn->i64;
     if (uf != ray_first_fn && uf != ray_last_fn) return NULL;
-    ray_t* arg = ((ray_t**)ray_data(e))[1];   /* not-a-table */
-    /* the cheap test first: an if whose arms may be off the rows */
-    if (!arg || arg->type != RAY_LIST || (arg->attrs & ATTR_QUOTED) || arg->len < 3 ||
-        !ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(arg))[0]))) return NULL;
-    bool off = false;
-    if (!if_arm_values(arg, NULL, tbl, nrows, &off, 0) || !((off && nrows > 0) || if_str_judged(arg, tbl)) ||
+    /* under such a where:, tests free of the rows only when every arm is
+     * text (if_str_judged), as #2652 reads them */
+    if ((tests && !(before ? if_tests_literal(arg) || ((str || if_str_judged(arg, tbl)) && if_tests_row_free(arg, tbl))
+                           : if_tests_row_free(arg, tbl))) ||
         query_expr_effect_free(arg) || !rw_has_if(arg, tbl, 0) || if_arm_reads_column(arg, tbl, 0)) return NULL;
+    bool one = false, last = uf == ray_last_fn;
+    /* text in every arm, also when its arms are off the rows; a nested
+     * select's restored */
+    bool text = g_edge_if_text;
+    g_edge_if_text = str || if_str_judged(arg, tbl);
+    ray_t* src = agg_if_one_whole(arg, tbl, nrows, &one, tests, true);
+    g_edge_if_text = text;
     g_if_one_spread = false;
-    ray_t* src = agg_if_one_whole(arg, tbl, nrows, true);
-    if (!src || RAY_IS_ERR(src)) { g_if_one_spread = false; return src; }
-    if (g_if_one_spread && nrows == 0) {   /* no row: its one value, kept in one cell */
-        g_if_one_spread = false;
-        ray_t* one = src->type == RAY_LIST && src->len == 1 ? ((ray_t**)ray_data(src))[0] : NULL;
-        if (one) ray_retain(one);
-        ray_release(src);
-        if (!one) return ray_error("oom", NULL);
-        src = one;
-    } else if (g_if_one_spread) {
-        g_if_one_spread = false;
-        src = agg_if_edge_spread(src, nrows, g_rowif_pre_rows, NULL);
+    if (!src || RAY_IS_ERR(src)) return src;
+    /* no row: its one value, as it stands (select_if_one_value) */
+    if (one && nrows > 0) {
+        src = agg_if_edge_spread(src, nrows, g_rowif_pre_rows, NULL, last);
         if (!src || RAY_IS_ERR(src)) return src ? src : ray_error("oom", NULL);
         /* as long as the table before the where:: its kept rows, as the
-         * same if without the effect reads it (#2561) */
+         * same if without the effect reads it (#2561); the one first or
+         * last reads, its first (last) kept row not null */
         ray_t* kept = g_rowif_kept_id >= 0 && g_rowif_pre_rows != nrows && ray_is_vec(src) &&
                       src->type != RAY_LIST && src->len == g_rowif_pre_rows
                       ? ray_table_slot(tbl, g_rowif_kept_id) : NULL;
         if (kept && kept->type == RAY_I64 && kept->len == nrows) {
-            ray_t* at = ray_at_fn(src, kept);
-            ray_release(src);
-            if (!at || RAY_IS_ERR(at)) return at ? at : ray_error("oom", NULL);
-            src = at;
+            const int64_t* ks = (const int64_t*)ray_data(kept);
+            int64_t r = last ? ks[nrows - 1] : ks[0];
+            bool nulls = ray_vec_may_have_nulls(src);
+            for (int64_t i = 0; nulls && i < nrows; i++) {
+                int64_t q = ks[last ? nrows - 1 - i : i];
+                if (q >= 0 && q < src->len && !ray_vec_is_null(src, q)) { r = q; break; }
+            }
+            src = edge_at_row(src, r);
+            if (RAY_IS_ERR(src)) return src;
         }
     }
     ray_t* v = scalar_edge_skip_nulls(src, uf == ray_last_fn);
@@ -33134,7 +33349,7 @@ static ray_t* agg_call_if_one_whole(ray_t* e, ray_t* tbl, int64_t nrows) {
     ray_t* arg = ((ray_t**)ray_data(e))[1];   /* not-a-table */
     if (!arg || arg->type != RAY_LIST || query_expr_effect_free(arg) || !rw_has_if(arg, tbl, 0)) return NULL;
     g_if_one_spread = false;
-    ray_t* src = agg_if_one_whole(arg, tbl, nrows, false);
+    ray_t* src = agg_if_one_whole(arg, tbl, nrows, NULL, false, false);
     if (!src || RAY_IS_ERR(src)) return src;
     /* a value of another length than the rows stands whole in each row's
      * cell (select_if_one_whole spread it): the aggregate is of that value,
@@ -57877,6 +58092,7 @@ by_dict_done:
                  * Materialize the filtered table first and project over it,
                  * mirroring the group-by path's materialize branch. */
                 int64_t rowif_pre_rows = where_expr && tbl && tbl->type == RAY_TABLE ? ray_table_nrows(tbl) : -1;
+                bool rowif_parted = rowif_pre_rows >= 0 && table_has_parted_columns(tbl);
                 /* the rows the where: keeps, as indices, for an output that
                  * reads a value as long as the table at them (#2561): only
                  * a where: with no effect is read again for them */
@@ -58239,8 +58455,10 @@ by_dict_done:
                     g_query_source_table = g->table;
                     int64_t prev_pre_rows = g_rowif_pre_rows;
                     int64_t prev_kept_id = g_rowif_kept_id;
+                    bool prev_parted = g_rowif_parted;
                     g_rowif_pre_rows = rowif_pre_rows;
                     g_rowif_kept_id = rowif_kept_id;
+                    g_rowif_parted = rowif_parted;
                     if (reduced && RAY_IS_ERR(reduced)) {
                         col = reduced;
                     } else if (RAY_UNLIKELY(marked != NULL)) {
@@ -58451,6 +58669,7 @@ by_dict_done:
                     g_query_source_table = prev_source;
                     g_rowif_pre_rows = prev_pre_rows;
                     g_rowif_kept_id = prev_kept_id;
+                    g_rowif_parted = prev_parted;
                     if (!col || RAY_IS_ERR(col)) {
                         ray_t* err = col ? col : ray_error("domain", "select: failed to evaluate output column expression");
                         ray_release(result);
@@ -65288,10 +65507,16 @@ static bool table_has_parted_columns(ray_t* tbl) {
     if (!tbl || RAY_IS_ERR(tbl) || tbl->type != RAY_TABLE) return false;
     int64_t ncols = ray_table_ncols(tbl);
     for (int64_t c = 0; c < ncols; c++) {
-        ray_col_meta_t m;
-        if (ray_table_col_meta_idx(tbl, c, &m) &&
-            (m.type == RAY_MAPCOMMON || RAY_IS_PARTED(m.type)))
-            return true;
+        /* a plain slot's type is its own; an encoded one's, its metadata's */
+        ray_t* s = ray_table_slot_idx(tbl, c);
+        if (!s || RAY_IS_ERR(s)) continue;
+        int8_t t = s->type;
+        if (t == RAY_ENCCOL) {
+            ray_col_meta_t m;
+            ray_col_meta_of(s, &m);
+            t = m.type;
+        }
+        if (t == RAY_MAPCOMMON || RAY_IS_PARTED(t)) return true;
     }
     return false;
 }
