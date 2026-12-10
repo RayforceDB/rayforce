@@ -8194,7 +8194,7 @@ static void reg_bind(const char* name, ray_t* obj) {
 }
 
 static void register_binary(const char* name, uint32_t attrs, ray_binary_fn fn) {
-    ray_t* obj = ray_fn_binary(name, (uint8_t)attrs, fn);
+    ray_t* obj = ray_fn_binary(name, (uint8_t)attrs, fn);   /* registered: reg_bind names it */
     reg_set_flags(name, obj, attrs);
     reg_bind(name, obj);
     ray_release(obj);
@@ -8202,7 +8202,7 @@ static void register_binary(const char* name, uint32_t attrs, ray_binary_fn fn) 
 
 /* Register binary with a DAG opcode for vectorized execution */
 static void register_binary_op(const char* name, uint32_t attrs, ray_binary_fn fn, uint16_t opcode) {
-    ray_t* obj = ray_fn_binary(name, (uint8_t)attrs, fn);
+    ray_t* obj = ray_fn_binary(name, (uint8_t)attrs, fn);   /* registered: reg_bind names it */
     RAY_FN_SET_OPCODE(obj, opcode);
     reg_set_flags(name, obj, attrs);
     reg_bind(name, obj);
@@ -8210,14 +8210,14 @@ static void register_binary_op(const char* name, uint32_t attrs, ray_binary_fn f
 }
 
 static void register_unary(const char* name, uint32_t attrs, ray_unary_fn fn) {
-    ray_t* obj = ray_fn_unary(name, (uint8_t)attrs, fn);
+    ray_t* obj = ray_fn_unary(name, (uint8_t)attrs, fn);   /* registered: reg_bind names it */
     reg_set_flags(name, obj, attrs);
     reg_bind(name, obj);
     ray_release(obj);
 }
 
 static void register_unary_op(const char* name, uint32_t attrs, ray_unary_fn fn, uint16_t opcode) {
-    ray_t* obj = ray_fn_unary(name, (uint8_t)attrs, fn);
+    ray_t* obj = ray_fn_unary(name, (uint8_t)attrs, fn);   /* registered: reg_bind names it */
     RAY_FN_SET_OPCODE(obj, opcode);
     reg_set_flags(name, obj, attrs);
     reg_bind(name, obj);
@@ -8225,7 +8225,7 @@ static void register_unary_op(const char* name, uint32_t attrs, ray_unary_fn fn,
 }
 
 static void register_vary(const char* name, uint32_t attrs, ray_vary_fn fn) {
-    ray_t* obj = ray_fn_vary(name, (uint8_t)attrs, fn);
+    ray_t* obj = ray_fn_vary(name, (uint8_t)attrs, fn);   /* registered: reg_bind names it */
     reg_set_flags(name, obj, attrs);
     reg_bind(name, obj);
     ray_release(obj);
@@ -8513,7 +8513,7 @@ static void ray_register_builtins(void) {
      * function a query's evaluator calls for a clause the planner
      * declines, the kernel the planned OP_ILIKE runs (#1970). */
     {
-        ray_t* obj = ray_fn_binary("ilike", RAY_FN_NONE, ray_ilike_fn);
+        ray_t* obj = ray_fn_binary("ilike", RAY_FN_NONE, ray_ilike_fn);   /* registered: named below */
         reg_check(obj && !RAY_IS_ERR(obj), "ilike", "out of memory");
         reg_set_flags("ilike", obj, RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_ILIKE));
         ray_fn_set_own_sym(obj, ray_sym_intern("ilike", 5));
