@@ -8329,6 +8329,10 @@ static ray_t* query_lead_walk(ray_t* expr, ray_t* tbl,
 /* Set while an update inlines its helpers: a literal symbol it hands a
  * named helper is that symbol, as in the direct call (#2155) */
 static _Thread_local bool g_inline_arg_syms;
+/* Set while a lambda written in place is read as the named helper with
+ * its body (select_literal_named_col, #2214): its body is walked as a
+ * named helper's, so a free table it reads leaves the call as written */
+static _Thread_local bool g_literal_as_named;
 
 static inline __attribute__((always_inline))
 ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
@@ -8458,6 +8462,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
                 leads = head + 2;
                 nleads = es[0]->len - 3;
             }
+            named = g_literal_as_named;
         }
     }
     ray_t* out = ray_list_new(expr->len);
@@ -46003,6 +46008,11 @@ static bool expr_one_value(ray_t* e, ray_t* tbl, int depth) {
                  !lambda_value_rows(((ray_t**)ray_data(xh))[xh->len - 1], ((ray_t**)ray_data(xh))[1] /* not-a-table */, tbl,
                                     (ray_t**)ray_data(xh) + 2, xh->len - 3, 0) &&
                  !lambda_enlist_one(((ray_t**)ray_data(xh))[1] /* not-a-table */, (ray_t**)ray_data(xh) + 2, xh->len - 2, tbl);
+        /* read as the named helper (#2214), a frame that rebinds a call's
+         * head is read by its folds, as that helper's */
+        if (RAY_UNLIKELY(!r && g_literal_as_named) && xh && xh->type == RAY_LIST && head_is_fn_literal(xh) &&
+            lambda_rebinds_head(((ray_t**)ray_data(xh))[1] /* not-a-table */, (ray_t**)ray_data(xh) + 2, xh->len - 2))
+            r = lambda_body_folds(xh, tbl, 0);
         /* not inlined, one value only by its body's fold: placed by the
          * value its call gives, as the named helper's is (#2497) */
         if (r && xh && xh->type == RAY_LIST) g_one_by_fold = true;
@@ -46193,9 +46203,11 @@ static bool expr_inplace_reads_row_column(ray_t* e, ray_t* tbl, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
     /* only a lambda written in place: any other computed head as before */
     if (es[0] && es[0]->type == RAY_LIST && !head_is_fn_literal(es[0])) return false;
-    /* one whose frame rebinds a call's head: as before (#2419) */
+    /* one whose frame rebinds a call's head: as before (#2419), save
+     * read as the named helper, whose argument it reads (#2214) */
     if (es[0] && es[0]->type == RAY_LIST &&
-        lambda_rebinds_head(((ray_t**)ray_data(es[0]))[1] /* not-a-table */, (ray_t**)ray_data(es[0]) + 2, es[0]->len - 2))
+        lambda_rebinds_head(((ray_t**)ray_data(es[0]))[1] /* not-a-table */, (ray_t**)ray_data(es[0]) + 2, es[0]->len - 2) &&
+        !g_literal_as_named)
         return false;
     for (int64_t i = 1; i < e->len; i++)
         if (expr_refs_row_column(es[i], tbl) || expr_inplace_reads_row_column(es[i], tbl, depth + 1)) return true;
@@ -46211,6 +46223,137 @@ static bool helper_reads_group_whole(ray_t* e, ray_t* tbl) {
                (expr_reads_group_whole(x, tbl) || (query_expr_has_helper(x) && lambda_body_folds(x, tbl, 0)));
     ray_release(x);
     return hit;
+}
+
+/* Does `e`, a part of the body of a lambda with the parameters `ps` and
+ * the statements `st[0..ns)`, read a name the walk of a named helper's
+ * body cannot write in place, so that it calls that helper: a global that
+ * holds no atom or vector (a table, a dict, a function passed as a value),
+ * a dotted name, a name bound nowhere, or a call through the lambda's own
+ * frame?  A syntactic test, no head resolved: true may still find
+ * nothing, and a quoted form's text counts. */
+static bool lit_reads_kept(ray_t* e, ray_t* ps, ray_t** st, int64_t ns, ray_t* tbl, int depth);
+static bool lit_body_reads_kept(ray_t* f, ray_t* tbl, int depth) {
+    ray_t** fs = (ray_t**)ray_data(f);
+    for (int64_t i = 2; i < f->len; i++)
+        if (lit_reads_kept(fs[i], fs[1] /* not-a-table */, fs + 2, f->len - 2, tbl, depth + 1)) return true;
+    return false;
+}
+static bool lit_reads_kept(ray_t* e, ray_t* ps, ray_t** st, int64_t ns, ray_t* tbl, int depth) {
+    if (!e || depth > 32) return e != NULL;
+    if (e->attrs & ATTR_QUOTED) return false;
+    if (e->type == -RAY_SYM) {
+        if (frame_may_bind(ps, st, ns, e->i64)) return false;
+        if (ray_sym_is_dotted(e->i64)) return true;
+        if (tbl_has_col(tbl, e->i64)) return false;
+        ray_t* g = ray_env_get_global(e->i64);
+        return g ? !(ray_is_atom(g) || ray_is_vec(g)) : !query_sym_is_null_keyword(e->i64);
+    }
+    if (e->type != RAY_LIST || e->len == 0) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    /* a lambda written here is read in this frame: its parameters, bound
+     * nowhere here, count */
+    if (es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)) {
+        if (frame_may_bind(ps, st, ns, es[0]->i64)) return true;
+    } else if (lit_reads_kept(es[0], ps, st, ns, tbl, depth + 1)) return true;
+    for (int64_t i = 1; i < e->len; i++)
+        if (lit_reads_kept(es[i], ps, st, ns, tbl, depth + 1)) return true;
+    return false;
+}
+
+/* Does `e` call a list written as its head, ((h p ..) ..), the way a
+ * lambda written in place is called, whose frame rebinds a call's head or
+ * whose body reads a name lit_reads_kept finds?  No head is resolved: a
+ * quoted form and a lambda's body are read too, and parameters that are no
+ * symbol vector count, so true may still find nothing. */
+static bool lit_scan_kept(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || depth > 32 || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (h && h->type == RAY_LIST && !(h->attrs & ATTR_QUOTED) && h->len >= 3) {
+        ray_t* ps = ((ray_t**)ray_data(h))[1];   /* not-a-table */
+        if (!ps || (ps->type != RAY_SYM && ray_len(ps) > 0)) return true;
+        if (lambda_rebinds_head(ps, (ray_t**)ray_data(h) + 2, h->len - 2) || lit_body_reads_kept(h, tbl, 0)) return true;
+    } else if (lit_scan_kept(h, tbl, depth + 1)) return true;
+    for (int64_t i = 1; i < e->len; i++)
+        if (lit_scan_kept(es[i], tbl, depth + 1)) return true;
+    return false;
+}
+
+/* The calls of a lambda written in place in `e`, ((fn ..) ..), outside a
+ * quoted form and a lambda's body; `reb`, when given, is set where such a
+ * lambda's frame rebinds a call's head. */
+static int fn_literal_calls(ray_t* e, bool* reb, int depth) {
+    if (!e || depth > 32 || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return 0;
+    ray_t** es = (ray_t**)ray_data(e);
+    /* a lambda's body, a quoted form: no call */
+    if (es[0] && es[0]->type == -RAY_SYM) {
+        const void* f = walk_head_form(es[0]);
+        if (f == (const void*)ray_quote_fn || f == (const void*)ray_fn) return 0;
+    }
+    int n = 0;
+    if (head_is_fn_literal(es[0])) {
+        n++;
+        if (reb && lambda_rebinds_head(((ray_t**)ray_data(es[0]))[1] /* not-a-table */, (ray_t**)ray_data(es[0]) + 2,
+                                       es[0]->len - 2))
+            *reb = true;
+    }
+    for (int64_t i = 1; i < e->len; i++) n += fn_literal_calls(es[i], reb, depth + 1);
+    return n;
+}
+
+/* An output, after one that keeps the rows, calling a lambda written in
+ * place that the inliner wrote into the query: read as the same lambda
+ * bound to a name and called (#2214), one value only by a fold or an at in
+ * its body, its value once over the (kept) rows is its column when that is
+ * a typed vector as long as them, as that helper's is (#2497).  NULL
+ * otherwise: the output keeps its route. */
+static ray_t* select_literal_named_col(ray_t* e, ray_t* tbl, int64_t nrows) {
+    if (!query_expr_effect_free_over(e, tbl)) return NULL;
+    /* its value first: one of any other length or shape keeps the route,
+     * the reading below not made */
+    ray_t* col = eval_expr_whole_column_impl(e, tbl);
+    if (!col || RAY_IS_ERR(col) || !ray_is_vec(col) || ray_len(col) != nrows) {
+        /* cancel and oom are the select's; any other error is the
+         * probe's, dropped with the trace and VM state it left */
+        if (col && RAY_IS_ERR(col) && (strcmp(ray_err_code(col), "cancel") == 0 || strcmp(ray_err_code(col), "oom") == 0))
+            return col;
+        if (col) { if (RAY_IS_ERR(col)) rw_swallow(col); else ray_release(col); }
+        return NULL;
+    }
+    bool was = g_literal_as_named, fold_was = g_one_by_fold;
+    g_literal_as_named = true;
+    ray_t* x = query_inline_helpers(e, tbl);
+    bool ok = false;
+    if (x && !RAY_IS_ERR(x)) {
+        g_one_by_fold = false;
+        ok = fn_literal_calls(x, NULL, 0) > 0 && helper_reads_group_whole(x, tbl) &&
+             expr_one_value(x, tbl, 0) && g_one_by_fold;
+    }
+    g_one_by_fold = fold_was;
+    g_literal_as_named = was;
+    if (x) { if (RAY_IS_ERR(x)) ray_error_free(x); else ray_release(x); }
+    if (ok) return col;
+    ray_release(col);
+    return NULL;
+}
+
+/* The output `d` (the expression a closure's mark stands for, `marked`,
+ * when it is marked), written as `expanded`, read over `tbl` (`src` its
+ * source schema, `eval_tbl` the table it is evaluated over): when its text
+ * calls a lambda written in place that the inliner wrote into `expanded`,
+ * or one whose frame rebinds a call's head, and that body folds or
+ * indexes, the column select_literal_named_col gives; else NULL.  No head
+ * is resolved before the scan, which passes most. */
+__attribute__((noinline))
+static ray_t* select_literal_col(ray_t* marked, ray_t* d, ray_t* expanded, ray_t* tbl, ray_t* src, ray_t* eval_tbl,
+                                 int64_t nrows) {
+    ray_t* e = marked ? marked : d;
+    if (!lit_scan_kept(e, src, 0)) return NULL;
+    bool reb = false;
+    int nlit = fn_literal_calls(e, &reb, 0);
+    if (nlit == 0 || !(reb || fn_literal_calls(expanded, NULL, 0) < nlit) || !lambda_body_folds(e, tbl, 0)) return NULL;
+    return select_literal_named_col(e, eval_tbl, nrows);
 }
 
 /* Does the text of `e` name an aggregate (called, or passed as a value), a
@@ -57119,6 +57262,7 @@ by_dict_done:
                 int64_t n_scalars = 0;
                 uint64_t helper_one_mask = 0;   /* outputs found one value */
                 uint64_t by_value_mask = 0;     /* ... only by a helper's fold: placed by value */
+                int64_t first_row_i = -1;       /* the first output that keeps the rows */
                 for (int64_t i = 0; i + 1 < dict_n && !any_row_proj; i += 2) {
                     int64_t kid = dict_elems[i]->i64;
                     if (kid == from_id || kid == where_id || kid == by_id ||
@@ -57147,6 +57291,7 @@ by_dict_done:
                     if (helper_one && i / 2 < 64) helper_one_mask |= 1ull << (i / 2);
                     if (g_one_by_fold && !any_row_proj && i / 2 < 64) by_value_mask |= 1ull << (i / 2);
                     g_one_by_fold = false;
+                    if (any_row_proj) first_row_i = i;
                     if (!any_row_proj) scalars[n_scalars++] = kid;
                 }
                 scratch_free(scal_hdr);
@@ -57439,7 +57584,15 @@ by_dict_done:
                             if (!whole_verb && expr->type == RAY_LIST && collection_call_reads_no_row(expr, eval_tbl))
                                 coll_whole = collection_call_alone(expr, eval_tbl, dict_elems, dict_n, i);
                             if (coll_whole) whole_verb = 1;
-                            col = select_fallback_passthrough_col(expr, eval_tbl, nrows);
+                            /* a lambda written in place that the inliner wrote
+                             * into the query, past the first output that keeps
+                             * the rows: read as the named helper is (#2214) */
+                            col = RAY_UNLIKELY(has_helper && first_row_i >= 0 && i > first_row_i) && nrows > 0 &&
+                                  (out_len < 0 || out_len == nrows) && !reduced && !expr_in && !if_cell && !expanded_src
+                                ? select_literal_col(user_fn ? closure_out(dict_elems[i + 1]) : NULL, dict_elems[i + 1], expanded,
+                                                     tbl, g->table, eval_tbl, nrows)
+                                : NULL;
+                            if (!col) col = select_fallback_passthrough_col(expr, eval_tbl, nrows);
                             if (!col && if_cell) {
                                 col = cell_r == 1 ? cell_col : select_if_cell(expr, eval_tbl, nrows);
                                 cell_col = NULL;
@@ -57491,8 +57644,21 @@ by_dict_done:
                                 bool gwhole = expr_reads_group_whole(expr, eval_tbl) ||
                                               helper_reads_group_whole(expr, eval_tbl);
                                 bool boxed = false;
-                                if (whole_verb && gwhole && col && !RAY_IS_ERR(col) && !ray_is_atom(col) &&
-                                    expr_one_value(expr, eval_tbl, 0)) {
+                                g_one_by_fold = false;
+                                bool one_whole = whole_verb && gwhole && col && !RAY_IS_ERR(col) && !ray_is_atom(col) &&
+                                                 expr_one_value(expr, eval_tbl, 0);
+                                /* one value only by a fold in a helper's
+                                 * body, past the first output that keeps
+                                 * the rows, where the first pass does not
+                                 * read it: a typed vector as long as the
+                                 * rows, beside no output of another length,
+                                 * is the column, as before that output
+                                 * (#2497); a list stays one cell */
+                                bool fold_rows = one_whole && g_one_by_fold && any_row_proj && nrows > 0 &&
+                                                 ray_is_vec(col) && ray_len(col) == nrows &&
+                                                 (out_len < 0 || out_len == nrows);
+                                g_one_by_fold = false;
+                                if (one_whole && !fold_rows) {
                                     boxed = true;
                                     ray_t* cell = ray_list_new(1);
                                     if (cell && !RAY_IS_ERR(cell)) cell = ray_list_append_take(cell, col);
@@ -57507,6 +57673,7 @@ by_dict_done:
                                     (ray_is_atom(col) ||
                                      (gwhole && col->type == RAY_LIST && col->len == 1 &&
                                       expr_one_value(expr, eval_tbl, 0)));
+                                g_one_by_fold = false;
                                 /* a helper whose value is one value of the
                                  * rows, as its body written inline: a
                                  * collection (top, bot) is one cell */
