@@ -1353,11 +1353,17 @@ a column of indexes), and an aggregate inside a call such as
   `(fn [x] (+ x T2.a))` ([#2560](https://github.com/RayforceDB/rayforce/issues/2560)).
   The walk of a dotted name reads the container's member first and calls
   a function of that name only when there is no such member, so `P.count`
-  over a table with a `count` column is that column.  A helper whose
-  dotted name has a segment past the first named like a global function,
-  or a parameter or `let` of its body, or that ends in an accessor such as
-  `T2.a.neg`, keeps the row-by-row call in a keyless select
-  ([#2574](https://github.com/RayforceDB/rayforce/issues/2574));
+  over a table with a `count` column is that column.  Such a helper is
+  called once too: `(fn [x] (+ x P.count))`, and one whose member is
+  named like a parameter or `let` of its body, or is followed by an
+  accessor, `(fn [x] (+ x T2.a.neg))` as `(neg (at T2 'a))`, when the
+  planner can tell the head's value (a global that neither the helper nor
+  a lambda it is written in binds, as a parameter or with a `let` before
+  or after the read) and the query's table has no column of the head's
+  name
+  ([#2574](https://github.com/RayforceDB/rayforce/issues/2574)); a segment
+  that is an accessor of the head itself, `d.dd`, keeps the row-by-row
+  call;
   over no rows the output has no rows, as before;
 - `update` with `by:`, the group, its answer written back to its rows;
   `update` with `where:`, the kept rows, written back to them.

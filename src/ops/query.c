@@ -12601,8 +12601,8 @@ static bool calls_hidden_alias(ray_t* e, ray_t** elems, int64_t n) {
  * per row (#2166).  Only a helper whose one statement calls enlist is
  * written in place to tell; one with lets before it, by lambda_enlist_one. */
 static bool lambda_value_one(ray_t* v, ray_t* ps, ray_t* tbl, ray_t** st, int64_t ns, int depth);
-static bool lambda_body_folds(ray_t* e, int depth);
-static bool lambda_body_folds_in(ray_t* e, ray_t* ps, ray_t** st, int64_t ns, bool stmts, int depth);
+static bool lambda_body_folds(ray_t* e, ray_t* tbl, int depth);
+static bool lambda_body_folds_in(ray_t* e, ray_t* ps, ray_t** st, int64_t ns, bool stmts, ray_t* tbl, int depth);
 static bool lambda_frame_binds(int64_t id, ray_t* ps, ray_t** st, int64_t ns);
 static bool lambda_rebinds_head(ray_t* ps, ray_t** st, int64_t ns);
 /* Is each operand of the enlist `x` one value of the rows, a fold or an at
@@ -12637,7 +12637,7 @@ static bool lambda_enlist_one(ray_t* ps, ray_t** st, int64_t ns, ray_t* tbl) {
     ray_t* body = st[ns - 1];
     bool folds = false;
     for (int64_t j = 0; j < ns && !folds; j++)
-        folds = lambda_body_folds_in(j + 1 < ns ? ((ray_t**)ray_data(st[j]))[2] : body, ps, st, ns, false, 0);
+        folds = lambda_body_folds_in(j + 1 < ns ? ((ray_t**)ray_data(st[j]))[2] : body, ps, st, ns, false, tbl, 0);
     if (!folds || body->len != 2) return false;   /* one operand: one element */
     for (int64_t k = 1; k < body->len; k++)
         if (!lambda_value_one(((ray_t**)ray_data(body))[k], ps, tbl, st, ns - 1, 0)) return false;
@@ -45605,7 +45605,7 @@ static bool expr_group_scalar(ray_t* e, ray_t* tbl) {
 }
 
 static bool helper_reads_group_whole(ray_t* e, ray_t* tbl);
-static bool lambda_body_folds(ray_t* e, int depth);
+static bool lambda_body_folds(ray_t* e, ray_t* tbl, int depth);
 /* Is the computed head `h` a lambda written in place, (fn ..), by the
  * function the name holds? */
 static bool head_is_fn_literal(ray_t* h) {
@@ -45804,7 +45804,7 @@ static bool expr_one_value(ray_t* e, ray_t* tbl, int depth) {
         if (!x || RAY_IS_ERR(x)) { if (x && RAY_IS_ERR(x)) ray_error_free(x); return false; }
         ray_t* xh = x->type == RAY_LIST && x->len > 0 ? ((ray_t**)ray_data(x))[0] : NULL;
         bool r = !xh || xh->type != RAY_LIST ? expr_one_value(x, tbl, depth + 1)
-               : head_is_fn_literal(xh) && lambda_body_folds(xh, 0) &&
+               : head_is_fn_literal(xh) && lambda_body_folds(xh, tbl, 0) &&
                  !lambda_rebinds_head(((ray_t**)ray_data(xh))[1] /* not-a-table */, (ray_t**)ray_data(xh) + 2, xh->len - 2) &&
                  !lambda_value_rows(((ray_t**)ray_data(xh))[xh->len - 1], ((ray_t**)ray_data(xh))[1] /* not-a-table */, tbl,
                                     (ray_t**)ray_data(xh) + 2, xh->len - 3, 0) &&
@@ -45829,9 +45829,9 @@ static bool expr_one_value(ray_t* e, ray_t* tbl, int depth) {
         /* a body whose frame rebinds a call's head: as before, by its folds */
         bool rebinds = body && body->type == RAY_LIST && lambda_rebinds_head(LAMBDA_PARAMS(fn), (ray_t**)ray_data(body), body->len);
         bool r = !same ? expr_one_value(x, tbl, depth + 1)
-               : rebinds ? lambda_body_folds_in(body, LAMBDA_PARAMS(fn), (ray_t**)ray_data(body), body->len, true, 0)
+               : rebinds ? lambda_body_folds_in(body, LAMBDA_PARAMS(fn), (ray_t**)ray_data(body), body->len, true, tbl, 0)
                : body && body->type == RAY_LIST && body->len > 0 &&
-                 lambda_body_folds_in(body, LAMBDA_PARAMS(fn), (ray_t**)ray_data(body), body->len, true, 0) &&
+                 lambda_body_folds_in(body, LAMBDA_PARAMS(fn), (ray_t**)ray_data(body), body->len, true, tbl, 0) &&
                  !lambda_value_rows(((ray_t**)ray_data(body))[body->len - 1], LAMBDA_PARAMS(fn), tbl, (ray_t**)ray_data(body),
                                     body->len - 1, 0) &&
                  !lambda_enlist_one(LAMBDA_PARAMS(fn), (ray_t**)ray_data(body), body->len, tbl);
@@ -45876,32 +45876,73 @@ static bool expr_reads_group_whole(ray_t* e, ray_t* tbl) {
 static bool body_lets_name(ray_t* e, int64_t id, int depth) {
     if (!e || depth > 16 || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return depth > 16;
     ray_t** es = (ray_t**)ray_data(e);
-    if (e->len == 3 && walk_head_form(es[0]) == (const void*)ray_let_fn &&
-        es[1] && es[1]->type == -RAY_SYM && es[1]->i64 == id) return true;
+    if (e->len == 3 && es[1] && es[1]->type == -RAY_SYM && es[1]->i64 == id &&
+        walk_head_form(es[0]) == (const void*)ray_let_fn) return true;
     for (int64_t i = 0; i < e->len; i++)
         if (body_lets_name(es[i], id, depth + 1)) return true;
     return false;
 }
+/* Is `id` named like a function, or like a parameter or a `let` of the
+ * lambda with the parameters `ps` and the statements `st[0..ns)`: a
+ * segment the walk calls where the container holds no such member? */
+static bool seg_may_call(int64_t id, ray_t* ps, ray_t** st, int64_t ns) {
+    for (int64_t k = 0; ps && ps->type == RAY_SYM && k < ps->len; k++)
+        if (sym_cell_runtime_id(ps, k) == id) return true;
+    for (int64_t k = 0; k < ns; k++)
+        if (body_lets_name(st[k], id, 0)) return true;
+    ray_t* g = ray_env_get_global(id);
+    return g && g->type >= RAY_LAMBDA && g->type <= RAY_VARY;
+}
+/* The frames of the lambdas written in place around the one being read,
+ * innermost first: a lambda written in a lambda reads its names there. */
+typedef struct dotted_frame {
+    ray_t*                     ps;
+    ray_t**                    st;
+    int64_t                    ns;
+    const struct dotted_frame* up;
+} dotted_frame_t;
+static RAY_TLS const dotted_frame_t* t_dotted_outer;
+/* Can the lambda with the parameters `ps` and the statements `st[0..ns)`
+ * bind `id`: a parameter, or a `let` in any statement, before or after
+ * the read? */
+static bool frame_may_bind(ray_t* ps, ray_t** st, int64_t ns, int64_t id) {
+    if (ps && ps->type != RAY_SYM && ray_len(ps) > 0) return true;
+    for (int64_t k = 0; ps && ps->type == RAY_SYM && k < ps->len; k++)
+        if (sym_cell_runtime_id(ps, k) == id) return true;
+    for (int64_t k = 0; k < ns; k++)
+        if (body_lets_name(st[k], id, 0)) return true;
+    return false;
+}
+/* The table or dict the head `id` of a dotted name holds when the
+ * planner can tell it: a global that neither the lambda read nor one
+ * around it can bind; NULL when one can, when a column of `tbl` hides
+ * the name, or for any other value. */
+static ray_t* dotted_head_value(int64_t id, ray_t* ps, ray_t** st, int64_t ns, ray_t* tbl) {
+    if (frame_may_bind(ps, st, ns, id)) return NULL;
+    for (const dotted_frame_t* f = t_dotted_outer; f; f = f->up)
+        if (frame_may_bind(f->ps, f->st, f->ns, id)) return NULL;
+    ray_t* v = ray_env_get_global(id);
+    if (!v || RAY_IS_ERR(v) || (v->type != RAY_TABLE && v->type != RAY_DICT)) return NULL;
+    return tbl && tbl_has_col(tbl, id) ? NULL : v;
+}
 /* Is the dotted name `id`, read in a lambda with the parameters `ps` and
- * the statements `st[0..ns)`, the chain of at's it spells, (at (at h 'a)
- * 'b) for h.a.b: no segment past the first named like a function (the
- * walk calls one where the container holds no such member, `d.dd`), nor
- * like a parameter or a `let` of the lambda (#2559)?  Such a name is not
- * counted, even where the container holds the member (#2574). */
-static bool dotted_reads_members(int64_t id, ray_t* ps, ray_t** st, int64_t ns) {
+ * the statements `st[0..ns)`, an at of the head's member first, (at h 'a)
+ * for h.a and inside (neg (at h 'a)) for h.a.neg?  The walk reads the
+ * container's member before it calls a segment, so the first segment
+ * past the head is a member read when it is named like no function,
+ * parameter or `let` (#2559), or when the head's value, as the planner
+ * can tell it, holds a member of that name (#2574): P.count over a table
+ * with a count column.  The segments after it read members or call
+ * accessors of what it gives, either way inside that at. */
+static bool dotted_reads_members(int64_t id, ray_t* ps, ray_t** st, int64_t ns, ray_t* tbl) {
     const int64_t* segs;
     int n = ray_sym_segs(id, &segs);
     if (n < 2) return false;
     if (ps && ps->type != RAY_SYM && ray_len(ps) > 0) return false;   /* parameters not read as names */
-    for (int i = 1; i < n; i++) {
-        for (int64_t k = 0; ps && ps->type == RAY_SYM && k < ps->len; k++)
-            if (sym_cell_runtime_id(ps, k) == segs[i]) return false;
-        for (int64_t k = 0; k < ns; k++)
-            if (body_lets_name(st[k], segs[i], 0)) return false;
-        ray_t* g = ray_env_get_global(segs[i]);
-        if (g && g->type >= RAY_LAMBDA && g->type <= RAY_VARY) return false;
-    }
-    return true;
+    if (!seg_may_call(segs[1], ps, st, ns)) return true;
+    ray_t* h = dotted_head_value(segs[0], ps, st, ns, tbl);
+    if (!h) return false;
+    return h->type == RAY_TABLE ? tbl_has_col(h, segs[1]) : ray_dict_find_sym(h, segs[1]) >= 0;
 }
 /* Does `e` call a helper -- inlined, or by its body when it cannot be --
  * that folds or indexes with at a value given it from a column: a helper
@@ -45912,32 +45953,43 @@ static bool dotted_reads_members(int64_t id, ray_t* ps, ray_t** st, int64_t ns) 
  * called by name or one written in place (#2549: the two read alike).
  * Outside a lambda (st NULL) a dotted name is read as before, not as a
  * fold. */
-static bool lambda_body_folds_in(ray_t* e, ray_t* ps, ray_t** st, int64_t ns, bool stmts, int depth) {
+static bool lambda_body_folds_in(ray_t* e, ray_t* ps, ray_t** st, int64_t ns, bool stmts, ray_t* tbl, int depth) {
     if (!e || depth > 16 || (e->attrs & ATTR_QUOTED)) return false;
-    if (e->type == -RAY_SYM) return st && ray_sym_is_dotted(e->i64) && dotted_reads_members(e->i64, ps, st, ns);
+    if (e->type == -RAY_SYM) return st && ray_sym_is_dotted(e->i64) && dotted_reads_members(e->i64, ps, st, ns, tbl);
     if (e->type != RAY_LIST || e->len == 0) return false;
     if (call_is_fold_or_at(e)) return true;
     ray_t** es = (ray_t**)ray_data(e);
     if (!stmts && head_is_fn_literal(e)) {
         /* a lambda written here: its statements, read in its own frame (a
-         * body's statements are no literal, though the first be `fn`) */
-        for (int64_t i = 2; i < e->len; i++)
-            if (lambda_body_folds_in(es[i], es[1], es + 2, e->len - 2, false, depth + 1)) return true;
-        return false;
+         * body's statements are no literal, though the first be `fn`),
+         * inside the frame it is written in, if any */
+        const dotted_frame_t* was = t_dotted_outer;
+        dotted_frame_t here = { ps, st, ns, was };
+        if (st) t_dotted_outer = &here;
+        bool r = false;
+        for (int64_t i = 2; i < e->len && !r; i++)
+            r = lambda_body_folds_in(es[i], es[1], es + 2, e->len - 2, false, tbl, depth + 1);
+        t_dotted_outer = was;
+        return r;
     }
     if (es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)) {
         ray_t* fn = ray_env_get_global(es[0]->i64);
         ray_t* fb = fn && fn->type == RAY_LAMBDA ? QBODY(fn) : NULL;
-        if (fb && lambda_body_folds_in(fb, LAMBDA_PARAMS(fn), fb->type == RAY_LIST ? (ray_t**)ray_data(fb) : NULL,
-                                       fb->type == RAY_LIST ? fb->len : 0, true, depth + 1)) return true;
+        /* a helper called by name reads its names in its own frame only */
+        const dotted_frame_t* was = t_dotted_outer;
+        t_dotted_outer = NULL;
+        bool r = fb && lambda_body_folds_in(fb, LAMBDA_PARAMS(fn), fb->type == RAY_LIST ? (ray_t**)ray_data(fb) : NULL,
+                                            fb->type == RAY_LIST ? fb->len : 0, true, tbl, depth + 1);
+        t_dotted_outer = was;
+        if (r) return true;
     }
     /* a call's head is no value read: `ns.f` called is not a member read;
      * a body's first statement is */
     for (int64_t i = !stmts && es[0] && es[0]->type == -RAY_SYM ? 1 : 0; i < e->len; i++)
-        if (lambda_body_folds_in(es[i], ps, st, ns, false, depth + 1)) return true;
+        if (lambda_body_folds_in(es[i], ps, st, ns, false, tbl, depth + 1)) return true;
     return false;
 }
-static bool lambda_body_folds(ray_t* e, int depth) { return lambda_body_folds_in(e, NULL, NULL, 0, false, depth); }
+static bool lambda_body_folds(ray_t* e, ray_t* tbl, int depth) { return lambda_body_folds_in(e, NULL, NULL, 0, false, tbl, depth); }
 
 /* expr_refs_row_column, save that a lambda written in place reads the
  * columns its arguments read, as a helper bound to a name and called the
@@ -45962,7 +46014,7 @@ static bool helper_reads_group_whole(ray_t* e, ray_t* tbl) {
     ray_t* x = query_inline_helpers(e, tbl);
     if (!x || RAY_IS_ERR(x)) { if (x && RAY_IS_ERR(x)) ray_error_free(x); return false; }
     bool hit = !expr_contains_agg(x) &&
-               (expr_reads_group_whole(x, tbl) || (query_expr_has_helper(x) && lambda_body_folds(x, 0)));
+               (expr_reads_group_whole(x, tbl) || (query_expr_has_helper(x) && lambda_body_folds(x, tbl, 0)));
     ray_release(x);
     return hit;
 }
