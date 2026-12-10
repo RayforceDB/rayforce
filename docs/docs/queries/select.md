@@ -1973,7 +1973,14 @@ expression and name no parameter is written in place as a `do` of its
 statements and answers as its body written in place, so under `by:`
 `((fn [x] 1 (count x)) [1 2 3])` is `3` in every group, as `(count [1 2 3])` is
 ([#2074](https://github.com/RayforceDB/rayforce/issues/2074),
-[#2092](https://github.com/RayforceDB/rayforce/issues/2092)). Any other,
+[#2092](https://github.com/RayforceDB/rayforce/issues/2092)). A helper of
+one statement whose value aggregates an atom written in it, or an atomic call
+over such atoms, answers as that body written in place too: with `h` bound to
+`(fn [x] (sum 5))`, over four rows `(h i)` is `[20]`, as `(sum 5)` is, `[10 10]`
+under a `by:` of two groups of two, `[20 20 20 20]` in an `update`, and over
+no rows `[0]`; beside a row output it stands for every row, as `(sum 5)` does.
+An aggregate of a global, a vector or the argument keeps its call
+([#2552](https://github.com/RayforceDB/rayforce/issues/2552)). Any other,
 given no argument that reads the rows, runs once per group; given one, it
 is called once over the whole table unless one of the exceptions in
 [Running functions under `where:`](#running-functions-under-where) sends it
