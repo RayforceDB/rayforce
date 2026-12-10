@@ -459,9 +459,13 @@ static bool sym_is_local_ref(compiler_t *c, int64_t id) {
     if (id == sf_self || id == sf_eval || id == sf_resolve) return true;
     const int64_t* segs = NULL;
     int nseg = ray_sym_is_dotted(id) ? ray_sym_segs(id, &segs) : 0;
-    for (int32_t i = c->n_locals - 1; i >= 0; i--)
-        if (c->locals[i].sym_id == id ||
-            (nseg > 1 && c->locals[i].sym_id == segs[0])) return true;   /* params, lets, captures */
+    for (int32_t i = c->n_locals - 1; i >= 0; i--) {
+        if (c->locals[i].sym_id == id) return true;   /* params, lets, captures */
+        /* a dotted name below a local, or one whose segment a local names:
+         * that segment calls what the local holds (#2559) */
+        for (int k = 0; k < nseg; k++)
+            if (c->locals[i].sym_id == segs[k]) return true;
+    }
     return false;
 }
 static bool ast_refs_locals(compiler_t *c, ray_t *ast) {
@@ -1376,8 +1380,8 @@ static void compile_call(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n,
 /* A dotted name whose head is a local: load the head as the name alone
  * would load, then walk the remaining segments (OP_PATHGET: the walk the
  * tree walker applies past a head, a head holding null included).  False, emitting nothing, when a
- * later segment names a local too: the walk's accessor step would find
- * that local in an eval window, so the caller keeps the dynamic form. */
+ * later segment names a local too: compile_dotted_bound walks it with
+ * that local as the segment's binding. */
 static bool compile_dotted_local(compiler_t *c, ray_t *ast) {
     const int64_t *segs = NULL;
     int n = ray_sym_segs(ast->i64, &segs);
@@ -1432,6 +1436,60 @@ static void compile_shadowed_load(compiler_t *c, int64_t sym_id) {
     emit(c, OP_LOADENVC);
     emit(c, (uint8_t)(idx >> 8));
     emit(c, (uint8_t)(idx & 0xFF));
+}
+
+/* A dotted name a segment of which, past the first, names a local
+ * (#2559): the head loaded as the name alone loads when it is a local,
+ * each such segment's local as a closure's capture loads it (nothing while
+ * none of its slots is bound), then OP_PATHGETB walks the name with those
+ * as the segments' bindings, a container's member and a column first, as
+ * the tree walker's walk does.  No frame is opened for it.  False,
+ * emitting nothing, when no segment past the first names a local or more
+ * do than OP_PATHGETB binds. */
+static bool compile_dotted_bound(compiler_t *c, ray_t *ast) {
+    const int64_t *segs = NULL;
+    int n = ray_sym_segs(ast->i64, &segs);
+    if (n < 2) return false;
+    int64_t at[PATHGETB_MAX];
+    int nb = 0;
+    for (int i = 1; i < n; i++) {
+        if (find_local(c, segs[i]) < 0) continue;
+        if (nb == PATHGETB_MAX) return false;
+        at[nb++] = i;
+    }
+    if (nb == 0) return false;
+    bool head = find_local(c, segs[0]) >= 0;
+    ray_t *spec = ray_vec_new(RAY_I64, 2 + nb);
+    if (!spec || RAY_IS_ERR(spec)) { c->error = true; return true; }
+    int64_t *sp = (int64_t *)ray_data(spec);
+    sp[0] = ast->i64;
+    sp[1] = head;
+    for (int k = 0; k < nb; k++) sp[2 + k] = at[k];
+    spec->len = 2 + nb;
+    if (head) {
+        ray_t *h = ray_sym(segs[0]);
+        if (!h || RAY_IS_ERR(h)) { ray_release(spec); c->error = true; return true; }
+        compile_expr(c, h);
+        ray_release(h);
+    }
+    for (int k = 0; k < nb; k++) {
+        /* a parameter's slot, always bound and the name's only one: read
+         * as the name alone reads it */
+        int64_t nm = segs[at[k]];
+        int32_t slot = find_local(c, nm), nvis = 0;
+        for (int32_t i = 0; i < c->n_locals; i++) nvis += c->locals[i].sym_id == nm;
+        if (slot >= 0 && slot < c->n_fixed && nvis == 1 && !(c->n_spill > 0 && reads_do_spill(c, nm))) {
+            emit(c, OP_LOADENV);
+            emit(c, (uint8_t)slot);
+        } else compile_shadowed_load(c, -1 - nm);
+    }
+    int32_t idx = add_constant(c, spec);
+    ray_release(spec);
+    if (c->error) return true;
+    emit(c, OP_PATHGETB);
+    emit(c, (uint8_t)(idx >> 8));
+    emit(c, (uint8_t)(idx & 0xFF));
+    return true;
 }
 
 /* ── Compile a list (special form or function call) ── */
@@ -1536,7 +1594,7 @@ static void compile_expr_at(compiler_t *c, ray_t *ast) {
                 /* A member of a local dictionary must resolve through this
                  * frame, not a same-named global root: read the head's slot
                  * and walk the rest, or evaluate the name in a window. */
-                if (!compile_dotted_local(c, ast))
+                if (!compile_dotted_local(c, ast) && !compile_dotted_bound(c, ast))
                     compile_dyn_form(c, ast, true);
             } else if (ast->i64 == sf_self) {
                 /* `self` as a value is the running lambda, as the tree
@@ -1690,10 +1748,20 @@ static bool ast_collect_syms_at(ray_t *ast, ray_t **out, bool *dynamic, int dept
     if (ast->type == -RAY_SYM) {
         int64_t id = ast->i64;
         if (id == sf_eval || id == sf_resolve) *dynamic = true;
-        const int64_t *have = (const int64_t*)ray_data(*out);
-        for (int64_t i = 0; i < (*out)->len; i++) if (have[i] == id) return true;
-        *out = ray_vec_append(*out, &id);
-        return *out && !RAY_IS_ERR(*out);
+        /* a dotted name mentions each of its segments too: one named like
+         * a captured local calls what it holds (#2559) */
+        const int64_t *segs = NULL;
+        int nseg = ray_sym_is_dotted(id) ? ray_sym_segs(id, &segs) : 0;
+        for (int s = -1; s < nseg; s++) {
+            int64_t nm = s < 0 ? id : segs[s];
+            const int64_t *have = (const int64_t*)ray_data(*out);
+            bool seen = false;
+            for (int64_t i = 0; i < (*out)->len && !seen; i++) seen = have[i] == nm;
+            if (seen) continue;
+            *out = ray_vec_append(*out, &nm);
+            if (!*out || RAY_IS_ERR(*out)) return false;
+        }
+        return true;
     }
     if (ast->type == RAY_SYM) {
         for (int64_t i = 0; i < ast->len; i++) {

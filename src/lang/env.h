@@ -104,6 +104,8 @@ bool      ray_env_query_only_rowwise(int64_t sym_id);
 ray_t*    ray_env_query_only_fn(int64_t sym_id);
 ray_t*    ray_env_path_get(ray_t* head, int64_t sym_id);
 ray_t*    ray_env_path_get_if(ray_t* head, int64_t sym_id, bool (*admit)(ray_t*));
+ray_t*    ray_env_path_get_bound(ray_t* head, int64_t sym_id, const int64_t* bidx, ray_t* const* bval, int nb);
+ray_t*    ray_env_resolve_bound(int64_t sym_id, uint8_t* rows, const int64_t* bidx, ray_t* const* bval, int nb);
 ray_t*    ray_env_get_local(int64_t sym_id);
 /* A dotted name's leaf sits under a global chain of dicts held only once. */
 bool      ray_env_dotted_sole(int64_t sym_id, ray_t* leaf);

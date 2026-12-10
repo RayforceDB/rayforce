@@ -6602,6 +6602,7 @@ static ray_t* vm_exec_rows(ray_t* lambda, ray_t** call_args, int64_t argc,
         [OP_SYMHEAD]       = &&op_symhead,
         [OP_CLEARENV]      = &&op_clearenv,
         [OP_LOADENVC]      = &&op_loadenvc,
+        [OP_PATHGETB]      = &&op_pathgetb,
     };
 
     /* Arity check before allocating VM state */
@@ -7209,6 +7210,35 @@ op_pathget: {
     }
     if (RAY_IS_ERR(pv)) { vm_err_obj = pv; goto vm_error; }
     PUSHR(pv, 0);
+    DISPATCH();
+}
+
+op_pathgetb: {
+    uint16_t pidx = (uint16_t)((code[ip] << 8) | code[ip + 1]);
+    ip += 2;
+    ray_t *spec = cpool[pidx];
+    const int64_t *sp = (const int64_t *)ray_data(spec);
+    int ns = (int)spec->len - 2;
+    ray_t *bv[PATHGETB_MAX];
+    int64_t bi[PATHGETB_MAX];
+    int nb = 0;
+    for (int k = ns - 1; k >= 0; k--) bv[k] = POP();
+    for (int k = 0; k < ns; k++)   /* an unbound slot: no binding */
+        if (bv[k]) { bi[nb] = sp[2 + k]; bv[nb] = bv[k]; nb++; }
+    ray_t *ph = sp[1] ? POP() : NULL;
+    uint8_t prows = 0;   /* the head's row flag, as OP_RESOLVE pushes it */
+    /* no binding: no table is passed, none of which is read */
+    const int64_t *pbi = nb ? bi : NULL;
+    ray_t *pv = sp[1] ? ray_env_path_get_bound(ph, sp[0], pbi, bv, nb)
+                      : ray_env_resolve_bound(sp[0], &prows, pbi, bv, nb);
+    if (ph) ray_release(ph);
+    for (int k = 0; k < nb; k++) ray_release(bv[k]);
+    if (RAY_UNLIKELY(!pv)) {
+        vm_err_obj = undefined_name_error(sp[0]);
+        goto vm_error;
+    }
+    if (RAY_IS_ERR(pv)) { vm_err_obj = pv; goto vm_error; }
+    PUSHR(pv, prows);
     DISPATCH();
 }
 
