@@ -419,21 +419,21 @@ int64_t ray_env_builtin_sym(const ray_t* fn) {
 int64_t ray_env_builtin_own_sym(const ray_t* fn) {
     if (!fn || (fn->type != RAY_UNARY && fn->type != RAY_BINARY && fn->type != RAY_VARY))
         return -1;
-    if (ray_fn_own_sym(fn) >= 0) return ray_fn_own_sym(fn);   /* registered */
-    const char* nm = ray_fn_name(fn);
-    size_t n = 0;
-    while (n < RAY_FN_NAME_INLINE && nm[n]) n++;
-    if (n == 0) return -1;
-    if (n < RAY_FN_NAME_INLINE) return ray_sym_intern(nm, n);   /* the whole name */
-    /* inlined to its first RAY_FN_NAME_INLINE bytes: the global holding
-     * `fn` whose name starts with them, not merely the first holding it */
-    for (int32_t i = 0; i < g_env.count; i++) {
-        if (g_env.vals[i] != fn) continue;
-        ray_t* s = ray_sym_str(g_env.keys[i]);
-        if (s && ray_str_len(s) >= n && memcmp(ray_str_ptr(s), nm, n) == 0)
-            return g_env.keys[i];
-    }
-    return -1;
+    return ray_fn_own_sym(fn);
+}
+
+static ray_t* fn_core_own(ray_t* obj, const char* name) {
+    if (obj && !RAY_IS_ERR(obj)) ray_fn_set_own_sym(obj, ray_sym_intern(name, strlen(name)));
+    return obj;
+}
+ray_t* ray_fn_core_unary(const char* name, uint8_t fn_attrs, ray_unary_fn fn) {
+    return fn_core_own(ray_fn_unary(name, fn_attrs, fn), name);
+}
+ray_t* ray_fn_core_binary(const char* name, uint8_t fn_attrs, ray_binary_fn fn) {
+    return fn_core_own(ray_fn_binary(name, fn_attrs, fn), name);
+}
+ray_t* ray_fn_core_vary(const char* name, uint8_t fn_attrs, ray_vary_fn fn) {
+    return fn_core_own(ray_fn_vary(name, fn_attrs, fn), name);
 }
 
 /* Query scopes are synthetic and must not eclipse a caller's lexical
@@ -1566,7 +1566,7 @@ static void env_mask_count(uint32_t* cnt, uint64_t* mask, uint32_t b, int d) {
 /* Is `v`, a member builtin, bound under a name other than its own?  The
  * names are compared as text: nothing is interned under the env lock. */
 static bool env_member_alias(int64_t sym_id, ray_t* v) {
-    const char* own = ray_fn_name(v);
+    const char* own = ray_fn_core_name(v);
     ray_t* nm = ray_sym_str(sym_id);
     if (!own || !nm) return true;
     size_t n = strlen(own);

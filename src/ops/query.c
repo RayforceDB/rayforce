@@ -6135,6 +6135,10 @@ static bool key_impure_builtin(ray_t* fn, int64_t id) {
         epoch = ray_sym_epoch();
     }
     if (fn->attrs & (RAY_FN_RESTRICTED | RAY_FN_SPECIAL_FORM)) return true;
+    /* A native the core did not make (an embedder's, ray_fn_unary and its
+     * kin) may read or write anything, whatever it is named or bound to
+     * (#2585). */
+    if (ray_fn_own_sym(fn) < 0) return true;
     /* The builtin's own name, not the one it was reached by: println bound
      * to another name is still println. */
     int64_t own = ray_env_builtin_sym(fn);
@@ -6411,7 +6415,7 @@ static int64_t closure_out_name(ray_t* e) {
  * names and lists, "#out key" and its own first; none when not under by:).
  * Owned, or the error. */
 static ray_t* closure_out_mark(ray_t* e, int64_t key, const int64_t* names, ray_t* const* cells, int64_t n_cells) {
-    ray_t* fn = ray_fn_vary("do", RAY_FN_SPECIAL_FORM, closure_out_fn);
+    ray_t* fn = ray_fn_core_vary("do", RAY_FN_SPECIAL_FORM, closure_out_fn);
     if (!fn || RAY_IS_ERR(fn)) return fn ? fn : ray_error("oom", NULL);
     ray_t* ks = ray_vec_new(RAY_SYM, n_cells + 1);
     ray_t* vs = ray_list_new((int32_t)(n_cells + 1));
@@ -14059,7 +14063,7 @@ static bool derived_key_expr_ok(ray_t* e, ray_t* tbl, int64_t col_sym, int64_t* 
          * program is built by the names */
         ray_t* gv = ray_env_get_head(el[0]->i64);          /* borrowed */
         if (!gv || gv->type < RAY_UNARY || gv->type > RAY_VARY) return false;
-        const char* own = ray_fn_name(gv);
+        const char* own = ray_fn_core_name(gv);
         if (strlen(own) != hl || memcmp(own, ray_str_ptr(hs), hl) != 0) return false;
     }
     const char* hp = ray_str_ptr(hs);
@@ -20569,8 +20573,8 @@ static bool edge_literal_if_call(ray_t* e) {
            ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(x))[0])) && if_tests_literal(x);
 }
 static ray_t* eval_whole_edge_skip(ray_t* expr, ray_t* tbl) {
-    ray_t* fsk = ray_fn_unary("first", RAY_FN_NONE, first_skip_fn);
-    ray_t* lsk = ray_fn_unary("last", RAY_FN_NONE, last_skip_fn);
+    ray_t* fsk = ray_fn_core_unary("first", RAY_FN_NONE, first_skip_fn);
+    ray_t* lsk = ray_fn_core_unary("last", RAY_FN_NONE, last_skip_fn);
     ray_t* r;
     if (!fsk || RAY_IS_ERR(fsk) || !lsk || RAY_IS_ERR(lsk)) {
         r = ray_error("oom", NULL);
@@ -20805,7 +20809,7 @@ static bool empty_probe_reads_text_col(ray_t* e, ray_t* tbl) {
  * column of text. */
 static bool empty_probe_call_reads_plain(ray_t* f, ray_t** es, int64_t n, ray_t* tbl) {
     static const char* const lookup[] = { "at", "get", "value", "eval", "resolve", "parse", "load" };
-    const char* own = ray_fn_name(f);
+    const char* own = ray_fn_core_name(f);
     if (!own) return true;
     for (size_t i = 0; i < sizeof lookup / sizeof lookup[0]; i++)
         if (strcmp(own, lookup[i]) == 0) return false;
@@ -21823,8 +21827,8 @@ static ray_t* nonagg_eval_per_group_core(ray_t* expr, ray_t* tbl,
         do group_value_mark(expr, tbl, &gvm, 0); while (group_value_mark_again(&gvm));
     const gv_marks_t* gvp = g_gv_written ? g_gv_written : &gvm;
     ray_t* expanded = query_inline_helpers(expr, tbl);
-    ray_t* fsk = ray_fn_unary("first", RAY_FN_NONE, first_skip_fn);
-    ray_t* lsk = ray_fn_unary("last", RAY_FN_NONE, last_skip_fn);
+    ray_t* fsk = ray_fn_core_unary("first", RAY_FN_NONE, first_skip_fn);
+    ray_t* lsk = ray_fn_core_unary("last", RAY_FN_NONE, last_skip_fn);
     ray_t* edged = expanded;
     if (fsk && !RAY_IS_ERR(fsk) && lsk && !RAY_IS_ERR(lsk)) {
         edged = edge_skip_walk(expanded, tbl, fsk, lsk);
@@ -21841,7 +21845,7 @@ static ray_t* nonagg_eval_per_group_core(ray_t* expr, ray_t* tbl,
     if (fsk && !RAY_IS_ERR(fsk)) ray_release(fsk); else if (fsk) ray_error_free(fsk);
     if (lsk && !RAY_IS_ERR(lsk)) ray_release(lsk); else if (lsk) ray_error_free(lsk);
     if (edged && !RAY_IS_ERR(edged) && query_expr_has_helper(edged)) {
-        ray_t* sp = ray_fn_unary("spread", RAY_FN_NONE, helper_spread_fn);
+        ray_t* sp = ray_fn_core_unary("spread", RAY_FN_NONE, helper_spread_fn);
         if (!sp || RAY_IS_ERR(sp)) {
             ray_release(edged);
             if (hoisted) ray_release(hoisted);
@@ -24358,7 +24362,7 @@ static bool rw_may_read_column(ray_t* e, ray_t* tbl, int depth) {
         if (tbl_has_col(tbl, e->i64) || ray_sym_is_dotted(e->i64)) return true;
         ray_t* f = e->attrs & ATTR_QUOTED ? NULL : ray_env_get_head(e->i64);
         if (f && f->type >= RAY_UNARY && f->type <= RAY_VARY) {
-            const char* nm = ray_fn_name(f);
+            const char* nm = ray_fn_core_name(f);
             return strcmp(nm, "eval") == 0 || strcmp(nm, "resolve") == 0 || strcmp(nm, "env") == 0 || strcmp(nm, "get") == 0;
         }
         return f && f->type == RAY_LAMBDA && rw_may_read_column(f, tbl, depth + 1);
@@ -24396,7 +24400,7 @@ static __attribute__((noinline, cold)) ray_t* select_if_one_whole(ray_t* expr, r
     ray_t* read = expr;
     if (!pure) {
         /* named `do`, whose value is its last form's, as the arm's is */
-        ray_t* took = ray_fn_vary("do", RAY_FN_SPECIAL_FORM, rw_took_fn);
+        ray_t* took = ray_fn_core_vary("do", RAY_FN_SPECIAL_FORM, rw_took_fn);
         recs = ray_vec_new(RAY_I64, 4 * RW_TOOK_N);
         if (recs && RAY_IS_ERR(recs)) { ray_error_free(recs); recs = NULL; }
         read = recs && took && !RAY_IS_ERR(took) ? rw_took_write(expr, tbl, 0, took, &recs) : NULL;
@@ -28145,9 +28149,9 @@ static ray_t* pp_or_vary_fn(ray_t** args, int64_t n) { return pp_logic_vary(args
 typedef struct { ray_t* mark; ray_t* hand; ray_t* hor; } pp_fns_t;
 static ray_t* pp_fn_get(ray_t** slot, int which) {
     if (!*slot)
-        *slot = which == 0 ? ray_fn_unary("one-per-group", RAY_FN_NONE, pp_one_per_group_fn)
-              : which == 1 ? ray_fn_vary("and", RAY_FN_SPECIAL_FORM, pp_and_vary_fn)
-              : ray_fn_vary("or", RAY_FN_SPECIAL_FORM, pp_or_vary_fn);
+        *slot = which == 0 ? ray_fn_core_unary("one-per-group", RAY_FN_NONE, pp_one_per_group_fn)
+              : which == 1 ? ray_fn_core_vary("and", RAY_FN_SPECIAL_FORM, pp_and_vary_fn)
+              : ray_fn_core_vary("or", RAY_FN_SPECIAL_FORM, pp_or_vary_fn);
     if (*slot && RAY_IS_ERR(*slot)) { ray_t* e = *slot; *slot = NULL; return e; }
     return *slot ? *slot : ray_error("oom", NULL);
 }
@@ -34399,7 +34403,7 @@ static ray_t* hoist_path_fn(ray_t* head, ray_t* path) {
 /* `(<hoist_path_fn> <hidden> <id>)` for the dotted name `id` whose first
  * segment is renamed to `hid`.  Owned, or NULL on oom. */
 static ray_t* hoist_rename_path(int64_t id, int64_t hid) {
-    ray_t* fn = ray_fn_binary("path", RAY_FN_NONE, hoist_path_fn);
+    ray_t* fn = ray_fn_core_binary("path", RAY_FN_NONE, hoist_path_fn);
     ray_t* h = ray_sym(hid);
     ray_t* k = ray_i64(id);
     ray_t* call = fn && h && k && !RAY_IS_ERR(fn) && !RAY_IS_ERR(h) && !RAY_IS_ERR(k) ? ray_list_new(3) : NULL;
@@ -35136,7 +35140,7 @@ static ray_t* group_value_walk(ray_t* e, ray_t* tbl, ray_t** sp, const gv_marks_
     if (mi >= 0) {
         bool atom = m->atom[mi];
         ray_t** fp = &sp[kind - 1 + (atom ? 2 : 0)];
-        if (!*fp) *fp = ray_fn_unary("spread", RAY_FN_NONE,
+        if (!*fp) *fp = ray_fn_core_unary("spread", RAY_FN_NONE,
                                      atom ? (kind == 2 ? group_value_spread_atom_keep_null_fn : group_value_spread_atom_fn)
                                           : (kind == 2 ? group_value_spread_keep_null_fn : group_value_spread_fn));
         if (!*fp || RAY_IS_ERR(*fp)) return ray_error("oom", NULL);
@@ -37252,7 +37256,7 @@ static ray_t* sp_select_form_dict(ray_t* e) {
     if (!es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) ||
         es[0]->i64 != sp_id("select") || ray_env_has_lexical_local(es[0]->i64)) return NULL;
     ray_t* fn = ray_env_get_head(es[0]->i64);
-    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || strcmp(ray_fn_name(fn), "select") != 0) return NULL;
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || strcmp(ray_fn_core_name(fn), "select") != 0) return NULL;
     return es[1] && es[1]->type == RAY_DICT ? es[1] : NULL;
 }
 
@@ -37281,7 +37285,7 @@ static bool sp_row_local(ray_t* e, ray_t* tbl, int depth) {
     if (h->i64 == sp_id("quote")) return e->len == 2;
     ray_t* fn = ray_env_get_head(h->i64);
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return false;
-    bool is_if = (fn->attrs & RAY_FN_SPECIAL_FORM) && h->i64 == sp_id("if") && strcmp(ray_fn_name(fn), "if") == 0;
+    bool is_if = (fn->attrs & RAY_FN_SPECIAL_FORM) && h->i64 == sp_id("if") && strcmp(ray_fn_core_name(fn), "if") == 0;
     if (!is_if && ((fn->attrs & RAY_FN_SPECIAL_FORM) || !(fn->attrs & RAY_FN_ATOMIC))) return false;
     for (int64_t i = 1; i < e->len; i++)
         if (!sp_row_local(es[i], tbl, depth + 1)) return false;
@@ -38318,10 +38322,11 @@ static __attribute__((noinline, cold)) ray_t* select_norows_probe(ray_t* dict, r
 static ray_t* sym_binding(int64_t s);
 
 /* Is `b` a builtin registered under one of `names`?  A builtin carries the
- * name it was registered under, whatever name a clause calls it by. */
+ * name it was registered under, whatever name a clause calls it by; an
+ * embedder's native is none of them, whatever it carries (#2580). */
 static bool builtin_named(const ray_t* b, const char* const* names, size_t n) {
     if (!b || b->type <= RAY_LAMBDA || b->type > RAY_VARY) return false;
-    const char* own = ray_fn_name(b);
+    const char* own = ray_fn_core_name(b);
     for (size_t i = 0; i < n; i++) if (strcmp(own, names[i]) == 0) return true;
     return false;
 }
@@ -38940,7 +38945,7 @@ static ray_t* fv_agg_direct(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
     for (int64_t i = 1; i < e->len; i++)
         if (!fv_agg_scan(((ray_t**)ray_data(e))[i], tbl, fc, nr, &other, 1)) return NULL;
     if (!other) return NULL;
-    ray_t* vf = ray_fn_unary("vector", RAY_FN_NONE, fv_vec_value_fn);
+    ray_t* vf = ray_fn_core_unary("vector", RAY_FN_NONE, fv_vec_value_fn);
     if (!vf || RAY_IS_ERR(vf)) return vf ? vf : ray_error("oom", NULL);
     fc->agg_vf = vf;
     ray_t* r = fv_subst(e, tbl, rows, fc);
@@ -39576,7 +39581,7 @@ static ray_t* update_spread_walk(ray_t* e, ray_t* tbl, ray_t** sp, int depth) {
                             (es[1]->type == RAY_LIST && group_value_written(es[1], tbl, 0))) &&
                            resolve_agg_opcode(es[0]->i64) != OP_COUNT;   /* (count [7]) is 1 */
             ray_t** fp = &sp[(written ? 3 : 0) + (keep_null ? 1 : 0)];
-            if (!*fp) *fp = ray_fn_unary("spread", RAY_FN_NONE,
+            if (!*fp) *fp = ray_fn_core_unary("spread", RAY_FN_NONE,
                                          written ? (keep_null ? update_spread_vec_keep_null_fn : update_spread_vec_fn)
                                                  : (keep_null ? update_spread_keep_null_fn : update_spread_fn));
             ray_t* w = *fp && !RAY_IS_ERR(*fp) ? ray_list_new(2) : NULL;
@@ -40589,7 +40594,7 @@ static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int* n, int dep
             if (c >= 0) {
                 /* the call of the til builtin itself, a function object, so
                  * no name of the query's frame or the globals is read for it */
-                ray_t* ts = ray_fn_unary("til", RAY_FN_NONE, ray_til_fn);
+                ray_t* ts = ray_fn_core_unary("til", RAY_FN_NONE, ray_til_fn);
                 ray_t* ci = ts && !RAY_IS_ERR(ts) ? ray_i64(c) : NULL;
                 ray_t* tl = ci && !RAY_IS_ERR(ci) ? ray_list_new(2) : NULL;
                 ray_t* out = tl && !RAY_IS_ERR(tl) ? ray_list_new(2) : NULL;
@@ -40790,7 +40795,7 @@ static bool query_literal_taken(int64_t id, ray_t* tbl, ray_t* outs) {
 /* `v` (consumed) under quote, or with `named` false under the query's own
  * function object (query_value_fn). */
 static ray_t* query_value_text(ray_t* v, bool named) {
-    ray_t* head = named ? ray_sym(ray_sym_intern("quote", 5)) : ray_fn_vary("quote", RAY_FN_SPECIAL_FORM, query_value_fn);
+    ray_t* head = named ? ray_sym(ray_sym_intern("quote", 5)) : ray_fn_core_vary("quote", RAY_FN_SPECIAL_FORM, query_value_fn);
     ray_t* wrap = head && !RAY_IS_ERR(head) ? ray_list_new(2) : NULL;
     if (wrap && !RAY_IS_ERR(wrap)) wrap = ray_list_append_take(wrap, head);
     if (wrap && !RAY_IS_ERR(wrap)) wrap = ray_list_append_take(wrap, v);
@@ -42414,7 +42419,7 @@ static ray_t* in_by_one_pass(ray_t* e, ray_t* tw, ray_t* tbl) {
     ray_t* eqf = agg_head_fn(eq_id);
     if (resolve_agg_call_opcode(sum_id, 1) != (cnt ? OP_COUNT : OP_SUM) || !eqf || eqf->type != RAY_BINARY ||
         (ray_binary_fn)(uintptr_t)eqf->i64 != ray_eq_fn) return NULL;
-    ray_t* fo = ray_fn_unary("in", RAY_FN_NONE, pf);
+    ray_t* fo = ray_fn_core_unary("in", RAY_FN_NONE, pf);
     ray_t* eh = fo && !RAY_IS_ERR(fo) ? ray_sym(eq_id) : NULL;
     ray_t* sh = eh && !RAY_IS_ERR(eh) ? ray_sym(sum_id) : NULL;
     ray_t* eq = !sh || RAY_IS_ERR(sh) ? NULL : cnt ? (ray_retain(c), c) : in_by_list(eh, c, text);
@@ -42606,7 +42611,7 @@ static __attribute__((noinline, cold)) ray_t* in_pair_member_refused(ray_t* e, r
          * head holds: an arm never taken never raises, as the direct
          * call's */
         const char* fname = ray_fn_name(fn);
-        ray_t* rf = ray_fn_vary(count ? "top" : "wavg", RAY_FN_NONE,
+        ray_t* rf = ray_fn_core_vary(count ? "top" : "wavg", RAY_FN_NONE,
                                 count ? in_count_member_raise_fn : in_pair_member_raise_fn);
         ray_t* nm = ray_str(fname, strlen(fname));
         ray_t* call = rf && !RAY_IS_ERR(rf) && nm && !RAY_IS_ERR(nm) ? ray_list_new(4) : NULL;
@@ -42868,7 +42873,7 @@ static ray_t* query_in_by_impl(ray_t* dict, ray_t* tbl) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (select_clause_key(rid, kid)) continue;
         if (!one) {
-            one = ray_fn_unary("in", RAY_FN_NONE, in_by_one_row_fn);
+            one = ray_fn_core_unary("in", RAY_FN_NONE, in_by_one_row_fn);
             if (!one || RAY_IS_ERR(one)) { if (engine) ray_release(engine); return one ? one : ray_error("oom", NULL); }
         }
         int n = 0;
@@ -43939,7 +43944,7 @@ static __attribute__((noinline, cold)) ray_t* compound_by_group(ray_t* rw, ray_t
     /* the stand-in row of a query over no rows is no group: read as ever */
     if (g_norows_probe_depth || !verb_reached(rw, &left)) return verb_logic_once(rw, tbl, names, nh);
     verb_out_t x = { NULL, ray_list_new(nh + 2), rw, result, n_groups, 0, false, NULL,
-                     ray_list_new(2), ray_fn_unary("later", 0, verb_later_fn), 0 };
+                     ray_list_new(2), ray_fn_core_unary("later", 0, verb_later_fn), 0 };
     for (int hi = 0; hi < nh && x.vals && !RAY_IS_ERR(x.vals) && !x.err; hi++) {
         ray_t* c = ray_table_col_idx(result, hbase + hi);
         if (!c || RAY_IS_ERR(c)) x.err = c ? c : ray_error("oom", NULL);
@@ -44296,7 +44301,7 @@ static __attribute__((noinline, cold)) ray_t* select_refold_deferred(ray_t* dict
     if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
     const int64_t* rid = select_clause_ids();
     int64_t nd = ray_dict_len(dict);
-    ray_t* mk = ray_fn_vary("refold-deferred", RAY_FN_SPECIAL_FORM, refold_deferred_fn);
+    ray_t* mk = ray_fn_core_vary("refold-deferred", RAY_FN_SPECIAL_FORM, refold_deferred_fn);
     if (!mk || RAY_IS_ERR(mk)) { if (mk) ray_error_free(mk); return ray_error("oom", NULL); }
     ray_t* nv = NULL;          /* the values, each output at its own position */
     bool refused = false;
@@ -60092,7 +60097,7 @@ static __attribute__((noinline, cold)) ray_t* update_spread_if_effect(ray_t* exp
     if (h && h->type == RAY_UNARY) return NULL;   /* spread already (update_spread_walk) */
     if (update_spread_kind(expr, NULL) != 1 || ray_env_has_lexical_local(es[0]->i64) ||
         !rw_has_if(es[1], tbl, 0) || query_expr_effect_free(es[1])) return NULL;
-    ray_t* fn = ray_fn_unary("spread", RAY_FN_NONE, update_spread_fn);
+    ray_t* fn = ray_fn_core_unary("spread", RAY_FN_NONE, update_spread_fn);
     if (!fn || RAY_IS_ERR(fn)) return fn ? fn : ray_error("oom", NULL);
     ray_t* w = ray_list_new(2);
     if (w && !RAY_IS_ERR(w)) w = ray_list_append_take(w, fn);

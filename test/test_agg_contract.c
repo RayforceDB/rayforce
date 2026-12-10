@@ -3562,14 +3562,17 @@ static test_result_t test_parallel_dominant_consumers(void) {
     PASS();
 }
 
-/* Exercise inference failures without relying on allocator fault timing. */
+/* Exercise inference failures without relying on allocator fault timing.
+ * The probe is made as the core makes its own natives: a native an
+ * embedder makes (ray_fn_unary) may have an effect and is never called
+ * over no rows (#2585). */
 static const char* empty_probe_error;
 static ray_t* empty_probe(ray_t* input) {
     (void)input;
     return ray_error(empty_probe_error, "empty inference probe");
 }
 static test_result_t test_empty_inference_errors(void) {
-    ray_t* fn = ray_fn_unary("empty_probe", RAY_FN_AGGR, empty_probe);
+    ray_t* fn = ray_fn_core_unary("empty_probe", RAY_FN_AGGR, empty_probe);
     TEST_ASSERT_NOT_NULL(fn);
     ray_env_set(ray_sym_intern("empty_probe", 11), fn);
     ray_release(fn);

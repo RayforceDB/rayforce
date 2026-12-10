@@ -6286,10 +6286,12 @@ static inline bool vm_fn_rowwise(const ray_t* fn_obj) {
 }
 
 /* Control forms return one of their operands, so the operand's provenance
- * is the form's; every other special form builds a new value. */
+ * is the form's; every other special form builds a new value.  A form is
+ * the core's by its own name: an embedder's carrying one of these names
+ * is not (#2580). */
 static bool form_inherits_rows(const ray_t* head) {
     static const char* const forms[] = { "if", "do", "let", "set", "and", "or", "try" };
-    const char* name = ray_fn_name(head);
+    const char* name = ray_fn_core_name(head);
     for (size_t i = 0; i < sizeof forms / sizeof *forms; i++)
         if (strcmp(name, forms[i]) == 0) return true;
     return false;

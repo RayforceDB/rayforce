@@ -50,6 +50,26 @@ static inline void ray_fn_set_own_sym(ray_t* fn, int64_t sym) {
     ((int64_t*)(void*)fn->data)[0] = sym;
 }
 
+/* A function object the core makes for its own use outside registration
+ * (a query's rewrite, a compiled form's step): ray_fn_unary,
+ * ray_fn_binary or ray_fn_vary with `name` as its own name, so it is the
+ * core's object.  One the public constructors make for an embedder has
+ * none, whatever name it carries (#2580), and a query judges it as having
+ * an effect (#2585). */
+ray_t* ray_fn_core_unary(const char* name, uint8_t fn_attrs, ray_unary_fn fn);
+ray_t* ray_fn_core_binary(const char* name, uint8_t fn_attrs, ray_binary_fn fn);
+ray_t* ray_fn_core_vary(const char* name, uint8_t fn_attrs, ray_vary_fn fn);
+
+/* The name a builtin is known by when the core decides what it is: the
+ * name it carries for an object with an own name (one the core
+ * registered or made, ray_fn_core_*), and "" for any other, which names
+ * no builtin.
+ * The text an object carries is a label (errors, spans, format) and
+ * says what it is only through this. */
+static inline const char* ray_fn_core_name(const ray_t* fn) {
+    return ray_fn_own_sym(fn) >= 0 ? ray_fn_name(fn) : "";
+}
+
 /* aux[15] of a builtin: its query flags, set where the builtins are
  * registered.  The byte also ends a name of RAY_FN_NAME_INLINE bytes, so
  * only a builtin whose name is shorter carries one (registration checks).
@@ -231,10 +251,10 @@ int64_t ray_env_builtin_sym(const ray_t* fn);
 
 /* A builtin's own registered name, read from the function object: after
  * (set first raise) the object `first` holds reports `raise`, where
- * ray_env_builtin_sym answers the first global holding it.  A name longer
- * than the object inlines is completed from the global env; a registered
- * builtin's is the id its registration stored (ray_fn_own_sym).  -1 when
- * `fn` is no builtin. */
+ * ray_env_builtin_sym answers the first global holding it.  It is the id
+ * registration stored (ray_fn_own_sym), or ray_fn_core_*'s for an object
+ * the core made; -1 when `fn` is no builtin or an object the core did not
+ * name, as an embedder's native is, whatever name it carries (#2580). */
 #define RAY_FN_NAME_INLINE 13
 int64_t ray_env_builtin_own_sym(const ray_t* fn);
 
