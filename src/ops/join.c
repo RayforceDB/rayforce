@@ -185,6 +185,41 @@ static int join_store_key_cell(ray_t* dst, int64_t dst_row,
     return rc;
 }
 
+/* A full join's key output column re-expressed in the runtime domain, for
+ * when a right-only key cannot be stored in the left column's FILE domain
+ * (another symfile's string it lacks, or a position past the column's
+ * width).  The first `n` cells are taken over; the rest are filled by the
+ * caller.  Only the strings the cells name are interned: each distinct id
+ * is looked up once (ray_sym_domain_xlat), and only an id the runtime table
+ * does not hold yet is interned — never the file's whole vocabulary.  W64,
+ * as runtime ids do not fit a narrow file width; null (id 0) stays 0.
+ * Borrows `col`. */
+static ray_t* join_sym_out_to_runtime(ray_t* col, int64_t n) {
+    struct ray_sym_domain_s* dom = ray_sym_vec_domain(col);
+    ray_t* out = ray_sym_vec_new(RAY_SYM_W64, col->len);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    out->len = col->len;
+    int64_t* o = (int64_t*)ray_data(out);
+    const void* cdata = ray_data(col);
+    for (int64_t r = 0; r < n; r++) o[r] = ray_read_sym(cdata, r, RAY_SYM, col->attrs);
+    if (ray_sym_domain_xlat(dom, ray_sym_runtime_domain(), o, n, o) < 0) {
+        ray_release(out);
+        return ray_error("oom", NULL);
+    }
+    for (int64_t r = 0; r < n; r++) {
+        if (o[r] >= 0) continue;
+        ray_t* s = ray_sym_domain_str(dom, ray_read_sym(cdata, r, RAY_SYM, col->attrs));
+        int64_t id = s ? ray_sym_intern(ray_str_ptr(s), ray_str_len(s)) : -1;
+        if (id < 0) {
+            ray_release(out);
+            return s ? ray_error("oom", NULL)
+                     : ray_error("domain", "full-join: key cell outside its symbol file");
+        }
+        o[r] = id;
+    }
+    return out;
+}
+
 /* ── Hash helper (shared by radix and chained HT join paths) ──────────── */
 
 /* Resolve a STR cell directly from its 16-byte descriptor.  Join hashing and
@@ -2688,8 +2723,27 @@ join_gather:;
             }
             if (!r_key_col) continue;
             for (int64_t row = full_right_only_start; row < pair_count; row++) {
-                if (join_store_key_cell(l_out_cols[si], row, r_key_col,
-                                        r_idx[row]) != 0) {
+                int rc = join_store_key_cell(l_out_cols[si], row, r_key_col, r_idx[row]);
+                /* A right-only key the left column's symbol file cannot
+                 * hold: the column moves to the runtime domain, where every
+                 * symbol can be stored, and the cell is stored again. */
+                if (rc != 0 && l_out_cols[si]->type == RAY_SYM &&
+                    ray_sym_vec_domain(l_out_cols[si]) != ray_sym_runtime_domain()) {
+                    ray_t* rt = join_sym_out_to_runtime(l_out_cols[si], row);
+                    if (RAY_IS_ERR(rt)) {
+                        for (int64_t j = 0; j < l_out_count; j++)
+                            if (l_out_cols[j]) ray_release(l_out_cols[j]);
+                        for (int64_t j = 0; j < r_out_count; j++)
+                            if (r_out_cols[j]) ray_release(r_out_cols[j]);
+                        ray_release(result);
+                        result = rt;
+                        goto join_cleanup;
+                    }
+                    ray_release(l_out_cols[si]);
+                    l_out_cols[si] = rt;
+                    rc = join_store_key_cell(rt, row, r_key_col, r_idx[row]);
+                }
+                if (rc != 0) {
                     ray_t* err = ray_error("domain", "full-join: key value cannot be represented in output column");
                     for (int64_t j = 0; j < l_out_count; j++)
                         if (l_out_cols[j]) ray_release(l_out_cols[j]);

@@ -56,14 +56,10 @@
 (set SMALL (table [Sym W] (list [a b b c e] (as 'I64 [10 20 21 30 50]))))
 
 ;; SMALL_FULL is SMALL minus 'e': FULL join's right-only-unmatched path
-;; coalesces the right key into the LEFT-typed output column, and PARTED's
-;; Sym column is a FILE-domain (on-disk vocabulary) column when it's the
-;; left operand — 'e' was never interned into that on-disk vocabulary, so
-;; representing it there fails with a "domain" error.  That's a real,
-;; pre-existing FULL-join representability limit for FILE-domain SYM
-;; columns, orthogonal to broadcast streaming (FULL never streams here
-;; regardless); side-step it for this decline-path test by using a right
-;; side whose every Sym already exists somewhere in PARTED.
+;; coalesces the right key into the LEFT-typed output column, which keeps
+;; PARTED's FILE domain while every right-only key is in its vocabulary.
+;; 'e' is not ('e' moves the column to runtime ids: the FULL-with-SMALL
+;; case below).
 (set SMALL_FULL (table [Sym W] (list [a b b c] (as 'I64 [10 20 21 30]))))
 
 ;; A second parted table, for the both-sides-parted decline case.
@@ -180,6 +176,14 @@
 (at RS7bs 'Sym) -- (at RF7bs 'Sym)
 (at RS7bs 'W) -- (at RF7bs 'W)
 (at RS7bs 'V) -- (at RF7bs 'V)
+
+;; FULL with a right-only key no symfile holds ('e')
+(set RS7c (xasc (full-join [Sym] PARTED SMALL) [Sym V W]))
+(set RF7c (xasc (full-join [Sym] FLAT SMALL) [Sym V W]))
+(at RS7c 'Sym) -- (at RF7c 'Sym)
+(at RS7c 'Sym) -- [a b b b b b b c d e]
+(at RS7c 'V) -- (at RF7c 'V)
+(at RS7c 'W) -- (at RF7c 'W)
 
 ;; BOTH sides parted — decline (only exactly-one-side-parted is eligible).
 (set B8 (at (.sys.mem) 'join-perpart-runs))
