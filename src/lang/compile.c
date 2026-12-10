@@ -913,7 +913,7 @@ static void compile_sf_times(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n
             c->error = true;
             return;
         }
-        ray_t *idx_fn = ray_fn_binary("times idx", RAY_FN_NONE, ray_times_idx_fn);
+        ray_t *idx_fn = ray_fn_core_binary("times idx", RAY_FN_NONE, ray_times_idx_fn);
         if (!idx_fn || RAY_IS_ERR(idx_fn)) { c->error = true; return; }
         idx_idx = add_constant(c, idx_fn);
         ray_release(idx_fn);
@@ -921,8 +921,8 @@ static void compile_sf_times(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n
         lslot = add_local(c, -1);
         if (islot < 0 || lslot < 0 || c->error) { c->error = true; return; }
     }
-    ray_t *norm_fn = ray_fn_unary("times norm", RAY_FN_NONE, ray_times_norm_fn);
-    ray_t *dec_fn  = ray_fn_unary("times dec",  RAY_FN_NONE, ray_times_dec_fn);
+    ray_t *norm_fn = ray_fn_core_unary("times norm", RAY_FN_NONE, ray_times_norm_fn);
+    ray_t *dec_fn  = ray_fn_core_unary("times dec",  RAY_FN_NONE, ray_times_dec_fn);
     if (!norm_fn || RAY_IS_ERR(norm_fn) || !dec_fn || RAY_IS_ERR(dec_fn)) {
         if (norm_fn && !RAY_IS_ERR(norm_fn)) ray_release(norm_fn);
         if (dec_fn  && !RAY_IS_ERR(dec_fn))  ray_release(dec_fn);

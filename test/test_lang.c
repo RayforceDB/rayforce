@@ -2146,6 +2146,116 @@ static test_result_t test_eval_map(void) {
     PASS();
 }
 
+/* A builtin is the core's object, never a name an object carries (#2580),
+ * and only the core's objects are known to have no effect (#2585):
+ * an embedder's native made under a builtin's name (ray_fn_unary,
+ * ray_fn_binary, ray_fn_vary) answers as the same native made under
+ * another name.  A column of the name it is bound under hides it in head
+ * position, as it hides a user's function; a special form of a control
+ * form's name builds a new value, as any other special form does. */
+static ray_t* own_id1(ray_t* x) { ray_retain(x); return x; }
+static int64_t g_own_calls;
+static ray_t* own_count(ray_t* x) { g_own_calls++; ray_retain(x); return x; }
+static ray_t* own_b42(ray_t* x, ray_t* y) { (void)x; (void)y; return ray_i64(42); }
+static ray_t* own_vfirst(ray_t** a, int64_t n) { if (n < 1) return ray_i64(0); ray_retain(a[0]); return a[0]; }
+static ray_t* own_fid(ray_t** a, int64_t n) { return n > 0 ? ray_eval(a[0]) : ray_i64(0); }
+static ray_t* own_make(int kind, const char* name) {
+    switch (kind) {
+    case 0: return ray_fn_unary(name, RAY_FN_NONE, own_id1);
+    case 1: return ray_fn_binary(name, RAY_FN_NONE, own_b42);
+    case 2: return ray_fn_vary(name, RAY_FN_NONE, own_vfirst);
+    default: return ray_fn_vary(name, RAY_FN_SPECIAL_FORM, own_fid);
+    }
+}
+/* `q` formatted, or its error code */
+static void own_answer(const char* q, char* out, size_t cap) {
+    ray_t* r = ray_eval_str(q);
+    if (!r) { snprintf(out, cap, "NULL"); return; }
+    if (RAY_IS_ERR(r)) { snprintf(out, cap, "ERR %s", ray_err_code(r)); ray_error_free(r); return; }
+    ray_t* s = ray_fmt(r, 0);
+    snprintf(out, cap, "%.*s", s ? (int)ray_str_len(s) : 0, s ? ray_str_ptr(s) : "");
+    if (s) ray_release(s);
+    ray_release(r);
+}
+static test_result_t test_builtin_by_own_object(void) {
+    ray_t* r = ray_eval_str(
+        "(do (set t (table [a s] (list [1 2 2 3] [\"x\" \"y\" \"y\" \"z\"])))"
+        " (set tn (table [neg a] (list [1 2 3] [4 5 6])))"
+        " (set ts (table [str-find a] (list [1 2 3] [4 5 6])))"
+        " (set tc (table [count a] (list [1 2 3] [4 5 6])))"
+        " (set ti (table [if a] (list [true false true] [4 5 6])))"
+        " (set tl (table [list a] (list [1 2 3] [4 5 6]))) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    static const struct { const char* bind; int kind; const char* q; } cs[] = {
+        { "neg",      0, "(select {r: (neg a) from: tn})" },
+        { "neg",      0, "(select {c: (count a) from: tn by: {k: (neg a)}})" },
+        { "neg",      0, "(select {r: (neg neg) from: tn where: (> (neg a) 4)})" },
+        { "neg",      0, "(update {a: (neg a) from: tn})" },
+        { "str-find", 1, "(select {r: (str-find a 1) from: ts})" },
+        { "count",    0, "(select {r: (count a) from: tc by: a})" },
+        { "if",       3, "(select {r: (if a) from: ti})" },
+        { "list",     2, "(select {r: (list a 1) from: tl})" },
+        { "mydo",     3, "(select {r: (concat (mydo s) (mydo s)) from: t})" },
+        { "mydo",     3, "(select {r: (concat (mydo s) \"!\") from: t by: a})" },
+    };
+    /* the name each is made under: the builtin's, then another */
+    static const char* const made_as[] = {
+        "neg", "neg", "neg", "neg", "str-find", "count", "if", "list", "do", "do" };
+    for (size_t k = 0; k < sizeof cs / sizeof *cs; k++) {
+        int64_t id = ray_sym_intern(cs[k].bind, strlen(cs[k].bind));
+        ray_t* core = ray_env_get_global(id);
+        if (core) ray_retain(core);
+        char ans[2][512], other[64];
+        snprintf(other, sizeof other, "z%s", made_as[k]);
+        for (int v = 0; v < 2; v++) {
+            ray_t* o = own_make(cs[k].kind, v ? other : made_as[k]);
+            TEST_ASSERT_TRUE(o && !RAY_IS_ERR(o) && ray_env_bind(id, o) == RAY_OK);
+            ray_release(o);
+            own_answer(cs[k].q, ans[v], sizeof ans[v]);
+        }
+        if (core) { TEST_ASSERT_TRUE(ray_env_bind(id, core) == RAY_OK); ray_release(core); }
+        TEST_ASSERT_FMT(strcmp(ans[0], ans[1]) == 0, "case %zu: made as %s: %s; as %s: %s",
+                        k, made_as[k], ans[0], other, ans[1]);
+    }
+    /* A native the core did not make may have an effect (#2585): a query
+     * calls it as often as a Rayfall function with one, never whole
+     * before per row, and never over no rows. */
+    char a[512];
+    static const char* const eff[] = {
+        "(select {from: t2 by: ((fn [x] (if (> x 3) (CALL x) 0)) s) c: (count v)})",
+        "(select {from: t2 where: (> s 100) o: (first (CALL s))})",
+        "(select {o: ((fn [x] (CALL x)) s) from: t2 where: (> s 4)})",
+        "(count (select {o: (CALL s) c: (count v) from: t2}))",
+    };
+    r = ray_eval_str("(do (set t2 (table [s v] (list [1 2 3 4 5 6] [10 20 30 40 50 60])))"
+                     " (set n 0) (set e (fn [x] (do (set n (+ n 1)) x))) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    ray_t* hc = ray_fn_unary("h", RAY_FN_NONE, own_count);
+    TEST_ASSERT_TRUE(hc && ray_env_bind(ray_sym_intern("h", 1), hc) == RAY_OK);
+    ray_release(hc);
+    for (size_t k = 0; k < sizeof eff / sizeof *eff; k++) {
+        char q[512], qa[2][512];
+        const char* at = strstr(eff[k], "CALL");
+        for (int v = 0; v < 2; v++) {
+            snprintf(q, sizeof q, "%.*s%s%s", (int)(at - eff[k]), eff[k], v ? "e" : "h", at + 4);
+            if (v) own_answer("(set n 0)", qa[v], sizeof qa[v]);
+            else g_own_calls = 0;
+            own_answer(q, qa[v], sizeof qa[v]);
+        }
+        own_answer("n", a, sizeof a);
+        char hn[32];
+        snprintf(hn, sizeof hn, "%lld", (long long)g_own_calls);
+        TEST_ASSERT_FMT(strcmp(qa[0], qa[1]) == 0, "effect %zu: %s against %s", k, qa[0], qa[1]);
+        TEST_ASSERT_FMT(strcmp(a, hn) == 0, "effect %zu: the native ran %s times, the function %s", k, hn, a);
+    }
+    /* the core's own objects, bound back: the builtin of the name wins over the column */
+    own_answer("(select {r: (neg a) from: tn})", a, sizeof a);
+    TEST_ASSERT_STR_EQ(a, "(table [r] (list [-4 -5 -6]))");
+    own_answer("(select {r: (concat (do s) (do s)) from: t})", a, sizeof a);
+    TEST_ASSERT_STR_EQ(a, "(table [r] (list [\"xx\" \"yy\" \"yy\" \"zz\"]))");
+    PASS();
+}
+
 /* ---- Test: pmap with binary fn and value ---- */
 static test_result_t test_eval_pmap(void) {
     ray_t* result = ray_eval_str("(pmap * 2 [1 2 3])");
@@ -19048,6 +19158,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/map", test_eval_map, lang_setup, lang_teardown },
     { "lang/eval/map_whole_vector", test_map_whole_vector, lang_setup, lang_teardown },
     { "lang/eval/pmap", test_eval_pmap, lang_setup, lang_teardown },
+    { "lang/eval/builtin_by_own_object", test_builtin_by_own_object, lang_setup, lang_teardown },
     { "lang/eval/pmap_parallel", test_pmap_parallel, lang_setup, lang_teardown },
     { "lang/eval/pmap_embedder_fn", test_pmap_embedder_fn, lang_setup, lang_teardown },
     { "lang/eval/pmap_proof_identity", test_pmap_proof_identity, lang_setup, lang_teardown },
