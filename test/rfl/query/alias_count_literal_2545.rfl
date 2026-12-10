@@ -1,0 +1,22 @@
+;; #2545: a count around a global alias's call on a literal answers as the
+;; count around the builtin's own name, on every route.
+(set T (table [i k] (list [3 1 4 1] [1 2 1 2])))
+(set GS sum)
+(set GC count)
+(set GF first)
+
+(at (select {r: (count (GS [7 7 3])) from: T}) 'r) -- (at (select {r: (count (sum [7 7 3])) from: T}) 'r)
+(at (select {r: (count (GS [7 7 3])) from: T}) 'r) -- [1]
+(at (select {r: (count (GS [7 7 3])) from: T where: (> i 1)}) 'r) -- [1]
+(at (select {r: (count (GS [7 7 3])) from: T by: k}) 'r) -- [1 1]
+(at (update {r: (count (GS [7 7 3])) from: T}) 'r) -- [1 1 1 1]
+(at (select {r: (count (GS [7 7 3])) from: T where: (> i 9)}) 'r) -- (at (select {r: (count (sum [7 7 3])) from: T where: (> i 9)}) 'r)
+(at (select {r: (count (GC [7 7 3])) from: T}) 'r) -- [1]
+(at (select {r: (count (GC [7 7 3])) from: T by: k}) 'r) -- [1 1]
+(at (select {r: (count (GF [7 7 3])) from: T where: (> i 1)}) 'r) -- [1]
+(at (update {r: (count (GF [7 7 3])) from: T}) 'r) -- [1 1 1 1]
+
+;; a column read in the alias's call keeps counting the rows, as the own name
+(at (select {r: (count (GF i)) from: T}) 'r) -- (at (select {r: (count (first i)) from: T}) 'r)
+;; a frame binding the alias's name: as the own name's local, unchanged
+((fn [GS] (at (select {r: (count (GS [7 7 3])) from: T}) 'r)) sum) -- (at (select {r: (count (sum [7 7 3])) from: T}) 'r)
