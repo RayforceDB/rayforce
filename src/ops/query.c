@@ -566,14 +566,17 @@ static ray_t* qfa_enter(qfa_scope_t* s, ray_t* dict, bool update) {
         fv = ray_lazy_materialize(fv);
         if (!fv || RAY_IS_ERR(fv)) return fv ? fv : ray_error("oom", NULL);
     }
-    /* written back, the value is read as the query's from: text, and a
-     * list there is an expression: it raises here, as the verb raises a
-     * from: that is no table, and is not evaluated again (#2582).  Any
-     * other value evaluates to itself, and a name to its table. */
-    if (fv->type == RAY_LIST) {
+    /* written back, the value is read as the query's from: text: a list
+     * there is an expression and a symbol a name.  A list raises here, as
+     * the verb raises a from: that is no table, and is not evaluated again
+     * (#2582); so does a symbol in a select, which reads no table by name
+     * (#2584).  An update's symbol names the table it writes.  Any other
+     * value evaluates to itself. */
+    if (fv->type == RAY_LIST || (!update && fv->type == -RAY_SYM)) {
+        int8_t ft = fv->type;
         ray_release(fv);
-        return update ? ray_error("type", "update: `from:` must be a table, got %s", ray_type_name(RAY_LIST))
-                      : ray_error("type", "select: `from:` must evaluate to a table, got %s", ray_type_name(RAY_LIST));
+        return update ? ray_error("type", "update: `from:` must be a table, got %s", ray_type_name(ft))
+                      : ray_error("type", "select: `from:` must evaluate to a table, got %s", ray_type_name(ft));
     }
     ray_t* tbl = fv->type == -RAY_SYM ? ray_env_get(fv->i64) : fv;   /* an update in place: the name stays */
     ray_t* d = NULL;

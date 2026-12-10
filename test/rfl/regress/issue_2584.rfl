@@ -1,0 +1,25 @@
+;; #2584: in a select, a from: whose value is a symbol raises type with a
+;; column read through a dotted name (c.dd) as with its plain spelling
+;; (dd c): it is not read as a table's name.  An update's from: still
+;; names the table it writes.
+(set t (table [c v] (list [2024.03.02 2024.05.05] [1 2])))
+(set zz 5)
+(set msg (fn [f] (at (try (f) (fn [e] e)) 'msg)))
+
+(select {r: c.dd from: (first [t])}) !- type
+(select {r: c.mm from: (at (quote [t]) 0)}) !- type
+(select {r: v from: (first [t]) where: (> c.dd 2)}) !- type
+(select {r: (count v) from: (first [t]) by: c.mm}) !- type
+((fn [x] (select {r: c.dd from: (first x)})) [t]) !- type
+((fn [x] (select {r: c.dd from: x})) (first [t])) !- type
+(select {r: c.dd from: (first [nope])}) !- type
+(msg (fn [] (select {r: c.dd from: (first [t])}))) -- (msg (fn [] (select {r: (dd c) from: (first [t])})))
+(msg (fn [] (select {r: c.dd from: (first [zz])}))) -- (msg (fn [] (select {r: (dd c) from: (first [zz])})))
+(msg (fn [] (select {r: c.dd from: 't}))) -- (msg (fn [] (select {r: (dd c) from: 't})))
+
+;; a table keeps its answer
+(select {r: c.dd from: t}) -- (select {r: (dd c) from: t})
+(select {r: c.dd from: (take t 1)}) -- (select {r: (dd c) from: (take t 1)})
+;; an update names the table it writes
+(update {r: c.mm from: 't}) -- 't
+(at t 'r) -- [3 5]
