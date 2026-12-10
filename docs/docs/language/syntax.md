@@ -466,6 +466,8 @@ Any other one-argument builtin a segment names is applied the same way, as its d
 
 Inside a query, the truncation units are dotted segments too: `ts.year`, `ts.quarter`, `ts.month`, `ts.week`, `ts.day`, `ts.hour` and `ts.second` floor to the start of the unit and keep the column's type (see [Calendar/Clock Truncation](functions.md#calendarclock-truncation)). At top level, `(trunc 'month d)` is the spelling.
 
+Inside a `select` or an `update`, a dotted name whose first segment a `let` binds, in a lambda written in the query or in the query's own `do`, reads through that `let`, as the same lambda named as a helper and its direct call do: `(select {r: ((fn [z] (let ns {k: 10}) (+ z ns.k)) v) from: t})` adds 10 to each row, whatever a global `ns` holds. A segment that calls a builtin runs where the direct call runs it, so one in an `if` arm the rows never take runs nothing ([#2549](https://github.com/RayforceDB/rayforce/issues/2549)). As a call's head, such a name calls the `let`'s member as the direct call does: with `D` holding `{Madd: mul}`, `(select {r: (do (let ns D) (ns.Madd v 2)) from: t})` multiplies each row by 2 ([#2544](https://github.com/RayforceDB/rayforce/issues/2544)). Below an aggregate such as `sum` or `count`, and in a lambda written inside the `do`, a dotted name still reads the global of its first segment's name, as a call of the aggregate's argument there is read over the whole column: write `(at ns 'k)` there to read the `let`.
+
 ### Reserved `.*` Namespace
 
 Symbols whose name starts with `.` are a reserved system namespace populated at startup by builtin registration. Typing one of these at the REPL returns the namespace dict for introspection:

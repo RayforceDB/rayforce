@@ -1,0 +1,31 @@
+;; @requires: posix  (a server is started through a POSIX shell via .sys.exec)
+;; #2549: a dotted name read below a let in a lambda written in place, or in
+;; the query's own do, calls a segment's builtin through the evaluator's
+;; call path: on a restricted server a restricted builtin raises access
+;; there, as in the direct call, and runs nothing.  Fixtures use the
+;; rf_test_hd2549 prefix.
+(.sys.exec "rm -rf rf_test_hd2549; mkdir -p rf_test_hd2549") -- 0
+(write "rf_test_hd2549/note.txt" "kept")
+(write "rf_test_hd2549/side.rfl" "(.sys.exec \"touch rf_test_hd2549/ran\")\n")
+(write "rf_test_hd2549/boot.rfl" "(set t (table [v] (list [1 2 3 4])))\n")
+(.sys.exec "test/serve.sh rf_test_hd2549/s -U pw rf_test_hd2549/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "rf_test_hd2549/s/port")) ":u:pw"))))
+(set ask (fn [q] (try (do (.ipc.send h q) 'answered) (fn [e] (at e 'code)))))
+(ask "((fn [zz] (let p \"rf_test_hd2549/note.txt\") p.read) 1)") -- 'access
+(ask "(select {r: ((fn [zz] (let p \"rf_test_hd2549/note.txt\") p.read) v) from: t})") -- 'access
+(ask "(update {r: ((fn [zz] (let p \"rf_test_hd2549/note.txt\") p.read) v) from: t})") -- 'access
+(ask "(select {r: (do (let p \"rf_test_hd2549/note.txt\") p.read) from: t})") -- 'access
+(ask "(update {r: (do (let p \"rf_test_hd2549/note.txt\") p.read) from: t})") -- 'access
+(ask "(select {r: ((fn [zz] (let p \"rf_test_hd2549/side.rfl\") p.load) v) from: t})") -- 'access
+(ask "(select {r: (do (let p \"rf_test_hd2549/side.rfl\") p.load) from: t})") -- 'access
+(ask "(select {r: ((fn [zz] (let c 3) c.exit) v) from: t})") -- 'access
+(.sys.exec "test ! -e rf_test_hd2549/ran") -- 0
+;; a key of a let-bound dict answers there
+(.ipc.send h "(at (select {r: ((fn [zz] (let ns {k: 10}) (+ zz ns.k)) v) from: t}) 'r)") -- [11 12 13 14]
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop rf_test_hd2549/s") -- 0
+;; unrestricted, the read answers as the direct call
+(set t (table [v] (list [1 2 3 4])))
+(at (select {r: ((fn [zz] (let p "rf_test_hd2549/note.txt") p.read) v) from: t}) 'r) -- (list "kept" "kept" "kept" "kept")
+((fn [zz] (let p "rf_test_hd2549/note.txt") p.read) 1) -- "kept"
+(.sys.exec "rm -rf rf_test_hd2549; true") -- 0

@@ -1156,7 +1156,7 @@ ray_t* ray_env_resolve(int64_t sym_id) {
 }
 
 static ray_t* env_resolve_impl(int64_t sym_id, uint8_t* rows, bool in_callee);
-RAY_INLINE ray_t* env_walk_path(ray_t* v, const int64_t* segs, int n);
+RAY_INLINE ray_t* env_walk_path(ray_t* v, const int64_t* segs, int n, bool (*admit)(ray_t*));
 ray_t* ray_env_resolve_rows(int64_t sym_id, uint8_t* rows) {
     return env_resolve_impl(sym_id, rows, false);
 }
@@ -1228,7 +1228,7 @@ static ray_t* env_resolve_impl(int64_t sym_id, uint8_t* rows, bool in_callee) {
         root = env_force_binding(segs[0], root);
         if (RAY_IS_ERR(root)) return root;       /* owned: the root's forcing failed */
     }
-    return env_walk_path(root, segs, n);
+    return env_walk_path(root, segs, n, NULL);
 }
 
 /* Is `fn` an accessor a dotted name calls: a unary builtin, or a variadic
@@ -1242,7 +1242,7 @@ RAY_INLINE bool env_fn_takes_one(const ray_t* fn) {
  * order.  An owned result, NULL when a segment names nothing, or the error
  * a column load raised.  Inlined: as a call of its own it cost a resolve
  * of a global dotted name about 4% in a loop of such reads. */
-RAY_INLINE ray_t* env_walk_path(ray_t* v, const int64_t* segs, int n) {
+RAY_INLINE ray_t* env_walk_path(ray_t* v, const int64_t* segs, int n, bool (*admit)(ray_t*)) {
     /* `v` is either a borrowed env/container pointer (fresh=false) or a
      * fresh temporal-extract result (fresh=true).  When switching between
      * the two we must release the previous fresh value to avoid leaks. */
@@ -1306,6 +1306,10 @@ RAY_INLINE ray_t* env_walk_path(ray_t* v, const int64_t* segs, int n) {
             ray_t* g = env_global_lookup(segs[i]);
             if (g && env_fn_takes_one(g)) fn = g;
         }
+        if (fn && admit && !admit(fn)) {   /* an accessor the caller does not call */
+            if (fresh) ray_release(v);
+            return NULL;
+        }
         if (fn) {
             /* The evaluator's call path: a builtin a restricted session may
              * not call is refused here as it is in (f v), a lazy value is
@@ -1347,7 +1351,16 @@ ray_t* ray_env_path_get(ray_t* head, int64_t sym_id) {
     const int64_t* segs;
     int n = ray_sym_segs(sym_id, &segs);
     if (n < 2 || !head) return NULL;
-    return env_walk_path(head, segs, n);
+    return env_walk_path(head, segs, n, NULL);
+}
+
+/* ray_env_path_get calling only the accessors `admit` admits: NULL, and
+ * nothing called, at the first segment whose accessor it does not. */
+ray_t* ray_env_path_get_if(ray_t* head, int64_t sym_id, bool (*admit)(ray_t*)) {
+    const int64_t* segs;
+    int n = ray_sym_segs(sym_id, &segs);
+    if (n < 2 || !head) return NULL;
+    return env_walk_path(head, segs, n, admit);
 }
 
 /* Flat-binding helpers: mutate a specific scope (global or top frame) by

@@ -33751,11 +33751,68 @@ static int hoist_bound_names(ray_t* e, int64_t* names, int n, int cap, bool with
 }
 
 enum { HOIST_MAX_LETS = 32 };
-typedef struct { int64_t from[HOIST_MAX_LETS]; int64_t to[HOIST_MAX_LETS]; int n; } hoist_ren_t;
+typedef struct {
+    int64_t from[HOIST_MAX_LETS]; int64_t to[HOIST_MAX_LETS]; int n;
+    /* the dotted names the last form reads below an aggregate or in a
+     * lambda written there (hoist_dotted_kept): left as written wherever
+     * they are read, as before, so one expression never reads a let and the
+     * global of the same name (#2549); every dotted name when they are
+     * more than the list holds */
+    const int64_t* kept; int nkept; bool all_kept;
+    /* the call's head being renamed: computed where the call runs (#2544) */
+    bool head;
+} hoist_ren_t;
 
+/* The name an entry renames reads: itself, or a dotted name's first
+ * segment (#2549). */
+static int64_t hoist_ren_key(int64_t from) {
+    const int64_t* segs;
+    return ray_sym_is_dotted(from) && ray_sym_segs(from, &segs) >= 1 ? segs[0] : from;
+}
+/* Drop the entries for `sym` bound again: its own and those of the dotted
+ * names below it. */
 static void hoist_ren_drop(hoist_ren_t* r, int64_t sym) {
-    for (int k = 0; k < r->n; k++)
-        if (r->from[k] == sym) { r->from[k] = r->from[r->n - 1]; r->to[k] = r->to[r->n - 1]; r->n--; return; }
+    int w = 0;
+    for (int k = 0; k < r->n; k++) {
+        if (hoist_ren_key(r->from[k]) == sym) continue;
+        r->from[w] = r->from[k]; r->to[w] = r->to[k]; w++;
+    }
+    r->n = w;
+}
+
+/* A dotted name read below a `let` a do binds, which the do's hoist binds
+ * under a hidden name (#2549): `head` is that binding's value, `path` the
+ * dotted name's id as an integer, and the walk past the head is the one the
+ * direct call's read of the dotted name takes (ray_env_path_get), its
+ * accessors and column links included.  The function object is the
+ * planner's own: no program can name it. */
+static ray_t* hoist_path_fn(ray_t* head, ray_t* path) {
+    if (!path || path->type != -RAY_I64) return ray_error("type", NULL);
+    ray_t* v = ray_env_path_get(head, path->i64);
+    if (v) return v;
+    ray_t* s = ray_sym_str(path->i64);   /* borrowed */
+    if (!s) return ray_error("name", "name: undefined name with no text (symbol %lld)", (long long)path->i64);
+    return ray_error("name", "'%.*s' undefined", (int)ray_str_len(s), ray_str_ptr(s));
+}
+
+/* `(<hoist_path_fn> <hidden> <id>)` for the dotted name `id` whose first
+ * segment is renamed to `hid`.  Owned, or NULL on oom. */
+static ray_t* hoist_rename_path(int64_t id, int64_t hid) {
+    ray_t* fn = ray_fn_binary("path", RAY_FN_NONE, hoist_path_fn);
+    ray_t* h = ray_sym(hid);
+    ray_t* k = ray_i64(id);
+    ray_t* call = fn && h && k && !RAY_IS_ERR(fn) && !RAY_IS_ERR(h) && !RAY_IS_ERR(k) ? ray_list_new(3) : NULL;
+    ray_t* parts[3] = { fn, h, k };
+    for (int i = 0; i < 3 && call && !RAY_IS_ERR(call); i++) {
+        ray_t* nx = ray_list_append(call, parts[i]);   /* a failed append leaves call */
+        if (!nx || RAY_IS_ERR(nx)) { ray_release(call); call = nx ? nx : ray_error("oom", NULL); break; }
+        call = nx;
+    }
+    if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+    if (h && !RAY_IS_ERR(h)) ray_release(h);
+    if (k && !RAY_IS_ERR(k)) ray_release(k);
+    if (!call || RAY_IS_ERR(call)) { if (call) ray_error_free(call); return NULL; }
+    return call;
 }
 
 /* `e` with each read of a name in `r` renamed to its hidden name.  Not the
@@ -33768,8 +33825,23 @@ static ray_t* hoist_rename(ray_t* e, hoist_ren_t r, int depth) {
     if (r.n == 0) { ray_retain(e); return e; }
     if ((depth & 7) == 7 && walk_short()) { ray_retain(e); return e; }
     if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) {
+        bool kept = false;
+        if (!r.head && ray_sym_is_dotted(e->i64)) {
+            kept = r.all_kept;
+            for (int k = 0; k < r.nkept && !kept; k++) kept = r.kept[k] == e->i64;
+        }
+        if (kept) { ray_retain(e); return e; }
         for (int k = 0; k < r.n; k++)
             if (r.from[k] == e->i64) { ray_t* s = ray_sym(r.to[k]); return s ? s : ray_error("oom", NULL); }
+        /* a dotted name below such a name reads through its hidden binding,
+         * not the global of the first segment (#2549) */
+        const int64_t* segs;
+        if (ray_sym_is_dotted(e->i64) && ray_sym_segs(e->i64, &segs) >= 2)
+            for (int k = 0; k < r.n; k++)
+                if (r.from[k] == segs[0]) {
+                    ray_t* p = hoist_rename_path(e->i64, r.to[k]);
+                    return p ? p : ray_error("oom", NULL);
+                }
         ray_retain(e); return e;
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > 256) {
@@ -33778,22 +33850,18 @@ static ray_t* hoist_rename(ray_t* e, hoist_ren_t r, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     if (hoist_is_head(h, "quote", 5) || value_fn_head(h)) { ray_retain(e); return e; }
+    r.head = false;
     int64_t from = 0;
     if (hoist_is_head(h, "fn", 2) && e->len >= 2) {
         /* the parameters are the lambda's own */
         ray_t* ps = es[1];
-        for (int k = r.n - 1; k >= 0; k--) {
-            bool param = false;
-            if (ps && ps->type == RAY_SYM)
-                for (int64_t j = 0; j < ps->len && !param; j++)
-                    param = ray_read_sym(ray_data(ps), j, ps->type, ps->attrs) == r.from[k];
-            else if (ps && ps->type == RAY_LIST)
-                for (int64_t j = 0; j < ps->len && !param; j++) {
-                    ray_t* p = ((ray_t**)ray_data(ps))[j];
-                    param = p && p->type == -RAY_SYM && p->i64 == r.from[k];
-                }
-            if (param) hoist_ren_drop(&r, r.from[k]);
-        }
+        if (ps && ps->type == RAY_SYM)
+            for (int64_t j = 0; j < ps->len; j++) hoist_ren_drop(&r, ray_read_sym(ray_data(ps), j, ps->type, ps->attrs));
+        else if (ps && ps->type == RAY_LIST)
+            for (int64_t j = 0; j < ps->len; j++) {
+                ray_t* p = ((ray_t**)ray_data(ps))[j];
+                if (p && p->type == -RAY_SYM) hoist_ren_drop(&r, p->i64);
+            }
         from = 2;
     }
     bool binder = (hoist_is_head(h, "let", 3) || hoist_is_head(h, "set", 3)) && e->len == 3 &&
@@ -33803,7 +33871,13 @@ static ray_t* hoist_rename(ray_t* e, hoist_ren_t r, int depth) {
     for (int64_t i = 0; i < e->len; i++) {
         ray_t* s;
         if (i < from || (binder && i == 1)) { ray_retain(es[i]); s = es[i]; }
-        else s = hoist_rename(es[i], r, depth + 1);
+        else if (i == 0 && es[0]->type == -RAY_SYM) {
+            /* a call's head is computed where the call runs, as the direct
+             * call computes it, whatever encloses the call (#2544) */
+            r.head = true;
+            s = hoist_rename(es[0], r, depth + 1);
+            r.head = false;
+        } else s = hoist_rename(es[i], r, depth + 1);
         if (!s || RAY_IS_ERR(s)) { ray_release(out); return s ? s : ray_error("oom", NULL); }
         ray_t* nx = ray_list_append(out, s);
         ray_release(s);
@@ -34797,6 +34871,126 @@ static ray_t* hoist_do_group(ray_t* e, hoist_ctx_t* c, int depth) {
     return e;
 }
 
+/* `head`'s value at the dotted name `id`, read as the direct call reads it
+ * (ray_env_path_get), when each accessor the walk calls is a builtin with
+ * no effect (ray_pmap_fn_pure); NULL when a segment names nothing, raises,
+ * or names any other function, which is then never called here.  Owned. */
+static ray_t* hoist_key_walk(ray_t* head, int64_t id) {
+    ray_t* v = ray_env_path_get_if(head, id, ray_pmap_fn_pure);
+    if (v && RAY_IS_ERR(v)) { ray_error_free(v); return NULL; }
+    if (v && ray_is_lazy(v)) {
+        v = ray_lazy_materialize(v);
+        if (!v || RAY_IS_ERR(v)) { if (v) ray_error_free(v); return NULL; }
+    }
+    /* an atom only: a vector, a dict or a table bound here would be read
+     * as a let of the query's rows, where (at ns 'k) is a call (#2549) */
+    if (v && v->type >= 0) { ray_release(v); return NULL; }
+    return v;
+}
+
+/* The dotted names `e` reads on its always-evaluated paths whose first
+ * segment is one of `names[0..nn)`, added to `out[0..n)` once each, up to
+ * `cap`. */
+static int hoist_dotted_reads(ray_t* e, const int64_t* names, int nn, int64_t* out, int n, int cap, int depth) {
+    if (!e || n >= cap || depth > 64) return n;
+    if (e->type == -RAY_SYM) {
+        if ((e->attrs & ATTR_QUOTED) || !ray_sym_is_dotted(e->i64)) return n;
+        int64_t key = hoist_ren_key(e->i64);
+        bool hit = false;
+        for (int k = 0; k < nn && !hit; k++) hit = names[k] == key;
+        for (int k = 0; k < n && hit; k++) hit = out[k] != e->i64;
+        if (hit) out[n++] = e->i64;
+        return n;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return n;
+    ray_t** es = (ray_t**)ray_data(e);
+    /* only through a call that evaluates each of its arguments: a head
+     * holding a builtin that is no special form nor an aggregate, or a
+     * lambda.  An arm of an
+     * if, an operand of an and or an or, a try's body, a quote, a lambda
+     * written there: read where it runs, if it runs (#2549) */
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || ray_sym_is_dotted(h->i64)) return n;
+    ray_t* f = ray_env_get_head(h->i64);
+    if (!f || RAY_IS_ERR(f)) return n;
+    bool plain_call = f->type == RAY_LAMBDA ||
+        ((f->type == RAY_UNARY || f->type == RAY_BINARY || f->type == RAY_VARY) &&
+         !(f->attrs & (RAY_FN_SPECIAL_FORM | RAY_FN_AGGR)));   /* below an aggregate: left as written */
+    if (!plain_call) return n;
+    for (int64_t i = 1; i < e->len && n < cap; i++) n = hoist_dotted_reads(es[i], names, nn, out, n, cap, depth + 1);
+    return n;
+}
+
+/* The dotted names `e` reads below an aggregate (a head whose function
+ * carries the aggregate flag) or in a lambda written in it, a call's head
+ * aside, whose first segment is one of `names[0..nn)`: added to
+ * `out[0..n)` once each, `*over` set past `cap`.  The planner reads a call
+ * of the walk there row by row, where it reads (at ns 'k) over the whole
+ * column, so such a name is left as written (#2549). */
+static int hoist_dotted_kept(ray_t* e, const int64_t* names, int nn, int64_t* out, int n, int cap,
+                             bool kept, bool* over, int depth) {
+    if (!e || *over) return n;
+    if (depth > 64) { *over = true; return n; }
+    if (e->type == -RAY_SYM) {
+        if (!kept || (e->attrs & ATTR_QUOTED) || !ray_sym_is_dotted(e->i64)) return n;
+        const int64_t* segs;
+        if (ray_sym_segs(e->i64, &segs) < 2) return n;
+        bool hit = false;
+        for (int k = 0; k < nn && !hit; k++) hit = names[k] == segs[0];
+        for (int k = 0; k < n && hit; k++) hit = out[k] != e->i64;
+        if (!hit) return n;
+        if (n >= cap) { *over = true; return n; }
+        out[n++] = e->i64;
+        return n;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return n;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (hoist_is_head(h, "quote", 5) || value_fn_head(h)) return n;
+    bool inner = kept || (hoist_is_head(h, "fn", 2) && e->len >= 2);
+    if (!inner && h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && !ray_sym_is_dotted(h->i64)) {
+        ray_t* hf = ray_env_get_head(h->i64);
+        inner = hf && !RAY_IS_ERR(hf) && hf->type >= RAY_LAMBDA && hf->type <= RAY_VARY && (hf->attrs & RAY_FN_AGGR);
+    }
+    /* a dotted head is computed where its call runs (#2544) */
+    int64_t i0 = h && h->type == -RAY_SYM ? 1 : 0;
+    for (int64_t i = i0; i < e->len && !*over; i++)
+        n = hoist_dotted_kept(es[i], names, nn, out, n, cap, inner, over, depth + 1);
+    return n;
+}
+
+/* Whether `e` mentions (outside a quote) a dotted name whose first segment
+ * is one of `names[0..nn)`: no lookup, so a `do` with none pays only this
+ * walk for the dotted reads (#2549). */
+static bool hoist_has_dotted_below(ray_t* e, const int64_t* names, int nn, int depth) {
+    if (!e || depth > 64) return false;
+    if (e->type == -RAY_SYM) {
+        if ((e->attrs & ATTR_QUOTED) || !ray_sym_is_dotted(e->i64)) return false;
+        const int64_t* segs;
+        if (ray_sym_segs(e->i64, &segs) < 2) return false;
+        for (int k = 0; k < nn; k++) if (names[k] == segs[0]) return true;
+        return false;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (hoist_is_head(es[0], "quote", 5) || value_fn_head(es[0])) return false;
+    for (int64_t i = 0; i < e->len; i++) if (hoist_has_dotted_below(es[i], names, nn, depth + 1)) return true;
+    return false;
+}
+
+/* Whether the dotted name `id` is the head of a call in `e` (outside a
+ * quote).  Such a head is left to hoist_rename_path: its value is computed
+ * where the call runs, as the direct call computes it, so a member holding
+ * a symbol names the function it is called as there (#2544). */
+static bool hoist_dotted_is_head(ray_t* e, int64_t id, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > 64) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (hoist_is_head(es[0], "quote", 5) || value_fn_head(es[0])) return false;
+    if (es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) && es[0]->i64 == id) return true;
+    for (int64_t i = 0; i < e->len; i++) if (hoist_dotted_is_head(es[i], id, depth + 1)) return true;
+    return false;
+}
+
 /* `e` with each multi-form `do` on its always-evaluated paths replaced by
  * its last form, the earlier forms evaluated once over the clause's rows and
  * their `let`s bound under hidden names in the innermost scope (the one the
@@ -34869,13 +35063,41 @@ static ray_t* hoist_do_expr(ray_t* e, hoist_ctx_t* c, int depth) {
             }
             bn[nb] = names[k]; bv[nb] = now; brows[nb] = (int8_t)(rws < 0 ? 2 : rws); nb++;
         }
+        /* a dotted name the last form reads below one of those lets on its
+         * always-evaluated paths, not as a call's head, whose every segment
+         * past the head is a key, a column or an accessor with no effect and
+         * whose value is an atom: read here, as the direct call reads it
+         * right after them, and bound under a hidden name as they are
+         * (#2549).  Any other is left to hoist_rename_path, which walks it
+         * when, and only if, the last form reads it. */
+        int64_t kept[HOIST_MAX_LETS];
+        int nkept = 0;
+        bool all_kept = false;
+        if (!err && nb > 0 && hoist_has_dotted_below(es[e->len - 1], bn, nb, 0)) {
+            int64_t dn[HOIST_MAX_LETS];
+            int nlets = nb;   /* the lets alone: the dotted reads join bn after them */
+            nkept = hoist_dotted_kept(es[e->len - 1], bn, nlets, kept, 0, HOIST_MAX_LETS, false, &all_kept, 0);
+            int nd = hoist_dotted_reads(es[e->len - 1], bn, nlets, dn, 0, HOIST_MAX_LETS - nb, 0);
+            for (int k = 0; k < nd && nb < HOIST_MAX_LETS; k++) {
+                const int64_t* segs;
+                ray_sym_segs(dn[k], &segs);
+                int hk = -1;
+                for (int j = 0; j < nlets && hk < 0; j++) if (bn[j] == segs[0]) hk = j;
+                bool left = all_kept;
+                for (int j = 0; j < nkept && !left; j++) left = kept[j] == dn[k];
+                ray_t* now = hk >= 0 && !left && !hoist_dotted_is_head(es[e->len - 1], dn[k], 0)
+                           ? hoist_key_walk(bv[hk], dn[k]) : NULL;
+                if (!now) continue;
+                bn[nb] = dn[k]; bv[nb] = now; brows[nb] = brows[hk]; nb++;
+            }
+        }
         g_active_query_table = aqt;
         ray_env_pop_scope();
         ray_release(rows);
         if (err) { for (int k = 0; k < nb; k++) ray_release(bv[k]); return err; }
         /* bound under hidden names, in the verb's scope; a value of the rows
          * as long as the kept rows stands for them over the whole table */
-        hoist_ren_t ren = { .n = 0 };
+        hoist_ren_t ren = { .n = 0, .kept = kept, .nkept = nkept, .all_kept = all_kept };
         for (int k = 0; k < nb && !err; k++) {
             ray_t* v = bv[k];
             if (brows[k] == 1 && c->idx && !c->kept_only && (ray_is_vec(v) || v->type == RAY_LIST) && ray_len(v) == nrows_seen) {

@@ -103,6 +103,7 @@ bool      ray_env_query_only_rowwise(int64_t sym_id);
  * NULL.  Borrowed. */
 ray_t*    ray_env_query_only_fn(int64_t sym_id);
 ray_t*    ray_env_path_get(ray_t* head, int64_t sym_id);
+ray_t*    ray_env_path_get_if(ray_t* head, int64_t sym_id, bool (*admit)(ray_t*));
 ray_t*    ray_env_get_local(int64_t sym_id);
 /* A dotted name's leaf sits under a global chain of dicts held only once. */
 bool      ray_env_dotted_sole(int64_t sym_id, ray_t* leaf);
