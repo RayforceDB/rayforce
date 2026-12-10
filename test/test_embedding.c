@@ -393,14 +393,14 @@ static test_result_t test_hnsw_save_load(void) {
     const char* dir = ray_test_tmp("/tmp/ray_hnsw_test_idx");
     /* Build and save in 'ip metric. */
     ray_eval_str("(set __idx (.emb.hnsw.build " FIVE_VECS " 'ip 4 50))");
-    char expr[512];
-    snprintf(expr, sizeof(expr), "(.emb.hnsw.set \"%s\" __idx)", dir);
+    char expr[1024];
+    TEST_PATHF(expr, "(.emb.hnsw.set \"%s\" __idx)", dir);
     ray_t* saved = ray_eval_str(expr);
     TEST_ASSERT_FALSE(RAY_IS_ERR(saved));
     ray_eval_str("(.emb.hnsw.free __idx)");
 
     /* Load from disk, confirm metric still 'ip, then query. */
-    snprintf(expr, sizeof(expr), "(set __idx2 (.emb.hnsw.get \"%s\"))", dir);
+    TEST_PATHF(expr, "(set __idx2 (.emb.hnsw.get \"%s\"))", dir);
     ray_t* loaded = ray_eval_str(expr);
     TEST_ASSERT_FALSE(RAY_IS_ERR(loaded));
 
@@ -1023,8 +1023,8 @@ static test_result_t test_hnsw_load_rejects_bad_neighbor(void) {
     TEST_ASSERT_EQ_I(ray_hnsw_save(idx, dir), RAY_OK);
     ray_hnsw_free(idx);
 
-    char path[256];
-    snprintf(path, sizeof(path), "%s/hnsw_layer_0.bin", dir);
+    char path[1024];
+    TEST_PATHF(path, "%s/hnsw_layer_0.bin", dir);
     FILE* f = fopen(path, "r+b");
     TEST_ASSERT_NOT_NULL(f);
     /* Layer metadata is two int64 values; overwrite the first neighbor. */

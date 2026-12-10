@@ -948,7 +948,7 @@ static ray_err_t golden_sym(int i, const char* dir, const char** name) {
     else return RAY_ERR_RANGE;
     uint8_t buf[4096];
     for (int k = 0; k < 1024; k++) ray_write_sym(buf, k, ids[k], RAY_SYM, attrs);
-    char path[512]; snprintf(path, sizeof path, "%s/%s.bin", dir, *name);
+    char path[1024]; TEST_PATHF(path, "%s/%s.bin", dir, *name);
     FILE* f = fopen(path, "wb+");
     if (!f) return RAY_ERR_IO;
     ray_encw_t w;
@@ -1006,7 +1006,7 @@ static const char* golden_emit_all(const char* dir) {
         const char* name; int force, want;
         ray_t* v = golden_vec(i, &name, &force, &want);
         if (!v) break;
-        char path[512]; snprintf(path, sizeof path, "%s/%s.bin", dir, name);
+        char path[1024]; TEST_PATHF(path, "%s/%s.bin", dir, name);
         ray_encw_test_force(force);
         ray_err_t e = ray_col_save_gen(v, path, 2);
         ray_encw_test_force(-1);
@@ -1025,7 +1025,7 @@ static const char* golden_emit_all(const char* dir) {
     }
     for (int i = 0; i < 2; i++) {
         const char* name; ray_err_t e = golden_sym(i, dir, &name);
-        char path[512]; snprintf(path, sizeof path, "%s/%s.bin", dir, name);
+        char path[1024]; TEST_PATHF(path, "%s/%s.bin", dir, name);
         if (e != RAY_OK || file_desc0_encoding(path) != g_sym_want[i]) {
             snprintf(why, sizeof why, "%s: save %d / encoding %d", name, (int)e, file_desc0_encoding(path));
             return why;
@@ -1055,9 +1055,9 @@ static test_result_t test_golden_match(void) {
     TEST_ASSERT_FMT(why == NULL, "%s", why);
     const char* const* names = g_golden_names;
     for (size_t i = 0; names[i]; i++) {
-        char a[512], b[512];
+        char a[512], b[1024];
         snprintf(a, sizeof a, "%s/%s.bin", ENC_GOLDEN_DIR, names[i]);
-        snprintf(b, sizeof b, "%s/golden/%s.bin", ray_test_tmp(ENCFMT_TMP), names[i]);
+        TEST_PATHF(b, "%s/golden/%s.bin", ray_test_tmp(ENCFMT_TMP), names[i]);
         size_t na = 0, nb = 0; uint8_t* pa = read_file(a, &na); uint8_t* pb = read_file(b, &nb);
         bool ok = pa && pb && na == nb && memcmp(pa, pb, na) == 0;
         bool have_fixture = pa != NULL;
@@ -1083,9 +1083,9 @@ static test_result_t test_golden_stream(void) {
         ray_col_stream_abort(&w);
         ray_release(v);
         TEST_ASSERT_FMT(e == RAY_OK, "%s: stream %d", name, (int)e);
-        char a[512], b[512];
+        char a[512], b[1024];
         snprintf(a, sizeof a, "%s/%s.bin", ENC_GOLDEN_DIR, name);
-        snprintf(b, sizeof b, "%s/gs/%s", ray_test_tmp(ENCFMT_TMP), name);
+        TEST_PATHF(b, "%s/gs/%s", ray_test_tmp(ENCFMT_TMP), name);
         size_t na, nb; uint8_t* pa = read_file(a, &na); uint8_t* pb = read_file(b, &nb);
         bool same = pa && pb && na == nb && memcmp(pa, pb, na) == 0;
         free(pa); free(pb);
@@ -1400,16 +1400,16 @@ static test_result_t test_chunks_core_count(void) {
     uint32_t cores = ray_pool_total_workers(ray_pool_get());
     static const uint32_t ws[3] = { 1, 2, 4 };
     bool ok = true, same = true;
-    char path[512];
+    char path[1024];
     for (int k = 0; k < 3 && ok; k++) {
-        snprintf(path, sizeof path, "%s/%s.ref", ray_test_tmp(ENCFMT_TMP), col[k].name);
+        TEST_PATHF(path, "%s/%s.ref", ray_test_tmp(ENCFMT_TMP), col[k].name);
         ok = encw_file(path, col[k].type, col[k].attrs, col[k].data, col[k].esz, N, col[k].sc, false) == RAY_OK;
         size_t nr = 0; uint8_t* ref = ok ? read_file(path, &nr) : NULL;
         ok = ok && ref;
         for (int w = 0; w < 3 && ok; w++) {
             ray_pool_destroy();
             if (ray_pool_init_total(ws[w]) != RAY_OK) { ok = false; break; }
-            snprintf(path, sizeof path, "%s/%s.par", ray_test_tmp(ENCFMT_TMP), col[k].name);
+            TEST_PATHF(path, "%s/%s.par", ray_test_tmp(ENCFMT_TMP), col[k].name);
             ok = encw_file(path, col[k].type, col[k].attrs, col[k].data, col[k].esz, N, col[k].sc, true) == RAY_OK;
             size_t np = 0; uint8_t* par = ok ? read_file(path, &np) : NULL;
             ok = ok && par;

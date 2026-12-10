@@ -2119,8 +2119,8 @@ static test_result_t test_domain_extend_reopen_flat(void) {
 /* Write `words` as the symfile at `path` the way another process's writer
  * does: a tmp file renamed over it (a new inode). */
 static bool write_symfile_at(const char* path, const char* const* words, int n, bool in_place) {
-    char tmp[256];
-    snprintf(tmp, sizeof tmp, "%s.ext", path);
+    char tmp[1024];
+    TEST_PATHF(tmp, "%s.ext", path);
     FILE* f = fopen(in_place ? path : tmp, "wb");
     if (!f) return false;
     uint32_t magic = 0x4C525453U;   /* "STRL" */
@@ -2541,11 +2541,11 @@ static bool dom_file_bytes(const char* path, uint8_t** out, long* n) {
 static test_result_t test_domain_flush_append(void) {
     const char* pa = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_app");
     const char* pb = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_one");
-    char buf[64];
+    char buf[1024];
     for (int k = 0; k < 2; k++) {
         const char* p = k ? pb : pa;
         unlink(p);
-        snprintf(buf, sizeof(buf), "%s.lk", p); unlink(buf);
+        TEST_PATHF(buf, "%s.lk", p); unlink(buf);
     }
     ray_sym_domain_t* a = ray_sym_domain_open_or_create(pa);
     ray_sym_domain_t* b = ray_sym_domain_open_or_create(pb);
@@ -2585,7 +2585,7 @@ static test_result_t test_domain_flush_append(void) {
     for (int k = 0; k < 2; k++) {
         const char* p = k ? pb : pa;
         unlink(p);
-        snprintf(buf, sizeof(buf), "%s.lk", p); unlink(buf);
+        TEST_PATHF(buf, "%s.lk", p); unlink(buf);
     }
     PASS();
 }
@@ -2596,12 +2596,12 @@ static test_result_t test_domain_flush_append(void) {
  * new, durable or not, writes and syncs nothing: it succeeds on a file
  * made read-only. */
 static void dom_app_clean(const char* p) {
-    /* room for a 256-byte path (callers build theirs in char[256]) plus
-     * the suffix: a smaller buffer truncates the name it unlinks */
-    char b[256 + sizeof ".lk"];
+    /* a name that does not fit fails the test (TEST_PATHF) rather than
+     * unlinking a truncated one */
+    char b[1024 + sizeof ".lk"];
     unlink(p);
-    snprintf(b, sizeof(b), "%s.lk", p); unlink(b);
-    snprintf(b, sizeof(b), "%s.ix", p); unlink(b);
+    TEST_PATHF(b, "%s.lk", p); unlink(b);
+    TEST_PATHF(b, "%s.ix", p); unlink(b);
 }
 static test_result_t test_domain_flush_append_in_place(void) {
     const char* p = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_inpl");
@@ -2775,7 +2775,7 @@ static test_result_t test_domain_append_failed(void) {
     SKIP("RLIMIT_FSIZE injection is POSIX only");
 #else
     const char* p = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_afail");
-    char q[256]; snprintf(q, sizeof(q), "%s_new", p);
+    char q[1024]; TEST_PATHF(q, "%s_new", p);
     dom_app_clean(p); dom_app_clean(q);
     char buf[64];
     ray_sym_domain_t* d = ray_sym_domain_open_or_create(p);
@@ -3048,8 +3048,8 @@ static test_result_t test_domain_append_before_map(void) {
  * opened image ends at its counted records, not at its file size. */
 static test_result_t test_domain_held_torn_tail(void) {
     const char* p = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_heldtorn");
-    char buf[64], tp[256];
-    snprintf(tp, sizeof(tp), "%s.new", p);
+    char buf[64], tp[1024];
+    TEST_PATHF(tp, "%s.new", p);
     const uint8_t junk[] = { 5,0,0,0,'j','u','n','k','z' };
     const char* longer[1] = { "a-record-longer-than-the-torn-tail" };
     const char* shorter[1] = { "x" };
@@ -3130,8 +3130,8 @@ static test_result_t test_domain_held_torn_tail(void) {
         ray_sym_domain_release(d);
     }
     dom_app_clean(p);
-    char z[260];
-    snprintf(z, sizeof(z), "%s.new", p);
+    char z[1024];
+    TEST_PATHF(z, "%s.new", p);
     unlink(z);
     PASS();
 }
@@ -3254,16 +3254,17 @@ static test_result_t test_domain_compress_torn_tail(void) {
 #define ZC_N 600000
 static uint32_t g_zc_total;   /* the pool the test found, threads with main; 0 for none */
 static bool g_zc_saved;
+#define ZC_PATH 1024      /* p and q hold ZC_PATH bytes, tp 2 * ZC_PATH */
 static void dom_zc_paths(char* p, char* q, char* tp) {
-    snprintf(p, 256, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_zccan"));
-    snprintf(q, 256, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_zccan_run"));
+    ray_test_pathf(__FILE__, __LINE__, p, ZC_PATH, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_zccan"));
+    ray_test_pathf(__FILE__, __LINE__, q, ZC_PATH, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_zccan_run"));
     /* the temporary file ray_sym_domain_compress writes beside the domain */
-    snprintf(tp, 512, "%s.z.%llu.tmp", q, (unsigned long long)getpid());
+    ray_test_pathf(__FILE__, __LINE__, tp, 2 * ZC_PATH, "%s.z.%llu.tmp", q, (unsigned long long)getpid());
 }
 /* What the test leaves when it fails early: its files, and the pool it
  * replaced, put back as it found it. */
 static void domain_zc_teardown(void) {
-    char p[256], q[256], tp[512];
+    char p[ZC_PATH], q[ZC_PATH], tp[2 * ZC_PATH];
     dom_zc_paths(p, q, tp);
     dom_app_clean(p);
     dom_app_clean(q);
@@ -3277,7 +3278,7 @@ static void domain_zc_teardown(void) {
     domain_teardown();
 }
 static test_result_t test_domain_compress_cancel(void) {
-    char p[256], q[256], tp[512];
+    char p[ZC_PATH], q[ZC_PATH], tp[2 * ZC_PATH];
     dom_zc_paths(p, q, tp);
     dom_app_clean(p);
     ray_pool_t* found = ray_pool_live();
@@ -4416,8 +4417,8 @@ static test_result_t test_domain_index_writers(void) {
     ix_unlink_all();
 
     const char* p = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_ixi");
-    char pix[256];
-    snprintf(pix, sizeof pix, "%s.ix", p);
+    char pix[1024];
+    TEST_PATHF(pix, "%s.ix", p);
     unlink(p);
     unlink(pix);
     dom = ray_sym_domain_create_import(p);
@@ -4462,8 +4463,8 @@ static test_result_t test_domain_index_writers(void) {
     }
     unlink(p);
     unlink(pix);
-    char plk[256];
-    snprintf(plk, sizeof plk, "%s.lk", p);
+    char plk[1024];
+    TEST_PATHF(plk, "%s.lk", p);
     unlink(plk);
     unsetenv("RAY_SYM_INDEX_MIN");
     PASS();
@@ -4778,10 +4779,10 @@ static test_result_t test_domain_ixh_other_image(void) {
     }
     xw[58] = "x58";
     const char* other = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "2");
-    char oix[320], oixh[320], gix[320];
-    snprintf(oix, sizeof oix, "%s.ix", other);
-    snprintf(oixh, sizeof oixh, "%s.ixh", other);
-    snprintf(gix, sizeof gix, "%s.ix", TMP_DOM_SYM_PATH);
+    char oix[1024], oixh[1024], gix[1024];
+    TEST_PATHF(oix, "%s.ix", other);
+    TEST_PATHF(oixh, "%s.ixh", other);
+    TEST_PATHF(gix, "%s.ix", TMP_DOM_SYM_PATH);
     TEST_ASSERT(write_symfile(other, xw, 60), "other file");
     ray_sym_domain_t* od = ray_sym_domain_open(other);   /* its index and sidecar */
     TEST_ASSERT_NOT_NULL(od);
@@ -4879,16 +4880,16 @@ static test_result_t test_domain_ixh_lazy(void) {
         } else {
             /* another root, of the same lengths, copied over this one in
              * place, its index and sidecar with it */
-            char other[300];
-            snprintf(other, sizeof other, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_other"));
+            char other[1024];
+            TEST_PATHF(other, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_other"));
             ix_gen(&ix_vb, "LZ", N + 30);   /* other strings, same lengths */
             TEST_ASSERT(ix_write_vocab(other, &ix_vb, N + 3), "other root");
             ray_sym_domain_t* od = ray_sym_domain_open(other);
             TEST_ASSERT_NOT_NULL(od);
             ray_sym_domain_release(od);
-            char oix[320], oixh[320];
-            snprintf(oix, sizeof oix, "%s.ix", other);
-            snprintf(oixh, sizeof oixh, "%s.ixh", other);
+            char oix[1024], oixh[1024];
+            TEST_PATHF(oix, "%s.ix", other);
+            TEST_PATHF(oixh, "%s.ixh", other);
             size_t l1 = 0, l2 = 0, l3 = 0;
             uint8_t* a = slurp(other, &l1);
             uint8_t* b = slurp(oix, &l2);
@@ -4898,7 +4899,7 @@ static test_result_t test_domain_ixh_lazy(void) {
             free(a); free(b); free(c);
             TEST_ASSERT_NULL(ray_sym_domain_open(TMP_DOM_SYM_PATH));
             unlink(other); unlink(oix); unlink(oixh);
-            snprintf(oix, sizeof oix, "%s.lk", other); unlink(oix);
+            TEST_PATHF(oix, "%s.lk", other); unlink(oix);
         }
         ray_sym_domain_release(dom);
     }
@@ -5144,16 +5145,16 @@ static test_result_t test_domain_ixh_held(void) {
             }
         }
         if (v == 1) {
-            char other[300];
-            snprintf(other, sizeof other, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_other"));
+            char other[1024];
+            TEST_PATHF(other, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_other"));
             ix_gen(&ix_vb, "HD", N + 10);   /* other strings, same lengths */
             TEST_ASSERT(ix_write_vocab(other, &ix_vb, N + 3), "other root");   /* as many blocks */
             ray_sym_domain_t* od = ray_sym_domain_open(other);
             TEST_ASSERT_NOT_NULL(od);
             ray_sym_domain_release(od);
-            char oix[320], oixh[320];
-            snprintf(oix, sizeof oix, "%s.ix", other);
-            snprintf(oixh, sizeof oixh, "%s.ixh", other);
+            char oix[1024], oixh[1024];
+            TEST_PATHF(oix, "%s.ix", other);
+            TEST_PATHF(oixh, "%s.ixh", other);
             size_t l1 = 0, l2 = 0, l3 = 0;
             uint8_t* a = slurp(other, &l1);
             uint8_t* b = slurp(oix, &l2);
@@ -5164,7 +5165,7 @@ static test_result_t test_domain_ixh_held(void) {
             free(a); free(b); free(c);
             TEST_ASSERT_NULL(ray_sym_domain_open(TMP_DOM_SYM_PATH));
             unlink(other); unlink(oix); unlink(oixh);
-            snprintf(oix, sizeof oix, "%s.lk", other); unlink(oix);
+            TEST_PATHF(oix, "%s.lk", other); unlink(oix);
         }
         free(h);
         ray_sym_domain_release(dom);

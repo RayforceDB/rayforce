@@ -2447,9 +2447,9 @@ static uint64_t ae_dec(const char* name, uint64_t* full) {
 }
 /* q's answer as .csv.write bytes (malloc'd; NULL on a failure). */
 static char* ae_csv(const char* q, size_t* n) {
-    char path[512], e[1024];
-    snprintf(path, sizeof path, "%s/a.csv", ray_test_tmp(AE_TMP));
-    snprintf(e, sizeof e, "(.csv.write %s \"%s\")", q, path);
+    char path[1024], e[2048];
+    TEST_PATHF(path, "%s/a.csv", ray_test_tmp(AE_TMP));
+    TEST_PATHF(e, "(.csv.write %s \"%s\")", q, path);
     ray_t* r = ae_eval(e);
     bool ok = r && !RAY_IS_ERR(r);
     ae_drop(r);
@@ -2925,8 +2925,8 @@ static test_result_t test_group_radix_transient_release(void) {
     SKIP("the early page release is Linux only; its counter is DEBUG");
 #else
     if (!ae_kernel_advises()) SKIP("this kernel has no transparent huge pages");
-    char path[512];
-    snprintf(path, sizeof(path), "%s", ray_test_tmp(AE_TMP "/buddyinfo"));
+    char path[1024];
+    TEST_PATHF(path, "%s", ray_test_tmp(AE_TMP "/buddyinfo"));
     bool w = ae_buddy_write(path, 0);   /* none free */
     ray_vm_test_buddyinfo_path_set(path);
     ae_eval_ok("(set n 8000000)");

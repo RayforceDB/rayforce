@@ -309,7 +309,7 @@ static ray_t* sr_f64(int64_t n, int64_t null_every) {
 
 /* Save `v` as generation 2 under the root as <name> and map it back. */
 static ray_t* sr_gen2(ray_t* v, const char* name) {
-    char p[512]; snprintf(p, sizeof p, "%s/%s", sr_root(), name);
+    char p[1024]; TEST_PATHF(p, "%s/%s", sr_root(), name);
     if (ray_col_save_gen(v, p, 2) != RAY_OK) return NULL;
     return ray_col_mmap(p);
 }
@@ -486,8 +486,8 @@ static void sr_sym(void* ctx, uint32_t wid, int64_t b, int64_t e, const ray_col_
     t->widths[b < 1500 ? 0 : 1] = p[0].attrs & RAY_SYM_W_MASK;
 }
 static test_result_t test_walk_sym_widths(void) {
-    char dir[512], sym[512];
-    snprintf(sym, sizeof sym, "%s/pw/.sym", sr_root());
+    char dir[1024], sym[1024];
+    TEST_PATHF(sym, "%s/pw/.sym", sr_root());
     for (int p = 0; p < 2; p++) {
         int64_t n = 1500, distinct = p ? 300 : 20;            /* W8 (< 256 ids) then W16 */
         ray_t* s = ray_sym_vec_new(RAY_SYM_W64, n); s->len = n;
@@ -497,11 +497,11 @@ static test_result_t test_walk_sym_widths(void) {
         }
         ray_t* t = ray_table_new(1);
         t = ray_table_add_col(t, ray_sym_intern("s", 1), s); ray_release(s);
-        snprintf(dir, sizeof dir, "%s/pw/2024.01.0%d/t", sr_root(), p + 1);
+        TEST_PATHF(dir, "%s/pw/2024.01.0%d/t", sr_root(), p + 1);
         TEST_ASSERT_EQ_I(ray_splay_save_mode(t, dir, sym, RAY_COMPRESS_ON), RAY_OK);
         ray_release(t);
     }
-    snprintf(dir, sizeof dir, "%s/pw", sr_root());
+    TEST_PATHF(dir, "%s/pw", sr_root());
     ray_t* t = ray_read_parted(dir, "t");
     TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
     ray_col_src_t s; TEST_ASSERT_NULL(ray_table_col_src(t, ray_sym_intern("s", 1), &s));
@@ -525,7 +525,7 @@ static test_result_t test_walk_ragged_parted(void) {
         sr_evalf_ok("(.db.splayed.set \"" SR_TMP "/rg/2024.01.0%d/t/\" %s {compress: false})", p + 1,
                     p == 2 ? "(table [a] (list (til 3000)))"
                            : "(table [a v] (list (til 3000) (as 'I32 (map (fn [j] (if (== 0 (% j 9)) 0N j)) (til 3000)))))");
-    char root[512]; snprintf(root, sizeof root, "%s/rg", sr_root());
+    char root[1024]; TEST_PATHF(root, "%s/rg", sr_root());
     ray_t* t = ray_read_parted(root, "t");
     TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
     ray_col_src_t s; TEST_ASSERT_NULL(ray_table_col_src(t, ray_sym_intern("v", 1), &s));
@@ -865,7 +865,7 @@ static test_result_t test_walk_materialized_parted(void) {
         sr_evalf_ok("(.db.splayed.set \"" SR_TMP "/mp/2024.01.0%d/t/\" %s {compress: false})", p + 1,
                     p == 1 ? "(table [a] (list (til 3000)))"
                            : "(table [a v] (list (til 3000) (as 'I32 (map (fn [j] (if (== 0 (% j 7)) 0N j)) (til 3000)))))");
-    char root[512]; snprintf(root, sizeof root, "%s/mp", sr_root());
+    char root[1024]; TEST_PATHF(root, "%s/mp", sr_root());
     ray_t* t = ray_read_parted(root, "t");
     TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
     ray_col_src_t s; TEST_ASSERT_NULL(ray_table_col_src(t, ray_sym_intern("v", 1), &s));
@@ -982,7 +982,7 @@ static test_result_t test_byte_range_from_directory(void) {
     ray_col_src_advise(&s, 5, 5);                       /* empty: nothing */
     ray_col_src_release(&s);
     /* Plain mmapped, its slice, a heap vector: hints only, never a fault. */
-    char p0[512]; snprintf(p0, sizeof p0, "%s/br0", sr_root());
+    char p0[1024]; TEST_PATHF(p0, "%s/br0", sr_root());
     TEST_ASSERT_EQ_I(ray_col_save_gen(v, p0, 0), RAY_OK);
     ray_t* m = ray_col_mmap(p0);
     TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m));
@@ -1184,7 +1184,7 @@ static test_result_t test_advise_spans(void) {
     TEST_ASSERT_EQ_I(sr_spans(&s, 9, 9, &sp), 0);                      /* empty */
     ray_col_src_release(&s);
     /* Generation 0: a slice of a mapped column. */
-    char p0[512]; snprintf(p0, sizeof p0, "%s/as0", sr_root());
+    char p0[1024]; TEST_PATHF(p0, "%s/as0", sr_root());
     TEST_ASSERT_EQ_I(ray_col_save_gen(v, p0, 0), RAY_OK);
     ray_t* m = ray_col_mmap(p0);
     TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m));
@@ -1204,8 +1204,8 @@ static test_result_t test_advise_spans(void) {
      * segment, a second mapping of segment 0's file; [500, 2500) touches the
      * tail of 0, all of 1, the head of 2. */
     ray_t* s0v = sr_i32(1000, 0); ray_t* s1v = sr_i32(1000, 0);
-    char q0[512], q1[512];
-    snprintf(q0, sizeof q0, "%s/asp0", sr_root()); snprintf(q1, sizeof q1, "%s/asp1", sr_root());
+    char q0[1024], q1[1024];
+    TEST_PATHF(q0, "%s/asp0", sr_root()); TEST_PATHF(q1, "%s/asp1", sr_root());
     TEST_ASSERT_EQ_I(ray_col_save_gen(s0v, q0, 0), RAY_OK);
     TEST_ASSERT_EQ_I(ray_col_save_gen(s1v, q1, 2), RAY_OK);
     ray_t* g0 = ray_col_mmap(q0); ray_t* g1 = ray_col_mmap(q1); ray_t* g3 = ray_col_mmap(q0);
@@ -2576,9 +2576,9 @@ static test_result_t test_fp_range_and_stops(void) {
  * the bytes; empty cells are null, below every value) and LIKE.  4000
  * rows: four vectors, the last partial. */
 static ray_t* sr_str_tbl(int gen) {
-    char dir[512], sym[512];
-    snprintf(dir, sizeof dir, "%s/str%d", sr_root(), gen);
-    snprintf(sym, sizeof sym, "%s/str%d.sym", sr_root(), gen);
+    char dir[1024], sym[1024];
+    TEST_PATHF(dir, "%s/str%d", sr_root(), gen);
+    TEST_PATHF(sym, "%s/str%d.sym", sr_root(), gen);
     ray_t* v = ray_vec_new(RAY_STR, 4000);
     char buf[64];
     for (int i = 0; i < 4000; i++) {
@@ -4927,8 +4927,8 @@ static test_result_t test_v2_radix_decode_once(void) {
  * ragged parted table (partition 3 lacks v and f: synthetic null
  * segments) against its generation-0 twin. */
 static bool sr_csv_of(const char* q, const char* path, char** out, size_t* n) {
-    char e[1024];
-    snprintf(e, sizeof e, "(.csv.write %s \"%s\")", q, path);
+    char e[2048];
+    TEST_PATHF(e, "(.csv.write %s \"%s\")", q, path);
     ray_t* r = sr_eval(e);
     bool ok = r && !RAY_IS_ERR(r);
     sr_drop(r);
@@ -4941,8 +4941,8 @@ static bool sr_csv_of(const char* q, const char* path, char** out, size_t* n) {
     return *n == (size_t)len;
 }
 static test_result_t sr_csv_same(const char* t0, const char* t2, const char* q) {
-    char p0[512], p2[512];
-    snprintf(p0, sizeof p0, "%s/a0.csv", sr_root()); snprintf(p2, sizeof p2, "%s/a2.csv", sr_root());
+    char p0[1024], p2[1024];
+    TEST_PATHF(p0, "%s/a0.csv", sr_root()); TEST_PATHF(p2, "%s/a2.csv", sr_root());
     char* b[2] = { NULL, NULL };
     size_t n[2] = { 0, 0 };
     for (int gen = 0; gen < 2; gen++) {
@@ -5024,8 +5024,8 @@ static test_result_t test_v2_radix_record_order(void) {
     };
     static const char* const tn[] = { "gen 0", "gen 2 fused", "gen 2 two passes", "gen 2 parted fused" };
     static const int workers[] = { 2, 8 };
-    char path[512];
-    snprintf(path, sizeof path, "%s/ro.csv", sr_root());
+    char path[1024];
+    TEST_PATHF(path, "%s/ro.csv", sr_root());
     for (int w = 0; w < 2; w++) {
         ray_pool_destroy(); TEST_ASSERT_EQ_I(ray_pool_init_total(workers[w]), RAY_OK);
         for (int i = 0; i < 2; i++) {
@@ -5102,8 +5102,8 @@ static test_result_t test_v2_radix_compact_staging(void) {
     static const char* const t0[] = { "(.db.splayed.get \"" SR_TMP "/rc0/\")", "(.db.parted.get \"" SR_TMP "/rcp0\" 't)" };
     static const char* const t2[] = { "(.db.splayed.get \"" SR_TMP "/rc2/\")", "(.db.parted.get \"" SR_TMP "/rcp2\" 't)" };
     static const int workers[] = { 2, 4 };
-    char path[512];
-    snprintf(path, sizeof path, "%s/rc.csv", sr_root());
+    char path[1024];
+    TEST_PATHF(path, "%s/rc.csv", sr_root());
     for (int w = 0; w < 2; w++) {
         ray_pool_destroy(); TEST_ASSERT_EQ_I(ray_pool_init_total(workers[w]), RAY_OK);
         for (size_t i = 0; i < sizeof qs / sizeof qs[0]; i++)
@@ -5940,8 +5940,8 @@ static test_result_t strlen_runtime_sym_gen2_case(int64_t n, bool byte_key) {
     ray_t *sv = NULL, *kv = NULL, *enc = NULL, *tbl = NULL, *res = NULL;
     const char* why = "interned IDs";
     int qi = -1;
-    char path[512];
-    snprintf(path, sizeof path, "%s/strlen-runtime-sym", sr_root());
+    char path[1024];
+    TEST_PATHF(path, "%s/strlen-runtime-sym", sr_root());
     for (int j = 2; j < 6; j++)
         if (ids[j] <= 0 || (uint64_t)ids[j] >= bound) goto done;
 
@@ -6563,8 +6563,8 @@ static test_result_t test_edge_positional_no_materialize(void) {
  * values with its extremes.  No query reaches it for TIMESPAN today
  * (reduce_src_type, select_aggs_from_metadata), so it is called directly. */
 static test_result_t test_dir_answer_timespan_null(void) {
-    char cmd[400];
-    snprintf(cmd, sizeof cmd, "(.db.splayed.set \"%s/\" (table [v w] (list (take [0Nn] 140000) "
+    char cmd[2048];
+    TEST_PATHF(cmd, "(.db.splayed.set \"%s/\" (table [v w] (list (take [0Nn] 140000) "
              "(as 'TIMESPAN (* (til 140000) (at [1 0N] (%% (til 140000) 2)))))) {compress: true})",
              ray_test_tmp(SR_TMP "/span"));
     ray_t* r = ray_eval_str(cmd);

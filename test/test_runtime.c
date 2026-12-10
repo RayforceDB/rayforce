@@ -57,10 +57,12 @@
 #endif
 
 static char* make_tmpdir(void) {
-    char tmpl[] = "/tmp/rayforce-rt-test-XXXXXX";
-    char* dir = mkdtemp(tmpl);
-    if (!dir) return NULL;
-    return strdup(tmpl);
+    /* under the runner's per-process root, which follows TMPDIR; a test
+     * removes it whole with ray_test_rm_rf, as a saved sym file leaves a .lk */
+    char* tmpl = strdup(ray_test_tmp("/tmp/rayforce-rt-test-XXXXXX"));
+    if (!tmpl) return NULL;
+    if (!mkdtemp(tmpl)) { free(tmpl); return NULL; }
+    return tmpl;
 }
 
 /* Absent sym file: stat fails with ENOENT, which is the "first run"
@@ -68,8 +70,8 @@ static char* make_tmpdir(void) {
 static test_result_t test_create_with_sym_absent_is_ok(void) {
     char* dir = make_tmpdir();
     TEST_ASSERT_NOT_NULL(dir);
-    char path[256];
-    snprintf(path, sizeof(path), "%s/missing.sym", dir);
+    char path[1024];
+    TEST_PATHF(path, "%s/missing.sym", dir);
 
     ray_err_t err = RAY_ERR_OOM;  /* poison — should be overwritten */
     ray_runtime_t* rt = ray_runtime_create_with_sym_err(path, &err);
@@ -77,7 +79,7 @@ static test_result_t test_create_with_sym_absent_is_ok(void) {
     TEST_ASSERT_EQ_I((int)err, (int)RAY_OK);
 
     ray_runtime_destroy(rt);
-    rmdir(dir);
+    (void)ray_test_rm_rf(dir);
     free(dir);
     PASS();
 }
@@ -96,9 +98,9 @@ static test_result_t test_create_with_sym_io_error_surfaces(void) {
 
     /* Create a regular file, then ask to stat a path that treats it as a
      * directory prefix — POSIX returns ENOTDIR. */
-    char blocker[256], path[256];
-    snprintf(blocker, sizeof(blocker), "%s/not-a-dir", dir);
-    snprintf(path, sizeof(path), "%s/not-a-dir/sym", dir);
+    char blocker[1024], path[1024];
+    TEST_PATHF(blocker, "%s/not-a-dir", dir);
+    TEST_PATHF(path, "%s/not-a-dir/sym", dir);
     FILE* f = fopen(blocker, "w");
     TEST_ASSERT_NOT_NULL(f);
     fclose(f);
@@ -113,7 +115,7 @@ static test_result_t test_create_with_sym_io_error_surfaces(void) {
 
     ray_runtime_destroy(rt);
     unlink(blocker);
-    rmdir(dir);
+    (void)ray_test_rm_rf(dir);
     free(dir);
     PASS();
 }
@@ -123,14 +125,14 @@ static test_result_t test_create_with_sym_io_error_surfaces(void) {
 static test_result_t test_create_with_sym_plain_variant_absent(void) {
     char* dir = make_tmpdir();
     TEST_ASSERT_NOT_NULL(dir);
-    char path[256];
-    snprintf(path, sizeof(path), "%s/also-missing.sym", dir);
+    char path[1024];
+    TEST_PATHF(path, "%s/also-missing.sym", dir);
 
     ray_runtime_t* rt = ray_runtime_create_with_sym(path);
     TEST_ASSERT_NOT_NULL(rt);
 
     ray_runtime_destroy(rt);
-    rmdir(dir);
+    (void)ray_test_rm_rf(dir);
     free(dir);
     PASS();
 }
@@ -143,8 +145,8 @@ static test_result_t test_create_with_sym_corrupt_file(void) {
     char* dir = make_tmpdir();
     TEST_ASSERT_NOT_NULL(dir);
 
-    char path[256];
-    snprintf(path, sizeof(path), "%s/corrupt.sym", dir);
+    char path[1024];
+    TEST_PATHF(path, "%s/corrupt.sym", dir);
     FILE* f = fopen(path, "wb");
     TEST_ASSERT_NOT_NULL(f);
     /* Write STR_LIST_MAGIC ("STRL" little-endian) followed by a truncated
@@ -167,7 +169,7 @@ static test_result_t test_create_with_sym_corrupt_file(void) {
 
     ray_runtime_destroy(rt);
     unlink(path);
-    rmdir(dir);
+    (void)ray_test_rm_rf(dir);
     free(dir);
     PASS();
 }
@@ -182,8 +184,8 @@ static test_result_t test_create_with_sym_load_preserves_user_ids(void) {
     char* dir = make_tmpdir();
     TEST_ASSERT_NOT_NULL(dir);
 
-    char path[256];
-    snprintf(path, sizeof(path), "%s/ids.sym", dir);
+    char path[1024];
+    TEST_PATHF(path, "%s/ids.sym", dir);
 
     /* Pass 1: intern a name then persist the sym table. */
     ray_runtime_t* rt1 = ray_runtime_create(0, NULL);
@@ -207,10 +209,10 @@ static test_result_t test_create_with_sym_load_preserves_user_ids(void) {
     ray_runtime_destroy(rt2);
     unlink(path);
     /* ray_sym_save may also create a lock file. */
-    char lock_path[320];
-    snprintf(lock_path, sizeof(lock_path), "%s.lk", path);
+    char lock_path[1100];
+    TEST_PATHF(lock_path, "%s.lk", path);
     unlink(lock_path);
-    rmdir(dir);
+    (void)ray_test_rm_rf(dir);
     free(dir);
     PASS();
 }
@@ -269,10 +271,10 @@ static test_result_t state_is(const char* expr, const char* want) {
 }
 #define STATE_IS(e, w) do { test_result_t t_ = state_is(e, w); if (t_.status != TEST_PASS) return t_; } while (0)
 static test_result_t test_settings_per_runtime(void) {
-    char log[512], open[600], save[1400];
-    snprintf(log, sizeof log, "%s", ray_test_tmp("/tmp/rf_settings_2341"));
-    snprintf(open, sizeof open, "(do (.log.open 'async \"%s\") 1)", log);
-    snprintf(save, sizeof save, "(do (.db.splayed.set \"%s_t/\" (table [v] (list (%% (til 200000) 7))) {compress: true}) "
+    char log[1024], open[1024], save[2048];
+    TEST_PATHF(log, "%s", ray_test_tmp("/tmp/rf_settings_2341"));
+    TEST_PATHF(open, "(do (.log.open 'async \"%s\") 1)", log);
+    TEST_PATHF(save, "(do (.db.splayed.set \"%s_t/\" (table [v] (list (%% (til 200000) 7))) {compress: true}) "
              "(set D (.db.splayed.get \"%s_t/\")) (count (reverse (at D 'v))) D)", log, log);
     for (int pass = 0; pass < 3; pass++) {
         ray_runtime_t* rt = ray_runtime_create(0, NULL);
@@ -344,8 +346,8 @@ static bool member_reinit_round(int64_t* in_id) {
 static test_result_t test_member_own_name_per_runtime(void) {
     char* dir = make_tmpdir();
     TEST_ASSERT_NOT_NULL(dir);
-    char path[256];
-    snprintf(path, sizeof(path), "%s/pad.sym", dir);
+    char path[1024];
+    TEST_PATHF(path, "%s/pad.sym", dir);
     FILE* f = fopen(path, "wb");
     TEST_ASSERT_NOT_NULL(f);
     uint32_t magic = 0x4C525453U;  /* STR_LIST_MAGIC */
@@ -372,10 +374,10 @@ static test_result_t test_member_own_name_per_runtime(void) {
         ray_runtime_destroy(rt);
     }
     unlink(path);
-    char lock_path[320];
-    snprintf(lock_path, sizeof(lock_path), "%s.lk", path);
+    char lock_path[1100];
+    TEST_PATHF(lock_path, "%s.lk", path);
     unlink(lock_path);
-    rmdir(dir);
+    (void)ray_test_rm_rf(dir);
     free(dir);
     TEST_ASSERT_TRUE(ids[0] != ids[1]);
     TEST_ASSERT_TRUE(ok[0]);
@@ -401,8 +403,8 @@ static bool in_twin_reinit_round(int64_t* fn_id) {
 static test_result_t test_in_twin_fn_id_per_runtime(void) {
     char* dir = make_tmpdir();
     TEST_ASSERT_NOT_NULL(dir);
-    char path[256];
-    snprintf(path, sizeof(path), "%s/pad.sym", dir);
+    char path[1024];
+    TEST_PATHF(path, "%s/pad.sym", dir);
     FILE* f = fopen(path, "wb");
     TEST_ASSERT_NOT_NULL(f);
     uint32_t magic = 0x4C525453U;  /* STR_LIST_MAGIC */
@@ -429,10 +431,10 @@ static test_result_t test_in_twin_fn_id_per_runtime(void) {
         ray_runtime_destroy(rt);
     }
     unlink(path);
-    char lock_path[320];
-    snprintf(lock_path, sizeof(lock_path), "%s.lk", path);
+    char lock_path[1100];
+    TEST_PATHF(lock_path, "%s.lk", path);
     unlink(lock_path);
-    rmdir(dir);
+    (void)ray_test_rm_rf(dir);
     free(dir);
     TEST_ASSERT_TRUE(ids[0] != ids[1]);
     TEST_ASSERT_TRUE(ok[0]);
@@ -961,8 +963,8 @@ static test_result_t test_create_with_sym_oversized_file(void) {
     int64_t total_ram = (int64_t)((double)pages * (double)psize);
     off_t huge = (off_t)(total_ram / 2 + (1 << 20));
 
-    char path[256];
-    snprintf(path, sizeof(path), "%s/huge.sym", dir);
+    char path[1024];
+    TEST_PATHF(path, "%s/huge.sym", dir);
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     TEST_ASSERT((fd) >= (0), "fd >= 0");
     int rc = ftruncate(fd, huge);
@@ -978,7 +980,7 @@ static test_result_t test_create_with_sym_oversized_file(void) {
 
     ray_runtime_destroy(rt);
     unlink(path);
-    rmdir(dir);
+    (void)ray_test_rm_rf(dir);
     free(dir);
     PASS();
 }

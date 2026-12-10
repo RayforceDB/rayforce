@@ -567,8 +567,8 @@ static test_result_t random_round_trip(void) {
 }
 
 static test_result_t reads_after_a_persisted_sym_load(void) {
-    char path[512];
-    snprintf(path, sizeof path, "%s/readval.sym", ray_test_tmp_root());
+    char path[1024];
+    TEST_PATHF(path, "%s/readval.sym", ray_test_tmp_root());
     int64_t keep = ray_sym_intern("persisted_a", 11);
     for (int i = 0; i < 300; i++) {   /* a file big enough to load lazily where the threshold is low */
         char nm[32];

@@ -734,9 +734,9 @@ static test_result_t test_eval_gen0(void) {
             ray_release(r);
         }
         ray_release(t);
-        char rm[256];
-        snprintf(rm, sizeof rm, "%s/eg0", aw_root()); (void)ray_test_rm_rf(rm);
-        snprintf(rm, sizeof rm, "%s/eg2", aw_root()); (void)ray_test_rm_rf(rm);
+        char rm[1024];
+        TEST_PATHF(rm, "%s/eg0", aw_root()); (void)ray_test_rm_rf(rm);
+        TEST_PATHF(rm, "%s/eg2", aw_root()); (void)ray_test_rm_rf(rm);
     }
     PASS();
 }
@@ -856,9 +856,9 @@ static test_result_t test_eval_float_const(void) {
                             "type %d x %g %s %s", types[ti], xs[xi], opname[oi], clit[ci]);
         }
         ray_release(t);
-        char rm[256];
-        snprintf(rm, sizeof rm, "%s/fc0", aw_root()); (void)ray_test_rm_rf(rm);
-        snprintf(rm, sizeof rm, "%s/fc2", aw_root()); (void)ray_test_rm_rf(rm);
+        char rm[1024];
+        TEST_PATHF(rm, "%s/fc0", aw_root()); (void)ray_test_rm_rf(rm);
+        TEST_PATHF(rm, "%s/fc2", aw_root()); (void)ray_test_rm_rf(rm);
     }
     PASS();
 }
@@ -957,7 +957,7 @@ static test_result_t test_filter_mixed_generations(void) {
     aw_eval_ok("(.db.splayed.set \"" AW_TMP "/mx2/\" W {compress: true})");
     char dir[512];
     TEST_ASSERT_EQ_I(ray_splay_resolve_dir(ray_test_tmp(AW_TMP "/mx2"), dir, sizeof dir), RAY_OK);
-    char ypath[600]; snprintf(ypath, sizeof ypath, "%s/y", dir);
+    char ypath[1024]; TEST_PATHF(ypath, "%s/y", dir);
     ray_t* y0 = aw_eval("(at W 'y)");
     TEST_ASSERT_TRUE(y0 && !RAY_IS_ERR(y0));
     TEST_ASSERT_EQ_I(ray_col_save_gen(y0, ypath, 0), RAY_OK);
@@ -1093,9 +1093,9 @@ static test_result_t test_filter_leaf_ops(void) {
                         return r;
                     }
                 }
-        char rm[256];
-        snprintf(rm, sizeof rm, "%s/lo0", aw_root()); (void)ray_test_rm_rf(rm);
-        snprintf(rm, sizeof rm, "%s/lo2", aw_root()); (void)ray_test_rm_rf(rm);
+        char rm[1024];
+        TEST_PATHF(rm, "%s/lo0", aw_root()); (void)ray_test_rm_rf(rm);
+        TEST_PATHF(rm, "%s/lo2", aw_root()); (void)ray_test_rm_rf(rm);
     }
     PASS();
 }
@@ -1949,8 +1949,8 @@ static const char* AW_WIDE =
 /* q's answer as .csv.write bytes of table expression q over T (malloc'd;
  * NULL on a failure). */
 static char* aw_csv(const char* q, const char* tag, size_t* len) {
-    char path[600], e[2048];
-    snprintf(path, sizeof path, "%s/%s.csv", aw_root(), tag);
+    char path[1024], e[2048];
+    TEST_PATHF(path, "%s/%s.csv", aw_root(), tag);
     snprintf(e, sizeof e, "(.csv.write %s \"%s\")", q, path);
     ray_t* r = ray_eval_str(e);
     if (!r || RAY_IS_ERR(r)) { if (r) ray_error_free(r); return NULL; }
@@ -6203,9 +6203,9 @@ static test_result_t test_topk_prune_cases(void) {
     /* A chunk without statistics (chunk 4, which holds the largest keys) is
      * never pruned: visited after the ordered chunks, it still wins. */
     {
-        char dir[512], path[600];
+        char dir[512], path[1024];
         TEST_ASSERT_EQ_I(ray_splay_resolve_dir(ray_test_tmp(AW_TMP "/tp2/"), dir, sizeof dir), RAY_OK);
-        snprintf(path, sizeof path, "%s/kn", dir);
+        TEST_PATHF(path, "%s/kn", dir);
         TEST_ASSERT_TRUE(aw_forge_absent(path, 4));
         AW_SAME("tp", q[1], 0);
         AW_SAME("tp", q[3], 0);

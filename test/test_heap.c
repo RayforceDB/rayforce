@@ -2900,7 +2900,7 @@ static bool hb_kernel_advises(void) {
 static void hb_path(char* out, size_t n, const char* tag) {
     char p[128];
     snprintf(p, sizeof(p), "/tmp/rf_buddyinfo_%s", tag);
-    snprintf(out, n, "%s", ray_test_tmp(p));
+    ray_test_pathf(__FILE__, __LINE__, out, n, "%s", ray_test_tmp(p));
 }
 
 /* A /proc/buddyinfo for `nodes` nodes, in the kernel's layout ("Node %d,
@@ -2987,7 +2987,7 @@ static test_result_t test_buddyinfo_free_huge(void) {
 #else
     if (hb_pmd_order() < 0) SKIP("no PMD huge pages");
     const int64_t pmd = (int64_t)ray_vm_pmd_size();
-    char p54[512], p6[512], pbad[512], pmiss[512];
+    char p54[1024], p6[1024], pbad[1024], pmiss[1024];
     hb_path(p54, sizeof(p54), "k54");
     hb_path(p6, sizeof(p6), "k6");
     hb_path(pbad, sizeof(pbad), "bad");
@@ -3063,7 +3063,7 @@ static test_result_t test_direct_huge_buddyinfo(void) {
      * one node needs 6k PMD pages free for it, each of two nodes 3k. */
     long long k = (long long)(((size_t)600 << 20) + 4 * pmd - 1) / (long long)(4 * pmd);
     const size_t map = (size_t)(4 * k) * pmd;
-    char path[512], miss[512];
+    char path[1024], miss[1024];
     hb_path(path, sizeof(path), "gate");
     hb_path(miss, sizeof(miss), "gate_missing");
     unlink(miss);
@@ -3204,7 +3204,7 @@ static test_result_t test_direct_huge_over_budget(void) {
         SKIP("this kernel has no transparent huge pages");
     }
     const size_t small = 64u << 20, big = 600u << 20;   /* never written: address space only */
-    char path[512];
+    char path[1024];
     hb_path(path, sizeof(path), "budget");
     const long long plenty[1] = { 1000000 };
     bool w = hb_buddy_write(path, 1, plenty, false);
@@ -3312,7 +3312,7 @@ static test_result_t test_direct_huge_release(void) {
     const size_t big = 600u << 20, slice = 2u << 20;
     if (heap_vm_kb() == 0 || !relieve_mincore()) SKIP("no /proc/self/statm or mincore");
     if (hb_pmd_order() < 0 || !hb_kernel_advises()) SKIP("this kernel has no transparent huge pages");
-    char path[512];
+    char path[1024];
     hb_path(path, sizeof(path), "release");
     const long long plenty[1] = { 1000000 }, none[1] = { 0 };
     bool w = hb_buddy_write(path, 1, plenty, false);

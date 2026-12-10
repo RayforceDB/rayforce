@@ -529,7 +529,7 @@ static bool st_q_true(const char* q) {
 /* The live generation's file of column `col` of the table saved at
  * ST_TMP `rel` (#649 / #713: the table directory holds generations). */
 static bool st_live(const char* rel, const char* col, char* out, size_t n) {
-    char tmp[256], dir[512];
+    char tmp[256], dir[1024];
     snprintf(tmp, sizeof tmp, "%s%s", ST_TMP, rel);
     if (ray_splay_resolve_dir(ray_test_tmp(tmp), dir, sizeof dir) != RAY_OK) return false;
     return (size_t)snprintf(out, n, "%s/%s", dir, col) < n;
@@ -797,7 +797,7 @@ static test_result_t test_dict_variants(void) {
     /* low cardinality, long strings: every chunk is a STR_DICT chunk */
     ST_Q_OK("(set S (as 'STR (map (fn [j] (format \"value % of the domain\" (% (* j 7919) 300))) (til 70000))))");
     ST_Q_OK("(.db.splayed.set \"" ST_TMP "/h2/\" (table [s] (list (.idx.hash S))) {compress: true})");
-    char fh[600]; TEST_ASSERT_TRUE(st_live("/h2", "s", fh, sizeof fh));
+    char fh[1024]; TEST_ASSERT_TRUE(st_live("/h2", "s", fh, sizeof fh));
     for (int c = 0; c < 2; c++) TEST_ASSERT_FALSE(st_dirent(fh, c).flags & RAY_ENC_STAT_ABSENT);
     ray_t* t = st_hold(ray_eval_str(ray_test_tmp("(.db.splayed.get \"" ST_TMP "/h2/\")")));
     TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
@@ -822,7 +822,7 @@ static test_result_t test_dict_variants(void) {
         { "/up", true,  "(at (.db.splayed.get \"" ST_TMP "/u0/\") 's)" },
     };
     for (int d = 0; d < 3; d++) {
-        char fl[600]; TEST_ASSERT_TRUE(st_live(vs[d].dir, "s", fl, sizeof fl));
+        char fl[1024]; TEST_ASSERT_TRUE(st_live(vs[d].dir, "s", fl, sizeof fl));
         for (int c = 0; c < 2; c++) TEST_ASSERT_FALSE(st_dirent(fl, c).flags & RAY_ENC_STAT_ABSENT);
         char q[300]; snprintf(q, sizeof q, "(.db.splayed.get \"%s%s/\")", ST_TMP, vs[d].dir);
         t = st_hold(ray_eval_str(ray_test_tmp(q)));
@@ -867,7 +867,7 @@ static test_result_t test_dict_variants(void) {
 static test_result_t test_fsst_scopes_query(void) {
     ST_Q_OK("(set S (as 'STR (map (fn [j] (format \"https://www.example.com/path/%/item?id=%&ref=search\" (% j 5000) (% (* j 7919) 100003))) (til 2048))))");
     ST_Q_OK("(.db.splayed.set \"" ST_TMP "/fq/\" (table [s v] (list S (til 2048))) {compress: true})");
-    char p[600]; TEST_ASSERT_TRUE(st_live("/fq", "s", p, sizeof p));
+    char p[1024]; TEST_ASSERT_TRUE(st_live("/fq", "s", p, sizeof p));
     ray_enc_desc_t d; TEST_ASSERT_EQ_I(st_desc_enc(p, 0, &d), RAY_ENC_FSST);
     ST_Q_OK("(set T (.db.splayed.get \"" ST_TMP "/fq/\"))");
     ray_enc_counters_reset();
@@ -915,7 +915,7 @@ static test_result_t test_dict_inband_nulls(void) {
 static test_result_t test_dict_oom_retry(void) {
     ST_Q_OK("(set S (as 'STR (map (fn [j] (format \"value % of the domain\" (% (* j 7919) 300))) (til 70000))))");
     ST_Q_OK("(.db.splayed.set \"" ST_TMP "/o/\" (table [s] (list S)) {compress: true})");
-    char p[600]; TEST_ASSERT_TRUE(st_live("/o", "s", p, sizeof p));
+    char p[1024]; TEST_ASSERT_TRUE(st_live("/o", "s", p, sizeof p));
     ray_t* c = st_hold(ray_col_mmap(p));
     TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c));
     ray_enccol_t* e = ray_enccol_of(c);
@@ -1065,7 +1065,7 @@ static test_result_t test_filter_strdict(void) {
     ray_col_test_no_dict(true);
     ST_SAVE2("fl", ST_FL_TABLE);
     ray_col_test_no_dict(false);
-    char p[600]; TEST_ASSERT_TRUE(st_live("/fl2", "s", p, sizeof p));
+    char p[1024]; TEST_ASSERT_TRUE(st_live("/fl2", "s", p, sizeof p));
     TEST_ASSERT_EQ_I(st_hdr(p).index_kind, 0);
     TEST_ASSERT_EQ_I(st_desc_enc(p, 0, NULL), RAY_ENC_FSST);
     TEST_ASSERT_EQ_I(st_desc_enc(p, 64, NULL), RAY_ENC_STR_DICT);
@@ -1106,7 +1106,7 @@ static test_result_t test_filter_decided(void) {
     ST_SAVE2("fd", "(table [s] (list (as 'STR (map (fn [j] (format \"cat % x\" (% j 37))) (til 70000)))))");
     ST_SAVE2("fz", "(table [s] (list (as 'STR (at [\"z\" \"a\" \"m\"] (% (til 70000) 3)))))");
     ray_col_test_no_dict(false);
-    char p[600]; TEST_ASSERT_TRUE(st_live("/fd2", "s", p, sizeof p));
+    char p[1024]; TEST_ASSERT_TRUE(st_live("/fd2", "s", p, sizeof p));
     TEST_ASSERT_EQ_I(st_hdr(p).index_kind, 0);
     st_fk_t k;
     ST_SAME("fd", "(count (select {from: T where: (== s \"not a category\")}))", &k);
@@ -1143,7 +1143,7 @@ static test_result_t test_filter_chained(void) {
     ray_col_test_no_dict(true);
     ST_SAVE2("fc", ST_FL_TABLE);
     ray_col_test_no_dict(false);
-    { char p[600]; TEST_ASSERT_TRUE(st_live("/fc2", "s", p, sizeof p)); TEST_ASSERT_EQ_I(st_hdr(p).index_kind, 0); }
+    { char p[1024]; TEST_ASSERT_TRUE(st_live("/fc2", "s", p, sizeof p)); TEST_ASSERT_EQ_I(st_hdr(p).index_kind, 0); }
     static const struct { const char* q; bool refines; } qs[] = {
         /* the brief's pair: the STR equality ranks first either way */
         { "(count (select {from: T where: (and (> v 100) (== s \"cat 5 x\"))}))", false },
@@ -1202,7 +1202,7 @@ static test_result_t test_filter_parted(void) {
             ST_Q_OK_N(q);
         }
     ray_col_test_no_dict(false);
-    { char p[600]; TEST_ASSERT_TRUE(st_live("/fp2/2024.01.01/t", "s", p, sizeof p)); TEST_ASSERT_EQ_I(st_hdr(p).index_kind, 0); }
+    { char p[1024]; TEST_ASSERT_TRUE(st_live("/fp2/2024.01.01/t", "s", p, sizeof p)); TEST_ASSERT_EQ_I(st_hdr(p).index_kind, 0); }
     static const struct { const char* q; bool refines; } qs[] = {
         { "(count (select {from: T where: (== s \"cat 5 x\")}))", false },
         { "(count (select {from: T where: (!= s \"cat 5 x\")}))", false },
@@ -1243,7 +1243,7 @@ static test_result_t test_filter_mixed_chunks(void) {
     ray_col_test_no_dict(true);
     ST_SAVE2("fm", ST_MX_TABLE);
     ray_col_test_no_dict(false);
-    char p[600]; TEST_ASSERT_TRUE(st_live("/fm2", "s", p, sizeof p));
+    char p[1024]; TEST_ASSERT_TRUE(st_live("/fm2", "s", p, sizeof p));
     TEST_ASSERT_EQ_I(st_hdr(p).index_kind, 0);
     TEST_ASSERT_EQ_I(st_desc_enc(p, 0, NULL), RAY_ENC_FSST);
     TEST_ASSERT_EQ_I(st_desc_enc(p, 3, NULL), RAY_ENC_CONST);
@@ -1278,7 +1278,7 @@ static test_result_t test_filter_materialized(void) {
     ray_col_test_no_dict(true);
     ST_SAVE2("fx", ST_FL_TABLE);
     ray_col_test_no_dict(false);
-    { char p[600]; TEST_ASSERT_TRUE(st_live("/fx2", "s", p, sizeof p)); TEST_ASSERT_EQ_I(st_hdr(p).index_kind, 0); }
+    { char p[1024]; TEST_ASSERT_TRUE(st_live("/fx2", "s", p, sizeof p)); TEST_ASSERT_EQ_I(st_hdr(p).index_kind, 0); }
     static const char* const qs[] = {
         "(count (select {from: T where: (== s \"cat 5 x\")}))",
         "(count (select {from: T where: (!= s \"\")}))",
@@ -1327,9 +1327,9 @@ static test_result_t test_filter_materialized(void) {
  * forces[c] (-1: selection), into the live generation's file (same type,
  * name and length as the file it replaces). */
 static test_result_t st_rewrite(const char* rel, const char* col, int64_t n_chunks, const int* forces) {
-    char path[600], tmp[620];
+    char path[1024], tmp[1100];
     TEST_ASSERT_TRUE(st_live(rel, col, path, sizeof path));
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    TEST_PATHF(tmp, "%s.tmp", path);
     char q[64]; snprintf(q, sizeof q, "(at W '%s)", col);
     ray_t* w = st_hold(ray_eval_str(q));
     TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w) && w->type == RAY_STR);
@@ -1364,7 +1364,7 @@ static test_result_t test_remap_hash_parity(void) {
                    "\"third long string value\"] (% (til 131072) 3))) (til 131072) (as 'U8 (% (til 131072) 2))))");
     static const int forces[2] = { RAY_ENC_RAW, RAY_ENC_STR_DICT };
     ST_REWRITE("/hp2", "s", 2, forces);
-    char p[600]; TEST_ASSERT_TRUE(st_live("/hp2", "s", p, sizeof p));
+    char p[1024]; TEST_ASSERT_TRUE(st_live("/hp2", "s", p, sizeof p));
     TEST_ASSERT_EQ_I(st_desc_enc(p, 0, NULL), RAY_ENC_RAW);
     TEST_ASSERT_EQ_I(st_desc_enc(p, 64, NULL), RAY_ENC_STR_DICT);
     st_fk_t k;
@@ -1396,7 +1396,7 @@ static test_result_t test_cross_segment_codes(void) {
         }
     ray_col_test_no_dict(false);
     for (int p = 0; p < 2; p++) {
-        char rel[64], f[600];
+        char rel[64], f[1024];
         snprintf(rel, sizeof rel, "/cs2/2024.01.0%d/t", p + 1);
         TEST_ASSERT_TRUE(st_live(rel, "s", f, sizeof f));
         TEST_ASSERT_EQ_I(st_hdr(f).index_kind, 0);
@@ -1437,7 +1437,7 @@ static test_result_t test_cross_segment_codes(void) {
 static test_result_t test_groupby_selection(void) {
     ST_SAVE2("gs", "(table [s v m] (list (as 'STR (map (fn [j] (if (== 0 (% j 13)) \"\" "
                    "(format \"group key % long text\" (% (* j 7) 23)))) (til 40000))) (til 40000) (as 'U8 (% (til 40000) 4))))");
-    char p[600]; TEST_ASSERT_TRUE(st_live("/gs2", "s", p, sizeof p));
+    char p[1024]; TEST_ASSERT_TRUE(st_live("/gs2", "s", p, sizeof p));
     TEST_ASSERT_EQ_I(st_desc_enc(p, 1, NULL), RAY_ENC_STR_DICT);
     static const char* const qs[] = {
         "(select {c: (count v) from: T by: s})",
@@ -1467,7 +1467,7 @@ static test_result_t test_mixed_str_groupby(void) {
                    "(format \"https://e.com/%/%\" (% j 50) j)))) (til 262144))) (til 262144) (as 'U8 (% (til 262144) 3))))");
     static const int forces[4] = { RAY_ENC_STR_DICT, RAY_ENC_FSST, -1, RAY_ENC_RAW };
     ST_REWRITE("/mx2", "s", 4, forces);
-    char p[600]; TEST_ASSERT_TRUE(st_live("/mx2", "s", p, sizeof p));
+    char p[1024]; TEST_ASSERT_TRUE(st_live("/mx2", "s", p, sizeof p));
     TEST_ASSERT_EQ_I(st_desc_enc(p, 0, NULL), RAY_ENC_STR_DICT);
     TEST_ASSERT_EQ_I(st_desc_enc(p, 64, NULL), RAY_ENC_FSST);
     TEST_ASSERT_EQ_I(st_desc_enc(p, 128, NULL), RAY_ENC_CONST);
@@ -1510,7 +1510,7 @@ static test_result_t test_groupby_remap_oom(void) {
     ray_col_test_no_dict(true);
     ST_Q_OK("(.db.splayed.set \"" ST_TMP "/ro/\" W {compress: true})");
     ray_col_test_no_dict(false);
-    char p[600]; TEST_ASSERT_TRUE(st_live("/ro", "s", p, sizeof p));
+    char p[1024]; TEST_ASSERT_TRUE(st_live("/ro", "s", p, sizeof p));
     TEST_ASSERT_EQ_I(st_hdr(p).index_kind, 0);
     TEST_ASSERT_EQ_I(st_desc_enc(p, 0, NULL), RAY_ENC_STR_DICT);
     TEST_ASSERT_EQ_I(st_desc_enc(p, ray_enc_nvecs(SF_ROWS) - 1, NULL), RAY_ENC_STR_DICT);
@@ -1689,7 +1689,7 @@ static test_result_t test_stream_equals_resident(void) {
         TEST_ASSERT_EQ_I(ray_col_save_gen(v, STP("/pl"), 2), RAY_OK);
         TEST_ASSERT_EQ_I(ray_col_save_bulk_gen(v, STP("/pb"), 2), RAY_OK);
         st_unhold(v, NULL); ray_release(v);
-        char pc[600], pr[600];
+        char pc[1024], pr[1024];
         TEST_ASSERT_TRUE(st_live(cs, "s", pc, sizeof pc));
         TEST_ASSERT_TRUE(st_live(rs, "s", pr, sizeof pr));
         /* the subject: the dictionary and the FSST table both in use */
@@ -1747,7 +1747,7 @@ static test_result_t test_stream_equals_resident(void) {
  * NULL with *v filled (ray_enc_dict_parse), or the error.
  * *m (owned) holds the file bytes, 32-aligned. */
 static ray_t* st_dict_view(const char* rel, const char* col, uint8_t** m, ray_enc_dict_view_t* v) {
-    char p[600];
+    char p[1024];
     *m = NULL;
     if (!st_live(rel, col, p, sizeof p)) return ray_error("io", "no live file");
     ray_enc_hdr_t eh = st_hdr(p);
@@ -1771,7 +1771,7 @@ static test_result_t test_idict_build_condition(void) {
     ST_Q_OK("(.db.splayed.set \"" ST_TMP "/c65535/\" (table [s] (list (take S 65535))) {compress: true})");
     ST_Q_OK("(.db.splayed.set \"" ST_TMP "/ch/\" (table [s] (list (.idx.hash S))) {compress: true})");
     ST_Q_OK("(.db.splayed.set \"" ST_TMP "/c0/\" (table [s] (list S)) {compress: false})");
-    char p[600];
+    char p[1024];
     TEST_ASSERT_TRUE(st_live("/c65535", "s", p, sizeof p)); TEST_ASSERT_EQ_I(st_hdr(p).index_kind, 0);
     TEST_ASSERT_TRUE(st_live("/ch", "s", p, sizeof p));     TEST_ASSERT_EQ_I(st_hdr(p).index_kind, RAY_IDX_HASH);
     uint8_t* m = NULL; ray_enc_dict_view_t v;
@@ -1824,7 +1824,7 @@ static test_result_t test_idict_not_inherited(void) {
     ST_Q_OK("(set S (as 'STR (map (fn [j] (format \"value % of the domain\" (% (* j 7919) 300))) (til 70000))))");
     ST_Q_OK("(.db.splayed.set \"" ST_TMP "/n1/\" (table [s] (list S)) {compress: true})");
     ST_Q_OK("(.db.splayed.set \"" ST_TMP "/n2/\" (.db.splayed.get \"" ST_TMP "/n1/\") {compress: true})");
-    char p1[600], p2[600];
+    char p1[1024], p2[1024];
     TEST_ASSERT_TRUE(st_live("/n1", "s", p1, sizeof p1));
     TEST_ASSERT_TRUE(st_live("/n2", "s", p2, sizeof p2));
     TEST_ASSERT_EQ_I(st_hdr(p1).index_kind, RAY_IDX_DICT);
@@ -1870,7 +1870,7 @@ static test_result_t test_idict_mixed_encodings(void) {
     TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("W", 1), tb), RAY_OK);
     ST_Q_OK("(.db.splayed.set \"" ST_TMP "/mx0/\" W {compress: false})");
     ST_Q_OK("(.db.splayed.set \"" ST_TMP "/mx2/\" W {compress: true})");
-    char p[600]; TEST_ASSERT_TRUE(st_live("/mx2", "s", p, sizeof p));
+    char p[1024]; TEST_ASSERT_TRUE(st_live("/mx2", "s", p, sizeof p));
     int encs[16] = { 0 };
     for (int64_t vv = 0; vv < 3 * 64; vv++) encs[st_desc_enc(p, vv, NULL) & 15]++;
     TEST_ASSERT_FMT(encs[RAY_ENC_CONST] > 0 && encs[RAY_ENC_FSST] > 0 && encs[RAY_ENC_STR_DICT] > 0,
@@ -1943,7 +1943,7 @@ static test_result_t test_idict_groupby(void) {
     ST_SAVE2("gb", ST_GB_TABLE);
     ST_Q_OK_N("(set M W)");                                /* the saved in-memory table (no index), built once */
     ST_Q_TRUE("(nil? (.idx.info (at M 's)))");
-    char p[600]; TEST_ASSERT_TRUE(st_live("/gb2", "s", p, sizeof p));
+    char p[1024]; TEST_ASSERT_TRUE(st_live("/gb2", "s", p, sizeof p));
     TEST_ASSERT_EQ_I(st_hdr(p).index_kind, RAY_IDX_DICT);
     static const struct { const char* q; bool key_only; } qs[] = {
         { "(select {n: (count s) from: T by: s asc: s})", true },                     /* count s by s (q34) */
@@ -2026,7 +2026,7 @@ static test_result_t test_idict_groupby_parted(void) {
                      g, p + 1, p, g ? "true" : "false");
             ST_Q_OK(q);
         }
-    char p[600];
+    char p[1024];
     TEST_ASSERT_TRUE(st_live("/gp2/2024.01.01/t", "s", p, sizeof p)); TEST_ASSERT_EQ_I(st_hdr(p).index_kind, RAY_IDX_DICT);
     TEST_ASSERT_TRUE(st_live("/gp2/2024.01.02/t", "s", p, sizeof p)); TEST_ASSERT_EQ_I(st_hdr(p).index_kind, RAY_IDX_DICT);
     TEST_ASSERT_TRUE(st_live("/gp2/2024.01.03/t", "s", p, sizeof p)); TEST_ASSERT_EQ_I(st_hdr(p).index_kind, 0);
@@ -2085,7 +2085,7 @@ static bool st_col_mat(const char* col) {
 static test_result_t test_idict_filter(void) {
     ST_SAVE2("fe", ST_FD_TABLE);
     ST_Q_OK_N("(set M " ST_FD_TABLE ")");
-    char p[600]; TEST_ASSERT_TRUE(st_live("/fe2", "s", p, sizeof p));
+    char p[1024]; TEST_ASSERT_TRUE(st_live("/fe2", "s", p, sizeof p));
     TEST_ASSERT_EQ_I(st_hdr(p).index_kind, RAY_IDX_DICT);
     /* how each shape is answered: 1 the STR selection as the first
      * conjunct, 2 as a refinement, 3 either (the optimizer ranks an STR
@@ -2208,7 +2208,7 @@ static test_result_t test_idict_filter_parted(void) {
                      g, p + 1, p, g ? "true" : "false");
             ST_Q_OK(q);
         }
-    char p[600];
+    char p[1024];
     TEST_ASSERT_TRUE(st_live("/fpt2/2024.01.01/t", "s", p, sizeof p)); TEST_ASSERT_EQ_I(st_hdr(p).index_kind, RAY_IDX_DICT);
     TEST_ASSERT_TRUE(st_live("/fpt2/2024.01.02/t", "s", p, sizeof p)); TEST_ASSERT_EQ_I(st_hdr(p).index_kind, RAY_IDX_DICT);
     TEST_ASSERT_TRUE(st_live("/fpt2/2024.01.03/t", "s", p, sizeof p)); TEST_ASSERT_EQ_I(st_hdr(p).index_kind, 0);
@@ -2255,7 +2255,7 @@ static test_result_t test_idict_filter_parted_mixed(void) {
                      g, p + 1, p, enc ? "true" : "false");
             ST_Q_OK(q);
         }
-    char p[600];
+    char p[1024];
     TEST_ASSERT_TRUE(st_live("/fpm2/2024.01.01/t", "s", p, sizeof p)); TEST_ASSERT_EQ_I(st_hdr(p).index_kind, RAY_IDX_DICT);
     TEST_ASSERT_TRUE(st_live("/fpm2/2024.01.04/t", "s", p, sizeof p)); TEST_ASSERT_EQ_I(st_hdr(p).index_kind, RAY_IDX_DICT);
     static const char* const qs[] = {
@@ -2404,7 +2404,7 @@ static void ir_race_task(void* ctx, uint32_t wid, int64_t lo, int64_t hi) {
 static test_result_t test_idict_first_touch_race(void) {
     ST_Q_OK("(set S (as 'STR (map (fn [j] (format \"value % of the domain\" (% (* j 7919) 300))) (til 70000))))");
     ST_Q_OK("(.db.splayed.set \"" ST_TMP "/ra/\" (table [s] (list S)) {compress: true})");
-    char p[600]; TEST_ASSERT_TRUE(st_live("/ra", "s", p, sizeof p));
+    char p[1024]; TEST_ASSERT_TRUE(st_live("/ra", "s", p, sizeof p));
     ray_enc_hdr_t eh = st_hdr(p);
     TEST_ASSERT_EQ_I(eh.index_kind, RAY_IDX_DICT);
     ray_pool_t* pool = ray_pool_get();

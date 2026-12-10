@@ -2729,9 +2729,9 @@ static test_result_t test_hang_main_thread(void) {
 /* Run `./rayforce.test --quick --timeout 1 -f <hang>` and check its end. */
 static test_result_t watchdog_fires(const char* hang) {
     static char got[1024];   /* a FAIL message quotes it */
-    char out[600], tmp[600];
-    snprintf(out, sizeof out, "%s/watchdog.out", ray_test_tmp_root());
-    snprintf(tmp, sizeof tmp, "%s/watchdog_tmp", ray_test_tmp_root());
+    char out[1024], tmp[1024];
+    TEST_PATHF(out, "%s/watchdog.out", ray_test_tmp_root());
+    TEST_PATHF(tmp, "%s/watchdog_tmp", ray_test_tmp_root());
     TEST_ASSERT_EQ_I(ray_test_mkdir_p(tmp), 0);
     setenv("RAY_TEST_HANG", "1", 1);   /* the runner restores the environment */
     setenv("TMPDIR", tmp, 1);          /* the child's scratch, left behind by _exit */

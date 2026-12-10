@@ -196,6 +196,19 @@ __attribute__((noreturn, format(printf, 1, 2)))
 #endif
 void ray_test_fatal(const char* fmt, ...);
 
+/* snprintf into a char array that holds a path, or a query naming one.  A
+ * path from ray_test_tmp() lies under $TMPDIR, whose length the test does
+ * not choose, so a result that does not fit fails the test (through
+ * ray_test_fatal, naming the call) instead of letting it run on a path cut
+ * short.  `buf` must be an array, not a pointer: its size is sizeof. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 5, 6)))
+#endif
+int ray_test_pathf(const char* file, int line, char* buf, size_t cap, const char* fmt, ...);
+#define TEST_PATHF(buf, ...) \
+    ray_test_pathf(__FILE__, __LINE__, (buf), sizeof(buf) + 0 * sizeof(char[1 - 2 * \
+                   __builtin_types_compatible_p(__typeof__(buf), __typeof__(&(buf)[0]))]), __VA_ARGS__)
+
 #define PASS()    return (test_result_t){ TEST_PASS, NULL }
 #define SKIP(msg) return (test_result_t){ TEST_SKIP, (msg) }
 #define FAIL(msg) return (test_result_t){ TEST_FAIL, (msg) }

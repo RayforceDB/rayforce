@@ -122,8 +122,8 @@ static test_result_t test_csv_splayed_symfile_order(void) {
         }
     }
 
-    char sym_path[256];
-    snprintf(sym_path, sizeof(sym_path), "%s/.sym", dir);
+    char sym_path[1024];
+    TEST_PATHF(sym_path, "%s/.sym", dir);
     ray_sym_domain_t* dom = ray_sym_domain_open(sym_path);
     TEST_ASSERT_NOT_NULL(dom);
     TEST_ASSERT_EQ_I(ray_sym_domain_count(dom), next);
@@ -189,8 +189,8 @@ static test_result_t test_csv_splayed_quote_mode_per_file(void) {
 
     ray_err_t err = ray_csv_save_splayed_named_opts(csv, ',', true, types, 2, NULL, 0, dir, CHUNK);
     TEST_ASSERT_EQ_I(err, RAY_OK);
-    char sym_path[256];
-    snprintf(sym_path, sizeof(sym_path), "%s/.sym", dir);
+    char sym_path[1024];
+    TEST_PATHF(sym_path, "%s/.sym", dir);
     ray_t* t = ray_read_splayed(dir, sym_path);
     TEST_ASSERT_FALSE(RAY_IS_ERR(t));
     TEST_ASSERT_EQ_I(ray_table_nrows(t), want);
@@ -358,8 +358,8 @@ static test_result_t test_load_missing_col_file(void) {
     TEST_ASSERT_EQ_I(err, RAY_OK);
 
     /* Remove column "bb" so load hits the missing-file branch */
-    char miss_path[512];
-    snprintf(miss_path, sizeof(miss_path), "%s/bb", dir);
+    char miss_path[1024];
+    TEST_PATHF(miss_path, "%s/bb", dir);
     unlink(miss_path);
 
     ray_t* loaded = ray_splay_load(dir, NULL);
@@ -633,8 +633,8 @@ static test_result_t test_save_sym_error(void) {
     TEST_ASSERT_FALSE(RAY_IS_ERR(tbl));
 
     /* Use an existing directory as sym_path — write will fail */
-    char sym_as_dir[512];
-    snprintf(sym_as_dir, sizeof(sym_as_dir), "%s/sym_dir", dir);
+    char sym_as_dir[1024];
+    TEST_PATHF(sym_as_dir, "%s/sym_dir", dir);
     /* Ensure parent dir exists first */
     (void)ray_test_mkdir_p(sym_as_dir);
 
@@ -679,8 +679,8 @@ static test_result_t test_load_corrupt_col_name_in_schema(void) {
     fake_schema = ray_str_vec_append(fake_schema, ".bad", 4);
     TEST_ASSERT_FALSE(RAY_IS_ERR(fake_schema));
 
-    char d_path[512];
-    snprintf(d_path, sizeof(d_path), "%s/.d", dir);
+    char d_path[1024];
+    TEST_PATHF(d_path, "%s/.d", dir);
 
     /* Save the fake schema as the .d file */
     extern ray_err_t ray_col_save(ray_t* vec, const char* path);
@@ -1084,8 +1084,8 @@ static test_result_t test_trace_missing_col(void) {
     TEST_ASSERT_EQ_I(err, RAY_OK);
 
     /* Remove column "tb" to cause col load failure */
-    char miss[512];
-    snprintf(miss, sizeof(miss), "%s/tb", dir);
+    char miss[1024];
+    TEST_PATHF(miss, "%s/tb", dir);
     unlink(miss);
 
     setenv("RAY_CSV_TRACE", "1", 1);
@@ -1377,8 +1377,8 @@ static test_result_t test_save_sweeps_stale_and_skips_sym(void) {
 
     /* The new generation has only a; the first write's b is removed with
      * the rest of its columns (a reader that resolved them resolves again). */
-    char bpath[512];
-    snprintf(bpath, sizeof(bpath), "%s/b", dir);
+    char bpath[1024];
+    TEST_PATHF(bpath, "%s/b", dir);
     TEST_ASSERT_EQ_I(access(bpath, F_OK), -1);
     ray_t* loaded = ray_splay_load(dir, NULL);
     TEST_ASSERT_NOT_NULL(loaded);
@@ -1412,8 +1412,8 @@ static test_result_t test_torn_write_heals(void) {
     TEST_ASSERT_EQ_I(ray_splay_save(tbl, dir, NULL), RAY_OK);
 
     /* simulate crash between column writes and the .d commit */
-    char dpath[512];
-    snprintf(dpath, sizeof(dpath), "%s/.d", dir);
+    char dpath[1024];
+    TEST_PATHF(dpath, "%s/.d", dir);
     unlink(dpath);
 
     ray_t* r = ray_splay_load(dir, NULL);
@@ -1528,8 +1528,8 @@ static test_result_t test_untrusted_attrs_masked(void) {
      * the whole 16-byte aux slot + runtime-only attr bits.  Header layout
      * (col.c): bytes 0-15 aux, 16 mmod, 17 order, 18 type, 19 attrs. */
     {
-        char apath[512];
-        snprintf(apath, sizeof(apath), "%s/a", dir);
+        char apath[1024];
+        TEST_PATHF(apath, "%s/a", dir);
         FILE* f = fopen(apath, "rb+");
         TEST_ASSERT_NOT_NULL(f);
         /* aux (bytes 0-15) is now fully attacker-controlled garbage — no
@@ -1621,10 +1621,10 @@ static test_result_t test_sym_col_name_allowed(void) {
         TEST_ASSERT_FALSE(RAY_IS_ERR(tbl));
         TEST_ASSERT_EQ_I(ray_splay_save(tbl, dir, NULL), RAY_OK);
 
-        char p[600];
-        snprintf(p, sizeof(p), "%s/sym", dir);   /* the column file exists */
+        char p[1024];
+        TEST_PATHF(p, "%s/sym", dir);   /* the column file exists */
         TEST_ASSERT_EQ_I(access(p, F_OK), 0);
-        snprintf(p, sizeof(p), "%s/.sym", dir);  /* no symfile (no SYM cols) */
+        TEST_PATHF(p, "%s/.sym", dir);  /* no symfile (no SYM cols) */
         TEST_ASSERT_EQ_I(access(p, F_OK), -1);
 
         ray_t* loaded = ray_splay_load(dir, NULL);
@@ -1660,12 +1660,12 @@ static test_result_t test_sym_col_name_allowed(void) {
         tbl = ray_table_add_col(tbl, id_sym, col);
         TEST_ASSERT_FALSE(RAY_IS_ERR(tbl));
 
-        char symp[600];
-        snprintf(symp, sizeof(symp), "%s/.sym", dir);
+        char symp[1024];
+        TEST_PATHF(symp, "%s/.sym", dir);
         TEST_ASSERT_EQ_I(ray_splay_save(tbl, dir, symp), RAY_OK);
 
-        char p[600];
-        snprintf(p, sizeof(p), "%s/sym", dir);    /* "sym" column file */
+        char p[1024];
+        TEST_PATHF(p, "%s/sym", dir);    /* "sym" column file */
         TEST_ASSERT_EQ_I(access(p, F_OK), 0);
         TEST_ASSERT_EQ_I(access(symp, F_OK), 0);  /* ".sym" symfile */
 
@@ -1705,8 +1705,8 @@ static test_result_t test_sym_col_name_allowed(void) {
         tbl = ray_table_add_col(tbl, id_px, cpx);
         TEST_ASSERT_FALSE(RAY_IS_ERR(tbl));
 
-        char symp[600];
-        snprintf(symp, sizeof(symp), "%s/px", dir); /* == "px" column path */
+        char symp[1024];
+        TEST_PATHF(symp, "%s/px", dir); /* == "px" column path */
         TEST_ASSERT_EQ_I(ray_splay_save(tbl, dir, symp), RAY_ERR_RESERVED);
         TEST_ASSERT_EQ_I(access(dir, F_OK), -1);     /* nothing written */
         ray_release(cs);
@@ -1734,8 +1734,8 @@ static test_result_t test_sym_col_name_allowed(void) {
         tbl = ray_table_add_col(tbl, id_lk, clk);
         TEST_ASSERT_FALSE(RAY_IS_ERR(tbl));
 
-        char symp[600];
-        snprintf(symp, sizeof(symp), "%s/px", dir);
+        char symp[1024];
+        TEST_PATHF(symp, "%s/px", dir);
         TEST_ASSERT_EQ_I(ray_splay_save(tbl, dir, symp), RAY_ERR_RESERVED);
         TEST_ASSERT_EQ_I(access(dir, F_OK), -1);
         ray_release(cs);
@@ -2076,10 +2076,10 @@ static test_result_t test_empty_sym_table_roundtrip(void) {
 static test_result_t test_resolution_order_independence(void) {
     const char* root = ray_test_tmp(TMP_SPLAY_BASE_LIT "/ordroot");
     rm_rf(root);
-    char live[600], part[600], symp[600];
-    snprintf(live, sizeof(live), "%s/live", root);
-    snprintf(part, sizeof(part), "%s/2024.01.01/hist", root);
-    snprintf(symp, sizeof(symp), "%s/.sym", root);
+    char live[1024], part[1024], symp[1024];
+    TEST_PATHF(live, "%s/live", root);
+    TEST_PATHF(part, "%s/2024.01.01/hist", root);
+    TEST_PATHF(symp, "%s/.sym", root);
 
     int64_t id_s = ray_sym_intern("s", 1);
     int64_t va = ray_sym_intern("ord_acme", 8);
@@ -2214,8 +2214,8 @@ static test_result_t test_resolution_explicit_wins(void) {
         TEST_ASSERT_FALSE(!r || RAY_IS_ERR(r));
         ray_release(r);
     }
-    char dsym[600];
-    snprintf(dsym, sizeof(dsym), "%s/.sym", dir);
+    char dsym[1024];
+    TEST_PATHF(dsym, "%s/.sym", dir);
     TEST_ASSERT_EQ_I(access(dsym, F_OK), 0);
 
     /* table B saved to the SAME dir with an EXPLICIT other symfile —
@@ -2338,8 +2338,8 @@ static test_result_t test_splayed_has_nulls_roundtrip(void) {
         tbl = ray_table_add_col(tbl, cname, col);
         TEST_ASSERT_FALSE(RAY_IS_ERR(tbl));
 
-        char sym_path[512];
-        snprintf(sym_path, sizeof(sym_path), "%s/.sym", dir);
+        char sym_path[1024];
+        TEST_PATHF(sym_path, "%s/.sym", dir);
         ray_err_t err = ray_splay_save(tbl, dir, sym_path);
         TEST_ASSERT_EQ_I(err, RAY_OK);
 
@@ -2368,8 +2368,8 @@ static test_result_t test_splayed_has_nulls_roundtrip(void) {
  * preflight/write error cannot advance the table-level manifest. */
 static test_result_t test_splay_atomic_generation_publish(void) {
     const char* dir = ray_test_tmp(TMP_SPLAY_BASE_LIT "/atomic_generation");
-    char manifest[512];
-    int n = snprintf(manifest, sizeof(manifest), "%s/.current", dir);
+    char manifest[1024];
+    int n = TEST_PATHF(manifest, "%s/.current", dir);
     TEST_ASSERT_TRUE(n > 0 && (size_t)n < sizeof(manifest));
     (void)ray_test_rm_rf(dir);
 
@@ -2396,8 +2396,8 @@ static test_result_t test_splay_atomic_generation_publish(void) {
     TEST_ASSERT_FALSE(RAY_IS_ERR(replacement));
     TEST_ASSERT_EQ_I(ray_splay_save(replacement, dir, NULL), RAY_OK);
     TEST_ASSERT_EQ_I(access(manifest, F_OK), 0);
-    char legacy_schema[512];
-    n = snprintf(legacy_schema, sizeof(legacy_schema), "%s/.d", dir);
+    char legacy_schema[1024];
+    n = TEST_PATHF(legacy_schema, "%s/.d", dir);
     TEST_ASSERT_TRUE(n > 0 && (size_t)n < sizeof(legacy_schema));
     TEST_ASSERT_EQ_I(access(legacy_schema, F_OK), -1);
 
@@ -3382,7 +3382,7 @@ static test_result_t test_per_column_symfiles(void) {
     TEST_ASSERT_FALSE(RAY_IS_ERR(t));
     /* an unrelated shared symfile, named to the loader: the columns' own win */
     const char* odir = ray_test_tmp(TMP_SPLAY_BASE_LIT "/pcol_other");
-    char osym[512]; snprintf(osym, sizeof osym, "%s/.sym", odir);
+    char osym[1024]; TEST_PATHF(osym, "%s/.sym", odir);
     rm_rf(odir);
     {
         ray_t* oc = ray_sym_vec_new(RAY_SYM_W64, 1);
@@ -3395,11 +3395,11 @@ static test_result_t test_per_column_symfiles(void) {
     for (int gen = 0; gen < 2; gen++) {
         const char* dir = ray_test_tmp(gen ? ray_test_tmp(TMP_SPLAY_BASE_LIT "/pcol2") : ray_test_tmp(TMP_SPLAY_BASE_LIT "/pcol0"));
         rm_rf(dir);
-        char shared[512], pa[512], pb[512], pn[512];
-        snprintf(shared, sizeof shared, "%s/.sym", dir);
-        snprintf(pa, sizeof pa, "%s/.a.sym", dir);
-        snprintf(pb, sizeof pb, "%s/.b.sym", dir);
-        snprintf(pn, sizeof pn, "%s/.n.sym", dir);
+        char shared[1024], pa[1024], pb[1024], pn[1024];
+        TEST_PATHF(shared, "%s/.sym", dir);
+        TEST_PATHF(pa, "%s/.a.sym", dir);
+        TEST_PATHF(pb, "%s/.b.sym", dir);
+        TEST_PATHF(pn, "%s/.n.sym", dir);
         TEST_ASSERT_EQ_I(ray_splay_save_layout(t, dir, shared, gen ? RAY_COMPRESS_ON : RAY_COMPRESS_OFF,
                                                RAY_SYMFILE_COLUMN, RAY_INDEX_ABSENT, true), RAY_OK);
         struct stat st;
@@ -3513,9 +3513,9 @@ static bool sym_pair_is(ray_t* t, const char* a, const char* b) {
 }
 static test_result_t test_save_symfile_held_torn_tail(void) {
     const char* dir = ray_test_tmp(TMP_SPLAY_BASE_LIT "/symapp_held");
-    char sym[512], lk[520];
-    snprintf(sym, sizeof sym, "%s/.sym", dir);
-    snprintf(lk, sizeof lk, "%s.lk", sym);
+    char sym[1024], lk[1024];
+    TEST_PATHF(sym, "%s/.sym", dir);
+    TEST_PATHF(lk, "%s.lk", sym);
     rm_rf(dir);
     ray_t* t0 = sym_pair_table("a", "b");
     ray_t* t1 = sym_pair_table("c", "a");
@@ -3551,9 +3551,9 @@ static test_result_t test_save_symfile_held_torn_tail(void) {
 static test_result_t test_save_symfile_appends(void) {
     enum { N = 20000 };
     const char* dir = ray_test_tmp(TMP_SPLAY_BASE_LIT "/symapp_sh");
-    char sym[512], lk[520];
-    snprintf(sym, sizeof sym, "%s/.sym", dir);
-    snprintf(lk, sizeof lk, "%s.lk", sym);
+    char sym[1024], lk[1024];
+    TEST_PATHF(sym, "%s/.sym", dir);
+    TEST_PATHF(lk, "%s.lk", sym);
     rm_rf(dir);
     ray_t* t0 = sym_set_table(N, NULL);
     ray_t* t1 = sym_set_table(N, "appset_new");

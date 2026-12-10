@@ -862,10 +862,10 @@ static test_result_t test_pq_parallel(void) {
     PASS();
 }
 static void pq_remove_native(const char* dir, const char** columns, int n) {
-    char path[512];
-    for (int i = 0; i < n; i++) { snprintf(path,sizeof(path),"%s/%s",dir,columns[i]); unlink(path); }
+    char path[1024];
+    for (int i = 0; i < n; i++) { TEST_PATHF(path, "%s/%s",dir,columns[i]); unlink(path); }
     const char* special[] = {".d",".sym",".sym.lk",".sym.ix",".sym.ixh"};
-    for (int i = 0; i < 5; i++) { snprintf(path,sizeof(path),"%s/%s",dir,special[i]); unlink(path); }
+    for (int i = 0; i < 5; i++) { TEST_PATHF(path, "%s/%s",dir,special[i]); unlink(path); }
     rmdir(dir);
 }
 /* The direct import picks its pass layout from memory; RAY_PQ_PASS_COLS
@@ -2211,8 +2211,8 @@ static test_result_t test_pq_splayed_inline_indexes(void) {
  * pin is still live: forcing an explicit hash onto each decoded batch in
  * pq_write_reader makes it fail ("column 1 segment 0"). */
 static test_result_t test_pq_parted_no_segment_hash(void) {
-    char root[160];
-    snprintf(root, sizeof(root), "%s", ray_test_tmp("/tmp/rayforce-pq-nohash"));
+    char root[1024];
+    TEST_PATHF(root, "%s", ray_test_tmp("/tmp/rayforce-pq-nohash"));
     (void)ray_test_rm_rf(root);
     ray_pool_destroy(); TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
     ray_t* r = ray_parquet_parted_typed(FIX "zones.parquet", root, "t", NULL);
@@ -4541,10 +4541,10 @@ static test_result_t test_pq_sym_seeded_chunked(void) {
  * definition levels of an optional one on v1 and v2 pages. */
 static test_result_t test_pq_hybrid_end_import(void) {
     pq_sym_env_clear();
-    char dir[256], partial[300], sym[300], path[300];
-    snprintf(dir, sizeof(dir), "%s", ray_test_tmp("/tmp/rayforce-pq-hybrid"));
-    snprintf(partial, sizeof(partial), "%s.parquet-partial", dir);
-    snprintf(sym, sizeof(sym), "%s/.sym", dir);
+    char dir[1024], partial[1024], sym[1024], path[300];
+    TEST_PATHF(dir, "%s", ray_test_tmp("/tmp/rayforce-pq-hybrid"));
+    TEST_PATHF(partial, "%s.parquet-partial", dir);
+    TEST_PATHF(sym, "%s/.sym", dir);
     const char* names[] = {"s"};
     const char* files[] = {"ids-%s.parquet", "defs-%s-v1.parquet", "defs-%s-v2.parquet"};
     const char* shapes[] = {"padded", "truncated", "long-rle", "zero-run", "run-after"};
@@ -4632,9 +4632,9 @@ static test_result_t test_pq_failed_import_leaves_nothing(void) {
     int64_t ids[] = {ray_sym_intern("I32",3),ray_sym_intern("SYM",3),ray_sym_intern("I16",3),
         ray_sym_intern("I64",3),ray_sym_intern("DATE",4),ray_sym_intern("TIMESTAMP",9),ray_sym_intern("F64",3)};
     ray_t* types = ray_vec_from_raw(RAY_SYM, ids, 7);
-    char dir[256], partial[300];
-    snprintf(dir, sizeof(dir), "%s", ray_test_tmp("/tmp/rayforce-pq-unstage"));
-    snprintf(partial, sizeof(partial), "%s.parquet-partial", dir);
+    char dir[1024], partial[1024];
+    TEST_PATHF(dir, "%s", ray_test_tmp("/tmp/rayforce-pq-unstage"));
+    TEST_PATHF(partial, "%s.parquet-partial", dir);
     pq_rm_rf(dir); pq_rm_rf(partial);
     int bad = 0;
     for (int k = 0; k < 3; k++) {   /* splayed direct, splayed grouped, parted */
@@ -4681,7 +4681,7 @@ static test_result_t test_pq_failed_import_leaves_nothing(void) {
         if (!synced_err) { fprintf(stderr, "  import %d: not the sync's error\n", k); bad++; }
         if (res) { if (RAY_IS_ERR(res)) ray_error_free(res); else ray_release(res); }
         if (access(partial, F_OK) != 0) { fprintf(stderr, "  import %d: removed a directory after the rename\n", k); bad++; }
-        char symp[300]; snprintf(symp, sizeof(symp), "%s/.sym", dir);
+        char symp[1024]; TEST_PATHF(symp, "%s/.sym", dir);
         ray_t* t = k < 2 ? ray_read_splayed(dir, symp) : ray_read_parted(dir, "t");
         if (!t || RAY_IS_ERR(t) || ray_table_nrows(t) != 18) { fprintf(stderr, "  import %d: the destination is not intact\n", k); bad++; }
         if (t) { if (RAY_IS_ERR(t)) ray_error_free(t); else ray_release(t); }
@@ -4692,10 +4692,10 @@ static test_result_t test_pq_failed_import_leaves_nothing(void) {
 #if !defined(RAY_OS_WINDOWS)
     /* an unwritable destination: nothing is staged, nothing left */
     if (geteuid() != 0) {
-        char parent[256], dest[300], dpart[340];
-        snprintf(parent, sizeof(parent), "%s", ray_test_tmp("/tmp/rayforce-pq-unstage-ro"));
-        snprintf(dest, sizeof(dest), "%s/out", parent);
-        snprintf(dpart, sizeof(dpart), "%s.parquet-partial", dest);
+        char parent[1024], dest[1024], dpart[1024];
+        TEST_PATHF(parent, "%s", ray_test_tmp("/tmp/rayforce-pq-unstage-ro"));
+        TEST_PATHF(dest, "%s/out", parent);
+        TEST_PATHF(dpart, "%s.parquet-partial", dest);
         pq_rm_rf(parent);
         TEST_ASSERT_EQ_I(mkdir(parent, 0755), 0);
         TEST_ASSERT_EQ_I(chmod(parent, 0555), 0);
