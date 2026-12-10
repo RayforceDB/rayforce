@@ -321,10 +321,10 @@ and order and row counts must agree, otherwise `==` raises `length`. An atom
 broadcasts over all cells. Other comparisons and arithmetic keep their
 existing behavior. In particular, `!=` still rejects dictionaries and tables.
 Nonempty dictionary key vector types must match; different key types raise `type`.
-Identical key vectors (including duplicate keys) compare values positionally;
-otherwise each left value compares with the first right value for its key,
-including repeated left keys. For example, `[a a b]` versus `[a a c]` with
-values `[1 2 3]` on both sides yields `{a:true a:false b:false c:false}`.
+Identical key vectors compare values positionally; otherwise each left value
+compares with the right value for its key. For example, `[a b]` versus
+`[a c]` with values `[1 2]` on both sides yields `{a:true b:false c:false}`.
+A dictionary holds each key once, so none is repeated on either side.
 Keyed-table comparisons support single and composite keys, including durations.
 
 ### `(identical a b)`

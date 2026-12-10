@@ -221,7 +221,7 @@
 (set FW1 (at (.db.splayed.get "/tmp/rfl_grp_tblcell/") 'n))
 (set FW2 (at (.db.splayed.get "/tmp/rfl_grp_tblcell/") 'n))
 (map count (value (group (list (table [n] (list FW1)) (table [n] (list FW2)))))) -- [2]
-(map count (value (group (list (dict FW1 (til 300000)) (dict FW2 (til 300000)))))) -- [2]
+(map count (value (group (list (dict (take FW1 3) (til 3)) (dict (take FW2 3) (til 3)))))) -- [2]
 ;; (map count (value (group (list FN ['b 'a])))) -- [2]   ;; xfail BUG: group/distinct compare plain vector cells byte for byte, so file-domain and runtime symbols of equal text split (and a narrow SYM cell is read 8 bytes a cell) — the atom_eq vector branch, rewritten on fix/iss-801
 (.sys.exec "rm -rf /tmp/rfl_grp_tblcell")
 ;; equal long strings at different pool offsets: compared by content

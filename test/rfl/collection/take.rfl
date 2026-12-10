@@ -118,8 +118,10 @@
 (type (take (dict ['a 'b 'c 'd] [1 2 3 4]) 0i)) -- 'DICT
 (take (dict ['a 'b 'c 'd] [1 2 3 4]) 3) -- (dict ['a 'b 'c] [1 2 3])
 (take (dict ['a 'b 'c 'd] [1 2 3 4]) -3) -- (dict ['b 'c 'd] [2 3 4])
-(take (dict ['a 'b 'c 'd] [1 2 3 4]) 5) -- (dict ['a 'b 'c 'd 'a] [1 2 3 4 1])
-(take (dict ['a 'b 'c 'd] [1 2 3 4]) -5) -- (dict ['d 'a 'b 'c 'd] [4 1 2 3 4])
+;; past the length the keys come round again, and a dict holds each key
+;; once (#2607)
+(take (dict ['a 'b 'c 'd] [1 2 3 4]) 5) !- domain
+(take (dict ['a 'b 'c 'd] [1 2 3 4]) -5) !- domain
 (take (table [a b] (list [1 2 3 4] ['a 'b 'c 'd])) 0h) -- (table [a b] (list (as 'I64 []) (as 'SYMBOL [])))
 (type (take (table [a b] (list [1 2 3 4] ['a 'b 'c 'd])) 0i)) -- 'TABLE
 (take (table [a b] (list [1 2 3 4] ['a 'b 'c 'd])) 3) -- (table [a b] (list [1 2 3] ['a 'b 'c]))

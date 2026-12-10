@@ -25,6 +25,7 @@
 
 #include <stdatomic.h>
 #include "lang/format.h"
+#include "table/dict.h"
 #include "lang/internal.h"
 #include "lang/env.h"
 #include "ops/ops.h"
@@ -1271,6 +1272,8 @@ ray_t* ray_xcol_fn(ray_t* tbl, ray_t* names) {
         return ray_error("length", "xcol: expected %lld names, got %lld",
                          (long long)ncols, (long long)n);
     }
+    err = ray_names_check(syms, n, "xcol");
+    if (err) { ray_free_raw(syms); return err; }
 
     ray_t* out = ray_table_new(ncols);
     if (!out || RAY_IS_ERR(out)) { ray_free_raw(syms); return out ? out : ray_error("oom", NULL); }
@@ -1296,6 +1299,8 @@ ray_t* ray_xcols_fn(ray_t* tbl, ray_t* cols) {
     int64_t n = 0;
     ray_t* err = table_sym_arg(cols, "xcols", &syms, &n);
     if (err) return err;
+    err = ray_names_check(syms, n, "xcols");
+    if (err) { ray_free_raw(syms); return err; }
 
     ray_t* out = ray_table_new(n);
     if (!out || RAY_IS_ERR(out)) { ray_free_raw(syms); return out ? out : ray_error("oom", NULL); }
@@ -1324,6 +1329,8 @@ ray_t* ray_xkey_fn(ray_t* tbl, ray_t* keys_arg) {
     ray_t* err = table_sym_arg(keys_arg, "xkey", &key_syms, &nkeys);
     if (err) return err;
     if (nkeys <= 0) { ray_free_raw(key_syms); return ray_error("domain", "xkey: at least one key column is required"); }
+    err = ray_names_check(key_syms, nkeys, "xkey");
+    if (err) { ray_free_raw(key_syms); return err; }
 
     ray_t** key_cols = (ray_t**)ray_alloc_raw((size_t)nkeys * sizeof(ray_t*));
     if (!key_cols) { ray_free_raw(key_syms); return ray_error("oom", NULL); }

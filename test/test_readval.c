@@ -1,4 +1,5 @@
 #include "test.h"
+#include "table/dict.h"
 #include "lang/readval.h"
 #include "lang/format.h"
 #include "mem/heap.h"
@@ -413,7 +414,21 @@ static ray_t* rvalue(int depth) {
     }
     size_t n = below(4);
     if (k == 4) {
-        ray_t* keys = rvec(below(2) ? RAY_SYM : RAY_I64, n);
+        /* a dict holds each key once and none empty (#2607): random keys
+         * that repeat or hold the empty symbol are drawn again, then
+         * replaced by distinct ones */
+        int8_t kt = below(2) ? RAY_SYM : RAY_I64;
+        ray_t* keys = rvec(kt, n);
+        for (int tries = 0; ; tries++) {
+            ray_t* bad = ray_dict_keys_check(keys, "rvalue");
+            if (!bad) break;
+            ray_error_free(bad);
+            ray_release(keys);
+            if (tries < 8) { keys = rvec(kt, n); continue; }
+            keys = ray_vec_new(RAY_I64, (int64_t)n);
+            for (size_t i = 0; i < n; i++) { int64_t x = (int64_t)i; keys = ray_vec_append(keys, &x); }
+            break;
+        }
         ray_t* vals = ray_list_new(4);
         for (size_t i = 0; i < n; i++) { ray_t* c = rvalue(depth - 1); vals = ray_list_append(vals, c); if (c != RAY_NULL_OBJ) ray_release(c); }
         return ray_dict_new(keys, vals);

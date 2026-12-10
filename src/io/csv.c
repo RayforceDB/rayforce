@@ -38,6 +38,7 @@
 #endif
 
 #include "core/termesc.h"   /* paths and column names in traces printed escaped (#1935) */
+#include "table/dict.h"
 #include "core/timespan.h"
 #include "csv.h"
 #include "mem/heap.h"
@@ -4255,6 +4256,10 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
             col_name_ids[c] = ray_sym_intern(name, strlen(name));
         }
     }
+    {
+        ray_t* nerr = ray_names_check(col_name_ids, ncols, opts && opts->op ? opts->op : ".csv.read");
+        if (nerr) { ray_vm_unmap_file(buf, file_size); return nerr; }
+    }
 
     size_t data_offset = (size_t)(p - buf);
 
@@ -4810,6 +4815,14 @@ static ray_err_t csv_save_splayed_to_dir(const char* path, char delimiter, bool 
             col_name_ids[c] = ray_sym_intern(name, strlen(name));
         }
     }
+    {
+        ray_t* nerr = ray_names_check(col_name_ids, ncols, opts && opts->op ? opts->op : ".csv");
+        if (nerr) {
+            if (opts && !opts->err) opts->err = nerr; else ray_error_free(nerr);
+            ray_vm_unmap_file(buf, file_size);
+            return RAY_ERR_DOMAIN;
+        }
+    }
 
     size_t data_offset = (size_t)(p - buf);
     bool data_has_quotes = memchr(buf + data_offset, '"', file_size - data_offset) != NULL;
@@ -5259,6 +5272,14 @@ static ray_err_t csv_save_parted_impl(const char* path, char delimiter, bool hea
             char name[32];
             snprintf(name, sizeof(name), "V%d", c + 1);
             col_name_ids[c] = ray_sym_intern(name, strlen(name));
+        }
+    }
+    {
+        ray_t* nerr = ray_names_check(col_name_ids, ncols, opts && opts->op ? opts->op : ".csv");
+        if (nerr) {
+            if (opts && !opts->err) opts->err = nerr; else ray_error_free(nerr);
+            ray_vm_unmap_file(buf, file_size);
+            return RAY_ERR_DOMAIN;
         }
     }
 

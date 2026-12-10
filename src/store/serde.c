@@ -1878,6 +1878,7 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
         }
 
         ray_t* shape_err = ray_table_validate_rectangular(tbl, "deserialize table");
+        if (!shape_err) shape_err = ray_table_names_check(tbl, "deserialize table");
         if (shape_err) {
             ray_release(tbl);
             ray_release(schema);
@@ -1916,6 +1917,12 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
             ray_release(keys);
             ray_release(vals);
             return e;
+        }
+        ray_t* key_err = ray_dict_keys_check(keys, "deserialize dict");
+        if (key_err) {
+            ray_release(keys);
+            ray_release(vals);
+            return key_err;
         }
 
         /* Build dict: alloc with 2 slots */

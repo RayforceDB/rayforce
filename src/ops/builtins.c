@@ -25,6 +25,7 @@
  */
 
 #include "core/termesc.h"   /* paths in traces printed escaped (#1935) */
+#include "table/dict.h"
 #include "table/domain.h"   /* symbols a print must resolve */
 #include "core/timespan.h"
 #include "core/numparse.h"    /* ray_strtod_c, ray_snprintf_c */
@@ -3318,6 +3319,8 @@ as_list:;
  * originals. */
 ray_t* ray_dict_fn(ray_t* keys, ray_t* vals) {
     if (!ray_is_vec(keys)) return ray_error("type", "dict: keys must be a vector, got %s", ray_type_name(keys->type));
+    ray_t* bad = ray_dict_keys_check(keys, "dict");
+    if (bad) return bad;
     int64_t n = keys->len;
     if (ray_is_vec(vals) && vals->type != RAY_LIST && vals->len < n)
         return ray_error("length", "dict: %lld keys, %lld values", (long long)n, (long long)vals->len);

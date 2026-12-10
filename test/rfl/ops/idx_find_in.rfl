@@ -95,16 +95,21 @@
 (in ["zeta" "beta"] lstr2) -- [false true]
 
 ;; ─────────────────────────── dict lookup through the keys' index ───────────
-(set d (dict gstr [1 2 3 4 5 6]))
-(at d "gamma") -- 4
+;; a dict holds each key once (#2607): its keys are distinct
+(set ustr (.attr.set 'grouped ["alpha" "beta" "gamma" "delta"]))
+(set d (dict ustr [1 2 3 4]))
+(at d "gamma") -- 3
 (at d "zeta") -- 0N
-(at d ["gamma" "alpha" "zeta" "beta"]) -- (list 4 1 0N 2)
-(at d ["gamma" "alpha" "zeta" "beta"]) -- (at (dict hstr [1 2 3 4 5 6]) ["gamma" "alpha" "zeta" "beta"])
-(set di (dict gi (til 10)))
-(at di [50 10 999 100]) -- (list 4 0 0N 9)
-(at di [50 10 999 100]) -- (at (dict hi (til 10)) [50 10 999 100])
-(at di 70) -- 6
+(at d ["gamma" "alpha" "zeta" "beta"]) -- (list 3 1 0N 2)
+(at d ["gamma" "alpha" "zeta" "beta"]) -- (at (dict ["alpha" "beta" "gamma" "delta"] [1 2 3 4]) ["gamma" "alpha" "zeta" "beta"])
+(dict gstr [1 2 3 4 5 6]) !- domain
+(set ui (.attr.set 'grouped [10 20 30 50 70 90 100]))
+(set di (dict ui (til 7)))
+(at di [50 10 999 100]) -- (list 3 0 0N 6)
+(at di [50 10 999 100]) -- (at (dict [10 20 30 50 70 90 100] (til 7)) [50 10 999 100])
+(at di 70) -- 4
 (at di 71) -- 0N
+(dict gi (til 10)) !- domain
 ;; a dict with list values gathers the same elements
 (set dl (dict (.attr.set 'grouped [1 2 3]) (list "one" "two" "three")))
 (at dl [3 1 9]) -- (list "three" "one" 0N)

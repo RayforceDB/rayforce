@@ -143,6 +143,16 @@ ray> (set t (table [sym price qty] (list [AAPL GOOG MSFT] [150.0 140.0 380.0] [1
 ray> (select {from:t where: (> price 145.0)})
 ```
 
+Column names are distinct and none is the empty symbol. `table`, `xcol`,
+`xcols`, `xkey`, a `select`'s result, a CSV header, a splayed table read from
+disk and a table decoded with `de` or over IPC each refuse a repeated name or
+an empty one with a `domain` error that names it:
+
+```lisp
+ray> (table [a a] (list [1] [2]))
+error: domain: table: duplicate column name `a`
+```
+
 ### Printing a table
 
 `println` prints a table as its dimensions, rows by columns, not its contents. `show` prints the grid the REPL shows for a table, and `(format "%" t)` gives the contents as an expression, with the symbols bare:
@@ -212,6 +222,18 @@ The `{…}` literal is the convenient surface but is narrower than the API.  The
 
 - Bareword keys → `RAY_SYM` vec.  Identifier characters (letters, digits, `_`, `-`) are *all* interned as symbols — so `{1: "a"}` looks like an integer-keyed dict but actually stores the symbol named `"1"`, and `(at d 1)` with an `i64` atom will *miss*.
 - Quoted-string keys → `RAY_STR` vec.  A mix of bareword and quoted keys in the same literal falls back to a `RAY_LIST` of boxed atoms.
+
+Keys are distinct. `dict`, the `{…}` literal and a dict decoded with `de` or
+over IPC refuse a key equal to an earlier one, equal as a lookup compares them
+(a null equals a null, `-0.0` equals `0.0`), and the empty symbol, with a
+`domain` error that names the key:
+
+```lisp
+ray> {a: 1 a: 2}
+error: domain: dict: duplicate key `a`
+ray> (dict [1 2 1] [10 20 30])
+error: domain: dict: duplicate key 1
+```
 
 To build a dict whose keys are real `RAY_I64` / `RAY_GUID` / temporal values — i.e. ones a numeric or temporal lookup atom will actually match — use `(dict keys vals)` with an explicitly typed keys vector or call `ray_dict_new` from C.
 

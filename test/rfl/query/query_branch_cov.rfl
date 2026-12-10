@@ -783,8 +783,10 @@
 ;; ====================================================================
 (set TFE (table [k v] (list ['a 'b 'a 'b] [1 2 3 4])))
 (count (select {c: (count v) by: k from: TFE where: (> v 1000)})) -- 0
-;; Empty-result single-agg + multi-key.
-(count (select {c: (count v) by: [k k] from: TFE where: (> v 1000)})) -- 0
+;; Empty-result single-agg + multi-key; a key named twice would make two
+;; columns of one name (#2607).
+(count (select {c: (count v) by: [k v] from: TFE where: (> v 1000)})) -- 0
+(count (select {c: (count v) by: [k k] from: TFE where: (> v 1000)})) !- domain
 
 ;; ====================================================================
 ;; §35  Take-clause edge cases — vec[2] [start amount] and atom 0.

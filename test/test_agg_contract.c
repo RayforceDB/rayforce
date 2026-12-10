@@ -836,14 +836,12 @@ static test_result_t test_text_projection_budget_routes(void) {
           "(and (all (== (as 'STR (at R 'kind)) [\"html\" \"php\"])) (all (== (at R 'c) [2000 4000])) "
           "(all (== (at R 'd) (at (select {from: (select {from: MI by: [kind v]}) by: [kind] d: (count v) asc: kind}) 'd))))" },
         /* row-wise: compared with a STR column (k = 0, 1 mod 3 match: 4000
-         * rows), with another output (every row), shadowed, named twice */
+         * rows), with another output (every row), shadowed */
         { "(set R (select {from: (select {from: Ts lu: (lower URL) kind: (if (like lu \"*.html\") \"html\" \"php\") s: s v: v}) where: (== kind s) c: (count v)}))", 0,
           "(all (== (at R 'c) [4000]))" },
         { "(set R (select {from: (select {from: Ts lu: (lower URL) kind: (if (like lu \"*.html\") \"html\" \"php\") k2: (if (like lu \"*.php\") \"php\" \"html\") v: v}) where: (== kind k2) c: (count v)}))", 0,
           "(all (== (at R 'c) [6000]))" },
         { "(set R (select {from: (select {from: TSh URL: (lower URL) kind: (if (like URL \"*7.html\") \"a\" \"b\") v: v}) by: kind c: (count v) asc: kind}))", 0,
-          "(and (all (== (as 'STR (at R 'kind)) [\"a\" \"b\"])) (all (== (at R 'c) [600 5400])))" },
-        { "(set R (select {from: (select {from: TSh lu: (lower URL) lu: (upper URL) kind: (if (like lu \"*7.HTML\") \"a\" \"b\") v: v}) by: kind c: (count v) asc: kind}))", 0,
           "(and (all (== (as 'STR (at R 'kind)) [\"a\" \"b\"])) (all (== (at R 'c) [600 5400])))" },
         /* an effect under the alias: once per row */
         { "(do (set h3 0) (set tick (fn [x] (do (set h3 (+ h3 1)) (lower x)))) (set R (select {from: (select {from: T lu: (tick URL) kind: (if (like lu \"*.html\") \"html\" \"php\") v: v}) by: kind c: (count v) asc: kind})))", 0,

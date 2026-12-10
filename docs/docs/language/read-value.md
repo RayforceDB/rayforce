@@ -77,8 +77,9 @@ Things worth knowing:
 - A table keeps exactly the columns it is given. A zero-row table keeps its
   schema, including `LIST` columns, without inferring a column type from
   elements. A table with no columns has no rows.
-- Dictionaries and tables keep their order and duplicate keys; nothing is sorted
-  or coerced.
+- Dictionaries and tables keep their order; nothing is sorted or coerced. A
+  dictionary holds each key once and a table each column name once, at any
+  depth of the value: a repeated or empty one is refused.
 - Strings are byte sequences. `\000` is a NUL byte; bytes above 127 pass through.
 
 ## What is refused
@@ -89,9 +90,11 @@ Things worth knowing:
 | a second value, a missing closer, an unterminated string, an unknown escape | `parse` |
 | a character literal such as `'a'`, an integer beyond `I64`, a float beyond its width, a negative hex byte or a hex byte above `0xff` | `parse` |
 | a table whose names and columns differ in count, columns of different lengths, a dict with unequal key and value counts | `domain` |
+| a dict with a repeated or empty key, a table with a repeated or empty column name | `domain`, naming it |
 | any [limit](#limits) exceeded | `limit`, naming the budget |
 
-The error names the byte offset. Nothing is evaluated and nothing partial is
+The error names the byte offset, or, for a repeated or empty key or column
+name, the name. Nothing is evaluated and nothing partial is
 returned.
 
 ## Identity

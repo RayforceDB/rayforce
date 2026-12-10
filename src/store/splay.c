@@ -25,6 +25,7 @@
  */
 
 #include "core/termesc.h"   /* paths in traces printed escaped (#1935) */
+#include "table/dict.h"
 #include "splay.h"
 #include "core/platform.h"   /* ray_env_flag */
 #include "core/runtime.h"
@@ -2041,6 +2042,8 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
     }
 
     ray_release(schema);
+    ray_t* name_err = ray_table_names_check(tbl, "splayed");
+    if (name_err) { ray_release(tbl); return name_err; }
     splay_resolve_orders(tbl);
     /* a save writes order notes (names or positions) only for a table that
      * holds them (splay_write_table_impl), so the notes read back hold */
