@@ -132,17 +132,51 @@ static int qfa_local_form(int64_t id) {
     return kf == QFA_IF || kf == QFA_AND || kf == QFA_OR ? kf : -1;
 }
 
-/* Does a frame the query runs in hold if, and or or at all?  Nothing is
- * looked up by name when none does. */
+/* The builtin's own name for the flat name `id` when a local of the frames
+ * the query runs in holds a builtin the planner lowers as a call head in a
+ * lambda written in the query (dag_lit_local_builtin: no effect, no input
+ * but its arguments, no function it calls), and that own name holds the
+ * same builtin where the query is; else -1.  A call of the local in the
+ * query's own text is then written with the own name, as a global bound to
+ * the builtin answers as it (#2529). */
+static bool dag_lit_local_builtin(ray_t* lv, int64_t id);
+static int64_t qfa_local_builtin(int64_t id) {
+    if (ray_sym_is_dotted(id) || (!ray_env_get_local(id) && !ray_env_has_lexical_local(id))) return -1;
+    ray_t* lv = ray_env_get_head(id);
+    if (!lv || RAY_IS_ERR(lv) || lv->type < RAY_UNARY || lv->type > RAY_VARY ||
+        (lv->attrs & RAY_FN_SPECIAL_FORM) || !dag_lit_local_builtin(lv, id)) return -1;
+    int64_t own = ray_env_builtin_own_sym(lv);
+    return own >= 0 && own != id && ray_env_get_head(own) == lv ? own : -1;
+}
+
+/* The names the frames the query runs in bind to if, and or or, or to a
+ * builtin, as qfa_frames_hold_form found them: a head naming none of them
+ * is looked up no further.  Past QFA_FRAME_MAX names every head is. */
+enum { QFA_FRAME_MAX = 16 };
+static _Thread_local int64_t g_qfa_frame_ids[QFA_FRAME_MAX];
+static _Thread_local int32_t g_qfa_frame_n;   /* QFA_FRAME_MAX + 1: too many */
+
+/* Does a frame the query runs in hold if, and or or, or a builtin, at all?
+ * Nothing is looked up by name when none does. */
 static bool qfa_frames_hold_form(void) {
+    g_qfa_frame_n = 0;
     if (!__VM) return false;
     for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
         ray_scope_frame_t* f = &__VM->scope_stack[d];
         for (int32_t i = 0; i < f->count; i++) {
-            int kf = qfa_form_of(f->vals[i]);
-            if (kf == QFA_IF || kf == QFA_AND || kf == QFA_OR) return true;
+            ray_t* v = f->vals[i];
+            if (!v || RAY_IS_ERR(v) || v->type < RAY_UNARY || v->type > RAY_VARY) continue;
+            int kf = qfa_form_of(v);
+            if (!(kf == QFA_IF || kf == QFA_AND || kf == QFA_OR || !(v->attrs & RAY_FN_SPECIAL_FORM))) continue;
+            if (g_qfa_frame_n < QFA_FRAME_MAX) g_qfa_frame_ids[g_qfa_frame_n++] = f->keys[i];
+            else { g_qfa_frame_n = QFA_FRAME_MAX + 1; return true; }
         }
     }
+    return g_qfa_frame_n > 0;
+}
+static bool qfa_frame_names(int64_t id) {
+    if (g_qfa_frame_n > QFA_FRAME_MAX) return true;
+    for (int32_t i = 0; i < g_qfa_frame_n; i++) if (g_qfa_frame_ids[i] == id) return true;
     return false;
 }
 
@@ -267,6 +301,44 @@ static bool qfa_body_param(int64_t id) {
         if (ray_read_sym(ray_data(p), i, RAY_SYM, p->attrs) == id) return true;
     return false;
 }
+static _Thread_local bool g_qfa_in_lit;   /* in a lambda written in the query */
+/* The clauses of the query being written, and whether they have no
+ * effect, in themselves or the helpers they call, so that nothing can bind
+ * a builtin's own name again while the query runs: -1 not asked yet (the
+ * walk is made for the first local's call found), 0 no, 1 yes */
+static _Thread_local ray_t* g_qfa_fx_dict;
+static _Thread_local int8_t g_qfa_fx_free;
+static bool query_text_effect_free(ray_t* expr);
+static bool key_impure_builtin(ray_t* fn, int64_t id);
+static bool key_hof_builtin(const ray_t* fn);
+/* Is every call in `e` one of a builtin with no effect that calls no
+ * function, by the function its head holds?  Such text has no effect, and
+ * the walk of query_text_effect_free is not needed; anything else asks it. */
+static bool qfa_text_plain(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return true;
+    if (depth > 32) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || RAY_IS_ERR(fn) || fn->type < RAY_UNARY || fn->type > RAY_VARY ||
+        key_impure_builtin(fn, h->i64) || key_hof_builtin(fn)) return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (!qfa_text_plain(es[i], depth + 1)) return false;
+    return true;
+}
+static bool qfa_query_fx_free(void) {
+    if (g_qfa_fx_free < 0) {
+        ray_t* cv = g_qfa_fx_dict ? ray_dict_vals(g_qfa_fx_dict) : NULL;
+        bool ok = cv && cv->type == RAY_LIST;
+        for (int64_t i = 0; ok && i < cv->len; i++) {
+            ray_t* c = ((ray_t**)ray_data(cv))[i];
+            ok = qfa_text_plain(c, 0) || query_text_effect_free(c);
+        }
+        g_qfa_fx_free = ok;
+    }
+    return g_qfa_fx_free > 0;
+}
 static void qfa_keep_add(qfa_keep_t* k, int64_t id) {
     bool lb = k->lbfull;
     for (int32_t i = 0; i < k->nlb && !lb; i++) lb = k->lb[i] == id;
@@ -338,6 +410,18 @@ static int64_t qfa_head_form(ray_t* h, const qfa_keep_t* k) {
                    (kl != QFA_IF && qfa_form_of(ray_env_get_global(g_qfa_ids[kl])) != kl);
         for (int32_t i = 0; i < k->nlb && !hid; i++) hid = k->lb[i] == h->i64;
         return hid ? -1 : g_qfa_ids[kl];
+    }
+    /* A local holding a builtin, in the query's own text: the builtin's own
+     * name, unless the query binds either name again or a column has
+     * either (#2529).  Only in a query with no effect: a set of the own
+     * name in a clause, or in a helper a clause calls, would change what
+     * the name written in reads, where the local still holds the builtin */
+    int64_t kb = g_qfa_in_body || g_qfa_in_lit ? -1 : qfa_local_builtin(h->i64);
+    if (kb >= 0 && qfa_query_fx_free()) {
+        bool hid = k->lbfull || (g_qfa_tbl && (ray_table_has_col(g_qfa_tbl, h->i64) ||
+                                               ray_table_has_col(g_qfa_tbl, kb)));
+        for (int32_t i = 0; i < k->nlb && !hid; i++) hid = k->lb[i] == h->i64 || k->lb[i] == kb;
+        return hid ? -1 : kb;
     }
     for (int32_t i = 0; i < g_qfa_n; i++)
         if (g_qfa[i].alias == h->i64) {
@@ -460,6 +544,7 @@ static ray_t* qfa_canon(ray_t* e, const qfa_keep_t* k, bool stmts, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* out = NULL;
     int64_t i0 = 0;
+    bool lit = false;   /* a lambda written in the query */
     if (!stmts) {
         int64_t form = qfa_head_form(es[0], k);
         int64_t head = form >= 0 ? form
@@ -493,13 +578,19 @@ static ray_t* qfa_canon(ray_t* e, const qfa_keep_t* k, bool stmts, int depth) {
         }
         if (head >= 0 && head == g_qfa_ids[QFA_QUOTE]) return out;   /* data */
         i0 = head >= 0 ? 1 : 0;
+        lit = head >= 0 && head == g_qfa_ids[QFA_FN];
     }
+    /* in a lambda written in the query a local's call stays as written:
+     * the planner judges it there by the function it holds (#2503) */
+    bool was_lit = g_qfa_in_lit;
+    if (lit) g_qfa_in_lit = true;
     for (int64_t i = i0; i < e->len; i++) {
         ray_t* sub = qfa_canon(es[i], k, false, depth + 1);
         if (!sub) continue;
-        if (RAY_IS_ERR(sub)) { if (out) ray_release(out); return sub; }
-        if (!qfa_put(e, &out, i, sub)) return ray_error("oom", NULL);
+        if (RAY_IS_ERR(sub)) { g_qfa_in_lit = was_lit; if (out) ray_release(out); return sub; }
+        if (!qfa_put(e, &out, i, sub)) { g_qfa_in_lit = was_lit; return ray_error("oom", NULL); }
     }
+    g_qfa_in_lit = was_lit;
     return out;
 }
 
@@ -585,7 +676,13 @@ static ray_t* qfa_enter(qfa_scope_t* s, ray_t* dict, bool update) {
         qfa_keep_t k;
         qfa_keep_init(&k);
         qfa_keep_walk(&k, dict, 0);
+        ray_t* fx_dict = g_qfa_fx_dict;
+        int8_t fx_was = g_qfa_fx_free;
+        g_qfa_fx_dict = dict;
+        g_qfa_fx_free = -1;
         d = qfa_canon(dict, &k, false, 0);
+        g_qfa_fx_dict = fx_dict;
+        g_qfa_fx_free = fx_was;
         qfa_keep_free(&k);
         if (d && RAY_IS_ERR(d)) { ray_release(fv); return d; }
     }
@@ -36905,7 +37002,8 @@ static bool query_local_form_head_in(ray_t* e, int depth) {
     if (e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED)) return false;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
-    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && qfa_local_form(h->i64) >= 0) return true;
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && qfa_frame_names(h->i64) &&
+        (qfa_local_form(h->i64) >= 0 || qfa_local_builtin(h->i64) >= 0)) return true;
     for (int64_t i = 0; i < e->len; i++)
         if (query_local_form_head_in(es[i], depth + 1)) return true;
     return false;

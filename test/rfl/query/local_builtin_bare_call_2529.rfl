@@ -1,0 +1,60 @@
+;; In a select's own text, a call of a let or a parameter holding a builtin
+;; with no effect that calls no function is that builtin, written with its
+;; own name: it answers as the own name and a global bound to it do, where
+;; it was read one row at a time (#2529).
+(set T (table [i k] (list [3 1 4 1] [1 2 1 2])))
+(set T0 (select {from: T where: (> i 99)}))
+(set GN neg)
+
+;; the issue's rows
+(do (let G neg) (at (select {r: (G [7 7 3]) from: T}) 'r)) -- [-7 -7 -3]
+((fn [G] (at (select {r: (G [7 7 3]) from: T}) 'r)) neg) -- [-7 -7 -3]
+(do (let G neg) (at (select {r: (G [7 7 3]) from: T0}) 'r)) -- (at (select {r: (GN [7 7 3]) from: T0}) 'r)
+(do (let G +) (select {r: (G [7 7 3] [7 1]) from: T0})) !- length
+(do (let G differ) (select {r: (G [7 7 3]) from: T where: (> i 1)})) !- length
+(do (let G fills) (at (select {r: (G [7 0N 3]) from: T}) 'r)) -- [7 7 3]
+;; at reads the column whole, as the own name does
+(do (let G at) (at (select {r: (G i [1 3]) from: T}) 'r)) -- [1 1]
+(do (let G at) (at (select {r: (G i 1) from: T}) 'r)) -- [1]
+;; inside another call, beside a column (domain, as the own name), under
+;; by: and in an update
+(do (let G sum) (at (select {r: (count (G [7 7 3])) from: T}) 'r)) -- [1]
+(do (let G neg) (select {r: (G [7 7 3]) b: i from: T})) !- domain
+(do (let G neg) (select {r: (G (sum i)) from: T by: k})) -- (select {r: (neg (sum i)) from: T by: k})
+(do (let G sum) (at (update {r: (count (G [7 7 3])) from: T}) 'r)) -- [1 1 1 1]
+;; a column read row by row still is
+(do (let G neg) (at (select {r: (G i) from: T}) 'r)) -- [-3 -1 -4 -1]
+;; a name the query binds again, or a column of the local's name, keeps the
+;; call as written
+(do (let G neg) (at (select {r: (do (let G reverse) (G [7 7 3])) from: T}) 'r)) -- [3 7 7]
+(do (let k neg) (at (select {r: (k [7 7 3]) from: T}) 'r)) -- (list [-7 -7 -3] [-7 -7 -3] [-7 -7 -3] [-7 -7 -3])
+;; a local holding a lambda is called as before
+(do (let G (fn [x] (neg x))) (at (select {r: (G [7 7 3]) from: T}) 'r)) -- (list [-7 -7 -3] [-7 -7 -3] [-7 -7 -3] [-7 -7 -3])
+;; in a lambda written in the query a local of at is still read row by row
+;; (#2535)
+(do (let G at) (select {r: ((fn [] (G i [1 3]))) from: T})) !- type
+;; a query with an effect, in any clause or in a helper it calls, keeps the
+;; call as written: a set of the own name there does not change it
+(set N0 neg)
+(set S0 sum)
+(set hs (fn [] (set neg reverse) 1))
+(do (let G neg) (at (select {a: (set neg reverse) r: (G [7 7 3]) from: T}) 'r)) -- (list [-7 -7 -3] [-7 -7 -3] [-7 -7 -3] [-7 -7 -3])
+(set neg N0)
+(do (let G neg) (at (select {r: (G [7 7 3]) a: (set neg reverse) from: T}) 'r)) -- (list [-7 -7 -3] [-7 -7 -3] [-7 -7 -3] [-7 -7 -3])
+(set neg N0)
+(do (let G neg) (at (select {r: (do (set neg reverse) (G [7 7 3])) from: T}) 'r)) -- (list [-7 -7 -3] [-7 -7 -3] [-7 -7 -3] [-7 -7 -3])
+(set neg N0)
+(do (let G sum) (at (select {r: (G [7 7 3]) from: T where: (do (set sum count) (> i 0))}) 'r)) -- [17]
+(set sum S0)
+(do (let G sum) (at (select {r: (G [7 7 3]) from: T by: (do (set sum count) k)}) 'r)) -- [17 17]
+(set sum S0)
+(do (let G neg) (at (select {r: (G [7 7 3]) from: (do (set neg reverse) T)}) 'r)) -- (list [-7 -7 -3] [-7 -7 -3] [-7 -7 -3] [-7 -7 -3])
+(set neg N0)
+(do (let G neg) (at (select {a: (hs) r: (G [7 7 3]) from: T}) 'r)) -- (list [-7 -7 -3] [-7 -7 -3] [-7 -7 -3] [-7 -7 -3])
+(set neg N0)
+(do (let G neg) (at (select {r: (G [7 7 3]) a: (hs) from: T}) 'r)) -- (list [-7 -7 -3] [-7 -7 -3] [-7 -7 -3] [-7 -7 -3])
+(set neg N0)
+(do (let G neg) (update {a: (hs) r: (G [7 7 3]) from: T})) !- length
+(set neg N0)
+neg -- N0
+sum -- S0
