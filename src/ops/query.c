@@ -45826,18 +45826,23 @@ static bool lambda_rebinds_head(ray_t* ps, ray_t** st, int64_t ns) {
     return false;
 }
 
+static bool dotted_reads_members(int64_t id, ray_t* ps, ray_t** st, int64_t ns, ray_t* tbl);
 /* Is `v`, the value of a lambda whose statements before it are
  * `st[0..ns)`, one value of what it folds or indexes over `tbl` (#1429,
  * #2221): a fold, an aggregate, an at at an index of one value, a do's last
  * form, an if whose arms are each such, a helper whose value is such,
  * elementwise builtins over such values, atoms, a global atom no column
- * hides, or a name a let of those statements binds to such a value?  A
- * parameter (of `ps`), a column and any other call are not: (- x (fold + x)) keeps
- * the rows. */
+ * hides, a dotted name that reads members (the at it spells, #2591), or a
+ * name a let of those statements binds to such a value?  A parameter (of
+ * `ps`), a column and any other call are not: (- x (fold + x)) keeps the
+ * rows. */
 static bool lambda_value_one(ray_t* v, ray_t* ps, ray_t* tbl, ray_t** st, int64_t ns, int depth) {
     if (!v || depth > 16) return false;
     if (v->type == -RAY_SYM) {
         if (v->attrs & ATTR_QUOTED) return true;
+        /* a dotted name that reads members is the at it spells, at an index
+         * written in place: `q.a` is one value where `(at q 'a)` is (#2591) */
+        if (ray_sym_is_dotted(v->i64) && dotted_reads_members(v->i64, ps, st, ns, tbl)) return true;
         for (int64_t j = ns - 1; j >= 0; j--) {
             ray_t* s0 = st[j];
             if (!s0 || s0->type != RAY_LIST || (s0->attrs & ATTR_QUOTED) || s0->len != 3) continue;
