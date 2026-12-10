@@ -666,6 +666,39 @@ static test_result_t test_ipc_close_invalid_handle(void) {
     PASS();
 }
 
+/* ---- test_ipc_handle_past_32_bits ---------------------------------------- */
+/*
+ * A handle of 2^32 or more names no selector, whatever its low 32 bits: with
+ * selector 1 live, 2^32 + 1 read past the selector array (ASan reported it).
+ */
+static test_result_t test_ipc_handle_past_32_bits(void) {
+    /* the runtime's poll: the one a close or a send by handle acts on */
+    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    TEST_ASSERT_NOT_NULL(poll);
+    int64_t a = ray_ipc_listen_at(poll, "127.0.0.1", 0);
+    int64_t b = ray_ipc_listen_at(poll, "127.0.0.1", 0);
+    TEST_ASSERT((a) >= (0), "first listener");
+    TEST_ASSERT((b) >= (0), "second listener");
+    TEST_ASSERT_NOT_NULL(ray_poll_get(poll, b));
+
+    int64_t big = ((int64_t)1 << 32) + b;
+    TEST_ASSERT_NULL(ray_poll_get(poll, big));
+    TEST_ASSERT_NULL(ray_poll_get(poll, ((int64_t)1 << 32) + a));
+    TEST_ASSERT_NULL(ray_poll_get(poll, INT64_MAX));
+    TEST_ASSERT_NULL(ray_poll_close_begin(poll, big));
+    ray_poll_deregister(poll, big);            /* a no-op, not a close of b */
+    TEST_ASSERT_NOT_NULL(ray_poll_get(poll, b));
+
+    ray_ipc_close(big);
+    ray_t* msg = ray_str("1", 1);
+    ray_t* r = ray_ipc_send(big, msg);
+    ray_release(msg);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(r));
+    ray_error_free(r);
+    TEST_ASSERT_NOT_NULL(ray_poll_get(poll, b));
+    PASS();
+}
+
 /* ---- test_ipc_send_invalid_handle --------------------------------------- */
 /*
  * ray_ipc_send with an invalid handle should return an error (line 1137-1139).
@@ -6441,6 +6474,7 @@ const test_entry_t ipc_entries[] = {
     { "ipc/connect_fail_no_server",      test_ipc_connect_fail_no_server,         ipc_setup, ipc_teardown },
     { "ipc/connect_auth_no_user",       test_ipc_connect_auth_no_user,           ipc_setup, ipc_teardown },
     { "ipc/close_invalid_handle",       test_ipc_close_invalid_handle,           ipc_setup, ipc_teardown },
+    { "ipc/handle_past_32_bits",        test_ipc_handle_past_32_bits,            ipc_setup, ipc_teardown },
     { "ipc/send_invalid_handle",        test_ipc_send_invalid_handle,            ipc_setup, ipc_teardown },
     { "ipc/send_async_invalid_handle",  test_ipc_send_async_invalid_handle,      ipc_setup, ipc_teardown },
     { "ipc/close_hook_vmless_thread",   test_ipc_close_hook_on_vmless_thread,     ipc_setup, ipc_teardown },
