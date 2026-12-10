@@ -10632,7 +10632,11 @@ static inline bool agg_atom_param_shape(ray_t* e) {
  * not walked into).  `want` holds the bits still looked for, `seen` the
  * ones found; the walk ends when none is left. */
 enum { QT_LIST_HEAD = 1, QT_FREE_AGG = 2, QT_IN_ATOM = 4, QT_AGG_ATOM = 8, QT_IN_LAMBDA = 16,
-       QT_WALKED = QT_LIST_HEAD | QT_FREE_AGG | QT_IN_ATOM | QT_IN_LAMBDA,
+       /* a call below an output whose text names no column, a dotted
+        * name, or a call of a lambda: what select_fold_proj_vectors may
+        * write in place (#2643) */
+       QT_PROJ_VEC = 64,
+       QT_WALKED = QT_LIST_HEAD | QT_FREE_AGG | QT_IN_ATOM | QT_IN_LAMBDA | QT_PROJ_VEC,
        /* never wanted: the walk has met a call whose head is a list.  A
         * lambda called in the atom of in or not-in is one (#2063), met by
         * the atom's walk before the call of in is tested, so an atom is
@@ -11113,6 +11117,17 @@ static bool qt_agg_atom(ray_t* e, const qt_ctx_t* c) {
  * not-in, a global lambda nor apply looks up no head. */
 static bool query_text_scan_in3(ray_t* e, qt_ctx_t* c, int depth);
 static void query_text_scan_deep(ray_t* e, qt_ctx_t* c);
+/* A call of an atomic builtin whose arguments are atoms written as such,
+ * (* 2 3): an atom, which select_fold_proj_vectors never writes. */
+__attribute__((noinline))
+static bool qt_atomic_of_atoms(ray_t* e) {
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i < e->len; i++)
+        if (!es[i] || es[i]->type >= 0 || es[i]->type == -RAY_SYM) return false;
+    ray_t* fn = ray_env_get_head(es[0]->i64);
+    return fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY && (fn->attrs & RAY_FN_ATOMIC) &&
+           !(fn->attrs & RAY_FN_SPECIAL_FORM);
+}
 static bool query_text_scan(ray_t* e, qt_ctx_t* c, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
     int64_t n = e->len;
@@ -11125,14 +11140,17 @@ static bool query_text_scan(ray_t* e, qt_ctx_t* c, int depth) {
             /* a call of three that may be in or not-in, and a named call
              * (#2062), which query_text_scan_in3 also asks after */
             if (n == 3 && ((in_atom_gate_mask() >> b) & 1)) return query_text_scan_in3(e, c, depth);
-            if (__builtin_expect(in_call_gate(h->i64), 0)) qt_named(e, c);
+            if (__builtin_expect(in_call_gate(h->i64), 0)) { qt_named(e, c); if (c->want & QT_PROJ_VEC) qt_saw(c, QT_PROJ_VEC); }
         }
     } else if (h && h->type == RAY_LIST) {
         c->seen |= QT_LIST_CALL;
+        if (c->want & QT_PROJ_VEC) qt_saw(c, QT_PROJ_VEC);
         if ((c->want & QT_LIST_HEAD) && depth <= 32) qt_list_head(h, c);
         if ((c->want & QT_IN_LAMBDA) && qt_in_lambda(h, c->tbl)) qt_saw(c, QT_IN_LAMBDA);
     } else if (value_fn_head(h)) {
         return false;   /* a symbol the query wrote, no column's name */
+    } else if (h && (c->want & QT_PROJ_VEC)) {
+        qt_saw(c, QT_PROJ_VEC);   /* a builtin as the head: the planner's read of a dotted name */
     }
     bool cols = false;
     for (int64_t i = 1; i < n && (c->want & QT_WALKED); i++) {
@@ -11140,12 +11158,17 @@ static bool query_text_scan(ray_t* e, qt_ctx_t* c, int depth) {
         if (!x) continue;
         if (x->type == -RAY_SYM) {
             for (int64_t k = 0; k < c->nc && !cols; k++) cols = c->ids[k] == x->i64;
+            if ((c->want & QT_PROJ_VEC) && !(x->attrs & ATTR_QUOTED) && ray_sym_is_dotted(x->i64))
+                qt_saw(c, QT_PROJ_VEC);
         } else if (x->type == RAY_LIST && !(x->attrs & ATTR_QUOTED) && x->len > 0) {
             if (RAY_LIKELY(depth < 64)) cols |= query_text_scan(x, c, depth + 1);
             else query_text_scan_deep(x, c);
         }
     }
     if (!cols && (c->want & QT_FREE_AGG) && n >= 2 && h) qt_free_agg(e, c);
+    if (!cols && depth > 0 && n >= 2 && (c->want & QT_PROJ_VEC) && h && h->type == -RAY_SYM && !is_agg_expr(e) &&
+        !qt_atomic_of_atoms(e))
+        qt_saw(c, QT_PROJ_VEC);
     return cols;
 }
 
@@ -11189,6 +11212,7 @@ static bool query_text_scan_in3(ray_t* e, qt_ctx_t* c, int depth) {
         }
     }
     if (!cols && (c->want & QT_FREE_AGG)) qt_free_agg(e, c);
+    if (!cols && depth > 0 && (c->want & QT_PROJ_VEC) && !is_agg_expr(e)) qt_saw(c, QT_PROJ_VEC);
     /* a named call of two arguments whose name shares in's bit comes here,
      * not to query_text_scan's own test, and is asked after the same way */
     if (__builtin_expect(in_call_gate(h->i64), 0)) qt_named(e, c);
@@ -29132,6 +29156,7 @@ enum {
     SELECT_IF_TWINS            = 4096, /* helpers whose if is one value tried as written in place (#2179) */
     SELECT_NO_USER_FN          = 8192, /* no clause calls a user function: no closure to look for (#2202) */
     SELECT_ROW_VECS_COLS       = 16384, /* the fallback's vectors read as rows made columns (#2443) */
+    SELECT_PROJ_VECS_FOLDED    = 32768, /* computed vectors as long as the table written in place (#2643) */
 };
 /* Each flag is one bit of its own: as many disjoint flags as low bits they
  * fill.  A new flag is added to both sums. */
@@ -29139,14 +29164,14 @@ _Static_assert((SELECT_ALIASES_RESOLVED + SELECT_COLUMN_FREE_PLANNED + SELECT_RU
                 + SELECT_FREE_VECS_PLANNED + SELECT_NO_PRUNE + SELECT_HEADS_NAMED
                 + SELECT_CAST_BOUNDS_FOLDED + SELECT_SCALAR_AGGS_SPLIT + SELECT_COUNT_ATOMS
                 + SELECT_IN_ATOMS + SELECT_AGG_ATOMS_FOLDED + SELECT_IN_BY + SELECT_IF_TWINS
-                + SELECT_NO_USER_FN + SELECT_ROW_VECS_COLS) ==
-               (1 << 15) - 1 &&
+                + SELECT_NO_USER_FN + SELECT_ROW_VECS_COLS + SELECT_PROJ_VECS_FOLDED) ==
+               (1 << 16) - 1 &&
                (SELECT_ALIASES_RESOLVED | SELECT_COLUMN_FREE_PLANNED | SELECT_RUNNING_PLANNED
                 | SELECT_FREE_VECS_PLANNED | SELECT_NO_PRUNE | SELECT_HEADS_NAMED
                 | SELECT_CAST_BOUNDS_FOLDED | SELECT_SCALAR_AGGS_SPLIT | SELECT_COUNT_ATOMS
                 | SELECT_IN_ATOMS | SELECT_AGG_ATOMS_FOLDED | SELECT_IN_BY | SELECT_IF_TWINS
-                | SELECT_NO_USER_FN | SELECT_ROW_VECS_COLS) ==
-               (1 << 15) - 1,
+                | SELECT_NO_USER_FN | SELECT_ROW_VECS_COLS | SELECT_PROJ_VECS_FOLDED) ==
+               (1 << 16) - 1,
                "select: two plan flags share a bit, or one is not a single bit");
 static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan);
 ray_t* ray_update(ray_t** args, int64_t n);
@@ -40350,6 +40375,287 @@ static ray_t* select_plan_free_vectors(ray_t* dict, ray_t* tbl) {
     if (k_from && !RAY_IS_ERR(k_from)) engine = ray_dict_upsert(engine, k_from, work);
     if (k_from) ray_release(k_from);
     ray_release(work);
+    return engine ? engine : ray_error("oom", NULL);
+}
+
+/* ---- A computed vector as long as the table, in a projection (#2643) ----
+ * A computed argument that reads no column is evaluated once for the whole
+ * query; a vector as long as the table, written in place or held by a
+ * name, is read in a projection as the column it is.  A call of builtins
+ * that reads no row of the table (`(til 4)`, `(at T2 'a)` over a global
+ * table, `T2.a`, `(at q 'a)` with q a `let` of such a value), whose value
+ * is such a vector, answered otherwise: the per-row route read the whole
+ * vector in every row, so `(+ v (til 4))` was a list of vectors where the
+ * direct call, update and `(+ v [0 1 2 3])` give one value per row.  In a
+ * keyless select it is evaluated once and its value written in its place,
+ * where every route reads it as that vector written in place.  An
+ * aggregate, a fold or a filter reads its argument's rows by rules of its
+ * own (#1462, #2360) and is left as written, as is a call with an effect,
+ * any special form but `do`, a helper's call (unless written in place) and
+ * a value of any other length or kind. */
+#define PV_LET_MAX 32
+typedef struct {
+    ray_t*   tbl;
+    int64_t  nr;
+    ray_t*   keys;                  /* the select's clause and output names */
+    int64_t  let_sym[PV_LET_MAX];   /* the do lets in scope, innermost last */
+    bool     let_free[PV_LET_MAX];  /* its value reads no row */
+    ray_t*   let_stmt[PV_LET_MAX];
+    int      n_let;
+    ray_t*   do_head;               /* the head of the innermost do */
+    ray_t*   err;                   /* oom or cancel met evaluating */
+} pv_ctx_t;
+
+static bool pv_names_key(int64_t s, const pv_ctx_t* c);
+static bool pv_name_free(int64_t s, const pv_ctx_t* c) {
+    for (int i = c->n_let - 1; i >= 0; i--)
+        if (c->let_sym[i] == s) return c->let_free[i];
+    if (pv_names_key(s, c)) return false;   /* an output may be an alias */
+    if (ray_env_has_lexical_local(s)) {
+        ray_t* v = ray_env_get_lexical_local(s);
+        return v && !ray_is_lazy(v);
+    }
+    if (tbl_has_col(c->tbl, s) || query_fv_private(s)) return false;
+    return ray_sym_is_dotted(s) || query_bound_value(s) != NULL;
+}
+
+/* Is `h` the planner's read of a dotted name below a hoisted `let`
+ * (hoist_rename_path, hoist_rename_segs): a read, with no effect? */
+static bool pv_hoist_path(ray_t* h) {
+    return h && ((h->type == RAY_BINARY && (void*)(uintptr_t)h->i64 == (void*)hoist_path_fn) ||
+                 (h->type == RAY_VARY && (void*)(uintptr_t)h->i64 == (void*)hoist_seg_fn));
+}
+
+/* The builtin `e` calls when its rows may be read whole: not an aggregate,
+ * a fold or a filter, nor a special form; NULL otherwise.  The head is a
+ * name bound to a builtin no column hides, or a builtin itself, as a
+ * hoisted dotted read of a `let` is written (its path getter). */
+static ray_t* pv_head_fn(ray_t* e, ray_t* tbl) {
+    if (e->len < 1 || is_agg_expr(e)) return NULL;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    ray_t* fn = pv_hoist_path(h) ? h : h && h->type == -RAY_SYM ? fv_head_builtin(e, tbl) : NULL;
+    if (!fn || (fn->attrs & RAY_FN_SPECIAL_FORM)) return NULL;
+    if ((fn->type == RAY_VARY && fn_is_fold((const void*)(uintptr_t)fn->i64)) ||
+        (fn->type == RAY_BINARY && (void*)(uintptr_t)fn->i64 == (void*)ray_filter_fn))
+        return NULL;
+    return fn;
+}
+
+/* Does `e` read no row: literals, quoted forms, names that are no column
+ * nor alias, and calls of pv_head_fn builtins of such arguments? */
+static bool pv_names_key(int64_t s, const pv_ctx_t* c) {
+    for (int64_t i = 0; i < c->keys->len; i++)
+        if (sym_cell_runtime_id(c->keys, i) == s) return true;
+    return false;
+}
+
+static bool pv_row_free(ray_t* e, const pv_ctx_t* c, int depth) {
+    if (!e || depth > 32) return false;
+    /* a literal symbol naming an output is that alias (select.md) */
+    if (e->type == -RAY_SYM) return (e->attrs & ATTR_QUOTED) ? !pv_names_key(e->i64, c) : pv_name_free(e->i64, c);
+    if (e->type == RAY_SYM) {
+        for (int64_t i = 0; i < e->len; i++)
+            if (pv_names_key(sym_cell_runtime_id(e, i), c)) return false;
+        return true;
+    }
+    if (e->type != RAY_LIST) return true;
+    if (e->attrs & ATTR_QUOTED) return true;
+    if (!pv_head_fn(e, c->tbl)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i < e->len; i++)
+        if (!pv_row_free(es[i], c, depth + 1)) return false;
+    return true;
+}
+
+/* `e`, which reads no row, evaluated once under the lets in scope: its
+ * value when it is a vector as long as the table, else NULL (c->err set
+ * when the evaluation ran out of memory or was cancelled). */
+static ray_t* pv_value(ray_t* e, pv_ctx_t* c) {
+    ray_t* x = e;
+    if (c->n_let > 0) {
+        int nf = 0;
+        for (int i = 0; i < c->n_let; i++) nf += c->let_free[i];
+        x = ray_list_new(nf + 2);
+        if (x && !RAY_IS_ERR(x)) x = ray_list_append(x, c->do_head);
+        for (int i = 0; i < c->n_let && x && !RAY_IS_ERR(x); i++)
+            if (c->let_free[i]) x = ray_list_append(x, c->let_stmt[i]);
+        if (x && !RAY_IS_ERR(x)) x = ray_list_append(x, e);
+        if (!x || RAY_IS_ERR(x)) { c->err = x ? x : ray_error("oom", NULL); return NULL; }
+    }
+    ray_t* v = ray_eval(x);
+    if (x != e) ray_release(x);
+    if (!v) return NULL;
+    if (RAY_IS_ERR(v)) {
+        const char* code = ray_err_code(v);
+        if (code && (strcmp(code, "oom") == 0 || strcmp(code, "cancel") == 0)) c->err = v;
+        else ray_error_free(v);   /* left as written: its own route raises */
+        return NULL;
+    }
+    if (ray_is_lazy(v) || !ray_is_vec(v) || v->type == RAY_STR || ray_len(v) != c->nr) {
+        ray_release(v);
+        return NULL;
+    }
+    return v;
+}
+
+static ray_t* pv_walk(ray_t* e, pv_ctx_t* c, int depth, bool top);
+
+/* Is `e` an atom written as one, or a call of an atomic builtin over such
+ * atoms, which gives an atom: no vector, so not evaluated here? */
+static bool pv_atom_only(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || depth > 8) return false;
+    if (e->type < 0) return e->type != -RAY_SYM || (e->attrs & ATTR_QUOTED);
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2) return false;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    ray_t* fn = h && h->type == -RAY_SYM ? fv_head_builtin(e, tbl) : NULL;
+    if (!fn || !(fn->attrs & RAY_FN_ATOMIC) || (fn->attrs & RAY_FN_SPECIAL_FORM)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i < e->len; i++)
+        if (!pv_atom_only(es[i], tbl, depth + 1)) return false;
+    return true;
+}
+
+/* `e` with the arguments from `from` on walked; `e` itself, retained, when
+ * none changed. */
+static ray_t* pv_walk_args(ray_t* e, pv_ctx_t* c, int depth, int64_t from) {
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* out = NULL;
+    for (int64_t i = from; i < e->len; i++) {
+        ray_t* w = pv_walk(es[i], c, depth + 1, false);
+        if (!w || RAY_IS_ERR(w)) { if (out) ray_release(out); return w ? w : ray_error("oom", NULL); }
+        if (w == es[i] && !out) { ray_release(w); continue; }
+        if (!out) {
+            out = ray_list_new(e->len);
+            for (int64_t j = 0; j < i && out && !RAY_IS_ERR(out); j++) out = ray_list_append(out, es[j]);
+        }
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, w);
+        ray_release(w);
+        if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    }
+    if (!out) { ray_retain(e); return e; }
+    out->attrs = e->attrs;
+    return out;
+}
+
+/* The do `e` walked: its lets of row-free values are in scope for the
+ * forms after them, and its last form is where the do is (`top`).  Left as
+ * written when a form has an effect or a statement is no `let`. */
+static ray_t* pv_walk_do(ray_t* e, pv_ctx_t* c, int depth, bool top) {
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i < e->len; i++)
+        if (!query_expr_effect_free(es[i])) { ray_retain(e); return e; }
+    int n0 = c->n_let;
+    ray_t* head0 = c->do_head;
+    c->do_head = es[0];
+    ray_t* out = NULL;
+    bool whole = true;
+    for (int64_t i = 1; i < e->len && !c->err; i++) {
+        ray_t* s = es[i];
+        ray_t* w;
+        if (i + 1 < e->len) {
+            ray_t** ss = s->type == RAY_LIST && !(s->attrs & ATTR_QUOTED) && s->len == 3 ? (ray_t**)ray_data(s) : NULL;
+            if (!ss || !wv_head_is_let(ss[0]) || ss[1]->type != -RAY_SYM || c->n_let == PV_LET_MAX) {
+                whole = false;   /* a statement that may bind what the walk cannot follow */
+                break;
+            }
+            c->let_sym[c->n_let] = ss[1]->i64;
+            c->let_free[c->n_let] = pv_row_free(ss[2], c, 0);
+            c->let_stmt[c->n_let] = s;
+            c->n_let++;
+            ray_retain(s);
+            w = s;
+        } else {
+            w = pv_walk(s, c, depth + 1, top);
+        }
+        if (!w) { whole = false; break; }
+        if (RAY_IS_ERR(w)) { c->err = w; break; }
+        if (w == s && !out) { ray_release(w); continue; }
+        if (!out) {
+            out = ray_list_new(e->len);
+            for (int64_t j = 0; j < i && out && !RAY_IS_ERR(out); j++) out = ray_list_append(out, es[j]);
+        }
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, w);
+        ray_release(w);
+        if (!out || RAY_IS_ERR(out)) { c->err = out ? out : ray_error("oom", NULL); out = NULL; break; }
+    }
+    c->n_let = n0;
+    c->do_head = head0;
+    if (c->err || !whole || !out || out->len != e->len) {
+        if (out) ray_release(out);
+        ray_retain(e);
+        return e;
+    }
+    out->attrs = e->attrs;
+    return out;
+}
+
+/* `e` with each row-free call in it that gives a vector as long as the
+ * table written as that vector.  The output itself (`top`), and a do's
+ * last form there, is never replaced: an output that reads no row keeps
+ * its route, as a name holding its value would. */
+static ray_t* pv_walk(ray_t* e, pv_ctx_t* c, int depth, bool top) {
+    if (!e || c->err || depth > 32) { ray_retain(e); return e; }
+    if (e->type == -RAY_SYM) {
+        int64_t s = e->i64;
+        if (top || (e->attrs & ATTR_QUOTED) || !ray_sym_is_dotted(s) || !pv_name_free(s, c)) { ray_retain(e); return e; }
+        ray_t* v = pv_value(e, c);
+        if (v) return v;
+        ray_retain(e);
+        return e;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || is_agg_expr(e)) { ray_retain(e); return e; }
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    ray_t* fn = h && h->type == -RAY_SYM ? fv_head_builtin(e, c->tbl) : NULL;
+    if (fn && (fn->attrs & RAY_FN_SPECIAL_FORM)) {
+        if ((const void*)(uintptr_t)fn->i64 == (const void*)ray_do_fn && e->len > 2) return pv_walk_do(e, c, depth, top);
+        ray_retain(e);
+        return e;
+    }
+    if (!pv_head_fn(e, c->tbl)) { ray_retain(e); return e; }
+    if (pv_row_free(e, c, 0)) {
+        if (top || pv_atom_only(e, c->tbl, 0)) { ray_retain(e); return e; }
+        bool pure = pv_hoist_path(((ray_t**)ray_data(e))[0]) || query_expr_effect_free(e);
+        ray_t* v = pure ? pv_value(e, c) : NULL;
+        if (v) return v;
+        ray_retain(e);
+        return e;
+    }
+    return pv_walk_args(e, c, depth, 1);
+}
+
+/* The keyless select with each output's computed vectors as long as the
+ * table written in place (above), from: `tbl`; NULL when there is none. */
+static ray_t* select_fold_proj_vectors(ray_t* dict, ray_t* tbl) {
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
+    int64_t nr = ray_table_nrows(tbl);
+    if (nr < 1) return NULL;
+    pv_ctx_t c = { .tbl = tbl, .nr = nr, .keys = keys };
+    const int64_t* rid = select_clause_ids();
+    ray_t* engine = NULL;
+    for (int64_t i = 0; i < ray_dict_len(dict); i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        ray_t* e = ((ray_t**)ray_data(vals))[i];
+        if (select_clause_key(rid, kid) || !e || (e->type != RAY_LIST && e->type != -RAY_SYM)) continue;
+        ray_t* x = query_inline_helpers(e, tbl);
+        if (!x || RAY_IS_ERR(x)) { if (engine) ray_release(engine); return x ? x : ray_error("oom", NULL); }
+        ray_t* w = pv_walk(x, &c, 0, true);
+        ray_release(x);
+        if (c.err) {
+            if (w && !RAY_IS_ERR(w)) ray_release(w);
+            if (engine) ray_release(engine);
+            return c.err;
+        }
+        if (!w || RAY_IS_ERR(w)) { if (engine) ray_release(engine); return w ? w : ray_error("oom", NULL); }
+        if (w == x) { ray_release(w); continue; }
+        if (!engine) { engine = dict; ray_retain(engine); }
+        engine = named_heads_upsert(engine, kid, w);   /* consumes engine */
+        ray_release(w);
+        if (!engine || RAY_IS_ERR(engine)) return engine ? engine : ray_error("oom", NULL);
+    }
+    if (!engine) return NULL;
+    engine = named_heads_upsert(engine, rid[0], tbl);
     return engine ? engine : ray_error("oom", NULL);
 }
 
@@ -51584,13 +51890,28 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
     }
     select_scan_register(args, dict, tbl, where_expr);
 
-    /* One walk of the clauses' text says which of the two passes below
+    /* One walk of the clauses' text says which of the passes below
      * the select needs. */
     unsigned qt_want = (!(plan & SELECT_HEADS_NAMED) ? QT_LIST_HEAD : 0) |
                        (!((plan & SELECT_COUNT_ATOMS) && (plan & SELECT_SCALAR_AGGS_SPLIT)) ? QT_FREE_AGG : 0) |
                        (!(plan & SELECT_IN_ATOMS) ? QT_IN_ATOM | QT_IN_LAMBDA : 0) |
-                       (by_expr && !(plan & SELECT_AGG_ATOMS_FOLDED) ? QT_AGG_ATOM : 0);
+                       (by_expr && !(plan & SELECT_AGG_ATOMS_FOLDED) ? QT_AGG_ATOM : 0) |
+                       (!by_expr && !(plan & SELECT_PROJ_VECS_FOLDED) ? QT_PROJ_VEC : 0);
     unsigned qt_seen = qt_want ? query_text_scan_dict(dict, tbl, qt_want) : 0;
+
+    /* A computed vector as long as the table in a keyless projection is
+     * evaluated once and read as written in place (#2643). */
+    if (qt_seen & QT_PROJ_VEC) {
+        ray_t* engine = select_fold_proj_vectors(dict, tbl);
+        if (engine) {
+            ray_release(tbl);
+            if (RAY_IS_ERR(engine)) return engine;
+            ray_t* r = ray_select_impl(&engine, 1, plan | SELECT_PROJ_VECS_FOLDED);
+            ray_release(engine);
+            return r;
+        }
+    }
+
 
     /* A computed head giving a function is its named call (#1815). */
     if (qt_seen & QT_LIST_HEAD) {

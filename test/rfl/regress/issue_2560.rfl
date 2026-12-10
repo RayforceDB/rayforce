@@ -45,16 +45,17 @@
 (at (select {r: (hla v) from: t}) 'r) -- (hla [1 2 3 4])
 (hpa [1 2 3 4]) -- [11 22 33 44]
 
-;; a dotted name outside a lambda is read as before, beside a helper the
-;; planner does not inline too; a lambda written in place and inlined is
-;; read as its inlined text
-(at (select {r: ((fn [zz] (+ zz T2.a)) v) from: t}) 'r) -- (list [11 21 31 41] [12 22 32 42] [13 23 33 43] [14 24 34 44])
-(at (select {r: ((fn [zz] (let q T2) (+ zz q.a)) v) from: t}) 'r) -- (list [11 21 31 41] [12 22 32 42] [13 23 33 43] [14 24 34 44])
+;; a lambda written in place and inlined is read as its inlined text, whose
+;; dotted read of a table column is a vector as long as the table beside
+;; the column: read as a column, as the direct call reads it (#2643)
+(at (select {r: ((fn [zz] (+ zz T2.a)) v) from: t}) 'r) -- [11 22 33 44]
+(at (select {r: ((fn [zz] (let q T2) (+ zz q.a)) v) from: t}) 'r) -- [11 22 33 44]
 ;; a parameter named like the member is not inlined: called once, as the
 ;; direct call ((fn [a] (+ a T2.a)) [1 2 3 4]) gives (#2574)
 (at (select {r: ((fn [a] (+ a T2.a)) v) from: t}) 'r) -- [11 22 33 44]
 (set hz (fn [zz] (let y (* zz 2)) (if (> (count zz) 0) y 0)))
-(at (select {r: (+ (hz v) T2.a) from: t}) 'r) -- (list [12 22 32 42] [14 24 34 44] [16 26 36 46] [18 28 38 48])
+;; T2.a beside it is read as a column, as a global holding it is (#2643)
+(at (select {r: (+ (hz v) T2.a) from: t}) 'r) -- [12 24 36 48]
 (select {r: (+ (hz v) T2.a) from: t by: k}) !- length
 ;; a whole enlist of a let that reads the member: once, named or written
 ;; in place, as the at spelling and the direct call (#2549)
