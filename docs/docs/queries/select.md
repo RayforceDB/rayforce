@@ -2012,7 +2012,16 @@ table of `n` rows:
 A computed argument that reads no column — `(til 5)`, `(at [1 2 3] 0)`, an
 expression of constants, a call of a single-expression helper included — is
 evaluated once for the whole query, not once per row or per group, so a side
-effect in it runs once. A helper with several statements is not inlined;
+effect in it runs once. In a select without `by:`, such an argument whose value
+is a vector as long as the table is then read as that vector written in place:
+beside a column, `(+ v (til 4))` over four rows is `(+ v [0 1 2 3])` and
+`(+ v (at T2 'a))` with a global table `T2` is `(+ v [10 20 30 40])`, a value
+per row as the direct call and `update` give, under `where:` and `take:` too.
+A `let` of such a value in a `do` counts, as does a lambda written in place
+around one, and a dotted read such as `T2.a`
+([#2643](https://github.com/RayforceDB/rayforce/issues/2643)). An output that
+is such a call by itself keeps its route, and a call that holds an aggregate or
+a literal symbol naming an output is not one. A helper with several statements is not inlined;
 one whose statements before its value bind nothing but a `let` of a pure
 expression and name no parameter is written in place as a `do` of its
 statements and answers as its body written in place, so under `by:`
