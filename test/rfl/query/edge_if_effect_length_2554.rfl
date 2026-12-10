@@ -1,0 +1,78 @@
+;; first or last of a one-value if whose taken arm has an effect and is a
+;; vector of another length than the rows raises length in a select, as the
+;; same if without the effect does (#1492, #1991): keyless and beside a
+;; column alike (#2554).  The effect has run once by then.
+(set t (table [v k] (list [1 2 3 4] [1 2 1 2])))
+(set G3 [0N 5 6])
+(set n 0)
+;; the issue's forms, and the same if without the effect
+(select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) [0N 5 6]) 0)) from: t}) !- length
+n -- 1
+(select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) [0N 5 6]) 0)) c: v from: t}) !- length
+n -- 2
+(select {r: (first (if (> (sum v) 5) [0N 5 6] 0)) from: t}) !- length
+(select {r: (first (if (> (sum v) 5) [0N 5 6] 0)) c: v from: t}) !- length
+;; last, a global arm, the else arm taken
+(select {r: (last (if (> (sum v) 5) (do (set n (+ n 1)) [0N 5 6]) 0)) from: t}) !- length
+(select {r: (last (if (> (sum v) 5) (do (set n (+ n 1)) G3) 0)) c: v from: t}) !- length
+(select {r: (first (if (> (sum v) 50) 0 (do (set n (+ n 1)) G3))) from: t}) !- length
+;; a value of the rows answers as before: its nulls skipped, once
+(set n 0)
+(at (select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) [0N 5 6 0N]) 0)) from: t}) 'r) -- [5]
+(at (select {r: (last (if (> (sum v) 5) (do (set n (+ n 1)) [0N 5 6 0N]) 0)) c: v from: t}) 'r) -- [6 6 6 6]
+(at (select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) 7) 0)) c: v from: t}) 'r) -- [7 7 7 7]
+(at (select {r: (first (if (> (sum v) 50) (do (set n (+ n 1)) [0N 5 6]) 0)) c: v from: t}) 'r) -- [0 0 0 0]
+n -- 3
+;; the direct call is the builtin's
+(first (if (> (sum [1 2 3 4]) 5) (do (set n (+ n 1)) [0N 5 6]) 0)) -- 0N
+;; an arm as long as the table under where: is read at the kept rows on
+;; the keyless route, as without the effect
+(at (select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) [3 5 6 7]) 0)) from: t where: (> v 1)}) 'r) -- (at (select {r: (first (if (> (sum v) 5) [3 5 6 7] 0)) from: t where: (> v 1)}) 'r)
+(at (select {r: (last (if (> (sum v) 5) (do (set n (+ n 1)) [3 5 6 0N]) 0)) from: t where: (< v 4)}) 'r) -- [6]
+;; a global the arm sets is read by the value it gives, on both routes
+(set G4 [0N 5 6 0N])
+(select {r: (first (if (> (sum v) 5) (do (set G4 [0N 5 6]) G4) 0)) from: t}) !- length
+(set G4 [0N 5 6 0N])
+(select {r: (first (if (> (sum v) 5) (do (set G4 [0N 5 6]) G4) 0)) c: v from: t}) !- length
+;; an arm that is a call keeps its route (only literal and global arms are
+;; this form)
+(at (select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) (til 3)) 0)) c: v from: t}) 'r) -- [0 0 0 0]
+;; an arm of one value is spread as an atom, with the effect as without
+(set G1 [7])
+(at (select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) [7]) 0)) from: t}) 'r) -- [7]
+(at (select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) [7]) 0)) c: v from: t}) 'r) -- [7 7 7 7]
+(at (select {r: (last (if (> (sum v) 5) (do (set n (+ n 1)) G1) 0)) c: v from: t}) 'r) -- [7 7 7 7]
+(at (select {r: (last (if (> (sum v) 5) G1 0)) c: v from: t}) 'r) -- [7 7 7 7]
+(at (select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) [7]) 0)) from: t where: (> v 1)}) 'r) -- [7]
+;; a global set through an alias of set, a helper or a lambda in the arm
+;; is read by the value the arm gives, keyless and beside a column alike
+(set S2 set)
+(set hs (fn [] (set G4 [0N 5 6])))
+(set G4 [0N 5 6 0N])
+(select {r: (first (if (> (sum v) 5) (do (S2 G4 [0N 5 6]) G4) 0)) from: t}) !- length
+(set G4 [0N 5 6 0N])
+(select {r: (first (if (> (sum v) 5) (do (S2 G4 [0N 5 6]) G4) 0)) c: v from: t}) !- length
+(set G4 [0N 5 6 0N])
+(select {r: (first (if (> (sum v) 5) (do (hs) G4) 0)) from: t}) !- length
+(set G4 [0N 5 6 0N])
+(select {r: (first (if (> (sum v) 5) (do (hs) G4) 0)) c: v from: t}) !- length
+(set G4 [0N 5 6 0N])
+(select {r: (first (if (> (sum v) 5) (do ((fn [] (set G4 [0N 5 6]))) G4) 0)) c: v from: t}) !- length
+;; a global as long as the table that the arm leaves as it is: as before
+(set G4 [0N 5 6 0N])
+(at (select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) G4) 0)) c: v from: t}) 'r) -- [5 5 5 5]
+;; an arm whose helper runs a select, which the whole-table read would
+;; refuse as reading a column after its effect ran (#2265): beside a
+;; column it keeps the evaluator's one pass, as dev and the same if
+;; without the effect read it, and its effect runs once
+(set u (table [v] (list [1 2 7])))
+(set I2 (fn [] (try (at (select {r: (first v) c: v from: u}) 'r) (fn [x] 0))))
+(set G4 [0N 5 6 0N])
+(set n 0)
+(at (select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) (I2) G4) 0)) c: v from: t where: (> v 1)}) 'r) -- [5 5 5]
+n -- 1
+(at (select {r: (first (if (> (sum v) 5) G4 0)) c: v from: t where: (> v 1)}) 'r) -- [5 5 5]
+(at (select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) (I2) G4) 0)) c: v from: t}) 'r) -- [5 5 5 5]
+n -- 2
+(at (select {r: (last (if (> (sum v) 5) (do (set n (+ n 1)) (I2) G3) 0)) c: v from: t}) 'r) -- [6 6 6 6]
+n -- 3
