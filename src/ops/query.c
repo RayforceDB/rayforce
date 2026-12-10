@@ -5757,9 +5757,11 @@ static bool query_inline_pure_builtin(int64_t id) {
     /* Interned once per symbol-table epoch (sym.h): this runs for every
      * call node of every helper, and ids do not survive a re-init. */
     static _Thread_local int64_t pure_ids[NPURE];
+    static _Thread_local int64_t at_id;
     static _Thread_local uint64_t epoch;
     if (epoch != ray_sym_epoch() || !epoch) {
         for (size_t i = 0; i < NPURE; i++) pure_ids[i] = ray_sym_intern(pure[i], strlen(pure[i]));
+        at_id = ray_sym_intern("at", 2);
         epoch = ray_sym_epoch();
     }
     ray_t* fn = ray_env_get(id);
@@ -5771,12 +5773,24 @@ static bool query_inline_pure_builtin(int64_t id) {
      * hold the same function here as globally: a helper's body means the
      * global, and the call moved into the query is read where the query is,
      * where a frame may bind the name to another function.  An alias of a
-     * rowwise builtin, and any alias where g_inline_alias is not set (under
-     * by:, in an update), is left as written: the call written in place
-     * there can answer apart from the direct call, which the helper run as
-     * written gives. */
+     * rowwise builtin outside a lambda written in the query (below), and
+     * any alias where g_inline_alias is not set (under by:, in an update),
+     * is left as written: the call written in place there can answer apart
+     * from the direct call, which the helper run as written gives. */
     if (fn->attrs & RAY_FN_RESTRICTED) return false;
-    if (ray_fn_query_rowwise(fn)) return ray_env_builtin_sym(fn) == id;
+    /* in a lambda written in the query, keyless, a global alias or a local
+     * of a builtin the planner lowers row by row is that builtin, as its
+     * own name is there: left as a call, the lambda ran row by row and an
+     * if in it read its test over one row (#2535).  A local of at stays a
+     * call: its bare call is still read row by row (#2529). */
+    if (ray_fn_query_rowwise(fn)) {
+        int64_t own = ray_env_builtin_sym(fn);
+        return own == id ||
+               (g_inline_alias && g_inline_lit_local &&
+                (fn == ray_env_get_global(id) ||
+                 (fn == ray_env_get_lexical_local(id) && dag_lit_local_builtin(fn, id) &&
+                  own != at_id)));
+    }
     if (RAY_UNLIKELY(g_inline_str_join) && fn->type == RAY_BINARY &&
         (const void*)(uintptr_t)fn->i64 == (const void*)ray_str_join_fn)
         return true;

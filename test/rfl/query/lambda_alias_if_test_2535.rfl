@@ -1,0 +1,31 @@
+;; In a lambda written in a select, a global alias, a let or a parameter
+;; holding a builtin the planner lowers row by row (reverse, asc, desc, at)
+;; is that builtin, as its own name is: the if in the lambda reads its test
+;; over the whole column and takes the arm the direct call takes (#2535).
+(set T (table [i k] (list [3 1 4 1] [1 2 1 2])))
+(set GR reverse)
+(set GS asc)
+(set GA at)
+
+;; the issue's rows: the global alias answers as the own name
+(at (select {r: ((fn [] (if (> (sum i) 5) (GR [7 7 3]) i))) from: T}) 'r) -- (at (select {r: ((fn [] (if (> (sum i) 5) (reverse [7 7 3]) i))) from: T}) 'r)
+(at (select {r: ((fn [x] (if (> (sum x) 5) (GR [7 7 3]) x)) i) from: T}) 'r) -- (at (select {r: ((fn [x] (if (> (sum x) 5) (reverse [7 7 3]) x)) i) from: T}) 'r)
+(at (select {r: ((fn [] (if (> (sum i) 5) (GS [7 1 3]) i))) from: T}) 'r) -- (at (select {r: ((fn [] (if (> (sum i) 5) (asc [7 1 3]) i))) from: T}) 'r)
+;; alone, the direct call's value, once
+(at (select {r: ((fn [] (GR [7 7 3]))) from: T}) 'r) -- [3 7 7]
+(at (select {r: ((fn [] (GR i))) from: T}) 'r) -- [1 4 1 3]
+(at (select {r: ((fn [] (GA i [1 3]))) from: T}) 'r) -- [1 1]
+(at (select {r: ((fn [] (if (> (sum i) 5) (GA i [1 3]) i))) from: T}) 'r) -- [1 1]
+;; a let and a parameter answer as the global alias
+(do (let G reverse) (at (select {r: ((fn [] (if (> (sum i) 5) (G [7 7 3]) i))) from: T}) 'r)) -- (at (select {r: ((fn [] (if (> (sum i) 5) (reverse [7 7 3]) i))) from: T}) 'r)
+(do (let G reverse) (at (select {r: ((fn [] (G i))) from: T}) 'r)) -- [1 4 1 3]
+((fn [G] (at (select {r: ((fn [] (G i))) from: T}) 'r)) desc) -- [4 3 1 1]
+;; under where: and beside a column
+(at (select {r: ((fn [] (GR i))) from: T where: (> i 1)}) 'r) -- [4 3]
+(select {r: ((fn [] (GR i))) b: i from: T}) -- (select {r: ((fn [] (reverse i))) b: i from: T})
+;; the arm not taken: the column, as before
+(at (select {r: ((fn [] (if (> (sum i) 50) (GR [7 7 3]) i))) from: T}) 'r) -- [3 1 4 1]
+;; a local of at stays a call while its bare call is read row by row
+;; (#2529): these rows keep their earlier answers
+(do (let G at) (at (select {r: ((fn [] (if (> (sum i) 5) (G i [1 3]) i))) from: T}) 'r)) -- [3 1 4 1]
+((fn [G] (at (select {r: ((fn [] (if (> (sum i) 5) (G i [1 3]) i))) from: T}) 'r)) at) -- [3 1 4 1]
