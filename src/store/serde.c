@@ -1483,6 +1483,16 @@ static _Thread_local uint8_t g_de_wire_version = RAY_SERDE_WIRE_VERSION;
 
 static ray_t* de_raw_inner(uint8_t* buf, int64_t* len);
 
+/* One part of a container: a list's element, a table's schema or columns,
+ * a dict's keys or values, a lambda's parameters, body or closure.  The
+ * null marker decodes to RAY_NULL_OBJ, so a C NULL here means the payload
+ * ended before the part began: a frame cut short or a count that lies,
+ * which is refused, not read as a null (#2649). */
+static ray_t* de_part(uint8_t* buf, int64_t* len, const char* kind) {
+    ray_t* r = ray_de_raw(buf, len);
+    return r ? r : ray_error("domain", "deserialize %s: payload ends inside a %s", kind, kind);
+}
+
 ray_t* ray_de_raw(uint8_t* buf, int64_t* len) {
     if (g_de_depth >= RAY_DE_MAX_DEPTH)
         return ray_error("domain", "deserialize: nesting exceeds max depth %lld", (long long)RAY_DE_MAX_DEPTH);
@@ -1793,7 +1803,9 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
         if ((uint64_t)l > SIZE_MAX / sizeof(ray_t*))
             return ray_error("limit", "deserialize list: %lld elements need more memory than this target addresses", (long long)l);
         ray_t* list = ray_alloc((size_t)l * sizeof(ray_t*));
-        if (!list || RAY_IS_ERR(list)) return list;
+        /* a failed allocation is oom: a C NULL from here would read as a
+         * payload that ends inside the container around it (#2649) */
+        if (!list || RAY_IS_ERR(list)) return list ? list : ray_error("oom", NULL);
         list->type = RAY_LIST;
         list->attrs = (list_attrs & RAY_SERDE_ATTR_WIRE_MASK) |
                       (g_serde_keep_marks ? (list_attrs & RAY_SERDE_LIST_LITERAL) : 0);
@@ -1802,19 +1814,14 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
 
         int64_t saved = *len;
         for (int64_t i = 0; i < l; i++) {
+            /* A null element, as the result of a (println ...) in an IPC
+             * VERBOSE reply [captured_str, result], arrives as the null
+             * marker and decodes to RAY_NULL_OBJ; only a payload that ends
+             * before the element is an error (#2649). */
             elems[i] = ray_de_raw(buf + (saved - *len), len);
-            /* The SERDE_NULL wire marker now deserializes to RAY_NULL_OBJ
-             * directly (de_raw_inner returns the singleton), so the guard
-             * below only catches a genuine buffer-underrun NULL.  Either way
-             * we substitute the singleton so lists round-trip nulls and
-             * downstream code (ray_lang_print, etc.) always sees a valid
-             * pointer — e.g. an IPC VERBOSE response is `[captured_str,
-             * result]` where `result` is RAY_NULL_OBJ for any (println ...) /
-             * (set ...) eval; rejecting NULL would error the whole frame as
-             * "domain". */
-            if (!elems[i]) {
-                elems[i] = RAY_NULL_OBJ;
-            } else if (RAY_IS_ERR(elems[i])) {
+            if (!elems[i])
+                elems[i] = ray_error("domain", "deserialize list: payload ends inside a list, at element %lld of %lld", (long long)i, (long long)l);
+            if (RAY_IS_ERR(elems[i])) {
                 /* Clean up already-deserialized elements */
                 for (int64_t j = 0; j < i; j++) ray_release(elems[j]);
                 list->len = 0;
@@ -1833,11 +1840,11 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
 
         int64_t saved = *len;
         /* Deserialize schema (I64 vector of sym IDs) */
-        ray_t* schema = ray_de_raw(buf, len);
+        ray_t* schema = de_part(buf, len, "table");
         if (!schema || RAY_IS_ERR(schema)) return schema;
 
         /* Deserialize columns (as LIST) */
-        ray_t* cols = ray_de_raw(buf + (saved - *len), len);
+        ray_t* cols = de_part(buf + (saved - *len), len, "table");
         if (!cols || RAY_IS_ERR(cols)) {
             ray_release(schema);
             return cols;
@@ -1919,10 +1926,10 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
         *len -= 1;
 
         int64_t saved = *len;
-        ray_t* keys = ray_de_raw(buf, len);
+        ray_t* keys = de_part(buf, len, "dict");
         if (!keys || RAY_IS_ERR(keys)) return keys;
 
-        ray_t* vals = ray_de_raw(buf + (saved - *len), len);
+        ray_t* vals = de_part(buf + (saved - *len), len, "dict");
         if (!vals || RAY_IS_ERR(vals)) {
             ray_release(keys);
             return vals;
@@ -1951,7 +1958,7 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
         if (!dict || RAY_IS_ERR(dict)) {
             ray_release(keys);
             ray_release(vals);
-            return dict;
+            return dict ? dict : ray_error("oom", NULL);
         }
         dict->type = RAY_DICT;
         dict->attrs = dict_attrs & RAY_SERDE_ATTR_WIRE_MASK;
@@ -1968,10 +1975,10 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
         *len -= 1;
 
         int64_t saved = *len;
-        ray_t* params = ray_de_raw(buf, len);
+        ray_t* params = de_part(buf, len, "lambda");
         if (!params || RAY_IS_ERR(params)) return params;
 
-        ray_t* body = ray_de_raw(buf + (saved - *len), len);
+        ray_t* body = de_part(buf + (saved - *len), len, "lambda");
         if (!body || RAY_IS_ERR(body)) {
             ray_release(params);
             return body;
@@ -1979,7 +1986,7 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
 
         ray_t* closure = NULL;
         if (lam_attrs & RAY_SERDE_LAMBDA_HAS_CLOSURE) {
-            closure = ray_de_raw(buf + (saved - *len), len);
+            closure = de_part(buf + (saved - *len), len, "lambda");
             if (!closure || RAY_IS_ERR(closure)) {
                 ray_release(params);
                 ray_release(body);
@@ -2002,7 +2009,7 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
             ray_release(params);
             ray_release(body);
             ray_release(closure);
-            return lambda;
+            return lambda ? lambda : ray_error("oom", NULL);
         }
         lambda->type = RAY_LAMBDA;
         lambda->attrs = 0;

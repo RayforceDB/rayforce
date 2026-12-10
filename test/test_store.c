@@ -5386,6 +5386,131 @@ static test_result_t test_serde_list_with_null_elem(void) {
     PASS();
 }
 
+/* #2649: a payload that ends inside a container is a domain error, not a
+ * container padded with nulls; the explicit null marker still decodes. */
+static ray_t* de_frame_2649(const uint8_t* pl, int64_t n) {
+    size_t hdrsz = sizeof(ray_ipc_header_t);
+    ray_t* raw = ray_vec_new(RAY_U8, (int64_t)hdrsz + n);
+    raw->len = (int64_t)hdrsz + n;
+    uint8_t* p = (uint8_t*)ray_data(raw);
+    ray_ipc_header_t* hdr = (ray_ipc_header_t*)p;
+    memset(hdr, 0, hdrsz);
+    hdr->prefix = RAY_SERDE_PREFIX;
+    hdr->version = RAY_SERDE_WIRE_VERSION;
+    hdr->endian = RAY_SERDE_ENDIAN;
+    hdr->size = n;
+    memcpy(p + hdrsz, pl, (size_t)n);
+    ray_t* r = ray_de(raw);
+    ray_release(raw);
+    return r;
+}
+
+#define DE_2649_DOMAIN(bytes) do {                                         \
+    ray_t* r_ = de_frame_2649(bytes, sizeof bytes);                        \
+    TEST_ASSERT_NOT_NULL(r_); TEST_ASSERT_TRUE(RAY_IS_ERR(r_));            \
+    TEST_ASSERT_STR_EQ(ray_err_code(r_), "domain");                        \
+    ray_release(r_);                                                       \
+} while (0)
+
+static test_result_t test_serde_list_underrun(void) {
+    /* the issue's frame: a list of 2 that holds one bool atom */
+    const uint8_t two[] = { RAY_LIST, 0, 2,0,0,0,0,0,0,0, 0xff, 0, 1 };
+    DE_2649_DOMAIN(two);
+
+    /* a list of 3 whose third element is missing, its first a vector */
+    const uint8_t three[] = { RAY_LIST, 0, 3,0,0,0,0,0,0,0,
+                              RAY_I64, 0, 1,0,0,0,0,0,0,0, 7,0,0,0,0,0,0,0,
+                              RAY_SERDE_NULL };
+    DE_2649_DOMAIN(three);
+
+    /* the same list with the third element's null marker decodes */
+    const uint8_t full[] = { RAY_LIST, 0, 3,0,0,0,0,0,0,0,
+                             RAY_I64, 0, 1,0,0,0,0,0,0,0, 7,0,0,0,0,0,0,0,
+                             RAY_SERDE_NULL, RAY_SERDE_NULL };
+    ray_t* r = de_frame_2649(full, sizeof full);
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->type, RAY_LIST);
+    TEST_ASSERT_EQ_I(r->len, 3);
+    TEST_ASSERT_TRUE(RAY_IS_NULL(((ray_t**)ray_data(r))[1]));
+    TEST_ASSERT_TRUE(RAY_IS_NULL(((ray_t**)ray_data(r))[2]));
+    ray_release(r);
+
+    /* a dict whose values are missing, and one whose keys are missing */
+    const uint8_t dvals[] = { RAY_DICT, 0, RAY_I64, 0, 1,0,0,0,0,0,0,0, 7,0,0,0,0,0,0,0 };
+    DE_2649_DOMAIN(dvals);
+    const uint8_t dkeys[] = { RAY_DICT, 0 };
+    DE_2649_DOMAIN(dkeys);
+
+    /* a table whose columns are missing */
+    const uint8_t tcols[] = { RAY_TABLE, 0, RAY_I64, 0, 0,0,0,0,0,0,0,0 };
+    DE_2649_DOMAIN(tcols);
+
+    /* a lambda whose body is missing */
+    const uint8_t lbody[] = { RAY_LAMBDA, 0, RAY_SERDE_NULL };
+    DE_2649_DOMAIN(lbody);
+
+    /* a list cut inside a nested list's elements */
+    const uint8_t nest[] = { RAY_LIST, 0, 1,0,0,0,0,0,0,0,
+                             RAY_LIST, 0, 2,0,0,0,0,0,0,0, RAY_SERDE_NULL };
+    DE_2649_DOMAIN(nest);
+    PASS();
+}
+
+#undef DE_2649_DOMAIN
+
+/* #2649: an allocation that fails inside a container is oom, never the
+ * domain error of a payload that ends inside it.  The frame is a list of a
+ * dict and a lambda; every allocation of its decode fails in turn. */
+static test_result_t test_serde_container_alloc_fail(void) {
+    const uint8_t pl[] = {
+        RAY_LIST, 0, 2,0,0,0,0,0,0,0,
+          RAY_DICT, 0,
+            RAY_I64, 0, 1,0,0,0,0,0,0,0, 1,0,0,0,0,0,0,0,
+            RAY_I64, 0, 1,0,0,0,0,0,0,0, 2,0,0,0,0,0,0,0,
+          RAY_LAMBDA, 0,
+            RAY_SYM, 0, 1,0,0,0,0,0,0,0, 'x', 0,
+            (uint8_t)-RAY_I64, 0, 42,0,0,0,0,0,0,0 };
+    ray_t* ok = de_frame_2649(pl, sizeof pl);
+    TEST_ASSERT_NOT_NULL(ok); TEST_ASSERT_FALSE(RAY_IS_ERR(ok));
+    TEST_ASSERT_EQ_I(ok->type, RAY_LIST);
+    TEST_ASSERT_EQ_I(ok->len, 2);
+    TEST_ASSERT_EQ_I(((ray_t**)ray_data(ok))[0]->type, RAY_DICT);
+    TEST_ASSERT_EQ_I(((ray_t**)ray_data(ok))[1]->type, RAY_LAMBDA);
+    ray_release(ok);
+
+    size_t hdrsz = sizeof(ray_ipc_header_t);
+    ray_t* raw = ray_vec_new(RAY_U8, (int64_t)(hdrsz + sizeof pl));
+    raw->len = (int64_t)(hdrsz + sizeof pl);
+    uint8_t* p = (uint8_t*)ray_data(raw);
+    ray_ipc_header_t* hdr = (ray_ipc_header_t*)p;
+    memset(hdr, 0, hdrsz);
+    hdr->prefix = RAY_SERDE_PREFIX;
+    hdr->version = RAY_SERDE_WIRE_VERSION;
+    hdr->endian = RAY_SERDE_ENDIAN;
+    hdr->size = (int64_t)sizeof pl;
+    memcpy(p + hdrsz, pl, sizeof pl);
+
+    int failed = 0;
+    for (int64_t n = 1; n <= 200; n++) {
+        ray_alloc_fail_set_for_test(n, 1);
+        ray_t* r = ray_de(raw);
+        bool fired = ray_alloc_fail_armed_for_test() == 0;
+        ray_alloc_fail_set_for_test(0, 0);
+        TEST_ASSERT_NOT_NULL(r);
+        if (RAY_IS_ERR(r)) {
+            TEST_ASSERT_STR_EQ(ray_err_code(r), "oom");
+            failed++;
+            ray_release(r);
+            continue;
+        }
+        ray_release(r);
+        if (!fired) break;   /* past the decode's last allocation */
+    }
+    ray_release(raw);
+    TEST_ASSERT_TRUE(failed >= 3);   /* at least the list, dict and lambda */
+    PASS();
+}
+
 /* ---- serde coverage: UNARY/BINARY/VARY function roundtrip ---------------- */
 
 /* The UNARY/BINARY/VARY serialization path stores the function name and
@@ -9242,6 +9367,8 @@ const test_entry_t store_entries[] = {
     { "store/serde_vec_null_bitmaps",     test_serde_vec_null_bitmaps,     store_setup, store_teardown },
     { "store/serde_de_error_paths",       test_serde_de_error_paths,       store_setup, store_teardown },
     { "store/serde_list_null_elem",       test_serde_list_with_null_elem,  store_setup, store_teardown },
+    { "store/serde_list_underrun",        test_serde_list_underrun,        store_setup, store_teardown },
+    { "store/serde_container_alloc_fail", test_serde_container_alloc_fail, store_setup, store_teardown },
     { "store/serde_function_types",       test_serde_function_types,       NULL,        NULL           },
     { "store/serde_builtin_name_roundtrip", test_serde_builtin_name_roundtrip, NULL,     NULL           },
     { "store/serde_error_roundtrip",      test_serde_error_roundtrip,      store_setup, store_teardown },
