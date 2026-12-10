@@ -24,6 +24,7 @@
 #include "core/poll.h"
 #include "core/mcast.h"
 #include "core/runtime.h"   /* ray_runtime_get_poll */
+#include "core/sock.h"
 #include "core/timer.h"
 #include "core/platform.h"   /* ray_secure_zero */
 #include "mem/sys.h"
@@ -35,6 +36,20 @@
 void ray_poll_exit(ray_poll_t* poll, int64_t code)
 {
     if (poll) poll->code = code;
+}
+
+int ray_poll_listener_port(ray_poll_t* poll, int64_t id)
+{
+    ray_selector_t* sel = ray_poll_get(poll, id);
+    if (!sel || sel->closing || sel->type != RAY_SEL_SOCKET) return -1;
+    return ray_sock_listen_name((ray_sock_t)sel->fd, NULL, 0);
+}
+
+void ray_poll_listener_close(ray_poll_t* poll, int64_t id)
+{
+    /* The accepted connections are selectors of their own: closing the
+     * listening socket leaves them as they are. */
+    if (ray_poll_listener_port(poll, id) >= 0) ray_poll_deregister(poll, id);
 }
 
 void ray_poll_set_restricted(ray_poll_t* poll, bool restricted)

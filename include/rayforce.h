@@ -1230,6 +1230,23 @@ bool ray_poll_auth_check(const ray_poll_t* poll, const uint8_t* credentials, siz
  * should snapshot it on accepted connections, as ray_poll_set_restricted. */
 bool ray_poll_auth_restricted(const ray_poll_t* poll);
 
+/* Listen for native IPC clients on poll: host is an IPv4 or IPv6 literal
+ * ("127.0.0.1", "::1"; an IPv6 address listens on IPv6 only, "::" too), or
+ * NULL/empty for every IPv4 interface.  Port 0 takes a free port from the
+ * kernel (ray_poll_listener_port tells which).  Returns the listener's id,
+ * or -1 with errno set (EINVAL for a host that is not an address). */
+int64_t ray_ipc_listen_at(ray_poll_t* poll, const char* host, uint16_t port);
+/* The port the listener id is bound to (from getsockname), or -1 when id is
+ * not a TCP listener of poll: this one, or one an embedder registered for
+ * its own wire protocol. */
+int  ray_poll_listener_port(ray_poll_t* poll, int64_t id);
+/* Stop listening: the listener id is closed and its port is free again.
+ * The connections it accepted stay open; connections the kernel had queued
+ * but not yet handed over are reset.  An id that is not a TCP listener of
+ * poll is left as it is.  Ids are reused: an id kept after its listener was
+ * closed may name a later listener. */
+void ray_poll_listener_close(ray_poll_t* poll, int64_t id);
+
 /* Run until ray_poll_exit is called. */
 int64_t ray_poll_run(ray_poll_t* poll);
 

@@ -23,8 +23,8 @@
 (type .fs) -- 'DICT
 (type .ipc) -- 'DICT
 (type .csv) -- 'DICT
-(count .sys) -- 15
-;; gc, exec, build, mem, info, cmd, timeit, listen, trust, env, args, prof, querylog, join, profile
+(count .sys) -- 16
+;; gc, exec, build, mem, info, cmd, timeit, listen, listeners, trust, env, args, prof, querylog, join, profile
 (count .os) -- 2
 ;; getenv, setenv
 (count .fs) -- 2

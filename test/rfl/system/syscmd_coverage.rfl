@@ -85,7 +85,16 @@
 (.sys.listen "127.0.0.1:")       !- domain
 (.sys.listen "127.0.0.1:1abc")   !- domain
 (.sys.listen "127.0.0.1:70000")  !- domain
-(.sys.listen "127.0.0.1:0")      !- domain
+(.sys.listen "127.0.0.1:-1")     !- domain
+;; "[V6]:PORT": the bracket closed and followed by ':', a host inside
+(.sys.listen "[::1")             !- type
+(.sys.listen "[::1]7701")        !- type
+(.sys.listen "[]:7701")          !- type
+(.sys.listen "[::1]:")           !- domain
+(.sys.listen "[::1]:x")          !- domain
+;; a host that is no address fails the bind, before any socket
+(.sys.listen "[nope]:0")         !- io
+(.sys.listen "localhost:0")      !- io
 ;; State should be untouched by the failed timeit calls above (the
 ;; type guard runs before the profiler flag is poked).  Confirm by
 ;; toggling and reading back.
@@ -132,15 +141,11 @@
 ;; same as the real binary — so valid ports actually bind and the
 ;; "nyi: no main event loop attached" branch is unreachable here.
 ;; Out-of-range ports fail with `domain` (range check); non-numeric
-;; arg fails earliest with `type`.  The port is a free one from
-;; test/serve.sh --port: a fixed one was taken by a second suite running at
-;; once, and the bind failed with io (#1140).
-(.sys.listen 0)       !- domain
+;; arg fails earliest with `type`.
 (.sys.listen -1)      !- domain
 (.sys.listen 65536)   !- domain
 (.sys.listen 99999)   !- domain
-;; The success path (a free port from test/serve.sh, so a POSIX shell) is
-;; in syscmd_coverage_process.rfl.
+;; The success path, port 0 included, is in syscmd_coverage_process.rfl.
 ;; String coerces through arg_as_i64; numeric string takes the same
 ;; path as the number (out-of-range here → domain), junk → type.
 (.sys.listen "99999") !- domain

@@ -2179,17 +2179,22 @@ ray_t* ray_hopen_fn(ray_t** args, int64_t n) {
 
     /* Split on colons: host, port and user end at the next ':', and the
      * password is the rest of the string, colons and all (#1947).  A user
-     * holds no ':' (the server splits the credentials at the first one). */
+     * holds no ':' (the server splits the credentials at the first one).
+     * An IPv6 host is written in brackets, "[::1]:port". */
     const char* parts[4] = {0};
     size_t part_lens[4] = {0};
     int n_parts = 0;
-    const char* start = s;
-    for (size_t i = 0; i <= slen && n_parts < 4; i++) {
-        if (i == slen || (s[i] == ':' && n_parts < 3)) {
-            parts[n_parts] = start;
-            part_lens[n_parts] = (size_t)(&s[i] - start);
-            n_parts++;
-            start = &s[i + 1];
+    size_t rest = 0;
+    if (ray_sock_split_host(s, slen, &parts[0], &part_lens[0], &rest)) {
+        n_parts = 1;
+        const char* start = s + rest;
+        for (size_t i = rest; i <= slen && n_parts < 4; i++) {
+            if (i == slen || (s[i] == ':' && n_parts < 3)) {
+                parts[n_parts] = start;
+                part_lens[n_parts] = (size_t)(&s[i] - start);
+                n_parts++;
+                start = &s[i + 1];
+            }
         }
     }
     if (n_parts < 2) return ray_error("domain", ".ipc.open expects \"host:port[:user:password]\", missing port");
