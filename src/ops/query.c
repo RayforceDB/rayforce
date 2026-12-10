@@ -58452,11 +58452,61 @@ ray_t* update_eval_cell_again(ray_t* sub, ray_t* expr, bool expand, update_decl_
     return r;
 }
 
+/* While an update with where: evaluates an output over the kept rows
+ * (update_eval_kept_once): the table of those rows, the rows kept and the
+ * table's row count; NULL, NULL, -1 otherwise.  Read only for `sub` itself,
+ * so an update the output runs on another table reads its own rows. */
+typedef struct { ray_t* sub; ray_t* kept; int64_t rows; } upd_where_t;
+static _Thread_local upd_where_t g_upd_where = { NULL, NULL, -1 };
+/* `(first X)` or `(last X)`, by the function the head holds, whose X is an
+ * if with an effect and conditions that read no row column: X evaluated
+ * once, its effect once, and a value of the rows (a column's, or a literal
+ * of the table's length) read as the rows, its nulls skipped as a query's
+ * first and last skip them, as the select reads it (agg_if_one_whole) and
+ * as the update reads the same if without the effect (#2515).  Any other
+ * value is the builtin's.  NULL when `e` is no such call. */
+static __attribute__((noinline, cold)) ray_t* update_edge_if_one(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2) return NULL;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64) ||
+        ray_env_has_lexical_local(h->i64)) return NULL;
+    ray_t* fn = agg_head_fn(h->i64);
+    if (!fn || fn->type != RAY_UNARY) return NULL;
+    ray_unary_fn uf = (ray_unary_fn)(uintptr_t)fn->i64;
+    if (uf != ray_first_fn && uf != ray_last_fn) return NULL;
+    ray_t* x = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+    if (!x || x->type != RAY_LIST || (x->attrs & ATTR_QUOTED) || x->len < 3 ||
+        !ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(x))[0])) || query_expr_effect_free(x)) return NULL;
+    for (int64_t j = 1; j + 1 < x->len; j += 2)   /* each condition one value of the rows */
+        if (expr_refs_row_column(((ray_t**)ray_data(x))[j], tbl)) return NULL;
+    ray_t* v = query_eval_bound(x, tbl);
+    if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
+    bool of_rows = ray_eval_last_rows() == 1;   /* the evaluator's row flag: a column's rows */
+    /* the rows a literal of the free-vector rule is read against: the
+     * table's, under a where: too, and then its kept rows, as the update
+     * reads it without the effect */
+    bool under = g_upd_where.sub == tbl && g_upd_where.kept;
+    int64_t rows = under ? g_upd_where.rows : ray_table_nrows(tbl);
+    if (!of_rows && under && ray_is_vec(v) && v->len == rows) {
+        ray_t* k = ray_at_fn(v, g_upd_where.kept);
+        if (!k || RAY_IS_ERR(k)) { ray_release(v); return k ? k : ray_error("oom", NULL); }
+        ray_release(v);
+        v = k;
+        of_rows = true;
+    }
+    ray_t* r = ray_is_vec(v) && (of_rows || v->len == rows) ? scalar_edge_skip_nulls(v, uf == ray_last_fn) : NULL;
+    if (!r) r = ray_sig_note(ray_fn_name(fn), uf(v));
+    ray_release(v);
+    if (r && !RAY_IS_ERR(r) && ray_is_lazy(r)) r = ray_lazy_materialize(r);
+    return r ? r : ray_error("oom", NULL);
+}
+
 /* eval_query_bound of an update's output, its helpers inlined as an
  * update reads them (update_inline_helpers) */
 static ray_t* update_eval_bound(ray_t* expr, ray_t* tbl) {
     ray_t* expanded = update_inline_helpers(expr, tbl);
-    ray_t* result = query_eval_bound(expanded, tbl);
+    ray_t* result = update_edge_if_one(expanded, tbl);
+    if (!result) result = query_eval_bound(expanded, tbl);
     ray_release(expanded);
     return result;
 }
@@ -58971,7 +59021,10 @@ static ray_t* update_eval_kept_once(ray_t* tbl, ray_t* expr, ray_t* kept) {
         if (narrow) src = narrow;
     }
     ray_t* sub = ray_at_fn(src, kept);
+    upd_where_t where0 = g_upd_where;
+    g_upd_where = (upd_where_t){ sub, kept, ray_table_nrows(src) };
     ray_t* v = !sub ? ray_error("oom", NULL) : RAY_IS_ERR(sub) ? sub : update_eval_on(sub, x);
+    g_upd_where = where0;
     if (sub && !RAY_IS_ERR(sub)) ray_release(sub);
     if (narrow) ray_release(narrow);
     if (plan) ray_release(plan);
