@@ -3043,19 +3043,25 @@ static bool pivot_table_has_parted_col(ray_t* tbl) {
 ray_t* pivot_flatten_parted(ray_t* tbl) {
     if (!pivot_table_has_parted_col(tbl)) return NULL;
     int64_t nseg = pivot_parted_seg_count(tbl);
-    ray_t* flat = NULL;
+    if (nseg <= 0) return ray_table_new(0);
+    /* All segment tables first, then one merge that copies each once:
+     * merging into a running result re-copied it per segment. */
+    ray_t* parts_hdr = NULL;
+    ray_t** parts = (ray_t**)scratch_alloc(&parts_hdr, (size_t)nseg * sizeof(ray_t*));
+    if (!parts) return ray_error("oom", NULL);
     for (int64_t s = 0; s < nseg; s++) {
         ray_t* seg = build_segment_table(tbl, (int32_t)s);
-        if (!seg || RAY_IS_ERR(seg)) { if (flat) ray_release(flat); return seg ? seg : ray_error("oom", NULL); }
-        if (!flat) flat = seg;
-        else {
-            ray_t* m = ray_result_merge(flat, seg);
-            ray_release(flat); ray_release(seg);
-            if (!m || RAY_IS_ERR(m)) return m ? m : ray_error("oom", NULL);
-            flat = m;
+        if (!seg || RAY_IS_ERR(seg)) {
+            for (int64_t j = 0; j < s; j++) ray_release(parts[j]);
+            scratch_free(parts_hdr);
+            return seg ? seg : ray_error("oom", NULL);
         }
+        parts[s] = seg;
     }
-    return flat ? flat : ray_table_new(0);
+    ray_t* flat = ray_result_merge_n(parts, nseg);
+    for (int64_t j = 0; j < nseg; j++) ray_release(parts[j]);
+    scratch_free(parts_hdr);
+    return flat ? flat : ray_error("oom", NULL);
 }
 
 ray_t* exec_pivot(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {

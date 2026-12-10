@@ -1885,23 +1885,24 @@ static bool join_table_has_parted_col(ray_t* tbl) {
  * input table is untouched either way. */
 static ray_t* join_flatten_parted(ray_t* tbl) {
     int64_t nseg = join_parted_seg_count(tbl);
-    ray_t* flat = NULL;
+    if (nseg <= 0) return NULL;
+    /* All segment tables first, then one merge that copies each once:
+     * merging into a running result re-copied it per segment. */
+    ray_t* parts_hdr = NULL;
+    ray_t** parts = (ray_t**)scratch_alloc(&parts_hdr, (size_t)nseg * sizeof(ray_t*));
+    if (!parts) return ray_error("oom", NULL);
     for (int64_t s = 0; s < nseg; s++) {
         ray_t* seg = build_segment_table(tbl, (int32_t)s);
         if (!seg || RAY_IS_ERR(seg)) {
-            ray_release(flat);
+            for (int64_t j = 0; j < s; j++) ray_release(parts[j]);
+            scratch_free(parts_hdr);
             return seg ? seg : ray_error("oom", NULL);
         }
-        if (!flat) {
-            flat = seg;
-        } else {
-            ray_t* m = ray_result_merge(flat, seg);
-            ray_release(flat);
-            ray_release(seg);
-            if (!m || RAY_IS_ERR(m)) return m ? m : ray_error("oom", NULL);
-            flat = m;
-        }
+        parts[s] = seg;
     }
+    ray_t* flat = ray_result_merge_n(parts, nseg);
+    for (int64_t j = 0; j < nseg; j++) ray_release(parts[j]);
+    scratch_free(parts_hdr);
     return flat;
 }
 
@@ -2856,11 +2857,16 @@ static ray_t* join_broadcast_stream(ray_graph_t* g, ray_op_t* op,
     int64_t nseg = join_parted_seg_count(streamed);
     if (nseg < 1) return NULL;  /* not actually parted: decline */
 
-    ray_t* accum = NULL;
+    /* The per-segment results are kept and merged once at the end, each
+     * copied once: merging into a running result re-copied it per segment. */
+    ray_t* parts_hdr = NULL;
+    ray_t** parts = (ray_t**)scratch_alloc(&parts_hdr, (size_t)nseg * sizeof(ray_t*));
+    if (!parts) return ray_error("oom", NULL);
     for (int64_t s = 0; s < nseg; s++) {
         ray_t* seg = build_segment_table(streamed, (int32_t)s);
         if (!seg || RAY_IS_ERR(seg)) {
-            ray_release(accum);
+            for (int64_t j = 0; j < s; j++) ray_release(parts[j]);
+            scratch_free(parts_hdr);
             return seg ? seg : ray_error("oom", NULL);
         }
 
@@ -2868,25 +2874,20 @@ static ray_t* join_broadcast_stream(ray_graph_t* g, ray_op_t* op,
          * re-enters the broadcast path — it goes straight to flat_fn. */
         ray_t* rseg = left_parted ? flat_fn(g, op, seg, right_table)
                                    : flat_fn(g, op, left_table, seg);
+        ray_release(seg);
         if (!rseg || RAY_IS_ERR(rseg)) {
-            ray_release(seg);
-            ray_release(accum);
+            for (int64_t j = 0; j < s; j++) ray_release(parts[j]);
+            scratch_free(parts_hdr);
             return rseg ? rseg : ray_error("oom", NULL);
         }
-        ray_release(seg);
 
         atomic_fetch_add_explicit(&ray_join_perpart_runs_ctr, 1,
                                    memory_order_relaxed);
-        if (!accum) {
-            accum = rseg;
-        } else {
-            ray_t* m = ray_result_merge(accum, rseg);
-            ray_release(accum);
-            ray_release(rseg);
-            if (!m || RAY_IS_ERR(m)) return m ? m : ray_error("oom", NULL);
-            accum = m;
-        }
+        parts[s] = rseg;
     }
+    ray_t* accum = ray_result_merge_n(parts, nseg);
+    for (int64_t j = 0; j < nseg; j++) ray_release(parts[j]);
+    scratch_free(parts_hdr);
     return accum;
 }
 

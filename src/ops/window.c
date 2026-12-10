@@ -1035,35 +1035,35 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
                 }
             }
             if (eligible) {
-                ray_t* merged = NULL;
+                /* The per-segment results are kept and merged once, each
+                 * copied once (a running result was re-copied per segment). */
+                ray_t* parts_hdr = NULL;
+                ray_t** parts = (ray_t**)scratch_alloc(&parts_hdr, (size_t)nseg * sizeof(ray_t*));
+                if (!parts) return ray_error("oom", NULL);
                 for (int64_t s = 0; s < nseg; s++) {
                     ray_t* seg = build_segment_table(tbl, (int32_t)s);
                     if (!seg || RAY_IS_ERR(seg)) {
-                        ray_release(merged);
+                        for (int64_t j = 0; j < s; j++) ray_release(parts[j]);
+                        scratch_free(parts_hdr);
                         return seg ? seg : ray_error("oom", NULL);
                     }
                     /* seg is flat (no PARTED/MAPCOMMON column) so this
                      * recursion re-checks eligibility as false and falls
                      * through to the ordinary flat compute — terminates. */
                     ray_t* rseg = exec_window(g, op, seg);
+                    ray_release(seg);
                     if (!rseg || RAY_IS_ERR(rseg)) {
-                        ray_release(seg);
-                        ray_release(merged);
+                        for (int64_t j = 0; j < s; j++) ray_release(parts[j]);
+                        scratch_free(parts_hdr);
                         return rseg ? rseg : ray_error("oom", NULL);
                     }
-                    ray_release(seg);
                     atomic_fetch_add_explicit(&ray_window_perpart_runs_ctr, 1,
                                                memory_order_relaxed);
-                    if (!merged) {
-                        merged = rseg;
-                    } else {
-                        ray_t* m = ray_result_merge(merged, rseg);
-                        ray_release(merged);
-                        ray_release(rseg);
-                        if (!m || RAY_IS_ERR(m)) return m ? m : ray_error("oom", NULL);
-                        merged = m;
-                    }
+                    parts[s] = rseg;
                 }
+                ray_t* merged = ray_result_merge_n(parts, nseg);
+                for (int64_t j = 0; j < nseg; j++) ray_release(parts[j]);
+                scratch_free(parts_hdr);
                 return merged;
             }
         }
@@ -1083,21 +1083,24 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
                 (RAY_IS_PARTED(m.type) || m.type == RAY_MAPCOMMON)) {
                 int64_t nseg = window_parted_seg_count(tbl);
                 ray_t* flat = NULL;
-                for (int64_t s = 0; s < nseg; s++) {
-                    ray_t* seg = build_segment_table(tbl, (int32_t)s);
-                    if (!seg || RAY_IS_ERR(seg)) {
-                        ray_release(flat);
-                        return seg ? seg : ray_error("oom", NULL);
+                if (nseg > 0) {
+                    /* All segment tables, then one merge copying each once. */
+                    ray_t* parts_hdr = NULL;
+                    ray_t** parts = (ray_t**)scratch_alloc(&parts_hdr, (size_t)nseg * sizeof(ray_t*));
+                    if (!parts) return ray_error("oom", NULL);
+                    for (int64_t s = 0; s < nseg; s++) {
+                        ray_t* seg = build_segment_table(tbl, (int32_t)s);
+                        if (!seg || RAY_IS_ERR(seg)) {
+                            for (int64_t j = 0; j < s; j++) ray_release(parts[j]);
+                            scratch_free(parts_hdr);
+                            return seg ? seg : ray_error("oom", NULL);
+                        }
+                        parts[s] = seg;
                     }
-                    if (!flat) {
-                        flat = seg;
-                    } else {
-                        ray_t* m = ray_result_merge(flat, seg);
-                        ray_release(flat);
-                        ray_release(seg);
-                        if (!m || RAY_IS_ERR(m)) return m ? m : ray_error("oom", NULL);
-                        flat = m;
-                    }
+                    flat = ray_result_merge_n(parts, nseg);
+                    for (int64_t j = 0; j < nseg; j++) ray_release(parts[j]);
+                    scratch_free(parts_hdr);
+                    if (!flat || RAY_IS_ERR(flat)) return flat ? flat : ray_error("oom", NULL);
                 }
                 /* flat has no parted columns: recurses exactly once. */
                 ray_t* r = exec_window(g, op, flat);
