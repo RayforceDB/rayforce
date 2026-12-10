@@ -1,0 +1,154 @@
+;; @requires: posix  (fixtures built and removed through .sys.exec)
+;; Path lengths of the .db.* functions (#2588).  A path argument holds at
+;; most 1023 bytes: an empty or longer one is a domain error, as .fs.size
+;; reports it, and a value that is not a string stays a type error.  A save
+;; builds longer paths under its directory (each column's <name>.tmp, a
+;; generation's .current.tmp, a streamed column's .stream-<name>.pool, ...),
+;; and a directory too long for them is refused up front with the same
+;; domain error and the longest that fits, writing nothing.  The limits are
+;; the ones the writer had: the cases below sit at each limit and one byte
+;; over it.  The runner moves /tmp under a per-process root, so every path
+;; is built to its length at run time, under that root resolved: on macOS
+;; /tmp is /private/tmp, and a save measures the path the kernel walks.
+(.sys.exec "rm -rf /tmp/rf_path_limit /tmp/rf_path_limit_s") -- 0
+(.sys.exec "mkdir -p /tmp/rf_path_limit /tmp/rf_path_limit_s") -- 0
+(set B (trim (at (.sys.exec "cd /tmp/rf_path_limit && pwd -P" 'out) 'out)))
+(set BS (trim (at (.sys.exec "cd /tmp/rf_path_limit_s && pwd -P" 'out) 'out)))
+(set S (concat "/" (take "y" 199)))
+;; a path of exactly n bytes under b, no component longer than 200 bytes;
+;; mk also creates its parent
+(set Pb (fn [b n] (do (let r (- n (count b))) (let q (div (- r 2) 200)) (concat b (concat (take S (* 200 q)) (concat "/" (take "x" (- (- r (* 200 q)) 1))))))))
+(set Pp (fn [b n] (do (let r (- n (count b))) (let q (div (- r 2) 200)) (concat b (take S (* 200 q))))))
+(set P (fn [t n] (Pb (concat B (concat "/" t)) n)))
+(set M (fn [f n] (format "% path is empty or too long, got % bytes" f n)))
+(set Mx (fn [f n m] (format "% path is empty or too long, got % bytes (at most % for this table)" f n m)))
+(count (P "a" 1023)) -- 1023
+(set T1 (table [a] (list [1 2 3])))
+(set C20 'aaaaaaaaaaaaaaaaaaaa)
+(set T20 (table [aaaaaaaaaaaaaaaaaaaa] (list [1 2 3])))
+
+;; ─── arguments: empty or over 1023 bytes ─────────────────────────────────
+(set L (concat B (take "/zzzzzzzzz" 1100)))
+(.db.splayed.set L T1) !- domain
+(at (try (.db.splayed.set L T1) (fn [e] e)) 'msg) -- (M ".db.splayed.set" (count L))
+(at (try (.db.splayed.set "" T1) (fn [e] e)) 'msg) -- (M ".db.splayed.set" 0)
+(at (try (.db.splayed.append L T1) (fn [e] e)) 'msg) -- (M ".db.splayed.append" (count L))
+(at (try (.db.splayed.get L) (fn [e] e)) 'msg) -- (M ".db.splayed.get" (count L))
+(at (try (.db.splayed.get "") (fn [e] e)) 'msg) -- (M ".db.splayed.get" 0)
+(at (try (.db.parted.get L 't) (fn [e] e)) 'msg) -- (M ".db.parted.get" (count L))
+(at (try (.db.parted.tables L) (fn [e] e)) 'msg) -- (M ".db.parted.tables" (count L))
+(at (try (.db.parted.fill "") (fn [e] e)) 'msg) -- (M ".db.parted.fill" 0)
+(.db.parted.fill L) !- domain
+;; as .fs.size does
+(.fs.size L) !- domain
+;; not a string: type, as before
+(.db.splayed.set 'x T1) !- type
+(.db.splayed.get 1) !- type
+(.db.parted.tables 'x) !- type
+
+;; ─── a fresh save: 1023 less /.write.lock (12) or /<name>.tmp (L+5) ──────
+;; (compress false where a limit counts the .tmp: the equivalence pass
+;; writes every other save compressed)
+(.db.splayed.set (P "f" 1011) T1) -- T1
+(.db.splayed.get (P "f" 1011)) -- T1
+(at (try (.db.splayed.set (P "f" 1012) T1) (fn [e] e)) 'msg) -- (Mx ".db.splayed.set" 1012 1011)
+;; trailing slashes are not part of the directory: it saves as written
+;; without them, and the longest that fits is said of the directory
+(.db.splayed.set (concat (P "t1" 1011) "/") T1) -- T1
+(.db.splayed.get (P "t1" 1011)) -- T1
+(.db.splayed.set (concat (P "t2" 1011) "//") T1) -- T1
+(.db.splayed.get (concat (P "t2" 1011) "/")) -- T1
+(at (try (.db.splayed.set (concat (P "t3" 1012) "/") T1) (fn [e] e)) 'msg) -- ".db.splayed.set path is empty or too long, got 1013 bytes (at most 1011 for this table, without the trailing /)"
+(at (try (.db.splayed.set (concat (P "t3" 1012) "//") T1) (fn [e] e)) 'msg) -- ".db.splayed.set path is empty or too long, got 1014 bytes (at most 1011 for this table, without the trailing /)"
+(at (try (.db.splayed.append (concat (P "t3" 1012) "//") T1) (fn [e] e)) 'msg) -- ".db.splayed.append path is empty or too long, got 1014 bytes (at most 1011 for this table, without the trailing /)"
+(.db.splayed.set (P "g" 998) T20 {compress: false}) -- T20
+(.db.splayed.get (P "g" 998)) -- T20
+(at (try (.db.splayed.set (P "g" 999) T20 {compress: false}) (fn [e] e)) 'msg) -- (Mx ".db.splayed.set" 999 998)
+;; nothing was created for the refused save
+(.fs.size (P "g" 999)) !- io
+;; a compressed file takes no .tmp: /<name> (L+1)
+(.db.splayed.set (P "c" 1002) T20 {compress: true}) -- T20
+(.db.splayed.get (P "c" 1002)) -- T20
+(at (try (.db.splayed.set (P "c" 1003) T20 {compress: true}) (fn [e] e)) 'msg) -- (Mx ".db.splayed.set" 1003 1002)
+;; a SYM column with its own symbol file: /.<name>.sym.tmp (L+10)
+(set Y20 (table [aaaaaaaaaaaaaaaaaaaa] (list ['x 'y 'x])))
+(.db.splayed.set (P "y" 993) Y20 {symfile: 'column}) -- Y20
+(.db.splayed.get (P "y" 993)) -- Y20
+(at (try (.db.splayed.set (P "y" 994) Y20 {symfile: 'column}) (fn [e] e)) 'msg) -- (Mx ".db.splayed.set" 994 993)
+;; a linked column: /<name>.link.tmp (L+11).  Over it the save used to
+;; succeed without the link; it is refused now.
+(set dim (table [k] (list [10 20 30])))
+(set K20 (table [aaaaaaaaaaaaaaaaaaaa] (list (.col.link 'dim [0 1 2]))))
+(.db.splayed.set (P "k" 992) K20) -- K20
+(.col.link? (at (.db.splayed.get (P "k" 992)) C20)) -- true
+(at (try (.db.splayed.set (P "k" 993) K20) (fn [e] e)) 'msg) -- (Mx ".db.splayed.set" 993 992)
+;; a parted table's columns stream: /.stream-<name>.pool (L+14)
+(.db.splayed.set "/tmp/rf_path_limit_s/2024.01.01/t/" T20) -- T20
+(.db.splayed.set "/tmp/rf_path_limit_s/2024.01.02/t/" T20) -- T20
+(set PT (.db.parted.get "/tmp/rf_path_limit_s/" 't))
+(count (.db.splayed.set (P "p" 989) PT)) -- 6
+(count (.db.splayed.get (P "p" 989))) -- 6
+(at (try (.db.splayed.set (P "p" 990) PT) (fn [e] e)) 'msg) -- (Mx ".db.splayed.set" 990 989)
+
+;; ─── over a table already there: a new generation ────────────────────────
+;; dir/.generations/g-<time>-<pid>-<n> comes before the longest name, so the
+;; limit is 1023 - 1 - (its length) - (L+5).  A save over a table takes the
+;; next n, so the generation of a probe gives the length of the next one.
+(set G (fn [d] (+ 13 (count (format "%" (first (.fs.list (concat d "/.generations"))))))))
+(set GN (fn [d] (do (let g (format "%" (first (.fs.list (concat d "/.generations"))))) (let n (last (split g "-"))) (+ 13 (- (+ (count g) (count (format "%" (+ 1 (as 'I64 n))))) (count n))))))
+(set probe (fn [t] (do (.db.splayed.set (P t 300) T20) (.db.splayed.set (P t 300) T20) (GN (P t 300)))))
+;; one byte over: refused, and the table there stays as it was
+(set Lo (- (- 1022 (probe "o1")) 25))
+(.db.splayed.set (P "o" (+ Lo 1)) T1) -- T1
+(at (try (.db.splayed.set (P "o" (+ Lo 1)) T20 {compress: false}) (fn [e] e)) 'msg) -- (Mx ".db.splayed.set" (+ Lo 1) Lo)
+(.db.splayed.get (P "o" (+ Lo 1))) -- T1
+;; at the limit
+(set Lo (- (- 1022 (probe "o2")) 25))
+(.db.splayed.set (P "o" Lo) T1) -- T1
+(.db.splayed.set (P "o" Lo) T20 {compress: false}) -- T20
+(.db.splayed.get (P "o" Lo)) -- T20
+(+ (+ (G (P "o" Lo)) 26) Lo) -- 1023
+;; a table saved at the longest fresh directory, 1011 bytes: a save over it
+;; is refused for its generation's /.current.tmp (13), before .generations
+;; is made, and the table stays as it was
+(set Lw (- (- 1022 (probe "w1")) 13))
+(.db.splayed.set (P "w" 1011) T1) -- T1
+(set Fw (.fs.list (P "w" 1011)))
+(at (try (.db.splayed.set (P "w" 1011) T1) (fn [e] e)) 'msg) -- (Mx ".db.splayed.set" 1011 Lw)
+(at (try (.db.splayed.append (P "w" 1011) T1) (fn [e] e)) 'msg) -- (Mx ".db.splayed.append" 1011 Lw)
+(.db.splayed.get (P "w" 1011)) -- T1
+(.fs.list (P "w" 1011)) -- Fw
+
+;; ─── an append: every column streams, /.stream-<name>.pool (L+14) ────────
+(set La (- (- 1022 (probe "a1")) 34))
+(.db.splayed.set (P "a" (+ La 1)) T20) -- T20
+(at (try (.db.splayed.append (P "a" (+ La 1)) T20) (fn [e] e)) 'msg) -- (Mx ".db.splayed.append" (+ La 1) La)
+(count (.db.splayed.get (P "a" (+ La 1)))) -- 3
+(set La (- (- 1022 (probe "a2")) 34))
+(.db.splayed.set (P "a" La) T20) -- T20
+(.db.splayed.append (P "a" La) T20) -- T20
+(count (.db.splayed.get (P "a" La))) -- 6
+(+ (+ (G (P "a" La)) 35) La) -- 1023
+;; an append where no table is: a fresh save, with its limits
+(.db.splayed.append (P "n" 1011) T1) -- T1
+(.db.splayed.get (P "n" 1011)) -- T1
+(at (try (.db.splayed.append (P "n" 1012) T1) (fn [e] e)) 'msg) -- (Mx ".db.splayed.append" 1012 1011)
+
+;; ─── a symbol-file path: at most 1019 bytes (its .tmp and .lk) ───────────
+(set SB (concat BS "/sym"))
+(set Q (fn [n] (do (.sys.exec (format "mkdir -p %" (Pp SB n))) (Pb SB n))))
+(set Y (table [a s] (list [1 2] ['x 'y])))
+(.db.splayed.set (P "s" 401) Y (Q 1019)) -- Y
+(.db.splayed.get (P "s" 401) (Q 1019)) -- Y
+(at (try (.db.splayed.set (P "s" 402) Y (Q 1020)) (fn [e] e)) 'msg) -- ".db.splayed.set symfile path is empty or too long, got 1020 bytes (at most 1019 for this table)"
+;; over 1023 bytes: an error only where the table needs its symbol file
+(set QL (concat (Q 1000) (take "q" 100)))
+(at (try (.db.splayed.set (P "s" 403) Y QL) (fn [e] e)) 'msg) -- (format ".db.splayed.set symfile path is empty or too long, got % bytes" (count QL))
+(at (try (.db.splayed.get (P "s" 401) QL) (fn [e] e)) 'msg) -- (format ".db.splayed.get symfile path is empty or too long, got % bytes" (count QL))
+(.db.splayed.set (P "s" 404) T1 QL) -- T1
+(.db.splayed.get (P "s" 404) QL) -- T1
+;; the empty path stays as it was
+(.db.splayed.set (P "s" 405) T1 "") -- T1
+(.db.splayed.set (P "s" 406) Y "") !- domain
+
+(.sys.exec "rm -rf /tmp/rf_path_limit /tmp/rf_path_limit_s") -- 0
