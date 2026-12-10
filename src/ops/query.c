@@ -550,7 +550,7 @@ static ray_t* qfa_body(ray_t* lam) {
  * forms' names (NULL when unchanged) and the bodies read while it runs. */
 static ray_t* dict_get(ray_t* dict, const char* key);
 typedef struct { qfa_bodies_t bodies; qfa_bodies_t* prev; ray_t* dict; ray_t* tbl; ray_t* prev_tbl; } qfa_scope_t;
-static ray_t* qfa_enter(qfa_scope_t* s, ray_t* dict) {
+static ray_t* qfa_enter(qfa_scope_t* s, ray_t* dict, bool update) {
     s->bodies = (qfa_bodies_t){ NULL, 0, 0 };
     s->prev = g_qfa_bodies;
     s->prev_tbl = g_qfa_tbl;
@@ -565,6 +565,15 @@ static ray_t* qfa_enter(qfa_scope_t* s, ray_t* dict) {
     if (ray_is_lazy(fv)) {
         fv = ray_lazy_materialize(fv);
         if (!fv || RAY_IS_ERR(fv)) return fv ? fv : ray_error("oom", NULL);
+    }
+    /* written back, the value is read as the query's from: text, and a
+     * list there is an expression: it raises here, as the verb raises a
+     * from: that is no table, and is not evaluated again (#2582).  Any
+     * other value evaluates to itself, and a name to its table. */
+    if (fv->type == RAY_LIST) {
+        ray_release(fv);
+        return update ? ray_error("type", "update: `from:` must be a table, got %s", ray_type_name(RAY_LIST))
+                      : ray_error("type", "select: `from:` must evaluate to a table, got %s", ray_type_name(RAY_LIST));
     }
     ray_t* tbl = fv->type == -RAY_SYM ? ray_env_get(fv->i64) : fv;   /* an update in place: the name stays */
     ray_t* d = NULL;
@@ -36090,7 +36099,7 @@ static ray_t* ray_select_forms(ray_t** args, int64_t n);
 /* The query with each head naming a form's alias written as the form. */
 static __attribute__((noinline)) ray_t* ray_select_aliased(ray_t** args, int64_t n) {
     qfa_scope_t qs;
-    ray_t* err = qfa_enter(&qs, args[0]);
+    ray_t* err = qfa_enter(&qs, args[0], false);
     ray_t* r = err ? err : ray_select_forms(qs.dict ? &qs.dict : args, n);
     qfa_leave(&qs);
     return r;
@@ -61109,7 +61118,7 @@ static ray_t* ray_update_forms(ray_t** args, int64_t n);
 /* The query with each head naming a form's alias written as the form. */
 static __attribute__((noinline)) ray_t* ray_update_aliased(ray_t** args, int64_t n) {
     qfa_scope_t qs;
-    ray_t* err = qfa_enter(&qs, args[0]);
+    ray_t* err = qfa_enter(&qs, args[0], true);
     ray_t* r = err ? err : ray_update_forms(qs.dict ? &qs.dict : args, n);
     qfa_leave(&qs);
     return r;
