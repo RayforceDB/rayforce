@@ -1,0 +1,100 @@
+;; A dict row inserted into a parted table gives a nested (LIST) column its
+;; value as exactly one cell, whatever the value is, as a list row does and
+;; as a flat table's dict insert does.  A typed vector used to be refused
+;; (the column's payload was not boxed), an atom beside vectors of N
+;; values was repeated across the batch, and an atom or null beside empty
+;; vectors was dropped.  Each case inserts the same row into
+;; the parted table L and the flat table P and compares them.
+(.sys.exec "rm -rf /tmp/rfl_parted_insert_list_dict")
+(set root "/tmp/rfl_parted_insert_list_dict/db")
+(.db.splayed.set (format "%/2026.08.04/l/" root) (table ['acct 'brk] (list ['a 'b] (list [1 2] [3]))) (format "%/.sym" root))
+(set L (.db.parted.get root 'l))
+(set P (table ['acct 'brk] (list ['a 'b] (list [1 2] [3]))))
+(set k 2026.08.04)
+(set both (fn [r] (do (insert 'L k r) (insert 'P r) (count L))))
+
+;; ── one cell, whatever the value ─────────────────────────────────────────
+;; a typed vector
+(both (dict ['acct 'brk] (list 'c [5 6]))) -- 3
+;; keys in another order
+(both (dict ['brk 'acct] (list [7 8 9] 'd))) -- 4
+;; a dict literal
+(both {acct: 'e brk: [9]}) -- 5
+;; a list of vectors
+(both (dict ['acct 'brk] (list 'f (list [1] [2 3])))) -- 6
+;; an atom
+(both (dict ['acct 'brk] (list 'g 7))) -- 7
+;; null
+(both (dict ['acct 'brk] (list 'h null))) -- 8
+;; an empty vector
+(both (dict ['acct 'brk] (list 'i (take [1] 0)))) -- 9
+;; a string
+(both (dict ['acct 'brk] (list 'j "str"))) -- 10
+;; a one-element vector beside a vector: one row
+(both (dict ['acct 'brk] (list ['m] [10 11]))) -- 11
+(count P) -- 11
+(at L 'acct) -- ['a 'b 'c 'd 'e 'f 'g 'h 'i 'j 'm]
+(at L 'acct) -- (at P 'acct)
+(at L 'brk) -- (at P 'brk)
+(get (at L 'brk) 2) -- [5 6]
+(get (at L 'brk) 3) -- [7 8 9]
+(get (at L 'brk) 4) -- [9]
+(get (at L 'brk) 5) -- (list [1] [2 3])
+(get (at L 'brk) 6) -- 7
+(get (at L 'brk) 7) -- (get (at P 'brk) 7)
+(get (at L 'brk) 8) -- (get (at P 'brk) 8)
+(count (get (at L 'brk) 8)) -- 0
+(get (at L 'brk) 9) -- "str"
+(get (at L 'brk) 10) -- [10 11]
+
+;; ── one cell beside two rows is refused ──────────────────────────────────
+(insert 'L k (dict ['acct 'brk] (list ['x 'y] [5 6]))) !- length
+(insert 'L k (dict ['acct 'brk] (list ['x 'y] (list [1] [2])))) !- length
+(insert 'L k (dict ['acct 'brk] (list ['x 'y] 5))) !- length
+;; one cell beside no rows too: an atom or null is not dropped
+(insert 'L k (dict ['acct 'brk] (list (take ['x] 0) 5))) !- length
+(insert 'L k (dict ['acct 'brk] (list (take ['x] 0) null))) !- length
+(insert 'P (dict ['acct 'brk] (list ['x 'y] [5 6]))) !- length
+(insert 'P (dict ['acct 'brk] (list ['x 'y] (list [1] [2])))) !- length
+(insert 'P (dict ['acct 'brk] (list ['x 'y] 5))) !- length
+;; a value target alike
+(insert L k (dict ['acct 'brk] (list ['x 'y] [5 6]))) !- length
+(insert L k (dict ['acct 'brk] (list ['x 'y] (list [1] [2])))) !- length
+(insert L k (dict ['acct 'brk] (list ['x 'y] 5))) !- length
+(count L) -- 11
+(count P) -- 11
+(at L 'brk) -- (at P 'brk)
+
+;; ── a snapshot keeps its rows ────────────────────────────────────────────
+(set S L)
+(both (dict ['acct 'brk] (list 'o [4 5]))) -- 12
+(count S) -- 11
+(count L) -- 12
+(last (at S 'acct)) -- 'm
+(last (at L 'brk)) -- [4 5]
+(set S 0)
+
+;; ── a value target returns a new table and leaves L alone ────────────────
+(set V (insert L k (dict ['acct 'brk] (list 'n [1 2 3]))))
+(count V) -- 13
+(last (at V 'brk)) -- [1 2 3]
+(last (at V 'acct)) -- 'n
+(count L) -- 12
+
+;; ── a table payload still gives one cell per row ─────────────────────────
+(insert 'L k (table ['acct 'brk] (list ['p 'q] (list [1] [2 3])))) -- 'L
+(insert 'P (table ['acct 'brk] (list ['p 'q] (list [1] [2 3])))) -- 'P
+(count L) -- 14
+(at L 'acct) -- (at P 'acct)
+(at L 'brk) -- (at P 'brk)
+(get (at L 'brk) 12) -- [1]
+(get (at L 'brk) 13) -- [2 3]
+
+;; ── a later key started from a dict row ──────────────────────────────────
+(insert 'L 2026.08.05 (dict ['acct 'brk] (list 'z [4 5 6]))) -- 'L
+(count L) -- 15
+(at (select {from: L where: (== date 2026.08.05)}) 'acct) -- ['z]
+(at (select {from: L where: (== date 2026.08.05)}) 'brk) -- (list [4 5 6])
+(count (select {from: L where: (== date 2026.08.04)})) -- 14
+(set V 0)
+(.sys.exec "rm -rf /tmp/rfl_parted_insert_list_dict") -- 0
