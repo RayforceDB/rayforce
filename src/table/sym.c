@@ -1063,7 +1063,8 @@ ray_t* ray_sym_str(int64_t id) {
 
     /* Lock required: concurrent ray_sym_intern may realloc g_sym.strings. */
     sym_lock();
-    if (id < 0 || (uint32_t)id >= g_sym.str_count) { sym_unlock(); return NULL; }
+    /* the whole id: its low 32 bits alone pass for an id of 2^32 + 1 (#2648) */
+    if (id < 0 || id >= (int64_t)g_sym.str_count) { sym_unlock(); return NULL; }
     if (!g_sym.strings[id] && (uint32_t)id < g_sym.lazy_count) {
         if (!sym_lazy_materialize_to_locked((uint32_t)id)) {
             sym_unlock();
@@ -1086,7 +1087,7 @@ void ray_sym_str_batch(const int64_t* ids, int64_t n, ray_t** out) {
     sym_lock();
     for (int64_t i = 0; i < n; i++) {
         int64_t id = ids[i];
-        if (id < 0 || (uint32_t)id >= g_sym.str_count) { out[i] = NULL; continue; }
+        if (id < 0 || id >= (int64_t)g_sym.str_count) { out[i] = NULL; continue; }
         if (!g_sym.strings[id] && (uint32_t)id < g_sym.lazy_count &&
             !sym_lazy_materialize_to_locked((uint32_t)id)) { out[i] = NULL; continue; }
         out[i] = g_sym.strings[id];

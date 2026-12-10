@@ -6296,7 +6296,7 @@ static ray_t* serde_splice_container(uint8_t type_byte, ray_t* a, ray_t* b) {
 static test_result_t test_serde_container_count_mismatch(void) {
     /* TABLE: 2 schema names, 1 column → rejected (not truncated to 1 column). */
     {
-        int64_t names[] = { 7, 7 };
+        int64_t names[] = { ray_sym_intern("a", 1), ray_sym_intern("a", 1) };
         ray_t* schema = ray_vec_from_raw(RAY_I64, names, 2);
         int64_t c0[] = { 1 };
         ray_t* cols = ray_list_new(1);
@@ -6311,7 +6311,7 @@ static test_result_t test_serde_container_count_mismatch(void) {
     }
     /* TABLE: 2 columns of unequal length (2 and 1) → rejected (ragged rows). */
     {
-        int64_t names[] = { 7, 8 };
+        int64_t names[] = { ray_sym_intern("a", 1), ray_sym_intern("b", 1) };
         ray_t* schema = ray_vec_from_raw(RAY_I64, names, 2);
         int64_t c0[] = { 1, 2 };
         int64_t c1[] = { 3 };
@@ -6331,7 +6331,7 @@ static test_result_t test_serde_container_count_mismatch(void) {
     /* TABLE: atom columns are not valid columns even when their scalar payloads
      * match, because row-wise code would read from non-existent vector data. */
     {
-        int64_t names[] = { 7, 8 };
+        int64_t names[] = { ray_sym_intern("a", 1), ray_sym_intern("b", 1) };
         ray_t* schema = ray_vec_from_raw(RAY_I64, names, 2);
         ray_t* cols = ray_list_new(2);
         ray_t* col0 = ray_i64(2);

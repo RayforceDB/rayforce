@@ -1368,6 +1368,65 @@ static test_result_t test_sym_str_invalid_id(void) {
     PASS();
 }
 
+/* #2648: an id of 2^32 + 1 is past the table whatever its low 32 bits say,
+ * so its string is unknown, not the string of id 1 (an out-of-bounds read
+ * under ASan before), and a table schema of raw ids that carries it is
+ * refused when decoded. */
+static test_result_t test_sym_id_past_32_bits(void) {
+    int64_t a = ray_sym_intern("a", 1);
+    ray_sym_intern("b", 1);
+    TEST_ASSERT_TRUE(ray_sym_count() > 1);
+    int64_t big = ((int64_t)1 << 32) + 1;
+    TEST_ASSERT_NULL(ray_sym_str(big));
+    TEST_ASSERT_NULL(ray_sym_str(((int64_t)1 << 32) + a));
+    TEST_ASSERT_NULL(ray_sym_str(INT64_MAX));
+    TEST_ASSERT_NOT_NULL(ray_sym_str(a));
+
+    int64_t ids[3] = { a, big, -1 };
+    ray_t* out[3];
+    ray_sym_str_batch(ids, 3, out);
+    TEST_ASSERT_NOT_NULL(out[0]);
+    TEST_ASSERT_NULL(out[1]);
+    TEST_ASSERT_NULL(out[2]);
+
+    /* [table][attr] [i64 vec: attr, len 1, id] [list: attr, len 1, [i64 vec: attr, len 1, 7]] */
+    uint8_t wire[2 + 18 + 10 + 18];
+    uint8_t* w = wire;
+    int64_t one = 1, seven = 7;
+    *w++ = (uint8_t)RAY_TABLE; *w++ = 0;
+    *w++ = (uint8_t)RAY_I64;   *w++ = 0; memcpy(w, &one, 8); w += 8; memcpy(w, &big, 8); w += 8;
+    *w++ = (uint8_t)RAY_LIST;  *w++ = 0; memcpy(w, &one, 8); w += 8;
+    *w++ = (uint8_t)RAY_I64;   *w++ = 0; memcpy(w, &one, 8); w += 8; memcpy(w, &seven, 8); w += 8;
+    TEST_ASSERT_EQ_I(w - wire, (int64_t)sizeof wire);
+
+    int64_t len = (int64_t)sizeof wire;
+    ray_t* back = ray_de_raw(wire, &len);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(back));
+    TEST_ASSERT_STR_EQ(ray_err_code(back), "domain");
+    ray_error_free(back);
+
+    /* a negative id and one just past the count are refused the same way */
+    int64_t bad[2] = { -5, (int64_t)ray_sym_count() };
+    for (int k = 0; k < 2; k++) {
+        memcpy(wire + 2 + 10, &bad[k], 8);
+        len = (int64_t)sizeof wire;
+        back = ray_de_raw(wire, &len);
+        TEST_ASSERT_TRUE(RAY_IS_ERR(back));
+        TEST_ASSERT_STR_EQ(ray_err_code(back), "domain");
+        ray_error_free(back);
+    }
+
+    /* the id of a name decodes, as before */
+    memcpy(wire + 2 + 10, &a, 8);
+    len = (int64_t)sizeof wire;
+    back = ray_de_raw(wire, &len);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(back));
+    TEST_ASSERT_EQ_I(back->type, RAY_TABLE);
+    TEST_ASSERT_EQ_I(len, 0);
+    ray_release(back);
+    PASS();
+}
+
 /* ---- sym_is_dotted_invalid_id ----------------------------------------- */
 
 /* ray_sym_is_dotted with out-of-range ids returns false, not a crash. */
@@ -2854,6 +2913,7 @@ const test_entry_t sym_entries[] = {
     { "sym/save_overwrites_foreign_file", test_sym_save_overwrites_foreign_file, sym_setup, sym_teardown },
     { "sym/intern_prehashed_basic",     test_sym_intern_prehashed_basic,   sym_setup, sym_teardown },
     { "sym/str_invalid_id",             test_sym_str_invalid_id,           sym_setup, sym_teardown },
+    { "sym/id_past_32_bits",            test_sym_id_past_32_bits,          sym_setup, sym_teardown },
     { "sym/is_dotted_invalid_id",       test_sym_is_dotted_invalid_id,     sym_setup, sym_teardown },
     { "sym/segs_invalid_id",            test_sym_segs_invalid_id,          sym_setup, sym_teardown },
     { "sym/accessors_uninitialized",    test_sym_accessors_uninitialized,  sym_setup, sym_teardown },
