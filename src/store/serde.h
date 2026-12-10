@@ -97,6 +97,10 @@ int64_t ray_ser_raw(uint8_t* buf, ray_t* obj);
 /* Deserialize object from buffer. Returns reconstructed ray_t*.
  * *len is updated to reflect bytes consumed. */
 ray_t*  ray_de_raw(uint8_t* buf, int64_t* len);
+/* The dedupe scratch of decoding a sym vector of n cells: slot count and
+ * bytes, in 64 bits; false when the bytes exceed `limit` (SIZE_MAX for the
+ * target's own decode), so a 32-bit size never wraps (#2647). */
+bool    ray_serde_sym_scratch(uint64_t n, uint64_t limit, uint64_t* cap, uint64_t* bytes);
 
 /* Decode a raw payload using the record layout associated with its header.
  * Needed by journals, which may contain frames written before a wire-format

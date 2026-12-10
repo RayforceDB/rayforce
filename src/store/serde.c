@@ -1462,6 +1462,22 @@ static int64_t ser_raw_impl(uint8_t* buf, ray_t* obj) {
  * thread's stack reserve (ray_stack_short), whatever a level costs in this
  * build.  Thread-local: ray_de_raw may run on worker-pool threads.
  * (RAY_DE_MAX_DEPTH is defined above, beside ser's matching bound.) */
+/* The scratch the decode of a sym vector of n cells dedupes in: the slot
+ * count in *cap (a power of two at least 2n) and the bytes in *bytes, both
+ * computed in 64 bits.  False when the bytes exceed `limit`, what the target
+ * can address (SIZE_MAX), so on a 32-bit target a count whose size would wrap
+ * is refused instead of sized short (#2647).  A wire count is at most 1e9; a
+ * count past 2^40 is refused before it is sized. */
+bool ray_serde_sym_scratch(uint64_t n, uint64_t limit, uint64_t* cap, uint64_t* bytes) {
+    *cap = 16;
+    *bytes = UINT64_MAX;
+    if (n > ((uint64_t)1 << 40)) return false;
+    while (*cap < n * 2) *cap <<= 1;
+    uint64_t per = sizeof(uint32_t) + sizeof(const char*) + sizeof(size_t) + sizeof(int64_t);
+    *bytes = *cap * sizeof(uint32_t) + n * per;
+    return *bytes <= limit;
+}
+
 static _Thread_local int g_de_depth = 0;
 static _Thread_local uint8_t g_de_wire_version = RAY_SERDE_WIRE_VERSION;
 
@@ -1635,6 +1651,9 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
          * declared count larger than the bytes left cannot be real — reject
          * it BEFORE allocating so a tiny frame can't force a huge alloc. */
         if (l > *len) return ray_error("domain", "deserialize sym vector: length %lld exceeds %lld remaining bytes", (long long)l, (long long)*len);
+        uint64_t cap64, work64;
+        if (!ray_serde_sym_scratch((uint64_t)l, SIZE_MAX, &cap64, &work64))
+            return ray_error("limit", "deserialize sym vector: %lld cells need %llu bytes of scratch, more than this target addresses", (long long)l, (unsigned long long)work64);
 
         /* Decode interns each string into the GLOBAL table and builds a
          * W64 runtime-domain vec — correct: a freshly materialized wire
@@ -1648,12 +1667,9 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
              * so a column of two distinct values still pays l full interns.
              * Instead: dedupe lock-free, then intern the distinct strings
              * once, under a single lock. */
-            size_t cap = 16;
-            while (cap < (size_t)l * 2) cap <<= 1;
+            size_t cap = (size_t)cap64;      /* both fit: checked above */
             size_t nd_max = (size_t)l;
-            size_t work_sz = cap * sizeof(uint32_t)
-                           + nd_max * (sizeof(uint32_t) + sizeof(const char*) +
-                                       sizeof(size_t) + sizeof(int64_t));
+            size_t work_sz = (size_t)work64;
             uint8_t* work = (uint8_t*)ray_alloc_raw(work_sz);
             if (!work) {
                 vec->len = 0;
@@ -1774,7 +1790,9 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
          * reject before allocating l pointers. */
         if (l > *len) return ray_error("domain", "deserialize list: length %lld exceeds %lld remaining bytes", (long long)l, (long long)*len);
 
-        ray_t* list = ray_alloc(l * sizeof(ray_t*));
+        if ((uint64_t)l > SIZE_MAX / sizeof(ray_t*))
+            return ray_error("limit", "deserialize list: %lld elements need more memory than this target addresses", (long long)l);
+        ray_t* list = ray_alloc((size_t)l * sizeof(ray_t*));
         if (!list || RAY_IS_ERR(list)) return list;
         list->type = RAY_LIST;
         list->attrs = (list_attrs & RAY_SERDE_ATTR_WIRE_MASK) |
