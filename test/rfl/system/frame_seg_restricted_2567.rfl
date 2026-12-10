@@ -1,0 +1,30 @@
+;; @requires: posix  (a server is started through a POSIX shell via .sys.exec)
+;; #2567: a dotted name in a select or an update whose segment a lambda's
+;; parameter or a let binds calls what that name holds, through the
+;; evaluator's call path: on a restricted server a restricted builtin
+;; raises access there, as in the plain spelling and the direct call, and
+;; runs nothing.  Fixtures use the rf_test_fs2567 prefix.
+(.sys.exec "rm -rf rf_test_fs2567; mkdir -p rf_test_fs2567") -- 0
+(write "rf_test_fs2567/note.txt" "kept")
+(write "rf_test_fs2567/side.rfl" "(.sys.exec \"touch rf_test_fs2567/ran\")\n")
+(write "rf_test_fs2567/boot.rfl" "(set t (table [p q v] (list [\"rf_test_fs2567/note.txt\" \"rf_test_fs2567/note.txt\"] [\"rf_test_fs2567/side.rfl\" \"rf_test_fs2567/side.rfl\"] [1 2])))\n")
+(.sys.exec "test/serve.sh rf_test_fs2567/s -U pw rf_test_fs2567/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "rf_test_fs2567/s/port")) ":u:pw"))))
+(set ask (fn [q] (try (do (.ipc.send h q) 'answered) (fn [e] (at e 'code)))))
+(ask "((fn [rd] (select {r: p.rd from: t})) read)") -- 'access
+(ask "((fn [rd] (select {r: (rd p) from: t})) read)") -- 'access
+(ask "((fn [rd] (select {r: p.rd from: t where: (> v 1)})) read)") -- 'access
+(ask "((fn [rd] (update {r: p.rd from: t})) read)") -- 'access
+(ask "((fn [] (let rd read) (select {r: p.rd from: t})))") -- 'access
+(ask "((fn [ld] (select {r: q.ld from: t})) load)") -- 'access
+(ask "((fn [ld] (update {r: q.ld from: t})) load)") -- 'access
+(.sys.exec "test ! -e rf_test_fs2567/ran") -- 0
+;; a function of one argument that is no builtin answers there
+(.ipc.send h "(at ((fn [dd] (select {r: v.dd from: t})) (fn [x] 42)) 'r)") -- [42 42]
+(.ipc.send h "(at ((fn [dd] (select {r: v.dd from: t})) count) 'r)") -- [2]
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop rf_test_fs2567/s") -- 0
+;; unrestricted, the read answers as the plain spelling
+(set t (table [p v] (list ["rf_test_fs2567/note.txt" "rf_test_fs2567/note.txt"] [1 2])))
+(at ((fn [rd] (select {r: p.rd from: t})) read) 'r) -- (at ((fn [rd] (select {r: (rd p) from: t})) read) 'r)
+(.sys.exec "rm -rf rf_test_fs2567; true") -- 0
