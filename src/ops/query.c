@@ -22449,6 +22449,10 @@ _Thread_local int ray_rowif_active;
 /* The rows of the source table before a `where:` of the select fallback
  * running the per-row pass, or -1. */
 static _Thread_local int64_t g_rowif_pre_rows = -1;
+/* The private column of the select fallback's filtered table that holds
+ * the rows its `where:` kept, as indices into the source table, or -1
+ * (#2561). */
+static _Thread_local int64_t g_rowif_kept_id = -1;
 
 static ray_t* rowif_written_vec(ray_t* arm, ray_t* tbl) {
     if (!arm || (arm->attrs & ATTR_QUOTED)) return NULL;
@@ -32359,6 +32363,35 @@ static bool if_arm_reads_column(ray_t* a, ray_t* tbl, int depth) {
     return reads;
 }
 
+/* Does an output of the select `dict` hold (first X) or (last X), by the
+ * function its head holds, whose X is an if with an effect: one
+ * edge_if_one_whole may read? */
+static bool edge_if_effect_in(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 32) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (e->len == 2 && es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) &&
+        es[1] && es[1]->type == RAY_LIST && es[1]->len >= 3 &&
+        ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(es[1]))[0]))) {
+        ray_t* fn = ray_env_get_head(es[0]->i64);
+        if (fn && fn->type == RAY_UNARY &&
+            ((ray_unary_fn)(uintptr_t)fn->i64 == ray_first_fn || (ray_unary_fn)(uintptr_t)fn->i64 == ray_last_fn) &&
+            !query_expr_effect_free(es[1])) return true;
+    }
+    for (int64_t i = 0; i < e->len; i++) if (edge_if_effect_in(es[i], depth + 1)) return true;
+    return false;
+}
+static bool select_edge_if_effect(ray_t* dict) {
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return false;
+    const int64_t* rid = select_clause_ids();
+    for (int64_t i = 0; i < ray_dict_len(dict); i++) {
+        if (select_clause_key(rid, sym_cell_runtime_id(keys, i))) continue;
+        if (edge_if_effect_in(((ray_t**)ray_data(vals))[i], 0)) return true;
+    }
+    return false;
+}
+
 /* `(first X)` or `(last X)`, by the function the head holds, whose X is an
  * if with an effect and conditions that read no row column, read once over
  * the whole table as the keyless select reads it: the arm taken once, a
@@ -32391,6 +32424,17 @@ static ray_t* edge_if_one_whole(ray_t* e, ray_t* tbl) {
         g_if_one_spread = false;
         src = agg_if_edge_spread(src, nrows, g_rowif_pre_rows, NULL);
         if (!src || RAY_IS_ERR(src)) return src ? src : ray_error("oom", NULL);
+        /* as long as the table before the where:: its kept rows, as the
+         * same if without the effect reads it (#2561) */
+        ray_t* kept = g_rowif_kept_id >= 0 && g_rowif_pre_rows != nrows && ray_is_vec(src) &&
+                      src->type != RAY_LIST && src->len == g_rowif_pre_rows
+                      ? ray_table_slot(tbl, g_rowif_kept_id) : NULL;
+        if (kept && kept->type == RAY_I64 && kept->len == nrows) {
+            ray_t* at = ray_at_fn(src, kept);
+            ray_release(src);
+            if (!at || RAY_IS_ERR(at)) return at ? at : ray_error("oom", NULL);
+            src = at;
+        }
     }
     ray_t* v = scalar_edge_skip_nulls(src, uf == ray_last_fn);
     if (!v) v = ray_sig_note(ray_fn_name(fn), uf(src));
@@ -55373,6 +55417,22 @@ by_dict_done:
                  * Materialize the filtered table first and project over it,
                  * mirroring the group-by path's materialize branch. */
                 int64_t rowif_pre_rows = where_expr && tbl && tbl->type == RAY_TABLE ? ray_table_nrows(tbl) : -1;
+                /* the rows the where: keeps, as indices, for an output that
+                 * reads a value as long as the table at them (#2561): only
+                 * a where: with no effect is read again for them */
+                ray_t* kept_rows = NULL;
+                int64_t rowif_kept_id = -1;
+                if (RAY_UNLIKELY(where_expr && rowif_pre_rows > 1) && select_edge_if_effect(dict) &&
+                    query_expr_effect_free(where_expr)) {
+                    ray_t* mask = eval_expr_whole_column_impl(where_expr, tbl);
+                    if (mask && !RAY_IS_ERR(mask) && mask->type == RAY_BOOL && mask->len == rowif_pre_rows)
+                        kept_rows = ray_where_fn(mask);
+                    if (mask && RAY_IS_ERR(mask)) ray_error_free(mask); else if (mask) ray_release(mask);
+                    if (kept_rows && (RAY_IS_ERR(kept_rows) || kept_rows->type != RAY_I64)) {
+                        if (RAY_IS_ERR(kept_rows)) ray_error_free(kept_rows); else ray_release(kept_rows);
+                        kept_rows = NULL;
+                    }
+                }
                 if (where_expr) {
                     root = ray_optimize(g, root);
                     ray_t* fres = ray_execute(g, root);
@@ -55382,6 +55442,7 @@ by_dict_done:
                     if (fres && !RAY_IS_ERR(fres) && ray_is_lazy(fres))
                         fres = ray_lazy_materialize(fres);
                     if (!fres || RAY_IS_ERR(fres)) {
+                        if (kept_rows) ray_release(kept_rows);
                         if (nearest_handle_owned) ray_release(nearest_handle_owned);
                         if (nearest_query_owned)  ray_free_raw(nearest_query_owned);
                         ray_release(tbl);
@@ -55390,6 +55451,25 @@ by_dict_done:
                     }
                     ray_release(tbl);
                     tbl = fres;
+                    if (RAY_UNLIKELY(kept_rows != NULL)) {
+                        /* carried as a private column the table owns, which
+                         * no output names */
+                        if (kept_rows->len == ray_table_nrows(tbl)) {
+                            int64_t k = 0;
+                            while (tbl_has_col(tbl, ray_sym_private(k))) k++;
+                            ray_t* nt = ray_table_add_col(tbl, ray_sym_private(k), kept_rows);
+                            if (nt && !RAY_IS_ERR(nt)) { tbl = nt; rowif_kept_id = ray_sym_private(k); }
+                            else { if (nt) ray_error_free(nt); tbl = NULL; }
+                        }
+                        ray_release(kept_rows);
+                        kept_rows = NULL;
+                        if (!tbl) {
+                            if (nearest_handle_owned) ray_release(nearest_handle_owned);
+                            if (nearest_query_owned)  ray_free_raw(nearest_query_owned);
+                            scratch_free(colops_hdr);
+                            scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("oom", NULL);
+                        }
+                    }
                     g = ray_graph_new(tbl);
                     if (!g) {
                         if (nearest_handle_owned) ray_release(nearest_handle_owned);
@@ -55698,7 +55778,9 @@ by_dict_done:
                     ray_t* prev_source = g_query_source_table;
                     g_query_source_table = g->table;
                     int64_t prev_pre_rows = g_rowif_pre_rows;
+                    int64_t prev_kept_id = g_rowif_kept_id;
                     g_rowif_pre_rows = rowif_pre_rows;
+                    g_rowif_kept_id = rowif_kept_id;
                     if (reduced && RAY_IS_ERR(reduced)) {
                         col = reduced;
                     } else if (RAY_UNLIKELY(marked != NULL)) {
@@ -55883,6 +55965,7 @@ by_dict_done:
                     if (expr_in) ray_release(expr_in);
                     g_query_source_table = prev_source;
                     g_rowif_pre_rows = prev_pre_rows;
+                    g_rowif_kept_id = prev_kept_id;
                     if (!col || RAY_IS_ERR(col)) {
                         ray_t* err = col ? col : ray_error("domain", "select: failed to evaluate output column expression");
                         ray_release(result);
