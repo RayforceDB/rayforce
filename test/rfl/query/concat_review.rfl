@@ -63,4 +63,6 @@
 (at (select {a: [1 2] b: (sum x) from: O}) 'b) -- [7 7]
 ;; A deferred WHERE selection requires input-aligned collection projections.
 (select {a: [1 2] b: 5 from: T where: (> x 1)}) !- length
-(select {a: (concat 1 2) b: (sum x) from: T where: (> x 1)}) !- length
+;; a concat of operands that read no row is the vector it makes, whole,
+;; as its alias and except of the same operands give (#2621)
+(select {a: (concat 1 2) b: (sum x) from: T where: (> x 1)}) -- (table [a b] (list [1 2] [5 5]))

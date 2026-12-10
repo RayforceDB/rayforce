@@ -38798,6 +38798,39 @@ static bool fv_scan_row_vector(ray_t* a, ray_t* tbl, fv_cols_t* fc) {
     return a->type > 0 && a->type != RAY_LIST && ray_is_vec(a) && a->len == nr;
 }
 
+/* The length of the call `e` when it is a concat, the builtin its head
+ * holds, of two operands that read no row and whose lengths are written:
+ * free vectors (fv_value) and literal atoms.  The planner folds such a
+ * call into one constant vector, which it then reads as the rows; read
+ * whole, as the direct call and as except of the same operands (#2621).
+ * -1 when `e` is no such call. */
+static int64_t fv_concat_free_len(ray_t* e, ray_t* tbl, const fv_cols_t* fc) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 3) return -1;
+    ray_t* f = fv_head_builtin(e, tbl);
+    if (!f || !head_is_builtin_binary(f, (ray_binary_fn)ray_concat_fn)) return -1;
+    int64_t len = 0;
+    for (int64_t i = 1; i < 3; i++) {
+        ray_t* a = ((ray_t**)ray_data(e))[i];
+        if (!a) return -1;
+        ray_t* b = fv_value(a, tbl, fc);
+        if (b) { len += b->len; continue; }
+        if (a->type >= 0 || a->type == -RAY_STR || (a->type == -RAY_SYM && !(a->attrs & ATTR_QUOTED)))
+            return -1;   /* a string's concat is text, one value */
+        len += 1;   /* a literal atom, a written symbol among them */
+    }
+    return len;
+}
+
+/* Is the output `e` of a select with where: such a concat
+ * (fv_concat_free_len) whose length is neither one nor the table's? */
+static __attribute__((noinline)) bool select_where_concat_whole(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST) return false;
+    fv_cols_t fc = { 0 };
+    int64_t len = fv_concat_free_len(e, tbl, &fc);
+    int64_t nr = ray_table_nrows(tbl);
+    return len > 1 && len != nr && nr > 0;
+}
+
 /* May the argument `e` of an aggregate be evaluated as written, before
  * the query runs: it reads no row, being literals, written symbols, free
  * vectors (a dotted name holding a vector among them, which fv_value reads
@@ -38829,6 +38862,11 @@ static bool fv_agg_scan(ray_t* e, ray_t* tbl, const fv_cols_t* fc, int64_t nr, b
     }
     if ((e->attrs & ATTR_QUOTED) || e->len == 0) return false;
     if (fv_value(e, tbl, fc)) return fv_agg_scan(((ray_t**)ray_data(e))[1], tbl, fc, nr, other, depth + 1);   /* not-a-table */
+    int64_t clen = fv_concat_free_len(e, tbl, fc);
+    if (clen >= 0) {   /* as the vector it is: one as long as the table is rows */
+        if (clen != 1 && clen != nr) *other = true;
+        return clen != nr;
+    }
     ray_t* f = fv_head_fn(e);
     if (!f || fv_head_shadowed(e, tbl) || (f->attrs & RAY_FN_SPECIAL_FORM) || builtin_runs_code(f)) return false;
     for (int64_t i = 1; i < e->len; i++)
@@ -39207,6 +39245,18 @@ static ray_t* fv_subst(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
     if (RAY_UNLIKELY(is_agg_expr(e)) && !fc->agg_vf) {
         ray_t* d = fv_agg_direct(e, tbl, rows, fc);
         if (d) return d;
+    }
+    /* a concat of such operands read as rows by the aggregate: the vector
+     * it makes, read whole, as a free vector of its length is (#2621) */
+    if (rows && fc->agg_vf) {
+        int64_t clen = fv_concat_free_len(e, tbl, fc);
+        int64_t nr = ray_table_nrows(tbl);
+        if (clen > 1 && clen != nr && nr > 0) {
+            ray_t* c = ray_list_new(2);
+            if (c && !RAY_IS_ERR(c)) c = ray_list_append_take(c, fc->agg_vf);
+            if (c && !RAY_IS_ERR(c)) c = ray_list_append_take(c, e);
+            return c ? c : ray_error("oom", NULL);
+        }
     }
     ray_t** el = (ray_t**)ray_data(e);
     ray_t* out = NULL;
@@ -56882,6 +56932,15 @@ by_dict_done:
                 if (kid == from_id || kid == where_id || kid == by_id || kid == take_id || kid == asc_id || kid == desc_id || kid == nearest_id) continue;
                 bool is_text_proj = false;
                 for (int t = 0; t < n_text_proj && !is_text_proj; t++) is_text_proj = text_proj[t] == kid;
+                /* under where:, a concat of operands that read no row, of
+                 * a length neither one nor the table's, is the evaluator's:
+                 * the vector it makes, whole, as the direct call and as
+                 * except of the same operands, where the planner's one
+                 * constant would be read against the kept rows (#2621) */
+                if (RAY_UNLIKELY(where_expr != NULL) && select_where_concat_whole(dict_elems[i + 1], g->table)) {
+                    use_eval_fallback = 1;
+                    break;
+                }
                 ray_op_t* cop = is_text_proj ? ray_scan_sym(g, kid)   /* evaluated per symbol above */
                                              : compile_expr_dag(g, dict_elems[i + 1]);
                 /* A sort key that names an output, not a source column, is
