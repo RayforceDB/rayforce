@@ -64548,8 +64548,9 @@ static ray_t* normalize_parted_insert_rows(ray_t* tbl,
             ray_t* item = ((ray_t**)ray_data(dvals))[found];
             ray_col_meta_t wm;
             ray_table_col_meta_idx(tbl, c, &wm);             /* validated wrapper */
-            if (RAY_PARTED_BASETYPE(wm.type) == RAY_LIST &&
-                item && item->type == RAY_LIST) {
+            /* one cell whatever the value is, as the list form above and a
+             * flat table's dict insert */
+            if (RAY_PARTED_BASETYPE(wm.type) == RAY_LIST && item) {
                 ray_t* one = ray_list_new(1);
                 if (!one || RAY_IS_ERR(one)) {
                     ray_release(vals);
