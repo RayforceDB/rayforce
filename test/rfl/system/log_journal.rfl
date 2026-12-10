@@ -123,7 +123,7 @@
 ;; must exit with rc=2 — main.c special-cases badtail with that code
 ;; so a supervisor can distinguish it from any other startup failure.
 (.sys.exec "truncate -s -4 /tmp/rftest_journal.log")
-(.sys.exec "./rayforce -l /tmp/rftest_journal -p $(test/serve.sh --port) </dev/null >/dev/null 2>&1; test $? -eq 2") -- 0
+(.sys.exec "./rayforce -l /tmp/rftest_journal -p 0 </dev/null >/dev/null 2>&1; test $? -eq 2") -- 0
 
 ;; ── teardown ────────────────────────────────────────────────────────
 (.sys.exec "rm -f /tmp/rftest_journal*; rm -rf /tmp/rfl_jsrv")

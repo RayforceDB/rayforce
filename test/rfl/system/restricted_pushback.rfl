@@ -17,7 +17,7 @@
 (.sys.exec "test/serve.sh /tmp/rftest_pushback/peer /tmp/rftest_pushback/peer.rfl") -- 0
 (write "/tmp/rftest_pushback/server.rfl" (concat "(set peer (.ipc.open \"127.0.0.1:" (concat (trim (read "/tmp/rftest_pushback/peer/port")) "\"))\n(set r (do (let v 1) (try (.ipc.send peer \"(rebind)\") (fn [e] 0)) v))\n(set w (try (.ipc.send peer \"(own)\") (fn [e] -1)))\n(write \"/tmp/rftest_pushback/out\" (format \"% %\" r w))\n(exit 0)\n")))
 
-(.sys.exec "./rayforce -p $(test/serve.sh --port) -U pw /tmp/rftest_pushback/server.rfl </dev/null >/dev/null 2>&1") -- 0
+(.sys.exec "./rayforce -p 0 -U pw /tmp/rftest_pushback/server.rfl </dev/null >/dev/null 2>&1") -- 0
 (.sys.exec "grep -qx '1 6' /tmp/rftest_pushback/out") -- 0
 
 (.sys.exec "test/serve.sh --stop /tmp/rftest_pushback/peer") -- 0

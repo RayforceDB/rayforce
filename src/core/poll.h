@@ -161,6 +161,12 @@ struct ray_selector {
      * until the peer's last TCP frame (core/ipc.c, XP_SWITCHED) has come.
      * Bytes the peer puts on the transport meanwhile wait in it. */
     bool             rx_on_sock;
+    /* A TCP listener the runtime opened (ray_ipc_listen_at), marked when it
+     * is registered: an accepted connection is never one.  Whether a
+     * socket listens is read from this mark, not asked of the socket:
+     * macOS refuses SO_ACCEPTCONN, and a socket's state alone does not
+     * tell a listener from a connection being made or one reset. */
+    bool             listener;
     /* Being deregistered: its close_fn runs, and what that calls still finds
      * the selector in the table.  `gone` once it was deregistered again
      * meanwhile (a write or a read on it failed): ray_poll_get no longer

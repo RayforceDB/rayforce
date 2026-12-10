@@ -21,7 +21,7 @@
 ;; input: an unknown option, a failed startup script of a server (its path
 ;; holds ESC), and an unknown REPL command.  Escaped, none passes raw.
 (.sys.exec "./rayforce \"$(printf '%s\\033x' --bad)\" > /tmp/rftest_repl_esc/o1 2>&1; grep -F -q \"error: unknown option '--bad\\033x'\" /tmp/rftest_repl_esc/o1") -- 0
-(.sys.exec "f=$(printf '/tmp/rftest_repl_esc/st\\033x.rfl'); printf '(+ 1 (quote a))\\n' > \"$f\"; ./rayforce -p $(test/serve.sh --port) \"$f\" </dev/null > /tmp/rftest_repl_esc/o2 2>&1; grep -F -q 'st\\033x.rfl failed; closing listener' /tmp/rftest_repl_esc/o2") -- 0
+(.sys.exec "f=$(printf '/tmp/rftest_repl_esc/st\\033x.rfl'); printf '(+ 1 (quote a))\\n' > \"$f\"; ./rayforce -p 0 \"$f\" </dev/null > /tmp/rftest_repl_esc/o2 2>&1; grep -F -q 'st\\033x.rfl failed; closing listener' /tmp/rftest_repl_esc/o2") -- 0
 (.sys.exec "printf ':zz\\033x\\n' | ./rayforce > /tmp/rftest_repl_esc/o3 2>&1; grep -F -q 'Unknown command: :zz\\033x.' /tmp/rftest_repl_esc/o3") -- 0
 ;; A long path with nothing to escape prints whole, as before.  main.c's
 ;; line with a 3000-byte base; the journal's own line with a base of 1008

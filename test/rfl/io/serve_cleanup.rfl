@@ -1,4 +1,4 @@
-;; @requires: posix  (test/serve.sh: bash, kill, ss or lsof)
+;; @requires: posix  (test/serve.sh: bash, kill, ps)
 ;; test/serve.sh starts the servers of the IPC tests (#1140).  A test stops at
 ;; its first failing assertion and a run can be interrupted, so the stop at the
 ;; end of a test file is not what keeps a server from outliving it: the server,
@@ -11,10 +11,14 @@
 (.sys.exec "test/serve.sh --owner $(cat /tmp/rfl_serve_cleanup/owner) /tmp/rfl_serve_cleanup/a") -- 0
 (.sys.exec "sleep 120 </dev/null >/dev/null 2>&1 & echo $! > /tmp/rfl_serve_cleanup/helper; test/serve.sh --owner $(cat /tmp/rfl_serve_cleanup/owner) --tie $! /tmp/rfl_serve_cleanup") -- 0
 
-;; the server is up, and it is the one on the port it wrote
+;; the server is up, and it is the one on the port it wrote: the port the
+;; kernel gave its -p 0 listener, which it reports in (.sys.listeners)
 (.sys.exec "kill -0 $(cat /tmp/rfl_serve_cleanup/a/pid)") -- 0
-(set h (.ipc.open (format "127.0.0.1:%" (trim (read "/tmp/rfl_serve_cleanup/a/port")))))
+(set aport (as 'i64 (trim (read "/tmp/rfl_serve_cleanup/a/port"))))
+(set h (.ipc.open (format "127.0.0.1:%" aport)))
 (.ipc.send h "(+ 1 2)") -- 3
+(.ipc.send h "(at (.sys.listeners) 'port)") -- (enlist aport)
+(.ipc.send h "(at (.sys.listeners) 'host)") -- ["0.0.0.0"]
 (.ipc.close h)
 
 ;; the owner goes: the server and the helper follow, the files are removed
@@ -41,29 +45,15 @@
 ;; started without --stop in between) keeps its files
 (.sys.exec "D=/tmp/rfl_serve_cleanup/e; test/serve.sh $D || exit 1; P=$(cat $D/pid); W=$(head -n 1 $D/watch); echo 1 > $D/pid; kill $P; for i in $(seq 100); do kill -0 $W 2>/dev/null || break; sleep 0.1; done; ! kill -0 $W 2>/dev/null && [ -e $D/pid ] && [ -e $D/port ] && [ -e $D/start ]") -- 0
 
-;; a port --port draws is reserved for the process that asked for it: while
-;; that process lives no other draw has it, a server's included, so two
-;; workers never get one port; once the process is gone the port is drawn
-;; again, whatever a draw killed half-way left (an older or newer
-;; reservation naming a gone process, a stray directory).  RAY_SERVE_PORTS
-;; narrows the draw to 16 ports, which o1 draws up; RAY_SERVE_PORTS_DIR keeps
-;; the reservations to this test.  o1 and o2 go on every exit.
-(.sys.exec "D=/tmp/rfl_serve_cleanup/r; rm -rf $D; mkdir -p $D; export RAY_SERVE_PORTS_DIR=$D/ports RAY_SERVE_PORTS=4400-4415; sleep 120 </dev/null >/dev/null 2>&1 & o1=$!; sleep 120 </dev/null >/dev/null 2>&1 & o2=$!; trap 'kill $o1 $o2 2>/dev/null' EXIT; touch $D/held $D/held2; for i in $(seq 17); do test/serve.sh --owner $o1 --port >> $D/held || break; done; n=$(wc -l < $D/held); [ $n -ge 1 ] && [ $n -le 16 ] && [ $(sort -u $D/held | wc -l) -eq $n ] || exit 10; for i in $(seq 17); do test/serve.sh --owner $o2 --port >> $D/held2 || break; done; [ $(sort $D/held $D/held2 | uniq -d | wc -l) -eq 0 ] || exit 11; test/serve.sh --owner $o2 $D/s && exit 12; kill $o1; wait $o1 2>/dev/null; P=$(test/serve.sh --owner $o2 --port) && grep -qx $P $D/held || exit 13; [ $n -ge 2 ] || exit 0; Q=$(grep -vx $P $D/held | head -n 1); mkdir $D/ports/$Q.reap; ln -s '1,Thu Jan  1 00:00:00 1970,1' $D/ports/$Q/7; ln -s '1,Thu Jan  1 00:00:00 1970,1' $D/ports/$Q/3; [ $(RAY_SERVE_PORTS=$Q-$Q test/serve.sh --owner $o2 --port) = $Q ] || exit 14") -- 0
+;; a server that cannot listen is not waited for: serve.sh fails and leaves
+;; no files naming it
+(.sys.exec "D=/tmp/rfl_serve_cleanup/f; test/serve.sh $D -p '[::zz]:0' && exit 1; [ ! -e $D/port ] && [ ! -e $D/pid ] && grep -q 'failed to listen on \\[::zz\\]:0' $D/server.log") -- 0
 
-;; a draw held up between reading a port's newest reservation and making
-;; the next one (here its process check, ps, waits for go) can make that one
-;; after another draw (b) made it and a third (c) took the port over from it
-;; and removed it: it lands below c's, and the draw must not take the port.
-;; o0 leaves a reservation of a gone process on a port of the 16.
-(.sys.exec "D=/tmp/rfl_serve_cleanup/aba; rm -rf $D; mkdir -p $D/bin; export RAY_SERVE_PORTS_DIR=$D/ports; sleep 120 </dev/null >/dev/null 2>&1 & o0=$!; sleep 120 </dev/null >/dev/null 2>&1 & oa=$!; sleep 120 </dev/null >/dev/null 2>&1 & ob=$!; sleep 120 </dev/null >/dev/null 2>&1 & oc=$!; trap 'kill $o0 $oa $ob $oc 2>/dev/null' EXIT; P=$(RAY_SERVE_PORTS=4400-4415 test/serve.sh --owner $o0 --port) || exit 1; kill $o0; wait $o0 2>/dev/null; export RAY_SERVE_PORTS=$P-$P; printf '#!/bin/sh\nn=$(cat %s/n 2>/dev/null || echo 0); n=$((n + 1)); echo $n > %s/n\nif [ $n -eq 2 ]; then : > %s/stalled; i=0; while [ ! -e %s/go ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done; fi\nexec %s \"$@\"\n' $D $D $D $D $(command -v ps) > $D/bin/ps; chmod +x $D/bin/ps; (PATH=$D/bin:$PATH test/serve.sh --owner $oa --port > $D/a; echo $? > $D/arc) & a=$!; i=0; while [ ! -e $D/stalled ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done; [ -e $D/stalled ] || exit 20; test/serve.sh --owner $ob --port > /dev/null || exit 21; kill $ob; wait $ob 2>/dev/null; test/serve.sh --owner $oc --port > /dev/null || exit 22; : > $D/go; wait $a; [ $(cat $D/arc) -ne 0 ] || exit 23") -- 0
-
-;; where no reservation can be made, a draw says why instead of failing quietly
-(.sys.exec "D=/tmp/rfl_serve_cleanup/r; : > $D/notadir; export RAY_SERVE_PORTS_DIR=$D/notadir; test/serve.sh --port 2> $D/err1 && exit 1; test/serve.sh $D/s2 2> $D/err2 && exit 2; grep -q 'notadir is not a directory' $D/err1 && grep -q 'notadir is not a directory' $D/err2") -- 0
-
-;; draws lie outside the range the kernel takes outgoing connections' local
-;; ports from (unless that range leaves no room): no client socket, open or in
-;; TIME_WAIT, holds one when the test binds it
-(.sys.exec "D=/tmp/rfl_serve_cleanup/x; rm -rf $D; mkdir -p $D; export RAY_SERVE_PORTS_DIR=$D/ports; if [ -r /proc/sys/net/ipv4/ip_local_port_range ]; then set -- $(cat /proc/sys/net/ipv4/ip_local_port_range); a=$1 b=$2; else a=$(sysctl -n net.inet.ip.portrange.first) b=$(sysctl -n net.inet.ip.portrange.last); fi; [ $((a - 1024 + 65535 - b)) -lt 1024 ] && exit 0; for i in $(seq 32); do P=$(test/serve.sh --port) || exit 1; [ $P -lt $a ] || [ $P -gt $b ] || exit 2; done") -- 0
+;; --port draws lie outside the range the kernel takes servers' ports and
+;; outgoing connections' local ports from (unless that range leaves no room):
+;; no server of the tests and no client socket comes to hold one a test
+;; expects a refused connect on
+(.sys.exec "D=/tmp/rfl_serve_cleanup/x; rm -rf $D; mkdir -p $D; if [ -r /proc/sys/net/ipv4/ip_local_port_range ]; then set -- $(cat /proc/sys/net/ipv4/ip_local_port_range); a=$1 b=$2; else a=$(sysctl -n net.inet.ip.portrange.first) b=$(sysctl -n net.inet.ip.portrange.last); fi; [ $((a - 1024 + 65535 - b)) -lt 1024 ] && exit 0; for i in $(seq 32); do P=$(test/serve.sh --port) || exit 1; [ $P -lt $a ] || [ $P -gt $b ] || exit 2; done") -- 0
 
 ;; owner2 is the one process still running (the others were waited for above)
 (.sys.exec "D=/tmp/rfl_serve_cleanup; kill $(cat $D/owner2) 2>/dev/null; rm -rf $D; exit 0") -- 0

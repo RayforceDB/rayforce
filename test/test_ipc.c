@@ -254,6 +254,163 @@ static test_result_t test_ipc_listen_bind_addr(void) {
     PASS();
 }
 
+/* ray_poll_listener_port names the port the kernel gave a port-0 listener,
+ * and nothing for an id that is not a TCP listener: an accepted connection,
+ * a free slot.  ray_poll_listener_close stops accepting: the port refuses,
+ * and the connection it accepted before is still served. */
+static test_result_t test_ipc_listener_port_close(void) {
+    ray_poll_t* poll = ray_poll_create();
+    TEST_ASSERT_NOT_NULL(poll);
+    int64_t id = ray_ipc_listen_at(poll, "127.0.0.1", 0);
+    TEST_ASSERT((id) >= (0), "loopback bind on port 0");
+    int port = ray_poll_listener_port(poll, id);
+    TEST_ASSERT(port > 0, "the kernel's port is read back");
+    TEST_ASSERT_EQ_I(port, ray_test_listen_port((ray_sock_t)ray_poll_get(poll, id)->fd));
+    TEST_ASSERT_EQ_I(ray_poll_listener_port(poll, -1), -1);
+    TEST_ASSERT_EQ_I(ray_poll_listener_port(poll, 1000000), -1);
+    TEST_ASSERT_EQ_I(ray_poll_listener_port(NULL, id), -1);
+
+    /* a client, accepted by the poll */
+    ray_sock_t c = ray_sock_connect("127.0.0.1", (uint16_t)port, 2000);
+    TEST_ASSERT(c != RAY_INVALID_SOCK, "client connects");
+    int64_t conn = -1;
+    for (int i = 0; i < 100 && conn < 0; i++) {
+        ray_poll_run_for(poll, 20);
+        for (uint32_t k = 0; k < poll->n_sels; k++)
+            if ((int64_t)k != id && poll->sels[k] && poll->sels[k]->data) conn = k;
+    }
+    if (conn < 0) { ray_sock_close(c); ray_poll_destroy(poll); }
+    TEST_ASSERT((conn) >= (0), "connection accepted");
+    TEST_ASSERT_EQ_I(ray_poll_listener_port(poll, conn), -1);
+    /* closing a connection's id as a listener leaves it as it is */
+    ray_poll_listener_close(poll, conn);
+    TEST_ASSERT_NOT_NULL(ray_poll_get(poll, conn));
+
+    ray_poll_listener_close(poll, id);
+    TEST_ASSERT_NULL(ray_poll_get(poll, id));
+    TEST_ASSERT_EQ_I(ray_poll_listener_port(poll, id), -1);
+    /* the accepted connection still answers its handshake */
+    uint8_t hs[2] = { 4, 0 }, ver = 0;
+    TEST_ASSERT_EQ_I(ray_sock_send(c, hs, sizeof hs), 2);
+    for (int i = 0; i < 10; i++) ray_poll_run_for(poll, 20);
+    TEST_ASSERT_EQ_I(ray_sock_recv(c, &ver, 1), 1);
+    TEST_ASSERT_NOT_NULL(ray_poll_get(poll, conn));
+    ray_sock_close(c);
+    /* and the port is no longer listened on */
+    ray_sock_t again = ray_sock_connect("127.0.0.1", (uint16_t)port, 500);
+    if (again != RAY_INVALID_SOCK) ray_sock_close(again);
+    TEST_ASSERT(again == RAY_INVALID_SOCK, "a closed listener refuses");
+
+    ray_poll_destroy(poll);
+    PASS();
+}
+
+/* Whether a TCP socket can be bound to ::1 here, asked of the system
+ * directly rather than of the code under test. */
+static bool host_has_ipv6_loopback(void) {
+    ray_sock_t s = (ray_sock_t)socket(AF_INET6, SOCK_STREAM, 0);
+    if (s == RAY_INVALID_SOCK) return false;
+    struct sockaddr_in6 a;
+    memset(&a, 0, sizeof a);
+    a.sin6_family = AF_INET6;
+    a.sin6_addr   = in6addr_loopback;
+    bool ok = bind(s, (struct sockaddr*)&a, sizeof a) == 0;
+    ray_sock_close(s);
+    return ok;
+}
+
+/* An IPv6 literal listens on IPv6 alone (IPV6_V6ONLY), "::" too, and its
+ * address reads back as text.  A host without ::1 skips. */
+static test_result_t test_ipc_listen_ipv6(void) {
+    if (!host_has_ipv6_loopback()) SKIP("no IPv6 loopback (::1) here");
+    ray_poll_t* poll = ray_poll_create();
+    TEST_ASSERT_NOT_NULL(poll);
+    errno = 0;
+    TEST_ASSERT((ray_ipc_listen_at(poll, "::zz", 0)) < (0), "bad IPv6 literal refused");
+    TEST_ASSERT_EQ_I(errno, EINVAL);
+    int64_t id = ray_ipc_listen_at(poll, "::1", 0);
+    if (id < 0) ray_poll_destroy(poll);
+    TEST_ASSERT((id) >= (0), "listens on ::1");
+    ray_sock_t fd = (ray_sock_t)ray_poll_get(poll, id)->fd;
+    char host[64] = "";
+    int port = ray_sock_listen_name(fd, host, sizeof host);
+    TEST_ASSERT(port > 0, "the kernel's port on ::1");
+    TEST_ASSERT_EQ_I(port, ray_poll_listener_port(poll, id));
+    TEST_ASSERT_STR_EQ(host, "::1");
+    int only = 0;
+    socklen_t olen = (socklen_t)sizeof only;
+    TEST_ASSERT_EQ_I(getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (char*)&only, &olen), 0);
+    TEST_ASSERT_TRUE(only != 0);
+    int64_t any = ray_ipc_listen_at(poll, "::", 0);
+    TEST_ASSERT((any) >= (0), "\"::\" binds");
+    only = 0;
+    olen = (socklen_t)sizeof only;
+    TEST_ASSERT_EQ_I(getsockopt((ray_sock_t)ray_poll_get(poll, any)->fd, IPPROTO_IPV6, IPV6_V6ONLY,
+                                (char*)&only, &olen), 0);
+    TEST_ASSERT_TRUE(only != 0);
+    ray_sock_t c = ray_sock_connect("::1", (uint16_t)port, 2000);
+    TEST_ASSERT(c != RAY_INVALID_SOCK, "a client reaches ::1");
+    ray_sock_close(c);
+    ray_poll_destroy(poll);
+    PASS();
+}
+
+#ifndef RAY_OS_WINDOWS
+/* A listener of our own on an IPv6 address (IPV6_V6ONLY, SO_REUSEADDR as
+ * most servers set it) and a port the kernel picks.  Its fd, or -1. */
+static int raw_v6_listener(const struct in6_addr* addr, uint16_t* port) {
+    int fd = socket(AF_INET6, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes));
+    struct sockaddr_in6 sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin6_family = AF_INET6;
+    sa.sin6_addr   = *addr;
+    socklen_t alen = sizeof(sa);
+    if (bind(fd, (struct sockaddr*)&sa, sizeof(sa)) < 0 || listen(fd, 8) < 0 ||
+        getsockname(fd, (struct sockaddr*)&sa, &alen) < 0) {
+        close(fd);
+        return -1;
+    }
+    *port = ntohs(sa.sin6_port);
+    return fd;
+}
+#endif
+
+/* The overlap rule of an IPv4 listen holds for IPv6 (#2612): ::1 on a port
+ * another socket listens on through "::" is in use, and "::" on a port ::1
+ * listens on, on every OS (on macOS through sock_bind_listener's probes). */
+static test_result_t test_ipc_listen_ipv6_overlap(void) {
+#ifdef RAY_OS_WINDOWS
+    SKIP("POSIX sockets");
+#else
+    if (!host_has_ipv6_loopback()) SKIP("no IPv6 loopback (::1) here");
+    uint16_t port = 0;
+    int raw = raw_v6_listener(&in6addr_any, &port);
+    TEST_ASSERT(raw >= 0, ":: listener");
+    errno = 0;
+    ray_sock_t srv = ray_sock_listen_at("::1", port);
+    int err = errno;
+    if (srv != RAY_INVALID_SOCK) ray_sock_close(srv);
+    close(raw);
+    TEST_ASSERT(srv == RAY_INVALID_SOCK, "::1 bound under a :: listener");
+    TEST_ASSERT_EQ_I(err, EADDRINUSE);
+
+    raw = raw_v6_listener(&in6addr_loopback, &port);
+    TEST_ASSERT(raw >= 0, "::1 listener");
+    errno = 0;
+    srv = ray_sock_listen_at("::", port);
+    err = errno;
+    if (srv != RAY_INVALID_SOCK) ray_sock_close(srv);
+    close(raw);
+    TEST_ASSERT(srv == RAY_INVALID_SOCK, ":: bound under a ::1 listener");
+    TEST_ASSERT_EQ_I(err, EADDRINUSE);
+    PASS();
+#endif
+}
+
 /* ---- test_ipc_send_verbose ----------------------------------------------- */
 /*
  * Exercise ray_ipc_send_verbose — covers the entire function (lines 1212-1274)
@@ -5068,9 +5225,10 @@ static test_result_t test_ipc_outbound_close_hook(void) { SKIP("test/serve.sh ne
  * a shell between the two need not hand the mask on (on Linux it does not),
  * and then the server would not be in the state under test.  Between fork
  * and exec the child only sets its mask, checks it took, and points its
- * output at dir/server.log.  The port comes from `serve.sh --port`, and
- * `serve.sh --tie` stops the server if this test dies first.  The port, and
- * the pid in *pid_out; 0 when it did not come up. */
+ * output at dir/server.log.  The server listens on -p 0, a port the kernel
+ * gives it, and names it there ("listening on *:PORT"); `serve.sh --tie`
+ * stops it if this test dies first.  The port, and the pid in *pid_out; 0
+ * when it did not come up. */
 static uint16_t serve_server_urg_blocked(const char* dir, pid_t* pid_out) {
     *pid_out = -1;
     /* log has room for any path plus its suffix, and cmd for the path plus
@@ -5080,42 +5238,45 @@ static uint16_t serve_server_urg_blocked(const char* dir, pid_t* pid_out) {
     ray_test_rm_rf(path);
     if (ray_test_mkdir_p(path) != 0) return 0;
     TEST_PATHF(log, "%s/server.log", path);
-    for (int attempt = 0; attempt < 5; attempt++) {
-        FILE* pf = popen("test/serve.sh --port", "r");
+    pid_t pid = fork();
+    if (pid < 0) return 0;
+    if (pid == 0) {
+        sigset_t urg, now;
+        sigemptyset(&urg);
+        sigaddset(&urg, SIGURG);
+        sigprocmask(SIG_BLOCK, &urg, NULL);
+        sigprocmask(SIG_BLOCK, NULL, &now);
+        if (!sigismember(&now, SIGURG)) _exit(97);
+        int in = open("/dev/null", O_RDONLY);
+        int out = open(log, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (in >= 0) dup2(in, STDIN_FILENO);
+        if (out >= 0) { dup2(out, STDOUT_FILENO); dup2(out, STDERR_FILENO); }
+        execl("./rayforce", "./rayforce", "-p", "0", (char*)NULL);
+        _exit(127);
+    }
+    TEST_PATHF(cmd, "test/serve.sh --tie %ld %s", (long)pid, path);
+    if (system(cmd) != 0) { /* the kill below still stops it */ }
+    /* Up once the log names its port and the port answers; gone (the mask
+     * did not take) and it never will. */
+    for (int i = 0; i < 400; i++) {
+        int st;
+        if (waitpid(pid, &st, WNOHANG) == pid) return 0;
         unsigned port = 0;
-        if (pf) { if (fscanf(pf, "%u", &port) != 1) port = 0; pclose(pf); }
-        if (!port) continue;
-        char portstr[16];
-        snprintf(portstr, sizeof portstr, "%u", port);
-        pid_t pid = fork();
-        if (pid < 0) return 0;
-        if (pid == 0) {
-            sigset_t urg, now;
-            sigemptyset(&urg);
-            sigaddset(&urg, SIGURG);
-            sigprocmask(SIG_BLOCK, &urg, NULL);
-            sigprocmask(SIG_BLOCK, NULL, &now);
-            if (!sigismember(&now, SIGURG)) _exit(97);
-            int in = open("/dev/null", O_RDONLY);
-            int out = open(log, O_WRONLY | O_CREAT | O_APPEND, 0644);
-            if (in >= 0) dup2(in, STDIN_FILENO);
-            if (out >= 0) { dup2(out, STDOUT_FILENO); dup2(out, STDERR_FILENO); }
-            execl("./rayforce", "./rayforce", "-p", portstr, (char*)NULL);
-            _exit(127);
+        FILE* f = fopen(log, "r");
+        if (f) {
+            char line[256];
+            while (!port && fgets(line, sizeof line, f))
+                if (!strchr(line, '\n') || sscanf(line, "listening on *:%u", &port) != 1) port = 0;
+            fclose(f);
         }
-        TEST_PATHF(cmd, "test/serve.sh --tie %ld %s", (long)pid, path);
-        if (system(cmd) != 0) { /* the kill below still stops it */ }
-        /* Up once it answers the handshake; gone (the port was taken
-         * meanwhile, or the mask did not take) and another port is tried. */
-        for (int i = 0; i < 200; i++) {
-            int st;
-            if (waitpid(pid, &st, WNOHANG) == pid) { pid = -1; break; }
+        if (port) {
             ray_sock_t k = ray_sock_connect("127.0.0.1", (uint16_t)port, 200);
             if (k != RAY_INVALID_SOCK) { ray_sock_close(k); *pid_out = pid; return (uint16_t)port; }
-            sleep_ms(25);
         }
-        if (pid > 0) { kill(pid, SIGKILL); waitpid(pid, NULL, 0); }
+        sleep_ms(25);
     }
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
     return 0;
 }
 
@@ -6713,6 +6874,9 @@ const test_entry_t ipc_entries[] = {
     { "ipc/sigurg_keeps_errno",         test_ipc_sigurg_keeps_errno,             ipc_setup, ipc_teardown },
     { "ipc/cancel_outer_byte_at_nested_start", test_ipc_cancel_outer_byte_at_nested_start, ipc_setup, ipc_teardown },
     { "ipc/listen_bind_addr",           test_ipc_listen_bind_addr,               ipc_setup, ipc_teardown },
+    { "ipc/listener_port_close",        test_ipc_listener_port_close,            ipc_setup, ipc_teardown },
+    { "ipc/listen_ipv6",                test_ipc_listen_ipv6,                    ipc_setup, ipc_teardown },
+    { "ipc/listen_ipv6_overlap",        test_ipc_listen_ipv6_overlap,            ipc_setup, ipc_teardown },
     { "ipc/send_verbose",               test_ipc_send_verbose,                   ipc_setup, ipc_teardown },
     { "ipc/send_verbose_captures",      test_ipc_send_verbose_captures_output,   ipc_setup, ipc_teardown },
     { "ipc/eval_non_string_msg",        test_ipc_eval_non_string_msg,            ipc_setup, ipc_teardown },

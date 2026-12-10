@@ -192,8 +192,8 @@ static inline void ray_test_server_stop(ray_test_server_t* s) {
  * A runtime has one evaluating thread, so a test whose client evaluates too
  * (hooks, updates) takes its server from here (#2352, #2357). */
 #if !defined(RAY_OS_WINDOWS)
-/* A ./rayforce server on a free port of its own, through test/serve.sh (as
- * the .rfl tests start theirs, #1140): `dir` (a "/tmp/..." path, moved under
+/* A ./rayforce server on a port the kernel gives it, through test/serve.sh
+ * (as the .rfl tests start theirs, #1140): `dir` (a "/tmp/..." path, moved under
  * this process's root) receives its port and pid, and its watchdog stops it
  * if this process ends first.  The port, or 0 when it did not come up.
  * `opts` are serve.sh's own (--listen), `args` the server's. */
