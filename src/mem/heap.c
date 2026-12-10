@@ -3150,11 +3150,20 @@ ray_t* ray_alloc_copy(ray_t* v) {
     ray_t* copy = ray_alloc(data_size);
     if (!copy) return NULL;
 
-    uint8_t new_order = copy->order;
-    uint8_t new_mmod  = copy->mmod;
-    memcpy(copy, v, 32 + data_size);
-    copy->mmod  = new_mmod;
-    copy->order = new_order;
+    /* The header is copied around v's rc word, never through it: the other
+     * holders of a block shared across threads move its count atomically
+     * while this copy runs, and a plain read of it is a data race.  mmod
+     * and order stay the new block's own (allocator metadata). */
+    memcpy(copy->aux, v->aux, sizeof copy->aux);
+    copy->type  = v->type;
+    copy->attrs = v->attrs;
+    _Static_assert(offsetof(ray_t, mmod) == sizeof(((ray_t*)0)->aux) &&
+                   offsetof(ray_t, rc) == offsetof(ray_t, attrs) + 1 &&
+                   offsetof(ray_t, len) == offsetof(ray_t, rc) + sizeof(uint32_t) &&
+                   offsetof(ray_t, data) == offsetof(ray_t, len) + sizeof(int64_t),
+                   "the header copy skips exactly mmod, order and rc");
+    memcpy((char*)copy + offsetof(ray_t, len), (const char*)v + offsetof(ray_t, len),
+           sizeof copy->len + data_size);
     if (RAY_UNLIKELY(ray_rc_sync))
         ray_atomic_store(&copy->rc, 1);
     else
