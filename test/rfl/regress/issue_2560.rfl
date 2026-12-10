@@ -37,12 +37,12 @@
 (set hdd (fn [zz] (+ zz d.dd)))
 (at (select {r: (hdd v) from: t}) 'r) -- [3 4 5 6]
 
-;; a segment named like a parameter or a let of the helper's body: not
-;; read as a member, so the helper is called row by row, as before (#2574)
+;; a segment named like a parameter or a let of the helper's body, where
+;; the head holds a member of that name: the member, read once (#2574)
 (set hpa (fn [a] (+ a T2.a)))
 (set hla (fn [zz] (let a count) (+ zz T2.a)))
-(at (select {r: (hpa v) from: t}) 'r) -- (list [11 21 31 41] [12 22 32 42] [13 23 33 43] [14 24 34 44])
-(at (select {r: (hla v) from: t}) 'r) -- (list [11 21 31 41] [12 22 32 42] [13 23 33 43] [14 24 34 44])
+(at (select {r: (hpa v) from: t}) 'r) -- (hpa [1 2 3 4])
+(at (select {r: (hla v) from: t}) 'r) -- (hla [1 2 3 4])
 (hpa [1 2 3 4]) -- [11 22 33 44]
 
 ;; a dotted name outside a lambda is read as before, beside a helper the
@@ -50,7 +50,9 @@
 ;; read as its inlined text
 (at (select {r: ((fn [zz] (+ zz T2.a)) v) from: t}) 'r) -- (list [11 21 31 41] [12 22 32 42] [13 23 33 43] [14 24 34 44])
 (at (select {r: ((fn [zz] (let q T2) (+ zz q.a)) v) from: t}) 'r) -- (list [11 21 31 41] [12 22 32 42] [13 23 33 43] [14 24 34 44])
-(at (select {r: ((fn [a] (+ a T2.a)) v) from: t}) 'r) -- (list [11 21 31 41] [12 22 32 42] [13 23 33 43] [14 24 34 44])
+;; a parameter named like the member is not inlined: called once, as the
+;; direct call ((fn [a] (+ a T2.a)) [1 2 3 4]) gives (#2574)
+(at (select {r: ((fn [a] (+ a T2.a)) v) from: t}) 'r) -- [11 22 33 44]
 (set hz (fn [zz] (let y (* zz 2)) (if (> (count zz) 0) y 0)))
 (at (select {r: (+ (hz v) T2.a) from: t}) 'r) -- (list [12 22 32 42] [14 24 34 44] [16 26 36 46] [18 28 38 48])
 (select {r: (+ (hz v) T2.a) from: t by: k}) !- length
@@ -61,9 +63,10 @@
 (at (select {r: ((fn [zz] (let w (+ zz T2.a)) (enlist w)) v) from: t}) 'r) -- (list [11 22 33 44])
 (at (select {r: (he v) from: t}) 'r) -- (at (select {r: ((fn [zz] (let w (+ zz (at T2 'a))) (enlist w)) v) from: t}) 'r)
 (he [1 2 3 4]) -- (list [11 22 33 44])
-;; in place too, a segment named like its parameter or let: as before
-(at (select {r: ((fn [a] (let w (+ a T2.a)) (enlist w)) v) from: t}) 'r) -- (list (list [11 21 31 41]) (list [12 22 32 42]) (list [13 23 33 43]) (list [14 24 34 44]))
-(at (select {r: ((fn [zz] (let a count) (let w (+ zz T2.a)) (enlist w)) v) from: t}) 'r) -- (list (list [11 21 31 41]) (list [12 22 32 42]) (list [13 23 33 43]) (list [14 24 34 44]))
+;; in place too, a segment named like its parameter or let, where the
+;; head holds a member of that name: the member, once (#2574)
+(at (select {r: ((fn [a] (let w (+ a T2.a)) (enlist w)) v) from: t}) 'r) -- (list [11 22 33 44])
+(at (select {r: ((fn [zz] (let a count) (let w (+ zz T2.a)) (enlist w)) v) from: t}) 'r) -- (list [11 22 33 44])
 ;; a helper whose first statement is the bare name fn: its statements, not
 ;; a lambda written in place
 (set hf (fn [zz] fn (let q T2) (+ zz q.a)))
