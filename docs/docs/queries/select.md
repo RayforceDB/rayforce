@@ -1333,6 +1333,17 @@ a column of indexes), and an aggregate inside a call such as
   `(fn [x] (- x (fold + x)))` or one returning a name a nested `let` binds,
   gives the column its direct call gives, never one cell holding that
   vector, and so does the same lambda written in place ([#2497](https://github.com/RayforceDB/rayforce/issues/2497));
+  in a named helper's body a dotted name that reads members is the `at` it
+  spells, so `(fn [x] (let q T2) (+ x q.a))` gives the column its direct
+  call gives, as `(fn [x] (let q T2) (+ x (at q 'a)))` does, and so does
+  `(fn [x] (+ x T2.a))` ([#2560](https://github.com/RayforceDB/rayforce/issues/2560)).
+  The walk of a dotted name reads the container's member first and calls
+  a function of that name only when there is no such member, so `P.count`
+  over a table with a `count` column is that column.  A helper whose
+  dotted name has a segment past the first named like a global function,
+  or a parameter or `let` of its body, or that ends in an accessor such as
+  `T2.a.neg`, keeps the row-by-row call in a keyless select
+  ([#2574](https://github.com/RayforceDB/rayforce/issues/2574));
   over no rows the output has no rows, as before;
 - `update` with `by:`, the group, its answer written back to its rows;
   `update` with `where:`, the kept rows, written back to them.
