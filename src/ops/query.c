@@ -11393,8 +11393,13 @@ typedef struct { int64_t names[WV_MAX_NAMES]; bool d[WV_MAX_NAMES], r[WV_MAX_NAM
  * the direct call binds it when it takes that arm, and a name one arm of
  * the if derives stays derived, whatever the order of the arms (#2509).  An `if` on the
  * rows chooses per element, and a `let` in its arm binds nothing past it. */
+/* `dead`: `e` is in an arm the literal tests of an if (true or false)
+ * never take (#2531). */
+static bool wv_lit_bool(ray_t* t, bool v) {
+    return t && t->type == -RAY_BOOL && !(t->attrs & ATTR_QUOTED) && (t->b8 != 0) == v;
+}
 static bool wv_drop_nested_in(ray_t* e, wv_scope_t* sc, bool skip_top, int depth, bool as, bool in_do, bool arm,
-                              wv_arm_group_t* ag) {
+                              wv_arm_group_t* ag, bool dead) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > WV_MAX_DEPTH) return true;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
@@ -11407,10 +11412,17 @@ static bool wv_drop_nested_in(ray_t* e, wv_scope_t* sc, bool skip_top, int depth
             e->len == 3 && es[1]->type == -RAY_SYM && !skip_top) {
             bool d = as || (arm && !in_do && depth > 0 && wv_derives_as(es[2], sc, 0, false));
             bool r = as || (d && wv_derives_as(es[2], sc, 0, true));
+            /* in an arm the if's literal tests never take, a name derived
+             * before the if stays derived: the direct call keeps that
+             * binding (#2531).  An arm a test that is not a literal may
+             * take is read as before, as is a taken one. */
+            if (dead && arm && !as && !in_do && depth > 0)
+                for (int k = 0; k < sc->n; k++)
+                    if (sc->names[k] == es[1]->i64) { d = d || sc->derived[k]; r = r || sc->rows[k]; }
             /* in an arm, a name another arm of the same if derives stays
              * derived: whichever arm the whole column takes, it is read
              * whole, as the direct call reads it */
-            if (arm && !as && depth > 0 && ag) {
+            if (arm && !as && depth > 0 && ag && !dead) {
                 int j = 0;
                 while (j < ag->n && ag->names[j] != es[1]->i64) j++;
                 if (j < ag->n) { d = d || ag->d[j]; r = r || ag->r[j]; ag->d[j] = d; ag->r[j] = r; }
@@ -11429,9 +11441,14 @@ static bool wv_drop_nested_in(ray_t* e, wv_scope_t* sc, bool skip_top, int depth
     wv_arm_group_t grp, *outer = ag;
     grp.n = 0;
     bool ok = true;
+    bool taken = false;   /* an earlier arm's test is a literal true */
     for (int64_t i = 1; i < e->len && ok; i++) {
         bool in_arm = arms && (i == e->len - 1 || !(i & 1));
-        ok = wv_drop_nested_in(es[i], sc, false, depth + 1, as, in_do, in_arm, arms ? &grp : ag);
+        bool d = dead;
+        bool is_else = arms && (e->len & 1) == 0 && i == e->len - 1;
+        if (arms) d = d || taken || (in_arm && !is_else && wv_lit_bool(es[i - 1], false));
+        ok = wv_drop_nested_in(es[i], sc, false, depth + 1, as, in_do, in_arm, arms ? &grp : ag, d);
+        if (arms && in_arm && !is_else && wv_lit_bool(es[i - 1], true)) taken = true;
     }
     if (arms) {
         for (int j = 0; ok && outer && j < grp.n; j++) {
@@ -11446,7 +11463,7 @@ static bool wv_drop_nested_in(ray_t* e, wv_scope_t* sc, bool skip_top, int depth
     return ok;
 }
 static bool wv_drop_nested_as(ray_t* e, wv_scope_t* sc, bool skip_top, int depth, bool as, bool in_do) {
-    return wv_drop_nested_in(e, sc, skip_top, depth, as, in_do, !as && depth == 0, NULL);
+    return wv_drop_nested_in(e, sc, skip_top, depth, as, in_do, !as && depth == 0, NULL, false);
 }
 
 /* Does `e` derive from the helper's arguments: a parameter, a name bound

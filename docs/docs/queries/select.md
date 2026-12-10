@@ -454,11 +454,15 @@ parameter or a `let` given a constant, the helper keeps the per-row call. A
 name a `let` binds in the arm of an `if` whose test is the same for every
 row counts as the value it is given, as the direct call binds it:
 `(fn [x] (if true (let q x) 0) (- q (sum q)))` over `[3 1 4 1]` gives
-`[-6 -8 -5 -8]`, not `[0 0 0 0]`. Planning reads a `let` in an arm as run
-whether the test takes that arm or not, so a name the helper bound before such an
-`if` is read row by row as before: `(let q x) (if false (let q 5) 0)`
-followed by `(- q (sum q))` still gives `[0 0 0 0]`, where the direct call
-gives `[-6 -8 -5 -8]`. When the arms bind the name
+`[-6 -8 -5 -8]`, not `[0 0 0 0]`. A `let` in an arm the `if`'s literal tests
+never take, `true` or `false` as written, binds nothing, so a name the
+helper bound before the `if` keeps that binding, as in the direct call:
+`(let q x) (if false (let q 5) 0)` followed by `(- q (sum q))` gives
+`[-6 -8 -5 -8]`, not `[0 0 0 0]`
+([#2531](https://github.com/RayforceDB/rayforce/issues/2531)). A `let` in
+an arm a test that is not a literal may take, or in the arm taken, binds as
+before: `(let q x) (if true (let q 5) 0)` followed by `(sum q)` gives
+`[5 5 5 5]`, as the same body without the `if` does. When the arms bind the name
 to different values, it counts as the argument's if any arm gives it that,
 so the select answers as the direct call in either order of the arms:
 `(fn [x] (if true (let q x) (let q 5)) (- q (sum q)))` gives
