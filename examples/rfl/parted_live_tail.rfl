@@ -42,10 +42,11 @@
             2026.07.14D09:30:01.000000000]})
 
 ;; A positional list follows physical order: [ticker ts price qty].
-;; Scalars broadcast when another physical column establishes the batch size.
+;; Every physical column adds the same number of rows: an atom adds one, so a
+;; value shared by the batch is written as a vector of the batch's length.
 (insert 'trades 2026.07.14
   (list ['AAPL 'MSFT]
-        2026.07.14D09:31:00.000000000
+        [2026.07.14D09:31:00.000000000 2026.07.14D09:31:00.000000000]
         [211.30 507.80]
         [75 25]))
 
