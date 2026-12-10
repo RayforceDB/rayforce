@@ -37215,7 +37215,36 @@ static __attribute__((noinline)) ray_t* select_strip_literal_dos(ray_t* q) {
     }
     return out;
 }
+/* A select output named twice makes two columns of that name (#2607): that
+ * error, else NULL.  A clause may repeat (asc: and desc: sort in the order
+ * written, as often as written). */
+static ray_t* select_output_twice(ray_t* dict) {
+    if (!dict || dict->type != RAY_DICT) return NULL;
+    ray_t* keys = ray_dict_slots(dict)[0];
+    if (!keys || keys->type != RAY_SYM || keys->len < 2) return NULL;
+    const int64_t* rid = select_clause_ids();
+    const void* kd = ray_data(keys);
+    for (int64_t i = 1; i < keys->len; i++) {
+        int64_t id = ray_read_sym(kd, i, RAY_SYM, keys->attrs);
+        if (select_clause_key(rid, id)) continue;
+        for (int64_t j = 0; j < i; j++) {
+            if (ray_read_sym(kd, j, RAY_SYM, keys->attrs) != id) continue;
+            ray_t* nm = ray_sym_str(id);
+            ray_t* e = nm ? ray_error("domain", "select: duplicate column name `%.*s`",
+                                      (int)ray_str_len(nm), ray_str_ptr(nm))
+                          : ray_error("domain", "select: duplicate column name");
+            if (nm) ray_release(nm);
+            return e;
+        }
+    }
+    return NULL;
+}
+
 ray_t* ray_select(ray_t** args, int64_t n) {
+    if (n == 1) {
+        ray_t* bad = select_output_twice(args[0]);
+        if (bad) return bad;
+    }
     /* a do of literals and its last form: one value (#1650, #2569) */
     ray_t* strip = n == 1 ? select_strip_literal_dos(args[0]) : NULL;
     if (RAY_UNLIKELY(strip != NULL)) {
@@ -37229,7 +37258,12 @@ ray_t* ray_select(ray_t** args, int64_t n) {
              ? ray_select_qfa(args, n) : ray_select_forms(args, n);
     g_query_clauses = outer;
     if (strip) ray_release(strip);
-    return plan_oom_end(r, was);
+    r = plan_oom_end(r, was);
+    /* two outputs of one name, or an output and a by: key, would make two
+     * columns of that name (#2607) */
+    ray_t* bad = r && !RAY_IS_ERR(r) && r->type == RAY_TABLE ? ray_table_names_check(r, "select") : NULL;
+    if (bad) { ray_release(r); return bad; }
+    return r;
 }
 
 static __attribute__((noinline)) ray_t* select_reenter_leads(ray_t** args, unsigned plan) {
@@ -61913,6 +61947,34 @@ static ray_t* restricted_named_target(const char* form) {
                      "it takes a table value and answers a new table", form);
 }
 
+/* An update output named twice adds two columns of that name when the
+ * table holds none (#2607): that error, else NULL.  One the table holds is
+ * written by the first, as before. */
+static ray_t* update_new_output_twice(ray_t* dict, ray_t* tbl) {
+    ray_t* keys = ray_dict_slots(dict)[0];
+    if (!keys || keys->type != RAY_SYM || keys->len < 2) return NULL;
+    int64_t from_id  = ray_sym_intern("from",  4);
+    int64_t where_id = ray_sym_intern("where", 5);
+    int64_t by_id    = ray_sym_intern("by",    2);
+    const void* kd = ray_data(keys);
+    for (int64_t i = 1; i < keys->len; i++) {
+        int64_t id = ray_read_sym(kd, i, RAY_SYM, keys->attrs);
+        if (id == from_id || id == where_id || id == by_id) continue;
+        for (int64_t j = 0; j < i; j++) {
+            if (ray_read_sym(kd, j, RAY_SYM, keys->attrs) != id) continue;
+            ray_col_meta_t m;
+            if (ray_table_col_meta(tbl, id, &m)) break;
+            ray_t* nm = ray_sym_str(id);
+            ray_t* e = nm ? ray_error("domain", "update: duplicate column name `%.*s`",
+                                      (int)ray_str_len(nm), ray_str_ptr(nm))
+                          : ray_error("domain", "update: duplicate column name");
+            if (nm) ray_release(nm);
+            return e;
+        }
+    }
+    return NULL;
+}
+
 ray_t* ray_update_fn(ray_t** args, int64_t n) {
     return ray_update(args, n);
 }
@@ -62443,6 +62505,10 @@ static ray_t* ray_update_lowered_in(ray_t** args, int64_t n, bool user_fn) {
         ray_retain(tbl);
     }
     if (tbl->type != RAY_TABLE) { int8_t tbl_t = tbl->type; ray_release(tbl); return ray_error("type", "update: `from:` must be a table, got %s", ray_type_name(tbl_t)); }
+    {
+        ray_t* bad = update_new_output_twice(dict, tbl);
+        if (bad) { ray_release(tbl); return bad; }
+    }
 
     /* A parted table's data columns carry the RAY_PARTED_BASE wrapper type
      * (which `ray_type_name` prints as "?"), and its partition key is
@@ -68018,7 +68084,249 @@ static void join_narrow_inputs(ray_t* left, ray_t* right, ray_t** key_elems, int
     ray_release(schema);
 }
 
-static ray_t* join_exec(ray_t** args, int64_t n, uint8_t join_type) {
+/* ── A column both tables of a join hold (#2607) ─────────────────────────────
+ *
+ * A join whose tables share a column that is no key keeps one column of that
+ * name, in the left table's place: the right row's value where the left row
+ * found one, the left value where it found none.  A full-join row from the
+ * right alone has no left value and takes the right one.  So the right value
+ * replaces the left one only where a match exists, and a table never holds
+ * two columns of one name.
+ *
+ * For the join, the right table gets one more column under a private name
+ * (no name a user writes reaches it): its row numbers.  A result row with no
+ * right row holds a null there; join_merge reads it to pick each cell and
+ * drops it.  A join whose tables share no such column runs as it did. */
+
+#define JOIN_MARK_ID RAY_SYM_PRIVATE_LO
+
+/* Can a joined cell of this right column be null only where no right row
+ * matched?  So when its type has a null and the column holds none. */
+static bool join_null_is_miss(ray_t* col) {
+    if (!col || RAY_IS_ERR(col)) return false;
+    switch (col->type) {
+    case RAY_I16: case RAY_I32: case RAY_I64: case RAY_F32: case RAY_F64:
+    case RAY_DATE: case RAY_TIME: case RAY_TIMESTAMP: case RAY_TIMESPAN:
+    case RAY_GUID: case RAY_SYM: case RAY_STR:
+        return !ray_vec_has_nulls(col);
+    default:
+        return false;
+    }
+}
+
+/* Does `r` hold a column, not among the n key names (symbol atoms), that
+ * `l` holds too?  JOIN_SHARES_NONE when not; JOIN_SHARES_NULLS when every
+ * such right column has a null for a missing match and holds none, so a
+ * joined cell is null exactly where no right row matched; JOIN_SHARES_MARK
+ * otherwise, the rows told apart by a mark of right row numbers. */
+enum { JOIN_SHARES_NONE, JOIN_SHARES_NULLS, JOIN_SHARES_MARK };
+static int join_shares(ray_t* l, ray_t* r, ray_t* const* keys, int64_t n) {
+    int64_t rn = ray_table_ncols(r);
+    int how = JOIN_SHARES_NONE;
+    for (int64_t c = 0; c < rn && how != JOIN_SHARES_MARK; c++) {
+        int64_t id = ray_table_col_name(r, c);
+        bool key = false;
+        for (int64_t k = 0; k < n && !key; k++) key = keys[k]->i64 == id;
+        if (key || !ray_table_col_meta(l, id, &(ray_col_meta_t){0})) continue;
+        how = join_null_is_miss(ray_table_col_idx(r, c)) ? JOIN_SHARES_NULLS : JOIN_SHARES_MARK;
+    }
+    return how;
+}
+
+/* The row numbers [from, from + n) as an I64 vector: owned, or an error. */
+static ray_t* join_row_numbers(int64_t from, int64_t n) {
+    ray_t* m = ray_vec_new(RAY_I64, n);
+    if (!m || RAY_IS_ERR(m)) return m ? m : ray_error("oom", NULL);
+    int64_t* d = (int64_t*)ray_data(m);
+    for (int64_t i = 0; i < n; i++) d[i] = from + i;
+    m->len = n;
+    return m;
+}
+
+/* The row numbers of a parted table as a parted column, one segment per
+ * partition, read from its MAPCOMMON column's row counts: owned, NULL when
+ * it has none, or an error. */
+static ray_t* join_row_numbers_parted(ray_t* r) {
+    int64_t nc = ray_table_ncols(r);
+    ray_t* mc = NULL;
+    for (int64_t c = 0; c < nc && !mc; c++) {
+        ray_t* col = ray_table_slot_idx(r, c);
+        if (col && !RAY_IS_ERR(col) && col->type == RAY_MAPCOMMON) mc = col;
+    }
+    if (!mc) return NULL;
+    ray_t* counts = ((ray_t**)ray_data(mc))[1];   /* not-a-table */
+    int64_t nseg = counts->len;
+    const int64_t* cnt = (const int64_t*)ray_data(counts);
+    ray_t* parted = ray_alloc((size_t)(nseg ? nseg : 1) * sizeof(ray_t*));
+    if (!parted || RAY_IS_ERR(parted)) return parted ? parted : ray_error("oom", NULL);
+    parted->type = RAY_PARTED_BASE + RAY_I64;
+    parted->len = nseg;
+    parted->attrs = 0;
+    memset(parted->aux, 0, 16);
+    ray_t** segs = (ray_t**)ray_data(parted);
+    memset(segs, 0, (size_t)(nseg ? nseg : 1) * sizeof(ray_t*));
+    int64_t from = 0;
+    for (int64_t p = 0; p < nseg; p++) {
+        ray_t* seg = join_row_numbers(from, cnt[p]);
+        if (RAY_IS_ERR(seg)) { ray_release(parted); return seg; }   /* releases the filled segments */
+        segs[p] = seg;
+        from += cnt[p];
+    }
+    return parted;
+}
+
+/* `r` with its row numbers added under JOIN_MARK_ID: owned, or an error.
+ * A parted `r` gets them parted as its other columns are, so the join
+ * takes the same route over it; one with no partition counts to read is
+ * flattened first, as the join would flatten it. */
+static ray_t* join_marked(ray_t* r) {
+    bool parted = false;
+    int64_t nc = ray_table_ncols(r);
+    for (int64_t c = 0; c < nc && !parted; c++) {
+        ray_col_meta_t m;
+        parted = ray_table_col_meta_idx(r, c, &m) && (RAY_IS_PARTED(m.type) || m.type == RAY_MAPCOMMON);
+    }
+    ray_t* m = parted ? join_row_numbers_parted(r) : join_row_numbers(0, ray_table_nrows(r));
+    if (m && RAY_IS_ERR(m)) return m;
+    if (m) {
+        ray_retain(r);
+    } else {
+        r = exec_flatten_parted_table(r);
+        if (!r || RAY_IS_ERR(r)) return r ? r : ray_error("oom", NULL);
+        m = join_row_numbers(0, ray_table_nrows(r));
+        if (RAY_IS_ERR(m)) { ray_release(r); return m; }
+    }
+    ray_t* out = ray_table_add_col(r, JOIN_MARK_ID, m);   /* consumes our ref of r */
+    ray_release(m);
+    return out;
+}
+
+/* R's null cells taken from L, for two columns of one fixed-width type
+ * whose null is a sentinel: owned, or NULL for any other pair. */
+static ray_t* join_pick_by_nulls(ray_t* L, ray_t* R) {
+    int64_t n = R->len;
+    if (L->type != R->type || L->len != n) return NULL;
+    ray_t* out = NULL;
+    bool nulls = false;
+#define PICK(T, ISNULL) do { \
+        out = ray_vec_new(R->type, n); \
+        if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL); \
+        const T* lp = (const T*)ray_data(L); const T* rp = (const T*)ray_data(R); \
+        T* op = (T*)ray_data(out); \
+        for (int64_t i = 0; i < n; i++) { \
+            T v = rp[i]; if (ISNULL(v)) v = lp[i]; \
+            op[i] = v; nulls |= ISNULL(v); \
+        } } while (0)
+#define NUL64(v) ((v) == NULL_I64)
+#define NUL32(v) ((v) == NULL_I32)
+#define NUL16(v) ((v) == NULL_I16)
+#define NULF(v)  ((v) != (v))
+    switch (R->type) {
+    case RAY_I64: case RAY_TIMESTAMP: case RAY_TIMESPAN: PICK(int64_t, NUL64); break;
+    case RAY_I32: case RAY_DATE: case RAY_TIME:          PICK(int32_t, NUL32); break;
+    case RAY_I16:                                        PICK(int16_t, NUL16); break;
+    case RAY_F64:                                        PICK(double, NULF);   break;
+    case RAY_F32:                                        PICK(float, NULF);    break;
+    default: return NULL;
+    }
+#undef PICK
+#undef NUL64
+#undef NUL32
+#undef NUL16
+#undef NULF
+    out->len = n;
+    if (nulls) out->attrs |= RAY_ATTR_HAS_NULLS;
+    return out;
+}
+
+/* One cell per row: R's where a right row matched, else L's.  The match is
+ * read from `mark`, or, when it is NULL, from R's cells not being null. */
+static ray_t* join_pick(ray_t* L, ray_t* R, ray_t* mark) {
+    if (!mark) {
+        if (!ray_vec_may_have_nulls(R)) { ray_retain(R); return R; }
+        ray_t* out = join_pick_by_nulls(L, R);
+        if (out) return out;
+    }
+    ray_t* m = mark ? mark : R;
+    int64_t n = m->len, miss = 0;
+    for (int64_t i = 0; i < n; i++) miss += ray_vec_is_null(m, i);
+    if (miss == 0) { ray_retain(R); return R; }
+    if (miss == n) { ray_retain(L); return L; }
+    /* two fixed-width columns of one numeric or temporal type: the cells
+     * copied as they stand, nulls being in-band */
+    if (L->type == R->type && L->type >= RAY_BOOL && L->type <= RAY_TIMESTAMP
+        && L->len == n && R->len == n) {
+        uint8_t w = ray_type_sizes[L->type];
+        ray_t* out = ray_vec_new(L->type, n);
+        if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+        const char* lp = (const char*)ray_data(L);
+        const char* rp = (const char*)ray_data(R);
+        char* op = (char*)ray_data(out);
+        bool ln = ray_vec_may_have_nulls(L), rn = ray_vec_may_have_nulls(R), nulls = false;
+        for (int64_t i = 0; i < n; i++) {
+            bool right = !ray_vec_is_null(m, i);
+            memcpy(op + i * w, (right ? rp : lp) + i * w, w);
+            if (!nulls && (right ? rn : ln)) nulls = ray_vec_is_null(right ? R : L, i);
+        }
+        out->len = n;
+        if (nulls) out->attrs |= RAY_ATTR_HAS_NULLS;
+        return out;
+    }
+    ray_t* both = ray_concat_fn(L, R);
+    if (!both || RAY_IS_ERR(both)) return both ? both : ray_error("oom", NULL);
+    ray_t* idx = ray_vec_new(RAY_I64, n);
+    if (!idx || RAY_IS_ERR(idx)) { ray_release(both); return idx ? idx : ray_error("oom", NULL); }
+    int64_t* x = (int64_t*)ray_data(idx);
+    for (int64_t i = 0; i < n; i++) x[i] = ray_vec_is_null(m, i) ? i : n + i;
+    idx->len = n;
+    ray_t* out = ray_at_fn(both, idx);
+    ray_release(both);
+    ray_release(idx);
+    return out;
+}
+
+/* The result of a join run with a marked right table: each name it holds
+ * twice (the left column first) kept once, in the first place, its cells
+ * picked by join_pick, by the mark when `marked`, else by the right
+ * column's nulls; the mark dropped.  Consumes `res`. */
+static ray_t* join_merge(ray_t* res, bool marked) {
+    if (!res || RAY_IS_ERR(res) || res->type != RAY_TABLE) return res;
+    int64_t nc = ray_table_ncols(res), mi = -1;
+    for (int64_t c = 0; c < nc && mi < 0; c++) if (ray_table_col_name(res, c) == JOIN_MARK_ID) mi = c;
+    if (marked && mi < 0) return res;
+    ray_t* mark = NULL;
+    if (marked) {
+        mark = ray_table_col_idx(res, mi);
+        if (!mark || RAY_IS_ERR(mark)) { ray_release(res); return mark ? mark : ray_error("oom", NULL); }
+    }
+    ray_t* out = ray_table_new(nc);
+    for (int64_t c = 0; c < nc && out && !RAY_IS_ERR(out); c++) {
+        int64_t id = ray_table_col_name(res, c);
+        if (id == JOIN_MARK_ID) continue;
+        int64_t first = -1, second = -1;
+        for (int64_t j = 0; j < nc; j++) {
+            if (ray_table_col_name(res, j) != id) continue;
+            if (first < 0) first = j; else { second = j; break; }
+        }
+        if (c != first) continue;                         /* the right copy */
+        ray_t* col = ray_table_col_idx(res, c);
+        if (!col || RAY_IS_ERR(col)) { ray_release(out); out = col ? col : ray_error("oom", NULL); break; }
+        if (second < 0) {
+            out = ray_table_add_col(out, id, col);
+            continue;
+        }
+        ray_t* rcol = ray_table_col_idx(res, second);
+        if (!rcol || RAY_IS_ERR(rcol)) { ray_release(out); out = rcol ? rcol : ray_error("oom", NULL); break; }
+        ray_t* m = join_pick(col, rcol, mark);
+        if (!m || RAY_IS_ERR(m)) { ray_release(out); out = m ? m : ray_error("oom", NULL); break; }
+        out = ray_table_add_col(out, id, m);
+        ray_release(m);
+    }
+    ray_release(res);
+    return out ? out : ray_error("oom", NULL);
+}
+
+static ray_t* join_exec_plain(ray_t** args, int64_t n, uint8_t join_type) {
     if (n < 3) return ray_error("arity", "join: expects left table, right table and keys, got %lld args", (long long)n);
 
     ray_t* left_tbl  = args[0];
@@ -68044,6 +68352,7 @@ static ray_t* join_exec(ray_t** args, int64_t n, uint8_t join_type) {
     int64_t nk = ray_len(keys);
     if (nk == 0) { if (_bxk) ray_release(_bxk); return ray_error("domain", "join: requires at least 1 key, got %lld", (long long)nk); }
     ray_t** key_elems = (ray_t**)ray_data(keys);
+
 
     ray_graph_t* g = ray_graph_new(left_tbl);
     if (!g) { if (_bxk) ray_release(_bxk); return ray_error("oom", NULL); }
@@ -68109,6 +68418,36 @@ static ray_t* join_exec(ray_t** args, int64_t n, uint8_t join_type) {
     ray_t* result = ray_execute(g, jn);
     ray_graph_free(g);
     return result;
+}
+
+/* A join, its tables sharing a column that is no key or not: join_merge. */
+static ray_t* join_exec(ray_t** args, int64_t n, uint8_t join_type) {
+    if (n != 3) return join_exec_plain(args, n, join_type);
+    int li = 0, ri = 1, ki = 2;
+    if (args[0]->type != RAY_TABLE && args[1]->type == RAY_TABLE && args[2]->type == RAY_TABLE)
+        { ki = 0; li = 1; ri = 2; }
+    if (args[li]->type != RAY_TABLE || args[ri]->type != RAY_TABLE) return join_exec_plain(args, n, join_type);
+    ray_t* bxk = NULL;
+    ray_t* keys = unbox_vec_arg(args[ki], &bxk);
+    if (!keys || RAY_IS_ERR(keys)) return keys ? keys : ray_error("oom", NULL);
+    int shares = JOIN_SHARES_NONE;
+    if (is_list(keys) && ray_len(keys) > 0) {
+        int64_t nk = ray_len(keys);
+        ray_t** ke = (ray_t**)ray_data(keys);
+        bool syms = true;
+        for (int64_t i = 0; i < nk && syms; i++) syms = ke[i] && ke[i]->type == -RAY_SYM;
+        if (syms) shares = join_shares(args[li], args[ri], ke, nk);
+    }
+    if (bxk) ray_release(bxk);
+    if (shares == JOIN_SHARES_NONE) return join_exec_plain(args, n, join_type);
+    if (shares == JOIN_SHARES_NULLS) return join_merge(join_exec_plain(args, n, join_type), false);
+    ray_t* marked = join_marked(args[ri]);
+    if (!marked || RAY_IS_ERR(marked)) return marked ? marked : ray_error("oom", NULL);
+    ray_t* nargs[3] = { args[0], args[1], args[2] };
+    nargs[ri] = marked;
+    ray_t* r = join_exec_plain(nargs, n, join_type);
+    ray_release(marked);
+    return join_merge(r, true);
 }
 
 /* A join, its inputs first narrowed to what the select it feeds reads
@@ -69373,6 +69712,19 @@ static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
                 result = ray_table_add_col(result, agg_names[a], agg_result_vecs[a]);
             ray_release(agg_result_vecs[a]);
         }
+        /* an output named like a left column would make a second column
+         * of that name (#2607) */
+        for (int64_t a = 0; a < n_agg && !RAY_IS_ERR(result); a++) {
+            ray_col_meta_t cm;
+            if (!ray_table_col_meta(left_tbl, agg_names[a], &cm)) continue;
+            ray_t* nm = ray_sym_str(agg_names[a]);
+            ray_release(result);
+            const char* who = mode ? "window-join1" : "window-join";
+            result = nm ? ray_error("domain", "%s: output `%.*s` is named like a left column",
+                                    who, (int)ray_str_len(nm), ray_str_ptr(nm))
+                        : ray_error("domain", "%s: an output is named like a left column", who);
+            if (nm) ray_release(nm);
+        }
         for (int i = 0; i < 4; i++) ray_release(eargs[i]);
         /* agg_hdr/eq_hdr hold only the (now-consumed) pointer arrays; the
          * result table owns the vecs and left columns. */
@@ -69390,8 +69742,46 @@ static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
 
 /* The two-tables-first form, its arguments borrowed.  Not inlined, so that
  * the other form's code in window_join_impl is laid out as it was. */
+static ray_t* window_join_tables_first_plain(ray_t* left_tbl, ray_t* right_tbl,
+                                             ray_t* eq_keys, ray_t* time_sym);
+/* Its tables sharing a column that is no key or not, as an asof join
+ * (join_merge). */
 static __attribute__((noinline)) ray_t* window_join_tables_first(ray_t* left_tbl, ray_t* right_tbl,
                                                                  ray_t* eq_keys, ray_t* time_sym) {
+    if (left_tbl->type != RAY_TABLE || right_tbl->type != RAY_TABLE || time_sym->type != -RAY_SYM)
+        return window_join_tables_first_plain(left_tbl, right_tbl, eq_keys, time_sym);
+    ray_t* bxk = NULL;
+    ray_t* keys = unbox_vec_arg(eq_keys, &bxk);
+    if (!keys || RAY_IS_ERR(keys)) return keys ? keys : ray_error("oom", NULL);
+    int64_t nk = is_list(keys) ? ray_len(keys) : 0;
+    bool syms = true;
+    for (int64_t i = 0; i < nk && syms; i++) {
+        ray_t* k = ((ray_t**)ray_data(keys))[i];
+        syms = k && k->type == -RAY_SYM;
+    }
+    int shares = JOIN_SHARES_NONE;
+    if (syms) {
+        ray_t* hdr = NULL;
+        ray_t** ke = (ray_t**)scratch_alloc(&hdr, (size_t)(nk + 1) * sizeof(ray_t*));
+        if (!ke) { if (bxk) ray_release(bxk); return ray_error("oom", NULL); }
+        for (int64_t i = 0; i < nk; i++) ke[i] = ((ray_t**)ray_data(keys))[i];
+        ke[nk] = time_sym;
+        shares = join_shares(left_tbl, right_tbl, ke, nk + 1);
+        scratch_free(hdr);
+    }
+    if (bxk) ray_release(bxk);
+    if (shares == JOIN_SHARES_NONE) return window_join_tables_first_plain(left_tbl, right_tbl, eq_keys, time_sym);
+    if (shares == JOIN_SHARES_NULLS)
+        return join_merge(window_join_tables_first_plain(left_tbl, right_tbl, eq_keys, time_sym), false);
+    ray_t* marked = join_marked(right_tbl);
+    if (!marked || RAY_IS_ERR(marked)) return marked ? marked : ray_error("oom", NULL);
+    ray_t* r = window_join_tables_first_plain(left_tbl, marked, eq_keys, time_sym);
+    ray_release(marked);
+    return join_merge(r, true);
+}
+
+static ray_t* window_join_tables_first_plain(ray_t* left_tbl, ray_t* right_tbl,
+                                             ray_t* eq_keys, ray_t* time_sym) {
     if (left_tbl->type != RAY_TABLE || right_tbl->type != RAY_TABLE)
         return ray_error("type", "window-join: both operands must be tables, got %s and %s",
                          ray_type_name(left_tbl->type), ray_type_name(right_tbl->type));
@@ -69501,7 +69891,35 @@ int64_t ray_sort_perpart_runs(void) {
  * flat table VALUES and runs the existing kernel.  keys_vec/left_tbl/right_tbl
  * are borrowed (caller owns).  This is the exact pre-spike behaviour; both the
  * flat fallback and the per-day streaming loop call it. */
+static ray_t* asof_join_core_plain(ray_t* keys_vec, ray_t* left_tbl, ray_t* right_tbl);
+/* An asof join, its tables sharing a column that is no key or not
+ * (join_merge): a left row no right row precedes keeps its left value. */
 static ray_t* ray_asof_join_core(ray_t* keys_vec, ray_t* left_tbl, ray_t* right_tbl) {
+    if (left_tbl->type != RAY_TABLE || right_tbl->type != RAY_TABLE)
+        return asof_join_core_plain(keys_vec, left_tbl, right_tbl);
+    ray_t* bxk = NULL;
+    ray_t* keys = unbox_vec_arg(keys_vec, &bxk);
+    if (!keys || RAY_IS_ERR(keys)) return keys ? keys : ray_error("oom", NULL);
+    int shares = JOIN_SHARES_NONE;
+    if (is_list(keys) && ray_len(keys) > 0) {
+        int64_t nk = ray_len(keys);
+        ray_t** ke = (ray_t**)ray_data(keys);
+        bool syms = true;
+        for (int64_t i = 0; i < nk && syms; i++) syms = ke[i] && ke[i]->type == -RAY_SYM;
+        if (syms) shares = join_shares(left_tbl, right_tbl, ke, nk);
+    }
+    if (bxk) ray_release(bxk);
+    if (shares == JOIN_SHARES_NONE) return asof_join_core_plain(keys_vec, left_tbl, right_tbl);
+    if (shares == JOIN_SHARES_NULLS)
+        return join_merge(asof_join_core_plain(keys_vec, left_tbl, right_tbl), false);
+    ray_t* marked = join_marked(right_tbl);
+    if (!marked || RAY_IS_ERR(marked)) return marked ? marked : ray_error("oom", NULL);
+    ray_t* r = asof_join_core_plain(keys_vec, left_tbl, marked);
+    ray_release(marked);
+    return join_merge(r, true);
+}
+
+static ray_t* asof_join_core_plain(ray_t* keys_vec, ray_t* left_tbl, ray_t* right_tbl) {
     if (left_tbl->type != RAY_TABLE || right_tbl->type != RAY_TABLE)
         return ray_error("type", "asof-join: both operands must be tables, got %s and %s",
                          ray_type_name(left_tbl->type), ray_type_name(right_tbl->type));

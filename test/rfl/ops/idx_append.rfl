@@ -88,8 +88,12 @@
 (.idx.has? (at tg 'k)) -- true
 (find (at tg 'k) [0Ng]) -- [8]
 (find (at tg 'k) [0Ng]) -- (find (.idx.drop (at tg 'k)) [0Ng])
-;; dict lookup through the extended keys
-(at (dict (at tg 'k) (at tg 'v)) (at g [6 1])) -- (list 8 2)
+;; dict lookup through extended keys: a dict holds each key once (#2607),
+;; so they are keys an append added none of again
+(set ke (concat (.idx.hash (at g [0 1 2])) (at g [3 4])))
+(.idx.has? ke) -- true
+(at (dict ke [1 2 3 4 5]) (at g [4 1 7])) -- (list 5 2 0N)
+(dict (at tg 'k) (at tg 'v)) !- domain
 
 ;; ─────────────────────────── a shared column: copied, the other untouched ───
 (set g2 (guid 4))

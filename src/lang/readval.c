@@ -22,6 +22,8 @@
 #include "vec/str.h"
 #include "mem/heap.h"   /* RAY_ATTR_HAS_NULLS */
 #include "lang/format.h"        /* ray_type_name, ray_fmt_null_literal */
+#include "table/dict.h"         /* ray_dict_keys_check, ray_table_names_check */
+#include "table/table.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -1033,6 +1035,27 @@ static ray_t* read_value(rd_t* rd) {
 
 /* ---- entry ------------------------------------------------------------- */
 
+/* The first dict or table in `v` with a repeated or empty key or column
+ * name: its domain error, or NULL.  The depth is the reader's own bound. */
+static ray_t* rd_names_check(ray_t* v, int depth) {
+    if (!v || RAY_IS_ERR(v) || depth > RAY_READ_DEPTH_CAP) return NULL;
+    ray_t* bad = NULL;
+    if (v->type == RAY_DICT) {
+        ray_t** kv = (ray_t**)ray_data(v);
+        bad = ray_dict_keys_check(kv[0], "read-value");
+        if (!bad) bad = rd_names_check(kv[0], depth + 1);
+        if (!bad) bad = rd_names_check(kv[1], depth + 1);
+    } else if (v->type == RAY_TABLE) {
+        bad = ray_table_names_check(v, "read-value");
+        for (int64_t c = 0, nc = ray_table_ncols(v); c < nc && !bad; c++)
+            bad = rd_names_check(ray_table_col_idx(v, c), depth + 1);
+    } else if (v->type == RAY_LIST) {
+        ray_t** e = (ray_t**)ray_data(v);
+        for (int64_t i = 0; i < v->len && !bad; i++) bad = rd_names_check(e[i], depth + 1);
+    }
+    return bad;
+}
+
 static void rd_close(rd_t* rd) { ray_read_budget_close(&rd->bud); }
 
 static ray_t* rd_error(rd_t* rd) {
@@ -1102,5 +1125,9 @@ ray_t* ray_read_value(const char* text, size_t len, const ray_read_limits_t* lim
 
     ray_retain(root);
     rd_close(&rd);
+    /* the names are known only now that the symbols are in: a dict or a
+     * table read holds each key or column name once and none empty */
+    ray_t* bad = rd_names_check(root, 0);
+    if (bad) { ray_release(root); return bad; }
     return root;
 }

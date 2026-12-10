@@ -74,9 +74,8 @@
 (count T) -- 3
 (key T) -- [a b]
 
-;; Aligned duplicate keys compare values positionally.
-(== (dict [a a] [1 2]) (dict [a a] [1 2])) -- (dict [a a] [true true])
-(== (dict [a a] [1 2]) (dict [a a] [1 3])) -- (dict [a a] [true false])
+;; A dict holds each key once (#2607): one with a repeated key is not built.
+(dict [a a] [1 2]) !- domain
 ;; Keyed tables use LIST keys, including composite key rows.
 (set ka (xkey (table [k v] (list [1 2] [10 20])) 'k))
 (set kb (xkey (table [k v] (list [2 3] [20 30])) 'k))
@@ -108,6 +107,3 @@
 (set km (xkey (table [k j v] (list [00:00:01.000 00:00:03.000] [a c] [10 30])) [k j]))
 (value (== ks km)) -- (list {v: true} false false)
 
-;; Unaligned duplicate keys use the first matching right occurrence.
-(== (dict [a a b] [1 2 3]) (dict [a a c] [1 2 3])) -- (dict [a a b c] [true false false false])
-(== (dict [a a b] [1 2 3]) (dict [a c] [2 3])) -- (dict [a a b c] [false true false false])

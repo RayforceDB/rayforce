@@ -1619,6 +1619,12 @@ static void compile_expr_at(compiler_t *c, ray_t *ast) {
     }
 
     if (ast->type != RAY_LIST) {
+        /* A dict literal with a repeated key is refused when it is
+         * evaluated (#2607): the tree walker raises that at run time. */
+        if (ast->type == RAY_DICT) {
+            ray_t *bad = ray_dict_keys_check(((ray_t**)ray_data(ast))[0], "dict");
+            if (bad) { ray_error_free(bad); compile_dyn_form(c, ast, false); return; }
+        }
         int32_t idx = add_constant(c, ast);
         emit_const(c, idx);
         return;

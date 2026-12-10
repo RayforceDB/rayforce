@@ -225,16 +225,14 @@ n -- 1
 (try (select {r: (and false (> (sum (max x)) 5)) s: (sum x) from: T by: k take: 'a}) M) -- (try (select {r: (and false false) s: (sum x) from: T by: k take: 'a}) M)
 (try (select {r: (and false (> (sum (max x)) 5)) s: (sum x) from: T by: k take: 'a}) E) -- 'domain
 
-;; an output written twice under one name, the deferred one in either
-;; position, or both deferred: as its twin, each by its position
+;; an output written twice under one name would make two columns of one
+;; name (#2607): refused whichever output is deferred
 (set P (fn [t] (map (fn [c] (at t c)) (cols t))))
-(P (select {r: (and false (> (sum (max x)) 5)) r: (sum x) from: T by: k})) -- (P (select {r: (and false false) r: (sum x) from: T by: k}))
-(P (select {r: (and false (> (sum (max x)) 5)) r: (sum x) from: T by: k})) -- (list [1 2 3 4] [3 7 11 9] [3 7 11 9])
-(P (select {r: (sum x) r: (and false (> (sum (max x)) 5)) from: T by: k})) -- (P (select {r: (sum x) r: (and false false) from: T by: k}))
-(P (select {r: (and false (> (sum (max x)) 5)) r: (or true (> (sum (max x)) 5)) from: T by: k})) -- (P (select {r: (and false false) r: (or true true) from: T by: k}))
-(P (select {r: (and false (> (sum (max x)) 5)) r: (or true (> (sum (max x)) 5)) from: T by: k})) -- (list [1 2 3 4] [false false false false] [false false false false])
-(try (select {r: (and (> (max x) 2) (> (sum (max x)) 5)) r: (and false (> (sum (max x)) 5)) from: T by: k}) M) -- "select by: output `r` aggregates an aggregate of the group"
-(try (select {r: (and false (> (sum (max x)) 5)) r: (sum x) from: T where: (> x 100) by: k}) M) -- "select by: output `r` aggregates an aggregate of the group"
+(try (select {r: (and false (> (sum (max x)) 5)) r: (sum x) from: T by: k}) M) -- "select: duplicate column name `r`"
+(try (select {r: (sum x) r: (and false (> (sum (max x)) 5)) from: T by: k}) M) -- "select: duplicate column name `r`"
+(try (select {r: (and false (> (sum (max x)) 5)) r: (or true (> (sum (max x)) 5)) from: T by: k}) M) -- "select: duplicate column name `r`"
+(try (select {r: (and (> (max x) 2) (> (sum (max x)) 5)) r: (and false (> (sum (max x)) 5)) from: T by: k}) M) -- "select: duplicate column name `r`"
+(try (select {r: (and false (> (sum (max x)) 5)) r: (sum x) from: T where: (> x 100) by: k}) M) -- "select: duplicate column name `r`"
 ;; two outputs deferred, one a group reaches: the refusal names that one
 (P (select {r: (and false (> (sum (max x)) 5)) s: (or true (> (sum (max x)) 5)) from: T by: k})) -- (list [1 2 3 4] [false false false false] [true true true true])
 (try (select {r: (and false (> (sum (max x)) 5)) s: (and (> (max x) 2) (> (sum (max x)) 5)) from: T by: k}) M) -- "select by: output `s` aggregates an aggregate of the group"

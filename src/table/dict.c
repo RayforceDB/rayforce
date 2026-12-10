@@ -25,8 +25,10 @@
 #include "dict.h"
 #include "table.h"
 #include "table/sym.h"
+#include "mem/heap.h"      /* ray_alloc_zeroed */
 #include "lang/internal.h"   /* atom_eq for RAY_LIST key compares */
 #include "ops/idxop.h"       /* ray_index_find_atom: keyed lookup via an attached hash */
+#include "lang/format.h"     /* ray_fmt: a duplicate key named in its error */
 #include <string.h>
 
 /* --------------------------------------------------------------------------
@@ -749,4 +751,334 @@ ray_t* ray_dict_remove(ray_t* d, ray_t* key_atom) {
     vals->len -= 1;
 
     return d;
+}
+
+/* --------------------------------------------------------------------------
+ * Duplicate and empty names (#2607)
+ *
+ * An open-addressed set of indices, sized to twice the count; a few items
+ * are compared pairwise instead.  Fixed-width keys compare by one 64-bit
+ * value each: the cell itself, a float made canonical so that it meets
+ * what a lookup meets (every NaN is the null, -0.0 is 0.0).  Any other
+ * key is compared as an atom, as a list's keys are found (atom_eq).
+ * -------------------------------------------------------------------------- */
+
+#define NAMES_PAIRWISE 8
+
+/* A cell of a fixed-width keys vector as a 64-bit value; false when the
+ * kind has none (strings, guids, lists). */
+static inline bool key_cell_bits(ray_t* keys, const void* base, int64_t i, uint64_t* out) {
+    switch (keys->type) {
+    case RAY_SYM:
+        switch (keys->attrs & RAY_SYM_W_MASK) {
+        case RAY_SYM_W8:  *out = ((const uint8_t*)base)[i];  return true;
+        case RAY_SYM_W16: *out = ((const uint16_t*)base)[i]; return true;
+        case RAY_SYM_W32: *out = ((const uint32_t*)base)[i]; return true;
+        default:          *out = (uint64_t)((const int64_t*)base)[i]; return true;
+        }
+    case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP:
+        *out = (uint64_t)((const int64_t*)base)[i]; return true;
+    case RAY_I32: case RAY_DATE: case RAY_TIME:
+        *out = (uint32_t)((const int32_t*)base)[i]; return true;
+    case RAY_I16:
+        *out = (uint16_t)((const int16_t*)base)[i]; return true;
+    case RAY_BOOL: case RAY_U8:
+        *out = ((const uint8_t*)base)[i]; return true;
+    /* floats judged on their bits, as the release build may fold float
+     * arithmetic on zeros: every NaN one value, -0 the same as +0 */
+    case RAY_F64: {
+        uint64_t b;
+        memcpy(&b, (const double*)base + i, sizeof b);
+        if ((b & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL) b = UINT64_MAX;
+        else if ((b << 1) == 0) b = 0;
+        *out = b;
+        return true;
+    }
+    case RAY_F32: {
+        uint32_t b;
+        memcpy(&b, (const float*)base + i, sizeof b);
+        if ((b & 0x7FFFFFFFu) > 0x7F800000u) *out = UINT64_MAX;
+        else *out = (uint32_t)(b << 1) == 0 ? 0 : b;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+/* One value into the open-address set `vals` (0 marks a free slot, the
+ * value 0 itself is kept in *zero): true when it was already there. */
+static inline bool bits_seen(uint64_t* vals, size_t mask, int shift, bool* zero, uint64_t v) {
+    if (v == 0) { if (*zero) return true; *zero = true; return false; }
+    size_t s = (size_t)((v * 0x9E3779B97F4A7C15ULL) >> shift);
+    for (;; s = (s + 1) & mask) {
+        if (vals[s] == v) return true;
+        if (!vals[s]) { vals[s] = v; return false; }
+    }
+}
+
+/* The first of n 64-bit values equal to an earlier one: its index, -1 when
+ * none is, -2 when the set could not be made.  With `zero_empty`, a 0 is an
+ * empty name: the first one's index goes to *empty and the answer is -1. */
+static int64_t bits_first_dup(ray_t* keys, const void* base, const int64_t* ids,
+                              int64_t n, bool zero_empty, int64_t* empty) {
+    *empty = -1;
+    if (n <= NAMES_PAIRWISE) {
+        uint64_t v[NAMES_PAIRWISE] = {0};
+        for (int64_t i = 0; i < n; i++) {
+            if (ids) v[i] = (uint64_t)ids[i];
+            else key_cell_bits(keys, base, i, &v[i]);
+            if (zero_empty && v[i] == 0) { *empty = i; return -1; }
+        }
+        for (int64_t i = 1; i < n; i++)
+            for (int64_t j = 0; j < i; j++)
+                if (v[i] == v[j]) return i;
+        return -1;
+    }
+    bool zero = false;
+    int64_t dup = -1, i = 0;
+    /* Values in a span no wider than NAMES_SPAN_PER_KEY bits a key are told
+     * apart by a bitmap of the span, with a clear of span / 8 bytes, below
+     * a hash set's.  The pass over valid keys has no branch on a key: it
+     * gathers whether any bit was set already; only then, or when a 0 is an
+     * empty name, a second pass finds the first offending key.  The span of
+     * runtime symbols is bounded by their count, with no pass to find it;
+     * any other span is found by a pass for the least and greatest value.
+     * Wider ones go to the hash set. */
+#define NAMES_SPAN_PER_KEY 64
+#define BITS_SPAN(LOAD, lo, hi) do { \
+        lo = UINT64_MAX; hi = 0; \
+        for (int64_t j = 0; j < n; j++) { \
+            uint64_t v = (LOAD(j)); \
+            lo = v < lo ? v : lo; hi = v > hi ? v : hi; \
+        } } while (0)
+#define BITS_MAP(LOAD, lo, words, CHECKED, done) do { \
+        ray_t* bh = ray_alloc_zeroed((words) * sizeof(uint64_t)); \
+        if (!bh || RAY_IS_ERR(bh)) { if (bh) ray_error_free(bh); return -2; } \
+        uint64_t* bm = (uint64_t*)ray_data(bh); \
+        uint64_t out = 0; \
+        if (CHECKED) { \
+            for (int64_t j = 0; j < n; j++) { \
+                uint64_t o = (LOAD(j)) - (lo), w = o >> 6; \
+                out |= w >= (words); \
+                bm[w < (words) ? w : 0] |= 1ULL << (o & 63); \
+            } \
+        } else { \
+            for (int64_t j = 0; j < n; j++) { \
+                uint64_t o = (LOAD(j)) - (lo); \
+                bm[o >> 6] |= 1ULL << (o & 63); \
+            } \
+        } \
+        int64_t distinct = 0; \
+        for (size_t k = 0; k < (words); k++) distinct += __builtin_popcountll(bm[k]); \
+        bool zero_in = zero_empty && (lo) == 0 && (bm[0] & 1); \
+        if (!out && (distinct < n || zero_in)) { \
+            memset(bm, 0, (words) * sizeof(uint64_t)); \
+            for (; i < n; i++) { \
+                uint64_t o = (LOAD(i)) - (lo), bit = 1ULL << (o & 63); \
+                if (zero_empty && o + (lo) == 0) { *empty = i; break; } \
+                if (bm[o >> 6] & bit) { dup = i; break; } \
+                bm[o >> 6] |= bit; \
+            } \
+        } \
+        ray_free(bh); \
+        done = !out; \
+    } while (0)
+#define BITS_LOOP(LOAD, RUNTIME, CHECKED) do { \
+        bool done = false; \
+        uint64_t lo = 0, hi; \
+        if ((RUNTIME) && nsym < (uint64_t)n * NAMES_SPAN_PER_KEY) \
+            BITS_MAP(LOAD, 0, (size_t)(nsym >> 6) + 1, CHECKED, done); \
+        if (done) return dup; \
+        BITS_SPAN(LOAD, lo, hi); \
+        if (hi - lo < (uint64_t)n * NAMES_SPAN_PER_KEY) { \
+            BITS_MAP(LOAD, lo, (size_t)((hi - lo) >> 6) + 1, false, done); \
+            return dup; \
+        } \
+        if (!hdr_ready()) return -2; \
+        for (; i < n; i++) { \
+            uint64_t v = (LOAD(i)); \
+            if (zero_empty && v == 0) { *empty = i; break; } \
+            if (bits_seen(vals, mask, shift, &zero, v)) { dup = i; break; } \
+        } } while (0)
+    size_t cap = 16;
+    int shift = 60;
+    while (cap < (size_t)n * 2) { cap *= 2; shift--; }
+    size_t mask = cap - 1;
+    ray_t* hdr = NULL;
+    uint64_t* vals = NULL;
+    /* runtime symbol ids are below this; an id at or past it (a private
+     * one) sends the keys on to the span pass */
+    uint64_t nsym = ray_sym_count();
+    /* the hash set, made when the bitmap does not serve */
+#define hdr_ready() ( \
+        (hdr = ray_alloc_zeroed(cap * sizeof(uint64_t))) && !RAY_IS_ERR(hdr) \
+        ? (vals = (uint64_t*)ray_data(hdr), true) \
+        : (hdr && RAY_IS_ERR(hdr) ? (ray_error_free(hdr), hdr = NULL, false) : false))
+#define LD_IDS(j) ((uint64_t)ids[j])
+#define LD_U8(j)  (((const uint8_t*)base)[j])
+#define LD_U16(j) (((const uint16_t*)base)[j])
+#define LD_U32(j) (((const uint32_t*)base)[j])
+#define LD_I64(j) ((uint64_t)((const int64_t*)base)[j])
+#define LD_I32(j) ((uint32_t)((const int32_t*)base)[j])
+    /* the cell's kind settled once, outside the loop */
+    int w = keys && keys->type == RAY_SYM ? (keys->attrs & RAY_SYM_W_MASK) : -1;
+    /* an id at or past the runtime's count (a private one) is caught by
+     * the bounded pass, which then hands the keys to the span pass */
+    if (ids)                                  BITS_LOOP(LD_IDS, true, true);
+    else if (w == RAY_SYM_W8)                 BITS_LOOP(LD_U8, zero_empty, true);
+    else if (w == RAY_SYM_W16)                BITS_LOOP(LD_U16, zero_empty, true);
+    else if (w == RAY_SYM_W32)                BITS_LOOP(LD_U32, zero_empty, true);
+    else if (w >= 0)                          BITS_LOOP(LD_I64, zero_empty, true);
+    else if (keys->type == RAY_I64 || keys->type == RAY_TIMESPAN
+             || keys->type == RAY_TIMESTAMP)  BITS_LOOP(LD_I64, false, false);
+    else if (keys->type == RAY_I32 || keys->type == RAY_DATE
+             || keys->type == RAY_TIME)       BITS_LOOP(LD_I32, false, false);
+    else {
+        if (!hdr_ready()) return -2;
+        for (; i < n; i++) {
+            uint64_t v = 0; key_cell_bits(keys, base, i, &v);
+            if (bits_seen(vals, mask, shift, &zero, v)) { dup = i; break; }
+        }
+    }
+#undef BITS_SPAN
+#undef BITS_MAP
+#undef BITS_LOOP
+#undef hdr_ready
+#undef LD_IDS
+#undef LD_U8
+#undef LD_U16
+#undef LD_U32
+#undef LD_I64
+#undef LD_I32
+    if (hdr) ray_free(hdr);
+    return dup;
+}
+
+/* The first of a keys vector's n cells equal to an earlier one, compared
+ * as atoms: its index, -1 when none is, -2 when a cell or the set could
+ * not be made. */
+static int64_t atoms_first_dup(ray_t* keys, int64_t n) {
+    ray_t* cells_hdr = NULL;
+    ray_t** cells;
+    if (keys->type == RAY_LIST) {
+        cells = (ray_t**)ray_data(keys);
+    } else {
+        cells_hdr = ray_alloc((size_t)n * sizeof(ray_t*));
+        if (!cells_hdr || RAY_IS_ERR(cells_hdr)) { if (cells_hdr) ray_error_free(cells_hdr); return -2; }
+        cells = (ray_t**)ray_data(cells_hdr);
+        for (int64_t i = 0; i < n; i++) {
+            int alloc = 0;
+            ray_t* c = collection_elem(keys, i, &alloc);
+            if (!c || RAY_IS_ERR(c)) {
+                if (c) ray_error_free(c);
+                for (int64_t j = 0; j < i; j++) ray_release(cells[j]);
+                ray_free(cells_hdr);
+                return -2;
+            }
+            cells[i] = c;
+        }
+    }
+    int64_t dup = -1;
+    if (n <= NAMES_PAIRWISE) {
+        for (int64_t i = 1; i < n && dup < 0; i++)
+            for (int64_t j = 0; j < i; j++)
+                if (atom_eq(cells[i], cells[j])) { dup = i; break; }
+    } else {
+        int spans = 0;
+        for (int64_t i = 0; i < n; i++) spans |= ray_key_spans(cells[i]);
+        size_t cap = 16;
+        while (cap < (size_t)n * 2) cap *= 2;
+        ray_t* hdr = ray_alloc(cap * sizeof(int64_t));
+        if (!hdr || RAY_IS_ERR(hdr)) {
+            if (hdr) ray_error_free(hdr);
+            dup = -2;
+        } else {
+            int64_t* ht = (int64_t*)ray_data(hdr);
+            for (size_t s = 0; s < cap; s++) ht[s] = -1;
+            for (int64_t i = 0; i < n && dup < 0; i++) {
+                size_t s = (size_t)ray_key_hash(cells[i], spans) & (cap - 1);
+                for (;; s = (s + 1) & (cap - 1)) {
+                    if (ht[s] < 0) { ht[s] = i; break; }
+                    if (atom_eq(cells[ht[s]], cells[i])) { dup = i; break; }
+                }
+            }
+            ray_free(hdr);
+        }
+    }
+    if (cells_hdr) {
+        for (int64_t i = 0; i < n; i++) ray_release(cells[i]);
+        ray_free(cells_hdr);
+    }
+    return dup;
+}
+
+static ray_t* names_err_sym(const char* who, const char* what, int64_t id) {
+    if (id == 0) return ray_error("domain", "%s: empty %s", who, what);
+    ray_t* s = ray_sym_str(id);
+    if (!s || RAY_IS_ERR(s)) return ray_error("domain", "%s: duplicate %s", who, what);
+    ray_t* e = ray_error("domain", "%s: duplicate %s `%.*s`", who, what,
+                         (int)ray_str_len(s), ray_str_ptr(s));
+    ray_release(s);
+    return e;
+}
+
+ray_t* ray_names_check(const int64_t* ids, int64_t n, const char* who) {
+    int64_t empty;
+    int64_t dup = bits_first_dup(NULL, NULL, ids, n, true, &empty);
+    if (dup == -2) return ray_error("oom", NULL);
+    if (empty >= 0) return names_err_sym(who, "column name", 0);
+    return dup < 0 ? NULL : names_err_sym(who, "column name", ids[dup]);
+}
+
+ray_t* ray_table_names_check(ray_t* tbl, const char* who) {
+    if (!tbl || RAY_IS_ERR(tbl) || tbl->type != RAY_TABLE) return NULL;
+    ray_t* schema = ((ray_t**)ray_data(tbl))[0];
+    if (!schema || RAY_IS_ERR(schema)) return NULL;
+    return ray_names_check((const int64_t*)ray_data(schema), schema->len, who);
+}
+
+ray_t* ray_dict_keys_check(ray_t* keys, const char* who) {
+    if (!keys || RAY_IS_ERR(keys)) return NULL;
+    if (keys->type != RAY_LIST && !ray_is_vec(keys)) return NULL;
+    int64_t n = keys->len;
+    const void* base = n > 0 && keys->type != RAY_LIST ? ray_data(keys) : NULL;
+    uint64_t probe;
+    bool fixed = n > 0 && keys->type != RAY_LIST && key_cell_bits(keys, base, 0, &probe);
+    int64_t dup, empty = -1;
+    /* a symbol's cell is its id when the keys use the runtime's symbols,
+     * so the empty one is a 0, found in the same pass */
+    bool zero_empty = keys->type == RAY_SYM && ray_sym_vec_domain(keys) == ray_sym_runtime_domain();
+    if (keys->type == RAY_SYM && !zero_empty) {
+        for (int64_t i = 0; i < n; i++)
+            if (sym_cell_runtime_id(keys, i) == 0)
+                return ray_error("domain", "%s: empty key", who);
+    } else if (keys->type == RAY_LIST) {
+        ray_t** ks = (ray_t**)ray_data(keys);
+        for (int64_t i = 0; i < n; i++)
+            if (ks[i] && ks[i]->type == -RAY_SYM && ks[i]->i64 == 0)
+                return ray_error("domain", "%s: empty key", who);
+    }
+    if (n < (zero_empty ? 1 : 2)) return NULL;
+    dup = fixed ? bits_first_dup(keys, base, NULL, n, zero_empty, &empty) : atoms_first_dup(keys, n);
+    if (dup == -2) return ray_error("oom", NULL);
+    if (empty >= 0) return ray_error("domain", "%s: empty key", who);
+    if (dup < 0) return NULL;
+    if (keys->type == RAY_SYM) return names_err_sym(who, "key", sym_cell_runtime_id(keys, dup));
+    int alloc = 0;
+    ray_t* c = collection_elem(keys, dup, &alloc);
+    if (c && !RAY_IS_ERR(c) && c->type == -RAY_SYM) {   /* a symbol of a list of keys */
+        ray_t* e = names_err_sym(who, "key", c->i64);
+        if (alloc) ray_release(c);
+        return e;
+    }
+    ray_t* f = c && !RAY_IS_ERR(c) ? ray_fmt(c, RAY_FMT_ROUNDTRIP) : NULL;
+    ray_t* e;
+    if (f && !RAY_IS_ERR(f) && f->type == -RAY_STR)
+        e = ray_error("domain", "%s: duplicate key %.*s", who, (int)ray_str_len(f), ray_str_ptr(f));
+    else
+        e = ray_error("domain", "%s: duplicate key", who);
+    if (f) { if (RAY_IS_ERR(f)) ray_error_free(f); else ray_release(f); }
+    if (c && alloc) { if (RAY_IS_ERR(c)) ray_error_free(c); else ray_release(c); }
+    return e;
 }

@@ -24,6 +24,7 @@
 /*  Collection / higher-order builtins — extracted from eval.c  */
 
 #include "ops/colgather.h"   /* take_table_enc: a window of an encoded column */
+#include "table/dict.h"
 #include "lang/internal.h"
 #include "lang/env.h"
 #include "core/types.h"
@@ -5352,6 +5353,10 @@ ray_t* ray_take_fn(ray_t* vec, ray_t* n_obj) {
         if (!keys) return ray_error("type", "take: dict has no keys vector");
         ray_t* nk = ray_take_fn(keys, n_obj);
         if (RAY_IS_ERR(nk)) return nk;
+        /* past the length the keys come round again: a dict holds each
+         * key once (#2607) */
+        ray_t* bad = nk->len > keys->len ? ray_dict_keys_check(nk, "take") : NULL;
+        if (bad) { ray_release(nk); return bad; }
         ray_t* nv = vals ? ray_take_fn(vals, n_obj) : ray_list_new(0);
         if (!nv || RAY_IS_ERR(nv)) { ray_release(nk); return nv ? nv : ray_error("oom", NULL); }
         return ray_dict_new(nk, nv);

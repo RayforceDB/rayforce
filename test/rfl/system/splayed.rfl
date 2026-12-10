@@ -28,7 +28,11 @@
 (.sys.exec "rm -rf /tmp/rfl_splayed_dup")
 (set J-L (table [sym qty px] (list ['A 'B] [10 20] [1.0 2.0])))
 (set J-R (table [sym qty venue] (list ['A 'C] [100 300] ['X 'Z])))
-(.db.splayed.set "/tmp/rfl_splayed_dup/join/" (full-join [sym] J-L J-R)) !- domain
+;; A join of tables that share qty keeps one qty (#2607), so it is written
+;; and read back whole; a table cannot hold two columns of one name.
+(set J-W (.db.splayed.set "/tmp/rfl_splayed_dup/join/" (full-join [sym] J-L J-R)))
+(cols (.db.splayed.get "/tmp/rfl_splayed_dup/join/")) -- [sym qty px venue]
+(asc (at (.db.splayed.get "/tmp/rfl_splayed_dup/join/") 'qty)) -- [20 100 300]
 (.db.splayed.set "/tmp/rfl_splayed_dup/csv/" (table [a a] (list [1 2] [10 20]))) !- domain
 
 ;; ────────────── morsel-boundary table (1024 rows) ──────────────

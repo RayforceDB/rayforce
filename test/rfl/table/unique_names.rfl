@@ -1,0 +1,113 @@
+;; @requires: posix  (the CSV fixtures are written through a POSIX shell via .sys.exec)
+;; A table holds each column name once and a dict each key once; neither
+;; holds the empty symbol (#2607).  Where a table or dict is built, a
+;; repeated or empty name is a domain error that names it.
+
+;; ─────────────────────────── table, xcol, xcols, xkey ──────────────────────
+(try (table [a a] (list [1] [2])) (fn [e] (at e 'msg))) -- "table: duplicate column name `a`"
+(try (table (as 'SYMBOL ["" "b"]) (list [1] [2])) (fn [e] (at e 'msg))) -- "table: empty column name"
+(cols (table [a b] (list [1] [2]))) -- [a b]
+(set t (table [a b c] (list [1 2] [3 4] [5 6])))
+(try (xcol t [b b c]) (fn [e] (at e 'msg))) -- "xcol: duplicate column name `b`"
+(try (xcol t (as 'SYMBOL ["a" "" "c"])) (fn [e] (at e 'msg))) -- "xcol: empty column name"
+(cols (xcol t [c b a])) -- [c b a]
+(try (xcols t [c c]) (fn [e] (at e 'msg))) -- "xcols: duplicate column name `c`"
+(try (xkey t [a a]) (fn [e] (at e 'msg))) -- "xkey: duplicate column name `a`"
+
+;; ─────────────────────────── dict, the {} literal, take ────────────────────
+(try (dict ['a 'a] [1 2]) (fn [e] (at e 'msg))) -- "dict: duplicate key `a`"
+(try (dict (as 'SYMBOL ["" "b"]) [1 2]) (fn [e] (at e 'msg))) -- "dict: empty key"
+(try (dict [1 2 1] [10 20 30]) (fn [e] (at e 'msg))) -- "dict: duplicate key 1"
+(try (dict ["x" "y" "x"] [1 2 3]) (fn [e] (at e 'msg))) -- "dict: duplicate key \"x\""
+(try (dict [0.0 -0.0] [1 2]) (fn [e] (at e 'msg))) -- "dict: duplicate key -0.0"
+(try (dict [0Nl 1 0Nl] [1 2 3]) (fn [e] (at e 'msg))) -- "dict: duplicate key 0Nl"
+(try {a: 1 "a": 2 a: 3} (fn [e] (at e 'msg))) -- "dict: duplicate key `a`"
+(count {a: 1 "a": 2}) -- 2
+(count (dict (til 100) (til 100))) -- 100
+(try (dict (concat (til 100) 7) (til 101)) (fn [e] (at e 'msg))) -- "dict: duplicate key 7"
+(try {a: 1 a: 2} (fn [e] (at e 'msg))) -- "dict: duplicate key `a`"
+(try {"x": 1 "x": 2} (fn [e] (at e 'msg))) -- "dict: duplicate key \"x\""
+{a: 1 b: 2} -- (dict ['a 'b] [1 2])
+;; a literal in a function body, compiled or not, when it is evaluated
+(set dupf (fn [] {a: 1 a: 2}))
+(try (dupf) (fn [e] (at e 'msg))) -- "dict: duplicate key `a`"
+(set dupg (fn [x] (+ x 1) {b: x b: 2}))
+(try (dupg 1) (fn [e] (at e 'msg))) -- "dict: duplicate key `b`"
+(try (take {a: 1 b: 2} 3) (fn [e] (at e 'msg))) -- "take: duplicate key `a`"
+(try (take {a: 1 b: 2} -3) (fn [e] (at e 'msg))) -- "take: duplicate key `b`"
+(take {a: 1 b: 2} 2) -- {a: 1 b: 2}
+(try (take (xkey (table [a b] (list [1 2] [3 4])) [a]) 3) (fn [e] (at e 'msg))) -- "take: duplicate key 1"
+
+;; ─────────────────────────── select and update ─────────────────────────────
+;; an output named twice makes two columns of one name: refused
+(try (select {x: a x: b from: t}) (fn [e] (at e 'msg))) -- "select: duplicate column name `x`"
+(try (select {x: (sum a) x: (sum b) from: t}) (fn [e] (at e 'msg))) -- "select: duplicate column name `x`"
+(try (select {s: (sum c) from: t by: [a a]}) (fn [e] (at e 'msg))) -- "select: duplicate column name `a`"
+(try (count (select {x: a x: b from: t})) (fn [e] (at e 'msg))) -- "select: duplicate column name `x`"
+(try (update {x: 1 x: 2 from: t}) (fn [e] (at e 'msg))) -- "update: duplicate column name `x`"
+;; the query's clauses are not a dict built as a value: asc: and desc: may
+;; repeat, and a repeated from:, where:, by:, take: or an update output of a
+;; column the table holds takes the first, as before
+(at (select {from: t asc: a desc: b asc: b}) 'a) -- [1 2]
+(at (select {from: t from: (table [a] (list [9]))}) 'a) -- [1 2]
+(at (select {from: t where: (> a 1) where: (< a 2)}) 'a) -- [2]
+(at (select {s: (sum c) from: t by: a by: b}) 'a) -- [1 2]
+(count (select {s: (sum c) from: t by: a take: 1 take: 2})) -- 1
+(at (update {a: 7 a: 8 from: t}) 'a) -- [7 7]
+
+;; ─────────────────────────── decoding ──────────────────────────────────────
+;; a payload naming a key or a column twice: the last `c` made a `b`
+(set S (ser (dict ['b 'a 'c] [1 2 3])))
+(set I (last (where (== S (as 'U8 99)))))
+(try (de (concat (concat (take S I) (as 'U8 [98])) (drop S (+ I 1)))) (fn [e] (at e 'msg))) -- "deserialize dict: duplicate key `b`"
+(set T (ser (table [b c] (list [1] [2]))))
+(set J (last (where (== T (as 'U8 99)))))
+(try (de (concat (concat (take T J) (as 'U8 [98])) (drop T (+ J 1)))) (fn [e] (at e 'msg))) -- "deserialize table: duplicate column name `b`"
+(de (ser (dict ['b 'a 'c] [1 2 3]))) -- (dict ['b 'a 'c] [1 2 3])
+
+;; ─────────────────────────── CSV ───────────────────────────────────────────
+(.sys.exec "rm -rf /tmp/rfl_unique_names && mkdir -p /tmp/rfl_unique_names && printf 'a,a,b\n1,2,3\n' > /tmp/rfl_unique_names/dup.csv && printf ',b\n1,2\n' > /tmp/rfl_unique_names/empty.csv && printf 'a,b\n1,2\n' > /tmp/rfl_unique_names/ok.csv") -- 0
+(try (.csv.read "/tmp/rfl_unique_names/dup.csv") (fn [e] (at e 'msg))) -- ".csv.read: duplicate column name `a`"
+(try (.csv.read "/tmp/rfl_unique_names/empty.csv") (fn [e] (at e 'msg))) -- ".csv.read: empty column name"
+(cols (.csv.read "/tmp/rfl_unique_names/ok.csv")) -- [a b]
+(try (.csv.splayed "/tmp/rfl_unique_names/dup.csv" "/tmp/rfl_unique_names/sp/") (fn [e] (at e 'msg))) -- ".csv.splayed: duplicate column name `a`"
+
+;; ─────────────────────────── joins ─────────────────────────────────────────
+;; A column both tables hold, no key: one column of that name in the left
+;; table's place.  The right value where the left row found a right row, the
+;; left value where it found none; a full-join row from the right alone
+;; takes the right value.
+(set u (table [a b c] (list [1 2] [30 40] [5 6])))
+(set v (table [a b] (list [1 3] [7 8])))
+(left-join [a] u v) -- (table [a b c] (list [1 2] [7 40] [5 6]))
+(inner-join [a] u v) -- (table [a b c] (list [1] [7] [5]))
+(xasc (full-join [a] u v) 'a) -- (table [a b c] (list [1 2 3] [7 40 8] [5 6 0Nl]))
+;; a right row whose value is null still replaces the left one
+(left-join [a] u (table [a b] (list [1 3] [0Nl 8]))) -- (table [a b c] (list [1 2] [0Nl 40] [5 6]))
+;; a left row with two right rows: one row each
+(asc (at (left-join [a] u (table [a b] (list [1 1] [7 9]))) 'b)) -- [7 9 40]
+;; no column shared: as before
+(cols (left-join [a] u (table [a d] (list [1 3] [7 8])))) -- [a b c d]
+;; a right column with no nulls: a null joined cell is a missing match,
+;; for each kind of column; one with a null is told by the rows matched
+(at (left-join [a] (table [a s] (list [1 2 3] ['p 'q 'r])) (table [a s] (list [1 3] ['x 'y]))) 's) -- ['x 'q 'y]
+(at (left-join [a] (table [a s] (list [1 2 3] ["p" "q" "r"])) (table [a s] (list [1 3] ["x" "y"]))) 's) -- (list "x" "q" "y")
+(at (left-join [a] (table [a f] (list [1 2 3] [0.5 1.5 2.5])) (table [a f] (list [1 3] [9.0 8.0]))) 'f) -- [9.0 1.5 8.0]
+(at (left-join [a] (table [a f] (list [1 2 3] [0.5 0Nf 2.5])) (table [a f] (list [1 3] [9.0 0Nf]))) 'f) -- [9.0 0Nf 0Nf]
+(at (left-join [a] (table [a d] (list [1 2 3] [2024.01.01 2024.01.02 2024.01.03])) (table [a d] (list [3] [2025.05.05]))) 'd) -- [2024.01.01 2024.01.02 2025.05.05]
+(at (left-join [a] (table [a i] (list [1 2 3] (as 'I32 [4 5 6]))) (table [a i] (list [2] (as 'I32 [9])))) 'i) -- (as 'I32 [4 9 6])
+(at (left-join [a] (table [a v] (list [1 2] [true false])) (table [a v] (list [2] [true]))) 'v) -- [true true]
+(at (left-join [a] (table [a v] (list [1 2] [true true])) (table [a v] (list [2] [false]))) 'v) -- [true false]
+;; types that differ: the cells of both, as concat holds them
+(at (left-join [a] u (table [a b] (list [1 3] [7.5 8.5]))) 'b) -- (list 7.5 40)
+;; asof-join: a left row no right row precedes keeps its left value
+(set u2 (table [s t b] (list ['x 'x] [1 5] [10 20])))
+(set v2 (table [s t b] (list ['x] [3] [99])))
+(asof-join [s t] u2 v2) -- (table [s t b] (list ['x 'x] [1 5] [10 99]))
+(window-join u2 v2 [s] 't) -- (table [s t b] (list ['x 'x] [1 5] [10 99]))
+;; window-join: an output named like a left column
+(try (window-join [s t] (list [0 0] [9 9]) u2 v2 {b: (sum b)}) (fn [e] (at e 'msg))) -- "window-join: output `b` is named like a left column"
+(try (window-join1 [s t] (list [0 0] [9 9]) u2 v2 {t: (sum b)}) (fn [e] (at e 'msg))) -- "window-join1: output `t` is named like a left column"
+(at (window-join [s t] (list [0 0] [9 9]) u2 v2 {c: (sum b)}) 'c) -- [99 99]
+
+(.sys.exec "rm -rf /tmp/rfl_unique_names") -- 0

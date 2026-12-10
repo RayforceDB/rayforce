@@ -22,6 +22,7 @@
  */
 
 #include "lang/eval.h"
+#include "table/dict.h"
 #include "core/runtime.h"
 #include "core/platform.h"   /* ray_stack_short: the depth guard */
 #include "lang/internal.h"
@@ -4833,6 +4834,8 @@ ray_t* ray_table_fn(ray_t* names, ray_t* cols) {
 
     if (_bxn) ray_release(_bxn);
     if (_bxc) ray_release(_bxc);
+    ray_t* bad = ray_table_names_check(tbl, "table");
+    if (bad) { ray_release(tbl); return bad; }
     return tbl;
 }
 
@@ -9052,7 +9055,16 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
     /* Non-list vectors (incl. RAY_DICT/RAY_TABLE): return themselves —
      * dict literals are self-evaluating; values stay unevaluated.  Use
      * the (dict ...) builtin for evaluated construction. */
-    if (obj->type != RAY_LIST) { ray_retain(obj); ret = obj; rows = 0; goto out; }
+    if (obj->type != RAY_LIST) {
+        /* A dict built as a value holds distinct keys (#2607).  A query's
+         * clause dict is no value: the query reads it unevaluated, and its
+         * asc: and desc: may repeat. */
+        if (obj->type == RAY_DICT) {
+            ray_t* bad = ray_dict_keys_check(ray_dict_slots(obj)[0], "dict");
+            if (bad) { ret = bad; rows = 0; goto out; }
+        }
+        ray_retain(obj); ret = obj; rows = 0; goto out;
+    }
 
     /* Empty list */
     if (ray_len(obj) == 0) { ray_retain(obj); ret = obj; rows = 0; goto out; }

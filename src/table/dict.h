@@ -67,4 +67,18 @@ ray_t* ray_dict_probe_sym_borrowed(ray_t* d, int64_t sym_id);
  * ray_error_free); callers test RAY_IS_ERR on a non-NULL result. */
 ray_t* ray_container_probe_sym(ray_t* v, int64_t sym_id);
 
+/* Names and keys made where tables and dicts are built are distinct and
+ * not empty (#2607).  Each answers NULL when they are, else an owned
+ * "domain" error naming the first that repeats an earlier one, or the
+ * empty one; `who` heads the message.  One pass with a hash over the
+ * values, so O(n).
+ *
+ * ray_names_check: symbol ids, as a table's schema holds them.
+ * ray_table_names_check: a table's column names.
+ * ray_dict_keys_check: a dict's keys of any kind; equal is what a lookup
+ * finds (a null equals a null), and only a symbol key can be empty. */
+ray_t* ray_names_check(const int64_t* ids, int64_t n, const char* who);
+ray_t* ray_table_names_check(ray_t* tbl, const char* who);
+ray_t* ray_dict_keys_check(ray_t* keys, const char* who);
+
 #endif /* RAY_DICT_H */

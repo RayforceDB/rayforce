@@ -37,6 +37,12 @@ Select specific columns with computed expressions:
 ; MSFT   378000
 ```
 
+Each output names one column of the result, so two outputs of one name, or a
+`by:` key named twice, are a `domain` error:
+`(select {x: price x: volume from: t})` raises one that names `x`. The
+query's clauses may repeat: `asc:` and `desc:` sort in the order
+written, and a repeated `from:`, `where:`, `by:` or `take:` uses the first.
+
 ### Projections that build on earlier projections
 
 A projection sees every projection defined before it in the same `select`,
@@ -2401,6 +2407,10 @@ tab
 ; GOOG   203    401
 ; MSFT    99    901
 ```
+
+An update output named twice is a `domain` error when the table holds no
+column of that name, since it would add two columns of one name; when the
+table holds the column, the first writes it.
 
 ### Conditional Update
 
