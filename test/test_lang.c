@@ -2186,16 +2186,31 @@ static test_result_t test_pmap_parallel(void) {
     TEST_ASSERT_TRUE(pm_same("(pmap heavy N)", "(map heavy N)"));
     TEST_ASSERT_TRUE(ray_pmap_test_parallel_elems() > c0);
     /* each worker's task VM frees its exec area with the VM: once the
-     * workers' heaps have grown, the same pmap commits nothing more */
-    for (int k = 0; k < 2; k++) {
-        int64_t a0 = ray_heap_anon_committed(), e0 = ray_pmap_test_parallel_elems();
+     * workers' heaps have grown, the same pmap commits nothing more.  How far
+     * each heap grows depends on how the elements fall to the workers and on
+     * the heaps earlier tests in the process left them, so the warm-up runs
+     * until a run commits nothing, which a leak never reaches; the runs
+     * after it may grow one worker's heap by one more pool, no more (#2576). */
+    const int64_t one_pool = (int64_t)1 << RAY_HEAP_POOL_ORDER;
+    int warm = 1;
+    for (;;) {
+        int64_t a = ray_heap_anon_committed();
+        r = pm_eval("(pmap heavy N)");
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_len(r) == 4000);
+        ray_release(r);
+        if (ray_heap_anon_committed() == a) break;
+        TEST_ASSERT_FMT(++warm <= 8, "pmap: still committing after %d runs", warm - 1);
+    }
+    int64_t a0 = ray_heap_anon_committed();
+    for (int k = 0; k < 8; k++) {
+        int64_t e0 = ray_pmap_test_parallel_elems();
         r = pm_eval("(pmap heavy N)");
         TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_len(r) == 4000);
         ray_release(r);
         TEST_ASSERT_TRUE(ray_pmap_test_parallel_elems() > e0);
-        TEST_ASSERT_FMT(ray_heap_anon_committed() == a0, "pmap %d: %lld bytes more committed",
-                        k, (long long)(ray_heap_anon_committed() - a0));
     }
+    TEST_ASSERT_FMT(ray_heap_anon_committed() - a0 <= one_pool, "pmap: %lld bytes more committed over 8 runs",
+                    (long long)(ray_heap_anon_committed() - a0));
 
     /* not proven pure: no element reaches a worker */
     const char* impure[] = {
