@@ -38569,6 +38569,12 @@ typedef struct {
      * past FV_ARM_MAX every do keeps it */
     ray_t*         arm[FV_ARM_MAX];
     bool           arm_live[FV_ARM_MAX];
+    bool           arm_agg[FV_ARM_MAX];   /* a test above the arm reads an aggregate */
+    int8_t         arm_other[FV_ARM_MAX]; /* the type the if's other arms give, 0 unknown */
+    ray_t*         arm_if[FV_ARM_MAX];    /* the if each arm is an arm of */
+    ray_t*         fl_arg;                /* the argument of the first or last being walked */
+    ray_t*         fl_saved[FV_ARM_MAX];  /* the fl_arg of each first or last walked around it */
+    int            fl_n, fl_over;
     int            n_arm;
     bool           by_off;
     /* an update by: reads a count of such an if by another route than the
@@ -38869,6 +38875,20 @@ static bool fv_arm_types_differ(ray_t* e, int64_t i) {
     return false;
 }
 
+/* The one type the arms of the if `e` other than element `i` give, or 0
+ * when one is not known or two differ. */
+static int8_t fv_other_arms_type(ray_t* e, int64_t i) {
+    int8_t t = 0;
+    for (int64_t j = 2; j < e->len; j++) {
+        bool arm = (j & 1) == 0 || j == e->len - 1;
+        if (!arm || j == i) continue;
+        int8_t tj = fv_arm_type(((ray_t**)ray_data(e))[j], 0);
+        if (!tj || (t && tj != t)) return 0;
+        t = tj;
+    }
+    return t;
+}
+
 /* The by: reading of a do's value (#2555), out of line and with its state
  * in `fc`: fv_subst's frame recurses as deep as the expression. */
 static bool fv_by_count(ray_t* e, const fv_cols_t* fc) {
@@ -38895,6 +38915,153 @@ static __attribute__((noinline)) void fv_by_leave(ray_t* e, fv_cols_t* fc) {
  * evaluator reads whole; an arm the literal tests never take) is marked
  * as one inside which every do keeps its old route.  A do anywhere else,
  * nested deeper in an arm, keeps it too. */
+/* Is argument `i` of `e` the last form of a do that is directly a live arm
+ * of the by: reading (fv_by_arg's marks)? */
+static bool fv_by_do_last(ray_t* e, int64_t i, const fv_cols_t* fc) {
+    if (walk_head_form(((ray_t**)ray_data(e))[0]) != (const void*)ray_do_fn || i != e->len - 1 ||
+        fc->by_off || (fc->upd && fc->in_count) || fc->n_arm == 0 || fc->arm[fc->n_arm - 1] != e) return false;
+    for (int k = 0; k < fc->n_arm; k++) if (!fc->arm_live[k]) return false;
+    return true;
+}
+
+static ray_t* fv_subst(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc);
+
+/* Is `e` a call of the first or last builtin, judged by the object its head
+ * holds? */
+static __attribute__((noinline)) bool fv_first_last_call(ray_t* e) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2) return false;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || fn->type != RAY_UNARY) return false;
+    void* f = (void*)(uintptr_t)fn->i64;
+    return f == (void*)ray_first_fn || f == (void*)ray_last_fn;
+}
+
+/* Entering and leaving the argument of `e`: the argument of a first or
+ * last is marked while it is walked (past FV_ARM_MAX nested ones the
+ * outer mark stays, which no arm chain of those matches). */
+static __attribute__((noinline)) void fv_by_fl_enter(ray_t* e, int64_t i, fv_cols_t* fc) {
+    if (!fc->by || i != 1 || !fv_first_last_call(e)) return;
+    if (fc->fl_over || fc->fl_n == FV_ARM_MAX) { fc->fl_over++; return; }
+    fc->fl_saved[fc->fl_n++] = fc->fl_arg;
+    fc->fl_arg = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+}
+static __attribute__((noinline)) void fv_by_fl_leave(ray_t* e, int64_t i, fv_cols_t* fc) {
+    if (!fc->by || i != 1 || !fv_first_last_call(e)) return;
+    if (fc->fl_over) { fc->fl_over--; return; }
+    fc->fl_arg = fc->fl_saved[--fc->fl_n];
+}
+
+/* Is the marked arm chain an if that is first's or last's argument, each
+ * further if an arm of the one before? */
+static bool fv_by_fl_chain(const fv_cols_t* fc) {
+    if (fc->n_arm == 0 || !fc->fl_arg || fc->arm_if[0] != fc->fl_arg) return false;
+    for (int k = 1; k < fc->n_arm; k++) if (fc->arm_if[k] != fc->arm[k - 1]) return false;
+    return true;
+}
+
+/* Is `t` a numeric type an if's typing promotes (bool to f64)? */
+static bool fv_num_type(int8_t t) { return t >= RAY_BOOL && t <= RAY_F64; }
+
+/* A global named as such a do's last form, read when the do runs, after
+ * its statements (#2572): (f name ids nr agg other), with ids a private
+ * column of the rows' numbers, nr the table's rows, agg whether a test
+ * above the arm reads an aggregate and other the type the if's other arms
+ * give (0 when not known).  The value is read as the same value written
+ * there:
+ * - a typed vector of nr values is a column, read at the rows being
+ *   evaluated;
+ * - a typed vector of another length is the length error;
+ * - any other value (an atom, a string, a list, a table, a dict, a
+ *   function) is one value, refused under a test on an aggregate and
+ *   otherwise the value in each of those rows;
+ * and as the written if types its value by both arms, a numeric value
+ * beside a numeric arm of a wider type is that type.  Called through a
+ * function no name reaches; it calls no user function. */
+static ray_t* fv_name_rows_fn(ray_t** args, int64_t n) {
+    if (n != 5 || !args[0] || RAY_IS_ERR(args[0]) || !args[1] || args[1]->type != RAY_I64 ||
+        !args[2] || args[2]->type != -RAY_I64 || !args[3] || args[3]->type != -RAY_BOOL ||
+        !args[4] || args[4]->type != -RAY_I64)
+        return ray_error("type", NULL);
+    ray_t* x = args[0];
+    int64_t nr = args[2]->i64;
+    int8_t other = (int8_t)args[4]->i64;
+    ray_t* out;
+    if (ray_is_vec(x)) {
+        if (ray_len(x) != nr)
+            return ray_error("length", "aggregate input has %lld values for %lld rows",
+                             (long long)ray_len(x), (long long)nr);
+        out = slice_col_by_idx(x, args[1]);
+    } else {
+        if (args[3]->b8) return ray_error("domain", "by: output aggregates an aggregate of the group");
+        /* a builtin written there does not compile as an aggregate argument */
+        if (x->type >= RAY_UNARY && x->type <= RAY_VARY)
+            return ray_error("domain", "select by: failed to compile aggregation argument");
+        if (x->type >= 0 && x->type < RAY_LAMBDA) { ray_retain(x); return x; }   /* a list, a table, a dict: whole */
+        ray_t* one = ray_enlist_fn(&x, 1);
+        if (!one || RAY_IS_ERR(one)) return one ? one : ray_error("oom", NULL);
+        ray_t* cnt = ray_i64(ray_len(args[1]));
+        out = cnt && !RAY_IS_ERR(cnt) ? ray_take_fn(one, cnt) : ray_error("oom", NULL);
+        if (cnt && !RAY_IS_ERR(cnt)) ray_release(cnt);
+        ray_release(one);
+    }
+    if (!out || RAY_IS_ERR(out) || args[3]->b8 || !ray_is_vec(out) || !fv_num_type(out->type) ||
+        !fv_num_type(other) || other <= out->type)
+        return out;
+    ray_t* ts = ray_sym(ray_sym_intern(ray_type_name(other), strlen(ray_type_name(other))));
+    ray_t* cast = ts && !RAY_IS_ERR(ts) ? ray_cast_fn(ts, out) : ray_error("oom", NULL);
+    if (ts && !RAY_IS_ERR(ts)) ray_release(ts);
+    ray_release(out);
+    return cast;
+}
+
+/* `(f name ids nr agg other)` (fv_name_rows_fn) for argument `i` of `e` when it is a
+ * global's name as a live do arm's last form under by: (fv_by_do_last);
+ * NULL otherwise.  A name a column, a parameter or a let holds is left. */
+static __attribute__((noinline)) ray_t* fv_by_name_arg(ray_t* e, int64_t i, ray_t* tbl, bool rows, fv_cols_t* fc) {
+    if (!fc->by || !rows || fc->upd) return NULL;
+    ray_t* nm = ((ray_t**)ray_data(e))[i];
+    if (!nm || nm->type != -RAY_SYM || (nm->attrs & ATTR_QUOTED) || !fv_by_do_last(e, i, fc) ||
+        !fv_by_fl_chain(fc)) return NULL;
+    if (query_fv_private(nm->i64) || tbl_has_col(tbl, nm->i64) || ray_env_has_lexical_local(nm->i64) ||
+        ray_sym_is_dotted(nm->i64)) return NULL;
+    int64_t nr = ray_table_nrows(tbl);
+    if (nr <= 1) return NULL;
+    /* the route is chosen as the name written without the do chooses it:
+     * by its value now, a vector as long as the table (fv_subst); the
+     * value read is the one the do gives, after its statements */
+    ray_t* now = ray_env_get(nm->i64);
+    if (!now || RAY_IS_ERR(now) || !ray_is_vec(now) || ray_len(now) != nr) return NULL;
+    ray_t* ids = ray_vec_new(RAY_I64, nr);
+    if (!ids || RAY_IS_ERR(ids)) return ids ? ids : ray_error("oom", NULL);
+    ids->len = nr;
+    for (int64_t k = 0; k < nr; k++) ((int64_t*)ray_data(ids))[k] = k;
+    ray_t* col = fv_subst(ids, tbl, true, fc);    /* its private column's id */
+    ray_release(ids);
+    if (!col || RAY_IS_ERR(col)) return col ? col : ray_error("oom", NULL);
+    ray_t* f = ray_fn_core_vary("vector", RAY_FN_NONE, fv_name_rows_fn);
+    bool agg = false;
+    for (int k = 0; k < fc->n_arm; k++) agg |= fc->arm_agg[k];
+    ray_t* na = ray_i64(nr);
+    ray_t* ag = ray_bool(agg);
+    ray_t* ot = ray_i64(fc->arm_other[fc->n_arm - 1]);
+    ray_t* c = (f && !RAY_IS_ERR(f) && na && !RAY_IS_ERR(na) && ag && !RAY_IS_ERR(ag) &&
+                ot && !RAY_IS_ERR(ot)) ? ray_list_new(6) : NULL;
+    if (c && !RAY_IS_ERR(c)) c = ray_list_append_take(c, f);
+    if (c && !RAY_IS_ERR(c)) c = ray_list_append_take(c, nm);
+    if (c && !RAY_IS_ERR(c)) c = ray_list_append_take(c, col);
+    if (c && !RAY_IS_ERR(c)) c = ray_list_append_take(c, na);
+    if (c && !RAY_IS_ERR(c)) c = ray_list_append_take(c, ag);
+    if (c && !RAY_IS_ERR(c)) c = ray_list_append_take(c, ot);
+    if (f && !RAY_IS_ERR(f)) ray_release(f); else if (f) ray_error_free(f);
+    if (na && !RAY_IS_ERR(na)) ray_release(na); else if (na) ray_error_free(na);
+    if (ag && !RAY_IS_ERR(ag)) ray_release(ag); else if (ag) ray_error_free(ag);
+    if (ot && !RAY_IS_ERR(ot)) ray_release(ot); else if (ot) ray_error_free(ot);
+    ray_release(col);
+    return c ? c : ray_error("oom", NULL);
+}
+
 static __attribute__((noinline)) bool fv_by_arg(ray_t* e, int64_t i, bool rows, fv_cols_t* fc) {
     if (!fc->by || !rows) return false;
     ray_t** el = (ray_t**)ray_data(e);
@@ -38903,21 +39070,24 @@ static __attribute__((noinline)) bool fv_by_arg(ray_t* e, int64_t i, bool rows, 
         if (!el[i] || ((i & 1) && i != e->len - 1)) return false;   /* a test */
         bool is_do = el[i]->type == RAY_LIST && el[i]->len >= 2 &&
                      walk_head_form(((ray_t**)ray_data(el[i]))[0]) == (const void*)ray_do_fn;
-        bool tests = true;
-        for (int64_t j = 1; j + 1 < e->len && tests; j += 2)
-            tests = (el[j] && el[j]->type == -RAY_BOOL && !(el[j]->attrs & ATTR_QUOTED)) ||
-                    select_fallback_has_agg(el[j]);
+        bool tests = true, agg = false;
+        for (int64_t j = 1; j + 1 < e->len && tests; j += 2) {
+            bool lit = el[j] && el[j]->type == -RAY_BOOL && !(el[j]->attrs & ATTR_QUOTED);
+            tests = lit || select_fallback_has_agg(el[j]);
+            agg |= !lit;
+        }
         bool live = tests && !fv_if_arm_dead(e, i);
         if (live && !is_do) return false;
         if (fc->n_arm < FV_ARM_MAX) {
             fc->arm[fc->n_arm] = el[i];
+            fc->arm_agg[fc->n_arm] = agg;
+            fc->arm_other[fc->n_arm] = fv_other_arms_type(e, i);
+            fc->arm_if[fc->n_arm] = e;
             fc->arm_live[fc->n_arm++] = live && !fv_arm_types_differ(e, i);
         } else fc->by_off = true;
         return false;
     }
-    if (cf != (const void*)ray_do_fn || i != e->len - 1 || fc->by_off || (fc->upd && fc->in_count) ||
-        fc->n_arm == 0 || fc->arm[fc->n_arm - 1] != e) return false;
-    for (int k = 0; k < fc->n_arm; k++) if (!fc->arm_live[k]) return false;
+    if (!fv_by_do_last(e, i, fc)) return false;
     /* only a vector written as the do's last form: a name, or a form
      * reading one, is read when the statements before it have run */
     ray_t* last = el[i];
@@ -39078,7 +39248,10 @@ static ray_t* fv_subst(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
                  fv_arg_rows(e, i, tbl, rows, hfn) || (json_path && i == 2) ||
                  (rows && !hfn && fv_helper_arg_rows(e, i, tbl)) ||   /* #1760 */
                  (rows_fn && ray_fn_row_arg(fv_head_fn(e), e->len - 1, i));
-        ray_t* c = fv_subst(el[i], tbl, r, fc);
+        ray_t* c = r ? NULL : fv_by_name_arg(e, i, tbl, rows, fc);
+        fv_by_fl_enter(e, i, fc);
+        if (!c) c = fv_subst(el[i], tbl, r, fc);
+        fv_by_fl_leave(e, i, fc);
         fv_by_after(e, i, fc);
         if (!c || RAY_IS_ERR(c)) { fc->proj = proj0; fv_by_leave(e, fc); if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
         if (!out && c == el[i]) { ray_release(c); continue; }
