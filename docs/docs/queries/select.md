@@ -24,6 +24,8 @@ Select all columns from a table (identity query):
 ; MSFT   420    900
 ```
 
+`from:` is evaluated once, before the rest of the query. A list it evaluates to is not run as code; it raises `type`: `(select {from: (list (quote set) (quote zz) 5)})` raises `type` and leaves `zz` unset, whatever the outputs read ([#2582](https://github.com/RayforceDB/rayforce/issues/2582)).
+
 Select specific columns with computed expressions:
 
 ```lisp

@@ -1,0 +1,39 @@
+;; #2582: a from: that evaluates to a list is a type error, and the list is
+;; not run again as code, in a select or an update, with a column read
+;; through a dotted name (c.dd) as with its plain spelling (dd c).
+(set t (table [c v] (list [2024.03.02 2024.05.05] [1 2])))
+(set zz 0)
+
+;; a from: whose value is a list that would set zz
+(select {r: c.dd from: (list (quote set) (quote zz) 5)}) !- type
+zz -- 0
+((fn [x] (select {r: c.dd from: (list (quote set) (quote zz) 5)})) 1) !- type
+zz -- 0
+(select {r: (count c) from: (list (quote set) (quote zz) 5) by: c.mm}) !- type
+zz -- 0
+(select {r: c from: (list (quote set) (quote zz) 5) where: (> c.dd 1)}) !- type
+zz -- 0
+(update {r: c.dd from: (list (quote set) (quote zz) 6)}) !- type
+zz -- 0
+((fn [x] (update {r: c.mm from: (list (quote set) (quote zz) 6)})) 1) !- type
+zz -- 0
+;; the plain spelling
+(select {r: (dd c) from: (list (quote set) (quote zz) 7)}) !- type
+(update {r: (dd c) from: (list (quote set) (quote zz) 8)}) !- type
+zz -- 0
+
+;; the error names the list, as the plain spelling's does
+(set msg (fn [f] (at (try (f) (fn [e] e)) 'msg)))
+(msg (fn [] (select {r: c.dd from: (list (quote count) (quote t))}))) -- (msg (fn [] (select {r: (dd c) from: (list (quote count) (quote t))})))
+(msg (fn [] (update {r: c.dd from: (list (quote quote) (quote t))}))) -- (msg (fn [] (update {r: (dd c) from: (list (quote quote) (quote t))})))
+(msg (fn [] (select {r: c.dd from: (enlist t)}))) -- (msg (fn [] (select {r: (dd c) from: (enlist t)})))
+
+;; a table, a name, a computed table and a parameter keep their answers
+(select {r: c.dd from: t}) -- (select {r: (dd c) from: t})
+(select {r: c.dd from: (take t 1)}) -- (select {r: (dd c) from: (take t 1)})
+(select {r: c.dd from: (select {c: c from: t})}) -- (select {r: (dd c) from: t})
+((fn [x] (select {r: c.dd from: x})) t) -- (select {r: (dd c) from: t})
+(update {r: c.mm from: t}) -- (update {r: (mm c) from: t})
+(set u (table [c v] (list [2024.03.02 2024.05.05] [1 2])))
+(update {r: c.mm from: 'u}) -- 'u
+u -- (update {r: (mm c) from: t})
