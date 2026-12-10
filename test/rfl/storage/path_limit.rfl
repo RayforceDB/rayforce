@@ -66,10 +66,10 @@
 (at (try (.db.splayed.set (P "g" 999) T20 {compress: false}) (fn [e] e)) 'msg) -- (Mx ".db.splayed.set" 999 998)
 ;; nothing was created for the refused save
 (.fs.size (P "g" 999)) !- io
-;; a compressed file takes no .tmp: /<name> (L+1)
-(.db.splayed.set (P "c" 1002) T20 {compress: true}) -- T20
-(.db.splayed.get (P "c" 1002)) -- T20
-(at (try (.db.splayed.set (P "c" 1003) T20 {compress: true}) (fn [e] e)) 'msg) -- (Mx ".db.splayed.set" 1003 1002)
+;; a compressed file is written through its .tmp too: /<name>.tmp (L+5)
+(.db.splayed.set (P "c" 998) T20 {compress: true}) -- T20
+(.db.splayed.get (P "c" 998)) -- T20
+(at (try (.db.splayed.set (P "c" 999) T20 {compress: true}) (fn [e] e)) 'msg) -- (Mx ".db.splayed.set" 999 998)
 ;; a SYM column with its own symbol file: /.<name>.sym.tmp (L+10)
 (set Y20 (table [aaaaaaaaaaaaaaaaaaaa] (list ['x 'y 'x])))
 (.db.splayed.set (P "y" 993) Y20 {symfile: 'column}) -- Y20
@@ -82,13 +82,13 @@
 (.db.splayed.set (P "k" 992) K20) -- K20
 (.col.link? (at (.db.splayed.get (P "k" 992)) C20)) -- true
 (at (try (.db.splayed.set (P "k" 993) K20) (fn [e] e)) 'msg) -- (Mx ".db.splayed.set" 993 992)
-;; a parted table's columns stream: /.stream-<name>.pool (L+14)
+;; a parted table's columns stream, compressed: /.stream-<name>.col.g2 (L+16)
 (.db.splayed.set "/tmp/rf_path_limit_s/2024.01.01/t/" T20) -- T20
 (.db.splayed.set "/tmp/rf_path_limit_s/2024.01.02/t/" T20) -- T20
 (set PT (.db.parted.get "/tmp/rf_path_limit_s/" 't))
-(count (.db.splayed.set (P "p" 989) PT)) -- 6
-(count (.db.splayed.get (P "p" 989))) -- 6
-(at (try (.db.splayed.set (P "p" 990) PT) (fn [e] e)) 'msg) -- (Mx ".db.splayed.set" 990 989)
+(count (.db.splayed.set (P "p" 987) PT {compress: true})) -- 6
+(count (.db.splayed.get (P "p" 987))) -- 6
+(at (try (.db.splayed.set (P "p" 988) PT {compress: true}) (fn [e] e)) 'msg) -- (Mx ".db.splayed.set" 988 987)
 
 ;; ─── over a table already there: a new generation ────────────────────────
 ;; dir/.generations/g-<time>-<pid>-<n> comes before the longest name, so the
@@ -121,14 +121,24 @@
 
 ;; ─── an append: every column streams, /.stream-<name>.pool (L+14) ────────
 (set La (- (- 1022 (probe "a1")) 34))
-(.db.splayed.set (P "a" (+ La 1)) T20) -- T20
+(.db.splayed.set (P "a" (+ La 1)) T20 {compress: false}) -- T20
 (at (try (.db.splayed.append (P "a" (+ La 1)) T20) (fn [e] e)) 'msg) -- (Mx ".db.splayed.append" (+ La 1) La)
 (count (.db.splayed.get (P "a" (+ La 1)))) -- 3
 (set La (- (- 1022 (probe "a2")) 34))
-(.db.splayed.set (P "a" La) T20) -- T20
+(.db.splayed.set (P "a" La) T20 {compress: false}) -- T20
 (.db.splayed.append (P "a" La) T20) -- T20
 (count (.db.splayed.get (P "a" La))) -- 6
 (+ (+ (G (P "a" La)) 35) La) -- 1023
+;; a compressed table's columns stream to /.stream-<name>.col.g2 (L+16)
+(set La (- (- 1022 (probe "b1")) 36))
+(.db.splayed.set (P "b" (+ La 1)) T20 {compress: true}) -- T20
+(at (try (.db.splayed.append (P "b" (+ La 1)) T20) (fn [e] e)) 'msg) -- (Mx ".db.splayed.append" (+ La 1) La)
+(count (.db.splayed.get (P "b" (+ La 1)))) -- 3
+(set La (- (- 1022 (probe "b2")) 36))
+(.db.splayed.set (P "b" La) T20 {compress: true}) -- T20
+(.db.splayed.append (P "b" La) T20) -- T20
+(count (.db.splayed.get (P "b" La))) -- 6
+(+ (+ (G (P "b" La)) 37) La) -- 1023
 ;; an append where no table is: a fresh save, with its limits
 (.db.splayed.append (P "n" 1011) T1) -- T1
 (.db.splayed.get (P "n" 1011)) -- T1
