@@ -3595,6 +3595,50 @@ static test_result_t test_empty_inference_errors(void) {
     PASS();
 }
 
+/* A builtin a restricted connection may not call is not called to type an
+ * empty column either: a select whose where: keeps no row calls each
+ * aggregate once over an empty vector only when the call is allowed, and
+ * raises access where it is not, as the call does.  The probe counts its
+ * calls; run unrestricted, each form reaches it. */
+static int64_t restricted_probe_calls;
+static ray_t* restricted_probe(ray_t* input) {
+    (void)input;
+    restricted_probe_calls++;
+    return ray_i64(0);
+}
+static test_result_t test_empty_group_restricted_probe(void) {
+    ray_t* fn = ray_fn_unary("rprobe", RAY_FN_AGGR | RAY_FN_RESTRICTED, restricted_probe);
+    TEST_ASSERT_NOT_NULL(fn);
+    ray_env_set(ray_sym_intern("rprobe", 6), fn);
+    ray_release(fn);
+    ray_t* t = ray_eval_str("(set T (table [k v w] (list [\"a\" \"b\"] [1 2] [1.5 2.5])))");
+    TEST_ASSERT_NOT_NULL(t); TEST_ASSERT_FALSE(RAY_IS_ERR(t));
+    ray_release(t);
+    const char* forms[] = {
+        "(select {from: T by: k where: (== k \"z\") a: (rprobe v)})",
+        "(select {from: T by: k where: (== k \"z\") s: (sum v) a: (rprobe v) m: (med w) d: (distinct v) n: (count v) f: (first w)})",
+        "(select {from: T by: k where: (== k \"z\") a: (rprobe (do (let p v) p))})",
+    };
+    for (int i = 0; i < 3; i++) {
+        restricted_probe_calls = 0;
+        ray_t* out = ray_eval_str(forms[i]);
+        TEST_ASSERT_NOT_NULL(out);
+        if (RAY_IS_ERR(out)) ray_error_free(out); else ray_release(out);
+        int64_t open_calls = restricted_probe_calls;
+        restricted_probe_calls = 0;
+        ray_eval_set_restricted(true);
+        out = ray_eval_str(forms[i]);
+        ray_eval_set_restricted(false);
+        TEST_ASSERT_NOT_NULL(out);
+        bool refused = RAY_IS_ERR(out) && strcmp(ray_err_code(out), "access") == 0;
+        if (RAY_IS_ERR(out)) ray_error_free(out); else ray_release(out);
+        TEST_ASSERT_TRUE(open_calls > 0);
+        TEST_ASSERT_EQ_I(restricted_probe_calls, 0);
+        TEST_ASSERT_TRUE(refused);
+    }
+    PASS();
+}
+
 static test_result_t test_nth_bounds(void) {
     double values[] = {3.0, 1.0, 2.0};
     TEST_ASSERT_TRUE(isnan(ray_nth_dbl_inplace(NULL, 0, 0)));
@@ -8330,6 +8374,7 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/cd_bounded_select", test_cd_bounded_select, contract_setup, contract_teardown },
     { "agg_contract/cd_bounded_filtered", test_cd_bounded_filtered, contract_setup, contract_teardown },
     { "agg_contract/empty_inference_errors", test_empty_inference_errors, contract_setup, contract_teardown },
+    { "agg_contract/empty_group_restricted_probe", test_empty_group_restricted_probe, contract_setup, contract_teardown },
     { "agg_contract/nth_bounds", test_nth_bounds, contract_setup, contract_teardown },
     { "agg_contract/native_binary_output", test_native_binary_output, contract_setup, contract_teardown },
     { "agg_contract/native_streaming_output", test_native_streaming_output, contract_setup, contract_teardown },

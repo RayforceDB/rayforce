@@ -24827,10 +24827,12 @@ static ray_t* select_fallback_empty_col(ray_t* expr, ray_t* src, ray_t* tbl, int
 /* Zero groups still need the aggregate's column.  Run the aggregate once over
  * an empty vector of the source's type so the empty column keeps the type a
  * non-empty result would have had; if that probe cannot run, an empty LIST
- * column stands in, the shape the per-group path itself falls back to. */
+ * column stands in, the shape the per-group path itself falls back to.  A
+ * builtin the connection may not call raises access, as its call does. */
 static ray_t* empty_agg_column(ray_t* fn_name, ray_t* src) {
     ray_t* out = NULL;
     ray_t* fn_obj = fn_name ? ray_env_get(fn_name->i64) : NULL;
+    if (fn_obj && !RAY_IS_ERR(fn_obj) && ray_fn_refused(fn_obj)) return ray_error("access", "restricted");
     if (fn_obj && fn_obj->type == RAY_UNARY && src && ray_is_vec(src) && src->type != RAY_LIST) {
         ray_t* empty = ray_vec_new(src->type, 0);
         if (empty && !RAY_IS_ERR(empty)) {
@@ -24859,7 +24861,10 @@ static ray_t* empty_agg_column(ray_t* fn_name, ray_t* src) {
  * layout the DAG path produces. */
 /* Infer an empty grouped column from the aggregate's empty-input result.
  * Preserve source domains/widths when the result has the source element type. */
-static ray_t* empty_unary_group_result(ray_unary_fn fn, ray_t* source) {
+static ray_t* empty_unary_group_result(ray_t* fn_obj, ray_t* source) {
+    /* the builtin is called once, on no rows: refused as its call is */
+    if (ray_fn_refused(fn_obj)) return ray_error("access", "restricted");
+    ray_unary_fn fn = (ray_unary_fn)(uintptr_t)fn_obj->i64;
     if (!source) return ray_error("domain", "aggregation source missing");
     ray_t* input = ray_group_gather(source, NULL, 0);
     if (!input || RAY_IS_ERR(input)) return input ? input : ray_error("oom", NULL);
@@ -24956,7 +24961,7 @@ static ray_t* aggr_unary_per_group_buf(ray_t* expr, ray_t* tbl,
     if (rej) { ray_release(src); return rej; }
 
     if (n_groups == 0) {
-        ray_t* out = empty_unary_group_result(uf, src);
+        ray_t* out = empty_unary_group_result(fn_obj, src);
         ray_release(src); return out;
     }
 
@@ -28019,7 +28024,8 @@ static bool in_by_has_one_row(ray_t* e, int depth);
  * evaluates as its direct call (#2311), over no group: the empty column of
  * the type the aggregate's own route gives it, its argument evaluated over
  * the selected rows (none) as that route evaluates it (#2358).  NULL when
- * it has an effect, or no such column comes of it: a LIST column then. */
+ * it has an effect, or no such column comes of it: a LIST column then.
+ * The access error when the connection may not call the aggregate. */
 static bool do_in_helper_arg(ray_t* e, int depth, bool arg);
 static ray_t* zero_rows_table(ray_t* tbl, const int64_t* names, int64_t nc, int64_t nr);
 static ray_t* grouped_agg_do_empty(ray_t* expr, ray_t* tbl) {
@@ -28044,8 +28050,10 @@ static ray_t* grouped_agg_do_empty(ray_t* expr, ray_t* tbl) {
         ray_release(one);
     }
     if (!src || RAY_IS_ERR(src)) { if (src) ray_error_free(src); return NULL; }
-    ray_t* r = empty_unary_group_result((ray_unary_fn)(uintptr_t)fn->i64, src);
+    ray_t* r = empty_unary_group_result(fn, src);
     ray_release(src);
+    /* a refused call is the answer, as the call's own refusal is */
+    if (r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "access") == 0) return r;
     if (r && RAY_IS_ERR(r)) { ray_error_free(r); return NULL; }
     return r;
 }
@@ -52599,6 +52607,10 @@ by_dict_done:
                                 ray_release(agg_val);
                             }
                         }
+                        if (!agg_err && !agg_vec && out_groups == 0) {
+                            agg_vec = empty_agg_column(agg_fn_name, src_col_val);
+                            if (agg_vec && RAY_IS_ERR(agg_vec)) { agg_err = agg_vec; agg_vec = NULL; }
+                        }
                         if (agg_err) {
                             if (agg_vec) ray_release(agg_vec);
                             ray_release(src_col_val);
@@ -52607,7 +52619,6 @@ by_dict_done:
                             ray_release(groups); if (eval_tbl != tbl) ray_release(eval_tbl); ray_release(tbl);
                             scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return agg_err;
                         }
-                        if (!agg_vec && out_groups == 0) agg_vec = empty_agg_column(agg_fn_name, src_col_val);
                         ray_release(src_col_val);
                         agg_names[n_agg_out] = kid;
                         agg_results[n_agg_out] = agg_vec;
@@ -53194,7 +53205,7 @@ by_dict_done:
                     if (n_groups == 0) {
                         ray_t* fn_obj = ray_env_get(agg_fn_name->i64);
                         agg_vec = fn_obj && fn_obj->type == RAY_UNARY
-                            ? empty_unary_group_result((ray_unary_fn)(uintptr_t)fn_obj->i64, src_col_val)
+                            ? empty_unary_group_result(fn_obj, src_col_val)
                             : ray_error("type", "aggregate must be a unary function");
                         if (!agg_vec || RAY_IS_ERR(agg_vec)) {
                             ray_release(src_col_val);
@@ -53296,6 +53307,10 @@ by_dict_done:
                         store_typed_elem(agg_vec, gi, agg_val);
                         ray_release(agg_val);
                     }
+                    if (!agg_err && !agg_vec && n_groups == 0) {
+                        agg_vec = empty_agg_column(agg_fn_name, src_col_val);
+                        if (agg_vec && RAY_IS_ERR(agg_vec)) { agg_err = agg_vec; agg_vec = NULL; }
+                    }
                     if (agg_err) {
                         if (agg_vec) ray_release(agg_vec);
                         ray_release(src_col_val);
@@ -53304,7 +53319,6 @@ by_dict_done:
                         ray_release(groups); if (eval_tbl != tbl) ray_release(eval_tbl); ray_release(tbl);
                         scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return agg_err;
                     }
-                    if (!agg_vec && n_groups == 0) agg_vec = empty_agg_column(agg_fn_name, src_col_val);
                     ray_release(src_col_val);
                     agg_names[n_agg_out] = kid;
                     agg_results[n_agg_out] = agg_vec;
