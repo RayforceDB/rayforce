@@ -583,7 +583,7 @@ static const ray_sig_entry_t own_sigs[] = {
      "Functional table update (returns new table)"},
     {"pivot", "(pivot <t: table> <index: sym> <pivot: sym> <value: sym> <agg: fn>)",
      "Pivot table — reshape long to wide format"},
-    {"insert", "(insert <target: quoted name of a table, list or vector> <value: row or values>)",
+    {"insert", "(insert <target: a table, list or vector, or the quoted name of one> <value: row or values>) or (insert <target: list or vector, or the quoted name of one> <index: i64 atom or I64 vector> <value: any>) or (insert <target: parted table, or the quoted name of one> <partition-key: atom> <rows: list, table or dict>)",
      "Append rows, or grow a parted table's in-memory live tail with an explicit partition key"},
     /* docs: ; every column of the payload adds the same number of rows (`length` otherwise, and a named table keeps its value); a quoted target names the innermost visible local or parameter before a global, through a literal `insert` head or a global alias of it */
     {"upsert", "(upsert <t: table> <key: sym or sym vector> <row: dict>)",
