@@ -1,0 +1,27 @@
+;; #2617: the (quote v) the planner writes does not depend on what the
+;; name quote holds: a select answers as its direct call whether quote is
+;; the builtin, another builtin, a lambda, or a frame's binding.
+(set t (table [v k] (list [1 2 3 4] ['a 'b 'a 'b])))
+(set hs (fn [x] (enlist 'zz)))
+(set G [10 20 30 40])
+(set hg (fn [x] (+ x G)))
+(set hu (fn [x y] (enlist y)))
+
+(at (select {r: (hs v) from: t}) 'r) -- (list ['zz] ['zz] ['zz] ['zz])
+(at (select {r: (hg v) from: t}) 'r) -- (hg [1 2 3 4])
+(at (update {r: (hu v 'zz) from: t}) 'r) -- ['zz 'zz 'zz 'zz]
+(at (select {s: (sum v) from: t by: {a: k} where: (!= k 'a)}) 's) -- [6]
+
+(set quote count)
+(at (select {r: (hs v) from: t}) 'r) -- (list ['zz] ['zz] ['zz] ['zz])
+(at (select {r: (hs v) from: t}) 'r) -- (list (hs 1) (hs 2) (hs 3) (hs 4))
+(at (select {r: (hg v) from: t}) 'r) -- (hg [1 2 3 4])
+(at (update {r: (hu v 'zz) from: t}) 'r) -- ['zz 'zz 'zz 'zz]
+(at (select {s: (sum v) from: t by: {a: k} where: (!= k 'a)}) 's) -- [6]
+
+(set quote (fn [x] 0))
+(at (select {r: (hs v) from: t}) 'r) -- (list ['zz] ['zz] ['zz] ['zz])
+(at (update {r: (hu v 'zz) from: t}) 'r) -- ['zz 'zz 'zz 'zz]
+
+;; a frame binding quote: the select inside a lambda whose parameter is quote
+((fn [quote] (at (select {r: (hs v) from: t}) 'r)) count) -- (list ['zz] ['zz] ['zz] ['zz])
