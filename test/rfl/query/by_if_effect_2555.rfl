@@ -1,0 +1,93 @@
+;; under by:, an aggregate of a one-value if whose arm has an effect reads
+;; the arm's value as the same if without the effect reads it: a vector
+;; literal as long as the table, as a do's last form, is read per group as
+;; a column (#1492), not refused as an aggregate of an aggregate of the
+;; group (#2555).  The effect runs in each group that takes its arm.
+(set t (table [v k] (list [1 2 3 4] [1 2 1 2])))
+(set n 0)
+;; the issue's forms: no group takes the arm, and its effect never runs
+(at (select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) [0N 5 6 0N]) 0)) from: t by: v}) 'r) -- [0 0 0 0]
+(at (select {r: (first (if (> (sum v) 5) [0N 5 6 0N] 0)) from: t by: v}) 'r) -- [0 0 0 0]
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) [0N 5 6 0N]) 0)) from: t by: v}) 'r) -- [0 0 0 0]
+(at (update {r: (first (if (> (sum v) 5) [0N 5 6 0N] 0)) from: t by: v}) 'r) -- [0 0 0 0]
+n -- 0
+;; each group takes the arm: its rows of the vector, nulls skipped
+(at (select {r: (first (if (> (sum v) 1) (do (set n (+ n 1)) [0N 5 6 0N]) 0)) from: t by: k}) 'r) -- [6 5]
+n -- 2
+(at (select {r: (first (if (> (sum v) 1) [0N 5 6 0N] 0)) from: t by: k}) 'r) -- [6 5]
+(at (select {r: (last (if (> (sum v) 1) (do (set n (+ n 1)) [0N 5 6 0N]) 0)) from: t by: k}) 'r) -- [6 5]
+n -- 4
+;; one group takes it
+(at (select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) [0N 5 6 0N]) 0)) from: t by: k}) 'r) -- [0 5]
+n -- 5
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) [0N 5 6 0N]) 0)) from: t by: k}) 'r) -- [0 5 0 5]
+n -- 6
+(at (select {r: (sum (if (> (sum v) 5) (do (set n (+ n 1)) [1 2 3 4]) 0)) from: t by: k}) 'r) -- [0 6]
+n -- 7
+;; under a where:, the kept rows of each group
+(at (select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) [0N 5 6 0N]) 0)) from: t by: k where: (> v 1)}) 'r) -- [5 0]
+(at (select {r: (first (if (> (sum v) 5) [0N 5 6 0N] 0)) from: t by: k where: (> v 1)}) 'r) -- [5 0]
+;; a vector of another length raises length, as without the effect
+(set n 0)
+(select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) [0N 5 6]) 0)) from: t by: v}) !- length
+(select {r: (first (if (> (sum v) 5) [0N 5 6] 0)) from: t by: v}) !- length
+n -- 0
+;; an arm a literal test never takes is not read, as without the effect
+(at (select {r: (count (if false (do (set n (+ n 1)) [0N 5 6]) 0)) from: t by: v}) 'r) -- [1 1 1 1]
+(at (select {r: (count (if false [0N 5 6] 0)) from: t by: v}) 'r) -- [1 1 1 1]
+(at (select {r: (sum (if true 0 (do (set n (+ n 1)) [0N 5 6]))) from: t by: v}) 'r) -- [0 0 0 0]
+n -- 0
+;; a literal true test takes it
+(at (select {r: (sum (if true (do (set n (+ n 1)) [0N 5 6 0N]) 0)) from: t by: k}) 'r) -- [6 5]
+(at (select {r: (sum (if true [0N 5 6 0N] 0)) from: t by: k}) 'r) -- [6 5]
+;; a test the same for every group, not a literal, keeps the evaluator's
+;; reading, as without the effect
+(set n 0)
+(at (select {r: (sum (if (< 0 1) 0 (do (set n (+ n 1)) [0N 5 6 0N]))) from: t by: k}) 'r) -- [0 0]
+(at (select {r: (sum (if (< 0 1) 0 [0N 5 6 0N])) from: t by: k}) 'r) -- [0 0]
+(at (select {r: (count (if (not false) 0 (do (set n (+ n 1)) [0N 5 6]))) from: t by: k}) 'r) -- [1 1]
+(at (select {r: (count (if (not false) 0 [0N 5 6])) from: t by: k}) 'r) -- [1 1]
+n -- 0
+;; only a vector written as the do's last form: a name, or a form that
+;; reads one, keeps the refusal, whatever the statements before it do
+(set G4 [0N 5 6 0N])
+(select {r: (first (if (> (sum v) 5) (do (+ 1 2) G4) 0)) from: t by: k}) !- domain
+(at (select {r: (first (if (> (sum v) 5) G4 0)) from: t by: k}) 'r) -- [0 5]
+(set S [0N 5 6 0N])
+(select {r: (first (if (> (sum v) 5) (do (set S [0N 5 6]) S) 0)) from: t by: k}) !- domain
+(select {r: (first (if (> (sum v) 1) (do (set S [1 2 3 4]) (do S)) 0)) from: t by: k}) !- domain
+(set S [0N 5 6 0N])
+(select {r: (first (if (> (sum v) 1) (do (let S [9 8 7 6]) S) 0)) from: t by: k}) !- domain
+(set hs (fn [] (set S [0N 5 6])))
+(select {r: (first (if (> (sum v) 5) (do (hs) S) 0)) from: t by: k}) !- domain
+(select {r: (first (if (> (sum v) 5) (do (alter 'S set 1 9) S) 0)) from: t by: k}) !- domain
+S -- [0N 5 6 0N]
+(select {r: (first (if (> (sum v) 5) (do (eval (parse "(set S [1 9 9 9])")) S) 0)) from: t by: k}) !- domain
+(set T (table [a] (list [1 2])))
+(select {r: (first (if (> (sum v) 5) (do (insert 'T (list 3)) S) 0)) from: t by: k}) !- domain
+;; arms of different types keep the refusal: the form without the effect
+;; types the column by both arms ((+ 1 F) of a symbol arm raises type)
+(set n 0)
+(select {r: (+ 1 (first (if (> (count v) 99) (do (set n (+ n 1)) ['a 'b 'c 'd]) 0))) from: t by: k}) !- domain
+(select {r: (+ 1 (first (if (> (count v) 99) ['a 'b 'c 'd] 0))) from: t by: k}) !- type
+;; an update by: keeps the refusal for a count, which the form without
+;; the effect reads as the group's rows (#2144, #2563)
+(update {r: (count (if (> (sum v) 5) (do (set n (+ n 1)) [0N 5 6 0N]) 0)) from: t by: k}) !- domain
+(at (update {r: (count (if (> (sum v) 5) [0N 5 6 0N] 0)) from: t by: k}) 'r) -- [2 2 2 2]
+n -- 0
+;; a do nested deeper than an arm, or in an arm of an if inside an arm no
+;; group reads, keeps its old route, as the form without the effect: only
+;; a do that is itself a live arm is read per group
+(set n 0)
+(at (select {r: (count (if false (+ 0 (do (set n (+ n 1)) [0N 5 6])) 0)) from: t by: k}) 'r) -- [1 1]
+(at (select {r: (count (if false (+ 0 [0N 5 6]) 0)) from: t by: k}) 'r) -- [1 1]
+(at (select {r: (sum (if false (+ 0 (do (set n (+ n 1)) [1 2 3 4])) 0)) from: t by: k}) 'r) -- [0 0]
+(at (select {r: (sum (if false (+ 0 [1 2 3 4]) 0)) from: t by: k}) 'r) -- [0 0]
+(at (select {r: (sum (if true 0 (+ 0 (do (set n (+ n 1)) [1 2 3 4])))) from: t by: k}) 'r) -- [0 0]
+(at (select {r: (count (if true 0 (+ 0 (do (set n (+ n 1)) [0N 5 6])))) from: t by: k}) 'r) -- [1 1]
+(at (select {r: (sum (if (< 0 1) 0 (+ 0 (do (set n (+ n 1)) [1 2 3 4])))) from: t by: k}) 'r) -- [0 0]
+(at (select {r: (count (if (< 0 1) 0 (+ 0 (do (set n (+ n 1)) [0N 5 6])))) from: t by: k}) 'r) -- [1 1]
+(at (select {r: (sum (if false (if true (do (set n (+ n 1)) [1 2 3 4]) 0) 0)) from: t by: k}) 'r) -- [0 0]
+(at (select {r: (sum (if false (if true [1 2 3 4] 0) 0)) from: t by: k}) 'r) -- [0 0]
+(at (select {r: (count (if false (if true (do (set n (+ n 1)) [0N 5 6]) 0) 0)) from: t by: k}) 'r) -- [1 1]
+n -- 0
