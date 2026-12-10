@@ -20150,6 +20150,8 @@ static ray_t* edge_skip_walk_form(ray_t* e, ray_t* tbl, ray_t* fsk, ray_t* lsk) 
  * fallback, not the builtin's first cell (#1674).  Over `expr` as given,
  * helpers already inlined; returns the value, owned, or an error. */
 static ray_t* eval_expr_whole_column_impl(ray_t* expr, ray_t* tbl);
+static ray_t* edge_if_one_whole(ray_t* e, ray_t* tbl);
+static bool if_arm_values(ray_t* a, ray_t* whole, ray_t* tbl, int64_t nrows, bool* off, int depth);
 static ray_t* eval_whole_edge_skip(ray_t* expr, ray_t* tbl) {
     ray_t* fsk = ray_fn_unary("first", RAY_FN_NONE, first_skip_fn);
     ray_t* lsk = ray_fn_unary("last", RAY_FN_NONE, last_skip_fn);
@@ -20158,6 +20160,15 @@ static ray_t* eval_whole_edge_skip(ray_t* expr, ray_t* tbl) {
         r = ray_error("oom", NULL);
     } else {
         ray_t* edged = edge_skip_walk(expr, tbl, fsk, lsk);
+        /* (first|last X) the walk reads as the rows', X an if with an
+         * effect: X once, its value's length checked (#2554) */
+        ray_t* one = edged && !RAY_IS_ERR(edged) && edge_skip_call(edged) ? edge_if_one_whole(expr, tbl) : NULL;
+        if (one) {
+            ray_release(edged);
+            ray_release(fsk);
+            ray_release(lsk);
+            return one;
+        }
         g_edge_skip_live++;
         r = !edged || RAY_IS_ERR(edged) ? (edged ? edged : ray_error("oom", NULL))
                                         : eval_expr_whole_column_impl(edged, tbl);
@@ -24018,6 +24029,28 @@ static __attribute__((noinline, cold)) ray_t* select_if_one_whole(ray_t* expr, r
 }
 
 static ray_t* agg_if_one_whole(ray_t* e, ray_t* tbl, int64_t nrows);
+/* `src`, select_if_one_whole's spread of one value of another length than
+ * the `nrows` rows (each row's cell holds it), released: what first or last
+ * reads of that value as the same if without an effect reads it (#2554).
+ * A typed vector as long as the table before a where: (`full`) is read at
+ * the rows it keeps (`sel`), or as a whole when `sel` is NULL (the route
+ * has no selection, as before); a list, an empty vector or no vector is
+ * the value itself, for the builtin, as is one of one value, an atom's
+ * spread; any other vector is the arm's length error (#1492). */
+static ray_t* scalar_edge_keep_rows(ray_t* src, int64_t nrows, ray_t* sel);
+static __attribute__((noinline, cold)) ray_t* agg_if_edge_spread(ray_t* src, int64_t nrows, int64_t full, ray_t* sel) {
+    ray_t** cs = (ray_t**)ray_data(src);
+    ray_t* v = src->type == RAY_LIST && src->len > 0 ? cs[0] : NULL;
+    if (v) ray_retain(v);
+    ray_release(src);
+    if (!v) return NULL;
+    if (!ray_is_vec(v) || v->type == RAY_LIST || v->len <= 1) return v;   /* one value is as an atom (#1492) */
+    if (full >= 0 && full != nrows && v->len == full) return sel ? scalar_edge_keep_rows(v, full, sel) : v;
+    int64_t len = v->len;
+    ray_release(v);
+    return ray_error("length", "select: an if with an effect gives %lld values for %lld rows",
+                     (long long)len, (long long)nrows);
+}
 static ray_t* agg_call_if_one_whole(ray_t* e, ray_t* tbl, int64_t nrows);
 
 /* The output `expr` of a select its evaluator reads (a neighbour, or one
@@ -28435,8 +28468,19 @@ static ray_t* eval_scalar_agg_outputs(ray_t** dict_elems, int64_t dict_n,
              * standing for every row, as the update and the direct call read
              * it (#2265) */
             if (!src && !empty_whole && nrows > 0 && agg_src_expr->type == RAY_LIST && !query_expr_effect_free(agg_src_expr) &&
-                rw_has_if(agg_src_expr, tbl, 0))
+                rw_has_if(agg_src_expr, tbl, 0)) {
+                g_if_one_spread = false;
                 src = agg_if_one_whole(agg_src_expr, tbl, nrows);
+                /* first or last of a value of another length than the rows:
+                 * the arm's length error, as the same if without the effect
+                 * raises it (#1492, #2554) */
+                bool off = false;
+                if (edge && g_if_one_spread && src && !RAY_IS_ERR(src) &&
+                    ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(agg_src_expr))[0])) &&
+                    if_arm_values(agg_src_expr, NULL, tbl, -1, &off, 0))
+                    src = agg_if_edge_spread(src, nrows, src_tbl ? ray_table_nrows(src_tbl) : -1, sel);
+                g_if_one_spread = false;
+            }
             if (!src) src = rw_if_mix_err(agg_src_expr, tbl);
             if (!src) {
                 src = eval_expr_per_row_impl(agg_src_expr, tbl, nrows);
@@ -32090,6 +32134,120 @@ static ray_t* agg_if_one_whole(ray_t* e, ray_t* tbl, int64_t nrows) {
     ray_t* src = select_if_one_whole(red, tbl, nrows);
     ray_release(red);
     return src;
+}
+
+/* May `e` set the global `name`: a `set` of it anywhere in its text, the
+ * builtin judged by the function its head holds (an alias of set too), or a
+ * call of a helper or lambda, whose body may set it? */
+static bool if_arm_sets(ray_t* e, int64_t name, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 32) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (h && h->type == RAY_LIST) return true;   /* a lambda written in place, or a computed head */
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+        ray_t* f = ray_env_get_head(h->i64);   /* one lookup: the head's function, an alias's too */
+        if (f && f->type == RAY_LAMBDA) return true;
+        if (e->len == 3 && f && f->type == RAY_BINARY && (const void*)(uintptr_t)f->i64 == (const void*)ray_set_fn &&
+            es[1] && es[1]->type == -RAY_SYM && es[1]->i64 == name) return true;
+    }
+    for (int64_t i = 1; i < e->len; i++) if (if_arm_sets(es[i], name, depth + 1)) return true;
+    return false;
+}
+
+/* The issue's form (#2554): is every arm value of the if `a` (a do's last
+ * form, an inner if's arms) written as a value, a literal or a name no
+ * column or local holds?  `whole` is the arm read so far, for a set of the
+ * name in it.  With `nrows` >= 0, also: can one of them be a collection of
+ * another length than the rows and of more than one value, so that the
+ * evaluator's one pass cannot read it (a global by its length now, or set
+ * in its arm)?  A call is no such value: its arm keeps the route it had. */
+static bool if_arm_values(ray_t* a, ray_t* whole, ray_t* tbl, int64_t nrows, bool* off, int depth) {
+    if (!a || depth > 32) return false;
+    if (a->type == -RAY_SYM && !(a->attrs & ATTR_QUOTED)) {
+        if (tbl_has_col(tbl, a->i64) || ray_env_has_lexical_local(a->i64)) return false;
+        ray_t* g = ray_env_get_global(a->i64);
+        if (g && !RAY_IS_ERR(g) && (ray_is_vec(g) || g->type == RAY_LIST) && g->len != nrows && g->len > 1) *off = true;
+        if (whole && if_arm_sets(whole, a->i64, 0)) *off = true;
+        return true;
+    }
+    if (a->type != RAY_LIST || (a->attrs & ATTR_QUOTED)) {
+        if ((ray_is_vec(a) || a->type == RAY_LIST) && a->len != nrows && a->len > 1) *off = true;
+        return true;
+    }
+    if (a->len == 0) return false;
+    ray_t** as = (ray_t**)ray_data(a);
+    const void* hf = walk_head_form(as[0]);
+    if (hf && ray_is_cond_fn(hf)) {
+        if (a->len < 3) return false;
+        for (int64_t i = 2; i < a->len; i += 2)
+            if (!if_arm_values(as[i], as[i], tbl, nrows, off, depth + 1)) return false;
+        return (a->len & 1) == 1 || if_arm_values(as[a->len - 1], as[a->len - 1], tbl, nrows, off, depth + 1);
+    }
+    if (hf == (const void*)ray_do_fn && a->len >= 2)
+        return if_arm_values(as[a->len - 1], whole ? whole : a, tbl, nrows, off, depth + 1);
+    return false;
+}
+
+/* Does an arm of the if `a` (a do's whole form; through inner ifs) read as
+ * select_if_one_whole reads a taken arm, a helper written in place, one
+ * that may read a column?  That arm, taken, raises length after its effect
+ * ran (#2265); the evaluator's one pass reads it beside a column, so the
+ * if keeps that route.  Decided from the text, before any arm runs. */
+static bool if_arm_reads_column(ray_t* a, ray_t* tbl, int depth) {
+    if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len == 0 || depth > 32) return false;
+    ray_t** as = (ray_t**)ray_data(a);
+    const void* hf = walk_head_form(as[0]);
+    if (hf && ray_is_cond_fn(hf)) {
+        for (int64_t i = 2; i < a->len; i += 2)
+            if (if_arm_reads_column(as[i], tbl, depth + 1)) return true;
+        return (a->len & 1) == 0 && if_arm_reads_column(as[a->len - 1], tbl, depth + 1);
+    }
+    ray_t* inl = query_inline_lead_effects(a, tbl);
+    if (inl && RAY_IS_ERR(inl)) { ray_error_free(inl); inl = NULL; }
+    ray_t* b = inl ? inl : a;
+    bool reads = !expr_reads_no_column(b, tbl) && rw_may_read_column(b, tbl, 0);
+    if (inl) ray_release(inl);
+    return reads;
+}
+
+/* `(first X)` or `(last X)`, by the function the head holds, whose X is an
+ * if with an effect and conditions that read no row column, read once over
+ * the whole table as the keyless select reads it: the arm taken once, a
+ * value of the rows with its nulls skipped, and a value of another length
+ * the length error the same if without the effect raises (#1492, #2554).
+ * Its one value; NULL when `e` is no such call. */
+__attribute__((noinline, cold))
+static ray_t* edge_if_one_whole(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2 || !tbl || tbl->type != RAY_TABLE) return NULL;
+    int64_t nrows = ray_table_nrows(tbl);
+    if (nrows <= 0) return NULL;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64) ||
+        ray_env_has_lexical_local(h->i64)) return NULL;
+    ray_t* fn = agg_head_fn(h->i64);
+    if (!fn || fn->type != RAY_UNARY) return NULL;
+    ray_unary_fn uf = (ray_unary_fn)(uintptr_t)fn->i64;
+    if (uf != ray_first_fn && uf != ray_last_fn) return NULL;
+    ray_t* arg = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+    /* the cheap test first: an if whose arms may be off the rows */
+    if (!arg || arg->type != RAY_LIST || (arg->attrs & ATTR_QUOTED) || arg->len < 3 ||
+        !ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(arg))[0]))) return NULL;
+    bool off = false;
+    if (!if_arm_values(arg, NULL, tbl, nrows, &off, 0) || !off ||
+        query_expr_effect_free(arg) || !rw_has_if(arg, tbl, 0) || if_arm_reads_column(arg, tbl, 0)) return NULL;
+    g_if_one_spread = false;
+    ray_t* src = agg_if_one_whole(arg, tbl, nrows);
+    if (!src || RAY_IS_ERR(src)) { g_if_one_spread = false; return src; }
+    if (g_if_one_spread) {
+        g_if_one_spread = false;
+        src = agg_if_edge_spread(src, nrows, g_rowif_pre_rows, NULL);
+        if (!src || RAY_IS_ERR(src)) return src ? src : ray_error("oom", NULL);
+    }
+    ray_t* v = scalar_edge_skip_nulls(src, uf == ray_last_fn);
+    if (!v) v = ray_sig_note(ray_fn_name(fn), uf(src));
+    ray_release(src);
+    if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+    return v ? v : ray_error("oom", NULL);
 }
 
 /* An output that is an aggregate of one argument, by the function its head
