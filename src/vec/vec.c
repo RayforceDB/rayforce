@@ -96,6 +96,74 @@ static inline __attribute__((always_inline)) void vec_mark_written_null(ray_t* v
     if (null) v->attrs |= RAY_ATTR_HAS_NULLS;
 }
 
+/* Does any of the n cells at p hold its type's null sentinel?  Each block of
+ * cells is tested without a branch, so the compare vectorizes; the scan
+ * stops at the first block with a null.  Types without a null (BOOL, U8,
+ * LIST, TABLE) answer false. */
+#define RUN_HAS_NULL(T, NUL)                                                  \
+    do {                                                                      \
+        const T* a = (const T*)p;                                             \
+        for (int64_t b = 0; b < n; b += 4096) {                               \
+            int64_t e = n - b < 4096 ? n : b + 4096;                          \
+            bool any = false;                                                 \
+            for (int64_t i = b; i < e; i++) { T x = a[i]; any |= (NUL); }     \
+            if (any) return true;                                             \
+        }                                                                     \
+        return false;                                                         \
+    } while (0)
+
+static bool raw_run_has_null(int8_t type, uint8_t attrs, const void* p, int64_t n) {
+    switch (type) {
+        case RAY_F64: RUN_HAS_NULL(double, x != x);
+        case RAY_F32: RUN_HAS_NULL(float, x != x);
+        case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP: RUN_HAS_NULL(int64_t, x == NULL_I64);
+        case RAY_I32: case RAY_DATE: case RAY_TIME: RUN_HAS_NULL(int32_t, x == NULL_I32);
+        case RAY_I16: RUN_HAS_NULL(int16_t, x == NULL_I16);
+        case RAY_GUID: {
+            const uint64_t* a = (const uint64_t*)p;
+            for (int64_t i = 0; i < n; i++)
+                if ((a[2 * i] | a[2 * i + 1]) == 0) return true;
+            return false;
+        }
+        case RAY_SYM:   /* the null symbol is id 0 at every width */
+            switch (attrs & RAY_SYM_W_MASK) {
+                case RAY_SYM_W8:  RUN_HAS_NULL(uint8_t, x == 0);
+                case RAY_SYM_W16: RUN_HAS_NULL(uint16_t, x == 0);
+                case RAY_SYM_W32: RUN_HAS_NULL(uint32_t, x == 0);
+                default:          RUN_HAS_NULL(int64_t, x == 0);
+            }
+        default: return false;
+    }
+}
+#undef RUN_HAS_NULL
+
+/* Raise HAS_NULLS when one of the n cells written at row `from` of v holds
+ * its type's null sentinel, as ray_vec_from_raw does for its cells (#2594). */
+static void vec_mark_written_nulls(ray_t* v, int64_t from, int64_t n) {
+    if (v->attrs & RAY_ATTR_HAS_NULLS) return;
+    uint8_t esz = ray_sym_elem_size(v->type, v->attrs);
+    if (raw_run_has_null(v->type, v->attrs, (const char*)ray_data(v) + (size_t)from * esz, n))
+        v->attrs |= RAY_ATTR_HAS_NULLS;
+}
+
+/* Copy n cells of esz bytes from src to row `from` of v and raise HAS_NULLS
+ * when one is a null sentinel.  The scan reads each chunk just copied, while
+ * it is still in the first-level cache, so a long run is read from memory
+ * once; after the first null the rest is a plain copy (#2594). */
+static void vec_copy_mark_nulls(ray_t* v, int64_t from, const void* src, int64_t n, uint8_t esz) {
+    char* dst = (char*)ray_data(v) + (size_t)from * esz;
+    const char* s = (const char*)src;
+    int64_t i = 0;
+    while (i < n && !(v->attrs & RAY_ATTR_HAS_NULLS)) {
+        int64_t k = n - i < 1024 ? n - i : 1024;
+        memcpy(dst + (size_t)i * esz, s + (size_t)i * esz, (size_t)k * esz);
+        if (raw_run_has_null(v->type, v->attrs, dst + (size_t)i * esz, k))
+            v->attrs |= RAY_ATTR_HAS_NULLS;
+        i += k;
+    }
+    if (i < n) memcpy(dst + (size_t)i * esz, s + (size_t)i * esz, (size_t)(n - i) * esz);
+}
+
 /* In-place drop of attached index — caller must hold a unique ref (rc==1)
  * on `v` itself.  Used by mutation paths to invalidate the (now stale)
  * index before writing.  HAS_NULLS was preserved through the attachment
@@ -272,7 +340,7 @@ void ray_sym_vec_adopt_domain(ray_t* out, ray_t* in) {
  * the old view keeps every possibly aliased source byte and domain alive. */
 static __attribute__((cold, noinline))
 ray_t* vec_splice_slice_cow(ray_t* vec, int64_t idx, const void* src,
-                            int64_t count, bool scalar) {
+                            int64_t count, bool mark) {
     uint8_t esz = ray_sym_elem_size(vec->type, vec->attrs);
     size_t required;
     if (!ray_cell_growth_bytes(vec->len, count, esz, &required))
@@ -295,8 +363,7 @@ ray_t* vec_splice_slice_cow(ray_t* vec, int64_t idx, const void* src,
     out->len = len;
     if (vec->type == RAY_SYM) ray_sym_vec_adopt_domain(out, vec);
     out->attrs |= (vec->attrs | vec->slice_parent->attrs) & RAY_ATTR_HAS_NULLS;
-    if (scalar && ray_raw_is_null(out->type, out->attrs, ray_data(out), idx))
-        out->attrs |= RAY_ATTR_HAS_NULLS;
+    if (mark) vec_mark_written_nulls(out, idx, count);   /* a sentinel written is a null (#2520, #2594) */
     ray_release(vec);
     return out;
 }
@@ -371,13 +438,13 @@ ray_t* ray_vec_append_unmarked(ray_t* vec, const void* elem) {
  * growth, original left alive on failure), minus the
  * per-element call overhead — this is the batch-ingest primitive.
  *
- * The raw cells are copied verbatim, sentinels included; the caller
- * propagates RAY_ATTR_HAS_NULLS from the source when it can carry nulls
- * (for RAY_SYM the caller must also guarantee the ids are in this
- * vector's width and domain).
+ * The raw cells are copied verbatim, sentinels included, and a sentinel
+ * among them is a null from then on: the vector's null flag is raised when
+ * one is found, as ray_vec_from_raw does (#2594).  For RAY_SYM the caller
+ * must guarantee the ids are in this vector's width and domain.
  * -------------------------------------------------------------------------- */
 
-ray_t* ray_vec_append_raw(ray_t* vec, const void* src, int64_t count) {
+static ray_t* vec_append_raw_impl(ray_t* vec, const void* src, int64_t count, bool mark) {
     if (!vec || RAY_IS_ERR(vec)) return vec;
     if (!ray_is_vec(vec))
         return ray_error("type", "vec_append_raw: expects a concrete vector type, got %s", ray_type_name(vec->type));
@@ -392,7 +459,7 @@ ray_t* ray_vec_append_raw(ray_t* vec, const void* src, int64_t count) {
         return ray_error("oom", NULL);
 
     if (RAY_UNLIKELY(vec->attrs & RAY_ATTR_SLICE))
-        return vec_splice_slice_cow(vec, vec->len, src, count, false);
+        return vec_splice_slice_cow(vec, vec->len, src, count, mark);
 
     ray_t* original = vec;
     if (!ray_cow_can_reuse_header(vec)) {
@@ -419,7 +486,8 @@ ray_t* ray_vec_append_raw(ray_t* vec, const void* src, int64_t count) {
         vec = new_vec;
     }
 
-    memcpy((char*)ray_data(vec) + (size_t)vec->len * esz, src, (size_t)count * esz);
+    if (mark) vec_copy_mark_nulls(vec, vec->len, src, count, esz);   /* a sentinel copied in is a null (#2594) */
+    else memcpy((char*)ray_data(vec) + (size_t)vec->len * esz, src, (size_t)count * esz);
     vec->len += count;
     if (keep) ray_index_append_extend(vec, keep, n0);
     return vec;
@@ -428,6 +496,16 @@ fail:
     vec_index_untake(vec, original, keep);
     ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
     return ray_error("oom", NULL);
+}
+
+ray_t* ray_vec_append_raw(ray_t* vec, const void* src, int64_t count) {
+    return vec_append_raw_impl(vec, src, count, true);
+}
+
+/* As ray_vec_append_raw without the sentinel scan: for an internal caller
+ * whose cells cannot hold an unmarked null (src/vec/vec.h). */
+ray_t* ray_vec_append_raw_unmarked(ray_t* vec, const void* src, int64_t count) {
+    return vec_append_raw_impl(vec, src, count, false);
 }
 
 /* --------------------------------------------------------------------------

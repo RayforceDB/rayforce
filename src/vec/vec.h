@@ -89,6 +89,19 @@ bool ray_raw_is_null(int8_t type, uint8_t attrs, const void* base, int64_t idx);
  * as a value, the bug the check fixes. */
 ray_t* ray_vec_append_unmarked(ray_t* vec, const void* elem);
 
+/* As ray_vec_append_raw without its sentinel scan (#2594).  Internal only,
+ * never in the public header: for a caller whose cells cannot hold a null
+ * the flag does not already cover, such as one that raises the flag from
+ * its source itself or appends row ids and records that hold no sentinel.
+ * Any other caller uses ray_vec_append_raw, which raises the flag. */
+ray_t* ray_vec_append_raw_unmarked(ray_t* vec, const void* src, int64_t count);
+/* The consuming form, as ray_vec_append_raw_take. */
+static inline ray_t* ray_vec_append_raw_unmarked_take(ray_t* v, const void* src, int64_t n) {
+    ray_t* r = ray_vec_append_raw_unmarked(v, src, n);
+    if (RAY_TAKE_FAILED_(v, r)) ray_release(v);
+    return r ? r : ray_error("oom", NULL);
+}
+
 /* Room for len more bytes in the STR pool *pool, created on first use and
  * grown as ray_str_vec_append grows it: RAY_OK with the bytes' offset in
  * *off (the caller copies them and advances (*pool)->len), RAY_ERR_RANGE

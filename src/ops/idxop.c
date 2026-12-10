@@ -6209,14 +6209,19 @@ static bool hx_table_grow(ray_index_t* ix, const int64_t* gk, int64_t ng0,
     return true;
 }
 
-/* Append `n` values of `src` (int64) to child vector *vp in its width. */
+/* Append `n` values of `src` (int64) to child vector *vp in its width.
+ * Unmarked: the children are the group key words (gkeys), first rows and
+ * offsets.  Rows and offsets are never a sentinel.  A key word can equal
+ * one (an I64 key's null, or a hash), but gkeys are only read as raw words
+ * compared with a probe's word, never through the null flag, and the full
+ * build writes them unflagged as well. */
 static bool hx_append(ray_t** vp, const int64_t* src, int64_t n, uint32_t* narrow) {
     const void* p = src;
     if ((*vp)->type == RAY_I32) {
         for (int64_t i = 0; i < n; i++) narrow[i] = (uint32_t)src[i];
         p = narrow;
     }
-    ray_t* r = ray_vec_append_raw(*vp, p, n);
+    ray_t* r = ray_vec_append_raw_unmarked(*vp, p, n);   /* see above: no reader of the flag */
     if (!r || RAY_IS_ERR(r)) { if (r) ray_error_free(r); return false; }
     *vp = r;
     return true;

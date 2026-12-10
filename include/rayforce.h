@@ -800,7 +800,11 @@ ray_t* ray_sym_vec_new(uint8_t sym_width, int64_t capacity);  /* RAY_SYM with ad
  * to release.  Read such a site by hand; it keeps the plain write, or
  * retains first. */
 ray_t* ray_vec_append(ray_t* vec, const void* elem);   /* growing write; elem copied */
-ray_t* ray_vec_append_raw(ray_t* vec, const void* src, int64_t count);  /* one reserve + one memcpy; growing write */
+/* One reserve and one copy of `count` raw cells; a growing write.  The
+ * cells are copied verbatim, and a null sentinel among them is a null from
+ * then on: the vector's null flag is raised when one is copied in, as
+ * ray_vec_from_raw does, so the caller need not raise it (#2594). */
+ray_t* ray_vec_append_raw(ray_t* vec, const void* src, int64_t count);
 /* Growing write (it takes vec on success: release the answer, not vec);
  * elem copied.  A failure (type, range, oom) answers an owned error, vec
  * untouched and still the caller's. */
