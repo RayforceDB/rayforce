@@ -1296,10 +1296,18 @@ helper or a lambda written in place whose value holds a `prior` under an
 `(select {r: (hn v) from: t})` with `hn` bound to `(fn [x] (if (> (count x) 2)
 (prior - x) 0))` gives `[0 1 2 3 4]`, as `(hn v)` over the column does
 ([#2236](https://github.com/RayforceDB/rayforce/issues/2236)). One with a
-`let` before its value, a `prior` under an `and` or an `or`, or a statement
-before its value under `where:`, is still left as written and evaluated row
-by row there; in an `update` and under `by:` such a call answers as the
-direct call.
+`let` or a statement before its value, a `prior` under an `and` or an `or`,
+or an `if` whose condition reads each row, answers so too in a `select`
+without `where:` and `by:`, its statements run once, as the form written in
+place and the direct call answer: `(select {r: (ha v) from: t})` with `ha`
+bound to `(fn [x] (and (> (count x) 2) (prior - x)))` gives `[false true
+true true true]`, and `(select {r: (hv v) from: t})` with `hv` bound to `(fn
+[x] (if (> x 2) (prior - x) 0))` gives `[0 0 2 3 4]`. Before, such a call
+was evaluated row by row, where the `prior` saw one cell: `[false false
+false false false]` and `type`. An atom it gives is spread over the rows.
+Under `where:`, where the form written in place reads the whole table and
+the direct call the kept rows, such a call keeps its route and is evaluated
+row by row; in an `update` and under `by:` it answers as the direct call.
 
 The [whole-column verbs](#whole-column-projections) (`distinct`, `asc`,
 `desc`, `reverse`, `iasc`, `idesc`, `rank`, `xrank`, `rotate`, `take`, `drop`,

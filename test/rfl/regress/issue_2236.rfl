@@ -23,23 +23,48 @@
 ;; the update and by: answer so already
 (at (update {r: (hn v) from: t}) 'r) -- [0 1 2 3 4]
 (at (select {r: (hn v) from: t by: k}) 'r) -- (list (hn [1 4 11]) 0)
-;; a helper with a statement before its value moves in a select without
-;; where: and by: only; under where:, by: and in an update with where: it
-;; keeps its route and its effect count, as before
+;; a statement before the value: under where:, where the form written in
+;; place reads the whole table and the direct call the kept rows, under by:
+;; and in an update with where:, the call keeps its route and its effect
+;; count, as before
 (at (select {r: (hs v) from: t where: (> v 1)}) 'r) -- [0 0 0 0]
+(at (select {r: ((fn [x] (set Q 1) (if (> (count x) 2) (prior - x) 0)) v) from: t where: (> v 1)}) 'r) -- [0 0 0 0]
 (at (select {r: (hs v) from: t by: k}) 'r) -- (list [0 3 7] 0)
 (at (update {r: ((fn [x] (set Q 1) (if (> (count x) 2) (prior - x) 0)) v) from: t where: (> v 1)}) 'r) -- [0Nl 0 2 3 4]
 (set C 0)
 (set hc (fn [x] (set C (+ C 1)) (if (> (count x) 2) (prior - x) 0)))
 (at (select {r: (hc v) from: t by: k}) 'r) -- (list [0 3 7] 0)
 C -- 2
-;; a let before the value keeps its route, named or written in place
+;; a let before the value: the direct call, named or written in place, in a
+;; select without where: and by:
 (set hl2 (fn [x] (let y 0) (if (> (count x) 2) (prior - x) y)))
-(at (select {r: (hl2 v) from: t}) 'r) -- [0 0 0 0 0]
-(at (select {r: ((fn [x] (let y 0) (if (> (count x) 2) (prior - x) y)) v) from: t}) 'r) -- [0 0 0 0 0]
+(hl2 V) -- [0 1 2 3 4]
+(at (select {r: (hl2 v) from: t}) 'r) -- [0 1 2 3 4]
+(at (select {r: ((fn [x] (let y 0) (if (> (count x) 2) (prior - x) y)) v) from: t}) 'r) -- [0 1 2 3 4]
 (at (select {r: ((fn [x] (let y 0) (if (> (count x) 2) (prior - x) y)) v) from: t where: (> v 1)}) 'r) -- [0 0 0 0]
 (at (select {r: (hl2 v) from: t by: k}) 'r) -- (list [0 3 7] 0)
 (at (update {r: (hl2 v) from: t where: (> v 1)}) 'r) -- [0Nl 0 2 3 4]
+;; over two rows the value is the let's atom, spread over the rows
+(at (select {r: (hl2 v) from: (table [v] (list [1 5]))}) 'r) -- [0 0]
+;; a prior under an and or an or, one statement, named or written in place
+(set ha (fn [x] (and (> (count x) 2) (prior - x))))
+(set ho (fn [x] (or (< (count x) 2) (prior - x))))
+(ha V) -- [false true true true true]
+(at (select {r: (ha v) from: t}) 'r) -- [false true true true true]
+(at (select {r: (ho v) from: t}) 'r) -- [false true true true true]
+(at (select {r: ((fn [x] (and (> (count x) 2) (prior - x))) v) from: t}) 'r) -- [false true true true true]
+(at (select {r: (ha v) from: t where: (> v 1)}) 'r) -- [false false false false]
+(at (select {r: (+ 1 (ha v)) from: t}) 'r) -- (+ 1 (ha V))
+(set hl3 (fn [x] (let y 0) (and (> (count x) 2) (prior - x))))
+(at (select {r: (hl3 v) from: t}) 'r) -- [false true true true true]
+;; an if whose condition reads each row: the direct call, where the prior
+;; read one cell a row and raised type
+(set hv (fn [x] (if (> x 2) (prior - x) 0)))
+(hv V) -- [0 0 2 3 4]
+(at (select {r: (hv v) from: t}) 'r) -- [0 0 2 3 4]
+(at (select {r: ((fn [x] (if (> x 2) (prior - x) 0)) v) from: t}) 'r) -- [0 0 2 3 4]
+(try (at (select {r: (hv v) from: t where: (> v 1)}) 'r) (fn [e] (at e 'code))) -- 'type
+(at (select {r: (hv v) from: (table [v] (list [1 5]))}) 'r) -- [0 4]
 ;; a statement before an and or an or holding the prior, in a select
 ;; without where: and by:: the direct call
 (set hsa (fn [x] (set Q 1) (and (> (count x) 2) (prior - x))))
@@ -55,3 +80,18 @@ C -- 2
 (set C 0)
 (at (select {r: (hc v) from: t}) 'r) -- [0 1 2 3 4]
 C -- 1
+;; a parameter, a let or a lambda written in place binding the name of a
+;; global helper holding a prior is that binding: the call keeps its route,
+;; as one whose binding has another name
+(set hp (fn [ha x] (ha x)))
+(set hq (fn [f x] (f x)))
+(at (select {r: (hq count v) from: t}) 'r) -- [1 1 1 1 1]
+(at (select {r: (hp count v) from: t}) 'r) -- [1 1 1 1 1]
+(set hlk (fn [x] (let ha count) (ha x)))
+(at (select {r: (hlk v) from: t}) 'r) -- [1 1 1 1 1]
+(at (select {r: ((fn [ha x] (ha x)) count v) from: t}) 'r) -- [1 1 1 1 1]
+(at (select {r: ((fn [x] (let ha count) (ha x)) v) from: t}) 'r) -- [1 1 1 1 1]
+;; a parameter named prior is no prior
+(set hpr (fn [prior x] (if (> (count x) 2) (prior x) 0)))
+(at (select {r: (hpr count v) from: t}) 'r) -- [0 0 0 0 0]
+(at (select {r: ((fn [prior x] (if (> (count x) 2) (prior x) 0)) count v) from: t}) 'r) -- [0 0 0 0 0]
