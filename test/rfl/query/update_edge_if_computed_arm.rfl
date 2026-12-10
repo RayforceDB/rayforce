@@ -1,0 +1,78 @@
+;; In an update under where:, first and last of a one-value if whose test
+;; reads no column and whose taken arm has an effect before a computed
+;; value read it as the same if with the bare arm, no do and no effect
+;; (#2571): an elementwise builtin's call or a cast over written vectors
+;; and aggregates of a column at the rows where: keeps, a call of
+;; elementwise builtins, til and as that reads no vector of the rows
+;; whole, under a test on an aggregate too; the effect runs once.
+(set t (table [v k] (list [1 2 3 4] [1 2 1 2])))
+(set G [3 5 6 7])
+(set H [10 20 30 40])
+(set Z 1)
+(set n 0)
+;; under a test on an aggregate, a value computed from no vector of the
+;; rows, and a do that keeps a let, a name or a call: whole
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) (til 4)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 0 0 0]
+(at (update {r: (first (if (> (sum v) 5) (til 4) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 0 0 0]
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) (+ (til 4) 1)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 1 1 1]
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) (let w [3 5 6 7]) w) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 3 3 3]
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) Z G) 0)) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if (> (sum v) 5) (do Z G) 0)) from: t where: (> v 1)}) 'r)
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) (+ 1 2) G) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 3 3 3]
+(at (update {r: (last (if (> (sum v) 2) (do (set n (+ n 1)) (til 4)) 0)) from: t where: (< v 3)}) 'r) -- (at (update {r: (last (if (> (sum v) 2) (til 4) 0)) from: t where: (< v 3)}) 'r)
+n -- 6
+;; an elementwise builtin's call over written vectors: the kept rows
+(at (update {r: (first (if true (do (set n (+ n 1)) (+ G 1)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 6 6 6]
+(at (update {r: (first (if true (+ G 1) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 6 6 6]
+(at (update {r: (first (if (> Z 0) (do (set n (+ n 1)) (+ G 1)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 6 6 6]
+(at (update {r: (first (if true (do (set n (+ n 1)) (neg G)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl -5 -5 -5]
+(at (update {r: (first (if true (do (set n (+ n 1)) (* G G)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 25 25 25]
+(at (update {r: (first (if true (do (set n (+ n 1)) (+ G H)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 25 25 25]
+(at (update {r: (first (if true (do (set n (+ n 1)) (+ G Z)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 6 6 6]
+(at (update {r: (first (if true (do (set n (+ n 1)) (+ [1 2 3 4] 1)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 3 3 3]
+(at (update {r: (first (if true (do (set n (+ n 1)) (+ (neg G) (* H 2))) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 35 35 35]
+(at (update {r: (first (if true (do (set n (+ n 1)) (+ G (quote [1 2 3 4]))) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 7 7 7]
+(at (update {r: (first (if true (do (set n (+ n 1)) (abs (neg G))) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+(at (update {r: (first (if true (do (set n (+ n 1)) (as 'F64 G)) 0)) from: t where: (> v 1)}) 'r) -- [0Nf 5.0 5.0 5.0]
+(at (update {r: (first (if true (do (set n (+ n 1)) (if (> Z 0) (+ G 1) 0)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 6 6 6]
+n -- 18
+;; an aggregate among the operands, on either test
+(at (update {r: (first (if true (do (set n (+ n 1)) (+ G (sum v))) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 14 14 14]
+(at (update {r: (first (if true (+ G (sum v)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 14 14 14]
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) (+ G (sum v))) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 14 14 14]
+(at (update {r: (first (if true (do (set n (+ n 1)) (+ G (count v))) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 8 8 8]
+(at (update {r: (first (if true (do (set n (+ n 1)) (+ G (first v))) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 7 7 7]
+;; last, and a where: keeping the first rows
+(at (update {r: (last (if true (do (set n (+ n 1)) (+ G 1)) 0)) from: t where: (< v 3)}) 'r) -- [6 6 0Nl 0Nl]
+(at (update {r: (last (if true (do (set n (+ n 1)) (- G Z)) 0)) from: t where: (< v 3)}) 'r) -- (at (update {r: (last (if true (- G Z) 0)) from: t where: (< v 3)}) 'r)
+(at (update {r: (last (if true (do (set n (+ n 1)) (+ G (sum v))) 0)) from: t where: (< v 3)}) 'r) -- [8 8 0Nl 0Nl]
+;; a parameter, even of a column's name, and a dotted name as operands
+(set d {g: [3 5 6 7]})
+((fn [k] (at (update {r: (first (if true (do (set n (+ n 1)) (+ k 1)) 0)) from: t where: (> v 1)}) 'r)) [30 50 60 70]) -- ((fn [k] (at (update {r: (first (if true (+ k 1) 0)) from: t where: (> v 1)}) 'r)) [30 50 60 70])
+(at (update {r: (first (if true (do (set n (+ n 1)) (+ d.g 1)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 6 6 6]
+n -- 27
+;; as before: a written vector or an elementwise call under a test on an
+;; aggregate, (sums G) and (distinct G) under it, (sums G) and a call
+;; reading no vector of the rows under a test that reads no column, no
+;; where:
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) (+ G 1)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 6 6 6]
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) (as 'F64 G)) 0)) from: t where: (> v 1)}) 'r) -- [0Nf 5.0 5.0 5.0]
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) (sums G)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 8 8 8]
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) (distinct G)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+(at (update {r: (first (if true (do (set n (+ n 1)) (sums G)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 3 3 3]
+(at (update {r: (first (if true (do (set n (+ n 1)) (til 4)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 0 0 0]
+(at (update {r: (first (if true (do (set n (+ n 1)) (+ G 1)) 0)) from: t}) 'r) -- (at (update {r: (first (if true (+ G 1) 0)) from: t}) 'r)
+n -- 34
+;; as the bare arm: a running or window builtin under a test on an
+;; aggregate, an aggregate of a list, and a literal before the arm
+(set n 0)
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) (sums (til 4))) 0)) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if (> (sum v) 5) (sums (til 4)) 0)) from: t where: (> v 1)}) 'r)
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) (sums (til 4))) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 1 1 1]
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) (neg (sums (til 4)))) 0)) from: t where: (> v 1)}) 'r) -- [0Nl -1 -1 -1]
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) (lead (til 4) 2)) 0)) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if (> (sum v) 5) (lead (til 4) 2) 0)) from: t where: (> v 1)}) 'r)
+(at (update {r: (last (if (> (sum v) 2) (do (set n (+ n 1)) (msum 2 (til 4))) 0)) from: t where: (< v 3)}) 'r) -- [1 1 0Nl 0Nl]
+(at (update {r: (first (if true (do (set n (+ n 1)) (+ 0 (first (list G H)))) 0)) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if true (+ 0 (first (list G H))) 0)) from: t where: (> v 1)}) 'r)
+(at (update {r: (first (if true (do (set n (+ n 1)) (+ 0 (first (list G H)))) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 3 3 3]
+(at (update {r: (first (if true (do (set n (+ n 1)) (neg (last (list (til 4))))) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 0 0 0]
+(at (update {r: (first (if true (do (set n (+ n 1)) (as 'F64 (first (list G H)))) 0)) from: t where: (> v 1)}) 'r) -- [0Nf 3.0 3.0 3.0]
+(at (update {r: (first (if true (do (set n (+ n 1)) 1 (+ G 1)) 0)) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if true (+ G 1) 0)) from: t where: (> v 1)}) 'r)
+n -- 10
