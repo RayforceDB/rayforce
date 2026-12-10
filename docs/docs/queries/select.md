@@ -1938,7 +1938,15 @@ aggregate, `count` included, in `select` and `update`, keyless, under
   `length` error. Until 2026-12 every such vector was the `length` error
   ([#2360](https://github.com/RayforceDB/rayforce/issues/2360)); over an
   empty table nothing of the vector is read: `(count (til 0))` and a bound
-  empty vector both count `0`.
+  empty vector both count `0`. A `concat` of such operands is the vector
+  it makes, measured as a whole: over four rows `(first (concat [7 7 3]
+  [7 1]))` is `7`, and `[7 7]` by a key of two groups, as the direct call
+  and a global alias of `concat` give. As the output of a keyless select
+  under `where:` it is that vector whole, `[7 7 3 7 1]`, as `except` of
+  such operands is. One as long as the table, `(concat 1 [7 1 3])` over four
+  rows, is a column. Until 2026-12 the name `concat` gave the `length`
+  error in both places, where its alias answered
+  ([#2621](https://github.com/RayforceDB/rayforce/issues/2621)).
 
 The rule is by length alone: over a three-row table with `g` `[a b b]`,
 `(sum [1 2 3])` by `g` is `[1 5]`, while over ten rows it is `6` in every
@@ -1979,7 +1987,7 @@ table of `n` rows:
 |---|---|---|
 | as long as the table (`n` values) | a column | a column |
 | one value | spread over the rows | the per-row reading: each row's cell is the call of the whole vector |
-| any other length | the `length` error | the per-row reading, as above |
+| any other length | the `length` error, or, where the argument reads no row, the vector read whole (see above) | the per-row reading, as above |
 | a list | one whole value | one whole value |
 
 ```lisp
