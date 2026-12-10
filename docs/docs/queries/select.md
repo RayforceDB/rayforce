@@ -24,7 +24,7 @@ Select all columns from a table (identity query):
 ; MSFT   420    900
 ```
 
-`from:` is evaluated once, before the rest of the query. A list it evaluates to is not run as code; it raises `type`: `(select {from: (list (quote set) (quote zz) 5)})` raises `type` and leaves `zz` unset, whatever the outputs read ([#2582](https://github.com/RayforceDB/rayforce/issues/2582)).
+`from:` is evaluated once, before the rest of the query. A list it evaluates to is not run as code; it raises `type`: `(select {from: (list (quote set) (quote zz) 5)})` raises `type` and leaves `zz` unset, whatever the outputs read ([#2582](https://github.com/RayforceDB/rayforce/issues/2582)). A symbol it evaluates to raises `type` too, as the symbol written there does: `(select {d: c.dd from: (first [t])})` raises the error `(select {from: 't})` raises, whichever names the outputs read; a select reads no table by name. In an `update`, a symbol names the table it updates in place ([#2584](https://github.com/RayforceDB/rayforce/issues/2584)).
 
 Select specific columns with computed expressions:
 
