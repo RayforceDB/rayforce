@@ -1367,6 +1367,9 @@ a column of indexes), and an aggregate inside a call such as
   spells, so `(fn [x] (let q T2) (+ x q.a))` gives the column its direct
   call gives, as `(fn [x] (let q T2) (+ x (at q 'a)))` does, and so does
   `(fn [x] (+ x T2.a))` ([#2560](https://github.com/RayforceDB/rayforce/issues/2560)).
+  The dotted name is that `at` for the helper's value too, so its column is
+  placed as the column beside any other output, one with an effect such as
+  `(set n 1)` among them ([#2591](https://github.com/RayforceDB/rayforce/issues/2591)).
   The walk of a dotted name reads the container's member first and calls
   a function of that name only when there is no such member, so `P.count`
   over a table with a `count` column is that column.  Such a helper is
