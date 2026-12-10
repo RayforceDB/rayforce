@@ -697,6 +697,104 @@ static test_result_t test_sym_dotted_reintern_retries_cache(void) {
     PASS();
 }
 
+/* A segment that repeats in a dotted name is one symbol: every copy in the
+ * segment list carries the id the plain name interns to. */
+static test_result_t test_sym_dotted_repeat_segment(void) {
+    const int64_t* segs = NULL;
+
+    uint32_t n0 = ray_sym_count();
+    int64_t id = ray_sym_intern("zq.zq", 5);
+    TEST_ASSERT((id) >= (0), "id >= 0");
+    TEST_ASSERT_EQ_U(ray_sym_count(), n0 + 2);
+    TEST_ASSERT_EQ_I(ray_sym_segs(id, &segs), 2);
+    TEST_ASSERT_EQ_I(segs[0], segs[1]);
+    TEST_ASSERT_EQ_I(ray_sym_intern("zq", 2), segs[0]);
+    TEST_ASSERT_EQ_U(ray_sym_count(), n0 + 2);
+
+    n0 = ray_sym_count();
+    id = ray_sym_intern("a.a.a", 5);
+    TEST_ASSERT_EQ_U(ray_sym_count(), n0 + 2);
+    TEST_ASSERT_EQ_I(ray_sym_segs(id, &segs), 3);
+    TEST_ASSERT_EQ_I(segs[0], segs[1]);
+    TEST_ASSERT_EQ_I(segs[0], segs[2]);
+    TEST_ASSERT_EQ_I(ray_sym_find("a", 1), segs[0]);
+
+    n0 = ray_sym_count();
+    id = ray_sym_intern("x.y.x", 5);
+    TEST_ASSERT_EQ_U(ray_sym_count(), n0 + 3);
+    TEST_ASSERT_EQ_I(ray_sym_segs(id, &segs), 3);
+    TEST_ASSERT_EQ_I(segs[0], segs[2]);
+    TEST_ASSERT((segs[0]) != (segs[1]), "segs[0] != segs[1]");
+    TEST_ASSERT_EQ_I(ray_sym_find("x", 1), segs[0]);
+
+    /* The head exists, the repeated segment is new. */
+    int64_t p = ray_sym_intern("p", 1);
+    n0 = ray_sym_count();
+    id = ray_sym_intern("p.r.r", 5);
+    TEST_ASSERT_EQ_U(ray_sym_count(), n0 + 2);
+    TEST_ASSERT_EQ_I(ray_sym_segs(id, &segs), 3);
+    TEST_ASSERT_EQ_I(segs[0], p);
+    TEST_ASSERT_EQ_I(segs[1], segs[2]);
+    TEST_ASSERT_EQ_I(ray_sym_find("r", 1), segs[1]);
+
+    PASS();
+}
+
+/* The same for a name interned without its segments, which get built later:
+ * by ray_sym_rebuild_segments, or by the next intern of the name. */
+static test_result_t test_sym_cache_segs_repeat_segment(void) {
+    const int64_t* segs = NULL;
+
+    int64_t id = ray_sym_intern_no_split("rr.rr", 5);
+    TEST_ASSERT((id) >= (0), "id >= 0");
+    uint32_t n0 = ray_sym_count();
+    TEST_ASSERT_EQ_I(ray_sym_rebuild_segments(), RAY_OK);
+    TEST_ASSERT_EQ_U(ray_sym_count(), n0 + 1);
+    TEST_ASSERT_EQ_I(ray_sym_segs(id, &segs), 2);
+    TEST_ASSERT_EQ_I(segs[0], segs[1]);
+    TEST_ASSERT_EQ_I(ray_sym_find("rr", 2), segs[0]);
+
+    id = ray_sym_intern_no_split("ss.ss.ss", 8);
+    TEST_ASSERT((id) >= (0), "id >= 0");
+    n0 = ray_sym_count();
+    TEST_ASSERT_EQ_I(ray_sym_intern("ss.ss.ss", 8), id);
+    TEST_ASSERT_EQ_U(ray_sym_count(), n0 + 1);
+    TEST_ASSERT_EQ_I(ray_sym_segs(id, &segs), 3);
+    TEST_ASSERT_EQ_I(segs[0], segs[1]);
+    TEST_ASSERT_EQ_I(segs[0], segs[2]);
+    TEST_ASSERT_EQ_I(ray_sym_find("ss", 2), segs[0]);
+
+    PASS();
+}
+
+/* A saved dictionary holds each string once, so it loads back. */
+static test_result_t test_sym_save_load_repeat_segment(void) {
+    const char* sym_path = ray_test_tmp("/tmp/test_sym_repeat_segment.sym");
+    remove(sym_path);
+    char lk_path[4096];
+    snprintf(lk_path, sizeof(lk_path), "%s.lk", sym_path);
+    remove(lk_path);
+
+    int64_t id = ray_sym_intern("tt.tt", 5);
+    TEST_ASSERT((id) >= (0), "id >= 0");
+    uint32_t n = ray_sym_count();
+    TEST_ASSERT_EQ_I(ray_sym_save(sym_path), RAY_OK);
+
+    ray_sym_destroy();
+    (void)ray_sym_init();
+    TEST_ASSERT_EQ_I(ray_sym_load(sym_path), RAY_OK);
+    TEST_ASSERT_EQ_U(ray_sym_count(), n);
+    TEST_ASSERT_EQ_I(ray_sym_find("tt.tt", 5), id);
+    const int64_t* segs = NULL;
+    TEST_ASSERT_EQ_I(ray_sym_segs(id, &segs), 2);
+    TEST_ASSERT_EQ_I(segs[0], segs[1]);
+    TEST_ASSERT_EQ_I(ray_sym_find("tt", 2), segs[0]);
+
+    remove(sym_path);
+    remove(lk_path);
+    PASS();
+}
+
 /* ---- sym_rebuild_segments_contract ------------------------------------- */
 
 /* Direct-call contract for ray_sym_rebuild_segments: returns RAY_OK on
@@ -2821,6 +2919,9 @@ const test_entry_t sym_entries[] = {
     { "sym/load_legacy_dotted", test_sym_load_legacy_dotted, sym_setup, sym_teardown },
     { "sym/rebuild_segments_contract", test_sym_rebuild_segments_contract, sym_setup, sym_teardown },
     { "sym/dotted_reintern_retries_cache", test_sym_dotted_reintern_retries_cache, sym_setup, sym_teardown },
+    { "sym/dotted_repeat_segment", test_sym_dotted_repeat_segment, sym_setup, sym_teardown },
+    { "sym/cache_segs_repeat_segment", test_sym_cache_segs_repeat_segment, sym_setup, sym_teardown },
+    { "sym/save_load_repeat_segment", test_sym_save_load_repeat_segment, sym_setup, sym_teardown },
     { "sym/intern_atomic_cache", test_sym_intern_atomic_cache, sym_setup, sym_teardown },
     { "sym/intern_atomic_no_orphans", test_sym_intern_atomic_no_orphans, sym_setup, sym_teardown },
     { "sym/intern_long_segments", test_sym_intern_long_segments, sym_setup, sym_teardown },

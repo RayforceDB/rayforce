@@ -1,0 +1,48 @@
+;; A dotted name whose segment repeats (`a.a`, `a.b.a`) interns that segment
+;; once: the name resolves through the same id the plain name interns to,
+;; whichever of the two is interned first.
+
+;; The dotted name first, its plain head after.
+'rdsu.rdsu
+(set rdsu (dict [rdsu] [7]))
+rdsu.rdsu -- 7
+(get rdsu 'rdsu) -- 7
+
+;; Three copies of one segment.
+'rdsa.rdsa.rdsa
+(set rdsa (dict [rdsa] (list (dict [rdsa] [8]))))
+rdsa.rdsa.rdsa -- 8
+
+;; The repeat is not adjacent.
+'rdsb.rdsc.rdsb
+(set rdsb (dict [rdsc] (list (dict [rdsb] [9]))))
+rdsb.rdsc.rdsb -- 9
+
+;; The prefix is an existing symbol, the repeated segment is new.
+'rdsd
+'rdsd.rdse.rdse
+(set rdsd (dict [rdse] (list (dict [rdse] [10]))))
+rdsd.rdse.rdse -- 10
+
+;; A name first held as a value (a CSV cell), its segments built later.
+(write "/tmp/rfl_dotted_repeat_segment.csv" "s\nrdsf.rdsf\n")
+(at (at (.csv.read [SYM] "/tmp/rfl_dotted_repeat_segment.csv") 's) 0) -- 'rdsf.rdsf
+'rdsf.rdsf
+(set rdsf (dict [rdsf] [11]))
+rdsf.rdsf -- 11
+(.sys.exec "rm -f /tmp/rfl_dotted_repeat_segment.csv") -- 0
+
+;; Symbols added: the new segment once, beside the name.  The first round
+;; settles whatever the statements themselves intern.
+(set rdsn (at (.sys.mem) 'sym-count))
+(as 'SYMBOL "rdsj")
+(- (at (.sys.mem) 'sym-count) rdsn)
+(set rdsn (at (.sys.mem) 'sym-count))
+(as 'SYMBOL "rdsk")
+(- (at (.sys.mem) 'sym-count) rdsn) -- 1
+(set rdsn (at (.sys.mem) 'sym-count))
+(as 'SYMBOL "rdsg.rdsg.rdsg")
+(- (at (.sys.mem) 'sym-count) rdsn) -- 2
+(set rdsn (at (.sys.mem) 'sym-count))
+(as 'SYMBOL "rdsh.rdsi.rdsh")
+(- (at (.sys.mem) 'sym-count) rdsn) -- 3

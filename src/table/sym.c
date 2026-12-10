@@ -513,7 +513,11 @@ static bool sym_cache_segments(uint32_t new_id, const char* str, size_t len) {
     /* Commit.  Allocations covered by reservation above. */
     for (uint8_t i = 0; i < nsegs; i++) {
         if (descs[i].id < 0) {
-            int64_t sid = sym_commit_new(descs[i].hash, descs[i].p, descs[i].len);
+            /* A segment repeated in the name (`a.b.a`) probed absent each
+             * time; its first copy is committed by now. */
+            int64_t sid = sym_probe(descs[i].hash, descs[i].p, descs[i].len);
+            if (sid >= 0) { descs[i].id = sid; continue; }
+            sid = sym_commit_new(descs[i].hash, descs[i].p, descs[i].len);
             if (sid < 0) return false;   /* reservation should have prevented */
             descs[i].id = sid;
             g_sym.scanned[sid >> 6] |= ((uint64_t)1 << (sid & 63));
@@ -813,7 +817,11 @@ static int64_t sym_intern_nolock(uint32_t hash, const char* str, size_t len,
     if (is_dotted) {
         for (uint8_t i = 0; i < nsegs; i++) {
             if (descs[i].id < 0) {
-                int64_t sid = sym_commit_new(descs[i].hash, descs[i].p, descs[i].len);
+                /* A segment repeated in the name (`a.b.a`) probed absent
+                 * each time; its first copy is committed by now. */
+                int64_t sid = sym_probe(descs[i].hash, descs[i].p, descs[i].len);
+                if (sid >= 0) { descs[i].id = sid; continue; }
+                sid = sym_commit_new(descs[i].hash, descs[i].p, descs[i].len);
                 /* Reservation guarantees success; defensive check kept. */
                 if (sid < 0) return -1;
                 descs[i].id = sid;
