@@ -136,8 +136,8 @@
 (at (update {r: (H2 v) from: t where: (> v 1)}) 'r) -- [0Nl 1 2 3 4]
 ;; in a select without by:, a helper or a lambda written in place holding a
 ;; prior under an if on one value is written in place and answers as the
-;; direct call (#2236); one with a let, or a prior under an and, is left as
-;; written and answers as on dev, apart from its direct call
+;; direct call (#2236), with a let before its value and with a prior under
+;; an and too
 (set hn (fn [x] (if (> (count x) 2) (prior - x) 0)))
 (set hs (fn [x] (set Q 1) (if (> (count x) 2) (prior - x) 0)))
 (set hl2 (fn [x] (let y 0) (if (> (count x) 2) (prior - x) y)))
@@ -145,6 +145,6 @@
 (hn V) -- [0 1 2 3 4]
 (at (select {r: (hn v) from: t}) 'r) -- [0 1 2 3 4]
 (at (select {r: (hs v) from: t}) 'r) -- [0 1 2 3 4]
-(at (select {r: (hl2 v) from: t}) 'r) -- [0 0 0 0 0]
+(at (select {r: (hl2 v) from: t}) 'r) -- [0 1 2 3 4]
 (at (select {r: ((fn [x] (if (> (count x) 2) (prior - x) 0)) v) from: t}) 'r) -- [0 1 2 3 4]
-(at (select {r: (ha v) from: t}) 'r) -- [false false false false false]
+(at (select {r: (ha v) from: t}) 'r) -- [false true true true true]

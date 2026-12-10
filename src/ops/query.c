@@ -7972,19 +7972,133 @@ static bool query_lead_hoist_enters(const ray_t* f) {
  * operands the query evaluates row by row, raises type in a select and
  * nyi in an update (#2118).  Builtins are known by their function
  * objects.  A call written only since #2092 is left as written then. */
-/* Does `e` hold a prior under an if (`under`), by their function objects,
- * outside a quote, and no and or or?  The select reads the if over the
- * whole column (#2118); an and or an or with the prior's function written
- * as the builtin itself it reads row by row. */
-static bool query_prior_under_if(ray_t* e, bool under, int depth) {
-    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len || depth > 64) return false;
-    ray_t* f = query_lead_head_fn(e);
-    if (query_lead_fn_is(f, (const void*)ray_quote_fn)) return false;
-    if (f && (query_lead_fn_is(f, (const void*)ray_and_vary_fn) || query_lead_fn_is(f, (const void*)ray_or_vary_fn))) return false;
-    if (under && query_lead_fn_is(f, (const void*)ray_prior_fn)) return true;
-    under = under || (f && ray_is_cond_fn((const void*)(uintptr_t)f->i64));
+/* The names a body binds: a lambda's parameters, the names its lets bind
+ * and the parameters of a lambda written in it.  Such a name in a head is
+ * that binding, not the global the name holds (#2236); past the room, every
+ * head counts as bound. */
+typedef struct { int64_t id[64]; int n; bool full; } prior_if_bound_t;
+static bool pib_has(const prior_if_bound_t* b, int64_t id) {
+    if (!b) return false;
+    if (b->full) return true;
+    for (int i = 0; i < b->n; i++) if (b->id[i] == id) return true;
+    return false;
+}
+static void pib_add(prior_if_bound_t* b, int64_t id) {
+    if (b->full || pib_has(b, id)) return;
+    if (b->n == 64) { b->full = true; return; }
+    b->id[b->n++] = id;
+}
+static void pib_add_params(prior_if_bound_t* b, ray_t* ps) {
+    if (!ps || ps->type != RAY_SYM) { if (ps) b->full = true; return; }
+    for (int64_t j = 0; j < ps->len; j++) pib_add(b, sym_cell_runtime_id(ps, j));
+}
+static void pib_add_lets(prior_if_bound_t* b, ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len) return;
+    if (depth > 32) { b->full = true; return; }
     ray_t** el = (ray_t**)ray_data(e);
-    for (int64_t i = 0; i < e->len; i++) if (query_prior_under_if(el[i], under, depth + 1)) return true;
+    ray_t* f = query_lead_head_fn(e);
+    if (query_lead_fn_is(f, (const void*)ray_quote_fn)) return;
+    int64_t ln = query_lead_let_name(e);
+    if (ln >= 0) pib_add(b, ln);
+    else if (query_lead_fn_is(f, (const void*)ray_let_fn)) b->full = true;   /* a computed name */
+    if (query_lead_fn_is(f, (const void*)ray_fn) && e->len >= 2) pib_add_params(b, el[1]);
+    for (int64_t i = 0; i < e->len; i++) pib_add_lets(b, el[i], depth + 1);
+}
+
+/* Does `e` hold a prior under an if (`under`), by their function objects,
+ * outside a quote?  With `andor`, under an and or an or too; without, a
+ * form holding an and or an or is not one.  The select reads an if over the
+ * whole column (#2118), so a helper's body with one is written in place;
+ * an and or an or written in place it reads row by row, so such a body is
+ * read whole only in a select without where: and by:, left as written
+ * (#2236).  A head `bound` holds is no builtin. */
+static bool query_prior_under_if(ray_t* e, bool under, bool andor, const prior_if_bound_t* bound, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len || depth > 64) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    bool hb = el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) && pib_has(bound, el[0]->i64);
+    ray_t* f = hb ? NULL : query_lead_head_fn(e);
+    if (query_lead_fn_is(f, (const void*)ray_quote_fn)) return false;
+    bool lg = f && (query_lead_fn_is(f, (const void*)ray_and_vary_fn) || query_lead_fn_is(f, (const void*)ray_or_vary_fn));
+    if (lg && !andor) return false;
+    if (under && query_lead_fn_is(f, (const void*)ray_prior_fn)) return true;
+    under = under || lg || (f && ray_is_cond_fn((const void*)(uintptr_t)f->i64));
+    for (int64_t i = 0; i < e->len; i++) if (query_prior_under_if(el[i], under, andor, bound, depth + 1)) return true;
+    return false;
+}
+
+/* Does `e` call a helper, by a global's name or written in place, whose
+ * body holds a prior under an if, an and or an or, in it or in a helper it
+ * calls?  Left as written (a let or a statement before its value), such a
+ * call is read over the whole column in a select without where: and by:, as
+ * the direct call and the form written in place read it (#2236).  A head a
+ * parameter or a let binds (`bound`) is that binding: it is not followed,
+ * nor read as a builtin.  Each named helper's body is walked once; past
+ * `seen`'s room the answer is no, the call keeps its route. */
+typedef struct { const ray_t* fn[16]; int n; bool full; } prior_if_seen_t;
+static bool query_calls_prior_if(ray_t* e, prior_if_seen_t* seen, const prior_if_bound_t* bound, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len || depth > 32 || seen->full) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* h = el[0];
+    bool hsym = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED);
+    if (hsym && pib_has(bound, h->i64)) {
+        for (int64_t i = 1; i < e->len; i++) if (query_calls_prior_if(el[i], seen, bound, depth + 1)) return true;
+        return false;
+    }
+    ray_t* hf = hsym ? ray_env_get(h->i64) : NULL;
+    if (query_lead_fn_is(hf, (const void*)ray_quote_fn)) return false;
+    /* a lambda written here: its statements, under its parameters and lets
+     * and the names bound around it */
+    if (query_lead_fn_is(hf, (const void*)ray_fn)) {
+        if (e->len < 3) return false;
+        prior_if_bound_t in = { .n = 0 };
+        if (bound) in = *bound;
+        pib_add_params(&in, el[1]);
+        for (int64_t i = 2; i < e->len; i++) pib_add_lets(&in, el[i], 0);
+        for (int64_t i = 2; i < e->len; i++) if (query_calls_prior_if(el[i], seen, &in, depth + 1)) return true;
+        return false;
+    }
+    if (hf && hf->type == RAY_LAMBDA) {
+        bool walked = false;
+        for (int i = 0; i < seen->n; i++) walked |= seen->fn[i] == hf;
+        ray_t* body = LAMBDA_BODY(hf);
+        if (!walked && body && body->type == RAY_LIST) {
+            if (seen->n == 16) { seen->full = true; return false; }
+            seen->fn[seen->n++] = hf;
+            /* a global's body: its own parameters and lets only */
+            prior_if_bound_t in = { .n = 0 };
+            pib_add_params(&in, LAMBDA_PARAMS(hf));
+            pib_add_lets(&in, body, 0);
+            if (query_prior_under_if(body, false, true, &in, 0)) return true;
+            ray_t** bl = (ray_t**)ray_data(body);
+            for (int64_t i = 0; i < body->len; i++)
+                if (query_calls_prior_if(bl[i], seen, &in, depth + 1)) return true;
+        }
+    }
+    /* a lambda written in place, called: its statements after the params */
+    if (h && h->type == RAY_LIST && query_lead_fn_is(query_lead_head_fn(h), (const void*)ray_fn) && h->len >= 3) {
+        ray_t** hl = (ray_t**)ray_data(h);
+        prior_if_bound_t in = { .n = 0 };
+        if (bound) in = *bound;
+        pib_add_params(&in, hl[1]);
+        for (int64_t i = 2; i < h->len; i++) pib_add_lets(&in, hl[i], 0);
+        for (int64_t i = 2; i < h->len; i++)
+            if (query_prior_under_if(hl[i], false, true, &in, 0)) return true;
+    }
+    for (int64_t i = 0; i < e->len; i++) if (query_calls_prior_if(el[i], seen, bound, depth + 1)) return true;
+    return false;
+}
+
+/* Does the output's own text call let (by its function object), outside a
+ * quote and a lambda?  A name it binds may hold another function than the
+ * global query_calls_prior_if reads, so the call keeps its route. */
+static bool query_text_lets(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len) return false;
+    if (depth > 32) return true;
+    ray_t* f = query_lead_head_fn(e);
+    if (query_lead_fn_is(f, (const void*)ray_quote_fn) || query_lead_fn_is(f, (const void*)ray_fn)) return false;
+    if (query_lead_fn_is(f, (const void*)ray_let_fn)) return true;
+    ray_t** el = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++) if (query_text_lets(el[i], depth + 1)) return true;
     return false;
 }
 
@@ -8274,7 +8388,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
         bool was_lit = g_inline_lit_local;
         g_inline_lit_local = !named && !named_body;
         bool pure = query_inline_pure_in(expanded, tbl, 0) ||
-                    (g_inline_prior_if && query_prior_under_if(expanded, false, 0) && query_lead_arg_pure(expanded, 0));
+                    (g_inline_prior_if && query_prior_under_if(expanded, false, false, NULL, 0) && query_lead_arg_pure(expanded, 0));
         g_inline_lit_local = was_lit;
         if (!pure) { ray_release(expanded); return out; }
         for (int64_t i = 1; i < out->len; i++)
@@ -55402,6 +55516,7 @@ by_dict_done:
                     ray_t* col;
                     ray_t* expanded = NULL;
                     ray_t* expanded_src = NULL;   /* a helper's body in place, before its aggregates fold */
+                    bool prior_whole = false;      /* query_prior_under_if of that body (#2236) */
                     query_inline_scope_t scope = { .table = tbl };
                     /* A helper called from this output reads source columns,
                      * not the aliases bound into the evaluation table. */
@@ -55435,6 +55550,24 @@ by_dict_done:
                                  : NULL;
                         g_inline_prior_if = was_pi;
                         g_inline_alias = was_alias;
+                        /* a helper's body written in place with a prior
+                         * under an if, an and or an or: read over the whole
+                         * column, as the direct call and the form written in
+                         * the query read it, not row by row, where the prior
+                         * saw one cell (#2236).  Under where: the written
+                         * form reads the whole table, the direct call the
+                         * kept rows: the call keeps its route there. */
+                        if (where_expr) prior_whole = false;
+                        else {
+                            /* the names the output's text binds (a lambda
+                             * written in it) are no globals or builtins */
+                            ray_t* x = expanded ? expanded : expr;
+                            prior_if_bound_t xb = { .n = 0 };
+                            pib_add_lets(&xb, x, 0);
+                            prior_if_seen_t seen = { .n = 0 };
+                            prior_whole = (expanded && expanded != expr && query_prior_under_if(expanded, false, true, &xb, 0)) ||
+                                          (!query_text_lets(x, 0) && query_calls_prior_if(x, &seen, &xb, 0));
+                        }
                         if (!expanded) { ray_retain(expr); expanded = expr; }
                         /* a helper's body written in place may bring in an
                          * aggregate of a source column it reads by name,
@@ -55494,7 +55627,7 @@ by_dict_done:
                                     : (one_value && !whole_verb && expr_agg) || helper_agg
                                     ? (RAY_UNLIKELY(one_value && expr_agg) && (col = agg_call_if_one_whole(expr, eval_tbl, nrows))
                                        ? col : eval_whole_edge_skip(expr, eval_tbl))   /* #1674, #1673, #2512 */
-                                    : (whole_verb || one_value)
+                                    : (whole_verb || one_value || (prior_whole && nrows > 0))
                                     ? eval_expr_whole_column_impl(expr, eval_tbl)
                                     : nrows == 0 ? select_fallback_empty_col(expr, expanded_src ? expanded_src : dict_elems[i + 1], eval_tbl, rowif_pre_rows,
                                                                                  expr_agg || helper_agg, &empty_one, empty_lone)
@@ -55539,6 +55672,10 @@ by_dict_done:
                                     col = cell ? cell : ray_error("oom", NULL);
                                     whole_atom = col && !RAY_IS_ERR(col);
                                 }
+                                /* such a helper whose value over the
+                                 * column is an atom: that value for every
+                                 * row, as its body written in place (#2236) */
+                                if (prior_whole && col && !RAY_IS_ERR(col) && ray_is_atom(col)) whole_atom = true;
                                 if (whole_atom) one_value = 1;
                                 /* an aggregate whose one value is a collection
                                  * (top, bot): one cell, as the planned route
