@@ -6488,6 +6488,44 @@ static test_result_t test_serde_table_de_type_mismatch(void) {
 
 /* ---- serde coverage: ray_de size-bounds check (line 930) + LAMBDA body err */
 
+/* #2647: the sym vector decode sizes its dedupe scratch in 64 bits and
+ * refuses a size the target cannot address.  A 32-bit size_t is modelled by
+ * a limit of UINT32_MAX: the issue's count, 2^27+1 cells, needs more than
+ * 4 GiB (it wrapped to about 537 MB on wasm32), so it is refused, while a
+ * count whose scratch fits is sized exactly. */
+static test_result_t test_serde_sym_scratch_32bit(void) {
+    uint64_t cap, bytes;
+    uint64_t per = sizeof(uint32_t) + sizeof(const char*) + sizeof(size_t) + sizeof(int64_t);
+
+    uint64_t n = ((uint64_t)1 << 27) + 1;
+    TEST_ASSERT_FALSE(ray_serde_sym_scratch(n, UINT32_MAX, &cap, &bytes));
+    TEST_ASSERT_EQ_U(cap, (uint64_t)1 << 29);
+    TEST_ASSERT_EQ_U(bytes, ((uint64_t)1 << 29) * 4 + n * per);
+    TEST_ASSERT_TRUE(bytes > UINT32_MAX);
+    TEST_ASSERT_TRUE(ray_serde_sym_scratch(n, UINT64_MAX, &cap, &bytes));
+
+    /* the largest wire count, 1e9, never wraps 64 bits */
+    TEST_ASSERT_FALSE(ray_serde_sym_scratch(1000000000ULL, UINT32_MAX, &cap, &bytes));
+    TEST_ASSERT_TRUE(ray_serde_sym_scratch(1000000000ULL, UINT64_MAX, &cap, &bytes));
+    TEST_ASSERT_EQ_U(cap, (uint64_t)1 << 31);
+    TEST_ASSERT_EQ_U(bytes, ((uint64_t)1 << 31) * 4 + 1000000000ULL * per);
+
+    /* a count whose scratch fits 32 bits is sized, not refused */
+    n = (uint64_t)1 << 24;
+    TEST_ASSERT_TRUE(ray_serde_sym_scratch(n, UINT32_MAX, &cap, &bytes));
+    TEST_ASSERT_EQ_U(cap, (uint64_t)1 << 25);
+    TEST_ASSERT_EQ_U(bytes, ((uint64_t)1 << 25) * 4 + n * per);
+
+    /* small counts keep the 16-slot floor */
+    TEST_ASSERT_TRUE(ray_serde_sym_scratch(1, UINT32_MAX, &cap, &bytes));
+    TEST_ASSERT_EQ_U(cap, 16);
+    TEST_ASSERT_EQ_U(bytes, 16 * 4 + per);
+
+    /* a count past any wire count is refused before it is sized */
+    TEST_ASSERT_FALSE(ray_serde_sym_scratch(UINT64_MAX / 2, UINT64_MAX, &cap, &bytes));
+    PASS();
+}
+
 static test_result_t test_serde_de_size_bounds(void) {
     size_t hdrsz = sizeof(ray_ipc_header_t);
 
@@ -9221,6 +9259,7 @@ const test_entry_t store_entries[] = {
     { "store/serde_container_count_mismatch", test_serde_container_count_mismatch, store_setup, store_teardown },
     { "store/serde_table_de_type_mismatch", test_serde_table_de_type_mismatch, store_setup, store_teardown },
     { "store/serde_de_size_bounds",        test_serde_de_size_bounds,        store_setup, store_teardown },
+    { "store/serde_sym_scratch_32bit",     test_serde_sym_scratch_32bit,     NULL,        NULL           },
     { "store/total_ram", test_total_ram, NULL, NULL },
     { "store/ipc/compress_rt", test_ipc_compress_rt, NULL, NULL },
     { "store/ipc/compress_threshold", test_ipc_compress_threshold, NULL, NULL },
