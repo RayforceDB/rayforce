@@ -46815,9 +46815,10 @@ static int hr_name(hr_walk_t* w, hr_frame_t* f, int64_t id) {
     return tbl_has_col(w->tbl, id) ? HR_ROWS : HR_CONST;
 }
 
-/* Either of two values: the rows when either is, unknown when either is. */
-static int hr_join(int a, int b) {
-    return a == HR_ROWS || b == HR_ROWS ? HR_ROWS : a < 0 || b < 0 ? HR_UNKNOWN : HR_CONST;
+/* One of two values, which the walk cannot tell: the rows only when both
+ * are, unknown when either is. */
+static int hr_meet(int a, int b) {
+    return a == HR_ROWS && b == HR_ROWS ? HR_ROWS : a < 0 || b < 0 ? HR_UNKNOWN : HR_CONST;
 }
 
 static void hr_let_bind(hr_frame_t* f, int64_t id, int c, ray_t* lam) {
@@ -46903,39 +46904,90 @@ static bool hr_calls_lambda(const void* fp, bool* acc) {
            fp == (const void*)ray_apply_fn;
 }
 
-/* The forms es[from..n) each run in a frame of its own read through `f`:
- * a do's, which keeps its lets, or an if's arms, whose lets join the
- * binding of the name before them (an arm under a test written as false
- * binds nothing).  A do's value is its last form's, an if's any arm's. */
-static int hr_scoped(hr_walk_t* w, hr_frame_t* f, ray_t** es, int64_t from, int64_t n, bool arms) {
+/* The forms es[from..n) of a do, run in a frame of its own read through
+ * `f`, which keeps their lets: the class of the last. */
+static int hr_do(hr_walk_t* w, hr_frame_t* f, ray_t** es, int64_t from, int64_t n) {
     if (w->frames >= HR_FRAMES) return HR_UNKNOWN;
     w->frames++;
     int r = HR_CONST;
-    if (!arms) {
-        hr_frame_t c;
-        hr_frame_init(&c, NULL, false, f);
-        for (int64_t i = from; i < n && !w->hit; i++) r = hr_value(w, &c, es[i]);
-        w->frames--;
-        return r;
-    }
-    for (int64_t i = from; i < n && !w->hit; i++) {
-        /* an if, (if t1 a1 t2 a2 .. else): t1 runs in `f`, every other form
-         * maybe; an arm at an even place under a test written as false never */
-        ray_t* t = es[i - 1];
-        if (i % 2 == 0 && t && t->type == -RAY_BOOL && !(t->attrs & ATTR_QUOTED) && !t->b8) continue;
-        hr_frame_t c;
-        hr_frame_init(&c, NULL, false, f);
-        int v = hr_value(w, &c, es[i]);
-        r = hr_join(r, v);
-        for (int j = 0; j < c.nlet; j++) {
-            int before = hr_bound(f, c.let_id[j], NULL);
-            if (before == HR_FREE) before = hr_name(w, f, c.let_id[j]);
-            hr_let_bind(f, c.let_id[j], hr_join(before, c.let_cls[j]), NULL);
-        }
-        if (c.lets_full) f->lets_full = true;
-    }
+    hr_frame_t c;
+    hr_frame_init(&c, NULL, false, f);
+    for (int64_t i = from; i < n && !w->hit; i++) r = hr_value(w, &c, es[i]);
     w->frames--;
     return r;
+}
+
+/* Is the test `t` written as the boolean `v`? */
+static bool hr_test_is(ray_t* t, bool v) {
+    return t && t->type == -RAY_BOOL && !(t->attrs & ATTR_QUOTED) && (t->b8 != 0) == v;
+}
+
+/* The forms of an if, (if t1 a1 t2 a2 .. else), its first test already
+ * read in `f`.  Which arm runs is a row's or a value's the walk cannot
+ * know, unless a test is written as true or false: so a value of the if,
+ * and the binding of a name after it, is the rows only when every way
+ * through gives the rows (MEET): each arm that may run, with the binding
+ * before the if where that way does not bind the name, and the way through
+ * no arm when there is no else and no test written as true.  An arm under
+ * a test written as false never runs; one under a test written as true
+ * ends the ways.  So the walk keeps dev's whole-table call wherever the
+ * binding is not sure. */
+static int hr_if(hr_walk_t* w, hr_frame_t* f, ray_t** es, int64_t n) {
+    if (w->frames >= HR_FRAMES) return HR_UNKNOWN;
+    w->frames++;
+    int64_t ids[HR_LETS];
+    int8_t cls[HR_LETS];
+    int cnt[HR_LETS];
+    int nids = 0, ways = 0;
+    bool full = false, through = true;
+    int r = HR_ROWS;                                 /* the meet of no way yet */
+    for (int64_t t = 1; t < n && !w->hit; t += 2) {
+        bool last = t + 1 >= n;                      /* the else, alone at the end */
+        ray_t* arm = last ? es[t] : es[t + 1];
+        if (!last) {
+            if (t > 1) {                             /* a later test runs only on some ways */
+                hr_frame_t tc;
+                hr_frame_init(&tc, NULL, false, f);
+                hr_value(w, &tc, es[t]);
+            }
+            if (hr_test_is(es[t], false)) continue;
+        }
+        hr_frame_t c;
+        hr_frame_init(&c, NULL, false, f);
+        r = hr_meet(r, hr_value(w, &c, arm));
+        ways++;
+        if (c.lets_full) full = true;
+        for (int j = c.nlet - 1; j >= 0; j--) {      /* the arm's latest binding of each name */
+            bool later = false;
+            for (int k = j + 1; k < c.nlet && !later; k++) later = c.let_id[k] == c.let_id[j];
+            if (later) continue;
+            int at = -1;
+            for (int k = 0; k < nids && at < 0; k++) if (ids[k] == c.let_id[j]) at = k;
+            if (at < 0) {
+                if (nids == HR_LETS) { full = true; continue; }
+                at = nids++;
+                ids[at] = c.let_id[j];
+                cls[at] = HR_ROWS;
+                cnt[at] = 0;
+            }
+            cls[at] = (int8_t)hr_meet(cls[at], c.let_cls[j]);
+            cnt[at]++;
+        }
+        if (last || hr_test_is(es[t], true)) { through = false; break; }
+    }
+    if (through) { r = hr_meet(r, HR_CONST); ways++; }   /* no arm ran: the if gives nothing */
+    for (int k = 0; k < nids; k++) {
+        int c = cls[k];
+        if (cnt[k] < ways) {                         /* a way that does not bind it keeps the one before */
+            int before = hr_bound(f, ids[k], NULL);
+            if (before == HR_FREE) before = hr_name(w, f, ids[k]);
+            c = hr_meet(c, before);
+        }
+        hr_let_bind(f, ids[k], c, NULL);
+    }
+    if (full) f->lets_full = true;
+    w->frames--;
+    return ways ? r : HR_CONST;
 }
 
 static int hr_value(hr_walk_t* w, hr_frame_t* f, ray_t* e) {
@@ -46973,10 +47025,10 @@ static int hr_value(hr_walk_t* w, hr_frame_t* f, ray_t* e) {
         hr_let_bind(f, es[1]->i64, c, head_is_fn_literal(es[2]) ? es[2] : NULL);
         return c;
     }
-    if (fp == (const void*)ray_do_fn) return hr_scoped(w, f, es, 1, e->len, false);
+    if (fp == (const void*)ray_do_fn) return hr_do(w, f, es, 1, e->len);
     if (ray_is_cond_fn(fp) && e->len >= 3) {
-        int t = hr_value(w, f, es[1]);
-        return hr_join(t, hr_scoped(w, f, es, 2, e->len, true));
+        hr_value(w, f, es[1]);
+        return hr_if(w, f, es, e->len);
     }
     /* a builtin: its arguments in order; a lambda it is given (map's, a
      * fold's) called with its own arguments, each parameter the one at its
