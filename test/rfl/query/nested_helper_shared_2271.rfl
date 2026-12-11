@@ -20,3 +20,64 @@
 (set e (fn [x] (do (set C (+ C 1)) (if (> x 1) (+ x x) x))))
 (at (update {r: (e (e (e n))) from: T by: k}) 'r) -- [1 16 24]
 C -- 6
+;; A helper that reads its parameter seven times: its argument is one form
+;; the text shares, and the walk that writes free vectors as columns
+;; (fv_subst) visits it once for each way it is read, so the text keeps its
+;; sharing and the plan holds it once.  q runs through a cycle of six, so
+;; twelve levels give what six give.  Most of these took minutes before.
+(set q (fn [x] (if (> x 40) (- x 39) (> x 20) (+ x 5) (> x 2) (* x 3) (+ x 1))))
+(at (select {r: (q (q (q (q (q (q (q (q (q (q (q (q n)))))))))))) from: T}) 'r) -- [37 42 3]
+(at (update {r: (q (q (q (q (q (q (q (q (q (q (q (q n)))))))))))) from: T by: k}) 'r) -- [37 42 3]
+(at (select {r: (q (q (q (q (q (q (q (q (q (q 1)))))))))) from: T by: k}) 'r) -- [27 27]
+(at (update {r: (q (q (q (q (q (q (q (q (q (q (q (q 1)))))))))))) from: T where: (> n 1)}) 'r) -- [0Nl 37 37]
+(at (select {r: (q (q (q (q (q (q (q (q (q (q (q (q (first n))))))))))))) from: T}) 'r) -- [37]
+(at (select {r: (sum (q (q (q (q (q (q (q (q (q (q (q (q n))))))))))))) from: T by: k}) 'r) -- [79 3]
+(at (update {r: (sum (q (q (q (q (q (q (q (q (q (q (q (q n))))))))))))) from: T by: k}) 'r) -- [79 79 3]
+(at (select {r: n from: T where: (> (q (q (q (q (q (q (q (q (q (q (q (q n)))))))))))) 30)}) 'r) -- [1 2]
+(at (select {r: (sum n) from: T by: (q (q (q (q (q (q (q (q (q (q (q (q n))))))))))))}) 'r) -- [3 1 2]
+;; a free vector as the argument: it becomes a private column
+(set W [1 2 3])
+(set W2 [5 6])
+(at (select {r: (sum (g (g (g (g (g (g W))))))) from: T by: k}) 'r) -- [129 192]
+(at (update {r: (sum (g (g (g (g (g (g W))))))) from: T by: k}) 'r) -- [129 129 192]
+(at (update {r: (sum (g (g (g (g (g (g W))))))) from: T where: (> n 1)}) 'r) -- [0Nl 320 320]
+(at (select {r: (sum (S (S (S (S (S (S (S (S (S (S W2))))))))))) from: T by: k}) 'r) -- [11 11]
+;; under by:, the argument holds an if whose arm is a do with no statement
+;; left ((do 0 v) is v before the walk): it answers as the form without it
+(at (select {r: (sum (q (q (q (q (if (> (sum n) 2) (do 0 [7 8 9]) n)))))) from: T by: k}) 'r) -- [75 42]
+(at (select {r: (sum (q (q (q (q (if (> (sum n) 2) [7 8 9] n)))))) from: T by: k}) 'r) -- [75 42]
+(at (select {r: (sum (q (q (q (q (if true (do 0 [7 8 9]) n)))))) from: T by: k}) 'r) -- [75 42]
+(at (select {r: (first (g (g (g (g (g (if (> (sum n) 3) (do 0 [7 8 9]) n))))))) from: T by: k}) 'r) -- [1 96]
+(at (update {r: (sum (g (g (g (g (g (if (> (sum n) 3) (do 0 [7 8 9]) n))))))) from: T by: k}) 'r) -- [65 65 96]
+;; One form at several places of a text built with eval, the earlier output
+;; making the planner note shared forms.  Under by: an if whose arm is a do
+;; with a statement is met in an arm the rows read (its vector read per
+;; group, the length error) and in one whose test reads no aggregate (kept
+;; as written): the walk tells the two apart.
+(set E (fn [x] (list (quote ERR) (at x 'code))))
+(set SUM (first (quote (sum)))) (set PLUS (first (quote (+)))) (set IF (first (quote (if))))
+(set SEL (first (quote (select)))) (set MUL (first (quote (*))))
+(set TT (first (quote (T)))) (set KK (first (quote (k))))
+(set A (quote (if (> (sum n) 2) (do (+ 1 2) [7 8 9]) n)))
+(set B1 (quote (+ n 0))) (set B2 (list PLUS B1 B1)) (set B3 (list PLUS B2 B2)) (set B4 (list PLUS B3 B3))
+(set B5 (list PLUS B4 B4)) (set B6 (list PLUS B5 B5)) (set B7 (list PLUS B6 B6)) (set B8 (list PLUS B7 B7))
+(set X (list SUM (list PLUS (list MUL 0 B8) (list PLUS A (list IF (quote (> k 0)) A 0)))))
+(eval (list SEL (dict ['a 'r 'from 'by] (list (quote (sum (q (q (q (q n)))))) X TT KK)))) !- length
+(eval (list SEL (dict ['r 'from 'by] (list X TT KK)))) !- length
+;; A form the walk writes anew is written anew at each place: the per-row
+;; pass tells an if's places apart by its address, and refuses the arm of
+;; the one it read within its depth, not of the one 30 ifs down.
+(set S_select (first (quote (select))))
+(set P1 (quote (+ n 0)))
+(set P2 (list (first (quote (+))) P1 P1))
+(set P3 (list (first (quote (+))) P2 P2))
+(set P4 (list (first (quote (+))) P3 P3))
+(set P5 (list (first (quote (+))) P4 P4))
+(set P6 (list (first (quote (+))) P5 P5))
+(set P7 (list (first (quote (+))) P6 P6))
+(set P8 (list (first (quote (+))) P7 P7))
+(set S1 (quote (first W2)))
+(set S2 (list (first (quote (max))) (list (first (quote (neg))) S1) (list (first (quote (if))) (quote (> n 1)) S1 (first (quote (W2))))))
+(set S3 (list (first (quote (list))) (list (first (quote (if))) true S2 0) (list (first (quote (in))) (first (quote (n))) S2)))
+(set X (list (first (quote (count))) (list (first (quote (+))) (list (first (quote (*))) 0 P8) (list (first (quote (+))) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) S3 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) (list (first (quote (if))) (quote (> (sum n) 2)) (list (first (quote (do))) (quote (+ 1 2)) S2) (first (quote (n))))))))
+(at (eval (list S_select (dict ['a 'r 'from] (list (quote (sum (q (q (q (q n)))))) X TT)))) 'r) -- [3]

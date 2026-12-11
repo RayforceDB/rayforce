@@ -32116,7 +32116,13 @@ static bool select_alias_skip_form(ray_t* head) {
  * per-row projection on the fallback (`((fn [c] (sum c)) 'ts)` sums one
  * cell per row, parted_f64_agg.rfl) and its body folds its own formal,
  * not a column, so it is neither evaluated once nor pre-reduced. */
+static int select_fallback_has_agg_form(ray_t* expr);
+static int64_t select_fallback_has_agg_walk(ray_t* e, int64_t at, void* arg) { (void)at; (void)arg; return select_fallback_has_agg_form(e); }
 static int select_fallback_has_agg(ray_t* expr) {
+    return RAY_UNLIKELY(form_shared(expr)) ? (int)form_once(expr, NULL, 0, select_fallback_has_agg_walk, NULL)
+                                        : select_fallback_has_agg_form(expr);
+}
+static int select_fallback_has_agg_form(ray_t* expr) {
     if (!expr || expr->type != RAY_LIST) return 0;
     int64_t n = ray_len(expr);
     if (n == 0) return 0;
@@ -39096,7 +39102,20 @@ static __attribute__((noinline)) bool select_where_concat_whole(ray_t* e, ray_t*
  * by the object its head holds?
  * *other is set when a free vector in it is of neither one value nor the
  * table's `nr` rows. */
+static bool fv_agg_scan_form(ray_t* e, ray_t* tbl, const fv_cols_t* fc, int64_t nr, bool* other, int depth);
+typedef struct { ray_t* tbl; const fv_cols_t* fc; int64_t nr; bool* other; } fv_agg_scan_t;
+static int64_t fv_agg_scan_walk(ray_t* e, int64_t at, void* arg) {
+    const fv_agg_scan_t* a = (const fv_agg_scan_t*)arg;
+    return fv_agg_scan_form(e, a->tbl, a->fc, a->nr, a->other, (int)at);
+}
+/* A shared form is scanned once at each depth (#2271): *other is only ever
+ * set, and what sets it at the form's first scan has set it for the next. */
 static bool fv_agg_scan(ray_t* e, ray_t* tbl, const fv_cols_t* fc, int64_t nr, bool* other, int depth) {
+    if (RAY_LIKELY(!form_shared(e))) return fv_agg_scan_form(e, tbl, fc, nr, other, depth);
+    fv_agg_scan_t a = { tbl, fc, nr, other };
+    return form_once(e, other, depth, fv_agg_scan_walk, &a) != 0;
+}
+static bool fv_agg_scan_form(ray_t* e, ray_t* tbl, const fv_cols_t* fc, int64_t nr, bool* other, int depth) {
     if (!e || RAY_IS_ERR(e) || depth > 32) return false;
     if (e->type != RAY_LIST) {
         ray_t* b = fv_value(e, tbl, fc);
@@ -39445,8 +39464,87 @@ static ray_t* fv_agg_direct(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
  * so) replaced by the private id of a column holding it, registered in
  * `fc`; a free vector there of neither one value nor the table's length is
  * a `length` error.  Lambda, let and quote bodies are not entered.  A new
- * reference. */
+ * reference.
+ *
+ * A shared form (#2271) is walked once for each way it is read.  The way
+ * it is read is all the walk's answer hangs on beside the form, the table
+ * and the aliases (the same for one walk) and the vectors registered: the
+ * key is the function an aggregate reads another length through (agg_vf),
+ * else `fc`; `at` (fv_subst_at) is whether it is read as rows, by a
+ * projection, looked into for a projection's free vector, and under by:
+ * the do marks around it.  A vector the first walk registered stays at its
+ * place, so the private id written for it is the one a second walk would
+ * write; the look for a projection's vector and by_off are only ever set,
+ * so a form met again with either changed is met in another way; the if
+ * arms the walk enters it leaves.  agg_vf is made afresh for each
+ * aggregate (fv_agg_direct) and released after it, so a later one may
+ * take the address of an earlier one: a note made under the earlier one
+ * whose text holds it keeps it alive, so its address is not taken again,
+ * and a text that does not hold it is the one any agg_vf gives.  An error
+ * is not noted.
+ *
+ * A form the walk leaves as it is is given back itself, shared as it was,
+ * so the identity tests below and in fv_expr and fv_agg_direct hold.  A
+ * form it writes anew is written anew at each place it is met, the note's
+ * text copied (fv_subst_fresh), as the walk without notes writes it: the
+ * passes after this one tell the places of a form apart by its address
+ * (rowif_collect marks an `if` it reads within its depth, and the per-row
+ * pass refuses an arm at every place of that address), so the output
+ * keeps the input's sharing and no more. */
+static ray_t* fv_subst_form(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc);
+typedef struct { ray_t* tbl; fv_cols_t* fc; bool walked; } fv_walk_t;
+static int64_t fv_subst_walk(ray_t* e, int64_t at, void* arg) {
+    fv_walk_t* w = (fv_walk_t*)arg;
+    w->walked = true;
+    return (int64_t)(intptr_t)fv_subst_form(e, w->tbl, at & 1, w->fc);
+}
+/* The text `v` the walk wrote for the form `e`, with every list it wrote
+ * (each not a list of `e`, which the walk leaves as it is) copied.  A new
+ * reference, or an error.  Past the stack's room `v` itself: the query
+ * raises limit (walk_short). */
+static ray_t* fv_subst_fresh(ray_t* v, ray_t* e) {
+    if (v == e || !v || v->type != RAY_LIST || walk_short()) { if (v) ray_retain(v); return v; }
+    bool par = e && e->type == RAY_LIST && e->len == v->len;
+    ray_t* out = ray_list_new(v->len);
+    for (int64_t i = 0; i < v->len && out && !RAY_IS_ERR(out); i++) {
+        ray_t* c = fv_subst_fresh(((ray_t**)ray_data(v))[i], par ? ((ray_t**)ray_data(e))[i] : NULL);
+        if (RAY_IS_ERR(c)) { ray_release(out); return c; }
+        out = ray_list_append_take(out, c);
+        ray_release(c);
+    }
+    if (!out) return ray_error("oom", NULL);
+    if (RAY_IS_ERR(out)) return out;
+    out->attrs = v->attrs;
+    return out;
+}
+static int64_t fv_subst_at(ray_t* e, bool rows, const fv_cols_t* fc) {
+    int64_t at = (int64_t)rows | (int64_t)fc->proj << 1 | (int64_t)(fc->scan_cols && !fc->cand) << 2;
+    if (fc->by) {   /* fv_by_arg and fv_by_count read these only under by: */
+        bool live = true;
+        for (int k = 0; k < fc->n_arm; k++) live &= fc->arm_live[k];
+        at |= (int64_t)fc->by_off << 3 | (int64_t)(fc->upd && fc->in_count > 0) << 4 | (int64_t)live << 5 |
+              (int64_t)(fc->n_arm > 0 && fc->arm[fc->n_arm - 1] == e) << 6 | (int64_t)fc->n_arm << 7;
+    }
+    return at;
+}
 static ray_t* fv_subst(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
+    if (RAY_LIKELY(!form_shared(e))) return fv_subst_form(e, tbl, rows, fc);
+    fv_walk_t w = { tbl, fc, false };
+    ray_t* v = form_once_text(e, fc->agg_vf ? (const void*)fc->agg_vf : (const void*)fc, fv_subst_at(e, rows, fc),
+                              fv_subst_walk, &w);
+    if (w.walked || v == e || !v || RAY_IS_ERR(v)) return v;
+    ray_t* c = fv_subst_fresh(v, e);   /* the note's text, met again */
+    ray_release(v);
+    return c;
+}
+/* fv_subst of a whole output: once a text holds forms shared (FORM_READS),
+ * one walk's notes, so a form met under two arms is written once. */
+static ray_t* fv_subst_text(ray_t* x, ray_t* tbl, bool rows, fv_cols_t* fc) {
+    if (RAY_LIKELY(g_form_reads < FORM_READS)) return fv_subst(x, tbl, rows, fc);
+    fv_walk_t w = { tbl, fc, false };
+    return (ray_t*)(intptr_t)form_notes_open(x, fv_subst_at(x, rows, fc), fv_subst_walk, &w, true);
+}
+static ray_t* fv_subst_form(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
     ray_t* b = rows ? fv_value(e, tbl, fc) : NULL;
 
     if (b) {
@@ -39630,12 +39728,12 @@ static ray_t* fv_expr(ray_t* expr, ray_t* tbl, fv_cols_t* fc) {
     fc->scan_cols = scan ? (const int64_t*)ray_data(schema) : NULL;
     fc->scan_nc = scan ? schema->len : 0;
     fc->cand = false;
-    ray_t* s = fv_subst(x, tbl, false, fc);
+    ray_t* s = fv_subst_text(x, tbl, false, fc);
     fc->scan_cols = NULL;
     if (fc->cand && s && !RAY_IS_ERR(s)) {
         ray_release(s);
         fc->proj = true;
-        s = fv_subst(x, tbl, true, fc);
+        s = fv_subst_text(x, tbl, true, fc);
         fc->proj = false;
     }
     bool same = s == x;
