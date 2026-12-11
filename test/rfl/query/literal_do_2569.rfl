@@ -42,7 +42,7 @@ n -- 2
 (at (select {r: (first (quote (do 0 [3 5 6 7]))) from: t}) 'r) -- ['do]
 ;; a lambda's body keeps its do
 (at (select {r: ((fn [x] (first (if true (do 0 x) 0))) [3 5 6 7]) from: t}) 'r) -- [3 3 3 3]
-;; a do whose last form is a call keeps its route: a let in it is the do's
+;; a do whose last form binds a let keeps its route: the let is the do's
 (set yy 100)
 (at (select {r: (do (do 0 (let yy 5)) (+ yy v)) from: t}) 'r) -- [101 102 103 104]
 (at (update {r: (do (do 0 (let yy 5)) (+ yy v)) from: t}) 'r) -- [101 102 103 104]
