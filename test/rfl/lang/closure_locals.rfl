@@ -438,32 +438,31 @@ r6 -- [6 3]
 (set cellL (map (fn [i] (if (== 0 (% i 2)) i (format "%" i))) (til 2000)))
 (set fcell (spliceL (table [c] (list (map (fn [i] cellL) (til 20000))))))
 (< (timeit (fcell 1)) 1000) -- true
-;; a body nested past the compiler's depth guard (2048 levels) is left to the
-;; tree walker instead of recursing further down the C stack. a chain of
-;; nested if's shows which engine ran: the compiled body runs it as jumps and
-;; returns the parameter, the tree walker recurses per level and stops at its
-;; depth limit (512). 2500 is past the guard yet within the bytecode jump
-;; range, so the shape pins the guard. the guard also stops short of the end
-;; of the thread's stack, which an unoptimized sanitizer build reaches before
-;; 2048 levels (over 4 KB a level), so the depths that must compile stay at
-;; 1500 or below, which every platform's sanitizer build compiles
+;; a body nested deeper than the compiler takes is left to the tree walker
+;; instead of recursing further down the C stack. a chain of nested if's
+;; shows which engine ran: the compiled body runs it as jumps and returns the
+;; parameter, the tree walker recurses per level and stops at its depth
+;; limit (512). how deep the compiler goes also depends on the thread's
+;; stack: it stops short of the stack's end, which an unoptimized sanitizer
+;; build reaches near 950 levels on an 8 MB main stack (about 7.5 KB a
+;; level). so only a depth every build compiles is pinned here; the deeper
+;; ones (1100 and 1500 levels) run on a 64 MB thread in
+;; compile/depth_guard_large_stack (test/test_compile.c)
 (set wrapI (fn [inner] (concat (take (parse "(if true 0)") 2) (enlist inner))))
 (set buildI (fn [n] (let a (parse "x")) (times n (let a (wrapI a))) a))
 (set mkI (fn [n] (eval (concat (take (parse "(fn [x] 0)") 2) (enlist (buildI n))))))
 ((mkI 600) 1) -- 1
-((mkI 1500) 1) -- 1
 ((mkI 2500) 1) !- limit
-;; a closure body nested past the capture walk's guard (1024 levels) keeps its
-;; captures: it compiles with every capture bound, never with a captured name
-;; resolved as a global (the global kd here); past the compiler's own guard
-;; it is left to the tree walker, which stops at its depth limit
+;; a closure body this deep compiles with its captures bound, never with a
+;; captured name resolved as a global (the global kd here); past what the
+;; compiler takes it is left to the tree walker, which stops at its depth
+;; limit. bodies past the capture walk's guard (1024 levels) are in
+;; compile/depth_guard_large_stack
 (set wrapK (fn [inner] (concat (take (parse "(if true 0)") 2) (enlist inner))))
 (set buildK (fn [n] (let a (parse "(+ kd x)")) (times n (let a (wrapK a))) a))
 (set mkK (fn [n] (eval (concat (take (parse "(fn [kd] 0)") 2) (enlist (concat (take (parse "(fn [x] 0)") 2) (enlist (buildK n))))))))
 (set kd 5000)
 (((mkK 600) 100) 1) -- 101
-(((mkK 1100) 100) 1) -- 101
-(((mkK 1500) 100) 1) -- 101
 (((mkK 2500) 100) 1) !- limit
 ;; closures made from one literal match by capture set in either order
 (set mkd2 (fn [flag k] (if false (set 1 2)) (if flag (let extra2 1)) (fn [] (list k (try extra2 'none)))))

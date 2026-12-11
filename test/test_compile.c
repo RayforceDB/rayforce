@@ -1154,7 +1154,7 @@ static test_result_t test_compile_default_switch_case(void) {
  * 29. the depth guard holds on a thread with a small stack (#1546)
  *     A body nested 2000 levels deep is within the 2048-level count, but
  *     at 160 B a level in an optimized build it needs about 320 KB of C
- *     stack to compile, and over 4 KB a level in a sanitizer build.  Called
+ *     stack to compile, and about 7.5 KB a level in a sanitizer build.  Called
  *     first on a 256 KB thread (the VM an IPC hook binds), the compiler
  *     must stop at the end of that thread's stack and leave the body to the
  *     tree walker, which skips the deep branch and returns the parameter.
@@ -1193,6 +1193,82 @@ static test_result_t test_compile_depth_guard_small_stack(void) {
     TEST_ASSERT_EQ_I(got, 7);
     /* and the main thread, which reuses what the worker decided, agrees */
     EVAL_I64("(deepf 9)", 9);
+    PASS();
+#else
+    SKIP("requires POSIX thread stack attributes");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 29'. a body the main thread's stack may not hold compiles on a larger one
+ *     What a nesting level costs the compiler in C stack is the build's
+ *     choice: about 160 B optimized, about 7.5 KB in an unoptimized
+ *     sanitizer build, which on an 8 MB main stack stops at its stack
+ *     reserve near 950 levels of nested if's.  On a 64 MB thread the stack
+ *     is no bound in any build: a 1500-level chain compiles and returns the
+ *     parameter (the tree walker would stop at its depth limit, 512), a
+ *     closure body past the capture walk's guard (1024 levels) compiles
+ *     with its captures bound, never with a captured name resolved as a
+ *     global (the global gB here), and a 2500-level body is left to the
+ *     tree walker, which raises limit.  No depth near 2000 is pinned: the
+ *     bytecode's 16-bit jumps already reject a chain of about 1700-1800
+ *     levels in every build, so where the walker takes over there is the
+ *     jump range's doing, not the guard's.
+ * ════════════════════════════════════════════════════════════════════ */
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+typedef struct { const char* expr; int64_t want; } depth_count_case_t;   /* want < 0: limit */
+static const depth_count_case_t depth_count_cases[] = {
+    { "((mkBI 1500) 1)", 1 },
+    { "((mkBI 2500) 1)", -1 },
+    { "(((mkBK 1100) 100) 1)", 101 },
+    { "(((mkBK 1500) 100) 1)", 101 },
+    { "(((mkBK 2500) 100) 1)", -1 },
+};
+static void* compile_large_stack_worker(void* out) {
+    int* bad = out;   /* 0, 1 + the first case that went wrong, or -1: no VM */
+    ray_vm_t* vm = malloc(sizeof *vm);
+    if (!vm) { *bad = -1; return NULL; }
+    ray_vm_init(vm, -1);
+    __VM = vm;
+    for (size_t i = 0; i < sizeof depth_count_cases / sizeof depth_count_cases[0] && !*bad; i++) {
+        const depth_count_case_t* k = &depth_count_cases[i];
+        ray_t* r = ray_eval_str(k->expr);
+        bool ok;
+        if (r && RAY_IS_ERR(r)) {
+            ok = k->want < 0 && strcmp(ray_err_code(r), "limit") == 0;
+            ray_error_free(r);
+            ray_clear_error_trace();
+        } else {
+            ok = r && r->type == -RAY_I64 && r->i64 == k->want;
+            if (r) ray_release(r);
+        }
+        if (!ok) *bad = (int)i + 1;
+    }
+    if (vm->raise_val) ray_release(vm->raise_val);
+    if (vm->return_val) ray_release(vm->return_val);
+    if (vm->trace) ray_release(vm->trace);
+    __VM = NULL;
+    free(vm);
+    return NULL;
+}
+#endif
+
+static test_result_t test_compile_depth_guard_large_stack(void) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    EVAL_OK("(set wrapB (fn [inner] (concat (take (parse \"(if true 0)\") 2) (enlist inner))))");
+    EVAL_OK("(set buildB (fn [leaf n] (let a (parse leaf)) (times n (let a (wrapB a))) a))");
+    EVAL_OK("(set mkBI (fn [n] (eval (concat (take (parse \"(fn [x] 0)\") 2) (enlist (buildB \"x\" n))))))");
+    EVAL_OK("(set mkBK (fn [n] (eval (concat (take (parse \"(fn [gB] 0)\") 2) (enlist (concat (take (parse \"(fn [x] 0)\") 2) (enlist (buildB \"(+ gB x)\" n))))))))");
+    EVAL_OK("(set gB 5000)");
+    pthread_attr_t attr; pthread_t worker; int bad = 0;
+    TEST_ASSERT_EQ_I(pthread_attr_init(&attr), 0);
+    int rc = pthread_attr_setstacksize(&attr, (size_t)64 << 20);
+    if (!rc) rc = pthread_create(&worker, &attr, compile_large_stack_worker, &bad);
+    pthread_attr_destroy(&attr);
+    TEST_ASSERT_EQ_I(rc, 0);
+    TEST_ASSERT_EQ_I(pthread_join(worker, NULL), 0);
+    if (bad < 0) FAILF("no VM for the worker");
+    TEST_ASSERT_FMT(bad == 0, "case %d went wrong", bad - 1);
     PASS();
 #else
     SKIP("requires POSIX thread stack attributes");
@@ -2163,6 +2239,7 @@ const test_entry_t compile_entries[] = {
     { "compile/if_cell_restricted",     test_compile_if_cell_restricted,     compile_setup, compile_teardown },
     { "compile/default_switch_case", test_compile_default_switch_case, compile_setup, compile_teardown },
     { "compile/depth_guard_small_stack", test_compile_depth_guard_small_stack, compile_setup, compile_teardown },
+    { "compile/depth_guard_large_stack", test_compile_depth_guard_large_stack, compile_setup, compile_teardown },
     { "compile/plan_depth_small_stack", test_compile_plan_depth_small_stack, compile_setup, compile_teardown },
     { "compile/nest_walks_small_stack", test_compile_nest_walks_small_stack, compile_setup, compile_teardown },
     { "compile/plan_depth_helpers", test_compile_plan_depth_helpers, compile_setup, compile_teardown },
