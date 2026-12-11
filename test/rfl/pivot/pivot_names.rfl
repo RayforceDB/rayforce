@@ -291,5 +291,24 @@
 (set Q3 (table [k p v] (list [a a b] [0Nf 0Nf -0.0] [1 2 4])))
 (identical (pivot Q3 'k 'p 'v (fn [x] (sum x))) (table (as 'SYM (list "k" "0Nf" "0")) (list [a b] [3 0Nl] [0Nl 4]))) -- true
 (identical (pivot Q3 'k 'p 'v sum) (pivot Q3 'k 'p 'v (fn [x] (sum x)))) -- true
+;; ---- many pivot values: each is found by hash, ranked by its first row,
+;; and every group writes its cell in one pass; both routes agree, the
+;; null too, past the parallel threshold
+(set NM 200000)
+(set MI (% (* 7919 (til NM)) 401))
+(set M (table [k p v] (list (% (til NM) 11) (at (concat [0Nl] (til 400)) MI) (til NM))))
+(identical (pivot M 'k 'p 'v sum) (pivot M 'k 'p 'v (fn [x] (sum x)))) -- true
+(identical (pivot M 'k 'p 'v max) (pivot M 'k 'p 'v (fn [x] (max x)))) -- true
+(identical (pivot M 'k 'p 'v avg) (pivot M 'k 'p 'v (fn [x] (avg x)))) -- true
+(tot (pivot M 'k 'p 'v count)) -- NM
+(count (cols (pivot M 'k 'p 'v sum))) -- 402
+(set MS (table [k p v] (list (at M 'k) (at (as 'SYM (map (fn [x] (concat "s" (as 'STR x))) (til 401))) MI) (at M 'v))))
+(identical (pivot MS 'k 'p 'v sum) (pivot MS 'k 'p 'v (fn [x] (sum x)))) -- true
+(set MG (table [k p v] (list (at M 'k) (at (guid 401) MI) (at M 'v))))
+(identical (pivot MG 'k 'p 'v sum) (pivot MG 'k 'p 'v (fn [x] (sum x)))) -- true
+(count (cols (pivot MG 'k 'p 'v sum))) -- 402
+;; a small table, values first seen out of their sort order
+(set M2 (table [k p v] (list [a b a c b a] [9 8 7 9 6 8] [1 2 3 4 5 6])))
+(identical (pivot M2 'k 'p 'v sum) (table (as 'SYM (list "k" "9" "8" "7" "6")) (list [a b c] [1 0Nl 4] [6 2 0Nl] [3 0Nl 0Nl] [0Nl 5 0Nl]))) -- true
 (.sys.exec "rm -rf /tmp/rfl_pivot_names")
 
