@@ -1024,7 +1024,12 @@ raises `length` for `wavg` and `wsum`
 ([#2296](https://github.com/RayforceDB/rayforce/issues/2296)). The column
 on the left, `(in n [1 5])`, is one answer per row as before, and so is `in`
 used as a `where:` filter
-([#2008](https://github.com/RayforceDB/rayforce/issues/2008)).
+([#2008](https://github.com/RayforceDB/rayforce/issues/2008)). A column
+tested against a column, `(in n w)`, is one answer per row against the set
+of `w` the query reads: under `by:` each group's own `w`, in a select and an
+`update` alike, written alone or inside an aggregate, as the direct call
+over the group's rows gives it, so a value of `n` that only another group's
+`w` holds is not a member.
 
 In a select without `by:`, an output that is the membership of an atom in
 an earlier output, `{a: (cs n) r: (in 2 a)}`, reads the value the select

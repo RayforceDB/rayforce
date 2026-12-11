@@ -12873,6 +12873,8 @@ static _Thread_local bool g_hoist_nodo, g_hoist_nodo_next;
  * compile — the planner asks this for every aggregate several times. */
 static inline bool in_by_one_row_call(ray_t* e);
 static bool hoist_output_per_group(ray_t* e, ray_t* tbl);
+static bool expr_tests_rows_in_rows(ray_t* e, ray_t* tbl);
+static bool helper_tests_rows_in_rows(ray_t* e, ray_t* tbl);
 static bool agg_input_needs_group_eval(ray_t* arg, ray_t* tbl, bool collections) {
     if (!arg) return false;
     /* a do each group evaluates, its lets bound from the group's rows:
@@ -12897,7 +12899,7 @@ static bool agg_input_needs_group_eval(ray_t* arg, ray_t* tbl, bool collections)
              * within each group. */
             return true;
         } else if (expr_calls_whole_col_verb(arg) || expr_calls_set_verb_or(arg, collections) ||
-                   expr_reads_group_whole(arg, tbl)) {
+                   expr_reads_group_whole(arg, tbl) || expr_tests_rows_in_rows(arg, tbl)) {
             /* `(rank v)`, `(asc v)`: a whole-column verb over the whole
              * table, sliced by group, ranks or orders across the groups;
              * written in a grouped aggregate it sees its group's rows.  So
@@ -12906,6 +12908,9 @@ static bool agg_input_needs_group_eval(ray_t* arg, ray_t* tbl, bool collections)
              * other groups, and count counted the group (#1404).  A list or
              * a type of columns is one value a group (#2250). */
             return true;
+        } else if (query_expr_has_helper(arg) && in_lambda_body_in(arg, tbl, true) &&
+                   helper_tests_rows_in_rows(arg, tbl)) {
+            return true;   /* a helper given columns calls (in x w) with them */
         } else if (!expr_contains_call_named(arg, "concat", 6) && !query_expr_has_helper(arg)) {
             if (expr_refs_row_column(arg, tbl)) return false;
             if (!collections && !expr_reads_no_column(arg, tbl)) return false;
@@ -46636,6 +46641,55 @@ static bool call_reads_group_whole(ray_t* e, ray_t* tbl) {
     return false;
 }
 
+/* Is `e` in or not-in of a column's rows in a column, (in x w), judged by
+ * the function object its head holds?  Each row is tested against the set
+ * of the rows the call is given, so under by: it sees the group's rows, as
+ * the direct call over them and update by: give it, not the whole column
+ * split by group. */
+static bool call_tests_rows_in_rows(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 3 || !tbl) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    return h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) &&
+           ((in_atom_gate_mask() >> ((uint64_t)h->i64 & 63)) & 1) && in_atom_head_fn(h, tbl) &&
+           expr_refs_row_column(es[1], tbl) && expr_refs_row_column(es[2], tbl);
+}
+
+/* In a helper's body: is `e` in or not-in, by the function object its
+ * global head holds, of a name or a call in a name or a call, a value
+ * that may be a column's rows given to the helper? */
+static bool call_tests_given_set(ray_t* e) {
+    if (e->len != 3) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int k = 1; k < 3; k++)
+        if (!es[k] || (es[k]->attrs & ATTR_QUOTED) || (es[k]->type != -RAY_SYM && es[k]->type != RAY_LIST))
+            return false;
+    return es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) &&
+           ((in_atom_gate_mask() >> ((uint64_t)es[0]->i64 & 63)) & 1) && in_atom_head_fn_any(es[0]);
+}
+
+/* call_tests_rows_in_rows anywhere in `e`: its calls' arguments, not a
+ * quoted form or a lambda's body. */
+static bool expr_tests_rows_in_rows(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || !tbl) return false;
+    if (call_tests_rows_in_rows(e, tbl)) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (es[0] && es[0]->type == -RAY_SYM && es[0]->i64 == ray_sym_intern("fn", 2)) return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (expr_tests_rows_in_rows(es[i], tbl)) return true;
+    return false;
+}
+
+/* expr_tests_rows_in_rows of `e` with the helpers it calls written in
+ * place, as the planner inlines them. */
+static bool helper_tests_rows_in_rows(ray_t* e, ray_t* tbl) {
+    ray_t* x = query_inline_helpers(e, tbl);
+    if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return false; }
+    bool hit = expr_tests_rows_in_rows(x, tbl);
+    ray_release(x);
+    return hit;
+}
+
 /* Is the function `fn` the builtin fold or at? */
 static bool builtin_is_fold_or_at(const ray_t* fn) {
     return (fn->type == RAY_BINARY && (ray_binary_fn)(uintptr_t)fn->i64 == ray_at_fn) ||
@@ -47113,7 +47167,7 @@ static bool expr_names_group_code(ray_t* e, ray_t* tbl, bool head, int depth) {
         return query_code_needs_group_v(e, NULL, 0, &budget, true);   /* a builtin: the verb table */
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
-    if (is_agg_expr(e) || call_reads_group_whole(e, tbl)) return true;
+    if (is_agg_expr(e) || call_reads_group_whole(e, tbl) || call_tests_rows_in_rows(e, tbl)) return true;
     ray_t** es = (ray_t**)ray_data(e);
     if (es[0] && es[0]->type == RAY_LIST) return true;       /* ((fn ...) args) */
     for (int64_t i = 0; i < e->len; i++)
@@ -47183,12 +47237,15 @@ static bool query_code_needs_group(ray_t* e, ray_t* tbl, bool head, int depth, i
         return query_value_is_code(v) && query_code_needs_group_v(v, NULL, depth + 1, budget, verbs);
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return query_code_needs_group_v(e, tbl, depth, budget, verbs);
-    if (is_agg_expr(e) || call_reads_group_whole(e, tbl)) return true;
+    if (is_agg_expr(e) || call_reads_group_whole(e, tbl) || call_tests_rows_in_rows(e, tbl)) return true;
     /* in a helper's body (no table: its names are its parameters), fold
      * and at read what they are given whole, so a helper using either is
      * called with the group's rows, as one using a whole-column verb is
      * (#1429) */
     if (!tbl && call_is_fold_or_at(e)) return true;
+    /* so does in or not-in there of a value in a value it is given, (in a
+     * b): given a column, its set is the group's rows */
+    if (!tbl && verbs && call_tests_given_set(e)) return true;
     ray_t** es = (ray_t**)ray_data(e);
     /* in the query's own expression, a call through a computed head the
      * entry left as written (one giving a lambda under by:,
