@@ -426,6 +426,18 @@ static void hook_call_lifecycle(ray_poll_t* poll, int idx, int64_t handle) {
     hook_vm_unbind(&hv);
 }
 
+/* Release the password atom the auth hook was given, clearing its bytes
+ * first when this is the last reference to them (#2589).  A hook that
+ * kept the string keeps it whole. */
+static void ipc_release_secret(ray_t* p) {
+    bool last = ray_atomic_load(&p->rc) == 1;
+    if (last && ray_str_len(p) >= 7) {          /* long: the bytes are a vector of their own */
+        if (ray_atomic_load(&p->obj->rc) != 1) last = false;
+    }
+    if (last) ray_wipe_secret("hook password", (void*)ray_str_ptr(p), ray_str_len(p));
+    ray_release(p);
+}
+
 /* Call the on.auth hook with (user, pass) string atoms.  Returns:
  *  -  1 → hook ran and returned truthy; caller continues the handshake.
  *  -  0 → hook ran and returned falsy (or errored); caller rejects.
@@ -464,16 +476,20 @@ static int hook_call_auth(ray_poll_t* poll, int64_t handle,
     ray_t* r = call_fn2(fn, u, p);
     ipc_ctx_restore(prev);
     ray_release(u);
-    ray_release(p);
 
     int ok;
     if (!r || RAY_IS_ERR(r)) {
         fprintf(stderr, "ipc: .ipc.on.auth hook raised an error — rejecting\n");
         ok = 0;
+        ray_raise_clear();   /* the hook's uncaught (raise x) value: nothing reads it */
     } else {
         ok = is_truthy(r) ? 1 : 0;
     }
+    /* The answer first: a hook that answers its password, as (fn [u p] p)
+     * or (list p), or raises it, holds it until the answer and the raised
+     * value go, and only then is the last reference ours to clear (#2589). */
     ipc_drop(r);
+    ipc_release_secret(p);
     return ok;
 }
 
@@ -1734,6 +1750,11 @@ static ray_t* ipc_read_creds(ray_poll_t* poll, ray_selector_t* sel)
         int hook_ok = hook_call_auth(poll, sel->id, sel->rx.buf->data + 1, cred_len);
         if (hook_ok == 0) ok = false;
     }
+    /* The receive buffer is reused for the next reads, which overwrite
+     * only its first bytes: the credentials go now, whatever the answer
+     * (#2589). */
+    ray_wipe_secret("received", sel->rx.buf->data, (size_t)need);
+    sel->rx.buf->offset = 0;   /* nothing received is left for ipc_on_close */
 
     uint8_t result = ok ? 0x00 : 0x01;
     ray_sock_send((ray_sock_t)sel->fd, &result, 1);
@@ -1949,6 +1970,11 @@ static void ipc_on_close(ray_poll_t* poll, ray_selector_t* sel)
      * so one handler can tell the direction. */
     if (sel->data) {
         ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
+        /* A login that stops partway (a short or broken read, the peer
+         * gone, the server stopped) leaves the credentials it sent in the
+         * receive buffer, which is freed next: clear them first (#2589). */
+        if (sel->rx.read_fn == ipc_read_creds && sel->rx.buf && sel->rx.buf->offset > 0)
+            ray_wipe_secret("partial", sel->rx.buf->data, (size_t)sel->rx.buf->offset);
         if (cd->phase == RAY_IPC_PHASE_HEADER ||
             cd->phase == RAY_IPC_PHASE_PAYLOAD) {
             hook_call_lifecycle(poll, IPC_HOOK_CLOSE, sel->id);
@@ -3072,14 +3098,18 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
          * bytes at most.  (255 passed this check before and wrapped the
          * length byte to 0, #1947.) */
         if (cred_len < 0 || cred_len > 254) {
+            ray_wipe_secret("cred", cred, sizeof cred);
             ray_sock_close(fd);
             return RAY_IPC_ERR_CREDENTIALS;
         }
         cred_len++; /* include null terminator */
         uint8_t len_byte = (uint8_t)cred_len;
-        if (ray_sock_send(fd, &len_byte, 1) < 0 ||
-            ray_sock_send(fd, cred, cred_len) < 0) {
-            int e = errno;
+        bool sent = ray_sock_send(fd, &len_byte, 1) >= 0 &&
+                    ray_sock_send(fd, cred, cred_len) >= 0;
+        int e = errno;
+        /* Sent or not, the copy is no longer needed (#2589). */
+        ray_wipe_secret("cred", cred, sizeof cred);
+        if (!sent) {
             ray_sock_close(fd);
             return handshake_fail_code(e);
         }

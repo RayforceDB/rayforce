@@ -216,6 +216,22 @@ int64_t ray_file_writeback_errors(void);
  * one off again.  Switches read as numbers (RAY_SYM_INDEX_MIN) parse their
  * value instead. */
 bool ray_env_flag(const char* name);
+
+/* Zero n bytes at p (NULL or 0 is a no-op) in a way the compiler keeps:
+ * for a password's copies before they go out of scope or are freed. */
+void ray_secure_zero(void* p, size_t n);
+#ifdef DEBUG
+/* Test hook (C tests only): told of each copy of a secret ray_wipe_secret
+ * has just cleared, by the copy's name (#2589). */
+extern void (*ray_wipe_secret_test_hook)(const char* copy, const void* p, size_t n);
+#endif
+/* ray_secure_zero on the copy of a secret named `copy`. */
+static inline void ray_wipe_secret(const char* copy, void* p, size_t n) {
+    ray_secure_zero(p, n);
+#ifdef DEBUG
+    if (ray_wipe_secret_test_hook) ray_wipe_secret_test_hook(copy, p, n);
+#endif
+}
 #ifdef DEBUG
 /* Test hooks (C tests only): with hold on, the background thread stops at
  * the next request it takes, before its writeback, until hold is turned

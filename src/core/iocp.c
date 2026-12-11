@@ -125,6 +125,7 @@ void ray_poll_destroy(ray_poll_t* poll)
     ray_poll_empty(poll);
     if (poll->sels) ray_sys_free(poll->sels);
     ray_poll_detach(poll);
+    ray_wipe_secret("auth_secret", poll->auth_secret, sizeof poll->auth_secret);
     ray_sys_free(poll);
 }
 
