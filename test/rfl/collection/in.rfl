@@ -290,7 +290,286 @@
 (at (select {c: (sum (in s (list "qq"))) m: (max n) from: TG by: g}) 'm) -- [2 5]
 (at (select {c: (count (in s (list "qq" "zz"))) from: TG by: g where: (> n 1)}) 'c) -- [1 3]
 
+;; A column's rows in a column, (in x w): under by: each group tests its
+;; rows against its own w, as the direct call over the group's rows does
+;; and as update by: does.  The select read x against the whole w and split
+;; the answer by group: 1.0 of group 1 and 3.0 of group 2 are in w only
+;; through another group's rows.
+(set TW (table [w x g] (list [1.0 2.5 3.0 0.5 1.5 2.0] [2.5 9.0 1.0 0.5 3.0 7.0] [0 0 1 1 2 2])))
+(set GW (fn [f k] (let ix (where (== (at TW 'g) k))) (f (at (at TW 'x) ix) (at (at TW 'w) ix))))
+(set GWin (map (fn [k] (GW in k)) [0 1 2]))
+(set GWnot (map (fn [k] (GW not-in k)) [0 1 2]))
+GWin -- (list [true false] [false true] [false false])
+(at (select {r: (in x w) from: TW by: g}) 'r) -- GWin
+(at (select {r: (not-in x w) from: TW by: g}) 'r) -- GWnot
+(at (select {r: (in x w) s: (sum x) from: TW by: g}) 'r) -- GWin
+(at (select {r: (sum (in x w)) from: TW by: g}) 'r) -- (map sum GWin)
+(at (select {r: (sum (not-in x w)) from: TW by: g}) 'r) -- (map sum GWnot)
+(at (select {r: (sum (in x w)) m: (max x) from: TW by: g}) 'r) -- (map sum GWin)
+(at (select {r: (avg (in x w)) from: TW by: g}) 'r) -- (map avg GWin)
+(set hw (fn [a b] (in a b)))
+(at (select {r: (hw x w) from: TW by: g}) 'r) -- GWin
+(at (select {r: (sum (hw x w)) from: TW by: g}) 'r) -- (map sum GWin)
+(at (select {r: ((fn [] (in x w))) from: TW by: g}) 'r) -- GWin
+(at (update {r: (in x w) from: TW by: g}) 'r) -- (raze GWin)
+(at (update {r: (not-in x w) from: TW by: g}) 'r) -- (raze GWnot)
+(at (update {r: (sum (in x w)) from: TW by: g}) 'r) -- (raze (map (fn [v] (take (sum v) (count v))) GWin))
+;; under where:, each group's kept rows: row 3 (x 0.5) is dropped, so group
+;; 1 tests 1.0 against [3.0] alone
+(set GWk (fn [f k] (let ix (where (and (== (at TW 'g) k) (> (at TW 'x) 0.6)))) (f (at (at TW 'x) ix) (at (at TW 'w) ix))))
+(at (select {r: (in x w) from: TW by: g where: (> x 0.6)}) 'r) -- (map (fn [k] (GWk in k)) [0 1 2])
+(at (select {r: (sum (in x w)) from: TW by: g where: (> x 0.6)}) 'r) -- (map (fn [k] (sum (GWk in k))) [0 1 2])
+;; symbol columns alike
+(set TWs (table [w x g] (list ['p 'q 'r 's 't 'u] ['q 'z 'p 's 'r 'u] [1 1 2 2 3 3])))
+(at (select {r: (in x w) from: TWs by: g}) 'r) -- (list [true false] [false true] [false true])
+(at (select {r: (sum (not-in x w)) from: TWs by: g}) 'r) -- [1 1 1]
+;; over a parted and a splayed table, as over the table in memory
+(set d (trim (at (.sys.exec "mktemp -d \"${TMPDIR:-/tmp}/rfl_in_cols_by.XXXXXX\"" 'out) 'out)))
+(.db.splayed.set (concat d "/p/2024.01.01/t/") (take TW 3) (concat d "/p/.sym"))
+(.db.splayed.set (concat d "/p/2024.01.02/t/") (take TW -3) (concat d "/p/.sym"))
+(.db.splayed.set (concat d "/s/") TW)
+(set PW (.db.parted.get (concat d "/p/") 't))
+(set SW (.db.splayed.get (concat d "/s/")))
+(at (select {r: (in x w) from: PW by: g}) 'r) -- GWin
+(at (select {r: (sum (in x w)) from: PW by: g}) 'r) -- (map sum GWin)
+(at (select {r: (not-in x w) from: SW by: g}) 'r) -- GWnot
+(at (select {r: (sum (not-in x w)) from: SW by: g}) 'r) -- (map sum GWnot)
+(at (select {r: (find w x) from: PW by: g}) 'r) -- (map (fn [k] (GW (fn [a b] (find b a)) k)) [0 1 2])
+(set PW 0)
+(set SW 0)
+(.sys.exec (concat "rm -rf " d)) -- 0
+;; find of a column's rows in a column, (find w x), alike: each group looks
+;; its x up in its own w.  The select looked x up in the whole w, giving
+;; indexes into other groups' rows ([[1 0N] [0 3] [2 0N]]).
+(set GWfind (map (fn [k] (GW (fn [a b] (find b a)) k)) [0 1 2]))
+GWfind -- (list [1 0Nl] [0Nl 1] [0Nl 0Nl])
+(at (select {r: (find w x) from: TW by: g}) 'r) -- GWfind
+(at (select {r: (find w x) s: (sum x) from: TW by: g}) 'r) -- GWfind
+(at (select {r: (sum (find w x)) from: TW by: g}) 'r) -- (map sum GWfind)
+(set hf (fn [a b] (find a b)))
+(at (select {r: (hf w x) from: TW by: g}) 'r) -- GWfind
+(at (select {r: (sum (hf w x)) from: TW by: g}) 'r) -- (map sum GWfind)
+(at (update {r: (find w x) from: TW by: g}) 'r) -- (raze GWfind)
+(at (update {r: (sum (find w x)) from: TW by: g}) 'r) -- (raze (map (fn [v] (take (sum v) (count v))) GWfind))
+(at (select {r: (find w x) from: TW by: g where: (> x 0.6)}) 'r) -- (map (fn [k] (GWk (fn [a b] (find b a)) k)) [0 1 2])
+(at (select {r: (find w x) from: TWs by: g}) 'r) -- (list [1 0Nl] [0Nl 1] [0Nl 1])
+;; a helper of several statements over the columns it is given, through a
+;; let too, is each group's call as well
+(set hw2 (fn [a b] (let c b) (in a c)))
+(set hf2 (fn [a b] (let c a) (find c b)))
+(at (select {r: (hw2 x w) from: TW by: g}) 'r) -- GWin
+(at (select {r: (sum (hw2 x w)) from: TW by: g}) 'r) -- (map sum GWin)
+(at (select {r: (hf2 w x) from: TW by: g}) 'r) -- GWfind
+(at (select {r: (sum (hf2 w x)) from: TW by: g}) 'r) -- (map sum GWfind)
+;; A helper whose set is a global or a value written in place tests each row
+;; against the same set in every group, so it is still called over the whole
+;; table and a running builtin in it sees the whole table, as the same body
+;; written inline does (#1249)
+(set CS [1.0 3.0 7.0])
+(set hd (fn [a] (let b (in a CS)) (* b (deltas a))))
+(set hd2 (fn [a] (let b (find CS a)) (+ b (sums a))))
+(set hd3 (fn [a] (let b (in a (list 1.0 3.0))) (* b (deltas a))))
+(at (select {r: (hd x) from: TW by: g}) 'r) -- (list [0Nf 0.0] [-8.0 0.0] [2.5 4.0])
+(at (select {r: (hd x) from: TW by: g}) 'r) -- (at (select {r: (* (in x CS) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (hd x) from: TW by: g where: (> x 0.6)}) 'r) -- (at (select {r: (* (in x CS) (deltas x)) from: TW by: g where: (> x 0.6)}) 'r)
+(at (select {r: (hd2 x) from: TW by: g}) 'r) -- (at (select {r: (+ (find CS x) (sums x)) from: TW by: g}) 'r)
+(at (select {r: (sum (hd2 x)) from: TW by: g}) 'r) -- (at (select {r: (sum (+ (find CS x) (sums x))) from: TW by: g}) 'r)
+(at (select {r: (hd3 x) from: TW by: g}) 'r) -- (at (select {r: (* (in x (list 1.0 3.0)) (deltas x)) from: TW by: g}) 'r)
+(set hs (fn [a] (in a CS)))
+(set hfs (fn [a] (find CS a)))
+(at (select {r: (hs x) from: TW by: g}) 'r) -- (at (select {r: (in x CS) from: TW by: g}) 'r)
+(at (select {r: (hfs x) from: TW by: g}) 'r) -- (at (select {r: (find CS x) from: TW by: g}) 'r)
+;; A helper given the columns that also calls a running builtin is one call
+;; per group, the direct call over the group's rows: its deltas or sums
+;; read the group's rows too, where the same body written inline runs them
+;; over the whole table
+(set hh (fn [a b] (let m (in a b)) (* m (deltas a))))
+(set hf3 (fn [a b] (let m (find a b)) (+ m (sums b))))
+(set GWhh (map (fn [k] (GW (fn [xs ws] (* (in xs ws) (deltas xs))) k)) [0 1 2]))
+(set GWhf (map (fn [k] (GW (fn [xs ws] (+ (find ws xs) (sums xs))) k)) [0 1 2]))
+GWhh -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])
+GWhf -- (list [3.5 0Nf] [0Nf 2.5] [0Nf 0Nf])
+(at (select {r: (hh x w) from: TW by: g}) 'r) -- GWhh
+(at (select {r: (sum (hh x w)) from: TW by: g}) 'r) -- (map sum GWhh)
+(at (select {r: (hf3 w x) from: TW by: g}) 'r) -- GWhf
+(at (update {r: (hh x w) from: TW by: g}) 'r) -- (raze GWhh)
+;; A helper that reads the columns by their own names, a free name no
+;; parameter or let of its body hides, is the call written in place (#2047):
+;; each group's rows, named, aliased or written in place, through a let too
+(set gz (fn [] (in x w)))
+(set gz2 (fn [] (let q 1) (in x w)))
+(set gza gz)
+(set gzn (fn [] (not-in x w)))
+(set gzf (fn [] (let q 1) (find w x)))
+(set gzl (fn [] (let c w) (in x c)))
+(at (select {r: (gz) from: TW by: g}) 'r) -- GWin
+(at (select {r: (gz2) from: TW by: g}) 'r) -- GWin
+(at (select {r: (gza) from: TW by: g}) 'r) -- GWin
+(at (select {r: ((fn [] (let q 1) (in x w))) from: TW by: g}) 'r) -- GWin
+(at (select {r: (sum (gz)) from: TW by: g}) 'r) -- (map sum GWin)
+(at (select {r: (sum (gz2)) from: TW by: g}) 'r) -- (map sum GWin)
+(at (select {r: (gzn) from: TW by: g}) 'r) -- GWnot
+(at (select {r: (gzf) from: TW by: g}) 'r) -- GWfind
+(at (select {r: (gzl) from: TW by: g}) 'r) -- GWin
+(at (select {r: (gz) from: TW by: g where: (> x 0.6)}) 'r) -- (map (fn [k] (GWk in k)) [0 1 2])
+;; a free name that is a global and no column of the table is the same set
+;; for every group: the helper keeps its whole-table call, as inline
+(set gy [1.0 3.0])
+(set gzy (fn [] (let q 1) (in x gy)))
+(set hdy (fn [] (let b (in x gy)) (* b (deltas x))))
+(at (select {r: (gzy) from: TW by: g}) 'r) -- (at (select {r: (in x gy) from: TW by: g}) 'r)
+(at (select {r: (hdy) from: TW by: g}) 'r) -- (at (select {r: (* (in x gy) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (hdy) from: TW by: g}) 'r) -- (list [0Nf 0.0] [-8.0 0.0] [2.5 0.0])
+;; a column of the same name as a global is the column the helper reads
+(set cv [1.0 3.0 7.0])
+(set gzv (fn [] (let q 1) (in x cv)))
+(set TV (table [w x g cv] (list [1.0 2.5 3.0 0.5 1.5 2.0] [2.5 9.0 1.0 0.5 3.0 7.0] [0 0 1 1 2 2] [1.0 1.0 3.0 3.0 7.0 7.0])))
+(at (select {r: (gzv) from: TV by: g}) 'r) -- (at (select {r: (in x cv) from: TV by: g}) 'r)
+(at (select {r: (gzv) from: TV by: g}) 'r) -- (list [false false] [false false] [false true])
+;; A parameter is the rows only when the call gives it a column's rows: the
+;; same helper given a global or a vector written in place keeps its
+;; whole-table call, as the body written inline, by name or by an alias
+(set hha hh)
+(set hs2 (fn [a s] (in a s)))
+(at (select {r: (hh x CS) from: TW by: g}) 'r) -- (at (select {r: (* (in x CS) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (hh x CS) from: TW by: g}) 'r) -- (list [0Nf 0.0] [-8.0 0.0] [2.5 4.0])
+(at (select {r: (hh x [1.0 3.0 7.0]) from: TW by: g}) 'r) -- (at (select {r: (* (in x CS) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (hha x CS) from: TW by: g}) 'r) -- (at (select {r: (* (in x CS) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (hf3 CS x) from: TW by: g}) 'r) -- (at (select {r: (+ (find CS x) (sums x)) from: TW by: g}) 'r)
+(at (select {r: (hf3 CS x) from: TW by: g}) 'r) -- (list [0Nf 0Nf] [12.5 0Nf] [17.0 25.0])
+(at (select {r: ((fn [a b] (let m (in a b)) (* m (deltas a))) x CS) from: TW by: g}) 'r) -- (at (select {r: (* (in x CS) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (hs2 x CS) from: TW by: g}) 'r) -- (at (select {r: (in x CS) from: TW by: g}) 'r)
+(at (select {r: (hs2 x w) from: TW by: g}) 'r) -- GWin
+;; an operand through a helper the body calls is what that helper gives
+;; its arguments: the rows through (+ y 0.0), a global through (fn [y] CS)
+(set Bn2 (fn [y] (+ y 0.0)))
+(set An2 (fn [a b] (in (Bn2 a) b)))
+(set An3 (fn [a b] (let m (Bn2 a)) (in m b)))
+(set Bk (fn [y] CS))
+(set An4 (fn [a b] (let m (in a (Bk b))) (* m (deltas a))))
+(at (select {r: (An2 x w) from: TW by: g}) 'r) -- GWin
+(at (select {r: (An3 x w) from: TW by: g}) 'r) -- GWin
+(at (select {r: (An4 x w) from: TW by: g}) 'r) -- (at (select {r: (* (in x CS) (deltas x)) from: TW by: g}) 'r)
+;; a let read in the order the body runs: a let after the membership does
+;; not hide the column it read, one before it does
+(set hg1 (fn [] (let r0 (in x w)) (let w CS) r0))
+(set hg2 (fn [] (let w CS) (let b (in x w)) (* b (deltas x))))
+(at (select {r: (hg1) from: TW by: g}) 'r) -- GWin
+(at (select {r: (hg2) from: TW by: g}) 'r) -- (at (select {r: (* (in x CS) (deltas x)) from: TW by: g}) 'r)
+;; a helper whose body calls one reading the columns by their names is one
+;; call per group, the direct call over the group's rows
+(set hdk (fn [a] (let b (in a CS)) (let c (gz)) (* b (deltas a))))
+(at (select {r: (hdk x) from: TW by: g}) 'r) -- (map (fn [k] (GW (fn [xs ws] (* (in xs CS) (deltas xs))) k)) [0 1 2])
+;; a chain of lets each reading the one before several times is read once
+;; per let: the set at its end, w scaled back to itself, is the group's
+(set h4b (fn [a b] (let c1 b) (let c2 (/ (+ (+ c1 c1) (+ c1 c1)) 4.0)) (let c3 (/ (+ (+ c2 c2) (+ c2 c2)) 4.0)) (let c4 (/ (+ (+ c3 c3) (+ c3 c3)) 4.0)) (let c5 (/ (+ (+ c4 c4) (+ c4 c4)) 4.0)) (let c6 (/ (+ (+ c5 c5) (+ c5 c5)) 4.0)) (let c7 (/ (+ (+ c6 c6) (+ c6 c6)) 4.0)) (let c8 (/ (+ (+ c7 c7) (+ c7 c7)) 4.0)) (in a c8)))
+(at (select {r: (h4b x w) from: TW by: g}) 'r) -- GWin
+;; A helper of one statement the planner writes in place answers as its body
+;; written there: its in tests each group's rows and its deltas runs over the
+;; whole table.  One of several statements answers as the direct call over
+;; each group's rows, its deltas the group's too
+(set h1s (fn [a b] (* (in a b) (deltas a))))
+(set h2s (fn [a b] (let m (in a b)) (* m (deltas a))))
+(at (select {r: (h1s x w) from: TW by: g}) 'r) -- (at (select {r: (* (in x w) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (h1s x w) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0.0 -0.5] [0.0 0.0])
+(at (select {r: (h2s x w) from: TW by: g}) 'r) -- (map (fn [k] (GW h2s k)) [0 1 2])
+(at (select {r: (h2s x w) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])
+;; An update under where: and no by: reads the membership over the whole
+;; table and writes it to the kept rows, as before, with a helper beside it
+;; too; under by: it is each group's
+(set hk (fn [a] (let y a) (* 0 y)))
+(at (update {r: (+ (in x w) (hk x)) from: TW where: (> x 1.0)}) 'r) -- [1.0 0.0 0Nf 0Nf 1.0 0.0]
+(at (update {r: (+ (find w x) (hk x)) from: TW where: (> x 1.0)}) 'r) -- [1.0 0Nf 0Nf 0Nf 2.0 0Nf]
+(at (update {r: (+ (not-in x w) (hk x)) from: TW where: (> x 1.0)}) 'r) -- [0.0 1.0 0Nf 0Nf 0.0 1.0]
+(at (update {r: (+ (in x w) ((fn [a] (let y a) (* 0 y)) x)) from: TW where: (> x 1.0)}) 'r) -- [1.0 0.0 0Nf 0Nf 1.0 0.0]
+(at (update {w: (+ (in x w) (hk x)) from: TW where: (> x 1.0)}) 'w) -- [1.0 0.0 3.0 0.5 1.0 0.0]
+(at (update {r: (+ (in x w) (hk x)) from: TW by: g}) 'r) -- (raze (map (fn [k] (GW (fn [xs ws] (+ (in xs ws) (hk xs))) k)) [0 1 2]))
+(at (select {r: (+ (in x w) (hk x)) from: TW by: g}) 'r) -- (map (fn [k] (GW (fn [xs ws] (+ (in xs ws) (hk xs))) k)) [0 1 2])
+;; A helper of several statements whose body holds control flow or calls a
+;; lambda through map and its kin keeps its whole-table call, as dev: over a
+;; global set that is the answer written inline too
+(set hmp (fn [a] (let m (map (fn [s y] (in y s)) CS a)) (* m (deltas a))))
+(set hmq (fn [a] (let m (map (fn [s y] (find s y)) CS a)) (+ m (sums a))))
+(set hml (fn [a] (let m (map-left (fn [y s] (in y s)) a CS)) (* m (deltas a))))
+(set hmr (fn [a] (let m (map-right (fn [s y] (in y s)) CS a)) (* m (deltas a))))
+(at (select {r: (hmp x) from: TW by: g}) 'r) -- (at (select {r: (* (map (fn [s y] (in y s)) CS x) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (hmp x) from: TW by: g}) 'r) -- (list [0Nf 0.0] [-8.0 0.0] [2.5 4.0])
+(at (select {r: (hmq x) from: TW by: g}) 'r) -- (at (select {r: (+ (map (fn [s y] (find s y)) CS x) (sums x)) from: TW by: g}) 'r)
+(at (select {r: (hml x) from: TW by: g}) 'r) -- (at (select {r: (* (map-left (fn [y s] (in y s)) x CS) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (hmr x) from: TW by: g}) 'r) -- (at (select {r: (* (map-right (fn [s y] (in y s)) CS x) (deltas x)) from: TW by: g}) 'r)
+(set FLAG 1)
+(set CS2 [2.5 0.5])
+(set ifb1 (fn [a] (if (> 1 0) (let w CS) (let w CS)) (let m (in a w)) (* m (deltas a))))
+(set ifb4 (fn [a] (if (> FLAG 0) (let w CS) (let w CS2)) (let m (in a w)) (* m (deltas a))))
+(set ifb5 (fn [a b] (if (> FLAG 0) (let b CS) 0) (let m (in a b)) (* m (deltas a))))
+(set ifb6 (fn [a b] (let s (if (> FLAG 0) CS b)) (let m (in a s)) (* m (deltas a))))
+(set ifb7 (fn [a b] (if (> FLAG 0) (let b CS) (let b CS2)) (let m (in a b)) (* m (deltas a))))
+(set INCS (at (select {r: (* (in x CS) (deltas x)) from: TW by: g}) 'r))
+INCS -- (list [0Nf 0.0] [-8.0 0.0] [2.5 4.0])
+(at (select {r: (ifb1 x) from: TW by: g}) 'r) -- INCS
+(at (select {r: (ifb4 x) from: TW by: g}) 'r) -- INCS
+(at (select {r: (ifb5 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (ifb6 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (ifb7 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (sum (ifb7 x w)) from: TW by: g}) 'r) -- (at (select {r: (sum (* (in x CS) (deltas x))) from: TW by: g}) 'r)
+;; lets in code that may not run, a membership of the rows in code that may
+;; not run: the set at the end is CS, as written inline
+(set FLAG0 0)
+(set hA1 (fn [a b] (let s b) (if (> FLAG0 0) 0 (== (type (let s CS)) (type CS)) 1 2) (let m (in a s)) (* m (deltas a))))
+(set hA2 (fn [a b] (let s b) (if (> FLAG0 0) 0 false 1 (in 1.0 (let s CS)) 2 3) (let m (in a s)) (* m (deltas a))))
+(set hA3 (fn [a b] (let s b) (if (> FLAG0 0) 0 (in 1.0 (let s CS)) 1) (let m (in a s)) (* m (deltas a))))
+(set hB1 (fn [a b] (let s CS) (and (> FLAG0 0) (in 1.0 (let s b))) (let m (in a s)) (* m (deltas a))))
+(set hB2 (fn [a b] (let s CS) (or (< FLAG0 1) (in 1.0 (let s b))) (let m (in a s)) (* m (deltas a))))
+(set hC1 (fn [a b] (let s CS) (while (> FLAG0 0) (let s b)) (let m (in a s)) (* m (deltas a))))
+(set hC2 (fn [a b] (let s CS) (times FLAG0 (let s b)) (let m (in a s)) (* m (deltas a))))
+(set hD1 (fn [a b] (let s CS) (try (+ (raise "x") (in 1.0 (let s b))) 0) (let m (in a s)) (* m (deltas a))))
+(set hE2 (fn [a b] (let m (if (> FLAG0 0) (in a b) (in a CS))) (* m (deltas a))))
+(set hE3 (fn [a b] (if (> FLAG0 0) (set ZZ (in a b))) (* (in a CS) (deltas a))))
+(set hE4 (fn [a b] (while (> FLAG0 0) (in a b)) (* (in a CS) (deltas a))))
+(set hE6 (fn [a b] (if (> FLAG0 0) (in a b) false) (* (in a CS) (deltas a))))
+(at (select {r: (hA1 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hA2 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hA3 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hB1 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hB2 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hC1 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hC2 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hD1 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hE2 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hE3 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hE4 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hE6 x w) from: TW by: g}) 'r) -- INCS
+;; a helper of one statement with an if is written in place, so an aggregate
+;; of it reads the group's rows, as written inline
+(set hE7 (fn [a b] (if (> FLAG 0) (in a b) (in a CS))))
+(at (select {r: (sum (hE7 x w)) from: TW by: g}) 'r) -- (map (fn [k] (GW (fn [xs ws] (sum (hE7 xs ws))) k)) [0 1 2])
+
 ;; Known bugs found alongside, not fixed here:
+;; A helper of several statements (or a lambda) whose body holds control
+;; flow (if, and, or, do, while, times, try, set) or calls a lambda through
+;; map and its kin keeps its whole-table call under by:, as dev, though its
+;; in, not-in or find of the rows in the rows should see each group's rows,
+;; as the direct call over the group's rows does:
+;; (set hm6 (fn [a] (map (fn [y] (in y w)) a)))
+;; (at (select {r: (hm6 x) from: TW by: g}) 'r) -- (list [true false] [false true] [false false])   ;; xfail BUG: a lambda handed to map in a helper: dev's [[true false] [true true] [true false]]
+;; (set hin (fn [y] (in y w)))
+;; (set hm7 (fn [a] (map hin a)))
+;; (at (select {r: (hm7 x) from: TW by: g}) 'r) -- (list [true false] [false true] [false false])   ;; xfail BUG: a helper handed to map by its name: dev's [[true false] [true true] [true false]]
+;; (set hm7d (fn [a] (let m (map hin a)) (* m (deltas a))))
+;; (at (select {r: (hm7d x) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])   ;; xfail BUG: dev's [[0Nf 0.0] [-8.0 -0.5] [2.5 0.0]]
+;; (set hml2 (fn [a] (let f (fn [y] (in y w))) (map f a)))
+;; (at (select {r: (hml2 x) from: TW by: g}) 'r) -- (list [true false] [false true] [false false])   ;; xfail BUG: a lambda bound by a let and handed to map: dev's [[true false] [true true] [true false]]
+;; (set hml3 (fn [a] (let f (fn [y] (in y w))) (let m (map f a)) (* m (deltas a))))
+;; (at (select {r: (hml3 x) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])   ;; xfail BUG: dev's [[0Nf 0.0] [-8.0 -0.5] [2.5 0.0]]
+;; (set hdod (fn [a b] (do (let b CS) 0) (let m (in a b)) (* m (deltas a))))
+;; (at (select {r: (hdod x w) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])   ;; xfail BUG: a do in the body: dev's [[0Nf 0.0] [-8.0 -0.5] [2.5 0.0]]
+;; (set hdead (fn [a b] (let s b) (if false (let s CS) 0) (let m (in a s)) (* m (deltas a))))
+;; (at (select {r: (hdead x w) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])   ;; xfail BUG: an if under a test written as false: dev's [[0Nf 0.0] [-8.0 -0.5] [2.5 0.0]]
+;; (set htrue (fn [a b] (let s CS) (if true (let s b) 0) (let m (in a s)) (* m (deltas a))))
+;; (at (select {r: (htrue x w) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])   ;; xfail BUG: an if under a test written as true: dev's [[0Nf 0.0] [-8.0 -0.5] [2.5 0.0]]
+;; (set hif (fn [a b] (if (> 0 1) (let b CS) 0) (let m (in a b)) (* m (deltas a))))
+;; (at (select {r: (hif x w) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])   ;; xfail BUG: an if arm that never runs: dev's [[0Nf 0.0] [-8.0 -0.5] [2.5 0.0]]
+;; (at (select {r: (find w x) from: TW}) 'r) -- (find (at TW 'w) (at TW 'x))   ;; xfail BUG: a keyless select calls find row by row, so a haystack column of atoms raises type ("vec arg must be a list"), with or without where:, as map did before #2103
 ;; (at (select {c: (sum (in s (list "qq"))) from: TG by: (> n 2)}) 'c) -- [1 1]   ;; xfail BUG: an aggregate evaluated per group needs one column group key; a computed or multi-column key errors "could not resolve scalar group key symbol" (also (sum (reverse n)))
 ;; Name resolution inside a query (planned binder work), not `in` itself:
 ;; (at (select {c: (in 's (list 's)) from: TS}) 'c) -- [true]   ;; xfail BUG: a quoted symbol that names a column reads the column, here and in (== y 'y) or {c: 'y}
