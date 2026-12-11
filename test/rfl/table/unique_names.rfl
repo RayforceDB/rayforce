@@ -111,3 +111,35 @@
 (at (window-join [s t] (list [0 0] [9 9]) u2 v2 {c: (sum b)}) 'c) -- [99 99]
 
 (.sys.exec "rm -rf /tmp/rfl_unique_names") -- 0
+
+;; a dict over the keys of a symbol file: checked through the file, never
+;; interned, and refused as over runtime keys (#2618)
+(.sys.exec "rm -rf /tmp/rfl_unique_names_sf && mkdir -p /tmp/rfl_unique_names_sf") -- 0
+;; the files written as text, so no key of them is a runtime symbol before
+(set sfdv (map (fn [i] (format "dv%" i)) (til 3000)))
+(.csv.write (table [s v] (list sfdv (til 3000))) "/tmp/rfl_unique_names_sf/f.csv")
+(.csv.write (table [s v] (list (concat sfdv (list "dv7")) (til 3001))) "/tmp/rfl_unique_names_sf/r.csv")
+(.csv.write (table [s v] (list (list "a" "" "b") [1 2 3])) "/tmp/rfl_unique_names_sf/e.csv")
+(.csv.write (table [s v] (list (list "a" "b" "a") [1 2 3])) "/tmp/rfl_unique_names_sf/d.csv")
+(set sfdv 0)
+(set SFV (at (.csv.splayed [SYM I64] "/tmp/rfl_unique_names_sf/f.csv" "/tmp/rfl_unique_names_sf/t/") 's))
+(set SFE (at (.csv.splayed [SYM I64] "/tmp/rfl_unique_names_sf/e.csv" "/tmp/rfl_unique_names_sf/te/") 's))
+(set SFD (at (.csv.splayed [SYM I64] "/tmp/rfl_unique_names_sf/d.csv" "/tmp/rfl_unique_names_sf/td/") 's))
+(set sfsyms (fn [] (at (.sys.mem) 'sym-count)))
+(set sfgrow (fn [f] (do (let s0 (sfsyms)) (f) (- (sfsyms) s0))))
+(sfgrow (fn [] (count [1])))
+(sfgrow (fn [] (try (dict ['a 'a] [1 2]) (fn [e] (at e 'msg)))))
+(sfgrow (fn [] (dict SFV (til 3000)))) -- 0
+;; a repeated key of the file, named in the refusal without interning it
+(set SFR (at (.csv.splayed [SYM I64] "/tmp/rfl_unique_names_sf/r.csv" "/tmp/rfl_unique_names_sf/tr/") 's))
+(sfgrow (fn [] (try (dict SFR (til 3001)) (fn [e] (at e 'msg))))) -- 0
+(try (dict SFR (til 3001)) (fn [e] (at e 'msg))) -- "dict: duplicate key `dv7`"
+(count (dict SFV (til 3000))) -- 3000
+(try (dict SFE [1 2 3]) (fn [e] (at e 'msg))) -- "dict: empty key"
+(try (dict (take SFE -2) [1 2]) (fn [e] (at e 'msg))) -- "dict: empty key"
+(try (dict SFD [1 2 3]) (fn [e] (at e 'msg))) -- "dict: duplicate key `a`"
+(try (as 'TABLE (dict SFE (list [1] [2] [3]))) (fn [e] (at e 'msg))) -- "dict: empty key"
+(try (concat (dict ['q] [1]) (dict SFE [1 2 3])) (fn [e] (at e 'msg))) -- "dict: empty key"
+(count (dict (take SFE 1) [1])) -- 1
+(set SFV 0) (set SFE 0) (set SFD 0) (set SFR 0)
+(.sys.exec "rm -rf /tmp/rfl_unique_names_sf") -- 0

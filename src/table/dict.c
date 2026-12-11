@@ -25,6 +25,7 @@
 #include "dict.h"
 #include "table.h"
 #include "table/sym.h"
+#include "table/domain.h"   /* a symbol file key's text length, uninterned */
 #include "mem/heap.h"      /* ray_alloc_zeroed */
 #include "lang/internal.h"   /* atom_eq for RAY_LIST key compares */
 #include "ops/idxop.h"       /* ray_index_find_atom: keyed lookup via an attached hash */
@@ -1050,9 +1051,20 @@ ray_t* ray_dict_keys_check(ray_t* keys, const char* who) {
      * so the empty one is a 0, found in the same pass */
     bool zero_empty = keys->type == RAY_SYM && ray_sym_vec_domain(keys) == ray_sym_runtime_domain();
     if (keys->type == RAY_SYM && !zero_empty) {
-        for (int64_t i = 0; i < n; i++)
-            if (sym_cell_runtime_id(keys, i) == 0)
-                return ray_error("domain", "%s: empty key", who);
+        /* the key's text read through its own domain, its length: a
+         * symbol file's keys are not interned to be checked (#2618) */
+        ray_sym_domain_t* dom = ray_sym_vec_domain(keys);
+        ray_sym_domain_raw_t raw;
+        bool pinned = ray_sym_domain_raw_pin(dom, &raw);
+        int64_t empty_at = -1;
+        for (int64_t i = 0; i < n && empty_at < 0; i++) {
+            int64_t pos = ray_read_sym(base, i, RAY_SYM, keys->attrs);
+            int64_t len = pinned && pos >= 0 && pos < raw.count ? ray_sym_domain_raw_len(&raw, pos)
+                                                                : ray_sym_domain_strlen(dom, pos);
+            if (len == 0) empty_at = i;
+        }
+        if (pinned) ray_sym_domain_raw_unpin(dom);
+        if (empty_at >= 0) return ray_error("domain", "%s: empty key", who);
     } else if (keys->type == RAY_LIST) {
         ray_t** ks = (ray_t**)ray_data(keys);
         for (int64_t i = 0; i < n; i++)
@@ -1064,6 +1076,13 @@ ray_t* ray_dict_keys_check(ray_t* keys, const char* who) {
     if (dup == -2) return ray_error("oom", NULL);
     if (empty >= 0) return ray_error("domain", "%s: empty key", who);
     if (dup < 0) return NULL;
+    if (keys->type == RAY_SYM && !zero_empty) {
+        /* the repeated key named through its own domain: a symbol file's
+         * keys are not interned to name it either (#2618) */
+        ray_t* t = ray_sym_vec_cell(keys, dup);   /* borrowed */
+        if (!t || RAY_IS_ERR(t) || t->type != -RAY_STR) return ray_error("domain", "%s: duplicate key", who);
+        return ray_error("domain", "%s: duplicate key `%.*s`", who, (int)ray_str_len(t), ray_str_ptr(t));
+    }
     if (keys->type == RAY_SYM) return names_err_sym(who, "key", sym_cell_runtime_id(keys, dup));
     int alloc = 0;
     ray_t* c = collection_elem(keys, dup, &alloc);
