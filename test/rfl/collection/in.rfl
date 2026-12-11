@@ -352,6 +352,32 @@ GWfind -- (list [1 0Nl] [0Nl 1] [0Nl 0Nl])
 (at (update {r: (sum (find w x)) from: TW by: g}) 'r) -- (raze (map (fn [v] (take (sum v) (count v))) GWfind))
 (at (select {r: (find w x) from: TW by: g where: (> x 0.6)}) 'r) -- (map (fn [k] (GWk (fn [a b] (find b a)) k)) [0 1 2])
 (at (select {r: (find w x) from: TWs by: g}) 'r) -- (list [1 0Nl] [0Nl 1] [0Nl 1])
+;; a helper of several statements over the columns it is given, through a
+;; let too, is each group's call as well
+(set hw2 (fn [a b] (let c b) (in a c)))
+(set hf2 (fn [a b] (let c a) (find c b)))
+(at (select {r: (hw2 x w) from: TW by: g}) 'r) -- GWin
+(at (select {r: (sum (hw2 x w)) from: TW by: g}) 'r) -- (map sum GWin)
+(at (select {r: (hf2 w x) from: TW by: g}) 'r) -- GWfind
+(at (select {r: (sum (hf2 w x)) from: TW by: g}) 'r) -- (map sum GWfind)
+;; A helper whose set is a global or a value written in place tests each row
+;; against the same set in every group, so it is still called over the whole
+;; table and a running builtin in it sees the whole table, as the same body
+;; written inline does (#1249)
+(set CS [1.0 3.0 7.0])
+(set hd (fn [a] (let b (in a CS)) (* b (deltas a))))
+(set hd2 (fn [a] (let b (find CS a)) (+ b (sums a))))
+(set hd3 (fn [a] (let b (in a (list 1.0 3.0))) (* b (deltas a))))
+(at (select {r: (hd x) from: TW by: g}) 'r) -- (list [0Nf 0.0] [-8.0 0.0] [2.5 4.0])
+(at (select {r: (hd x) from: TW by: g}) 'r) -- (at (select {r: (* (in x CS) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (hd x) from: TW by: g where: (> x 0.6)}) 'r) -- (at (select {r: (* (in x CS) (deltas x)) from: TW by: g where: (> x 0.6)}) 'r)
+(at (select {r: (hd2 x) from: TW by: g}) 'r) -- (at (select {r: (+ (find CS x) (sums x)) from: TW by: g}) 'r)
+(at (select {r: (sum (hd2 x)) from: TW by: g}) 'r) -- (at (select {r: (sum (+ (find CS x) (sums x))) from: TW by: g}) 'r)
+(at (select {r: (hd3 x) from: TW by: g}) 'r) -- (at (select {r: (* (in x (list 1.0 3.0)) (deltas x)) from: TW by: g}) 'r)
+(set hs (fn [a] (in a CS)))
+(set hfs (fn [a] (find CS a)))
+(at (select {r: (hs x) from: TW by: g}) 'r) -- (at (select {r: (in x CS) from: TW by: g}) 'r)
+(at (select {r: (hfs x) from: TW by: g}) 'r) -- (at (select {r: (find CS x) from: TW by: g}) 'r)
 
 ;; Known bugs found alongside, not fixed here:
 ;; (at (select {r: (find w x) from: TW}) 'r) -- (find (at TW 'w) (at TW 'x))   ;; xfail BUG: a keyless select calls find row by row, so a haystack column of atoms raises type ("vec arg must be a list"), with or without where:, as map did before #2103

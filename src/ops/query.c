@@ -46672,19 +46672,82 @@ static bool call_tests_rows_in_rows(ray_t* e, ray_t* tbl) {
            expr_refs_row_column(es[2], tbl);
 }
 
-/* In a helper's body: is `e` in, not-in or find, by the function object
- * its global head holds, of a name or a call in a name or a call, values
- * that may be a column's rows given to the helper? */
-static bool call_tests_given_set(ray_t* e) {
-    if (e->len != 3) return false;
+/* The parameters and the body of the helper whose body
+ * query_code_needs_group walks: the values the call gives it, and the
+ * code its lets are read from; NULL outside a helper's body. */
+static _Thread_local ray_t* g_qcng_given_params;
+static _Thread_local ray_t* g_qcng_given_body;
+
+static int given_params_value(ray_t* e, int lets);
+
+/* given_params_value of the name `id` that is no parameter: the values the
+ * lets of the helper's body bind it to (not those of a lambda inside it),
+ * -1 when none binds it or one binds it to anything else.  `lets` bounds
+ * the lets read through, which a let that reads its own name would not. */
+static int given_let_value(ray_t* e, int64_t id, int64_t let_id, int lets, bool* found) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return 0;
     ray_t** es = (ray_t**)ray_data(e);
-    for (int k = 1; k < 3; k++)
-        if (!es[k] || (es[k]->attrs & ATTR_QUOTED) || (es[k]->type != -RAY_SYM && es[k]->type != RAY_LIST))
-            return false;
+    if (e != g_qcng_given_body && es[0] && es[0]->type == -RAY_SYM && es[0]->i64 == ray_sym_intern("fn", 2))
+        return 0;
+    int r = 0;
+    if (e->len == 3 && es[0] && es[0]->type == -RAY_SYM && es[0]->i64 == let_id && es[1] &&
+        es[1]->type == -RAY_SYM && es[1]->i64 == id) {
+        *found = true;
+        r = given_params_value(es[2], lets + 1);
+        if (r < 0) return -1;
+    }
+    for (int64_t i = 0; i < e->len; i++) {
+        int a = given_let_value(es[i], id, let_id, lets, found);
+        if (a < 0) return -1;
+        r |= a;
+    }
+    return r;
+}
+
+/* Is `e` a value of the helper's parameters alone: 1 when it is a
+ * parameter, a name a let binds to such a value, or a call of builtins over
+ * such values and values written in place that reads one; 0 when it reads
+ * none; -1 when it reads any other name (a global, a column read by its
+ * name) or calls a lambda. */
+static int given_params_value(ray_t* e, int lets) {
+    if (!e || (e->attrs & ATTR_QUOTED)) return 0;
+    if (e->type == -RAY_SYM) {
+        ray_t* ps = g_qcng_given_params;
+        for (int64_t k = 0; ps && ps->type == RAY_SYM && k < ps->len; k++)
+            if (sym_cell_runtime_id(ps, k) == e->i64) return 1;
+        if (lets >= 8) return -1;
+        bool found = false;
+        int r = given_let_value(g_qcng_given_body, e->i64, ray_sym_intern("let", 3), lets, &found);
+        return found ? r : -1;
+    }
+    if (e->type != RAY_LIST) return 0;
+    if (e->len == 0) return 0;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (!es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) || given_params_value(es[0], 8) > 0)
+        return -1;
+    ray_t* fn = ray_env_get_global(es[0]->i64);
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return -1;
+    int r = 0;
+    for (int64_t i = 1; i < e->len; i++) {
+        int a = given_params_value(es[i], lets);
+        if (a < 0) return -1;
+        r |= a;
+    }
+    return r;
+}
+
+/* In a helper's body: is `e` in, not-in or find, by the function object
+ * its global head holds, of the helper's parameters in its parameters
+ * (given_params_value), the columns a call gives it?  A set that reads a
+ * global, a let or a value written in place is the same for every group. */
+static bool call_tests_given_set(ray_t* e) {
+    if (e->len != 3 || !g_qcng_given_params) return false;
+    ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
-    return (((in_atom_gate_mask() >> ((uint64_t)h->i64 & 63)) & 1) && in_atom_head_fn_any(h)) ||
-           head_is_find(h, NULL);
+    return ((((in_atom_gate_mask() >> ((uint64_t)h->i64 & 63)) & 1) && in_atom_head_fn_any(h)) ||
+            head_is_find(h, NULL)) &&
+           given_params_value(es[1], 0) > 0 && given_params_value(es[2], 0) > 0;
 }
 
 /* call_tests_rows_in_rows anywhere in `e`: its calls' arguments, not a
@@ -47211,11 +47274,17 @@ static bool qcng_inplace(ray_t* e, ray_t* tbl, int depth, int* budget, bool verb
     /* a name of the body its parameters do not shadow and the enclosing
      * function holds as a local is that local, read as on dev (#2478) */
     ray_t* was = g_qcng_inplace_params;
+    ray_t* given = g_qcng_given_params;
+    ray_t* given_body = g_qcng_given_body;
     g_qcng_inplace_params = ((ray_t**)ray_data(es[0]))[1];   /* not-a-table */
+    g_qcng_given_params = g_qcng_inplace_params;
+    g_qcng_given_body = es[0];
     bool hit = false;
     for (int64_t i = 2; i < es[0]->len && !hit; i++)
         hit = query_code_needs_group(((ray_t**)ray_data(es[0]))[i], NULL, false, depth + 1, budget, verbs);
     g_qcng_inplace_params = was;
+    g_qcng_given_params = given;
+    g_qcng_given_body = given_body;
     if (hit) return true;
     for (int64_t i = 1; i < e->len; i++)
         if (query_code_needs_group(es[i], tbl, false, depth + 1, budget, verbs)) return true;
@@ -47366,9 +47435,15 @@ static bool query_code_needs_group_v(ray_t* e, ray_t* tbl, int depth, int* budge
         /* a helper's body reads its own names and globals, not the query's
          * frames, whoever calls it */
         ray_t* was = g_qcng_inplace_params;
+        ray_t* given = g_qcng_given_params;
+        ray_t* given_body = g_qcng_given_body;
         g_qcng_inplace_params = NULL;
+        g_qcng_given_params = LAMBDA_PARAMS(e);
+        g_qcng_given_body = body;
         bool r = body && query_code_needs_group(body, NULL, false, depth + 1, budget, verbs);
         g_qcng_inplace_params = was;
+        g_qcng_given_params = given;
+        g_qcng_given_body = given_body;
         return r;
     }
     return false;
