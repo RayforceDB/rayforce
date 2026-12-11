@@ -468,8 +468,15 @@ helper bound before the `if` keeps that binding, as in the direct call:
 `(let q x) (if false (let q 5) 0)` followed by `(- q (sum q))` gives
 `[-6 -8 -5 -8]`, not `[0 0 0 0]`
 ([#2531](https://github.com/RayforceDB/rayforce/issues/2531)). A `let` in
-an arm a test that is not a literal may take, or in the arm taken, binds as
-before: `(let q x) (if true (let q 5) 0)` followed by `(sum q)` gives
+an arm that tests the same for every row but not literals may skip keeps
+that binding as well, since the direct call keeps either one:
+`(let q x) (if (> 3 1) 0 (let q 5))` followed by `(sum q)` gives `[9]`, as
+the direct call's `9`, not `[3 1 4 1]`; the operands of `and` and `or` after
+such tests count as their arms. Under such a test, an aggregate over a name
+an arm may bind again is evaluated once, one value, even when the arm binds
+it to a constant: `(let q x) (if (< 1 2) (let q 7) 0)` followed by
+`(sum q)` gives `[7]`. A `let` in the arm a literal `true` test takes binds
+as before: `(let q x) (if true (let q 5) 0)` followed by `(sum q)` gives
 `[5 5 5 5]`, as the same body without the `if` does. When the arms bind the name
 to different values, it counts as the argument's if any arm gives it that,
 so the select answers as the direct call in either order of the arms:

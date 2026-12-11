@@ -51,6 +51,11 @@
 (set hv (fn [x] (if (> x 2) (let q x) 0) (- q (sum q))))
 (hv [3 1 4 1]) -- [-20 -10]
 (at (select {r: (hv i) from: T}) 'r) -- (at (select {r: ((fn [x] (if (> x 2) (let q x) 0) (- q (sum q))) i) from: T}) 'r)
+;; read whole for a verb on the argument, the lambda written in place does
+;; not answer as the named helper and the direct call
+(set hy (fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (- q (sum q))))
+(at (select {r: (hy i) from: T}) 'r) -- (hy [3 1 4 1])
+;; (at (select {r: ((fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (- q (sum q))) i) from: T}) 'r) -- (hy [3 1 4 1])   ;; xfail BUG: gives [-6 -8 -5 -8], the direct call [-20 -10]
 ;; the arms in either order, the test true or false: a name any arm
 ;; derives is read whole, as the direct call reads it
 (set hA1 (fn [x] (if true (let q x) (let q 5)) (- q (sum q))))

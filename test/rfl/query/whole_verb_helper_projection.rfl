@@ -301,9 +301,9 @@ cnt -- 1
 ;; to a constant is no longer the argument, so the helper keeps its per-row
 ;; call (one value per row, not the constant reversed once), and one bound
 ;; back to a value derived from it is again.  A name rebound where the walk
-;; cannot follow which binding a later statement reads (an if arm, a call's
-;; argument) is not derived from there on: per row, as dev.  One a nested do
-;; rebinds is the parameter again after it (#2060)
+;; cannot follow which binding a later statement reads (a taken if arm, a
+;; call's argument) is not derived from there on: per row, as dev.  One a
+;; nested do rebinds is the parameter again after it (#2060)
 (set T3 (table [i b] (list (til 8) [5 2 7 2 9 1 4 6])))
 (count (at (select {v: ((fn [x] (let x [3 1 2]) (reverse x)) b) from: T3}) 'v)) -- 8
 (count (at (select {v: ((fn [x] (let y x) (let y [3 1 2]) (reverse y)) b) from: T3}) 'v)) -- 8
@@ -318,3 +318,195 @@ cnt -- 1
 (at (select {v: ((fn [x] (let y (do (let x 1) x)) (reverse y)) b) from: T3}) 'v) -- [1 1 1 1 1 1 1 1]
 ;; a let inside a lambda literal in the body is that lambda's own
 (at (select {v: ((fn [x] (let f (fn [z] (let x 1) z)) (reverse x)) b) from: T3}) 'v) -- [6 4 1 9 2 7 2 5]
+
+;; a name bound from the argument before an if whose tests are the same
+;; for every row but not literals, and bound again in an arm such a test may
+;; skip, keeps its first binding: the verb over it reads the whole column, as
+;; the direct call
+(set T4 (table [i w v] (list (til 6) [10 20 30 40 50 60] [3 1 3 2 1 3])))
+(set W4 [10 20 30 40 50 60])
+(set V4 [3 1 3 2 1 3])
+(set HR2 (fn [x y] (let z y) (if (> 1 2) (let z 7) 0) (reverse z)))
+(HR2 (til 6) W4) -- [60 50 40 30 20 10]
+(at (select {r: (HR2 i w) from: T4}) 'r) -- (HR2 (til 6) W4)
+(at (select {r: (HR2 i w) b: i from: T4}) 'r) -- (HR2 (til 6) W4)
+(at (select {r: (HR2 i w) from: T4 where: (> i 1)}) 'r) -- (HR2 [2 3 4 5] [30 40 50 60])
+(at (update {r: (HR2 i w) from: T4}) 'r) -- (HR2 (til 6) W4)
+(at (select {r: ((fn [x y] (let z y) (if (> 1 2) (let z 7) 0) (reverse z)) i w) from: T4}) 'r) -- (HR2 (til 6) W4)
+;; the arm binding the parameter itself, the else arm, a chain of tests
+(set HX4 (fn [x y] (if (> 1 2) (let y 7) 0) (reverse y)))
+(at (select {r: (HX4 i w) from: T4}) 'r) -- (HX4 (til 6) W4)
+(set HE4 (fn [x y] (let z y) (if (< 1 2) 0 (let z 7)) (reverse z)))
+(at (select {r: (HE4 i w) from: T4}) 'r) -- (HE4 (til 6) W4)
+(set HM4 (fn [x y] (let z y) (if (> 1 2) (let z 7) (> 2 3) (let z 8) 0) (reverse z)))
+(at (select {r: (HM4 i w) from: T4}) 'r) -- (HM4 (til 6) W4)
+;; a let in a later test of the chain, past a test not a literal or a taken arm
+(set HT4 (fn [x y] (let z y) (if (< 1 2) 0 (> (let z 7) 0) 1 0) (reverse z)))
+(at (select {r: (HT4 i w) from: T4}) 'r) -- (HT4 (til 6) W4)
+(set HT5 (fn [x y] (let z y) (if true 0 (> (let z 7) 0) 1 0) (reverse z)))
+(at (select {r: (HT5 i w) from: T4}) 'r) -- (HT5 (til 6) W4)
+;; nested ifs, either one with the test that is not a literal
+(set HN4 (fn [x y] (let z y) (if (> 1 2) (if true (let z 7) 0) 0) (reverse z)))
+(at (select {r: (HN4 i w) from: T4}) 'r) -- (HN4 (til 6) W4)
+(set HN5 (fn [x y] (let z y) (if true (if (> 1 2) (let z 7) 0) 0) (reverse z)))
+(at (select {r: (HN5 i w) from: T4}) 'r) -- (HN5 (til 6) W4)
+;; and / or whose leading operands are the same for every row: each later
+;; operand is such an arm
+(set HL1 (fn [x y] (let z y) (and (> 1 2) (let z 7)) (reverse z)))
+(at (select {r: (HL1 i w) from: T4}) 'r) -- (HL1 (til 6) W4)
+(set HL2 (fn [x y] (let z y) (or (< 1 2) (let z 7)) (reverse z)))
+(at (select {r: (HL2 i w) from: T4}) 'r) -- (HL2 (til 6) W4)
+(set HL3 (fn [x y] (let z y) (and false (let z 7)) (reverse z)))
+(at (select {r: (HL3 i w) from: T4}) 'r) -- (HL3 (til 6) W4)
+(set HL4 (fn [x y] (let z y) (and true (if (> 1 2) (let z 7) 0)) (reverse z)))
+(at (select {r: (HL4 i w) from: T4}) 'r) -- (HL4 (til 6) W4)
+;; both arms binding it again: to a constant, per row; back to the argument
+(set HB4 (fn [x y] (let z y) (if (> 1 2) (let z 7) (let z 8)) (reverse z)))
+(at (select {r: (HB4 i w) from: T4}) 'r) -- [8 8 8 8 8 8]
+(set HB5 (fn [x y] (let z y) (if (> 1 2) (let z 7) (let z y)) (reverse z)))
+(at (select {r: (HB5 i w) from: T4}) 'r) -- (HB5 (til 6) W4)
+;; other whole-column verbs and an aggregate
+(set HD4 (fn [x y] (let z y) (if (> 1 2) (let z 7) 0) (distinct z)))
+(at (select {r: (HD4 i v) from: T4}) 'r) -- (HD4 (til 6) V4)
+(set HA4 (fn [x y] (let z y) (if (> 1 2) (let z 7) 0) (asc z)))
+(at (select {r: (HA4 i v) from: T4}) 'r) -- (HA4 (til 6) V4)
+(set HS4 (fn [x y] (let z y) (if (> 1 2) (let z 7) 0) (sum z)))
+(at (select {r: (HS4 i w) from: T4}) 'r) -- [210]
+(set HQ4 (fn [x y] (let z (* 2 y)) (if (> 1 2) (let z 7) 0) (- z (sum z))))
+(at (select {r: (HQ4 i w) from: T4}) 'r) -- (HQ4 (til 6) W4)
+;; an if whose test reads a row keeps the per-row call: a global the arm
+;; never rebinds, its aggregate once per row
+(set q [10 20])
+((fn [x] (if (> x 100) (let q x) 0) (sum q)) (til 6)) -- 30
+(at (select {r: ((fn [x] (if (> x 100) (let q x) 0) (sum q)) i) from: T4}) 'r) -- [30 30 30 30 30 30]
+;; an if, and or or on the rows inside such an arm chooses per element: a
+;; let in its own arms reads as before, per row
+(set t5 (table [x y g] (list [1 2 3 4 5 6] [10 20 30 40 50 60] [0 0 0 1 1 1])))
+(set X5 [1 2 3 4 5 6])
+(set Y5 [10 20 30 40 50 60])
+(set H1 (fn [x y] (let z y) (if (< 1 2) (if (> x 3) (let z 7) 0) 0) (reverse z)))
+(at (select {a: (H1 x y) from: t5}) 'a) -- [10 20 30 7 7 7]
+(at (select {a: (H1 x y) from: t5 where: (> x 1)}) 'a) -- [20 30 7 7 7]
+(set H6 (fn [x y] (let z y) (if (< 1 2) (if (> x 3) (let z (reverse y)) 0) 0) (sum z)))
+(at (select {a: (H6 x y) from: t5}) 'a) -- [10 20 30 40 50 60]
+(at (select {a: ((fn [x y] (let z y) (if (< 1 2) (if (> x 3) (let z (reverse y)) 0) 0) (sum z)) x y) from: t5}) 'a) -- [10 20 30 40 50 60]
+(set H2 (fn [x y] (let z y) (if (< 1 2) (and (> x 3) (let z 7)) 0) (reverse z)))
+(at (select {a: (H2 x y) from: t5}) 'a) -- [10 20 30 7 7 7]
+(set H3 (fn [x y] (let z y) (and (< 1 2) (if (> x 3) (let z 7) 0)) (reverse z)))
+(at (select {a: (H3 x y) from: t5}) 'a) -- [10 20 30 7 7 7]
+(set H23 (fn [x y] (let z y) (or (> 1 2) (if (> x 3) (let z 7) 0)) (reverse z)))
+(at (select {a: (H23 x y) from: t5}) 'a) -- [10 20 30 7 7 7]
+;; an arm no literal test takes reaches into an if on the rows in it
+(set HD5 (fn [x y] (let z y) (if false (if (> x 3) (let z 7) 0) 0) (reverse z)))
+(at (select {a: (HD5 x y) from: t5}) 'a) -- (HD5 X5 Y5)
+;; a set reads as it did: where it matches the direct call
+(set A1 (fn [x y] (do (let q (if (> (count gg) 2) (reverse x) (neg x))) (set gg y) q)))
+(set gg [1 2 3])
+(A1 X5 Y5) -- [6 5 4 3 2 1]
+(set gg [1 2 3])
+(at (select {a: (A1 x y) from: t5}) 'a) -- [6 5 4 3 2 1]
+(set gg [1 2 3])
+(at (select {a: ((fn [x y] (do (let q (if (> (count gg) 2) (reverse x) (neg x))) (set gg y) q)) x y) from: t5}) 'a) -- [6 5 4 3 2 1]
+(set A2 (fn [x y] (if true (do (let q (if (> (count gg) 2) (reverse x) (neg x))) (set gg y) q) 0)))
+(set gg [1 2 3])
+(at (select {a: (A2 x y) from: t5}) 'a) -- [6 5 4 3 2 1]
+(set J1 (fn [x y] (if (< 1 2) (do (let q (if (> (count gg) 2) (reverse x) (neg x))) (set gg y) q) 0)))
+(set gg [1 2 3])
+(J1 X5 Y5) -- [6 5 4 3 2 1]
+(set gg [1 2 3])
+(at (select {a: (J1 x y) from: t5}) 'a) -- [6 5 4 3 2 1]
+(set B1 (fn [x y] (count (let gg [1 2 3])) (set gg y) (if (< (count gg) 4) (reverse x) (neg x))))
+(set gg 1000)
+(B1 X5 Y5) -- [6 5 4 3 2 1]
+(set gg 1000)
+(at (select {a: (B1 x y) from: t5}) 'a) -- [6 5 4 3 2 1]
+(set C4 (fn [x y] (if false (do (set gg y) 0) 0) (if (> (count gg) 2) (reverse x) (neg x))))
+(set gg [1 2 3])
+(C4 X5 Y5) -- [6 5 4 3 2 1]
+(set gg [1 2 3])
+(at (select {a: (C4 x y) from: t5}) 'a) -- [6 5 4 3 2 1]
+(set D1 (fn [x y] (set gg y) (if (> (count gg) 2) (reverse x) (neg x))))
+(D1 X5 Y5) -- [6 5 4 3 2 1]
+(at (select {a: (D1 x y) from: t5}) 'a) -- [6 5 4 3 2 1]
+;; an aggregate of a global that a set or let in an arm no literal test
+;; takes leaves as it was: per row
+(set z 1000)
+(set C1 (fn [x y] (if false (do (set z y) 0) 0) (sum z)))
+(C1 X5 Y5) -- 1000
+(at (select {a: (C1 x y) from: t5}) 'a) -- [1000 1000 1000 1000 1000 1000]
+(set C5 (fn [x y] (and false (do (set z y) 0)) (sum z)))
+(at (select {a: (C5 x y) from: t5}) 'a) -- [1000 1000 1000 1000 1000 1000]
+(set I2 (fn [x y] (if true 0 (do (set z y) 0)) (sum z)))
+(at (select {a: (I2 x y) from: t5}) 'a) -- [1000 1000 1000 1000 1000 1000]
+(set C6 (fn [x y] (if false (+ 0 (let z y)) 0) (sum z)))
+(C6 X5 Y5) -- 1000
+(at (select {a: (C6 x y) from: t5}) 'a) -- [1000 1000 1000 1000 1000 1000]
+;; a let at the arm itself still counts its value there, as dev does
+(set C3 (fn [x y] (if false (let z y) 0) (sum z)))
+(C3 X5 Y5) -- 1000
+;; (at (select {a: (C3 x y) from: t5}) 'a) -- [1000 1000 1000 1000 1000 1000]   ;; xfail BUG: gives [1000], the let in the arm never taken counted as binding z from y
+;; under a test the same for every row but not a literal, an aggregate over
+;; a name an arm may bind again is evaluated once: one value, also when the
+;; arm binds a constant
+(set P7 (fn [x y] (let z y) (if (< 1 2) (let z 7) 0) (sum z)))
+(P7 X5 Y5) -- 7
+(at (select {a: (P7 x y) from: t5}) 'a) -- [7]
+(set P6 (fn [x y] (let z 5) (if (< 1 2) (set z y) 0) (if (> 2 3) (let z 9) 0) (sum z)))
+(P6 X5 Y5) -- 5
+(at (select {a: (P6 x y) from: t5}) 'a) -- [5]
+;; and / or operands a literal operand never reaches
+(set O1 (fn [x y] (let z 5) (or true (let z y)) (sum z)))
+(O1 X5 Y5) -- 5
+;; (at (select {a: (O1 x y) from: t5}) 'a) -- [5 5 5 5 5 5]   ;; xfail BUG: gives [5], the let past the literal true counted as binding z from y
+(set O2 (fn [x y] (let z 5) (and false (let z y)) (sum z)))
+(O2 X5 Y5) -- 5
+;; (at (select {a: (O2 x y) from: t5}) 'a) -- [5 5 5 5 5 5]   ;; xfail BUG: gives [5], the let past the literal false counted as binding z from y
+;; a let in an arm that may not run, then a set of the global it would
+;; have shadowed
+(set S6 (fn [x y] (if (> 1 2) (let z 5) (set z y)) (reverse z)))
+(at (select {a: (S6 x y) from: t5}) 'a) -- (S6 X5 Y5)
+(at (select {a: ((fn [x y] (if (> 1 2) (let z 5) (set z y)) (reverse z)) x y) from: t5}) 'a) -- (S6 X5 Y5)
+(set S6c (fn [x y] (if (> 1 2) (let z 5) 0) (if (< 1 2) (set z y) 0) (reverse z)))
+(at (select {a: (S6c x y) from: t5}) 'a) -- (S6c X5 Y5)
+(set S6d (fn [x y] (if (> 1 2) (let z 5) (set z y)) (sum z)))
+(S6d X5 Y5) -- 210
+(at (select {a: (S6d x y) from: t5}) 'a) -- [210]
+(set V1 (fn [x y] (if false (let z 5) 0) (if (< 1 2) (set z y) 0) (reverse z)))
+(at (select {a: (V1 x y) from: t5}) 'a) -- (V1 X5 Y5)
+(set V2 (fn [x y] (if (> x 3) (let z 5) 0) (if (< 1 2) (set z y) 0) (reverse z)))
+(at (select {a: (V2 x y) from: t5}) 'a) -- (V2 X5 Y5)
+(set V3 (fn [x y] (and (> 1 2) (let z 5)) (if (< 1 2) (set z y) 0) (reverse z)))
+(at (select {a: (V3 x y) from: t5}) 'a) -- (V3 X5 Y5)
+(set V5 (fn [x y] (if (> 1 2) (let z 5) 0) (if (< 1 2) (set z y) 0) (- z (sum z))))
+(at (select {a: (V5 x y) from: t5}) 'a) -- (V5 X5 Y5)
+(set V6 (fn [x y] (if (> 1 2) (let z 5) (set z y)) (distinct z)))
+(at (select {a: (V6 x y) from: t5}) 'a) -- (V6 X5 Y5)
+(set G5 (fn [x y] (let z 5) (if (< 1 2) (do (set z y) 0) 0) (sum z)))
+(at (select {a: (G5 x y) from: t5}) 'a) -- [5 5 5 5 5 5]
+;; a set of a local writes the global and leaves the local; a set of a
+;; global binds it past a do and as a statement; a set's value is not read
+;; for a verb; a global named as a column is read as the column
+(set HS5 (fn [x y] (let z y) (if (> 1 2) (do (set z 7)) 0) (reverse z)))
+;; (at (select {a: (HS5 x y) from: t5}) 'a) -- (HS5 X5 Y5)   ;; xfail BUG: gives [10 20 30 40 50 60], the direct call [60 50 40 30 20 10]
+(set G7 (fn [x y] (let z y) (set z 7) (reverse z)))
+;; (at (select {a: (G7 x y) from: t5}) 'a) -- (G7 X5 Y5)   ;; xfail BUG: gives [10 20 30 40 50 60], the direct call [60 50 40 30 20 10]
+(set G8 (fn [x y] (set y 7) (reverse y)))
+;; (at (select {a: (G8 x y) from: t5}) 'a) -- (G8 X5 Y5)   ;; xfail BUG: gives [10 20 30 40 50 60], the direct call [60 50 40 30 20 10]
+(set H21 (fn [x y] (let z y) (if (< 1 2) (if (> x 3) (set z 7) 0) 0) (reverse z)))
+;; (at (select {a: (H21 x y) from: t5}) 'a) -- (H21 X5 Y5)   ;; xfail BUG: gives [10 20 30 40 50 60], the direct call [60 50 40 30 20 10]
+(set G6 (fn [x y] (let z 5) (if (< 1 2) (set z y) 0) (sum z)))
+;; (at (select {a: (G6 x y) from: t5}) 'a) -- [5 5 5 5 5 5]   ;; xfail BUG: gives [5], as G5 per row
+(set K3 (fn [x y] (count (let gg [1 2 3])) (if (< 1 2) (set gg y) 0) (if (< (count gg) 4) (reverse x) (neg x))))
+;; (at (select {a: (K3 x y) from: t5}) 'a) -- [6 5 4 3 2 1]   ;; xfail BUG: gives [1 2 3 4 5 6], the direct call [6 5 4 3 2 1]
+(set I4 (fn [x y] (if false (set gg y) 0) (if (> (count gg) 2) (reverse x) (neg x))))
+;; (at (select {a: (I4 x y) from: t5}) 'a) -- [6 5 4 3 2 1]   ;; xfail BUG: gives [1 2 3 4 5 6] with gg [1 2 3], the direct call [6 5 4 3 2 1]
+(set K1 (fn [x y] (let z 5) (and true (let z y)) (set z 9) (sum z)))
+;; (at (select {a: (K1 x y) from: t5}) 'a) -- [210]   ;; xfail BUG: gives [10 20 30 40 50 60], the direct call 210
+(set S9 (fn [x y] (set gs y) (reverse gs)))
+;; (at (select {a: (S9 x y) from: t5}) 'a) -- (S9 X5 Y5)   ;; xfail BUG: gives [10 20 30 40 50 60], the direct call [60 50 40 30 20 10]
+(set S8b (fn [x y] (do (let z 5) (set z y) 0) (reverse z)))
+;; (at (select {a: (S8b x y) from: t5}) 'a) -- (S8b X5 Y5)   ;; xfail BUG: gives [10 20 30 40 50 60], the direct call [60 50 40 30 20 10]
+(set F3s (fn [x y] (set gz (sum y)) (+ x gz)))
+;; (at (select {a: (F3s x y) from: t5}) 'a) -- (F3s X5 Y5)   ;; xfail BUG: gives [11 22 33 44 55 66], the direct call [211 212 213 214 215 216]
+(set S11 (fn [x] (set g 7) (reverse g)))
+;; (at (select {a: (S11 x) from: t5}) 'a) -- (S11 X5)   ;; xfail BUG: gives [1 1 1 0 0 0], the direct call 7
