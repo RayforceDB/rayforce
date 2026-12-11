@@ -46,6 +46,7 @@
 #include "store/enccol.h"     /* ray_enc_chunk_stat_t: the directory gate */
 #include "store/enceval.h"    /* encoded leaves: ray_enc_eval_cmp */
 #include "vec/str.h"          /* ray_str_t_ptr: STR through a view */
+#include "core/types.h"       /* temporal_cross, temporal_recast */
 
 #include <assert.h>
 #include <limits.h>
@@ -997,6 +998,10 @@ static int fp_compile_cmp(ray_graph_t* g, ray_op_t* pred_op, ray_t* tbl,
         int8_t st = sv->type;
         int64_t nsv = ray_len(sv);
         int64_t out_n = 0;
+        /* a DATE, TIME or TIMESTAMP set against a column of another of those
+         * types: each member in the column's units, one no cell of the
+         * column's type can hold dropped (temporal_recast) */
+        bool temporal = temporal_cross(src->type, st);
         for (int64_t i = 0; i < nsv; i++) {
             if (ray_vec_may_have_nulls(sv) && ray_vec_is_null(sv, i))
                 continue;
@@ -1011,6 +1016,9 @@ static int fp_compile_cmp(ray_graph_t* g, ray_op_t* pred_op, ray_t* tbl,
             case RAY_TIMESTAMP: out->cvals[out_n++] = ((int64_t*)ray_data(sv))[i]; break;
             default: return -1;
             }
+            if (RAY_UNLIKELY(temporal) &&
+                !temporal_recast(st, out->cvals[out_n - 1], src->type, &out->cvals[out_n - 1]))
+                out_n--;
         }
         out->n_cvals = (uint8_t)out_n;
         out->cval_in_dict = 1;

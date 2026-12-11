@@ -1142,14 +1142,16 @@ static in_ctx_status_t in_build_ctx_core(ray_t* atom, int8_t ct, bool may_null,
      * span_eval: milliseconds as nanoseconds, a TIMESTAMP by its time of
      * day), not by payload: ray_in_fn answers that pair (#1319). */
     if (in_span_point_pair(ct, st)) return IN_CTX_UNSUPPORTED;
-    /* A temporal value equals only its own type: atom_eq — and so the
-     * hashset behind find/except and the null-bearing `in` — never matches
-     * a DATE to an int or to a TIMESTAMP.  Comparing raw payloads here
-     * matched day 0 to 0i, and a DATE's day count to a TIMESTAMP's
-     * nanoseconds.  Empty probe, exactly like SYM vs non-SYM below. */
+    /* A DATE, TIME or TIMESTAMP meets another of those types by the instant
+     * it holds, as == compares them: the set's values are re-expressed in
+     * the column's units below (temporal_recast), a value no cell of the
+     * column's type can hold dropped.  Against any other type a temporal
+     * value equals nothing: comparing raw payloads matched day 0 to 0i.
+     * Empty probe, exactly like SYM vs non-SYM below. */
+    bool temporal_set = temporal_cross(ct, st);
     #define IS_TEMPORAL(t) \
         ((t) == RAY_DATE || (t) == RAY_TIME || (t) == RAY_TIMESTAMP)
-    if ((IS_TEMPORAL(ct) || IS_TEMPORAL(st)) && ct != st)
+    if ((IS_TEMPORAL(ct) || IS_TEMPORAL(st)) && ct != st && !temporal_set)
         set_len = 0;
     #undef IS_TEMPORAL
 
@@ -1248,12 +1250,21 @@ static in_ctx_status_t in_build_ctx_core(ray_t* atom, int8_t ct, bool may_null,
                     int64_t xid = s ? ray_sym_domain_find(in_col_dom,
                                           ray_str_ptr(s), ray_str_len(s)) : -1;
                     if (xid >= 0) { svi[0] = xid; sv_len = 1; }
+                } else if (RAY_UNLIKELY(temporal_set)) {
+                    int64_t v = st == RAY_TIMESTAMP ? set->i64 : (int64_t)set->i32;
+                    sv_len = temporal_recast(st, v, ct, &svi[0]) ? 1 : 0;
                 } else {
                     svi[0] = in_atom_i64(set); sv_len = 1;
                 }
             }
         } else if (set_len > 0) {
             sv_len = in_set_widen_i64(svi, set, st, set_len, set_has_nulls);
+            if (RAY_UNLIKELY(temporal_set)) {
+                int64_t nv = sv_len;
+                sv_len = 0;
+                for (int64_t i = 0; i < nv; i++)
+                    if (temporal_recast(st, svi[i], ct, &svi[sv_len])) sv_len++;
+            }
             if (in_col_dom) {
                 /* cross-domain: re-express in the column's domain */
                 int64_t nv = sv_len;

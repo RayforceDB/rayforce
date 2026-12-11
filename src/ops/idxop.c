@@ -4363,11 +4363,13 @@ ray_t* ray_index_in_rowsel(ray_t* col, ray_t* set_vec) {
         if (set_is_float) return NULL;
         /* Check set type is integer-family (numeric_elem_size covers all int types) */
         if (numeric_elem_size(st) == 0) return NULL;
-        /* A DATE, TIME or TIMESTAMP against another type compares by duration
-         * (atom_eq), not by payload: leave it to the general route. */
+        /* A DATE, TIME or TIMESTAMP against another of those types meets it
+         * by instant: the set is re-expressed in the column's units below
+         * (temporal_recast).  Against any other type it compares by
+         * duration (atom_eq), not by payload: leave it to the general route. */
         bool col_point = col->type == RAY_DATE || col->type == RAY_TIME || col->type == RAY_TIMESTAMP;
         bool set_point = st == RAY_DATE || st == RAY_TIME || st == RAY_TIMESTAMP;
-        if (col->type != st && (col_point || set_point)) return NULL;
+        if (col->type != st && (col_point || set_point) && !temporal_cross(col->type, st)) return NULL;
     }
 
     int64_t set_len = set_vec->len;
@@ -4383,6 +4385,7 @@ ray_t* ray_index_in_rowsel(ray_t* col, ray_t* set_vec) {
         if (!set_hdr) return NULL;
         set_scratch = (int64_t*)ray_data(set_hdr);
         const uint8_t* sb = (const uint8_t*)ray_data(set_vec);
+        bool set_temporal = temporal_cross(col->type, st);
         int64_t ulen = 0;
         for (int64_t i = 0; i < set_len; i++) {
             if (col_is_sym) {
@@ -4398,6 +4401,7 @@ ray_t* ray_index_in_rowsel(ray_t* col, ray_t* set_vec) {
                     set_scratch[ulen++] = dom_id;
             } else {
                 int64_t v = set_vec_read_i64(sb, st, i);
+                if (RAY_UNLIKELY(set_temporal) && !temporal_recast(st, v, col->type, &v)) continue;
                 if (hash_key_in_range(col->type, v))
                     set_scratch[ulen++] = v;
             }
@@ -6840,17 +6844,28 @@ bool ray_idx_zone_excludes(const ray_t* col, int64_t key) {
     return chunk_zone_extrema(col, &lo, &hi, NULL) && (key < lo || key > hi);
 }
 
+/* Every member of `set` (of element type st) lies outside [lo, hi], the
+ * extrema of a column of type ct.  A DATE, TIME or TIMESTAMP set against a
+ * column of another of those types is read in the column's units
+ * (temporal_recast), and a member no cell of the column's type can hold
+ * lies outside. */
+static bool zone_excludes_set(int8_t ct, const ray_t* set, int64_t lo, int64_t hi) {
+    const uint8_t* sb = (const uint8_t*)ray_data((ray_t*)set);
+    bool temporal = temporal_cross(ct, set->type);
+    for (int64_t i = 0; i < set->len; i++) {
+        int64_t v = set_vec_read_i64(sb, set->type, i);
+        if (RAY_UNLIKELY(temporal) && !temporal_recast(set->type, v, ct, &v)) continue;
+        if (v >= lo && v <= hi) return false;
+    }
+    return true;
+}
+
 bool ray_idx_zone_excludes_set(const ray_t* col, const ray_t* set) {
     int64_t lo, hi;
     if (!set || RAY_IS_ERR(set) || ray_is_atom(set)) return false;
     if (numeric_elem_size(set->type) == 0 || set->type == RAY_F32 || set->type == RAY_F64) return false;
     if (!chunk_zone_extrema(col, &lo, &hi, NULL)) return false;
-    const uint8_t* sb = (const uint8_t*)ray_data((ray_t*)set);
-    for (int64_t i = 0; i < set->len; i++) {
-        int64_t v = set_vec_read_i64(sb, set->type, i);
-        if (v >= lo && v <= hi) return false;
-    }
-    return true;
+    return zone_excludes_set(col->type, set, lo, hi);
 }
 
 bool ray_idx_lazy_hash_wanted(const ray_t* col) {
@@ -6910,12 +6925,7 @@ bool ray_enc_zone_excludes_set(ray_t* encv, const ray_t* set) {
     if (!set || RAY_IS_ERR(set) || ray_is_atom(set)) return false;
     if (numeric_elem_size(set->type) == 0 || set->type == RAY_F32 || set->type == RAY_F64) return false;
     if (!enc_chunk_zone_extrema(encv, &lo, &hi, NULL, NULL)) return false;
-    const uint8_t* sb = (const uint8_t*)ray_data((ray_t*)set);
-    for (int64_t i = 0; i < set->len; i++) {
-        int64_t v = set_vec_read_i64(sb, set->type, i);
-        if (v >= lo && v <= hi) return false;
-    }
-    return true;
+    return zone_excludes_set(ray_enccol_of(encv)->type, set, lo, hi);
 }
 
 bool ray_enc_lazy_hash_wanted(ray_t* encv) {

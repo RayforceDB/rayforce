@@ -3511,6 +3511,8 @@ typedef struct {
     int64_t*  next;   /* per cell: the next cell of its chain, -1 at the end */
     uint64_t  mask;
     int       spans;
+    int64_t   n;      /* cells the set covers */
+    int       tmask;  /* in and find: the temporal types among them (list_set_temporal), -1 until asked */
 } list_set_t;
 
 /* Below this many cell pairs (probes x cells) the nested atom_eq scan is
@@ -3531,6 +3533,8 @@ static bool list_set_init(list_set_t* s, ray_t** cells, int64_t n, int spans) {
     s->next  = (int64_t*)(mem + cap * 16);
     s->mask  = cap - 1;
     s->spans = spans;
+    s->n     = n;
+    s->tmask = -1;
     memset(s->head, 0xff, (size_t)cap * 8);
     return true;
 }
@@ -3565,6 +3569,143 @@ static bool list_set_of(list_set_t* s, ray_t* l, int spans) {
     for (int64_t i = 0; i < l->len; i++)
         list_set_add(s, i, ray_key_hash(cells[i], spans));
     return true;
+}
+
+/* ── A DATE, TIME and TIMESTAMP of different types in in and find ──────
+ * == meets them as the instants they hold (temporal_recast) and calls two
+ * nulls equal; in, not-in and find answer as it does.  A typed operand is
+ * re-expressed in the other operand's type, so the routes of one type
+ * answer it, an attached index on the haystack among them; a list's cells
+ * meet by in_atom_eq.  atom_eq keeps a temporal value equal to its own type
+ * only, and distinct and the set operations with it. */
+static inline int64_t temporal_atom_payload(ray_t* a) {
+    return a->type == -RAY_TIMESTAMP ? a->i64 : (int64_t)a->i32;
+}
+
+/* The temporal atom a as an atom of temporal type `to` holding its instant,
+ * or to's null for a null; NULL when no value of `to` holds that instant. */
+static ray_t* temporal_atom_as(ray_t* a, int8_t to) {
+    if (RAY_ATOM_IS_NULL(a)) return ray_typed_null((int8_t)-to);
+    int64_t v;
+    if (!temporal_recast((int8_t)-a->type, temporal_atom_payload(a), to, &v)) return NULL;
+    ray_t* r = to == RAY_TIMESTAMP ? ray_timestamp(v) : to == RAY_DATE ? ray_date(v) : ray_time(v);
+    return r ? r : ray_error("oom", NULL);
+}
+
+static __attribute__((noinline, cold)) int temporal_atom_eq(ray_t* a, ray_t* b) {
+    bool na = RAY_ATOM_IS_NULL(a), nb = RAY_ATOM_IS_NULL(b);
+    if (na || nb) return na && nb;
+    int64_t v;
+    return temporal_recast((int8_t)-a->type, temporal_atom_payload(a), (int8_t)-b->type, &v) &&
+           v == temporal_atom_payload(b);
+}
+
+/* Two cells as in and find compare them: atom_eq, and two temporal atoms
+ * of different types by their instants. */
+static inline int in_atom_eq(ray_t* a, ray_t* b) {
+    if (RAY_UNLIKELY(a->type != b->type) && a->type < 0 && b->type < 0 &&
+        temporal_cross((int8_t)-a->type, (int8_t)-b->type))
+        return temporal_atom_eq(a, b);
+    return atom_eq(a, b);
+}
+
+/* The temporal types among the set's cells, bit 1 << type each. */
+static int list_set_temporal(list_set_t* s) {
+    if (s->tmask < 0) {
+        int m = 0;
+        for (int64_t i = 0; i < s->n; i++)
+            if (s->cells[i] && is_temporal(s->cells[i])) m |= 1 << -s->cells[i]->type;
+        s->tmask = m;
+    }
+    return s->tmask;
+}
+
+/* The temporal atom x as each other temporal type the set holds: `fn` is
+ * called with every such atom holding x's instant until it answers true.
+ * 1 when it did, 0 when not, -1 out of memory. */
+typedef bool (*instant_probe_fn)(list_set_t* s, ray_t* y, void* ctx);
+static int list_set_instants(list_set_t* s, ray_t* x, instant_probe_fn fn, void* ctx) {
+    static const int8_t types[3] = { RAY_DATE, RAY_TIME, RAY_TIMESTAMP };
+    int m = list_set_temporal(s) & ~(1 << -x->type);
+    for (int k = 0; k < 3; k++) {
+        if (!(m & (1 << types[k]))) continue;
+        ray_t* y = temporal_atom_as(x, types[k]);
+        if (!y) continue;
+        if (RAY_IS_ERR(y)) { ray_error_free(y); return -1; }
+        bool done = fn(s, y, ctx);
+        ray_release(y);
+        if (done) return 1;
+    }
+    return 0;
+}
+
+static bool instant_has(list_set_t* s, ray_t* y, void* ctx) {
+    (void)ctx;
+    return list_set_has(s, y, ray_key_hash(y, s->spans), true);
+}
+
+/* The first cell of the set equal to x (hash h) by atom_eq, the cell on the
+ * left, or -1: the lowest index when the cells were added in reverse. */
+static int64_t list_set_first(const list_set_t* s, ray_t* x, uint64_t h) {
+    for (uint64_t at = h & s->mask; s->head[at] >= 0; at = (at + 1) & s->mask) {
+        if (s->hash[at] != h) continue;
+        for (int64_t i = s->head[at]; i >= 0; i = s->next[i])
+            if (atom_eq(s->cells[i], x)) return i;
+        return -1;
+    }
+    return -1;
+}
+
+static bool instant_first(list_set_t* s, ray_t* y, void* ctx) {
+    int64_t* first = ctx;
+    int64_t i = list_set_first(s, y, ray_key_hash(y, s->spans));
+    if (i >= 0 && (*first < 0 || i < *first)) *first = i;
+    return false;   /* every type: the earliest cell of any of them */
+}
+
+/* Whether the set holds a cell in_atom_eq calls equal to x, x on the left:
+ * 1, 0, or -1 out of memory. */
+static int in_list_set_has(list_set_t* s, ray_t* x) {
+    if (list_set_has(s, x, ray_key_hash(x, s->spans), true)) return 1;
+    if (RAY_LIKELY(!is_temporal(x))) return 0;
+    return list_set_instants(s, x, instant_has, NULL);
+}
+
+static inline int64_t temporal_cell(ray_t* x, int64_t i) {
+    return x->type == RAY_TIMESTAMP ? ((const int64_t*)ray_data(x))[i]
+                                    : (int64_t)((const int32_t*)ray_data(x))[i];
+}
+
+/* Cell i of the temporal vector x holds an instant no value of `to` holds. */
+static bool temporal_cell_lost(ray_t* x, int64_t i, int8_t to) {
+    int64_t v = temporal_cell(x, i), q;
+    return v != (x->type == RAY_TIMESTAMP ? NULL_I64 : (int64_t)NULL_I32) &&
+           !temporal_recast(x->type, v, to, &q);
+}
+
+/* The DATE, TIME or TIMESTAMP vector x as a vector of temporal type `to`,
+ * cell by cell: the same instant, or to's null for a null and for a cell no
+ * value of `to` holds.  *lost is set when there is such a cell
+ * (temporal_cell_lost tells which). */
+static ray_t* temporal_vec_as(ray_t* x, int8_t to, bool* lost) {
+    int64_t n = x->len;
+    ray_t* r = ray_vec_new(to, n);
+    if (!r || RAY_IS_ERR(r)) return r ? r : ray_error("oom", NULL);
+    r->len = n;
+    bool nulls = false;
+    int64_t null = x->type == RAY_TIMESTAMP ? NULL_I64 : (int64_t)NULL_I32;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t v = temporal_cell(x, i), q;
+        if (!temporal_recast(x->type, v, to, &q)) {
+            if (v != null) *lost = true;
+            nulls = true;
+            q = to == RAY_TIMESTAMP ? NULL_I64 : (int64_t)NULL_I32;
+        }
+        if (to == RAY_TIMESTAMP) ((int64_t*)ray_data(r))[i] = q;
+        else ((int32_t*)ray_data(r))[i] = (int32_t)q;
+    }
+    if (nulls) r->attrs |= RAY_ATTR_HAS_NULLS;
+    return r;
 }
 
 /* Forward declaration */
@@ -4039,22 +4180,22 @@ static int in_probe_spans(ray_t* x) {
  * one probe per leaf instead of a scan.  An atom, table or dict element is
  * a leaf; a list or non-string vector recurses, as ray_in_fn does; any
  * other element takes in_row. */
-static ray_t* in_list_rows(ray_t* val, ray_t* vec, const list_set_t* s);
+static ray_t* in_list_rows(ray_t* val, ray_t* vec, list_set_t* s);
 /* A shared row list is answered once per `in` (#1627): its answer is kept
  * (the memo holds a reference) and reused wherever the list recurs. */
 static _Thread_local ray_walk_memo_t g_in_rows_memo;
-typedef struct { ray_t* val; ray_t* vec; const list_set_t* s; } in_rows_ctx_t;
+typedef struct { ray_t* val; ray_t* vec; list_set_t* s; } in_rows_ctx_t;
 static ray_t* in_rows_run(void* p) {
     in_rows_ctx_t* c = p;
     return in_list_rows(c->val, c->vec, c->s);
 }
-static ray_t* in_list_rows_shared(ray_t* val, ray_t* vec, const list_set_t* s) {
+static ray_t* in_list_rows_shared(ray_t* val, ray_t* vec, list_set_t* s) {
     if (RAY_LIKELY(val->type != RAY_LIST || !ray_wm_reused(val))) return in_list_rows(val, vec, s);
     in_rows_ctx_t c = { val, vec, s };
     /* keyed on the set's value and its span rule, not the set's address */
     return ray_wm_result(&g_in_rows_memo, val, vec, (uint64_t)(uint32_t)s->spans, in_rows_run, &c);
 }
-static ray_t* in_list_rows(ray_t* val, ray_t* vec, const list_set_t* s) {
+static ray_t* in_list_rows(ray_t* val, ray_t* vec, list_set_t* s) {
     /* A list's rows that are lists go through here again: one frame per
      * level of nesting, and a value can be nested arbitrarily deep (#1591). */
     if (RAY_UNLIKELY(ray_stack_short()))
@@ -4072,8 +4213,9 @@ static ray_t* in_list_rows(ray_t* val, ray_t* vec, const list_set_t* s) {
         ray_t* r = NULL;
         int8_t t = elem->type;
         if (t < 0 || t == RAY_TABLE || t == RAY_DICT) {
-            bool hit = list_set_has(s, elem, ray_key_hash(elem, s->spans), true);
+            int hit = in_list_set_has(s, elem);
             if (alloc) ray_release(elem);
+            if (hit < 0) { ray_release(result); return ray_error("oom", NULL); }
             if (!boxed) { out[i] = hit; continue; }
             r = make_bool(hit);
         } else {
@@ -4200,6 +4342,32 @@ static __attribute__((noinline, cold)) ray_t* in_span_pair(ray_t* val, ray_t* ve
     return r;
 }
 
+/* (in val vec) for a DATE, TIME or TIMESTAMP val against an atom or vector
+ * vec of another of those types: val re-expressed in vec's type, where a
+ * cell no value of that type holds is in no set. */
+static __attribute__((noinline, cold)) ray_t* in_temporal_pair(ray_t* val, ray_t* vec) {
+    int8_t to = ray_is_atom(vec) ? (int8_t)-vec->type : vec->type;
+    if (ray_is_atom(val)) {
+        ray_t* a = temporal_atom_as(val, to);
+        if (!a) return make_bool(0);
+        if (RAY_IS_ERR(a)) return a;
+        ray_t* r = ray_in_fn(a, vec);
+        ray_release(a);
+        return r;
+    }
+    bool lost = false;
+    ray_t* k = temporal_vec_as(val, to, &lost);
+    if (RAY_IS_ERR(k)) return k;
+    ray_t* r = ray_in_fn(k, vec);
+    ray_release(k);
+    if (lost && r && !RAY_IS_ERR(r) && r->type == RAY_BOOL) {
+        bool* out = (bool*)ray_data(r);
+        for (int64_t i = 0; i < r->len; i++)
+            if (temporal_cell_lost(val, i, to)) out[i] = false;
+    }
+    return r;
+}
+
 /* `in` maps a list's cells through here again: a shared list's answer
  * against one set is kept for the outermost call and reused (#1627). */
 static ray_t* in_fn_c(ray_t* val, ray_t* vec);
@@ -4245,6 +4413,9 @@ static ray_t* in_fn_c(ray_t* val, ray_t* vec) {
         if (flat_vec) ray_release(flat_vec);
         return r;
     }
+    if (RAY_UNLIKELY(temporal_cross(ray_is_atom(val) ? (int8_t)-val->type : val->type,
+                                    ray_is_atom(vec) ? (int8_t)-vec->type : vec->type)))
+        return in_temporal_pair(val, vec);
     /* A string column's cell, bound for one row of a query, is one value:
      * the string-in-string arm below is for a lone string literal.  So is
      * the view of a STR column's element that map hands its function
@@ -4540,7 +4711,7 @@ static ray_t* in_fn_c(ray_t* val, ray_t* vec) {
     int64_t len = ray_len(vec);
     ray_t** elems = (ray_t**)ray_data(vec);
     for (int64_t i = 0; i < len; i++) {
-        if (atom_eq(val, elems[i])) { if (_bx) ray_release(_bx); return make_bool(1); }
+        if (in_atom_eq(val, elems[i])) { if (_bx) ray_release(_bx); return make_bool(1); }
     }
     if (_bx) ray_release(_bx);
     return make_bool(0);
@@ -6555,6 +6726,34 @@ static __attribute__((noinline, cold)) ray_t* find_span_pair(ray_t* vec, ray_t* 
     return result;
 }
 
+/* (find vec val) for a DATE, TIME or TIMESTAMP haystack and an atom or
+ * vector val of another of those types: val re-expressed in vec's type,
+ * where a cell no value of that type holds is found nowhere. */
+static __attribute__((noinline, cold)) ray_t* find_temporal_pair(ray_t* vec, ray_t* val) {
+    if (ray_is_atom(val)) {
+        ray_t* a = temporal_atom_as(val, vec->type);
+        if (!a) return ray_typed_null(-RAY_I64);
+        if (RAY_IS_ERR(a)) return a;
+        ray_t* r = ray_find_fn(vec, a);
+        ray_release(a);
+        return r;
+    }
+    bool lost = false;
+    ray_t* k = temporal_vec_as(val, vec->type, &lost);
+    if (RAY_IS_ERR(k)) return k;
+    ray_t* r = ray_find_fn(vec, k);
+    ray_release(k);
+    if (lost && r && !RAY_IS_ERR(r) && r->type == RAY_I64) {
+        int64_t* out = (int64_t*)ray_data(r);
+        for (int64_t i = 0; i < r->len; i++)
+            if (temporal_cell_lost(val, i, vec->type)) {
+                out[i] = NULL_I64;
+                r->attrs |= RAY_ATTR_HAS_NULLS;
+            }
+    }
+    return r;
+}
+
 /* (find vec val) — index of first occurrence, or -1 */
 ray_t* ray_find_fn(ray_t* vec, ray_t* val) {
     if (ray_is_lazy(vec)) vec = ray_lazy_materialize(vec);
@@ -6571,6 +6770,9 @@ ray_t* ray_find_fn(ray_t* vec, ray_t* val) {
             return find_span_pair(vec, val);
         span_atom_scan = true;
     }
+    if (RAY_UNLIKELY(ray_is_vec(vec) &&
+                     temporal_cross(vec->type, ray_is_atom(val) ? (int8_t)-val->type : val->type)))
+        return find_temporal_pair(vec, val);
     /* String find: (find "hello" 'l') → index of char in string */
     if (ray_is_atom(vec) && (-vec->type) == RAY_STR && ray_is_atom(val) && val->type == -RAY_STR && ray_str_len(val) == 1) {
         const char* s = ray_str_ptr(vec);
@@ -6663,7 +6865,7 @@ ray_t* ray_find_fn(ray_t* vec, ray_t* val) {
                 for (int64_t j = 0; j < vlen; j++) {
                     if (prefix != 0 && out[j] != NULL_I64) continue;
                     int64_t i = prefix;
-                    while (i < limit && !atom_eq(cells[i], needles[j])) i++;
+                    while (i < limit && !in_atom_eq(cells[i], needles[j])) i++;
                     compared += (uint64_t)(i - prefix) + (i < limit);
                     out[j] = i < limit ? i : NULL_I64;
                     unresolved -= i < limit;
@@ -6687,22 +6889,23 @@ ray_t* ray_find_fn(ray_t* vec, ray_t* val) {
                 for (int64_t j = 0; j < vlen; j++) {
                     if (out[j] != NULL_I64) continue;
                     ray_t* needle = needles[j];
-                    uint64_t h = ray_key_hash(needle, spans);
-                    for (uint64_t at = h & set.mask; set.head[at] >= 0; at = (at + 1) & set.mask) {
-                        if (set.hash[at] != h) continue;
-                        for (int64_t i = set.head[at]; i >= 0; i = set.next[i]) {
-                            if (atom_eq(set.cells[i], needle)) { out[j] = prefix + i; break; }
-                        }
-                        break;
+                    int64_t i = list_set_first(&set, needle, ray_key_hash(needle, spans));
+                    /* a temporal needle: its earliest cell of any temporal type */
+                    if (RAY_UNLIKELY(is_temporal(needle)) &&
+                        list_set_instants(&set, needle, instant_first, &i) < 0) {
+                        list_set_destroy(&set);
+                        ray_release(result);
+                        return ray_error("oom", NULL);
                     }
-                    if (out[j] == NULL_I64) any_null = true;
+                    if (i >= 0) out[j] = prefix + i;
+                    else any_null = true;
                 }
                 list_set_destroy(&set);
             } else if (unresolved) {
                 for (int64_t j = 0; j < vlen; j++) {
                     if (out[j] != NULL_I64) continue;
                     int64_t i = prefix;
-                    while (i < vec->len && !atom_eq(cells[i], needles[j])) i++;
+                    while (i < vec->len && !in_atom_eq(cells[i], needles[j])) i++;
                     if (i < vec->len) out[j] = i;
                     else any_null = true;
                 }
@@ -6807,7 +7010,7 @@ ray_t* ray_find_fn(ray_t* vec, ray_t* val) {
     int64_t len = ray_len(vec);
     ray_t** elems = (ray_t**)ray_data(vec);
     for (int64_t i = 0; i < len; i++) {
-        if (atom_eq(elems[i], val)) { if (_bx) ray_release(_bx); return make_i64(i); }
+        if (in_atom_eq(elems[i], val)) { if (_bx) ray_release(_bx); return make_i64(i); }
     }
     if (_bx) ray_release(_bx);
     return ray_typed_null(-RAY_I64); /* 0Nl = not found */

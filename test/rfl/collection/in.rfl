@@ -170,13 +170,14 @@
 ;; duplicate needles must not double-count or change the verdict
 (in (as 'SYM ["a" "b"]) (as 'SYM ["a" "a" "a"])) -- [true false]
 
-;; ========== TEMPORAL EQUALS ONLY ITS OWN TYPE (#593 review) ==========
-;; atom_eq never matches a DATE to an int or to a TIMESTAMP, and neither do
-;; find / except or the hashset `in`.  The typed kernel compared raw
-;; payloads — day 0 matched 0i, a DATE's day count matched a TIMESTAMP's
-;; nanoseconds — so widening its gate made the answer depend on where the
-;; nulls were.  Every shape below answers the same with nulls on either
-;; side, none, or (for the hashset) both.
+;; ========== TEMPORAL AGAINST INTS AND OTHER TEMPORAL TYPES (#593 review) ==========
+;; A DATE, TIME or TIMESTAMP never meets an int, and two different temporal
+;; types meet by the instant they hold, as == compares them (the section at
+;; the end), never by raw payload.  The typed kernel compared raw payloads —
+;; day 0 matched 0i, a DATE's day count matched a TIMESTAMP's nanoseconds —
+;; so widening its gate made the answer depend on where the nulls were.
+;; Every shape below answers the same with nulls on either side, none, or
+;; (for the hashset) both.
 
 ;; temporal column, int needles: nothing matches
 (in [2000.01.01 2000.01.03] [0i 2i]) -- [false false]
@@ -191,10 +192,10 @@
 (in [0 0Nl] [2000.01.01]) -- [false false]
 (in [0 1] [2000.01.01 0Nd]) -- [false false]
 
-;; distinct temporal types never match — not even by raw payload
+;; different temporal types meet by instant, never by raw payload
 (in [2000.01.02] [2000.01.01D00:00:00.000000001]) -- [false]
-(in [2000.01.02 0Nd] [2000.01.02D00:00:00.000000000]) -- [false false]
-(in [2000.01.01D00:00:00.000000000 0Np] [2000.01.01]) -- [false false]
+(in [2000.01.02 0Nd] [2000.01.02D00:00:00.000000000]) -- [true false]
+(in [2000.01.01D00:00:00.000000000 0Np] [2000.01.01]) -- [true false]
 (in [00:00:00.001] [2000.01.01D00:00:00.000000001]) -- [false]
 
 ;; same with nulls on both sides: a date null is not an int null, as a
@@ -501,3 +502,107 @@
 (at (select {c: (sum (in "" s)) by: g from: PE}) 'c) -- [1 1 1]
 (set PE 0)
 (.sys.exec "rm -rf rf_in_str_e") -- 0
+
+;; ========== DATE, TIME AND TIMESTAMP OF DIFFERENT TYPES ==========
+;; in, not-in and find meet a DATE, TIME and TIMESTAMP of different types as
+;; == does: by the instant each holds (a DATE is midnight of its day, a TIME
+;; that many milliseconds from 2000.01.01), and a null equals a null.  Every
+;; pair of the three types is checked against == cell by cell, atom and
+;; vector, typed and list operands on either side, list sets past the hash
+;; cutoff, over an attached hash index, and inside a query.
+(set L (fn [x] (as 'LIST x)))
+;; the oracle: whether == meets a cell of A with some cell of B
+(set EQIN (fn [A B] (L (map (fn [x] (any (== x B))) (L A)))))
+(set CHKIN (fn [A B] (and (identical (L (in A B)) (EQIN A B)) (identical (L (in (L A) B)) (EQIN A B)) (identical (L (in A (L B))) (EQIN A B)) (identical (L (in (L A) (L B))) (EQIN A B)) (identical (L (map (fn [x] (in x B)) (L A))) (EQIN A B)) (identical (L (map (fn [x] (in x (L B))) (L A))) (EQIN A B)) (identical (not-in A B) (not (in A B))))))
+;; inside a query a null row is in no set and in no complement
+(set QIN (fn [A B] (and (identical (at (select {from: (table [a] (list A)) where: (in a B)}) 'a) (at A (where (and (in A B) (not (nil? A)))))) (identical (at (select {from: (table [a] (list A)) where: (not-in a B)}) 'a) (at A (where (and (not-in A B) (not (nil? A)))))) (identical (at (select {from: (table [a] (list A)) where: (in a (L B))}) 'a) (at A (where (and (in A B) (not (nil? A)))))) (identical (at (select {x: (in a B) from: (table [a] (list A))}) 'x) (and (in A B) (not (nil? A)))) (identical (select {m: (any (in a B)) from: (table [a] (list A)) by: a}) (select {m: (any k) from: (table [a k] (list A (and (in A B) (not (nil? A))))) by: a})))))
+;; over a hash index on the set (null-free), and on a null-free column in a query
+(set IXIN (fn [A B] (and (identical (in A (.idx.hash B)) (in A B)) (identical (at (select {from: (table [b] (list (.idx.hash B))) where: (in b A)}) 'b) (at B (where (in B A)))))))
+(set NONULL (fn [x] (at x (where (not (nil? x))))))
+(set ALL (fn [A B] (and (CHKIN A B) (CHKIN B A) (QIN A B) (QIN B A) (IXIN A (NONULL B)) (IXIN B (NONULL A)))))
+
+;; days, the same instants as times and timestamps, and some no other type holds
+(set D [2000.01.01 2000.01.02 2000.01.03 1999.12.31 2024.01.01 2000.01.01 0Nd])
+(set T (concat [00:00:00.000 24:00:00.000 48:00:00.000 01:00:00.000 00:00:00.001] (as 'TIME [-86400000 0N])))
+(set P [2000.01.01D00:00:00.000000000 2000.01.02D00:00:00.000000000 2000.01.01D01:00:00.000000000 1999.12.31D00:00:00.000000000 2000.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000 2000.01.01D00:00:00.001000000 0Np])
+(ALL D T) -- true
+(ALL D P) -- true
+(ALL T P) -- true
+;; past the list-set and kernel hash cutoffs
+(set D2 (take D 80))
+(set T2 (take T 80))
+(set P2 (take P 80))
+(ALL D2 P) -- true
+(ALL T2 D) -- true
+(ALL P2 T) -- true
+(ALL D2 (take P 70)) -- true
+
+;; the examples
+(== 2024.01.01 2024.01.01D00:00:00.000000000) -- true
+(in 2024.01.01 (enlist 2024.01.01D00:00:00.000000000)) -- true
+(in 2024.01.01 2024.01.01D00:00:00.000000000) -- true
+(in [2024.01.01 2024.01.03] [2024.01.01D00:00:00.000000000 2024.01.02D00:00:00.000000000]) -- [true false]
+(not-in [2024.01.01 2024.01.03] [2024.01.01D00:00:00.000000000]) -- [false true]
+(in 00:00:00.000 [2000.01.01]) -- true
+(in 2000.01.03 [48:00:00.000]) -- true
+(in [2024.01.01D00:00:00.000000001] [2024.01.01]) -- [false]
+;; a null meets a null of another temporal type, outside a query
+(in 0Nd [0Np]) -- true
+(in [0Nd 2024.01.01] [0Nt]) -- [true false]
+;; a list set holding several types: each cell meets its own instant
+(in [2000.01.02 2000.01.05] (list 1 24:00:00.000 'a)) -- [true false]
+(in (list 2000.01.02 2000.01.02D00:00:00.000000000 24:00:00.000 7) (list 2000.01.02D00:00:00.000000000)) -- [true true true false]
+;; distinct and the set operations still keep a temporal value to its own type
+(distinct (list 2024.01.02D00:00:00.000000000 2024.01.02)) -- (list 2024.01.02D00:00:00.000000000 2024.01.02)
+
+;; exact at the ends of the ranges: a date past the TIMESTAMP range is no
+;; timestamp, not the range's last one, and an instant a TIME cannot hold
+;; (past its milliseconds, or on its null's bit pattern) is no TIME
+(in 2300.01.01 (as 'TIMESTAMP [9223372036854775807])) -- false
+(in [2300.01.01 1600.01.01] (as 'TIMESTAMP [9223372036854775807 -9223372036854775807])) -- [false false]
+(in (as 'TIMESTAMP [9223372036854775807 -9223372036854775807]) [2300.01.01 1600.01.01]) -- [false false]
+(in (as 'TIMESTAMP [2147483647000000 2147483648000000 -2147483648000000]) (concat (as 'TIME [2147483647]) 0Nt)) -- [true false false]
+(in (as 'TIME [2147483647 -2147483647]) (as 'TIMESTAMP [2147483647000000 -2147483647000000])) -- [true true]
+(count (select {from: (table [p] (list (as 'TIMESTAMP [9223372036854775807 0]))) where: (in p [2300.01.01 2000.01.01])})) -- 1
+(count (select {from: (table [p] (list (.idx.hash (as 'TIMESTAMP [9223372036854775807 0])))) where: (in p [2300.01.01 2000.01.01])})) -- 1
+
+;; a partitioned table: the partition keys meet a set of another temporal
+;; type by instant, and partitions are pruned by that rule
+(.sys.exec "rm -rf rf_in_tpd rf_in_tpt") -- 0
+(.db.splayed.set "rf_in_tpd/2024.01.15/t/" (table [v] (list [1 2])))
+(.db.splayed.set "rf_in_tpd/2024.01.16/t/" (table [v] (list [3 4])))
+(set PD (.db.parted.get "rf_in_tpd/" 't))
+(at (select {from: PD where: (in date [2024.01.16D00:00:00.000000000])}) 'v) -- [3 4]
+(at (select {from: PD where: (in date [2024.01.16D00:00:00.000000001])}) 'v) -- []
+(at (select {from: PD where: (not-in date [2024.01.16D00:00:00.000000000])}) 'v) -- [1 2]
+(at (select {s: (sum v) from: PD where: (in date [2024.01.16D00:00:00.000000000])}) 's) -- [7]
+(at (select {n: (count v) from: PD where: (in date [2024.01.15D00:00:00.000000000 2024.01.16D00:00:00.000000000])}) 'n) -- [4]
+(at (select {s: (sum v) from: PD where: (not-in date [2024.01.16D00:00:00.000000000])}) 's) -- [3]
+(.db.splayed.set "rf_in_tpt/2024.01.15.00.00.00/t/" (table [v] (list [1 2])))
+(.db.splayed.set "rf_in_tpt/2024.01.16.00.00.00/t/" (table [v] (list [3 4])))
+(set PT (.db.parted.get "rf_in_tpt/" 't))
+(at (select {from: PT where: (in part [2024.01.16 2300.01.01])}) 'v) -- [3 4]
+(at (select {from: PT where: (not-in part [2024.01.16])}) 'v) -- [1 2]
+(at (select {s: (sum v) from: PT where: (in part [2024.01.16])}) 's) -- [7]
+(set PD 0)
+(set PT 0)
+(.sys.exec "rm -rf rf_in_tpd rf_in_tpt") -- 0
+
+;; zone statistics decide a set by the instants it holds, in the column's
+;; units: a saved (generation 2) column's chunk directory, and an in-memory
+;; column carrying a chunk zone (a saved column read whole), both
+;; directions, under where:, and, by:, top-K, a projection and not-in
+(.sys.exec "rm -rf rf_in_tzone") -- 0
+(set DD (+ 2024.01.01 (% (til 100000) 50)))
+(.db.splayed.set "rf_in_tzone/t/" (table [d p v] (list DD (as 'TIMESTAMP DD) (til 100000))))
+(set SZ (.db.splayed.get "rf_in_tzone/t/"))
+(set ZQ (fn [X] (list (count (at (select {from: X where: (in d [2024.01.02D00:00:00.000000000])}) 'v)) (count (at (select {from: X where: (in p [2024.01.02])}) 'v)) (count (select {from: X where: (in d [2024.01.02D00:00:00.000000000 2024.01.02D00:00:00.000000001])})) (count (at (select {from: X where: (and (in d [2024.01.02D00:00:00.000000000]) (> v 1))}) 'v)) (count (at (select {from: X where: (and (> v 1) (in p [2024.01.02]))}) 'v)) (at (select {n: (count v) from: X where: (in p [2024.01.02 2024.01.03]) by: d}) 'n) (at (select {v: v from: X where: (in d [2024.01.02D00:00:00.000000000]) asc: v take: 3}) 'v) (at (select {v: v from: X where: (in p [2024.01.02]) desc: v take: 2}) 'v) (sum (at (select {x: (in p [2024.01.02]) from: X}) 'x)) (count (at (select {from: X where: (not-in d [2024.01.02D00:00:00.000000000])}) 'v)))))
+(ZQ SZ) -- (list 2000 2000 2000 1999 1999 [2000 2000] [1 51 101] [99951 99901] 2000 98000)
+;; the columns read whole, each carrying its chunk zone
+(set SZ (.db.splayed.get "rf_in_tzone/t/"))
+(set MZ (table [d p v] (list (at SZ 'd) (at SZ 'p) (at SZ 'v))))
+(ZQ MZ) -- (list 2000 2000 2000 1999 1999 [2000 2000] [1 51 101] [99951 99901] 2000 98000)
+(ZQ (table [d p v] (list DD (as 'TIMESTAMP DD) (til 100000)))) -- (list 2000 2000 2000 1999 1999 [2000 2000] [1 51 101] [99951 99901] 2000 98000)
+(set SZ 0)
+(set MZ 0)
+(.sys.exec "rm -rf rf_in_tzone") -- 0
