@@ -46677,6 +46677,10 @@ static bool call_tests_rows_in_rows(ray_t* e, ray_t* tbl) {
  * code its lets are read from; NULL outside a helper's body. */
 static _Thread_local ray_t* g_qcng_given_params;
 static _Thread_local ray_t* g_qcng_given_body;
+/* The table of the query whose helper the walk reads, NULL when the walk
+ * did not start from a query's expression: a free name of the helper's
+ * body that is a column of it reads that column (#2047). */
+static _Thread_local ray_t* g_qcng_given_tbl;
 
 static int given_params_value(ray_t* e, int lets);
 
@@ -46704,11 +46708,11 @@ static int given_let_value(ray_t* e, int64_t id, int64_t let_id, int lets, bool*
     return r;
 }
 
-/* Is `e` a value of the helper's parameters alone: 1 when it is a
- * parameter, a name a let binds to such a value, or a call of builtins over
- * such values and values written in place that reads one; 0 when it reads
- * none; -1 when it reads any other name (a global, a column read by its
- * name) or calls a lambda. */
+/* Is `e` a value of the rows the helper reads: 1 when it is a parameter,
+ * a name a let binds to such a value, a free name that is a column of the
+ * query's table, or a call of builtins over such values and values written
+ * in place that reads one; 0 when it reads none; -1 when it reads any other
+ * name (a global) or calls a lambda. */
 static int given_params_value(ray_t* e, int lets) {
     if (!e || (e->attrs & ATTR_QUOTED)) return 0;
     if (e->type == -RAY_SYM) {
@@ -46718,7 +46722,10 @@ static int given_params_value(ray_t* e, int lets) {
         if (lets >= 8) return -1;
         bool found = false;
         int r = given_let_value(g_qcng_given_body, e->i64, ray_sym_intern("let", 3), lets, &found);
-        return found ? r : -1;
+        if (found) return r;
+        /* a free name no parameter or let hides: a column of the query's
+         * table is the rows the helper reads by its own name */
+        return g_qcng_given_tbl && tbl_has_col(g_qcng_given_tbl, e->i64) ? 1 : -1;
     }
     if (e->type != RAY_LIST) return 0;
     if (e->len == 0) return 0;
@@ -46737,9 +46744,10 @@ static int given_params_value(ray_t* e, int lets) {
 }
 
 /* In a helper's body: is `e` in, not-in or find, by the function object
- * its global head holds, of the helper's parameters in its parameters
- * (given_params_value), the columns a call gives it?  A set that reads a
- * global, a let or a value written in place is the same for every group. */
+ * its global head holds, of the rows the helper reads in the rows it reads
+ * (given_params_value): the columns a call gives it or it reads by their
+ * own names?  A set that reads a global or a value written in place is the
+ * same for every group. */
 static bool call_tests_given_set(ray_t* e) {
     if (e->len != 3 || !g_qcng_given_params) return false;
     ray_t** es = (ray_t**)ray_data(e);
@@ -47276,6 +47284,8 @@ static bool qcng_inplace(ray_t* e, ray_t* tbl, int depth, int* budget, bool verb
     ray_t* was = g_qcng_inplace_params;
     ray_t* given = g_qcng_given_params;
     ray_t* given_body = g_qcng_given_body;
+    ray_t* given_tbl = g_qcng_given_tbl;
+    if (tbl) g_qcng_given_tbl = tbl;
     g_qcng_inplace_params = ((ray_t**)ray_data(es[0]))[1];   /* not-a-table */
     g_qcng_given_params = g_qcng_inplace_params;
     g_qcng_given_body = es[0];
@@ -47285,6 +47295,7 @@ static bool qcng_inplace(ray_t* e, ray_t* tbl, int depth, int* budget, bool verb
     g_qcng_inplace_params = was;
     g_qcng_given_params = given;
     g_qcng_given_body = given_body;
+    g_qcng_given_tbl = given_tbl;
     if (hit) return true;
     for (int64_t i = 1; i < e->len; i++)
         if (query_code_needs_group(es[i], tbl, false, depth + 1, budget, verbs)) return true;
@@ -47322,7 +47333,12 @@ static bool query_code_needs_group(ray_t* e, ray_t* tbl, bool head, int depth, i
         ray_t* v = local ? ray_env_get(e->i64) : ray_env_get_global(e->i64);
         if (!v && ray_sym_is_dotted(e->i64)) v = ray_env_get(e->i64);
         /* code only: data a name holds is not walked */
-        return query_value_is_code(v) && query_code_needs_group_v(v, NULL, depth + 1, budget, verbs);
+        if (!query_value_is_code(v)) return false;
+        ray_t* given_tbl = g_qcng_given_tbl;
+        if (tbl) g_qcng_given_tbl = tbl;
+        bool r = query_code_needs_group_v(v, NULL, depth + 1, budget, verbs);
+        g_qcng_given_tbl = given_tbl;
+        return r;
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return query_code_needs_group_v(e, tbl, depth, budget, verbs);
     if (is_agg_expr(e) || call_reads_group_whole(e, tbl) || call_tests_rows_in_rows(e, tbl)) return true;
@@ -47474,9 +47490,13 @@ static bool query_helper_call_hoists(ray_t* e, ray_t* tbl, ray_t* f) {
     for (int64_t i = 1; i < e->len && !needs; i++)
         needs = (es[i]->type == -RAY_SYM || key_literal_is_fn(es[i])) &&
                 query_code_needs_group(es[i], tbl, false, 0, &budget, true);
-    if (!needs)
+    if (!needs) {
+        ray_t* given_tbl = g_qcng_given_tbl;
+        g_qcng_given_tbl = tbl;
         needs = f->type == RAY_LAMBDA ? query_code_needs_group_v(f, NULL, 0, &budget, true)
                                       : query_code_needs_group(f, NULL, false, 0, &budget, true);
+        g_qcng_given_tbl = given_tbl;
+    }
     if (needs) { g_qcng_sj = false; return false; }
     /* nor one joining a column it is given, in an `if`'s arm too (#2168) */
     return !(RAY_UNLIKELY(g_qcng_sj) && qcng_sj_of_column(e, tbl));

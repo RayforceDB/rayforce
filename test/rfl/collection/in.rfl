@@ -378,6 +378,53 @@ GWfind -- (list [1 0Nl] [0Nl 1] [0Nl 0Nl])
 (set hfs (fn [a] (find CS a)))
 (at (select {r: (hs x) from: TW by: g}) 'r) -- (at (select {r: (in x CS) from: TW by: g}) 'r)
 (at (select {r: (hfs x) from: TW by: g}) 'r) -- (at (select {r: (find CS x) from: TW by: g}) 'r)
+;; A helper given the columns that also calls a running builtin is one call
+;; per group, the direct call over the group's rows: its deltas or sums
+;; read the group's rows too, where the same body written inline runs them
+;; over the whole table
+(set hh (fn [a b] (let m (in a b)) (* m (deltas a))))
+(set hf3 (fn [a b] (let m (find a b)) (+ m (sums b))))
+(set GWhh (map (fn [k] (GW (fn [xs ws] (* (in xs ws) (deltas xs))) k)) [0 1 2]))
+(set GWhf (map (fn [k] (GW (fn [xs ws] (+ (find ws xs) (sums xs))) k)) [0 1 2]))
+GWhh -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])
+GWhf -- (list [3.5 0Nf] [0Nf 2.5] [0Nf 0Nf])
+(at (select {r: (hh x w) from: TW by: g}) 'r) -- GWhh
+(at (select {r: (sum (hh x w)) from: TW by: g}) 'r) -- (map sum GWhh)
+(at (select {r: (hf3 w x) from: TW by: g}) 'r) -- GWhf
+(at (update {r: (hh x w) from: TW by: g}) 'r) -- (raze GWhh)
+;; A helper that reads the columns by their own names, a free name no
+;; parameter or let of its body hides, is the call written in place (#2047):
+;; each group's rows, named, aliased or written in place, through a let too
+(set gz (fn [] (in x w)))
+(set gz2 (fn [] (let q 1) (in x w)))
+(set gza gz)
+(set gzn (fn [] (not-in x w)))
+(set gzf (fn [] (let q 1) (find w x)))
+(set gzl (fn [] (let c w) (in x c)))
+(at (select {r: (gz) from: TW by: g}) 'r) -- GWin
+(at (select {r: (gz2) from: TW by: g}) 'r) -- GWin
+(at (select {r: (gza) from: TW by: g}) 'r) -- GWin
+(at (select {r: ((fn [] (let q 1) (in x w))) from: TW by: g}) 'r) -- GWin
+(at (select {r: (sum (gz)) from: TW by: g}) 'r) -- (map sum GWin)
+(at (select {r: (sum (gz2)) from: TW by: g}) 'r) -- (map sum GWin)
+(at (select {r: (gzn) from: TW by: g}) 'r) -- GWnot
+(at (select {r: (gzf) from: TW by: g}) 'r) -- GWfind
+(at (select {r: (gzl) from: TW by: g}) 'r) -- GWin
+(at (select {r: (gz) from: TW by: g where: (> x 0.6)}) 'r) -- (map (fn [k] (GWk in k)) [0 1 2])
+;; a free name that is a global and no column of the table is the same set
+;; for every group: the helper keeps its whole-table call, as inline
+(set gy [1.0 3.0])
+(set gzy (fn [] (let q 1) (in x gy)))
+(set hdy (fn [] (let b (in x gy)) (* b (deltas x))))
+(at (select {r: (gzy) from: TW by: g}) 'r) -- (at (select {r: (in x gy) from: TW by: g}) 'r)
+(at (select {r: (hdy) from: TW by: g}) 'r) -- (at (select {r: (* (in x gy) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (hdy) from: TW by: g}) 'r) -- (list [0Nf 0.0] [-8.0 0.0] [2.5 0.0])
+;; a column of the same name as a global is the column the helper reads
+(set cv [1.0 3.0 7.0])
+(set gzv (fn [] (let q 1) (in x cv)))
+(set TV (table [w x g cv] (list [1.0 2.5 3.0 0.5 1.5 2.0] [2.5 9.0 1.0 0.5 3.0 7.0] [0 0 1 1 2 2] [1.0 1.0 3.0 3.0 7.0 7.0])))
+(at (select {r: (gzv) from: TV by: g}) 'r) -- (at (select {r: (in x cv) from: TV by: g}) 'r)
+(at (select {r: (gzv) from: TV by: g}) 'r) -- (list [false false] [false false] [false true])
 
 ;; Known bugs found alongside, not fixed here:
 ;; (at (select {r: (find w x) from: TW}) 'r) -- (find (at TW 'w) (at TW 'x))   ;; xfail BUG: a keyless select calls find row by row, so a haystack column of atoms raises type ("vec arg must be a list"), with or without where:, as map did before #2103
