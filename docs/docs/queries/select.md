@@ -1046,7 +1046,8 @@ group. Such a helper with control flow (`if`, `and`, `or`, `do`, `while`,
 `times`, `try`, `set`), or one that calls a lambda through `map` and its
 kin, keeps its call over the whole table, as before: a known limitation.
 An `update` with `where:` and no `by:` reads the membership over the whole
-table and writes it to the kept rows, with or without a helper beside it.
+table and writes it to the kept rows, with or without a helper beside it,
+unless an aggregate beside it makes the expression read the kept rows only.
 
 In a select without `by:`, an output that is the membership of an atom in
 an earlier output, `{a: (cs n) r: (in 2 a)}`, reads the value the select
