@@ -1029,7 +1029,9 @@ tested against a column, `(in n w)`, is one answer per row against the set
 of `w` the query reads: under `by:` each group's own `w`, in a select and an
 `update` alike, written alone or inside an aggregate, as the direct call
 over the group's rows gives it, so a value of `n` that only another group's
-`w` holds is not a member.
+`w` holds is not a member. `find` of a column's rows in a column,
+`(find w n)`, looks each row up in the same `w`: under `by:` the group's,
+an index into the group's rows.
 
 In a select without `by:`, an output that is the membership of an atom in
 an earlier output, `{a: (cs n) r: (in 2 a)}`, reads the value the select

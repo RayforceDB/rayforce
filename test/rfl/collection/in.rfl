@@ -333,11 +333,28 @@ GWin -- (list [true false] [false true] [false false])
 (at (select {r: (sum (in x w)) from: PW by: g}) 'r) -- (map sum GWin)
 (at (select {r: (not-in x w) from: SW by: g}) 'r) -- GWnot
 (at (select {r: (sum (not-in x w)) from: SW by: g}) 'r) -- (map sum GWnot)
+(at (select {r: (find w x) from: PW by: g}) 'r) -- (map (fn [k] (GW (fn [a b] (find b a)) k)) [0 1 2])
 (set PW 0)
 (set SW 0)
 (.sys.exec (concat "rm -rf " d)) -- 0
+;; find of a column's rows in a column, (find w x), alike: each group looks
+;; its x up in its own w.  The select looked x up in the whole w, giving
+;; indexes into other groups' rows ([[1 0N] [0 3] [2 0N]]).
+(set GWfind (map (fn [k] (GW (fn [a b] (find b a)) k)) [0 1 2]))
+GWfind -- (list [1 0Nl] [0Nl 1] [0Nl 0Nl])
+(at (select {r: (find w x) from: TW by: g}) 'r) -- GWfind
+(at (select {r: (find w x) s: (sum x) from: TW by: g}) 'r) -- GWfind
+(at (select {r: (sum (find w x)) from: TW by: g}) 'r) -- (map sum GWfind)
+(set hf (fn [a b] (find a b)))
+(at (select {r: (hf w x) from: TW by: g}) 'r) -- GWfind
+(at (select {r: (sum (hf w x)) from: TW by: g}) 'r) -- (map sum GWfind)
+(at (update {r: (find w x) from: TW by: g}) 'r) -- (raze GWfind)
+(at (update {r: (sum (find w x)) from: TW by: g}) 'r) -- (raze (map (fn [v] (take (sum v) (count v))) GWfind))
+(at (select {r: (find w x) from: TW by: g where: (> x 0.6)}) 'r) -- (map (fn [k] (GWk (fn [a b] (find b a)) k)) [0 1 2])
+(at (select {r: (find w x) from: TWs by: g}) 'r) -- (list [1 0Nl] [0Nl 1] [0Nl 1])
 
 ;; Known bugs found alongside, not fixed here:
+;; (at (select {r: (find w x) from: TW}) 'r) -- (find (at TW 'w) (at TW 'x))   ;; xfail BUG: a keyless select calls find row by row, so a haystack column of atoms raises type ("vec arg must be a list"), with or without where:, as map did before #2103
 ;; (at (select {c: (sum (in s (list "qq"))) from: TG by: (> n 2)}) 'c) -- [1 1]   ;; xfail BUG: an aggregate evaluated per group needs one column group key; a computed or multi-column key errors "could not resolve scalar group key symbol" (also (sum (reverse n)))
 ;; Name resolution inside a query (planned binder work), not `in` itself:
 ;; (at (select {c: (in 's (list 's)) from: TS}) 'c) -- [true]   ;; xfail BUG: a quoted symbol that names a column reads the column, here and in (== y 'y) or {c: 'y}

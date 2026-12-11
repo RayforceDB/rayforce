@@ -46641,22 +46641,39 @@ static bool call_reads_group_whole(ray_t* e, ray_t* tbl) {
     return false;
 }
 
-/* Is `e` in or not-in of a column's rows in a column, (in x w), judged by
- * the function object its head holds?  Each row is tested against the set
- * of the rows the call is given, so under by: it sees the group's rows, as
- * the direct call over them and update by: give it, not the whole column
- * split by group. */
+/* Is the head `h` the builtin find, by the function object the name holds
+ * where the query reads it (`tbl` set: a column or a local of that name
+ * hides it) or in a helper's body (`tbl` NULL: the global, which no
+ * frame's binding of the name hides)? */
+static bool head_is_find(ray_t* h, ray_t* tbl) {
+    ray_t* fn;
+    if (tbl) {
+        if (query_head_col_hides(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return false;
+        fn = ray_env_get_head(h->i64);
+    } else {
+        fn = ray_env_get_global(h->i64);
+        if (fn && __VM && __VM->scope_depth > __VM->scope_base && ray_env_get(h->i64) != fn) return false;
+    }
+    return fn && fn->type == RAY_BINARY && (ray_binary_fn)(uintptr_t)fn->i64 == ray_find_fn;
+}
+
+/* Is `e` in or not-in of a column's rows in a column, (in x w), or find of
+ * a column's rows in a column, (find w x), judged by the function object
+ * its head holds?  Each row is looked up in the rows the call is given, so
+ * under by: it sees the group's rows, as the direct call over them and
+ * update by: give it, not the whole column split by group. */
 static bool call_tests_rows_in_rows(ray_t* e, ray_t* tbl) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 3 || !tbl) return false;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
-    return h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) &&
-           ((in_atom_gate_mask() >> ((uint64_t)h->i64 & 63)) & 1) && in_atom_head_fn(h, tbl) &&
-           expr_refs_row_column(es[1], tbl) && expr_refs_row_column(es[2], tbl);
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+    bool member = ((in_atom_gate_mask() >> ((uint64_t)h->i64 & 63)) & 1) && in_atom_head_fn(h, tbl);
+    return (member || head_is_find(h, tbl)) && expr_refs_row_column(es[1], tbl) &&
+           expr_refs_row_column(es[2], tbl);
 }
 
-/* In a helper's body: is `e` in or not-in, by the function object its
- * global head holds, of a name or a call in a name or a call, a value
+/* In a helper's body: is `e` in, not-in or find, by the function object
+ * its global head holds, of a name or a call in a name or a call, values
  * that may be a column's rows given to the helper? */
 static bool call_tests_given_set(ray_t* e) {
     if (e->len != 3) return false;
@@ -46664,8 +46681,10 @@ static bool call_tests_given_set(ray_t* e) {
     for (int k = 1; k < 3; k++)
         if (!es[k] || (es[k]->attrs & ATTR_QUOTED) || (es[k]->type != -RAY_SYM && es[k]->type != RAY_LIST))
             return false;
-    return es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) &&
-           ((in_atom_gate_mask() >> ((uint64_t)es[0]->i64 & 63)) & 1) && in_atom_head_fn_any(es[0]);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+    return (((in_atom_gate_mask() >> ((uint64_t)h->i64 & 63)) & 1) && in_atom_head_fn_any(h)) ||
+           head_is_find(h, NULL);
 }
 
 /* call_tests_rows_in_rows anywhere in `e`: its calls' arguments, not a
