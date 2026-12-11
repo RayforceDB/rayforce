@@ -129,8 +129,18 @@ output read row by row the select gives the `update`'s value on every row
 ([#2512](https://github.com/RayforceDB/rayforce/issues/2512)). What counts as
 an effect is any call not known to have none, such as a nested query, `eval`,
 `rand` or a `map` of a helper. The direct call counts the one value: `1`. Inside
-arithmetic or under `by:`, such an output with an effect counts the one
-value once, in a select and an `update` alike. An `if` with a condition per
+arithmetic, in a select and an `update` alike, and under `by:` in a select,
+such an output with an effect counts the one value once. Under `by:` in an
+`update`, an aggregate of such an `if`, whose tests read a column and have no
+effect, with the effect in an arm's `do` before its last form, answers as the
+same `if` without the effect, each group's rows and types included:
+`(count (if (> (count v) 9) (do (set n 1) v) 0))` by a key of two groups of
+two rows is `[2 2 2 2]`. Each group's value is made first, and the effect
+then runs once in each group that takes that arm
+([#2563](https://github.com/RayforceDB/rayforce/issues/2563)). Where the same
+output without the effect raises, as over arms with no common type
+([#2680](https://github.com/RayforceDB/rayforce/issues/2680)), the output
+with the effect reads as before. An `if` with a condition per
 row still needs a common type for its own arms: in the arm taken it raises as
 above, in the arm not taken it is not run, and around such an `if` it raises
 when that `if` gives the other type. Under `where:`, an arm written as a
