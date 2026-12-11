@@ -33,6 +33,7 @@
 #include "ops/idxop.h"
 #include "ops/ops.h"   /* RAY_IS_PARTED */
 #include "lang/format.h"  /* ray_type_name */
+#include <stddef.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -1275,6 +1276,25 @@ void ray_vec_set_null(ray_t* vec, int64_t idx, bool is_null) {
  * shared block).  Deep-copy the pool when rc > 1.
  * -------------------------------------------------------------------------- */
 
+/* A shared pool's header and its first `bytes` of data into the fresh
+ * block `np`, copied around the pool's rc word, never through it: the
+ * pool's other holders, on other threads, move its count atomically while
+ * this copy runs, and a plain read of it is a data race (#2625, as
+ * ray_alloc_copy since #2620).  mmod and order stay np's own (allocator
+ * metadata); the caller sets np's count. */
+static void str_pool_copy_into(ray_t* np, const ray_t* pool, size_t bytes) {
+    memcpy(np->aux, pool->aux, sizeof np->aux);
+    np->type  = pool->type;
+    np->attrs = pool->attrs;
+    _Static_assert(offsetof(ray_t, mmod) == sizeof(((ray_t*)0)->aux) &&
+                   offsetof(ray_t, rc) == offsetof(ray_t, attrs) + 1 &&
+                   offsetof(ray_t, len) == offsetof(ray_t, rc) + sizeof(uint32_t) &&
+                   offsetof(ray_t, data) == offsetof(ray_t, len) + sizeof(int64_t),
+                   "the header copy skips exactly mmod, order and rc");
+    memcpy((char*)np + offsetof(ray_t, len), (const char*)pool + offsetof(ray_t, len),
+           sizeof np->len + bytes);
+}
+
 static ray_t* str_pool_cow(ray_t* vec) {
     if (!vec->str_pool || RAY_IS_ERR(vec->str_pool)) return vec;
     uint32_t pool_rc = ray_atomic_load(&vec->str_pool->rc);
@@ -1289,11 +1309,7 @@ static ray_t* str_pool_cow(ray_t* vec) {
     size_t copy_bytes = (size_t)vec->str_pool->len;
     if (copy_bytes > pool_data_size) copy_bytes = pool_data_size;
 
-    uint8_t saved_order = new_pool->order;
-    uint8_t saved_mmod  = new_pool->mmod;
-    memcpy(new_pool, vec->str_pool, 32 + copy_bytes);
-    new_pool->order = saved_order;
-    new_pool->mmod  = saved_mmod;
+    str_pool_copy_into(new_pool, vec->str_pool, copy_bytes);
     ray_atomic_store(&new_pool->rc, 1);
 
     /* A mapped pool is the column's only route to the shared region's
@@ -1425,10 +1441,7 @@ ray_t* ray_str_vec_reserve(ray_t* vec, size_t len) {
         if (size < need) size = need;
         ray_t* np = ray_alloc(size);
         if (!np || RAY_IS_ERR(np)) goto fail_oom;
-        uint8_t saved_order = np->order, saved_mmod = np->mmod;
-        memcpy(np, pool, 32 + (size_t)used);
-        np->order = saved_order;
-        np->mmod  = saved_mmod;
+        str_pool_copy_into(np, pool, (size_t)used);
         ray_atomic_store(&np->rc, 1);
         if (pool->mmod == 3 && vec->mmod == 1) ray_file_map_register(vec, pool->file_map);
         ray_release(pool);

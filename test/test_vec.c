@@ -3572,7 +3572,60 @@ static test_result_t test_vec_concat_alloc_fail(void) {
 }
 #endif
 
+
+/* Two threads that each write to their own copy of one shared STR vector
+ * copy its shared string pool at once (append, set, reserve): neither copy
+ * reads the pool's refcount, which the other thread moves atomically
+ * (#2625; ThreadSanitizer reported the read), and the shared vector keeps
+ * its strings. */
+typedef struct { ray_t* v; _Atomic int* go; int mode; bool ok; } pool_cow_thr_t;
+static void pool_cow_thread(void* raw) {
+    pool_cow_thr_t* t = raw;
+    ray_rc_sync = true;                                 /* shared objects: atomic counts, as a worker */
+    atomic_fetch_add(t->go, 1);
+    while (atomic_load(t->go) < 2) { }
+    t->ok = true;
+    for (int i = 0; i < 200 && t->ok; i++) {
+        ray_retain(t->v);
+        ray_t* w = t->mode == 2 ? ray_str_vec_reserve(t->v, 4096)
+                 : t->mode == 1 ? ray_str_vec_set(t->v, 0, "a string longer than inline", 27)
+                                : ray_str_vec_append(t->v, "another string longer than inline", 33);
+        if (!w || RAY_IS_ERR(w)) { t->ok = false; if (w) ray_error_free(w); ray_release(t->v); continue; }
+        size_t n = 0;
+        const char* s0 = ray_str_vec_get(w, 0, &n);
+        if (t->mode == 1) t->ok = s0 && n == 27 && memcmp(s0, "a string longer than inline", 27) == 0;
+        else t->ok = s0 && n == 30 && memcmp(s0, "a pooled string of some length", 30) == 0;
+        ray_release(w);
+    }
+    ray_heap_abandon();
+}
+static test_result_t test_str_pool_cow_concurrent(void) {
+    ray_t* v = ray_vec_new(RAY_STR, 4);
+    for (int i = 0; i < 4; i++) v = ray_str_vec_append(v, "a pooled string of some length", 30);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(v));
+    TEST_ASSERT_TRUE(v->str_pool != NULL);
+    for (int mode = 0; mode < 3; mode++) {
+        _Atomic int go = 0;
+        pool_cow_thr_t t[2]; ray_thread_t th[2];
+        for (int k = 0; k < 2; k++) {
+            t[k] = (pool_cow_thr_t){ .v = v, .go = &go, .mode = mode, .ok = false };
+            TEST_ASSERT_EQ_I(ray_thread_create(&th[k], pool_cow_thread, &t[k]), RAY_OK);
+        }
+        for (int k = 0; k < 2; k++) ray_thread_join(th[k]);
+        TEST_ASSERT_TRUE(t[0].ok && t[1].ok);
+    }
+    TEST_ASSERT_EQ_I(v->len, 4);
+    for (int64_t i = 0; i < 4; i++) {
+        size_t n = 0;
+        const char* s = ray_str_vec_get(v, i, &n);
+        TEST_ASSERT_TRUE(s && n == 30 && memcmp(s, "a pooled string of some length", 30) == 0);
+    }
+    ray_release(v);
+    PASS();
+}
+
 const test_entry_t vec_entries[] = {
+    { "vec/str_pool_cow_concurrent", test_str_pool_cow_concurrent, vec_setup, vec_teardown },
     { "vec/cast_unflagged_i32_temporal", test_cast_unflagged_i32_temporal, vec_setup, vec_teardown },
     { "vec/grow_ordinary_cow_modes", test_vec_grow_ordinary_cow_modes, vec_setup, vec_teardown },
     { "vec/grow_slice_isolation", test_vec_grow_slice_isolation, vec_setup, vec_teardown },
