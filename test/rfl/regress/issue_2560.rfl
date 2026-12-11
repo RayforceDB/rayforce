@@ -47,7 +47,9 @@
 
 ;; a lambda written in place and inlined is read as its inlined text, whose
 ;; dotted read of a table column is a vector as long as the table beside
-;; the column: read as a column, as the direct call reads it (#2643)
+;; the column: read as a column, as the direct call reads it (#2643); one
+;; whose dotted name reads a let of its body is called, as the named helper
+;; is (#2637)
 (at (select {r: ((fn [zz] (+ zz T2.a)) v) from: t}) 'r) -- [11 22 33 44]
 (at (select {r: ((fn [zz] (let q T2) (+ zz q.a)) v) from: t}) 'r) -- [11 22 33 44]
 ;; a parameter named like the member is not inlined: called once, as the
