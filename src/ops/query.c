@@ -41989,6 +41989,16 @@ static __attribute__((noinline, cold)) ray_t* in_post_take(in_atom_ctx_t* x, ray
     return ph;
 }
 
+/* Is the atom `v` a null for a membership in `col`, which is then false
+ * for in and not-in alike?  A string's "" is a value against a STR or a
+ * LIST column, whatever its other cells hold, as the bare `in` reads it;
+ * it is the null of every other column, as ' is of a SYM one. */
+static bool in_atom_null_for(ray_t* v, ray_t* col) {
+    if (!RAY_ATOM_IS_NULL(v)) return false;
+    if (v->type != -RAY_STR) return true;
+    return col->type != RAY_STR && col->type != RAY_LIST;
+}
+
 /* The result `r` of the select with each membership taken by in_post_take
  * written in: the membership of its atom in the column the select gave the
  * earlier output.  Consumes `r`; frees the set's atoms. */
@@ -42009,7 +42019,8 @@ static __attribute__((noinline, cold)) ray_t* in_post_apply(ray_t* r, in_post_t*
             r = ray_error("domain", "select: an output a membership reads is missing");
             break;
         }
-        ray_t* m = p->neg[k] ? ray_not_in_fn(p->v[k], col) : ray_in_fn(p->v[k], col);
+        ray_t* m = in_atom_null_for(p->v[k], col) ? make_bool(0)
+                 : p->neg[k] ? ray_not_in_fn(p->v[k], col) : ray_in_fn(p->v[k], col);
         if (m && !RAY_IS_ERR(m) && ray_is_lazy(m)) m = ray_lazy_materialize(m);
         if (!m || RAY_IS_ERR(m)) { ray_release(r); r = m ? m : ray_error("oom", NULL); break; }
         int64_t nr = ray_table_nrows(r);
@@ -42050,8 +42061,9 @@ static __attribute__((noinline, cold)) ray_t* in_post_apply(ray_t* r, in_post_t*
 static ray_t* in_atom_member(in_atom_ctx_t* x, ray_t* (*mf)(ray_t*, ray_t*), ray_t* v, ray_t* c, int64_t upto) {
     bool alias = expr_names_output(c, x->keys, IN_NAMES_DEPTH);
     if (alias && x->update) return NULL;
-    /* in a query, a null atom is a member of no column, nor its negation */
-    if (RAY_ATOM_IS_NULL(v)) return make_bool(0);
+    /* in a query, a null atom is a member of no column, nor its negation;
+     * a string's "" is decided by the column it meets (in_atom_null_for) */
+    if (v->type != -RAY_STR && RAY_ATOM_IS_NULL(v)) return make_bool(0);
     if (alias && g_in_post && x->top) {
         ray_t* ph = in_post_take(x, mf, v, c, upto);
         if (ph) return ph;
@@ -42104,7 +42116,9 @@ static ray_t* in_atom_member(in_atom_ctx_t* x, ray_t* (*mf)(ray_t*, ray_t*), ray
     if (!r || RAY_IS_ERR(r)) return r ? r : ray_error("oom", NULL);
     ray_t* rows = ray_table_col(r, hid);
     ray_t* b = NULL;
-    if (rows && !RAY_IS_ERR(rows)) {
+    if (rows && !RAY_IS_ERR(rows) && in_atom_null_for(v, rows)) {
+        b = make_bool(0);
+    } else if (rows && !RAY_IS_ERR(rows)) {
         if (ray_env_push_query_scope() == RAY_OK) {
             b = mf(v, rows);
             ray_env_pop_scope();

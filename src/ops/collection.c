@@ -4566,6 +4566,12 @@ static ray_t* membership_not_c(ray_t* r) {
     return out;
 }
 
+/* A set a string can be a member of: a string vector or atom, or a list,
+ * whatever its other cells hold. */
+static bool in_set_of_strings(ray_t* vec) {
+    return vec->type == RAY_STR || vec->type == -RAY_STR || vec->type == RAY_LIST;
+}
+
 static ray_t* eval_membership(ray_t* val, ray_t* vec, bool negate) {
     bool query = ray_env_query_scope_above(0);
     if (query && (RAY_IS_PARTED(val->type) || val->type == RAY_MAPCOMMON)) {
@@ -4612,20 +4618,28 @@ static ray_t* eval_membership(ray_t* val, ray_t* vec, bool negate) {
         return ray_vec_new(RAY_BOOL, 0);
     ray_t* r = ray_in_fn(val, vec);
     if (!r || RAY_IS_ERR(r)) return r;
-    if (query && ray_is_atom(val) && RAY_ATOM_IS_NULL(val)) {
+    /* A null row is in no set and not-in none.  A string's "" is a value,
+     * answered as the bare `in` and == answer it, when it is a string
+     * column's cell or meets strings or a list; against another column it
+     * is that column's null, as ' is a SYM one's. */
+    if (query && ray_is_atom(val) && RAY_ATOM_IS_NULL(val) &&
+        !(val->type == -RAY_STR && ((val->attrs & (RAY_ATTR_STR_CELL | RAY_ATTR_STR_COLCELL)) ||
+                                    in_set_of_strings(vec)))) {
         ray_release(r);
         return make_bool(0);
     }
     if (r->type == RAY_BOOL) {
         uint8_t* out = (uint8_t*)ray_data(r);
+        bool mask = query && !ray_is_atom(val) && val->type != RAY_STR;
         for (int64_t i = 0; i < r->len; i++) {
             if (negate) out[i] = (uint8_t)!out[i];
-            if (query && !ray_is_atom(val)) {
+            if (mask) {
                 static const uint8_t zero_guid[16] = {0};
+                ray_t* cell = val->type == RAY_LIST ? ((ray_t**)ray_data(val))[i] : NULL;
                 bool is_null = val->type == RAY_GUID
                     ? memcmp((const uint8_t*)ray_data(val) + i * 16, zero_guid, 16) == 0
-                    : val->type == RAY_LIST
-                    ? RAY_ATOM_IS_NULL(((ray_t**)ray_data(val))[i])
+                    : cell
+                    ? cell->type != -RAY_STR && RAY_ATOM_IS_NULL(cell)
                     : ray_vec_is_null(val, i);
                 if (is_null) out[i] = 0;
             }

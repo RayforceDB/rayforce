@@ -1592,9 +1592,15 @@ static ray_t* exec_in_general_fallback(ray_t* col, ray_t* set, bool negate,
             for (int64_t i = 0; i < r->len; i++) b[i] = (uint8_t)!b[i];
 
         /* Mask after inversion: null rows must remain false for both IN and
-         * NOT_IN, while the underlying membership helper may match null. */
+         * NOT_IN, while the underlying membership helper may match null.
+         * A string's "" is a value here, as for the bare `in` and for ==:
+         * its rows keep the helper's answer.  A "" atom against a column of
+         * another type is that column's null, a member of neither. */
         if (ray_is_atom(col)) {
-            if (RAY_ATOM_IS_NULL(col)) b[0] = 0;
+            int8_t sb = RAY_IS_PARTED(set->type) ? (int8_t)RAY_PARTED_BASETYPE(set->type) : set->type;
+            if (RAY_ATOM_IS_NULL(col) && !(col->type == -RAY_STR && sb == RAY_STR)) b[0] = 0;
+        } else if (input->type == RAY_STR) {
+            /* no null rows to mask */
         } else if (input->type == RAY_GUID) {
             /* GUID nulls are all-zero cells; older table construction paths
              * may omit HAS_NULLS even though the sentinel is present. */

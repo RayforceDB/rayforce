@@ -115,4 +115,6 @@
 (count ts) -- 5
 (count tsr) -- 4
 (get (insert ts (dict [n] (list 7))) 's) -- ["p" "qq" "" "x" "" ""]
-(count (select {from: ts where: (in s ["" "x"])})) -- 1
+;; and an appended "" is a value `in` matches, as the bare `in` does
+(count (select {from: ts where: (in s ["" "x"])})) -- (sum (in (get ts 's) ["" "x"]))
+(count (select {from: ts where: (in s ["" "x"])})) -- 3

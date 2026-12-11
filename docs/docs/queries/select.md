@@ -968,7 +968,8 @@ is among the column's values. As an output of a keyless `select` or of an
 written. With a `where:` the membership is taken over the rows the `where:`
 keeps, as `(sum n)` reads them, and spread over those rows; `update` writes
 it to those rows. `not-in` follows the same rule, and a null atom is a
-member of no column for both. Over a table whose `n` is `[1 2 3]` and `w`
+member of no column for both; `""` against a STR column is a value, not a
+null, and is a member when the column holds it. Over a table whose `n` is `[1 2 3]` and `w`
 is `[2 9 9]`:
 
 ```lisp
