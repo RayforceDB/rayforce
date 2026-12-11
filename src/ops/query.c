@@ -5666,8 +5666,9 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                 int8_t arg_t = dag_operand_type(g, arg);   /* the partition key's values */
                 if (arg_t > 0 && !agg_type_admitted(agg_op, arg_t))
                     return NULL;
-                if (!agg_list_on_dag(agg_op) && agg_arg_is_list_col(elems[1], g->table))
-                    return NULL;   /* #1283: the builtin sums or raises */
+                if (!agg_list_on_dag(agg_op) &&
+                    (elems[1]->type == RAY_LIST ? if_branch_is_list_shift(g, arg) : agg_arg_is_list_col(elems[1], g->table)))
+                    return NULL;   /* #1283, #2424: the builtin sums or raises */
                 switch (agg_op) {
                     case OP_SUM:         return ray_sum(g, arg);
                     case OP_AVG:         return ray_avg(g, arg);
@@ -13029,13 +13030,67 @@ void ray_group_dag_probe_fail_set_for_test(int invocation) {
  * A probe failure must not select the whole-column fallback. */
 static int8_t tbl_col_base_type(ray_t* tbl, int64_t sym);   /* defined below */
 
-/* Whether an aggregate's argument is a LIST column that an aggregate other
- * than count/first/last would read as numbers (#1283).  Only a column
- * reference counts: RAY_LIST is type 0, which dag_operand_type also gives
- * for a type it cannot tell, such as an unknown name. */
+/* Has `tbl` a LIST column?  The slots as stored, read inline from the
+ * table's {schema, cols}; a LIST is never encoded. */
+static bool tbl_has_list_col(ray_t* tbl) {
+    ray_t* cols = ((ray_t**)tbl->data)[1];   /* not-a-table */
+    for (int64_t c = 0, nc = cols ? cols->len : 0; c < nc; c++) {
+        ray_t* col = ((ray_t**)cols->data)[c];
+        if (col && (col->type == RAY_LIST || (RAY_IS_PARTED(col->type) && RAY_PARTED_BASETYPE(col->type) == RAY_LIST)))
+            return true;
+    }
+    return false;
+}
+
+/* May `e` call lag or lead: does it, or the body of a lambda it holds or
+ * names, name one, by the function the name holds?  A closure, whose
+ * captures may, and more than `left` parts are yes. */
+static bool expr_may_shift(ray_t* e, int* left) {
+    if (!e || (e->attrs & ATTR_QUOTED)) return false;
+    if (--*left < 0) return true;
+    ray_t* f = e;
+    if (e->type == -RAY_SYM) {
+        f = ray_env_get_head(e->i64);
+        if (!f) return false;
+        if (f->type == RAY_VARY) return (ray_vary_fn)(uintptr_t)f->i64 == ray_lag_fn ||
+                                        (ray_vary_fn)(uintptr_t)f->i64 == ray_lead_fn;
+    }
+    if (f->type == RAY_LAMBDA) return LAMBDA_CLOSURE(f) || expr_may_shift(LAMBDA_BODY(f), left);
+    if (e->type != RAY_LIST) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++)
+        if (expr_may_shift(es[i], left)) return true;
+    return false;
+}
+
+/* Does the call `arg` plan as a lag or lead of a LIST column, which gives
+ * the column's cells in other rows (#2424)?  Told from the plan, so a
+ * helper or an alias is what it does.  Planning runs no code. */
+static __attribute__((noinline, cold)) bool agg_arg_shifts_list(ray_t* arg, ray_t* tbl) {
+    int left = 1024;
+    if (!expr_may_shift(arg, &left)) return false;
+    ray_graph_t* g = ray_graph_new(tbl);
+    if (!g) { g_plan_oom = true; return false; }
+    ray_op_t* op = compile_agg_arg_dag(g, arg);
+    bool shifts = op && if_branch_is_list_shift(g, op);
+    ray_t* err = graph_take_compile_err(g);
+    if (err) {
+        if (strcmp(ray_err_code(err), "oom") == 0) g_plan_oom = true;
+        ray_error_free(err);
+    }
+    ray_graph_free(g);
+    return shifts;
+}
+
+/* Whether an aggregate's argument is a LIST column, or a lag or lead of
+ * one, that an aggregate other than count/first/last would read as numbers
+ * (#1283, #2424).  Only a column reference counts: RAY_LIST is type 0,
+ * which dag_operand_type also gives for a type it cannot tell, such as an
+ * unknown name. */
 static bool agg_arg_is_list_col(ray_t* arg, ray_t* tbl) {
-    return arg && arg->type == -RAY_SYM && !(arg->attrs & ATTR_QUOTED) &&
-           tbl && tbl->type == RAY_TABLE && tbl_has_col(tbl, arg->i64) &&
+    if (!arg || (arg->attrs & ATTR_QUOTED) || !tbl || tbl->type != RAY_TABLE) return false;
+    if (arg->type == RAY_LIST) return RAY_UNLIKELY(tbl_has_list_col(tbl)) && agg_arg_shifts_list(arg, tbl);
+    return arg->type == -RAY_SYM && tbl_has_col(tbl, arg->i64) &&
            tbl_col_base_type(tbl, arg->i64) == RAY_LIST;
 }
 
@@ -47862,20 +47917,26 @@ static ray_t* query_hoist_running(ray_t* e, run_hoist_t* h, int depth) {
     return out;
 }
 
-/* Is the call `e`, its head the builtin itself, a lag or lead with a row
- * count, or a lag or lead of one?  Over a LIST column it gives the column's
- * cells in other rows, one per row.  A call of one argument alone is the
- * planner's, or is left where it stands (#2251). */
-static bool query_call_shifts_by(ray_t* e) {
-    while (e && e->type == RAY_LIST && !(e->attrs & ATTR_QUOTED) && e->len >= 2) {
-        ray_t** es = (ray_t**)ray_data(e);
-        ray_t* h = es[0];
-        ray_t* fn = h && h->type == -RAY_SYM ? ray_env_get_head(h->i64) : NULL;
-        if (!fn || fn->type != RAY_VARY || ((ray_vary_fn)(uintptr_t)fn->i64 != ray_lag_fn &&
-                                            (ray_vary_fn)(uintptr_t)fn->i64 != ray_lead_fn)) return false;
-        if (e->len == 3) return true;
-        e = es[1];
-    }
+/* Is the call `e`, its head the builtin itself, a lag or a lead?  Over a
+ * LIST column it gives the column's cells in other rows, one per row. */
+static bool query_call_shifts(ray_t* e) {
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    ray_t* fn = h && h->type == -RAY_SYM ? ray_env_get_head(h->i64) : NULL;
+    return fn && fn->type == RAY_VARY && ((ray_vary_fn)(uintptr_t)fn->i64 == ray_lag_fn ||
+                                          (ray_vary_fn)(uintptr_t)fn->i64 == ray_lead_fn);
+}
+
+/* Does `e` hold the call `c` in an arm that a BOOL literal condition of an
+ * `if` rules out?  `out`: `e` itself is in one.  Such a call is never read,
+ * and the plan takes the other arm as it stands (#2251). */
+static bool query_call_ruled_out(ray_t* e, ray_t* c, ray_t* tbl, bool out) {
+    if (e == c) return out;
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    int64_t dead = 0;
+    if (e->len == 4 && es[1] && es[1]->type == -RAY_BOOL && rw_if_kind(e, tbl)) dead = es[1]->b8 ? 3 : 2;
+    for (int64_t i = 0; i < e->len; i++)
+        if (query_call_ruled_out(es[i], c, tbl, out || (dead && i == dead))) return true;
     return false;
 }
 
@@ -48037,8 +48098,11 @@ static ray_t* select_plan_running_where(ray_t* dict, ray_t* tbl, bool grouped, u
             }
             first[ncols] = h.calls[j];
             cols[ncols] = NULL;
+            bool ruled_out = false;
+            for (int64_t i = 0; col && col->type == RAY_LIST && i < nd && !ruled_out; i++)
+                ruled_out = query_call_ruled_out(xs[i], h.calls[j], tbl, false);
             if (col && !RAY_IS_ERR(col) && col->len == nrows &&
-                (col->type == RAY_LIST ? query_call_shifts_by(h.calls[j]) : ray_is_vec(col))) {
+                (col->type == RAY_LIST ? query_call_shifts(h.calls[j]) && !ruled_out : ray_is_vec(col))) {
                 cols[ncols++] = col;
                 continue;
             }
@@ -48861,7 +48925,7 @@ static bool select_grouped_running_needed(ray_t* dict, ray_t* tbl, ray_t* by_exp
             bool dag = !run;
             if (run && is_agg_expr(x) && is_group_dag_agg_expr(x, tbl)) {
                 ray_t** xe = (ray_t**)ray_data(x);
-                dag = true;
+                dag = !agg_reads_list_col(x, tbl);   /* the builtins aggregate a LIST (#2424) */
                 for (int64_t a = 1; a < x->len && dag; a++)
                     dag = select_agg_arg_group_local(xe[a], tbl, true);
             }
