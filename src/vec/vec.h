@@ -115,6 +115,11 @@ ray_err_t ray_str_pool_reserve(ray_t** pool, size_t len, int64_t* off);
  * the caller keeps vec as it was. */
 ray_t* ray_str_vec_reserve(ray_t* vec, size_t len);
 
+/* v[0] ++ ... ++ v[n-1] (n >= 2) in one pass: the result of folding
+ * ray_vec_concat over them left to right, each vector copied once.  Borrows
+ * the vectors; an owned new vector or an error. */
+ray_t* ray_vec_concat_n(ray_t* const* v, int64_t n);
+
 /* Copy null bits from src to dst (sentinel-based). dst and src must have
  * the same length. Internal helper. */
 ray_err_t ray_vec_copy_nulls(ray_t* dst, const ray_t* src);

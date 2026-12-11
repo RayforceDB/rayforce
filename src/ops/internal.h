@@ -2275,6 +2275,8 @@ bool ray_group_expr_rowlocal_ok(ray_graph_t* g, uint32_t root_id);
  * per-column concat; vectors: direct concat).  Returns an OWNED result.
  * Defined in exec.c; consumed by the streaming parted asof path in query.c. */
 ray_t* ray_result_merge(ray_t* accum, ray_t* partial);
+/* The same over parts[0..n) in order, each part copied once (exec.c). */
+ray_t* ray_result_merge_n(ray_t* const* parts, int64_t n);
 
 /* Slice-group fusion probe (exec.c): arm g's slice-group hint instead of
  * executing the WHERE filter when its predicate is exactly in/eq on the

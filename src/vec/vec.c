@@ -867,6 +867,207 @@ ray_t* ray_vec_concat(ray_t* a, ray_t* b) {
 }
 
 /* --------------------------------------------------------------------------
+ * ray_vec_concat_n — v[0] ++ v[1] ++ ... ++ v[n-1] in one pass
+ *
+ * The result of folding ray_vec_concat left to right over the n >= 2
+ * vectors, with each vector's cells copied once into an output sized up
+ * front; the fold copied its running result again at every step, n^2 / 2
+ * copies of the cells for n vectors.  Everything the fold decides step by
+ * step is decided here over all of them: the type check, the SYM width (the
+ * first of the widest) and domain (the common one, else runtime ids through
+ * each domain's lookup table), the STR pool (each vector's pool after the
+ * ones before it), and the null marks (see below).  Borrows the vectors.
+ * -------------------------------------------------------------------------- */
+
+ray_t* ray_vec_concat_n(ray_t* const* v, int64_t n) {
+    ray_t* a = v[0];
+    for (int64_t k = 1; k < n; k++)
+        if (v[k]->type != a->type)
+            return ray_error("type", "concat: operands must have matching type, got %s and %s", ray_type_name(a->type), ray_type_name(v[k]->type));
+    if (RAY_IS_PARTED(a->type) || a->type == RAY_MAPCOMMON)
+        return ray_error("type", "concat: %s is a parted column and cannot be concatenated; read the table into memory first",
+                         ray_type_name(a->type));
+
+    int64_t total_len = 0;
+    for (int64_t k = 0; k < n; k++) {
+        int64_t t = total_len + v[k]->len;
+        if (t < total_len) return ray_error("oom", NULL);
+        total_len = t;
+    }
+
+    if (a->type == RAY_STR) {
+        int64_t total_pool = 0;
+        for (int64_t k = 0; k < n; k++) {
+            ray_t* owner = (v[k]->attrs & RAY_ATTR_SLICE) ? v[k]->slice_parent : v[k];
+            total_pool += owner->str_pool ? owner->str_pool->len : 0;
+            if (k > 0 && total_pool > (int64_t)UINT32_MAX)
+                return ray_error("range", "concat: merged str pool exceeds %lld bytes, got %lld", (long long)UINT32_MAX, (long long)total_pool);
+        }
+        ray_t* result = ray_vec_new(RAY_STR, total_len);
+        if (!result || RAY_IS_ERR(result)) return result;
+        result->len = total_len;
+        if (total_pool > 0) {
+            result->str_pool = ray_alloc((size_t)total_pool);
+            if (!result->str_pool || RAY_IS_ERR(result->str_pool)) {
+                result->str_pool = NULL;
+                ray_release(result);
+                return ray_error("oom", NULL);
+            }
+            result->str_pool->type = RAY_U8;
+            result->str_pool->len = total_pool;
+        }
+        ray_str_t* dst = (ray_str_t*)ray_data(result);
+        char* pool_dst = total_pool > 0 ? (char*)ray_data(result->str_pool) : NULL;
+        int64_t row = 0, pool_at = 0;
+        bool nulls = false;
+        for (int64_t k = 0; k < n; k++) {
+            ray_t* b = v[k];
+            const ray_str_t* elems = (b->attrs & RAY_ATTR_SLICE)
+                ? &((const ray_str_t*)ray_data(b->slice_parent))[b->slice_offset]
+                : (const ray_str_t*)ray_data(b);
+            ray_t* owner = (b->attrs & RAY_ATTR_SLICE) ? b->slice_parent : b;
+            int64_t psz = owner->str_pool ? owner->str_pool->len : 0;
+            if (psz > 0) memcpy(pool_dst + pool_at, ray_data(owner->str_pool), (size_t)psz);
+            memcpy(dst + row, elems, (size_t)b->len * sizeof(ray_str_t));
+            if (pool_at > 0)
+                for (int64_t i = 0; i < b->len; i++)
+                    if (!ray_str_is_inline(&elems[i]) && elems[i].len > 0)
+                        dst[row + i].pool_off += (uint32_t)pool_at;
+            if (!nulls && ray_vec_text_has_nulls(b)) nulls = true;
+            row += b->len;
+            pool_at += psz;
+        }
+        if (nulls) result->attrs |= RAY_ATTR_HAS_NULLS;
+        return result;
+    }
+
+    /* Width: the first of the widest (a fold step keeps the left operand's
+     * on a tie); a non-SYM type has one width and keeps v[0]'s bits. */
+    uint8_t esz = ray_sym_elem_size(a->type, a->attrs);
+    uint8_t out_attrs = a->attrs & RAY_SYM_W_MASK;
+    for (int64_t k = 1; k < n; k++) {
+        uint8_t e = ray_sym_elem_size(v[k]->type, v[k]->attrs);
+        if (e > esz) { esz = e; out_attrs = v[k]->attrs & RAY_SYM_W_MASK; }
+    }
+
+    struct ray_sym_domain_s* concat_dom = NULL;
+    bool sym_translate = false;
+    if (a->type == RAY_SYM) {
+        concat_dom = ray_sym_vec_domain(a);
+        for (int64_t k = 1; k < n && !sym_translate; k++)
+            if (ray_sym_vec_domain(v[k]) != concat_dom) sym_translate = true;
+        if (sym_translate) {
+            concat_dom = ray_sym_runtime_domain();
+            for (int64_t k = 0; k < n; k++) {
+                struct ray_sym_domain_s* d = ray_sym_vec_domain(v[k]);
+                if (d != concat_dom && !ray_sym_domain_runtime_lut(d))
+                    return ray_error("oom", "concat: sym domain LUT build failed");
+            }
+            out_attrs = RAY_SYM_W64;
+            esz = 8;
+        }
+    }
+
+    size_t data_size = (size_t)total_len * esz;
+    if (esz > 1 && data_size / esz != (size_t)total_len)
+        return ray_error("oom", NULL);
+    ray_t* result = ray_alloc(data_size);
+    if (!result || RAY_IS_ERR(result)) return result ? result : ray_error("oom", NULL);
+    result->type = a->type;
+    result->len = total_len;
+    result->attrs = out_attrs;
+    memset(result->aux, 0, 16);
+    if (result->type == RAY_SYM) {
+        ray_sym_domain_retain(concat_dom);
+        result->sym_domain = concat_dom;
+    }
+
+    int64_t row = 0;
+    for (int64_t k = 0; k < n; k++) {
+        ray_t* b = v[k];
+        if (sym_translate) {
+            struct ray_sym_domain_s* d = ray_sym_vec_domain(b);
+            const int64_t* lut = d != concat_dom ? ray_sym_domain_runtime_lut(d) : NULL;
+            int64_t cnt = ray_sym_domain_count(d);
+            int64_t* dst = (int64_t*)ray_data(result) + row;
+            for (int64_t i = 0; i < b->len; i++) {
+                int64_t val = ray_read_sym(ray_data(b), i, b->type, b->attrs);
+                if (lut) {
+                    if (val < 0 || val >= cnt) {
+                        ray_release(result);
+                        return ray_error("corrupt",
+                            "sym position %lld out of domain range %lld in concat",
+                            (long long)val, (long long)cnt);
+                    }
+                    val = lut[val];
+                }
+                dst[i] = val;
+            }
+        } else if (a->type == RAY_SYM && ray_sym_elem_size(b->type, b->attrs) != esz) {
+            void* dst = ray_data(result);
+            for (int64_t i = 0; i < b->len; i++) {
+                int64_t val = ray_read_sym(ray_data(b), i, b->type, b->attrs);
+                ray_write_sym(dst, row + i, (uint64_t)val, result->type, result->attrs);
+            }
+        } else {
+            void* b_data = (b->attrs & RAY_ATTR_SLICE) ?
+                ((char*)ray_data(b->slice_parent) + b->slice_offset * esz) :
+                ray_data(b);
+            memcpy((char*)ray_data(result) + (size_t)row * esz, b_data, (size_t)b->len * esz);
+        }
+        row += b->len;
+    }
+
+    if (result->type == RAY_SYM) {
+        for (int64_t k = 0; k < n; k++)
+            if (ray_vec_text_has_nulls(v[k])) { result->attrs |= RAY_ATTR_HAS_NULLS; break; }
+    } else {
+        /* Fold step k joins the running result (v[0..k)) with v[k], and
+         * when either may hold a null (v[0]'s flag at the first step, the
+         * result's after it, set once a null was marked) it marks the nulls
+         * of both: the result's cells by its own null test, v[k]'s by
+         * v[k]'s.  So a cell of a vector without the null flag is marked
+         * once a later step finds the running result flagged.  Rows the
+         * result's test has covered under the flag stay marked, so each
+         * step tests only the rows after them. */
+        int64_t rows = v[0]->len;   /* the running result: rows [0, rows) */
+        int64_t done = 0;           /* rows [0, done) tested under the flag */
+        bool flag = false;
+        for (int64_t k = 1; k < n; k++) {
+            bool cond = (k == 1 ? ray_vec_may_have_nulls(v[0]) : flag) || ray_vec_may_have_nulls(v[k]);
+            if (cond) {
+                bool marked = false;
+                if (k == 1 || flag) {
+                    ray_t* src = k == 1 ? v[0] : result;
+                    for (int64_t i = done; i < rows; i++) {
+                        if (!ray_vec_is_null(src, i)) continue;
+                        ray_err_t err = ray_vec_set_null_checked(result, i, true);
+                        if (err != RAY_OK) { ray_release(result); return ray_error(ray_err_code_str(err), "concat: cannot mark a null (%s)", ray_err_code_str(err)); }
+                        marked = true;
+                    }
+                    if (k > 1) done = rows;
+                }
+                for (int64_t i = 0; i < v[k]->len; i++) {
+                    if (!ray_vec_is_null(v[k], i)) continue;
+                    ray_err_t err = ray_vec_set_null_checked(result, rows + i, true);
+                    if (err != RAY_OK) { ray_release(result); return ray_error(ray_err_code_str(err), "concat: cannot mark a null (%s)", ray_err_code_str(err)); }
+                    marked = true;
+                }
+                flag = flag || marked;
+            }
+            rows += v[k]->len;
+        }
+    }
+
+    if (a->type == RAY_LIST || a->type == RAY_TABLE) {
+        ray_t** ptrs = (ray_t**)ray_data(result);
+        for (int64_t i = 0; i < total_len; i++)
+            if (ptrs[i]) ray_retain(ptrs[i]);
+    }
+    return result;
+}
+
+/* --------------------------------------------------------------------------
  * ray_vec_insert_at — insert a single element at position idx.
  *
  * idx is a pre-insertion position in [0, vec->len]. idx == vec->len is

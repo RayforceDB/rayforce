@@ -7413,6 +7413,55 @@ ray_t* ray_result_merge(ray_t* accum, ray_t* partial) {
                      ray_type_name(accum->type), ray_type_name(partial->type));
 }
 
+/* ray_result_merge folded over parts[0..n) (n >= 1) left to right, in one
+ * pass: each column is the n-way concat of the parts' columns
+ * (ray_vec_concat_n), so every part's cells are copied once into an output
+ * sized up front, where the fold re-copied the running result for every
+ * part.  One part is returned as it is (retained), as a fold over one part
+ * never merges.  The parts are tables (per-segment tables and results).
+ * Borrows the parts; an owned result or an error. */
+ray_t* ray_result_merge_n(ray_t* const* parts, int64_t n) {
+    if (n == 1) { ray_retain(parts[0]); return parts[0]; }
+    for (int64_t k = 0; k < n; k++)
+        if (parts[k]->type != RAY_TABLE)
+            return ray_error("type", "result merge: cannot combine mismatched partial results, got %s and %s",
+                             ray_type_name(parts[0]->type), ray_type_name(parts[k]->type));
+    int64_t ncols = ray_table_ncols(parts[0]);
+    ray_t* cols_hdr = NULL;
+    ray_t** cols = (ray_t**)scratch_alloc(&cols_hdr, (size_t)n * sizeof(ray_t*));
+    if (!cols) return ray_error("oom", NULL);
+    ray_t* merged = ray_table_new(ncols);
+    if (!merged || RAY_IS_ERR(merged)) { scratch_free(cols_hdr); return merged ? merged : ray_error("oom", NULL); }
+    for (int64_t c = 0; c < ncols; c++) {
+        int64_t name_id = ray_table_col_name(parts[0], c);
+        for (int64_t k = 0; k < n; k++) {
+            ray_t* col = ray_table_col_idx(parts[k], c);
+            if (col && RAY_IS_ERR(col)) {
+                scratch_free(cols_hdr);
+                ray_release(merged);
+                return col;
+            }
+            if (!col) {
+                scratch_free(cols_hdr);
+                ray_release(merged);
+                return ray_error("schema", "parted merge: a column is missing from a partition's result");
+            }
+            cols[k] = col;
+        }
+        ray_t* combined = ray_vec_concat_n(cols, n);
+        if (!combined || RAY_IS_ERR(combined)) {
+            scratch_free(cols_hdr);
+            ray_release(merged);
+            return combined;
+        }
+        merged = ray_table_add_col(merged, name_id, combined);
+        ray_release(combined);
+        if (!merged || RAY_IS_ERR(merged)) { scratch_free(cols_hdr); return merged ? merged : ray_error("oom", NULL); }
+    }
+    scratch_free(cols_hdr);
+    return merged;
+}
+
 /* Build a flat table containing one segment's columns from a parted table.
  * For each parted column, extracts segs[seg_idx] without decoding it (a
  * generation-2 segment stays a RAY_ENCCOL until an operator needs it).

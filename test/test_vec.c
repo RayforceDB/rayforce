@@ -3462,6 +3462,168 @@ static test_result_t test_cast_unflagged_i32_temporal(void) {
 static void vec_rt_setup(void) { ray_runtime_create(0, NULL); }
 static void vec_rt_teardown(void) { ray_runtime_destroy(__RUNTIME); }
 
+/* ---- concat_n: one pass, the same as the left fold ---------------------- */
+
+/* ray_vec_concat folded left to right over v[0..n): what ray_vec_concat_n
+ * must reproduce. */
+static ray_t* vcn_fold(ray_t** v, int n) {
+    ray_t* acc = v[0];
+    ray_retain(acc);
+    for (int k = 1; k < n; k++) {
+        ray_t* m = ray_vec_concat(acc, v[k]);
+        ray_release(acc);
+        if (!m || RAY_IS_ERR(m)) return m;
+        acc = m;
+    }
+    return acc;
+}
+
+/* Same type, length, attrs, domain and bytes (STR: descriptors and pool;
+ * LIST: the child pointers). */
+static bool vcn_same(ray_t* a, ray_t* b) {
+    if (!a || !b || RAY_IS_ERR(a) || RAY_IS_ERR(b)) return false;
+    if (a->type != b->type || a->len != b->len || a->attrs != b->attrs) return false;
+    if (a->type == RAY_SYM && ray_sym_vec_domain(a) != ray_sym_vec_domain(b)) return false;
+    size_t esz = a->type == RAY_STR ? sizeof(ray_str_t) : ray_sym_elem_size(a->type, a->attrs);
+    if (memcmp(ray_data(a), ray_data(b), (size_t)a->len * esz) != 0) return false;
+    if (a->type == RAY_STR) {
+        int64_t pa = a->str_pool ? a->str_pool->len : 0;
+        int64_t pb = b->str_pool ? b->str_pool->len : 0;
+        if (pa != pb) return false;
+        if (pa && memcmp(ray_data(a->str_pool), ray_data(b->str_pool), (size_t)pa) != 0) return false;
+    }
+    return true;
+}
+
+static test_result_t vcn_check(ray_t** v, int n) {
+    ray_t* f = vcn_fold(v, n);
+    ray_t* c = ray_vec_concat_n(v, n);
+    TEST_ASSERT(f && !RAY_IS_ERR(f), "fold");
+    TEST_ASSERT(vcn_same(c, f), "concat_n equals the fold");
+    ray_release(f);
+    ray_release(c);
+    PASS();
+}
+
+/* An F64 vector of these bits, with the null flag set or cleared (a NaN
+ * cell without the flag is a value to the vector's own null test). */
+static ray_t* vcn_f64(const uint64_t* bits, int64_t n, bool flag) {
+    ray_t* v = ray_vec_from_raw(RAY_F64, bits, n);
+    if (flag) v->attrs |= RAY_ATTR_HAS_NULLS;
+    else v->attrs &= (uint8_t)~RAY_ATTR_HAS_NULLS;
+    return v;
+}
+
+static test_result_t test_vec_concat_n_fold(void) {
+    test_result_t r;
+    /* I64: a null in the second part only */
+    int64_t i0[] = {1, 2}, i1[] = {3, 4, 5}, i2[] = {6};
+    ray_t* iv[3] = { ray_vec_from_raw(RAY_I64, i0, 2), ray_vec_from_raw(RAY_I64, i1, 3),
+                     ray_vec_from_raw(RAY_I64, i2, 1) };
+    ray_vec_set_null(iv[1], 1, true);
+    if ((r = vcn_check(iv, 3)).status != TEST_PASS) return r;
+    for (int k = 0; k < 3; k++) ray_release(iv[k]);
+
+    /* F64 NaN payloads without the null flag: marked (canonicalized and
+     * flagged) only once a step whose operands may hold a null reaches
+     * them; an empty part in the middle */
+    const uint64_t qnan = UINT64_C(0x7ff8000000000001);
+    uint64_t one, two;
+    double d1 = 1.0, d2 = 2.0;
+    memcpy(&one, &d1, 8); memcpy(&two, &d2, 8);
+    uint64_t fa[] = {one, qnan}, fb[] = {two}, fc[] = {qnan, one};
+    const uint64_t* fsrc[4] = { fa, fb, fb, fc };
+    int64_t flen[4] = { 2, 1, 0, 2 };
+    /* every flag combination, the parts in several orders */
+    static const int orders[][4] = { {0, 1, 2, 3}, {3, 1, 0, 2}, {0, 3, 1, 1}, {1, 3, 0, 3}, {3, 0, 3, 1} };
+    for (size_t o = 0; o < sizeof orders / sizeof orders[0]; o++) {
+        for (int mask = 0; mask < 16; mask++) {
+            ray_t* fv[4];
+            for (int k = 0; k < 4; k++) {
+                int p = orders[o][k];
+                fv[k] = vcn_f64(fsrc[p], flen[p], (mask >> k) & 1);
+            }
+            if ((r = vcn_check(fv, 4)).status != TEST_PASS) return r;
+            if ((r = vcn_check(fv + 1, 3)).status != TEST_PASS) return r;
+            if ((r = vcn_check(fv, 3)).status != TEST_PASS) return r;
+            for (int k = 0; k < 4; k++) ray_release(fv[k]);
+        }
+    }
+
+    /* SYM: mixed widths (the first of the widest wins), the null id 0 */
+    int64_t ids[] = {0, 1, 2, 3, 300, 70000};
+    ray_t* sv[3];
+    sv[0] = ray_sym_vec_new(RAY_SYM_W8, 2);
+    sv[1] = ray_sym_vec_new(RAY_SYM_W32, 2);
+    sv[2] = ray_sym_vec_new(RAY_SYM_W16, 2);
+    sv[0] = ray_vec_append(sv[0], &ids[1]); sv[0] = ray_vec_append(sv[0], &ids[2]);
+    sv[1] = ray_vec_append(sv[1], &ids[5]); sv[1] = ray_vec_append(sv[1], &ids[0]);
+    sv[2] = ray_vec_append(sv[2], &ids[4]); sv[2] = ray_vec_append(sv[2], &ids[3]);
+    if ((r = vcn_check(sv, 3)).status != TEST_PASS) return r;
+    ray_t* sw[2] = { sv[0], sv[2] };
+    if ((r = vcn_check(sw, 2)).status != TEST_PASS) return r;
+
+    /* SYM over two domains: a private symbol file domain between runtime
+     * parts goes through the runtime ids */
+    ray_sym_domain_t* dom = ray_sym_domain_new();
+    TEST_ASSERT(dom, "domain");
+    int64_t p1 = ray_sym_domain_intern(dom, "vcn_one", 7);
+    int64_t p2 = ray_sym_domain_intern(dom, "vcn_two", 7);
+    TEST_ASSERT(p1 > 0 && p2 > 0, "domain positions");
+    ray_t* dv = ray_sym_vec_new(RAY_SYM_W8, 3);
+    dv = ray_vec_append(dv, &p2); dv = ray_vec_append(dv, &ids[0]); dv = ray_vec_append(dv, &p1);
+    ray_sym_domain_retain(dom);
+    dv->sym_domain = dom;
+    ray_t* dm[3] = { sv[0], dv, sv[1] };
+    if ((r = vcn_check(dm, 3)).status != TEST_PASS) return r;
+    ray_t* dd[2] = { dv, dv };
+    if ((r = vcn_check(dd, 2)).status != TEST_PASS) return r;
+    ray_release(dv);
+    ray_sym_domain_release(dom);
+    for (int k = 0; k < 3; k++) ray_release(sv[k]);
+
+    /* STR: pooled and inline cells, an empty (null) one, a slice part */
+    ray_t* st[3];
+    st[0] = ray_vec_new(RAY_STR, 2);
+    st[0] = ray_str_vec_append(st[0], "hi", 2);
+    st[0] = ray_str_vec_append(st[0], "a string long enough for the pool", 33);
+    st[1] = ray_vec_new(RAY_STR, 3);
+    st[1] = ray_str_vec_append(st[1], "", 0);
+    st[1] = ray_str_vec_append(st[1], "another string long enough for it", 33);
+    st[1] = ray_str_vec_append(st[1], "x", 1);
+    ray_t* src = ray_vec_new(RAY_STR, 3);
+    src = ray_str_vec_append(src, "skipped string long enough for it", 33);
+    src = ray_str_vec_append(src, "kept string, also long enough here", 34);
+    src = ray_str_vec_append(src, "z", 1);
+    st[2] = ray_vec_slice(src, 1, 2);
+    if ((r = vcn_check(st, 3)).status != TEST_PASS) return r;
+    ray_t* st2[3] = { st[2], st[0], st[1] };
+    if ((r = vcn_check(st2, 3)).status != TEST_PASS) return r;
+    for (int k = 0; k < 3; k++) ray_release(st[k]);
+    ray_release(src);
+
+    /* LIST: each child retained once more */
+    ray_t* x = ray_i64(11);
+    ray_t* l0 = ray_list_append(ray_list_new(1), x);
+    ray_t* l1 = ray_list_append(ray_list_new(1), x);
+    ray_t* lv[3] = { l0, l1, l0 };
+    uint32_t rc0 = ray_atomic_load(&x->rc);
+    ray_t* lc = ray_vec_concat_n(lv, 3);
+    TEST_ASSERT(lc && !RAY_IS_ERR(lc) && lc->len == 3, "list concat_n");
+    TEST_ASSERT_EQ_I(ray_atomic_load(&x->rc), rc0 + 3);
+    ray_release(lc);
+    TEST_ASSERT_EQ_I(ray_atomic_load(&x->rc), rc0);
+    ray_release(l0); ray_release(l1); ray_release(x);
+
+    /* a type mismatch is the fold's error */
+    ray_t* mm[2] = { ray_vec_from_raw(RAY_I64, i0, 2), vcn_f64(fb, 1, false) };
+    ray_t* e = ray_vec_concat_n(mm, 2);
+    TEST_ASSERT(e && RAY_IS_ERR(e), "type mismatch");
+    ray_error_free(e);
+    ray_release(mm[0]); ray_release(mm[1]);
+    PASS();
+}
+
 static test_result_t test_vec_concat_alloc_fail(void) {
     ray_t* u = ray_eval_str("(set U9 (guid 2))");
     TEST_ASSERT(u && !RAY_IS_ERR(u), "setup");
@@ -3723,6 +3885,7 @@ const test_entry_t vec_entries[] = {
     { "vec/slice_guards", test_vec_slice_guards, vec_setup, vec_teardown },
 #ifdef DEBUG
     { "vec/concat_alloc_fail", test_vec_concat_alloc_fail, vec_rt_setup, vec_rt_teardown },
+    { "vec/concat_n_fold", test_vec_concat_n_fold, vec_rt_setup, vec_rt_teardown },
 #endif
     { NULL, NULL, NULL, NULL },
 };
