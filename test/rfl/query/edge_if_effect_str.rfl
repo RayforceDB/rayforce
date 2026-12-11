@@ -1,0 +1,203 @@
+;; first or last of a one-value if with an effect, every arm written as a
+;; string: the string in each row, as the same if without the effect, in
+;; an update and in a select beside a row output.  The effect runs once.
+(set t (table [v k] (list [1 2 3 4] [1 2 1 2])))
+(set S "abcd")
+(set Z "z")
+(set n 0)
+;; the update: the whole table, and under where:
+(at (update {r: (first (if true (do (set n (+ n 1)) "abcd") "z")) from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(at (update {r: (first (if true "abcd" "z")) from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(at (update {r: (first (if true (do (set n (+ n 1)) "abcd") "z")) from: t where: (> v 1)}) 'r) -- ["" "abcd" "abcd" "abcd"]
+(at (update {r: (last (if true (do (set n (+ n 1)) "abc") "z")) from: t where: (> v 1)}) 'r) -- ["" "abc" "abc" "abc"]
+n -- 3
+;; a test of the whole table, the effect in the fallback, a chain, an inner if
+(at (update {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) "abcd") "z")) from: t where: (> v 1)}) 'r) -- ["" "abcd" "abcd" "abcd"]
+(at (update {r: (first (if false "z" (do (set n (+ n 1)) "abcd"))) from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(at (update {r: (last (if (> (sum v) 50) "z" (> (sum v) 5) (do (set n (+ n 1)) "abcd") "y")) from: t where: (> v 1)}) 'r) -- ["" "abcd" "abcd" "abcd"]
+(at (update {r: (first (if (> (sum v) 50) "z" (if true (do (set n (+ n 1)) "abcd") "y"))) from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+n -- 7
+;; names holding strings, a set in the arm, the empty string, the arm not taken
+(at (update {r: (first (if true (do (set n (+ n 1)) S) Z)) from: t where: (> v 1)}) 'r) -- ["" "abcd" "abcd" "abcd"]
+(at (update {r: (first (if true (do (set S "abcd") S) "z")) from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(at (update {r: (first (if true (do (set n (+ n 1)) "") "z")) from: t}) 'r) -- ["" "" "" ""]
+(at (update {r: (first (if false (do (set n (+ n 1)) "abcd") "zq")) from: t}) 'r) -- ["zq" "zq" "zq" "zq"]
+n -- 9
+;; the select beside a row output
+(at (select {r: (first (if true (do (set n (+ n 1)) "abcd") "z")) c: v from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(at (select {r: (first (if true (do (set n (+ n 1)) "abcd") "z")) c: v from: t where: (> v 1)}) 'r) -- ["abcd" "abcd" "abcd"]
+(at (select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) S) Z)) c: v from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(at (select {r: (last (if false "z" (do (set n (+ n 1)) "abc"))) c: v from: t where: (> v 1)}) 'r) -- ["abc" "abc" "abc"]
+(at (select {q: (+ v 1) r: (last (if (> (sum v) 5) (do (set n (+ n 1)) "abcd") "z")) from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(at (select {r: (first (if (> (sum v) 50) "z" (if true (do (set n (+ n 1)) "abcd") "y"))) c: v from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(at (select {r: (first (if true (do (set n (+ n 1)) "") "z")) c: v from: t}) 'r) -- ["" "" "" ""]
+(at (select {r: (first (if false (do (set n (+ n 1)) "abcd") "zq")) c: v from: t}) 'r) -- ["zq" "zq" "zq" "zq"]
+n -- 16
+;; as before: the keyless select, an arm not a string, no fallback, a
+;; symbol, and the direct call
+(at (select {r: (first (if true (do (set n (+ n 1)) "abcd") "z")) from: t}) 'r) -- ["abcd"]
+(at (select {r: (first (if true (do (set n (+ n 1)) "abc") "z")) from: t where: (> v 1)}) 'r) -- ["abc"]
+(at (update {r: (first (if true (do (set n (+ n 1)) "abcd") 0)) from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (update {r: (first (if true "abcd" 0)) from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (select {r: (first (if true (do (set n (+ n 1)) "abcd") 0)) c: v from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (update {r: (first (if true (do (set n (+ n 1)) "abcd"))) from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (update {r: (first (if true (do (set n (+ n 1)) 'q) "z")) from: t}) 'r) -- ['q 'q 'q 'q]
+(first (if true (do (set n (+ n 1)) "abcd") "z")) -- "a"
+n -- 23
+;; zero rows: no row to hold the string, the effect once, the select beside
+;; a row output as the update (it raised domain on the empty string)
+(set t0 (select {v: v k: k from: t where: (> v 100)}))
+(set E "")
+(set n 0)
+(at (select {r: (first (if true (do (set n (+ n 1)) "") "z")) c: v from: t where: (> v 100)}) 'r) -- (at (select {r: (first (if true "" "z")) c: v from: t where: (> v 100)}) 'r)
+(at (select {r: (last (if true (do (set n (+ n 1)) "") "z")) c: v from: t0}) 'r) -- (at (select {r: (last (if true "" "z")) c: v from: t0}) 'r)
+(at (select {r: (first (if (> (sum v) 5) "z" (do (set n (+ n 1)) E))) c: v from: t0}) 'r) -- (at (select {r: (first (if (> (sum v) 5) "z" E)) c: v from: t0}) 'r)
+(at (update {r: (first (if true (do (set n (+ n 1)) "") "z")) from: t0}) 'r) -- (at (update {r: (first (if true "" "z")) from: t0}) 'r)
+(at (update {r: (first (if true (do (set n (+ n 1)) "") "z")) from: t where: (> v 100)}) 'r) -- ["" "" "" ""]
+n -- 5
+;; zero rows, an arm whose name the effect sets to a vector, or a helper
+;; before a vector: no string, the builtin's value as before, no row of it
+(set V3 [1 2 3])
+(set bump (fn [] (set n (+ n 1))))
+(at (select {r: (first (if true (do (set S [1 2 3 4]) S) "z")) c: v from: t where: (> v 100)}) 'r) -- (take [1] 0)
+(set S "abcd")
+(at (select {r: (last (if true (do (set S [1 2 3 4]) S) "z")) c: v from: t0}) 'r) -- (take [1] 0)
+(set S "abcd")
+(at (select {r: (first (if true (do (bump) V3) "z")) c: v from: t where: (> v 100)}) 'r) -- (take [1] 0)
+(at (select {r: (last (if true (do (bump) V3) "z")) c: v from: t0}) 'r) -- (take [1] 0)
+(count (select {r: (first (if true (do (bump) V3) "z")) c: v from: t0})) -- 0
+n -- 8
+;; one row, and last of the empty string
+(set t1 (table [v k] (list [7] [1])))
+(at (update {r: (first (if true (do (set n (+ n 1)) "abcd") "z")) from: t1}) 'r) -- ["abcd"]
+(at (select {r: (last (if true (do (set n (+ n 1)) "abcd") "z")) c: v from: t1}) 'r) -- ["abcd"]
+(at (update {r: (last (if true (do (set n (+ n 1)) "") "z")) from: t where: (> v 1)}) 'r) -- ["" "" "" ""]
+(at (select {r: (last (if true (do (set n (+ n 1)) "") "z")) c: v from: t}) 'r) -- ["" "" "" ""]
+n -- 12
+;; an arm's name rebound by the effect: decided from the globals before
+;; the effect runs, the same in the update and the select
+(set S "abcd")
+(at (update {r: (first (if true (do (set S 5) "abcd") S)) from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(set S "abcd")
+(at (select {r: (first (if true (do (set S 5) "abcd") S)) c: v from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(set S "abcd")
+(set Z "z")
+(at (update {r: (first (if true (do (set Z 5) S) Z)) from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(set Z "z")
+(at (select {r: (first (if true (do (set Z 5) S) Z)) c: v from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(set Z "z")
+(at (update {r: (last (if false Z (do (set Z 5) S))) from: t where: (> v 1)}) 'r) -- ["" "abcd" "abcd" "abcd"]
+(set Z "z")
+(at (select {r: (last (if false Z (do (set Z 5) S))) c: v from: t where: (> v 1)}) 'r) -- ["abcd" "abcd" "abcd"]
+;; a name the arm sets is read after it ran, in both
+(set N 5)
+(at (update {r: (first (if true (do (set N "abcd") N) "z")) from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(set N 5)
+(at (select {r: (first (if true (do (set N "abcd") N) "z")) c: v from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(set S "abcd")
+(at (update {r: (first (if true (do (set S 5) S) "z")) from: t}) 'r) -- [5 5 5 5]
+(set S "abcd")
+(at (select {r: (first (if true (do (set S 5) S) "z")) c: v from: t}) 'r) -- [5 5 5 5]
+(set S "abcd")
+;; a helper written in place: ending in a written string, as its arm; ending
+;; in a call, as before
+(set hs (fn [] (set n (+ n 1)) "abcd"))
+(set hc (fn [] (set n (+ n 1)) (concat "ab" "cd")))
+(at (update {r: (first (if true (hs) "z")) from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(at (select {r: (first (if true ((fn [] (set n (+ n 1)) "abcd")) "z")) c: v from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(at (update {r: (first (if true (hc) "z")) from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (select {r: (first (if true (hc) "z")) c: v from: t}) 'r) -- ["a" "a" "a" "a"]
+n -- 16
+;; a test of a name holding one value, or a call over such names, as a
+;; literal: the select beside a row output as the update (it read the
+;; character, and the empty string raised domain)
+(set GT true)
+(set GF false)
+(set G1 1)
+(set Z "z")
+(set n 0)
+(at (select {r: (first (if GT (do (set n (+ n 1)) "abcd") "z")) c: v from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(at (select {r: (first (if GT "abcd" "z")) c: v from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(at (update {r: (first (if GT (do (set n (+ n 1)) "abcd") "z")) from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(at (select {r: (last (if GF "z" (do (set n (+ n 1)) "abcd"))) c: v from: t where: (> v 1)}) 'r) -- ["abcd" "abcd" "abcd"]
+(at (select {r: (first (if S (do (set n (+ n 1)) S) Z)) c: v from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(at (select {r: (first (if GF "a1" (== G1 1) (do (set n (+ n 1)) "abcd") "y")) c: v from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(at (select {r: (first (if GF "a1" (== G1 1) "abcd" "y")) c: v from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(at (select {q: (+ v 1) r: (last (if (not GF) (do (set n (+ n 1)) "abcd") "z")) from: t}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(at (select {r: (first (if GF (do (set n (+ n 1)) "abcd") "zq")) c: v from: t}) 'r) -- ["zq" "zq" "zq" "zq"]
+n -- 6
+;; the empty string: zero, one and four rows
+(at (select {r: (first (if GT (do (set n (+ n 1)) "") "z")) c: v from: t0}) 'r) -- (at (select {r: (first (if GT "" "z")) c: v from: t0}) 'r)
+(at (select {r: (last (if GT (do (set n (+ n 1)) "") "z")) c: v from: t where: (> v 100)}) 'r) -- (at (select {r: (last (if GT "" "z")) c: v from: t where: (> v 100)}) 'r)
+(at (select {r: (first (if GT (do (set n (+ n 1)) "") "z")) c: v from: t1}) 'r) -- [""]
+(at (select {r: (last (if S (do (set n (+ n 1)) E) "z")) c: v from: t}) 'r) -- ["" "" "" ""]
+n -- 10
+;; as before: an arm not a string, no fallback, the keyless select
+(at (select {r: (first (if GT (do (set n (+ n 1)) "abcd") 0)) c: v from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (select {r: (first (if GT (do (set n (+ n 1)) "abcd"))) c: v from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (select {r: (first (if GT (do (set n (+ n 1)) "abcd") "z")) from: t}) 'r) -- ["abcd"]
+n -- 13
+;; a test that reads a member (a dotted name, at) reads the character
+;; without the effect too: as before, in the select and in the update
+(set dd {a: true})
+(at (select {r: (first (if dd.a "abcd" "z")) c: v from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (update {r: (first (if dd.a "abcd" "z")) from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (select {r: (first (if dd.a (do (set n (+ n 1)) "abcd") "z")) c: v from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (update {r: (first (if dd.a (do (set n (+ n 1)) "abcd") "z")) from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (select {r: (last (if (at dd 'a) (do (set n (+ n 1)) "abcd") "z")) c: v from: t}) 'r) -- ["d" "d" "d" "d"]
+(at (update {r: (last (if (at dd 'a) (do (set n (+ n 1)) "abcd") "z")) from: t}) 'r) -- ["d" "d" "d" "d"]
+(at (select {r: (first (if true (if dd.a (do (set n (+ n 1)) "abcd") "y") "z")) c: v from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (update {r: (first (if true (if dd.a (do (set n (+ n 1)) "abcd") "y") "z")) from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (update {r: (first (if true (if dd.a "abcd" "y") "z")) from: t}) 'r) -- ["a" "a" "a" "a"]
+n -- 19
+;; a test through a helper, get, value or key, or and/or: as before in both
+;; (only a literal, a name holding an atom, an aggregate of a column, and
+;; not or a comparison of such are judged)
+(set dt {a: "abcd" t: true})
+(set hd (fn [] dt.t))
+(set hat (fn [] (at dt 't)))
+(set n 0)
+(at (update {r: (first (if (get dt 't) (do (set n (+ n 1)) "abcd") "z")) from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (select {r: (first (if (get dt 't) (do (set n (+ n 1)) "abcd") "z")) c: v from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (update {r: (first (if (hd) (do (set n (+ n 1)) "abcd") "z")) from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (select {r: (first (if (hd) (do (set n (+ n 1)) "abcd") "z")) c: v from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (update {r: (first (if (hat) (do (set n (+ n 1)) "abcd") "z")) from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (select {r: (first (if (hat) (do (set n (+ n 1)) "abcd") "z")) c: v from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (update {r: (first (if (first (value dt)) (do (set n (+ n 1)) "abcd") "z")) from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (select {r: (first (if (first (value dt)) (do (set n (+ n 1)) "abcd") "z")) c: v from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (update {r: (first (if (in 't (key dt)) (do (set n (+ n 1)) "abcd") "z")) from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (update {r: (first (if (and GT true) (do (set n (+ n 1)) "abcd") "z")) from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (select {r: (first (if (and GT true) (do (set n (+ n 1)) "abcd") "z")) c: v from: t}) 'r) -- ["a" "a" "a" "a"]
+n -- 11
+;; with no effect written, as the update read it before
+(set L (list "ab" "cd" "ef" "gh"))
+(at (update {r: (first (if (> (count L) 2) "abcd" "z")) from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (update {r: (first (if (get dt 't) "abcd" "z")) from: t}) 'r) -- ["a" "a" "a" "a"]
+;; a let holding an atom, as a global
+((fn [] (let LT true) (at (select {r: (first (if LT (do (set n (+ n 1)) "abcd") "z")) c: v from: t}) 'r))) -- ["abcd" "abcd" "abcd" "abcd"]
+((fn [] (let LT true) (at (update {r: (first (if LT (do (set n (+ n 1)) "abcd") "z")) from: t}) 'r))) -- ["abcd" "abcd" "abcd" "abcd"]
+((fn [] (let LT true) (at (select {r: (first (if LT "abcd" "z")) c: v from: t}) 'r))) -- ["abcd" "abcd" "abcd" "abcd"]
+n -- 13
+;; a name holding a function is no value: read as before, as the if without the effect
+(set hpt (fn [] true))
+(at (update {r: (first (if hpt (do (set n (+ n 1)) "abcd") "z")) from: t}) 'r) -- (at (update {r: (first (if hpt "abcd" "z")) from: t}) 'r)
+(at (select {r: (first (if hpt (do (set n (+ n 1)) "abcd") "z")) c: v from: t}) 'r) -- (at (select {r: (first (if hpt "abcd" "z")) c: v from: t}) 'r)
+(at (update {r: (first (if count (do (set n (+ n 1)) "abcd") "z")) from: t}) 'r) -- (at (update {r: (first (if count "abcd" "z")) from: t}) 'r)
+;; the select beside a row output reads the string once, not once per row:
+;; the column the same text column as the twin's, at four, one and zero
+;; rows, under where:, and in the update; an output after it reads it
+(set n 0)
+(type (at (select {r: (first (if GT (do (set n (+ n 1)) "abcd") "z")) c: v from: t}) 'r)) -- (type (at (select {r: (first (if GT "abcd" "z")) c: v from: t}) 'r))
+(type (at (select {r: (last (if GT (do (set n (+ n 1)) "abcd") "z")) c: v from: t1}) 'r)) -- (type (at (select {r: (last (if GT "abcd" "z")) c: v from: t1}) 'r))
+(type (at (select {r: (first (if GT (do (set n (+ n 1)) "abcd") "z")) c: v from: t0}) 'r)) -- (type (at (select {r: (first (if GT "abcd" "z")) c: v from: t0}) 'r))
+(type (at (select {r: (first (if GT (do (set n (+ n 1)) "abcd") "z")) c: v from: t where: (> v 1)}) 'r)) -- (type (at (select {r: (first (if GT "abcd" "z")) c: v from: t where: (> v 1)}) 'r))
+(type (at (update {r: (first (if GT (do (set n (+ n 1)) "abcd") "z")) from: t}) 'r)) -- (type (at (update {r: (first (if GT "abcd" "z")) from: t}) 'r))
+(select {r: (first (if GT (do (set n (+ n 1)) "abcd") "z")) c: v d: (count r) e: r from: t}) -- (select {r: (first (if GT "abcd" "z")) c: v d: (count r) e: r from: t})
+(select {r: (first (if GT (do (set n (+ n 1)) "abcd") "z")) s: (last (if GT (do (set n (+ n 1)) "wxyz") "z")) c: v from: t}) -- (select {r: (first (if GT "abcd" "z")) s: (last (if GT "wxyz" "z")) c: v from: t})
+(select {r: (first (if GT (do (set n (+ n 1)) "abcd") "z")) c: (distinct k) from: t}) -- (select {r: (first (if GT "abcd" "z")) c: (distinct k) from: t})
+n -- 9
+;; the empty string is null in every row; a string longer than twelve bytes
+(nil? (at (select {r: (first (if GT (do (set n (+ n 1)) "") "z")) c: v from: t}) 'r)) -- [true true true true]
+(at (select {r: (last (if GT (do (set n (+ n 1)) "abcdefghijklmnopq") "z")) c: v from: t}) 'r) -- ["abcdefghijklmnopq" "abcdefghijklmnopq" "abcdefghijklmnopq" "abcdefghijklmnopq"]
+(at (update {r: (first (if GT (do (set n (+ n 1)) "abcdefghijklmnopq") "z")) from: t}) 'r) -- ["abcdefghijklmnopq" "abcdefghijklmnopq" "abcdefghijklmnopq" "abcdefghijklmnopq"]
+n -- 12
