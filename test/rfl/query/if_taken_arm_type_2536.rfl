@@ -1,0 +1,105 @@
+;; #2536: an `if` whose test is the same for every row takes one arm, and
+;; the other arm is never read: its type plays no part.  A taken column of
+;; another plain type than the other arm's is the answer as the arm alone
+;; gives it, not widened to the other arm's type, over any number of rows:
+;; over one row an arm that reads a column row by row is its one row.  F32
+;; is such a type.  An if that another node
+;; reads (a call over it, a group's aggregate, a sort key) keeps the
+;; planned type, as before.
+
+(set T (table [i k f b] (list [3 1 4 1] [1 2 1 2] [0.5 1.5 2.5 3.5] [true false true false])))
+(set H (fn [i] (if (> (sum i) 5) (differ [7 7 3]) i)))
+
+;; the issue's shapes: the arm alone and the direct call
+(at (select {r: (if (> (sum i) 5) (differ [7 7 3]) i) from: T}) 'r) -- [true false true]
+(at (select {r: (if (> (sum i) 5) (differ [7 7 3]) i) from: T}) 'r) -- (H [3 1 4 1])
+(at (select {r: (if (> (sum i) 5) (differ [7 7 3]) i) from: T}) 'r) -- (at (select {r: (differ [7 7 3]) from: T}) 'r)
+(at (select {r: (if true [true false true] i) from: T}) 'r) -- [true false true]
+(at (select {r: (if (> (sum i) 5) (in [1 2 3] [1 3]) i) from: T}) 'r) -- [true false true]
+(at (select {r: (if (> (sum i) 5) (not-in [1 2 3] [1 3]) i) from: T}) 'r) -- [false true false]
+(at (select {r: (if (> (sum i) 5) (in i [1 3]) i) from: T}) 'r) -- [true true false true]
+
+;; either arm taken, of any plain type beside another
+(at (select {r: (if (> (sum i) 5) b f) from: T}) 'r) -- [true false true false]
+(at (select {r: (if (< (sum i) 5) f b) from: T}) 'r) -- [true false true false]
+(at (select {r: (if (> (sum i) 5) i f) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (if (> (sum i) 5) (as 'U8 i) f) from: T}) 'r) -- (as 'U8 [3 1 4 1])
+(at (select {r: (if (> (sum i) 5) (as 'I32 i) i) from: T}) 'r) -- [3i 1i 4i 1i]
+(at (select {r: (if (> (sum i) 5) (> i 2) 0.5) from: T}) 'r) -- [true false true false]
+(at (select {r: (if (> (sum i) 5) f i) from: T}) 'r) -- [0.5 1.5 2.5 3.5]
+
+;; in each place a select takes an output: where:, by:, an update, beside
+;; another output, under a helper, after a sort by another column
+(at (select {r: (if (> (sum i) 5) b f) from: T where: (> i 1)}) 'r) -- [true true]
+(at (select {r: (if true b f) from: T by: k}) 'r) -- (at (select {r: b from: T by: k}) 'r)
+(at (select {r: (if false f b) from: T by: k}) 'r) -- (at (select {r: b from: T by: k}) 'r)
+(at (update {r: (if (> (sum i) 5) b f) from: T}) 'r) -- [true false true false]
+(at (update {r: (if (> (sum i) 5) b f) from: T where: (> i 1)}) 'r) -- (at (update {r: b from: T where: (> i 1)}) 'r)
+(select {r: (if (> (sum i) 5) b f) j: i from: T}) -- (select {r: b j: i from: T})
+(at (select {r: ((fn [] (if (> (sum i) 5) b f))) from: T}) 'r) -- [true false true false]
+(at (select {r: (if (> (sum i) 5) b f) from: T desc: i}) 'r) -- [true true false false]
+
+;; an if another node reads keeps the planned type, as before
+(at (select {r: (+ 0 (if (> (sum i) 5) b f)) from: T}) 'r) -- [1.0 0.0 1.0 0.0]
+(at (select {r: (sum (if (> (sum i) 5) b f)) from: T}) 'r) -- [2.0]
+;; a taken arm of the if's own type, and one value, are as before
+(at (select {r: (if (> (sum i) 5) f i) from: T}) 'r) -- [0.5 1.5 2.5 3.5]
+(at (select {r: (if (> (sum i) 5) 1i f) from: T}) 'r) -- [1.0 1.0 1.0 1.0]
+
+;; over 4, 1 and 0 rows alike: a taken arm that reads a column row by row is
+;; the arm alone, its one value over one row included
+(set T1 (table [i k f b] (list [3] [1] [0.5] [true])))
+(set T0 (table [i k f b] (list (take [3] 0) (take [1] 0) (take [0.5] 0) (take [true] 0))))
+(at (select {r: (if true b f) from: T}) 'r) -- [true false true false]
+(at (select {r: (if true b f) from: T1}) 'r) -- [true]
+(type (at (select {r: (if true b f) from: T1}) 'r)) -- 'B8
+(type (at (select {r: (if true b f) from: T0}) 'r)) -- 'B8
+(count (at (select {r: (if true b f) from: T0}) 'r)) -- 0
+(at (select {r: (if false f b) from: T1}) 'r) -- [true]
+(at (select {r: (if (< (sum i) 5) b f) from: T1}) 'r) -- [true]
+(at (select {r: (if true (+ b 1) f) from: T1}) 'r) -- (at (select {r: (+ b 1) from: T1}) 'r)
+(at (select {r: (if true i f) from: T1 where: (> i 1)}) 'r) -- [3]
+(at (update {r: (if true b f) from: T1}) 'r) -- [true]
+(at (select {r: (if true b f) from: T1 by: k}) 'r) -- (at (select {r: b from: T1 by: k}) 'r)
+(at (update {r: (if true b f) from: T0}) 'r) -- (at (update {r: b from: T0}) 'r)
+;; one value over one row is filled as before: a reduction, a literal
+(at (select {r: (if true (sum i) f) from: T1}) 'r) -- [3.0]
+(at (select {r: (if true 1i f) from: T1}) 'r) -- [1.0]
+;; an if another node reads over one row keeps the planned type
+(at (select {r: (+ 0 (if true b f)) from: T1}) 'r) -- [1.0]
+
+;; an F32 arm is the arm alone, not widened to the other arm's F64 or I64
+(set TF (table [i g f] (list [3 1 4 1] (as 'F32 [0.5 1.5 2.5 3.5]) [0.5 1.5 2.5 3.5])))
+(at (select {r: (if true g f) from: TF}) 'r) -- (as 'F32 [0.5 1.5 2.5 3.5])
+(at (select {r: (if (> (sum i) 5) g i) from: TF}) 'r) -- (at (select {r: g from: TF}) 'r)
+(at (select {r: (if true i g) from: TF}) 'r) -- [3 1 4 1]
+(at (update {r: (if false f g) from: TF}) 'r) -- (as 'F32 [0.5 1.5 2.5 3.5])
+
+;; over one row, a test computed from a column, (count j) or (sum j), takes
+;; one arm as over more rows: an F32 column or a computed column is the arm
+;; alone, in a select, where:, an update and beside another output
+(set TJ (table [j e f] (list [1] (as 'F32 [1.5]) [2.5])))
+(set TJ4 (table [j e f] (list [1 2 3 4] (as 'F32 [1.5 2.5 3.5 4.5]) [2.5 3.5 4.5 5.5])))
+(at (select {r: (if (< (count j) 99) e f) from: TJ}) 'r) -- (as 'F32 [1.5])
+(at (select {r: (if (< (count j) 99) e f) from: TJ}) 'r) -- (at (select {r: e from: TJ}) 'r)
+(at (select {r: (if (< (count j) 99) e f) from: TJ4}) 'r) -- (at (select {r: e from: TJ4}) 'r)
+(at (select {r: (if (> (sum j) -1) e f) from: TJ}) 'r) -- (as 'F32 [1.5])
+(at (select {r: (if (> (sum j) 99) f e) from: TJ}) 'r) -- (as 'F32 [1.5])
+(at (select {r: (if (< (count j) 99) (+ e 1) f) from: TJ}) 'r) -- (at (select {r: (+ e 1) from: TJ}) 'r)
+(at (select {r: (if (< (count j) 99) (+ j 1) e) from: TJ}) 'r) -- (at (select {r: (+ j 1) from: TJ}) 'r)
+(at (select {r: (if (< (count j) 99) (as 'I32 j) f) from: TJ}) 'r) -- [1i]
+(at (select {r: (if (< (count j) 99) e f) from: TJ where: (> j 0)}) 'r) -- (as 'F32 [1.5])
+(at (update {r: (if (< (count j) 99) e f) from: TJ}) 'r) -- (as 'F32 [1.5])
+(at (select {a: j r: (if (> (sum j) -1) e f) from: TJ}) 'r) -- (as 'F32 [1.5])
+;; a test per row over one row, and a call over the if, are as before
+(at (select {r: (if (< j 99) e f) from: TJ}) 'r) -- [1.5]
+(at (select {r: (+ 0 (if (< (count j) 99) e f)) from: TJ}) 'r) -- [1.5]
+
+;; distinct, reverse, asc, desc and where over the if give what they give
+;; over the arm alone: they read it as its column
+(at (select {r: (distinct (if (> (sum i) 5) b f)) from: T}) 'r) -- [true false]
+(at (select {r: (reverse (if (> (sum i) 5) i f)) from: T}) 'r) -- [1 4 1 3]
+(at (select {r: (asc (if (< (count j) 99) e f)) from: TJ4}) 'r) -- (as 'F32 [1.5 2.5 3.5 4.5])
+(at (select {r: (desc (if true b f)) from: T}) 'r) -- [true true false false]
+(at (select {r: (where (if true b f)) from: T}) 'r) -- [0 2]
+(at (select {r: (distinct (if (< (count j) 99) e f)) from: TJ}) 'r) -- (as 'F32 [1.5])

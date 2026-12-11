@@ -945,6 +945,17 @@ typedef struct ray_graph {
      * key, a join, a count of a select, a delete, the window form) leaves
      * such an `if` to the evaluator from ray_if. */
     bool            if_cell_catch;
+    /* The note of the taken-arm walk (if_arm_per_row, pivot.c): per node,
+     * its answer and the levels below it, kept for the whole plan so the
+     * walks of nested ifs that share an argument visit it once in all
+     * (#2536).  if_arm_count: node_count when the note was made; a plan
+     * that grew since makes a new one.  if_arm_scan: the plan reads a
+     * column; when it reads none, no arm reads one and no walk is made.
+     * Freed with the plan. */
+    uint8_t*        if_arm_room;
+    ray_t*          if_arm_hdr;
+    uint32_t        if_arm_n, if_arm_count;
+    bool            if_arm_scan;
     /* Set when ray_if left such an `if` to the evaluator for want of
      * if_cell_catch: the evaluator then reads it as the plan would
      * (if_cell_direct), an aggregate of it counting the rows (#2144) */

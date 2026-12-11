@@ -827,7 +827,7 @@ RTimedead -- [09:30:00.000 11:00:00.000]
 (at (select {k: (if (> (sum x) 3) x 0) from: TR}) 'k) -- [0 1 2 3 4 5]
 (at (select {k: (if (< (sum x) 3) x 7) from: TR}) 'k) -- [7 7 7 7 7 7]
 (at (select {k: (if (> (max x) 3) 1.5 x) from: TR}) 'k) -- [1.5 1.5 1.5 1.5 1.5 1.5]
-(at (select {k: (if (< (max x) 3) 1.5 x) from: TR}) 'k) -- [0.0 1.0 2.0 3.0 4.0 5.0]
+(at (select {k: (if (< (max x) 3) 1.5 x) from: TR}) 'k) -- [0 1 2 3 4 5]
 
 ;; A condition of another type follows the interpreter's truthiness (zero
 ;; I64 or F64 and null are false) per cell.  It was read as raw bytes, so

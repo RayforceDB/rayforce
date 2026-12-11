@@ -24,8 +24,8 @@
 (at (select {p: (if (> (sum v) 0) (first l) 'x) from: T}) 'p) -- [1 2]
 (at (select {p: (if false "q" (first (reverse l))) from: T}) 'p) -- [7 8 9]
 (at (select {p: (if true (at l 0) 0) from: T}) 'p) -- (list [1 2])
-(at (select {p: (if true (first l) 2.5) from: T}) 'p) -- [1.0 2.0]
-(at (select {p: (if true [1 2] 2.5) from: T}) 'p) -- [1.0 2.0]
+(at (select {p: (if true (first l) 2.5) from: T}) 'p) -- [1 2]
+(at (select {p: (if true [1 2] 2.5) from: T}) 'p) -- [1 2]
 ;; a number the if's type holds is read as that type, as written in place
 (at (select {p: (if (> v 2) (first l) 2.5) from: W where: (> v 1)}) 'p) -- [2.5 7.0 7.0]
 (at (update {p: (if (> v 2) (F l) 2.5) from: W where: (> v 1)}) 'p) -- [0Nf 2.5 7.0 7.0]

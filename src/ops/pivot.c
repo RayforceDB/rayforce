@@ -1024,11 +1024,16 @@ static bool if_type_eager_ok(int8_t bt, int8_t out) {
 
 /* Out of line: inlined into exec_if it cost the serial STR descriptor
  * build there about 5% (same instructions, its loops laid out worse). */
+static bool if_one_row_taken_own(ray_graph_t* g, ray_op_t* op, ray_t* cond_v);
 static __attribute__((noinline)) ray_t* exec_if_selected(ray_graph_t* g, ray_op_t* op, ray_t* cond_v) {
     if (!g || !g->table || !cond_v || cond_v->type != RAY_BOOL)
         return NULL;
     int64_t nrows = ray_table_nrows(g->table);
     if (cond_v->len != nrows) return NULL;
+    /* over one row, a test of one value (a reduction, not a test per
+     * row) takes one arm: the eager arm answers with the taken column in
+     * its own type, as it does over more rows (#2536) */
+    if (nrows == 1 && if_one_row_taken_own(g, op, cond_v)) return NULL;
 
     if (!if_lazy_supported_type(op->out_type)) return NULL;
 
@@ -2523,6 +2528,142 @@ static bool if_cond_per_row(ray_graph_t* g, ray_op_t* n, int* budget) {
     return false;
 }
 
+/* No node of the plan reads the `if`'s value: its answer is the plan's
+ * answer, and an arm of its own type in it is read by no kernel planned
+ * for the `if`'s type (#2536).  A projection places it in its table as
+ * it is, and a sort reads it only as one of its keys; another node that
+ * holds its inputs in a list (a group, a join, a window, a pivot) counts
+ * as a reader. */
+static bool if_unread(ray_graph_t* g, const ray_op_t* op) {
+    uint32_t id = op->id;
+    for (uint32_t i = 0; i < g->node_count; i++) {
+        const ray_op_t* n = &g->nodes[i];
+        if (n->id == id || (n->flags & OP_FLAG_DEAD)) continue;
+        if ((n->arity > 0 && n->in_id[0] == id) || (n->arity > 1 && n->in_id[1] == id)) return false;
+    }
+    for (uint32_t i = 0; i < g->ext_count; i++) {
+        const ray_op_ext_t* e = g->ext_nodes[i];
+        if (!e || e->base.id == id) continue;
+        switch (e->base.opcode) {
+        case OP_SORT:
+            for (uint32_t c = 0; c < e->sort.n_cols; c++)
+                if (e->sort.columns[c] == id) return false;
+            break;
+        case OP_GROUP: case OP_JOIN: case OP_WINDOW_JOIN: case OP_WINDOW: case OP_PIVOT:
+            return false;
+        default:
+            if (e->third_in == id) return false;
+        }
+    }
+    return true;
+}
+
+/* An arm that reads a column row by row: one value per row, so over a
+ * table of one row its one value is that row's, not one value to spread
+ * (#2536).  It reads at least one column and every node of it is row-wise;
+ * a literal in it is one value. */
+#define IF_ARM_DEPTH 32
+/* 1: the arm reads a column row by row; 0: it reads none (literals); -1:
+ * a node of it is not row-wise; -2: deeper than the walk looks.  *below:
+ * the levels under `n`, when the answer is 0 or 1.  A node walked to its
+ * end is noted with its answer and its levels, -1 included, so a node the
+ * arm shares (a helper's argument, read once per use) is walked once;
+ * met again, the note gives the answer the walk would, its depth limit
+ * included (#2288).  A walk stopped by the depth is not noted. */
+#define IF_ARM_NOT_ROWWISE 0xFF
+static int if_arm_per_row_at(ray_graph_t* g, ray_op_t* n, int depth, ray_dag_walk_t* w, int* below) {
+    *below = 0;
+    if (!n) return -1;
+    if (depth > IF_ARM_DEPTH) return -2;
+    if (n->opcode == OP_SCAN) return 1;
+    uint8_t* room = ray_dag_walk_room(w, g);
+    if (room && n->id < w->n && room[n->id]) {
+        if (room[n->id] == IF_ARM_NOT_ROWWISE) return -1;
+        *below = (room[n->id] & 0x7F) - 1;
+        return depth + *below > IF_ARM_DEPTH ? -2 : room[n->id] >> 7;
+    }
+    if (n->opcode == OP_CONST) {
+        ray_op_ext_t* ext = find_ext(g, n->id);
+        int r = ext && ext->literal && ray_is_atom(ext->literal) ? 0 : -1;
+        if (w->room && n->id < w->n) w->room[n->id] = r ? IF_ARM_NOT_ROWWISE : 1;
+        return r;
+    }
+    bool pass = n->opcode == OP_ALIAS || n->opcode == OP_MATERIALIZE;
+    if (!pass && !if_op_rowwise(n->opcode)) return -1;
+    int reads = 0, most = 0, b;
+    #define ARM_OF(c) do {                                                \
+        int r_ = if_arm_per_row_at(g, (c), depth + 1, w, &b);             \
+        if (r_ == -1 && w->room && n->id < w->n) w->room[n->id] = IF_ARM_NOT_ROWWISE; \
+        if (r_ < 0) return r_;                                            \
+        reads |= r_;                                                      \
+        if (b + 1 > most) most = b + 1;                                   \
+    } while (0)
+    if (pass) {
+        ARM_OF(op_child(g, n, 0));
+    } else {
+        for (int k = 0; k < n->arity && k < 2; k++) ARM_OF(op_child(g, n, k));
+        if (n->opcode == OP_IF || n->opcode == OP_SUBSTR || n->opcode == OP_REPLACE) {
+            ray_op_ext_t* ext = find_ext(g, n->id);
+            if (!ext || ext->third_in >= g->node_count) return -1;
+            ARM_OF(op_node(g, ext->third_in));
+        }
+    }
+    #undef ARM_OF
+    if (w->room && n->id < w->n) w->room[n->id] = (uint8_t)((most + 1) | (reads << 7));
+    *below = most;
+    return reads;
+}
+
+static bool if_arm_per_row(ray_graph_t* g, ray_op_t* n) {
+    /* one note for the plan: the walks of all its ifs share it.  A plan
+     * that reads no column has no arm that reads one. */
+    if (g->if_arm_count != g->node_count) {
+        if (g->if_arm_hdr) ray_free(g->if_arm_hdr);
+        g->if_arm_hdr = NULL; g->if_arm_room = NULL; g->if_arm_n = 0;
+        g->if_arm_count = g->node_count;
+        g->if_arm_scan = false;
+        for (uint32_t i = 0; i < g->node_count && !g->if_arm_scan; i++)
+            g->if_arm_scan = g->nodes[i].opcode == OP_SCAN;
+    }
+    if (!g->if_arm_scan) return false;
+    /* the room is made at the first visit: the plain visits before it
+     * would be walked again by each if */
+    ray_dag_walk_t w = { g->if_arm_room, g->if_arm_hdr, g->if_arm_n,
+                         g->if_arm_hdr ? RAY_DAG_WALK_PLAIN + 1 : RAY_DAG_WALK_PLAIN };
+    int below;
+    int r = if_arm_per_row_at(g, n, 0, &w, &below);
+    g->if_arm_room = w.room; g->if_arm_hdr = w.hdr; g->if_arm_n = w.n;
+    return r == 1;
+}
+
+/* A plain column type: an arm of it stands for itself (#2536). */
+static bool if_own_type(int8_t t) {
+    switch (t) {
+    case RAY_BOOL: case RAY_U8: case RAY_I16: case RAY_I32: case RAY_I64:
+    case RAY_F32: case RAY_F64:
+    case RAY_DATE: case RAY_TIME: case RAY_TIMESTAMP: case RAY_TIMESPAN:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Over a table of one row, does a test of one value (no path from it to
+ * a column but through a reduction) take an arm the eager arm gives in its
+ * own type: a column read row by row of another plain type than the if's,
+ * whose value nothing else reads (#2536)? */
+static bool if_one_row_taken_own(ray_graph_t* g, ray_op_t* op, ray_t* cond_v) {
+    if (!cond_v || cond_v->type != RAY_BOOL || ray_is_atom(cond_v) || cond_v->len != 1) return false;
+    if (!if_own_type(op->out_type)) return false;
+    ray_op_ext_t* ext = find_ext(g, op->id);
+    if (!ext || ext->third_in >= g->node_count) return false;
+    ray_op_t* tk = if_cond_cell(cond_v, 0) ? op_child(g, op, 1) : op_node(g, ext->third_in);
+    if (!tk || tk->out_type == op->out_type || !if_own_type(tk->out_type)) return false;
+    int budget = 256;
+    if (if_cond_per_row(g, op_child(g, op, 0), &budget)) return false;
+    return if_arm_per_row(g, tk) && if_unread(g, op);
+}
+
 static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
     /* cond = inputs[0], then = inputs[1], else_id stored in ext->third_in */
     ray_t* cond_v = cond_in ? cond_in : exec_node(g, op_child(g, op, 0));
@@ -2558,7 +2699,15 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
             ray_release(cond_v);
             return tk;
         }
-        if (!ray_is_atom(tk) && tk->len != 1 && tk->type == op->out_type) {
+        /* A taken column of another plain type is the answer as it is,
+         * as the arm alone gives it, when nothing else reads the `if`:
+         * it is not widened to the other arm's type (#2536).  A column of
+         * one value is that, not one value to spread, when the arm reads
+         * a column row by row: over a table of one row (#2536). */
+        if (!ray_is_atom(tk) &&
+            (tk->type == op->out_type || (if_own_type(tk->type) && if_own_type(op->out_type))) &&
+            (tk->len != 1 || if_arm_per_row(g, untaken == 1 ? else_op : then_op)) &&
+            (tk->type == op->out_type || if_unread(g, op))) {
             ray_release(cond_v);
             return tk;
         }
