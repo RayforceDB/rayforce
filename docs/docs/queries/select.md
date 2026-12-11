@@ -1031,7 +1031,16 @@ of `w` the query reads: under `by:` each group's own `w`, in a select and an
 over the group's rows gives it, so a value of `n` that only another group's
 `w` holds is not a member. `find` of a column's rows in a column,
 `(find w n)`, looks each row up in the same `w`: under `by:` the group's,
-an index into the group's rows.
+an index into the group's rows. A helper or a lambda written in place
+whose body is straight-line, lets of expressions and expressions built of
+builtin calls, its parameters, free names, values written in place and
+calls of other such helpers, answers so too when its `in`, `not-in` or
+`find` tests rows it reads in rows it reads: a parameter given a column's
+rows, or a free name that is a column of the query's table; a global or a
+value written in place is the same set for every group. A body with
+control flow (`if`, `and`, `or`, `do`, `while`, `times`, `try`, `set`) or
+one that calls a lambda through `map` and its kin keeps its call over the
+whole table, as before: a known limitation.
 
 In a select without `by:`, an output that is the membership of an atom in
 an earlier output, `{a: (cs n) r: (in 2 a)}`, reads the value the select

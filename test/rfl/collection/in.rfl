@@ -449,11 +449,8 @@ GWhf -- (list [3.5 0Nf] [0Nf 2.5] [0Nf 0Nf])
 (at (select {r: (An2 x w) from: TW by: g}) 'r) -- GWin
 (at (select {r: (An3 x w) from: TW by: g}) 'r) -- GWin
 (at (select {r: (An4 x w) from: TW by: g}) 'r) -- (at (select {r: (* (in x CS) (deltas x)) from: TW by: g}) 'r)
-;; a lambda map calls over the rows, and a let read in the order the body
-;; runs: a let after the membership does not hide the column it read, one
-;; before it does
-(set hm6 (fn [a] (map (fn [y] (in y w)) a)))
-(at (select {r: (hm6 x) from: TW by: g}) 'r) -- (map (fn [k] (GW (fn [xs ws] (map (fn [y] (in y ws)) xs)) k)) [0 1 2])
+;; a let read in the order the body runs: a let after the membership does
+;; not hide the column it read, one before it does
 (set hg1 (fn [] (let r0 (in x w)) (let w CS) r0))
 (set hg2 (fn [] (let w CS) (let b (in x w)) (* b (deltas x))))
 (at (select {r: (hg1) from: TW by: g}) 'r) -- GWin
@@ -466,9 +463,9 @@ GWhf -- (list [3.5 0Nf] [0Nf 2.5] [0Nf 0Nf])
 ;; per let: the set at its end, w scaled back to itself, is the group's
 (set h4b (fn [a b] (let c1 b) (let c2 (/ (+ (+ c1 c1) (+ c1 c1)) 4.0)) (let c3 (/ (+ (+ c2 c2) (+ c2 c2)) 4.0)) (let c4 (/ (+ (+ c3 c3) (+ c3 c3)) 4.0)) (let c5 (/ (+ (+ c4 c4) (+ c4 c4)) 4.0)) (let c6 (/ (+ (+ c5 c5) (+ c5 c5)) 4.0)) (let c7 (/ (+ (+ c6 c6) (+ c6 c6)) 4.0)) (let c8 (/ (+ (+ c7 c7) (+ c7 c7)) 4.0)) (in a c8)))
 (at (select {r: (h4b x w) from: TW by: g}) 'r) -- GWin
-;; A lambda map and its kin call over a global and the rows gives each
-;; parameter its own argument: the global set stays one set for every group,
-;; as inline, for map, map-left and map-right, in and find
+;; A helper whose body holds control flow or calls a lambda through map and
+;; its kin keeps its whole-table call, as dev: over a global set that is
+;; the answer written inline too
 (set hmp (fn [a] (let m (map (fn [s y] (in y s)) CS a)) (* m (deltas a))))
 (set hmq (fn [a] (let m (map (fn [s y] (find s y)) CS a)) (+ m (sums a))))
 (set hml (fn [a] (let m (map-left (fn [y s] (in y s)) a CS)) (* m (deltas a))))
@@ -478,30 +475,6 @@ GWhf -- (list [3.5 0Nf] [0Nf 2.5] [0Nf 0Nf])
 (at (select {r: (hmq x) from: TW by: g}) 'r) -- (at (select {r: (+ (map (fn [s y] (find s y)) CS x) (sums x)) from: TW by: g}) 'r)
 (at (select {r: (hml x) from: TW by: g}) 'r) -- (at (select {r: (* (map-left (fn [y s] (in y s)) x CS) (deltas x)) from: TW by: g}) 'r)
 (at (select {r: (hmr x) from: TW by: g}) 'r) -- (at (select {r: (* (map-right (fn [s y] (in y s)) CS x) (deltas x)) from: TW by: g}) 'r)
-;; a lambda handed to map by its name or by a let is called as one written
-;; there: the group's w
-(set hin (fn [y] (in y w)))
-(set hm7 (fn [a] (map hin a)))
-(set hm7d (fn [a] (let m (map hin a)) (* m (deltas a))))
-(set hml2 (fn [a] (let f (fn [y] (in y w))) (map f a)))
-(set hml3 (fn [a] (let f (fn [y] (in y w))) (let m (map f a)) (* m (deltas a))))
-(set GWm7 (map (fn [k] (GW (fn [xs ws] (map (fn [y] (in y ws)) xs)) k)) [0 1 2]))
-(set GWm7d (map (fn [k] (GW (fn [xs ws] (* (map (fn [y] (in y ws)) xs) (deltas xs))) k)) [0 1 2]))
-(at (select {r: (hm7 x) from: TW by: g}) 'r) -- GWm7
-(at (select {r: (hm7d x) from: TW by: g}) 'r) -- GWm7d
-(at (select {r: (hml2 x) from: TW by: g}) 'r) -- GWm7
-(at (select {r: (hml3 x) from: TW by: g}) 'r) -- GWm7d
-;; a do keeps its lets; after an if whose test is no literal, a name is the
-;; rows only when every way through binds it to the rows (an arm's let, or
-;; the binding before where a way does not bind it), and so is the if's
-;; value: otherwise the helper keeps its whole-table call, as dev; an arm
-;; under a test written as false binds nothing, one under true surely runs
-(set hdod (fn [a b] (do (let b CS) 0) (let m (in a b)) (* m (deltas a))))
-(set hdead (fn [a b] (let s b) (if false (let s CS) 0) (let m (in a s)) (* m (deltas a))))
-(set htrue (fn [a b] (let s CS) (if true (let s b) 0) (let m (in a s)) (* m (deltas a))))
-(at (select {r: (hdod x w) from: TW by: g}) 'r) -- (map (fn [k] (GW hdod k)) [0 1 2])
-(at (select {r: (hdead x w) from: TW by: g}) 'r) -- (map (fn [k] (GW hdead k)) [0 1 2])
-(at (select {r: (htrue x w) from: TW by: g}) 'r) -- (map (fn [k] (GW htrue k)) [0 1 2])
 (set FLAG 1)
 (set CS2 [2.5 0.5])
 (set ifb1 (fn [a] (if (> 1 0) (let w CS) (let w CS)) (let m (in a w)) (* m (deltas a))))
@@ -517,10 +490,59 @@ INCS -- (list [0Nf 0.0] [-8.0 0.0] [2.5 4.0])
 (at (select {r: (ifb6 x w) from: TW by: g}) 'r) -- INCS
 (at (select {r: (ifb7 x w) from: TW by: g}) 'r) -- INCS
 (at (select {r: (sum (ifb7 x w)) from: TW by: g}) 'r) -- (at (select {r: (sum (* (in x CS) (deltas x))) from: TW by: g}) 'r)
+;; lets in code that may not run, a membership of the rows in code that may
+;; not run: the set at the end is CS, as written inline
+(set FLAG0 0)
+(set hA1 (fn [a b] (let s b) (if (> FLAG0 0) 0 (== (type (let s CS)) (type CS)) 1 2) (let m (in a s)) (* m (deltas a))))
+(set hA2 (fn [a b] (let s b) (if (> FLAG0 0) 0 false 1 (in 1.0 (let s CS)) 2 3) (let m (in a s)) (* m (deltas a))))
+(set hA3 (fn [a b] (let s b) (if (> FLAG0 0) 0 (in 1.0 (let s CS)) 1) (let m (in a s)) (* m (deltas a))))
+(set hB1 (fn [a b] (let s CS) (and (> FLAG0 0) (in 1.0 (let s b))) (let m (in a s)) (* m (deltas a))))
+(set hB2 (fn [a b] (let s CS) (or (< FLAG0 1) (in 1.0 (let s b))) (let m (in a s)) (* m (deltas a))))
+(set hC1 (fn [a b] (let s CS) (while (> FLAG0 0) (let s b)) (let m (in a s)) (* m (deltas a))))
+(set hC2 (fn [a b] (let s CS) (times FLAG0 (let s b)) (let m (in a s)) (* m (deltas a))))
+(set hD1 (fn [a b] (let s CS) (try (+ (raise "x") (in 1.0 (let s b))) 0) (let m (in a s)) (* m (deltas a))))
+(set hE2 (fn [a b] (let m (if (> FLAG0 0) (in a b) (in a CS))) (* m (deltas a))))
+(set hE3 (fn [a b] (if (> FLAG0 0) (set ZZ (in a b))) (* (in a CS) (deltas a))))
+(set hE4 (fn [a b] (while (> FLAG0 0) (in a b)) (* (in a CS) (deltas a))))
+(set hE6 (fn [a b] (if (> FLAG0 0) (in a b) false) (* (in a CS) (deltas a))))
+(at (select {r: (hA1 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hA2 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hA3 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hB1 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hB2 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hC1 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hC2 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hD1 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hE2 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hE3 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hE4 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hE6 x w) from: TW by: g}) 'r) -- INCS
 
 ;; Known bugs found alongside, not fixed here:
+;; A helper (or a lambda) whose body holds control flow (if, and, or, do,
+;; while, times, try, set) or calls a lambda through map and its kin keeps
+;; its whole-table call under by:, as dev, though its in, not-in or find of
+;; the rows in the rows should see each group's rows, as the direct call
+;; over the group's rows does:
+;; (set hm6 (fn [a] (map (fn [y] (in y w)) a)))
+;; (at (select {r: (hm6 x) from: TW by: g}) 'r) -- (list [true false] [false true] [false false])   ;; xfail BUG: a lambda handed to map in a helper: dev's [[true false] [true true] [true false]]
+;; (set hin (fn [y] (in y w)))
+;; (set hm7 (fn [a] (map hin a)))
+;; (at (select {r: (hm7 x) from: TW by: g}) 'r) -- (list [true false] [false true] [false false])   ;; xfail BUG: a helper handed to map by its name: dev's [[true false] [true true] [true false]]
+;; (set hm7d (fn [a] (let m (map hin a)) (* m (deltas a))))
+;; (at (select {r: (hm7d x) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])   ;; xfail BUG: dev's [[0Nf 0.0] [-8.0 -0.5] [2.5 0.0]]
+;; (set hml2 (fn [a] (let f (fn [y] (in y w))) (map f a)))
+;; (at (select {r: (hml2 x) from: TW by: g}) 'r) -- (list [true false] [false true] [false false])   ;; xfail BUG: a lambda bound by a let and handed to map: dev's [[true false] [true true] [true false]]
+;; (set hml3 (fn [a] (let f (fn [y] (in y w))) (let m (map f a)) (* m (deltas a))))
+;; (at (select {r: (hml3 x) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])   ;; xfail BUG: dev's [[0Nf 0.0] [-8.0 -0.5] [2.5 0.0]]
+;; (set hdod (fn [a b] (do (let b CS) 0) (let m (in a b)) (* m (deltas a))))
+;; (at (select {r: (hdod x w) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])   ;; xfail BUG: a do in the body: dev's [[0Nf 0.0] [-8.0 -0.5] [2.5 0.0]]
+;; (set hdead (fn [a b] (let s b) (if false (let s CS) 0) (let m (in a s)) (* m (deltas a))))
+;; (at (select {r: (hdead x w) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])   ;; xfail BUG: an if under a test written as false: dev's [[0Nf 0.0] [-8.0 -0.5] [2.5 0.0]]
+;; (set htrue (fn [a b] (let s CS) (if true (let s b) 0) (let m (in a s)) (* m (deltas a))))
+;; (at (select {r: (htrue x w) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])   ;; xfail BUG: an if under a test written as true: dev's [[0Nf 0.0] [-8.0 -0.5] [2.5 0.0]]
 ;; (set hif (fn [a b] (if (> 0 1) (let b CS) 0) (let m (in a b)) (* m (deltas a))))
-;; (at (select {r: (hif x w) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])   ;; xfail BUG: an if arm whose test is no literal may bind the set to a global, so the helper keeps its whole-table call and answers as dev, [[0Nf 0.0] [-8.0 -0.5] [2.5 0.0]], though the arm never runs
+;; (at (select {r: (hif x w) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])   ;; xfail BUG: an if arm that never runs: dev's [[0Nf 0.0] [-8.0 -0.5] [2.5 0.0]]
 ;; (at (select {r: (find w x) from: TW}) 'r) -- (find (at TW 'w) (at TW 'x))   ;; xfail BUG: a keyless select calls find row by row, so a haystack column of atoms raises type ("vec arg must be a list"), with or without where:, as map did before #2103
 ;; (at (select {c: (sum (in s (list "qq"))) from: TG by: (> n 2)}) 'c) -- [1 1]   ;; xfail BUG: an aggregate evaluated per group needs one column group key; a computed or multi-column key errors "could not resolve scalar group key symbol" (also (sum (reverse n)))
 ;; Name resolution inside a query (planned binder work), not `in` itself:
