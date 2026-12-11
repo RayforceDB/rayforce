@@ -1,7 +1,10 @@
 ;; A let in an arm the if's literal tests never take binds nothing, so a name
 ;; the helper bound before the if keeps that binding for the aggregate walk,
-;; as the direct call keeps it (#2531).  A let in an arm that is taken, or
-;; that a test which is not a literal may take, binds as before (#2509).
+;; as the direct call keeps it (#2531).  A let in an arm that is taken binds
+;; as before (#2509); one in an arm a test which is not a literal may skip
+;; keeps the binding from before the if as well, when every test of the if
+;; is the same for every row.  A test that reads a row leaves the walk as
+;; before.
 (set T (table [i k] (list [3 1 4 1] [1 2 1 2])))
 (set T0 (select {from: T where: (> i 100)}))
 (set q [10 20])
@@ -37,7 +40,7 @@
 (at (select {r: ((fn [x] (let q x) (let q 5) (sum q)) i) from: T}) 'r) -- [5 5 5 5]
 (set he (fn [x] (let q x) (if false 0 (let q 5)) (count q)))
 (at (select {r: (he i) from: T}) 'r) -- [1 1 1 1]
-;; a test that is not a literal, the same for every row: as before
+;; a test that reads a row (the count of the argument): as before
 (set hn (fn [x] (let q x) (if (> (count x) 99) (let q 5) 0) (- q (sum q))))
 (at (select {r: (hn i) from: T}) 'r) -- (at (select {r: ((fn [x] (let q x) (if (> (count x) 99) (let q 5) 0) (- q (sum q))) i) from: T}) 'r)
 ;; an untaken arm does not join the other arms of its if, so the order of
@@ -48,6 +51,8 @@
 (at (select {r: (hg i) from: T}) 'r) -- [6 6 6 6]
 (set hk (fn [x] (let q x) (if false (let q 5) true (let q 6) 0) (count q)))
 (at (select {r: (hk i) from: T}) 'r) -- [1 1 1 1]
-;; the arm after a test that is not a literal reads as before
+;; the arm after a test that is not a literal may be skipped: the name
+;; keeps the binding from before the if, as the direct call
 (set hm (fn [x] (let q x) (if false (let q 5) (> 3 1) 0 (let q 6)) (sum q)))
-(at (select {r: (hm i) from: T}) 'r) -- [3 1 4 1]
+(hm [3 1 4 1]) -- 9
+(at (select {r: (hm i) from: T}) 'r) -- [9]
