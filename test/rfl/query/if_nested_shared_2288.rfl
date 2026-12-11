@@ -21,3 +21,7 @@
 (update {r: (if (== (first n) 2) (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (xbar (first n) 0))))))))))))))))))))) 7) from: T where: (> n 1)}) !- domain
 (at (update {r: (if (== (first n) 1) (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (xbar (first n) 0))))))))))))))))))))) 7) from: T where: (> n 1)}) 'r) -- [0Nl 7 7]
 (at (select {r: (if (== (first n) 2) (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (xbar n 0))))))))))))))))))))) n) from: T}) 'r) -- [1 2 3]
+;; over one row the taken arm's checks (#2536) visit the shared argument
+;; once too: at 30 levels a walk per read does not end
+(set T1 (table [n k] (list [1] [1])))
+(at (select {r: (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge n)))))))))))))))))))))))))))))) from: T1}) 'r) -- [1]

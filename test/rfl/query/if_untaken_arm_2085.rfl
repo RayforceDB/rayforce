@@ -55,9 +55,10 @@
 ;; beside an untaken arm that raises, as beside a valid arm in its place
 (at (select {r: (if (> (count i) 99) (+ f "zq2085") i) from: F}) 'r) -- (at (select {r: (if (> (count i) 99) f i) from: F}) 'r)
 (at (select {r: (if (> (count i) 0) i (+ f "zq2085")) from: F}) 'r) -- (at (select {r: (if (> (count i) 0) i f) from: F}) 'r)
-;; the untaken arm's length plays no part beside a taken column
-(at (select {r: (if (> (count i) 99) [1.5 2.5] i) from: F}) 'r) -- [3.0 1.0 4.0 1.0]
-(at (select {r: (if (> (count i) 0) i [1.5 2.5]) from: F}) 'r) -- [3.0 1.0 4.0 1.0]
+;; the untaken arm's length plays no part beside a taken column, nor its
+;; type: the taken column is the answer in its own type, as alone (#2536)
+(at (select {r: (if (> (count i) 99) [1.5 2.5] i) from: F}) 'r) -- [3 1 4 1]
+(at (select {r: (if (> (count i) 0) i [1.5 2.5]) from: F}) 'r) -- [3 1 4 1]
 ;; a taken arm of one value beside an untaken arm that raises is spread
 ;; over the (kept) rows, as beside a valid arm in its place, as the if's type
 (at (select {r: (if (> (count i) 99) (+ f "zq2085") 1) from: F}) 'r) -- [1.0 1.0 1.0 1.0]

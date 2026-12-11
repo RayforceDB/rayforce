@@ -258,6 +258,7 @@ void ray_graph_free(ray_graph_t* g) {
     if (!g) return;
 
     ray_graph_binds_free(g);
+    if (g->if_arm_hdr) { ray_free(g->if_arm_hdr); g->if_arm_hdr = NULL; }
     if (g->cexpr_notes) ray_graph_notes_free(g);
     if (g->compile_err) { ray_error_free(g->compile_err); g->compile_err = NULL; }   /* errors are not refcounted */
 
