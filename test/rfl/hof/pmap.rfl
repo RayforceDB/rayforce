@@ -50,6 +50,12 @@ pa -- 5
 (pmap bad2 N) !- type
 (set firstbad (fn [x] (if (== x 0) (+ x 'a) (count (distinct (% (* B 7) (+ 1 (% x 97))))))))
 (pmap firstbad N) !- type
+;; the error a try hands its handler is map's: code, message, usage and
+;; frames, through a lambda calling the failing one too (#2579)
+(try (pmap bad N) (fn [e] e)) -- (try (map bad N) (fn [e] e))
+(set badw (fn [x] (+ 1 (bad x))))
+(try (pmap badw N) (fn [e] e)) -- (try (map badw N) (fn [e] e))
+(try (pmap bad2 N) (fn [e] e)) -- (try (map bad2 N) (fn [e] e))
 
 ;; Not proven pure: runs as map, effects and all, in order.
 (set acc 0)

@@ -537,7 +537,7 @@ static const ray_sig_entry_t own_sigs[] = {
     /* docs:  (a collection `val` gives one row per element; same as `map-right`). Same-type atom results form a typed vector, otherwise a list. String results that repeat shared strings beyond 1 GiB of extra data ([values that repeat their parts](../data-types/collections.md#values-that-repeat-their-parts)) fail with `limit`. Exactly 2 or 3 arguments, else `domain` */
     {"pmap", "(pmap <fn: fn> <x: vector or list>) or (pmap <fn: fn> <val: any> <x: vector or list>)",
      "`map` with the calls run in parallel on the pool's workers when the function is proven pure and the calls are worth it; the same result, result types, error and 2 or 3 arguments as `map`"},
-    /* docs: , else `domain` */
+    /* docs: , else `domain`. No call is made twice: a failed call's error is the answer, not made again */
     {"map-left", "(map-left <fn: fn> <left: any> <right: any>)",
      "Map each element of the left over the whole right"},
     {"map-right", "(map-right <fn: fn> <left: any> <right: any>)",

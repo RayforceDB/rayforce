@@ -2529,6 +2529,70 @@ static test_result_t test_pmap_embedder_fn(void) {
     PASS();
 }
 
+/* A failed element runs once (#2579): the worker's error is the answer,
+ * with map's message and frames, and the calling thread does not make it
+ * again.  An embedder native the seam takes as pure counts its calls per
+ * element: each element up to the failing one exactly once, none past it
+ * more than once, and the answer is map's. */
+#define EMB_ONCE_N 2000
+#define EMB_ONCE_BAD 1500
+static _Atomic(int32_t) g_emb_once[EMB_ONCE_N];
+static ray_t* g_emb_once_fn;
+static bool emb_once_pure(ray_t* fn) { return fn == g_emb_once_fn || ray_pmap_fn_pure(fn); }
+static ray_t* emb_once(ray_t* x) {
+    int64_t i = x && x->type == -RAY_I64 ? x->i64 : -1;
+    struct timespec t0, t;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    do clock_gettime(CLOCK_MONOTONIC, &t);
+    while ((t.tv_sec - t0.tv_sec) * 1000000000L + (t.tv_nsec - t0.tv_nsec) < 20000);
+    if (i >= 0 && i < EMB_ONCE_N) atomic_fetch_add(&g_emb_once[i], 1);
+    if (i == EMB_ONCE_BAD) return ray_error("domain", "once: element %lld fails", (long long)i);
+    return ray_i64(i);
+}
+static test_result_t test_pmap_error_once(void) {
+    ray_pool_t* pool = ray_pool_get();
+    if (!pool || pool->n_workers == 0) SKIP("no pool workers");
+    int64_t sym = ray_sym_intern("once", 4);
+    ray_t* f = ray_fn_unary("once", RAY_FN_NONE, emb_once);
+    TEST_ASSERT_TRUE(ray_env_bind(sym, f) == RAY_OK);
+    g_emb_once_fn = f;
+    ray_release(f);
+    ray_pmap_test_pure(emb_once_pure);
+    ray_t* em = pm_eval("(map once (til 2000))");
+    TEST_ASSERT_TRUE(em && RAY_IS_ERR(em));
+    const char* qs[] = { "(pmap once (til 2000))", "(pmap (fn [x] (+ 1 (once x))) (til 2000))" };
+    bool ran = false;
+    for (size_t k = 0; k < sizeof qs / sizeof *qs; k++) {
+        for (int j = 0; j < EMB_ONCE_N; j++) atomic_store(&g_emb_once[j], 0);
+        int64_t c = ray_pmap_test_parallel_elems();
+        ray_t* ep = pm_eval(qs[k]);
+        ran = ran || ray_pmap_test_parallel_elems() > c;
+        TEST_ASSERT_TRUE(ep && RAY_IS_ERR(ep));
+        TEST_ASSERT_STR_EQ(ray_err_code(ep), ray_err_code(em));
+        TEST_ASSERT_TRUE(ray_err_msg(ep) != NULL);
+        TEST_ASSERT_STR_EQ(ray_err_msg(ep), ray_err_msg(em));
+        ray_error_free(ep);
+        for (int j = 0; j < EMB_ONCE_N; j++) {
+            int32_t n = atomic_load(&g_emb_once[j]);
+            TEST_ASSERT_FMT(j <= EMB_ONCE_BAD ? n == 1 : n <= 1,
+                            "case %zu: element %d ran %d times", k, j, (int)n);
+        }
+    }
+    ray_error_free(em);
+    /* the frames a try hands its handler are map's */
+    ray_t* r = pm_eval("(set oncef (fn [x] (+ 1 (once x))))");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    for (int j = 0; j < EMB_ONCE_N; j++) atomic_store(&g_emb_once[j], 0);
+    TEST_ASSERT_TRUE(pm_same("(try (pmap oncef (til 2000)) (fn [e] e))",
+                             "(try (map oncef (til 2000)) (fn [e] e))"));
+    TEST_ASSERT_EQ_I(atomic_load(&g_emb_once[EMB_ONCE_BAD]), 2);   /* once each */
+    ray_pmap_test_pure(NULL);
+    g_emb_once_fn = NULL;
+    TEST_ASSERT_TRUE(ran);
+    PASS();
+}
+
 /* The probe's clock (review of #1728): scripted readings decide the route
  * for a cheap body alone.  The first call is never measured; a window one
  * stall stretched is outvoted by the next; a clock that does not move on
@@ -19251,6 +19315,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/native_takes_whole", test_native_takes_whole, lang_setup, lang_teardown },
     { "lang/eval/pmap_parallel", test_pmap_parallel, lang_setup, lang_teardown },
     { "lang/eval/pmap_embedder_fn", test_pmap_embedder_fn, lang_setup, lang_teardown },
+    { "lang/eval/pmap_error_once", test_pmap_error_once, lang_setup, lang_teardown },
     { "lang/eval/pmap_proof_identity", test_pmap_proof_identity, lang_setup, lang_teardown },
     { "lang/eval/pmap_probe_clock", test_pmap_probe_clock, lang_setup, lang_teardown },
     { "lang/eval/pmap_cheap_after_dispatch", test_pmap_cheap_after_dispatch, lang_setup, lang_teardown },

@@ -1791,9 +1791,14 @@ ray_t* ray_map_fn(ray_t** args, int64_t n) {
  * few chunks per worker.
  *
  * Errors: an error at element i stops the workers from starting elements
- * past i; the first element left without a value (an error, a skip, a
- * cancel) is evaluated again on the calling thread and the walk goes on
- * there as map's, so the error, its context and an interrupt are map's. */
+ * past i.  The task that met it keeps it with its context (the thread's
+ * message and usage, the frames its unwind recorded) and leaves its own
+ * thread as it found it.  When the first element left without a value is
+ * that error's, the calling thread takes the context on as map's call
+ * would have left it and answers the error: a failed element runs once
+ * (#2579).  Any other element left without a value (a skip, a cancel) is
+ * evaluated on the calling thread and the walk goes on there as map's, so
+ * the error, its context and an interrupt are map's. */
 #define PMAP_MIN_LEN      16
 #define PMAP_WARM_NS      (100 * 1000)
 #define PMAP_MIN_CALL_NS  (4 * 1000)
@@ -1801,11 +1806,21 @@ ray_t* ray_map_fn(ray_t** args, int64_t n) {
 #define PMAP_CHUNK_NS     (50 * 1000)
 #define PMAP_WIN_CALLS    8
 
+/* A task's failed element: its error, the thread's error state and the
+ * frames the unwind recorded, as they stood just after the call. */
+typedef struct {
+    int64_t           i;       /* the element, -1: none */
+    ray_t*            err;
+    ray_t*            frames;  /* a list of frames, NULL: none */
+    ray_error_state_t st;
+} pmap_fail_t;
+
 typedef struct {
     ray_t*   fn;
     ray_t*   val;              /* (pmap f val x): the left argument, else NULL */
     ray_t*   coll;
     ray_t**  out;              /* one value per element, NULL until made */
+    pmap_fail_t* fail;         /* one per task */
     int64_t  len, chunk;
     bool     restricted;       /* the caller's -U state, given to each worker VM */
     _Atomic(int64_t) next;     /* the next element no task has taken */
@@ -1833,8 +1848,53 @@ static int64_t (*g_pmap_task_clock)(void) = pmap_clock_default;
 void ray_pmap_test_task_clock(int64_t (*fn)(void)) { g_pmap_task_clock = fn ? fn : pmap_clock_default; }
 int64_t ray_pmap_test_parallel_elems(void) { return atomic_load(&g_pmap_par_elems); }
 
+/* Keep the task's failed element i: its error, the thread's error state
+ * and the frames recorded past the first n0 of the VM's trace, which goes
+ * back to those n0, as does the thread's error state to *st0. */
+static __attribute__((noinline, cold)) void pmap_keep_fail(pmap_fail_t* f, int64_t i, ray_t* err,
+                                                            int64_t n0, const ray_error_state_t* st0) {
+    f->i = i;
+    f->err = err;
+    ray_error_state_save(&f->st);
+    ray_t* tr = __VM->trace;
+    int64_t n = tr ? tr->len : 0;
+    if (n > n0) {
+        ray_t** fr = (ray_t**)ray_data(tr);
+        ray_t* l = ray_list_new(n - n0);
+        if (l && !RAY_IS_ERR(l)) {
+            for (int64_t k = n0; k < n; k++) { ray_retain(fr[k]); ((ray_t**)ray_data(l))[l->len++] = fr[k]; }
+            f->frames = l;
+        } else if (l) ray_error_free(l);
+        if (n0 == 0) { ray_release(tr); __VM->trace = NULL; }
+        else { for (int64_t k = n0; k < n; k++) ray_release(fr[k]); tr->len = n0; }
+    }
+    ray_error_state_restore(st0);
+}
+
+/* The calling thread takes on a task's failed element's context, as the
+ * call there would have left it, and answers its error. */
+static __attribute__((noinline, cold)) ray_t* pmap_take_fail(pmap_fail_t* f) {
+    ray_t* fr = f->frames;
+    f->frames = NULL;
+    if (fr) {
+        if (!__VM->trace) __VM->trace = fr;
+        else {
+            for (int64_t k = 0; k < fr->len; k++) {
+                ray_t* t = ray_list_append(__VM->trace, ((ray_t**)ray_data(fr))[k]);
+                if (t && !RAY_IS_ERR(t)) __VM->trace = t;
+                else { ray_error_free(t); break; }
+            }
+            ray_release(fr);
+        }
+    }
+    ray_error_state_restore(&f->st);
+    ray_t* err = f->err;
+    f->err = NULL;
+    return err;
+}
+
 static void pmap_task(void* raw, uint32_t wid, int64_t t0, int64_t t1) {
-    (void)wid; (void)t0; (void)t1;
+    (void)wid; (void)t1;
     pmap_ctx_t* c = (pmap_ctx_t*)raw;
     /* a pool worker has no VM: one for this task, as a hook dispatch binds
      * one (core/ipc.c); the calling thread, worker 0, has its own */
@@ -1854,6 +1914,10 @@ static void pmap_task(void* raw, uint32_t wid, int64_t t0, int64_t t1) {
         __VM = own;
     }
     int64_t done = 0, win_ns = 0, win_calls = 0;
+    /* the trace and error state a failed call leaves are put back to these */
+    int64_t n0 = __VM->trace ? __VM->trace->len : 0;
+    ray_error_state_t st0;
+    ray_error_state_save(&st0);
     for (;;) {
         if (atomic_load_explicit(&c->cheap, memory_order_relaxed)) break;
         int64_t ts = g_pmap_task_clock();
@@ -1868,7 +1932,7 @@ static void pmap_task(void* raw, uint32_t wid, int64_t t0, int64_t t1) {
             }
             ray_t* v = pmap_call(c->fn, c->val, c->coll, i);
             if (!v || RAY_IS_ERR(v)) {
-                if (v) ray_error_free(v);         /* the caller makes it again, with its context */
+                if (v) pmap_keep_fail(&c->fail[t0], i, v, n0, &st0);   /* the caller answers it */
                 int64_t cur = atomic_load_explicit(&c->stop, memory_order_relaxed);
                 while (i < cur && !atomic_compare_exchange_weak_explicit(
                            &c->stop, &cur, i, memory_order_relaxed, memory_order_relaxed)) {}
@@ -1908,6 +1972,9 @@ static __attribute__((noinline)) ray_t* pmap_run(ray_t** args, int64_t n);
 /* The probe's clock; a test seam replaces it with scripted readings. */
 static int64_t (*g_pmap_clock)(void) = pmap_clock_default;
 void ray_pmap_test_clock(int64_t (*fn)(void)) { g_pmap_clock = fn ? fn : pmap_clock_default; }
+/* Whether the dispatch takes the function as pure; a test seam replaces it. */
+static bool (*g_pmap_pure)(ray_t*) = ray_pmap_fn_pure;
+void ray_pmap_test_pure(bool (*fn)(ray_t*)) { g_pmap_pure = fn ? fn : ray_pmap_fn_pure; }
 
 /* Fewer than PMAP_MIN_LEN elements (any short container; map answers for
  * whatever it holds): map's call, with nothing set up before it. */
@@ -1944,6 +2011,8 @@ static __attribute__((noinline)) ray_t* pmap_run(ray_t** args, int64_t n) {
     ray_t* result = NULL;
     ray_t* ret = NULL;
     ray_t** out = NULL;
+    pmap_fail_t* fail = NULL;
+    uint32_t workers = 0;
     ray_dup_copy_t dup;
     ray_dup_copy_begin(&dup);
     int64_t i = 0;
@@ -1980,12 +2049,19 @@ static __attribute__((noinline)) ray_t* pmap_run(ray_t** args, int64_t n) {
          * of one the caches hold).  It stays here, as map's calls. */
         if (ray_pool_windows() != w0) break;
         ray_lambda_ready(fn);   /* compiled here, before any worker calls it */
-        if (!ray_pmap_fn_pure(fn)) break;   /* judged as compiled */
+        if (!g_pmap_pure(fn)) break;   /* judged as compiled */
+        workers = ray_pool_total_workers(pool);
         out = (ray_t**)ray_alloc_raw((size_t)len * sizeof(ray_t*));
-        if (!out) break;
+        fail = (pmap_fail_t*)ray_alloc_raw((size_t)workers * sizeof(pmap_fail_t));
+        if (!out || !fail) {
+            if (out) ray_free_raw(out);
+            if (fail) ray_free_raw(fail);
+            out = NULL; fail = NULL;
+            break;
+        }
         memset(out, 0, (size_t)len * sizeof(ray_t*));
+        for (uint32_t w = 0; w < workers; w++) fail[w] = (pmap_fail_t){ .i = -1 };
         ray_pool_windows_arm(false);
-        uint32_t workers = ray_pool_total_workers(pool);
         /* A chunk is about PMAP_CHUNK_NS of calls at the probe's cost, so
          * taking one (a cursor bump, two clock reads) is a small share of
          * it, and calls far cheaper than the probe saw are found after a
@@ -1994,7 +2070,7 @@ static __attribute__((noinline)) ray_t* pmap_run(ray_t** args, int64_t n) {
         int64_t share = (len - i) / ((int64_t)workers * 16);
         if (chunk > share) chunk = share;
         if (chunk < 1) chunk = 1;
-        pmap_ctx_t ctx = { .fn = fn, .val = val, .coll = coll, .out = out, .len = len,
+        pmap_ctx_t ctx = { .fn = fn, .val = val, .coll = coll, .out = out, .fail = fail, .len = len,
                            .chunk = chunk, .restricted = __VM->restricted,
                            .cheap_ns = low / 8 < PMAP_MIN_CALL_NS ? low / 8 : PMAP_MIN_CALL_NS,
                            .next = i, .stop = INT64_MAX };
@@ -2008,11 +2084,19 @@ static __attribute__((noinline)) ray_t* pmap_run(ray_t** args, int64_t n) {
         out[i] = NULL;
         ret = map_collect(&result, value, i, len, &dup);
     }
+    /* the first element without a value failed on a task: its error */
+    for (uint32_t w = 0; !ret && fail && i < len && w < workers; w++)
+        if (fail[w].i == i) ret = pmap_take_fail(&fail[w]);
     if (!ret && i < len) ret = map_walk(fn, val, coll, i, len, len, &result, &dup);   /* the rest */
     ray_dup_copy_end(&dup);
     if (out) {
         for (int64_t j = 0; j < len; j++) if (out[j]) ray_release(out[j]);
         ray_free_raw(out);
+        for (uint32_t w = 0; w < workers; w++) {
+            if (fail[w].err) ray_error_free(fail[w].err);
+            if (fail[w].frames) ray_release(fail[w].frames);
+        }
+        ray_free_raw(fail);
     }
     if (ret) { if (result) ray_release(result); return ret; }
     return result;
