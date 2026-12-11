@@ -30,3 +30,14 @@
 (sum (map count (value g))) -- m
 (key g) -- (til 997)
 (at (at g 5) 'v) -- (+ 5 (* 997 (til 21)))
+
+;; each group's row ids come from one counting pass over the rows: uneven
+;; groups first seen out of order keep table order inside each group
+(set u (table [k v] (list [c a c b a c b c] (til 8))))
+(key (xgroup u [k])) -- (list 'c 'a 'b)
+(at (at (xgroup u [k]) 'c) 'v) -- [0 2 5 7]
+(at (at (xgroup u [k]) 'a) 'v) -- [1 4]
+(at (at (xgroup u [k]) 'b) 'v) -- [3 6]
+(count (xgroup (take u 0) [k])) -- 0
+(map (fn [x] (at x 'v)) (value (xgroup (table [k v] (list [5 4 3] [0 1 2])) [k]))) -- (list [0] [1] [2])
+(at (at (xgroup (table [k v] (list [7 7 7] [0 1 2])) [k]) 7) 'v) -- [0 1 2]
