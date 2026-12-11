@@ -29,12 +29,14 @@ n -- 1
 (at (select {r: (count (if (> (count v) 9) (do (set n 1) v) 0)) from: t where: (> v 1)}) 'r) -- [3]
 (at (update {r: (count (if (> (count v) 9) (do (set n 1) v) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 3 3 3]
 
-;; inside arithmetic and under by:, the one value is counted once with the
-;; effect, in select and update alike, as before
+;; inside arithmetic, and under by: in a select, the one value is counted
+;; once with the effect, as before; under by: in an update the effect form
+;; answers as without the effect, each group's rows (#2563)
 (at (select {r: (+ 1 (count (if (> (count v) 9) (do (set n 1) v) 0))) from: t}) 'r) -- [2]
 (at (update {r: (+ 1 (count (if (> (count v) 9) (do (set n 1) v) 0))) from: t}) 'r) -- [2 2 2 2]
 (at (select {r: (count (if (> (count v) 9) (do (set n 1) v) 0)) from: t by: k}) 'r) -- [1 1]
-(at (update {r: (count (if (> (count v) 9) (do (set n 1) v) 0)) from: t by: k}) 'r) -- [1 1 1 1]
+(at (update {r: (count (if (> (count v) 9) (do (set n 1) v) 0)) from: t by: k}) 'r) -- [2 2 2 2]
+(at (update {r: (count (if (> (count v) 9) v 0)) from: t by: k}) 'r) -- [2 2 2 2]
 ;; a symbol cannot be summed: type, as without the effect
 (update {r: (sum (if true 'q s)) from: t}) !- type
 (update {r: (sum (if true (do (set n 1) 'q) s)) from: t}) !- type

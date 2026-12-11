@@ -3720,8 +3720,11 @@ static bool expr_reads_no_column(ray_t* expr, ray_t* tbl);
  * evaluator is in (rw_chain). */
 typedef struct do_bound_s do_bound_t;
 /* upd_db: the names an update by: output's group do binds, gathered at its
- * first group (update_eval_group) while upd_do is -1 */
-typedef struct { int by; uint32_t left; ray_t* upd_out; int8_t upd_rows; int8_t upd_do; int rowarm; do_bound_t* upd_db; } if_mix_state_t;
+ * first group (update_eval_group) while upd_do is -1; upd_fx, whether that
+ * output is one update_by_fx_if takes, decided there too, and upd_fxe its
+ * two forms (update_by_fx_rewrite: without the effect, the effects), made
+ * there once for its groups (#2563) */
+typedef struct { int by; uint32_t left; ray_t* upd_out; int8_t upd_rows; int8_t upd_do; int8_t upd_fx; int rowarm; do_bound_t* upd_db; ray_t* upd_fxe[2]; } if_mix_state_t;
 /* Does `e` read a local, no column of `tbl`, bound from the rows of a
  * table (ray_env_binding_rows): a query's `do` binds its `let`s so, from
  * the whole table before the groups (hoist_do_expr), where a group's direct
@@ -63676,6 +63679,22 @@ ray_t* ray_update_fn(ray_t** args, int64_t n) {
 
 static ray_t* ray_update_lowered(ray_t** args, int64_t n, bool user_fn);
 static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym);
+/* The dependency classification of the form without the effect
+ * (g_if_mix.upd_fxe[0]) across its groups, as ray_update_on keeps it for a
+ * pure output; `pure` when that form is one. */
+static _Thread_local query_dependency_cache_t g_upd_fx_deps;
+static _Thread_local bool g_upd_fx_pure;
+/* What the planner declined of the effects' form (g_if_mix.upd_fxe[1])
+ * over the output's groups, as ray_update_on keeps it for an output. */
+static _Thread_local update_decl_t g_upd_fx_decl;
+/* Release the forms g_if_mix.upd_fxe holds, and their classification. */
+static void update_by_fx_drop(void) {
+    for (int i = 0; i < 2; i++)
+        if (g_if_mix.upd_fxe[i]) { ray_release(g_if_mix.upd_fxe[i]); g_if_mix.upd_fxe[i] = NULL; }
+    for (int i = 0; i < g_upd_fx_deps.n; i++) ray_release(g_upd_fx_deps.exprs[i]);
+    g_upd_fx_deps.n = 0;
+    g_upd_fx_deps.table = NULL;
+}
 /* An update with a `by:` counts it in g_if_mix.by while it runs (#2104). */
 __attribute__((noinline, cold)) static ray_t* ray_update_on_by(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
     ray_t* prev_out = g_if_mix.upd_out;   /* set per output (ray_update_on) */
@@ -63683,6 +63702,9 @@ __attribute__((noinline, cold)) static ray_t* ray_update_on_by(ray_t* dict, ray_
     g_if_mix.by++;
     do_bound_t* prev_db = g_if_mix.upd_db;
     int8_t prev_do = g_if_mix.upd_do;
+    int8_t prev_fx = g_if_mix.upd_fx;
+    ray_t* prev_fxe[2] = { g_if_mix.upd_fxe[0], g_if_mix.upd_fxe[1] };
+    g_if_mix.upd_fxe[0] = g_if_mix.upd_fxe[1] = NULL;
     g_if_mix.upd_db = NULL;
     ray_t* r = ray_update_on(dict, tbl, inplace_sym);
     g_if_mix.by--;
@@ -63691,6 +63713,10 @@ __attribute__((noinline, cold)) static ray_t* ray_update_on_by(ray_t* dict, ray_
     do_bound_drop(&g_if_mix.upd_db);
     g_if_mix.upd_db = prev_db;
     g_if_mix.upd_do = prev_do;
+    g_if_mix.upd_fx = prev_fx;
+    update_by_fx_drop();
+    g_if_mix.upd_fxe[0] = prev_fxe[0];
+    g_if_mix.upd_fxe[1] = prev_fxe[1];
     return r;
 }
 
@@ -64246,6 +64272,137 @@ static ray_t* ray_update_lowered_in(ray_t** args, int64_t n, bool user_fn) {
     return ray_update_planned(dict, tbl, inplace_sym, false, user_fn);
 }
 
+/* Does `v`, the last form of the do `arm` of update_by_fx_if, read a name
+ * (not a column of `tbl`) that the do's earlier forms may set
+ * (if_arm_sets)?  The same if without the effect reads it before they run. */
+static bool update_by_fx_reads_set(ray_t* v, ray_t* arm, ray_t* tbl, int depth) {
+    if (!v || (v->attrs & ATTR_QUOTED)) return false;
+    if (depth > 32) return true;
+    if (v->type == -RAY_SYM)
+        return !(tbl_has_col(tbl, v->i64) && !ray_env_has_lexical_local(v->i64)) && if_arm_sets(arm, v->i64, 0);
+    if (v->type != RAY_LIST) return false;
+    for (int64_t i = 0; i < v->len; i++)
+        if (update_by_fx_reads_set(((ray_t**)ray_data(v))[i], arm, tbl, depth + 1)) return true;
+    return false;
+}
+
+/* Is `e`, an output of an update by:, an aggregate of one argument, (f X),
+ * whose X is an if with every test one value of the group's rows and free
+ * of effects, one reading a column (an if that reads none is folded before
+ * the groups, its text as without the effect), and every arm free of effects or a do whose earlier forms
+ * have an effect and bind no let, and whose last form has none and reads
+ * no name they may set (update_by_fx_reads_set)?  At least one arm is such
+ * a do. */
+static bool update_by_fx_if(ray_t* e, ray_t* tbl) {
+    ray_t** es = (ray_t**)ray_data(e);   /* (f X), X a call of 3 or more: checked by the caller */
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64) ||
+        ray_env_has_lexical_local(h->i64) || !is_agg_expr(e)) return false;
+    ray_t* x = es[1];   /* not-a-table */
+    ray_t** xs = (ray_t**)ray_data(x);
+    if (!ray_is_cond_fn(walk_head_form(xs[0]))) return false;
+    /* the cheap test first: an arm that is a do */
+    bool any_do = false;
+    for (int64_t j = 2; j < x->len && !any_do; j++) {
+        ray_t* a = xs[j];
+        any_do = (j == x->len - 1 || !(j & 1)) && a && a->type == RAY_LIST && !(a->attrs & ATTR_QUOTED) &&
+                 a->len >= 3 && walk_head_form(((ray_t**)ray_data(a))[0]) == (const void*)ray_do_fn;
+    }
+    if (!any_do) return false;
+    bool fx = false, col = false;
+    for (int64_t j = 1; j < x->len; j++) {
+        ray_t* a = xs[j];
+        if (j + 1 < x->len && (j & 1)) {   /* a test */
+            if (!query_expr_effect_free(a) || !expr_one_value(a, tbl, 0)) return false;
+            col = col || !expr_reads_no_column(a, tbl);
+            continue;
+        }
+        if (query_expr_effect_free(a)) continue;
+        if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len < 3 ||
+            walk_head_form(((ray_t**)ray_data(a))[0]) != (const void*)ray_do_fn) return false;
+        ray_t** as = (ray_t**)ray_data(a);
+        for (int64_t i = 1; i + 1 < a->len; i++)
+            if (query_text_lets(as[i], 0)) return false;   /* a let the last form may read */
+        ray_t* last = as[a->len - 1];
+        if (!query_expr_effect_free(last) || update_by_fx_reads_set(last, a, tbl, 0)) return false;
+        fx = true;
+    }
+    return fx && col;
+}
+
+/* update_by_fx_if's `e`, its if's arms with an effect each written as
+ * `effects` asks: the do's forms before its last (the effects alone, the
+ * other arms 0), or its last form (the same output without the effect). */
+static ray_t* update_by_fx_rewrite(ray_t* e, bool effects) {
+    ray_t* x = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+    ray_t** xs = (ray_t**)ray_data(x);
+    ray_t* nx = ray_list_new((int32_t)x->len);
+    for (int64_t j = 0; j < x->len && nx && !RAY_IS_ERR(nx); j++) {
+        ray_t* a = xs[j];
+        bool arm = j > 0 && !(j + 1 < x->len && (j & 1));
+        ray_t* w = a;
+        ray_t* own = NULL;
+        if (arm && !query_expr_effect_free(a)) {
+            ray_t** as = (ray_t**)ray_data(a);
+            if (effects) {
+                own = ray_list_new((int32_t)(a->len - 1));
+                for (int64_t i = 0; i + 1 < a->len && own && !RAY_IS_ERR(own); i++) own = ray_list_append_take(own, as[i]);
+                if (!own || RAY_IS_ERR(own)) { ray_release(nx); return own ? own : ray_error("oom", NULL); }
+                own->attrs = a->attrs;
+                w = own;
+            } else w = as[a->len - 1];
+        } else if (arm && effects) {
+            own = ray_i64(0);
+            w = own;
+        }
+        nx = ray_list_append_take(nx, w);
+        if (own) ray_release(own);
+    }
+    if (!nx || RAY_IS_ERR(nx)) return nx ? nx : ray_error("oom", NULL);
+    nx->attrs = x->attrs;
+    if (effects) return nx;
+    ray_t* out = ray_list_new(2);
+    if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, ((ray_t**)ray_data(e))[0]);
+    if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, nx);
+    ray_release(nx);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    out->attrs = e->attrs;
+    return out;
+}
+
+/* update by:: a group's value of an output update_by_fx_if takes, as the
+ * same output without the effect answers it (#2563): the output with each
+ * such arm its last form is the group's value, and once it is made the
+ * effects of the arm the group's tests take run, once.  When the output
+ * without the effect raises (an oom or a cancel aside), the output is read
+ * as before: NULL, for this group and the ones after it.  The forms are
+ * g_if_mix.upd_fxe, made at the output's first group.  An if whose test is one
+ * value for the group's rows takes one arm for all of them.  Called for
+ * the groups of an output its first group found one update_by_fx_if takes
+ * (g_if_mix.upd_fx). */
+static __attribute__((noinline, cold)) ray_t* update_by_fx_group(ray_t* sub, ray_t* expr, bool expand,
+                                                                update_decl_t* dag_declined) {
+    (void)expr;
+    query_dependency_cache_t* prev = g_query_dependencies;
+    if (g_upd_fx_pure) { g_upd_fx_deps.table = sub; g_query_dependencies = &g_upd_fx_deps; }
+    ray_t* r = update_eval_on_impl(sub, g_if_mix.upd_fxe[0], expand, dag_declined, NULL);
+    g_query_dependencies = prev;
+    if (!r) return ray_error("oom", NULL);
+    if (RAY_IS_ERR(r)) {
+        const char* code = ray_err_code(r);
+        if (!strcmp(code, "oom") || !strcmp(code, "cancel")) return r;
+        /* the output without the effect raises: the output is read as
+         * before, this group and the ones after it */
+        rw_swallow(r);
+        g_if_mix.upd_fx = 0;
+        return NULL;
+    }
+    ray_t* ran = update_eval_on_impl(sub, g_if_mix.upd_fxe[1], expand, &g_upd_fx_decl, NULL);
+    if (!ran || RAY_IS_ERR(ran)) { ray_release(r); return ran ? ran : ray_error("oom", NULL); }
+    ray_release(ran);
+    return r;
+}
+
 /* ray_update over the table `tbl` (owned) from: names, `inplace_sym` the
  * global it names or -1. */
 /* update by:: one group's value (update_eval_on_impl).  An `if` arm not as
@@ -64258,6 +64415,21 @@ static ray_t* update_eval_group(ray_t* sub, ray_t* expr, bool expand, update_dec
     if (RAY_UNLIKELY(g_if_mix.upd_do < 0)) {
         do_bound_drop(&g_if_mix.upd_db);
         g_if_mix.upd_do = hoist_output_per_group(expr, sub);
+        /* an aggregate of an if with an effect in an arm (#2563) */
+        ray_t* x1 = expr->type == RAY_LIST && expr->len == 2 && !(expr->attrs & ATTR_QUOTED)
+                  ? ((ray_t**)ray_data(expr))[1] /* not-a-table */ : NULL;
+        g_if_mix.upd_fx = x1 && x1->type == RAY_LIST && x1->len >= 3 && !(x1->attrs & ATTR_QUOTED) &&
+                          update_by_fx_if(expr, sub);
+        update_by_fx_drop();
+        if (RAY_UNLIKELY(g_if_mix.upd_fx)) {
+            for (int i = 0; i < 2; i++) {
+                ray_t* f = update_by_fx_rewrite(expr, i == 1);
+                if (!f || RAY_IS_ERR(f)) { update_by_fx_drop(); g_if_mix.upd_fx = 0; g_if_mix.upd_do = -1; return f ? f : ray_error("oom", NULL); }
+                g_if_mix.upd_fxe[i] = f;
+            }
+            g_upd_fx_pure = query_inline_pure(g_if_mix.upd_fxe[0], 0);
+            memset(&g_upd_fx_decl, 0, sizeof g_upd_fx_decl);
+        }
         if (g_if_mix.upd_do && !(g_if_mix.upd_db = do_bound_new(expr))) {
             g_if_mix.upd_do = -1;
             return ray_error("oom", NULL);
@@ -64267,7 +64439,8 @@ static ray_t* update_eval_group(ray_t* sub, ray_t* expr, bool expand, update_dec
     /* a group's do: the names it binds read as bound by every rewrite of
      * its heads (query_head_bound), as the select's groups read them */
     if (db) do_bound_set(db);
-    ray_t* r = update_eval_on_impl(sub, expr, expand, dag_declined, NULL);
+    ray_t* r = RAY_UNLIKELY(g_if_mix.upd_fx) ? update_by_fx_group(sub, expr, expand, dag_declined) : NULL;
+    if (!r) r = update_eval_on_impl(sub, expr, expand, dag_declined, NULL);
     if (db) do_bound_unset(db);
     if (RAY_UNLIKELY(ray_if_len_seen != len_seen) && r && !RAY_IS_ERR(r)) {
         ray_release(r);
