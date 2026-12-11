@@ -30,7 +30,6 @@
 #include "ops/cdfuse.h"     /* ray_cd_bounded_all: count distinct of an encoded scan */
 #include "lang/internal.h"  /* sym_domain_rep (sym-domain Phase 2) */
 #include "lang/format.h"    /* ray_type_name (error context) */
-#include "lang/env.h"       /* ray_env_query_scope_above: in over strings */
 #include "ops/rowsel.h"
 #include "store/enccol.h"
 #include "store/enceval.h"
@@ -1438,13 +1437,6 @@ ray_t* ray_in_vec_exec(ray_t* col, ray_t* set, bool negate) {
         ray_release(nc);
         return r;
     }
-    /* A string set reads as symbols against a SYM column inside a query
-     * only (in_build_ctx_core); the bare `in` compares a symbol with a
-     * string as different values and answers no match: its own path. */
-    if (set && !RAY_IS_ERR(set) && (set->type == RAY_STR || set->type == -RAY_STR) &&
-        col && (ray_is_atom(col) ? col->type == -RAY_SYM : col->type == RAY_SYM) &&
-        !ray_env_query_scope_above(0))
-        return NULL;
     int64_t col_len = ray_is_atom(col) ? 1 : col->len;
     if (col_len == 0) {
         ray_t* out = ray_vec_new(RAY_BOOL, 0);
