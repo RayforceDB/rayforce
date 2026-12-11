@@ -2316,9 +2316,13 @@ ray_t* ray_hsend_fn(ray_t** args, int64_t n) {
         }
     }
 
-    /* Validate message is serializable (reject builtins, etc.) */
-    if (ray_serde_size(msg) <= 0)
-        return ray_error("type", "message not serializable");
+    /* Validate message is serializable (reject builtins, etc.); the
+     * serializer's own refusal passes through with its code and message */
+    ray_serde_fail_clear();
+    if (ray_serde_size(msg) <= 0) {
+        ray_t* e = ray_serde_fail_error();
+        return e ? e : ray_error("type", "message not serializable");
+    }
     return ray_ipc_send_timeout(h, msg, timeout_ms);
 }
 
@@ -2330,9 +2334,13 @@ ray_t* ray_hpost_fn(ray_t* handle, ray_t* msg) {
     if (!ray_is_atom(handle) || (handle->type != -RAY_I64 && handle->type != -RAY_I32))
         return ray_error("type", ".ipc.post expects an i64 or i32 handle, got %s", ray_type_name(handle->type));
     int64_t h = (handle->type == -RAY_I64) ? handle->i64 : handle->i32;
-    /* Validate message is serializable (reject builtins, etc.) */
-    if (ray_serde_size(msg) <= 0)
-        return ray_error("type", "message not serializable");
+    /* Validate message is serializable (reject builtins, etc.); the
+     * serializer's own refusal passes through with its code and message */
+    ray_serde_fail_clear();
+    if (ray_serde_size(msg) <= 0) {
+        ray_t* e = ray_serde_fail_error();
+        return e ? e : ray_error("type", "message not serializable");
+    }
     ray_err_t rc = ray_ipc_send_async(h, msg);
     if (rc != RAY_OK)
         return ray_error("io", "ipc async send failed");

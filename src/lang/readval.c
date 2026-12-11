@@ -1115,6 +1115,7 @@ ray_t* ray_read_value(const char* text, size_t len, const ray_read_limits_t* lim
         }
         if (!published) {
             if (rd.bud.status == RAY_READ_LIMIT) fail(&rd, "limit", "read-value: symbol table limit exceeded");
+            else if (rd.bud.status == RAY_READ_SYM_NUL) fail(&rd, "domain", "read-value: " RAY_SYM_NUL_MSG);
             else fail_budget(&rd);
             return rd_error(&rd);
         }

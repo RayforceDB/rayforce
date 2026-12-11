@@ -2158,6 +2158,12 @@ ray_t* exec_string_unary(ray_graph_t* g, ray_op_t* op) {
         } else {
             buf[out_len] = '\0';
             sym_dst[i] = ray_sym_intern(buf, out_len);
+            if (sym_dst[i] < 0) {
+                ray_release(result);
+                result = ray_sym_intern_error(buf, out_len);
+                scratch_free(dyn_hdr);
+                break;
+            }
         }
         scratch_free(dyn_hdr);
     }
@@ -2722,6 +2728,11 @@ ray_t* exec_substr(ray_graph_t* g, ray_op_t* op) {
             if (RAY_IS_ERR(result)) break;
         } else {
             sym_dst[i] = ray_sym_intern(sp + st, (size_t)ln);
+            if (sym_dst[i] < 0) {
+                ray_release(result);
+                result = ray_sym_intern_error(sp + st, (size_t)ln);
+                break;
+            }
         }
     }
     ray_release(input); ray_release(start_v); ray_release(len_v);
@@ -2846,6 +2857,12 @@ ray_t* exec_replace(ray_graph_t* g, ray_op_t* op) {
         } else {
             buf[bi] = '\0';
             sym_dst[i] = ray_sym_intern(buf, bi);
+            if (sym_dst[i] < 0) {
+                ray_release(result);
+                result = ray_sym_intern_error(buf, bi);
+                scratch_free(dyn_hdr);
+                break;
+            }
         }
         scratch_free(dyn_hdr);
     }
@@ -2993,6 +3010,12 @@ static ray_t* concat_text_values(ray_t** args, int n_args, bool str_out) {
         } else {
             buf[bi] = '\0';
             dst[r] = ray_sym_intern(buf, bi);
+            if (dst[r] < 0) {
+                ray_release(result);
+                result = ray_sym_intern_error(buf, bi);
+                scratch_free(dyn_hdr);
+                break;
+            }
         }
         scratch_free(dyn_hdr);
     }
@@ -3083,7 +3106,10 @@ ray_t* ray_concat_text_fn(ray_t* a, ray_t* b, bool str_out) {
         else {
             memcpy(buf, pa, la);
             memcpy(buf + la, pb, lb);
-            out = str_out ? ray_str(buf, la + lb) : ray_sym(ray_sym_intern(buf, la + lb));
+            int64_t id = str_out ? 0 : ray_sym_intern(buf, la + lb);
+            out = str_out ? ray_str(buf, la + lb)
+                : id < 0  ? ray_sym_intern_error(buf, la + lb)
+                :           ray_sym(id);
         }
         if (hdr) scratch_free(hdr);
         if (sa) ray_release(sa);

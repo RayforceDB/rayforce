@@ -249,7 +249,7 @@ static ray_t* string_unary_atom(ray_t* x, uint16_t opcode) {
     ray_t* out;
     if (is_sym) {
         int64_t sid = ray_sym_intern(buf, out_len);
-        out = sid >= 0 ? ray_sym(sid) : ray_error("oom", NULL);
+        out = sid >= 0 ? ray_sym(sid) : ray_sym_intern_error(buf, out_len);
     } else {
         out = ray_str(buf, out_len);
     }
@@ -343,7 +343,7 @@ static inline __attribute__((always_inline)) ray_t* substr_atom(ray_t* str, ray_
         amount = (int64_t)sl - st;
     if (is_sym) {
         int64_t sid = ray_sym_intern(sp + st, (size_t)amount);
-        return sid >= 0 ? ray_sym(sid) : ray_error("oom", NULL);
+        return sid >= 0 ? ray_sym(sid) : ray_sym_intern_error(sp + st, (size_t)amount);
     }
     return ray_str(sp + st, (size_t)amount);
 }
@@ -508,7 +508,7 @@ static ray_t* replace_atom(ray_t* str, ray_t* from, ray_t* to) {
     ray_t* out;
     if (is_sym) {
         int64_t sid = ray_sym_intern(buf, bi);
-        out = sid >= 0 ? ray_sym(sid) : ray_error("oom", NULL);
+        out = sid >= 0 ? ray_sym(sid) : ray_sym_intern_error(buf, bi);
     } else {
         out = ray_str(buf, bi);
     }

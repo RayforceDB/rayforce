@@ -338,6 +338,17 @@ const int64_t* ray_sym_domain_runtime_lut(ray_sym_domain_t* dom);
  * the position, or -1 on OOM.  Appends are visible to every holder of
  * the shared object immediately; ray_sym_domain_flush persists them. */
 int64_t ray_sym_domain_intern(ray_sym_domain_t* dom, const char* str, size_t len);
+/* The same for the text of an existing symbol (a save copying a column's
+ * names): a name with a NUL byte, which a symbol file written before
+ * table/sym.h refused new ones may hold, is appended as written; the plain
+ * form refuses it (-1).  FILE and RUNTIME domains. */
+int64_t ray_sym_domain_intern_stored(ray_sym_domain_t* dom, const char* str, size_t len);
+/* True once `dom` has produced the atom of a name with a NUL byte (the
+ * runtime domain: ray_sym_nul_seen); set before that atom is published and
+ * kept for the domain's life (the runtime table's flag starts clear again
+ * with a new table), so a caller that resolved cells of `dom` and then reads
+ * false met no such name. */
+bool ray_sym_domain_nul_seen(ray_sym_domain_t* dom);
 
 /* Batch find-or-append of n strings (hashes[i] = (uint32_t)ray_hash_bytes
  * of strs[i]); out_pos[i] receives the position.  Repeats inside the

@@ -35,6 +35,7 @@
 #include <rayforce.h>
 #include "core/types.h"
 #include <stdbool.h>
+#include <string.h>
 
 /* Symbol width encoding (lower 2 bits of attrs when type == RAY_SYM).
  * RAY_SYM_W{8,16,32,64} are now declared in <rayforce.h> for embedders. */
@@ -159,6 +160,30 @@ uint64_t ray_sym_epoch(void);
  * interns as ever.  For a trial run whose result is dropped: a new symbol
  * may change what a later query answers.  Returns the previous setting. */
 bool ray_sym_freeze(bool on);
+
+/* A symbol is a name: an intern refuses a NEW name holding a NUL byte and
+ * fails as when out of memory.  The wire format (ser, IPC, the journal) ends
+ * a name at NUL, so such a symbol would not survive it; binary text belongs
+ * in a STR.  A name the table already holds interns as ever, and a name read
+ * back from storage (ray_sym_intern_stored) enters as written: symbol and
+ * column files are length-prefixed and may hold one written before the
+ * rule.  The serializer refuses such a name.  After a failed intern,
+ * ray_sym_has_nul tells the refusal from OOM. */
+static inline bool ray_sym_has_nul(const char* s, size_t len) {
+    return len && memchr(s, 0, len) != NULL;
+}
+#define RAY_SYM_NUL_MSG "symbol contains a NUL byte (binary text belongs in a STR)"
+/* The error of a failed intern of `s`: domain for a NUL byte, else oom. */
+ray_t* ray_sym_intern_error(const char* s, size_t len);
+/* ray_sym_intern for the text of a name storage already holds (a symbol
+ * file's vocabulary, a column file's cells): one with a NUL byte enters as
+ * written.  -1 on OOM only. */
+int64_t ray_sym_intern_stored(const char* str, size_t len);
+/* True once the runtime table has held a name with a NUL byte (until the
+ * table is torn down and re-initialized).
+ * The flag is set before such a name's atom is published, so a caller that
+ * resolved ids and then reads false met no such name. */
+bool ray_sym_nul_seen(void);
 
 
 /* ---- Dotted name resolution (namespace paths) ---------------------------

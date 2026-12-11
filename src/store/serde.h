@@ -118,6 +118,9 @@ ray_t*  ray_de(ray_t* bytes);
  * object was simply not serializable. */
 const char* ray_serde_fail_code(void);
 void ray_serde_fail_clear(void);              /* call before ray_serde_size */
+/* That refusal as an error (its code and message), or NULL when the size
+ * pass left none. */
+ray_t* ray_serde_fail_error(void);
 
 /* True when obj, or anything the serializer would walk inside it (list
  * items, dict keys and values, table columns, ...), is a process-local

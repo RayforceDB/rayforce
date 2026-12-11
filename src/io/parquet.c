@@ -231,6 +231,13 @@ static bool pq_msg_oom(const char* msg) {
     return false;
 }
 static ray_t* pq_error(const char* msg) { return ray_error(pq_msg_oom(msg) ? "oom" : "parquet", "%s", msg); }
+/* A value no symbol holds (table/sym.h): a failed intern of strings, one
+ * with a NUL byte among them, is this refusal, not an allocation's failure. */
+static const char PQ_SYM_NUL[] = "a value holds a NUL byte, which a symbol cannot; read the column as STR";
+static bool pq_any_nul(const char* const* strs, const size_t* lens, int64_t n) {
+    for (int64_t i = 0; i < n; i++) if (ray_sym_has_nul(strs[i], lens[i])) return true;
+    return false;
+}
 
 /* An LZ77 match: n bytes at d copied from d-off, 0 < off <= bytes already
  * written. Only initialized, nonoverlapping spans are copied; a repeat
@@ -357,7 +364,8 @@ static bool pq_lz4_multichunk(const uint8_t* src, size_t len) {
 #define PQ_MULTICHUNK_ERR "LZ4 page is a multi-chunk Hadoop frame (not supported)"
 /* A page that failed to read: an allocation's failure as oom (pq_msg_oom),
  * a multi-chunk LZ4 frame by name, else `msg` about its bytes. */
-#define PQ_PAGE_ERR(c, msg) ((c)->oom ? PQ_OOM_PAGE : (c)->lz4_multichunk ? PQ_MULTICHUNK_ERR : (msg))
+#define PQ_PAGE_ERR(c, msg) ((c)->oom ? PQ_OOM_PAGE : (c)->sym_nul ? PQ_SYM_NUL : \
+                             (c)->lz4_multichunk ? PQ_MULTICHUNK_ERR : (msg))
 #define PQ_CODEC_ERR "unsupported compression codec (supported: uncompressed, Snappy, LZ4)"
 static bool pq_codec_supported(int64_t codec) { return codec == 0 || codec == 1 || codec == 5 || codec == 7; }
 static bool pq_decompress(int codec, const uint8_t* src, size_t len, uint8_t* dst, size_t size) {
@@ -521,6 +529,7 @@ typedef struct {
     bool have_dict, optional;
     bool lz4_multichunk;   /* the last page failed to unpack and looks like a multi-chunk LZ4 frame */
     bool oom;              /* the last page failed for an allocation, not for its bytes (#1918) */
+    bool sym_nul;          /* the last dictionary page holds a value no symbol holds (PQ_SYM_NUL) */
     bool bool_rle;   /* BOOLEAN values RLE-encoded (encoding 3), in `ids` */
     bool page_all_present; /* OPTIONAL PLAIN page whose definition levels are all present */
     bool dict_borrowed;    /* dict, strings and symbol_ids are a pq_shared_dict's, not freed here */
@@ -1076,7 +1085,8 @@ static ray_t* pq_open_impl(const char* path, ray_t* columns, int64_t batch_rows,
     for (int64_t i = 0; i < r->ncols; i++) {
         pq_span se; const uint8_t* name; size_t len;
         if (!pq_element(&sc,12,&se) || !pq_fields(se,sf,11) || !pq_binary(sf[4],&name,&len) ||
-            !len || len > 1024 || memchr(name,0,len)) goto fail;
+            !len || len > 1024) goto fail;
+        if (memchr(name,0,len)) { err = "a column name holds a NUL byte, which a symbol cannot"; goto fail; }
         pq_schema* col = &r->schema[i];
         if (sf[5].type) {            /* a group: list, map or struct; its leaves are skipped */
             int64_t kids, leaves = 0;
@@ -1441,7 +1451,7 @@ static const char* pq_start_group(ray_parquet_t* r, int64_t* bad) {
     ray_free_raw(cols); return err;
 }
 static bool pq_unpack(pq_column* c, const uint8_t* p, size_t n, size_t decoded, bool compressed, const uint8_t** out) {
-    c->oom = false;
+    c->oom = false; c->sym_nul = false;
     if (decoded > PQ_MAX_PAGE) return false;
     if (!compressed || !c->codec) { if (n != decoded) return false; *out = p; return true; }
     if (!pq_reserve(&c->page,&c->page_cap,decoded)) { c->oom = true; return false; }   /* within the bound above */
@@ -1455,7 +1465,7 @@ static bool pq_unpack(pq_column* c, const uint8_t* p, size_t n, size_t decoded, 
  * straight into c->dict (not through c->page and a copy), or copied there
  * when stored. */
 static bool pq_dictionary(pq_column* c, pq_schema* s, const uint8_t* payload, size_t size, size_t n, int64_t count) {
-    c->oom = false;
+    c->oom = false; c->sym_nul = false;
     if (c->have_dict || count < 0 || (uint64_t)count > PQ_MAX_PAGE/sizeof(pq_string)) return false;
     if (!pq_reserve(&c->dict,&c->dict_cap,n)) { c->oom = n <= PQ_MAX_PAGE; return false; }
     if (c->codec) {
@@ -1496,7 +1506,9 @@ static bool pq_dictionary(pq_column* c, pq_schema* s, const uint8_t* payload, si
                 if (c->seed) {   /* collected: an entry's id is its entry + 1 (0: null) */
                     if (!pq_seed_add(c->seed,n,strings,lengths,hashes,c->symbol_ids+off)) { c->oom = true; return false; }
                     for (int64_t i = 0; i < n; i++) c->symbol_ids[off+i]++;
-                } else if (!ray_sym_domain_intern_batch64(s->import_domain,n,strings,lengths,hashes,c->symbol_ids+off)) { c->oom = true; return false; }
+                } else if (!ray_sym_domain_intern_batch64(s->import_domain,n,strings,lengths,hashes,c->symbol_ids+off)) {
+                    c->sym_nul = pq_any_nul(strings,lengths,n); c->oom = !c->sym_nul; return false;
+                }
             }
         }
         return true;
@@ -1900,7 +1912,8 @@ static const char* pq_decode_symbols(pq_column* c, pq_schema* s, ray_t** out, in
             if (!pq_seed_add(c->seed,count,strings,lengths,hashes,ids)) return PQ_OOM_SYM_SEED;
             for (int64_t i = 0; i < count; i++) dst[positions[i]] = (uint32_t)ids[i]+1;
         } else if (count) {
-            if (!ray_sym_domain_intern_batch64(s->import_domain,count,strings,lengths,hashes,ids)) return PQ_OOM_SYM_DOMAIN;
+            if (!ray_sym_domain_intern_batch64(s->import_domain,count,strings,lengths,hashes,ids))
+                return pq_any_nul(strings,lengths,count) ? PQ_SYM_NUL : PQ_OOM_SYM_DOMAIN;
             for (int64_t i = 0; i < count; i++) {
                 if (ids[i] < 0 || (uint64_t)ids[i] >= UINT32_MAX) return "symbol domain exceeds W32";
                 dst[positions[i]] = (uint32_t)ids[i]; if (!ids[i]) v->attrs |= RAY_ATTR_HAS_NULLS;
@@ -2129,7 +2142,7 @@ static const char* pq_intern_selected(pq_column* c, ray_t** vector, ray_sym_doma
             hashes[i] = ray_hash_bytes(strings[i],lengths[i]);
         }
         if (!ray_sym_domain_intern_batch64(domain,n,strings,lengths,hashes,ids)) {
-            ray_release(dst); return PQ_OOM_SYM_DOMAIN;
+            ray_release(dst); return pq_any_nul(strings,lengths,n) ? PQ_SYM_NUL : PQ_OOM_SYM_DOMAIN;
         }
         for (int64_t i = 0; i < n; i++) {
             if (ids[i] < 0 || (uint64_t)ids[i] >= UINT32_MAX) { ray_release(dst); return "symbol domain exceeds W32"; }
@@ -2876,6 +2889,7 @@ static bool pq_seed_intern(pq_seed_job* j, pq_seed_state* st) {
         for (int64_t k = 0; ok && k < q; k++) st->ids[st->miss[k]] = st->added[k];
     } else if (imp) ok = ray_symimp_add_batch(imp,m,st->strs,st->lens,st->hashes,st->ids);
     else ok = ray_sym_domain_intern_batch(dom,m,st->strs,st->lens,st->h32,st->ids);
+    if (!ok && pq_any_nul(st->strs,st->lens,m)) st->err = PQ_SYM_NUL;
     for (int64_t i = 0, k = 0; ok && i < cnt; i++) if (pos[i] < 0) pos[i] = st->ids[k++];
     return ok;
 }
@@ -4829,6 +4843,7 @@ static bool pq_g2_first(pq_gtask* k, uint32_t local, uint64_t h, const char* s, 
     ray_symgrp_res_t* v = &k->res[local];
     int64_t pos = v->pos;
     if (v->kind == RAY_SYMGRP_NEW) {
+        if (ray_sym_has_nul(s,len)) return false;   /* PQ_SYM_NUL */
         /* a redo wrote it already */
         if (v->off < 0) {
             int a = v->again ? 1 : 0;
@@ -4842,8 +4857,10 @@ static bool pq_g2_first(pq_gtask* k, uint32_t local, uint64_t h, const char* s, 
             int64_t o = ray_symgrp_override(k->w->g,k->t,local);
             if (o >= 0) pos = o;
         } else if (v->kind == RAY_SYMGRP_REF && v->owner != k->t && v->owner >= k->w->ta) {
-            /* another task of the window writes the record: compared after it */
-            if (!ray_symgrp_defer(k->w->g,k->worker,k->t,local,h,(uint32_t)pos,s,len)) return false;
+            /* another task of the window writes the record: compared after it;
+             * one with a NUL byte matches no record (PQ_SYM_NUL) */
+            if (ray_sym_has_nul(s,len) ||
+                !ray_symgrp_defer(k->w->g,k->worker,k->t,local,h,(uint32_t)pos,s,len)) return false;
         } else {
             /* compared now; a mismatch takes its position at the window's
              * end, in an order the workers do not decide (the codes written
@@ -4851,7 +4868,8 @@ static bool pq_g2_first(pq_gtask* k, uint32_t local, uint64_t h, const char* s, 
             k->cmp++; k->cmpb += len;
             bool same = v->kind == RAY_SYMGRP_REF && v->owner == k->t ? pq_g_same_own(k,(uint32_t)pos,s,len)
                                                                       : ray_symgrp_same(k->w->g,(uint32_t)pos,s,len);
-            if (!same && !ray_symgrp_mismatch(k->w->g,k->worker,k->t,local,h,s,len)) return false;
+            if (!same && (ray_sym_has_nul(s,len) ||   /* a new record: PQ_SYM_NUL */
+                          !ray_symgrp_mismatch(k->w->g,k->worker,k->t,local,h,s,len))) return false;
         }
     } else return false;
     k->map[local] = (uint32_t)pos;
@@ -4941,7 +4959,8 @@ static const char* pq_g_walk(pq_column* c, pq_schema* s, int64_t rows, pq_gtask*
             }
             k->dmapped = true;
             for (int64_t i = 0; i < c->dict_count; i++)
-                if (!pq_g_local(k,(const char*)c->strings[i].p,c->strings[i].n,&k->dmap[i])) return PQ_OOM_SYMBOL;
+                if (!pq_g_local(k,(const char*)c->strings[i].p,c->strings[i].n,&k->dmap[i]))
+                    return ray_sym_has_nul((const char*)c->strings[i].p,c->strings[i].n) ? PQ_SYM_NUL : PQ_OOM_SYMBOL;
         }
         int64_t n = rows-at < c->page_left ? rows-at : c->page_left;
         for (int64_t i = 0; i < n; i++) {
@@ -4963,7 +4982,8 @@ static const char* pq_g_walk(pq_column* c, pq_schema* s, int64_t rows, pq_gtask*
                 if (derr) return derr;
                 if (s->strict && (!len || (s->converted == 0 && !pq_utf8(p,len))))
                     return "nonnull text is empty or invalid UTF-8";
-                if (!pq_g_local(k,(const char*)p,len,&local)) return PQ_OOM_SYMBOL;
+                if (!pq_g_local(k,(const char*)p,len,&local))
+                    return ray_sym_has_nul((const char*)p,len) ? PQ_SYM_NUL : PQ_OOM_SYMBOL;
                 if (!pq_g_emit(k,local,1)) return "symbol code write failed";
                 continue;
             }
@@ -4991,7 +5011,8 @@ static const char* pq_g_walk(pq_column* c, pq_schema* s, int64_t rows, pq_gtask*
                 if (!pq_take(&c->values,len,&p)) return "truncated string data";
                 if (s->strict && (!len || (s->converted == 0 && !pq_utf8(p,len))))
                     return "nonnull text is empty or invalid UTF-8";
-                if (!pq_g_local(k,(const char*)p,len,&local)) return PQ_OOM_SYMBOL;
+                if (!pq_g_local(k,(const char*)p,len,&local))
+                    return ray_sym_has_nul((const char*)p,len) ? PQ_SYM_NUL : PQ_OOM_SYMBOL;
             }
             if (!pq_g_emit(k,local,1)) return "symbol code write failed";
         }

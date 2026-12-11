@@ -328,6 +328,9 @@ struct ray_sym_domain_s {
     _Atomic(int64_t)  count;
     _Atomic(dom_dir_t*) atoms;
     int64_t   atoms_cap;   /* slots the directory covers; guarded by g_dom_lock */
+    /* FILE: an atom of a name with a NUL byte has been made (stored before
+     * that atom's slot is published); ray_sym_domain_nul_seen. */
+    _Atomic(bool) nul_seen;
 
     /* FILE: per-domain ray_arena_t backing every materialized string atom
      * (lazy file slots + runtime-appended interns).  Atoms carry
@@ -1821,7 +1824,10 @@ static ray_t* dom_atom_at_locked(ray_sym_domain_t* d, int64_t pos) {
     const uint8_t* p = dom_entry_locked(d, pos, &slen);
     if (!p) return NULL;
     a = ray_arena_str(d->arena, (const char*)p, slen);
-    if (!a || !dom_slot_set_locked(d, pos, a)) return NULL;
+    if (!a) return NULL;
+    if (ray_sym_has_nul((const char*)p, slen))
+        atomic_store_explicit(&d->nul_seen, true, memory_order_relaxed);
+    if (!dom_slot_set_locked(d, pos, a)) return NULL;
     return a;
 }
 
@@ -2407,6 +2413,12 @@ bool ray_sym_domain_is_text(const ray_sym_domain_t* dom) {
     return dom && dom->text;
 }
 
+bool ray_sym_domain_nul_seen(ray_sym_domain_t* dom) {
+    if (!dom) return false;
+    if (dom->kind == DOM_RUNTIME) return ray_sym_nul_seen();
+    return atomic_load_explicit(&dom->nul_seen, memory_order_acquire);
+}
+
 void ray_sym_domain_retain(ray_sym_domain_t* dom) {
     if (!dom || dom->immortal) return;
     dom_lock();
@@ -2569,7 +2581,9 @@ const int64_t* ray_sym_domain_runtime_lut(ray_sym_domain_t* dom) {
             if (!dom_next_locked(dom, i, &off, &p, &l)) {
                 ray_sys_free(lut); dom_unlock(); return NULL;
             }
-            lut[i] = ray_sym_intern(p, l);
+            /* the file's names as written: one with a NUL byte, from
+             * before table/sym.h refused new ones, enters too */
+            lut[i] = ray_sym_intern_stored(p, l);
             if (lut[i] < 0) {
                 /* 7a-review hardening: never publish a LUT carrying -1
                  * intern failures — a silent -1 makes cross-domain keys
@@ -2895,6 +2909,8 @@ static int64_t dom_append_locked(ray_sym_domain_t* d, uint32_t h,
      * only the file prefix [0, base_count)). */
     ray_t* s = ray_arena_str(d->arena, str, len);
     if (!s) return -1;
+    if (ray_sym_has_nul(str, len))
+        atomic_store_explicit(&d->nul_seen, true, memory_order_relaxed);
 
     (void)dom_slot_set_locked(d, count, s);   /* its chunk exists (above) */
     atomic_store_explicit(&d->count, count + 1, memory_order_release);
@@ -2927,9 +2943,12 @@ static int64_t dom_append_locked(ray_sym_domain_t* d, uint32_t h,
     return count;
 }
 
-int64_t ray_sym_domain_intern(ray_sym_domain_t* dom, const char* str, size_t len) {
+/* stored: the text of an existing symbol, which may hold a NUL byte
+ * (ray_sym_domain_intern_stored); else a new name with one is refused. */
+static int64_t dom_intern(ray_sym_domain_t* dom, const char* str, size_t len, bool stored) {
     if (!dom || !str) return -1;
-    if (dom->kind == DOM_RUNTIME) return ray_sym_intern(str, len);
+    if (dom->kind == DOM_RUNTIME)
+        return stored ? ray_sym_intern_stored(str, len) : ray_sym_intern(str, len);
     if (dom->kind == DOM_IMPORT) {
         uint64_t h = ray_hash_bytes(str, len);
         int64_t pos = -1;
@@ -2956,9 +2975,19 @@ int64_t ray_sym_domain_intern(ray_sym_domain_t* dom, const char* str, size_t len
 
     uint32_t h = (uint32_t)ray_hash_bytes(str, len);
     int64_t pos = dom_probe_locked(dom, h, str, len);
-    if (pos < 0) pos = dom_append_locked(dom, h, str, len);
+    /* a symbol is a name (sym.h): no new one with a NUL byte */
+    if (pos < 0 && (stored || !ray_sym_has_nul(str, len)))
+        pos = dom_append_locked(dom, h, str, len);
     dom_unlock();
     return pos;
+}
+
+int64_t ray_sym_domain_intern(ray_sym_domain_t* dom, const char* str, size_t len) {
+    return dom_intern(dom, str, len, false);
+}
+
+int64_t ray_sym_domain_intern_stored(ray_sym_domain_t* dom, const char* str, size_t len) {
+    return dom_intern(dom, str, len, true);
 }
 
 /* ---- batch intern ---------------------------------------------------------- */
@@ -2996,6 +3025,9 @@ typedef struct {
     /* Set when a probe met an entry it could not compare (no atom, no
      * raw bytes): the misses are then resolved under the lock instead. */
     _Atomic(bool)        unsure;
+    /* Set when a distinct miss holds a NUL byte: the serial path refuses
+     * it (sym.h) before it appends anything. */
+    _Atomic(bool)        nul;
     int                  part_shift;
 } dom_batch_ctx_t;
 
@@ -3071,6 +3103,8 @@ static void dom_batch_dedupe_fn(void* raw, uint32_t wid, int64_t start, int64_t 
             } else {
                 tab[slot] = i;
                 b->uniq[lo + k++] = i;
+                if (ray_sym_has_nul(b->strs[i], b->lens[i]))
+                    atomic_store_explicit(&b->nul, true, memory_order_relaxed);
             }
         }
         b->uniq_n[p] = k;
@@ -3166,6 +3200,11 @@ static void dom_batch_cancel_for_test(int phase) {
 static bool dom_batch_append_serial_locked(ray_sym_domain_t* dom, int64_t n,
                                            const char* const* strs, const size_t* lens,
                                            const uint32_t* hashes, int64_t* out_pos) {
+    /* a new name with a NUL byte fails the batch before it appends any */
+    for (int64_t i = 0; i < n; i++)
+        if (out_pos[i] < 0 && ray_sym_has_nul(strs[i], lens[i]) &&
+            dom_probe_locked(dom, hashes[i], strs[i], lens[i]) < 0)
+            return false;
     for (int64_t i = 0; i < n; i++) {
         if (out_pos[i] >= 0) continue;
         int64_t pos = dom_probe_locked(dom, hashes[i], strs[i], lens[i]);
@@ -3324,6 +3363,7 @@ bool ray_sym_domain_intern_batch(ray_sym_domain_t* dom, int64_t n,
      * first; without one there is nothing to fall back to. */
     bool indexed = dom->buckets || dom_build_index_locked(dom, n + 1);
     if (!indexed) ok = false;
+    if (atomic_load_explicit(&b.nul, memory_order_relaxed)) ok = false;   /* serial: refused */
     bool unchanged = ok && dom->buckets == b.buckets &&
                      atomic_load_explicit(&dom->count, memory_order_relaxed) == b.count &&
                      !atomic_load_explicit(&b.unsure, memory_order_relaxed);

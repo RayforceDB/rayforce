@@ -1913,6 +1913,9 @@ typedef struct {
      * deduplicated by independent tasks. */
     int            n_part;
     int            part_shift;
+    /* The SYM column whose value holds a NUL byte, which no symbol holds
+     * (table/sym.h): its intern failed.  -1: none. */
+    int            nul_col;
 } csv_dedup_ctx_t;
 
 static inline int csv_dedup_part(const csv_dedup_ctx_t* dd, uint32_t hash) {
@@ -2082,6 +2085,19 @@ static int64_t csv_col_ents_by_row(csv_dedup_ctx_t* dd, int i, csv_dedup_ent_t**
     return n;
 }
 
+/* A value or a column name with a NUL byte, which no symbol holds
+ * (table/sym.h): the column named, and the way to load the data. */
+static ray_t* csv_nul_value_error(const ray_csv_opts_t* opts, const int64_t* names, int c) {
+    ray_t* nm = names ? ray_sym_str(names[c]) : NULL;
+    return ray_error("domain", "%s: column '%.*s' holds a NUL byte, which a symbol "
+                     "cannot; type the column STR", opts && opts->op ? opts->op : "csv",
+                     nm ? (int)ray_str_len(nm) : 0, nm ? ray_str_ptr(nm) : "");
+}
+static ray_t* csv_nul_name_error(const ray_csv_opts_t* opts, int c) {
+    return ray_error("domain", "%s: the name of column %d holds a NUL byte, which a "
+                     "symbol cannot", opts && opts->op ? opts->op : "csv", c + 1);
+}
+
 static bool csv_intern_dicts_domain(csv_dedup_ctx_t* dd, int n_sym,
                                     int64_t* col_max_ids,
                                     uint64_t prog_base, uint64_t prog_len) {
@@ -2134,6 +2150,30 @@ static bool csv_intern_dicts_domain(csv_dedup_ctx_t* dd, int n_sym,
         }
     }
     if (ok) ok = ray_sym_domain_intern_batch(dom, k, strs, lens, hashes, pos);
+    else k = 0;
+    if (!ok) {
+        /* the batch refuses a new name with a NUL byte: whose column (the
+         * fill walk above, again) */
+        int64_t kk = 0;
+        for (int i = 0; i < n_sym && kk < k && dd->nul_col < 0; i++) {
+            int64_t ne = 0;
+            if (csv_col_dict_ok(dd, i)) {
+                for (int p = 0; p < dd->n_part; p++) ne += dd->dicts[i * dd->n_part + p].n_ents;
+            } else {
+                const csv_strref_t* refs = dd->str_refs[dd->cols[i]];
+                for (int64_t r = 0; r < dd->n_rows; r++) ne += refs[r].ptr != NULL;
+            }
+            /* a NUL name the file already holds (written before the rule)
+             * interned fine: the failure was another */
+            for (int64_t e = kk; e < kk + ne; e++)
+                if (ray_sym_has_nul(strs[e], lens[e]) &&
+                    ray_sym_domain_find(dom, strs[e], lens[e]) < 0) {
+                    dd->nul_col = dd->cols[i];
+                    break;
+                }
+            kk += ne;
+        }
+    }
 
     /* Hand the positions back in the same walk. */
     k = 0;
@@ -2203,6 +2243,10 @@ static bool csv_intern_dicts(csv_dedup_ctx_t* dd, int n_sym,
                 if (RAY_UNLIKELY((e & 1023) == 0 && ray_interrupted())) return false;
                 int64_t id = ray_sym_intern_no_split_unlocked(d->ents[e].ptr,
                                                               d->ents[e].len);
+                if (id < 0 && ray_sym_has_nul(d->ents[e].ptr, d->ents[e].len)) {
+                    dd->nul_col = c;
+                    return false;
+                }
                 if (id < 0) { ok = false; id = 0; }
                 d->ents[e].gid = id;
                 if (id > max_id) max_id = id;
@@ -2223,6 +2267,10 @@ static bool csv_intern_dicts(csv_dedup_ctx_t* dd, int n_sym,
                     continue;
                 }
                 int64_t id = ray_sym_intern_no_split_unlocked(refs[r].ptr, refs[r].len);
+                if (id < 0 && ray_sym_has_nul(refs[r].ptr, refs[r].len)) {
+                    dd->nul_col = c;
+                    return false;
+                }
                 if (id < 0) { ok = false; id = 0; }
                 ids[r] = (uint32_t)id;
                 saw_null |= (id == 0);
@@ -2488,6 +2536,7 @@ static bool csv_finalize_run(csv_finalize_ctx_t* ctx, int* fill_cols,
     ctx->dd.dom       = ctx->dom;
     ctx->dd.n_part    = n_part;
     ctx->dd.part_shift = part_shift;
+    ctx->dd.nul_col   = -1;
 
     /* Slice the phase: dedupe+fill is the bulk, the serial intern touches only
      * distinct strings, the remap is one linear pass per SYM column.  Measured
@@ -3996,7 +4045,9 @@ static ray_t* csv_materialize_rows(const char* path,
             csv_esc_free(esc);
             for (int c = 0; c < ncols; c++) scratch_free(str_ref_hdrs[c]);
             for (int c = 0; c < ncols; c++) ray_release(col_vecs[c]);
-            return cancel ? ray_error("cancel", "interrupted") : NULL;
+            if (cancel) return ray_error("cancel", "interrupted");
+            return fctx.dd.nul_col >= 0 ? csv_nul_value_error(opts, col_name_ids, fctx.dd.nul_col)
+                                        : NULL;
         }
     }
 
@@ -4237,6 +4288,13 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
             char* dyn_esc = NULL;
             p = scan_field(p, buf_end, delimiter, &fld, &flen, esc_buf, &dyn_esc);
             col_name_ids[c] = ray_sym_intern(fld, flen);
+            if (col_name_ids[c] < 0) {
+                ray_t* e = ray_sym_has_nul(fld, flen) ? csv_nul_name_error(opts, c)
+                                                      : ray_error("oom", NULL);
+                if (dyn_esc) ray_sys_free(dyn_esc);
+                ray_vm_unmap_file(buf, file_size);
+                return e;
+            }
             if (dyn_esc) ray_sys_free(dyn_esc);
         }
         /* Consume exactly one line terminator (\r, \n, or \r\n) after the
@@ -4473,6 +4531,12 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
             csv_esc_free(esc);
             for (int c = 0; c < ncols; c++) scratch_free(str_ref_hdrs[c]);
             for (int c = 0; c < ncols; c++) ray_release(col_vecs[c]);
+            if (fctx.dd.nul_col >= 0) {
+                ray_t* e = csv_nul_value_error(opts, col_name_ids, fctx.dd.nul_col);
+                scratch_free(row_offsets_hdr);
+                ray_vm_unmap_file(buf, file_size);
+                return e;
+            }
             goto fail_offsets;
         }
     }
@@ -4690,7 +4754,9 @@ bool ray_csv_source_failure(const char** call, int* errnum) {
  * shows its message; any other chunk error is reported by its code alone. */
 static void csv_keep_strict_error(ray_t* tbl, ray_err_t err, ray_csv_opts_t* opts) {
     if (!tbl) return;
-    if (err == RAY_ERR_PARSE && opts && opts->strict && !opts->err) opts->err = tbl;
+    /* a strict parse error, or the value no symbol holds (the column named) */
+    if ((err == RAY_ERR_PARSE || err == RAY_ERR_DOMAIN) && opts &&
+        (opts->strict || err == RAY_ERR_DOMAIN) && !opts->err) opts->err = tbl;
     else ray_error_free(tbl);
 }
 
@@ -4799,6 +4865,14 @@ static ray_err_t csv_save_splayed_to_dir(const char* path, char delimiter, bool 
             char* dyn_esc = NULL;
             p = scan_field(p, buf_end, delimiter, &fld, &flen, esc_buf, &dyn_esc);
             col_name_ids[c] = ray_sym_intern(fld, flen);
+            if (col_name_ids[c] < 0) {
+                bool nul = ray_sym_has_nul(fld, flen);
+                if (dyn_esc) ray_sys_free(dyn_esc);
+                ray_vm_unmap_file(buf, file_size);
+                if (!nul) return RAY_ERR_OOM;
+                if (opts && !opts->err) opts->err = csv_nul_name_error(opts, c);
+                return RAY_ERR_DOMAIN;
+            }
             if (dyn_esc) ray_sys_free(dyn_esc);
         }
         p = csv_skip_eol(p, buf_end);   /* LF, CRLF, CR or LFCR (#1891) */
@@ -5258,6 +5332,14 @@ static ray_err_t csv_save_parted_impl(const char* path, char delimiter, bool hea
             char* dyn_esc = NULL;
             p = scan_field(p, buf_end, delimiter, &fld, &flen, esc_buf, &dyn_esc);
             col_name_ids[c] = ray_sym_intern(fld, flen);
+            if (col_name_ids[c] < 0) {
+                bool nul = ray_sym_has_nul(fld, flen);
+                if (dyn_esc) ray_sys_free(dyn_esc);
+                ray_vm_unmap_file(buf, file_size);
+                if (!nul) return RAY_ERR_OOM;
+                if (opts && !opts->err) opts->err = csv_nul_name_error(opts, c);
+                return RAY_ERR_DOMAIN;
+            }
             if (dyn_esc) ray_sys_free(dyn_esc);
         }
         p = csv_skip_eol(p, buf_end);   /* LF, CRLF, CR or LFCR (#1891) */

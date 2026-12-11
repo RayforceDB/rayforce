@@ -345,7 +345,7 @@ ray_err_t ray_col_stream_append(ray_col_stream_t* w,
                         ray_t* s = rt ? ray_sym_str(id) : ray_sym_domain_str(cdom, id);
                         if (!s) return RAY_ERR_CORRUPT;
                         atomic_fetch_add_explicit(&g_sym_probes, 1, memory_order_relaxed);
-                        pos = ray_sym_domain_intern(w->dom, ray_str_ptr(s), ray_str_len(s));
+                        pos = ray_sym_domain_intern_stored(w->dom, ray_str_ptr(s), ray_str_len(s));
                         if (pos < 0) return RAY_ERR_OOM;
                         w->lut_id[slot] = id; w->lut_pos[slot] = (uint32_t)pos;
                     }
@@ -353,7 +353,7 @@ ray_err_t ray_col_stream_append(ray_col_stream_t* w,
                     ray_t* s = ray_sym_vec_cell(col, off + i);
                     if (!s) return RAY_ERR_CORRUPT;
                     atomic_fetch_add_explicit(&g_sym_probes, 1, memory_order_relaxed);
-                    pos = ray_sym_domain_intern(w->dom, ray_str_ptr(s), ray_str_len(s));
+                    pos = ray_sym_domain_intern_stored(w->dom, ray_str_ptr(s), ray_str_len(s));
                     if (pos < 0) return RAY_ERR_OOM;
                 }
                 buf[i] = (uint32_t)pos;

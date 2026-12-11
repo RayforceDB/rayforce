@@ -472,7 +472,18 @@ static void fmt_guid(fmt_buf_t* b, const uint8_t* bytes) {
  * owned by their table/domain; never released here). */
 static void fmt_sym_atom(fmt_buf_t* b, ray_t* s) {
     if (s && !RAY_IS_ERR(s) && ray_str_len(s) > 0) {
-        fmt_putn(b, ray_str_ptr(s), (int64_t)ray_str_len(s));
+        /* a NUL byte (a name from before table/sym.h refused them) as its
+         * escape: raw, it would end the text where the reader stops */
+        const char* p = ray_str_ptr(s);
+        size_t n = ray_str_len(s);
+        const char* z;
+        while ((z = (const char*)memchr(p, 0, n)) != NULL) {
+            fmt_putn(b, p, (int64_t)(z - p));
+            fmt_puts(b, "\\000");
+            n -= (size_t)(z - p) + 1;
+            p = z + 1;
+        }
+        fmt_putn(b, p, (int64_t)n);
     } else {
         /* sym 0 (the canonical empty/null symbol) and any unresolvable id
          * render as the bare quote literal `'`; there is no separate `0Ns`. */
@@ -889,10 +900,11 @@ static void fmt_dict_key(fmt_buf_t* b, ray_t* keys, int64_t i, int mode) {
     if (keys->type == RAY_SYM) {
         /* cell-data: resolve through the keys vector's domain, then
          * re-intern so the synthesized atom stays runtime-domain
-         * (exact no-op while the domain is the runtime singleton). */
+         * (exact no-op while the domain is the runtime singleton).  The
+         * text is a name the domain holds, so it enters as stored. */
         ray_t* ks = ray_sym_vec_cell(keys, i);
         k_atom_storage.type = -RAY_SYM;
-        k_atom_storage.i64  = ks ? ray_sym_intern(ray_str_ptr(ks), ray_str_len(ks)) : -1;
+        k_atom_storage.i64  = ks ? ray_sym_intern_stored(ray_str_ptr(ks), ray_str_len(ks)) : -1;
         k_atom = &k_atom_storage;
     } else if (keys->type == RAY_STR) {
         size_t slen = 0;
@@ -976,7 +988,7 @@ static void fmt_dict_val(fmt_buf_t* b, ray_t* vals, int64_t i, int mode) {
             case RAY_SYM: {     /* cell-data: domain-resolve + re-intern (see keys) */
                                 ray_t* vs = ray_sym_vec_cell(vals, i);
                                 v_storage.type = -RAY_SYM;
-                                v_storage.i64  = vs ? ray_sym_intern(ray_str_ptr(vs), ray_str_len(vs)) : -1;
+                                v_storage.i64  = vs ? ray_sym_intern_stored(ray_str_ptr(vs), ray_str_len(vs)) : -1;
                                 v_atom = &v_storage; break;
             }
             case RAY_STR: {
