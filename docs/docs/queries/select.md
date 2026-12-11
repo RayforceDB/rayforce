@@ -1364,6 +1364,19 @@ a column of indexes), and an aggregate inside a call such as
   `(fn [x] (- x (fold + x)))` or one returning a name a nested `let` binds,
   gives the column its direct call gives, never one cell holding that
   vector, and so does the same lambda written in place ([#2497](https://github.com/RayforceDB/rayforce/issues/2497));
+  after an output that keeps the rows, `{a: v r: (h v)}`, such a helper
+  whose value is a typed vector exactly as long as the kept rows gives
+  that column too, as it does written first, `{r: (h v) a: v}`, so the
+  length decides; a list, a value of another length, and one beside an
+  output of another length are one cell in each row, as before; the same
+  lambda written in place after such an output, `((fn [x] (at T2 'b)) v)`,
+  answers as the named helper there ([#2214](https://github.com/RayforceDB/rayforce/issues/2214)),
+  while written first or alone it is the body written in the query, one
+  cell in each row, as before, and so is one with statements before its
+  value that the query writes as a `do` first, `(fn [x] (let q T2) (at q 'b))`,
+  and one whose body holds a query of its own: that body is query text,
+  whose names the nested query reads as the outer query reads them, where
+  a named helper's body reads them in its own scope;
   in a named helper's body a dotted name that reads members is the `at` it
   spells, so `(fn [x] (let q T2) (+ x q.a))` gives the column its direct
   call gives, as `(fn [x] (let q T2) (+ x (at q 'a)))` does, and so does

@@ -1,0 +1,124 @@
+;; After #2497: a helper or a lambda written in place that a keyless select
+;; finds one value only by a fold or an at in its body, after an output
+;; that keeps the rows: a typed vector exactly as long as the kept rows is
+;; its column, as the same output written before that output gives and as
+;; its direct call gives, never that vector in every row.  A list, a value
+;; of another length, or one beside an output of another length stays one
+;; cell in each row, as before.  The lambda written in place answers as the
+;; same lambda bound to a name there (#2214).
+(set t (table [v k] (list [1 2 3 4] [1 2 1 2])))
+(set t1 (table [v] (list [7])))
+(set T2 (table [b] (list [5 6 7 8])))
+(set h2 (fn [zz] (at T2 'b)))
+(set hr (fn [zz] (reverse (at T2 'b))))
+(set h8 (fn [zz] (if (> (fold + zz) 5) zz 0)))
+(set gi (fn [y] (+ y (at T2 'b))))
+(set go (fn [zz] (gi zz)))
+(at (select {a: v r: (h2 v) from: t}) 'r) -- [5 6 7 8]
+(at (select {a: v r: (h2 v) from: t}) 'r) -- (h2 [1 2 3 4])
+(at (select {a: v r: (h2 v) from: t}) 'r) -- (at (select {r: (h2 v) a: v from: t}) 'r)
+(at (select {a: v r: (hr v) from: t}) 'r) -- [8 7 6 5]
+(at (select {a: v r: (h8 v) from: t}) 'r) -- [1 2 3 4]
+(at (select {a: v r: ((fn [zz] (if (> (fold + zz) 5) zz 0)) v) from: t}) 'r) -- [1 2 3 4]
+(at (select {a: (set zz9 1) r: (h2 v) from: t}) 'r) -- [5 6 7 8]
+(at (select {a: v r: (+ 1 (h2 v)) from: t}) 'r) -- [6 7 8 9]
+(at (select {a: v r: (go v) from: t}) 'r) -- [6 8 10 12]
+(at (select {a: v r: ((fn [zz] (gi zz)) v) from: t}) 'r) -- [6 8 10 12]
+(value (select {s: (sum v) a: v r: (h2 v) from: t})) -- (list [10 10 10 10] [1 2 3 4] [5 6 7 8])
+(at (select {a: v r: (h8 v) from: t1}) 'r) -- [7]
+(at (select {a: v r: (h8 v) from: t where: (> v 1)}) 'r) -- (h8 [2 3 4])
+;; an output reading an earlier alias: the call over that alias
+(at (select {a: (+ v 1) r: (h2 a) from: t}) 'r) -- (h2 [2 3 4 5])
+(at (select {a: (+ v 1) r: (h8 a) from: t}) 'r) -- (h8 [2 3 4 5])
+;; the helper written first, as before
+(at (select {r: (h2 v) a: v from: t}) 'r) -- [5 6 7 8]
+(at (select {r: (h8 v) a: v from: t}) 'r) -- [1 2 3 4]
+;; the issue's helper beside a column, written after it
+(set T (table [i k] (list [3 1 4 1] [1 2 1 2])))
+(set q [10 20])
+(set H2 (fn [x] (if true (let q x) 0) (- q (fold + q))))
+(select {b: i r: (H2 i) from: T}) -- (table [b r] (list [3 1 4 1] [-6 -8 -5 -8]))
+(select {b: i r: ((fn [x] (if true (let q x) 0) (- q (fold + q))) i) from: T}) -- (table [b r] (list [3 1 4 1] [-6 -8 -5 -8]))
+;; a value of another length beside a column: one cell in each row, as before
+(set hk (fn [zz] (take (at T2 'b) 2)))
+(at (select {a: v r: (hk v) from: t}) 'r) -- (list [5 6] [5 6] [5 6] [5 6])
+(at (select {a: v r: (h2 v) from: t where: (> v 1)}) 'r) -- (list [5 6 7 8] [5 6 7 8] [5 6 7 8])
+(at (select {a: v r: (h2 v) from: t1}) 'r) -- (list [5 6 7 8])
+;; the length decides: a typed vector whose length happens to be the kept
+;; rows' count is the column, the same body over more rows one cell each
+(set T2d (table [b] (list [5 5 7 8])))
+(set hdd (fn [zz] (distinct (at T2d 'b))))
+(at (select {a: v r: (hdd v) from: t where: (> v 1)}) 'r) -- [5 7 8]
+(at (select {a: v r: (hdd v) from: t where: (> v 1)}) 'r) -- (at (select {r: (hdd v) a: v from: t where: (> v 1)}) 'r)
+(at (select {a: v r: (hdd v) from: t}) 'r) -- (list [5 7 8] [5 7 8] [5 7 8] [5 7 8])
+;; a list as long as the kept rows stays one cell each row
+(set hls (fn [zz] (list (fold min zz) (fold max zz))))
+(at (select {a: v r: (hls v) from: t where: (> v 2)}) 'r) -- (list [3 4] [3 4])
+;; beside an output of another length, as before
+(value (select {a: (distinct k) r: (h2 v) from: t})) -- (list [1 2] (list [5 6 7 8] [5 6 7 8]))
+;; the same lambda written in place after such an output answers as the
+;; named helper there (#2214)
+(set T2s (table [s] (list [a b c d])))
+(set hs (fn [zz] (at T2s 's)))
+(set hrv (fn [zz] (let rv reverse) (rv (at T2 'b))))
+(set hd (fn [zz] T2.b))
+(at (select {a: v r: ((fn [zz] (at T2 'b)) v) from: t}) 'r) -- [5 6 7 8]
+(at (select {a: v r: ((fn [zz] (at T2 'b)) v) from: t}) 'r) -- (at (select {a: v r: (h2 v) from: t}) 'r)
+(at (select {a: v r: ((fn [zz] (at T2s 's)) v) from: t}) 'r) -- [a b c d]
+(at (select {a: v r: ((fn [zz] (at T2s 's)) v) from: t}) 'r) -- (at (select {a: v r: (hs v) from: t}) 'r)
+(at (select {a: v r: ((fn [zz] (take (at T2 'b) 2)) v) from: t where: (> v 2)}) 'r) -- [5 6]
+(at (select {a: v r: ((fn [zz] (take (at T2 'b) 2)) v) from: t where: (> v 2)}) 'r) -- (at (select {a: v r: (hk v) from: t where: (> v 2)}) 'r)
+(at (select {a: v r: (+ 0 ((fn [zz] (reverse (at T2 'b))) v)) from: t}) 'r) -- [8 7 6 5]
+(at (select {a: v r: (+ 0 ((fn [zz] (reverse (at T2 'b))) v)) from: t}) 'r) -- (at (select {a: v r: (+ 0 (hr v)) from: t}) 'r)
+(value (select {s: (sum v) a: v r: ((fn [zz] (at T2 'b)) v) from: t})) -- (list [10 10 10 10] [1 2 3 4] [5 6 7 8])
+(value (select {a: (+ v 1) r: ((fn [zz] (at T2 'b)) a) from: t})) -- (value (select {a: (+ v 1) r: (h2 a) from: t}))
+(value (select {a: (distinct k) r: ((fn [zz] (take (at T2 'b) 2)) v) from: t where: (> v 2)})) -- (list [1 2] [5 6])
+(value (select {a: (distinct k) r: ((fn [zz] (take (at T2 'b) 2)) v) from: t where: (> v 2)})) -- (value (select {a: (distinct k) r: (hk v) from: t where: (> v 2)}))
+;; a frame that rebinds a call's head, and a dotted name, as named too
+(at (select {a: v r: ((fn [zz] (let rv reverse) (rv (at T2 'b))) v) from: t}) 'r) -- [8 7 6 5]
+(at (select {a: v r: ((fn [zz] (let rv reverse) (rv (at T2 'b))) v) from: t}) 'r) -- (at (select {a: v r: (hrv v) from: t}) 'r)
+(at (select {a: v r: ((fn [zz] T2.b) v) from: t}) 'r) -- [5 6 7 8]
+(at (select {a: v r: ((fn [zz] T2.b) v) from: t}) 'r) -- (at (select {a: v r: (hd v) from: t}) 'r)
+;; of another length, or beside an output of another length: one cell in
+;; each row, as the named helper there
+(at (select {a: v r: ((fn [zz] (take (at T2 'b) 2)) v) from: t}) 'r) -- (list [5 6] [5 6] [5 6] [5 6])
+(at (select {a: v r: ((fn [zz] (take (at T2 'b) 2)) v) from: t}) 'r) -- (at (select {a: v r: (hk v) from: t}) 'r)
+(at (select {a: v r: ((fn [zz] (at T2 'b)) v) from: t where: (> v 1)}) 'r) -- (list [5 6 7 8] [5 6 7 8] [5 6 7 8])
+(at (select {a: v r: ((fn [zz] (at T2 'b)) v) from: t where: (> v 1)}) 'r) -- (at (select {a: v r: (h2 v) from: t where: (> v 1)}) 'r)
+(value (select {a: (distinct k) r: ((fn [zz] (at T2 'b)) v) from: t where: (> v 2)})) -- (list [1 2] (list [5 6 7 8] [5 6 7 8]))
+;; written first or alone it is the body written in the query, one cell
+;; in each row, as before
+(at (select {r: ((fn [zz] (at T2 'b)) v) a: v from: t}) 'r) -- (list [5 6 7 8] [5 6 7 8] [5 6 7 8] [5 6 7 8])
+(at (select {r: ((fn [zz] (at T2 'b)) v) from: t}) 'r) -- (list [5 6 7 8] [5 6 7 8] [5 6 7 8] [5 6 7 8])
+;; a lambda with statements before its value that the query writes as a
+;; do before it plans, and one with an effect: as before
+(at (select {a: v r: ((fn [zz] (let q T2) (at q 'b)) v) from: t}) 'r) -- (list [5 6 7 8] [5 6 7 8] [5 6 7 8] [5 6 7 8])
+(set n 0)
+(at (select {a: v r: ((fn [zz] (set n (+ n 1)) (at T2 'b)) v) from: t}) 'r) -- (list [5 6 7 8] [5 6 7 8] [5 6 7 8] [5 6 7 8])
+n -- 1
+;; read as the named helper, a value that raises is dropped with its trace:
+;; an error after it, and one the output raises as before, carry none
+(at (select {a: v r: ((fn [zz] (take (at T2 'b) (- 3 zz))) v) from: t}) 'r) -- (list [5 6] [5] [] [8])
+(key (try (select {a: v b: 10 r: (at T2 'b) from: t}) (fn [e] e))) -- [code msg]
+(key (try (select {a: v r: ((fn [zz] (+ (at T2 'b) 'x)) v) from: t}) (fn [e] e))) -- [code msg usage]
+(at (try (select {a: v r: ((fn [zz] (+ (at T2 'b) 'x)) v) from: t}) (fn [e] e)) 'code) -- 'type
+(key (try (select {a: v r: ((fn [zz] (+ (at T2 'b) (take (at T2 'b) 2))) v) from: t}) (fn [e] e))) -- [code msg usage]
+(at (try (select {a: v r: ((fn [zz] (+ (at T2 'b) (take (at T2 'b) 2))) v) from: t}) (fn [e] e)) 'code) -- 'length
+;; a select nested in the body of a lambda written in place is query text,
+;; its names read as the outer query reads them: it keeps its route there,
+;; while the named helper gives the value its direct call gives
+(set HI (fn [zz] (at (select {a: v r: ((fn [y] (at T2 'b)) v) from: t}) 'r)))
+(HI 1) -- [5 6 7 8]
+(at (select {a: v x: (HI v) from: t}) 'x) -- [5 6 7 8]
+(first (at (select {a: v x: ((fn [zz] (at (select {a: v r: ((fn [y] (at T2 'b)) v) from: t}) 'r)) v) from: t}) 'x)) -- (list [5 6 7 8] [5 6 7 8] [5 6 7 8] [5 6 7 8])
+;; over no kept rows, no rows, as before
+(at (select {a: v r: (h8 v) from: t where: (> v 100)}) 'r) -- (at (select {r: (h8 v) a: v from: t where: (> v 100)}) 'r)
+(count (at (select {a: v r: (h2 v) from: t where: (> v 100)}) 'r)) -- 0
+;; a body with an effect is called once, as before
+(set n 0)
+(set he (fn [zz] (set n (+ n 1)) (if (> (fold + zz) 5) zz 0)))
+(at (select {a: v r: (he v) from: t}) 'r) -- [1 2 3 4]
+n -- 1
+;; update and by: as before
+(at (update {r: (h2 v) from: t}) 'r) -- [5 6 7 8]
+(at (select {r: (h2 v) from: t by: k}) 'r) -- (list [5 6 7 8] [5 6 7 8])

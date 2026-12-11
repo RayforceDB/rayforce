@@ -142,7 +142,9 @@
 (at (select {q: i r: ((fn [x] (let s (fold + x)) (enlist s)) i) from: T where: (> i 1)}) 'r) -- [7 7]
 (at (select {q: i r: (hla i) from: T where: (> i 1)}) 'r) -- [3 3]
 ;; any other value the helper gives around a fold, and a statement with an
-;; effect before the enlist: one value, one cell each row, as before
+;; effect before the enlist: one value, one cell each row, as before; after
+;; a row output, a typed vector exactly as long as the kept rows is the
+;; column, as written first (query/helper_fold_beside_rows.rfl)
 (set n 0)
 (set hse (fn [x] (set n (+ n 1)) (enlist (fold + x))))
 (at (select {q: i r: (hse i) from: T}) 'r) -- (list [9] [9] [9] [9])
@@ -156,3 +158,15 @@ n -- 1
 (at (select {q: i r: ((fn [x] (let s (fold + x)) (let u (+ s 1)) (enlist s u)) i) from: T}) 'r) -- (list [9 10] [9 10] [9 10] [9 10])
 (at (select {q: i r: ((fn [x] (do (enlist (fold + x)))) i) from: T}) 'r) -- (list [9] [9] [9] [9])
 (at (select {q: i r: ((fn [x] (let s x) (enlist s)) i) from: T}) 'r) -- (list [3] [1] [4] [1])
+;; a list as long as the kept rows stays one cell each row; a typed vector
+;; as long as them is the column, as the helper written first gives it
+(set Tw (table [i k] (list [3 4] [1 2])))
+(set To (table [i] (list [7])))
+(at (select {q: i r: (hl2 i) from: Tw}) 'r) -- (list [7 1] [7 1])
+(at (select {q: i r: ((fn [x] (let s (fold + x)) (list s 1)) i) from: Tw}) 'r) -- (list [7 1] [7 1])
+(at (select {q: i r: (he2 i) from: Tw}) 'r) -- (at (select {r: (he2 i) q: i from: Tw}) 'r)
+(at (select {q: i r: (he2 i) from: Tw}) 'r) -- [7 1]
+(set n 0)
+(at (select {q: i r: (hse i) from: To}) 'r) -- [7]
+n -- 1
+(at (select {q: i r: (hse i) from: To}) 'r) -- (at (select {r: (hse i) q: i from: To}) 'r)
