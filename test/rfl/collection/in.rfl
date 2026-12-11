@@ -463,9 +463,42 @@ GWhf -- (list [3.5 0Nf] [0Nf 2.5] [0Nf 0Nf])
 (set hdk (fn [a] (let b (in a CS)) (let c (gz)) (* b (deltas a))))
 (at (select {r: (hdk x) from: TW by: g}) 'r) -- (map (fn [k] (GW (fn [xs ws] (* (in xs CS) (deltas xs))) k)) [0 1 2])
 ;; a chain of lets each reading the one before several times is read once
-;; per let
-(set h4 (fn [a b] (let c1 (+ a b)) (let c2 (+ (+ c1 c1) (+ c1 c1))) (let c3 (+ (+ c2 c2) (+ c2 c2))) (let c4 (+ (+ c3 c3) (+ c3 c3))) (let c5 (+ (+ c4 c4) (+ c4 c4))) (let c6 (+ (+ c5 c5) (+ c5 c5))) (let c7 (+ (+ c6 c6) (+ c6 c6))) (let c8 (+ (+ c7 c7) (+ c7 c7))) (in c8 c8)))
-(at (select {r: (h4 x w) from: TW by: g}) 'r) -- (list [true true] [true true] [true true])
+;; per let: the set at its end, w scaled back to itself, is the group's
+(set h4b (fn [a b] (let c1 b) (let c2 (/ (+ (+ c1 c1) (+ c1 c1)) 4.0)) (let c3 (/ (+ (+ c2 c2) (+ c2 c2)) 4.0)) (let c4 (/ (+ (+ c3 c3) (+ c3 c3)) 4.0)) (let c5 (/ (+ (+ c4 c4) (+ c4 c4)) 4.0)) (let c6 (/ (+ (+ c5 c5) (+ c5 c5)) 4.0)) (let c7 (/ (+ (+ c6 c6) (+ c6 c6)) 4.0)) (let c8 (/ (+ (+ c7 c7) (+ c7 c7)) 4.0)) (in a c8)))
+(at (select {r: (h4b x w) from: TW by: g}) 'r) -- GWin
+;; A lambda map and its kin call over a global and the rows gives each
+;; parameter its own argument: the global set stays one set for every group,
+;; as inline, for map, map-left and map-right, in and find
+(set hmp (fn [a] (let m (map (fn [s y] (in y s)) CS a)) (* m (deltas a))))
+(set hmq (fn [a] (let m (map (fn [s y] (find s y)) CS a)) (+ m (sums a))))
+(set hml (fn [a] (let m (map-left (fn [y s] (in y s)) a CS)) (* m (deltas a))))
+(set hmr (fn [a] (let m (map-right (fn [s y] (in y s)) CS a)) (* m (deltas a))))
+(at (select {r: (hmp x) from: TW by: g}) 'r) -- (at (select {r: (* (map (fn [s y] (in y s)) CS x) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (hmp x) from: TW by: g}) 'r) -- (list [0Nf 0.0] [-8.0 0.0] [2.5 4.0])
+(at (select {r: (hmq x) from: TW by: g}) 'r) -- (at (select {r: (+ (map (fn [s y] (find s y)) CS x) (sums x)) from: TW by: g}) 'r)
+(at (select {r: (hml x) from: TW by: g}) 'r) -- (at (select {r: (* (map-left (fn [y s] (in y s)) x CS) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (hmr x) from: TW by: g}) 'r) -- (at (select {r: (* (map-right (fn [s y] (in y s)) CS x) (deltas x)) from: TW by: g}) 'r)
+;; a lambda handed to map by its name or by a let is called as one written
+;; there: the group's w
+(set hin (fn [y] (in y w)))
+(set hm7 (fn [a] (map hin a)))
+(set hm7d (fn [a] (let m (map hin a)) (* m (deltas a))))
+(set hml2 (fn [a] (let f (fn [y] (in y w))) (map f a)))
+(set hml3 (fn [a] (let f (fn [y] (in y w))) (let m (map f a)) (* m (deltas a))))
+(set GWm7 (map (fn [k] (GW (fn [xs ws] (map (fn [y] (in y ws)) xs)) k)) [0 1 2]))
+(set GWm7d (map (fn [k] (GW (fn [xs ws] (* (map (fn [y] (in y ws)) xs) (deltas xs))) k)) [0 1 2]))
+(at (select {r: (hm7 x) from: TW by: g}) 'r) -- GWm7
+(at (select {r: (hm7d x) from: TW by: g}) 'r) -- GWm7d
+(at (select {r: (hml2 x) from: TW by: g}) 'r) -- GWm7
+(at (select {r: (hml3 x) from: TW by: g}) 'r) -- GWm7d
+;; a do keeps its lets, an if arm that may not run joins the binding before
+;; it, an arm under a test written as false binds nothing
+(set hdod (fn [a b] (do (let b CS) 0) (let m (in a b)) (* m (deltas a))))
+(set hif (fn [a b] (if (> 0 1) (let b CS) 0) (let m (in a b)) (* m (deltas a))))
+(set hdead (fn [a b] (let b CS) (if false (let b w) 0) (let m (in a b)) (* m (deltas a))))
+(at (select {r: (hdod x w) from: TW by: g}) 'r) -- (map (fn [k] (GW hdod k)) [0 1 2])
+(at (select {r: (hif x w) from: TW by: g}) 'r) -- (map (fn [k] (GW hif k)) [0 1 2])
+(at (select {r: (hdead x w) from: TW by: g}) 'r) -- (at (select {r: (* (in x CS) (deltas x)) from: TW by: g}) 'r)
 
 ;; Known bugs found alongside, not fixed here:
 ;; (at (select {r: (find w x) from: TW}) 'r) -- (find (at TW 'w) (at TW 'x))   ;; xfail BUG: a keyless select calls find row by row, so a haystack column of atoms raises type ("vec arg must be a list"), with or without where:, as map did before #2103

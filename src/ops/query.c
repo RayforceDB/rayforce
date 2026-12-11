@@ -46672,13 +46672,14 @@ static bool call_tests_rows_in_rows(ray_t* e, ray_t* tbl) {
            expr_refs_row_column(es[2], tbl);
 }
 
+static bool head_is_fn_literal(ray_t* h);
 /* call_tests_rows_in_rows anywhere in `e`: its calls' arguments, not a
  * quoted form or a lambda's body. */
 static bool expr_tests_rows_in_rows(ray_t* e, ray_t* tbl) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || !tbl) return false;
     if (call_tests_rows_in_rows(e, tbl)) return true;
+    if (head_is_fn_literal(e)) return false;
     ray_t** es = (ray_t**)ray_data(e);
-    if (es[0] && es[0]->type == -RAY_SYM && es[0]->i64 == ray_sym_intern("fn", 2)) return false;
     for (int64_t i = 1; i < e->len; i++)
         if (expr_tests_rows_in_rows(es[i], tbl)) return true;
     return false;
@@ -46741,41 +46742,62 @@ static bool head_is_fn_literal(ray_t* h) {
  * where the query calls it: a parameter is the rows when its argument reads
  * a row column, a free name of the body that is a column of the query's
  * table is that column (#2047), a let is the value it binds, in the order
- * the body runs, and a call of a helper or of a lambda written in place is
- * the value of its body given its arguments.  A global, a value written in
- * place and an argument that reads no row are the same for every group:
- * such a helper keeps its whole-table call, and a running builtin in it
- * sees the whole table, as written inline. */
+ * the body runs (a do keeps its lets, an if arm's let joins the binding
+ * before it), and a call of a helper or of a lambda (written in place, by
+ * name or bound by a let, or handed to map and its kin) is the value of its
+ * body given its arguments, each parameter its own argument's.  A global, a
+ * value written in place and an argument that reads no row are the same
+ * for every group: such a helper keeps its whole-table call, and a running
+ * builtin in it sees the whole table, as written inline.  A body past the
+ * walk's budget or depth keeps that call too, as before. */
 enum { HR_UNKNOWN = -1, HR_CONST = 0, HR_ROWS = 1, HR_FREE = 2 };
-enum { HR_PARAMS = 16, HR_LETS = 32, HR_DEPTH = 16 };
+enum { HR_PARAMS = 16, HR_LETS = 32, HR_DEPTH = 16, HR_FRAMES = 64, HR_MEMO = 32 };
 
 typedef struct hr_frame {
     ray_t* params;                  /* the parameters' symbol vector, or not one */
     int8_t pcls[HR_PARAMS];         /* what the call gives each */
     int64_t let_id[HR_LETS];        /* the lets the body ran so far */
     int8_t let_cls[HR_LETS];
+    ray_t* let_fn[HR_LETS];         /* the lambda written in place a let binds, or NULL */
     int nlet;
     bool lets_full;                 /* a let past HR_LETS: no name is told apart */
     bool inplace;                   /* written in the query: a local of the caller hides a column (#2478) */
-    struct hr_frame* up;            /* the frame a lambda written in a body reads through */
+    struct hr_frame* up;            /* the frame it reads through: a do's, an arm's, a lambda's written in a body */
 } hr_frame_t;
 
 typedef struct {
     ray_t* tbl;
     int budget;
-    int depth;
+    int depth;                      /* lambda calls */
+    int frames;                     /* frames of any kind */
     bool hit;                       /* such an in, not-in or find was met */
+    int nmemo;                      /* a named helper's value given its arguments' classes */
+    ray_t* memo_fn[HR_MEMO];
+    uint32_t memo_sig[HR_MEMO];
+    int8_t memo_cls[HR_MEMO];
 } hr_walk_t;
 
 static int hr_value(hr_walk_t* w, hr_frame_t* f, ray_t* e);
 
+static void hr_frame_init(hr_frame_t* f, ray_t* ps, bool inplace, hr_frame_t* up) {
+    f->params = ps;
+    f->nlet = 0;
+    f->lets_full = false;
+    f->inplace = inplace;
+    f->up = up;
+}
+
 /* The class of the name `id` in the frame `f` and the frames it reads
- * through: a let of the body, latest first, then a parameter; HR_FREE when
- * none binds it. */
-static int hr_bound(hr_frame_t* f, int64_t id) {
+ * through: a let, latest first, then a parameter; HR_FREE when none binds
+ * it.  `*lam` is the lambda written in place a let binds it to. */
+static int hr_bound(hr_frame_t* f, int64_t id, ray_t** lam) {
+    if (lam) *lam = NULL;
     for (; f; f = f->up) {
         for (int i = f->nlet - 1; i >= 0; i--)
-            if (f->let_id[i] == id) return f->let_cls[i];
+            if (f->let_id[i] == id) {
+                if (lam) *lam = f->let_fn[i];
+                return f->let_cls[i];
+            }
         if (f->lets_full) return HR_UNKNOWN;
         ray_t* ps = f->params;
         for (int64_t k = 0; ps && ps->type == RAY_SYM && k < ps->len; k++)
@@ -46785,7 +46807,7 @@ static int hr_bound(hr_frame_t* f, int64_t id) {
 }
 
 static int hr_name(hr_walk_t* w, hr_frame_t* f, int64_t id) {
-    int c = hr_bound(f, id);
+    int c = hr_bound(f, id, NULL);
     if (c != HR_FREE) return c;
     hr_frame_t* top = f;
     while (top->up) top = top->up;
@@ -46793,28 +46815,131 @@ static int hr_name(hr_walk_t* w, hr_frame_t* f, int64_t id) {
     return tbl_has_col(w->tbl, id) ? HR_ROWS : HR_CONST;
 }
 
+/* Either of two values: the rows when either is, unknown when either is. */
+static int hr_join(int a, int b) {
+    return a == HR_ROWS || b == HR_ROWS ? HR_ROWS : a < 0 || b < 0 ? HR_UNKNOWN : HR_CONST;
+}
+
+static void hr_let_bind(hr_frame_t* f, int64_t id, int c, ray_t* lam) {
+    if (f->nlet == HR_LETS) { f->lets_full = true; return; }
+    f->let_id[f->nlet] = id;
+    f->let_fn[f->nlet] = lam;
+    f->let_cls[f->nlet++] = (int8_t)c;
+}
+
 /* The value of a lambda's call: its parameters `ps` given the classes
  * cls[0..nargs), its statements st[0..n) run in order; the class of the
  * last.  `up` is the frame a lambda written in a body reads through. */
 static int hr_lambda(hr_walk_t* w, ray_t* ps, ray_t** st, int64_t n, const int8_t* cls, int64_t nargs,
                      bool inplace, hr_frame_t* up) {
-    if (w->depth >= HR_DEPTH) return HR_UNKNOWN;
+    if (w->depth >= HR_DEPTH || w->frames >= HR_FRAMES) return HR_UNKNOWN;
     hr_frame_t f;
-    f.params = ps;
+    hr_frame_init(&f, ps, inplace, up);
     for (int64_t k = 0; k < HR_PARAMS; k++) f.pcls[k] = k < nargs ? cls[k] : (int8_t)HR_UNKNOWN;
-    f.nlet = 0;
-    f.lets_full = false;
-    f.inplace = inplace;
-    f.up = up;
     w->depth++;
+    w->frames++;
     int r = HR_CONST;
-    for (int64_t i = 0; i < n; i++) r = hr_value(w, &f, st[i]);
+    for (int64_t i = 0; i < n && !w->hit; i++) r = hr_value(w, &f, st[i]);
+    w->frames--;
     w->depth--;
     return r;
 }
 
+/* The lambda `e` holds, written in place, bound by a let or named as a
+ * global: its parameters, its statements and the frame it reads through. */
+static bool hr_callee(hr_frame_t* f, ray_t* e, ray_t** ps, ray_t*** st, int64_t* n, hr_frame_t** up,
+                      ray_t** named) {
+    *named = NULL;
+    ray_t* lam = NULL;
+    if (e && e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) {
+        if (hr_bound(f, e->i64, &lam) == HR_FREE) {
+            ray_t* fn = ray_env_get_global(e->i64);
+            if (!fn || fn->type != RAY_LAMBDA) return false;
+            ray_t* body = QBODY(fn);
+            if (!body || body->type != RAY_LIST) return false;
+            *ps = LAMBDA_PARAMS(fn);
+            *st = (ray_t**)ray_data(body);
+            *n = body->len;
+            *up = NULL;
+            *named = fn;
+            return true;
+        }
+        if (!lam) return false;
+        e = lam;
+    }
+    if (!head_is_fn_literal(e)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    *ps = es[1];
+    *st = es + 2;
+    *n = e->len - 2;
+    *up = f;
+    return true;
+}
+
+/* hr_lambda of the lambda hr_callee found, a named one's value kept for
+ * the classes it is given. */
+static int hr_call(hr_walk_t* w, ray_t* ps, ray_t** st, int64_t n, hr_frame_t* up, ray_t* named,
+                   const int8_t* cls, int64_t nargs) {
+    uint32_t sig = 0;
+    bool memo = named && nargs <= HR_PARAMS;
+    for (int64_t k = 0; memo && k < nargs; k++) sig |= (uint32_t)(cls[k] + 1) << (2 * k);
+    for (int i = 0; memo && i < w->nmemo; i++)
+        if (w->memo_fn[i] == named && w->memo_sig[i] == sig) return w->memo_cls[i];
+    int r = hr_lambda(w, ps, st, n, cls, nargs, false, up);
+    if (memo && w->nmemo < HR_MEMO && !w->hit && w->budget >= 0) {
+        w->memo_fn[w->nmemo] = named;
+        w->memo_sig[w->nmemo] = sig;
+        w->memo_cls[w->nmemo++] = (int8_t)r;
+    }
+    return r;
+}
+
+/* Does the builtin `fp` call a lambda it is given: map and its kin, apply,
+ * the folds and scan?  `acc`: its lambda's first parameter accumulates. */
+static bool hr_calls_lambda(const void* fp, bool* acc) {
+    *acc = fn_is_fold(fp) || fp == (const void*)ray_scan_fn;
+    return *acc || fp == (const void*)ray_map_fn || fp == (const void*)ray_pmap_fn ||
+           fp == (const void*)ray_map_left_fn || fp == (const void*)ray_map_right_fn ||
+           fp == (const void*)ray_apply_fn;
+}
+
+/* The forms es[from..n) each run in a frame of its own read through `f`:
+ * a do's, which keeps its lets, or an if's arms, whose lets join the
+ * binding of the name before them (an arm under a test written as false
+ * binds nothing).  A do's value is its last form's, an if's any arm's. */
+static int hr_scoped(hr_walk_t* w, hr_frame_t* f, ray_t** es, int64_t from, int64_t n, bool arms) {
+    if (w->frames >= HR_FRAMES) return HR_UNKNOWN;
+    w->frames++;
+    int r = HR_CONST;
+    if (!arms) {
+        hr_frame_t c;
+        hr_frame_init(&c, NULL, false, f);
+        for (int64_t i = from; i < n && !w->hit; i++) r = hr_value(w, &c, es[i]);
+        w->frames--;
+        return r;
+    }
+    for (int64_t i = from; i < n && !w->hit; i++) {
+        /* an if, (if t1 a1 t2 a2 .. else): t1 runs in `f`, every other form
+         * maybe; an arm at an even place under a test written as false never */
+        ray_t* t = es[i - 1];
+        if (i % 2 == 0 && t && t->type == -RAY_BOOL && !(t->attrs & ATTR_QUOTED) && !t->b8) continue;
+        hr_frame_t c;
+        hr_frame_init(&c, NULL, false, f);
+        int v = hr_value(w, &c, es[i]);
+        r = hr_join(r, v);
+        for (int j = 0; j < c.nlet; j++) {
+            int before = hr_bound(f, c.let_id[j], NULL);
+            if (before == HR_FREE) before = hr_name(w, f, c.let_id[j]);
+            hr_let_bind(f, c.let_id[j], hr_join(before, c.let_cls[j]), NULL);
+        }
+        if (c.lets_full) f->lets_full = true;
+    }
+    w->frames--;
+    return r;
+}
+
 static int hr_value(hr_walk_t* w, hr_frame_t* f, ray_t* e) {
-    if (--w->budget < 0) return HR_UNKNOWN;
+    if (w->hit || --w->budget < 0) return HR_UNKNOWN;
     if (!e || (e->attrs & ATTR_QUOTED)) return HR_CONST;
     if (e->type == -RAY_SYM) return hr_name(w, f, e->i64);
     if (e->type != RAY_LIST || e->len == 0) return HR_CONST;
@@ -46822,27 +46947,20 @@ static int hr_value(hr_walk_t* w, hr_frame_t* f, ray_t* e) {
     ray_t* h = es[0];
     int8_t cls[HR_PARAMS];
     int64_t nargs = e->len - 1;
-    ray_t* fn = NULL;
-    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && hr_bound(f, h->i64) == HR_FREE)
-        fn = ray_env_get_global(h->i64);
-    /* a lambda called, written in place or by its name: its body given
-     * the arguments */
-    bool literal = head_is_fn_literal(h);
-    if (literal || (fn && fn->type == RAY_LAMBDA)) {
-        int r = HR_CONST;
+    /* a lambda called: its body given the arguments */
+    ray_t *ps, *named;
+    ray_t** st;
+    int64_t n;
+    hr_frame_t* up;
+    if (hr_callee(f, h, &ps, &st, &n, &up, &named)) {
         for (int64_t i = 1; i < e->len; i++) {
             int c = hr_value(w, f, es[i]);
             if (i - 1 < HR_PARAMS) cls[i - 1] = (int8_t)c;
         }
-        if (literal) {
-            ray_t** hs = (ray_t**)ray_data(h);
-            return hr_lambda(w, hs[1], hs + 2, h->len - 2, cls, nargs, false, f);
-        }
-        ray_t* body = QBODY(fn);
-        if (!body || body->type != RAY_LIST) return HR_UNKNOWN;
-        r = hr_lambda(w, LAMBDA_PARAMS(fn), (ray_t**)ray_data(body), body->len, cls, nargs, false, NULL);
-        return r;
+        return hr_call(w, ps, st, n, up, named, cls, nargs);
     }
+    ray_t* fn = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && hr_bound(f, h->i64, NULL) == HR_FREE
+                    ? ray_env_get_global(h->i64) : NULL;
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) {
         for (int64_t i = 1; i < e->len; i++) hr_value(w, f, es[i]);   /* its arguments may hold one */
         return HR_UNKNOWN;
@@ -46852,31 +46970,37 @@ static int hr_value(hr_walk_t* w, hr_frame_t* f, ray_t* e) {
     if (fp == (const void*)ray_let_fn) {
         if (e->len != 3 || !es[1] || es[1]->type != -RAY_SYM) return HR_UNKNOWN;
         int c = hr_value(w, f, es[2]);
-        if (f->nlet == HR_LETS) f->lets_full = true;
-        else { f->let_id[f->nlet] = es[1]->i64; f->let_cls[f->nlet++] = (int8_t)c; }
+        hr_let_bind(f, es[1]->i64, c, head_is_fn_literal(es[2]) ? es[2] : NULL);
         return c;
     }
-    /* a builtin: its arguments in order, a lambda written as one of them
-     * (map's, a fold's) called with what the others read */
-    int r = HR_CONST, last = HR_CONST;
-    int64_t lam = -1;
+    if (fp == (const void*)ray_do_fn) return hr_scoped(w, f, es, 1, e->len, false);
+    if (ray_is_cond_fn(fp) && e->len >= 3) {
+        int t = hr_value(w, f, es[1]);
+        return hr_join(t, hr_scoped(w, f, es, 2, e->len, true));
+    }
+    /* a builtin: its arguments in order; a lambda it is given (map's, a
+     * fold's) called with its own arguments, each parameter the one at its
+     * place, a fold's accumulator what any of them reads */
+    bool acc = false;
+    bool hof = hr_calls_lambda(fp, &acc);
+    int r = HR_CONST;
+    int64_t npos = 0, lam = -1;
     for (int64_t i = 1; i < e->len; i++) {
-        if (lam < 0 && head_is_fn_literal(es[i])) { lam = i; continue; }
+        if (hof && lam < 0 && hr_callee(f, es[i], &ps, &st, &n, &up, &named)) { lam = i; continue; }
         int c = hr_value(w, f, es[i]);
-        if (i - 1 < HR_PARAMS) cls[i - 1] = (int8_t)c;
-        last = c;
+        if (npos < HR_PARAMS) cls[npos] = (int8_t)c;
+        npos++;
         r = r < 0 || c < 0 ? HR_UNKNOWN : (r | c);
     }
     if (lam > 0) {
-        ray_t* l = es[lam];
-        ray_t** ls = (ray_t**)ray_data(l);
+        hr_callee(f, es[lam], &ps, &st, &n, &up, &named);
         int8_t each[HR_PARAMS];
-        for (int k = 0; k < HR_PARAMS; k++) each[k] = (int8_t)r;
-        r = hr_lambda(w, ls[1], ls + 2, l->len - 2, each, HR_PARAMS, false, f);
+        for (int64_t k = 0; k < HR_PARAMS; k++)
+            each[k] = (acc && k == 0) || k >= npos ? (int8_t)r : cls[k];
+        return hr_call(w, ps, st, n, up, named, each, HR_PARAMS);
     }
-    if (fp == (const void*)ray_do_fn) return last;
     /* in, not-in or find of the rows in the rows */
-    if (e->len == 3 && lam < 0 && cls[0] == HR_ROWS && cls[1] == HR_ROWS &&
+    if (e->len == 3 && cls[0] == HR_ROWS && cls[1] == HR_ROWS &&
         ((((in_atom_gate_mask() >> ((uint64_t)h->i64 & 63)) & 1) && in_atom_head_fn_any(h)) || head_is_find(h, NULL)))
         w->hit = true;
     return r;
@@ -46892,7 +47016,13 @@ static bool helper_call_tests_rows(ray_t* ps, ray_t** st, int64_t n, ray_t** arg
     for (int64_t k = 0; k < HR_PARAMS; k++)
         cls[k] = k < nargs ? (expr_refs_row_column(args[k], tbl) ? (int8_t)HR_ROWS : (int8_t)HR_CONST)
                            : (int8_t)HR_UNKNOWN;
-    hr_walk_t w = { .tbl = tbl, .budget = 4096, .depth = 0, .hit = false };
+    hr_walk_t w;
+    w.tbl = tbl;
+    w.budget = 4096;
+    w.depth = 0;
+    w.frames = 0;
+    w.hit = false;
+    w.nmemo = 0;
     hr_lambda(&w, ps, st, n, cls, nargs, inplace, NULL);
     return w.hit;
 }
