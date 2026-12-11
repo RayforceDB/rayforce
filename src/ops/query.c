@@ -30129,11 +30129,11 @@ static int try_count_simple_compare(ray_t* tbl, ray_t* where_expr, int64_t* out_
 
     int64_t rhs = count_atom_i64(rhs_expr);
     if (rhs_ns) {
-        /* Days or milliseconds to nanoseconds, saturating: a date beyond
-         * the TIMESTAMP range still compares past every cell. */
+        /* Days or milliseconds to nanoseconds.  A date beyond the TIMESTAMP
+         * range is past every cell, which no cell value can stand for: the
+         * general path answers it (cmp_temporal_rewrite, graph.c). */
         int64_t unit = rhs_expr->type == -RAY_DATE ? 86400000000000LL : 1000000LL;
-        if (__builtin_mul_overflow((int64_t)rhs_expr->i32, unit, &rhs))
-            rhs = rhs_expr->i32 < 0 ? INT64_MIN + 1 : INT64_MAX;
+        if (__builtin_mul_overflow((int64_t)rhs_expr->i32, unit, &rhs)) goto out;
     }
     /* SYM cells are positions in the COLUMN's domain; the literal atom
      * carries a runtime id — re-express it (sym-domain Phase 2; no-op
@@ -49344,12 +49344,43 @@ typedef struct { int64_t col[PRUNE_STAT_COLS]; int n; } prune_stat_cols_t;
 
 /* A DATE literal against a TIMESTAMP column or key compares as the start
  * of its day: the plan rewrites it to that timestamp (cmp_temporal_rewrite,
- * graph.c) and the builtin compares the two as nanoseconds (temporal_as_ns),
- * both saturating past the TIMESTAMP range, so the literal prunes as that
- * timestamp does (#1501).  Owned, or NULL when `lit` is no such literal. */
-static ray_t* prune_date_lit_as_ts(ray_t* lit, int8_t ct) {
+ * graph.c) and the builtin compares the two instants (temporal_cmp, cmp.c),
+ * so the literal prunes as that timestamp does (#1501).  A date beyond the
+ * TIMESTAMP range lies past every timestamp: the comparison has one answer
+ * for every value, and *op becomes the comparison with an end of the range
+ * that has it, as the plan writes it (nulls rank lowest).  `lit_left`: the
+ * literal is the left operand.  Owned, NULL when `lit` is no such literal,
+ * or an error when no rewrite applies (prunes nothing). */
+static uint16_t prune_cmp_flip(uint16_t op) {
+    switch (op) {
+    case OP_LT: return OP_GT;
+    case OP_LE: return OP_GE;
+    case OP_GT: return OP_LT;
+    case OP_GE: return OP_LE;
+    default:    return op;
+    }
+}
+
+static ray_t* prune_date_lit_as_ts(ray_t* lit, int8_t ct, uint16_t* op, bool lit_left) {
     if (ct != RAY_TIMESTAMP || !lit || lit->type != -RAY_DATE || RAY_ATOM_IS_NULL(lit)) return NULL;
-    return ray_timestamp(temporal_as_ns(lit));
+    int64_t ns;
+    if (!__builtin_mul_overflow((int64_t)lit->i32, INT64_C(86400000000000), &ns))
+        return ray_timestamp(ns);
+    uint16_t o = lit_left ? prune_cmp_flip(*op) : *op;     /* as `col o lit` */
+    int64_t v;
+    if (lit->i32 > 0) {                                     /* col < lit for every value */
+        if (o == OP_LT || o == OP_LE || o == OP_NE)      { o = OP_LE; v = INT64_MAX; }
+        else if (o == OP_GT || o == OP_GE || o == OP_EQ) { o = OP_GT; v = INT64_MAX; }
+        else return ray_error("domain", NULL);
+    } else {                                                /* col > lit for every value */
+        if (o == OP_GT || o == OP_GE)      { o = OP_GE; v = INT64_MIN + 1; }
+        else if (o == OP_LT || o == OP_LE) { o = OP_LT; v = INT64_MIN + 1; }
+        else if (o == OP_EQ)               { o = OP_GT; v = INT64_MAX; }
+        else if (o == OP_NE)               { o = OP_LE; v = INT64_MAX; }
+        else return ray_error("domain", NULL);
+    }
+    *op = lit_left ? prune_cmp_flip(o) : o;
+    return ray_timestamp(v);
 }
 
 /* AND into `acc` the partitions the where expression `e` can pass, for
@@ -49572,11 +49603,12 @@ static void prune_cmp_mask_at(uint16_t op, ray_t* x1, ray_t* x2, ray_t* tbl, int
         if (!slot) slot = ray_table_col_idx(tbl, c);                 /* plain wrapper: no decode */
         if (!slot || RAY_IS_ERR(slot)) return;
         ray_col_meta_t cm;
+        uint16_t sop = op;
         ray_t* ts = ray_table_col_meta_idx(tbl, c, &cm)
-                  ? prune_date_lit_as_ts(lit, (int8_t)RAY_PARTED_BASETYPE(cm.type)) : NULL;
+                  ? prune_date_lit_as_ts(lit, (int8_t)RAY_PARTED_BASETYPE(cm.type), &sop, r_col >= 0) : NULL;
         if (ts && RAY_IS_ERR(ts)) { ray_error_free(ts); return; }
         memset(tmp, 0, (size_t)n_words * sizeof(uint64_t));
-        bool narrowed = ray_part_prune_stats_mask(slot, op, r_col >= 0, ts ? ts : lit, tmp);
+        bool narrowed = ray_part_prune_stats_mask(slot, sop, r_col >= 0, ts ? ts : lit, tmp);
         if (ts) ray_release(ts);
         if (!narrowed) return;
         for (int64_t w = 0; w < n_words; w++) acc[w] &= tmp[w];
@@ -49586,11 +49618,12 @@ static void prune_cmp_mask_at(uint16_t op, ray_t* x1, ray_t* x2, ray_t* tbl, int
     ray_t* lit = l_key ? r : l;
     if (!lit) return;
     if (op != OP_IN && kv->type == RAY_TIMESTAMP && lit->type == -RAY_DATE) {
-        ray_t* ts = prune_date_lit_as_ts(lit, kv->type);
+        uint16_t kop = op;
+        ray_t* ts = prune_date_lit_as_ts(lit, kv->type, &kop, r_key);
         if (!ts) return;
         if (RAY_IS_ERR(ts)) { ray_error_free(ts); return; }
         memset(tmp, 0, (size_t)n_words * sizeof(uint64_t));
-        bool narrowed = ray_part_prune_mask(kv, op, r_key, ts, tmp);
+        bool narrowed = ray_part_prune_mask(kv, kop, r_key, ts, tmp);
         ray_release(ts);
         if (!narrowed) return;
         for (int64_t w = 0; w < n_words; w++) acc[w] &= tmp[w];

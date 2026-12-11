@@ -42,10 +42,26 @@
 (min 0Nd 2292.04.12) -- 0Nd
 (max 0Nd 2292.04.12) -- 2292.04.12
 
-;; unchanged: a DATE against a TIMESTAMP or a TIME compares on one
-;; nanosecond scale, where a date past the TIMESTAMP range orders past
-;; every timestamp
-(== (as 'TIMESTAMP 9223372036854775807) 2292.04.12) -- true
+;; a DATE against a TIMESTAMP or a TIME compares the two instants exactly:
+;; a date past the TIMESTAMP range orders past every timestamp, the range's
+;; last and first ones included, not on them
+(set TSMAX 2292.04.10D23:47:16.854775807)
+(set TSMIN (as 'TIMESTAMP 1707.09.22))
+(== (as 'TIMESTAMP 9223372036854775807) 2292.04.12) -- false
+(< TSMAX 2292.04.11) -- true
+(<= 2292.04.11 TSMAX) -- false
+(> 2292.04.11 TSMAX) -- true
+(>= TSMAX 2292.04.11) -- false
+(!= 2292.04.11 TSMAX) -- true
+(> TSMIN 1707.09.22) -- true
+(>= 1707.09.22 TSMIN) -- false
+(== TSMIN 1707.09.22) -- false
+(< 1700.01.01 TSMIN) -- true
+;; ... as vectors and an atom against a vector, either side
+(< (enlist TSMAX TSMIN 0Np) 2292.04.11) -- [true true true]
+(> (enlist TSMAX TSMIN 0Np) 1707.09.22) -- [true true false]
+(> 2292.04.11 (enlist TSMAX TSMIN)) -- [true true]
+(== (enlist TSMAX TSMIN) (enlist 2292.04.11 1707.09.22)) -- [false false]
 (< (as 'TIMESTAMP 9223372036854775806) 2292.04.12) -- true
 (> 2292.04.11 (as 'TIMESTAMP 9223372036854775806)) -- true
 (< 2024.01.15 2024.01.15D00:00:00.000000001) -- true

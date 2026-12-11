@@ -645,18 +645,20 @@ ray_op_t* ray_cast(ray_graph_t* g, ray_op_t* a, int8_t target_type) {
  * Binary element-wise ops
  * -------------------------------------------------------------------------- */
 
-/* DATE, TIME and TIMESTAMP compare on one nanosecond scale, as the eval path
- * does (temporal_as_ns): a DATE lane holds days, a TIME milliseconds, a
- * TIMESTAMP nanoseconds, and the comparison kernels compare raw lane values.
- * When the two sides are different temporal types and one is a literal, the
- * literal is rewritten in the other side's units: exactly for a TIMESTAMP
- * side, rounded as the operator needs for a DATE or TIME side
- * (x*u > L <=> x > floor(L/u), x*u >= L <=> x >= ceil(L/u), ...), clamped to
- * the lane.  The column keeps its own units, so its fast paths, index routing
- * and partition pruning still apply, and no cell is scaled (a DATE far from
- * 2000 overflows nanoseconds).  An equality the column's units cannot express
- * holds for no row (`!=` for every row), and is written as a comparison with
- * the lane's maximum that has that answer.  Two non-literal sides are
+/* DATE, TIME and TIMESTAMP compare as the instants they hold, exactly, as
+ * the eval path does (temporal_cmp, cmp.c): a DATE lane holds days, a TIME
+ * milliseconds, a TIMESTAMP nanoseconds, and the comparison kernels compare
+ * raw lane values.  When the two sides are different temporal types and one
+ * is a literal, the literal is rewritten in the other side's units: exactly
+ * for a TIMESTAMP side, rounded as the operator needs for a DATE or TIME side
+ * (x*u > L <=> x > floor(L/u), x*u >= L <=> x >= ceil(L/u), ...).  The
+ * column keeps its own units, so its fast paths, index routing and partition
+ * pruning still apply, and no cell is scaled (a DATE far from 2000 overflows
+ * nanoseconds).  A literal past every value of the lane (a date beyond the
+ * TIMESTAMP range against a TIMESTAMP column) holds or fails for every row,
+ * and so does an equality the column's units cannot express (false for `==`,
+ * true for `!=`): each is written as a comparison with an end of the lane
+ * that has that answer, nulls included.  Two non-literal sides are
  * declined, and the caller falls back to the eval path. */
 static int8_t cmp_temporal_type(ray_graph_t* g, ray_op_t* x) {
     int8_t t = x->out_type;
@@ -690,32 +692,54 @@ static ray_t* cmp_temporal_literal_of(ray_graph_t* g, ray_op_t* x) {
 }
 
 /* `lit` as a literal of type `ct` for `col *op lit`.  A null literal becomes
- * ct's null.  An `==` / `!=` that ct's units cannot express turns *op into
- * `>` / `<=` against ct's largest value: false, resp. true, for every row. */
+ * ct's null.  A comparison whose answer is the same for every non-null cell
+ * (an `==` / `!=` that ct's units cannot express, a literal beyond the lane)
+ * turns *op into one against an end of the lane with that answer:
+ *   false for every row      `> max`
+ *   true for every row       `<= max`
+ *   true for every value     `>= min`  (a null fails, as null > x does)
+ *   false for every value    `< min`   (a null passes, as null < x does)
+ * where min is the lane's lowest value (one above its null). */
+static ray_t* cmp_temporal_lane(int8_t ct, int64_t v) {
+    return ct == RAY_TIMESTAMP ? ray_timestamp(v) : ct == RAY_DATE ? ray_date((int32_t)v)
+                                                                  : ray_time((int32_t)v);
+}
+
 static ray_t* cmp_temporal_rewrite(ray_t* lit, int8_t ct, uint16_t* op) {
     uint16_t opcode = *op;
     if (RAY_ATOM_IS_NULL(lit)) return ray_typed_null((int8_t)-ct);
     int8_t lt = (int8_t)-lit->type;
+    int64_t hi = ct == RAY_TIMESTAMP ? INT64_MAX : INT32_MAX;
+    int64_t lo = ct == RAY_TIMESTAMP ? INT64_MIN + 1 : (int64_t)INT32_MIN + 1;
     int64_t v = lt == RAY_TIMESTAMP ? lit->i64 : (int64_t)lit->i32;
-    int64_t ns;
-    if (__builtin_mul_overflow(v, cmp_temporal_unit(lt), &ns))
-        ns = v < 0 ? INT64_MIN + 1 : INT64_MAX;          /* saturate */
-    if (ns == INT64_MIN) ns = INT64_MIN + 1;               /* not the null sentinel */
-    int64_t u = cmp_temporal_unit(ct);
-    int64_t q = ns / u, r = ns % u;
+    /* below 2^78 for any of the three types: exact in 128 bits */
+    __int128 ns = (__int128)v * cmp_temporal_unit(lt);
+    __int128 u = cmp_temporal_unit(ct);
+    __int128 q = ns / u, r = ns % u;
     if (r != 0) {
         switch (opcode) {
         case OP_GT: case OP_LE: if (r < 0) q--; break;       /* floor */
         case OP_GE: case OP_LT: if (r > 0) q++; break;       /* ceiling */
         default:                                           /* ==, != between units */
             *op = opcode == OP_EQ ? OP_GT : OP_LE;
-            return ct == RAY_DATE ? ray_date(INT32_MAX) : ray_time(INT32_MAX);
+            return cmp_temporal_lane(ct, hi);
         }
     }
-    if (ct == RAY_TIMESTAMP) return ray_timestamp(q);
-    if (q > INT32_MAX) q = INT32_MAX;
-    if (q < (int64_t)INT32_MIN + 1) q = (int64_t)INT32_MIN + 1;
-    return ct == RAY_DATE ? ray_date(q) : ray_time(q);
+    if (q > hi) {                       /* past every value: col < lit */
+        bool holds = opcode == OP_LT || opcode == OP_LE || opcode == OP_NE;
+        *op = holds ? OP_LE : OP_GT;
+        return cmp_temporal_lane(ct, hi);
+    }
+    if (q < lo) {                       /* before every value: col > lit */
+        switch (opcode) {
+        case OP_GT: case OP_GE: *op = OP_GE; return cmp_temporal_lane(ct, lo);
+        case OP_LT: case OP_LE: *op = OP_LT; return cmp_temporal_lane(ct, lo);
+        default:
+            *op = opcode == OP_EQ ? OP_GT : OP_LE;
+            return cmp_temporal_lane(ct, hi);
+        }
+    }
+    return cmp_temporal_lane(ct, (int64_t)q);
 }
 
 static uint16_t cmp_flip(uint16_t opcode) {
