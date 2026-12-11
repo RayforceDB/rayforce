@@ -463,9 +463,30 @@ GWhf -- (list [3.5 0Nf] [0Nf 2.5] [0Nf 0Nf])
 ;; per let: the set at its end, w scaled back to itself, is the group's
 (set h4b (fn [a b] (let c1 b) (let c2 (/ (+ (+ c1 c1) (+ c1 c1)) 4.0)) (let c3 (/ (+ (+ c2 c2) (+ c2 c2)) 4.0)) (let c4 (/ (+ (+ c3 c3) (+ c3 c3)) 4.0)) (let c5 (/ (+ (+ c4 c4) (+ c4 c4)) 4.0)) (let c6 (/ (+ (+ c5 c5) (+ c5 c5)) 4.0)) (let c7 (/ (+ (+ c6 c6) (+ c6 c6)) 4.0)) (let c8 (/ (+ (+ c7 c7) (+ c7 c7)) 4.0)) (in a c8)))
 (at (select {r: (h4b x w) from: TW by: g}) 'r) -- GWin
-;; A helper whose body holds control flow or calls a lambda through map and
-;; its kin keeps its whole-table call, as dev: over a global set that is
-;; the answer written inline too
+;; A helper of one statement the planner writes in place answers as its body
+;; written there: its in tests each group's rows and its deltas runs over the
+;; whole table.  One of several statements answers as the direct call over
+;; each group's rows, its deltas the group's too
+(set h1s (fn [a b] (* (in a b) (deltas a))))
+(set h2s (fn [a b] (let m (in a b)) (* m (deltas a))))
+(at (select {r: (h1s x w) from: TW by: g}) 'r) -- (at (select {r: (* (in x w) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (h1s x w) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0.0 -0.5] [0.0 0.0])
+(at (select {r: (h2s x w) from: TW by: g}) 'r) -- (map (fn [k] (GW h2s k)) [0 1 2])
+(at (select {r: (h2s x w) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])
+;; An update under where: and no by: reads the membership over the whole
+;; table and writes it to the kept rows, as before, with a helper beside it
+;; too; under by: it is each group's
+(set hk (fn [a] (let y a) (* 0 y)))
+(at (update {r: (+ (in x w) (hk x)) from: TW where: (> x 1.0)}) 'r) -- [1.0 0.0 0Nf 0Nf 1.0 0.0]
+(at (update {r: (+ (find w x) (hk x)) from: TW where: (> x 1.0)}) 'r) -- [1.0 0Nf 0Nf 0Nf 2.0 0Nf]
+(at (update {r: (+ (not-in x w) (hk x)) from: TW where: (> x 1.0)}) 'r) -- [0.0 1.0 0Nf 0Nf 0.0 1.0]
+(at (update {r: (+ (in x w) ((fn [a] (let y a) (* 0 y)) x)) from: TW where: (> x 1.0)}) 'r) -- [1.0 0.0 0Nf 0Nf 1.0 0.0]
+(at (update {w: (+ (in x w) (hk x)) from: TW where: (> x 1.0)}) 'w) -- [1.0 0.0 3.0 0.5 1.0 0.0]
+(at (update {r: (+ (in x w) (hk x)) from: TW by: g}) 'r) -- (raze (map (fn [k] (GW (fn [xs ws] (+ (in xs ws) (hk xs))) k)) [0 1 2]))
+(at (select {r: (+ (in x w) (hk x)) from: TW by: g}) 'r) -- (map (fn [k] (GW (fn [xs ws] (+ (in xs ws) (hk xs))) k)) [0 1 2])
+;; A helper of several statements whose body holds control flow or calls a
+;; lambda through map and its kin keeps its whole-table call, as dev: over a
+;; global set that is the answer written inline too
 (set hmp (fn [a] (let m (map (fn [s y] (in y s)) CS a)) (* m (deltas a))))
 (set hmq (fn [a] (let m (map (fn [s y] (find s y)) CS a)) (+ m (sums a))))
 (set hml (fn [a] (let m (map-left (fn [y s] (in y s)) a CS)) (* m (deltas a))))
@@ -517,13 +538,17 @@ INCS -- (list [0Nf 0.0] [-8.0 0.0] [2.5 4.0])
 (at (select {r: (hE3 x w) from: TW by: g}) 'r) -- INCS
 (at (select {r: (hE4 x w) from: TW by: g}) 'r) -- INCS
 (at (select {r: (hE6 x w) from: TW by: g}) 'r) -- INCS
+;; a helper of one statement with an if is written in place, so an aggregate
+;; of it reads the group's rows, as written inline
+(set hE7 (fn [a b] (if (> FLAG 0) (in a b) (in a CS))))
+(at (select {r: (sum (hE7 x w)) from: TW by: g}) 'r) -- (map (fn [k] (GW (fn [xs ws] (sum (hE7 xs ws))) k)) [0 1 2])
 
 ;; Known bugs found alongside, not fixed here:
-;; A helper (or a lambda) whose body holds control flow (if, and, or, do,
-;; while, times, try, set) or calls a lambda through map and its kin keeps
-;; its whole-table call under by:, as dev, though its in, not-in or find of
-;; the rows in the rows should see each group's rows, as the direct call
-;; over the group's rows does:
+;; A helper of several statements (or a lambda) whose body holds control
+;; flow (if, and, or, do, while, times, try, set) or calls a lambda through
+;; map and its kin keeps its whole-table call under by:, as dev, though its
+;; in, not-in or find of the rows in the rows should see each group's rows,
+;; as the direct call over the group's rows does:
 ;; (set hm6 (fn [a] (map (fn [y] (in y w)) a)))
 ;; (at (select {r: (hm6 x) from: TW by: g}) 'r) -- (list [true false] [false true] [false false])   ;; xfail BUG: a lambda handed to map in a helper: dev's [[true false] [true true] [true false]]
 ;; (set hin (fn [y] (in y w)))

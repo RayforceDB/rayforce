@@ -47458,8 +47458,12 @@ static bool query_code_needs_group(ray_t* e, ray_t* tbl, bool head, int depth, i
         return query_value_is_code(v) && query_code_needs_group_v(v, NULL, depth + 1, budget, verbs);
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return query_code_needs_group_v(e, tbl, depth, budget, verbs);
-    if (is_agg_expr(e) || call_reads_group_whole(e, tbl) || call_tests_rows_in_rows(e, tbl)) return true;
-    if (tbl && verbs && e->len > 0 && helper_named_call_tests_rows(e, tbl)) return true;
+    if (is_agg_expr(e) || call_reads_group_whole(e, tbl)) return true;
+    /* in, not-in or find of the rows in the rows reads the group's rows
+     * under by: (the walk with the verbs); an update under where: reads
+     * them over the whole table, as dev, with or without a helper beside */
+    if (verbs && (call_tests_rows_in_rows(e, tbl) || (tbl && e->len > 0 && helper_named_call_tests_rows(e, tbl))))
+        return true;
     /* in a helper's body (no table: its names are its parameters), fold
      * and at read what they are given whole, so a helper using either is
      * called with the group's rows, as one using a whole-column verb is
