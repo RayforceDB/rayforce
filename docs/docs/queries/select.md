@@ -712,6 +712,16 @@ the select one row, as written alone. Beside a
 row output, under `by:` and in `update` it is that value on every row,
 `[4 4 4 4]` ([#2166](https://github.com/RayforceDB/rayforce/issues/2166);
 before, every spelling but the one written alone gave one value per row). A
+helper given a column whose value is a whole `enlist` of one collection,
+a named one over a global table's column, `he` = `(fn [x] (enlist (at T2 'b)))`,
+or one, named or written in place, over an aggregate such as
+`(enlist (top x 2))`, is one value the same way in a keyless select: beside
+a row output the collection is in every row, in either order, where it
+raised `length` (under `by:` each group holds it as one cell, and `update`
+still raises `length`). Such a helper that reads no row, one with no
+parameters, `(fn [] (enlist (at T2 'b)))`, or one given a constant,
+`(he 1)`, still raises `length` beside a row output, and so does an enlist
+of a whole-column verb of the rows, such as `(enlist (distinct x))`. A
 constant's `enlist`, `(enlist 5)`, is a constant: every row holds it, also
 through a name bound to `enlist`, which had given `[5]` alone and the
 `length` error beside a row output. A named helper

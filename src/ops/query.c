@@ -58707,9 +58707,15 @@ by_dict_done:
                                     col = cell ? cell : ray_error("oom", NULL);
                                     whole_atom = col && !RAY_IS_ERR(col);
                                 }
+                                /* a helper's whole enlist of one collection,
+                                 * (enlist (at T2 'b)), is one element too: that
+                                 * collection in every row, as an atom's is.
+                                 * Read at row 0 (no parameters, or a constant
+                                 * argument) the cell holds the whole enlist,
+                                 * and keeps its route (#2626) */
                                 scalar_col = col && !RAY_IS_ERR(col) && (one_value || enlist_scalar || whole_atom || empty_one || helper_enl) &&
                                     (ray_is_atom(col) || (ray_is_vec(col) && ray_len(col) == 1) ||
-                                     (whole_atom && col->type == RAY_LIST && col->len == 1));
+                                     ((whole_atom || (helper_enl && !at_row0)) && col->type == RAY_LIST && col->len == 1));
                                 /* read of one-value outputs at row 0, beside a
                                  * closure that may give rows: one cell, a
                                  * list too, `(list m 1)` */
