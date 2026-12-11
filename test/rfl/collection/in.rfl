@@ -259,10 +259,10 @@
 (at (select {from: TS where: (in s ["qq" "zz"])}) 'n) -- [2 3]
 (at (select {from: TS where: (in s (list "qq" "zz"))}) 'n) -- [2 3]
 (at (select {from: TS where: (in s "qq")}) 'n) -- [2]
-;; the empty string is the string null: it matches nothing, even itself,
-;; and not-in leaves it out too, as for every other column type
-(at (select {from: TS where: (not-in s ["qq" "zz"])}) 'n) -- [1]
-(at (select {from: TS where: (in s ["qq" ""])}) 'n) -- [2]
+;; the empty string in a string column is a value, as for the bare `in` and
+;; for ==: "" matches "", and not-in keeps the "" rows a set leaves out
+(at (select {from: TS where: (not-in s ["qq" "zz"])}) 'n) -- [1 4]
+(at (select {from: TS where: (in s ["qq" ""])}) 'n) -- [2 4]
 (at (select {from: TS where: (in s (take ["a"] 0))}) 'n) -- []
 ;; a string atom against the column is one verdict for every row
 (count (select {from: TS where: (in "qq" s)})) -- 4
@@ -271,7 +271,7 @@
 ;; a projection answers one verdict per row too, and does not drag the
 ;; projections beside it into per-character answers
 (at (select {c: (in s (list "qq" "zz")) from: TS}) 'c) -- [false true true false]
-(at (select {c: (not-in s (list "qq")) from: TS}) 'c) -- [true false true false]
+(at (select {c: (not-in s (list "qq")) from: TS}) 'c) -- [true false true true]
 (at (select {c: (in s "qq") d: (in s (list "x")) from: TS}) 'c) -- [false true false false]
 (at (select {c: (in s (list "qq")) from: TS where: (> n 1)}) 'c) -- [true false false]
 (at (update {c: (in s (list "qq")) from: TS}) 'c) -- [false true false false]
@@ -375,3 +375,123 @@
 (at (select {from: TM where: (in s (list "zz"))}) 'n) -- [3]
 (set TM 0)
 (.sys.exec "rm -rf rf_in_str") -- 0
+
+;; "" in a string column is a value on every route of a query: each answer
+;; equals the bare `in` (and ==) over the same strings
+(set SE ["" "a" "" "b" "c" ""])
+(set TE (table [s n g] (list SE (til 6) [0 0 1 1 2 2])))
+(at (select {from: TE where: (in s ["" "a"]) n: n}) 'n) -- (where (in SE ["" "a"]))
+(at (select {from: TE where: (in s ["" "a"]) n: n}) 'n) -- (at (select {from: TE where: (or (== s "") (== s "a")) n: n}) 'n)
+(at (select {from: TE where: (in s [""]) n: n}) 'n) -- (where (in SE [""]))
+(at (select {from: TE where: (in s (list "" "a")) n: n}) 'n) -- (where (in SE (list "" "a")))
+(at (select {from: TE where: (in s "") n: n}) 'n) -- (where (in SE ""))
+(at (select {from: TE where: (in s "") n: n}) 'n) -- (where (== SE ""))
+(at (select {from: TE where: (not-in s ["a"]) n: n}) 'n) -- (where (not-in SE ["a"]))
+(at (select {from: TE where: (not-in s ["" "a"]) n: n}) 'n) -- (where (not-in SE ["" "a"]))
+(at (select {from: TE where: (not-in s "") n: n}) 'n) -- (where (not-in SE ""))
+(at (select {from: TE where: (in s (concat [""] ["a"])) n: n}) 'n) -- (where (in SE ["" "a"]))
+(set FSE (fn [] (concat [""] ["a"])))
+(at (select {from: TE where: (in s (FSE)) n: n}) 'n) -- (where (in SE (FSE)))
+(set VSE ["" "a"])
+(set LSE (list "" "a"))
+(at (select {from: TE where: (in s VSE) n: n}) 'n) -- (where (in SE VSE))
+(at (select {from: TE where: (in s LSE) n: n}) 'n) -- (where (in SE LSE))
+(at (select {from: TE where: (not-in s LSE) n: n}) 'n) -- (where (not-in SE LSE))
+(at (select {from: TE where: (and (> n -1) (in s ["" "a"])) n: n}) 'n) -- (where (in SE ["" "a"]))
+(at (select {x: (in s ["" "a"]) from: TE}) 'x) -- (in SE ["" "a"])
+(at (select {x: (not-in s ["a"]) from: TE}) 'x) -- (not-in SE ["a"])
+(at (select {x: (in s "") from: TE}) 'x) -- (in SE "")
+(at (select {x: (in s (list "" "a")) from: TE}) 'x) -- (in SE (list "" "a"))
+(at (select {x: (in s (list (concat "" "") "a")) from: TE}) 'x) -- (in SE ["" "a"])
+(at (select {x: (not-in s (list (concat "" "") "a")) from: TE}) 'x) -- (not-in SE ["" "a"])
+(at (select {x: (if (in s (list (concat "" "") "a")) 1 0) from: TE}) 'x) -- (as 'I64 (in SE ["" "a"]))
+(at (select {x: (not (in s (list "" "a"))) from: TE}) 'x) -- (not (in SE ["" "a"]))
+(at (select {c: (sum (in s ["" "a"])) by: g from: TE}) 'c) -- [2 1 1]
+(at (select {c: (sum (in s "")) by: g from: TE}) 'c) -- [1 1 1]
+(at (select {c: (sum (not-in s ["a"])) by: g from: TE}) 'c) -- [1 2 2]
+(at (select {c: (count n) by: g from: TE where: (in s ["" "a"])}) 'c) -- [2 1 1]
+(asc (at (select {c: (count n) by: (in s ["" "a"]) from: TE}) 'c)) -- [2 4]
+(at (update {n: 99 from: TE where: (in s ["" "a"])}) 'n) -- [99 99 99 3 4 99]
+(at (update {n: 99 from: TE where: (not-in s ["a"])}) 'n) -- [99 1 99 99 99 99]
+(at (update {x: (in s ["" "a"]) from: TE}) 'x) -- (in SE ["" "a"])
+;; "" as the atom: one verdict, spread over the rows, as the bare answer
+(set S2 ["a" "b"])
+(set TE2 (table [s n] (list S2 [0 1])))
+(in "" SE) -- true
+(not-in "" S2) -- true
+(at (select {x: (in "" s) from: TE}) 'x) -- (take (in "" SE) 6)
+(at (select {x: (not-in "" s) from: TE}) 'x) -- (take (not-in "" SE) 6)
+(at (select {x: (in "" s) from: TE2}) 'x) -- (take (in "" S2) 2)
+(at (select {x: (not-in "" s) from: TE2}) 'x) -- (take (not-in "" S2) 2)
+(at (update {x: (in "" s) from: TE}) 'x) -- (take (in "" SE) 6)
+(at (update {x: (not-in "" s) from: TE2}) 'x) -- (take (not-in "" S2) 2)
+(at (select {x: (in "" s) from: TE where: (> n 2)}) 'x) -- (take (in "" (drop SE 3)) 3)
+(at (select {from: TE where: (in "" s) n: n}) 'n) -- (where (take (in "" SE) 6))
+(at (select {from: TE2 where: (not-in "" s) n: n}) 'n) -- (where (take (not-in "" S2) 2))
+;; against a column of another type "" is that column's null, a member of
+;; no column nor of its negation, as ' is of a SYM column
+(set NY (table [s n g] (list (as 'SYM ["a" "" "b" "a"]) (til 4) [0 0 1 1])))
+(set NI (table [s n g] (list [1 0Nl 2 1] (til 4) [0 0 1 1])))
+(set NG (table [s n g] (list (concat (guid 3) 0Ng) (til 4) [0 0 1 1])))
+(set NULLE (fn [X] (list (at (select {x: (in "" s) from: X}) 'x) (at (select {x: (not-in "" s) from: X}) 'x) (at (select {from: X where: (in "" s) n: n}) 'n) (at (select {from: X where: (not-in "" s) n: n}) 'n) (at (update {n: 99 from: X where: (not-in "" s)}) 'n) (at (update {x: (not-in "" s) from: X}) 'x) (at (select {c: (sum (not-in "" s)) by: g from: X}) 'c) (at (select {c: (sum (in "" s)) by: g from: X}) 'c) (at (select {x: (not-in "" s) from: X where: (> n 0)}) 'x))))
+(set NULLX (list [false false false false] [false false false false] (take [0] 0) (take [0] 0) [0 1 2 3] [false false false false] [0 0] [0 0] [false false false]))
+(NULLE NY) -- NULLX
+(NULLE NI) -- NULLX
+(NULLE NG) -- NULLX
+(at (select {x: (not-in "" s) from: NY}) 'x) -- (at (select {x: (not-in ' s) from: NY}) 'x)
+;; against a LIST column, whole or per group, "" answers as the bare in,
+;; whatever the other cells hold
+(set TLE (table [l g] (list (list [1 2] "" "a" "" (list) "b") [1 1 2 2 3 3])))
+(in "" (at TLE 'l)) -- true
+(at (select {r: (in "" l) from: TLE}) 'r) -- (take (in "" (at TLE 'l)) 6)
+(at (select {r: (not-in "" l) from: TLE}) 'r) -- (take (not-in "" (at TLE 'l)) 6)
+(map (fn [x] (in "" x)) (list (list [1 2] "") (list "a" "") (list (list) "b"))) -- [true true false]
+(at (select {r: (in "" l) from: TLE by: g}) 'r) -- (map (fn [x] (in "" x)) (list (list [1 2] "") (list "a" "") (list (list) "b")))
+(at (select {r: (not-in "" l) from: TLE by: g}) 'r) -- (map (fn [x] (not-in "" x)) (list (list [1 2] "") (list "a" "") (list (list) "b")))
+;; against a string column, under by:, hash-indexed and parted: the bare answer
+(in "" ["" "a"]) -- true
+(at (select {c: (sum (in "" s)) by: g from: TE}) 'c) -- [1 1 1]
+(at (select {c: (sum (not-in "" s)) by: g from: TE}) 'c) -- [0 0 0]
+(set TEH2 (table [s n] (list (.idx.hash SE) (til 6))))
+(at (select {x: (in "" s) from: TEH2}) 'x) -- (take (in "" SE) 6)
+(at (select {from: TEH2 where: (not-in "" s) n: n}) 'n) -- (where (take (not-in "" SE) 6))
+;; a hash index leaves "" rows out: a "" needle takes the scan, same answer
+(set TEH (table [s n] (list (.idx.hash SE) (til 6))))
+(at (select {from: TEH where: (in s ["" "a"]) n: n}) 'n) -- (where (in SE ["" "a"]))
+(at (select {from: TEH where: (in s "") n: n}) 'n) -- (where (in SE ""))
+(at (select {from: TEH where: (not-in s ["a"]) n: n}) 'n) -- (where (not-in SE ["a"]))
+;; past the parallel threshold, plain and hashed
+(set BSE (take (concat SE ["d" "e" "f" "g" "h" "i" "j" "k" "l" "m"]) 200000))
+(set TB (table [s n] (list BSE (til 200000))))
+(set TBH (table [s n] (list (.idx.hash BSE) (til 200000))))
+(at (select {from: TB where: (in s ["" "a"]) n: n}) 'n) -- (where (in BSE ["" "a"]))
+(at (select {from: TB where: (not-in s ["a"]) n: n}) 'n) -- (where (not-in BSE ["a"]))
+(at (select {x: (in s ["" "a"]) from: TB}) 'x) -- (in BSE ["" "a"])
+(at (select {from: TBH where: (in s ["" "a"]) n: n}) 'n) -- (where (in BSE ["" "a"]))
+(at (select {from: TBH where: (in s ["" "zz"]) n: n}) 'n) -- (where (in BSE [""]))
+(at (select {from: TBH where: (not-in s ["a"]) n: n}) 'n) -- (where (not-in BSE ["a"]))
+(set TB 0)
+(set TBH 0)
+;; stored columns: splayed, compressed, hashed, parted and compressed parted
+(.sys.exec "rm -rf rf_in_str_e") -- 0
+(.db.splayed.set "rf_in_str_e/sp/" TE {compress: false})
+(.db.splayed.set "rf_in_str_e/sc/" TE {compress: true})
+(.db.splayed.set "rf_in_str_e/sh/" (table [s n g] (list (.idx.hash SE) (til 6) [0 0 1 1 2 2])) {compress: true})
+(.db.splayed.set "rf_in_str_e/p/1/t/" TE "rf_in_str_e/p/.sym")
+(.db.splayed.set "rf_in_str_e/p/2/t/" TE "rf_in_str_e/p/.sym")
+(.db.splayed.set "rf_in_str_e/pc/1/t/" TE "rf_in_str_e/pc/.sym" {compress: true})
+(.db.splayed.set "rf_in_str_e/pc/2/t/" TE "rf_in_str_e/pc/.sym" {compress: true})
+(set INE (fn [X] (list (at (select {from: X where: (in s ["" "a"]) n: n}) 'n) (at (select {from: X where: (not-in s ["a"]) n: n}) 'n) (at (select {from: X where: (in s "") n: n}) 'n) (at (select {x: (in s ["" "a"]) from: X}) 'x))))
+(set INE1 (list (where (in SE ["" "a"])) (where (not-in SE ["a"])) (where (in SE "")) (in SE ["" "a"])))
+(set INE2 (list (concat (at INE1 0) (at INE1 0)) (concat (at INE1 1) (at INE1 1)) (concat (at INE1 2) (at INE1 2)) (concat (at INE1 3) (at INE1 3))))
+(INE (.db.splayed.get "rf_in_str_e/sp/")) -- INE1
+(INE (.db.splayed.get "rf_in_str_e/sc/")) -- INE1
+(INE (.db.splayed.get "rf_in_str_e/sh/")) -- INE1
+(INE (.db.parted.get "rf_in_str_e/p/" 't)) -- INE2
+(INE (.db.parted.get "rf_in_str_e/pc/" 't)) -- INE2
+(set PE (.db.parted.get "rf_in_str_e/p/" 't))
+(at (select {x: (in "" s) from: PE}) 'x) -- (take (in "" SE) 12)
+(at (select {from: PE where: (not-in "" s) n: n}) 'n) -- (where (take (not-in "" SE) 12))
+(at (select {c: (sum (in "" s)) by: g from: PE}) 'c) -- [1 1 1]
+(set PE 0)
+(.sys.exec "rm -rf rf_in_str_e") -- 0
