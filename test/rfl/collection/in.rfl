@@ -735,14 +735,26 @@ cnt -- 6
 (at (select {r: (hfive x w) from: TW}) 'r) -- (at (update {r: (hfive x w) from: TW}) 'r)
 (at (select {r: (hfive x w) from: TW where: (> x 100.0)}) 'r) -- []
 (at (select {r: (hfivef x w) from: TW where: (> x 100.0)}) 'r) -- []
-;; known, kept as before: find's list built with list or enlist in the
-;; select is looked up per row, each row's cell in its own row's list,
-;; where the direct call (find (list WA XA) XA) gives 0Nl in every row
-(at (select {r: (find (list w x) x) from: TW}) 'r) -- [1 1 1 0 1 1]
-(at (select {r: (find (list w x) x) from: TW where: (> x 1.0)}) 'r) -- [1 1 1 1]
-(at (select {r: (find (list w x) 2.5) from: TW}) 'r) -- [1 0 0Nl 0Nl 0Nl 0Nl]
-(at (select {r: (find (enlist w) 1.0) from: TW}) 'r) -- [0 0Nl 0Nl 0Nl 0Nl 0Nl]
-(at (select {p: (list w x) r: (find p x) from: TW}) 'r) -- [1 1 1 0 1 1]
+;; find's list written in the select with list or enlist is taken whole,
+;; as the direct call takes it: alone, beside a helper, under a call, under
+;; where: and through an earlier output (#2707)
+(at (select {r: (find (list w x) x) from: TW}) 'r) -- (find (list WA XA) XA)
+(at (select {r: (find (list w x) x) a: (hk x) from: TW}) 'r) -- (find (list WA XA) XA)
+(at (select {r: (+ (find (list w x) x) (hk x)) from: TW}) 'r) -- (+ (find (list WA XA) XA) (* 0 XA))
+(at (select {r: (+ 1 (find (list w x) x)) from: TW}) 'r) -- (+ 1 (find (list WA XA) XA))
+(at (select {r: (find (list w x) x) from: TW where: (> x 1.0)}) 'r) -- (find (list WK XK) XK)
+(at (select {r: (find (list x w) w) from: TW}) 'r) -- (find (list XA WA) WA)
+(at (select {r: (find (list w 9.0) x) from: TW}) 'r) -- (find (list WA 9.0) XA)
+(at (select {r: (find (list w 9.0) x) from: TW}) 'r) -- (at (update {r: (find (list w 9.0) x) from: TW}) 'r)
+(at (select {r: (find (enlist x) x) from: TW}) 'r) -- (find (enlist XA) XA)
+;; an atom needle's one index is spread over the rows, as update writes it
+(find (list WA XA) 2.5) -- 0Nl
+(at (select {r: (find (list w x) 2.5) from: TW}) 'r) -- [0Nl 0Nl 0Nl 0Nl 0Nl 0Nl]
+(find (enlist WA) 1.0) -- 0Nl
+(at (select {r: (find (enlist w) 1.0) from: TW}) 'r) -- [0Nl 0Nl 0Nl 0Nl 0Nl 0Nl]
+(at (select {r: (find (enlist w) 1.0) from: TW}) 'r) -- (at (update {r: (find (enlist w) 1.0) from: TW}) 'r)
+(at (select {r: (find (enlist w) 1.0) from: TW where: (> x 1.0)}) 'r) -- [0Nl 0Nl 0Nl 0Nl]
+(at (select {p: (list w x) r: (find p x) from: TW}) 'r) -- (find (map (fn [a b] (list a b)) WA XA) XA)
 ;; a set written in the select with list or enlist is taken whole, as the
 ;; direct call takes it: alone, beside a helper and under where:
 (at (select {r: (in x (list w 9.0)) from: TW}) 'r) -- (in XA (list WA 9.0))
@@ -791,6 +803,16 @@ cnt -- 6
 (at (select {r: (in n (list n 9)) from: TLL}) 'r) -- (in (at TLL 'n) (list (at TLL 'n) 9))
 (at (select {r: (in n (list n 9)) a: (hk n) from: TLL}) 'r) -- (in (at TLL 'n) (list (at TLL 'n) 9))
 (at (select {r: (in n (list n 9)) from: TLL where: (> k 1)}) 'r) -- (in (at TLK 'n) (list (at TLK 'n) 9))
+;; find's list, a LIST column or one written in the select, is read whole
+(at (select {r: (find L n) from: TLL}) 'r) -- (find (at TLL 'L) (at TLL 'n))
+(at (select {r: (find L n) a: (hk n) from: TLL}) 'r) -- (find (at TLL 'L) (at TLL 'n))
+(at (select {r: (find L n) from: TLL where: (> k 1)}) 'r) -- (find (at TLK 'L) (at TLK 'n))
+(at (select {r: (find (enlist L) L) from: TLL}) 'r) -- (find (enlist (at TLL 'L)) (at TLL 'L))
+(at (select {r: (find (list L n) n) from: TLL}) 'r) -- (find (list (at TLL 'L) (at TLL 'n)) (at TLL 'n))
+(at (select {r: (find (list n 9) n) from: TLL}) 'r) -- (find (list (at TLL 'n) 9) (at TLL 'n))
+(at (select {r: (find (list n 9) n) from: TLL}) 'r) -- [0Nl 0Nl 1]
+(at (select {r: (find (list n 9) n) a: (hk n) from: TLL}) 'r) -- (find (list (at TLL 'n) 9) (at TLL 'n))
+(at (select {r: (find (list n 9) n) from: TLL where: (> k 1)}) 'r) -- (find (list (at TLK 'n) 9) (at TLK 'n))
 (set TLL 0)
 (set TLK 0)
 ;; neighbours that answered so before: an aggregate of such an output

@@ -12709,9 +12709,9 @@ static bool in_call_reads_list_col(ray_t* e, const ray_t* fn, ray_t* tbl, const 
     return expr_reads_list_col(es[1], tbl, 0) || expr_reads_list_col(es[2], tbl, 0);
 }
 
-/* The lookup rule (wv_lookup_step), defined at the end of this file, out
- * of the way of the walk's own code. */
-static int wv_lookup_step(ray_t* e, const ray_t* fn, ray_t* tbl, int depth, const wv_scope_t* sc);
+/* The lookup rule (wv_lookup_reads_rows), defined at the end of this file,
+ * out of the way of the walk's own code. */
+static bool wv_lookup_reads_rows(ray_t* e, const ray_t* fn, ray_t* tbl, const wv_scope_t* sc);
 
 /* `agg`: find, instead of a whole-column verb, an aggregate applied in a
  * helper's body to its argument (#1673); the query's own aggregates do not
@@ -12824,11 +12824,8 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
         return (!sc && !agg && is_whole_column_projection(last, tbl)) ||
                expr_nests_whole_verb_in(last, tbl, depth + 1, sc, agg);
     }
-    /* a lookup of the rows, or one built per row (wv_lookup_step) */
-    if (!agg) {
-        int lk = wv_lookup_step(e, fn, tbl, depth, sc);
-        if (lk) return lk > 0;
-    }
+    /* a lookup of the rows (wv_lookup_reads_rows) */
+    if (!agg && wv_lookup_reads_rows(e, fn, tbl, sc)) return true;
     /* a builtin that calls a lambda it is given (map and its kin, apply,
      * the folds): that lambda's body, its parameters the rows when another
      * argument is (#2047) */
@@ -74516,89 +74513,25 @@ static ray_t* ray_delete_hoisted(ray_t** args, int64_t n) {
 
 /* ── The lookups of the rows in a keyless select's whole-verb walk ── */
 
-/* Does the text of the query being run (g_query_clauses) hold the form `a`
- * itself, not a copy: one the query wrote, not one a helper's body brought
- * in when the planner wrote the helper in place?  Bounded: past the budget,
- * no. */
-static bool query_text_holds_in(ray_t* x, ray_t* a, int depth, int* left) {
-    if (x == a) return true;
-    if (!x || x->type != RAY_LIST || depth > WV_MAX_DEPTH || --*left < 0) return false;
-    ray_t** xs = (ray_t**)ray_data(x);
-    for (int64_t i = 0; i < x->len; i++)
-        if (query_text_holds_in(xs[i], a, depth + 1, left)) return true;
-    return false;
-}
-static bool query_text_holds(ray_t* a) {
-    ray_t* d = g_query_clauses;
-    ray_t* vals = d && d->type == RAY_DICT ? ray_dict_vals(d) : NULL;
-    if (!vals || vals->type != RAY_LIST) return false;
-    int left = 4096;
-    for (int64_t i = 0; i < vals->len; i++)
-        if (query_text_holds_in(((ray_t**)ray_data(vals))[i], a, 0, &left)) return true;
-    return false;
-}
-
-/* Is `a`, a set or a list in the query's own expression, built one
- * collection a row: a call of list or enlist, told by the function behind
- * its head, that the query wrote (query_text_holds), which a select reads
- * as a collection per row ((list b (first s)) pairs each b), or, as find's
- * list (`col`), a LIST column of `tbl`, an earlier output made so included?
- * A list a helper's body builds is the helper's value, read whole as the
- * direct call reads it, however the helper is spelled. */
-static bool wv_row_built(ray_t* a, ray_t* tbl, bool col) {
-    if (!a || (a->attrs & ATTR_QUOTED)) return false;
-    if (a->type == -RAY_SYM) {
-        ray_t* c = col && tbl && tbl->type == RAY_TABLE ? ray_table_slot(tbl, a->i64) : NULL;   /* never decodes */
-        return c && c->type == RAY_LIST;
-    }
-    if (a->type != RAY_LIST || a->len < 1) return false;
-    ray_t* h = ((ray_t**)ray_data(a))[0];
-    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
-    bool local = ray_env_has_lexical_local(h->i64);
-    if (!local && query_head_col_hides(tbl, h->i64)) return false;
-    ray_t* fn = local ? ray_env_get(h->i64) : ray_env_get_head(h->i64);
-    if (!fn || fn->type != RAY_VARY) return false;
-    const void* f = (const void*)(uintptr_t)fn->i64;
-    return (f == (const void*)ray_list_fn || f == (const void*)ray_enlist_fn) && query_text_holds(a);
-}
-
 /* Is `e`, called through the builtin `fn`, a lookup whose list holds the
- * rows: a find of the rows' values, either side, or, inside a helper's body
- * (`sc`), an in / not-in whose needle and set both derive from the rows its
- * arguments hold, as in_call_tests_row_set's in the query's own expression?
- * The direct call reads that list or set whole, so a call reaching one runs
- * over the whole (kept) column, as update runs it, not once per row against
- * one cell: 1.  -1: in the query's own expression, find's list built per
- * row (wv_row_built), which keeps its per-row reading. */
-static int wv_lookup_reads_rows(ray_t* e, const ray_t* fn, ray_t* tbl, const wv_scope_t* sc) {
-    if (e->len != 3 || fn->type != RAY_BINARY) return 0;
+ * rows: a find of the rows' values, either side, however its list is
+ * written, or, inside a helper's body (`sc`), an in / not-in whose needle
+ * and set both derive from the rows its arguments hold, as
+ * in_call_tests_row_set's in the query's own expression?  The direct call
+ * reads that list or set whole, so a call reaching one runs over the whole
+ * (kept) column, as update runs it, not once per row against one cell. */
+static __attribute__((noinline, cold)) bool wv_lookup_reads_rows(ray_t* e, const ray_t* fn, ray_t* tbl,
+                                                                  const wv_scope_t* sc) {
+    if (e->len != 3 || fn->type != RAY_BINARY) return false;
     const void* f = (const void*)(uintptr_t)fn->i64;
     ray_t** es = (ray_t**)ray_data(e);   /* not-a-table */
     if (f == (const void*)ray_find_fn) {
         if (sc) return wv_derives_as(es[1], sc, 0, true);
-        if (wv_row_built(es[1], tbl, true)) return -1;
         return expr_refs_row_column(es[1], tbl) != 0;
     }
-    if (f != (const void*)ray_in_eval_fn && f != (const void*)ray_not_in_fn) return 0;
+    if (f != (const void*)ray_in_eval_fn && f != (const void*)ray_not_in_fn) return false;
     /* in the query's own expression a set the query writes, a list or an
      * enlist, is read as before: whole, as the direct call takes it */
-    if (!sc) return 0;
+    if (!sc) return false;
     return wv_derives_as(es[1], sc, 0, true) && wv_derives_as(es[2], sc, 0, true);
-}
-
-/* The lookup rule of expr_nests_whole_verb_in, out of its line: 1 when `e`
- * is a lookup of the rows (wv_lookup_reads_rows), or one built per row in
- * the query whose operand reads a LIST column, which is the bare in over
- * the whole columns (in_call_reads_list_col); -1 when it is built per row
- * otherwise and no argument reaches a verb: read row by row; 0 for any
- * other call, which the walk goes on reading. */
-static __attribute__((noinline, cold)) int wv_lookup_step(ray_t* e, const ray_t* fn, ray_t* tbl, int depth,
-                                                           const wv_scope_t* sc) {
-    int lk = wv_lookup_reads_rows(e, fn, tbl, sc);
-    if (lk >= 0) return lk;
-    if (in_call_reads_list_col(e, fn, tbl, sc)) return 1;
-    ray_t** es = (ray_t**)ray_data(e);
-    for (int64_t i = 1; i < e->len; i++)
-        if (expr_nests_whole_verb_in(es[i], tbl, depth + 1, sc, false)) return 1;
-    return -1;
 }

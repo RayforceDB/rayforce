@@ -457,9 +457,11 @@ column in a column beside such a helper, `(+ (in x w) (h x))`. A set or a
 list that holds no row, `(find [1.0 3.0] x)` or a constant the helper is
 given, is looked up row by row as before, as is a membership of a needle
 that holds no row in the body (an atom the helper is given), and one only
-reached through an `if` arm whose test reads a row. A set the query
-writes with `list` or `enlist`, `(in x (list w 9.0))`, is taken whole, as
-the direct call takes it. A `list` a helper's body builds is the helper's
+reached through an `if` arm whose test reads a row. A set or a list the
+query writes with `list` or `enlist`, `(in x (list w 9.0))` or
+`(find (list w x) x)`, and a LIST column as `find`'s list, `(find L n)`,
+are taken whole, as the direct call takes them, not one collection a row
+([#2707](https://github.com/RayforceDB/rayforce/issues/2707)). A `list` a helper's body builds is the helper's
 value, read whole as the direct call reads it, however the helper is
 spelled, and an `in` or a `not-in` with a LIST column operand,
 `(in L (list n 9))`, is the bare `in` over the whole columns, as for any
