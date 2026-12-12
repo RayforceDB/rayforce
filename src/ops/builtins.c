@@ -2056,6 +2056,20 @@ ray_t* cast_str_list(ray_t* type_sym, ray_t* val) {
     return cast_str_cells(type_sym, val, true);
 }
 
+/* The runtime id of SYM cell `i` of `v`.  `rt`: `v` is over the runtime
+ * domain (sym_cells_runtime), its cell the id.  A cell over a symbol file
+ * is a position there: its text alone is interned, not the file's whole
+ * vocabulary, which a few keys out of a large file do not need.  -1 when
+ * the intern fails. */
+static inline bool sym_cells_runtime(ray_t* v) { return ray_sym_vec_domain(v) == ray_sym_runtime_domain(); }
+static __attribute__((noinline, cold)) int64_t sym_cell_intern_file(ray_t* v, int64_t i) {
+    ray_t* s = ray_sym_vec_cell(v, i);
+    return s ? ray_sym_intern(ray_str_ptr(s), ray_str_len(s)) : -1;
+}
+static inline __attribute__((always_inline)) int64_t sym_cell_intern_one(ray_t* v, int64_t i, bool rt) {
+    return rt ? ray_read_sym(ray_data(v), i, RAY_SYM, v->attrs) : sym_cell_intern_file(v, i);
+}
+
 ray_t* ray_cast_fn(ray_t* type_sym, ray_t* val) {
     /* A list is cast cell by cell through here: one frame per level of
      * nesting, and a value can be nested arbitrarily deep (#1591). */
@@ -2836,8 +2850,10 @@ ray_t* ray_cast_fn(ray_t* type_sym, ray_t* val) {
             ray_t** col_ptrs = (ray_t**)ray_data(dvals);
             ray_t* tbl = ray_table_new(ncols);
             if (RAY_IS_ERR(tbl)) return tbl;
+            bool rt = sym_cells_runtime(dkeys);   /* once, not per cell */
             for (int64_t c = 0; c < ncols; c++) {
-                int64_t col_name = ray_read_sym(ray_data(dkeys), c, RAY_SYM, dkeys->attrs);
+                int64_t col_name = sym_cell_intern_one(dkeys, c, rt);
+                if (col_name < 0) { ray_release(tbl); return ray_error("oom", NULL); }
                 ray_t* col_val = col_ptrs[c];
                 ray_retain(col_val);
                 tbl = ray_table_add_col(tbl, col_name, col_val);
@@ -4894,6 +4910,7 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
         ray_t* bv = ray_dict_vals(b);
         if (!bk || !bv) return out;
         int64_t bn = bk->len;
+        bool bk_rt = bk->type == RAY_SYM && sym_cells_runtime(bk);   /* once, not per cell */
         for (int64_t i = 0; i < bn; i++) {
             /* Synthesize a key atom view from bk and the value pointer from bv. */
             ray_t k_storage; memset(&k_storage, 0, sizeof(k_storage));
@@ -4903,7 +4920,8 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
                 k = ((ray_t**)ray_data(bk))[i];
             } else if (bk->type == RAY_SYM) {
                 k_storage.type = -RAY_SYM;
-                k_storage.i64  = ray_read_sym(ray_data(bk), i, RAY_SYM, bk->attrs);
+                k_storage.i64  = sym_cell_intern_one(bk, i, bk_rt);
+                if (k_storage.i64 < 0) { ray_release(out); return ray_error("oom", NULL); }
                 k = &k_storage;
             } else if (bk->type == RAY_I64 || bk->type == RAY_TIMESTAMP) {
                 k_storage.type = -bk->type;

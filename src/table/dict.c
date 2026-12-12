@@ -129,6 +129,19 @@ int64_t ray_dict_len(ray_t* d) {
     return keys ? keys->len : 0;
 }
 
+/* A runtime symbol id as a cell id of the SYM `keys`: the id itself over
+ * the runtime domain; over a symbol file, the position of its text in that
+ * file, -1 when the file does not hold it.  A position past the keys' cell
+ * width meets no cell, so no truncation is needed. */
+static __attribute__((noinline, cold)) int64_t dict_sym_key_file_id(struct ray_sym_domain_s* dom, int64_t sym_id) {
+    ray_t* s = ray_sym_str(sym_id);
+    return s ? ray_sym_domain_find(dom, ray_str_ptr(s), ray_str_len(s)) : -1;
+}
+static inline __attribute__((always_inline)) int64_t dict_sym_key_cell_id(ray_t* keys, int64_t sym_id) {
+    struct ray_sym_domain_s* dom = ray_sym_vec_domain(keys);
+    return dom == ray_sym_runtime_domain() ? sym_id : dict_sym_key_file_id(dom, sym_id);
+}
+
 /* --------------------------------------------------------------------------
  * ray_dict_find_sym — fast sym-only probe (no atom boxing).
  * -------------------------------------------------------------------------- */
@@ -137,6 +150,8 @@ int64_t ray_dict_find_sym(ray_t* d, int64_t sym_id) {
     if (!d || RAY_IS_ERR(d) || d->type != RAY_DICT) return -1;
     ray_t* keys = ray_dict_slots(d)[0];
     if (!keys || RAY_IS_ERR(keys) || keys->type != RAY_SYM) return -1;
+    sym_id = dict_sym_key_cell_id(keys, sym_id);
+    if (sym_id < 0) return -1;
     void* base = ray_data(keys);
     int64_t n = keys->len;
     uint8_t aw = keys->attrs & RAY_SYM_W_MASK;
@@ -187,7 +202,9 @@ ray_t* ray_container_probe_sym(ray_t* v, int64_t sym_id) {
  * mismatch rather than erroring; the caller surfaces the error.
  * -------------------------------------------------------------------------- */
 
-int64_t ray_dict_find_idx(ray_t* d, ray_t* key_atom) {
+/* ray_dict_find_idx; `rt`: SYM keys known to be over the runtime domain
+ * (ray_dict_upsert re-expresses file keys first), their cells ids. */
+static inline __attribute__((always_inline)) int64_t dict_find_idx_impl(ray_t* d, ray_t* key_atom, bool rt) {
     if (!d || RAY_IS_ERR(d) || d->type != RAY_DICT) return -1;
     if (!key_atom || RAY_IS_ERR(key_atom)) return -1;
 
@@ -260,7 +277,8 @@ int64_t ray_dict_find_idx(ray_t* d, ray_t* key_atom) {
 
     switch (kt) {
         case RAY_SYM: {
-            int64_t key_id = key_atom->i64;
+            int64_t key_id = rt ? key_atom->i64 : dict_sym_key_cell_id(keys, key_atom->i64);
+            if (key_id < 0) return -1;
             uint8_t aw = keys->attrs;
             switch (aw & RAY_SYM_W_MASK) {
                 case RAY_SYM_W8: {
@@ -334,6 +352,8 @@ int64_t ray_dict_find_idx(ray_t* d, ray_t* key_atom) {
     }
 #undef DICT_FIND_LOOP
 }
+
+int64_t ray_dict_find_idx(ray_t* d, ray_t* key_atom) { return dict_find_idx_impl(d, key_atom, false); }
 
 /* --------------------------------------------------------------------------
  * Internal: read element at index out of a vals container as a borrowed
@@ -453,9 +473,7 @@ static ray_t* promote_vals_to_list(ray_t* vals) {
  * SYM-key mutation boundary (sym-domain Phase 2, Task 7a).
  *
  * A dict whose keys vec resolves over a read-only FILE domain cannot
- * absorb a NEW symbol into that domain, and ray_dict_find_idx compares
- * the (always runtime-domain) key atom's id raw against cell ids — only
- * valid once the keys are runtime-domain.  Per the spec's mutation
+ * absorb a NEW symbol into that domain.  Per the spec's mutation
  * boundary, an upsert on FILE-domain SYM keys first re-expresses the
  * keys into the runtime domain: a per-cell pass over the domain's
  * runtime-id LUT, riding the COW the upsert performs anyway.  W64
@@ -525,8 +543,8 @@ ray_t* ray_dict_upsert(ray_t* d, ray_t* key_atom, ray_t* val) {
     }
 
     /* Mutation boundary: FILE-domain SYM keys re-express to runtime
-     * BEFORE the key lookup (find_idx raw-compares the runtime key
-     * atom's id against cell ids).  See dict_sym_keys_to_runtime. */
+     * before the key lookup, so a missing key appends as a runtime id.
+     * See dict_sym_keys_to_runtime. */
     {
         ray_t* k0 = ray_dict_slots(d)[0];
         if (k0 && k0->type == RAY_SYM &&
@@ -545,7 +563,7 @@ ray_t* ray_dict_upsert(ray_t* d, ray_t* key_atom, ray_t* val) {
         }
     }
 
-    int64_t idx = ray_dict_find_idx(d, key_atom);
+    int64_t idx = dict_find_idx_impl(d, key_atom, true);   /* keys runtime now */
 
     /* COW the dict; the slots remain shared until we COW them too.  A
      * failed copy keeps d, which this consumes. */
