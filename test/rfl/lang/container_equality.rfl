@@ -76,7 +76,7 @@
 
 ;; A dict holds each key once (#2607): one with a repeated key is not built.
 (dict [a a] [1 2]) !- domain
-;; Keyed tables use LIST keys, including composite key rows.
+;; Keyed tables: one key column keeps its type, composite key rows are a LIST.
 (set ka (xkey (table [k v] (list [1 2] [10 20])) 'k))
 (set kb (xkey (table [k v] (list [2 3] [20 30])) 'k))
 (key (== ka kb)) -- (list 1 2 3)
@@ -87,8 +87,30 @@
 (set kd (xkey (table [k j v] (list [1 2] [a c] [10 20])) [k j]))
 (key (== kc kd)) -- (list (list 1 'a) (list 2 'b) (list 2 'c))
 (value (== kc kd)) -- (list {v: true} false false)
-(== {a: 1 b: 2} (dict [1 2] [1 2])) !- type
-(== (dict [1 2] [1 2]) {a: 1 b: 2}) !- type
+;; one-column keyed tables over keys of two numeric types, and a list of
+;; key cells against typed keys, match keys as atom_eq does
+(set ki (xkey (table [k v] (list (as 'I32 [1 2]) [10 20])) 'k))
+(key (== ki ka)) -- (list 1 2)
+(value (== ki ka)) -- (list {v: true} {v: true})
+(value (== kb ki)) -- (list {v: true} false false)
+(set kf (xkey (table [k v] (list [2.0 3.0] [20 30])) 'k))
+(value (== kb kf)) -- (list {v: true} {v: true})
+(value (== (xkey (table [k v] (list (as 'TIMESPAN [1 2]) [10 20])) 'k) ka)) -- (list {v: true} {v: true})
+(set gl (xgroup (table [k v] (list [1 2] [10 20])) 'k))
+(count (== gl (dict [2 1] (value gl)))) -- 2
+;; keys of any two types compare cell by cell, as lists of key cells do: a
+;; key one side lacks is false
+(set mk (fn [ks] (xkey (table [id v] (list ks (til (count ks)))) 'id)))
+(value (== (mk [a b]) (mk (list "a" "b")))) -- (list false false false false)
+(key (== (mk [a b]) (mk [1 2]))) -- (list 'a 'b 1 2)
+(value (== (mk [a b]) (mk [1 2]))) -- (list false false false false)
+(value (== (mk [2024.01.01]) (mk (as 'TIMESTAMP [2024.01.01])))) -- (list false false)
+(value (== (mk (as 'GUID (list ""))) (mk [a]))) -- (list false false)
+(value (== (mk [2024.01.01]) (mk (as 'TIMESPAN [1])))) -- (list false false)
+(value (== (mk (as 'TIME [1])) (mk (as 'TIMESPAN [1000000])))) -- (list {v: true})
+(value (== ka {a: 1})) -- (list false false false)
+(value (== {a: 1 b: 2} (dict [1 2] [1 2]))) -- (list false false false false)
+(value (== (dict [1 2] [1 2]) {a: 1 b: 2})) -- (list false false false false)
 ;; Reordered and one-sided large key sets exercise batched matching.
 (set eqkeys (til 40000))
 (set eqrev (reverse eqkeys))

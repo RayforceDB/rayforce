@@ -232,6 +232,21 @@ static ray_t span_cell(ray_t* vector, int64_t row) {
     return atom;
 }
 
+/* Whether the atoms `a` and `b`, one a TIMESPAN, are equal as atom_eq's
+ * duration rule (ray_timespan_binary's OP_EQ) compares them, allocating
+ * nothing; 0 when no comparison is defined for their types. */
+int ray_timespan_atom_eq(ray_t* a, ray_t* b) {
+    int8_t type = ray_timespan_binary_type(OP_EQ, a->type, b->type);
+    if (type <= 0) return 0;
+    span_result_t v = span_eval(OP_EQ, a, b, type);
+    return !v.missing && v.i != 0;
+}
+
+/* Cell `row` of the fixed-width vector `v` (BOOL, U8, I16, I32, I64, F32,
+ * F64, DATE, TIME, TIMESTAMP or TIMESPAN) as an atom on the stack, its
+ * null the sentinel it holds. */
+ray_t ray_timespan_cell(ray_t* v, int64_t row) { return span_cell(v, row); }
+
 /* Vector kernels for the shapes a point-in-time column meets most:
  *  - TIME - TIME: the millisecond difference as TIMESPAN nanoseconds.  A
  *    TIME lane times 1e6 fits an I64, so nothing overflows.
