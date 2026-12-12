@@ -11158,8 +11158,14 @@ static inline ray_t* (*in_atom_head_fn(ray_t* h, ray_t* tbl))(ray_t*, ray_t*);
 /* The heads a gate may look up: only a global name bound directly to in
  * or not-in takes the rule (in_atom_head_fn), and such a name has its bit
  * in g_env_member_mask.  Read once per walk, so a call pays a bit test. */
+/* The names a frame binds, one bit each (ray_scope_frame_t.names): a let
+ * or a parameter among them may hold in or not-in (#2725), so their heads
+ * are asked too, in_atom_head_fn_any judging each by the value it holds. */
+static inline uint64_t in_local_names_mask(void) {
+    return __VM && __VM->scope_depth > __VM->scope_base ? __VM->scope_stack[__VM->scope_depth - 1].names : 0;
+}
 static inline uint64_t in_atom_gate_mask(void) {
-    return __atomic_load_n(&g_env_member_mask, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_env_member_mask, __ATOMIC_ACQUIRE) | in_local_names_mask();
 }
 
 /* The heads a named call may have: a global name bound to a lambda or to
@@ -11176,7 +11182,7 @@ static inline bool in_call_gate(int64_t id) {
 }
 /* Both: the heads the gates test, one bit a call. */
 static inline uint64_t in_head_gate_mask(void) {
-    return __atomic_load_n(&g_env_head_mask, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_env_head_mask, __ATOMIC_ACQUIRE) | in_local_names_mask();
 }
 
 __attribute__((noinline))
@@ -43812,8 +43818,26 @@ static ray_t* (*in_atom_head_fn_any(ray_t* h))(ray_t*, ray_t*) {
 }
 /* The same over `tbl`: an alias a column of `tbl` hides is the column
  * (member_col_hides), asked only when an alias has the name's bit. */
+/* The builtin a let or a parameter binds the head `h` to, in or not-in,
+ * judged by the function object it holds, as the evaluator calls it where
+ * the query reads it (#2725); NULL for any other.  A helper's body, which
+ * sees no local of its caller, does not ask (in_atom_head_fn_any). */
+static __attribute__((noinline)) ray_t* (*in_local_member_fn(int64_t id))(ray_t*, ray_t*) {
+    if (!ray_env_has_lexical_local(id)) return NULL;
+    ray_t* lf = ray_env_get_lexical_local(id);
+    if (!lf || RAY_IS_ERR(lf) || lf->type != RAY_BINARY) return NULL;
+    const void* f = (const void*)(uintptr_t)lf->i64;
+    return f == (const void*)ray_in_eval_fn ? ray_in_eval_fn : f == (const void*)ray_not_in_fn ? ray_not_in_fn : NULL;
+}
 static inline ray_t* (*in_atom_head_fn(ray_t* h, ray_t* tbl))(ray_t*, ray_t*) {
     ray_t* (*f)(ray_t*, ray_t*) = in_atom_head_fn_any(h);
+    if (!f && __builtin_expect((in_local_names_mask() >> ((uint64_t)h->i64 & 63)) & 1, 0)) {
+        /* a local beside a column of its name keeps its route as on dev:
+         * which of the two the head names is the owner's to decide (#2728) */
+        f = in_local_member_fn(h->i64);
+        if (f && query_head_col_hides(tbl, h->i64)) return NULL;
+        return f;
+    }
     if (__builtin_expect(f != NULL &&
                          ((__atomic_load_n(&g_env_member_alias_mask, __ATOMIC_ACQUIRE) >> ((uint64_t)h->i64 & 63)) & 1), 0) &&
         !member_own_name(h->i64) && member_col_hides(tbl, h->i64))
