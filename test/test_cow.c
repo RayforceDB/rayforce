@@ -1853,6 +1853,10 @@ static test_result_t test_cow_sole_writes_fail(void) {
           "(dict [\"a\"] [1])", "(dict [\"a\" \"a key longer than twelve\"] (list 1 2))", "(alter 'SW set \"b\" 4)" },
         { "(set SW (dict ['a 'b] [1 2]))", "(set SW.c 3)",
           "(dict ['a 'b] [1 2])", "(dict ['a 'b 'c] (list 1 2 3))", "(set SW.d 4)" },
+        /* keys and values both full: the value's growth fails after the key
+         * went in */
+        { "(set SW (dict ['a 'b 'c 'd] (list 1 2 3 4)))", "(alter 'SW set 'e 5)",
+          "(dict ['a 'b 'c 'd] (list 1 2 3 4))", "(dict ['a 'b 'c 'd 'e] (list 1 2 3 4 5))", "(alter 'SW set 'f 6)" },
     };
     for (size_t ci = 0; ci < sizeof cs / sizeof *cs; ci++) {
         ray_t* w0 = cow_formatted(cs[ci].before);

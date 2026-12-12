@@ -90,3 +90,14 @@
 (concat (list 'a') 5) -- (list 'a' 5)
 (concat 5 (list 'a')) -- (list 5 'a')
 (concat 'a' 5) -- (list 'a' 5)
+;; Columns are matched by name through a map of the right table's names:
+;; any order, extra right columns left out, a wide table in reverse order
+;; (a table holds each name once).
+(concat (table [a b c] (list [1 2] [10 20] ['x 'y])) (table [c a b] (list ['q] [9] [90]))) -- (table [a b c] (list [1 2 9] [10 20 90] ['x 'y 'q]))
+(concat (table [a b] (list [1] [2])) (table [b x a] (list [20] [0] [10]))) -- (table [a b] (list [1 10] [2 20]))
+(set CWN (as 'SYM (map (fn [i] (concat "c" (as 'STR i))) (til 300))))
+(set CW (table CWN (map (fn [i] (+ i (til 2))) (til 300))))
+(set CWR (concat CW (xcols CW (reverse CWN))))
+(key CWR) -- CWN
+(at CWR 'c7) -- [7 8 7 8]
+(at CWR 'c299) -- [299 300 299 300]
