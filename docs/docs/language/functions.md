@@ -500,8 +500,8 @@ Rayforce supports equi-joins, outer joins, anti-joins, and time-series-aware joi
 
 | Function | Type | Description | Example |
 |---|---|---|---|
-| `date` | unary | Current date, or extract date from timestamp; answers a DATE | `(date 0)` → today's date |
-| `time` | unary | Current wall-clock time (millisecond resolution), or extract time from timestamp; answers a TIME | `(time 0)` → current time |
+| `date` | unary | Current date, or the date of a DATE or TIMESTAMP (atom or vector); answers a DATE. `(date 0)`, the I64 atom 0, is the current local date; any other argument, `0i`, `0h`, `'local`, `'global` and a vector of zeros included, is a `type` error. The UTC date is `(date (.time.utc))` | `(date 0)` → today's date |
+| `time` | unary | Current wall-clock time (millisecond resolution), or the time of day of a TIME or TIMESTAMP (atom or vector); answers a TIME. `(time 0)`, the I64 atom 0, is the current local time; any other argument, `0i`, `0h`, `'local`, `'global` and a vector of zeros included, is a `type` error. The UTC time is `(time (.time.utc))` | `(time 0)` → current time |
 
 ### Calendar/Clock Field Extraction
 

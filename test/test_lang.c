@@ -16629,15 +16629,37 @@ static test_result_t test_temporal_wall_clock(void) {
     PASS();
 }
 
-/* ---- Test: date/time clock with 'global sym (is_global_arg path) ---- */
-static test_result_t test_temporal_clock_global(void) {
-    ray_t* r_date = ray_eval_str("(date 'global)");
+/* ---- Test: only the plain I64 atom 0 reads the clock: (date 0) and
+ * (time 0) give a DATE and a TIME; 'global, 'local, 0i and 0h are type
+ * errors; the clock's date and time are also those of .time.utc /
+ * .time.local ---- */
+static test_result_t test_temporal_no_clock_forms(void) {
+    static const char* const bad[] = {
+        "(date 'global)", "(time 'global)", "(date 'local)", "(time 'local)",
+        "(date 0i)", "(time 0i)", "(date 0h)", "(time 0h)",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        ASSERT_ER_CODE(bad[i], "type");
+
+    ray_t* c_date = ray_eval_str("(date 0)");
+    TEST_ASSERT_NOT_NULL(c_date);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(c_date));
+    TEST_ASSERT_EQ_I(c_date->type, -RAY_DATE);
+    ray_release(c_date);
+
+    ray_t* c_time = ray_eval_str("(time 0)");
+    TEST_ASSERT_NOT_NULL(c_time);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(c_time));
+    TEST_ASSERT_EQ_I(c_time->type, -RAY_TIME);
+    ray_release(c_time);
+
+    ray_t* r_date = ray_eval_str("(date (.time.utc))");
     TEST_ASSERT_NOT_NULL(r_date);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r_date));
     TEST_ASSERT_EQ_I(r_date->type, -RAY_DATE);
     ray_release(r_date);
 
-    ray_t* r_time = ray_eval_str("(time 'local)");
+    ray_t* r_time = ray_eval_str("(time (.time.local))");
     TEST_ASSERT_NOT_NULL(r_time);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r_time));
     TEST_ASSERT_EQ_I(r_time->type, -RAY_TIME);
@@ -17427,8 +17449,8 @@ static test_result_t test_env_cells_readers(void) {
     PASS();
 }
 
-/* (date 'local) was one day behind east of UTC and the local timestamp
- * clock (now .time.local) was identical to the UTC one (now .time.utc).  TZ is process-global and the cases run
+/* (date 0) was one day behind east of UTC and the local timestamp clock
+ * (.time.local) was identical to the UTC one (.time.utc).  TZ is process-global and the cases run
  * in one process, so every observation is collected first, TZ is restored
  * (to unset if it was unset) unconditionally, and only then asserted. */
 static bool eval_is_true(const char* src) {
@@ -17459,9 +17481,9 @@ static test_result_t test_clock_local_follows_tz(void) {
             "(< (abs (- (- (as 'I64 (.time.local)) (as 'I64 (.time.utc))) %s)) 2000000000)",
             zones[k].offset_ns);
         off_ok[k] = eval_is_true(src);
-        /* the local date is the day of the local timestamp */
+        /* the local date, (date 0), is the day of the local timestamp */
         date_ok[k] = eval_is_true(
-            "(== (as 'I64 (date 'local)) (div (as 'I64 (.time.local)) 86400000000000))");
+            "(== (as 'I64 (date 0)) (div (as 'I64 (.time.local)) 86400000000000))");
     }
     if (saved) setenv("TZ", saved, 1); else unsetenv("TZ");
     tzset();
@@ -19775,7 +19797,7 @@ const test_entry_t lang_entries[] = {
     { "lang/temporal/extract_time_atom",        test_temporal_extract_time_atom,        lang_setup, lang_teardown },
     { "lang/temporal/extract_time_vector",      test_temporal_extract_time_vector,      lang_setup, lang_teardown },
     { "lang/temporal/wall_clock",               test_temporal_wall_clock,          lang_setup, lang_teardown },
-    { "lang/temporal/clock_global",             test_temporal_clock_global,             lang_setup, lang_teardown },
+    { "lang/temporal/no_clock_forms",           test_temporal_no_clock_forms,           lang_setup, lang_teardown },
     { "lang/temporal/truncate_date_time_atoms", test_temporal_truncate_date_time_atoms, lang_setup, lang_teardown },
     { "lang/temporal/date_trunc_date_time_col", test_temporal_date_trunc_date_time_col, lang_setup, lang_teardown },
     { "lang/temporal/date_trunc_subday",        test_temporal_date_trunc_subday,        lang_setup, lang_teardown },

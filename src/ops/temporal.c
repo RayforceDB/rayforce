@@ -823,16 +823,6 @@ ray_t* exec_date_trunc(ray_graph_t* g, ray_op_t* op) {
 
 /* ── Builtins ── */
 
-/* Helper: is the argument the symbol 'global? */
-static bool is_global_arg(ray_t* arg) {
-    if (arg && arg->type == -RAY_SYM) {
-        ray_t* s = ray_sym_str(arg->i64);
-        if (s && ray_str_len(s) == 6 && memcmp(ray_str_ptr(s), "global", 6) == 0)
-            return true;
-    }
-    return false;
-}
-
 /* Compute seconds since 2000.01.01 00:00:00 UTC (the rayforce epoch) */
 static time_t ray_epoch_offset(void) {
     /* 2000-01-01 00:00:00 UTC = 946684800 seconds after 1970 epoch */
@@ -884,52 +874,43 @@ ray_t* ray_temporal_to(int8_t want, ray_t* x) {
     return r;
 }
 
-/* (date 'local) or (date 'global) — returns current date as DATE atom.
- * Overloaded: a DATE is returned as is and a TIMESTAMP (atom or vector) is
- * answered as the DATE of its day.  A TIME carries no day: type error.
- * This lets `(date ts)` and `ts.date` both flow through the registered
- * unary builtin with no special-case detour. */
-ray_t* ray_date_clock_fn(ray_t* arg) {
-    if (arg) {
-        int8_t t = arg->type < 0 ? (int8_t)-arg->type : arg->type;
-        if (t == RAY_DATE || t == RAY_TIME || t == RAY_TIMESTAMP)
-            return ray_temporal_to(RAY_DATE, arg);
-    }
-    bool local = !is_global_arg(arg);
-    time_t now = time(NULL);
-    struct tm* t = local ? localtime(&now) : gmtime(&now);
-    if (!t) return ray_error("domain", "date: failed to get current time");
+/* Is `arg` the plain I64 atom 0, the clock form of date and time?  Only
+ * that one: 0i, 0h and a zero of any other type are no clock form. */
+static inline bool clock_form(ray_t* arg) {
+    return arg && arg->type == -RAY_I64 && arg->i64 == 0;
+}
 
-    /* Local: read the broken-down local fields as if they were UTC
-     * (timegm), so the day count is the local calendar day.  mktime would
-     * give the UTC instant of local midnight, one day early east of UTC. */
-    if (!local) {
-        int32_t days = (int32_t)((now - ray_epoch_offset()) / 86400);
-        return ray_date((int64_t)days);
-    }
+/* (date x): the DATE of a DATE or TIMESTAMP atom or vector, as
+ * ray_temporal_to answers it (a TIME carries no day: type error); (date 0)
+ * the current local date.  Any other argument, 'local, 'global, 0i and a
+ * vector included, is the type error.  So `(date ts)` and `ts.date` flow
+ * through the one registered unary builtin. */
+ray_t* ray_date_fn(ray_t* arg) {
+    if (!arg) return ray_error("type", "date: expected date/timestamp");
+    if (!clock_form(arg)) return ray_temporal_to(RAY_DATE, arg);
+    time_t now = time(NULL);
+    struct tm* t = localtime(&now);
+    if (!t) return ray_error("domain", "date: failed to get current time");
+    /* read the broken-down local fields as if they were UTC (timegm), so
+     * the day count is the local calendar day; mktime would give the UTC
+     * instant of local midnight, one day early east of UTC */
     struct tm day = *t;
     day.tm_hour = 0; day.tm_min = 0; day.tm_sec = 0; day.tm_isdst = 0;
     time_t day_time = timegm(&day);
-    int32_t days = (int32_t)((day_time - ray_epoch_offset()) / 86400);
-    return ray_date((int64_t)days);
+    return ray_date((int64_t)(int32_t)((day_time - ray_epoch_offset()) / 86400));
 }
 
-/* (time 'local) or (time 'global) — returns current time as TIME atom.
- * Overloaded the same way: a TIME is returned as is and a TIMESTAMP is
- * answered as the TIME of its day.  A DATE carries no time of day: type
- * error. */
-ray_t* ray_time_clock_fn(ray_t* arg) {
-    if (arg) {
-        int8_t t = arg->type < 0 ? (int8_t)-arg->type : arg->type;
-        if (t == RAY_DATE || t == RAY_TIME || t == RAY_TIMESTAMP)
-            return ray_temporal_to(RAY_TIME, arg);
-    }
-    bool local = !is_global_arg(arg);
+/* (time x): the TIME of a TIME or TIMESTAMP atom or vector (a DATE carries
+ * no time of day: type error); (time 0) the current local time of day at
+ * millisecond resolution; any other argument is the type error, as for
+ * date. */
+ray_t* ray_time_fn(ray_t* arg) {
+    if (!arg) return ray_error("type", "time: expected time/timestamp");
+    if (!clock_form(arg)) return ray_temporal_to(RAY_TIME, arg);
     int64_t now_ns = unix_now_ns();
     time_t now = (time_t)(now_ns / 1000000000LL);
-    struct tm* t = local ? localtime(&now) : gmtime(&now);
+    struct tm* t = localtime(&now);
     if (!t) return ray_error("domain", "time: failed to get current time");
-
     int64_t ms = (int64_t)t->tm_hour * 3600000 + (int64_t)t->tm_min * 60000
                + (int64_t)t->tm_sec * 1000 + (now_ns % 1000000000LL) / 1000000LL;
     return ray_time(ms);

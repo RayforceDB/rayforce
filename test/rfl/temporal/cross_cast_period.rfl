@@ -2,7 +2,7 @@
 ;;   - ray_temporal_to (atom + vector) reached via (date X) / (time X)
 ;;     where X is a DATE / TIME / TIMESTAMP value or vector.  These are the
 ;;     overloaded `date` / `time` unary builtins registered in src/lang/eval.c
-;;     -> src/ops/temporal.c:ray_date_clock_fn / ray_time_clock_fn.
+;;     -> src/ops/temporal.c:ray_date_fn / ray_time_fn.
 ;;     (date ts) answers a DATE and (time ts) a TIME; a TIME has no date and
 ;;     a DATE no time of day, so those are type errors.
 ;;   - Cross-temporal type casts via (as 'TYPE x): DATE <-> TIME <-> TIMESTAMP.

@@ -23138,9 +23138,56 @@ static ray_t* select_per_row_mix(ray_t* expr, ray_t* tbl, int64_t nrows, ray_t* 
     return r ? r : ray_error("oom", NULL);   /* NULL is the plain `if`'s alone read */
 }
 
+/* Does `e` call date or time, by the function its head holds, here or in
+ * the body of a lambda it calls (named, or written in place)? */
+static bool expr_calls_clock_fn(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 16) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    ray_t* fn = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) ? ray_env_get_head(h->i64) : NULL;
+    if (fn && fn->type == RAY_UNARY && ((const void*)(uintptr_t)fn->i64 == (const void*)ray_date_fn ||
+                                        (const void*)(uintptr_t)fn->i64 == (const void*)ray_time_fn))
+        return true;
+    if (fn && fn->type == RAY_LAMBDA) {
+        ray_t* body = QBODY(fn);
+        if (body && body->type == RAY_LIST)
+            for (int64_t i = 0; i < body->len; i++)
+                if (expr_calls_clock_fn(((ray_t**)ray_data(body))[i], depth + 1)) return true;
+    }
+    for (int64_t i = 0; i < e->len; i++)
+        if (expr_calls_clock_fn(es[i], depth + 1)) return true;
+    return false;
+}
+
+/* `expr`, read row by row, calls date or time (expr_calls_clock_fn): its
+ * value over the whole columns first, as the direct call reads them.  Only
+ * (date 0) and (time 0), the plain I64 atom 0, read the clock, so a cell of
+ * a column or a vector of zeros must not: when date or time raises its
+ * type error over the whole argument, that error is the answer, on every
+ * route (#2664).  NULL to go on row by row: any other answer or error,
+ * dropped, and an expression with an effect, which is not run twice. */
+static __attribute__((noinline, cold)) ray_t* per_row_clock_check(ray_t* expr, ray_t* tbl) {
+    if (!query_expr_effect_free(expr)) return NULL;
+    ray_t* w = eval_expr_whole_column_impl(expr, tbl);
+    if (w && RAY_IS_ERR(w)) {
+        const char* m = ray_err_msg(w);
+        if (!strcmp(ray_err_code(w), "type") && m &&
+            (!strncmp(m, "date: expected", 14) || !strncmp(m, "time: expected", 14)))
+            return w;
+        rw_swallow(w);
+        return NULL;
+    }
+    if (w) ray_release(w);
+    return NULL;
+}
+
 /* The per-row pass.  The views of its cells that map and its kin made go
  * with it (ray_iter_views_drop, #2031). */
 static ray_t* eval_expr_per_row_impl(ray_t* expr, ray_t* tbl, int64_t nrows) {
+    if (RAY_UNLIKELY(nrows > 0 && tbl && tbl->type == RAY_TABLE && expr_calls_clock_fn(expr, 0))) {
+        ray_t* e = per_row_clock_check(expr, tbl);
+        if (e) return e;
+    }
     rowif_bad_t found[ROWIF_MAX];
     int nf = 0;
     if (tbl && tbl->type == RAY_TABLE) rowif_collect(expr, tbl, nrows, found, &nf, 0);
@@ -39343,8 +39390,8 @@ static bool fv_json_read_of_rows(ray_t* e, ray_t* tbl) {
 static bool fv_rowwise_whole_fn(const ray_t* f) {
     if (!f) return false;
     const void* fp = (const void*)(uintptr_t)f->i64;
-    return (f->type == RAY_UNARY && (fp == (const void*)ray_date_clock_fn ||
-                                     fp == (const void*)ray_time_clock_fn)) ||
+    return (f->type == RAY_UNARY && (fp == (const void*)ray_date_fn ||
+                                     fp == (const void*)ray_time_fn)) ||
            (f->type == RAY_BINARY && (fp == (const void*)ray_split_fn ||
                                       fp == (const void*)ray_emb_tokens_fn));
 }

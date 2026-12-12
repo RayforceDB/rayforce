@@ -355,10 +355,12 @@ static const ray_sig_entry_t sigs[] = {
     {"trunc", "(trunc <unit: sym, one of year quarter month week day hour minute second> <x: date, time or timestamp>)",
      "Floor a DATE, TIME or TIMESTAMP (atom or vector) to the start of the calendar or clock unit that holds it"},
     /* docs: : `'year` `'quarter` `'month` `'week` `'day` `'hour` `'minute` `'second`. The result has the type of the second argument */
-    {"date", "(date <x: timestamp, date or 0>)",
-     "Current date, or extract date from timestamp; answers a DATE"},
-    {"time", "(time <x: timestamp, time or 0>)",
-     "Current wall-clock time (millisecond resolution), or extract time from timestamp; answers a TIME"},
+    {"date", "(date <x: date, timestamp or 0>)",
+     "Current date, or the date of a DATE or TIMESTAMP (atom or vector); answers a DATE"},
+    /* docs: . `(date 0)`, the I64 atom 0, is the current local date; any other argument, `0i`, `0h`, `'local`, `'global` and a vector of zeros included, is a `type` error. The UTC date is `(date (.time.utc))` */
+    {"time", "(time <x: time, timestamp or 0>)",
+     "Current wall-clock time (millisecond resolution), or the time of day of a TIME or TIMESTAMP (atom or vector); answers a TIME"},
+    /* docs: . `(time 0)`, the I64 atom 0, is the current local time; any other argument, `0i`, `0h`, `'local`, `'global` and a vector of zeros included, is a `type` error. The UTC time is `(time (.time.utc))` */
     {"yyyy", "(yyyy <x: date, time or timestamp>)",
      "Year of a date or timestamp"},
     {"mm", "(mm <x: date, time or timestamp>)",

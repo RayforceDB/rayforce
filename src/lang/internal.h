@@ -661,8 +661,8 @@ ray_t* ray_unify_fn(ray_t* a, ray_t* b);
 ray_t* ray_concat_fn(ray_t* a, ray_t* b);
 
 /* Temporal builtins (formerly static in eval.c, now in temporal.c) */
-ray_t* ray_date_clock_fn(ray_t* arg);
-ray_t* ray_time_clock_fn(ray_t* arg);
+ray_t* ray_date_fn(ray_t* arg);
+ray_t* ray_time_fn(ray_t* arg);
 ray_t* ray_time_utc_fn(ray_t** args, int64_t n);
 ray_t* ray_time_local_fn(ray_t** args, int64_t n);
 
