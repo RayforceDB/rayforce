@@ -137,10 +137,13 @@ same `if` without the effect, each group's rows and types included:
 `(count (if (> (count v) 9) (do (set n 1) v) 0))` by a key of two groups of
 two rows is `[2 2 2 2]`. Each group's value is made first, and the effect
 then runs once in each group that takes that arm
-([#2563](https://github.com/RayforceDB/rayforce/issues/2563)). Where the same
-output without the effect raises, as over arms with no common type
-([#2680](https://github.com/RayforceDB/rayforce/issues/2680)), the output
-with the effect reads as before. An `if` with a condition per
+([#2563](https://github.com/RayforceDB/rayforce/issues/2563)). Over arms
+with no common type, a symbol or a string beside a column of numbers among
+them, each group takes its arm there too, with the effect and without:
+`(first (if (> (count v) 2) 'a v))` by a key of two groups of two rows is
+`[1 2 1 2]`, as the `select` by the same key and each group's direct call
+give. Until 2026-12 the `update` raised `type` there
+([#2680](https://github.com/RayforceDB/rayforce/issues/2680)). An `if` with a condition per
 row still needs a common type for its own arms: in the arm taken it raises as
 above, in the arm not taken it is not run, and around such an `if` it raises
 when that `if` gives the other type. Under `where:`, an arm written as a
