@@ -838,6 +838,17 @@ columns join cell by cell. Three or more operands join row by row too,
 symbols included: `(concat y "-" z)` over symbol columns gives a symbol per
 row.
 
+`concat` and `type` called on literals answer as the direct call outside a
+query, whichever name calls them: the builtin's own name, a global bound to
+it, or a `let` or a parameter holding it. Two string literals are one text
+value, so over four rows `(first (concat "ab" "cd"))` is `"a"` and, under a
+`where:` keeping two rows, `(count (concat "ab" "cd"))` is `4`; a `concat`
+of literal vectors and atoms is the vector it makes, whole, at any length
+(see [Aggregate sources](#aggregate-sources)); and `(sum (type [7 7 3]))`
+beside a column is `I64` on each row, as `(sum 'I64)` is. Until 2026-12 the
+own name read the two strings row by row (`"abcd"` and the row count), and
+refused the `sum` of `type` ([#2679](https://github.com/RayforceDB/rayforce/issues/2679)).
+
 A `concat` of two operands with a symbol operand, a column or an atom,
 answers as the direct call on the same values ([#2051](https://github.com/RayforceDB/rayforce/issues/2051)). A string beside symbols
 is a `type` error; a symbol or a symbol column is appended, and the longer
@@ -1983,10 +1994,15 @@ aggregate, `count` included, in `select` and `update`, keyless, under
   [7 1]))` is `7`, and `[7 7]` by a key of two groups, as the direct call
   and a global alias of `concat` give. As the output of a keyless select
   under `where:` it is that vector whole, `[7 7 3 7 1]`, as `except` of
-  such operands is. One as long as the table, `(concat 1 [7 1 3])` over four
-  rows, is a column. Until 2026-12 the name `concat` gave the `length`
+  such operands is. Until 2026-12 the name `concat` gave the `length`
   error in both places, where its alias answered
-  ([#2621](https://github.com/RayforceDB/rayforce/issues/2621)).
+  ([#2621](https://github.com/RayforceDB/rayforce/issues/2621)). Written
+  with literals, it is that vector whole at any length, as a computed
+  collection is: `(concat 1 [7 1 3])` over four rows is `[1 7 1 3]` under a
+  `where:` keeping two, where it was read as a column (`[1 1]`), its `sum`
+  by a key of two groups is `[12 12]`, and over a table of no rows
+  `(sum (concat [7 7 3] [7 1]))` is `25`, where it was `0`
+  ([#2679](https://github.com/RayforceDB/rayforce/issues/2679)).
 
 The rule is by length alone: over a three-row table with `g` `[a b b]`,
 `(sum [1 2 3])` by `g` is `[1 5]`, while over ten rows it is `6` in every
