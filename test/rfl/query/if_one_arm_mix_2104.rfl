@@ -121,7 +121,9 @@
 (set Mg (fn [q] (try (eval q) (fn [e] (at e 'msg)))))
 (Mg (quote (update {r: (first (if (== (first s) 'a) v d)) from: tg by: g}))) -- "update by: output `r` group result type DATE does not match I64"
 (Mg (quote (update {r: (if (== (first s) 'a) v d) from: tg by: g}))) -- "update by: output `r` group result type DATE does not match I64"
-(Mg (quote (update {r: (first (if (== (first s) 'a) s v)) from: tg by: g}))) -- "if: branches mix SYM and I64"
+;; a symbol arm beside a numeric one too: each group takes its arm, and
+;; the groups' two types raise the update's group type error (#2680)
+(Mg (quote (update {r: (first (if (== (first s) 'a) s v)) from: tg by: g}))) -- "update by: output `r` group result type I64 does not match SYM"
 (at (select {r: (if (== (first s) 'a) v d) from: tg by: g}) 'r) -- (list [1 3] [2024.01.02 2024.01.04])
 (at (select {r: (first (if true v d)) from: tg by: g}) 'r) -- [1 2]
 (at (update {r: (first (if true v d)) from: tg by: g}) 'r) -- [1 2 1 2]

@@ -31,12 +31,12 @@ n -- 1
 (at (update {r: (last (if (> (count v) 1) (do (set n (+ n 1)) wf) 0)) from: t by: k}) 'r) -- (at (update {r: (last (if (> (count v) 1) wf 0)) from: t by: k}) 'r)
 n -- 2
 
-;; where the output without the effect raises, the output reads as before
-;; (#2680): here the arms have no common type
+;; arms with no common type: each group takes its arm, with the effect
+;; and without, as the select by: and each group's direct call (#2680)
 (set n 0)
 (at (update {r: (first (if (> (count v) 2) (do (set n (+ n 1)) 'a) v)) from: t by: k}) 'r) -- [1 2 1 2]
 n -- 0
-(update {r: (first (if (> (count v) 2) 'a v)) from: t by: k}) !- type
+(at (update {r: (first (if (> (count v) 2) 'a v)) from: t by: k}) 'r) -- [1 2 1 2]
 
 ;; select by: keeps its reading: the one value counted once
 (at (select {r: (count (if (> (sum v) 5) (do (set n (+ n 1)) v) 0)) from: t by: k}) 'r) -- [1 2]

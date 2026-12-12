@@ -3778,12 +3778,13 @@ compile_if_mix(ray_graph_t* g, ray_t** a, int64_t nargs, ray_op_t* r, uint32_t t
     if (!expr_one_value(a[0], g->table, 0)) return r;
     /* Under an update by: the graph reads one group's rows, where the
      * condition is one value: it takes its arm, as the group's direct call
-     * does (#2162).  A text `if` the planner made keeps its answer, and so
-     * does an output that reads a local bound from the whole table's rows,
+     * does (#2162), a text `if` the planner made over a symbol or string
+     * arm beside a number among them, which exec_if would refuse (#2680).
+     * An output that reads a local bound from the whole table's rows,
      * which a group does not read from its own rows (#2240), and an `if`
      * in an arm of one whose condition is per row, which the rows of a
-     * group blend with its other arm as dev did: the refusal stays. */
-    if ((r && g_if_mix.by) || select_running_by() ||
+     * group blend with its other arm as dev did, keep the refusal. */
+    if (select_running_by() ||
         (g_if_mix.by && if_in_row_arm()) ||
         (g_if_mix.by && g_if_mix.upd_out && upd_out_reads_rows_local(g->table))) {
         if (!expr_reads_no_column(a[0], g->table)) {
