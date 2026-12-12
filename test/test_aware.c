@@ -3558,6 +3558,62 @@ static test_result_t test_grouped_grade_routes(void) {
     PASS();
 }
 
+/* The grouped select's row-aligned membership route (#2704), asserted by
+ * route: sum and count of a column's in, not-in or find in a column, and
+ * first and last of in and not-in, under by: one column with no where:,
+ * read the membership as a column (ray_query_test_members_aligned); a call
+ * alone, avg, first of find, a where: and a computed key keep the
+ * per-group pass.  Answers are those of the call written per group. */
+static test_result_t test_grouped_member_aligned_route(void) {
+    aw_eval_ok("(set n6 5000)");
+    aw_eval_ok("(set M6 (table [g k x w] (list (% (* (til n6) 48271) 700) (til n6) (% (* (til n6) 7919) 100) "
+               "(% (* (til n6) 104723) 100))))");
+    static const struct { const char* out; const char* by; bool aligned; } c[] = {
+        { "(sum (in x w))", "g", true },
+        { "(count (not-in x w))", "g", true },
+        { "(sum (find w x))", "g", true },
+        { "(first (in x w))", "g", true },
+        { "(last (not-in x w))", "g", true },
+        { "(in x w)", "g", false },
+        { "(avg (in x w))", "g", false },
+        { "(first (find w x))", "g", false },
+        { "(sum (* x w))", "g", false },
+        { "(sum (in x w))", "(+ g 0)", false },
+    };
+    for (size_t i = 0; i < sizeof c / sizeof *c; i++) {
+        char q[300], qd[800];
+        snprintf(q, sizeof q, "(select {from: M6 by: %s r: %s})", c[i].by, c[i].out);
+        uint64_t a0 = ray_query_test_members_aligned();
+        ray_t* r = aw_eval(q);
+        uint64_t aligned = ray_query_test_members_aligned() - a0;
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "%s failed", q);
+        /* the same output with its call written per group: (agg (do call)) */
+        /* avg's per-group answer is a LIST of its lazy values until #2714 */
+        if (c[i].out[1] != 'i' && c[i].out[1] != 'a') {
+            char inner[120];
+            const char* sp = strchr(c[i].out, ' ');
+            snprintf(inner, sizeof inner, "%.*s (do %s)", (int)(sp - c[i].out), c[i].out, sp + 1);
+            /* byte for byte, types and attributes too: as ser writes them */
+            snprintf(qd, sizeof qd,
+                     "(do (let a (ser %s)) (let b (ser (select {from: M6 by: %s r: %s}))) "
+                     "(if (== (count a) (count b)) (all (== a b)) false))", q, c[i].by, inner);
+            ray_t* d = aw_eval(qd);
+            bool same = d && !RAY_IS_ERR(d) && d->type == -RAY_BOOL && d->b8;
+            if (d) ray_release(d);
+            TEST_ASSERT_FMT(same, "%s: not the per-group call's answer", q);
+        }
+        ray_release(r);
+#ifdef DEBUG   /* the counter counts in debug builds */
+        TEST_ASSERT_FMT(c[i].aligned ? aligned == 1 : aligned == 0, "%s: read aligned %llu times",
+                        q, (unsigned long long)aligned);
+#else
+        (void)aligned;
+#endif
+    }
+    aw_eval_ok("(set M6 0)");
+    PASS();
+}
+
 static test_result_t test_sort_head_late_chunked(void) {
 #define AW_TKC_COLS(R) "(table [r up dn c d n f i] (list " R " " R " (- 0 " R ") (+ 7 (* 0 " R ")) (div " R " 3000) " \
     "(+ (% (* " R " 7919) 1000) (at [0 0N] (+ 0 (== 0 (% " R " 97))))) " \
@@ -7959,6 +8015,7 @@ const test_entry_t aware_entries[] = {
     { "aware/filter_only_columns", test_filter_only_columns, aw_setup, aw_teardown },
     { "aware/firstn_where_deferred", test_firstn_where_deferred, aw_setup, aw_teardown },
     { "aware/grouped_grade_routes", test_grouped_grade_routes, aw_setup, aw_teardown },
+    { "aware/grouped_member_aligned_route", test_grouped_member_aligned_route, aw_setup, aw_teardown },
     { "aware/plan_alloc_fail", test_plan_alloc_fail, aw_setup, aw_teardown },
     { "aware/filter_alloc_fail", test_filter_alloc_fail, aw_setup, aw_teardown },
     { "aware/cell_box_alloc_fail", test_cell_box_alloc_fail, aw_setup, aw_teardown },

@@ -1830,6 +1830,8 @@ void ray_query_test_part_prune(uint64_t* runs, uint64_t* pruned_parts);
 bool ray_query_test_plan_oom(void);
 /* Expressions a grouped select evaluated once per group (#1729; debug). */
 uint64_t ray_query_test_group_evals(void);
+/* outputs read as a row-aligned membership column, debug builds (#2704) */
+uint64_t ray_query_test_members_aligned(void);
 /* query.c test hook: rows of data[0, n) of `type` (BOOL, U8, I16, I32,
  * I64, DATE, TIME, TIMESTAMP) for which `x op rhs` holds, op 1..6 = == !=
  * < <= > >=; ref: through the reference widening compare instead of the
