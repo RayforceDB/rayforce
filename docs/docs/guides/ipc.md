@@ -16,6 +16,8 @@ The `-p` flag starts Rayforce in server mode, listening on the given port:
 
 The server starts, prints a listening message, and waits for connections. It also runs a REPL, so you can interact with it directly.
 
+`-p 127.0.0.1:5000` listens on one address only, `-p [::1]:5000` on an IPv6 one. `-p 0` takes a free port from the kernel and names it on stderr, `listening on *:41234`; from Rayfall, `(.sys.listeners)` reads it back.
+
 ### Connect from a Client
 
 In a second terminal, start a regular Rayforce REPL and open a connection:
@@ -374,7 +376,9 @@ The IPC layer is also accessible from C, enabling you to embed Rayforce clients 
 | `ray_ipc_send_async(handle, msg)` | Fire-and-forget send: serialize and send `msg` without waiting for a response. |
 | `ray_ipc_close(handle)` | Close the connection and free the handle. |
 | `ray_poll_set_restricted(poll, restricted)` | Make connections created afterward evaluate in restricted (read-only) mode. Call before servicing an embedded listener. |
-| `ray_ipc_listen(poll, port)` | Register a server socket on the given poll loop. Used internally by `-p` mode. |
+| `ray_ipc_listen_at(poll, host, port)` | Listen on the given poll loop, on one IPv4 or IPv6 address (`NULL`: every IPv4 interface; an IPv6 address listens on IPv6 only). Port 0 takes a free port. Returns the listener id, or -1 with `errno` set. Used by `-p` mode. |
+| `ray_poll_listener_port(poll, id)` | The port a listener is bound to (the kernel's, for port 0), or -1 for an id that is not a TCP listener. |
+| `ray_poll_listener_close(poll, id)` | Stop listening; the connections the listener accepted stay open. |
 
 An embedded read-only server can use only the public, pointer-based API:
 

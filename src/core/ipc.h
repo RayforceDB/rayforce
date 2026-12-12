@@ -200,8 +200,7 @@ void ray_ipc_set_auto_journal_eval_for_test(bool enabled);
 
 /* Register IPC listener on poll. Returns selector id or -1. */
 int64_t ray_ipc_listen(ray_poll_t* poll, uint16_t port);
-/* Bind to a specific IPv4 address; host NULL/empty means INADDR_ANY (#427). */
-int64_t ray_ipc_listen_at(ray_poll_t* poll, const char* host, uint16_t port);
+/* ray_ipc_listen_at: include/rayforce.h. */
 
 /* ===== Connection-handle API =====
  *

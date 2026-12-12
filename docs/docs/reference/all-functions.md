@@ -79,7 +79,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.repl.definition` | Where the function a named global holds was written: file, `(fn …)` span, text, and a digest of the loaded source |
 | `.repl.signature` | How a named global is called: kind, calling convention, special form, lambda parameters, documented usage; calls nothing |
 | `.sys.cmd` | Run a system command by name (`env`, `timeit`, `listen`), or else the string as a shell command, returning its exit code (128 + the signal number for a command a signal killed) |
-| `.sys.listen` | Bind an IPC listener on a TCP port |
+| `.sys.listen` | Bind an IPC listener on a TCP port (0: a free one the kernel picks); returns the listener id |
 | `.sys.trust` | Mark lambdas a restricted (`-U`) caller may run with the restriction lifted, isolated from the caller; returns its argument |
 | `.time.sleep` | Block the calling thread for `ms` milliseconds (an integer) or a timespan; returns null |
 | `.time.timer.del` | Cancel a scheduled timer by id; returns null |
@@ -346,6 +346,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.sys.gc` | Trigger GC / heap flush, returns `0`; mode `1` also releases free pages now, best effort |
 | `.sys.info` | Host and process info (cores, page size, total memory, workers, pid, hostname) |
 | `.sys.join.par.min` | Read or set the probe-side rows from which a hash join's probe goes parallel; returns the value in effect |
+| `.sys.listeners` | The process's TCP listeners as a table: `id`, the `host` address and the `port` each is bound to. Refused under `-U`, as `.sys.listen` is |
 | `.sys.mem` | Memory allocator statistics (alloc / peak / slab hits) |
 | `.sys.prof` | Last profiled query's per-step statistics as a table (opt-in via `:t`) |
 | `.sys.profile` | Per-call-site profile of Rayfall code as a table (opt-in via `.sys.profile.enable`) |

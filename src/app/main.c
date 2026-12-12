@@ -137,6 +137,7 @@ int main(int argc, char** argv) {
     int interactive = 0;
     const char* file = NULL;
     uint16_t port = 0;
+    bool serve = false;        /* -p given: port 0 takes a free port from the kernel */
     char bind_host[64] = "";   /* -p HOST:PORT bind address; empty = all interfaces */
     int n_cores = -1;      /* total execution cores; -1 = leave pool lazy */
     int timeit_init = 0;   /* -t N: enable profiler at startup */
@@ -149,7 +150,8 @@ int main(int argc, char** argv) {
 
     /* Parse args. Supported flags:
      *   -f FILE          run script file
-     *   -p PORT|HOST:PORT  IPC listen port, optionally bound to HOST
+     *   -p PORT|HOST:PORT|[V6]:PORT  IPC listen port (0: a free one),
+     *                    optionally bound to HOST
      *   -c N             total execution cores, main included (0 = auto)
      *   -t N             enable timeit at startup (N != 0 turns on)
      *   -Q N             enable query-statistics logging (N != 0 turns on)
@@ -165,32 +167,36 @@ int main(int argc, char** argv) {
             interactive = 1;
         else if (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--port") == 0) {
             /* PORT binds all interfaces; HOST:PORT confines the listener
-             * to one IPv4 address (#427).  Strict digits-only port — a
-             * silently truncated "65536x" listener is worse than exiting. */
+             * to one address, [V6]:PORT to an IPv6 one.  Strict digits-only
+             * port — a silently truncated "65536x" listener is worse than
+             * exiting.  Port 0 takes a free port from the kernel. */
             const char* parg = flag_value(argc, argv, &i, argv[i]);
             if (!parg) { ray_runtime_destroy(rt); return 2; }
-            const char* colon = strchr(parg, ':');
-            const char* pstr  = parg;
-            if (colon) {
-                size_t hlen = (size_t)(colon - parg);
-                if (hlen == 0 || hlen >= sizeof(bind_host)) {
+            const char* pstr = parg;
+            bind_host[0] = '\0';
+            if (strchr(parg, ':')) {
+                const char* h;
+                size_t hlen, rest;
+                if (!ray_sock_split_host(parg, strlen(parg), &h, &hlen, &rest) ||
+                    hlen == 0 || hlen >= sizeof(bind_host)) {
                     ray_esc_fprintf(stderr, "bad -p bind address: %s\n", parg);
                     ray_runtime_destroy(rt);
                     return 2;
                 }
-                memcpy(bind_host, parg, hlen);
+                memcpy(bind_host, h, hlen);
                 bind_host[hlen] = '\0';
-                pstr = colon + 1;
+                pstr = parg + rest;
             }
             char* endp;
             errno = 0;
             long pv = strtol(pstr, &endp, 10);
-            if (endp == pstr || *endp != '\0' || errno == ERANGE || pv <= 0 || pv > 65535) {
-                ray_esc_fprintf(stderr, "bad -p port (must be 1..65535): %s\n", parg);
+            if (endp == pstr || *endp != '\0' || errno == ERANGE || pv < 0 || pv > 65535) {
+                ray_esc_fprintf(stderr, "bad -p port (must be 0..65535): %s\n", parg);
                 ray_runtime_destroy(rt);
                 return 2;
             }
             port = (uint16_t)pv;
+            serve = true;
         }
         else if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--cores") == 0) {
             const char* flag = argv[i];
@@ -281,8 +287,11 @@ int main(int argc, char** argv) {
                 " [-u PW | -U PW] [-l BASE | -L BASE] [--log-posts N] [-m SIZE] [file.rfl] [-- app args]\n"
                 "  -f, --file FILE     run script file (or pass as a positional arg);\n"
                 "                      FILE may be a pipe or FIFO, and - is stdin\n"
-                "  -p, --port PORT     listen for IPC clients on PORT (all interfaces)\n"
-                "      --port HOST:PORT  bind the listener to HOST only (e.g. 127.0.0.1:7701)\n"
+                "  -p, --port PORT     listen for IPC clients on PORT (all interfaces);\n"
+                "                      0 takes a free port, named on stderr:\n"
+                "                      \"listening on *:PORT\"\n"
+                "      --port HOST:PORT  bind the listener to HOST only (e.g. 127.0.0.1:7701,\n"
+                "                      [::1]:7701)\n"
                 "  -c, --cores N       pool threads, main thread included (1..1023);\n"
                 "                      0 or no -c: one per CPU this process may use\n"
                 "                      (affinity mask and cgroup CPU quota; SMT\n"
@@ -406,17 +415,26 @@ int main(int argc, char** argv) {
     if (log_posts >= 0)
         ray_journal_set_posts(log_posts != 0);
 
-    /* Start IPC server if port specified */
-    if (port > 0) {
+    /* Start IPC server if port specified.  The line naming the address is
+     * printed once the socket listens, before the startup script and the
+     * poll loop: for -p 0 it is where a supervisor learns the port. */
+    char listen_addr[96] = "";
+    if (serve) {
         const char* bh = bind_host[0] ? bind_host : NULL;
-        if (poll && ray_ipc_listen_at(poll, bh, port) >= 0) {
-            ray_esc_fprintf(stderr, "listening on %s:%u\n", bh ? bh : "*", port);
+        bool v6 = bh && strchr(bh, ':');
+        int64_t lid = poll ? ray_ipc_listen_at(poll, bh, port) : -1;
+        if (lid >= 0) {
+            snprintf(listen_addr, sizeof listen_addr, v6 ? "[%s]:%d" : "%s:%d",
+                     bh ? bh : "*", ray_poll_listener_port(poll, lid));
+            ray_esc_fprintf(stderr, "listening on %s\n", listen_addr);
+            fflush(stderr);
         } else {
             /* The process was asked to serve.  Carrying on would run the
              * script and exit 0 (or sit on its timers) with no listener,
              * and a supervisor would learn of it from the first client's
              * ECONNREFUSED.  Fail like every other server does. */
-            ray_esc_fprintf(stderr, "failed to listen on %s:%u: %s\n",
+            ray_esc_fprintf(stderr, v6 ? "failed to listen on [%s]:%u: %s\n"
+                                       : "failed to listen on %s:%u: %s\n",
                     bh ? bh : "*", port, strerror(errno));
             rc = 1;
             goto done;
@@ -433,12 +451,12 @@ int main(int argc, char** argv) {
          * fires.  Non-interactively, a script that fails to parse or
          * evaluate is fatal; the listener goes down with the process.
          * With -i the REPL stays up for the user to look around. */
-        if (rc != 0 && !interactive && port > 0) {
-            ray_esc_fprintf(stderr, "startup script %s failed; closing listener on %s:%u and exiting\n",
-                    file, bind_host[0] ? bind_host : "*", port);
+        if (rc != 0 && !interactive && serve) {
+            ray_esc_fprintf(stderr, "startup script %s failed; closing listener on %s and exiting\n",
+                    file, listen_addr);
             goto done;
         }
-        if (!interactive && !(port > 0)) {
+        if (!interactive && !serve) {
             /* A script that armed timers means to run them: stay until
              * they are spent (a one-shot fires once, a periodic one until
              * the script ends the process).  Nothing else keeps a script
@@ -464,7 +482,7 @@ int main(int argc, char** argv) {
      * piped". */
     bool stdin_tty  = isatty(STDIN_FILENO);
     bool stdout_tty = isatty(STDOUT_FILENO);
-    bool server_only = poll && port > 0 && !file && !interactive
+    bool server_only = poll && serve && !file && !interactive
                        && !stdin_tty && !stdout_tty;
 
     if (server_only) {
@@ -492,7 +510,7 @@ int main(int argc, char** argv) {
         if (repl) {
             ray_repl_run(repl);
             ray_repl_destroy(repl);
-        } else if (poll && port > 0) {
+        } else if (poll && serve) {
             /* REPL create failed (OOM etc.) — fall back to pure poll. */
             ray_poll_run(poll);
         }
