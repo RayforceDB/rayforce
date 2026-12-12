@@ -2492,9 +2492,12 @@ enum { QH_DO = 1, QH_RUN, QH_IFCOL, QH_HA, QH_BY_KEY,
        QH_SEG = 8,
        /* the lambdas a query's `do` writes in its last form, each with
         * the names of the do's `let`s it may read (hoist_note_fns) */
-       QH_LETS = 9 };
+       QH_LETS = 9,
+       /* a membership of two columns under by: made a row-aligned column
+        * (select_members_aligned, #2704) */
+       QH_GM = 10 };
 #define QH_SPAN ((int64_t)1 << 24)
-_Static_assert((QH_LETS + 1) * QH_SPAN <= RAY_SYM_PRIVATE_HI - RAY_SYM_PRIVATE_LO,
+_Static_assert((QH_GM + 1) * QH_SPAN <= RAY_SYM_PRIVATE_HI - RAY_SYM_PRIVATE_LO,
                "the hidden kinds' ranges stay inside the private ids");
 static inline int64_t query_hidden_id(int kind, int64_t k) {
     return ray_sym_private((int64_t)kind * QH_SPAN + (k & (QH_SPAN - 1)));
@@ -21502,6 +21505,18 @@ static inline void query_group_eval_note(void) {
 #endif
 }
 
+/* Test hook (#2704): outputs a grouped select reads as a row-aligned
+ * membership column (select_members_aligned), counted in debug builds. */
+static _Atomic(uint64_t) g_query_members_aligned;
+uint64_t ray_query_test_members_aligned(void) {
+    return atomic_load_explicit(&g_query_members_aligned, memory_order_relaxed);
+}
+static inline void query_members_aligned_note(void) {
+#ifdef DEBUG
+    atomic_fetch_add_explicit(&g_query_members_aligned, 1, memory_order_relaxed);
+#endif
+}
+
 /* An error a query over no rows raises as the same query over rows does
  * (#2052): one found from the expression and the types of its columns.  A
  * domain, length or limit error comes from the values, so no rows do not
@@ -23060,6 +23075,414 @@ static ray_t* member_per_group(ray_t* expr, ray_t* tbl, const int64_t* idx_buf, 
     scratch_free(hhdr);
     scratch_free(ihdr);
     return result;
+}
+
+/* ── by: memberships of two columns as row-aligned columns (#2704) ──
+ *
+ * Under by: one key column and no where:, (in x w), (not-in x w) and
+ * (find w x) of two columns (gm_call) under an aggregate gm_agg_aligned
+ * keeps are each made the column whose row r holds x[r]
+ * tested against the w rows of r's group, keyed by (group, value), or for
+ * find the position of the first such row among the group's rows.  The
+ * query then reads that column under a hidden name, so an aggregate over
+ * it takes the grouped aggregate route, with no per-group row lists, and
+ * each group reads what member_per_group gives it. */
+
+/* The codes of column `c`'s n cells as gm_group keys them (an I64 column's
+ * own data, else written into *hdr's scratch); *nullc the code of the
+ * type's null, *has_null whether the type has one. */
+static const uint64_t* gm_codes(ray_t* c, int64_t n, ray_t** hdr, uint64_t* nullc, bool* has_null) {
+    const void* d = ray_data(c);
+    *has_null = true;
+    switch (c->type) {
+    case RAY_I64: case RAY_TIMESTAMP: *nullc = (uint64_t)NULL_I64; return (const uint64_t*)d;
+    case RAY_BOOL: case RAY_U8: *has_null = false; *nullc = 0; break;
+    case RAY_I16: *nullc = (uint64_t)(int64_t)NULL_I16; break;
+    case RAY_I32: case RAY_DATE: case RAY_TIME: *nullc = (uint64_t)(int64_t)NULL_I32; break;
+    case RAY_F64: *nullc = gm_key_f64(NAN); break;
+    default: *nullc = 0; break;   /* RAY_SYM: id 0 */
+    }
+    uint64_t* o = (uint64_t*)scratch_alloc(hdr, (size_t)(n > 0 ? n : 1) * sizeof(uint64_t));
+    if (!o) return NULL;
+    switch (c->type) {
+    case RAY_BOOL: case RAY_U8:
+        for (int64_t r = 0; r < n; r++) o[r] = ((const uint8_t*)d)[r];
+        break;
+    case RAY_I16:
+        for (int64_t r = 0; r < n; r++) o[r] = (uint64_t)(int64_t)((const int16_t*)d)[r];
+        break;
+    case RAY_I32: case RAY_DATE: case RAY_TIME:
+        for (int64_t r = 0; r < n; r++) o[r] = (uint64_t)(int64_t)((const int32_t*)d)[r];
+        break;
+    case RAY_F64:
+        for (int64_t r = 0; r < n; r++) o[r] = gm_key_f64(((const double*)d)[r]);
+        break;
+    default:
+        for (int64_t r = 0; r < n; r++) o[r] = (uint64_t)sym_cell_runtime_id(c, r);
+        break;
+    }
+    return o;
+}
+
+/* The signed range of n codes: false when there are none. */
+static bool gm_code_range(const uint64_t* k, int64_t n, int64_t* lo, int64_t* hi) {
+    int64_t a = INT64_MAX, b = INT64_MIN;
+    for (int64_t r = 0; r < n; r++) { int64_t v = (int64_t)k[r]; a = v < a ? v : a; b = v > b ? v : b; }
+    *lo = a; *hi = b;
+    return n > 0;
+}
+
+/* Each row's group, 0 .. *ng - 1, from the key codes `k`: the code less the
+ * least for a range not much wider than the rows, else numbered in a hash
+ * of the codes.  NULL when out of memory. */
+static uint32_t* gm_gids(const uint64_t* k, int64_t n, int64_t* ng, ray_t** hdr) {
+    uint32_t* g = (uint32_t*)scratch_alloc(hdr, (size_t)n * sizeof(uint32_t));
+    if (!g) return NULL;
+    int64_t lo, hi;
+    gm_code_range(k, n, &lo, &hi);
+    uint64_t width = (uint64_t)hi - (uint64_t)lo;
+    if (width < 4 * (uint64_t)n + 1024 && width < UINT32_MAX) {
+        for (int64_t r = 0; r < n; r++) g[r] = (uint32_t)(k[r] - (uint64_t)lo);
+        *ng = (int64_t)width + 1;
+        return g;
+    }
+    uint64_t cap = 16;
+    while (cap < 2 * (uint64_t)n) cap <<= 1;
+    ray_t* th = NULL;
+    uint64_t* tk = (uint64_t*)scratch_alloc(&th, (size_t)cap * (sizeof(uint64_t) + sizeof(uint32_t)));
+    if (!tk) { scratch_free(*hdr); *hdr = NULL; return NULL; }
+    uint32_t* tg = (uint32_t*)(tk + cap);   /* the group + 1, 0 empty */
+    memset(tg, 0, (size_t)cap * sizeof(uint32_t));
+    uint64_t mask = cap - 1;
+    uint32_t next = 0;
+    for (int64_t r = 0; r < n; r++) {
+        uint64_t s = gm_hash(k[r]) & mask;
+        while (tg[s] && tk[s] != k[r]) s = (s + 1) & mask;
+        if (!tg[s]) { tk[s] = k[r]; tg[s] = ++next; }
+        g[r] = tg[s] - 1;
+    }
+    scratch_free(th);
+    *ng = next;
+    return g;
+}
+
+/* The row-aligned column of the membership `kind` of x in w (gm_call),
+ * each row tested against its group's rows (`g`, `ng` groups): BOOL for in
+ * and not-in, I64 for find, a miss null.  NULL when out of memory. */
+static ray_t* gm_row_col(int kind, ray_t* x, ray_t* w, const uint32_t* g, int64_t ng, int64_t n) {
+    ray_t *xh = NULL, *wh = NULL, *th = NULL;
+    uint64_t xnull, wnull;
+    bool xhas, whas;
+    const uint64_t* xc = gm_codes(x, n, &xh, &xnull, &xhas);
+    const uint64_t* wc = xc ? gm_codes(w, n, &wh, &wnull, &whas) : NULL;
+    ray_t* out = wc ? ray_vec_new(kind == 2 ? RAY_I64 : RAY_BOOL, n) : NULL;
+    if (!out || RAY_IS_ERR(out)) {
+        if (out) ray_error_free(out);
+        scratch_free(xh); scratch_free(wh);
+        return NULL;
+    }
+    out->len = n;
+    int64_t* pos = kind == 2 ? (int64_t*)ray_data(out) : NULL;
+    uint8_t* hitv = kind == 2 ? NULL : (uint8_t*)ray_data(out);
+    bool find = kind == 2, miss = false;
+    /* find: each row's place among its group's rows */
+    int64_t* rank = NULL;
+    if (find) {
+        rank = (int64_t*)scratch_alloc(&th, (size_t)(ng > 0 ? ng : 1) * sizeof(int64_t));
+        if (!rank) goto oom;
+        memset(rank, 0, (size_t)ng * sizeof(int64_t));
+    }
+    int64_t wlo, whi;
+    gm_code_range(wc, n, &wlo, &whi);
+    uint64_t wspan = (uint64_t)whi - (uint64_t)wlo + 1;
+    /* dense: a bit (in) or a position (find) per (group, value) */
+    uint64_t room = find ? 2 * (uint64_t)n + 1024 : 64 * (uint64_t)n + 4096;
+    if (wspan != 0 && wspan <= room && (uint64_t)ng <= room / wspan) {
+        uint64_t cells = (uint64_t)ng * wspan;
+        ray_t* dh = NULL;
+        if (find) {
+            int32_t* p = (int32_t*)scratch_alloc(&dh, (size_t)cells * sizeof(int32_t));
+            if (!p) goto oom;
+            memset(p, 0xff, (size_t)cells * sizeof(int32_t));
+            for (int64_t r = 0; r < n; r++) {
+                uint64_t c = (uint64_t)g[r] * wspan + (wc[r] - (uint64_t)wlo);
+                int64_t j = rank[g[r]]++;
+                if (p[c] < 0) p[c] = (int32_t)j;
+            }
+            for (int64_t r = 0; r < n; r++) {
+                uint64_t d = xc[r] - (uint64_t)wlo;
+                int32_t j = d < wspan ? p[(uint64_t)g[r] * wspan + d] : -1;
+                pos[r] = j >= 0 ? j : NULL_I64;
+                miss |= j < 0;
+            }
+        } else {
+            uint64_t* b = (uint64_t*)scratch_alloc(&dh, (size_t)((cells + 63) / 64) * sizeof(uint64_t));
+            if (!b) goto oom;
+            memset(b, 0, (size_t)((cells + 63) / 64) * sizeof(uint64_t));
+            for (int64_t r = 0; r < n; r++) {
+                uint64_t c = (uint64_t)g[r] * wspan + (wc[r] - (uint64_t)wlo);
+                b[c >> 6] |= (uint64_t)1 << (c & 63);
+            }
+            bool notin = kind == 1;
+            for (int64_t r = 0; r < n; r++) {
+                uint64_t d = xc[r] - (uint64_t)wlo;
+                uint64_t c = (uint64_t)g[r] * wspan + d;
+                bool hit = d < wspan && ((b[c >> 6] >> (c & 63)) & 1);
+                hitv[r] = (uint8_t)(!(xhas && xc[r] == xnull) && hit != notin);   /* a null is in no set, nor not in one (#2283) */
+            }
+        }
+        scratch_free(dh);
+    } else if (wspan != 0 && (uint64_t)ng < (uint64_t)UINT32_MAX / wspan && (uint64_t)n <= ((uint64_t)1 << 30)) {
+        /* (more rows take the 64-bit branch: its table of 2n slots and more
+         * would not fit a 32-bit index) */
+        /* a hash of (group, value) packed in 32 bits, group * span + the
+         * value's offset in w's range + 1; 0 empty, which no pair packs to */
+        int bits = 4;
+        while (((uint64_t)1 << bits) < 2 * (uint64_t)n) bits++;
+        uint32_t cap = (uint32_t)1 << bits, mask = cap - 1;
+        uint32_t span = (uint32_t)wspan;
+        ray_t* hh = NULL;
+        uint32_t* hk = (uint32_t*)scratch_calloc(&hh, (size_t)cap * sizeof(uint32_t) * (find ? 2 : 1));
+        if (!hk) goto oom;
+        uint32_t* hp = hk + cap;   /* find: the place */
+#define GM_SLOT32(key) ((uint32_t)((key) * 0x9e3779b1u) >> (32 - bits))
+        if (find) {
+            for (int64_t r = 0; r < n; r++) {
+                uint32_t key = g[r] * span + (uint32_t)(wc[r] - (uint64_t)wlo) + 1;
+                uint32_t sl = GM_SLOT32(key);
+                while (hk[sl] && hk[sl] != key) sl = (sl + 1) & mask;
+                uint32_t j = (uint32_t)rank[g[r]]++;
+                if (!hk[sl]) { hk[sl] = key; hp[sl] = j; }
+            }
+            for (int64_t r = 0; r < n; r++) {
+                uint64_t d = xc[r] - (uint64_t)wlo;
+                int64_t v = NULL_I64;
+                if (d < wspan) {
+                    uint32_t key = g[r] * span + (uint32_t)d + 1;
+                    uint32_t sl = GM_SLOT32(key);
+                    while (hk[sl] && hk[sl] != key) sl = (sl + 1) & mask;
+                    if (hk[sl]) v = hp[sl];
+                }
+                pos[r] = v;
+                miss |= v == NULL_I64;
+            }
+        } else {
+            for (int64_t r = 0; r < n; r++) {
+                uint32_t key = g[r] * span + (uint32_t)(wc[r] - (uint64_t)wlo) + 1;
+                uint32_t sl = GM_SLOT32(key);
+                while (hk[sl] && hk[sl] != key) sl = (sl + 1) & mask;
+                hk[sl] = key;
+            }
+            /* a null is in no set, nor not in one (#2283): read only when
+             * its code falls in w's range or the call is a not-in */
+            bool notin = kind == 1, nullck = xhas && (notin || xnull - (uint64_t)wlo < wspan);
+            for (int64_t r = 0; r < n; r++) {
+                uint64_t d = xc[r] - (uint64_t)wlo;
+                bool hit = false;
+                if (d < wspan) {
+                    uint32_t key = g[r] * span + (uint32_t)d + 1;
+                    uint32_t sl = GM_SLOT32(key);
+                    while (hk[sl] && hk[sl] != key) sl = (sl + 1) & mask;
+                    hit = hk[sl] != 0;
+                }
+                hitv[r] = (uint8_t)(hit != notin);
+            }
+            if (nullck)
+                for (int64_t r = 0; r < n; r++) hitv[r] &= (uint8_t)(xc[r] != xnull);
+        }
+#undef GM_SLOT32
+        scratch_free(hh);
+    } else if (wspan != 0 && wspan <= ((uint64_t)1 << 32) && ng <= ((int64_t)1 << 31)) {
+        /* a hash of (group, value) packed in one word, the value as its
+         * offset in w's range; UINT64_MAX empty, which no pair packs to */
+        int bits = 4;
+        while (((uint64_t)1 << bits) < 2 * (uint64_t)n) bits++;
+        uint64_t cap = (uint64_t)1 << bits, mask = cap - 1;
+        ray_t* hh = NULL;
+        uint64_t* hk = (uint64_t*)scratch_alloc(&hh, (size_t)cap * (sizeof(uint64_t) + (find ? sizeof(uint32_t) : 0)));
+        if (!hk) goto oom;
+        uint32_t* hp = (uint32_t*)(hk + cap);   /* find: the place */
+        memset(hk, 0xff, (size_t)cap * sizeof(uint64_t));
+#define GM_PACK_SLOT(key) ((((key) * 0x9e3779b97f4a7c15ULL) >> (64 - bits)) & mask)
+        for (int64_t r = 0; r < n; r++) {
+            uint64_t key = ((uint64_t)g[r] << 32) | (wc[r] - (uint64_t)wlo);
+            uint64_t sl = GM_PACK_SLOT(key);
+            while (hk[sl] != UINT64_MAX && hk[sl] != key) sl = (sl + 1) & mask;
+            if (find) {
+                int64_t j = rank[g[r]]++;
+                if (hk[sl] == UINT64_MAX) hp[sl] = (uint32_t)j;
+            }
+            hk[sl] = key;
+        }
+        bool notin = kind == 1;
+        for (int64_t r = 0; r < n; r++) {
+            uint64_t d = xc[r] - (uint64_t)wlo;
+            bool hit = false;
+            uint64_t sl = 0;
+            if (d < wspan) {
+                uint64_t key = ((uint64_t)g[r] << 32) | d;
+                sl = GM_PACK_SLOT(key);
+                while (hk[sl] != UINT64_MAX && hk[sl] != key) sl = (sl + 1) & mask;
+                hit = hk[sl] == key;
+            }
+            if (find) { pos[r] = hit ? (int64_t)hp[sl] : NULL_I64; miss |= !hit; }
+            else hitv[r] = (uint8_t)(!(xhas && xc[r] == xnull) && hit != notin);
+        }
+#undef GM_PACK_SLOT
+        scratch_free(hh);
+    } else {
+        /* a hash of (group, value): the first row's place for find */
+        uint64_t cap = 16;
+        while (cap < 2 * (uint64_t)n) cap <<= 1;
+        uint64_t mask = cap - 1;
+        ray_t* hh = NULL;
+        uint64_t* hk = (uint64_t*)scratch_alloc(&hh, (size_t)cap * (sizeof(uint64_t) + 2 * sizeof(uint32_t)));
+        if (!hk) goto oom;
+        uint32_t* hg = (uint32_t*)(hk + cap);   /* the group + 1, 0 empty */
+        uint32_t* hp = hg + cap;                /* find: the place */
+        memset(hg, 0, (size_t)cap * sizeof(uint32_t));
+        for (int64_t r = 0; r < n; r++) {
+            uint64_t k = wc[r];
+            uint32_t gg = g[r] + 1;
+            uint64_t s = gm_hash(k ^ ((uint64_t)gg * 0x9e3779b97f4a7c15ULL)) & mask;
+            while (hg[s] && (hg[s] != gg || hk[s] != k)) s = (s + 1) & mask;
+            int64_t j = find ? rank[g[r]]++ : 0;
+            if (!hg[s]) { hg[s] = gg; hk[s] = k; hp[s] = (uint32_t)j; }
+        }
+        bool notin = kind == 1;
+        for (int64_t r = 0; r < n; r++) {
+            uint64_t k = xc[r];
+            uint32_t gg = g[r] + 1;
+            uint64_t s = gm_hash(k ^ ((uint64_t)gg * 0x9e3779b97f4a7c15ULL)) & mask;
+            while (hg[s] && (hg[s] != gg || hk[s] != k)) s = (s + 1) & mask;
+            bool hit = hg[s] != 0;
+            if (find) { pos[r] = hit ? (int64_t)hp[s] : NULL_I64; miss |= !hit; }
+            else hitv[r] = (uint8_t)(!(xhas && k == xnull) && hit != notin);
+        }
+        scratch_free(hh);
+    }
+    if (miss) out->attrs |= RAY_ATTR_HAS_NULLS;   /* as find marks its misses */
+    scratch_free(th); scratch_free(xh); scratch_free(wh);
+    return out;
+oom:
+    ray_release(out);
+    scratch_free(th); scratch_free(xh); scratch_free(wh);
+    return NULL;
+}
+
+/* The aggregates whose call on a group's cell the grouped route over the
+ * row-aligned column answers alike: sum and count, and first and last of
+ * in and not-in, which hold no null (the grouped first and last of find's
+ * column would pass over its misses). */
+static bool gm_agg_aligned(ray_unary_fn f, int kind) {
+    return f == ray_sum_fn || f == ray_count_fn || (kind != 2 && (f == ray_first_fn || f == ray_last_fn));
+}
+
+/* Does an output or clause name of `dict` other than from:, where: and by:
+ * bind `id`, which a later output would read for the column? */
+static bool gm_name_bound(ray_t* keys, int64_t id) {
+    for (int64_t i = 0; i < keys->len; i++)
+        if (sym_cell_runtime_id(keys, i) == id) return true;
+    return false;
+}
+
+/* Is `e` shaped as (agg (f a b)), with no name looked up? */
+static inline bool gm_agg_shape(ray_t* e) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2) return false;
+    ray_t* call = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+    return call && call->type == RAY_LIST && !(call->attrs & ATTR_QUOTED) && call->len == 3;
+}
+
+/* The query `dict` over `tbl`, grouped by one column with no where:, with
+ * each output that is an aggregate of such a membership reading
+ * its row-aligned column (gm_row_col) under a hidden name; NULL when no
+ * output is one, or the key or the table is of a shape this does not
+ * read (member_per_group then answers per group). */
+static __attribute__((noinline)) ray_t* select_members_aligned(ray_t* dict, ray_t* tbl, ray_t* by) {
+    if (!by || by->type != -RAY_SYM || (by->attrs & ATTR_QUOTED)) return NULL;
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
+    bool any = false;
+    for (int64_t i = 0; i < vals->len && !any; i++) any = gm_agg_shape(((ray_t**)ray_data(vals))[i]);
+    if (!any || ray_env_has_lexical_local(by->i64)) return NULL;
+    int64_t n = ray_table_nrows(tbl);
+    if (n < 1 || n >= ((int64_t)1 << 31)) return NULL;
+    const int64_t* rid = select_clause_ids();
+    ray_t* out_tbl = NULL;
+    ray_t* engine = NULL;
+    ray_t* gh = NULL;
+    uint32_t* g = NULL;
+    int64_t ng = 0, next = 0;
+    for (int64_t i = 0; i < vals->len; i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (select_clause_key(rid, kid)) continue;
+        ray_t* e = ((ray_t**)ray_data(vals))[i];
+        /* the shape first; a call alone keeps member_per_group, which
+         * gives its cells for less */
+        if (!gm_agg_shape(e)) continue;
+        ray_t* call = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+        int kind;
+        ray_t *x, *w;
+        ray_unary_fn f = gm_agg(e, tbl);
+        if (!f || !gm_call(call, tbl, &kind, &x, &w) || !gm_agg_aligned(f, kind)) continue;
+        ray_t* agg_h = ((ray_t**)ray_data(e))[0];
+        /* an output named like a column it reads, or the key, reads that
+         * output under by: */
+        bool bound = gm_name_bound(keys, by->i64);
+        for (int64_t a = 1; a < call->len && !bound; a++) {
+            ray_t* v = ((ray_t**)ray_data(call))[a];
+            bound = v && v->type == -RAY_SYM && gm_name_bound(keys, v->i64);
+        }
+        if (bound) continue;
+        if (!g) {
+            ray_t* kc = ray_table_col(tbl, by->i64);
+            if (!kc || RAY_IS_ERR(kc) || !ray_is_vec(kc) || kc->len != n || kc->type == RAY_F64 || !gm_key_type(kc->type))
+                break;
+            ray_t* kh = NULL;
+            uint64_t kn;
+            bool khas;
+            const uint64_t* kcodes = gm_codes(kc, n, &kh, &kn, &khas);
+            g = kcodes ? gm_gids(kcodes, n, &ng, &gh) : NULL;
+            scratch_free(kh);
+            if (!g) { if (engine) ray_release(engine); if (out_tbl) ray_release(out_tbl); return ray_error("oom", NULL); }
+        }
+        ray_t* col = gm_row_col(kind, x, w, g, ng, n);
+        if (!col) { scratch_free(gh); if (engine) ray_release(engine); if (out_tbl) ray_release(out_tbl); return ray_error("oom", NULL); }
+        int64_t sym = -1;
+        while (sym < 0) {
+            /* a hidden name (query_hidden_id), no name a program has */
+            int64_t cand = query_hidden_id(QH_GM, next++);
+            if (!tbl_has_col(tbl, cand)) sym = cand;
+        }
+        if (!out_tbl) { ray_retain(tbl); out_tbl = tbl; }
+        out_tbl = ray_table_add_col(out_tbl, sym, col);
+        ray_release(col);
+        ray_t* ref = out_tbl && !RAY_IS_ERR(out_tbl) ? ray_sym(sym) : NULL;
+        ray_t* ne = ref;   /* (agg ref) */
+        if (ref && !RAY_IS_ERR(ref)) {
+            ne = ray_list_new(2);
+            if (ne && !RAY_IS_ERR(ne)) ne = ray_list_append(ne, agg_h);
+            if (ne && !RAY_IS_ERR(ne)) ne = ray_list_append(ne, ref);
+            ray_release(ref);
+        }
+        if (!ne || RAY_IS_ERR(ne)) {
+            scratch_free(gh);
+            if (engine) ray_release(engine);
+            if (out_tbl && !RAY_IS_ERR(out_tbl)) ray_release(out_tbl);
+            return ne && RAY_IS_ERR(ne) ? ne : (out_tbl && RAY_IS_ERR(out_tbl) ? out_tbl : ray_error("oom", NULL));
+        }
+        if (!engine) { engine = dict; ray_retain(engine); }
+        engine = named_heads_upsert(engine, kid, ne);   /* consumes engine */
+        ray_release(ne);
+        if (!engine || RAY_IS_ERR(engine)) { scratch_free(gh); ray_release(out_tbl); return engine ? engine : ray_error("oom", NULL); }
+        query_members_aligned_note();
+    }
+    scratch_free(gh);
+    if (!engine) { if (out_tbl) ray_release(out_tbl); return NULL; }
+    engine = named_heads_upsert(engine, rid[0], out_tbl);
+    ray_release(out_tbl);
+    return engine ? engine : ray_error("oom", NULL);
 }
 
 static ray_t* nonagg_eval_per_group_buf(ray_t* expr, ray_t* tbl,
@@ -30430,6 +30853,7 @@ enum {
     SELECT_NO_USER_FN          = 8192, /* no clause calls a user function: no closure to look for (#2202) */
     SELECT_ROW_VECS_COLS       = 16384, /* the fallback's vectors read as rows made columns (#2443) */
     SELECT_PROJ_VECS_FOLDED    = 32768, /* computed vectors as long as the table written in place (#2643) */
+    SELECT_MEMBERS_ALIGNED     = 65536, /* by: memberships of two columns made row-aligned columns (#2704) */
 };
 /* Each flag is one bit of its own: as many disjoint flags as low bits they
  * fill.  A new flag is added to both sums. */
@@ -30437,14 +30861,16 @@ _Static_assert((SELECT_ALIASES_RESOLVED + SELECT_COLUMN_FREE_PLANNED + SELECT_RU
                 + SELECT_FREE_VECS_PLANNED + SELECT_NO_PRUNE + SELECT_HEADS_NAMED
                 + SELECT_CAST_BOUNDS_FOLDED + SELECT_SCALAR_AGGS_SPLIT + SELECT_COUNT_ATOMS
                 + SELECT_IN_ATOMS + SELECT_AGG_ATOMS_FOLDED + SELECT_IN_BY + SELECT_IF_TWINS
-                + SELECT_NO_USER_FN + SELECT_ROW_VECS_COLS + SELECT_PROJ_VECS_FOLDED) ==
-               (1 << 16) - 1 &&
+                + SELECT_NO_USER_FN + SELECT_ROW_VECS_COLS + SELECT_PROJ_VECS_FOLDED
+                + SELECT_MEMBERS_ALIGNED) ==
+               (1 << 17) - 1 &&
                (SELECT_ALIASES_RESOLVED | SELECT_COLUMN_FREE_PLANNED | SELECT_RUNNING_PLANNED
                 | SELECT_FREE_VECS_PLANNED | SELECT_NO_PRUNE | SELECT_HEADS_NAMED
                 | SELECT_CAST_BOUNDS_FOLDED | SELECT_SCALAR_AGGS_SPLIT | SELECT_COUNT_ATOMS
                 | SELECT_IN_ATOMS | SELECT_AGG_ATOMS_FOLDED | SELECT_IN_BY | SELECT_IF_TWINS
-                | SELECT_NO_USER_FN | SELECT_ROW_VECS_COLS | SELECT_PROJ_VECS_FOLDED) ==
-               (1 << 16) - 1,
+                | SELECT_NO_USER_FN | SELECT_ROW_VECS_COLS | SELECT_PROJ_VECS_FOLDED
+                | SELECT_MEMBERS_ALIGNED) ==
+               (1 << 17) - 1,
                "select: two plan flags share a bit, or one is not a single bit");
 static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan);
 ray_t* ray_update(ray_t** args, int64_t n);
@@ -54692,6 +55118,19 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
         }
     }
 
+
+    /* Under by: one column, an aggregate of a membership of two columns
+     * reads it as a row-aligned column (#2704). */
+    if (by_expr && !where_expr && !(plan & SELECT_MEMBERS_ALIGNED)) {
+        ray_t* engine = select_members_aligned(dict, tbl, by_expr);
+        if (engine) {
+            ray_release(tbl);
+            if (RAY_IS_ERR(engine)) return engine;
+            ray_t* r = ray_select_impl(&engine, 1, plan | SELECT_MEMBERS_ALIGNED);
+            ray_release(engine);
+            return r;
+        }
+    }
 
     /* A computed head giving a function is its named call (#1815). */
     if (qt_seen & QT_LIST_HEAD) {

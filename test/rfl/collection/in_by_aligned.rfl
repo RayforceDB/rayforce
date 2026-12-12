@@ -1,0 +1,90 @@
+;; Under by: one column and no where:, sum and count of (in x w),
+;; (not-in x w) and (find w x) of two columns, and first and last of in and
+;; not-in, read the membership as a row-aligned column, each row tested
+;; against its own group's rows (#2704).  Each group's answer is the direct
+;; call over the group's rows, as the per-group route gives it (#2683),
+;; whichever table keys (group, value): a bit per pair, a hash of the pair
+;; in 32 or 64 bits, or of a value that holds a null.
+
+(set GX (fn [T k] (at (select {from: T where: (== g k)}) 'x)))
+(set GW (fn [T k] (at (select {from: T where: (== g k)}) 'w)))
+(set Gsin (fn [T ks] (map (fn [k] (sum (in (GX T k) (GW T k)))) ks)))
+(set Gsnot (fn [T ks] (map (fn [k] (sum (not-in (GX T k) (GW T k)))) ks)))
+(set Gsfind (fn [T ks] (map (fn [k] (sum (find (GW T k) (GX T k)))) ks)))
+(set Gcfind (fn [T ks] (map (fn [k] (count (find (GW T k) (GX T k)))) ks)))
+(set Gfin (fn [T ks] (map (fn [k] (first (in (GX T k) (GW T k)))) ks)))
+(set Glnot (fn [T ks] (map (fn [k] (last (not-in (GX T k) (GW T k)))) ks)))
+(set H2 (fn [a b] (let c b) (in a c)))
+(set N 3000)
+
+;; ─── a bit per (group, value): 1500 groups over 50 values ───────────────
+(set T1 (table [g x w] (list (% (* (til N) 48271) 1500) (% (* (til N) 7919) 50) (% (* (til N) 104723) 50))))
+(set R1 (select {a: (sum (in x w)) b: (sum (not-in x w)) c: (sum (find w x)) d: (count (find w x)) e: (first (in x w)) f: (last (not-in x w)) h: (sum (H2 x w)) from: T1 by: g}))
+(at R1 'a) -- (Gsin T1 (at R1 'g))
+(at R1 'b) -- (Gsnot T1 (at R1 'g))
+(at R1 'c) -- (Gsfind T1 (at R1 'g))
+(at R1 'd) -- (Gcfind T1 (at R1 'g))
+(at R1 'e) -- (Gfin T1 (at R1 'g))
+(at R1 'f) -- (Glnot T1 (at R1 'g))
+(at R1 'h) -- (at R1 'a)
+
+;; ─── a 32-bit hash of the pair: 1500 groups over 1000 values ────────────
+(set T2 (table [g x w] (list (% (* (til N) 48271) 1500) (% (* (til N) 7919) 1000) (% (* (til N) 104723) 1000))))
+(set R2 (select {a: (sum (in x w)) b: (sum (not-in x w)) c: (sum (find w x)) e: (first (in x w)) from: T2 by: g}))
+(at R2 'a) -- (Gsin T2 (at R2 'g))
+(at R2 'b) -- (Gsnot T2 (at R2 'g))
+(at R2 'c) -- (Gsfind T2 (at R2 'g))
+(at R2 'e) -- (Gfin T2 (at R2 'g))
+
+;; ─── a 64-bit hash: values a million apart ──────────────────────────────
+(set T3 (table [g x w] (list (% (* (til N) 48271) 300) (* 1000000 (% (* (til N) 7919) 40)) (* 1000000 (% (* (til N) 104723) 40)))))
+(set R3 (select {a: (sum (in x w)) c: (sum (find w x)) from: T3 by: g}))
+(at R3 'a) -- (Gsin T3 (at R3 'g))
+(at R3 'c) -- (Gsfind T3 (at R3 'g))
+
+;; ─── a set holding a null, and a needle that is one ─────────────────────
+;; in a query a null is in no set, nor not in one (#2283): each group's
+;; answer is the call written per group, (do (in x w))
+(set T4 (table [g x w] (list (% (* (til N) 48271) 700) (concat [0Nl 0Nl] (% (* (til (- N 2)) 7919) 30)) (concat [0Nl] (% (* (til (- N 1)) 104723) 30)))))
+(set R4 (select {a: (sum (in x w)) b: (sum (not-in x w)) c: (sum (find w x)) from: T4 by: g}))
+(set D4 (select {a: (sum (do (in x w))) b: (sum (do (not-in x w))) c: (sum (do (find w x))) from: T4 by: g}))
+(at R4 'a) -- (at D4 'a)
+(at R4 'b) -- (at D4 'b)
+(at R4 'c) -- (at D4 'c)
+(at R4 'c) -- (Gsfind T4 (at R4 'g))
+;; ─── a key wider than the rows: its groups numbered through a hash ──────
+(set T5 (table [g x w] (list (* 1000000007 (% (* (til N) 48271) 200)) (% (* (til N) 7919) 25) (% (* (til N) 104723) 25))))
+(set R5 (select {a: (sum (in x w)) c: (sum (find w x)) from: T5 by: g}))
+(at R5 'a) -- (Gsin T5 (at R5 'g))
+(at R5 'c) -- (Gsfind T5 (at R5 'g))
+
+;; ─── symbols, floats and short integers, nulls among them ───────────────
+(set NZ (* -1.0 0.0))
+(set TS (table [g x w] (list ['a 'b 'a 'b 'c 'c 'a 'b] ['p 'q ' 'r 'p 'q 's ' ] ['q 'p ' 'r 'r 'q 'p 's])))
+(set TF (table [g x w] (list [1 2 1 2 3 3 1 2 3 1] (list 1.0 0.0 NZ 0Nf 2.5 2.5 3.0 0Nf 1.0 0.0) (list 0.0 NZ 1.0 0Nf 2.5 0Nf 3.0 1.0 9.0 NZ))))
+(set TH (table [g x w] (list [2024.01.01 2024.01.02 2024.01.01 2024.01.02 0Nd 0Nd] [1h 0Nh 2h 3h 4h 0Nh] [0Nh 1h 2h 2h 4h 5h])))
+(set Q (fn [T] (select {a: (sum (in x w)) b: (sum (not-in x w)) c: (sum (find w x)) d: (first (in x w)) e: (last (not-in x w)) from: T by: g})))
+(set QD (fn [T] (select {a: (sum (do (in x w))) b: (sum (do (not-in x w))) c: (sum (do (find w x))) d: (first (do (in x w))) e: (last (do (not-in x w))) from: T by: g})))
+(Q TS) -- (QD TS)
+(Q TF) -- (QD TF)
+(Q TH) -- (QD TH)
+(at (Q TS) 'c) -- (Gsfind TS ['a 'b 'c])
+(at (Q TF) 'c) -- (Gsfind TF [1 2 3])
+
+;; ─── names the query shares keep their reading ──────────────────────────
+;; an earlier output named w is that output under by:, not the column
+(at (select {w: (sum w) s: (sum (in x w)) from: T1 by: g}) 's) -- (at (select {w: (sum w) s: (sum (do (in x w))) from: T1 by: g}) 's)
+;; a let and a parameter named as a column: as the call written per group
+(do (let x 5) (at (select {s: (sum (in x w)) from: T1 by: g}) 's)) -- (do (let x 5) (at (select {s: (sum (do (in x w))) from: T1 by: g}) 's))
+((fn [w] (at (select {s: (sum (in x w)) from: T1 by: g}) 's)) 7) -- ((fn [w] (at (select {s: (sum (do (in x w))) from: T1 by: g}) 's)) 7)
+
+(set T1 0)
+(set T2 0)
+(set T3 0)
+(set T4 0)
+(set T5 0)
+(set R1 0)
+(set R2 0)
+(set R3 0)
+(set R4 0)
+(set R5 0)
