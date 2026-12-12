@@ -1,0 +1,33 @@
+;; Under by:, in, not-in and find through a let or a parameter that holds
+;; the builtin test each group's rows against the group's own rows, as the
+;; own name and a global alias do and as the direct call over the group's
+;; rows gives it (#2720).  They were evaluated over the whole table and
+;; split by group.
+(set T (table [g x w] (list [1 1 1 2 2 2] [1 2 3 1 2 3] [1 1 1 3 3 3])))
+(set F not-in)
+(at (select {s: (sum (F x w)) from: T by: g}) 's) -- [2 2]
+(do (let f not-in) (at (select {s: (sum (f x w)) from: T by: g}) 's)) -- [2 2]
+((fn [f] (at (select {s: (sum (f x w)) from: T by: g}) 's)) not-in) -- [2 2]
+(do (let f not-in) (at (select {s: (f x w) from: T by: g}) 's)) -- (list [false true true] [true true false])
+(do (let f in) (at (select {s: (f x w) from: T by: g}) 's)) -- (list [true false false] [false false true])
+(do (let f in) (at (select {s: (count (f x w)) from: T by: g where: (> x 1)}) 's)) -- [2 2]
+(do (let f in) (at (select {s: (sum (f x w)) from: T by: g where: (> x 1)}) 's)) -- [0 1]
+;; a let that rebinds another builtin's name is the function it holds
+(do (let in not-in) (at (select {s: (sum (in x w)) from: T by: g}) 's)) -- [2 2]
+(do (let not-in in) (at (select {s: (sum (not-in x w)) from: T by: g}) 's)) -- [1 1]
+(do (let in find) (at (select {s: (in w x) from: T by: g}) 's)) -- (list [0 0Nl 0Nl] [0Nl 0Nl 0])
+(do (let f find) (at (select {s: (f w x) from: T by: g}) 's)) -- (list [0 0Nl 0Nl] [0Nl 0Nl 0])
+;; update by: and a keyless select already read them so
+(do (let f not-in) (at (update {s: (f x w) from: T by: g}) 's)) -- [false true true true true false]
+(do (let f not-in) (at (select {s: (sum (f x w)) from: T}) 's)) -- [2]
+(do (let in find) (at (select {s: (first (in w x)) from: T by: g}) 's)) -- [0 0Nl]
+;; a let-bound in of a column in a column takes the own name's one pass
+;; over the groups' rows, under an aggregate and alone
+(set T2 (table [g x w] (list [1 1 2 2 3] [1 2 3 4 5] [2 2 4 9 5])))
+(do (let f in) (at (select {s: (sum (f x w)) from: T2 by: g}) 's)) -- (at (select {s: (sum (in x w)) from: T2 by: g}) 's)
+(do (let f not-in) (at (select {s: (f x w) from: T2 by: g}) 's)) -- (at (select {s: (not-in x w) from: T2 by: g}) 's)
+;; a column named like the local: as on dev, the whole table's call split
+;; by group, until the owner decides which name wins (#2728)
+(set TF (table [g x w f] (list [1 1 1 2 2 2] [1 2 3 1 2 3] [1 1 1 3 3 3] [7 8 9 7 8 9])))
+(do (let f in) (at (select {s: (f x w) from: TF by: g}) 's)) -- (list [true false true] [true false true])
+(do (let f in) (at (select {s: (sum (f x w)) from: TF by: g}) 's)) -- [2 2]
