@@ -848,6 +848,15 @@ of literal vectors and atoms is the vector it makes, whole, at any length
 beside a column is `I64` on each row, as `(sum 'I64)` is. Until 2026-12 the
 own name read the two strings row by row (`"abcd"` and the row count), and
 refused the `sum` of `type` ([#2679](https://github.com/RayforceDB/rayforce/issues/2679)).
+The same holds for operands that read no row without being written: a name
+holding a vector, a string or an atom, and a pure builtin's call on such
+operands, `(concat V 1)`, `(concat (upper s0) "cd")` or `(type (til 3))`, in
+a select and an `update` alike. With `S` bound to `"ab"`, `(concat S "cd")`
+is the text `"abcd"`, where the own name gave the symbol `abcd` a row, and
+`(count (concat S "cd"))` is `4`
+([#2689](https://github.com/RayforceDB/rayforce/issues/2689)). Under `by:` an aggregate of such a text `concat` still reads
+it row by row in every spelling
+([#2694](https://github.com/RayforceDB/rayforce/issues/2694)).
 
 A `concat` of two operands with a symbol operand, a column or an atom,
 answers as the direct call on the same values ([#2051](https://github.com/RayforceDB/rayforce/issues/2051)). A string beside symbols
