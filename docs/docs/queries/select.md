@@ -263,6 +263,11 @@ blanket error based only on declared column types.
 To use a symbol that is also a column name as a constant, write it as
 `(quote name)` or pass it in through a variable.  `enlist` does not escape it:
 its argument resolves first, so `(enlist 'price)` enlists the `price` column.
+Where the name is no column of the from-table and no output, there is nothing
+to escape, but the two spellings can still differ: `(enlist (quote zz))` gives
+a one-symbol list on each row where `(enlist 'zz)` gives `zz`, and over a table
+with no rows `(quote zz)` can come out a `LIST` where `'zz` keeps `SYM`.  Write
+`'zz` there.
 
 ```lisp
 (set t (table [sym price] (list [AAPL GOOG price] [10 20 30])))
