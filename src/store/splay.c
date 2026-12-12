@@ -651,7 +651,7 @@ static ray_err_t splay_merge_vocab(ray_t* col, ray_sym_domain_t* dom) {
         for (int64_t i = 0; v.dom != dom && i < v.n; i++) {   /* a range over dom is merged */
             ray_t* str = ray_sym_domain_str(v.dom, ray_read_sym(v.data, i, RAY_SYM, v.attrs));
             if (!str) { merr = RAY_ERR_CORRUPT; break; }
-            if (ray_sym_domain_intern(dom, ray_str_ptr(str), ray_str_len(str)) < 0) {
+            if (ray_sym_domain_intern_stored(dom, ray_str_ptr(str), ray_str_len(str)) < 0) {
                 merr = RAY_ERR_OOM;
                 break;
             }
@@ -949,7 +949,7 @@ static ray_err_t splay_merge_vocab_slot(ray_t* col, ray_sym_domain_t* dom) {
     for (int64_t i = 0; i < kv->len; i++) {
         ray_t* s = ray_sym_vec_cell(kv, i);
         if (!s) return RAY_ERR_CORRUPT;
-        if (ray_sym_domain_intern(dom, ray_str_ptr(s), ray_str_len(s)) < 0) return RAY_ERR_OOM;
+        if (ray_sym_domain_intern_stored(dom, ray_str_ptr(s), ray_str_len(s)) < 0) return RAY_ERR_OOM;
     }
     return RAY_OK;
 }

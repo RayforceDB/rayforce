@@ -828,6 +828,8 @@ typedef struct {
     ray_t*                   lut_hdr;
     ray_sym_domain_raw_t     raw;
     bool                     raw_ok;
+    /* A text cell the runtime table refused: a NUL byte (sym.h) or OOM. */
+    bool                     bad, bad_nul;
 } if_sym_side_t;
 
 static bool if_sym_side_init(if_sym_side_t* side, ray_t* v) {
@@ -854,6 +856,20 @@ static void if_sym_side_free(if_sym_side_t* side) {
     side->lut_hdr = NULL;
 }
 
+/* A text cell the runtime table refused: the fill writes 0 there and the
+ * `if` answers if_sym_side_error once it is done.  Calling thread only. */
+static void if_sym_side_fail(if_sym_side_t* side, const char* sp, size_t sl) {
+    if (side->bad) return;
+    side->bad = true;
+    side->bad_nul = ray_sym_has_nul(sp, sl);
+}
+
+/* The error of a side a text cell of which the runtime table refused, else NULL. */
+static ray_t* if_sym_side_error(const if_sym_side_t* side) {
+    if (!side->bad) return NULL;
+    return side->bad_nul ? ray_error("domain", RAY_SYM_NUL_MSG) : ray_error("oom", NULL);
+}
+
 /* Runtime id of the vocabulary position `pos`; interns on first use.
  * Calling thread only. */
 static int64_t if_sym_side_resolve(if_sym_side_t* side, int64_t pos) {
@@ -868,7 +884,7 @@ static int64_t if_sym_side_resolve(if_sym_side_t* side, int64_t pos) {
         ray_t* s = ray_sym_domain_str(side->dom, pos);
         if (s) { sp = ray_str_ptr(s); sl = ray_str_len(s); }
     }
-    id = ray_sym_intern(sp ? sp : "", sp ? sl : 0);
+    id = ray_sym_intern_stored(sp ? sp : "", sp ? sl : 0);   /* the file's name as written */
     if (id >= 0 && id <= INT32_MAX) side->lut[pos] = (int32_t)id;
     return id;
 }
@@ -901,11 +917,14 @@ static void if_sym_side_prepare(if_sym_side_t* side, const uint8_t* cond,
  * (resolving on the calling thread when not prepared). */
 static int64_t if_sym_cell_value(if_sym_side_t* side, int64_t src) {
     ray_t* value = side->v;
-    if (value->type == -RAY_STR) return ray_sym_intern(ray_str_ptr(value), ray_str_len(value));
-    if (value->type == RAY_STR) {
+    if (value->type == -RAY_STR || value->type == RAY_STR) {
         size_t sl = 0;
-        const char* sp = ray_str_vec_get(value, src, &sl);
-        return ray_sym_intern(sp ? sp : "", sp ? sl : 0);
+        const char* sp = value->type == RAY_STR ? ray_str_vec_get(value, src, &sl)
+                                                : ray_str_ptr(value);
+        if (value->type == -RAY_STR) sl = ray_str_len(value);
+        int64_t id = ray_sym_intern(sp ? sp : "", sp ? sl : 0);
+        if (id < 0) { if_sym_side_fail(side, sp, sp ? sl : 0); return 0; }
+        return id;
     }
     if (ray_is_atom(value)) return sym_scalar_runtime_id(value);
     if (!side->dom) return sym_cell_runtime_id(value, src);
@@ -914,8 +933,23 @@ static int64_t if_sym_cell_value(if_sym_side_t* side, int64_t src) {
     return if_sym_side_resolve(side, pos);
 }
 
+/* A scalar arm of a SYM `if` (an atom or a one-cell vector) as a runtime
+ * id; a text the runtime table refuses sets *err (once) and answers 0. */
+static int64_t if_sym_scalar_id(ray_t* v, ray_t** err) {
+    if (v->type == -RAY_STR || v->type == RAY_STR) {
+        size_t sl = 0;
+        const char* sp = v->type == RAY_STR ? ray_str_vec_get(v, 0, &sl) : ray_str_ptr(v);
+        if (v->type == -RAY_STR) sl = ray_str_len(v);
+        int64_t id = ray_sym_intern(sp ? sp : "", sp ? sl : 0);
+        if (id >= 0) return id;
+        if (!*err) *err = ray_sym_intern_error(sp, sp ? sl : 0);
+        return 0;
+    }
+    return sym_scalar_runtime_id(v);
+}
+
 static bool if_scatter_sym(ray_t* result, ray_t* value, int64_t* ids,
-                           int64_t count, int64_t nrows) {
+                           int64_t count, int64_t nrows, ray_t** err) {
     if (!value) return true;
     if_sym_side_t side;
     if (!if_sym_side_init(&side, value)) return false;
@@ -925,6 +959,7 @@ static bool if_scatter_sym(ray_t* result, ray_t* value, int64_t* ids,
         int64_t src = if_value_index(value, ids, j, count, nrows);
         if (src < 0) { ok = false; break; }
         dst[ids[j]] = if_sym_cell_value(&side, src);
+        if (side.bad) { *err = if_sym_side_error(&side); ok = false; }
     }
     if_sym_side_free(&side);
     return ok;
@@ -1158,6 +1193,7 @@ static __attribute__((noinline)) ray_t* exec_if_selected(ray_graph_t* g, ray_op_
         memset(ray_data(result), 0, (size_t)nrows * ray_sym_elem_size(out_type, result->attrs));
 
     bool ok = true;
+    ray_t* sym_err = NULL;   /* a SYM cell the runtime table refused */
     if (out_type == RAY_STR) {
         ray_t* fast = if_scatter_str_desc(result, then_v, true_ids, true_count,
                                           else_v, false_ids, false_count, nrows);
@@ -1169,8 +1205,8 @@ static __attribute__((noinline)) ray_t* exec_if_selected(ray_graph_t* g, ray_op_
                 result = if_scatter_str(result, else_v, false_ids, false_count, nrows);
         }
     } else if (out_type == RAY_SYM) {
-        ok = if_scatter_sym(result, then_v, true_ids, true_count, nrows) &&
-             if_scatter_sym(result, else_v, false_ids, false_count, nrows);
+        ok = if_scatter_sym(result, then_v, true_ids, true_count, nrows, &sym_err) &&
+             if_scatter_sym(result, else_v, false_ids, false_count, nrows, &sym_err);
     } else {
         ok = if_scatter_numeric(result, then_v, true_ids, true_count, nrows, out_type) &&
              if_scatter_numeric(result, else_v, false_ids, false_count, nrows, out_type);
@@ -1183,7 +1219,7 @@ static __attribute__((noinline)) ray_t* exec_if_selected(ray_graph_t* g, ray_op_
     if (!result || RAY_IS_ERR(result)) return result;
     if (!ok) {
         ray_release(result);
-        return ray_error("length", "if: branch length mismatch");
+        return sym_err ? sym_err : ray_error("length", "if: branch length mismatch");
     }
     return result;
 }
@@ -3012,14 +3048,14 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
         /* Pre-resolve scalar broadcasts once (serial — SYM scalars may
          * intern, which must never happen inside a pool worker). */
         if (out_type == RAY_SYM) {
-            if (then_scalar)
-                fc.t_i64 = (then_v->type == -RAY_STR)
-                    ? ray_sym_intern(ray_str_ptr(then_v), ray_str_len(then_v))
-                    : sym_scalar_runtime_id(then_v);
-            if (else_scalar)
-                fc.e_i64 = (else_v->type == -RAY_STR)
-                    ? ray_sym_intern(ray_str_ptr(else_v), ray_str_len(else_v))
-                    : sym_scalar_runtime_id(else_v);
+            ray_t* serr = NULL;
+            if (then_scalar) fc.t_i64 = if_sym_scalar_id(then_v, &serr);
+            if (else_scalar) fc.e_i64 = if_sym_scalar_id(else_v, &serr);
+            if (serr) {
+                ray_release(cond_v); ray_release(then_v); ray_release(else_v);
+                ray_release(result);
+                return serr;
+            }
         } else {
             if (then_scalar) { fc.t_f64 = if_scalar_f64(then_v); fc.t_i64 = if_scalar_int_as(then_v, out_type); }
             if (else_scalar) { fc.e_f64 = if_scalar_f64(else_v); fc.e_i64 = if_scalar_int_as(else_v, out_type); }
@@ -3066,7 +3102,16 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
             ray_pool_dispatch(pool, if_fill_par_fn, &fc, len);
         else
             if_fill_range(&fc, 0, len);
-        if (out_type == RAY_SYM) { if_sym_side_free(&t_side); if_sym_side_free(&e_side); }
+        if (out_type == RAY_SYM) {
+            ray_t* serr = if_sym_side_error(&t_side);
+            if (!serr) serr = if_sym_side_error(&e_side);
+            if_sym_side_free(&t_side); if_sym_side_free(&e_side);
+            if (serr) {
+                ray_release(cond_v); ray_release(then_v); ray_release(else_v);
+                ray_release(result);
+                return serr;
+            }
+        }
     }
 
     ray_release(cond_v); ray_release(then_v); ray_release(else_v);

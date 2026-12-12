@@ -287,8 +287,30 @@ static test_result_t test_save_rejects_backslash_col_name(void) {
         ray_test_tmp(TMP_SPLAY_BASE_LIT "/backslash_col"), "a\\b", 3);
 }
 
+/* A new name with a NUL byte is not interned (table/sym.h); one a symbol
+ * snapshot written before that rule restores is, and a column so named is
+ * still refused by the save. */
 static test_result_t test_save_rejects_nul_col_name(void) {
     static const char bad_name[] = { 'a', '\0', 'b' };
+    TEST_ASSERT_EQ_I(ray_sym_intern(bad_name, sizeof(bad_name)), -1);
+
+    /* the legacy snapshot: the table as it is, and the name appended */
+    const char* sp = ray_test_tmp(TMP_SPLAY_BASE_LIT "_nul_col.sym");
+    TEST_ASSERT_EQ_I(ray_sym_save(sp), RAY_OK);
+    FILE* f = fopen(sp, "r+b");
+    TEST_ASSERT_NOT_NULL(f);
+    int64_t n = 0;
+    uint32_t len = sizeof(bad_name);
+    TEST_ASSERT_TRUE(fseek(f, 4, SEEK_SET) == 0 && fread(&n, 8, 1, f) == 1);
+    n++;
+    TEST_ASSERT_TRUE(fseek(f, 4, SEEK_SET) == 0 && fwrite(&n, 8, 1, f) == 1);
+    TEST_ASSERT_TRUE(fseek(f, 0, SEEK_END) == 0 && fwrite(&len, 4, 1, f) == 1 &&
+                     fwrite(bad_name, 1, len, f) == len);
+    fclose(f);
+    TEST_ASSERT_EQ_I(ray_sym_load(sp), RAY_OK);
+    TEST_ASSERT_TRUE(ray_sym_intern(bad_name, sizeof(bad_name)) >= 0);
+    unlink(sp);
+
     return assert_save_rejects_unsafe_col_name(
         ray_test_tmp(TMP_SPLAY_BASE_LIT "/nul_col"), bad_name, sizeof(bad_name));
 }

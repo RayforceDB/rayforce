@@ -38,19 +38,26 @@ struct ray_mcast {
                           * and not one per subscriber */
 };
 
+/* -2: a string topic with a NUL byte, which no symbol holds (table/sym.h) */
+static int64_t topic_intern(const char* s, size_t len) {
+    int64_t id = ray_sym_intern(s, len);
+    return id < 0 && ray_sym_has_nul(s, len) ? -2 : id;
+}
+
 static int64_t topic_sym(ray_t* topic) {
     if (!topic) return -1;
     if (ray_is_atom(topic) && topic->type == -RAY_SYM) return topic->i64;
     if (ray_is_atom(topic) && topic->type == -RAY_STR)
-        return ray_sym_intern(ray_str_ptr(topic), ray_str_len(topic));
+        return topic_intern(ray_str_ptr(topic), ray_str_len(topic));
     if (topic->type == RAY_STR && ray_len(topic) == 1) {
         size_t len = 0;
         const char* s = ray_str_vec_get(topic, 0, &len);
-        return s ? ray_sym_intern(s, len) : -1;
+        return s ? topic_intern(s, len) : -1;
     }
     if (topic->type == RAY_SYM && ray_len(topic) == 1) {
+        /* a name the vector's domain holds: enters as stored, as an atom of it would */
         ray_t* cell = ray_sym_vec_cell(topic, 0);
-        return cell ? ray_sym_intern(ray_str_ptr(cell), ray_str_len(cell)) : -1;
+        return cell ? ray_sym_intern_stored(ray_str_ptr(cell), ray_str_len(cell)) : -1;
     }
     return -1;
 }
@@ -211,6 +218,7 @@ ray_t* ray_mcast_sub(ray_poll_t* poll, int64_t handle, ray_t* topic, ray_t* filt
     filter = RAY_NULL_OBJ;
 
     int64_t sym = topic_sym(topic);
+    if (sym == -2) return ray_error("domain", ".mc.sub topic: " RAY_SYM_NUL_MSG);
     if (sym < 0) return ray_error("type", ".mc.sub topic must be a symbol or string");
 
     ray_mcast_t* mc = poll_mcast(poll);
@@ -254,6 +262,7 @@ ray_t* ray_mcast_sub(ray_poll_t* poll, int64_t handle, ray_t* topic, ray_t* filt
 ray_t* ray_mcast_unsub(ray_poll_t* poll, int64_t handle, ray_t* topic) {
     if (handle < 0) return ray_error("domain", ".mc.unsub requires an active IPC connection");
     int64_t sym = topic_sym(topic);
+    if (sym == -2) return ray_error("domain", ".mc.unsub topic: " RAY_SYM_NUL_MSG);
     if (sym < 0) return ray_error("type", ".mc.unsub topic must be a symbol or string");
     ray_mcast_t* mc = (ray_mcast_t*)(poll ? poll->mcast : NULL);
     int32_t ti = topic_index(mc, sym);
@@ -308,9 +317,13 @@ static ray_poll_frame_t* mc_frame_for(ray_mcast_t* mc, ray_t* msg, int64_t handl
 ray_t* ray_mcast_pub(ray_poll_t* poll, ray_t* topic, ray_t* payload) {
     if (!poll) return ray_error("domain", ".mc.pub requires an active poll");
     int64_t sym = topic_sym(topic);
+    if (sym == -2) return ray_error("domain", ".mc.pub topic: " RAY_SYM_NUL_MSG);
     if (sym < 0) return ray_error("type", ".mc.pub topic must be a symbol or string");
-    if (ray_serde_size(payload) <= 0)
-        return ray_error("type", ".mc.pub payload is not serializable");
+    ray_serde_fail_clear();
+    if (ray_serde_size(payload) <= 0) {
+        ray_t* e = ray_serde_fail_error();   /* the serializer's own refusal */
+        return e ? e : ray_error("type", ".mc.pub payload is not serializable");
+    }
 
     ray_mcast_t* mc = (ray_mcast_t*)poll->mcast;
     ray_mcast_topic_t* t = find_topic(mc, sym);

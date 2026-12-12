@@ -243,8 +243,19 @@ def dict_strings(path, rows=10000, distinct=20, size=10000):
     write(Path(path),[('s',6,False,0)],[[[vocab[i%distinct] for i in range(rows)]]],
           codec=0,all_dict=True)
 
+def nul_byte(root):
+    """A text value, and a column name, holding a NUL byte, which no symbol
+    holds: plain and dictionary encoded.  Generated on demand."""
+    root=Path(root)
+    for dictionary in (False,True):
+        write(root/f'nul-{int(dictionary)}.parquet',[('id',2,False,None),('s',6,False,0)],
+              [[[1,2,3,4,5,6],[b'a',b'x\x00y',b'b',b'a',b'x\x00y',b'b']]],dictionary=dictionary)
+    write(root/'nul-name.parquet',[('id',2,False,None),('a\x00b',6,False,0)],[[[1],[b'v']]])
+
 if __name__ == '__main__':
     import sys
+    if sys.argv[1:2] == ['--nul-byte']:
+        nul_byte(sys.argv[2]); sys.exit(0)
     if sys.argv[1:2] == ['--long-strings']:
         long_strings(sys.argv[2]); sys.exit(0)
     if sys.argv[1:2] == ['--dict-strings']:

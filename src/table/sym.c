@@ -222,6 +222,17 @@ static inline void sym_unlock(void) {
  * table fails (-1) and adds nothing. */
 static _Thread_local bool g_sym_frozen;
 
+/* Set once the table holds a name with a NUL byte (one read back from
+ * storage, sym.h); cleared only by ray_sym_init.  Stored before such a
+ * name is published (sym_intern_new, sym_lazy_materialize_to_locked): every
+ * way to reach an atom (a hash word, a strings[] slot, an id word) is an
+ * acquire load of a store made after it.  See ray_sym_nul_seen. */
+static _Atomic(bool) g_sym_nul_seen;
+
+bool ray_sym_nul_seen(void) {
+    return atomic_load_explicit(&g_sym_nul_seen, memory_order_acquire);
+}
+
 static _Atomic uint64_t g_sym_epoch_ctr = 0;
 /* Counts the tables made: a thread's chunk belongs to one of them. */
 static _Atomic uint64_t g_sym_life = 0;
@@ -691,6 +702,8 @@ static bool sym_lazy_materialize_to_locked(uint32_t target_id);
 static int64_t sym_intern_h(uint32_t hash, const char* str, size_t len, int flags);
 #define SYM_F_LAZY 1   /* a name not found is looked for in the mapped file's names */
 #define SYM_F_SEGS 2   /* the name's dotted data is made */
+#define SYM_F_FILE 4   /* a name a symbol file holds: one with a NUL byte enters (sym.h) */
+#define SYM_F_NUL  8   /* the new name holds a NUL byte, admitted (sym_intern_new) */
 
 /* Free everything the table holds and zero it. */
 static void sym_free_all(void) {
@@ -716,6 +729,7 @@ ray_err_t ray_sym_init(void) {
     if (!atomic_compare_exchange_strong_explicit(&g_sym_inited, &expected, true,
             memory_order_acq_rel, memory_order_acquire))
         return RAY_OK; /* already initialized by another thread */
+    atomic_store_explicit(&g_sym_nul_seen, false, memory_order_relaxed);   /* a new table */
 
     /* RAY_SYM_AUDIT: cache the env check once (the hot ray_sym_vec_cell
      * inline branches on the cached byte, never on getenv). */
@@ -843,7 +857,9 @@ static bool sym_segs_commit(sym_segplan_t* p, const char* str) {
  * ray_sym_intern_no_split, or loaded from a file): its segments are
  * interned, its block made, and the segments word of its atom set once, by
  * whichever thread gets there first.  false only when out of memory or
- * frozen; the word then stays 0 and a later intern tries again. */
+ * frozen; the word then stays 0 and a later intern tries again.  A
+ * segment's NUL byte is its name's, which marked the table (g_sym_nul_seen)
+ * before that name entered. */
 static bool sym_cache_segments(ray_t* e, uint32_t id, const char* str, size_t len) {
     if (SYM_LOAD(sym_segw(e)) != 0) return true;
     sym_segplan_t p;
@@ -907,6 +923,10 @@ static int64_t sym_intern_new_dotted(uint32_t hash, const char* str, size_t len,
 static int64_t sym_intern_new(uint32_t hash, const char* str, size_t len, int flags) {
     uint32_t c = SYM_LOAD(&g_sym.count);
     if (RAY_UNLIKELY(c >= SYM_ID_LIMIT)) return -1;   /* never a private id (sym.h) */
+    /* A name with a NUL byte (admitted by sym_intern_h) marks the table
+     * before anything of it, its segments included, is put in the hash. */
+    if (RAY_UNLIKELY(flags & SYM_F_NUL))
+        atomic_store_explicit(&g_sym_nul_seen, true, memory_order_release);
     if ((flags & SYM_F_SEGS) && len && memchr(str, '.', len)) {
         sym_segplan_t p;
         if (sym_split_dotted(str, len, &p.n, p.off, p.len))
@@ -957,6 +977,12 @@ static int64_t sym_intern_h(uint32_t hash, const char* str, size_t len, int flag
         return id;
     }
     if (g_sym_frozen) return -1;
+    /* no new name with a NUL byte (sym.h); a symbol file's names load as
+     * written, so one saved before the rule still opens */
+    if (RAY_UNLIKELY(ray_sym_has_nul(str, len))) {
+        if (!(flags & SYM_F_FILE)) return -1;
+        flags |= SYM_F_NUL;
+    }
     return sym_intern_new(hash, str, len, flags);
 }
 
@@ -968,6 +994,18 @@ int64_t ray_sym_intern(const char* str, size_t len) {
 int64_t ray_sym_intern_runtime(const char* str, size_t len) {
     if (!atomic_load_explicit(&g_sym_inited, memory_order_acquire)) return -1;
     return sym_intern_h((uint32_t)ray_hash_bytes(str, len), str, len, SYM_F_SEGS);
+}
+
+ray_t* ray_sym_intern_error(const char* s, size_t len) {
+    return ray_sym_has_nul(s, len) ? ray_error("domain", RAY_SYM_NUL_MSG)
+                                   : ray_error("oom", NULL);
+}
+
+/* A NUL name takes the snapshot-restore intern, which admits it; the
+ * segments of such a name with a dot are cached by a later intern's hit. */
+int64_t ray_sym_intern_stored(const char* str, size_t len) {
+    return ray_sym_has_nul(str, len) ? ray_sym_intern_no_split(str, len)
+                                     : ray_sym_intern(str, len);
 }
 
 /* Intern with a pre-computed hash.  The caller once had to be the only
@@ -1023,11 +1061,14 @@ int64_t ray_sym_intern_batch_no_split(const uint32_t* hashes, const char* const*
 
 int64_t ray_sym_intern_no_split(const char* str, size_t len) {
     if (!atomic_load_explicit(&g_sym_inited, memory_order_acquire)) return -1;
-    return sym_intern_h((uint32_t)ray_hash_bytes(str, len), str, len, SYM_F_LAZY);
+    return sym_intern_h((uint32_t)ray_hash_bytes(str, len), str, len, SYM_F_LAZY | SYM_F_FILE);
 }
 
+/* ray_sym_intern_no_split for names that are not a symbol file's (csv
+ * cells): a new one with a NUL byte is refused. */
 int64_t ray_sym_intern_no_split_unlocked(const char* str, size_t len) {
-    return ray_sym_intern_no_split(str, len);
+    if (!atomic_load_explicit(&g_sym_inited, memory_order_acquire)) return -1;
+    return sym_intern_h((uint32_t)ray_hash_bytes(str, len), str, len, SYM_F_LAZY);
 }
 
 /* --------------------------------------------------------------------------
@@ -1288,6 +1329,10 @@ static bool sym_lazy_materialize_to_locked(uint32_t target_id) {
             if (!at) return false;
             ray_t* s = ray_arena_str_at(at, sp, (size_t)slen);
             *sym_idw(s) = id | SYM_ID_FINAL;
+            /* the file's name as written; one with a NUL byte marks the
+             * table before the slot shows it */
+            if (RAY_UNLIKELY(ray_sym_has_nul(sp, (size_t)slen)))
+                atomic_store_explicit(&g_sym_nul_seen, true, memory_order_release);
             if (SYM_CAS(slot, &existing, s)) {
                 /* No look for the name first: one interned meanwhile by
                  * ray_sym_intern_runtime keeps its own id, as it always did. */
@@ -1776,6 +1821,10 @@ bool ray_sym_publish_values(ray_read_budget_t* b,
             if (plan[i].id < 0) { b->status = RAY_READ_LIMIT; goto done; }
             plan[i].cache = SYM_LOAD(sym_segw(plan[i].atom)) == 0;
         } else {
+            /* no new name with a NUL byte (sym.h), before anything commits */
+            if (ray_sym_has_nul(plan[i].text, plan[i].length)) {
+                b->status = RAY_READ_SYM_NUL; goto done;
+            }
             if (target_count == UINT32_MAX || target_count >= max_symbols ||
                 target_count >= SYM_ID_LIMIT) {
                 b->status = RAY_READ_LIMIT; goto done;

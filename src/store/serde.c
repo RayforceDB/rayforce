@@ -84,6 +84,12 @@ static int64_t ser_size(ray_t* obj);   /* the size pass, below */
  *   UNARY/BINARY/VARY: function name as null-terminated string
  *   ERROR:      8-byte sdata (packed error code)
  *   NULL (type=0 with len=0): just the type byte
+ *
+ *   A SYM's text ends at its NUL, so a name holding one has no wire form:
+ *   interning refuses a new such name (table/sym.h), and one a symbol file
+ *   written before that rule holds is refused by the size pass with a domain
+ *   error naming it (ser_sym_nul), before any byte is written.  Binary text
+ *   is a STR, which carries its length.
  * -------------------------------------------------------------------------- */
 
 /* Attribute bits that may cross the wire and be reconstructed verbatim on
@@ -134,6 +140,23 @@ static size_t safe_strlen(const uint8_t* buf, int64_t max) {
     return (size_t)max;
 }
 
+static int64_t ser_note_col_failure(ray_t* err);
+
+/* The size pass's refusal of a symbol name holding a NUL byte (the wire
+ * format note above): a domain error naming it, each NUL shown as \000. */
+static __attribute__((noinline, cold)) int64_t ser_sym_nul(const char* p, size_t n) {
+    char esc[32 * 4 + 1];
+    size_t o = 0;
+    for (size_t i = 0; i < n && i < 32; i++) {
+        if (p[i]) esc[o++] = p[i];
+        else { memcpy(esc + o, "\\000", 4); o += 4; }
+    }
+    esc[o] = '\0';
+    return ser_note_col_failure(ray_error("domain", "serialize: symbol '%s%s' contains a NUL "
+                                          "byte, which the wire format cannot carry",
+                                          esc, n > 32 ? "..." : ""));
+}
+
 /* Table schema slot: an I64 vector of column NAME ids — name-ids live in
  * the global table (sym-domain Phase 2: global resolution is correct). */
 static int64_t schema_names_serde_size(ray_t* schema) {
@@ -142,6 +165,8 @@ static int64_t schema_names_serde_size(ray_t* schema) {
     int64_t* ids = (int64_t*)ray_data(schema);
     for (int64_t i = 0; i < schema->len; i++) {
         ray_t* s = ray_sym_str(ids[i]);
+        if (s && RAY_UNLIKELY(ray_sym_has_nul(ray_str_ptr(s), ray_str_len(s))))
+            return ser_sym_nul(ray_str_ptr(s), ray_str_len(s));
         size += (s ? (int64_t)ray_str_len(s) : 0) + 1;
     }
     return size;
@@ -267,10 +292,17 @@ static int64_t serde_fixed_esz(int8_t type) {
  * through ray_sym_vec_cell, not the global table (sym-domain Phase 2;
  * identical strings while the domain is the runtime singleton).  Also
  * honors narrow W8/16/32 index widths.  sym_cells_size and
- * sym_cells_write must stay in lockstep. */
+ * sym_cells_write must stay in lockstep.  The size is -1 for a name with a
+ * NUL byte (ser_sym_nul): the write pass then never runs. */
+static __attribute__((noinline, cold)) int64_t sym_cells_nul(ray_t* obj, int64_t size);
 static int64_t sym_cells_size(ray_t* obj) {
     int64_t size = 0;
     int64_t i = 0;
+    /* A name with a NUL byte marks its table before its atom is published
+     * (ray_sym_domain_nul_seen): with the mark clear here, a cell resolved
+     * below holds one only if the mark is set meanwhile (checked last). */
+    struct ray_sym_domain_s* dom = ray_sym_vec_domain(obj);
+    bool nul = ray_sym_domain_nul_seen(dom);
     if (sym_enc_cacheable(obj)) {
         const void* data = ray_data(obj);
         uint8_t attrs = obj->attrs;
@@ -283,6 +315,8 @@ static int64_t sym_cells_size(ray_t* obj) {
                 ray_t* a = ray_sym_str(id);
                 uint32_t l = a ? (uint32_t)ray_str_len(a) : 0u;
                 const char* pp = a ? ray_str_ptr(a) : NULL;
+                /* checked before it is cached: a hit is a name without one */
+                if (pp && RAY_UNLIKELY(ray_sym_has_nul(pp, l))) return ser_sym_nul(pp, l);
                 if (pp) { e->ptr = pp; e->len = l; e->id = id; }
                 size += (int64_t)l + 1;
             }
@@ -291,9 +325,33 @@ static int64_t sym_cells_size(ray_t* obj) {
             if (++seen == SYM_ENC_SAMPLE && hits * 4u < seen) { i++; break; }
         }
     }
+    if (RAY_UNLIKELY(nul)) {
+        for (; i < obj->len; i++) {
+            ray_t* a = ray_sym_vec_cell(obj, i);
+            const char* p = a ? ray_str_ptr(a) : NULL;
+            size_t n = a ? ray_str_len(a) : 0;
+            if (p && RAY_UNLIKELY(ray_sym_has_nul(p, n))) return ser_sym_nul(p, n);
+            size += (int64_t)n + 1;
+        }
+        return size;
+    }
     for (; i < obj->len; i++) {
         ray_t* a = ray_sym_vec_cell(obj, i);
         size += (a ? (int64_t)ray_str_len(a) : 0) + 1;
+    }
+    if (RAY_UNLIKELY(ray_sym_domain_nul_seen(dom))) return sym_cells_nul(obj, size);
+    return size;
+}
+
+/* The cells of a vector whose table was marked as holding a name with a NUL
+ * byte while they were resolved: the size, or the refusal of the first such
+ * name the vector holds. */
+static int64_t sym_cells_nul(ray_t* obj, int64_t size) {
+    for (int64_t i = 0; i < obj->len; i++) {
+        ray_t* a = ray_sym_vec_cell(obj, i);
+        const char* p = a ? ray_str_ptr(a) : NULL;
+        size_t n = a ? ray_str_len(a) : 0;
+        if (p && ray_sym_has_nul(p, n)) return ser_sym_nul(p, n);
     }
     return size;
 }
@@ -514,7 +572,11 @@ static int64_t serde_parted_col_size(const serde_parted_t* x, ray_t* col) {
             else return 0;
             continue;
         }
-        if (type == RAY_SYM)      size += sym_cells_size(seg);
+        if (type == RAY_SYM) {
+            int64_t cells = sym_cells_size(seg);
+            if (cells < 0) return cells;
+            size += cells;
+        }
         else if (type == RAY_STR) size += str_cells_size(seg);
         else if (type == RAY_LIST) {
             ray_t** elems = (ray_t**)ray_data(seg);
@@ -685,6 +747,13 @@ static _Thread_local char g_ser_fail_code[8];
 
 void ray_serde_fail_clear(void) { g_ser_fail_code[0] = '\0'; }
 const char* ray_serde_fail_code(void) { return g_ser_fail_code[0] ? g_ser_fail_code : NULL; }
+ray_t* ray_serde_fail_error(void) {
+    if (!g_ser_fail_code[0]) return NULL;
+    char code[8], msg[256];
+    snprintf(code, sizeof code, "%s", g_ser_fail_code);
+    snprintf(msg, sizeof msg, "%s", ray_error_msg() ? ray_error_msg() : "");
+    return ray_error(code, "%s", msg);
+}
 
 /* Set when the size pass meets a process-local handle (an I64 atom with
  * any of RAY_HANDLE_ATTRS): its .i64 slot is a pointer into this process,
@@ -1093,6 +1162,8 @@ static int64_t serde_size_impl(ray_t* obj) {
             /* SYM ATOM: atoms are runtime-domain by design — global
              * resolution is correct (sym-domain Phase 2). */
             ray_t* s = ray_sym_str(obj->i64);
+            if (s && RAY_UNLIKELY(ray_sym_has_nul(ray_str_ptr(s), ray_str_len(s))))
+                return ser_sym_nul(ray_str_ptr(s), ray_str_len(s));
             return 1 + 1 + (s ? (int64_t)ray_str_len(s) : 0) + 1; /* +1 for null terminator */
         }
         case RAY_STR: {
@@ -1122,7 +1193,10 @@ static int64_t serde_size_impl(ray_t* obj) {
     case RAY_TIMESPAN: case RAY_TIMESTAMP:
     case RAY_F64:       return 1 + 1 + 8 + obj->len * 8;
     case RAY_GUID:      return 1 + 1 + 8 + obj->len * 16;
-    case RAY_SYM:       return 1 + 1 + 8 + sym_cells_size(obj);
+    case RAY_SYM: {
+        int64_t cells = sym_cells_size(obj);
+        return cells < 0 ? cells : 1 + 1 + 8 + cells;
+    }
     case RAY_STR:       return 1 + 1 + 8 + str_cells_size(obj);
     case RAY_LIST: {
         int64_t size = 1 + 1 + 8;

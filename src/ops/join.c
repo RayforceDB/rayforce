@@ -163,7 +163,7 @@ static int join_store_key_cell(ray_t* dst, int64_t dst_row,
             ray_t* s = ray_sym_domain_str(sd, pos);
             if (!s) return -1;
             pos = dd == ray_sym_runtime_domain()
-                ? ray_sym_intern(ray_str_ptr(s), ray_str_len(s))
+                ? ray_sym_intern_stored(ray_str_ptr(s), ray_str_len(s))
                 : ray_sym_domain_find(dd, ray_str_ptr(s), ray_str_len(s));
             if (pos < 0) return -1;   /* not in the output's file vocabulary */
         }
@@ -209,7 +209,7 @@ static ray_t* join_sym_out_to_runtime(ray_t* col, int64_t n) {
     for (int64_t r = 0; r < n; r++) {
         if (o[r] >= 0) continue;
         ray_t* s = ray_sym_domain_str(dom, ray_read_sym(cdata, r, RAY_SYM, col->attrs));
-        int64_t id = s ? ray_sym_intern(ray_str_ptr(s), ray_str_len(s)) : -1;
+        int64_t id = s ? ray_sym_intern_stored(ray_str_ptr(s), ray_str_len(s)) : -1;
         if (id < 0) {
             ray_release(out);
             return s ? ray_error("oom", NULL)

@@ -67095,7 +67095,7 @@ static ray_t* intern_parted_payload_symbols(ray_t* tbl,
             const char* s = NULL; size_t slen = 0;
             if (!parted_sym_payload_bytes(payload, r, &s, &slen))
                 return ray_error("corrupt", "insert: could not resolve a SYM payload cell");
-            if (ray_sym_domain_intern(v->sym_dom, s, slen) < 0)
+            if (ray_sym_domain_intern_stored(v->sym_dom, s, slen) < 0)
                 return ray_error("oom", "insert: could not extend the parted FILE symbol domain");
         }
     }

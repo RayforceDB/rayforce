@@ -3367,6 +3367,63 @@ static test_result_t test_sym_full_table_wraps(void) {
     PASS();
 }
 
+/* A runtime symbol file holding a name with a NUL byte (one an older writer
+ * saved; the file is length-prefixed), mapped lazily: the name marks the
+ * table when it is materialized, and a serialize that first resolves it in
+ * the plain loop (past the encode cache's sample of a high-cardinality
+ * vector) refuses it. */
+static test_result_t test_sym_serde_vec_lazy_nul(void) {
+    char path[512];
+    snprintf(path, sizeof path, "%s/lazy_nul.sym", ray_test_tmp_root());
+    enum { N = 300 };
+    int64_t ids[N + 1];
+    for (int i = 0; i < N; i++) {
+        char nm[32];
+        int n = snprintf(nm, sizeof nm, "lazy_nul_filler_%d", i);
+        ids[i] = ray_sym_intern(nm, (size_t)n);
+    }
+    ids[N] = ray_sym_intern("lazyQnul", 8);
+    TEST_ASSERT_EQ_I(ray_sym_save(path), RAY_OK);
+
+    static char buf[1 << 16];
+    FILE* f = fopen(path, "rb");
+    TEST_ASSERT_NOT_NULL(f);
+    size_t got = fread(buf, 1, sizeof buf, f);
+    fclose(f);
+    TEST_ASSERT_TRUE(got > 0 && got < sizeof buf);
+    size_t at = 0;
+    while (at + 8 <= got && memcmp(buf + at, "lazyQnul", 8) != 0) at++;
+    TEST_ASSERT_TRUE(at + 8 <= got);
+    buf[at + 4] = '\0';
+    f = fopen(path, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    TEST_ASSERT_EQ_U(fwrite(buf, 1, got, f), got);
+    fclose(f);
+
+    ray_sym_destroy();
+    (void)ray_sym_init();
+    ray_sym_test_set_lazy_min_bytes(1);   /* map this small file lazily, as a big one is */
+    ray_err_t loaded = ray_sym_load(path);
+    ray_sym_test_set_lazy_min_bytes(0);
+    TEST_ASSERT_EQ_I(loaded, RAY_OK);
+
+    ray_t* v = ray_sym_vec_new(RAY_SYM_W64, N + 1);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(v));
+    v->len = N + 1;
+    memcpy(ray_data(v), ids, sizeof ids);
+    ray_t* bytes = ray_ser(v);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(bytes));
+    TEST_ASSERT_STR_EQ(ray_err_code(bytes), "domain");
+    TEST_ASSERT_TRUE(ray_error_msg() && strstr(ray_error_msg(), "'lazy\\000nul'"));
+    ray_error_free(bytes);
+    ray_release(v);
+    remove(path);
+    char lk[600];
+    snprintf(lk, sizeof lk, "%s.lk", path);
+    remove(lk);
+    PASS();
+}
+
 /* Ruling 8-2: the symbol lock shares a 64-byte line with neither the
  * table nor the init flag. */
 static test_result_t test_sym_lock_own_line(void) {
@@ -3515,6 +3572,7 @@ const test_entry_t sym_entries[] = {
     { "sym/id_published_last", test_sym_id_published_last, sym_setup, sym_teardown },
     { "sym/full_table_wraps", test_sym_full_table_wraps, sym_setup, sym_teardown },
     { "sym/serde/vec_unterminated",        test_sym_serde_vec_unterminated,       sym_setup, sym_teardown },
+    { "sym/serde/vec_lazy_nul",            test_sym_serde_vec_lazy_nul,           sym_setup, sym_teardown },
 
     { NULL, NULL, NULL, NULL },
 };

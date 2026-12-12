@@ -216,6 +216,8 @@ static bool si_reserve(ray_symimp_t* m, size_t bytes, int64_t* pos, int64_t* off
 /* Under alock: the string is not in the shard; append it. */
 static int64_t si_add(ray_symimp_t* m, si_shard_t* sh, uint32_t tag, const char* s, size_t len,
                       int64_t* st) {
+    /* a symbol is a name: no new one with a NUL byte (table/sym.h) */
+    if (len && memchr(s, 0, len)) return -1;
     si_tab_t* t = atomic_load_explicit(&sh->tab, memory_order_relaxed);
     if ((uint64_t)(sh->used + 1) * 2 > t->mask + 1) {
         si_tab_t* nt = si_tab_new((t->mask + 1) * 2);

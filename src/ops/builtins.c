@@ -1258,8 +1258,10 @@ ray_t* ray_read_csv_parted_fn(ray_t** args, int64_t n) {
         if (stat(dest, &st) != 0 && stat(staging, &st) == 0) {
             char m[256];
             snprintf(m, sizeof m, "%s", ray_err_msg(copts.err));
+            /* its own class: a parse error, or a value no symbol holds */
+            const char* code = ray_err_code_str(ray_err_from_obj(copts.err));
             ray_error_free(copts.err);
-            return ray_error("parse", "%s%s", m, note);
+            return ray_error(code, "%s%s", m, note);
         }
         return copts.err;
     }
@@ -1889,7 +1891,7 @@ static ray_t* cast_vec_numeric(ray_t* type_sym, ray_t* val, int8_t out_type) {
             size_t slen = 0;
             const char* sp = ray_str_vec_get(val, i, &slen);
             int64_t id = ray_sym_intern(sp ? sp : "", sp ? slen : 0);
-            if (id < 0) { ray_release(vec); return ray_error("oom", NULL); }
+            if (id < 0) { ray_release(vec); return ray_sym_intern_error(sp, sp ? slen : 0); }
             ids[i] = id;
         }
         ray_t* result = cast_vec_copy_nulls(vec, val);
@@ -2346,6 +2348,7 @@ ray_t* ray_cast_fn(ray_t* type_sym, ray_t* val) {
             const char* sp = ray_str_ptr(val);
             size_t slen = ray_str_len(val);
             int64_t id = ray_sym_intern(sp, slen);
+            if (id < 0) return ray_sym_intern_error(sp, slen);
             return ray_sym(id);
         }
         /* Integer/bool atom -> symbol: convert to plain number string */

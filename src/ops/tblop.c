@@ -267,7 +267,7 @@ ray_t* pivot_col_names(ray_t* pcol, int64_t* rows, int64_t n, ray_t* tbl) {
         if (own && RAY_IS_ERR(own)) err = own;
         else {
             ids[j] = ray_sym_intern(t, tl);
-            if (ids[j] < 0) err = ray_error("oom", NULL);
+            if (ids[j] < 0) err = ray_sym_intern_error(t, tl);
             if (own) ray_release(own);
         }
         if (al) ray_release(a);
