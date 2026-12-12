@@ -1451,6 +1451,10 @@ ray_t* ray_query_edge_value(void* fnp, ray_t* arg, uint8_t rows);
 /* The table a helper called from a query may read columns from: the
  * source schema while a projection binds aliases, else the active table. */
 ray_t* ray_query_helper_table(void);
+/* Whether `body` is the body of a lambda the last form of a query's `do`
+ * writes, in a scope still open, and `sym` a name of that do's `let`s it
+ * may read (hoist_note_fns). */
+bool   ray_query_let_hoisted(ray_t* body, int64_t sym);
 /* The two behind ray_active_query_table and ray_query_helper_table, for a
  * test paid per call of a lambda a builtin calls (call_lambda, #1762). */
 extern _Thread_local ray_t* g_active_query_table;

@@ -371,6 +371,11 @@ int32_t   ray_env_scope_depth(void);
 bool      ray_env_query_scope_above(int32_t depth);
 /* The value bound to a name in the frame at depth d itself, borrowed. */
 ray_t*    ray_env_frame_value(int32_t d, int64_t sym_id);
+/* Whether the frame at depth d itself binds a name to a value that is no
+ * query's column: not a capture of a column of the source table, nor one
+ * a helper's call frame binds as it is read.  A captured alias or local
+ * of the query is bound. */
+bool      ray_env_frame_binds_local(int32_t d, int64_t sym_id);
 ray_err_t ray_env_set_local(int64_t sym_id, ray_t* val);
 ray_t*    ray_env_get_lexical_local(int64_t sym_id);
 /* A read of the lazy handle `lazy` a lookup found bound to `sym_id`: forced

@@ -155,6 +155,24 @@ helper with an effect, `(fn [a q] (if (== q 'x) (do (set z 1) a) 0))`, is
 called rather than written in place, and it gets the symbol the same way
 ([#2517](https://github.com/RayforceDB/rayforce/issues/2517)).
 
+A `let` in an arm of an `if` whose condition is a boolean vector binds a
+lambda written in place as it binds the same lambda by its name and its
+direct call. Such an `if` chooses per row, and a `let` there of a name the
+body has not bound before (no parameter, capture or earlier `let` of it)
+binds nothing past the `if`: the body reads the name's global after it.
+With `q` bound to `[10 20]`, `(fn [x] (let r (reverse x)) (if (> x 2) (let
+q x) 0) (- q (sum q)))` over `i` gives `[-20 -10]` written in place too,
+in a `select` with or without `where:` or `by:`, and raises `length` in an
+`update`, as its named twin does; the lambda written in place gave the
+arm's `x` there. A name bound before the `if` takes the arm's value, as
+it does in the direct call: an alias of the query (`w: (* 10 i)` beside
+the lambda) and a `let` of a `do` the lambda is written in count as bound,
+a column of the source table read after the `if` is the column. A body
+that holds `eval`, `times` or a quoted `let` keeps its earlier reading,
+as does one whose arms bind more than eight names by `let`. Such a lambda
+made in a query and called later outside one, stored by `set` or selected
+as a value, answers as its direct call: `[-20 -10]` above.
+
 A builtin read row by row over the column, such as `deltas`, `sums`,
 `fills`, `lag`, `reverse` or `asc`, given a group's value, reads the column
 of every group's value: `r: (deltas (max n))` by `k` is the `deltas` of the

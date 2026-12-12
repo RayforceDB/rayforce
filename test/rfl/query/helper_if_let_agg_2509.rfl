@@ -51,11 +51,114 @@
 (set hv (fn [x] (if (> x 2) (let q x) 0) (- q (sum q))))
 (hv [3 1 4 1]) -- [-20 -10]
 (at (select {r: (hv i) from: T}) 'r) -- (at (select {r: ((fn [x] (if (> x 2) (let q x) 0) (- q (sum q))) i) from: T}) 'r)
-;; read whole for a verb on the argument, the lambda written in place does
-;; not answer as the named helper and the direct call
+;; read whole for a verb on the argument, the lambda written in place
+;; answers as the named helper and the direct call: a let in an arm of an
+;; if on the rows of a name bound nowhere before binds nothing past the if
 (set hy (fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (- q (sum q))))
 (at (select {r: (hy i) from: T}) 'r) -- (hy [3 1 4 1])
-;; (at (select {r: ((fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (- q (sum q))) i) from: T}) 'r) -- (hy [3 1 4 1])   ;; xfail BUG: gives [-6 -8 -5 -8], the direct call [-20 -10]
+(at (select {r: ((fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (- q (sum q))) i) from: T}) 'r) -- (hy [3 1 4 1])
+(at (select {r: ((fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (- q (sum q))) i) from: T}) 'r) -- [-20 -10]
+((fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (- q (sum q))) [3 1 4 1]) -- [-20 -10]
+q -- [10 20]
+;; under where:, by: and in an update, as the named helper
+(at (select {r: (hy i) from: T where: (> i 1)}) 'r) -- [-20 -10]
+(at (select {r: ((fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (- q (sum q))) i) from: T where: (> i 1)}) 'r) -- [-20 -10]
+(at (select {r: (hy i) from: T by: k}) 'r) -- (list [-20 -10] [-20 -10])
+(at (select {r: ((fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (- q (sum q))) i) from: T by: k}) 'r) -- (list [-20 -10] [-20 -10])
+(update {r: (hy i) from: T}) !- length
+(update {r: ((fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (- q (sum q))) i) from: T}) !- length
+;; side by side with the named helper
+(select {a: (hy i) b: ((fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (- q (sum q))) i) from: T}) -- (table [a b] (list [-20 -10] [-20 -10]))
+;; the name read alone, and an aggregate of it under by:
+(at (select {r: ((fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) q) i) from: T}) 'r) -- [10 20]
+(set hs2 (fn [x] (if (> x 2) (let q x) 0) (sum q)))
+(at (select {r: (hs2 i) from: T by: k}) 'r) -- [30 30]
+(at (select {r: ((fn [x] (if (> x 2) (let q x) 0) (sum q)) i) from: T by: k}) 'r) -- [30 30]
+;; an if nested in the arm, a chain, and, or, a let in both arms
+(set hn2 (fn [x] (let r (reverse x)) (if (> x 2) (if (> x 3) (let q x) 0) 0) (- q (sum q))))
+(at (select {r: ((fn [x] (let r (reverse x)) (if (> x 2) (if (> x 3) (let q x) 0) 0) (- q (sum q))) i) from: T}) 'r) -- (hn2 [3 1 4 1])
+(at (select {r: ((fn [x] (let r (reverse x)) (if (> x 5) 0 (> x 2) (let q x) 0) (- q (sum q))) i) from: T}) 'r) -- [-20 -10]
+(at (select {r: ((fn [x] (let r (reverse x)) (if (and (> x 2) (< x 5)) (let q x) 0) (- q (sum q))) i) from: T}) 'r) -- [-20 -10]
+(at (select {r: ((fn [x] (let r (reverse x)) (if (or (> x 3) (< x 2)) (let q x) 0) (- q (sum q))) i) from: T}) 'r) -- [-20 -10]
+(at (select {r: ((fn [x] (let r (reverse x)) (if (> x 2) (let q x) (let q (+ x 1))) (- q (sum q))) i) from: T}) 'r) -- [-20 -10]
+;; several lets in an arm, an if inside a call, a do, a try
+(set p [1 2])
+(set hl2 (fn [x] (let r (reverse x)) (if (> x 2) (+ (let q x) (let p x)) 0) (- q (sum p))))
+(hl2 [3 1 4 1]) -- [7 17]
+(at (select {r: ((fn [x] (let r (reverse x)) (if (> x 2) (+ (let q x) (let p x)) 0) (- q (sum p))) i) from: T}) 'r) -- [7 17]
+(at (select {r: ((fn [x] (let r (reverse x)) (+ 0 (if (> x 2) (let q x) 0)) (- q (sum q))) i) from: T}) 'r) -- [-20 -10]
+(set hd2 (fn [x] (let r (reverse x)) (do (if (> x 2) (let q x) 0) (- q (sum q)))))
+(hd2 [3 1 4 1]) -- [-20 -10]
+(at (select {r: ((fn [x] (let r (reverse x)) (do (if (> x 2) (let q x) 0) (- q (sum q)))) i) from: T}) 'r) -- [-20 -10]
+(at (select {r: ((fn [x] (let r (reverse x)) (try (if (> x 2) (let q x) 0) 0) (- q (sum q))) i) from: T}) 'r) -- [-20 -10]
+;; a later let of the name reads the global the if left
+(at (select {r: ((fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (let q (+ q 1)) (- q (sum q))) i) from: T}) 'r) -- [-21 -11]
+;; the arm's let read inside the if, by an if nested in the arm
+(set hz2 (fn [x] (let r (reverse x)) (let z (if (> x 0) (+ (if (> x 3) (let q x) 0) q) 0)) z))
+(hz2 [3 1 4 1]) -- [3 1 8 1]
+(at (select {r: ((fn [x] (let r (reverse x)) (let z (if (> x 0) (+ (if (> x 3) (let q x) 0) q) 0)) z) i) from: T}) 'r) -- [3 1 8 1]
+;; a name bound before the if takes the arm's value, as in the direct
+;; call: a parameter, an earlier let, a let in an arm before
+(at (select {r: ((fn [x q] (let r (reverse x)) (if (> x 2) (let q x) 0) (- q (sum q))) i 9) from: T}) 'r) -- [-6 -8 -5 -8]
+(at (select {r: ((fn [x] (let r (reverse x)) (let q 5) (if (> x 2) (let q x) 0) (- q (sum q))) i) from: T}) 'r) -- [-6 -8 -5 -8]
+(at (select {r: ((fn [x] (let r (reverse x)) (if false (let q 1) 0) (if (> x 2) (let q x) 0) (- q (sum q))) i) from: T}) 'r) -- [-6 -8 -5 -8]
+(at (select {r: ((fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (if (> x 2) (let q x) 0) (- q (sum q))) i) from: T}) 'r) -- [-6 -8 -5 -8]
+(at (select {r: ((fn [x] (let r (reverse x)) (if (let q (> x 2)) 1 0) q) i) from: T}) 'r) -- [true false true false]
+;; a name that is also a column reads the column after the if, as the
+;; named helper reads it
+(set hk2 (fn [x] (let r (reverse x)) (if (> x 2) (let k x) 0) (- k (sum k))))
+(at (select {r: (hk2 i) from: T}) 'r) -- [-5 -4 -5 -4]
+(at (select {r: ((fn [x] (let r (reverse x)) (if (> x 2) (let k x) 0) (- k (sum k))) i) from: T}) 'r) -- [-5 -4 -5 -4]
+(at (select {r: ((fn [x] (let r (reverse x)) (if (> x 2) (let k x) 0) (- k (sum k))) i) from: T by: k}) 'r) -- (list [-1 -1] [-2 -2])
+(at (update {r: ((fn [x] (let r (reverse x)) (if (> x 2) (let k x) 0) (- k (sum k))) i) from: T}) 'r) -- [-5 -4 -5 -4]
+;; an alias or a let of the query is bound before the if, as a local of
+;; the caller is in the direct call: the arm's value after the if
+(at (select {w: (* 10 i) r: ((fn [x] (let r (reverse x)) (if (> x 2) (let w x) 0) w) i) from: T}) 'r) -- [3 1 4 1]
+(do (let w (* 10 [3 1 4 1])) ((fn [x] (let r (reverse x)) (if (> x 2) (let w x) 0) w) [3 1 4 1])) -- [3 1 4 1]
+(at (select {w: 5 r: ((fn [x] (let r (reverse x)) (if (> x 2) (let w x) 0) w) i) from: T}) 'r) -- [3 1 4 1]
+(at (select {q: (* 10 i) r: ((fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (- q (sum q))) i) from: T}) 'r) -- [-6 -8 -5 -8]
+(at (select {k: (* 10 k) r: ((fn [x] (let r (reverse x)) (if (> x 2) (let k x) 0) k) i) from: T}) 'r) -- [3 1 4 1]
+(do (let k (* 10 [1 2 1 2])) ((fn [x] (let r (reverse x)) (if (> x 2) (let k x) 0) k) [3 1 4 1])) -- [3 1 4 1]
+(at (select {r: (do (let w 5) ((fn [x] (let r (reverse x)) (if (> x 2) (let w x) 0) w) i)) from: T}) 'r) -- [3 1 4 1]
+(do (let w 5) ((fn [x] (let r (reverse x)) (if (> x 2) (let w x) 0) w) [3 1 4 1])) -- [3 1 4 1]
+(at (select {r: (do (let w 5) ((fn [x] (let r (reverse x)) (if (> x 2) (let w x) 0) (sum w)) i)) from: T}) 'r) -- [9 9 9 9]
+(do (let w 5) ((fn [x] (let r (reverse x)) (if (> x 2) (let w x) 0) (sum w)) [3 1 4 1])) -- 9
+(at (select {r: (do (let w (* 10 i)) ((fn [x] (let r (reverse x)) (if (> x 2) (let w x) 0) w) i)) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (do (let q 5) ((fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (- q (sum q))) i)) from: T}) 'r) -- [-6 -8 -5 -8]
+(at (select {r: (do (let w 5) ((fn [x] (let r (reverse x)) (if (> x 2) (let w x) 0) (- w (sum w))) i)) from: T by: k}) 'r) -- (list [-4 -3] [-1 -1])
+(at (update {r: (do (let w 5) ((fn [x] (let r (reverse x)) (if (> x 2) (let w x) 0) w) i)) from: T}) 'r) -- [3 1 4 1]
+;; a let of a do in where: or in another output is no local of the lambda,
+;; which reads the global after the if, as without the let
+(at (select {r: ((fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (sum q)) i) from: T where: (do (let q 5) (> i 0))}) 'r) -- [30 30 30 30]
+(select {a: (do (let q 5) i) r: ((fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (- q (sum q))) i) from: T}) !- length
+(select {a: (do (let q 5) ((fn [y] (let s (reverse y)) y) i)) r: ((fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (- q (sum q))) i) from: T}) !- length
+;; (at (select {w: (* 10 i) r: ((fn [x] (let r (reverse x)) (if (> x 2) (let w x) 0) (sum w)) i) from: T by: k}) 'r) -- [7 2]   ;; xfail BUG: gives [70 20] (the alias), the direct call over each group's rows 7 and 2
+;; a parameter of the lambda the query runs in is bound before the if, as
+;; in the direct call of the closure
+(set hw2 (fn [q] (at (select {r: ((fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (- q (sum q))) i) from: T}) 'r)))
+(hw2 7) -- [-6 -8 -5 -8]
+((fn [q] ((fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (- q (sum q))) [3 1 4 1])) 7) -- [-6 -8 -5 -8]
+;; a select inside the lambda reads its own text as before: the do there
+;; keeps the arm's binding, as written alone
+(at (select {r: ((fn [x] (let r (reverse x)) (at (select {a: (do (if (> i 2) (let q i) 0) (- q (sum q))) from: T}) 'a)) i) from: T}) 'r) -- [-6 -8 -5 -8]
+(at (select {a: (do (if (> i 2) (let q i) 0) (- q (sum q))) from: T}) 'a) -- [-6 -8 -5 -8]
+(set zz 0)
+(at (select {r: ((fn [x] (let r (reverse x)) (at (select {a: (do (set zz 1) (if (> i 2) (let q i) 0) (- q (sum q))) from: T}) 'a)) i) from: T}) 'r) -- [-6 -8 -5 -8]
+(at (select {a: (do (set zz 1) (if (> i 2) (let q i) 0) (- q (sum q))) from: T}) 'a) -- [-6 -8 -5 -8]
+q -- [10 20]
+;; eval in the body keeps such a name, as the direct call does
+(set he2 (fn [x] (let r (reverse x)) (eval (list + 1 1)) (if (> x 2) (let q x) 0) (- q (sum q))))
+(he2 [3 1 4 1]) -- [-6 -8 -5 -8]
+(at (select {r: ((fn [x] (let r (reverse x)) (eval (list + 1 1)) (if (> x 2) (let q x) 0) (- q (sum q))) i) from: T}) 'r) -- [-6 -8 -5 -8]
+;; shapes the tree walker cannot match to the compiled body keep their
+;; earlier reading: a let of the name in a do closed before the if, and
+;; times in the body
+;; (at (select {a: ((fn [x] (let r (reverse x)) (do (let q 1)) (if (> x 2) (let q x) 0) (- q (sum q))) i) from: T}) 'a) -- [-20 -10]   ;; xfail BUG: gives [-6 -8 -5 -8], the named helper and the direct call [-20 -10]
+;; (at (select {a: ((fn [x] (let r (reverse x)) (times 1 0) (if (> x 2) (let q x) 0) (- q (sum q))) i) from: T}) 'a) -- [-20 -10]   ;; xfail BUG: gives [-6 -8 -5 -8], the named helper and the direct call [-20 -10]
+;; a set binds the global, named or in place
+(at (select {r: ((fn [x] (let r (reverse x)) (if (> x 2) (set q x) 0) (- q (sum q))) i) from: T}) 'r) -- [-6 -8 -5 -8]
+q -- [3 1 4 1]
+(set q [10 20])
 ;; the arms in either order, the test true or false: a name any arm
 ;; derives is read whole, as the direct call reads it
 (set hA1 (fn [x] (if true (let q x) (let q 5)) (- q (sum q))))
@@ -73,3 +176,15 @@
 ;; constant: read per row, as a let of a constant out of an if is
 (set hA6 (fn [x] (let q x) (if true (let q 5) 0) (- q (sum q))))
 (at (select {r: (hA6 i) from: T}) 'r) -- [0 0 0 0]
+;; a lambda made in a query and called later outside one, stored by set
+;; or selected as a value, answers as its direct call (#2028)
+(set q [10 20])
+(set TL (table [i] (list [3 1 4 1])))
+(at (select {r: (do (set GL (fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (- q (sum q)))) i) from: TL}) 'r) -- [3 1 4 1]
+(GL [3 1 4 1]) -- [-20 -10]
+(set FL (at (select {f: (fn [x] (let r (reverse x)) (if (> x 2) (let q x) 0) (- q (sum q))) from: TL}) 'f))
+((first FL) [3 1 4 1]) -- [-20 -10]
+;; the arms read at most eight names a let binds (TW_NAMES in eval.c):
+;; eight are dropped after the if, a ninth keeps the earlier reading
+(at (select {r: ((fn [x] (let r (reverse x)) (if (> x 2) (let q x) (do (let a1 1) (let a2 1) (let a3 1) (let a4 1) (let a5 1) (let a6 1) (let a7 1) 0)) (- q (sum q))) i) from: TL}) 'r) -- [-20 -10]
+;; (at (select {r: ((fn [x] (let r (reverse x)) (if (> x 2) (let q x) (do (let a1 1) (let a2 1) (let a3 1) (let a4 1) (let a5 1) (let a6 1) (let a7 1) (let a8 1) 0)) (- q (sum q))) i) from: TL}) 'r) -- [-20 -10]   ;; xfail BUG: past eight names gives [-6 -8 -5 -8], the direct call [-20 -10]
