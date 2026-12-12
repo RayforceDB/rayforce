@@ -1,0 +1,22 @@
+;; @requires: posix  (a server is started through a POSIX shell via .sys.exec)
+;; #2271: nested calls of a helper over a free vector, its text written once
+;; for the argument the calls share.  On a restricted server they answer
+;; there, and a request that rebinds the helper's name or the free vector's
+;; to a restricted builtin is refused, as any call of one is.
+(.sys.exec "rm -rf /tmp/rftest_nhfv; mkdir -p /tmp/rftest_nhfv; true") -- 0
+(write "/tmp/rftest_nhfv/boot.rfl" "(set u (table [v w k] (list [1 2 3] [10 20 30] [0 0 1])))\n(set N [4 5 6])\n(set g (fn [x] (if (> x 1) (+ x x) x)))\n")
+(.sys.exec "test/serve.sh /tmp/rftest_nhfv/s -U pw /tmp/rftest_nhfv/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "/tmp/rftest_nhfv/s/port")) ":u:pw"))))
+(set ask (fn [q] (try (do (.ipc.send h q) 'answered) (fn [e] (at e 'code)))))
+(at (.ipc.send h "(select {r: (g (g (g (g (g (g (first N))))))) from: u})") 'r) -- [256]
+(at (.ipc.send h "(select {r: (sum (g (g (g (g (g (g N))))))) from: u by: k})") 'r) -- [576 384]
+(at (.ipc.send h "(update {r: (g (g (g (g (g (g (first N))))))) from: u where: (> v 1)})") 'r) -- [0Nl 320 320]
+;; the helper's name rebound to a restricted builtin, by a quoted let head
+(ask "(do ('let 'g .sys.exec) (select {r: (g (g (g (g \"touch /tmp/rftest_nhfv/ran\")))) from: u}))") -- 'access
+;; the free vector's name rebound by eval to a call of one
+(ask "(do (eval (parse \"(let N (.sys.exec \\\"touch /tmp/rftest_nhfv/ran\\\"))\")) (select {r: (g (g (g (g (first N))))) from: u}))") -- 'access
+;; none ran
+(.sys.exec "test ! -e /tmp/rftest_nhfv/ran") -- 0
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_nhfv/s") -- 0
+(.sys.exec "rm -rf /tmp/rftest_nhfv; true") -- 0

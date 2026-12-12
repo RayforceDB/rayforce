@@ -1,0 +1,41 @@
+;; Nested calls of a helper that reads its parameter several times, over a
+;; free vector: the walk that writes free vectors as columns (fv_subst)
+;; gives back the text it wrote for the argument the calls share, shared,
+;; where it was copied at every read (k^levels copies, each if then run
+;; over a plan of them all).  Eight levels took over 20 s; twelve raised
+;; limit.  An output with an effect, or holding an if with an arm of a
+;; vector written, is still copied.  (#2271)
+(set u (table [v w k] (list [1 2 3] [10 20 30] [0 0 1])))
+(set N [4 5 6])
+(set C 0)
+(set g (fn [x] (if (> x 1) (+ x x) x)))
+(set w1 (fn [x] (if (> x 1) (+ x x) (* x [7 8 9]))))
+(set e (fn [x] (do (set C (+ C 1)) (if (> x 1) (+ x x) x))))
+
+;; one value of the free vector, through select, where:, update and by:
+(at (select {r: (g (g (g (g (g (g (g (g (first N))))))))) from: u}) 'r) -- [1024]
+(at (select {r: (g (g (g (g (g (g (g (g (first N))))))))) from: u}) 'r) -- (enlist (g (g (g (g (g (g (g (g (first N))))))))))
+(at (select {r: (g (g (g (g (g (g (g (g (first N))))))))) from: u where: (> v 1)}) 'r) -- [1280]
+(at (update {r: (g (g (g (g (g (g (g (g (first N))))))))) from: u where: (> v 1)}) 'r) -- [0Nl 1280 1280]
+(at (update {r: (g (g (g (g (g (g (g (g (g (g (first N))))))))))) from: u by: k}) 'r) -- [4096 4096 6144]
+;; the free vector as rows, summed per group
+(at (select {r: (sum (g (g (g (g (g (g (g (g N))))))))) from: u by: k}) 'r) -- [2304 1536]
+(at (select {r: (sum (g (g (g (g (g (g (g (g (+ v N)))))))))) from: u by: k}) 'r) -- [3072 2304]
+;; a vector inside an arm, not the arm
+(at (select {r: (w1 (w1 (w1 (w1 (w1 (first N)))))) from: u}) 'r) -- [128 128 128]
+
+;; an effect in the argument, and in the helper: as often as before
+(set C 0)
+(at (select {r: (g (g (g (g (do (set C (+ C 1)) (first N)))))) from: u}) 'r) -- [64]
+C -- 1
+(set C 0)
+(at (update {r: (e (e (e (e (first N))))) from: u by: k}) 'r) -- [64 64 96]
+C -- 8
+
+;; the free vector's name held by a parameter, a let, a column and an
+;; earlier output
+((fn [N] (at (select {r: (g (g (g (g (g (first N)))))) from: u}) 'r)) [7 8 9]) -- [224]
+(do (let N [7 8 9]) (at (select {r: (g (g (g (g (g (first N)))))) from: u}) 'r)) -- [224]
+(at (select {r: (g (g (g (g (g (first N)))))) from: (table [N k] (list [1 2 3] [0 0 1]))}) 'r) -- [1]
+(at (select {N: (* v 10) r: (g (g (g (g (g (first N)))))) from: u}) 'r) -- [320 320 320]
+(at (select {r: (sum (g (g (g (g (g N)))))) from: (table [N k] (list [1 2 3] [0 0 1])) by: k}) 'r) -- [65 96]

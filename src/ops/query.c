@@ -40476,6 +40476,10 @@ typedef struct {
      * the effect types by both arms.  in_count: the counts entered. */
     bool           upd;
     int            in_count;
+    /* the output as written (fv_expr), and whether it has no effect: 0 not
+     * yet asked, 1 none, -1 one (fv_share_ok) */
+    ray_t*         src;
+    int8_t         pure;
 } fv_cols_t;
 
 static void fv_cols_free(fv_cols_t* fc) {
@@ -41147,12 +41151,52 @@ static int64_t fv_subst_at(ray_t* e, bool rows, const fv_cols_t* fc) {
     }
     return at;
 }
+/* Is the text `v` free of an if that the per-row pass may tell apart by
+ * its address (rowif_collect): one with an arm that is a vector written,
+ * or a name holding one, of more than one value?  Walked once per form,
+ * however often the text holds it; past the stack's room, or a walk of
+ * this kind already under way, it is taken to hold one. */
+static _Thread_local ray_walk_memo_t g_fv_share_memo;
+static bool fv_share_rowif_ok_at(ray_t* e, ray_t* tbl, int64_t* budget) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return true;
+    if (--*budget < 0 || walk_short()) return false;
+    uint64_t met;
+    if (ray_wm_get(&g_fv_share_memo, e, NULL, 0, &met)) return met != 0;
+    bool ok = true;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (rw_if_chain_kind(e, tbl))
+        for (int64_t i = 2; i < e->len && ok; i++) {
+            if ((i & 1) && i != e->len - 1) continue;   /* a test */
+            ray_t* w = rowif_written_vec(es[i], tbl);
+            ok = !w || w->len == 1;
+        }
+    for (int64_t i = 0; i < e->len && ok; i++) ok = fv_share_rowif_ok_at(es[i], tbl, budget);
+    ray_wm_put(&g_fv_share_memo, e, NULL, 0, ok);
+    return ok;
+}
+/* May the text `v` the walk wrote for a shared form be given back, shared,
+ * where the form is met again, rather than copied (#2271)?  When the
+ * output has no effect (nothing it runs counts how often), and the text
+ * holds no if the per-row pass tells apart by its address
+ * (fv_share_rowif_ok_at): then no pass after this one answers otherwise
+ * for the copies than for the one text, and nested calls of a helper that
+ * reads its argument k times hold one text a level, not k^levels. */
+static __attribute__((noinline)) bool fv_share_ok(ray_t* v, ray_t* tbl, fv_cols_t* fc) {
+    if (!fc->src || v->type != RAY_LIST) return false;
+    if (!fc->pure) fc->pure = query_expr_effect_free_over(fc->src, tbl) ? 1 : -1;
+    if (fc->pure < 0 || !ray_wm_begin(&g_fv_share_memo)) return false;
+    int64_t budget = 1 << 20;
+    bool ok = fv_share_rowif_ok_at(v, tbl, &budget);
+    ray_wm_end(&g_fv_share_memo);
+    return ok;
+}
 static ray_t* fv_subst(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
     if (RAY_LIKELY(!form_shared(e))) return fv_subst_form(e, tbl, rows, fc);
     fv_walk_t w = { tbl, fc, false };
     ray_t* v = form_once_text(e, fc->agg_vf ? (const void*)fc->agg_vf : (const void*)fc, fv_subst_at(e, rows, fc),
                               fv_subst_walk, &w);
     if (w.walked || v == e || !v || RAY_IS_ERR(v)) return v;
+    if (fv_share_ok(v, tbl, fc)) return v;   /* the note's text, met again, shared */   /* the note's text, met again, shared */
     ray_t* c = fv_subst_fresh(v, e);   /* the note's text, met again */
     ray_release(v);
     return c;
@@ -41348,6 +41392,8 @@ static ray_t* fv_expr(ray_t* expr, ray_t* tbl, fv_cols_t* fc) {
     fc->scan_cols = scan ? (const int64_t*)ray_data(schema) : NULL;
     fc->scan_nc = scan ? schema->len : 0;
     fc->cand = false;
+    fc->src = expr;
+    fc->pure = 0;
     ray_t* s = fv_subst_text(x, tbl, false, fc);
     fc->scan_cols = NULL;
     if (fc->cand && s && !RAY_IS_ERR(s)) {
