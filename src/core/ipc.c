@@ -883,6 +883,7 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
      * summary row per handled query.  No-op when logging is disabled. */
     ray_qlog_ctx_t qc;
     ray_qlog_begin(&qc);
+    ray_query_mem_begin();
 
     ray_t* msg = deser_frame(payload, payload_len, hdr->flags);
 
@@ -971,6 +972,7 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
      * client blocks forever waiting for a reply (issue #285). */
     if (result && ray_is_lazy(result))
         result = ray_lazy_materialize(result);  /* consumes the retain */
+    result = ray_query_mem_result(result);
     eval_error = result && RAY_IS_ERR(result);
 
     if (record_lifts) {

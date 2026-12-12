@@ -5464,6 +5464,18 @@ static void closure_tmpl_sweep(void) {
  * goes at the next sweep, which the next new entry makes in any case.
  * Inside an evaluation (a nested load or string eval) the enclosing
  * request still holds its text, and its own end sweeps. */
+ray_t* ray_query_mem_result(ray_t* result) {
+    int64_t over = ray_query_mem_end();
+    if (!over) return result;
+    ray_clear_interrupt();
+    /* Whatever it answered: a request that met no checkpoint past the limit
+     * finished, and its result is refused all the same. */
+    if (result && !RAY_IS_ERR(result)) ray_release(result);
+    else if (result && result != RAY_OOM_OBJ) ray_error_free(result);
+    return ray_error("limit", "query memory %lld exceeds --query-mem %lld",
+                     (long long)over, (long long)ray_query_mem_limit());
+}
+
 void ray_eval_request_end(void) {
     if (!__VM || __VM->eval_depth > 0 || !g_closure_tmpl_made) return;
     g_closure_tmpl_made = 0;
