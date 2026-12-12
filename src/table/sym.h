@@ -91,6 +91,14 @@ static inline int64_t ray_read_sym(const void* data, int64_t row, int8_t type, u
     return 0;
 }
 
+/* Does id fit a RAY_SYM column of this width?  A narrow column cannot hold
+ * a symbol past its width; a write of one would keep its low bytes only,
+ * another symbol. */
+static inline bool ray_sym_fits(uint8_t attrs, int64_t id) {
+    uint8_t w = attrs & RAY_SYM_W_MASK;
+    return w == RAY_SYM_W64 || (uint64_t)id <= ((1ull << (8u << w)) - 1ull);
+}
+
 /* Write a dictionary index into a RAY_SYM column (adaptive width) */
 static inline void ray_write_sym(void* data, int64_t row, uint64_t val, int8_t type, uint8_t attrs) {
     (void)type; /* only RAY_SYM now */

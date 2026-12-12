@@ -42,6 +42,72 @@ M -- ['p 'rfl_alter_fsym_w 'p]
 B -- ['rfl_alter_fsym_v 'q 'p]
 C -- ['p 'q 'p]
 
+;; insert of a symbol into such a vector: a symbol the file holds takes its
+;; position there, one it does not hold moves the vector to the runtime
+;; domain first, interning only the vector's own symbols.  Both were
+;; written as a runtime id the file does not have, read back as the null.
+(set MK (get (.db.splayed.get "/tmp/rfl_alter_fsym/t/" "/tmp/rfl_alter_fsym/.sym") 'k))
+(set MA MK)
+(insert 'MK 'q) -- 'MK
+MK -- ['p 'q 'p 'q]
+(insert 'MK 'rfl_alter_fsym_u) -- 'MK
+(insert 'MK 'p)
+MK -- ['p 'q 'p 'q 'rfl_alter_fsym_u 'p]
+MA -- ['p 'q 'p]
+;; a gathered vector its name alone holds, appended where it lies
+(set MG (at (get (.db.splayed.get "/tmp/rfl_alter_fsym/t/" "/tmp/rfl_alter_fsym/.sym") 'k) [0 1 2]))
+(insert 'MG 'q)
+(insert 'MG 'p)
+(insert 'MG 'rfl_alter_fsym_t)
+(insert 'MG ')
+MG -- ['p 'q 'p 'q 'p 'rfl_alter_fsym_t ']
+(nil? MG) -- [false false false false false false true]
+;; an insert at a position
+(set MP (get (.db.splayed.get "/tmp/rfl_alter_fsym/t/" "/tmp/rfl_alter_fsym/.sym") 'k))
+(insert 'MP 1 'q)
+MP -- ['p 'q 'q 'p]
+(insert 'MP 0 'rfl_alter_fsym_s)
+MP -- ['rfl_alter_fsym_s 'p 'q 'q 'p]
+
+;; a few cells of a larger vocabulary moving to the runtime domain read
+;; their symbols from the file one by one
+(.db.splayed.set "/tmp/rfl_alter_fsym/b/" (table [k] (list (as 'SYM (map (fn [i] (concat "w" (as 'STR (% i 150)))) (til 600))))) "/tmp/rfl_alter_fsym/.sym2")
+(set FG (at (get (.db.splayed.get "/tmp/rfl_alter_fsym/b/" "/tmp/rfl_alter_fsym/.sym2") 'k) [0 5 149]))
+(insert 'FG 'rfl_alter_fsym_q)
+FG -- ['w0 'w5 'w149 'rfl_alter_fsym_q]
+
+;; at several positions, or a vector of symbols at positions: the vectors
+;; move to the runtime domain first (a null was written, or the widths were
+;; refused)
+(set MV (get (.db.splayed.get "/tmp/rfl_alter_fsym/t/" "/tmp/rfl_alter_fsym/.sym") 'k))
+(insert 'MV [0 2] 'q)
+MV -- ['q 'p 'q 'q 'p]
+(set MW (at (get (.db.splayed.get "/tmp/rfl_alter_fsym/t/" "/tmp/rfl_alter_fsym/.sym") 'k) [0 1 2]))
+(insert 'MW [1] 'rfl_alter_fsym_r)
+MW -- ['p 'rfl_alter_fsym_r 'q 'p]
+(set MH (get (.db.splayed.get "/tmp/rfl_alter_fsym/t/" "/tmp/rfl_alter_fsym/.sym") 'k))
+(insert 'MH [0] ['q])
+MH -- ['q 'p 'q 'p]
+(set MR ['a 'b 'c])
+(insert 'MR [0 3] (take (get (.db.splayed.get "/tmp/rfl_alter_fsym/t/" "/tmp/rfl_alter_fsym/.sym") 'k) 2))
+MR -- ['p 'a 'b 'c 'q]
+
+;; a dict whose keys are such a column merges by the symbols, not by their
+;; positions in the file
+(set FD (dict (take (get (.db.splayed.get "/tmp/rfl_alter_fsym/t/" "/tmp/rfl_alter_fsym/.sym") 'k) 2) [7 8]))
+(concat (dict ['p 'rfl_alter_fsym_m] [100 101]) FD) -- (dict ['p 'rfl_alter_fsym_m 'q] [7 101 8])
+(set FB (dict (take (get (.db.splayed.get "/tmp/rfl_alter_fsym/b/" "/tmp/rfl_alter_fsym/.sym2") 'k) 150) (+ 450 (til 150))))
+(set FR (concat (dict ['w5 'rfl_alter_fsym_m 'w149] [100 101 102]) FB))
+(count FR) -- 151
+(at FR 'w5) -- 455
+(at FR 'w0) -- 450
+(at FR 'w149) -- 599
+(at FR 'rfl_alter_fsym_m) -- 101
+(at (key FR) [0 3 4]) -- ['w5 'w0 'w1]
+
+;; a few keys of the larger vocabulary are read from the file one by one
+(concat (dict ['w5 'rfl_alter_fsym_m] [100 101]) (dict (take (get (.db.splayed.get "/tmp/rfl_alter_fsym/b/" "/tmp/rfl_alter_fsym/.sym2") 'k) 3) [7 8 9])) -- (dict ['w5 'rfl_alter_fsym_m 'w0 'w1 'w2] [100 101 7 8 9])
+
 ;; neither the table on disk nor its symbol file is touched
 (get (.db.splayed.get "/tmp/rfl_alter_fsym/t/" "/tmp/rfl_alter_fsym/.sym") 'k) -- ['p 'q 'p]
 (.sys.exec "rm -rf /tmp/rfl_alter_fsym") -- 0
