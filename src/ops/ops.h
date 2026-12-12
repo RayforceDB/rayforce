@@ -1574,6 +1574,9 @@ void    ray_pmap_test_clock(int64_t (*fn)(void));
 /* Test seam: the clock pmap's workers time their chunks by (thread-safe;
  * NULL: the real one). */
 void    ray_pmap_test_task_clock(int64_t (*fn)(void));
+/* Test seam: whether pmap's dispatch takes `fn` as pure, in place of
+ * ray_pmap_fn_pure (NULL: the proof). */
+void    ray_pmap_test_pure(bool (*fn)(ray_t*));
 ray_t* ray_active_query_literal(int64_t sym);
 bool ray_query_expr_reads_rows(ray_t* expr);
 /* Is an update's output being evaluated, with no query opened inside it?
