@@ -1588,6 +1588,23 @@ RW -- (select {a: (avg (do (in x w))) m: (max (do (in x w))) from: TQ by: g wher
 (type (at RK 'a)) -- 'F64
 (de (ser RK)) -- RK
 (set TQ 0)
+;; made in the per-group pass: avg of in from its count of trues, min and
+;; max of find from the places it found, a group that found none null,
+;; each group's atom as the call on its cell gives it, on every key type
+(set TN (table [g x w] (list ['a 'a 'b 'b 'c 'c 'c] [5 6 7 8 1 2 0Nl] [6 0Nl 9 9 2 2 3])))
+(set RN (select {a: (avg (find w x)) m: (min (find w x)) x: (max (find w x)) b: (avg (not-in x w)) n: (min (in x w)) y: (max (in x w)) from: TN by: g}))
+RN -- (select {a: (avg (do (find w x))) m: (min (do (find w x))) x: (max (do (find w x))) b: (avg (do (not-in x w))) n: (min (do (in x w))) y: (max (do (in x w))) from: TN by: g})
+(at RN 'a) -- [0.0 0Nf 0.0]
+(at RN 'm) -- [0 0Nl 0]
+(at RN 'x) -- [0 0Nl 0]
+(de (ser RN)) -- RN
+(set TM (table [g x w] (list [1 1 1 2] [3 2 9 4] [2 3 4 4])))
+(at (select {a: (avg (find w x)) from: TM by: g}) 'a) -- [0.5 0.0]
+(at (select {m: (min (find w x)) x: (max (find w x)) from: TM by: g}) 'x) -- [1 0]
+(at (select {m: (min (find w x)) x: (max (find w x)) from: TM by: g}) 'm) -- [0 0]
+(set TM 0)
+(set TN 0)
+(set RN 0)
 (set RQ 0)
 (set DQ 0)
 (set RW 0)
