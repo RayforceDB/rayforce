@@ -3659,6 +3659,32 @@ static bool in_guid_set_has_str(ray_graph_t* g, ray_t* set) {
     return false;
 }
 
+/* Does the graph scan a name the table has no column for?  Such a scan,
+ * and a node over it (first, max, ...), is typed 0, LIST's tag, though it
+ * holds nothing; the compiled query raises the missing column. */
+static bool graph_has_invalid_scan(ray_graph_t* g) {
+    for (uint32_t i = 0; i < g->node_count; i++)
+        if (g->nodes[i].opcode == OP_SCAN && (g->nodes[i].flags & OP_FLAG_INVALID_SCAN))
+            return true;
+    return false;
+}
+
+/* Does in / not-in over these operands answer something other than the
+ * bool per row the membership kernel writes?  A LIST operand does: as the
+ * subject the builtin answers each cell's membership, a list when a cell
+ * is a vector; as the set its cells are values of any type, which the
+ * kernel would read as raw payloads.  So does a string literal against a
+ * string literal, answered per character.  The evaluator takes such a call
+ * and answers it as the bare `in` does. */
+static bool in_answer_not_per_row(ray_graph_t* g, ray_op_t* left, ray_op_t* right,
+                                  int8_t lvt, int8_t rvt) {
+    int8_t lt = RAY_IS_PARTED(lvt) ? (int8_t)RAY_PARTED_BASETYPE(lvt) : lvt;
+    int8_t rt = RAY_IS_PARTED(rvt) ? (int8_t)RAY_PARTED_BASETYPE(rvt) : rvt;
+    if (lt == RAY_LIST || rt == RAY_LIST)
+        return !graph_has_invalid_scan(g);
+    return dag_cmp_kind(g, left, lt) == CK_TEXT && dag_cmp_kind(g, right, rt) == CK_TEXT;
+}
+
 /* Is `set` a name that reaches a global value no const node can hold (a
  * list, a dict) — not a formal, an alias, a local or a column? */
 static bool in_set_names_global_value(ray_graph_t* g, ray_t* set) {
@@ -5574,6 +5600,9 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                 }
                 int8_t lvt = dag_operand_type(g, left);
                 int8_t rvt = dag_operand_type(g, right);
+                if ((ctor == ray_in || ctor == ray_not_in) &&
+                    in_answer_not_per_row(g, left, right, lvt, rvt))
+                    return NULL;
                 /* Inside an if arm the pair is not raised here (the arm may
                  * never be selected): the evaluator takes the expression. */
                 if (dag_arith_rejects_text(fname, fname_len, lvt, rvt)) {
@@ -11637,6 +11666,7 @@ struct wv_scope_s {
                                    * constant derives (#1654) but holds none */
     bool    unk[WV_MAX_NAMES];    /* helper_result_one_value: its value's shape
                                    * is not known while planning */
+    bool    list[WV_MAX_NAMES];   /* holds what reads a LIST column of the rows */
     ray_t*  fnv[WV_MAX_NAMES];               /* a lambda it holds, or NULL */
     const wv_scope_t* fnsc[WV_MAX_NAMES];    /* where that literal was written */
     int     n;
@@ -11713,6 +11743,7 @@ static void wv_scope_copy(wv_scope_t* d, const wv_scope_t* s) {
     d->let_sym1 = s->let_sym1; d->n = s->n;
     for (int k = 0; k < s->n; k++) {
         d->names[k] = s->names[k]; d->derived[k] = s->derived[k]; d->rows[k] = s->rows[k]; d->unk[k] = s->unk[k];
+        d->list[k] = s->list[k];
         d->fnv[k] = s->fnv[k]; d->fnsc[k] = s->fnsc[k];
     }
 }
@@ -11745,17 +11776,40 @@ static bool wv_name_derived_as(const wv_scope_t* sc, int64_t sym, bool rows) {
     return tbl_has_col(tbl, sym);
 }
 
+static bool expr_reads_list_col(ray_t* e, ray_t* tbl, int depth);
+/* Does `e` in a helper's body read a LIST column of the rows: a name bound
+ * to what reads one (wv_scope_s.list), a free name of such a source column,
+ * or a call over one?  A quote or a lambda literal does not. */
+static bool wv_reads_list(ray_t* e, const wv_scope_t* sc, int depth) {
+    if (!e || depth > WV_MAX_DEPTH) return false;
+    if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) {
+        int k;
+        const wv_scope_t* at = wv_find(sc, e->i64, &k);
+        if (at) return k >= 0 && at->list[k];
+        ray_t* tbl = NULL;
+        for (const wv_scope_t* s = sc; s && !tbl; s = s->up) tbl = s->tbl;
+        return tbl && expr_reads_list_col(e, tbl, 0);
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    const void* nat = wv_head_native(es[0], sc);
+    if (nat == (const void*)ray_quote_fn || nat == (const void*)ray_fn) return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (wv_reads_list(es[i], sc, depth + 1)) return true;
+    return false;
+}
+
 /* Record that `sym` is now bound to a value derived from the arguments, or
  * not, holding no lambda the walk follows.  False when there are too many
  * names to track. */
 static bool wv_name_set(wv_scope_t* sc, int64_t sym, bool d) {
     for (int k = 0; k < sc->n; k++)
         if (sc->names[k] == sym) {
-            sc->derived[k] = sc->rows[k] = d; sc->unk[k] = false; sc->fnv[k] = NULL; sc->fnsc[k] = NULL;
+            sc->derived[k] = sc->rows[k] = d; sc->unk[k] = sc->list[k] = false; sc->fnv[k] = NULL; sc->fnsc[k] = NULL;
             return true;
         }
     if (sc->n >= WV_MAX_NAMES) return false;
-    sc->names[sc->n] = sym; sc->derived[sc->n] = sc->rows[sc->n] = d; sc->unk[sc->n] = false;
+    sc->names[sc->n] = sym; sc->derived[sc->n] = sc->rows[sc->n] = d; sc->unk[sc->n] = sc->list[sc->n] = false;
     sc->fnv[sc->n] = NULL; sc->fnsc[sc->n] = NULL; sc->n++;
     return true;
 }
@@ -11817,7 +11871,7 @@ static bool wv_drop_nested_rows(ray_t* e, wv_scope_t* sc, bool skip_top, int dep
 static bool wv_rowfree(ray_t* e, const wv_scope_t* sc, int depth);
 /* The names the arms of the if being walked bind, each with whether one
  * of those arms derives it (and its rows): `ag`, NULL outside such an if. */
-typedef struct { int64_t names[WV_MAX_NAMES]; bool d[WV_MAX_NAMES], r[WV_MAX_NAMES]; int n; } wv_arm_group_t;
+typedef struct { int64_t names[WV_MAX_NAMES]; bool d[WV_MAX_NAMES], r[WV_MAX_NAMES], l[WV_MAX_NAMES]; int n; } wv_arm_group_t;
 /* `arm`: `e` is the statement, or an arm of an `if` in it whose conditions
  * are the same for every row (wv_rowfree), reached only through such arms:
  * a `let` there binds its name, from the arguments when its value is, as
@@ -11849,6 +11903,7 @@ static bool wv_drop_nested_in(ray_t* e, wv_scope_t* sc, bool skip_top, int depth
             bool st = nat == (const void*)ray_set_fn;
             bool d = as || ((st ? sarm && !in_do : arm || maybe) && depth > 0 && wv_derives_as(es[2], sc, 0, false));
             bool r = as || (d && wv_derives_as(es[2], sc, 0, true));
+            bool l = !as && d && wv_reads_list(es[2], sc, 0);
             /* in an arm the if's literal tests never take, or one a test
              * that is not a literal but the same for every row may skip, a
              * name derived before the if stays derived: the direct call
@@ -11857,17 +11912,23 @@ static bool wv_drop_nested_in(ray_t* e, wv_scope_t* sc, bool skip_top, int depth
             if ((st ? dead && sarm : dead || maybe) && !as && !in_do && depth > 0)
                 for (int k = 0; k < sc->n; k++)
                     if (sc->names[k] == es[1]->i64) { d = d || sc->derived[k]; r = r || sc->rows[k]; }
+            /* a name bound to what reads a LIST column before the if keeps
+             * that mark in an arm that may not be taken: the whole column
+             * may keep the earlier binding */
+            if (arm && !as && !in_do && depth > 0)
+                for (int k = 0; k < sc->n; k++)
+                    if (sc->names[k] == es[1]->i64) l = l || sc->list[k];
             /* in an arm, a name another arm of the same if derives stays
              * derived: whichever arm the whole column takes, it is read
              * whole, as the direct call reads it */
             if ((st ? sarm : arm) && !as && depth > 0 && ag && !dead) {
                 int j = 0;
                 while (j < ag->n && ag->names[j] != es[1]->i64) j++;
-                if (j < ag->n) { d = d || ag->d[j]; r = r || ag->r[j]; ag->d[j] = d; ag->r[j] = r; }
-                else if (ag->n < WV_MAX_NAMES) { ag->names[j] = es[1]->i64; ag->d[j] = d; ag->r[j] = r; ag->n++; }
+                if (j < ag->n) { d = d || ag->d[j]; r = r || ag->r[j]; l = l || ag->l[j]; ag->d[j] = d; ag->r[j] = r; ag->l[j] = l; }
+                else if (ag->n < WV_MAX_NAMES) { ag->names[j] = es[1]->i64; ag->d[j] = d; ag->r[j] = r; ag->l[j] = l; ag->n++; }
             }
             if (!wv_name_set(sc, es[1]->i64, d)) return false;
-            for (int k = 0; k < sc->n; k++) if (sc->names[k] == es[1]->i64) sc->rows[k] = r;
+            for (int k = 0; k < sc->n; k++) if (sc->names[k] == es[1]->i64) { sc->rows[k] = r; sc->list[k] = l; }
         }
         /* an if, and or or whose tests (an and / or: its operands before
          * the last) read a row chooses per element: its later operands are
@@ -11909,9 +11970,10 @@ static bool wv_drop_nested_in(ray_t* e, wv_scope_t* sc, bool skip_top, int depth
         for (int j = 0; ok && outer && j < grp.n; j++) {
             int m = 0;
             while (m < outer->n && outer->names[m] != grp.names[j]) m++;
-            if (m < outer->n) { outer->d[m] = outer->d[m] || grp.d[j]; outer->r[m] = outer->r[m] || grp.r[j]; }
-            else if (outer->n < WV_MAX_NAMES) {
-                outer->names[m] = grp.names[j]; outer->d[m] = grp.d[j]; outer->r[m] = grp.r[j]; outer->n++;
+            if (m < outer->n) {
+                outer->d[m] = outer->d[m] || grp.d[j]; outer->r[m] = outer->r[m] || grp.r[j]; outer->l[m] = outer->l[m] || grp.l[j];
+            } else if (outer->n < WV_MAX_NAMES) {
+                outer->names[m] = grp.names[j]; outer->d[m] = grp.d[j]; outer->r[m] = grp.r[j]; outer->l[m] = grp.l[j]; outer->n++;
             }
         }
     }
@@ -12089,6 +12151,8 @@ static bool wv_walk_lambda(ray_t* fnv, const wv_scope_t* lex, ray_t* const* args
             /* whether it holds the rows: what its argument reads */
             inner.rows[k] = passed && (!args || (j < nargs &&
                             (sc ? wv_derives_as(args[j], sc, 0, true) : expr_refs_row_column(args[j], tbl))));
+            inner.list[k] = inner.rows[k] && args && j < nargs &&
+                            (sc ? wv_reads_list(args[j], sc, 0) : expr_reads_list_col(args[j], tbl, 0));
             if (j < nargs) {
                 ray_t* fv; const wv_scope_t* fl;
                 if (wv_fn_of(args[j], tbl, sc, &fv, &fl)) { inner.fnv[k] = fv; inner.fnsc[k] = fl; }
@@ -12123,6 +12187,7 @@ static bool wv_walk_stmts(ray_t* const* sts, int64_t nst, ray_t* tbl, int depth,
             if (ss[1]->type == -RAY_SYM) {
                 bool d = wv_derives(ss[2], inner, 0);
                 bool r = wv_derives_as(ss[2], inner, 0, true);
+                bool lst = wv_reads_list(ss[2], inner, 0);
                 ray_t* fv = NULL; const wv_scope_t* fl = NULL;
                 bool isfn = wv_fn_of(ss[2], tbl, inner, &fv, &fl);
                 if (!wv_name_set(inner, ss[1]->i64, d))
@@ -12130,6 +12195,7 @@ static bool wv_walk_stmts(ray_t* const* sts, int64_t nst, ray_t* tbl, int depth,
                 for (int kk = 0; kk < inner->n; kk++)
                     if (inner->names[kk] == ss[1]->i64) {
                         inner->rows[kk] = r;
+                        inner->list[kk] = lst;
                         if (isfn) { inner->fnv[kk] = fv; inner->fnsc[kk] = fl; }
                     }
             }
@@ -12151,6 +12217,18 @@ static bool wv_no_param_lambda(ray_t* fnv, const wv_scope_t* lex) {
     ray_t* p = NULL; ray_t* const* b; int64_t nb;
     if (!fnv || !wv_lambda_value(fnv, lex != NULL || fnv->type == RAY_LAMBDA, &p, &b, &nb)) return false;
     return p && p->type > 0 && p->len == 0;
+}
+
+/* Is `e`, called through the builtin `fn`, an in or a not-in with an
+ * operand that reads a LIST column of the rows?  `sc`: in a helper's body,
+ * read through its parameters and lets (wv_reads_list). */
+static bool in_call_reads_list_col(ray_t* e, const ray_t* fn, ray_t* tbl, const wv_scope_t* sc) {
+    if (e->len != 3 || fn->type != RAY_BINARY) return false;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    if (f != (const void*)ray_in_eval_fn && f != (const void*)ray_not_in_fn) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (sc) return wv_reads_list(es[1], sc, 0) || wv_reads_list(es[2], sc, 0);
+    return expr_reads_list_col(es[1], tbl, 0) || expr_reads_list_col(es[2], tbl, 0);
 }
 
 /* `agg`: find, instead of a whole-column verb, an aggregate applied in a
@@ -12280,6 +12358,12 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
         }
         break;
     }
+    /* in / not-in with an operand that reads a LIST column, which the
+     * planner leaves to the evaluator (in_answer_not_per_row): the bare in
+     * over the whole columns, as update and where: read it, not each row's
+     * cell against the other operand's cell; in a helper's body, through
+     * an argument that reads one */
+    if (!agg && in_call_reads_list_col(e, fn, tbl, sc)) return true;
     if (agg) {
         /* in a helper's body, an aggregate over its argument; in the
          * query's own expression, a head holding str-join */
@@ -42614,13 +42698,13 @@ static __attribute__((noinline, cold)) ray_t* in_post_take(in_atom_ctx_t* x, ray
 }
 
 /* Is the atom `v` a null for a membership in `col`, which is then false
- * for in and not-in alike?  A string's "" is a value against a STR or a
- * LIST column, whatever its other cells hold, as the bare `in` reads it;
- * it is the null of every other column, as ' is of a SYM one. */
+ * for in and not-in alike?  Against a LIST column a null is a value,
+ * whatever its other cells hold, as the bare `in` reads it, and so is a
+ * string's "" against a STR column; it is the null of every other column,
+ * as ' is of a SYM one. */
 static bool in_atom_null_for(ray_t* v, ray_t* col) {
-    if (!RAY_ATOM_IS_NULL(v)) return false;
-    if (v->type != -RAY_STR) return true;
-    return col->type != RAY_STR && col->type != RAY_LIST;
+    if (!RAY_ATOM_IS_NULL(v) || col->type == RAY_LIST) return false;
+    return v->type != -RAY_STR || col->type != RAY_STR;
 }
 
 /* The result `r` of the select with each membership taken by in_post_take
@@ -42677,6 +42761,13 @@ static __attribute__((noinline, cold)) ray_t* in_post_apply(ray_t* r, in_post_t*
     return r;
 }
 
+/* Is `c` the name of a LIST column of the rows read? */
+static bool in_atom_list_col(in_atom_ctx_t* x, ray_t* c) {
+    if (c->type != -RAY_SYM || (c->attrs & ATTR_QUOTED) || !sym_names_col(x->src, c->i64)) return false;
+    ray_t* col = ray_table_col(x->src, c->i64);
+    return col && !RAY_IS_ERR(col) && col->type == RAY_LIST;
+}
+
 /* The membership of the atom `v` in `c` over the rows read, for `mf`: the
  * equality scan of the planner, (count c) of the rows where (== c v) holds
  * too, for a column of a type it reads as the membership does; else the
@@ -42685,9 +42776,10 @@ static __attribute__((noinline, cold)) ray_t* in_post_apply(ray_t* r, in_post_t*
 static ray_t* in_atom_member(in_atom_ctx_t* x, ray_t* (*mf)(ray_t*, ray_t*), ray_t* v, ray_t* c, int64_t upto) {
     bool alias = expr_names_output(c, x->keys, IN_NAMES_DEPTH);
     if (alias && x->update) return NULL;
-    /* in a query, a null atom is a member of no column, nor its negation;
-     * a string's "" is decided by the column it meets (in_atom_null_for) */
-    if (v->type != -RAY_STR && RAY_ATOM_IS_NULL(v)) return make_bool(0);
+    /* in a query, a null atom is a member of no column, nor its negation,
+     * but a LIST column's, whose cells are values; a string's "" is decided
+     * by the column it meets (in_atom_null_for) */
+    if (v->type != -RAY_STR && RAY_ATOM_IS_NULL(v) && !in_atom_list_col(x, c)) return make_bool(0);
     if (alias && g_in_post && x->top) {
         ray_t* ph = in_post_take(x, mf, v, c, upto);
         if (ph) return ph;

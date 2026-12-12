@@ -358,9 +358,154 @@
 (set SETY (list 'qq 'zz))
 (set TYS (table [y n] (list ['p 'qq 'zz] [1 2 3])))
 (at (select {from: TYS where: (in y SETY)}) 'n) -- [2 3]
-;; a LIST column's cell may be a vector: no verdict per row, a clean error
-(set TLS (table [l n] (list (list ["a" "b"] "a" ["c"]) [1 2 3])))
-(select {from: TLS where: (in l ["a"])}) !- nyi
+;; a LIST column answers on every route of a query as the bare in over its
+;; cells.  As the subject each cell's membership is the answer, a list when
+;; a cell is a vector, which a where: takes as no mask, as `where` does
+(set LS (list ["a" "b"] "a" ["c"]))
+(set TLS (table [l n] (list LS [1 2 3])))
+(where (in LS ["a"])) !- type
+(select {from: TLS where: (in l ["a"])}) !- type
+(select {from: TLS where: (not-in l "a")}) !- type
+(at (select {r: (in l ["a"]) from: TLS}) 'r) -- (in LS ["a"])
+(at (select {r: (in l "a") from: TLS}) 'r) -- (in LS "a")
+(at (select {r: (not-in l ["a" "c"]) from: TLS}) 'r) -- (not-in LS ["a" "c"])
+(at (update {r: (in l "a") from: TLS}) 'r) -- (in LS "a")
+;; a column of atoms of mixed types, which (table) would not keep a LIST
+(set LA (list "a" "c" 1 "b" 'x 2.5))
+(set GA [0 0 1 1 2 2])
+(set TLA (drop (table [l n g] (list (concat (list [0]) LA) (concat -1 (til 6)) (concat 0 GA))) 1))
+(type (at TLA 'l)) -- 'LIST
+(at (select {from: TLA where: (in l ["a" "b"]) n: n}) 'n) -- (where (in LA ["a" "b"]))
+(at (select {from: TLA where: (in l "a") n: n}) 'n) -- (where (in LA "a"))
+(at (select {from: TLA where: (not-in l ["a" "b"]) n: n}) 'n) -- (where (not-in LA ["a" "b"]))
+(at (select {from: TLA where: (in l [1 2]) n: n}) 'n) -- (where (in LA [1 2]))
+(at (select {from: TLA where: (in l ['x]) n: n}) 'n) -- (where (in LA ['x]))
+(at (select {from: TLA where: (and (> n 0) (in l ["a" "b"])) n: n}) 'n) -- (where (and (> (til 6) 0) (in LA ["a" "b"])))
+(at (select {r: (in l ["a" "b"]) from: TLA}) 'r) -- (in LA ["a" "b"])
+(at (select {r: (not-in l [1 2]) from: TLA}) 'r) -- (not-in LA [1 2])
+(at (select {r: (in l 2.5) from: TLA}) 'r) -- (in LA 2.5)
+(at (select {r: (in l ["a" "b"]) from: TLA where: (> n 2)}) 'r) -- (in (drop LA 3) ["a" "b"])
+(at (select {r: (sum (in l ["a" "b"])) from: TLA by: g}) 'r) -- (map (fn [k] (sum (in (at LA (where (== GA k))) ["a" "b"]))) [0 1 2])
+(at (update {r: (in l ["a" "b"]) from: TLA}) 'r) -- (in LA ["a" "b"])
+(at (update {n: 99 from: TLA where: (in l ["a" "b"])}) 'n) -- [99 1 2 99 4 5]
+(at (update {n: 99 from: TLA where: (not-in l ["a" "b"])}) 'n) -- [0 99 99 3 99 99]
+;; as the set its cells are values of any type, matched whole
+(set LB (list [9 9] 1 "a" 3 'x 2.5))
+(set TLB (table [n l f y g] (list (til 6) LB [1.0 2.5 3.0 0.5 1.5 2.0] ['a 'x 'c 'd 'e 'b] GA)))
+(at (select {from: TLB where: (in n l) n: n}) 'n) -- (where (in (til 6) LB))
+(at (select {from: TLB where: (not-in n l) n: n}) 'n) -- (where (not-in (til 6) LB))
+(at (select {from: TLB where: (in f l) n: n}) 'n) -- (where (in [1.0 2.5 3.0 0.5 1.5 2.0] LB))
+(at (select {from: TLB where: (in y l) n: n}) 'n) -- (where (in ['a 'x 'c 'd 'e 'b] LB))
+(at (select {r: (in n l) from: TLB}) 'r) -- (in (til 6) LB)
+(at (update {r: (in n l) from: TLB}) 'r) -- (in (til 6) LB)
+(at (select {r: (in n l) from: TLB by: g}) 'r) -- (map (fn [k] (in (at (til 6) (where (== GA k))) (at LB (where (== GA k))))) [0 1 2])
+(at (select {r: (in f l) from: TLB}) 'r) -- (in [1.0 2.5 3.0 0.5 1.5 2.0] LB)
+;; a projection reads the whole columns, not each row's cell against the
+;; other column's cell, which answered false on every row here
+(set FB [1.0 2.5 3.0 0.5 1.5 2.0])
+(at (select {r: (not-in f l) from: TLB}) 'r) -- (not-in FB LB)
+(at (select {r: (not (in f l)) from: TLB}) 'r) -- (not (in FB LB))
+(at (select {n: n r: (in f l) from: TLB}) 'r) -- (in FB LB)
+(at (select {r: (in f l) from: TLB where: (> n 0)}) 'r) -- (in (drop FB 1) (drop LB 1))
+(at (select {r: (in l f) from: TLB}) 'r) -- (in LB FB)
+(at (select {r: (not-in l f) from: TLB}) 'r) -- (not-in LB FB)
+(at (update {r: (in f l) from: TLB}) 'r) -- (in FB LB)
+(at (update {r: (in f l) from: TLB where: (> n 0)}) 'r) -- (concat false (in (drop FB 1) (drop LB 1)))
+(at (update {r: (in l f) from: TLB}) 'r) -- (in LB FB)
+;; so does one an earlier output names, or a helper or a lambda written in
+;; place reaches through its arguments, a let or a source column
+(at (select {a: l r: (in f a) from: TLB}) 'r) -- (in FB LB)
+(at (select {a: l r: (in f a) from: TLB where: (> n 0)}) 'r) -- (in (drop FB 1) (drop LB 1))
+(set HIN (fn [x y] (in x y)))
+(at (select {r: (HIN f l) from: TLB}) 'r) -- (in FB LB)
+(at (select {r: ((fn [x y] (in x y)) f l) from: TLB}) 'r) -- (in FB LB)
+(set HIL (fn [x] (in x l)))
+(at (select {r: (HIL f) from: TLB}) 'r) -- (in FB LB)
+(set HNI (fn [x y] (not-in y x)))
+(at (select {r: (HNI f l) from: TLB}) 'r) -- (not-in LB FB)
+(set HLET (fn [x y] (let z y) (in x z)))
+(at (select {r: (HLET f l) from: TLB}) 'r) -- (in FB LB)
+(at (select {r: ((fn [x y] (let z y) (not-in x z)) f l) from: TLB}) 'r) -- (not-in FB LB)
+(at (update {r: (HLET f l) from: TLB}) 'r) -- (in FB LB)
+(set HIF (fn [x y] (if (> 2 1) (let z y) (let z x)) (in x z)))
+(at (select {r: (HIF f l) from: TLB}) 'r) -- (in FB LB)
+(set HIF2 (fn [x y] (if (< 2 1) (let z x) (let z y)) (in x z)))
+(at (select {r: (HIF2 f l) from: TLB}) 'r) -- (in FB LB)
+(set HIF3 (fn [x y] (let z y) (if (> 1 2) (let z x) 0) (in x z)))
+(at (select {r: (HIF3 f l) from: TLB}) 'r) -- (in FB LB)
+(set HIF4 (fn [x y] (let z y) (if (> 1 2) (let z 7) 0) (in x z)))
+(at (select {r: (HIF4 f l) from: TLB}) 'r) -- (in FB LB)
+;; a lambda map gives each value of the column reads the set whole, as bare
+(at (select {r: (map (fn [c] (in c l)) f) from: TLB}) 'r) -- (map (fn [c] (in c LB)) FB)
+;; under by: a LIST column answers as a typed column of the same values:
+;; select reads the whole columns and splits the answer by group, update
+;; reads each group's rows
+(set WN [9.0 9.0 2.5 9.0 9.0 9.0])
+(set TLN (drop (table [f l w g] (list (concat 0.0 FB) (concat (list [0]) (as 'LIST WN)) (concat 0.0 WN) (concat 0 GA))) 1))
+(type (at TLN 'l)) -- 'LIST
+(at (select {r: (in f l) from: TLN by: g}) 'r) -- (at (select {r: (in f w) from: TLN by: g}) 'r)
+(at (select {r: (sum (in f l)) from: TLN by: g}) 'r) -- (at (select {r: (sum (in f w)) from: TLN by: g}) 'r)
+(at (update {r: (in f l) from: TLN by: g}) 'r) -- (at (update {r: (in f w) from: TLN by: g}) 'r)
+(at (update {r: (in f l) from: TLN by: g}) 'r) -- (take false 6)
+(at (select {r: (map (fn [c] (in c l)) f) from: TLN}) 'r) -- (at (select {r: (map (fn [c] (in c w)) f) from: TLN}) 'r)
+(at (select {r: (map (fn [c] (in c w)) f) from: TLN}) 'r) -- (map (fn [c] (in c WN)) FB)
+(at (select {r: (in f l) from: TLN}) 'r) -- (at (select {r: (in f w) from: TLN}) 'r)
+(at (select {r: (in f l) from: TLN}) 'r) -- [false true false false false false]
+;; a computed LIST set answers the same
+(at (select {r: (in n (reverse l)) from: TLB}) 'r) -- (in (til 6) (reverse LB))
+(at (select {from: TLB where: (in f (reverse l)) n: n}) 'n) -- (where (in [1.0 2.5 3.0 0.5 1.5 2.0] (reverse LB)))
+;; a string, GUID or SYM column against a LIST column answers as before
+(set LSL (list [9 9] "a" "" 'x))
+(set TSL (table [s l] (list ["a" "b" "zz" ""] LSL)))
+(at (select {r: (in s l) from: TSL}) 'r) -- (in ["a" "b" "zz" ""] LSL)
+(at (select {r: (not-in s l) from: TSL}) 'r) -- (not-in ["a" "b" "zz" ""] LSL)
+(set GG (guid 3))
+(set LG (list [9 9] (at GG 1) "x"))
+(set TG (table [u l] (list GG LG)))
+(at (select {r: (in u l) from: TG}) 'r) -- (in GG LG)
+(at (select {r: (in u l) from: TG}) 'r) -- [false true false]
+(set LSY (list "a" 'b 1))
+(set TSY (drop (table [y l] (list ['z 'a 'b 'c] (concat (list [0]) LSY))) 1))
+(type (at TSY 'l)) -- 'LIST
+(at (select {from: TSY where: (in y l) n: y}) 'n) -- ['a 'b]
+;; an atom against it is one verdict, spread over the rows
+(at (select {r: (in 1 l) from: TLB}) 'r) -- (take (in 1 LB) 6)
+(at (select {r: (not-in 1 l) from: TLB}) 'r) -- (take (not-in 1 LB) 6)
+(at (select {from: TLB where: (in 1 l) n: n}) 'n) -- (where (take (in 1 LB) 6))
+(at (select {from: TLB where: (in 'x l) n: n}) 'n) -- (where (take (in 'x LB) 6))
+(at (select {from: TLB where: (in 2.5 l) n: n}) 'n) -- (where (take (in 2.5 LB) 6))
+(at (select {from: TLB where: (not-in 7 l) n: n}) 'n) -- (where (take (not-in 7 LB) 6))
+(set LE (list [1 2] "" "a" "" (list) "b"))
+(set TLE (table [l g n] (list LE [1 1 2 2 3 3] (til 6))))
+(at (select {from: TLE where: (in "a" l) n: n}) 'n) -- (where (take (in "a" LE) 6))
+(at (select {from: TLE where: (in "zz" l) n: n}) 'n) -- (where (take (in "zz" LE) 6))
+(at (select {from: TLE where: (not-in "a" l) n: n}) 'n) -- (where (take (not-in "a" LE) 6))
+(at (select {from: TLE where: (not-in "zz" l) n: n}) 'n) -- (where (take (not-in "zz" LE) 6))
+(at (select {from: TLE where: (and (> n 1) (in "a" l)) n: n}) 'n) -- [2 3 4 5]
+(at (select {from: TLE where: (and (> n 2) (in "a" l)) n: n}) 'n) -- [3 4 5]
+(at (select {r: (in "a" l) from: TLE by: g}) 'r) -- (map (fn [k] (in "a" (at LE (where (== [1 1 2 2 3 3] k))))) [1 2 3])
+(at (select {c: (count n) from: TLE where: (in "a" l) by: g}) 'c) -- [2 2 2]
+(at (update {n: 99 from: TLE where: (in "a" l)}) 'n) -- (take 99 6)
+(at (update {n: 99 from: TLE where: (in "zz" l)}) 'n) -- (til 6)
+;; a string atom against a string atom answers per character, as bare
+(at (select {r: (in "a" "a") from: TLE}) 'r) -- (take (enlist (in "a" "a")) 6)
+(at (select {r: (not-in "a" "abc") from: TLE}) 'r) -- (take (enlist (not-in "a" "abc")) 6)
+;; "" against a LIST column is a value on every route, as the bare in
+(at (select {from: TLE where: (in "" l) n: n}) 'n) -- (where (take (in "" LE) 6))
+(at (select {from: TLE where: (not-in "" l) n: n}) 'n) -- (where (take (not-in "" LE) 6))
+(at (update {n: 99 from: TLE where: (in "" l)}) 'n) -- (take 99 6)
+(at (select {r: (in l "") from: TLE}) 'r) -- (in LE "")
+(at (select {r: (in l ["" "a"]) from: TLE}) 'r) -- (in LE ["" "a"])
+(at (select {r: (in "" "") from: TLE}) 'r) -- (take (enlist (in "" "")) 6)
+(at (select {r: (in "" "a") from: TLE}) 'r) -- (take (enlist (in "" "a")) 6)
+(at (select {r: (in "" (list "" "a")) from: TLE}) 'r) -- (take (in "" (list "" "a")) 6)
+(at (select {from: TLE where: (in "" (list "" "a")) n: n}) 'n) -- (where (take (in "" (list "" "a")) 6))
+;; a "" cell of a LIST column is a value too, kept by not-in
+(set LA2 (list "a" "" 1))
+(set TLA2 (drop (table [l n] (list (concat (list [0]) LA2) [-1 0 1 2])) 1))
+(at (select {from: TLA2 where: (not-in l ["a"]) n: n}) 'n) -- (where (not-in LA2 ["a"]))
+(at (select {from: TLA2 where: (in l (list "" 1)) n: n}) 'n) -- (where (in LA2 (list "" 1)))
+(at (select {r: (not-in l "") from: TLA2}) 'r) -- (not-in LA2 "")
 
 ;; a numeric column against a string set matches no row, as bare; a SYM
 ;; column reads the strings as symbols, in a query as == does (#1493), and
@@ -606,3 +751,27 @@
 (set SZ 0)
 (set MZ 0)
 (.sys.exec "rm -rf rf_in_tzone") -- 0
+
+;; a null atom cell of a LIST column is a value, as the bare in reads it:
+;; in and not-in answer its membership in every place, a set holding a
+;; null too, and a null atom against a LIST column holding one is a member
+(set TN (drop (table [l n s] (list (concat (list [0]) (list 1 2 0Nl 4)) [0 1 2 3 4] ['z 'a 'b 'c 'd])) 1))
+(set TF (drop (table [l n] (list (concat (list [0]) (list 1.5 0Nf 2.5 "x")) [0 1 2 3 4])) 1))
+(not-in (at TN 'l) [1 2 3 4]) -- [false false true false]
+(at (select {r: (not-in l [1 2 3 4]) from: TN}) 'r) -- [false false true false]
+(at (select {r: (in l l) from: TN}) 'r) -- [true true true true]
+(at (select {r: (in l (list 0Nl 'a)) from: TN}) 'r) -- [false false true false]
+(at (select {r: (in l (list 0Nf "x")) from: TF}) 'r) -- [false true false true]
+(at (select {from: TN where: (in l (list 0Nl 'a))}) 'n) -- [3]
+(at (update {r: (not-in l [1 2 3 4]) from: TN}) 'r) -- [false false true false]
+(set hn (fn [x y] (in x y)))
+(set hnl (fn [x y] (do (let z x) (in z y))))
+(at (select {r: (hn l (list 0Nl 'a)) from: TN}) 'r) -- [false false true false]
+(at (select {r: (hnl l (list 0Nl 'a)) from: TN}) 'r) -- [false false true false]
+(at (select {r: ((fn [x] (in x (list 0Nl 'a))) l) from: TN}) 'r) -- [false false true false]
+(in 0Nl (at TN 'l)) -- true
+(at (select {r: (in 0Nl l) from: TN}) 'r) -- [true true true true]
+(at (update {r: (in 0Nl l) from: TN}) 'r) -- [true true true true]
+(count (select {from: TN where: (in 0Nl l)})) -- 4
+;; a typed column keeps the query's rule: a null row is in no set
+(at (select {r: (in n [0Nl 1]) from: (table [n] (list [1 0Nl 3]))}) 'r) -- [true false false]
