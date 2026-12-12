@@ -439,6 +439,32 @@ through `eval`, and a lambda bound by a `let` in the
 projection and then called, `(do (let h (fn [x] (let y 1) (reverse x))) (h b))`
 ([#1654](https://github.com/RayforceDB/rayforce/issues/1654)).
 
+A lookup of the rows counts as such a verb. In the body, an `in` or a
+`not-in` whose needle and set both hold the rows the helper is given
+(through `let`s and calls, as above) or a source column it reads by name,
+`(fn [a b] (let y b) (in a y))`, and a `find` whose list does, are read
+whole by the direct call, so the helper is called with the columns (the
+rows `where:` keeps), as `update` calls it, not once per row with one cell
+of the set; a body that
+goes on to a running function, `(fn [a b] (let m (in a b)) (* m (deltas a)))`,
+then runs it over the column too, where it raised `type`. In the query's own
+expression a `find` whose list reads a column and whose needles read no
+aggregate, `(find w x)`, `(find x w)` or `(find w 3.0)`, answers as the
+direct call over the (kept) columns, alone, under a call and beside a
+helper, where it raised `type`; one index, of an atom needle, is spread
+over the rows as `update` writes it. So does an `in` or a `not-in` of a
+column in a column beside such a helper, `(+ (in x w) (h x))`. A set or a
+list that holds no row, `(find [1.0 3.0] x)` or a constant the helper is
+given, is looked up row by row as before, as is a membership of a needle
+that holds no row in the body (an atom the helper is given), and one only
+reached through an `if` arm whose test reads a row. A set the query
+writes with `list` or `enlist`, `(in x (list w 9.0))`, is taken whole, as
+the direct call takes it. A `list` a helper's body builds is the helper's
+value, read whole as the direct call reads it, however the helper is
+spelled, and an `in` or a `not-in` with a LIST column operand,
+`(in L (list n 9))`, is the bare `in` over the whole columns, as for any
+other set. Under `by:` each group answers as before.
+
 The same holds for an aggregate: a helper the planner does not inline whose
 body applies an aggregate to its argument, by the same rule, means what its
 body written inline means. In a keyless select it is evaluated once over the

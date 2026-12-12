@@ -648,6 +648,183 @@
 (set PE 0)
 (.sys.exec "rm -rf rf_in_str_e") -- 0
 
+;; ========== A SET OR A LIST READ FROM THE ROWS, KEYLESS ==========
+;; In a select without by:, an in / not-in of a column in a column, and a
+;; find whose list is a column, read that set or list whole: the output
+;; answers as the direct call over the columns (the rows where: keeps), as
+;; update answers, beside a helper the planner does not inline, inside such
+;; a helper's body, and find alone.  Before, such an output ran row by row:
+;; each row's cell was tested against its own cell of the set, and find of
+;; a cell raised type.
+(set TW (table [w x g] (list [1.0 2.5 3.0 0.5 1.5 2.0] [2.5 9.0 1.0 0.5 3.0 7.0] [0 0 1 1 2 2])))
+(set TWK (select {from: TW where: (> x 1.0)}))
+(set XA (at TW 'x))
+(set WA (at TW 'w))
+(set XK (at TWK 'x))
+(set WK (at TWK 'w))
+(set hk (fn [a] (let y a) (* 0 y)))
+(set hk1 (fn [a] (* 0 a)))
+(set hin (fn [a b] (let y b) (in a y)))
+(set hnin (fn [a b] (let y b) (not-in a y)))
+(set hfd (fn [a b] (let y b) (find y a)))
+(set hfdl (fn [a b] (let y a) (find y b)))
+(set hfdc (fn [a] (let y a) (find [1.0 3.0] y)))
+(set hds (fn [a b] (let m (in a b)) (* m (deltas a))))
+(set hfree (fn [z] (let q 1) (+ z (in x w))))
+(set hnest (fn [a b] (let q 1) (hin a b)))
+(set myfind find)
+;; beside a helper the planner does not inline
+(at (select {r: (+ (in x w) (hk x)) from: TW}) 'r) -- (+ (in XA WA) (hk XA))
+(at (select {r: (+ (in x w) (hk x)) from: TW}) 'r) -- (at (update {r: (+ (in x w) (hk x)) from: TW}) 'r)
+(at (select {r: (+ (in x w) (hk x)) from: TW where: (> x 1.0)}) 'r) -- (+ (in XK WK) (hk XK))
+(at (select {r: (+ (not-in x w) (hk x)) from: TW}) 'r) -- (+ (not-in XA WA) (hk XA))
+(at (select {r: (+ (not-in x w) (hk x)) from: TW where: (> x 1.0)}) 'r) -- (+ (not-in XK WK) (hk XK))
+(at (select {a: (hk x) r: (in x w) from: TW}) 'r) -- (in XA WA)
+(at (select {a: (hk x) r: (in x w) from: TW where: (> x 1.0)}) 'r) -- (in XK WK)
+;; the helper written in one statement is inlined, and answered so before
+(at (select {r: (+ (in x w) (hk1 x)) from: TW}) 'r) -- (+ (in XA WA) (hk1 XA))
+;; find of a column, either side, alone, beside a helper and under where:
+(at (select {r: (find w x) from: TW}) 'r) -- (find WA XA)
+(at (select {r: (find x w) from: TW}) 'r) -- (find XA WA)
+(at (select {r: (find w (+ x 0.0)) from: TW}) 'r) -- (find WA XA)
+(at (select {r: (myfind w x) from: TW}) 'r) -- (find WA XA)
+(at (select {r: (find w x) from: TW}) 'r) -- (at (update {r: (find w x) from: TW}) 'r)
+(at (select {r: (find w x) from: TW where: (> x 1.0)}) 'r) -- (find WK XK)
+(at (select {r: (find x w) from: TW where: (> x 1.0)}) 'r) -- (find XK WK)
+(at (select {r: (+ (find w x) (hk x)) from: TW}) 'r) -- (+ (find WA XA) (hk XA))
+(at (select {a: (hk x) r: (find w x) from: TW}) 'r) -- (find WA XA)
+;; an atom needle: the one index, spread over the rows as update writes it
+(at (select {r: (find w 3.0) from: TW}) 'r) -- (take (find WA 3.0) 6)
+(at (select {r: (find w 3.0) s: x from: TW}) 'r) -- (at (update {r: (find w 3.0) from: TW}) 'r)
+(at (select {r: (find w 3.0) from: TW where: (> x 1.0)}) 'r) -- (take (find WK 3.0) 4)
+;; a list that reads no row is looked up per row, as before
+(at (select {r: (find [1.0 3.0] x) from: TW}) 'r) -- (find [1.0 3.0] XA)
+;; inside a helper's body, straight-line: a needle and a set, or a list,
+;; from the rows
+(at (select {r: (hin x w) from: TW}) 'r) -- (hin XA WA)
+(at (select {r: (hin x w) from: TW where: (> x 1.0)}) 'r) -- (hin XK WK)
+(at (select {r: (hnin x w) from: TW where: (> x 1.0)}) 'r) -- (hnin XK WK)
+(at (select {r: (hnest x w) from: TW}) 'r) -- (hnest XA WA)
+(at (select {r: (hfree x) from: TW}) 'r) -- (+ XA (in XA WA))
+(at (select {r: (hfd x w) from: TW}) 'r) -- (hfd XA WA)
+(at (select {r: (hfd x w) from: TW where: (> x 1.0)}) 'r) -- (hfd XK WK)
+(at (select {r: (hfdl x w) from: TW}) 'r) -- (hfdl XA WA)
+(at (select {r: (hds x w) from: TW}) 'r) -- (hds XA WA)
+(at (select {r: (hds x w) from: TW where: (> x 1.0)}) 'r) -- (hds XK WK)
+(at (select {r: (hds x w) from: TW}) 'r) -- (at (update {r: (hds x w) from: TW}) 'r)
+;; a set or a list the helper is given as a constant is read per row, as before
+(at (select {r: (hin x [2.5 7.0]) from: TW}) 'r) -- (hin XA [2.5 7.0])
+(at (select {r: (hfdc x) from: TW}) 'r) -- (hfdc XA)
+(at (select {r: (+ (in x [2.5 7.0]) (hk x)) from: TW}) 'r) -- (+ (in XA [2.5 7.0]) (hk XA))
+;; called with the columns, an effect in the helper runs once, as in the
+;; direct call; given a constant set, once per row, as before
+(set cnt 0)
+(set hcnt (fn [a b] (let y b) (set cnt (+ cnt 1)) (in a y)))
+(at (select {r: (hcnt x w) from: TW}) 'r) -- (in XA WA)
+cnt -- 1
+(set cnt 0)
+(at (select {r: (hcnt x [2.5 7.0]) from: TW}) 'r) -- (in XA [2.5 7.0])
+cnt -- 6
+;; a helper whose value is a constant after the lookup: called with the
+;; columns, its one value spread over the rows, as update writes it, and
+;; no row over no kept rows; the lookup is no aggregate of the rows
+(set hfive (fn [a b] (let m (in a b)) 5))
+(set hfivef (fn [a b] (let m (find b a)) 5))
+(at (select {r: (hfive x w) from: TW}) 'r) -- [5 5 5 5 5 5]
+(at (select {r: (hfivef x w) from: TW}) 'r) -- [5 5 5 5 5 5]
+(at (select {r: (hfive x w) from: TW}) 'r) -- (at (update {r: (hfive x w) from: TW}) 'r)
+(at (select {r: (hfive x w) from: TW where: (> x 100.0)}) 'r) -- []
+(at (select {r: (hfivef x w) from: TW where: (> x 100.0)}) 'r) -- []
+;; known, kept as before: find's list built with list or enlist in the
+;; select is looked up per row, each row's cell in its own row's list,
+;; where the direct call (find (list WA XA) XA) gives 0Nl in every row
+(at (select {r: (find (list w x) x) from: TW}) 'r) -- [1 1 1 0 1 1]
+(at (select {r: (find (list w x) x) from: TW where: (> x 1.0)}) 'r) -- [1 1 1 1]
+(at (select {r: (find (list w x) 2.5) from: TW}) 'r) -- [1 0 0Nl 0Nl 0Nl 0Nl]
+(at (select {r: (find (enlist w) 1.0) from: TW}) 'r) -- [0 0Nl 0Nl 0Nl 0Nl 0Nl]
+(at (select {p: (list w x) r: (find p x) from: TW}) 'r) -- [1 1 1 0 1 1]
+;; a set written in the select with list or enlist is taken whole, as the
+;; direct call takes it: alone, beside a helper and under where:
+(at (select {r: (in x (list w 9.0)) from: TW}) 'r) -- (in XA (list WA 9.0))
+(at (select {r: (in x (list w 9.0)) a: (hk x) from: TW}) 'r) -- (in XA (list WA 9.0))
+(at (select {r: (not-in x (list w 9.0)) from: TW}) 'r) -- (not-in XA (list WA 9.0))
+(at (select {r: (not-in x (list w 9.0)) a: (hk x) from: TW}) 'r) -- (not-in XA (list WA 9.0))
+(at (select {r: (in x (enlist w)) from: TW}) 'r) -- (in XA (enlist WA))
+(at (select {r: (in x (enlist w)) a: (hk x) from: TW}) 'r) -- (in XA (enlist WA))
+(at (select {r: (in x (list w x)) from: TW}) 'r) -- (in XA (list WA XA))
+(at (select {r: (in x (list w x)) a: (hk x) from: TW}) 'r) -- (in XA (list WA XA))
+(at (select {r: (in x (list w x)) from: TW where: (> x 1.0)}) 'r) -- (in XK (list WK XK))
+(at (select {r: (in x (do (let q 1) (list w 9.0))) from: TW}) 'r) -- (in XA (list WA 9.0))
+;; its arguments are still read: a whole-column verb in one reads the
+;; columns whole, as the direct call
+(at (select {r: (in (reverse x) (list w 9.0)) from: TW}) 'r) -- (in (reverse XA) (list WA 9.0))
+(at (select {r: (find (list w x) (reverse x)) from: TW}) 'r) -- (find (list WA XA) (reverse XA))
+;; a list a helper's body builds is the helper's value, read whole as the
+;; direct call reads it, however the helper is spelled
+(set hl (fn [a] (let q 1) (list a 9.0)))
+(set hl1 (fn [a] (list a 9.0)))
+(set hl3 (fn [a] (let q a) (list q 9.0)))
+(set hlq (fn [a] (let q 9.0) (list a q)))
+(set hl4 (fn [a] (let q 1) (enlist a)))
+(set hl5 (fn [a] (let q 1) (concat (enlist a) 9.0)))
+(at (select {r: (in x (hl w)) from: TW}) 'r) -- (in XA (hl WA))
+(at (select {r: (in x (hl1 w)) from: TW}) 'r) -- (in XA (hl1 WA))
+(at (select {r: (in x (hl3 w)) from: TW}) 'r) -- (in XA (hl3 WA))
+(at (select {r: (in x (hlq w)) from: TW}) 'r) -- (in XA (hlq WA))
+(at (select {r: (in x (hl4 w)) from: TW}) 'r) -- (in XA (hl4 WA))
+(at (select {r: (in x (hl5 w)) from: TW}) 'r) -- (in XA (hl5 WA))
+(at (select {r: (in x (hl w)) a: (hk x) from: TW}) 'r) -- (in XA (hl WA))
+(at (select {r: (in x (hl w)) from: TW where: (> x 1.0)}) 'r) -- (in XK (hl WK))
+(at (select {r: (find (hl w) x) from: TW}) 'r) -- (find (hl WA) XA)
+(at (select {r: (find (hl1 w) x) from: TW}) 'r) -- (find (hl1 WA) XA)
+;; an in or a not-in with a LIST column operand is the bare in over the
+;; whole columns (the rows where: keeps), a list written in the query too
+(set TLL (table [k L n] (list [1 2 3] (list [1 2 3] [4 5] [3 9]) [3 4 9])))
+(set TLK (select {from: TLL where: (> k 1)}))
+(at (select {r: (in L (list n 9)) from: TLL}) 'r) -- (in (at TLL 'L) (list (at TLL 'n) 9))
+(at (select {r: (in L (list n 9)) from: TLL}) 'r) -- (at (update {r: (in L (list n 9)) from: TLL}) 'r)
+(at (select {r: (in L (enlist n)) from: TLL}) 'r) -- (in (at TLL 'L) (enlist (at TLL 'n)))
+(at (select {r: (not-in L (list n 9)) from: TLL}) 'r) -- (not-in (at TLL 'L) (list (at TLL 'n) 9))
+(at (select {r: (in L (list n 9)) a: (hk n) from: TLL}) 'r) -- (in (at TLL 'L) (list (at TLL 'n) 9))
+(at (select {r: (in L (list n 9)) from: TLL where: (> k 1)}) 'r) -- (in (at TLK 'L) (list (at TLK 'n) 9))
+;; a typed needle in a set written with list is the direct call too
+(at (select {r: (in n (list n 9)) from: TLL}) 'r) -- (in (at TLL 'n) (list (at TLL 'n) 9))
+(at (select {r: (in n (list n 9)) a: (hk n) from: TLL}) 'r) -- (in (at TLL 'n) (list (at TLL 'n) 9))
+(at (select {r: (in n (list n 9)) from: TLL where: (> k 1)}) 'r) -- (in (at TLK 'n) (list (at TLK 'n) 9))
+(set TLL 0)
+(set TLK 0)
+;; neighbours that answered so before: an aggregate of such an output
+(at (select {r: (sum (+ (in x w) (hk x))) from: TW}) 'r) -- (enlist (sum (+ (in XA WA) (hk XA))))
+(at (select {r: (sum (find w x)) from: TW}) 'r) -- (enlist (sum (find WA XA)))
+(at (select {r: (sum (hin x w)) from: TW where: (> x 1.0)}) 'r) -- (enlist (sum (hin XK WK)))
+(at (select {r: (sum (hds x w)) from: TW}) 'r) -- (enlist (sum (hds XA WA)))
+;; a text column, and a LIST column a helper is given as its set: the column
+;; is the set or the list, as bare
+(set TL (table [k L s n] (list [1 2 3] (list [1 2 3] [4 5] [3 9]) (list "ab" "cd" "ab") [3 4 9])))
+(at (select {r: (find s s) from: TL}) 'r) -- (find (at TL 's) (at TL 's))
+(at (select {r: (find s "ab") from: TL}) 'r) -- (take (find (at TL 's) "ab") 3)
+(at (select {r: (hfd "cd" s) from: TL}) 'r) -- (take (hfd "cd" (at TL 's)) 3)
+(at (select {r: (hin n L) from: TL}) 'r) -- (hin (at TL 'n) (at TL 'L))
+;; over no kept rows
+(count (select {r: (+ (find n n) (hk n)) from: TL where: (> k 5)})) -- 0
+(count (select {r: (+ (in n n) (hk n)) from: TL where: (> k 5)})) -- 0
+;; an update is unchanged
+(at (update {r: (hin x w) from: TW}) 'r) -- (hin XA WA)
+(at (update {r: (find w x) from: TW}) 'r) -- (find WA XA)
+;; Known bugs found alongside, not fixed here: a find whose needle is an
+;; aggregate of the rows is still evaluated once per row, its list one cell
+;; (at (select {r: (find w (sum x)) from: TW}) 'r) -- (take (find WA (sum XA)) 6)   ;; xfail BUG: find with an aggregate needle raises type: find: vec arg must be a list
+;; (at (select {r: (find w (first x)) from: TW}) 'r) -- (take (find WA (first XA)) 6)   ;; xfail BUG: find with an aggregate needle raises type: find: vec arg must be a list
+;; a helper whose set is reached
+;; only through an if whose test reads a row is still called once per row
+;; (the planner cannot tell its arm per row), and so each row's cell is
+;; tested against its own cell of the set
+;; (at (select {r: ((fn [a b] (let y b) (if (> a 2.0) (in a y) false)) x w) from: TW}) 'r) -- ((fn [a b] (let y b) (if (> a 2.0) (in a y) false)) XA WA)   ;; xfail BUG: a helper's in under an if whose test reads a row is called per row, each cell against its own cell of the set
+;; (at (select {r: ((fn [a b] (let y b) (if (> (count a) 2) (in a y) (not-in a y))) x w) from: TW}) 'r) -- ((fn [a b] (let y b) (if (> (count a) 2) (in a y) (not-in a y))) XA WA)   ;; xfail BUG: a helper's if over (count a) of a parameter is read per row, where (count a) is 1
+(set TW 0)
+(set TWK 0)
+(set TL 0)
+
 ;; ========== DATE, TIME AND TIMESTAMP OF DIFFERENT TYPES ==========
 ;; in, not-in and find meet a DATE, TIME and TIMESTAMP of different types as
 ;; == does: by the instant each holds (a DATE is midnight of its day, a TIME
