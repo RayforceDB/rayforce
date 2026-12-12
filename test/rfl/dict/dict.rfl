@@ -32,3 +32,78 @@
 ;; ========== DICT IN TABLE ROW ==========
 (first (table [a b] (list [1 2] [3 4]))) -- {a:1 b:3}
 (at (first (table [a b] (list [1 2] [3 4]))) 'a) -- 1
+;; ========== KEYS FROM A SYMBOL FILE ==========
+;; A SYM column read from a splayed table holds positions in its symbol
+;; file.  A lookup by a symbol finds the key of the same text, as `find`
+;; and `in` do, at every cell width the file gives the column.
+(.sys.exec "rm -rf /tmp/rfl_dict_symfile") -- 0
+(.db.splayed.set "/tmp/rfl_dict_symfile/n/" (table [s] (list (take ['a 'c 'd 'e 'f] 20))) "/tmp/rfl_dict_symfile/.sym")
+(set FN (at (.db.splayed.get "/tmp/rfl_dict_symfile/n/" "/tmp/rfl_dict_symfile/.sym") 's))
+(set FD (dict (take FN 5) (list 10 20 30 40 50)))
+(at FD 'c) -- 20
+(at FD 'f) -- 50
+(at FD 'zz) -- 0Nl
+(get FD 'd) -- 30
+;; a repeated key is refused over file keys too (#2618)
+(dict FN (til 20)) !- domain
+(at (dict (distinct FN) [0 1 2 3 4]) 'e) -- 3
+(at FD ['c 'zz 'a]) -- (list 20 0Nl 10)
+FD.d -- 30
+(count (at (group FN) 'c)) -- 4
+(key (remove FD 'c)) -- [a d e f]
+(at (remove FD 'c) 'd) -- 30
+(set FD2 FD)
+(alter 'FD2 set 'c 99)
+(at FD2 'c) -- 99
+(count FD2) -- 5
+(alter 'FD2 set 'zz 7)
+(at FD2 'zz) -- 7
+(at FD2 'a) -- 10
+(concat (dict ['c 'q] [7 8]) (dict (take FN 2) [1 2])) -- (dict ['c 'q 'a] [2 8 1])
+(key (as 'TABLE (dict (take FN 2) (list [1] [2])))) -- [a c]
+;; wider cells: a file of 300 and of 70000 symbols
+(.db.splayed.set "/tmp/rfl_dict_symfile/w16/" (table [s] (list (as 'SYMBOL (map (fn [k] (format "w%" k)) (til 300))))))
+(set FW (at (.db.splayed.get "/tmp/rfl_dict_symfile/w16/") 's))
+(at (dict FW (til 300)) 'w299) -- 299
+(at (dict FW (til 300)) 'w0) -- 0
+(at (dict FW (til 300)) 'w300) -- 0Nl
+(.db.splayed.set "/tmp/rfl_dict_symfile/w32/" (table [s] (list (as 'SYMBOL (map (fn [k] (format "x%" k)) (til 70000))))))
+(set FX (at (.db.splayed.get "/tmp/rfl_dict_symfile/w32/") 's))
+(at (dict FX (til 70000)) 'x69999) -- 69999
+(at (dict FX (til 70000)) 'x65536) -- 65536
+(at (dict FX (til 70000)) 'x70000) -- 0Nl
+;; symbols the shared file gains after the narrow column was written sit
+;; at positions past its cell width: none of them is one of its keys
+(.db.splayed.set "/tmp/rfl_dict_symfile/m/" (table [s] (list (as 'SYMBOL (map (fn [k] (format "m%" k)) (til 600))))) "/tmp/rfl_dict_symfile/.sym")
+(set FN (at (.db.splayed.get "/tmp/rfl_dict_symfile/n/" "/tmp/rfl_dict_symfile/.sym") 's))
+(set FM (at (.db.splayed.get "/tmp/rfl_dict_symfile/m/" "/tmp/rfl_dict_symfile/.sym") 's))
+(set FD (dict (take FN 5) [0 1 2 3 4]))
+(distinct (map (fn [k] (at FD k)) FM)) -- [0Nl]
+(at FD 'c) -- 1
+(at (dict FM (til 600)) 'm599) -- 599
+(at (dict FM (til 600)) 'c) -- 0Nl
+;; keys and probes over two symbol files
+(at (dict (take FN 5) [0 1 2 3 4]) (take FW 2)) -- (list 0Nl 0Nl)
+(at (dict FW (til 300)) (take FW 3)) -- (list 0 1 2)
+(concat (dict (take FN 2) [1 2]) (dict (take FW 2) [3 4])) -- (dict ['a 'c 'w0 'w1] [1 2 3 4])
+(concat (dict (take FW 2) [3 4]) (dict (take FN 2) [1 2])) -- (dict ['w0 'w1 'a 'c] [3 4 1 2])
+(set FN 0) (set FM 0) (set FW 0) (set FX 0) (set FD 0) (set FD2 0)
+(.sys.exec "rm -rf /tmp/rfl_dict_symfile") -- 0
+;; a lookup, a concat and a cast to a table over keys of a large symbol
+;; file intern the keys involved, never the file's whole vocabulary (a csv
+;; written straight to a splayed table leaves its symbols out of the
+;; runtime table)
+(.sys.exec "rm -rf rfl_dict_symvocab rfl_dict_symvocab.csv") -- 0
+(.csv.write (table [s v] (list (map (fn [k] (format "dv%" k)) (til 3000)) (til 3000))) "rfl_dict_symvocab.csv")
+(set FV (at (.csv.splayed [SYM I64] "rfl_dict_symvocab.csv" "rfl_dict_symvocab/t/") 's))
+(set symc (fn [] (at (.sys.mem) 'sym-count)))
+(> (symc) 0) -- true
+(set grow (fn [f] (do (let s0 (symc)) (f) (- (symc) s0))))
+(set DV (dict FV (til 3000)))
+(grow (fn [] (at DV 'dv2999))) -- 0
+(<= (grow (fn [] (concat (dict ['q] [1]) (dict (take FV 2) [5 6])))) 2) -- true
+(<= (grow (fn [] (as 'TABLE (dict (take FV [2 2]) (list [1] [2]))))) 2) -- true
+(concat (dict ['q] [1]) (dict (take FV 2) [5 6])) -- (dict ['q 'dv0 'dv1] [1 5 6])
+(key (as 'TABLE (dict (take FV [2 2]) (list [1] [2])))) -- [dv2 dv3]
+(set FV 0) (set DV 0)
+(.sys.exec "rm -rf rfl_dict_symvocab rfl_dict_symvocab.csv") -- 0

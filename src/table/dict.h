@@ -51,8 +51,9 @@ static inline ray_t** ray_dict_slots(ray_t* d) {
  * `key_atom` may be of any atom type matching the keys vector. */
 int64_t ray_dict_find_idx(ray_t* d, ray_t* key_atom);
 
-/* Find sym key index without atom boxing.  Returns -1 if d is not a
- * RAY_DICT, keys is not RAY_SYM, or sym_id is missing. */
+/* Find sym key index without atom boxing.  `sym_id` is a runtime symbol
+ * id; keys over a symbol file are probed by its text.  Returns -1 if d is
+ * not a RAY_DICT, keys is not RAY_SYM, or sym_id is missing. */
 int64_t ray_dict_find_sym(ray_t* d, int64_t sym_id);
 
 /* Borrowed-ref probe for sym key.  Returns the slot pointer when vals is
