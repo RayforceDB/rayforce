@@ -67624,6 +67624,56 @@ ray_t* ray_insert_fn(ray_t** args, int64_t n) {
     return ray_insert(args, n);
 }
 
+/* The cell a symbol atom (a runtime id) takes in SYM vector v: the id
+ * itself, or in a vector over a file's vocabulary the symbol's position
+ * there; -1 when that vocabulary lacks the symbol or the cell does not fit
+ * v's width (the vector is then widened to runtime ids).  Nothing is
+ * interned. */
+static __attribute__((noinline)) int64_t insert_sym_cell_slow(ray_t* v, int64_t id, struct ray_sym_domain_s* dom) {
+    int64_t pos = id;
+    if (dom != ray_sym_runtime_domain()) {
+        ray_t* s = ray_sym_str(id);
+        if (!s) return -1;
+        pos = ray_sym_domain_find(dom, ray_str_ptr(s), ray_str_len(s));
+    }
+    return pos < 0 || !ray_sym_fits(v->attrs, pos) ? -1 : pos;
+}
+static inline __attribute__((always_inline)) int64_t insert_sym_cell(ray_t* v, int64_t id) {
+    struct ray_sym_domain_s* dom = ray_sym_vec_domain(v);
+    /* a full-width runtime vector, the common one: the id itself */
+    if (RAY_LIKELY((v->attrs & RAY_SYM_W_MASK) == RAY_SYM_W64 && dom == ray_sym_runtime_domain())) return id;
+    return insert_sym_cell_slow(v, id, dom);
+}
+
+/* Symbols inserted at positions into SYM vector *tbl, *val a symbol or a
+ * vector of them: the target, and a vector of values, over a file's
+ * vocabulary move to the runtime domain first (ray_sym_vec_runtime_copy), so
+ * both hold runtime ids at the runtime width; a narrow runtime target is
+ * widened the same way when a symbol does not fit it (an atom past its
+ * width, or a vector of wider cells), as an insert at one index widens it.
+ * The old values are released and replaced; NULL, or an owned error with
+ * nothing replaced. */
+static ray_t* insert_sym_runtime_pair(ray_t** tbl, ray_t** val) {
+    ray_t* rt = NULL;
+    ray_t* rv = NULL;
+    uint8_t tw = (*tbl)->attrs & RAY_SYM_W_MASK;
+    bool wide = tw != RAY_SYM_W64 &&
+                ((*val)->type == -RAY_SYM ? !ray_sym_fits((*tbl)->attrs, (*val)->i64)
+                 : (*val)->type == RAY_SYM && (ray_sym_vec_domain(*val) != ray_sym_runtime_domain() ||
+                                               ((*val)->attrs & RAY_SYM_W_MASK) > tw));
+    if (ray_sym_vec_domain(*tbl) != ray_sym_runtime_domain() || wide) {
+        rt = ray_sym_vec_runtime_copy(*tbl);
+        if (RAY_IS_ERR(rt)) return rt;
+    }
+    if ((*val)->type == RAY_SYM && ray_sym_vec_domain(*val) != ray_sym_runtime_domain()) {
+        rv = ray_sym_vec_runtime_copy(*val);
+        if (RAY_IS_ERR(rv)) { if (rt) ray_release(rt); return rv; }
+    }
+    if (rt) { ray_release(*tbl); *tbl = rt; }
+    if (rv) { ray_release(*val); *val = rv; }
+    return NULL;
+}
+
 ray_t* ray_insert(ray_t** args, int64_t n) {
     bool via_callee = ray_env_mutator_callee_take();   /* before anything else runs */
     if (n < 2) return ray_error("arity", "insert: expects a target and a value, got %lld args", (long long)n);
@@ -67702,6 +67752,9 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
         if (n == 2) {
             /* APPEND */
             ray_t* val = ray_eval(args[1]);
+            /* a deferred value (an aggregate of the target, say) is
+             * written as the value it stands for */
+            if (ray_is_lazy(val)) val = ray_lazy_materialize(val);
             if (!val || RAY_IS_ERR(val)) {
                 ray_release(tbl);
                 return val ? val : ray_error("type", "insert: value evaluation failed");
@@ -67716,8 +67769,16 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
                 if (tt == RAY_STR) {
                     tbl = ray_str_vec_append_take(tbl, ray_str_ptr(val), ray_str_len(val));
                 } else if (tt == RAY_SYM) {
-                    int64_t s = val->i64;
-                    tbl = ray_vec_append_take(tbl, &s);
+                    /* a symbol its file's vocabulary lacks, or one past the
+                     * vector's width, moves the vector to runtime ids first */
+                    int64_t s = insert_sym_cell(tbl, val->i64);
+                    if (s < 0) {
+                        ray_t* rv = ray_sym_vec_runtime_copy(tbl);
+                        ray_release(tbl);
+                        tbl = rv;
+                        s = val->i64;
+                    }
+                    if (tbl && !RAY_IS_ERR(tbl)) tbl = ray_vec_append_take(tbl, &s);
                 } else if (tt == RAY_GUID) {
                     /* GUID atom's 16-byte payload lives in val->obj; typed-null
                      * atoms have obj==NULL — write zeros and let the post-call
@@ -67746,11 +67807,13 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
         } else {
             /* n == 3 — POSITIONAL */
             ray_t* idx_arg = ray_eval(args[1]);
+            if (ray_is_lazy(idx_arg)) idx_arg = ray_lazy_materialize(idx_arg);
             if (!idx_arg || RAY_IS_ERR(idx_arg)) {
                 ray_release(tbl);
                 return idx_arg ? idx_arg : ray_error("type", "insert: index evaluation failed");
             }
             ray_t* val = ray_eval(args[2]);
+            if (ray_is_lazy(val)) val = ray_lazy_materialize(val);
             if (!val || RAY_IS_ERR(val)) {
                 ray_release(tbl);
                 ray_release(idx_arg);
@@ -67785,8 +67848,14 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
                             result = ray_str_vec_insert_at_take(tbl, i,
                                         ray_str_ptr(val), ray_str_len(val));
                         } else if (tt == RAY_SYM) {
-                            int64_t s = val->i64;
-                            tbl = ray_vec_insert_at_take(tbl, i, &s);
+                            int64_t s = insert_sym_cell(tbl, val->i64);
+                            if (s < 0) {   /* as for an append */
+                                ray_t* rv = ray_sym_vec_runtime_copy(tbl);
+                                ray_release(tbl);
+                                tbl = rv;
+                                s = val->i64;
+                            }
+                            if (tbl && !RAY_IS_ERR(tbl)) tbl = ray_vec_insert_at_take(tbl, i, &s);
                             result = tbl;
                         } else if (tt == RAY_GUID) {
                             static const uint8_t zero_guid[16] = {0};
@@ -67800,6 +67869,8 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
                         if (result && !RAY_IS_ERR(result) && RAY_ATOM_IS_NULL(val))
                             ray_vec_set_null(result, i, true);
                     } else if (val->type == tt) {
+                        ray_t* serr = tt == RAY_SYM ? insert_sym_runtime_pair(&tbl, &val) : NULL;
+                        if (serr) { ray_release(tbl); ray_release(idx_arg); ray_release(val); return serr; }
                         result = ray_vec_insert_vec_at(tbl, i, val);
                         ray_release(tbl);
                     } else {
@@ -67819,6 +67890,8 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
                         return ray_error("type", "insert: value type does not match %s vector, got %s",
                                          ray_type_name(tt), ray_type_name(val_t));
                     }
+                    ray_t* serr = tt == RAY_SYM ? insert_sym_runtime_pair(&tbl, &val) : NULL;
+                    if (serr) { ray_release(tbl); ray_release(idx_arg); ray_release(val); return serr; }
                     result = ray_vec_insert_many(tbl, idx_arg, val);
                     ray_release(tbl);
                 } else {

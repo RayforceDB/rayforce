@@ -1,0 +1,107 @@
+;; Writes of a symbol into a narrow SYM vector (a csv column of low
+;; symbols reads one byte or two per cell) widen it to runtime ids when the
+;; symbol does not fit its width: it never turns into another symbol or a
+;; second copy of a key.  And a deferred operand (an aggregate or a sort of
+;; the target) is written as the value it stands for.
+(.csv.write (table [k v] (list ['sum 'count 'first] [0 1 2])) "rfl_sym_narrow_w8.csv")
+(set KW8 (get (.csv.read [SYM I64] "rfl_sym_narrow_w8.csv") 'k))
+(.csv.write (table [k v] (list (as 'SYM (map (fn [i] (concat "rfl_sym_narrow_s" (as 'STR i))) (til 300))) (til 300))) "rfl_sym_narrow_w16.csv")
+(set KW16 (get (.csv.read [SYM I64] "rfl_sym_narrow_w16.csv") 'k))
+(.sys.exec "rm -f rfl_sym_narrow_w8.csv rfl_sym_narrow_w16.csv")
+(- (.mem.objsize KW8) (.mem.objsize (take KW8 0))) -- 3
+(- (.mem.objsize KW16) (.mem.objsize (take KW16 0))) -- 600
+
+;; insert: at the end, at one index, at several indices (#2687's review),
+;; a symbol already there, a second name keeping its value
+(set sw KW8)
+(insert 'sw 'rfl_sym_narrow_a)
+sw -- ['sum 'count 'first 'rfl_sym_narrow_a]
+KW8 -- ['sum 'count 'first]
+(set sw (take KW8 3))
+(insert 'sw 1 'rfl_sym_narrow_b)
+sw -- ['sum 'rfl_sym_narrow_b 'count 'first]
+(set sw (take KW8 3))
+(insert 'sw [0 2] 'rfl_sym_narrow_c)
+sw -- ['rfl_sym_narrow_c 'sum 'count 'rfl_sym_narrow_c 'first]
+(insert (as 'SYM ['sum 'count 'first]) [0 2] 'rfl_sym_narrow_c) -- ['rfl_sym_narrow_c 'sum 'count 'rfl_sym_narrow_c 'first]
+(set sw (take KW8 3))
+(insert 'sw [0 2] ['rfl_sym_narrow_d 'rfl_sym_narrow_e])
+sw -- ['rfl_sym_narrow_d 'sum 'count 'rfl_sym_narrow_e 'first]
+(set sw (take KW8 3))
+(insert 'sw 1 ['rfl_sym_narrow_f 'count])
+sw -- ['sum 'rfl_sym_narrow_f 'count 'count 'first]
+(set sw (take KW8 3))
+(insert 'sw 'count)
+sw -- ['sum 'count 'first 'count]
+(set sw2 (take KW16 3))
+(insert 'sw2 [0 2] 'rfl_sym_narrow_g)
+sw2 -- ['rfl_sym_narrow_g 'rfl_sym_narrow_s0 'rfl_sym_narrow_s1 'rfl_sym_narrow_g 'rfl_sym_narrow_s2]
+
+;; alter set at one and at several indices
+(set sw KW8)
+(alter 'sw set 0 'rfl_sym_narrow_h)
+sw -- ['rfl_sym_narrow_h 'count 'first]
+KW8 -- ['sum 'count 'first]
+(alter 'sw set [1 2] ['rfl_sym_narrow_i 'sum])
+sw -- ['rfl_sym_narrow_h 'rfl_sym_narrow_i 'sum]
+(set sw (take KW8 3))
+(alter 'sw set 2 'count)
+sw -- ['sum 'count 'count]
+
+;; dict keys: concat, alter set, a dotted set
+(key (concat (dict KW8 [0 1 2]) (dict ['rfl_sym_narrow_k1 'count] [3 4]))) -- ['sum 'count 'first 'rfl_sym_narrow_k1]
+(set DW8 (dict KW8 [0 1 2]))
+(set DW8b DW8)
+(alter 'DW8 set 'rfl_sym_narrow_k2 5)
+(key DW8) -- ['sum 'count 'first 'rfl_sym_narrow_k2]
+(key DW8b) -- ['sum 'count 'first]
+(alter 'DW8 set 'rfl_sym_narrow_k3 6)
+(at DW8 ['rfl_sym_narrow_k2 'rfl_sym_narrow_k3 'sum]) -- [5 6 0]
+(set DW8 (dict KW8 [0 1 2]))
+(set DW8.rfl_sym_narrow_k4 7)
+(key DW8) -- ['sum 'count 'first 'rfl_sym_narrow_k4]
+(set DW8 (dict KW8 [0 1 2]))
+(alter 'DW8 set ['rfl_sym_narrow_k5 'first] [8 9])
+DW8 -- (dict ['sum 'count 'first 'rfl_sym_narrow_k5] [0 1 9 8])
+(set MANY (as 'SYM (map (fn [i] (concat "rfl_sym_narrow_m" (as 'STR i))) (til 70000))))
+(set MW16 (concat (dict KW16 (til 300)) (dict ['rfl_sym_narrow_k6 'rfl_sym_narrow_s7] [1 2])))
+(count MW16) -- 301
+(at MW16 ['rfl_sym_narrow_k6 'rfl_sym_narrow_s7 'rfl_sym_narrow_s299]) -- [1 2 299]
+(set DW16 (dict KW16 (til 300)))
+(alter 'DW16 set 'rfl_sym_narrow_k7 5)
+(last (key DW16)) -- 'rfl_sym_narrow_k7
+(count (distinct (key DW16))) -- 301
+
+;; a deferred operand is used as the value it stands for
+(set dv [1 2 3])
+(insert 'dv (max dv)) -- 'dv
+dv -- [1 2 3 3]
+(insert 'dv 0 (sum dv))
+dv -- [9 1 2 3 3]
+(set dt [3 1 2])
+(insert 'dt 0 (desc dt))
+dt -- [3 2 1 3 1 2]
+(set dx [1 2])
+(set di [1 2 3])
+(insert 'di (min dx) 9)
+di -- [1 9 2 3]
+(set dc [1 2 3])
+(alter 'dc concat (sum dc)) -- 'dc
+(alter 'dc concat (asc dc))
+dc -- [1 2 3 6 1 2 3 6]
+(set df (as 'F64 [1 2 3]))
+(alter 'df concat (avg df))
+df -- [1.0 2.0 3.0 2.0]
+(set ds [5 6 7])
+(alter 'ds set 0 (sum ds))
+ds -- [18 6 7]
+(alter 'ds set (min dx) 0)
+ds -- [18 0 7]
+(set dr (list 1 2 3))
+(alter 'dr remove (min dx))
+dr -- (list 1 3)
+;; on a list, concat of a sorted vector splices it in, as the direct concat
+(set dl (list 1 2))
+(alter 'dl concat (asc [5 4]))
+dl -- (concat (list 1 2) (asc [5 4]))
+(count dl) -- 4

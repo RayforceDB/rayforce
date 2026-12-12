@@ -1827,10 +1827,11 @@ static ray_t* alter_store_cell(ray_t* var, int64_t i, ray_t* elem) {
          * file does not hold (or whose position does not fit the vector's
          * width); dropping that -1 lost the write without an error (#1494).
          * Move the vector to the runtime domain, as a dict upsert does for
-         * its keys, and write the symbol there. */
-        if (var->type == RAY_SYM && elem && elem->type == -RAY_SYM &&
-            ray_sym_vec_domain(var) != ray_sym_runtime_domain()) {
-            ray_t* rv = alter_sym_to_runtime(var);
+         * its keys, and write the symbol there.  A narrow runtime vector
+         * declines a symbol past its width: widened the same way. */
+        if (var->type == RAY_SYM && elem && elem->type == -RAY_SYM) {
+            ray_t* rv = ray_sym_vec_domain(var) != ray_sym_runtime_domain()
+                      ? alter_sym_to_runtime(var) : ray_sym_vec_runtime_copy(var);
             ray_release(var);
             if (!rv || RAY_IS_ERR(rv)) return rv ? rv : ray_error("oom", NULL);
             if (store_typed_elem(rv, i, elem) == 0) return rv;
@@ -1958,9 +1959,13 @@ static ray_t* alter_target(ray_t** args, int64_t n,
         /* (alter 'v set idx val) — idx can be scalar or vector of indices */
         ray_release(op_name);
         if (n < 4) { ray_release(name_sym); return ray_error("domain", "alter set: expects 4 arguments (var, set, idx, val), got %lld", (long long)n); }
+        /* a deferred operand (an aggregate of the target, say) is used as
+         * the value it stands for */
         ray_t* idx = ray_eval(args[2]);
+        if (ray_is_lazy(idx)) idx = ray_lazy_materialize(idx);
         if (!idx || RAY_IS_ERR(idx)) { ray_release(name_sym); return idx ? idx : ray_error("type", "alter set: index argument evaluated to null"); }
         ray_t* val = ray_eval(args[3]);
+        if (ray_is_lazy(val)) val = ray_lazy_materialize(val);
         if (!val || RAY_IS_ERR(val)) { ray_release(idx); ray_release(name_sym); return val ? val : ray_error("type", "alter set: value argument evaluated to null"); }
         /* A dict is addressed by key, not position: `idx` is a key atom or
          * a vector/list of keys, each written with ray_dict_upsert (an
@@ -2192,6 +2197,7 @@ static ray_t* alter_target(ray_t** args, int64_t n,
         ray_release(op_name);
         if (n < 3) { ray_release(name_sym); return ray_error("arity", "alter concat: expects 3 arguments (var, concat, val), got %lld", (long long)n); }
         ray_t* val = ray_eval(args[2]);
+        if (ray_is_lazy(val)) val = ray_lazy_materialize(val);   /* the value it stands for */
         if (!val || RAY_IS_ERR(val)) { ray_release(name_sym); return val ? val : ray_error("type", "alter concat: value argument evaluated to null"); }
         ray_t* new_vec = ray_concat_fn(var, val);
         ray_release(val);
@@ -2210,6 +2216,7 @@ static ray_t* alter_target(ray_t** args, int64_t n,
         ray_release(op_name);
         if (n < 3) { ray_release(name_sym); return ray_error("arity", "alter remove: expects 3 arguments (var, remove, idx), got %lld", (long long)n); }
         ray_t* idx = ray_eval(args[2]);
+        if (ray_is_lazy(idx)) idx = ray_lazy_materialize(idx);   /* the value it stands for */
         if (!idx || RAY_IS_ERR(idx)) { ray_release(name_sym); return idx ? idx : ray_error("type", "alter remove: index argument evaluated to null"); }
 
         if (!var || var->type != RAY_LIST) {

@@ -2593,6 +2593,62 @@ static test_result_t test_pmap_error_once(void) {
     PASS();
 }
 
+/* A symbol written into a narrow SYM vector (a csv column of low symbols:
+ * one byte a cell) that it does not fit widens the vector first; with each
+ * allocation failing in turn, every write answers oom and leaves the
+ * binding as it was, or answers the write, never a write already in place
+ * beside an oom: insert at the end, at one index, at several indices, and
+ * a dict upsert of a new key into narrow keys. */
+static bool nw_true(const char* q) {
+    ray_t* r = ray_eval_str(q);
+    bool ok = r && !RAY_IS_ERR(r) && r->type == -RAY_BOOL && r->b8;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    return ok;
+}
+static test_result_t test_sym_narrow_write_fail(void) {
+    ray_t* r = ray_eval_str("(do (.csv.write (table [k v] (list ['sum 'count 'first] [0 1 2])) \"rfl_nw_fail.csv\") "
+                            "(set KW8 (get (.csv.read [SYM I64] \"rfl_nw_fail.csv\") 'k)) "
+                            "(.sys.exec \"rm -f rfl_nw_fail.csv\") 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    TEST_ASSERT_TRUE(nw_true("(== 3 (- (.mem.objsize KW8) (.mem.objsize (take KW8 0))))"));
+    static const struct { const char* reset; const char* write; const char* same; const char* done; } cases[] = {
+        { "(set sw (take KW8 3))", "(insert 'sw 'rfl_nw_a)",
+          "(identical sw (take KW8 3))", "(identical sw ['sum 'count 'first 'rfl_nw_a])" },
+        { "(set sw (take KW8 3))", "(insert 'sw 1 'rfl_nw_b)",
+          "(identical sw (take KW8 3))", "(identical sw ['sum 'rfl_nw_b 'count 'first])" },
+        { "(set sw (take KW8 3))", "(insert 'sw [0 2] 'rfl_nw_c)",
+          "(identical sw (take KW8 3))", "(identical sw ['rfl_nw_c 'sum 'count 'rfl_nw_c 'first])" },
+        { "(set dw (dict (take KW8 3) [0 1 2]))", "(alter 'dw set 'rfl_nw_d 3)",
+          "(identical (key dw) (take KW8 3))", "(identical (key dw) ['sum 'count 'first 'rfl_nw_d])" },
+    };
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+        bool done = false;
+        for (int64_t n = 1; n <= 200 && !done; n++) {
+            r = ray_eval_str(cases[c].reset);
+            TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+            ray_release(r);
+            ray_alloc_fail_set_for_test(n, 1);
+            r = ray_eval_str(cases[c].write);
+            bool hit = ray_alloc_fail_armed_for_test() == 0;
+            ray_alloc_fail_set_for_test(0, 0);
+            if (r && RAY_IS_ERR(r)) {
+                TEST_ASSERT_FMT(strcmp(ray_err_code(r), "oom") == 0, "case %zu, allocation %lld: %s",
+                                c, (long long)n, ray_err_code(r));
+                ray_error_free(r);
+                TEST_ASSERT_FMT(nw_true(cases[c].same), "case %zu, allocation %lld: written beside an oom",
+                                c, (long long)n);
+            } else {
+                if (r) ray_release(r);
+                TEST_ASSERT_FMT(nw_true(cases[c].done), "case %zu, allocation %lld: wrong value", c, (long long)n);
+                done = !hit;
+            }
+        }
+        TEST_ASSERT_TRUE(done);
+    }
+    PASS();
+}
+
 /* The probe's clock (review of #1728): scripted readings decide the route
  * for a cheap body alone.  The first call is never measured; a window one
  * stall stretched is outvoted by the next; a clock that does not move on
@@ -19338,6 +19394,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/pmap_parallel", test_pmap_parallel, lang_setup, lang_teardown },
     { "lang/eval/pmap_embedder_fn", test_pmap_embedder_fn, lang_setup, lang_teardown },
     { "lang/eval/pmap_error_once", test_pmap_error_once, lang_setup, lang_teardown },
+    { "lang/sym/narrow_write_fail", test_sym_narrow_write_fail, lang_setup, lang_teardown },
     { "lang/eval/pmap_proof_identity", test_pmap_proof_identity, lang_setup, lang_teardown },
     { "lang/eval/pmap_probe_clock", test_pmap_probe_clock, lang_setup, lang_teardown },
     { "lang/eval/pmap_cheap_after_dispatch", test_pmap_cheap_after_dispatch, lang_setup, lang_teardown },
