@@ -87,7 +87,7 @@ int ray_temporal_whole_from_sym(int64_t sym_id);
 /* Dotted-segment sym → truncation unit.  Returns -1 if the segment isn't a
  * unit name other than `minute` (year / quarter / month / week / day / hour /
  * second; `minute` is the extract segment); `date` and `time` are not
- * truncations, they answer a DATE and a TIME (see ray_date_clock_fn). */
+ * truncations, they answer a DATE and a TIME (see ray_date_fn). */
 int ray_temporal_trunc_from_sym(int64_t sym_id);
 
 /* Unary builtins: thin wrappers over ray_temporal_extract with the

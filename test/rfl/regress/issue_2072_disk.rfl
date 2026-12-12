@@ -21,8 +21,17 @@
 (at (select {r: (+ n 1) from: P by: g asc: g}) 'r) -- (list [2 4 6] [3 5])
 (at (select {r: (count (reverse n)) from: P by: g asc: g}) 'r) -- [3 2]
 (at (select {r: (+ reverse 1) from: P where: (> n 3)}) 'r) -- [41 51]
-;; the partition column is date; (date 0) is today's date on every route
+;; the partition column is date; (date x) is the date builtin on every
+;; route, over the partition column, a timestamp or the clock's timestamp,
+;; and (date 0) is today's date on every route
+(at (select {r: (date date) from: P where: (> n 3)}) 'r) -- [2024.01.02 2024.01.02]
+(at (select {r: (first (date date)) from: P by: g asc: g}) 'r) -- [2024.01.01 2024.01.01]
+(at (select {r: (== (date (.time.utc)) (date (.time.utc))) from: P where: (> n 3)}) 'r) -- [true true]
+(count (at (select {r: (date (.time.utc)) from: P by: g}) 'r)) -- 2
+;; an integer column is its type error, as in the direct call
 (at (select {r: (== (date 0) (date 0)) from: P where: (> n 3)}) 'r) -- [true true]
 (count (at (select {r: (date 0) from: P by: g}) 'r)) -- 2
+(select {r: (date n) from: P}) !- type
+(select {r: (first (date n)) from: P by: g}) !- type
 (at (select {r: (count date) from: P}) 'r) -- [5]
 (.sys.exec "rm -rf /tmp/rfl_issue_2072")

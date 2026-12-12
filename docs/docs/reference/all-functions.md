@@ -96,7 +96,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `cols` | Get table column names |
 | `cos` | Cosine, radians; returns f64 |
 | `count` | Count of elements |
-| `date` | Current date, or extract date from timestamp; answers a DATE |
+| `date` | Current date, or the date of a DATE or TIMESTAMP (atom or vector); answers a DATE |
 | `dd` | Day of the month (1 to 31) of a date or timestamp |
 | `de` | Deserialize from binary format back to value; a list holding an error value (built in C, never in Rayfall, where a caught error is a dict) reads back as its first error |
 | `deltas` | Adjacent differences, of the type `-` gives: TIMESTAMP → TIMESPAN, TIME → TIMESPAN, DATE → I32 (days), TIMESPAN → TIMESPAN, other integers → I64, floats → F64; first row is null |
@@ -169,7 +169,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `sym-name` | Resolve integer sym IDs to symbols (passthrough for sym atoms) |
 | `tan` | Tangent, radians; returns f64 |
 | `til` | Generate range [0..n) |
-| `time` | Current wall-clock time (millisecond resolution), or extract time from timestamp; answers a TIME |
+| `time` | Current wall-clock time (millisecond resolution), or the time of day of a TIME or TIMESTAMP (atom or vector); answers a TIME |
 | `trim` | Strip leading/trailing whitespace |
 | `type` | Get the type name of a value; a function value answers `UNARY`, `BINARY`, `VARY` or `LAMBDA` |
 | `ungroup` | Flatten a grouped table's nested list columns into one row per element |
@@ -1009,18 +1009,21 @@ String functions are available as direct builtins. The transform functions are l
 
 ## Date & Time { #temporal }
 
-Temporal constructors. Pass `0` to get the current clock value. Cross-temporal comparisons are supported (dates, times, timestamps are all converted to nanoseconds internally).
+Temporal constructors. Pass the I64 atom `0` to get the current local clock value; any other argument that is not a DATE, TIME or TIMESTAMP (`0i`, `0h`, `'local`, `'global`, a vector or a column of zeros) is a `type` error, in a query as in a direct call. The UTC date and time are `(date (.time.utc))` and `(time (.time.utc))`. Cross-temporal comparisons are supported (dates, times, timestamps are all converted to nanoseconds internally).
 
 | Function | Type | Flags | Description | Example |
 |---|---|---|---|---|
-| `date` | unary | — | Current date, or extract date from timestamp; answers a DATE | `(date 0)` → today's date |
-| `time` | unary | — | Current wall-clock time (millisecond resolution), or extract time from timestamp; answers a TIME | `(time 0)` → current time |
+| `date` | unary | — | Current date, or the date of a DATE or TIMESTAMP (atom or vector); answers a DATE. `(date 0)`, the I64 atom 0, is the current local date; any other argument, `0i`, `0h`, `'local`, `'global` and a vector of zeros included, is a `type` error. The UTC date is `(date (.time.utc))` | `(date 0)` → today's date |
+| `time` | unary | — | Current wall-clock time (millisecond resolution), or the time of day of a TIME or TIMESTAMP (atom or vector); answers a TIME. `(time 0)`, the I64 atom 0, is the current local time; any other argument, `0i`, `0h`, `'local`, `'global` and a vector of zeros included, is a `type` error. The UTC time is `(time (.time.utc))` | `(time 0)` → current time |
 | `trunc` | binary | — | Floor a DATE, TIME or TIMESTAMP (atom or vector) to the start of the calendar or clock unit that holds it: `'year` `'quarter` `'month` `'week` `'day` `'hour` `'minute` `'second`. The result has the type of the second argument | `(trunc 'month 2024.05.17)` → `2024.05.01` |
 
 ```lisp
 ; Get current date/time
 (date 0)                    ; 2026.04.16
-(time 0)                    ; 14:30:00.000000000
+(time 0)                    ; 14:30:00.000
+; The date and the time of day of a timestamp
+(date 2024.03.15D14:30:00.123456789)  ; 2024.03.15
+(time 2024.03.15D14:30:00.123456789)  ; 14:30:00.123
 (.time.utc)                 ; 2026.04.16D13:30:00.000000000, UTC
 (.time.local)               ; 2026.04.16D14:30:00.000000000, local time (here UTC+1)
 ```

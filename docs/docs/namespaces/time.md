@@ -45,8 +45,12 @@ Signature: `(.time.utc)`. Returns the current wall-clock time in UTC as a `times
 
 Errors: `domain` if called with any arguments.
 
+The date and the time of day in UTC are `(date (.time.utc))` and `(time (.time.utc))`; they replace `(date 'global)` and `(time 'global)`, which are `type` errors: of the clock forms only `(date 0)` and `(time 0)`, with the I64 atom 0, remain, and give the local date and time.
+
 ```lisp
-(.time.utc)      ;; 2026.11.27D13:58:15.763045160
+(.time.utc)          ;; 2026.11.27D13:58:15.763045160
+(date (.time.utc))   ;; 2026.11.27
+(time (.time.utc))   ;; 13:58:15.763
 ```
 
 ## `.time.local` { #time-local }
@@ -55,8 +59,12 @@ Signature: `(.time.local)`. Returns the current wall-clock time in the host's lo
 
 Errors: `domain` if called with any arguments.
 
+The local date and time of day are `(date 0)` and `(time 0)`, or `(date (.time.local))` and `(time (.time.local))`; they replace `(date 'local)` and `(time 'local)`, which are `type` errors.
+
 ```lisp
-(.time.local)    ;; 2026.11.27D14:58:15.763046312 on a host at UTC+1
+(.time.local)          ;; 2026.11.27D14:58:15.763046312 on a host at UTC+1
+(date (.time.local))   ;; 2026.11.27
+(time (.time.local))   ;; 14:58:15.763
 ```
 
 ## `.time.timer.set` { #time-timer-set }

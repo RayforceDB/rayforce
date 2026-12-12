@@ -1,5 +1,6 @@
-;; `date` and `time` answer a DATE and a TIME (#1223), not a TIMESTAMP:
-;; the same type as (date 0) / (time 0), for atoms, vectors and queries.
+;; `date` and `time` answer a DATE and a TIME (#1223), not a TIMESTAMP,
+;; for atoms, vectors and queries.  Only the plain I64 atom 0 reads the
+;; clock: (date 0) and (time 0) are the current local date and time.
 
 (set ts 2024.03.06D12:30:00.123456789)
 (type (date ts)) -- 'date
@@ -11,13 +12,51 @@
 (date 2024.03.06) -- 2024.03.06
 (time 12:30:00.000) -- 12:30:00.000
 
-;; the same type as the clock forms
-(type (date ts)) -- (type (date 0))
-(type (time ts)) -- (type (time 0))
+;; the current date and time come from the .time.* clocks
+(type (date (.time.local))) -- 'date
+(type (time (.time.local))) -- 'time
+(type (date (.time.utc))) -- 'date
+(type (time (.time.utc))) -- 'time
 
 ;; a TIME has no date and a DATE no time of day
 (date 12:30:00.000) !- type
 (time 2024.03.06) !- type
+;; the clock forms: the plain I64 atom 0, the local date and time
+(type (date 0)) -- 'date
+(type (time 0)) -- 'time
+(== (date 0) (date (.time.local))) -- true
+;; any other argument that is not a DATE, TIME or TIMESTAMP is a type
+;; error: 0i, 0h and a zero of any other type, 'local and 'global included
+(date 0i) !- type
+(time 0i) !- type
+(date 0h) !- type
+(time 0h) !- type
+(date 'local) !- type
+(time 'local) !- type
+(date 'global) !- type
+(time 'global) !- type
+(date 5) !- type
+(time 5) !- type
+(date -1) !- type
+(time 1i) !- type
+(date 0Nl) !- type
+(time 0Nl) !- type
+(date 0.0) !- type
+(time 1.5) !- type
+(date 'foo) !- type
+(time 'foo) !- type
+(date "2024.03.06") !- type
+(time "12:30:00.000") !- type
+(date [0 1]) !- type
+(time [0 1]) !- type
+(date [0 0]) !- type
+(time [0 0]) !- type
+(date ['local 'global]) !- type
+(time ['local 'global]) !- type
+(date true) !- type
+(time 0x00) !- type
+(date (list 0)) !- type
+(time (list 0)) !- type
 
 ;; vectors keep their type and their nulls
 (set v (as 'TIMESTAMP [763828051000000000 0N -1800000000000]))
@@ -47,3 +86,59 @@
 (set Dd (table [d] (list [2024.03.06])))
 (select {x: t.date from: Tm}) !- type
 (select {x: d.time from: Dd}) !- type
+
+;; in a query too: a select without by: calls date and time row by row over
+;; a free vector as long as the table (#1760), so each cell 0 is passed
+;; alone; the whole argument decides, as in the direct call: the type
+;; error, never today's date.  The same over an I64 column holding zeros,
+;; under by:, where: and update.
+(set Z [0 0 0 0])
+(set Zi (as 'I32 Z))
+(set Zs ['local 'local 'global 'global])
+(set Tz (table [k z v] (list [1 2 1 2] [0 0 0 0] [10 20 30 40])))
+(select {r: (date Z) from: Tz}) !- type
+(select {r: (time Z) from: Tz}) !- type
+(select {r: (date Zi) from: Tz}) !- type
+(select {r: (time Zi) from: Tz}) !- type
+(select {r: (date Zs) from: Tz}) !- type
+(select {r: (time Zs) from: Tz}) !- type
+;; a helper, a constructor, a literal written in place, a nested call, take:
+(set HD (fn [x] (date x)))
+(select {r: (HD Z) from: Tz}) !- type
+(select {r: (HD z) from: Tz}) !- type
+(select {r: (list (date Z)) from: Tz}) !- type
+(select {r: (date [0 0 0 0]) from: Tz}) !- type
+(select {r: (+ 1 (date z)) from: Tz}) !- type
+(select {r: (date z) from: Tz take: 2}) !- type
+(select {r: (date z) from: Tz}) !- type
+(select {r: (time z) from: Tz}) !- type
+(select {r: (time 'local) from: Tz}) !- type
+(select {r: (first (date Z)) from: Tz by: k}) !- type
+(select {r: (last (time Z)) from: Tz by: k}) !- type
+(select {r: (first (date z)) from: Tz by: k}) !- type
+(select {r: (last (time z)) from: Tz by: k}) !- type
+(select {r: (date Z) from: Tz where: (> v 15)}) !- type
+(select {r: (time Z) from: Tz where: (> v 15)}) !- type
+(select {r: (date z) from: Tz where: (> v 15)}) !- type
+(select {r: v from: Tz where: (== (date z) (date (.time.local)))}) !- type
+(select {r: v from: Tz where: (== (date Z) (date (.time.local)))}) !- type
+(update {r: (date Z) from: Tz}) !- type
+(update {r: (time Z) from: Tz}) !- type
+(update {r: (date z) from: Tz}) !- type
+(update {r: (first (time Z)) from: Tz by: k}) !- type
+(select {r: (date (* 0 v)) from: Tz}) !- type
+(select {r: (date z) s: v from: Tz}) !- type
+(select {r: (date v) from: Tz}) !- type
+;; the atom 0 written as the argument, or handed to a helper, reads the
+;; clock in every place: one value for every row
+(at (select {r: (date 0) from: Tz}) 'r) -- (take (date (.time.local)) 4)
+(type (at (select {r: (time 0) from: Tz}) 'r)) -- 'TIME
+(count (select {from: Tz where: (== (date 0) (date 0))})) -- 4
+(type (at (update {r: (date 0) from: Tz}) 'r)) -- 'DATE
+(type (at (select {r: (first (date 0)) from: Tz by: k}) 'r)) -- 'DATE
+(type (at (select {r: (date 0) s: v from: Tz}) 'r)) -- 'DATE
+(type (at (select {r: (HD 0) from: Tz}) 'r)) -- 'DATE
+(type (at (select {r: (HD 0) s: v from: Tz}) 'r)) -- 'DATE
+;; the clock read in a query is one value for every row
+(count (distinct (at (select {r: (date (.time.utc)) from: Tz}) 'r))) -- 1
+(type (at (select {r: (time (.time.local)) from: Tz}) 'r)) -- 'TIME

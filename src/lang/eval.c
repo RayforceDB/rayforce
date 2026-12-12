@@ -618,7 +618,7 @@ static const struct { void* fn; uint8_t nargs; uint8_t mask; } g_row_args[] = {
     { (void*)ray_replace_fn,         3, 1 },
     /* a timestamp vector's dates and times, a truncation's values, a text
      * vector split row by row, each text's tokens (#1755) */
-    { (void*)ray_date_clock_fn,      1, 1 }, { (void*)ray_time_clock_fn,      1, 1 },
+    { (void*)ray_date_fn,            1, 1 }, { (void*)ray_time_fn,            1, 1 },
     { (void*)ray_trunc_fn,           2, 2 }, { (void*)ray_split_fn,           2, 1 },
     { (void*)ray_emb_tokens_fn,      2, 2 },
 };
@@ -8529,9 +8529,9 @@ static void ray_register_builtins(void) {
         ray_release(obj);
     }
 
-    /* Temporal clocks */
-    register_unary("date",       RAY_FN_NONE, ray_date_clock_fn);
-    register_unary("time",       RAY_FN_NONE, ray_time_clock_fn);
+    /* date and time of a temporal value */
+    register_unary("date",       RAY_FN_NONE, ray_date_fn);
+    register_unary("time",       RAY_FN_NONE, ray_time_fn);
 
     /* Temporal field accessors: unary builtins that map 1:1 onto
      * ray_temporal_extract.  Registered here so `(ss ts)` / `(dd d)`
