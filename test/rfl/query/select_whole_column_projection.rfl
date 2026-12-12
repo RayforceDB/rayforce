@@ -216,7 +216,8 @@ ticks -- 1
 ;; still read the column.
 (set TCF (table [acf b] (list [1 2 3 4 5 6] ['x 'x 'y 'y 'y 'z])))
 (at (select {s: (first (at ['p 'q] 0)) from: TCF by: b}) 's) -- ['p 'p 'p]
-(at (select {s: (first (at ["xy" "z"] 0)) from: TCF by: b}) 's) -- ["xy" "xy" "xy"]
+;; a string's first is its first character, as the direct call's
+(at (select {s: (first (at ["xy" "z"] 0)) from: TCF by: b}) 's) -- ["x" "x" "x"]
 (at (select {s: (first (list [1 2] [3])) from: TCF by: b}) 's) -- (list [1 2] [1 2] [1 2])
 (at (select {s: (first (at [2024.01.01 2024.02.02] 1)) from: TCF by: b}) 's) -- [2024.02.02 2024.02.02 2024.02.02]
 (at (select {s: (sum (at [1.5 2.5] 0)) from: TCF by: b}) 's) -- [3.0 4.5 1.5]

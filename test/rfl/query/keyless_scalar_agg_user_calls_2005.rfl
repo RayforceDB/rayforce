@@ -27,16 +27,18 @@
 ;; control: a helper over a column reads the rows, and the aggregate beside
 ;; it spreads
 (value (select {r: (+ (sum c) (hx n)) from: t})) -- (list [7 8 9])
-;; a string: its characters beside an output the evaluator answers, inside
-;; arithmetic and in update, as before; alone the row count
+;; a string: its characters, as the direct call counts them, on every
+;; route: beside an output the evaluator answers, inside arithmetic, in
+;; update and alone
 (value (select {r: (count "ab") z: (hx n) from: t})) -- (list [2 2 2] [1 2 3])
 (value (select {r: (count sa) z: (hx n) from: t})) -- (list [2 2 2] [1 2 3])
 (value (select {r: (count (concat "a" "b")) z: (hx n) from: t})) -- (list [2 2 2] [1 2 3])
 (at (update {r: (count "ab") from: t}) 'r) -- [2 2 2]
-(value (select {r: (count "ab") from: t})) -- (list [3])
+(value (select {r: (count "ab") from: t})) -- (list [2])
 (value (select {r: (+ (count sa) n) from: t})) -- (list [3 4 5])
 (at (update {r: (+ (count sa) n) from: t}) 'r) -- [3 4 5]
-(value (select {r: (* (count sa) 2) from: t})) -- (list [4 4 4])
+(value (select {r: (* (count sa) 2) from: t})) -- (list [4])
+(value (select {r: (* (count 7) 2) from: t})) -- (list [2])
 (value (select {r: (first "ab") z: (hx n) from: t})) -- (list ["a" "a" "a"] [1 2 3])
 ;; control: a quoted symbol is the row count beside such an output too
 (value (select {r: (count 'x) z: (hx n) from: t})) -- (list [3 3 3] [1 2 3])

@@ -934,8 +934,9 @@ one text value in each group, by every spelling, a global alias included:
 `(first (concat "ab" "cd"))` by a key of two groups is `["a" "a"]` and its
 `count` `[4 4]`, where each group read the text a row, `"abcd"` and the
 group's row count, and its `sum` is `["abcd" "abcd"]`, where it was a
-`type` error ([#2694](https://github.com/RayforceDB/rayforce/issues/2694)). A string written or held by a name stays
-one value a row there: `(count "abcd")` counts each group's rows.
+`type` error ([#2694](https://github.com/RayforceDB/rayforce/issues/2694)). A string written or held by a name reads
+the same way: `(count "abcd")` is `4` in each group (see
+[An aggregate of a string atom](#an-aggregate-of-a-string-atom)).
 
 A `concat` of two operands with a symbol operand, a column or an atom,
 answers as the direct call on the same values ([#2051](https://github.com/RayforceDB/rayforce/issues/2051)). A string beside symbols
@@ -1992,8 +1993,9 @@ gives.
 A null spreads as the aggregate takes it: `(sum 0Nl)` is `0` and `(min
 0Nl)` is `0Nl`. Two forms keep the answer they gave before this rule: an
 aggregate passed to a lambda or a helper, `(f (sum c))`, whose use of it
-shows only when it runs, and an aggregate of a string, which beside outputs
-that read the rows is read as its characters. An output that runs a helper
+shows only when it runs, and an aggregate of a string, which answers as
+the direct call for `count`, `first`, `last`, `min`, `max` and `mode` (see
+[An aggregate of a string atom](#an-aggregate-of-a-string-atom)). An output that runs a helper
 `hx` but names no column, `(+ (hx 1) (sum c))`, keeps its one row alone,
 `3`; beside an output the evaluator answers it reads the spread value like
 the rest, `7` on each row. A select whose outputs read no row but whose
@@ -2041,12 +2043,9 @@ rows: an atom that a call of a lambda or a helper, or a builtin with an
 effect or a random value (`rand`, `guid`), gives. A vector keeps the rule
 for vectors below, and a quoted symbol, however written (`(count 'x)`,
 `(count (quote x))`), is the row count. A string atom (`(count "abc")`, a
-name bound to a string, a string a call gives) is answered as before: alone
-it is the row count, and in `update`, inside arithmetic, or beside an
-output the evaluator answers it counts the string's characters, `3`. A
-`concat` of strings that read no row is no such atom: it is the direct
-call's text, so `(count (concat "ab" "cd"))` is `4`, in each group under
-`by:` too (see [Joining text with `concat`](#joining-text-with-concat)). A
+name bound to a string, a string a pure call gives) counts its characters,
+`3`, on every route, as `(count (concat "ab" "cd"))` is `4` (see
+[An aggregate of a string atom](#an-aggregate-of-a-string-atom)). A
 `count` inside a call of a lambda or a helper, `(f (count 7))`, is also
 left as written.
 
@@ -2063,6 +2062,60 @@ is, a symbol column that `sum` refuses, a `type` error
 symbol that names a column still sums the column, and a symbol column, a
 symbol vector, or a symbol an `if`, a lambda or a helper gives is still
 refused, as before.
+
+#### An aggregate of a string atom
+
+`count`, `first`, `last`, `min`, `max` and `mode` of a string atom that
+reads no row answer as the direct call outside a query: `count`, `first`
+and `last` read its characters, so `(count "abcd")` is `4`, `(first
+"abcd")` is `"a"` and `(last "abcd")` is `"d"`, and `min`, `max` and
+`mode` give the string itself, `(max "abcd")` is `"abcd"`. The answer is one value whatever the
+rows: one row alone, under `where:` and over no row, each group's under
+`by:`, and each row's in `update` and beside an output that reads the rows.
+It holds for every spelling of the string: written, held by a global (a
+dotted name such as `my.s` included), a `let` or a parameter, or given by a call of builtins without an effect that
+reads no column, `(first (upper S))`; and of the aggregate: its own name, a
+global alias, or a `let` or a parameter holding it. A `let` that rebinds
+`first` itself is the function it holds: with `first` bound to `last`,
+`(first "abcd")` is `"d"`. No name the user can bind is read for the
+answer: a column named `first`, `last`, `enlist`, `count`, `til` or `vector`, or a
+`let` or a global rebinding one of them, leaves it as it is. `count` of a one-value `if` whose arms all give
+strings, written, held by a global, or the last form of a `do` with an
+effect before it, is the length of the string it gives on every route, the
+effect run once a query: `(count (if true (do (set n (+ n 1)) "abcd")
+"z"))` is `4` alone, under `where:`, beside a column, in each group and in
+`update`. A lambda written in place or a named helper whose body is
+such an aggregate gives the same value, a row each, as any of their calls
+does. When the direct call raises, the query raises the same error:
+`(first "")` is the `domain` error and `(med "z")` the `type` error.
+
+`sum`, `avg` and `prod` of a string keep the route they had
+([#2718](https://github.com/RayforceDB/rayforce/issues/2718)): the direct
+call gives the string itself, `(sum "abcd")` is `"abcd"`, while in a query
+it is the `type` error alone, under `where:` and under `by:`, and the
+string on each row beside a column and in `update`. The other aggregates
+(`med`, `var`, `dev`, `stddev`, `var_pop`, `all`, `any`) keep their route
+too, the empty string included: `(avg "")` is `0Nf` called directly and
+the `type` error in a query, as before.
+
+```clojure
+(set t (table [k v] (list ['a 'a 'b 'b 'b] [1 2 3 4 5])))
+(select {n: (count "abcd") from: t})        ;; n: [4]
+(select {n: (first "abcd") from: t by: k})  ;; n: ["a" "a"]
+(update {n: (count "abcd") from: t})        ;; n: [4 4 4 4 4]
+```
+
+Until 2026-12 the string was one value spread over the rows: alone,
+`(count "abcd")` counted the rows (each group's under `by:`), `first` and
+`last` gave the whole string, while beside an
+output the evaluator answers, inside arithmetic and in `update` the string
+was read as its characters. A string column and a string vector keep their
+answers. An aggregate other than `count` of a string an `if` gives does not
+yet answer as the direct call on every route
+([#2712](https://github.com/RayforceDB/rayforce/issues/2712)): in a keyless
+select `(first (if true "abcd" 0))` is the whole string, and under `by:`
+and in `update` `"a"`; an `if` whose arms are all strings is one string a
+row in `update`, `(first (if true "abcd" "z"))` the whole string there.
 
 A scalar that a helper the planner does not inline returns stands for every
 row too, here and under
