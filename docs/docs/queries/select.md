@@ -1170,7 +1170,18 @@ of the same type, alone, under an aggregate or through a helper that only
 renames its parameters, is one pass over the groups' rows, not one call
 per group. A null there is in no set and not in one either, as on every
 query route ([#2283](https://github.com/RayforceDB/rayforce/issues/2283));
-`find` finds a null where the group's rows hold one.
+`find` finds a null where the group's rows hold one. The builtin is
+judged by the function its head holds, whatever the spelling: its own name,
+a global alias, or a `let` or a parameter holding it, `(do (let f not-in)
+(select {s: (sum (f x w)) from: T by: g}))`, answers as `(not-in x w)`
+written there, and so does a `let` that rebinds the name of another, `(do
+(let in not-in) ...)`. Until 2026-12 a `let` or a parameter tested each
+group's rows against the whole table's
+([#2720](https://github.com/RayforceDB/rayforce/issues/2720)). A local
+beside a column of its name under `by:` still does: the query takes the
+column to hide it while the call runs the local over the whole table,
+`(do (let f in) (select {s: (f x w) from: TF by: g}))` with a column `f`
+in `TF` ([#2728](https://github.com/RayforceDB/rayforce/issues/2728)).
 An `update` with `where:` and no `by:` reads the membership over the whole
 table and writes it to the kept rows, with or without a helper beside it,
 unless an aggregate beside it makes the expression read the kept rows only.

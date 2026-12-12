@@ -22745,13 +22745,17 @@ static ray_t* gm_col(ray_t* e, ray_t* tbl) {
 /* The kind of the membership the head `h` names: 0 in, 1 not-in, 2 find,
  * by the function object it holds (`tbl` set: where the query reads it;
  * NULL: in a helper's body, the global); -1 for any other head. */
+static int head_local_member_kind(ray_t* h, ray_t* tbl);
 static int gm_head_kind(ray_t* h, ray_t* tbl) {
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return -1;
     ray_t* (*f)(ray_t*, ray_t*) = NULL;
     if ((in_atom_gate_mask() >> ((uint64_t)h->i64 & 63)) & 1) f = tbl ? in_atom_head_fn(h, tbl) : in_atom_head_fn_any(h);
     if (f == ray_in_eval_fn) return 0;
     if (f == ray_not_in_fn) return 1;
-    return !f && head_is_find(h, tbl) ? 2 : -1;
+    if (!f && head_is_find(h, tbl)) return 2;
+    /* a let or a parameter holding one of them, where the query reads it
+     * (#2720) */
+    return tbl ? head_local_member_kind(h, tbl) : -1;
 }
 
 /* A named helper's call (h a b), its arguments columns, whose body binds
@@ -48730,13 +48734,26 @@ static bool head_is_find(ray_t* h, ray_t* tbl) {
  * its head holds?  Each row is looked up in the rows the call is given, so
  * under by: it sees the group's rows, as the direct call over them and
  * update by: give it, not the whole column split by group. */
+/* The kind (gm_head_kind's: 0 in, 1 not-in, 2 find) of the builtin a let
+ * or a parameter binds the head `h` to, judged by the function object it
+ * holds, as the evaluator calls it (#2720); -1 for any other head.  A
+ * column of `tbl` named so hides it. */
+static __attribute__((noinline)) int head_local_member_kind(ray_t* h, ray_t* tbl) {
+    if (!ray_env_has_lexical_local(h->i64) || query_head_col_hides(tbl, h->i64)) return -1;
+    ray_t* fn = ray_env_get_lexical_local(h->i64);
+    if (!fn || RAY_IS_ERR(fn) || fn->type != RAY_BINARY) return -1;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    return f == (const void*)ray_in_eval_fn ? 0 : f == (const void*)ray_not_in_fn ? 1 : f == (const void*)ray_find_fn ? 2 : -1;
+}
+static bool head_local_member(ray_t* h, ray_t* tbl) { return head_local_member_kind(h, tbl) >= 0; }
+
 static bool call_tests_rows_in_rows(ray_t* e, ray_t* tbl) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 3 || !tbl) return false;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
     bool member = ((in_atom_gate_mask() >> ((uint64_t)h->i64 & 63)) & 1) && in_atom_head_fn(h, tbl);
-    return (member || head_is_find(h, tbl)) && expr_refs_row_column(es[1], tbl) &&
+    return (member || head_is_find(h, tbl) || head_local_member(h, tbl)) && expr_refs_row_column(es[1], tbl) &&
            expr_refs_row_column(es[2], tbl);
 }
 
