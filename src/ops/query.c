@@ -12712,6 +12712,10 @@ static bool in_call_reads_list_col(ray_t* e, const ray_t* fn, ray_t* tbl, const 
     return expr_reads_list_col(es[1], tbl, 0) || expr_reads_list_col(es[2], tbl, 0);
 }
 
+/* A find of the rows in the query's own expression (expr_has_find_of_rows),
+ * defined at the end of this file. */
+static bool expr_has_find_of_rows(ray_t* e, ray_t* tbl, int depth);
+
 /* The lookup rule (wv_lookup_reads_rows), defined at the end of this file,
  * out of the way of the walk's own code. */
 static bool wv_lookup_reads_rows(ray_t* e, const ray_t* fn, ray_t* tbl, const wv_scope_t* sc);
@@ -60417,7 +60421,10 @@ by_dict_done:
                     if (expr_in) { expr = expr_in; has_helper = query_expr_has_helper(expr); }
                     bool helper_agg = nests & 1, expr_sj = nests & 2;
                     int expr_agg = select_fallback_has_agg_bound(expr) || expr_sj;
-                    int nested_whole = !expr_agg &&
+                    /* beside an aggregate only a find of the rows, which
+                     * the direct call reads whole with the aggregate as its
+                     * value over the (kept) column (#2708) */
+                    int nested_whole = (!expr_agg || (!expr_sj && expr_has_find_of_rows(expr, tbl, 0))) &&
                                        !is_whole_column_projection(expr, tbl) &&
                                        expr_nests_whole_verb(expr, tbl, 0);
                     /* its value one value of the rows (as the first pass
@@ -75503,4 +75510,24 @@ static __attribute__((noinline, cold)) bool wv_lookup_reads_rows(ray_t* e, const
      * enlist, is read as before: whole, as the direct call takes it */
     if (!sc) return false;
     return wv_derives_as(es[1], sc, 0, true) && wv_derives_as(es[2], sc, 0, true);
+}
+
+/* Does `e`, the query's own expression, hold a call of find whose list
+ * reads a row column, (find w (sum x)) or (find (list w x) (first x))?
+ * The direct call reads such a find over the whole (kept) columns, an
+ * aggregate in it over the same columns, so the output is evaluated so
+ * beside an aggregate too, not once per row against the aggregate's value
+ * (#2708).  A helper's body is not entered.  Bounded by WV_MAX_DEPTH. */
+static __attribute__((noinline, cold)) bool expr_has_find_of_rows(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > WV_MAX_DEPTH) return false;
+    ray_t** es = (ray_t**)ray_data(e);   /* not-a-table */
+    ray_t* h = es[0];
+    if (e->len == 3 && h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+        bool local = ray_env_has_lexical_local(h->i64);
+        ray_t* fn = local ? ray_env_get(h->i64) : query_head_col_hides(tbl, h->i64) ? NULL : ray_env_get_head(h->i64);
+        if (head_is_builtin_binary(fn, ray_find_fn) && expr_refs_row_column(es[1], tbl)) return true;
+    }
+    for (int64_t i = 1; i < e->len; i++)
+        if (expr_has_find_of_rows(es[i], tbl, depth + 1)) return true;
+    return false;
 }

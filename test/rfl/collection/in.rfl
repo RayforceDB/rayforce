@@ -1188,10 +1188,30 @@ cnt -- 6
 ;; an update is unchanged
 (at (update {r: (hin x w) from: TW}) 'r) -- (hin XA WA)
 (at (update {r: (find w x) from: TW}) 'r) -- (find WA XA)
-;; Known bugs found alongside, not fixed here: a find whose needle is an
-;; aggregate of the rows is still evaluated once per row, its list one cell
-;; (at (select {r: (find w (sum x)) from: TW}) 'r) -- (take (find WA (sum XA)) 6)   ;; xfail BUG: find with an aggregate needle raises type: find: vec arg must be a list
-;; (at (select {r: (find w (first x)) from: TW}) 'r) -- (take (find WA (first XA)) 6)   ;; xfail BUG: find with an aggregate needle raises type: find: vec arg must be a list
+;; a find of the rows beside an aggregate of the rows, in its needle, its
+;; list or around it, answers as the direct call over the whole columns,
+;; the aggregate's too, and over the kept rows under where: (#2708)
+(at (select {r: (find w (sum x)) from: TW}) 'r) -- (take (find WA (sum XA)) 6)
+(at (select {r: (find w (first x)) from: TW}) 'r) -- (take (find WA (first XA)) 6)
+(at (select {r: (find w (first x)) from: TW}) 'r) -- (at (update {r: (find w (first x)) from: TW}) 'r)
+(at (select {r: (find w (first x)) a: (hk x) from: TW}) 'r) -- (take (find WA (first XA)) 6)
+(at (select {r: (+ (find w (first x)) (hk x)) from: TW}) 'r) -- (+ (take (find WA (first XA)) 6) (* 0 XA))
+(at (select {r: (find w (first x)) a: x from: TW}) 'r) -- (take (find WA (first XA)) 6)
+(at (select {r: (find w (first x)) from: TW where: (> x 1.0)}) 'r) -- (take (find WK (first XK)) 4)
+(at (select {r: (find (list w x) (first x)) from: TW}) 'r) -- (take (find (list WA XA) (first XA)) 6)
+(at (select {r: (find (list w x) (first x)) from: TW where: (> x 1.0)}) 'r) -- (take (find (list WK XK) (first XK)) 4)
+(at (select {r: (find w (- x (avg x))) from: TW}) 'r) -- (find WA (- XA (avg XA)))
+(at (select {r: (find (- w (avg w)) x) from: TW}) 'r) -- (find (- WA (avg WA)) XA)
+(at (select {r: (+ (sum x) (find w x)) from: TW}) 'r) -- (+ (sum XA) (find WA XA))
+(at (select {r: (+ (sum x) (find w x)) from: TW where: (> x 1.0)}) 'r) -- (+ (sum XK) (find WK XK))
+(at (select {r: (+ (find w (first x)) (count x)) from: TW where: (> x 1.0)}) 'r) -- (take (+ (find WK (first XK)) (count XK)) 4)
+(at (select {r: (find w (list 1.0 (first x))) from: TW}) 'r) -- (find WA (list 1.0 (first XA)))
+(select {r: (find w (list 1.0 (first x))) a: (hk x) from: TW}) !- length
+(at (select {r: (find L (first n)) from: TL}) 'r) -- (take (find (at TL 'L) (first (at TL 'n))) 3)
+(at (select {r: (find n (max k)) from: TL where: (> k 1)}) 'r) -- (take (find [4 9] 3) 2)
+(at (select {r: (find n (max n)) from: TL where: (> k 1)}) 'r) -- [1 1]
+;; under by: each group answers as before
+(at (select {r: (find w (first x)) from: TW by: g}) 'r) -- [1 0Nl 0Nl]
 ;; a helper whose set is reached
 ;; only through an if whose test reads a row is still called once per row
 ;; (the planner cannot tell its arm per row), and so each row's cell is
