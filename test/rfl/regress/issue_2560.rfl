@@ -20,10 +20,13 @@
 (at (select {r: (hd v) from: t}) 'r) -- (at (select {r: (ha v) from: t}) 'r)
 (at (select {r: (hd v) from: t}) 'r) -- (hd [1 2 3 4])
 (at (update {r: (hd v) from: t}) 'r) -- [11 22 33 44]
-;; under where: the helper is called once with the kept rows, as its
-;; direct call and the at spelling are: three values beside T2's four
+;; under where: the dotted spelling is called once with the kept rows, as
+;; its direct call is: three values beside T2's four.  The at spelling is
+;; written in place as its do (#2641), whose (at q 'a) is a vector as long
+;; as the table, read as a column (#2643), as the do written there reads it
 (select {r: (hd v) from: t where: (> v 1)}) !- length
-(select {r: (ha v) from: t where: (> v 1)}) !- length
+(at (select {r: (ha v) from: t where: (> v 1)}) 'r) -- [22 33 44]
+(at (select {r: (ha v) from: t where: (> v 1)}) 'r) -- (at (select {r: (do (let q T2) (+ v (at q 'a))) from: t where: (> v 1)}) 'r)
 (hd [2 3 4]) !- length
 (at (select {r: (hs v) from: t}) 'r) -- [5]
 (at (select {r: (hs v) from: t}) 'r) -- (at (select {r: ((fn [zz] (let q D) (if (> (count zz) 2) (at q 's) 0)) v) from: t}) 'r)
