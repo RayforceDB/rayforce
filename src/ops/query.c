@@ -23037,6 +23037,10 @@ static ray_t* member_per_group(ray_t* expr, ray_t* tbl, const int64_t* idx_buf, 
         if (agg) {
             ray_t* v = agg(cell);
             ray_release(cell);
+            /* avg, min and max give a lazy value: the group's atom, so the
+             * groups' atoms collect in a typed vector, as the per-group
+             * evaluation gives them, not a LIST of handles (#2714) */
+            if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
             if (!v || RAY_IS_ERR(v)) {
                 if (result) ray_release(result);
                 scratch_free(hhdr); scratch_free(ihdr);

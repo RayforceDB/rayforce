@@ -1564,3 +1564,31 @@ cnt -- 6
 ;; as #2677 reads it, alone and beside a row output
 (at (select {r: (do (let z (list 1 "a" 3 n)) (in z Lm)) from: TL}) 'r) -- (in (list 1 "a" 3 (at TL 'n)) (at TL 'Lm))
 (at (select {r: (do (let z (list 1 "a" 3 n)) (in z Lm)) s: n from: TL}) 'r) -- (in (list 1 "a" 3 (at TL 'n)) (at TL 'Lm))
+
+;; under by:, avg, min and max of a column's in, not-in or find in a column
+;; are each group's atom collected in a typed vector, as the call written
+;; per group, (do (in x w)), gives them, and serialize and read back as
+;; such; their values are each group's direct call (#2714)
+(set TQ (table [g k x w] (list [1 1 2 2 3] [0 1 2 3 4] [5 6 7 8 1] [6 5 9 9 0Nl])))
+(set RQ (select {a: (avg (in x w)) m: (min (not-in x w)) x: (max (find w x)) v: (avg (find w x)) from: TQ by: g}))
+(set DQ (select {a: (avg (do (in x w))) m: (min (do (not-in x w))) x: (max (do (find w x))) v: (avg (do (find w x))) from: TQ by: g}))
+(type (at RQ 'a)) -- 'F64
+(type (at RQ 'm)) -- 'B8
+(type (at RQ 'x)) -- 'I64
+(type (at RQ 'v)) -- 'F64
+(at RQ 'a) -- [1.0 0.0 0.0]
+RQ -- DQ
+(de (ser RQ)) -- RQ
+(de (ser (at RQ 'a))) -- [1.0 0.0 0.0]
+(set RW (select {a: (avg (in x w)) m: (max (in x w)) from: TQ by: g where: (> k 0)}))
+(type (at RW 'a)) -- 'F64
+RW -- (select {a: (avg (do (in x w))) m: (max (do (in x w))) from: TQ by: g where: (> k 0)})
+(de (ser RW)) -- RW
+(set RK (select {a: (avg (in x w)) from: TQ by: (+ g 0)}))
+(type (at RK 'a)) -- 'F64
+(de (ser RK)) -- RK
+(set TQ 0)
+(set RQ 0)
+(set DQ 0)
+(set RW 0)
+(set RK 0)
