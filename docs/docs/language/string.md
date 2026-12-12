@@ -71,9 +71,10 @@ takes 2 to 255 operands on every route, a `by:` projection and a helper
 included, and joins them left to right: `(concat s "-" u)`.
 
 In a query, strings join row by row, as do three or more operands, symbols
-included. Two string literals are the direct call's one text value instead:
+included. Two strings that read no row (literals, names holding them, pure calls on
+them) are the direct call's one text value instead:
 `(first (concat "ab" "cd"))` is `"a"` in a select, as outside one
-([#2679](https://github.com/RayforceDB/rayforce/issues/2679)). A `concat` of two operands with a symbol operand, a column or an
+([#2679](https://github.com/RayforceDB/rayforce/issues/2679), [#2689](https://github.com/RayforceDB/rayforce/issues/2689)). A `concat` of two operands with a symbol operand, a column or an
 atom, answers as the direct call on the same values ([#2051](https://github.com/RayforceDB/rayforce/issues/2051)): a string beside
 symbols is a `type` error and a symbol is appended, so over a symbol column
 `y` of three rows `(concat y 'x)` is a four-item output alone and a `length`
