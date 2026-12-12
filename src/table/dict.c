@@ -485,17 +485,159 @@ static ray_t* dict_sym_keys_to_runtime(ray_t* keys) {
 }
 
 /* --------------------------------------------------------------------------
+ * dict_write_at — the write of an upsert into a dict header the caller may
+ * write (its own copy, or one every reference to which is the caller's).
+ *
+ * idx is key_atom's position (ray_dict_find_idx), or -1 when it is missing.
+ * Existing key: the value cell is replaced, a typed vals vector promoted to
+ * RAY_LIST first.  Missing key: the key and the value are appended, vals
+ * always promoted to RAY_LIST so the homogeneous typed-vec invariant is not
+ * silently broken.  The keys and vals blocks are written by the growing
+ * writes, so a shared one is copied first.
+ *
+ * NULL on success.  On failure an owned error, and d holds the pairs it
+ * held: nothing is installed in its slots until every write succeeded, and
+ * a value appended before a failed key append is taken back off.
+ * -------------------------------------------------------------------------- */
+
+static ray_t* dict_write_at(ray_t* d, ray_t* key_atom, ray_t* val, int64_t idx) {
+    ray_t** slots = ray_dict_slots(d);
+    ray_t* keys = slots[0];
+    ray_t* vals = slots[1];   /* not-a-table */
+
+    /* The growing writes take the input ref on success and answer an owned
+     * ref (the same block, or a copy or a grown block, the old one then
+     * freed inside the helper), so a slot is overwritten with the answer and
+     * the old pointer never released here.  On failure the input is
+     * untouched (#1857). */
+    if (idx >= 0) {
+        if (vals->type == RAY_LIST) {
+            ray_t* nv = ray_list_set(vals, idx, val);
+            if (!nv || RAY_IS_ERR(nv)) return nv ? nv : ray_error("oom", NULL);
+            slots[1] = nv;   /* not-a-table */
+            return NULL;
+        }
+        /* Typed vector path: promote to LIST first, then update. */
+        ray_t* lst = promote_vals_to_list(vals);
+        if (!lst || RAY_IS_ERR(lst)) return lst ? lst : ray_error("oom", NULL);
+        ray_t* nl = ray_list_set(lst, idx, val);
+        if (!nl || RAY_IS_ERR(nl)) { ray_release(lst); return nl ? nl : ray_error("oom", NULL); }
+        ray_release(vals);
+        slots[1] = nl;   /* not-a-table */
+        return NULL;
+    }
+
+    /* Empty-target adoption: if the dict is empty its keys-vec type was
+     * defaulted at construction (e.g. RAY_I64 for `(dict [] [])` from an
+     * empty `[]` literal — parse.c:514) and may not match the incoming
+     * key atom's type.  The key goes into a keys vec of the correct type so
+     * the type-dispatch below succeeds.  Without this,
+     * `(concat (dict [] []) (dict [a b] [1 2]))` errors "type". */
+    ray_t* nk = NULL;
+    if (keys->len == 0 && keys->type != -key_atom->type
+        && !(keys->type == RAY_SYM && key_atom->type == -RAY_SYM)) {
+        int8_t kt = (int8_t)-key_atom->type;
+        nk = (kt == RAY_SYM)
+            ? ray_sym_vec_new(RAY_SYM_W64, 0)
+            : ray_vec_new(kt, 0);
+        if (!nk || RAY_IS_ERR(nk)) return nk ? nk : ray_error("oom", NULL);
+    }
+    ray_t* kv = nk ? nk : keys;
+
+    /* The key's cell, checked before anything is written. */
+    const void* ksrc = NULL;
+    int64_t kid = 0;
+    float kf = 0;
+    if (kv->type == RAY_SYM && key_atom->type == -RAY_SYM) {
+        kid = key_atom->i64;
+        ksrc = &kid;
+    } else if (kv->type == RAY_STR && key_atom->type == -RAY_STR) {
+        ksrc = key_atom;   /* appended by ray_str_vec_append below */
+    } else if (kv->type == RAY_GUID && key_atom->type == -RAY_GUID) {
+        ksrc = key_atom->obj ? ray_data(key_atom->obj) : NULL;
+        if (!ksrc) {
+            if (nk) ray_release(nk);
+            return ray_error("type", "dict upsert: guid key has no payload");
+        }
+    } else if (kv->type == RAY_F32 && key_atom->type == -RAY_F32) {
+        /* F32 atoms keep their value in the f64 union slot; the keys vec
+         * stores narrower 4-byte floats, so narrow before append (the
+         * generic &u8 fallback below would copy the wrong half of the
+         * double bit pattern). */
+        kf = (float)key_atom->f64;
+        ksrc = &kf;
+    } else if (kv->type == -key_atom->type) {
+        ksrc = &key_atom->u8;
+    } else {
+        const char* kvt = ray_type_name(kv->type);
+        const char* kat = ray_type_name(key_atom->type);
+        if (nk) ray_release(nk);
+        return ray_error("type", "dict upsert: key type does not match keys vector, got %s key for %s vector",
+                         kat, kvt);
+    }
+
+    /* Value first: a list append is taken back by its length alone, where
+     * a key append may also have extended an index on the keys. */
+    ray_t* lst = vals->type == RAY_LIST ? vals : promote_vals_to_list(vals);
+    if (!lst || RAY_IS_ERR(lst)) {
+        if (nk) ray_release(nk);
+        return lst ? lst : ray_error("oom", NULL);
+    }
+    ray_t* new_vals = ray_list_append(lst, val);
+    if (!new_vals || RAY_IS_ERR(new_vals)) {
+        if (lst != vals) ray_release(lst);
+        if (nk) ray_release(nk);
+        return new_vals ? new_vals : ray_error("oom", NULL);
+    }
+    /* the append took the slot's ref, and the block may have moved */
+    if (lst == vals) slots[1] = new_vals;   /* not-a-table */
+
+    ray_t* new_keys = kv->type == RAY_STR
+        ? ray_str_vec_append(kv, ray_str_ptr(key_atom), ray_str_len(key_atom))
+        : ray_vec_append(kv, ksrc);
+    if (!new_keys || RAY_IS_ERR(new_keys)) {
+        if (lst == vals) {
+            new_vals->len--;   /* the value goes back off; vals' own block */
+            ray_release(val);
+        } else {
+            ray_release(new_vals);
+        }
+        if (nk) ray_release(nk);
+        return new_keys ? new_keys : ray_error("oom", NULL);
+    }
+    if (nk) ray_release(keys);
+    slots[0] = new_keys;
+    if (lst != vals) {
+        ray_release(vals);
+        slots[1] = new_vals;   /* not-a-table */
+    }
+    return NULL;
+}
+
+/* FILE-domain SYM keys re-expressed in the runtime domain, in d's own keys
+ * slot (d writable by the caller).  NULL, or an owned error with d as it
+ * was.  See dict_sym_keys_to_runtime. */
+static ray_t* dict_keys_to_runtime_in(ray_t* d) {
+    ray_t** sl = ray_dict_slots(d);
+    ray_t* k0 = sl[0];
+    if (!k0 || k0->type != RAY_SYM ||
+        ray_sym_vec_domain(k0) == ray_sym_runtime_domain())
+        return NULL;
+    ray_t* rk = dict_sym_keys_to_runtime(k0);
+    if (!rk || RAY_IS_ERR(rk)) return rk ? rk : ray_error("oom", NULL);
+    ray_release(k0);
+    sl[0] = rk;
+    return NULL;
+}
+
+/* --------------------------------------------------------------------------
  * ray_dict_upsert — set d[key_atom] = val.
  *
  * Ownership: consumes `d`; on success the ref is transferred into the
  * returned dict (rc=1).  On error `d` is released.  Does NOT consume
  * `key_atom` or `val` — both are retained internally as needed.
  *
- * Existing-key fast path: COW the dict, replace val slot in place when
- * vals is a RAY_LIST; if vals is a typed vector matching val's atom type
- * we COW vals and rewrite the element; otherwise promote vals to RAY_LIST
- * first.  Missing-key path: append key & val (always promoting vals to
- * RAY_LIST so the homogeneous typed-vec invariant is not silently broken).
+ * The dict is copied when shared (ray_cow), then written by dict_write_at.
  * -------------------------------------------------------------------------- */
 
 ray_t* ray_dict_upsert(ray_t* d, ray_t* key_atom, ray_t* val) {
@@ -524,130 +666,39 @@ ray_t* ray_dict_upsert(ray_t* d, ray_t* key_atom, ray_t* val) {
         return ray_dict_upsert(d2, key_atom, val);
     }
 
-    /* Mutation boundary: FILE-domain SYM keys re-express to runtime
-     * BEFORE the key lookup (find_idx raw-compares the runtime key
-     * atom's id against cell ids).  See dict_sym_keys_to_runtime. */
-    {
-        ray_t* k0 = ray_dict_slots(d)[0];
-        if (k0 && k0->type == RAY_SYM &&
-            ray_sym_vec_domain(k0) != ray_sym_runtime_domain()) {
-            ray_t* dc = ray_cow(d);   /* a failed copy keeps d: consumed here */
-            if (!dc || RAY_IS_ERR(dc)) { ray_release(d); return dc ? dc : ray_error("oom", NULL); }
-            d = dc;
-            ray_t** sl = ray_dict_slots(d);
-            ray_t* rk = dict_sym_keys_to_runtime(sl[0]);
-            if (!rk || RAY_IS_ERR(rk)) {
-                ray_release(d);
-                return rk ? rk : ray_error("oom", NULL);
-            }
-            ray_release(sl[0]);
-            sl[0] = rk;
-        }
-    }
-
-    int64_t idx = ray_dict_find_idx(d, key_atom);
-
-    /* COW the dict; the slots remain shared until we COW them too.  A
-     * failed copy keeps d, which this consumes. */
+    /* COW the dict; the slots remain shared until the writes COW them too.
+     * A failed copy keeps d, which this consumes. */
     ray_t* dc = ray_cow(d);
     if (!dc || RAY_IS_ERR(dc)) { ray_release(d); return dc ? dc : ray_error("oom", NULL); }
     d = dc;
 
-    ray_t** slots = ray_dict_slots(d);
-    ray_t* keys = slots[0];
-    ray_t* vals = slots[1];   /* not-a-table */
-
-    /* The append/set helpers take the input ref on success and return an
-     * owned ref (possibly the same pointer, or a fresh one after grow — in
-     * which case the OLD block is already freed inside the helper).  So on
-     * success we overwrite slots[*] with the helper return and never release
-     * the old pointer ourselves — that would double-free on grow.  On failure
-     * the old pointer is untouched and still in its slot (#1857): releasing
-     * `d` releases it once. */
-    if (idx >= 0) {
-        /* Replace existing slot. */
-        if (vals->type == RAY_LIST) {
-            ray_t* new_vals = ray_list_set(vals, idx, val);
-            if (!new_vals || RAY_IS_ERR(new_vals)) { ray_release(d); return new_vals ? new_vals : ray_error("oom", NULL); }
-            slots[1] = new_vals;   /* not-a-table */
-        } else {
-            /* Typed vector path: promote to LIST first, then update. */
-            ray_t* lst = promote_vals_to_list(vals);
-            if (!lst || RAY_IS_ERR(lst)) { ray_release(d); return lst ? lst : ray_error("oom", NULL); }
-            ray_release(vals);
-            slots[1] = lst;   /* not-a-table */
-            ray_t* new_lst = ray_list_set(lst, idx, val);
-            if (!new_lst || RAY_IS_ERR(new_lst)) { ray_release(d); return new_lst ? new_lst : ray_error("oom", NULL); }
-            slots[1] = new_lst;   /* not-a-table */
-        }
-        return d;
-    }
-
-    /* Missing key — append to both vectors.  Promote vals to LIST first. */
-    if (vals->type != RAY_LIST) {
-        ray_t* lst = promote_vals_to_list(vals);
-        if (!lst || RAY_IS_ERR(lst)) { ray_release(d); return lst ? lst : ray_error("oom", NULL); }
-        ray_release(vals);
-        slots[1] = lst;   /* not-a-table */
-        vals = lst;
-    }
-
-    /* Empty-target adoption: if the dict is empty its keys-vec type was
-     * defaulted at construction (e.g. RAY_I64 for `(dict [] [])` from an
-     * empty `[]` literal — parse.c:514) and may not match the incoming
-     * key atom's type.  Replace the placeholder keys vec with one of the
-     * correct type so the type-dispatch below succeeds.  Without this,
-     * `(concat (dict [] []) (dict [a b] [1 2]))` errors "type". */
-    if (keys->len == 0 && keys->type != -key_atom->type
-        && !(keys->type == RAY_SYM && key_atom->type == -RAY_SYM)) {
-        int8_t kt = (int8_t)-key_atom->type;
-        ray_t* nk = (kt == RAY_SYM)
-            ? ray_sym_vec_new(RAY_SYM_W64, 0)
-            : ray_vec_new(kt, 0);
-        if (!nk || RAY_IS_ERR(nk)) { ray_release(d); return nk ? nk : ray_error("oom", NULL); }
-        ray_release(keys);
-        slots[0] = nk;
-        keys = nk;
-    }
-
-    /* Append key — on success the helper takes `keys` and returns an owned
-     * (possibly new) ref; on failure `keys` stays in its slot. */
-    ray_t* new_keys = NULL;
-    if (keys->type == RAY_SYM && key_atom->type == -RAY_SYM) {
-        int64_t kid = key_atom->i64;
-        new_keys = ray_vec_append(keys, &kid);
-    } else if (keys->type == RAY_STR && key_atom->type == -RAY_STR) {
-        new_keys = ray_str_vec_append(keys, ray_str_ptr(key_atom), ray_str_len(key_atom));
-    } else if (keys->type == RAY_GUID && key_atom->type == -RAY_GUID) {
-        const void* src = key_atom->obj ? ray_data(key_atom->obj) : NULL;
-        if (!src) { ray_release(d); return ray_error("type", "dict upsert: guid key has no payload"); }
-        new_keys = ray_vec_append(keys, src);
-    } else if (keys->type == RAY_F32 && key_atom->type == -RAY_F32) {
-        /* F32 atoms keep their value in the f64 union slot; the keys vec
-         * stores narrower 4-byte floats, so narrow before append (the
-         * generic &u8 fallback below would copy the wrong half of the
-         * double bit pattern). */
-        float f = (float)key_atom->f64;
-        new_keys = ray_vec_append(keys, &f);
-    } else if (keys->type == -key_atom->type) {
-        new_keys = ray_vec_append(keys, &key_atom->u8);
-    } else {
-        const char* kvt = ray_type_name(keys->type);
-        const char* kat = ray_type_name(key_atom->type);
-        ray_release(d);
-        return ray_error("type", "dict upsert: key type does not match keys vector, got %s key for %s vector",
-                         kat, kvt);
-    }
-    if (!new_keys || RAY_IS_ERR(new_keys)) { ray_release(d); return new_keys ? new_keys : ray_error("oom", NULL); }
-    slots[0] = new_keys;
-
-    /* Append val — on success list_append takes vals and returns an owned
-     * (possibly new) ref; on failure vals stays in its slot. */
-    ray_t* new_vals = ray_list_append(vals, val);
-    if (!new_vals || RAY_IS_ERR(new_vals)) { ray_release(d); return new_vals ? new_vals : ray_error("oom", NULL); }
-    slots[1] = new_vals;   /* not-a-table */
-
+    /* Mutation boundary: FILE-domain SYM keys re-express to runtime
+     * BEFORE the key lookup (find_idx raw-compares the runtime key
+     * atom's id against cell ids).  See dict_sym_keys_to_runtime. */
+    ray_t* err = dict_keys_to_runtime_in(d);
+    if (!err) err = dict_write_at(d, key_atom, val, ray_dict_find_idx(d, key_atom));
+    if (err) { ray_release(d); return err; }
     return d;
+}
+
+/* --------------------------------------------------------------------------
+ * ray_dict_upsert_sole — ray_dict_upsert into the dict itself.
+ *
+ * For a dict every reference to which is the caller's (the binding of an
+ * (alter 'd set k v) or a (set d.k v) shown alone by the caller): the header
+ * is written where it lies, never copied, never consumed.  NULL on success;
+ * an owned error otherwise, with d holding the pairs it held.
+ * -------------------------------------------------------------------------- */
+
+ray_t* ray_dict_upsert_sole(ray_t* d, ray_t* key_atom, ray_t* val) {
+    if (!d || RAY_IS_ERR(d) || d->type != RAY_DICT)
+        return ray_error("type", "dict upsert: target must be a dict");
+    if (!key_atom || RAY_IS_ERR(key_atom) || !ray_is_atom(key_atom))
+        return ray_error("type", "dict upsert: key must be an atom");
+    if (!val || RAY_IS_ERR(val)) return ray_error("type", "dict upsert: value is null");
+    ray_t* err = dict_keys_to_runtime_in(d);
+    if (err) return err;
+    return dict_write_at(d, key_atom, val, ray_dict_find_idx(d, key_atom));
 }
 
 /* --------------------------------------------------------------------------

@@ -55,6 +55,7 @@
 #include "table/sym.h"
 #include "table/domain.h"
 #include "table/dict.h"
+#include "mem/cow.h"          /* ray_rc_sync: ray_append_sole lends a count only single-threaded */
 #include "store/enccol.h"    /* ray_enccol_adopt_domain — empty columns of encoded SYM */
 #include "store/enceval.h"   /* ray_enc_count_cmp — the count fast path on views */
 #include "mem/heap.h"
@@ -67151,6 +67152,152 @@ static ray_t* insert_parted_rows(ray_t* tbl, ray_t* key, ray_t* rows, bool sole)
     return result;
 }
 
+/* ---- Append into a vector or list its binding alone holds ----------------
+ * (insert 'v x) and (alter 'v concat x) amend a named vector or list.  The
+ * write used to copy every cell already there on each call: the binding and
+ * the mutator's own pin are two references, so a growing write takes the
+ * target for shared.  The caller proves with ray_env_target_sole that every
+ * reference to v is the binding's, a compiled-slot mirror's or its own pin;
+ * then nothing else can see the cells change, and the append goes into v.
+ *
+ * With room for the new cells the block cannot move, so it is lent to the
+ * same growing write as its only owner for the call and gets its count
+ * back after: the write is the one the copying path runs, on v itself.
+ * Without room a pool block is left to the caller's copying path, whose
+ * new block the buddy rounding leaves room in; a direct mapping is copied
+ * into a block of twice its size.  Either way the caller publishes the
+ * copy, one per doubling.  The count is lent only while no other thread
+ * can change it, so never under ray_rc_sync.
+ *
+ * `concat` picks the shapes and cell encoding of concat over insert's.  A
+ * shape either one leaves to its copying path answers NULL: a vector cast
+ * to a list, a string vector payload, a string atom onto a string vector
+ * (concat joins it to every string), symbols of two widths or domains, an
+ * indexed target under concat (concat carries the index its own way).
+ *
+ * Answers the written value, holding the caller's pin (v itself, or the
+ * grown copy, when v gave up that reference), NULL to decline (v untouched),
+ * or an owned error (v untouched, the pin still the caller's). */
+
+/* The cells x adds to v, or -1 when this path declines the shape. */
+static int64_t sole_append_cells(ray_t* v, ray_t* x, bool concat) {
+    if (v->type == RAY_LIST) {
+        if (!concat || ray_is_atom(x)) return 1;   /* insert: always one cell */
+        return x->type == RAY_LIST ? x->len : -1;  /* concat splices a list */
+    }
+    if (!ray_is_vec(v)) return -1;
+    int8_t t = v->type;
+    if (concat && ray_index_has(v)) return -1;
+    if (x->type == -t) {
+        if (!concat) return 1;
+        if (t == RAY_STR) return -1;
+        /* concat re-expresses a symbol vector in the runtime domain */
+        if (t == RAY_SYM && ((v->attrs & RAY_SYM_W_MASK) != RAY_SYM_W64 ||
+                             ray_sym_vec_domain(v) != ray_sym_runtime_domain()))
+            return -1;
+        return 1;
+    }
+    if (x->type != t || t == RAY_STR || ray_index_has(v)) return -1;
+    if (t == RAY_SYM && ((v->attrs & RAY_SYM_W_MASK) != (x->attrs & RAY_SYM_W_MASK) ||
+                         ray_sym_vec_domain(v) != ray_sym_vec_domain(x)))
+        return -1;
+    return x->len;
+}
+
+/* The growing write, plain: v untouched on failure. */
+static ray_t* sole_append_write(ray_t* v, ray_t* x, bool concat, int64_t m) {
+    int64_t n0 = v->len;
+    if (v->type == RAY_LIST) {
+        if (!concat || ray_is_atom(x)) return ray_list_append(v, x);
+        /* a list's cells spliced in: only into room for them (the caller
+         * declines without it), so each is stored where it goes */
+        ray_t** slots = (ray_t**)ray_data(v);
+        ray_t** cells = (ray_t**)ray_data(x);
+        for (int64_t i = 0; i < m; i++) {
+            if (cells[i]) ray_retain(cells[i]);
+            slots[v->len++] = cells[i];
+        }
+        return v;
+    }
+    int8_t t = v->type;
+    if (x->type == -t) {
+        ray_t* r;
+        if (t == RAY_STR) {
+            r = ray_str_vec_append(v, ray_str_ptr(x), ray_str_len(x));
+        } else if (t == RAY_GUID) {
+            /* insert writes a typed null's missing payload as zeros; concat
+             * reads the atom's own bytes, as its copy does */
+            static const uint8_t zero_guid[16] = {0};
+            const void* src = x->obj ? ray_data(x->obj)
+                            : concat ? ray_data(x) : zero_guid;
+            r = ray_vec_append(v, src);
+        } else if (t == RAY_SYM) {
+            int64_t s = x->i64;
+            r = ray_vec_append(v, &s);
+        } else if (concat) {
+            /* the cell as concat writes it: an F32 atom keeps its value in
+             * the f64 slot */
+            union { int64_t i64; double f64; float f32; int32_t i32; int16_t i16; uint8_t u8; } c;
+            const void* src;
+            switch (t) {
+                case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP: c.i64 = x->i64; src = &c.i64; break;
+                case RAY_F64:  c.f64 = x->f64; src = &c.f64; break;
+                case RAY_F32:  c.f32 = (float)x->f64; src = &c.f32; break;
+                case RAY_I32: case RAY_DATE: case RAY_TIME: c.i32 = x->i32; src = &c.i32; break;
+                case RAY_I16:  c.i16 = x->i16; src = &c.i16; break;
+                case RAY_BOOL: c.u8 = (uint8_t)x->b8; src = &c.u8; break;
+                case RAY_U8:   c.u8 = x->u8; src = &c.u8; break;
+                default: return ray_error("type", "concat: unsupported element type %s", ray_type_name(t));
+            }
+            r = ray_vec_append(v, src);
+        } else {
+            r = ray_vec_append(v, &x->u8);
+        }
+        if (!r || RAY_IS_ERR(r)) return r ? r : ray_error("oom", NULL);
+        if (RAY_ATOM_IS_NULL(x)) {
+            /* insert marks the cell null; concat wrote the null payload
+             * raw and flags it */
+            if (concat) r->attrs |= RAY_ATTR_HAS_NULLS;
+            else ray_vec_set_null(r, n0, true);
+        }
+        return r;
+    }
+    /* same-type vector: its cells, as ray_vec_concat copies them */
+    if (m == 0) return v;
+    const void* src = ray_data(x);   /* slice-safe */
+    bool marks = t != RAY_SYM && (ray_vec_may_have_nulls(v) || ray_vec_may_have_nulls(x));
+    bool sym_nulls = t == RAY_SYM && ray_vec_text_has_nulls(x);
+    ray_t* r = ray_vec_append_raw(v, src, m);
+    if (!r || RAY_IS_ERR(r)) return r ? r : ray_error("oom", NULL);
+    if (sym_nulls) r->attrs |= RAY_ATTR_HAS_NULLS;
+    if (marks)
+        for (int64_t i = 0; i < m; i++)
+            if (ray_vec_is_null(x, i)) ray_vec_set_null(r, n0 + i, true);
+    return r;
+}
+
+ray_t* ray_append_sole(ray_t* v, ray_t* x, bool concat) {
+    if (ray_rc_sync || !v || RAY_IS_ERR(v) || !x || RAY_IS_ERR(x)) return NULL;
+    int64_t m = sole_append_cells(v, x, concat);
+    if (m < 0) return NULL;
+    size_t w = v->type == RAY_LIST ? sizeof(ray_t*) : ray_sym_elem_size(v->type, v->attrs);
+    if (w == 0) return NULL;
+    if ((int64_t)(ray_block_data_bytes(v) / w) - v->len < m) {
+        /* No room.  A pool block's copying path allocates the new length,
+         * which the buddy rounding grows geometrically: it takes the write,
+         * as it takes a list spliced into a full list.  A direct mapping is
+         * rounded to pages only, so one write grows it by doubling instead. */
+        if (!ray_is_direct(v) || (v->type == RAY_LIST && concat && !ray_is_atom(x)))
+            return NULL;
+        return sole_append_write(v, x, concat, m);   /* a grown copy */
+    }
+    uint32_t held = v->rc;
+    v->rc = 1;
+    ray_t* r = sole_append_write(v, x, concat, m);
+    v->rc = held;
+    return r;
+}
+
 /* (insert table (list val1 val2 ...)) — append a row to a table
  * (insert parted partition-key rows) — grow the explicit live tail */
 /* Defined with the rest of the upsert key-map helpers below; the in-place
@@ -67256,6 +67403,7 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
 
         ray_t* result = NULL;
         int8_t tt = tbl->type;
+        bool in_place = false;   /* the bound value itself was written */
 
         if (n == 2) {
             /* APPEND */
@@ -67264,7 +67412,17 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
                 ray_release(tbl);
                 return val ? val : ray_error("type", "insert: value evaluation failed");
             }
-            if (is_target_list) {
+            /* A target held only by its binding takes the append in place
+             * (ray_append_sole).  Decided after the value ran: it may have
+             * taken another reference to the target. */
+            ray_t* sole = inplace_sym >= 0 && ray_env_target_sole(&target, tbl, 1)
+                        ? ray_append_sole(tbl, val, false) : NULL;
+            if (sole) {
+                if (RAY_IS_ERR(sole)) { ray_release(tbl); ray_release(val); return sole; }
+                in_place = sole == tbl;
+                tbl = sole;
+                result = tbl;
+            } else if (is_target_list) {
                 /* Always one slot — never splice on append. */
                 tbl = ray_list_append_take(tbl, val);
                 result = tbl;
@@ -67390,7 +67548,13 @@ ray_t* ray_insert(ray_t** args, int64_t n) {
         }
 
         if (inplace_sym >= 0 && result && !RAY_IS_ERR(result)) {
-            /* In-place amend stores the new value and returns the symbol. */
+            /* In-place amend stores the new value and returns the symbol.
+             * A dotted leaf written where it lies is already what the chain
+             * holds: rebinding it would only copy each dict on the way up. */
+            if (in_place && target.dotted) {
+                ray_release(result);
+                return ray_sym(inplace_sym);
+            }
             return write_target_bind(&target, result, inplace_sym, "insert");
         }
         return result;
