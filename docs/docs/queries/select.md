@@ -448,11 +448,14 @@ rows `where:` keeps), as `update` calls it, not once per row with one cell
 of the set; a body that
 goes on to a running function, `(fn [a b] (let m (in a b)) (* m (deltas a)))`,
 then runs it over the column too, where it raised `type`. In the query's own
-expression a `find` whose list reads a column and whose needles read no
-aggregate, `(find w x)`, `(find x w)` or `(find w 3.0)`, answers as the
-direct call over the (kept) columns, alone, under a call and beside a
-helper, where it raised `type`; one index, of an atom needle, is spread
-over the rows as `update` writes it. So does an `in` or a `not-in` of a
+expression a `find` whose list reads a column, `(find w x)`, `(find x w)`
+or `(find w 3.0)`, answers as the direct call over the (kept) columns,
+alone, under a call and beside a helper, where it raised `type`; one
+index, of an atom needle, is spread over the rows as `update` writes it.
+An aggregate of the rows in such an output, in the needle,
+`(find w (sum x))`, in the list or around the `find`,
+`(+ (sum x) (find w x))`, is the direct call's too: over the whole column, or the rows `where:` keeps
+([#2708](https://github.com/RayforceDB/rayforce/issues/2708)). So does an `in` or a `not-in` of a
 column in a column beside such a helper, `(+ (in x w) (h x))`. A set or a
 list that holds no row, `(find [1.0 3.0] x)` or a constant the helper is
 given, is looked up row by row as before, as is a membership of a needle
