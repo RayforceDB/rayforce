@@ -1,0 +1,25 @@
+;; @requires: posix  (fixtures run through a POSIX shell via .sys.exec)
+;; select_edge_if_free_test over a parted table: keyless, under where:, first
+;; or last of an if whose tests read no row column and whose taken arm has
+;; an effect reads the arm at the kept rows, as the twin without the effect
+;; does; the effect runs once.  Beside a column the kept rows are not read
+;; there: the output reads as before (the twin raises length).
+(.sys.exec "rm -rf /tmp/rfl_edge_if_parted") -- 0
+(set T (table [v k] (list (til 10) (% (til 10) 3))))
+(.db.splayed.set "/tmp/rfl_edge_if_parted/2024.01.01/t/" (at T [0 1 2 3 4]) "/tmp/rfl_edge_if_parted/.sym")
+(.db.splayed.set "/tmp/rfl_edge_if_parted/2024.01.02/t/" (at T [5 6 7 8 9]) "/tmp/rfl_edge_if_parted/.sym")
+(set P (.db.parted.get "/tmp/rfl_edge_if_parted/" 't))
+(set G [100 0N 102 103 0N 0N 106 107 108 0N])
+(set Z 1)
+(set n 0)
+(at (select {r: (first (if (> Z 0) (do (set n (+ n 1)) G) 0)) from: P where: (> v 2)}) 'r) -- [103]
+(at (select {r: (first (if (> Z 0) G 0)) from: P where: (> v 2)}) 'r) -- [103]
+(at (select {r: (last (if (> Z 0) (do (set n (+ n 1)) G) 0)) from: P where: (< v 2)}) 'r) -- [100]
+(at (select {r: (last (if (> Z 0) G 0)) from: P where: (< v 2)}) 'r) -- [100]
+(at (select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) (+ G 1)) 0)) from: P where: (in k [1])}) 'r) -- [108]
+(at (select {r: (first (if (> (sum v) 5) (+ G 1) 0)) from: P where: (in k [1])}) 'r) -- [108]
+n -- 3
+(at (select {r: (first (if (> Z 0) (do (set n (+ n 1)) G) 0)) c: v from: P where: (> v 2)}) 'r) -- [100 100 100 100 100 100 100]
+(select {r: (first (if (> Z 0) G 0)) c: v from: P where: (> v 2)}) !- length
+n -- 4
+(.sys.exec "rm -rf /tmp/rfl_edge_if_parted") -- 0

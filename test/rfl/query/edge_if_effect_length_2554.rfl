@@ -34,8 +34,8 @@ n -- 3
 (select {r: (first (if (> (sum v) 5) (do (set G4 [0N 5 6]) G4) 0)) from: t}) !- length
 (set G4 [0N 5 6 0N])
 (select {r: (first (if (> (sum v) 5) (do (set G4 [0N 5 6]) G4) 0)) c: v from: t}) !- length
-;; an arm that is a call keeps its route (only literal and global arms are
-;; this form)
+;; an arm that is a call other than an elementwise builtin keeps its route
+;; (til is none)
 (at (select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) (til 3)) 0)) c: v from: t}) 'r) -- [0 0 0 0]
 ;; an arm of one value is spread as an atom, with the effect as without
 (set G1 [7])
