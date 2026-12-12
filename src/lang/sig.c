@@ -266,6 +266,7 @@ static const ray_sig_entry_t sigs[] = {
      "Find index of first occurrence; a date, time or timestamp finds one of another of those types by its instant, as `==` meets them"},
     {"in", "(in <value: atom or vector> <set: vector or list>)",
      "Membership test; a string in a list is one whole value; a date, time or timestamp meets one of another of those types by its instant, as `==` does"},
+    /* docs: . In a query, `in` and `not-in` with a LIST operand (a LIST column, or a LIST written as the subject, as `(list 1 "a")`, in a helper, a lambda or a `let` too) answer as the bare call over the whole columns, not row by row */
     {"not-in", "(not-in <value: atom or vector> <set: vector or list>)",
      "Negated membership test"},
     {"except", "(except <a: vector or list> <b: vector or list>)",
