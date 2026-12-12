@@ -1,0 +1,35 @@
+;; concat and type called on operands that read no row without being
+;; written (a name holding a vector, a string or an atom, a pure builtin's
+;; call on such operands) answer as the direct call outside a query, by the
+;; builtin's own name, a let, a parameter or a global alias, in a select
+;; and an update alike (#2689).
+(set T (table [i k] (list [3 1 4 1] [1 2 1 2])))
+(set E (select {i: i k: k from: T where: (> i 9)}))
+(set GK concat)
+(set GT type)
+(set V [7 7 3])
+(set S "ab")
+;; a name holding a vector: the vector the call makes, whole
+(at (select {r: (concat V 1) from: T where: (> i 1)}) 'r) -- [7 7 3 1]
+(at (select {r: (GK V 1) from: T where: (> i 1)}) 'r) -- [7 7 3 1]
+(at (select {r: (sum (concat V 1)) from: T by: k}) 'r) -- [18 18]
+(at (select {r: (last (concat V 1)) from: T where: (> i 9)}) 'r) -- [1]
+(at (select {r: (sum (concat (til 2) (til 2))) from: E}) 'r) -- [2]
+;; a name holding a string, a pure call on a literal: one text value
+(at (select {r: (concat S "cd") from: T}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(at (select {r: (concat S "cd") s: (sum i) from: T}) 'r) -- ["abcd"]
+(at (select {r: (first (concat S "cd")) from: T}) 'r) -- ["a"]
+(at (select {r: (count (concat (upper "ab") "cd")) from: T where: (> i 1)}) 'r) -- [4]
+(at (update {r: (concat S "cd") from: T}) 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+(at (update {r: (last (concat (upper "ab") "cd")) from: T}) 'r) -- ["d" "d" "d" "d"]
+;; type of such an operand
+(at (select {r: (sum (type (til 3))) s: i from: T}) 'r) -- [I64 I64 I64 I64]
+(at (select {r: (sum (GT V)) s: i from: T}) 'r) -- [I64 I64 I64 I64]
+;; a let, a lambda's let and a parameter answer as the own name
+(do (let L concat) (at (select {r: (first (L S "cd")) from: T}) 'r)) -- ["a"]
+((fn [] (let L concat) (at (select {r: (L V 1) from: T where: (> i 1)}) 'r))) -- [7 7 3 1]
+((fn [L] (at (select {r: (count (L S "cd")) from: T where: (> i 1)}) 'r)) concat) -- [4]
+((fn [L] (at (select {r: (sum (L (til 3))) s: i from: T where: (> i 1)}) 'r)) type) -- [I64 I64]
+;; a column operand keeps the query's row-by-row join
+(set C (table [s] (list ["ab" "cd"])))
+(at (select {r: (concat s S) from: C}) 'r) -- ["abab" "cdab"]

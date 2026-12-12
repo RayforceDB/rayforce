@@ -49,7 +49,9 @@
 (value (select {r: (count "abc") from: t})) -- (list [3])
 (value (select {r: (count sa) from: t})) -- (list [3])
 (value (select {r: (count (upper sa)) from: t})) -- (list [3])
-(value (select {r: (count (concat sa "xy")) from: t})) -- (list [3])
+;; a concat of operands that read no row is the direct call's text, its
+;; length counted, by every spelling (#2689)
+(value (select {r: (count (concat sa "xy")) from: t})) -- (list [5])
 (value (select {r: (count sa) by: k from: t})) -- (list ['a 'b] [2 1])
 (value (select {r: (count (first (guid 1))) from: t})) -- (list [3])
 (value (select {r: (count (at v3 1)) from: t})) -- (list [1])
