@@ -184,5 +184,220 @@
 (set SWB (.db.splayed.get "/tmp/rfl_shared_dom_fj/wb/" "/tmp/rfl_shared_dom_fj/w.sym"))
 (full-join [k] SWA SWB) -- (full-join [k] FWA FWB)
 
+
+;; ── a file's symbols read as runtime symbols ──────────────────────────
+;; An atom read from a column of a file's symbols (at, first, last) and a
+;; vector moved to the runtime domain (concat with runtime symbols, a cast
+;; to strings, an update writing a symbol the file lacks, alter, == against
+;; a runtime vector) intern the symbols of the cells they use, not the
+;; file's vocabulary: one cell of a 70001-symbol file interned all 70001.
+;; A child process writes the tables, so their strings are nowhere in this
+;; process.  Widths 8, 16 and 32 (vocabularies of 201, 5001 and 70001), two
+;; tables sharing a symbol file, a parted table, null cells, and a symbol
+;; the file gains after its columns were read; every answer equals the same
+;; operation over the tables built in memory.
+(.sys.exec "rm -rf /tmp/rfl_fvrt /tmp/rfl_fvrt.rfl") -- 0
+(.sys.exec "printf '%s\\n' '(set V8 (as (quote SYM) (concat [\"\"] (map (fn [i] (format \"fvrta%\" i)) (til 200)))))' '(set V16 (as (quote SYM) (concat [\"\"] (map (fn [i] (format \"fvrtb%\" i)) (til 5000)))))' '(set V32 (as (quote SYM) (concat [\"\"] (map (fn [i] (format \"fvrtc%\" i)) (til 70000)))))' '(set VP (as (quote SYM) (concat [\"\"] (map (fn [i] (format \"fvrtd%\" i)) (til 5000)))))' '(set n (til 1000))' '(.db.splayed.set \"/tmp/rfl_fvrt/w8/t/\" (table [s i] (list (at V8 (% (* n 7) 201)) n)) \"/tmp/rfl_fvrt/w8/.sym\")' '(.db.splayed.set \"/tmp/rfl_fvrt/w16/all/\" (table [s] (list V16)) \"/tmp/rfl_fvrt/w16/.sym\")' '(.db.splayed.set \"/tmp/rfl_fvrt/w16/t/\" (table [s i] (list (at V16 (% (* n 7919) 5001)) n)) \"/tmp/rfl_fvrt/w16/.sym\")' '(.db.splayed.set \"/tmp/rfl_fvrt/w16/u/\" (table [s i] (list (at V16 (% (+ 3 (* n 104729)) 5001)) n)) \"/tmp/rfl_fvrt/w16/.sym\")' '(.db.splayed.set \"/tmp/rfl_fvrt/w32/all/\" (table [s] (list V32)) \"/tmp/rfl_fvrt/w32/.sym\")' '(.db.splayed.set \"/tmp/rfl_fvrt/w32/t/\" (table [s i] (list (at V32 (% (* n 7919) 70001)) n)) \"/tmp/rfl_fvrt/w32/.sym\")' '(.db.splayed.set \"/tmp/rfl_fvrt/db/2024.01.01/all/\" (table [s] (list VP)))' '(.db.splayed.set \"/tmp/rfl_fvrt/db/2024.01.01/t/\" (table [s i] (list (at VP (% (* n 104729) 5001)) n)))' '(.db.splayed.set \"/tmp/rfl_fvrt/db/2024.01.02/t/\" (table [s i] (list (at VP (% (* n 7919) 5001)) n)))' '(exit 0)' > /tmp/rfl_fvrt.rfl && ./rayforce /tmp/rfl_fvrt.rfl </dev/null >/dev/null 2>&1") -- 0
+(set S8 (.db.splayed.get "/tmp/rfl_fvrt/w8/t/" "/tmp/rfl_fvrt/w8/.sym"))
+(set S16 (.db.splayed.get "/tmp/rfl_fvrt/w16/t/" "/tmp/rfl_fvrt/w16/.sym"))
+(set S16u (.db.splayed.get "/tmp/rfl_fvrt/w16/u/" "/tmp/rfl_fvrt/w16/.sym"))
+(set S32 (.db.splayed.get "/tmp/rfl_fvrt/w32/t/" "/tmp/rfl_fvrt/w32/.sym"))
+(set SP (.db.parted.get "/tmp/rfl_fvrt/db/" 't))
+(set symgrow (fn [f] (do (let s0 (at (.sys.mem) 'sym-count)) (let r (f)) (list (- (at (.sys.mem) 'sym-count) s0) r))))
+(set memgrow (fn [f] (do (let s0 (at (.sys.mem) 'sys-current)) (let r (f)) (list (- (at (.sys.mem) 'sys-current) s0) r))))
+;; == / != / in with a few symbols or strings against a column of a file's
+;; symbols find them by a pass over the file's records, not by building the
+;; file's reverse index (1 MB for 70001 symbols, and its time): the memory
+;; the process maps (memgrow) does not grow by one.
+(set q1 (memgrow (fn [] (count (select {from: S32 where: (== s 'fvrtc7919)})))))
+(set q2 (memgrow (fn [] (count (select {from: S32 where: (in s ['fvrtc15838 'fvrtnone])})))))
+(set q3 (memgrow (fn [] (sum (!= (at S32 's) 'fvrtc7919)))))
+(set q4 (memgrow (fn [] (count (select {from: S32 where: (in s ["fvrtc23757" "fvrtnone"])})))))
+(< (sum (map (fn [q] (at q 0)) (list q1 q2 q3 q4))) 500000) -- true
+;; the pass matches whole strings: fvrtc999 (position 1000) begins fvrtc9990
+;; (position 9991) and shares its block of records with symbols as long
+(set S32a (.db.splayed.get "/tmp/rfl_fvrt/w32/all/" "/tmp/rfl_fvrt/w32/.sym"))
+(where (== (at S32a 's) 'fvrtc9990)) -- [9991]
+(count (select {from: S32a where: (== s 'fvrtc999)})) -- 1
+;; A child process writes a file whose first block of records (28) holds ""
+;; and 27 symbols of 6 characters, the second 28 symbols of 8, then 5000 of
+;; 10: == and in find a literal at the last record of a block (positions 27,
+;; 55 and 83), and in over literals of different lengths reads every block
+;; holding one of their lengths (kb100003 is in a block with no symbol as
+;; long as kzzzzz).
+(.sys.exec "printf '%s\\n' '(set VK (as (quote SYM) (concat [\"\"] (concat (map (fn [i] (format \"ka%\" (+ 1000 i))) (til 27)) (concat (map (fn [i] (format \"kb%\" (+ 100000 i))) (til 28)) (map (fn [i] (format \"kc%\" (+ 10000000 i))) (til 5000)))))))' '(.db.splayed.set \"/tmp/rfl_fvrt/k/all/\" (table [s] (list VK)) \"/tmp/rfl_fvrt/k/.sym\")' '(exit 0)' > /tmp/rfl_fvrt2.rfl && ./rayforce /tmp/rfl_fvrt2.rfl </dev/null >/dev/null 2>&1 && rm /tmp/rfl_fvrt2.rfl") -- 0
+(set TK (.db.splayed.get "/tmp/rfl_fvrt/k/all/" "/tmp/rfl_fvrt/k/.sym"))
+(set SK (at TK 's))
+(count SK) -- 5056
+(where (== SK 'ka1026)) -- [27]
+(where (== SK 'kb100027)) -- [55]
+(count (select {from: TK where: (== s 'kc10000027)})) -- 1
+(where (in SK ['kzzzzz 'kb100003])) -- [31]
+(count (select {from: TK where: (in s ['kzzzzz 'kb100003])})) -- 1
+(count (select {from: TK where: (in s ['kb100003 'kzzzzz])})) -- 1
+(count (select {from: TK where: (in s ['kzzzzz 'kc10000027 'kb100027 'ka1026])})) -- 3
+;; a lookup remembers what it found and what it missed: repeats answer the
+;; same, and a symbol missed before is found once the file gains it
+(map (fn [k] (count (select {from: TK where: (== s 'ka1026)}))) (til 3)) -- [1 1 1]
+(map (fn [k] (count (select {from: TK where: (== s 'kqnew)}))) (til 3)) -- [0 0 0]
+(.db.splayed.set "/tmp/rfl_fvrt/k/g/" (table [s] (list ['kqnew 'ka1026])) "/tmp/rfl_fvrt/k/.sym")
+(set TKg (.db.splayed.get "/tmp/rfl_fvrt/k/g/" "/tmp/rfl_fvrt/k/.sym"))
+(count (select {from: TKg where: (== s 'kqnew)})) -- 1
+(count (select {from: TKg where: (== s 'ka1026)})) -- 1
+(where (== (at TKg 's) 'kqnew)) -- [0]
+;; the passes are charged what they read: an absent symbol as long as most
+;; of the file's goes over most of its records, and after about one index
+;; build's worth of such passes the index is built (its megabyte appears)
+(set q5 (memgrow (fn [] (map (fn [k] (count (select {from: S32 where: (== s 'fvrtc99999)}))) (til 3)))))
+(> (at q5 0) 500000) -- true
+(at q5 1) -- [0 0 0]
+;; == with a runtime vector translates the column's 1000 cells, not the
+;; file's 70001 symbols (each of which it made an atom of the file)
+(set e32m (memgrow (fn [] (== (at S32 's) (take ['fvrtc7919 'fvrtzz] 1000)))))
+(< (at e32m 0) 500000) -- true
+;; an atom: its symbol, far below a vocabulary; 1000 cells: their symbols
+(set one (fn [g] (< (at g 0) 100)))
+(set rows (fn [g] (< (at g 0) 1100)))
+(set a32 (symgrow (fn [] (at (at S32 's) 5))))
+(one a32) -- true
+(set a16 (symgrow (fn [] (at (at S16 's) 7))))
+(one a16) -- true
+(set f32 (symgrow (fn [] (first (at S32 's)))))
+(one f32) -- true
+(set l32 (symgrow (fn [] (last (at S32 's)))))
+(one l32) -- true
+(set ap (symgrow (fn [] (at (at SP 's) 1003))))
+(set lp (symgrow (fn [] (last (at SP 's)))))
+;; a parted column read whole: its 2000 cells (1000 a partition, each
+;; partition's interned on its own), then a cell of it, read once the cells
+;; resolved one at a time passed a quarter of the file's 5001 symbols: the
+;; file's table is built (its 5000 symbols), and nothing more after
+(at ap 0) -- 5000
+(at lp 0) -- 0
+(set c32 (symgrow (fn [] (concat (at S32 's) ['fvrtzz]))))
+(rows c32) -- true
+(set c16 (symgrow (fn [] (concat 'fvrtzz (at S16 's)))))
+(rows c16) -- true
+(set x32 (symgrow (fn [] (concat (at S32 's) (at S16 's)))))
+(rows x32) -- true
+(set t32 (symgrow (fn [] (as 'STR (at S32 's)))))
+(rows t32) -- true
+(set u32 (symgrow (fn [] (update {s: 'fvrtqq from: S32 where: (== i 3)}))))
+(rows u32) -- true
+(set e32 (symgrow (fn [] (== (at S32 's) (take ['fvrtzz] 1000)))))
+(one e32) -- true
+(set Al (at S32 's))
+(set al (symgrow (fn [] (alter 'Al set 1 'fvrtyy))))
+(rows al) -- true
+;; the same operations over the tables built in memory
+(set W8 (as 'SYM (concat [""] (map (fn [i] (format "fvrta%" i)) (til 200)))))
+(set W16 (as 'SYM (concat [""] (map (fn [i] (format "fvrtb%" i)) (til 5000)))))
+(set W32 (as 'SYM (concat [""] (map (fn [i] (format "fvrtc%" i)) (til 70000)))))
+(set WP (as 'SYM (concat [""] (map (fn [i] (format "fvrtd%" i)) (til 5000)))))
+(set n (til 1000))
+(set R8 (table [s i] (list (at W8 (% (* n 7) 201)) n)))
+(set R16 (table [s i] (list (at W16 (% (* n 7919) 5001)) n)))
+(set R16u (table [s i] (list (at W16 (% (+ 3 (* n 104729)) 5001)) n)))
+(set R32 (table [s i] (list (at W32 (% (* n 7919) 70001)) n)))
+(set RP (concat (at WP (% (* n 104729) 5001)) (at WP (% (* n 7919) 5001))))
+(at a32 1) -- (at (at R32 's) 5)
+(at a16 1) -- (at (at R16 's) 7)
+(at f32 1) -- (first (at R32 's))
+(at l32 1) -- (last (at R32 's))
+(at ap 1) -- (at RP 1003)
+(at lp 1) -- (last RP)
+(at c32 1) -- (concat (at R32 's) ['fvrtzz])
+(at c16 1) -- (concat 'fvrtzz (at R16 's))
+(at x32 1) -- (concat (at R32 's) (at R16 's))
+(at t32 1) -- (as 'STR (at R32 's))
+(at (at u32 1) 's) -- (at (update {s: 'fvrtqq from: R32 where: (== i 3)}) 's)
+(at e32 1) -- (== (at R32 's) (take ['fvrtzz] 1000))
+(at e32m 1) -- (== (at R32 's) (take ['fvrtc7919 'fvrtzz] 1000))
+(set Ar (at R32 's))
+(alter 'Ar set 1 'fvrtyy)
+Al -- Ar
+;; nulls, every width, the shared file, and a vector covering its vocabulary
+(at (at S16 's) 0) -- (at (at R16 's) 0)
+(first (at S8 's)) -- (first (at R8 's))
+(concat (at S8 's) ['fvrtzz]) -- (concat (at R8 's) ['fvrtzz])
+(concat (at S16 's) (at S16u 's)) -- (concat (at R16 's) (at R16u 's))
+(concat (at S16u 's) (at S32 's)) -- (concat (at R16u 's) (at R32 's))
+(as 'STR (at S8 's)) -- (as 'STR (at R8 's))
+(as 'STR (at S16u 's)) -- (as 'STR (at R16u 's))
+(at (update {s: 'fvrtqq from: S8 where: (== i 3)}) 's) -- (at (update {s: 'fvrtqq from: R8 where: (== i 3)}) 's)
+(== (at S8 's) (at R8 's)) -- (take [true] 1000)
+(== (at S16 's) (at R16u 's)) -- (== (at R16 's) (at R16u 's))
+(== (at S32 's) (take ['fvrtc7919 'fvrtzz] 1000)) -- (== (at R32 's) (take ['fvrtc7919 'fvrtzz] 1000))
+(!= (at S16u 's) (at R16 's)) -- (!= (at R16u 's) (at R16 's))
+(map (fn [k] (at (at S32 's) k)) (til 30)) -- (take (at R32 's) 30)
+(map (fn [k] (at (at SP 's) k)) (+ 990 (til 30))) -- (at RP (+ 990 (til 30)))
+;; literals: present, absent, the null, every width and the parted table,
+;; through as many lookups as take the files past their passes to the index
+(at q1 1) -- (count (select {from: R32 where: (== s 'fvrtc7919)}))
+(at q2 1) -- (count (select {from: R32 where: (in s ['fvrtc15838 'fvrtnone])}))
+(at q3 1) -- (sum (!= (at R32 's) 'fvrtc7919))
+(at q4 1) -- (count (select {from: R32 where: (in s ["fvrtc23757" "fvrtnone"])}))
+(set nul (as 'SYM ""))
+(set lits (concat ['fvrtc7919 'fvrtb7919 'fvrta34 'fvrtnone 'fvrtd834 'fvrtc39594 'fvrtb4587 'fvrta200 'fvrtc70000 'fvrtd4999] nul))
+(set lit4 (fn [T x] (list (count (select {from: T where: (== s x)})) (count (select {from: T where: (!= s x)})) (sum (== (at T 's) x)) (sum (!= (at T 's) x)))))
+(map (fn [x] (lit4 S32 x)) lits) -- (map (fn [x] (lit4 R32 x)) lits)
+(map (fn [x] (lit4 S16 x)) lits) -- (map (fn [x] (lit4 R16 x)) lits)
+(map (fn [x] (lit4 S8 x)) lits) -- (map (fn [x] (lit4 R8 x)) lits)
+(map (fn [x] (count (select {from: SP where: (== s x)}))) lits) -- (map (fn [x] (sum (== RP x))) lits)
+(count (select {from: S16u where: (in s (take lits 3))})) -- (count (select {from: R16u where: (in s (take lits 3))}))
+(count (select {from: S16u where: (in s lits)})) -- (count (select {from: R16u where: (in s lits)}))
+(count (select {from: S8 where: (not-in s ['fvrta34 'fvrtnone])})) -- (count (select {from: R8 where: (not-in s ['fvrta34 'fvrtnone])}))
+(count (select {from: S16 where: (in s ["fvrtb7919" "" "fvrtnone"])})) -- (count (select {from: R16 where: (in s ["fvrtb7919" "" "fvrtnone"])}))
+(sum (in (at S32 's) (take (at S16 's) 5))) -- (sum (in (at R32 's) (take (at R16 's) 5)))
+(set k8 (take (at S8 's) 5))
+(set r8 (take (at R8 's) 5))
+(count (select {from: S32 where: (in s k8)})) -- (count (select {from: R32 where: (in s r8)}))
+;; a symbol the file gains after the columns were read
+(.db.splayed.set "/tmp/rfl_fvrt/w32/g/" (table [s] (list ['fvrtnew 'fvrtc5])) "/tmp/rfl_fvrt/w32/.sym")
+(set S32g (.db.splayed.get "/tmp/rfl_fvrt/w32/g/" "/tmp/rfl_fvrt/w32/.sym"))
+(at (at S32g 's) 0) -- 'fvrtnew
+(concat (at S32g 's) (at S32 's)) -- (concat ['fvrtnew 'fvrtc5] (at R32 's))
+(concat (at S32 's) ['fvrtzz]) -- (concat (at R32 's) ['fvrtzz])
+(at (at S32 's) 5) -- (at (at R32 's) 5)
+(count (select {from: S32g where: (== s 'fvrtnew)})) -- 1
+(count (select {from: S32 where: (== s 'fvrtnew)})) -- 0
+(count (select {from: S32 where: (in s ['fvrtnew 'fvrtc7919])})) -- (count (select {from: R32 where: (== s 'fvrtc7919)}))
+
+;; ── cells resolved one at a time build the table ──────────────────────
+;; A file of 6001 symbols whose column of 1000 cells is cast to strings:
+;; each cast interns the cells' own symbols while the cells resolved one at
+;; a time before it are under a quarter of the vocabulary (1500); the third
+;; cast builds the file's table (its 5000 other symbols).  Read one at a
+;; time, 1000 cells of another such file build it in the second pass, at
+;; its 501st cell.
+(.sys.exec "printf '%s\\n' '(set VR (as (quote SYM) (concat [\"\"] (map (fn [i] (format \"kr%\" i)) (til 6000)))))' '(.db.splayed.set \"/tmp/rfl_fvrt/r/all/\" (table [s] (list VR)) \"/tmp/rfl_fvrt/r/.sym\")' '(.db.splayed.set \"/tmp/rfl_fvrt/r/t/\" (table [s] (list (at VR (+ 1 (% (* (til 1000) 7) 6000))))) \"/tmp/rfl_fvrt/r/.sym\")' '(set VQ (as (quote SYM) (concat [\"\"] (map (fn [i] (format \"kq%\" i)) (til 6000)))))' '(.db.splayed.set \"/tmp/rfl_fvrt/q/all/\" (table [s] (list VQ)) \"/tmp/rfl_fvrt/q/.sym\")' '(.db.splayed.set \"/tmp/rfl_fvrt/q/t/\" (table [s] (list (at VQ (+ 1 (% (* (til 1000) 7) 6000))))) \"/tmp/rfl_fvrt/q/.sym\")' '(exit 0)' > /tmp/rfl_fvrt3.rfl && ./rayforce /tmp/rfl_fvrt3.rfl </dev/null >/dev/null 2>&1 && rm /tmp/rfl_fvrt3.rfl") -- 0
+(set SR (at (.db.splayed.get "/tmp/rfl_fvrt/r/t/" "/tmp/rfl_fvrt/r/.sym") 's))
+(map (fn [k] (at (symgrow (fn [] (count (as 'STR SR)))) 0)) (til 4)) -- [1000 0 5000 0]
+(set SQ (at (.db.splayed.get "/tmp/rfl_fvrt/q/t/" "/tmp/rfl_fvrt/q/.sym") 's))
+(map (fn [k] (at (symgrow (fn [] (count (map (fn [j] (at SQ j)) (til 1000))))) 0)) (til 4)) -- [1000 5000 0 0]
+
+;; ── pmap's workers read a file's symbols ─────────────────────────────
+;; pmap's calls run on the pool's workers, which intern the cells they read
+;; as any thread does; the cells of every thread count together, and once
+;; they pass a quarter of the vocabulary (5000 of 20001) the table is built,
+;; by whichever thread passes the mark.  40 cells, then 60 casts of 20
+;; cells, intern those cells; 8000 more cells build the table (its other
+;; symbols), after which nothing is interned.  The answers are map's.
+(.sys.exec "printf '%s\\n' '(set VM (as (quote SYM) (concat [\"\"] (map (fn [i] (format \"kpm%\" i)) (til 20000)))))' '(.db.splayed.set \"/tmp/rfl_fvrt/pm/t/\" (table [s] (list (at VM (+ 1 (% (* (til 20000) 7919) 20000))))) \"/tmp/rfl_fvrt/pm/.sym\")' '(exit 0)' > /tmp/rfl_fvrt4.rfl && ./rayforce /tmp/rfl_fvrt4.rfl </dev/null >/dev/null 2>&1 && rm /tmp/rfl_fvrt4.rfl") -- 0
+(set PM (at (.db.splayed.get "/tmp/rfl_fvrt/pm/t/" "/tmp/rfl_fvrt/pm/.sym") 's))
+(set pm1 (symgrow (fn [] (pmap (fn [k] (at PM k)) (* 7 (til 40))))))
+(at pm1 0) -- 40
+(at pm1 1) -- (map (fn [k] (at PM k)) (* 7 (til 40)))
+(set pm2 (symgrow (fn [] (pmap (fn [k] (as 'STR (at PM (+ k (til 20))))) (* 100 (til 60))))))
+(at pm2 0) -- 1191
+(at pm2 1) -- (map (fn [k] (as 'STR (at PM (+ k (til 20))))) (* 100 (til 60)))
+(set pm3 (symgrow (fn [] (pmap (fn [k] (at PM k)) (til 8000)))))
+(set pmall (+ (at pm1 0) (+ (at pm2 0) (at pm3 0))))
+pmall -- 20000
+(at pm3 1) -- (at PM (til 8000))
+(set pm4 (symgrow (fn [] (pmap (fn [k] (at PM k)) (til 20000)))))
+(at pm4 0) -- 0
+(at pm4 1) -- PM
+
 ;; ── cleanup ────────────────────────────────────────────────────────────
-(.sys.exec "rm -rf /tmp/rfl_shared_dom /tmp/rfl_shared_dom_lone /tmp/rfl_shared_dom_empty /tmp/rfl_col_dom /tmp/rfl_shared_dom_fj") -- 0
+(.sys.exec "rm -rf /tmp/rfl_shared_dom /tmp/rfl_shared_dom_lone /tmp/rfl_shared_dom_empty /tmp/rfl_col_dom /tmp/rfl_fvrt /tmp/rfl_fvrt.rfl /tmp/rfl_shared_dom_fj") -- 0

@@ -63637,8 +63637,8 @@ static int update_where_index_rows(ray_t* tbl, ray_t* where_expr,
         /* global intern id -> the column's domain id, as the select-side
          * probe maps it (a file-domain column keeps its own ids) */
         ray_t* ks = ray_sym_str(key);
-        int64_t dom_id = ks ? ray_sym_domain_find(ray_sym_vec_domain(col),
-                                                  ray_str_ptr(ks), ray_str_len(ks)) : -1;
+        int64_t dom_id = ks ? ray_sym_domain_find_one(ray_sym_vec_domain(col),
+                                                      ray_str_ptr(ks), ray_str_len(ks)) : -1;
         if (dom_id < 0) absent = true;
         else key = dom_id;
     }
@@ -67880,15 +67880,25 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                     /* The merged output MIXES cells of TWO source vecs
                      * (orig_col / expr_vec) — re-express each cell in the
                      * runtime domain (raw-copy fast path while both are
-                     * runtime-domain). */
+                     * runtime-domain).  A column of a file's symbols moves
+                     * to the runtime domain at once (its own cells, or the
+                     * file's LUT when it covers most of it), unless the
+                     * file's LUT is built: each cell is read through it. */
+                    ray_t* orig_rt = orig_col;
+                    struct ray_sym_domain_s* odom = ray_sym_vec_domain(orig_col);
+                    if (odom != ray_sym_runtime_domain() && !ray_sym_domain_runtime_lut_built(odom)) {
+                        orig_rt = ray_sym_vec_runtime_copy(orig_col);
+                        if (RAY_IS_ERR(orig_rt)) { ray_release(expr_vec); ray_release(new_col); ray_release(result); ray_release(mask_vec); ray_release(tbl); DICT_VIEW_CLOSE(updw); return orig_rt; }
+                    }
                     for (int64_t r = 0; r < nrows; r++) {
-                        ray_t* src_vec = mask[r] ? expr_vec : orig_col;
+                        ray_t* src_vec = mask[r] ? expr_vec : orig_rt;
                         int64_t sym_val = sym_cell_runtime_id(src_vec, r);
                         new_col = ray_vec_append_take(new_col, &sym_val);
-                        if (RAY_IS_ERR(new_col)) { ray_release(expr_vec); ray_release(result); ray_release(mask_vec); ray_release(tbl); DICT_VIEW_CLOSE(updw); return new_col; }
+                        if (RAY_IS_ERR(new_col)) { if (orig_rt != orig_col) ray_release(orig_rt); ray_release(expr_vec); ray_release(result); ray_release(mask_vec); ray_release(tbl); DICT_VIEW_CLOSE(updw); return new_col; }
                         if (ray_vec_is_null(src_vec, r))
                             ray_vec_set_null(new_col, new_col->len - 1, true);
                     }
+                    if (orig_rt != orig_col) ray_release(orig_rt);
                 } else {
                     /* Source stride must match the column's true element
                      * width: orig_col/expr_vec are typed buffers, so an I32

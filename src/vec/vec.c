@@ -728,12 +728,12 @@ ray_t* ray_vec_concat(ray_t* a, ray_t* b) {
     /* SYM cross-domain concat (post-flip reachable: a loaded FILE-domain
      * column concatenated with a runtime one): positions in different
      * dictionaries must not be raw-mixed.  Materialize as RUNTIME-domain
-     * W64 ids, translating each side through its domain's runtime-id LUT
-     * (NULL LUT = runtime side, ids pass through) — invariant 5: the
-     * translation rides this pass, which touches every row anyway. */
+     * W64 ids, translating each side through its domain
+     * (ray_sym_domain_runtime_ids: the side's own strings, or the
+     * vocabulary's runtime-id LUT when the side covers most of it; a
+     * runtime side's ids pass through) — invariant 5: the translation
+     * rides this pass, which touches every row anyway. */
     struct ray_sym_domain_s* concat_dom = NULL;
-    const int64_t* sym_lut_a = NULL;
-    const int64_t* sym_lut_b = NULL;
     bool sym_translate = false;
     if (a->type == RAY_SYM) {
         struct ray_sym_domain_s* da = ray_sym_vec_domain(a);
@@ -743,11 +743,6 @@ ray_t* ray_vec_concat(ray_t* a, ray_t* b) {
         } else {
             concat_dom = ray_sym_runtime_domain();
             sym_translate = true;
-            sym_lut_a = ray_sym_domain_runtime_lut(da);
-            sym_lut_b = ray_sym_domain_runtime_lut(db);
-            if ((da != concat_dom && !sym_lut_a) ||
-                (db != concat_dom && !sym_lut_b))
-                return ray_error("oom", "concat: sym domain LUT build failed");
             out_attrs = RAY_SYM_W64;
             esz = 8;
         }
@@ -775,37 +770,27 @@ ray_t* ray_vec_concat(ray_t* a, ray_t* b) {
     }
 
     if (sym_translate) {
-        /* Cross-domain: re-express both sides as runtime ids. */
-        int64_t* dst = (int64_t*)ray_data(result);
-        int64_t cnt_a = ray_sym_domain_count(ray_sym_vec_domain(a));
-        int64_t cnt_b = ray_sym_domain_count(ray_sym_vec_domain(b));
-        /* An out-of-range position means corrupt input — never silently
+        /* Cross-domain: re-express both sides as runtime ids.  An
+         * out-of-range position means corrupt input — never silently
          * map it to 0 (the SYM null ''): loud error instead. */
-        for (int64_t i = 0; i < a->len; i++) {
-            int64_t val = ray_read_sym(ray_data(a), i, a->type, a->attrs);
-            if (sym_lut_a) {
-                if (val < 0 || val >= cnt_a) {
-                    ray_release(result);
-                    return ray_error("corrupt",
-                        "sym position %lld out of domain range %lld in concat",
-                        (long long)val, (long long)cnt_a);
-                }
-                val = sym_lut_a[val];
+        int64_t* dst = (int64_t*)ray_data(result);
+        ray_t* side[2] = { a, b };
+        for (int s = 0; s < 2; s++) {
+            ray_t* v = side[s];
+            int64_t* o = dst + (s ? a->len : 0);
+            struct ray_sym_domain_s* d = ray_sym_vec_domain(v);
+            int64_t bad;   /* the first cell out of range, found in the same pass */
+            if (!ray_sym_domain_runtime_ids(d, ray_data(v), v->attrs, v->len, o, &bad)) {
+                ray_release(result);
+                return ray_error("oom", "concat: sym domain translation failed");
             }
-            dst[i] = val;
-        }
-        for (int64_t i = 0; i < b->len; i++) {
-            int64_t val = ray_read_sym(ray_data(b), i, b->type, b->attrs);
-            if (sym_lut_b) {
-                if (val < 0 || val >= cnt_b) {
-                    ray_release(result);
-                    return ray_error("corrupt",
-                        "sym position %lld out of domain range %lld in concat",
-                        (long long)val, (long long)cnt_b);
-                }
-                val = sym_lut_b[val];
+            if (RAY_UNLIKELY(bad >= 0) && d != concat_dom) {
+                int64_t val = ray_read_sym(ray_data(v), bad, v->type, v->attrs);
+                ray_release(result);
+                return ray_error("corrupt",
+                    "sym position %lld out of domain range %lld in concat",
+                    (long long)val, (long long)ray_sym_domain_count(d));
             }
-            dst[a->len + i] = val;
         }
     } else if (a->type == RAY_SYM && a_esz != b_esz) {
         /* Same domain, mismatched widths: widen element-by-element */

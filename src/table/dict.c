@@ -573,31 +573,18 @@ static ray_t* promote_vals_to_list(ray_t* vals) {
  * A dict whose keys vec resolves over a read-only FILE domain cannot
  * absorb a NEW symbol into that domain.  Per the spec's mutation
  * boundary, an upsert on FILE-domain SYM keys first re-expresses the
- * keys into the runtime domain: a per-cell pass over the domain's
- * runtime-id LUT, riding the COW the upsert performs anyway.  W64
+ * keys into the runtime domain (ray_sym_vec_runtime_copy: the keys'
+ * own strings, or the domain's LUT for keys covering most of it), riding
+ * the COW the upsert performs anyway.  W64
  * output (runtime ids don't fit narrow file widths); SYM null (id 0)
  * maps to runtime 0 via the position-0 "" reservation.
  * Behavior-neutral today: no FILE-domain dicts exist pre-flip.
  * -------------------------------------------------------------------------- */
 
 static ray_t* dict_sym_keys_to_runtime(ray_t* keys) {
-    struct ray_sym_domain_s* dom = ray_sym_vec_domain(keys);
-    const int64_t* lut = ray_sym_domain_runtime_lut(dom);
-    if (!lut) return ray_error("oom", NULL);   /* FILE domain: NULL = OOM */
-    int64_t cnt = ray_sym_domain_count(dom);
-
-    ray_t* nk = ray_sym_vec_new(RAY_SYM_W64, keys->len);
-    if (!nk || RAY_IS_ERR(nk)) return nk;
-    nk->len = keys->len;
-    int64_t* out = (int64_t*)ray_data(nk);
-    for (int64_t i = 0; i < keys->len; i++) {
-        int64_t p = ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);
-        /* Out-of-range position = corrupt input; map to 0 (SYM null)
-         * rather than leaking a bogus id into the runtime table. */
-        out[i] = (p >= 0 && p < cnt) ? lut[p] : 0;
-    }
-    if (keys->attrs & RAY_ATTR_HAS_NULLS) nk->attrs |= RAY_ATTR_HAS_NULLS;
-    return nk;
+    /* Out-of-range position = corrupt input; it maps to 0 (SYM null)
+     * rather than leaking a bogus id into the runtime table. */
+    return ray_sym_vec_runtime_copy(keys);
 }
 
 /* --------------------------------------------------------------------------
@@ -794,49 +781,24 @@ static ray_t* dict_keys_to_runtime_in(ray_t* d) {
  * runtime lookup table (every symbol interned once, kept with the
  * vocabulary).  A smaller one reads its cells' strings from the file
  * directly (no atom per position, no lock) and interns only those: a few
- * cells of a large vocabulary cost what they hold, not the vocabulary.
- * Nulls stay null.  Borrows v; an owned vector or error.
+ * cells of a large vocabulary cost what they hold, not the vocabulary
+ * (ray_sym_domain_runtime_ids).  Nulls stay null; a position the
+ * vocabulary does not hold becomes the null.  Borrows v; an owned vector
+ * or error.
  * -------------------------------------------------------------------------- */
 
 ray_t* ray_sym_vec_runtime_copy(ray_t* v) {
-    struct ray_sym_domain_s* dom = ray_sym_vec_domain(v);
     ray_t* nv = ray_sym_vec_new(RAY_SYM_W64, v->len);
     if (!nv || RAY_IS_ERR(nv)) return nv ? nv : ray_error("oom", NULL);
     int64_t* out = (int64_t*)ray_data(nv);
-    int64_t cnt = dom == ray_sym_runtime_domain() ? 0 : ray_sym_domain_count(dom);
-    if (dom == ray_sym_runtime_domain()) {
-        for (int64_t r = 0; r < v->len; r++)
-            out[r] = ray_read_sym(ray_data(v), r, RAY_SYM, v->attrs);
-    } else if (v->len >= cnt / 2) {
-        const int64_t* lut = ray_sym_domain_runtime_lut(dom);
-        if (!lut) { ray_release(nv); return ray_error("oom", NULL); }
-        for (int64_t r = 0; r < v->len; r++) {
-            int64_t p = ray_read_sym(ray_data(v), r, RAY_SYM, v->attrs);
-            out[r] = (p >= 0 && p < cnt) ? lut[p] : 0;
-        }
-    } else {
-        ray_sym_domain_raw_t raw;
-        bool pinned = ray_sym_domain_raw_pin(dom, &raw);
-        for (int64_t r = 0; r < v->len; r++) {
-            int64_t p = ray_read_sym(ray_data(v), r, RAY_SYM, v->attrs);
-            const char* sp = NULL;
-            size_t sl = 0;
-            if (p > 0 && pinned && p < raw.count) {
-                sp = ray_sym_domain_raw_str(&raw, p, &sl);
-            } else if (p > 0) {   /* a position the file does not hold */
-                ray_t* a = ray_sym_domain_str(dom, p);
-                if (a) { sp = ray_str_ptr(a); sl = ray_str_len(a); }
-            }
-            int64_t id = sp ? ray_sym_intern(sp, sl) : 0;
-            if (id < 0) {
-                if (pinned) ray_sym_domain_raw_unpin(dom);
-                ray_release(nv);
-                return ray_error("oom", NULL);
-            }
-            out[r] = id;
-        }
-        if (pinned) ray_sym_domain_raw_unpin(dom);
+    int64_t bad;
+    if (!ray_sym_domain_runtime_ids(ray_sym_vec_domain(v), ray_data(v), v->attrs, v->len, out, &bad)) {
+        ray_release(nv);
+        return ray_error("oom", NULL);
     }
+    if (RAY_UNLIKELY(bad >= 0))   /* positions the vocabulary does not hold: the null */
+        for (int64_t r = bad; r < v->len; r++)
+            if (out[r] < 0) out[r] = 0;
     nv->len = v->len;
     if (v->attrs & RAY_ATTR_HAS_NULLS) nv->attrs |= RAY_ATTR_HAS_NULLS;
     return nv;

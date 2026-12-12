@@ -34,6 +34,7 @@
 #include "core/types.h"
 #include "mem/heap.h"
 #include "table/sym.h"
+#include "table/domain.h"   /* ray_sym_domain_runtime_id, ray_sym_domain_find_one */
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -294,17 +295,16 @@ static inline int is_collection(ray_t* x) {
  * runtime-domain column's ids ARE runtime ids — raw copy (exact no-op
  * while every domain is the runtime singleton).
  *
- * FILE-domain path: a lock-free read of the per-domain runtime-id LUT.
- * The FIRST LUT request interns the vocabulary into the global table —
- * sequential by contract: callers that translate inside parallel
- * workers must warm the LUT in their sequential setup first (join and
- * window setup do; see ray_sym_domain_runtime_lut in table/domain.h). */
+ * FILE-domain path: the per-domain runtime-id LUT when it is built, else
+ * the cell's one string interned (ray_sym_domain_runtime_id), so a cell of
+ * a large vocabulary does not intern the vocabulary.  Any thread may
+ * intern (#2630); kernels that translate inside parallel workers still
+ * warm the LUT in their sequential setup (join and window setup do; see
+ * ray_sym_domain_runtime_lut in table/domain.h). */
 static inline int64_t sym_id_runtime(ray_t* col, int64_t id) {
     struct ray_sym_domain_s* dom = ray_sym_vec_domain(col);
     if (dom == ray_sym_runtime_domain()) return id;
-    const int64_t* lut = ray_sym_domain_runtime_lut(dom);
-    if (!lut || id < 0 || id >= ray_sym_domain_count(dom)) return -1;
-    return lut[id];
+    return ray_sym_domain_runtime_id(dom, id);
 }
 
 static inline int64_t sym_cell_runtime_id(ray_t* v, int64_t i) {
@@ -450,8 +450,8 @@ static inline int store_typed_elem(ray_t* vec, int64_t i, ray_t* elem) {
             if (dom != ray_sym_runtime_domain()) {
                 ray_t* s = ray_sym_str(elem->i64);
                 if (!s) return -1;
-                int64_t pos = ray_sym_domain_find(dom, ray_str_ptr(s),
-                                                  ray_str_len(s));
+                int64_t pos = ray_sym_domain_find_one(dom, ray_str_ptr(s),
+                                                      ray_str_len(s));
                 if (pos < 0) return -1;
                 v = (uint64_t)pos;
             }

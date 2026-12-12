@@ -47,17 +47,14 @@ static inline ray_t* sym_scalar_str(ray_t* v) {
 
 /* A SYM id taken from `col`'s cells, re-expressed in the RUNTIME domain
  * (fresh SYM output vecs built here are runtime-domain).  Fast path: a
- * runtime-domain column's ids ARE runtime ids — raw copy.  Otherwise a
- * lock-free read of the per-domain runtime-id LUT (pivot is sequential,
- * so the LUT's first-request vocabulary intern is safe here; mirrors
- * lang/internal.h sym_id_runtime — exact no-op while every domain is
- * the runtime singleton). */
+ * runtime-domain column's ids ARE runtime ids — raw copy.  Otherwise
+ * ray_sym_domain_runtime_id: the LUT when built, else the cell's string
+ * interned (pivot is sequential, so interning is safe here; mirrors
+ * lang/internal.h sym_id_runtime). */
 static inline int64_t sym_id_runtime(ray_t* col, int64_t id) {
     struct ray_sym_domain_s* dom = ray_sym_vec_domain(col);
     if (dom == ray_sym_runtime_domain()) return id;
-    const int64_t* lut = ray_sym_domain_runtime_lut(dom);
-    if (!lut || id < 0 || id >= ray_sym_domain_count(dom)) return -1;
-    return lut[id];
+    return ray_sym_domain_runtime_id(dom, id);
 }
 
 static inline int64_t sym_cell_runtime_id(ray_t* v, int64_t i) {

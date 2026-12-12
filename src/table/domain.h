@@ -289,6 +289,26 @@ void ray_sym_domain_index_remove(const char* path);
  * FILE: builds the reverse index on first call (O(|vocabulary|)). */
 int64_t ray_sym_domain_find(ray_sym_domain_t* dom, const char* str, size_t len);
 
+/* Positions of n strings in the domain (-1 for an absent one), for a
+ * caller that resolves a few literals.  A FILE domain without its reverse
+ * index whose entries are all its file's records answers a few strings
+ * from one pass over those records, reading only the ones of a matching
+ * length (the lengths are in the record index), instead of building the
+ * index over the vocabulary.  The passes are charged what they do, in the
+ * records the build reads: a record read once for each string it is
+ * compared with, a block passed over by its lengths at a sixteenth a
+ * record for each distinct length tested; once
+ * they have done as much as one build (a pass gives up there), or for
+ * more strings, the index is built as ray_sym_domain_find builds it, so a
+ * run of lookups costs at most about one build more than building it
+ * first.
+ * False on out of memory (`out` is then incomplete). */
+#define RAY_SYM_FIND_FEW   8   /* strings at most one pass compares */
+bool ray_sym_domain_find_few(ray_sym_domain_t* dom, int64_t n, const char* const* strs,
+                             const size_t* lens, int64_t* out);
+/* One string: its position, -1 when absent (or out of memory). */
+int64_t ray_sym_domain_find_one(ray_sym_domain_t* dom, const char* str, size_t len);
+
 /* Positions in `dst` of the strings that ids[0..n) name in `src` (two
  * DIFFERENT domains): pos[i] = ray_sym_domain_find(dst, string of ids[i]),
  * -1 when `dst` lacks the string or `src` cannot resolve the id; id 0, the
@@ -327,10 +347,49 @@ size_t ray_sym_domain_test_xlat_bytes(void);
  * the sanctioned, SEQUENTIAL one-time cost of crossing a FILE domain
  * into runtime-id space (O(|vocabulary|), never O(rows)).  Contract:
  * any path that translates ids inside ray_pool_dispatch workers must
- * obtain the LUT during sequential setup (join/window setup do) —
- * interning inside a worker violates sym.c's frozen-table rule.
+ * obtain the LUT during sequential setup (join/window setup do), so its
+ * workers only read it.  A call one of pmap's workers makes may build it,
+ * as any thread may intern (#2630): under the domain lock, once.
  * Returns NULL on OOM (FILE domains with a non-empty vocabulary). */
 const int64_t* ray_sym_domain_runtime_lut(ray_sym_domain_t* dom);
+/* The runtime-id LUT when it is built (NULL otherwise, or for the runtime
+ * domain): what a caller reads without building it. */
+const int64_t* ray_sym_domain_runtime_lut_built(ray_sym_domain_t* dom);
+
+/* The runtime id of position `pos`: the id itself for the runtime domain; for a FILE domain the LUT's entry when it is built, else
+ * the one string at `pos` interned: a cell of a large vocabulary costs one
+ * lookup, not the vocabulary.  The LUT is built for a small vocabulary
+ * (RAY_SYM_LUT_SMALL entries at most), and once the cells resolved one at
+ * a time since it was last dropped (or never built), here and by
+ * ray_sym_domain_runtime_ids, reached a quarter of the vocabulary before
+ * this one (building it costs about what they did, so repeated operations
+ * on a few cells cost at most about one build more than building it
+ * first, and one operation pays for its own cells).  The count is one
+ * atomic for every thread: the cells pmap's workers resolve add to it as
+ * the calling thread's do, and whichever thread passes the mark builds the
+ * LUT, under the domain lock.  Which symbols are interned and when the LUT
+ * is built may differ from run to run; the symbols answered do not.  -1
+ * for a position the domain does not hold (or an import domain's), or
+ * when the intern fails. */
+#define RAY_SYM_LUT_SMALL 4096
+/* The part of a vocabulary whose cells, resolved one at a time, make its
+ * LUT worth building (ray_sym_domain_runtime_id). */
+#define RAY_SYM_ASK_PART  4
+int64_t ray_sym_domain_runtime_id(ray_sym_domain_t* dom, int64_t pos);
+
+/* The same for n cells (positions read from `cells` at the SYM width in
+ * `attrs`) into out[0..n): through the LUT when it is built, when the
+ * cells are at least half as many as the vocabulary, or when the
+ * vocabulary is small (it is built then), else the cells' own strings
+ * interned (a small memo of recent positions skips repeats), counted with
+ * the single cells towards building the LUT (see
+ * ray_sym_domain_runtime_id: this call builds it when they reached a
+ * quarter of the vocabulary before it).  The null stays 0; a position the
+ * domain does not hold gives -1, and the first such cell's index is left in
+ * *bad when given (-1 when there is none), found in the same pass.  False
+ * on out of memory (`out` then incomplete). */
+bool ray_sym_domain_runtime_ids(ray_sym_domain_t* dom, const void* cells, uint8_t attrs,
+                                int64_t n, int64_t* out, int64_t* bad);
 
 /* Find-or-append.  RUNTIME: delegates to ray_sym_intern.  FILE:
  * append-only in-memory tail over the mmapped base; an empty domain is
