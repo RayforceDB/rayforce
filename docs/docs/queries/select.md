@@ -296,7 +296,7 @@ with no rows `(quote zz)` can come out a `LIST` where `'zz` keeps `SYM`.  Write
 ### Whole-column projections
 
 A projection may be a whole-column verb — `distinct`, `asc`, `desc`,
-`reverse`, `iasc`, `idesc`, `rank`, or `where` — applied to a column. Unlike a
+`reverse`, `rotate`, `iasc`, `idesc`, `rank`, or `where` — applied to a column. Unlike a
 per-row computed expression, these consume the entire column and return a vector, so the
 result's row count can differ from the source table (`distinct` in particular
 collapses duplicates, `where` keeps the positions of the true rows):
@@ -321,6 +321,18 @@ not each row's pair of `w`'s cell and the sum. Before, such an output ran
 one row at a time with the aggregate folded first, so the verb saw one cell
 and the column kept its order
 ([#2710](https://github.com/RayforceDB/rayforce/issues/2710)).
+
+`rotate` turns the whole (kept) column by its count, as the direct call,
+`update` and `by:` do: `(select {r: (rotate x 1) from: t})` moves the first
+row's value to the end, and on a column of strings or of lists the column
+turns, not each cell's characters or items. Before, rotate was called on
+each row's cell, so it raised `type` on a column of numbers or symbols and
+rotated each string or list on its own
+([#2715](https://github.com/RayforceDB/rayforce/issues/2715)). A count read
+from a column, `(rotate s n)`, raises `type` as the direct call does, where
+each row's cell was rotated by that row's count. A written vector,
+`(rotate [1 2 3] 1)`, is rotated once and given whole, as `(reverse [1 2 3])`
+is, where each row repeated it.
 
 The verb is the builtin the name holds, whatever it is spelled: a global
 alias `(set rv reverse)`, a lambda parameter or a `let` holding `reverse`

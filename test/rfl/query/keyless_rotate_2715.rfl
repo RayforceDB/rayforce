@@ -1,0 +1,92 @@
+;; In a select without by:, rotate of a column is a whole-column verb, as
+;; reverse is: it turns the whole (kept) column, as the direct call, update
+;; and by: do, not one row's cell, which raised type or rotated the cell
+;; (#2715).
+(set TW (table [w x g] (list [1.0 2.5 3.0 0.5 1.5 2.0] [2.5 9.0 1.0 0.5 3.0 7.0] [0 0 1 1 2 2])))
+(set TK (select {from: TW where: (> x 1.0)}))
+(set TS (table [s y l n g] (list (list "ab" "cde" "f" "gh") [a b c d] (list [1 2] [3 4 5] [6] [7 8]) [1 2 3 4] [0 0 1 1])))
+(set E (fn [e] (at e 'code)))
+(set hk (fn [a] (let y a) (* 0 y)))
+(set rr rotate)
+(set hr (fn [a] (rotate a 1)))
+
+;; the issue's rows
+(at (select {r: (rotate x 1) from: TW}) 'r) -- [9.0 1.0 0.5 3.0 7.0 2.5]
+(at (select {r: (rotate x 1) from: TW}) 'r) -- (rotate (at TW 'x) 1)
+(at (select {r: (+ (rotate x 1) 1) from: TW}) 'r) -- [10.0 2.0 1.5 4.0 8.0 3.5]
+(at (select {r: (rotate x 1) b: x from: TW}) 'r) -- [9.0 1.0 0.5 3.0 7.0 2.5]
+(at (select {r: (rotate x 1) from: TW where: (> x 1.0)}) 'r) -- [9.0 3.0 7.0 2.5]
+(at (select {r: (rotate x 1) from: TW where: (> x 1.0)}) 'r) -- (rotate (at TK 'x) 1)
+(at (update {r: (rotate x 1) from: TW}) 'r) -- [9.0 1.0 0.5 3.0 7.0 2.5]
+(at (select {r: (rotate x 1) from: TW by: g}) 'r) -- (list [9.0 2.5] [0.5 1.0] [7.0 3.0])
+
+;; any count, other columns, inside other calls, through an alias or a helper
+(at (select {r: (rotate x -1) from: TW}) 'r) -- [7.0 2.5 9.0 1.0 0.5 3.0]
+(at (select {r: (rotate x 0) from: TW}) 'r) -- (at TW 'x)
+(at (select {r: (rotate x -13) from: TW}) 'r) -- (rotate (at TW 'x) -13)
+(at (select {r: (rotate x 1i) from: TW}) 'r) -- (rotate (at TW 'x) 1)
+(at (select {r: (rotate g 1) from: TW}) 'r) -- [0 1 1 2 2 0]
+(at (select {r: (- x (rotate x 1)) from: TW}) 'r) -- [-6.5 8.0 0.5 -2.5 -4.0 4.5]
+(at (select {r: (rotate (+ x w) 1) from: TW where: (> x 1.0)}) 'r) -- [11.5 4.5 9.0 3.5]
+(at (select {r: (rr x 1) from: TW}) 'r) -- [9.0 1.0 0.5 3.0 7.0 2.5]
+(at (select {r: (hr x) from: TW where: (> x 1.0)}) 'r) -- [9.0 3.0 7.0 2.5]
+(at (select {r: (+ (hk x) (rotate x 1)) from: TW}) 'r) -- [9.0 1.0 0.5 3.0 7.0 2.5]
+(at (select {c: (count g) r: (rotate w 2) from: TW}) 'r) -- [3.0 0.5 1.5 2.0 1.0 2.5]
+(at (select {r: (rotate y 1) from: TS}) 'r) -- [b c d a]
+(at (select {r: (rotate n -1) from: TS where: (> n 1)}) 'r) -- [4 2 3]
+
+;; beside an aggregate, the count an aggregate too
+(at (select {r: (+ (rotate x 1) (sum x)) from: TW}) 'r) -- [32.0 24.0 23.5 26.0 30.0 25.5]
+(at (select {r: (+ (rotate x 1) (sum x)) from: TW}) 'r) -- (+ (rotate (at TW 'x) 1) (sum (at TW 'x)))
+(at (select {r: (+ (rotate x 1) (count x)) from: TW where: (> x 1.0)}) 'r) -- [13.0 7.0 11.0 6.5]
+(at (select {r: (rotate x (count x)) from: TW}) 'r) -- (at TW 'x)
+(at (select {r: (+ (rotate x 1) (avg x)) b: x from: TW}) 'r) -- (+ (rotate (at TW 'x) 1) (avg (at TW 'x)))
+
+;; a column of strings or of lists: the column turns, not each cell
+(at (select {r: (rotate s 1) from: TS}) 'r) -- ["cde" "f" "gh" "ab"]
+(at (select {r: (rotate s 1) from: TS}) 'r) -- (at (update {r: (rotate s 1) from: TS}) 'r)
+(at (select {r: (rotate s 1) from: TS where: (> n 1)}) 'r) -- ["f" "gh" "cde"]
+(at (select {r: (rotate l 1) from: TS}) 'r) -- (list [3 4 5] [6] [7 8] [1 2])
+(at (select {r: (rr l 1) from: TS where: (> n 1)}) 'r) -- (list [6] [7 8] [3 4 5])
+(at (select {r: (rotate s 1) from: TS by: g}) 'r) -- (list ["cde" "ab"] ["gh" "f"])
+
+;; over no rows: an empty column
+(count (at (select {r: (rotate x 1) from: TW where: (> x 100.0)}) 'r)) -- 0
+(count (at (select {r: (+ (rotate x 1) (sum x)) from: TW where: (> x 100.0)}) 'r)) -- 0
+
+;; unchanged: an aggregate of a rotate, and what rotate refuses
+(at (select {r: (sum (rotate x 1)) from: TW}) 'r) -- [23.0]
+(at (select {r: (first (rotate x 1)) from: TW where: (> x 1.0)}) 'r) -- [9.0]
+(at (update {r: (count (rotate x 1)) from: TW}) 'r) -- [6 6 6 6 6 6]
+(try (select {r: (rotate x 1.0) from: TW}) E) -- 'type
+(try (select {r: (rotate 1 x) from: TW}) E) -- 'type
+(try (select {r: (rotate x g) from: TW}) E) -- 'type
+;; a count read from a column raises type, as the direct call does, where
+;; each string was rotated by its row's count
+(try (select {r: (rotate s n) from: TS}) E) -- 'type
+(try (select {r: (rotate s n) from: TS where: (> n 1)}) E) -- 'type
+(try (rotate (at TS 's) (at TS 'n)) E) -- 'type
+
+;; a written value is rotated once, whole, as reverse gives it, where each
+;; row repeated it; beside a column its length is refused, as reverse's
+(at (select {r: (rotate [1 2 3] 1) from: TW}) 'r) -- [2 3 1]
+(at (select {r: (reverse [1 2 3]) from: TW}) 'r) -- [3 2 1]
+(at (select {c: (count g) r: (rotate [a b c] 1) from: TW}) 'r) -- [b c a]
+(at (select {r: (rr [1.0 2.0 3.0] -1) from: TW where: (> x 1.0)}) 'r) -- [3.0 1.0 2.0]
+(at (select {r: (rotate (list 1 2 3) 1) from: TW where: (> x 100.0)}) 'r) -- [2 3 1]
+(try (select {r: (rotate [1 2 3] 1) b: g from: TW}) E) -- 'length
+(try (select {r: (reverse [1 2 3]) b: g from: TW}) E) -- 'length
+(try (select {r: (+ x (rotate [1 2 3] 1)) from: TW}) E) -- 'length
+(at (select {r: (rotate "abc" 1) from: TW where: (> x 1.0)}) 'r) -- ["bca" "bca" "bca" "bca"]
+(count (at (select {r: (rotate "abc" 1) from: TW where: (> x 100.0)}) 'r)) -- 0
+
+;; a name the output reads: an earlier output, a let, a parameter and a
+;; global sharing it with the column
+(at (select {x: (* 2 x) r: (rotate x 1) from: TW}) 'r) -- [18.0 2.0 1.0 6.0 14.0 5.0]
+(do (let x [10.0 20.0 30.0 40.0 50.0 60.0]) (at (select {r: (rotate x 1) from: TW}) 'r)) -- [20.0 30.0 40.0 50.0 60.0 10.0]
+((fn [x] (at (select {r: (rotate x 1) from: TW}) 'r)) [10.0 20.0 30.0 40.0 50.0 60.0]) -- [20.0 30.0 40.0 50.0 60.0 10.0]
+((fn [v] (at (select {r: (+ (rotate v 1) x) from: TW}) 'r)) [1.0 2.0 3.0 4.0 5.0 6.0]) -- [4.5 12.0 5.0 5.5 9.0 8.0]
+(set x [10.0 20.0 30.0 40.0 50.0 60.0])
+(at (select {r: (rotate x 1) from: TW}) 'r) -- [9.0 1.0 0.5 3.0 7.0 2.5]
+(set v [10.0 20.0 30.0 40.0 50.0 60.0])
+(at (select {r: (+ (rotate v 1) x) from: TW}) 'r) -- [22.5 39.0 41.0 50.5 63.0 17.0]

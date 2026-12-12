@@ -10929,6 +10929,9 @@ static bool fn_is_native_whole(const ray_t* fn) {
 
 static bool fn_is_whole_col_projection_verb(const ray_t* fn) {
     if (RAY_UNLIKELY(fn_is_native_whole(fn))) return true;
+    /* rotate turns the whole column by n, as the direct call does: one
+     * cell rotated alone raises type (#2715) */
+    if (fn && fn->type == RAY_BINARY) return (const void*)(uintptr_t)fn->i64 == (const void*)ray_rotate_fn;
     if (!fn || fn->type != RAY_UNARY) return false;
     const void* f = (const void*)(uintptr_t)fn->i64;
     return f == (const void*)ray_distinct_fn || f == (const void*)ray_where_fn ||
