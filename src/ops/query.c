@@ -142,11 +142,26 @@ static int qfa_local_form(int64_t id) {
  * query's own text is then written with the own name, as a global bound to
  * the builtin answers as it (#2529). */
 static bool dag_lit_local_builtin(ray_t* lv, int64_t id);
+/* Is `lv`, the value the local `id` holds, in or not-in, under a name no
+ * global binds to another function, in a select (g_qfa_in_update unset)?
+ * A local holding either is written as its own name too, so the select
+ * reads it as it reads the own name: an atom's membership one value
+ * (#2008), a vector tested the direct call (#2723). */
+static _Thread_local bool g_qfa_in_update;
+static bool qfa_local_member(ray_t* lv, int64_t id) {
+    /* an update answers through the local as through the own name already
+     * (in_atom_walk), and its own name's route costs more there (#2723) */
+    if (g_qfa_in_update || !lv || lv->type != RAY_BINARY) return false;
+    const void* f = (const void*)(uintptr_t)lv->i64;
+    if (f != (const void*)ray_in_eval_fn && f != (const void*)ray_not_in_fn) return false;
+    ray_t* gv = ray_env_get_global(id);
+    return !(gv && gv != lv);
+}
 static int64_t qfa_local_builtin(int64_t id) {
     if (ray_sym_is_dotted(id) || (!ray_env_get_local(id) && !ray_env_has_lexical_local(id))) return -1;
     ray_t* lv = ray_env_get_head(id);
     if (!lv || RAY_IS_ERR(lv) || lv->type < RAY_UNARY || lv->type > RAY_VARY ||
-        (lv->attrs & RAY_FN_SPECIAL_FORM) || !dag_lit_local_builtin(lv, id)) return -1;
+        (lv->attrs & RAY_FN_SPECIAL_FORM) || !(dag_lit_local_builtin(lv, id) || qfa_local_member(lv, id))) return -1;
     int64_t own = ray_env_builtin_own_sym(lv);
     return own >= 0 && own != id && ray_env_get_head(own) == lv ? own : -1;
 }
@@ -39631,8 +39646,12 @@ ray_t* ray_select(ray_t** args, int64_t n) {
         }
         args = &arms;
     }
+    /* a select inside an update's output plans as a select */
+    bool was_upd = g_qfa_in_update;
+    g_qfa_in_update = false;
     ray_t* r = RAY_UNLIKELY(!qfa_none() || (n == 1 && args[0] && (query_dotted_form_head(args[0], 0) || query_local_form_head(args[0]))))
              ? ray_select_qfa(args, n) : ray_select_forms(args, n);
+    g_qfa_in_update = was_upd;
     g_query_clauses = outer;
     if (arms) ray_release(arms);
     if (strip) ray_release(strip);
@@ -44794,7 +44813,9 @@ static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int d
     bool big = RAY_UNLIKELY(x->big) && a && !(x->old & IN_OLD_BIT(at)) && in_big_atom(a, x->tbl);
     if (RAY_UNLIKELY(g_in_oom)) { g_in_oom = false; return ray_error("oom", NULL); }
     if (RAY_UNLIKELY(big)) {
-        bool member = !ray_env_has_lexical_local(h->i64) &&
+        /* a plain update answers through a local as the own name already,
+         * on its row route, which costs it less (#2723) */
+        bool member = !(x->update && !x->where && ray_env_has_lexical_local(h->i64)) &&
             (collect_col_refs_walk(el[2], x->tbl, &ref, 1, 0, true) > 0 || (!x->update && expr_names_output(el[2], x->keys, IN_NAMES_DEPTH)));
         bool reads = member && in_big_reads(a, x->tbl);
         if (g_in_oom) { g_in_oom = false; return ray_error("oom", NULL); }
@@ -44829,7 +44850,8 @@ static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int d
         return r;
     }
     bool deep = false;   /* taken past the limits there were */
-    if (a && !ray_env_has_lexical_local(h->i64) && (depth <= IN_OLD_WALK || !expr_holds_running(el[2], x->tbl)) &&
+    if (a && !(x->update && !x->where && ray_env_has_lexical_local(h->i64)) &&
+        (depth <= IN_OLD_WALK || !expr_holds_running(el[2], x->tbl)) &&
         (collect_col_refs_walk(el[2], x->tbl, &ref, 1, 0, true) > 0 || (!x->update && expr_names_output(el[2], x->keys, IN_NAMES_DEPTH))) &&
         !expr_names_output(a, x->keys, IN_NAMES_DEPTH) &&
         /* past those limits only one with no effect is taken, its effect
@@ -66362,8 +66384,13 @@ ray_t* ray_update(ray_t** args, int64_t n) {
         }
         args = &arms;
     }
+    /* an update reads a local holding in or not-in on its own routes
+     * (in_atom_walk), which cost it less than the own name written in */
+    bool was_upd = g_qfa_in_update;
+    g_qfa_in_update = true;
     ray_t* r = RAY_UNLIKELY(!qfa_none() || (n == 1 && args[0] && (query_dotted_form_head(args[0], 0) || query_local_form_head(args[0]))))
              ? ray_update_qfa(args, n) : ray_update_forms(args, n);
+    g_qfa_in_update = was_upd;
     g_query_clauses = outer;
     if (arms) ray_release(arms);
     if (strip) ray_release(strip);
