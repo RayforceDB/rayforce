@@ -1923,6 +1923,86 @@ static ray_t* dag_head_fn(int64_t sym_id) {
     return dag_head_fn_framed(sym_id, &framed);
 }
 
+/* The clauses of the select or update being run, the innermost; NULL in a
+ * delete, and outside a query. */
+static _Thread_local ray_t* g_query_clauses;
+/* Is the call `e` a whole output of the query being run (g_query_clauses),
+ * as written or with its head written again (a local's call written with
+ * the builtin's own name keeps its operands)? */
+static bool query_bare_output(ray_t* e) {
+    ray_t* d = g_query_clauses;
+    if (!d || d->type != RAY_DICT) return false;
+    ray_t* vals = ray_dict_vals(d);
+    if (!vals || vals->type != RAY_LIST) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < vals->len; i++) {
+        ray_t* v = ((ray_t**)ray_data(vals))[i];
+        if (v == e) return true;
+        if (!v || v->type != RAY_LIST || v->len != e->len) continue;
+        ray_t** ve = (ray_t**)ray_data(v);
+        bool same = true;
+        for (int64_t j = 1; j < e->len && same; j++) same = ve[j] == el[j];
+        if (same) return true;
+    }
+    return false;
+}
+
+static ray_op_t* sel_alias_lookup(ray_graph_t* g, int64_t sym);
+/* Is `a` a literal operand that reads no row: an atom or a typed vector
+ * written as data, or a written symbol that names no column of `tbl` nor,
+ * while the graph `g` compiles a select's outputs, an earlier output? */
+static bool query_literal_operand(ray_t* a, ray_t* tbl, ray_graph_t* g) {
+    if (!a || RAY_IS_NULL(a) || (a->type >= RAY_LAMBDA && a->type <= RAY_VARY)) return false;
+    if (a->type == -RAY_SYM) {
+        if (!(a->attrs & ATTR_QUOTED)) return false;
+        if (g && g->cexpr_helper_depth) return true;   /* a helper's symbol is itself */
+        if (g && sel_alias_lookup(g, a->i64)) return false;
+        return !(tbl && tbl->type == RAY_TABLE && ray_table_has_col(tbl, a->i64));
+    }
+    if (a->attrs & ATTR_QUOTED) return false;
+    return a->type < 0 || (a->type != RAY_LIST && ray_is_vec(a));
+}
+
+/* Is `e` a call of concat or type, by the builtin's own name, on literal
+ * operands (query_literal_operand)?  It is read as a global alias of the
+ * builtin is: the planner gives it no node (dag_named_builtin), and the
+ * keyless aggregate passes do not take it as a known value (agg_arg_is_text),
+ * so the evaluator answers it as the direct call, one whole value.  The
+ * planner read the constant it folds to as a written value instead: a
+ * column when as long as the table, and two strings joined row by row
+ * (#2679).  A let or a parameter holding the builtin is written with its
+ * own name first (qfa_local_builtin), and answers as it. */
+static __attribute__((noinline)) bool query_literal_whole_call(ray_t* e, ray_t* tbl, ray_graph_t* g) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || e->len > 3) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (!el[0] || el[0]->type != -RAY_SYM || (el[0]->attrs & ATTR_QUOTED)) return false;
+    /* the operands first: a call of a name on literals is rare, and
+     * the head is looked up only then */
+    for (int64_t i = 1; i < e->len; i++)
+        if (!query_literal_operand(el[i], tbl, g)) return false;
+    ray_t* fn = dag_head_fn(el[0]->i64);
+    if (!fn) return false;
+    const void* p = (const void*)(uintptr_t)fn->i64;
+    bool is_concat = e->len == 3 && fn->type == RAY_BINARY && p == (const void*)ray_concat_fn;
+    bool is_type = e->len == 2 && fn->type == RAY_UNARY && p == (const void*)ray_type_fn;
+    if ((!is_concat && !is_type) || ray_env_builtin_own_sym(fn) != el[0]->i64) return false;
+    /* A concat that is a whole output keeps its route unless it is as
+     * long as the table: there the planner read it as a column, where the
+     * direct call is the vector whole.  Elsewhere the route already gives
+     * the direct call's value, and two strings beside an aggregate stay
+     * one value, one row, which the alias's route would spread over the
+     * rows. */
+    if (is_concat && g && query_bare_output(e)) {
+        int64_t len = 0;
+        for (int64_t i = 1; i < 3; i++) {
+            if (el[i]->type == -RAY_STR) return false;
+            len += el[i]->type < 0 ? 1 : el[i]->len;
+        }
+        return g->table && g->table->type == RAY_TABLE && len == ray_table_nrows(g->table);
+    }
+    return true;
+}
+
 /* resolve_binary_entry for the function `fn` the head `sym_id` holds
  * (dag_head_fn). */
 static inline __attribute__((always_inline))
@@ -2336,9 +2416,6 @@ static bool tbl_has_col(ray_t* tbl, int64_t sym) {
     return ray_table_col_meta(tbl, sym, &m);
 }
 
-/* The clauses of the select or update being run, the innermost; NULL in a
- * delete, and outside a query. */
-static _Thread_local ray_t* g_query_clauses;
 
 /* Does `e` use a function written elsewhere, not a closure, whose body, or
  * that of a function it names, has a name that is none of its parameters
@@ -4793,6 +4870,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * as quote, if or in, which the planner reads by name. */
         if (head && head->type == -RAY_SYM && !(head->attrs & ATTR_QUOTED)) {
             if (cexpr_env_lookup(g, head->i64)) return NULL;
+            if (RAY_UNLIKELY(query_literal_whole_call(expr, g->table, g))) return NULL;
             ray_t* lv = g->cexpr_helper_depth > 0 ? ray_env_get_lexical_local_callee(head->i64)
                                                   : ray_env_get_lexical_local(head->i64);
             if (lv && !(g->cexpr_lit_depth > 0 && g->cexpr_helper_depth == 0 &&
@@ -9638,7 +9716,7 @@ static bool agg_arg_is_text(ray_t* a) {
         return v && v->type == -RAY_STR;
     }
     if (a->type != RAY_LIST || (a->attrs & ATTR_QUOTED)) return false;
-    if (!query_inline_pure(a, 0)) return true;
+    if (!query_inline_pure(a, 0) || query_literal_whole_call(a, NULL, NULL)) return true;
     ray_t* v = query_spec_eval(a);
     bool text = !v || v->type == -RAY_STR;
     if (v) ray_release(v);

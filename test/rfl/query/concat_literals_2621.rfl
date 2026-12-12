@@ -31,13 +31,16 @@
 (at (select {r: (except [7 7 3] [9]) from: T where: (> i 1)}) 'r) -- [7 7 3]
 (at (select {r: (concat [7 7 3] [7 1]) from: T where: (> i 9)}) 'r) -- [7 7 3 7 1]
 (at (select {r: (concat [7 7 3] [7 1]) s: (count i) from: T where: (> i 1)}) 'r) -- [7 7 3 7 1]
-;; as long as the table: a column, read as rows
-(at (select {r: (sum (concat 1 [7 1 3])) from: T by: k}) 'r) -- [2 10]
-(at (select {r: (concat 1 [7 1 3]) from: T where: (> i 1)}) 'r) -- [1 1]
-;; two strings concat to one text value: unchanged
-(at (select {r: (first (concat "abc" "de")) from: T}) 'r) -- ["abcde"]
-;; over a table of no rows nothing of the vector is read
+;; as long as the table: the vector whole too, as the direct call makes
+;; it (#2679)
+(at (select {r: (sum (concat 1 [7 1 3])) from: T by: k}) 'r) -- [12 12]
+(at (select {r: (concat 1 [7 1 3]) from: T where: (> i 1)}) 'r) -- [1 7 1 3]
+;; two strings concat to the direct call's text, whose first is its
+;; first character (#2679)
+(at (select {r: (first (concat "abc" "de")) from: T}) 'r) -- ["a"]
+;; over a table of no rows it is the direct call's vector still, as a
+;; computed collection such as (til 3) is (#2679)
 (set E (select {i: i k: k from: T where: (> i 9)}))
-(at (select {r: (sum (concat [7 7 3] [7 1])) from: E}) 'r) -- [0]
+(at (select {r: (sum (concat [7 7 3] [7 1])) from: E}) 'r) -- [25]
 ;; an update keeps its answer
 (at (update {r: (sum (concat [7 7 3] [7 1])) from: T}) 'r) -- (at (update {r: (sum (GK [7 7 3] [7 1])) from: T}) 'r)
