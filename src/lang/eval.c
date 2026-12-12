@@ -5055,6 +5055,190 @@ ray_t* ray_cond_rows(ray_t* mask, ray_t* then_v, ray_t* else_v) {
     return r ? r : ray_error("oom", NULL);
 }
 
+/* A lambda written in a query is query text and runs on the tree walker
+ * (lambda_wants_compile); called directly, or by a name, it runs compiled.
+ * Compiled, an `if` whose condition is a boolean vector runs the rest of
+ * its chain in a window over the body's slots (OP_IFTREE), which takes
+ * back only the names that had a slot before that condition
+ * (ray_env_scope_sync): a `let` there of a name with none binds nothing
+ * past the `if`, and a read after it reaches the name's global.  The tree
+ * walker bound the name in the body's frame, so the lambda written in a
+ * query read the arm's value where its direct call read the global.
+ * g_tw_body and g_tw_depth: the body of the query lambda the tree walker
+ * runs and the scope depth of its frame (-1: none); g_tw_dos: the frames
+ * of the `do`s open in it above that one (ray_do_fn).  A vector `if`
+ * evaluated in that frame, or in such a `do`'s, drops after it the names a
+ * `let` in its later arms or tests bound there, when the compiled body
+ * gives them no slot before its condition: bound in none of those frames
+ * nor in the call frame (save to a column of the query's source table,
+ * which the compiled body reads there too; an alias of the query is
+ * bound), no `let` of the query's do of the name (ray_query_let_hoisted),
+ * no `let` of the name written before, and no form
+ * in the body that keeps such a name past a window (eval, times, a quoted
+ * let: a spill frame, #2081).  Any other name, or a body the scan cannot
+ * read, binds as before. */
+static _Thread_local ray_t* g_tw_body;
+static _Thread_local int32_t g_tw_depth = -1;
+static _Thread_local int32_t g_tw_dos;
+
+/* At most this many names a `let` in the arms binds: past it the scan
+ * bails and the body keeps its earlier reading (a test pins it). */
+enum { TW_NAMES = 8 };
+typedef struct {
+    ray_t** post;            /* the arms after the vector condition */
+    int64_t names[TW_NAMES];
+    int     nn;
+    uint32_t kept;           /* bit k: a let of names[k] is written before */
+    bool    found, bail;
+} tw_scan_t;
+
+static _Thread_local int64_t g_tw_let = -1, g_tw_fn, g_tw_quote, g_tw_eval, g_tw_times;
+
+/* The names a `let` binds in `e`, an arm or a later test, outside a
+ * lambda literal and a quoted form. */
+static void tw_arm_lets(ray_t* e, tw_scan_t* s, int depth) {
+    if (s->bail || !e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return;
+    if (depth > 64) { s->bail = true; return; }
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+        if (h->i64 == g_tw_fn || h->i64 == g_tw_quote) return;
+        if (h->i64 == g_tw_let && e->len == 3 && es[1] && es[1]->type == -RAY_SYM &&
+            !ray_sym_is_dotted(es[1]->i64)) {
+            int k = 0;
+            while (k < s->nn && s->names[k] != es[1]->i64) k++;
+            if (k == s->nn) {
+                if (s->nn == TW_NAMES) { s->bail = true; return; }
+                s->names[s->nn++] = es[1]->i64;
+            }
+        }
+    }
+    for (int64_t i = 0; i < e->len; i++) tw_arm_lets(es[i], s, depth + 1);
+}
+
+/* The body's text in the order the compiler reads it: a `let` of a name
+ * before the arms (s->post) gives it a slot there (kept); eval, times, or
+ * let anywhere but at the head of a form, keeps a name with none (bail). */
+static void tw_scan_body(ray_t* e, tw_scan_t* s, int depth) {
+    if (s->bail || !e) return;
+    if (depth > 64) { s->bail = true; return; }
+    if (e->type == -RAY_SYM) {
+        if (e->i64 == g_tw_eval || e->i64 == g_tw_times || (e->i64 == g_tw_let && (e->attrs & ATTR_QUOTED)))
+            s->bail = true;
+        return;
+    }
+    if (e->type != RAY_LIST || e->len < 1) return;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (!s->found && es[0] && es[0]->type == -RAY_SYM && es[0]->i64 == g_tw_let && e->len == 3 && es[1] &&
+        es[1]->type == -RAY_SYM)
+        for (int k = 0; k < s->nn; k++)
+            if (s->names[k] == es[1]->i64) s->kept |= 1u << k;
+    uintptr_t lo = (uintptr_t)es, hi = (uintptr_t)(es + e->len), at = (uintptr_t)s->post;
+    bool site = !s->found && lo <= at && at < hi;
+    for (int64_t i = 0; i < e->len && !s->bail; i++) {
+        if (site && es + i == s->post) s->found = true;
+        if (i > 0 && es[i] && es[i]->type == -RAY_SYM && es[i]->i64 == g_tw_let) { s->bail = true; return; }
+        tw_scan_body(es[i], s, depth + 1);
+    }
+}
+
+/* What the text alone says for the vector `if` whose later arms and tests
+ * are the `na` forms at `post` in the body `body`: the names a `let` in
+ * them binds, those of them a `let` written before the condition keeps
+ * (kept), and whether the body holds a form that keeps every such name
+ * (bail, or the `if` not found where the compiler reads it).  It depends
+ * on the text only, so it is kept per body and `if` (g_tw_cache): a body
+ * called once a group or a row is read once.  A lambda written in a query
+ * is made again for each call, its body a new list of the same forms, so
+ * an entry is keyed by those forms and holds them: no address in it names
+ * another text while it is kept, and the cache is emptied when a
+ * top-level evaluation starts and ends. */
+enum { TW_CACHE = 8, TW_BODY = 8 };
+typedef struct {
+    int64_t blen;            /* 0: the entry is empty */
+    ray_t* bx[TW_BODY];
+    ray_t** post;
+    int64_t na;
+    tw_scan_t s;
+} tw_cache_t;
+static _Thread_local tw_cache_t g_tw_cache[TW_CACHE];
+static _Thread_local int g_tw_cache_next;
+
+static void tw_cache_drop(tw_cache_t* c) {
+    int64_t n = c->blen;
+    c->blen = 0;
+    for (int64_t i = 0; i < n; i++) if (c->bx[i]) ray_release(c->bx[i]);
+}
+
+static void tw_cache_clear(void) {
+    for (int i = 0; i < TW_CACHE; i++) tw_cache_drop(&g_tw_cache[i]);
+    g_tw_cache_next = 0;
+}
+
+static void tw_scan_text(ray_t* body, ray_t** post, int64_t na, tw_scan_t* s) {
+    s->post = post; s->nn = 0; s->kept = 0; s->found = s->bail = false;
+    for (int64_t i = 0; i < na; i++) tw_arm_lets(post[i], s, 0);
+    if (s->bail || s->nn == 0) return;
+    ray_t** bs = (ray_t**)ray_data(body);
+    for (int64_t i = 0; i < body->len && !s->bail; i++) tw_scan_body(bs[i], s, 0);
+    if (!s->found) s->bail = true;
+}
+
+/* The text part for the `if` at `post`, from the cache when the body's
+ * forms and the `if` were read before. */
+static void tw_scan_cached(ray_t* body, ray_t** post, int64_t na, tw_scan_t* s) {
+    int64_t blen = body->len;
+    ray_t** bs = (ray_t**)ray_data(body);
+    if (blen < 1 || blen > TW_BODY) { tw_scan_text(body, post, na, s); return; }
+    for (int i = 0; i < TW_CACHE; i++) {
+        tw_cache_t* c = &g_tw_cache[i];
+        if (c->blen == blen && c->post == post && c->na == na &&
+            memcmp(c->bx, bs, (size_t)blen * sizeof(ray_t*)) == 0) {
+            *s = c->s;
+            return;
+        }
+    }
+    tw_cache_t* c = &g_tw_cache[g_tw_cache_next];
+    g_tw_cache_next = (g_tw_cache_next + 1) % TW_CACHE;
+    tw_cache_drop(c);
+    tw_scan_text(body, post, na, &c->s);
+    for (int64_t i = 0; i < blen; i++) { c->bx[i] = bs[i]; if (bs[i]) ray_retain(bs[i]); }
+    c->post = post;
+    c->na = na;
+    c->blen = blen;
+    *s = c->s;
+}
+
+/* The names to drop after the vector `if` whose later arms and tests are
+ * the `na` forms at `post`, evaluated in the frame at depth `at` (the
+ * body's at g_tw_depth, or a `do`'s above it): s->nn of them in s->names,
+ * none when any is in doubt. */
+static __attribute__((noinline, cold)) void tw_drop_names(ray_t** post, int64_t na, int32_t at, tw_scan_t* s) {
+    if (g_tw_let < 0) {
+        g_tw_fn = ray_sym_intern("fn", 2);
+        g_tw_quote = ray_sym_intern("quote", 5);
+        g_tw_eval = ray_sym_intern("eval", 4);
+        g_tw_times = ray_sym_intern("times", 5);
+        g_tw_let = ray_sym_intern("let", 3);
+    }
+    tw_scan_cached(g_tw_body, post, na, s);
+    if (s->bail) { s->nn = 0; return; }
+    /* bound before: a parameter, an earlier let, a capture, an alias or
+     * a `let` of the query (its do's, hoisted); a column of the source
+     * table the call frame holds is read again after the `if`, as by the
+     * compiled body; a `let` written before the condition keeps a slot */
+    int keep = 0;
+    for (int k = 0; k < s->nn; k++) {
+        if (s->kept >> k & 1) continue;
+        bool bound = false;
+        for (int32_t d = at - 1; d >= g_tw_depth - 2 && !bound; d--)
+            bound = ray_env_frame_binds_local(d, s->names[k]);
+        if (!bound) bound = ray_query_let_hoisted(g_tw_body, s->names[k]);
+        if (!bound) s->names[keep++] = s->names[k];
+    }
+    s->nn = keep;
+}
+
 /* The `if` after its argument count is checked.  rowif: the per-row pass
  * has `if`s with an arm of the wrong length registered (#1991), asked
  * before the arm a row takes is evaluated; the plain instance has no
@@ -5079,13 +5263,27 @@ ray_t* cond_body(ray_t** args, int64_t n, bool rowif) {
                 ray_release(cond);
                 return ray_error("domain", "if: a boolean-vector condition needs an else arm");
             }
+            /* in the frame of a query lambda's body: the names its arms
+             * bind with no slot compiled go after it (g_tw_body); an `if`
+             * in its arms is this one's */
+            int32_t tw_at = g_tw_depth, tw_in = tw_at + g_tw_dos;
+            tw_scan_t tws;
+            tws.nn = 0;
+            if (RAY_UNLIKELY(tw_at >= 0) && ray_env_scope_depth() == tw_in) {
+                tw_drop_names(args + i + 1, n - i - 1, tw_in, &tws);
+                g_tw_depth = -1;
+            }
             /* the choice is per row: its value is of the rows when the
              * condition or an arm is (#2347) */
             int8_t rows = g_eval_rows;
             ray_t* tv = ray_eval(args[i + 1]);
             rows = rows_join(rows, g_eval_rows);
             if (tv && !RAY_IS_ERR(tv) && ray_is_lazy(tv)) tv = ray_lazy_materialize(tv);
-            if (!tv || RAY_IS_ERR(tv)) { ray_release(cond); return tv ? tv : ray_error("oom", NULL); }
+            if (!tv || RAY_IS_ERR(tv)) {
+                g_tw_depth = tw_at;
+                ray_release(cond);
+                return tv ? tv : ray_error("oom", NULL);
+            }
             ray_t* ev = (n - i - 2 == 1) ? ray_eval(args[i + 2])
                                             : ray_cond_fn(args + i + 2, n - i - 2);
             rows = rows_join(rows, g_eval_rows);
@@ -5096,6 +5294,8 @@ ray_t* cond_body(ray_t** args, int64_t n, bool rowif) {
             ray_release(tv);
             if (ev && !RAY_IS_ERR(ev)) ray_release(ev);
             g_eval_rows = rows;
+            g_tw_depth = tw_at;
+            for (int k = 0; k < tws.nn; k++) (void)ray_env_set_local_rows(tws.names[k], NULL, 0);
             return out;
         }
         /* A non-boolean vector condition is still tested whole: the
@@ -5176,6 +5376,10 @@ void ray_cond_rowif_hook(bool on) {
 ray_t* ray_do_fn(ray_t** args, int64_t n) {
     if (n == 0) return make_i64(0);
     if (ray_env_push_scope() != RAY_OK) return ray_env_scope_limit();
+    /* in the frame of a query lambda's body, or of a `do` open in it: its
+     * frame is one of them (g_tw_body) */
+    bool tw = RAY_UNLIKELY(g_tw_depth >= 0) && ray_env_scope_depth() == g_tw_depth + g_tw_dos + 1;
+    g_tw_dos += tw;
     ray_t* result = NULL;
     for (int64_t i = 0; i < n; i++) {
         if (result) {
@@ -5183,10 +5387,12 @@ ray_t* ray_do_fn(ray_t** args, int64_t n) {
         }
         result = ray_eval(args[i]);
         if (RAY_IS_ERR(result)) {
+            g_tw_dos -= tw;
             ray_env_pop_scope();
             return result;
         }
     }
+    g_tw_dos -= tw;
     ray_env_pop_scope();
     return result;
 }
@@ -6028,6 +6234,14 @@ static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
     int64_t body_count = ray_len(body);
     ray_t** body_exprs = (ray_t**)ray_data(body);
     ray_t* result = NULL;
+    /* a query lambda's body: a vector `if` in its frame binds as compiled
+     * (g_tw_body) */
+    ray_t* tw_body = g_tw_body;
+    int32_t tw_depth = g_tw_depth, tw_dos = g_tw_dos;
+    bool tw = LAMBDA_CAPQ(lambda) && body->type == RAY_LIST;
+    g_tw_body = tw ? body : NULL;
+    g_tw_depth = tw ? ray_env_scope_depth() : -1;
+    g_tw_dos = 0;
     __VM->lambda_depth++;
     for (int64_t i = 0; i < body_count; i++) {
         if (result) ray_release(result);
@@ -6040,12 +6254,18 @@ static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
                 g_eval_rows = -1;
                 break;
             }
+            g_tw_body = tw_body;
+            g_tw_depth = tw_depth;
+            g_tw_dos = tw_dos;
             __VM->lambda_depth--;
             ray_env_pop_scope();
             if (call_frame) ray_env_pop_scope();
             return result;
         }
     }
+    g_tw_body = tw_body;
+    g_tw_depth = tw_depth;
+    g_tw_dos = tw_dos;
     __VM->lambda_depth--;
     if (out_rows) *out_rows = g_eval_rows;   /* the body's last value's provenance */
 
@@ -8828,6 +9048,7 @@ ray_err_t ray_lang_init(void) {
 void ray_lang_destroy(void) {
     if (__VM && __VM->raise_val) { ray_release(__VM->raise_val); __VM->raise_val = NULL; }
     closure_tmpl_reset();
+    tw_cache_clear();
     ray_callprof_destroy();
     /* Reset global Datalog rule storage */
     ray_dl_reset_rules();
@@ -8965,6 +9186,7 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
 
     if (__VM->eval_depth == 0) {
         affine_sum_cache_clear();
+        tw_cache_clear();
         /* Scope the parallelism counters to THIS top-level query.  The
          * slots are process-cumulative otherwise, so a serial op would
          * inherit the worker count of whatever ran before it (e.g. table
@@ -9541,6 +9763,7 @@ out:
         /* Release pins before a final progress callback can start more work,
          * and before a caller is allowed to destroy its runtime. */
         affine_sum_cache_clear();
+        tw_cache_clear();
         /* a pool worker's own VM (pmap, #1248) ends no progress: the bar
          * is the dispatching thread's */
         if (!ray_pool_on_worker()) ray_progress_end();

@@ -2473,6 +2473,28 @@ ray_t* ray_env_frame_value(int32_t d, int64_t sym_id) {
     return NULL;
 }
 
+bool ray_env_frame_binds_local(int32_t d, int64_t sym_id) {
+    if (!__VM || d < __VM->scope_base || d >= __VM->scope_depth) return false;
+    ray_scope_frame_t* f = &__VM->scope_stack[d];
+    for (int32_t i = 0; i < f->count; i++)
+        if (f->keys[i] == sym_id) {
+            if (!f->vals[i] || (f->kind == RAY_SCOPE_CALL && f->table && i >= f->table_from)) return false;
+            /* a capture of a query's binding is a column of the query
+             * only when the source table has one of that name and the
+             * capture holds it: the column itself, or a group's or a
+             * row's part of it.  An alias or a local of the query, as
+             * long as the table, is a caller's local. */
+            if (i < 64 && ((f->colcap >> i) & 1)) {
+                ray_t* v = f->vals[i];
+                ray_t* col = f->table && f->table->type == RAY_TABLE ? ray_table_slot(f->table, sym_id) : NULL;
+                return !(col && (v == col || v->type < 0 || (ray_is_vec(v) && (v->attrs & RAY_ATTR_SLICE) && v->slice_parent == col) ||
+                                 ray_len(v) != ray_len(col)));
+            }
+            return true;
+        }
+    return false;
+}
+
 void ray_env_pop_scope(void) {
     if (__VM->scope_depth <= 0) return;
     env_frames_moved();

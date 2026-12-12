@@ -2489,9 +2489,12 @@ enum { QH_DO = 1, QH_RUN, QH_IFCOL, QH_HA, QH_BY_KEY,
        QH_AD = 7,
        /* the value of a lambda's parameter or a `let` a segment of a
         * dotted name past the first is named like (#2567) */
-       QH_SEG = 8 };
+       QH_SEG = 8,
+       /* the lambdas a query's `do` writes in its last form, each with
+        * the names of the do's `let`s it may read (hoist_note_fns) */
+       QH_LETS = 9 };
 #define QH_SPAN ((int64_t)1 << 24)
-_Static_assert((QH_SEG + 1) * QH_SPAN <= RAY_SYM_PRIVATE_HI - RAY_SYM_PRIVATE_LO,
+_Static_assert((QH_LETS + 1) * QH_SPAN <= RAY_SYM_PRIVATE_HI - RAY_SYM_PRIVATE_LO,
                "the hidden kinds' ranges stay inside the private ids");
 static inline int64_t query_hidden_id(int kind, int64_t k) {
     return ray_sym_private((int64_t)kind * QH_SPAN + (k & (QH_SPAN - 1)));
@@ -35561,6 +35564,9 @@ typedef struct {
     /* only the segments past the first of dotted names are renamed, and
      * no lambda written in place is entered (query_frame_segs) */
     bool segs_only;
+    /* when set, each lambda literal written, with the names it may read
+     * renamed on entry, as the list (literal names) appended to *fns */
+    ray_t** fns;
 } hoist_ren_t;
 
 /* The name an entry renames reads: itself, or a dotted name's first
@@ -35778,6 +35784,7 @@ static ray_t* hoist_rename(ray_t* e, hoist_ren_t r, int depth) {
     r.head = false;
     int64_t from = 0;
     if (r.segs_only && hoist_is_head(h, "fn", 2)) { ray_retain(e); return e; }
+    ray_t* fn_names = NULL;
     if (hoist_is_head(h, "fn", 2) && e->len >= 2) {
         /* the parameters are the lambda's own */
         ray_t* ps = es[1];
@@ -35789,11 +35796,19 @@ static ray_t* hoist_rename(ray_t* e, hoist_ren_t r, int depth) {
                 if (p && p->type == -RAY_SYM) hoist_ren_drop(&r, p->i64);
             }
         from = 2;
+        /* the do's names the body may read, as the lambda is entered */
+        if (r.fns && r.n > 0 && e->len > 2) {
+            fn_names = ray_sym_vec_new(RAY_SYM_W64, r.n);
+            if (!fn_names || RAY_IS_ERR(fn_names)) return fn_names ? fn_names : ray_error("oom", NULL);
+            int64_t* ids = (int64_t*)ray_data(fn_names);
+            for (int k = 0; k < r.n; k++)
+                if (!ray_sym_is_dotted(r.from[k])) ids[fn_names->len++] = r.from[k];
+        }
     }
     bool binder = (hoist_is_head(h, "let", 3) || hoist_is_head(h, "set", 3)) && e->len == 3 &&
                   es[1]->type == -RAY_SYM;
     ray_t* out = ray_list_new((int32_t)e->len);
-    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    if (!out || RAY_IS_ERR(out)) { if (fn_names) ray_release(fn_names); return out ? out : ray_error("oom", NULL); }
     for (int64_t i = 0; i < e->len; i++) {
         ray_t* s;
         if (i < from || (binder && i == 1)) { ray_retain(es[i]); s = es[i]; }
@@ -35804,10 +35819,10 @@ static ray_t* hoist_rename(ray_t* e, hoist_ren_t r, int depth) {
             s = hoist_rename(es[0], r, depth + 1);
             r.head = false;
         } else s = hoist_rename(es[i], r, depth + 1);
-        if (!s || RAY_IS_ERR(s)) { ray_release(out); return s ? s : ray_error("oom", NULL); }
+        if (!s || RAY_IS_ERR(s)) { ray_release(out); if (fn_names) ray_release(fn_names); return s ? s : ray_error("oom", NULL); }
         ray_t* nx = ray_list_append(out, s);
         ray_release(s);
-        if (!nx || RAY_IS_ERR(nx)) { ray_release(out); return nx ? nx : ray_error("oom", NULL); }
+        if (!nx || RAY_IS_ERR(nx)) { ray_release(out); if (fn_names) ray_release(fn_names); return nx ? nx : ray_error("oom", NULL); }
         out = nx;
         /* a form that binds a name again: the forms after it read that */
         if (i > 0 && r.n) {
@@ -35817,6 +35832,24 @@ static ray_t* hoist_rename(ray_t* e, hoist_ren_t r, int depth) {
         }
     }
     out->attrs = e->attrs;
+    if (fn_names) {
+        /* (literal names), kept by the do (hoist_note_fns) */
+        ray_t* err = NULL;
+        if (fn_names->len) {
+            ray_t* ent = ray_list_new(2);
+            if (ent && !RAY_IS_ERR(ent)) ent = ray_list_append_take(ent, out);
+            if (ent && !RAY_IS_ERR(ent)) ent = ray_list_append_take(ent, fn_names);
+            if (ent && !RAY_IS_ERR(ent)) {
+                ray_t* l = *r.fns ? *r.fns : ray_list_new(1);
+                if (l && !RAY_IS_ERR(l)) l = ray_list_append_take(l, ent);
+                *r.fns = l && !RAY_IS_ERR(l) ? l : NULL;
+                if (!*r.fns) err = l ? l : ray_error("oom", NULL);
+                ray_release(ent);
+            } else err = ent ? ent : ray_error("oom", NULL);
+        }
+        ray_release(fn_names);
+        if (err) { ray_release(out); return err; }
+    }
     return out;
 }
 
@@ -36916,6 +36949,50 @@ static bool hoist_dotted_is_head(ray_t* e, int64_t id, int depth) {
     return false;
 }
 
+/* The lambdas the last form of a `do` hoist_do_expr hoists writes, each
+ * with the names of the do's `let`s it may read (`fns`: a list of
+ * (literal names)), noted in the verb's scope beside their hidden names.
+ * Such a lambda reads a name its own `let` binds again as written, not
+ * under its hidden name (hoist_rename): one it binds in an arm of an `if`
+ * on the rows keeps that value past the `if` (ray_query_let_hoisted), as
+ * its direct call keeps a capture of the do's local.  NULL, or the error. */
+static ray_t* hoist_note_fns(ray_t* fns) {
+    int64_t key = query_hidden_id(QH_LETS, 0);
+    int32_t top = ray_env_scope_depth() - 1;
+    ray_t* prev = top >= 0 ? ray_env_frame_value(top, key) : NULL;
+    int64_t np = prev && prev->type == RAY_LIST ? prev->len : 0;
+    ray_t* v = ray_list_new((int32_t)(np + fns->len));
+    for (int64_t i = 0; i < np + fns->len && v && !RAY_IS_ERR(v); i++)
+        v = ray_list_append_take(v, i < np ? ((ray_t**)ray_data(prev))[i] : ((ray_t**)ray_data(fns))[i - np]);
+    if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
+    ray_err_t be = ray_env_set_local_rows(key, v, 0);
+    ray_release(v);
+    return be == RAY_OK ? NULL
+                        : ray_error(ray_err_code_str(be), "do: cannot bind a hoisted local (%s)", ray_err_code_str(be));
+}
+
+bool ray_query_let_hoisted(ray_t* body, int64_t sym) {
+    if (!body || body->type != RAY_LIST || body->len < 1) return false;
+    ray_t* first = ((ray_t**)ray_data(body))[0];
+    int64_t key = query_hidden_id(QH_LETS, 0);
+    for (int32_t d = ray_env_scope_depth() - 1; d >= 0; d--) {
+        ray_t* v = ray_env_frame_value(d, key);
+        if (!v || v->type != RAY_LIST) continue;
+        for (int64_t j = 0; j < v->len; j++) {
+            ray_t* ent = ((ray_t**)ray_data(v))[j];
+            if (!ent || ent->type != RAY_LIST || ent->len != 2) continue;
+            ray_t* lit = ((ray_t**)ray_data(ent))[0];
+            ray_t* nm = ((ray_t**)ray_data(ent))[1];   /* not-a-table */
+            if (!lit || lit->type != RAY_LIST || lit->len != body->len + 2 || ((ray_t**)ray_data(lit))[2] != first ||
+                !nm || nm->type != RAY_SYM)
+                continue;
+            for (int64_t i = 0; i < nm->len; i++)
+                if (ray_read_sym(ray_data(nm), i, RAY_SYM, nm->attrs) == sym) return true;
+        }
+    }
+    return false;
+}
+
 /* `e` with each multi-form `do` on its always-evaluated paths replaced by
  * its last form, the earlier forms evaluated once over the clause's rows and
  * their `let`s bound under hidden names in the innermost scope (the one the
@@ -37050,7 +37127,14 @@ static ray_t* hoist_do_expr(ray_t* e, hoist_ctx_t* c, int depth) {
         }
         for (int k = 0; k < nb; k++) if (bv[k]) ray_release(bv[k]);
         if (err) return err;
+        ray_t* fns = NULL;
+        ren.fns = &fns;
         ray_t* last = hoist_rename(es[e->len - 1], ren, 0);
+        if (last && !RAY_IS_ERR(last) && fns) {
+            ray_t* ne = hoist_note_fns(fns);
+            if (ne) { ray_release(last); last = ne; }
+        }
+        if (fns) ray_release(fns);
         if (!last || RAY_IS_ERR(last)) return last ? last : ray_error("oom", NULL);
         ray_t* out = hoist_do_expr(last, c, depth + 1);
         ray_release(last);
