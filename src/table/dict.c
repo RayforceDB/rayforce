@@ -25,7 +25,7 @@
 #include "dict.h"
 #include "table.h"
 #include "table/sym.h"
-#include "table/domain.h"   /* a symbol file key's text length, uninterned */
+#include "table/domain.h"   /* raw reads of a symbol file's strings; a key's text length, uninterned */
 #include "mem/heap.h"      /* ray_alloc_zeroed */
 #include "lang/internal.h"   /* atom_eq for RAY_LIST key compares */
 #include "ops/idxop.h"       /* ray_index_find_atom: keyed lookup via an attached hash */
@@ -667,6 +667,13 @@ static ray_t* dict_write_at(ray_t* d, ray_t* key_atom, ray_t* val, int64_t idx) 
     if (kv->type == RAY_SYM && key_atom->type == -RAY_SYM) {
         kid = key_atom->i64;
         ksrc = &kid;
+        if (!ray_sym_fits(kv->attrs, kid)) {
+            /* narrow keys a new symbol does not fit: widened first, before
+             * anything is written */
+            nk = ray_sym_vec_runtime_copy(kv);
+            if (RAY_IS_ERR(nk)) return nk;
+            kv = nk;
+        }
     } else if (kv->type == RAY_STR && key_atom->type == -RAY_STR) {
         ksrc = key_atom;   /* appended by ray_str_vec_append below */
     } else if (kv->type == RAY_GUID && key_atom->type == -RAY_GUID) {
@@ -777,6 +784,62 @@ static ray_t* dict_keys_to_runtime_in(ray_t* d) {
     ray_release(k0);
     sl[0] = rk;
     return NULL;
+}
+/* --------------------------------------------------------------------------
+ * ray_sym_vec_runtime_copy — a SYM vector as a new W64 vector of runtime
+ * ids, the same symbols: one over a file's vocabulary read through it, a
+ * narrow runtime one widened (a symbol past its width then fits).
+ *
+ * A vector covering most of its vocabulary goes through the vocabulary's
+ * runtime lookup table (every symbol interned once, kept with the
+ * vocabulary).  A smaller one reads its cells' strings from the file
+ * directly (no atom per position, no lock) and interns only those: a few
+ * cells of a large vocabulary cost what they hold, not the vocabulary.
+ * Nulls stay null.  Borrows v; an owned vector or error.
+ * -------------------------------------------------------------------------- */
+
+ray_t* ray_sym_vec_runtime_copy(ray_t* v) {
+    struct ray_sym_domain_s* dom = ray_sym_vec_domain(v);
+    ray_t* nv = ray_sym_vec_new(RAY_SYM_W64, v->len);
+    if (!nv || RAY_IS_ERR(nv)) return nv ? nv : ray_error("oom", NULL);
+    int64_t* out = (int64_t*)ray_data(nv);
+    int64_t cnt = dom == ray_sym_runtime_domain() ? 0 : ray_sym_domain_count(dom);
+    if (dom == ray_sym_runtime_domain()) {
+        for (int64_t r = 0; r < v->len; r++)
+            out[r] = ray_read_sym(ray_data(v), r, RAY_SYM, v->attrs);
+    } else if (v->len >= cnt / 2) {
+        const int64_t* lut = ray_sym_domain_runtime_lut(dom);
+        if (!lut) { ray_release(nv); return ray_error("oom", NULL); }
+        for (int64_t r = 0; r < v->len; r++) {
+            int64_t p = ray_read_sym(ray_data(v), r, RAY_SYM, v->attrs);
+            out[r] = (p >= 0 && p < cnt) ? lut[p] : 0;
+        }
+    } else {
+        ray_sym_domain_raw_t raw;
+        bool pinned = ray_sym_domain_raw_pin(dom, &raw);
+        for (int64_t r = 0; r < v->len; r++) {
+            int64_t p = ray_read_sym(ray_data(v), r, RAY_SYM, v->attrs);
+            const char* sp = NULL;
+            size_t sl = 0;
+            if (p > 0 && pinned && p < raw.count) {
+                sp = ray_sym_domain_raw_str(&raw, p, &sl);
+            } else if (p > 0) {   /* a position the file does not hold */
+                ray_t* a = ray_sym_domain_str(dom, p);
+                if (a) { sp = ray_str_ptr(a); sl = ray_str_len(a); }
+            }
+            int64_t id = sp ? ray_sym_intern(sp, sl) : 0;
+            if (id < 0) {
+                if (pinned) ray_sym_domain_raw_unpin(dom);
+                ray_release(nv);
+                return ray_error("oom", NULL);
+            }
+            out[r] = id;
+        }
+        if (pinned) ray_sym_domain_raw_unpin(dom);
+    }
+    nv->len = v->len;
+    if (v->attrs & RAY_ATTR_HAS_NULLS) nv->attrs |= RAY_ATTR_HAS_NULLS;
+    return nv;
 }
 
 /* --------------------------------------------------------------------------
