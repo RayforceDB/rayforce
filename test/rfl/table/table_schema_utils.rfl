@@ -25,6 +25,80 @@
 
 (set K2 (xkey Tsu [sym id]))
 (at (at K2 (list 'C 3)) 'price) -- 30
+
+;; one key column: its typed vector is the dict's keys, found by value;
+;; a vector of keys is one batch, a missing key 0Nl
+(identical (key K1) [1 2 3 4]) -- true
+(identical (key (xkey Tsu 'sym)) ['A 'B 'C 'D]) -- true
+(at (at (xkey Tsu 'sym) 'C) 'qty) -- 300
+(set Kb (at K1 [4 1 9]))
+(at (at Kb 0) 'price) -- 40
+(at (at Kb 1) 'price) -- 10
+(at Kb 2) -- 0Nl
+(set Kbig (xkey (table [id v] (list (* 3 (til 5000)) (til 5000))) 'id))
+(at (at Kbig 14997) 'v) -- 4999
+(set Kb (at Kbig [0 3 4 14997]))
+(map (fn [i] (at (at Kb i) 'v)) [0 1 3]) -- [0 1 4999]
+(at Kb 2) -- 0Nl
+;; a key column read from a symbol file: the keys are the symbols' runtime ids
+(.sys.exec "rm -rf /tmp/rfl_table_schema_xkey") -- 0
+(.db.splayed.set "/tmp/rfl_table_schema_xkey/t/" Tsu)
+(set Ksp (xkey (.db.splayed.get "/tmp/rfl_table_schema_xkey/t/") 'sym))
+(at (at Ksp 'C) 'qty) -- 300
+(set Kb (at Ksp ['D 'A 'Z]))
+(map (fn [i] (at (at Kb i) 'id)) [0 1]) -- [4 1]
+(at Kb 2) -- 0Nl
+(key Ksp) -- ['A 'B 'C 'D]
+(.sys.exec "rm -rf /tmp/rfl_table_schema_xkey") -- 0
+;; LIST keys (xgroup's boxed cells, composite keys): a vector of atoms
+;; probes them through one hashed set (past a few probes), equal as atom_eq
+;; and the scalar lookup have it (numbers across types, durations against
+;; numbers)
+(set Lg (xgroup (table [k v] (list (concat [5 1 2] (til 100)) (til 103))) 'k))
+(set Lp (fn [G ks] (identical (at G ks) (map (fn [i] (at G (at ks i))) (til (count ks))))))
+(Lp Lg (til 120)) -- true
+(Lp Lg [1.0 2.5 2.0 99.0]) -- true
+(Lp Lg (/ (as 'F64 (til 80)) 2.0)) -- true
+(at (at (at Lg [5 2 100]) 0) 'v) -- [0 8]
+(at (at (at Lg [5 2 100]) 1) 'v) -- [2 5]
+(at (at Lg [5 2 100]) 2) -- 0Nl
+(at (at (at Lg [1.0]) 0) 'v) -- [1 4]
+(Lp Lg (concat [0D00:00:00.000000002 0D00:00:00.000000005 0D00:00:00.000000500] (as 'TIMESPAN (til 40)))) -- true
+;; atom_eq is not transitive past 2^53: both keys equal the float, the first wins
+(set Lb (xgroup (table [k v] (list (concat [9007199254740993 9007199254740992] (til 100)) (til 102))) 'k))
+(Lp Lb (concat [9007199254740992.0] (as 'F64 (til 40)))) -- true
+(Lp Lb (concat [9007199254740993 9007199254740992] (til 40))) -- true
+(at (at (at Lb (concat [9007199254740992.0] (as 'F64 (til 40)))) 0) 'v) -- [0]
+(set Ls (xgroup (table [k v] (list (as 'TIMESPAN (* 1000000000 (% (til 200) 100))) (til 200))) 'k))
+(Lp Ls (concat [2000000000 3 99000000000] (* 1000000000 (til 40)))) -- true
+(Lp Ls (concat [0D00:00:05 0D00:00:00.000000007] (as 'TIMESPAN (til 40)))) -- true
+(at (at (at Ls (concat [2000000000] (til 40))) 0) 'v) -- [2 102]
+(set Ly (xgroup (table [k v] (list (as 'SYM (map (fn [i] (concat "y" (as 'STR i))) (% (til 300) 150))) (til 300))) 'k))
+(Lp Ly (concat ['y3 'y149 'y0 'zz] (as 'SYM (map (fn [i] (concat "y" (as 'STR i))) (til 40))))) -- true
+(at Ly ['zz 'yy]) -- (list 0Nl 0Nl)
+(at K2 ['C 'D]) -- (list 0Nl 0Nl)
+;; typed keys answer probes of another numeric type as the boxed keys did
+(set K32 (xkey (table [id v] (list (as 'I32 [1 2 3]) [10 20 30])) 'id))
+(at (at K32 2) 'v) -- 20
+(map (fn [r] (at r 'v)) (at K32 [1 3])) -- [10 30]
+(at (at (xkey (table [id v] (list (as 'I16 [1 2]) [10 20])) 'id) 2) 'v) -- 20
+(at (at (xkey (table [id v] (list (as 'U8 [1 2]) [10 20])) 'id) 2) 'v) -- 20
+(at (at (xkey (table [id v] (list (as 'TIMESPAN [1 2]) [10 20])) 'id) 2) 'v) -- 20
+(set KI (xkey (table [id v] (list [1 0Nl 3] [10 20 30])) 'id))
+(at (at KI (as 'I32 3)) 'v) -- 30
+(map (fn [r] (at r 'v)) (at KI (as 'I32 [1 3]))) -- [10 30]
+(at (at KI (as 'I32 0Nl)) 'v) -- 20
+(at (at KI 3.0) 'v) -- 30
+(at KI 3.5) -- 0Nl
+(at (at (xkey (table [id v] (list [1.0 2.5] [10 20])) 'id) 1) 'v) -- 10
+;; alter set: a key equal to an existing one under another numeric type
+;; replaces it; a new key the typed keys cannot hold is a type error
+(set KA2 (xkey (table [id v] (list [1 2] [3 4])) 'id))
+(alter 'KA2 set 2.0 (dict [v] [9]))
+(count KA2) -- 2
+(at (at KA2 2) 'v) -- 9
+(alter 'KA2 set 5.5 (dict [v] [9])) !- type
+(alter 'KA2 set 'x (dict [v] [9])) !- type
 (xkey Tsu 'missing) !- domain
 (xkey Tsu (list)) !- domain
 
