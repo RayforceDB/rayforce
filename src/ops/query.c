@@ -1938,6 +1938,10 @@ static inline __attribute__((always_inline)) bool concat_type_own_name(int64_t i
     }
     return id == g_ct_concat_id || id == g_ct_type_id;
 }
+/* Is `id` the name concat itself (the same once-per-epoch intern)? */
+static inline __attribute__((always_inline)) bool concat_own_name(int64_t id) {
+    return concat_type_own_name(id) && id == g_ct_concat_id;
+}
 
 /* Is `a` a name of a column of `tbl`, read from the schema's ids: an
  * operand that reads the rows, the usual one, so a call of concat or type
@@ -9817,12 +9821,15 @@ static int expr_contains_agg_form(ray_t* expr) {
 /* Collection concat changes row counts; text concat is still row-wise.
  * Compile only the concat subtree to distinguish them without evaluating
  * user functions. Without a table, conservatively decline the shortcut. */
+static bool expr_calls_concat_any(ray_t* e, ray_t* tbl);
+static bool head_holds_concat(ray_t* h, ray_t* tbl);
 static bool expr_has_collection_concat(ray_t* expr, ray_t* tbl) {
     if (!expr || expr->type != RAY_LIST || (expr->attrs & ATTR_QUOTED) || !expr->len)
         return false;
     ray_t** elems = ray_data(expr);
     int64_t name = elems[0]->type == -RAY_SYM ? elems[0]->i64 : -1;
-    bool concat = name == ray_sym_intern("concat", 6);
+    /* concat by its own name, or by a name that holds it (#2724) */
+    bool concat = name == ray_sym_intern("concat", 6) || (name >= 0 && head_holds_concat(elems[0], tbl));
     ray_t* fn = name >= 0 ? ray_env_get(name) : NULL;
     bool helper = fn && fn->type == RAY_LAMBDA;
     if (concat || helper) {
@@ -9849,7 +9856,7 @@ static bool expr_has_collection_concat(ray_t* expr, ray_t* tbl) {
             for (int64_t i = 1; i < expanded->len && !collection; i++)
                 collection = expr_has_collection_concat(ex[i], tbl);
         } else {
-            collection = expr_contains_call_named(expanded, "concat", 6) &&
+            collection = expr_calls_concat_any(expanded, tbl) &&
                          expr_has_collection_concat(expanded, tbl);
         }
         ray_release(expanded);
@@ -13497,6 +13504,32 @@ static bool hoist_output_per_group(ray_t* e, ray_t* tbl);
 static bool expr_tests_rows_in_rows(ray_t* e, ray_t* tbl);
 static bool helper_tests_rows_in_rows(ray_t* e, ray_t* tbl);
 static bool expr_helper_calls_test_rows(ray_t* e, ray_t* tbl, int depth);
+/* Is the call head `h` a name other than concat's own that holds concat
+ * (a global alias, a let, a parameter), which no column of `tbl` hides
+ * (#2728: such a column keeps its route)?  The binding is read first: a
+ * head that holds anything else is left without the schema walk. */
+static bool head_holds_concat(ray_t* h, ray_t* tbl) {
+    return h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) &&
+           head_is_builtin_binary(ray_env_get_head(h->i64), (ray_binary_fn)ray_concat_fn) &&
+           !(tbl && query_head_col_hides(tbl, h->i64));
+}
+/* Does `e` call concat: by its own name, as before, or by any name that
+ * holds it (#2724)?  Every spelling answers as the own name. */
+static bool expr_calls_concat(ray_t* e, ray_t* tbl) {
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (h && h->type == -RAY_SYM) {
+        if (concat_own_name(h->i64)) return true;
+        if (!(e->attrs & ATTR_QUOTED) && head_holds_concat(h, tbl)) return true;
+    }
+    for (int64_t i = 0; i < e->len; i++)
+        if (es[i] && es[i]->type == RAY_LIST && es[i]->len && expr_calls_concat(es[i], tbl)) return true;
+    return false;
+}
+static inline bool expr_calls_concat_any(ray_t* e, ray_t* tbl) {
+    return e && e->type == RAY_LIST && e->len && expr_calls_concat(e, tbl);
+}
+
 static bool agg_input_needs_group_eval(ray_t* arg, ray_t* tbl, bool collections) {
     if (!arg) return false;
     /* a do each group evaluates, its lets bound from the group's rows:
@@ -13533,7 +13566,7 @@ static bool agg_input_needs_group_eval(ray_t* arg, ray_t* tbl, bool collections)
         } else if (query_expr_has_helper(arg) && in_lambda_body_in(arg, tbl, true) &&
                    (helper_tests_rows_in_rows(arg, tbl) || expr_helper_calls_test_rows(arg, tbl, 0))) {
             return true;   /* a helper given columns calls (in x w) with them */
-        } else if (!expr_contains_call_named(arg, "concat", 6) && !query_expr_has_helper(arg)) {
+        } else if (!expr_calls_concat_any(arg, tbl) && !query_expr_has_helper(arg)) {
             if (expr_refs_row_column(arg, tbl)) return false;
             if (!collections && !expr_reads_no_column(arg, tbl)) return false;
         }

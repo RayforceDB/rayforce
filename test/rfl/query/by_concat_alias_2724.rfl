@@ -1,0 +1,37 @@
+;; Under by:, concat called by a name that holds it (a global alias, a let,
+;; a parameter) answers as concat by its own name and as the direct call
+;; over each group's rows: both operands, not the first alone (#2724).  A
+;; column named like the alias keeps its route (#2728).
+(set T (table [g x w] (list [1 1 1 2 2 2] [1 2 3 1 2 3] [1 1 1 3 3 3])))
+(set GC concat)
+(set per (fn [f] (map (fn [k] (f (at (select {from: T where: (== g k)}) 'x) (at (select {from: T where: (== g k)}) 'w))) [1 2])))
+
+;; the issue's rows
+(at (select {s: (sum (GC x w)) from: T by: g}) 's) -- [9 15]
+(at (select {s: (sum (GC x w)) from: T by: g}) 's) -- (at (select {s: (sum (concat x w)) from: T by: g}) 's)
+(at (select {s: (sum (GC x w)) from: T by: g}) 's) -- (per (fn [a b] (sum (concat a b))))
+(at (select {s: (count (GC x w)) from: T by: g}) 's) -- [6 6]
+(at (select {s: (sum (GC w x)) from: T by: g}) 's) -- [9 15]
+(at (select {s: (sum (GC x 1)) from: T by: g}) 's) -- [7 7]
+(at (select {s: (sum (GC 1 w)) from: T by: g}) 's) -- [4 10]
+(at (select {s: (sum (GC x [1 3])) from: T by: g}) 's) -- [10 10]
+(at (select {s: (sum (GC [1 3] w)) from: T by: g}) 's) -- [7 13]
+(at (select {s: (sum (GC x x)) from: T by: g}) 's) -- [12 12]
+(at (select {s: (sum (GC x w)) from: T by: g where: (> x 1)}) 's) -- [7 11]
+(at (select {s: (avg (GC x w)) from: T by: g}) 's) -- [1.5 2.5]
+(at (select {s: (avg (GC x w)) from: T by: g}) 's) -- (per (fn [a b] (avg (concat a b))))
+(at (select {s: (sum (GC (GC x w) x)) from: T by: g}) 's) -- [15 21]
+(at (select {s: (sum (GC w 1)) from: T by: g where: (> x 1)}) 's) -- [3 7]
+
+;; a let and a parameter, as before
+(do (let L concat) (at (select {s: (sum (L x w)) from: T by: g}) 's)) -- [9 15]
+((fn [P] (at (select {s: (avg (P x w)) from: T by: g}) 's)) concat) -- [1.5 2.5]
+;; update by:, keyless and where:, as before
+(at (update {s: (sum (GC x w)) from: T by: g}) 's) -- [9 9 9 15 15 15]
+(at (select {s: (sum (GC x w)) from: T}) 's) -- [24]
+(at (select {s: (sum (GC x w)) from: T where: (> x 1)}) 's) -- [18]
+
+;; a column named like the alias keeps its route (#2728)
+(set TC (table [g x w L GC] (list [1 1 1 2 2 2] [1 2 3 1 2 3] [1 1 1 3 3 3] [7 8 9 7 8 9] [7 8 9 7 8 9])))
+(do (let L concat) (at (select {s: (sum (L x w)) from: TC by: g}) 's)) -- [6 6]
+(try (select {s: (sum (GC x w)) from: TC by: g}) (fn [e] (at e 'code))) -- 'type
