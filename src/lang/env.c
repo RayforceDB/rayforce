@@ -34,6 +34,7 @@
 #include "mem/sys.h"
 #include "table/table.h"   /* ray_table_slot: a helper frame's columns */
 #include "mem/heap.h"   /* the cell marks: RAY_ATTR_STR_CELL and its kin */
+#include "mem/cow.h"     /* ray_rc_sync: a dotted write goes in place only single-threaded */
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1984,6 +1985,37 @@ static ray_err_t env_set_dotted(int64_t sym_id, ray_t* val,
         if (!cur || RAY_IS_ERR(cur)) return RAY_ERR_OOM;
         start_i = n - 2;   /* rebuild from the parent of the deleted key up */
     } else {
+        /* Every dict on the path held once (the head by its binding alone,
+         * each lower one by its parent's vals list, each list on the way by
+         * its dict): nothing else can see the leaf's dict change, so the
+         * value is written into it where it lies and the chain stays as it
+         * is.  Rebuilding copied every dict on the way up, the leaf's whole
+         * dict included, on each write.  The leaf's own vals may be shared
+         * or typed: the write copies or promotes them.  Not under shared
+         * counts. */
+        bool sole = !ray_rc_sync;
+        for (int i = 0; sole && i <= n - 2; i++) {
+            ray_t* p = parents[i];
+            sole = p && ray_atomic_load(&p->rc) == 1 && p->mmod == 0 &&
+                   !(p->attrs & (RAY_ATTR_SLICE | RAY_ATTR_ARENA));
+            if (sole && i < n - 2) {
+                ray_t* pv = ray_dict_slots(p)[1];
+                sole = pv && pv->type == RAY_LIST && ray_atomic_load(&pv->rc) == 1 &&
+                       pv->mmod == 0 && !(pv->attrs & (RAY_ATTR_SLICE | RAY_ATTR_ARENA));
+            }
+        }
+        if (sole) {
+            ray_t* k = ray_sym(segs[n - 1]);
+            if (!k || RAY_IS_ERR(k)) { ray_error_free(k); return RAY_ERR_OOM; }
+            ray_t* werr = ray_dict_upsert_sole(parents[n - 2], k, val);
+            ray_release(k);
+            if (werr) { ray_error_free(werr); return RAY_ERR_OOM; }
+            /* The head binds again as itself: no copy, and a user write
+             * marks a global binding user-defined as the rebuild did. */
+            return scope >= 0
+                ? env_frame_bind(&__VM->scope_stack[scope], segs[0], parents[0])
+                : bind_fn(segs[0], parents[0]);
+        }
         ray_retain(val);
         cur = val;
         start_i = n - 1;

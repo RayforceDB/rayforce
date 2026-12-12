@@ -21,7 +21,6 @@
 ;; dict row (column order independent)
 (insert 't1 {s: 'q b: 6.5 a: 6}) -- 't1
 (get (select {from: t1 where: (== a 6)}) 'b) -- [6.5]
-
 ;; repeated batch inserts stay identical to one big functional insert
 (set t2 (table [a b s] (list [1 2] (as 'F64 [1.5 2.5]) ['x 'y])))
 (set t2b (insert t2 (table [a b s] (list [3 4 5 6] (as 'F64 [3.5 4.5 5.5 6.5]) ['z 'w 'v 'q]))))
@@ -118,3 +117,94 @@
 ;; and an appended "" is a value `in` matches, as the bare `in` does
 (count (select {from: ts where: (in s ["" "x"])})) -- (sum (in (get ts 's) ["" "x"]))
 (count (select {from: ts where: (in s ["" "x"])})) -- 3
+
+;; ── a vector or list its binding alone holds takes the append in place ──
+;; Appending into a named vector or list copied every cell already there on
+;; each call.  Held only by its binding, the value is now written where it
+;; lies; every other holder (a second name, a list or dict cell, a lambda
+;; parameter, a value read by the running map, a serialized copy) keeps the
+;; value it held.
+(set iv (til 3))
+(set ia iv)
+(insert 'iv 9) -- 'iv
+iv -- [0 1 2 9]
+ia -- [0 1 2]
+(insert 'iv 10) -- 'iv
+iv -- [0 1 2 9 10]
+ia -- [0 1 2]
+(set iv (til 3))
+(set il (list iv))
+(set idd (dict ['k] (list iv)))
+(insert 'iv 9)
+(first il) -- [0 1 2]
+(at idd 'k) -- [0 1 2]
+(set iv (til 3))
+((fn [x] (insert 'x 9) x) iv) -- [0 1 2 9]
+iv -- [0 1 2]
+(set iv (til 3))
+(map (fn [i] (insert 'iv (+ i 10))) iv)
+iv -- [0 1 2 10 11 12]
+(set iv (til 3))
+(set ib (ser iv))
+(insert 'iv 9)
+(de ib) -- [0 1 2]
+;; a dotted leaf: a second name for the dict keeps its leaf
+(set ins.v (til 3))
+(set insa ins)
+(insert 'ins.v 9)
+ins.v -- [0 1 2 9]
+insa.v -- [0 1 2]
+(insert 'ins.v 10)
+ins.v -- [0 1 2 9 10]
+insa.v -- [0 1 2]
+
+;; every cell kind, nulls marked, growth across many appends
+(set fv (as 'F64 [1.5]))
+(insert 'fv 2.5)
+(insert 'fv 0Nf)
+fv -- [1.5 2.5 0Nf]
+(set nv [1])
+(insert 'nv 0N)
+(nil? (last nv)) -- true
+(set tv ["ab"])
+(insert 'tv "c")
+(insert 'tv "")
+(insert 'tv "a long string over twelve")
+tv -- ["ab" "c" "" "a long string over twelve"]
+(set vv [1 2])
+(insert 'vv [3 4])
+(insert 'vv [0N 5])
+vv -- [1 2 3 4 0N 5]
+(nil? (at vv 4)) -- true
+(set lv (list 1 'a))
+(insert 'lv [2 3])
+(insert 'lv "s")
+lv -- (list 1 'a [2 3] "s")
+(set gv [0])
+(map (fn [i] (insert 'gv i)) (til 3000))
+(count gv) -- 3001
+(sum gv) -- 4498500
+(at gv [0 1 1500 3000]) -- [0 0 1499 2999]
+(set gl (list))
+(map (fn [i] (insert 'gl i)) (til 1000))
+(count gl) -- 1000
+(at gl 999) -- 999
+(set gs ["x"])
+(map (fn [i] (insert 'gs (as 'STR i))) (til 1000))
+(count gs) -- 1001
+(last gs) -- "999"
+(at gs 500) -- "499"
+;; a vector payload is spliced as concat splices it: a hash index goes
+(set hv (.idx.hash (til 3)))
+(insert 'hv [3 4])
+hv -- [0 1 2 3 4]
+(nil? (.idx.info hv)) -- true
+;; appends from pmap's workers run on shared counts: each copies, none is lost
+(set pv [0])
+(pmap (fn [i] (insert 'pv i)) (til 2000))
+(count pv) -- 2001
+(sum pv) -- 1999000
+;; a failed append leaves the binding as it was
+(set ev [1 2])
+(insert 'ev 'x) !- type
+ev -- [1 2]

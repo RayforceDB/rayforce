@@ -49,6 +49,18 @@
 (.ipc.send h (list 'max [10 20 30])) -- 30
 (.ipc.send h (list 'min [10 20 30])) -- 10
 
+;; ── a server global appended by a client in place ─────────────────
+;; Requests that append to a vector the server's binding alone holds write
+;; it where it lies; a second name the server holds keeps its value.
+(.ipc.send h "(set gv (til 3))")
+(.ipc.send h "(insert 'gv 9)") -- 'gv
+(.ipc.send h "(insert 'gv 10)") -- 'gv
+(.ipc.send h "(set gw gv)")
+(.ipc.send h "(insert 'gv 11)") -- 'gv
+(.ipc.send h "(alter 'gv concat 12)") -- 'gv
+(.ipc.send h "gv") -- [0 1 2 9 10 11 12]
+(.ipc.send h "gw") -- [0 1 2 9 10]
+
 ;; ── teardown ───────────────────────────────────────────────────────
 (try (.ipc.send h "(exit 0)") (fn [e] 0))
 (.ipc.close h)
