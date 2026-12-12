@@ -11959,6 +11959,22 @@ static __attribute__((noinline, cold)) bool collection_call_reads_no_row(ray_t* 
     return true;
 }
 
+/* Is `e`, through the binary builtin `fn`, a take or a drop of a
+ * collection that reads a row column of `tbl` by a count that reads none,
+ * (take x 3) or (drop x -2)?  Its value is the collection's first or last
+ * rows, which the direct call takes over the whole (kept) column, not one
+ * cell's repeats per row. */
+static __attribute__((noinline, cold)) bool take_drop_reads_rows(ray_t* e, const ray_t* fn, ray_t* tbl) {
+    if (!fn || fn->type != RAY_BINARY || !e || e->len != 3) return false;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    if (f != (const void*)ray_take_fn && f != (const void*)ray_drop_fn) return false;
+    /* over no rows as before: a take of no rows is its count of fills */
+    if (!tbl || tbl->type != RAY_TABLE || ray_table_nrows(tbl) < 1) return false;
+    ray_t** es = (ray_t**)ray_data(e);   /* not-a-table */
+    return expr_refs_row_column(es[1], tbl) && !expr_refs_row_column(es[2], tbl) &&
+           query_expr_effect_free(es[2]) && !query_expr_has_helper(es[2]);
+}
+
 static int is_whole_column_projection(ray_t* expr, ray_t* tbl) {
     if (!expr || expr->type != RAY_LIST) return 0;
     if (ray_len(expr) < 2) return 0;
@@ -12002,6 +12018,8 @@ static int is_whole_column_projection(ray_t* expr, ray_t* tbl) {
      * is that function.  A column of the name shadows it. */
     bool named = head->type == -RAY_SYM && !(head->attrs & ATTR_QUOTED);
     if (named && fn_is_whole_col_projection_verb(fn) && !query_head_col_hides(tbl, head_sym)) return 1;
+    /* a take or a drop of a column's rows: the column whole (#2722) */
+    if (named && !query_head_col_hides(tbl, head_sym) && take_drop_reads_rows(expr, fn, tbl)) return 1;
     if (json_rowwise(expr, tbl) == 1) return 1;
     if (head_is_builtin_binary(fn, ray_concat_fn)) {
         /* Preserve row-wise text concatenation when another projection
@@ -12885,6 +12903,8 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
             for (int64_t i = 1; i < e->len; i++)
                 if (wv_derives(es[i], sc, 0)) return true;
         }
+        /* a take or a drop of the rows, in the query's own expression */
+        if (!sc && take_drop_reads_rows(e, fn, tbl)) return true;
         /* a substr given a vector the planner has no node for, read once
          * over the whole column (#2084) */
         if (!sc && substr_call_whole(e, fn, tbl)) return true;

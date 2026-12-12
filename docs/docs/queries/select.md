@@ -296,7 +296,8 @@ with no rows `(quote zz)` can come out a `LIST` where `'zz` keeps `SYM`.  Write
 ### Whole-column projections
 
 A projection may be a whole-column verb — `distinct`, `asc`, `desc`,
-`reverse`, `rotate`, `iasc`, `idesc`, `rank`, or `where` — applied to a column. Unlike a
+`reverse`, `rotate`, `iasc`, `idesc`, `rank`, `where`, or `take` and `drop` by a
+count that reads no row — applied to a column. Unlike a
 per-row computed expression, these consume the entire column and return a vector, so the
 result's row count can differ from the source table (`distinct` in particular
 collapses duplicates, `where` keeps the positions of the true rows):
@@ -333,6 +334,16 @@ from a column, `(rotate s n)`, raises `type` as the direct call does, where
 each row's cell was rotated by that row's count. A written vector,
 `(rotate [1 2 3] 1)`, is rotated once and given whole, as `(reverse [1 2 3])`
 is, where each row repeated it.
+`take` and `drop` of a column take from the whole (kept) column in the same
+way, alone, beside an aggregate, beside a column and under `where:`:
+`(take x 3)` is the column's first three values and `(drop x 2)` the
+column past its first two, as the direct call and `update` give them, and
+beside an output that reads the rows a result of another length is the
+`length` error. Before, each row took from its own cell, so `(take x 3)`
+gave each cell three times and `(drop x 2)` raised `type`
+([#2722](https://github.com/RayforceDB/rayforce/issues/2722)). Over no kept
+rows, `drop` gives no row and `take` gives none, as before; under `by:`
+each group takes from its own rows.
 
 The verb is the builtin the name holds, whatever it is spelled: a global
 alias `(set rv reverse)`, a lambda parameter or a `let` holding `reverse`

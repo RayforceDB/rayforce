@@ -45,8 +45,9 @@
 (set g2 (fn [x] (+ x 1)))
 (at (select {r: (except (g2 [6 6 2]) [7 1]) from: T}) 'r) -- [3]
 (at (select {r: (except (+ [6 6 2] 1) [7 1]) from: T}) 'r) -- [3]
-;; an operand that reads a row, by:, update and a call around it, as before
-(at (select {r: (take k 2) from: T}) 'r) -- (list [1 1] [2 2] [1 1] [2 2])
+;; an operand that reads a row is the column's: (take k 2) is the direct
+;; call over the column (#2722); by:, update and a call around it as before
+(at (select {r: (take k 2) from: T}) 'r) -- (take (at T 'k) 2)
 (at (select {r: (except [7 7 3] [7 1]) from: T by: k}) 'r) -- (list [3] [3])
 (at (update {r: (except [7 7 3] [7 1]) from: T}) 'r) -- [3 3 3 3]
 (at (select {r: (count (except [7 7 3] [7 1])) from: T}) 'r) -- [1]
