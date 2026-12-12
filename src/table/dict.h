@@ -92,6 +92,12 @@ static inline int64_t ray_sympos_find(const ray_sympos_t* m, int64_t id, int64_t
     return -1;
 }
 
+/* A SYM vector as a new W64 vector of the same symbols' runtime ids: one
+ * over a file's vocabulary interning only the symbols it holds unless it
+ * covers most of the vocabulary, a narrow runtime one widened.  Borrows v;
+ * owned vector or error. */
+ray_t* ray_sym_vec_runtime_copy(ray_t* v);
+
 /* Find sym key index without atom boxing.  `sym_id` is a runtime symbol
  * id; keys over a symbol file are probed by its text.  Returns -1 if d is
  * not a RAY_DICT, keys is not RAY_SYM, or sym_id is missing. */

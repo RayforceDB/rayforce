@@ -432,7 +432,7 @@ static inline int store_typed_elem(ray_t* vec, int64_t i, ray_t* elem) {
         case RAY_TIMESPAN: ((int64_t*)ray_data(vec))[i]   = elem_as_i64(elem); return 0;
         case RAY_TIMESTAMP: ((int64_t*)ray_data(vec))[i]   = elem_as_i64(elem); return 0;
         /* SYM atoms are runtime-domain by design.  Runtime-domain target:
-         * the id is written raw (today's behavior).  FILE-domain target
+         * the id is written raw, if it fits the vec's width.  FILE-domain target
          * (a loaded column mutated in place, e.g. alter's set path):
          * reverse-lookup the atom's string in the vec's domain.  Absent
          * symbol → -1: this in-memory write cannot be represented in the
@@ -453,12 +453,10 @@ static inline int store_typed_elem(ray_t* vec, int64_t i, ray_t* elem) {
                 int64_t pos = ray_sym_domain_find(dom, ray_str_ptr(s),
                                                   ray_str_len(s));
                 if (pos < 0) return -1;
-                uint8_t w = vec->attrs & RAY_SYM_W_MASK;
-                if (w != RAY_SYM_W64 &&
-                    (uint64_t)pos > ((1ull << (8u << w)) - 1ull))
-                    return -1; /* position doesn't fit the column width */
                 v = (uint64_t)pos;
             }
+            /* a symbol past a narrow vector's width: declined, as above */
+            if (!ray_sym_fits(vec->attrs, (int64_t)v)) return -1;
             ray_write_sym(ray_data(vec), i, v, vec->type, vec->attrs);
             return 0;
         }
