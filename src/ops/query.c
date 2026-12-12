@@ -42576,6 +42576,127 @@ static bool count_arg_pure(ray_t* e, int depth) {
     return true;
 }
 
+/* Does `e` hold a call of a special form other than quote: an if, an and
+ * or an or, a lambda, a form binding names?  A helper's if the query
+ * opened and folded on a column it read (#2368) is one. */
+static bool expr_has_form(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    if (depth > 32) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    const void* f = walk_head_form(es[0]);
+    if (f == (const void*)ray_quote_fn) return false;
+    if (f || (es[0] && es[0]->type == RAY_LIST)) return true;
+    for (int64_t i = 1; i < e->len; i++)
+        if (expr_has_form(es[i], depth + 1)) return true;
+    return false;
+}
+
+/* May `e`, which reads no column, hold symbols: a quoted symbol, a
+ * symbol vector, a name holding symbols or a list or dict that may hold
+ * them, or a call with such an argument?  A table is not: what first,
+ * last or at take of one is a row or a column. */
+static bool expr_may_hold_sym(ray_t* e, int depth) {
+    if (!e || depth > 32) return false;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return true;
+        ray_t* v = ray_env_get_lexical_local(e->i64);
+        if (!v) v = ray_env_get(e->i64);
+        return v && (v->type == -RAY_SYM || v->type == RAY_SYM || v->type == RAY_LIST || v->type == RAY_DICT);
+    }
+    if (e->type == RAY_SYM || e->type == RAY_DICT) return true;
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i < e->len; i++)
+        if (expr_may_hold_sym(es[i], depth + 1)) return true;
+    return false;
+}
+
+/* May `e`, which reads no column, give a symbol atom: a quoted symbol or a
+ * name holding one, a call of type, first or last of what may hold
+ * symbols, at into it, or another call with such an argument?  A cheap test
+ * before the argument of a sum is evaluated, so a sum of numbers, of a
+ * count or of what a global collection gives whole pays no evaluation
+ * ahead (#2698). */
+static bool expr_may_give_sym(ray_t* e, int depth) {
+    if (!e || depth > 32) return false;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return true;
+        ray_t* v = ray_env_get_lexical_local(e->i64);
+        if (!v) v = ray_env_get(e->i64);
+        return v && v->type == -RAY_SYM;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+        ray_t* fn = ray_env_get_head(h->i64);
+        const void* fp = fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY ? (const void*)(uintptr_t)fn->i64 : NULL;
+        if (fp == (const void*)ray_type_fn && fn->type == RAY_UNARY) return true;
+        if (fn && fn->type == RAY_UNARY && (fp == (const void*)ray_first_fn || fp == (const void*)ray_last_fn))
+            return e->len == 2 && expr_may_hold_sym(es[1], depth + 1);
+        if (fn && fn->type == RAY_BINARY && fp == (const void*)ray_at_fn)
+            return e->len == 3 && expr_may_hold_sym(es[1], depth + 1);
+    }
+    for (int64_t i = 1; i < e->len; i++)
+        if (expr_may_give_sym(es[i], depth + 1)) return true;
+    return false;
+}
+
+/* Is `a`, the argument of a sum, a symbol atom that reads no row: a
+ * quoted symbol that names no column nor earlier output, a name bound to a
+ * symbol, or a call of pure builtins reading no column, with no special
+ * form, whose value is a symbol (#2698)? */
+static bool sum_sym_atom_arg(ray_t* a, ray_t* tbl, ray_t* outs) {
+    if (!a || RAY_IS_NULL(a)) return false;
+    if (a->type == -RAY_SYM && (a->attrs & ATTR_QUOTED))
+        return !tbl_has_col(tbl, a->i64) && !expr_names_output(a, outs, 0);
+    if (a->type != -RAY_SYM && a->type != RAY_LIST) return false;
+    if (a->type == RAY_LIST) {
+        if (a->len < 1 || (a->attrs & ATTR_QUOTED)) return false;
+        ray_t** as = (ray_t**)ray_data(a);
+        /* (quote x), a quoted symbol written so */
+        if (walk_head_form(as[0]) == (const void*)ray_quote_fn)
+            return a->len == 2 && as[1] && as[1]->type == -RAY_SYM &&
+                   !tbl_has_col(tbl, as[1]->i64) && !expr_names_output(as[1], outs, 0);
+    }
+    if (!expr_may_give_sym(a, 0) || expr_has_form(a, 0) || !count_arg_pure(a, 0) || !expr_reads_no_column(a, tbl) ||
+        expr_names_output(a, outs, 0)) return false;
+    ray_t* v = query_spec_eval(a);
+    bool sym = v && v->type == -RAY_SYM;
+    if (v) ray_release(v);
+    return sym;
+}
+
+/* (first (enlist a)): the value `a` gives, one value whatever the rows,
+ * as a collection the query computes is (#2698).  The aggregate is the
+ * name first, which the query reads as the builtin's (the caller checks
+ * that the name holds it), and enlist the builtin's function object, so no
+ * name of the query's frame or the globals is read for it.  NULL when out
+ * of memory. */
+static ray_t* first_of_enlist(int64_t first_id, ray_t* a) {
+    ray_t* fh = ray_sym(first_id);
+    ray_t* eh = fh && !RAY_IS_ERR(fh) ? ray_fn_core_vary("enlist", RAY_FN_NONE, ray_enlist_fn) : NULL;
+    ray_t* in = eh && !RAY_IS_ERR(eh) ? ray_list_new(2) : NULL;
+    ray_t* out = in && !RAY_IS_ERR(in) ? ray_list_new(2) : NULL;
+    if (!out || RAY_IS_ERR(out)) {
+        ray_t* parts[] = { fh, eh, in, out };
+        for (int p = 0; p < 4; p++) {
+            if (parts[p] && RAY_IS_ERR(parts[p])) ray_error_free(parts[p]);
+            else if (parts[p]) ray_release(parts[p]);
+        }
+        return NULL;
+    }
+    /* within the capacity each list was made with: no append fails */
+    in = ray_list_append(in, eh);
+    in = ray_list_append(in, a);
+    ray_release(eh);
+    out = ray_list_append(out, fh);
+    out = ray_list_append(out, in);
+    ray_release(fh);
+    ray_release(in);
+    return out;
+}
+
 static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int* n, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 32) {
         if (e) ray_retain(e);
@@ -42626,6 +42747,25 @@ static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int* n, int dep
                 return out;
             }
         }
+    }
+    /* (sum x) of a symbol atom that reads no row is that symbol, as the
+     * direct call gives it: spread over the rows it was a symbol column,
+     * which sum refuses (#2698).  A quoted symbol naming a column reads
+     * the column, and keeps its text. */
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && e->len == 2 &&
+        resolve_agg_opcode(h->i64) == OP_SUM && !ray_env_has_lexical_local(h->i64) &&
+        sum_sym_atom_arg(el[1], tbl, outs)) {
+        int64_t first_id = ray_sym_intern("first", 5);
+        ray_t* fh = ray_env_has_lexical_local(first_id) ? NULL : ray_env_get_head(first_id);
+        if (!fh || fh->type != RAY_UNARY || (const void*)(uintptr_t)fh->i64 != (const void*)ray_first_fn ||
+            tbl_has_col(tbl, first_id)) {
+            ray_retain(e);
+            return e;
+        }
+        ray_t* out = first_of_enlist(first_id, el[1]);
+        if (!out) return ray_error("oom", NULL);
+        (*n)++;
+        return out;
     }
     ray_t* out = NULL;
     for (int64_t i = 0; i < e->len; i++) {
@@ -74304,3 +74444,4 @@ static ray_t* ray_delete_hoisted(ray_t** args, int64_t n) {
     }
     return work;
 }
+

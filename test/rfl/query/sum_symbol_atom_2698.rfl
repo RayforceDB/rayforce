@@ -1,0 +1,33 @@
+;; sum of a symbol atom that reads no row is that symbol, as the direct
+;; call gives it, on every route and by every spelling (#2698).
+(set T (table [i k s] (list [3 1 4 1] [1 2 1 2] ['p 'q 'p 'r])))
+(set E (select {i: i k: k s: s from: T where: (> i 9)}))
+(set GS sum)
+(set GT type)
+(set Y 'yy)
+(set Z ['z 'w])
+(sum (type [7 7 3])) -- 'I64
+(at (select {r: (sum (type [7 7 3])) from: T}) 'r) -- ['I64]
+(at (select {r: (sum 'I64) from: T where: (> i 1)}) 'r) -- ['I64]
+(at (select {r: (sum (type [7 7 3])) from: T by: k}) 'r) -- ['I64 'I64]
+(at (select {r: (sum (GT [7 7 3])) from: T by: k where: (> i 1)}) 'r) -- ['I64]
+(at (select {r: (GS Y) from: T by: k}) 'r) -- ['yy 'yy]
+(do (let L sum) (at (select {r: (L (at Z 0)) from: T}) 'r)) -- ['z]
+((fn [L] (at (select {r: (L 'a) from: T by: k}) 'r)) sum) -- ['a 'a]
+(at (select {r: (sum (quote zz)) from: T}) 'r) -- ['zz]
+(at (select {r: (sum 'I64) from: E}) 'r) -- ['I64]
+(at (select {r: (sum 'I64) from: E by: k}) 'r) -- []
+(at (select {r: (sum 'I64) c: i from: T}) 'r) -- ['I64 'I64 'I64 'I64]
+(at (select {r: (sum 'I64) q: (sum i) from: T by: k}) 'r) -- ['I64 'I64]
+(at (update {r: (sum (type [7 7 3])) from: T}) 'r) -- ['I64 'I64 'I64 'I64]
+(at (update {r: (sum Y) from: T by: k}) 'r) -- ['yy 'yy 'yy 'yy]
+;; a quoted symbol naming a column sums the column
+(at (select {r: (sum 'k) from: T}) 'r) -- [6]
+(at (select {r: (sum 'i) from: T by: k}) 'r) -- [7 2]
+(at (select {r: (sum 'k) from: E}) 'r) -- [0]
+;; symbols that read rows, or a symbol vector, are still refused
+(select {r: (sum s) from: T}) !- type
+(select {r: (sum s) from: T by: k}) !- type
+(update {r: (sum s) from: T}) !- type
+(select {r: (sum Z) from: T}) !- type
+(select {r: (sum (concat 'a 'b)) from: T by: k}) !- type
