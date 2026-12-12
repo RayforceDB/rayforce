@@ -8383,14 +8383,15 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
             ray_retain(bindings[i].expr);
             return bindings[i].expr;
         }
-        /* a dotted name a segment of which, past the first, is named like
-         * a formal of the body: the call's walk reads the formal's value
-         * there (#2567), which no text written in place holds, so the
+        /* a dotted name a segment of which is named like a formal or a
+         * let of the body: the call's walk reads the formal's value there
+         * (#2567), and the first segment reads the let's or the formal's
+         * value (#2637), which no text written in place holds, so the
          * helper is called instead, as for a call through a formal */
         if (nb > 0 && ray_sym_is_dotted(expr->i64)) {
             const int64_t* segs;
             int ns = ray_sym_segs(expr->i64, &segs);
-            for (int j = 1; j < ns; j++)
+            for (int j = 0; j < ns; j++)
                 for (int i = nb - 1; i >= 0; i--) if (bindings[i].name == segs[j]) return NULL;
         }
         /* slots: identity and a column carried as it is, never decoded */
@@ -10437,6 +10438,7 @@ static bool expr_reads_list_col(ray_t* e, ray_t* tbl, int depth);
 
 static bool expr_reads_group_whole(ray_t* e, ray_t* tbl);
 static bool helper_reads_group_whole(ray_t* e, ray_t* tbl);
+static int expr_contains_agg_outside_fn(ray_t* e, int depth);
 
 /* Is `t`, the target of an `as`, the type LIST: 'LIST, or (quote LIST)? */
 static bool as_target_is_list(ray_t* t) {
@@ -11491,7 +11493,7 @@ static int is_whole_column_projection(ray_t* expr, ray_t* tbl) {
     if (ray_len(expr) < 2) return 0;
     /* fold over a column, at of a column: the column whole, the rows a
      * where: keeps (#1429) */
-    if (!expr_contains_agg(expr) &&
+    if (!expr_contains_agg_outside_fn(expr, 0) &&
         (expr_reads_group_whole(expr, tbl) || helper_reads_group_whole(expr, tbl))) return 1;
     ray_t* head = ((ray_t**)ray_data(expr))[0];
     if (!head) return 0;
@@ -47058,6 +47060,80 @@ static bool head_is_fn_literal(ray_t* h) {
     return h0 && h0->type == -RAY_SYM && !(h0->attrs & ATTR_QUOTED) && walk_head_form(h0) == (const void*)ray_fn;
 }
 
+/* Does `e`, in the body of a lambda with the parameters `ps` and the
+ * statements `st[0..ns)`, read a dotted name a segment of which its frame
+ * binds, q.b with q a let or a parameter? */
+static bool body_reads_bound_dotted(ray_t* e, ray_t* ps, ray_t** st, int64_t ns, int depth) {
+    if (!e || depth > 64) return false;
+    if (e->type == -RAY_SYM) {
+        if ((e->attrs & ATTR_QUOTED) || !ray_sym_is_dotted(e->i64)) return false;
+        const int64_t* segs;
+        int nseg = ray_sym_segs(e->i64, &segs);
+        for (int j = 0; j < nseg; j++) if (lambda_frame_binds(segs[j], ps, st, ns)) return true;
+        return false;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++) if (body_reads_bound_dotted(es[i], ps, st, ns, depth + 1)) return true;
+    return false;
+}
+
+/* Is `h` a lambda written in place whose body reads such a dotted name?
+ * The query does not write it in place (#2637): it is called as a named
+ * helper is. */
+static bool fn_literal_reads_bound_dotted_walk(ray_t* h) {
+    ray_t** hs = (ray_t**)ray_data(h);
+    ray_t* ps = hs[1];   /* not-a-table */
+    for (int64_t i = 2; i < h->len; i++)
+        if (body_reads_bound_dotted(hs[i], ps, hs + 2, h->len - 2, 0)) return true;
+    return false;
+}
+
+/* The answer for a literal, kept for the rest of the select that met it
+ * (select_fnlit_begin/end): the planner asks it of the same literal from
+ * several of its walks.  An entry holds its literal, so no other form
+ * takes its address while the select runs. */
+#define FNLIT_MEMO 8
+typedef struct { int32_t on, n; ray_t* h[FNLIT_MEMO]; bool r[FNLIT_MEMO]; } fnlit_memo_t;
+static _Thread_local fnlit_memo_t g_fnlit_memo;
+
+static bool fn_literal_reads_bound_dotted(ray_t* h) {
+    if (!head_is_fn_literal(h)) return false;
+    fnlit_memo_t* m = &g_fnlit_memo;
+    if (!m->on) return fn_literal_reads_bound_dotted_walk(h);
+    for (int32_t i = 0; i < m->n; i++) if (m->h[i] == h) return m->r[i];
+    bool r = fn_literal_reads_bound_dotted_walk(h);
+    if (m->n < FNLIT_MEMO) { ray_retain(h); m->h[m->n] = h; m->r[m->n++] = r; }
+    return r;
+}
+
+static fnlit_memo_t select_fnlit_begin(void) {
+    fnlit_memo_t was = g_fnlit_memo;
+    g_fnlit_memo.on = 1;
+    g_fnlit_memo.n = 0;
+    return was;
+}
+
+static void select_fnlit_end(fnlit_memo_t was) {
+    for (int32_t i = 0; i < g_fnlit_memo.n; i++) ray_release(g_fnlit_memo.h[i]);
+    g_fnlit_memo = was;
+}
+
+/* expr_contains_agg, but the body of such a lambda at a call's head is not
+ * read: it is hidden as a named helper's body is, so the call is judged as
+ * (H v) is and runs once over the column, as (H v) does (#2637). */
+static int expr_contains_agg_outside_fn(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST) return 0;
+    if (depth > 64 || RAY_UNLIKELY(form_shared(e))) return expr_contains_agg(e);
+    if (is_agg_expr(e)) return 1;
+    ray_t** es = (ray_t**)ray_data(e);
+    int64_t n = ray_len(e);
+    int64_t i0 = !(e->attrs & ATTR_QUOTED) && n > 0 && fn_literal_reads_bound_dotted(es[0]) ? 1 : 0;
+    for (int64_t i = i0; i < n; i++)
+        if (expr_contains_agg_outside_fn(es[i], depth + 1)) return 1;
+    return 0;
+}
+
 /* Does the lambda's own frame bind the name `id`: a parameter of `ps` or a
  * let of the statements `st[0..ns)`?  Then it is not the global builtin of
  * that name (#2419). */
@@ -47470,7 +47546,7 @@ static bool helper_reads_group_whole(ray_t* e, ray_t* tbl) {
     if (!expr_refs_row_column(e, tbl) && !expr_inplace_reads_row_column(e, tbl, 0)) return false;
     ray_t* x = query_inline_helpers(e, tbl);
     if (!x || RAY_IS_ERR(x)) { if (x && RAY_IS_ERR(x)) ray_error_free(x); return false; }
-    bool hit = !expr_contains_agg(x) &&
+    bool hit = !expr_contains_agg_outside_fn(x, 0) &&
                (expr_reads_group_whole(x, tbl) || (query_expr_has_helper(x) && lambda_body_folds(x, tbl, 0)));
     ray_release(x);
     return hit;
@@ -52842,7 +52918,9 @@ static ray_t* if_cell_escaped(ray_t* r) {
 static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan) {
     if (walk_short()) return query_stack_error("select");
     select_owned_t own = {0};
+    fnlit_memo_t fnlit_was = select_fnlit_begin();
     ray_t* r = if_cell_escaped(ray_select_body(args, n, plan, &own));
+    select_fnlit_end(fnlit_was);
     if (RAY_UNLIKELY(own.deferred)) {
         g_refold_deferring = own.prev_deferring;
         g_refold_deferred_ran = 1;   /* the select that ran this one lays out its result */

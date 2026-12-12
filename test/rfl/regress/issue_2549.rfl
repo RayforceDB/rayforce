@@ -66,7 +66,9 @@ cnt -- 0
 ;; mix the let and the global
 (set ms {k: [1000 1000 1000 1000]})
 (at (select {r: (do (let ns {k: 1}) (let ms {k: [10 20 30 40]}) (sum (+ v (+ ms.k ns.k)))) from: t}) 'r) -- [4406]
-(at (select {r: ((fn [z] (let ns {k: 1}) (let ms {k: [10 20 30 40]}) (sum (+ z (+ ms.k ns.k)))) v) from: t}) 'r) -- [4406]
+;; a lambda written in place reads its lets' dotted names as the named
+;; helper does, so it is called, as its direct call (#2637)
+(at (select {r: ((fn [z] (let ns {k: 1}) (let ms {k: [10 20 30 40]}) (sum (+ z (+ ms.k ns.k)))) v) from: t}) 'r) -- (enlist ((fn [z] (let ns {k: 1}) (let ms {k: [10 20 30 40]}) (sum (+ z (+ ms.k ns.k)))) [1 2 3 4]))
 (at (select {r: (do (let ns {k: 10}) (+ ns.k ((fn [y] (+ y ns.k)) v))) from: t}) 'r) -- [199 200 201 202]
 (set ms 0)
 (set ns 0)
