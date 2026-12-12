@@ -775,3 +775,25 @@
 (count (select {from: TN where: (in 0Nl l)})) -- 4
 ;; a typed column keeps the query's rule: a null row is in no set
 (at (select {r: (in n [0Nl 1]) from: (table [n] (list [1 0Nl 3]))}) 'r) -- [true false false]
+
+;; a LIST written in place as the subject answers as the bare in over the
+;; whole column (#2692): in a keyless projection, a helper, a lambda
+;; written in place, a let and a where:, not each row's cell against it
+(set TL (drop (table [k Lm f n] (list [0 1 1 2 2] (concat (list [0]) (list 1 7 'a 2.5)) [0.0 1.0 2.5 3.0 9.0] [0 1 2 3 4])) 1))
+(in (list 1 "a" 3 4) (at TL 'n)) -- [true false true true]
+(at (select {r: (in (list 1 "a" 3 4) n) from: TL}) 'r) -- [true false true true]
+(at (select {r: (not-in (list 1 "a" 3 4) n) from: TL}) 'r) -- [false true false false]
+(at (select {r: (in (list 1 "a" 3 4) n) s: n from: TL}) 'r) -- [true false true true]
+(at (select {r: (in (list 1 "a") n) from: TL}) 'r) -- [true false]
+(at (select {r: (in (quote (1 "a" 3 4)) n) from: TL}) 'r) -- [true false true true]
+(set hll (fn [x] (in (list 1 "a" 3 4) x)))
+(at (select {r: (hll n) from: TL}) 'r) -- [true false true true]
+(at (select {r: ((fn [x] (in (list 1 "a" 3 4) x)) n) from: TL}) 'r) -- [true false true true]
+(at (select {r: (do (let z (list 1 "a" 3 4)) (in z n)) from: TL}) 'r) -- [true false true true]
+(set hlz (fn [x] (do (let z (list 1 "a" 3 4)) (in z x))))
+(at (select {r: (hlz n) from: TL}) 'r) -- [true false true true]
+(at (select {from: TL where: (in (list 1 "a" 3 4) n)}) 'n) -- [1 3 4]
+(at (update {r: (in (list 1 "a" 3 4) n) from: TL}) 'r) -- [true false true true]
+;; a LIST set under by: is read whole here, as a typed one is; #2683 makes
+;; each group read its own rows ([[true false] [false false]])
+(at (select {r: (in Lm f) from: TL by: k}) 'r) -- (list [true false] [false true])

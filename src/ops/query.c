@@ -11777,6 +11777,7 @@ static bool wv_name_derived_as(const wv_scope_t* sc, int64_t sym, bool rows) {
 }
 
 static bool expr_reads_list_col(ray_t* e, ray_t* tbl, int depth);
+static bool in_list_literal(ray_t* e, ray_t* tbl, const wv_scope_t* sc);
 /* Does `e` in a helper's body read a LIST column of the rows: a name bound
  * to what reads one (wv_scope_s.list), a free name of such a source column,
  * or a call over one?  A quote or a lambda literal does not. */
@@ -11903,7 +11904,7 @@ static bool wv_drop_nested_in(ray_t* e, wv_scope_t* sc, bool skip_top, int depth
             bool st = nat == (const void*)ray_set_fn;
             bool d = as || ((st ? sarm && !in_do : arm || maybe) && depth > 0 && wv_derives_as(es[2], sc, 0, false));
             bool r = as || (d && wv_derives_as(es[2], sc, 0, true));
-            bool l = !as && d && wv_reads_list(es[2], sc, 0);
+            bool l = !as && ((d && wv_reads_list(es[2], sc, 0)) || in_list_literal(es[2], NULL, sc));
             /* in an arm the if's literal tests never take, or one a test
              * that is not a literal but the same for every row may skip, a
              * name derived before the if stays derived: the direct call
@@ -12187,7 +12188,8 @@ static bool wv_walk_stmts(ray_t* const* sts, int64_t nst, ray_t* tbl, int depth,
             if (ss[1]->type == -RAY_SYM) {
                 bool d = wv_derives(ss[2], inner, 0);
                 bool r = wv_derives_as(ss[2], inner, 0, true);
-                bool lst = wv_reads_list(ss[2], inner, 0);
+                /* a LIST written in place reads as a LIST column does (#2692) */
+                bool lst = wv_reads_list(ss[2], inner, 0) || in_list_literal(ss[2], tbl, inner);
                 ray_t* fv = NULL; const wv_scope_t* fl = NULL;
                 bool isfn = wv_fn_of(ss[2], tbl, inner, &fv, &fl);
                 if (!wv_name_set(inner, ss[1]->i64, d))
@@ -12222,11 +12224,47 @@ static bool wv_no_param_lambda(ray_t* fnv, const wv_scope_t* lex) {
 /* Is `e`, called through the builtin `fn`, an in or a not-in with an
  * operand that reads a LIST column of the rows?  `sc`: in a helper's body,
  * read through its parameters and lets (wv_reads_list). */
+/* Is `e` a LIST written in place that reads no row: a quoted list, or a
+ * call of the builtin list whose arguments read none (`sc`: in a helper's
+ * body, through its parameters and lets)? */
+static bool in_list_literal(ray_t* e, ray_t* tbl, const wv_scope_t* sc) {
+    if (!e || e->type != RAY_LIST || e->len < 1) return false;
+    if (e->attrs & ATTR_QUOTED) return true;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (e->len == 2 && walk_head_form(h) == (const void*)ray_quote_fn) {   /* (quote (1 "a")) */
+        ray_t* q = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+        return q && q->type == RAY_LIST;
+    }
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(h->i64) ||
+        (!sc && query_head_col_hides(tbl, h->i64))) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || fn->type != RAY_VARY || (const void*)(uintptr_t)fn->i64 != (const void*)ray_list_fn) return false;
+    return sc ? !wv_derives(e, sc, 0) : !expr_refs_row_column(e, tbl);
+}
+
 static bool in_call_reads_list_col(ray_t* e, const ray_t* fn, ray_t* tbl, const wv_scope_t* sc) {
     if (e->len != 3 || fn->type != RAY_BINARY) return false;
     const void* f = (const void*)(uintptr_t)fn->i64;
     if (f != (const void*)ray_in_eval_fn && f != (const void*)ray_not_in_fn) return false;
     ray_t** es = (ray_t**)ray_data(e);
+    /* a LIST written as the subject is the bare in's too (#2692), not each
+     * row's cell of the set against the list, and so is a name no column
+     * holds bound to a LIST: a query's let, hoisted before the rows.  One
+     * holding a cell as long as the rows, as a column read into the list
+     * is, keeps the row-by-row reading, as that list written in place,
+     * (list 1 "a" n), keeps it: its let carries no mark of the rows. */
+    if (in_list_literal(es[1], tbl, sc)) return true;
+    if (!sc && es[1] && es[1]->type == -RAY_SYM && !(es[1]->attrs & ATTR_QUOTED) &&
+        ray_env_has_lexical_local(es[1]->i64)) {
+        ray_t* v = query_bound_value(es[1]->i64);
+        if (v && !RAY_IS_ERR(v) && v->type == RAY_LIST) {
+            int64_t nr = ray_table_nrows(tbl);
+            ray_t** cs = (ray_t**)ray_data(v);
+            for (int64_t i = 0; i < v->len; i++)
+                if (cs[i] && (ray_is_vec(cs[i]) || cs[i]->type == RAY_LIST) && ray_len(cs[i]) == nr) return false;
+            return true;
+        }
+    }
     if (sc) return wv_reads_list(es[1], sc, 0) || wv_reads_list(es[2], sc, 0);
     return expr_reads_list_col(es[1], tbl, 0) || expr_reads_list_col(es[2], tbl, 0);
 }

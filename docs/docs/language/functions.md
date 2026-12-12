@@ -241,7 +241,7 @@ Query `concat` joins strings row by row when every vector operand comes from a s
 | Function | Type | Description | Example |
 |---|---|---|---|
 | `distinct` | unary | Remove duplicates, keeping each value at its first occurrence, in the order the values first appear, for every type, list cells included; a null is kept once; `-0.0` equals `0.0` in float vector cells, as between atoms | `(distinct [3 1 3 2])` → `[3 1 2]` |
-| `in` | binary | Membership test; a string in a list is one whole value; a date, time or timestamp meets one of another of those types by its instant, as `==` does | `(in "ab" (list "ab" "c"))` → `true`, `(in 2024.01.01 [2024.01.01D00:00:00.000000000])` → `true` |
+| `in` | binary | Membership test; a string in a list is one whole value; a date, time or timestamp meets one of another of those types by its instant, as `==` does. In a query, `in` and `not-in` with a LIST operand (a LIST column, or a LIST written as the subject, as `(list 1 "a")`, in a helper, a lambda or a `let` too) answer as the bare call over the whole columns, not row by row | `(in "ab" (list "ab" "c"))` → `true`, `(in 2024.01.01 [2024.01.01D00:00:00.000000000])` → `true` |
 | `not-in` | binary | Negated membership test | `(not-in 2 [1 3])` → `true` |
 | `except` | binary | Elements of A not in B. Not a set: the duplicates of A are kept | `(except [1 1 2 3] [3])` → `[1 1 2]` |
 | `union` | binary | Set union: distinct elements of the left operand, then those of the right it lacks, in order of first appearance | `(union [1 2] [2 3])` → `[1 2 3]` |
