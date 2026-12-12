@@ -53258,6 +53258,133 @@ static ray_t* wfold_where(ray_t* e, ray_t* tbl, ray_t* dict, int depth) {
 
 /* The select `dict` with its where: cast bounds folded and from: the table
  * `tbl` it evaluated to, owned; NULL when nothing is folded. */
+/* (quote x), x a bare name that no column of `tbl` and no key of the
+ * query `dict` names, written as 'x: outside a query the two are one
+ * value, and with no column or output of that name the query reads them
+ * the same, so they answer the same (#2701).  A name a column or an output
+ * has keeps (quote x) as written: there it is the documented literal
+ * escape, the symbol where 'x reads the column.  A quoted form, a lambda
+ * written in place and a nested select or update, which reads its own
+ * table, are not entered. */
+typedef struct { int64_t quote_id; ray_t* tbl; ray_t* keys; int8_t form; } quote_lit_t;
+static bool quote_lit_name_free(const quote_lit_t* q, int64_t id) {
+    if (ray_table_has_col(q->tbl, id)) return false;
+    if (q->keys && q->keys->type == RAY_SYM)
+        for (int64_t i = 0; i < q->keys->len; i++)
+            if (sym_cell_runtime_id(q->keys, i) == id) return false;
+    return true;
+}
+/* Is `e` (quote x) for such an x?  The name quote is asked for its form
+ * once a call of it is met. */
+static bool quote_lit_at(ray_t* e, quote_lit_t* q) {
+    ray_t** es = (ray_t**)ray_data(e);
+    if (e->len != 2 || !es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) ||
+        es[0]->i64 != q->quote_id || !es[1] || es[1]->type != -RAY_SYM || (es[1]->attrs & ATTR_QUOTED))
+        return false;
+    if (q->form < 0) q->form = walk_head_form(es[0]) == (const void*)ray_quote_fn ? 1 : 0;
+    return q->form == 1 && quote_lit_name_free(q, es[1]->i64);
+}
+/* Is the call `e` one the walk does not enter: a quoted form, a lambda
+ * written in place, a nested select or update? */
+static bool quote_lit_skip(ray_t* e) {
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn) return false;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    return (fn->type == RAY_VARY && (f == (const void*)ray_quote_fn || f == (const void*)ray_fn)) ||
+           (fn->type == RAY_UNARY && (f == (const void*)ray_select_fn || f == (const void*)ray_update_fn));
+}
+static bool quote_lit_find(ray_t* e, quote_lit_t* q, int depth) {
+    if (!e || depth > 64) return false;
+    if (e->type == RAY_DICT) {
+        ray_t* vs = ray_dict_vals(e);
+        for (int64_t i = 0; vs && vs->type == RAY_LIST && i < vs->len; i++)
+            if (quote_lit_find(((ray_t**)ray_data(vs))[i], q, depth + 1)) return true;
+        return false;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    if (quote_lit_at(e, q)) return true;
+    if (quote_lit_skip(e)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++)
+        if (es[i] && (es[i]->type == RAY_LIST || es[i]->type == RAY_DICT) && quote_lit_find(es[i], q, depth + 1))
+            return true;
+    return false;
+}
+/* Is a call (quote x), x a bare name, anywhere below `e`?  No name is
+ * looked up: a query with none pays this walk alone. */
+static bool quote_lit_any(ray_t* e, int64_t quote_id, int depth) {
+    if (!e || depth > 64) return false;
+    if (e->type == RAY_DICT) return quote_lit_any(ray_dict_vals(e), quote_id, depth + 1);
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (e->len == 2 && es[0] && es[0]->type == -RAY_SYM && es[0]->i64 == quote_id &&
+        es[1] && es[1]->type == -RAY_SYM && !(es[1]->attrs & ATTR_QUOTED)) return true;
+    for (int64_t i = 0; i < e->len; i++)
+        if (es[i] && (es[i]->type == RAY_LIST || es[i]->type == RAY_DICT) && quote_lit_any(es[i], quote_id, depth + 1))
+            return true;
+    return false;
+}
+/* `e` with each such (quote x) written as 'x: a new object, or `e`
+ * retained when none is below; an error on oom. */
+static ray_t* quote_lit_write(ray_t* e, quote_lit_t* q, int depth) {
+    if (!e || depth > 64 || !(e->type == RAY_LIST || e->type == RAY_DICT) || !quote_lit_find(e, q, depth)) {
+        if (e) ray_retain(e);
+        return e;
+    }
+    if (e->type == RAY_DICT) {
+        ray_t* vs = quote_lit_write(ray_dict_vals(e), q, depth + 1);
+        if (!vs || RAY_IS_ERR(vs)) return vs ? vs : ray_error("oom", NULL);
+        ray_t* ks = ray_dict_keys(e);
+        ray_retain(ks);
+        return ray_dict_new(ks, vs);
+    }
+    if (quote_lit_at(e, q)) {
+        ray_t* s = ray_sym(((ray_t**)ray_data(e))[1]->i64);   /* not-a-table */
+        if (s && !RAY_IS_ERR(s)) s->attrs |= ATTR_QUOTED;   /* 'x */
+        return s ? s : ray_error("oom", NULL);
+    }
+    ray_t* out = ray_list_new((int32_t)e->len);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++) {
+        ray_t* c = quote_lit_write(es[i], q, depth + 1);
+        if (!c || RAY_IS_ERR(c)) { ray_release(out); return c ? c : ray_error("oom", NULL); }
+        ray_t* grown = ray_list_append(out, c);   /* a failed append leaves out */
+        ray_release(c);
+        if (!grown || RAY_IS_ERR(grown)) { ray_release(out); return grown ? grown : ray_error("oom", NULL); }
+        out = grown;
+    }
+    out->attrs = e->attrs;
+    return out;
+}
+/* The select `dict` with such (quote x) written as 'x and from: the table
+ * `tbl` it already gave; NULL when it has none. */
+static ray_t* select_quote_literals(ray_t* dict, ray_t* tbl) {
+    static _Thread_local int64_t quote_id = -1;
+    static _Thread_local uint64_t quote_epoch;
+    if (quote_id < 0 || quote_epoch != ray_sym_epoch()) {
+        quote_id = ray_sym_intern("quote", 5);
+        quote_epoch = ray_sym_epoch();
+    }
+    ray_t* vals = ray_dict_vals(dict);
+    if (!vals || vals->type != RAY_LIST || !quote_lit_any(vals, quote_id, 0)) return NULL;
+    ray_t* keys = ray_dict_keys(dict);
+    if (!keys || keys->type != RAY_SYM || keys->len != vals->len) return NULL;
+    quote_lit_t q = { quote_id, tbl, keys, -1 };
+    const int64_t* rid = select_clause_ids();
+    ray_t** vs = (ray_t**)ray_data(vals);
+    bool any = false;
+    for (int64_t i = 0; !any && i < vals->len; i++)
+        any = sym_cell_runtime_id(keys, i) != rid[0] && quote_lit_find(vs[i], &q, 0);
+    if (!any) return NULL;
+    ray_t* engine = quote_lit_write(dict, &q, 0);
+    if (!engine || RAY_IS_ERR(engine)) return engine ? engine : ray_error("oom", NULL);
+    engine = named_heads_upsert(engine, rid[0], tbl);
+    return engine ? engine : ray_error("oom", NULL);
+}
+
 static ray_t* select_fold_cast_bounds(ray_t* dict, ray_t* tbl, ray_t* where) {
     if (!where || where->type != RAY_LIST || !query_expr_effect_free(where)) return NULL;
     ray_t* nw = wfold_where(where, tbl, dict, 0);
@@ -53653,6 +53780,17 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
         if (RAY_IS_ERR(tbl)) return tbl;
     }
     if (tbl->type != RAY_TABLE) { int8_t tbl_t = tbl->type; ray_release(tbl); return ray_error("type", "select: `from:` must evaluate to a table, got %s", ray_type_name(tbl_t)); }
+    /* (quote x) of a name no column or output has is 'x (#2701) */
+    {
+        ray_t* engine = select_quote_literals(dict, tbl);
+        if (RAY_UNLIKELY(engine != NULL)) {
+            ray_release(tbl);
+            if (RAY_IS_ERR(engine)) return engine;
+            ray_t* r = ray_select_impl(&engine, 1, plan);
+            ray_release(engine);
+            return r;
+        }
+    }
     /* A cast of a literal as a comparison's bound is the atom it denotes,
      * for every route below (#1745). */
     if (!(plan & SELECT_CAST_BOUNDS_FOLDED) && where_expr) {

@@ -1,0 +1,32 @@
+;; #2701: (quote x) and 'x are one symbol outside a query.  Inside one, 'x
+;; names column x when the from-table has it, and (quote x) keeps the symbol:
+;; that is the literal escape (select.md, where_pred_shape_678.rfl), and it
+;; stays.  Where x names no column and no output, the two spellings answered
+;; apart: (enlist (quote zz)) gave a one-symbol list per row where
+;; (enlist 'zz) gave the symbol, and over an empty table a by: output of
+;; (quote zz) came out a LIST where 'zz kept SYM.  Both now answer as 'zz.
+
+(set T (table [i k s] (list [3 1 4 1] [1 2 1 2] ['p 'q 'p 'r])))
+(set E (select {i: i k: k s: s from: T where: (> i 9)}))
+
+;; (enlist (quote zz)) is (enlist 'zz)
+(at (select {r: (enlist (quote zz)) from: T}) 'r) -- [zz zz zz zz]
+(at (select {r: (enlist (quote zz)) from: T}) 'r) -- (at (select {r: (enlist 'zz) from: T}) 'r)
+(at (select {r: (enlist (quote zz)) from: T where: (> i 1)}) 'r) -- [zz zz]
+(at (select {r: (enlist (quote zz)) c: i from: T}) 'r) -- [zz zz zz zz]
+(at (select {a: (sum i) r: (enlist (quote zz)) from: T}) 'r) -- (at (select {a: (sum i) r: (enlist 'zz) from: T}) 'r)
+(type (at (select {r: (enlist (quote zz)) from: E}) 'r)) -- 'SYM
+
+;; over an empty table, by: keeps the symbol's type
+(type (at (select {r: (quote zz) from: E by: k}) 'r)) -- 'SYM
+(type (at (select {r: (quote zz) from: E by: k}) 'r)) -- (type (at (select {r: 'zz from: E by: k}) 'r))
+
+;; the escape stays: (quote k) of a column k is the symbol, 'k the column
+(at (select {r: (enlist (quote k)) from: T}) 'r) -- (list [k] [k] [k] [k])
+(at (select {r: (enlist 'k) from: T}) 'r) -- (list [1] [2] [1] [2])
+(at (select {r: (== s (quote s)) from: T}) 'r) -- [false false false false]
+(select {from: T where: (quote i)}) !- type
+;; and of an output: a, written earlier, is read by 'a
+(at (select {a: (sum i) r: (enlist (quote a)) from: T}) 'r) -- (list [a] [a] [a] [a])
+;; a quoted form is data, a nested query reads its own table
+(at (select {r: (count (quote (enlist (quote zz)))) from: T}) 'r) -- [2]

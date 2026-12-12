@@ -270,6 +270,11 @@ its argument resolves first, so `(enlist 'price)` enlists the `price` column.
 (select {from: t x: (== sym (quote price))})   ; x: [false false true]
 ```
 
+A name that is no column of the from-table and no output has nothing to
+escape: there `(quote name)` and `'name` are one symbol and answer alike,
+so `(enlist (quote zz))` gives `zz` on each row as `(enlist 'zz)` does,
+and over an empty table both keep the `SYM` type.
+
 ### Whole-column projections
 
 A projection may be a whole-column verb — `distinct`, `asc`, `desc`,
