@@ -8555,6 +8555,8 @@ static void ray_register_builtins(void) {
     register_unary("min",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_min_fn);
     register_unary("max",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_max_fn);
     register_unary("first", RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_first_fn);
+    /* first's private name, for the query planner's rewrites (#2718) */
+    ray_env_set_first_head(ray_env_get_global(ray_sym_intern("first", 5)));
     register_unary("last",  RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_last_fn);
     /* med/dev/stddev/var materialise inline (no ray_lazy_append shell) — not LAZY_AWARE */
     register_unary("med",   RAY_FN_AGGR | RAY_REG_ROWWISE, ray_med_fn);

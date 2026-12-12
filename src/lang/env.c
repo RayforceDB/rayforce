@@ -969,6 +969,7 @@ ray_t* ray_env_builtin_global(int64_t sym_id) {
 }
 
 void ray_env_destroy(void) {
+    ray_env_set_first_head(NULL);
     env_globals_moved();
     /* Pop any remaining scopes */
     while (__VM->scope_depth > 0) ray_env_pop_scope();
@@ -1037,10 +1038,21 @@ static ray_t* env_call_frame_value(ray_scope_frame_t* f, int64_t sym_id) {
 /* A global by name, on any thread, with no lock: the name's cell (see
  * g_env).  An id past the directory, or in a range with no page, was never
  * bound. */
+/* first's private name (RAY_FIRST_HEAD_ID), answered with no binding: no
+ * cell, listing, count or snapshot holds it, and no program can bind it
+ * (#2718).  Set once at startup (ray_env_set_first_head). */
+static ray_t* g_first_head;
+void ray_env_set_first_head(ray_t* fn) {
+    if (fn) ray_retain(fn);
+    if (g_first_head) ray_release(g_first_head);
+    g_first_head = fn;
+}
+
 static inline ray_t* env_global_lookup(int64_t sym_id) {
     env_dir_t* d = __atomic_load_n(&g_env.dir, __ATOMIC_ACQUIRE);
     uint64_t hi = (uint64_t)sym_id >> ENV_PAGE_BITS;
-    if (__builtin_expect(hi >= d->n, 0)) return NULL;
+    /* past the directory: never bound, but for first's private name */
+    if (__builtin_expect(hi >= d->n, 0)) return sym_id == RAY_FIRST_HEAD_ID ? g_first_head : NULL;
     env_page_t* p = atomic_load_explicit(&d->page[hi], memory_order_acquire);
     if (__builtin_expect(!p, 0)) return NULL;
     return atomic_load_explicit(&p->val[sym_id & (ENV_PAGE_CELLS - 1)], memory_order_acquire);
