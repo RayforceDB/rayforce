@@ -688,6 +688,47 @@ static test_result_t test_dict_find_idx_guid(void) {
 
 /* find_idx — keys_have_nulls path with non-null query: must skip null
  * slots and match a valid one. */
+/* A probe of another type than the keys, through a duration (TIMESPAN keys
+ * and an I64 or F64 probe, I64 keys and a TIMESPAN probe), compares each
+ * cell in place: no allocation, so every allocation failing around it
+ * leaves the answer the key's index, never a miss. */
+static test_result_t test_dict_find_idx_cross_no_alloc(void) {
+    ray_t* kspan = ray_vec_new(RAY_TIMESPAN, 3);
+    ray_t* ki64 = ray_vec_new(RAY_I64, 3);
+    TEST_ASSERT_TRUE(kspan && !RAY_IS_ERR(kspan) && ki64 && !RAY_IS_ERR(ki64));
+    for (int64_t i = 0; i < 3; i++) {
+        ((int64_t*)ray_data(kspan))[i] = i + 1;
+        ((int64_t*)ray_data(ki64))[i] = i + 1;
+    }
+    kspan->len = ki64->len = 3;
+    ray_t* v1 = ray_vec_new(RAY_I64, 3);
+    ray_t* v2 = ray_vec_new(RAY_I64, 3);
+    TEST_ASSERT_TRUE(v1 && !RAY_IS_ERR(v1) && v2 && !RAY_IS_ERR(v2));
+    v1->len = v2->len = 3;
+    memset(ray_data(v1), 0, 24);
+    memset(ray_data(v2), 0, 24);
+    ray_t* dspan = ray_dict_new(kspan, v1);
+    ray_t* di64 = ray_dict_new(ki64, v2);
+    TEST_ASSERT_TRUE(dspan && !RAY_IS_ERR(dspan) && di64 && !RAY_IS_ERR(di64));
+    ray_t* p_i64 = ray_i64(2);
+    ray_t* p_f64 = ray_f64(2.0);
+    ray_t* p_span = ray_timespan(2);
+    TEST_ASSERT_TRUE(p_i64 && p_f64 && p_span);
+    struct { ray_t* d; ray_t* p; } cases[] = { { dspan, p_i64 }, { dspan, p_f64 }, { di64, p_span } };
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+        TEST_ASSERT_EQ_I(ray_dict_find_idx(cases[c].d, cases[c].p), 1);
+        for (int64_t n = 1; n <= 4; n++) {
+            ray_alloc_fail_set_for_test(n, 1);
+            int64_t idx = ray_dict_find_idx(cases[c].d, cases[c].p);
+            ray_alloc_fail_set_for_test(0, 0);
+            TEST_ASSERT_FMT(idx == 1, "case %zu, allocation %lld failing: %lld", c, (long long)n, (long long)idx);
+        }
+    }
+    ray_release(p_i64); ray_release(p_f64); ray_release(p_span);
+    ray_release(dspan); ray_release(di64);
+    PASS();
+}
+
 static test_result_t test_dict_find_idx_with_nulls(void) {
     int64_t v1 = 10, v2 = 0, v3 = 30;
     ray_t* keys = ray_vec_new(RAY_I64, 3);
@@ -1440,6 +1481,7 @@ const test_entry_t dict_entries[] = {
     { "dict/find_idx_f32",                 test_dict_find_idx_f32,                 dict_setup, dict_teardown },
     { "dict/find_idx_guid",                test_dict_find_idx_guid,                dict_setup, dict_teardown },
     { "dict/find_idx_with_nulls",          test_dict_find_idx_with_nulls,          dict_setup, dict_teardown },
+    { "dict/find_idx_cross_no_alloc",      test_dict_find_idx_cross_no_alloc,      dict_setup, dict_teardown },
     { "dict/upsert_into_nondict",          test_dict_upsert_into_nondict,          dict_setup, dict_teardown },
     { "dict/upsert_null_d",                test_dict_upsert_null_d,                dict_setup, dict_teardown },
     { "dict/upsert_null_val",              test_dict_upsert_null_val,              dict_setup, dict_teardown },

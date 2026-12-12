@@ -32,8 +32,7 @@
 ;; ========== DICT IN TABLE ROW ==========
 (first (table [a b] (list [1 2] [3 4]))) -- {a:1 b:3}
 (at (first (table [a b] (list [1 2] [3 4]))) 'a) -- 1
-;; ========== KEYS FROM A SYMBOL FILE ==========
-;; A SYM column read from a splayed table holds positions in its symbol
+;; ========== KEYS FROM A SYMBOL FILE ===;; A SYM column read from a splayed table holds positions in its symbol
 ;; file.  A lookup by a symbol finds the key of the same text, as `find`
 ;; and `in` do, at every cell width the file gives the column.
 (.sys.exec "rm -rf /tmp/rfl_dict_symfile") -- 0
@@ -107,3 +106,33 @@ FD.d -- 30
 (key (as 'TABLE (dict (take FV [2 2]) (list [1] [2])))) -- [dv2 dv3]
 (set FV 0) (set DV 0)
 (.sys.exec "rm -rf rfl_dict_symvocab rfl_dict_symvocab.csv") -- 0
+;; typed keys found across numeric types, as atom_eq compares numbers: by
+;; value, a null meeting a null; a duration against a number as ns
+(at (dict [1 2 3] [10 20 30]) 2.0) -- 20
+(at (dict [1 2 3] [10 20 30]) 2.5) -- 0Nl
+(at (dict (as 'I32 [1 2 3]) [10 20 30]) 2) -- 20
+(at (dict (as 'I16 [1 2 3]) [10 20 30]) 3) -- 30
+(at (dict (as 'U8 [1 2 3]) [10 20 30]) 1.0) -- 10
+(at (dict [1.5 2.0] [10 20]) 2) -- 20
+(at (dict (as 'F32 [1.5 2.0]) [10 20]) 1.5) -- 10
+(at (dict [1 0Nl 3] [10 20 30]) (as 'I32 0Nl)) -- 20
+(at (dict [1 0Nl 3] [10 20 30]) 0Nf) -- 20
+(at (dict [1 2 3] [10 20 30]) 0Nf) -- 0Nl
+(at (dict [1 0Nl] [10 20]) -9223372036854775808.0) -- 0Nl
+(at (dict (as 'F64 [1 0Nl]) [10 20]) (as 'I32 0Nl)) -- 20
+(at (dict [9007199254740993 2] [1 2]) 9007199254740992.0) -- 1
+(at (dict [5 0] [1 2]) -0.0) -- 2
+(at (dict (as 'I32 [1 2]) [10 20]) 4294967297.0) -- 0Nl
+(at (dict (as 'U8 [1 2]) [10 20]) 257) -- 0Nl
+(at (dict (as 'BOOL [0 1]) [10 20]) 257) -- 0Nl
+(at (dict (as 'BOOL [0 1]) [10 20]) 1.0) -- 20
+(at (dict (as 'I32 [0Nl 1]) [10 20]) -2147483648.0) -- 0Nl
+(at (dict (as 'I16 [0Nl 1]) [10 20]) -32768) -- 0Nl
+(at (dict (as 'TIMESPAN [1 2]) [10 20]) 2) -- 20
+(at (dict [1 2] [10 20]) 0D00:00:00.000000002) -- 20
+(at (dict [1 2 3] [10 20 30]) [2.0 3.0 4.0]) -- (list 20 30 0Nl)
+(at (dict (as 'I32 [1 2 3]) [10 20 30]) [3 1]) -- (list 30 10)
+;; other types stay apart, as atom_eq keeps them
+(at (dict [2024.01.01 2024.01.02] [1 2]) 8767) -- 0Nl
+(at (dict [a b] [1 2]) "a") -- 0Nl
+(at (dict [1 2] [10 20]) 'a) -- 0Nl

@@ -69,6 +69,8 @@ static inline bool ray_point_diff(const ray_t* a, const ray_t* b) {
     return x == y && (x == RAY_TIME || x == RAY_TIMESTAMP);
 }
 int8_t ray_timespan_binary_type(uint16_t op, int8_t a, int8_t b);
+int ray_timespan_atom_eq(ray_t* a, ray_t* b);
+ray_t ray_timespan_cell(ray_t* v, int64_t row);
 ray_t* ray_timespan_binary(uint16_t op, ray_t* a, ray_t* b);
 ray_t* ray_timespan_xbar(ray_t* values, ray_t* width);
 #ifdef DEBUG

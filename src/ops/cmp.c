@@ -378,6 +378,18 @@ static ray_t* eq_key_find(ray_t* keys, ray_t* probes) {
     return out;
 }
 
+/* The dict `d` with its keys boxed into a list of cells (retained as it is
+ * when they already are one).  A new reference or an error. */
+static ray_t* eq_dict_boxed_keys(ray_t* d) {
+    ray_t* k = ray_dict_keys(d);
+    ray_t* v = ray_dict_vals(d);
+    if (k->type == RAY_LIST) { ray_retain(d); return d; }
+    ray_t* bk = to_boxed_list(k);
+    if (!bk || RAY_IS_ERR(bk)) return bk ? bk : ray_error("oom", NULL);
+    ray_retain(v);
+    return ray_dict_new(bk, v);
+}
+
 /* Keep equality's container shape while delegating cells to the existing
  * atomic mapper, including numeric promotion and nested lists. */
 static inline __attribute__((always_inline)) ray_t* eq_container(ray_t* a, ray_t* b) {
@@ -434,8 +446,20 @@ static inline __attribute__((always_inline)) ray_t* eq_container(ray_t* a, ray_t
         ray_retain(union_keys);
         return ray_dict_new(union_keys, values);
     }
-    if (more && keys->type != more->type)
-        return ray_error("type", "==: dictionary key types must match");
+    if (more && keys->type != more->type) {
+        /* Keys of two types (a keyed table's typed key column against
+         * another type's, or against a list of key cells) compare cell by
+         * cell as atom_eq does: both sides' keys boxed into lists, as keys
+         * that are lists of cells already are. */
+        ray_t* a2 = eq_dict_boxed_keys(a);
+        if (!a2 || RAY_IS_ERR(a2)) return a2 ? a2 : ray_error("oom", NULL);
+        ray_t* b2 = eq_dict_boxed_keys(b);
+        if (!b2 || RAY_IS_ERR(b2)) { ray_release(a2); return b2 ? b2 : ray_error("oom", NULL); }
+        ray_t* r = ray_eq_fn(a2, b2);   /* list keys now: no second boxing */
+        ray_release(a2);
+        ray_release(b2);
+        return r;
+    }
     if (more) {
         ray_t* same = ray_identical_fn(keys, more);
         if (!same || RAY_IS_ERR(same)) return same;

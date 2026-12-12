@@ -324,7 +324,7 @@ The time-series vector functions above are lazy-aware DAG operations for vector 
 | `delete` | unary, special | Remove the rows a predicate matches: `{from: 't where: p}` removes them in place, `{from: t where: p}` returns a new table. Both clauses are required | `(delete {from: 'trades where: (> price 100)})` |
 | `modify` | variadic | Functional table update (returns new table) | `(modify trades 'price (fn [p] (* p 1.1)))` |
 
-`xkey` returns a dictionary keyed by unique key column value(s). Duplicate keys are a domain error; use `xgroup` to get a dictionary whose values are grouped table slices. Passing a typed vector of keys to `at` performs a batch lookup and returns a list of the corresponding values.
+`xkey` returns a dictionary keyed by unique key column value(s). With one key column the keys are that column, a typed vector; with several, a list of key rows. As in any dictionary, a key of another numeric type finds the equal one (`2.0` or `2i` finds `2`; a duration and a number compare as nanoseconds). Duplicate keys are a domain error; use `xgroup` to get a dictionary whose values are grouped table slices. Passing a typed vector of keys to `at` performs a batch lookup and returns a list of the corresponding values.
 
 Dictionary literals are literals: their entries are not evaluated, just as the
 elements of other literals are not evaluated. Use `(dict keys values)` to

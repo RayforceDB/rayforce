@@ -6615,6 +6615,54 @@ ray_t* ray_at_fn(ray_t* vec, ray_t* idx) {
                 ray_release(pos);
                 return out;
             }
+            /* LIST keys (a multi-column keyed table's, or mixed cells) with
+             * LIST values: one set over the keys, hashed as atom_eq compares
+             * them (list_set_t), instead of a scan of every key per probe.
+             * The keys are added last to first, so a hash's chain lists them
+             * in key order and a probe takes the first equal key, as the
+             * scan does.  A missing key is 0Nl, as below.  A key is hashed
+             * at several times the cost of one atom_eq, so a few probes
+             * into few keys scan (measured: 10 probes into 100 keys). */
+            if (dkeys && dvals && dkeys->type == RAY_LIST && dvals->type == RAY_LIST &&
+                ray_is_vec(idx) && n * dkeys->len > 16 * (n + dkeys->len)) {
+                int spans = ray_key_spans(dkeys);
+                if (ray_has_timespan(idx)) spans |= RAY_KEY_SPAN_ATOM;
+                ray_t** kcells = (ray_t**)ray_data(dkeys);
+                ray_t** vcells = (ray_t**)ray_data(dvals);
+                list_set_t ks;
+                if (!list_set_init(&ks, kcells, dkeys->len, spans)) { ray_release(out); return ray_error("oom", NULL); }
+                for (int64_t i = dkeys->len - 1; i >= 0; i--)
+                    list_set_add(&ks, i, ray_key_hash(kcells[i], spans));
+                for (int64_t j = 0; j < n; j++) {
+                    int allocated = 0;
+                    ray_t* key = collection_elem(idx, j, &allocated);
+                    if (!key || RAY_IS_ERR(key)) {
+                        list_set_destroy(&ks); ray_release(out);
+                        return key ? key : ray_error("oom", NULL);
+                    }
+                    uint64_t h = ray_key_hash(key, spans);
+                    int64_t hit = -1;
+                    for (uint64_t at = h & ks.mask; ks.head[at] >= 0; at = (at + 1) & ks.mask) {
+                        if (ks.hash[at] != h) continue;
+                        for (int64_t i = ks.head[at]; i >= 0 && hit < 0; i = ks.next[i])
+                            if (atom_eq(kcells[i], key)) hit = i;
+                        break;
+                    }
+                    if (allocated) ray_release(key);
+                    ray_t* value;
+                    if (hit >= 0 && vcells[hit]) { value = vcells[hit]; ray_retain(value); }
+                    else value = ray_typed_null(-RAY_I64);   /* 0Nl for missing key */
+                    if (!value || RAY_IS_ERR(value)) {
+                        list_set_destroy(&ks); ray_release(out);
+                        return value ? value : ray_error("oom", NULL);
+                    }
+                    out = ray_list_append_take(out, value);
+                    ray_release(value);
+                    if (!out || RAY_IS_ERR(out)) { list_set_destroy(&ks); return out ? out : ray_error("oom", NULL); }
+                }
+                list_set_destroy(&ks);
+                return out;
+            }
             for (int64_t i = 0; i < n; i++) {
                 int allocated = 0;
                 ray_t* key = collection_elem(idx, i, &allocated);

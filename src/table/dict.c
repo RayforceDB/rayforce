@@ -30,6 +30,7 @@
 #include "lang/internal.h"   /* atom_eq for RAY_LIST key compares */
 #include "ops/idxop.h"       /* ray_index_find_atom: keyed lookup via an attached hash */
 #include "lang/format.h"     /* ray_fmt: a duplicate key named in its error */
+#include "ops/ops.h"         /* ray_timespan_atom_eq: a duration key compared in place */
 #include <string.h>
 
 /* --------------------------------------------------------------------------
@@ -202,6 +203,96 @@ ray_t* ray_container_probe_sym(ray_t* v, int64_t sym_id) {
  * mismatch rather than erroring; the caller surfaces the error.
  * -------------------------------------------------------------------------- */
 
+/* One of atom_eq's numeric types: two of them, of different types, are
+ * equal when their values as doubles are (as_f64). */
+static inline bool dict_numeric_type(int8_t t) {
+    return t == RAY_I64 || t == RAY_I32 || t == RAY_I16 || t == RAY_U8 ||
+           t == RAY_BOOL || t == RAY_F64 || t == RAY_F32;
+}
+
+/* Typed `keys` probed by `key_atom` of another type: the first cell atom_eq
+ * calls equal to it, as a scan of the boxed cells (a LIST of keys) finds.
+ * Two numeric types: a null meets a null (one null class), and a value a
+ * cell of the same double value; a cell is null by its payload, as its
+ * boxed atom is.  A TIMESPAN on either side: atom_eq on each boxed cell,
+ * whose duration rules (numbers read as nanoseconds, TIME as ns, ...) are
+ * kept in one place.  Any other pair of types holds no equal cell. */
+static __attribute__((noinline, cold)) int64_t dict_find_idx_cross(ray_t* keys, ray_t* key_atom) {
+    int8_t kt = keys->type;
+    int64_t n = keys->len;
+    if (kt == RAY_TIMESPAN || key_atom->type == -RAY_TIMESPAN) {
+        /* atom_eq's duration rule, each cell compared in place on the
+         * stack: no allocation, so no failure to answer as a miss.  A key
+         * type with no duration comparison (SYM, GUID, STR, DATE) meets no
+         * probe, as atom_eq answers. */
+        if (ray_timespan_binary_type(OP_EQ, (int8_t)-kt, key_atom->type) <= 0) return -1;
+        for (int64_t i = 0; i < n; i++) {
+            ray_t cell = ray_timespan_cell(keys, i);
+            if (ray_timespan_atom_eq(&cell, key_atom)) return i;
+        }
+        return -1;
+    }
+    if (!dict_numeric_type(kt) || !is_numeric(key_atom)) return -1;
+    bool key_null = RAY_ATOM_IS_NULL(key_atom);
+    double k = key_null ? 0.0 : as_f64(key_atom);
+    const void* base = ray_data(keys);   /* slice-safe */
+    /* Integer keys and a value below 2^53: a cell equals it as a double
+     * exactly when it equals it as an integer (a cell past 2^53 converts
+     * to a double past k), so the scan compares integers.  A fraction, or
+     * a value outside the keys' range, equals no cell; a value on their
+     * null sentinel keeps the double scan below, which skips null cells. */
+    if (!key_null && kt != RAY_F64 && kt != RAY_F32 && (k < 0 ? -k : k) < 9007199254740992.0) {
+        int64_t kv = (int64_t)k;
+        if ((double)kv != k) return -1;   /* a fraction */
+#define DICT_CROSS_INT(T) do {                                      \
+        const T* a = (const T*)base;                                \
+        T v = (T)kv;                                                \
+        for (int64_t i = 0; i < n; i++) if (a[i] == v) return i;    \
+        return -1;                                                  \
+    } while (0)
+        switch (kt) {
+            case RAY_I64:
+                if (kv != NULL_I64) DICT_CROSS_INT(int64_t);
+                break;
+            case RAY_I32:
+                if (kv < INT32_MIN || kv > INT32_MAX) return -1;
+                if (kv != NULL_I32) DICT_CROSS_INT(int32_t);
+                break;
+            case RAY_I16:
+                if (kv < INT16_MIN || kv > INT16_MAX) return -1;
+                if (kv != NULL_I16) DICT_CROSS_INT(int16_t);
+                break;
+            case RAY_U8:
+                if (kv < 0 || kv > 255) return -1;
+                DICT_CROSS_INT(uint8_t);
+            case RAY_BOOL:
+                if (kv < 0 || kv > 1) return -1;
+                DICT_CROSS_INT(uint8_t);
+            default: break;
+        }
+#undef DICT_CROSS_INT
+    }
+#define DICT_CROSS_LOOP(T, IS_NULL) do {                          \
+        const T* a = (const T*)base;                              \
+        for (int64_t i = 0; i < n; i++) {                         \
+            bool cn = (IS_NULL);                                  \
+            if (key_null ? cn : (!cn && (double)a[i] == k)) return i; \
+        }                                                         \
+        return -1;                                                \
+    } while (0)
+    switch (kt) {
+        case RAY_I64:  DICT_CROSS_LOOP(int64_t, a[i] == NULL_I64);
+        case RAY_I32:  DICT_CROSS_LOOP(int32_t, a[i] == NULL_I32);
+        case RAY_I16:  DICT_CROSS_LOOP(int16_t, a[i] == NULL_I16);
+        case RAY_F64:  DICT_CROSS_LOOP(double, a[i] != a[i]);
+        case RAY_F32:  DICT_CROSS_LOOP(float, a[i] != a[i]);
+        case RAY_U8:
+        case RAY_BOOL: DICT_CROSS_LOOP(uint8_t, false);
+        default:       return -1;
+    }
+#undef DICT_CROSS_LOOP
+}
+
 /* ray_dict_find_idx; `rt`: SYM keys known to be over the runtime domain
  * (ray_dict_upsert re-expresses file keys first), their cells ids. */
 static inline __attribute__((always_inline)) int64_t dict_find_idx_impl(ray_t* d, ray_t* key_atom, bool rt) {
@@ -222,8 +313,9 @@ static inline __attribute__((always_inline)) int64_t dict_find_idx_impl(ray_t* d
         return -1;
     }
 
-    /* Typed-vector keys: atom type must match. */
-    if (key_atom->type != -kt) return -1;
+    /* Typed-vector keys probed by an atom of another type: the cells
+     * compare as atom_eq compares them (dict_find_idx_cross). */
+    if (key_atom->type != -kt) return dict_find_idx_cross(keys, key_atom);
 
     /* Keys carrying a hash index (`.attr.set 'grouped` / `'unique`): one
      * probe instead of the scan below.  -2 = not eligible → scan. */

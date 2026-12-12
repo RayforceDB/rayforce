@@ -1445,6 +1445,37 @@ ray_t* ray_xkey_fn(ray_t* tbl, ray_t* keys_arg) {
     }
 
     ray_free_raw(ht);
+
+    /* One plain typed key column is the dict's keys as it is, a typed
+     * vector: a scalar lookup compares values of one type (or probes an
+     * index the column carries), and `at` with a vector of keys resolves
+     * them in one `find`.  A LIST of boxed cells was searched by atom_eq
+     * over every key per lookup.  A SYM column over a symbol file gives its
+     * keys as the runtime ids the boxed cells above carry, the ids a
+     * lookup's symbols have.  Composite and LIST keys stay boxed. */
+    if (nkeys == 1 && ray_is_vec(key_cols[0])) {
+        ray_t* kc = key_cols[0];
+        ray_t* tk;
+        if (kc->type == RAY_SYM && ray_sym_vec_domain(kc) != ray_sym_runtime_domain()) {
+            tk = ray_sym_vec_new(RAY_SYM_W64, nrows);
+            if (!tk || RAY_IS_ERR(tk)) {
+                ray_release(keys); ray_release(vals);
+                ray_free_raw(key_cols); ray_free_raw(key_syms);
+                return tk ? tk : ray_error("oom", NULL);
+            }
+            tk->len = nrows;
+            ray_t** cells = (ray_t**)ray_data(keys);
+            int64_t* ids = (int64_t*)ray_data(tk);
+            for (int64_t r = 0; r < nrows; r++)
+                ids[r] = RAY_ATOM_IS_NULL(cells[r]) ? 0 : cells[r]->i64;
+        } else {
+            ray_retain(kc);
+            tk = kc;
+        }
+        ray_release(keys);
+        keys = tk;
+    }
+
     ray_free_raw(key_cols);
     ray_free_raw(key_syms);
     return ray_dict_new(keys, vals);

@@ -210,8 +210,8 @@ Dictionaries share the same physical layout as tables — a 2-pointer block (`ty
 
 Supported *keys* shapes:
 
-- A typed vector — any of `RAY_SYM`, `RAY_BOOL`, `RAY_U8`, `RAY_I16`, `RAY_I32`, `RAY_I64`, `RAY_F32`, `RAY_F64`, `RAY_DATE`, `RAY_TIME`, `RAY_TIMESTAMP`, `RAY_STR`, `RAY_GUID`.  Lookup is value-equality; sentinel nulls are honored so `0Nl` doesn't collide with a real `0`.
-- A `RAY_LIST` of boxed atoms — used for heterogeneous keys (the only shape that can hold both `'sym` and `"str"` keys in the same dict).  Lookup falls back to `atom_eq`.
+- A typed vector — any of `RAY_SYM`, `RAY_BOOL`, `RAY_U8`, `RAY_I16`, `RAY_I32`, `RAY_I64`, `RAY_F32`, `RAY_F64`, `RAY_DATE`, `RAY_TIME`, `RAY_TIMESTAMP`, `RAY_STR`, `RAY_GUID`.  Lookup is value-equality; sentinel nulls are honored so `0Nl` doesn't collide with a real `0`.  A probe of another type matches as `atom_eq` compares: a number of any width or a float by value (`(at (dict [1 2 3] [10 20 30]) 2.0)` is `20`), a null a null of a numeric type, and a duration a number, or a `TIME` or `TIMESTAMP` by its time of day, as `==` compares them; any other type misses.  `get`, `remove` and `alter … set` find a key the same way.  A one-column `xkey` keeps its key column typed, so the same holds for a keyed table.
+- A `RAY_LIST` of boxed atoms — used for heterogeneous keys (the only shape that can hold both `'sym` and `"str"` keys in the same dict), and the keys of `xgroup` and of a composite `xkey`.  Lookup compares by `atom_eq`, as for typed keys.
 
 Supported *vals* shapes:
 
@@ -235,7 +235,7 @@ ray> (dict [1 2 1] [10 20 30])
 error: domain: dict: duplicate key 1
 ```
 
-To build a dict whose keys are real `RAY_I64` / `RAY_GUID` / temporal values — i.e. ones a numeric or temporal lookup atom will actually match — use `(dict keys vals)` with an explicitly typed keys vector or call `ray_dict_new` from C.
+To build a dict whose keys are real `RAY_I64` / `RAY_GUID` / temporal values — i.e. ones a numeric or temporal lookup atom will actually match, a number of another width included — use `(dict keys vals)` with an explicitly typed keys vector or call `ray_dict_new` from C.  `==` of two dicts whose keys differ in type matches their keys as `atom_eq` does.
 
 ```lisp
 ; Dictionary literal (curly braces)
