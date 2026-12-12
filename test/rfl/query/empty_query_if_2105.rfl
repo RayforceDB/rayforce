@@ -97,8 +97,11 @@
 (select {r: (if (> n 1) (+ n 1) (> n 2) (neg n) 0) q: (in (+ s 1) s) from: T where: (> n 9)}) !- type
 (select {r: (> n 1) q: (in (+ s 1) s) from: E}) !- type
 (select {r: n from: E where: (> (+ s 1) 0)}) !- type
-;; an arm that may raise keeps the if as before: the run is not taken
-(count (select {r: (if (> n 1) (neg s) 0) q: (in (+ s 1) s) from: E})) -- 0
+;; an arm that may raise keeps the if as before: the run is not taken, and
+;; the membership of a column in a column beside it is read whole, as the
+;; direct call reads it, so its type error stands over no rows as over rows
+(count (select {r: (if (> n 1) (neg s) 0) q: (in (+ s 1) s) from: E})) !- type
+(count (select {r: (if (> n 1) (neg s) 0) q: (in (+ n 1) n) from: E})) -- 0
 ;; an update writing a column of another type raises over rows, and does
 (update {s: (> n 1) from: E}) !- type
 (update {s: (if (> n 1) (+ n 1) 0) from: E}) !- type

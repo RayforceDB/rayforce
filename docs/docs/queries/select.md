@@ -1055,6 +1055,33 @@ Other shapes, and such outputs past the sixteenth in one select, evaluate
 `a` again for the membership, as before
 ([#2297](https://github.com/RayforceDB/rayforce/issues/2297)).
 
+In a select without `by:`, a column tested against a column, `(in x w)` or
+`(not-in x w)`, reads its set from the rows the `where:` keeps: each kept
+row's `x` is tested against the kept rows' `w`, as `(sum w)` reads them,
+written alone, inside an aggregate or another call, beside an output the
+select reads row by row, and over a parted table. Before, under a `where:`
+the kept rows were tested against the whole column, beside such an output
+each row's cell against its own cell of `w`, and an aggregate over a parted
+table against each partition's `w`; under an `and`, an `or` or an `if` arm
+beside such an output it still is, as a whole-column verb there is read row
+by row. A set computed from the columns is read the same way, at the kept
+rows: a running function in it, `(in x (sums w))`, runs over the whole
+table, as [under `where:`](#running-functions-under-where) everywhere, so
+its set is the whole table's running values at the kept rows, not the
+running values of the kept rows. A set that is no value per row is taken
+whole, of any length, as the direct call takes it: a vector written in
+place, a global, or a value computed from them or from an aggregate, such as
+`(+ W (sum w))`, whose aggregate reads the kept rows as `(sum w)` does. The `where:` itself, and an `update` with
+`where:`, read the set over the whole table. Each row is tested as the
+query tests it: a null `x` is a member of no set, one holding a null
+included, where the bare `in` finds a null in a set that holds one:
+
+```lisp
+(set T (table [w x g] (list [1.0 2.5 3.0 0.5 1.5 2.0] [2.5 9.0 1.0 0.5 3.0 7.0] [0 0 1 1 2 2])))
+(at (select {r: (in x w) from: T where: (> g 0)}) 'r)   ; [false true true false]
+(at (update {r: (in x w) from: T where: (> g 0)}) 'r)   ; [false false true true true false]
+```
+
 Under `by:` an atom written as a cast, a quoted form or a call of pure
 builtins that are no aggregates, such as `(as 'I32 1)`, `(quote q)` or
 `(+ 0 1)`, is the atom its value is: an `update` writes

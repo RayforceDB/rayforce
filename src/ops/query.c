@@ -12204,6 +12204,16 @@ static bool wv_walk_stmts(ray_t* const* sts, int64_t nst, ray_t* tbl, int depth,
     return false;
 }
 
+/* Is `e`, called through the builtin `fn`, an in or a not-in whose needle
+ * and set both read a row of `tbl`, such as (in x w) over columns x, w? */
+static bool in_call_tests_row_set(ray_t* e, const ray_t* fn, ray_t* tbl) {
+    if (e->len != 3 || fn->type != RAY_BINARY) return false;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    if (f != (const void*)ray_in_eval_fn && f != (const void*)ray_not_in_fn) return false;
+    ray_t** es = (ray_t**)ray_data(e);   /* not-a-table */
+    return expr_refs_row_column(es[1], tbl) && expr_refs_row_column(es[2], tbl);
+}
+
 /* What the aggregate walk of the query's own expression saw on its way
  * (expr_nests_helper_agg_sj): a head holding str-join, or a call whose
  * arguments it did not walk.  Either sends the output to the full test
@@ -12386,6 +12396,10 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
          * over the whole column (#2084) */
         if (!sc && substr_call_whole(e, fn, tbl)) return true;
     }
+    /* in / not-in of rows in a set read from the rows: the set is the
+     * whole column (the rows a where: keeps), as the direct call and the
+     * plan read it, not each row's cell against the other's cell */
+    if (!agg && !sc && in_call_tests_row_set(e, fn, tbl)) return true;
     for (int64_t i = 1; i < e->len; i++)
         if (expr_nests_whole_verb_in(es[i], tbl, depth + 1, sc, agg)) return true;
     return false;

@@ -13561,6 +13561,39 @@ static int group_expr_src_syms(ray_graph_t* g, uint32_t root_id,
     return n;
 }
 
+/* Does the row-local subtree at `root_id` (one group_expr_src_syms admitted)
+ * hold an in / not-in whose set is one value per row (ray_op_rows_aligned)? */
+static bool group_expr_in_row_set(ray_graph_t* g, uint32_t root_id) {
+    uint32_t nc = g->node_count;
+    if (nc > 4096 || root_id >= nc) return true;
+    uint32_t stack[64];
+    int sp = 0;
+    bool visited[4096];
+    memset(visited, 0, nc * sizeof(bool));
+    stack[sp++] = root_id;
+    while (sp > 0) {
+        uint32_t nid = stack[--sp];
+        if (nid >= nc || visited[nid]) continue;
+        visited[nid] = true;
+        ray_op_t* node = &g->nodes[nid];
+        if (node->opcode == OP_SCAN || node->opcode == OP_CONST) continue;
+        if ((node->opcode == OP_IN || node->opcode == OP_NOT_IN) &&
+            node->arity == 2 && node->in_id[1] < nc &&
+            ray_op_rows_aligned(g, &g->nodes[node->in_id[1]])) return true;
+        for (int i = 0; i < node->arity && i < 2; i++) {
+            if (node->in_id[i] == RAY_OP_NONE) continue;
+            if (sp >= 64) return true;
+            stack[sp++] = node->in_id[i];
+        }
+        ray_op_ext_t* nx = find_ext(g, nid);
+        if (nx && nx->third_in != RAY_OP_NONE && nx->third_in != 0) {
+            if (sp >= 64) return true;
+            stack[sp++] = nx->third_in;
+        }
+    }
+    return false;
+}
+
 /* Materialize a pure row-local expr subtree over partition `p` of parted_tbl.
  * Borrows segment[p] of each source column named in src_syms[] (all must be
  * plain PARTED columns) into a throwaway sub-table, evaluates `root` via
@@ -14340,6 +14373,9 @@ static ray_t* exec_group_parted(ray_graph_t* g, ray_op_t* op, ray_t* parted_tbl,
              * row-local scalar exprs and record its source columns. */
             int ns = group_expr_src_syms(g, ext->agg_ins[a], esrc, (int)bsz);
             if (ns <= 0) { can_partition = 0; break; }
+            /* Keyless, an in / not-in of a set read from the rows tests the
+             * whole (kept) column, not one partition's: the concat path */
+            if (n_keys == 0 && group_expr_in_row_set(g, ext->agg_ins[a])) { can_partition = 0; break; }
             char nbuf[24];
             int nl = snprintf(nbuf, sizeof(nbuf), "_gpa%u", (unsigned)a);
             int64_t synth = ray_sym_intern(nbuf, (size_t)nl);

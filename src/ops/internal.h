@@ -2257,6 +2257,12 @@ bool dag_can_stream(ray_graph_t* g, ray_op_t* root);
  * Read-only and bounded; false declines a rewrite, not the language program.
  * This does not prove structural-domain or exception-order equivalence. */
 bool ray_expr_subset_invariant(ray_graph_t* g, uint32_t root_id);
+/* Is node `op` one value per row of the query's table, row for row: a scan
+ * of the default table, or element-wise, running or `if` nodes over one?
+ * A reduction of the rows, a constant, and anything unclassified is not.
+ * Defined in exec.c; the set of an in / not-in under a where: (exec.c) and
+ * a parted keyless aggregate of one (group.c) ask it. */
+bool ray_op_rows_aligned(ray_graph_t* g, ray_op_t* op);
 /* Does node `id` read the default table's rows, through filters, aliases
  * and materializations only?  Defined in opt.c; the correspondence
  * ray_expr_subset_invariant leaves to its caller. */
