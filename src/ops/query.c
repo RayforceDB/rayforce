@@ -22855,7 +22855,10 @@ typedef struct {
  * and not-in, I64 for find with NULL_I64 a miss), or its sum, the count of
  * rows in or not in the set or the sum of the positions find found
  * (GM_SUM).  *miss is set when find missed. */
-enum { GM_CELL = 0, GM_SUM = 1 };
+enum { GM_CELL = 0, GM_SUM = 1, GM_STATS = 2 };
+/* GM_STATS, find's (gm_fstats): the places found in a group, their least
+ * and greatest; the sum is returned as GM_SUM returns it */
+typedef struct { int64_t hits, lo, hi; } gm_stats_t;
 
 #define GM_SLOT(t, k, s)                                                            \
     do {                                                                            \
@@ -22916,6 +22919,38 @@ GM_GROUP(gm_group_i32, int32_t, GM_KEY_INT, GM_NULL_I32)
 GM_GROUP(gm_group_i64, int64_t, GM_KEY_INT, GM_NULL_I64)
 GM_GROUP(gm_group_f64, double, gm_key_f64, GM_NULL_F64)
 GM_GROUP(gm_group_id, uint64_t, GM_KEY_SYM, GM_NULL_SYM)
+/* find's places in one group, for avg, min and max (GM_STATS): the sum
+ * returned, the count, least and greatest in *st; the slots keyed as
+ * GM_GROUP keys them */
+#define GM_FSTATS(NAME, T, KEY)                                                                        \
+static int64_t NAME(const T* xd, const T* wd, const int64_t* rows, int64_t n, const gm_tab_t* t,       \
+                    int64_t stamp, gm_stats_t* st) {                                                    \
+    gm_slot_t* ht = t->ht;                                                                              \
+    for (int64_t j = 0; j < n; j++) {                                                                   \
+        uint64_t k = KEY(wd[rows[j]]), s;                                                               \
+        GM_SLOT(t, k, s);                                                                               \
+        if (ht[s].stamp != stamp) { ht[s].stamp = stamp; ht[s].key = k; ht[s].pos = j; }                \
+    }                                                                                                   \
+    int64_t acc = 0, hits = 0, lo = 0, hi = 0;                                                          \
+    for (int64_t j = 0; j < n; j++) {                                                                   \
+        uint64_t k = KEY(xd[rows[j]]), s;                                                               \
+        GM_SLOT(t, k, s);                                                                               \
+        if (s == UINT64_MAX || ht[s].stamp != stamp || ht[s].key != k) continue;                        \
+        int64_t p = ht[s].pos;                                                                          \
+        acc += p;                                                                                       \
+        if (!hits++ || p < lo) lo = p;                                                                  \
+        if (hits == 1 || p > hi) hi = p;                                                                \
+    }                                                                                                   \
+    st->hits = hits; st->lo = lo; st->hi = hi;                                                          \
+    return acc;                                                                                         \
+}
+GM_FSTATS(gm_fstats_u8, uint8_t, GM_KEY_INT)
+GM_FSTATS(gm_fstats_i16, int16_t, GM_KEY_INT)
+GM_FSTATS(gm_fstats_i32, int32_t, GM_KEY_INT)
+GM_FSTATS(gm_fstats_i64, int64_t, GM_KEY_INT)
+GM_FSTATS(gm_fstats_f64, double, gm_key_f64)
+GM_FSTATS(gm_fstats_id, uint64_t, GM_KEY_SYM)
+#undef GM_FSTATS
 #undef GM_GROUP
 #undef GM_KEY_INT
 #undef GM_KEY_SYM
@@ -22940,6 +22975,21 @@ static int64_t gm_group(ray_t* x, ray_t* w, const uint64_t* xs, const uint64_t* 
     case RAY_F64: return gm_group_f64(xd, wd, rows, n, t, stamp, kind, mode, out, miss);
     case RAY_SYM: return gm_group_id(xs, ws, rows, n, t, stamp, kind, mode, out, miss);
     default: return gm_group_i64(xd, wd, rows, n, t, stamp, kind, mode, out, miss);
+    }
+}
+
+/* gm_fstats_* for the columns' type, as gm_group dispatches. */
+static int64_t gm_fstats(ray_t* x, ray_t* w, const uint64_t* xs, const uint64_t* ws, const int64_t* rows, int64_t n,
+                         const gm_tab_t* t, int64_t stamp, gm_stats_t* st) {
+    const void* xd = ray_data(x);
+    const void* wd = ray_data(w);
+    switch (x->type) {
+    case RAY_BOOL: case RAY_U8: return gm_fstats_u8(xd, wd, rows, n, t, stamp, st);
+    case RAY_I16: return gm_fstats_i16(xd, wd, rows, n, t, stamp, st);
+    case RAY_I32: case RAY_DATE: case RAY_TIME: return gm_fstats_i32(xd, wd, rows, n, t, stamp, st);
+    case RAY_F64: return gm_fstats_f64(xd, wd, rows, n, t, stamp, st);
+    case RAY_SYM: return gm_fstats_id(xs, ws, rows, n, t, stamp, st);
+    default: return gm_fstats_i64(xd, wd, rows, n, t, stamp, st);
     }
 }
 
@@ -22983,7 +23033,12 @@ static ray_t* member_per_group(ray_t* expr, ray_t* tbl, const int64_t* idx_buf, 
         for (int64_t gi = 0; gi < n_groups; gi++) ((int64_t*)ray_data(r))[gi] = grp_cnt[gi];
         return r;
     }
-    int mode = agg == ray_sum_fn ? GM_SUM : GM_CELL;
+    /* avg, min and max are made in the pass too, each group's atom as the
+     * call on its cell gives it: of in and not-in from the count of trues
+     * (GM_SUM), of find from the places it found (GM_STATS), a group
+     * that found none null */
+    int stat = agg == ray_avg_fn ? 1 : agg == ray_min_fn ? 2 : agg == ray_max_fn ? 3 : 0;
+    int mode = agg == ray_sum_fn ? GM_SUM : stat ? (kind == 2 ? GM_STATS : GM_SUM) : GM_CELL;
     int64_t max_cnt = 0;
     for (int64_t gi = 0; gi < n_groups; gi++)
         if (grp_cnt[gi] > max_cnt) max_cnt = grp_cnt[gi];
@@ -23016,8 +23071,10 @@ static ray_t* member_per_group(ray_t* expr, ray_t* tbl, const int64_t* idx_buf, 
     }
     ray_t* result = NULL;
     int8_t typed_t = 0;
-    if (mode == GM_SUM) {
-        result = ray_vec_new(RAY_I64, n_groups);
+    if (mode != GM_CELL) {
+        /* sum: I64; avg: F64; min and max: B8 for in and not-in, I64 for find */
+        int8_t rt = stat == 1 ? RAY_F64 : stat && kind != 2 ? RAY_BOOL : RAY_I64;
+        result = ray_vec_new(rt, n_groups);
         if (!result || RAY_IS_ERR(result)) { scratch_free(hhdr); scratch_free(ihdr); return result ? result : ray_error("oom", NULL); }
         result->len = n_groups;
     }
@@ -23025,8 +23082,27 @@ static ray_t* member_per_group(ray_t* expr, ray_t* tbl, const int64_t* idx_buf, 
         const int64_t* rows = idx_buf + offsets[gi];
         int64_t n = grp_cnt[gi];
         bool miss = false;
-        if (mode == GM_SUM) {
+        if (!stat && mode == GM_SUM) {
             ((int64_t*)ray_data(result))[gi] = gm_group(x, w, xs, ws, rows, n, &t, gi + 1, kind, mode, NULL, &miss);
+            continue;
+        }
+        if (mode != GM_CELL) {
+            gm_stats_t st = { 0, 0, 0 };
+            int64_t acc = mode == GM_STATS ? gm_fstats(x, w, xs, ws, rows, n, &t, gi + 1, &st)
+                                           : gm_group(x, w, xs, ws, rows, n, &t, gi + 1, kind, mode, NULL, &miss);
+            if (kind != 2) {   /* acc trues of n rows */
+                if (stat == 1) ((double*)ray_data(result))[gi] = (double)acc / (double)n;
+                else ((uint8_t*)ray_data(result))[gi] = (uint8_t)(stat == 2 ? acc == n : acc > 0);
+                continue;
+            }
+            if (!st.hits) {   /* found nothing: null, as the call on the cell of nulls */
+                if (stat == 1) ((double*)ray_data(result))[gi] = NULL_F64;
+                else ((int64_t*)ray_data(result))[gi] = NULL_I64;
+                ray_vec_set_null(result, gi, true);
+                continue;
+            }
+            if (stat == 1) ((double*)ray_data(result))[gi] = (double)acc / (double)st.hits;
+            else ((int64_t*)ray_data(result))[gi] = stat == 2 ? st.lo : st.hi;
             continue;
         }
         ray_t* cell = ray_vec_new(kind == 2 ? RAY_I64 : RAY_BOOL, n);
