@@ -60421,10 +60421,14 @@ by_dict_done:
                     if (expr_in) { expr = expr_in; has_helper = query_expr_has_helper(expr); }
                     bool helper_agg = nests & 1, expr_sj = nests & 2;
                     int expr_agg = select_fallback_has_agg_bound(expr) || expr_sj;
-                    /* beside an aggregate only a find of the rows, which
-                     * the direct call reads whole with the aggregate as its
-                     * value over the (kept) column (#2708) */
-                    int nested_whole = (!expr_agg || (!expr_sj && expr_has_find_of_rows(expr, tbl, 0))) &&
+                    /* beside an aggregate too, when the output reads the
+                     * rows: a find of the rows (#2708), (+ (reverse x) (sum
+                     * x)) or (in x (list w (sum x))) is the direct call over
+                     * the whole (kept) columns, not each row's cell with the
+                     * aggregate folded first (#2710); an aggregate of such a
+                     * verb, (sum (reverse x)), stays one value */
+                    int nested_whole = (!expr_agg || (!expr_sj && (expr_has_find_of_rows(expr, tbl, 0) ||
+                                                                   expr_refs_row_column(expr, tbl)))) &&
                                        !is_whole_column_projection(expr, tbl) &&
                                        expr_nests_whole_verb(expr, tbl, 0);
                     /* its value one value of the rows (as the first pass

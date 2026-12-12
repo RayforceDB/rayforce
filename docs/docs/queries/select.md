@@ -312,6 +312,16 @@ collapses duplicates, `where` keeps the positions of the true rows):
 (select {price: (asc price) from: t})   ; ascending column
 ```
 
+In a select without `by:`, such a verb beside an aggregate of the rows is
+applied to the whole (kept) column as well, as the direct call and `update`
+apply it: `(+ (reverse x) (sum x))` adds the sum to the reversed column, and
+a set written with `list` beside an aggregate, `(in x (list w (sum x)))`,
+tests `x` against the two items of that list, the column `w` and the sum,
+not each row's pair of `w`'s cell and the sum. Before, such an output ran
+one row at a time with the aggregate folded first, so the verb saw one cell
+and the column kept its order
+([#2710](https://github.com/RayforceDB/rayforce/issues/2710)).
+
 The verb is the builtin the name holds, whatever it is spelled: a global
 alias `(set rv reverse)`, a lambda parameter or a `let` holding `reverse`
 reverses the column as `(reverse price)` does, and a name holding any other
