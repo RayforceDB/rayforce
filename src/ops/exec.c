@@ -5025,6 +5025,24 @@ static ray_t* exec_node_all_rows(ray_graph_t* g, ray_op_t* child) {
     return v;
 }
 
+/* The set of an in / not-in under a where:.  One whose values are the rows
+ * (ray_op_rows_aligned: one value per row of the query's table) is the rows
+ * the selection keeps, as the output's other reads see them; the column side
+ * stays whole, its rows gathered with the output.  Any other set (globals and
+ * literals, an aggregate of the rows, however computed, of any length) is
+ * the same whatever the where: keeps, and is returned as it is.  Consumes
+ * `set`.  Out of line: exec_node_inner keeps its code. */
+static __attribute__((noinline)) ray_t* exec_in_set_kept(ray_graph_t* g, ray_op_t* set_op, ray_t* set) {
+    if (set->len != ray_rowsel_meta(g->selection)->nrows || !ray_op_rows_aligned(g, set_op))
+        return set;
+    ray_t* ix = ray_rowsel_to_indices(g->selection);
+    if (!ix) { ray_release(set); return ray_error("oom", NULL); }
+    ray_t* kept = gather_by_idx(set, (int64_t*)ray_data(ix), ray_rowsel_meta(g->selection)->total_pass);
+    ray_release(ix);
+    ray_release(set);
+    return kept;
+}
+
 static void exec_filt_keep(const int64_t** keep, int* keep_n);
 /* `tbl` narrowed to the keep-set's columns (each retained), for a head over
  * a filter whose select gathers only those (#1691); NULL keeps every column. */
@@ -5083,8 +5101,14 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
         case OP_IN: case OP_NOT_IN: {
             ray_t* col = exec_node(g, op_child(g, op, 0));
             if (!col || RAY_IS_ERR(col)) return col;
-            ray_t* set = exec_node(g, op_child(g, op, 1));
+            ray_op_t* set_op = op_child(g, op, 1);
+            ray_t* set = exec_node(g, set_op);
             if (!set || RAY_IS_ERR(set)) { ray_release(col); return set; }
+            /* A set read from the rows, under a where: the rows it keeps */
+            if (g->selection && ray_is_vec(set)) {
+                set = exec_in_set_kept(g, set_op, set);
+                if (!set || RAY_IS_ERR(set)) { ray_release(col); return set ? set : ray_error("oom", NULL); }
+            }
             ray_t* nc = in_atom_norm(col);
             if (nc) {
                 ray_release(col);
@@ -7763,6 +7787,69 @@ bool ray_expr_subset_invariant(ray_graph_t* g, uint32_t root_id) {
         (g->ext_count && !g->ext_nodes)) return false;
     subset_proof_t p = { .g = g };
     return subset_visit(&p, root_id, 0) != 0;
+}
+
+/* Is node `id` one value per row of the query's table, row for row (3), or
+ * not (2)?  A scan of the default table is; a constant is not, nor is any
+ * reduction of the rows (an aggregate, first, last, count) whatever lies
+ * below it.  An element-wise node is when an operand is (an in / not-in
+ * when its needle is); a running or moving function and an alias when their
+ * input is; an `if` when its condition is (one arm per row) or, under one
+ * condition for every row, when both arms are.  Anything else is not, as
+ * is a node past the depth bound.  `st` memoizes: 0 unseen, 1 on the path. */
+static uint8_t rows_class(ray_graph_t* g, uint32_t id, uint8_t* st, unsigned depth) {
+    if (id >= g->node_count || depth > 256 || st[id] == 1) return 2;
+    if (st[id]) return st[id];
+    st[id] = 1;
+    ray_op_t* op = &g->nodes[id];
+    uint16_t opc = op->opcode;
+    uint8_t r = 2;
+    if (opc == OP_SCAN) {
+        ray_op_ext_t* ext = find_ext(g, id);
+        uint16_t stored_id = 1;
+        if (ext) memcpy(&stored_id, ext->base.pad, sizeof(uint16_t));
+        r = stored_id == 0 ? 3 : 2;
+    } else if (opc == OP_ALIAS || opc == OP_LAG || opc == OP_LEAD ||
+               (opc >= OP_DELTAS && opc <= OP_MDEV)) {
+        if (op->arity >= 1) r = rows_class(g, op->in_id[0], st, depth + 1);
+    } else if (opc == OP_IF) {
+        ray_op_ext_t* ext = find_ext(g, id);
+        if (op->arity == 2 && ext) {
+            if (rows_class(g, op->in_id[0], st, depth + 1) == 3) r = 3;
+            else if (rows_class(g, op->in_id[1], st, depth + 1) == 3 &&
+                     rows_class(g, ext->third_in, st, depth + 1) == 3) r = 3;
+        }
+    } else {
+        unsigned layout = pointwise_layout(opc);
+        if (layout == EXPR_SET) {
+            if (op->arity >= 1) r = rows_class(g, op->in_id[0], st, depth + 1);
+        } else if (layout != EXPR_NONE) {
+            for (uint8_t i = 0; i < op->arity && i < 2 && r != 3; i++)
+                r = rows_class(g, op->in_id[i], st, depth + 1);
+            ray_op_ext_t* ext = layout == EXPR_THIRD || layout == EXPR_CONCAT ? find_ext(g, id) : NULL;
+            if (ext && layout == EXPR_THIRD && r != 3)
+                r = rows_class(g, ext->third_in, st, depth + 1);
+            if (ext && layout == EXPR_CONCAT) {
+                uint32_t* trail = (uint32_t*)((char*)(ext + 1));
+                for (int i = 2; i < (int)ext->sym && r != 3; i++)
+                    r = rows_class(g, trail[i - 2], st, depth + 1);
+            }
+        }
+    }
+    return st[id] = r;
+}
+
+bool ray_op_rows_aligned(ray_graph_t* g, ray_op_t* op) {
+    uint32_t nc = g->node_count;
+    if (!op || op->id >= nc) return false;
+    uint8_t buf[512];
+    ray_t* hdr = NULL;
+    uint8_t* st = nc <= sizeof buf ? buf : (uint8_t*)scratch_alloc(&hdr, nc);
+    if (!st) return false;
+    memset(st, 0, nc);
+    bool r = rows_class(g, op->id, st, 0) == 3;
+    if (hdr) scratch_free(hdr);
+    return r;
 }
 
 /* Walk the root's input subtree to check if it reaches a default-table

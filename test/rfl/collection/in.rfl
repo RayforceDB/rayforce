@@ -775,3 +775,192 @@
 (count (select {from: TN where: (in 0Nl l)})) -- 4
 ;; a typed column keeps the query's rule: a null row is in no set
 (at (select {r: (in n [0Nl 1]) from: (table [n] (list [1 0Nl 3]))}) 'r) -- [true false false]
+
+;; ========== A SET READ FROM THE ROWS UNDER A KEYLESS where: ==========
+;; In a select without by:, in and not-in of a column in another column
+;; test the rows the where: keeps against those rows' set, as the direct
+;; call over the kept rows does (they tested the kept rows against the whole
+;; column).  A constant set, a global vector as long as the table included,
+;; is the same whatever the where: keeps.  update with where: keeps its own
+;; rule: the membership over the whole table, written to the kept rows.
+(set TR (table [w x g s q n m a b l] (list [1.0 2.5 3.0 0.5 1.5 2.0] [2.5 9.0 1.0 0.5 3.0 7.0] [0 0 1 1 2 2] ['a 'b 'c 'd 'e 'f] ['c 'z 'd 'a 'q 'e] [1 2 3 4 5 6] [3 9 1 4 2 7] ["a" "b" "c" "d" "e" "f"] ["c" "z" "d" "a" "q" "e"] (list 1.0 2.5 3.0 0.5 1.5 2.0))))
+(set KR (select {from: TR where: (> g 0)}))
+(set KRX (at KR 'x))
+(set KRW (at KR 'w))
+(at (select {r: (in x w) from: TR where: (> g 0)}) 'r) -- [false true true false]
+(at (select {r: (in x w) from: TR where: (> g 0)}) 'r) -- (in KRX KRW)
+(at (select {r: (not-in x w) from: TR where: (> g 0)}) 'r) -- (not-in KRX KRW)
+(at (select {r: (in w x) from: TR where: (> g 0)}) 'r) -- (in KRW KRX)
+(at (select {r: (in s q) from: TR where: (> g 0)}) 'r) -- (in (at KR 's) (at KR 'q))
+(at (select {r: (not-in s q) from: TR where: (> g 0)}) 'r) -- (not-in (at KR 's) (at KR 'q))
+(at (select {r: (in n m) from: TR where: (> g 0)}) 'r) -- (in (at KR 'n) (at KR 'm))
+(at (select {r: (in a b) from: TR where: (> g 0)}) 'r) -- (in (at KR 'a) (at KR 'b))
+(at (select {r: (not-in a b) from: TR where: (> g 0)}) 'r) -- (not-in (at KR 'a) (at KR 'b))
+(at (select {r: (in x l) from: TR where: (> g 0)}) 'r) -- (in KRX (at KR 'l))
+(at (select {r: (in x (+ w 0.0)) from: TR where: (> g 0)}) 'r) -- (in KRX KRW)
+(at (select {r: ((fn [u v] (in u v)) x w) from: TR where: (> g 0)}) 'r) -- (in KRX KRW)
+(at (select {r: (in x (distinct w)) from: TR where: (> g 0)}) 'r) -- (in KRX (distinct KRW))
+(at (select {r: (in x (reverse w)) from: TR where: (> g 0)}) 'r) -- (in KRX (reverse KRW))
+(at (select {r: (and (in x w) (> x 0.7)) from: TR where: (> g 0)}) 'r) -- (and (in KRX KRW) (> KRX 0.7))
+(at (select {r: (in x w) from: TR where: (> g 0) desc: x}) 'r) -- (at (in KRX KRW) (idesc KRX))
+(at (select {r: (in x w) from: TR where: (> g 0) take: 2}) 'r) -- (take (in KRX KRW) 2)
+;; none, all, and few rows kept (one row of six is compacted before the
+;; projection, two are not)
+(set KR0 (select {from: TR where: (> g 5)}))
+(at (select {r: (in x w) from: TR where: (> g 5)}) 'r) -- (in (at KR0 'x) (at KR0 'w))
+(at (select {r: (in x w) from: TR where: (>= g 0)}) 'r) -- (in (at TR 'x) (at TR 'w))
+(set KR1 (select {from: TR where: (== n 3)}))
+(at (select {r: (in x w) from: TR where: (== n 3)}) 'r) -- (in (at KR1 'x) (at KR1 'w))
+(set KR2 (select {from: TR where: (== g 1)}))
+(at (select {r: (in x w) from: TR where: (== g 1)}) 'r) -- (in (at KR2 'x) (at KR2 'w))
+;; inside an aggregate and beside other outputs
+(at (select {r: (sum (in x w)) from: TR where: (> g 0)}) 'r) -- (enlist (sum (in KRX KRW)))
+(at (select {r: (sum (not-in s q)) from: TR where: (> g 0)}) 'r) -- (enlist (sum (not-in (at KR 's) (at KR 'q))))
+(at (select {r: (in x w) y: x from: TR where: (> g 0)}) 'r) -- (in KRX KRW)
+(at (select {r: (in x w) t: (sum x) from: TR where: (> g 0)}) 'r) -- (in KRX KRW)
+;; beside an output the plan does not take, row by row each row's cell was
+;; tested against its own cell of the set, with or without where:
+(at (select {r: (in x w) m: (map (fn [y] (+ y 1)) x) from: TR where: (> g 0)}) 'r) -- (in KRX KRW)
+(at (select {r: (not-in x w) m: (map (fn [y] (+ y 1)) x) from: TR where: (> g 0)}) 'r) -- (not-in KRX KRW)
+(at (select {r: (in x w) d: (count (distinct x)) from: TR where: (> g 0)}) 'r) -- (in KRX KRW)
+(at (select {r: (not (in x w)) m: (map (fn [y] (+ y 1)) x) from: TR where: (> g 0)}) 'r) -- (not (in KRX KRW))
+(at (select {r: (+ 0 (in x w)) m: (map (fn [y] (+ y 1)) x) from: TR where: (> g 0)}) 'r) -- (+ 0 (in KRX KRW))
+;; Known difference, not changed here: the query tests a null row as a
+;; member of no set, one holding a null included, where the bare in finds a
+;; null in a set that holds one (the same as before):
+;; (do (set TRN (table [x w g] (list [1.0 0Nf 3.0 4.0 0Nf] [0Nf 9.0 3.0 1.0 2.0] [1 1 1 0 1]))) (at (select {r: (in x w) from: TRN where: (> g 0)}) 'r)) -- (in [1.0 0Nf 3.0 0Nf] [0Nf 9.0 3.0 2.0])   ;; xfail BUG: gives [false false true false], the bare in [false true true true]
+;; Known bug, not fixed here: under an and, an or or an if arm the output
+;; beside such an output keeps its per-row reading, as a whole-column verb
+;; there does, so each row's cell is tested against its own cell of w:
+;; (at (select {r: (and (in x w) (> x 0.7)) m: (map (fn [y] (+ y 1)) x) from: TR where: (> g 0)}) 'r) -- (and (in KRX KRW) (> KRX 0.7))   ;; xfail BUG: gives [false false false false]
+(at (select {r: (in s q) m: (map (fn [y] (+ y 1)) x) from: TR}) 'r) -- (in (at TR 's) (at TR 'q))
+(at (select {r: (in x w) m: (map (fn [y] (+ y 1)) x) from: TR}) 'r) -- (in (at TR 'x) (at TR 'w))
+;; a constant set reads the same whatever the where: keeps
+(at (select {r: (in x [1.0 0.5 9.0]) from: TR where: (> g 0)}) 'r) -- (in KRX [1.0 0.5 9.0])
+(set WTR [9.0 1.0 1.0 1.0 1.0 1.0])
+(at (select {r: (in x WTR) from: TR where: (> g 0)}) 'r) -- (in KRX WTR)
+(at (select {r: (in x WTR) m: (map (fn [y] (+ y 1)) x) from: TR where: (> g 0)}) 'r) -- (in KRX WTR)
+(at (select {r: (in x [9.0 1.0 1.0 1.0 1.0 1.0]) from: TR where: (> g 0)}) 'r) -- (in KRX [9.0 1.0 1.0 1.0 1.0 1.0])
+(at (select {r: (not-in s ['a 'b 'b 'b 'b 'b]) from: TR where: (> g 0)}) 'r) -- (not-in (at KR 's) ['a 'b 'b 'b 'b 'b])
+(at (select {r: (in 0.5 w) from: TR where: (> g 0)}) 'r) -- [true true true true]
+;; a set computed from globals and literals reads no row either, whatever
+;; its length: shorter, as long as the table (values that tell a whole read
+;; from the kept rows' read apart) and longer, a cast, and a lambda's
+;; parameter
+(set W2R [9.0 1.0])
+(set W6R [3.0 7.0 9.0 9.0 9.0 9.0])
+(set W10R [1.0 0.5 3.0 7.0 9.0 9.0 9.0 9.0 9.0 9.0])
+(set N3R [1 2 6])
+(at (select {r: (in x (+ W2R 0.0)) from: TR where: (> g 0)}) 'r) -- (in KRX W2R)
+(at (select {r: (in x (+ W6R 0.0)) from: TR where: (> g 0)}) 'r) -- (in KRX W6R)
+(at (select {r: (in x (+ W6R 0.0)) from: TR where: (> g 0)}) 'r) -- [false false true true]
+(at (select {r: (sum (in x (+ W6R 0.0))) from: TR where: (> g 0)}) 'r) -- (enlist (sum (in KRX W6R)))
+(at (select {r: (not-in x (+ W10R 0.0)) from: TR where: (> g 0)}) 'r) -- (not-in KRX W10R)
+(at (select {r: (in x (neg (neg W2R))) from: TR where: (> g 0)}) 'r) -- (in KRX W2R)
+(at (select {r: (in x (as 'F64 N3R)) from: TR where: (> g 0)}) 'r) -- (in KRX (as 'F64 N3R))
+(at (select {r: (in x (as 'F64 [9 1])) from: TR where: (> g 0)}) 'r) -- (in KRX W2R)
+((fn [v] (at (select {r: (in x (+ v 0.0)) from: TR where: (> g 0)}) 'r)) W6R) -- (in KRX W6R)
+;; a set as long as the table that mixes a column with a global reads rows
+(at (select {r: (in x (+ w (* 0.0 W6R))) from: TR where: (> g 0)}) 'r) -- (in KRX KRW)
+;; a set over an aggregate of the rows reads no row either: the aggregate
+;; is one value, whatever lies below it; shorter, as long as and longer than
+;; the table, and an if under one condition for every row
+(at (select {r: (in x (+ W2R (* 0.0 (sum w)))) from: TR where: (> g 0)}) 'r) -- (in KRX W2R)
+(at (select {r: (not-in x (+ W2R (* 0.0 (sum w)))) from: TR where: (> g 0)}) 'r) -- (not-in KRX W2R)
+(at (select {r: (in x (+ W2R (- (count x) (count x)))) from: TR where: (> g 0)}) 'r) -- (in KRX W2R)
+(at (select {r: (in x (* W2R (/ (max w) (max w)))) from: TR where: (> g 0)}) 'r) -- (in KRX W2R)
+(at (select {r: (sum (in x (+ W2R (* 0.0 (sum w))))) from: TR where: (> g 0)}) 'r) -- (enlist (sum (in KRX W2R)))
+(at (select {r: (in x (+ W6R (* 0.0 (sum w)))) from: TR where: (> g 0)}) 'r) -- (in KRX W6R)
+(at (select {r: (in x (+ W6R (* 0.0 (first w)))) from: TR where: (> g 0)}) 'r) -- [false false true true]
+(at (select {r: (in x (+ W10R (* 0.0 (sum w)))) from: TR where: (> g 0)}) 'r) -- (in KRX W10R)
+(at (select {r: (in x (if (> (count x) 0) W2R W2R)) from: TR where: (> g 0)}) 'r) -- (in KRX W2R)
+(at (select {r: (in x (if (> (count x) 100) w W2R)) from: TR where: (> g 0)}) 'r) -- (in KRX W2R)
+(at (select {r: (in x (if (> (count x) 100) w W6R)) from: TR where: (> g 0)}) 'r) -- (in KRX W6R)
+;; an if per row reads the rows, a membership's value as long as its needle
+(at (select {r: (in x (if (> g 1) w (+ w 1.0))) from: TR where: (> g 0)}) 'r) -- (in KRX (if (> (at KR 'g) 1) KRW (+ KRW 1.0)))
+(at (select {r: (in x (if (> g 0) 7.0 1.0)) from: TR where: (> g 0)}) 'r) -- (in KRX (if (> (at KR 'g) 0) 7.0 1.0))
+(at (select {r: (in x (as 'F64 (in W6R w))) from: TR where: (> g 0)}) 'r) -- (in KRX (as 'F64 (in W6R KRW)))
+;; first of a LIST column is one cell, a vector of its own length
+(set TRL (table [x g lv] (list [1.0 2.0 3.0 9.0] [0 1 1 1] (list [3.0 5.0 9.0 2.0] [7.0] [3.0 2.0] [0.0]))))
+(set KRL (select {from: TRL where: (> g 0)}))
+(at (select {r: (in x (first lv)) from: TRL where: (> g 0)}) 'r) -- (in (at KRL 'x) (first (at KRL 'lv)))
+;; a set of one value of the kept rows, and a running function's set,
+;; which runs over the whole table and is read at the kept rows
+(at (select {r: (in x (max w)) from: TR where: (> g 0)}) 'r) -- (in KRX (max KRW))
+;; one value as large as the table's row count is no vector of its rows
+(at (select {r: (in n (max n)) from: TR where: (> g 0)}) 'r) -- (in (at KR 'n) (max (at KR 'n)))
+(at (select {r: (in n (max n)) from: TR where: (> g 0)}) 'r) -- [false false false true]
+(at (select {r: (in x (sums w)) from: TR where: (> g 0)}) 'r) -- (in KRX (at (sums (at TR 'w)) (where (> (at TR 'g) 0))))
+;; the where: itself reads the set over the whole table
+(at (select {from: TR where: (and (> g 0) (in x w))}) 'n) -- (at (at TR 'n) (where (and (> (at TR 'g) 0) (in (at TR 'x) (at TR 'w)))))
+(at (select {from: TR where: (and (> g 0) (not-in s q))}) 'n) -- (at (at TR 'n) (where (and (> (at TR 'g) 0) (not-in (at TR 's) (at TR 'q)))))
+;; update's rule, unchanged
+(at (update {r: (in x w) from: TR where: (> g 0)}) 'r) -- [false false true true true false]
+(at (update {r: (not-in x w) from: TR where: (> g 0)}) 'r) -- [false false false false false true]
+;; past the parallel threshold: half the rows kept (read lazily) and a
+;; seventh of them (compacted first)
+(set WRB (til 200000))
+(set TRB (table [w x] (list WRB (- 199999 WRB))))
+(set KRB (select {from: TRB where: (< w 100000)}))
+(at (select {r: (in x w) from: TRB where: (< w 100000)}) 'r) -- (in (at KRB 'x) (at KRB 'w))
+(sum (at (select {r: (in x w) from: TRB where: (< w 100000)}) 'r)) -- 0
+(count (select {from: TRB where: (and (< w 100000) (in x w))})) -- 100000
+(set S3R [5 7 100005])
+(at (select {r: (sum (in x (+ S3R 0))) from: TRB where: (< w 100000)}) 'r) -- [1]
+(sum (at (select {r: (in x (+ S3R 0)) from: TRB where: (< w 100000)}) 'r)) -- 1
+(set KRB (select {from: TRB where: (< w 30000)}))
+(at (select {r: (not-in x w) from: TRB where: (< w 30000)}) 'r) -- (not-in (at KRB 'x) (at KRB 'w))
+(set TRB 0)
+(set KRB 0)
+;; 2M rows: a set over an aggregate of the rows, half the rows kept (read
+;; lazily) and a tenth of them (compacted first)
+(set I2M (til 2000000))
+(set T2M (table [x w g] (list (as 'F64 (% (* I2M 7) 1000)) (as 'F64 (% (* I2M 13) 1000)) (% I2M 10))))
+(set W2B [5.0 7.0])
+(set K2M (select {from: T2M where: (> g 4)}))
+(sum (at (select {r: (in x (+ W2B (* 0.0 (sum w)))) from: T2M where: (> g 4)}) 'r)) -- (sum (in (at K2M 'x) W2B))
+(set K2M (select {from: T2M where: (== g 3)}))
+(at (select {r: (sum (in x (+ W2B (* 0.0 (sum w))))) from: T2M where: (== g 3)}) 'r) -- (enlist (sum (in (at K2M 'x) W2B)))
+(sum (at (select {r: (in x w) from: T2M where: (== g 3)}) 'r)) -- (sum (in (at K2M 'x) (at K2M 'w)))
+(set T2M 0)
+(set K2M 0)
+(set I2M 0)
+;; splayed and parted
+(.sys.exec "rm -rf rf_in_rowset") -- 0
+(.db.splayed.set "rf_in_rowset/sp/" (select {w: w x: x g: g s: s q: q from: TR}))
+(set SRW (.db.splayed.get "rf_in_rowset/sp/"))
+(at (select {r: (in x w) from: SRW where: (> g 0)}) 'r) -- (in KRX KRW)
+(at (select {r: (in s q) from: SRW where: (> g 0)}) 'r) -- (in (at KR 's) (at KR 'q))
+(.db.splayed.set "rf_in_rowset/p/1/t/" (table [w x g] (list [1.0 2.5 3.0] [2.5 9.0 1.0] [0 0 1])) "rf_in_rowset/p/.sym")
+(.db.splayed.set "rf_in_rowset/p/2/t/" (table [w x g] (list [0.5 1.5 2.0] [0.5 3.0 7.0] [1 2 2])) "rf_in_rowset/p/.sym")
+(set PRW (.db.parted.get "rf_in_rowset/p/" 't))
+(at (select {r: (in x w) from: PRW where: (> g 0)}) 'r) -- (in KRX KRW)
+(at (select {r: (sum (in x w)) from: PRW where: (> g 0)}) 'r) -- (enlist (sum (in KRX KRW)))
+(at (select {r: (in x w) from: PRW}) 'r) -- (in (at TR 'x) (at TR 'w))
+;; an aggregate over a parted table of more rows, whose partitions each hold
+;; values the others' kept rows lack: the kept rows of every partition
+(set IRP (til 1000))
+(set MKRP (fn [k] (table [x w g] (list (as 'F64 (% (+ (* IRP 7) k) 1000)) (as 'F64 (% (+ (* IRP 13) (* k 101)) 1000)) (% (+ IRP k) 10)))))
+(.db.splayed.set "rf_in_rowset/q/1/t/" (MKRP 1) "rf_in_rowset/q/.sym")
+(.db.splayed.set "rf_in_rowset/q/2/t/" (MKRP 2) "rf_in_rowset/q/.sym")
+(.db.splayed.set "rf_in_rowset/q/3/t/" (MKRP 3) "rf_in_rowset/q/.sym")
+(set PRQ (.db.parted.get "rf_in_rowset/q/" 't))
+(set FRQ (select {x: x w: w g: g from: PRQ}))
+(set KRQ (select {from: FRQ where: (> g 6)}))
+(at (select {r: (sum (in x w)) from: PRQ where: (> g 6)}) 'r) -- (enlist (sum (in (at KRQ 'x) (at KRQ 'w))))
+(at (select {r: (sum (not-in x w)) c: (count x) from: PRQ where: (> g 6)}) 'r) -- (enlist (sum (not-in (at KRQ 'x) (at KRQ 'w))))
+(at (select {r: (sum (in x w)) from: PRQ}) 'r) -- (enlist (sum (in (at FRQ 'x) (at FRQ 'w))))
+(at (select {r: (sum (in x [1.0 2.0 3.0])) from: PRQ where: (> g 6)}) 'r) -- (enlist (sum (in (at KRQ 'x) [1.0 2.0 3.0])))
+(at (select {r: (sum (in x (+ W2R (* 0.0 (sum w))))) from: PRQ where: (> g 6)}) 'r) -- (enlist (sum (in (at KRQ 'x) W2R)))
+(at (select {r: (sum (in x (+ [1.0 2.0 3.0] 0.0))) from: PRQ where: (> g 6)}) 'r) -- (enlist (sum (in (at KRQ 'x) [1.0 2.0 3.0])))
+(at (select {r: (sum (in x (+ [1.0 2.0 3.0] 0.0))) from: PRQ}) 'r) -- (enlist (sum (in (at FRQ 'x) [1.0 2.0 3.0])))
+(set SRW 0)
+(set PRW 0)
+(set PRQ 0)
+(set FRQ 0)
+(set TRL 0)
+(set KRL 0)
+(set KRQ 0)
+(.sys.exec "rm -rf rf_in_rowset") -- 0
+(set TR 0)
+(set KR 0)
