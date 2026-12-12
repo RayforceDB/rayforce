@@ -1124,7 +1124,12 @@ one value: `(count (in 1 n))` is `1`, as the count of any atom is, and
 group answers with its own rows (`[true false]` over groups `a` = `[1 3]`
 and `b` = `[2]`). So does an aggregate of it, the direct call over each
 group's rows, on every spelling (written in place, a lambda, a helper with
-or without parameters) and in a select and an `update` alike: a builtin
+or without parameters, and `in` or `not-in` called through a `let` or a
+parameter that holds it, which raised `type` or `length` until 2026-12,
+[#2725](https://github.com/RayforceDB/rayforce/issues/2725); a local
+beside a column of its name keeps its route,
+[#2728](https://github.com/RayforceDB/rayforce/issues/2728)) and in a
+select and an `update` alike: a builtin
 aggregate reads the group's one value as one row, in the type it gives over
 any other argument, so `(sum (in 1 n))` is `[1 0]` and `(count (in 1 n))`
 is `[1 1]`, and a user aggregate is called with the value itself, `false`
