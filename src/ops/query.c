@@ -2082,6 +2082,21 @@ static __attribute__((noinline)) bool query_literal_whole_call(ray_t* e, ray_t* 
     return true;
 }
 
+/* Is `e` a call of concat, by any name holding the builtin (its own, a
+ * let, a parameter, a global alias), on two operands that read no row
+ * (query_literal_operand)?  The by: pass of column-free aggregates reads
+ * its text as the direct call's one value (#2694). */
+static bool query_rowfree_concat(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 3) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (!el[0] || el[0]->type != -RAY_SYM || (el[0]->attrs & ATTR_QUOTED)) return false;
+    if (tbl && tbl->type == RAY_TABLE && ray_table_has_col(tbl, el[0]->i64)) return false;
+    ray_t* fn = dag_head_fn(el[0]->i64);
+    if (!fn || fn->type != RAY_BINARY || (const void*)(uintptr_t)fn->i64 != (const void*)ray_concat_fn)
+        return false;
+    return query_literal_operand(el[1], tbl, NULL, 0) && query_literal_operand(el[2], tbl, NULL, 0);
+}
+
 /* resolve_binary_entry for the function `fn` the head `sym_id` holds
  * (dag_head_fn). */
 static inline __attribute__((always_inline))
@@ -49688,6 +49703,10 @@ static ray_t* select_plan_column_free_aggs(ray_t* dict, ray_t* tbl) {
         }
         if (!take) { ray_release(src); continue; }
         ray_t* val = eval_expr_whole_column_impl(src, tbl);
+        /* a concat of operands that read no row is the direct call's one
+         * value: its text is aggregated whole, as without by:, not spread
+         * over the group's rows as a written string is (#2694) */
+        bool whole_text = val && !RAY_IS_ERR(val) && val->type == -RAY_STR && query_rowfree_concat(src, tbl);
         ray_release(src);
         /* the generic null is no argument of an aggregate, as the direct
          * call refuses it (#2466) */
@@ -49695,7 +49714,7 @@ static ray_t* select_plan_column_free_aggs(ray_t* dict, ray_t* tbl) {
             val = ray_error("type", "%s: the generic null is not an argument; only nil?, type and ser take it", ray_fn_name(fn_obj));
         if (!val || RAY_IS_ERR(val)) { if (engine) ray_release(engine); return val ? val : ray_error("oom", NULL); }
         ray_t* out;
-        if (ray_is_atom(val)) {
+        if (ray_is_atom(val) && !whole_text) {
             ray_t* lit = query_value_const(val, tbl, keys, dict_get(dict, "by"));
             out = lit && !RAY_IS_ERR(lit) ? ray_list_new(2) : lit;
             if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, el[0]);

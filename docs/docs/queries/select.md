@@ -854,9 +854,13 @@ operands, `(concat V 1)`, `(concat (upper s0) "cd")` or `(type (til 3))`, in
 a select and an `update` alike. With `S` bound to `"ab"`, `(concat S "cd")`
 is the text `"abcd"`, where the own name gave the symbol `abcd` a row, and
 `(count (concat S "cd"))` is `4`
-([#2689](https://github.com/RayforceDB/rayforce/issues/2689)). Under `by:` an aggregate of such a text `concat` still reads
-it row by row in every spelling
-([#2694](https://github.com/RayforceDB/rayforce/issues/2694)).
+([#2689](https://github.com/RayforceDB/rayforce/issues/2689)). Under `by:` an aggregate of such a text `concat` reads the
+one text value in each group, by every spelling, a global alias included:
+`(first (concat "ab" "cd"))` by a key of two groups is `["a" "a"]` and its
+`count` `[4 4]`, where each group read the text a row, `"abcd"` and the
+group's row count, and its `sum` is `["abcd" "abcd"]`, where it was a
+`type` error ([#2694](https://github.com/RayforceDB/rayforce/issues/2694)). A string written or held by a name stays
+one value a row there: `(count "abcd")` counts each group's rows.
 
 A `concat` of two operands with a symbol operand, a column or an atom,
 answers as the direct call on the same values ([#2051](https://github.com/RayforceDB/rayforce/issues/2051)). A string beside symbols
@@ -1932,6 +1936,9 @@ for vectors below, and a quoted symbol, however written (`(count 'x)`,
 name bound to a string, a string a call gives) is answered as before: alone
 it is the row count, and in `update`, inside arithmetic, or beside an
 output the evaluator answers it counts the string's characters, `3`. A
+`concat` of strings that read no row is no such atom: it is the direct
+call's text, so `(count (concat "ab" "cd"))` is `4`, in each group under
+`by:` too (see [Joining text with `concat`](#joining-text-with-concat)). A
 `count` inside a call of a lambda or a helper, `(f (count 7))`, is also
 left as written.
 
