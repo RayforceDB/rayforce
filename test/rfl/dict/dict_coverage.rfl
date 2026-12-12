@@ -221,6 +221,100 @@
 ;; to the right-hand dict's contents.
 (concat (dict [] []) (dict [a b] [1 2])) -- (dict [a b] [1 2])
 
+;; Merges past a few dozen keys find the right dict's keys through a hash of
+;; the keys merged so far (each key was found by a scan of them all).  The
+;; answer is the pair-by-pair upsert's for every key kind: key order, the
+;; right value for an overlapping key, values held as a list, nulls (a dict
+;; holds each key once).
+(set mkk (fn [n p] (as 'SYM (map (fn [i] (concat p (as 'STR i))) (til n)))))
+(set MA (dict (mkk 50 "a") (til 50)))
+(set MC (concat MA (dict (concat (mkk 30 "a") (mkk 30 "b")) (+ 100 (til 60)))))
+(count MC) -- 80
+(sum (value MC)) -- 8560
+(type (value MC)) -- 'LIST
+(at MC 'a7) -- 107
+(at MC 'a40) -- 40
+(at MC 'b29) -- 159
+(at (key MC) [0 49 50 79]) -- ['a0 'a49 'b0 'b29]
+(dict (concat (mkk 40 "b") (mkk 40 "b")) (til 80)) !- domain
+(set MG (dict (mkk 100 "g") (til 100)))
+(set MGG (concat MG MG))
+(count MGG) -- 100
+(key MGG) -- (key MG)
+(count MG) -- 100
+(set MI (dict (til 50) (til 50)))
+(set MK (concat MI (dict (+ 40 (til 40)) (+ 100 (til 40)))))
+(count MK) -- 80
+(at MK [39 45 79]) -- [39 105 139]
+(set MD (concat (dict (as 'DATE (til 40)) (til 40)) (dict (as 'DATE (+ 30 (til 20))) (til 20))))
+(count MD) -- 50
+(sum (value MD)) -- 625
+(set MS (concat (dict (map (fn [i] (as 'STR i)) (til 40)) (til 40)) (dict (concat ["5" "x"] (map (fn [i] (as 'STR (+ 30 i))) (til 30))) (til 32))))
+(count MS) -- 61
+(at MS "x") -- 1
+(at MS "5") -- 0
+(at MS "59") -- 31
+(set MN (concat (dict (concat [0N] (til 40)) (til 41)) (dict [0N 3] [100 200])))
+(count MN) -- 41
+(at MN 0N) -- 100
+(at MN 3) -- 200
+(set ME (concat (dict [] []) (dict (mkk 40 "q") (til 40))))
+(count ME) -- 40
+(at ME 'q39) -- 39
+(concat (dict (mkk 40 "h") (til 40)) (dict [1 2] [1 2])) !- type
+;; the scans hand over to the hash part way through a merge: keys appended
+;; before the hand-over, keys of the left found after
+(set MW (concat (dict (mkk 10 "a") (til 10)) (dict (raze (list (mkk 100 "b") (mkk 10 "a") ['b150])) (til 111))))
+(count MW) -- 111
+(at MW 'b0) -- 0
+(at MW 'b49) -- 49
+(at MW 'b50) -- 50
+(at MW 'a0) -- 100
+(at MW 'a9) -- 109
+(at MW 'b150) -- 110
+(at (key MW) [0 10 109 110]) -- ['a0 'b0 'b99 'b150]
+;; keys appended after the hand-over are found where they went in: integer
+;; keys missing between the left keys' cells (no range taken), and string
+;; keys all of one length
+(set MH (concat (dict (* 4 (til 100)) (til 100)) (dict (+ 1 (* 2 (til 150))) (til 150))))
+(count MH) -- 250
+(at MH (+ 1 (* 2 (+ 100 (til 30))))) -- (+ 100 (til 30))
+(at MH [1 199 299 0 396]) -- [0 99 149 0 99]
+(at (key MH) [100 199 249]) -- [1 199 299]
+(set SK (fn [v] (as 'STR (map (fn [i] (concat "k" (as 'STR i))) v))))
+(set MHS (concat (dict (SK (+ 1000 (* 4 (til 100)))) (til 100)) (dict (SK (+ 1001 (* 2 (til 150)))) (til 150))))
+(count MHS) -- 250
+(at MHS (SK (+ 1001 (* 2 (+ 100 (til 30)))))) -- (+ 100 (til 30))
+(at MHS (SK [1001 1199 1299 1000 1396])) -- [0 99 149 0 99]
+(at (key MHS) [100 199 249]) -- (SK [1001 1199 1299])
+;; integer and symbol keys past the range of the keys are absent with no
+;; scan; a key appended widens the range
+(set MR1 (concat (dict (+ 100 (til 1000)) (til 1000)) (dict [5000 6000 120 99 0N 1099 1100] (til 7))))
+(count MR1) -- 1005
+(at MR1 [5000 6000 120 99 1099 1100]) -- [0 1 2 3 5 6]
+(at (key MR1) [1000 1001 1002 1004]) -- [5000 6000 99 1100]
+(nil? (at (key MR1) 1003)) -- true
+;; a null among the left keys stays out of their range: the least and
+;; greatest keys are found, a key below them is appended
+(set MR3 (concat (dict (concat [0N] (- (til 1000) 500)) (til 1001)) (dict [5000 6000 -500 499 -501 0N 2000] (til 7))))
+(count MR3) -- 1005
+(at MR3 [-500 499 0N -501 2000 6000]) -- [2 3 5 4 6 1]
+(set MR4 (concat (dict (as 'I16 (concat [0N] (- (til 1000) 500))) (til 1001)) (dict (as 'I16 [5000 6000 -500 499 -501 0N 2000]) (til 7))))
+(count MR4) -- 1005
+(at MR4 (as 'I16 [-500 499 -501 2000 6000])) -- [2 3 4 6 1]
+(set MR2 (concat (dict (mkk 1000 "r") (til 1000)) (dict ['r3 'rfl_dict_cov_new1 'rfl_dict_cov_new2 'r999 'r50] (til 5))))
+(count MR2) -- 1002
+(at MR2 ['rfl_dict_cov_new1 'rfl_dict_cov_new2 'r3 'r999 'r50]) -- [1 2 0 3 4]
+;; misses inside the range hand over to the hash; a's keys are walked as far
+;; as keys ask: b's odd keys are appended in their order, and its even keys,
+;; a's own, take b's values where a holds them
+(set MI2 (concat (dict (* 2 (til 2000)) (til 2000)) (dict (concat (+ 1 (* 2 (til 300))) (* 2 (til 20))) (til 320))))
+(count MI2) -- 2300
+(at MI2 [1 599 0 38 3998]) -- [0 299 300 319 1999]
+(concat (dict (til 5000) (til 5000)) (dict ['a 'b] [1 2])) !- type
+;; Known bug, kept as the upsert has it, not fixed here:
+;; (count (concat (dict (til 40) (til 40)) (dict [0N 0N] [1 2]))) -- 41   ;; xfail BUG: a null integer key appended to keys that hold no null is not flagged, so the next null key is not found and a second null key is appended (also (alter 'd set 0N v) twice)
+
 ;; ========== DICT FROM TABLE-ROW (ray_dict_new via ray_at_fn) ==========
 ;; Table row access materialises a SYM-keyed, LIST-valued dict.
 (at (table [a b c] (list [10] [20] [30])) 0) -- {a:10 b:20 c:30}

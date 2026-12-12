@@ -51,6 +51,47 @@ static inline ray_t** ray_dict_slots(ray_t* d) {
  * `key_atom` may be of any atom type matching the keys vector. */
 int64_t ray_dict_find_idx(ray_t* d, ray_t* key_atom);
 
+/* ray_dict_upsert written into d itself, for a dict every reference to which
+ * is the caller's (shown alone by the caller): never copied, never consumed.
+ * NULL on success; an owned error otherwise, d holding the pairs it held. */
+ray_t* ray_dict_upsert_sole(ray_t* d, ray_t* key_atom, ray_t* val);
+
+/* (concat a b) on two dicts: b's pairs upserted into a copy of a, in b's
+ * order.  Borrows both; owned result. */
+ray_t* ray_dict_merge(ray_t* a, ray_t* b);
+
+/* Symbol id -> its first position and its count, built per call to match
+ * the names of a wide row against a table's columns without a scan per
+ * name.  init sizes it for n names, at most n adds (false: out of memory);
+ * add records a name at a position (a repeated name keeps its first
+ * position); find answers the first position or -1, and the count in
+ * *count when given. */
+#define RAY_SYMPOS_SCAN 16   /* up to this many names: kept in the struct, scanned */
+typedef struct {
+    ray_t* blk; int64_t* ids; int64_t* pos; int64_t* cnt;
+    uint64_t mask;   /* hash slots - 1; 0 = the few names held in order */
+    int64_t n;
+    int64_t inl[3 * RAY_SYMPOS_SCAN];
+} ray_sympos_t;
+bool    ray_sympos_init(ray_sympos_t* m, int64_t n);
+void    ray_sympos_free(ray_sympos_t* m);
+void    ray_sympos_add_hashed(ray_sympos_t* m, int64_t id, int64_t p);
+int64_t ray_sympos_find_hashed(const ray_sympos_t* m, int64_t id, int64_t* count);
+/* A narrow row's few names are scanned here, inline; a wide row's hashed. */
+static inline void ray_sympos_add(ray_sympos_t* m, int64_t id, int64_t p) {
+    if (m->mask) { ray_sympos_add_hashed(m, id, p); return; }
+    for (int64_t i = 0; i < m->n; i++)
+        if (m->ids[i] == id) { m->cnt[i]++; return; }
+    m->ids[m->n] = id; m->pos[m->n] = p; m->cnt[m->n] = 1; m->n++;
+}
+static inline int64_t ray_sympos_find(const ray_sympos_t* m, int64_t id, int64_t* count) {
+    if (m->mask) return ray_sympos_find_hashed(m, id, count);
+    for (int64_t i = 0; i < m->n; i++)
+        if (m->ids[i] == id) { if (count) *count = m->cnt[i]; return m->pos[i]; }
+    if (count) *count = 0;
+    return -1;
+}
+
 /* Find sym key index without atom boxing.  Returns -1 if d is not a
  * RAY_DICT, keys is not RAY_SYM, or sym_id is missing. */
 int64_t ray_dict_find_sym(ray_t* d, int64_t sym_id);

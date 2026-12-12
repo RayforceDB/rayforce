@@ -35,6 +35,7 @@
 #include "lang/eval.h"
 #include "lang/internal.h"
 #include "table/table.h"
+#include "table/dict.h"     /* ray_dict_merge: concat of two dicts */
 #include "ops/idxop.h"       /* ray_index_carry_append: keep a hash index across concat */
 #include "lang/env.h"
 #include "core/platform.h"   /* ray_vm_map_fd_ro / ray_vm_unmap_file (tracked) */
@@ -4887,58 +4888,8 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
         return result;
     }
     /* Dict concat: merge — keys/vals from b overwrite a's. */
-    if (a->type == RAY_DICT && b->type == RAY_DICT) {
-        ray_retain(a);
-        ray_t* out = a;
-        ray_t* bk = ray_dict_keys(b);
-        ray_t* bv = ray_dict_vals(b);
-        if (!bk || !bv) return out;
-        int64_t bn = bk->len;
-        for (int64_t i = 0; i < bn; i++) {
-            /* Synthesize a key atom view from bk and the value pointer from bv. */
-            ray_t k_storage; memset(&k_storage, 0, sizeof(k_storage));
-            ray_t* k = NULL;
-            bool k_owned = false;   /* a boxed key; else borrowed from bk or on the stack */
-            if (bk->type == RAY_LIST) {
-                k = ((ray_t**)ray_data(bk))[i];
-            } else if (bk->type == RAY_SYM) {
-                k_storage.type = -RAY_SYM;
-                k_storage.i64  = ray_read_sym(ray_data(bk), i, RAY_SYM, bk->attrs);
-                k = &k_storage;
-            } else if (bk->type == RAY_I64 || bk->type == RAY_TIMESTAMP) {
-                k_storage.type = -bk->type;
-                k_storage.i64  = ((int64_t*)ray_data(bk))[i];
-                k = &k_storage;
-            } else {
-                /* Heterogeneous element types fall back to boxing via collection_elem. */
-                int alloc = 0;
-                k = collection_elem(bk, i, &alloc);
-                k_owned = alloc;
-                if (!k || RAY_IS_ERR(k)) {   /* never a NULL key (#1851) */
-                    ray_error_free(k);       /* made by collection_elem, owned here */
-                    ray_release(out);        /* owned here: the dict so far */
-                    return ray_error("oom", NULL);
-                }
-            }
-            /* v: borrowed from a list, or boxed here (owned; the upsert
-             * retains its own reference, so the box is released after) */
-            ray_t* v;
-            int va = 0;
-            if (bv->type == RAY_LIST) v = ((ray_t**)ray_data(bv))[i];
-            else v = collection_elem(bv, i, &va);
-            if (!v || RAY_IS_ERR(v)) {
-                ray_error_free(v);
-                if (k_owned) ray_release(k);
-                ray_release(out);
-                return ray_error("oom", NULL);
-            }
-            out = ray_dict_upsert(out, k, v);
-            if (k_owned) ray_release(k);   /* the boxed key: the upsert keeps its own copy or reference */
-            if (va) ray_release(v);
-            if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
-        }
-        return out;
-    }
+    if (a->type == RAY_DICT && b->type == RAY_DICT)
+        return ray_dict_merge(a, b);
     /* Table concat: append rows */
     if (a->type == RAY_TABLE && b->type == RAY_TABLE) {
         /* concat over parted tables stays refused; union-all reads them
@@ -4947,26 +4898,30 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
             return ray_error("type", "concat: a parted table is refused; union-all combines parted tables");
         int64_t ncols_a = ray_table_ncols(a);
         int64_t ncols_b = ray_table_ncols(b);
-        /* Match columns of a in b by name */
+        /* Match columns of a in b by name: the first of b's columns of
+         * each name, through a map of b's names (a scan per column was
+         * quadratic in a wide table). */
+        ray_sympos_t bmap;
+        if (!ray_sympos_init(&bmap, ncols_b)) return ray_error("oom", NULL);
+        for (int64_t j = 0; j < ncols_b; j++) ray_sympos_add(&bmap, ray_table_col_name(b, j), j);
         ray_t* result = ray_table_new((int32_t)ncols_a);
-        if (RAY_IS_ERR(result)) return result;
+        if (RAY_IS_ERR(result)) { ray_sympos_free(&bmap); return result; }
         for (int64_t c = 0; c < ncols_a; c++) {
             int64_t col_name_a = ray_table_col_name(a, c);
             ray_t* acol = ray_table_col_idx(a, c);
-            if (acol && RAY_IS_ERR(acol)) { ray_release(result); return acol; }
+            if (acol && RAY_IS_ERR(acol)) { ray_sympos_free(&bmap); ray_release(result); return acol; }
             /* Find matching column in b by name */
             ray_t* bcol = NULL;
-            for (int64_t j = 0; j < ncols_b; j++) {
-                if (ray_table_col_name(b, j) == col_name_a) {
-                    bcol = ray_table_col_idx(b, j);
-                    if (bcol && RAY_IS_ERR(bcol)) { ray_release(result); return bcol; }
-                    break;
-                }
+            int64_t j = ray_sympos_find(&bmap, col_name_a, NULL);
+            if (j >= 0) {
+                bcol = ray_table_col_idx(b, j);
+                if (bcol && RAY_IS_ERR(bcol)) { ray_sympos_free(&bmap); ray_release(result); return bcol; }
             }
             if (!bcol) {
                 /* Column not present in b — schema mismatch is a "value"
                  * error (the table values have incompatible columns), not
                  * a "domain" error (which semantically means out-of-range). */
+                ray_sympos_free(&bmap);
                 ray_release(result);
                 ray_t* nm = ray_sym_str(col_name_a);
                 return ray_error("value", "concat: the right table has no column %.*s",
@@ -4974,15 +4929,17 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
             }
             /* Type check: columns must have the same type */
             if (acol->type != bcol->type) {
+                ray_sympos_free(&bmap);
                 ray_release(result);
                 return ray_error("type", "concat: column type mismatch, got %s and %s", ray_type_name(acol->type), ray_type_name(bcol->type));
             }
             ray_t* col = ray_concat_fn(acol, bcol);
-            if (RAY_IS_ERR(col)) { ray_release(result); return col; }
+            if (RAY_IS_ERR(col)) { ray_sympos_free(&bmap); ray_release(result); return col; }
             result = ray_table_add_col(result, col_name_a, col);
             ray_release(col);
-            if (RAY_IS_ERR(result)) return result;
+            if (RAY_IS_ERR(result)) { ray_sympos_free(&bmap); return result; }
         }
+        ray_sympos_free(&bmap);
         return result;
     }
     /* Atom + boxed list -> prepend atom to list */

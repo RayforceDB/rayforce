@@ -30,6 +30,7 @@
 #include "lang/internal.h"   /* atom_eq for RAY_LIST key compares */
 #include "ops/idxop.h"       /* ray_index_find_atom: keyed lookup via an attached hash */
 #include "lang/format.h"     /* ray_fmt: a duplicate key named in its error */
+#include "ops/hash.h"        /* ray_hash_i64 / ray_hash_bytes: the merge's key hash */
 #include <string.h>
 
 /* --------------------------------------------------------------------------
@@ -485,17 +486,192 @@ static ray_t* dict_sym_keys_to_runtime(ray_t* keys) {
 }
 
 /* --------------------------------------------------------------------------
+ * dict_write_at — the write of an upsert into a dict header the caller may
+ * write (its own copy, or one every reference to which is the caller's).
+ *
+ * idx is key_atom's position (ray_dict_find_idx), or -1 when it is missing.
+ * Existing key: the value cell is replaced, a typed vals vector promoted to
+ * RAY_LIST first.  Missing key: the key and the value are appended, vals
+ * always promoted to RAY_LIST so the homogeneous typed-vec invariant is not
+ * silently broken.  The keys and vals blocks are written by the growing
+ * writes, so a shared one is copied first.
+ *
+ * NULL on success.  On failure an owned error, and d holds the pairs it
+ * held: nothing is installed in its slots until every write succeeded, and
+ * a value appended before a failed key append is taken back off.
+ * -------------------------------------------------------------------------- */
+
+static ray_t* dict_write_at(ray_t* d, ray_t* key_atom, ray_t* val, int64_t idx) {
+    ray_t** slots = ray_dict_slots(d);
+    ray_t* keys = slots[0];
+    ray_t* vals = slots[1];   /* not-a-table */
+
+    /* The growing writes take the input ref on success and answer an owned
+     * ref (the same block, or a copy or a grown block, the old one then
+     * freed inside the helper), so a slot is overwritten with the answer and
+     * the old pointer never released here.  On failure the input is
+     * untouched (#1857). */
+    if (idx >= 0) {
+        if (vals->type == RAY_LIST) {
+            ray_t* nv = ray_list_set(vals, idx, val);
+            if (!nv || RAY_IS_ERR(nv)) return nv ? nv : ray_error("oom", NULL);
+            slots[1] = nv;   /* not-a-table */
+            return NULL;
+        }
+        /* Typed vector path: promote to LIST first, then update. */
+        ray_t* lst = promote_vals_to_list(vals);
+        if (!lst || RAY_IS_ERR(lst)) return lst ? lst : ray_error("oom", NULL);
+        ray_t* nl = ray_list_set(lst, idx, val);
+        if (!nl || RAY_IS_ERR(nl)) { ray_release(lst); return nl ? nl : ray_error("oom", NULL); }
+        ray_release(vals);
+        slots[1] = nl;   /* not-a-table */
+        return NULL;
+    }
+
+    /* Empty-target adoption: if the dict is empty its keys-vec type was
+     * defaulted at construction (e.g. RAY_I64 for `(dict [] [])` from an
+     * empty `[]` literal — parse.c:514) and may not match the incoming
+     * key atom's type.  The key goes into a keys vec of the correct type so
+     * the type-dispatch below succeeds.  Without this,
+     * `(concat (dict [] []) (dict [a b] [1 2]))` errors "type". */
+    ray_t* nk = NULL;
+    if (keys->len == 0 && keys->type != -key_atom->type
+        && !(keys->type == RAY_SYM && key_atom->type == -RAY_SYM)) {
+        int8_t kt = (int8_t)-key_atom->type;
+        nk = (kt == RAY_SYM)
+            ? ray_sym_vec_new(RAY_SYM_W64, 0)
+            : ray_vec_new(kt, 0);
+        if (!nk || RAY_IS_ERR(nk)) return nk ? nk : ray_error("oom", NULL);
+    }
+    ray_t* kv = nk ? nk : keys;
+
+    /* The key's cell, checked before anything is written. */
+    const void* ksrc = NULL;
+    int64_t kid = 0;
+    float kf = 0;
+    if (kv->type == RAY_SYM && key_atom->type == -RAY_SYM) {
+        kid = key_atom->i64;
+        ksrc = &kid;
+    } else if (kv->type == RAY_STR && key_atom->type == -RAY_STR) {
+        ksrc = key_atom;   /* appended by ray_str_vec_append below */
+    } else if (kv->type == RAY_GUID && key_atom->type == -RAY_GUID) {
+        ksrc = key_atom->obj ? ray_data(key_atom->obj) : NULL;
+        if (!ksrc) {
+            if (nk) ray_release(nk);
+            return ray_error("type", "dict upsert: guid key has no payload");
+        }
+    } else if (kv->type == RAY_F32 && key_atom->type == -RAY_F32) {
+        /* F32 atoms keep their value in the f64 union slot; the keys vec
+         * stores narrower 4-byte floats, so narrow before append (the
+         * generic &u8 fallback below would copy the wrong half of the
+         * double bit pattern). */
+        kf = (float)key_atom->f64;
+        ksrc = &kf;
+    } else if (kv->type == -key_atom->type) {
+        ksrc = &key_atom->u8;
+    } else {
+        const char* kvt = ray_type_name(kv->type);
+        const char* kat = ray_type_name(key_atom->type);
+        if (nk) ray_release(nk);
+        return ray_error("type", "dict upsert: key type does not match keys vector, got %s key for %s vector",
+                         kat, kvt);
+    }
+
+    /* The values made a list, then the key, then the value, as an upsert
+     * always went (the allocations in that order run faster): the key is
+     * taken back by its length alone if the value then fails.  Keys with
+     * an index, which the key append may have extended, and strings,
+     * whose bytes it may have stored, take the value first: a list append
+     * is taken back by its length alone. */
+    if (kv->type != RAY_STR && !ray_index_has(kv)) {
+        ray_t* lst = vals->type == RAY_LIST ? vals : promote_vals_to_list(vals);
+        if (!lst || RAY_IS_ERR(lst)) {
+            if (nk) ray_release(nk);
+            return lst ? lst : ray_error("oom", NULL);
+        }
+        ray_t* new_keys = ray_vec_append(kv, ksrc);
+        if (!new_keys || RAY_IS_ERR(new_keys)) {
+            if (lst != vals) ray_release(lst);
+            if (nk) ray_release(nk);
+            return new_keys ? new_keys : ray_error("oom", NULL);
+        }
+        /* the append took kv's ref (the slot's, or nk's) */
+        if (!nk) slots[0] = new_keys;
+        ray_t* new_vals = ray_list_append(lst, val);
+        if (!new_vals || RAY_IS_ERR(new_vals)) {
+            if (lst != vals) ray_release(lst);
+            if (nk) ray_release(new_keys);
+            else new_keys->len--;   /* the key goes back off; the slot's own block */
+            return new_vals ? new_vals : ray_error("oom", NULL);
+        }
+        if (nk) { ray_release(keys); slots[0] = new_keys; }
+        if (lst != vals) ray_release(vals);
+        slots[1] = new_vals;   /* not-a-table */
+        return NULL;
+    }
+
+    /* Value first: a list append is taken back by its length alone, where
+     * a key append may also have extended an index on the keys. */
+    ray_t* lst = vals->type == RAY_LIST ? vals : promote_vals_to_list(vals);
+    if (!lst || RAY_IS_ERR(lst)) {
+        if (nk) ray_release(nk);
+        return lst ? lst : ray_error("oom", NULL);
+    }
+    ray_t* new_vals = ray_list_append(lst, val);
+    if (!new_vals || RAY_IS_ERR(new_vals)) {
+        if (lst != vals) ray_release(lst);
+        if (nk) ray_release(nk);
+        return new_vals ? new_vals : ray_error("oom", NULL);
+    }
+    /* the append took the slot's ref, and the block may have moved */
+    if (lst == vals) slots[1] = new_vals;   /* not-a-table */
+
+    ray_t* new_keys = kv->type == RAY_STR
+        ? ray_str_vec_append(kv, ray_str_ptr(key_atom), ray_str_len(key_atom))
+        : ray_vec_append(kv, ksrc);
+    if (!new_keys || RAY_IS_ERR(new_keys)) {
+        if (lst == vals) {
+            new_vals->len--;   /* the value goes back off; vals' own block */
+            ray_release(val);
+        } else {
+            ray_release(new_vals);
+        }
+        if (nk) ray_release(nk);
+        return new_keys ? new_keys : ray_error("oom", NULL);
+    }
+    if (nk) ray_release(keys);
+    slots[0] = new_keys;
+    if (lst != vals) {
+        ray_release(vals);
+        slots[1] = new_vals;   /* not-a-table */
+    }
+    return NULL;
+}
+
+/* FILE-domain SYM keys re-expressed in the runtime domain, in d's own keys
+ * slot (d writable by the caller).  NULL, or an owned error with d as it
+ * was.  See dict_sym_keys_to_runtime. */
+static ray_t* dict_keys_to_runtime_in(ray_t* d) {
+    ray_t** sl = ray_dict_slots(d);
+    ray_t* k0 = sl[0];
+    if (!k0 || k0->type != RAY_SYM ||
+        ray_sym_vec_domain(k0) == ray_sym_runtime_domain())
+        return NULL;
+    ray_t* rk = dict_sym_keys_to_runtime(k0);
+    if (!rk || RAY_IS_ERR(rk)) return rk ? rk : ray_error("oom", NULL);
+    ray_release(k0);
+    sl[0] = rk;
+    return NULL;
+}
+
+/* --------------------------------------------------------------------------
  * ray_dict_upsert — set d[key_atom] = val.
  *
  * Ownership: consumes `d`; on success the ref is transferred into the
  * returned dict (rc=1).  On error `d` is released.  Does NOT consume
  * `key_atom` or `val` — both are retained internally as needed.
  *
- * Existing-key fast path: COW the dict, replace val slot in place when
- * vals is a RAY_LIST; if vals is a typed vector matching val's atom type
- * we COW vals and rewrite the element; otherwise promote vals to RAY_LIST
- * first.  Missing-key path: append key & val (always promoting vals to
- * RAY_LIST so the homogeneous typed-vec invariant is not silently broken).
+ * The dict is copied when shared (ray_cow), then written by dict_write_at.
  * -------------------------------------------------------------------------- */
 
 ray_t* ray_dict_upsert(ray_t* d, ray_t* key_atom, ray_t* val) {
@@ -524,130 +700,645 @@ ray_t* ray_dict_upsert(ray_t* d, ray_t* key_atom, ray_t* val) {
         return ray_dict_upsert(d2, key_atom, val);
     }
 
-    /* Mutation boundary: FILE-domain SYM keys re-express to runtime
-     * BEFORE the key lookup (find_idx raw-compares the runtime key
-     * atom's id against cell ids).  See dict_sym_keys_to_runtime. */
-    {
-        ray_t* k0 = ray_dict_slots(d)[0];
-        if (k0 && k0->type == RAY_SYM &&
-            ray_sym_vec_domain(k0) != ray_sym_runtime_domain()) {
-            ray_t* dc = ray_cow(d);   /* a failed copy keeps d: consumed here */
-            if (!dc || RAY_IS_ERR(dc)) { ray_release(d); return dc ? dc : ray_error("oom", NULL); }
-            d = dc;
-            ray_t** sl = ray_dict_slots(d);
-            ray_t* rk = dict_sym_keys_to_runtime(sl[0]);
-            if (!rk || RAY_IS_ERR(rk)) {
-                ray_release(d);
-                return rk ? rk : ray_error("oom", NULL);
-            }
-            ray_release(sl[0]);
-            sl[0] = rk;
-        }
-    }
-
-    int64_t idx = ray_dict_find_idx(d, key_atom);
-
-    /* COW the dict; the slots remain shared until we COW them too.  A
-     * failed copy keeps d, which this consumes. */
+    /* COW the dict; the slots remain shared until the writes COW them too.
+     * A failed copy keeps d, which this consumes. */
     ray_t* dc = ray_cow(d);
     if (!dc || RAY_IS_ERR(dc)) { ray_release(d); return dc ? dc : ray_error("oom", NULL); }
     d = dc;
 
-    ray_t** slots = ray_dict_slots(d);
-    ray_t* keys = slots[0];
-    ray_t* vals = slots[1];   /* not-a-table */
-
-    /* The append/set helpers take the input ref on success and return an
-     * owned ref (possibly the same pointer, or a fresh one after grow — in
-     * which case the OLD block is already freed inside the helper).  So on
-     * success we overwrite slots[*] with the helper return and never release
-     * the old pointer ourselves — that would double-free on grow.  On failure
-     * the old pointer is untouched and still in its slot (#1857): releasing
-     * `d` releases it once. */
-    if (idx >= 0) {
-        /* Replace existing slot. */
-        if (vals->type == RAY_LIST) {
-            ray_t* new_vals = ray_list_set(vals, idx, val);
-            if (!new_vals || RAY_IS_ERR(new_vals)) { ray_release(d); return new_vals ? new_vals : ray_error("oom", NULL); }
-            slots[1] = new_vals;   /* not-a-table */
-        } else {
-            /* Typed vector path: promote to LIST first, then update. */
-            ray_t* lst = promote_vals_to_list(vals);
-            if (!lst || RAY_IS_ERR(lst)) { ray_release(d); return lst ? lst : ray_error("oom", NULL); }
-            ray_release(vals);
-            slots[1] = lst;   /* not-a-table */
-            ray_t* new_lst = ray_list_set(lst, idx, val);
-            if (!new_lst || RAY_IS_ERR(new_lst)) { ray_release(d); return new_lst ? new_lst : ray_error("oom", NULL); }
-            slots[1] = new_lst;   /* not-a-table */
-        }
-        return d;
-    }
-
-    /* Missing key — append to both vectors.  Promote vals to LIST first. */
-    if (vals->type != RAY_LIST) {
-        ray_t* lst = promote_vals_to_list(vals);
-        if (!lst || RAY_IS_ERR(lst)) { ray_release(d); return lst ? lst : ray_error("oom", NULL); }
-        ray_release(vals);
-        slots[1] = lst;   /* not-a-table */
-        vals = lst;
-    }
-
-    /* Empty-target adoption: if the dict is empty its keys-vec type was
-     * defaulted at construction (e.g. RAY_I64 for `(dict [] [])` from an
-     * empty `[]` literal — parse.c:514) and may not match the incoming
-     * key atom's type.  Replace the placeholder keys vec with one of the
-     * correct type so the type-dispatch below succeeds.  Without this,
-     * `(concat (dict [] []) (dict [a b] [1 2]))` errors "type". */
-    if (keys->len == 0 && keys->type != -key_atom->type
-        && !(keys->type == RAY_SYM && key_atom->type == -RAY_SYM)) {
-        int8_t kt = (int8_t)-key_atom->type;
-        ray_t* nk = (kt == RAY_SYM)
-            ? ray_sym_vec_new(RAY_SYM_W64, 0)
-            : ray_vec_new(kt, 0);
-        if (!nk || RAY_IS_ERR(nk)) { ray_release(d); return nk ? nk : ray_error("oom", NULL); }
-        ray_release(keys);
-        slots[0] = nk;
-        keys = nk;
-    }
-
-    /* Append key — on success the helper takes `keys` and returns an owned
-     * (possibly new) ref; on failure `keys` stays in its slot. */
-    ray_t* new_keys = NULL;
-    if (keys->type == RAY_SYM && key_atom->type == -RAY_SYM) {
-        int64_t kid = key_atom->i64;
-        new_keys = ray_vec_append(keys, &kid);
-    } else if (keys->type == RAY_STR && key_atom->type == -RAY_STR) {
-        new_keys = ray_str_vec_append(keys, ray_str_ptr(key_atom), ray_str_len(key_atom));
-    } else if (keys->type == RAY_GUID && key_atom->type == -RAY_GUID) {
-        const void* src = key_atom->obj ? ray_data(key_atom->obj) : NULL;
-        if (!src) { ray_release(d); return ray_error("type", "dict upsert: guid key has no payload"); }
-        new_keys = ray_vec_append(keys, src);
-    } else if (keys->type == RAY_F32 && key_atom->type == -RAY_F32) {
-        /* F32 atoms keep their value in the f64 union slot; the keys vec
-         * stores narrower 4-byte floats, so narrow before append (the
-         * generic &u8 fallback below would copy the wrong half of the
-         * double bit pattern). */
-        float f = (float)key_atom->f64;
-        new_keys = ray_vec_append(keys, &f);
-    } else if (keys->type == -key_atom->type) {
-        new_keys = ray_vec_append(keys, &key_atom->u8);
-    } else {
-        const char* kvt = ray_type_name(keys->type);
-        const char* kat = ray_type_name(key_atom->type);
-        ray_release(d);
-        return ray_error("type", "dict upsert: key type does not match keys vector, got %s key for %s vector",
-                         kat, kvt);
-    }
-    if (!new_keys || RAY_IS_ERR(new_keys)) { ray_release(d); return new_keys ? new_keys : ray_error("oom", NULL); }
-    slots[0] = new_keys;
-
-    /* Append val — on success list_append takes vals and returns an owned
-     * (possibly new) ref; on failure vals stays in its slot. */
-    ray_t* new_vals = ray_list_append(vals, val);
-    if (!new_vals || RAY_IS_ERR(new_vals)) { ray_release(d); return new_vals ? new_vals : ray_error("oom", NULL); }
-    slots[1] = new_vals;   /* not-a-table */
-
+    /* Mutation boundary: FILE-domain SYM keys re-express to runtime
+     * BEFORE the key lookup (find_idx raw-compares the runtime key
+     * atom's id against cell ids).  See dict_sym_keys_to_runtime. */
+    ray_t* err = dict_keys_to_runtime_in(d);
+    if (!err) err = dict_write_at(d, key_atom, val, ray_dict_find_idx(d, key_atom));
+    if (err) { ray_release(d); return err; }
     return d;
+}
+
+/* --------------------------------------------------------------------------
+ * ray_dict_upsert_sole — ray_dict_upsert into the dict itself.
+ *
+ * For a dict every reference to which is the caller's (the binding of an
+ * (alter 'd set k v) or a (set d.k v) shown alone by the caller): the header
+ * is written where it lies, never copied, never consumed.  NULL on success;
+ * an owned error otherwise, with d holding the pairs it held.
+ * -------------------------------------------------------------------------- */
+
+ray_t* ray_dict_upsert_sole(ray_t* d, ray_t* key_atom, ray_t* val) {
+    if (!d || RAY_IS_ERR(d) || d->type != RAY_DICT)
+        return ray_error("type", "dict upsert: target must be a dict");
+    if (!key_atom || RAY_IS_ERR(key_atom) || !ray_is_atom(key_atom))
+        return ray_error("type", "dict upsert: key must be an atom");
+    if (!val || RAY_IS_ERR(val)) return ray_error("type", "dict upsert: value is null");
+    ray_t* err = dict_keys_to_runtime_in(d);
+    if (err) return err;
+    return dict_write_at(d, key_atom, val, ray_dict_find_idx(d, key_atom));
+}
+
+/* --------------------------------------------------------------------------
+ * ray_sympos — symbol id -> its first position and how many times it came.
+ *
+ * Matching the names of a wide row (a dict row's keys, a table's columns)
+ * against a table's columns scanned one list per name: quadratic in the
+ * width.  One map per call answers each name in constant time, with the
+ * first position a scan finds and the count a scan would make.
+ * -------------------------------------------------------------------------- */
+
+bool ray_sympos_init(ray_sympos_t* m, int64_t n) {
+    m->blk = NULL;
+    m->n = 0;
+    if (n <= RAY_SYMPOS_SCAN) {
+        /* A narrow row: the names in order in the struct, scanned, which
+         * costs less than hashing them. */
+        m->ids = m->inl;
+        m->pos = m->ids + RAY_SYMPOS_SCAN;
+        m->cnt = m->pos + RAY_SYMPOS_SCAN;
+        m->mask = 0;
+        return true;
+    }
+    uint64_t cap = 16;
+    while (cap < (uint64_t)n * 2) cap <<= 1;
+    m->blk = ray_alloc(cap * 3 * sizeof(int64_t));
+    if (!m->blk || RAY_IS_ERR(m->blk)) { ray_error_free(m->blk); m->blk = NULL; return false; }
+    m->ids = (int64_t*)ray_data(m->blk);
+    m->pos = m->ids + cap;
+    m->cnt = m->pos + cap;
+    memset(m->pos, 0xff, cap * sizeof(int64_t));   /* -1: empty */
+    m->mask = cap - 1;
+    return true;
+}
+
+void ray_sympos_free(ray_sympos_t* m) {
+    if (m->blk) ray_free(m->blk);
+    m->blk = NULL;
+}
+
+void ray_sympos_add_hashed(ray_sympos_t* m, int64_t id, int64_t p) {
+    for (uint64_t j = ray_hash_i64(id) & m->mask;; j = (j + 1) & m->mask) {
+        if (m->pos[j] < 0) { m->ids[j] = id; m->pos[j] = p; m->cnt[j] = 1; return; }
+        if (m->ids[j] == id) { m->cnt[j]++; return; }
+    }
+}
+
+int64_t ray_sympos_find_hashed(const ray_sympos_t* m, int64_t id, int64_t* count) {
+    for (uint64_t j = ray_hash_i64(id) & m->mask;; j = (j + 1) & m->mask) {
+        if (m->pos[j] < 0) { if (count) *count = 0; return -1; }
+        if (m->ids[j] == id) { if (count) *count = m->cnt[j]; return m->pos[j]; }
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * ray_dict_merge — (concat a b) on two dicts.
+ *
+ * b's pairs upserted, in b's order, into a copy of a: a key of b found in
+ * the merge so far (a's keys, then the keys b added) has its value
+ * replaced, a missing one is appended.  Upserting pair by pair found each
+ * key by a scan of the keys so far, quadratic in the sizes.  Keys are still
+ * found by that scan (ray_dict_find_idx), or by the keys' hash index when
+ * they carry one.  Without an index:
+ *   - integer, temporal and symbol keys take the range of the merge's keys
+ *     in one pass once a second key is found missing, one of the missing
+ *     keys lay outside the left keys' first and last cells and the keys
+ *     appended, and keys still to come could repay the pass (two for
+ *     8-byte keys, whose pass costs about two scans, else one): a key
+ *     outside the range is known absent with no scan, so misses past the
+ *     keys' values cost about four scans in all.  Keys that are all found,
+ *     one missing, or missing between those cells (as in sorted keys) pay
+ *     nothing for it;
+ *   - for keys that compare by their bits (those and strings) the scans
+ *     hand over to a hash of the keys of b still to place once they have
+ *     cost as much as one walk of the keys, each scan reads more cells
+ *     than a lookup in the hash costs, and the keys still to place would
+ *     cost as much as the walk again at the scans' rate so far.  The keys b appended
+ *     are walked then; a's keys only as far as a key asks for them, so
+ *     keys found near the front stop the walk early.  The keys b appends
+ *     later take their positions as they go in.  The hash holds b's keys
+ *     only, and a merge is linear where the scans were quadratic.
+ * Any other kind, and a null integer key, stays with the scan.
+ * The writes are the upsert's, so value types, key order and duplicate
+ * keys come out as they did.
+ *
+ * Borrows a and b; an owned result (a itself, retained, when b is empty).
+ * -------------------------------------------------------------------------- */
+
+/* One walk of the keys hashes each cell where a scan compares it: its cost
+ * in scans of the same keys, by key type (a narrow cell compares faster,
+ * a string cell slower); the merge doubles it while the keys fit in cache.
+ * Measured on release builds, rounded up. */
+/* A key looked up in the hash costs about as much as a scan of this many
+ * cells: keys found in fewer stay with the scan.  Up to DICT_MERGE_SMALL
+ * keys the merge only scans. */
+#define DICT_MERGE_PROBE 64
+#define DICT_MERGE_SMALL 64
+
+static int64_t dict_merge_walk_scans(int8_t t) {
+    switch (t) {
+        case RAY_I16:                               return 48;
+        case RAY_I32: case RAY_DATE: case RAY_TIME: return 32;
+        case RAY_SYM:                               return 40;
+        case RAY_STR:                               return 8;
+        default:                                    return 24;
+    }
+}
+
+static bool dict_bmap_type(int8_t t) {
+    switch (t) {
+        case RAY_SYM: case RAY_STR:
+        case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP:
+        case RAY_I32: case RAY_DATE: case RAY_TIME: case RAY_I16:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/* The hash of cell i of vector v (keys of a hashed type), its bits (or its
+ * bytes for a string) for the equality test, and whether it is an integer
+ * null, which the hash leaves to the scan. */
+static uint64_t dict_bmap_cell(ray_t* v, int64_t i, int64_t* bits,
+                               const char** sp, size_t* sl, bool* inull) {
+    const void* base = ray_data(v);
+    *inull = false;
+    switch (v->type) {
+        case RAY_SYM: *bits = ray_read_sym(base, i, RAY_SYM, v->attrs); break;
+        case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP:
+            *bits = ((const int64_t*)base)[i]; *inull = *bits == NULL_I64; break;
+        case RAY_I32: case RAY_DATE: case RAY_TIME:
+            *bits = ((const int32_t*)base)[i]; *inull = *bits == NULL_I32; break;
+        case RAY_I16:
+            *bits = ((const int16_t*)base)[i]; *inull = *bits == NULL_I16; break;
+        case RAY_STR: {
+            size_t n = 0;
+            const char* p = ray_str_vec_get(v, i, &n);
+            *sp = p ? p : "";
+            *sl = p ? n : 0;
+            return ray_hash_bytes(*sp, *sl);
+        }
+        default: *bits = 0; break;
+    }
+    return ray_hash_i64(*bits);
+}
+
+/* The merge's cold helpers stay out of its loop, which they would bloat
+ * (a merge of a few keys paid for the larger loop). */
+#if defined(_MSC_VER)
+#define DICT_NOINLINE __declspec(noinline)
+#else
+#define DICT_NOINLINE __attribute__((noinline))
+#endif
+
+/* The keys of b still to place, distinct: slot -> (b's index of the key + 1,
+ * the key's position in the merge or -1).  head: the cells the merge took
+ * from a, walked lazily from hpos; the cells after it, which b appended,
+ * were walked when the hash was built.  unplaced: keys with no position. */
+typedef struct {
+    ray_t*   blk;
+    int64_t* bi;
+    int64_t* pos;
+    uint64_t mask;
+    int64_t  head, hpos, unplaced;
+} dict_bmap_t;
+
+/* The slot of v's cell i in m (an empty slot when absent); -1 for an
+ * integer null, which the scan finds. */
+static int64_t dict_bmap_slot(const dict_bmap_t* m, ray_t* bk, ray_t* v, int64_t i) {
+    int64_t bits = 0; const char* sp = NULL; size_t sl = 0; bool inull;
+    uint64_t j = dict_bmap_cell(v, i, &bits, &sp, &sl, &inull) & m->mask;
+    if (inull) return -1;
+    for (;; j = (j + 1) & m->mask) {
+        if (!m->bi[j]) return (int64_t)j;
+        int64_t ebits = 0; const char* ep = NULL; size_t el = 0; bool en;
+        dict_bmap_cell(bk, m->bi[j] - 1, &ebits, &ep, &el, &en);
+        if (v->type == RAY_STR ? (el == sl && memcmp(ep, sp, sl) == 0) : ebits == bits)
+            return (int64_t)j;
+    }
+}
+
+/* Key cell i of the merge walked: a key of b still unplaced is placed. */
+static inline void dict_bmap_visit(dict_bmap_t* m, ray_t* bk, ray_t* keys, int64_t i) {
+    int64_t j = dict_bmap_slot(m, bk, keys, i);
+    if (j >= 0 && m->bi[j] && m->pos[j] < 0) { m->pos[j] = i; m->unplaced--; }
+}
+
+/* b's keys from `from` on hashed, and the cells b appended to the merge
+ * (after `head`) walked: a key b appended is in no cell of a, so its
+ * position there is its first.  a's cells are walked as keys ask for them
+ * (dict_bmap_place).  False: out of memory, the caller scans instead. */
+DICT_NOINLINE static bool dict_bmap_build(dict_bmap_t* m, ray_t* bk, int64_t from,
+                            ray_t* keys, int64_t head) {
+    int64_t bn = bk->len - from;
+    uint64_t cap = 16;
+    while (cap < (uint64_t)bn * 2) cap <<= 1;
+    m->blk = ray_alloc(cap * 2 * sizeof(int64_t));
+    if (!m->blk || RAY_IS_ERR(m->blk)) { ray_error_free(m->blk); m->blk = NULL; return false; }
+    m->bi = (int64_t*)ray_data(m->blk);
+    m->pos = m->bi + cap;
+    m->mask = cap - 1;
+    m->head = head;
+    m->hpos = 0;
+    m->unplaced = 0;
+    memset(m->bi, 0, cap * sizeof(int64_t));
+    for (int64_t i = from; i < bk->len; i++) {
+        int64_t j = dict_bmap_slot(m, bk, bk, i);
+        if (j >= 0 && !m->bi[j]) { m->bi[j] = i + 1; m->pos[j] = -1; m->unplaced++; }
+    }
+    for (int64_t i = head; i < keys->len && m->unplaced; i++) dict_bmap_visit(m, bk, keys, i);
+    return true;
+}
+
+/* a's cells walked on until slot j's key is placed, or none is left to
+ * place, or a is walked whole: keys found near the front stop the walk
+ * early.  The first cell of a key is where the walk meets it first. */
+DICT_NOINLINE static void dict_bmap_place(dict_bmap_t* m, ray_t* bk, ray_t* keys, int64_t j) {
+    while (m->pos[j] < 0 && m->hpos < m->head && m->unplaced)
+        dict_bmap_visit(m, bk, keys, m->hpos++);
+}
+
+/* Integer and symbol keys are compared by their bits; their range lets a
+ * key outside it be known absent without a scan.  dict_keys_range gives the
+ * least and greatest non-null cells of keys in *mn / *mx (with none, the
+ * null alone, which no ranged key equals).  A null cell is its type's least
+ * value: for the least, cells are taken unsigned less one past the null,
+ * which puts the null last and keeps the others' order; the greatest needs
+ * no test.  A plain min/max pass, which the compiler vectorizes; 8-byte
+ * cells are read four at a time, which runs about twice as fast where
+ * 8-byte vector compares are slow (no AVX-512). */
+/* A key atom of keys type t (non-null) as the range compares it. */
+static inline int64_t dict_atom_bits(ray_t* k, int8_t t) {
+    return t == RAY_I32 || t == RAY_DATE || t == RAY_TIME ? k->i32
+         : t == RAY_I16 ? k->i16 : k->i64;
+}
+
+/* Cell i of keys as the range compares it, in *x; false for a null cell. */
+static bool dict_cell_bits(ray_t* keys, int64_t i, int64_t* x) {
+    const void* d = ray_data(keys);
+    switch (keys->type) {
+        case RAY_SYM: *x = ray_read_sym(d, i, RAY_SYM, keys->attrs); return *x != 0;
+        case RAY_I32: case RAY_DATE: case RAY_TIME:
+            *x = ((const int32_t*)d)[i]; return *x != NULL_I32;
+        case RAY_I16: *x = ((const int16_t*)d)[i]; return *x != NULL_I16;
+        default: *x = ((const int64_t*)d)[i]; return *x != NULL_I64;
+    }
+}
+
+static bool dict_range_type(int8_t t) {
+    switch (t) {
+        case RAY_SYM:
+        case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP:
+        case RAY_I32: case RAY_DATE: case RAY_TIME: case RAY_I16:
+            return true;
+        default:
+            return false;
+    }
+}
+
+#define DICT_KEYS_RANGE64(NULLV) do {                                    \
+        const int64_t* c = (const int64_t*)ray_data(keys);                \
+        uint64_t lo = (uint64_t)-1; int64_t hi = (NULLV);                 \
+        int64_t i = 0;                                                    \
+        for (; i + 4 <= n; i += 4)                                        \
+            for (int k = 0; k < 4; k++) {                                 \
+                int64_t x = c[i + k];                                     \
+                uint64_t y = (uint64_t)x - (uint64_t)(NULLV) - 1u;        \
+                if (y < lo) lo = y;                                       \
+                if (x > hi) hi = x;                                       \
+            }                                                             \
+        for (; i < n; i++) {                                              \
+            int64_t x = c[i];                                             \
+            uint64_t y = (uint64_t)x - (uint64_t)(NULLV) - 1u;            \
+            if (y < lo) lo = y;                                           \
+            if (x > hi) hi = x;                                           \
+        }                                                                 \
+        *mn = (int64_t)(lo + (uint64_t)(NULLV) + 1u); *mx = hi;           \
+        return;                                                           \
+    } while (0)
+
+#define DICT_KEYS_RANGE(T, U, NULLV) do {                                \
+        const T* c = (const T*)ray_data(keys);                            \
+        U lo = (U)-1; T hi = (NULLV);                                     \
+        for (int64_t i = 0; i < n; i++) {                                 \
+            T x = c[i];                                                   \
+            U y = (U)((U)x - (U)(NULLV) - 1u);                            \
+            lo = y < lo ? y : lo;                                         \
+            hi = x > hi ? x : hi;                                         \
+        }                                                                 \
+        *mn = (int64_t)(T)(U)(lo + (U)(NULLV) + 1u); *mx = (int64_t)hi;   \
+        return;                                                           \
+    } while (0)
+
+DICT_NOINLINE static void dict_keys_range(ray_t* keys, int64_t* mn, int64_t* mx) {
+    int64_t n = keys->len;
+    switch (keys->type) {
+        case RAY_SYM:
+            switch (keys->attrs & RAY_SYM_W_MASK) {
+                case RAY_SYM_W8:  DICT_KEYS_RANGE(uint8_t, uint8_t, 0);
+                case RAY_SYM_W16: DICT_KEYS_RANGE(uint16_t, uint16_t, 0);
+                case RAY_SYM_W32: DICT_KEYS_RANGE(uint32_t, uint32_t, 0);
+                default:          DICT_KEYS_RANGE64(0);
+            }
+            return;
+        case RAY_I32: case RAY_DATE: case RAY_TIME: DICT_KEYS_RANGE(int32_t, uint32_t, NULL_I32);
+        case RAY_I16: DICT_KEYS_RANGE(int16_t, uint16_t, NULL_I16);
+        default:      DICT_KEYS_RANGE64(NULL_I64);
+    }
+}
+#undef DICT_KEYS_RANGE
+#undef DICT_KEYS_RANGE64
+
+/* The merge's state for the range and the hash (see ray_dict_merge).  The
+ * steps that read most of it run out of the loop, which then holds a few
+ * counters in registers: a merge of a few hundred keys paid for the
+ * spills of the whole state on every key. */
+typedef struct {
+    dict_bmap_t m;
+    bool mapped, mappable, indexed, rknown, rtype;
+    int8_t kt;
+    size_t wcell;
+    /* work: the scans' cells read so far, over `scanned` keys; wlow: a
+     * bound below the walk's cost, under which the hand-over is not
+     * weighed; head: the cells the merge took from a */
+    int64_t work, scanned, wscans, wlow, head;
+    /* rmin..rmax: the range of the merge's keys (rknown); rmiss: the keys
+     * found missing by a scan so far, rout: those of them outside slo..shi,
+     * the left keys' first and last cells and the keys appended (slo >
+     * shi: none) */
+    int64_t rmin, rmax, rmiss, rout, slo, shi;
+} dict_merge_t;
+
+/* Keys first past the few, or of a type the keys took: what the range and
+ * the walk need of them. */
+DICT_NOINLINE static void dict_merge_type(dict_merge_t* st, ray_t* keys) {
+    int8_t kt = keys->type;
+    st->kt = kt;
+    st->rknown = false;
+    st->rtype = !st->indexed && dict_range_type(kt);
+    st->wscans = dict_merge_walk_scans(kt);
+    st->wcell = kt == RAY_STR ? 16 : ray_sym_elem_size(kt, keys->attrs);
+    st->wlow = st->wscans * keys->len;
+    st->slo = 1; st->shi = 0;
+    int64_t e0, e1;
+    if (st->rtype && st->head > 0 && st->head <= keys->len &&
+        dict_cell_bits(keys, 0, &e0) && dict_cell_bits(keys, st->head - 1, &e1)) {
+        st->slo = e0 < e1 ? e0 : e1;
+        st->shi = e0 < e1 ? e1 : e0;
+    }
+}
+
+/* A key k a scan found missing, now appended to keys, the range not taken:
+ * a second key found missing, one of them outside the span, with `left`
+ * keys still to come to repay it, takes the range in one pass (over keys
+ * with k: the range before it, widened by it); else k widens the span. */
+DICT_NOINLINE static void dict_merge_missed(dict_merge_t* st, ray_t* keys, ray_t* k,
+                                            int64_t left) {
+    if (k->type != -st->kt || RAY_ATOM_IS_NULL(k)) return;
+    int64_t kv = dict_atom_bits(k, st->kt);
+    st->rmiss++;
+    if (kv < st->slo || kv > st->shi) st->rout++;
+    if (st->rmiss >= 2 && st->rout >= 1 && left >= (st->wcell == 8 ? 2 : 1)) {
+        dict_keys_range(keys, &st->rmin, &st->rmax);
+        st->rknown = true;
+    } else if (st->slo > st->shi) {
+        st->slo = st->shi = kv;
+    } else if (kv < st->slo) {
+        st->slo = kv;
+    } else if (kv > st->shi) {
+        st->shi = kv;
+    }
+}
+
+/* After key i of bk went in: hand over to a hash of b's keys still to place
+ * when the scans have cost one walk of the keys, each scan read more than a
+ * lookup costs, and the keys still to place would cost the walk again at
+ * the scans' rate. */
+DICT_NOINLINE static void dict_merge_handover(dict_merge_t* st, ray_t* bk, ray_t* keys,
+                                              int64_t i) {
+    if (keys->len <= DICT_MERGE_SMALL || keys->type != bk->type || keys->type != st->kt)
+        return;
+    /* twice the scans while the keys fit in cache, where a scan is not
+     * held up by memory */
+    int64_t walk = st->wscans * keys->len *
+                   ((size_t)keys->len * st->wcell < ((size_t)4 << 20) ? 2 : 1);
+    /* per key: cells a scan read (a division, so only past the walk) */
+    if (st->scanned > 0 && st->work >= walk && st->work >= DICT_MERGE_PROBE * st->scanned &&
+        (bk->len - i - 1) * (st->work / st->scanned) >= walk &&
+        !(st->mapped = dict_bmap_build(&st->m, bk, i + 1, keys, st->head)))
+        st->mappable = false;   /* no room for the hash: scans throughout */
+    /* not weighed again below the walk: it grows with the keys, unless
+     * the keys still to come could leave the cache, which halves it */
+    if ((size_t)(keys->len + bk->len - i - 1) * st->wcell < ((size_t)4 << 20)) {
+        if (walk > st->wlow) st->wlow = walk;
+    } else if (st->wscans * keys->len > st->wlow) {
+        st->wlow = st->wscans * keys->len;
+    }
+}
+
+/* Key i of bk as concat always made it: a list's cell, a symbol's id or an
+ * integer's bits in *st, any other cell boxed (*owned).  NULL on oom. */
+static inline ray_t* dict_merge_key(ray_t* bk, int64_t i, ray_t* st, bool* owned) {
+    *owned = false;
+    if (bk->type == RAY_LIST) return ((ray_t**)ray_data(bk))[i];
+    if (bk->type == RAY_SYM) {
+        st->type = -RAY_SYM;
+        st->i64  = ray_read_sym(ray_data(bk), i, RAY_SYM, bk->attrs);
+        return st;
+    }
+    if (bk->type == RAY_I64 || bk->type == RAY_TIMESTAMP) {
+        st->type = -bk->type;
+        st->i64  = ((int64_t*)ray_data(bk))[i];
+        return st;
+    }
+    int alloc = 0;
+    ray_t* k = collection_elem(bk, i, &alloc);
+    if (!k || RAY_IS_ERR(k)) {   /* never a NULL key (#1851) */
+        ray_error_free(k);       /* made by collection_elem, owned here */
+        return NULL;
+    }
+    *owned = alloc;
+    return k;
+}
+
+/* The pairs of b written into out one by one, each found and written as an
+ * upsert does: the merge where neither the range nor the hash can pay off.
+ * NULL, or an owned error. */
+DICT_NOINLINE static ray_t* dict_merge_plain(ray_t* out, ray_t* bk, ray_t* bv) {
+    for (int64_t i = 0; i < bk->len; i++) {
+        ray_t k_storage; memset(&k_storage, 0, sizeof(k_storage));
+        bool k_owned;
+        ray_t* k = dict_merge_key(bk, i, &k_storage, &k_owned);
+        if (!k) return ray_error("oom", NULL);
+        ray_t* v;
+        int va = 0;
+        if (bv->type == RAY_LIST) v = ((ray_t**)ray_data(bv))[i];
+        else v = collection_elem(bv, i, &va);
+        if (!v || RAY_IS_ERR(v)) {
+            ray_error_free(v);
+            if (k_owned) ray_release(k);
+            return ray_error("oom", NULL);
+        }
+        ray_t* err = dict_write_at(out, k, v, ray_dict_find_idx(out, k));
+        if (k_owned) ray_release(k);
+        if (va) ray_release(v);
+        if (err) return err;
+    }
+    return NULL;
+}
+
+/* Pairs of b from i on, while there is no hash and no range: each key
+ * found by the scan and written, the scans and the missing keys counted,
+ * the hand-over weighed past its bound (a few keys: the scan, no more).
+ * The index of the next pair; *err an owned error on failure. */
+DICT_NOINLINE static int64_t dict_merge_quiet(dict_merge_t* st, ray_t* out, ray_t* bk,
+                                              ray_t* bv, int64_t i, ray_t** err) {
+    int64_t bn = bk->len;
+    int64_t work = st->work, scanned = st->scanned;
+    for (; i < bn && !st->mapped && !st->rknown; i++) {
+        ray_t k_storage; memset(&k_storage, 0, sizeof(k_storage));
+        bool k_owned;
+        ray_t* k = dict_merge_key(bk, i, &k_storage, &k_owned);
+        if (!k) { *err = ray_error("oom", NULL); break; }
+        ray_t* v;
+        int va = 0;
+        if (bv->type == RAY_LIST) v = ((ray_t**)ray_data(bv))[i];
+        else v = collection_elem(bv, i, &va);
+        if (!v || RAY_IS_ERR(v)) {
+            ray_error_free(v);
+            if (k_owned) ray_release(k);
+            *err = ray_error("oom", NULL);
+            break;
+        }
+        ray_t* keys = ray_dict_slots(out)[0];
+        if (keys->len > DICT_MERGE_SMALL && keys->type != st->kt) dict_merge_type(st, keys);
+        int64_t ix = ray_dict_find_idx(out, k);
+        work += ix >= 0 ? ix + 1 : keys->len; scanned++;
+        bool rk = ix < 0 && st->rtype && keys->type == st->kt;
+        *err = dict_write_at(out, k, v, ix);
+        if (!*err && rk) {
+            /* a key found missing between the span's ends, none outside it
+             * so far: counted, nothing else changes (a null key is never
+             * inside: the span holds no null) */
+            int64_t x;
+            if (st->rout == 0 && k->type == -st->kt &&
+                (x = dict_atom_bits(k, st->kt)) >= st->slo && x <= st->shi)
+                st->rmiss++;
+            else
+                dict_merge_missed(st, ray_dict_slots(out)[0], k, bn - i - 1);
+        }
+        if (!*err && st->mappable && work >= st->wlow) {
+            st->work = work; st->scanned = scanned;
+            dict_merge_handover(st, bk, ray_dict_slots(out)[0], i);
+        }
+        if (k_owned) ray_release(k);
+        if (va) ray_release(v);
+        if (*err) break;
+    }
+    st->work = work; st->scanned = scanned;
+    return i;
+}
+
+ray_t* ray_dict_merge(ray_t* a, ray_t* b) {
+    ray_retain(a);
+    ray_t* bk = ray_dict_keys(b);
+    ray_t* bv = ray_dict_vals(b);
+    if (!bk || !bv || bk->len == 0) return a;
+    int64_t bn = bk->len;
+
+    /* a private copy: the writes copy a's keys and values on first touch */
+    ray_t* out = ray_cow(a);
+    if (!out || RAY_IS_ERR(out)) { ray_release(a); return out ? out : ray_error("oom", NULL); }
+    ray_t* err = dict_keys_to_runtime_in(out);
+    if (err) { ray_release(out); return err; }
+
+    /* neither the range nor the hash can pay off: one or two keys of b,
+     * keys that stay few (a scan of them costs about what the counts do),
+     * or fewer than 32 keys of b (the hash needs more) whose scans the
+     * range could save hold fewer than 2048 cells (less than its
+     * bookkeeping costs): each pair found and written, as an upsert does */
+    int64_t alen = ray_dict_slots(out)[0]->len;
+    if (bn <= 2 || alen + bn <= 2 * DICT_MERGE_SMALL || (bn < 32 && (bn - 3) * alen < 2048)) {
+        err = dict_merge_plain(out, bk, bv);
+        if (err) { ray_release(out); return err; }
+        return out;
+    }
+
+    /* b's keys are hashed when that pays (above).  Indexed keys are found
+     * by their index, never scanned here or walked.  The keys' type is
+     * taken past the few keys (an empty dict's keys take the first key's
+     * type). */
+    dict_merge_t st;
+    memset(&st, 0, sizeof(st));
+    st.indexed = ray_index_has(ray_dict_slots(out)[0]);
+    st.mappable = dict_bmap_type(bk->type) && !st.indexed;
+    st.head = ray_dict_slots(out)[0]->len;
+    st.kt = -1;
+    st.wlow = INT64_MAX;
+    st.rmax = -1;
+    st.slo = 1;
+    for (int64_t i = 0; i < bn; ) {
+        if (!st.mapped && !st.rknown) {
+            i = dict_merge_quiet(&st, out, bk, bv, i, &err);
+            if (err) break;
+            continue;
+        }
+        /* the hash, or the range taken */
+        ray_t k_storage; memset(&k_storage, 0, sizeof(k_storage));
+        bool k_owned;
+        ray_t* k = dict_merge_key(bk, i, &k_storage, &k_owned);
+        if (!k) { err = ray_error("oom", NULL); break; }
+        /* v: borrowed from a list, or boxed here (owned; the write retains
+         * its own reference, so the box is released after) */
+        ray_t* v;
+        int va = 0;
+        if (bv->type == RAY_LIST) v = ((ray_t**)ray_data(bv))[i];
+        else v = collection_elem(bv, i, &va);
+        if (!v || RAY_IS_ERR(v)) {
+            ray_error_free(v);
+            if (k_owned) ray_release(k);
+            err = ray_error("oom", NULL);
+            break;
+        }
+        ray_t* keys = ray_dict_slots(out)[0];
+        if (keys->type != st.kt) dict_merge_type(&st, keys);
+        int64_t j = st.mapped ? dict_bmap_slot(&st.m, bk, bk, i) : -1;
+        int64_t idx;
+        bool ranged = false;   /* kv: its bits, against the range */
+        int64_t kv = 0;
+        bool absent = false;
+        if (st.rknown && st.rtype && k->type == -st.kt && !RAY_ATOM_IS_NULL(k)) {
+            ranged = true;
+            kv = dict_atom_bits(k, st.kt);
+            absent = kv < st.rmin || kv > st.rmax;
+        }
+        if (j >= 0) {
+            if (st.m.pos[j] < 0 && !absent) dict_bmap_place(&st.m, bk, keys, j);
+            idx = st.m.pos[j];
+        } else if (absent) {
+            idx = -1;   /* outside every key: no scan */
+        } else {
+            idx = ray_dict_find_idx(out, k);
+            st.work += idx >= 0 ? idx + 1 : keys->len; st.scanned++;
+        }
+        int8_t kt0 = keys->type;
+        err = dict_write_at(out, k, v, idx);
+        keys = ray_dict_slots(out)[0];
+        if (!err && idx < 0) {
+            if (j >= 0) { st.m.pos[j] = keys->len - 1; st.m.unplaced--; }   /* where the key went in */
+            if (keys->type != kt0) {
+                st.rknown = false;   /* an empty dict's keys took the key's type */
+            } else if (ranged) {
+                if (kv < st.rmin) st.rmin = kv;
+                if (kv > st.rmax) st.rmax = kv;
+            }
+        }
+        if (!err && !st.mapped && st.mappable && st.work >= st.wlow)
+            dict_merge_handover(&st, bk, keys, i);
+        if (k_owned) ray_release(k);
+        if (va) ray_release(v);
+        if (err) break;
+        i++;
+    }
+    if (st.m.blk) ray_free(st.m.blk);
+    if (err) { ray_release(out); return err; }
+    return out;
 }
 
 /* --------------------------------------------------------------------------
