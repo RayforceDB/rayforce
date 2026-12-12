@@ -2593,6 +2593,53 @@ static test_result_t test_pmap_error_once(void) {
     PASS();
 }
 
+/* An in-place write into a value its binding alone holds makes its answer
+ * (the name) before it writes: with each allocation failing in turn, a
+ * write answers oom and leaves the binding as it was, or answers the
+ * write, never oom over a write already in place: (insert 'v 9) on a
+ * vector, (insert 'L 'z) on a list, (insert 'ns.k 9) on a dotted leaf,
+ * (alter 'v concat 9). */
+static bool ipw_true(const char* q) {
+    ray_t* r = ray_eval_str(q);
+    bool ok = r && !RAY_IS_ERR(r) && r->type == -RAY_BOOL && r->b8;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    return ok;
+}
+static test_result_t test_inplace_write_fail(void) {
+    static const struct { const char* reset; const char* write; const char* same; const char* done; } cases[] = {
+        { "(set v (til 3))", "(insert 'v 9)", "(identical v (til 3))", "(identical v [0 1 2 9])" },
+        { "(set L (list 1 'a))", "(insert 'L 'z)", "(identical L (list 1 'a))", "(identical L (list 1 'a 'z))" },
+        { "(set ns (dict ['k 'j] (list (til 3) 0)))", "(insert 'ns.k 9)",
+          "(identical ns.k (til 3))", "(identical ns.k [0 1 2 9])" },
+        { "(set v (til 3))", "(alter 'v concat 9)", "(identical v (til 3))", "(identical v [0 1 2 9])" },
+    };
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+        bool done = false;
+        for (int64_t n = 1; n <= 200 && !done; n++) {
+            ray_t* r = ray_eval_str(cases[c].reset);
+            TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+            ray_release(r);
+            ray_alloc_fail_set_for_test(n, 1);
+            r = ray_eval_str(cases[c].write);
+            bool hit = ray_alloc_fail_armed_for_test() == 0;
+            ray_alloc_fail_set_for_test(0, 0);
+            if (r && RAY_IS_ERR(r)) {
+                TEST_ASSERT_FMT(strcmp(ray_err_code(r), "oom") == 0, "case %zu, allocation %lld: %s",
+                                c, (long long)n, ray_err_code(r));
+                ray_error_free(r);
+                TEST_ASSERT_FMT(ipw_true(cases[c].same), "case %zu, allocation %lld: written beside an oom",
+                                c, (long long)n);
+            } else {
+                if (r) ray_release(r);
+                TEST_ASSERT_FMT(ipw_true(cases[c].done), "case %zu, allocation %lld: wrong value", c, (long long)n);
+                done = !hit;
+            }
+        }
+        TEST_ASSERT_TRUE(done);
+    }
+    PASS();
+}
+
 /* The probe's clock (review of #1728): scripted readings decide the route
  * for a cheap body alone.  The first call is never measured; a window one
  * stall stretched is outvoted by the next; a clock that does not move on
@@ -19338,6 +19385,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/pmap_parallel", test_pmap_parallel, lang_setup, lang_teardown },
     { "lang/eval/pmap_embedder_fn", test_pmap_embedder_fn, lang_setup, lang_teardown },
     { "lang/eval/pmap_error_once", test_pmap_error_once, lang_setup, lang_teardown },
+    { "lang/eval/inplace_write_fail", test_inplace_write_fail, lang_setup, lang_teardown },
     { "lang/eval/pmap_proof_identity", test_pmap_proof_identity, lang_setup, lang_teardown },
     { "lang/eval/pmap_probe_clock", test_pmap_probe_clock, lang_setup, lang_teardown },
     { "lang/eval/pmap_cheap_after_dispatch", test_pmap_cheap_after_dispatch, lang_setup, lang_teardown },

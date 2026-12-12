@@ -892,6 +892,11 @@ ray_t* ray_try_select_head_expr(ray_t* expr, int64_t n, int* handled);
 bool   ray_select_form_whole(ray_t* expr);
 ray_t* ray_update_fn(ray_t** args, int64_t n);
 ray_t* ray_insert_fn(ray_t** args, int64_t n);
+/* The append of (insert 'v x), or with `concat` of (alter 'v concat x),
+ * into a vector or list every reference to which ray_env_target_sole has
+ * proved is the binding's or the caller's pin (see ops/query.c): the
+ * written value holding the pin, NULL to decline, or an owned error. */
+ray_t* ray_append_sole(ray_t* v, ray_t* x, bool concat);
 ray_t* ray_upsert_fn(ray_t** args, int64_t n);
 ray_t* ray_xbar_fn(ray_t* col, ray_t* bucket);
 ray_t* ray_left_join_fn(ray_t** args, int64_t n);
