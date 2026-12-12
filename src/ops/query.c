@@ -13478,6 +13478,9 @@ static _Thread_local bool g_hoist_nodo, g_hoist_nodo_next;
  * compile — the planner asks this for every aggregate several times. */
 static inline bool in_by_one_row_call(ray_t* e);
 static bool hoist_output_per_group(ray_t* e, ray_t* tbl);
+static bool expr_tests_rows_in_rows(ray_t* e, ray_t* tbl);
+static bool helper_tests_rows_in_rows(ray_t* e, ray_t* tbl);
+static bool expr_helper_calls_test_rows(ray_t* e, ray_t* tbl, int depth);
 static bool agg_input_needs_group_eval(ray_t* arg, ray_t* tbl, bool collections) {
     if (!arg) return false;
     /* a do each group evaluates, its lets bound from the group's rows:
@@ -13502,7 +13505,7 @@ static bool agg_input_needs_group_eval(ray_t* arg, ray_t* tbl, bool collections)
              * within each group. */
             return true;
         } else if (expr_calls_whole_col_verb(arg) || expr_calls_set_verb_or(arg, collections) ||
-                   expr_reads_group_whole(arg, tbl)) {
+                   expr_reads_group_whole(arg, tbl) || expr_tests_rows_in_rows(arg, tbl)) {
             /* `(rank v)`, `(asc v)`: a whole-column verb over the whole
              * table, sliced by group, ranks or orders across the groups;
              * written in a grouped aggregate it sees its group's rows.  So
@@ -13511,6 +13514,9 @@ static bool agg_input_needs_group_eval(ray_t* arg, ray_t* tbl, bool collections)
              * other groups, and count counted the group (#1404).  A list or
              * a type of columns is one value a group (#2250). */
             return true;
+        } else if (query_expr_has_helper(arg) && in_lambda_body_in(arg, tbl, true) &&
+                   (helper_tests_rows_in_rows(arg, tbl) || expr_helper_calls_test_rows(arg, tbl, 0))) {
+            return true;   /* a helper given columns calls (in x w) with them */
         } else if (!expr_contains_call_named(arg, "concat", 6) && !query_expr_has_helper(arg)) {
             if (expr_refs_row_column(arg, tbl)) return false;
             if (!collections && !expr_reads_no_column(arg, tbl)) return false;
@@ -22674,11 +22680,384 @@ static ray_t* buf_idx_feed(int64_t gi, void* st) {
     return s->scratch;
 }
 
+/* ── in, not-in and find of a column in a column, per group, in one pass ──
+ *
+ * (in x w), (not-in x w) and (find w x) with x and w columns of the table,
+ * alone or as the argument of an aggregate, each group's rows against its
+ * own rows (#2683).  Evaluated per group the call costs an evaluation, a
+ * slice of each column and a hash of the group's set for every group; here
+ * one open-addressed table serves every group in turn, a slot belonging
+ * to the group whose stamp it holds, so nothing is cleared between groups,
+ * and each group's cell is filled from the columns through its row
+ * indexes.  Same-typed fixed-width columns only, keyed as in compares
+ * them: a float's 0.0 and -0.0 are one key, its nulls another. */
+static bool head_is_find(ray_t* h, ray_t* tbl);
+static ray_t* (*in_atom_head_fn_any(ray_t* h))(ray_t*, ray_t*);
+static bool gm_key_type(int8_t t) {
+    switch (t) {
+    case RAY_BOOL: case RAY_U8: case RAY_I16: case RAY_I32: case RAY_I64: case RAY_F64:
+    case RAY_DATE: case RAY_TIME: case RAY_TIMESTAMP: case RAY_SYM: return true;
+    default: return false;
+    }
+}
+static inline uint64_t gm_hash(uint64_t k) {
+    k ^= k >> 33; k *= 0xff51afd7ed558ccdULL; k ^= k >> 33; k *= 0xc4ceb9fe1a85ec53ULL; k ^= k >> 33;
+    return k;
+}
+
+/* The column `e` names in the query over `tbl`, a bare name no local hides,
+ * as a plain vector of a type gm_key reads; NULL otherwise. */
+static ray_t* gm_col(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != -RAY_SYM || (e->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(e->i64)) return NULL;
+    ray_t* c = ray_table_col(tbl, e->i64);
+    if (!c || RAY_IS_ERR(c) || !ray_is_vec(c) || !gm_key_type(c->type) || c->len != ray_table_nrows(tbl)) return NULL;
+    return c;
+}
+
+/* The kind of the membership the head `h` names: 0 in, 1 not-in, 2 find,
+ * by the function object it holds (`tbl` set: where the query reads it;
+ * NULL: in a helper's body, the global); -1 for any other head. */
+static int gm_head_kind(ray_t* h, ray_t* tbl) {
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return -1;
+    ray_t* (*f)(ray_t*, ray_t*) = NULL;
+    if ((in_atom_gate_mask() >> ((uint64_t)h->i64 & 63)) & 1) f = tbl ? in_atom_head_fn(h, tbl) : in_atom_head_fn_any(h);
+    if (f == ray_in_eval_fn) return 0;
+    if (f == ray_not_in_fn) return 1;
+    return !f && head_is_find(h, tbl) ? 2 : -1;
+}
+
+/* A named helper's call (h a b), its arguments columns, whose body binds
+ * only names of its parameters or of such names by lets and ends in a
+ * membership of two of them, (fn [p q] (let c q) (in p c)): that
+ * membership of the columns the parameters are given, in *call_x and
+ * *call_w, the head's kind returned; -1 for any other call. */
+static int gm_helper(ray_t* e, ray_t* tbl, ray_t** a1, ray_t** a2) {
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(h->i64) ||
+        query_head_col_hides(tbl, h->i64)) return -1;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || fn->type != RAY_LAMBDA) return -1;
+    ray_t* ps = LAMBDA_PARAMS(fn);
+    ray_t* body = QBODY(fn);
+    if (!ps || ps->type != RAY_SYM || ps->len != e->len - 1 || ps->len > 8 || !body || body->type != RAY_LIST ||
+        body->len < 1 || body->len > 8) return -1;
+    int64_t name[16];
+    int arg[16];   /* the argument each name stands for */
+    int nn = 0;
+    for (int64_t k = 0; k < ps->len; k++) { name[nn] = sym_cell_runtime_id(ps, k); arg[nn++] = (int)k; }
+    ray_t** st = (ray_t**)ray_data(body);
+    for (int64_t i = 0; i + 1 < body->len; i++) {   /* (let c p): c stands for what p does */
+        ray_t* s = st[i];
+        if (!s || s->type != RAY_LIST || (s->attrs & ATTR_QUOTED) || s->len != 3) return -1;
+        ray_t** ss = (ray_t**)ray_data(s);
+        ray_t* lf = ss[0] && ss[0]->type == -RAY_SYM && !(ss[0]->attrs & ATTR_QUOTED) ? ray_env_get_global(ss[0]->i64) : NULL;
+        if (!lf || lf->type != RAY_BINARY || (const void*)(uintptr_t)lf->i64 != (const void*)ray_let_fn) return -1;
+        if (!ss[1] || ss[1]->type != -RAY_SYM || (ss[1]->attrs & ATTR_QUOTED) || !ss[2] || ss[2]->type != -RAY_SYM ||
+            (ss[2]->attrs & ATTR_QUOTED) || nn == 16) return -1;
+        int src = -1;
+        for (int k = nn - 1; k >= 0 && src < 0; k--) if (name[k] == ss[2]->i64) src = arg[k];
+        if (src < 0) return -1;
+        name[nn] = ss[1]->i64; arg[nn++] = src;
+    }
+    ray_t* last = st[body->len - 1];
+    if (!last || last->type != RAY_LIST || (last->attrs & ATTR_QUOTED) || last->len != 3) return -1;
+    ray_t** ls = (ray_t**)ray_data(last);
+    int kind = gm_head_kind(ls[0], NULL);
+    if (kind < 0) return -1;
+    int ix[2] = { -1, -1 };
+    for (int m = 0; m < 2; m++) {
+        ray_t* v = ls[1 + m];
+        if (!v || v->type != -RAY_SYM || (v->attrs & ATTR_QUOTED)) return -1;
+        for (int k = nn - 1; k >= 0 && ix[m] < 0; k--) if (name[k] == v->i64) ix[m] = arg[k];
+        if (ix[m] < 0) return -1;
+    }
+    *a1 = es[1 + ix[0]];
+    *a2 = es[1 + ix[1]];
+    return kind;
+}
+
+/* Is `e` such a call, written in place or through such a helper: *kind 0
+ * in, 1 not-in, 2 find; *x the column looked up, *w the column it is
+ * looked up in. */
+static bool gm_call(ray_t* e, ray_t* tbl, int* kind, ray_t** x, ray_t** w) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t *e1, *e2;
+    int k = e->len == 3 ? gm_head_kind(es[0], tbl) : -1;
+    if (k >= 0) { e1 = es[1]; e2 = es[2]; }
+    else if ((k = gm_helper(e, tbl, &e1, &e2)) < 0) return false;
+    ray_t* a = gm_col(e1, tbl);
+    ray_t* b = gm_col(e2, tbl);
+    if (!a || !b || a->type != b->type) return false;
+    *kind = k;
+    *x = k == 2 ? b : a;
+    *w = k == 2 ? a : b;
+    return true;
+}
+
+/* The unary builtin an aggregate `e`, (agg m), calls, by the function
+ * object its head holds where the query reads it; NULL otherwise. */
+static ray_unary_fn gm_agg(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2 || !is_agg_expr(e)) return NULL;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64) ||
+        ray_env_has_lexical_local(h->i64)) return NULL;
+    ray_t* fn = ray_env_get_head(h->i64);
+    return fn && fn->type == RAY_UNARY ? (ray_unary_fn)(uintptr_t)fn->i64 : NULL;
+}
+
+typedef struct { uint64_t key; int64_t pos; int64_t stamp; } gm_slot_t;
+
+/* The table one pass keys a group's set in: open-addressed slots, or,
+ * for integer keys in a range not much wider than the rows, a slot per
+ * key from `lo` (dense), a miss for any key outside it. */
+typedef struct {
+    gm_slot_t* ht;
+    uint64_t mask;
+    bool dense;
+    uint64_t lo, span;   /* unsigned: a null or a value near either limit wraps, never overflows */
+} gm_tab_t;
+
+/* What one group gives: its cell written to `out` (GM_CELL: BOOL for in
+ * and not-in, I64 for find with NULL_I64 a miss), or its sum, the count of
+ * rows in or not in the set or the sum of the positions find found
+ * (GM_SUM).  *miss is set when find missed. */
+enum { GM_CELL = 0, GM_SUM = 1 };
+
+#define GM_SLOT(t, k, s)                                                            \
+    do {                                                                            \
+        if ((t)->dense) {                                                           \
+            uint64_t d_ = (uint64_t)(k) - (t)->lo;                                  \
+            s = d_ < (t)->span ? d_ : UINT64_MAX;                                   \
+        } else {                                                                    \
+            s = gm_hash(k) & (t)->mask;                                             \
+            while ((t)->ht[s].stamp == stamp && (t)->ht[s].key != (k)) s = (s + 1) & (t)->mask; \
+        }                                                                           \
+    } while (0)
+
+#define GM_GROUP(NAME, T, KEY, ISNULL)                                                                 \
+static int64_t NAME(const T* xd, const T* wd, const int64_t* rows, int64_t n, const gm_tab_t* t,       \
+                    int64_t stamp, int kind, int mode, void* out, bool* miss) {                         \
+    gm_slot_t* ht = t->ht;                                                                              \
+    for (int64_t j = 0; j < n; j++) {                                                                   \
+        uint64_t k = KEY(wd[rows[j]]), s;                                                               \
+        GM_SLOT(t, k, s);                                                                               \
+        if (ht[s].stamp != stamp) { ht[s].stamp = stamp; ht[s].key = k; ht[s].pos = j; }                \
+    }                                                                                                   \
+    int64_t acc = 0;                                                                                    \
+    for (int64_t j = 0; j < n; j++) {                                                                   \
+        T xv = xd[rows[j]];                                                                             \
+        uint64_t k = KEY(xv), s;                                                                        \
+        GM_SLOT(t, k, s);                                                                               \
+        bool hit = s != UINT64_MAX && ht[s].stamp == stamp && ht[s].key == k;                           \
+        if (kind == 2) {                                                                                \
+            if (mode == GM_CELL) ((int64_t*)out)[j] = hit ? ht[s].pos : NULL_I64;                       \
+            else if (hit) acc += ht[s].pos;                                                             \
+            *miss |= !hit;                                                                              \
+        } else {                                                                                        \
+            bool v = !ISNULL(xv) && hit != (kind == 1);   /* a null is in no set, nor not in one (#2283) */ \
+            if (mode == GM_CELL) ((uint8_t*)out)[j] = (uint8_t)v;                                       \
+            else acc += v;                                                                              \
+        }                                                                                               \
+    }                                                                                                   \
+    return acc;                                                                                         \
+}
+#define GM_KEY_INT(v) ((uint64_t)(int64_t)(v))
+static inline uint64_t gm_key_f64(double d) {
+    if (d == 0.0) return 0;
+    if (d != d) return 0x7ff8000000000000ULL;
+    uint64_t b;
+    memcpy(&b, &d, sizeof b);
+    return b;
+}
+#define GM_KEY_SYM(v) (v)
+#define GM_NULL_NONE(v) ((void)(v), false)
+#define GM_NULL_I16(v) ((v) == NULL_I16)
+#define GM_NULL_I32(v) ((v) == NULL_I32)
+#define GM_NULL_I64(v) ((v) == NULL_I64)
+#define GM_NULL_F64(v) ((v) != (v))
+#define GM_NULL_SYM(v) ((v) == 0)
+GM_GROUP(gm_group_u8, uint8_t, GM_KEY_INT, GM_NULL_NONE)
+GM_GROUP(gm_group_i16, int16_t, GM_KEY_INT, GM_NULL_I16)
+GM_GROUP(gm_group_i32, int32_t, GM_KEY_INT, GM_NULL_I32)
+GM_GROUP(gm_group_i64, int64_t, GM_KEY_INT, GM_NULL_I64)
+GM_GROUP(gm_group_f64, double, gm_key_f64, GM_NULL_F64)
+GM_GROUP(gm_group_id, uint64_t, GM_KEY_SYM, GM_NULL_SYM)
+#undef GM_GROUP
+#undef GM_KEY_INT
+#undef GM_KEY_SYM
+#undef GM_NULL_NONE
+#undef GM_NULL_I16
+#undef GM_NULL_I32
+#undef GM_NULL_I64
+#undef GM_NULL_F64
+#undef GM_NULL_SYM
+#undef GM_SLOT
+
+/* gm_group_* for the columns' type: a symbol column through `xs` and `ws`,
+ * its cells' ids. */
+static int64_t gm_group(ray_t* x, ray_t* w, const uint64_t* xs, const uint64_t* ws, const int64_t* rows, int64_t n,
+                        const gm_tab_t* t, int64_t stamp, int kind, int mode, void* out, bool* miss) {
+    const void* xd = ray_data(x);
+    const void* wd = ray_data(w);
+    switch (x->type) {
+    case RAY_BOOL: case RAY_U8: return gm_group_u8(xd, wd, rows, n, t, stamp, kind, mode, out, miss);
+    case RAY_I16: return gm_group_i16(xd, wd, rows, n, t, stamp, kind, mode, out, miss);
+    case RAY_I32: case RAY_DATE: case RAY_TIME: return gm_group_i32(xd, wd, rows, n, t, stamp, kind, mode, out, miss);
+    case RAY_F64: return gm_group_f64(xd, wd, rows, n, t, stamp, kind, mode, out, miss);
+    case RAY_SYM: return gm_group_id(xs, ws, rows, n, t, stamp, kind, mode, out, miss);
+    default: return gm_group_i64(xd, wd, rows, n, t, stamp, kind, mode, out, miss);
+    }
+}
+
+/* The range of the integer column `c`'s values: false for a type that is
+ * not an integer one. */
+static bool gm_range(ray_t* c, int64_t* lo, int64_t* hi) {
+    int64_t a = INT64_MAX, b = INT64_MIN, n = c->len;
+    const void* d = ray_data(c);
+    switch (c->type) {
+    case RAY_BOOL: case RAY_U8: for (int64_t i = 0; i < n; i++) { int64_t v = ((const uint8_t*)d)[i]; a = v < a ? v : a; b = v > b ? v : b; } break;
+    case RAY_I16: for (int64_t i = 0; i < n; i++) { int64_t v = ((const int16_t*)d)[i]; a = v < a ? v : a; b = v > b ? v : b; } break;
+    case RAY_I32: case RAY_DATE: case RAY_TIME:
+        for (int64_t i = 0; i < n; i++) { int64_t v = ((const int32_t*)d)[i]; a = v < a ? v : a; b = v > b ? v : b; } break;
+    case RAY_I64: case RAY_TIMESTAMP:
+        for (int64_t i = 0; i < n; i++) { int64_t v = ((const int64_t*)d)[i]; a = v < a ? v : a; b = v > b ? v : b; } break;
+    default: return false;
+    }
+    *lo = a; *hi = b;
+    return n > 0;
+}
+
+/* The per-group value of `expr` when it is such a call or an aggregate of
+ * one: a typed vector of the groups' atoms or a LIST of their cells, as
+ * the evaluation per group gives; NULL when `expr` is not one. */
+static ray_t* member_per_group(ray_t* expr, ray_t* tbl, const int64_t* idx_buf, const int64_t* offsets,
+                               const int64_t* grp_cnt, int64_t n_groups) {
+    if (!expr || expr->type != RAY_LIST || n_groups <= 0 || !tbl || tbl->type != RAY_TABLE) return NULL;
+    int kind;
+    ray_t *x, *w;
+    ray_unary_fn agg = NULL;
+    if (!gm_call(expr, tbl, &kind, &x, &w)) {
+        agg = gm_agg(expr, tbl);
+        if (!agg || !gm_call(((ray_t**)ray_data(expr))[1], tbl, &kind, &x, &w)) return NULL;   /* not-a-table */
+    }
+    /* count of the call is each group's rows; its sum is summed here, with
+     * no cell made; any other aggregate is called on each group's cell */
+    if (agg == ray_count_fn) {
+        ray_t* r = ray_vec_new(RAY_I64, n_groups);
+        if (!r || RAY_IS_ERR(r)) return r ? r : ray_error("oom", NULL);
+        r->len = n_groups;
+        for (int64_t gi = 0; gi < n_groups; gi++) ((int64_t*)ray_data(r))[gi] = grp_cnt[gi];
+        return r;
+    }
+    int mode = agg == ray_sum_fn ? GM_SUM : GM_CELL;
+    int64_t max_cnt = 0;
+    for (int64_t gi = 0; gi < n_groups; gi++)
+        if (grp_cnt[gi] > max_cnt) max_cnt = grp_cnt[gi];
+    gm_tab_t t = { NULL, 0, false, 0, 0 };
+    int64_t lo, hi;
+    uint64_t cap = 16;
+    uint64_t width = gm_range(w, &lo, &hi) ? (uint64_t)hi - (uint64_t)lo : UINT64_MAX;
+    if (width < (uint64_t)1 << 24 && width < 4 * ((uint64_t)ray_table_nrows(tbl) + 1024)) {
+        t.dense = true;
+        t.lo = (uint64_t)lo;
+        t.span = width + 1;
+        cap = t.span;
+    } else {
+        while (cap < (uint64_t)max_cnt * 2) cap <<= 1;
+        t.mask = cap - 1;
+    }
+    ray_t* hhdr = NULL;
+    t.ht = (gm_slot_t*)scratch_alloc(&hhdr, (size_t)cap * sizeof(gm_slot_t));
+    if (!t.ht) return ray_error("oom", NULL);
+    memset(t.ht, 0, (size_t)cap * sizeof(gm_slot_t));
+    /* a symbol column's cells as ids, whatever their width */
+    ray_t* ihdr = NULL;
+    uint64_t *xs = NULL, *ws = NULL;
+    if (x->type == RAY_SYM) {
+        int64_t nr = x->len;
+        xs = (uint64_t*)scratch_alloc(&ihdr, (size_t)(nr > 0 ? 2 * nr : 1) * sizeof(uint64_t));
+        if (!xs) { scratch_free(hhdr); return ray_error("oom", NULL); }
+        ws = xs + nr;
+        for (int64_t r = 0; r < nr; r++) { xs[r] = (uint64_t)sym_cell_runtime_id(x, r); ws[r] = (uint64_t)sym_cell_runtime_id(w, r); }
+    }
+    ray_t* result = NULL;
+    int8_t typed_t = 0;
+    if (mode == GM_SUM) {
+        result = ray_vec_new(RAY_I64, n_groups);
+        if (!result || RAY_IS_ERR(result)) { scratch_free(hhdr); scratch_free(ihdr); return result ? result : ray_error("oom", NULL); }
+        result->len = n_groups;
+    }
+    for (int64_t gi = 0; gi < n_groups; gi++) {
+        const int64_t* rows = idx_buf + offsets[gi];
+        int64_t n = grp_cnt[gi];
+        bool miss = false;
+        if (mode == GM_SUM) {
+            ((int64_t*)ray_data(result))[gi] = gm_group(x, w, xs, ws, rows, n, &t, gi + 1, kind, mode, NULL, &miss);
+            continue;
+        }
+        ray_t* cell = ray_vec_new(kind == 2 ? RAY_I64 : RAY_BOOL, n);
+        if (!cell || RAY_IS_ERR(cell)) {
+            if (result) ray_release(result);
+            scratch_free(hhdr); scratch_free(ihdr);
+            return cell ? cell : ray_error("oom", NULL);
+        }
+        cell->len = n;
+        gm_group(x, w, xs, ws, rows, n, &t, gi + 1, kind, mode, ray_data(cell), &miss);
+        if (miss) cell->attrs |= RAY_ATTR_HAS_NULLS;   /* as find marks its misses */
+        if (agg) {
+            ray_t* v = agg(cell);
+            ray_release(cell);
+            if (!v || RAY_IS_ERR(v)) {
+                if (result) ray_release(result);
+                scratch_free(hhdr); scratch_free(ihdr);
+                return v ? v : ray_error("oom", NULL);
+            }
+            cell = v;
+        }
+        if (gi == 0) {
+            if (agg && cell->type < 0 && cell->type != -RAY_STR) {
+                result = ray_vec_new((int8_t)-cell->type, n_groups);
+                if (result && !RAY_IS_ERR(result)) {
+                    result->len = n_groups;
+                    if (store_typed_elem(result, 0, cell) == 0) { typed_t = cell->type; ray_release(cell); continue; }
+                    ray_release(result);
+                } else if (result) ray_error_free(result);
+                result = NULL;
+            }
+            result = ray_alloc(n_groups * sizeof(ray_t*));
+            if (!result) { ray_release(cell); scratch_free(hhdr); scratch_free(ihdr); return ray_error("oom", NULL); }
+            result->type = RAY_LIST;
+            ((ray_t**)ray_data(result))[0] = cell;
+            result->len = 1;
+            continue;
+        }
+        if (typed_t) {
+            if (cell->type == typed_t && store_typed_elem(result, gi, cell) == 0) { ray_release(cell); continue; }
+            ray_t* list_col = typed_vec_to_list(result, gi, n_groups);
+            ray_release(result);
+            if (RAY_IS_ERR(list_col)) { ray_release(cell); scratch_free(hhdr); scratch_free(ihdr); return list_col; }
+            result = list_col;
+            typed_t = 0;
+        }
+        ((ray_t**)ray_data(result))[gi] = cell;
+        result->len = gi + 1;
+    }
+    scratch_free(hhdr);
+    scratch_free(ihdr);
+    return result;
+}
+
 static ray_t* nonagg_eval_per_group_buf(ray_t* expr, ray_t* tbl,
                                         const int64_t* idx_buf,
                                         const int64_t* offsets,
                                         const int64_t* grp_cnt,
                                         int64_t n_groups) {
+    {   /* in, not-in or find of a column in a column, per group in one pass */
+        ray_t* m = member_per_group(expr, tbl, idx_buf, offsets, grp_cnt, n_groups);
+        if (m) return m;
+    }
     int64_t max_cnt = 0;
     for (int64_t gi = 0; gi < n_groups; gi++)
         if (grp_cnt[gi] > max_cnt) max_cnt = grp_cnt[gi];
@@ -47806,6 +48185,60 @@ static bool call_reads_group_whole(ray_t* e, ray_t* tbl) {
     return false;
 }
 
+/* Is the head `h` the builtin find, by the function object the name holds
+ * where the query reads it (`tbl` set: a column or a local of that name
+ * hides it) or in a helper's body (`tbl` NULL: the global, which no
+ * frame's binding of the name hides)? */
+static bool head_is_find(ray_t* h, ray_t* tbl) {
+    ray_t* fn;
+    if (tbl) {
+        if (query_head_col_hides(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return false;
+        fn = ray_env_get_head(h->i64);
+    } else {
+        fn = ray_env_get_global(h->i64);
+        if (fn && __VM && __VM->scope_depth > __VM->scope_base && ray_env_get(h->i64) != fn) return false;
+    }
+    return fn && fn->type == RAY_BINARY && (ray_binary_fn)(uintptr_t)fn->i64 == ray_find_fn;
+}
+
+/* Is `e` in or not-in of a column's rows in a column, (in x w), or find of
+ * a column's rows in a column, (find w x), judged by the function object
+ * its head holds?  Each row is looked up in the rows the call is given, so
+ * under by: it sees the group's rows, as the direct call over them and
+ * update by: give it, not the whole column split by group. */
+static bool call_tests_rows_in_rows(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 3 || !tbl) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+    bool member = ((in_atom_gate_mask() >> ((uint64_t)h->i64 & 63)) & 1) && in_atom_head_fn(h, tbl);
+    return (member || head_is_find(h, tbl)) && expr_refs_row_column(es[1], tbl) &&
+           expr_refs_row_column(es[2], tbl);
+}
+
+static bool head_is_fn_literal(ray_t* h);
+/* call_tests_rows_in_rows anywhere in `e`: its calls' arguments, not a
+ * quoted form or a lambda's body. */
+static bool expr_tests_rows_in_rows(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || !tbl) return false;
+    if (call_tests_rows_in_rows(e, tbl)) return true;
+    if (head_is_fn_literal(e)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i < e->len; i++)
+        if (expr_tests_rows_in_rows(es[i], tbl)) return true;
+    return false;
+}
+
+/* expr_tests_rows_in_rows of `e` with the helpers it calls written in
+ * place, as the planner inlines them. */
+static bool helper_tests_rows_in_rows(ray_t* e, ray_t* tbl) {
+    ray_t* x = query_inline_helpers(e, tbl);
+    if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return false; }
+    bool hit = expr_tests_rows_in_rows(x, tbl);
+    ray_release(x);
+    return hit;
+}
+
 /* Is the function `fn` the builtin fold or at? */
 static bool builtin_is_fold_or_at(const ray_t* fn) {
     return (fn->type == RAY_BINARY && (ray_binary_fn)(uintptr_t)fn->i64 == ray_at_fn) ||
@@ -47843,6 +48276,304 @@ static bool lambda_body_folds(ray_t* e, ray_t* tbl, int depth);
 static bool head_is_fn_literal(ray_t* h) {
     ray_t* h0 = h && h->type == RAY_LIST && !(h->attrs & ATTR_QUOTED) && h->len >= 3 ? ((ray_t**)ray_data(h))[0] : NULL;
     return h0 && h0->type == -RAY_SYM && !(h0->attrs & ATTR_QUOTED) && walk_head_form(h0) == (const void*)ray_fn;
+}
+
+/* ── in, not-in and find in a helper the query calls under by: ──
+ *
+ * A helper's in, not-in or find of the rows it reads in the rows it reads
+ * sees the group's rows, as the call written in place does, so the call
+ * of the helper runs per group.  This is judged only for a straight-line
+ * body: statements that are lets of an expression or expressions, built
+ * of builtin calls, parameters, free names, values written in place and
+ * calls of other such helpers or lambdas written in place.  A body with
+ * any control or special form (if, and, or, do, while, times, try, set,
+ * fn, quote), raise, return, exit, eval, or a builtin that calls a lambda
+ * (map and its kin, apply, the folds, scan), in it or in a helper it
+ * calls, keeps the helper's whole-table call, as dev: which binding holds
+ * there is a value's, which the walk does not model.  What a value of a
+ * straight-line body reads is judged where the query calls it: a parameter
+ * is the rows when its argument reads a row column, a free name of the body
+ * that is a column of the query's table is that column (#2047, unless a
+ * caller's local hides it, #2478), a let is the value it binds, the latest
+ * before the use, and a call of a helper is the value of its body given its
+ * arguments.  A global, a value written in place and an argument that reads
+ * no row are the same for every group.  A body past the walk's budget or
+ * depth keeps the whole-table call too. */
+enum { HR_UNKNOWN = -1, HR_CONST = 0, HR_ROWS = 1, HR_FREE = 2 };
+enum { HR_PARAMS = 16, HR_LETS = 32, HR_DEPTH = 16, HR_MEMO = 32 };
+
+typedef struct hr_frame {
+    ray_t* params;                  /* the parameters' symbol vector, or not one */
+    int8_t pcls[HR_PARAMS];         /* what the call gives each */
+    int64_t let_id[HR_LETS];        /* the lets the body ran so far */
+    int8_t let_cls[HR_LETS];
+    int nlet;
+    bool lets_full;                 /* a let past HR_LETS: no name is told apart */
+    bool inplace;                   /* written in the query: a local of the caller hides a column (#2478) */
+    struct hr_frame* up;            /* the frame a lambda written in a body reads through */
+} hr_frame_t;
+
+typedef struct {
+    ray_t* tbl;
+    int budget;
+    int depth;
+    bool hit;                       /* such an in, not-in or find was met */
+    bool off;                       /* a form the walk does not model: no answer */
+    int nmemo;                      /* a named helper's value given its arguments' classes */
+    ray_t* memo_fn[HR_MEMO];
+    uint32_t memo_sig[HR_MEMO];
+    int8_t memo_cls[HR_MEMO];
+} hr_walk_t;
+
+static int hr_value(hr_walk_t* w, hr_frame_t* f, ray_t* e);
+
+/* The class of the name `id` in the frame `f` and the frames it reads
+ * through: a let, latest first, then a parameter; HR_FREE when none binds
+ * it. */
+static int hr_bound(hr_frame_t* f, int64_t id) {
+    for (; f; f = f->up) {
+        if (f->lets_full) return HR_UNKNOWN;
+        for (int i = f->nlet - 1; i >= 0; i--)
+            if (f->let_id[i] == id) return f->let_cls[i];
+        ray_t* ps = f->params;
+        for (int64_t k = 0; ps && ps->type == RAY_SYM && k < ps->len; k++)
+            if (sym_cell_runtime_id(ps, k) == id) return k < HR_PARAMS ? f->pcls[k] : HR_UNKNOWN;
+    }
+    return HR_FREE;
+}
+
+static int hr_name(hr_walk_t* w, hr_frame_t* f, int64_t id) {
+    int c = hr_bound(f, id);
+    if (c != HR_FREE) return c;
+    hr_frame_t* top = f;
+    while (top->up) top = top->up;
+    if (top->inplace && ray_env_has_lexical_local(id)) return HR_CONST;
+    return tbl_has_col(w->tbl, id) ? HR_ROWS : HR_CONST;
+}
+
+/* The global the head `h` names where the frame binds no such name. */
+static ray_t* hr_head_fn(hr_frame_t* f, ray_t* h) {
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || hr_bound(f, h->i64) != HR_FREE) return NULL;
+    return ray_env_get_global(h->i64);
+}
+
+/* The value of a lambda's call: its parameters `ps` given the classes
+ * cls[0..nargs), its statements st[0..n) run in order, each a let of an
+ * expression or an expression; the class of the last.  `up` is the frame
+ * a lambda written in a body reads through. */
+/* Run the statements st[0..n) in the frame `f`, each a let of an
+ * expression or an expression; the class of the last. */
+static int hr_run(hr_walk_t* w, hr_frame_t* f, ray_t** st, int64_t n) {
+    int r = HR_CONST;
+    for (int64_t i = 0; i < n && !w->off; i++) {
+        ray_t* s = st[i];
+        ray_t** ss = s && s->type == RAY_LIST && !(s->attrs & ATTR_QUOTED) && s->len == 3 ? (ray_t**)ray_data(s) : NULL;
+        ray_t* fn = ss ? hr_head_fn(f, ss[0]) : NULL;
+        if (fn && fn->type == RAY_BINARY && (const void*)(uintptr_t)fn->i64 == (const void*)ray_let_fn) {
+            if (!ss[1] || ss[1]->type != -RAY_SYM || (ss[1]->attrs & ATTR_QUOTED)) { w->off = true; break; }
+            r = hr_value(w, f, ss[2]);
+            if (f->nlet == HR_LETS) f->lets_full = true;
+            else { f->let_id[f->nlet] = ss[1]->i64; f->let_cls[f->nlet++] = (int8_t)r; }
+        } else {
+            r = hr_value(w, f, s);
+        }
+    }
+    return r;
+}
+
+static void hr_frame_init(hr_frame_t* f, ray_t* ps, const int8_t* cls, int64_t nargs, bool inplace, hr_frame_t* up) {
+    f->params = ps;
+    for (int64_t k = 0; k < HR_PARAMS; k++) f->pcls[k] = cls && k < nargs ? cls[k] : (int8_t)HR_UNKNOWN;
+    f->nlet = 0;
+    f->lets_full = false;
+    f->inplace = inplace;
+    f->up = up;
+}
+
+/* The value of a lambda's call: its parameters `ps` given the classes
+ * cls[0..nargs), its statements st[0..n) run in order; the class of the
+ * last.  `up` is the frame a lambda written in a body reads through. */
+static int hr_lambda(hr_walk_t* w, ray_t* ps, ray_t** st, int64_t n, const int8_t* cls, int64_t nargs,
+                     bool inplace, hr_frame_t* up) {
+    if (w->depth >= HR_DEPTH) { w->off = true; return HR_UNKNOWN; }
+    hr_frame_t f;
+    hr_frame_init(&f, ps, cls, nargs, inplace, up);
+    w->depth++;
+    int r = hr_run(w, &f, st, n);
+    w->depth--;
+    return r;
+}
+
+/* The class a name has after code that bound it `c` may or may not have
+ * run: the same class either way, else not known. */
+static int hr_join(int a, int c) { return a == c ? a : HR_UNKNOWN; }
+
+/* Run st[0..n) as code that may not run, or that keeps its lets (a do),
+ * in a frame over `f`: inside it the code's lets hold; after it, each name
+ * it bound has its class only where that is the class the name had before,
+ * whichever way the code went.  The class of the last statement. */
+static int hr_maybe(hr_walk_t* w, hr_frame_t* f, ray_t** st, int64_t n) {
+    if (w->depth >= HR_DEPTH) { w->off = true; return HR_UNKNOWN; }
+    hr_frame_t c;
+    hr_frame_init(&c, NULL, NULL, 0, false, f);
+    w->depth++;
+    int r = hr_run(w, &c, st, n);
+    w->depth--;
+    if (c.lets_full) { f->lets_full = true; return r; }
+    for (int i = 0; i < c.nlet && !w->off; i++) {
+        int64_t id = c.let_id[i];
+        int before = hr_bound(f, id);
+        if (before == HR_FREE) before = hr_name(w, f, id);
+        int after = HR_UNKNOWN;
+        for (int j = c.nlet - 1; j >= 0; j--)
+            if (c.let_id[j] == id) { after = c.let_cls[j]; break; }
+        if (f->nlet == HR_LETS) { f->lets_full = true; break; }
+        f->let_id[f->nlet] = id;
+        f->let_cls[f->nlet++] = (int8_t)hr_join(before, after);
+    }
+    return r;
+}
+
+/* The class of (do ...) or (if ...), the call `e` headed by the builtin
+ * `fp`.  A do runs its statements in order, its lets its own.  An if runs
+ * its first test; each other argument may not run.  Its value is the class
+ * its arms share, else not known; an if with no else arm may give 0. */
+static int hr_form(hr_walk_t* w, hr_frame_t* f, ray_t* e, const void* fp) {
+    ray_t** es = (ray_t**)ray_data(e);
+    int64_t n = e->len - 1;
+    if (fp == (const void*)ray_do_fn) return n ? hr_maybe(w, f, es + 1, n) : HR_CONST;
+    if (n < 2) { w->off = true; return HR_UNKNOWN; }
+    hr_value(w, f, es[1]);
+    int r = -2;
+    for (int64_t i = 1; i < n && !w->off; i++) {
+        int c = hr_maybe(w, f, es + 1 + i, 1);
+        bool arm = (i & 1) || i == n - 1;
+        if (arm) r = r == -2 ? c : hr_join(r, c);
+    }
+    if (!(n & 1)) r = r == -2 ? HR_CONST : hr_join(r, HR_CONST);   /* no else arm: 0 */
+    return w->off ? HR_UNKNOWN : r;
+}
+
+/* Is the builtin `fn` a form the walk does not model: a special form (if,
+ * and, or, do, while, times, try, set, let past a statement, fn, quote),
+ * a jump (raise, return, exit), eval, or a builtin that calls a lambda? */
+static bool hr_unmodelled(ray_t* fn) {
+    if (fn->attrs & RAY_FN_SPECIAL_FORM) return true;
+    const void* fp = (const void*)(uintptr_t)fn->i64;
+    return fp == (const void*)ray_raise_fn || fp == (const void*)ray_return_fn ||
+           fp == (const void*)ray_exit_fn || fp == (const void*)ray_eval_builtin_fn ||
+           fp == (const void*)ray_map_fn || fp == (const void*)ray_pmap_fn ||
+           fp == (const void*)ray_map_left_fn || fp == (const void*)ray_map_right_fn ||
+           fp == (const void*)ray_apply_fn || fp == (const void*)ray_scan_fn || fn_is_fold(fp);
+}
+
+static int hr_value(hr_walk_t* w, hr_frame_t* f, ray_t* e) {
+    if (w->off) return HR_UNKNOWN;
+    if (--w->budget < 0) { w->off = true; return HR_UNKNOWN; }
+    if (!e || (e->attrs & ATTR_QUOTED)) return HR_CONST;
+    if (e->type == -RAY_SYM) return hr_name(w, f, e->i64);
+    if (e->type != RAY_LIST || e->len == 0) return HR_CONST;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    {   /* a do or an if: the code it runs, the arms it may */
+        ray_t* hf = hr_head_fn(f, h);
+        const void* fp = hf && hf->type == RAY_VARY ? (const void*)(uintptr_t)hf->i64 : NULL;
+        if (fp && (fp == (const void*)ray_do_fn || ray_is_cond_fn(fp))) return hr_form(w, f, e, fp);
+    }
+    int8_t cls[HR_PARAMS];
+    int64_t nargs = e->len - 1;
+    for (int64_t i = 1; i < e->len && !w->off; i++) {
+        int c = hr_value(w, f, es[i]);
+        if (i - 1 < HR_PARAMS) cls[i - 1] = (int8_t)c;
+    }
+    if (w->off) return HR_UNKNOWN;
+    /* a lambda written in place called: its body given the arguments */
+    if (head_is_fn_literal(h)) {
+        ray_t** hs = (ray_t**)ray_data(h);
+        return hr_lambda(w, hs[1], hs + 2, h->len - 2, cls, nargs, false, f);
+    }
+    ray_t* fn = hr_head_fn(f, h);
+    if (!fn) { w->off = true; return HR_UNKNOWN; }        /* a value of the frame, or no function */
+    if (fn->type == RAY_LAMBDA) {                          /* a helper: its body, once per classes */
+        ray_t* body = QBODY(fn);
+        if (!body || body->type != RAY_LIST) { w->off = true; return HR_UNKNOWN; }
+        uint32_t sig = 0;
+        bool memo = nargs <= HR_PARAMS;
+        for (int64_t k = 0; memo && k < nargs; k++) sig |= (uint32_t)(cls[k] + 1) << (2 * k);
+        for (int i = 0; memo && i < w->nmemo; i++)
+            if (w->memo_fn[i] == fn && w->memo_sig[i] == sig) return w->memo_cls[i];
+        int r = hr_lambda(w, LAMBDA_PARAMS(fn), (ray_t**)ray_data(body), body->len, cls, nargs, false, NULL);
+        if (memo && !w->off && w->nmemo < HR_MEMO) {
+            w->memo_fn[w->nmemo] = fn;
+            w->memo_sig[w->nmemo] = sig;
+            w->memo_cls[w->nmemo++] = (int8_t)r;
+        }
+        return r;
+    }
+    if (fn->type < RAY_UNARY || fn->type > RAY_VARY || hr_unmodelled(fn)) { w->off = true; return HR_UNKNOWN; }
+    /* a builtin: the rows when an argument is; in, not-in or find of the
+     * rows in the rows met */
+    int r = HR_CONST;
+    for (int64_t i = 0; i < nargs && i < HR_PARAMS; i++) r = r < 0 || cls[i] < 0 ? HR_UNKNOWN : (r | cls[i]);
+    if (nargs > HR_PARAMS) r = HR_UNKNOWN;
+    if (e->len == 3 && cls[0] == HR_ROWS && cls[1] == HR_ROWS &&
+        ((((in_atom_gate_mask() >> ((uint64_t)h->i64 & 63)) & 1) && in_atom_head_fn_any(h)) || head_is_find(h, NULL)))
+        w->hit = true;
+    return r;
+}
+
+/* Does the call of the lambda with parameters `ps` and statements
+ * st[0..n), given args[0..nargs) by the query over `tbl`, call in, not-in
+ * or find of the rows it reads in the rows it reads, its body and the
+ * helpers it calls straight-line?  A parameter is the rows when its
+ * argument reads a row column. */
+static bool helper_call_tests_rows(ray_t* ps, ray_t** st, int64_t n, ray_t** args, int64_t nargs, ray_t* tbl,
+                                   bool inplace) {
+    int8_t cls[HR_PARAMS];
+    for (int64_t k = 0; k < HR_PARAMS; k++)
+        cls[k] = k < nargs ? (expr_refs_row_column(args[k], tbl) ? (int8_t)HR_ROWS : (int8_t)HR_CONST)
+                           : (int8_t)HR_UNKNOWN;
+    hr_walk_t w;
+    w.tbl = tbl;
+    w.budget = 4096;
+    w.depth = 0;
+    w.hit = false;
+    w.off = false;
+    w.nmemo = 0;
+    hr_lambda(&w, ps, st, n, cls, nargs, inplace, NULL);
+    return w.hit && !w.off;
+}
+
+/* helper_call_tests_rows of the call `e` in the query over `tbl` of a
+ * helper by the name its head holds, as the query reads that name. */
+static bool helper_named_call_tests_rows(ray_t* e, ray_t* tbl) {
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(h->i64) ||
+        query_head_col_hides(tbl, h->i64)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || fn->type != RAY_LAMBDA) return false;
+    ray_t* body = QBODY(fn);
+    if (!body || body->type != RAY_LIST) return false;
+    return helper_call_tests_rows(LAMBDA_PARAMS(fn), (ray_t**)ray_data(body), body->len, es + 1, e->len - 1, tbl,
+                                  false);
+}
+
+/* Does `e` call a helper, by name or written in place, whose body
+ * (helper_call_tests_rows) tests the rows it is given in the rows it is
+ * given: a body the inliners do not write in place, with a do or an if,
+ * judged as its call is? */
+static bool expr_helper_calls_test_rows(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 32) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (head_is_fn_literal(es[0])) {
+        ray_t** hs = (ray_t**)ray_data(es[0]);
+        return helper_call_tests_rows(hs[1] /* not-a-table */, hs + 2, es[0]->len - 2, es + 1, e->len - 1, tbl, true);
+    }
+    if (es[0] && es[0]->type == -RAY_SYM && helper_named_call_tests_rows(e, tbl)) return true;
+    for (int64_t i = 1; i < e->len; i++)
+        if (expr_helper_calls_test_rows(es[i], tbl, depth + 1)) return true;
+    return false;
 }
 
 /* Does `e`, in the body of a lambda with the parameters `ps` and the
@@ -48495,7 +49226,7 @@ static bool expr_names_group_code(ray_t* e, ray_t* tbl, bool head, int depth) {
         return query_code_needs_group_v(e, NULL, 0, &budget, true);   /* a builtin: the verb table */
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
-    if (is_agg_expr(e) || call_reads_group_whole(e, tbl)) return true;
+    if (is_agg_expr(e) || call_reads_group_whole(e, tbl) || call_tests_rows_in_rows(e, tbl)) return true;
     ray_t** es = (ray_t**)ray_data(e);
     if (es[0] && es[0]->type == RAY_LIST) return true;       /* ((fn ...) args) */
     for (int64_t i = 0; i < e->len; i++)
@@ -48517,6 +49248,10 @@ static bool qcng_inplace_param(int64_t id) {
 __attribute__((noinline, cold))
 static bool qcng_inplace(ray_t* e, ray_t* tbl, int depth, int* budget, bool verbs) {
     ray_t** es = (ray_t**)ray_data(e);
+    ray_t* lam_ps = ((ray_t**)ray_data(es[0]))[1];   /* not-a-table */
+    if (tbl && verbs &&
+        helper_call_tests_rows(lam_ps, (ray_t**)ray_data(es[0]) + 2, es[0]->len - 2, es + 1, e->len - 1, tbl, true))
+        return true;
     /* a name of the body its parameters do not shadow and the enclosing
      * function holds as a local is that local, read as on dev (#2478) */
     ray_t* was = g_qcng_inplace_params;
@@ -48566,6 +49301,11 @@ static bool query_code_needs_group(ray_t* e, ray_t* tbl, bool head, int depth, i
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return query_code_needs_group_v(e, tbl, depth, budget, verbs);
     if (is_agg_expr(e) || call_reads_group_whole(e, tbl)) return true;
+    /* in, not-in or find of the rows in the rows reads the group's rows
+     * under by: (the walk with the verbs); an update under where: reads
+     * them over the whole table, as dev, with or without a helper beside */
+    if (verbs && (call_tests_rows_in_rows(e, tbl) || (tbl && e->len > 0 && helper_named_call_tests_rows(e, tbl))))
+        return true;
     /* in a helper's body (no table: its names are its parameters), fold
      * and at read what they are given whole, so a helper using either is
      * called with the group's rows, as one using a whole-column verb is
@@ -48708,6 +49448,16 @@ static bool query_helper_call_hoists(ray_t* e, ray_t* tbl, ray_t* f) {
     if (!needs)
         needs = f->type == RAY_LAMBDA ? query_code_needs_group_v(f, NULL, 0, &budget, true)
                                       : query_code_needs_group(f, NULL, false, 0, &budget, true);
+    if (!needs) {
+        ray_t* body = f->type == RAY_LAMBDA ? QBODY(f) : NULL;
+        needs = f->type == RAY_LAMBDA
+                    ? body && body->type == RAY_LIST &&
+                          helper_call_tests_rows(LAMBDA_PARAMS(f), (ray_t**)ray_data(body), body->len, es + 1,
+                                                 e->len - 1, tbl, false)
+                    : head_is_fn_literal(f) &&
+                          helper_call_tests_rows(((ray_t**)ray_data(f))[1] /* not-a-table */,
+                                                 (ray_t**)ray_data(f) + 2, f->len - 2, es + 1, e->len - 1, tbl, true);
+    }
     if (needs) { g_qcng_sj = false; return false; }
     /* nor one joining a column it is given, in an `if`'s arm too (#2168) */
     return !(RAY_UNLIKELY(g_qcng_sj) && qcng_sj_of_column(e, tbl));
