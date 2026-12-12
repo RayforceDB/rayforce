@@ -1958,6 +1958,20 @@ call's text, so `(count (concat "ab" "cd"))` is `4`, in each group under
 `count` inside a call of a lambda or a helper, `(f (count 7))`, is also
 left as written.
 
+`sum` of a symbol atom that reads no row is that symbol, as the direct
+call gives it: a quoted symbol that names no column (`(sum 'I64)`), a name
+bound to a symbol, or a call of builtins without an effect that gives one
+(`(sum (type [7 7 3]))`, `(sum (at Z 0))` with `Z` a global symbol
+vector). `(sum 'I64)` is `I64` in one row alone, under `where:` and over
+no row, in each group under `by:`, on each row in `update` and beside an output
+that reads the rows, by the builtin's own name, a `let`, a parameter and a
+global alias. Until 2026-12 it was spread over the rows as a numeric atom
+is, a symbol column that `sum` refuses, a `type` error
+([#2698](https://github.com/RayforceDB/rayforce/issues/2698)). A quoted
+symbol that names a column still sums the column, and a symbol column, a
+symbol vector, or a symbol an `if`, a lambda or a helper gives is still
+refused, as before.
+
 A scalar that a helper the planner does not inline returns stands for every
 row too, here and under
 `by:`, where it stands for each row of the group: with `hq` giving the
