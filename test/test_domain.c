@@ -3341,6 +3341,146 @@ static test_result_t test_domain_compress_cancel(void) {
     PASS();
 }
 
+/* A file of n entries ("few-entry-<i>" at position i + 1), plain or
+ * compressed (each record FSST-coded): the domain open on it. */
+static ray_sym_domain_t* dom_few_file_n(const char* p, bool z, int n) {
+    dom_app_clean(p);
+    char buf[64];
+    ray_sym_domain_t* d = ray_sym_domain_open_or_create(p);
+    if (!d) return NULL;
+    for (int i = 0; i < n; i++) {
+        int l = snprintf(buf, sizeof(buf), "few-entry-%d", i);
+        if (ray_sym_domain_intern(d, buf, (size_t)l) < 0) { ray_sym_domain_release(d); return NULL; }
+    }
+    if (ray_sym_domain_flush_append(d, true) != RAY_OK) { ray_sym_domain_release(d); return NULL; }
+    ray_sym_domain_release(d);
+    if (z && ray_sym_domain_compress(p) != RAY_OK) return NULL;
+    return ray_sym_domain_open(p);
+}
+static ray_sym_domain_t* dom_few_file(const char* p, bool z) { return dom_few_file_n(p, z, 10000); }
+
+/* Cells resolved one at a time count towards building the runtime-id LUT
+ * from when it was last absent: once they build it and the vocabulary then
+ * grows (the LUT dropped), the count starts over, and one more vector of
+ * the cells builds nothing. */
+static test_result_t test_domain_rt_asks_reset(void) {
+    const char* p = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_asks");
+    ray_sym_domain_t* d = dom_few_file_n(p, false, 6000);
+    TEST_ASSERT_NOT_NULL(d);
+    uint16_t cells[1000];
+    int64_t got[1000];
+    for (int k = 0; k < 1000; k++) cells[k] = (uint16_t)(1 + (k * 7) % 6000);
+    int calls = 0;
+    while (!ray_sym_domain_runtime_lut_built(d) && calls < 20) {
+        TEST_ASSERT_TRUE(ray_sym_domain_runtime_ids(d, cells, RAY_SYM_W16, 1000, got, NULL));
+        calls++;
+    }
+    TEST_ASSERT_TRUE(calls >= 2 && calls < 20);
+    TEST_ASSERT_TRUE(ray_sym_domain_intern(d, "few-entry-new", 13) == 6001);
+    TEST_ASSERT_TRUE(ray_sym_domain_runtime_lut_built(d) == NULL);
+    TEST_ASSERT_TRUE(ray_sym_domain_runtime_ids(d, cells, RAY_SYM_W16, 1000, got, NULL));
+    TEST_ASSERT_TRUE(ray_sym_domain_runtime_lut_built(d) == NULL);
+    ray_sym_domain_release(d);
+    dom_app_clean(p);
+    PASS();
+}
+
+/* ray_sym_domain_runtime_id / _ids over a vocabulary past the small size,
+ * plain and compressed: a cell's runtime id names its entry's string, the
+ * null stays 0, a position past the vocabulary gives -1, and the cells of
+ * a narrow vector get the ids one lookup each gives, before and after the
+ * vocabulary's LUT is built. */
+static test_result_t test_domain_runtime_ids_cells(void) {
+    for (int z = 0; z < 2; z++) {
+        const char* p = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_rtids");
+        ray_sym_domain_t* d = dom_few_file(p, z);
+        TEST_ASSERT_NOT_NULL(d);
+        if (z) {
+            uint8_t* img = NULL; long n = 0;
+            TEST_ASSERT_TRUE(dom_file_bytes(p, &img, &n));
+            TEST_ASSERT_TRUE(n >= 4 && !memcmp(img, "STRZ", 4));
+            ray_sys_free(img);
+        }
+        char buf[64];
+        const int64_t pos[6] = { 1, 60, 0, 6000, 600, 60 };
+        int64_t one[6];
+        for (int k = 0; k < 6; k++) {
+            one[k] = ray_sym_domain_runtime_id(d, pos[k]);
+            if (pos[k] == 0) { TEST_ASSERT_EQ_I(one[k], 0); continue; }
+            ray_t* s = ray_sym_str(one[k]);
+            TEST_ASSERT_NOT_NULL(s);
+            int l = snprintf(buf, sizeof(buf), "few-entry-%lld", (long long)(pos[k] - 1));
+            TEST_ASSERT_EQ_I((int64_t)ray_str_len(s), l);
+            TEST_ASSERT_TRUE(memcmp(ray_str_ptr(s), buf, (size_t)l) == 0);
+        }
+        TEST_ASSERT_EQ_I(ray_sym_domain_runtime_id(d, 10001), -1);
+        uint16_t cells[6];
+        for (int k = 0; k < 6; k++) cells[k] = (uint16_t)pos[k];
+        int64_t got[6];
+        TEST_ASSERT_TRUE(ray_sym_domain_runtime_ids(d, cells, RAY_SYM_W16, 6, got, NULL));
+        for (int k = 0; k < 6; k++) TEST_ASSERT_EQ_I(got[k], one[k]);
+        /* the first cell out of range is named in the same pass */
+        const uint16_t out_cells[4] = { 1, 10001, 0, 10002 };
+        int64_t bad = 7;
+        TEST_ASSERT_TRUE(ray_sym_domain_runtime_ids(d, out_cells, RAY_SYM_W16, 4, got, &bad));
+        TEST_ASSERT_EQ_I(bad, 1);
+        TEST_ASSERT_EQ_I(got[0], one[0]);
+        TEST_ASSERT_EQ_I(got[1], -1);
+        TEST_ASSERT_EQ_I(got[3], -1);
+        TEST_ASSERT_TRUE(ray_sym_domain_runtime_ids(d, cells, RAY_SYM_W16, 6, got, &bad));
+        TEST_ASSERT_EQ_I(bad, -1);
+        const int64_t* lut = ray_sym_domain_runtime_lut(d);
+        TEST_ASSERT_NOT_NULL(lut);
+        for (int k = 0; k < 6; k++) TEST_ASSERT_EQ_I(lut[pos[k]], one[k]);
+        TEST_ASSERT_TRUE(ray_sym_domain_runtime_ids(d, cells, RAY_SYM_W16, 6, got, NULL));
+        for (int k = 0; k < 6; k++) TEST_ASSERT_EQ_I(got[k], one[k]);
+        bad = 7;
+        TEST_ASSERT_TRUE(ray_sym_domain_runtime_ids(d, out_cells, RAY_SYM_W16, 4, got, &bad));
+        TEST_ASSERT_EQ_I(bad, 1);
+        TEST_ASSERT_EQ_I(got[2], 0);
+        TEST_ASSERT_EQ_I(got[3], -1);
+        ray_sym_domain_release(d);
+        dom_app_clean(p);
+    }
+    PASS();
+}
+
+/* ray_sym_domain_find_few / _find_one over a file without its reverse
+ * index, plain and compressed: a present string, an absent one, "", and a
+ * string whose shorter prefix is an entry in the same block of records are
+ * found where ray_sym_domain_find finds them, by passes over the records
+ * and, once the passes have read as much as building the index does,
+ * through the index; more strings than one pass compares go through the
+ * index. */
+static test_result_t test_domain_find_few_passes(void) {
+    for (int z = 0; z < 2; z++) {
+        const char* p = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_findfew");
+        ray_sym_domain_t* d = dom_few_file(p, z);
+        TEST_ASSERT_NOT_NULL(d);
+        /* few-entry-999 (position 1000) shares its block with entries as
+         * long as few-entry-9990 (position 9991) */
+        const char* s[5] = { "few-entry-9990", "few-entry-599", "few-entry-999x", "", "few-entry-59" };
+        const int64_t want[5] = { 9991, 600, -1, 0, 60 };
+        size_t l[5];
+        for (int k = 0; k < 5; k++) l[k] = strlen(s[k]);
+        int64_t got[RAY_SYM_FIND_FEW + 1];
+        for (int round = 0; round < 40; round++) {
+            TEST_ASSERT_TRUE(ray_sym_domain_find_few(d, 5, s, l, got));
+            for (int k = 0; k < 5; k++) TEST_ASSERT_EQ_I(got[k], want[k]);
+            TEST_ASSERT_EQ_I(ray_sym_domain_find_one(d, s[round % 5], l[round % 5]), want[round % 5]);
+        }
+        const char* m[RAY_SYM_FIND_FEW + 1];
+        size_t ml[RAY_SYM_FIND_FEW + 1];
+        for (int k = 0; k <= RAY_SYM_FIND_FEW; k++) { m[k] = s[k % 5]; ml[k] = l[k % 5]; }
+        TEST_ASSERT_TRUE(ray_sym_domain_find_few(d, RAY_SYM_FIND_FEW + 1, m, ml, got));
+        for (int k = 0; k <= RAY_SYM_FIND_FEW; k++) TEST_ASSERT_EQ_I(got[k], want[k % 5]);
+        for (int k = 0; k < 5; k++) TEST_ASSERT_EQ_I(ray_sym_domain_find(d, s[k], l[k]), want[k]);
+        ray_sym_domain_release(d);
+        dom_app_clean(p);
+    }
+    PASS();
+}
+
 /* ray_sym_domain_create_import: on an 8-worker pool, 32 tasks intern the
  * same 100K strings in the same order at once (every miss is raced), then
  * each its own slice of 800K more, so shard tables and the mapped file both
@@ -5288,6 +5428,9 @@ const test_entry_t domain_entries[] = {
     { "domain/append_sync_order", test_domain_append_sync_order, domain_setup, domain_teardown },
     { "domain/compress_torn_tail", test_domain_compress_torn_tail, domain_setup, domain_teardown },
     { "domain/compress_cancel", test_domain_compress_cancel, domain_setup, domain_zc_teardown },
+    { "domain/rt_asks_reset", test_domain_rt_asks_reset, domain_setup, domain_teardown },
+    { "domain/runtime_ids_cells", test_domain_runtime_ids_cells, domain_setup, domain_teardown },
+    { "domain/find_few_passes", test_domain_find_few_passes, domain_setup, domain_teardown },
     { "domain/append_failed", test_domain_append_failed, domain_setup, domain_teardown },
     { "domain/import_dict", test_domain_import_dict, domain_setup, domain_teardown },
     { "domain/import_dict_reclaim", test_domain_import_dict_reclaim, domain_setup, domain_teardown },

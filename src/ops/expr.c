@@ -6847,8 +6847,8 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
             ? ray_sym_runtime_domain() : ray_sym_vec_domain(rhs);
         if (cdom != sdom) {
             ray_t* s = ray_sym_domain_str(sdom, r_i64_val);
-            r_i64_val = s ? ray_sym_domain_find(cdom, ray_str_ptr(s),
-                                                ray_str_len(s)) : -1;
+            r_i64_val = s ? ray_sym_domain_find_one(cdom, ray_str_ptr(s),
+                                                    ray_str_len(s)) : -1;
         }
     } else if (!r_scalar && RAY_IS_SYM(rhs->type) && l_scalar &&
                (lhs->type == -RAY_SYM || RAY_IS_SYM(lhs->type))) {
@@ -6857,8 +6857,8 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
             ? ray_sym_runtime_domain() : ray_sym_vec_domain(lhs);
         if (cdom != sdom) {
             ray_t* s = ray_sym_domain_str(sdom, l_i64_val);
-            l_i64_val = s ? ray_sym_domain_find(cdom, ray_str_ptr(s),
-                                                ray_str_len(s)) : -1;
+            l_i64_val = s ? ray_sym_domain_find_one(cdom, ray_str_ptr(s),
+                                                    ray_str_len(s)) : -1;
         }
     }
 

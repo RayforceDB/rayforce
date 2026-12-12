@@ -1815,24 +1815,12 @@ ray_t* ray_alter_set_cow_fail(ray_t* original_var, ray_t* cow_result,
 }
 
 /* A FILE-domain SYM vector re-expressed in the runtime domain: a new W64
- * vector of runtime ids (they do not fit a narrow file width), nulls kept.
- * The file's vocabulary is interned on the first request for its lookup
- * table; the file itself is never written.  Borrows `v`. */
+ * vector of runtime ids (they do not fit a narrow file width), nulls kept
+ * (ray_sym_vec_runtime_copy: the vector's own strings interned, or the
+ * vocabulary's LUT when the vector covers most of it); the file itself is
+ * never written.  Borrows `v`. */
 static ray_t* alter_sym_to_runtime(ray_t* v) {
-    struct ray_sym_domain_s* dom = ray_sym_vec_domain(v);
-    const int64_t* lut = ray_sym_domain_runtime_lut(dom);
-    if (!lut) return ray_error("oom", NULL);
-    int64_t cnt = ray_sym_domain_count(dom);
-    ray_t* nv = ray_sym_vec_new(RAY_SYM_W64, v->len);
-    if (!nv || RAY_IS_ERR(nv)) return nv;
-    nv->len = v->len;
-    int64_t* out = (int64_t*)ray_data(nv);
-    for (int64_t r = 0; r < v->len; r++) {
-        int64_t p = ray_read_sym(ray_data(v), r, RAY_SYM, v->attrs);
-        out[r] = (p >= 0 && p < cnt) ? lut[p] : 0;
-    }
-    if (v->attrs & RAY_ATTR_HAS_NULLS) nv->attrs |= RAY_ATTR_HAS_NULLS;
-    return nv;
+    return ray_sym_vec_runtime_copy(v);
 }
 
 /* Store one cell for `alter ... set`.  A STR vector holds pool-backed cells

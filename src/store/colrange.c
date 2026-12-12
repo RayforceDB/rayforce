@@ -452,7 +452,7 @@ ray_t* ray_col_src_plain(ray_col_src_t* s, ray_t** out) {
 
 int64_t ray_col_src_sym_find(const ray_col_src_t* s, const char* str, size_t len) {
     if (!s || s->type != RAY_SYM || !s->dom) return -1;
-    return ray_sym_domain_find(s->dom, str, len);
+    return ray_sym_domain_find_one(s->dom, str, len);
 }
 
 /* Codes are assigned by first occurrence (not sorted), so there is no

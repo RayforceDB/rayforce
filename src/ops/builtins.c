@@ -2051,6 +2051,15 @@ ray_t* cast_str_cells(ray_t* type_sym, ray_t* val, bool may_nest) {
 
 static __attribute__((noinline))
 ray_t* cast_str_flat(ray_t* type_sym, ray_t* val) {
+    /* A vector of a file's symbols: its cells as runtime symbols at once
+     * (ray_sym_vec_runtime_copy), not one translation per cell. */
+    if (val->type == RAY_SYM && ray_sym_vec_domain(val) != ray_sym_runtime_domain()) {
+        ray_t* rv = ray_sym_vec_runtime_copy(val);
+        if (RAY_IS_ERR(rv)) return rv;
+        ray_t* out = cast_str_cells(type_sym, rv, false);
+        ray_release(rv);
+        return out;
+    }
     return cast_str_cells(type_sym, val, false);
 }
 
@@ -4803,8 +4812,11 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
              * cells are b-domain — re-express b per cell into the runtime
              * domain (the output's; no-op while b is runtime-domain). */
             int64_t* out = (int64_t*)ray_data(result);
-            for (int64_t i = 0; i < nb; i++)
-                out[1 + i] = sym_cell_runtime_id(b, i);
+            if (!ray_sym_domain_runtime_ids(ray_sym_vec_domain(b), ray_data(b), b->attrs,
+                                            nb, out + 1, NULL)) {
+                ray_free(result);
+                return ray_error("oom", NULL);
+            }
         } else {
             memcpy((char*)ray_data(result) + esz, ray_data(b), (size_t)(nb * esz));
         }
@@ -4820,8 +4832,11 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
             /* Mixed sources (see atom+vec case above): re-express a's
              * cells into the output's runtime domain. */
             int64_t* out = (int64_t*)ray_data(result);
-            for (int64_t i = 0; i < na; i++)
-                out[i] = sym_cell_runtime_id(a, i);
+            if (!ray_sym_domain_runtime_ids(ray_sym_vec_domain(a), ray_data(a), a->attrs,
+                                            na, out, NULL)) {
+                ray_free(result);
+                return ray_error("oom", NULL);
+            }
         } else {
             memcpy(ray_data(result), ray_data(a), (size_t)(na * esz));
         }

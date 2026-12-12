@@ -49,6 +49,7 @@
 #include "lang/callprof.h" /* per-call-site profiler */
 #include "store/serde.h"   /* ray_serde_size — result footprint for spans */
 #include "table/sym.h"
+#include "table/domain.h"   /* ray_sym_domain_xlat: SYM compare across domains */
 #include "store/col.h"    /* ray_col_want_rows — gather read-ahead */
 #include "mem/heap.h"
 #include "core/pool.h"
@@ -3455,7 +3456,7 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
                 struct ray_sym_domain_s* dom = ray_sym_vec_domain(vv);
                 if (dom != ray_sym_runtime_domain()) {
                     ray_t* ts = ray_sym_str(atom->i64);
-                    int64_t pos = ts ? ray_sym_domain_find(dom,
+                    int64_t pos = ts ? ray_sym_domain_find_one(dom,
                                           ray_str_ptr(ts),
                                           ray_str_len(ts))
                                      : -1;
@@ -3507,7 +3508,22 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
             ray_t* out = ray_vec_new(RAY_BOOL, n);
             ray_t* lut_hdr = NULL;
             int64_t* lut = NULL;
-            if (ldom != rdom && lcount > 0 && out && !RAY_IS_ERR(out)) {
+            /* Fewer rows than half the left vocabulary: the left CELLS are
+             * translated instead (each distinct one once, through the
+             * pair's translation cache), so the cost follows the rows. */
+            ray_t* lpos_hdr = NULL;
+            if (ldom != rdom && lcount > 0 && n < lcount / 2 && out && !RAY_IS_ERR(out)) {
+                lpos_hdr = ray_alloc(n * (int64_t)sizeof(int64_t));
+                if (lpos_hdr) {
+                    int64_t* lp = (int64_t*)ray_data(lpos_hdr);
+                    for (int64_t i = 0; i < n; i++)
+                        lp[i] = ray_read_sym(ray_data(left), i, RAY_SYM, left->attrs);
+                    if (ray_sym_domain_xlat(ldom, rdom, lp, n, lp) < 0) {
+                        ray_release(lpos_hdr);
+                        lpos_hdr = NULL;
+                    }
+                }
+            } else if (ldom != rdom && lcount > 0 && out && !RAY_IS_ERR(out)) {
                 lut_hdr = ray_alloc(lcount * (int64_t)sizeof(int64_t));
                 if (lut_hdr) {
                     lut = (int64_t*)ray_data(lut_hdr);
@@ -3520,12 +3536,12 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
                     }
                 }
             }
-            if (out && !RAY_IS_ERR(out) && (ldom == rdom || lcount == 0 || lut)) {
+            if (out && !RAY_IS_ERR(out) && (ldom == rdom || lcount == 0 || lut || lpos_hdr)) {
                 out->len = n;
                 bool* obuf = (bool*)ray_data(out);
-                const void* ld = ray_data(left);
+                const void* ld = lpos_hdr ? ray_data(lpos_hdr) : ray_data(left);
                 const void* rd = ray_data(right);
-                uint8_t lattrs = left->attrs, rattrs = right->attrs;
+                uint8_t lattrs = lpos_hdr ? (uint8_t)RAY_SYM_W64 : left->attrs, rattrs = right->attrs;
                 bool invert = (dag_opcode == OP_NE);
                 symcmp_ctx_t sctx = {
                     .ld = ld, .rd = rd, .lattrs = lattrs, .rattrs = rattrs,
@@ -3536,10 +3552,12 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
                 };
                 symcmp_eq_run(&sctx, n);
                 if (lut_hdr) ray_release(lut_hdr);
+                if (lpos_hdr) ray_release(lpos_hdr);
                 ray_release(e0);
                 return out;
             }
             if (lut_hdr) ray_release(lut_hdr);
+            if (lpos_hdr) ray_release(lpos_hdr);
             map_drop_vec(out);   /* a failed ray_vec_new is an owned error */
             /* Fall through to slow path on allocation failure. */
         }

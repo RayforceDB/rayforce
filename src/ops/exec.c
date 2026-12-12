@@ -35,6 +35,7 @@
 #include "store/enceval.h"
 #include "store/encidx.h"   /* ray_enc_idx_kind_has_region */
 #include "table/table.h"
+#include "table/domain.h"   /* ray_sym_domain_find_few: in over a few literals */
 #include "ops/fused_group.h"
 #include "ops/idxop.h"
 #include "ops/agg_engine.h"   /* AGG_FIRSTN_MAX */
@@ -1221,6 +1222,34 @@ static in_ctx_status_t in_build_ctx_core(ray_t* atom, int8_t ct, bool may_null,
         } else if (set_len > 0) {
             sv_len = in_set_widen_f64(svf, set, st, set_len, set_has_nulls);
         }
+    } else if (sym_of_str && set_len <= RAY_SYM_FIND_FEW) {
+        /* A few strings: found in the column's domain together, by one
+         * pass over its records when it has no reverse index yet
+         * (ray_sym_domain_find_few) instead of building one. */
+        struct ray_sym_domain_s* cd = (!atom && dom) ? dom : ray_sym_runtime_domain();
+        const char* fs[RAY_SYM_FIND_FEW];
+        size_t fl[RAY_SYM_FIND_FEW];
+        int64_t fp[RAY_SYM_FIND_FEW];
+        int64_t nf = 0;
+        for (int64_t i = 0; i < set_len; i++) {
+            size_t l = 0;
+            const char* p;
+            if (ray_is_atom(set)) { p = ray_str_ptr(set); l = ray_str_len(set); }
+            else p = ray_str_vec_get(set, i, &l);
+            if (!p) continue;
+            if (l == 0) {                          /* "": the null symbol */
+                if (!null_in) svi[sv_len++] = 0;   /* raw id 0, for the LUT */
+                null_in = true;
+                continue;
+            }
+            fs[nf] = p; fl[nf++] = l;
+        }
+        if (!ray_sym_domain_find_few(cd, nf, fs, fl, fp)) {
+            if (sv_hdr) ray_free(sv_hdr);
+            return IN_CTX_OOM;
+        }
+        for (int64_t i = 0; i < nf; i++)
+            if (fp[i] >= 0) svi[sv_len++] = fp[i];   /* absent: matches nothing */
     } else if (sym_of_str) {
         struct ray_sym_domain_s* cd = (!atom && dom) ? dom : ray_sym_runtime_domain();
         for (int64_t i = 0; i < set_len; i++) {
@@ -1247,7 +1276,7 @@ static in_ctx_status_t in_build_ctx_core(ray_t* atom, int8_t ct, bool may_null,
             if (!RAY_ATOM_IS_NULL(set)) {
                 if (in_col_dom) {
                     ray_t* s = ray_sym_domain_str(in_set_dom, set->i64);
-                    int64_t xid = s ? ray_sym_domain_find(in_col_dom,
+                    int64_t xid = s ? ray_sym_domain_find_one(in_col_dom,
                                           ray_str_ptr(s), ray_str_len(s)) : -1;
                     if (xid >= 0) { svi[0] = xid; sv_len = 1; }
                 } else if (RAY_UNLIKELY(temporal_set)) {
@@ -1265,7 +1294,26 @@ static in_ctx_status_t in_build_ctx_core(ray_t* atom, int8_t ct, bool may_null,
                 for (int64_t i = 0; i < nv; i++)
                     if (temporal_recast(st, svi[i], ct, &svi[sv_len])) sv_len++;
             }
-            if (in_col_dom) {
+            if (in_col_dom && sv_len <= RAY_SYM_FIND_FEW) {
+                /* cross-domain, a few symbols: found in the column's
+                 * domain together (ray_sym_domain_find_few) */
+                const char* fs[RAY_SYM_FIND_FEW];
+                size_t fl[RAY_SYM_FIND_FEW];
+                int64_t fp[RAY_SYM_FIND_FEW];
+                for (int64_t i = 0; i < sv_len; i++) {
+                    ray_t* s = ray_sym_domain_str(in_set_dom, svi[i]);
+                    fs[i] = s ? ray_str_ptr(s) : NULL;
+                    fl[i] = s ? ray_str_len(s) : 0;
+                }
+                if (!ray_sym_domain_find_few(in_col_dom, sv_len, fs, fl, fp)) {
+                    if (sv_hdr) ray_free(sv_hdr);
+                    return IN_CTX_OOM;
+                }
+                int64_t nv = sv_len;
+                sv_len = 0;
+                for (int64_t i = 0; i < nv; i++)
+                    if (fp[i] >= 0) svi[sv_len++] = fp[i];   /* absent: matches nothing */
+            } else if (in_col_dom) {
                 /* cross-domain: re-express in the column's domain */
                 int64_t nv = sv_len;
                 sv_len = 0;
@@ -3106,7 +3154,7 @@ static bool idx_parted_needles_nonnull(const idx_parted_key_t* k) {
  * when the segment holds no such symbol. */
 static int64_t idx_parted_sym_key(struct ray_sym_domain_s* dom, int64_t key) {
     ray_t* s = dom ? ray_sym_str(key) : NULL;
-    return s ? ray_sym_domain_find(dom, ray_str_ptr(s), ray_str_len(s)) : -1;
+    return s ? ray_sym_domain_find_one(dom, ray_str_ptr(s), ray_str_len(s)) : -1;
 }
 
 /* The rows a selection over n rows keeps, + base, appended at ids[*m]. */
@@ -5502,7 +5550,7 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                             else if (pcol) dom = ray_sym_vec_domain(pcol);
                         }
                         ray_t* ps = dom ? ray_sym_str(pk) : NULL;
-                        if (ps && ray_sym_domain_find(dom, ray_str_ptr(ps), ray_str_len(ps)) < 0) {
+                        if (ps && ray_sym_domain_find_one(dom, ray_str_ptr(ps), ray_str_len(ps)) < 0) {
                             ray_t* empty = ray_index_empty_rowsel(ray_table_nrows(input));
                             if (empty) { g->selection = empty; return input; }
                         }
@@ -5536,7 +5584,7 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                     if (fm.type == RAY_SYM) {      /* global intern id -> the column's domain id */
                         ray_enccol_t* he = ray_enccol_of(fm.enc);
                         ray_t* hs = he && he->dom ? ray_sym_str(key_i) : NULL;
-                        hk = hs ? ray_sym_domain_find(he->dom, ray_str_ptr(hs), ray_str_len(hs)) : -1;
+                        hk = hs ? ray_sym_domain_find_one(he->dom, ray_str_ptr(hs), ray_str_len(hs)) : -1;
                         hk_ok = hk > 0;
                     }
                     if (hk_ok) {
@@ -5618,8 +5666,8 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                         if (col->type == RAY_SYM) {
                             ray_t* cs = ray_sym_str(key_i);
                             int64_t dom_id = cs
-                                ? ray_sym_domain_find(ray_sym_vec_domain(col),
-                                                      ray_str_ptr(cs), ray_str_len(cs))
+                                ? ray_sym_domain_find_one(ray_sym_vec_domain(col),
+                                                          ray_str_ptr(cs), ray_str_len(cs))
                                 : -1;
                             if (dom_id < 0) {
                                 /* Symbol absent from this column's domain → no rows. */
@@ -5808,9 +5856,9 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                         if (eq_col->type == RAY_SYM) {
                             ray_t* cs = ray_sym_str(eq_key);
                             int64_t dom_id = cs
-                                ? ray_sym_domain_find(ray_sym_vec_domain(eq_col),
-                                                      ray_str_ptr(cs),
-                                                      ray_str_len(cs))
+                                ? ray_sym_domain_find_one(ray_sym_vec_domain(eq_col),
+                                                          ray_str_ptr(cs),
+                                                          ray_str_len(cs))
                                 : -1;
                             if (dom_id < 0) absent = true;
                             else probe = dom_id;
