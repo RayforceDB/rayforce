@@ -7927,6 +7927,12 @@ static _Thread_local int g_inline_lead_fx;
 static _Thread_local bool g_inline_no_globals;
 /* Set when query_lead_walk wrote such a helper in place */
 static _Thread_local bool g_inline_wrote_leads;
+/* The globals holding a dict or a table query_lead_walk kept by name, and
+ * the quoted symbols of a helper's body it quoted as a column's name: a
+ * call with both is left as written (#2641), as is one with such a global
+ * whose value is an enlist, which spreads as the helper's (#2639) */
+static _Thread_local unsigned g_lead_kept_obj, g_lead_quoted_col;
+static bool expr_is_enlist_call(ray_t* e, ray_t* tbl);
 /* The calls written so, and those among them that keep a statement with an
  * effect (query_write_lead_helpers) */
 static _Thread_local int g_inline_lead_calls, g_inline_lead_fx_calls;
@@ -8375,8 +8381,18 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
     /* A literal symbol in a named helper's body is the symbol, as in
      * bytecode; text written in the query, inline lambdas included, keeps
      * the query's column rule. */
-    if (named_body && expr->type == -RAY_SYM && (expr->attrs & ATTR_QUOTED))
+    if (named_body && expr->type == -RAY_SYM && (expr->attrs & ATTR_QUOTED)) {
+        /* written in place as a do (#2641): as written, where no column
+         * and no earlier output has its name, so the do reads it as the
+         * same do written in the query does, inside an aggregate too */
+        if (lead_walk && !ray_table_has_col(tbl, expr->i64)) {
+            bool output = false;
+            for (int j = 0; j < g_watch_n && !output; j++) output = g_watch_ids[j] == expr->i64;
+            if (!output) { ray_retain(expr); return expr; }
+        }
+        if (lead_walk && ray_table_has_col(tbl, expr->i64)) g_lead_quoted_col++;
         return query_quote_value(expr);
+    }
     if (expr->type == -RAY_SYM && !(expr->attrs & ATTR_QUOTED)) {
         for (int i = nb - 1; i >= 0; i--) if (bindings[i].name == expr->i64) {
             if (bindings[i].expr->type == RAY_LIST) g_form_reads++;
@@ -8418,6 +8434,19 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
             /* the null keyword, no global's name: the generic null it
              * reads, quoted as a global's value is (#2466) */
             if (!value && query_sym_is_null_keyword(expr->i64)) value = RAY_NULL_OBJ;
+            /* in the body of a helper with statements before its value,
+             * written in place as a do: a global holding a dict or a table
+             * too, written as its name, which the query reads as the do
+             * written there reads it (an aggregate of a member included),
+             * unless a local or a column hides it there; an earlier output
+             * of its name is caught by the watch (#2641) */
+            if (lead_walk && value && (value->type == RAY_DICT || value->type == RAY_TABLE)) {
+                if (ray_env_has_lexical_local(expr->i64) || ray_table_has_col(tbl, expr->i64)) return NULL;
+                g_lead_kept_obj++;
+                query_watch(expr, 1, 0);
+                ray_retain(expr);
+                return expr;
+            }
             if (!value || !(ray_is_atom(value) || ray_is_vec(value))) return NULL;
             g_inline_quoted++;
             return query_quote_value(value);
@@ -8605,6 +8634,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
     if (nleads > 0) g_inline_in_lead_body = true;
     g_inline_wrote_leads = false;
     unsigned quoted0 = g_inline_quoted;
+    unsigned kept0 = g_lead_kept_obj, qcol0 = g_lead_quoted_col;
     int fxc0 = g_inline_lead_fx_calls;
     ray_t* expanded = (lead_walk ? query_lead_walk : query_inline_walk)(body, tbl, formals, (int)params->len + nlet,
                                        depth + 1, budget, named || named_body, scope);
@@ -8724,6 +8754,15 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
             if (!l) { ray_release(seq); ray_release(expanded); return query_watch_keep(out, snap, nw); }
             sd[seq->len++] = l;
         }
+        /* a dict or a table kept by name beside a symbol quoted as a
+         * column's name: the do written in place reads that column there,
+         * so the helper is called; so is one whose value is an enlist,
+         * one value beside rows as the helper (#2639) */
+        if (g_lead_kept_obj != kept0 && (g_lead_quoted_col != qcol0 || expr_is_enlist_call(expanded, tbl))) {
+            ray_release(seq);
+            ray_release(expanded);
+            return query_watch_keep(out, snap, nw);
+        }
         sd[seq->len++] = expanded;
         /* A let's name in the do written in place reads that let: one the
          * arguments or a body written inside bring would be captured, so
@@ -8755,6 +8794,10 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
                 g_lead_fx_stmts[g_lead_fx_nstmts].leads = leads, g_lead_fx_stmts[g_lead_fx_nstmts++].n = nleads;
         }
         return seq;
+    }
+    if (g_lead_kept_obj != kept0 && (g_lead_quoted_col != qcol0 || expr_is_enlist_call(expanded, tbl))) {
+        ray_release(expanded);
+        return query_watch_keep(out, snap, nw);
     }
     ray_release(out);
     query_watch(es[0], -1, 0);
@@ -41088,6 +41131,16 @@ static bool pv_row_free(ray_t* e, const pv_ctx_t* c, int depth) {
     }
     if (e->type != RAY_LIST) return true;
     if (e->attrs & ATTR_QUOTED) return true;
+    /* a value quoted in place, as a helper written in place quotes its
+     * global (query_quote_value), or (quote x), whose symbol is no alias */
+    if (e->len == 2) {
+        ray_t* h = ((ray_t**)ray_data(e))[0];
+        bool quote = value_fn_head(h) ||
+                     (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && !query_head_col_hides(c->tbl, h->i64) &&
+                      ray_env_get_head(h->i64) && ray_env_get_head(h->i64)->type == RAY_VARY &&
+                      (const void*)(uintptr_t)ray_env_get_head(h->i64)->i64 == (const void*)ray_quote_fn);
+        if (quote) return true;   /* never an alias: the symbol itself (select.md) */
+    }
     if (!pv_head_fn(e, c->tbl)) return false;
     ray_t** es = (ray_t**)ray_data(e);
     for (int64_t i = 1; i < e->len; i++)

@@ -518,7 +518,18 @@ may be a `let` of a name to a pure expression that names no parameter: the
 `do` written in place binds it for the statements after it and the value,
 and for nothing else, so a parameter or `let` of the caller, or a global, of
 that name keeps its value. `(fn [x] (set n (+ n 1)) (let y 2) (+ x y))` is
-written as `(do (set n (+ n 1)) (let y 2) (+ v y))`. An argument
+written as `(do (set n (+ n 1)) (let y 2) (+ v y))`. A global the body reads
+may hold a dict or a table: with `D` a dict whose `s` is `5`,
+`(fn [x] (let q D) (if (> (count (at q 's)) 2) x 0))` given `v` over four
+rows is `[0 0 0 0]` alone, beside an aggregate and beside a column, and
+`[0 0 0]` under a `where:` keeping three, as the `do` written in place is.
+Until 2026-12 such a helper was called once, and its one value was one
+row: `[0]` alone, beside an aggregate and under `where:`, and a table's
+column given in the arm taken stood whole in every row beside a column
+([#2641](https://github.com/RayforceDB/rayforce/issues/2641)). In the
+helper's body a literal symbol is the symbol, so `'s` there names no
+output of the query; over a table with a column of that symbol's name the
+helper is called, as the `do` written there would read the column. An argument
 `(prior f v)`, with `f` a pure builtin, is written in place as any pure
 argument is. A call in the `by:` key whose statements have an effect is
 written too, so the effect runs once, and in an `update` the key then groups

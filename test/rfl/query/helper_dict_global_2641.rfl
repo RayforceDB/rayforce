@@ -1,0 +1,54 @@
+;; A named helper with statements before its value is written in place as
+;; a do, and answers as that do written in the query, also when its body
+;; reads a global holding a dict or a table: its if on a condition that
+;; reads no row takes one arm for every row, wherever the call sits (#2641).
+(set t (table [v k] (list [1 2 3 4] ['a 'b 'a 'b])))
+(set T2 (table [a b] (list [10 20 30 40] [5 6 7 8])))
+(set D {b: [5 6 7 8] s: 5})
+(set HB (fn [zz] (let q T2) (if (> (count (at q 'b)) 2) zz 0)))
+(set HS (fn [zz] (let q D) (if (> (count (at q 's)) 2) zz 0)))
+(at (select {r: (HB v) from: t}) 'r) -- [1 2 3 4]
+(at (select {a: v r: (HB v) from: t}) 'r) -- [1 2 3 4]
+(at (select {a: v r: ((fn [zz] (let q T2) (if (> (count (at q 'b)) 2) zz 0)) v) from: t}) 'r) -- [1 2 3 4]
+(at (select {a: v r: (do (let q T2) (if (> (count (at q 'b)) 2) v 0)) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (HS v) from: t}) 'r) -- [0 0 0 0]
+(at (select {x: (sum v) r: (HS v) from: t}) 'r) -- [0 0 0 0]
+(at (select {r: (HS v) from: t where: (> v 1)}) 'r) -- [0 0 0]
+(at (select {a: v r: (HS v) from: t}) 'r) -- [0 0 0 0]
+(at (update {r: (HS v) from: t}) 'r) -- [0 0 0 0]
+(at (select {r: (do (let q D) (if (> (count (at q 's)) 2) v 0)) from: t}) 'r) -- [0 0 0 0]
+(at (select {x: (sum v) r: (do (let q D) (if (> (count (at q 's)) 2) v 0)) from: t}) 'r) -- [0 0 0 0]
+(at (select {r: (do (let q D) (if (> (count (at q 's)) 2) v 0)) from: t where: (> v 1)}) 'r) -- [0 0 0]
+;; in the helper's body 's is the symbol, so beside an output named s the
+;; helper still takes the false arm; written in the query, 's is that
+;; output, as select.md documents for a literal symbol
+(at (select {s: (sum v) r: (HS v) from: t}) 'r) -- [0 0 0 0]
+(at (select {s: (sum v) r: (if (> (count (at D 's)) 2) v 0) from: t}) 'r) -- [1 2 3 4]
+;; a helper reading a table's column through a let, aggregated
+(set HT (fn [zz] (let q T2) (+ zz (sum (at q 'a)))))
+(at (select {r: (HT v) from: t}) 'r) -- [101 102 103 104]
+(at (select {r: (sum (HT v)) from: t}) 'r) -- [410]
+;; by: and update keep their answers
+(at (select {r: (HS v) from: t by: k}) 'r) -- (at (select {r: (do (let q D) (if (> (count (at q 's)) 2) v 0)) from: t by: k}) 'r)
+(at (update {r: (HB v) from: t where: (> v 1)}) 'r) -- [0N 2 3 4]
+;; a helper reading a table's column through a let or the global, beside a
+;; column: a value per row, as the do written there; inside an aggregate
+;; and beside an earlier output named like the column it reads too (its 'a
+;; is the symbol)
+(set HA (fn [zz] (let q T2) (+ zz (at q 'a))))
+(set HG (fn [zz] 1 (* zz (at T2 'a))))
+(at (select {r: (HA v) from: t}) 'r) -- [11 22 33 44]
+(at (select {r: (HA v) from: t}) 'r) -- (at (select {r: (do (let q T2) (+ v (at q 'a))) from: t}) 'r)
+(at (select {r: (sum (HA v)) from: t}) 'r) -- [110]
+(at (select {r: (sum (HG v)) from: t}) 'r) -- [300]
+(at (select {r: (sum (HG v)) from: t}) 'r) -- (at (select {r: (sum (do 1 (* v (at T2 'a)))) from: t}) 'r)
+(at (select {a: v r: (HA v) from: t}) 'r) -- [11 22 33 44]
+(at (select {a: v r: (HG v) from: t}) 'r) -- [10 40 90 160]
+(HA [1 2 3 4]) -- [11 22 33 44]
+;; over a table with a column of the symbol's name the helper is called,
+;; as before: written in the query, that symbol would read the column
+(set HD (fn [zz] (let q D) (+ zz (at q 'b))))
+(at (select {r: (HD a) from: T2}) 'r) -- [15 26 37 48]
+(at (select {r: (HD a) from: T2}) 'r) -- (HD [10 20 30 40])
+(at (select {r: (HA a) from: T2}) 'r) -- [20 40 60 80]
+(at (select {r: (HA a) from: T2}) 'r) -- (HA [10 20 30 40])
