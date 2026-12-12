@@ -4889,8 +4889,10 @@ static ray_t* eval_membership(ray_t* val, ray_t* vec, bool negate) {
     /* A null row is in no set and not-in none.  A string's "" is a value,
      * answered as the bare `in` and == answer it, when it is a string
      * column's cell or meets strings or a list; against another column it
-     * is that column's null, as ' is a SYM one's. */
-    if (query && ray_is_atom(val) && RAY_ATOM_IS_NULL(val) &&
+     * is that column's null, as ' is a SYM one's.  A LIST holds its cells
+     * as values: a null atom subject against a LIST, and a null cell of a
+     * LIST subject, answer membership, as the bare `in` does. */
+    if (query && ray_is_atom(val) && RAY_ATOM_IS_NULL(val) && vec->type != RAY_LIST &&
         !(val->type == -RAY_STR && ((val->attrs & (RAY_ATTR_STR_CELL | RAY_ATTR_STR_COLCELL)) ||
                                     in_set_of_strings(vec)))) {
         ray_release(r);
@@ -4898,16 +4900,13 @@ static ray_t* eval_membership(ray_t* val, ray_t* vec, bool negate) {
     }
     if (r->type == RAY_BOOL) {
         uint8_t* out = (uint8_t*)ray_data(r);
-        bool mask = query && !ray_is_atom(val) && val->type != RAY_STR;
+        bool mask = query && !ray_is_atom(val) && val->type != RAY_STR && val->type != RAY_LIST;
         for (int64_t i = 0; i < r->len; i++) {
             if (negate) out[i] = (uint8_t)!out[i];
             if (mask) {
                 static const uint8_t zero_guid[16] = {0};
-                ray_t* cell = val->type == RAY_LIST ? ((ray_t**)ray_data(val))[i] : NULL;
                 bool is_null = val->type == RAY_GUID
                     ? memcmp((const uint8_t*)ray_data(val) + i * 16, zero_guid, 16) == 0
-                    : cell
-                    ? cell->type != -RAY_STR && RAY_ATOM_IS_NULL(cell)
                     : ray_vec_is_null(val, i);
                 if (is_null) out[i] = 0;
             }

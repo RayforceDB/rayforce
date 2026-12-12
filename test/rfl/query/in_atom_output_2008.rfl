@@ -82,6 +82,8 @@
 (at (update {r: (in (first (map (fn [y] y) [1])) n) from: t}) 'r) -- [true true true]
 (at (update {r: (sum (in 1 n)) from: t}) 'r) -- [3 3 3]
 (update {a: n r: (in 2 a) from: t}) !- schema
+(update {a: n r: (in 2 (first a)) from: t}) !- schema
+(select {r: (in 1 (max zz)) from: t}) !- schema
 (set u t)
 (update {r: (in 1 n) from: 'u where: (> n 1)})
 (at u 'r) -- [false false false]
