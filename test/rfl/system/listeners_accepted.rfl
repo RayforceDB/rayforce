@@ -1,0 +1,26 @@
+;; @requires: posix  (the server is started and stopped through a POSIX shell)
+;; (.sys.listeners) lists the listeners alone: a connection the server
+;; accepted is never one, however many are open.  A poll knows its
+;; listeners by the mark it set when it opened them, not by asking the
+;; socket (macOS refuses SO_ACCEPTCONN).
+(.sys.exec "rm -rf /tmp/rftest_lsa; mkdir -p /tmp/rftest_lsa") -- 0
+(.sys.exec "test/serve.sh --listen /tmp/rftest_lsa/s") -- 0
+(set port (as 'i64 (trim (read "/tmp/rftest_lsa/s/port"))))
+(set h1 (.ipc.open (format "127.0.0.1:%" port)))
+(set h2 (.ipc.open (format "127.0.0.1:%" port)))
+(set h3 (.ipc.open (format "127.0.0.1:%" port)))
+(.ipc.send h1 "(count (.sys.listeners))") -- 1
+(.ipc.send h2 "(at (.sys.listeners) 'port)") -- (enlist port)
+;; a second listener the server opens, then the accepted ones again
+(set p2 (.ipc.send h3 "(set lid (.sys.listen 0)) (first (at (select {port: port from: (.sys.listeners) where: (== id lid)}) 'port))"))
+(> p2 0) -- true
+(.ipc.send h1 "(count (.sys.listeners))") -- 2
+(set h4 (.ipc.open (format "127.0.0.1:%" p2)))
+(.ipc.send h4 "(count (.sys.listeners))") -- 2
+(.ipc.send h4 "(asc (at (.sys.listeners) 'port))") -- (asc (concat port p2))
+(.ipc.close h1)
+(.ipc.close h2)
+(.ipc.close h3)
+(.ipc.close h4)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_lsa/s") -- 0
+(.sys.exec "rm -rf /tmp/rftest_lsa; true") -- 0

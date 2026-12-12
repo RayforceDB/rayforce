@@ -719,6 +719,7 @@ ray_t* ray_syscmd_string_dispatch_fn(ray_t* x);
 /* Direct typed entry points sharing the syscmd registry. timeit and
  * env are variadic so they accept the zero-arg toggle/list shape. */
 ray_t* ray_sys_listen_fn(ray_t* x);
+ray_t* ray_sys_listeners_fn(ray_t** args, int64_t n);
 ray_t* ray_sys_timeit_fn(ray_t** args, int64_t n);
 ray_t* ray_sys_env_fn(ray_t** args, int64_t n);
 /* `.sys.trust` — mark lambdas a restricted (-U) caller may run with the

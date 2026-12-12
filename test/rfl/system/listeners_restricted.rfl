@@ -1,0 +1,16 @@
+;; @requires: posix  (the server is started and stopped through a POSIX shell)
+;; A restricted (-U) client is refused (.sys.listeners) with access, as it
+;; is refused (.sys.listen): it reads nothing of the server's network
+;; surface.  The server itself still reads it.
+(.sys.exec "rm -rf /tmp/rftest_lsr; mkdir -p /tmp/rftest_lsr; printf '(set n (count (.sys.listeners)))\n' > /tmp/rftest_lsr/boot.rfl") -- 0
+(.sys.exec "test/serve.sh --listen /tmp/rftest_lsr/s -U pw /tmp/rftest_lsr/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "/tmp/rftest_lsr/s/port")) ":u:pw"))))
+(set ask (fn [src] (try (.ipc.send h src) (fn [e] (get e 'code)))))
+(ask "(.sys.listeners)") -- 'access
+(ask "(at (.sys.listeners) 'port)") -- 'access
+(ask "(.sys.listen 0)") -- 'access
+;; the boot script, unrestricted, read the -p listener
+(ask "n") -- 1
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_lsr/s") -- 0
+(.sys.exec "rm -rf /tmp/rftest_lsr; true") -- 0

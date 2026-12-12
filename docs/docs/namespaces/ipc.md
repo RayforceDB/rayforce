@@ -24,6 +24,8 @@ Connect to a Rayforce server (`./rayforce -p <port>`) and exchange messages. A c
 
 Signature: `(.ipc.open "host:port")` or `(.ipc.open "host:port:user:password")`, with an optional second argument: a connect timeout in milliseconds, `(.ipc.open "host:port" 2000)`, or an options dict, `(.ipc.open "host:port" (dict [timeout keepalive] [2000 30000]))`.
 
+An IPv6 address is written in brackets: `"[::1]:5000"`, `"[::1]:5000:user:password"`. A host name is resolved to IPv6 and IPv4 addresses alike.
+
 In `host:port:user:password` the user ends at its `:` and holds none; the password is the rest of the string, `:` included (`"h:5000:u:p:w"` sends `p:w`), and other punctuation stays as written. Each is at most 127 bytes, and `user:password` together at most 254 bytes, the most the handshake carries (a 127-byte user with a 127-byte password is a `domain` error, `credentials too long`).
 
 Returns: an `i64` handle. Negative handles never escape — errors are surfaced as Rayfall error objects:

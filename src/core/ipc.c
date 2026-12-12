@@ -1655,8 +1655,10 @@ static ray_t* ipc_accept(ray_poll_t* poll, ray_selector_t* sel)
         return NULL;
     }
 
-    /* Request 2 bytes for handshake */
+    /* Request 2 bytes for handshake.  An accepted connection is never a
+     * listener. */
     ray_selector_t* ns = ray_poll_get(poll, id);
+    if (ns) ns->listener = false;
     if (ns) ray_poll_rx_request(poll, ns, 2);
 
     return NULL;
@@ -2786,6 +2788,8 @@ int64_t ray_ipc_listen_at(ray_poll_t* poll, const char* host, uint16_t port)
         ray_sock_close(fd);
         return -1;
     }
+    ray_selector_t* ls = ray_poll_get(poll, id);
+    if (ls) ls->listener = true;   /* the mark ray_poll_listener_port reads */
 #ifdef RAY_IPC_XPORT
     /* And the private Unix socket the same-host transport hands its
      * rings over.  Best effort: without it, no shared-memory offers. */

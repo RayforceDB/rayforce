@@ -1,15 +1,29 @@
-;; @requires: posix  (a free port comes from test/serve.sh, run through a POSIX shell)
-;; syscmd_coverage.rfl, the .sys.listen success path: it needs a port no
-;; other suite holds, which test/serve.sh --port finds (#1140).
-(.sys.cmd "rm -f /tmp/rfl_syscmd_cov_port") -- 0
-;; Success path: binds and returns the listener's selector id.  The
-;; listener stays open until rfl_teardown destroys the poll.
-(.sys.exec "test/serve.sh --port > /tmp/rfl_syscmd_cov_port") -- 0
-(set lport (as 'i64 (trim (read "/tmp/rfl_syscmd_cov_port"))))
-(set listen-id (.sys.listen lport))
-(>= listen-id 0)      -- true
-;; Same port again — already bound by us → io.
+;; syscmd_coverage.rfl, the .sys.listen success path.  Port 0 takes a free
+;; port from the kernel in the bind itself, so no other suite running at
+;; once can hold it (#1140), and (.sys.listeners) tells which port it got.
+;; The listeners stay open until rfl_teardown destroys the poll.
+(set lid (.sys.listen 0))
+(>= lid 0)      -- true
+(set L (select {host: host port: port from: (.sys.listeners) where: (== id lid)}))
+(count L)       -- 1
+(at L 'host)    -- ["0.0.0.0"]
+(set lport (first (at L 'port)))
+(and (> lport 0) (<= lport 65535)) -- true
+;; the port is held: binding it again fails with io, also through the
+;; .sys.cmd dispatcher (h_listen), a separate path
 (.sys.listen lport)   !- io
-;; and through the .sys.cmd dispatcher (h_listen), a separate path
 (.sys.cmd (format "listen %" lport)) !- io
-(.sys.cmd "rm -f /tmp/rfl_syscmd_cov_port") -- 0
+
+;; "HOST:0" and the dispatcher's "listen 0" take kernel ports too, each a
+;; listener of its own with its own row
+(set lid2 (.sys.listen "127.0.0.1:0"))
+(set lid3 (.sys.cmd "listen 0"))
+(set L (.sys.listeners))
+(count L)       -- 3
+(at L 'id)      -- (concat (concat lid lid2) lid3)
+(at (select {host: host from: L where: (== id lid2)}) 'host) -- ["127.0.0.1"]
+(count (distinct (at L 'port))) -- 3
+
+;; the columns, and no argument
+(key (.sys.listeners)) -- [id host port]
+(.sys.listeners 1)     !- rank

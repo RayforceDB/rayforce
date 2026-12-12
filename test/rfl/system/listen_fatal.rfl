@@ -19,8 +19,8 @@
 ;; its script (.sys.exec returns the raw wait status, so fold to 0/1 here)
 (.sys.exec "P=$(cat /tmp/rfl_lf/port); ./rayforce -p $P /tmp/rfl_lf_plain.rfl </dev/null >/tmp/rfl_lf.out 2>&1; rc=$?; grep -q 'script ran' /tmp/rfl_lf.out && exit 99; grep -q \"failed to listen on \\*:$P\" /tmp/rfl_lf.out || exit 98; [ $rc -eq 1 ]") -- 0
 
-;; the same script on a free port still runs (the process then serves, so
+;; the same script on a port the kernel picks still runs (the process then serves, so
 ;; it is started in the background and killed by pid once the marker shows)
-(.sys.exec "./rayforce -p $(test/serve.sh --port) /tmp/rfl_lf_plain.rfl </dev/null >/tmp/rfl_lf2.out 2>&1 & p=$!; for i in $(seq 50); do grep -q 'script ran' /tmp/rfl_lf2.out && break; sleep 0.1; done; kill $p; grep -q 'script ran' /tmp/rfl_lf2.out") -- 0
+(.sys.exec "./rayforce -p 0 /tmp/rfl_lf_plain.rfl </dev/null >/tmp/rfl_lf2.out 2>&1 & p=$!; for i in $(seq 50); do grep -q 'script ran' /tmp/rfl_lf2.out && break; sleep 0.1; done; kill $p; grep -q 'script ran' /tmp/rfl_lf2.out") -- 0
 
 (.sys.exec "test/serve.sh --stop /tmp/rfl_lf; rm -rf /tmp/rfl_lf /tmp/rfl_lf_plain.rfl /tmp/rfl_lf.out /tmp/rfl_lf2.out; true")

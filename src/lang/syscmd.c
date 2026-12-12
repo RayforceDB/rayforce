@@ -158,8 +158,8 @@ static ray_t* h_timeit(ray_t* arg, ray_syscmd_ctx_t* ctx) {
  * poll instance.  Errors with `nyi` if no main loop is wired (i.e.
  * the host didn't call ray_runtime_create from main.c, or libray is
  * being used as an embedded library without a poll).  Errors with
- * `io` if the bind fails (port in use, permission, etc.).  Returns
- * the listener id on success. */
+ * `io` if the bind fails (port in use, permission, no such address,
+ * etc.).  Returns the listener id on success. */
 static ray_t* h_listen(ray_t* arg, ray_syscmd_ctx_t* ctx) {
     (void)ctx;
 #ifdef RAY_FUZZING
@@ -167,43 +167,45 @@ static ray_t* h_listen(ray_t* arg, ray_syscmd_ctx_t* ctx) {
     (void)arg;
     return ray_error("restricted", "listen disabled under fuzzing");
 #endif
-    /* Two forms: a port number binds INADDR_ANY (unchanged), and a
-     * "HOST:PORT" string confines the listener to one IPv4 address
-     * (#427) — e.g. (.sys.listen "127.0.0.1:7701") for loopback-only. */
+    /* Two forms: a port number binds INADDR_ANY, and a "HOST:PORT" string
+     * confines the listener to one address, "[V6]:PORT" for IPv6 — e.g.
+     * (.sys.listen "127.0.0.1:7701") for loopback only.  Port 0 takes a
+     * free port from the kernel; (.sys.listeners) tells which. */
     char host[64];
     const char* bind_host = NULL;
     int64_t port;
     const char* s    = (arg && arg->type == -RAY_STR) ? ray_str_ptr(arg) : NULL;
     size_t      slen = s ? ray_str_len(arg) : 0;
-    const char* colon = s ? memchr(s, ':', slen) : NULL;
-    if (colon) {
-        if (colon == s || (size_t)(colon - s) >= sizeof(host))
-            return ray_error("type", "listen expects a port number or \"HOST:PORT\"");
-        memcpy(host, s, (size_t)(colon - s));
-        host[colon - s] = '\0';
+    if (s && memchr(s, ':', slen)) {
+        const char* h;
+        size_t hlen, rest;
+        if (!ray_sock_split_host(s, slen, &h, &hlen, &rest) || hlen == 0 || hlen >= sizeof(host))
+            return ray_error("type", "listen expects a port number, \"HOST:PORT\" or \"[V6]:PORT\"");
+        memcpy(host, h, hlen);
+        host[hlen] = '\0';
         bind_host = host;
         /* Strict digits-only port, the .ipc.open rule: "1abc" is a
          * malformed port, not port 1. */
         char pbuf[16];
-        size_t plen = slen - (size_t)(colon - s) - 1;
+        size_t plen = slen - rest;
         if (plen == 0 || plen >= sizeof(pbuf))
-            return ray_error("domain", "listen: port out of range (1..65535)");
-        memcpy(pbuf, colon + 1, plen);
+            return ray_error("domain", "listen: port out of range (0..65535)");
+        memcpy(pbuf, s + rest, plen);
         pbuf[plen] = '\0';
         char* endp;
         errno = 0;
         long pv = strtol(pbuf, &endp, 10);
         if (endp == pbuf || *endp != '\0' || errno == ERANGE)
-            return ray_error("domain", "listen: port must be numeric 1..65535, got \"%s\"", pbuf);
+            return ray_error("domain", "listen: port must be numeric 0..65535, got \"%s\"", pbuf);
         port = (int64_t)pv;
     } else {
         /* Port-only form: an i64/int atom, or (via the .sys.cmd string
          * dispatcher) a numeric string — arg_as_i64 handles both. */
         int err = 0;
         port = arg_as_i64(arg, &err);
-        if (err) return ray_error("type", "listen expects a port number or \"HOST:PORT\"");
+        if (err) return ray_error("type", "listen expects a port number, \"HOST:PORT\" or \"[V6]:PORT\"");
     }
-    if (port <= 0 || port > 65535) return ray_error("domain", "listen: port out of range (1..65535)");
+    if (port < 0 || port > 65535) return ray_error("domain", "listen: port out of range (0..65535)");
 
     ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
     if (!poll) return ray_error("nyi", "listen: no main event loop attached");
@@ -468,7 +470,7 @@ static const ray_syscmd_t TABLE[] = {
     { "timeit", "t",  h_timeit, 0,                                "Toggle profiling on/off (or :t 0|1)."     },
     { "env",    NULL, h_env,    0,                                "List defined globals."                    },
     { "clear",  NULL, h_clear,  RAY_SYSCMD_REPL_ONLY,            "Clear the screen."                        },
-    { "listen", NULL, h_listen, RAY_SYSCMD_RESTRICTED,           "Start IPC listener on PORT or \"HOST:PORT\"." },
+    { "listen", NULL, h_listen, RAY_SYSCMD_RESTRICTED,           "Start IPC listener on PORT, \"HOST:PORT\" or \"[V6]:PORT\" (0: a free port)." },
     { "q",      NULL, h_quit,   RAY_SYSCMD_REPL_ONLY,            "Exit the REPL."                           },
     { "quit",   NULL, h_quit,   RAY_SYSCMD_REPL_ONLY,            "Exit the REPL."                           },
 };
@@ -600,6 +602,47 @@ static ray_t* invoke_by_name(const char* name, ray_t* arg) {
 
 /* listen requires an arg; keep it unary. */
 ray_t* ray_sys_listen_fn(ray_t* x) { return invoke_by_name("listen", x); }
+
+/* (.sys.listeners) -> a table, one row per TCP listener of the runtime's
+ * main poll in id order: `id` (what .sys.listen returned), `host` (the
+ * address it is bound to, "0.0.0.0" for every IPv4 interface) and `port`
+ * (the one the kernel gave, for a listener asked for port 0).  The -p
+ * listener of the server is one of them.  Refused under -U, as
+ * .sys.listen is: a restricted client learns nothing of the process's
+ * network surface. */
+ray_t* ray_sys_listeners_fn(ray_t** args, int64_t n) {
+    (void)args;
+    if (n != 0) return ray_error("rank", ".sys.listeners takes no arguments, got %lld", (long long)n);
+    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    uint32_t nsel = poll ? poll->n_sels : 0;
+    ray_t* ids   = ray_vec_new(RAY_I64, 0);
+    ray_t* hosts = ray_vec_new(RAY_STR, 0);
+    ray_t* ports = ray_vec_new(RAY_I64, 0);
+    for (uint32_t i = 0; i < nsel; i++) {
+        if (!ids || RAY_IS_ERR(ids) || !hosts || RAY_IS_ERR(hosts) || !ports || RAY_IS_ERR(ports)) break;
+        if (ray_poll_listener_port(poll, (int64_t)i) < 0) continue;
+        char host[64];
+        int port = ray_sock_listen_name((ray_sock_t)poll->sels[i]->fd, host, sizeof(host));
+        if (port < 0) continue;
+        int64_t id = (int64_t)i, pv = port;
+        ids   = ray_vec_append_take(ids, &id);
+        hosts = ray_str_vec_append_take(hosts, host, strlen(host));
+        ports = ray_vec_append_take(ports, &pv);
+    }
+    ray_t* cols[3] = { ids, hosts, ports };
+    static const char* const names[3] = { "id", "host", "port" };
+    ray_t* err = NULL;
+    for (int c = 0; c < 3; c++)
+        if (!cols[c] || RAY_IS_ERR(cols[c])) err = cols[c] ? cols[c] : ray_error("oom", NULL);
+    ray_t* tbl = err ? NULL : ray_table_new(3);
+    for (int c = 0; c < 3; c++) {
+        if (tbl && !RAY_IS_ERR(tbl))
+            tbl = ray_table_add_col(tbl, ray_sym_intern(names[c], strlen(names[c])), cols[c]);
+        if (cols[c] && !RAY_IS_ERR(cols[c])) ray_release(cols[c]);
+    }
+    if (err) return err;
+    return tbl ? tbl : ray_error("oom", NULL);
+}
 
 /* timeit and env are usable with or without an arg ((.sys.timeit) =>
  * toggle, (.sys.env) => list).  Registering them variadic in eval.c

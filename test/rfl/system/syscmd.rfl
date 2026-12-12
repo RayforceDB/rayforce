@@ -75,6 +75,6 @@
 ;; binary.  This proves the registry-side argument validation runs
 ;; before the runtime check (port out of range still errors with
 ;; domain even when no poll is available).
-(.sys.cmd "listen 0")     !- domain
+(.sys.cmd "listen -1")    !- domain
 (.sys.cmd "listen 99999") !- domain
 (.sys.cmd "listen abc")   !- type

@@ -47,6 +47,10 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if !defined(_WIN32)
+#include <sys/socket.h>
+#include <netinet/in.h>
+#endif
 
 #include <rayforce.h>
 #include "lang/eval.h"
@@ -431,6 +435,23 @@ static ray_t* rfl_eval(const char* src, const char* path, int line_no) {
 
 static char* tmp_subst(const char* s);   /* the per-process /tmp rewrite, below */
 
+/* Whether a TCP socket can be bound to ::1 here. */
+static bool host_has_ipv6_loopback(void) {
+#if defined(_WIN32)
+    return false;   /* the files that ask for it are POSIX-only too */
+#else
+    int s = socket(AF_INET6, SOCK_STREAM, 0);
+    if (s < 0) return false;
+    struct sockaddr_in6 a;
+    memset(&a, 0, sizeof a);
+    a.sin6_family = AF_INET6;
+    a.sin6_addr   = in6addr_loopback;
+    bool ok = bind(s, (struct sockaddr*)&a, sizeof a) == 0;
+    close(s);
+    return ok;
+#endif
+}
+
 static test_result_t run_rfl_file(const char* path) {
     FILE* f = fopen(path, "rb");
     if (!f) FAILF("cannot open %s", path);
@@ -463,6 +484,13 @@ static test_result_t run_rfl_file(const char* path) {
         SKIP("requires Linux");
     }
 #endif
+    /* ";; @requires: ipv6": the IPv6 loopback, ::1, which a host or a
+     * container without IPv6 lacks.  Probed with a bare socket bound there,
+     * not with the code the test is about. */
+    if (strstr(src, ";; @requires: ipv6") && !host_has_ipv6_loopback()) {
+        free(src);
+        SKIP("requires the IPv6 loopback (::1)");
+    }
 
     int   line_no       = 0;
     int   assert_count  = 0;  /* tallies LHS -- RHS and EXPR !- SUBSTR lines */
