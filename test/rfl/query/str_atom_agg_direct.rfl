@@ -97,7 +97,8 @@
 (at (update {n: (avg "abcd") from: t by: k}) 'n) -- ["abcd" "abcd" "abcd" "abcd" "abcd"]
 ;; of "" the direct call's value too (#2760): sum and prod give "", avg
 ;; 0Nf, alone, under where:, keeping no row, under by: and by a name;
-;; the other aggregates keep their route
+;; med, var, dev, stddev and var_pop give 0Nf (#2766); all and any raise
+;; type, as their direct call does
 (select {n: (sum "") from: t}) -- (table [n] (list [""]))
 (select {n: (avg "") from: t}) -- (table [n] (list [0Nf]))
 (at (select {n: (prod "") from: t where: (> v 9)}) 'n) -- [""]
@@ -107,7 +108,17 @@
 (at (select {n: (avg (trim " ")) from: t}) 'n) -- (enlist (avg (trim " ")))
 (at (update {n: (sum "") from: t}) 'n) -- ["" "" "" "" ""]
 (set E 0)
-(select {n: (med "") from: t by: k}) !- type
+(select {n: (med "") from: t by: k}) -- (table [k n] (list [a b] [0Nf 0Nf]))
+(at (select {n: (var "") from: t}) 'n) -- [0Nf]
+(at (select {n: (dev "") from: t where: (> v 9)}) 'n) -- [0Nf]
+(set E "")
+(at (select {n: (stddev E) from: t by: k where: (> v 1)}) 'n) -- [0Nf 0Nf]
+(set E 0)
+(at (select {n: (var_pop (trim " ")) from: t}) 'n) -- [0Nf]
+(at (select {n: (med "") c: v from: t}) 'n) -- [0Nf 0Nf 0Nf 0Nf 0Nf]
+(select {n: (med "abcd") from: t}) !- type
+(select {n: (all "") from: t}) !- type
+(select {n: (any "") from: t by: k}) !- type
 ;; first's private name is no global: a name first, sum or avg rebound,
 ;; before and after a query, is the function it holds
 (set Kf first)

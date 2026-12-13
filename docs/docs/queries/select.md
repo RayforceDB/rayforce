@@ -2223,9 +2223,11 @@ or `first` rebound is the function it holds. Of the empty string they
 give the direct call's value too: `(sum "")` and `(prod "")` are `""` and
 `(avg "")` is `0Nf`, alone, under `where:`, over no row and in each group,
 where until 2026-12 they raised `type`
-([#2760](https://github.com/RayforceDB/rayforce/issues/2760)). The other
-aggregates (`med`, `var`, `dev`, `stddev`, `var_pop`, `all`, `any`) keep
-their route: `(med "")` is the `type` error in a query.
+([#2760](https://github.com/RayforceDB/rayforce/issues/2760)). So do
+`med`, `var`, `dev`, `stddev` and `var_pop`: of the empty string `0Nf`,
+of any other string the `type` error, as called directly
+([#2766](https://github.com/RayforceDB/rayforce/issues/2766)). `all` and
+`any` of a string raise `type`, called directly and in a query.
 
 ```clojure
 (set t (table [k v] (list ['a 'a 'b 'b 'b] [1 2 3 4 5])))
