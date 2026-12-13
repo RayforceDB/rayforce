@@ -1,0 +1,25 @@
+;; a let or a parameter holding a helper that folds its argument or takes at
+;; of it at one index, called bare in a keyless select, is one value of the
+;; (kept) column, as the helper's own name is (#2774)
+(set Tk (table [k i] (list ['p 'q 'p 'q 'p 'r] [3 1 4 1 5 9])))
+(set gf (fn [z] (fold + z)))
+(set ga (fn [z] (at z 0)))
+(at (select {r: (gf i) from: Tk}) 'r) -- [23]
+((fn [L] (at (select {r: (L i) from: Tk}) 'r)) gf) -- [23]
+((fn [] (let L gf) (at (select {r: (L i) from: Tk}) 'r))) -- [23]
+(do (let L gf) (at (select {r: (L i) from: Tk where: (> i 1)}) 'r)) -- [21]
+((fn [L] (at (select {r: (L i) s: (sum i) from: Tk}) 'r)) gf) -- [23]
+((fn [L] (count (select {r: (L i) from: Tk where: (> i 1)}))) gf) -- (count (select {r: (gf i) from: Tk where: (> i 1)}))
+(at (select {r: (ga i) from: Tk}) 'r) -- [3]
+((fn [L] (at (select {r: (L i) from: Tk}) 'r)) ga) -- [3]
+(do (let L ga) (at (select {r: (L i) from: Tk where: (> i 1)}) 'r)) -- [3]
+((fn [L] (at (select {r: (L i) s: (sum i) from: Tk}) 'r)) ga) -- [3]
+;; under by: and in update, as before and as the own name
+((fn [L] (at (select {r: (L i) from: Tk by: k}) 'r)) gf) -- [12 2 9]
+((fn [L] (at (update {r: (L i) from: Tk}) 'r)) gf) -- [23 23 23 23 23 23]
+;; a column named like the local does not hide it (#2728)
+(set TL (table [k i L] (list ['p 'q 'p 'q 'p 'r] [3 1 4 1 5 9] [10 20 30 40 50 60])))
+((fn [L] (at (select {r: (L i) from: TL}) 'r)) gf) -- [23]
+;; a local holding anything but a helper is called as before
+((fn [L] (at (select {r: (L i) from: Tk}) 'r)) neg) -- [-3 -1 -4 -1 -5 -9]
+((fn [L] (at (select {r: (L i) from: Tk}) 'r)) (fn [z] (* z 2))) -- [6 2 8 2 10 18]
