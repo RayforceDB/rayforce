@@ -41520,9 +41520,11 @@ static bool fv_num_type(int8_t t) { return t >= RAY_BOOL && t <= RAY_F64; }
  * - a typed vector of nr values is a column, read at the rows being
  *   evaluated;
  * - a typed vector of another length is the length error;
- * - any other value (an atom, a string, a list, a table, a dict, a
- *   function) is one value, refused under a test on an aggregate and
- *   otherwise the value in each of those rows;
+ * - a string atom is read whole, its first or last a character, as the
+ *   direct call reads it, unless refused under a test on an aggregate;
+ * - any other value (an atom, a list, a table, a dict, a function) is one
+ *   value, refused under a test on an aggregate and otherwise the value in
+ *   each of those rows;
  * and as the written if types its value by both arms, a numeric value
  * beside a numeric arm of a wider type is that type.  Called through a
  * function no name reaches; it calls no user function. */
@@ -41545,7 +41547,9 @@ static ray_t* fv_name_rows_fn(ray_t** args, int64_t n) {
         /* a builtin written there does not compile as an aggregate argument */
         if (x->type >= RAY_UNARY && x->type <= RAY_VARY)
             return ray_error("domain", "select by: failed to compile aggregation argument");
-        if (x->type >= 0 && x->type < RAY_LAMBDA) { ray_retain(x); return x; }   /* a list, a table, a dict: whole */
+        /* a list, a table, a dict: whole; and a string atom, whose first or
+         * last is its character, as the direct call reads it */
+        if ((x->type >= 0 && x->type < RAY_LAMBDA) || x->type == -RAY_STR) { ray_retain(x); return x; }
         ray_t* one = ray_enlist_fn(&x, 1);
         if (!one || RAY_IS_ERR(one)) return one ? one : ray_error("oom", NULL);
         ray_t* cnt = ray_i64(ray_len(args[1]));
@@ -43673,13 +43677,14 @@ static ray_t* query_spec_eval(ray_t* arg) {
 
 /* The count builtin's answer for `arg`, a pure expression that reads no
  * column, when that answer is of an atom (query_spec_eval); -1 when the
- * value is no atom, or is a string (the row count, as on dev). */
-static int64_t count_atom_value(ray_t* arg) {
+ * value is no atom.  A string atom is its characters, as the direct call
+ * counts them: *text is set, and the answer is its length. */
+static int64_t count_atom_value(ray_t* arg, bool* text) {
     ray_t* v = query_spec_eval(arg);
     if (!v) return -1;
-    /* an atom other than a string: a string keeps its route, which
-     * counts the rows as for any value spread over them */
-    int64_t r = v->type < 0 && v->type != -RAY_STR && !(v->type <= -RAY_LAMBDA && v->type >= -RAY_VARY) ? 1 : -1;
+    *text = v->type == -RAY_STR;
+    int64_t r = *text ? (int64_t)ray_str_len(v)
+              : v->type < 0 && !(v->type <= -RAY_LAMBDA && v->type >= -RAY_VARY) ? 1 : -1;
     ray_release(v);
     return r;
 }
@@ -43863,6 +43868,166 @@ static ray_t* first_of_enlist(int64_t first_id, ray_t* a) {
     return out;
 }
 
+/* May `e`, which reads no column, give a string atom: a string, a name
+ * holding a string or a collection that may hold strings, or a call with
+ * such an argument?  A cheap test before an aggregate's argument is
+ * evaluated, so an aggregate of numbers pays no evaluation ahead. */
+static bool expr_may_give_str(ray_t* e, int depth) {
+    if (!e || depth > 32) return false;
+    if (e->type == -RAY_STR) return true;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return false;
+        ray_t* v = ray_env_get_lexical_local(e->i64);
+        if (!v) v = ray_env_get(e->i64);
+        return v && (v->type == -RAY_STR || v->type == RAY_STR || v->type == RAY_LIST || v->type == RAY_DICT);
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i < e->len; i++)
+        if (expr_may_give_str(es[i], depth + 1)) return true;
+    return false;
+}
+
+/* Is `a`, an aggregate's argument, a string atom that reads no row: a
+ * string written, a name bound to one that no column or earlier output
+ * holds, or a call of pure builtins reading no column, with no special
+ * form, whose value is a string?  The cheap tests first; the value is
+ * evaluated last. */
+static bool str_atom_agg_arg(ray_t* a, ray_t* tbl, ray_t* outs) {
+    if (!a || RAY_IS_NULL(a)) return false;
+    if (a->type == -RAY_STR) return true;
+    if (a->type == -RAY_SYM) {
+        /* a name: one lookup of the value it holds, a string atom, and only
+         * then is it asked whether a column or an output has the name */
+        if (a->attrs & ATTR_QUOTED) return false;
+        /* a let, a parameter, else the global; a dotted name through the
+         * path the evaluator walks (my.s), unless its first segment is a
+         * column, which makes it a field of the row */
+        ray_t* v = ray_env_get(a->i64);
+        if (!v || v->type != -RAY_STR) return false;
+        if (RAY_UNLIKELY(ray_sym_is_dotted(a->i64)))
+            return expr_reads_no_column(a, tbl) && !expr_names_output(a, outs, 0);
+        return !tbl_has_col(tbl, a->i64) && !expr_names_output(a, outs, 0);
+    }
+    if (a->type != RAY_LIST) return false;
+    if (!expr_may_give_str(a, 0) || expr_has_form(a, 0) || !count_arg_pure(a, 0) ||
+        !expr_reads_no_column(a, tbl) || expr_names_output(a, outs, 0))
+        return false;
+    ray_t* v = query_spec_eval(a);
+    bool str = v && v->type == -RAY_STR;
+    if (v) ray_release(v);
+    return str;
+}
+
+/* Is `a`, a count's argument, a one-value if whose arms all give strings,
+ * as written (a string, a global holding one, a do whose last form is
+ * one, an effect before it included), with an else arm, and that reads no
+ * column nor earlier output?  Its count is the string's length on every
+ * route, as the direct call counts it. */
+static bool str_if_count_arg(ray_t* a, ray_t* tbl, ray_t* outs) {
+    if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len < 4 || (a->len & 1)) return false;
+    ray_t** as = (ray_t**)ray_data(a);
+    const void* f = walk_head_form(as[0]);
+    if (!f || !ray_is_cond_fn(f)) return false;
+    for (int64_t i = 2; i < a->len; i += 2)
+        if (fv_arm_type(as[i], 0) != RAY_STR) return false;
+    if (fv_arm_type(as[a->len - 1], 0) != RAY_STR) return false;
+    return expr_reads_no_column(a, tbl) && !expr_names_output(a, outs, 0);
+}
+
+/* (f x), a call of the builtin `f`'s function object, made fresh: no name
+ * of the query's frame, a column or a binding, is read for it.  NULL when
+ * out of memory. */
+static ray_t* builtin_call1(ray_t* f, ray_t* x) {
+    ray_t* c = f && !RAY_IS_ERR(f) ? ray_list_new(2) : NULL;
+    if (!c || RAY_IS_ERR(c)) {
+        if (c) ray_error_free(c);
+        return NULL;
+    }
+    /* within the capacity the list was made with: no append fails */
+    c = ray_list_append(c, f);
+    c = ray_list_append(c, x);
+    return c;
+}
+
+/* The direct call of the unary aggregate the name `id` holds on `a`, a
+ * string atom that reads no row (str_atom_agg_arg): its value, or, when
+ * the call raises, the call itself, (f a) with the builtin's function
+ * object `f` at its head, which raises the direct call's error when the
+ * query runs it, (first "") its domain error.  NULL when the name holds
+ * no unary builtin, or out of memory (g_plan_oom). */
+static ray_t* str_agg_direct(int64_t id, ray_t* a, bool* raises) {
+    ray_t* fn = agg_head_fn(id);
+    if (!fn || fn->type != RAY_UNARY) return NULL;
+    ray_t* s = query_spec_eval(a);
+    if (!s) return NULL;
+    ray_t* r = s->type == -RAY_STR ? ((ray_unary_fn)(uintptr_t)fn->i64)(s) : NULL;
+    ray_release(s);
+    if (r && !RAY_IS_ERR(r) && ray_is_lazy(r)) r = ray_lazy_materialize(r);
+    if (!r || !RAY_IS_ERR(r)) return r;
+    bool oom = strcmp(ray_err_code(r), "oom") == 0;
+    ray_error_free(r);
+    if (oom) { g_plan_oom = true; return NULL; }
+    ray_t* call = builtin_call1(fn, a);
+    if (!call) { g_plan_oom = true; return NULL; }
+    *raises = true;
+    return call;
+}
+
+
+/* `e`, an aggregate of a string atom, written as its own head over a
+ * collection the query computes whole, a call of a builtin's function
+ * object (as (count 7) is written over (til 1)), whose aggregate is the
+ * direct call's value: the count `n` (an I64 atom, or a call that gives
+ * one when the query runs) over (til n), any other value `v` over
+ * (enlist v) when the head's builtin gives `v` of it (first, last, min,
+ * max, mode).  So it is one value whatever the rows, and no name the user
+ * can bind, a column or a let of first, enlist or til included, is read
+ * for it.  With `raises`, `v` is the direct call that raises, read whole
+ * when the query runs, so the query raises its error.  `e` itself
+ * (retained) when no such collection gives `v` (sum, avg and prod of a
+ * string); NULL when out of memory. */
+static ray_t* str_agg_one_value(ray_t* e, ray_t* v, bool count, bool raises) {
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* arg = NULL;
+    if (raises) {
+        /* the direct call that raises, run when the query runs */
+        ray_t* vf = ray_fn_core_unary("vector", RAY_FN_NONE, fv_vec_value_fn);
+        arg = builtin_call1(vf, v);
+        if (vf && !RAY_IS_ERR(vf)) ray_release(vf); else if (vf) ray_error_free(vf);
+        if (!arg) return NULL;
+    } else if (count) {
+        ray_t* ts = ray_fn_core_unary("til", RAY_FN_NONE, ray_til_fn);
+        arg = builtin_call1(ts, v);
+        if (ts && !RAY_IS_ERR(ts)) ray_release(ts); else if (ts) ray_error_free(ts);
+        if (!arg) return NULL;
+    } else {
+        ray_t* fn = agg_head_fn(el[0]->i64);
+        ray_t* w = ray_enlist_fn(&v, 1);
+        if (!w || RAY_IS_ERR(w)) {
+            if (w && strcmp(ray_err_code(w), "oom") != 0) { ray_error_free(w); ray_retain(e); return e; }
+            if (w) ray_error_free(w);
+            return NULL;
+        }
+        ray_t* r = fn && fn->type == RAY_UNARY ? ((ray_unary_fn)(uintptr_t)fn->i64)(w) : NULL;
+        if (r && !RAY_IS_ERR(r) && ray_is_lazy(r)) r = ray_lazy_materialize(r);
+        ray_t* same = r && !RAY_IS_ERR(r) ? ray_identical_fn(r, v) : NULL;
+        bool ok = same && !RAY_IS_ERR(same) && same->type == -RAY_BOOL && same->b8;
+        if (same) { if (RAY_IS_ERR(same)) ray_error_free(same); else ray_release(same); }
+        if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+        if (!ok) { ray_release(w); ray_retain(e); return e; }
+        ray_t* vf = ray_fn_core_unary("vector", RAY_FN_NONE, fv_vec_value_fn);
+        arg = builtin_call1(vf, w);
+        ray_release(w);
+        if (vf && !RAY_IS_ERR(vf)) ray_release(vf); else if (vf) ray_error_free(vf);
+        if (!arg) return NULL;
+    }
+    ray_t* out = builtin_call1(el[0], arg);
+    ray_release(arg);
+    if (out) out->attrs = e->attrs;
+    return out;
+}
+
 static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int* n, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 32) {
         if (e) ray_retain(e);
@@ -43877,7 +44042,9 @@ static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int* n, int dep
         int64_t id = h->i64;
         if (walk_keeps_form(h)) { ray_retain(e); return e; }
         ray_t* a = e->len == 2 ? el[1] : NULL;
-        if (a && resolve_agg_opcode(id) == OP_COUNT && !ray_env_has_lexical_local(id) &&
+        /* a let or a parameter holding count: only a string atom's count
+         * (a value the head is not kept for) is written */
+        if (a && resolve_agg_opcode(id) == OP_COUNT &&
             !(a->type == -RAY_SYM && (a->attrs & ATTR_QUOTED)) && a->type < RAY_LIST + 1 &&
             /* a quoted symbol however written, 'x or (quote x): the row
              * count, as documented */
@@ -43885,7 +44052,23 @@ static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int* n, int dep
               walk_head_form(((ray_t**)ray_data(a))[0]) == (const void*)ray_quote_fn) &&
             !(a->type > 0) && count_arg_pure(a, 0) && expr_reads_no_column(a, tbl) &&
             !expr_names_output(a, outs, 0)) {
-            int64_t c = count_atom_value(a);
+            bool text = false;
+            bool local_head = ray_env_has_lexical_local(id);
+            int64_t c = local_head && !expr_may_give_str(a, 0) ? -1 : count_atom_value(a, &text);
+            if (local_head && !text) c = -1;
+            /* a string atom: its length, one value whatever the rows */
+            if (c >= 0 && text) {
+                ray_t* ci = ray_i64(c);
+                if (!ci || RAY_IS_ERR(ci)) {
+                    if (ci) ray_error_free(ci);
+                    return ray_error("oom", NULL);
+                }
+                ray_t* out = str_agg_one_value(e, ci, true, false);
+                ray_release(ci);
+                if (!out) return ray_error("oom", NULL);
+                if (out != e) (*n)++;
+                return out;
+            }
             if (c >= 0) {
                 /* the call of the til builtin itself, a function object, so
                  * no name of the query's frame or the globals is read for it */
@@ -43932,6 +44115,49 @@ static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int* n, int dep
         if (!out) return ray_error("oom", NULL);
         (*n)++;
         return out;
+    }
+    /* any other aggregate of a string atom that reads no row is the direct
+     * call's value, (first "ab") "a" and (max "ab") "ab", one value
+     * whatever the rows: spread over them it was the string a row.  sum,
+     * avg and prod of a string, whose direct call is the string itself,
+     * keep their route (str_agg_one_value) */
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && e->len == 2) {
+        uint16_t op = resolve_agg_opcode(h->i64);
+        /* count of a one-value if whose arms all give strings, an effect
+         * in one included: the count of the string the if gives, (count
+         * (til (count x))) with til and the inner count the builtins'
+         * function objects, run once when the query runs, as by: and
+         * update count it */
+        if (op == OP_COUNT && str_if_count_arg(el[1], tbl, outs)) {
+            ray_t* fn = agg_head_fn(h->i64);
+            ray_t* call = fn && fn->type == RAY_UNARY ? ray_list_new(2) : NULL;
+            if (call && !RAY_IS_ERR(call)) {
+                call = ray_list_append(call, fn);
+                call = ray_list_append(call, el[1]);
+                ray_t* out = str_agg_one_value(e, call, true, false);
+                ray_release(call);
+                if (!out) return ray_error("oom", NULL);
+                if (out != e) (*n)++;
+                return out;
+            }
+            if (call) ray_error_free(call);
+            if (fn && fn->type == RAY_UNARY) return ray_error("oom", NULL);
+        }
+        /* first, last, min, max and mode; sum, avg, prod and the others
+         * keep their route (#2718), whatever the string, "" included */
+        if ((op == OP_FIRST || op == OP_LAST || op == OP_MIN || op == OP_MAX || op == OP_MODE) &&
+            str_atom_agg_arg(el[1], tbl, outs)) {
+            bool raises = false;
+            ray_t* v = str_agg_direct(h->i64, el[1], &raises);
+            if (v) {
+                ray_t* out = str_agg_one_value(e, v, false, raises);
+                ray_release(v);
+                if (!out) return ray_error("oom", NULL);
+                if (out != e) (*n)++;
+                return out;
+            }
+            if (g_plan_oom) return ray_error("oom", NULL);
+        }
     }
     ray_t* out = NULL;
     for (int64_t i = 0; i < e->len; i++) {

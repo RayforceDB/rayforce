@@ -43,16 +43,16 @@
 (value (select {r: (count (sum c)) by: k from: t})) -- (list ['a 'b] [1 1])
 (value (select {r: (count sy) from: t})) -- (list [1])
 (value (select {r: (count 2024.01.01) from: t})) -- (list [1])
-;; controls, so before: a string atom is the row count (each group's
-;; under by:), written, bound, or computed; an effectful call is not run
-;; to see its value; an atom by at
-(value (select {r: (count "abc") from: t})) -- (list [3])
+;; a string atom is its characters, as the direct call counts them (each
+;; group's too under by:), written, bound, or computed; controls, so
+;; before: an effectful call is not run to see its value; an atom by at
+(value (select {r: (count "abcd") from: t})) -- (list [4])
 (value (select {r: (count sa) from: t})) -- (list [3])
-(value (select {r: (count (upper sa)) from: t})) -- (list [3])
+(value (select {r: (count (upper "abcd")) from: t})) -- (list [4])
 ;; a concat of operands that read no row is the direct call's text, its
 ;; length counted, by every spelling (#2689)
 (value (select {r: (count (concat sa "xy")) from: t})) -- (list [5])
-(value (select {r: (count sa) by: k from: t})) -- (list ['a 'b] [2 1])
+(value (select {r: (count sa) by: k from: t})) -- (list ['a 'b] [3 3])
 (value (select {r: (count (first (guid 1))) from: t})) -- (list [3])
 (value (select {r: (count (at v3 1)) from: t})) -- (list [1])
 

@@ -17,9 +17,10 @@
 ;; as the update by: and the keyless select already read it
 (at (update {r: (count (concat "ab" "cd")) from: T by: k}) 'r) -- [4 4 4 4]
 (at (select {r: (count (concat "ab" "cd")) from: T}) 'r) -- [4]
-;; a string written or held by a name stays one value a row
-(at (select {r: (count "abcd") from: T by: k}) 'r) -- [2 2]
-(at (select {r: (count S) from: T by: k}) 'r) -- [2 2]
+;; a string written or held by a name is the direct call's text too
+(at (select {r: (count "abcde") from: T by: k}) 'r) -- [5 5]
+(at (select {r: (count (concat S "c")) from: T by: k}) 'r) -- [3 3]
+(at (select {r: (last S) from: T by: k}) 'r) -- ["b" "b"]
 ;; a string column keeps the row-by-row join (#2051)
 (set U (table [s k] (list ["ab" "cd" "ef"] [1 2 1])))
 (at (select {r: (first (concat s "x")) from: U by: k}) 'r) -- ["abx" "cdx"]
