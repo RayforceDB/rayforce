@@ -294,7 +294,17 @@ For an uncaptured function name, the caller's interpreted local can win:
 ```
 
 `eval` and `resolve` inside a function body can see that body's locals and
-captures. `(resolve 'x)` reads the currently visible binding of `x`; `eval`
+captures, by whatever name they are reached: a global bound to `eval`, a
+parameter or a `let` holding it, one bound after the function was made, or
+a dotted name, as by their own names
+([#2785](https://github.com/RayforceDB/rayforce/issues/2785)). In the text of
+a query or another form the function evaluates, a lambda written there
+included, `eval` reached through another name reads the global of a name
+the text does not name itself, on every row. Inside a
+closure, `eval` by its own name sees every local of the frame the closure
+was made in, since the closure captures them all; reached through another
+name, it sees only what the closure captured (the locals its body names),
+and a name it captured nothing for reads the global. `(resolve 'x)` reads the currently visible binding of `x`; `eval`
 evaluates a parsed expression in the current context. A `let` in the
 evaluated text binds where a `let` written there would: in the innermost
 `do` around the `eval`, else in the function's frame. The code after it, a

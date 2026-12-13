@@ -1,0 +1,45 @@
+;; eval and resolve reached through any name, in a compiled function, see
+;; its locals, as by their own names (#2785)
+(set A1 99)
+(set E2785 eval)
+(set RS2785 resolve)
+(set ns2785 {e: eval r: resolve})
+(set P2785 (parse "(+ A1 0)"))
+((fn [A1] (eval P2785)) 5) -- 5
+((fn [A1] (E2785 P2785)) 5) -- 5
+((fn [A1 K] (K P2785)) 5 eval) -- 5
+((fn [] (let A1 5) (E2785 P2785))) -- 5
+((fn [] (let A1 5) (let K eval) (K P2785))) -- 5
+((fn [A1] (ns2785.e P2785)) 5) -- 5
+((fn [A1] (E2785 (parse "(neg A1)"))) 5) -- -5
+((fn [A1] (resolve (as 'SYM "A1"))) 5) -- 5
+((fn [A1] (RS2785 (as 'SYM "A1"))) 5) -- 5
+((fn [A1 K] (K (as 'SYM "A1"))) 5 resolve) -- 5
+((fn [A1] (ns2785.r (as 'SYM "A1"))) 5) -- 5
+;; a global bound to eval after the function was compiled
+(set G2785 neg)
+(set late2785 (fn [A1] (G2785 P2785)))
+(late2785 5) !- type
+(set G2785 eval)
+(late2785 5) -- 5
+;; a helper reading its own parameter through an alias
+((fn [x] (E2785 (parse "x"))) 7) -- 7
+;; in a query's text, a lambda written there included, eval through
+;; another name reads the global, on every row and every route, as on dev;
+;; by its own name it reads the local
+(set tq2785 (table [a] (list [1 2 3 4 5])))
+((fn [A1] (at (select {r: (+ a (E2785 P2785)) from: tq2785}) 'r)) 5) -- [100 101 102 103 104]
+((fn [A1] (at (select {r: ((fn [y] (E2785 P2785)) a) from: tq2785}) 'r)) 5) -- [99 99 99 99 99]
+((fn [A1] (at (select {r: ((fn [y] (E2785 P2785)) a) from: tq2785 by: a}) 'r)) 5) -- [99 99 99 99 99]
+((fn [A1] (at (update {r: ((fn [y] (E2785 P2785)) a) from: tq2785}) 'r)) 5) -- [99 99 99 99 99]
+((fn [A1] (at (select {r: ((fn [y] (eval P2785)) a) from: tq2785}) 'r)) 5) -- [5 5 5 5 5]
+;; the window's names come back to the frame, as eval by its own name's do
+((fn [A1] (E2785 (parse "(let A1 7)")) A1) 5) -- ((fn [A1] (eval (parse "(let A1 7)")) A1) 5)
+;; a closure sees, through another name, only what it captured: the
+;; locals its body names (eval by its own name captures them all)
+(set clo2785 (fn [] (let A1 6) (fn [] (E2785 P2785))))
+((clo2785)) -- 99
+(set cloown2785 (fn [] (let A1 6) (fn [] (eval P2785))))
+((cloown2785)) -- 6
+(set clonamed2785 (fn [] (let A1 6) (fn [] A1 (E2785 P2785))))
+((clonamed2785)) -- 6

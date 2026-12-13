@@ -367,6 +367,9 @@ int64_t ray_bc_head_name(ray_t* bc, int32_t ip);
 #define RAY_BC_HEAD_LOCAL   1
 #define RAY_BC_HEAD_CAPTURE 2
 int64_t ray_bc_head(ray_t* bc, int32_t ip, int* kind);
+/* The window constant the call at ip opens when it calls eval or resolve
+ * through an alias (#2785), or -1. */
+int32_t ray_bc_window(ray_t* bc, int32_t ip);
 
 /* Print a ray_t value to a FILE stream. */
 void ray_lang_print(FILE* fp, ray_t* val);
