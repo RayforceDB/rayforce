@@ -2472,7 +2472,19 @@ body reads elementwise, a literal or a global, is read the same way when
 another output leaves the select to the evaluator: beside `(enlist v)`,
 `(h v)` with `h` bound to `(fn [x] (+ x V))` is `(+ v V)` written there, a
 value per row, where each row read the whole vector
-([#2754](https://github.com/RayforceDB/rayforce/issues/2754)). A helper with several statements is not inlined;
+([#2754](https://github.com/RayforceDB/rayforce/issues/2754)). A vector
+`reverse`, `asc`, `desc` or `distinct` makes counts as such a computed
+vector: `(+ v (reverse V))` under `where:` reads the kept rows of it, where
+it raised `length`. A helper reading a global vector elementwise answers
+as its body written in the output in a keyless select too, an output alias
+handed to it included: `(h s)` with `h` bound to `(fn [x] (reverse (+ x V)))`
+is `(reverse (+ s V))` written there
+([#2771](https://github.com/RayforceDB/rayforce/issues/2771)). Such a
+vector, or a global the helper reads, is read ahead only when no clause of
+the query can set a name it reads first: a `set` of another global, in
+`where:`, `by:` or an output, leaves it so, while a `set` of that name, or
+a call that may set any (a helper with an effect, a builtin that runs
+code), keeps the order the evaluator reads them in. A helper with several statements is not inlined;
 one whose statements before its value bind nothing but a `let` of a pure
 expression and name no parameter is written in place as a `do` of its
 statements and answers as its body written in place, so under `by:`
