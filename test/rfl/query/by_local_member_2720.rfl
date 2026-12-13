@@ -26,8 +26,11 @@
 (set T2 (table [g x w] (list [1 1 2 2 3] [1 2 3 4 5] [2 2 4 9 5])))
 (do (let f in) (at (select {s: (sum (f x w)) from: T2 by: g}) 's)) -- (at (select {s: (sum (in x w)) from: T2 by: g}) 's)
 (do (let f not-in) (at (select {s: (f x w) from: T2 by: g}) 's)) -- (at (select {s: (not-in x w) from: T2 by: g}) 's)
-;; a column named like the local: as on dev, the whole table's call split
-;; by group, until the owner decides which name wins (#2728)
+;; a column named like the local: the local wins, each group's direct call
+;; as over a table without the column (#2728)
 (set TF (table [g x w f] (list [1 1 1 2 2 2] [1 2 3 1 2 3] [1 1 1 3 3 3] [7 8 9 7 8 9])))
-(do (let f in) (at (select {s: (f x w) from: TF by: g}) 's)) -- (list [true false true] [true false true])
-(do (let f in) (at (select {s: (sum (f x w)) from: TF by: g}) 's)) -- [2 2]
+(do (let f in) (at (select {s: (f x w) from: TF by: g}) 's)) -- (list [true false false] [false false true])
+(do (let f in) (at (select {s: (sum (f x w)) from: TF by: g}) 's)) -- [1 1]
+(do (let f not-in) (at (select {s: (sum (f x w)) from: TF by: g}) 's)) -- [2 2]
+((fn [f] (at (select {s: (sum (f x w)) from: TF by: g}) 's)) in) -- [1 1]
+(do (let f find) (at (select {s: (f w x) from: TF by: g}) 's)) -- (list [0 0Nl 0Nl] [0Nl 0Nl 0])

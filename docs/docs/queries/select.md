@@ -1200,8 +1200,8 @@ and `b` = `[2]`). So does an aggregate of it, the direct call over each
 group's rows, on every spelling (written in place, a lambda, a helper with
 or without parameters, and `in` or `not-in` called through a `let` or a
 parameter that holds it, which raised `type` or `length` until 2026-12,
-[#2725](https://github.com/RayforceDB/rayforce/issues/2725); a local
-beside a column of its name keeps its route,
+[#2725](https://github.com/RayforceDB/rayforce/issues/2725), a local
+beside a column of its name included: the local wins,
 [#2728](https://github.com/RayforceDB/rayforce/issues/2728)) and in a
 select and an `update` alike: a builtin
 aggregate reads the group's one value as one row, in the type it gives over
@@ -1257,10 +1257,11 @@ written there, and so does a `let` that rebinds the name of another, `(do
 (let in not-in) ...)`. Until 2026-12 a `let` or a parameter tested each
 group's rows against the whole table's
 ([#2720](https://github.com/RayforceDB/rayforce/issues/2720)). A local
-beside a column of its name under `by:` still does: the query takes the
-column to hide it while the call runs the local over the whole table,
-`(do (let f in) (select {s: (f x w) from: TF by: g}))` with a column `f`
-in `TF` ([#2728](https://github.com/RayforceDB/rayforce/issues/2728)).
+beside a column of its name is the local, as the evaluator reads the name
+everywhere else: `(do (let f in) (select {s: (f x w) from: TF by: g}))`
+with a column `f` in `TF` tests each group's rows, where the query took the
+column to hide the local and the call tested the whole table's
+([#2728](https://github.com/RayforceDB/rayforce/issues/2728)).
 An `update` with `where:` and no `by:` reads the membership over the whole
 table and writes it to the kept rows, with or without a helper beside it,
 unless an aggregate beside it makes the expression read the kept rows only.
