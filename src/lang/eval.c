@@ -5641,9 +5641,12 @@ static void closure_tmpl_drop(closure_tmpl_t* e) {
     memset(e, 0, sizeof *e);
 }
 
+static void closure_prune_reset(void);
+static void closure_prune_sweep(void);
 /* The runtime is going away with everything the entries retain: release
  * them (called by the thread destroying it, before the heap goes). */
 static void closure_tmpl_reset(void) {
+    closure_prune_reset();
     for (int i = 0; i < CLOSURE_TMPL_SLOTS; i++) closure_tmpl_drop(&g_closure_tmpl[i]);
     g_closure_tmpl_next = 0;
     g_closure_tmpl_epoch = 0;
@@ -5689,9 +5692,12 @@ static void closure_tmpl_sweep(void) {
  * Inside an evaluation (a nested load or string eval) the enclosing
  * request still holds its text, and its own end sweeps. */
 void ray_eval_request_end(void) {
-    if (!__VM || __VM->eval_depth > 0 || !g_closure_tmpl_made) return;
-    g_closure_tmpl_made = 0;
-    closure_tmpl_sweep();
+    if (!__VM || __VM->eval_depth > 0) return;
+    if (g_closure_tmpl_made) {
+        g_closure_tmpl_made = 0;
+        closure_tmpl_sweep();
+    }
+    closure_prune_sweep();   /* after: an entry of the table holds a body too */
 }
 
 /* Is any of a literal's body nodes recorded in `nfo`? */
@@ -5920,6 +5926,135 @@ static void lambda_compile(ray_t* lambda) {
     else definition_compile(lambda);
 }
 
+/* `closure` (a captures dict, consumed) with only the keys `body` (a lambda's
+ * statements) can reach, and *caprows, its row flags in key order, cut to
+ * match.  NULL when none is left; `closure` itself when every key is
+ * reachable, or when the walk cannot tell (eval or resolve in the body, a
+ * body too deep or too large). */
+/* The symbols a literal's body mentions, kept per literal (its body
+ * nodes, held) while the symbol table's epoch stands, so a
+ * closure made again from the same text does not walk it again.  A small
+ * direct-mapped table; a literal past CLOSURE_PRUNE_MAX_BODY statements or
+ * RAY_CLOSURE_TMPL_MAX_BYTES of text is walked each time. */
+enum { CLOSURE_PRUNE_SLOTS = 32, CLOSURE_PRUNE_MAX_BODY = 8 };
+typedef struct {
+    ray_t*   body[CLOSURE_PRUNE_MAX_BODY];
+    int64_t  nbody;
+    ray_t*   mentioned;
+    bool     dynamic;
+    uint64_t epoch;
+} closure_prune_memo_t;
+static _Thread_local closure_prune_memo_t g_closure_prune[CLOSURE_PRUNE_SLOTS];
+static _Thread_local bool g_closure_prune_made;   /* an entry since the last sweep */
+
+/* Release an entry of this runtime; one of a runtime since destroyed is
+ * forgotten, its objects gone with that runtime's heap. */
+static void closure_prune_memo_drop(closure_prune_memo_t* e) {
+    if (e->mentioned && e->epoch == ray_sym_epoch()) {
+        for (int64_t i = 0; i < e->nbody; i++) if (e->body[i]) ray_release(e->body[i]);
+        ray_release(e->mentioned);
+    }
+    memset(e, 0, sizeof *e);
+}
+static void closure_prune_reset(void) {
+    for (int i = 0; i < CLOSURE_PRUNE_SLOTS; i++) closure_prune_memo_drop(&g_closure_prune[i]);
+    g_closure_prune_made = false;
+}
+/* A top-level request has ended: an entry whose literal only the memo
+ * holds now can never be hit again, and would pin that request's text. */
+static void closure_prune_sweep(void) {
+    if (!g_closure_prune_made) return;
+    g_closure_prune_made = false;
+    for (int i = 0; i < CLOSURE_PRUNE_SLOTS; i++) {
+        closure_prune_memo_t* e = &g_closure_prune[i];
+        if (!e->mentioned) continue;
+        if (e->epoch != ray_sym_epoch() || ray_atomic_load(&e->body[0]->rc) <= 1) closure_prune_memo_drop(e);
+    }
+}
+
+/* The mentioned symbols of the literal whose statements are `body`, borrowed
+ * from the memo (*owned false) or owned by the caller (*owned true); NULL when
+ * the walk fails. */
+static ray_t* closure_prune_mentioned(ray_t* body, bool* dynamic, bool* owned) {
+    *owned = false;
+    ray_t** bn = (ray_t**)ray_data(body);
+    uint64_t epoch = ray_sym_epoch();
+    bool keep = body->len >= 1 && body->len <= CLOSURE_PRUNE_MAX_BODY;
+    closure_prune_memo_t* e = keep ? &g_closure_prune[((uintptr_t)bn[0] >> 4) % CLOSURE_PRUNE_SLOTS] : NULL;
+    if (e && e->mentioned && e->epoch == epoch && e->nbody == body->len) {
+        bool same = true;
+        for (int64_t k = 0; k < body->len && same; k++) same = e->body[k] == bn[k];
+        if (same) { *dynamic = e->dynamic; return e->mentioned; }
+    }
+    int64_t weight = 0;
+    ray_t* m = ray_closure_mentioned_syms(body, dynamic, &weight);
+    if (!m) return NULL;
+    if (!e || weight > RAY_CLOSURE_TMPL_MAX_BYTES) { *owned = true; return m; }
+    closure_prune_memo_drop(e);
+    for (int64_t k = 0; k < body->len; k++) { ray_retain(bn[k]); e->body[k] = bn[k]; }
+    e->nbody = body->len;
+    e->mentioned = m;
+    e->dynamic = *dynamic;
+    e->epoch = epoch;
+    g_closure_prune_made = true;
+    return m;
+}
+
+static ray_t* closure_prune_unread(ray_t* closure, ray_t** caprows, ray_t* body) {
+    ray_t* keys = ray_dict_keys(closure);
+    ray_t* vals = ray_dict_vals(closure);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST || keys->len != vals->len) return closure;
+    bool dynamic = false, owned = false;
+    ray_t* m = closure_prune_mentioned(body, &dynamic, &owned);
+    if (!m) return closure;
+    if (dynamic) { if (owned) ray_release(m); return closure; }
+    const int64_t* ms = (const int64_t*)ray_data(m);
+    int64_t n = keys->len, kept = 0, nm = m->len;
+    uint8_t keep[256];
+    if (n > (int64_t)sizeof keep) { if (owned) ray_release(m); return closure; }
+    /* the captures' keys are W64 (ray_env_capture_locals_rows) */
+    const int64_t* ks = (keys->attrs & RAY_SYM_W_MASK) == RAY_SYM_W64 ? (const int64_t*)ray_data(keys) : NULL;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t id = ks ? ks[i] : ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);
+        uint8_t k = 0;
+        for (int64_t j = 0; j < nm; j++) k |= ms[j] == id;
+        keep[i] = k;
+        kept += k;
+    }
+    if (owned) ray_release(m);
+    if (kept == n) return closure;
+    ray_t* fl = *caprows;
+    if (fl && (fl->type != RAY_U8 || fl->len != n)) return closure;
+    ray_t* nk = kept ? ray_sym_vec_new(RAY_SYM_W64, kept) : NULL;
+    ray_t* nv = kept ? ray_list_new((int32_t)kept) : NULL;
+    ray_t* nf = kept && fl ? ray_vec_new(RAY_U8, kept) : NULL;
+    if (kept && (!nk || RAY_IS_ERR(nk) || !nv || RAY_IS_ERR(nv) || (fl && (!nf || RAY_IS_ERR(nf))))) {
+        if (nk && !RAY_IS_ERR(nk)) ray_release(nk); else if (nk) ray_error_free(nk);
+        if (nv && !RAY_IS_ERR(nv)) ray_release(nv); else if (nv) ray_error_free(nv);
+        if (nf && !RAY_IS_ERR(nf)) ray_release(nf); else if (nf) ray_error_free(nf);
+        return closure;   /* out of memory: every capture, as before */
+    }
+    if (nk) nk->len = 0;
+    if (nf) nf->len = 0;
+    bool any_flag = false;
+    for (int64_t i = 0; i < n && kept; i++) {
+        if (!keep[i]) continue;
+        ((int64_t*)ray_data(nk))[nk->len++] = ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);
+        nv = ray_list_append(nv, ((ray_t**)ray_data(vals))[i]);
+        if (!nv || RAY_IS_ERR(nv)) {
+            ray_release(nk); if (nf) ray_release(nf);
+            if (nv) ray_error_free(nv);
+            return closure;
+        }
+        if (nf) { uint8_t r = ((uint8_t*)ray_data(fl))[i]; ((uint8_t*)ray_data(nf))[nf->len++] = r; any_flag |= r != 0; }
+    }
+    ray_t* out = kept ? ray_dict_new(nk, nv) : NULL;   /* consumes both */
+    if (kept && (!out || RAY_IS_ERR(out))) { if (nf) ray_release(nf); return closure; }
+    ray_release(closure);
+    if (fl) { ray_release(fl); *caprows = any_flag ? nf : NULL; if (nf && !any_flag) ray_release(nf); }
+    return out;
+}
+
 ray_t* ray_fn(ray_t** args, int64_t n) {
     if (n < 2) return ray_error("domain", "fn: expected at least 2 args (params body), got %lld", (long long)n);
     /* args[0] = param vector (list of name symbols), args[1..n-1] = body exprs */
@@ -6010,6 +6145,12 @@ ray_t* ray_fn(ray_t** args, int64_t n) {
         LAMBDA_NFO(lambda) = NULL;
     }
     LAMBDA_DBG(lambda) = NULL;
+    /* Only the captures the body can reach, as a compiled template captures
+     * (compile_fn_template_at): a local the body never names, with no eval
+     * or resolve in it, is no capture, and a lambda that reaches none is no
+     * closure, as the same literal compiled is (#2750).  A lambda made in
+     * a query is query text, read by the query's rules: as it was. */
+    if (closure && !capq) closure = closure_prune_unread(closure, &LAMBDA_CAPROWS(lambda), body);
     LAMBDA_CLOSURE(lambda) = closure;
     if (closure) ray_closure_note();
     else if (!capq) ray_closure_note_text(body);

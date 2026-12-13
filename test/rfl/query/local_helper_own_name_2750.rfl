@@ -1,0 +1,42 @@
+;; a parameter or a let holding a helper answers as the helper's own name in
+;; a query: its body is written in place, not called once per row (#2750)
+(set U [10 20 30])
+(set V6 [1 2 3 4 5 6])
+(set h (fn [x] (+ x U)))
+(set h2 (fn [x] (+ x V6)))
+(set hd (fn [x] (* x 2)))
+(set t (table [v g] (list [300 100 200 5 7 9] [0 1 2 0 1 2])))
+;; a vector of another length is the length error the own name raises
+(select {r: (h v) from: t}) !- length
+((fn [L] (select {r: (L v) from: t})) h) !- length
+(do (let L h) (select {r: (L v) from: t})) !- length
+((fn [L] (select {r: (L v) from: t where: (> v 6)})) h) !- length
+;; one of the table's length is matched to the rows
+(at (select {r: (h2 v) from: t}) 'r) -- [301 102 203 9 12 15]
+((fn [L] (at (select {r: (L v) from: t}) 'r)) h2) -- [301 102 203 9 12 15]
+(do (let L h2) (at (select {r: (L v) from: t}) 'r)) -- [301 102 203 9 12 15]
+((fn [L] (at (select {r: (L v) from: t where: (> v 6)}) 'r)) h2) -- [301 102 203 12 15]
+;; a value that reads no row, beside an aggregate: one value
+((fn [L] (at (select {r: (L 5) s: (sum v) from: t}) 'r)) hd) -- [10]
+((fn [L] (at (select {r: (L 5) s: (sum v) from: t}) 'r)) hd) -- (at (select {r: (hd 5) s: (sum v) from: t}) 'r)
+;; update, as before
+((fn [L] (update {r: (L v) from: t})) h) !- length
+((fn [L] (at (update {r: (L v) from: t}) 'r)) h2) -- [301 102 203 9 12 15]
+;; a body the planner does not lower, whose vector is as long as the table,
+;; is evaluated once and read as written in place, as for the own name
+(set hu (fn [x] (+ x (til 6))))
+((fn [L] (at (select {r: (L v) from: t}) 'r)) hu) -- (at (select {r: (hu v) from: t}) 'r)
+(do (let L hu) (at (select {r: (L v) from: t}) 'r)) -- [300 101 202 8 11 14]
+(do (let L hu) (at (select {r: (L (sum v)) from: t where: (> v 6)}) 'r)) -- [616 617 618 620 621]
+;; whatever else the frame binds: a let before it, in the same do or an
+;; outer one
+(do (let A1 1) (let L (fn [x] (+ x U))) (select {r: (L (sum v)) from: t where: (> v 6)})) !- length
+(do (let A1 1) (do (let L (fn [x] (+ x V6))) (at (select {r: (L v) from: t by: g}) 'r))) -- (list [301 9] [102 12] [203 15])
+(do (let A1 1) (let L (fn [x] (count x))) (select {r: (L (sum v)) from: t by: g})) !- domain
+;; a lambda made by interpreted code captures only what its body names
+(do (let A1 1) (let f (fn [x] (+ x 1))) (f 2)) -- 3
+(do (let A1 5) (let f (fn [x] (+ x A1))) (f 2)) -- 7
+;; a column named like the local keeps the call, on every route (#2728)
+(set tL (table [v g L] (list [300 100 200 50 70 90] [0 1 2 0 1 2] [1 2 3 4 5 6])))
+(do (let L (fn [x] (+ x (til 6)))) (at (select {r: (L v) from: tL}) 'r)) -- (list [300 301 302 303 304 305] [100 101 102 103 104 105] [200 201 202 203 204 205] [50 51 52 53 54 55] [70 71 72 73 74 75] [90 91 92 93 94 95])
+(do (let L (fn [x] (+ x U))) (at (select {r: (L v) from: tL}) 'r)) -- (list [310 320 330] [110 120 130] [210 220 230] [60 70 80] [80 90 100] [100 110 120])

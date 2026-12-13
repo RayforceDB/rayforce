@@ -4767,6 +4767,32 @@ static bool query_zero_param_named_in(ray_t* fn, ray_t* tbl) {
     return false;
 }
 
+/* Is `lv`, a parameter's or a `let`'s value, a helper the query may read
+ * as written in place: a lambda, not trusted, that captures nothing its
+ * body can reach?  A lambda the tree walker makes in a frame captures
+ * every local of the frame, mentioned or not; one its body never names
+ * (no eval or resolve in it) changes nothing it reads (#2750). */
+__attribute__((noinline, cold))
+static bool query_local_helper(ray_t* lv) {
+    if (!lv || lv->type != RAY_LAMBDA || LAMBDA_TRUSTED(lv)) return false;
+    ray_t* clo = LAMBDA_CLOSURE(lv);
+    if (!clo) return true;
+    ray_t* keys = ray_dict_keys(clo);
+    if (!keys || keys->type != RAY_SYM) return false;
+    bool dynamic = false;
+    int64_t weight = 0;
+    ray_t* m = ray_closure_mentioned_syms(LAMBDA_BODY(lv), &dynamic, &weight);
+    if (!m) return false;
+    bool unread = !dynamic;
+    const int64_t* ms = (const int64_t*)ray_data(m);
+    for (int64_t i = 0; unread && i < keys->len; i++) {
+        int64_t id = ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);
+        for (int64_t j = 0; j < m->len && unread; j++) unread = ms[j] != id;
+    }
+    ray_release(m);
+    return unread;
+}
+
 /* The parameters of the named helper `fn`, its list not a symbol vector:
  * no parameters is the empty symbol vector, unless its body calls in or
  * not-in, when it is NULL and the call stays as written; any other list
@@ -5007,6 +5033,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * judged by the function it holds, as a global bound to it is
          * (#2503); not when the name is a global holding another function,
          * as quote, if or in, which the planner reads by name. */
+        ray_t* lv_helper = NULL;   /* a local read as the helper it holds (#2750) */
         if (head && head->type == -RAY_SYM && !(head->attrs & ATTR_QUOTED)) {
             if (cexpr_env_lookup(g, head->i64)) return NULL;
             if (RAY_UNLIKELY((n == 2 || n == 3) && concat_type_own_name(head->i64)) &&
@@ -5021,8 +5048,12 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
             }
             ray_t* lv = g->cexpr_helper_depth > 0 ? ray_env_get_lexical_local_callee(head->i64)
                                                   : ray_env_get_lexical_local(head->i64);
-            if (lv && !(g->cexpr_lit_depth > 0 && g->cexpr_helper_depth == 0 &&
-                        dag_lit_local_builtin(lv, head->i64)))
+            /* in the query's own text, a local holding a helper
+             * (query_local_helper) is that helper, written in place below
+             * as a global bound to it is (#2750) */
+            if (lv && g->cexpr_helper_depth == 0 && query_local_helper(lv)) lv_helper = lv;
+            if (lv && !lv_helper && !(g->cexpr_lit_depth > 0 && g->cexpr_helper_depth == 0 &&
+                                      dag_lit_local_builtin(lv, head->i64)))
                 return NULL;
         }
 
@@ -5100,7 +5131,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
              * and a captured name would resolve to a column or a global.
              * Not trusted (.sys.trust): restricted code calls one isolated
              * from the query, so it is always called. */
-            if (gv && gv->type == RAY_LAMBDA && !LAMBDA_CLOSURE(gv) && !LAMBDA_TRUSTED(gv)) {
+            if (gv && gv->type == RAY_LAMBDA && (!LAMBDA_CLOSURE(gv) || gv == lv_helper) && !LAMBDA_TRUSTED(gv)) {
                 ray_t* formals  = LAMBDA_PARAMS(gv);
                 ray_t* body_lst = QBODY(gv);
                 if (formals && formals->type != RAY_SYM) formals = query_named_params(gv, g->table);
@@ -11242,6 +11273,17 @@ static inline bool in_call_gate(int64_t id) {
     return ((in_call_gate_mask() >> ((uint64_t)id & 63)) & 1) &&
            ((__atomic_load_n(&g_env_callee_hi_mask, __ATOMIC_ACQUIRE) >> (((uint64_t)id >> 6) & 63)) & 1);
 }
+/* Is the name `id` a parameter or `let` of the query's frames holding a
+ * helper (a lambda that captures nothing, not trusted), which the query
+ * reads as that helper (#2750)?  Not when a column of `tbl` has the name:
+ * the call keeps its route, as compile_expr_dag_node keeps it (#2728).
+ * Asked only for a name whose frame bit in_local_names_mask sets. */
+__attribute__((noinline, cold))
+static bool in_call_local(int64_t id, ray_t* tbl) {
+    if (tbl && tbl->type == RAY_TABLE && ray_table_has_col(tbl, id)) return false;
+    ray_t* lv = ray_env_any_lexical_local() ? ray_env_get_lexical_local(id) : NULL;
+    return query_local_helper(lv);
+}
 /* Both: the heads the gates test, one bit a call. */
 static inline uint64_t in_head_gate_mask(void) {
     return __atomic_load_n(&g_env_head_mask, __ATOMIC_ACQUIRE) | in_local_names_mask();
@@ -11681,7 +11723,11 @@ static bool query_text_scan(ray_t* e, qt_ctx_t* c, int depth) {
             /* a call of three that may be in or not-in, and a named call
              * (#2062), which query_text_scan_in3 also asks after */
             if (n == 3 && ((in_atom_gate_mask() >> b) & 1)) return query_text_scan_in3(e, c, depth);
-            if (__builtin_expect(in_call_gate(h->i64), 0)) { qt_named(e, c); if (c->want & QT_PROJ_VEC) qt_saw(c, QT_PROJ_VEC); }
+            if (__builtin_expect(in_call_gate(h->i64), 0) ||
+                (((in_local_names_mask() >> b) & 1) && in_call_local(h->i64, c->tbl))) {
+                qt_named(e, c);
+                if (c->want & QT_PROJ_VEC) qt_saw(c, QT_PROJ_VEC);
+            }
         }
     } else if (h && h->type == RAY_LIST) {
         c->seen |= QT_LIST_CALL;
