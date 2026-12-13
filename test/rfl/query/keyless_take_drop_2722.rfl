@@ -1,0 +1,49 @@
+;; In a select without by:, take and drop of a column by a count that reads
+;; no row take from the whole (kept) column, as the direct call and update
+;; do, alone, beside an aggregate, beside a column and under where:; not
+;; each row's cell (#2722).  Under by: each group's rows, as before.
+(set TW (table [w x g] (list [1.0 2.5 3.0 0.5 1.5 2.0] [2.5 9.0 1.0 0.5 3.0 7.0] [0 0 1 1 2 2])))
+(set X (at TW 'x))
+(set W (at TW 'w))
+(set TK (select {from: TW where: (> x 1.0)}))
+(set XK (at TK 'x))
+(set hk (fn [a] (let y a) (* 0 y)))
+
+;; the issue's rows
+(at (select {r: (take x 6) from: TW}) 'r) -- X
+(at (select {r: (take x 3) from: TW}) 'r) -- [2.5 9.0 1.0]
+(at (select {r: (drop x 2) from: TW}) 'r) -- [1.0 0.5 3.0 7.0]
+(at (select {r: (take x 6) from: TW where: (> x 1.0)}) 'r) -- (take XK 6)
+(at (select {r: (+ (take x 6) (sum x)) from: TW}) 'r) -- (+ X (sum X))
+(at (select {r: (+ (drop x 2) (sum x)) from: TW}) 'r) -- (+ (drop X 2) (sum X))
+(at (select {r: (- (take x 6) (avg x)) from: TW where: (> x 1.0)}) 'r) -- (- (take XK 6) (avg XK))
+(at (select {r: (+ (take w 6) (first x)) a: x from: TW}) 'r) -- (+ W (first X))
+
+;; a negative count, a count past the rows, a count from an aggregate
+(at (select {r: (take x -2) from: TW}) 'r) -- [3.0 7.0]
+(at (select {r: (take x 8) from: TW}) 'r) -- (take X 8)
+(at (select {r: (drop x -2) from: TW}) 'r) -- (drop X -2)
+(at (select {r: (* (drop x 1) (count x)) from: TW}) 'r) -- (* (drop X 1) 6)
+(at (select {r: (+ (take x (count x)) (sum x)) from: TW}) 'r) -- (+ X (sum X))
+
+;; beside another output: as long as the rows, the column; any other
+;; length, the length error, as the direct call beside six rows
+(at (select {r: (take x 6) a: (hk x) from: TW}) 'r) -- X
+(at (select {r: (+ (take x 6) (hk x)) from: TW}) 'r) -- X
+(select {r: (take x 3) a: x from: TW}) !- length
+(select {r: (drop x 2) a: (hk x) from: TW}) !- length
+
+;; over no kept rows: drop gives no row, take as before
+(at (select {r: (drop x 2) from: TW where: (> x 100.0)}) 'r) -- (drop (take X 0) 2)
+(count (select {r: (take x 6) from: TW where: (> x 100.0)})) -- 0
+
+;; by: is each group's rows, update the direct call, as before
+(at (select {r: (take x 2) from: TW by: g}) 'r) -- (list [2.5 9.0] [1.0 0.5] [3.0 7.0])
+(at (update {r: (take x 6) from: TW}) 'r) -- X
+(at (update {r: (+ (take x 6) (sum x)) from: TW}) 'r) -- (+ X (sum X))
+
+;; take of a vector that reads no row is the collection once (#2534)
+(at (select {r: (take [7 7 3] 2) from: TW}) 'r) -- [7 7]
+
+(set TW 0)
+(set TK 0)
