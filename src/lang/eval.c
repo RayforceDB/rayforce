@@ -1193,6 +1193,22 @@ static __attribute__((noinline, cold)) ray_t* vm_window_sync_failed(ray_t* err, 
  * as an OP_SCOPE_EVAL window does, and the locals take back what it left in
  * them.  The result replaces the head in *top, its row flag in *top_rows,
  * and NULL is returned; or the error, owned, with *top cleared. */
+/* Does `fn` read names given at run time: eval, resolve (#2785)? */
+static inline bool vm_fn_reads_names(const ray_t* fn) {
+    if (fn->type == RAY_UNARY) return (void*)(uintptr_t)fn->i64 == (void*)ray_eval_builtin_fn;
+    return fn->type == RAY_VARY && (void*)(uintptr_t)fn->i64 == (void*)ray_resolve_fn;
+}
+
+/* The window (a constant of `fn`) the call opcode at `at` recorded for eval
+ * or resolve reached through a name (compile.c win_append), or NULL. */
+static __attribute__((noinline, cold)) ray_t* vm_call_window(ray_t* fn, int32_t at, ray_t** cpool) {
+    if (!fn || !LAMBDA_BC(fn)) return NULL;
+    int32_t idx = ray_bc_window(LAMBDA_BC(fn), at);
+    if (idx < 0 || idx >= ray_len(LAMBDA_CONSTS(fn))) return NULL;
+    ray_t* w = cpool[idx];
+    return w && w->type == RAY_I64 ? w : NULL;
+}
+
 static __attribute__((noinline, cold)) ray_t* vm_symhead_call(const uint8_t* ops, ray_t** cpool,
                                                               ray_t** slots, uint8_t* rows, ray_t* self,
                                                               int32_t at, ray_t** top, uint8_t* top_rows) {
@@ -7089,6 +7105,7 @@ static ray_t* vm_exec_rows(ray_t* lambda, ray_t** call_args, int64_t argc,
     ray_t *vm_err_obj = NULL;
     uint8_t cf_n = 0;     /* the general call's argument count (op_callf_n) */
     int32_t cf_at = 0;    /* and the offset of the call opcode it serves */
+    int32_t c1_at = 0;    /* the offset of the OP_CALL1 or OP_CALL1R running */
 
 #define DISPATCH() goto *dispatch[code[ip++]]
 #define PUSH(v)    do { if (vm.sp >= VM_STACK_SIZE) goto vm_error_limit; vm.rows[vm.sp] = 0; vm.ps[vm.sp++] = (v); } while(0)
@@ -7516,12 +7533,20 @@ op_call1r:
     if (RAY_UNLIKELY(!vm.ps[vm.sp - 2] || vm.ps[vm.sp - 2]->type != RAY_UNARY ||
                      RAY_IS_NULL(vm.ps[vm.sp - 1])))
         goto op_callf;
+    c1_at = ip - 1;
     ip++;
+    goto op_call1_run;
 op_call1:
+    c1_at = ip - 1;
+op_call1_run:
     /* The head was a unary builtin when the body compiled (OP_LOADB, or a
      * closure's OP_CALL1R); a name rebound since then to anything else
      * takes the general call. */
     if (RAY_UNLIKELY(vm.ps[vm.sp - 2]->type != RAY_UNARY)) { cf_n = 1; cf_at = ip - 1; goto op_callf_n; }
+    /* eval reached through a name (#2785): the general call, which opens
+     * the window the call site recorded */
+    if (RAY_UNLIKELY((void*)(uintptr_t)vm.ps[vm.sp - 2]->i64 == (void*)ray_eval_builtin_fn) &&
+        ray_bc_window(LAMBDA_BC(vm.fn), c1_at) >= 0) { cf_n = 1; cf_at = c1_at; goto op_callf_n; }
     if (RAY_UNLIKELY(ray_callprof_on())) goto op_call1_prof;
     VM_CALL1(vm_apply_unary(fn_obj, arg))
 
@@ -7737,6 +7762,21 @@ op_callf_n: {
         bool rowwise_done = false;   /* an element-wise builtin applied per row (#1594) */
         int32_t prof_frame = -1;
         if (RAY_UNLIKELY(ray_callprof_on())) prof_frame = ray_callprof_enter_vm(vm.fn, ip - 1);
+        /* eval or resolve reached through a name (#2785): the window of
+         * this frame's locals the call site recorded, as eval by its own
+         * name opens (OP_SCOPE_EVAL) */
+        ray_t *cwin = RAY_UNLIKELY(vm_fn_reads_names(fn_obj)) ? vm_call_window(vm.fn, cf_at, cpool) : NULL;
+        if (RAY_UNLIKELY(cwin != NULL)) {
+            if (ray_env_scope_bind((const int64_t*)ray_data(cwin), (int32_t)cwin->len,
+                                   &vm.ps[vm.fp], &vm.rows[vm.fp], vm.fn) != RAY_OK) {
+                for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]);
+                ray_release(fn_obj);
+                goto vm_error_limit;
+            }
+            /* not marked as an eval window: what lies below stays visible
+             * to the text, as it was with no window, so a lambda made in a
+             * form still reads that form's locals (#2785) */
+        }
         switch (fn_obj->type) {
         case RAY_UNARY:
             if (fn_is_restricted(fn_obj)) { for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]); result = ray_error("access", "restricted"); break; }
@@ -7861,6 +7901,20 @@ unary_done:
         }
         }
         if (RAY_UNLIKELY(prof_frame >= 0)) ray_callprof_exit(prof_frame);
+        if (RAY_UNLIKELY(cwin != NULL)) {
+            /* the window's names synced back into the slots, as
+             * OP_SCOPE_END does */
+            ray_t *before[256];
+            int64_t nsync = cwin->len < 256 ? cwin->len : 256;
+            for (int64_t i = 0; i < nsync; i++) before[i] = LOCAL(i);
+            ray_t *serr = ray_env_scope_sync((const int64_t*)ray_data(cwin), (int32_t)cwin->len, &vm.ps[vm.fp]);
+            if (RAY_UNLIKELY(serr != NULL)) {
+                if (result && !RAY_IS_ERR(result)) ray_release(result);
+                else if (result) ray_error_free(result);
+                result = serr;
+            }
+            for (int64_t i = 0; i < nsync; i++) if (LOCAL(i) != before[i]) LROWS(i) = 2;
+        }
         uint8_t result_rows = rowwise_done ? 1
             : fn_obj->type == RAY_LAMBDA ? vrows_from(lambda_rows)
             : fn_obj->type == RAY_BINARY ? (uint8_t)(lambda_rows == 1)

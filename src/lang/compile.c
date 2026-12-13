@@ -94,6 +94,14 @@ typedef struct {
     struct { int32_t ip; int64_t sym; } heads[16];
     int32_t  n_heads;
     ray_t   *heads_obj;
+    /* The calls eval or resolve may be reached through (any call of one
+     * argument or more whose head the compiler did not see is eval or
+     * resolve): the call opcode's offset and the window that call opens
+     * when it is one of them, kept after the call-head table
+     * (ray_bc_window, #2785).  I64 pairs. */
+    ray_t   *wins_obj;
+    ray_t   *win_syms;    /* the last such window, and its constant: shared */
+    int32_t  win_idx;     /* by the sites that see the same locals */
     ray_t   *deps;        /* when set (an I64 vector): every call head looked
                            * up at compile time and the builtin it named (0
                            * for anything else), the bindings the bytecode
@@ -136,6 +144,8 @@ static void compiler_destroy(compiler_t *c) {
     ray_release(c->code_obj);
     if (c->deps) { ray_release(c->deps); c->deps = NULL; }
     if (c->heads_obj) ray_release(c->heads_obj);
+    if (c->wins_obj) ray_release(c->wins_obj);
+    if (c->win_syms) ray_release(c->win_syms);
 }
 
 /* A call whose head is a name: the name against the call opcode at ip, for
@@ -159,6 +169,42 @@ static void head_append(compiler_t *c, int32_t ip, int64_t sym) {
     if (!nv || RAY_IS_ERR(nv)) { ray_error_free(nv); return; }
     c->heads_obj = nv;
     c->n_heads++;
+}
+
+static int64_t window_sym(compiler_t *c, int32_t i);
+static int32_t window_len(compiler_t *c, int32_t nsyms);
+static int32_t add_constant(compiler_t *c, ray_t *val);
+/* The call opcode at ip may call eval or resolve through a name that holds
+ * it when the body runs (#2785): record the window of this frame's locals
+ * that call opens then, as eval by its own name opens it (OP_SCOPE_EVAL).
+ * Optional, as the spans are: one that cannot be kept is dropped, and the
+ * call then sees no local, as before. */
+static void win_append(compiler_t *c, int32_t ip) {
+    if (c->n_locals <= 0) return;   /* no local to bind */
+    int32_t nsyms = window_len(c, c->n_locals);
+    bool same = c->win_syms && c->win_syms->len == nsyms;
+    for (int32_t i = 0; same && i < nsyms; i++) same = ((int64_t*)ray_data(c->win_syms))[i] == window_sym(c, i);
+    if (!same) {
+        ray_t *syms = ray_alloc((size_t)(nsyms > 0 ? nsyms : 1) * sizeof(int64_t));
+        if (!syms || RAY_IS_ERR(syms)) { if (syms) ray_error_free(syms); return; }
+        syms->type = RAY_I64;
+        syms->len = nsyms;
+        for (int32_t i = 0; i < nsyms; i++) ((int64_t*)ray_data(syms))[i] = window_sym(c, i);
+        int32_t idx = add_constant(c, syms);
+        if (c->error) { ray_release(syms); return; }
+        if (c->win_syms) ray_release(c->win_syms);
+        c->win_syms = syms;   /* the reference add_constant took is the pool's */
+        c->win_idx = idx;
+    }
+    if (!c->wins_obj) {
+        ray_t *v = ray_vec_new(RAY_I64, 0);
+        if (!v || RAY_IS_ERR(v)) { ray_error_free(v); return; }
+        c->wins_obj = v;
+    }
+    int64_t pair[2] = { (int64_t)ip, (int64_t)c->win_idx };
+    ray_t *nv = ray_vec_append_raw_unmarked(c->wins_obj, pair, 2);   /* an offset and an index, never a sentinel */
+    if (!nv || RAY_IS_ERR(nv)) { ray_error_free(nv); return; }
+    c->wins_obj = nv;
 }
 
 /* ── Debug info helpers ── */
@@ -1327,7 +1373,10 @@ static void compile_call(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n,
     if (fn && (fn->attrs & RAY_FN_SPECIAL_FORM)) {
         /* A mutator's target may be a computed symbol, not a literal mention
          * of the local. Its eval window must still expose the current frame. */
-        compile_dyn_form(c, ast, ray_fn_is_local_mutator(fn));
+        /* resolve reached through a global that holds it reads a name given
+         * at run time: the whole window, as by its own name (#2785) */
+        compile_dyn_form(c, ast, ray_fn_is_local_mutator(fn) ||
+                                 (void*)(uintptr_t)fn->i64 == (void*)ray_resolve_fn);
         return;
     }
 
@@ -1452,6 +1501,9 @@ static void compile_call(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n,
                      : RAY_BC_HEAD_LOCAL;
         head_append(c, c->code_len, head->i64 | (kind << 32));
     }
+    /* any other call may reach eval or resolve through what its head holds
+     * when it runs: the window it then opens (#2785) */
+    if (dyn_syms_idx < 0 && argc >= 1) win_append(c, c->code_len);
     emit_call_op(c, fn, baked, argc);
     if (dyn_syms_idx >= 0) {
         emit_const(c, dyn_syms_idx);
@@ -2278,7 +2330,11 @@ static bool compile_lambda_deps(ray_t *lambda, ray_t *capnames, bool dynamic_glo
     /* After the code, outside len: the count of call heads that are names,
      * then each one's call opcode offset and name (ray_bc_head_name). */
     int32_t n_heads = c.n_heads;   /* the inline ones, then heads_obj's */
-    ray_t *bc = ray_alloc((size_t)c.code_len + sizeof(int32_t) + (size_t)n_heads * BC_HEAD_SZ);
+    /* then the count of the calls' windows (ray_bc_window), and each one's
+     * call opcode offset and window constant */
+    int32_t n_wins = c.wins_obj ? (int32_t)(c.wins_obj->len / 2) : 0;
+    ray_t *bc = ray_alloc((size_t)c.code_len + sizeof(int32_t) + (size_t)n_heads * BC_HEAD_SZ +
+                          sizeof(int32_t) + (size_t)n_wins * 2 * sizeof(int32_t));
     if (!bc || RAY_IS_ERR(bc)) {   /* the spans are the compiler's until the lambda takes them (#1865) */
         ray_error_free(bc);
         if (c.dbg_obj) ray_release(c.dbg_obj);
@@ -2302,6 +2358,14 @@ static bool compile_lambda_deps(ray_t *lambda, ray_t *capnames, bool dynamic_glo
             }
             memcpy(t, &ip, sizeof(int32_t));
             memcpy(t + sizeof(int32_t), &sym, sizeof(int64_t));
+        }
+        memcpy(t, &n_wins, sizeof(int32_t));
+        t += sizeof(int32_t);
+        for (int32_t i = 0; i < n_wins; i++, t += 2 * sizeof(int32_t)) {
+            const int64_t *e = (const int64_t *)ray_data(c.wins_obj) + 2 * i;
+            int32_t ip = (int32_t)e[0], idx = (int32_t)e[1];
+            memcpy(t, &ip, sizeof(int32_t));
+            memcpy(t + sizeof(int32_t), &idx, sizeof(int32_t));
         }
     }
 
@@ -2363,6 +2427,29 @@ int64_t ray_bc_head(ray_t* bc, int32_t ip, int* kind) {
         }
     }
     return 0;
+}
+
+/* The window constant the call opcode at ip opens when it calls eval or
+ * resolve (win_append, #2785), or -1: from the table after the call-head
+ * table.  Read only when such a call runs. */
+int32_t ray_bc_window(ray_t* bc, int32_t ip) {
+    if (!bc) return -1;
+    const uint8_t* t = (const uint8_t*)ray_data(bc) + bc->len;
+    int32_t n;
+    memcpy(&n, t, sizeof(int32_t));
+    t += sizeof(int32_t) + (size_t)n * BC_HEAD_SZ;
+    memcpy(&n, t, sizeof(int32_t));
+    t += sizeof(int32_t);
+    for (int32_t i = 0; i < n; i++, t += 2 * sizeof(int32_t)) {
+        int32_t at;
+        memcpy(&at, t, sizeof(int32_t));
+        if (at == ip) {
+            int32_t idx;
+            memcpy(&idx, t + sizeof(int32_t), sizeof(int32_t));
+            return idx;
+        }
+    }
+    return -1;
 }
 
 ray_span_t ray_bc_dbg_get(ray_t* dbg, int32_t ip) {
