@@ -1085,6 +1085,19 @@ frame binds, a `let` before `L` in the same `do` or an outer one included
 the table named like the local keeps the call as before
 ([#2728](https://github.com/RayforceDB/rayforce/issues/2728)).
 
+Called in a lambda written in the query, at any depth, such a local is that
+helper too, and the lambda answers as it does calling the helper by its own
+name ([#2767](https://github.com/RayforceDB/rayforce/issues/2767)): with
+`L` holding `(fn [z] (fold + z))`, `((fn [x] (- x (L x))) i)` reads the
+whole column, as the lambda calling a global bound to the helper does,
+where the fold of one cell raised `type`; with `L` holding `(fn [z] 0 (sum z))` under
+`by:`, it reads each group's sum, where it read the whole table's; with `L`
+holding `(fn [z] (reverse z))`, `((fn [x] ((fn [w] (L w)) x)) v)` under
+`by:` reverses each group, where it reversed the whole column and split it.
+A helper's statement with an effect runs as often as the own name's. A
+name the lambda binds itself, as a parameter or a `let`, or one a lambda
+written around it binds, is its own, whatever a local of the query holds.
+
 In a query (`where:`, an output, `update` or `by:`) the direct call's
 value is then read by the query's own rules: a list mixing strings and
 symbols is a set of symbols to `in`, each string the symbol it spells
