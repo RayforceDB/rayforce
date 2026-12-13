@@ -1,0 +1,39 @@
+;; a computed vector reading a dotted global (my.U) is read after a clause
+;; that may set a name it is read through (my, my.U, my.a for my.a.b), as
+;; the plain global is (#2771, #2792)
+(set t (table [v g] (list [300 100 200 5 7 9] [0 1 0 1 0 1])))
+(set my (dict [U a] (list [6 5 4 3 2 1] (dict [b] (list [1 2 3 4 5 6])))))
+(set U [6 5 4 3 2 1])
+(set V6 [1 2 3 4 5 6])
+(set setm (fn [] (set my (dict [U a] (list [1 1 1 1 1 1] (dict [b] (list [9 9 9 9 9 9])))))))
+(set setu (fn [] (set U [1 1 1 1 1 1])))
+(set seta (fn [] (set my.a (dict [b] (list [9 9 9 9 9 9])))))
+(set setz (fn [] (set Z 1)))
+(set wm (fn [x] (do (setm) (> x 0))))
+(set wu (fn [x] (do (setu) (> x 0))))
+(set wa (fn [x] (do (seta) (> x 0))))
+(set wz (fn [x] (do (setz) (> x 0))))
+(at (select {r: (+ v (* 1 my.U)) from: t where: (wm v)}) 'r) -- [301 101 201 6 8 10]
+(set my (dict [U a] (list [6 5 4 3 2 1] (dict [b] (list [1 2 3 4 5 6])))))
+(at (select {r: (+ v (* 1 U)) from: t where: (wu v)}) 'r) -- [301 101 201 6 8 10]
+(set U [6 5 4 3 2 1])
+(set V6 [1 2 3 4 5 6])
+;; a write of a sibling the path is read through: my.a for my.a.b
+(at (select {r: (+ v (* 1 my.a.b)) from: t where: (wa v)}) 'r) -- [309 109 209 14 16 18]
+(set my (dict [U a] (list [6 5 4 3 2 1] (dict [b] (list [1 2 3 4 5 6])))))
+;; a write of another name leaves the vector read ahead
+(at (select {r: (+ v (* 1 my.a.b)) from: t where: (wz v)}) 'r) -- [301 102 203 9 12 15]
+;; declined, a member is still read per row, as the plain global is
+(at (select {a: (set my.a (dict [b] (list [9 9 9 9 9 9]))) r: (+ v my.U) from: t}) 'r) -- [306 105 204 8 9 10]
+(set my (dict [U a] (list [6 5 4 3 2 1] (dict [b] (list [1 2 3 4 5 6])))))
+(at (select {r: (+ v (* V6 my.U)) from: t where: (wm v)}) 'r) -- [301 102 203 9 12 15]
+(set my (dict [U a] (list [6 5 4 3 2 1] (dict [b] (list [1 2 3 4 5 6])))))
+;; a path whose first segment an output or a local binds walks that, not
+;; the global dict: read as before, a set of the global my aside (#2794)
+(set setm2 (fn [] (set my (dict [U a] (list [1 1 1 1 1 1] (dict [b] (list [9 9 9 9 9 9])))))))
+(select {my: (sum v) r: (+ v (reverse my.U)) from: t}) !- name
+(select {my: (sum v) r: (+ v (reverse my.a.b)) from: t}) !- name
+(at (select {s: (sum v) r: (+ v (* 1 my.U)) my: (sum v) from: t where: (do (setm2) (> v 0))}) 'r) -- [301 101 201 6 8 10]
+(set my (dict [U a] (list [6 5 4 3 2 1] (dict [b] (list [1 2 3 4 5 6])))))
+((fn [my] (at (select {r: (+ v (* 1 my.U)) from: t where: (do (setm2) (> v 0))}) 'r)) (dict [U] (list [2 2 2 2 2 2]))) -- [302 102 202 7 9 11]
+(set my (dict [U a] (list [6 5 4 3 2 1] (dict [b] (list [1 2 3 4 5 6])))))

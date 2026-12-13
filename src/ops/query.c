@@ -35591,20 +35591,35 @@ static int select_helper_free_col(ray_t* e, ray_t* ps, ray_t* tbl, ray_t* outs, 
 __attribute__((noinline, cold))
 static bool query_value_effect_free(ray_t* v);
 /* A set of names, or `any`: the names a query's clauses may set before an
- * output reads one, and the names an output reads ahead (#2772).  A dotted
- * name read (my.U) is not kept: `dotted` says one was, and the read is
- * left to the rules it had before (#2788 reads those). */
+ * output reads one, and the names an output reads ahead (#2772). */
 enum { FX_NAMES = 32 };
 typedef struct {
     int64_t n[FX_NAMES]; int k;
     bool any;
-    bool dotted;
 } fx_names_t;
 
 static void fx_add(fx_names_t* w, int64_t s) {
     for (int i = 0; i < w->k; i++) if (w->n[i] == s) return;
     if (w->k >= FX_NAMES) w->any = true;
     else w->n[w->k++] = s;
+}
+
+/* fx_add of `s` and, when it is dotted, of each name it is read through:
+ * my.U is my too, so a write of my meets a read of my.U, and a write of
+ * my.U or of a sibling my.a a read of my (#2792).  A prefix never interned
+ * is a name no text writes. */
+static void fx_add_name(fx_names_t* w, int64_t s) {
+    fx_add(w, s);
+    if (RAY_LIKELY(!ray_sym_is_dotted(s))) return;
+    ray_t* str = ray_sym_str(s);
+    if (!str) { w->any = true; return; }
+    const char* p = ray_str_ptr(str);
+    size_t n = ray_str_len(str);
+    for (size_t i = 1; i < n; i++) {
+        if (p[i] != '.') continue;
+        int64_t id = ray_sym_find(p, i);
+        if (id >= 0) fx_add(w, id);
+    }
 }
 
 /* The names `e`, a clause of the query's text, may set when it runs, into
@@ -35632,7 +35647,7 @@ static void select_clause_writes(ray_t* e, fx_names_t* w, int depth) {
         if (p == (const void*)ray_set_fn || p == (const void*)ray_let_fn) {
             /* a name written: its own; a computed one: any */
             if (e->len != 3 || !es[1] || es[1]->type != -RAY_SYM) { w->any = true; return; }
-            fx_add(w, es[1]->i64);
+            fx_add_name(w, es[1]->i64);
             select_clause_writes(es[2], w, depth + 1);
             return;
         }
@@ -35658,11 +35673,10 @@ static void select_clause_writes(ray_t* e, fx_names_t* w, int depth) {
  * through the call (#2772).  `writes`, when given, keeps the names the
  * clauses set across calls for one query: its `k` < 0 until asked. */
 static bool select_clauses_may_set(ray_t* vals, const fx_names_t* reads, fx_names_t* writes) {
-    if (!reads->any && !reads->dotted && reads->k == 0) return false;
+    if (!reads->any && reads->k == 0) return false;
     fx_names_t own;   /* its names are written as found: not cleared */
     own.k = -1;
     own.any = false;
-    own.dotted = false;
     fx_names_t* w = writes ? writes : &own;
     if (w->k < 0) {
         w->k = 0;
@@ -35671,8 +35685,7 @@ static bool select_clauses_may_set(ray_t* vals, const fx_names_t* reads, fx_name
             select_clause_writes(((ray_t**)ray_data(vals))[i], w, 0);
     }
     if (w->any) return true;
-    /* a dotted read: any effect, as #2772 read every effect */
-    if (reads->any || reads->dotted) return w->k > 0;
+    if (reads->any) return w->k > 0;
     for (int i = 0; i < w->k; i++)
         for (int j = 0; j < reads->k; j++)
             if (w->n[i] == reads->n[j]) return true;
@@ -35691,8 +35704,7 @@ static void select_helper_reads(ray_t* e, ray_t* ps, fx_names_t* r, int depth) {
         if (e->attrs & ATTR_QUOTED) return;
         for (int64_t j = 0; ps && ps->type == RAY_SYM && j < ps->len; j++)
             if (sym_cell_runtime_id(ps, j) == e->i64) return;
-        if (ray_sym_is_dotted(e->i64)) r->dotted = true;
-        else fx_add(r, e->i64);
+        fx_add_name(r, e->i64);
         return;
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return;
@@ -35720,9 +35732,9 @@ static ray_t* select_alias_helper_cols(ray_t* v, ray_t* tbl, ray_t* outs, ray_t*
     /* a global vector is read where the query is planned: only when no
      * clause can set it first, where the written form reads the new value */
     if (k == 2) {
-        /* a helper reading a dotted name declines on any write a clause
-         * makes, as #2772 read every effect (reads.dotted, #2792) */
-        fx_names_t reads = { .k = 0, .any = false, .dotted = false };
+        /* a dotted name the helper reads counts with each name it is read
+         * through: a write of my meets a read of my.U (#2792) */
+        fx_names_t reads = { .k = 0, .any = false };
         select_helper_reads(v, NULL, &reads, 0);
         if (select_clauses_may_set(vals, &reads, NULL)) return NULL;
     }
@@ -35812,7 +35824,7 @@ static bool select_vec_helper_written(ray_t* e, ray_t* x, ray_t* tbl, ray_t* key
         !select_helper_vec_elementwise(e, NULL, tbl, 0) || select_helper_free_col(e, NULL, tbl, keys, 0) != 2)
         return false;
     select_helper_reads(e, NULL, reads, 0);
-    return !reads->dotted;   /* a dotted read: left as before (#2788) */
+    return true;
 }
 
 /* Does the text `x`, written in an output, make the plan repeat forms
@@ -43902,22 +43914,24 @@ typedef struct {
     fx_names_t reads;               /* the names a value computed reads */
 } pv_ctx_t;
 
+static bool pv_dotted_head_bound(ray_t* e, const pv_ctx_t* c, int depth);
 /* The names `e`, a call about to be computed, reads as arguments (a global
- * or a let), which an effect of the query could set first, into `r`; a
- * quoted value, an inlined helper's global read where it was written in,
- * is any name. */
-static void pv_reads_names(ray_t* e, fx_names_t* r, int depth) {
+ * or a let), which an effect of the query could set first, into c->reads;
+ * a quoted value, an inlined helper's global read where it was written in,
+ * is any name.  A dotted name whose first segment an output or a local
+ * binds reads that, no global, and is not kept (#2794). */
+static void pv_reads_names(ray_t* e, pv_ctx_t* c, int depth) {
+    fx_names_t* r = &c->reads;
     if (!e || r->any || (e->attrs & ATTR_QUOTED)) return;
     if (depth > 32) { r->any = true; return; }
     if (e->type == -RAY_SYM) {
-        if (ray_sym_is_dotted(e->i64)) r->dotted = true;
-        else fx_add(r, e->i64);
+        if (!pv_dotted_head_bound(e, c, 0)) fx_add_name(r, e->i64);
         return;
     }
     if (e->type != RAY_LIST) return;
     if (select_is_quote_form(e)) { r->any = true; return; }
     for (int64_t i = 1; i < e->len; i++)
-        pv_reads_names(((ray_t**)ray_data(e))[i], r, depth + 1);
+        pv_reads_names(((ray_t**)ray_data(e))[i], c, depth + 1);
 }
 
 static bool pv_names_key(int64_t s, const pv_ctx_t* c);
@@ -43991,19 +44005,26 @@ static bool pv_row_free(ray_t* e, const pv_ctx_t* c, int depth) {
     return true;
 }
 
-/* `e`, which reads no row, evaluated once under the lets in scope: its
- * value when it is a vector as long as the table, else NULL (c->err set
- * when the evaluation ran out of memory or was cancelled). */
-/* Does `e` read a dotted name (my.U), unquoted? */
-static bool pv_reads_dotted(ray_t* e, int depth) {
+/* Does `e` read, unquoted, a dotted name whose first segment an output
+ * of the query or a lexical local names?  The path then walks that, not
+ * the global dict (#2794). */
+static bool pv_dotted_head_bound(ray_t* e, const pv_ctx_t* c, int depth) {
     if (!e || depth > 32 || (e->attrs & ATTR_QUOTED)) return false;
-    if (e->type == -RAY_SYM) return ray_sym_is_dotted(e->i64);
+    if (e->type == -RAY_SYM) {
+        if (RAY_LIKELY(!ray_sym_is_dotted(e->i64))) return false;
+        const int64_t* segs;
+        int n = ray_sym_segs(e->i64, &segs);
+        return n < 1 || pv_names_key(segs[0], c) || ray_env_has_lexical_local(segs[0]);
+    }
     if (e->type != RAY_LIST) return false;
     for (int64_t i = 0; i < e->len; i++)
-        if (pv_reads_dotted(((ray_t**)ray_data(e))[i], depth + 1)) return true;
+        if (pv_dotted_head_bound(((ray_t**)ray_data(e))[i], c, depth + 1)) return true;
     return false;
 }
 
+/* `e`, which reads no row, evaluated once under the lets in scope: its
+ * value when it is a vector as long as the table, else NULL (c->err set
+ * when the evaluation ran out of memory or was cancelled). */
 static ray_t* pv_value(ray_t* e, pv_ctx_t* c) {
     ray_t* x = e;
     if (c->n_let > 0) {
@@ -44026,12 +44047,10 @@ static ray_t* pv_value(ray_t* e, pv_ctx_t* c) {
         return NULL;
     }
     /* a lazy value (reverse, asc, desc of a vector): its vector (#2771);
-     * one reading a dotted name is left as before (#2788) */
+     * not of a dotted name whose first segment an output or a local
+     * binds, which the query reads as it did (#2794) */
     if (ray_is_lazy(v)) {
-        bool dotted = pv_reads_dotted(e, 0);
-        for (int i = 0; i < c->n_let && !dotted; i++)
-            dotted = c->let_free[i] && pv_reads_dotted(c->let_stmt[i], 0);
-        if (dotted) {
+        if (pv_dotted_head_bound(e, c, 0)) {
             ray_release(v);
             return NULL;
         }
@@ -44152,7 +44171,10 @@ static ray_t* pv_walk(ray_t* e, pv_ctx_t* c, int depth, bool top) {
         int64_t s = e->i64;
         if (top || (e->attrs & ATTR_QUOTED) || !ray_sym_is_dotted(s) || !pv_name_free(s, c)) { ray_retain(e); return e; }
         ray_t* v = pv_value(e, c);
-        if (v) { c->reads.dotted = true; return v; }
+        if (v) {
+            if (!pv_dotted_head_bound(e, c, 0)) fx_add_name(&c->reads, s);
+            return v;
+        }
         ray_retain(e);
         return e;
     }
@@ -44171,7 +44193,7 @@ static ray_t* pv_walk(ray_t* e, pv_ctx_t* c, int depth, bool top) {
         ray_t* v = pure ? pv_value(e, c) : NULL;
         if (v) {
             if (c->n_let > 0) c->reads.any = true;   /* a let's value: read as the let was bound */
-            else pv_reads_names(e, &c->reads, 0);
+            else pv_reads_names(e, c, 0);
             return v;
         }
         ray_retain(e);
@@ -44194,14 +44216,12 @@ static ray_t* select_fold_proj_vectors(ray_t* dict, ray_t* tbl) {
     fx_names_t writes;   /* what the clauses set, asked once */
     writes.k = -1;
     writes.any = false;
-    writes.dotted = false;
     for (int64_t i = 0; i < ray_dict_len(dict); i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         ray_t* e = ((ray_t**)ray_data(vals))[i];
         if (select_clause_key(rid, kid) || !e || (e->type != RAY_LIST && e->type != -RAY_SYM)) continue;
         c.reads.k = 0;   /* this output's reads */
         c.reads.any = false;
-        c.reads.dotted = false;
         ray_t* x = query_inline_helpers(e, tbl);
         if (!x || RAY_IS_ERR(x)) { if (engine) ray_release(engine); return x ? x : ray_error("oom", NULL); }
         ray_t* w = pv_walk(x, &c, 0, true);
@@ -44222,9 +44242,9 @@ static ray_t* select_fold_proj_vectors(ray_t* dict, ray_t* tbl) {
             continue;
         }
         /* computed here, before any clause runs: not when it reads a name
-         * a clause, or a helper it calls, may set first (#2771); one
-         * reading a dotted name is left as before (#2788) */
-        if (!c.reads.dotted && select_clauses_may_set(vals, &c.reads, &writes)) {
+         * a clause, or a helper it calls, may set first (#2771), a dotted
+         * name through any of its prefixes (#2792) */
+        if (select_clauses_may_set(vals, &c.reads, &writes)) {
             ray_release(w);
             continue;
         }
