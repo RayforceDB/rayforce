@@ -26,12 +26,12 @@
 (at (select {r: (myin n [1 2]) from: E}) 'r) -- (at (select {r: (in n [1 2]) from: E}) 'r)
 (at (select {r: (count (myin 2 n)) by: k from: E}) 'r) -- (at (select {r: (count (in 2 n)) by: k from: E}) 'r)
 
-;; as before: the alias alone, as a where: filter, and a name a function's
-;; parameter or a let binds to in
+;; as before: the alias alone and as a where: filter; a name a function's
+;; parameter or a let binds to in answers as the alias (#2723)
 (at (select {r: (myin (max n) n) from: t}) 'r) -- [true true true]
 (at (select {from: t where: (myin n [1 2])}) 'n) -- [1 2]
-((fn [f] (at (select {r: (f (max n) n) m: n from: t}) 'r)) in) -- [false false true]
-((fn [] (let f in) (at (select {r: (f (max n) n) n: n from: t}) 'r))) -- [false false true]
+((fn [f] (at (select {r: (f (max n) n) m: n from: t}) 'r)) in) -- [true true true]
+((fn [] (let f in) (at (select {r: (f (max n) n) n: n from: t}) 'r))) -- [true true true]
 
 ;; a column hides a global of the same name inside a query, so a global
 ;; alias named like a column of the table is not taken: the head is the
@@ -50,9 +50,9 @@
 (at (update {r: (s 'x n) from: u where: (> n 1)}) 'r) !- type
 (at (select {r: (g 7 n) from: u}) 'r) !- type
 ;; over a table without that column the alias is taken; a parameter of the
-;; name hides the column
+;; name hides the column, and answers as over a table without it (#2723)
 (at (select {r: (s 1 n) from: (table [n] (list [1 2 3]))}) 'r) -- [true true true]
-((fn [s] (at (select {r: (s 1 n) from: u}) 'r)) in) -- [true false false]
+((fn [s] (at (select {r: (s 1 n) from: u}) 'r)) in) -- [true true true]
 ;; in and not-in themselves are builtins, which a column of their name
 ;; does not hide as a call's head (#2072), as + is not hidden
 (set ui (table [in n] (list [1 2 3] [1 2 3])))
@@ -71,4 +71,5 @@
 ;; (#2072): each group's membership; one argument is in's arity error
 (at (select {r: (in 1 n) by: n from: ui}) 'r) -- [true false false]
 (at (select {r: (in 0) from: ui}) 'r) !- arity
-((fn [in] (at (select {r: (in 1 n) from: ui}) 'r)) in) -- [true false false]
+;; a parameter named in holding in: as the own name (#2723)
+((fn [in] (at (select {r: (in 1 n) from: ui}) 'r)) in) -- [true true true]
