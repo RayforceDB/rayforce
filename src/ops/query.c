@@ -42584,7 +42584,16 @@ static ray_t* fv_bind_ex(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work, un
     ray_t* engine = NULL;
     ray_t* err = NULL;
     upd_in_gate_t in_gate;   /* member by member: `atoms` is written before it is read */
-    in_gate.mask = uflags ? in_head_gate_mask() : 0; in_gate.no_in = -1; in_gate.no_call = NULL;
+    /* a local holding in or not-in is asked for under by: and where: only:
+     * a plain update reads it on its row route, as the own name answers
+     * there, and the scan would see the local and drop it */
+    bool upd_where = false;
+    if (uflags && !fc.by)
+        for (int64_t i = 0; i < nd && !upd_where; i++) upd_where = sym_cell_runtime_id(keys, i) == rid[1];
+    in_gate.mask = uflags ? (fc.by || upd_where ? in_head_gate_mask()
+                                                : __atomic_load_n(&g_env_head_mask, __ATOMIC_ACQUIRE))
+                          : 0;
+    in_gate.no_in = -1; in_gate.no_call = NULL;
     /* walked again after the twins: what the scan saw is known */
     in_gate.seen = (uint8_t)(in_flags & UPD_IN_BOTH); in_gate.natoms = 0;
     for (int64_t i = 0; i < nd && !err; i++) {
