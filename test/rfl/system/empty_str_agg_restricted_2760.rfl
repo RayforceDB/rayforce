@@ -1,0 +1,20 @@
+;; @requires: posix  (a server is started through a POSIX shell via .sys.exec)
+;; #2760: sum, avg and prod of the empty string are the direct call's
+;; value.  On a restricted server they answer so, and the aggregate's name
+;; rebound to a restricted builtin is refused, as any call of one is, and
+;; nothing runs.
+(.sys.exec "rm -rf /tmp/rftest_emptyagg; mkdir -p /tmp/rftest_emptyagg; true") -- 0
+(write "/tmp/rftest_emptyagg/boot.rfl" "(set t (table [v k] (list [1 2 3 4] [1 2 1 2])))\n(set E \"\")\n")
+(.sys.exec "test/serve.sh /tmp/rftest_emptyagg/s -U pw /tmp/rftest_emptyagg/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "/tmp/rftest_emptyagg/s/port")) ":u:pw"))))
+(set ask (fn [q] (try (do (.ipc.send h q) 'answered) (fn [e] (at e 'code)))))
+(at (.ipc.send h "(select {r: (avg \"\") from: t by: k})") 'r) -- [0Nf 0Nf]
+(at (.ipc.send h "(select {r: (sum E) from: t})") 'r) -- [""]
+;; the aggregate's name rebound to a restricted builtin
+(ask "(do ('let 'sum .sys.exec) (select {r: (sum \"touch /tmp/rftest_emptyagg/ran\") from: t}))") -- 'access
+(ask "(do ('let 'avg .sys.exec) (select {r: (avg \"touch /tmp/rftest_emptyagg/ran\") from: t by: k}))") -- 'access
+;; none ran
+(.sys.exec "test ! -e /tmp/rftest_emptyagg/ran") -- 0
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_emptyagg/s") -- 0
+(.sys.exec "rm -rf /tmp/rftest_emptyagg; true") -- 0
