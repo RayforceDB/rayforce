@@ -3577,15 +3577,31 @@ void ray_query_named_own(ray_t* fn, int64_t sym) {
 }
 
 /* Which of them the head `sym`, holding the function `fn` (dag_head_fn),
- * calls under the builtin's own name; DNB_NONE for any other.  An alias is
- * left to the evaluator, which answers it as the direct call: lowered, an
- * alias of concat or substr in an if's arm would raise as their own names
- * do.  None of them has a place in the lowering tables (RAY_FNQ_LOWER), so
- * a builtin that has one is answered at once. */
+ * calls under the builtin's own name; DNB_NONE for any other.  A global
+ * alias is asked of dag_alias_builtin, and answers as the own name (#2740).
+ * None of them has a place in the lowering tables (RAY_FNQ_LOWER), so a
+ * builtin that has one is answered at once. */
 static inline __attribute__((always_inline)) int dag_named_builtin(ray_t* fn, int64_t sym) {
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || (fn->aux[15] & RAY_FNQ_LOWER)) return DNB_NONE;
     int k = dnb_of_fn(fn);
     return sym == g_dnb_own[k] ? k : DNB_NONE;
+}
+
+/* The one of them a global alias `sym` holds, `fn` (dag_head_fn, no frame
+ * binding the name): DNB_NONE for the own name (dag_named_builtin answers
+ * it), a dotted path, a name a column of `tbl` hides, and any other
+ * function. */
+static __attribute__((noinline)) int dag_alias_builtin(ray_t* fn, int64_t sym, ray_t* tbl) {
+    if (fn->type < RAY_UNARY || fn->type > RAY_VARY || (fn->aux[15] & RAY_FNQ_LOWER)) return DNB_NONE;
+    int k = dnb_of_fn(fn);
+    /* concat stays the evaluator's: its own name of operands that read no
+     * row is too (query_literal_whole_call), and lowered an alias would
+     * raise in an if's arm where the own name answers.  So does as: in a
+     * where: filter its own name's count of a cast atom is not the direct
+     * call's (#2742) */
+    if (!k || k == DNB_CONCAT || k == DNB_AS || sym == g_dnb_own[k] || ray_sym_is_dotted(sym) || member_col_hides(tbl, sym) ||
+        ray_env_get_global(sym) != fn) return DNB_NONE;
+    return k;
 }
 
 static int const_str_expr_len(ray_t* expr, size_t* out_len) {
@@ -5171,6 +5187,12 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
         bool hframed;
         ray_t* hfn = dag_head_fn_framed(fn_sym, &hframed);
         int dnb = dag_named_builtin(hfn, fn_sym);
+        /* a global alias of one of them is lowered as its own name is
+         * (#2740), with the guards of the lowering tables' aliases: no
+         * frame binds the name, it is no dotted path, and no column of
+         * the table hides it */
+        bool dnb_alias = false;
+        if (RAY_UNLIKELY(!dnb) && hfn && !hframed) dnb_alias = (dnb = dag_alias_builtin(hfn, fn_sym, g->table)) != 0;
 
         if (dnb == DNB_XBAR) {
             if (n != 3) return NULL;
@@ -5203,6 +5225,10 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
             int8_t bucket_type = dag_operand_type(g, bucket);
             if (RAY_IS_PARTED(bucket_type)) bucket_type = (int8_t)RAY_PARTED_BASETYPE(bucket_type);
             if (col_t == RAY_TIMESPAN || bucket_type == RAY_TIMESPAN) return NULL;
+            /* a float through an alias stays the evaluator's: the lowered
+             * float xbar is not the direct call's (#2744) */
+            if (RAY_UNLIKELY(dnb_alias) && (col_t == RAY_F64 || col_t == RAY_F32 ||
+                                            bucket_type == RAY_F64 || bucket_type == RAY_F32)) return NULL;
             /* The pairs ray_xbar_fn buckets: a number by a number, a
              * temporal value by an integer or a temporal.  Any other (a
              * symbol, a string, a date bucket on a number) is its type
@@ -54379,6 +54405,7 @@ static ray_t** select_owned_rw(select_owned_t* own, int64_t cap) {
     return own->rw;
 }
 
+
 static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
                               select_owned_t* own);
 
@@ -61704,7 +61731,8 @@ by_dict_done:
                         if (nearest_query_owned)  ray_free_raw(nearest_query_owned);
                         ray_graph_free(g); ray_release(tbl);
                         scratch_free(colops_hdr);
-                        scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("length", "select: output column length %lld does not match %lld", (long long)col_len, (long long)out_len);
+                        scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv);
+                        return ray_error("length", "select: output column length %lld does not match %lld", (long long)col_len, (long long)out_len);
                     }
                     /* Later projections see this one: bind it in the table
                      * the remaining expressions are evaluated over, in place

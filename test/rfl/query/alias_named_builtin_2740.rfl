@@ -1,0 +1,33 @@
+;; A global alias of xbar, trunc, fill, substr, replace or within is
+;; lowered as its own name is, so it answers as the own name: beside an
+;; aggregate a call that reads no row is one value, where the alias was
+;; read row by row (#2740).
+(set T (table [w x g] (list [1 2 3 1 2 3] [3 1 4 1 5 9] [0 0 1 1 2 2])))
+(set GW within) (set GX xbar) (set GS substr) (set GR replace)
+(at (select {o: (within 2 (list 1 3)) n: (sum x) from: T}) 'o) -- [true]
+(at (select {o: (GW 2 (list 1 3)) n: (sum x) from: T}) 'o) -- [true]
+(at (select {o: (GX 2 7) n: (sum x) from: T}) 'o) -- (at (select {o: (xbar 2 7) n: (sum x) from: T}) 'o)
+(at (select {o: (GS "abcd" 1 2) n: (sum x) from: T}) 'o) -- ["ab"]
+(at (select {o: (GR "abcd" "b" "x") n: (sum x) from: T}) 'o) -- ["axcd"]
+;; a call that reads the rows answers as before, through the alias too
+(at (select {o: (GW x (list 1 3)) from: T}) 'o) -- (at (select {o: (within x (list 1 3)) from: T}) 'o)
+(at (select {o: (GX 2 x) from: T by: g}) 'o) -- (at (select {o: (xbar 2 x) from: T by: g}) 'o)
+;; a column named like the alias hides it, as for the lowered builtins
+(set TA (table [x GW] (list [1 2 3] [7 8 9])))
+(select {o: (GW 2 (list 1 3)) n: (sum x) from: TA}) !- type
+;; an alias of concat stays the evaluator's: in an if's arm it answers as
+;; the own name
+(set GC concat)
+(at (select {o: (if (> x 3) (GC [1] [2]) 0) from: T}) 'o) -- (at (select {o: (if (> x 3) (concat [1] [2]) 0) from: T}) 'o)
+;; an alias of as stays the evaluator's too: in a where: filter it keeps
+;; the direct call's count of the cast, 1 (#2742)
+(set GA as)
+(count (select {from: T where: (== (count (GA 'F64 7)) 1)})) -- 6
+;; an alias of substr or replace in an if whose other arm is a number is
+;; the type error the own name and the direct call raise
+(at (select {o: (if (> x 3) (substr "abcd" 1 2) 0) from: T}) 'o) !- type
+(at (select {o: (if (> x 3) (GS "abcd" 1 2) 0) from: T}) 'o) !- type
+;; xbar of a float through an alias stays the evaluator's, the direct call's
+;; value, where the lowered own name's float remainder differs (#2744)
+(set TF (table [f] (list (list 0.3 0.7 1.1 2.9 0.1 0.6))))
+(at (select {o: (GX 0.5 f) from: TF}) 'o) -- (xbar 0.5 (at TF 'f))
