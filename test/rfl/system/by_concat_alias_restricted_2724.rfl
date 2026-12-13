@@ -1,0 +1,21 @@
+;; @requires: posix  (a server is started through a POSIX shell via .sys.exec)
+;; #2724: under by:, concat called by a name that holds it answers as concat
+;; by its own name.  On a restricted server it answers there, and a request
+;; that rebinds the alias to a restricted builtin is refused, as any call of
+;; one is.
+(.sys.exec "rm -rf /tmp/rftest_bca; mkdir -p /tmp/rftest_bca; true") -- 0
+(write "/tmp/rftest_bca/boot.rfl" "(set T (table [g x w] (list [1 1 1 2 2 2] [1 2 3 1 2 3] [1 1 1 3 3 3])))\n(set GC concat)\n")
+(.sys.exec "test/serve.sh /tmp/rftest_bca/s -U pw /tmp/rftest_bca/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "/tmp/rftest_bca/s/port")) ":u:pw"))))
+(set ask (fn [q] (try (do (.ipc.send h q) 'answered) (fn [e] (at e 'code)))))
+(at (.ipc.send h "(select {s: (sum (GC x w)) from: T by: g})") 's) -- [9 15]
+(at (.ipc.send h "(select {s: (avg (GC x w)) from: T by: g where: (> x 1)})") 's) -- [1.75 2.75]
+(at (.ipc.send h "(do (let L concat) (select {s: (count (L x w)) from: T by: g}))") 's) -- [6 6]
+;; the alias rebound to a restricted builtin, by a quoted let head and by eval
+(ask "(do ('let 'GC .sys.exec) (select {s: (count (GC \"touch /tmp/rftest_bca/ran\")) from: T by: g}))") -- 'access
+(ask "(do (eval (parse \"(let GC .sys.exec)\")) (select {s: (sum (concat x (count (GC 'x)))) from: T by: g}))") -- 'access
+;; none ran
+(.sys.exec "test ! -e /tmp/rftest_bca/ran") -- 0
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_bca/s") -- 0
+(.sys.exec "rm -rf /tmp/rftest_bca; true") -- 0
