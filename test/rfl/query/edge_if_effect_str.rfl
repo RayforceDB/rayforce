@@ -154,7 +154,10 @@ n -- 13
 (at (update {r: (last (if (at dd 'a) (do (set n (+ n 1)) "abcd") "z")) from: t}) 'r) -- ["d" "d" "d" "d"]
 (at (select {r: (first (if true (if dd.a (do (set n (+ n 1)) "abcd") "y") "z")) c: v from: t}) 'r) -- ["a" "a" "a" "a"]
 (at (update {r: (first (if true (if dd.a (do (set n (+ n 1)) "abcd") "y") "z")) from: t}) 'r) -- ["a" "a" "a" "a"]
+;; an inner if that gives a string is an arm that gives one (#2787); a
+;; member of a global dict reads as a plain global holding it (#2786)
 (at (update {r: (first (if true (if dd.a "abcd" "y") "z")) from: t}) 'r) -- ["a" "a" "a" "a"]
+(at (update {r: (first (if true (if GT "abcd" "y") "z")) from: t}) 'r) -- ["a" "a" "a" "a"]
 n -- 19
 ;; a test through a helper, get, value or key, or and/or: as before in both
 ;; (only a literal, a name holding an atom, an aggregate of a column, and
