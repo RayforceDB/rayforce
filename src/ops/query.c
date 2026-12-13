@@ -47535,6 +47535,9 @@ typedef struct {
     ray_t* seen;    /* I64 pairs: a helper, and what its arguments may be */
     int body;       /* the bodies the walk is in: 0, the output's own text */
     bool mixed, oom;
+    bool made;      /* a collection of its own a builtin makes, (til 3), which
+                     * a group reads whole as written, or an if or a try in a
+                     * helper: the helper is not written in place (#2150) */
 } mix_walk_t;
 
 static int mix_of(const ray_t* v) { return v && !RAY_IS_ERR(v) && (ray_is_vec(v) || v->type == RAY_LIST) ? MIX_OWN : 0; }
@@ -47572,6 +47575,14 @@ static int mix_walk(ray_t* e, mix_walk_t* x, int64_t from) {
     uint64_t args = 0;
     bool built = f && f->type >= RAY_UNARY && f->type <= RAY_VARY, picks = built && (ray_is_cond_fn((const void*)(uintptr_t)f->i64) || query_lead_fn_is(f, (const void*)ray_try_fn));
     bool each = built && verb_each(f);
+    /* an if or a try in a helper: written in place it is read as the
+     * inliner reads it, a test of one value as its arm, where the same text
+     * written in the output is each group's; the helper is not written in
+     * place (#2150) */
+    if (picks && x->body) x->made = true;
+    /* so a cast in a helper: written in the output, (as 'F64 (+ x U)) is
+     * read whole in each group, where the helper matches U to the groups */
+    if (built && x->body && f->type == RAY_BINARY && (ray_binary_fn)(uintptr_t)f->i64 == ray_cast_fn) x->made = true;
     for (int64_t i = lets ? 2 : 1; i < e->len; i++) {
         int k = last = mix_walk(es[i], x, from);
         /* a collection in one operand, a group's value in another */
@@ -47603,18 +47614,24 @@ static int mix_walk(ray_t* e, mix_walk_t* x, int64_t from) {
     if (each && !x->body && (any & MIX_GROUP)) return MIX_GROUP;
     if (each || fn_reorders_rows(f) || picks) return any;
     /* what it makes: the group's, if it reads its value, else its own */
-    return any & MIX_GROUP ? MIX_GROUP : built && !(f->attrs & RAY_FN_AGGR) && (ray_unary_fn)(uintptr_t)f->i64 != ray_raise_fn ? MIX_OWN : 0;
+    if (any & MIX_GROUP) return MIX_GROUP;
+    if (built && !(f->attrs & RAY_FN_AGGR) && (ray_unary_fn)(uintptr_t)f->i64 != ray_raise_fn) {
+        x->made = true;
+        return MIX_OWN;
+    }
+    return 0;
 }
 
 /* Does the output's wrapper `rw` call a helper of that shape?  x->err is set
  * when out of memory. */
-static bool verb_mixes(ray_t* rw, verb_out_t* x, const int64_t* names, int nh) {
+static bool verb_mixes(ray_t* rw, verb_out_t* x, const int64_t* names, int nh, bool* made) {
     mix_walk_t w = { 0 };
     for (int i = 0; i < nh; i++) verb_push(&w.names, &w.oom, names[i], MIX_GROUP);
     (void)mix_walk(rw, &w, 0);
     if (w.oom && !x->err) x->err = ray_error("oom", NULL);
     if (w.names) ray_release(w.names);
     if (w.seen) ray_release(w.seen);
+    *made = w.made;
     return w.mixed;
 }
 
@@ -47821,7 +47838,38 @@ static __attribute__((noinline, cold)) ray_t* compound_by_group(ray_t* rw, ray_t
     if (!x.err && (!x.vals || RAY_IS_ERR(x.vals))) { x.err = x.vals ? x.vals : ray_error("oom", NULL); x.vals = NULL; }
     if (!x.err && (!x.later || RAY_IS_ERR(x.later) || !x.later_fn || RAY_IS_ERR(x.later_fn))) x.err = ray_error("oom", NULL);
     ray_t* w = x.err ? NULL : verb_split(rw, &x);
-    bool mixes = !x.err && (x.flags & VW_VECTOR) && verb_mixes(rw, &x, names, nh);
+    bool made = false;
+    bool mixes = !x.err && (x.flags & VW_VECTOR) && verb_mixes(rw, &x, names, nh, &made);
+    /* A helper that mixes a collection of its own with a group's value is
+     * written in place, its body as written in the output, which matches
+     * a vector as long as the groups to them and reads each group's value
+     * per group (#2150, the owner's option B): the helpers the planner
+     * writes in place, by the inliner, a free name of theirs the global it
+     * names.  One it does not write in place, and one whose collection a
+     * builtin makes, which a group reads whole as written, are read once
+     * over the groups as before. */
+    if (mixes && !made && query_expr_effect_free(rw)) {
+        int budget = 1024;
+        query_inline_scope_t scope = { .globals_for_source = true };
+        /* statements before a helper's value written in place as a do */
+        form_reads_begin();
+        ray_t* rw1 = query_lead_walk(rw, tbl, NULL, 0, 0, &budget, false, &scope);
+        budget = 1024;
+        ray_t* rw2 = rw1 && !RAY_IS_ERR(rw1) ? query_inline_walk(rw1, tbl, NULL, 0, 0, &budget, false, &scope)
+                                             : query_inline_walk(rw, tbl, NULL, 0, 0, &budget, false, &scope);
+        verb_drop(rw1);
+        if (rw2 && !RAY_IS_ERR(rw2) && rw2 != rw && !query_expr_has_helper(rw2)) {
+            if (w) ray_release(w);
+            verb_drop(x.later);
+            verb_drop(x.later_fn);
+            verb_drop(x.names);
+            verb_drop(x.vals);
+            ray_t* v2 = compound_by_group(rw2, tbl, result, hbase, names, nh, n_groups);
+            ray_release(rw2);
+            return v2;
+        }
+        verb_drop(rw2);
+    }
     ray_t* v = x.err ? x.err : verb_logic_once(mixes ? rw : w, tbl, names, nh);
     if (w) ray_release(w);
     verb_drop(x.later);
