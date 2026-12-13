@@ -42,8 +42,8 @@
 (at (select {r: (+ v (* 1 V6)) from: t where: (do (set Z6 1) (> v 0))}) 'r) -- [301 102 203 9 12 15]
 (at (select {r: (+ v (reverse V6)) from: t where: (do (set Z6 1) (> v 0))}) 'r) -- [306 105 204 8 9 10]
 (select {s: (sum v) z: (set Z6 1) r: (hr1 s) from: t}) !- length
-;; a dotted read is left as before (#2788): read beside a set of its
-;; first segment as the query read it, folded or not
+;; a dotted read beside a set of its first segment: read in the order
+;; the plain global is (#2792)
 (set my (dict [U] (list [6 5 4 3 2 1])))
 (at (select {a: (set my (dict [U] (list [1 1 1 1 1 1]))) r: (+ v (reverse my.U)) from: t}) 'r) -- [301 101 201 6 8 10]
 (set my (dict [U] (list [6 5 4 3 2 1])))

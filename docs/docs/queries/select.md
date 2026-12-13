@@ -2522,7 +2522,10 @@ vector, or a global the helper reads, is read ahead only when no clause of
 the query can set a name it reads first: a `set` of another global, in
 `where:`, `by:` or an output, leaves it so, while a `set` of that name, or
 a call that may set any (a helper with an effect, a builtin that runs
-code), keeps the order the evaluator reads them in. A helper with several statements is not inlined;
+code), keeps the order the evaluator reads them in. A dotted name,
+`my.U`, counts with each name it is read through: a `set` of `my`, or of
+`my.a` for `my.a.b`, keeps that order too
+([#2792](https://github.com/RayforceDB/rayforce/issues/2792)). A helper with several statements is not inlined;
 one whose statements before its value bind nothing but a `let` of a pure
 expression and name no parameter is written in place as a `do` of its
 statements and answers as its body written in place, so under `by:`
