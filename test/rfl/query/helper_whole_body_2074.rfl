@@ -157,16 +157,16 @@ cnt -- 1
 (set he2x (fn [x] (set cnt (+ cnt (count (enlist x)))) (hi1 x)))
 (at (select {r: (he2x v) from: t}) 'r) -- (list [1 9] [2 9] [3 9])
 cnt -- 3
-;; a helper held by a parameter or a `let`: called as before, whatever
-;; globals are bound
+;; a helper held by a parameter or a `let`: that helper, written in place
+;; as its own name is, whatever globals are bound (#2753)
 (set wp (fn [hh] (at (select {r: (hh v) from: t}) 'r)))
-(wp (fn [x] 1 (concat x 9))) -- (list [1 9] [2 9] [3 9])
+(wp (fn [x] 1 (concat x 9))) -- [1 2 3 9]
 (set hh (fn [x] 2 (+ x 1)))
-(wp (fn [x] 1 (concat x 9))) -- (list [1 9] [2 9] [3 9])
+(wp (fn [x] 1 (concat x 9))) -- [1 2 3 9]
 (set hh 0)
-(wp (fn [x] 1 (concat x 9))) -- (list [1 9] [2 9] [3 9])
+(wp (fn [x] 1 (concat x 9))) -- [1 2 3 9]
 (set kk (fn [x] 5 (+ x 1)))
-((fn [] (let kk (fn [x] 1 (concat x 9))) (at (select {r: (kk v) from: t}) 'r))) -- (list [1 9] [2 9] [3 9])
+((fn [] (let kk (fn [x] 1 (concat x 9))) (at (select {r: (kk v) from: t}) 'r))) -- [1 2 3 9]
 ;; a by: key is written in place too (#2092): its helper runs once
 (set cnt 0)
 (count (select {n: (count v) from: t by: {k: (hp v)}})) -- 3

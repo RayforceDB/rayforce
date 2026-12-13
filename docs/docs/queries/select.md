@@ -670,9 +670,17 @@ row, took the `else` arm in every row and ran its effect once per row
 (at (select {r: (e v) from: t}) 'r)                  ; [2 3 4]; n is 1
 ```
 
-Only a helper bound to a global name is written so; one a parameter or a
-`let` holds is called as before. A helper whose body is one expression is
-another matter (below): so held, it answers as its own name. The call is left as written, and a
+A helper a parameter or a `let` holds, called in the query's own clauses,
+is written so too, as its own name is: with `L` bound to `h` above,
+`(L v)` is `[1 2 3 9]` and a statement with an effect runs once, where `L`
+was called once per row
+([#2753](https://github.com/RayforceDB/rayforce/issues/2753)). The `do` it is
+written in, and a `let` among its statements, are the builtins: a local or
+a global of those names does not change them. A local named like a builtin
+the helper's body calls still keeps the call
+([#2757](https://github.com/RayforceDB/rayforce/issues/2757)); a helper
+whose body is one expression so held answers as its own name too (below).
+The call is left as written, and a
 `select` calls the helper once per row while an `update` calls it once,
 when a statement binds a lambda or names a parameter (`(alter 'x set 0 7)`,
 `(let y x)`), when a `let` binds a parameter's name or a column's (written

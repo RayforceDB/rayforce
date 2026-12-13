@@ -39,6 +39,13 @@
 ((fn [] (let g (fn [z] (sum z))) (at (select {r: ((fn [x] (- x (g x))) i) from: Tk by: k}) 'r))) -- (list [-9 -8 -7] [-1 -1] [0])
 ((fn [g] (at (select {r: ((fn [x] (- x (g x))) i) from: Tk by: k}) 'r)) (fn [z] (sum z))) -- (list [-9 -8 -7] [-1 -1] [0])
 ((fn [] (let g (fn [z] (fold + z))) (at (update {r: ((fn [x] (- x (g x))) i) from: Tk where: (> i 1)}) 'r))) -- [-18 0Nl -17 0Nl -16 -12]
+;; with a statement with an effect, the lambda is written in place and the
+;; local's helper with it, as with a global helper: the statement runs once
+;; (#2753)
 (set C 0)
 ((fn [] (let g (fn [z] (sum z))) (at (select {r: ((fn [x] (set C (+ C 1)) (- x (g x))) i) from: Tk by: k}) 'r))) -- (list [-9 -8 -7] [-1 -1] [0])
-C -- 3
+C -- 1
+(set gS (fn [z] (sum z)))
+(set C 0)
+(at (select {r: ((fn [x] (set C (+ C 1)) (- x (gS x))) i) from: Tk by: k}) 'r) -- (list [-9 -8 -7] [-1 -1] [0])
+C -- 1
