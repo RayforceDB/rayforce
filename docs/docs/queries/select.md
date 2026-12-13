@@ -193,7 +193,15 @@ with `within` bound to a function of the user's, `where: (within x [2 3])`
 keeps the rows that function picks, and with `within` bound to `==`,
 `(within s ['a 'b])` raises `length` over a longer column in a `where:`, an
 output and an `update`, as the direct call does, where the range test ran
-before ([#2157](https://github.com/RayforceDB/rayforce/issues/2157)).
+before ([#2157](https://github.com/RayforceDB/rayforce/issues/2157)). A
+global alias of one of them other than `concat` and `as` is lowered as its own name
+is, and answers as it: beside an aggregate `(GX 2 7)` with `GX` bound to
+`xbar` is one value, as `(xbar 2 7)` is, where it was one value per row, and in an `if` whose other arm is a
+number `substr` and `replace` so called raise `type` as the own name does.
+An alias of `concat` or `as`, and of `xbar` with a float operand
+([#2744](https://github.com/RayforceDB/rayforce/issues/2744)), is called
+by the evaluator, as before
+([#2740](https://github.com/RayforceDB/rayforce/issues/2740)).
 
 Three rules follow from an alias being one value per group. Inside an
 aggregate's argument a name that is a source column is always the source
