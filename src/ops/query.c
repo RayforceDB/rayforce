@@ -2518,6 +2518,8 @@ enum { QH_DO = 1, QH_RUN, QH_IFCOL, QH_HA, QH_BY_KEY,
 #define QH_SPAN ((int64_t)1 << 24)
 _Static_assert((QH_GM + 1) * QH_SPAN <= RAY_SYM_PRIVATE_HI - RAY_SYM_PRIVATE_LO,
                "the hidden kinds' ranges stay inside the private ids");
+_Static_assert((QH_GM + 1) * QH_SPAN <= RAY_FIRST_HEAD_SLOT,
+               "the hidden kinds' ranges stay below first's private name (RAY_FIRST_HEAD_ID, #2718)");
 static inline int64_t query_hidden_id(int kind, int64_t k) {
     return ray_sym_private((int64_t)kind * QH_SPAN + (k & (QH_SPAN - 1)));
 }
@@ -44003,12 +44005,14 @@ static ray_t* str_agg_direct(int64_t id, ray_t* a, bool* raises) {
  * max, mode).  So it is one value whatever the rows, and no name the user
  * can bind, a column or a let of first, enlist or til included, is read
  * for it.  With `raises`, `v` is the direct call that raises, read whole
- * when the query runs, so the query raises its error.  `e` itself
- * (retained) when no such collection gives `v` (sum, avg and prod of a
- * string); NULL when out of memory. */
+ * when the query runs, so the query raises its error.  When no such
+ * collection gives `v` under the head (sum, avg and prod of a string), the
+ * head is first's private name over (enlist v) (#2718).  NULL when out of
+ * memory. */
 static ray_t* str_agg_one_value(ray_t* e, ray_t* v, bool count, bool raises) {
     ray_t** el = (ray_t**)ray_data(e);
     ray_t* arg = NULL;
+    bool priv = false;
     if (raises) {
         /* the direct call that raises, run when the query runs */
         ray_t* vf = ray_fn_core_unary("vector", RAY_FN_NONE, fv_vec_value_fn);
@@ -44034,14 +44038,21 @@ static ray_t* str_agg_one_value(ray_t* e, ray_t* v, bool count, bool raises) {
         bool ok = same && !RAY_IS_ERR(same) && same->type == -RAY_BOOL && same->b8;
         if (same) { if (RAY_IS_ERR(same)) ray_error_free(same); else ray_release(same); }
         if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
-        if (!ok) { ray_release(w); ray_retain(e); return e; }
+        /* no collection gives `v` under the head (sum, avg and prod of a
+         * string give the string itself): the head is first's private name
+         * (RAY_FIRST_HEAD_ID), which no program can spell, bind or shadow,
+         * and first of (enlist v) is `v` (#2718) */
+        priv = !ok;
         ray_t* vf = ray_fn_core_unary("vector", RAY_FN_NONE, fv_vec_value_fn);
         arg = builtin_call1(vf, w);
         ray_release(w);
         if (vf && !RAY_IS_ERR(vf)) ray_release(vf); else if (vf) ray_error_free(vf);
         if (!arg) return NULL;
     }
-    ray_t* out = builtin_call1(el[0], arg);
+    ray_t* head = priv ? ray_sym(RAY_FIRST_HEAD_ID) : el[0];
+    if (!head || RAY_IS_ERR(head)) { if (head) ray_error_free(head); ray_release(arg); return NULL; }
+    ray_t* out = builtin_call1(head, arg);
+    if (priv) ray_release(head);
     ray_release(arg);
     if (out) out->attrs = e->attrs;
     return out;
@@ -44139,7 +44150,7 @@ static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int* n, int dep
      * call's value, (first "ab") "a" and (max "ab") "ab", one value
      * whatever the rows: spread over them it was the string a row.  sum,
      * avg and prod of a string, whose direct call is the string itself,
-     * keep their route (str_agg_one_value) */
+     * read it under first's private name (str_agg_one_value, #2718) */
     if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && e->len == 2) {
         uint16_t op = resolve_agg_opcode(h->i64);
         /* count of a one-value if whose arms all give strings, an effect
@@ -44162,12 +44173,19 @@ static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int* n, int dep
             if (call) ray_error_free(call);
             if (fn && fn->type == RAY_UNARY) return ray_error("oom", NULL);
         }
-        /* first, last, min, max and mode; sum, avg, prod and the others
-         * keep their route (#2718), whatever the string, "" included */
-        if ((op == OP_FIRST || op == OP_LAST || op == OP_MIN || op == OP_MAX || op == OP_MODE) &&
+        /* first, last, min, max and mode; and sum, avg and prod of a
+         * string that is not empty, whose direct call is the string itself,
+         * under first's private name (str_agg_one_value, #2718).  Of "" they
+         * and the others keep their route */
+        bool whole = op == OP_SUM || op == OP_AVG || op == OP_PROD;
+        if ((op == OP_FIRST || op == OP_LAST || op == OP_MIN || op == OP_MAX || op == OP_MODE || whole) &&
             str_atom_agg_arg(el[1], tbl, outs)) {
             bool raises = false;
             ray_t* v = str_agg_direct(h->i64, el[1], &raises);
+            if (v && whole && (raises || v->type != -RAY_STR || ray_str_len(v) == 0)) {
+                ray_release(v);   /* "" and anything but a string: as before */
+                v = NULL;
+            }
             if (v) {
                 ray_t* out = str_agg_one_value(e, v, false, raises);
                 ray_release(v);

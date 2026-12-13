@@ -390,6 +390,17 @@ static inline int64_t elem_as_i64(ray_t* elem) {
     return elem->i64;
 }
 
+/* A private name (table/sym.h) the global lookup answers with the first
+ * builtin, bound nowhere: an aggregate head the query planner writes where
+ * no name a program can spell may be written (#2718).  No string names it,
+ * so no program can read, bind, shadow or list it, and no listing, count
+ * or snapshot of the globals holds it.  Its slot (RAY_FIRST_HEAD_SLOT) is
+ * far past the query planner's hidden names (QH_* kinds), as query.c
+ * asserts. */
+#define RAY_FIRST_HEAD_SLOT ((int64_t)64 << 24)
+#define RAY_FIRST_HEAD_ID (ray_sym_private(RAY_FIRST_HEAD_SLOT))
+void ray_env_set_first_head(ray_t* fn);
+
 /* Store a scalar result into a typed vector at position i.
  * Returns 0 on success, -1 if the element type doesn't match. */
 static inline int store_typed_elem(ray_t* vec, int64_t i, ray_t* elem) {

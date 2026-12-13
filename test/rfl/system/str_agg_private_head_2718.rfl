@@ -1,0 +1,45 @@
+;; @requires: posix  (servers are started through a POSIX shell via .sys.exec)
+;; #2718: sum, avg and prod of a string that is not empty read the string
+;; under first's private name, which no program can spell and no global
+;; holds.  Over IPC, on a restricted server, with the query log on, and
+;; after a journal snapshot is restored into a fresh process, they answer
+;; as the direct call; the log holds the text sent, and a request that
+;; rebinds sum to a restricted builtin is refused.
+(.sys.exec "rm -rf /tmp/rftest_s2718; mkdir -p /tmp/rftest_s2718; true") -- 0
+(write "/tmp/rftest_s2718/boot.rfl" "(set t (table [k v] (list ['a 'a 'b 'b 'b] [1 2 3 4 5])))\n(set S \"abcd\")\n")
+
+;; a plain server, journaled, its query log on
+(.sys.exec "test/serve.sh /tmp/rftest_s2718/p -Q 1 -l /tmp/rftest_s2718/j /tmp/rftest_s2718/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (trim (read "/tmp/rftest_s2718/p/port")))))
+(at (.ipc.send h "(select {n: (sum S) from: t})") 'n) -- ["abcd"]
+(at (.ipc.send h "(select {n: (avg \"abcd\") from: t by: k})") 'n) -- ["abcd" "abcd"]
+(at (.ipc.send h "(select {n: (prod S) from: t where: (> v 9)})") 'n) -- ["abcd"]
+(.ipc.send h "(set W \"xyz\")")
+(set q (.ipc.send h "(.sys.querylog)"))
+(in "(select {n: (sum S) from: t})" (at q 'query)) -- true
+(all (== (at q 'status) 'ok)) -- true
+(.ipc.send h "(.log.snapshot)")
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_s2718/p") -- 0
+(.sys.exec "test -s /tmp/rftest_s2718/j.qdb") -- 0
+
+;; a fresh process restored from the snapshot
+(.sys.exec "test/serve.sh /tmp/rftest_s2718/p2 -l /tmp/rftest_s2718/j") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (trim (read "/tmp/rftest_s2718/p2/port")))))
+(at (.ipc.send h "(select {n: (sum W) from: t})") 'n) -- ["xyz"]
+(at (.ipc.send h "(select {n: (avg W) from: t by: k})") 'n) -- ["xyz" "xyz"]
+(.ipc.send h "(count (env 0))") -- (.ipc.send h "(do (select {n: (sum W) from: t}) (count (env 0)))")
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_s2718/p2") -- 0
+
+;; a restricted server
+(.sys.exec "test/serve.sh --listen /tmp/rftest_s2718/u -U pw /tmp/rftest_s2718/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "/tmp/rftest_s2718/u/port")) ":u:pw"))))
+(set ask (fn [q] (try (do (.ipc.send h q) 'answered) (fn [e] (at e 'code)))))
+(at (.ipc.send h "(select {n: (sum S) from: t by: k})") 'n) -- ["abcd" "abcd"]
+(at (.ipc.send h "(do (let f prod) (select {n: (f \"ab\") from: t}))") 'n) -- ["ab"]
+(ask "(do ('let 'sum .sys.exec) (select {n: (sum \"touch /tmp/rftest_s2718/ran\") from: t}))") -- 'access
+(.sys.exec "test ! -e /tmp/rftest_s2718/ran") -- 0
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_s2718/u") -- 0
+(.sys.exec "rm -rf /tmp/rftest_s2718; true") -- 0

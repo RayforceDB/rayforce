@@ -2134,13 +2134,18 @@ such an aggregate gives the same value, a row each, as any of their calls
 does. When the direct call raises, the query raises the same error:
 `(first "")` is the `domain` error and `(med "z")` the `type` error.
 
-`sum`, `avg` and `prod` of a string keep the route they had
-([#2718](https://github.com/RayforceDB/rayforce/issues/2718)): the direct
-call gives the string itself, `(sum "abcd")` is `"abcd"`, while in a query
-it is the `type` error alone, under `where:` and under `by:`, and the
-string on each row beside a column and in `update`. The other aggregates
-(`med`, `var`, `dev`, `stddev`, `var_pop`, `all`, `any`) keep their route
-too, the empty string included: `(avg "")` is `0Nf` called directly and
+`sum`, `avg` and `prod` of a string that is not empty give the string
+itself, as the direct call does: `(sum "abcd")` is `"abcd"`, one value
+whatever the rows, alone, under `where:` and over no row, each group's under
+`by:`, beside an aggregate, and each row's beside a column and in `update`,
+by the same spellings of the string and of the aggregate
+([#2718](https://github.com/RayforceDB/rayforce/issues/2718)). No
+aggregate gives a string back from a collection under these three, so the
+query reads the string through a name of `first` that no program can write,
+bind or see: no global holds it, `(env)` does not list it, and a name `sum`
+or `first` rebound is the function it holds. Of the empty string they keep
+their route, and so do the other aggregates (`med`, `var`, `dev`,
+`stddev`, `var_pop`, `all`, `any`): `(avg "")` is `0Nf` called directly and
 the `type` error in a query, as before.
 
 ```clojure

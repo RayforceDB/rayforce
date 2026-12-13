@@ -4,7 +4,8 @@
 ;; rows, by every spelling, alone, under where:, over no row, beside a
 ;; column, under by:, and in update.  Until 2026-12 the string was one
 ;; value spread over the rows: count gave the row count and first the
-;; whole string.  sum, avg and prod keep that route (#2718).
+;; whole string.  sum, avg and prod of a string that is not empty give
+;; the string itself, as the direct call (#2718).
 (set t (table [k v] (list ['a 'a 'b 'b 'b] [1 2 3 4 5])))
 (set E (select {k: k v: v from: t where: (> v 9)}))
 (set S "abcd")
@@ -77,16 +78,50 @@
 (update {n: (last "") from: t}) !- domain
 (select {n: (med "z") from: t}) !- type
 
-;; sum, avg and prod of a string keep their route for now (#2718): the
-;; direct call gives the string; these lines move when that is fixed
-(select {n: (sum "abcd") from: t}) !- type
-(select {n: (avg S) from: t by: k}) !- type
-(select {n: (prod "abcd") from: t where: (> v 2)}) !- type
+;; sum, avg and prod of a string that is not empty are the string, as the
+;; direct call gives it: one value whatever the rows, alone, under where:,
+;; over no row, under by:, beside an aggregate, by every spelling (#2718)
+(at (select {n: (sum "abcd") from: t}) 'n) -- ["abcd"]
+(at (select {n: (avg S) from: t by: k}) 'n) -- ["abcd" "abcd"]
+(at (select {n: (prod "abcd") from: t where: (> v 2)}) 'n) -- ["abcd"]
+(at (select {n: (sum S) from: t where: (> v 9)}) 'n) -- ["abcd"]
+(at (select {n: (avg "a") from: t by: k where: (> v 1)}) 'n) -- ["a" "a"]
+(at (select {n: (prod S) s: (sum v) from: t}) 'n) -- ["abcd"]
+(at (select {n: (sum "abcd") from: t}) 'n) -- (enlist (sum "abcd"))
+(set GS sum)
+(at (select {n: (GS "abcd") from: t}) 'n) -- ["abcd"]
+(at (do (let f avg) (select {n: (f S) from: t by: k})) 'n) -- ["abcd" "abcd"]
+(at ((fn [x] (select {n: (prod x) from: t})) "abcd") 'n) -- ["abcd"]
+;; beside a column, in an if and in update: the string in every row, as before
 (at (select {n: (sum "abcd") v: v from: t}) 'n) -- ["abcd" "abcd" "abcd" "abcd" "abcd"]
-;; and so do the other aggregates, the empty string included
+(at (update {n: (avg "abcd") from: t by: k}) 'n) -- ["abcd" "abcd" "abcd" "abcd" "abcd"]
+;; of "" they keep their route, as do the other aggregates
+(select {n: (sum "") from: t}) !- type
 (select {n: (avg "") from: t}) !- type
 (select {n: (med "") from: t by: k}) !- type
-(at (update {n: (avg "abcd") from: t by: k}) 'n) -- ["abcd" "abcd" "abcd" "abcd" "abcd"]
+;; first's private name is no global: a name first, sum or avg rebound,
+;; before and after a query, is the function it holds
+(set Kf first)
+(set first (fn [x] 99))
+(at (select {n: (sum "abcd") from: t}) 'n) -- ["abcd"]
+(set first Kf)
+(set Ks sum)
+(set sum (fn [x] 42))
+(at (select {n: (sum "abcd") from: t}) 'n) -- [42 42 42 42 42]
+(set sum Ks)
+(at (select {n: (sum "abcd") from: t}) 'n) -- ["abcd"]
+;; it is listed nowhere: (env) holds the same names before and after
+(set nE 0)
+(set nE (count (env 0)))
+(select {n: (avg "abcd") from: t by: k})
+(count (env 0)) -- nE
+;; an error beside it is the error alone
+(try (select {r: (+ (sum "abcd") 'x) from: t}) (fn [e] (at e 'msg))) -- "cannot add str and sym"
+;; repeated, the queries keep no memory
+(times 20 (select {n: (sum "abcd") a: (avg S) from: t by: k}))
+(set _m (.mem.ts (do (times 20 (select {n: (sum "abcd") a: (avg S) from: t by: k})) 0)))
+(< (abs (at _m 'net-bytes)) 4096) -- true
+(set _m 0)
 
 ;; controls, as before: a string column reads its rows, a quoted symbol is
 ;; the row count, a number atom counts 1 and spreads under sum
