@@ -396,7 +396,14 @@ whole, such as `(til 2)`, is reordered as each group's direct call
 reorders it: `(reverse (+ (sum v) (til 2)))` reverses each group's
 vector. A helper whose verb reads a
 value made of its argument runs once per group, its effects included, and
-answers each group's direct call, so it raises where that raises. One
+answers each group's direct call, so it raises where that raises. So does
+one that reaches the verb any other way, given the group's value: through a
+`let`, a parameter, a list, `eval`, a `try` handler or a global it has just
+set, `(fn [x] (let r reverse) (r x))` and `(ap reverse (sum v))` with `ap`
+bound to `(fn [f x] (f x))` among them, where they reordered the groups'
+values ([#2261](https://github.com/RayforceDB/rayforce/issues/2261)). A
+column named like the helper's own local does not reach into its body, so
+it answers so beside such a column too. One
 shape of helper is still read once over the groups: one that hands an
 elementwise builtin, an `if` or a `try` a collection of its own (a literal,
 a global, or one it makes, such as `(til 3)`) beside the group's value. Over

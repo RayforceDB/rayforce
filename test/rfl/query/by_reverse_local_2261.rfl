@@ -1,0 +1,64 @@
+;; Under by:, reverse, asc and desc of a group's value in a helper give
+;; each group's own value, as the helper called for each group does, however
+;; the helper reaches the verb: a let, a parameter, a list, eval, a try
+;; handler, or a global it has just set (#2261).  Such a helper runs once a
+;; group, effects included, as update by: already runs it.
+(set t (table [v g] (list [1 2 3 4 5 6] [1 1 2 2 3 3])))
+(set G 0)
+(set hl (fn [x] (let r reverse) (r x)))
+(set ap (fn [f x] (f x)))
+(set hli (fn [x] ((at (list desc) 0) x)))
+(set hev (fn [x] (eval (list reverse x))))
+(set htr (fn [x] (try (raise 1) (fn [e] (reverse x)))))
+(set hg (fn [x] (set G x) (desc G)))
+(set hf (fn [x] (let r reverse) (first (r x))))
+(at (select {r: (hl (sum v)) from: t by: g}) 'r) -- [3 7 11]
+(at (select {r: (ap reverse (sum v)) from: t by: g}) 'r) -- [3 7 11]
+(at (select {r: (ap desc (first v)) from: t by: g where: (> v 1)}) 'r) -- [2 3 5]
+(at (select {r: (hli (sum v)) from: t by: g}) 'r) -- [3 7 11]
+(at (select {r: (hev (max v)) from: t by: g}) 'r) -- [2 4 6]
+(at (select {r: (htr (sum v)) from: t by: g where: (> v 1)}) 'r) -- [2 7 11]
+(at (select {r: (hg (sum v)) from: t by: g}) 'r) -- [3 7 11]
+(at (select {r: (hf (sum v)) s: (count v) from: t by: g}) 'r) -- [3 7 11]
+;; each the helper's own call for each group
+(at (select {r: (hl (sum v)) from: t by: g}) 'r) -- (map (fn [k] (hl (sum (at (select {from: t where: (== g k)}) 'v)))) [1 2 3])
+;; a helper with an effect runs once a group, as the direct call and
+;; update by: do
+(set cnt 0)
+(set he (fn [x] (set cnt (+ cnt 1)) (let r reverse) (r x)))
+(at (select {r: (he (sum v)) from: t by: g}) 'r) -- [3 7 11]
+cnt -- 3
+(set cnt 0)
+(at (update {r: (he (sum v)) from: t by: g}) 'r) -- [3 3 7 7 11 11]
+cnt -- 3
+;; an argument that reads no group's value is evaluated for each group,
+;; after the calls before it, as the direct call evaluates it
+(set G 0)
+(set hs (fn [x y] (set G (+ G 1)) (let r reverse) (+ (r x) y)))
+(at (select {s: (hs (sum v) G) from: t by: g}) 's) -- [3 8 13]
+G -- 3
+(set G 0)
+(map (fn [s] (hs s G)) [3 7 11]) -- [3 8 13]
+;; a let around the query reaches the helper's free name, as on the
+;; direct call
+(set hz (fn [x] (let r reverse) (+ (r x) z)))
+(do (let z 500) (at (select {s: (hz (sum v)) from: t by: g}) 's)) -- [503 507 511]
+(do (let z 500) (map hz [3 7 11])) -- [503 507 511]
+;; a lambda's parameter does not, on either
+((fn [z] (at (select {s: (hz (sum v)) from: t by: g}) 's)) 40) !- name
+((fn [z] (map hz [3 7 11])) 40) !- name
+;; a column named like the helper's local does not reach into the helper:
+;; each group's direct call, as with no such column
+(set tR (table [v g r] (list [1 2 3 4 5 6] [1 1 2 2 3 3] [9 8 7 6 5 4])))
+(at (select {s: (hl (sum v)) from: tR by: g}) 's) -- [3 7 11]
+(set tR 0)
+;; a helper that reorders nothing, and a verb by its own name, as before
+(set hn (fn [x] (let r neg) (r x)))
+(at (select {r: (hn (sum v)) from: t by: g}) 'r) -- [-3 -7 -11]
+(at (select {r: (reverse (sum v)) from: t by: g}) 'r) -- [3 7 11]
+;; repeated, the queries keep no memory
+(times 20 (select {r: (hl (sum v)) s: (hev (max v)) from: t by: g}))
+(set _m (.mem.ts (do (times 20 (select {r: (hl (sum v)) s: (hev (max v)) from: t by: g})) 0)))
+(< (abs (at _m 'net-bytes)) 4096) -- true
+(set _m 0)
+(set t 0)
