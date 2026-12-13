@@ -1,0 +1,22 @@
+;; #2793: binding a free vector must not capture an earlier output's path.
+(set t (table [v g] (list [300 100 200 400 500 600] [0 1 2 0 1 2])))
+(set my (dict ['X] (list [10 20 30])))
+(at (select {my: (dict ['X] (list [1 2])) r: (count my.X) from: t by: g}) 'r) -- [2 2 2]
+(at (select {from: t by: g my: (dict ['X] (list 5)) r: (first my.X)}) 'r) -- [5 5 5]
+(select {my: (sum v) r: (count my.X) from: t by: g}) !- domain
+;; A later output cannot shadow the global yet.
+(at (select {r: (count my.X) my: (dict ['X] (list [1 2])) from: t by: g}) 'r) -- [3 3 3]
+(at (select {r: (first my.X) my: (dict ['X] (list 5)) from: t by: g}) 'r) -- [10 10 10]
+;; Unequal groups distinguish the member's length from the group's row count.
+(set u (table [v g] (list [1 2 3 4] [0 0 0 1])))
+(at (select {my: (dict ['X] (list [1 2])) r: (count my.X) from: u by: g}) 'r) -- [2 2]
+(at (select {my: (dict ['X] (list [1 2 3 4])) r: (count my.X) from: u by: g}) 'r) -- [4 4]
+(at (select {my: (dict ['X] (list [1 2])) r: (count my.X) from: u by: [g v] where: (> v 1)}) 'r) -- [2 2 2]
+(at (select {r: (count v) from: u by: g}) 'r) -- [3 1]
+;; The member is not a vector indexed by source rows, even at matching length.
+(at (select {my: (dict ['X] (list [1 2])) r: (sum my.X) from: u by: g}) 'r) -- [3 3]
+(at (select {my: (dict ['X] (list [1 2 3 4])) r: (sum my.X) from: u by: g}) 'r) -- [10 10]
+(at (select {my: (dict ['X] (list [1 2])) r: (count (+ 1 my.X)) from: u by: g}) 'r) -- [2 2]
+(at (select {my: (dict ['X] (list [1 2])) r: (max my.X) from: u by: g}) 'r) -- [2 2]
+;; The parameter owns the dotted head even after a same-named output.
+((fn [my] (at (select {my: 0 r: (sum my.X) from: u by: g}) 'r)) (dict ['X] (list [10 20 30 40]))) -- [60 40]
