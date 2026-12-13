@@ -1916,7 +1916,9 @@ no value per row; under `by:` it is applied to each group's rows, so
 `1` in every group and `(count (list v v))` is `2`, as outside a query,
 also through a name bound to `list`. An `enlist` of a column is read as one
 value a row, with and without `by:`, so `(count (enlist v))` is each
-group's row count. `count` reads no value of its argument, but an error in
+group's row count, also through a name bound to `enlist`: with `ge`
+bound to it, `(count (ge v))` without `by:` had given `1`
+([#2735](https://github.com/RayforceDB/rayforce/issues/2735)). `count` reads no value of its argument, but an error in
 the argument is the query's, as it is for `sum`: with integers in `v`,
 `(count (ss v))` and `(count (upper v))` under `by:` raise `type`, and over
 five rows `(count (+ v [1 2]))` raises `length`. Until

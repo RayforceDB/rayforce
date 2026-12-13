@@ -1,0 +1,33 @@
+;; In a select without by:, enlist called through a global alias answers as
+;; enlist by its own name, a let and a parameter: an enlist of a column is
+;; read as one value a row, so (count (GE x)) is the row count (#2735, the
+;; rule select.md gives since #2318).  A column named like the alias keeps
+;; its route (#2728).
+(set T (table [g x w] (list [1 1 1 2 2 2] [1 2 3 1 2 3] [1 1 1 3 3 3])))
+(set GE enlist)
+
+;; the issue's rows
+(at (select {s: (count (GE x)) from: T}) 's) -- [6]
+(at (select {s: (count (GE x)) from: T}) 's) -- (at (select {s: (count (enlist x)) from: T}) 's)
+(at (select {s: (count (GE x)) from: T where: (> x 1)}) 's) -- [4]
+(at (select {s: (count (GE x)) from: T where: (> x 1)}) 's) -- (at (select {s: (count (enlist x)) from: T where: (> x 1)}) 's)
+
+;; more arguments, an inner call, a nested alias, beside another aggregate,
+;; over no rows
+(at (select {s: (count (GE x w)) from: T}) 's) -- [6]
+(at (select {s: (count (GE (+ x w))) from: T where: (> x 1)}) 's) -- [4]
+(at (select {s: (count (GE (GE x))) from: T}) 's) -- [6]
+(at (select {c: (count x) s: (count (GE x)) from: T}) 's) -- [6]
+(at (select {s: (count (GE x)) from: T where: (> x 9)}) 's) -- [0]
+(at (select {s: (sum (GE x)) from: T where: (> x 9)}) 's) -- [0]
+
+;; a let, a parameter and by:, as before
+(do (let L enlist) (at (select {s: (count (L x)) from: T}) 's)) -- [6]
+((fn [P] (at (select {s: (count (P x)) from: T where: (> x 1)}) 's)) enlist) -- [4]
+(at (select {s: (count (GE x)) from: T by: g}) 's) -- [3 3]
+(at (select {s: (GE x) from: T}) 's) -- (list [1] [2] [3] [1] [2] [3])
+
+;; a column named like the alias keeps its route (#2728)
+(set TC (table [g x GE] (list [1 1 1 2 2 2] [1 2 3 1 2 3] [7 8 9 7 8 9])))
+(try (select {s: (count (GE x)) from: TC}) (fn [e] (at e 'code))) -- 'type
+(do (let GE enlist) (at (select {s: (count (GE x)) from: TC}) 's)) -- [1]

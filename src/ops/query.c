@@ -13276,6 +13276,24 @@ static bool expr_is_enlist_call(ray_t* e, ray_t* tbl) {
     return fn && fn->type == RAY_VARY && (const void*)(uintptr_t)fn->i64 == (const void*)ray_enlist_fn;
 }
 
+/* Does `e` call enlist through a name that holds it (a global alias, a
+ * let, a parameter), which no column of `tbl` hides (#2728: such a
+ * column keeps its route)? */
+static bool expr_calls_enlist_alias(ray_t* e, ray_t* tbl) {
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (h && h->type == -RAY_SYM && !tbl_has_col(tbl, h->i64) && expr_is_enlist_call(e, tbl)) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++)
+        if (es[i] && es[i]->type == RAY_LIST && es[i]->len && expr_calls_enlist_alias(es[i], tbl)) return true;
+    return false;
+}
+/* Does `e` call enlist: by its own name, as before, or by any name that
+ * holds it, so a global alias answers as the own name (#2735)? */
+static bool expr_calls_enlist(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || e->len == 0) return false;
+    return expr_contains_call_named(e, "enlist", 6) || expr_calls_enlist_alias(e, tbl);
+}
+
 /* Does `e` call an alias of a builtin named as an output before it, a key
  * of elems[0 .. n)?  The fallback leaves such a helper as written. */
 static bool calls_hidden_alias(ray_t* e, ray_t** elems, int64_t n) {
@@ -30825,9 +30843,10 @@ static ray_t* eval_scalar_agg_outputs(ray_t** dict_elems, int64_t dict_n,
                     src = scalar_edge_src_whole(agg_src_expr, src_tbl, sn, spread);
                     if (src) src = scalar_edge_keep_rows(src, sn, sel);
                 }
-            } else if (!empty_whole && (edge || !expr_contains_call_named(agg_src_expr, "enlist", 6))) {
+            } else if (!empty_whole && (edge || !expr_calls_enlist(agg_src_expr, tbl))) {
                 /* enlist stays the per-row constructor it is in a query,
-                 * under by: too: (count (enlist x)) counts the rows */
+                 * under by: too: (count (enlist x)) counts the rows, by
+                 * any name that holds enlist (#2735) */
                 src = scalar_edge_src_whole(agg_src_expr, tbl, nrows, spread);
             }
             /* a `let`, or a `do` holding one, below a call (a helper's
