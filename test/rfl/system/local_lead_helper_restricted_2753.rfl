@@ -1,0 +1,22 @@
+;; @requires: posix  (a server is started through a POSIX shell via .sys.exec)
+;; #2753: a let or a parameter holding a helper with statements before its
+;; value is written in place with the do and let builtins themselves, never
+;; their names: a local named do or let, even one holding a restricted
+;; builtin, is not called by it.
+(.sys.exec "rm -rf /tmp/rftest_llh; mkdir -p /tmp/rftest_llh; true") -- 0
+(write "/tmp/rftest_llh/boot.rfl" "(set t (table [v] (list [1 2 3 4 5 6])))\n(set hc (fn [x] 1 (concat x 9)))\n(set hl (fn [x] (let y 2) (+ x y)))\n")
+(.sys.exec "test/serve.sh /tmp/rftest_llh/s -U pw /tmp/rftest_llh/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "/tmp/rftest_llh/s/port")) ":u:pw"))))
+(set ask (fn [q] (try (.ipc.send h q) (fn [e] (at e 'code)))))
+(ask "((fn [do L] (at (select {r: (L v) from: t}) 'r)) (fn [a b] 77) hc)") -- [1 2 3 4 5 6 9]
+(ask "(do (let do (fn [a b] 77)) (let L hc) (at (select {r: (L v) from: t}) 'r))") -- [1 2 3 4 5 6 9]
+(ask "((fn [let L] (at (select {r: (L v) from: t}) 'r)) (fn [a b] 77) hl)") -- [3 4 5 6 7 8]
+;; a local do holding .sys.exec is never what the written do calls
+(ask "(do (let do .sys.exec) (let L hc) (at (select {r: (L v) from: t}) 'r))") -- [1 2 3 4 5 6 9]
+(ask "((fn [do L] (at (select {r: (L v) from: t}) 'r)) .sys.exec hc)") -- [1 2 3 4 5 6 9]
+;; and calling it is still refused
+(ask "(do (let do .sys.exec) (do \"touch /tmp/rftest_llh/ran\"))") -- 'access
+(.sys.exec "test ! -e /tmp/rftest_llh/ran") -- 0
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_llh/s") -- 0
+(.sys.exec "rm -rf /tmp/rftest_llh; true") -- 0

@@ -8508,6 +8508,22 @@ static bool query_names_local(ray_t* e, int depth) {
     return false;
 }
 
+/* The do (or the let of a statement written `let`) a helper's statements
+ * are written in place with: its name, unless a local of the query's
+ * scope or a global of the user's binds the name, when the builtin's
+ * registered object (ray_registered_builtin) is written instead, which
+ * nothing the user binds can replace (#2753); hoist_head_kind_fn and
+ * hoist_is_head read both.  Owned. */
+static ray_t* lead_form_obj(bool let) {
+    const int64_t* lf = lead_form_ids();
+    int64_t id = lf[let ? LF_LET : LF_DO];
+    if (!query_local_hides(id) && !ray_env_has_lexical_local(id) && ray_env_global_builtin(id))
+        return ray_sym(id);
+    ray_t* f = ray_registered_builtin(let ? RAY_BI_LET : RAY_BI_DO);
+    if (f) ray_retain(f);
+    return f;
+}
+
 /* The call `out` kept as written: the names its body added are dropped */
 static ray_t* query_watch_keep(ray_t* out, const int64_t* snap, int nw) {
     if (nw) memcpy(g_watch_hits, snap, (size_t)nw * sizeof(int64_t));
@@ -8984,17 +9000,23 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
     bool named = false;
     if (es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) &&
         !query_head_col_hides_in(tbl, es[0]->i64, named_body) && !query_head_bound(es[0]->i64)) {
-        /* written as (do ...) only through a global: a parameter or `let`
-         * of the query's scope is left to the call (#2074) */
+        /* written as (do ...) through a global, and in the query's own
+         * text through a parameter or `let` of its scope that holds a
+         * lambda, which is that helper (#2753); a local holding anything
+         * else is left to the call (#2074) */
+        ray_t* lv = lead_walk && !named_body ? ray_env_get_lexical_local(es[0]->i64) : NULL;
+        bool lv_helper = lv && query_local_helper(lv);
         ray_t* fn = !lead_walk ? ray_env_get_head(es[0]->i64)
-                  : !named_body && ray_env_has_lexical_local(es[0]->i64) ? NULL
+                  : lv ? (lv_helper ? lv : NULL)
                   : ray_env_get_global(es[0]->i64);
         /* A closure's body reads its captures; inlined, those names would
          * resolve to columns or globals instead.  Never inline one, however
          * often it has been called (a closure compiles on its second call).
          * A trusted lambda never gets here: key_lambda_call_pure counts its
-         * call an effect, and no expression with an effect is expanded. */
-        if (fn && fn->type == RAY_LAMBDA && !LAMBDA_CLOSURE(fn)) {
+         * call an effect, and no expression with an effect is expanded.
+         * A local's closure whose body reads none of its captures is the
+         * helper it holds (query_local_helper). */
+        if (fn && fn->type == RAY_LAMBDA && (!LAMBDA_CLOSURE(fn) || (lv_helper && fn == lv))) {
             ray_t* bodies = QBODY(fn);
             if (bodies && bodies->type == RAY_LIST && bodies->len >= 1 &&
                 (bodies->len == 1 || (lead_walk && !LAMBDA_TRUSTED(fn) && !LAMBDA_CAPQ(fn)))) {
@@ -9171,7 +9193,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
     ray_t* value = expanded;
     if (inner && expanded->type == RAY_LIST && expanded->len > 1 && !(expanded->attrs & ATTR_QUOTED)) {
         ray_t* h0 = ((ray_t**)ray_data(expanded))[0];
-        if (h0 && h0->type == -RAY_SYM && h0->i64 == lf[LF_DO])
+        if (h0 && ((h0->type == -RAY_SYM && h0->i64 == lf[LF_DO]) || h0 == ray_registered_builtin(RAY_BI_DO)))
             value = ((ray_t**)ray_data(expanded))[expanded->len - 1];
     }
     /* a prior argument or value (#2092) */
@@ -9221,7 +9243,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
         }
         ray_t** sd = ray_data(seq);
         seq->len = 0;
-        ray_t* dosym = ray_sym(lf[LF_DO]);
+        ray_t* dosym = lead_form_obj(false);
         if (!dosym || RAY_IS_ERR(dosym)) {
             if (dosym) ray_error_free(dosym);
             g_plan_oom = true;
@@ -9240,9 +9262,20 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
                 l = x ? ray_list_new(3) : NULL;
                 if (l && RAY_IS_ERR(l)) { ray_error_free(l); l = NULL; }
                 if (x && !l) g_plan_oom = true;
+                /* the helper's own `let` by the builtin's object where a
+                 * name the user binds would capture it; an alias of it as
+                 * the helper wrote it */
+                bool own_let = le[0] && le[0]->type == -RAY_SYM && le[0]->i64 == lf[LF_LET];
+                ray_t* letobj = !l ? NULL : own_let ? lead_form_obj(true) : (ray_retain(le[0]), le[0]);
+                if (l && (!letobj || RAY_IS_ERR(letobj))) {
+                    if (letobj) ray_error_free(letobj);
+                    letobj = NULL;
+                    ray_release(l); l = NULL;
+                    g_plan_oom = true;
+                }
                 if (l) {
                     ray_t** ld = ray_data(l);
-                    ld[0] = le[0]; ray_retain(le[0]);
+                    ld[0] = letobj;
                     ld[1] = le[1]; ray_retain(le[1]);
                     ld[2] = x; x = NULL;
                     l->len = 3;
@@ -36511,6 +36544,11 @@ static inline __attribute__((always_inline)) int hoist_head_kind_fn(ray_t* e, ra
         epoch = ray_sym_epoch();
     }
     ray_t* h = ((ray_t**)ray_data(e))[0];
+    /* the do and let a helper's statements are written with (#2753) */
+    if (h && (h == ray_registered_builtin(RAY_BI_DO) || h == ray_registered_builtin(RAY_BI_LET))) {
+        *fnp = h;
+        return h == ray_registered_builtin(RAY_BI_DO) ? HK_DO : HK_LET;
+    }
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return HK_NONE;
     if (ray_env_has_lexical_local(h->i64)) return HK_NONE;
     ray_t* fn = ray_env_get_head(h->i64);
@@ -36594,6 +36632,9 @@ static bool do_in_helper_arg(ray_t* e, int depth, bool arg) {
 }
 
 static bool hoist_is_head(ray_t* h, const char* nm, size_t nl) {
+    /* the do and let a helper's statements are written with (#2753) */
+    if (h && h == ray_registered_builtin(RAY_BI_DO)) return nl == 2 && memcmp(nm, "do", 2) == 0;
+    if (h && h == ray_registered_builtin(RAY_BI_LET)) return nl == 3 && memcmp(nm, "let", 3) == 0;
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
     /* the few names asked, interned once per symbol epoch */
     enum { HC = 8 };
@@ -48478,9 +48519,25 @@ static bool lead_body_aggs_const(ray_t* e, int depth) {
     return false;
 }
 
+/* Is `b`, a helper's body, one query_write_lead_helpers writes in place:
+ * statements before its value, a value that calls such a helper, or one
+ * that aggregates a constant (#2552)? */
+static bool lead_body(ray_t* b, uint64_t mask, int depth) {
+    return b && b->type == RAY_LIST &&
+           (b->len > 1 ||
+            (b->len == 1 && query_calls_lead_helper(((ray_t**)ray_data(b))[0], mask, depth + 16, true)) ||
+            (b->len == 1 && lead_body_aggs_const(((ray_t**)ray_data(b))[0], 0)));
+}
+
 static bool query_head_is_lead(ray_t* h, uint64_t mask, int depth, bool in_body) {
     if (!h || (h->attrs & ATTR_QUOTED)) return false;
     if (h->type == -RAY_SYM) {
+        /* in the query's own text, a parameter or `let` holding such a
+         * helper is that helper (#2753) */
+        if (!in_body && RAY_UNLIKELY(ray_env_any_lexical_local())) {
+            ray_t* lv = ray_env_get_lexical_local(h->i64);
+            if (lv) return query_local_helper(lv) && lead_body(QBODY(lv), mask, depth);
+        }
         if (!((mask >> ((uint64_t)h->i64 & 63)) & 1) ||
             !((__atomic_load_n(&g_env_leads_mask2, __ATOMIC_ACQUIRE) >> (((uint64_t)h->i64 >> 6) & 63)) & 1))
             return false;
@@ -48495,13 +48552,7 @@ static bool query_head_is_lead(ray_t* h, uint64_t mask, int depth, bool in_body)
         if (m->id != h->i64 || m->gen != gen || gen == 0) {
             ray_t* fn = ray_env_get_global(h->i64);
             ray_t* b = fn && fn->type == RAY_LAMBDA && !LAMBDA_CLOSURE(fn) ? QBODY(fn) : NULL;
-            bool lead = b && b->type == RAY_LIST &&
-                        (b->len > 1 ||
-                         /* a helper whose value calls one */
-                         (b->len == 1 && query_calls_lead_helper(((ray_t**)ray_data(b))[0], mask, depth + 16, true)) ||
-                         /* or aggregates a constant (#2552) */
-                         (b->len == 1 && lead_body_aggs_const(((ray_t**)ray_data(b))[0], 0)));
-            *m = (lead_memo_t){ h->i64, gen, lead };
+            *m = (lead_memo_t){ h->i64, gen, lead_body(b, mask, depth) };
         }
         return m->lead && (in_body || !ray_env_has_lexical_local(h->i64));
     }

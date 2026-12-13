@@ -9184,6 +9184,7 @@ static void ray_register_builtins(void) {
     static const char* const registered_names[RAY_BI_N] = {
         [RAY_BI_ENLIST] = "enlist", [RAY_BI_COUNT] = "count", [RAY_BI_TAKE] = "take",
         [RAY_BI_FIRST] = "first", [RAY_BI_LAST] = "last", [RAY_BI_ADD] = "+",
+        [RAY_BI_DO] = "do", [RAY_BI_LET] = "let",
     };
     for (int i = 0; i < RAY_BI_N; i++) {
         ray_t* f = ray_env_get(ray_sym_intern(registered_names[i], strlen(registered_names[i])));

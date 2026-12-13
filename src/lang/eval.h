@@ -548,6 +548,7 @@ ray_t* ray_at_builtin(void);
  * global of that name is later bound to (#2553). */
 typedef enum {
     RAY_BI_ENLIST, RAY_BI_COUNT, RAY_BI_TAKE, RAY_BI_FIRST, RAY_BI_LAST, RAY_BI_ADD,
+    RAY_BI_DO, RAY_BI_LET,   /* a helper's statements written in place (#2753) */
     RAY_BI_N
 } ray_builtin_id_t;
 /* The registered builtin's object (borrowed); NULL before the builtins are
