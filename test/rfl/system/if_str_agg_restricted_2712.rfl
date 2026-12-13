@@ -1,0 +1,23 @@
+;; @requires: posix  (a server is started through a POSIX shell via .sys.exec)
+;; #2712: first, last and the other aggregates of a string an if gives are
+;; the direct call's value.  On a restricted server they answer so, and an
+;; arm that calls a restricted builtin, or an aggregate's name rebound to
+;; one, is refused, as any call of one is, and nothing runs.
+(.sys.exec "rm -rf /tmp/rftest_ifstr; mkdir -p /tmp/rftest_ifstr; true") -- 0
+(write "/tmp/rftest_ifstr/boot.rfl" "(set t (table [v k] (list [1 2 3 4] [1 2 1 2])))\n(set GT true)\n")
+(.sys.exec "test/serve.sh /tmp/rftest_ifstr/s -U pw /tmp/rftest_ifstr/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "/tmp/rftest_ifstr/s/port")) ":u:pw"))))
+(set ask (fn [q] (try (do (.ipc.send h q) 'answered) (fn [e] (at e 'code)))))
+(at (.ipc.send h "(select {r: (first (if GT \"abcd\" \"z\")) from: t by: k})") 'r) -- ["a" "a"]
+(at (.ipc.send h "(update {r: (last (if true \"abcd\" 0)) from: t})") 'r) -- ["d" "d" "d" "d"]
+(at (.ipc.send h "(select {r: (max (if GT \"abcd\" \"z\")) c: v from: t})") 'r) -- ["abcd" "abcd" "abcd" "abcd"]
+;; an arm that calls a restricted builtin
+(ask "(select {r: (first (if true (do (.sys.exec \"touch /tmp/rftest_ifstr/ran\") \"abcd\") \"z\")) from: t by: k})") -- 'access
+(ask "(update {r: (last (if GT (do (.sys.exec \"touch /tmp/rftest_ifstr/ran\") \"abcd\") \"z\")) from: t})") -- 'access
+;; the aggregate's name rebound to a restricted builtin
+(ask "(do ('let 'first .sys.exec) (select {r: (first (if true \"touch /tmp/rftest_ifstr/ran\" \"z\")) from: t}))") -- 'access
+;; none ran
+(.sys.exec "test ! -e /tmp/rftest_ifstr/ran") -- 0
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_ifstr/s") -- 0
+(.sys.exec "rm -rf /tmp/rftest_ifstr; true") -- 0
