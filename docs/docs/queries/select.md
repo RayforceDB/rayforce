@@ -403,18 +403,23 @@ set, `(fn [x] (let r reverse) (r x))` and `(ap reverse (sum v))` with `ap`
 bound to `(fn [f x] (f x))` among them, where they reordered the groups'
 values ([#2261](https://github.com/RayforceDB/rayforce/issues/2261)). A
 column named like the helper's own local does not reach into its body, so
-it answers so beside such a column too. One
-shape of helper is still read once over the groups: one that hands an
-elementwise builtin, an `if` or a `try` a collection of its own (a literal,
-a global, or one it makes, such as `(til 3)`) beside the group's value. Over
-groups 300, 100 and 200 `(fn [x] (reverse (+ x [10 20 30])))` gives
-`[230 120 310]`, where the same calls written in the output give
-`[310 120 230]`, and it raises `length` over another number of groups. What
-a builtin that is neither elementwise nor an aggregate gives counts as such
-a collection, one value too: `(fn [x] (+ (asc x) (at [10 20] 0)))` gives
-`[110 210 310]`. An output that calls such a helper is read that way whole,
-so `(+ (h (sum v)) (reverse (sum v)))` reorders the groups' values if `h` is
-one.
+it answers so beside such a column too. A
+helper that hands an elementwise builtin a vector of its own (a literal or a
+global) beside the group's value answers as its body written in the output:
+the vector is matched to the groups, and the verb gives each group's value.
+Over groups 300, 100 and 200 `(fn [x] (reverse (+ x [10 20 30])))` gives
+`[310 120 230]`, as the same calls written in the output do, and a vector of
+another length is the `length` error, as written
+([#2150](https://github.com/RayforceDB/rayforce/issues/2150)). The planner
+writes such a helper in place, its free names the globals they name, so a
+column of the same name does not capture one. A helper it does not write in
+place keeps its route, as before: read once over the groups, one with
+statements before its value, an `if`, a `try`, a cast or an effect in a
+`do`, one called beside a `let` of a name its body reads, and one whose
+collection a builtin makes, which a group reads whole as written,
+`(fn [x] (+ (asc x) (til 3)))` and `(fn [x] (+ (asc x) (at [10 20] 0)))`,
+which gives `[110 210 310]`; and a closure is each group's direct call
+([#2202](https://github.com/RayforceDB/rayforce/issues/2202)).
 
 A `where:` clause is applied first, so the verb only sees the surviving rows.
 The positions `where` returns count those rows, not the table's:
