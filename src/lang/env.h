@@ -358,6 +358,13 @@ static inline uint32_t ray_resolve_cache_slot(int64_t sym_id) {
 ray_t*    ray_env_get_compiled(int64_t sym_id);
 /* Mark the top scope frame as a compiled frame's `eval`/`resolve` window. */
 void      ray_env_mark_eval_window(void);
+/* A narrow window (#2757): link the window just bound to every slot's
+ * name; bind the names such windows left out, before a builtin reaches a
+ * binding by a name it is given at run time. */
+void      ray_env_window_link(const int64_t* full);
+void      ray_env_widen_windows(void);
+bool      ray_env_narrow_window_open(void);
+ray_t*    ray_env_capture_narrow(ray_t* closure, ray_t** caprows);
 ray_err_t ray_env_push_query_scope(void);
 void ray_env_pop_scope(void);
 /* Run code in isolation from the frames now on the stack: until the

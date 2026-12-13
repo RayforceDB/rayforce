@@ -42,6 +42,7 @@ n -- 1
 (do (let do (fn [a b] 77)) (let L h) (at (select {r: (L v) from: t}) 'r)) -- [1 2 3 9]
 (do (let do (fn [a b] 77)) (at (select {r: (h v) from: t}) 'r)) -- [1 2 3 9]
 ((fn [let L] (at (select {r: (L v) from: t}) 'r)) (fn [a b] 77) hl) -- [3 4 5]
-;; a local named like a builtin the helper's body calls keeps the call, as
-;; before (pinned, #2757): the text written in place would read that local
-((fn [concat L] (at (select {r: (L v) from: t}) 'r)) (fn [a b] 77) h) -- (list [1 9] [2 9] [3 9])
+;; a local of a compiled function named like a builtin the helper's body
+;; calls, which the query does not name, is not in its window: the helper
+;; answers as its own name (#2757)
+((fn [concat L] (at (select {r: (L v) from: t}) 'r)) (fn [a b] 77) h) -- [1 2 3 9]

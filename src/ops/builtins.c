@@ -689,6 +689,7 @@ ray_t* ray_read_value_fn(ray_t** args, int64_t n) {
  * Also accepts (resolve db tbl) for compat — just ignores db. */
 ray_t* ray_resolve_fn(ray_t** args, int64_t n) {
     if (n < 1) return ray_error("arity", "resolve expects at least 1 argument");
+    ray_env_widen_windows();   /* a name given at run time (#2757) */
 
     /* Evaluate all args */
     ray_t* tbl = NULL;

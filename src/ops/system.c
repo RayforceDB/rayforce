@@ -710,6 +710,9 @@ ray_t* ray_guid_fn(ray_t* n_arg) {
 
 /* (eval expr) -- evaluate a parsed expression */
 ray_t* ray_eval_builtin_fn(ray_t* x) {
+    /* the text reads names given at run time: a narrow window binds every
+     * local first (#2757) */
+    ray_env_widen_windows();
     return ray_eval(x);
 }
 

@@ -1945,6 +1945,9 @@ static ray_t* alter_target(ray_t** args, int64_t n,
 ray_t* ray_alter_fn(ray_t** args, int64_t n) {
     bool via_callee = ray_env_mutator_callee_take();   /* before anything else runs */
     if (n < 3) return ray_error("domain", "alter: expects at least 3 arguments (var, op, ...), got %lld", (long long)n);
+    /* its target is a name given at run time: a narrow window binds every
+     * local first (#2757) */
+    ray_env_widen_windows();
     /* First arg: evaluate to get the symbol */
     ray_t* name_sym = ray_eval(args[0]);
     if (!name_sym || RAY_IS_ERR(name_sym)) return name_sym ? name_sym : ray_error("type", "alter: variable name argument evaluated to null");
