@@ -35477,6 +35477,8 @@ typedef struct {
     bool           refs_row;     /* a source column read outside an aggregate */
     const int64_t* keys;         /* by: names — columns of the group result, not per-row reads */
     int            n_keys;
+    const int64_t* let_shadow;   /* names a let in scope binds: a dotted path on one is its (#2790) */
+    int            n_let_shadow;
 } select_alias_subst_ctx_t;
 
 static bool select_sym_in(int64_t sym, const int64_t* syms, int n) {
@@ -35831,6 +35833,63 @@ static bool pv_has_quote(ray_t* x, int depth) {
                                         : pv_has_quote_walk(x, depth, NULL) != 0;
 }
 
+/* The name a form `(let NAME ...)` binds, or -1. */
+static int64_t select_let_form_name(ray_t* e) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 3) return -1;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (!select_sym_is(el[0], "let", 3) || !el[1] || el[1]->type != -RAY_SYM || (el[1]->attrs & ATTR_QUOTED)) return -1;
+    return el[1]->i64;
+}
+static ray_t* select_alias_subst_list(ray_t* expr, select_alias_subst_ctx_t* c);
+
+/* A dotted name whose first segment an earlier output alias names, my.X
+ * beside the output my: that output's value walked, as a select without
+ * by:, the plain name and (at my 'X) read the output (#2790).  Written
+ * (L my) with L the lambda (fn [my] my.X) as an object, so the alias is
+ * substituted where its name is the argument and the evaluator walks the
+ * path over it, a member of a dict, the name error otherwise.  NULL when
+ * no alias names the segment; an error when out of memory.  Owned. */
+static ray_t* select_alias_dotted_walk(ray_t* expr, select_alias_subst_ctx_t* c) {
+    const int64_t* segs;
+    if (ray_sym_segs(expr->i64, &segs) < 2) return NULL;
+    int64_t head = segs[0];
+    for (int i = 0; i < c->n_shadow; i++) if (c->shadow[i] == head) return NULL;
+    for (int i = 0; i < c->n_let_shadow; i++) if (c->let_shadow[i] == head) return NULL;
+    /* a local of the scope the query runs in (a let or a parameter around
+     * it) is what the path reads, as without by: */
+    if (ray_env_has_lexical_local(head)) return NULL;
+    bool alias = false;
+    for (int i = c->n_alias - 1; i >= 0 && !alias; i--) alias = c->names[i] == head;
+    if (!alias) return NULL;
+    /* the lambda made by the fn form's own function, an object: no name
+     * the user can bind is read for it, and the walk does not enter it */
+    ray_t* ps = ray_sym_vec_new(RAY_SYM_W64, 1);
+    if (!ps || RAY_IS_ERR(ps)) { if (ps) ray_error_free(ps); return ray_error("oom", NULL); }
+    ray_write_sym(ray_data(ps), 0, (uint64_t)head, RAY_SYM, ps->attrs);
+    ps->len = 1;
+    ray_t* fa[2] = { ps, expr };
+    ray_t* lam = ray_fn(fa, 2);
+    ray_release(ps);
+    if (!lam || RAY_IS_ERR(lam) || lam->type != RAY_LAMBDA) {
+        if (lam && RAY_IS_ERR(lam)) return lam;
+        if (lam) ray_release(lam);
+        return ray_error("oom", NULL);
+    }
+    ray_t* call = ray_list_new(2);
+    ray_t* hs = call && !RAY_IS_ERR(call) ? ray_sym(head) : NULL;
+    if (!hs || RAY_IS_ERR(hs)) {
+        ray_release(lam);
+        if (call && RAY_IS_ERR(call)) ray_error_free(call); else if (call) ray_release(call);
+        if (hs && RAY_IS_ERR(hs)) ray_error_free(hs);
+        return ray_error("oom", NULL);
+    }
+    /* within the capacity the list was made with: no append fails */
+    call = ray_list_append(call, lam);
+    call = ray_list_append(call, hs);
+    ray_release(lam); ray_release(hs);
+    return call;
+}
+
 static ray_t* select_alias_subst(ray_t* expr, void* vctx) {
     select_alias_subst_ctx_t* c = (select_alias_subst_ctx_t*)vctx;
     if (!expr) return NULL;
@@ -35839,6 +35898,15 @@ static ray_t* select_alias_subst(ray_t* expr, void* vctx) {
             if (c->shadow[i] == expr->i64) { ray_retain(expr); return expr; }
         /* inside an aggregate's argument a source column is the source column */
         if (c->in_agg && tbl_has_col(c->tbl, expr->i64)) { ray_retain(expr); return expr; }
+        if (RAY_UNLIKELY(ray_sym_is_dotted(expr->i64)) && !(expr->attrs & ATTR_QUOTED)) {
+            ray_t* w = select_alias_dotted_walk(expr, c);
+            if (w) {
+                if (RAY_IS_ERR(w)) return w;
+                ray_t* out = select_alias_subst(w, c);
+                ray_release(w);
+                return out;
+            }
+        }
         for (int i = c->n_alias - 1; i >= 0; i--) {
             if (c->names[i] != expr->i64) continue;
             if (c->kinds[i] == SEL_ALIAS_GROUP) {
@@ -35877,6 +35945,32 @@ static ray_t* select_alias_subst(ray_t* expr, void* vctx) {
     }
     ray_t** el = (ray_t**)ray_data(expr);
     if (select_sym_is(el[0], "let", 3) || select_quote_head(el[0])) { ray_retain(expr); return expr; }
+    /* a let among the list's forms binds its name in that scope: a dotted
+     * path on it reads the let, not an output (#2790) */
+    ray_t* ls_hdr = NULL;
+    select_alias_subst_ctx_t lc;
+    int nlet = 0;
+    for (int64_t i = 0; i < expr->len; i++) nlet += select_let_form_name(el[i]) >= 0;
+    if (RAY_UNLIKELY(nlet > 0)) {
+        int64_t* ls = (int64_t*)scratch_alloc(&ls_hdr, (size_t)(c->n_let_shadow + nlet) * sizeof(int64_t));
+        if (!ls) return ray_error("oom", NULL);
+        for (int i = 0; i < c->n_let_shadow; i++) ls[i] = c->let_shadow[i];
+        int k = c->n_let_shadow;
+        for (int64_t i = 0; i < expr->len; i++) { int64_t id = select_let_form_name(el[i]); if (id >= 0) ls[k++] = id; }
+        lc = *c;
+        lc.let_shadow = ls; lc.n_let_shadow = k;
+        lc.changed = false;
+        ray_t* out = select_alias_subst_list(expr, &lc);
+        scratch_free(ls_hdr);
+        c->changed |= lc.changed; c->refs_group |= lc.refs_group; c->refs_row |= lc.refs_row;
+        return out;
+    }
+    return select_alias_subst_list(expr, c);
+}
+
+/* select_alias_subst of the list `expr`, a call or a form */
+static ray_t* select_alias_subst_list(ray_t* expr, select_alias_subst_ctx_t* c) {
+    ray_t** el = (ray_t**)ray_data(expr);
     if (select_lambda_form(expr)) {
         int64_t nf = ray_len(el[1]);
         ray_t* sh_hdr = NULL;
@@ -35997,7 +36091,11 @@ static bool select_expr_mentions_key(ray_t* expr, ray_t* keys, int64_t n) {
     if (RAY_UNLIKELY(closure_out(expr) != NULL)) expr = closure_out(expr);
     if (!expr) return false;
     if (expr->type == -RAY_SYM) {
-        for (int64_t i = 0; i < n; i++) if (sym_cell_runtime_id(keys, i) == expr->i64) return true;
+        int64_t id = expr->i64;
+        /* a dotted path reads its first segment, an output's value too (#2790) */
+        const int64_t* segs;
+        if (RAY_UNLIKELY(ray_sym_is_dotted(id)) && ray_sym_segs(id, &segs) >= 1) id = segs[0];
+        for (int64_t i = 0; i < n; i++) if (sym_cell_runtime_id(keys, i) == id) return true;
         return false;
     }
     if (expr->type != RAY_LIST) return false;
@@ -36070,7 +36168,7 @@ static ray_t* select_plan_grouped_aliases(ray_t* dict, ray_t* tbl, select_alias_
         for (int r = 0; r < 7; r++) if (rid[r] == kid) { is_reserved = true; break; }
         if (is_reserved) continue;
         ray_t* v = ((ray_t**)ray_data(vals))[i];
-        select_alias_subst_ctx_t sc = { names, exprs, kinds, n_alias, tbl, false, NULL, 0, false, false, false, key_syms, n_key_syms };
+        select_alias_subst_ctx_t sc = { names, exprs, kinds, n_alias, tbl, false, NULL, 0, false, false, false, key_syms, n_key_syms, NULL, 0 };
         ray_t* v1 = select_alias_subst(v, &sc);
         if (!v1 || RAY_IS_ERR(v1)) { err = v1 ? v1 : ray_error("oom", NULL); break; }
         /* a group's value handed to a helper whose free name is a source
@@ -36080,7 +36178,7 @@ static ray_t* select_plan_grouped_aliases(ray_t* dict, ray_t* tbl, select_alias_
             ray_t* x = select_alias_helper_cols(v, tbl, keys, vals);
             if (x && RAY_IS_ERR(x)) { ray_release(v1); err = x; break; }
             if (x) {
-                select_alias_subst_ctx_t sx = { names, exprs, kinds, n_alias, tbl, false, NULL, 0, false, false, false, key_syms, n_key_syms };
+                select_alias_subst_ctx_t sx = { names, exprs, kinds, n_alias, tbl, false, NULL, 0, false, false, false, key_syms, n_key_syms, NULL, 0 };
                 ray_t* x1 = select_alias_subst(x, &sx);
                 ray_release(x);
                 if (!x1 || RAY_IS_ERR(x1)) { ray_release(v1); err = x1 ? x1 : ray_error("oom", NULL); break; }

@@ -16,10 +16,9 @@
 (at (select {s: (sum v) r: (+ s my.S1) from: t}) 'r) -- (at (select {s: (sum v) r: (+ s S1) from: t}) 'r)
 (count (select {from: t where: (> (+ v my.T6) 300)})) -- (count (select {from: t where: (> (+ v T6) 300)}))
 (at (select {r: my.D.a from: t}) 'r) -- [1 2 3]
-;; an output named like the path's first segment: the path is not read
-;; as the global's member; under by: it keeps dev's answer, the global
-;; read whole (#2790), and without by: the output, which has no member
-(at (select {my: (sum v) r: (+ (sum v) my.G3) from: t by: g}) 'r) -- (list [710 720 730] [610 620 630] [810 820 830])
+;; an output named like the path's first segment hides the global: the
+;; path walks the output, which has no member (#2790)
+(select {my: (sum v) r: (+ (sum v) my.G3) from: t by: g}) !- name
 (select {my: (sum v) r: (+ (sum v) my.G3) from: t}) !- name
 ;; in update by: a sibling output hides no global, the path's as G3's
 (at (update {my: (sum v) r: (+ (sum v) my.G3) from: t by: g}) 'r) -- (at (update {G3: (sum v) r: (+ (sum v) G3) from: t by: g}) 'r)
