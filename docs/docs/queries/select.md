@@ -1084,7 +1084,12 @@ that helper and answers as its own name does: with `L` bound to
 `(L v)` is the `length` error `(h v)` raises with `h` bound to the same
 helper, where `L` was called once per row and gave a list per row; with a
 vector of the table's length it is matched to the rows, as the own name
-does. Beside an aggregate, `(L 5)` is one value. So it is whatever else the
+does. Beside an aggregate, `(L 5)` is one value. A helper so held that
+folds its argument, or takes `at` of it at one index, is one value of the
+(kept) column in a keyless select, `[23]` for `(L i)` with `L` holding
+`(fn [z] (fold + z))`, as its own name is, where the fold of one cell
+raised `type` and `at` gave the value in every row
+([#2774](https://github.com/RayforceDB/rayforce/issues/2774)). So it is whatever else the
 frame binds, a `let` before `L` in the same `do` or an outer one included
 ([#2750](https://github.com/RayforceDB/rayforce/issues/2750)). A column of
 the table named like the local does not hide it: the local wins, as the

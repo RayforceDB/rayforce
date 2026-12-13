@@ -50592,10 +50592,12 @@ static bool expr_one_value(ray_t* e, ray_t* tbl, int depth) {
         ray_release(x);
         return r;
     }
-    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64) ||
-        ray_env_has_lexical_local(h->i64)) return false;
-    ray_t* fn = ray_env_get_head(h->i64);
-    if (!fn) return false;
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64)) return false;
+    /* a local holding a helper (query_local_helper) is that helper, as its
+     * own name is (#2774); any other local is called as it is */
+    bool local = ray_env_has_lexical_local(h->i64);
+    ray_t* fn = local ? ray_env_get_lexical_local(h->i64) : ray_env_get_head(h->i64);
+    if (!fn || (local && !query_local_helper(fn))) return false;
     if (fn->type == RAY_LAMBDA) {
         ray_t* x = query_inline_helpers(e, tbl);
         if (!x || RAY_IS_ERR(x)) { if (x && RAY_IS_ERR(x)) ray_error_free(x); return false; }
@@ -50725,9 +50727,10 @@ static bool dotted_reads_members(int64_t id, ray_t* ps, ray_t** st, int64_t ns, 
  * are its own frame's and the globals', never the query's locals. */
 static RAY_TLS bool t_folds_in_named;
 /* The helper a parameter or `let` of the query's scope named `id` holds
- * (query_local_helper), called in a lambda written in the query with the
- * parameters `ps` and the statements `st[0..ns)`: NULL when that lambda or
- * one around it may bind the name, or when no local holds such a helper.
+ * (query_local_helper), called in the query's text or in a lambda written
+ * there with the parameters `ps` and the statements `st[0..ns)`: NULL when
+ * that lambda or one around it may bind the name, or when no local holds
+ * such a helper.
  * A column of `tbl` of the name does not hide it: the local wins (#2728). */
 __attribute__((noinline, cold))
 static ray_t* folds_local_helper(int64_t id, ray_t* ps, ray_t** st, int64_t ns, ray_t* tbl) {
@@ -50768,10 +50771,10 @@ static bool lambda_body_folds_in(ray_t* e, ray_t* ps, ray_t** st, int64_t ns, bo
         return r;
     }
     if (es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)) {
-        /* in a lambda written in the query, a parameter or `let` of the
-         * query's scope holding a helper (query_local_helper) is that
-         * helper, as its own name is (#2767) */
-        ray_t* fn = st && !t_folds_in_named ? folds_local_helper(es[0]->i64, ps, st, ns, tbl) : NULL;
+        /* in the query's text and a lambda written in it, a parameter or
+         * `let` of the query's scope holding a helper (query_local_helper)
+         * is that helper, as its own name is (#2767, #2774) */
+        ray_t* fn = !t_folds_in_named ? folds_local_helper(es[0]->i64, ps, st, ns, tbl) : NULL;
         if (!fn) fn = ray_env_get_global(es[0]->i64);
         ray_t* fb = fn && fn->type == RAY_LAMBDA ? QBODY(fn) : NULL;
         /* a helper called by name reads its names in its own frame only */
