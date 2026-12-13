@@ -35761,6 +35761,116 @@ static bool select_vec_helper_written(ray_t* e, ray_t* x, ray_t* tbl, ray_t* key
     return !reads->dotted;   /* a dotted read: left as before (#2788) */
 }
 
+/* Does the text `x`, written in an output, make the plan repeat forms
+ * past the inliner's budget (query_inline_helpers, 1,024 nodes)?  A helper
+ * reading its parameter several times writes its argument in place as one
+ * form shared by each read.  The plan shares a form shared so (the graph
+ * builds a node once) except under an if, whose arms run as their own
+ * chains (exec_if): an if reached again under an if runs again.  So the
+ * weight of a form is the ifs in it, and each time a form held more than
+ * once is reached again under an if, its weight is what the plan repeats.
+ * One helper reading its parameter several times over an argument with no
+ * if repeats nothing, nor does a chain of (+ x x); nested calls of a
+ * helper whose body is an if multiply its ifs a level, and pass the budget
+ * in a few.  Each form is walked once: a form held more than once (only
+ * such a form is reached twice) keeps its weight, read again on another
+ * path. */
+enum { PV_GROW_BUDGET = 1024 };
+typedef struct { const ray_t* e; uint32_t gen; uint32_t size; } pv_memo_slot_t;   /* size: the form's ifs */
+typedef struct {
+    pv_memo_slot_t* t;
+    ray_t*   hdr;       /* the slow table's, or NULL: the thread-local one */
+    uint32_t cap, n, gen;
+    uint64_t extra;     /* ifs the plan runs again on shared paths */
+    bool     full;      /* the thread-local table filled: the slow walk */
+    bool     oom;
+    int64_t  if_id;     /* the symbol if */
+} pv_memo_t;
+static bool pv_form_list(const ray_t* e) {
+    return e && e->type == RAY_LIST && !(e->attrs & ATTR_QUOTED) && e->len > 0;
+}
+/* Is `e` held more than once?  A form held once is reached twice only
+ * through a form above it reached twice, and the first of those, from the
+ * top, is held more than once: only these are kept. */
+static inline bool pv_form_held(const ray_t* e) {
+    return __atomic_load_n(&e->rc, __ATOMIC_RELAXED) > 1;
+}
+static pv_memo_slot_t* pv_memo_at(pv_memo_t* m, const ray_t* e) {
+    uint32_t h = (uint32_t)((((uintptr_t)e) >> 4) * 0x9E3779B1u) & (m->cap - 1);
+    while (m->t[h].gen == m->gen && m->t[h].e != e) h = (h + 1) & (m->cap - 1);
+    return &m->t[h];
+}
+static bool pv_memo_put(pv_memo_t* m, const ray_t* e, uint32_t size) {
+    if ((m->n + 1) * 2 > m->cap) {
+        if (!m->hdr) { m->full = true; return false; }   /* the thread-local table: the slow walk */
+        ray_t* nh = NULL;
+        uint32_t ncap = m->cap * 2;
+        pv_memo_slot_t* nt = (pv_memo_slot_t*)scratch_calloc(&nh, (size_t)ncap * sizeof(*nt));
+        if (!nt) { m->oom = true; return false; }
+        pv_memo_t w = { .t = nt, .hdr = nh, .cap = ncap, .gen = m->gen };
+        for (uint32_t i = 0; i < m->cap; i++)
+            if (m->t[i].gen == m->gen) *pv_memo_at(&w, m->t[i].e) = m->t[i];
+        scratch_free(m->hdr);
+        m->t = nt; m->hdr = nh; m->cap = ncap;
+    }
+    pv_memo_slot_t* s = pv_memo_at(m, e);
+    *s = (pv_memo_slot_t){ e, m->gen, size };
+    m->n++;
+    return true;
+}
+/* The ifs in `x`, saturated past the budget; m->extra gathers those the
+ * plan runs again, a form reached again under an if (`under`).  Deeper
+ * than 256 a form counts as none. */
+static bool pv_form_is_if(const ray_t* x, const pv_memo_t* m) {
+    ray_t* h = ((ray_t**)ray_data((ray_t*)x))[0];
+    return h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && h->i64 == m->if_id;
+}
+static uint32_t pv_tree_size(const ray_t* x, pv_memo_t* m, int depth, bool under) {
+    if (!pv_form_list(x) || depth > 256) return 0;
+    bool held = pv_form_held(x);
+    if (held) {
+        pv_memo_slot_t* s = pv_memo_at(m, x);
+        if (s->gen == m->gen) { if (under) m->extra += s->size; return s->size; }
+    }
+    bool is_if = pv_form_is_if(x, m);
+    uint32_t size = is_if ? 1 : 0;
+    ray_t* const* xs = (ray_t* const*)ray_data((ray_t*)x);
+    for (int64_t i = 0; i < x->len; i++) {
+        size += pv_tree_size(xs[i], m, depth + 1, under || is_if);
+        if (size > PV_GROW_BUDGET * 4) size = PV_GROW_BUDGET * 4;
+        if (m->extra > PV_GROW_BUDGET || m->full || m->oom) return size;
+    }
+    if (held) pv_memo_put(m, x, size);
+    return size;
+}
+
+/* The thread-local table: 256 forms held more than once, stamped per walk
+ * so nothing is cleared, small since static thread-locals take their room
+ * from each thread's stack; past it, a table that grows. */
+enum { PV_MEMO_FORMS = 256 };
+static _Thread_local pv_memo_slot_t g_pv_memo[PV_MEMO_FORMS * 2];
+static _Thread_local uint32_t g_pv_memo_gen;
+static bool pv_text_shared(const ray_t* x) {
+    if (RAY_UNLIKELY(++g_pv_memo_gen == 0)) {   /* the stamps wrapped: clear once */
+        memset(g_pv_memo, 0, sizeof g_pv_memo);
+        g_pv_memo_gen = 1;
+    }
+    pv_memo_t m = { .t = g_pv_memo, .cap = PV_MEMO_FORMS * 2, .gen = g_pv_memo_gen, .if_id = lead_form_ids()[LF_IF] };
+    (void)pv_tree_size(x, &m, 0, false);
+    if (RAY_UNLIKELY(m.full)) {
+        /* the slow walk, from the start, in a table that grows */
+        ray_t* hdr = NULL;
+        pv_memo_slot_t* t = (pv_memo_slot_t*)scratch_calloc(&hdr, 1024 * sizeof(*t));
+        if (!t) { g_plan_oom = true; return true; }
+        m = (pv_memo_t){ .t = t, .hdr = hdr, .cap = 1024, .gen = 1, .if_id = m.if_id };
+        (void)pv_tree_size(x, &m, 0, false);
+        scratch_free(m.hdr);
+    }
+    /* out of memory: as grown, the output keeps its calls; the plan notes it */
+    if (m.oom) { g_plan_oom = true; return true; }
+    return m.extra > PV_GROW_BUDGET;
+}
+
 /* Does `x` hold a quoted value, a helper's global written in with it?  A
  * form the text shares (a helper's argument read several times, written
  * in place once per read) is visited once (form_once): walked as a tree,
@@ -43954,8 +44064,10 @@ static ray_t* select_fold_proj_vectors(ray_t* dict, ray_t* tbl) {
         if (!w || RAY_IS_ERR(w)) { if (engine) ray_release(engine); return w ? w : ray_error("oom", NULL); }
         /* nothing computed: written in place still when it hands an alias
          * to a helper reading a global vector elementwise (#2771); only
-         * where a helper brought a global's value in */
-        if (w == x && (x == e || !pv_has_quote(x, 0) || !select_vec_helper_written(e, x, tbl, keys, &c.reads))) {
+         * where a helper brought a global's value in, and not when the
+         * text written shares a form, which would run once per read */
+        if (w == x && (x == e || pv_text_shared(x) || !pv_has_quote(x, 0) ||
+                       !select_vec_helper_written(e, x, tbl, keys, &c.reads))) {
             ray_release(w);
             continue;
         }
