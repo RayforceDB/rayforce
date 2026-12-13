@@ -1,0 +1,23 @@
+;; #2799: under select by:, an output built on an earlier one does not read
+;; an output written after it: a name, (at name 'k) or a dotted path through
+;; one reads what it reads with no such output, as a select without by:
+;; reads the outputs in order.
+(set t (table [v g k] (list [300 100 200 5 7 9] [0 1 0 1 0 1] [0 0 0 1 1 1])))
+(set my2 (dict ['U] (list [10 20])))
+(set U2 [10 20])
+(at (select {s: (sum v) r: (+ s my2.U) my2: (sum v) from: t by: g}) 'r) -- [517 134]
+(at (select {s: (sum v) r: (+ s U2) U2: (sum v) from: t by: g}) 'r) -- [517 134]
+(at (select {s: (sum v) r: (+ s (at my2 'U)) my2: (sum v) from: t by: g}) 'r) -- [517 134]
+(at (select {s: (sum v) r: (+ s my2.U) my2: (dict ['U] (list 5)) from: t by: g}) 'r) -- [517 134]
+(at (select {s: (sum v) r: (+ s my2.U) from: t by: g}) 'r) -- [517 134]
+(at (select {s: (sum v) r: (+ s U2) U2: (sum v) from: t by: g where: (> v 6)}) 'r) -- (at (select {s: (sum v) r: (+ s U2) from: t by: g where: (> v 6)}) 'r)
+(select {s: (sum v) r: (+ s U2) U2: 7 from: t by: [g k]}) !- length
+(select {s: (sum v) r: (+ s U2) from: t by: [g k]}) !- length
+;; an earlier output is read, as before
+(at (select {s: (sum v) U2: (sum v) r: (+ s U2) from: t by: g}) 'r) -- [1014 228]
+(at (select {s: (sum v) my2: (dict ['U] (list 5)) r: (+ s my2.U) from: t by: g}) 'r) -- [512 119]
+;; a later output named like a source column: the column, inside an aggregate
+(at (select {x: (sum v) v: (count k) z: (+ x v) from: t by: g}) 'z) -- [510 117]
+(set t 0)
+(set my2 0)
+(set U2 0)
