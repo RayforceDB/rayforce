@@ -2148,7 +2148,12 @@ like the path's first segment hides the global, under `by:` as without it:
 the path walks the output's value, its member when the output is a dict
 (`(+ (sum v) my.X)` beside `my: (dict ['X] (list 5))` is each group's sum
 plus 5, as `(at my 'X)` reads it) and the `name` error otherwise
-([#2790](https://github.com/RayforceDB/rayforce/issues/2790)). An
+([#2790](https://github.com/RayforceDB/rayforce/issues/2790)).
+Without `by:`, an output named like the first segment and written after
+the one reading the path is not computed yet: the path reads the global
+dict, as a plain name does, so `(+ v my.U)` beside a later `my:` is a
+value per row
+([#2798](https://github.com/RayforceDB/rayforce/issues/2798)). An
 aggregate that reads no such vector, `(count t)` or `(sum k)` with `k` an
 atom, reads the literal whole when the output stands alone and as the kept
 rows beside a column; see

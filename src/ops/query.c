@@ -4823,6 +4823,14 @@ static ray_t* query_named_params(ray_t* fn, ray_t* tbl) {
 static _Thread_local bool g_inline_dotted_globals;
 static _Thread_local int g_inline_dotted_written;   /* such paths written there */
 
+/* The output whose text is being read, by its key, while the query scan or
+ * the planner reads it: an output written after it is not computed yet,
+ * and hides no global (#2798).  -1: not known, every output hides; -2:
+ * the caller has asked about the outputs already; -3: the key at
+ * g_dotted_ri of g_dotted_rkeys, read only when a dotted name asks. */
+static _Thread_local int64_t g_dotted_reader = -1;
+static _Thread_local ray_t*  g_dotted_rkeys;
+static _Thread_local int64_t g_dotted_ri;
 static ray_t* dotted_dict_value(int64_t id, ray_t* tbl) {
     const int64_t* segs;
     int n = ray_sym_segs(id, &segs);
@@ -4832,10 +4840,17 @@ static ray_t* dotted_dict_value(int64_t id, ray_t* tbl) {
     /* an output of the query being run named like the first segment hides
      * the global, as an output named U hides U */
     ray_t* d = g_query_clauses;
-    if (d && d->type == RAY_DICT) {
+    if (d && d->type == RAY_DICT && g_dotted_reader != -2) {
         ray_t* ks = ray_dict_keys(d);
-        for (int64_t i = 0; ks && ks->type == RAY_SYM && i < ks->len; i++)
-            if (sym_cell_runtime_id(ks, i) == segs[0]) return NULL;
+        int64_t reader = g_dotted_reader;
+        if (reader == -3)
+            reader = g_dotted_rkeys && g_dotted_rkeys->type == RAY_SYM && g_dotted_ri < g_dotted_rkeys->len
+                   ? sym_cell_runtime_id(g_dotted_rkeys, g_dotted_ri) : -1;
+        for (int64_t i = 0; ks && ks->type == RAY_SYM && i < ks->len; i++) {
+            int64_t k = sym_cell_runtime_id(ks, i);
+            if (k == reader) break;   /* the outputs after it: not yet */
+            if (k == segs[0]) return NULL;
+        }
     }
     ray_t* v = ray_env_get_global(segs[0]);
     if (!v || v->type != RAY_DICT) return NULL;
@@ -4932,7 +4947,10 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                     if (cexpr_env_lookup(g, segs[i]) || (i == 0 && sel_alias_lookup(g, segs[0])) ||
                         (g->cexpr_helper_depth > 0 && ray_env_get_lexical_local_callee(segs[i])))
                         return NULL;
+                int64_t saved_reader = g_dotted_reader;
+                g_dotted_reader = -2;   /* an earlier output: sel_alias_lookup above */
                 ray_t* dv = dotted_dict_value(expr->i64, g->table);
+                g_dotted_reader = saved_reader;
                 if (!dv) return NULL;
                 ray_op_t* c = ray_is_atom(dv) ? ray_const_atom(g, dv) : ray_const_vec(g, dv);
                 ray_release(dv);
@@ -11990,9 +12008,20 @@ static unsigned query_text_scan_dict(ray_t* dict, ray_t* tbl, unsigned want) {
     if (sch && !RAY_IS_ERR(sch)) { c.ids = (const int64_t*)ray_data(sch); c.nc = sch->len; }
     ray_t** v = (ray_t**)ray_data(vals);
     if (RAY_LIKELY(!(want & QT_AGG_ATOM))) {
+        /* each output's dotted names against the outputs before it (#2798) */
+        int64_t saved_reader = g_dotted_reader;
+        ray_t* saved_keys = g_dotted_rkeys;
+        int64_t saved_i = g_dotted_ri;
+        g_dotted_reader = -3;
+        g_dotted_rkeys = ray_dict_keys(dict);
         for (int64_t i = 0; i < vals->len && c.want; i++)
-            if (v[i] && v[i]->type == RAY_LIST && !(v[i]->attrs & ATTR_QUOTED) && v[i]->len > 0)
+            if (v[i] && v[i]->type == RAY_LIST && !(v[i]->attrs & ATTR_QUOTED) && v[i]->len > 0) {
+                g_dotted_ri = i;
                 (void)query_text_scan(v[i], &c, 0);
+            }
+        g_dotted_reader = saved_reader;
+        g_dotted_rkeys = saved_keys;
+        g_dotted_ri = saved_i;
         return c.seen;
     }
     for (int64_t i = 0; i < vals->len && c.want; i++) {
@@ -40590,11 +40619,15 @@ ray_t* ray_select(ray_t** args, int64_t n) {
     bool was = plan_oom_begin();
     ray_t* outer = g_query_clauses;
     g_query_clauses = n == 1 ? args[0] : NULL;
+    /* a query run inside another's planning: its own outputs (#2798) */
+    int64_t outer_reader = g_dotted_reader;
+    g_dotted_reader = -1;
     /* an if the same for every row inside a call: its arm in its place (#2537) */
     ray_t* arms = n == 1 ? select_if_arms_in_calls(args[0], false) : NULL;
     if (RAY_UNLIKELY(arms != NULL)) {
         if (RAY_IS_ERR(arms)) {
             g_query_clauses = outer;
+            g_dotted_reader = outer_reader;
             if (strip) ray_release(strip);
             return plan_oom_end(arms, was);
         }
@@ -40607,6 +40640,7 @@ ray_t* ray_select(ray_t** args, int64_t n) {
              ? ray_select_qfa(args, n) : ray_select_forms(args, n);
     g_qfa_in_update = was_upd;
     g_query_clauses = outer;
+    g_dotted_reader = outer_reader;
     if (arms) ray_release(arms);
     if (strip) ray_release(strip);
     r = plan_oom_end(r, was);
@@ -43912,6 +43946,7 @@ typedef struct {
     ray_t*   do_head;               /* the head of the innermost do */
     ray_t*   err;                   /* oom or cancel met evaluating */
     fx_names_t reads;               /* the names a value computed reads */
+    int64_t  cur;                   /* the output being folded, its index in keys */
 } pv_ctx_t;
 
 static bool pv_dotted_head_bound(ray_t* e, const pv_ctx_t* c, int depth);
@@ -44006,15 +44041,19 @@ static bool pv_row_free(ray_t* e, const pv_ctx_t* c, int depth) {
 }
 
 /* Does `e` read, unquoted, a dotted name whose first segment an output
- * of the query or a lexical local names?  The path then walks that, not
- * the global dict (#2794). */
+ * written before the one being folded, or a lexical local, names?  The
+ * path then walks that, not the global dict (#2794); an output written
+ * after it is not computed yet, and the path reads the global (#2798). */
 static bool pv_dotted_head_bound(ray_t* e, const pv_ctx_t* c, int depth) {
     if (!e || depth > 32 || (e->attrs & ATTR_QUOTED)) return false;
     if (e->type == -RAY_SYM) {
         if (RAY_LIKELY(!ray_sym_is_dotted(e->i64))) return false;
         const int64_t* segs;
         int n = ray_sym_segs(e->i64, &segs);
-        return n < 1 || pv_names_key(segs[0], c) || ray_env_has_lexical_local(segs[0]);
+        if (n < 1 || ray_env_has_lexical_local(segs[0])) return true;
+        for (int64_t i = 0; i < c->cur && i < c->keys->len; i++)
+            if (sym_cell_runtime_id(c->keys, i) == segs[0]) return true;
+        return false;
     }
     if (e->type != RAY_LIST) return false;
     for (int64_t i = 0; i < e->len; i++)
@@ -44220,6 +44259,7 @@ static ray_t* select_fold_proj_vectors(ray_t* dict, ray_t* tbl) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         ray_t* e = ((ray_t**)ray_data(vals))[i];
         if (select_clause_key(rid, kid) || !e || (e->type != RAY_LIST && e->type != -RAY_SYM)) continue;
+        c.cur = i;
         c.reads.k = 0;   /* this output's reads */
         c.reads.any = false;
         ray_t* x = query_inline_helpers(e, tbl);
@@ -49954,16 +49994,20 @@ static __attribute__((noinline, cold)) ray_t* select_fallback_row_vecs(ray_t* di
     int64_t nd = ray_dict_len(dict);
     ray_t* vecs[16];
     int nv = 0;
+    int64_t saved_reader = g_dotted_reader;
     for (int64_t i = 0; i < nd; i++) {
-        if (select_clause_key(rid, sym_cell_runtime_id(keys, i))) continue;
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (select_clause_key(rid, kid)) continue;
         ray_t* v0 = ((ray_t**)ray_data(vals))[i];
         if (!v0 || v0->type != RAY_LIST || (v0->attrs & ATTR_QUOTED)) continue;
+        g_dotted_reader = kid;   /* its dotted names against the outputs before it (#2798) */
         ray_t* v = fallback_row_vec_text(v0, tbl);
-        if (!fallback_reads_row_vec(v, tbl, 0)) { ray_release(v); continue; }
+        if (!fallback_reads_row_vec(v, tbl, 0)) { ray_release(v); g_dotted_reader = saved_reader; continue; }
         ray_t* rg[16];
         g_row_globals_static = true;
         int n = row_globals_of(v, tbl, rg, 16, true);
         g_row_globals_static = false;
+        g_dotted_reader = saved_reader;
         ray_release(v);   /* the vectors it holds are the globals' or the dict's */
         /* at 16 more may have been left out: the select keeps its route */
         if (n == 16) return NULL;
@@ -49999,18 +50043,20 @@ static __attribute__((noinline, cold)) ray_t* select_fallback_row_vecs(ray_t* di
         if (select_clause_key(rid, kid)) continue;
         ray_t* v0 = ((ray_t**)ray_data(vals))[i];
         if (!v0 || v0->type != RAY_LIST || (v0->attrs & ATTR_QUOTED)) continue;
+        g_dotted_reader = kid;
         ray_t* v = fallback_row_vec_text(v0, tbl);
         /* each output reads as columns only the vectors it reads as rows */
-        if (!fallback_reads_row_vec(v, tbl, 0)) { ray_release(v); continue; }
+        if (!fallback_reads_row_vec(v, tbl, 0)) { ray_release(v); g_dotted_reader = saved_reader; continue; }
         ray_t* rg[16];
         int64_t nm[16] = { 0 };   /* each is set: the first walk found every vector */
         g_row_globals_static = true;
         int n = row_globals_of(v, tbl, rg, 16, true);
         g_row_globals_static = false;
-        if (n == 0) { ray_release(v); continue; }
+        if (n == 0) { ray_release(v); g_dotted_reader = saved_reader; continue; }
         for (int j = 0; j < n; j++)
             for (int q = 0; q < nv; q++) if (vecs[q] == rg[j]) nm[j] = names[q];
         ray_t* x = row_globals_subst(v, tbl, rg, nm, n);
+        g_dotted_reader = saved_reader;
         ray_release(v);
         if (!x || RAY_IS_ERR(x)) { ray_release(engine); engine = x ? x : ray_error("oom", NULL); break; }
         engine = query_dict_upsert_key(engine, ray_sym(kid), x);
@@ -68149,11 +68195,15 @@ ray_t* ray_update(ray_t** args, int64_t n) {
     bool was = plan_oom_begin();
     ray_t* outer = g_query_clauses;
     g_query_clauses = n == 1 ? args[0] : NULL;
+    /* a query run inside another's planning: its own outputs (#2798) */
+    int64_t outer_reader = g_dotted_reader;
+    g_dotted_reader = -1;
     /* an if the same for every row inside a call: its arm in its place (#2537) */
     ray_t* arms = n == 1 ? select_if_arms_in_calls(args[0], true) : NULL;
     if (RAY_UNLIKELY(arms != NULL)) {
         if (RAY_IS_ERR(arms)) {
             g_query_clauses = outer;
+            g_dotted_reader = outer_reader;
             if (strip) ray_release(strip);
             return plan_oom_end(arms, was);
         }
@@ -68167,6 +68217,7 @@ ray_t* ray_update(ray_t** args, int64_t n) {
              ? ray_update_qfa(args, n) : ray_update_forms(args, n);
     g_qfa_in_update = was_upd;
     g_query_clauses = outer;
+    g_dotted_reader = outer_reader;
     if (arms) ray_release(arms);
     if (strip) ray_release(strip);
     return plan_oom_end(if_cell_escaped(r), was);

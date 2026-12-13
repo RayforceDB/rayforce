@@ -1,0 +1,27 @@
+;; a dotted name whose first segment names an output written after the one
+;; reading it reads the global dict, as a plain name does: in order, after
+;; a where: that sets it (#2798)
+(set t (table [v] (list [300 100 200 5 7 9])))
+(set wm (fn [x] (do (set my (dict ['U] (list [6 6 6 6 6 6]))) (> x 0))))
+(set wu (fn [x] (do (set U [6 6 6 6 6 6]) (> x 0))))
+(set R (fn [] (do (set my (dict ['U] (list [1 2 3 4 5 6]))) (set U [1 2 3 4 5 6]))))
+(do (R) (at (select {r: (+ v my.U) my: (sum v) from: t where: (wm v)}) 'r)) -- [306 106 206 11 13 15]
+(do (R) (at (select {r: (+ v (* 1 my.U)) my: (sum v) from: t where: (wm v)}) 'r)) -- [306 106 206 11 13 15]
+(do (R) (at (select {r: (+ v (* 1 U)) U: (sum v) from: t where: (wu v)}) 'r)) -- [306 106 206 11 13 15]
+(do (R) (at (select {r: (+ v (* 1 my.U)) my: (+ v 1) from: t where: (wm v)}) 'r)) -- [306 106 206 11 13 15]
+;; read per row, as the plain global is, beside an earlier effect too
+(set my (dict [U a] (list [6 5 4 3 2 1] (dict [b] (list [1 2 3 4 5 6])))))
+(at (select {r: (* 1 my.a.b) my: (sum v) from: t}) 'r) -- [1 2 3 4 5 6]
+(at (select {a: (set Z 1) r: (+ v my.U) my: (sum v) from: t}) 'r) -- [306 105 204 8 9 10]
+;; an output written before the read names the path: it walks that
+(select {my: (sum v) r: (+ v (reverse my.U)) from: t}) !- name
+;; the reading output is the query's own: a query run inside an output
+;; reads its paths against its own outputs, and a query that fails leaves
+;; none behind for the next
+(set my (dict [U a] (list [6 5 4 3 2 1] (dict [b] (list [1 2 3 4 5 6])))))
+(at (select {r: (+ v (* 1 my.U)) q: (try (count (select {my: (sum v) z: (+ v (reverse my.U)) from: t})) (fn [e] -1)) my: (sum v) from: t}) 'q) -- [-1 -1 -1 -1 -1 -1]
+(at (select {r: (+ v (* 1 my.U)) q: (try (count (select {my: (sum v) z: (+ v (reverse my.U)) from: t})) (fn [e] -1)) my: (sum v) from: t}) 'r) -- [306 105 204 8 9 10]
+(first (at (select {r: (+ v (* 1 my.U)) q: (at (select {z: (* 1 my.a.b) my: (sum v) from: t}) 'z) my: (sum v) from: t}) 'q)) -- [1 2 3 4 5 6]
+(select {r: (+ v (* 1 my.U)) my: (sum v) e: (+ v [1 2]) from: t}) !- length
+(select {my: (sum v) r: (+ v (reverse my.U)) from: t}) !- name
+(at (select {r: (* 1 my.a.b) my: (sum v) from: t}) 'r) -- [1 2 3 4 5 6]
