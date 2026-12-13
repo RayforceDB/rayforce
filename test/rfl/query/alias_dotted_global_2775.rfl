@@ -1,0 +1,30 @@
+;; #2775: under select by:, an output alias handed to a helper reading a
+;; member path of a global dict (my.U) answers as the helper's body written
+;; in the output, as one reading a plain global does (#2772, #2786).
+(set t (table [v g] (list [300 100 200] [0 1 2])))
+(set my (dict ['U 'T 'P] (list [10 20 30] [1 2 3 4 5 6] [8 9])))
+(set hm (fn [x] (+ x my.U)))
+(at (select {s: (sum v) r: (hm s) from: t by: g}) 'r) -- [310 120 230]
+(at (select {s: (sum v) r: (hm s) from: t by: g}) 'r) -- (at (select {s: (sum v) r: (+ s my.U) from: t by: g}) 'r)
+(at (do (let hl hm) (select {s: (sum v) r: (hl s) from: t by: g})) 'r) -- [310 120 230]
+(select {s: (sum v) r: (hm s) from: t by: g where: (> v 100)}) !- length
+(select {s: (sum v) r: (+ s my.U) from: t by: g where: (> v 100)}) !- length
+;; a vector of another length than the groups: the length error, as written
+(set hp (fn [x] (+ x my.P)))
+(select {s: (sum v) r: (hp s) from: t by: g}) !- length
+(select {s: (sum v) r: (+ s my.P) from: t by: g}) !- length
+;; a parameter named like the path's first segment keeps the helper's call
+(set hq (fn [my] (+ my 1)))
+(at (select {s: (sum v) r: (hq s) from: t by: g}) 'r) -- [301 101 201]
+;; an output that sets the dict first: the helper reads the value it set
+;; (301, not 310), as the evaluator orders it.  A query with an effect
+;; keeps the helper's call, a list per group, as on dev; the written form
+;; reads the new value too
+(at (select {s: (sum v) a: (set my (dict ['U] (list [1 1 1]))) r: (hm s) from: t by: g}) 'r) -- (list [301 301 301] [101 101 101] [201 201 201])
+(set my (dict ['U] (list [10 20 30])))
+(at (select {s: (sum v) a: (set my (dict ['U] (list [1 1 1]))) r: (+ s my.U) from: t by: g}) 'r) -- [301 101 201]
+(set t 0)
+(set my 0)
+(set hm 0)
+(set hp 0)
+(set hq 0)
