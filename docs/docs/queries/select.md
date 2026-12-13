@@ -228,7 +228,12 @@ does a helper handed such an alias whose free name is a source column: with
 `h` bound to `(fn [x] (* x price))`, `(h n)` raises `domain` as
 `(* n price)` written there does, where it read a global `price`, and
 `(fn [x] (+ x (sum price)))` handed `n` adds each group's sum
-([#2751](https://github.com/RayforceDB/rayforce/issues/2751)).
+([#2751](https://github.com/RayforceDB/rayforce/issues/2751)). A global
+vector such a helper reads elementwise is read as written there too,
+matched to the groups: with `h` bound to `(fn [x] (+ x U))` and `U` a
+global as long as the groups, `(h n)` is `(+ n U)`, where each group read
+the whole of `U`, and a vector of another length is the `length` error
+([#2762](https://github.com/RayforceDB/rayforce/issues/2762)).
 
 The names `min` and `max` reduce only in their **one-argument** forms.
 Their two-argument forms are element-wise expressions, as outside a query:
