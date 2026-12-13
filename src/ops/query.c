@@ -39176,6 +39176,7 @@ static __attribute__((noinline, cold)) ray_t* query_frame_segs(ray_t* dict, bool
     return w.n ? query_frame_segs_rw(keys, vals, ids, pushed) : NULL;
 }
 
+static bool query_local_form_head(ray_t* e);
 static inline __attribute__((always_inline))
 ray_t* select_with_leads_run(ray_t** args, int64_t n, unsigned plan, const bool entry) {
     ray_t* dict0 = n == 1 ? args[0] : NULL;
@@ -39190,6 +39191,17 @@ ray_t* select_with_leads_run(ray_t** args, int64_t n, unsigned plan, const bool 
     if (leads) args = &leads;
     ray_t* hoisted = has_do || leads ? query_hoist_do_dict(args[0], &pushed, key_names, true) : NULL;
     ray_t* r;
+    /* a let of an output's do, hoisted into the frame, that holds a
+     * builtin: the builtin's own name written for it, as for a let around
+     * the select (#2529, #2737) */
+    qfa_scope_t hqs;
+    bool hq = false;
+    if (RAY_UNLIKELY(pushed) && hoisted && !RAY_IS_ERR(hoisted) && query_local_form_head(hoisted)) {
+        ray_t* qe = qfa_enter(&hqs, hoisted, false);
+        hq = true;
+        if (qe) { ray_release(hoisted); hoisted = qe; }
+        else if (hqs.dict) { ray_release(hoisted); hoisted = hqs.dict; ray_retain(hoisted); }
+    }
     if (hoisted && RAY_IS_ERR(hoisted)) r = hoisted;
     else {
         /* a select its outputs run sees its own */
@@ -39232,6 +39244,7 @@ ray_t* select_with_leads_run(ray_t** args, int64_t n, unsigned plan, const bool 
      * hidden column, which the outer select names (select_name_computed_key) */
     if (entry) fv_assert_no_private(r);
     if (hoisted && !RAY_IS_ERR(hoisted)) ray_release(hoisted);
+    if (hq) qfa_leave(&hqs);
     if (pushed) ray_env_pop_scope();
     if (leads) ray_release(leads);
     if (entry && scan.by && r && r->type == RAY_TABLE)
