@@ -1,0 +1,33 @@
+;; Keyless, an alias handed to a helper reading a global vector, under
+;; nested calls of a helper that reads its parameter several times: the
+;; chain keeps its calls, as before #2771, and plans in milliseconds.  The
+;; text the helpers write in place shares the argument, which a plan of it
+;; ran once per read: seconds at five levels, minutes at six, a limit
+;; error at eight (#2801).
+(set T (table [n k] (list [1 2 3] [1 1 2])))
+(set q (fn [x] (if (> x 40) (- x 39) (> x 20) (+ x 5) (> x 2) (* x 3) (+ x 1))))
+(set V [1 2 3])
+(set hv (fn [x] (+ x V)))
+(at (select {s: n r: (q (q (q (q (q (hv s)))))) from: T}) 'r) -- [37 3 6]
+(at (select {s: n r: (q (q (q (q (q (hv s)))))) from: T}) 'r) -- (at (select {s: n r: (q (q (q (q (q (+ s V)))))) from: T}) 'r)
+(at (select {s: n r: (q (q (q (q (q (q (q (q (hv s))))))))) from: T}) 'r) -- [9 32 15]
+(at (select {s: n r: (q (q (q (q (q (q (q (q (q (q (q (q (q (q (q (q (q (q (q (q (hv s))))))))))))))))))))) from: T}) 'r) -- [9 32 6]
+;; one level, nothing shared: the body written in place (#2771)
+(set V1 [7])
+(set hr1 (fn [x] (reverse (+ x V1))))
+(select {s: (sum n) r: (hr1 s) from: T}) !- length
+;; a body of 598 forms that shares none: the body written in place, as
+;; one of a few forms is; no size of the text keeps the call
+(set hbig (fn [x] (reverse (+ (+ x V1) (+ (+ (+ (+ (+ (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))) (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0)))))) (+ (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))) (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0)))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))))) (+ (+ (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))) (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0)))))) (+ (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))) (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0)))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0)))))))) (+ (+ (+ (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))) (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0)))))) (+ (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))) (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0)))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))))) (+ (+ (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))) (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0)))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0)))))) (+ (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))) (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0)))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))))))) (+ (+ (+ (+ (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))) (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0)))))) (+ (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))) (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0)))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))))) (+ (+ (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))) (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0)))))) (+ (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))) (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0)))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0)))))))) (+ (+ (+ (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))) (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0)))))) (+ (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))) (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0)))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))))) (+ (+ (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))) (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0)))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0)))))) (+ (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (neg 0))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))) (+ (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0)))) (+ (+ (neg 0) (neg 0)) (+ (neg 0) (+ (neg 0) (neg 0))))))))))))))
+(select {s: (sum n) r: (hbig s) from: T}) !- length
+;; one helper reading its parameter twice shares its argument once: the
+;; text does not grow, and the output is the body written in place
+(set tw1 (fn [x] (reverse (+ (+ x x) V1))))
+(select {s: (sum n) r: (tw1 (+ s 1)) from: T}) !- length
+(select {s: (sum n) r: (reverse (+ (+ (+ s 1) (+ s 1)) V1)) from: T}) !- length
+;; nested calls of a helper reading its parameter twice with no if: the
+;; plan builds the shared argument once, so the chain is the body written
+;; in place at any depth, the length error the written body raises
+(set dd (fn [x] (+ x x)))
+(set dv (fn [x] (+ x V1)))
+(select {s: (sum n) r: (reverse (dd (dd (dd (dd (dd (dd (dd (dd (dd (dd (dv s)))))))))))) from: T}) !- length
