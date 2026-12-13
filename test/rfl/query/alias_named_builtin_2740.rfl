@@ -27,7 +27,12 @@
 ;; the type error the own name and the direct call raise
 (at (select {o: (if (> x 3) (substr "abcd" 1 2) 0) from: T}) 'o) !- type
 (at (select {o: (if (> x 3) (GS "abcd" 1 2) 0) from: T}) 'o) !- type
-;; xbar of a float through an alias stays the evaluator's, the direct call's
-;; value, where the lowered own name's float remainder differs (#2744)
-(set TF (table [f] (list (list 0.3 0.7 1.1 2.9 0.1 0.6))))
+;; xbar of a float through an alias is lowered as the own name, which is
+;; the direct call's floor(x / b) * b (#2744): one value beside an
+;; aggregate, and under an update's where: only the kept rows' buckets read
+(set TF (table [g f n] (list [1 1 2 2 3 3] (list 0.3 0.7 1.1 2.9 0.1 0.6) (list 0.2 0Nf 1.7 -0.4 0.9 4.4))))
 (at (select {o: (GX 0.5 f) from: TF}) 'o) -- (xbar 0.5 (at TF 'f))
+(at (select {o: (GX 0.5 f) from: TF}) 'o) -- (at (select {o: (xbar 0.5 f) from: TF}) 'o)
+(at (select {o: (GX 0.5 0.1) s: (sum g) from: TF}) 'o) -- [0.5]
+(at (update {o: (GX 0.5 n) from: TF where: (> g 1)}) 'o) -- (at (update {o: (xbar 0.5 n) from: TF where: (> g 1)}) 'o)
+(at (update {o: (GX 0.5 n) from: TF where: (> g 1)}) 'o) -- [0Nf 0Nf 0.0 0.8 0.0 0.0]

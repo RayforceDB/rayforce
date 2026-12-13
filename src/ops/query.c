@@ -5208,8 +5208,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * (#2740), with the guards of the lowering tables' aliases: no
          * frame binds the name, it is no dotted path, and no column of
          * the table hides it */
-        bool dnb_alias = false;
-        if (RAY_UNLIKELY(!dnb) && hfn && !hframed) dnb_alias = (dnb = dag_alias_builtin(hfn, fn_sym, g->table)) != 0;
+        if (RAY_UNLIKELY(!dnb) && hfn && !hframed) dnb = dag_alias_builtin(hfn, fn_sym, g->table);
 
         if (dnb == DNB_XBAR) {
             if (n != 3) return NULL;
@@ -5242,10 +5241,6 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
             int8_t bucket_type = dag_operand_type(g, bucket);
             if (RAY_IS_PARTED(bucket_type)) bucket_type = (int8_t)RAY_PARTED_BASETYPE(bucket_type);
             if (col_t == RAY_TIMESPAN || bucket_type == RAY_TIMESPAN) return NULL;
-            /* a float through an alias stays the evaluator's: the lowered
-             * float xbar is not the direct call's (#2744) */
-            if (RAY_UNLIKELY(dnb_alias) && (col_t == RAY_F64 || col_t == RAY_F32 ||
-                                            bucket_type == RAY_F64 || bucket_type == RAY_F32)) return NULL;
             /* The pairs ray_xbar_fn buckets: a number by a number, a
              * temporal value by an integer or a temporal.  Any other (a
              * symbol, a string, a date bucket on a number) is its type
