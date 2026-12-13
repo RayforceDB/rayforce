@@ -1087,8 +1087,13 @@ vector of the table's length it is matched to the rows, as the own name
 does. Beside an aggregate, `(L 5)` is one value. So it is whatever else the
 frame binds, a `let` before `L` in the same `do` or an outer one included
 ([#2750](https://github.com/RayforceDB/rayforce/issues/2750)). A column of
-the table named like the local keeps the call as before
-([#2728](https://github.com/RayforceDB/rayforce/issues/2728)).
+the table named like the local does not hide it: the local wins, as the
+evaluator reads the name, and answers as it does without the column, with
+or without `by:` ([#2728](https://github.com/RayforceDB/rayforce/issues/2728)).
+With a column `L` beside a `let` `L` holding `(fn [x] (+ x (til 6)))`,
+`(L v)` is the vector once, matched to the rows, where it was called once
+per row and gave a list per row, and under `by:` a helper's statement with
+an effect runs as often as without the column, where it ran once per group.
 
 Called in a lambda written in the query, at any depth, such a local is that
 helper too, and the lambda answers as it does calling the helper by its own

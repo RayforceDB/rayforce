@@ -2578,8 +2578,12 @@ static bool query_helper_meets_local(ray_t* e, ray_t* in, int depth, int* left) 
  * by:, nor in one that uses a function whose body has a name the caller has
  * a local for, which is not that local: these, and a delete, are planned as
  * before #2370. */
+static bool query_local_helper(ray_t* lv);
 static __attribute__((noinline, cold)) bool query_head_local_wins(int64_t sym) {
     if (!ray_env_has_lexical_local(sym)) return false;
+    /* a helper (query_local_helper) wins under by: too, as the evaluator
+     * reads the name (#2728) */
+    if (query_local_helper(ray_env_get_lexical_local(sym))) return true;
     ray_t* d = g_query_clauses;
     if (!d || d->type != RAY_DICT) return false;
     int left = 4096;
@@ -5121,10 +5125,12 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * column named `f` isn't callable, but we still must honor
          * shadowing so the exec-time error is consistent. */
         ray_col_meta_t hcm;
+        /* a local holding a helper wins over a column of its name, as the
+         * evaluator reads the name (#2728) */
         if (head->type == -RAY_SYM && !(head->attrs & ATTR_QUOTED) &&
             cexpr_env_lookup(g, head->i64) == NULL &&
-            !(g->table && g->table->type == RAY_TABLE &&
-              ray_table_col_meta(g->table, head->i64, &hcm))) {
+            (lv_helper || !(g->table && g->table->type == RAY_TABLE &&
+                            ray_table_col_meta(g->table, head->i64, &hcm)))) {
             ray_t* gv = g->cexpr_helper_depth > 0 ? ray_env_get_compiled(head->i64)
                                                   : ray_env_get_head(head->i64);
             /* Not a closure: its captures are not in the planner's scope,
@@ -11308,12 +11314,12 @@ static inline bool in_call_gate(int64_t id) {
 }
 /* Is the name `id` a parameter or `let` of the query's frames holding a
  * helper (a lambda that captures nothing, not trusted), which the query
- * reads as that helper (#2750)?  Not when a column of `tbl` has the name:
- * the call keeps its route, as compile_expr_dag_node keeps it (#2728).
+ * reads as that helper (#2750)?  A column of `tbl` of the name does not
+ * hide it: the local wins, as the evaluator reads the name (#2728).
  * Asked only for a name whose frame bit in_local_names_mask sets. */
 __attribute__((noinline, cold))
 static bool in_call_local(int64_t id, ray_t* tbl) {
-    if (tbl && tbl->type == RAY_TABLE && ray_table_has_col(tbl, id)) return false;
+    (void)tbl;
     ray_t* lv = ray_env_any_lexical_local() ? ray_env_get_lexical_local(id) : NULL;
     return query_local_helper(lv);
 }
@@ -12288,6 +12294,16 @@ static ray_t* wv_head_value(int64_t id, const wv_scope_t* sc) {
     return ray_env_get_global(id);
 }
 
+/* In a lambda written in the query (`sc` in such a scope), does the local
+ * `id` hold a helper (query_local_helper), which wins over a column of its
+ * name as the evaluator reads the name (#2728)? */
+__attribute__((noinline, cold))
+static bool wv_local_helper_wins(int64_t id, const wv_scope_t* sc) {
+    bool ql = false;
+    for (const wv_scope_t* s = sc; s && !ql; s = s->up) ql = s->query_lex;
+    return ql && ray_env_has_lexical_local(id) && query_local_helper(ray_env_get_lexical_local(id));
+}
+
 static int64_t wv_let_sym(const wv_scope_t* sc);
 /* Start the scope of a walk into the lambda `id` (written in `lex`) from
  * `caller`, with no name bound yet. */
@@ -12666,7 +12682,8 @@ static bool wv_fn_of(ray_t* a, ray_t* tbl, const wv_scope_t* sc, ray_t** fnv, co
         *fnv = at->fnv[k]; *lex = at->fnsc[k];
         return true;
     }
-    if (tbl_has_col(tbl, a->i64) && !(!sc && ray_env_has_lexical_local(a->i64))) return false;
+    if (tbl_has_col(tbl, a->i64) && !(!sc && ray_env_has_lexical_local(a->i64)) && !wv_local_helper_wins(a->i64, sc))
+        return false;
     ray_t* v = sc ? wv_head_value(a->i64, sc) : ray_env_get(a->i64);
     if (!v || v->type != RAY_LAMBDA || !wv_lambda_value(v, true, &p, &b, &nb)) return false;
     *fnv = v; *lex = NULL;
@@ -12915,7 +12932,7 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
             if (k < 0 || !at->fnv[k]) return false;
             fnv = at->fnv[k]; lex = at->fnsc[k];
         } else {
-            bool col = query_head_col_hides_in(tbl, h->i64, sc != NULL);
+            bool col = query_head_col_hides_in(tbl, h->i64, sc != NULL) && !wv_local_helper_wins(h->i64, sc);
             if (col && (sc || !ray_env_has_lexical_local(h->i64))) { WV_SJ_SKIP(); return false; }
             ray_t* v = wv_head_value(h->i64, sc);
             if (!v) { WV_SJ_SKIP(); return false; }
@@ -50710,15 +50727,15 @@ static RAY_TLS bool t_folds_in_named;
 /* The helper a parameter or `let` of the query's scope named `id` holds
  * (query_local_helper), called in a lambda written in the query with the
  * parameters `ps` and the statements `st[0..ns)`: NULL when that lambda or
- * one around it may bind the name, when a column of `tbl` has it (the call
- * keeps its route, #2728), or when no local holds such a helper. */
+ * one around it may bind the name, or when no local holds such a helper.
+ * A column of `tbl` of the name does not hide it: the local wins (#2728). */
 __attribute__((noinline, cold))
 static ray_t* folds_local_helper(int64_t id, ray_t* ps, ray_t** st, int64_t ns, ray_t* tbl) {
     if (!ray_env_any_lexical_local()) return NULL;
     if (frame_may_bind(ps, st, ns, id)) return NULL;
     for (const dotted_frame_t* f = t_dotted_outer; f; f = f->up)
         if (frame_may_bind(f->ps, f->st, f->ns, id)) return NULL;
-    if (tbl && tbl->type == RAY_TABLE && ray_table_has_col(tbl, id)) return NULL;
+    (void)tbl;
     ray_t* lv = ray_env_get_lexical_local(id);
     return query_local_helper(lv) ? lv : NULL;
 }
