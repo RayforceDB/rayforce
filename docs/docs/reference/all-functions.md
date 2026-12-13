@@ -268,7 +268,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `write-bytes` | Write a `U8` byte vector to a file |
 | `wsum` | Weighted sum, `sum(weights * values)`, skipping null pairs |
 | `xasc` | Sort table ascending by column(s) |
-| `xbar` | Round down to nearest multiple (bucketing) |
+| `xbar` | Round down to nearest multiple (bucketing); with a float operand it is `floor(x / b) * b` in a query as in a direct call, `(xbar 0.5 0.1)` → `0.5` ([#2744](https://github.com/RayforceDB/rayforce/issues/2744)) |
 | `xcol` | Rename all table columns; names must match column count |
 | `xcols` | Project/reorder named columns |
 | `xdesc` | Sort table descending by column(s) |
@@ -455,7 +455,7 @@ Arithmetic operators auto-map over vectors and broadcast scalars. Numeric typed-
 | `reciprocal` | unary | atomic/DAG | Reciprocal `1/x`; zero returns `0Nf` | `(reciprocal 4)` → `0.25` |
 | `signum` | unary | atomic/DAG | Sign as i64: `-1`, `0`, or `1`; null stays null | `(signum -3.5)` → `-1` |
 | `pow` | binary | atomic/DAG | Power (x^y, returns f64; lowers in query expressions) | `(pow 2 10)` → `1024.0` |
-| `xbar` | binary | atomic | Round down to nearest multiple (bucketing) | `(xbar [3 7 12] 5)` → `[0 5 10]` |
+| `xbar` | binary | atomic | Round down to nearest multiple (bucketing); with a float operand it is `floor(x / b) * b` in a query as in a direct call, `(xbar 0.5 0.1)` → `0.5` ([#2744](https://github.com/RayforceDB/rayforce/issues/2744)) | `(xbar [3 7 12] 5)` → `[0 5 10]` |
 
 ```lisp
 ; Vector arithmetic — atomic ops broadcast scalars

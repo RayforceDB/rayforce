@@ -2339,7 +2339,7 @@ bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, r
                     .u8_mod_zero = (op == OP_MOD && ot == RAY_I64 &&
                                     op_child(g, node, 1) &&
                                     op_child(g, node, 1)->out_type == RAY_U8),
-                    .xbar = (op == OP_MOD && (node->flags & OP_FLAG_XBAR)),
+                    .xbar = ((op == OP_MOD || op == OP_DIV) && (node->flags & OP_FLAG_XBAR)),
                 };
                 /* An xbar by a constant that is neither zero nor null (the
                  * lane's null: NaN, NULL_I64) has no row to raise on. */
@@ -2587,7 +2587,8 @@ static void expr_load_f64(double* dst, const void* data, int8_t col_type,
  * AND/OR on I64-dst: task derivation forces BOOL dst for AND/OR since Task 6,
  *   so these I64-dst cases are unreachable for null_aware programs; left plain.
  *
- * xbar (the OP_MOD of an xbar, I64 or F64 lanes, #1355): the zero-divisor
+ * xbar (the OP_MOD of an xbar, I64 or F64 lanes, #1355; a float xbar's
+ * OP_DIV, #2744): the zero-divisor
  * and null branches, taken anyway, also set *bad on a zero or null divisor
  * (expr_xbar_bad_kept then decides the error).  Untouched otherwise.
  */
@@ -2638,7 +2639,16 @@ static void expr_exec_binary(uint8_t opcode, uint8_t null_aware, uint8_t u8_mod_
             case OP_ADD: for (int64_t j = 0; j < n; j++) d[j] = ray_f64_fin(a[j] + b[j]); break;
             case OP_SUB: for (int64_t j = 0; j < n; j++) d[j] = ray_f64_fin(a[j] - b[j]); break;
             case OP_MUL: for (int64_t j = 0; j < n; j++) d[j] = ray_f64_fin(a[j] * b[j]); break;
-            case OP_DIV: for (int64_t j = 0; j < n; j++) d[j] = b[j] != 0.0 ? ray_f64_fin(a[j] / b[j]) : NULL_F64; break;
+            case OP_DIV:
+                for (int64_t j = 0; j < n; j++) d[j] = b[j] != 0.0 ? ray_f64_fin(a[j] / b[j]) : NULL_F64;
+                /* a float xbar's division (#2744): its divisor test, as the
+                 * modulo's */
+                if (xbar) {
+                    int nb = 0;
+                    for (int64_t j = 0; j < n; j++) nb |= (b[j] == 0.0) | (b[j] != b[j]);
+                    *bad = nb;
+                }
+                break;
             case OP_IDIV: for (int64_t j = 0; j < n; j++) d[j] = b[j] != 0.0 ? ray_f64_fin(floor(a[j] / b[j])) : NULL_F64; break;
             case OP_MOD:
                 for (int64_t j = 0; j < n; j++) d[j] = b[j] != 0.0 ? ray_f64_fin(ray_fmod_floor(a[j], b[j])) : NULL_F64;
@@ -6862,7 +6872,7 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
         }
     }
 
-    /* The OP_MOD of an xbar: a zero or null divisor is the builtin's domain
+    /* The OP_MOD of an xbar (a float's OP_DIV): a zero or null divisor is the builtin's domain
      * error.  A scalar is read once here; a vector is tested by each task
      * over the rows it computed (in cache), and only a bad one asks which
      * rows the xbar's row domain keeps.  This stands in for the

@@ -34,7 +34,7 @@ Arithmetic operators auto-map over vectors and broadcast scalars. Numeric typed-
 | `reciprocal` | unary | Reciprocal `1/x`; zero returns `0Nf` | `(reciprocal 4)` → `0.25` |
 | `signum` | unary | Sign as i64: `-1`, `0`, or `1`; null stays null | `(signum -3.5)` → `-1` |
 | `pow` | binary | Power (x^y, returns f64; lowers in query expressions) | `(pow 2 10)` → `1024.0` |
-| `xbar` | binary | Round down to nearest multiple (bucketing) | `(xbar [3 7 12] 5)` → `[0 5 10]` |
+| `xbar` | binary | Round down to nearest multiple (bucketing); with a float operand it is `floor(x / b) * b` in a query as in a direct call, `(xbar 0.5 0.1)` → `0.5` ([#2744](https://github.com/RayforceDB/rayforce/issues/2744)) | `(xbar [3 7 12] 5)` → `[0 5 10]` |
 
 Vector examples:
 
@@ -462,7 +462,7 @@ Rayforce supports equi-joins, outer joins, anti-joins, and time-series-aware joi
 | Function | Type | Description | Example |
 |---|---|---|---|
 | `pivot` | variadic | Pivot table — reshape long to wide format | `(pivot trades 'sym 'date 'price sum)` |
-| `xbar` | binary, atomic | Round down to nearest multiple (bucketing) | `(xbar [3 7 12] 5)` → `[0 5 10]` |
+| `xbar` | binary, atomic | Round down to nearest multiple (bucketing); with a float operand it is `floor(x / b) * b` in a query as in a direct call, `(xbar 0.5 0.1)` → `0.5` ([#2744](https://github.com/RayforceDB/rayforce/issues/2744)) | `(xbar [3 7 12] 5)` → `[0 5 10]` |
 | `xrank` | binary | Assign N rank buckets (quantile ranking) | `(xrank 4 [10 20 30 40])` |
 
 ```lisp

@@ -661,7 +661,7 @@ static inline bool agg_is_truth_agg(uint16_t op) {
 #define OP_FLAG_DEAD         0x02
 #define OP_FLAG_INVALID_SCAN 0x04  /* query compiler emitted an unknown column */
 #define OP_FLAG_TEMPORAL_INT 0x08  /* temporal +/- integer lowered by the query compiler (#1302) */
-#define OP_FLAG_XBAR         0x10  /* OP_MOD of an xbar: a zero or null divisor raises domain (#1355) */
+#define OP_FLAG_XBAR         0x10  /* OP_MOD (a float's OP_DIV) of an xbar: a zero or null divisor raises domain (#1355) */
 #define OP_FLAG_NARROW_AS    0x20  /* explicit as to I16/I32 can produce a null sentinel */
 #define OP_FLAG_WHERE_DEFER  0x40  /* a select's where: wired under its group for the first-N route (#1695) */
 #define OP_FLAG_RUN_TYPE     0x80  /* OP_RUN_TYPE holds the type the node's value has when it runs (#2064) */

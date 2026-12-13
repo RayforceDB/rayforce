@@ -15521,7 +15521,8 @@ static bool group_tbl_parted(ray_t* tbl) {
  *   the math functions, neg, abs, not, the rounding family of numbers;
  *   + - * / % div, pow, min and max of two, and, or of numbers;
  *   an xbar whose bucket is a literal, neither zero nor null: its modulo
- *   carries no OP_FLAG_XBAR; one that does is never proven;
+ *   (a float's division) carries no OP_FLAG_XBAR; one that does is never
+ *   proven;
  *   a time's lowered arithmetic: a time and an integer, two of one type, a
  *   DATE or TIMESTAMP and a TIME; a duration's, as ray_timespan_binary_type
  *   has it;
@@ -15564,6 +15565,7 @@ static int8_t count_arg_type2(ray_graph_t* g, const ray_op_t* n, int8_t a, int8_
         if (n->flags & OP_FLAG_XBAR) return 0;
         /* fallthrough */
     case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_IDIV: case OP_MIN2: case OP_MAX2:
+        if (n->flags & OP_FLAG_XBAR) return 0;   /* a float xbar's division */
         if (cat_num(a) && cat_num(b)) return cat_num(n->out_type) ? n->out_type : 0;
         if (span) { int8_t t = ray_timespan_binary_type(n->opcode, a, b); return t > 0 ? t : 0; }
         if (n->opcode == OP_MUL || n->opcode == OP_DIV || n->opcode == OP_IDIV) return 0;
