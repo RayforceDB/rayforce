@@ -4817,6 +4817,12 @@ static ray_t* query_named_params(ray_t* fn, ray_t* tbl) {
  * column's path (ts.ss), an accessor or a call (d.dd, gp.read), a table's
  * column and a local's path are walked by the evaluator.  Read so, the
  * name reads as a plain global holding that value does (#2786). */
+/* Set while select_alias_helper_cols writes an output's helpers in place,
+ * where a helper's free member path of a global dict is written as it is
+ * (#2775). */
+static _Thread_local bool g_inline_dotted_globals;
+static _Thread_local int g_inline_dotted_written;   /* such paths written there */
+
 static ray_t* dotted_dict_value(int64_t id, ray_t* tbl) {
     const int64_t* segs;
     int n = ray_sym_segs(id, &segs);
@@ -9029,6 +9035,26 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
              * to an earlier select alias. Quote the value so a SYM or LIST
              * constant cannot be reinterpreted as a column or a call. */
             ray_t* value = ray_env_get_global(expr->i64);
+            if (!value && RAY_UNLIKELY(g_inline_dotted_globals) && ray_sym_is_dotted(expr->i64)) {
+                /* where the by: alias route writes a helper in place, a
+                 * member path of a global dict (my.U) is written as it
+                 * is: written in the output it reads as a plain global
+                 * holding the value (#2786), as the helper's body there;
+                 * an earlier output of its first segment's name is caught
+                 * by the watch (#2775) */
+                ray_t* dv = dotted_dict_value(expr->i64, tbl);
+                if (!dv) return NULL;
+                ray_release(dv);
+                const int64_t* segs;
+                ray_sym_segs(expr->i64, &segs);
+                ray_t* head = ray_sym(segs[0]);
+                if (!head || RAY_IS_ERR(head)) { if (head) ray_error_free(head); return NULL; }
+                query_watch(head, 1, 0);
+                ray_release(head);
+                g_inline_dotted_written++;
+                ray_retain(expr);
+                return expr;
+            }
             /* after a statement with an effect: the name, read when the
              * value is, unless the query's scope would read another */
             if (lead_walk && g_inline_no_globals) {
@@ -35508,7 +35534,22 @@ static int select_helper_free_col(ray_t* e, ray_t* ps, ray_t* tbl, ray_t* outs, 
             /* a global vector the body reads: written in the output it is
              * matched to the groups (#2137), as the helper's body written
              * there reads it (#2762) */
-            ray_t* g = ray_sym_is_dotted(e->i64) ? NULL : ray_env_get_global(e->i64);
+            if (RAY_UNLIKELY(ray_sym_is_dotted(e->i64))) {
+                /* a member path of a global dict (my.U), as the plain
+                 * global holding its value (dotted_dict_value, #2786),
+                 * unless a parameter or an output names its first segment
+                 * (#2775) */
+                const int64_t* segs;
+                if (ray_sym_segs(e->i64, &segs) < 1 || select_is_out_name(outs, segs[0])) return 0;
+                for (int64_t i = 0; ps->type == RAY_SYM && i < ps->len; i++)
+                    for (int j = 0; j < ray_sym_segs(e->i64, &segs); j++)
+                        if (sym_cell_runtime_id(ps, i) == segs[j]) return 0;
+                ray_t* dv = dotted_dict_value(e->i64, tbl);
+                int r = dv && ray_is_vec(dv) && dv->type != RAY_STR ? 2 : 0;
+                if (dv) ray_release(dv);
+                return r;
+            }
+            ray_t* g = ray_env_get_global(e->i64);
             return g && ray_is_vec(g) && g->type != RAY_STR && !select_is_out_name(outs, e->i64) ? 2 : 0;
         }
         return select_is_out_name(outs, e->i64) ? -1 : 1;
@@ -35677,12 +35718,23 @@ static ray_t* select_alias_helper_cols(ray_t* v, ray_t* tbl, ray_t* outs, ray_t*
     /* a global vector is read where the query is planned: only when no
      * clause can set it first, where the written form reads the new value */
     if (k == 2) {
+        /* a helper reading a dotted name declines on any write a clause
+         * makes, as #2772 read every effect (reads.dotted, #2792) */
         fx_names_t reads = { .k = 0, .any = false, .dotted = false };
         select_helper_reads(v, NULL, &reads, 0);
         if (select_clauses_may_set(vals, &reads, NULL)) return NULL;
     }
+    bool was = g_inline_dotted_globals;
+    int wrote0 = g_inline_dotted_written;
+    g_inline_dotted_globals = true;
     ray_t* x = query_inline_helpers(v, tbl);
+    g_inline_dotted_globals = was;
+    bool dotted = g_inline_dotted_written != wrote0;
+    g_inline_dotted_written = wrote0;
     if (!x || RAY_IS_ERR(x)) return x;
+    /* a member path written in place beside an aggregate of the body, as
+     * (+ s (first my.U)): the route as before, which answers it */
+    if (dotted && x != v && expr_contains_agg(x)) { ray_release(x); return NULL; }
     if (x == v || query_expr_has_helper(x) ||
         (k == 1 && select_names_new_col(x, v, tbl, outs, 0) != 1)) { ray_release(x); return NULL; }
     return x;
