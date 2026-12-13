@@ -49026,6 +49026,18 @@ static bool fallback_reads_row_vec(ray_t* e, ray_t* tbl, int depth) {
         if (fallback_reads_row_vec(((ray_t**)ray_data(e))[i], tbl, depth + 1)) return true;
     return false;
 }
+/* The output `v` as the fallback reads its vectors: with its helpers written
+ * in place when they all are, so a helper's vector as long as the table is
+ * read as its body written in the output reads it (#2754); `v` itself
+ * otherwise.  Owned. */
+static ray_t* fallback_row_vec_text(ray_t* v, ray_t* tbl) {
+    if (!query_expr_has_helper(v)) { ray_retain(v); return v; }
+    ray_t* x = query_inline_helpers(v, tbl);
+    if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); ray_retain(v); return v; }
+    if (x != v && query_expr_has_helper(x)) { ray_release(x); ray_retain(v); return v; }
+    return x;
+}
+
 static __attribute__((noinline, cold)) ray_t* select_fallback_row_vecs(ray_t* dict, ray_t* tbl) {
     ray_t* keys = ray_dict_keys(dict);
     ray_t* vals = ray_dict_vals(dict);
@@ -49037,13 +49049,15 @@ static __attribute__((noinline, cold)) ray_t* select_fallback_row_vecs(ray_t* di
     int nv = 0;
     for (int64_t i = 0; i < nd; i++) {
         if (select_clause_key(rid, sym_cell_runtime_id(keys, i))) continue;
-        ray_t* v = ((ray_t**)ray_data(vals))[i];
-        if (!v || v->type != RAY_LIST || (v->attrs & ATTR_QUOTED)) continue;
-        if (!fallback_reads_row_vec(v, tbl, 0)) continue;
+        ray_t* v0 = ((ray_t**)ray_data(vals))[i];
+        if (!v0 || v0->type != RAY_LIST || (v0->attrs & ATTR_QUOTED)) continue;
+        ray_t* v = fallback_row_vec_text(v0, tbl);
+        if (!fallback_reads_row_vec(v, tbl, 0)) { ray_release(v); continue; }
         ray_t* rg[16];
         g_row_globals_static = true;
         int n = row_globals_of(v, tbl, rg, 16, true);
         g_row_globals_static = false;
+        ray_release(v);   /* the vectors it holds are the globals' or the dict's */
         /* at 16 more may have been left out: the select keeps its route */
         if (n == 16) return NULL;
         for (int j = 0; j < n; j++) {
@@ -49076,19 +49090,21 @@ static __attribute__((noinline, cold)) ray_t* select_fallback_row_vecs(ray_t* di
     for (int64_t i = 0; i < nd && engine && !RAY_IS_ERR(engine); i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (select_clause_key(rid, kid)) continue;
-        ray_t* v = ((ray_t**)ray_data(vals))[i];
-        if (!v || v->type != RAY_LIST || (v->attrs & ATTR_QUOTED)) continue;
+        ray_t* v0 = ((ray_t**)ray_data(vals))[i];
+        if (!v0 || v0->type != RAY_LIST || (v0->attrs & ATTR_QUOTED)) continue;
+        ray_t* v = fallback_row_vec_text(v0, tbl);
         /* each output reads as columns only the vectors it reads as rows */
-        if (!fallback_reads_row_vec(v, tbl, 0)) continue;
+        if (!fallback_reads_row_vec(v, tbl, 0)) { ray_release(v); continue; }
         ray_t* rg[16];
         int64_t nm[16] = { 0 };   /* each is set: the first walk found every vector */
         g_row_globals_static = true;
         int n = row_globals_of(v, tbl, rg, 16, true);
         g_row_globals_static = false;
-        if (n == 0) continue;
+        if (n == 0) { ray_release(v); continue; }
         for (int j = 0; j < n; j++)
             for (int q = 0; q < nv; q++) if (vecs[q] == rg[j]) nm[j] = names[q];
         ray_t* x = row_globals_subst(v, tbl, rg, nm, n);
+        ray_release(v);
         if (!x || RAY_IS_ERR(x)) { ray_release(engine); engine = x ? x : ray_error("oom", NULL); break; }
         engine = query_dict_upsert_key(engine, ray_sym(kid), x);
         ray_release(x);

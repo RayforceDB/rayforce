@@ -2362,8 +2362,12 @@ projection calls row by row (`date`, `time`, `split`, `.emb.tokens`); others
 such as `(+ W 1)` or `(dd W)` are evaluated over the whole vector, which is
 already the column's answer. A vector written in place as long as the table
 is read the same way. A helper whose body has an effect (a `set`), or
-rebinds, calls or passes on its parameter, keeps the whole vector: given
-`W` it reads `W` whole, as before. The two contexts side by side, over a
+rebinds, calls or passes on its parameter, keeps the whole vector for such a
+builtin: given `W`, `(date (h W))` reads `W` whole, as before. That rule is
+the row-by-row builtins' only; a helper handed `W` that `+` or another
+builtin reads elementwise answers as its body written in place, beside an
+output that leaves the select to the evaluator too
+([#2754](https://github.com/RayforceDB/rayforce/issues/2754)). The two contexts side by side, over a
 table of `n` rows:
 
 | vector in a row position | in an aggregate, `fold` or `filter` | in a projection |
@@ -2404,7 +2408,12 @@ A `let` of such a value in a `do` counts, as does a lambda written in place
 around one, and a dotted read such as `T2.a`
 ([#2643](https://github.com/RayforceDB/rayforce/issues/2643)). An output that
 is such a call by itself keeps its route, and a call that holds an aggregate or
-a literal symbol naming an output is not one. A helper with several statements is not inlined;
+a literal symbol naming an output is not one. A vector as long as the table that a helper's
+body reads elementwise, a literal or a global, is read the same way when
+another output leaves the select to the evaluator: beside `(enlist v)`,
+`(h v)` with `h` bound to `(fn [x] (+ x V))` is `(+ v V)` written there, a
+value per row, where each row read the whole vector
+([#2754](https://github.com/RayforceDB/rayforce/issues/2754)). A helper with several statements is not inlined;
 one whose statements before its value bind nothing but a `let` of a pure
 expression and name no parameter is written in place as a `do` of its
 statements and answers as its body written in place, so under `by:`
