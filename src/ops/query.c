@@ -42609,6 +42609,13 @@ unsigned update_scan_body(ray_t* e, ray_t* tbl, bool in_agg, int depth, bool wit
     unsigned r = 0;
     if (in_agg && (agg || query_expr_has_helper(e))) r |= 2;
     if (kind == 1 && update_spread_arg(el[1], tbl) && !ray_env_has_lexical_local(h->i64)) r |= 1;
+    /* first, last, min, max, mode or avg of an if: perhaps one of a string
+     * (str_if_agg_arg), which update_count_atoms writes as the direct call */
+    if (RAY_UNLIKELY(agg && kind == 2 && e->len == 2 && el[1] && el[1]->type == RAY_LIST &&
+                     !(el[1]->attrs & ATTR_QUOTED) && el[1]->len >= 4 &&
+                     walk_head_form(((ray_t**)ray_data(el[1]))[0]) &&
+                     ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(el[1]))[0]))))
+        r |= 1;
     for (int64_t k = 1; k < e->len && (r != 3 || (with_in && !UPD_IN_FOUND(g))); k++)
         r |= with_in ? update_scan_in(el[k], tbl, in_agg || agg, depth + 1, mask, g)
                      : update_scan(el[k], tbl, in_agg || agg, depth + 1);
@@ -44198,6 +44205,121 @@ static bool str_if_count_arg(ray_t* a, ray_t* tbl, ray_t* outs) {
     return expr_reads_no_column(a, tbl) && !expr_names_output(a, outs, 0);
 }
 
+/* The globals an if's arms are read ahead by (str_if_arm_atom), and what
+ * the if may write before one is read: the names its set and let forms
+ * bind, or `any` when it may write any (a lambda, a call of one, a
+ * builtin that runs code, a set or let of a computed name). */
+enum { STR_IF_NAMES = 16 };
+typedef struct {
+    int64_t read[STR_IF_NAMES]; int nread;
+    int64_t wrote[STR_IF_NAMES]; int nwrote;
+    bool any;
+} str_if_names_t;
+
+/* Does the arm `a` of an if give a string atom, as written: a string, a
+ * global holding one, a do whose last form does?  A global read so is
+ * kept in `w`. */
+static bool str_if_arm_atom(ray_t* a, str_if_names_t* w, int depth) {
+    if (!a || depth > 32) return false;
+    if (a->type == -RAY_SYM) {
+        if ((a->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(a->i64)) return false;
+        ray_t* g = ray_env_get_global(a->i64);
+        if (!g || RAY_IS_ERR(g) || g->type != -RAY_STR || w->nread >= STR_IF_NAMES) return false;
+        w->read[w->nread++] = a->i64;
+        return true;
+    }
+    if (a->type != RAY_LIST) return a->type == -RAY_STR;
+    if ((a->attrs & ATTR_QUOTED) || a->len < 2) return false;
+    if (walk_head_form(((ray_t**)ray_data(a))[0]) == (const void*)ray_do_fn)
+        return str_if_arm_atom(((ray_t**)ray_data(a))[a->len - 1], w, depth + 1);
+    return false;
+}
+
+/* Does every call in `e`, part of an if, pass count_arg_pure, but a set
+ * or let of a name written (kept in w->wrote) and the forms that only
+ * order or pick their operands (do, if, and, or, quote)?  Anything else
+ * may write any global, so w->any is set. */
+static void str_if_writes(ray_t* e, str_if_names_t* w, int depth) {
+    if (!e || w->any) return;
+    if (depth > 32 || e->type == RAY_LAMBDA) { w->any = true; return; }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    ray_t* f = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) ? ray_env_get_head(h->i64) : NULL;
+    const void* p = f && f->type >= RAY_UNARY && f->type <= RAY_VARY ? (const void*)(uintptr_t)f->i64 : NULL;
+    if (p == (const void*)ray_quote_fn) return;
+    if (p && (p == (const void*)ray_set_fn || p == (const void*)ray_let_fn)) {
+        /* a name written: its own; a computed one: any */
+        if (e->len != 3 || !es[1] || es[1]->type != -RAY_SYM || w->nwrote >= STR_IF_NAMES) { w->any = true; return; }
+        w->wrote[w->nwrote++] = es[1]->i64;
+        str_if_writes(es[2], w, depth + 1);
+        return;
+    }
+    if (p && (p == (const void*)ray_do_fn || ray_is_cond_fn(p) || p == (const void*)ray_and_vary_fn ||
+              p == (const void*)ray_or_vary_fn)) {
+        for (int64_t i = 1; i < e->len; i++) str_if_writes(es[i], w, depth + 1);
+        return;
+    }
+    if (!count_arg_pure(e, 0)) w->any = true;
+}
+
+/* May the if `a` bind a global its arm was read ahead by (w->read) before
+ * the arm reads it: a set or let of it, or a write of any name? */
+static bool str_if_read_moves(ray_t* a, str_if_names_t* w) {
+    if (w->nread == 0) return false;
+    str_if_writes(a, w, 0);
+    if (w->any) return true;
+    for (int i = 0; i < w->nwrote; i++)
+        for (int j = 0; j < w->nread; j++)
+            if (w->wrote[i] == w->read[j]) return true;
+    return false;
+}
+
+/* Is `a`, the argument of first, last, min, max, mode, sum, avg or prod,
+ * a one-value if with an else arm, reading no column nor earlier output,
+ * whose value is a string atom: the arm its tests take one as written,
+ * the tests each a literal boolean or a pure call of no form whose value,
+ * read ahead, is a boolean (a global, a comparison of globals); else
+ * every arm one.  A global an arm is read ahead by counts only when
+ * nothing in the if may bind it first (str_if_read_moves).  Its aggregate
+ * is the direct call's on every route (#2712).  An if that may give a
+ * number, a symbol or a vector keeps its route. */
+static bool str_if_agg_arg(ray_t* a, ray_t* tbl, ray_t* outs) {
+    if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len < 4 || (a->len & 1)) return false;
+    ray_t** as = (ray_t**)ray_data(a);
+    const void* f = walk_head_form(as[0]);
+    if (!f || !ray_is_cond_fn(f)) return false;
+    if (!expr_reads_no_column(a, tbl) || expr_names_output(a, outs, 0)) return false;
+    /* the arm the tests take, when each is known ahead */
+    int64_t arm = -1;
+    for (int64_t i = 1; i + 1 < a->len && arm < 0; i += 2) {
+        ray_t* t = as[i];
+        bool taken;
+        if (t && t->type == -RAY_BOOL && !(t->attrs & ATTR_QUOTED)) {
+            taken = t->b8 != 0;
+        } else {
+            if (!t || !count_arg_pure(t, 0) || expr_has_form(t, 0)) { arm = -2; break; }
+            ray_t* v = query_spec_eval(t);
+            bool ok = v && v->type == -RAY_BOOL;
+            taken = ok && v->b8 != 0;
+            if (v) ray_release(v);
+            if (!ok) { arm = -2; break; }
+        }
+        if (taken) arm = i + 1;
+    }
+    if (arm == -1) arm = a->len - 1;   /* no test taken: the else arm */
+    str_if_names_t w = { .nread = 0, .nwrote = 0, .any = false };
+    if (arm >= 0) {
+        if (str_if_arm_atom(as[arm], &w, 0)) return !str_if_read_moves(a, &w);
+    }
+    /* else every arm one */
+    w.nread = 0; w.nwrote = 0; w.any = false;
+    bool all = true;
+    for (int64_t i = 2; i <= a->len && all; i += 2)   /* the arms, then the else arm */
+        all = str_if_arm_atom(as[i < a->len ? i : a->len - 1], &w, 0);
+    return all && !str_if_read_moves(a, &w);
+}
+
 /* (f x), a call of the builtin `f`'s function object, made fresh: no name
  * of the query's frame, a column or a binding, is read for it.  NULL when
  * out of memory. */
@@ -44414,6 +44536,34 @@ static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int* n, int dep
             }
             if (call) ray_error_free(call);
             if (fn && fn->type == RAY_UNARY) return ray_error("oom", NULL);
+        }
+        /* first, last, min, max, mode, sum, avg and prod of such an if:
+         * the direct call's value, (f x) with `f` the builtin's function
+         * object, run once when the query runs and read as one value,
+         * first's private name over (enlist v), as (str_agg_one_value)
+         * reads a string atom's (#2712).  An effect in an arm runs once, as
+         * count's; of "" the call raises the direct call's error */
+        if ((op == OP_FIRST || op == OP_LAST || op == OP_MIN || op == OP_MAX || op == OP_MODE ||
+             op == OP_SUM || op == OP_AVG || op == OP_PROD) && str_if_agg_arg(el[1], tbl, outs)) {
+            ray_t* fn = agg_head_fn(h->i64);
+            if (fn && fn->type == RAY_UNARY) {
+                ray_t* call = builtin_call1(fn, el[1]);
+                ray_t* eh = call ? ray_fn_core_vary("enlist", RAY_FN_NONE, ray_enlist_fn) : NULL;
+                ray_t* en = eh && !RAY_IS_ERR(eh) ? builtin_call1(eh, call) : NULL;
+                ray_t* vf = en ? ray_fn_core_unary("vector", RAY_FN_NONE, fv_vec_value_fn) : NULL;
+                ray_t* arg = vf && !RAY_IS_ERR(vf) ? builtin_call1(vf, en) : NULL;
+                ray_t* ph = arg ? ray_sym(RAY_FIRST_HEAD_ID) : NULL;
+                ray_t* out = ph && !RAY_IS_ERR(ph) ? builtin_call1(ph, arg) : NULL;
+                ray_t* parts[] = { call, eh, en, vf, arg, ph };
+                for (int p = 0; p < 6; p++) {
+                    if (parts[p] && RAY_IS_ERR(parts[p])) ray_error_free(parts[p]);
+                    else if (parts[p]) ray_release(parts[p]);
+                }
+                if (!out) return ray_error("oom", NULL);
+                out->attrs = e->attrs;
+                (*n)++;
+                return out;
+            }
         }
         /* first, last, min, max and mode; and sum, avg and prod, whose
          * direct call of a string is the string itself, under first's

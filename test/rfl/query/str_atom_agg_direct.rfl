@@ -152,8 +152,46 @@
 (at (select {r: (count (if true (do (set ne (+ ne 1)) "abcd") "z")) from: t where: (> v 9)}) 'r) -- [4]
 ne -- 6
 (at (select {r: (count (if true "abcd" "z")) from: t}) 'r) -- [4]
-;; a string an if gives: under by: read as its arm, as update reads it;
-;; a keyless select keeps the whole string, as before
+;; a string an if gives: the direct call's character on every route,
+;; keyless, under by: and in update (#2712)
 (at (select {n: (first (if true "abcd" 0)) from: t by: k}) 'n) -- ["a" "a"]
 (at (update {n: (first (if true "abcd" 0)) from: t}) 'n) -- ["a" "a" "a" "a" "a"]
-(at (select {n: (first (if true "abcd" 0)) from: t}) 'n) -- ["abcd"]
+(at (select {n: (first (if true "abcd" 0)) from: t}) 'n) -- ["a"]
+;; when its tests take the string, read ahead from globals; an if that
+;; gives a number, a symbol or a vector keeps its route, as one with no
+;; string arm
+(set GT true)
+(set GF false)
+(at (select {n: (first (if GF 7 "abcd")) from: t}) 'n) -- ["a"]
+(at (select {n: (first (if GT "abcd" [1 2])) from: t by: k}) 'n) -- ["a" "a"]
+(at (select {n: (sum (if GT 7 "abcd")) from: t by: k}) 'n) -- (at (select {n: (sum (if GT 7 8)) from: t by: k}) 'n)
+(at (select {n: (first (if GT 7 "abcd")) from: t where: (> v 9)}) 'n) -- [0Nl]
+(at (select {n: (first (if GT (quote q) "abcd")) from: t}) 'n) -- [q]
+(at (update {n: (last (if GT [1 2 3 4 5] "abcd")) from: t}) 'n) -- [5 5 5 5 5]
+;; a global an arm is read ahead by counts only when every call in the
+;; if is pure, a set or let of another name aside: a set or let of it, a
+;; helper, eval, a lambda handed to map keep the route as before, here 7
+;; a row
+(set S "abcd")
+(at (select {n: (sum (if true (do (set S 7) S) "z")) from: t by: k}) 'n) -- [14 21]
+(set S "abcd")
+(at (select {n: (sum (if true (do (set S 7) S) "z")) from: t}) 'n) -- [35]
+(set S "abcd")
+(at (update {n: (sum (if true (do (set S 7) S) "z")) from: t}) 'n) -- [35 35 35 35 35]
+(set S "abcd")
+(at (select {n: (first (if true (do (set S 7) S) "z")) from: t where: (> v 9)}) 'n) -- [0Nl]
+(set S "abcd")
+(at (select {n: (avg (if true (do (set S 'q) S) "z")) from: t}) 'n) !- type
+(set S "abcd")
+(set hS (fn [] (set S 7)))
+(at (select {n: (sum (if true (do (hS) S) "z")) from: t by: k}) 'n) -- [14 21]
+(set S "abcd")
+(at (select {n: (first (if true (do (eval (quote (set S 7))) S) "z")) from: t by: k}) 'n) -- [7 7]
+(set S "abcd")
+(set L (list (fn [x] (set S 7))))
+(at (select {n: (sum (if true (do (map (at L 0) [1]) S) "z")) from: t by: k}) 'n) -- [14 21]
+(set L 0)
+;; another name set: the string read ahead stands
+(set S "abcd")
+(at (select {n: (first (if true (do (set Z 5) S) "z")) from: t by: k}) 'n) -- ["a" "a"]
+(set S "abcd")

@@ -2185,7 +2185,21 @@ strings, written, held by a global, or the last form of a `do` with an
 effect before it, is the length of the string it gives on every route, the
 effect run once a query: `(count (if true (do (set n (+ n 1)) "abcd")
 "z"))` is `4` alone, under `where:`, beside a column, in each group and in
-`update`. A lambda written in place or a named helper whose body is
+`update`. So are `first`, `last`, `min`, `max`, `mode`, `sum`, `avg` and
+`prod` of a one-value `if` that reads no column and gives a string atom:
+one whose arms are all strings as written (a string, a global holding
+one, the last form of a `do`), or whose tests, each a literal or a call
+over globals with no effect, take such an arm, and a global an arm reads
+counts only when every call in the `if` is one of pure builtins, a `set`
+or `let` of another name aside (a helper, `eval` or a lambda handed to
+`map` may set it first). They give the direct
+call's value on every route, the effect run once a query. An `if` that
+may give a number, a symbol or a vector keeps its route. `(first (if true "abcd" 0))`
+and `(first (if GT (do (set n (+ n 1)) "abcd") "z"))` with `GT` true are
+`"a"` alone, under `where:`, beside a column, in each group and in
+`update`, and `(first (if true "" "z"))` raises `domain`, as the direct
+call does ([#2712](https://github.com/RayforceDB/rayforce/issues/2712)).
+A lambda written in place or a named helper whose body is
 such an aggregate gives the same value, a row each, as any of their calls
 does. When the direct call raises, the query raises the same error:
 `(first "")` is the `domain` error and `(med "z")` the `type` error.
@@ -2219,12 +2233,11 @@ Until 2026-12 the string was one value spread over the rows: alone,
 `last` gave the whole string, while beside an
 output the evaluator answers, inside arithmetic and in `update` the string
 was read as its characters. A string column and a string vector keep their
-answers. An aggregate other than `count` of a string an `if` gives does not
-yet answer as the direct call on every route
-([#2712](https://github.com/RayforceDB/rayforce/issues/2712)): in a keyless
-select `(first (if true "abcd" 0))` is the whole string, and under `by:`
-and in `update` `"a"`; an `if` whose arms are all strings is one string a
-row in `update`, `(first (if true "abcd" "z"))` the whole string there.
+answers. An aggregate other than `count` of a string an `if` gives
+depended on how the `if`'s test was written: `(first (if true "abcd" 0))`
+was the whole string in a keyless select and `"a"` under `by:` and in
+`update`, and `(first (if true "abcd" "z"))` the whole string in `update`
+and beside a column, where a test held by a global gave `"a"`.
 
 A scalar that a helper the planner does not inline returns stands for every
 row too, here and under
