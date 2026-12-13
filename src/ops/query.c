@@ -50674,6 +50674,24 @@ static bool dotted_reads_members(int64_t id, ray_t* ps, ray_t** st, int64_t ns, 
     if (!h) return false;
     return h->type == RAY_TABLE ? tbl_has_col(h, segs[1]) : ray_dict_find_sym(h, segs[1]) >= 0;
 }
+/* Set while lambda_body_folds_in reads a named helper's body, whose names
+ * are its own frame's and the globals', never the query's locals. */
+static RAY_TLS bool t_folds_in_named;
+/* The helper a parameter or `let` of the query's scope named `id` holds
+ * (query_local_helper), called in a lambda written in the query with the
+ * parameters `ps` and the statements `st[0..ns)`: NULL when that lambda or
+ * one around it may bind the name, when a column of `tbl` has it (the call
+ * keeps its route, #2728), or when no local holds such a helper. */
+__attribute__((noinline, cold))
+static ray_t* folds_local_helper(int64_t id, ray_t* ps, ray_t** st, int64_t ns, ray_t* tbl) {
+    if (!ray_env_any_lexical_local()) return NULL;
+    if (frame_may_bind(ps, st, ns, id)) return NULL;
+    for (const dotted_frame_t* f = t_dotted_outer; f; f = f->up)
+        if (frame_may_bind(f->ps, f->st, f->ns, id)) return NULL;
+    if (tbl && tbl->type == RAY_TABLE && ray_table_has_col(tbl, id)) return NULL;
+    ray_t* lv = ray_env_get_lexical_local(id);
+    return query_local_helper(lv) ? lv : NULL;
+}
 /* Does `e` call a helper -- inlined, or by its body when it cannot be --
  * that folds or indexes with at a value given it from a column: a helper
  * folding its argument folds the (kept) column, as inline (#1429).  A
@@ -50703,14 +50721,21 @@ static bool lambda_body_folds_in(ray_t* e, ray_t* ps, ray_t** st, int64_t ns, bo
         return r;
     }
     if (es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)) {
-        ray_t* fn = ray_env_get_global(es[0]->i64);
+        /* in a lambda written in the query, a parameter or `let` of the
+         * query's scope holding a helper (query_local_helper) is that
+         * helper, as its own name is (#2767) */
+        ray_t* fn = st && !t_folds_in_named ? folds_local_helper(es[0]->i64, ps, st, ns, tbl) : NULL;
+        if (!fn) fn = ray_env_get_global(es[0]->i64);
         ray_t* fb = fn && fn->type == RAY_LAMBDA ? QBODY(fn) : NULL;
         /* a helper called by name reads its names in its own frame only */
         const dotted_frame_t* was = t_dotted_outer;
+        bool named_was = t_folds_in_named;
         t_dotted_outer = NULL;
+        t_folds_in_named = true;
         bool r = fb && lambda_body_folds_in(fb, LAMBDA_PARAMS(fn), fb->type == RAY_LIST ? (ray_t**)ray_data(fb) : NULL,
                                             fb->type == RAY_LIST ? fb->len : 0, true, tbl, depth + 1);
         t_dotted_outer = was;
+        t_folds_in_named = named_was;
         if (r) return true;
     }
     /* a call's head is no value read: `ns.f` called is not a member read;
@@ -50917,14 +50942,35 @@ static bool expr_names_group_code(ray_t* e, ray_t* tbl, bool head, int depth) {
     return false;
 }
 
-/* The parameters of the lambda written in place whose body
- * query_code_needs_group walks (qcng_inplace), or NULL. */
-static _Thread_local ray_t* g_qcng_inplace_params;
+/* The parameters of the lambdas written in place whose bodies
+ * query_code_needs_group walks (qcng_inplace), innermost first, or NULL:
+ * a lambda written in such a body reads its names there too (#2767). */
+typedef struct qcng_frame {
+    ray_t*                   ps;
+    const struct qcng_frame* up;
+} qcng_frame_t;
+static _Thread_local const qcng_frame_t* g_qcng_inplace_params;
 static bool qcng_inplace_param(int64_t id) {
-    ray_t* ps = g_qcng_inplace_params;
-    if (ps && ps->type != RAY_SYM) return ray_len(ps) > 0;
-    for (int64_t k = 0; ps && k < ps->len; k++) if (sym_cell_runtime_id(ps, k) == id) return true;
+    for (const qcng_frame_t* f = g_qcng_inplace_params; f; f = f->up) {
+        ray_t* ps = f->ps;
+        if (ps && ps->type != RAY_SYM) { if (ray_len(ps) > 0) return true; continue; }
+        for (int64_t k = 0; ps && k < ps->len; k++) if (sym_cell_runtime_id(ps, k) == id) return true;
+    }
     return false;
+}
+/* query_code_needs_group of the statements of `lam`, a lambda written in
+ * place, its parameters pushed on the frames above: a name of the body
+ * they do not shadow and the enclosing function holds as a local is that
+ * local (#2478), however deep the lambda is written (#2767). */
+static bool qcng_inplace_body(ray_t* lam, int depth, int* budget, bool verbs) {
+    const qcng_frame_t* was = g_qcng_inplace_params;
+    qcng_frame_t here = { ((ray_t**)ray_data(lam))[1] /* not-a-table */, was };
+    g_qcng_inplace_params = &here;
+    bool hit = false;
+    for (int64_t i = 2; i < lam->len && !hit; i++)
+        hit = query_code_needs_group(((ray_t**)ray_data(lam))[i], NULL, false, depth + 1, budget, verbs);
+    g_qcng_inplace_params = was;
+    return hit;
 }
 
 /* query_code_needs_group of the call `e` of a lambda written in place */
@@ -50935,15 +50981,7 @@ static bool qcng_inplace(ray_t* e, ray_t* tbl, int depth, int* budget, bool verb
     if (tbl && verbs &&
         helper_call_tests_rows(lam_ps, (ray_t**)ray_data(es[0]) + 2, es[0]->len - 2, es + 1, e->len - 1, tbl, true))
         return true;
-    /* a name of the body its parameters do not shadow and the enclosing
-     * function holds as a local is that local, read as on dev (#2478) */
-    ray_t* was = g_qcng_inplace_params;
-    g_qcng_inplace_params = ((ray_t**)ray_data(es[0]))[1];   /* not-a-table */
-    bool hit = false;
-    for (int64_t i = 2; i < es[0]->len && !hit; i++)
-        hit = query_code_needs_group(((ray_t**)ray_data(es[0]))[i], NULL, false, depth + 1, budget, verbs);
-    g_qcng_inplace_params = was;
-    if (hit) return true;
+    if (qcng_inplace_body(es[0], depth, budget, verbs)) return true;
     for (int64_t i = 1; i < e->len; i++)
         if (query_code_needs_group(es[i], tbl, false, depth + 1, budget, verbs)) return true;
     return false;
@@ -50994,6 +51032,10 @@ static bool query_code_needs_group(ray_t* e, ray_t* tbl, bool head, int depth, i
      * called with the group's rows, as one using a whole-column verb is
      * (#1429) */
     if (!tbl && call_is_fold_or_at(e)) return true;
+    /* a lambda written in the body of one written in place: its own
+     * parameters shadow the locals too (#2767) */
+    if (!tbl && RAY_UNLIKELY(g_qcng_inplace_params != NULL) && head_is_fn_literal(e))
+        return qcng_inplace_body(e, depth, budget, verbs);
     ray_t** es = (ray_t**)ray_data(e);
     /* in the query's own expression, a call through a computed head the
      * entry left as written (one giving a lambda under by:,
@@ -51094,7 +51136,7 @@ static bool query_code_needs_group_v(ray_t* e, ray_t* tbl, int depth, int* budge
         ray_t* body = QBODY(e);
         /* a helper's body reads its own names and globals, not the query's
          * frames, whoever calls it */
-        ray_t* was = g_qcng_inplace_params;
+        const qcng_frame_t* was = g_qcng_inplace_params;
         g_qcng_inplace_params = NULL;
         bool r = body && query_code_needs_group(body, NULL, false, depth + 1, budget, verbs);
         g_qcng_inplace_params = was;
@@ -51128,8 +51170,12 @@ static bool query_helper_call_hoists(ray_t* e, ray_t* tbl, ray_t* f) {
     for (int64_t i = 1; i < e->len && !needs; i++)
         needs = (es[i]->type == -RAY_SYM || key_literal_is_fn(es[i])) &&
                 query_code_needs_group(es[i], tbl, false, 0, &budget, true);
+    /* a lambda written in place reads the query's locals its parameters do
+     * not shadow, as qcng_inplace reads them: a let or a parameter holding
+     * a helper is that helper, as its own name is (#2767) */
     if (!needs)
         needs = f->type == RAY_LAMBDA ? query_code_needs_group_v(f, NULL, 0, &budget, true)
+              : head_is_fn_literal(f) ? qcng_inplace_body(f, 0, &budget, true)
                                       : query_code_needs_group(f, NULL, false, 0, &budget, true);
     if (!needs) {
         ray_t* body = f->type == RAY_LAMBDA ? QBODY(f) : NULL;
