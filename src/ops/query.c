@@ -44572,10 +44572,14 @@ static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int* n, int dep
         /* first, last, min, max and mode; and sum, avg and prod, whose
          * direct call of a string is the string itself, under first's
          * private name (str_agg_one_value, #2718), and of "" the direct
-         * call's value too, (sum "") "" and (avg "") 0Nf (#2760).  The
-         * others keep their route */
+         * call's value too, (sum "") "" and (avg "") 0Nf (#2760).  all and
+         * any keep their route */
         bool whole = op == OP_SUM || op == OP_AVG || op == OP_PROD;
-        if ((op == OP_FIRST || op == OP_LAST || op == OP_MIN || op == OP_MAX || op == OP_MODE || whole) &&
+        /* med, var, dev, stddev and var_pop: of "" 0Nf, of any other
+         * string the direct call's type error (#2766) */
+        bool stat = op == OP_MEDIAN || op == OP_VAR || op == OP_VAR_POP || op == OP_STDDEV ||
+                    op == OP_STDDEV_POP;
+        if ((op == OP_FIRST || op == OP_LAST || op == OP_MIN || op == OP_MAX || op == OP_MODE || whole || stat) &&
             str_atom_agg_arg(el[1], tbl, outs)) {
             bool raises = false;
             ray_t* v = str_agg_direct(h->i64, el[1], &raises);
