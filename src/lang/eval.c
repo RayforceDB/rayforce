@@ -1066,6 +1066,7 @@ static ray_t* symbol_head_fn(ray_t* obj, ray_t* sym, ray_t** ret) {
         ray_release(sym);
         return NULL;
     }
+    ray_env_widen_windows();   /* a name given at run time (#2757) */
     ray_t* fn = ray_env_resolve(sym->i64);
     if (!fn) fn = ray_env_query_only_head(sym->i64);   /* a call head (#1970) */
     if (!fn) {
@@ -6091,6 +6092,18 @@ ray_t* ray_fn(ray_t** args, int64_t n) {
         }
     }
 
+    /* A body that reads names given at run time (eval, resolve, a computed
+     * mutator target) captures every local: a narrow window binds them all
+     * first (#2757) */
+    if (RAY_UNLIKELY(ray_env_narrow_window_open())) {
+        bool dyn = false;
+        for (int64_t i = 1; i < n && !dyn; i++) {
+            int64_t weight = 0;
+            ray_t* m = ray_closure_mentioned_syms(args[i], &dyn, &weight);
+            if (!m) dyn = true; else ray_release(m);
+        }
+        if (dyn) ray_env_widen_windows();
+    }
     ray_t* caprows = NULL;
     uint32_t capq = 0;
     ray_t* closure = ray_env_capture_locals_rows(&caprows, &capq);
@@ -6099,6 +6112,12 @@ ray_t* ray_fn(ray_t** args, int64_t n) {
      * literal rule by running on the tree walker, so it is never compiled.
      * The serial of the query frame marks it. */
     if (!capq) capq = ray_env_query_serial();
+    /* it captures every local it can see, those a narrow window has not
+     * bound included, as a window binding them all gave it (#2757) */
+    if (capq && RAY_UNLIKELY(ray_env_narrow_window_open())) {
+        closure = ray_env_capture_narrow(closure, &caprows);
+        if (closure && RAY_IS_ERR(closure)) { if (caprows) ray_release(caprows); return closure; }
+    }
 
     /* Create lambda object (layout in eval.h): params, body, bytecode,
      * constants, n_locals, nfo, dbg, closure, capture row flags, query. */
@@ -8195,6 +8214,18 @@ op_scope_begin: {
      * OP_CALLD that follows can resolve them via the tree walker. */
     bool eval_window = code[ip - 1] == OP_SCOPE_EVAL;
     ray_t *syms = POP();
+    /* a narrow window (compile.c window_plan, #2757): only the locals the
+     * text names are bound; the frame keeps the whole window's names, so a
+     * builtin that reaches a name given at run time binds the rest from the
+     * slots when it runs (ray_env_widen_windows) */
+    const int64_t *full = NULL;
+    if (RAY_UNLIKELY(syms->type == RAY_LIST)) {
+        ray_t *plan = syms;
+        syms = ((ray_t**)ray_data(plan))[0];
+        full = (const int64_t*)ray_data(((ray_t**)ray_data(plan))[1]);   /* not-a-table */
+        ray_retain(syms);
+        ray_release(plan);   /* the code's constant: the names stay alive */
+    }
     /* The locals' row provenance travels with the bindings, so the tree
      * walker inside the window sees it as it sees any local's. */
     ray_err_t err = ray_env_scope_bind((const int64_t*)ray_data(syms),
@@ -8202,6 +8233,7 @@ op_scope_begin: {
                                        &vm.ps[vm.fp], &vm.rows[vm.fp], vm.fn);
     ray_release(syms);
     if (err != RAY_OK) goto vm_error_limit;
+    if (full) ray_env_window_link(full);
     /* An eval window serves the evaluated text: a lambda that text calls
      * resolves its free names past it (ray_env_resolve_compiled). */
     if (eval_window) ray_env_mark_eval_window();

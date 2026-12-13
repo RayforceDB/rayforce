@@ -66,6 +66,11 @@ typedef struct {
     const int64_t* slot_names;
     uint8_t* slot_rows;
     int32_t slot_count;
+    /* A narrow window's whole set of names (slot i <-> slot_full[i]), the
+     * slots slot_names leaves out (-1) still unbound: bound when a builtin
+     * that reaches a name given at run time runs (ray_env_widen_windows,
+     * #2757).  NULL once bound, and for any other frame. */
+    const int64_t* slot_full;
     /* RAY_SCOPE_CALL only: the call was made by name, so the body's text
      * was written outside the query and its literal symbols are literals. */
     uint8_t  named;

@@ -469,6 +469,39 @@ static bool sym_is_local_ref(compiler_t *c, int64_t id) {
     }
     return false;
 }
+/* Mark in `named` the local slots whose names `ast` names, quoted or not,
+ * in a symbol vector, or as a segment of a dotted name; `*dyn` is set when
+ * it names eval or resolve, which read names at run time. */
+static void mark_local_id(compiler_t *c, int64_t id, uint8_t *named, bool *dyn) {
+    if (id == sf_eval || id == sf_resolve) *dyn = true;
+    for (int32_t i = 0; i < c->n_locals && i < 256; i++)
+        if (c->locals[i].sym_id == id) named[i] = 1;
+}
+static void ast_mark_locals(compiler_t *c, ray_t *ast, uint8_t *named, bool *dyn) {
+    if (!ast) return;
+    if (ast->type == -RAY_SYM) {
+        mark_local_id(c, ast->i64, named, dyn);
+        const int64_t* segs = NULL;
+        int nseg = ray_sym_is_dotted(ast->i64) ? ray_sym_segs(ast->i64, &segs) : 0;
+        for (int k = 0; k < nseg; k++) mark_local_id(c, segs[k], named, dyn);
+        return;
+    }
+    if (ast->type == RAY_SYM) {
+        const int64_t *ids = (const int64_t*)ray_data(ast);
+        for (int64_t i = 0; i < ast->len; i++) mark_local_id(c, ids[i], named, dyn);
+        return;
+    }
+    if (ast->type == RAY_LIST) {
+        ray_t **elems = (ray_t**)ray_data(ast);
+        for (int64_t i = 0; i < ast->len; i++) ast_mark_locals(c, elems[i], named, dyn);
+        return;
+    }
+    if (ast->type == RAY_DICT) {  /* slot[0]=keys, slot[1]=vals */
+        ray_t **slots = (ray_t**)ray_data(ast);
+        ast_mark_locals(c, slots[0], named, dyn);
+        ast_mark_locals(c, slots[1], named, dyn);   /* not-a-table */
+    }
+}
 static bool ast_refs_locals(compiler_t *c, ray_t *ast) {
     if (!ast) return false;
     if (ast->type == -RAY_SYM)
@@ -1064,6 +1097,46 @@ static void compile_sf_return(compiler_t *c, ray_t *ast, ray_t **elems, int64_t 
     emit(c, OP_RET);
 }
 
+/* The window plan of a dynamic form whose text leaves a local of the frame
+ * unnamed (#2757): a list of the window binding only the locals the text
+ * names and the whole window `syms`.  OP_SCOPE_EVAL binds the first and
+ * links the frame to the second, so a builtin that reaches a name given
+ * at run time (eval, resolve, alter, insert, update, delete, upsert, env,
+ * a call through a symbol) binds the rest when it runs
+ * (ray_env_widen_windows): only such a call sees the unnamed locals, and
+ * text written in place by the query's planner, whose free names are the
+ * globals', does not.  NULL when the text names every local, or names eval
+ * or resolve, which read names at run time: the whole window then; an
+ * error out of memory. */
+static ray_t *window_plan(compiler_t *c, ray_t *ast, ray_t *syms) {
+    int32_t nsyms = (int32_t)syms->len;
+    const int64_t *ids = (const int64_t*)ray_data(syms);
+    uint8_t named[256] = {0};
+    bool dyn = false;
+    ast_mark_locals(c, ast, named, &dyn);
+    bool unnamed = false;
+    for (int32_t i = 0; i < c->n_locals && i < nsyms && !unnamed; i++)
+        unnamed = !named[i] && c->locals[i].sym_id >= 0 && ids[i] >= -1;
+    if (!unnamed || dyn) return NULL;
+    ray_t *narrow = ray_alloc((size_t)(nsyms > 0 ? nsyms : 1) * sizeof(int64_t));
+    ray_t *plan = ray_list_new(2);
+    if (!narrow || RAY_IS_ERR(narrow) || !plan || RAY_IS_ERR(plan)) {
+        if (narrow && !RAY_IS_ERR(narrow)) ray_release(narrow);
+        if (plan && !RAY_IS_ERR(plan)) ray_release(plan);
+        return ray_error("oom", NULL);
+    }
+    narrow->type = RAY_I64;
+    narrow->len = nsyms;
+    int64_t *nids = (int64_t*)ray_data(narrow);
+    for (int32_t i = 0; i < nsyms; i++)
+        nids[i] = i < c->n_locals && !named[i] && c->locals[i].sym_id >= 0 && ids[i] >= -1 ? -1 : ids[i];
+    ray_t **pl = (ray_t**)ray_data(plan);
+    pl[0] = narrow;
+    pl[1] = syms; ray_retain(syms);
+    plan->len = 2;
+    return plan;
+}
+
 /* Unrecognized special form: dynamic eval on the entire form.  The
  * special form re-evaluates its argument ASTs via the tree walker,
  * which resolves names through scope frames + globals and cannot
@@ -1074,7 +1147,12 @@ static void compile_dyn_form(compiler_t *c, ray_t *ast, bool all_locals) {
     /* The window binds the locals the form mentions (none in the
      * common globals-only case) and marks where the text's scope
      * ends: a function the text calls, or a window of whoever called
-     * this frame, sees none of them (OP_SCOPE_EVAL). */
+     * this frame, sees none of them (OP_SCOPE_EVAL).  A local the text
+     * does not name is bound only when a builtin that reaches a name given
+     * at run time runs in the window (window_plan): a query's planner
+     * writes a helper's body into the text, whose free names are the
+     * globals', and a local of such a name bound up front would capture
+     * them (#2757). */
     bool refs = all_locals || ast_refs_locals(c, ast);
     int32_t nsyms = window_len(c, refs ? c->n_locals : 0);
     ray_t *syms = ray_alloc((size_t)(nsyms > 0 ? nsyms : 1) * sizeof(int64_t));
@@ -1084,11 +1162,15 @@ static void compile_dyn_form(compiler_t *c, ray_t *ast, bool all_locals) {
     int64_t *ids = (int64_t*)ray_data(syms);
     for (int32_t i = 0; i < nsyms; i++)
         ids[i] = window_sym(c, i);   /* slot i <-> ids[i] */
+    ray_t *plan = refs && !all_locals ? window_plan(c, ast, syms) : NULL;
+    if (plan && RAY_IS_ERR(plan)) { ray_release(syms); c->error = true; return; }
     int32_t syms_idx = add_constant(c, syms);
     ray_release(syms);
+    int32_t plan_idx = plan ? add_constant(c, plan) : syms_idx;
+    if (plan) ray_release(plan);
     if (c->error) return;
 
-    emit_const(c, syms_idx);
+    emit_const(c, plan_idx);
     emit(c, OP_SCOPE_EVAL);
     int32_t idx = add_constant(c, ast);
     emit_const(c, idx);

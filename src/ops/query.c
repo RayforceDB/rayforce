@@ -67902,6 +67902,7 @@ static ray_t* ray_update_lowered_in(ray_t** args, int64_t n, bool user_fn) {
         if (acc) { ray_release(tbl); return acc; }
         inplace_sym = tbl->i64;
         ray_release(tbl);
+        ray_env_widen_windows();   /* a name given at run time (#2757) */
         tbl = ray_env_get(inplace_sym);
         if (!tbl || RAY_IS_ERR(tbl)) return ray_error("domain", "update: `from:` symbol is unbound");
         ray_retain(tbl);
@@ -71050,6 +71051,9 @@ ray_t* ray_insert_fn(ray_t** args, int64_t n) {
 ray_t* ray_insert(ray_t** args, int64_t n) {
     bool via_callee = ray_env_mutator_callee_take();   /* before anything else runs */
     if (n < 2) return ray_error("arity", "insert: expects a target and a value, got %lld args", (long long)n);
+    /* its target may be a name given at run time: a narrow window binds
+     * every local first (#2757) */
+    ray_env_widen_windows();
 
     /* In-place vs functional is decided by the EVALUATED first argument:
      * a symbol value names a binding to amend in place (returning that
@@ -73287,6 +73291,7 @@ ray_t* ray_upsert(ray_t** args, int64_t n) {
             /* Symbol value → resolve the named global for in-place upsert */
             inplace_sym = tbl->i64;
             ray_release(tbl);
+            ray_env_widen_windows();   /* a name given at run time (#2757) */
             tbl = ray_env_get(inplace_sym);
             if (!tbl || RAY_IS_ERR(tbl)) return ray_error("domain", "upsert: target symbol is unbound");
             ray_retain(tbl);
@@ -77047,6 +77052,7 @@ static ray_t* ray_delete_hoisted(ray_t** args, int64_t n) {
         if (acc) { ray_release(tbl); return acc; }
         inplace_sym = tbl->i64;
         ray_release(tbl);
+        ray_env_widen_windows();   /* a name given at run time (#2757) */
         tbl = ray_env_get(inplace_sym);
         if (!tbl || RAY_IS_ERR(tbl)) return ray_error("domain", "delete: `from:` symbol is unbound");
         ray_retain(tbl);

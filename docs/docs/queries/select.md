@@ -690,9 +690,19 @@ is written so too, as its own name is: with `L` bound to `h` above,
 was called once per row
 ([#2753](https://github.com/RayforceDB/rayforce/issues/2753)). The `do` it is
 written in, and a `let` among its statements, are the builtins: a local or
-a global of those names does not change them. A local named like a builtin
-the helper's body calls still keeps the call
-([#2757](https://github.com/RayforceDB/rayforce/issues/2757)); a helper
+a global of those names does not change them. In a function, a query sees
+only the function's locals its own text names, so a parameter or a `let`
+named like a builtin the helper's body calls, `concat` in
+`(fn [concat L] (select {r: (L v) from: t}))`, does not change the helper
+either: it answers as its own name, where it was called once per row
+([#2757](https://github.com/RayforceDB/rayforce/issues/2757)); in
+`(do (let concat ...) ...)` at the top level, whose locals every name in
+the query sees, the call is kept, by its own name too. The other locals
+are still there for what reaches a name given at run time: `eval`,
+`resolve`, `alter`, `insert`, `update`, `delete` or `upsert` of a computed
+target, a call through a computed symbol, or a lambda made in the form
+whose body uses one of them sees every local, by any name it is reached
+through, as before. A helper
 whose body is one expression so held answers as its own name too (below).
 The call is left as written, and a
 `select` calls the helper once per row while an `update` calls it once,

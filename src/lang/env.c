@@ -2392,6 +2392,13 @@ ray_t* ray_env_scope_limit(void) {
     return ray_error("limit", "scopes: nested deeper than %d", RAY_SCOPE_CAP);
 }
 
+/* How many narrow windows this thread has open (ray_env_window_link), so a
+ * builtin that widens them pays one test while there are none (#2757).  A
+ * frame dropped without ray_env_pop_scope leaves it high: a scan that
+ * finds nothing, never a window left narrow. */
+static _Thread_local int32_t g_narrow_open;
+static inline void env_narrow_close(void) { if (g_narrow_open > 0) g_narrow_open--; }
+
 static ray_err_t env_push_scope(uint8_t kind) {
     if (__VM->scope_depth >= RAY_SCOPE_CAP) return RAY_ERR_LIMIT;
     ray_scope_frame_t* f = &__VM->scope_stack[__VM->scope_depth];
@@ -2406,6 +2413,7 @@ static ray_err_t env_push_scope(uint8_t kind) {
     f->slot_names = NULL;
     f->slot_rows = NULL;
     f->slot_count = 0;
+    f->slot_full = NULL;
     f->rows = f->rows_inline;
     f->named = 0;
     f->cells_marked = 0;
@@ -2512,6 +2520,7 @@ void ray_env_pop_scope(void) {
     env_frames_moved();
     __VM->scope_depth--;
     ray_scope_frame_t* f = &__VM->scope_stack[__VM->scope_depth];
+    if (__builtin_expect(f->slot_full != NULL, 0)) { f->slot_full = NULL; env_narrow_close(); }
     if (__builtin_expect(f->cells_marked, 0)) env_frame_unmark_cells(f);
     for (int32_t i = 0; i < f->count; i++) {
         if (f->vals[i]) ray_release(f->vals[i]);
@@ -2648,6 +2657,146 @@ ray_err_t ray_env_scope_bind(const int64_t* syms, int32_t n, ray_t** slots,
     f->slot_count = n;
     f->table_from = f->count;   /* a lexical frame's: the count bound (env_spill_window) */
     return RAY_OK;
+}
+
+/* The window just bound (ray_env_scope_bind) is a narrow one: `full` holds
+ * every slot's name, the ones its names leave out (-1) unbound until a
+ * builtin that reaches a name given at run time widens it (#2757). */
+void ray_env_window_link(const int64_t* full) {
+    if (!__VM || __VM->scope_depth == 0) return;
+    ray_scope_frame_t* f = &__VM->scope_stack[__VM->scope_depth - 1];
+    if (!f->slot_full) g_narrow_open++;
+    f->slot_full = full;
+}
+
+/* A builtin that reaches a binding by a name it is given when it runs
+ * (eval, resolve, env, alter, insert, update, delete, upsert, a call
+ * through a symbol) is about to: every narrow window open binds the
+ * locals it left out, from their slots as they are now, and is a whole
+ * window from here, as if it had bound them all when it opened.  A name a
+ * window bound since (a `let` in it) keeps its binding. */
+bool ray_env_narrow_window_open(void) {
+    if (RAY_LIKELY(g_narrow_open == 0) || !__VM) return false;
+    for (int32_t d = __VM->scope_depth - 1; d >= 0; d--)
+        if (__VM->scope_stack[d].slot_full) return true;
+    return false;
+}
+
+/* A lambda made in a query captures every local it can see (it keeps its
+ * captures, ray_fn): `closure` (a dict, or NULL) with the locals the open
+ * narrow windows it can see leave unbound added, each name no capture has,
+ * from its slot as it is now, the window itself left narrow (#2757).  The
+ * capture row flags `*caprows`, when kept, grow with them (0).  Returns the
+ * dict, `closure` itself when nothing is added, or oom (owned, `closure`
+ * released): a capture short of a local is never made. */
+ray_t* ray_env_capture_narrow(ray_t* closure, ray_t** caprows) {
+    if (RAY_LIKELY(g_narrow_open == 0) || !__VM) return closure;
+    /* room for every slot of the frames walked: no bound runs out */
+    int64_t cap = 0;
+    for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
+        ray_scope_frame_t* f = &__VM->scope_stack[d];
+        if (f->slot_full) cap += f->slot_count;
+        if (f->kind == RAY_SCOPE_CALL || f->lexical || f->eval_window) break;
+    }
+    if (cap == 0) return closure;
+    int64_t keys_buf[64];
+    ray_t* vals_buf[64];
+    void* heap = NULL;
+    int64_t* keys_in = keys_buf;
+    ray_t** vals_in = vals_buf;
+    if (cap > 64) {
+        heap = ray_sys_alloc((size_t)cap * (sizeof(int64_t) + sizeof(ray_t*)));
+        if (!heap) {
+            if (closure) ray_release(closure);
+            return ray_error("oom", NULL);
+        }
+        keys_in = heap;
+        vals_in = (ray_t**)(keys_in + cap);
+    }
+    int64_t nk = 0;
+    ray_t* ck = closure ? ray_dict_keys(closure) : NULL;
+    for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
+        ray_scope_frame_t* f = &__VM->scope_stack[d];
+        for (int32_t i = 0; f->slot_full && i < f->slot_count && nk < cap; i++) {
+            int64_t sym = f->slot_full[i];
+            ray_t* val = f->slot_values[i];
+            if (f->slot_names[i] != -1 || sym < 0 || !val || ray_is_lazy(val)) continue;
+            bool seen = false;
+            for (int64_t k = 0; k < nk && !seen; k++) seen = keys_in[k] == sym;
+            for (int64_t k = 0; ck && k < ck->len && !seen; k++)
+                seen = ray_read_sym(ray_data(ck), k, RAY_SYM, ck->attrs) == sym;
+            for (int32_t e = __VM->scope_depth - 1; e >= d && !seen; e--) {
+                ray_scope_frame_t* g = &__VM->scope_stack[e];
+                for (int32_t k = 0; k < g->count && !seen; k++) seen = g->keys[k] == sym;
+            }
+            if (seen) continue;
+            keys_in[nk] = sym;
+            vals_in[nk++] = val;
+        }
+        if (f->kind == RAY_SCOPE_CALL || f->lexical || f->eval_window) break;
+    }
+    ray_t* out = NULL;
+    if (nk == 0) { if (heap) ray_sys_free(heap); return closure; }
+    int64_t base = closure ? ray_dict_len(closure) : 0;
+    ray_t* hk = ray_sym_vec_new(RAY_SYM_W64, base + nk);
+    ray_t* hv = ray_list_new((int32_t)(base + nk));
+    ray_t* fl = *caprows ? ray_vec_new(RAY_U8, base + nk) : NULL;
+    if (!hk || RAY_IS_ERR(hk) || !hv || RAY_IS_ERR(hv) || (*caprows && (!fl || RAY_IS_ERR(fl)))) {
+        if (hk && !RAY_IS_ERR(hk)) ray_release(hk); else if (hk) ray_error_free(hk);
+        if (hv && !RAY_IS_ERR(hv)) ray_release(hv); else if (hv) ray_error_free(hv);
+        if (fl && !RAY_IS_ERR(fl)) ray_release(fl); else if (fl) ray_error_free(fl);
+        goto oom;
+    }
+    hk->len = 0;
+    for (int64_t i = 0; i < base; i++) {
+        ((int64_t*)ray_data(hk))[hk->len++] = ray_read_sym(ray_data(ck), i, RAY_SYM, ck->attrs);
+        hv = ray_list_append(hv, ((ray_t**)ray_data(ray_dict_vals(closure)))[i]);
+        if (!hv || RAY_IS_ERR(hv)) { ray_release(hk); if (fl) ray_release(fl); if (hv) ray_error_free(hv); goto oom; }
+    }
+    for (int64_t k = 0; k < nk; k++) {
+        ((int64_t*)ray_data(hk))[hk->len++] = keys_in[k];
+        hv = ray_list_append(hv, vals_in[k]);
+        if (!hv || RAY_IS_ERR(hv)) { ray_release(hk); if (fl) ray_release(fl); if (hv) ray_error_free(hv); goto oom; }
+    }
+    if (fl) {
+        memcpy(ray_data(fl), ray_data(*caprows), (size_t)base);
+        memset((uint8_t*)ray_data(fl) + base, 0, (size_t)nk);
+        fl->len = base + nk;
+    }
+    out = ray_dict_new(hk, hv);   /* consumes both */
+    if (!out || RAY_IS_ERR(out)) { if (out) ray_error_free(out); if (fl) ray_release(fl); goto oom; }
+    if (heap) ray_sys_free(heap);
+    if (closure) ray_release(closure);
+    if (fl) { ray_release(*caprows); *caprows = fl; }
+    return out;
+oom:
+    /* never a capture short of a local: the lambda is not made */
+    if (heap) ray_sys_free(heap);
+    if (closure) ray_release(closure);
+    return ray_error("oom", NULL);
+}
+
+void ray_env_widen_windows(void) {
+    if (RAY_LIKELY(g_narrow_open == 0) || !__VM) return;
+    /* every open window, a call's (a lambda the form called) below its
+     * base too: the name may be resolved from inside it */
+    for (int32_t d = __VM->scope_depth - 1; d >= 0; d--) {
+        ray_scope_frame_t* f = &__VM->scope_stack[d];
+        if (RAY_LIKELY(!f->slot_full)) continue;
+        const int64_t* full = f->slot_full;
+        f->slot_full = NULL;
+        env_narrow_close();
+        for (int32_t i = 0; i < f->slot_count; i++) {
+            int64_t sym = full[i];
+            if (f->slot_names[i] != -1 || sym < 0 || !f->slot_values[i]) continue;
+            bool bound = false;
+            for (int32_t k = 0; k < f->count && !bound; k++) bound = f->keys[k] == sym;
+            if (bound) continue;
+            if (env_frame_bind_rows(f, sym, f->slot_values[i], f->slot_rows ? f->slot_rows[i] : 0) == RAY_OK)
+                env_names_raise(d, sym);
+        }
+        f->slot_names = full;
+    }
 }
 
 /* Whether a slot before i that a nested `do` hides, of slot i's name, is
