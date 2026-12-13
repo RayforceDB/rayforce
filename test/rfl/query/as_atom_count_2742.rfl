@@ -1,0 +1,39 @@
+;; #2742: a cast of one value that reads no column is that one value, by
+;; the own name and a global alias, as the value written there is: in a
+;; where: filter its count is 1, as the direct call's, where the own name
+;; counted the rows.  A cast of a column keeps its route.
+(set T (table [w x f] (list [1 2 3 1 2 3] [3 1 4 1 5 9] [1.5 0Nf 2.5 3.5 0Nf 4.5])))
+(set GA as)
+(set N 7)
+(count (select {from: T where: (== (count (as 'F64 7)) 1)})) -- 6
+(count (select {from: T where: (== (count (as 'I64 7.5)) 1)})) -- 6
+(count (select {from: T where: (== (count (as 'F64 N)) 1)})) -- 6
+(count (select {from: T where: (== (count (as 'I32 (+ 1 2))) 1)})) -- 6
+(count (select {from: T where: (== (count (GA 'F64 7)) 1)})) -- 6
+(count (select {from: T where: (== (count 7.0) 1)})) -- 6
+(count (as 'F64 7)) -- 1
+;; the operand is the value its name holds there, not the global of that
+;; name: a helper's parameter and an earlier output
+(set y 100)
+(set a 500)
+(set h (fn [y] (as 'F64 y)))
+(at (select {r: (h 7) from: T}) 'r) -- [7.0 7.0 7.0 7.0 7.0 7.0]
+(count (select {from: T where: (== (count (h 7)) 1)})) -- 6
+(at (select {a: 7 r: (as 'F64 a) from: T}) 'r) -- [7.0 7.0 7.0 7.0 7.0 7.0]
+(at (select {a: 7 r: (count (as 'F64 a)) from: T}) 'r) -- (at (select {a: 7 r: (count a) from: T}) 'r)
+(at (select {a: 7 r: (sum (as 'F64 a)) from: T}) 'r) -- [7.0 7.0 7.0 7.0 7.0 7.0]
+(set y 0)
+(set a 0)
+(set h 0)
+;; its type is the cast's, as the value written there: in an if's arm too
+(type (at (select {p: (if (> x 3) x (as 'I32 7)) from: T}) 'p)) -- 'I64
+(at (select {p: (if (> x 3) (as 'F64 x) (as 'F64 7)) from: T}) 'p) -- [7.0 7.0 4.0 7.0 5.0 9.0]
+;; a cast of a column, alone and counted, as before
+(count (select {from: T where: (> (as 'F64 x) 3)})) -- 3
+(at (select {r: (as 'I64 f) from: T}) 'r) -- [1 0Nl 2 3 0Nl 4]
+(at (select {r: (count (as 'F64 x)) from: T by: w}) 'r) -- [2 2 2]
+(at (update {r: (as 'F64 N) from: T}) 'r) -- [7.0 7.0 7.0 7.0 7.0 7.0]
+(at (select {r: (GA 'F64 x) from: T}) 'r) -- [3.0 1.0 4.0 1.0 5.0 9.0]
+(set T 0)
+(set GA 0)
+(set N 0)

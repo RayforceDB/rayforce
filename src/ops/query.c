@@ -3617,10 +3617,8 @@ static __attribute__((noinline)) int dag_alias_builtin(ray_t* fn, int64_t sym, r
     int k = dnb_of_fn(fn);
     /* concat stays the evaluator's: its own name of operands that read no
      * row is too (query_literal_whole_call), and lowered an alias would
-     * raise in an if's arm where the own name answers.  So does as: in a
-     * where: filter its own name's count of a cast atom is not the direct
-     * call's (#2742) */
-    if (!k || k == DNB_CONCAT || k == DNB_AS || sym == g_dnb_own[k] || ray_sym_is_dotted(sym) || member_col_hides(tbl, sym) ||
+     * raise in an if's arm where the own name answers */
+    if (!k || k == DNB_CONCAT || sym == g_dnb_own[k] || ray_sym_is_dotted(sym) || member_col_hides(tbl, sym) ||
         ray_env_get_global(sym) != fn) return DNB_NONE;
     return k;
 }
@@ -4642,6 +4640,10 @@ void ray_graph_notes_free(ray_graph_t* g) {
     scratch_free(hdr);
 }
 
+/* The depth of aggregates whose argument compile_expr_dag compiles: a
+ * cast of one value there is folded to it (#2742). */
+static _Thread_local int g_dag_in_agg_arg;
+
 ray_op_t* compile_expr_dag(ray_graph_t* g, ray_t* expr) {
     bool shared = form_shared(expr);
     if (g->cexpr_depth == 0) { g->cexpr_root = expr; g->cexpr_plain = -1; }
@@ -5532,6 +5534,31 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
             if (tgt < 0) return NULL;
             ray_op_t* col = compile_expr_dag(g, elems[2]);
             if (!col) return NULL;
+            /* A cast of one value that reads no column, (as 'F64 7), under
+             * an aggregate is one value, as the direct call gives it and the
+             * value written there is: the eager cast's atom, a constant.
+             * Elsewhere, an output's cast fills the rows as before.  Lowered it was read as
+             * a column of the rows, so its count was the row count (#2742).
+             * A cast that raises, or gives no atom, is left to eager as. */
+            if (g_dag_in_agg_arg > 0 && op_tree_is_const_atom(g, col->id)) {
+                /* the compiled operand's own value, never its text read
+                 * again: a helper's parameter or an earlier output named
+                 * like a global is what the node holds.  A constant tree
+                 * of more than one node is left to eager as whole */
+                ray_op_ext_t* x = col->opcode == OP_CONST ? find_ext(g, col->id) : NULL;
+                ray_t* lit = x ? x->literal : NULL;
+                if (!lit || !ray_is_atom(lit)) return NULL;
+                ray_t* ts = ray_sym(type_sym);
+                ray_t* v = ts && !RAY_IS_ERR(ts) ? ray_cast_fn(ts, lit) : NULL;
+                if (ts && !RAY_IS_ERR(ts)) ray_release(ts); else if (ts) ray_error_free(ts);
+                if (!v || RAY_IS_ERR(v)) {   /* eager as raises it again */
+                    if (v) ray_error_free(v);
+                    return NULL;
+                }
+                ray_op_t* c = ray_is_atom(v) ? ray_const_atom(g, v) : NULL;
+                ray_release(v);
+                return c;
+            }
             /* The DAG cast reads fixed-width numeric and temporal lanes
              * (TIMESPAN hands its input to eager as).  Any other input, such
              * as SYM intern ids, STR or GUID storage, or a LIST of cells
@@ -5969,7 +5996,9 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
             /* Aggregation functions return DAG agg nodes */
             uint16_t agg_op = resolve_agg_opcode(fn_sym);
             if (agg_op) {
+                g_dag_in_agg_arg++;
                 ray_op_t* arg = compile_expr_dag(g, elems[1]);
+                g_dag_in_agg_arg--;
                 if (!arg) return NULL;
                 /* Canonical aggregand type-admission (same table as the scalar
                  * builtins): reject non-numeric (SYM/STR/GUID) and, for sum,

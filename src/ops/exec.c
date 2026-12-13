@@ -3708,6 +3708,11 @@ static bool op_tree_is_const(ray_graph_t* g, uint32_t id) {
     return op_tree_leaves(g, id, false, false);
 }
 
+/* As op_tree_is_const, but vector constants do not count: one value. */
+bool op_tree_is_const_atom(ray_graph_t* g, uint32_t id) {
+    return op_tree_leaves(g, id, false, true);
+}
+
 /* The rows ids[0..n) (ascending, distinct rows of g->table) that the filter
  * `filter_op` keeps, compacted in place, their count in *kept (#1695).  The
  * rows are installed as the selection and the filter runs over them as a
