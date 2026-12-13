@@ -28,8 +28,11 @@
 ;; call as written
 (do (let G neg) (at (select {r: (do (let G reverse) (G [7 7 3])) from: T}) 'r)) -- [3 7 7]
 (do (let k neg) (at (select {r: (k [7 7 3]) from: T}) 'r)) -- (list [-7 -7 -3] [-7 -7 -3] [-7 -7 -3] [-7 -7 -3])
-;; a local holding a lambda is called as before
-(do (let G (fn [x] (neg x))) (at (select {r: (G [7 7 3]) from: T}) 'r)) -- (list [-7 -7 -3] [-7 -7 -3] [-7 -7 -3] [-7 -7 -3])
+;; a local holding a lambda is that helper, as a global bound to it is
+;; (#2750)
+(set GL (fn [x] (neg x)))
+(do (let G (fn [x] (neg x))) (at (select {r: (G [7 7 3]) from: T}) 'r)) -- (at (select {r: (GL [7 7 3]) from: T}) 'r)
+(do (let G (fn [x] (neg x))) (at (select {r: (G [7 7 3]) from: T}) 'r)) -- [-7 -7 -3]
 ;; in a lambda written in the query a local of at is still read row by row
 ;; (#2535)
 (do (let G at) (select {r: ((fn [] (G i [1 3]))) from: T})) !- type

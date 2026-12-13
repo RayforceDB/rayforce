@@ -659,7 +659,8 @@ row, took the `else` arm in every row and ran its effect once per row
 ```
 
 Only a helper bound to a global name is written so; one a parameter or a
-`let` holds is called as before. The call is left as written, and a
+`let` holds is called as before. A helper whose body is one expression is
+another matter (below): so held, it answers as its own name. The call is left as written, and a
 `select` calls the helper once per row while an `update` calls it once,
 when a statement binds a lambda or names a parameter (`(alter 'x set 0 7)`,
 `(let y x)`), when a `let` binds a parameter's name or a column's (written
@@ -1035,6 +1036,19 @@ is, and counted under `where:` it is `1`, where it was one value per row
 and the count of the kept rows; `in` and `not-in` so bound answer the
 same way, `(do (let L in) (L 1 [1 2]))` beside `(sum x)` is `[true]`
 ([#2737](https://github.com/RayforceDB/rayforce/issues/2737)).
+
+A `let` or a parameter holding a helper whose body is one expression, which
+captures nothing and is not trusted, called in the query's own clauses, is
+that helper and answers as its own name does: with `L` bound to
+`(fn [x] (+ x U))` and `U` a global of another length than the table,
+`(L v)` is the `length` error `(h v)` raises with `h` bound to the same
+helper, where `L` was called once per row and gave a list per row; with a
+vector of the table's length it is matched to the rows, as the own name
+does. Beside an aggregate, `(L 5)` is one value. So it is whatever else the
+frame binds, a `let` before `L` in the same `do` or an outer one included
+([#2750](https://github.com/RayforceDB/rayforce/issues/2750)). A column of
+the table named like the local keeps the call as before
+([#2728](https://github.com/RayforceDB/rayforce/issues/2728)).
 
 In a query (`where:`, an output, `update` or `by:`) the direct call's
 value is then read by the query's own rules: a list mixing strings and

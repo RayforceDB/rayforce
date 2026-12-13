@@ -271,7 +271,8 @@ name stays in the result
 
 ## Closures
 
-A closure captures the local bindings visible where its `fn` is written. A
+A closure captures the local bindings visible where its `fn` is written
+that its body names (every one when the body uses `eval` or `resolve`). A
 caller's local cannot replace a *captured* binding. An uncaptured name is
 resolved when the closure runs: it can see a later global `set`, or an ordinary
 local in an interpreted caller's frame.

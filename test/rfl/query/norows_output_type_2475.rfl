@@ -52,8 +52,13 @@ cnt -- 1
 ;; this twin raises type, which no rows do not (#2052, #2135, #2475).
 (type (at (select {b: (as 'STR x) r: (if (> x 1) (sum b) 0) from: T0}) 'r)) -- 'LIST
 (at (select {b: (as 'STR x) r: (if (> x 1) (sum b) 0) from: T0}) 'r) -- ()
-;; An output a later output reads is not lone either, so it keeps its LIST.
-(type (at (select {r: (do (let list (fn [a b] [4 6])) (within x (list 2 5))) q: (count r) from: T0}) 'r)) -- 'LIST
+;; An output a later output reads is not lone either, so it keeps its LIST:
+;; a call through a let holding a closure that reads what it captures.
+(type (at (select {r: (do (let k 4) (let list (fn [a b] (+ [0 2] k))) (within x (list 2 5))) q: (count r) from: T0}) 'r)) -- 'LIST
+;; a let holding a helper that captures nothing it reads is that helper, as
+;; a global bound to it is (#2750)
+(set GL (fn [a b] [4 6]))
+(type (at (select {r: (do (let list (fn [a b] [4 6])) (within x (list 2 5))) q: (count r) from: T0}) 'r)) -- (type (at (select {r: (within x (GL 2 5)) q: (count r) from: T0}) 'r))
 
 ;; In an update over no rows a lone builtin-call output types the same as in
 ;; a select, while an update's `if` keeps its empty LIST: both in one update.
