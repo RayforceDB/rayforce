@@ -1022,7 +1022,13 @@ again; such a query reads the local's call as before. With `G` bound by a
 where it was that value in every row, and over a table with no rows it is
 the same value, not an empty column; with `G` bound to `at`,
 `(G i [1 3])` is `[1 1]`, where it read each row's cell and raised `type`
-([#2529](https://github.com/RayforceDB/rayforce/issues/2529)).
+([#2529](https://github.com/RayforceDB/rayforce/issues/2529)). So is a
+`let` written inside an output's `do`, under the same conditions: beside
+an aggregate, `(do (let L +) (L 1 2))` is one row, `[3]`, as `(+ 1 2)`
+is, and counted under `where:` it is `1`, where it was one value per row
+and the count of the kept rows; `in` and `not-in` so bound answer the
+same way, `(do (let L in) (L 1 [1 2]))` beside `(sum x)` is `[true]`
+([#2737](https://github.com/RayforceDB/rayforce/issues/2737)).
 
 In a query (`where:`, an output, `update` or `by:`) the direct call's
 value is then read by the query's own rules: a list mixing strings and
