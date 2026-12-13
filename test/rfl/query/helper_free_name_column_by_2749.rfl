@@ -1,0 +1,25 @@
+;; under select by:, a helper's free name that is a source column reads the
+;; column, each group's rows of it, as the body written in the output, update
+;; by: and the keyless forms do (#2749)
+(set U [10 20 30])
+(set h (fn [x] (+ x U)))
+(set hc (fn [x] (* x (count U))))
+(set hn (fn [x] (h x)))
+(set HA h)
+(set t (table [v g U] (list [300 100 200] [0 1 2] [1 2 3])))
+(at (select {r: (h (sum v)) from: t by: g}) 'r) -- (list [301] [102] [203])
+(at (select {r: (h (sum v)) from: t by: g}) 'r) -- (at (select {r: (+ (sum v) U) from: t by: g}) 'r)
+(at (update {r: (h (sum v)) from: t by: g}) 'r) -- [301 102 203]
+(at (select {r: (h v) from: t}) 'r) -- [301 102 203]
+;; through a global alias, a parameter, and a helper the helper calls
+(at (select {r: (HA (sum v)) from: t by: g}) 'r) -- (list [301] [102] [203])
+((fn [L] (at (select {r: (L (sum v)) from: t by: g}) 'r)) h) -- (list [301] [102] [203])
+(at (select {r: (hn (first v)) from: t by: g}) 'r) -- (list [301] [102] [203])
+;; groups of several rows, under where:, and beside another output
+(set t2 (table [v g U] (list [300 100 200 5 7 9] [0 1 2 0 1 2] [1 2 3 4 5 6])))
+(at (select {r: (hc (sum v)) from: t2 by: g}) 'r) -- [610 214 418]
+(at (select {r: (h (sum v)) from: t2 where: (> v 6) by: g}) 'r) -- (list [301] [109 112] [212 215])
+(at (select {s: (sum v) r: (h (max v)) from: t2 by: g}) 'r) -- (list [301 304] [102 105] [203 206])
+;; no column of the name: the global, over the groups, as before
+(set tn (table [v g] (list [300 100 200] [0 1 2])))
+(at (select {r: (h (sum v)) from: tn by: g}) 'r) -- [310 120 230]

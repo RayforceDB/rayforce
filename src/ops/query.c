@@ -10517,10 +10517,10 @@ static int hw_walk(ray_t* e, hw_t* w, int from, bool out) {
         const hw_name_t* n = hw_name(w, from, e->i64);
         if (n) return n->kind;
         for (int i = 0; out && i < w->nh; i++) if (w->hnames[i] == e->i64) return w->typed ? hw_agg_kind(w->hexprs[i], w->tbl) : HW_GROUP;
-        /* a helper's free name: the per-group evaluation would read a column
-         * of that name, where the post-pass and the direct call read the
-         * global */
-        if (!out && tbl_has_col(w->tbl, e->i64)) { w->quit = true; return HW_OWN; }
+        /* a helper's free name that is a source column: the column, as the
+         * per-group evaluation reads it, where the post-pass would read the
+         * global (#2749) */
+        if (!out && tbl_has_col(w->tbl, e->i64)) { w->whole = true; return HW_OWN; }
         w->free_name = true;
         ray_t* v = out ? ray_env_get(e->i64) : ray_env_get_global(e->i64);
         if (v && ray_is_vec(v)) w->vector = true;

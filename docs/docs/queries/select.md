@@ -137,11 +137,15 @@ value run once, as above, and an effect in the value runs for each group. The
 same holds for one whose value reads no group's value, `(fn [a] 7)`,
 when it is the output's value. Such an output is evaluated group by group, at
 the cost of its body written in place; a helper that reads the value cell by
-cell, `(fn [a] (* a 2))`, is still called once over the groups. Two kinds
-keep the call over the groups: a helper that reads a global whose name is
-also a column of the table, and one past the size the planner reads (32
-helpers, 64 names, 4,096 calls, 8 arguments)
-([#2111](https://github.com/RayforceDB/rayforce/issues/2111)).
+cell, `(fn [a] (* a 2))`, is still called once over the groups. One
+past the size the planner reads (32 helpers, 64 names, 4,096 calls, 8
+arguments) keeps the call over the groups
+([#2111](https://github.com/RayforceDB/rayforce/issues/2111)). A helper's
+free name that is also a column of the table is that column, each group's
+rows of it, as the body written in the output reads it: with `U` a column
+and a global, `(h (sum v))` with `h` bound to `(fn [x] (+ x U))` answers as
+`(+ (sum v) U)`, where it read the global over the groups
+([#2749](https://github.com/RayforceDB/rayforce/issues/2749)).
 
 In an `update`, a literal symbol handed to a named helper is that symbol, as
 the direct call hands it, even when a column has its name. With `hq` bound

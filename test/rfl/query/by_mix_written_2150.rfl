@@ -28,9 +28,11 @@
 (set U2 [10 20])
 (set hb (fn [x] (+ (asc x) U2)))
 (select {r: (hb (sum v)) from: t by: g}) !- length
-;; a column named like the helper's free name: the global it names
+;; a column named like the helper's free name: each group's rows of the
+;; column, as the body written in the output reads them (#2749)
 (set tU (table [v g U] (list [300 100 200] [0 1 2] [1 2 3])))
-(at (select {r: (ha1 (sum v)) from: tU by: g}) 'r) -- [310 120 230]
+(at (select {r: (ha1 (sum v)) from: tU by: g}) 'r) -- (list [301] [102] [203])
+(at (select {r: (ha1 (sum v)) from: tU by: g}) 'r) -- (at (select {r: (+ (asc (sum v)) U) from: tU by: g}) 'r)
 ;; as before: a collection a builtin makes, a cast, a closure (each group's
 ;; call, #2174), an effect
 (set hk (fn [x] (asc (as 'F64 (+ x U)))))

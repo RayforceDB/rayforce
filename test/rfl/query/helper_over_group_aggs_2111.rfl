@@ -152,14 +152,15 @@ z -- 1
 ;; and in the global's sense, not a local's where the query stands
 ((fn [op] (at (select {r: (ho (max x)) from: t by: k}) 'r)) neg) -- [6 15 18]
 
-;; a helper's free name that is a column too: the global's value, over the
-;; groups, or the error as before
+;; a helper's free name that is a column too: the column, each group's
+;; rows of it, as the body written in the output reads it (#2749)
 (set tg (table [k x G] (list [1 1 2 2 2 3] [1 2 3 4 5 6] [9 9 9 9 9 9])))
 (set G 5)
 (set hg (fn [a] (+ a G)))
-(at (select {r: (hg (sum x)) from: tg by: k}) 'r) -- [8 17 11]
+(at (select {r: (hg (sum x)) from: tg by: k}) 'r) -- (list [12 12] [21 21 21] [15])
+(at (select {r: (hg (sum x)) from: tg by: k}) 'r) -- (at (select {r: (+ (sum x) G) from: tg by: k}) 'r)
 (set hw (fn [a] (+ G (til a))))
-(try (at (select {r: (hw (max x)) from: tg by: k}) 'r) E) -- 'type
+(try (at (select {r: (hw (max x)) from: tg by: k}) 'r) E) -- 'length
 
 ;; #2215: beside a helper that calls itself, and over one group
 (set T4 (table [k x] (list [1 1 2 2 3 3 4] [1 2 3 4 5 6 9])))
