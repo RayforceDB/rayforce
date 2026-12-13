@@ -1,0 +1,42 @@
+;; #2790: under select by:, a dotted path whose first segment an earlier
+;; output names walks that output's value for the group, as a select without
+;; by:, the plain name and the at spelling read the output.
+(set t (table [v g k] (list [300 100 200 400 500 600] [0 1 2 0 1 2] [0 0 0 1 1 1])))
+(set my (dict ['X 'Y] (list [10 20 30] (dict ['Z] (list 9)))))
+;; a dict output: its member, as (at my 'X)
+(at (select {my: (dict ['X] (list 5)) r: (+ (sum v) my.X) from: t by: g}) 'r) -- [705 605 805]
+(at (select {my: (dict ['X] (list 5)) r: (+ (sum v) my.X) from: t by: g}) 'r) -- (at (select {my: (dict ['X] (list 5)) r: (+ (sum v) (at my 'X)) from: t by: g}) 'r)
+(at (select {my: (dict ['X] (list [1 2])) r: my.X from: t by: g where: (> v 100)}) 'r) -- (list [1 2] [1 2] [1 2])
+(at (select {my: (dict ['X] (list 5)) r: (+ (sum v) my.X) from: t by: [g k]}) 'r) -- [305 105 205 405 505 605]
+(at (select {my: (dict ['Y] (list (dict ['Z] (list 4)))) r: (+ (sum v) my.Y.Z) from: t by: g}) 'r) -- [704 604 804]
+;; an output with no such member: the name error, as without by:
+(select {my: (sum v) r: (+ (sum v) my.X) from: t by: g}) !- name
+(select {my: (sum v) r: (+ (sum v) my.X) from: t}) !- name
+(select {my: (sum v) r: my.X from: t by: [g k]}) !- name
+;; a let or a parameter that binds the first segment in scope is read, as
+;; without by:
+(set GD (dict ['X] (list 1000)))
+(at (select {my: (dict ['X] (list 5)) r: ((fn [] (do (let my GD) my.X))) from: t by: g}) 'r) -- [1000 1000 1000]
+(at (select {my: (dict ['X] (list 5)) r: ((fn [] (do (let my GD) my.X))) from: t}) 'r) -- [1000 1000 1000 1000 1000 1000]
+(at (select {my: (dict ['X] (list 5)) r: (do (let my GD) my.X) from: t by: g where: (> v 100)}) 'r) -- [1000 1000 1000]
+(at (select {my: (dict ['X] (list 5)) r: ((fn [] (do (let my GD) (if true (+ 1 my.X) 0)))) from: t by: [g k]}) 'r) -- [1001 1001 1001 1001 1001 1001]
+(at (select {my: (dict ['X] (list 5)) r: ((fn [my] my.X) GD) from: t by: g}) 'r) -- [1000 1000 1000]
+;; and so is a let or a parameter around the query
+(do (let my GD) (at (select {my: (dict ['X] (list 5)) r: my.X from: t by: g}) 'r)) -- [1000 1000 1000]
+((fn [my] (at (select {my: (dict ['X] (list 5)) r: (+ (sum v) my.X) from: t by: g}) 'r)) GD) -- [1700 1600 1800]
+((fn [my] (at (select {my: (dict ['X] (list 5)) r: (+ (sum v) my.X) from: t by: g}) 'r)) GD) -- ((fn [my] (at (select {r: (+ (sum v) my.X) from: t by: g}) 'r)) GD)
+(set GD 0)
+;; the walk is a lambda object: a local or a global named fn is not read
+((fn [fn] (at (select {my: (dict ['X] (list 5)) r: (+ (sum v) my.X) from: t by: g}) 'r)) 7) -- [705 605 805]
+(do (let fn 7) (at (select {my: (dict ['X] (list 5)) r: (+ (sum v) my.X) from: t by: g}) 'r)) -- [705 605 805]
+(set Kfn fn)
+(set fn 7)
+(at (select {my: (dict ['X] (list 5)) r: (+ (sum v) my.X) from: t by: g}) 'r) -- [705 605 805]
+(set fn Kfn)
+(set Kfn 0)
+;; no output of that name: the global, as before (#2786)
+(at (select {r: (+ (sum v) my.X) from: t by: g}) 'r) -- [710 620 830]
+;; in update by: a sibling output hides no global, as for a plain name
+(at (update {my: (sum v) r: (+ (sum v) my.X) from: t by: g}) 'r) -- [710 620 830 710 620 830]
+(set t 0)
+(set my 0)

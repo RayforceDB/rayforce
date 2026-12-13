@@ -2143,7 +2143,12 @@ as a row output a vector of another length than the table is the
 `length` error, where it was evaluated whole on every row
 ([#2786](https://github.com/RayforceDB/rayforce/issues/2786)). A path
 through a table's column, an accessor (`d.dd`) or a call (`gp.read`), and
-a dict read by key (`(at my 'U)`), read as before. An
+a dict read by key (`(at my 'U)`), read as before. An earlier output named
+like the path's first segment hides the global, under `by:` as without it:
+the path walks the output's value, its member when the output is a dict
+(`(+ (sum v) my.X)` beside `my: (dict ['X] (list 5))` is each group's sum
+plus 5, as `(at my 'X)` reads it) and the `name` error otherwise
+([#2790](https://github.com/RayforceDB/rayforce/issues/2790)). An
 aggregate that reads no such vector, `(count t)` or `(sum k)` with `k` an
 atom, reads the literal whole when the output stands alone and as the kept
 rows beside a column; see
