@@ -1,0 +1,24 @@
+;; @requires: posix  (a server is started through a POSIX shell via .sys.exec)
+;; #2715: in a select without by:, rotate of a column turns the whole (kept)
+;; column.  On a restricted server it answers there, through an alias too,
+;; and a request that rebinds rotate's name to a restricted builtin is
+;; refused, as any call of one is.
+(.sys.exec "rm -rf /tmp/rftest_krot; mkdir -p /tmp/rftest_krot; true") -- 0
+(write "/tmp/rftest_krot/boot.rfl" "(set t (table [w v s] (list [1.0 2.5 3.0 0.5] [2.5 9.0 1.0 0.5] (list \"ab\" \"cd\" \"e\" \"fg\"))))\n(set rr rotate)\n")
+(.sys.exec "test/serve.sh /tmp/rftest_krot/s -U pw /tmp/rftest_krot/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "/tmp/rftest_krot/s/port")) ":u:pw"))))
+(set ask (fn [q] (try (do (.ipc.send h q) 'answered) (fn [e] (at e 'code)))))
+(at (.ipc.send h "(select {r: (rotate v 1) from: t})") 'r) -- [9.0 1.0 0.5 2.5]
+(at (.ipc.send h "(select {r: (rr v 1) from: t where: (> v 0.7)})") 'r) -- [9.0 1.0 2.5]
+(at (.ipc.send h "(do (let f rotate) (select {r: (+ (f v -1) (sum v)) from: t}))") 'r) -- [13.5 15.5 22.0 14.0]
+(at (.ipc.send h "(select {r: (rotate s 1) from: t})") 'r) -- ["cd" "e" "fg" "ab"]
+;; rotate's name rebound to a restricted builtin, by a quoted let head
+(ask "(do ('let 'rotate .sys.exec) (select {r: (rotate \"touch /tmp/rftest_krot/ran\" 1) from: t}))") -- 'access
+(ask "(do ('let 'rr .sys.exec) (select {r: (rr \"touch /tmp/rftest_krot/ran\") from: t}))") -- 'access
+;; and by eval
+(ask "(do (eval (parse \"(let rr .sys.exec)\")) (select {r: (+ (rotate v 1) (count (rr \"touch /tmp/rftest_krot/ran\"))) from: t}))") -- 'access
+;; none ran
+(.sys.exec "test ! -e /tmp/rftest_krot/ran") -- 0
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_krot/s") -- 0
+(.sys.exec "rm -rf /tmp/rftest_krot; true") -- 0
