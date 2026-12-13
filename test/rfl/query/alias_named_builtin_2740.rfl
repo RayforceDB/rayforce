@@ -19,8 +19,8 @@
 ;; the own name
 (set GC concat)
 (at (select {o: (if (> x 3) (GC [1] [2]) 0) from: T}) 'o) -- (at (select {o: (if (> x 3) (concat [1] [2]) 0) from: T}) 'o)
-;; an alias of as stays the evaluator's too: in a where: filter it keeps
-;; the direct call's count of the cast, 1 (#2742)
+;; an alias of as is lowered as its own name: in a where: filter its
+;; count of a cast atom is the direct call's 1, as the own name's (#2742)
 (set GA as)
 (count (select {from: T where: (== (count (GA 'F64 7)) 1)})) -- 6
 ;; an alias of substr or replace in an if whose other arm is a number is

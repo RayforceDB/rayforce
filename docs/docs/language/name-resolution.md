@@ -134,11 +134,11 @@ lowered as the builtin, and `sums` bound to a function of the user's or
 `substr`, `replace`, `concat`, `xbar`, `trunc`, `fill` and `as` go by the
 function too, in a `where:`, the outputs and an `update`: their own names
 are lowered while they hold the builtin, and so is a global alias of one
-other than `concat` and `as`, which no column of the queried table hides, so beside
+other than `concat`, which no column of the queried table hides, so beside
 an aggregate `(GW 2 (list 1 3))` with `GW` bound to `within` is one value
 as `(within 2 (list 1 3))` is, where it was one value per row
 ([#2740](https://github.com/RayforceDB/rayforce/issues/2740)); an alias of
-`concat` or `as` is called by the evaluator; and a function of the user's bound to one of those names is
+`concat` is called by the evaluator; and a function of the user's bound to one of those names is
 called there, and `within` bound to `==` is `==`,
 `(within s ['a 'b])` raising `length` over a longer column as the direct
 call does, where the builtin ran before

@@ -198,12 +198,17 @@ keeps the rows that function picks, and with `within` bound to `==`,
 `(within s ['a 'b])` raises `length` over a longer column in a `where:`, an
 output and an `update`, as the direct call does, where the range test ran
 before ([#2157](https://github.com/RayforceDB/rayforce/issues/2157)). A
-global alias of one of them other than `concat` and `as` is lowered as its own name
+global alias of one of them other than `concat` is lowered as its own name
 is, and answers as it: beside an aggregate `(GX 2 7)` with `GX` bound to
 `xbar` is one value, as `(xbar 2 7)` is, where it was one value per row, and in an `if` whose other arm is a
 number `substr` and `replace` so called raise `type` as the own name does.
-An alias of `concat` or `as` is called by the evaluator, as before
-([#2740](https://github.com/RayforceDB/rayforce/issues/2740)).
+An alias of `concat` is called by the evaluator, as before
+([#2740](https://github.com/RayforceDB/rayforce/issues/2740)). A cast of
+one value that reads no column, `(as 'F64 7)` or `(as 'I64 N)` with `N`
+a global, is that one value by either name, as the value written there
+is: `(count (as 'F64 7))` is `1` in a `where:` too, where the own name
+counted the rows
+([#2742](https://github.com/RayforceDB/rayforce/issues/2742)).
 
 Three rules follow from an alias being one value per group. Inside an
 aggregate's argument a name that is a source column is always the source
