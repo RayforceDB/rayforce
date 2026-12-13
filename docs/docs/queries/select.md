@@ -2205,6 +2205,16 @@ and `(first (if GT (do (set n (+ n 1)) "abcd") "z"))` with `GT` true are
 `"a"` alone, under `where:`, beside a column, in each group and in
 `update`, and `(first (if true "" "z"))` raises `domain`, as the direct
 call does ([#2712](https://github.com/RayforceDB/rayforce/issues/2712)).
+The rule covers an `if` whose tests read no column. One whose test reads
+a column through an aggregate, such as `(if (> (sum v) 5) "abcdefg" "z")`
+over five rows, keeps the routes of an aggregate of one value and of an
+aggregate holding an aggregate, which answer so. `count` of it is the row
+count alone and under `where:` (`5`, `3` over three rows kept), `1` a row
+beside a column, and the string's length a row in `update` (`7` on each
+row, null on a row a `where:` drops); `first` of it is the whole string
+`"abcdefg"` (in `update`, the empty string on a row a `where:` drops). Under `by:` either raises `domain`, as `(sum (sum v))` does
+there
+([#2759](https://github.com/RayforceDB/rayforce/issues/2759)).
 A lambda written in place or a named helper whose body is
 such an aggregate gives the same value, a row each, as any of their calls
 does. When the direct call raises, the query raises the same error:
