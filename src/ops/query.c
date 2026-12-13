@@ -35323,6 +35323,87 @@ static bool select_sym_in(int64_t sym, const int64_t* syms, int n) {
     return false;
 }
 
+/* A quote form, (quote k): the symbol, the documented escape for a name a
+ * column has (#2701), which names no column. */
+static bool select_is_quote_form(ray_t* e) {
+    ray_t* h = e && e->type == RAY_LIST && e->len == 2 ? ((ray_t**)ray_data(e))[0] : NULL;
+    return h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && h->i64 == lead_form_ids()[LF_QUOTE];
+}
+
+/* Is `id` the name of an output of the query (`outs`)? */
+static bool select_is_out_name(ray_t* outs, int64_t id) {
+    for (int64_t i = 0; outs && i < outs->len; i++)
+        if (sym_cell_runtime_id(outs, i) == id) return true;
+    return false;
+}
+
+/* Does `x` name, unquoted, a column of `tbl` that `v` never names?  1 when
+ * it does; -1 when such a name is also an output's (`outs`), which would
+ * read the output written in place; 0 otherwise. */
+static int select_names_new_col(ray_t* x, ray_t* v, ray_t* tbl, ray_t* outs, int depth) {
+    if (!x || depth > 64 || (x->attrs & ATTR_QUOTED) || select_is_quote_form(x)) return 0;
+    if (x->type == -RAY_SYM) {
+        if (!tbl_has_col(tbl, x->i64) || expr_holds_sym(v, x->i64, 0)) return 0;
+        return select_is_out_name(outs, x->i64) ? -1 : 1;
+    }
+    if (x->type != RAY_LIST) return 0;
+    int r = 0;
+    for (int64_t i = 0; i < x->len && r >= 0; i++) {
+        int k = select_names_new_col(((ray_t**)ray_data(x))[i], v, tbl, outs, depth + 1);
+        if (k) r = k;
+    }
+    return r;
+}
+
+/* Does `e`, the text of a query or of a helper's body with the parameters
+ * `ps`, call a global helper whose body names, other than by a parameter
+ * or quoted, a column of `tbl`, at any depth of such calls?  1 when it
+ * does; -1 when such a column's name is also an output's (`outs`), where
+ * the written form would read the output: nothing is written then; 0
+ * otherwise.  A quick walk, nothing written: query_inline_helpers is tried
+ * only on 1.  1 for what it cannot follow far enough. */
+static int select_helper_free_col(ray_t* e, ray_t* ps, ray_t* tbl, ray_t* outs, int depth) {
+    if (!e || (e->attrs & ATTR_QUOTED) || select_is_quote_form(e)) return 0;
+    if (depth > 16) return 1;
+    if (e->type == -RAY_SYM) {
+        if (!ps || !tbl_has_col(tbl, e->i64)) return 0;   /* the query's own name */
+        for (int64_t i = 0; ps->type == RAY_SYM && i < ps->len; i++)
+            if (sym_cell_runtime_id(ps, i) == e->i64) return 0;
+        return select_is_out_name(outs, e->i64) ? -1 : 1;
+    }
+    if (e->type != RAY_LIST || !e->len) return 0;
+    ray_t** es = (ray_t**)ray_data(e);
+    int r = 0;
+    ray_t* f = es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)
+             ? ray_env_get_global(es[0]->i64) : NULL;
+    if (f && f->type == RAY_LAMBDA && !LAMBDA_CLOSURE(f)) {
+        ray_t* b = QBODY(f);
+        for (int64_t i = 0; b && b->type == RAY_LIST && i < b->len && r >= 0; i++) {
+            int k = select_helper_free_col(((ray_t**)ray_data(b))[i], LAMBDA_PARAMS(f), tbl, outs, depth + 1);
+            if (k) r = k;
+        }
+    }
+    for (int64_t i = 1; i < e->len && r >= 0; i++) {
+        int k = select_helper_free_col(es[i], ps, tbl, outs, depth + 1);
+        if (k) r = k;
+    }
+    return r;
+}
+
+/* The output `v`, which calls a helper, with its helpers written in place
+ * when that reads a column of `tbl` `v` itself does not name: a helper's
+ * free name that is a source column (#2751).  NULL when it reads none, when
+ * an output of the query (`outs`) has that name too, or when the helpers
+ * are not written in place; owned otherwise. */
+__attribute__((noinline, cold))
+static ray_t* select_alias_helper_cols(ray_t* v, ray_t* tbl, ray_t* outs) {
+    if (select_helper_free_col(v, NULL, tbl, outs, 0) != 1) return NULL;
+    ray_t* x = query_inline_helpers(v, tbl);
+    if (!x || RAY_IS_ERR(x)) return x;
+    if (x == v || query_expr_has_helper(x) || select_names_new_col(x, v, tbl, outs, 0) != 1) { ray_release(x); return NULL; }
+    return x;
+}
+
 static ray_t* select_alias_subst(ray_t* expr, void* vctx) {
     select_alias_subst_ctx_t* c = (select_alias_subst_ctx_t*)vctx;
     if (!expr) return NULL;
@@ -35565,6 +35646,23 @@ static ray_t* select_plan_grouped_aliases(ray_t* dict, ray_t* tbl, select_alias_
         select_alias_subst_ctx_t sc = { names, exprs, kinds, n_alias, tbl, false, NULL, 0, false, false, false, key_syms, n_key_syms };
         ray_t* v1 = select_alias_subst(v, &sc);
         if (!v1 || RAY_IS_ERR(v1)) { err = v1 ? v1 : ray_error("oom", NULL); break; }
+        /* a group's value handed to a helper whose free name is a source
+         * column: the column, as the body written in the output reads it
+         * (#2751), so the output is planned as that body */
+        if (RAY_UNLIKELY(sc.refs_group && !sc.refs_row) && query_expr_has_helper(v)) {
+            ray_t* x = select_alias_helper_cols(v, tbl, keys);
+            if (x && RAY_IS_ERR(x)) { ray_release(v1); err = x; break; }
+            if (x) {
+                select_alias_subst_ctx_t sx = { names, exprs, kinds, n_alias, tbl, false, NULL, 0, false, false, false, key_syms, n_key_syms };
+                ray_t* x1 = select_alias_subst(x, &sx);
+                ray_release(x);
+                if (!x1 || RAY_IS_ERR(x1)) { ray_release(v1); err = x1 ? x1 : ray_error("oom", NULL); break; }
+                ray_release(v1);
+                v1 = x1;
+                sc = sx;
+                sc.changed = true;
+            }
+        }
         if (sc.refs_group && sc.refs_row) {
             /* one value per group beside a value per row: the output has
              * no single shape; the column needs an aggregate around it */
