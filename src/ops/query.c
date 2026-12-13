@@ -12274,15 +12274,16 @@ struct wv_scope_s {
  * expression the frame's binding first; in a body a free name is a global,
  * but in a lambda written in the query a local of the frame the query runs
  * in holding a builtin the planner lowers there (dag_lit_local_builtin) is
- * that builtin, as the call reads it (#2503).  A local holding a lambda or
- * a builtin with an effect is read as before. */
+ * that builtin, as the call reads it (#2503), and so is one holding a
+ * helper (query_local_helper), as its own name is read (#2755).  A local
+ * holding any other lambda or a builtin with an effect is read as before. */
 static ray_t* wv_head_value(int64_t id, const wv_scope_t* sc) {
     if (!sc) return ray_env_get_head(id);
     bool ql = false;
     for (const wv_scope_t* s = sc; s && !ql; s = s->up) ql = s->query_lex;
     if (ql && ray_env_has_lexical_local(id)) {
         ray_t* lv = ray_env_get_head(id);
-        if (dag_lit_local_builtin(lv, id)) return lv;
+        if (dag_lit_local_builtin(lv, id) || query_local_helper(lv)) return lv;
     }
     return ray_env_get_global(id);
 }
@@ -13133,6 +13134,9 @@ static bool hr_lambda_one_value(ray_t* fnv, const wv_scope_t* lex, ray_t* lparam
     /* `derived` here: rows; a free source column is rows too */
     wv_scope_t inner;
     wv_scope_begin(&inner, NULL, tbl, lex, sc, fnv);
+    /* a lambda written in the query reads its caller's locals as the
+     * whole-verb walk does (wv_head_value, #2755) */
+    inner.query_lex = fnv->type == RAY_LIST && !lex && !sc;
     for (int64_t j = 0; j < np; j++) {
         int64_t ps = lparams->type == RAY_SYM
             ? ray_read_sym(ray_data(lparams), j, lparams->type, lparams->attrs)

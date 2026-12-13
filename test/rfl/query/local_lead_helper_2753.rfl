@@ -28,9 +28,13 @@ n -- 1
 ;; whatever else the frame binds
 (do (let A1 1) (let L (fn [x] 1 (concat x 9))) (at (select {r: (L v) from: t}) 'r)) -- [1 2 3 9]
 ((fn [A1 L] (at (select {r: (L v) from: t}) 'r)) 1 h) -- [1 2 3 9]
-;; called inside a lambda written in the query, such a local is still
-;; called once per row, where the own name is written in place (#2755)
-((fn [] (let g (fn [z] 0 (sum z))) (at (select {r: ((fn [x] (- x (g x))) v) from: t}) 'r))) -- [0 0 0]
+;; called inside a lambda written in the query, such a local is that
+;; helper too, the lambda read over the whole column as with the own name
+;; (#2755)
+(set gZ (fn [z] 0 (sum z)))
+((fn [] (let g (fn [z] 0 (sum z))) (at (select {r: ((fn [x] (- x (g x))) v) from: t}) 'r))) -- [-5 -4 -3]
+((fn [g] (at (select {r: ((fn [x] (- x (g x))) v) from: t}) 'r)) gZ) -- (at (select {r: ((fn [x] (- x (gZ x))) v) from: t}) 'r)
+(do (let A1 1) (let g gZ) (at (select {r: ((fn [x y] (+ y (g x))) v 1) from: t}) 'r)) -- [7]
 ;; the do and let it is written with are the builtins, whatever a local or a
 ;; global of those names holds
 (set hl (fn [x] (let y 2) (+ x y)))
