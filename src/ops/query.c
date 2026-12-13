@@ -35761,13 +35761,22 @@ static bool select_vec_helper_written(ray_t* e, ray_t* x, ray_t* tbl, ray_t* key
     return !reads->dotted;   /* a dotted read: left as before (#2788) */
 }
 
-/* Does `x` hold a quoted value, a helper's global written in with it? */
+/* Does `x` hold a quoted value, a helper's global written in with it?  A
+ * form the text shares (a helper's argument read several times, written
+ * in place once per read) is visited once (form_once): walked as a tree,
+ * nested calls of such a helper cost the reads to the power of the depth. */
+static bool pv_has_quote(ray_t* x, int depth);
+static int64_t pv_has_quote_walk(ray_t* x, int64_t at, void* arg) {
+    (void)arg;
+    if (select_is_quote_form(x)) return 1;
+    for (int64_t i = 1; i < x->len; i++)
+        if (pv_has_quote(((ray_t**)ray_data(x))[i], (int)at + 1)) return 1;
+    return 0;
+}
 static bool pv_has_quote(ray_t* x, int depth) {
     if (!x || x->type != RAY_LIST || (x->attrs & ATTR_QUOTED) || depth > 32) return false;
-    if (select_is_quote_form(x)) return true;
-    for (int64_t i = 1; i < x->len; i++)
-        if (pv_has_quote(((ray_t**)ray_data(x))[i], depth + 1)) return true;
-    return false;
+    return RAY_UNLIKELY(form_shared(x)) ? form_once(x, (const void*)pv_has_quote_walk, depth, pv_has_quote_walk, NULL) != 0
+                                        : pv_has_quote_walk(x, depth, NULL) != 0;
 }
 
 static ray_t* select_alias_subst(ray_t* expr, void* vctx) {
