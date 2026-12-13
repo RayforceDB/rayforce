@@ -5257,6 +5257,20 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                 xbar_literal_bucket_bad(g, &g->nodes[lit_id], &g->nodes[col_id], col_t))
                 return NULL;
             bool lit_ok = xbar_literal_bucket_ok(g, &g->nodes[lit_id]);
+            /* a float: floor(x / b) * b, as ray_xbar_fn computes it; the
+             * remainder x - x % b rounds otherwise, (xbar 0.5 0.1) 0.4 for
+             * the direct call's 0.5 (#2744).  A bucket that is no nonzero
+             * literal is tested by the division itself (OP_FLAG_XBAR),
+             * over the rows it reads, as the modulo was */
+            if (!temporal && (col_t == RAY_F64 || col_t == RAY_F32 ||
+                              bucket_type == RAY_F64 || bucket_type == RAY_F32)) {
+                ray_op_t* q = ray_div(g, &g->nodes[col_id], &g->nodes[bucket_id]);
+                if (!q) return NULL;
+                if (!lit_ok) q->flags |= OP_FLAG_XBAR;
+                q = ray_floor_op(g, q);
+                if (!q) return NULL;
+                return ray_mul(g, q, &g->nodes[bucket_id]);
+            }
             ray_op_t* m = ray_mod(g, col, bucket);
             if (!m) return NULL;
             if (!lit_ok) m->flags |= OP_FLAG_XBAR;

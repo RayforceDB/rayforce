@@ -284,7 +284,7 @@ static const ray_sig_entry_t sigs[] = {
      "Replace null values; the replacement is the first argument; f32 input stays f32"},
     /* docs: . A replacement of another numeric or temporal type is cast to the vector's type first, as `(as 'T r)` casts it, so the result is the vector's type whichever cell comes first: `(fill 3 [0Nf 1.5])` is `[3.0 1.5]`, `(fill 2.5 [0N 1])` is `[2 1]` (a float casts to an integer, DATE, TIME or TIMESTAMP toward zero, and to a TIMESPAN to the nearest nanosecond, half away from zero), and `(fill true [0N 1 2])` is `[1 1 2]`. A null atom follows the same rule: `(fill 2.5 0N)` is `2`, so a select projection that fills row by row answers as the vector does. A replacement `as` cannot cast to the vector's type (a DATE into a TIMESPAN vector or a TIMESPAN into a DATE, TIME or TIMESTAMP one; `as` casts a TIME or TIMESTAMP into a TIMESPAN), or one of another kind (a number with a GUID, symbol or string), gives the `LIST` of each cell, whichever comes first: `(fill 3 ["" "ab"])` is `(list 3 "ab")` */
     {"xbar", "(xbar <x: numeric or temporal vector> <bucket: non-zero num>)",
-     "Round down to nearest multiple (bucketing)"},
+     "Round down to nearest multiple (bucketing); with a float operand it is `floor(x / b) * b` in a query as in a direct call, `(xbar 0.5 0.1)` → `0.5` ([#2744](https://github.com/RayforceDB/rayforce/issues/2744))"},
     {"rand", "(rand <count: i64 or i32 atom> <max: i64 or i32 atom, above 0>)",
      "N random integers, uniform from 0 up to, not including, `max` (any positive I64); **deterministic**: the same sequence in every process, on every platform"},
     {"at", "(at <collection: vector, list, str, dict or table> <index: int, an integer vector, or a dict key>)",

@@ -1,0 +1,24 @@
+;; xbar with a float operand, lowered in a query, is floor(x / b) * b, as the
+;; direct call computes it, where the remainder x - x % b rounded otherwise
+;; on some rows (#2744).
+(set T (table [g f x n] (list [1 1 2 2 3 3] (list 0.3 0.7 1.1 2.9 0.1 0.6) [3 1 4 1 5 9] (list 0.2 0Nf 1.7 -0.4 0.9 4.4))))
+(at (select {o: (xbar 0.5 f) from: T}) 'o) -- (xbar 0.5 (at T 'f))
+(at (select {o: (xbar 0.5 f) from: T}) 'o) -- [0.3 0.0 0.0 0.0 0.5 0.0]
+(at (update {o: (xbar 2.0 f) from: T}) 'o) -- (xbar 2.0 (at T 'f))
+(at (select {o: (xbar x 0.1) from: T}) 'o) -- (xbar (at T 'x) 0.1)
+(at (select {o: (xbar n 0.1) from: T where: (> g 1)}) 'o) -- [1.7 -0.4 0.9 4.4]
+(at (select {o: (xbar 0.5 0.1) n: (sum x) from: T}) 'o) -- [0.5]
+(at (select {o: (first (xbar 3 f)) from: T by: g}) 'o) -- [3.0 2.2 3.0]
+;; a bucket column: a null or zero bucket among the rows read is the domain
+;; error, as before; under where: only the kept rows' buckets are read
+(select {o: (xbar 0.5 n) from: T}) !- domain
+(at (update {o: (xbar 0.5 n) from: T where: (> g 1)}) 'o) -- [0Nf 0Nf 0.0 0.8 0.0 0.0]
+;; integers keep their kernel
+(at (select {o: (xbar 2 x) from: T}) 'o) -- [0 2 0 2 0 0]
+;; a negative zero stays one, as in the direct call, for a bucket column and
+;; a cast one
+(set Z (table [f b] (list (list -0.0 0.3 -0.0) (list 0.5 0.5 2.0))))
+(ser (at (select {o: (xbar f b) from: Z}) 'o)) -- (ser (xbar (at Z 'f) (at Z 'b)))
+(ser (at (select {o: (xbar f (as 'F32 b)) from: Z}) 'o)) -- (ser (xbar (at Z 'f) (as 'F32 (at Z 'b))))
+(at (update {o: (xbar f b) from: Z where: (> b 1)}) 'o) -- [0Nf 0Nf 0.0]
+(ser (last (at (update {o: (xbar f b) from: Z where: (> b 1)}) 'o))) -- (ser (first (at Z 'f)))
