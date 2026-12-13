@@ -19,6 +19,6 @@
 (set GI in)
 (at (select {s: (first (GI [1 3] w)) n: (sum x) from: T by: g}) 's) -- [true false]
 (at (update {s: (sum (in 1 w)) from: T by: g}) 's) -- [1 1 1 0 0 0]
-;; a local beside a column of its name keeps its route, as on dev (#2728)
+;; a local beside a column of its name: the local wins (#2728)
 (set TF (table [g x w f] (list [1 1 1 2 2 2] [1 2 3 1 2 3] [1 1 1 3 3 3] [7 8 9 7 8 9])))
-(do (let f in) (select {s: (sum (f 1 w)) from: TF by: g})) !- type
+(do (let f in) (at (select {s: (sum (f 1 w)) from: TF by: g}) 's)) -- [1 0]

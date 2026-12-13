@@ -44399,11 +44399,9 @@ static __attribute__((noinline)) ray_t* (*in_local_member_fn(int64_t id))(ray_t*
 static inline ray_t* (*in_atom_head_fn(ray_t* h, ray_t* tbl))(ray_t*, ray_t*) {
     ray_t* (*f)(ray_t*, ray_t*) = in_atom_head_fn_any(h);
     if (!f && __builtin_expect((in_local_names_mask() >> ((uint64_t)h->i64 & 63)) & 1, 0)) {
-        /* a local beside a column of its name keeps its route as on dev:
-         * which of the two the head names is the owner's to decide (#2728) */
-        f = in_local_member_fn(h->i64);
-        if (f && query_head_col_hides(tbl, h->i64)) return NULL;
-        return f;
+        /* a local holding in or not-in: a column of its name does not hide
+         * it, the local wins (#2728) */
+        return in_local_member_fn(h->i64);
     }
     if (__builtin_expect(f != NULL &&
                          ((__atomic_load_n(&g_env_member_alias_mask, __ATOMIC_ACQUIRE) >> ((uint64_t)h->i64 & 63)) & 1), 0) &&
@@ -49563,9 +49561,11 @@ static bool head_is_find(ray_t* h, ray_t* tbl) {
 /* The kind (gm_head_kind's: 0 in, 1 not-in, 2 find) of the builtin a let
  * or a parameter binds the head `h` to, judged by the function object it
  * holds, as the evaluator calls it (#2720); -1 for any other head.  A
- * column of `tbl` named so hides it. */
+ * column of `tbl` named so does not hide it: the local wins, as the
+ * evaluator reads the name (#2728). */
 static __attribute__((noinline)) int head_local_member_kind(ray_t* h, ray_t* tbl) {
-    if (!ray_env_has_lexical_local(h->i64) || query_head_col_hides(tbl, h->i64)) return -1;
+    (void)tbl;
+    if (!ray_env_has_lexical_local(h->i64)) return -1;
     ray_t* fn = ray_env_get_lexical_local(h->i64);
     if (!fn || RAY_IS_ERR(fn) || fn->type != RAY_BINARY) return -1;
     const void* f = (const void*)(uintptr_t)fn->i64;
