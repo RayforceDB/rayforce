@@ -1,0 +1,39 @@
+;; a let or a parameter holding a helper wins over a column of the table
+;; named like it, under by: too, as the evaluator reads the name (#2728):
+;; it answers as the same local without the column
+(set T (table [k i] (list ['p 'q 'p 'q 'p 'r] [3 1 4 1 5 9])))
+(set TL (table [k i L] (list ['p 'q 'p 'q 'p 'r] [3 1 4 1 5 9] [10 20 30 40 50 60])))
+(set U [10 20 30])
+(set C 0)
+;; a bare call
+((fn [L] (at (select {r: (L i) from: TL}) 'r)) (fn [z] (+ z (til 6)))) -- [3 2 6 4 9 14]
+((fn [L] (at (select {r: (L i) from: TL}) 'r)) (fn [z] (+ z (til 6)))) -- ((fn [L] (at (select {r: (L i) from: T}) 'r)) (fn [z] (+ z (til 6))))
+((fn [L] (select {r: (L i) from: TL})) (fn [z] (+ z U))) !- length
+(do (let L (fn [z] (+ z U))) (select {r: (L i) from: TL where: (> i 1)})) !- length
+((fn [L] (count (select {r: (L (sum i)) from: TL where: (> i 1)}))) (fn [z] (+ z (til 6)))) -- 4
+((fn [L] (at (select {r: (L 5) s: (sum i) from: TL}) 'r)) (fn [z] (+ z 1))) -- [6]
+((fn [L] (at (select {r: (L 5) from: TL by: k}) 'r)) (fn [z] 0 (sum z))) -- [15 10 5]
+((fn [L] (at (select {r: (L (sum i)) from: TL by: k}) 'r)) (fn [z] (reverse z))) -- [12 2 9]
+;; a helper's effect runs as often as without the column, once
+(set hx (fn [z] (set C (+ C 1)) (sum z)))
+(set C 0)
+((fn [L] (at (select {r: (L i) from: TL by: k}) 'r)) hx) -- [12 2 9]
+C -- 1
+(set C 0)
+((fn [L] (at (select {r: (L i) from: T by: k}) 'r)) hx) -- [12 2 9]
+C -- 1
+(set C 0)
+(do (let L (fn [z] (set C (+ C 1)) (* z 2))) (at (update {r: (L i) from: TL by: k}) 'r)) -- [6 2 8 2 10 18]
+C -- 1
+;; called in a lambda written in the query
+((fn [L] (at (select {r: ((fn [x] (- x (L x))) i) from: TL}) 'r)) (fn [z] (fold + z))) -- [-20 -22 -19 -22 -18 -14]
+((fn [L] (at (select {r: ((fn [x] ((fn [w] (L w)) x)) i) from: TL}) 'r)) (fn [z] (sum z))) -- [23]
+((fn [L] (at (select {r: ((fn [x] (- x (L x))) i) from: TL}) 'r)) (fn [z] (reverse z))) -- [-6 -4 3 -3 4 6]
+((fn [L] (at (select {r: ((fn [x] (- x (L x))) i) from: TL by: k}) 'r)) (fn [z] 0 (sum z))) -- (list [-9 -8 -7] [-1 -1] [0])
+((fn [L] (at (select {r: ((fn [x] ((fn [w] (L w)) x)) i) from: TL by: k}) 'r)) (fn [z] (reverse z))) -- (list [5 4 3] [1 1] [9])
+(set C 0)
+((fn [L] (at (select {r: ((fn [x] ((fn [w] (L w)) x)) i) from: TL where: (> i 1)}) 'r)) hx) -- [21]
+C -- 1
+;; the column is still the column where no local holds a helper
+(at (select {r: (+ L i) from: TL}) 'r) -- [13 21 34 41 55 69]
+((fn [L] (at (select {r: (+ L i) from: TL}) 'r)) 100) -- [103 101 104 101 105 109]
