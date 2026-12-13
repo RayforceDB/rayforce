@@ -219,7 +219,12 @@ and when its source is a collection, as the reversed `v` there is.
 alone, and any aggregate whose source is one value of another query,
 `(first (first N))` with `N` a column of sums, still raise `domain`. And an output may not mix a source column with a reference to an earlier
 per-group alias outside an aggregate: `f: (* price n)` with `n: (count price)` raises
-`domain`; write `(* (sum price) n)` or whichever aggregate is meant.
+`domain`; write `(* (sum price) n)` or whichever aggregate is meant. So
+does a helper handed such an alias whose free name is a source column: with
+`h` bound to `(fn [x] (* x price))`, `(h n)` raises `domain` as
+`(* n price)` written there does, where it read a global `price`, and
+`(fn [x] (+ x (sum price)))` handed `n` adds each group's sum
+([#2751](https://github.com/RayforceDB/rayforce/issues/2751)).
 
 The names `min` and `max` reduce only in their **one-argument** forms.
 Their two-argument forms are element-wise expressions, as outside a query:
