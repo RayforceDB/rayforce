@@ -2121,7 +2121,16 @@ the kept rows' count
 bound to such a vector in the literal's place is read the same way,
 `(+ v3 (count v3))` is `[10 11]`, and so is a dotted name reaching one
 through a dict, `(count D.v)` with `D.v` bound to `[7 8 9]`; a dotted
-name whose first segment is a column is a field of the row. An
+name whose first segment is a column is a field of the row. Everywhere in
+a query, a dotted name that reads members of a global dict, `my.U` or
+`my.a.b`, is read as a plain global holding that value is: beside a
+group's value under `by:` a vector as long as the groups is matched to
+them, `(+ (sum v) my.U)` one value per group as `(+ (sum v) U)` is, and
+as a row output a vector of another length than the table is the
+`length` error, where it was evaluated whole on every row
+([#2786](https://github.com/RayforceDB/rayforce/issues/2786)). A path
+through a table's column, an accessor (`d.dd`) or a call (`gp.read`), and
+a dict read by key (`(at my 'U)`), read as before. An
 aggregate that reads no such vector, `(count t)` or `(sum k)` with `k` an
 atom, reads the literal whole when the output stands alone and as the kept
 rows beside a column; see
@@ -2232,7 +2241,8 @@ effect run once a query: `(count (if true (do (set n (+ n 1)) "abcd")
 `update`. So are `first`, `last`, `min`, `max`, `mode`, `sum`, `avg` and
 `prod` of a one-value `if` that reads no column and gives a string atom:
 one whose arms are all strings as written (a string, a global holding
-one, the last form of a `do`), or whose tests, each a literal or a call
+one, the last form of a `do`, an inner `if` that gives one
+([#2787](https://github.com/RayforceDB/rayforce/issues/2787))), or whose tests, each a literal or a call
 over globals with no effect, take such an arm, and a global an arm reads
 counts only when every call in the `if` is one of pure builtins, a `set`
 or `let` of another name aside (a helper, `eval` or a lambda handed to

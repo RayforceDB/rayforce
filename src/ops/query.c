@@ -4809,6 +4809,47 @@ static ray_t* query_named_params(ray_t* fn, ray_t* tbl) {
     return p == &query_no_params && query_zero_param_named_in(fn, tbl) ? NULL : p;
 }
 
+/* The value a dotted name reads as a path of members into a global dict,
+ * my.U or my.a.b, owned: its first segment a global holding a dict, no
+ * column of `tbl`, no local and no output of the query being run; each
+ * later segment a member, named by no
+ * local; the value an atom or a vector, no function.  NULL otherwise: a
+ * column's path (ts.ss), an accessor or a call (d.dd, gp.read), a table's
+ * column and a local's path are walked by the evaluator.  Read so, the
+ * name reads as a plain global holding that value does (#2786). */
+static ray_t* dotted_dict_value(int64_t id, ray_t* tbl) {
+    const int64_t* segs;
+    int n = ray_sym_segs(id, &segs);
+    if (n < 2) return NULL;
+    if ((tbl && tbl->type == RAY_TABLE && ray_table_has_col(tbl, segs[0])) || ray_env_has_lexical_local(segs[0]))
+        return NULL;
+    /* an output of the query being run named like the first segment hides
+     * the global, as an output named U hides U */
+    ray_t* d = g_query_clauses;
+    if (d && d->type == RAY_DICT) {
+        ray_t* ks = ray_dict_keys(d);
+        for (int64_t i = 0; ks && ks->type == RAY_SYM && i < ks->len; i++)
+            if (sym_cell_runtime_id(ks, i) == segs[0]) return NULL;
+    }
+    ray_t* v = ray_env_get_global(segs[0]);
+    if (!v || v->type != RAY_DICT) return NULL;
+    ray_retain(v);
+    for (int i = 1; i < n && v; i++) {
+        ray_t* nv = NULL;
+        if (v->type == RAY_DICT && !ray_env_has_lexical_local(segs[i])) {
+            ray_t* k = ray_sym(segs[i]);
+            if (k && !RAY_IS_ERR(k)) { nv = ray_dict_get(v, k); ray_release(k); }
+            else if (k) ray_error_free(k);
+            if (nv && RAY_IS_ERR(nv)) { ray_error_free(nv); nv = NULL; }
+        }
+        ray_release(v);
+        v = nv;
+    }
+    if (v && ((v->type < 0 && v->type > -RAY_LAMBDA) || (ray_is_vec(v) && v->type != RAY_LIST))) return v;
+    if (v) ray_release(v);
+    return NULL;
+}
+
 static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
     if (!expr) return NULL;
 
@@ -4874,9 +4915,23 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
             const int64_t* segs;
             int nsegs = ray_sym_segs(expr->i64, &segs);
             if (nsegs < 2) return NULL;
-            if (!g->table || g->table->type != RAY_TABLE) return NULL;
             ray_col_meta_t hm;
-            if (!ray_table_col_meta(g->table, segs[0], &hm)) return NULL;
+            if (!g->table || g->table->type != RAY_TABLE || !ray_table_col_meta(g->table, segs[0], &hm)) {
+                /* a path whose first segment is no column: the value the
+                 * path holds, as a plain global holding it is read (a
+                 * constant node, below); a first segment an inlined
+                 * formal, a local, an output or a lambda's parameter
+                 * binds is walked by the evaluator, as before (#2786) */
+                for (int i = 0; i < nsegs; i++)
+                    if (cexpr_env_lookup(g, segs[i]) || (i == 0 && sel_alias_lookup(g, segs[0])) ||
+                        (g->cexpr_helper_depth > 0 && ray_env_get_lexical_local_callee(segs[i])))
+                        return NULL;
+                ray_t* dv = dotted_dict_value(expr->i64, g->table);
+                if (!dv) return NULL;
+                ray_op_t* c = ray_is_atom(dv) ? ray_const_atom(g, dv) : ray_const_vec(g, dv);
+                ray_release(dv);
+                return c;
+            }
             ray_t* head_name = ray_sym_str(segs[0]);
             if (!head_name) return NULL;
             ray_op_t* op = ray_scan(g, ray_str_ptr(head_name));
@@ -10314,6 +10369,7 @@ static _Thread_local bool g_arith_verb;
 
 /* The output agg_arith_decompose rewrites calls a named helper. */
 static _Thread_local bool g_agg_calls_helper;
+static bool qt_dotted_reads_row(int64_t id, ray_t* tbl);
 static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
                                 ray_t** hexprs, int64_t* hnames,
                                 int* n_hidden, int cap, int* ok, bool any_agg) {
@@ -10423,10 +10479,11 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
         } else if (child && child->type == -RAY_SYM &&
                    !(child->attrs & ATTR_QUOTED) && i > 0) {
             /* bare symbol argument: a table column reference outside an
-             * agg needs per-row semantics — ineligible.  Dotted names
-             * (ts.yyyy) are column paths we cannot verify here — reject.
-             * Globals (NS_HOUR etc.) resolve identically at post-eval. */
-            if (ray_sym_is_dotted(child->i64) ||
+             * agg needs per-row semantics — ineligible, and so is a dotted
+             * name of a column's path (ts.yyyy) or a local's.  Globals
+             * (NS_HOUR etc.), a path into one (my.U) too, resolve
+             * identically at post-eval (#2786). */
+            if ((ray_sym_is_dotted(child->i64) && qt_dotted_reads_row(child->i64, tbl)) ||
                 tbl_has_col(tbl, child->i64)) { *ok = 0; }
             else rep = child;
         } else {
@@ -11782,6 +11839,16 @@ static bool qt_atomic_of_atoms(ray_t* e) {
     return fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY && (fn->attrs & RAY_FN_ATOMIC) &&
            !(fn->attrs & RAY_FN_SPECIAL_FORM);
 }
+/* Is the dotted name `id` read otherwise than as a value: no path of
+ * members into a global dict (dotted_dict_value)?  Such a path reads as a
+ * plain global holding the value does (#2786). */
+static bool qt_dotted_reads_row(int64_t id, ray_t* tbl) {
+    ray_t* v = dotted_dict_value(id, tbl);
+    if (!v) return true;
+    ray_release(v);
+    return false;
+}
+
 static bool query_text_scan(ray_t* e, qt_ctx_t* c, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
     int64_t n = e->len;
@@ -11816,7 +11883,8 @@ static bool query_text_scan(ray_t* e, qt_ctx_t* c, int depth) {
         if (!x) continue;
         if (x->type == -RAY_SYM) {
             for (int64_t k = 0; k < c->nc && !cols; k++) cols = c->ids[k] == x->i64;
-            if ((c->want & QT_PROJ_VEC) && !(x->attrs & ATTR_QUOTED) && ray_sym_is_dotted(x->i64))
+            if ((c->want & QT_PROJ_VEC) && !(x->attrs & ATTR_QUOTED) && ray_sym_is_dotted(x->i64) &&
+                qt_dotted_reads_row(x->i64, c->tbl))
                 qt_saw(c, QT_PROJ_VEC);
         } else if (x->type == RAY_LIST && !(x->attrs & ATTR_QUOTED) && x->len > 0) {
             if (RAY_LIKELY(depth < 64)) cols |= query_text_scan(x, c, depth + 1);
@@ -34311,7 +34379,7 @@ static bool expr_reads_rows_outside_agg(ray_t* e, ray_t* tbl, bool elementwise) 
     if (elementwise && sym_is_row_global(e, tbl)) return true;
     if (e->type == -RAY_SYM)
         return !(e->attrs & ATTR_QUOTED) &&
-               (ray_sym_is_dotted(e->i64) || tbl_has_col(tbl, e->i64) ||
+               ((ray_sym_is_dotted(e->i64) && qt_dotted_reads_row(e->i64, tbl)) || tbl_has_col(tbl, e->i64) ||
                 !(ray_env_get_lexical_local(e->i64) || ray_env_get(e->i64)));
     if (e->type != RAY_LIST || e->len < 1) return false;
     ray_t** el = (ray_t**)ray_data(e);
@@ -35057,7 +35125,15 @@ static bool if_test_judged(ray_t* e, ray_t* tbl, int depth) {
     if (!e || depth > 32) return false;
     if (e->type == -RAY_SYM) {
         if (e->attrs & ATTR_QUOTED) return true;
-        if (ray_sym_is_dotted(e->i64) || (!ray_env_has_lexical_local(e->i64) && tbl_has_col(tbl, e->i64))) return false;
+        if (ray_sym_is_dotted(e->i64)) {
+            /* a member path of a global dict, as a plain global holding
+             * the value (#2786) */
+            ray_t* v = dotted_dict_value(e->i64, tbl);
+            bool atom = v && v->type < 0;
+            if (v) ray_release(v);
+            return atom;
+        }
+        if (!ray_env_has_lexical_local(e->i64) && tbl_has_col(tbl, e->i64)) return false;
         ray_t* g = query_bound_value(e->i64);   /* a local, else the global */
         return g && !RAY_IS_ERR(g) && g->type < 0;   /* a value atom, not a function */
     }
@@ -42954,9 +43030,19 @@ static ray_t* row_global_value(ray_t* e, ray_t* tbl) {
     ray_t* b = NULL;
     if (e->type == -RAY_SYM) {
         int64_t s = e->i64;
-        if ((e->attrs & ATTR_QUOTED) || tbl_has_col(tbl, s) || ray_sym_is_dotted(s) ||
+        if ((e->attrs & ATTR_QUOTED) || tbl_has_col(tbl, s) ||
             (!g_row_globals_locals && ray_env_has_lexical_local(s))) return NULL;
-        b = ray_env_get(s);
+        if (RAY_UNLIKELY(ray_sym_is_dotted(s))) {
+            /* a member path of a global dict, as a plain global holding
+             * the vector (#2786): the dict keeps it, so it is borrowed */
+            ray_t* v = dotted_dict_value(s, tbl);
+            bool held = v && __atomic_load_n(&v->rc, __ATOMIC_RELAXED) > 1;
+            if (v) ray_release(v);
+            if (!held) return NULL;
+            b = v;
+        } else {
+            b = ray_env_get(s);
+        }
     } else if (e->type > 0 && e->type != RAY_LIST) {
         b = e;
     } else if (e->type == RAY_LIST && e->len == 2) {
@@ -44298,6 +44384,7 @@ typedef struct {
 /* Does the arm `a` of an if give a string atom, as written: a string, a
  * global holding one, a do whose last form does?  A global read so is
  * kept in `w`. */
+static bool str_if_gives_str(ray_t* a, str_if_names_t* w, int depth);
 static bool str_if_arm_atom(ray_t* a, str_if_names_t* w, int depth) {
     if (!a || depth > 32) return false;
     if (a->type == -RAY_SYM) {
@@ -44309,8 +44396,11 @@ static bool str_if_arm_atom(ray_t* a, str_if_names_t* w, int depth) {
     }
     if (a->type != RAY_LIST) return a->type == -RAY_STR;
     if ((a->attrs & ATTR_QUOTED) || a->len < 2) return false;
-    if (walk_head_form(((ray_t**)ray_data(a))[0]) == (const void*)ray_do_fn)
+    const void* hf = walk_head_form(((ray_t**)ray_data(a))[0]);
+    if (hf == (const void*)ray_do_fn)
         return str_if_arm_atom(((ray_t**)ray_data(a))[a->len - 1], w, depth + 1);
+    /* an inner if that gives a string atom, as the if around it (#2787) */
+    if (hf && ray_is_cond_fn(hf)) return str_if_gives_str(a, w, depth + 1);
     return false;
 }
 
@@ -44365,10 +44455,23 @@ static bool str_if_read_moves(ray_t* a, str_if_names_t* w) {
  * number, a symbol or a vector keeps its route. */
 static bool str_if_agg_arg(ray_t* a, ray_t* tbl, ray_t* outs) {
     if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len < 4 || (a->len & 1)) return false;
+    const void* f = walk_head_form(((ray_t**)ray_data(a))[0]);
+    if (!f || !ray_is_cond_fn(f)) return false;
+    if (!expr_reads_no_column(a, tbl) || expr_names_output(a, outs, 0)) return false;
+    str_if_names_t w = { .nread = 0, .nwrote = 0, .any = false };
+    return str_if_gives_str(a, &w, 0) && !str_if_read_moves(a, &w);
+}
+
+/* Does the one-value if `a`, with an else arm, give a string atom: the arm
+ * its tests take one as written, the tests each a literal boolean or a
+ * pure call of no form whose value, read ahead, is a boolean; else every
+ * arm one.  An arm may be such an if itself.  The globals arms are read
+ * ahead by are kept in `w`. */
+static bool str_if_gives_str(ray_t* a, str_if_names_t* w, int depth) {
+    if (!a || depth > 32 || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len < 4 || (a->len & 1)) return false;
     ray_t** as = (ray_t**)ray_data(a);
     const void* f = walk_head_form(as[0]);
     if (!f || !ray_is_cond_fn(f)) return false;
-    if (!expr_reads_no_column(a, tbl) || expr_names_output(a, outs, 0)) return false;
     /* the arm the tests take, when each is known ahead */
     int64_t arm = -1;
     for (int64_t i = 1; i + 1 < a->len && arm < 0; i += 2) {
@@ -44387,16 +44490,13 @@ static bool str_if_agg_arg(ray_t* a, ray_t* tbl, ray_t* outs) {
         if (taken) arm = i + 1;
     }
     if (arm == -1) arm = a->len - 1;   /* no test taken: the else arm */
-    str_if_names_t w = { .nread = 0, .nwrote = 0, .any = false };
-    if (arm >= 0) {
-        if (str_if_arm_atom(as[arm], &w, 0)) return !str_if_read_moves(a, &w);
-    }
+    int base = w->nread;
+    if (arm >= 0 && str_if_arm_atom(as[arm], w, depth + 1)) return true;
     /* else every arm one */
-    w.nread = 0; w.nwrote = 0; w.any = false;
-    bool all = true;
-    for (int64_t i = 2; i <= a->len && all; i += 2)   /* the arms, then the else arm */
-        all = str_if_arm_atom(as[i < a->len ? i : a->len - 1], &w, 0);
-    return all && !str_if_read_moves(a, &w);
+    w->nread = base;
+    for (int64_t i = 2; i <= a->len; i += 2)   /* the arms, then the else arm */
+        if (!str_if_arm_atom(as[i < a->len ? i : a->len - 1], w, depth + 1)) return false;
+    return true;
 }
 
 /* (f x), a call of the builtin `f`'s function object, made fresh: no name

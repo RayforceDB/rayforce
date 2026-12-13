@@ -1,0 +1,55 @@
+;; #2786: a dotted name that reads a member of a global dict reads as a
+;; plain global holding that value does, in every place of a query.  A
+;; column's path, an accessor, a dict read by key and a table's column read
+;; as before.
+(set t (table [v g k ts] (list [300 100 200 400 500 600] [0 1 2 0 1 2] [0 0 0 1 1 1] (+ 2024.01.01D00:00:00.000000000 (* 1000000000 [1 2 3 4 5 6])))))
+(set my (dict ['G3 'T6 'S1 'D] (list [10 20 30] [1 2 3 4 5 6] 7 (dict ['a] (list [1 2 3])))))
+(set G3 [10 20 30])
+(set T6 [1 2 3 4 5 6])
+(set S1 7)
+(at (select {s: (sum v) r: (+ s my.G3) from: t by: g}) 'r) -- (at (select {s: (sum v) r: (+ s G3) from: t by: g}) 'r)
+(at (select {r: (+ (sum v) my.G3) from: t by: g}) 'r) -- [710 620 830]
+(at (update {r: (+ (sum v) my.G3) from: t by: g}) 'r) -- (at (update {r: (+ (sum v) G3) from: t by: g}) 'r)
+(select {r: (+ v my.G3) from: t}) !- length
+(at (select {s: (sum v) r: (+ s my.G3) from: t}) 'r) -- (at (select {s: (sum v) r: (+ s G3) from: t}) 'r)
+(at (select {r: (+ v my.T6) from: t}) 'r) -- (at (select {r: (+ v T6) from: t}) 'r)
+(at (select {s: (sum v) r: (+ s my.S1) from: t}) 'r) -- (at (select {s: (sum v) r: (+ s S1) from: t}) 'r)
+(count (select {from: t where: (> (+ v my.T6) 300)})) -- (count (select {from: t where: (> (+ v T6) 300)}))
+(at (select {r: my.D.a from: t}) 'r) -- [1 2 3]
+;; an output named like the path's first segment: the path is not read
+;; as the global's member; under by: it keeps dev's answer, the global
+;; read whole (#2790), and without by: the output, which has no member
+(at (select {my: (sum v) r: (+ (sum v) my.G3) from: t by: g}) 'r) -- (list [710 720 730] [610 620 630] [810 820 830])
+(select {my: (sum v) r: (+ (sum v) my.G3) from: t}) !- name
+;; in update by: a sibling output hides no global, the path's as G3's
+(at (update {my: (sum v) r: (+ (sum v) my.G3) from: t by: g}) 'r) -- (at (update {G3: (sum v) r: (+ (sum v) G3) from: t by: g}) 'r)
+;; as before: a column's path, a dict read by key, a table's column, an accessor
+(at (select {r: (count ts.ss) from: t by: g}) 'r) -- [2 2 2]
+(at (select {r: (at my 'G3) from: t}) 'r) -- (list [10 20 30] [10 20 30] [10 20 30] [10 20 30] [10 20 30] [10 20 30])
+(set P (table [c] (list [1 2 3 4 5 6])))
+(at (select {r: (+ v P.c) from: t}) 'r) -- [301 102 203 404 505 606]
+(set d 2024.03.02)
+(at (select {r: (+ v d.dd) from: t}) 'r) -- [302 102 202 402 502 602]
+(set t 0)
+(set my 0)
+(set G3 0)
+(set T6 0)
+(set S1 0)
+(set P 0)
+(set d 0)
+;; #2787: an inner if that gives a string is an arm that gives one, so an
+;; aggregate of the if around it is the direct call's, by a plain global
+;; or a member path as the inner test
+(set t (table [k v] (list ['a 'a 'b 'b 'b] [1 2 3 4 5])))
+(set GT true)
+(set dd (dict ['a 'b] (list true false)))
+(at (update {r: (first (if true (if GT "abcd" "y") "z")) from: t}) 'r) -- ["a" "a" "a" "a" "a"]
+(at (update {r: (first (if true (if dd.a "abcd" "y") "z")) from: t}) 'r) -- ["a" "a" "a" "a" "a"]
+(at (select {r: (last (if true (if dd.b "y" "abcd") "z")) c: v from: t}) 'r) -- ["d" "d" "d" "d" "d"]
+(at (select {r: (first (if true (if true (if GT "abcd" "y") "q") "z")) from: t by: k}) 'r) -- ["a" "a"]
+(at (update {r: (count (if true (if dd.a "abcd" "y") "z")) from: t}) 'r) -- [4 4 4 4 4]
+;; an inner if that gives a number keeps its route
+(select {r: (sum (if true (if GT 7 "abcd") "z")) from: t}) !- type
+(set t 0)
+(set GT 0)
+(set dd 0)
