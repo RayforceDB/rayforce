@@ -6538,7 +6538,9 @@ static bool key_pure_form(int64_t id) {
 }
 
 /* A builtin that reads or writes outside its arguments. */
-static bool key_impure_builtin(ray_t* fn, int64_t id) {
+/* Is `id`, a builtin's own name, one with an effect or a read of state by
+ * name (println, eval, get, a dotted .sys.* name, ...)? */
+static bool key_impure_name(int64_t id) {
     static const char* const impure[] = {
         "println", "show", "print", "rand", "guid", "eval", "parse", "resolve", "env", "get",
         "remove", "timeit", "exit", "ser", "de", "datoms", "assert-fact", "retract-fact",
@@ -6551,6 +6553,12 @@ static bool key_impure_builtin(ray_t* fn, int64_t id) {
         for (size_t i = 0; i < NIMPURE; i++) ids[i] = ray_sym_intern(impure[i], strlen(impure[i]));
         epoch = ray_sym_epoch();
     }
+    if (ray_sym_is_dotted(id)) return true;   /* .sys.*, .io.*, ... */
+    for (size_t i = 0; i < NIMPURE; i++) if (ids[i] == id) return true;
+    return false;
+}
+
+static bool key_impure_builtin(ray_t* fn, int64_t id) {
     if (fn->attrs & (RAY_FN_RESTRICTED | RAY_FN_SPECIAL_FORM)) return true;
     /* A native the core did not make (an embedder's, ray_fn_unary and its
      * kin) may read or write anything, whatever it is named or bound to
@@ -6560,9 +6568,7 @@ static bool key_impure_builtin(ray_t* fn, int64_t id) {
      * to another name is still println. */
     int64_t own = ray_env_builtin_sym(fn);
     if (own >= 0) id = own;
-    if (ray_sym_is_dotted(id)) return true;   /* .sys.*, .io.*, ... */
-    for (size_t i = 0; i < NIMPURE; i++) if (ids[i] == id) return true;
-    return false;
+    return key_impure_name(id);
 }
 
 static bool key_literal_is_fn(ray_t* v) {
@@ -35516,6 +35522,9 @@ static int select_helper_free_col(ray_t* e, ray_t* ps, ray_t* tbl, ray_t* outs, 
          * that helper (query_local_helper), as its own name is */
         ray_t* lv = !ps && ray_env_has_lexical_local(es[0]->i64) ? ray_env_get_lexical_local(es[0]->i64) : NULL;
         f = lv ? (query_local_helper(lv) ? lv : NULL) : ray_env_get_global(es[0]->i64);
+        /* a column named like a global head keeps the call (#2370); a
+         * local holding a helper wins over it (#2728, #2776) */
+        if (f && !lv && !ps && tbl_has_col(tbl, es[0]->i64)) f = NULL;
     }
     if (f && f->type == RAY_LAMBDA && (!LAMBDA_CLOSURE(f) || query_local_helper(f))) {
         ray_t* b = QBODY(f);
@@ -35538,12 +35547,128 @@ static int select_helper_free_col(ray_t* e, ray_t* ps, ray_t* tbl, ray_t* outs, 
  * are not written in place; owned otherwise. */
 __attribute__((noinline, cold))
 static bool query_value_effect_free(ray_t* v);
-/* Is every clause of the query, its values `vals`, free of effects?  Then
- * no clause can set a global before an output reads it (#2772). */
-static bool select_clauses_effect_free(ray_t* vals) {
-    for (int64_t i = 0; vals && vals->type == RAY_LIST && i < vals->len; i++)
-        if (!query_value_effect_free(((ray_t**)ray_data(vals))[i])) return false;
-    return true;
+/* A set of names, or `any`: the names a query's clauses may set before an
+ * output reads one, and the names an output reads ahead (#2772).  A dotted
+ * name read (my.U) is not kept: `dotted` says one was, and the read is
+ * left to the rules it had before (#2788 reads those). */
+enum { FX_NAMES = 32 };
+typedef struct {
+    int64_t n[FX_NAMES]; int k;
+    bool any;
+    bool dotted;
+} fx_names_t;
+
+static void fx_add(fx_names_t* w, int64_t s) {
+    for (int i = 0; i < w->k; i++) if (w->n[i] == s) return;
+    if (w->k >= FX_NAMES) w->any = true;
+    else w->n[w->k++] = s;
+}
+
+/* The names `e`, a clause of the query's text, may set when it runs, into
+ * `w`: a set or let of a name written is that name; do, if, and, or and a
+ * builtin with no effect that calls no function set what their operands
+ * set; quote nothing.  Any other call, a helper's included, sets
+ * nothing when query_expr_effect_free reads it pure, else it may set any
+ * name (`any`). */
+static void select_clause_writes(ray_t* e, fx_names_t* w, int depth) {
+    if (!e || w->any) return;
+    if (e->type == RAY_DICT) {   /* a by-dict: its values */
+        ray_t* sv = ray_dict_vals(e);
+        for (int64_t j = 0; sv && sv->type == RAY_LIST && j < sv->len; j++)
+            select_clause_writes(((ray_t**)ray_data(sv))[j], w, depth + 1);
+        return;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return;
+    if (depth > 32) { w->any = true; return; }
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    ray_t* f = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) ? ray_env_get_head(h->i64) : NULL;
+    if (f && f->type >= RAY_UNARY && f->type <= RAY_VARY) {
+        const void* p = (const void*)(uintptr_t)f->i64;
+        if (p == (const void*)ray_quote_fn) return;
+        if (p == (const void*)ray_set_fn || p == (const void*)ray_let_fn) {
+            /* a name written: its own; a computed one: any */
+            if (e->len != 3 || !es[1] || es[1]->type != -RAY_SYM) { w->any = true; return; }
+            fx_add(w, es[1]->i64);
+            select_clause_writes(es[2], w, depth + 1);
+            return;
+        }
+        /* a core builtin mapped over its operands or aggregating them, or
+         * one with no effect that calls no function, by its own name, as
+         * key_impure_builtin reads one; or a form ordering its operands */
+        int64_t own = f->attrs & (RAY_FN_SPECIAL_FORM | RAY_FN_RESTRICTED) ? -1 : ray_fn_own_sym(f);
+        bool plain = own >= 0 &&
+                     ((f->attrs & (RAY_FN_ATOMIC | RAY_FN_AGGR)) || (!key_impure_name(own) && !key_hof_builtin(f)));
+        if (plain || p == (const void*)ray_do_fn || ray_is_cond_fn(p) || p == (const void*)ray_and_vary_fn ||
+            p == (const void*)ray_or_vary_fn) {
+            for (int64_t i = 1; i < e->len; i++) select_clause_writes(es[i], w, depth + 1);
+            return;
+        }
+    }
+    if (!query_expr_effect_free(e)) w->any = true;
+}
+
+/* May a clause of the query, its values `vals`, set a name of `reads`
+ * before an output reads it ahead?  The query as its text has it
+ * (g_query_clauses), where the planner's rewrites (a hoisted let's path, a
+ * marked output) are not yet in: an effect a helper it calls has is seen
+ * through the call (#2772).  `writes`, when given, keeps the names the
+ * clauses set across calls for one query: its `k` < 0 until asked. */
+static bool select_clauses_may_set(ray_t* vals, const fx_names_t* reads, fx_names_t* writes) {
+    if (!reads->any && !reads->dotted && reads->k == 0) return false;
+    fx_names_t own;   /* its names are written as found: not cleared */
+    own.k = -1;
+    own.any = false;
+    own.dotted = false;
+    fx_names_t* w = writes ? writes : &own;
+    if (w->k < 0) {
+        w->k = 0;
+        if (g_query_clauses && g_query_clauses->type == RAY_DICT) vals = ray_dict_vals(g_query_clauses);
+        for (int64_t i = 0; vals && vals->type == RAY_LIST && i < vals->len && !w->any; i++)
+            select_clause_writes(((ray_t**)ray_data(vals))[i], w, 0);
+    }
+    if (w->any) return true;
+    /* a dotted read: any effect, as #2772 read every effect */
+    if (reads->any || reads->dotted) return w->k > 0;
+    for (int i = 0; i < w->k; i++)
+        for (int j = 0; j < reads->k; j++)
+            if (w->n[i] == reads->n[j]) return true;
+    return false;
+}
+
+/* The names `e`, an output's text or a helper's body with the parameters
+ * `ps`, reads, the helpers it calls followed (a global lambda, or in the
+ * query's text a local holding a helper), into `r`: every name but a
+ * parameter, the helpers' own names included, which a clause could rebind
+ * too. */
+static void select_helper_reads(ray_t* e, ray_t* ps, fx_names_t* r, int depth) {
+    if (!e || r->any) return;
+    if (depth > 8) { r->any = true; return; }   /* deeper (a helper calling itself): any name */
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return;
+        for (int64_t j = 0; ps && ps->type == RAY_SYM && j < ps->len; j++)
+            if (sym_cell_runtime_id(ps, j) == e->i64) return;
+        if (ray_sym_is_dotted(e->i64)) r->dotted = true;
+        else fx_add(r, e->i64);
+        return;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return;
+    if (select_is_quote_form(e)) return;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+        bool param = false;
+        for (int64_t j = 0; ps && ps->type == RAY_SYM && j < ps->len && !param; j++)
+            param = sym_cell_runtime_id(ps, j) == h->i64;
+        ray_t* lv = !ps && ray_env_has_lexical_local(h->i64) ? ray_env_get_lexical_local(h->i64) : NULL;
+        ray_t* f = param ? NULL : lv ? lv : ray_env_get_global(h->i64);
+        if (f && f->type == RAY_LAMBDA) {
+            ray_t* b = QBODY(f);
+            for (int64_t i = 0; b && b->type == RAY_LIST && i < b->len; i++)
+                select_helper_reads(((ray_t**)ray_data(b))[i], LAMBDA_PARAMS(f), r, depth + 1);
+        }
+    }
+    for (int64_t i = 0; i < e->len; i++) select_helper_reads(es[i], ps, r, depth + 1);
 }
 
 static ray_t* select_alias_helper_cols(ray_t* v, ray_t* tbl, ray_t* outs, ray_t* vals) {
@@ -35551,12 +35676,98 @@ static ray_t* select_alias_helper_cols(ray_t* v, ray_t* tbl, ray_t* outs, ray_t*
     if (k <= 0) return NULL;
     /* a global vector is read where the query is planned: only when no
      * clause can set it first, where the written form reads the new value */
-    if (k == 2 && !select_clauses_effect_free(vals)) return NULL;
+    if (k == 2) {
+        fx_names_t reads = { .k = 0, .any = false, .dotted = false };
+        select_helper_reads(v, NULL, &reads, 0);
+        if (select_clauses_may_set(vals, &reads, NULL)) return NULL;
+    }
     ray_t* x = query_inline_helpers(v, tbl);
     if (!x || RAY_IS_ERR(x)) return x;
     if (x == v || query_expr_has_helper(x) ||
         (k == 1 && select_names_new_col(x, v, tbl, outs, 0) != 1)) { ray_release(x); return NULL; }
     return x;
+}
+
+/* Does `e`, the text of a query or of a helper's body with the parameters
+ * `ps`, call a global helper (or, in the query's text, a local holding
+ * one) whose body hands a global vector, by its name, straight to an
+ * atomic builtin, (+ x V), at any depth of such calls?  Read so the vector
+ * lines up with the rows as written; read whole, by `at` or an aggregate,
+ * it is one value, the call's (#2328), and is not asked about here. */
+static bool select_helper_vec_elementwise(ray_t* e, ray_t* ps, ray_t* tbl, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len || depth > 16 || select_is_quote_form(e))
+        return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+    ray_t* lv = !ps && ray_env_any_lexical_local() && ray_env_has_lexical_local(h->i64)
+              ? ray_env_get_lexical_local(h->i64) : NULL;
+    ray_t* f = lv ? lv : ray_env_get_global(h->i64);
+    if (!f || (f->type != RAY_LAMBDA && !ps)) {
+        /* a builtin in the query's own text: only its arguments */
+        for (int64_t i = 1; i < e->len; i++)
+            if (select_helper_vec_elementwise(es[i], ps, tbl, depth + 1)) return true;
+        return false;
+    }
+    if (!ps && !lv && tbl_has_col(tbl, h->i64)) return false;   /* a global hidden by a column (#2370) */
+    if (f && f->type == RAY_LAMBDA) {
+        if (lv && !query_local_helper(lv)) return false;
+        if (!lv && LAMBDA_CLOSURE(f)) return false;
+        ray_t* b = QBODY(f);
+        for (int64_t i = 0; b && b->type == RAY_LIST && i < b->len; i++)
+            if (select_helper_vec_elementwise(((ray_t**)ray_data(b))[i], LAMBDA_PARAMS(f), tbl, depth + 1)) return true;
+    } else if (ps && f && f->type >= RAY_UNARY && f->type <= RAY_VARY && (f->attrs & RAY_FN_ATOMIC) &&
+               !(f->attrs & RAY_FN_SPECIAL_FORM)) {
+        for (int64_t i = 1; i < e->len; i++) {
+            ray_t* a = es[i];
+            if (!a || a->type != -RAY_SYM || (a->attrs & ATTR_QUOTED) || ray_sym_is_dotted(a->i64)) continue;
+            bool param = false;
+            for (int64_t j = 0; ps->type == RAY_SYM && j < ps->len && !param; j++) param = sym_cell_runtime_id(ps, j) == a->i64;
+            if (param || tbl_has_col(tbl, a->i64)) continue;
+            ray_t* g = ray_env_get_global(a->i64);
+            if (g && ray_is_vec(g) && g->type != RAY_STR) return true;
+        }
+    }
+    for (int64_t i = 1; i < e->len; i++)
+        if (select_helper_vec_elementwise(es[i], ps, tbl, depth + 1)) return true;
+    return false;
+}
+
+/* Does `e`, an output's text, hand an output of the query (`keys`, but the
+ * clauses, `rid`), an alias, as an operand? */
+static bool select_hands_alias(ray_t* e, ray_t* keys, const int64_t* rid, int depth) {
+    if (!e || depth > 32 || (e->attrs & ATTR_QUOTED)) return false;
+    if (e->type == -RAY_SYM) return !select_clause_key(rid, e->i64) && select_is_out_name(keys, e->i64);
+    if (e->type != RAY_LIST || select_is_quote_form(e)) return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (select_hands_alias(((ray_t**)ray_data(e))[i], keys, rid, depth + 1)) return true;
+    return false;
+}
+
+/* Is `x`, the output `e` with its helpers written in place, to be read so,
+ * though nothing in it is computed ahead: `e` hands an alias to a helper
+ * that hands a global vector, by its name, straight to an atomic builtin
+ * (select_helper_vec_elementwise, select_helper_free_col's 2)?  Left as a
+ * call, the helper ran once over the alias's value; written in place the
+ * vector lines up with the rows, as the body written in the output reads
+ * it (#2771).  A column handed to such a helper is written in place by the
+ * planner already.  The names it reads are added to `reads`. */
+static bool select_vec_helper_written(ray_t* e, ray_t* x, ray_t* tbl, ray_t* keys, fx_names_t* reads) {
+    const int64_t* rid = select_clause_ids();
+    if (!select_hands_alias(e, keys, rid, 0) || query_expr_has_helper(x) ||
+        !select_helper_vec_elementwise(e, NULL, tbl, 0) || select_helper_free_col(e, NULL, tbl, keys, 0) != 2)
+        return false;
+    select_helper_reads(e, NULL, reads, 0);
+    return !reads->dotted;   /* a dotted read: left as before (#2788) */
+}
+
+/* Does `x` hold a quoted value, a helper's global written in with it? */
+static bool pv_has_quote(ray_t* x, int depth) {
+    if (!x || x->type != RAY_LIST || (x->attrs & ATTR_QUOTED) || depth > 32) return false;
+    if (select_is_quote_form(x)) return true;
+    for (int64_t i = 1; i < x->len; i++)
+        if (pv_has_quote(((ray_t**)ray_data(x))[i], depth + 1)) return true;
+    return false;
 }
 
 static ray_t* select_alias_subst(ray_t* expr, void* vctx) {
@@ -43419,7 +43630,26 @@ typedef struct {
     int      n_let;
     ray_t*   do_head;               /* the head of the innermost do */
     ray_t*   err;                   /* oom or cancel met evaluating */
+    fx_names_t reads;               /* the names a value computed reads */
 } pv_ctx_t;
+
+/* The names `e`, a call about to be computed, reads as arguments (a global
+ * or a let), which an effect of the query could set first, into `r`; a
+ * quoted value, an inlined helper's global read where it was written in,
+ * is any name. */
+static void pv_reads_names(ray_t* e, fx_names_t* r, int depth) {
+    if (!e || r->any || (e->attrs & ATTR_QUOTED)) return;
+    if (depth > 32) { r->any = true; return; }
+    if (e->type == -RAY_SYM) {
+        if (ray_sym_is_dotted(e->i64)) r->dotted = true;
+        else fx_add(r, e->i64);
+        return;
+    }
+    if (e->type != RAY_LIST) return;
+    if (select_is_quote_form(e)) { r->any = true; return; }
+    for (int64_t i = 1; i < e->len; i++)
+        pv_reads_names(((ray_t**)ray_data(e))[i], r, depth + 1);
+}
 
 static bool pv_names_key(int64_t s, const pv_ctx_t* c);
 static bool pv_name_free(int64_t s, const pv_ctx_t* c) {
@@ -43495,6 +43725,16 @@ static bool pv_row_free(ray_t* e, const pv_ctx_t* c, int depth) {
 /* `e`, which reads no row, evaluated once under the lets in scope: its
  * value when it is a vector as long as the table, else NULL (c->err set
  * when the evaluation ran out of memory or was cancelled). */
+/* Does `e` read a dotted name (my.U), unquoted? */
+static bool pv_reads_dotted(ray_t* e, int depth) {
+    if (!e || depth > 32 || (e->attrs & ATTR_QUOTED)) return false;
+    if (e->type == -RAY_SYM) return ray_sym_is_dotted(e->i64);
+    if (e->type != RAY_LIST) return false;
+    for (int64_t i = 0; i < e->len; i++)
+        if (pv_reads_dotted(((ray_t**)ray_data(e))[i], depth + 1)) return true;
+    return false;
+}
+
 static ray_t* pv_value(ray_t* e, pv_ctx_t* c) {
     ray_t* x = e;
     if (c->n_let > 0) {
@@ -43516,7 +43756,26 @@ static ray_t* pv_value(ray_t* e, pv_ctx_t* c) {
         else ray_error_free(v);   /* left as written: its own route raises */
         return NULL;
     }
-    if (ray_is_lazy(v) || !ray_is_vec(v) || v->type == RAY_STR || ray_len(v) != c->nr) {
+    /* a lazy value (reverse, asc, desc of a vector): its vector (#2771);
+     * one reading a dotted name is left as before (#2788) */
+    if (ray_is_lazy(v)) {
+        bool dotted = pv_reads_dotted(e, 0);
+        for (int i = 0; i < c->n_let && !dotted; i++)
+            dotted = c->let_free[i] && pv_reads_dotted(c->let_stmt[i], 0);
+        if (dotted) {
+            ray_release(v);
+            return NULL;
+        }
+        v = ray_lazy_materialize(v);
+        if (!v) return NULL;
+        if (RAY_IS_ERR(v)) {
+            const char* code = ray_err_code(v);
+            if (code && (strcmp(code, "oom") == 0 || strcmp(code, "cancel") == 0)) c->err = v;
+            else ray_error_free(v);
+            return NULL;
+        }
+    }
+    if (!ray_is_vec(v) || v->type == RAY_STR || ray_len(v) != c->nr) {
         ray_release(v);
         return NULL;
     }
@@ -43624,7 +43883,7 @@ static ray_t* pv_walk(ray_t* e, pv_ctx_t* c, int depth, bool top) {
         int64_t s = e->i64;
         if (top || (e->attrs & ATTR_QUOTED) || !ray_sym_is_dotted(s) || !pv_name_free(s, c)) { ray_retain(e); return e; }
         ray_t* v = pv_value(e, c);
-        if (v) return v;
+        if (v) { c->reads.dotted = true; return v; }
         ray_retain(e);
         return e;
     }
@@ -43641,7 +43900,11 @@ static ray_t* pv_walk(ray_t* e, pv_ctx_t* c, int depth, bool top) {
         if (top || pv_atom_only(e, c->tbl, 0)) { ray_retain(e); return e; }
         bool pure = pv_hoist_path(((ray_t**)ray_data(e))[0]) || query_expr_effect_free(e);
         ray_t* v = pure ? pv_value(e, c) : NULL;
-        if (v) return v;
+        if (v) {
+            if (c->n_let > 0) c->reads.any = true;   /* a let's value: read as the let was bound */
+            else pv_reads_names(e, &c->reads, 0);
+            return v;
+        }
         ray_retain(e);
         return e;
     }
@@ -43659,10 +43922,17 @@ static ray_t* select_fold_proj_vectors(ray_t* dict, ray_t* tbl) {
     pv_ctx_t c = { .tbl = tbl, .nr = nr, .keys = keys };
     const int64_t* rid = select_clause_ids();
     ray_t* engine = NULL;
+    fx_names_t writes;   /* what the clauses set, asked once */
+    writes.k = -1;
+    writes.any = false;
+    writes.dotted = false;
     for (int64_t i = 0; i < ray_dict_len(dict); i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         ray_t* e = ((ray_t**)ray_data(vals))[i];
         if (select_clause_key(rid, kid) || !e || (e->type != RAY_LIST && e->type != -RAY_SYM)) continue;
+        c.reads.k = 0;   /* this output's reads */
+        c.reads.any = false;
+        c.reads.dotted = false;
         ray_t* x = query_inline_helpers(e, tbl);
         if (!x || RAY_IS_ERR(x)) { if (engine) ray_release(engine); return x ? x : ray_error("oom", NULL); }
         ray_t* w = pv_walk(x, &c, 0, true);
@@ -43673,7 +43943,20 @@ static ray_t* select_fold_proj_vectors(ray_t* dict, ray_t* tbl) {
             return c.err;
         }
         if (!w || RAY_IS_ERR(w)) { if (engine) ray_release(engine); return w ? w : ray_error("oom", NULL); }
-        if (w == x) { ray_release(w); continue; }
+        /* nothing computed: written in place still when it hands an alias
+         * to a helper reading a global vector elementwise (#2771); only
+         * where a helper brought a global's value in */
+        if (w == x && (x == e || !pv_has_quote(x, 0) || !select_vec_helper_written(e, x, tbl, keys, &c.reads))) {
+            ray_release(w);
+            continue;
+        }
+        /* computed here, before any clause runs: not when it reads a name
+         * a clause, or a helper it calls, may set first (#2771); one
+         * reading a dotted name is left as before (#2788) */
+        if (!c.reads.dotted && select_clauses_may_set(vals, &c.reads, &writes)) {
+            ray_release(w);
+            continue;
+        }
         if (!engine) { engine = dict; ray_retain(engine); }
         engine = named_heads_upsert(engine, kid, w);   /* consumes engine */
         ray_release(w);
