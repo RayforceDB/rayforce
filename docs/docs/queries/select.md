@@ -2167,10 +2167,13 @@ by the same spellings of the string and of the aggregate
 aggregate gives a string back from a collection under these three, so the
 query reads the string through a name of `first` that no program can write,
 bind or see: no global holds it, `(env)` does not list it, and a name `sum`
-or `first` rebound is the function it holds. Of the empty string they keep
-their route, and so do the other aggregates (`med`, `var`, `dev`,
-`stddev`, `var_pop`, `all`, `any`): `(avg "")` is `0Nf` called directly and
-the `type` error in a query, as before.
+or `first` rebound is the function it holds. Of the empty string they
+give the direct call's value too: `(sum "")` and `(prod "")` are `""` and
+`(avg "")` is `0Nf`, alone, under `where:`, over no row and in each group,
+where until 2026-12 they raised `type`
+([#2760](https://github.com/RayforceDB/rayforce/issues/2760)). The other
+aggregates (`med`, `var`, `dev`, `stddev`, `var_pop`, `all`, `any`) keep
+their route: `(med "")` is the `type` error in a query.
 
 ```clojure
 (set t (table [k v] (list ['a 'a 'b 'b 'b] [1 2 3 4 5])))

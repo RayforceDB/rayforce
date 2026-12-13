@@ -95,9 +95,18 @@
 ;; beside a column, in an if and in update: the string in every row, as before
 (at (select {n: (sum "abcd") v: v from: t}) 'n) -- ["abcd" "abcd" "abcd" "abcd" "abcd"]
 (at (update {n: (avg "abcd") from: t by: k}) 'n) -- ["abcd" "abcd" "abcd" "abcd" "abcd"]
-;; of "" they keep their route, as do the other aggregates
-(select {n: (sum "") from: t}) !- type
-(select {n: (avg "") from: t}) !- type
+;; of "" the direct call's value too (#2760): sum and prod give "", avg
+;; 0Nf, alone, under where:, keeping no row, under by: and by a name;
+;; the other aggregates keep their route
+(select {n: (sum "") from: t}) -- (table [n] (list [""]))
+(select {n: (avg "") from: t}) -- (table [n] (list [0Nf]))
+(at (select {n: (prod "") from: t where: (> v 9)}) 'n) -- [""]
+(at (select {n: (avg "") from: t by: k}) 'n) -- [0Nf 0Nf]
+(set E "")
+(at (select {n: (sum E) from: t by: k where: (> v 1)}) 'n) -- ["" ""]
+(at (select {n: (avg (trim " ")) from: t}) 'n) -- (enlist (avg (trim " ")))
+(at (update {n: (sum "") from: t}) 'n) -- ["" "" "" "" ""]
+(set E 0)
 (select {n: (med "") from: t by: k}) !- type
 ;; first's private name is no global: a name first, sum or avg rebound,
 ;; before and after a query, is the function it holds

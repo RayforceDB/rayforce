@@ -44230,19 +44230,16 @@ static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int* n, int dep
             if (call) ray_error_free(call);
             if (fn && fn->type == RAY_UNARY) return ray_error("oom", NULL);
         }
-        /* first, last, min, max and mode; and sum, avg and prod of a
-         * string that is not empty, whose direct call is the string itself,
-         * under first's private name (str_agg_one_value, #2718).  Of "" they
-         * and the others keep their route */
+        /* first, last, min, max and mode; and sum, avg and prod, whose
+         * direct call of a string is the string itself, under first's
+         * private name (str_agg_one_value, #2718), and of "" the direct
+         * call's value too, (sum "") "" and (avg "") 0Nf (#2760).  The
+         * others keep their route */
         bool whole = op == OP_SUM || op == OP_AVG || op == OP_PROD;
         if ((op == OP_FIRST || op == OP_LAST || op == OP_MIN || op == OP_MAX || op == OP_MODE || whole) &&
             str_atom_agg_arg(el[1], tbl, outs)) {
             bool raises = false;
             ray_t* v = str_agg_direct(h->i64, el[1], &raises);
-            if (v && whole && (raises || v->type != -RAY_STR || ray_str_len(v) == 0)) {
-                ray_release(v);   /* "" and anything but a string: as before */
-                v = NULL;
-            }
             if (v) {
                 ray_t* out = str_agg_one_value(e, v, false, raises);
                 ray_release(v);
