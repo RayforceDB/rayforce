@@ -35370,26 +35370,38 @@ static int select_helper_free_col(ray_t* e, ray_t* ps, ray_t* tbl, ray_t* outs, 
     if (!e || (e->attrs & ATTR_QUOTED) || select_is_quote_form(e)) return 0;
     if (depth > 16) return 1;
     if (e->type == -RAY_SYM) {
-        if (!ps || !tbl_has_col(tbl, e->i64)) return 0;   /* the query's own name */
+        if (!ps) return 0;                                 /* the query's own name */
         for (int64_t i = 0; ps->type == RAY_SYM && i < ps->len; i++)
             if (sym_cell_runtime_id(ps, i) == e->i64) return 0;
+        if (!tbl_has_col(tbl, e->i64)) {
+            /* a global vector the body reads: written in the output it is
+             * matched to the groups (#2137), as the helper's body written
+             * there reads it (#2762) */
+            ray_t* g = ray_sym_is_dotted(e->i64) ? NULL : ray_env_get_global(e->i64);
+            return g && ray_is_vec(g) && g->type != RAY_STR && !select_is_out_name(outs, e->i64) ? 2 : 0;
+        }
         return select_is_out_name(outs, e->i64) ? -1 : 1;
     }
     if (e->type != RAY_LIST || !e->len) return 0;
     ray_t** es = (ray_t**)ray_data(e);
     int r = 0;
-    ray_t* f = es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)
-             ? ray_env_get_global(es[0]->i64) : NULL;
-    if (f && f->type == RAY_LAMBDA && !LAMBDA_CLOSURE(f)) {
+    ray_t* f = NULL;
+    if (es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)) {
+        /* in the query's own text, a parameter or let holding a helper is
+         * that helper (query_local_helper), as its own name is */
+        ray_t* lv = !ps && ray_env_has_lexical_local(es[0]->i64) ? ray_env_get_lexical_local(es[0]->i64) : NULL;
+        f = lv ? (query_local_helper(lv) ? lv : NULL) : ray_env_get_global(es[0]->i64);
+    }
+    if (f && f->type == RAY_LAMBDA && (!LAMBDA_CLOSURE(f) || query_local_helper(f))) {
         ray_t* b = QBODY(f);
         for (int64_t i = 0; b && b->type == RAY_LIST && i < b->len && r >= 0; i++) {
             int k = select_helper_free_col(((ray_t**)ray_data(b))[i], LAMBDA_PARAMS(f), tbl, outs, depth + 1);
-            if (k) r = k;
+            if (k < 0 || k > r) r = k;
         }
     }
     for (int64_t i = 1; i < e->len && r >= 0; i++) {
         int k = select_helper_free_col(es[i], ps, tbl, outs, depth + 1);
-        if (k) r = k;
+        if (k < 0 || k > r) r = k;
     }
     return r;
 }
@@ -35400,11 +35412,25 @@ static int select_helper_free_col(ray_t* e, ray_t* ps, ray_t* tbl, ray_t* outs, 
  * an output of the query (`outs`) has that name too, or when the helpers
  * are not written in place; owned otherwise. */
 __attribute__((noinline, cold))
-static ray_t* select_alias_helper_cols(ray_t* v, ray_t* tbl, ray_t* outs) {
-    if (select_helper_free_col(v, NULL, tbl, outs, 0) != 1) return NULL;
+static bool query_value_effect_free(ray_t* v);
+/* Is every clause of the query, its values `vals`, free of effects?  Then
+ * no clause can set a global before an output reads it (#2772). */
+static bool select_clauses_effect_free(ray_t* vals) {
+    for (int64_t i = 0; vals && vals->type == RAY_LIST && i < vals->len; i++)
+        if (!query_value_effect_free(((ray_t**)ray_data(vals))[i])) return false;
+    return true;
+}
+
+static ray_t* select_alias_helper_cols(ray_t* v, ray_t* tbl, ray_t* outs, ray_t* vals) {
+    int k = select_helper_free_col(v, NULL, tbl, outs, 0);
+    if (k <= 0) return NULL;
+    /* a global vector is read where the query is planned: only when no
+     * clause can set it first, where the written form reads the new value */
+    if (k == 2 && !select_clauses_effect_free(vals)) return NULL;
     ray_t* x = query_inline_helpers(v, tbl);
     if (!x || RAY_IS_ERR(x)) return x;
-    if (x == v || query_expr_has_helper(x) || select_names_new_col(x, v, tbl, outs, 0) != 1) { ray_release(x); return NULL; }
+    if (x == v || query_expr_has_helper(x) ||
+        (k == 1 && select_names_new_col(x, v, tbl, outs, 0) != 1)) { ray_release(x); return NULL; }
     return x;
 }
 
@@ -35654,7 +35680,7 @@ static ray_t* select_plan_grouped_aliases(ray_t* dict, ray_t* tbl, select_alias_
          * column: the column, as the body written in the output reads it
          * (#2751), so the output is planned as that body */
         if (RAY_UNLIKELY(sc.refs_group && !sc.refs_row) && query_expr_has_helper(v)) {
-            ray_t* x = select_alias_helper_cols(v, tbl, keys);
+            ray_t* x = select_alias_helper_cols(v, tbl, keys, vals);
             if (x && RAY_IS_ERR(x)) { ray_release(v1); err = x; break; }
             if (x) {
                 select_alias_subst_ctx_t sx = { names, exprs, kinds, n_alias, tbl, false, NULL, 0, false, false, false, key_syms, n_key_syms };

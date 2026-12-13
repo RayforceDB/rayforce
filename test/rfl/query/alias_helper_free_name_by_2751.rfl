@@ -15,9 +15,10 @@
 (at (select {s: (sum v) r: (hs s) from: t by: g}) 'r) -- (at (select {s: (sum v) r: (+ s (sum U)) from: t by: g}) 'r)
 ;; keyless, the column too, as before
 (at (select {s: (sum v) r: (h s) from: t}) 'r) -- [601 602 603]
-;; no column of the name: the global, as before
+;; no column of the name: the global, matched to the groups as written
+;; (#2762)
 (set tn (table [v g] (list [300 100 200] [0 1 2])))
-(at (select {s: (sum v) r: (h s) from: tn by: g}) 'r) -- (list [310 320 330] [110 120 130] [210 220 230])
+(at (select {s: (sum v) r: (h s) from: tn by: g}) 'r) -- (at (select {s: (sum v) r: (+ s U) from: tn by: g}) 'r)
 ;; a quoted name is the symbol, the documented escape (#2701): counted as
 ;; one, as in the direct call
 (set hq (fn [x] (+ x (count (quote U)))))
