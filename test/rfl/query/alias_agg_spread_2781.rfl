@@ -1,0 +1,23 @@
+;; #2781: an aggregate of a call that reads no row through a global alias of
+;; a pure builtin answers as its own name: beside a column, (sum x) of one
+;; value is that value over every row, as (sum 7.0) written is.
+(set T (table [w x] (list [1 2 3 1 2 3] [3 1 4 1 5 9])))
+(set N 7)
+(set GA as)
+(set GP +)
+(set GN neg)
+(at (select {r: (sum (GA 'F64 7)) c: x from: T}) 'r) -- (at (select {r: (sum (as 'F64 7)) c: x from: T}) 'r)
+(at (select {r: (sum (GA 'F64 7)) c: x from: T}) 'r) -- [42.0 42.0 42.0 42.0 42.0 42.0]
+(at (select {r: (sum (GA 'I64 N)) c: x from: T}) 'r) -- [42 42 42 42 42 42]
+(at (select {r: (sum (GP 1 2)) c: x from: T}) 'r) -- (at (select {r: (sum (+ 1 2)) c: x from: T}) 'r)
+(at (select {r: (sum (GP N 0.5)) c: x from: T}) 'r) -- [45.0 45.0 45.0 45.0 45.0 45.0]
+(at (select {r: (sum (GN 7)) c: x from: T}) 'r) -- [-42 -42 -42 -42 -42 -42]
+;; alone, under by: and of a column, as before
+(at (select {r: (sum (GA 'F64 7)) from: T}) 'r) -- [42.0]
+(at (select {r: (sum (GP x 1)) c: x from: T}) 'r) -- [29 29 29 29 29 29]
+(at (select {r: (count (GA 'F64 7)) c: x from: T}) 'r) -- (at (select {r: (count (as 'F64 7)) c: x from: T}) 'r)
+(set T 0)
+(set N 0)
+(set GA 0)
+(set GP 0)
+(set GN 0)

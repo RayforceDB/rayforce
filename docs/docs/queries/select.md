@@ -208,7 +208,12 @@ one value that reads no column, `(as 'F64 7)` or `(as 'I64 N)` with `N`
 a global, is that one value by either name, as the value written there
 is: `(count (as 'F64 7))` is `1` in a `where:` too, where the own name
 counted the rows
-([#2742](https://github.com/RayforceDB/rayforce/issues/2742)).
+([#2742](https://github.com/RayforceDB/rayforce/issues/2742)). An
+aggregate of such a call through a global alias of a builtin with no
+effect answers as the own name, beside a column too: `(sum (GA 'F64 7))`
+with `GA` bound to `as` is `42.0` a row over six rows, as
+`(sum (as 'F64 7))` and `(sum 7.0)` are, where it was `7.0`
+([#2781](https://github.com/RayforceDB/rayforce/issues/2781)).
 
 Three rules follow from an alias being one value per group. Inside an
 aggregate's argument a name that is a source column is always the source

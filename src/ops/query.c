@@ -10221,6 +10221,7 @@ static bool head_calls_user_fn(ray_t* h) {
  * (count "ab") 2 and (first "ab") "a", where a select of the aggregate
  * alone reads it as one value spread over the rows.  A call whose value
  * is not known here counts as text, so it too keeps its route. */
+static bool count_arg_pure(ray_t* e, int depth);
 static bool agg_arg_is_text(ray_t* a) {
     if (!a) return false;
     if (a->type == -RAY_STR) return true;
@@ -10229,7 +10230,9 @@ static bool agg_arg_is_text(ray_t* a) {
         return v && v->type == -RAY_STR;
     }
     if (a->type != RAY_LIST || (a->attrs & ATTR_QUOTED)) return false;
-    if (!query_inline_pure(a, 0) || query_literal_whole_call(a, NULL, NULL, NULL)) return true;
+    /* a global alias of a pure builtin is judged as its own name
+     * (count_arg_pure, #2545): (GA 'F64 7) as (as 'F64 7) (#2781) */
+    if (!count_arg_pure(a, 0) || query_literal_whole_call(a, NULL, NULL, NULL)) return true;
     ray_t* v = query_spec_eval(a);
     bool text = !v || v->type == -RAY_STR;
     if (v) ray_release(v);
