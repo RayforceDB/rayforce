@@ -899,13 +899,19 @@ uint32_t ray_cpu_set_count(void) {
  * logical CPU as (package << 16) | core_id from sysfs, -1 when it cannot
  * be read.  Test hook: a root the sysfs paths are taken under (NULL: the
  * real one). */
+#if !defined(RAY_OS_MACOS)
 static const char* g_topo_test_root;
+#endif
 #if defined(RAY_OS_LINUX)
 static _Atomic(int) g_topo_state;          /* 0 unread, 1 reading, 2 read */
 static int32_t g_topo_core[CPU_SETSIZE];   /* the core of each CPU, -1 unknown */
 #endif
 void ray_cpu_topology_test_root(const char* dir) {
+#if !defined(RAY_OS_MACOS)
     g_topo_test_root = dir;
+#else
+    (void)dir;
+#endif
 #if defined(RAY_OS_LINUX)
     atomic_store_explicit(&g_topo_state, 0, memory_order_release);   /* read again */
 #endif

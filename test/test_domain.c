@@ -3423,7 +3423,9 @@ static test_result_t test_domain_preload_cancel(void) {
     ray_sym_domain_test_hook(dom_preload_hook);
     const char* dir = ray_test_tmp("/tmp/rayforce_test_domain_preload_cancel");
     char sym[1100];
-    TEST_ASSERT_EQ_I(dom_preload_table(dir, sym, sizeof sym, 70000, "cn", 1), RAY_OK);
+    /* rows past the parallel like's threshold: the cancelled run's like
+     * tasks are skipped, so only the whole read could bring the file in */
+    TEST_ASSERT_EQ_I(dom_preload_table(dir, sym, sizeof sym, 120000, "cn", 1), RAY_OK);
     ray_t* t = ray_splay_load(dir, sym);
     TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
     TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("pcn_t", 5), t), RAY_OK);
@@ -3437,7 +3439,17 @@ static test_result_t test_domain_preload_cancel(void) {
     ray_clear_interrupt();
     TEST_ASSERT_TRUE(cancelled);
     TEST_ASSERT_EQ_I(g_preload_ev, 1);
-    TEST_ASSERT_TRUE(dom_preload_evict(t, sym));   /* what the cancelled run read: out again */
+    /* the read stopped at its first chunk: the file is still cold.  With
+     * no pool workers (TEST_CORES=0) the like runs serially and reads the
+     * strings itself, so only a pool can show it. */
+    if (ray_pool_get() && ray_pool_get()->n_workers > 0) {
+        ray_sym_domain_raw_t raw;
+        TEST_ASSERT_TRUE(dom_preload_pin(t, &raw));
+        bool cold = ray_sym_domain_raw_cold(&raw);
+        ray_sym_domain_raw_unpin(raw.dom);
+        TEST_ASSERT(cold, "the cancelled read left the file cold");
+    }
+    TEST_ASSERT_TRUE(dom_preload_evict(t, sym));   /* anything the cancelled run read: out again */
     r = ray_eval_str(q);
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
     ray_release(r);
@@ -3496,6 +3508,14 @@ static test_result_t test_domain_preload_readers(void) {
         r = dom_preload_check("chunk", "pch_t",
                               "(count (select {from: pch_t by: {kk: k p: (substr s 0 9)} c: (count g)}))",
                               1, 140000, NULL, 2);
+    /* the same key under a cut on its count (an enclosing where: > c over
+     * each symbol on two rows): the two-pass grouping of the distinct
+     * values, as test/rfl/group/derived_key_vocab_aggs.rfl's enclosing where */
+    if (r.status == TEST_PASS)
+        r = dom_preload_check("dk2", "pd2_t",
+                              "(count ((fn [t] (select {from: (select {from: t by: (substr s 0 9)"
+                              " l: (avg (strlen s)) c: (count s) mn: (min s) where: (!= s \"\")})"
+                              " where: (> c 1)})) pd2_t))", 1, 140000, NULL, 2);
     if (r.status == TEST_PASS)
         r = dom_preload_query("ilike", "pil_t",
                               "(count (select {from: pil_t where: (ilike s \"*-7*\")}))", 1, 70000);

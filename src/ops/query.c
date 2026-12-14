@@ -19827,7 +19827,7 @@ static ray_t* derived_key_vocab_aggs(ray_t* tbl, ray_t* by_expr, ray_t* where_ex
         bool pack = ray_atomic_load(&H->rc) == 1 && ray_atomic_load(&Hn->rc) == 1 &&
                     !(Hn->attrs & (RAY_ATTR_SLICE | RAY_ATTR_ARENA));
         ray_sym_domain_raw_t raw = {0};
-        (void)ray_sym_domain_raw_pin(dom, &raw);
+        if (ray_sym_domain_raw_pin(dom, &raw)) ray_sym_domain_raw_want(&raw, du);
         ray_t* O2 = dk2_run(by_expr, col, Hc, Hn, pack, dom, &raw, having, alias, kind, n_aggs);
         ray_sym_domain_raw_unpin(dom);
         ray_release(H);
