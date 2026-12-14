@@ -545,9 +545,11 @@ bool ray_env_frames_bind_any(const int64_t* syms, int n) {
     return false;
 }
 
+static ray_err_t env_let_rows(int64_t, ray_t*, uint8_t, bool);
+
 ray_err_t ray_env_set_query_local(int64_t sym_id, ray_t* val) {
     if (ray_env_has_lexical_local(sym_id)) return RAY_OK;
-    return ray_env_let_local_rows(sym_id, val, 1);
+    return env_let_rows(sym_id, val, 1, true);
 }
 
 static _Thread_local uint32_t g_query_serial;
@@ -1758,6 +1760,18 @@ static ray_err_t env_bind_global_user(int64_t sym_id, ray_t* val) {
     return env_bind_global_impl(sym_id, val, 1);
 }
 
+static inline bool query_user_let(const ray_scope_frame_t* f, int32_t i) {
+    return i < 64 ? (f->query_user_lets >> i) & 1 : f->rows[f->cap + i - 64];
+}
+
+static inline void mark_query_user_let(ray_scope_frame_t* f, int32_t i, bool user_let) {
+    if (i < 64) {
+        uint64_t bit = UINT64_C(1) << i;
+        if (user_let) f->query_user_lets |= bit;
+        else f->query_user_lets &= ~bit;
+    } else f->rows[f->cap + i - 64] = user_let;
+}
+
 /* `*at`, when given, is set to the key's index (-1 when it was removed). */
 static inline __attribute__((always_inline))
 ray_err_t env_frame_bind_at(ray_scope_frame_t* f, int64_t sym_id, ray_t* val, uint8_t rows, int32_t* at) {
@@ -1773,6 +1787,7 @@ ray_err_t env_frame_bind_at(ray_scope_frame_t* f, int64_t sym_id, ray_t* val, ui
                     f->keys[j] = f->keys[j + 1];
                     f->vals[j] = f->vals[j + 1];
                     f->rows[j] = f->rows[j + 1];
+                    if (f->kind == RAY_SCOPE_QUERY) mark_query_user_let(f, j, query_user_let(f, j + 1));
                 }
                 f->count--;
                 return RAY_OK;
@@ -1784,6 +1799,7 @@ ray_err_t env_frame_bind_at(ray_scope_frame_t* f, int64_t sym_id, ray_t* val, ui
                 ray_retain(val);
                 if (old) ray_release(old);
             }
+            if (f->kind == RAY_SCOPE_QUERY) mark_query_user_let(f, i, false);
             f->rows[i] = rows;
             return RAY_OK;
         }
@@ -1793,7 +1809,7 @@ ray_err_t env_frame_bind_at(ray_scope_frame_t* f, int64_t sym_id, ray_t* val, ui
         int32_t new_cap = f->cap * 2;
         int64_t* nk = (int64_t*)ray_sys_alloc(sizeof(int64_t) * (size_t)new_cap);
         ray_t**  nv = (ray_t**)ray_sys_alloc(sizeof(ray_t*)  * (size_t)new_cap);
-        uint8_t* nr = (uint8_t*)ray_sys_alloc((size_t)new_cap);
+        uint8_t* nr = (uint8_t*)ray_sys_alloc((size_t)new_cap * (f->kind == RAY_SCOPE_QUERY ? 2 : 1));
         if (!nk || !nv || !nr) {
             if (nk) ray_sys_free(nk);
             if (nv) ray_sys_free(nv);
@@ -1803,6 +1819,8 @@ ray_err_t env_frame_bind_at(ray_scope_frame_t* f, int64_t sym_id, ray_t* val, ui
         memcpy(nk, f->keys, sizeof(int64_t) * (size_t)f->count);
         memcpy(nv, f->vals, sizeof(ray_t*)  * (size_t)f->count);
         memcpy(nr, f->rows, (size_t)f->count);
+        if (f->kind == RAY_SCOPE_QUERY && f->count > 64)
+            memcpy(nr + new_cap, f->rows + f->cap, (size_t)f->count - 64);
         if (f->keys != f->keys_inline) ray_sys_free(f->keys);
         if (f->vals != f->vals_inline) ray_sys_free(f->vals);
         if (f->rows != f->rows_inline) ray_sys_free(f->rows);
@@ -1816,6 +1834,7 @@ ray_err_t env_frame_bind_at(ray_scope_frame_t* f, int64_t sym_id, ray_t* val, ui
     f->keys[f->count] = sym_id;
     ray_retain(val);
     f->vals[f->count] = val;
+    if (f->kind == RAY_SCOPE_QUERY) mark_query_user_let(f, f->count, false);
     f->rows[f->count] = rows;
     f->count++;
     return RAY_OK;
@@ -1853,9 +1872,23 @@ ray_err_t ray_env_set_local_rows(int64_t sym_id, ray_t* val, uint8_t rows) {
  * name is also recorded as one the frame hides (#2038).  A key the frame
  * records by its index (`noted`) costs a bit test when bound again. */
 ray_err_t ray_env_let_local_rows(int64_t sym_id, ray_t* val, uint8_t rows) {
+    return env_let_rows(sym_id, val, rows, false);
+}
+
+static ray_err_t env_let_rows(int64_t sym_id, ray_t* val, uint8_t rows, bool column) {
     if (!__VM || ray_sym_is_dotted(sym_id) || __VM->scope_depth <= __VM->scope_base) {
         ray_err_t err = ray_env_set_local(sym_id, val);
-        if (err == RAY_OK) env_note_let(sym_id);
+        if (err == RAY_OK) {
+            env_note_let(sym_id);
+            if (!column && __VM && __VM->scope_depth > __VM->scope_base) {
+                ray_scope_frame_t* f = &__VM->scope_stack[__VM->scope_depth - 1];
+                if (f->kind == RAY_SCOPE_QUERY) {
+                    int64_t root = shadow_head(sym_id);
+                    for (int32_t i = 0; i < f->count; i++)
+                        if (f->keys[i] == root) { mark_query_user_let(f, i, true); break; }
+                }
+            }
+        }
         return err;
     }
     if (ray_sym_is_reserved(sym_id) && !ray_sym_is_ipc_hook(sym_id)) return RAY_ERR_RESERVED;
@@ -1864,6 +1897,7 @@ ray_err_t ray_env_let_local_rows(int64_t sym_id, ray_t* val, uint8_t rows) {
     int32_t at = -1;
     ray_err_t err = env_frame_bind_at(f, sym_id, val, rows, &at);
     if (err != RAY_OK || at < 0) return err;
+    if (!column && f->kind == RAY_SCOPE_QUERY) mark_query_user_let(f, at, true);
     if (at < 64) {
         uint64_t bit = UINT64_C(1) << at;
         if (f->noted & bit) return RAY_OK;
@@ -2284,6 +2318,20 @@ static bool env_frame_let(const ray_scope_frame_t* f, int32_t k, int64_t name) {
     return false;
 }
 
+bool ray_env_query_let(int64_t name) {
+    if (!__VM) return false;
+    for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
+        ray_scope_frame_t* f = &__VM->scope_stack[d];
+        if (f->kind == RAY_SCOPE_QUERY) {
+            for (int32_t i = 0; i < f->count; i++)
+                if (f->keys[i] == name) return query_user_let(f, i);
+            return false;
+        }
+        if (f->kind == RAY_SCOPE_CALL) break;
+    }
+    return false;
+}
+
 /* env_window_slot past an unbound innermost slot: that slot when a `let`
  * in the window bound the name, else the innermost bound slot a nested
  * `do` hides (-2 - name, #2060), as the window's bind took the value
@@ -2407,6 +2455,7 @@ static ray_err_t env_push_scope(uint8_t kind) {
     f->cap = RAY_FRAME_CAP;
     f->count = 0;
     f->kind = kind;
+    if (kind == RAY_SCOPE_QUERY) f->query_user_lets = 0;
     f->lexical = 0;
     f->eval_window = 0;
     f->slot_values = NULL;

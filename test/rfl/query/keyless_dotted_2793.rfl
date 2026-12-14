@@ -1,0 +1,278 @@
+;; #2793: in a keyless select, a dotted name whose first segment names an
+;; output written before the one reading it walks that output (#2790,
+;; #2798), also inside an aggregate.  my: (dict ['X] (list [1 2])) beside a
+;; global my.X of [10 20 30]: (count my.X) is 2 and (first my.X) is 1, as
+;; the bare my.X reads [1 2], not the global's 3 and 10.  The output is a
+;; dict, so the query has one row.  (at my 'X) is no oracle here: without
+;; by: it raises type.
+(set t (table [v] (list [300 100 200])))
+(set my (dict ['X] (list [10 20 30])))
+(at (select {my: (dict ['X] (list [1 2])) c: (count my.X) s: (sums v) from: t}) 'c) -- [2 2 2]
+(at (select {my: (dict ['X] (list [1 2])) c: (count my.X) r: v from: t}) 'c) -- [2 2 2]
+(at (select {d: (map (fn [x] (dict ['X] (list x))) v) c: (count d.X) from: t where: (> v 150)}) 'c) -- [2 2]
+(at (select {v: (dict ['X] (list [1 2])) c: (count v.X) from: t}) 'c) -- [2]
+(at (select {my: (dict ['X] (list [1 2])) c: (count my.X) from: t where: (> v 1000)}) 'c) -- [2]
+(at (do (let my.X [9]) (select {my: (dict ['X] (list [1 2])) c: (count my.X) from: t})) 'c) -- [1]
+(at (select {my: (dict ['X] (list [1 2])) c: (do (let my (dict ['X] (list [1 2 3 4]))) (count my.X)) from: t}) 'c) -- [4]
+(at (select {my: (dict ['X] (list [1 2])) r: my.X c: (count my.X) from: t}) 'c) -- [2 2 2]
+(at (select {my: (dict ['X] (list [1 2])) c: (count my.X) from: t}) 'c) -- [2]
+(at (select {my: (dict ['X] (list [1 2])) f: (first my.X) from: t}) 'f) -- [1]
+(at (select {my: (dict ['X] (list [1 2])) c: (count my.X) f: (first my.X) from: t}) 'c) -- [2]
+(at (select {my: (dict ['X] (list [1 2])) c: (count my.X) f: (first my.X) from: t}) 'f) -- [1]
+(at (select {my: (dict ['X] (list [1 2])) s: (sum my.X) l: (last my.X) from: t}) 's) -- [3]
+(at (select {my: (dict ['X] (list [1 2])) s: (sum my.X) l: (last my.X) from: t}) 'l) -- [2]
+;; the bare path already walks the output (a row reads [1 2]); the
+;; aggregates above read that value
+(first (at (select {my: (dict ['X] (list [1 2])) r: my.X from: t}) 'r)) -- [1 2]
+;; an earlier output without the member: the name error, as the bare path
+(select {my: (sum v) r: my.X from: t}) !- name
+(select {my: (sum v) c: (count my.X) from: t}) !- name
+;; a later output does not bind the path: the global dict is read (#2798)
+(at (select {c: (count my.X) f: (first my.X) my: (dict ['X] (list [1 2])) from: t}) 'c) -- [3]
+(at (select {c: (count my.X) f: (first my.X) my: (dict ['X] (list [1 2])) from: t}) 'f) -- [10]
+;; no output named my: the global dict
+(at (select {c: (count my.X) f: (first my.X) from: t}) 'c) -- [3]
+(at (select {c: (count my.X) f: (first my.X) from: t}) 'f) -- [10]
+;; a let or a parameter around the query is read before an output (#2790),
+;; with or without an earlier output named my
+(set LD (dict ['X] (list [7 8 9 10])))
+(at (select {my: LD c: (count my.X) from: t}) 'c) -- [4]
+(at (select {my: LD c: (sum my.X) from: t}) 'c) -- [34]
+(at (select {my: LD c: (count my.X) from: t where: (> v 1000)}) 'c) -- [4]
+(at (select {my: LD c: (count my.X) r: v from: t}) 'c) -- [4 4 4]
+(at (select {LD: (dict ['X] (list [1 2])) my: LD c: (first my.X) from: t}) 'c) -- (list [1 2] [1 2] [1 2])
+(set srcLD (table [LD] (list (map (fn [x] (dict ['X] (list x))) [11 22 33]))))
+(at (select {my: LD c: (first my.X) from: srcLD}) 'c) -- [11 11 11]
+(set srcLD 0)
+(at (select {my: (dict ['X] (list [1 2])) c: (+ (count my.X) (do (let my LD) 0)) from: t}) 'c) -- [2]
+(select {my: (dict ['X] (list [1 2])) c: (wavg v my.X) from: t}) !- length
+(select {my: (dict ['X] (list [1 2])) c: (wsum v my.X) from: t}) !- length
+(do (let my LD) (at (select {c: (count my.X) f: (first my.X) from: t}) 'c)) -- [4]
+(do (let my LD) (at (select {c: (count my.X) f: (first my.X) from: t}) 'f)) -- [7]
+(do (let my LD) (at (select {my: (dict ['X] (list [1 2])) c: (count my.X) f: (first my.X) from: t}) 'c)) -- [4]
+(do (let my LD) (at (select {my: (dict ['X] (list [1 2])) c: (count my.X) f: (first my.X) from: t}) 'f)) -- [7]
+((fn [my] (at (select {my: (dict ['X] (list [1 2])) c: (count my.X) from: t}) 'c)) LD) -- [4]
+;; the global is untouched
+my -- (dict ['X] (list [10 20 30]))
+(set t 0)
+(set my 0)
+(set LD 0)
+(set exactT (table [my.X v] (list [11 22 33] [1 2 3])))
+(at (select {my: (dict ['X] (list [90 91])) c: (first my.X) from: exactT}) 'c) -- [11]
+(set lexT (table [v LD] (list [1 2 3] [5 6 7])))
+(do (let LD (dict ['X] (list [7 8 9 10]))) (at (select {my: LD c: (count my.X) r: v from: lexT}) 'c)) -- [4 4 4]
+(at (select {my: (dict ['X] (list [90 91])) c: (first my.X) from: exactT where: (> v 1)}) 'c) -- [22]
+(do (let LD (dict ['X] (list [7 8 9 10]))) (at (select {LD: v my: LD c: (count my.X) r: v from: lexT}) 'c)) -- [4 4 4]
+(set edgeT (table [my.X v] (list [0Nl 22 33 0Nl] [1 2 3 4])))
+(at (select {my: (dict ['X] (list [90 91])) c: (first my.X) from: edgeT}) 'c) -- [22]
+(at (select {my: (dict ['X] (list [90 91])) c: (last my.X) from: edgeT}) 'c) -- [33]
+(at (select {my: (dict ['X] (list [90 91])) c: (first (+ my.X 1)) from: edgeT}) 'c) -- [23]
+(at (select {my: (dict ['X] (list [90 91])) c: (+ 1 (last my.X)) from: edgeT}) 'c) -- [34]
+;; An exact read must not change positional first on an unrelated literal.
+(at (select {my: (dict ['X] (list [90 91])) c: (+ (first my.X) (first [0Nl 7])) from: edgeT}) 'c) -- [0Nl]
+(at (select {r: v my: (dict ['X] (list [90 91])) c: (first (+ my.X v)) from: exactT}) 'c) -- [12 12 12]
+(at (select {r: v my: (dict ['X] (list [90 91])) c: (last (+ my.X v)) from: exactT}) 'c) -- [36 36 36]
+(at (select {r: v my: (dict ['X] (list [90 91])) c: (+ 1 (first (+ my.X v))) from: exactT}) 'c) -- [13 13 13]
+(at (select {r: v my: (dict ['X] (list [90 91])) c: (first (+ my.X v)) from: exactT where: (> v 1)}) 'c) -- [24 24]
+(at (select {r: v my: (dict ['X] (list [90 91])) c: (+ v (first (+ my.X v))) from: exactT}) 'c) -- [13 14 15]
+(at (select {r: v my: (dict ['X] (list [90 91])) c: (first (+ my.X v)) from: edgeT}) 'c) -- [24 24 24 24]
+(at (select {r: v my: (dict ['X] (list [90 91])) c: (last (+ my.X v)) from: edgeT}) 'c) -- [36 36 36 36]
+(set boxedT (table [v my.X] (list [1 2 3] (list [11 12] [21 22] [31 32]))))
+(at (select {r: v my: (dict ['X] (list [90 91])) c: (first my.X) from: boxedT}) 'c) -- (list [11 12] [11 12] [11 12])
+(at (select {r: v my: (dict ['X] (list [90 91])) c: (last my.X) from: boxedT}) 'c) -- (list [31 32] [31 32] [31 32])
+(set derivedT (table [v] (list [1 2 3])))
+(at (select {r: v m: (sum v) my: (dict ['X] (list (list m 99))) c: (count my.X) from: derivedT}) 'c) -- [2 2 2]
+(at (select {r: v m: (sum v) my: (dict ['X] (list (list m 99))) c: (first my.X) from: derivedT}) 'c) -- [6 6 6]
+(at (select {r: v m: v my: (dict ['X] (list (list m 99))) c: (count my.X) from: derivedT}) 'c) -- [3 3 3]
+(at (select {r: v m: (sum v) my: (dict ['X] (list (list m v))) c: (count my.X) from: derivedT}) 'c) -- [3 3 3]
+(at (select {m: (sum v) my: (dict ['X] (list (list m 99))) c: (count my.X) from: derivedT where: (> v 9)}) 'c) -- [2]
+(at (select {r: v v: (sum v) my: (dict ['X] (list (list v 99))) c: (count my.X) from: derivedT}) 'c) -- [2 2 2]
+(at (select {r: v m: (sum v) n: (max v) my: (dict ['X] (list (list m n))) c: (count my.X) from: derivedT}) 'c) -- [2 2 2]
+(count (select {r: v m: (count v) my: (dict ['X] (list (list m 99))) c: (count my.X) from: derivedT where: (> v 9)})) -- 0
+(at (select {my: (dict ['X] (list [1 2])) c: (count (try my.X 0)) from: derivedT}) 'c) -- [2]
+(at (select {my: (dict ['X] (list [1 2])) c: (count (try my.Z [1 2 3])) from: derivedT}) 'c) -- [3]
+(at (select {my: (dict ['X] (list [1 2])) c: (count (try my.Z my.X)) from: derivedT}) 'c) -- [2]
+(at (select {my: (dict ['X] (list [1 2])) c: (count (try my.X my.Z)) from: derivedT}) 'c) -- [2]
+(at (select {r: v m: (sum v) my: (dict ['X] (list (list m 99))) c: (count (try my.X 0)) from: derivedT}) 'c) -- [2 2 2]
+(set emptyR (select {r: v m: (count v) my: (dict ['X] (list (list m 99))) c: (count (try my.X 0)) from: derivedT where: (> v 9)}))
+(count (at emptyR 'my)) -- 0
+(count (at emptyR 'c)) -- 0
+(at (select {r: v my: {X: [1 2]} c: (count my.X) from: derivedT}) 'c) -- [2 2 2]
+(at (select {my: (dict ['X] (list [1 2])) c: (count (try (do (let other 0) my.X) [7 8 9 10])) from: derivedT}) 'c) -- [2]
+(at (select {my: {X: [1 2]} c: (count (try (do (let my {X: [3 4 5]}) my.X) [7 8 9 10])) from: derivedT}) 'c) -- [3]
+(at (select {r: v my: {X: [1 2]} c: (first my.X) from: derivedT}) 'c) -- [1 1 1]
+(at (select {my: {X: [1 2]} c: (count (try (do (let other 0) my.Z) [7 8 9 10])) from: derivedT}) 'c) -- [4]
+(at (select {my: {X: [1 2]} c: (count (try (do (let k my.X) k) [7 8 9 10])) from: derivedT}) 'c) -- [2]
+(at (select {r: v my: {X: v} c: (count my.X) from: derivedT}) 'c) -- [1 1 1]
+((fn [my] (at (select {my: {X: [1 2]} c: (count (try (do (let k my.X) k) [9])) from: derivedT}) 'c)) {X: [5 6 7 8]}) -- [4]
+(at (select {my: {X: [1 2]} c: (count (try (do (let my {X: [3 4 5]}) (let k my.X) k) [9])) from: derivedT}) 'c) -- [3]
+(at (select {my: {X: [1 2]} c: (count (do (let other 0) my.X)) from: derivedT}) 'c) -- [2]
+(at (select {my: {X: [1 2]} c: (count (try (do (let k my.X) (let my {X: [3 4 5]}) k) [7 8 9 10])) from: derivedT}) 'c) -- [2]
+(at (select {my: {X: [1 2]} c: (count (try (do (let my {X: [3 4 5]}) (do (let k my.X) k)) [7 8 9 10])) from: derivedT}) 'c) -- [3]
+(at (select {my: {X: [1 2]} c: (count (try (do (let k (do (let other 0) my.X)) (let my {X: [3 4 5]}) k) [7 8 9 10])) from: derivedT}) 'c) -- [2]
+(at (select {my: {X: [1 2]} c: (count (try (do (if 1 (let my {X: [3 4 5]}) 0) my.X) [9])) from: derivedT}) 'c) -- [3]
+(at (select {my: {X: [1 2]} c: (count (try (do (try (let my {X: [3 4 5]}) 0) my.X) [9])) from: derivedT}) 'c) -- [3]
+(at (select {my: {X: [1 2]} c: (count (try (do (let k (let my {X: [3 4 5]})) my.X) [9])) from: derivedT}) 'c) -- [3]
+(at (select {my: {X: [1 2]} c: (count (try (do (if 0 (let my {X: [3 4 5]}) 0) my.X) [9])) from: derivedT}) 'c) -- [2]
+(at (select {my: {X: [1 2]} c: (count (try (do (do (let my {X: [3 4 5]}) 0) my.X) [9])) from: derivedT}) 'c) -- [2]
+(at (select {my: (dict ['X] (list v)) c: (count (try (do (let my {X: [3 4 5 6]}) my.X) [9])) from: derivedT}) 'c) -- [4 4 4]
+(at (select {my: {X: [1 2]} c: (count (do (let my {X: [3 4 5 6]}) my.X)) from: exactT}) 'c) -- [4]
+(at (select {my: {X: [1 2]} c: (+ (count (let my {X: [3 4 5]})) (count my.X)) from: derivedT}) 'c) -- [4]
+(at (select {my: {X: [1 2]} c: (count (try (do (let latelet let) (latelet my.X [3 4 5]) my.X) [9])) from: derivedT}) 'c) -- [3]
+(at (select {my: {X: [1 2]} c: (count (try (do (let quote 0) (let my {X: [3 4 5]}) my.X) [9])) from: derivedT}) 'c) -- [3]
+(at (select {my: {X: [1 2]} c: (count (try (do (let my.X [3 4 5]) my.X) [9])) from: derivedT}) 'c) -- [3]
+(at (select {my: {X: [1 2]} c: (count (try (do (let plus +) (plus my.X 1)) [9])) from: derivedT}) 'c) -- [2]
+(at (select {my: {X: [1 2]} c: (count (try (do (let latelet let) (do (latelet my.X [3 4 5]) my.X)) [9])) from: derivedT}) 'c) -- [3]
+(at (select {my: {X: [1 2]} c: (count (try (do (let latelet let) (do (let latelet +) (latelet my.X 1))) [9])) from: derivedT}) 'c) -- [2]
+(at (select {my: {X: [1 2]} c: (count (try (do (if 1 (let ll let) 0) (ll my.X [3 4 5]) my.X) [9])) from: derivedT}) 'c) -- [3]
+(at (select {my: {X: [1 2]} c: (count (try (do (let ll (if 1 let 0)) (ll my.X [3 4 5]) my.X) [9])) from: derivedT}) 'c) -- [3]
+(at (select {my: {X: [1 2]} c: (count (try (do (let d do) (d (let ll let) (ll my.X [3 4 5]) my.X)) [9])) from: derivedT}) 'c) -- [3]
+(at (select {my: {X: [1 2]} c: (count (try (do (let ll (if 1 let 0)) (ll my.X (+ my.X 1)) my.X) [9])) from: derivedT}) 'c) -- [2]
+(at (select {my: {X: [1 2]} c: (+ (count (let my {X: [3 4 5]})) (count (do my.X))) from: derivedT}) 'c) -- [4]
+(set ll let)
+(at (select {my: {X: [1 2]} c: (count (try (do (let ll +) (ll my.X 1)) [9])) from: derivedT}) 'c) -- [2]
+(set ll 0)
+(at (select {my: {X: [1 2]} c: (+ (if 0 (let my {X: [3 4 5]}) 0) (count (do my.X))) from: derivedT}) 'c) -- [2]
+(at (select {my: {X: [1 2]} c: (+ (if 1 (do 0) (let my 1)) (count (do (let my.X [1 2 3]) my.X))) from: derivedT}) 'c) -- [3 3 3]
+(at (select {my: {X: [1 2]} c: (+ (count (let my [3 4 5])) (count (try (do my.X) [7]))) from: derivedT}) 'c) -- [4]
+(at (select {my: (dict ['X] (list v)) c: (+ (if 0 (let my 1) 0) (count (do my.X))) from: derivedT}) 'c) -- [3 3 3]
+(at (select {my: {X: [1 2]} c: (+ (count (let my my)) (count (try my.X [7]))) from: derivedT}) 'c) -- [2]
+(at (select {my: {X: [1 2]} c: (+ (count (let my my)) (count (try (do my.X) [7]))) from: derivedT}) 'c) -- [2]
+(at (select {my: {X: [1 2]} c: (+ (+ (count (let my {X: [0]})) (count (let my.X [1 2 3]))) (count (do my.X))) from: derivedT}) 'c) -- [7]
+(set ll let)
+(set my {X: [0]})
+(at (select {my: {X: [1 2]} c: (count (try (do (let ll set) (ll my.X [3 4 5]) [1 2]) [9])) from: derivedT}) 'c) -- [2]
+(set ll 0)
+my.X -- [3 4 5]
+(set ll let)
+(set my {X: [0]})
+(at (select {my: {X: [1 2]} c: (count (do (let k my.X) k)) from: derivedT}) 'c) -- [2]
+(set ll 0)
+(set ll let)
+(set my {X: [0]})
+(at (select {my: {X: [1 2]} c: (count (do (let ll set) (ll targetValue my.X))) from: derivedT}) 'c) -- [2]
+targetValue -- [1 2]
+(set ll 0)
+(set effect 0)
+(at (select {my: {X: [1 2]} c: (+ (count (do (let k my.X) (set effect 1) k)) (do (set effect 2) 0)) from: derivedT}) 'c) -- [2]
+effect -- 2
+(set effect 0)
+(at (select {my: {X: [1 2]} c: (count (do (let k my.X) (set effect (+ effect 1)) k)) d: (do (set effect (* effect 10)) v) from: derivedT where: (> v 1)}) 'd) -- [2 3]
+effect -- 10
+(set effect 0)
+(at (select {my: {X: [1 2]} c: (count (do (let k my.X) (set effect (+ effect 1)) k)) d: (do (set effect (* effect 10)) v) from: derivedT where: (> v 9)}) 'd) -- []
+effect -- 10
+(set effect 0)
+(at (select {my: {X: [1 2]} c: (count (do (let k my.X) (set effect (+ effect 1)) k)) d: (do (let k unknownName) v) from: derivedT where: (> v 1)}) 'd) !- name
+effect -- 1
+(set effect 0)
+(at (select {my: {X: [1 2]} c: (count (do (let k my.X) (set effect (+ effect 1)) k)) d: (do (set effect (* effect 10)) (+ v (count my.X))) from: derivedT where: (> v 1)}) 'd) -- [4 5]
+effect -- 10
+(set T (table [v] (list [1 2 3])))
+(set my {X: [1 2]})
+(set effect 0)
+(select {r: v my: {X: [1 2]} c: (count (do (let k my.X) k)) d: {X: (do (set effect 1) 7)} from: T})
+effect -- 1
+(set T (table [v] (list [1 2 3])))
+(set my {X: [1 2]})
+(at (select {my: {X: [1 2]} c: (count (do (let k my.X) k)) z: (count my.X) d: (do 0 7) from: T}) 'd) -- [7]
+(set T (table [v] (list [1 2 3])))
+(set my {X: [0]})
+(at (select {my: {X: [1 2]} c: (count (do (let k my.X) k)) d: (do (let my {X: [7 8 9]}) (count my.X)) from: T}) 'd) -- [3]
+(set T (table [v] (list [1 2 3])))
+(set my {X: [0]})
+(at (select {my: {X: [1 2]} c: (count (do (let k my.X) (let my {X: [3 4 5]}) my.X)) from: T}) 'c) -- [3]
+(at (select {my: (dict ['X] (list v)) c: (count (do (let k my.X) (let my {X: [3 4 5 6]}) my.X)) from: T}) 'c) -- [4 4 4]
+(at (select {my: {X: [1 2]} c: (count (do (let k my.X) (let my {X: [3 4 5]}) k)) from: T}) 'c) -- [2]
+(set T (table [v] (list [1 2 3])))
+(set my {X: [0]})
+(at (select {my: {X: [1 2]} c: (count (do (let k my.X) (let my {X: [7 8 9]}) (let my.X [1]) my.X)) from: T}) 'c) -- [1]
+(set T (table [v] (list [1 2 3])))
+(set my {X: [0]})
+(at (select {my: {X: [1 2]} c: (count (do (let k my.X) (let f (fn [d] 42)) (let my {Y: 1}) my.f)) from: T}) 'c) -- [1]
+(at (select {my: {X: [1 2]} c: (count (do (let k my.X) (let f (fn [d] 42)) (let my {f: [7 8 9]}) my.f)) from: T}) 'c) -- [3]
+(set T (table [v] (list [1 2 3])))
+(set my {X: [0]})
+(set nest (fold (fn [a b] (dict ['X] (list a))) [7 8 9] [0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0]))
+(at (select {my: {X: [1 2]} c: (count (do (let k my.X) (let X 0) (let my nest) my.X.X.X.X.X.X.X.X.X.X.X.X.X.X.X.X.X)) from: T}) 'c) -- [3]
+(set nest (fold (fn [a b] (dict ['X] (list a))) [7 8 9] [0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0]))
+(at (select {my: {X: [1 2]} c: (count (do (let k my.X) (let X 0) (let my nest) my.X.X.X.X.X.X.X.X.X.X.X.X.X.X.X.X)) from: T}) 'c) -- [3]
+
+(set my {X: [0]})
+(set exactT (table [my.X v] (list [11 22 33] [1 2 3])))
+(set derivedT (table [v] (list [1 2 3])))
+(at (select {my: {X: [1 2]} c: (count (do (let k my.X) (let my {X: [3 4 5 6]}) my.X)) from: exactT}) 'c) -- [4]
+(set effect 0)
+(at (select {my: {X: [1 2]} c: (+ (first (do (let k my.X) (set effect 1) k)) (do (set effect 2) 0)) from: exactT}) 'c) -- [11]
+effect -- 2
+(set effect 0)
+(at (select {my: {X: [1 2]} c: (+ (last (do (let k my.X) (set effect 1) k)) (do (set effect 2) 0)) from: exactT}) 'c) -- [33]
+effect -- 2
+(set targetValue 0)
+(at (select {my: {X: [1 2]} c: (count (try (set targetValue my.X) [9])) from: derivedT}) 'c) -- [2]
+targetValue -- [1 2]
+
+(set my {X: [10 20 30]})
+(set effect 0)
+(set T (table [v] (list [1 2 3])))
+(at (select {my: {X: [1 2]} c: (do (let k (count my.X)) k) from: T}) 'c) -- [2 2 2]
+(at (select {my: {X: [1 2]} c: (count (do (let k my.X) (let my.X [3 4 5]) my.X)) from: T}) 'c) -- [3]
+(at (select {my: {X: [1 2]} c: (count (do (let k my.X) (let my {X: [3 4 5]}) (let plus +) (plus my.X 1))) from: T}) 'c) -- [3]
+(at (select {my: {X: [1 2]} c: (count (try (do (let k my.X) (set effect (+ effect 1)) k) [9])) d: (do (set effect (* effect 10)) v) from: T where: (> v 1)}) 'd) -- [2 3]
+effect -- 10
+(set T (table [my.X v] (list [11 22 33] [1 2 3])))
+(at (select {my: {X: [1 2]} c: (sum (do (let k my.X) (let first count) (first my.X))) from: T}) 'c) -- [3]
+(set T (table [other.X v] (list [4 5 6] [1 2 3])))
+(at (select {prior: v my: {X: [1 2]} c: (do (let k (count my.X)) k) from: T}) 'c) -- [2 2 2]
+(at (select {prior: v my: {X: [1 2]} c: (count (do (let k my.X) (let my.X [3 4 5]) my.X)) from: T}) 'c) -- [3 3 3]
+(at (select {prior: v my: {X: [1 2]} c: (count (do (let k my.X) (let my {X: [3 4 5]}) (let plus +) (plus my.X 1))) from: T}) 'c) -- [3 3 3]
+;; Only the initializer reduces. The tail still runs once per row.
+(set my {X: [1 2]})
+(set T (table [v] (list [1 2 3])))
+(at (select {my: {X: [1 2]} c: (do (let k (count my.X)) (til v)) from: T}) 'c) -- (list [0] [0 1] [0 1 2])
+(at (select {my: {X: [1 2]} r: (dict ['Y] (list v)) c: (do (let k (count my.X)) (+ k r.Y)) from: T}) 'c) -- [3 4 5]
+(set my {X: [8 9]})
+(set T (table [v] (list [1 2])))
+(at (select {my: {X: [1 2]} c: (do (let k (count my.X)) (+ k my.X)) from: T}) 'c) -- (list [3 4] [3 4])
+(set T (table [v] (list [1 2 3])))
+(at (select {r: v my: {X: [0Nl 7]} c: (first (do (let k my.X) k)) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(set T (table [v x] (list [1 2 3] (list [11 12] [21 22] [31 32]))))
+(at (select {r: v my: {X: [1 2]} c: (first (do (let k my.X) x)) from: T}) 'c) -- (list [11 12] [11 12] [11 12])
+(at (select {r: v my: {X: [7 0Nl]} c: (last (do (let k my.X) k)) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(at (select {r: v my: {X: [1 2]} c: (last (do (let k my.X) x)) from: T}) 'c) -- (list [31 32] [31 32] [31 32])
+(set T (table [v] (list [0Nl 7 0Nl])))
+(at (select {r: v my: {X: [1 2]} c: (first (do (let k my.X) v)) from: T}) 'c) -- [7 7 7]
+;; Deferred reducers reading a plain scalar beside a source column.
+(set my {X: [8 9]})
+(set T (table [v] (list [1 2 3])))
+(at (select {s: (sum v) my: {X: [1 2]} c: (sum (do (let k (count my.X)) (* s v))) from: T}) 'c) -- [36]
+(at (select {s: 5 my: {X: [1 2]} c: (sum (do (let k (count my.X)) (* s v))) from: T}) 'c) -- [30]
+(at (select {s: (sum v) my: {X: [1 2]} c: (first (do (let k my.X) s)) from: T}) 'c) -- [6]
+(at (select {r: v s: 5 my: {X: [1 2]} c: (sum (do (let k (count my.X)) (* s v))) from: T}) 'c) -- [30 30 30]
+(set plc (fn [s] (at (select {s: (sum v) my: {X: [1 2]} c: (sum (do (let k (count my.X)) (* s v))) from: T}) 'c)))
+(plc 4) -- [24]
+(at (select {s: 5 r: v my: {X: [1 2]} c: (sum (do (let k (count my.X)) (+ v (count s)))) from: T}) 'c) -- [15 15 15]
+(at (select {s: (sum v) my: {X: [1 2]} c: (first (do (let v (count my.X)) (type s))) from: T}) 'c) -- ['I64]
+(at (select {r: v s: 5 my: {X: [1 2]} c: (sum (do (let k (count my.X)) (+ v (count s)))) from: T}) 'c) -- [15 15 15]
+(at (select {s: (sum v) my: {X: [1 2]} c: (sum (do (let k (count my.X)) (let v (* s v)) v)) from: T}) 'c) -- [36]
+(at (select {s: (sum v) my: {X: [1 2]} c: (first (do (let k my.X) (do (let v 2) (type s)))) from: T}) 'c) -- ['I64]
+(at (select {s: (sum v) my: {X: [1 2]} c: (first (do (let k my.X) (let f (fn [v] v)) (type s))) from: T}) 'c) -- ['I64]
+(at (select {s: (sum v) my: {X: [1 2]} c: (first (do (let k my.X) (quote v) (type s))) from: T}) 'c) -- ['I64]
+(set exactT (table [my.X v] (list [11 22 33] [1 2 3])))
+(at (select {my: {X: [1 2]} c: (count (try (do (let my {X: [3 4 5 6]}) my.X) [9])) from: exactT}) 'c) -- [4]
+(set T (table [v] (list [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (sum (do (let k (count my.X)) (+ v (count my)))) from: T}) 'c) -- [15 15 15]
+(set T (table [v] (list [1 2 3])))
+(set effect 0)
+(at (select {my: {X: [1 2]} c: (+ 0 (count (try (do (let k my.X) (set effect (+ effect 1)) k) [9]))) d: (do (set effect (* effect 10)) v) from: T where: (> v 1)}) 'd) -- [2 3]
+effect -- 10
+(at (select {my: {X: [1 2]} r: v c: (sum (do (let k (count my.X)) (+ v (count my)))) from: T}) 'c) -- [15 15 15]
+;; An exact source column still takes precedence over a parameter root.
+(set lexexact (fn [my] (at (select {my: {X: [1 2]} c: (count (try (do (let k 1) my.X) [9])) from: exactT}) 'c)))
+(lexexact {X: [1 2 3 4 5]}) -- [3 3 3]
+(set T (table [v] (list [1 2 3])))
+(set effect 0)
+(select {my: {X: [1 2]} c: (+ (count (try (do (let k my.X) (set effect 1) k) [9])) (do (set effect 2) 0)) from: T})
+effect -- 2
+(set T (table [my.X v] (list [11 22 33] [1 2 3])))
+(at (select {my: {X: [90 91]} c: (+ (count (list (let quote count) v)) (count my.X)) from: T}) 'c) -- [5]

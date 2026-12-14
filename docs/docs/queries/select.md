@@ -70,6 +70,24 @@ every projection after it:
 ;   840 841
 ```
 
+Inside an aggregate, `my.X` can read a dictionary produced by an earlier
+projection. The aggregate sees the member itself, not the global `my.X`
+and not a slice of the member indexed by the group's source rows:
+
+```lisp
+(set t (table [v g] (list [1 2 3 4] [0 0 0 1])))
+(set my (dict ['X] (list [10 20 30])))
+(at (select {my: (dict ['X] (list [1 2])) n: (count my.X) from: t by: g}) 'n) ; [2 2]
+(at (select {my: (dict ['X] (list [1 2])) n: (count my.X) from: t}) 'n) ; [2]
+```
+
+A parameter named `my` still takes precedence over that alias. In a keyless
+select, a visible `let` binding of `my` or `my.X` can also hide the alias. Without
+`by:`, if the source has a column literally named `my.X`, `(first my.X)`
+reads that column rather than looking up `X` in the alias. As with other
+[column aggregates](../language/math.md#first-last-nulls), it skips nulls:
+`[0Nl 22 33 0Nl]` gives `22` for `first` and `33` for `last`.
+
 Only projections see aliases. `where:` and `by:` are evaluated against the
 source table, so `where: (> notional 100000)` raises `schema` — filter on
 the expression itself, or on a nested select.
@@ -2147,9 +2165,10 @@ a dict read by key (`(at my 'U)`), read as before. An earlier output named
 like the path's first segment hides the global, under `by:` as without it:
 the path walks the output's value, its member when the output is a dict
 (`(+ (sum v) my.X)` beside `my: (dict ['X] (list 5))` is each group's sum
-plus 5, as `(at my 'X)` reads it) and the `name` error otherwise
+plus 5, as `(at my 'X)` reads it). If `my: (sum v)` supplies a number
+instead, `(count my.X)` raises `domain` with `by:` and `name` without it
 ([#2790](https://github.com/RayforceDB/rayforce/issues/2790)).
-Without `by:`, an output named like the first segment and written after
+With or without `by:`, an output named like the first segment and written after
 the one reading the path is not computed yet: the path reads the global
 dict, as a plain name does, so `(+ v my.U)` beside a later `my:` is a
 value per row
