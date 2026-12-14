@@ -262,6 +262,7 @@ effect -- 10
 (at (select {s: (sum v) my: {X: [1 2]} c: (first (do (let k my.X) (let f (fn [v] v)) (type s))) from: T}) 'c) -- ['I64]
 (at (select {s: (sum v) my: {X: [1 2]} c: (first (do (let k my.X) (quote v) (type s))) from: T}) 'c) -- ['I64]
 (set exactT (table [my.X v] (list [11 22 33] [1 2 3])))
+(at (select {my: {X: [9]} c: (count (try my.X [1 2])) from: exactT}) 'c) -- [3]
 (at (select {my: {X: [1 2]} c: (count (try (do (let my {X: [3 4 5 6]}) my.X) [9])) from: exactT}) 'c) -- [4]
 (set T (table [v] (list [1 2 3])))
 (at (select {r: v my: {X: [1 2]} c: (sum (do (let k (count my.X)) (+ v (count my)))) from: T}) 'c) -- [15 15 15]
@@ -578,3 +579,14 @@ hits -- 1
 (at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let k (last (do (let a my.X) a))) k)) from: T}) 'c) -- [22 22 22]
 (set T (table [my.X v] (list [0Nl 22 0Nl] [1 2 3])))
 (at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let k (do (let + (fn [x y] [0Nl 7 8])) (first (if 0 my.X (+ 0 v))))) k)) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+
+(set T (table [my.X v] (list [11 22 33] [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (first (if 0 my.X (do (let my {X: [0Nl 7 8]}) my.X))) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(at (select {r: v my: {X: [1 2]} c: (first (do (let my {X: [0Nl 7 8]}) (let a my.X) a)) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(set T (table [my.X v] (list [0Nl 22 33] [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (first (do (if 0 (let my {X: [0Nl 7 8]}) 0) my.X)) from: T}) 'c) -- [22 22 22]
+(at (select {r: v my: {X: [1 2]} c: (first (do (if 1 (let my {X: [0Nl 7 8]}) 0) (let a my.X) a)) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(at (select {r: v my: {X: [1 2]} c: (first (do (if 0 (let my {X: [0Nl 7 8]}) 0) (let a my.X) a)) from: T}) 'c) -- [22 22 22]
+(at (select {r: v my: {X: [1 2]} c: (first (do (if 1 (let my {X: [0Nl 7 8]}) 0) (let a my.X) (let b a) b)) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(at (select {r: v my: {X: [1 2]} c: (first (do (if 0 (let my {X: [0Nl 7 8]}) 0) (let a my.X) (+ 0 a))) from: T}) 'c) -- [22 22 22]
+(at (select {r: v my: {X: [1 2]} c: (first (if 0 my.X (do (if 0 (let my {X: [0Nl 7 8]}) 0) (if 1 my.X v) [0Nl 7 8]))) from: T}) 'c) -- [0Nl 0Nl 0Nl]

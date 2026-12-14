@@ -33032,6 +33032,7 @@ static inline bool update_spread_head(const ray_t* h) {
  * body that reads a column the keep set dropped (#1773). */
 enum { RN_LITS = 1, RN_CALLS = 2 };
 static bool expr_reads_named_columns_only_at(ray_t* e, ray_t* tbl, int mode);
+static bool keyless_exact_head(const ray_t* h);
 
 /* Under `lits` a call is judged by the builtin it calls, found by its C
  * function so every name bound to one is covered (#1750 review).  These
@@ -33172,6 +33173,9 @@ static bool expr_reads_named_columns_only_at(ray_t* e, ray_t* tbl, int mode) {
     if (e->type == RAY_LIST) {
         ray_t** el = (ray_t**)ray_data(e);
         if (ray_len(e) == 2 && value_fn_head(el[0])) return true;   /* a value, never looked up */
+        /* A generated exact read carries its own source slot. */
+        if (ray_len(e) == 3 && keyless_exact_head(el[0]) &&
+            query_value_atom(el[1]) != el[1] && el[2] && el[2]->type == -RAY_I64) return true;
         /* a quoted form names no column for collect_col_refs_set, which
          * skips it, yet its symbols may be looked up at run time */
         if (ray_len(e) == 2 && el[0] && el[0]->type == -RAY_SYM &&
@@ -37699,6 +37703,7 @@ static ray_t* hoist_rename_segs(int64_t id, int64_t head, const int64_t* idx, co
 static ray_t* keyless_frame_scalar(ray_t*, ray_t*);
 static ray_t* keyless_frame_rows(ray_t*, ray_t*);
 static ray_t* keyless_frame_exact(ray_t*, ray_t*);
+static ray_t* keyless_frame_arm(ray_t*, ray_t*);
 
 /* `e` with each read of a name in `r` renamed to its hidden name.  Not the
  * name a `let` or `set` binds, not a lambda literal's parameters in its
@@ -37716,7 +37721,8 @@ static ray_t* hoist_rename(ray_t* e, hoist_ren_t r, int depth) {
         if (fn && fn->type == RAY_BINARY &&
             ((void*)(uintptr_t)fn->i64 == (void*)keyless_frame_scalar ||
              (void*)(uintptr_t)fn->i64 == (void*)keyless_frame_rows ||
-             (void*)(uintptr_t)fn->i64 == (void*)keyless_frame_exact)) {
+             (void*)(uintptr_t)fn->i64 == (void*)keyless_frame_exact ||
+             (void*)(uintptr_t)fn->i64 == (void*)keyless_frame_arm)) {
             ray_t* path = call[2]; /* generated path call */
             const int64_t* segs;
             if (path && path->type == -RAY_I64 && ray_sym_segs(path->i64, &segs) >= 2)
@@ -39073,19 +39079,24 @@ static bool keyless_deferred_reducer(ray_t* e, ray_t* keys, int64_t before, int 
 
 /* A generated form resolves its head or records a predicate at execution.
  * Moving any nested do across it can reorder effects or force a lazy arm. */
-static bool late_runtime_form(ray_t* e, int depth) {
+static bool late_runtime_scan(ray_t* e, int depth, bool exact_only) {
     if (!e || e->type != RAY_LIST || !e->len || (e->attrs & ATTR_QUOTED)) return false;
     if (depth > 64) return true;
     ray_t** cells = ray_data(e);
     ray_t* h = cells[0];
-    if (h && h->type == RAY_VARY) {
+    if (h && h->type == RAY_BINARY && (uintptr_t)h->i64 == (uintptr_t)keyless_frame_arm) return true;
+    if (!exact_only && h && h->type == RAY_VARY) {
         void* fn = (void*)(uintptr_t)h->i64;
         if (fn == (void*)keyless_edge_exact || fn == (void*)keyless_edge_cond ||
             fn == (void*)keyless_box_scope || fn == (void*)edge_predicate) return true;
     }
     for (int64_t j = 0; j < e->len; ++j)
-        if (late_runtime_form(cells[j], depth + 1)) return true;
+        if (late_runtime_scan(cells[j], depth + 1, exact_only)) return true;
     return false;
+}
+
+static bool late_runtime_form(ray_t* e, int depth) {
+    return late_runtime_scan(e, depth, false);
 }
 
 /* `e` with each multi-form `do` on its always-evaluated paths replaced by
@@ -39105,6 +39116,15 @@ static ray_t* hoist_do_inner(ray_t* e, hoist_ctx_t* c, int depth, bool aggregate
     ray_t** es = (ray_t**)ray_data(e);
     int kind = hoist_head_kind(e);
     if (kind == HK_DO) {
+        if (c->late) {
+            for (int64_t j = 1; j < e->len - 1; j++) {
+                if (late_runtime_scan(es[j], depth + 1, true)) {
+                    c->defer_tail = true;
+                    ray_retain(e);
+                    return e;
+                }
+            }
+        }
         if (e->len == 2) return hoist_do_inner(es[1], c, depth + 1, aggregate);
         /* A do initializer can itself reduce an earlier dotted output.
          * Leave just that do for ordered projection, not unrelated siblings. */
@@ -57096,18 +57116,40 @@ static ray_t* keyless_frame_rows(ray_t* h, ray_t* p) {
     return keyless_frame_read(h, p, keyless_alias_rows);
 }
 
-static ray_t* keyless_exact_value(ray_t* col, ray_t* path) {
+static ray_t* keyless_read_exact(ray_t* col, ray_t* path) {
+    if (col->type == RAY_ENCCOL) col = ray_enccol_materialize(col);
+    if (!col || RAY_IS_ERR(col)) return col ? col : ray_error("oom", NULL);
+    ray_retain(col);
+    return col;
+}
+
+static ray_t* keyless_exact_read(ray_t* col, ray_t* path, bool mark) {
     const int64_t* segs;
     if (path && path->type == -RAY_I64 && ray_sym_segs(path->i64, &segs) >= 2 &&
         !ray_env_has_lexical_local(path->i64)) {
         ray_t* local = ray_env_get_lexical_local(segs[0]);
         if (local) return hoist_path_fn(local, path);
     }
-    ray_retain(col);
-    return col;
+    if (mark) g_edge_mask = true;
+    return keyless_read_exact(col, path);
+}
+static ray_t* keyless_exact_value(ray_t* col, ray_t* path) {
+    return keyless_exact_read(col, path, false);
+}
+static ray_t* keyless_arm_value(ray_t* col, ray_t* path) {
+    return keyless_exact_read(col, path, true);
+}
+static ray_t* keyless_frame_arm(ray_t* col, ray_t* path) {
+    return keyless_frame_read(col, path, keyless_arm_value);
 }
 static ray_t* keyless_frame_exact(ray_t* col, ray_t* path) {
     return keyless_frame_read(col, path, keyless_exact_value);
+}
+
+static bool keyless_exact_head(const ray_t* h) {
+    if (!h || h->type != RAY_BINARY) return false;
+    ray_binary_fn fn = (ray_binary_fn)(uintptr_t)h->i64;
+    return fn == keyless_frame_arm || fn == keyless_frame_exact || fn == keyless_read_exact;
 }
 
 typedef struct keyless_scope {
@@ -57124,6 +57166,7 @@ typedef struct keyless_alias_path {
     bool inside_do;
     bool exact_read;
     bool conditional_read;
+    bool discarded;
     bool in_agg;
     int depth;
 } keyless_alias_path_t;
@@ -57162,16 +57205,39 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx);
 typedef struct { keyless_alias_path_t* paths; int64_t index, len; } keyless_cond_t;
 /* Follow direct bindings backwards from a scalar arm's result. A discarded
  * read is not a row input to that result. Never evaluate an initializer. */
-static bool keyless_arm_rows(ray_t* e, ray_t* tbl, keyless_scope_t* scope, int depth) {
+typedef struct {
+    ray_t* form[HOIST_MAX_LETS];
+    int depth[HOIST_MAX_LETS], n;
+} keyless_seen_t;
+static bool keyless_arm_walk(ray_t* e, ray_t* tbl, keyless_scope_t* scope, int depth, ray_t* target, keyless_seen_t* seen) {
     if (!e || depth > 32 || (e->attrs & ATTR_QUOTED)) return false;
     if (e->type == -RAY_SYM) {
         for (keyless_scope_t* s = scope; s; s = s->outer) {
             ray_t** forms = ray_data(s->body);
             for (int64_t j = s->next - 1; j > 0; --j) {
                 if (query_lead_let_name(forms[j]) != e->i64) continue;
+                if (target == forms[j]) return true;
+                /* Repeated uses of the same binding share its initializer. */
+                int k = 0;
+                while (k < seen->n && seen->form[k] != forms[j]) k++;
+                if (k < seen->n && seen->depth[k] <= depth) return false;
+                if (k < HOIST_MAX_LETS) {
+                    if (k == seen->n) seen->n++;
+                    seen->form[k] = forms[j];
+                    seen->depth[k] = depth;
+                }
                 keyless_scope_t prior = { s->outer, s->body, j };
                 ray_t** binding = ray_data(forms[j]);
-                return keyless_arm_rows(binding[2], tbl, &prior, depth + 1);
+                return keyless_arm_walk(binding[2], tbl, &prior, depth + 1, target, seen);
+            }
+        }
+        if (target) return false;
+        int64_t root = keyless_dotted_root(e);
+        if (root >= 0) {
+            for (keyless_scope_t* s = scope; s; s = s->outer) {
+                ray_t** forms = ray_data(s->body);
+                for (int64_t j = s->next - 1; j > 0; --j)
+                    if (query_lead_let_name(forms[j]) == root) return false;
             }
         }
         return tbl_has_col(tbl, e->i64);
@@ -57187,12 +57253,20 @@ static bool keyless_arm_rows(ray_t* e, ray_t* tbl, keyless_scope_t* scope, int d
     }
     if (qfa_form_of(ray_env_get_head(h->i64)) == QFA_DO) {
         keyless_scope_t block = { scope, e, e->len - 1 };
-        return keyless_arm_rows(items[block.next], tbl, &block, depth + 1);
+        return keyless_arm_walk(items[block.next], tbl, &block, depth + 1, target, seen);
     }
     if (is_agg_expr(e) || !head_reads_rows_elementwise(e)) return false;
     for (int64_t i = 1; i < e->len; i++)
-        if (keyless_arm_rows(items[i], tbl, scope, depth + 1)) return true;
+        if (keyless_arm_walk(items[i], tbl, scope, depth + 1, target, seen)) return true;
     return false;
+}
+static bool keyless_arm_depends(ray_t* e, ray_t* tbl, keyless_scope_t* scope, int depth, ray_t* target) {
+    keyless_seen_t seen;
+    seen.n = 0;
+    return keyless_arm_walk(e, tbl, scope, depth, target, &seen);
+}
+static bool keyless_arm_rows(ray_t* e, ray_t* tbl, keyless_scope_t* scope, int depth) {
+    return keyless_arm_depends(e, tbl, scope, depth, NULL);
 }
 static ray_t* keyless_cond_arg(ray_t* e, void* ctx) {
     keyless_cond_t* args = ctx;
@@ -57278,16 +57352,42 @@ static bool keyless_list_head(keyless_alias_path_t* c, ray_t* h) {
     return !ray_env_has_lexical_local(name) && !query_head_col_hides(c->tbl, name) &&
            !query_head_bound(name) && query_lead_fn_is(ray_env_get_head(name), (const void*)ray_list_fn);
 }
+static ray_t* keyless_isolate(ray_t* mapped) {
+    ray_t* fn = ray_fn_core_vary("do", RAY_FN_SPECIAL_FORM, keyless_box_scope);
+    ray_t* call = fn && !RAY_IS_ERR(fn) ? ray_list_new(2) : fn;
+    if (!call || RAY_IS_ERR(call)) {
+        if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+        ray_release(mapped);
+        return call ? call : ray_error("oom", NULL);
+    }
+    ray_t** slots = ray_data(call);
+    slots[0] = fn;
+    slots[1] = mapped; /* not-a-table */
+    call->len = 2;
+    return call;
+}
 static ray_t* keyless_do_arg(ray_t* e, void* ctx) {
     keyless_alias_path_t* paths = ctx;
     /* Rewrite discarded operands too, but do not attribute their reads to the tail. */
     keyless_alias_path_t discarded;
     if (paths->scope->next < paths->scope->body->len - 1) {
+        int64_t name = query_lead_let_name(e);
+        ray_t** forms = ray_data(paths->scope->body);
+        ray_t* tail = forms[paths->scope->body->len - 1];
+        keyless_scope_t completed = { paths->scope->outer, paths->scope->body, paths->scope->body->len - 1 };
+        if (name >= 0 && paths->in_agg && keyless_arm_depends(tail, paths->tbl, &completed, 0, e)) {
+            ray_t* mapped = keyless_alias_paths(e, paths);
+            paths->scope->next++;
+            return mapped;
+        }
         discarded = *paths;
+        discarded.discarded = true;
         paths = &discarded;
     }
     ray_t* mapped = keyless_alias_paths(e, paths);
     paths->scope->next++;
+    if (paths == &discarded && paths->conditional_read && mapped && !RAY_IS_ERR(mapped))
+        return keyless_isolate(mapped);
     return mapped;
 }
 static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
@@ -57296,14 +57396,17 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
     if (c->in_agg) {
         int64_t root = keyless_dotted_root(e);
         if (root >= 0 && (c->inside_do || !body_lets_name(c->source, root, 0))) {
-            /* An exact source name wins over walking the earlier alias. */
-            if (tbl_has_col(c->tbl, e->i64)) {
-                ray_t* col = ray_table_col(c->tbl, e->i64);
-                c->exact_read = true;
-                if (!col || RAY_IS_ERR(col)) return col ? col : ray_error("oom", NULL);
+            /* An exact source name wins over walking the earlier alias.
+             * Keep decoding at the read site so try can catch its error. */
+            ray_t* col = ray_table_slot(c->tbl, e->i64);
+            if (col) {
+                bool dynamic = c->inside_do && !c->discarded && body_lets_name(c->source, root, 0);
+                if (dynamic) c->conditional_read = true;
+                else c->exact_read = true;
                 ray_t* quoted = query_quote_impl(col, true);
-                if (!c->inside_do || !quoted) return quoted;
-                ray_t* call = query_path_call(keyless_frame_exact, quoted, e->i64);
+                if (!quoted || (!c->inside_do && col->type != RAY_ENCCOL)) return quoted;
+                ray_binary_fn read = dynamic ? keyless_frame_arm : c->inside_do ? keyless_frame_exact : keyless_read_exact;
+                ray_t* call = query_path_call(read, quoted, e->i64);
                 ray_release(quoted);
                 return call ? call : ray_error("oom", NULL);
             }
@@ -57403,18 +57506,7 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
     }
     if (keyless_list_head(c, h)) {
         if (!inner.conditional_read) return mapped;
-        ray_t* fn = ray_fn_core_vary("do", RAY_FN_SPECIAL_FORM, keyless_box_scope);
-        ray_t* call = fn && !RAY_IS_ERR(fn) ? ray_list_new(2) : fn;
-        if (!call || RAY_IS_ERR(call)) {
-            if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
-            ray_release(mapped);
-            return call ? call : ray_error("oom", NULL);
-        }
-        ray_t** slots = ray_data(call);
-        slots[0] = fn;
-        slots[1] = mapped; /* not-a-table */
-        call->len = 2;
-        return call;
+        return keyless_isolate(mapped);
     }
     c->exact_read |= inner.exact_read;
     c->conditional_read |= inner.conditional_read;
