@@ -36498,6 +36498,36 @@ static __attribute__((noinline, cold)) ray_t* select_empty_and_or_b8(ray_t* resu
     return result;
 }
 
+/* The group result `result` as the derived output `kid` of `dict` reads
+ * it: without the columns of outputs written after it, which bind no name
+ * read before them, as in a select without by: (#2799).  Owned; `result`
+ * itself, retained, when it holds no such column. */
+static ray_t* select_derived_view(ray_t* result, ray_t* dict, int64_t kid) {
+    ray_t* keys = ray_dict_keys(dict);
+    int64_t nk = keys && keys->type == RAY_SYM ? keys->len : 0;
+    const int64_t* rid = select_clause_ids();
+    int64_t at = -1;
+    for (int64_t i = 0; i < nk && at < 0; i++) if (sym_cell_runtime_id(keys, i) == kid) at = i;
+    bool any = false;
+    for (int64_t i = at + 1; at >= 0 && i < nk && !any; i++) {
+        int64_t k = sym_cell_runtime_id(keys, i);
+        any = !select_clause_key(rid, k) && ray_table_has_col(result, k);
+    }
+    if (!any) { ray_retain(result); return result; }
+    int64_t nc = ray_table_ncols(result);
+    ray_t* sch = ray_table_schema(result);
+    ray_t* view = ray_table_new(nc);
+    for (int64_t c = 0; c < nc && view && !RAY_IS_ERR(view); c++) {
+        int64_t name = ((const int64_t*)ray_data(sch))[c];
+        bool later = false;
+        for (int64_t i = at + 1; i < nk && !later; i++)
+            later = sym_cell_runtime_id(keys, i) == name && !select_clause_key(rid, name);
+        if (later) continue;
+        view = ray_table_add_col(view, name, ray_table_col_idx(result, c));
+    }
+    return view ? view : ray_error("oom", NULL);
+}
+
 static ray_t* select_apply_derived(ray_t* result, ray_t* dict, select_alias_plan_t* plan, ray_t* source) {
     if (!result || RAY_IS_ERR(result)) return result;
     if (ray_is_lazy(result)) result = ray_lazy_materialize(result);
@@ -36527,9 +36557,12 @@ static ray_t* select_apply_derived(ray_t* result, ray_t* dict, select_alias_plan
             expanded = query_inline_walk(expr, source, NULL, 0, 0, &budget, false, &scope);
         }
         if (!expanded) { ray_retain(expr); expanded = expr; }
+        ray_t* view = select_derived_view(result, dict, plan->derived_names[d]);
+        if (!view || RAY_IS_ERR(view)) { ray_release(expanded); ray_release(result); return view ? view : ray_error("oom", NULL); }
         ray_t* col = select_derived_needs_rows(expr)
-            ? eval_expr_per_row_impl(expanded, result, n_groups)
-            : eval_expr_whole_column_impl(expanded, result);
+            ? eval_expr_per_row_impl(expanded, view, n_groups)
+            : eval_expr_whole_column_impl(expanded, view);
+        ray_release(view);
         ray_release(expanded);
         if (!col || RAY_IS_ERR(col)) { ray_release(result); return col ? col : ray_error("oom", NULL); }
         if (ray_is_lazy(col)) col = ray_lazy_materialize(col);
@@ -40611,6 +40644,7 @@ static __attribute__((noinline)) ray_t* select_if_arms_in_calls(ray_t* q, bool u
     ray_release(tbl);
     return out;
 }
+
 
 ray_t* ray_select(ray_t** args, int64_t n) {
     if (n == 1) {
