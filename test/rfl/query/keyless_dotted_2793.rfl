@@ -449,3 +449,16 @@ tailhits -- 1
 (at (select {r: v my: {X: [1 2]} c: (+ (do (let seed (count my.X)) (if (== 1 0) (let edgef +) 0) (if (do (set hits 1) (> v 1)) (first (edgef (do (set hits (+ hits 1)) 0) my.X)) 0)) (do (set tailhits (+ tailhits 1)) v)) from: T}) 'c) -- [1 9 10]
 hits -- 2
 tailhits -- 1
+(set T (table [my.X v] (list [0Nl 7 8] [1 2 3])))
+(set edgef +)
+(set hits 0)
+(set tailhits 0)
+(try (at (select {r: v my: {X: [1 2]} c: (+ (do (let seed (count my.X)) (if (== 1 0) (let edgef +) 0) (if (do (set hits 1) (> v 9)) (first (edgef (do (set hits (+ hits 1)) 0) my.X)) 0)) (+ (raise v) (do (set tailhits (+ tailhits 1)) v))) from: T}) 'c) 999) -- 999
+hits -- 2
+tailhits -- 0
+(set T (table [my.X v] (list [0Nl 7 8] [1 2 3])))
+(set edgef +)
+(set hits 0)
+(set tailhits 0)
+(at (select {r: v my: {X: [1 2]} c: (+ (do (let seed (count my.X)) (if (== 1 0) (let edgef +) 0) (if (do (set hits 1) (> v 9)) (first (edgef (do (set hits (+ hits 1)) 0) my.X)) 0)) (do (let snapshot v) (+ snapshot v))) from: T}) 'c) -- [2 4 6]
+hits -- 2

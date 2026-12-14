@@ -63632,15 +63632,10 @@ by_dict_done:
                         reduced = select_fallback_prereduce(expr, &pc);
                         if (RAY_UNLIKELY(reduced && RAY_IS_ERR(reduced))) reduced = select_prereduce_taken(expr, tbl, reduced);
                         if (reduced && !RAY_IS_ERR(reduced)) {
-                            /* Once the earlier reducers have run, lift remaining unconditional
-                             * prefixes before the evaluator fans out across rows. */
-                            if (delayed_prefix && hoist_value_has_do(reduced) && !late_runtime_form(reduced, 0)) {
-                                hoist_ctx_t resume = { .tbl = tbl, .next = &late_do_id, .late = true };
-                                ray_t* rest = hoist_value(reduced, &resume);
-                                ray_release(reduced);
-                                reduced = rest ? rest : ray_error("oom", NULL);
-                            }
-                            if (!RAY_IS_ERR(reduced)) expr = reduced;
+                            /* Keep the residual evaluation ordered and once per projection. */
+                            if (delayed_prefix && hoist_value_has_do(reduced) && !late_runtime_form(reduced, 0))
+                                whole_verb = 1;
+                            expr = reduced;
                         }
                     }
                     ray_t* col;
