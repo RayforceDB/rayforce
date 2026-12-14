@@ -895,6 +895,28 @@ uint32_t ray_cpu_set_count(void) {
     return ray_thread_count();
 }
 
+void ray_thread_start_at(uint32_t k, uint32_t n) {
+#if defined(RAY_OS_LINUX)
+    /* A kernel built for more CPUs than a cpu_set_t holds refuses the
+     * fixed mask: the thread is left where it is. */
+    cpu_set_t mask, one;
+    if (n == 0 || sched_getaffinity(0, sizeof(mask), &mask) != 0) return;
+    int cnt = CPU_COUNT(&mask);
+    if (cnt < 2) return;
+    int want = (int)((uint64_t)k * (uint64_t)cnt / n % (uint64_t)cnt), seen = 0;
+    for (int c = 0; c < CPU_SETSIZE; c++) {
+        if (!CPU_ISSET(c, &mask) || seen++ < want) continue;
+        CPU_ZERO(&one);
+        CPU_SET(c, &one);
+        if (sched_setaffinity(0, sizeof(one), &one) == 0)
+            (void)sched_setaffinity(0, sizeof(mask), &mask);
+        return;
+    }
+#else
+    (void)k; (void)n;
+#endif
+}
+
 /* Physical cores (SMT siblings collapsed).  The worker pool's kernels are
  * memory-bound; two hyperthreads sharing one core's load/store machinery
  * only add contention (measured: the full ClickBench suite runs ~11%
@@ -1692,6 +1714,7 @@ uint32_t ray_thread_count(void) {
 }
 uint32_t ray_cpu_set_count(void) { return ray_thread_count(); }
 void     ray_cpu_set_test_min_bytes(size_t n) { (void)n; }
+void     ray_thread_start_at(uint32_t k, uint32_t n) { (void)k; (void)n; }
 
 /* Windows: no cheap topology read here — fall back to the logical count
  * (the SMT-aware default sizing is a POSIX-side optimization). */
@@ -1932,6 +1955,7 @@ uint32_t ray_thread_count(void) { return 1; }
 bool ray_thread_stack_bounds(uintptr_t* lo, uintptr_t* hi) { (void)lo; (void)hi; return false; }
 uint32_t ray_cpu_set_count(void) { return ray_thread_count(); }
 void     ray_cpu_set_test_min_bytes(size_t n) { (void)n; }
+void     ray_thread_start_at(uint32_t k, uint32_t n) { (void)k; (void)n; }
 int64_t ray_os_cgroup_mem_limit(void) { return 0; }
 int64_t ray_os_cgroup_cpu_quota(void) { return 0; }
 void    ray_os_cgroup_test_root(const char* dir) { (void)dir; }
