@@ -39014,9 +39014,9 @@ static ray_t* hoist_do_inner(ray_t* e, hoist_ctx_t* c, int depth, bool aggregate
     int kind = hoist_head_kind(e);
     if (kind == HK_DO) {
         if (e->len == 2) return hoist_do_inner(es[1], c, depth + 1, aggregate);
-        /* A statement under a reducer can depend on an earlier output.
+        /* A do initializer can itself reduce an earlier dotted output.
          * Leave just that do for ordered projection, not unrelated siblings. */
-        if (aggregate && c->prior_keys && c->n_prior > 0) {
+        if (c->prior_keys && c->n_prior > 0) {
             for (int64_t j = 1; j < e->len; j++) {
                 /* Keep the ordinary last expression on the existing rename
                  * path. A locally rebound call head needs runtime dispatch. */
@@ -39025,7 +39025,7 @@ static ray_t* hoist_do_inner(ray_t* e, hoist_ctx_t* c, int depth, bool aggregate
                     ray_t* head = ((ray_t**)ray_data(es[j]))[0];
                     if (!head || head->type != -RAY_SYM || !body_lets_name(e, head->i64, 0)) break;
                 }
-                if (keyless_reads_dotted_output(es[j], c->prior_keys, c->n_prior, -1, true, 0)) {
+                if (keyless_reads_dotted_output(es[j], c->prior_keys, c->n_prior, -1, aggregate, 0)) {
                     c->defer_tail = true;
                     ray_retain(e);
                     return e;

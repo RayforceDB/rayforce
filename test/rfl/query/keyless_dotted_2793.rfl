@@ -276,3 +276,9 @@ effect -- 10
 effect -- 2
 (set T (table [my.X v] (list [11 22 33] [1 2 3])))
 (at (select {my: {X: [90 91]} c: (+ (count (list (let quote count) v)) (count my.X)) from: T}) 'c) -- [5]
+(set my {X: [8 9 10]})
+(set T (table [v] (list [1 2 3])))
+(at (select {my: {X: [1 2]} c: (+ 0 (do (let k (count my.X)) k)) from: T}) 'c) -- [2 2 2]
+(set my {X: [8 9 10]})
+(set T (table [v] (list [1 2 3])))
+(at (select {my: {X: [1 2]} c: (let z (do (let k (count my.X)) k)) from: T}) 'c) -- [2 2 2]
