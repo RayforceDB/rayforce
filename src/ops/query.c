@@ -39227,6 +39227,9 @@ static ray_t* hoist_do_inner(ray_t* e, hoist_ctx_t* c, int depth, bool aggregate
     if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
     for (int64_t i = 0; i < e->len; i++) {
         ray_t* s;
+        /* Lazy arms are not visited. Keep later siblings behind a possible runtime call. */
+        if (c->late && !c->defer_tail && i > to && (kind == HK_IF || kind == HK_AND || kind == HK_OR) &&
+            late_runtime_form(es[i], 0)) c->defer_tail = true;
         if (i >= from && i <= to) s = hoist_do_inner(es[i], c, depth + 1, aggregate || (c->prior_keys && is_agg_expr(e)));
         else { ray_retain(es[i]); s = es[i]; }
         if (!s || RAY_IS_ERR(s)) { ray_release(out); return s ? s : ray_error("oom", NULL); }
