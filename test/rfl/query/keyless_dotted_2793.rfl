@@ -363,3 +363,27 @@ effect -- 1
 (set opsn2793 (dict ['boxn2793] (list list)))
 (set T (table [my.X v] (list [0Nl 7 8] [1 2 3])))
 (at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let opsn2793 (dict ['boxn2793] (list +))) (let bx opsn2793.boxn2793) (let k (first (bx 0 my.X))) k)) from: T}) 'c) -- [7 7 7]
+(set deepops2793 (dict ['deepbox2793] (list list)))
+(set T (table [X v] (list [0Nl 7 8] [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let deepops2793 (dict ['deepbox2793] (list list))) (let bx deepops2793.deepbox2793) (let k (first (bx 0Nl X))) k)) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(set deepbox2793 list)
+(set T (table [X v] (list [0Nl 7 8] [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let tmp (first (list (let deepbox2793 +)))) (let k (first (deepbox2793 0 X))) k)) from: T}) 'c) -- [7 7 7]
+(set deepbox2793 list)
+(set T (table [X v] (list [0Nl 7 8] [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (count (let deepbox2793 +)) (let k (first (deepbox2793 0 X))) k)) from: T}) 'c) -- [7 7 7]
+(set deepops2793 (dict ['deepbox2793] (list list)))
+(set T (table [my.X v] (list [0Nl 7 8] [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let deepops2793 (dict ['deepbox2793] (list list))) (let bx deepops2793.deepbox2793) (let k (first (bx 0Nl my.X))) k)) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(set deepbox2793 list)
+(set T (table [my.X v] (list [0Nl 7 8] [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let tmp (first (list (let deepbox2793 +)))) (let k (first (deepbox2793 0 my.X))) k)) from: T}) 'c) -- [7 7 7]
+(set deepbox2793 list)
+(set T (table [my.X v] (list [0Nl 7 8] [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (count (let deepbox2793 +)) (let k (first (deepbox2793 0 my.X))) k)) from: T}) 'c) -- [7 7 7]
+(set box2793 list)
+(set T (table [X v] (list [false true true] [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (if (== 1 0) (let box2793 +) 0) (let k (first (at (box2793 (if X 7 0Nl) [0Nl 7 8] X) 1))) k)) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(set box2793 list)
+(set T (table [my.X v] (list [false true true] [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (if (== 1 0) (let box2793 +) 0) (let k (first (at (box2793 (if my.X 7 0Nl) [0Nl 7 8] my.X) 1))) k)) from: T}) 'c) -- [0Nl 0Nl 0Nl]

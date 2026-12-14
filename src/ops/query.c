@@ -57113,6 +57113,18 @@ static ray_t* keyless_cond_arg(ray_t* e, void* ctx) {
     return call;
 }
 
+/* Resolve a potentially rebound call in the live do frame. List consumes
+ * rows as cells; only non-boxing heads can propagate them to first/last. */
+static ray_t* keyless_edge_call(ray_t** args, int64_t n, bool exact) {
+    if (n != 2 || !args[0] || args[0]->type != -RAY_SYM) return ray_error("type", NULL);
+    bool boxed = query_lead_fn_is(ray_env_get_head(args[0]->i64), (const void*)ray_list_fn);
+    bool saved = g_edge_mask;
+    ray_t* value = ray_eval(args[1]);
+    g_edge_mask = saved || (!boxed && (exact || g_edge_mask));
+    return value;
+}
+static ray_t* keyless_edge_exact(ray_t** a, int64_t n) { return keyless_edge_call(a, n, true); }
+static ray_t* keyless_edge_cond(ray_t** a, int64_t n) { return keyless_edge_call(a, n, false); }
 /* Only completed direct bindings in enclosing do blocks are visible here. */
 static bool keyless_list_head(keyless_alias_path_t* c, ray_t* h) {
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
@@ -57236,6 +57248,24 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
     }
     if ((!inner.exact_read && !inner.conditional_read) || !mapped || RAY_IS_ERR(mapped)) return mapped;
     /* A list boxes its inputs as cells, not as output rows. */
+    if (c->inside_do && h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) &&
+        body_lets_name(c->source, h->i64, 0) && !bind) {
+        c->conditional_read = true;
+        ray_t* fn = ray_fn_core_vary("do", RAY_FN_SPECIAL_FORM, inner.exact_read ? keyless_edge_exact : keyless_edge_cond);
+        ray_t* call = fn && !RAY_IS_ERR(fn) ? ray_list_new(3) : fn;
+        if (!call || RAY_IS_ERR(call)) {
+            if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+            ray_release(mapped);
+            return call ? call : ray_error("oom", NULL);
+        }
+        ray_t** slots = ray_data(call);
+        slots[0] = fn;
+        slots[1] = h; /* not-a-table */
+        ray_retain(h);
+        slots[2] = mapped;
+        call->len = 3;
+        return call;
+    }
     if (keyless_list_head(c, h)) return mapped;
     c->exact_read |= inner.exact_read;
     c->conditional_read |= inner.conditional_read;
