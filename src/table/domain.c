@@ -2614,7 +2614,9 @@ bool ray_sym_domain_raw_cold(const ray_sym_domain_raw_t* r) {
 }
 
 void ray_sym_domain_raw_want(const ray_sym_domain_raw_t* r, int64_t n) {
-    if (n < RAY_SYM_WANT_MIN || r->count < RAY_SYM_WANT_MIN || !r->dom ||
+    /* n rows name at most n entries: below an eighth of the dictionary
+     * their faults read less than the whole file would */
+    if (n < RAY_SYM_WANT_MIN || n < r->count / 8 || r->count < RAY_SYM_WANT_MIN || !r->dom ||
         r->dom->kind != DOM_FILE ||
         !atomic_load_explicit(&r->dom->preload_due, memory_order_relaxed)) return;
 #if defined(__linux__)

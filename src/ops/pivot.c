@@ -829,7 +829,9 @@ typedef struct {
     bool                     bad, bad_nul;
 } if_sym_side_t;
 
-static bool if_sym_side_init(if_sym_side_t* side, ray_t* v) {
+/* n: the rows of v the side is read at (an arm read at the rows its
+ * condition picks may be the whole column). */
+static bool if_sym_side_init(if_sym_side_t* side, ray_t* v, int64_t n) {
     memset(side, 0, sizeof(*side));
     side->v = v;
     if (!v || ray_is_atom(v) || !RAY_IS_SYM(v->type)) return true;
@@ -843,7 +845,7 @@ static bool if_sym_side_init(if_sym_side_t* side, ray_t* v) {
     side->dom = dom;
     side->dn = dn;
     side->raw_ok = ray_sym_domain_raw_pin(dom, &side->raw);
-    if (side->raw_ok) ray_sym_domain_raw_want(&side->raw, v->len);
+    if (side->raw_ok) ray_sym_domain_raw_want(&side->raw, n);
     return true;
 }
 
@@ -950,7 +952,7 @@ static bool if_scatter_sym(ray_t* result, ray_t* value, int64_t* ids,
                            int64_t count, int64_t nrows, ray_t** err) {
     if (!value) return true;
     if_sym_side_t side;
-    if (!if_sym_side_init(&side, value)) return false;
+    if (!if_sym_side_init(&side, value, count)) return false;
     int64_t* dst = (int64_t*)ray_data(result);
     bool ok = true;
     for (int64_t j = 0; j < count && ok; j++) {
@@ -1565,7 +1567,7 @@ static bool if_txt_side_init(if_txt_side_t* s, ray_t* v, bool scalar, int64_t le
         return true;
     }
     if (!ray_sym_domain_raw_pin(dom, &s->raw)) return false;
-    ray_sym_domain_raw_want(&s->raw, v->len);
+    ray_sym_domain_raw_want(&s->raw, len);
     s->dom = dom;
     s->kind = IF_TXT_SYM_FILE;
     return true;
@@ -3066,8 +3068,8 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
         bool sides_ok = true;
         if (out_type == RAY_SYM) {
             /* Both inits run (each zeroes its side) so both frees are safe. */
-            bool t_ok = if_sym_side_init(&t_side, then_scalar ? NULL : then_v);
-            bool e_ok = if_sym_side_init(&e_side, else_scalar ? NULL : else_v);
+            bool t_ok = if_sym_side_init(&t_side, then_scalar ? NULL : then_v, len);
+            bool e_ok = if_sym_side_init(&e_side, else_scalar ? NULL : else_v, len);
             sides_ok = t_ok && e_ok;
             fc.t_side = &t_side;
             fc.e_side = &e_side;

@@ -209,8 +209,9 @@ void ray_sym_domain_raw_unpin(ray_sym_domain_t* dom);
  * RAY_SYM_COLD=1 / 0 (tests) answers cold / resident for every dictionary. */
 bool ray_sym_domain_raw_cold(const ray_sym_domain_raw_t* r);
 /* A reader about to read the entries `n` rows name in a pinned FILE
- * dictionary: from RAY_SYM_WANT_MIN rows in a dictionary of as many
- * entries, a file mostly not in the page cache (ray_sym_domain_raw_cold)
+ * dictionary: from RAY_SYM_WANT_MIN rows, and an eighth as many rows as
+ * the dictionary has entries, a file mostly not in the page cache
+ * (ray_sym_domain_raw_cold)
  * takes the whole read a table open left due (ray_sym_domain_preload_arm).
  * Where residency cannot be asked the read is taken. */
 #define RAY_SYM_WANT_MIN 65536

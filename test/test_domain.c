@@ -3328,11 +3328,12 @@ static bool dom_preload_evict(ray_t* t, const char* sym) {
 /* The query reads the column's strings broadly (reads = 1): its table,
  * opened and its symfile out of the page cache, is read whole by it, once.
  * reads = 0: it reads only lengths or few entries, and leaves it unread. */
-static test_result_t dom_preload_query(const char* tag, const char* name, const char* q, int reads) {
+static test_result_t dom_preload_query(const char* tag, const char* name, const char* q, int reads,
+                                       int rows) {
     char path[256], sym[1100];
     snprintf(path, sizeof path, "/tmp/rayforce_test_domain_preload_%s", tag);
     const char* dir = ray_test_tmp(path);
-    TEST_ASSERT_EQ_I(dom_preload_table(dir, sym, sizeof sym, 70000, tag), RAY_OK);
+    TEST_ASSERT_EQ_I(dom_preload_table(dir, sym, sizeof sym, rows, tag), RAY_OK);
     ray_t* t = ray_splay_load(dir, sym);
     TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
     TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern(name, strlen(name)), t), RAY_OK);
@@ -3364,24 +3365,30 @@ static test_result_t test_domain_preload_readers(void) {
     setenv("RAY_SYM_PRELOAD", "1", 1);
     unsetenv("RAY_SYM_COLD");
     ray_sym_domain_test_hook(dom_preload_hook);
-    test_result_t r = dom_preload_query("like", "plk_t", "(sum (like (at plk_t 's) \"*-7*\"))", 1);
+    test_result_t r = dom_preload_query("like", "plk_t", "(sum (like (at plk_t 's) \"*-7*\"))", 1, 70000);
     if (r.status == TEST_PASS)
         r = dom_preload_query("dkey", "pdk_t",
-                              "(count (select {from: pdk_t by: (substr s 0 9) c: (count s)}))", 1);
+                              "(count (select {from: pdk_t by: (substr s 0 9) c: (count s)}))", 1, 70000);
     if (r.status == TEST_PASS)
         r = dom_preload_query("find", "pfd_t",
-                              "(sum (at (select {from: pfd_t f: (str-find s \"-7\")}) 'f))", 1);
+                              "(sum (at (select {from: pfd_t f: (str-find s \"-7\")}) 'f))", 1, 70000);
     if (r.status == TEST_PASS)
         r = dom_preload_query("fpred", "pfp_t",
-                              "(count (select {from: pfp_t where: (like s \"*-7*\") asc: g take: 10}))", 1);
+                              "(count (select {from: pfp_t where: (like s \"*-7*\") asc: g take: 10}))", 1, 70000);
     /* the lengths of the index only: nothing read whole */
     if (r.status == TEST_PASS)
         r = dom_preload_query("slen", "psl_t",
-                              "(count (select {from: psl_t by: k l: (avg (strlen s))}))", 0);
+                              "(count (select {from: psl_t by: k l: (avg (strlen s))}))", 0, 70000);
     if (r.status == TEST_PASS)
-        r = dom_preload_query("slen1", "ps1_t", "(count (select {from: ps1_t l: (avg (strlen s))}))", 0);
+        r = dom_preload_query("slen1", "ps1_t", "(count (select {from: ps1_t l: (avg (strlen s))}))", 0, 70000);
     if (r.status == TEST_PASS)
-        r = dom_preload_query("dict", "pdc_t", "(count (dict (at pdc_t 's) (at pdc_t 'g)))", 0);
+        r = dom_preload_query("dict", "pdc_t", "(count (dict (at pdc_t 's) (at pdc_t 'g)))", 0, 70000);
+    /* a where keeping 70000 of 600000 rows, an if over the SYM column
+     * among the keys: those rows name under an eighth of the dictionary */
+    if (r.status == TEST_PASS)
+        r = dom_preload_query("ifkey", "pif_t",
+                              "(count (select {from: pif_t by: {k: k src: (if (== k 0) s \"\") dst: s}"
+                              " c: (count s) where: (< g 70000) desc: c take: 10}))", 0, 600000);
     unsetenv("RAY_SYM_PRELOAD");
     ray_sym_domain_test_hook(NULL);
     return r;
