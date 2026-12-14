@@ -57237,7 +57237,7 @@ static bool keyless_arm_walk(ray_t* e, ray_t* tbl, keyless_scope_t* scope, int d
             for (keyless_scope_t* s = scope; s; s = s->outer) {
                 ray_t** forms = ray_data(s->body);
                 for (int64_t j = s->next - 1; j > 0; --j)
-                    if (query_lead_let_name(forms[j]) == root) return false;
+                    if (body_lets_name(forms[j], root, 0)) return false;
             }
         }
         return tbl_has_col(tbl, e->i64);
@@ -57276,7 +57276,7 @@ static ray_t* keyless_cond_arg(ray_t* e, void* ctx) {
     condition.conditional_read = false;
     condition.exact_read = false;
     ray_t* mapped = keyless_alias_paths(e, &condition);
-    if (arm && condition.in_agg && !condition.exact_read && !condition.conditional_read) {
+    if (arm && condition.in_agg && !condition.exact_read) {
         condition.exact_read = keyless_arm_rows(e, condition.tbl, condition.scope, 0);
     }
     if ((!condition.exact_read && !condition.conditional_read) || !mapped || RAY_IS_ERR(mapped)) return mapped;
@@ -57375,7 +57375,8 @@ static ray_t* keyless_do_arg(ray_t* e, void* ctx) {
         ray_t** forms = ray_data(paths->scope->body);
         ray_t* tail = forms[paths->scope->body->len - 1];
         keyless_scope_t completed = { paths->scope->outer, paths->scope->body, paths->scope->body->len - 1 };
-        if (name >= 0 && paths->in_agg && keyless_arm_depends(tail, paths->tbl, &completed, 0, e)) {
+        if (name >= 0 && paths->in_agg && !is_agg_expr(((ray_t**)ray_data(e))[2]) &&
+            keyless_arm_depends(tail, paths->tbl, &completed, 0, e)) {
             ray_t* mapped = keyless_alias_paths(e, paths);
             paths->scope->next++;
             return mapped;
@@ -57481,7 +57482,7 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
         call->len = 3;
         mapped = call;
     }
-    if (do_call && inner.in_agg && !inner.exact_read && !inner.conditional_read && mapped != e)
+    if (do_call && inner.in_agg && !inner.exact_read && mapped != e)
         inner.exact_read = keyless_arm_rows(e, c->tbl, c->scope, 0);
     if ((!inner.exact_read && !inner.conditional_read) || !mapped || RAY_IS_ERR(mapped)) return mapped;
     /* A list boxes its inputs as cells, not as output rows. */

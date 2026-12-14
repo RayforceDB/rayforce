@@ -590,3 +590,8 @@ hits -- 1
 (at (select {r: v my: {X: [1 2]} c: (first (do (if 1 (let my {X: [0Nl 7 8]}) 0) (let a my.X) (let b a) b)) from: T}) 'c) -- [0Nl 0Nl 0Nl]
 (at (select {r: v my: {X: [1 2]} c: (first (do (if 0 (let my {X: [0Nl 7 8]}) 0) (let a my.X) (+ 0 a))) from: T}) 'c) -- [22 22 22]
 (at (select {r: v my: {X: [1 2]} c: (first (if 0 my.X (do (if 0 (let my {X: [0Nl 7 8]}) 0) (if 1 my.X v) [0Nl 7 8]))) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+;; Count consumes its input; an independent source vector still supplies rows.
+(set T (table [my.X v] (list [11 22 33] [1 2 3])))
+(at (select {r: v my: {X: [9]} c: (first (if 0 my.X (do (let a (count my.X)) (+ [0Nl 7 8] a)))) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(at (select {r: v my: {X: [9]} c: (first (if 0 my.X (do (let my {X: [0Nl 7 8]}) (+ v my.X)))) from: T}) 'c) -- [9 9 9]
+(at (select {r: v my: {X: [9]} c: (first (do (let my {X: [0Nl 7 8]}) (+ v my.X))) from: T}) 'c) -- [9 9 9]
