@@ -70,6 +70,11 @@ manual dispatch with no prior draft tags the current `master` HEAD.
 
 ## Release notes
 
+For a curated release, commit `releases/X.Y.Z.md` (up to 8000 UTF-8 bytes)
+and `releases/CHANGELOG-X.Y.Z.md` on `dev`. The summary links to the full
+file at the verified source commit. Without a summary the generator uses
+the automatic format below.
+
 Notes are a **feature changelog, not a contributor ledger**. The `prepare` job
 runs [`.github/release-notes.sh`](.github/release-notes.sh), which groups
 conventional-commit subjects since the previous release tag into sections —
