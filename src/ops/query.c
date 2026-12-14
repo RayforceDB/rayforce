@@ -37388,10 +37388,7 @@ static inline __attribute__((always_inline)) int hoist_head_kind_fn(ray_t* e, ra
         epoch = ray_sym_epoch();
     }
     ray_t* h = ((ray_t**)ray_data(e))[0];
-    if (edge_skip_call(e) || (h && h->type == RAY_VARY &&
-        ((void*)(uintptr_t)h->i64 == (void*)keyless_edge_exact ||
-         (void*)(uintptr_t)h->i64 == (void*)keyless_edge_cond ||
-         (void*)(uintptr_t)h->i64 == (void*)keyless_box_scope))) { *fnp = h; return HK_BUILTIN; }
+    if (edge_skip_call(e)) { *fnp = h; return HK_BUILTIN; }
     /* the do and let a helper's statements are written with (#2753) */
     if (h && (h == ray_registered_builtin(RAY_BI_DO) || h == ray_registered_builtin(RAY_BI_LET))) {
         *fnp = h;
@@ -39032,6 +39029,23 @@ static bool keyless_deferred_reducer(ray_t* e, ray_t* keys, int64_t before, int 
 }
 
 
+/* A generated form resolves its head or records a predicate at execution.
+ * Moving any nested do across it can reorder effects or force a lazy arm. */
+static bool late_runtime_form(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || !e->len || (e->attrs & ATTR_QUOTED)) return false;
+    if (depth > 64) return true;
+    ray_t** cells = ray_data(e);
+    ray_t* h = cells[0];
+    if (h && h->type == RAY_VARY) {
+        void* fn = (void*)(uintptr_t)h->i64;
+        if (fn == (void*)keyless_edge_exact || fn == (void*)keyless_edge_cond ||
+            fn == (void*)keyless_box_scope || fn == (void*)edge_predicate) return true;
+    }
+    for (int64_t j = 0; j < e->len; ++j)
+        if (late_runtime_form(cells[j], depth + 1)) return true;
+    return false;
+}
+
 /* `e` with each multi-form `do` on its always-evaluated paths replaced by
  * its last form, the earlier forms evaluated once over the clause's rows and
  * their `let`s bound under hidden names in the innermost scope (the one the
@@ -39198,6 +39212,7 @@ static ray_t* hoist_do_inner(ray_t* e, hoist_ctx_t* c, int depth, bool aggregate
         }
         if (fns) ray_release(fns);
         if (!last || RAY_IS_ERR(last)) return last ? last : ray_error("oom", NULL);
+        if (c->late && late_runtime_form(last, 0)) return last;
         ray_t* out = hoist_do_inner(last, c, depth + 1, aggregate);
         ray_release(last);
         return out;

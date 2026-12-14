@@ -395,3 +395,23 @@ effect -- 1
 (set hits 0)
 (select {r: v my: {X: [1 2]} c: (+ 0 (do (let seed (count my.X)) (if (== 1 0) (let edgef +) 0) (+ (first (edgef (do (set hits (+ hits 1)) 0) my.X)) (do (set hits (* hits 10)) 0)))) from: T})
 hits -- 10
+(set T (table [my.X v] (list [0Nl 7 8] [1 2 3])))
+(set edgef +)
+(set hits 0)
+(select {r: v my: {X: [1 2]} c: (+ 0 (do (let seed (count my.X)) (if (== 1 0) (let edgef +) 0) (first (edgef (* 0 (set hits (+ hits 1))) (do (set hits (* hits 10)) my.X))))) from: T})
+hits -- 10
+(set T (table [my.X v] (list [0Nl 7 8] [1 2 3])))
+(set edgef +)
+(set hits 0)
+(select {r: v my: {X: [1 2]} c: (+ 0 (do (let seed (count my.X)) (at (list (let edgef and) (first (edgef false (do (set hits 1) my.X))) 0) 2))) from: T})
+hits -- 0
+(set T (table [my.X v] (list [0Nl 7 8] [1 2 3])))
+(set edgef +)
+(set hits 0)
+(select {r: v my: {X: [1 2]} c: (+ 0 (do (let seed (count my.X)) (+ (at (list (let edgef and) 0) 1) (first (edgef (== 1 0) (do (set hits (+ hits 1)) my.X)))))) from: T})
+hits -- 0
+(set T (table [my.X v] (list [0Nl 7 8] [1 2 3])))
+(set edgef +)
+(set hits 0)
+(select {r: v my: {X: [1 2]} c: (+ 0 (do (let seed (count my.X)) (+ (first (if (do (set hits (+ hits 1)) (> my.X 1)) my.X 0)) (do (set hits (* hits 10)) 0)))) from: T})
+hits -- 10
