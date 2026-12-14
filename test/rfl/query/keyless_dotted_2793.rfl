@@ -529,3 +529,22 @@ tailhits -- 1
 (at (select {r: v my: {X: [1 2]} c: (+ (do (let seed (count my.X)) (if (== 1 0) (let edgef +) 0) (if (do (set hits 1) (> v 9)) (first (edgef (do (set hits (+ hits 1)) 0) my.X)) 0)) (if (do (set + -) (> v 1)) 10 20)) from: T}) 'c) -- [20 10 10]
 hits -- 2
 (set + savedplus)
+;; Only the selected scalar arm contributes an exact column. Resolve a mutable reducer after the preceding effects.
+(set T (table [my.X v] (list [11 22 33] [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let k (first (if (count my.X) [0Nl 7 8] my.X))) k)) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(set T (table [my.X v] (list [11 22 33] [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let k (last (if (count my.X) [7 8 0Nl] my.X))) k)) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(set T (table [my.X v] (list [0Nl 22 33] [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let k (first (if 0 [0Nl 7 8] my.X))) k)) from: T}) 'c) -- [22 22 22]
+(set T (table [my.X v] (list [11 22 33] [1 2 3])))
+(set edge2793 first)
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let seed (count my.X)) (set edge2793 count) (edge2793 my.X))) from: T}) 'c) -- [3 3 3]
+(set T (table [my.X v] (list [0Nl 22 33] [1 2 3])))
+(set edge2793 first)
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let seed (count my.X)) (if 0 (set edge2793 count) 0) (edge2793 my.X))) from: T}) 'c) -- [22 22 22]
+(set T (table [my.X v] (list [11 22 0Nl] [1 2 3])))
+(set edge2793 last)
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let seed (count my.X)) (if 0 (set edge2793 count) 0) (edge2793 my.X))) from: T}) 'c) -- [22 22 22]
+(set T (table [my.X v] (list [0Nl 22 33] [1 2 3])))
+(set edge2793 first)
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let seed (count my.X)) ((fn [x] x) 0) (edge2793 my.X))) from: T}) 'c) -- [22 22 22]

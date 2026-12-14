@@ -21590,6 +21590,12 @@ static ray_t* last_skip_fn(ray_t* x)  { return edge_skip(x, true); }
 /* Only a vector predicate feeding this edge contributes rows. A nested
  * condition in a helper computing a scalar predicate must not count. */
 static _Thread_local bool g_edge_mask;
+static ray_t* edge_arm(ray_t** args, int64_t n) {
+    if (n != 1) return ray_error("length", NULL);
+    ray_t* x = ray_eval(args[0]);
+    g_edge_mask = true;
+    return x;
+}
 static ray_t* edge_predicate(ray_t** args, int64_t n) {
     if (n != 1) return ray_error("length", NULL);
     bool saved = g_edge_mask;
@@ -57157,14 +57163,15 @@ typedef struct { keyless_alias_path_t* paths; int64_t index, len; } keyless_cond
 static ray_t* keyless_cond_arg(ray_t* e, void* ctx) {
     keyless_cond_t* args = ctx;
     int64_t i = args->index++;
-    if (!(i & 1) || i == args->len - 1) return keyless_alias_paths(e, args->paths);
+    bool arm = !(i & 1) || i == args->len - 1;
     keyless_alias_path_t condition = *args->paths;
     condition.conditional_read = false;
     condition.exact_read = false;
     ray_t* mapped = keyless_alias_paths(e, &condition);
     if ((!condition.exact_read && !condition.conditional_read) || !mapped || RAY_IS_ERR(mapped)) return mapped;
     args->paths->conditional_read = true;
-    ray_t* fn = ray_fn_core_vary("predicate", RAY_FN_SPECIAL_FORM, edge_predicate);
+    if (arm && !condition.exact_read) return mapped;
+    ray_t* fn = ray_fn_core_vary("predicate", RAY_FN_SPECIAL_FORM, arm ? edge_arm : edge_predicate);
     if (!fn || RAY_IS_ERR(fn)) { ray_release(mapped); return fn; }
     ray_t* call = ray_list_new(2);
     if (!call || RAY_IS_ERR(call)) { ray_release(fn); ray_release(mapped); return call; }
@@ -57186,7 +57193,20 @@ static ray_t* keyless_box_scope(ray_t** args, int64_t n) {
  * rows as cells; only non-boxing heads can propagate them to first/last. */
 static ray_t* keyless_edge_call(ray_t** args, int64_t n, bool exact) {
     if (n != 2 || !args[0] || args[0]->type != -RAY_SYM) return ray_error("type", NULL);
-    bool boxed = query_lead_fn_is(ray_env_get_head(args[0]->i64), (const void*)ray_list_fn);
+    ray_t* head = ray_env_get_head(args[0]->i64);
+    bool boxed = query_lead_fn_is(head, (const void*)ray_list_fn);
+    if (head && head->type == RAY_UNARY && args[1] && args[1]->type == RAY_LIST && args[1]->len == 2) {
+        bool last = (uintptr_t)head->i64 == (uintptr_t)ray_last_fn;
+        if (last || (uintptr_t)head->i64 == (uintptr_t)ray_first_fn) {
+            ray_t** call = ray_data(args[1]);
+            if (!exact) return conditional_edge(call + 1, 1, last);
+            ray_t* x = ray_eval(call[1]);
+            if (!x || RAY_IS_ERR(x)) return x;
+            ray_t* out = edge_skip(x, last);
+            ray_release(x);
+            return out;
+        }
+    }
     bool saved = g_edge_mask;
     ray_t* value = ray_eval(args[1]);
     g_edge_mask = saved || (!boxed && (exact || g_edge_mask));
@@ -57318,7 +57338,8 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
     if ((!inner.exact_read && !inner.conditional_read) || !mapped || RAY_IS_ERR(mapped)) return mapped;
     /* A list boxes its inputs as cells, not as output rows. */
     if (c->inside_do && h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) &&
-        body_lets_name(c->source, h->i64, 0) && !bind) {
+        !bind && (body_lets_name(c->source, h->i64, 0) ||
+                  (e->len == 2 && if_arm_sets(c->source, h->i64, 0)))) {
         c->conditional_read = true;
         ray_t* fn = ray_fn_core_vary("do", RAY_FN_SPECIAL_FORM, inner.exact_read ? keyless_edge_exact : keyless_edge_cond);
         ray_t* call = fn && !RAY_IS_ERR(fn) ? ray_list_new(3) : fn;
