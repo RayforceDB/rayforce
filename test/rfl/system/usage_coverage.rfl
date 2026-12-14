@@ -33,3 +33,6 @@
 (try (.json.parse 5) (fn [e] (at e 'usage))) -- "(.json.parse <text: str or str vector> [<limits: dict>])"
 (try (.time.timer.del "x") (fn [e] (at e 'usage))) -- "(.time.timer.del <id: i64>)"
 (at (.repl.signature 'println) 'usage) -- "(println <x: any>...) or (println <template: str, each % marks a value> <value: any>...)"
+;; insert's line names its three-argument forms too
+(at (.repl.signature 'insert) 'usage) -- "(insert <target: a table, list or vector, or the quoted name of one> <value: row or values>) or (insert <target: list or vector, or the quoted name of one> <index: i64 atom or I64 vector> <value: any>) or (insert <target: parted table, or the quoted name of one> <partition-key: atom> <rows: list, table or dict>)"
+(try (insert (table ['a] (list [1])) 1 2) (fn [e] (at e 'usage))) -- (at (.repl.signature 'insert) 'usage)

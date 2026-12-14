@@ -1,0 +1,145 @@
+;; @also-unfused
+;; A value held by a name is planned as a constant; the planner must answer
+;; with it what the builtin answers, as the evaluator does for the same
+;; value computed by a call (#1973).
+(set t (table [s k n dd f b u f3 sp] (list (list "x" "" "y") ['a 'b 'a] [1 2 3] [2024.01.01 2024.01.02 2024.01.03] [1.5 2.5 3.5] [true false true] (as 'U8 [1 2 3]) (as 'F32 [1.5 2.5 3.5]) [1D 2D 3D])))
+(set N (at t 'n))
+(set sa "a") (set sy 'a) (set dt 2024.01.01)
+
+;; xbar buckets a number by a number, a temporal value by an integer or a
+;; temporal: any other pair is the builtin's type error, written or named;
+;; it was lowered as x - (x % b) over the stored ids or day counts
+(select {r: (xbar n sy) from: t}) !- type
+(select {r: (xbar n dt) from: t}) !- type
+(select {r: (xbar n 'a) from: t}) !- type
+(select {r: (xbar n 2024.01.01) from: t}) !- type
+(select {r: (xbar k 2) from: t}) !- type
+(select {r: (xbar b sy) from: t}) !- type
+(select {r: (xbar u dt) from: t}) !- type
+(select {r: (xbar f3 sy) from: t}) !- type
+(select {from: t where: (> (xbar n sy) 0)}) !- type
+(at (try (select {r: (xbar n dt) from: t}) (fn [e] e)) 'msg) -- "xbar: unsupported operand types, got i64 and date"
+(at (try (select {r: (xbar u dt) from: t}) (fn [e] e)) 'msg) -- "xbar: unsupported operand types, got u8 and date"
+(select {r: (xbar n sa) from: t}) !- type
+;; controls, the same before the fix: the builtin itself, a float bucket
+;; on a date, a TIMESPAN value or bucket, and the pairs xbar takes (BOOL,
+;; U8, F32 values and buckets included)
+(xbar N sy) !- type
+(select {r: (xbar dd 1.5) from: t}) !- type
+(at (select {r: (xbar sp 1) from: t}) 'r) -- (xbar (at t 'sp) 1)
+(at (select {r: (xbar dd 1D) from: t}) 'r) -- (xbar (at t 'dd) 1D)
+(at (select {r: (xbar n 2) from: t}) 'r) -- [0 2 2]
+(at (select {r: (xbar f 1) from: t}) 'r) -- [1.0 2.0 3.0]
+(at (select {r: (xbar b 2) from: t}) 'r) -- (xbar (at t 'b) 2)
+(at (select {r: (xbar u 2) from: t}) 'r) -- (xbar (at t 'u) 2)
+(at (select {r: (xbar f3 2) from: t}) 'r) -- (xbar (at t 'f3) 2)
+(at (select {r: (xbar n (as 'F32 1.5)) from: t}) 'r) -- [0.0 1.5 3.0]
+(at (select {r: (xbar n (as 'U8 2)) from: t}) 'r) -- [0 2 2]
+(at (select {r: (xbar dd 2) from: t}) 'r) -- (xbar (at t 'dd) 2)
+(at (select {r: (xbar dd dt) from: t}) 'r) -- (xbar (at t 'dd) dt)
+
+;; a partition key: its values, DATE for a date key, bucketed as a column
+;; of them; the key's wrapper was read as no type, and a date key gave day
+;; counts (8766) in an output and as a by: key.  These lines pin the
+;; answer, which the type pair check and the key's value type give
+;; together; that the planner lowers them is not visible here
+(set R (format "/tmp/rfl_name_bound_xbar_1973_%" (get (.sys.info) 'pid)))
+(.sys.exec (format "rm -rf %" R)) -- 0
+(set mk (fn [k] (table [n] (list (+ k [1 2 3])))))
+(.db.splayed.set (format "%/d/2024.01.01/t/" R) (mk 0) (format "%/d/.sym" R))
+(.db.splayed.set (format "%/d/2024.01.02/t/" R) (mk 10) (format "%/d/.sym" R))
+(.db.splayed.set (format "%/d/2024.01.09/t/" R) (mk 20) (format "%/d/.sym" R))
+(.db.splayed.set (format "%/i/1/t/" R) (mk 0) (format "%/i/.sym" R))
+(.db.splayed.set (format "%/i/2/t/" R) (mk 10) (format "%/i/.sym" R))
+(.db.splayed.set (format "%/i/9/t/" R) (mk 20) (format "%/i/.sym" R))
+(set P (.db.parted.get (format "%/d/" R) 't))
+(set I (.db.parted.get (format "%/i/" R) 't))
+(set FP (table [date n] (list [2024.01.01 2024.01.01 2024.01.01 2024.01.02 2024.01.02 2024.01.02 2024.01.09 2024.01.09 2024.01.09] [1 2 3 11 12 13 21 22 23])))
+(set FI (table [part n] (list [1 1 1 2 2 2 9 9 9] [1 2 3 11 12 13 21 22 23])))
+;; every bucket type, in an output, a by: dict, a bare by:, a where: and a
+;; by: of two keys, answers as over the same rows in a flat table; a
+;; narrow bucket (I16, U8, BOOL) gave garbage dates, or U8 and BOOL cells
+;; on an integer key, and goes to the evaluator.  On the integer key an
+;; I64, I32, I16 or float bucket answered so before: those lines are
+;; controls.
+(value (select {r: (xbar date 2) from: P})) -- (value (select {r: (xbar date 2) from: FP}))
+(value (select {c: (count n) by: {r: (xbar date 2)} from: P})) -- (value (select {c: (count n) by: {r: (xbar date 2)} from: FP}))
+(value (select {c: (count n) by: (xbar date 2) from: P})) -- (value (select {c: (count n) by: (xbar date 2) from: FP}))
+(at (select {from: P where: (== (xbar date 2) date)}) 'n) -- (at (select {from: FP where: (== (xbar date 2) date)}) 'n)
+(value (select {c: (count n) by: {r: (xbar date 2) m: (> n 5)} from: P})) -- (value (select {c: (count n) by: {r: (xbar date 2) m: (> n 5)} from: FP}))
+(value (select {r: (xbar date 7) from: P})) -- (value (select {r: (xbar date 7) from: FP}))
+(value (select {c: (count n) by: {r: (xbar date 7)} from: P})) -- (value (select {c: (count n) by: {r: (xbar date 7)} from: FP}))
+(value (select {c: (count n) by: (xbar date 7) from: P})) -- (value (select {c: (count n) by: (xbar date 7) from: FP}))
+(at (select {from: P where: (== (xbar date 7) date)}) 'n) -- (at (select {from: FP where: (== (xbar date 7) date)}) 'n)
+(value (select {c: (count n) by: {r: (xbar date 7) m: (> n 5)} from: P})) -- (value (select {c: (count n) by: {r: (xbar date 7) m: (> n 5)} from: FP}))
+(value (select {r: (xbar date (as 'I32 7)) from: P})) -- (value (select {r: (xbar date (as 'I32 7)) from: FP}))
+(value (select {c: (count n) by: {r: (xbar date (as 'I32 7))} from: P})) -- (value (select {c: (count n) by: {r: (xbar date (as 'I32 7))} from: FP}))
+(value (select {c: (count n) by: (xbar date (as 'I32 7)) from: P})) -- (value (select {c: (count n) by: (xbar date (as 'I32 7)) from: FP}))
+(at (select {from: P where: (== (xbar date (as 'I32 7)) date)}) 'n) -- (at (select {from: FP where: (== (xbar date (as 'I32 7)) date)}) 'n)
+(value (select {c: (count n) by: {r: (xbar date (as 'I32 7)) m: (> n 5)} from: P})) -- (value (select {c: (count n) by: {r: (xbar date (as 'I32 7)) m: (> n 5)} from: FP}))
+(value (select {r: (xbar date (as 'I16 7)) from: P})) -- (value (select {r: (xbar date (as 'I16 7)) from: FP}))
+(value (select {c: (count n) by: {r: (xbar date (as 'I16 7))} from: P})) -- (value (select {c: (count n) by: {r: (xbar date (as 'I16 7))} from: FP}))
+(value (select {c: (count n) by: (xbar date (as 'I16 7)) from: P})) -- (value (select {c: (count n) by: (xbar date (as 'I16 7)) from: FP}))
+(at (select {from: P where: (== (xbar date (as 'I16 7)) date)}) 'n) -- (at (select {from: FP where: (== (xbar date (as 'I16 7)) date)}) 'n)
+(value (select {c: (count n) by: {r: (xbar date (as 'I16 7)) m: (> n 5)} from: P})) -- (value (select {c: (count n) by: {r: (xbar date (as 'I16 7)) m: (> n 5)} from: FP}))
+(value (select {r: (xbar date (as 'U8 7)) from: P})) -- (value (select {r: (xbar date (as 'U8 7)) from: FP}))
+(value (select {c: (count n) by: {r: (xbar date (as 'U8 7))} from: P})) -- (value (select {c: (count n) by: {r: (xbar date (as 'U8 7))} from: FP}))
+(value (select {c: (count n) by: (xbar date (as 'U8 7)) from: P})) -- (value (select {c: (count n) by: (xbar date (as 'U8 7)) from: FP}))
+(at (select {from: P where: (== (xbar date (as 'U8 7)) date)}) 'n) -- (at (select {from: FP where: (== (xbar date (as 'U8 7)) date)}) 'n)
+(value (select {c: (count n) by: {r: (xbar date (as 'U8 7)) m: (> n 5)} from: P})) -- (value (select {c: (count n) by: {r: (xbar date (as 'U8 7)) m: (> n 5)} from: FP}))
+(value (select {r: (xbar date true) from: P})) -- (value (select {r: (xbar date true) from: FP}))
+(value (select {c: (count n) by: {r: (xbar date true)} from: P})) -- (value (select {c: (count n) by: {r: (xbar date true)} from: FP}))
+(value (select {c: (count n) by: (xbar date true) from: P})) -- (value (select {c: (count n) by: (xbar date true) from: FP}))
+(at (select {from: P where: (== (xbar date true) date)}) 'n) -- (at (select {from: FP where: (== (xbar date true) date)}) 'n)
+(value (select {c: (count n) by: {r: (xbar date true) m: (> n 5)} from: P})) -- (value (select {c: (count n) by: {r: (xbar date true) m: (> n 5)} from: FP}))
+(value (select {r: (xbar date (as 'F32 2.5)) from: P})) !- type
+(value (select {c: (count n) by: {r: (xbar date (as 'F32 2.5))} from: P})) !- type
+(value (select {c: (count n) by: (xbar date (as 'F32 2.5)) from: P})) !- type
+(at (select {from: P where: (== (xbar date (as 'F32 2.5)) date)}) 'n) !- type
+(value (select {c: (count n) by: {r: (xbar date (as 'F32 2.5)) m: (> n 5)} from: P})) !- type
+(value (select {r: (xbar date 2.5) from: P})) !- type
+(value (select {c: (count n) by: {r: (xbar date 2.5)} from: P})) !- type
+(value (select {c: (count n) by: (xbar date 2.5) from: P})) !- type
+(at (select {from: P where: (== (xbar date 2.5) date)}) 'n) !- type
+(value (select {c: (count n) by: {r: (xbar date 2.5) m: (> n 5)} from: P})) !- type
+(value (select {r: (xbar part 2) from: I})) -- (value (select {r: (xbar part 2) from: FI}))
+(value (select {c: (count n) by: {r: (xbar part 2)} from: I})) -- (value (select {c: (count n) by: {r: (xbar part 2)} from: FI}))
+(value (select {c: (count n) by: (xbar part 2) from: I})) -- (value (select {c: (count n) by: (xbar part 2) from: FI}))
+(at (select {from: I where: (== (xbar part 2) part)}) 'n) -- (at (select {from: FI where: (== (xbar part 2) part)}) 'n)
+(value (select {c: (count n) by: {r: (xbar part 2) m: (> n 5)} from: I})) -- (value (select {c: (count n) by: {r: (xbar part 2) m: (> n 5)} from: FI}))
+(value (select {r: (xbar part 7) from: I})) -- (value (select {r: (xbar part 7) from: FI}))
+(value (select {c: (count n) by: {r: (xbar part 7)} from: I})) -- (value (select {c: (count n) by: {r: (xbar part 7)} from: FI}))
+(value (select {c: (count n) by: (xbar part 7) from: I})) -- (value (select {c: (count n) by: (xbar part 7) from: FI}))
+(at (select {from: I where: (== (xbar part 7) part)}) 'n) -- (at (select {from: FI where: (== (xbar part 7) part)}) 'n)
+(value (select {c: (count n) by: {r: (xbar part 7) m: (> n 5)} from: I})) -- (value (select {c: (count n) by: {r: (xbar part 7) m: (> n 5)} from: FI}))
+(value (select {r: (xbar part (as 'I32 7)) from: I})) -- (value (select {r: (xbar part (as 'I32 7)) from: FI}))
+(value (select {c: (count n) by: {r: (xbar part (as 'I32 7))} from: I})) -- (value (select {c: (count n) by: {r: (xbar part (as 'I32 7))} from: FI}))
+(value (select {c: (count n) by: (xbar part (as 'I32 7)) from: I})) -- (value (select {c: (count n) by: (xbar part (as 'I32 7)) from: FI}))
+(at (select {from: I where: (== (xbar part (as 'I32 7)) part)}) 'n) -- (at (select {from: FI where: (== (xbar part (as 'I32 7)) part)}) 'n)
+(value (select {c: (count n) by: {r: (xbar part (as 'I32 7)) m: (> n 5)} from: I})) -- (value (select {c: (count n) by: {r: (xbar part (as 'I32 7)) m: (> n 5)} from: FI}))
+(value (select {r: (xbar part (as 'I16 7)) from: I})) -- (value (select {r: (xbar part (as 'I16 7)) from: FI}))
+(value (select {c: (count n) by: {r: (xbar part (as 'I16 7))} from: I})) -- (value (select {c: (count n) by: {r: (xbar part (as 'I16 7))} from: FI}))
+(value (select {c: (count n) by: (xbar part (as 'I16 7)) from: I})) -- (value (select {c: (count n) by: (xbar part (as 'I16 7)) from: FI}))
+(at (select {from: I where: (== (xbar part (as 'I16 7)) part)}) 'n) -- (at (select {from: FI where: (== (xbar part (as 'I16 7)) part)}) 'n)
+(value (select {c: (count n) by: {r: (xbar part (as 'I16 7)) m: (> n 5)} from: I})) -- (value (select {c: (count n) by: {r: (xbar part (as 'I16 7)) m: (> n 5)} from: FI}))
+(value (select {r: (xbar part (as 'U8 7)) from: I})) -- (value (select {r: (xbar part (as 'U8 7)) from: FI}))
+(value (select {c: (count n) by: {r: (xbar part (as 'U8 7))} from: I})) -- (value (select {c: (count n) by: {r: (xbar part (as 'U8 7))} from: FI}))
+(value (select {c: (count n) by: (xbar part (as 'U8 7)) from: I})) -- (value (select {c: (count n) by: (xbar part (as 'U8 7)) from: FI}))
+(at (select {from: I where: (== (xbar part (as 'U8 7)) part)}) 'n) -- (at (select {from: FI where: (== (xbar part (as 'U8 7)) part)}) 'n)
+(value (select {c: (count n) by: {r: (xbar part (as 'U8 7)) m: (> n 5)} from: I})) -- (value (select {c: (count n) by: {r: (xbar part (as 'U8 7)) m: (> n 5)} from: FI}))
+(value (select {r: (xbar part true) from: I})) -- (value (select {r: (xbar part true) from: FI}))
+(value (select {c: (count n) by: {r: (xbar part true)} from: I})) -- (value (select {c: (count n) by: {r: (xbar part true)} from: FI}))
+(value (select {c: (count n) by: (xbar part true) from: I})) -- (value (select {c: (count n) by: (xbar part true) from: FI}))
+(at (select {from: I where: (== (xbar part true) part)}) 'n) -- (at (select {from: FI where: (== (xbar part true) part)}) 'n)
+(value (select {c: (count n) by: {r: (xbar part true) m: (> n 5)} from: I})) -- (value (select {c: (count n) by: {r: (xbar part true) m: (> n 5)} from: FI}))
+(value (select {r: (xbar part (as 'F32 2.5)) from: I})) -- (value (select {r: (xbar part (as 'F32 2.5)) from: FI}))
+(value (select {c: (count n) by: {r: (xbar part (as 'F32 2.5))} from: I})) -- (value (select {c: (count n) by: {r: (xbar part (as 'F32 2.5))} from: FI}))
+(value (select {c: (count n) by: (xbar part (as 'F32 2.5)) from: I})) -- (value (select {c: (count n) by: (xbar part (as 'F32 2.5)) from: FI}))
+(at (select {from: I where: (== (xbar part (as 'F32 2.5)) part)}) 'n) -- (at (select {from: FI where: (== (xbar part (as 'F32 2.5)) part)}) 'n)
+(value (select {c: (count n) by: {r: (xbar part (as 'F32 2.5)) m: (> n 5)} from: I})) -- (value (select {c: (count n) by: {r: (xbar part (as 'F32 2.5)) m: (> n 5)} from: FI}))
+(value (select {r: (xbar part 2.5) from: I})) -- (value (select {r: (xbar part 2.5) from: FI}))
+(value (select {c: (count n) by: {r: (xbar part 2.5)} from: I})) -- (value (select {c: (count n) by: {r: (xbar part 2.5)} from: FI}))
+(value (select {c: (count n) by: (xbar part 2.5) from: I})) -- (value (select {c: (count n) by: (xbar part 2.5) from: FI}))
+(at (select {from: I where: (== (xbar part 2.5) part)}) 'n) -- (at (select {from: FI where: (== (xbar part 2.5) part)}) 'n)
+(value (select {c: (count n) by: {r: (xbar part 2.5) m: (> n 5)} from: I})) -- (value (select {c: (count n) by: {r: (xbar part 2.5) m: (> n 5)} from: FI}))
+(.sys.exec (format "rm -rf %" R)) -- 0

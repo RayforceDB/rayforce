@@ -48,9 +48,12 @@
 (at P2 'k) -- ['p 'q 'r 'q]
 
 ;; Still refused: the same file changed in place other than by an append
-;; (same inode), and a replacement that is not a symbol file.
+;; (same inode), and a replacement that is not a symbol file.  The in-place
+;; change keeps the size, and when it lands in the clock tick of the write
+;; above, mtime and ctime come out unchanged too, so the stamp is moved off
+;; that tick explicitly.
 (set P3 (.db.parted.get R 't))
-(.sys.exec (format "printf 'XX' | dd of=%/.sym bs=1 seek=24 conv=notrunc 2>/dev/null" R)) -- 0
+(.sys.exec (format "printf 'XX' | dd of=%/.sym bs=1 seek=24 conv=notrunc 2>/dev/null && touch -t 200001010000 %/.sym" R R)) -- 0
 (.db.parted.get R 't) !- corrupt
 (set P3 0)
 (set P1 0)

@@ -1,0 +1,89 @@
+;; #2591: a named helper reading a member through a dotted name answers as
+;; its at spelling and its direct call whatever the select's other outputs
+;; do: its value is the column, not one cell repeated in each row.
+(set t (table [v k] (list [1 2 3 4] ['a 'b 'a 'b])))
+(set T2 (table [b] (list [5 6 7 8])))
+(set D {b: [5 6 7 8] s: 5})
+(set N {x: {b: [5 6 7 8]}})
+(set hb (fn [zz] (+ zz T2.b)))
+(set hba (fn [zz] (+ zz (at T2 'b))))
+(at (select {r: (hb v) from: t}) 'r) -- [6 8 10 12]
+(at (select {a: (set zz9 1) r: (hb v) from: t}) 'r) -- [6 8 10 12]
+(at (select {a: (set zz9 1) r: (hba v) from: t}) 'r) -- [6 8 10 12]
+(at (select {r: (hb v) a: (set zz9 1) from: t}) 'r) -- [6 8 10 12]
+(at (select {a: (set zz9 1) r: (hb v) from: t}) 'r) -- (hb [1 2 3 4])
+(at (select {a: v r: (hb v) from: t}) 'r) -- [6 8 10 12]
+(at (select {a: (set zz9 1) r: (hb v) s: (sum v) from: t}) 'r) -- [6 8 10 12]
+
+;; the effect runs before the helper reads the member, as for the at
+(at (select {a: (set T2 {b: 100}) r: (hb v) from: t}) 'r) -- [101 102 103 104]
+(set T2 (table [b] (list [5 6 7 8])))
+(at (select {a: (set T2 {b: 100}) r: (hba v) from: t}) 'r) -- [101 102 103 104]
+(set T2 (table [b] (list [5 6 7 8])))
+(at (select {r: (hb v) a: (set T2 {b: 100}) from: t}) 'r) -- [6 8 10 12]
+(set T2 (table [b] (list [5 6 7 8])))
+
+;; through a let, a nested member, an atom member, a let of the member, a
+;; do, and a helper that reads it
+(set hq (fn [zz] (let q T2) (+ zz q.b)))
+(set hn (fn [zz] (+ zz N.x.b)))
+(set hs (fn [zz] (+ zz D.s)))
+(set hw (fn [zz] (let w T2.b) (+ zz w)))
+(set hd (fn [zz] (do 1 (- T2.b zz))))
+(set hm (fn [] T2.b))
+(set ho (fn [zz] (+ zz (hm))))
+(at (select {a: (set zz9 1) r: (hq v) from: t}) 'r) -- [6 8 10 12]
+(at (select {a: (set zz9 1) r: (hn v) from: t}) 'r) -- [6 8 10 12]
+(at (select {a: (set zz9 1) r: (hs v) from: t}) 'r) -- [6 7 8 9]
+(at (select {a: (set zz9 1) r: (hw v) from: t}) 'r) -- [6 8 10 12]
+(at (select {a: (set zz9 1) r: (hd v) from: t}) 'r) -- [4 4 4 4]
+(at (select {a: (set zz9 1) r: (ho v) from: t}) 'r) -- [6 8 10 12]
+
+;; a where: keeps the rows the helper is given
+(at (select {a: (set zz9 1) r: (hb v) from: t where: (> v 0)}) 'r) -- [6 8 10 12]
+(at (select {a: v r: (hs v) from: t where: (> v 1)}) 'r) -- [7 8 9]
+(select {a: v r: (hb v) from: t where: (> v 1)}) !- length
+(select {a: v r: (hba v) from: t where: (> v 1)}) !- length
+
+;; an enlist of an atom member: the value in each row, as its at spelling
+(set he (fn [zz] (enlist D.s)))
+(set hea (fn [zz] (enlist (at D 's))))
+(at (select {a: (set zz9 1) r: (he v) from: t}) 'r) -- [5 5 5 5]
+(at (select {a: (set zz9 1) r: (he v) from: t}) 'r) -- (at (select {a: (set zz9 1) r: (hea v) from: t}) 'r)
+;; given a constant, alone: one row, as its at spelling and direct call
+(count (select {r: (he 1) from: t})) -- 1
+(at (select {r: (he 1) from: t}) 'r) -- (at (select {r: (hea 1) from: t}) 'r)
+(at (select {r: (he 1) from: t}) 'r) -- (list (he 1))
+;; given a constant, or inside another call, beside a row output: length,
+;; as its at spelling
+(select {a: v r: (he 1) from: t}) !- length
+(select {a: v r: (hea 1) from: t}) !- length
+(select {a: v r: (+ 1 (he v)) from: t}) !- length
+(select {a: v r: (+ 1 (hea v)) from: t}) !- length
+
+;; written in place, as named
+(at (select {a: (set zz9 1) r: ((fn [zz] (let w T2.b) (+ zz w)) v) from: t}) 'r) -- [6 8 10 12]
+(at (select {a: (set zz9 1) r: ((fn [zz] (let q T2) (+ zz q.b)) v) from: t}) 'r) -- [6 8 10 12]
+
+;; the test of an if, true in some rows
+(set N2 {s: 2})
+(set hc (fn [zz] (> zz N2.s)))
+(set hca (fn [zz] (> zz (at N2 's))))
+(at (select {a: v r: (if (hc v) 1 0) from: t}) 'r) -- (at (select {a: v r: (if (hca v) 1 0) from: t}) 'r)
+(at (select {a: v r: (if (hc v) 1 0) from: t}) 'r) -- [0 0 1 1]
+
+;; a member named like a column of the from: table, and a column of the
+;; from: table itself read through its name
+(set D2 {v: 10 s: 5})
+(set hv (fn [zz] (+ zz D2.v)))
+(set hva (fn [zz] (+ zz (at D2 'v))))
+(at (select {a: (set zz9 1) r: (hv v) from: t}) 'r) -- (at (select {a: (set zz9 1) r: (hva v) from: t}) 'r)
+(at (select {a: (set zz9 1) r: (hv v) from: t}) 'r) -- (hv [1 2 3 4])
+(set ht (fn [zz] (+ zz t.v)))
+(set hta (fn [zz] (+ zz (at t 'v))))
+(at (select {a: (set zz9 1) r: (ht v) from: t}) 'r) -- (at (select {a: (set zz9 1) r: (hta v) from: t}) 'r)
+(at (select {a: (set zz9 1) r: (ht v) from: t}) 'r) -- (ht [1 2 3 4])
+
+;; update and by: as before
+(at (update {a: (set zz9 1) r: (hb v) from: t}) 'r) -- [6 8 10 12]
+(at (select {a: (set zz9 1) r: (hs v) from: t by: k}) 'r) -- (list [6 8] [7 9])

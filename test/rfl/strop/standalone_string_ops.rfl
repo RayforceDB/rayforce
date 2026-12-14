@@ -64,11 +64,13 @@
 (at (update {y: (replace "abcabc" "b" "x") from: TsL}) 'y) -- ["axcaxc" "axcaxc" "axcaxc" "axcaxc"]
 ;; concat reads a symbol literal or scalar's text: only SYM vectors were read,
 ;; so (concat 'ab 'cd) in a query came back null and (concat (first s) "x")
-;; dropped the symbol.
-(at (select {y: (concat 'ab 'cd) z: x from: TsL}) 'y) -- ['abcd 'abcd 'abcd 'abcd]
-(at (select {y: (concat (first s) "x") z: x from: TsL}) 'y) -- ['abx 'abx 'abx 'abx]
-(at (select {y: (concat s 'zz) from: TsL}) 'y) -- ['abzz 'cdzz 'efzz 'ghzz]
-(at (select {y: (concat t 'q) from: TsL}) 'y) -- ["abq" "cdq" "efq" "ghq"]
+;; dropped the symbol.  A symbol operand now makes it the direct call
+;; (#2051): two scalars are a two-item value beside four rows, a symbol
+;; column takes the symbol appended, and a string column refuses it.
+(at (select {y: (concat 'ab 'cd) z: x from: TsL}) 'y) !- length
+(at (select {y: (concat (first s) "x") z: x from: TsL}) 'y) !- length
+(at (select {y: (concat s 'zz) from: TsL}) 'y) -- ['ab 'cd 'ef 'gh 'zz]
+(at (select {y: (concat t 'q) from: TsL}) 'y) !- type
 
 ;; A SYM vector long enough for the pool (above RAY_PARALLEL_THRESHOLD):
 ;; str-find resolves its strings in parallel, substr at scalar bounds cuts

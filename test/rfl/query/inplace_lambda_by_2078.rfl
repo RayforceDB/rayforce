@@ -1,0 +1,52 @@
+;; Under by:, a lambda written in place that reads a column, through an
+;; argument or its body, reads the group's rows, as the same lambda bound
+;; to a name and the body written inline do (#2078).  It read the whole
+;; column in every group.
+
+(set t (table [g v f s] (list ['a 'b 'a 'c] [1 2 3 4] [1.5 2.5 3.5 4.5] ['p 'q 'p 'r])))
+(set h (fn [x] (concat x 9)))
+(set h2 (fn [x y] (concat x y)))
+
+(at (select {r: ((fn [x] (concat x 9)) v) from: t by: g}) 'r) -- (list [1 3 9] [2 9] [4 9])
+(at (select {r: ((fn [x] (concat x 9)) v) from: t by: g}) 'r) -- (at (select {r: (concat v 9) from: t by: g}) 'r)
+(at (select {r: ((fn [x] (concat x 9)) v) from: t by: g}) 'r) -- (at (select {r: (h v) from: t by: g}) 'r)
+(at (select {r: ((fn [x y] (concat x y)) v v) from: t by: g}) 'r) -- (at (select {r: (h2 v v) from: t by: g}) 'r)
+(at (select {r: ((fn [x y] (concat x y)) v v) from: t by: g}) 'r) -- (list [1 3 1 3] [2 2] [4 4])
+(at (select {r: ((fn [x] (concat 9.0 x)) f) from: t by: s}) 'r) -- (list [9.0 1.5 3.5] [9.0 2.5] [9.0 4.5])
+
+;; beside an aggregate, and under a where:
+(at (select {r: ((fn [x] (concat x 9)) v) n: (count v) from: t by: g}) 'r) -- (list [1 3 9] [2 9] [4 9])
+(at (select {r: ((fn [x] (concat x 9)) v) from: t by: g where: (> v 1)}) 'r) -- (list [2 9] [3 9] [4 9])
+
+;; a body that reads a column of its own, or a global
+(set w 5)
+(set hv (fn [x] (concat x v)))
+(at (select {r: ((fn [x] (concat x v)) 1) from: t by: g}) 'r) -- (at (select {r: (hv 1) from: t by: g}) 'r)
+(at (select {r: ((fn [x] (+ x w)) v) from: t by: g}) 'r) -- (list [6 8] [7] [9])
+(set h0 (fn [] (concat v 9)))
+(at (select {r: ((fn [] (concat v 9))) from: t by: g}) 'r) -- (list [1 3 9] [2 9] [4 9])
+(at (select {r: ((fn [] (concat v 9))) from: t by: g}) 'r) -- (at (select {r: (h0) from: t by: g}) 'r)
+
+;; a value that is not row by row: per group, as the named helper
+(set k7 (fn [x] 7))
+(at (select {r: ((fn [x] 7) v) from: t by: g}) 'r) -- (at (select {r: (k7 v) from: t by: g}) 'r)
+(set tk (fn [x] (take x 1)))
+(at (select {r: ((fn [x] (take x 1)) v) from: t by: g}) 'r) -- (at (select {r: (tk v) from: t by: g}) 'r)
+
+;; bodies that were already per group keep their answers
+(at (select {r: ((fn [x] (sum x)) v) from: t by: g}) 'r) -- [4 2 4]
+(at (select {r: ((fn [x] (count x)) v) from: t by: g}) 'r) -- [2 1 1]
+(at (select {r: ((fn [x] (+ x 1)) v) from: t by: g}) 'r) -- (list [2 4] [3] [5])
+(at (select {r: ((fn [x] (reverse x)) v) from: t by: g}) 'r) -- (list [3 1] [2] [4])
+
+;; an effect in the body runs as often as the named helper's
+(set n 0)
+(set hx (fn [x] (set n (+ n 1)) (concat x 9)))
+(set c0 (do (select {r: (hx v) from: t by: g}) n))
+(set n 0)
+(at (select {r: ((fn [x] (set n (+ n 1)) (concat x 9)) v) from: t by: g}) 'r) -- (list [1 3 9] [2 9] [4 9])
+n -- c0
+;; an argument with an effect keeps dev's route: the effect runs once
+(set n 0)
+(at (select {r: ((fn [x] (concat x 9)) (do (set n (+ n 1)) v)) from: t by: g}) 'r) -- (list [1 2 3 4 9] [1 2 3 4 9] [1 2 3 4 9])
+n -- 1

@@ -1,0 +1,14 @@
+;; @requires: posix  (the server runs through a POSIX shell via .sys.exec)
+;; A query that read ilike as a value stored the query-only function in a
+;; global, and a journal snapshot holding that global failed to load (the
+;; serializer names a builtin by the global that holds it): every global in
+;; it was lost (#1970).  ilike is now reached only as a call head, so such
+;; a query binds nothing and the snapshot loads.
+(.sys.exec "rm -rf /tmp/rftest_ilike_snap; mkdir -p /tmp/rftest_ilike_snap; true") -- 0
+(write "/tmp/rftest_ilike_snap/a.rfl" "(set t (table [s n] (list (list \"Hello\" \"other\") [1 2])))\n(try (select {r: (do (set gg ilike) 1) from: t}) (fn [e] 0))\n(try (select {r: (do (set gm (map ilike (list \"a\") (list \"A\"))) 1) from: t}) (fn [e] 0))\n(set keep 42)\n(.log.snapshot)\n(exit 0)\n")
+(write "/tmp/rftest_ilike_snap/b.rfl" "(write \"/tmp/rftest_ilike_snap/out\" (format \"% % %\" keep (in 'gg (key (env 0))) (in 'gm (key (env 0)))))\n(exit 0)\n")
+(.sys.exec "./rayforce -l /tmp/rftest_ilike_snap/J /tmp/rftest_ilike_snap/a.rfl </dev/null >/dev/null 2>&1") -- 0
+(.sys.exec "./rayforce -l /tmp/rftest_ilike_snap/J /tmp/rftest_ilike_snap/b.rfl </dev/null >/tmp/rftest_ilike_snap/b.log 2>&1") -- 0
+(.sys.exec "grep -qx '42 false false' /tmp/rftest_ilike_snap/out") -- 0
+(.sys.exec "grep -q '0 errors' /tmp/rftest_ilike_snap/b.log") -- 0
+(.sys.exec "rm -rf /tmp/rftest_ilike_snap; true") -- 0

@@ -1,0 +1,19 @@
+;; update by: into an existing typed column keeps no group's result for a
+;; LIST that cannot follow (#2249): the column keeps its type, so only a
+;; new column needs each group's own values.  Groups of I64, then an F64
+;; group that promotes the column, then I64 groups again: the existing
+;; column's update peaks lower than the new column's, which keeps them.
+(set N 0)
+(set G (fn [k v] (do (set N (+ N 1)) (if (== (first k) 1) (* 1.5 v) v))))
+(set n 200000)
+(set t (table [k v p] (list (% (til n) 100) (til n) (take 0.0 n))))
+(set pe (at (.mem.ts (update {p: (G k v) from: t by: k})) 'peak-live-bytes))
+(set pn (at (.mem.ts (update {q: (G k v) from: t by: k})) 'peak-live-bytes))
+(< (+ pe (* 4 n)) pn) -- true
+;; the answers are as before
+(set u (update {p: (G k v) from: t by: k}))
+(type (at u 'p)) -- 'F64
+(at (at u 'p) 1) -- 1.5
+(at (at u 'p) 2) -- 2.0
+(at (at (update {q: (G k v) from: t by: k}) 'q) 101) -- 151.5
+N -- 400

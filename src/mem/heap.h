@@ -35,7 +35,9 @@
  * Pool base is derived in O(1): ptr & ~(pool_size - 1).
  *
  * Free-list prev/next overlay aux bytes 0-15 of ray_t (unused when free).
- * rc == 0 indicates a free block (replaces the old ray_blk_t.used flag).
+ * A free block has rc == 0 and the free type RAY_FREE_TYPE beside its
+ * order; rc == 0 alone is also a block another thread is releasing
+ * (heap_block_free in heap.c, #2133).
  *
  * Cross-thread free uses a foreign_blocks list (checked via pool heap_id).
  */
@@ -53,6 +55,8 @@
  *   Bits 0x01-0x03  RAY_SYM vectors:  sym index width (RAY_SYM_W8/W16/W32/W64)
  *   Bits 0x01-0x10  function objects (RAY_UNARY/BINARY/VARY): RAY_FN_* flags
  *   Bit  0x01       -RAY_STR atoms:  RAY_ATTR_STR_CELL (a string column's cell bound for a row)
+ *   Bit  0x02       -RAY_STR atoms:  RAY_ATTR_STR_COLCELL (that cell's column is a STR vector)
+ *   Bit  0x01       -RAY_SYM atoms:  RAY_ATTR_SYM_COLCELL (a SYM column's cell bound for a row)
  *   Bit  0x02       -RAY_I64 atoms:  RAY_ATTR_GRAPH (ray_rel_t* CSR handle in .i64)
  *   Bit  0x04       -RAY_I64 atoms:  RAY_ATTR_HNSW (HNSW handle in .i64)
  *   Bit  0x08       vectors:         RAY_ATTR_HAS_INDEX (index ray_t* in aux[0..7])
@@ -94,6 +98,26 @@
  * answers it as one value, as it answers a string element of a collection,
  * not character by character as it answers a lone string literal. */
 #define RAY_ATTR_STR_CELL     0x01
+
+/* RAY_ATTR_STR_COLCELL (-RAY_STR atoms, beside RAY_ATTR_STR_CELL): the
+ * cell's column is a STR vector, not a LIST of strings.  A comparison
+ * reads it as the column it stands for: against a symbol it is the type
+ * error a STR column gives, where a written or computed string atom, or a
+ * LIST cell, is read as the symbol it spells (ray_cmp_sym_text, #1973).
+ * The mark is on the object, not on the text: the cell handed on as it is,
+ * as a lambda's argument, still stands for its column and raises against
+ * a symbol, while a new string made from it, (concat s ""), is a string
+ * the query computed and reads as the symbol it spells.  That is
+ * intended. */
+#define RAY_ATTR_STR_COLCELL  0x02
+
+/* RAY_ATTR_SYM_COLCELL (-RAY_SYM atoms): the atom is one cell of a SYM
+ * column, bound by a query that evaluates an expression row by row.  As
+ * the pattern of str-find whose text is a symbol atom it stands for its
+ * column: the type error str-find gives a vector pattern, as the same call
+ * gives over the whole column and outside a query (#2023).  Cleared once
+ * the row is evaluated. */
+#define RAY_ATTR_SYM_COLCELL  0x01
 
 /* RAY_ATTR_ORDER_NOTES (RAY_TABLE): the order notes this table's columns
  * carry hold for this table.  A HASH or PART index may note that the rows
@@ -325,6 +349,15 @@ void     ray_mem_peak_reset_for_test(void);
 bool     ray_mem_trace_begin(void);
 void     ray_mem_trace_end(ray_mem_trace_t* out);
 
+/* --query-mem: the most heap one request (a REPL line, an IPC message) may
+ * hold above what it started with; 0 = no limit.  begin starts the count,
+ * end stops it and returns the live bytes at the allocation that crossed
+ * the limit (0 when none did); that allocation requested an interrupt. */
+void    ray_query_mem_set_limit(int64_t bytes);
+int64_t ray_query_mem_limit(void);
+void    ray_query_mem_begin(void);
+int64_t ray_query_mem_end(void);
+
 void ray_heap_gc(void);
 void ray_heap_release_pages(void);
 
@@ -395,6 +428,7 @@ int64_t ray_heap_spill_discard_count(void);
  * Compiled only under DEBUG, as the test objects are. */
 #ifdef DEBUG
 void ray_heap_test_scribble(bool on);
+void ray_heap_test_scribble_word(uint64_t w);
 /* Direct blocks advised for transparent huge pages so far (the advice
  * taken): a fresh anonymous block over the direct cache's budget, on a
  * memory budget of 48 GB and up, where every NUMA node has the free huge
@@ -622,6 +656,9 @@ typedef struct {
     uint8_t  locked    : 1;  /* locked against swap-out (heap_lock) */
     uint8_t  relock    : 1;  /* unlocked while parked; to be locked again
                               * once in service (heap_relock_pools) */
+    uint8_t  adopted   : 1;  /* held a live block of an ended thread's
+                              * when this heap's thread adopted it
+                              * (ray_heap_init, heap_adopt_record) */
 } ray_pool_entry_t;
 
 /* --------------------------------------------------------------------------
@@ -757,6 +794,12 @@ typedef struct ray_heap {
     ray_pool_entry_t pools[RAY_MAX_POOLS];         /* pool tracking for destroy/merge */
     struct ray_heap* pending_next;                /* link for pending-merge LIFO queue */
     struct ray_heap* idle_next;                   /* link for the abandoned-heap LIFO */
+    /* The blocks an ended thread left live in this heap when its thread
+     * adopted it, by address, ascending (ray_sys_alloc'd; NULL when there
+     * were none).  Read only by ray_heap_destroy, which keeps them (#2114),
+     * and released by it or by ray_heap_abandon. */
+    uintptr_t*      adopt_live;
+    uint64_t        adopt_n;
     char            swap_path[256];              /* dir for file-backed pool fallback (RAY_HEAP_SWAP env, default "./") */
 } ray_heap_t;
 
@@ -788,6 +831,8 @@ static inline int heap_find_pool(const ray_heap_t* h, const void* ptr) {
  * Thread-local state
  * -------------------------------------------------------------------------- */
 extern RAY_TLS ray_heap_t*     ray_tl_heap;
+/* Sets ray_tl_heap and the heap the free path reads with it (NULL: none). */
+void ray_heap_set_tl(ray_heap_t* h);
 
 /* --------------------------------------------------------------------------
  * Global heap registry: look up any heap by ID so foreign blocks can be

@@ -1,0 +1,62 @@
+;; Under update with by:, an output that a group reads as the length error
+;; is read as select reads it under the same by: (#2158): a vector beside
+;; an aggregate as long as the groups gives each group its own element, the
+;; first with the first group, and each group's value is written to its
+;; rows.  A vector of another length stays the length error.
+(set T (table [k x] (list [1 1 2 2 3 3] [1 2 3 4 5 6])))
+(set T4 (table [k x] (list [1 1 2 2 3 3 4 4] [1 2 3 4 5 6 7 8])))
+(set E (fn [e] (at e 'code)))
+(set G [1 2 3])
+
+;; a global, a literal, a parameter: select's value per group, on its rows
+(at (select {r: (+ G (max x)) from: T by: k}) 'r) -- [3 6 9]
+(at (update {r: (+ G (max x)) from: T by: k}) 'r) -- [3 3 6 6 9 9]
+(at (update {r: (+ [10 20 30] (max x)) from: T by: k}) 'r) -- [12 12 24 24 36 36]
+((fn [V] (at (update {r: (+ V (max x)) from: T by: k}) 'r)) [1 2 3]) -- [3 3 6 6 9 9]
+(at (update {r: (== (+ G (max x)) 6) from: T by: k}) 'r) -- [false false true true false false]
+
+;; and and or follow it
+(at (update {r: (and true (== (+ G (max x)) 6)) from: T by: k}) 'r) -- [false false true true false false]
+(at (update {r: (or false (== (+ G (max x)) 6)) from: T by: k}) 'r) -- [false false true true false false]
+
+;; the groups in the order first seen, a symbol key, an existing column,
+;; a key named as the output, two outputs, a name updated in place
+(set U (table [k x] (list [3 1 3 2 1 2] [1 2 3 4 5 6])))
+(at (select {r: (+ G (max x)) from: U by: k}) 'r) -- [4 7 9]
+(at (update {r: (+ G (max x)) from: U by: k}) 'r) -- [4 7 4 9 7 9]
+(set S (table [k x] (list ['b 'a 'b 'c 'a 'c] [1 2 3 4 5 6])))
+(at (update {r: (+ G (max x)) from: S by: k}) 'r) -- [4 7 4 9 7 9]
+(at (update {x: (+ G (max x)) from: T by: k}) 'x) -- [3 3 6 6 9 9]
+(at (update {k: (+ G (max x)) from: T by: k}) 'k) -- [3 3 6 6 9 9]
+(set L (table [k x l] (list [1 1 2 2 3 3] [1 2 3 4 5 6] (list [1] 'a [2] 'b [3] "c"))))
+(type (at (update {l: (+ G (max x)) from: L by: k}) 'l)) -- 'LIST
+(at (update {l: (+ G (max x)) from: L by: k}) 'l) -- (list 3 3 6 6 9 9)
+(at (update {r: (+ [0.5 1.5 2.5] (max x)) s: (+ G (sum x)) from: T by: k}) 's) -- [4 4 9 9 14 14]
+(set T2 (table [k x] (list [1 1 2 2 3 3] [1 2 3 4 5 6])))
+(update {r: (+ G (max x)) from: 'T2 by: k}) -- 'T2
+(at T2 'r) -- [3 3 6 6 9 9]
+
+;; an output that keeps an effect reading the group's rows keeps the
+;; error, and the effect runs once, in the first group
+(set C 0)
+(set b (fn [v] (set C (+ C (count v))) (+ G (max v))))
+(try (at (update {r: (b x) from: T by: k}) 'r) E) -- 'length
+C -- 2
+
+;; a parameter or a let that hides the key column groups select another
+;; way: the groups' keys do not match, and the update keeps the error
+(try ((fn [k] (at (update {r: (+ G (max x)) from: T by: k}) 'r)) [3 3 1 1 2 2]) E) -- 'length
+(try ((fn [] (let k [3 3 1 1 2 2]) (at (update {r: (+ G (max x)) from: T by: k}) 'r))) E) -- 'length
+
+;; any other length is the length error, as in select: more groups, a
+;; table-length vector, one group
+(try (at (select {r: (+ G (max x)) from: T4 by: k}) 'r) E) -- 'length
+(try (at (update {r: (+ G (max x)) from: T4 by: k}) 'r) E) -- 'length
+(try (at (update {r: (+ [1 1 1 1 1 1] (max x)) from: T by: k}) 'r) E) -- 'length
+(try (at (update {r: (+ G (max x)) from: (table [k x] (list [1 1] [1 2])) by: k}) 'r) E) -- 'length
+
+;; answers update gave before stay: a one-value vector is spread, a vector
+;; as long as every group is read per row
+(at (update {r: (+ [5] (max x)) from: T by: k}) 'r) -- [7 7 9 9 11 11]
+(set T9 (table [k x] (list [1 1 1 2 2 2 3 3 3] [1 2 3 4 5 6 7 8 9])))
+(at (update {r: (+ G (max x)) from: T9 by: k}) 'r) -- [4 5 6 7 8 9 10 11 12]

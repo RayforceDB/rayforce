@@ -117,6 +117,16 @@ typedef struct {
 
 static span_result_t span_eval(uint16_t op, ray_t* a, ray_t* b, int8_t out) {
     bool na = RAY_ATOM_IS_NULL(a), nb = RAY_ATOM_IS_NULL(b);
+    if (out == RAY_TIMESTAMP && (op == OP_ADD || op == OP_SUB) &&
+        (a->type == -RAY_DATE || b->type == -RAY_DATE)) {
+        /* a DATE moved by a duration (the other side, its raw count): exact,
+         * the null outside the TIMESTAMP range (#1995) */
+        if (na || nb) return (span_result_t){.missing = true};
+        int64_t v = a->type == -RAY_DATE ? date_shift_ns(a->i32, false, b->i64, op == OP_SUB)
+                                         : date_shift_ns(b->i32, op == OP_SUB, a->i64, false);
+        if (v == NULL_I64) return (span_result_t){.missing = true};
+        return (span_result_t){.i = v};
+    }
     int64_t av = span_value(a, op), bv = span_value(b, op), value = 0;
     /* a TIME bucketed by a duration is bucketed in nanoseconds */
     if (op == SPAN_BUCKET && a->type == -RAY_TIME) av = (int64_t)a->i32 * INT64_C(1000000);
@@ -221,6 +231,21 @@ static ray_t span_cell(ray_t* vector, int64_t row) {
     }
     return atom;
 }
+
+/* Whether the atoms `a` and `b`, one a TIMESPAN, are equal as atom_eq's
+ * duration rule (ray_timespan_binary's OP_EQ) compares them, allocating
+ * nothing; 0 when no comparison is defined for their types. */
+int ray_timespan_atom_eq(ray_t* a, ray_t* b) {
+    int8_t type = ray_timespan_binary_type(OP_EQ, a->type, b->type);
+    if (type <= 0) return 0;
+    span_result_t v = span_eval(OP_EQ, a, b, type);
+    return !v.missing && v.i != 0;
+}
+
+/* Cell `row` of the fixed-width vector `v` (BOOL, U8, I16, I32, I64, F32,
+ * F64, DATE, TIME, TIMESTAMP or TIMESPAN) as an atom on the stack, its
+ * null the sentinel it holds. */
+ray_t ray_timespan_cell(ray_t* v, int64_t row) { return span_cell(v, row); }
 
 /* Vector kernels for the shapes a point-in-time column meets most:
  *  - TIME - TIME: the millisecond difference as TIMESPAN nanoseconds.  A

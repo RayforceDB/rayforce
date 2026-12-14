@@ -72,39 +72,11 @@ ray_poll_t* ray_poll_create(void)
 void ray_poll_destroy(ray_poll_t* poll)
 {
     if (!poll) return;
-
-    for (uint32_t i = 0; i < poll->n_sels; i++) {
-        ray_selector_t* sel = poll->sels[i];
-        if (!sel) continue;
-        if (sel->close_fn) sel->close_fn(poll, sel);
-        /* A transport goes with its connection; its wake selector is
-         * freed by this same loop (the transport closes the descriptor). */
-        if (sel->xport) {
-            ray_xport_t* x = sel->xport;
-            sel->xport = NULL;
-            x->ops->destroy(x);
-        }
-        struct kevent kev;
-        EV_SET(&kev, (uintptr_t)sel->fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-        kevent((int)poll->fd, &kev, 1, NULL, 0, NULL);
-        EV_SET(&kev, (uintptr_t)sel->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-        kevent((int)poll->fd, &kev, 1, NULL, 0, NULL);
-        if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
-        ray_poll_buf_free(sel->tx.buf);
-        ray_sys_free(sel);
-        poll->sels[i] = NULL;
-    }
-
+    ray_poll_empty(poll);
     if (poll->sels) ray_sys_free(poll->sels);
     close((int)poll->fd);
-    if (poll->timers) {
-        ray_timers_destroy((ray_timers_t*)poll->timers);
-        poll->timers = NULL;
-    }
-    if (poll->mcast) {
-        ray_mcast_destroy((ray_mcast_t*)poll->mcast);
-        poll->mcast = NULL;
-    }
+    ray_poll_detach(poll);
+    ray_wipe_secret("auth_secret", poll->auth_secret, sizeof poll->auth_secret);
     ray_sys_free(poll);
 }
 
@@ -150,6 +122,8 @@ int64_t ray_poll_register(ray_poll_t* poll, ray_poll_reg_t* reg)
 
     sel->fd       = reg->fd;
     sel->id       = id;
+    sel->round    = poll->round;
+    sel->serial   = ray_poll_next_serial();
     sel->type     = reg->type;
     sel->data     = reg->data;
     sel->open_fn  = reg->open_fn;
@@ -180,8 +154,7 @@ int64_t ray_poll_register(ray_poll_t* poll, ray_poll_reg_t* reg)
 
 void ray_poll_deregister(ray_poll_t* poll, int64_t id)
 {
-    if (!poll || id < 0 || (uint32_t)id >= poll->n_sels) return;
-    ray_selector_t* sel = poll->sels[id];
+    ray_selector_t* sel = ray_poll_close_begin(poll, id);
     if (!sel) return;
 
     struct kevent kev;
@@ -190,13 +163,8 @@ void ray_poll_deregister(ray_poll_t* poll, int64_t id)
     EV_SET(&kev, (uintptr_t)sel->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
     kevent((int)poll->fd, &kev, 1, NULL, 0, NULL);
 
-    ray_poll_xport_detach(poll, sel);
     if (sel->close_fn) sel->close_fn(poll, sel);
-    if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
-    ray_poll_buf_free(sel->tx.buf);
-    ray_sys_free(sel);
-    poll->sels[id] = NULL;
-    if (poll->n_live > 0) poll->n_live--;
+    ray_poll_close_end(poll, sel);
 }
 
 int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
@@ -257,6 +225,7 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
 
         int n = kevent((int)poll->fd, NULL, 0, events,
                        RAY_POLL_MAX_EVENTS, timeout);
+        poll->round++;
         if (n < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -264,10 +233,7 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
 
         for (int i = 0; i < n; i++) {
             uint64_t eid = (uint64_t)(uintptr_t)events[i].udata;
-            ray_selector_t* sel = NULL;
-
-            if (eid < poll->n_sels)
-                sel = poll->sels[eid];
+            ray_selector_t* sel = ray_poll_event_sel(poll, eid);
             if (!sel) continue;
 
             /* EV_ERROR without data — fatal, skip directly */
@@ -282,63 +248,27 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
             /* Process readable data first — even if EOF is also set.
              * A client may send a message and close simultaneously. */
             if (events[i].filter == EVFILT_READ) {
-                for (;;) {
-                    if (sel->rx.recv_fn && sel->rx.buf) {
-                        while (sel->rx.buf->offset < sel->rx.buf->size) {
-                            int64_t nr = sel->rx.recv_fn(
-                                sel->fd,
-                                sel->rx.buf->data + sel->rx.buf->offset,
-                                sel->rx.buf->size - sel->rx.buf->offset);
-                            if (nr <= 0) {
-                                if (nr < 0 && errno == EINTR) continue;
-                                if (nr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-                                    break;
-                                if (sel->error_fn)
-                                    sel->error_fn(poll, sel);
-                                else
-                                    ray_poll_deregister(poll, sel->id);
-                                goto next_event;
-                            }
-                            sel->rx.buf->offset += nr;
-                        }
-                    }
-                    if (sel->rx.buf && sel->rx.buf->offset < sel->rx.buf->size)
-                        break;
-                    if (!sel->rx.read_fn) break;
-                    ray_t* obj = sel->rx.read_fn(poll, sel);
-
-                    /* Re-validate: read_fn may have deregistered this selector */
-                    if (eid >= poll->n_sels || !poll->sels[eid]) goto next_event;
-                    sel = poll->sels[eid];
-
-                    if (obj && sel->data_fn)
-                        sel->data_fn(poll, sel, obj);
-                    if (eid >= poll->n_sels || !poll->sels[eid]) goto next_event;
-                    sel = poll->sels[eid];
-                    if (!sel->rx.buf) break;
-                    if (sel->rx.buf->offset >= sel->rx.buf->size) continue;
-                }
+                if (ray_poll_serve_rx(poll, (int64_t)eid) != 0) goto next_event;   /* gone, or more to read first */
             }
 
+            /* The peer may have written before it went, and that is an event
+             * of its own, which can come after this one: read it before the
+             * connection ends. */
             if (events[i].filter == EVFILT_WRITE) {
-                if (eid >= poll->n_sels || !poll->sels[eid]) goto next_event;
-                sel = poll->sels[eid];
-                if (ray_poll_tx_flush(poll, sel) < 0) {
-                    if (eid < poll->n_sels && poll->sels[eid]) {
-                        sel = poll->sels[eid];
-                        if (sel->error_fn)
-                            sel->error_fn(poll, sel);
-                        else
-                            ray_poll_deregister(poll, sel->id);
-                    }
+                if (ray_poll_tx_flush(poll, sel) >= 0 && !(events[i].flags & EV_EOF))
                     goto next_event;
-                }
+                if (ray_poll_serve_rx(poll, (int64_t)eid) != 0) goto next_event;
+                sel = ray_poll_event_sel(poll, eid);
+                if (!sel) goto next_event;
+                if (sel->error_fn) sel->error_fn(poll, sel);
+                else ray_poll_deregister(poll, sel->id);
+                goto next_event;
             }
 
             /* EOF / error — after data is drained */
             if (events[i].flags & (EV_EOF | EV_ERROR)) {
-                if (eid < poll->n_sels && poll->sels[eid]) {
-                    sel = poll->sels[eid];
+                sel = ray_poll_event_sel(poll, eid);
+                if (sel) {
                     if (sel->type == RAY_SEL_STDIN) goto next_event; /* Ctrl-D handled by read_fn */
                     if (sel->error_fn)
                         sel->error_fn(poll, sel);
@@ -349,6 +279,8 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
 
         next_event:;
         }
+
+        if (timeout_ms == 0 || poll->code >= 0) ray_poll_finish_turns(poll);
 
         if (poll->timers) {
             /* A fired timer is work, and on a timer-driven server it is the
@@ -368,7 +300,9 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
         if (bounded) break;
     }
 
-    return poll->code >= 0 ? poll->code : 0;
+    if (poll->code < 0) return 0;
+    ray_poll_finish_turns(poll);
+    return poll->code;
 }
 
 int64_t ray_poll_run(ray_poll_t* poll)

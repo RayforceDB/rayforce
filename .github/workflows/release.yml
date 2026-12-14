@@ -6,7 +6,6 @@ name: Release
 # compile time (make ... RAY_VERSION=X.Y.Z) and publishes a GitHub Release. No
 # source file is bumped and nothing is pushed to the protected master branch —
 # only a tag ref and a release, which GITHUB_TOKEN can do without a bypass token.
-# The one push is the merge-back job, which updates dev and needs the PAT secret.
 # Non-release merges to master (title not vX.Y.Z) are ignored.
 #
 # IMPORTANT: a DRAFT release does NOT create its git tag yet — the tag is only
@@ -190,40 +189,33 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: gh release edit "v${{ needs.prepare.outputs.version }}" --draft=false
 
-  # Merge the release commit back into dev, so the next release PR isn't out of
-  # date with master or full of phantom conflicts after a squash. It needs only
-  # `prepare`: the commit is on master whether or not the build succeeds. It is
-  # NOT best-effort: a failure here blocks the next release, so it must show red.
-  # Manual dispatch has no PR head to verify against, so it skips this job.
-  merge-back:
+  # The release PR must be merged with a merge commit: its second parent is the
+  # PR head, the dev commit the release was cut from, so master's commit stays
+  # out of dev's way and the next release PR shows no conflicts. A squash leaves
+  # master with a commit dev never contains (dev can't take a push to repair it:
+  # every change reaches dev through its merge queue). Red here means the release
+  # shipped, but dev and master no longer share that history; see RELEASE.md.
+  # Manual dispatch has no PR to check, so it skips this job.
+  ancestry:
     needs: prepare
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      # The helper runs from the release commit, not from whatever dev holds
-      # when the job starts: the release is immutable and was reviewed as part
-      # of the release PR, and dev is the branch the helper is about to write.
-      # GITHUB_TOKEN can't push past dev's required checks; the PAT's owner can.
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-          fetch-depth: 0
-          token: ${{ secrets.PAT }}
-
-      - name: Merge the release into dev
+      - name: The release commit's second parent is the PR head
         env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          PR: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          git config user.name  "rayforce-release"
-          git config user.email "release@rayforcedb.com"
-          # The helper switches the working tree to dev, so run a copy that
-          # the switch can't replace while bash is still reading it.
-          cp .github/release-merge-back.sh "$RUNNER_TEMP/merge-back.sh"
-          bash "$RUNNER_TEMP/merge-back.sh" "$VERSION" "$PR" "$RELEASE_SHA" "$HEAD_SHA"
+          parents=$(gh api "repos/$GH_REPO/commits/$RELEASE_SHA" --jq '[.parents[].sha] | join(" ")')
+          second=$(echo "$parents" | awk '{print $2}')
+          if [ "$second" != "$HEAD_SHA" ]; then
+            echo "::error title=Release PR not merged with a merge commit::$RELEASE_SHA has parents [$parents], not the PR head $HEAD_SHA as its second. Merge release PRs with a merge commit, never squash or rebase; see RELEASE.md."
+            exit 1
+          fi
+          echo "$RELEASE_SHA merges the PR head $HEAD_SHA"
 
   # Post the release announcement to Zulip (#Announcements > Rayforce) once the
   # release is public. Best-effort: skipped when ZULIP_API_KEY isn't configured,

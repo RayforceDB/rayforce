@@ -178,13 +178,81 @@ current row:
 ```lisp
 (window {from: trades
          part: [Sym]
-         order: [Time]
+         asc: [Time]
          frame: 3
          funcs: {avg3: (avg Price)}})
 ```
 
 Use `frame: 'running` for an unbounded cumulative frame and omit `frame:` (or
 use `frame: 'whole`) to aggregate over the whole partition.
+
+`asc:` and `desc:` name the sort columns, as they do in a `select`: the
+clauses are read in the order written, `asc:` sorting ascending and `desc:`
+descending:
+
+```lisp
+; the latest trade first within each symbol, ties by Price ascending
+(window {from: trades
+         part: [Sym]
+         desc: [Time]
+         asc: [Price]
+         frame: 'running
+         funcs: {total: (sum Price)}})
+```
+
+`funcs:` also takes `lag` and `lead`: the value one row back or ahead in the
+partition's order, or `n` rows away with a second argument. The result keeps
+the value column's type and is null where the partition has no such row.
+`frame:` does not bear on them. The count is evaluated once, as the direct
+call's argument is: a literal, a global, a call such as `(+ 1 1)` or a
+lambda's parameter, with the direct call's errors (`range` below 1, `domain`
+for a null or a count that is no integer, `arity` for a third argument); a
+count that reads a column of the table is a `domain` error:
+
+```lisp
+(set T (table [k o v] (list ['a 'a 'a 'b 'b] [3 1 2 1 2] [30 10 20 1 2])))
+(window {from: T
+         part: [k]
+         asc: [o]
+         funcs: {prev: (lag v) next: (lead v) prev2: (lag v 2)}})
+; k o v  prev next prev2
+; ----------------------
+; a 3 30 20   0Nl  10
+; a 1 10 0Nl  20   0Nl
+; a 2 20 10   30   0Nl
+; b 1 1  0Nl  2    0Nl
+; b 2 2  1    0Nl  0Nl
+```
+
+The `part:` keys group rows as `select`'s `by:` does, for one key or
+several: a float `-0.0` is the key `0.0`
+([#2170](https://github.com/RayforceDB/rayforce/issues/2170)), every null
+or NaN float, F32 or F64, is one key, and two GUIDs are one key when their
+bytes are, so an aggregate over a partition reads the rows `by:` puts in
+that group ([#2169](https://github.com/RayforceDB/rayforce/issues/2169)).
+
+Two float nulls are one key too, as two integer nulls are.
+
+`funcs:` also takes `rank`, the builtin of that name run over each
+partition's rows: a row's 0-based place in the ascending order of the column
+within its partition. The rows are read in the partition's order, so rows
+equal on the column are placed by `asc:` and `desc:`, and by the table's row
+order without them. `frame:` does not bear on it:
+
+```lisp
+(set T (table [k v] (list ['a 'a 'a 'b 'b 'b] [5 2 5 4 4 7])))
+(window {from: T
+         part: [k]
+         funcs: {r: (rank v)}})
+; k v r
+; -----
+; a 5 1
+; a 2 0
+; a 5 2
+; b 4 0
+; b 4 1
+; b 7 2
+```
 
 ### Rank and Order
 

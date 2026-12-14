@@ -1,0 +1,119 @@
+;; lag and lead called with a row count: (lag x n) and (lead x n) move x by n
+;; rows, n a positive integer, as they do in a window's funcs:.  One argument
+;; moves by one row, as before.
+(lag [10 20 30 40]) -- [0Nl 10 20 30]
+(lead [10 20 30 40]) -- [20 30 40 0Nl]
+(lag [10 20 30 40] 1) -- [0Nl 10 20 30]
+(lead [10 20 30 40] 1) -- [20 30 40 0Nl]
+(lag [10 20 30 40] 2) -- [0Nl 0Nl 10 20]
+(lead [10 20 30 40] 3) -- [40 0Nl 0Nl 0Nl]
+
+;; the count is an I64, an I32 or an I16
+(lag [10 20 30 40] 2i) -- [0Nl 0Nl 10 20]
+(lead [10 20 30 40] 2h) -- [30 40 0Nl 0Nl]
+
+;; a count of the length or more leaves no value, however large
+(lag [10 20 30] 3) -- [0Nl 0Nl 0Nl]
+(lead [10 20 30] 9223372036854775807) -- [0Nl 0Nl 0Nl]
+(lag [10 20 30] 9223372036854775807) -- [0Nl 0Nl 0Nl]
+(count (lag (take [1] 0) 2)) -- 0
+(lag (list) 2) -- (list)
+
+;; the type is kept, and a null value is carried
+(lag (as 'I32 [1 2 3]) 2) -- (as 'I32 [0Nl 0Nl 1])
+(lead [1.5 0Nf 2.5 3.5] 2) -- [2.5 3.5 0Nf 0Nf]
+(lag [2026.01.01 2026.01.02 2026.01.03] 2) -- [0Nd 0Nd 2026.01.01]
+(lag [1 0Nl 3 4] 2) -- [0Nl 0Nl 1 0Nl]
+(type (lead ['a 'b 'c] 2)) -- 'SYM
+(at (lead ['a 'b 'c] 2) 0) -- 'c
+(nil? (lead ['a 'b 'c] 2)) -- [false true true]
+(lag [true false true] 2) -- [false false true]
+
+;; n rows are one row n times, on a vector and on a lazy value
+(set V (til 20))
+(lag V 3) -- (lag (lag (lag V)))
+(lead V 3) -- (lead (lead (lead V)))
+(lag (lag V) 2) -- (lag (lag (lag V)))
+(sum (lead (sums V) 2)) -- (sum (lead (lead (sums V))))
+
+;; a window's funcs: gives the same answer over one partition
+(set T (table [k v] (list ['a 'a 'b 'b 'a] [1 2 3 4 5])))
+(at (window {from: T funcs: {x: (lag v 2)}}) 'x) -- (lag (at T 'v) 2)
+(at (window {from: T funcs: {x: (lead v 2)}}) 'x) -- (lead (at T 'v) 2)
+
+;; in a select it runs over the whole table, as (lag v) does
+(at (select {from: T x: (lag v 2)}) 'x) -- [0Nl 0Nl 1 2 3]
+(at (select {from: T x: (lag v 2) where: (> v 1)}) 'x) -- [0Nl 1 2 3]
+(at (select {from: T x: (lag (lag v)) where: (> v 1)}) 'x) -- [0Nl 1 2 3]
+
+;; an alias is the builtin
+(set prev lag)
+(prev [10 20 30 40] 2) -- [0Nl 0Nl 10 20]
+
+;; the count is a positive integer; the arguments are one or two
+(lag [1 2 3] 0) !- range
+(lead [1 2 3] -1) !- range
+(lag [1 2 3] 1.5) !- domain
+(lag [1 2 3] 0Nl) !- domain
+(lead [1 2 3] [1 2]) !- domain
+(lag [1 2 3] 1 2) !- arity
+(lead) !- arity
+(lag 5 2) !- type
+
+;; STR and LIST cells move by the count too (#2175), and a lazy count is the
+;; value it gives
+(lag ["a" "b" "c"] 2) -- ["" "" "a"]
+(lead ["a" "b" "c"] 2) -- ["c" "" ""]
+(lag (list 1 "a" [2 3]) 2) -- (list null null 1)
+(lead (list 1 "a" [2 3]) 2) -- (list [2 3] null null)
+(lag [10 20 30 40] (sum [1 1])) -- [0Nl 0Nl 10 20]
+(lead (reverse [10 20 30 40]) (first (reverse [1 2]))) -- [20 10 0Nl 0Nl]
+(lag [10 20 30 40] (sum [1 -1])) !- range
+(lag [10 20 30 40] (reverse [1 2])) !- domain
+;; a LIST column in a select, whole, under where: and under by:, as (lag (lag l))
+(set LT (table [k l] (list [1 1 2 2] (list [2 3] "x" 1 'q))))
+(at (select {r: (lag l 2) from: LT}) 'r) -- (list null null [2 3] "x")
+(at (select {r: (lead l 2) from: LT where: (> k 1)}) 'r) -- (list null null)
+(at (select {r: (lag l 2) from: LT where: (> k 1)}) 'r) -- (list [2 3] "x")
+(at (select {r: (lag l 2) from: LT by: k}) 'r) -- (at (select {r: (lag (lag l)) from: LT by: k}) 'r)
+(at (update {r: (lead l 2) from: LT}) 'r) -- (list 1 'q null null)
+(at (select {r: (lag (lag l 2)) from: LT}) 'r) -- (list null null null [2 3])
+(at (select {r: (lag (lag l) 2) from: LT}) 'r) -- (list null null null [2 3])
+;; a dotted name calls the one-argument form, as it calls a unary builtin
+(set dv [10 20 30])
+dv.lag -- [0Nl 10 20]
+dv.lead -- [20 30 0Nl]
+(set dd {a: [1 2 3]})
+dd.a.lag -- [0Nl 1 2]
+((fn [z] z.lag) [1 2]) -- [0Nl 1]
+;; a builtin that calls lag or lead with two arguments makes the direct call
+;; of two: the second is the row count, and a vector there is no count
+(set X (list [1 2] [3 4] [5 6]))
+(lag [1 2] [3 4]) !- domain
+(scan lag (list [1 2 3] 1 1)) -- (list [1 2 3] [0Nl 1 2] [0Nl 0Nl 1])
+(scan lead (list [1 2 3] 1 1)) -- (list [1 2 3] [2 3 0Nl] [3 0Nl 0Nl])
+(scan lag X) !- domain
+(scan lead X) !- domain
+(fold lag [1 2 3] [1 1]) -- [0Nl 0Nl 1]
+(fold lead [1 2 3] [1 1]) -- [3 0Nl 0Nl]
+(fold lag [1 2 3 4] [2 1]) -- (lag (lag [1 2 3 4] 2) 1)
+(fold lag X) !- domain
+(fold lead X) !- domain
+(fold-left lag [1 2 3 4] [2 1]) -- [0Nl 0Nl 0Nl 1]
+(fold-left lag [1 2] X) !- domain
+(fold-left lead [1 2] X) !- domain
+(fold-right lag [1 2] X) !- domain
+(fold-right lead [1 2] X) !- domain
+(map lag [1 2 3] [1 2]) -- (list (lag [1 2 3] 1) (lag [1 2 3] 2))
+(map lead [1 2 3] [1 2]) -- (list (lead [1 2 3] 1) (lead [1 2 3] 2))
+(map-right lag [1 2 3] [1 2]) -- (list [0Nl 1 2] [0Nl 0Nl 1])
+(map-right lead [1 2 3] [1 2]) -- (list [2 3 0Nl] [3 0Nl 0Nl])
+(apply lag X [1 2 1]) -- (list [0Nl 1] [0Nl 0Nl] [0Nl 5])
+(apply lead X [1 2 1]) -- (list [2 0Nl] [0Nl 0Nl] [6 0Nl])
+(apply lag X X) !- domain
+(apply lead X X) !- domain
+(prior lag X) !- domain
+(prior lead X) !- domain
+;; one argument each, as before
+(map lag X) -- (list [0Nl 1] [0Nl 3] [0Nl 5])
+(pmap lead X) -- (list [2 0Nl] [4 0Nl] [6 0Nl])

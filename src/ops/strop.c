@@ -181,14 +181,15 @@ static bool str_atom_arg(ray_t* x, const char** out, size_t* out_len) {
     return str_atom_bytes(x, out, out_len, &is_sym);
 }
 
-static bool intish_atom_value(ray_t* x, int64_t* out) {
+static inline __attribute__((always_inline)) bool intish_atom_value(ray_t* x, int64_t* out) {
     switch (x->type) {
     case -RAY_I64: case -RAY_I32: case -RAY_I16: case -RAY_U8:
     case -RAY_BOOL:
         *out = as_i64(x);
         return true;
     case -RAY_F64:
-        *out = (int64_t)x->f64;
+        /* NaN (a null) passes as 0: substr_atom tests nulls first */
+        if (!substr_f64_count(x->f64, out)) *out = 0;
         return true;
     default:
         return false;
@@ -204,6 +205,7 @@ static bool substr_count_arg_ok(ray_t* x) {
     if (!ray_is_vec(x)) return false;
     switch (x->type) {
     case RAY_I64: case RAY_I32:
+    case RAY_F64:                /* each float as its integer, as the atom */
         return true;
     default:
         return false;
@@ -247,7 +249,7 @@ static ray_t* string_unary_atom(ray_t* x, uint16_t opcode) {
     ray_t* out;
     if (is_sym) {
         int64_t sid = ray_sym_intern(buf, out_len);
-        out = sid >= 0 ? ray_sym(sid) : ray_error("oom", NULL);
+        out = sid >= 0 ? ray_sym(sid) : ray_sym_intern_error(buf, out_len);
     } else {
         out = ray_str(buf, out_len);
     }
@@ -276,7 +278,7 @@ static ray_t* string_unary_fn(ray_t* x, uint16_t opcode,
         return ray_error("type", "string transform: expected string or symbol, got %s", ray_type_name(x->type));
     }
 
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* in = ray_graph_input_vec(g, x);
     ray_op_t* op = in ? ctor(g, in) : NULL;
@@ -299,7 +301,10 @@ ray_t* ray_trim_fn(ray_t* x) {
     return string_unary_fn(x, OP_TRIM, ray_trim_op);
 }
 
-static ray_t* substr_atom(ray_t* str, ray_t* start_obj, ray_t* len_obj) {
+static ray_t* substr_atom_vec(ray_t* str, ray_t* start_obj, ray_t* len_obj);
+
+/* Inlined into both callers: the builtin's path stays as it was */
+static inline __attribute__((always_inline)) ray_t* substr_atom(ray_t* str, ray_t* start_obj, ray_t* len_obj) {
     const char* sp = NULL;
     size_t sl = 0;
     bool is_sym = false;
@@ -314,7 +319,7 @@ static ray_t* substr_atom(ray_t* str, ray_t* start_obj, ray_t* len_obj) {
      * 1-based->0-based `start - 1` below: a null integer atom is INT64_MIN,
      * so the subtraction would be signed-overflow undefined behaviour
      * (reported by UBSan at this line). */
-    if (RAY_ATOM_IS_NULL(start_obj) || RAY_ATOM_IS_NULL(len_obj)) {
+    if (RAY_ATOM_IS_NULL(start_obj) || RAY_ATOM_IS_NULL(len_obj)) {   /* NaN included */
         if (is_sym) {
             int64_t sid = ray_sym_intern("", 0);
             return sid >= 0 ? ray_sym(sid) : ray_error("oom", NULL);
@@ -322,10 +327,8 @@ static ray_t* substr_atom(ray_t* str, ray_t* start_obj, ray_t* len_obj) {
         return ray_str("", 0);
     }
 
-    if (!intish_atom_value(start_obj, &start))
-        return ray_error("type", "substr: start must be an integer atom");
-    if (!intish_atom_value(len_obj, &amount))
-        return ray_error("type", "substr: length must be an integer atom");
+    if (!intish_atom_value(start_obj, &start) || !intish_atom_value(len_obj, &amount))
+        return substr_atom_vec(str, start_obj, len_obj);
 
     int64_t st = start - 1;
     if (st < 0) st = 0;
@@ -340,21 +343,88 @@ static ray_t* substr_atom(ray_t* str, ray_t* start_obj, ray_t* len_obj) {
         amount = (int64_t)sl - st;
     if (is_sym) {
         int64_t sid = ray_sym_intern(sp + st, (size_t)amount);
-        return sid >= 0 ? ray_sym(sid) : ray_error("oom", NULL);
+        return sid >= 0 ? ray_sym(sid) : ray_sym_intern_error(sp + st, (size_t)amount);
     }
     return ray_str(sp + st, (size_t)amount);
 }
 
+/* A start or length that is not a number atom.  An atom is the type error
+ * it was.  Beside an atom text, which is one row, an I64, I32 or F64 vector
+ * of one value is that value, as it is beside a vector text
+ * (exec_substr), a null in it giving the empty result (#2084).  Any other
+ * vector is the type error it was, unless the other argument is null, which
+ * gives the empty result as a null atom there does. */
+static __attribute__((noinline, cold)) ray_t* substr_atom_vec(ray_t* str, ray_t* start_obj, ray_t* len_obj) {
+    int64_t v0;
+    if (ray_is_atom(start_obj) && !intish_atom_value(start_obj, &v0))
+        return ray_error("type", "substr: start must be a number atom or an I64, I32 or F64 vector");
+    if (ray_is_atom(start_obj) && ray_is_atom(len_obj))
+        return ray_error("type", "substr: length must be a number atom or an I64, I32 or F64 vector");
+    ray_t* a[2] = { start_obj, len_obj };
+    ray_t* own[2] = { NULL, NULL };
+    int bad = -1;
+    for (int i = 0; i < 2; i++) {
+        ray_t* v = a[i];
+        if (ray_is_atom(v)) continue;
+        if (!ray_is_vec(v) || v->len != 1 ||
+            (v->type != RAY_I64 && v->type != RAY_I32 && v->type != RAY_F64)) {
+            if (bad < 0) bad = i;
+            continue;
+        }
+        const void* d = ray_data(v);
+        own[i] = v->type == RAY_I64 ? ray_i64(((const int64_t*)d)[0])
+               : v->type == RAY_I32 ? ray_i32(((const int32_t*)d)[0])
+               : ray_f64(((const double*)d)[0]);
+        if (!own[i] || RAY_IS_ERR(own[i])) {
+            ray_t* err = own[i] ? own[i] : ray_error("oom", NULL);
+            if (i == 1 && own[0]) ray_release(own[0]);
+            return err;
+        }
+        a[i] = own[i];
+    }
+    ray_t* out;
+    if (bad >= 0 && !RAY_ATOM_IS_NULL(a[1 - bad]))
+        out = ray_error("type", bad ? "substr: length must be a number atom or an I64, I32 or F64 vector"
+                                    : "substr: start must be a number atom or an I64, I32 or F64 vector");
+    else
+        out = substr_atom(str, a[0], a[1]);   /* a null returns before the other is read */
+    for (int i = 0; i < 2; i++) if (own[i]) ray_release(own[i]);
+    return out;
+}
+
+static ray_t* substr_impl(ray_t* str, ray_t* start, ray_t* len);
+
+/* A lazy start or length (a reduction written in place, (sum n)) is
+ * forced first, as a query forces it, and then read by its value.  The
+ * arguments are borrowed and ray_lazy_materialize consumes its argument:
+ * force an owned reference (as ray_str_find_fn). */
 ray_t* ray_substr_fn(ray_t** args, int64_t n) {
     if (n != 3)
         return ray_error("arity", "substr: expected 3 args, got %lld", (long long)n);
-    ray_t* str = args[0];
-    ray_t* start = args[1];
-    ray_t* len = args[2];
+    ray_t* bound[2] = { args[1], args[2] };
+    bool owned[2] = { false, false };
+    for (int i = 0; i < 2; i++) {
+        if (!bound[i] || !ray_is_lazy(bound[i])) continue;
+        ray_retain(bound[i]);
+        ray_t* v = ray_lazy_materialize(bound[i]);
+        if (!v || RAY_IS_ERR(v)) {
+            if (i == 1 && owned[0]) ray_release(bound[0]);
+            return v ? v : ray_error("oom", NULL);
+        }
+        bound[i] = v;
+        owned[i] = true;
+    }
+    ray_t* out = substr_impl(args[0], bound[0], bound[1]);
+    for (int i = 0; i < 2; i++)
+        if (owned[i]) ray_release(bound[i]);
+    return out;
+}
+
+static ray_t* substr_impl(ray_t* str, ray_t* start, ray_t* len) {
     if (!substr_count_arg_ok(start))
-        return ray_error("type", "substr: start must be an integer atom or I64/I32 vector");
+        return ray_error("type", "substr: start must be a number atom or an I64, I32 or F64 vector");
     if (!substr_count_arg_ok(len))
-        return ray_error("type", "substr: length must be an integer atom or I64/I32 vector");
+        return ray_error("type", "substr: length must be a number atom or an I64, I32 or F64 vector");
 
     if (ray_is_lazy(str)) {
         /* a handle to extend in place: str, or a fresh one when str is
@@ -371,7 +441,7 @@ ray_t* ray_substr_fn(ray_t** args, int64_t n) {
         ray_op_t* s = const_node_from_obj(g, start);
         ray_op_t* l = const_node_from_obj(g, len);
         ray_op_t* op = (s && l) ? ray_substr(g, prev, s, l) : NULL;
-        if (!op) { ray_release(own); return ray_error("oom", NULL); }
+        if (!op) { ray_t* err = ray_graph_take_err(g); ray_release(own); return err; }
         RAY_LAZY_OP(own) = op;
         return own;
     }
@@ -381,7 +451,7 @@ ray_t* ray_substr_fn(ray_t** args, int64_t n) {
 
     if (!ray_is_vec(str) || (str->type != RAY_STR && str->type != RAY_SYM))
         return ray_error("type", "substr: expected string or symbol, got %s", ray_type_name(str->type));
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* in = ray_graph_input_vec(g, str);
     ray_op_t* s = const_node_from_obj(g, start);
@@ -438,7 +508,7 @@ static ray_t* replace_atom(ray_t* str, ray_t* from, ray_t* to) {
     ray_t* out;
     if (is_sym) {
         int64_t sid = ray_sym_intern(buf, bi);
-        out = sid >= 0 ? ray_sym(sid) : ray_error("oom", NULL);
+        out = sid >= 0 ? ray_sym(sid) : ray_sym_intern_error(buf, bi);
     } else {
         out = ray_str(buf, bi);
     }
@@ -474,7 +544,7 @@ ray_t* ray_replace_fn(ray_t** args, int64_t n) {
         ray_op_t* f = const_node_from_obj(g, from);
         ray_op_t* t = const_node_from_obj(g, to);
         ray_op_t* op = (f && t) ? ray_replace(g, prev, f, t) : NULL;
-        if (!op) { ray_release(own); return ray_error("oom", NULL); }
+        if (!op) { ray_t* err = ray_graph_take_err(g); ray_release(own); return err; }
         RAY_LAZY_OP(own) = op;
         return own;
     }
@@ -484,7 +554,7 @@ ray_t* ray_replace_fn(ray_t** args, int64_t n) {
 
     if (!ray_is_vec(str) || (str->type != RAY_STR && str->type != RAY_SYM))
         return ray_error("type", "replace: expected string or symbol, got %s", ray_type_name(str->type));
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* in = ray_graph_input_vec(g, str);
     ray_op_t* f = const_node_from_obj(g, from);
@@ -615,6 +685,23 @@ static ray_t* str_find_vec(ray_t* hay, const str_needle_t* pattern) {
 
 static ray_t* str_find_impl(ray_t* hay, ray_t* pattern);
 
+/* The marks the per-row pass sets on a column's cell bound for a row:
+ * RAY_ATTR_SYM_COLCELL on a SYM column's symbol, RAY_ATTR_STR_CELL on any
+ * string cell and RAY_ATTR_STR_COLCELL as well on a STR column's.  Both
+ * cells carry bit 0x01; a view of a STR column's element that map hands
+ * its function carries RAY_ATTR_STR_COLCELL alone, and is a plain string
+ * here (collection.c).  On string and symbol atoms these bits carry
+ * nothing else. */
+_Static_assert(RAY_ATTR_STR_CELL == RAY_ATTR_SYM_COLCELL, "one bit marks a column's cell");
+#define STR_FIND_CELL RAY_ATTR_STR_CELL
+
+/* Is `x`, which carries bit 0x01, a cell of a SYM or STR column? */
+static inline bool str_find_col_cell(ray_t* x) {
+    if (x->type == -RAY_SYM) return true;
+    if (x->type == -RAY_STR) return x->attrs & RAY_ATTR_STR_COLCELL;
+    return false;
+}
+
 /* str-find is lazy-aware for its haystack only (a lazy one extends its
  * chain).  A lazy pattern is borrowed, and ray_lazy_materialize consumes
  * its argument: materialise an owned reference, never the caller's (#1423;
@@ -635,7 +722,13 @@ static ray_t* str_find_impl(ray_t* hay, ray_t* pattern) {
 
     const char* np = NULL;
     size_t nl = 0;
-    if (!str_atom_arg(pattern, &np, &nl))
+    /* a SYM or STR column's cell, read row by row, after a symbol or
+     * string atom that is no column's cell: the column is the pattern, as
+     * over the whole column (#2023, #2031).  A marked text, the common
+     * per-row case, is one test. */
+    if (!str_atom_arg(pattern, &np, &nl) ||
+        __builtin_expect(!(hay->attrs & STR_FIND_CELL) && (pattern->attrs & STR_FIND_CELL) &&
+                         (hay->type == -RAY_SYM || hay->type == -RAY_STR) && str_find_col_cell(pattern), 0))
         return ray_error("type", "str-find: pattern must be string or symbol atom");
     str_needle_t search = { np, nl };
 
@@ -653,7 +746,7 @@ static ray_t* str_find_impl(ray_t* hay, ray_t* pattern) {
         }
         ray_op_t* p = const_node_from_obj(g, pattern);
         ray_op_t* op = p ? ray_str_find_op(g, prev, p) : NULL;
-        if (!op) { ray_release(own); return ray_error("oom", NULL); }
+        if (!op) { ray_t* err = ray_graph_take_err(g); ray_release(own); return err; }
         RAY_LAZY_OP(own) = op;
         return own;
     }

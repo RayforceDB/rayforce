@@ -31,11 +31,12 @@
 #include "store/enccol.h"      /* ray_enc_cellbuf_t */
 #include "vec/str.h"
 #include "vec/vec.h"           /* ray_str_pool_reserve, ray_raw_is_null */
+#include "core/block.h"         /* ray_block_size: the budget counts as head_put does */
 #include <assert.h>
 #include <stdatomic.h>
 #include <string.h>
 
-static _Atomic(uint64_t) g_par_gathers;   /* test hook: parallel selection gathers */
+static _Atomic(uint64_t) g_par_gathers;   /* test hook: parallel selection and row-list gathers */
 uint64_t ray_col_test_gather_par(void) { return atomic_load_explicit(&g_par_gathers, memory_order_relaxed); }
 
 /* The result under construction: the output vector (len set, cells filled
@@ -45,9 +46,16 @@ uint64_t ray_col_test_gather_par(void) { return atomic_load_explicit(&g_par_gath
  * the task writes only its own output positions and its own pool, and
  * notes a null in `nulls` instead of the output's attrs, which only the
  * finish sets (after the join). */
+/* A cap on the STR pool bytes one gather copies, shared by its tasks:
+ * once spent, a copy fails (`limit`) and the gather is abandoned. */
+typedef struct {
+    _Atomic(int64_t) left;
+} gather_budget_t;
+
 typedef struct {
     ray_t*  out;
     ray_t*  pool;
+    gather_budget_t* budget;   /* NULL: no cap */
     uint8_t ow;          /* SYM: the output's width class */
     bool    nulls;       /* a null was written: HAS_NULLS at the finish */
 } gather_acc_t;
@@ -78,6 +86,9 @@ static void acc_abort(gather_acc_t* a) {
  * is created and grown as ray_str_vec_append's (ray_str_pool_reserve);
  * `range` when it would cross UINT32_MAX, as for any STR pool. */
 static ray_t* acc_pool_put(gather_acc_t* a, const char* p, uint32_t len, uint32_t* off) {
+    if (a->budget &&
+        atomic_fetch_sub_explicit(&a->budget->left, (int64_t)len, memory_order_relaxed) < (int64_t)len)
+        return ray_error("limit", "gather: past its byte budget");
     int64_t at;
     ray_err_t pe = ray_str_pool_reserve(&a->pool, len, &at);
     if (pe == RAY_ERR_RANGE)
@@ -413,6 +424,51 @@ static ray_t* grows_range(ray_col_src_t* src, const int64_t* ids, const int64_t*
 
 static ray_t* grows_par(ray_col_src_t* src, const int64_t* ids, int64_t n, ray_pool_t* pool, gather_acc_t* a, bool point);
 
+/* An encoded gather's work follows the vectors its rows fall in, each read
+ * through its codec, not the rows it keeps: a few thousand rows spread over
+ * a table touch most of its vectors.  So the pool is used when the rows
+ * reach RAY_PARALLEL_THRESHOLD, as for a plain gather, or when they fall in
+ * at least GATHER_PAR_VECS vectors (RAY_MORSEL_ELEMS rows each), the vector
+ * count that threshold stands for.  A STR column is gathered by vectors only
+ * from the threshold, as before: each task grows its own string pool and the
+ * pools are copied into one, so below it the pool would hold the gathered
+ * strings about three times over, where a column of another type holds no
+ * more than its tasks' decoded vectors. */
+#define GATHER_PAR_VECS (RAY_PARALLEL_THRESHOLD / RAY_MORSEL_ELEMS)
+
+/* Ascending ids fall in at least GATHER_PAR_VECS distinct vectors: counted
+ * until it is reached. */
+static bool grows_wide(const int64_t* ids, int64_t n) {
+    int64_t vecs = 0, last = -1;
+    for (int64_t k = 0; k < n; k++) {
+        int64_t v = ids[k] / RAY_MORSEL_ELEMS;
+        if (v != last && ++vecs >= GATHER_PAR_VECS) return true;
+        last = v;
+    }
+    return false;
+}
+
+/* At least GATHER_PAR_VECS of the selection's segments hold a row: eight
+ * flags per load, counted until it is reached. */
+static bool gsel_wide(const uint8_t* flags, int64_t nseg) {
+    int64_t vecs = 0, s = 0;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    for (; s + 8 <= nseg; s += 8) {
+        uint64_t w;
+        memcpy(&w, flags + s, 8);
+        if (!w) continue;
+        /* one bit per non-zero byte */
+        w = (w | (w >> 4)) & 0x0f0f0f0f0f0f0f0fULL;
+        w = (w | (w >> 2)) & 0x0303030303030303ULL;
+        w = (w | (w >> 1)) & 0x0101010101010101ULL;
+        if ((vecs += __builtin_popcountll(w)) >= GATHER_PAR_VECS) return true;
+    }
+#endif
+    for (; s < nseg; s++)
+        if (flags[s] != RAY_SEL_NONE && ++vecs >= GATHER_PAR_VECS) return true;
+    return false;
+}
+
 ray_t* ray_col_gather_rows(ray_col_src_t* src, const int64_t* ids, int64_t n, ray_t** out) {
     *out = NULL;
     if (n < 0) return ray_error("range", "gather: %lld rows", (long long)n);
@@ -429,7 +485,9 @@ ray_t* ray_col_gather_rows(ray_col_src_t* src, const int64_t* ids, int64_t n, ra
     /* ascending ids, many of them: pool tasks over position ranges, each
      * with its own cursor, writing its own output positions */
     ray_pool_t* pool = ray_pool_get();
-    if (sorted && ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD)) {
+    if (sorted && (ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD) ||
+                   (src->type != RAY_STR && ray_pool_par_dispatch_ok(pool, n, GATHER_PAR_VECS) &&
+                    grows_wide(ids, n)))) {
         err = grows_par(src, ids, n, pool, &a, point);
         if (err) { acc_abort(&a); return err; }
         return acc_finish(&a, src, out);
@@ -651,6 +709,7 @@ static ray_t* grows_par(ray_col_src_t* src, const int64_t* ids, int64_t n, ray_p
     grows_par_t c = { .src = src, .ids = ids, .pos0 = pos0, .acc = acc, .point = point };
     for (int64_t t = 0; t < ntask; t++) { acc[t].out = a->out; acc[t].ow = a->ow; }
     ray_scan_fail_init(&c.fail);
+    atomic_fetch_add_explicit(&g_par_gathers, 1, memory_order_relaxed);
     ray_pool_dispatch_n(pool, grows_task, &c, (uint32_t)ntask);
     ray_t* err = ray_scan_fail_finish(&c.fail, pool);
     for (int64_t t = 0; t < ntask; t++) a->nulls |= acc[t].nulls;
@@ -679,7 +738,14 @@ ray_t* ray_col_gather_sel(ray_col_src_t* src, ray_t* sel, ray_t** out) {
     ray_pool_t* pool = ray_pool_get();
     int64_t spt = RAY_DISPATCH_MORSELS;
     while ((nseg + spt - 1) / spt > (int64_t)RAY_POOL_INIT_TASKS) spt *= 2;
-    int64_t ntask = ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD) ? (nseg + spt - 1) / spt : 1;
+    bool par = ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD) ||
+               (in.flags && src->type != RAY_STR && ray_pool_par_dispatch_ok(pool, n, GATHER_PAR_VECS) &&
+                gsel_wide(in.flags, nseg));
+    /* a selection below the threshold is sparse: its segments go in
+     * runs, four tasks a worker, not one task per pool grain */
+    if (par && n < RAY_PARALLEL_THRESHOLD)
+        while ((nseg + spt - 1) / spt > (int64_t)ray_pool_total_workers(pool) * 4) spt *= 2;
+    int64_t ntask = par ? (nseg + spt - 1) / spt : 1;
     if (ntask <= 1) { ntask = 1; spt = nseg; }
     /* each task's first output position, from the selection's counts:
      * checked against total_pass before anything is written */
@@ -738,7 +804,7 @@ ray_t* ray_col_gather_sel(ray_col_src_t* src, ray_t* sel, ray_t** out) {
     return acc_finish(&a, src, out);
 }
 
-ray_t* ray_col_gather_span(ray_col_src_t* src, int64_t lo, int64_t hi, ray_t** out) {
+static ray_t* gather_span(ray_col_src_t* src, int64_t lo, int64_t hi, gather_budget_t* budget, ray_t** out) {
     *out = NULL;
     if (lo < 0 || hi < lo || hi > src->len || lo % RAY_MORSEL_ELEMS)
         return ray_error("range", "gather: rows [%lld, %lld) of %lld", (long long)lo, (long long)hi, (long long)src->len);
@@ -746,6 +812,16 @@ ray_t* ray_col_gather_span(ray_col_src_t* src, int64_t lo, int64_t hi, ray_t** o
     gather_acc_t a;
     ray_t* err = acc_open(&a, src, n);
     if (err) return err;
+    a.budget = budget;
+    /* the budget counts what ray_enccol_head_put will: the vector, then a
+     * STR pool's header and texts, so a gather that finishes is kept */
+    if (budget) {
+        int64_t fixed = (int64_t)ray_block_size(a.out) + (src->type == RAY_STR ? 32 : 0);
+        if (atomic_fetch_sub_explicit(&budget->left, fixed, memory_order_relaxed) < fixed) {
+            acc_abort(&a);
+            return ray_error("limit", "gather: past its byte budget");
+        }
+    }
     /* every row of every vector is read: no point reads */
     gsel_in_t in = { .src = src, .end = hi };
     const int64_t s_lo = lo / RAY_MORSEL_ELEMS, s_hi = (hi + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS;
@@ -774,7 +850,7 @@ ray_t* ray_col_gather_span(ray_col_src_t* src, int64_t lo, int64_t hi, ray_t** o
         for (int64_t t = 0; t < ntask; t++) pos0[t] = (s_lo + t * spt) * RAY_MORSEL_ELEMS - lo;
         pos0[ntask] = n;
         gsel_par_t c = { .in = in, .s_base = s_lo, .nseg = s_hi, .spt = spt, .pos0 = pos0, .acc = acc };
-        for (int64_t t = 0; t < ntask; t++) { acc[t].out = a.out; acc[t].ow = a.ow; }
+        for (int64_t t = 0; t < ntask; t++) { acc[t].out = a.out; acc[t].ow = a.ow; acc[t].budget = budget; }
         ray_scan_fail_init(&c.fail);
         ray_pool_dispatch_n(pool, gsel_task, &c, (uint32_t)ntask);
         err = ray_scan_fail_finish(&c.fail, pool);
@@ -788,8 +864,87 @@ ray_t* ray_col_gather_span(ray_col_src_t* src, int64_t lo, int64_t hi, ray_t** o
     return acc_finish(&a, src, out);
 }
 
+ray_t* ray_col_gather_span(ray_col_src_t* src, int64_t lo, int64_t hi, ray_t** out) {
+    return gather_span(src, lo, hi, NULL, out);
+}
+
+/* Several encoded columns under one selection, one pool task a column
+ * (ray_col_gather_sel_cols).  Task t gathers column ord[t]; the STR
+ * columns, the slowest, are first. */
+typedef struct {
+    ray_t* const*   encs;
+    ray_t*          sel;
+    ray_t**         outs;
+    const int64_t*  ord;
+    ray_scan_fail_t fail;
+} gcols_par_t;
+
+static void gcols_task(void* ctxp, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    gcols_par_t* c = (gcols_par_t*)ctxp;
+    for (int64_t t = start; t < end; t++) {
+        int64_t j = c->ord[t];
+        if (ray_scan_fail_skip(&c->fail, j)) continue;
+        /* inside a pool task: the gather runs on this thread */
+        ray_t* err = ray_col_gather_enc(c->encs[j], c->sel, false, NULL, 0, &c->outs[j]);
+        if (err) ray_scan_fail_note(&c->fail, j, err);
+    }
+}
+
+ray_t* ray_col_gather_sel_cols(ray_t* const* encs, int64_t n, ray_t* sel, ray_t** outs) {
+    for (int64_t j = 0; j < n; j++) outs[j] = NULL;
+    ray_rowsel_t* m = sel ? ray_rowsel_meta(sel) : NULL;
+    if (!m) return NULL;
+    int64_t cols = 0, strs = 0;
+    for (int64_t j = 0; j < n; j++)
+        if (encs[j]) { cols++; strs += ray_enccol_of(encs[j])->type == RAY_STR; }
+    ray_pool_t* pool = ray_pool_get();
+    if (cols < 2 || m->total_pass >= RAY_PARALLEL_THRESHOLD ||
+        !ray_pool_par_dispatch_ok(pool, m->total_pass, GATHER_PAR_VECS) ||
+        !gsel_wide(ray_rowsel_flags(sel), (int64_t)m->n_segs))
+        return NULL;                             /* each column gathers on its own */
+    int64_t ord_one[256];
+    int64_t* ord = cols <= 256 ? ord_one : (int64_t*)ray_alloc_raw((size_t)cols * sizeof(int64_t));
+    if (!ord) return ray_error("oom", "gather tasks");
+    int64_t a = 0, b = strs;
+    for (int64_t j = 0; j < n; j++) {
+        if (!encs[j]) continue;
+        if (ray_enccol_of(encs[j])->type == RAY_STR) ord[a++] = j; else ord[b++] = j;
+    }
+    gcols_par_t c = { .encs = encs, .sel = sel, .outs = outs, .ord = ord };
+    ray_scan_fail_init(&c.fail);
+    atomic_fetch_add_explicit(&g_par_gathers, 1, memory_order_relaxed);
+    ray_pool_dispatch_n(pool, gcols_task, &c, (uint32_t)cols);
+    ray_t* err = ray_scan_fail_finish(&c.fail, pool);
+    for (int64_t j = 0; err && j < n; j++)
+        if (outs[j]) { ray_release(outs[j]); outs[j] = NULL; }
+    if (ord != ord_one) ray_free_raw(ord);
+    return err;
+}
+
 ray_t* ray_col_gather_slot(ray_t* enc) {
     return (enc && enc->type == RAY_ENCCOL && !(enc->attrs & RAY_ATTR_SLICE)) ? enc : NULL;
+}
+
+ray_t* ray_col_gather_head(ray_t* enc, int64_t n, int64_t pool_cap, bool* over, ray_t** out) {
+    *out = NULL;
+    *over = false;
+    ray_col_src_t s;
+    ray_t* err = ray_col_src_bind(enc, &s);
+    if (err) return err;
+    gather_budget_t b;
+    atomic_init(&b.left, pool_cap);
+    err = gather_span(&s, 0, n < s.len ? n : s.len, &b, out);
+    ray_col_src_release(&s);
+    /* the budget spent: whatever else failed with it, nothing is kept and
+     * the caller reads the column another way */
+    if (atomic_load_explicit(&b.left, memory_order_relaxed) < 0) {
+        if (err) ray_error_free(err);
+        if (*out) { ray_release(*out); *out = NULL; }
+        *over = true;
+        return NULL;
+    }
+    return err;
 }
 
 ray_t* ray_col_gather_enc(ray_t* enc, ray_t* sel, bool by_rows, const int64_t* ids, int64_t n, ray_t** out) {

@@ -69,7 +69,8 @@
 (in [3 51 99] (at T 'k)) -- (in [3 51 99] (at P 'k))
 (find (at T 's) ['h 'a 'zz]) -- (find (at P 's) ['h 'a 'zz])
 (find (at T 'g) (at gs [31 1 39])) -- (find (at P 'g) (at gs [31 1 39]))
-(at (dict (at T 'k) (at T 'v)) [51 3]) -- (at (dict (at P 'k) (at P 'v)) [51 3])
+;; a dict holds each key once (#2607): k repeats
+(dict (at T 'k) (at T 'v)) !- domain
 (distinct (at T 'g)) -- (distinct (at P 'g))
 (count (distinct (at T 'g))) -- 32
 

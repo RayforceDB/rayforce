@@ -1,0 +1,93 @@
+;; #2610: (insert 't key rows) into a parted table adds the same number of
+;; rows to every physical column, as a table insert does: an atom adds one
+;; row, a collection its length (zero included).  An atom beside vectors of
+;; another length is refused with the table insert's own message, never
+;; repeated across the batch.
+(.sys.exec "rm -rf /tmp/rfl_parted_insert_rows")
+(set root "/tmp/rfl_parted_insert_rows/db")
+(.db.splayed.set (format "%/2026.08.04/t/" root) (table ['id 'px] (list [1 2] [1.5 2.5])) (format "%/.sym" root))
+(set A (.db.parted.get root 't))
+(set k 2026.08.04)
+(set msg (fn [e] (at e 'msg)))
+(set T (table ['id 'px] (list [1 2] [1.5 2.5])))
+
+;; ── the issue: an atom beside vectors ────────────────────────────────────
+(try (insert 'A k (list 9 [7.5 8.5])) msg) -- "insert: column 1 adds 2 rows, column 0 adds 1"
+(try (insert 'T (list 9 [7.5 8.5])) msg) -- "insert: column 1 adds 2 rows, column 0 adds 1"
+(try (insert 'A k (list [9 10] 7.5)) msg) -- (try (insert 'T (list [9 10] 7.5)) msg)
+(insert 'A k (list 9 [7.5 8.5])) !- length
+;; the mapped target keeps its rows
+(at A 'id) -- [1 2]
+(at A 'px) -- [1.5 2.5]
+;; a value target is refused alike
+(insert A k (list 9 [7.5 8.5])) !- length
+(insert A k (list [9 10] 7.5)) !- length
+;; a dict, in either key order
+(try (insert 'A k (dict ['id 'px] (list 9 [7.5 8.5]))) msg) -- (try (insert 'T (dict ['id 'px] (list 9 [7.5 8.5]))) msg)
+(try (insert 'A k (dict ['px 'id] (list [7.5 8.5] 9))) msg) -- (try (insert 'T (dict ['px 'id] (list [7.5 8.5] 9))) msg)
+(insert 'A k (dict ['px 'id] (list [7.5 8.5] 9))) !- length
+;; vectors of two lengths
+(try (insert 'A k (list [9 10] [7.5])) msg) -- "insert: column 1 adds 1 rows, column 0 adds 2"
+;; an atom beside an empty vector
+(try (insert 'A k (list 9 (take [1.5] 0))) msg) -- "insert: column 1 adds 0 rows, column 0 adds 1"
+(insert 'A k (list (take [1] 0) 7.5)) !- length
+;; a later key is refused and starts no partition: the last key still grows
+(insert 'A 2026.08.05 (list 9 [7.5 8.5])) !- length
+(count A) -- 2
+
+;; ── what every column adds alike is appended ─────────────────────────────
+;; one row of atoms (copies the mapped segment)
+(insert 'A k (list 3 3.5)) -- 'A
+;; an atom beside one-element vectors
+(insert 'A k (list 4 [4.5])) -- 'A
+(insert 'A k (list [5] 5.5)) -- 'A
+;; equal vectors
+(insert 'A k (list [6 7] [6.5 7.5])) -- 'A
+;; a dict, atoms or vectors
+(insert 'A k (dict ['px 'id] (list 8.5 8))) -- 'A
+(insert 'A k (dict ['id 'px] (list [9 10] [9.5 10.5]))) -- 'A
+;; a table
+(insert 'A k (table ['px 'id] (list [11.5 12.5] [11 12]))) -- 'A
+;; all-empty vectors are a no-op
+(insert 'A k (list (take [1] 0) (take [1.5] 0))) -- 'A
+(at A 'id) -- [1 2 3 4 5 6 7 8 9 10 11 12]
+(at A 'px) -- [1.5 2.5 3.5 4.5 5.5 6.5 7.5 8.5 9.5 10.5 11.5 12.5]
+(at A 'date) -- (take [2026.08.04] 12)
+
+;; ── a target grown in place keeps its rows when refused ──────────────────
+(insert 'A k (list 13 [13.5 14.5])) !- length
+(insert 'A k (list [13 14] 13.5)) !- length
+(insert 'A k (dict ['id 'px] (list 13 [13.5 14.5]))) !- length
+(count A) -- 12
+(at A 'px) -- [1.5 2.5 3.5 4.5 5.5 6.5 7.5 8.5 9.5 10.5 11.5 12.5]
+;; and so does a second binding to it
+(set V A)
+(insert 'A k (list 13 [13.5 14.5])) !- length
+(insert V k (list 13 [13.5 14.5])) !- length
+(count A) -- 12
+(count V) -- 12
+(insert 'A k (list [13 14] [13.5 14.5])) -- 'A
+(count A) -- 14
+(count V) -- 12
+(at V 'id) -- [1 2 3 4 5 6 7 8 9 10 11 12]
+(set V 0)
+
+;; ── a list column takes a vector as one cell ─────────────────────────────
+(set lroot "/tmp/rfl_parted_insert_rows/nest")
+(.db.splayed.set (format "%/2026.08.04/l/" lroot) (table ['acct 'brk] (list ['a 'b] (list [1 2] [3]))) (format "%/.sym" lroot))
+(set L (.db.parted.get lroot 'l))
+(set P (table ['acct 'brk] (list ['a 'b] (list [1 2] [3]))))
+(insert 'L k (list 'c [5 6])) -- 'L
+(insert P (list 'c [5 6])) -- (table ['acct 'brk] (list ['a 'b 'c] (list [1 2] [3] [5 6])))
+;; a list, a dict or a vector of cells for two rows is one cell beside two
+(try (insert 'L k (list ['d 'e] (list [7] [8 9]))) msg) -- (try (insert P (list ['d 'e] (list [7] [8 9]))) msg)
+(insert 'L k (list ['d 'e] (list [7] [8 9]))) !- length
+(insert 'L k (dict ['acct 'brk] (list ['d 'e] (list [7] [8 9])))) !- length
+(insert 'L k (list ['d 'e] [7 8])) !- length
+(insert 'L k (list ['d 'e] (take (list [1]) 0))) !- length
+(at L 'acct) -- ['a 'b 'c]
+;; a table gives the list column its cells
+(insert 'L k (table ['acct 'brk] (list ['d 'e] (list [7] [8 9])))) -- 'L
+(at L 'acct) -- ['a 'b 'c 'd 'e]
+(at L 'brk) -- (list [1 2] [3] [5 6] [7] [8 9])
+(.sys.exec "rm -rf /tmp/rfl_parted_insert_rows") -- 0

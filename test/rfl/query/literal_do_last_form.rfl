@@ -1,0 +1,66 @@
+;; A do whose earlier forms are literals is its last form in a select and
+;; an update when that form binds no name: a call and a quoted form are read
+;; as written without the do, at the rows where: keeps, as a literal and a
+;; bare name are since #2575.  Each right side is the arm without the do.
+(set t (table [v k] (list [1 2 3 4] [1 2 1 2])))
+(set G [3 5 6 7])
+(set Z 1)
+;; a call as the last form
+(at (update {r: (first (if true (do 0 (if (> Z 0) G (til 4))) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+(at (select {r: (first (if true (do 0 (if (> Z 0) G (til 4))) 0)) c: v from: t where: (> v 1)}) 'r) -- [5 5 5]
+(at (select {r: (first (if true (do 0 (if (> Z 0) G (til 4))) 0)) from: t where: (> v 1)}) 'r) -- [5]
+(at (update {r: (first (if true (do 0 (+ G 1)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 6 6 6]
+(at (select {r: (first (if true (do 0 (+ G 1)) 0)) c: v from: t where: (> v 1)}) 'r) -- [6 6 6]
+(at (select {r: (first (if (> (sum v) 5) (do 0 (+ G 1)) 0)) from: t where: (> v 1)}) 'r) -- [6]
+(at (select {r: (last (if (> (sum v) 5) (do 0 0 (til 4)) 0)) from: t where: (> v 1)}) 'r) -- [3]
+;; a quoted form as the last form
+(at (update {r: (first (if true (do 0 (quote [3 5 6 7])) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+(at (select {r: (first (if true (do 0 (quote [3 5 6 7])) 0)) c: v from: t where: (> v 1)}) 'r) -- [5 5 5]
+;; a do of literals as the last form
+(at (update {r: (first (if true (do 0 (do 0 (+ G 1))) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 6 6 6]
+(at (select {r: (first (if false 0 (do 'a "s" (+ G 1)))) c: v from: t where: (> v 1)}) 'r) -- [6 6 6]
+;; a container, a dotted name or a lambda written in place in the last form
+(set D {one: 1})
+(set L2 (list 1))
+(set T2 (table [c] (list [3 5 6 7])))
+(at (update {r: (first (if true (do 0 (+ G (at D 'one))) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 6 6 6]
+(at (update {r: (first (if true (do 0 (+ G (count L2))) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 6 6 6]
+(at (update {r: (first (if true (do 0 (+ G (- (count T2) 3))) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 6 6 6]
+(at (update {r: (first (if true (do 0 (+ G D.one)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 6 6 6]
+(at (update {r: (first (if true (do 0 ((fn [x] (+ x 1)) G)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 6 6 6]
+;; under by:, each group's answer, an effect run once per group taking it
+(at (select {r: (first (if true (do 0 (+ G 1)) 0)) from: t by: k}) 'r) -- [4 6]
+(at (update {r: (first (if (> (sum v) 5) (do 0 (+ G 1)) 0)) from: t by: k}) 'r) -- [0 6 0 6]
+(at (update {r: (first (if true (do 0 (quote [3 5 6 7])) 0)) from: t by: k}) 'r) -- [3 5 3 5]
+(at (select {r: (first (if (> (sum v) 5) (do 0 (quote [3 5 6 7])) 0)) from: t by: k}) 'r) -- [0 5]
+(select {r: (first (if true (do 0 (do [3 5])) 0)) from: t by: k}) !- length
+(set n 0)
+(at (select {r: (first (if true (do 0 (do (set n (+ n 1)) G)) 0)) from: t by: k}) 'r) -- [3 5]
+n -- 2
+;; as before: the same value with the do or without
+(at (select {r: (first (if (> (sum v) 5) (do 0 (+ G 1)) 0)) from: t by: k}) 'r) -- [0 6]
+(at (select {r: (first (if true (do 0 (til 2)) 0)) from: t by: k}) 'r) -- [0 0]
+(at (update {r: (first (if true (do 0 (til 4)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 0 0 0]
+;; as before: a name or a let among the earlier forms keeps the do
+(at (update {r: (first (if true (do (let q 1) G) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 3 3 3]
+(at (update {r: (first (if true (do Z G) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 3 3 3]
+;; as before: a last form binding a let is the do's to scope
+(set yy 100)
+(at (select {r: (do (do 0 (let yy 5)) (+ yy v)) from: t}) 'r) -- [101 102 103 104]
+(at (update {r: (do (do 0 (let yy 5)) (+ yy v)) from: t}) 'r) -- [101 102 103 104]
+(at (select {r: (do (do (let yy 5)) (+ yy v)) from: t}) 'r) -- [101 102 103 104]
+(at (update {r: (first (if true (do 0 (+ (let q 1) G)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 4 4 4]
+;; as before: so is one eval runs, by any name
+(at (select {r: (if true (do (do 0 (eval (quote (let yy 5)))) (+ yy v)) 0) from: t}) 'r) -- [101 102 103 104]
+(set ev eval)
+(at (update {r: (do (do 0 (ev (parse "(let yy 5)"))) (+ yy v)) from: t}) 'r) -- [101 102 103 104]
+;; as before: so is a let or an eval through a dotted name, a computed
+;; callee or a value
+(set ns {e: eval l: let})
+(at (select {r: (if true (do (do 0 (ns.l yy 5)) (+ yy v)) 0) from: t}) 'r) -- [101 102 103 104]
+(at (select {r: (if true (do (do 0 (ns.e (quote (let yy 5)))) (+ yy v)) 0) from: t}) 'r) -- [101 102 103 104]
+(at (select {r: (if true (do (do 0 ((if true eval eval) (quote (let yy 5)))) (+ yy v)) 0) from: t}) 'r) -- [101 102 103 104]
+(at (update {r: (if true (do (do 0 (first (map eval (list (quote (let yy 5)))))) (+ yy v)) 0) from: t}) 'r) -- [101 102 103 104]
+(set getev (fn [] eval))
+(at (update {r: (if true (do (do 0 (first (map (getev) (list (quote (let yy 5)))))) (+ yy v)) 0) from: t}) 'r) -- [101 102 103 104]
+yy -- 100

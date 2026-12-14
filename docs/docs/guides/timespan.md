@@ -40,6 +40,7 @@ extracts its time of day; casting a timespan to I64 exposes its raw count.
 |---|---|
 | `timestamp - timestamp`, `time - time` | TIMESPAN |
 | `timestamp + span`, `timestamp - span`, `span + timestamp` | TIMESTAMP |
+| `date + span`, `date - span`, `span + date`, `span - date` | TIMESTAMP, counted exactly; a result outside the TIMESTAMP range is null |
 | `time + span`, `time - span`, `span + time`, `span - time` | TIME, floored to the millisecond; no 24 h wrap, a result past the 32-bit range is null |
 | `time + time` | Type error, as `timestamp + timestamp` |
 | `time div span`, `time / span` | Type error (a span divided by a time reads the time as its millisecond count) |
@@ -57,9 +58,10 @@ extracts its time of day; casting a timespan to I64 exposes its raw count.
 | Comparisons with another span or an integer count | BOOL |
 | `sum spans` | TIMESPAN; skips nulls |
 | `avg spans`, `med spans`, `quantile spans p` | TIMESPAN, rounded to the nanosecond (half away from zero); skip nulls |
-| `dev`, `stddev`, `dev_pop`, `mdev` | TIMESPAN; a variance is a squared duration and stays F64 |
+| `dev`, `stddev`, `mdev` | TIMESPAN; a variance is a squared duration and stays F64 |
 | `min`, `max`, `first`, `last` | Preserve TIMESPAN |
 | `min span number`, `max span number`, either order, any numeric type | TIMESPAN: the number counts nanoseconds, a float rounded first (see below) |
+| `min span x`, `max span x` with x a TIME or a TIMESTAMP, either order | each cell the winner in its own type: a vector of one type, or a LIST when the winners differ (see [Result types](../language/math.md#result-types)) |
 | `sums`, `mins`, `maxs`, `msum`, `mmin`, `mmax`, `deltas` | TIMESPAN |
 | `avgs`, `mavg` | TIMESPAN, rounded to the nanosecond |
 | `ratios` | F64 |

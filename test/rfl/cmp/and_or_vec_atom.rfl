@@ -1,0 +1,33 @@
+;; and / or of a boolean vector with an atom, either side: each element with
+;; the atom's truth, read once for the whole vector
+(set B [true false true false])
+(and B true) -- [true false true false]
+(and B false) -- [false false false false]
+(and true B) -- [true false true false]
+(and false B) -- false
+(or B true) -- [true true true true]
+(or B false) -- [true false true false]
+(or false B) -- [true false true false]
+(or true B) -- true
+;; the atom's truth: a number, a null, a symbol
+(and B 1) -- [true false true false]
+(and B 0) -- [false false false false]
+(or B 0) -- [true false true false]
+(or B 7) -- [true true true true]
+(and B 0Nl) -- [false false false false]
+(or B 0Nl) -- [true false true false]
+(and B 'x) -- [true false true false]
+;; empty and one-element vectors
+(and (take B 0) true) -- (take [true] 0)
+(or (take B 0) false) -- (take [true] 0)
+(and [true] true) -- [true]
+(or [false] false) -- [false]
+;; two vectors of other lengths raise length, as before
+(and B [true false]) !- length
+(or B [true false]) !- length
+;; a vector of a thousand elements: every element read
+(set L (take [true false false] 1000))
+(sum (and L true)) -- 334
+(sum (or L true)) -- 1000
+(sum (and true L)) -- 334
+(sum (or L false)) -- 334

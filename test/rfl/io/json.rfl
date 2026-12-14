@@ -169,12 +169,17 @@
 (at (.json.parse many) "k7") -- 157
 (key (.json.parse many)) -- (as 'STR (map (fn [i] (format "k%" i)) (til 50)))
 ;; keys crafted to collide in a hash table cost what ordinary keys of the
-;; same count and length cost: duplicates are found by sorting the keys
+;; same count and length cost: duplicates are found by sorting the keys.
+;; The two take about the same time; the hash table these keys were crafted
+;; against took 100 to 150 times longer, so each side is the fastest of five
+;; runs (one slow run on a loaded machine is not the code) and the bound
+;; leaves a factor of ten (#2090)
 (set CK (read "test/data/json/collide_8000.json"))
 (set OK (concat "{" (concat (str-join (map (fn [i] (format "\"k%\":1" (+ 100000000000 i))) (til 8000)) ",") "}")))
 (count CK) -- (count OK)
 (count (.json.parse CK)) -- 8000
-(< (timeit (.json.parse CK) 3) (+ 20.0 (* 10.0 (timeit (.json.parse OK) 3)))) -- true
+(set best (fn [f] (min (map (fn [i] (f)) (til 5)))))
+(< (best (fn [] (timeit (.json.parse CK)))) (+ 20.0 (* 10.0 (best (fn [] (timeit (.json.parse OK))))))) -- true
 
 ;; ─── caps: depth, nodes, input, allocation ─────────────────────────────────
 ;; the decoded-string buffer counts: a 200-byte string with an escape needs

@@ -47,6 +47,7 @@
 #include "ops/cdfuse.h"        /* ray_cd_bounded, ray_cd_bounded_all */
 #include "core/platform.h"
 #include "core/pool.h"
+#include "core/errpath.h"      /* ray_err_path: a path as a message shows it */
 #include <math.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -194,6 +195,8 @@ static test_result_t test_no_mapping_leak(void) {
 static const int64_t g_tr_dv[4] = { 5, 700000000003ll, 91, 98765432109876ll };
 static test_result_t test_truncated_fails_whole(void) {
     const char* p = ray_test_tmp(ENCCOL_TMP "/tr");
+    char pe[RAY_ERR_PATH_MAX + 1];
+    const char* pm = ray_err_path(p, pe);          /* as the message names it (#1883) */
     int64_t d[RAY_ENC_VEC];
     for (int i = 0; i < RAY_ENC_VEC; i++) d[i] = g_tr_dv[(uint32_t)((uint32_t)i * 2654435761u) >> 30];
     ray_t* v = ray_vec_from_raw(RAY_I64, d, RAY_ENC_VEC);
@@ -217,9 +220,9 @@ static test_result_t test_truncated_fails_whole(void) {
             FAILF("cut at %ld of %ld: opened", cuts[k], full);
         }
         const char* msg = ray_error_msg();
-        if (strcmp(ray_err_code(r), "corrupt") != 0 || !msg || !strstr(msg, p)) {
-            char got[512];
-            snprintf(got, sizeof got, "%s: %s", ray_err_code(r), msg ? msg : "(no message)");
+        if (strcmp(ray_err_code(r), "corrupt") != 0 || !msg || !strstr(msg, pm)) {
+            char got[1024];
+            TEST_PATHF(got, "%s: %s", ray_err_code(r), msg ? msg : "(no message)");
             ray_error_free(r);
             FAILF("cut at %ld of %ld: %s", cuts[k], full, got);
         }
@@ -334,9 +337,9 @@ static test_result_t test_consumers_refuse(void) {
         static const char* files[] = { "fwd_offsets", "fwd_targets", "rev_offsets", "rev_targets",
                                        "fwd_rowmap", "rev_rowmap", "meta" };
         for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
-            char fp[256], bak[260];
-            snprintf(fp, sizeof fp, "%s/%s", rd, files[i]);
-            snprintf(bak, sizeof bak, "%s.bak", fp);
+            char fp[1024], bak[1024];
+            TEST_PATHF(fp, "%s/%s", rd, files[i]);
+            TEST_PATHF(bak, "%s.bak", fp);
             TEST_ASSERT_EQ_I(rename(fp, bak), 0);
             ray_t* orig = ray_col_load(bak);                /* the original column, rewritten as generation 2 */
             TEST_ASSERT_TRUE(orig && !RAY_IS_ERR(orig));
@@ -1433,7 +1436,7 @@ static test_result_t test_point_raw(void) {
             }
         }
         TEST_ASSERT_TRUE(served > 0);
-        ray_release(m); ray_release(c); ray_release(v);
+        ray_release(c); ray_release(v);                       /* m is borrowed: the column frees it */
     }
     PASS();
 }
@@ -1491,7 +1494,7 @@ static test_result_t test_want_points(void) {
     b0 = ray_vm_willneed_bytes();
     ray_enccol_want_points(e, rows, NR, 0);
     TEST_ASSERT_TRUE(ray_vm_willneed_bytes() == b0);
-    ray_release(m); ray_release(c); ray_release(v);
+    ray_release(c); ray_release(v);                           /* m is borrowed: the column frees it */
     PASS();
 }
 
@@ -2105,12 +2108,12 @@ static ray_err_t write_splayed_gen2(const char* dir, ray_t* tbl) {
     ray_t* names = ray_vec_new(RAY_STR, nc);
     for (int64_t c = 0; c < nc; c++) {
         ray_t* nm = ray_sym_str(ray_table_col_name(tbl, c));
-        char p[512]; snprintf(p, sizeof p, "%s/%.*s", dir, (int)ray_str_len(nm), ray_str_ptr(nm));
+        char p[1024]; TEST_PATHF(p, "%s/%.*s", dir, (int)ray_str_len(nm), ray_str_ptr(nm));
         ray_err_t e = ray_col_save_gen(ray_table_get_col_idx(tbl, c), p, 2);
         if (e != RAY_OK) { ray_release(names); return e; }
         names = ray_str_vec_append(names, ray_str_ptr(nm), ray_str_len(nm));
     }
-    char p[512]; snprintf(p, sizeof p, "%s/.d", dir);
+    char p[1024]; TEST_PATHF(p, "%s/.d", dir);
     ray_err_t e = ray_col_save(names, p);
     ray_release(names);
     return e;
@@ -2205,7 +2208,7 @@ static test_result_t test_table_col_nrows_shapes(void) {
  * gen2_mask has bit p set, generation 0 otherwise. */
 static ray_err_t write_parted(const char* root, int gen2_mask, int64_t rows) {
     for (int p = 0; p < 3; p++) {
-        char dir[512]; snprintf(dir, sizeof dir, "%s/2024.01.0%d/t", root, p + 1);
+        char dir[1024]; TEST_PATHF(dir, "%s/2024.01.0%d/t", root, p + 1);
         ray_t* t = tbl2(rows);
         ray_err_t e;
         if (gen2_mask & (1 << p)) e = write_splayed_gen2(dir, t);
@@ -2266,9 +2269,9 @@ static test_result_t test_parted_equals_gen0(void) {
     TEST_ASSERT_EQ_I(write_parted(ray_test_tmp(ENCCOL_TMP "/pg0"), 0x0, 3000), RAY_OK);
     /* the same rows in both (rng is consumed per write): rewrite pg0 from pg2's columns */
     for (int p = 0; p < 3; p++) {
-        char d2[512], d0[512];
-        snprintf(d2, sizeof d2, ray_test_tmp(ENCCOL_TMP "/pg2/2024.01.0%d/t"), p + 1);
-        snprintf(d0, sizeof d0, ray_test_tmp(ENCCOL_TMP "/pg0/2024.01.0%d/t"), p + 1);
+        char d2[1024], d0[1024];
+        TEST_PATHF(d2, "%s/pg2/2024.01.0%d/t", ray_test_tmp(ENCCOL_TMP), p + 1);
+        TEST_PATHF(d0, "%s/pg0/2024.01.0%d/t", ray_test_tmp(ENCCOL_TMP), p + 1);
         ray_t* src = ray_read_splayed(d2, NULL);
         TEST_ASSERT_TRUE(src && !RAY_IS_ERR(src));
         int64_t nc = ray_table_ncols(src);
@@ -2598,6 +2601,65 @@ static int64_t cell_i64(ray_t* v, int64_t i) {
     }
 }
 
+/* ray_col_gather_head under a byte cap (#2273): the cap counts what
+ * ray_enccol_head_put keeps, the result vector's block, a STR pool's header
+ * and the texts copied, so a gather that finishes fits it and one that
+ * would not stops, frees what it built and the error it stopped with, and
+ * sets *over.  10,000 stopped gathers leave the heap as it was. */
+static test_result_t test_gather_head_cap(void) {
+    const int64_t n = 4096;
+    ray_t* v = ray_vec_new(RAY_STR, n);
+    TEST_ASSERT_NOT_NULL(v);
+    char txt[200];
+    for (int64_t i = 0; i < n; i++) {
+        memset(txt, 'a' + (int)(i % 26), sizeof txt);
+        snprintf(txt, 16, "%lld", (long long)i);
+        txt[strlen(txt)] = '-';
+        v = ray_str_vec_append(v, txt, sizeof txt);
+        TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
+    }
+    TEST_ASSERT_EQ_I(ray_col_save_gen(v, ray_test_tmp(ENCCOL_TMP "/ghc"), 2), RAY_OK);
+    ray_t* enc = ray_col_mmap(ray_test_tmp(ENCCOL_TMP "/ghc"));
+    TEST_ASSERT_TRUE(enc && !RAY_IS_ERR(enc) && enc->type == RAY_ENCCOL);
+    const int64_t vec = 32 + n * 16, take = 1000;
+    bool over = false;
+    ray_t* out = NULL;
+    /* a cap the whole result fits: gathered, and within it as head_put counts */
+    ray_t* err = ray_col_gather_head(enc, take, (int64_t)2 << 20, &over, &out);
+    TEST_ASSERT_TRUE(!err && !over && out && out->len == take);
+    int64_t b = (int64_t)ray_block_size(out) + (out->str_pool ? (int64_t)ray_block_size(out->str_pool) : 0);
+    TEST_ASSERT_TRUE(b <= ((int64_t)2 << 20));
+    for (int64_t i = 0; i < take; i++) {
+        size_t la = 0, lb = 0;
+        const char* a = ray_str_vec_get(out, i, &la);
+        const char* c = ray_str_vec_get(v, i, &lb);
+        TEST_ASSERT_TRUE(la == lb && memcmp(a, c, la) == 0);
+    }
+    ray_release(out);
+    /* exactly what it builds: kept; a byte less: stopped */
+    err = ray_col_gather_head(enc, take, b, &over, &out);
+    TEST_ASSERT_TRUE(!err && !over && out);
+    ray_release(out);
+    err = ray_col_gather_head(enc, take, b - 1, &over, &out);
+    TEST_ASSERT_TRUE(!err && over && !out);
+    /* a cap the vector alone passes: stopped before any text */
+    err = ray_col_gather_head(enc, n, vec - 1, &over, &out);
+    TEST_ASSERT_TRUE(!err && over && !out);
+    /* stopped gathers free all they built */
+    ray_mem_stats_t m0, m1;
+    ray_mem_stats(&m0);
+    for (int k = 0; k < 10000; k++) {
+        err = ray_col_gather_head(enc, take, vec + 32 + 1000, &over, &out);
+        TEST_ASSERT_TRUE(!err && over && !out);
+    }
+    ray_mem_stats(&m1);
+    TEST_ASSERT_EQ_U(m1.bytes_allocated, m0.bytes_allocated);
+    TEST_ASSERT_NULL(ray_enccol_decoded_peek(enc));
+    ray_release(enc);
+    ray_release(v);
+    PASS();
+}
+
 /* ray_col_gather_span reads rows [lo, hi) of a generation-2 column as a
  * plain vector equal to those rows of the source — nulls (HAS_NULLS where
  * the rows hold one), STR pools, spans that cross the 64 K-row chunks, end
@@ -2699,6 +2761,7 @@ const test_entry_t enccol_entries[] = {
     { "enccol/take_show_read_window", test_take_show_read_window, enccol_setup, enccol_teardown },
     { "enccol/decode_kept_budget",    test_decode_kept_budget,    enccol_setup, enccol_teardown },
     { "enccol/gather_span_bounded_read_window", test_gather_span_bounded_read_window, enccol_setup, enccol_teardown },
+    { "enccol/gather_head_cap", test_gather_head_cap, enccol_setup, enccol_teardown },
     { "enccol/cache_trim_at_boundary", test_cache_trim_at_boundary, enccol_setup, enccol_teardown },
     { "enccol/cache_trim_str_pool",   test_cache_trim_str_pool,   enccol_setup, enccol_teardown },
     { "enccol/cache_trim_parted",     test_cache_trim_parted,     enccol_setup, enccol_teardown },

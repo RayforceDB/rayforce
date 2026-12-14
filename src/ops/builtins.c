@@ -25,6 +25,7 @@
  */
 
 #include "core/termesc.h"   /* paths in traces printed escaped (#1935) */
+#include "table/dict.h"
 #include "table/domain.h"   /* symbols a print must resolve */
 #include "core/timespan.h"
 #include "core/numparse.h"    /* ray_strtod_c, ray_snprintf_c */
@@ -34,6 +35,7 @@
 #include "lang/eval.h"
 #include "lang/internal.h"
 #include "table/table.h"
+#include "table/dict.h"     /* ray_dict_merge: concat of two dicts */
 #include "ops/idxop.h"       /* ray_index_carry_append: keep a hash index across concat */
 #include "lang/env.h"
 #include "core/platform.h"   /* ray_vm_map_fd_ro / ray_vm_unmap_file (tracked) */
@@ -687,6 +689,7 @@ ray_t* ray_read_value_fn(ray_t** args, int64_t n) {
  * Also accepts (resolve db tbl) for compat — just ignores db. */
 ray_t* ray_resolve_fn(ray_t** args, int64_t n) {
     if (n < 1) return ray_error("arity", "resolve expects at least 1 argument");
+    ray_env_widen_windows();   /* a name given at run time (#2757) */
 
     /* Evaluate all args */
     ray_t* tbl = NULL;
@@ -1257,8 +1260,10 @@ ray_t* ray_read_csv_parted_fn(ray_t** args, int64_t n) {
         if (stat(dest, &st) != 0 && stat(staging, &st) == 0) {
             char m[256];
             snprintf(m, sizeof m, "%s", ray_err_msg(copts.err));
+            /* its own class: a parse error, or a value no symbol holds */
+            const char* code = ray_err_code_str(ray_err_from_obj(copts.err));
             ray_error_free(copts.err);
-            return ray_error("parse", "%s%s", m, note);
+            return ray_error(code, "%s%s", m, note);
         }
         return copts.err;
     }
@@ -1888,7 +1893,7 @@ static ray_t* cast_vec_numeric(ray_t* type_sym, ray_t* val, int8_t out_type) {
             size_t slen = 0;
             const char* sp = ray_str_vec_get(val, i, &slen);
             int64_t id = ray_sym_intern(sp ? sp : "", sp ? slen : 0);
-            if (id < 0) { ray_release(vec); return ray_error("oom", NULL); }
+            if (id < 0) { ray_release(vec); return ray_sym_intern_error(sp, sp ? slen : 0); }
             ids[i] = id;
         }
         ray_t* result = cast_vec_copy_nulls(vec, val);
@@ -2047,12 +2052,35 @@ ray_t* cast_str_cells(ray_t* type_sym, ray_t* val, bool may_nest) {
 
 static __attribute__((noinline))
 ray_t* cast_str_flat(ray_t* type_sym, ray_t* val) {
+    /* A vector of a file's symbols: its cells as runtime symbols at once
+     * (ray_sym_vec_runtime_copy), not one translation per cell. */
+    if (val->type == RAY_SYM && ray_sym_vec_domain(val) != ray_sym_runtime_domain()) {
+        ray_t* rv = ray_sym_vec_runtime_copy(val);
+        if (RAY_IS_ERR(rv)) return rv;
+        ray_t* out = cast_str_cells(type_sym, rv, false);
+        ray_release(rv);
+        return out;
+    }
     return cast_str_cells(type_sym, val, false);
 }
 
 static __attribute__((noinline))
 ray_t* cast_str_list(ray_t* type_sym, ray_t* val) {
     return cast_str_cells(type_sym, val, true);
+}
+
+/* The runtime id of SYM cell `i` of `v`.  `rt`: `v` is over the runtime
+ * domain (sym_cells_runtime), its cell the id.  A cell over a symbol file
+ * is a position there: its text alone is interned, not the file's whole
+ * vocabulary, which a few keys out of a large file do not need.  -1 when
+ * the intern fails. */
+static inline bool sym_cells_runtime(ray_t* v) { return ray_sym_vec_domain(v) == ray_sym_runtime_domain(); }
+static __attribute__((noinline, cold)) int64_t sym_cell_intern_file(ray_t* v, int64_t i) {
+    ray_t* s = ray_sym_vec_cell(v, i);
+    return s ? ray_sym_intern(ray_str_ptr(s), ray_str_len(s)) : -1;
+}
+static inline __attribute__((always_inline)) int64_t sym_cell_intern_one(ray_t* v, int64_t i, bool rt) {
+    return rt ? ray_read_sym(ray_data(v), i, RAY_SYM, v->attrs) : sym_cell_intern_file(v, i);
 }
 
 ray_t* ray_cast_fn(ray_t* type_sym, ray_t* val) {
@@ -2345,6 +2373,7 @@ ray_t* ray_cast_fn(ray_t* type_sym, ray_t* val) {
             const char* sp = ray_str_ptr(val);
             size_t slen = ray_str_len(val);
             int64_t id = ray_sym_intern(sp, slen);
+            if (id < 0) return ray_sym_intern_error(sp, slen);
             return ray_sym(id);
         }
         /* Integer/bool atom -> symbol: convert to plain number string */
@@ -2835,8 +2864,10 @@ ray_t* ray_cast_fn(ray_t* type_sym, ray_t* val) {
             ray_t** col_ptrs = (ray_t**)ray_data(dvals);
             ray_t* tbl = ray_table_new(ncols);
             if (RAY_IS_ERR(tbl)) return tbl;
+            bool rt = sym_cells_runtime(dkeys);   /* once, not per cell */
             for (int64_t c = 0; c < ncols; c++) {
-                int64_t col_name = ray_read_sym(ray_data(dkeys), c, RAY_SYM, dkeys->attrs);
+                int64_t col_name = sym_cell_intern_one(dkeys, c, rt);
+                if (col_name < 0) { ray_release(tbl); return ray_error("oom", NULL); }
                 ray_t* col_val = col_ptrs[c];
                 ray_retain(col_val);
                 tbl = ray_table_add_col(tbl, col_name, col_val);
@@ -3312,12 +3343,17 @@ as_list:;
 }
 
 /* (dict keys vals) -> dict.  Wraps two parallel containers as a [keys,
- * vals] block.  When vals is shorter than keys, the tail is filled with
- * typed null I64.  Both inputs are copied (refs retained) — caller keeps
- * ownership of the originals. */
+ * vals] block.  When vals is a list shorter than keys, the tail is filled
+ * with typed null I64; a vector shorter than keys is a length error.  Both
+ * inputs are copied (refs retained) — caller keeps ownership of the
+ * originals. */
 ray_t* ray_dict_fn(ray_t* keys, ray_t* vals) {
     if (!ray_is_vec(keys)) return ray_error("type", "dict: keys must be a vector, got %s", ray_type_name(keys->type));
+    ray_t* bad = ray_dict_keys_check(keys, "dict");
+    if (bad) return bad;
     int64_t n = keys->len;
+    if (ray_is_vec(vals) && vals->type != RAY_LIST && vals->len < n)
+        return ray_error("length", "dict: %lld keys, %lld values", (long long)n, (long long)vals->len);
 
     /* Hold a fresh ref to keys so ownership is transferred into the dict. */
     ray_retain(keys);
@@ -4692,7 +4728,7 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
         ray_t* r = ray_vec_concat(a, b);
         /* An append onto an indexed vector keeps the index when every
          * appended key is new (see ray_index_carry_append). */
-        if (r && !RAY_IS_ERR(r) && ray_index_has(a)) ray_index_carry_append(a, r);
+        if (r && !RAY_IS_ERR(r) && ray_index_has(a)) (void)ray_index_carry_append(a, r);
         return r;
     }
     /* Concat typed vec + boxed list or boxed list + typed vec -> boxed list */
@@ -4777,8 +4813,11 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
              * cells are b-domain — re-express b per cell into the runtime
              * domain (the output's; no-op while b is runtime-domain). */
             int64_t* out = (int64_t*)ray_data(result);
-            for (int64_t i = 0; i < nb; i++)
-                out[1 + i] = sym_cell_runtime_id(b, i);
+            if (!ray_sym_domain_runtime_ids(ray_sym_vec_domain(b), ray_data(b), b->attrs,
+                                            nb, out + 1, NULL)) {
+                ray_free(result);
+                return ray_error("oom", NULL);
+            }
         } else {
             memcpy((char*)ray_data(result) + esz, ray_data(b), (size_t)(nb * esz));
         }
@@ -4794,8 +4833,11 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
             /* Mixed sources (see atom+vec case above): re-express a's
              * cells into the output's runtime domain. */
             int64_t* out = (int64_t*)ray_data(result);
-            for (int64_t i = 0; i < na; i++)
-                out[i] = sym_cell_runtime_id(a, i);
+            if (!ray_sym_domain_runtime_ids(ray_sym_vec_domain(a), ray_data(a), a->attrs,
+                                            na, out, NULL)) {
+                ray_free(result);
+                return ray_error("oom", NULL);
+            }
         } else {
             memcpy(ray_data(result), ray_data(a), (size_t)(na * esz));
         }
@@ -4825,7 +4867,7 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
          * and null-ness of the trailing atom (sentinel written raw at na). */
         if (ray_vec_may_have_nulls(a) || RAY_ATOM_IS_NULL(b))
             result->attrs |= RAY_ATTR_HAS_NULLS;
-        if (ray_index_has(a)) ray_index_carry_append(a, result);
+        if (ray_index_has(a)) (void)ray_index_carry_append(a, result);
         return result;
     }
     /* Atom + atom of same type -> 2-element vector */
@@ -4880,7 +4922,13 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
             result->attrs |= RAY_ATTR_HAS_NULLS;
         return result;
     }
-    /* Dict concat: merge — keys/vals from b overwrite a's. */
+    /* Dict concat: merge — keys/vals from b overwrite a's, through a hash
+     * of the keys (ray_dict_merge).  b's symbol keys over a file's
+     * vocabulary are read by their symbols here, a key at a time, interning
+     * only the keys taken (#2651). */
+    if (a->type == RAY_DICT && b->type == RAY_DICT &&
+        !(ray_dict_keys(b) && ray_dict_keys(b)->type == RAY_SYM && !sym_cells_runtime(ray_dict_keys(b))))
+        return ray_dict_merge(a, b);
     if (a->type == RAY_DICT && b->type == RAY_DICT) {
         ray_retain(a);
         ray_t* out = a;
@@ -4888,6 +4936,7 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
         ray_t* bv = ray_dict_vals(b);
         if (!bk || !bv) return out;
         int64_t bn = bk->len;
+        bool bk_rt = bk->type == RAY_SYM && sym_cells_runtime(bk);   /* once, not per cell */
         for (int64_t i = 0; i < bn; i++) {
             /* Synthesize a key atom view from bk and the value pointer from bv. */
             ray_t k_storage; memset(&k_storage, 0, sizeof(k_storage));
@@ -4897,7 +4946,8 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
                 k = ((ray_t**)ray_data(bk))[i];
             } else if (bk->type == RAY_SYM) {
                 k_storage.type = -RAY_SYM;
-                k_storage.i64  = ray_read_sym(ray_data(bk), i, RAY_SYM, bk->attrs);
+                k_storage.i64  = sym_cell_intern_one(bk, i, bk_rt);
+                if (k_storage.i64 < 0) { ray_release(out); return ray_error("oom", NULL); }
                 k = &k_storage;
             } else if (bk->type == RAY_I64 || bk->type == RAY_TIMESTAMP) {
                 k_storage.type = -bk->type;
@@ -4941,26 +4991,30 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
             return ray_error("type", "concat: a parted table is refused; union-all combines parted tables");
         int64_t ncols_a = ray_table_ncols(a);
         int64_t ncols_b = ray_table_ncols(b);
-        /* Match columns of a in b by name */
+        /* Match columns of a in b by name: the first of b's columns of
+         * each name, through a map of b's names (a scan per column was
+         * quadratic in a wide table). */
+        ray_sympos_t bmap;
+        if (!ray_sympos_init(&bmap, ncols_b)) return ray_error("oom", NULL);
+        for (int64_t j = 0; j < ncols_b; j++) ray_sympos_add(&bmap, ray_table_col_name(b, j), j);
         ray_t* result = ray_table_new((int32_t)ncols_a);
-        if (RAY_IS_ERR(result)) return result;
+        if (RAY_IS_ERR(result)) { ray_sympos_free(&bmap); return result; }
         for (int64_t c = 0; c < ncols_a; c++) {
             int64_t col_name_a = ray_table_col_name(a, c);
             ray_t* acol = ray_table_col_idx(a, c);
-            if (acol && RAY_IS_ERR(acol)) { ray_release(result); return acol; }
+            if (acol && RAY_IS_ERR(acol)) { ray_sympos_free(&bmap); ray_release(result); return acol; }
             /* Find matching column in b by name */
             ray_t* bcol = NULL;
-            for (int64_t j = 0; j < ncols_b; j++) {
-                if (ray_table_col_name(b, j) == col_name_a) {
-                    bcol = ray_table_col_idx(b, j);
-                    if (bcol && RAY_IS_ERR(bcol)) { ray_release(result); return bcol; }
-                    break;
-                }
+            int64_t j = ray_sympos_find(&bmap, col_name_a, NULL);
+            if (j >= 0) {
+                bcol = ray_table_col_idx(b, j);
+                if (bcol && RAY_IS_ERR(bcol)) { ray_sympos_free(&bmap); ray_release(result); return bcol; }
             }
             if (!bcol) {
                 /* Column not present in b — schema mismatch is a "value"
                  * error (the table values have incompatible columns), not
                  * a "domain" error (which semantically means out-of-range). */
+                ray_sympos_free(&bmap);
                 ray_release(result);
                 ray_t* nm = ray_sym_str(col_name_a);
                 return ray_error("value", "concat: the right table has no column %.*s",
@@ -4968,15 +5022,17 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
             }
             /* Type check: columns must have the same type */
             if (acol->type != bcol->type) {
+                ray_sympos_free(&bmap);
                 ray_release(result);
                 return ray_error("type", "concat: column type mismatch, got %s and %s", ray_type_name(acol->type), ray_type_name(bcol->type));
             }
             ray_t* col = ray_concat_fn(acol, bcol);
-            if (RAY_IS_ERR(col)) { ray_release(result); return col; }
+            if (RAY_IS_ERR(col)) { ray_sympos_free(&bmap); ray_release(result); return col; }
             result = ray_table_add_col(result, col_name_a, col);
             ray_release(col);
-            if (RAY_IS_ERR(result)) return result;
+            if (RAY_IS_ERR(result)) { ray_sympos_free(&bmap); return result; }
         }
+        ray_sympos_free(&bmap);
         return result;
     }
     /* Atom + boxed list -> prepend atom to list */

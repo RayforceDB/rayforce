@@ -1,0 +1,28 @@
+;; under select by:, an output alias handed to a helper whose free name is a
+;; source column reads the column, as the body written in the output does
+;; (#2751)
+(set U [10 20 30])
+(set h (fn [x] (+ x U)))
+(set hs (fn [x] (+ x (sum U))))
+(set hn (fn [x] (h x)))
+(set HA h)
+(set t (table [v g U] (list [300 100 200] [0 1 2] [1 2 3])))
+(select {s: (sum v) r: (+ s U) from: t by: g}) !- domain
+(select {s: (sum v) r: (h s) from: t by: g}) !- domain
+(select {s: (sum v) r: (HA s) from: t by: g}) !- domain
+(select {s: (sum v) r: (hn s) from: t by: g}) !- domain
+(at (select {s: (sum v) r: (hs s) from: t by: g}) 'r) -- [301 102 203]
+(at (select {s: (sum v) r: (hs s) from: t by: g}) 'r) -- (at (select {s: (sum v) r: (+ s (sum U)) from: t by: g}) 'r)
+;; keyless, the column too, as before
+(at (select {s: (sum v) r: (h s) from: t}) 'r) -- [601 602 603]
+;; no column of the name: the global, matched to the groups as written
+;; (#2762)
+(set tn (table [v g] (list [300 100 200] [0 1 2])))
+(at (select {s: (sum v) r: (h s) from: tn by: g}) 'r) -- (at (select {s: (sum v) r: (+ s U) from: tn by: g}) 'r)
+;; a quoted name is the symbol, the documented escape (#2701): counted as
+;; one, as in the direct call
+(set hq (fn [x] (+ x (count (quote U)))))
+(at (select {s: (sum v) r: (hq s) from: t by: g}) 'r) -- [301 101 201]
+;; an output named like the column: the written form would read the
+;; output, so the call keeps its route (the global)
+(at (select {s: (sum v) U: (max v) r: (hs s) from: t by: g}) 'r) -- [360 160 260]

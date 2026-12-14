@@ -1,0 +1,19 @@
+;; @requires: posix  (a server is started through a POSIX shell via .sys.exec)
+;; #2757: a compiled function's local the query does not name is left out of
+;; the query's window; on a restricted server a local named like a builtin
+;; the helper calls, holding .sys.exec, is never what the text written in
+;; place calls, and a local the text calls holding it is refused.  Fixtures
+;; use the rf_test_lw2757 prefix.
+(.sys.exec "rm -rf rf_test_lw2757; mkdir -p rf_test_lw2757") -- 0
+(write "rf_test_lw2757/boot.rfl" "(set t (table [v] (list [1 2 3])))\n(set hc (fn [x] 1 (concat x 9)))\n(set ht (fn [x] 1 (concat x \"rf_test_lw2757/ran\")))\n")
+(.sys.exec "test/serve.sh rf_test_lw2757/s -U pw rf_test_lw2757/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "rf_test_lw2757/s/port")) ":u:pw"))))
+(set ask (fn [q] (try (.ipc.send h q) (fn [e] (at e 'code)))))
+(ask "((fn [concat L] (at (select {r: (L v) from: t}) 'r)) .sys.exec hc)") -- [1 2 3 9]
+(ask "((fn [concat] (let L hc) (at (select {r: (L v) from: t}) 'r)) .sys.exec)") -- [1 2 3 9]
+(ask "((fn [concat L] (at (select {r: (concat \"touch rf_test_lw2757/ran\") from: t}) 'r)) .sys.exec hc)") -- 'access
+(ask "((fn [L] (at (select {r: (L \"touch rf_test_lw2757/ran\") from: t}) 'r)) .sys.exec)") -- 'access
+(.sys.exec "test ! -e rf_test_lw2757/ran") -- 0
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop rf_test_lw2757/s") -- 0
+(.sys.exec "rm -rf rf_test_lw2757; true") -- 0

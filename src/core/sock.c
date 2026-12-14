@@ -46,6 +46,10 @@
   #include <netinet/tcp.h>
   #include <poll.h>
   #include <unistd.h>
+  #ifdef RAY_OS_MACOS
+    #include <ifaddrs.h>
+    #include <time.h>
+  #endif
 #endif
 
 /* ===== Socket Implementation ===== */
@@ -88,43 +92,202 @@ static void sock_win_errno(void)
 }
 #endif
 
+#ifdef RAY_OS_MACOS
+/* macOS keeps the BSD meaning of SO_REUSEADDR: bind() then compares the
+ * exact address only, so a specific address and the wildcard can both
+ * listen on one port and split its clients (#2612).  Without the option a
+ * bind is refused by anything on the port, the old connections a restarted
+ * server leaves behind included.  So the helpers below ask the question
+ * Linux answers in the kernel: is a socket that is not a connection bound
+ * to an address overlapping ours?  IPv4 and IPv6 alike, each within its
+ * own family: an IPv6 listener is IPV6_V6ONLY, so it never overlaps an
+ * IPv4 address. */
+
+static uint16_t sock_addr_port(const struct sockaddr* sa)
+{
+    return ntohs(sa->sa_family == AF_INET6 ? ((const struct sockaddr_in6*)sa)->sin6_port
+                                           : ((const struct sockaddr_in*)sa)->sin_port);
+}
+
+static socklen_t sock_addr_len(const struct sockaddr* sa)
+{
+    return (socklen_t)(sa->sa_family == AF_INET6 ? sizeof(struct sockaddr_in6)
+                                                 : sizeof(struct sockaddr_in));
+}
+
+static bool sock_addr_is_any(const struct sockaddr* sa)
+{
+    if (sa->sa_family == AF_INET6)
+        return IN6_IS_ADDR_UNSPECIFIED(&((const struct sockaddr_in6*)sa)->sin6_addr);
+    return ((const struct sockaddr_in*)sa)->sin_addr.s_addr == htonl(INADDR_ANY);
+}
+
+/* 1 when such a socket holds exactly the address sa names (its port set
+ * by the caller), 0 when none does, -1 when the probe itself failed (errno
+ * set).  The probe binds with SO_REUSEADDR, so connections (open or in
+ * TIME_WAIT) do not count; an IPv6 probe is IPV6_V6ONLY, so an IPv4
+ * listener does not count against it.  A bind refused for any other reason
+ * than EADDRINUSE (EADDRNOTAVAIL for an address the host has just lost,
+ * say) reads as not held. */
+static int sock_addr_held(const struct sockaddr* sa)
+{
+    int fd = socket(sa->sa_family, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    if (sa->sa_family == AF_INET6)
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes));
+    int held = 0;
+    if (bind(fd, sa, sock_addr_len(sa)) < 0 && errno == EADDRINUSE)
+        held = 1;
+    close(fd);
+    return held;
+}
+
+/* Whether a bind the kernel accepted for the address sa names overlaps
+ * another socket's: the wildcard of sa's family for a specific address,
+ * every local address of that family for the wildcard.  1 yes, 0 no, -1 on
+ * failure (errno set). */
+static int sock_bind_overlaps(const struct sockaddr* sa)
+{
+    int fam = sa->sa_family;
+    uint16_t port = sock_addr_port(sa);
+    struct sockaddr_storage probe;
+    memset(&probe, 0, sizeof(probe));
+    if (!sock_addr_is_any(sa)) {
+        /* the wildcard of the family, on the same port */
+        if (fam == AF_INET6) {
+            struct sockaddr_in6* p6 = (struct sockaddr_in6*)&probe;
+            p6->sin6_family = AF_INET6;
+            p6->sin6_addr   = in6addr_any;
+            p6->sin6_port   = htons(port);
+        } else {
+            struct sockaddr_in* p4 = (struct sockaddr_in*)&probe;
+            p4->sin_family      = AF_INET;
+            p4->sin_addr.s_addr = htonl(INADDR_ANY);
+            p4->sin_port        = htons(port);
+        }
+        return sock_addr_held((const struct sockaddr*)&probe);
+    }
+
+    struct ifaddrs* ifs = NULL;
+    if (getifaddrs(&ifs) < 0) return -1;
+    int r = 0;
+    for (struct ifaddrs* i = ifs; i && r == 0; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != fam) continue;
+        /* the interface's address as it is (an IPv6 one with its scope),
+         * on our port */
+        memset(&probe, 0, sizeof(probe));
+        memcpy(&probe, i->ifa_addr, sock_addr_len(i->ifa_addr));
+        if (sock_addr_is_any((const struct sockaddr*)&probe)) continue;
+        if (fam == AF_INET6) ((struct sockaddr_in6*)&probe)->sin6_port = htons(port);
+        else                 ((struct sockaddr_in*)&probe)->sin_port   = htons(port);
+        r = sock_addr_held((const struct sockaddr*)&probe);
+    }
+    int e = errno;
+    freeifaddrs(ifs);
+    errno = e;
+    return r;
+}
+
+/* bind() for a listener: refused (EADDRINUSE) while the port is in use on
+ * an overlapping address, accepted right after a restart.  The first try
+ * has no SO_REUSEADDR, so the kernel refuses every overlap; when it does,
+ * and only then, the bind is repeated with the option and the overlap is
+ * looked for by hand.  Our own bind comes before the probes, so of two
+ * processes racing for overlapping addresses at most one can pass.  Port 0
+ * needs none of it: the kernel hands out a port nothing is bound to. */
+static int sock_bind_listener(int fd, const struct sockaddr* sa)
+{
+    socklen_t len = sock_addr_len(sa);
+    if (bind(fd, sa, len) == 0) return 0;
+    if (errno != EADDRINUSE || sock_addr_port(sa) == 0) return -1;
+
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    if (bind(fd, sa, len) < 0) return -1;
+
+    /* A hit may be another process's probe: the same fallback, run at the
+     * same moment for another address of the port, binds the wildcard for
+     * microseconds.  A holder that is still there 1, 2 and 3 ms later is
+     * one. */
+    int r = sock_bind_overlaps(sa);
+    for (int i = 0; r > 0 && i < 3; i++) {
+        struct timespec ms = { 0, 1000000 };
+        nanosleep(&ms, NULL);
+        r = sock_bind_overlaps(sa);
+    }
+    if (r > 0) errno = EADDRINUSE;
+    return r == 0 ? 0 : -1;
+}
+#endif
+
 ray_sock_t ray_sock_listen_at(const char* host, uint16_t port)
 {
     /* NULL/empty host keeps the historical INADDR_ANY bind.  A host that
-     * does not parse as an IPv4 address is a loud bind failure — never a
+     * does not parse as an address is a loud bind failure — never a
      * silent fallback to all interfaces, which would defeat the point of
-     * asking for a confined listener. */
-    struct in_addr bind_addr;
-    if (host && *host) {
-        if (inet_pton(AF_INET, host, &bind_addr) != 1) {
+     * asking for a confined listener.  A host with a ':' is IPv6. */
+    struct sockaddr_storage ss;
+    socklen_t sslen;
+    memset(&ss, 0, sizeof(ss));
+    bool v6 = host && strchr(host, ':');
+    if (v6) {
+        struct sockaddr_in6* a6 = (struct sockaddr_in6*)&ss;
+        if (inet_pton(AF_INET6, host, &a6->sin6_addr) != 1) {
             errno = EINVAL;
             return RAY_INVALID_SOCK;
         }
+        a6->sin6_family = AF_INET6;
+        a6->sin6_port   = htons(port);
+        sslen = (socklen_t)sizeof(*a6);
     } else {
-        bind_addr.s_addr = htonl(INADDR_ANY);
+        struct sockaddr_in* a4 = (struct sockaddr_in*)&ss;
+        if (host && *host) {
+            if (inet_pton(AF_INET, host, &a4->sin_addr) != 1) {
+                errno = EINVAL;
+                return RAY_INVALID_SOCK;
+            }
+        } else {
+            a4->sin_addr.s_addr = htonl(INADDR_ANY);
+        }
+        a4->sin_family = AF_INET;
+        a4->sin_port   = htons(port);
+        sslen = (socklen_t)sizeof(*a4);
     }
 
-    ray_sock_t fd = (ray_sock_t)socket(AF_INET, SOCK_STREAM, 0);
-    if (fd == RAY_INVALID_SOCK) return RAY_INVALID_SOCK;
+    ray_sock_t fd = (ray_sock_t)socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
+    if (fd == RAY_INVALID_SOCK) {
+#ifdef RAY_OS_WINDOWS
+        sock_win_errno();   /* e.g. no IPv6 stack */
+#endif
+        return RAY_INVALID_SOCK;
+    }
 
     int yes = 1;
-#ifdef RAY_OS_WINDOWS
+    /* An IPv6 address listens on IPv6 alone, "::" too: the systems differ
+     * in their default, and IPv4 on the same port stays free for a
+     * listener of its own. */
+    if (v6) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&yes, sizeof(yes));
+#if defined(RAY_OS_WINDOWS)
     /* Windows SO_REUSEADDR lets a second socket bind a port another one is
      * actively listening on (the bind "steals" it).  The POSIX meaning —
      * rebind right after a restart, but fail while the port is in use — is
      * SO_EXCLUSIVEADDRUSE here (TIME_WAIT never blocks a Windows bind). */
     setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&yes, sizeof(yes));
-#else
+#elif !defined(RAY_OS_MACOS)
+    /* Linux: rebind right after a restart, but fail while the port is in
+     * use.  macOS needs more than the option: sock_bind_listener. */
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&yes, sizeof(yes));
 #endif
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family      = AF_INET;
-    addr.sin_addr        = bind_addr;
-    addr.sin_port        = htons(port);
-
-    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+#ifdef RAY_OS_MACOS
+    (void)sslen;
+    int brc = sock_bind_listener((int)fd, (const struct sockaddr*)&ss);
+#else
+    int brc = bind(fd, (struct sockaddr*)&ss, sslen);
+#endif
+    if (brc < 0) {
 #ifdef RAY_OS_WINDOWS
         sock_win_errno();   /* e.g. EADDRINUSE for a taken port */
 #endif
@@ -144,6 +307,45 @@ ray_sock_t ray_sock_listen_at(const char* host, uint16_t port)
 ray_sock_t ray_sock_listen(uint16_t port)
 {
     return ray_sock_listen_at(NULL, port);
+}
+
+int ray_sock_listen_name(ray_sock_t s, char* host, size_t cap)
+{
+    struct sockaddr_storage ss;
+    socklen_t len = (socklen_t)sizeof(ss);
+    memset(&ss, 0, sizeof(ss));
+    if (getsockname(s, (struct sockaddr*)&ss, &len) != 0) return -1;
+    if (ss.ss_family == AF_INET) {
+        const struct sockaddr_in* a4 = (const struct sockaddr_in*)&ss;
+        if (host && !inet_ntop(AF_INET, &a4->sin_addr, host, cap)) return -1;
+        return ntohs(a4->sin_port);
+    }
+    if (ss.ss_family == AF_INET6) {
+        const struct sockaddr_in6* a6 = (const struct sockaddr_in6*)&ss;
+        if (host && !inet_ntop(AF_INET6, &a6->sin6_addr, host, cap)) return -1;
+        return ntohs(a6->sin6_port);
+    }
+    return -1;
+}
+
+bool ray_sock_split_host(const char* s, size_t len, const char** host,
+                         size_t* hlen, size_t* rest)
+{
+    const char* colon;
+    if (len > 0 && s[0] == '[') {
+        const char* rb = memchr(s, ']', len);
+        if (!rb || (size_t)(rb - s) + 1 >= len || rb[1] != ':') return false;
+        *host = s + 1;
+        *hlen = (size_t)(rb - s) - 1;
+        colon = rb + 1;
+    } else {
+        colon = memchr(s, ':', len);
+        if (!colon) return false;
+        *host = s;
+        *hlen = (size_t)(colon - s);
+    }
+    *rest = (size_t)(colon - s) + 1;
+    return true;
 }
 
 ray_sock_t ray_sock_accept(ray_sock_t srv)
@@ -170,36 +372,43 @@ int ray_sock_set_keepalive(ray_sock_t s, int budget_ms, bool user_timeout)
         return -1;
     if (!on) return 0;
 
+    /* Linux refuses TCP_KEEPIDLE and TCP_KEEPINTVL above 32767 s, and a
+     * refused option would leave the system's value in place (#2587). */
     int idle  = budget_ms / 2000;       /* seconds */
     int intvl = budget_ms / 6000;
     int cnt   = 3;
     if (idle  < 1) idle  = 1;
     if (intvl < 1) intvl = 1;
+    if (idle  > RAY_SOCK_KEEPALIVE_MAX_S) idle  = RAY_SOCK_KEEPALIVE_MAX_S;
+    if (intvl > RAY_SOCK_KEEPALIVE_MAX_S) intvl = RAY_SOCK_KEEPALIVE_MAX_S;
+    /* Every option is tried, and a refused one is reported at the end:
+     * one the system refuses leaves the others set. */
+    int rc = 0;
 #if defined(TCP_KEEPIDLE)
-    setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, (const char*)&idle, sizeof(idle));
+    if (setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, (const char*)&idle, sizeof(idle)) < 0) rc = -1;
 #elif defined(TCP_KEEPALIVE)            /* macOS spelling */
-    setsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE, (const char*)&idle, sizeof(idle));
+    if (setsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE, (const char*)&idle, sizeof(idle)) < 0) rc = -1;
 #endif
 #ifdef TCP_KEEPINTVL
-    setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, (const char*)&intvl, sizeof(intvl));
+    if (setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, (const char*)&intvl, sizeof(intvl)) < 0) rc = -1;
 #endif
 #ifdef TCP_KEEPCNT
-    setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, (const char*)&cnt, sizeof(cnt));
+    if (setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, (const char*)&cnt, sizeof(cnt)) < 0) rc = -1;
 #endif
 
     if (user_timeout) {
 #if defined(TCP_USER_TIMEOUT)
         unsigned int ut = (unsigned int)budget_ms;
-        setsockopt(s, IPPROTO_TCP, TCP_USER_TIMEOUT, (const char*)&ut, sizeof(ut));
+        if (setsockopt(s, IPPROTO_TCP, TCP_USER_TIMEOUT, (const char*)&ut, sizeof(ut)) < 0) rc = -1;
 #elif defined(TCP_RXT_CONNDROPTIME)     /* macOS */
         int ut = budget_ms < 1000 ? 1 : budget_ms / 1000;
-        setsockopt(s, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, (const char*)&ut, sizeof(ut));
+        if (setsockopt(s, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, (const char*)&ut, sizeof(ut)) < 0) rc = -1;
 #elif defined(TCP_MAXRT)                /* Windows */
         int ut = budget_ms < 1000 ? 1 : budget_ms / 1000;
-        setsockopt(s, IPPROTO_TCP, TCP_MAXRT, (const char*)&ut, sizeof(ut));
+        if (setsockopt(s, IPPROTO_TCP, TCP_MAXRT, (const char*)&ut, sizeof(ut)) < 0) rc = -1;
 #endif
     }
-    return 0;
+    return rc;
 }
 
 /* Connect an already-created socket `fd` to one resolved address.  With

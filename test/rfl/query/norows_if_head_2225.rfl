@@ -1,0 +1,128 @@
+;; A call head judged by the value it holds, over no rows as over rows
+;; (#2225): a query over no rows, or under a where: that keeps none, raises
+;; what its rows raise (#2052).
+
+(set T (table [i s] (list [1 2 3 4] ['a 'b 'c 'd])))
+(set E (take T 0))
+(set gif if)
+
+;; A parameter or a let named if, holding if or an alias of it: the rows
+;; raise the condition's error, and so does the query over no rows, where
+;; the select, the select by: and the update by: answered the empty column.
+(set p2 (fn [if tb] (select {r: (if (> (neg s) 0) 1 0) from: tb})))
+(p2 if T) !- type
+(p2 if E) !- type
+(p2 gif E) !- type
+(set p3 (fn [if tb] (update {r: (if (in (+ 'a 1) s) 1 0) from: tb by: s})))
+(p3 if T) !- type
+(p3 if E) !- type
+(set p4 (fn [if tb] (select {r: (if (> (neg s) 0) 1 0) from: tb by: s})))
+(p4 if T) !- type
+(p4 if E) !- type
+(set p5 (fn [if tb] (select {r: (if (> (neg s) 0) 1 0) from: tb where: (> i 9)})))
+(p5 if T) !- type
+(p5 if E) !- type
+(set l2 (fn [tb] (let if gif) (select {r: (if (> (neg s) 0) 1 0) from: tb})))
+(l2 T) !- type
+(l2 E) !- type
+;; a condition the rows answer: the empty column, as before
+(set p6 (fn [if tb] (at (select {r: (if (> i 2) 1 0) from: tb}) 'r)))
+(p6 if T) -- [0 0 1 1]
+(p6 if E) -- ()
+
+;; A global alias of if under a column of its own name: the column hides it
+;; (#2070), each row calls its cell and raises, and so does the query over
+;; no rows, whatever the condition.
+(set TG (table [i s gif] (list [1 2 3 4] ['a 'b 'c 'd] [7 8 9 10])))
+(set EG (take TG 0))
+(select {r: (gif (> i 2) 1 0) from: TG}) !- type
+(select {r: (gif (> i 2) 1 0) from: EG}) !- type
+(select {r: (gif (> (neg s) 0) 1 0) from: EG}) !- type
+(select {r: (gif (> i 2) 1 0) from: TG where: (> i 9)}) !- type
+(select {r: (gif (> i 2) 1 0) from: EG by: s}) !- type
+(update {r: (gif (in (+ 'a 1) s) 1 0) from: TG by: s}) !- type
+(update {r: (gif (in (+ 'a 1) s) 1 0) from: EG by: s}) !- type
+(at (try (select {r: (gif (> i 2) 1 0) from: EG}) (fn [e] e)) 'msg) -- "head is not callable, got i64"
+((fn [] (select {r: (gif (> i 2) 1 0) from: EG}))) !- type
+;; the head raises before a part runs: an arm or a chain whose own parts
+;; raise, and an arm that aggregates beside one that reads the column
+(select {r: (gif (> i 2) (neg s) 0) from: TG}) !- type
+(at (try (select {r: (gif (> i 2) (neg s) 0) from: EG}) (fn [e] e)) 'msg) -- "head is not callable, got i64"
+(select {r: (gif (> i 2) (neg s) 0) from: EG by: s}) !- type
+(update {r: (gif (> i 2) (sum i) i) from: TG by: s}) !- type
+(update {r: (gif (> i 2) (sum i) i) from: EG by: s}) !- type
+(update {r: (gif (> (sum i) 2) i 0) from: TG by: s}) !- type
+(update {r: (gif (> (sum i) 2) i 0) from: EG by: s}) !- type
+;; a parameter, a let or a captured name holding if is read before the
+;; column of its name, over rows and over none
+((fn [gif tb] (select {r: (gif (> (neg s) 0) 1 0) from: tb})) if TG) !- type
+((fn [gif tb] (select {r: (gif (> (neg s) 0) 1 0) from: tb})) if EG) !- type
+((fn [tb] (let gif if) (update {r: (gif (> (neg s) 0) 1 0) from: tb by: s})) EG) !- type
+(((fn [gif] (fn [tb] (select {r: (gif (> (neg s) 0) 1 0) from: tb by: s}))) if) EG) !- type
+(at ((fn [gif tb] (select {r: (gif (> i 2) 1 0) from: tb})) if TG) 'r) -- [0 0 1 1]
+;; without the column the alias is if
+(at (select {r: (gif (> i 2) 1 0) from: T}) 'r) -- [0 0 1 1]
+(at (select {r: (gif (> i 2) 1 0) from: E}) 'r) -- (take [0] 0)
+;; a column of lists may hold a function a row calls, so whether a row
+;; raises is its cell's value: left as it was
+(set TL (table [i s gif] (list [1 2] ['a 'b] (list [1 2] "x"))))
+(select {r: (gif (> i 2) 1 0) from: TL}) !- type
+(at (select {r: (gif (> i 2) 1 0) from: (take TL 0)}) 'r) -- ()
+;; a dotted alias under a column of its first segment: the rows' name error
+(set my.gif if)
+(set TM (table [i s my] (list [1 2 3 4] ['a 'b 'c 'd] [7 8 9 10])))
+(set EM (take TM 0))
+(select {r: (my.gif (> i 2) 1 0) from: TM}) !- name
+(select {r: (my.gif (> i 2) 1 0) from: EM}) !- name
+(select {r: (my.gif (> (neg s) 0) 1 0) from: EM}) !- name
+(update {r: (my.gif (> (neg s) 0) 1 0) from: EM}) !- name
+(select {r: (my.gif (> i 2) 1 0) from: TM where: (> i 9)}) !- name
+(at (select {r: (my.gif (> i 2) 1 0) from: T}) 'r) -- [0 0 1 1]
+;; a column whose whole name is my.gif hides it too
+(set TD (table (concat [i s] (enlist (as 'sym "my.gif"))) (list [1 2 3 4] ['a 'b 'c 'd] [7 8 9 10])))
+(select {r: (my.gif (> i 2) 1 0) from: TD}) !- type
+(select {r: (my.gif (> i 2) 1 0) from: (take TD 0)}) !- type
+(select {r: (my.gif (> i 2) (neg s) 0) from: TD}) !- type
+(at (try (select {r: (my.gif (> i 2) (neg s) 0) from: (take TD 0)}) (fn [e] e)) 'msg) -- "head is not callable, got i64"
+(update {r: (my.gif (> i 2) (sum i) i) from: (take TD 0) by: s}) !- type
+
+;; A builtin's name set back to its own object is still that builtin,
+;; judged by the object, and wins over a column of its name on every route
+;; as before the rebinding (#2072); an alias holds a builtin of another
+;; name and stays hidden.
+(set t (table [n g reverse] (list [1 2 3] ['p 'q 'p] [10 20 30])))
+(set keep reverse)
+(set reverse keep)
+(at (select {r: (reverse n) from: t}) 'r) -- [3 2 1]
+(at (update {r: (reverse n) from: t}) 'r) -- [3 2 1]
+(at (select {r: (reverse n) from: t by: g}) 'r) -- (list [3 1] [2])
+(at (select {r: (+ reverse 1) from: t}) 'r) -- [11 21 31]
+;; through a helper, a closure and a do's let, as an untouched one
+(set hp2225 (fn [x] (reverse x)))
+(at (select {r: (hp2225 n) from: t}) 'r) -- [3 2 1]
+(set cl2225 ((fn [k] (fn [x] (+ k (reverse x)))) 1))
+(at (select {r: (cl2225 n) from: t}) 'r) -- [4 3 2]
+(at (select {r: (do (let v (reverse n)) v) from: t}) 'r) -- [3 2 1]
+;; held by a parameter of its name, and beside an earlier output of its name
+(at ((fn [reverse tb] (select {r: (reverse n) from: tb})) keep t) 'r) -- [3 2 1]
+(at (select {reverse: (+ n 5) r: (reverse n) from: t}) 'r) -- [3 2 1]
+(at (select {reverse: (+ n 5) r: (reverse n) from: (table [n] (list [1 2 3]))}) 'r) -- [3 2 1]
+;; a running builtin set back, under a where:, runs over the whole table as
+;; an untouched one does, in an aggregate and in an arm of an if too
+(set ts (table [n g sums] (list [1 2 3] ['p 'q 'p] [10 20 30])))
+(set keepsums sums)
+(set sums keepsums)
+(at (update {r: (max (sums n)) from: ts where: (> n 1)}) 'r) -- [0Nl 6 6]
+(at (update {r: (if (> (count g) 1) (sums n) 0) from: ts where: (> n 1)}) 'r) -- [0Nl 3 6]
+(at (select {sums: (+ n 5) r: (max (sums n)) from: ts by: g where: (> n 1)}) 'r) -- [3 6]
+(set rv reverse)
+(set t2 (table [n g rv] (list [1 2 3] ['p 'q 'p] [10 20 30])))
+(select {r: (rv n) from: t2}) !- type
+(set TI (table [i s if] (list [1 2 3 4] ['a 'b 'c 'd] [7 8 9 10])))
+(set if2 if)
+(set if if2)
+(at (select {r: (if (> i 2) 1 0) from: TI by: s}) 'r) -- (list [0] [0] [1] [1])
+(select {r: (if (> (neg s) 0) 1 0) from: TI}) !- type
+(at (try (select {r: (if (> (neg s) 0) 1 0) from: TI}) (fn [e] e)) 'msg) -- "negate: expects a numeric argument, got sym"
+(at (try (update {r: (if (> (neg s) 0) 1 0) from: TI by: s}) (fn [e] e)) 'msg) -- "negate: expects a numeric argument, got sym"
+(at (update {r: (if (> i 2) 1 0) from: TI}) 'r) -- [0 0 1 1]

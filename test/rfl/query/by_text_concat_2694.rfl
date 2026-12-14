@@ -1,0 +1,27 @@
+;; Under by:, an aggregate of a text concat whose operands read no row
+;; reads the direct call's one text value in each group, by every
+;; spelling, a global alias included, as without by: (#2694).
+(set T (table [i k] (list [3 1 4 1] [1 2 1 2])))
+(set E (select {i: i k: k from: T where: (> i 9)}))
+(set GK concat)
+(set S "ab")
+(at (select {r: (first (concat "ab" "cd")) from: T by: k}) 'r) -- ["a" "a"]
+(at (select {r: (count (concat "ab" "cd")) from: T by: k}) 'r) -- [4 4]
+(at (select {r: (count (GK "ab" "cd")) from: T by: k}) 'r) -- [4 4]
+(at (select {r: (last (concat S "cd")) from: T by: k where: (> i 1)}) 'r) -- ["d"]
+(at (select {r: (first (concat (upper "ab") "cd")) from: T by: k}) 'r) -- ["A" "A"]
+(at (select {r: (sum (concat "ab" (concat "c" "d"))) from: T by: k}) 'r) -- ["abcd" "abcd"]
+(do (let L concat) (at (select {r: (count (L S "cd")) from: T by: k}) 'r)) -- [4 4]
+((fn [L] (at (select {r: (first (L S "cd")) from: T by: k}) 'r)) concat) -- ["a" "a"]
+(at (select {r: (count (concat "ab" "cd")) from: E by: k}) 'r) -- []
+;; as the update by: and the keyless select already read it
+(at (update {r: (count (concat "ab" "cd")) from: T by: k}) 'r) -- [4 4 4 4]
+(at (select {r: (count (concat "ab" "cd")) from: T}) 'r) -- [4]
+;; a string written or held by a name is the direct call's text too
+(at (select {r: (count "abcde") from: T by: k}) 'r) -- [5 5]
+(at (select {r: (count (concat S "c")) from: T by: k}) 'r) -- [3 3]
+(at (select {r: (last S) from: T by: k}) 'r) -- ["b" "b"]
+;; a string column keeps the row-by-row join (#2051)
+(set U (table [s k] (list ["ab" "cd" "ef"] [1 2 1])))
+(at (select {r: (first (concat s "x")) from: U by: k}) 'r) -- ["abx" "cdx"]
+(at (select {r: (count (concat s "x")) from: U by: k}) 'r) -- [2 1]

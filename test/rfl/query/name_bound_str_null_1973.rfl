@@ -1,0 +1,32 @@
+;; @also-unfused
+;; A value held by a name is planned as a constant; the planner must answer
+;; with it what the builtin answers, as the evaluator does for the same
+;; value computed by a call (#1973).
+(set t (table [s k n dd f] (list (list "x" "" "y") ['a 'b 'a] [1 2 3] [2024.01.01 2024.01.02 2024.01.03] [1.5 2.5 3.5])))
+(set S (at t 's))
+(set nl 0Nl) (set nd 0Nd)
+
+;; a STR column against another kind's null: the builtin's answer, as for
+;; the same null computed by a call; the string kernel raised "string
+;; comparison right operand must be a str/sym scalar"
+(at (select {r: (== s nl) from: t}) 'r) -- (== S nl)
+(at (select {r: (!= s nl) from: t}) 'r) -- (!= S nl)
+(at (select {r: (== nl s) from: t}) 'r) -- (== S nl)
+(at (select {r: (== s 0Nl) from: t}) 'r) -- (== S 0Nl)
+(at (select {r: (== s nd) from: t}) 'r) -- (== S nd)
+(at (select {r: (== s 0Nf) from: t}) 'r) -- (== S 0Nf)
+(at (select {r: (== s 0Nt) from: t}) 'r) -- (== S 0Nt)
+(at (select {r: (== s 0Np) from: t}) 'r) -- (== S 0Np)
+(at (select {r: (== s 0Ng) from: t}) 'r) -- (== S 0Ng)
+(at (select {r: (!= s 0Ng) from: t}) 'r) -- (!= S 0Ng)
+(at (select {from: t where: (== s nl)}) 'n) -- [2]
+(at (select {from: t where: (!= s nl)}) 'n) -- [1 3]
+(value (select {c: (count n) by: (== s nl) from: t})) -- (list [false true] [2 1])
+;; controls, the same before the fix: the builtin, the null computed by a
+;; call, update (its route answered already), a string null, a SYM column
+(== S nl) -- [false true false]
+(at (select {r: (== s (at [0N] 0)) from: t}) 'r) -- (== S nl)
+(at (update {r: (== s nl) from: t}) 'r) -- [false true false]
+(at (update {n: 0 from: t where: (== s nl)}) 'n) -- [1 0 3]
+(at (select {from: t where: (== s "")}) 'n) -- [2]
+(at (select {r: (== k nl) from: t}) 'r) -- (== (at t 'k) nl)

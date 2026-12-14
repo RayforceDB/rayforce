@@ -1,0 +1,208 @@
+;; count, first, last, min, max and mode of a string atom that reads no
+;; row answer as the direct call in a query: (count "abcd") is 4,
+;; (first "abcd") "a" and (max "abcd") "abcd", one value whatever the
+;; rows, by every spelling, alone, under where:, over no row, beside a
+;; column, under by:, and in update.  Until 2026-12 the string was one
+;; value spread over the rows: count gave the row count and first the
+;; whole string.  sum, avg and prod of a string that is not empty give
+;; the string itself, as the direct call (#2718).
+(set t (table [k v] (list ['a 'a 'b 'b 'b] [1 2 3 4 5])))
+(set E (select {k: k v: v from: t where: (> v 9)}))
+(set S "abcd")
+(set C count)
+(set F first)
+(set Hc (fn [x] (count x)))
+
+;; written
+(at (select {n: (count "abcd") from: t}) 'n) -- [4]
+(at (select {n: (first "abcd") from: t}) 'n) -- ["a"]
+(at (select {n: (last "abcd") from: t}) 'n) -- ["d"]
+(at (select {n: (min "abcd") from: t}) 'n) -- ["abcd"]
+(at (select {n: (mode "abcd") from: t by: k}) 'n) -- ["abcd" "abcd"]
+(at (select {n: (count "abcd") from: t where: (> v 2)}) 'n) -- [4]
+(at (select {n: (first "abcd") from: E}) 'n) -- ["a"]
+(at (select {n: (count "abcd") v: v from: t}) 'n) -- [4 4 4 4 4]
+(at (select {n: (count "abcd") from: t by: k}) 'n) -- [4 4]
+(at (select {n: (last "abcd") from: t by: k where: (> v 1)}) 'n) -- ["d" "d"]
+(at (select {n: (max "abcd") from: t by: k}) 'n) -- ["abcd" "abcd"]
+(at (update {n: (count "abcd") from: t}) 'n) -- [4 4 4 4 4]
+(at (update {n: (first "abcd") from: t by: k}) 'n) -- ["a" "a" "a" "a" "a"]
+;; held by a global, a let, a parameter; a let inside the output
+(at (select {n: (count S) from: t}) 'n) -- [4]
+(at (select {n: (first S) from: t by: k}) 'n) -- ["a" "a"]
+(do (let z "abcd") (at (select {n: (count z) from: t by: k}) 'n)) -- [4 4]
+((fn [z] (at (select {n: (last z) from: t}) 'n)) "abcd") -- ["d"]
+(at (select {n: (do (let z "abcd") (count z)) from: t}) 'n) -- [4]
+;; a dotted name holding a string, through the path the evaluator walks
+(set my.s "abcd")
+(at (select {n: (first my.s) from: t}) 'n) -- ["a"]
+(at (select {n: (last my.s) from: t where: (> v 2)}) 'n) -- ["d"]
+(at (select {n: (max my.s) from: t where: (> v 9)}) 'n) -- ["abcd"]
+(at (select {n: (count my.s) from: t by: k}) 'n) -- [4 4]
+(set DS (dict ['s] (list "xyz")))
+(at (select {n: (last DS.s) from: t}) 'n) -- ["z"]
+;; a pure call that gives a string
+(at (select {n: (first (upper S)) from: t}) 'n) -- ["A"]
+;; a global alias of the aggregate
+(at (select {n: (C "abcd") from: t}) 'n) -- [4]
+(at (select {n: (F S) from: t by: k}) 'n) -- ["a" "a"]
+;; a let or a parameter holding the aggregate
+(do (let L first) (at (select {n: (L "abcd") from: t}) 'n)) -- ["a"]
+(do (let L count) (at (select {n: (L S) from: t by: k}) 'n)) -- [4 4]
+((fn [L] (at (select {n: (L "abcd") from: t}) 'n)) last) -- ["d"]
+((fn [L] (at (select {n: (L 7) from: t}) 'n)) count) -- [1]
+;; first rebound by a let is the function it holds, last here
+(do (let first last) (at (select {n: (first "abcd") from: t}) 'n)) -- ["d"]
+(do (let first last) (at (select {n: (first "abcd") from: t by: k}) 'n)) -- ["d" "d"]
+;; no name the user can bind is read for the answer: columns named first,
+;; last, enlist, count, til and vector, and a let rebinding them, leave
+;; it as it is
+(set TF (table [first last enlist count til vector k] (list [1 2 3] [4 5 6] [7 8 9] [1 1 1] [2 2 2] [3 3 3] ['a 'b 'a])))
+(at (select {n: (last "abcd") from: TF}) 'n) -- ["d"]
+(at (select {n: (count "abcd") from: TF by: k}) 'n) -- [4 4]
+(at (update {n: (first "abcd") from: TF}) 'n) -- ["a" "a" "a"]
+(at (select {n: (max "abcd") from: TF where: (> til 1)}) 'n) -- ["abcd"]
+(do (let enlist (fn [x] 99)) (let til (fn [x] 99)) (at (select {n: (first "abcd") from: t}) 'n)) -- ["a"]
+(do (let til (fn [x] 99)) (at (select {n: (count "abcd") from: t where: (> v 2)}) 'n)) -- [4]
+(do (let vector (fn [x] 99)) (at (select {n: (last "abcd") from: t by: k}) 'n)) -- ["d" "d"]
+
+;; inside arithmetic
+(at (select {n: (+ 1 (count "abcd")) from: t by: k}) 'n) -- [5 5]
+;; a lambda written in place and a named helper give the direct call's
+;; value, a row each, as any call of theirs does
+(at (select {n: ((fn [] (count "abcd"))) from: t}) 'n) -- [4 4 4 4 4]
+(at (select {n: (Hc "abcd") from: t by: k}) 'n) -- [4 4]
+;; the direct call's error is the query's
+(select {n: (first "") from: t}) !- domain
+(select {n: (first "") from: t by: k}) !- domain
+(update {n: (last "") from: t}) !- domain
+(select {n: (med "z") from: t}) !- type
+
+;; sum, avg and prod of a string that is not empty are the string, as the
+;; direct call gives it: one value whatever the rows, alone, under where:,
+;; over no row, under by:, beside an aggregate, by every spelling (#2718)
+(at (select {n: (sum "abcd") from: t}) 'n) -- ["abcd"]
+(at (select {n: (avg S) from: t by: k}) 'n) -- ["abcd" "abcd"]
+(at (select {n: (prod "abcd") from: t where: (> v 2)}) 'n) -- ["abcd"]
+(at (select {n: (sum S) from: t where: (> v 9)}) 'n) -- ["abcd"]
+(at (select {n: (avg "a") from: t by: k where: (> v 1)}) 'n) -- ["a" "a"]
+(at (select {n: (prod S) s: (sum v) from: t}) 'n) -- ["abcd"]
+(at (select {n: (sum "abcd") from: t}) 'n) -- (enlist (sum "abcd"))
+(set GS sum)
+(at (select {n: (GS "abcd") from: t}) 'n) -- ["abcd"]
+(at (do (let f avg) (select {n: (f S) from: t by: k})) 'n) -- ["abcd" "abcd"]
+(at ((fn [x] (select {n: (prod x) from: t})) "abcd") 'n) -- ["abcd"]
+;; beside a column, in an if and in update: the string in every row, as before
+(at (select {n: (sum "abcd") v: v from: t}) 'n) -- ["abcd" "abcd" "abcd" "abcd" "abcd"]
+(at (update {n: (avg "abcd") from: t by: k}) 'n) -- ["abcd" "abcd" "abcd" "abcd" "abcd"]
+;; of "" the direct call's value too (#2760): sum and prod give "", avg
+;; 0Nf, alone, under where:, keeping no row, under by: and by a name;
+;; med, var, dev, stddev and var_pop give 0Nf (#2766); all and any raise
+;; type, as their direct call does
+(select {n: (sum "") from: t}) -- (table [n] (list [""]))
+(select {n: (avg "") from: t}) -- (table [n] (list [0Nf]))
+(at (select {n: (prod "") from: t where: (> v 9)}) 'n) -- [""]
+(at (select {n: (avg "") from: t by: k}) 'n) -- [0Nf 0Nf]
+(set E "")
+(at (select {n: (sum E) from: t by: k where: (> v 1)}) 'n) -- ["" ""]
+(at (select {n: (avg (trim " ")) from: t}) 'n) -- (enlist (avg (trim " ")))
+(at (update {n: (sum "") from: t}) 'n) -- ["" "" "" "" ""]
+(set E 0)
+(select {n: (med "") from: t by: k}) -- (table [k n] (list [a b] [0Nf 0Nf]))
+(at (select {n: (var "") from: t}) 'n) -- [0Nf]
+(at (select {n: (dev "") from: t where: (> v 9)}) 'n) -- [0Nf]
+(set E "")
+(at (select {n: (stddev E) from: t by: k where: (> v 1)}) 'n) -- [0Nf 0Nf]
+(set E 0)
+(at (select {n: (var_pop (trim " ")) from: t}) 'n) -- [0Nf]
+(at (select {n: (med "") c: v from: t}) 'n) -- [0Nf 0Nf 0Nf 0Nf 0Nf]
+(select {n: (med "abcd") from: t}) !- type
+(select {n: (all "") from: t}) !- type
+(select {n: (any "") from: t by: k}) !- type
+;; first's private name is no global: a name first, sum or avg rebound,
+;; before and after a query, is the function it holds
+(set Kf first)
+(set first (fn [x] 99))
+(at (select {n: (sum "abcd") from: t}) 'n) -- ["abcd"]
+(set first Kf)
+(set Ks sum)
+(set sum (fn [x] 42))
+(at (select {n: (sum "abcd") from: t}) 'n) -- [42 42 42 42 42]
+(set sum Ks)
+(at (select {n: (sum "abcd") from: t}) 'n) -- ["abcd"]
+;; it is listed nowhere: (env) holds the same names before and after
+(set nE 0)
+(set nE (count (env 0)))
+(select {n: (avg "abcd") from: t by: k})
+(count (env 0)) -- nE
+;; an error beside it is the error alone
+(try (select {r: (+ (sum "abcd") 'x) from: t}) (fn [e] (at e 'msg))) -- "cannot add str and sym"
+;; repeated, the queries keep no memory
+(times 20 (select {n: (sum "abcd") a: (avg S) from: t by: k}))
+(set _m (.mem.ts (do (times 20 (select {n: (sum "abcd") a: (avg S) from: t by: k})) 0)))
+(< (abs (at _m 'net-bytes)) 4096) -- true
+(set _m 0)
+
+;; controls, as before: a string column reads its rows, a quoted symbol is
+;; the row count, a number atom counts 1 and spreads under sum
+(set U (table [s k] (list ["ab" "cde" "f"] [1 2 1])))
+(at (select {n: (count s) from: U}) 'n) -- [3]
+(at (select {n: (first s) from: U by: k}) 'n) -- ["ab" "cde"]
+(at (select {n: (count 'x) from: t}) 'n) -- [5]
+(at (select {n: (count 7) from: t}) 'n) -- [1]
+(at (select {n: (sum 7) from: t}) 'n) -- [35]
+;; count of a one-value if whose arms all give strings, an effect in an
+;; arm included: the string's length on every route, the effect run once a
+;; query
+(set ne 0)
+(at (select {r: (count (if true (do (set ne (+ ne 1)) "abcd") "z")) from: t}) 'r) -- [4]
+(at (select {r: (count (if true (do (set ne (+ ne 1)) "abcd") "z")) from: t where: (> v 2)}) 'r) -- [4]
+(at (select {r: (count (if true (do (set ne (+ ne 1)) "abcd") "z")) c: v from: t}) 'r) -- [4 4 4 4 4]
+(at (select {r: (count (if true (do (set ne (+ ne 1)) "abcd") "z")) from: t by: k}) 'r) -- [4 4]
+(at (update {r: (count (if true (do (set ne (+ ne 1)) "abcd") "z")) from: t}) 'r) -- [4 4 4 4 4]
+(at (select {r: (count (if true (do (set ne (+ ne 1)) "abcd") "z")) from: t where: (> v 9)}) 'r) -- [4]
+ne -- 6
+(at (select {r: (count (if true "abcd" "z")) from: t}) 'r) -- [4]
+;; a string an if gives: the direct call's character on every route,
+;; keyless, under by: and in update (#2712)
+(at (select {n: (first (if true "abcd" 0)) from: t by: k}) 'n) -- ["a" "a"]
+(at (update {n: (first (if true "abcd" 0)) from: t}) 'n) -- ["a" "a" "a" "a" "a"]
+(at (select {n: (first (if true "abcd" 0)) from: t}) 'n) -- ["a"]
+;; when its tests take the string, read ahead from globals; an if that
+;; gives a number, a symbol or a vector keeps its route, as one with no
+;; string arm
+(set GT true)
+(set GF false)
+(at (select {n: (first (if GF 7 "abcd")) from: t}) 'n) -- ["a"]
+(at (select {n: (first (if GT "abcd" [1 2])) from: t by: k}) 'n) -- ["a" "a"]
+(at (select {n: (sum (if GT 7 "abcd")) from: t by: k}) 'n) -- (at (select {n: (sum (if GT 7 8)) from: t by: k}) 'n)
+(at (select {n: (first (if GT 7 "abcd")) from: t where: (> v 9)}) 'n) -- [0Nl]
+(at (select {n: (first (if GT (quote q) "abcd")) from: t}) 'n) -- [q]
+(at (update {n: (last (if GT [1 2 3 4 5] "abcd")) from: t}) 'n) -- [5 5 5 5 5]
+;; a global an arm is read ahead by counts only when every call in the
+;; if is pure, a set or let of another name aside: a set or let of it, a
+;; helper, eval, a lambda handed to map keep the route as before, here 7
+;; a row
+(set S "abcd")
+(at (select {n: (sum (if true (do (set S 7) S) "z")) from: t by: k}) 'n) -- [14 21]
+(set S "abcd")
+(at (select {n: (sum (if true (do (set S 7) S) "z")) from: t}) 'n) -- [35]
+(set S "abcd")
+(at (update {n: (sum (if true (do (set S 7) S) "z")) from: t}) 'n) -- [35 35 35 35 35]
+(set S "abcd")
+(at (select {n: (first (if true (do (set S 7) S) "z")) from: t where: (> v 9)}) 'n) -- [0Nl]
+(set S "abcd")
+(at (select {n: (avg (if true (do (set S 'q) S) "z")) from: t}) 'n) !- type
+(set S "abcd")
+(set hS (fn [] (set S 7)))
+(at (select {n: (sum (if true (do (hS) S) "z")) from: t by: k}) 'n) -- [14 21]
+(set S "abcd")
+(at (select {n: (first (if true (do (eval (quote (set S 7))) S) "z")) from: t by: k}) 'n) -- [7 7]
+(set S "abcd")
+(set L (list (fn [x] (set S 7))))
+(at (select {n: (sum (if true (do (map (at L 0) [1]) S) "z")) from: t by: k}) 'n) -- [14 21]
+(set L 0)
+;; another name set: the string read ahead stands
+(set S "abcd")
+(at (select {n: (first (if true (do (set Z 5) S) "z")) from: t by: k}) 'n) -- ["a" "a"]
+(set S "abcd")

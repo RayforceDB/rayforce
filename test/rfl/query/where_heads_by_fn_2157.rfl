@@ -1,0 +1,350 @@
+;; A head in a select or an update is the builtin its name holds, never
+;; its spelling (#2157): where:, an output and an update lower xbar,
+;; trunc, fill, substr, replace, concat, as and within to their planner
+;; ops only when the name holds that builtin, so a builtin rebound to a
+;; lambda or to another builtin answers as the direct call on every route.
+;; An alias or a parameter holding the builtin answers as the direct call;
+;; a column of the same name as an alias hides it, and the builtin's
+;; own name is the builtin (#2145).
+(set T0 (table [x s y ts] (list [1 2 3 4 0] (list "ab" "cd" "ef" "gh" "ij") [1 0Nl 3 0Nl 5] [2024.01.01D10:00:00.000000000 2024.01.02D00:00:00.000000000 2024.01.02D05:00:00.000000000 2024.01.03D00:00:00.000000000 2024.01.02D23:00:00.000000000])))
+(set T T0)
+(set x (at T 'x)) (set s (at T 's)) (set y (at T 'y)) (set ts (at T 'ts))
+
+;; within
+(set S0 within)
+;; the builtin, an alias, a parameter, its own name over a column of that name
+(at (select {from: T where: (within x [2 3])}) 'x) -- [2 3]
+(at (select {r: (within x [2 3]) from: T}) 'r) -- [false true true false false]
+(at (update {r: (within x [2 3]) from: T}) 'r) -- [false true true false false]
+(within x [2 3]) -- [false true true false false]
+(set al within)
+(at (select {from: T where: (al x [2 3])}) 'x) -- [2 3]
+(at (select {r: (al x [2 3]) from: T}) 'r) -- [false true true false false]
+(at (update {r: (al x [2 3]) from: T}) 'r) -- [false true true false false]
+(al x [2 3]) -- [false true true false false]
+((fn [al] (at (select {from: T where: (al x [2 3])}) 'x)) within) -- [2 3]
+((fn [al] (at (update {r: (al x [2 3]) from: T}) 'r)) within) -- [false true true false false]
+(set T (update {within: x from: T0}))
+(at (select {from: T where: (within x [2 3])}) 'x) -- [2 3]
+(at (select {r: (within x [2 3]) from: T}) 'r) -- [false true true false false]
+(at (update {r: (within x [2 3]) from: T}) 'r) -- [false true true false false]
+(within x [2 3]) -- [false true true false false]
+(set T T0)
+;; a column al hides the alias in the query, not in the direct call
+(set T (update {al: x from: T0}))
+(select {from: T where: (al x [2 3])}) !- type
+(select {r: (al x [2 3]) from: T}) !- type
+(al x [2 3]) -- [false true true false false]
+(set T T0)
+;; rebound to a lambda
+(set within (fn [a b] (set zz 1) (> a 0)))
+(at (select {from: T where: (within x [2 3])}) 'x) -- [1 2 3 4]
+(at (select {r: (within x [2 3]) from: T}) 'r) -- [true true true true false]
+(at (update {r: (within x [2 3]) from: T}) 'r) -- [true true true true false]
+(within x [2 3]) -- [true true true true false]
+;; rebound to another builtin
+(set within ==)
+(at (select {from: T where: (within x [2 3])}) 'x) !- length
+(at (select {r: (within x [2 3]) from: T}) 'r) !- length
+(at (update {r: (within x [2 3]) from: T}) 'r) !- length
+(within x [2 3]) !- length
+(set within S0)
+;; substr
+(set S0 substr)
+;; the builtin, an alias, a parameter, its own name over a column of that name
+(at (select {from: T where: (== (substr s 0 1) "a")}) 'x) -- [1]
+(at (select {r: (== (substr s 0 1) "a") from: T}) 'r) -- [true false false false false]
+(at (update {r: (== (substr s 0 1) "a") from: T}) 'r) -- [true false false false false]
+(== (substr s 0 1) "a") -- [true false false false false]
+(set al substr)
+(at (select {from: T where: (== (al s 0 1) "a")}) 'x) -- [1]
+(at (select {r: (== (al s 0 1) "a") from: T}) 'r) -- [true false false false false]
+(at (update {r: (== (al s 0 1) "a") from: T}) 'r) -- [true false false false false]
+(== (al s 0 1) "a") -- [true false false false false]
+((fn [al] (at (select {from: T where: (== (al s 0 1) "a")}) 'x)) substr) -- [1]
+((fn [al] (at (update {r: (== (al s 0 1) "a") from: T}) 'r)) substr) -- [true false false false false]
+(set T (update {substr: x from: T0}))
+(at (select {from: T where: (== (substr s 0 1) "a")}) 'x) -- [1]
+(at (select {r: (== (substr s 0 1) "a") from: T}) 'r) -- [true false false false false]
+(at (update {r: (== (substr s 0 1) "a") from: T}) 'r) -- [true false false false false]
+(== (substr s 0 1) "a") -- [true false false false false]
+(set T T0)
+;; a column al hides the alias in the query, not in the direct call
+(set T (update {al: x from: T0}))
+(select {from: T where: (== (al s 0 1) "a")}) !- type
+(select {r: (== (al s 0 1) "a") from: T}) !- type
+(== (al s 0 1) "a") -- [true false false false false]
+(set T T0)
+;; rebound to a lambda
+(set substr (fn [a b c] (set zz 1) ["Z" "Z" "Z" "Z" "Z"]))
+(at (select {from: T where: (== (substr s 0 1) "a")}) 'x) -- []
+(at (select {r: (== (substr s 0 1) "a") from: T}) 'r) -- [false false false false false]
+(at (update {r: (== (substr s 0 1) "a") from: T}) 'r) -- [false false false false false]
+(== (substr s 0 1) "a") -- [false false false false false]
+;; rebound to another builtin
+(set substr take)
+(at (select {from: T where: (== (substr s 0 1) "a")}) 'x) !- arity
+(at (select {r: (== (substr s 0 1) "a") from: T}) 'r) !- arity
+(at (update {r: (== (substr s 0 1) "a") from: T}) 'r) !- arity
+(== (substr s 0 1) "a") !- arity
+(set substr S0)
+;; replace
+(set S0 replace)
+;; the builtin, an alias, a parameter, its own name over a column of that name
+(at (select {from: T where: (== (replace s "a" "z") "zb")}) 'x) -- [1]
+(at (select {r: (== (replace s "a" "z") "zb") from: T}) 'r) -- [true false false false false]
+(at (update {r: (== (replace s "a" "z") "zb") from: T}) 'r) -- [true false false false false]
+(== (replace s "a" "z") "zb") -- [true false false false false]
+(set al replace)
+(at (select {from: T where: (== (al s "a" "z") "zb")}) 'x) -- [1]
+(at (select {r: (== (al s "a" "z") "zb") from: T}) 'r) -- [true false false false false]
+(at (update {r: (== (al s "a" "z") "zb") from: T}) 'r) -- [true false false false false]
+(== (al s "a" "z") "zb") -- [true false false false false]
+((fn [al] (at (select {from: T where: (== (al s "a" "z") "zb")}) 'x)) replace) -- [1]
+((fn [al] (at (update {r: (== (al s "a" "z") "zb") from: T}) 'r)) replace) -- [true false false false false]
+(set T (update {replace: x from: T0}))
+(at (select {from: T where: (== (replace s "a" "z") "zb")}) 'x) -- [1]
+(at (select {r: (== (replace s "a" "z") "zb") from: T}) 'r) -- [true false false false false]
+(at (update {r: (== (replace s "a" "z") "zb") from: T}) 'r) -- [true false false false false]
+(== (replace s "a" "z") "zb") -- [true false false false false]
+(set T T0)
+;; a column al hides the alias in the query, not in the direct call
+(set T (update {al: x from: T0}))
+(select {from: T where: (== (al s "a" "z") "zb")}) !- type
+(select {r: (== (al s "a" "z") "zb") from: T}) !- type
+(== (al s "a" "z") "zb") -- [true false false false false]
+(set T T0)
+;; rebound to a lambda
+(set replace (fn [a b c] (set zz 1) ["zb" "zb" "q" "q" "q"]))
+(at (select {from: T where: (== (replace s "a" "z") "zb")}) 'x) -- [1 2]
+(at (select {r: (== (replace s "a" "z") "zb") from: T}) 'r) -- [true true false false false]
+(at (update {r: (== (replace s "a" "z") "zb") from: T}) 'r) -- [true true false false false]
+(== (replace s "a" "z") "zb") -- [true true false false false]
+;; rebound to another builtin
+(set replace take)
+(at (select {from: T where: (== (replace s "a" "z") "zb")}) 'x) !- arity
+(at (select {r: (== (replace s "a" "z") "zb") from: T}) 'r) !- arity
+(at (update {r: (== (replace s "a" "z") "zb") from: T}) 'r) !- arity
+(== (replace s "a" "z") "zb") !- arity
+(set replace S0)
+;; concat
+(set S0 concat)
+;; the builtin, an alias, a parameter, its own name over a column of that name
+(at (select {from: T where: (== (concat s "x") "abx")}) 'x) -- [1]
+(at (select {r: (== (concat s "x") "abx") from: T}) 'r) -- [true false false false false]
+(at (update {r: (== (concat s "x") "abx") from: T}) 'r) -- [true false false false false]
+(== (concat s "x") "abx") -- [true false false false false]
+(set al concat)
+(at (select {from: T where: (== (al s "x") "abx")}) 'x) -- [1]
+(at (select {r: (== (al s "x") "abx") from: T}) 'r) -- [true false false false false]
+(at (update {r: (== (al s "x") "abx") from: T}) 'r) -- [true false false false false]
+(== (al s "x") "abx") -- [true false false false false]
+((fn [al] (at (select {from: T where: (== (al s "x") "abx")}) 'x)) concat) -- [1]
+((fn [al] (at (update {r: (== (al s "x") "abx") from: T}) 'r)) concat) -- [true false false false false]
+(set T (update {concat: x from: T0}))
+(at (select {from: T where: (== (concat s "x") "abx")}) 'x) -- [1]
+(at (select {r: (== (concat s "x") "abx") from: T}) 'r) -- [true false false false false]
+(at (update {r: (== (concat s "x") "abx") from: T}) 'r) -- [true false false false false]
+(== (concat s "x") "abx") -- [true false false false false]
+(set T T0)
+;; a column al hides the alias in the query, not in the direct call
+(set T (update {al: x from: T0}))
+(select {from: T where: (== (al s "x") "abx")}) !- type
+(select {r: (== (al s "x") "abx") from: T}) !- type
+(== (al s "x") "abx") -- [true false false false false]
+(set T T0)
+;; rebound to a lambda
+(set concat (fn [a b] (set zz 1) ["q" "abx" "abx" "q" "q"]))
+(at (select {from: T where: (== (concat s "x") "abx")}) 'x) -- [2 3]
+(at (select {r: (== (concat s "x") "abx") from: T}) 'r) -- [false true true false false]
+(at (update {r: (== (concat s "x") "abx") from: T}) 'r) -- [false true true false false]
+(== (concat s "x") "abx") -- [false true true false false]
+;; rebound to another builtin
+(set concat take)
+(at (select {from: T where: (== (concat s "x") "abx")}) 'x) !- type
+(at (select {r: (== (concat s "x") "abx") from: T}) 'r) !- type
+(at (update {r: (== (concat s "x") "abx") from: T}) 'r) !- type
+(== (concat s "x") "abx") !- type
+(set concat S0)
+;; xbar
+(set S0 xbar)
+;; the builtin, an alias, a parameter, its own name over a column of that name
+(at (select {from: T where: (== (xbar x 2) 2)}) 'x) -- [2 3]
+(at (select {r: (== (xbar x 2) 2) from: T}) 'r) -- [false true true false false]
+(at (update {r: (== (xbar x 2) 2) from: T}) 'r) -- [false true true false false]
+(== (xbar x 2) 2) -- [false true true false false]
+(set al xbar)
+(at (select {from: T where: (== (al x 2) 2)}) 'x) -- [2 3]
+(at (select {r: (== (al x 2) 2) from: T}) 'r) -- [false true true false false]
+(at (update {r: (== (al x 2) 2) from: T}) 'r) -- [false true true false false]
+(== (al x 2) 2) -- [false true true false false]
+((fn [al] (at (select {from: T where: (== (al x 2) 2)}) 'x)) xbar) -- [2 3]
+((fn [al] (at (update {r: (== (al x 2) 2) from: T}) 'r)) xbar) -- [false true true false false]
+(set T (update {xbar: x from: T0}))
+(at (select {from: T where: (== (xbar x 2) 2)}) 'x) -- [2 3]
+(at (select {r: (== (xbar x 2) 2) from: T}) 'r) -- [false true true false false]
+(at (update {r: (== (xbar x 2) 2) from: T}) 'r) -- [false true true false false]
+(== (xbar x 2) 2) -- [false true true false false]
+(set T T0)
+;; a column al hides the alias in the query, not in the direct call
+(set T (update {al: x from: T0}))
+(select {from: T where: (== (al x 2) 2)}) !- type
+(select {r: (== (al x 2) 2) from: T}) !- type
+(== (al x 2) 2) -- [false true true false false]
+(set T T0)
+;; rebound to a lambda
+(set xbar (fn [a b] (set zz 1) (+ a 0)))
+(at (select {from: T where: (== (xbar x 2) 2)}) 'x) -- [2]
+(at (select {r: (== (xbar x 2) 2) from: T}) 'r) -- [false true false false false]
+(at (update {r: (== (xbar x 2) 2) from: T}) 'r) -- [false true false false false]
+(== (xbar x 2) 2) -- [false true false false false]
+;; rebound to another builtin
+(set xbar -)
+(set xbar S0)
+;; trunc
+(set S0 trunc)
+;; the builtin, an alias, a parameter, its own name over a column of that name
+(at (select {from: T where: (== (trunc 'day ts) 2024.01.02D00:00:00.000000000)}) 'x) -- [2 3 0]
+(at (select {r: (== (trunc 'day ts) 2024.01.02D00:00:00.000000000) from: T}) 'r) -- [false true true false true]
+(at (update {r: (== (trunc 'day ts) 2024.01.02D00:00:00.000000000) from: T}) 'r) -- [false true true false true]
+(== (trunc 'day ts) 2024.01.02D00:00:00.000000000) -- [false true true false true]
+(set al trunc)
+(at (select {from: T where: (== (al 'day ts) 2024.01.02D00:00:00.000000000)}) 'x) -- [2 3 0]
+(at (select {r: (== (al 'day ts) 2024.01.02D00:00:00.000000000) from: T}) 'r) -- [false true true false true]
+(at (update {r: (== (al 'day ts) 2024.01.02D00:00:00.000000000) from: T}) 'r) -- [false true true false true]
+(== (al 'day ts) 2024.01.02D00:00:00.000000000) -- [false true true false true]
+((fn [al] (at (select {from: T where: (== (al 'day ts) 2024.01.02D00:00:00.000000000)}) 'x)) trunc) -- [2 3 0]
+((fn [al] (at (update {r: (== (al 'day ts) 2024.01.02D00:00:00.000000000) from: T}) 'r)) trunc) -- [false true true false true]
+(set T (update {trunc: x from: T0}))
+(at (select {from: T where: (== (trunc 'day ts) 2024.01.02D00:00:00.000000000)}) 'x) -- [2 3 0]
+(at (select {r: (== (trunc 'day ts) 2024.01.02D00:00:00.000000000) from: T}) 'r) -- [false true true false true]
+(at (update {r: (== (trunc 'day ts) 2024.01.02D00:00:00.000000000) from: T}) 'r) -- [false true true false true]
+(== (trunc 'day ts) 2024.01.02D00:00:00.000000000) -- [false true true false true]
+(set T T0)
+;; a column al hides the alias in the query, not in the direct call
+(set T (update {al: x from: T0}))
+(select {from: T where: (== (al 'day ts) 2024.01.02D00:00:00.000000000)}) !- type
+(select {r: (== (al 'day ts) 2024.01.02D00:00:00.000000000) from: T}) !- type
+(== (al 'day ts) 2024.01.02D00:00:00.000000000) -- [false true true false true]
+(set T T0)
+;; rebound to a lambda
+(set trunc (fn [a b] (set zz 1) b))
+(at (select {from: T where: (== (trunc 'day ts) 2024.01.02D00:00:00.000000000)}) 'x) -- [2]
+(at (select {r: (== (trunc 'day ts) 2024.01.02D00:00:00.000000000) from: T}) 'r) -- [false true false false false]
+(at (update {r: (== (trunc 'day ts) 2024.01.02D00:00:00.000000000) from: T}) 'r) -- [false true false false false]
+(== (trunc 'day ts) 2024.01.02D00:00:00.000000000) -- [false true false false false]
+;; rebound to another builtin
+(set trunc take)
+(at (select {from: T where: (== (trunc 'day ts) 2024.01.02D00:00:00.000000000)}) 'x) !- type
+(at (select {r: (== (trunc 'day ts) 2024.01.02D00:00:00.000000000) from: T}) 'r) !- type
+(at (update {r: (== (trunc 'day ts) 2024.01.02D00:00:00.000000000) from: T}) 'r) !- type
+(== (trunc 'day ts) 2024.01.02D00:00:00.000000000) !- type
+(set trunc S0)
+;; fill
+(set S0 fill)
+;; the builtin, an alias, a parameter, its own name over a column of that name
+(at (select {from: T where: (> (fill 0 y) 1)}) 'x) -- [3 0]
+(at (select {r: (> (fill 0 y) 1) from: T}) 'r) -- [false false true false true]
+(at (update {r: (> (fill 0 y) 1) from: T}) 'r) -- [false false true false true]
+(> (fill 0 y) 1) -- [false false true false true]
+(set al fill)
+(at (select {from: T where: (> (al 0 y) 1)}) 'x) -- [3 0]
+(at (select {r: (> (al 0 y) 1) from: T}) 'r) -- [false false true false true]
+(at (update {r: (> (al 0 y) 1) from: T}) 'r) -- [false false true false true]
+(> (al 0 y) 1) -- [false false true false true]
+((fn [al] (at (select {from: T where: (> (al 0 y) 1)}) 'x)) fill) -- [3 0]
+((fn [al] (at (update {r: (> (al 0 y) 1) from: T}) 'r)) fill) -- [false false true false true]
+(set T (update {fill: x from: T0}))
+(at (select {from: T where: (> (fill 0 y) 1)}) 'x) -- [3 0]
+(at (select {r: (> (fill 0 y) 1) from: T}) 'r) -- [false false true false true]
+(at (update {r: (> (fill 0 y) 1) from: T}) 'r) -- [false false true false true]
+(> (fill 0 y) 1) -- [false false true false true]
+(set T T0)
+;; a column al hides the alias in the query, not in the direct call
+(set T (update {al: x from: T0}))
+(select {from: T where: (> (al 0 y) 1)}) !- type
+(select {r: (> (al 0 y) 1) from: T}) !- type
+(> (al 0 y) 1) -- [false false true false true]
+(set T T0)
+;; rebound to a lambda
+(set fill (fn [a b] (set zz 1) (* 0 x)))
+(at (select {from: T where: (> (fill 0 y) 1)}) 'x) -- []
+(at (select {r: (> (fill 0 y) 1) from: T}) 'r) -- [false false false false false]
+(at (update {r: (> (fill 0 y) 1) from: T}) 'r) -- [false false false false false]
+(> (fill 0 y) 1) -- [false false false false false]
+;; rebound to another builtin
+(set fill +)
+(set fill S0)
+;; as
+(set S0 as)
+;; the builtin, an alias, a parameter, its own name over a column of that name
+(at (select {from: T where: (> (as 'F64 x) 1.5)}) 'x) -- [2 3 4]
+(at (select {r: (> (as 'F64 x) 1.5) from: T}) 'r) -- [false true true true false]
+(at (update {r: (> (as 'F64 x) 1.5) from: T}) 'r) -- [false true true true false]
+(> (as 'F64 x) 1.5) -- [false true true true false]
+(set al as)
+(at (select {from: T where: (> (al 'F64 x) 1.5)}) 'x) -- [2 3 4]
+(at (select {r: (> (al 'F64 x) 1.5) from: T}) 'r) -- [false true true true false]
+(at (update {r: (> (al 'F64 x) 1.5) from: T}) 'r) -- [false true true true false]
+(> (al 'F64 x) 1.5) -- [false true true true false]
+((fn [al] (at (select {from: T where: (> (al 'F64 x) 1.5)}) 'x)) as) -- [2 3 4]
+((fn [al] (at (update {r: (> (al 'F64 x) 1.5) from: T}) 'r)) as) -- [false true true true false]
+(set T (update {as: x from: T0}))
+(at (select {from: T where: (> (as 'F64 x) 1.5)}) 'x) -- [2 3 4]
+(at (select {r: (> (as 'F64 x) 1.5) from: T}) 'r) -- [false true true true false]
+(at (update {r: (> (as 'F64 x) 1.5) from: T}) 'r) -- [false true true true false]
+(> (as 'F64 x) 1.5) -- [false true true true false]
+(set T T0)
+;; a column al hides the alias in the query, not in the direct call
+(set T (update {al: x from: T0}))
+(select {from: T where: (> (al 'F64 x) 1.5)}) !- type
+(select {r: (> (al 'F64 x) 1.5) from: T}) !- type
+(> (al 'F64 x) 1.5) -- [false true true true false]
+(set T T0)
+;; rebound to a lambda
+(set as (fn [a b] (set zz 1) (* b 0.0)))
+(at (select {from: T where: (> (as 'F64 x) 1.5)}) 'x) -- []
+(at (select {r: (> (as 'F64 x) 1.5) from: T}) 'r) -- [false false false false false]
+(at (update {r: (> (as 'F64 x) 1.5) from: T}) 'r) -- [false false false false false]
+(> (as 'F64 x) 1.5) -- [false false false false false]
+;; rebound to another builtin
+(set as take)
+(at (select {from: T where: (> (as 'F64 x) 1.5)}) 'x) !- type
+(at (select {r: (> (as 'F64 x) 1.5) from: T}) 'r) !- type
+(at (update {r: (> (as 'F64 x) 1.5) from: T}) 'r) !- type
+(> (as 'F64 x) 1.5) !- type
+(set as S0)
+;; xbar rebound to -, fill rebound to +: each answers as the direct call
+(set S0 xbar) (set xbar -)
+(at (select {from: T where: (== (xbar x 2) 2)}) 'x) -- [4]
+(at (select {r: (== (xbar x 2) 2) from: T}) 'r) -- [false false false true false]
+(at (update {r: (== (xbar x 2) 2) from: T}) 'r) -- [false false false true false]
+(== (xbar x 2) 2) -- [false false false true false]
+(set xbar S0)
+(set S0 fill) (set fill +)
+(at (select {from: T where: (> (fill 0 y) 1)}) 'x) -- [3 0]
+(at (update {r: (> (fill 0 y) 1) from: T}) 'r) -- [false false true false true]
+(set fill S0)
+;; an alias is not lowered: in an if's arm it answers as the direct call
+(set al concat)
+(at (select {r: (if (> x 2) (al s "z") 0) from: T}) 'r) -- (list 0 0 "efz" "ghz" 0)
+(at (select {r: (count (al "a" "b")) from: T}) 'r) -- [2]
+;; a concat of literals is a constant only while concat holds the builtin,
+;; and a group key goes by the function its head holds
+(set C0 concat)
+(at (select {from: T where: (== s (concat "a" "b"))}) 'x) -- [1]
+(set concat (fn [a b] (set zz 1) "cd"))
+(at (select {from: T where: (== s (concat "a" "b"))}) 'x) -- [2]
+(set concat C0)
+(set TK (table [c] (list (take ['ab 'cd 'fa] 6000))))
+(set S0 substr)
+(set substr replace)
+(select {n: (count c) from: TK by: {g: (substr c "a" "z")}}) -- (table [g n] (list ['zb 'cd 'fz] [2000 2000 2000]))
+(set substr S0)
+;; a key over many rows, computed once per symbol by a program of its own
+(set TK (table [c] (list (take ['a 'bb 'ccc 'dddd] 80000))))
+(select {n: (count c) from: TK by: {g: (substr c 0 (if (within (strlen c) [2 4]) 1 2))} asc: g}) -- (table [g n] (list ['a 'b 'c 'd] [20000 20000 20000 20000]))
+(set S0 within)
+(set within in)
+(select {n: (count c) from: TK by: {g: (substr c 0 (if (within (strlen c) [2 4]) 1 2))} asc: g}) -- (table [g n] (list ['a 'b 'cc 'd] [20000 20000 20000 20000]))
+(set within S0)

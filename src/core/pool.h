@@ -155,7 +155,21 @@ struct ray_pool {
 
     /* Query cancellation — set by ray_cancel(), checked per-morsel */
     _Atomic(uint32_t)  cancelled;
+    /* Tasks a cancel kept from running, counted from the pool's start
+     * (ray_pool_skips) */
+    _Atomic(uint64_t)  skipped;
 };
+
+/* The tasks a cancel has kept from running on `p` so far.  A caller whose
+ * outputs need every task of a dispatch reads it before the dispatch and
+ * asks ray_pool_skipped after: a skipped task wrote nothing, while a flag
+ * still set from an earlier cancel says nothing about this dispatch. */
+static inline uint64_t ray_pool_skips(ray_pool_t* p) {
+    return p ? atomic_load_explicit(&p->skipped, memory_order_relaxed) : 0;
+}
+static inline bool ray_pool_skipped(ray_pool_t* p, uint64_t mark) {
+    return ray_pool_skips(p) != mark;
+}
 
 /* Total workers = n_workers + 1 (main thread is worker 0) */
 #define ray_pool_total_workers(p) ((p)->n_workers + 1)
@@ -203,10 +217,15 @@ void ray_pool_free(ray_pool_t* pool);
  * when the dispatch returns.  A cancel (ray_request_interrupt, or the
  * pool's cancelled flag) makes the dispatch skip every task that has not
  * started and return normally; a task that has started runs to its end.
- * A caller whose outputs need every task must check ray_interrupted() and
- * the pool's cancelled flag after the dispatch before consuming them, and
- * either give up or run the skipped tasks itself (see
- * ray_sym_domain_intern_batch in table/domain.c).  Anything that stops
+ * A caller whose outputs need every task must ask, after the dispatch and
+ * before consuming them, whether a task of it was skipped: read
+ * ray_pool_skips before it and ask ray_pool_skipped after; a flag that is
+ * set says nothing about this dispatch, which may have run whole before
+ * the cancel.  Then either give up or run the skipped tasks itself (see
+ * ray_sym_domain_intern_batch in table/domain.c).  A callee that leaves
+ * early on the raw flag, with nothing skipped, hands its caller unwritten
+ * outputs that the caller's own skip count cannot see: it must leave only
+ * when a dispatch of its own skipped a task, or say so to its caller.  Anything that stops
  * early ("first N", a cutoff, a bound) must be sound whatever the order:
  * derive it from row positions or values, never from "the tasks before
  * this one have run" (see ray_fused_take_select in fused_topk.c for the
@@ -282,6 +301,10 @@ void ray_pool_test_ring_fail(uint32_t cap);
  * Compiled only under DEBUG, as the test objects are. */
 #ifdef DEBUG
 void ray_pool_test_cancel_at(uint32_t nth, bool pool_only);
+/* Test hook (C tests only): as ray_pool_test_cancel_at, but the cancel
+ * lands when the nth dispatch returns, after all of its tasks ran: the
+ * flag is set while that dispatch skipped nothing. */
+void ray_pool_test_cancel_after(uint32_t nth, bool pool_only);
 #endif
 
 /* Dispatch exactly n_tasks tasks, each with range [i, i+1).

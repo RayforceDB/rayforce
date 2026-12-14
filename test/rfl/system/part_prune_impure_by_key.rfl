@@ -25,8 +25,13 @@
 (.db.splayed.set (format "%/clean/2026.01.07/t/" R) (mk 2026.01.07D00:00:00.000) (format "%/clean/.sym" R) {compress: true})
 (set C (.db.parted.get (format "%/clean/" R) 't))
 (set cnt 0)
-(set Lf (fn [x] (set cnt (+ cnt 1)) x))
-(set Lh (fn [x] (set cnt (+ cnt 1)) (% x 2)))
+;; Each helper keeps a let of its parameter among its statements, so the
+;; select calls it as written and these lines keep testing the rule for a
+;; key with an effect.  Without it the call is written in place as a do,
+;; whose statements run once and leave a pure key, pruned as a do written
+;; in place is (#2092): the last lines below.
+(set Lf (fn [x] (set cnt (+ cnt 1)) (let y x) y))
+(set Lh (fn [x] (set cnt (+ cnt 1)) (let y x) (% y 2)))
 
 ;; a key with an effect reads every partition, in both spellings
 (sum (at (select {c: (count v) by: (if (> v (Lf 2)) 1 0) from: P where: (>= ts 2026.01.06D00:00:00.000)}) 'c)) -- 140000
@@ -62,4 +67,10 @@
 (xasc (select {c: (count v) by: (Lh v) from: C where: (== date 2026.01.07)}) (key (select {c: (count v) by: (Lh v) from: C where: (== date 2026.01.07)}))) -- (xasc (select {c: (count v) by: (Lh v) from: C where: (or false (== date 2026.01.07) (== date 2026.01.07))}) (key (select {c: (count v) by: (Lh v) from: C where: (or false (== date 2026.01.07) (== date 2026.01.07))})))
 (xasc (select {c: (sum v) m: (max v) by: (Lh v) from: C where: (== date 2026.01.07)}) (key (select {c: (sum v) m: (max v) by: (Lh v) from: C where: (== date 2026.01.07)}))) -- (xasc (select {c: (sum v) m: (max v) by: (Lh v) from: C where: (or false (== date 2026.01.07) (== date 2026.01.07))}) (key (select {c: (sum v) m: (max v) by: (Lh v) from: C where: (or false (== date 2026.01.07) (== date 2026.01.07))})))
 
+
+;; the helper without the let: written in place, as the do written in place
+(set Lf0 (fn [x] (set cnt (+ cnt 1)) x))
+(kept (fn [] (select {c: (count v) by: (if (> v (Lf0 2)) 1 0) from: P where: (>= ts 2026.01.06D00:00:00.000)}))) -- 1
+(sum (at (select {c: (count v) by: (if (> v (Lf0 2)) 1 0) from: P where: (>= ts 2026.01.06D00:00:00.000)}) 'c)) -- 70000
+(sum (at (select {c: (count v) by: (if (> v (do (set cnt (+ cnt 1)) 2)) 1 0) from: P where: (>= ts 2026.01.06D00:00:00.000)}) 'c)) -- 70000
 (.sys.exec (format "rm -rf %" R)) -- 0

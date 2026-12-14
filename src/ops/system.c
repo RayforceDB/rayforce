@@ -186,6 +186,30 @@ static const char* str_to_cpath(ray_t* s, char* buf, size_t bufsz) {
     return buf;
 }
 
+/* A path argument str_to_cpath refused: a string empty or too long for the
+ * buffer is a domain error, as .fs.size reports it; anything else is the
+ * wrong type (#2588). */
+static ray_t* path_arg_error(const char* fn, const char* what, ray_t* a) {
+    if (a->type == -RAY_STR)
+        return ray_error("domain", "%s path is empty or too long, got %lld bytes", fn,
+                         (long long)ray_str_len(a));
+    return ray_error("type", "%s expects %s, got %s", fn, what, ray_type_name(a->type));
+}
+
+/* A save the store refused because a path it builds under dir (which 0) or
+ * from the symfile path (which 1) runs over bytes past its buffers: the
+ * same domain error, with the longest that fits for this table (#2588). */
+static ray_t* path_over_error(const char* fn, int which, const char* path, int64_t over) {
+    int64_t got = (int64_t)strlen(path);
+    /* the store measured the directory without its trailing slashes; the
+     * longest that fits is said of the directory so written */
+    int64_t trail = 0;
+    while (!which && got - trail > 1 && path[got - trail - 1] == '/') trail++;
+    return ray_error("domain", "%s %spath is empty or too long, got %lld bytes (at most %lld for this table%s)",
+                     fn, which ? "symfile " : "", (long long)got, (long long)(got - trail - over),
+                     trail ? ", without the trailing /" : "");
+}
+
 /* (.db.splayed.set "dir" table), (... "sym_path"), (... opts), (... "sym_path" opts) */
 ray_t* ray_set_splayed_fn(ray_t** args, int64_t n) {
     if (n < 2 || n > 4)
@@ -193,7 +217,7 @@ ray_t* ray_set_splayed_fn(ray_t** args, int64_t n) {
 
     char dir[1024];
     if (!str_to_cpath(args[0], dir, sizeof(dir)))
-        return ray_error("type", ".db.splayed.set expects a string dir path, got %s", ray_type_name(args[0]->type));
+        return path_arg_error(".db.splayed.set", "a string dir path", args[0]);
 
     ray_t* tbl = args[1];
     if (!tbl || tbl->type != RAY_TABLE)
@@ -203,6 +227,7 @@ ray_t* ray_set_splayed_fn(ray_t** args, int64_t n) {
     const char* sym_path = NULL;
     ray_t* opts = NULL;
     bool sym_given = false;
+    int64_t sym_long = 0;   /* an explicit symfile path too long to hold */
     for (int64_t i = 2; i < n; i++) {
         ray_t* a = args[i];
         if (a && a->type == RAY_DICT) {
@@ -214,6 +239,7 @@ ray_t* ray_set_splayed_fn(ray_t** args, int64_t n) {
             if (a && a->type == -RAY_STR) {
                 sym_given = true;   /* an empty or over-long path stays NULL */
                 sym_path = str_to_cpath(a, sym, sizeof(sym));
+                if (!sym_path && ray_str_len(a) > 0) sym_long = (int64_t)ray_str_len(a);
             }
         } else {
             return ray_error("domain", ".db.splayed.set: argument 4 must be an options dict, got %s",
@@ -265,8 +291,21 @@ ray_t* ray_set_splayed_fn(ray_t** args, int64_t n) {
                 : ".db.splayed.set: symfile 'column for a partition of a parted table");
     }
 
+    /* an over-long symfile path fails where the save would use it: a
+     * table without SYM columns needs none and saves as before */
+    if (sym_long && ray_splay_has_sym_cols(tbl))
+        return ray_error("domain", ".db.splayed.set symfile path is empty or too long, got %lld bytes",
+                         (long long)sym_long);
+
     (void)ray_col_limit_msg();   /* a stale reason from an earlier save */
+    int over_which;
+    int64_t over;
+    (void)ray_splay_path_over(&over_which, &over);
     ray_err_t err = ray_splay_save_layout(tbl, dir, sym_path, mode, layout, index, durable);
+    if (err != RAY_OK && ray_splay_path_over(&over_which, &over))
+        return path_over_error(".db.splayed.set", over_which,
+                               over_which ? sym_path : dir,
+                               over);
     if (err == RAY_ERR_LIMIT) {
         const char* why = ray_col_limit_msg();
         if (why) return ray_error("limit", "%s", why);
@@ -289,7 +328,7 @@ ray_t* ray_append_splayed_fn(ray_t** args, int64_t n) {
 
     char dir[1024];
     if (!str_to_cpath(args[0], dir, sizeof(dir)))
-        return ray_error("type", ".db.splayed.append expects a string dir path, got %s", ray_type_name(args[0]->type));
+        return path_arg_error(".db.splayed.append", "a string dir path", args[0]);
 
     ray_t* tbl = args[1];
     if (!tbl || tbl->type != RAY_TABLE)
@@ -336,7 +375,16 @@ ray_t* ray_append_splayed_fn(ray_t** args, int64_t n) {
     if (oerr) return oerr;
     if (!sym_given) sym_path = splay_resolve_sym(dir, sym, sizeof(sym), true);
 
+    int over_which;
+    int64_t over;
+    (void)ray_splay_path_over(&over_which, &over);
     ray_t* err = ray_splay_append(tbl, dir, sym_path, sym_given, index, durable);
+    if (err && ray_splay_path_over(&over_which, &over)) {
+        ray_error_free(err);
+        return path_over_error(".db.splayed.append", over_which,
+                               over_which ? sym_path : dir,
+                               over);
+    }
     if (err) return err;
     ray_retain(tbl);
     return tbl;
@@ -349,20 +397,30 @@ ray_t* ray_get_splayed_fn(ray_t** args, int64_t n) {
 
     char dir[1024];
     if (!str_to_cpath(args[0], dir, sizeof(dir)))
-        return ray_error("type", ".db.splayed.get expects a string dir path, got %s", ray_type_name(args[0]->type));
+        return path_arg_error(".db.splayed.get", "a string dir path", args[0]);
 
     char sym[1024];
     const char* sym_path = NULL;
-    if (n == 2 && args[1] && args[1]->type == -RAY_STR)
+    int64_t sym_long = 0;   /* an explicit symfile path too long to hold */
+    if (n == 2 && args[1] && args[1]->type == -RAY_STR) {
         sym_path = str_to_cpath(args[1], sym, sizeof(sym));
-    else
+        if (!sym_path && ray_str_len(args[1]) > 0) sym_long = (int64_t)ray_str_len(args[1]);
+    } else {
         sym_path = splay_resolve_sym(dir, sym, sizeof(sym), false);
+    }
 
     /* sym_path == NULL: no symfile resolvable (no explicit arg, no
      * dir/sym, no partition root/sym).  The load layer raises the loud
      * "sym" error if the table actually has SYM columns; symbol-free
-     * tables load fine without one. */
-    return ray_read_splayed(dir, sym_path);
+     * tables load fine without one.  An over-long explicit path is that
+     * case too, reported as the path it is (#2588). */
+    ray_t* r = ray_read_splayed(dir, sym_path);
+    if (sym_long && r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "sym") == 0) {
+        ray_error_free(r);
+        return ray_error("domain", ".db.splayed.get symfile path is empty or too long, got %lld bytes",
+                         (long long)sym_long);
+    }
+    return r;
 }
 
 /* (.db.parted.get "db_root" `table_name) -- load partitioned table */
@@ -372,7 +430,7 @@ ray_t* ray_get_parted_fn(ray_t** args, int64_t n) {
 
     char root[1024];
     if (!str_to_cpath(args[0], root, sizeof(root)))
-        return ray_error("type", ".db.parted.get expects a string db root path, got %s", ray_type_name(args[0]->type));
+        return path_arg_error(".db.parted.get", "a string db root path", args[0]);
 
     /* Table name as symbol atom */
     if (!args[1] || args[1]->type != -RAY_SYM)
@@ -398,7 +456,7 @@ ray_t* ray_get_parted_tables_fn(ray_t** args, int64_t n) {
 
     char root[1024];
     if (!str_to_cpath(args[0], root, sizeof(root)))
-        return ray_error("type", ".db.parted.tables expects a string db root path, got %s", ray_type_name(args[0]->type));
+        return path_arg_error(".db.parted.tables", "a string db root path", args[0]);
 
     return ray_parted_tables(root);
 }
@@ -412,7 +470,7 @@ ray_t* ray_fill_parted_fn(ray_t** args, int64_t n) {
 
     char root[1024];
     if (!str_to_cpath(args[0], root, sizeof(root)))
-        return ray_error("type", ".db.parted.fill expects a string db root path, got %s", ray_type_name(args[0]->type));
+        return path_arg_error(".db.parted.fill", "a string db root path", args[0]);
 
     return ray_parted_fill(root);
 }
@@ -652,6 +710,9 @@ ray_t* ray_guid_fn(ray_t* n_arg) {
 
 /* (eval expr) -- evaluate a parsed expression */
 ray_t* ray_eval_builtin_fn(ray_t* x) {
+    /* the text reads names given at run time: a narrow window binds every
+     * local first (#2757) */
+    ray_env_widen_windows();
     return ray_eval(x);
 }
 
@@ -857,8 +918,8 @@ static bool objsize_push_children(ray_objsize_walk_t* w, ray_t* v) {
             OBJSIZE_PUSH(v->obj);
         return true;
     }
-    if (v->type == RAY_ENCCOL) {          /* the decoded cache (and its index), the parted wrapper */
-        ray_t* kids[2];
+    if (v->type == RAY_ENCCOL) {          /* the decoded cache (and its index), the parted wrapper, the rows a take: kept */
+        ray_t* kids[3];
         int nk = ray_enccol_children(v, kids);
         for (int i = 0; i < nk; i++) OBJSIZE_PUSH(kids[i]);
         return true;
@@ -1431,13 +1492,7 @@ ray_t* ray_time_sleep_fn(ray_t* x) {
     return RAY_NULL_OBJ;
 }
 
-/* (env) -- return dict of all global environment bindings */
-ray_t* ray_env_fn(ray_t* x) {
-    (void)x;
-    int64_t sym_ids[1024];
-    ray_t* vals_buf[1024];
-    int32_t count = ray_env_list(sym_ids, vals_buf, 1024);
-
+static ray_t* env_dict(int64_t* sym_ids, ray_t** vals_buf, int32_t count) {
     ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, count);
     if (RAY_IS_ERR(keys)) return keys;
     ray_t* vals = ray_list_new(count);
@@ -1450,6 +1505,20 @@ ray_t* ray_env_fn(ray_t* x) {
         if (RAY_IS_ERR(vals)) { ray_release(keys); return vals; }
     }
     return ray_dict_new(keys, vals);
+}
+
+/* (env) -- return dict of all global environment bindings */
+ray_t* ray_env_fn(ray_t* x) {
+    (void)x;
+    int32_t cap = ray_env_global_count();
+    int64_t* sym_ids = cap > 0 ? (int64_t*)ray_sys_alloc((size_t)cap * sizeof(int64_t)) : NULL;
+    ray_t** vals_buf = cap > 0 ? (ray_t**)ray_sys_alloc((size_t)cap * sizeof(ray_t*)) : NULL;
+    ray_t* out;
+    if (cap > 0 && (!sym_ids || !vals_buf)) out = ray_error("oom", NULL);
+    else out = env_dict(sym_ids, vals_buf, cap > 0 ? ray_env_list(sym_ids, vals_buf, cap) : 0);
+    if (sym_ids) ray_sys_free(sym_ids);
+    if (vals_buf) ray_sys_free(vals_buf);
+    return out;
 }
 
 /* (.sys.build) -- return dict with internal build information */
@@ -1970,6 +2039,8 @@ ray_t* ray_build_sys_args(int argc, char** argv) {
             i++;   /* journal setting: read it with (.log.status) */
         else if ((strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--mem") == 0) && i + 1 < argc)
             i++;   /* RAM budget is configured by the launcher, not exposed here */
+        else if (strcmp(argv[i], "--query-mem") == 0 && i + 1 < argc)
+            i++;   /* likewise */
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { /* ignore */ }
         else file = argv[i];
     }
@@ -2113,17 +2184,22 @@ ray_t* ray_hopen_fn(ray_t** args, int64_t n) {
 
     /* Split on colons: host, port and user end at the next ':', and the
      * password is the rest of the string, colons and all (#1947).  A user
-     * holds no ':' (the server splits the credentials at the first one). */
+     * holds no ':' (the server splits the credentials at the first one).
+     * An IPv6 host is written in brackets, "[::1]:port". */
     const char* parts[4] = {0};
     size_t part_lens[4] = {0};
     int n_parts = 0;
-    const char* start = s;
-    for (size_t i = 0; i <= slen && n_parts < 4; i++) {
-        if (i == slen || (s[i] == ':' && n_parts < 3)) {
-            parts[n_parts] = start;
-            part_lens[n_parts] = (size_t)(&s[i] - start);
-            n_parts++;
-            start = &s[i + 1];
+    size_t rest = 0;
+    if (ray_sock_split_host(s, slen, &parts[0], &part_lens[0], &rest)) {
+        n_parts = 1;
+        const char* start = s + rest;
+        for (size_t i = rest; i <= slen && n_parts < 4; i++) {
+            if (i == slen || (s[i] == ':' && n_parts < 3)) {
+                parts[n_parts] = start;
+                part_lens[n_parts] = (size_t)(&s[i] - start);
+                n_parts++;
+                start = &s[i + 1];
+            }
         }
     }
     if (n_parts < 2) return ray_error("domain", ".ipc.open expects \"host:port[:user:password]\", missing port");
@@ -2170,6 +2246,9 @@ ray_t* ray_hopen_fn(ray_t** args, int64_t n) {
     const char* us_ptr = (n_parts >= 4) ? user : NULL;
 
     int64_t h = ray_ipc_connect_with(host, (uint16_t)port, us_ptr, pw_ptr, &opts);
+    int     connect_errno = errno;
+    ray_wipe_secret("open password", password, sizeof password);
+    errno = connect_errno;
     /* One message per code (include/rayforce.h lists them): "refused" only
      * for a refused connection, and a code this build does not name says
      * its number rather than guess (#1939). */
@@ -2247,9 +2326,13 @@ ray_t* ray_hsend_fn(ray_t** args, int64_t n) {
         }
     }
 
-    /* Validate message is serializable (reject builtins, etc.) */
-    if (ray_serde_size(msg) <= 0)
-        return ray_error("type", "message not serializable");
+    /* Validate message is serializable (reject builtins, etc.); the
+     * serializer's own refusal passes through with its code and message */
+    ray_serde_fail_clear();
+    if (ray_serde_size(msg) <= 0) {
+        ray_t* e = ray_serde_fail_error();
+        return e ? e : ray_error("type", "message not serializable");
+    }
     return ray_ipc_send_timeout(h, msg, timeout_ms);
 }
 
@@ -2261,9 +2344,13 @@ ray_t* ray_hpost_fn(ray_t* handle, ray_t* msg) {
     if (!ray_is_atom(handle) || (handle->type != -RAY_I64 && handle->type != -RAY_I32))
         return ray_error("type", ".ipc.post expects an i64 or i32 handle, got %s", ray_type_name(handle->type));
     int64_t h = (handle->type == -RAY_I64) ? handle->i64 : handle->i32;
-    /* Validate message is serializable (reject builtins, etc.) */
-    if (ray_serde_size(msg) <= 0)
-        return ray_error("type", "message not serializable");
+    /* Validate message is serializable (reject builtins, etc.); the
+     * serializer's own refusal passes through with its code and message */
+    ray_serde_fail_clear();
+    if (ray_serde_size(msg) <= 0) {
+        ray_t* e = ray_serde_fail_error();
+        return e ? e : ray_error("type", "message not serializable");
+    }
     ray_err_t rc = ray_ipc_send_async(h, msg);
     if (rc != RAY_OK)
         return ray_error("io", "ipc async send failed");
@@ -2468,6 +2555,8 @@ ray_t* ray_mc_sub_fn(ray_t** args, int64_t n) {
         return ray_error("domain", ".mc.sub expects 1 or 2 arguments");
     if (!ray_ipc_context_poll())
         return ray_error("domain", ".mc.sub requires a poll IPC context");
+    if (!ray_ipc_current_open())
+        return ray_error("domain", ".mc.sub requires an active IPC connection");
     ray_t* filter = (n == 2) ? args[1] : RAY_NULL_OBJ;
     return ray_mcast_sub(ray_ipc_active_poll(), ray_ipc_current_handle(), args[0], filter);
 }
@@ -2475,6 +2564,7 @@ ray_t* ray_mc_sub_fn(ray_t** args, int64_t n) {
 ray_t* ray_mc_unsub_fn(ray_t* topic) {
     if (!ray_ipc_context_poll())
         return ray_error("domain", ".mc.unsub requires a poll IPC context");
+    if (!ray_ipc_current_open()) return RAY_NULL_OBJ;   /* its subscriptions went with it */
     return ray_mcast_unsub(ray_ipc_active_poll(), ray_ipc_current_handle(), topic);
 }
 

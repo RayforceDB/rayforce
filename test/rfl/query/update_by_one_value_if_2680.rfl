@@ -1,0 +1,23 @@
+;; In an update by:, an if whose test is one value of the group's rows
+;; takes its arm when the arms have no common type, a symbol or a string
+;; beside numbers among them, as the select by: and the direct call over
+;; each group's rows do (#2680, the #2104 rule).
+(set t (table [v k s w] (list [1 2 3 4] [1 2 1 2] ['a 'b 'a 'b] ["p" "q" "r" "s"])))
+(at (update {r: (first (if (> (count v) 2) 'a v)) from: t by: k}) 'r) -- [1 2 1 2]
+(at (update {r: (count (if (> (count v) 2) 'a v)) from: t by: k}) 'r) -- [2 2 2 2]
+(at (select {r: (first (if (> (count v) 2) 'a v)) from: t by: k}) 'r) -- [1 2]
+(first (if (> (count [1 3]) 2) 'a [1 3])) -- 1
+(at (update {r: (last (if (> (count v) 2) "z" v)) from: t by: k}) 'r) -- [3 4 3 4]
+(at (update {r: (max (if (> (count v) 2) s v)) from: t by: k}) 'r) -- [3 4 3 4]
+(at (update {r: (if (> (count v) 2) w v) from: t by: k}) 'r) -- [1 2 3 4]
+;; every group takes the symbol arm: a symbol column
+(at (update {r: (first (if (> (count v) 1) 'a v)) from: t by: k}) 'r) -- [a a a a]
+(at (update {r: (count (if (> (count v) 1) 'a v)) from: t by: k}) 'r) -- [1 1 1 1]
+;; groups of three rows and two: each its own arm, one type
+(set u (table [v k] (list [1 2 3 4 5 6 7] [1 2 3 1 2 3 1])))
+(at (update {r: (first (if (> (count v) 1) v 'a)) from: u by: k}) 'r) -- [1 2 3 1 2 3 1]
+;; arms of two types taken by the groups keep the update's group type error
+(update {r: (first (if (> (count v) 2) 'a v)) from: u by: k}) !- type
+;; with an effect in the arm, the same answer
+(set n 0)
+(at (update {r: (count (if (> (count v) 2) (do (set n (+ n 1)) 'a) v)) from: t by: k}) 'r) -- [2 2 2 2]

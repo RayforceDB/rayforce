@@ -5,8 +5,9 @@
 ;; stands for a column where an aggregate reads its rows (#1462, #1471).
 ;; As long as the table, it is sliced per group and filtered by where: in
 ;; every aggregate, count included, on every route, in select and update.
-;; Of one value it is spread like an atom; of any other length it is a
-;; length error in every aggregate, count included.
+;; Of one value it is spread like an atom; of any other length it is
+;; aggregated whole in every aggregate, count included, as the direct call
+;; (#2360).
 (set t (table [g v] (list [a a b b b c c c c c] [1 2 3 4 5 6 7 8 9 10])))
 (set W [0 10 20 30 40 50 60 70 80 90])
 ;; the oracle: the same vector as a real column
@@ -104,16 +105,16 @@
 (at (select {s: (sum [7]) by: g from: t}) 's) -- [14 21 35]
 (at (select {s: (count [7]) by: g from: t}) 's) -- [1 1 1]
 
-;; ── a vector of another length is a length error in every aggregate ──
-(select {s: (sum [1 2 3]) by: g from: t}) !- length
-(select {s: (count [1 2 3]) by: g from: t}) !- length
-(select {s: (count [1 2 3]) from: t}) !- length
-(select {s: (count [1 2 3]) from: t where: (> v 5)}) !- length
-(select {s: (first [1 2 3]) from: t}) !- length
-((fn [X] (select {s: (count X) by: g from: t})) [1 2 3]) !- length
-(update {s: (count [1 2 3]) by: g from: t}) !- length
-(update {s: (count [1 2 3]) from: t where: (> v 5)}) !- length
-(update {s: (count [1 2 3]) from: t}) !- length
+;; ── a vector of another length is aggregated whole in every aggregate ──
+(select {s: (sum [1 2 3]) by: g from: t}) -- (table [g s] (list [a b c] [6 6 6]))
+(select {s: (count [1 2 3]) by: g from: t}) -- (table [g s] (list [a b c] [3 3 3]))
+(select {s: (count [1 2 3]) from: t}) -- (table [s] (list [3]))
+(select {s: (count [1 2 3]) from: t where: (> v 5)}) -- (table [s] (list [3]))
+(select {s: (first [1 2 3]) from: t}) -- (table [s] (list [1]))
+((fn [X] (select {s: (count X) by: g from: t})) [1 2 3]) -- (table [g s] (list [a b c] [3 3 3]))
+(update {s: (count [1 2 3]) by: g from: t}) -- (table [g v s] (list [a a b b b c c c c c] [1 2 3 4 5 6 7 8 9 10] [3 3 3 3 3 3 3 3 3 3]))
+(update {s: (count [1 2 3]) from: t where: (> v 5)}) -- (table [g v s] (list [a a b b b c c c c c] [1 2 3 4 5 6 7 8 9 10] [0Nl 0Nl 0Nl 0Nl 0Nl 3 3 3 3 3]))
+(update {s: (count [1 2 3]) from: t}) -- (table [g v s] (list [a a b b b c c c c c] [1 2 3 4 5 6 7 8 9 10] [3 3 3 3 3 3 3 3 3 3]))
 ;; a computed collection is one value, as before
 (at (select {s: (count (til 3)) by: g from: t}) 's) -- [3 3 3]
 ;; an index source is the whole vector, as before

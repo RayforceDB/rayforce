@@ -646,8 +646,13 @@
 (set hx (fn [] i))
 (select {by: {k: (hx)} from: Prn}) -- (select {by: {k: (hx)} from: Mrn})
 (set hr2 (fn [] __row))
-(select {by: {k: (hr2)} from: Mrn}) !- name
-(select {by: {k: (hr2)} from: Prn}) !- name
+;; a helper with no parameters is written in place, as its twin with one
+;; is (#2126): the name is a column the table does not have
+(select {by: {k: (hr2)} from: Mrn}) !- schema
+(select {by: {k: (hr2)} from: Prn}) !- schema
+(set hr3 (fn [w] __row))
+(select {by: {k: (hr3 0)} from: Mrn}) !- schema
+(select {by: {k: (hr3 0)} from: Prn}) !- schema
 (select {by: {k: (eval (parse "__row"))} from: Mrn}) !- name
 (select {by: {k: (eval (parse "__row"))} from: Prn}) !- name
 (select {by: {k: (eval (as 'SYMBOL "__row"))} from: Mrn}) !- name
@@ -667,9 +672,9 @@
 (set Dz {g: hz})
 (select {by: {k: (Dz.g)} from: Mrn}) !- name
 (select {by: {k: (Dz.g)} from: Prn}) !- name
-;; or by a name bound to the helper's name
+;; a name holding the helper's name is refused, not looked up again (#2012)
 (set gy 'hy)
-(select {by: {k: (gy 0)} from: Prn}) -- (select {by: {k: (gy 0)} from: Mrn})
+(select {by: {k: (gy 0)} from: Prn}) !- type
 (set __row [1 1 2 2 3 3 3])
 (select {by: {k: __row} from: Prn}) -- (select {by: {k: __row} from: Mrn})
 (count (select {by: {k: __row} from: Prn})) -- 3
@@ -684,7 +689,7 @@
 (select {by: {k: (getv rname)} from: Prn}) -- (select {by: {k: (getv rname)} from: Mrn})
 (count (select {by: {k: (getv rname)} from: Prn})) -- 3
 (set getq 'resolve)
-(select {by: {k: (getq rname)} from: Prn}) -- (select {by: {k: (getq rname)} from: Mrn})
+(select {by: {k: (getq rname)} from: Prn}) !- type
 (set evq eval)
 (set paq parse)
 (select {by: {k: (evq (paq "__row"))} from: Prn}) -- (select {by: {k: (evq (paq "__row"))} from: Mrn})
@@ -1119,14 +1124,14 @@
 (value (cdkw Pcd Kcd)) -- (list [1 2] [1 3])
 (value (cdkw Tcd Kcd)) -- (value ((fn [tbl k] (select {c: (count y) by: k from: tbl where: (> y 15)})) Tcd Kcd))
 ;; a bound list is a collection; a bound vector of another length than the
-;; table is a length error, as in every aggregate (#1462); an operand over a
+;; table is aggregated whole, as the direct call (#2360); an operand over a
 ;; column that gives no value per row (a take of it) is each group's, as in
 ;; every other aggregate (#1803): the per-group kernel read past it whole
 (set Tln (table [k y] (list (% (til 1000) 10) (til 1000))))
 (cdl Tln (list "a" "b")) -- (cdz Tln (list "a" "b"))
 (distinct (cdl Tln (list "a" "b"))) -- [2]
-(cdl Tln [1 2]) !- length
-(cdl Thc [1 2]) !- length
+(cdl Tln [1 2]) -- [2 2 2 2 2 2 2 2 2 2]
+(distinct (cdl Thc [1 2])) -- [2]
 (at (select {c: (count (distinct (take y 2))) by: k from: Tln}) 'c) -- [2 2 2 2 2 2 2 2 2 2]
 (at (select {c: (count (distinct (take y 2))) by: k from: Tln}) 'c) -- (at (select {c: (count (take y 2)) by: k from: Tln}) 'c)
 ;; a named key must have one value per row of the table, under a where: too

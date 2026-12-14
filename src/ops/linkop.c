@@ -100,7 +100,8 @@ ray_t* ray_link_attach(ray_t** vp, int64_t target_sym_id) {
 ray_t* ray_link_detach(ray_t** vp) {
     if (!vp || !*vp || RAY_IS_ERR(*vp)) return *vp;
     ray_t* v = *vp;
-    if (!(v->attrs & RAY_ATTR_HAS_LINK)) return v;
+    /* only a vector has a link */
+    if (!ray_is_vec(v) || !(v->attrs & RAY_ATTR_HAS_LINK)) return v;
 
     v = ray_cow(v);
     if (!v || RAY_IS_ERR(v)) { *vp = v; return v; }

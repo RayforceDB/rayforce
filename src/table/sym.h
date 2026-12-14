@@ -27,14 +27,15 @@
 /*
  * sym.h -- Global symbol intern table.
  *
- * Sequential mode: simple hash map + array. wyhash (truncated to 32-bit),
- * open addressing with linear probing. Stores (hash32 << 32) | (id + 1)
- * so that 0 means empty bucket.
+ * One table for the process, interned into and read from any thread without
+ * a lock (sym.c, the top of the file).  wyhash (truncated to 32-bit), open
+ * addressing with linear probing; ids are dense, from 0.
  */
 
 #include <rayforce.h>
 #include "core/types.h"
 #include <stdbool.h>
+#include <string.h>
 
 /* Symbol width encoding (lower 2 bits of attrs when type == RAY_SYM).
  * RAY_SYM_W{8,16,32,64} are now declared in <rayforce.h> for embedders. */
@@ -90,6 +91,14 @@ static inline int64_t ray_read_sym(const void* data, int64_t row, int8_t type, u
     return 0;
 }
 
+/* Does id fit a RAY_SYM column of this width?  A narrow column cannot hold
+ * a symbol past its width; a write of one would keep its low bytes only,
+ * another symbol. */
+static inline bool ray_sym_fits(uint8_t attrs, int64_t id) {
+    uint8_t w = attrs & RAY_SYM_W_MASK;
+    return w == RAY_SYM_W64 || (uint64_t)id <= ((1ull << (8u << w)) - 1ull);
+}
+
 /* Write a dictionary index into a RAY_SYM column (adaptive width) */
 static inline void ray_write_sym(void* data, int64_t row, uint64_t val, int8_t type, uint8_t attrs) {
     (void)type; /* only RAY_SYM now */
@@ -132,14 +141,13 @@ static inline int64_t ray_sym_vec_lookup(ray_t* vec, const char* s, size_t n) {
     return ray_sym_domain_find(ray_sym_vec_domain(vec), s, n);
 }
 
-/* Intern with pre-computed wyhash, no lock.
- * Caller must guarantee single-threaded access. */
+/* Intern with pre-computed wyhash.  Any thread, as ray_sym_intern. */
 int64_t ray_sym_intern_prehashed(uint32_t hash, const char* str, size_t len);
 
-/* Intern n pre-hashed, already-deduplicated strings under a single lock.
+/* Intern n pre-hashed, already-deduplicated strings.
  * Semantically identical to n ray_sym_intern calls (same ids, same dotted-
- * segment caching); it only amortizes the lock round-trip, which matters
- * for decoders that intern a whole column at once.  Returns 0, or -1 if
+ * segment caching), for decoders that intern a whole column at once and
+ * have the hashes.  Returns 0, or -1 if
  * any intern failed, in which case out_ids is only partially filled. */
 int64_t ray_sym_intern_batch(const uint32_t* hashes, const char* const* strs,
                              const size_t* lens, int64_t n, int64_t* out_ids);
@@ -147,13 +155,43 @@ int64_t ray_sym_intern_batch(const uint32_t* hashes, const char* const* strs,
 int64_t ray_sym_intern_batch_no_split(const uint32_t* hashes, const char* const* strs,
                                       const size_t* lens, int64_t n, int64_t* out_ids);
 
-/* The atoms of n runtime ids under one lock (NULL where unknown); borrowed. */
+/* The atoms of n runtime ids (NULL where unknown); borrowed. */
 void ray_sym_str_batch(const int64_t* ids, int64_t n, ray_t** out);
 
 /* Monotonic counter bumped by ray_sym_init and ray_sym_destroy.  A cache
  * keyed on sym ids is valid only while this is unchanged: ids are stable
  * for the table's lifetime, but a teardown frees the atoms they point at. */
 uint64_t ray_sym_epoch(void);
+
+/* While on, on the calling thread, an intern of a name the table does not
+ * hold fails (-1, as when out of memory) and adds no symbol; a name it holds
+ * interns as ever.  For a trial run whose result is dropped: a new symbol
+ * may change what a later query answers.  Returns the previous setting. */
+bool ray_sym_freeze(bool on);
+
+/* A symbol is a name: an intern refuses a NEW name holding a NUL byte and
+ * fails as when out of memory.  The wire format (ser, IPC, the journal) ends
+ * a name at NUL, so such a symbol would not survive it; binary text belongs
+ * in a STR.  A name the table already holds interns as ever, and a name read
+ * back from storage (ray_sym_intern_stored) enters as written: symbol and
+ * column files are length-prefixed and may hold one written before the
+ * rule.  The serializer refuses such a name.  After a failed intern,
+ * ray_sym_has_nul tells the refusal from OOM. */
+static inline bool ray_sym_has_nul(const char* s, size_t len) {
+    return len && memchr(s, 0, len) != NULL;
+}
+#define RAY_SYM_NUL_MSG "symbol contains a NUL byte (binary text belongs in a STR)"
+/* The error of a failed intern of `s`: domain for a NUL byte, else oom. */
+ray_t* ray_sym_intern_error(const char* s, size_t len);
+/* ray_sym_intern for the text of a name storage already holds (a symbol
+ * file's vocabulary, a column file's cells): one with a NUL byte enters as
+ * written.  -1 on OOM only. */
+int64_t ray_sym_intern_stored(const char* str, size_t len);
+/* True once the runtime table has held a name with a NUL byte (until the
+ * table is torn down and re-initialized).
+ * The flag is set before such a name's atom is published, so a caller that
+ * resolved ids and then reads false met no such name. */
+bool ray_sym_nul_seen(void);
 
 
 /* ---- Dotted name resolution (namespace paths) ---------------------------
@@ -210,6 +248,12 @@ size_t    ray_sym_test_table_size(void);
 size_t    ray_sym_test_arena_chunks(void);
 uintptr_t ray_sym_test_inited_addr(void);
 void      ray_sym_test_set_lazy_min_bytes(size_t bytes);
+/* While on, no further hash table is made, as when out of memory. */
+void      ray_sym_test_refuse_tables(bool on);
+/* fn is called by a thread interning a new name at the last moment before it
+ * publishes the name's id: whatever the id answers for must be in place by
+ * then.  NULL takes it away. */
+void      ray_sym_test_assign_gap(void (*fn)(uint32_t id));
 
 typedef struct ray_read_budget ray_read_budget_t;
 /* Loads any names a mapped symbol file still backs only by the mapping, so a

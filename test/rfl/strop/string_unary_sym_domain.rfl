@@ -197,8 +197,9 @@
 (- (symc) s0) -- 0
 (all (== (at RC 'cc) (as 'SYM (concat "<" (concat (as 'STR u) ">x"))))) -- true
 (count (distinct (at RC 'cc))) -- 1000
-(set RC2 (select {from: T cc: (concat u "/end") v: v}))
-(all (== (at RC2 'cc) (as 'SYM (concat (as 'STR u) "/end")))) -- true
+;; two operands, one a symbol column: the direct call, which refuses a
+;; string beside symbols (#2051)
+(select {from: T cc: (concat u "/end") v: v}) !- type
 ;; the parameter-count shape: strlen of the column less strlen of it with
 ;; the separators removed
 (set NP (select {from: (select {from: T np: (+ (- (strlen u) (strlen (replace u "e" ""))) 1) v: v where: (not (nil? (str-find u "/")))}) by: {n: (if (>= np 4) 4 np)} c: (count v)}))
@@ -243,14 +244,13 @@
 (set rw (as 'SYM (map (fn [k] (format "Row%-Item%" (% k 3) (% (* 13 k) 700))) (til 4096))))
 (set TR (table [rw] (list rw)))
 (set p0 (rowruns))
-(set RX (select {from: TR a: (lower rw) c: (replace rw "Item" "") e: (concat rw "!")}))
-(- (rowruns) p0) -- 3
+(set RX (select {from: TR a: (lower rw) c: (replace rw "Item" "")}))
+(- (rowruns) p0) -- 2
 (set s0 (symc))
 (count (at (select {from: TR a: (lower rw)}) 'a)) -- 4096
 (- (symc) s0) -- 0
 (all (== (at RX 'a) (ORA lower rw))) -- true
 (all (== (at RX 'c) (as 'SYM (replace (as 'STR rw) "Item" "")))) -- true
-(all (== (at RX 'e) (as 'SYM (concat (as 'STR rw) "!")))) -- true
 (count (distinct (at RX 'a))) -- 2100
 ;; few results (global symbols), one with no bytes, and the column itself
 (set p0 (rowruns))

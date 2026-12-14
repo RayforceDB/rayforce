@@ -1,0 +1,49 @@
+;; A let or a parameter holding if, and or or, called in a select, is that
+;; form: the query is planned with the form written in, as with a global
+;; bound to it, and answers as the direct call (#2513).
+(set T (table [i k] (list [3 1 4 1] [1 2 1 2])))
+(set T0 (select {from: T where: (> i 99)}))
+
+;; the direct calls
+((fn [x] (if (> (sum x) 5) 7 x)) [3 1 4 1]) -- 7
+((fn [x] (or (> (sum x) 5) (< x 2))) [3 1 4 1]) -- true
+((fn [x] (and (> (sum x) 5) (< x 2))) [3 1 4 1]) -- [false true false true]
+
+;; the issue's rows, with no global bound to a form: the let, then the parameter
+(do (let G or) (at (select {r: ((fn [] (G (> (sum i) 5) (< i 2)))) from: T}) 'r)) -- [true true true true]
+(do (let G if) (at (select {r: ((fn [] (G (> (sum i) 5) 7 i))) from: T}) 'r)) -- [7 7 7 7]
+(do (let G if) (at (select {r: ((fn [x] (G (> (sum x) 5) 7 x)) i) from: T}) 'r)) -- [7 7 7 7]
+(do (let G and) (at (select {r: ((fn [] (G (> (sum i) 5) (< i 2)))) from: T}) 'r)) -- [false true false true]
+((fn [G] (at (select {r: ((fn [x] (G (> (sum x) 5) 7 x)) i) from: T}) 'r)) if) -- [7 7 7 7]
+((fn [G] (at (select {r: ((fn [] (G (> (sum i) 5) (< i 2)))) from: T}) 'r)) or) -- [true true true true]
+;; an aggregate as the arm, a chain, two aggregates: one value as written
+(do (let G if) (at (select {r: ((fn [x] (G (> (sum x) 5) (sum x) x)) i) from: T}) 'r)) -- [9 9 9 9]
+(do (let G if) (at (select {r: ((fn [x] (G (> (sum x) 50) 1 (> (sum x) 5) 2 3)) i) from: T}) 'r)) -- [2]
+(do (let G or) (at (select {r: ((fn [x] (G (> (sum x) 50) (> (sum x) 5))) i) from: T}) 'r)) -- [true]
+;; under where:, beside a column, and over no row
+(do (let G if) (at (select {r: ((fn [x] (G (> (sum x) 5) 7 x)) i) from: T where: (> i 1)}) 'r)) -- [7 7]
+(do (let G if) (select {r: ((fn [x] (G (> (sum x) 5) 7 x)) i) b: i from: T})) -- (table [r b] (list [7 7 7 7] [3 1 4 1]))
+(do (let G if) (at (select {r: ((fn [x] (G (> (sum x) 5) 7 x)) i) from: T0}) 'r)) -- (at (select {r: ((fn [x] (if (> (sum x) 5) 7 x)) i) from: T0}) 'r)
+(do (let G and) (at (select {r: (G (< i 2) (> i 0)) from: T0}) 'r)) -- (at (select {r: (and (< i 2) (> i 0)) from: T0}) 'r)
+;; by:, update and a condition on the rows answered as before
+(do (let G if) (select {r: (G (> i 2) 7 i) from: T by: k})) -- (table [k r] (list [1 2] (list [7 7] [1 1])))
+(do (let G if) (update {r: ((fn [x] (G (> (sum x) 5) 7 x)) i) from: T})) -- (table [i k r] (list [3 1 4 1] [1 2 1 2] [7 7 7 7]))
+(do (let G if) (at (select {r: ((fn [x] (G (> x 2) 7 x)) i) from: T}) 'r)) -- [7 1 7 1]
+(do (let G or) (at (select {r: ((fn [] (G (< i 2) (> i 3)))) from: T}) 'r)) -- [false true true true]
+;; the name bound again in the query keeps that binding
+(do (let G if) (at (select {r: ((fn [G] (G (> (sum i) 5) 7 i)) list) from: T}) 'r)) -- (list (list false 7 3) (list false 7 1) (list false 7 4) (list false 7 1))
+(do (let G if) (at (select {r: (do (let G list) (G (> (sum i) 5) 7 i)) from: T}) 'r)) -- (list (list true 7 3) (list true 7 1) (list true 7 4) (list true 7 1))
+;; another form held by a local is called as before
+(do (let G do) (at (select {r: ((fn [] (G 1 (+ i 1)))) from: T}) 'r)) -- [4 2 5 2]
+;; a named helper's free name is the global: a local of the caller does
+;; not reach it
+(set hI (fn [x] (G (sum x) x)))
+(set G +)
+(do (let G if) (at (select {r: (hI i) from: T}) 'r)) -- [12 10 13 10]
+;; with a global bound to the form: the local answers as the global
+(set GIF if)
+(set GOR or)
+(do (let G if) (at (select {r: ((fn [x] (G (> (sum x) 5) 7 x)) i) from: T}) 'r)) -- (at (select {r: ((fn [x] (GIF (> (sum x) 5) 7 x)) i) from: T}) 'r)
+(do (let G or) (at (select {r: ((fn [] (G (> (sum i) 5) (< i 2)))) from: T}) 'r)) -- (at (select {r: ((fn [] (GOR (> (sum i) 5) (< i 2)))) from: T}) 'r)
+;; a local of a global alias's name holding another function hides it
+(do (let GIF max) (at (select {r: (GIF i 2) from: T}) 'r)) -- [3 2 4 2]

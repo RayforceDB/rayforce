@@ -94,8 +94,10 @@ static inline int both_int_atoms(const ray_t* a, const ray_t* b) {
  * null symbol), and `<` `<=` `>` `>=` order by the symbols' text against
  * the string's bytes (exec_sym_order, the planned kernel).  Nothing is
  * interned.  A string VECTOR (or a STR column) against a SYM is the
- * planned route's type error, which a query keeps.  NULL when the pair is
- * not a SYM and a string, or outside a query: the caller's own error. */
+ * planned route's type error, which a query keeps, and so is one cell of a
+ * STR column a query binds for a row (RAY_ATTR_STR_COLCELL, #1973): it
+ * stands for its column.  NULL when the pair is not a SYM and a string, or
+ * outside a query: the caller's own error. */
 static inline bool cmp_sym_val(const ray_t* x) { return x->type == RAY_SYM || x->type == -RAY_SYM; }
 
 ray_t* ray_cmp_sym_text(uint16_t op, ray_t* a, ray_t* b) {
@@ -104,7 +106,9 @@ ray_t* ray_cmp_sym_text(uint16_t op, ray_t* a, ray_t* b) {
         !(bs && (a->type == -RAY_STR || a->type == RAY_STR)))
         return NULL;
     if (!ray_env_query_scope_above(0)) return NULL;
-    if (a->type == RAY_STR || b->type == RAY_STR) {
+    bool acol = a->type == RAY_STR || (a->type == -RAY_STR && (a->attrs & RAY_ATTR_STR_COLCELL));
+    bool bcol = b->type == RAY_STR || (b->type == -RAY_STR && (b->attrs & RAY_ATTR_STR_COLCELL));
+    if (acol || bcol) {
         const char* an = ray_type_name((int8_t)(a->type < 0 ? a->type : -a->type));
         const char* bn = ray_type_name((int8_t)(b->type < 0 ? b->type : -b->type));
         if (op == OP_EQ || op == OP_NE)
@@ -132,6 +136,28 @@ ray_t* ray_cmp_sym_text(uint16_t op, ray_t* a, ray_t* b) {
     return r;
 }
 
+/* Two temporal atoms in order: <0, 0 or >0.  Two of one type compare their
+ * stored values, as the vector kernels do: a DATE is a count of days, and
+ * every two dates have an exact order (#1998).  A DATE, TIME and TIMESTAMP
+ * of different types compare their instants in nanoseconds, counted in 128
+ * bits (a DATE's days times a day of nanoseconds is below 2^78): a date past
+ * the TIMESTAMP range orders past every timestamp, the range's end included,
+ * not on it as its saturating conversion (temporal_as_ns) puts it. */
+static inline __int128 temporal_ns_wide(ray_t* x) {
+    if (x->type == -RAY_TIMESTAMP) return x->i64;
+    return (__int128)x->i32 * (x->type == -RAY_DATE ? 86400000000000LL : 1000000LL);
+}
+
+static inline int temporal_cmp(ray_t* a, ray_t* b) {
+    if (a->type == b->type) {
+        int64_t x = a->type == -RAY_TIMESTAMP ? a->i64 : a->i32;
+        int64_t y = b->type == -RAY_TIMESTAMP ? b->i64 : b->i32;
+        return (x > y) - (x < y);
+    }
+    __int128 x = temporal_ns_wide(a), y = temporal_ns_wide(b);
+    return (x > y) - (x < y);
+}
+
 /* Comparison */
 ray_t* ray_gt_fn(ray_t* a, ray_t* b) {
     if (ray_has_timespan(a) || ray_has_timespan(b)) return ray_timespan_binary(OP_GT, a, b);
@@ -140,11 +166,11 @@ ray_t* ray_gt_fn(ray_t* a, ray_t* b) {
         return make_bool(sym_atom_cmp(a, b) > 0 ? 1 : 0);
     if (a->type == -RAY_GUID && b->type == -RAY_GUID)
         return make_bool(memcmp(ray_data(a->obj), ray_data(b->obj), 16) > 0 ? 1 : 0);
-    /* Temporal comparison (same or cross-temporal via nanosecond conversion) */
+    /* Temporal comparison (temporal_cmp) */
     if (is_temporal(a) && is_temporal(b)) {
         if (RAY_ATOM_IS_NULL(a) || RAY_ATOM_IS_NULL(b))
             return make_bool(RAY_ATOM_IS_NULL(b) && !RAY_ATOM_IS_NULL(a) ? 1 : 0);
-        return make_bool(temporal_as_ns(a) > temporal_as_ns(b) ? 1 : 0);
+        return make_bool(temporal_cmp(a, b) > 0 ? 1 : 0);
     }
     if (!is_numeric(a) || !is_numeric(b)) {
         ray_t* st_ = ray_cmp_sym_text(OP_GT, a, b);
@@ -170,7 +196,7 @@ ray_t* ray_lt_fn(ray_t* a, ray_t* b) {
     if (is_temporal(a) && is_temporal(b)) {
         if (RAY_ATOM_IS_NULL(a) || RAY_ATOM_IS_NULL(b))
             return make_bool(RAY_ATOM_IS_NULL(a) && !RAY_ATOM_IS_NULL(b) ? 1 : 0);
-        return make_bool(temporal_as_ns(a) < temporal_as_ns(b) ? 1 : 0);
+        return make_bool(temporal_cmp(a, b) < 0 ? 1 : 0);
     }
     if (!is_numeric(a) || !is_numeric(b)) {
         ray_t* st_ = ray_cmp_sym_text(OP_LT, a, b);
@@ -197,7 +223,7 @@ ray_t* ray_gte_fn(ray_t* a, ray_t* b) {
         if (RAY_ATOM_IS_NULL(a) && RAY_ATOM_IS_NULL(b)) return make_bool(1);
         if (RAY_ATOM_IS_NULL(a)) return make_bool(0);
         if (RAY_ATOM_IS_NULL(b)) return make_bool(1);
-        return make_bool(temporal_as_ns(a) >= temporal_as_ns(b) ? 1 : 0);
+        return make_bool(temporal_cmp(a, b) >= 0 ? 1 : 0);
     }
     if (!is_numeric(a) || !is_numeric(b)) {
         ray_t* st_ = ray_cmp_sym_text(OP_GE, a, b);
@@ -224,7 +250,7 @@ ray_t* ray_lte_fn(ray_t* a, ray_t* b) {
         if (RAY_ATOM_IS_NULL(a) && RAY_ATOM_IS_NULL(b)) return make_bool(1);
         if (RAY_ATOM_IS_NULL(a)) return make_bool(1);
         if (RAY_ATOM_IS_NULL(b)) return make_bool(0);
-        return make_bool(temporal_as_ns(a) <= temporal_as_ns(b) ? 1 : 0);
+        return make_bool(temporal_cmp(a, b) <= 0 ? 1 : 0);
     }
     if (!is_numeric(a) || !is_numeric(b)) {
         ray_t* st_ = ray_cmp_sym_text(OP_LE, a, b);
@@ -352,6 +378,18 @@ static ray_t* eq_key_find(ray_t* keys, ray_t* probes) {
     return out;
 }
 
+/* The dict `d` with its keys boxed into a list of cells (retained as it is
+ * when they already are one).  A new reference or an error. */
+static ray_t* eq_dict_boxed_keys(ray_t* d) {
+    ray_t* k = ray_dict_keys(d);
+    ray_t* v = ray_dict_vals(d);
+    if (k->type == RAY_LIST) { ray_retain(d); return d; }
+    ray_t* bk = to_boxed_list(k);
+    if (!bk || RAY_IS_ERR(bk)) return bk ? bk : ray_error("oom", NULL);
+    ray_retain(v);
+    return ray_dict_new(bk, v);
+}
+
 /* Keep equality's container shape while delegating cells to the existing
  * atomic mapper, including numeric promotion and nested lists. */
 static inline __attribute__((always_inline)) ray_t* eq_container(ray_t* a, ray_t* b) {
@@ -408,8 +446,20 @@ static inline __attribute__((always_inline)) ray_t* eq_container(ray_t* a, ray_t
         ray_retain(union_keys);
         return ray_dict_new(union_keys, values);
     }
-    if (more && keys->type != more->type)
-        return ray_error("type", "==: dictionary key types must match");
+    if (more && keys->type != more->type) {
+        /* Keys of two types (a keyed table's typed key column against
+         * another type's, or against a list of key cells) compare cell by
+         * cell as atom_eq does: both sides' keys boxed into lists, as keys
+         * that are lists of cells already are. */
+        ray_t* a2 = eq_dict_boxed_keys(a);
+        if (!a2 || RAY_IS_ERR(a2)) return a2 ? a2 : ray_error("oom", NULL);
+        ray_t* b2 = eq_dict_boxed_keys(b);
+        if (!b2 || RAY_IS_ERR(b2)) { ray_release(a2); return b2 ? b2 : ray_error("oom", NULL); }
+        ray_t* r = ray_eq_fn(a2, b2);   /* list keys now: no second boxing */
+        ray_release(a2);
+        ray_release(b2);
+        return r;
+    }
     if (more) {
         ray_t* same = ray_identical_fn(keys, more);
         if (!same || RAY_IS_ERR(same)) return same;
@@ -515,9 +565,9 @@ ray_t* ray_eq_fn(ray_t* a, ray_t* b) {
         return make_bool(a->i64 == b->i64 ? 1 : 0);
     if (a->type == -RAY_GUID && b->type == -RAY_GUID)
         return make_bool(memcmp(ray_data(a->obj), ray_data(b->obj), 16) == 0 ? 1 : 0);
-    /* Temporal comparison (same or cross-temporal via nanosecond conversion) */
+    /* Temporal comparison (temporal_cmp) */
     if (is_temporal(a) && is_temporal(b))
-        return make_bool(temporal_as_ns(a) == temporal_as_ns(b) ? 1 : 0);
+        return make_bool(temporal_cmp(a, b) == 0 ? 1 : 0);
     if (!is_numeric(a) || !is_numeric(b)) {
         ray_t* st_ = ray_cmp_sym_text(OP_EQ, a, b);
         if (st_) return st_;
@@ -542,9 +592,9 @@ ray_t* ray_neq_fn(ray_t* a, ray_t* b) {
         return make_bool(a->i64 != b->i64 ? 1 : 0);
     if (a->type == -RAY_GUID && b->type == -RAY_GUID)
         return make_bool(memcmp(ray_data(a->obj), ray_data(b->obj), 16) != 0 ? 1 : 0);
-    /* Temporal comparison (same or cross-temporal via nanosecond conversion) */
+    /* Temporal comparison (temporal_cmp) */
     if (is_temporal(a) && is_temporal(b))
-        return make_bool(temporal_as_ns(a) != temporal_as_ns(b) ? 1 : 0);
+        return make_bool(temporal_cmp(a, b) != 0 ? 1 : 0);
     if (!is_numeric(a) || !is_numeric(b)) {
         ray_t* st_ = ray_cmp_sym_text(OP_NE, a, b);
         if (st_) return st_;
@@ -572,13 +622,17 @@ ray_t* ray_neq_fn(ray_t* a, ray_t* b) {
     return r;                                              \
 } while(0)
 
+/* The atom's truth `sv` is read once, before the loop: written in the
+ * loop it was read again for every element.  op is bitwise, as above. */
 #define BOOL_VEC_SCALAR_L(vec, sv, op) do {                 \
     int64_t n = vec->len;                                  \
+    uint8_t s_ = (sv) ? 1 : 0;                             \
     ray_t* r = ray_vec_new(RAY_BOOL, n);                   \
     if (RAY_IS_ERR(r)) return r;                           \
-    bool* dv = (bool*)ray_data(vec);                       \
-    bool* dr = (bool*)ray_data(r);                         \
-    for (int64_t i = 0; i < n; i++) dr[i] = dv[i] op sv;  \
+    const uint8_t* restrict dv = (const uint8_t*)ray_data(vec); \
+    uint8_t* restrict dr = (uint8_t*)ray_data(r);          \
+    for (int64_t i = 0; i < n; i++)                        \
+        dr[i] = (uint8_t)((dv[i] != 0) op s_);             \
     r->len = n;                                            \
     return r;                                              \
 } while(0)
@@ -647,9 +701,9 @@ ray_t* ray_and_fn(ray_t* a, ray_t* b) {
     }
     /* Scalar broadcast: vec and scalar */
     if (is_bool_vec(a) && ray_is_atom(b))
-        BOOL_VEC_SCALAR_L(a, is_truthy(b), &&);
+        BOOL_VEC_SCALAR_L(a, is_truthy(b), &);
     if (ray_is_atom(a) && is_bool_vec(b))
-        BOOL_VEC_SCALAR_L(b, is_truthy(a), &&);
+        BOOL_VEC_SCALAR_L(b, is_truthy(a), &);
     if (is_collection(a) || is_collection(b))
         return logic_map(ray_and_fn, "and", a, b);
     return make_bool((is_truthy(a) && is_truthy(b)) ? 1 : 0);
@@ -665,9 +719,9 @@ ray_t* ray_or_fn(ray_t* a, ray_t* b) {
     }
     /* Scalar broadcast */
     if (is_bool_vec(a) && ray_is_atom(b))
-        BOOL_VEC_SCALAR_L(a, is_truthy(b), ||);
+        BOOL_VEC_SCALAR_L(a, is_truthy(b), |);
     if (ray_is_atom(a) && is_bool_vec(b))
-        BOOL_VEC_SCALAR_L(b, is_truthy(a), ||);
+        BOOL_VEC_SCALAR_L(b, is_truthy(a), |);
     if (is_collection(a) || is_collection(b))
         return logic_map(ray_or_fn, "or", a, b);
     return make_bool((is_truthy(a) || is_truthy(b)) ? 1 : 0);

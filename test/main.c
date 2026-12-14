@@ -47,6 +47,10 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if !defined(_WIN32)
+#include <sys/socket.h>
+#include <netinet/in.h>
+#endif
 
 #include <rayforce.h>
 #include "lang/eval.h"
@@ -94,6 +98,17 @@ void ray_test_fatal(const char* fmt, ...) {
     fprintf(stderr, "test driver: ray_test_fatal called outside a test: %s\n",
             ray_test_fail_buf);
     abort();
+}
+
+int ray_test_pathf(const char* file, int line, char* buf, size_t cap, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, cap, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= cap)
+        ray_test_fatal("%s:%d: a path needs %d bytes, its buffer holds %zu (a long TMPDIR?)",
+                       file, line, n, cap);
+    return n;
 }
 
 /* ─── ANSI colors (disabled when not a TTY) ──────────────────────── */
@@ -420,6 +435,23 @@ static ray_t* rfl_eval(const char* src, const char* path, int line_no) {
 
 static char* tmp_subst(const char* s);   /* the per-process /tmp rewrite, below */
 
+/* Whether a TCP socket can be bound to ::1 here. */
+static bool host_has_ipv6_loopback(void) {
+#if defined(_WIN32)
+    return false;   /* the files that ask for it are POSIX-only too */
+#else
+    int s = socket(AF_INET6, SOCK_STREAM, 0);
+    if (s < 0) return false;
+    struct sockaddr_in6 a;
+    memset(&a, 0, sizeof a);
+    a.sin6_family = AF_INET6;
+    a.sin6_addr   = in6addr_loopback;
+    bool ok = bind(s, (struct sockaddr*)&a, sizeof a) == 0;
+    close(s);
+    return ok;
+#endif
+}
+
 static test_result_t run_rfl_file(const char* path) {
     FILE* f = fopen(path, "rb");
     if (!f) FAILF("cannot open %s", path);
@@ -452,6 +484,13 @@ static test_result_t run_rfl_file(const char* path) {
         SKIP("requires Linux");
     }
 #endif
+    /* ";; @requires: ipv6": the IPv6 loopback, ::1, which a host or a
+     * container without IPv6 lacks.  Probed with a bare socket bound there,
+     * not with the code the test is about. */
+    if (strstr(src, ";; @requires: ipv6") && !host_has_ipv6_loopback()) {
+        free(src);
+        SKIP("requires the IPv6 loopback (::1)");
+    }
 
     int   line_no       = 0;
     int   assert_count  = 0;  /* tallies LHS -- RHS and EXPR !- SUBSTR lines */
@@ -926,6 +965,7 @@ void ray_test_hooks_off(void) {
     ray_pool_test_ring_fail(0);
     ray_pool_test_cancel_at(0, false);
     ray_heap_test_scribble(false);
+    ray_heap_test_scribble_word(0);
     ray_heap_test_pool_refuse(0);
     ray_file_writeback_test_hold(false);
     ray_file_writeback_test_fail(false);
@@ -1192,6 +1232,9 @@ static void collect_jobs(const char* filter, bool quick) {
             /* large/ tests need several GiB of RAM and disk: only on request */
             if (strncmp(g[i].name, "large/", 6) == 0 &&
                 !(filter && strncmp(filter, "large/", 6) == 0)) continue;
+            /* hang/ tests never return: only for the child runs that
+             * check --timeout (pool/watchdog_*), which set RAY_TEST_HANG */
+            if (strncmp(g[i].name, "hang/", 5) == 0 && !getenv("RAY_TEST_HANG")) continue;
             if (quick && quick_skipped(g[i].name)) continue;
             job_add(g[i], NULL);
         }
@@ -1276,7 +1319,9 @@ static test_status_t run_job(const test_job_t* j, int* pass, int* fail, int* ski
 static int tmp_root_init(void) {
     const char* test_tmp = getenv("TMPDIR");
     if (!test_tmp || !*test_tmp) test_tmp = "/tmp";
-    int tmp_len = snprintf(g_tmp_root, sizeof g_tmp_root, "%s/rayforce_t.%ld", test_tmp, (long)getpid());
+    int dir_len = (int)strlen(test_tmp);
+    while (dir_len > 0 && test_tmp[dir_len - 1] == '/') dir_len--;   /* TMPDIR=/x/ names /x/rayforce_t.<pid>, not /x//... */
+    int tmp_len = snprintf(g_tmp_root, sizeof g_tmp_root, "%.*s/rayforce_t.%ld", dir_len, test_tmp, (long)getpid());
     if (tmp_len < 0 || (size_t)tmp_len >= sizeof g_tmp_root) {
         fprintf(stderr, "TMPDIR path too long\n"); return -1;
     }
@@ -1620,6 +1665,7 @@ int jrn_child_lost_roll(int argc, char** argv);
 int jrn_child_open_stage(int argc, char** argv);
 int pq_child_sk_huge_raw(int argc, char** argv);
 int pool_child_spawn_fails(int argc, char** argv);
+int heap_child_dfd_churn(int argc, char** argv);
 static const struct { const char* name; test_child_fn fn; } g_children[] = {
     { "store/col_close_failure",         store_child_col_close_failure },
     { "store/col_append_index_rollback", store_child_col_append_index_rollback },
@@ -1632,6 +1678,7 @@ static const struct { const char* name; test_child_fn fn; } g_children[] = {
     { "journal/open_stage",              jrn_child_open_stage },
     { "parquet/sk_huge_raw",             pq_child_sk_huge_raw },
     { "pool/spawn_fails",                pool_child_spawn_fails },
+    { "heap/dfd_churn",                  heap_child_dfd_churn },
 };
 
 int test_child_spawn(const char* name, const char* const* args) {
@@ -1686,7 +1733,68 @@ static void replay_note(const worker_t* me, int job) {
            before, before == 1 ? "" : "s", g_argv0, path);
 }
 
-static double g_test_timeout_ms = 600e3;   /* --timeout: per test, -j only */
+static double g_test_timeout_ms = 600e3;   /* --timeout: per test */
+
+/* --timeout in a serial run.  Under -j the driver kills a worker whose test
+ * runs too long; a serial run has no driver above the test, so a thread of
+ * its own watches the clock.  It does not depend on what the test's threads
+ * do: a signal can land on any of them, and a test can block or take it over,
+ * while a thread with every signal blocked only reads the clock and the test
+ * in flight.  When that test runs past the limit it prints its name and ends
+ * the process with status 124. */
+#include <pthread.h>
+#include <stdatomic.h>
+
+static _Atomic(const char*) g_watch_name;   /* the test in flight, NULL after the last */
+static _Atomic int64_t      g_watch_t0_us;  /* its start, now_ms() in microseconds */
+
+/* t0 first, then the name.  The watchdog reads the name, then t0, and fires
+ * only if both still hold after the deadline passed.  A t0 it reads is never
+ * older than the start of the test whose name it read, so a test that just
+ * began is never judged by its predecessor's start; a reading torn between
+ * two tests fails the recheck. */
+static void watch_test(const char* name) {
+    atomic_store(&g_watch_t0_us, (int64_t)(now_ms() * 1e3));
+    atomic_store(&g_watch_name, name);
+}
+
+static void* watchdog_main(void* arg) {
+    (void)arg;
+    for (;;) {
+        const char* name = atomic_load(&g_watch_name);
+        int64_t t0 = atomic_load(&g_watch_t0_us);
+        double left = name ? (double)t0 / 1e3 + g_test_timeout_ms - now_ms() : g_test_timeout_ms;
+        if (left > 0) {
+            long long ms = (long long)left + 1;
+            struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        /* still the same run of the same test: it hangs */
+        if (atomic_load(&g_watch_name) != name || atomic_load(&g_watch_t0_us) != t0) continue;
+        char msg[800];
+        int n = snprintf(msg, sizeof msg,
+                         "\n        %sFAIL%s  %s ran past --timeout %g s; exiting with status 124\n",
+                         C_RED, C_RESET, name, g_test_timeout_ms / 1e3);
+        if (n > (int)sizeof msg - 1) n = (int)sizeof msg - 1;
+        /* write(2), not stdio: a hung thread may hold the stdout lock */
+        if (n > 0 && write(STDOUT_FILENO, msg, (size_t)n) < 0) { /* nowhere to report it */ }
+        _exit(124);
+    }
+    return NULL;
+}
+
+static void watchdog_start(void) {
+    if (g_test_timeout_ms >= 1e12) return;   /* --timeout 0 */
+    sigset_t all, old;
+    sigfillset(&all);
+    /* the thread inherits this mask: no signal meant for a test lands on it */
+    pthread_sigmask(SIG_BLOCK, &all, &old);
+    pthread_t t;
+    if (pthread_create(&t, NULL, watchdog_main, NULL) == 0) pthread_detach(t);
+    else fprintf(stderr, "test driver: no watchdog thread; --timeout is not enforced\n");
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+}
 
 static int run_parallel(int nworkers, const char* times_path,
                         int* pass, int* fail, int* skip) {
@@ -1825,7 +1933,7 @@ int main(int argc, char** argv) {
         } else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) {
 #if !defined(_WIN32)
             g_test_timeout_ms = atof(argv[i + 1]) * 1e3;
-            if (g_test_timeout_ms <= 0) g_test_timeout_ms = 1e12;
+            if (!(g_test_timeout_ms > 0)) g_test_timeout_ms = 1e12;   /* 0, negative or nan: none */
 #endif
             i++;
         } else if (strcmp(argv[i], "--replay") == 0 && i + 1 < argc) {
@@ -1834,7 +1942,8 @@ int main(int argc, char** argv) {
             printf("Usage: %s [-f SUBSTR] [-j N] [--quick] [--census PATH]\n", argv[0]);
             printf("  -f, --filter SUBSTR   Only run tests whose name contains SUBSTR.\n");
             printf("  -j, --jobs N          Run tests in N worker processes (0 = one per CPU).\n");
-            printf("  --timeout SEC         With -j: fail a test that runs longer (default 600; 0 = none).\n");
+            printf("  --timeout SEC         Fail a test that runs longer (default 600; 0 = none).\n");
+            printf("                        A serial run (no -j, or one test) stops there, status 124.\n");
             printf("  --quick               Leave out the equivalence pass and the slow tests\n");
             printf("                        listed in quick_skip (test/main.c).\n");
             printf("  --replay FILE         Run the tests named in FILE (one a line), in that order,\n");
@@ -1886,7 +1995,18 @@ int main(int argc, char** argv) {
 #endif
     } else {
         if (private_cwd_enter() != 0) { fprintf(stderr, "cannot enter a private working directory\n"); return 2; }
-        for (int i = 0; i < g_njobs; i++) run_job(&g_jobs[i], &pass, &fail, &skip);
+#if !defined(_WIN32)
+        watchdog_start();
+#endif
+        for (int i = 0; i < g_njobs; i++) {
+#if !defined(_WIN32)
+            watch_test(g_jobs[i].e.name);
+#endif
+            run_job(&g_jobs[i], &pass, &fail, &skip);
+        }
+#if !defined(_WIN32)
+        watch_test(NULL);
+#endif
     }
 
     private_cwd_leave();

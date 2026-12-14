@@ -16,6 +16,8 @@ The `-p` flag starts Rayforce in server mode, listening on the given port:
 
 The server starts, prints a listening message, and waits for connections. It also runs a REPL, so you can interact with it directly.
 
+`-p 127.0.0.1:5000` listens on one address only, `-p [::1]:5000` on an IPv6 one. `-p 0` takes a free port from the kernel and names it on stderr, `listening on *:41234`; from Rayfall, `(.sys.listeners)` reads it back.
+
 ### Connect from a Client
 
 In a second terminal, start a regular Rayforce REPL and open a connection:
@@ -282,7 +284,7 @@ A common pattern is one data server with multiple query clients. Each client con
 
 !!! note "Note"
 
-    The server is single-threaded. Client queries are processed sequentially in the order they arrive. For CPU-intensive workloads, consider partitioning data across multiple server processes.
+    The server is single-threaded: it runs one message at a time, each connection's in the order they were sent. Connections take turns: after 64 messages from one, the others are looked at before its next. New connections, timers, and the open and close hooks of other connections can therefore run between one connection's messages. A message that ends the server (`(exit 0)`) or closes another connection can likewise run while messages sent earlier on that other connection still wait; those are then not run. For CPU-intensive workloads, consider partitioning data across multiple server processes.
 
 ## 7a. Fast Transports
 
@@ -374,7 +376,9 @@ The IPC layer is also accessible from C, enabling you to embed Rayforce clients 
 | `ray_ipc_send_async(handle, msg)` | Fire-and-forget send: serialize and send `msg` without waiting for a response. |
 | `ray_ipc_close(handle)` | Close the connection and free the handle. |
 | `ray_poll_set_restricted(poll, restricted)` | Make connections created afterward evaluate in restricted (read-only) mode. Call before servicing an embedded listener. |
-| `ray_ipc_listen(poll, port)` | Register a server socket on the given poll loop. Used internally by `-p` mode. |
+| `ray_ipc_listen_at(poll, host, port)` | Listen on the given poll loop, on one IPv4 or IPv6 address (`NULL`: every IPv4 interface; an IPv6 address listens on IPv6 only). Port 0 takes a free port. Returns the listener id, or -1 with `errno` set. Used by `-p` mode. |
+| `ray_poll_listener_port(poll, id)` | The port a listener is bound to (the kernel's, for port 0), or -1 for an id that is not a TCP listener. |
+| `ray_poll_listener_close(poll, id)` | Stop listening; the connections the listener accepted stay open. |
 
 An embedded read-only server can use only the public, pointer-based API:
 
@@ -388,6 +392,12 @@ ray_t* listener = ray_eval_str("(.sys.listen 7701)");
 ray_poll_run_for(poll, 200);
 ray_release(listener);
 ```
+
+In a call with a timeout above zero a connection gets one turn of 64 messages
+(two are possible on shared memory); what it has left waits for the next call.
+With zero, each connection with input is read until it is found empty once. On
+shared memory, the close hook of a peer that left more than a turn's messages and
+went can run in the next call.
 
 The restriction applies to connections created after the setter call;
 existing connections keep their original evaluation mode.

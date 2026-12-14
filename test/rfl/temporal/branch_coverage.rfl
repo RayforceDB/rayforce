@@ -385,7 +385,7 @@
 ;; Section 16: Standalone ray_temporal_truncate — type error branches
 ;; ════════════════════════════════════════════════════════════════════
 ;; Wrong-type atom: I64 atom to ray_temporal_truncate directly is not
-;; reachable from rfl — (date 42) falls through to clock path.
+;; reachable from rfl — (date 42) is ray_temporal_to's type error.
 ;; Wrong-type vector: F64 vector similarly falls through.
 ;; The type-error branches at lines 252 and 266 are only reachable from
 ;; internal callers (C code). Documenting as unreachable from rfl.
@@ -515,19 +515,21 @@
 (doy 1900.03.01) -- 60
 
 ;; ════════════════════════════════════════════════════════════════════
-;; Section 26: ray_date_clock_fn / ray_time_clock_fn without arg
+;; Section 26: ray_date_fn / ray_time_fn without arg
 ;; ════════════════════════════════════════════════════════════════════
 ;; (date) and (time) with no arg → arity error at eval level.
-;; The NULL-arg path of ray_date_clock_fn/ray_time_clock_fn is only
-;; reachable from internal C callers, not from rfl. Documenting as
-;; unreachable from rfl surface.
+;; The NULL-arg path of ray_date_fn/ray_time_fn is only reachable from
+;; internal C callers, not from rfl. Documenting as unreachable from rfl
+;; surface.
 
 ;; ════════════════════════════════════════════════════════════════════
-;; Section 27: is_global_arg with non-SYM, non-temporal arg
+;; Section 27: a non-temporal argument
 ;; ════════════════════════════════════════════════════════════════════
-;; An I64 arg like 42 has type -RAY_I64.  ray_date_clock_fn checks if
-;; the abs type is DATE/TIME/TIMESTAMP — it isn't — so falls through to
-;; the clock branch.  is_global_arg(42) returns false (not a SYM) so
-;; local=true.  Returns today's date as a DATE atom.
-(type (date 42)) -- 'date
-(type (time 42)) -- 'time
+;; only the plain I64 atom 0 reads the clock; an I64 like 42, 0i or 0h is
+;; a type error, not today's date.
+(date 42) !- type
+(time 42) !- type
+(type (date 0)) -- 'date
+(type (time 0)) -- 'time
+(date 0i) !- type
+(time 0h) !- type

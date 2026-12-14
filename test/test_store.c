@@ -1900,9 +1900,9 @@ static test_result_t test_dict_acc_spill(void) {
     int64_t n = 200000;
     ray_t* v = dict_test_col(n, 3000, false);
     TEST_ASSERT_NOT_NULL(v);
-    char spill[256], got_path[256];
-    snprintf(spill, sizeof spill, "%s", ray_test_tmp("/tmp/dict_spill.codes"));
-    snprintf(got_path, sizeof got_path, "%s", ray_test_tmp("/tmp/dict_spill.region"));
+    char spill[1024], got_path[1024];
+    TEST_PATHF(spill, "%s", ray_test_tmp("/tmp/dict_spill.codes"));
+    TEST_PATHF(got_path, "%s", ray_test_tmp("/tmp/dict_spill.region"));
     ray_dict_acc_t acc;
     TEST_ASSERT_EQ_I(ray_dict_acc_init(&acc), RAY_OK);
     TEST_ASSERT_EQ_I(ray_dict_acc_spill(&acc, spill), RAY_OK);
@@ -2545,7 +2545,7 @@ static ray_err_t store_hash_append_legacy(const char* path);
  * passes today (the staged path builds no index); vacuous when the legacy
  * getter decodes a generation-2 column in the equivalence pass. */
 static test_result_t test_staged_bulk_no_hash(void) {
-    char dir[160]; snprintf(dir, sizeof(dir), "%s", ray_test_tmp("/tmp/rayforce-staged-nohash"));
+    char dir[1024]; TEST_PATHF(dir, "%s", ray_test_tmp("/tmp/rayforce-staged-nohash"));
     (void)ray_test_rm_rf(dir);
     int64_t n = 300000;
     ray_t* v = ray_vec_new(RAY_I64, n); v->len = n;
@@ -3352,9 +3352,9 @@ static int store_slot_kind(ray_t* t, int64_t c) {
     return ray_table_col_meta_idx(t, c, &m) ? (int)m.index_kind : -1;
 }
 static test_result_t test_resave_keeps_hash(void) {
-    char dirs[2][160];
-    snprintf(dirs[0], sizeof(dirs[0]), "%s", ray_test_tmp("/tmp/rayforce-resave-hash0"));
-    snprintf(dirs[1], sizeof(dirs[1]), "%s", ray_test_tmp("/tmp/rayforce-resave-hash1"));
+    char dirs[2][1024];
+    TEST_PATHF(dirs[0], "%s", ray_test_tmp("/tmp/rayforce-resave-hash0"));
+    TEST_PATHF(dirs[1], "%s", ray_test_tmp("/tmp/rayforce-resave-hash1"));
     for (int i = 0; i < 2; i++) (void)ray_test_rm_rf(dirs[i]);
     int64_t n = 300000;
     ray_t* v = ray_vec_new(RAY_I64, n); v->len = n;
@@ -5386,6 +5386,131 @@ static test_result_t test_serde_list_with_null_elem(void) {
     PASS();
 }
 
+/* #2649: a payload that ends inside a container is a domain error, not a
+ * container padded with nulls; the explicit null marker still decodes. */
+static ray_t* de_frame_2649(const uint8_t* pl, int64_t n) {
+    size_t hdrsz = sizeof(ray_ipc_header_t);
+    ray_t* raw = ray_vec_new(RAY_U8, (int64_t)hdrsz + n);
+    raw->len = (int64_t)hdrsz + n;
+    uint8_t* p = (uint8_t*)ray_data(raw);
+    ray_ipc_header_t* hdr = (ray_ipc_header_t*)p;
+    memset(hdr, 0, hdrsz);
+    hdr->prefix = RAY_SERDE_PREFIX;
+    hdr->version = RAY_SERDE_WIRE_VERSION;
+    hdr->endian = RAY_SERDE_ENDIAN;
+    hdr->size = n;
+    memcpy(p + hdrsz, pl, (size_t)n);
+    ray_t* r = ray_de(raw);
+    ray_release(raw);
+    return r;
+}
+
+#define DE_2649_DOMAIN(bytes) do {                                         \
+    ray_t* r_ = de_frame_2649(bytes, sizeof bytes);                        \
+    TEST_ASSERT_NOT_NULL(r_); TEST_ASSERT_TRUE(RAY_IS_ERR(r_));            \
+    TEST_ASSERT_STR_EQ(ray_err_code(r_), "domain");                        \
+    ray_release(r_);                                                       \
+} while (0)
+
+static test_result_t test_serde_list_underrun(void) {
+    /* the issue's frame: a list of 2 that holds one bool atom */
+    const uint8_t two[] = { RAY_LIST, 0, 2,0,0,0,0,0,0,0, 0xff, 0, 1 };
+    DE_2649_DOMAIN(two);
+
+    /* a list of 3 whose third element is missing, its first a vector */
+    const uint8_t three[] = { RAY_LIST, 0, 3,0,0,0,0,0,0,0,
+                              RAY_I64, 0, 1,0,0,0,0,0,0,0, 7,0,0,0,0,0,0,0,
+                              RAY_SERDE_NULL };
+    DE_2649_DOMAIN(three);
+
+    /* the same list with the third element's null marker decodes */
+    const uint8_t full[] = { RAY_LIST, 0, 3,0,0,0,0,0,0,0,
+                             RAY_I64, 0, 1,0,0,0,0,0,0,0, 7,0,0,0,0,0,0,0,
+                             RAY_SERDE_NULL, RAY_SERDE_NULL };
+    ray_t* r = de_frame_2649(full, sizeof full);
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->type, RAY_LIST);
+    TEST_ASSERT_EQ_I(r->len, 3);
+    TEST_ASSERT_TRUE(RAY_IS_NULL(((ray_t**)ray_data(r))[1]));
+    TEST_ASSERT_TRUE(RAY_IS_NULL(((ray_t**)ray_data(r))[2]));
+    ray_release(r);
+
+    /* a dict whose values are missing, and one whose keys are missing */
+    const uint8_t dvals[] = { RAY_DICT, 0, RAY_I64, 0, 1,0,0,0,0,0,0,0, 7,0,0,0,0,0,0,0 };
+    DE_2649_DOMAIN(dvals);
+    const uint8_t dkeys[] = { RAY_DICT, 0 };
+    DE_2649_DOMAIN(dkeys);
+
+    /* a table whose columns are missing */
+    const uint8_t tcols[] = { RAY_TABLE, 0, RAY_I64, 0, 0,0,0,0,0,0,0,0 };
+    DE_2649_DOMAIN(tcols);
+
+    /* a lambda whose body is missing */
+    const uint8_t lbody[] = { RAY_LAMBDA, 0, RAY_SERDE_NULL };
+    DE_2649_DOMAIN(lbody);
+
+    /* a list cut inside a nested list's elements */
+    const uint8_t nest[] = { RAY_LIST, 0, 1,0,0,0,0,0,0,0,
+                             RAY_LIST, 0, 2,0,0,0,0,0,0,0, RAY_SERDE_NULL };
+    DE_2649_DOMAIN(nest);
+    PASS();
+}
+
+#undef DE_2649_DOMAIN
+
+/* #2649: an allocation that fails inside a container is oom, never the
+ * domain error of a payload that ends inside it.  The frame is a list of a
+ * dict and a lambda; every allocation of its decode fails in turn. */
+static test_result_t test_serde_container_alloc_fail(void) {
+    const uint8_t pl[] = {
+        RAY_LIST, 0, 2,0,0,0,0,0,0,0,
+          RAY_DICT, 0,
+            RAY_I64, 0, 1,0,0,0,0,0,0,0, 1,0,0,0,0,0,0,0,
+            RAY_I64, 0, 1,0,0,0,0,0,0,0, 2,0,0,0,0,0,0,0,
+          RAY_LAMBDA, 0,
+            RAY_SYM, 0, 1,0,0,0,0,0,0,0, 'x', 0,
+            (uint8_t)-RAY_I64, 0, 42,0,0,0,0,0,0,0 };
+    ray_t* ok = de_frame_2649(pl, sizeof pl);
+    TEST_ASSERT_NOT_NULL(ok); TEST_ASSERT_FALSE(RAY_IS_ERR(ok));
+    TEST_ASSERT_EQ_I(ok->type, RAY_LIST);
+    TEST_ASSERT_EQ_I(ok->len, 2);
+    TEST_ASSERT_EQ_I(((ray_t**)ray_data(ok))[0]->type, RAY_DICT);
+    TEST_ASSERT_EQ_I(((ray_t**)ray_data(ok))[1]->type, RAY_LAMBDA);
+    ray_release(ok);
+
+    size_t hdrsz = sizeof(ray_ipc_header_t);
+    ray_t* raw = ray_vec_new(RAY_U8, (int64_t)(hdrsz + sizeof pl));
+    raw->len = (int64_t)(hdrsz + sizeof pl);
+    uint8_t* p = (uint8_t*)ray_data(raw);
+    ray_ipc_header_t* hdr = (ray_ipc_header_t*)p;
+    memset(hdr, 0, hdrsz);
+    hdr->prefix = RAY_SERDE_PREFIX;
+    hdr->version = RAY_SERDE_WIRE_VERSION;
+    hdr->endian = RAY_SERDE_ENDIAN;
+    hdr->size = (int64_t)sizeof pl;
+    memcpy(p + hdrsz, pl, sizeof pl);
+
+    int failed = 0;
+    for (int64_t n = 1; n <= 200; n++) {
+        ray_alloc_fail_set_for_test(n, 1);
+        ray_t* r = ray_de(raw);
+        bool fired = ray_alloc_fail_armed_for_test() == 0;
+        ray_alloc_fail_set_for_test(0, 0);
+        TEST_ASSERT_NOT_NULL(r);
+        if (RAY_IS_ERR(r)) {
+            TEST_ASSERT_STR_EQ(ray_err_code(r), "oom");
+            failed++;
+            ray_release(r);
+            continue;
+        }
+        ray_release(r);
+        if (!fired) break;   /* past the decode's last allocation */
+    }
+    ray_release(raw);
+    TEST_ASSERT_TRUE(failed >= 3);   /* at least the list, dict and lambda */
+    PASS();
+}
+
 /* ---- serde coverage: UNARY/BINARY/VARY function roundtrip ---------------- */
 
 /* The UNARY/BINARY/VARY serialization path stores the function name and
@@ -5614,9 +5739,9 @@ static test_result_t test_serde_error_list_own_messages(void) {
 static test_result_t test_journal_error_list_own_messages(void) {
     ray_runtime_t* rt = ray_runtime_create(0, NULL);
     TEST_ASSERT_NOT_NULL(rt);
-    char base[128], path[160];
-    snprintf(base, sizeof base, "%s/jrn_err_list", ray_test_tmp_root());
-    snprintf(path, sizeof path, "%s.log", base);
+    char base[1024], path[1024];
+    TEST_PATHF(base, "%s/jrn_err_list", ray_test_tmp_root());
+    TEST_PATHF(path, "%s.log", base);
     unlink(path);
     ray_err_t opened = ray_journal_open(base, RAY_JOURNAL_SYNC);
     ray_t* l = err_list_new();
@@ -5631,7 +5756,7 @@ static test_result_t test_journal_error_list_own_messages(void) {
     FILE* f = fopen(path, "rb");
     if (f) { n = (int64_t)fread(buf, 1, sizeof buf, f); fclose(f); }
     unlink(path);
-    snprintf(path, sizeof path, "%s.lk", base);
+    TEST_PATHF(path, "%s.lk", base);
     unlink(path);
     ray_runtime_destroy(rt);
 
@@ -6296,7 +6421,7 @@ static ray_t* serde_splice_container(uint8_t type_byte, ray_t* a, ray_t* b) {
 static test_result_t test_serde_container_count_mismatch(void) {
     /* TABLE: 2 schema names, 1 column → rejected (not truncated to 1 column). */
     {
-        int64_t names[] = { 7, 7 };
+        int64_t names[] = { ray_sym_intern("a", 1), ray_sym_intern("a", 1) };
         ray_t* schema = ray_vec_from_raw(RAY_I64, names, 2);
         int64_t c0[] = { 1 };
         ray_t* cols = ray_list_new(1);
@@ -6311,7 +6436,7 @@ static test_result_t test_serde_container_count_mismatch(void) {
     }
     /* TABLE: 2 columns of unequal length (2 and 1) → rejected (ragged rows). */
     {
-        int64_t names[] = { 7, 8 };
+        int64_t names[] = { ray_sym_intern("a", 1), ray_sym_intern("b", 1) };
         ray_t* schema = ray_vec_from_raw(RAY_I64, names, 2);
         int64_t c0[] = { 1, 2 };
         int64_t c1[] = { 3 };
@@ -6331,7 +6456,7 @@ static test_result_t test_serde_container_count_mismatch(void) {
     /* TABLE: atom columns are not valid columns even when their scalar payloads
      * match, because row-wise code would read from non-existent vector data. */
     {
-        int64_t names[] = { 7, 8 };
+        int64_t names[] = { ray_sym_intern("a", 1), ray_sym_intern("b", 1) };
         ray_t* schema = ray_vec_from_raw(RAY_I64, names, 2);
         ray_t* cols = ray_list_new(2);
         ray_t* col0 = ray_i64(2);
@@ -6487,6 +6612,44 @@ static test_result_t test_serde_table_de_type_mismatch(void) {
 }
 
 /* ---- serde coverage: ray_de size-bounds check (line 930) + LAMBDA body err */
+
+/* #2647: the sym vector decode sizes its dedupe scratch in 64 bits and
+ * refuses a size the target cannot address.  A 32-bit size_t is modelled by
+ * a limit of UINT32_MAX: the issue's count, 2^27+1 cells, needs more than
+ * 4 GiB (it wrapped to about 537 MB on wasm32), so it is refused, while a
+ * count whose scratch fits is sized exactly. */
+static test_result_t test_serde_sym_scratch_32bit(void) {
+    uint64_t cap, bytes;
+    uint64_t per = sizeof(uint32_t) + sizeof(const char*) + sizeof(size_t) + sizeof(int64_t);
+
+    uint64_t n = ((uint64_t)1 << 27) + 1;
+    TEST_ASSERT_FALSE(ray_serde_sym_scratch(n, UINT32_MAX, &cap, &bytes));
+    TEST_ASSERT_EQ_U(cap, (uint64_t)1 << 29);
+    TEST_ASSERT_EQ_U(bytes, ((uint64_t)1 << 29) * 4 + n * per);
+    TEST_ASSERT_TRUE(bytes > UINT32_MAX);
+    TEST_ASSERT_TRUE(ray_serde_sym_scratch(n, UINT64_MAX, &cap, &bytes));
+
+    /* the largest wire count, 1e9, never wraps 64 bits */
+    TEST_ASSERT_FALSE(ray_serde_sym_scratch(1000000000ULL, UINT32_MAX, &cap, &bytes));
+    TEST_ASSERT_TRUE(ray_serde_sym_scratch(1000000000ULL, UINT64_MAX, &cap, &bytes));
+    TEST_ASSERT_EQ_U(cap, (uint64_t)1 << 31);
+    TEST_ASSERT_EQ_U(bytes, ((uint64_t)1 << 31) * 4 + 1000000000ULL * per);
+
+    /* a count whose scratch fits 32 bits is sized, not refused */
+    n = (uint64_t)1 << 24;
+    TEST_ASSERT_TRUE(ray_serde_sym_scratch(n, UINT32_MAX, &cap, &bytes));
+    TEST_ASSERT_EQ_U(cap, (uint64_t)1 << 25);
+    TEST_ASSERT_EQ_U(bytes, ((uint64_t)1 << 25) * 4 + n * per);
+
+    /* small counts keep the 16-slot floor */
+    TEST_ASSERT_TRUE(ray_serde_sym_scratch(1, UINT32_MAX, &cap, &bytes));
+    TEST_ASSERT_EQ_U(cap, 16);
+    TEST_ASSERT_EQ_U(bytes, 16 * 4 + per);
+
+    /* a count past any wire count is refused before it is sized */
+    TEST_ASSERT_FALSE(ray_serde_sym_scratch(UINT64_MAX / 2, UINT64_MAX, &cap, &bytes));
+    PASS();
+}
 
 static test_result_t test_serde_de_size_bounds(void) {
     size_t hdrsz = sizeof(ray_ipc_header_t);
@@ -7934,9 +8097,9 @@ static test_result_t test_parted_cache_limit(void) {
     ray_t* src = parted_remount_part(10);
     ray_t* views[1025];
     for (int i = 0; i < 1025; i++) {
-        char path[128], name[24];
+        char path[1024], name[24];
         snprintf(name, sizeof(name), "t%d", i);
-        snprintf(path, sizeof(path), "%s/1/%s", TMP_PARTED_ROOT, name);
+        TEST_PATHF(path, "%s/1/%s", TMP_PARTED_ROOT, name);
         TEST_ASSERT_EQ_I(ray_splay_save_bulk_mode(src, path, NULL, RAY_COMPRESS_OFF), RAY_OK);
         views[i] = ray_read_parted(TMP_PARTED_ROOT, name);
         TEST_ASSERT_TRUE(views[i] && !RAY_IS_ERR(views[i]));
@@ -7955,6 +8118,222 @@ static test_result_t test_parted_cache_limit(void) {
 
 static ray_t* parted_cache_seg(ray_t* view) {
     return ((ray_t**)ray_data(ray_table_get_col_idx(view, 1)))[0];
+}
+
+/* ---- the generation check of a partition behind .current (#1965) ------- */
+/* A partition resolved through .current is reused while the generation
+ * directory and its .d are the ones it was read from; its column files are
+ * not looked at, since no writer changes a published generation.  Anything
+ * that publishes a generation (a save, an append, a new column) is seen,
+ * a deleted partition goes, and a generation written but never published
+ * is not seen.  Saved with compression off: the asserts read plain
+ * segments' payloads. */
+static ray_err_t parted_gen_save(ray_t* tbl, const char* dir) {
+    return ray_splay_save_mode(tbl, dir, NULL, RAY_COMPRESS_OFF);
+}
+
+/* <dir>/.current's generation, "<dir>/.generations/g-..." */
+static bool parted_gen_resolved(const char* dir, char* out, size_t sz) {
+    return ray_splay_resolve_dir(dir, out, sz) == RAY_OK && strcmp(out, dir) != 0;
+}
+
+static int64_t parted_gen_first(ray_t* view, int64_t part) {
+    return ((int64_t*)ray_data(((ray_t**)ray_data(ray_table_get_col_idx(view, 1)))[part]))[0];
+}
+
+static test_result_t test_parted_generation_check(void) {
+    (void)ray_test_rm_rf(TMP_PARTED_ROOT);
+    char p1[1024], p2[1024], gen[1024], path[1200];
+    FILE* f;
+    TEST_PATHF(p1, "%s/1/t", TMP_PARTED_ROOT);
+    TEST_PATHF(p2, "%s/2/t", TMP_PARTED_ROOT);
+    ray_t* a = parted_remount_part(10);
+    ray_t* b = parted_remount_part(20);
+    ray_t* c = parted_remount_part(30);
+    /* Saved twice: the second save publishes a generation. */
+    TEST_ASSERT_EQ_I(parted_gen_save(a, p1), RAY_OK);
+    TEST_ASSERT_EQ_I(parted_gen_save(a, p1), RAY_OK);
+    TEST_ASSERT_EQ_I(parted_gen_save(b, p2), RAY_OK);
+    TEST_ASSERT_EQ_I(parted_gen_save(b, p2), RAY_OK);
+    TEST_ASSERT_TRUE(parted_gen_resolved(p1, gen, sizeof gen));
+
+    ray_t* m1 = ray_read_parted(TMP_PARTED_ROOT, "t");
+    TEST_ASSERT_TRUE(m1 && !RAY_IS_ERR(m1));
+    ray_t* s1 = parted_cache_seg(m1);
+
+    /* A column file of the published generation written in place from
+     * outside the engine: its size, mtime and ctime change, the directory
+     * does not.  Not looked at: the partition is reused. */
+    struct timespec pause = {0, 20 * 1000 * 1000};   /* past a coarse clock's tick */
+    nanosleep(&pause, NULL);
+    snprintf(path, sizeof path, "%s/v", gen);
+    f = fopen(path, "ab");
+    TEST_ASSERT_NOT_NULL(f);
+    int64_t tail = 99;
+    TEST_ASSERT_EQ_U(fwrite(&tail, 1, 8, f), 8);
+    TEST_ASSERT_EQ_I(fclose(f), 0);
+    ray_t* m2 = ray_read_parted(TMP_PARTED_ROOT, "t");
+    TEST_ASSERT_TRUE(m2 && !RAY_IS_ERR(m2));
+    TEST_ASSERT_EQ_PTR(parted_cache_seg(m2), s1);
+
+    /* A crash between writing a generation and publishing it: a complete
+     * generation that .current does not name is not seen. */
+    snprintf(path, sizeof path, "%s/.generations/g-1-1-1", p1);
+    TEST_ASSERT_EQ_I(parted_gen_save(c, path), RAY_OK);
+    ray_t* m3 = ray_read_parted(TMP_PARTED_ROOT, "t");
+    TEST_ASSERT_TRUE(m3 && !RAY_IS_ERR(m3));
+    TEST_ASSERT_EQ_PTR(parted_cache_seg(m3), s1);
+    TEST_ASSERT_EQ_I(parted_gen_first(m3, 0), 10);
+    /* Published: seen. */
+    snprintf(path, sizeof path, "%s/.current", p1);
+    f = fopen(path, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    TEST_ASSERT_TRUE(fputs(".generations/g-1-1-1\n", f) >= 0);
+    TEST_ASSERT_EQ_I(fclose(f), 0);
+    ray_t* m4 = ray_read_parted(TMP_PARTED_ROOT, "t");
+    TEST_ASSERT_TRUE(m4 && !RAY_IS_ERR(m4));
+    TEST_ASSERT_TRUE(parted_cache_seg(m4) != s1);
+    TEST_ASSERT_EQ_I(parted_gen_first(m4, 0), 30);
+    TEST_ASSERT_EQ_I(parted_gen_first(m4, 1), 20);   /* the other one */
+    TEST_ASSERT_EQ_PTR(((ray_t**)ray_data(ray_table_get_col_idx(m4, 1)))[1],
+                       ((ray_t**)ray_data(ray_table_get_col_idx(m1, 1)))[1]);
+
+    /* An append publishes a generation: its rows are seen. */
+    TEST_ASSERT_NULL(ray_splay_append(a, p1, NULL, false, RAY_INDEX_ABSENT, false));
+    ray_t* m5 = ray_read_parted(TMP_PARTED_ROOT, "t");
+    TEST_ASSERT_TRUE(m5 && !RAY_IS_ERR(m5));
+    TEST_ASSERT_EQ_I(ray_table_nrows(m5), 9);
+    ray_t* s5 = parted_cache_seg(m5);
+    TEST_ASSERT_TRUE(s5 != parted_cache_seg(m4));
+    TEST_ASSERT_EQ_I(s5->len, 6);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(s5))[3], 10);
+
+    /* A new column in every partition: seen. */
+    ray_t* wa = parted_remount_part(40);
+    ray_t* wb = parted_remount_part(50);
+    ray_t* w = ray_table_get_col_idx(wa, 0);
+    wa = ray_table_add_col(wa, ray_sym_intern("w", 1), w);
+    w = ray_table_get_col_idx(wb, 0);
+    wb = ray_table_add_col(wb, ray_sym_intern("w", 1), w);
+    TEST_ASSERT_EQ_I(parted_gen_save(wa, p1), RAY_OK);
+    TEST_ASSERT_EQ_I(parted_gen_save(wb, p2), RAY_OK);
+    ray_t* m6 = ray_read_parted(TMP_PARTED_ROOT, "t");
+    TEST_ASSERT_TRUE(m6 && !RAY_IS_ERR(m6));
+    TEST_ASSERT_EQ_I(ray_table_ncols(m6), 3);
+    TEST_ASSERT_EQ_I(ray_table_nrows(m6), 6);
+    TEST_ASSERT_EQ_I(parted_gen_first(m6, 0), 40);
+    TEST_ASSERT_EQ_I(parted_gen_first(m6, 1), 50);
+    ray_t* ws = ((ray_t**)ray_data(ray_table_get_col_idx(m6, 2)))[1];
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(ws))[2], 52);
+
+    /* A deleted partition: gone, and its entry swept. */
+    ray_t* gone = ((ray_t**)ray_data(ray_table_get_col_idx(m6, 1)))[1];
+    (void)ray_test_rm_rf(ray_test_tmp(TMP_PARTED_ROOT_LIT "/2"));
+    ray_t* m7 = ray_read_parted(TMP_PARTED_ROOT, "t");
+    TEST_ASSERT_TRUE(m7 && !RAY_IS_ERR(m7));
+    TEST_ASSERT_EQ_I(ray_table_nrows(m7), 3);
+    TEST_ASSERT_EQ_PTR(parted_cache_seg(m7), parted_cache_seg(m6));
+    TEST_ASSERT_EQ_U(ray_atomic_load(&gone->rc), 1);   /* only m6's segment list now */
+    ray_release(m6);
+
+    ray_release(m1); ray_release(m2); ray_release(m3); ray_release(m4);
+    ray_release(m5); ray_release(m7);
+    ray_release(a); ray_release(b); ray_release(c); ray_release(wa); ray_release(wb);
+    ray_parted_cache_clear();
+    (void)ray_test_rm_rf(TMP_PARTED_ROOT);
+    PASS();
+}
+
+/* The root's link to a partition retargeted to a copy whose generation has
+ * the same name: the resolved path reads the same, the generation directory
+ * is another one, so the copy is loaded.  With during_load, the link moves
+ * after the load and before the cache keeps it: the table read is the
+ * original, so the entry must not take the copy's signature (it would be
+ * reused at the next mount); the next mount loads the copy. */
+#ifndef RAY_OS_WINDOWS
+typedef struct { const char* link; const char* target; bool done; } parted_relink_t;
+static void parted_relink_hook(const char* path, void* ctx) {
+    (void)path;
+    parted_relink_t* r = (parted_relink_t*)ctx;
+    if (r->done) return;
+    r->done = true;
+    if (unlink(r->link) == 0) (void)!symlink(r->target, r->link);
+}
+#endif
+
+static test_result_t parted_generation_relinked(bool during_load) {
+#ifdef RAY_OS_WINDOWS
+    (void)during_load;
+    SKIP("symbolic links require POSIX");
+#else
+    (void)ray_test_rm_rf(TMP_PARTED_ROOT);
+    const char* da = ray_test_tmp(TMP_PARTED_ROOT_LIT "_a");
+    const char* db = ray_test_tmp(TMP_PARTED_ROOT_LIT "_b");
+    (void)ray_test_rm_rf(da);
+    (void)ray_test_rm_rf(db);
+    char ta[1024], tb[1024], ga[1024], gb[1024], gb2[1200], link[1024], cur[1024];
+    TEST_PATHF(ta, "%s/1/t", da);
+    TEST_PATHF(tb, "%s/1/t", db);
+    TEST_PATHF(link, "%s/1", TMP_PARTED_ROOT);
+    ray_t* a = parted_remount_part(10);
+    ray_t* b = parted_remount_part(20);
+    TEST_ASSERT_EQ_I(parted_gen_save(a, ta), RAY_OK);
+    TEST_ASSERT_EQ_I(parted_gen_save(a, ta), RAY_OK);
+    TEST_ASSERT_EQ_I(parted_gen_save(b, tb), RAY_OK);
+    TEST_ASSERT_EQ_I(parted_gen_save(b, tb), RAY_OK);
+    TEST_ASSERT_TRUE(parted_gen_resolved(ta, ga, sizeof ga));
+    TEST_ASSERT_TRUE(parted_gen_resolved(tb, gb, sizeof gb));
+    /* The copy's generation takes the original's name. */
+    const char* name = ga + strlen(ta) + 1;   /* ".generations/g-..." */
+    snprintf(gb2, sizeof gb2, "%s/%s", tb, name);
+    TEST_ASSERT_EQ_I(rename(gb, gb2), 0);
+    TEST_PATHF(cur, "%s/.current", tb);
+    FILE* f = fopen(cur, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    TEST_ASSERT_TRUE(fprintf(f, "%s\n", name) > 0);
+    TEST_ASSERT_EQ_I(fclose(f), 0);
+
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(TMP_PARTED_ROOT), 0);
+    char target_a[1024], target_b[1024];
+    TEST_PATHF(target_a, "%s/1", da);
+    TEST_PATHF(target_b, "%s/1", db);
+    TEST_ASSERT_EQ_I(symlink(target_a, link), 0);
+    parted_relink_t relink = { link, target_b, false };
+    if (during_load) ray_parted_test_after_load(parted_relink_hook, &relink);
+    ray_t* m1 = ray_read_parted(TMP_PARTED_ROOT, "t");
+    ray_parted_test_after_load(NULL, NULL);
+    TEST_ASSERT_TRUE(m1 && !RAY_IS_ERR(m1));
+    TEST_ASSERT_EQ_I(parted_gen_first(m1, 0), 10);
+    TEST_ASSERT_EQ_I(relink.done, during_load);
+    ray_t* m2 = NULL;
+    if (!during_load) {
+        m2 = ray_read_parted(TMP_PARTED_ROOT, "t");
+        TEST_ASSERT_TRUE(m2 && !RAY_IS_ERR(m2));
+        TEST_ASSERT_EQ_PTR(parted_cache_seg(m2), parted_cache_seg(m1));
+        TEST_ASSERT_EQ_I(unlink(link), 0);
+        TEST_ASSERT_EQ_I(symlink(target_b, link), 0);
+    }
+    ray_t* m3 = ray_read_parted(TMP_PARTED_ROOT, "t");
+    TEST_ASSERT_TRUE(m3 && !RAY_IS_ERR(m3));
+    TEST_ASSERT_TRUE(parted_cache_seg(m3) != parted_cache_seg(m1));
+    TEST_ASSERT_EQ_I(parted_gen_first(m3, 0), 20);
+
+    ray_release(m1); if (m2) ray_release(m2); ray_release(m3);
+    ray_release(a); ray_release(b);
+    ray_parted_cache_clear();
+    (void)ray_test_rm_rf(TMP_PARTED_ROOT);
+    (void)ray_test_rm_rf(da);
+    (void)ray_test_rm_rf(db);
+    PASS();
+#endif
+}
+
+static test_result_t test_parted_generation_relinked(void) {
+    return parted_generation_relinked(false);
+}
+
+static test_result_t test_parted_generation_relinked_during_load(void) {
+    return parted_generation_relinked(true);
 }
 
 /* Remount table i of five, one partition each, replacing its view; whether
@@ -7982,8 +8361,8 @@ static bool parted_cache_remount(ray_t** views, int i, bool* reused) {
 static test_result_t parted_cache_recency(void) {
     (void)ray_test_rm_rf(TMP_PARTED_ROOT);
     for (int i = 0; i < 5; i++) {
-        char path[128];
-        snprintf(path, sizeof(path), "%s/1/t%d", TMP_PARTED_ROOT, i);
+        char path[1024];
+        TEST_PATHF(path, "%s/1/t%d", TMP_PARTED_ROOT, i);
         ray_t* src = parted_remount_part(10 * i);
         TEST_ASSERT_EQ_I(ray_splay_save_mode(src, path, NULL, RAY_COMPRESS_OFF), RAY_OK);
         ray_release(src);
@@ -8882,6 +9261,9 @@ const test_entry_t store_entries[] = {
     { "store/parted_symfile_name_in_error", test_parted_symfile_name_in_error, store_setup, store_teardown },
     { "store/parted_restored_mtime", test_parted_restored_mtime, store_setup, store_teardown },
     { "store/parted_generation_and_sweep", test_parted_generation_and_sweep, store_setup, store_teardown },
+    { "store/parted_generation_check", test_parted_generation_check, store_setup, store_teardown },
+    { "store/parted_generation_relinked", test_parted_generation_relinked, store_setup, store_teardown },
+    { "store/parted_generation_relinked_during_load", test_parted_generation_relinked_during_load, store_setup, store_teardown },
     { "store/parted_concurrent_mounts", test_parted_concurrent_mounts, store_setup, store_teardown },
     { "store/col_nested_str_hash_reset", test_col_nested_str_hash_reset, store_setup, store_teardown },
     { "store/col_save_str_bounds", test_col_save_str_bounds, store_setup, store_teardown },
@@ -8985,6 +9367,8 @@ const test_entry_t store_entries[] = {
     { "store/serde_vec_null_bitmaps",     test_serde_vec_null_bitmaps,     store_setup, store_teardown },
     { "store/serde_de_error_paths",       test_serde_de_error_paths,       store_setup, store_teardown },
     { "store/serde_list_null_elem",       test_serde_list_with_null_elem,  store_setup, store_teardown },
+    { "store/serde_list_underrun",        test_serde_list_underrun,        store_setup, store_teardown },
+    { "store/serde_container_alloc_fail", test_serde_container_alloc_fail, store_setup, store_teardown },
     { "store/serde_function_types",       test_serde_function_types,       NULL,        NULL           },
     { "store/serde_builtin_name_roundtrip", test_serde_builtin_name_roundtrip, NULL,     NULL           },
     { "store/serde_error_roundtrip",      test_serde_error_roundtrip,      store_setup, store_teardown },
@@ -9002,6 +9386,7 @@ const test_entry_t store_entries[] = {
     { "store/serde_container_count_mismatch", test_serde_container_count_mismatch, store_setup, store_teardown },
     { "store/serde_table_de_type_mismatch", test_serde_table_de_type_mismatch, store_setup, store_teardown },
     { "store/serde_de_size_bounds",        test_serde_de_size_bounds,        store_setup, store_teardown },
+    { "store/serde_sym_scratch_32bit",     test_serde_sym_scratch_32bit,     NULL,        NULL           },
     { "store/total_ram", test_total_ram, NULL, NULL },
     { "store/ipc/compress_rt", test_ipc_compress_rt, NULL, NULL },
     { "store/ipc/compress_threshold", test_ipc_compress_threshold, NULL, NULL },

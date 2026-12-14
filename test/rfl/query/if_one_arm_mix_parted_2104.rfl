@@ -1,0 +1,14 @@
+;; @requires: posix
+;; A parted table: an `if` whose arms have no common type, left to the
+;; evaluator for its one-value condition, is read as over a table of
+;; vectors once the partitions are flattened: an `if` per row in the arm
+;; it takes, or around it taking the other type, still raises (#2104).
+(.sys.exec "rm -rf /tmp/rfl_if_one_arm_mix_parted") -- 0
+(.db.splayed.set "/tmp/rfl_if_one_arm_mix_parted/2024.01.01/t/" (table [e s] (list [10 20] ['a 'b])) "/tmp/rfl_if_one_arm_mix_parted/.sym")
+(.db.splayed.set "/tmp/rfl_if_one_arm_mix_parted/2024.01.02/t/" (table [e s] (list [30 40] ['c 'd])) "/tmp/rfl_if_one_arm_mix_parted/.sym")
+(set P (.db.parted.get "/tmp/rfl_if_one_arm_mix_parted" 't))
+(at (select {from: P r: (if (> (count e) 2) s 0)}) 'r) -- [a b c d]
+(select {from: P r: (if (> (count e) 2) (if (> e 25) s 0) e)}) !- type
+(select {from: P r: (if (> e 25) (if (> (count e) 2) s 0) e)}) !- type
+(at (select {from: P r: (if (> e 25) (if (> (count e) 9) s 0) e)}) 'r) -- [10 20 0 0]
+(.sys.exec "rm -rf /tmp/rfl_if_one_arm_mix_parted") -- 0

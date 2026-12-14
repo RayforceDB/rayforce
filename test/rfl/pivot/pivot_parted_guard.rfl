@@ -22,3 +22,15 @@
 (at RP 'sym) -- (at RF 'sym)
 (at RP 'x) -- (at RF 'x)
 (at RP 'y) -- (at RF 'y)
+;; many segments: flattened by one merge that copies each segment once;
+;; 40 day segments, the date as the pivot column, F64 nulls in a few
+(.sys.exec "rm -rf /tmp/rfl_pivot_parted_m")
+(set r (til 200))
+(set MT (table [sym v f] (list (at ['a 'b 'c] (% r 3)) r (at (concat [0Nf] (as 'F64 r)) (* (+ r 1) (as 'I64 (> (% r 37) 0)))))))
+(map (fn [i] (.db.splayed.set (concat "/tmp/rfl_pivot_parted_m/" (concat (as 'STR (+ 2024.01.01 i)) "/t/")) (at MT (+ (* 5 i) (til 5))))) (til 40))
+(set MP (.db.parted.get "/tmp/rfl_pivot_parted_m" 't))
+(set MTF (table [date sym v f] (list (+ 2024.01.01 (div r 5)) (at MT 'sym) r (at MT 'f))))
+(pivot MP 'sym 'date 'v sum) -- (pivot MTF 'sym 'date 'v sum)
+(pivot MP 'sym 'date 'f max) -- (pivot MTF 'sym 'date 'f max)
+(pivot MP 'date 'sym 'f sum) -- (pivot MTF 'date 'sym 'f sum)
+(.sys.exec "rm -rf /tmp/rfl_pivot_parted_m")

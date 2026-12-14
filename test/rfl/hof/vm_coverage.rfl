@@ -232,3 +232,91 @@
 (set _callf_add (fn [v] (my_cf_add (sum v) 1)))
 (set my_cf_add +)
 (_callf_add [1 2 3]) -- 7
+
+;; ═══════════════════════════════════════════════════════════════════
+;; 18. OP_CALL2 scalar I64 fast path: a baked + - * < > == on two plain,
+;;     non-null I64 atoms is computed in the executor, and + - * write
+;;     the result into the left atom when the stack slot holds its only
+;;     reference.  Every other holder of a left operand -- a global, an
+;;     argument, a local, a captured value, a container's element, a
+;;     constant of the body, a returned value, an accumulator a lambda
+;;     keeps -- must still see its own value after the call.
+;; ═══════════════════════════════════════════════════════════════════
+(set g18 10)
+(set f18_glob (fn [] (+ g18 1) (- g18 2) (* g18 3) (+ (+ g18 0) 5)))
+(list (f18_glob) (f18_glob) g18) -- (list 15 15 10)
+(set f18_arg (fn [x] (+ x 1) (* x 5) (- (+ x 0) 1) x))
+(list (f18_arg 3) (f18_arg g18) g18) -- (list 3 10 10)
+(set f18_let (fn [] (let a 5) (let b (+ a 1)) (let c (* a 2)) (let d (+ (* a 1) 1)) (list a b c d)))
+(list (f18_let) (f18_let)) -- (list (list 5 6 10 6) (list 5 6 10 6))
+(set mk18 (fn [k] (fn [] (+ k 1) (* k 2) (+ (+ k 0) 1) k)))
+(set f18_clo (mk18 7))
+(list (f18_clo) (f18_clo) (f18_clo)) -- (list 7 7 7)
+(set L18 (list 1 2 3))
+(set V18 [1 2 3])
+(set D18 (dict [a b] (list 100 200)))
+(set f18_cont (fn [] (+ (at L18 0) 1) (* (first L18) 9) (+ (at V18 0) 1) (+ (at D18 'a) 1) (* D18.b 2) (list L18 V18 D18)))
+(f18_cont) -- (list (list 1 2 3) [1 2 3] (dict [a b] (list 100 200)))
+(f18_cont) -- (list (list 1 2 3) [1 2 3] (dict [a b] (list 100 200)))
+(set f18_const (fn [] (+ (+ 7 0) 1)))
+(list (f18_const) (f18_const) (f18_const)) -- (list 8 8 8)
+(set f18_k (fn [] 42))
+(set f18_ret (fn [] (let r (f18_k)) (+ r 1) (+ (f18_k) 1) (* (f18_k) 2) (list r (f18_k))))
+(list (f18_ret) (f18_ret) (f18_k)) -- (list (list 42 42) (list 42 42) 42)
+(set f18_loop (fn [n] (set i18 0) (set acc18 0) (while (< i18 n) (set acc18 (+ acc18 i18)) (set i18 (+ i18 1))) (list i18 acc18)))
+(list (f18_loop 10) (f18_loop 10)) -- (list (list 10 45) (list 10 45))
+(set f18_wlet (fn [n] (let i 0) (let acc 0) (while (< i n) (let acc (+ acc i)) (let i (+ i 1))) (list i acc)))
+(list (f18_wlet 100) (f18_wlet 100)) -- (list (list 100 4950) (list 100 4950))
+(set cnt18 0)
+(set f18_gset (fn [] (set cnt18 (+ cnt18 1)) (set c18 cnt18) (set cnt18 (+ cnt18 1)) (list cnt18 c18)))
+(list (f18_gset) (f18_gset) cnt18 c18) -- (list (list 2 1) (list 4 3) 4 3)
+(set f18_self (fn [n] (if (< n 2) n (+ (self (- n 1)) (self (- n 2))))))
+(list (f18_self 15) (f18_self 20)) -- (list 610 6765)
+(set f18_fib (fn [n] (if (< n 2) n (+ (f18_fib (- n 1)) (f18_fib (- n 2))))))
+(f18_fib 20) -- 6765
+(set f18_same (fn [x] (+ x x)))
+(list (f18_same 21) (f18_same g18) g18) -- (list 42 20 10)
+(set f18_capv (fn [] (let a 3) (let h (fn [] a)) (+ a 1) (+ (+ a 0) 1) (list a (h))))
+(list (f18_capv) (f18_capv)) -- (list (list 3 3) (list 3 3))
+;; fold and scan: the accumulator is the last call's result, and a lambda
+;; that keeps each one it is given must see them unchanged
+(set f18_add (fn [a x] (+ a x)))
+(set f18_mix (fn [a x] (+ a 1) (* a x)))
+(list (fold f18_add (til 10)) (fold f18_add 100 (til 10)) (fold f18_mix 1 [1 2 3 4])) -- (list 45 145 24)
+(list (scan f18_add (til 6)) (scan f18_mix [1 2 3 4])) -- (list [0 1 3 6 10 15] [1 2 6 24])
+(scan (fn [a x] (+ (+ a 0) x)) (list 1 2 3 4)) -- [1 3 6 10]
+(set keep18 (list))
+(set f18_keep (fn [a x] (set keep18 (concat keep18 (list a))) (+ (+ a 0) x)))
+(list (fold f18_keep 0 (til 6)) keep18) -- (list 15 (list 0 0 1 3 6 10))
+(set keep18 (list))
+(set f18_keepl (fn [a x] (let t (+ a x)) (set keep18 (concat keep18 (list t))) (+ t 0)))
+(list (scan f18_keepl (til 5)) keep18) -- (list [0 1 3 6 10] (list 1 3 6 10))
+(set f18_inc (fn [x] (+ (+ x 0) 1)))
+(set r18 (map f18_inc (list 1 2 3)))
+(list r18 (map f18_inc r18) r18) -- (list [2 3 4] [3 4 5] [2 3 4])
+;; a handle atom (a graph) holds a pointer in its I64 slot: arithmetic on
+;; it is a plain integer, never the handle written in place
+(set E18 (table [src dst] (list [0 1] [1 0])))
+(try ((fn [] (.graph.info (+ (.graph.build E18 'src 'dst) 0)))) (fn [e] 'plain)) -- 'plain
+;; operands the fast path leaves to the builtin: nulls, other types, a
+;; rebound name
+(set f18_ops (fn [a b] (list (+ a b) (- a b) (* a b) (< a b) (> a b) (== a b))))
+(f18_ops 0Nl 1) -- (list (+ 0Nl 1) (- 0Nl 1) (* 0Nl 1) (< 0Nl 1) (> 0Nl 1) (== 0Nl 1))
+(f18_ops 1 0Nl) -- (list (+ 1 0Nl) (- 1 0Nl) (* 1 0Nl) (< 1 0Nl) (> 1 0Nl) (== 1 0Nl))
+(f18_ops 0Nl 0Nl) -- (list (+ 0Nl 0Nl) (- 0Nl 0Nl) (* 0Nl 0Nl) (< 0Nl 0Nl) (> 0Nl 0Nl) (== 0Nl 0Nl))
+(f18_ops 3 2.5) -- (list 5.5 0.5 7.5 false true false)
+(f18_ops 2.5 3) -- (list 5.5 -0.5 7.5 true false false)
+(f18_ops 3i 2) -- (list (+ 3i 2) (- 3i 2) (* 3i 2) false true false)
+(f18_ops 3 true) -- (list (+ 3 true) (- 3 true) (* 3 true) (< 3 true) (> 3 true) (== 3 true))
+;; an operand derived from a query's rows -- a column's first or last in a
+;; helper the query calls -- takes the builtin, whose result keeps the
+;; rows: a row-wise builtin after it (format) renders row by row, as the
+;; same expression written in the query does
+(set T18 (table [g k] (list ['p 'p 'q 'q] [0 1 2 3])))
+(set GV18 [7 8 9 10])
+(set f18_rows (fn [x] (format "%" (+ (+ (first x) 1) GV18))))
+(set f18_rowsm (fn [x] (format "%" (+ (* (last x) 2) GV18))))
+(at (update {v: (f18_rows k) from: T18}) 'v) -- ["8" "9" "10" "11"]
+(at (update {v: (f18_rows k) from: T18}) 'v) -- (at (update {v: (format "%" (+ (+ (first k) 1) GV18)) from: T18}) 'v)
+(at (select {v: (f18_rowsm k) from: T18}) 'v) -- ["13" "14" "15" "16"]
+(at (select {v: (f18_rows k) from: T18 by: g}) 'v) -- (list ["8" "9" "10" "11"] ["10" "11" "12" "13"])

@@ -1,0 +1,114 @@
+;; #2072: a builtin's name as a call's head, over a table with a column of
+;; that name, is the builtin on every route, as an aggregate's name already
+;; was: the planned route and the per-group route agree.  A column used as
+;; a value is the column; a user's global alias stays hidden by a column of
+;; its name (#2070); a parameter or a let of the name is what it holds.
+(set mk (fn [nm] (table (concat ['n 'g] (enlist nm)) (list [1 2 3] ['p 'q 'p] [10 20 30]))))
+;; aggregates, as before
+(set tc (mk 'count))
+(at (select {r: (count n) from: tc}) 'r) -- [3]
+(at (select {r: (count n) m: n from: tc}) 'r) -- [3 3 3]
+(at (select {r: (count n) from: tc by: g}) 'r) -- [2 1]
+;; the elementwise builtins the planner lowers by name, now under by: too
+(set tp (mk '+))
+(at (select {r: (+ n 1) from: tp}) 'r) -- [2 3 4]
+(at (select {r: (+ n 1) from: tp where: (> n 1)}) 'r) -- [3 4]
+(at (update {r: (+ n 1) from: tp}) 'r) -- [2 3 4]
+(at (select {r: (+ n 1) from: tp by: g}) 'r) -- (list [2 4] [3])
+(set tw (mk 'within))
+(at (select {r: (within n [1 2]) from: tw}) 'r) -- [true true false]
+(at (select {from: tw where: (within n [1 2])}) 'n) -- [1 2]
+(at (select {r: (within n [1 2]) from: tw by: g}) 'r) -- (list [true false] [true])
+(set ti (mk 'in))
+(at (select {r: (in n [1 2]) from: ti by: g}) 'r) -- (list [true false] [true])
+(at (select {r: (not-in n [1 2]) from: (mk 'not-in) by: g}) 'r) -- (list [false true] [false])
+(at (select {r: (abs (neg n)) from: (mk 'abs) by: g}) 'r) -- (list [1 3] [2])
+(at (select {r: (neg n) from: (mk 'neg) by: g}) 'r) -- (list [-1 -3] [-2])
+(at (select {r: (xbar n 2) from: (mk 'xbar) by: g}) 'r) -- (list [0 2] [2])
+(at (select {c: (count n) from: (mk 'abs) by: {k: (abs (- n 2))}}) 'c) -- [2 1]
+;; reverse, distinct and til, the column's on every route before
+(set tr (mk 'reverse))
+(at (select {r: (reverse n) from: tr}) 'r) -- [3 2 1]
+(at (update {r: (reverse n) from: tr}) 'r) -- [3 2 1]
+(at (select {r: (reverse n) from: tr by: g}) 'r) -- (list [3 1] [2])
+(at (select {r: (reverse n) from: tr where: (> n 1)}) 'r) -- [3 2]
+(at (select {r: (count (distinct n)) from: (mk 'distinct)}) 'r) -- [3]
+(at (select {r: (distinct n) from: (mk 'distinct) by: g}) 'r) -- (list [1 3] [2])
+(at (select {r: (til (count n)) from: (mk 'til) by: g}) 'r) -- (list [0 1] [0])
+(at (select {r: (iasc n) from: (mk 'iasc) by: g}) 'r) -- (list [0 1] [0])
+;; special forms and temporal extracts
+(at (select {r: (if (> n 1) n 0) from: (mk 'if) by: g}) 'r) -- (list [0 3] [2])
+(at (select {r: (try n 0) from: (mk 'try)}) 'r) -- [1 2 3]
+(set tdd (table [d g dd] (list [2024.01.05 2024.02.06 2024.03.07] ['p 'q 'p] [1 2 3])))
+(at (select {r: (dd d) from: tdd}) 'r) -- [5 6 7]
+(at (select {r: (count (dd d)) from: tdd by: g}) 'r) -- [2 1]
+;; through a helper, inlined or not, and a lambda written in place
+(set h1 (fn [v] (+ v 1)))
+(set h2 (fn [v] 1 (sum v)))
+(at (select {r: (h1 n) from: tp by: g}) 'r) -- (list [2 4] [3])
+(at (select {r: (h2 n) from: (mk 'sum)}) 'r) -- [6]
+(at (select {r: ((fn [v] (reverse v)) n) from: tr}) 'r) -- [3 2 1]
+(at (select {r: ((fn [v] (+ v 1)) n) from: tp by: g}) 'r) -- (list [2 4] [3])
+(at (select {r: (count (map (fn [x] (abs x)) (list -1 -2))) from: (mk 'abs)}) 'r) -- [3]
+;; a closure a function returned, which runs compiled, under by: too
+(set mkc2072 (fn [] (fn [z] (+ z 1))))
+(set cl2072 (mkc2072))
+(at (select {r: (cl2072 n) from: tp by: g}) 'r) -- (list [2 4] [3])
+(set ts2072 (table [n g abs] (list [-1 2 -3] ['p 'q 'p] ['x 'y 'z])))
+(set hb2072 (fn [v] 1 (abs v)))
+(at (select {r: (hb2072 n) from: ts2072 by: g}) 'r) -- (list [1 3] [2])
+(set mkd2072 (fn [] (fn [z] (abs z))))
+(set cd2072 (mkd2072))
+(at (select {r: (cd2072 n) from: ts2072 by: g}) 'r) -- (list [1 3] [2])
+;; a builtin at a count it does not take raises its arity error, in a
+;; compiled helper and under by: too
+(set hw2072 (fn [v] (acos v 2)))
+(select {r: (hw2072 n) from: (mk 'acos)}) !- arity
+(select {r: (hw2072 n) from: (mk 'acos) by: g}) !- arity
+(set hd2072 (fn [v] (date 2 v)))
+(select {r: (hd2072 n) from: (mk 'date) by: g}) !- arity
+(set h12072 (fn [v] (+ v)))
+(select {r: (h12072 n) from: tp by: g}) !- arity
+(select {r: (+ n) from: tp by: g}) !- arity
+;; a parameter or a let of a compiled helper is what it holds
+(set hp2072 (fn [reverse] (reverse n)))
+(select {r: (hp2072 5) from: tr}) !- type
+(select {r: (hp2072 5) from: tr by: g}) !- type
+(set hl2072 (fn [v] (let reverse 5) (reverse v)))
+(select {r: (hl2072 n) from: tr by: g}) !- type
+(set hq2072 (fn [reverse v] (reverse v)))
+(select {r: (hq2072 5 n) from: tr}) !- type
+(at (select {r: (hq2072 neg n) from: tr by: g}) 'r) -- (list [-1 -3] [-2])
+;; a closure's capture of a let, no column, is what it holds
+(set mkl2072 (fn [] (let reverse 5) (fn [z] (reverse z))))
+(set cl52072 (mkl2072))
+(select {r: (cl52072 n) from: tr}) !- type
+(select {r: (cl52072 n) from: tr by: g}) !- type
+;; a let in a nested do holds inside the do only (#2060): after it the
+;; name is the builtin again, inside the do what the let holds
+(set hd22072 (fn [v] (do (let reverse 5) 0) (reverse v)))
+(at (select {r: (hd22072 n) from: tr}) 'r) -- [3 2 1]
+(at (select {r: (hd22072 n) from: tr by: g}) 'r) -- (list [3 1] [2])
+(set hd32072 (fn [v] (do (let reverse 5) (reverse v))))
+(select {r: (hd32072 n) from: tr}) !- type
+(select {r: (hd32072 n) from: tr by: g}) !- type
+;; an output named like the builtin is no head either
+(at (select {reverse: n r: (reverse n) from: (mk 'zz)}) 'r) -- [3 2 1]
+;; a column used as a value is the column
+(at (select {r: (+ reverse 1) from: tr}) 'r) -- [11 21 31]
+(at (select {r: reverse from: tr}) 'r) -- [10 20 30]
+(at (select {r: (count reverse) from: tr by: g}) 'r) -- [2 1]
+;; a user's global alias stays hidden by a column of its name (#2070)
+(set rv2072 reverse)
+(select {r: (rv2072 n) from: (mk 'rv2072)}) !- type
+(select {r: (rv2072 n) from: (mk 'rv2072) by: g}) !- type
+(at (select {r: (rv2072 n) from: (mk 'zz)}) 'r) -- [3 2 1]
+;; a parameter or a let of the name is what it holds
+((fn [reverse] (at (select {r: (reverse n) from: tr}) 'r)) neg) -- [-1 -2 -3]
+((fn [reverse] (at (select {r: (reverse n) from: tr by: g}) 'r)) neg) -- (list [-1 -3] [-2])
+((fn [reverse] (select {r: (reverse n) from: tr})) 5) !- type
+((fn [] (let reverse 5) (select {r: (reverse n) from: tr}))) !- type
+;; a column named like a builtin that a user rebound is the column
+(set tz (table [n zz2072] (list [1 2 3] [4 5 6])))
+(set zz2072 neg)
+(select {r: (zz2072 n) from: tz}) !- type

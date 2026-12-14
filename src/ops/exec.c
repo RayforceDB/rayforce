@@ -30,12 +30,12 @@
 #include "ops/cdfuse.h"     /* ray_cd_bounded_all: count distinct of an encoded scan */
 #include "lang/internal.h"  /* sym_domain_rep (sym-domain Phase 2) */
 #include "lang/format.h"    /* ray_type_name (error context) */
-#include "lang/env.h"       /* ray_env_query_scope_above: in over strings */
 #include "ops/rowsel.h"
 #include "store/enccol.h"
 #include "store/enceval.h"
 #include "store/encidx.h"   /* ray_enc_idx_kind_has_region */
 #include "table/table.h"
+#include "table/domain.h"   /* ray_sym_domain_find_few: in over a few literals */
 #include "ops/fused_group.h"
 #include "ops/idxop.h"
 #include "ops/agg_engine.h"   /* AGG_FIRSTN_MAX */
@@ -101,6 +101,27 @@ ray_t* materialize_mapcommon(ray_t* mc) {
 }
 
 /* Materialize first N rows of a MAPCOMMON column into a flat typed vector. */
+/* Rows [off, off+take) of a MAPCOMMON column's flat output `out` set to
+ * partition p's key (esz bytes in kdata): a store per row of the key's
+ * width, which the compiler turns into a fill, not a call per row. */
+static void mapcommon_fill_rows(char* out, int64_t off, int64_t take,
+                                const char* kdata, int64_t p, size_t esz) {
+    if (esz == 8) {
+        uint64_t v;
+        memcpy(&v, kdata + (size_t)p * 8, 8);
+        uint64_t* dst = (uint64_t*)(out + off * 8);
+        for (int64_t r = 0; r < take; r++) dst[r] = v;
+    } else if (esz == 4) {
+        uint32_t v;
+        memcpy(&v, kdata + (size_t)p * 4, 4);
+        uint32_t* dst = (uint32_t*)(out + off * 4);
+        for (int64_t r = 0; r < take; r++) dst[r] = v;
+    } else {
+        for (int64_t r = 0; r < take; r++)
+            memcpy(out + (off + r) * esz, kdata + (size_t)p * esz, esz);
+    }
+}
+
 ray_t* materialize_mapcommon_head(ray_t* mc, int64_t n) {
     ray_t** mc_ptrs = (ray_t**)ray_data(mc);
     ray_t* kv = mc_ptrs[0];
@@ -122,26 +143,14 @@ ray_t* materialize_mapcommon_head(ray_t* mc, int64_t n) {
     for (int64_t p = 0; p < n_parts && off < n; p++) {
         int64_t take = counts[p];
         if (take > n - off) take = n - off;
-        if (esz == 8) {
-            uint64_t v;
-            memcpy(&v, kdata + (size_t)p * 8, 8);
-            uint64_t* dst = (uint64_t*)(out + off * 8);
-            for (int64_t r = 0; r < take; r++) dst[r] = v;
-        } else if (esz == 4) {
-            uint32_t v;
-            memcpy(&v, kdata + (size_t)p * 4, 4);
-            uint32_t* dst = (uint32_t*)(out + off * 4);
-            for (int64_t r = 0; r < take; r++) dst[r] = v;
-        } else {
-            for (int64_t r = 0; r < take; r++)
-                memcpy(out + (off + r) * esz, kdata + (size_t)p * esz, esz);
-        }
+        mapcommon_fill_rows(out, off, take, kdata, p, esz);
         off += take;
     }
     return flat;
 }
 
-/* Materialize the rows `idx[0..n)` (ascending) of a MAPCOMMON column. */
+/* Materialize the rows `idx[0..n)` (ascending) of a MAPCOMMON column.
+ * Polls for a cancel once per RAY_CANCEL_ROWS rows and answers it. */
 ray_t* materialize_mapcommon_gather(ray_t* mc, const int64_t* idx, int64_t n) {
     ray_t** mc_ptrs = (ray_t**)ray_data(mc);
     ray_t* kv = mc_ptrs[0];
@@ -161,17 +170,25 @@ ray_t* materialize_mapcommon_gather(ray_t* mc, const int64_t* idx, int64_t n) {
     char* out = (char*)ray_data(flat);
     int64_t part_idx = 0;
     int64_t part_end = n_parts > 0 ? counts[0] : 0;
-    for (int64_t i = 0; i < n; i++) {
-        while (part_idx < n_parts - 1 && idx[i] >= part_end) {
-            part_idx++;
-            part_end += counts[part_idx];
+    for (int64_t b = 0; b < n; b += RAY_CANCEL_ROWS) {
+        if (ray_cancel_poll()) {
+            ray_release(flat);
+            return ray_error("cancel", "interrupted");
         }
-        memcpy(out + (size_t)i * esz, kdata + (size_t)part_idx * esz, esz);
+        int64_t e = n - b > RAY_CANCEL_ROWS ? b + RAY_CANCEL_ROWS : n;
+        for (int64_t i = b; i < e; i++) {
+            while (part_idx < n_parts - 1 && idx[i] >= part_end) {
+                part_idx++;
+                part_end += counts[part_idx];
+            }
+            memcpy(out + (size_t)i * esz, kdata + (size_t)part_idx * esz, esz);
+        }
     }
     return flat;
 }
 
-/* Materialize MAPCOMMON through a boolean filter predicate. */
+/* Materialize MAPCOMMON through a boolean filter predicate.  Polls for a
+ * cancel once per RAY_CANCEL_ROWS rows of the predicate and answers it. */
 ray_t* materialize_mapcommon_filter(ray_t* mc, ray_t* pred, int64_t pass_count) {
     ray_t** mc_ptrs = (ray_t**)ray_data(mc);
     ray_t* kv = mc_ptrs[0];
@@ -196,7 +213,15 @@ ray_t* materialize_mapcommon_filter(ray_t* mc, ray_t* pred, int64_t pass_count) 
 
     ray_morsel_t mp;
     ray_morsel_init(&mp, pred);
+    int64_t polled = 0;   /* the row of the last poll */
     while (ray_morsel_next(&mp)) {
+        if (row == 0 || row - polled >= RAY_CANCEL_ROWS) {
+            polled = row;
+            if (ray_cancel_poll()) {
+                ray_release(flat);
+                return ray_error("cancel", "interrupted");
+            }
+        }
         const uint8_t* bits = (const uint8_t*)mp.morsel_ptr;
         for (int64_t i = 0; i < mp.morsel_len; i++, row++) {
             while (part_idx < n_parts - 1 && row >= part_end) {
@@ -507,7 +532,15 @@ void partitioned_gather(ray_pool_t* pool, const int64_t* idx, int64_t n,
         .idx = idx, .hist = hist, .n_parts = n_parts,
         .n = n, .n_tasks = nw,
     };
+    uint64_t skips = ray_pool_skips(pool);
     ray_pool_dispatch_n(pool, pg_hist_fn, &hctx, nw);
+    /* A cancel that skipped a task of the histogram skips every pass after:
+     * no prefix over unwritten counts.  Only a skip of its own: a cancel
+     * that came after the histogram ran whole is seen by the route and
+     * block passes, which skip and count, so the caller's own skip mark
+     * (sort_table_by_keys) sees it; leaving on the flag alone handed the
+     * caller unwritten columns with nothing counted. */
+    if (ray_pool_skipped(pool, skips)) goto out;
 
     /* Pass 2: prefix sum → per-task scatter offsets + partition boundaries */
     int64_t running = 0;
@@ -535,6 +568,7 @@ void partitioned_gather(ray_pool_t* pool, const int64_t* idx, int64_t n,
     };
     ray_pool_dispatch_n(pool, pg_block_fn, &bctx, (uint32_t)n_parts);
 
+out:
     scratch_free(hist_hdr);
     scratch_free(off_hdr);
     scratch_free(rdest_hdr);
@@ -1109,14 +1143,16 @@ static in_ctx_status_t in_build_ctx_core(ray_t* atom, int8_t ct, bool may_null,
      * span_eval: milliseconds as nanoseconds, a TIMESTAMP by its time of
      * day), not by payload: ray_in_fn answers that pair (#1319). */
     if (in_span_point_pair(ct, st)) return IN_CTX_UNSUPPORTED;
-    /* A temporal value equals only its own type: atom_eq — and so the
-     * hashset behind find/except and the null-bearing `in` — never matches
-     * a DATE to an int or to a TIMESTAMP.  Comparing raw payloads here
-     * matched day 0 to 0i, and a DATE's day count to a TIMESTAMP's
-     * nanoseconds.  Empty probe, exactly like SYM vs non-SYM below. */
+    /* A DATE, TIME or TIMESTAMP meets another of those types by the instant
+     * it holds, as == compares them: the set's values are re-expressed in
+     * the column's units below (temporal_recast), a value no cell of the
+     * column's type can hold dropped.  Against any other type a temporal
+     * value equals nothing: comparing raw payloads matched day 0 to 0i.
+     * Empty probe, exactly like SYM vs non-SYM below. */
+    bool temporal_set = temporal_cross(ct, st);
     #define IS_TEMPORAL(t) \
         ((t) == RAY_DATE || (t) == RAY_TIME || (t) == RAY_TIMESTAMP)
-    if ((IS_TEMPORAL(ct) || IS_TEMPORAL(st)) && ct != st)
+    if ((IS_TEMPORAL(ct) || IS_TEMPORAL(st)) && ct != st && !temporal_set)
         set_len = 0;
     #undef IS_TEMPORAL
 
@@ -1186,6 +1222,34 @@ static in_ctx_status_t in_build_ctx_core(ray_t* atom, int8_t ct, bool may_null,
         } else if (set_len > 0) {
             sv_len = in_set_widen_f64(svf, set, st, set_len, set_has_nulls);
         }
+    } else if (sym_of_str && set_len <= RAY_SYM_FIND_FEW) {
+        /* A few strings: found in the column's domain together, by one
+         * pass over its records when it has no reverse index yet
+         * (ray_sym_domain_find_few) instead of building one. */
+        struct ray_sym_domain_s* cd = (!atom && dom) ? dom : ray_sym_runtime_domain();
+        const char* fs[RAY_SYM_FIND_FEW];
+        size_t fl[RAY_SYM_FIND_FEW];
+        int64_t fp[RAY_SYM_FIND_FEW];
+        int64_t nf = 0;
+        for (int64_t i = 0; i < set_len; i++) {
+            size_t l = 0;
+            const char* p;
+            if (ray_is_atom(set)) { p = ray_str_ptr(set); l = ray_str_len(set); }
+            else p = ray_str_vec_get(set, i, &l);
+            if (!p) continue;
+            if (l == 0) {                          /* "": the null symbol */
+                if (!null_in) svi[sv_len++] = 0;   /* raw id 0, for the LUT */
+                null_in = true;
+                continue;
+            }
+            fs[nf] = p; fl[nf++] = l;
+        }
+        if (!ray_sym_domain_find_few(cd, nf, fs, fl, fp)) {
+            if (sv_hdr) ray_free(sv_hdr);
+            return IN_CTX_OOM;
+        }
+        for (int64_t i = 0; i < nf; i++)
+            if (fp[i] >= 0) svi[sv_len++] = fp[i];   /* absent: matches nothing */
     } else if (sym_of_str) {
         struct ray_sym_domain_s* cd = (!atom && dom) ? dom : ray_sym_runtime_domain();
         for (int64_t i = 0; i < set_len; i++) {
@@ -1212,16 +1276,44 @@ static in_ctx_status_t in_build_ctx_core(ray_t* atom, int8_t ct, bool may_null,
             if (!RAY_ATOM_IS_NULL(set)) {
                 if (in_col_dom) {
                     ray_t* s = ray_sym_domain_str(in_set_dom, set->i64);
-                    int64_t xid = s ? ray_sym_domain_find(in_col_dom,
+                    int64_t xid = s ? ray_sym_domain_find_one(in_col_dom,
                                           ray_str_ptr(s), ray_str_len(s)) : -1;
                     if (xid >= 0) { svi[0] = xid; sv_len = 1; }
+                } else if (RAY_UNLIKELY(temporal_set)) {
+                    int64_t v = st == RAY_TIMESTAMP ? set->i64 : (int64_t)set->i32;
+                    sv_len = temporal_recast(st, v, ct, &svi[0]) ? 1 : 0;
                 } else {
                     svi[0] = in_atom_i64(set); sv_len = 1;
                 }
             }
         } else if (set_len > 0) {
             sv_len = in_set_widen_i64(svi, set, st, set_len, set_has_nulls);
-            if (in_col_dom) {
+            if (RAY_UNLIKELY(temporal_set)) {
+                int64_t nv = sv_len;
+                sv_len = 0;
+                for (int64_t i = 0; i < nv; i++)
+                    if (temporal_recast(st, svi[i], ct, &svi[sv_len])) sv_len++;
+            }
+            if (in_col_dom && sv_len <= RAY_SYM_FIND_FEW) {
+                /* cross-domain, a few symbols: found in the column's
+                 * domain together (ray_sym_domain_find_few) */
+                const char* fs[RAY_SYM_FIND_FEW];
+                size_t fl[RAY_SYM_FIND_FEW];
+                int64_t fp[RAY_SYM_FIND_FEW];
+                for (int64_t i = 0; i < sv_len; i++) {
+                    ray_t* s = ray_sym_domain_str(in_set_dom, svi[i]);
+                    fs[i] = s ? ray_str_ptr(s) : NULL;
+                    fl[i] = s ? ray_str_len(s) : 0;
+                }
+                if (!ray_sym_domain_find_few(in_col_dom, sv_len, fs, fl, fp)) {
+                    if (sv_hdr) ray_free(sv_hdr);
+                    return IN_CTX_OOM;
+                }
+                int64_t nv = sv_len;
+                sv_len = 0;
+                for (int64_t i = 0; i < nv; i++)
+                    if (fp[i] >= 0) svi[sv_len++] = fp[i];   /* absent: matches nothing */
+            } else if (in_col_dom) {
                 /* cross-domain: re-express in the column's domain */
                 int64_t nv = sv_len;
                 sv_len = 0;
@@ -1404,13 +1496,6 @@ ray_t* ray_in_vec_exec(ray_t* col, ray_t* set, bool negate) {
         ray_release(nc);
         return r;
     }
-    /* A string set reads as symbols against a SYM column inside a query
-     * only (in_build_ctx_core); the bare `in` compares a symbol with a
-     * string as different values and answers no match: its own path. */
-    if (set && !RAY_IS_ERR(set) && (set->type == RAY_STR || set->type == -RAY_STR) &&
-        col && (ray_is_atom(col) ? col->type == -RAY_SYM : col->type == RAY_SYM) &&
-        !ray_env_query_scope_above(0))
-        return NULL;
     int64_t col_len = ray_is_atom(col) ? 1 : col->len;
     if (col_len == 0) {
         ray_t* out = ray_vec_new(RAY_BOOL, 0);
@@ -1558,9 +1643,15 @@ static ray_t* exec_in_general_fallback(ray_t* col, ray_t* set, bool negate,
             for (int64_t i = 0; i < r->len; i++) b[i] = (uint8_t)!b[i];
 
         /* Mask after inversion: null rows must remain false for both IN and
-         * NOT_IN, while the underlying membership helper may match null. */
+         * NOT_IN, while the underlying membership helper may match null.
+         * A string's "" is a value here, as for the bare `in` and for ==:
+         * its rows keep the helper's answer.  A "" atom against a column of
+         * another type is that column's null, a member of neither. */
         if (ray_is_atom(col)) {
-            if (RAY_ATOM_IS_NULL(col)) b[0] = 0;
+            int8_t sb = RAY_IS_PARTED(set->type) ? (int8_t)RAY_PARTED_BASETYPE(set->type) : set->type;
+            if (RAY_ATOM_IS_NULL(col) && !(col->type == -RAY_STR && sb == RAY_STR)) b[0] = 0;
+        } else if (input->type == RAY_STR) {
+            /* no null rows to mask */
         } else if (input->type == RAY_GUID) {
             /* GUID nulls are all-zero cells; older table construction paths
              * may omit HAS_NULLS even though the sentinel is present. */
@@ -3063,7 +3154,7 @@ static bool idx_parted_needles_nonnull(const idx_parted_key_t* k) {
  * when the segment holds no such symbol. */
 static int64_t idx_parted_sym_key(struct ray_sym_domain_s* dom, int64_t key) {
     ray_t* s = dom ? ray_sym_str(key) : NULL;
-    return s ? ray_sym_domain_find(dom, ray_str_ptr(s), ray_str_len(s)) : -1;
+    return s ? ray_sym_domain_find_one(dom, ray_str_ptr(s), ray_str_len(s)) : -1;
 }
 
 /* The rows a selection over n rows keeps, + base, appended at ids[*m]. */
@@ -3540,9 +3631,12 @@ done:
 }
 
 /* True when every leaf of the op tree under `id` is a constant or, with
- * `reduced`, sits under a reduction. */
-static bool op_tree_leaves(ray_graph_t* g, uint32_t id, bool reduced, bool atoms_only, int depth) {
-    if (id >= g->node_count || depth > 64) return false;
+ * `reduced`, sits under a reduction.  *below: the levels under `id`, when
+ * true. */
+static bool op_tree_leaves_at(ray_graph_t* g, uint32_t id, bool reduced, bool atoms_only, int depth,
+                              ray_dag_walk_t* w, int* below) {
+    *below = 0;
+    if (id >= g->node_count || depth > RAY_DAG_WALK_DEPTH) return false;
     ray_op_t* n = &g->nodes[id];
     switch (n->opcode) {
     case OP_CONST: {
@@ -3559,20 +3653,40 @@ static bool op_tree_leaves(ray_graph_t* g, uint32_t id, bool reduced, bool atoms
     default: break;
     }
     if (n->arity == 0) return false;
-    for (uint32_t i = 0; i < n->arity && i < 2; i++)
-        if (!op_tree_leaves(g, n->in_id[i], reduced, atoms_only, depth + 1)) return false;
+    uint8_t* room = ray_dag_walk_room(w, g);
+    if (room && id < w->n && room[id]) {
+        *below = room[id] - 1;
+        return depth + *below <= RAY_DAG_WALK_DEPTH;
+    }
+    int b, most = 0;
+    #define LEAVES_OF(in) do {                                                            \
+        if (!op_tree_leaves_at(g, (in), reduced, atoms_only, depth + 1, w, &b)) return false; \
+        if (b + 1 > most) most = b + 1;                                                   \
+    } while (0)
+    for (uint32_t i = 0; i < n->arity && i < 2; i++) LEAVES_OF(n->in_id[i]);
     if (n->opcode == OP_IF) {           /* the else branch rides in the ext */
         ray_op_ext_t* x = find_ext(g, id);
-        if (!x || !op_tree_leaves(g, x->third_in, reduced, atoms_only, depth + 1)) return false;
+        if (!x) return false;
+        LEAVES_OF(x->third_in);
     }
     if (n->opcode == OP_CONCAT) {
         ray_op_ext_t* x = find_ext(g, id);
         if (!x) return false;
         uint32_t* extra = (uint32_t*)(x + 1);
-        for (int64_t i = 2; i < x->sym; i++)
-            if (!op_tree_leaves(g, extra[i - 2], reduced, atoms_only, depth + 1)) return false;
+        for (int64_t i = 2; i < x->sym; i++) LEAVES_OF(extra[i - 2]);
     }
+    #undef LEAVES_OF
+    if (w->room && id < w->n) w->room[id] = (uint8_t)(most + 1);
+    *below = most;
     return true;
+}
+
+static bool op_tree_leaves(ray_graph_t* g, uint32_t id, bool reduced, bool atoms_only) {
+    ray_dag_walk_t w = {0};
+    int below;
+    bool all = op_tree_leaves_at(g, id, reduced, atoms_only, 0, &w, &below);
+    if (w.hdr) scratch_free(w.hdr);
+    return all;
 }
 
 /* True when the op tree under `id` carries none of the input's rows: every
@@ -3580,18 +3694,23 @@ static bool op_tree_leaves(ray_graph_t* g, uint32_t id, bool reduced, bool atoms
  * column (`(+ (sum x) 0)`) from a one-row one, which the column lengths
  * cannot on a one-row table (#675). */
 bool op_tree_is_scalar(ray_graph_t* g, uint32_t id) {
-    return op_tree_leaves(g, id, true, false, 0);
+    return op_tree_leaves(g, id, true, false);
 }
 
 /* As above, but vector constants do not count as scalar atoms. */
 bool op_tree_is_atom(ray_graph_t* g, uint32_t id) {
-    return op_tree_leaves(g, id, true, true, 0);
+    return op_tree_leaves(g, id, true, true);
 }
 
 /* True when the op tree under `id` reads no column at all, not even under a
  * reduction: a literal, or an expression over literals. */
 static bool op_tree_is_const(ray_graph_t* g, uint32_t id) {
-    return op_tree_leaves(g, id, false, false, 0);
+    return op_tree_leaves(g, id, false, false);
+}
+
+/* As op_tree_is_const, but vector constants do not count: one value. */
+bool op_tree_is_const_atom(ray_graph_t* g, uint32_t id) {
+    return op_tree_leaves(g, id, false, true);
 }
 
 /* The rows ids[0..n) (ascending, distinct rows of g->table) that the filter
@@ -4322,8 +4441,42 @@ void ray_exec_memo_seed(ray_graph_t* g, const ray_exec_memo_save_t* outer, ray_o
     scratch_free(vhdr);
 }
 
+/* The rows a shared node raised over, for if_none_over: the selection,
+ * or every row. */
+#define IF_ALL_ROWS ((ray_t*)(uintptr_t)1)
+#define IF_OVER(sel) ((sel) ? (sel) : IF_ALL_ROWS)
+static void if_none_mark(ray_graph_t* g, uint32_t id, ray_t* outer, ray_t* err) {
+    ray_t* old = g->if_none_over[id];
+    if (old == IF_OVER(outer)) return;
+    if (outer) ray_retain(outer);
+    if (old && old != IF_ALL_ROWS) ray_release(old);
+    g->if_none_over[id] = IF_OVER(outer);
+    const char* msg = ray_err_msg(err);
+    ray_sys_free(g->if_none_msg[id]);
+    g->if_none_msg[id] = msg && *msg ? ray_sys_strdup(msg) : NULL;
+    g->if_none_code[id] = ray_err_code(err);
+}
+/* The error a shared node raised over these rows, again. */
+static ray_t* if_none_raise(ray_graph_t* g, uint32_t id) {
+    const char* msg = g->if_none_msg[id];
+    return msg ? ray_error(g->if_none_code[id], "%s", msg) : ray_error(g->if_none_code[id], NULL);
+}
+static void if_none_free(ray_graph_t* g) {
+    for (uint32_t i = 0; i < g->memo_n; i++) {
+        if (g->if_none_vals[i]) ray_release(g->if_none_vals[i]);
+        ray_t* o = g->if_none_over[i];
+        if (o && o != IF_ALL_ROWS) ray_release(o);
+        ray_sys_free(g->if_none_msg[i]);
+    }
+    ray_sys_free(g->if_none_vals);   /* the other three in the same block */
+    g->if_none_vals = NULL; g->if_none_over = NULL;
+    g->if_none_code = NULL; g->if_none_msg = NULL;
+}
+
 static void exec_memo_end(ray_graph_t* g) {
     if (!g || !g->memo_uses) return;
+    if (g->if_taint) ray_if_taint_free(g);
+    if (g->if_none_vals) if_none_free(g);
     for (uint32_t i = 0; i < g->memo_n; i++)
         if (g->memo_vals[i]) ray_release(g->memo_vals[i]);
     scratch_free(g->memo_hdr);
@@ -4339,8 +4492,16 @@ static void exec_memo_end(ray_graph_t* g) {
 void ray_exec_memo_push(ray_graph_t* g, ray_op_t* root, ray_exec_memo_save_t* save) {
     save->vals = g->memo_vals; save->uses = g->memo_uses; save->n = g->memo_n;
     save->hdr = g->memo_hdr; save->table = g->memo_table;
+    save->taint = g->if_taint; save->taint_hdr = g->if_taint_hdr; save->nrec = g->if_nrec;
+    save->none_vals = g->if_none_vals; save->none_over = g->if_none_over;
+    save->none_code = g->if_none_code; save->none_msg = g->if_none_msg;
+    save->try_outer = g->if_try_outer;
     g->memo_vals = NULL; g->memo_uses = NULL; g->memo_n = 0; g->memo_hdr = NULL;
     g->memo_table = NULL;
+    g->if_taint = NULL; g->if_taint_hdr = NULL;
+    g->if_none_vals = NULL; g->if_none_over = NULL; g->if_try_outer = false;
+    g->if_none_code = NULL; g->if_none_msg = NULL;
+    g->if_sub++;
     (void)exec_memo_begin(g, root);
 }
 
@@ -4348,6 +4509,66 @@ void ray_exec_memo_pop(ray_graph_t* g, const ray_exec_memo_save_t* save) {
     exec_memo_end(g);
     g->memo_vals = save->vals; g->memo_uses = save->uses; g->memo_n = save->n;
     g->memo_hdr = save->hdr; g->memo_table = save->table;
+    g->if_taint = save->taint; g->if_taint_hdr = save->taint_hdr;
+    g->if_none_vals = save->none_vals; g->if_none_over = save->none_over;
+    g->if_none_code = save->none_code; g->if_none_msg = save->none_msg;
+    g->if_try_outer = save->try_outer;
+    /* a stand-in made over the sub-evaluation's rows: the rows of the
+     * shared values being made from it are not told */
+    if (RAY_UNLIKELY(g->if_nrec != save->nrec)) ray_if_recs_opaque(g, save->nrec);
+    /* none set aside under it: no value is made under a memo */
+    if (--g->if_sub == 0 && !g->memo_uses && g->if_nrec) ray_if_recs_free(g);
+}
+
+/* A shared node first reached in an untaken arm, under the arm's selection
+ * of no rows (pivot.c, exec_if_untaken), is made over the rows its other
+ * consumers read and kept for them, as when one of them comes first: a
+ * value made over no rows would be handed to them (#2373).  One that
+ * raises over those rows (an xbar's zero bucket the arm does not take) is
+ * made over no rows for the arm alone and kept for no one: a consumer that
+ * reads it over the rows raises, as the direct evaluation does. */
+__attribute__((noinline, cold))
+static ray_t* exec_shared_untaken(ray_graph_t* g, ray_op_t* op) {
+    uint32_t id = op->id;
+    if (!g->if_none_vals) {   /* zero-filled; none: made as often as read */
+        g->if_none_vals = ray_sys_alloc((size_t)g->memo_n * 4 * sizeof(void*));
+        if (g->if_none_vals) {
+            g->if_none_over = g->if_none_vals + g->memo_n;
+            g->if_none_code = (const char**)(g->if_none_vals + 2 * (size_t)g->memo_n);
+            g->if_none_msg = (char**)(g->if_none_vals + 3 * (size_t)g->memo_n);
+        }
+    }
+    bool keep = g->if_none_vals != NULL;
+    ray_t* none = g->if_none_sel;
+    ray_t* outer = g->if_none_outer;
+    bool refused = g->if_refused;
+    if (!keep || g->if_none_over[id] != IF_OVER(outer)) {
+        bool tried = g->if_try_outer;
+        g->if_none_sel = NULL;
+        g->if_try_outer = true;   /* a shared node that raises is marked (exec_node) */
+        /* the node's own ref of it: a FILTER in it releases the selection
+         * it replaces, and the one it installs is its own */
+        if (outer) ray_retain(outer);
+        g->selection = outer;
+        ray_t* v = exec_node(g, op);
+        if (g->selection != outer) { if (g->selection) ray_release(g->selection); }
+        else if (outer) ray_release(outer);
+        g->selection = none;
+        g->if_none_sel = none;
+        g->if_try_outer = tried;
+        if (v && !RAY_IS_ERR(v)) return v;
+        if (keep && v) if_none_mark(g, id, outer, v);
+        if (v) ray_error_free(v);
+    }
+    /* raised over these rows: its value over no rows */
+    if (keep && g->if_none_vals[id]) { ray_retain(g->if_none_vals[id]); return g->if_none_vals[id]; }
+    g->if_refused = refused;   /* the evaluation below says its own */
+    uint32_t uses = g->memo_uses[id];
+    g->memo_uses[id] = 1;   /* not in the memo: a reader over the rows raises */
+    ray_t* v = exec_node(g, op);
+    g->memo_uses[id] = uses;
+    if (keep && v && !RAY_IS_ERR(v) && !ray_is_lazy(v)) { ray_retain(v); g->if_none_vals[id] = v; }
+    return v;
 }
 
 /* Row filters being executed on this thread, the outermost first. */
@@ -4355,6 +4576,8 @@ static RAY_TLS int tl_filter_depth;
 
 ray_t* exec_node(ray_graph_t* g, ray_op_t* op) {
     if (!op) return ray_error("nyi", "execute: no plan node");
+    /* on an ample stack the planner stops first */
+    if (RAY_UNLIKELY(!ray_stack_ample() && ray_stack_short())) return ray_error("limit", "execute: plan nested too deep for this thread's stack");
 
     /* Shared node already computed: hand out a ref (the memo's own ref goes
      * at exec_memo_end). */
@@ -4369,6 +4592,23 @@ ray_t* exec_node(ray_graph_t* g, ray_op_t* op) {
         return v;
     }
     bool memo_shared = memo_on && g->memo_uses[op->id] > 1;
+    if (memo_shared && RAY_UNLIKELY((g->if_nrec != 0) | (g->if_none_sel != NULL) | g->if_try_outer)) {
+        if (g->if_none_sel && g->selection == g->if_none_sel) return exec_shared_untaken(g, op);
+        /* raised over the rows an untaken arm tries: the same error, not
+         * made again for each reader */
+        if (g->if_try_outer && g->if_none_vals &&
+            g->if_none_over[op->id] == IF_OVER(g->if_none_outer))
+            return if_none_raise(g, op->id);
+        if (g->if_nrec != 0) {
+            /* An `if` has had a stand-in (#2268): a value kept with rows
+             * made from one is checked against this consumer's reach; the
+             * stand-ins added from here on are in the value, their count
+             * so far kept, marked, in its count of consumers (read only as
+             * more than one from here). */
+            if (g->if_taint && g->if_taint[op->id].val) return ray_if_taint_hit(g, op);
+            g->memo_uses[op->id] = 0x80000000u | g->if_nrec;
+        }
+    }
 
     /* Per-op cancellation checkpoint. Long fused pipelines iterate
      * exec_node many times; this catches Ctrl-C between operators
@@ -4421,13 +4661,20 @@ ray_t* exec_node(ray_graph_t* g, ray_op_t* op) {
             _prof_result->type == RAY_TABLE ? ray_table_nrows(_prof_result) : 0);
 
     /* First consumer of a shared node: keep a ref for the others (a lazy
-     * value is not kept — materialising it is the consumer's business). */
+     * value is not kept — materialising it is the consumer's business).
+     * One made while an `if` had a stand-in is kept with the rows made
+     * from it, or not at all (ray_if_keep). */
     if (memo_shared && _prof_result && !RAY_IS_ERR(_prof_result) &&
         !ray_is_lazy(_prof_result) && g->memo_uses && g->table == g->memo_table &&
         !g->memo_vals[op->id]) {
-        ray_retain(_prof_result);
-        g->memo_vals[op->id] = _prof_result;
-    }
+        if (RAY_UNLIKELY(g->if_nrec != 0)) ray_if_keep(g, op, _prof_result);
+        else {
+            ray_retain(_prof_result);
+            g->memo_vals[op->id] = _prof_result;
+        }
+    } else if (memo_shared && RAY_UNLIKELY(g->if_try_outer) && g->if_none_vals &&
+               _prof_result && RAY_IS_ERR(_prof_result))
+        if_none_mark(g, op->id, g->if_none_outer, _prof_result);   /* raised over an untaken arm's rows */
 
     if (profiling) {
         ray_prof_span_t* ep = ray_profile_span_end(oname);
@@ -4831,6 +5078,24 @@ static ray_t* exec_node_all_rows(ray_graph_t* g, ray_op_t* child) {
     return v;
 }
 
+/* The set of an in / not-in under a where:.  One whose values are the rows
+ * (ray_op_rows_aligned: one value per row of the query's table) is the rows
+ * the selection keeps, as the output's other reads see them; the column side
+ * stays whole, its rows gathered with the output.  Any other set (globals and
+ * literals, an aggregate of the rows, however computed, of any length) is
+ * the same whatever the where: keeps, and is returned as it is.  Consumes
+ * `set`.  Out of line: exec_node_inner keeps its code. */
+static __attribute__((noinline)) ray_t* exec_in_set_kept(ray_graph_t* g, ray_op_t* set_op, ray_t* set) {
+    if (set->len != ray_rowsel_meta(g->selection)->nrows || !ray_op_rows_aligned(g, set_op))
+        return set;
+    ray_t* ix = ray_rowsel_to_indices(g->selection);
+    if (!ix) { ray_release(set); return ray_error("oom", NULL); }
+    ray_t* kept = gather_by_idx(set, (int64_t*)ray_data(ix), ray_rowsel_meta(g->selection)->total_pass);
+    ray_release(ix);
+    ray_release(set);
+    return kept;
+}
+
 static void exec_filt_keep(const int64_t** keep, int* keep_n);
 /* `tbl` narrowed to the keep-set's columns (each retained), for a head over
  * a filter whose select gathers only those (#1691); NULL keeps every column. */
@@ -4889,8 +5154,14 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
         case OP_IN: case OP_NOT_IN: {
             ray_t* col = exec_node(g, op_child(g, op, 0));
             if (!col || RAY_IS_ERR(col)) return col;
-            ray_t* set = exec_node(g, op_child(g, op, 1));
+            ray_op_t* set_op = op_child(g, op, 1);
+            ray_t* set = exec_node(g, set_op);
             if (!set || RAY_IS_ERR(set)) { ray_release(col); return set; }
+            /* A set read from the rows, under a where: the rows it keeps */
+            if (g->selection && ray_is_vec(set)) {
+                set = exec_in_set_kept(g, set_op, set);
+                if (!set || RAY_IS_ERR(set)) { ray_release(col); return set ? set : ray_error("oom", NULL); }
+            }
             ray_t* nc = in_atom_norm(col);
             if (nc) {
                 ray_release(col);
@@ -5072,6 +5343,8 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
         case OP_ASC: {
             ray_t* input = exec_node_all_rows(g, op_child(g, op, 0));
             if (!input || RAY_IS_ERR(input)) return input;
+            /* one value (an aggregate's): itself, as the builtin gives (#2117) */
+            if (ray_is_atom(input)) return input;
             if (!ray_is_vec(input)) {
                 ray_release(input);
                 return ray_error("type", "OP_ASC expects a vector input");
@@ -5084,6 +5357,8 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
         case OP_DESC: {
             ray_t* input = exec_node_all_rows(g, op_child(g, op, 0));
             if (!input || RAY_IS_ERR(input)) return input;
+            /* one value (an aggregate's): itself, as the builtin gives (#2117) */
+            if (ray_is_atom(input)) return input;
             if (!ray_is_vec(input)) {
                 ray_release(input);
                 return ray_error("type", "OP_DESC expects a vector input");
@@ -5096,6 +5371,8 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
         case OP_REVERSE: {
             ray_t* input = exec_node_all_rows(g, op_child(g, op, 0));
             if (!input || RAY_IS_ERR(input)) return input;
+            /* one value (an aggregate's): itself, as the builtin gives (#2117) */
+            if (ray_is_atom(input)) return input;
             if (!ray_is_vec(input)) {
                 ray_release(input);
                 return ray_error("type", "OP_REVERSE expects a vector input");
@@ -5112,7 +5389,9 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
         case OP_MCOUNT: case OP_MVAR: case OP_MDEV: {
             ray_t* input = exec_node_all_rows(g, op_child(g, op, 0));
             if (!input || RAY_IS_ERR(input)) return input;
-            if (!ray_is_vec(input)) {
+            /* lag and lead move a LIST's cells too (#2175) */
+            if (!ray_is_vec(input) &&
+                !(input->type == RAY_LIST && (op->opcode == OP_LAG || op->opcode == OP_LEAD))) {
                 ray_release(input);
                 return ray_error("type", "%s expects a vector input", ray_opcode_name(op->opcode));
             }
@@ -5136,6 +5415,18 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                     break;
                 }
             }
+#ifdef DEBUG
+            /* ray_lazy_append refuses a step by this type before the run
+             * (#2064): it must be the type the run gives, whatever the
+             * length (#2067). */
+            if (result && !RAY_IS_ERR(result) && op->opcode != OP_MCOUNT)
+                assert(result->type == ray_ts_result_type(op->opcode, input->type));
+            /* and what was recorded on the step: its type when appended,
+             * minus its input's type when a call started it */
+            if (result && !RAY_IS_ERR(result) && (op->flags & OP_FLAG_RUN_TYPE))
+                assert(OP_RUN_TYPE(op) > 0 ? result->type == OP_RUN_TYPE(op)
+                                           : input->type == -OP_RUN_TYPE(op));
+#endif
             ray_release(input);
             return result;
         }
@@ -5264,7 +5555,7 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                             else if (pcol) dom = ray_sym_vec_domain(pcol);
                         }
                         ray_t* ps = dom ? ray_sym_str(pk) : NULL;
-                        if (ps && ray_sym_domain_find(dom, ray_str_ptr(ps), ray_str_len(ps)) < 0) {
+                        if (ps && ray_sym_domain_find_one(dom, ray_str_ptr(ps), ray_str_len(ps)) < 0) {
                             ray_t* empty = ray_index_empty_rowsel(ray_table_nrows(input));
                             if (empty) { g->selection = empty; return input; }
                         }
@@ -5298,7 +5589,7 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                     if (fm.type == RAY_SYM) {      /* global intern id -> the column's domain id */
                         ray_enccol_t* he = ray_enccol_of(fm.enc);
                         ray_t* hs = he && he->dom ? ray_sym_str(key_i) : NULL;
-                        hk = hs ? ray_sym_domain_find(he->dom, ray_str_ptr(hs), ray_str_len(hs)) : -1;
+                        hk = hs ? ray_sym_domain_find_one(he->dom, ray_str_ptr(hs), ray_str_len(hs)) : -1;
                         hk_ok = hk > 0;
                     }
                     if (hk_ok) {
@@ -5380,8 +5671,8 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                         if (col->type == RAY_SYM) {
                             ray_t* cs = ray_sym_str(key_i);
                             int64_t dom_id = cs
-                                ? ray_sym_domain_find(ray_sym_vec_domain(col),
-                                                      ray_str_ptr(cs), ray_str_len(cs))
+                                ? ray_sym_domain_find_one(ray_sym_vec_domain(col),
+                                                          ray_str_ptr(cs), ray_str_len(cs))
                                 : -1;
                             if (dom_id < 0) {
                                 /* Symbol absent from this column's domain → no rows. */
@@ -5570,9 +5861,9 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                         if (eq_col->type == RAY_SYM) {
                             ray_t* cs = ray_sym_str(eq_key);
                             int64_t dom_id = cs
-                                ? ray_sym_domain_find(ray_sym_vec_domain(eq_col),
-                                                      ray_str_ptr(cs),
-                                                      ray_str_len(cs))
+                                ? ray_sym_domain_find_one(ray_sym_vec_domain(eq_col),
+                                                          ray_str_ptr(cs),
+                                                          ray_str_len(cs))
                                 : -1;
                             if (dom_id < 0) absent = true;
                             else probe = dom_id;
@@ -6360,8 +6651,49 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                 ray_t* result = ray_table_new(ncols);
                 if (!result || RAY_IS_ERR(result)) { ray_release(input); return result ? result : ray_error("oom", NULL); }
                 for (int64_t c = 0; c < ncols && !RAY_IS_ERR(result); c++) {
-                    ray_t* col = ray_table_col_idx(input, c);
                     int64_t name_id = ray_table_col_name(input, c);
+                    /* an encoded column, single file or parted: only the
+                     * vectors the first n rows lie in are read, not the
+                     * column decoded whole (#2273), unless a decode of it
+                     * is already kept, which is copied from as before.  Up
+                     * to one cancel block, polled once; a longer take is
+                     * copied below, polling per block (#1983). */
+                    ray_t* sl = ray_table_slot_idx(input, c);
+                    ray_t* enc = sl && sl->type == RAY_ENCCOL && n >= 0 && n <= RAY_CANCEL_ROWS &&
+                                 !ray_enccol_decoded_peek(sl)
+                               ? ray_col_gather_slot(sl) : NULL;
+                    if (enc && ray_cancel_poll()) {
+                        ray_release(result); ray_release(input);
+                        return ray_error("cancel", "interrupted");
+                    }
+                    /* the rows read are kept with the column (at most
+                     * 65,536 of them, 64 vectors): a take of as many is
+                     * that vector, and a shorter one copies from it, as
+                     * from a kept decode */
+                    ray_t* kept = enc ? ray_enccol_head_get(enc, n) : NULL;
+                    /* rows past the bound read the column as a whole
+                     * decode, kept and trimmed as it always was, so the
+                     * takes after it copy from that */
+                    if (enc && !kept && ray_enccol_head_fits(enc, n)) {
+                        /* the estimate is not the only guard: the texts
+                         * copied stop at the bound, and the take then
+                         * reads as past it */
+                        bool over = false;
+                        ray_t* ge = ray_col_gather_head(enc, n, RAY_ENCCOL_HEAD_BYTES, &over, &kept);
+                        if (over) ray_enccol_head_refuse(enc, n);
+                        else if (ge || !kept) {
+                            ray_release(result); ray_release(input);
+                            return ge ? ge : ray_error("oom", NULL);
+                        }
+                        else ray_enccol_head_put(enc, kept);
+                    }
+                    if (kept && kept->len == n) {
+                        result = ray_table_add_col(result, name_id, kept);
+                        ray_release(kept);
+                        continue;
+                    }
+                    /* a plain slot is the column itself, as ray_table_col_idx gives */
+                    ray_t* col = kept ? kept : sl && sl->type != RAY_ENCCOL ? sl : ray_table_col_idx(input, c);
                     if (col && RAY_IS_ERR(col)) {
                         ray_release(result);
                         ray_release(input);
@@ -6434,6 +6766,7 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                         ray_release(head_vec);
                     } else if (col->type == RAY_LIST) {
                         ray_t* lcol = list_slice_retain(col, 0, n);
+                        if (kept) ray_release(kept);
                         if (!lcol || RAY_IS_ERR(lcol)) {
                             ray_release(result); ray_release(input);
                             return lcol ? lcol : ray_error("oom", NULL);
@@ -6448,7 +6781,15 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                             head_vec->len = n;
                             memcpy(ray_data(head_vec), ray_data(col),
                                    (size_t)n * esz);
-                            col_propagate_nulls_range(head_vec, 0, col, 0, n);
+                            if (col != kept) col_propagate_nulls_range(head_vec, 0, col, 0, n);
+                            else if (ray_vec_may_have_nulls(col)) {
+                                /* the same nulls, by the raw sentinel test:
+                                 * the kept rows are never a slice */
+                                const void* kd = ray_data(col);
+                                for (int64_t r = 0; r < n; r++)
+                                    if (ray_raw_is_null(col->type, col->attrs, kd, r))
+                                        ray_vec_set_null(head_vec, r, true);
+                            }
                             /* raw SYM cell-id copy — adopt the source's
                              * dictionary (sym-domain Phase 2) */
                             if (col->type == RAY_SYM)
@@ -6458,6 +6799,7 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                             if (col->type == RAY_STR)
                                 col_propagate_str_pool(head_vec, col);
                         }
+                        if (kept) ray_release(kept);
                         if (!head_vec || RAY_IS_ERR(head_vec)) {
                             ray_release(result); ray_release(input);
                             return head_vec ? head_vec : ray_error("oom", NULL);
@@ -6542,8 +6884,7 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                                 int64_t take = counts[p];
                                 if (take > remaining) take = remaining;
                                 dst -= take;
-                                for (int64_t r = 0; r < take; r++)
-                                    memcpy(out + (dst + r) * esz, kdata + (size_t)p * esz, esz);
+                                mapcommon_fill_rows(out, dst, take, kdata, p, esz);
                                 remaining -= take;
                             }
                         }
@@ -6597,6 +6938,10 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                                     ray_sym_vec_adopt_domain(tail_vec,
                                                              sym_domain_rep(col));
                             }
+                        }
+                        if (!tail_vec || RAY_IS_ERR(tail_vec)) {
+                            ray_release(result); ray_release(input);
+                            return tail_vec ? tail_vec : ray_error("oom", NULL);
                         }
                         result = ray_table_add_col(result, name_id, tail_vec);
                         ray_release(tail_vec);
@@ -7148,6 +7493,55 @@ ray_t* ray_result_merge(ray_t* accum, ray_t* partial) {
                      ray_type_name(accum->type), ray_type_name(partial->type));
 }
 
+/* ray_result_merge folded over parts[0..n) (n >= 1) left to right, in one
+ * pass: each column is the n-way concat of the parts' columns
+ * (ray_vec_concat_n), so every part's cells are copied once into an output
+ * sized up front, where the fold re-copied the running result for every
+ * part.  One part is returned as it is (retained), as a fold over one part
+ * never merges.  The parts are tables (per-segment tables and results).
+ * Borrows the parts; an owned result or an error. */
+ray_t* ray_result_merge_n(ray_t* const* parts, int64_t n) {
+    if (n == 1) { ray_retain(parts[0]); return parts[0]; }
+    for (int64_t k = 0; k < n; k++)
+        if (parts[k]->type != RAY_TABLE)
+            return ray_error("type", "result merge: cannot combine mismatched partial results, got %s and %s",
+                             ray_type_name(parts[0]->type), ray_type_name(parts[k]->type));
+    int64_t ncols = ray_table_ncols(parts[0]);
+    ray_t* cols_hdr = NULL;
+    ray_t** cols = (ray_t**)scratch_alloc(&cols_hdr, (size_t)n * sizeof(ray_t*));
+    if (!cols) return ray_error("oom", NULL);
+    ray_t* merged = ray_table_new(ncols);
+    if (!merged || RAY_IS_ERR(merged)) { scratch_free(cols_hdr); return merged ? merged : ray_error("oom", NULL); }
+    for (int64_t c = 0; c < ncols; c++) {
+        int64_t name_id = ray_table_col_name(parts[0], c);
+        for (int64_t k = 0; k < n; k++) {
+            ray_t* col = ray_table_col_idx(parts[k], c);
+            if (col && RAY_IS_ERR(col)) {
+                scratch_free(cols_hdr);
+                ray_release(merged);
+                return col;
+            }
+            if (!col) {
+                scratch_free(cols_hdr);
+                ray_release(merged);
+                return ray_error("schema", "parted merge: a column is missing from a partition's result");
+            }
+            cols[k] = col;
+        }
+        ray_t* combined = ray_vec_concat_n(cols, n);
+        if (!combined || RAY_IS_ERR(combined)) {
+            scratch_free(cols_hdr);
+            ray_release(merged);
+            return combined;
+        }
+        merged = ray_table_add_col(merged, name_id, combined);
+        ray_release(combined);
+        if (!merged || RAY_IS_ERR(merged)) { scratch_free(cols_hdr); return merged ? merged : ray_error("oom", NULL); }
+    }
+    scratch_free(cols_hdr);
+    return merged;
+}
+
 /* Build a flat table containing one segment's columns from a parted table.
  * For each parted column, extracts segs[seg_idx] without decoding it (a
  * generation-2 segment stays a RAY_ENCCOL until an operator needs it).
@@ -7446,6 +7840,69 @@ bool ray_expr_subset_invariant(ray_graph_t* g, uint32_t root_id) {
         (g->ext_count && !g->ext_nodes)) return false;
     subset_proof_t p = { .g = g };
     return subset_visit(&p, root_id, 0) != 0;
+}
+
+/* Is node `id` one value per row of the query's table, row for row (3), or
+ * not (2)?  A scan of the default table is; a constant is not, nor is any
+ * reduction of the rows (an aggregate, first, last, count) whatever lies
+ * below it.  An element-wise node is when an operand is (an in / not-in
+ * when its needle is); a running or moving function and an alias when their
+ * input is; an `if` when its condition is (one arm per row) or, under one
+ * condition for every row, when both arms are.  Anything else is not, as
+ * is a node past the depth bound.  `st` memoizes: 0 unseen, 1 on the path. */
+static uint8_t rows_class(ray_graph_t* g, uint32_t id, uint8_t* st, unsigned depth) {
+    if (id >= g->node_count || depth > 256 || st[id] == 1) return 2;
+    if (st[id]) return st[id];
+    st[id] = 1;
+    ray_op_t* op = &g->nodes[id];
+    uint16_t opc = op->opcode;
+    uint8_t r = 2;
+    if (opc == OP_SCAN) {
+        ray_op_ext_t* ext = find_ext(g, id);
+        uint16_t stored_id = 1;
+        if (ext) memcpy(&stored_id, ext->base.pad, sizeof(uint16_t));
+        r = stored_id == 0 ? 3 : 2;
+    } else if (opc == OP_ALIAS || opc == OP_LAG || opc == OP_LEAD ||
+               (opc >= OP_DELTAS && opc <= OP_MDEV)) {
+        if (op->arity >= 1) r = rows_class(g, op->in_id[0], st, depth + 1);
+    } else if (opc == OP_IF) {
+        ray_op_ext_t* ext = find_ext(g, id);
+        if (op->arity == 2 && ext) {
+            if (rows_class(g, op->in_id[0], st, depth + 1) == 3) r = 3;
+            else if (rows_class(g, op->in_id[1], st, depth + 1) == 3 &&
+                     rows_class(g, ext->third_in, st, depth + 1) == 3) r = 3;
+        }
+    } else {
+        unsigned layout = pointwise_layout(opc);
+        if (layout == EXPR_SET) {
+            if (op->arity >= 1) r = rows_class(g, op->in_id[0], st, depth + 1);
+        } else if (layout != EXPR_NONE) {
+            for (uint8_t i = 0; i < op->arity && i < 2 && r != 3; i++)
+                r = rows_class(g, op->in_id[i], st, depth + 1);
+            ray_op_ext_t* ext = layout == EXPR_THIRD || layout == EXPR_CONCAT ? find_ext(g, id) : NULL;
+            if (ext && layout == EXPR_THIRD && r != 3)
+                r = rows_class(g, ext->third_in, st, depth + 1);
+            if (ext && layout == EXPR_CONCAT) {
+                uint32_t* trail = (uint32_t*)((char*)(ext + 1));
+                for (int i = 2; i < (int)ext->sym && r != 3; i++)
+                    r = rows_class(g, trail[i - 2], st, depth + 1);
+            }
+        }
+    }
+    return st[id] = r;
+}
+
+bool ray_op_rows_aligned(ray_graph_t* g, ray_op_t* op) {
+    uint32_t nc = g->node_count;
+    if (!op || op->id >= nc) return false;
+    uint8_t buf[512];
+    ray_t* hdr = NULL;
+    uint8_t* st = nc <= sizeof buf ? buf : (uint8_t*)scratch_alloc(&hdr, nc);
+    if (!st) return false;
+    memset(st, 0, nc);
+    bool r = rows_class(g, op->id, st, 0) == 3;
+    if (hdr) scratch_free(hdr);
+    return r;
 }
 
 /* Walk the root's input subtree to check if it reaches a default-table
@@ -7925,7 +8382,12 @@ static ray_t* ray_execute_inner(ray_graph_t* g, ray_op_t* root, bool reset_cance
          * execution of the same graph leaves the outer memo alone. */
         bool memo_armed = exec_memo_begin(g, root);
         ray_t* result = exec_node(g, root);
-        if (memo_armed) exec_memo_end(g);
+        if (memo_armed) {
+            exec_memo_end(g);
+            /* the stand-ins are read only while a value is made under a
+             * memo: the outermost has ended (#2268) */
+            if (RAY_UNLIKELY(g->if_nrec != 0) && g->if_sub == 0) ray_if_recs_free(g);
+        }
         if (g->selection && result && !RAY_IS_ERR(result)
             && result->type == RAY_TABLE) {
             /* Projection-aware compaction: a select publishes the columns

@@ -1,0 +1,123 @@
+;; A column hides a user's global of its name as the head of a call (#2070),
+;; so each row raises "head is not callable".  A query over no rows raises
+;; that too (#2052), wherever every row would make the call, whatever the
+;; global holds (#2371).
+(set N2371 0)
+(set gif if)
+(set rv reverse)
+(set he (fn [x] (do (set N2371 (+ N2371 1)) x)))
+(set my.he he)
+(set T (table [n s gif rv he my] (list [1 2 3 4] ['a 'b 'a 'b] [7 8 9 10] [7 8 9 10] ['p 'q 'r 't] [7 8 9 10])))
+(set E (take T 0))
+(set msg2371 (fn [q] (try (q) (fn [e] (at e 'msg)))))
+(select {r: (+ 1 (gif (> n 2) 1 0)) from: T}) !- type
+(select {r: (+ 1 (gif (> n 2) 1 0)) from: E}) !- type
+(msg2371 (fn [] (select {r: (+ 1 (gif (> n 2) 1 0)) from: E}))) -- "head is not callable, got i64"
+(select {r: ((fn [n] (gif (> n 2) 1 0)) n) from: E}) !- type
+(select {r: (sum (gif (> n 2) 1 0)) from: E}) !- type
+(select {r: (rv n) from: T}) !- type
+(select {r: (rv n) from: E}) !- type
+(select {r: (rv n) from: E by: s}) !- type
+(select {r: (rv n) from: T where: (> n 99)}) !- type
+(update {r: (rv n) from: E by: s}) !- type
+(update {n: (if (rv n) 1 0) from: E}) !- type
+(set HG2371 (fn [n] (gif (> n 2) 1 0)))
+(select {r: (HG2371 n) from: T}) !- type
+(select {r: (HG2371 n) from: E}) !- type
+(set HE2371 (fn [n] (he n)))
+(select {r: (HE2371 n) from: T}) !- type
+(select {r: (HE2371 n) from: E}) !- type
+;; a helper's body may call a builtin the hidden name holds: left to the
+;; rows, and nothing in it is run over no rows
+(set HR2371 (fn [n] (rv (do (set N2371 (+ N2371 1)) n))))
+(at (select {r: (HR2371 n) from: T}) 'r) -- [1 2 3 4]
+(set N2371 0)
+(count (select {r: (HR2371 n) from: E})) -- 0
+(count (update {r: (HR2371 n) from: E by: s})) -- 0
+(at (update {n: (if (HR2371 n) 1 0) from: T}) 'n) -- [1 1 1 1]
+(set N2371 0)
+(update {n: (if (HR2371 n) 1 0) from: E}) !- type
+;; nor an argument of a head that raises after it
+(set HA2371 (fn [n] (he (do (set N2371 (+ N2371 1)) n))))
+(count (select {r: (HA2371 n) from: E})) -- 0
+N2371 -- 0
+;; the head raises before an argument: an argument's error is not reached,
+;; and one before the call comes first
+(select {r: (rv nosuch2371) from: E}) !- type
+(select {r: (+ nosuch2371 (rv n)) from: E}) !- name
+;; a global with an effect: no row calls it, and over no rows nor does the
+;; query; a dotted name is hidden by a column of its first segment
+(select {r: (he n) from: T}) !- type
+(select {r: (he n) from: E}) !- type
+(select {r: (my.he n) from: T}) !- name
+(select {r: (my.he n) from: E}) !- name
+(update {r: (my.he n) from: E by: s}) !- name
+(update {n: (if (my.he n) 1 0) from: E}) !- name
+N2371 -- 0
+;; an update whose rows raise another error there keeps its own
+(update {n: (if (apply HE2371 n) 1 0) from: T}) !- domain
+(update {n: (if (apply HE2371 n) 1 0) from: E}) !- type
+;; Under by: an output that reads an earlier output, or holds an aggregate,
+;; is evaluated over the groups, where the column is not bound: it calls the
+;; global, once a group.  Over no rows there is no group, and no call that
+;; the query did not make before.
+(set cnt2371 (fn [q] (do (set N2371 0) (try (q) 0) N2371)))
+(at (select {a: (sum n) r: (he a) from: T by: s}) 'r) -- [4 6]
+(cnt2371 (fn [] (select {a: (sum n) r: (he a) from: T by: s}))) -- 2
+(cnt2371 (fn [] (select {a: (sum n) r: (he a) from: E by: s}))) -- 0
+(cnt2371 (fn [] (select {a: (sum n) r: (he a) from: T by: s where: (> n 99)}))) -- 0
+(cnt2371 (fn [] (select {a: (sum n) r: (HE2371 a) from: T by: s}))) -- 2
+(cnt2371 (fn [] (select {a: (sum n) r: (HE2371 a) from: E by: s}))) -- 0
+(cnt2371 (fn [] (select {a: (sum n) r: (HE2371 a) from: T by: s where: (> n 99)}))) -- 0
+(cnt2371 (fn [] (select {a: (sum n) r: (+ a (my.he 1)) from: E by: s}))) -- 0
+(cnt2371 (fn [] (select {a: (sum n) r: (if (he a) 1 0) from: E by: s}))) -- 0
+(count (select {a: (sum n) r: (he a) from: E by: s})) -- 0
+;; the planner's own call over the empty column, made before too, is the
+;; only one for an aggregate
+(cnt2371 (fn [] (select {r: (he (sum n)) from: E by: s}))) -- 1
+(cnt2371 (fn [] (select {r: (+ (sum n) (he 1)) from: E by: s}))) -- 1
+;; an if under by: whose later arm, or a nested if's, calls the global: each
+;; arm is judged as the whole output is, after an arm that was run too
+(count (select {r: (if (> (+ n 'q) 0) (reverse n) (he n)) from: E by: s})) -- 0
+(count (select {r: (if (> (+ n 'q) 0) (reverse n) (if (> n 0) (reverse n) (he n))) from: E by: s})) -- 0
+(cnt2371 (fn [] (select {r: (if (> (+ n 'q) 0) (reverse n) (he n)) from: E by: s}))) -- 0
+(cnt2371 (fn [] (select {r: (if (> (+ n 'q) 0) (reverse n) (if (> n 0) (reverse n) (he n))) from: E by: s}))) -- 0
+(cnt2371 (fn [] (select {r: (if (> (+ n 'q) 0) (reverse n) (he n)) from: T by: s where: (> n 99)}))) -- 0
+;; a condition that calls the name of an earlier output: no column hides it
+(count (select {he: n r: (if (he n) (+ 1 1) (+ 1 1)) from: E})) -- 0
+(count (select {he: (sum n) r: (if (he n) (+ 1 1) (if (he 1) 1 0)) from: E by: s})) -- 0
+(cnt2371 (fn [] (select {he: n r: (if (he n) (+ 1 1) (+ 1 1)) from: E}))) -- 0
+(cnt2371 (fn [] (select {he: (sum n) r: (if (he n) (+ 1 1) (if (he 1) 1 0)) from: E by: s}))) -- 0
+;; take: is evaluated with no column bound: it calls the global, as often as
+;; before, its arguments too, with a sort, by: or a where: that keeps none
+(cnt2371 (fn [] (select {n: n from: E take: (he 2)}))) -- 1
+(cnt2371 (fn [] (select {n: n from: T take: (he 2) where: (> n 99)}))) -- 1
+(cnt2371 (fn [] (select {r: (+ n 1) from: E asc: n take: (he 2)}))) -- 1
+(cnt2371 (fn [] (select {r: (+ n 1) from: T desc: n take: (he 2) where: (> n 99)}))) -- 1
+(cnt2371 (fn [] (select {n: n from: E take: (HE2371 2)}))) -- 1
+(cnt2371 (fn [] (select {n: n from: E take: (he (do (set N2371 (+ N2371 1)) 2))}))) -- 2
+(count (select {n: n from: E take: (he 2)})) -- 0
+;; a where: or a by: key that calls it: no call over no rows
+(cnt2371 (fn [] (select {n: n from: E where: (> (he n) 0)}))) -- 0
+(cnt2371 (fn [] (select {r: (sum n) from: E by: {k: (he n)}}))) -- 0
+(cnt2371 (fn [] (delete {from: E where: (> (he n) 0)}))) -- 0
+;; a global that raises, called over the groups: over no rows no group
+(set hb2371 (fn [x] (do (set N2371 (+ N2371 1)) (+ x 'q))))
+(set TB (table [s n hb2371] (list ['a 'b 'a] [1 2 3] [7 8 9])))
+(select {a: (sum n) r: (hb2371 a) from: TB by: s}) !- type
+(count (select {a: (sum n) r: (hb2371 a) from: (take TB 0) by: s})) -- 0
+(cnt2371 (fn [] (select {a: (sum n) r: (hb2371 a) from: (take TB 0) by: s}))) -- 0
+(set N2371 0)
+;; a parameter or a let of the name is called, not the column
+(at (select {r: ((fn [rv] (rv n)) neg) from: T}) 'r) -- [-1 -2 -3 -4]
+(count (select {r: ((fn [rv] (rv n)) neg) from: E})) -- 0
+(count (select {r: (do (let rv neg) (+ 1 (rv n))) from: E})) -- 0
+(count ((fn [rv] (select {r: (+ 1 (rv n)) from: E})) neg)) -- 0
+;; an arm is run only for a row that takes it
+(at (select {r: (if (> n 9) (rv n) 0) from: T}) 'r) -- [0 0 0 0]
+(count (select {r: (if (> n 9) (rv n) 0) from: E})) -- 0
+;; a builtin wins over a column of its name (#2072)
+(count (select {r: (neg n) from: (take (table [n neg] (list [1 2] [3 4])) 0)})) -- 0
+;; a cell of a column of lists may be a function: left to the rows
+(set L (table [n rv] (list [1 2] (list [1 2] "x"))))
+(count (select {r: (rv n) from: (take L 0)})) -- 0

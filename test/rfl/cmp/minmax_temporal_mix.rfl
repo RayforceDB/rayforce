@@ -1,0 +1,171 @@
+;; min and max of two vectors of different temporal types answer each cell's
+;; winner in its own type, as the atom rule does (#2003): a typed vector when
+;; every winner has one type, the LIST of the cells when they differ.  The
+;; vector, vector-against-atom (both ways), update, select and select by: routes
+;; match the atom route over every pair of temporal types, with nulls and
+;; extremes; update where: answers from the kept rows as select where: does.
+
+;; The issue's case
+(set a (as 'TIME (as 'I32 [86400001 1])))
+(set b (as 'DATE (as 'I32 [1 1])))
+(max a b) -- (list 24:00:00.001 2000.01.02)
+(min a b) -- (list 2000.01.02 00:00:00.001)
+(max a (at b 1)) -- (list 24:00:00.001 2000.01.02)
+(max (at b 1) a) -- (list 24:00:00.001 2000.01.02)
+(type (max a b)) -- 'LIST
+(set t (table [a b] (list a b)))
+(at (update {m: (max a b) from: t}) 'm) -- (list 24:00:00.001 2000.01.02)
+(at (update {m: (min a b) from: t}) 'm) -- (list 2000.01.02 00:00:00.001)
+(at (select {m: (max a b) from: t}) 'm) -- (list 24:00:00.001 2000.01.02)
+;; update where: answers from the selected rows, as select where: does
+(set T3 (table [s a b] (list ['x 'y 'x] (as 'TIME (as 'I32 [86400001 1 5])) (as 'DATE (as 'I32 [1 1 0])))))
+(at (select {r: (max a b) from: T3 where: (in s ['x])}) 'r) -- (as 'TIME (as 'I32 [86400001 5]))
+(at (update {r: (max a b) from: T3 where: (in s ['x])}) 'r) -- [24:00:00.001 0Nt 00:00:00.005]
+(at (update {r: (max a b) from: T3 where: (in s ['y])}) 'r) -- [0Nd 2000.01.02 0Nd]
+(at (update {r: (max b a) from: T3 where: (in s ['y])}) 'r) -- [0Nd 2000.01.02 0Nd]
+(at (update {r: (min a b) from: T3 where: (in s ['x])}) 'r) -- [2000.01.02 0Nd 2000.01.01]
+(set mx (fn [x y] (max x y)))
+(at (update {r: (mx a b) from: T3 where: (in s ['x])}) 'r) -- [24:00:00.001 0Nt 00:00:00.005]
+(at (update {r: (max a b) from: T3 where: (in s ['z])}) 'r) -- [0Nt 0Nt 0Nt]
+;; replacing a column: the kept winners of its type are stored, another type is the column's type error
+(at (update {a: (max a b) from: T3 where: (in s ['x])}) 'a) -- (as 'TIME (as 'I32 [86400001 1 5]))
+(at (update {b: (max a b) from: T3 where: (in s ['y])}) 'b) -- (as 'DATE (as 'I32 [1 1 0]))
+(update {a: (max a b) from: T3 where: (in s ['y])}) !- type
+;; winners of two types on the selected rows: select where: gives the LIST, update where: the type error
+(at (select {r: (max (at a 1) b) from: T3 where: (> 1 0)}) 'r) -- (list 2000.01.02 2000.01.02 00:00:00.001)
+(update {r: (max (at a 1) b) from: T3 where: (> 1 0)}) !- type
+(update {a: (max (at a 1) b) from: T3 where: (> 1 0)}) !- type
+;; select by: types each group by its own winners
+(at (select {r: (max a b) from: (table [s a b] (list ['x 'y 'y] (at T3 'a) (at T3 'b))) by: s}) 'r) -- (list (list 24:00:00.001) (list 2000.01.02 00:00:00.005))
+(at (select {r: (max a b) from: T3 by: s}) 'r) -- (list [24:00:00.001 00:00:00.005] [2000.01.02])
+(type (at (at (select {r: (max a b) from: T3 by: s}) 'r) 0)) -- 'TIME
+(at (select {r: (min a b) from: T3 by: s}) 'r) -- (list [2000.01.02 2000.01.01] [00:00:00.001])
+;; under update where: an output whose value is a LIST of temporal atoms of
+;; two types that mix is evaluated again over the kept rows; the kept cells
+;; are stored when that is typed and they all have its type.  Any other LIST
+;; is the type error it always was, a min or max beside it or not
+(set W3 (update {l: (list 00:00:00.007 'q 00:00:00.009) from: T3}))
+(set keepx (fn [x y z] (do (max y z) x)))
+(update {r: l from: W3 where: (in s ['x])}) !- type
+(update {r: (at (list l (max a b)) 0) from: W3 where: (in s ['x])}) !- type
+(update {r: (keepx l a b) from: W3 where: (in s ['x])}) !- type
+(update {a: (keepx l a b) from: W3 where: (in s ['x])}) !- type
+(at (update {r: (at (list (max a b) l) 0) from: W3 where: (in s ['x])}) 'r) -- [24:00:00.001 0Nt 00:00:00.005]
+;; a value derived from the min or max call
+(at (update {r: (take (max a b) 3) from: T3 where: (in s ['x])}) 'r) -- [24:00:00.001 0Nt 00:00:00.005]
+(at (update {r: (reverse (reverse (max a b))) from: T3 where: (in s ['x])}) 'r) -- [24:00:00.001 0Nt 00:00:00.005]
+(at (update {r: (at (list (max a b) (max b a)) 0) from: W3 where: (in s ['x])}) 'r) -- [24:00:00.001 0Nt 00:00:00.005]
+(at (update {a: (at (list (max a b) (max b a)) 0) from: T3 where: (in s ['x])}) 'a) -- (as 'TIME (as 'I32 [86400001 1 5]))
+(update {r: (take (max a b) 3) from: T3 where: (in s ['x 'y])}) !- type
+;; and under by:, each group typed by its own winners; the l outputs keep their cells
+(map type (at (select {r: (at (list (max a b) (max b a)) 0) from: W3 by: s}) 'r)) -- [TIME DATE]
+(at (select {r: (at (list (max a b) (max b a)) 0) from: W3 by: s}) 'r) -- (list [24:00:00.001 00:00:00.005] [2000.01.02])
+(map type (at (select {r: (reverse (reverse (max a b))) from: T3 by: s}) 'r)) -- [TIME DATE]
+(map type (at (select {r: (take (max a b) 3) from: T3 by: s}) 'r)) -- [TIME DATE]
+(map type (at (select {r: (at (list (max a b) l) 0) from: W3 by: s}) 'r)) -- [TIME DATE]
+(map type (at (select {r: (at (list l (max a b)) 0) from: W3 by: s}) 'r)) -- [LIST LIST]
+(map type (at (select {r: (keepx l a b) from: W3 by: s}) 'r)) -- [LIST LIST]
+(map type (at (select {r: l from: W3 by: s}) 'r)) -- [LIST LIST]
+;; a helper that calls min or max but answers a LIST with a symbol in it:
+;; the type error under update where:, the LIST cells under by:, as always
+(set hq (fn [x] (if (> x 00:00:00.002) x 'q)))
+(set gq (fn [x] (do (min x x) (map hq x))))
+(set q2 (fn [x] (do (max 1 2) (map hq x))))
+(update {r: (gq a) from: T3 where: (in s ['x])}) !- type
+(update {a: (gq a) from: T3 where: (in s ['x])}) !- type
+(update {r: (q2 a) from: T3 where: (in s ['x])}) !- type
+(map type (at (select {r: (gq a) from: T3 by: s}) 'r)) -- [LIST LIST]
+(map type (at (select {r: (q2 a) from: T3 by: s}) 'r)) -- [LIST LIST]
+(at (select {r: (gq a) from: T3 by: s}) 'r) -- (list (list 24:00:00.001 00:00:00.005) (list 'q))
+;; the value decides, not the function that made it: max reached through a
+;; let or a parameter, min the name of a parameter, a map whose cells mix
+(set h2 (fn [x] (if (> x 00:00:00.002) x 2000.01.05)))
+(set k2 (fn [x y] (map h2 x)))
+(set lt (fn [x y] (do (let f max) (f x y))))
+(set pz (fn [z x y] (z x y)))
+(set pm (fn [min x y] (min x y)))
+(at (update {r: (lt a b) from: T3 where: (in s ['x])}) 'r) -- [24:00:00.001 0Nt 00:00:00.005]
+(at (update {r: (pz max a b) from: T3 where: (in s ['x])}) 'r) -- [24:00:00.001 0Nt 00:00:00.005]
+(at (update {r: (pm max a b) from: T3 where: (in s ['x])}) 'r) -- [24:00:00.001 0Nt 00:00:00.005]
+(at (update {r: (lt a b) from: T3 where: (in s ['y])}) 'r) -- [0Nd 2000.01.02 0Nd]
+(at (update {r: (pz k2 a b) from: T3 where: (in s ['x])}) 'r) -- [24:00:00.001 0Nt 00:00:00.005]
+(at (update {r: (pm k2 a b) from: T3 where: (in s ['x])}) 'r) -- [24:00:00.001 0Nt 00:00:00.005]
+(at (update {r: (k2 a b) from: T3 where: (in s ['x])}) 'r) -- [24:00:00.001 0Nt 00:00:00.005]
+(at (update {a: (k2 a b) from: T3 where: (in s ['x])}) 'a) -- (as 'TIME (as 'I32 [86400001 1 5]))
+(update {r: (k2 a b) from: T3 where: (in s ['x 'y])}) !- type
+;; a LIST column of TIME and DATE atoms is a LIST over the kept rows too
+(set W4 (update {l: (list 00:00:00.007 2000.01.01 00:00:00.009) from: T3}))
+(update {r: l from: W4 where: (in s ['x])}) !- type
+(update {a: l from: W4 where: (in s ['x])}) !- type
+(map type (at (select {r: l from: W4 by: s}) 'r)) -- [LIST LIST]
+;; under by: the same: each group of such a LIST typed by its own cells
+(map type (at (select {r: (lt a b) from: T3 by: s}) 'r)) -- [TIME DATE]
+(map type (at (select {r: (pz max a b) from: T3 by: s}) 'r)) -- [TIME DATE]
+(at (select {r: (pz max a b) from: T3 by: s}) 'r) -- (list [24:00:00.001 00:00:00.005] [2000.01.02])
+(map type (at (select {r: (k2 a b) from: T3 by: s}) 'r)) -- [TIME DATE]
+(map type (at (select {r: (pz k2 a b) from: T3 by: s}) 'r)) -- [TIME DATE]
+(map type (at (select {r: (pm k2 a b) from: T3 by: s}) 'r)) -- [TIME DATE]
+(at (select {r: (k2 a b) from: T3 by: s}) 'r) -- (list [24:00:00.001 00:00:00.005] [2000.01.05])
+;; the second evaluation runs only for a LIST value: a helper the output
+;; calls runs twice then, once for a typed value
+(set C 0)
+(set cnt (fn [x] (do (set C (+ C 1)) x)))
+(at (update {r: (max (cnt a) b) from: T3 where: (in s ['x])}) 'r) -- [24:00:00.001 0Nt 00:00:00.005]
+C -- 2
+(set C 0)
+(at (update {r: (max (cnt a) a) from: T3 where: (in s ['x])}) 'r) -- [24:00:00.001 0Nt 00:00:00.005]
+C -- 1
+(set C 0)
+(update {r: (max (cnt a) b) from: T3 where: (in s ['x 'y])}) !- type
+C -- 2
+;; under by: once over the table and once per group, for a LIST only
+(set C 0)
+(at (select {r: (max (cnt a) b) from: T3 by: s}) 'r) -- (list [24:00:00.001 00:00:00.005] [2000.01.02])
+C -- 3
+(set C 0)
+(at (select {r: (max (cnt a) a) from: T3 by: s}) 'r) -- (list [24:00:00.001 00:00:00.005] [00:00:00.001])
+C -- 1
+
+;; every winner from one side: a vector of that side's type
+(max (as 'TIME (as 'I32 [86400001 1])) (as 'DATE (as 'I32 [0 0]))) -- (as 'TIME (as 'I32 [86400001 1]))
+(min (as 'TIME (as 'I32 [86400001 90000000])) (as 'DATE (as 'I32 [1 1]))) -- (as 'DATE (as 'I32 [1 1]))
+
+;; The grid: boundary values and a null of each type
+(set VD (as 'DATE (as 'I32 [0 1 -1 106751 -106751 106752 106753 -106753 200000 -200000 2147483647 -2147483647 0Ni])))
+(set VT (as 'TIME (as 'I32 [0 1 -1 86399999 2147483647 -2147483647 0Ni])))
+(set VP (as 'TIMESTAMP [0 1 -1 9223372036854775807 -9223372036854775807 9223286400000000000 -9223286400000000000 0Nl]))
+(set VN (as 'TIMESPAN [0 1 -1 9223372036854775807 -9223372036854775807 86400000000000 0Nl]))
+
+;; the same value, cell for cell, in the same types
+(set cell= (fn [x y] (and (== (type x) (type y)) (== (format "%" x) (format "%" y)))))
+(set same (fn [r A] (and (== (type r) (type A)) (== (count r) (count A)) (all (map (fn [i] (cell= (at r i) (at A i))) (til (count A)))))))
+;; the atom route: each cell as two atoms
+(set by-atoms (fn [f xs ys] (map (fn [i] (f (at xs i) (at ys i))) (til (count xs)))))
+;; the vector, update and select routes over the cross product of vx and vy
+(set cross (fn [f vx vy] (let m (count vy)) (let k (til (* (count vx) m))) (let xs (at vx (div k m))) (let ys (at vy (% k m))) (let A (by-atoms f xs ys)) (let T (table [x y] (list xs ys))) (and (same (f xs ys) A) (same (at (update {r: (f x y) from: T}) 'r) A) (same (at (select {r: (f x y) from: T}) 'r) A))))
+;; select by: (each group's vectors) against the atom route over each group
+(set grouped (fn [f vx vy] (let m (count vy)) (let k (til (* (count vx) m))) (let xs (at vx (div k m))) (let ys (at vy (% k m))) (let G (% k 3)) (let R (at (select {r: (f x y) from: (table [g x y] (list G xs ys)) by: g}) 'r)) (all (map (fn [j] (same (at R j) (by-atoms f (at xs (where (== G j))) (at ys (where (== G j)))))) [0 1 2]))))
+;; update where: answers from the kept rows, as select where: does: the kept
+;; cells when they have one type (the other rows null), a type error when
+;; select where: gives the LIST of two types
+(set kept (fn [f vx vy pat] (let m (count vy)) (let k (til (* (count vx) m))) (let xs (at vx (div k m))) (let ys (at vy (% k m))) (let W (at pat (% k (count pat)))) (let T (table [x y wm] (list xs ys W))) (let s (at (select {r: (f x y) from: T where: wm}) 'r)) (let u (try (at (update {r: (f x y) from: T where: wm}) 'r) 'err)) (if (== (type s) 'LIST) (== (type u) 'sym) (and (same (at u (where W)) s) (all (nil? (at u (where (not W)))))))))
+(set kept3 (fn [f vx vy] (and (kept f vx vy [true false]) (kept f vx vy [false true true]) (kept f vx vy [false false false false false true]) (all (map (fn [j] (kept f vx vy (== (til 200) j))) [1 7 20 33 48])))))
+;; a vector against each atom of the other side, both ways
+(set vatom (fn [f vx vy] (and (all (map (fn [y] (same (f vx y) (map (fn [x] (f x y)) vx))) vy)) (all (map (fn [y] (same (f y vx) (map (fn [x] (f y x)) vx))) vy)))))
+(set routes (fn [f vx vy] (and (cross f vx vy) (grouped f vx vy) (kept3 f vx vy) (vatom f vx vy) (vatom f vy vx))))
+(set V (list VD VT VP VN))
+(set pairs (fn [f] (all (map (fn [p] (routes f (at V (at p 0)) (at V (at p 1)))) (list [0 1] [1 0] [0 2] [2 0] [1 2] [2 1] [1 3] [3 1] [2 3] [3 2] [0 0] [1 1] [2 2] [3 3])))))
+(pairs min) -- true
+(pairs max) -- true
+;; DATE against TIMESPAN is no comparison on any route
+(min (at VD 1) (at VN 1)) !- type
+(min VD (take VN 13)) !- type
+(max (take VN 13) VD) !- type
+(min VD (at VN 1)) !- type
+(max (at VN 1) VD) !- type
+(at (update {r: (min x y) from: (table [x y] (list VD (take VN 13)))}) 'r) !- type
+
+;; unchanged: same-type and numeric pairs keep their typed vectors
+(min (as 'DATE (as 'I32 [1 5])) (as 'DATE (as 'I32 [3 2]))) -- (as 'DATE (as 'I32 [1 2]))
+(max [1 5] [3i 2i]) -- [3 5]
+(type (max (as 'TIMESPAN [1 5]) 3)) -- 'TIMESPAN

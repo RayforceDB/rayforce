@@ -1,0 +1,62 @@
+;; A helper with no parameters, named or written in place, whose one
+;; statement is an if on conditions of aggregates answers as the if written
+;; in the query and the direct call, also when the if has an effect or a
+;; raise, or when the arm taken raises: the arm taken alone runs, its effect
+;; once, and its error is the select's (#2223).
+(set T (table [i s k] (list [3 1 4 1] ['p 'q 'p 'q] [1 2 1 2])))
+(set E (fn [e] (if (== (type e) 'DICT) (at e 'code) e)))
+(set cnt 0)
+(set h1 (fn [] (if (> (sum i) 5) i (do (set cnt (+ cnt 1)) (sum i)))))
+(at (select {r: (h1) from: T}) 'r) -- [3 1 4 1]
+cnt -- 0
+(at (select {r: ((fn [] (if (> (sum i) 5) i (do (set cnt (+ cnt 1)) (sum i))))) from: T}) 'r) -- [3 1 4 1]
+cnt -- 0
+(set h2 (fn [] (if (> (sum i) 5) i (raise "boom"))))
+(at (select {r: (h2) from: T}) 'r) -- [3 1 4 1]
+(set h3 (fn [] (if (> (sum i) 5) (do (set cnt (+ cnt 1)) i) 0)))
+(at (select {r: (h3) from: T}) 'r) -- [3 1 4 1]
+cnt -- 1
+(set cnt 0)
+(set h4 (fn [] (if (do (set cnt (+ cnt 1)) (> (sum i) 5)) i (sum s))))
+(at (select {r: (h4) from: T}) 'r) -- [3 1 4 1]
+cnt -- 1
+(set h5 (fn [] (if (> (sum i) 5) (sum s) i)))
+(at (select {r: (h5) from: T}) 'r) !- type
+(select {r: (if (> (sum i) 5) (sum s) i) from: T}) !- type
+(set h6 (fn [] (if (> (sum i) 50) i (> (sum i) 5) (raise "mid") 0)))
+(try (at (select {r: (h6) from: T}) 'r) E) -- "mid"
+(try (at (select {r: ((fn [] (if (> (sum i) 50) i (> (sum i) 5) (raise "mid") 0))) from: T}) 'r) E) -- "mid"
+;; the effect runs once beside another output and under where:
+(set cnt 0)
+(at (select {a: k r: (h3) from: T}) 'r) -- [3 1 4 1]
+cnt -- 1
+(set cnt 0)
+(at (select {r: (h3) from: T where: (> i 1)}) 'r) -- [3 4]
+cnt -- 1
+;; a helper that takes a parameter keeps its route (#2198)
+(set N 0)
+(set hp (fn [x] (if (> (count x) 99) (at x "zq9") (do (set N (+ N 1)) 1.5))))
+(at (select {r: (hp i) from: T}) 'r) -- [1.5]
+N -- 1
+;; beside a helper that takes a parameter, in one select: each as on its own
+(set N 0)
+(at (select {a: (hp i) r: (h2) from: T}) 'a) -- [1.5 1.5 1.5 1.5]
+N -- 1
+(at (select {a: (hp i) r: (h2) from: T}) 'r) -- [3 1 4 1]
+(try (at (select {a: (hp i) r: (h6) from: T}) 'r) E) -- "mid"
+(set g1 (fn [x] (if (> (sum x) 5) (sum x) 0)))
+(at (select {a: (g1 i) r: (h2) from: T}) 'a) -- [9 9 9 9]
+(at (select {a: (g1 i) r: (h2) from: T}) 'r) -- [3 1 4 1]
+(at (select {a: (g1 i) from: T}) 'a) -- [9]
+;; an output with an effect of its own beside: it runs once too
+(set cnt 0)
+(set Z 0)
+(at (select {a: (do (set Z (+ Z 1)) 1) r: (h3) from: T}) 'r) -- [3 1 4 1]
+cnt -- 1
+Z -- 1
+;; a body that names a local of the function the query runs in keeps the
+;; helper's route: written in place it would read the local
+(set s2 7)
+(set hl (fn [] (if (> (sum i) 5) (do (set cnt (+ cnt 1)) s2) 0)))
+(set cnt 0)
+((fn [s2] (at (select {r: (hl) from: T}) 'r)) 99) -- (at (select {r: (hl) from: T}) 'r)

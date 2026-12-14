@@ -74,6 +74,12 @@ static inline void ray_qlog_set_enabled(bool on) {
     atomic_store_explicit(&g_qlog.enabled, on ? 1u : 0u, memory_order_relaxed);
 }
 
+/* Logging off and no row logged, as at start (ray_runtime_destroy). */
+static inline void ray_qlog_reset(void) {
+    ray_qlog_set_enabled(false);
+    atomic_store_explicit(&g_qlog.logged, 0, memory_order_relaxed);
+}
+
 /* Query logging wraps the same measurement scope used by `.mem.ts`. */
 typedef struct { ray_query_measure_t measure; } ray_qlog_ctx_t;
 

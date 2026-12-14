@@ -1856,7 +1856,8 @@ ray_t* ray_group_gather(ray_t* src_col, const int64_t* first_row, int64_t n) {
         ray_t* out = ray_list_new(n);
         if (!out || RAY_IS_ERR(out)) return out;
         for (int64_t i = 0; i < n; i++) {
-            ray_t* value = first_row[i] < 0 ? NULL : ray_list_get(src_col, first_row[i]);
+            /* no row (a group whose cells are all null): the null value */
+            ray_t* value = first_row[i] < 0 ? RAY_NULL_OBJ : ray_list_get(src_col, first_row[i]);
             /* A failed append returns an error and leaves `out`, with the
              * items it already retained, to the caller. */
             ray_t* next = ray_list_append(out, value);
@@ -11568,8 +11569,9 @@ static void agg_sym_rank_free(agg_sym_rank_t* r) {
 
 static bool agg_sym_rank_build(ray_t* src, const int64_t* rows, int64_t nrows, agg_sym_rank_t* out) {
     ray_sym_domain_raw_t raw;
-    if (!ray_sym_domain_raw_pin(ray_sym_vec_domain(src), &raw) || !raw.ib ||
-        !ray_sym_domain_raw_cold(&raw)) return false;
+    if (!ray_sym_domain_raw_pin(ray_sym_vec_domain(src), &raw) || !raw.ib) return false;
+    ray_sym_domain_raw_want(&raw, nrows);
+    if (!ray_sym_domain_raw_cold(&raw)) return false;
     const void* data = ray_data(src);
     uint8_t* held = ray_calloc_raw((size_t)raw.count);
     if (!held) return false;
@@ -11992,6 +11994,33 @@ static bool agg_shared_sample(ray_graph_t* g, ray_op_ext_t* ext, ray_t* tbl,
  * compact table of the selected rows once and recurse with sel=NULL — the
  * unmodified strategy then runs over the compact table.  This is the documented
  * compact fallback the design permits for the non-chunked shapes. */
+/* The stack a grouping takes from exec_group_v2_run to its deepest function,
+ * the tasks this thread runs itself included: the engine's buffers and bounds
+ * are on it.  Measured in optimised builds, KB, clang / gcc: 54 / 93 below the
+ * parallel threshold and 168 / 201 from it on, 110 / 126 when an aggregate is
+ * indexed, 208 / 94 when one is top or bot.  A selection compacted first comes
+ * back here for its rows and asks again. */
+static size_t agg_stack_need(ray_graph_t* g, const ray_op_ext_t* ext, ray_t* tbl, int64_t nrows) {
+#if defined(__clang__)
+    enum { FEW = 72, MANY = 184, INDEXED = 128, TOP = 224 };
+#else
+    enum { FEW = 112, MANY = 216, INDEXED = 144, TOP = 144 };
+#endif
+    size_t kb = nrows < RAY_PARALLEL_THRESHOLD ? FEW : MANY, held = 0;
+    for (uint32_t a = 0; a < ext->n_aggs; a++) {
+        uint16_t op = ext->agg_ops[a];
+        ray_op_ext_t* ie = find_ext(g, ext->agg_ins[a]);
+        ray_col_meta_t cm;
+        if (!ie || !agg_col_meta(g, tbl, ie->sym, &cm) || !agg_indexed_supported(op, cm.type)) continue;
+        size_t k = op == OP_TOP_N || op == OP_BOT_N ? TOP : INDEXED;
+        if (k > held) held = k;
+    }
+    if (held) kb = held;
+#if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
+    kb *= 2;
+#endif
+    return kb << 10;
+}
 static ray_t* exec_group_v2_run_inner(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                                 int64_t nrows, ray_t* sel,
                                 const int64_t* sel_prefix, int64_t n_sel,
@@ -12101,6 +12130,8 @@ static ray_t* exec_group_v2_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                                 const ray_group_emit_filter_t* efp) {
     ray_op_ext_t* ext = find_ext(g, op->id);
     if (!agg_emit_filter_targets(efp, ext)) efp = NULL;   /* one decision for routing AND trim */
+    if (RAY_UNLIKELY(!ray_stack_ample()) && !ray_stack_has(agg_stack_need(g, ext, tbl, nrows)))
+        return ray_error("limit", "group: too little of this thread's stack is left to group %lld rows", (long long)nrows);
     ray_t* r = exec_group_v2_run_inner(g, op, tbl, nrows, sel, sel_prefix, n_sel,
                                        group_limit, efp);
     if (efp && r && !RAY_IS_ERR(r) && !route_stats.topn_native)
@@ -13211,10 +13242,19 @@ static ray_t* exec_group_v2_run_inner(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
      * strategies return. */
     uint32_t nk = ext->n_keys;
     size_t nkc = nk ? nk : 1;
+    /* Symbol IDs remain int64_t on pointer32 targets. Align and size their
+     * scratch slice independently of the four pointer arrays. */
+    const size_t sym_align = _Alignof(int64_t);
+    const size_t tail_per_key = sizeof(int64_t) + 3 * sizeof(void*) + 3;
+    const size_t bytes_per_key = sizeof(void*) + tail_per_key;
+    if (nkc > (SIZE_MAX - (sym_align - 1)) / bytes_per_key)
+        return ray_error("oom", NULL);
+    const size_t sym_offset = (nkc * sizeof(ray_t*) + sym_align - 1) & ~(sym_align - 1);
+    const size_t scratch_bytes = sym_offset + nkc * tail_per_key;
     ray_t* kc_hdr;
-    ray_t** key_cols = (ray_t**)scratch_calloc(&kc_hdr, nkc * (5 * sizeof(void*) + 3));
+    ray_t** key_cols = (ray_t**)scratch_calloc(&kc_hdr, scratch_bytes);
     if (!key_cols) return ray_error("oom", NULL);
-    int64_t* key_syms = (int64_t*)(key_cols + nkc);
+    int64_t* key_syms = (int64_t*)((char*)key_cols + sym_offset);
     ray_t** standins = (ray_t**)(key_syms + nkc);
     agg_keyset_t ks;
     ks.srcs  = (ray_col_src_t**)(standins + nkc);

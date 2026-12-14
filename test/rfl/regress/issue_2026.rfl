@@ -1,0 +1,89 @@
+;; #2026: a call head that is not a plain name and gives a symbol calls the
+;; function the symbol names, in a compiled function as on the tree walker.
+;; Each case compares the call in a function with the same call written at
+;; the top level.  A name holding a symbol stays refused on both (#2012).
+(set inc (fn [v] (+ v 1)))
+(set dbl (fn [v] (* v 2)))
+(set msg (fn [e] (at e 'msg)))
+
+;; a quoted symbol, a quote form, a list element, a cast, a conditional
+(list ('inc 1) ((quote inc) 1) ((first ['inc]) 1) ((as 'sym "inc") 1) ((if true 'inc 'dbl) 1)) -- [2 2 2 2 2]
+((fn [] (list ('inc 1) ((quote inc) 1) ((first ['inc]) 1) ((as 'sym "inc") 1) ((if true 'inc 'dbl) 1)))) -- [2 2 2 2 2]
+
+;; the result of a call, an element of a global list
+(set rs (fn [] 'dbl))
+(set L (list 'inc 'dbl))
+(list ((rs) 5) ((at L 1) 5)) -- [10 10]
+((fn [] (list ((rs) 5) ((at L 1) 5)))) -- [10 10]
+;; a parameter, a let and a capture used to compute the head
+((fn [p] ((first p) 5)) ['dbl]) -- 10
+((fn [] (let q ['dbl]) ((first q) 5))) -- 10
+(((fn [c] (fn [x] ((first c) x))) ['dbl]) 5) -- 10
+
+;; a builtin by its symbol
+(list ('count [1 2 3]) ((first ['sum]) [1 2 3])) -- [3 6]
+((fn [] (list ('count [1 2 3]) ((first ['sum]) [1 2 3])))) -- [3 6]
+
+;; a dotted path holding a symbol, and a dotted symbol
+(set D (dict ['f 'g] (list 'inc dbl)))
+(list (D.f 5) ('D.g 5)) -- [6 10]
+((fn [] (list (D.f 5) ('D.g 5)))) -- [6 10]
+
+;; the symbol names a local of the function, as `resolve` finds it
+((fn [inc] ('inc 5)) dbl) -- 10
+((fn [] (let inc dbl) ('inc 5))) -- 10
+(((fn [f] (fn [x] ('f x))) dbl) 5) -- 10
+((fn [] (let g dbl) (list ('g 5) ((resolve 'g) 5)))) -- [10 10]
+
+;; a name holding a symbol is refused on both routes (#2012)
+(set s 'inc)
+(== (try (s 1) msg) (try ((fn [] (s 1))) msg)) -- true
+(try ((fn [] (s 1))) msg) -- "head s holds the symbol 'inc, which is not callable"
+(try ((fn [x] (x 1)) 'inc) msg) -- "head x holds the symbol 'inc, which is not callable"
+(try ((fn [] (let q 'inc) (q 1))) msg) -- "head q holds the symbol 'inc, which is not callable"
+;; a symbol naming a name that holds a symbol is not looked up again
+(== (try ('s 1) msg) (try ((fn [] ('s 1))) msg)) -- true
+(try ((fn [] ('s 1))) msg) -- "head is not callable, got sym"
+;; a symbol naming nothing
+(== (try ('nosuch 1) msg) (try ((fn [] ('nosuch 1))) msg)) -- true
+((fn [] ('nosuch 1))) !- name
+
+;; a special form by its symbol takes its arguments as written
+(list ('if false (count) 2) ('quote x) ('and true false) ('do 1 2)) -- (list 2 'x false 2)
+((fn [] (list ('if false (count) 2) ('quote x) ('and true false) ('do 1 2)))) -- (list 2 'x false 2)
+((fn [] (('fn [x] (* x 3)) 4))) -- 12
+((fn [] ('set 'z2026 7) z2026)) -- 7
+
+;; the head runs before the arguments, once; a `let` in an argument is
+;; the frame's
+(set n2026 0)
+(set bump (fn [] (set n2026 (+ n2026 1)) 'inc))
+((fn [] ((bump) (do (set n2026 (* n2026 10)) 1)))) -- 2
+n2026 -- 10
+(do (let y 0) ((first ['inc]) (let y 4)) y) -- 4
+((fn [] (let y 0) ((first ['inc]) (let y 4)) y)) -- 4
+
+;; rebinding the global the symbol names is seen on the next call (#2034)
+(set k count)
+(set gk (fn [] ('k [5 6 7])))
+(gk) -- 3
+(set k first)
+(gk) -- 5
+(set k count)
+;; a frame `let` of it is seen by the calls under the frame (#2038)
+(do (let k last) (list ('k [5 6 7]) (gk))) -- [7 7]
+(gk) -- 3
+
+;; in a query, a helper with such a head answers as the inline call
+(set t (table [a] (list [1 2 3])))
+(set hq (fn [x] ('inc x)))
+(at (select {r: ('inc a) from: t}) 'r) -- [2 3 4]
+(at (select {r: (hq a) from: t}) 'r) -- [2 3 4]
+
+;; the named function's error, a raise and a return in an argument
+(== (try ('inc "a") msg) (try ((fn [] ('inc "a"))) msg)) -- true
+((fn [] (try ((first ['inc]) (raise 'boom)) (fn [e] e)))) -- 'boom
+((fn [] ((first ['inc]) (return 5)) 9)) -- 5
+;; a function calling itself through its symbol
+(set gen (fn [x] (if (> x 0) ('gen (- x 1)) 'done)))
+(gen 3) -- 'done

@@ -8,7 +8,7 @@
 (format "%" [' ' ']) -- "[' ' ']"
 (format "%" (list [A ' B] 1)) -- "(list [A ' B] 1)"
 (format "%" (dict [A B] [' X])) -- "{A:' B:X}"
-(format "%" (dict [' A] [1 2])) -- "{':1 A:2}"
+(dict [' A] [1 2]) !- domain
 (format "%" (take ' 2)) -- "[' ']"
 
 ;; round trip: the printed cell parses back as the null

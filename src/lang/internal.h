@@ -34,6 +34,7 @@
 #include "core/types.h"
 #include "mem/heap.h"
 #include "table/sym.h"
+#include "table/domain.h"   /* ray_sym_domain_runtime_id, ray_sym_domain_find_one */
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -132,6 +133,29 @@ static inline int64_t temporal_as_ns(ray_t* x) {
     return ns;
 }
 
+/* A DATE moved by a duration, as a TIMESTAMP (#1995): days * a day of
+ * nanoseconds, plus or minus ns (or ns minus the date when date_neg), counted
+ * exactly.  A result outside the TIMESTAMP range is the null: both ends of
+ * the range are values, and the null's own bit pattern is never one.  The
+ * day product fits an int64 for every date within the range; past it (a
+ * duration may still bring the sum back) the sum is counted in 128 bits.
+ * A product that fits and a sum that overflows is outside the range. */
+__attribute__((noinline, cold))
+static int64_t date_shift_ns_wide(int64_t days, bool date_neg, int64_t ns, bool ns_neg) {
+    __int128 d = (__int128)days * 86400000000000LL, v;
+    v = (date_neg ? -d : d) + (ns_neg ? -(__int128)ns : (__int128)ns);
+    return v > INT64_MAX || v <= INT64_MIN ? NULL_I64 : (int64_t)v;
+}
+static inline int64_t date_shift_ns(int64_t days, bool date_neg, int64_t ns, bool ns_neg) {
+    int64_t d, v;
+    if (RAY_UNLIKELY(__builtin_mul_overflow(days, INT64_C(86400000000000), &d)))
+        return date_shift_ns_wide(days, date_neg, ns, ns_neg);
+    bool over = date_neg ? __builtin_sub_overflow(ns, d, &v)
+              : ns_neg  ? __builtin_sub_overflow(d, ns, &v)
+                        : __builtin_add_overflow(d, ns, &v);
+    return over || v == NULL_I64 ? NULL_I64 : v;
+}
+
 /* Extract integer value from any integer atom as int64_t */
 static inline int64_t as_i64(ray_t* x) {
     if (x->type == -RAY_I64)  return x->i64;
@@ -148,6 +172,16 @@ static inline int64_t as_i64(ray_t* x) {
 static inline bool ray_int_key_type(int8_t t) {
     switch (t) {
     case RAY_I64: case RAY_I32: case RAY_I16: case RAY_U8: return true;
+    default: return false;
+    }
+}
+/* Is `x` an integer-count atom holding its type's null (0N of I64, I32 or
+ * I16)?  U8 and BOOL have no null.  A count or index builtin reads it the
+ * same whatever the integer width, so a typed null must raise what 0N
+ * raises, not be read as a huge negative magnitude (#take-null). */
+static inline bool ray_count_atom_null(ray_t* x) {
+    switch (x->type) {
+    case -RAY_I64: case -RAY_I32: case -RAY_I16: return RAY_ATOM_IS_NULL(x);
     default: return false;
     }
 }
@@ -261,17 +295,16 @@ static inline int is_collection(ray_t* x) {
  * runtime-domain column's ids ARE runtime ids — raw copy (exact no-op
  * while every domain is the runtime singleton).
  *
- * FILE-domain path: a lock-free read of the per-domain runtime-id LUT.
- * The FIRST LUT request interns the vocabulary into the global table —
- * sequential by contract: callers that translate inside parallel
- * workers must warm the LUT in their sequential setup first (join and
- * window setup do; see ray_sym_domain_runtime_lut in table/domain.h). */
+ * FILE-domain path: the per-domain runtime-id LUT when it is built, else
+ * the cell's one string interned (ray_sym_domain_runtime_id), so a cell of
+ * a large vocabulary does not intern the vocabulary.  Any thread may
+ * intern (#2630); kernels that translate inside parallel workers still
+ * warm the LUT in their sequential setup (join and window setup do; see
+ * ray_sym_domain_runtime_lut in table/domain.h). */
 static inline int64_t sym_id_runtime(ray_t* col, int64_t id) {
     struct ray_sym_domain_s* dom = ray_sym_vec_domain(col);
     if (dom == ray_sym_runtime_domain()) return id;
-    const int64_t* lut = ray_sym_domain_runtime_lut(dom);
-    if (!lut || id < 0 || id >= ray_sym_domain_count(dom)) return -1;
-    return lut[id];
+    return ray_sym_domain_runtime_id(dom, id);
 }
 
 static inline int64_t sym_cell_runtime_id(ray_t* v, int64_t i) {
@@ -357,6 +390,17 @@ static inline int64_t elem_as_i64(ray_t* elem) {
     return elem->i64;
 }
 
+/* A private name (table/sym.h) the global lookup answers with the first
+ * builtin, bound nowhere: an aggregate head the query planner writes where
+ * no name a program can spell may be written (#2718).  No string names it,
+ * so no program can read, bind, shadow or list it, and no listing, count
+ * or snapshot of the globals holds it.  Its slot (RAY_FIRST_HEAD_SLOT) is
+ * far past the query planner's hidden names (QH_* kinds), as query.c
+ * asserts. */
+#define RAY_FIRST_HEAD_SLOT ((int64_t)64 << 24)
+#define RAY_FIRST_HEAD_ID (ray_sym_private(RAY_FIRST_HEAD_SLOT))
+void ray_env_set_first_head(ray_t* fn);
+
 /* Store a scalar result into a typed vector at position i.
  * Returns 0 on success, -1 if the element type doesn't match. */
 static inline int store_typed_elem(ray_t* vec, int64_t i, ray_t* elem) {
@@ -399,7 +443,7 @@ static inline int store_typed_elem(ray_t* vec, int64_t i, ray_t* elem) {
         case RAY_TIMESPAN: ((int64_t*)ray_data(vec))[i]   = elem_as_i64(elem); return 0;
         case RAY_TIMESTAMP: ((int64_t*)ray_data(vec))[i]   = elem_as_i64(elem); return 0;
         /* SYM atoms are runtime-domain by design.  Runtime-domain target:
-         * the id is written raw (today's behavior).  FILE-domain target
+         * the id is written raw, if it fits the vec's width.  FILE-domain target
          * (a loaded column mutated in place, e.g. alter's set path):
          * reverse-lookup the atom's string in the vec's domain.  Absent
          * symbol → -1: this in-memory write cannot be represented in the
@@ -417,15 +461,13 @@ static inline int store_typed_elem(ray_t* vec, int64_t i, ray_t* elem) {
             if (dom != ray_sym_runtime_domain()) {
                 ray_t* s = ray_sym_str(elem->i64);
                 if (!s) return -1;
-                int64_t pos = ray_sym_domain_find(dom, ray_str_ptr(s),
-                                                  ray_str_len(s));
+                int64_t pos = ray_sym_domain_find_one(dom, ray_str_ptr(s),
+                                                      ray_str_len(s));
                 if (pos < 0) return -1;
-                uint8_t w = vec->attrs & RAY_SYM_W_MASK;
-                if (w != RAY_SYM_W64 &&
-                    (uint64_t)pos > ((1ull << (8u << w)) - 1ull))
-                    return -1; /* position doesn't fit the column width */
                 v = (uint64_t)pos;
             }
+            /* a symbol past a narrow vector's width: declined, as above */
+            if (!ray_sym_fits(vec->attrs, (int64_t)v)) return -1;
             ray_write_sym(ray_data(vec), i, v, vec->type, vec->attrs);
             return 0;
         }
@@ -442,6 +484,8 @@ ray_t* atomic_map_binary_op(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, 
 /* Vectors the typed temporal +/- integer pass answered (eval.c, #1302):
  * a test counter, as ray_narrow_sum_routes. */
 extern _Atomic(uint64_t) ray_tempint_routes;
+extern _Atomic(uint64_t) ray_tempms_routes;
+ray_t* ray_date_time_arith(uint16_t opcode, ray_t* left, ray_t* right);
 ray_t* atomic_map_unary(ray_unary_fn fn, ray_t* arg);
 /* Whether x nests lists and dicts more than `limit` levels deep, measured
  * without recursion (a table, a vector or an atom is one level).  For a
@@ -452,6 +496,9 @@ ray_t* to_boxed_list(ray_t* x);
 ray_t* unbox_vec_arg(ray_t* x, ray_t** _bx);
 ray_t* call_lambda(ray_t* lambda, ray_t** call_args, int64_t argc);
 ray_t* call_fn1(ray_t* fn, ray_t* arg);
+/* Whether a call of `fn` is refused in this session: a restricted client
+ * calling a builtin marked RAY_FN_RESTRICTED. */
+bool   ray_fn_refused(ray_t* fn);
 void   ray_lambda_ready(ray_t* lambda);
 ray_t* ray_try_handle(ray_t* handler, ray_t* err_val);
 ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b);
@@ -550,8 +597,9 @@ ray_t* ray_find_fn(ray_t* vec, ray_t* val);
 ray_t* ray_fill_fn(ray_t* replacement, ray_t* value);
 ray_t* ray_til_fn(ray_t* x);
 ray_t* ray_reverse_fn(ray_t* x);
-ray_t* ray_lag_fn(ray_t* x);
-ray_t* ray_lead_fn(ray_t* x);
+ray_t* ray_lag_fn(ray_t** args, int64_t n);
+ray_t* ray_lead_fn(ray_t** args, int64_t n);
+ray_t* ray_shift_rows_arg(ray_t* c, const char* who, int64_t* out);
 ray_t* ray_deltas_fn(ray_t* x);
 ray_t* ray_ratios_fn(ray_t* x);
 ray_t* ray_fills_fn(ray_t* x);
@@ -585,6 +633,9 @@ uint64_t ray_atom_hash(ray_t* x);
 ray_t* ray_split_fn(ray_t* str, ray_t* delim);
 ray_t* ray_strlen_fn(ray_t* x);
 ray_t* ray_like_fn(ray_t* x, ray_t* pattern);
+/* ilike over values (ops/string.c): query-only, bound by no global name;
+ * a query's evaluator reaches it through ray_env_bind_query_only. */
+ray_t* ray_ilike_fn(ray_t* input, ray_t* pattern);
 ray_t* ray_str_find_fn(ray_t* hay, ray_t* needle);
 ray_t* ray_str_join_fn(ray_t* items, ray_t* delim);
 ray_t* ray_upper_fn(ray_t* x);
@@ -619,8 +670,8 @@ ray_t* ray_unify_fn(ray_t* a, ray_t* b);
 ray_t* ray_concat_fn(ray_t* a, ray_t* b);
 
 /* Temporal builtins (formerly static in eval.c, now in temporal.c) */
-ray_t* ray_date_clock_fn(ray_t* arg);
-ray_t* ray_time_clock_fn(ray_t* arg);
+ray_t* ray_date_fn(ray_t* arg);
+ray_t* ray_time_fn(ray_t* arg);
 ray_t* ray_time_utc_fn(ray_t** args, int64_t n);
 ray_t* ray_time_local_fn(ray_t** args, int64_t n);
 
@@ -677,6 +728,7 @@ ray_t* ray_syscmd_string_dispatch_fn(ray_t* x);
 /* Direct typed entry points sharing the syscmd registry. timeit and
  * env are variadic so they accept the zero-arg toggle/list shape. */
 ray_t* ray_sys_listen_fn(ray_t* x);
+ray_t* ray_sys_listeners_fn(ray_t** args, int64_t n);
 ray_t* ray_sys_timeit_fn(ray_t** args, int64_t n);
 ray_t* ray_sys_env_fn(ray_t** args, int64_t n);
 /* `.sys.trust` — mark lambdas a restricted (-U) caller may run with the
@@ -850,6 +902,11 @@ ray_t* ray_try_select_head_expr(ray_t* expr, int64_t n, int* handled);
 bool   ray_select_form_whole(ray_t* expr);
 ray_t* ray_update_fn(ray_t** args, int64_t n);
 ray_t* ray_insert_fn(ray_t** args, int64_t n);
+/* The append of (insert 'v x), or with `concat` of (alter 'v concat x),
+ * into a vector or list every reference to which ray_env_target_sole has
+ * proved is the binding's or the caller's pin (see ops/query.c): the
+ * written value holding the pin, NULL to decline, or an owned error. */
+ray_t* ray_append_sole(ray_t* v, ray_t* x, bool concat);
 ray_t* ray_upsert_fn(ray_t** args, int64_t n);
 ray_t* ray_xbar_fn(ray_t* col, ray_t* bucket);
 ray_t* ray_left_join_fn(ray_t** args, int64_t n);
@@ -891,6 +948,10 @@ ray_t* ray_graph_var_expand_fn(ray_t** args, int64_t n);
  * released); any other list is returned as it is: an atomic op over a
  * LIST yields a vector when its results are uniform booleans. */
 ray_t* ray_list_collapse_bool(ray_t* list);
+/* The cells e[0..n) as a new vector of their type when they are all atoms
+ * of one numeric or temporal type; NULL when they are not, an error on oom
+ * (eval.c). */
+ray_t* ray_atoms_uniform_vec(ray_t** e, int64_t n);
 
 /* Convenience wrapper: atomic_map_binary with no DAG opcode */
 static inline ray_t* atomic_map_binary(ray_binary_fn fn, ray_t* left, ray_t* right) {

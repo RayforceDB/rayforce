@@ -1,0 +1,36 @@
+;; A helper with no parameters whose one statement is an if on aggregates
+;; answers as that if written in the query, its error included (#2223),
+;; also beside another such helper that answers: the select raises as both
+;; ifs written in the query do (#2481).
+(set T (table [i s k] (list [3 1 4 1] ['p 'q 'p 'q] [1 2 1 2])))
+(set hx (fn [] (if (> (sum i) 5) (sum s) i)))
+(set hz (fn [] (if (> (sum i) 5) (sum s) (sum i))))
+(set g0 (fn [] (if (> (sum i) 5) (sum i) (sum s))))
+(set g1 (fn [] (if (> (sum i) 5) i 0)))
+(set g2 (fn [] (if (> (count i) 2) (max i) (sum s))))
+(set gt (fn [] (if (> (sum i) 5) (til 4) 0)))
+
+;; the issue: alone, beside one that answers, and both written
+(select {r: (hx) from: T}) !- type
+(select {a: (g0) r: (hx) from: T}) !- type
+(select {a: (if (> (sum i) 5) (sum i) (sum s)) r: (if (> (sum i) 5) (sum s) i) from: T}) !- type
+;; in either place, as lambdas written in place, and inside a call
+(select {a: (hx) r: (g0) from: T}) !- type
+(select {a: ((fn [] (if (> (sum i) 5) (sum i) (sum s)))) r: ((fn [] (if (> (sum i) 5) (sum s) i))) from: T}) !- type
+(select {a: (g0) r: (+ 1 (hx)) from: T}) !- type
+(select {a: (hz) r: (g1) from: T}) !- type
+;; beside a column and two that answer, under where:, over no kept row,
+;; and inside a lambda
+(select {a: (g0) c: i r: (hx) from: T}) !- type
+(select {a: (g0) b: (g1) r: (hx) from: T}) !- type
+(select {a: (g1) b: (g2) r: (hx) from: T where: (> i 1)}) !- type
+(select {a: (g0) r: (hx) from: T where: (> i 100)}) !- type
+((fn [] (select {a: (g0) r: (hx) from: T}))) !- type
+;; the one that raises is gt's length over two kept rows
+(select {a: (g1) r: (gt) from: T where: (> i 1)}) !- length
+(select {a: (g1) r: (if (> (sum i) 5) (til 4) 0) from: T where: (> i 1)}) !- length
+
+;; unchanged: helpers that all answer
+(value (select {a: (g0) r: (g1) from: T})) -- (list [9 9 9 9] [3 1 4 1])
+(value (select {a: (g0) r: (g1) from: T where: (> i 1)})) -- (list [7 7] [3 4])
+(value (select {a: (g0) b: (gt) from: T})) -- (list [9 9 9 9] [0 1 2 3])

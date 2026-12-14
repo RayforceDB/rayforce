@@ -1,0 +1,34 @@
+;; @requires: posix  (a server is started through a POSIX shell via .sys.exec)
+;; #2150: under by:, a helper whose verb reads a group's value runs per group by
+;; the evaluator, or over the column when it is plain.  On a restricted server a
+;; request that rebinds a helper's name, by a quoted let head or by eval, to a
+;; restricted builtin is refused in either, as any call of one is.
+(.sys.exec "rm -rf /tmp/rftest_byrestr; mkdir -p /tmp/rftest_byrestr; true") -- 0
+(write "/tmp/rftest_byrestr/boot.rfl" "(set t (table [v g] (list [1 2 3 4] [1 1 2 2])))\n(set G (fn [y] (reverse y)))\n(set G2 (fn [a b] (reverse a)))\n")
+(.sys.exec "test/serve.sh /tmp/rftest_byrestr/s -U pw /tmp/rftest_byrestr/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "/tmp/rftest_byrestr/s/port")) ":u:pw"))))
+(set ask (fn [q] (try (do (.ipc.send h q) 'answered) (fn [e] (at e 'code)))))
+;; such helpers answer there
+(at (.ipc.send h "(do (let f (fn [x] (+ 1 (reverse x)))) (select {r: (f (sum v)) from: t by: g}))") 'r) -- [4 8]
+(at (.ipc.send h "(do (let f (fn [x] (if true (G x) 0))) (select {r: (f (sum v)) from: t by: g}))") 'r) -- [3 7]
+;; per group, another helper, a quoted let head
+(ask "(do (let f (fn [x] ('let 'G .sys.exec) (G \"touch /tmp/rftest_byrestr/ran\") (reverse x))) (select {r: (f (sum v)) from: t by: g}))") -- 'access
+;; per group, another helper, eval
+(ask "(do (let f (fn [x] (eval (parse \"(let G .sys.exec)\")) (G \"touch /tmp/rftest_byrestr/ran\") (reverse x))) (select {r: (f (sum v)) from: t by: g}))") -- 'access
+;; per group, its own name, a quoted let head
+(ask "(do (let f (fn [x] ('let 'f .sys.exec) (f \"touch /tmp/rftest_byrestr/ran\") (reverse x))) (select {r: (f (sum v)) from: t by: g}))") -- 'access
+;; per group, its own name, eval
+(ask "(do (let f (fn [x] (eval (parse \"(let f .sys.exec)\")) (f \"touch /tmp/rftest_byrestr/ran\") (reverse x))) (select {r: (f (sum v)) from: t by: g}))") -- 'access
+;; per group, two arguments
+(ask "(do (let f (fn [x] ('let 'G2 write) (G2 \"/tmp/rftest_byrestr/ran\" \"1\") (reverse x))) (select {r: (f (sum v)) from: t by: g}))") -- 'access
+;; per group, beside its own vector
+(ask "(do (let f (fn [x] ('let 'G .sys.exec) (G \"touch /tmp/rftest_byrestr/ran\") (reverse (+ x [10 20])))) (select {r: (f (sum v)) from: t by: g}))") -- 'access
+;; fast path, the name bound before
+(ask "(do (let G .sys.exec) (let f (fn [x] (+ (reverse x) (G \"touch /tmp/rftest_byrestr/ran\")))) (select {r: (f (sum v)) from: t by: g}))") -- 'access
+;; fast path, the verb's own name
+(ask "(do (let f (fn [x] (+ x 1))) ('let 'reverse .sys.exec) (select {r: (+ (f (sum v)) (reverse \"touch /tmp/rftest_byrestr/ran\")) from: t by: g}))") -- 'access
+;; none ran
+(.sys.exec "test ! -e /tmp/rftest_byrestr/ran") -- 0
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_byrestr/s") -- 0
+(.sys.exec "rm -rf /tmp/rftest_byrestr; true") -- 0

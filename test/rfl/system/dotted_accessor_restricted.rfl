@@ -1,0 +1,59 @@
+;; @requires: posix  (a server is started through a POSIX shell via .sys.exec)
+;; A dotted name whose segment is a builtin, p.read or c.exit, calls that
+;; builtin through the evaluator's call path: on a restricted server a
+;; restricted builtin raises access there as in its direct call, in a
+;; select, an update and a lambda written in place, and runs nothing.
+;; Fixtures use the rf_test_dotacc prefix.
+(.sys.exec "rm -rf rf_test_dotacc; mkdir -p rf_test_dotacc") -- 0
+(write "rf_test_dotacc/note.txt" "kept")
+(write "rf_test_dotacc/side.rfl" "(.sys.exec \"touch rf_test_dotacc/ran\")\n")
+(write "rf_test_dotacc/boot.rfl" "(set t (table [k s l] (list [1 1 2] (list \"rf_test_dotacc/note.txt\" \"rf_test_dotacc/note.txt\" \"rf_test_dotacc/note.txt\") (list \"rf_test_dotacc/side.rfl\" \"rf_test_dotacc/side.rfl\" \"rf_test_dotacc/side.rfl\"))))\n(set gp \"rf_test_dotacc/note.txt\")\n(set gl \"rf_test_dotacc/side.rfl\")\n(set gc 3)\n")
+(.sys.exec "test/serve.sh rf_test_dotacc/s -U pw rf_test_dotacc/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "rf_test_dotacc/s/port")) ":u:pw"))))
+(set ask (fn [q] (try (do (.ipc.send h q) 'answered) (fn [e] (at e 'code)))))
+;; the direct call refuses each
+(ask "(read \"rf_test_dotacc/note.txt\")") -- 'access
+;; read through a dotted segment
+(ask "(do (let p \"rf_test_dotacc/note.txt\") p.read)") -- 'access
+(ask "((fn [p] p.read) \"rf_test_dotacc/note.txt\")") -- 'access
+(ask "(select {r: s.read from: t})") -- 'access
+(ask "(select {r: s.read from: t by: k})") -- 'access
+(ask "(update {r: s.read from: t})") -- 'access
+(ask "gp.read") -- 'access
+(ask "(select {r: gp.read from: t})") -- 'access
+(ask "(select {r: ((fn [z] gp.read) k) from: t})") -- 'access
+(ask "(update {r: ((fn [z] gp.read) k) from: t})") -- 'access
+;; load through a dotted segment: refused, the file never runs
+(ask "(do (let p \"rf_test_dotacc/side.rfl\") p.load)") -- 'access
+(ask "((fn [p] p.load) \"rf_test_dotacc/side.rfl\")") -- 'access
+(ask "(select {r: l.load from: t})") -- 'access
+(ask "(update {r: l.load from: t})") -- 'access
+(ask "(select {r: ((fn [z] gl.load) k) from: t})") -- 'access
+(ask "(update {r: ((fn [z] gl.load) k) from: t})") -- 'access
+(.sys.exec "test ! -e rf_test_dotacc/ran") -- 0
+;; exit through a dotted segment: refused, the server still answers
+(ask "(do (let c 3) c.exit)") -- 'access
+(ask "((fn [c] c.exit) 3)") -- 'access
+(ask "(select {r: k.exit from: t})") -- 'access
+(ask "(update {r: k.exit from: t})") -- 'access
+(ask "(select {r: ((fn [z] gc.exit) k) from: t})") -- 'access
+(ask "(update {r: ((fn [z] gc.exit) k) from: t})") -- 'access
+(.ipc.send h "(+ 1 2)") -- 3
+;; a builtin that is not restricted answers there as its direct call
+(.ipc.send h "(do (let d 2024.03.02) d.dd)") -- 2
+(.ipc.send h "(at (select {r: k.neg from: t}) 'r)") -- [-1 -1 -2]
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop rf_test_dotacc/s") -- 0
+;; unrestricted, each dotted read answers as its direct call
+(set p "rf_test_dotacc/note.txt")
+p.read -- "kept"
+((fn [q] q.read) p) -- "kept"
+(set t (table [k s] (list [1 1 2] (list p p p))))
+(at (select {r: s.read from: t}) 'r) -- (list "kept" "kept" "kept")
+(at (select {r: ((fn [z] p.read) k) from: t}) 'r) -- (list "kept" "kept" "kept")
+(set v [1 -2 3])
+v.neg -- (neg v)
+v.abs -- [1 2 3]
+(set d 2024.03.02)
+d.dd -- 2
+(.sys.exec "rm -rf rf_test_dotacc; true") -- 0

@@ -170,13 +170,14 @@
 ;; duplicate needles must not double-count or change the verdict
 (in (as 'SYM ["a" "b"]) (as 'SYM ["a" "a" "a"])) -- [true false]
 
-;; ========== TEMPORAL EQUALS ONLY ITS OWN TYPE (#593 review) ==========
-;; atom_eq never matches a DATE to an int or to a TIMESTAMP, and neither do
-;; find / except or the hashset `in`.  The typed kernel compared raw
-;; payloads — day 0 matched 0i, a DATE's day count matched a TIMESTAMP's
-;; nanoseconds — so widening its gate made the answer depend on where the
-;; nulls were.  Every shape below answers the same with nulls on either
-;; side, none, or (for the hashset) both.
+;; ========== TEMPORAL AGAINST INTS AND OTHER TEMPORAL TYPES (#593 review) ==========
+;; A DATE, TIME or TIMESTAMP never meets an int, and two different temporal
+;; types meet by the instant they hold, as == compares them (the section at
+;; the end), never by raw payload.  The typed kernel compared raw payloads —
+;; day 0 matched 0i, a DATE's day count matched a TIMESTAMP's nanoseconds —
+;; so widening its gate made the answer depend on where the nulls were.
+;; Every shape below answers the same with nulls on either side, none, or
+;; (for the hashset) both.
 
 ;; temporal column, int needles: nothing matches
 (in [2000.01.01 2000.01.03] [0i 2i]) -- [false false]
@@ -191,10 +192,10 @@
 (in [0 0Nl] [2000.01.01]) -- [false false]
 (in [0 1] [2000.01.01 0Nd]) -- [false false]
 
-;; distinct temporal types never match — not even by raw payload
+;; different temporal types meet by instant, never by raw payload
 (in [2000.01.02] [2000.01.01D00:00:00.000000001]) -- [false]
-(in [2000.01.02 0Nd] [2000.01.02D00:00:00.000000000]) -- [false false]
-(in [2000.01.01D00:00:00.000000000 0Np] [2000.01.01]) -- [false false]
+(in [2000.01.02 0Nd] [2000.01.02D00:00:00.000000000]) -- [true false]
+(in [2000.01.01D00:00:00.000000000 0Np] [2000.01.01]) -- [true false]
 (in [00:00:00.001] [2000.01.01D00:00:00.000000001]) -- [false]
 
 ;; same with nulls on both sides: a date null is not an int null, as a
@@ -259,10 +260,10 @@
 (at (select {from: TS where: (in s ["qq" "zz"])}) 'n) -- [2 3]
 (at (select {from: TS where: (in s (list "qq" "zz"))}) 'n) -- [2 3]
 (at (select {from: TS where: (in s "qq")}) 'n) -- [2]
-;; the empty string is the string null: it matches nothing, even itself,
-;; and not-in leaves it out too, as for every other column type
-(at (select {from: TS where: (not-in s ["qq" "zz"])}) 'n) -- [1]
-(at (select {from: TS where: (in s ["qq" ""])}) 'n) -- [2]
+;; the empty string in a string column is a value, as for the bare `in` and
+;; for ==: "" matches "", and not-in keeps the "" rows a set leaves out
+(at (select {from: TS where: (not-in s ["qq" "zz"])}) 'n) -- [1 4]
+(at (select {from: TS where: (in s ["qq" ""])}) 'n) -- [2 4]
 (at (select {from: TS where: (in s (take ["a"] 0))}) 'n) -- []
 ;; a string atom against the column is one verdict for every row
 (count (select {from: TS where: (in "qq" s)})) -- 4
@@ -271,7 +272,7 @@
 ;; a projection answers one verdict per row too, and does not drag the
 ;; projections beside it into per-character answers
 (at (select {c: (in s (list "qq" "zz")) from: TS}) 'c) -- [false true true false]
-(at (select {c: (not-in s (list "qq")) from: TS}) 'c) -- [true false true false]
+(at (select {c: (not-in s (list "qq")) from: TS}) 'c) -- [true false true true]
 (at (select {c: (in s "qq") d: (in s (list "x")) from: TS}) 'c) -- [false true false false]
 (at (select {c: (in s (list "qq")) from: TS where: (> n 1)}) 'c) -- [true false false]
 (at (update {c: (in s (list "qq")) from: TS}) 'c) -- [false true false false]
@@ -289,7 +290,362 @@
 (at (select {c: (sum (in s (list "qq"))) m: (max n) from: TG by: g}) 'm) -- [2 5]
 (at (select {c: (count (in s (list "qq" "zz"))) from: TG by: g where: (> n 1)}) 'c) -- [1 3]
 
+;; A column's rows in a column, (in x w): under by: each group tests its
+;; rows against its own w, as the direct call over the group's rows does
+;; and as update by: does.  The select read x against the whole w and split
+;; the answer by group: 1.0 of group 1 and 3.0 of group 2 are in w only
+;; through another group's rows.
+(set TW (table [w x g] (list [1.0 2.5 3.0 0.5 1.5 2.0] [2.5 9.0 1.0 0.5 3.0 7.0] [0 0 1 1 2 2])))
+(set GW (fn [f k] (let ix (where (== (at TW 'g) k))) (f (at (at TW 'x) ix) (at (at TW 'w) ix))))
+(set GWin (map (fn [k] (GW in k)) [0 1 2]))
+(set GWnot (map (fn [k] (GW not-in k)) [0 1 2]))
+GWin -- (list [true false] [false true] [false false])
+(at (select {r: (in x w) from: TW by: g}) 'r) -- GWin
+(at (select {r: (not-in x w) from: TW by: g}) 'r) -- GWnot
+(at (select {r: (in x w) s: (sum x) from: TW by: g}) 'r) -- GWin
+(at (select {r: (sum (in x w)) from: TW by: g}) 'r) -- (map sum GWin)
+(at (select {r: (sum (not-in x w)) from: TW by: g}) 'r) -- (map sum GWnot)
+(at (select {r: (sum (in x w)) m: (max x) from: TW by: g}) 'r) -- (map sum GWin)
+(at (select {r: (avg (in x w)) from: TW by: g}) 'r) -- (map avg GWin)
+(set hw (fn [a b] (in a b)))
+(at (select {r: (hw x w) from: TW by: g}) 'r) -- GWin
+(at (select {r: (sum (hw x w)) from: TW by: g}) 'r) -- (map sum GWin)
+(at (select {r: ((fn [] (in x w))) from: TW by: g}) 'r) -- GWin
+(at (update {r: (in x w) from: TW by: g}) 'r) -- (raze GWin)
+(at (update {r: (not-in x w) from: TW by: g}) 'r) -- (raze GWnot)
+(at (update {r: (sum (in x w)) from: TW by: g}) 'r) -- (raze (map (fn [v] (take (sum v) (count v))) GWin))
+;; under where:, each group's kept rows: row 3 (x 0.5) is dropped, so group
+;; 1 tests 1.0 against [3.0] alone
+(set GWk (fn [f k] (let ix (where (and (== (at TW 'g) k) (> (at TW 'x) 0.6)))) (f (at (at TW 'x) ix) (at (at TW 'w) ix))))
+(at (select {r: (in x w) from: TW by: g where: (> x 0.6)}) 'r) -- (map (fn [k] (GWk in k)) [0 1 2])
+(at (select {r: (sum (in x w)) from: TW by: g where: (> x 0.6)}) 'r) -- (map (fn [k] (sum (GWk in k))) [0 1 2])
+;; symbol columns alike
+(set TWs (table [w x g] (list ['p 'q 'r 's 't 'u] ['q 'z 'p 's 'r 'u] [1 1 2 2 3 3])))
+(at (select {r: (in x w) from: TWs by: g}) 'r) -- (list [true false] [false true] [false true])
+(at (select {r: (sum (not-in x w)) from: TWs by: g}) 'r) -- [1 1 1]
+;; over a parted and a splayed table, as over the table in memory
+(set d (trim (at (.sys.exec "mktemp -d \"${TMPDIR:-/tmp}/rfl_in_cols_by.XXXXXX\"" 'out) 'out)))
+(.db.splayed.set (concat d "/p/2024.01.01/t/") (take TW 3) (concat d "/p/.sym"))
+(.db.splayed.set (concat d "/p/2024.01.02/t/") (take TW -3) (concat d "/p/.sym"))
+(.db.splayed.set (concat d "/s/") TW)
+(set PW (.db.parted.get (concat d "/p/") 't))
+(set SW (.db.splayed.get (concat d "/s/")))
+(at (select {r: (in x w) from: PW by: g}) 'r) -- GWin
+(at (select {r: (sum (in x w)) from: PW by: g}) 'r) -- (map sum GWin)
+(at (select {r: (not-in x w) from: SW by: g}) 'r) -- GWnot
+(at (select {r: (sum (not-in x w)) from: SW by: g}) 'r) -- (map sum GWnot)
+(at (select {r: (find w x) from: PW by: g}) 'r) -- (map (fn [k] (GW (fn [a b] (find b a)) k)) [0 1 2])
+(set PW 0)
+(set SW 0)
+(.sys.exec (concat "rm -rf " d)) -- 0
+;; find of a column's rows in a column, (find w x), alike: each group looks
+;; its x up in its own w.  The select looked x up in the whole w, giving
+;; indexes into other groups' rows ([[1 0N] [0 3] [2 0N]]).
+(set GWfind (map (fn [k] (GW (fn [a b] (find b a)) k)) [0 1 2]))
+GWfind -- (list [1 0Nl] [0Nl 1] [0Nl 0Nl])
+(at (select {r: (find w x) from: TW by: g}) 'r) -- GWfind
+(at (select {r: (find w x) s: (sum x) from: TW by: g}) 'r) -- GWfind
+(at (select {r: (sum (find w x)) from: TW by: g}) 'r) -- (map sum GWfind)
+(set hf (fn [a b] (find a b)))
+(at (select {r: (hf w x) from: TW by: g}) 'r) -- GWfind
+(at (select {r: (sum (hf w x)) from: TW by: g}) 'r) -- (map sum GWfind)
+(at (update {r: (find w x) from: TW by: g}) 'r) -- (raze GWfind)
+(at (update {r: (sum (find w x)) from: TW by: g}) 'r) -- (raze (map (fn [v] (take (sum v) (count v))) GWfind))
+(at (select {r: (find w x) from: TW by: g where: (> x 0.6)}) 'r) -- (map (fn [k] (GWk (fn [a b] (find b a)) k)) [0 1 2])
+(at (select {r: (find w x) from: TWs by: g}) 'r) -- (list [1 0Nl] [0Nl 1] [0Nl 1])
+;; a helper of several statements over the columns it is given, through a
+;; let too, is each group's call as well
+(set hw2 (fn [a b] (let c b) (in a c)))
+(set hf2 (fn [a b] (let c a) (find c b)))
+(at (select {r: (hw2 x w) from: TW by: g}) 'r) -- GWin
+(at (select {r: (sum (hw2 x w)) from: TW by: g}) 'r) -- (map sum GWin)
+(at (select {r: (hf2 w x) from: TW by: g}) 'r) -- GWfind
+(at (select {r: (sum (hf2 w x)) from: TW by: g}) 'r) -- (map sum GWfind)
+;; A helper whose set is a global or a value written in place tests each row
+;; against the same set in every group, so it is still called over the whole
+;; table and a running builtin in it sees the whole table, as the same body
+;; written inline does (#1249)
+(set CS [1.0 3.0 7.0])
+(set hd (fn [a] (let b (in a CS)) (* b (deltas a))))
+(set hd2 (fn [a] (let b (find CS a)) (+ b (sums a))))
+(set hd3 (fn [a] (let b (in a (list 1.0 3.0))) (* b (deltas a))))
+(at (select {r: (hd x) from: TW by: g}) 'r) -- (list [0Nf 0.0] [-8.0 0.0] [2.5 4.0])
+(at (select {r: (hd x) from: TW by: g}) 'r) -- (at (select {r: (* (in x CS) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (hd x) from: TW by: g where: (> x 0.6)}) 'r) -- (at (select {r: (* (in x CS) (deltas x)) from: TW by: g where: (> x 0.6)}) 'r)
+(at (select {r: (hd2 x) from: TW by: g}) 'r) -- (at (select {r: (+ (find CS x) (sums x)) from: TW by: g}) 'r)
+(at (select {r: (sum (hd2 x)) from: TW by: g}) 'r) -- (at (select {r: (sum (+ (find CS x) (sums x))) from: TW by: g}) 'r)
+(at (select {r: (hd3 x) from: TW by: g}) 'r) -- (at (select {r: (* (in x (list 1.0 3.0)) (deltas x)) from: TW by: g}) 'r)
+(set hs (fn [a] (in a CS)))
+(set hfs (fn [a] (find CS a)))
+(at (select {r: (hs x) from: TW by: g}) 'r) -- (at (select {r: (in x CS) from: TW by: g}) 'r)
+(at (select {r: (hfs x) from: TW by: g}) 'r) -- (at (select {r: (find CS x) from: TW by: g}) 'r)
+;; A helper given the columns that also calls a running builtin is one call
+;; per group, the direct call over the group's rows: its deltas or sums
+;; read the group's rows too, where the same body written inline runs them
+;; over the whole table
+(set hh (fn [a b] (let m (in a b)) (* m (deltas a))))
+(set hf3 (fn [a b] (let m (find a b)) (+ m (sums b))))
+(set GWhh (map (fn [k] (GW (fn [xs ws] (* (in xs ws) (deltas xs))) k)) [0 1 2]))
+(set GWhf (map (fn [k] (GW (fn [xs ws] (+ (find ws xs) (sums xs))) k)) [0 1 2]))
+GWhh -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])
+GWhf -- (list [3.5 0Nf] [0Nf 2.5] [0Nf 0Nf])
+(at (select {r: (hh x w) from: TW by: g}) 'r) -- GWhh
+(at (select {r: (sum (hh x w)) from: TW by: g}) 'r) -- (map sum GWhh)
+(at (select {r: (hf3 w x) from: TW by: g}) 'r) -- GWhf
+(at (update {r: (hh x w) from: TW by: g}) 'r) -- (raze GWhh)
+;; A helper that reads the columns by their own names, a free name no
+;; parameter or let of its body hides, is the call written in place (#2047):
+;; each group's rows, named, aliased or written in place, through a let too
+(set gz (fn [] (in x w)))
+(set gz2 (fn [] (let q 1) (in x w)))
+(set gza gz)
+(set gzn (fn [] (not-in x w)))
+(set gzf (fn [] (let q 1) (find w x)))
+(set gzl (fn [] (let c w) (in x c)))
+(at (select {r: (gz) from: TW by: g}) 'r) -- GWin
+(at (select {r: (gz2) from: TW by: g}) 'r) -- GWin
+(at (select {r: (gza) from: TW by: g}) 'r) -- GWin
+(at (select {r: ((fn [] (let q 1) (in x w))) from: TW by: g}) 'r) -- GWin
+(at (select {r: (sum (gz)) from: TW by: g}) 'r) -- (map sum GWin)
+(at (select {r: (sum (gz2)) from: TW by: g}) 'r) -- (map sum GWin)
+(at (select {r: (gzn) from: TW by: g}) 'r) -- GWnot
+(at (select {r: (gzf) from: TW by: g}) 'r) -- GWfind
+(at (select {r: (gzl) from: TW by: g}) 'r) -- GWin
+(at (select {r: (gz) from: TW by: g where: (> x 0.6)}) 'r) -- (map (fn [k] (GWk in k)) [0 1 2])
+;; a free name that is a global and no column of the table is the same set
+;; for every group: the helper keeps its whole-table call, as inline
+(set gy [1.0 3.0])
+(set gzy (fn [] (let q 1) (in x gy)))
+(set hdy (fn [] (let b (in x gy)) (* b (deltas x))))
+(at (select {r: (gzy) from: TW by: g}) 'r) -- (at (select {r: (in x gy) from: TW by: g}) 'r)
+(at (select {r: (hdy) from: TW by: g}) 'r) -- (at (select {r: (* (in x gy) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (hdy) from: TW by: g}) 'r) -- (list [0Nf 0.0] [-8.0 0.0] [2.5 0.0])
+;; a column of the same name as a global is the column the helper reads
+(set cv [1.0 3.0 7.0])
+(set gzv (fn [] (let q 1) (in x cv)))
+(set TV (table [w x g cv] (list [1.0 2.5 3.0 0.5 1.5 2.0] [2.5 9.0 1.0 0.5 3.0 7.0] [0 0 1 1 2 2] [1.0 1.0 3.0 3.0 7.0 7.0])))
+(at (select {r: (gzv) from: TV by: g}) 'r) -- (at (select {r: (in x cv) from: TV by: g}) 'r)
+(at (select {r: (gzv) from: TV by: g}) 'r) -- (list [false false] [false false] [false true])
+;; A parameter is the rows only when the call gives it a column's rows: the
+;; same helper given a global or a vector written in place keeps its
+;; whole-table call, as the body written inline, by name or by an alias
+(set hha hh)
+(set hs2 (fn [a s] (in a s)))
+(at (select {r: (hh x CS) from: TW by: g}) 'r) -- (at (select {r: (* (in x CS) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (hh x CS) from: TW by: g}) 'r) -- (list [0Nf 0.0] [-8.0 0.0] [2.5 4.0])
+(at (select {r: (hh x [1.0 3.0 7.0]) from: TW by: g}) 'r) -- (at (select {r: (* (in x CS) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (hha x CS) from: TW by: g}) 'r) -- (at (select {r: (* (in x CS) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (hf3 CS x) from: TW by: g}) 'r) -- (at (select {r: (+ (find CS x) (sums x)) from: TW by: g}) 'r)
+(at (select {r: (hf3 CS x) from: TW by: g}) 'r) -- (list [0Nf 0Nf] [12.5 0Nf] [17.0 25.0])
+(at (select {r: ((fn [a b] (let m (in a b)) (* m (deltas a))) x CS) from: TW by: g}) 'r) -- (at (select {r: (* (in x CS) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (hs2 x CS) from: TW by: g}) 'r) -- (at (select {r: (in x CS) from: TW by: g}) 'r)
+(at (select {r: (hs2 x w) from: TW by: g}) 'r) -- GWin
+;; an operand through a helper the body calls is what that helper gives
+;; its arguments: the rows through (+ y 0.0), a global through (fn [y] CS)
+(set Bn2 (fn [y] (+ y 0.0)))
+(set An2 (fn [a b] (in (Bn2 a) b)))
+(set An3 (fn [a b] (let m (Bn2 a)) (in m b)))
+(set Bk (fn [y] CS))
+(set An4 (fn [a b] (let m (in a (Bk b))) (* m (deltas a))))
+(at (select {r: (An2 x w) from: TW by: g}) 'r) -- GWin
+(at (select {r: (An3 x w) from: TW by: g}) 'r) -- GWin
+(at (select {r: (An4 x w) from: TW by: g}) 'r) -- (at (select {r: (* (in x CS) (deltas x)) from: TW by: g}) 'r)
+;; a let read in the order the body runs: a let after the membership does
+;; not hide the column it read, one before it does
+(set hg1 (fn [] (let r0 (in x w)) (let w CS) r0))
+(set hg2 (fn [] (let w CS) (let b (in x w)) (* b (deltas x))))
+(at (select {r: (hg1) from: TW by: g}) 'r) -- GWin
+(at (select {r: (hg2) from: TW by: g}) 'r) -- (at (select {r: (* (in x CS) (deltas x)) from: TW by: g}) 'r)
+;; a helper whose body calls one reading the columns by their names is one
+;; call per group, the direct call over the group's rows
+(set hdk (fn [a] (let b (in a CS)) (let c (gz)) (* b (deltas a))))
+(at (select {r: (hdk x) from: TW by: g}) 'r) -- (map (fn [k] (GW (fn [xs ws] (* (in xs CS) (deltas xs))) k)) [0 1 2])
+;; a chain of lets each reading the one before several times is read once
+;; per let: the set at its end, w scaled back to itself, is the group's
+(set h4b (fn [a b] (let c1 b) (let c2 (/ (+ (+ c1 c1) (+ c1 c1)) 4.0)) (let c3 (/ (+ (+ c2 c2) (+ c2 c2)) 4.0)) (let c4 (/ (+ (+ c3 c3) (+ c3 c3)) 4.0)) (let c5 (/ (+ (+ c4 c4) (+ c4 c4)) 4.0)) (let c6 (/ (+ (+ c5 c5) (+ c5 c5)) 4.0)) (let c7 (/ (+ (+ c6 c6) (+ c6 c6)) 4.0)) (let c8 (/ (+ (+ c7 c7) (+ c7 c7)) 4.0)) (in a c8)))
+(at (select {r: (h4b x w) from: TW by: g}) 'r) -- GWin
+;; A helper of one statement the planner writes in place answers as its body
+;; written there: its in tests each group's rows and its deltas runs over the
+;; whole table.  One of several statements answers as the direct call over
+;; each group's rows, its deltas the group's too
+(set h1s (fn [a b] (* (in a b) (deltas a))))
+(set h2s (fn [a b] (let m (in a b)) (* m (deltas a))))
+(at (select {r: (h1s x w) from: TW by: g}) 'r) -- (at (select {r: (* (in x w) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (h1s x w) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0.0 -0.5] [0.0 0.0])
+(at (select {r: (h2s x w) from: TW by: g}) 'r) -- (map (fn [k] (GW h2s k)) [0 1 2])
+(at (select {r: (h2s x w) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])
+;; An update under where: and no by: reads the membership over the whole
+;; table and writes it to the kept rows, as before, with a helper beside it
+;; too; under by: it is each group's
+(set hk (fn [a] (let y a) (* 0 y)))
+(at (update {r: (+ (in x w) (hk x)) from: TW where: (> x 1.0)}) 'r) -- [1.0 0.0 0Nf 0Nf 1.0 0.0]
+(at (update {r: (+ (find w x) (hk x)) from: TW where: (> x 1.0)}) 'r) -- [1.0 0Nf 0Nf 0Nf 2.0 0Nf]
+(at (update {r: (+ (not-in x w) (hk x)) from: TW where: (> x 1.0)}) 'r) -- [0.0 1.0 0Nf 0Nf 0.0 1.0]
+(at (update {r: (+ (in x w) ((fn [a] (let y a) (* 0 y)) x)) from: TW where: (> x 1.0)}) 'r) -- [1.0 0.0 0Nf 0Nf 1.0 0.0]
+(at (update {w: (+ (in x w) (hk x)) from: TW where: (> x 1.0)}) 'w) -- [1.0 0.0 3.0 0.5 1.0 0.0]
+(at (update {r: (+ (in x w) (hk x)) from: TW by: g}) 'r) -- (raze (map (fn [k] (GW (fn [xs ws] (+ (in xs ws) (hk xs))) k)) [0 1 2]))
+(at (select {r: (+ (in x w) (hk x)) from: TW by: g}) 'r) -- (map (fn [k] (GW (fn [xs ws] (+ (in xs ws) (hk xs))) k)) [0 1 2])
+;; A helper of several statements whose body holds control flow or calls a
+;; lambda through map and its kin keeps its whole-table call, as dev: over a
+;; global set that is the answer written inline too
+(set hmp (fn [a] (let m (map (fn [s y] (in y s)) CS a)) (* m (deltas a))))
+(set hmq (fn [a] (let m (map (fn [s y] (find s y)) CS a)) (+ m (sums a))))
+(set hml (fn [a] (let m (map-left (fn [y s] (in y s)) a CS)) (* m (deltas a))))
+(set hmr (fn [a] (let m (map-right (fn [s y] (in y s)) CS a)) (* m (deltas a))))
+(at (select {r: (hmp x) from: TW by: g}) 'r) -- (at (select {r: (* (map (fn [s y] (in y s)) CS x) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (hmp x) from: TW by: g}) 'r) -- (list [0Nf 0.0] [-8.0 0.0] [2.5 4.0])
+(at (select {r: (hmq x) from: TW by: g}) 'r) -- (at (select {r: (+ (map (fn [s y] (find s y)) CS x) (sums x)) from: TW by: g}) 'r)
+(at (select {r: (hml x) from: TW by: g}) 'r) -- (at (select {r: (* (map-left (fn [y s] (in y s)) x CS) (deltas x)) from: TW by: g}) 'r)
+(at (select {r: (hmr x) from: TW by: g}) 'r) -- (at (select {r: (* (map-right (fn [s y] (in y s)) CS x) (deltas x)) from: TW by: g}) 'r)
+(set FLAG 1)
+(set CS2 [2.5 0.5])
+(set ifb1 (fn [a] (if (> 1 0) (let w CS) (let w CS)) (let m (in a w)) (* m (deltas a))))
+(set ifb4 (fn [a] (if (> FLAG 0) (let w CS) (let w CS2)) (let m (in a w)) (* m (deltas a))))
+(set ifb5 (fn [a b] (if (> FLAG 0) (let b CS) 0) (let m (in a b)) (* m (deltas a))))
+(set ifb6 (fn [a b] (let s (if (> FLAG 0) CS b)) (let m (in a s)) (* m (deltas a))))
+(set ifb7 (fn [a b] (if (> FLAG 0) (let b CS) (let b CS2)) (let m (in a b)) (* m (deltas a))))
+(set INCS (at (select {r: (* (in x CS) (deltas x)) from: TW by: g}) 'r))
+INCS -- (list [0Nf 0.0] [-8.0 0.0] [2.5 4.0])
+(at (select {r: (ifb1 x) from: TW by: g}) 'r) -- INCS
+(at (select {r: (ifb4 x) from: TW by: g}) 'r) -- INCS
+(at (select {r: (ifb5 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (ifb6 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (ifb7 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (sum (ifb7 x w)) from: TW by: g}) 'r) -- (at (select {r: (sum (* (in x CS) (deltas x))) from: TW by: g}) 'r)
+;; lets in code that may not run, a membership of the rows in code that may
+;; not run: the set at the end is CS, as written inline
+(set FLAG0 0)
+(set hA1 (fn [a b] (let s b) (if (> FLAG0 0) 0 (== (type (let s CS)) (type CS)) 1 2) (let m (in a s)) (* m (deltas a))))
+(set hA2 (fn [a b] (let s b) (if (> FLAG0 0) 0 false 1 (in 1.0 (let s CS)) 2 3) (let m (in a s)) (* m (deltas a))))
+(set hA3 (fn [a b] (let s b) (if (> FLAG0 0) 0 (in 1.0 (let s CS)) 1) (let m (in a s)) (* m (deltas a))))
+(set hB1 (fn [a b] (let s CS) (and (> FLAG0 0) (in 1.0 (let s b))) (let m (in a s)) (* m (deltas a))))
+(set hB2 (fn [a b] (let s CS) (or (< FLAG0 1) (in 1.0 (let s b))) (let m (in a s)) (* m (deltas a))))
+(set hC1 (fn [a b] (let s CS) (while (> FLAG0 0) (let s b)) (let m (in a s)) (* m (deltas a))))
+(set hC2 (fn [a b] (let s CS) (times FLAG0 (let s b)) (let m (in a s)) (* m (deltas a))))
+(set hD1 (fn [a b] (let s CS) (try (+ (raise "x") (in 1.0 (let s b))) 0) (let m (in a s)) (* m (deltas a))))
+(set hE2 (fn [a b] (let m (if (> FLAG0 0) (in a b) (in a CS))) (* m (deltas a))))
+(set hE3 (fn [a b] (if (> FLAG0 0) (set ZZ (in a b))) (* (in a CS) (deltas a))))
+(set hE4 (fn [a b] (while (> FLAG0 0) (in a b)) (* (in a CS) (deltas a))))
+(set hE6 (fn [a b] (if (> FLAG0 0) (in a b) false) (* (in a CS) (deltas a))))
+(at (select {r: (hA1 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hA2 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hA3 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hB1 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hB2 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hC1 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hC2 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hD1 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hE2 x w) from: TW by: g}) 'r) -- (map (fn [k] (GW hE2 k)) [0 1 2])
+(at (select {r: (hE3 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hE4 x w) from: TW by: g}) 'r) -- INCS
+(at (select {r: (hE6 x w) from: TW by: g}) 'r) -- (map (fn [k] (GW hE6 k)) [0 1 2])
+;; a helper of one statement with an if is written in place, so an aggregate
+;; of it reads the group's rows, as written inline
+(set hE7 (fn [a b] (if (> FLAG 0) (in a b) (in a CS))))
+(at (select {r: (sum (hE7 x w)) from: TW by: g}) 'r) -- (map (fn [k] (GW (fn [xs ws] (sum (hE7 xs ws))) k)) [0 1 2])
+
+;; A helper whose body is a do, or an if whose arms the walk follows, is
+;; one call per group as its written form is, alone and under an aggregate
+(set hdo1 (fn [a b] (do (in a b))))
+(set hdo2 (fn [a b] (do (let c b) (find c a))))
+(set hif1 (fn [a b] (if (> FLAG 0) (in a b) false)))
+(at (select {r: (hdo1 x w) from: TW by: g}) 'r) -- GWin
+(at (select {r: (hdo1 x w) from: TW by: g}) 'r) -- (at (select {r: (do (in x w)) from: TW by: g}) 'r)
+(at (select {r: (sum (hdo1 x w)) from: TW by: g}) 'r) -- (map sum GWin)
+(at (select {r: ((fn [a b] (do (in a b))) x w) from: TW by: g}) 'r) -- GWin
+(at (select {r: (sum ((fn [a b] (do (in a b))) x w)) from: TW by: g}) 'r) -- (map sum GWin)
+(at (select {r: (hdo2 x w) from: TW by: g}) 'r) -- GWfind
+(at (select {r: (hif1 x w) from: TW by: g}) 'r) -- GWin
+(at (select {r: (hif1 x w) from: TW by: g}) 'r) -- (at (select {r: (if (> FLAG 0) (in x w) false) from: TW by: g}) 'r)
+(at (select {r: (sum (hif1 x w)) from: TW by: g}) 'r) -- (map sum GWin)
+;; Each group's in, not-in and find of a column in a column is one pass
+;; over the groups: integer keys in a narrow range and wide ones, floats
+;; with 0.0 and -0.0 one key and nulls another, symbols, dates; alone,
+;; summed, counted, under any other aggregate and through a helper that
+;; only names its parameters
+(set GD (fn [T f k] (let ix (where (== (at T 'g) k))) (f (at (at T 'x) ix) (at (at T 'w) ix))))
+(set GDK (fn [T f] (map (fn [k] (GD T f k)) (distinct (at T 'g)))))
+(set fd (fn [a b] (find b a)))
+(set hpa (fn [p q] (let c q) (let d c) (in p d)))
+(set TI (table [x w g] (list [1 5 9 5 2 7 7 1] [5 1 2 9 7 0 1 3] [0 0 1 1 2 2 0 1])))
+(set TJ (table [x w g] (list [1 500000000000 9 5 2 -7 7 1] [500000000000 1 2 9 -7 0 1 3] [0 0 1 1 2 2 0 1])))
+(set TF (table [x w g] (list [0.0 -0.0 0Nf 2.5 0Nf 1.0] [-0.0 0Nf 0.0 2.5 1.5 0Nf] [0 0 0 1 1 1])))
+(set TS2 (table [x w g] (list ['a 'b 'c 'a 'd 'b] ['b 'c 'e 'd 'e 'a] [0 0 0 1 1 1])))
+(set TD (table [x w g] (list [2024.01.01 2024.01.02 2024.01.03 2024.01.01] [2024.01.02 2024.01.01 2024.01.01 2024.01.05] [0 0 1 1])))
+(at (select {r: (in x w) from: TI by: g}) 'r) -- (GDK TI in)
+(at (select {r: (not-in x w) from: TI by: g}) 'r) -- (GDK TI not-in)
+(at (select {r: (find w x) from: TI by: g}) 'r) -- (GDK TI fd)
+(at (select {r: (sum (in x w)) from: TI by: g}) 'r) -- (map sum (GDK TI in))
+(at (select {r: (sum (not-in x w)) from: TI by: g}) 'r) -- (map sum (GDK TI not-in))
+(at (select {r: (sum (find w x)) from: TI by: g}) 'r) -- (map sum (GDK TI fd))
+(at (select {r: (count (in x w)) from: TI by: g}) 'r) -- (map count (GDK TI in))
+(at (select {r: (avg (in x w)) from: TI by: g}) 'r) -- (map avg (GDK TI in))
+(at (select {r: (max (find w x)) from: TI by: g}) 'r) -- (map max (GDK TI fd))
+(at (select {r: (hpa x w) from: TI by: g}) 'r) -- (GDK TI in)
+(at (select {r: (sum (hpa x w)) from: TI by: g}) 'r) -- (map sum (GDK TI in))
+(at (select {r: (in x w) from: TJ by: g}) 'r) -- (GDK TJ in)
+(at (select {r: (find w x) from: TJ by: g}) 'r) -- (GDK TJ fd)
+(at (select {r: (in x w) from: TF by: g}) 'r) -- (at (select {r: ((fn [a b] (in a b)) x w) from: TF by: g}) 'r)
+(at (select {r: (in x w) from: TF by: g}) 'r) -- (list [true true false] [true false false])
+(at (select {r: (find w x) from: TF by: g}) 'r) -- (GDK TF fd)
+(at (select {r: (in x w) from: TS2 by: g}) 'r) -- (GDK TS2 in)
+(at (select {r: (find w x) from: TS2 by: g}) 'r) -- (GDK TS2 fd)
+(at (select {r: (in x w) from: TD by: g}) 'r) -- (GDK TD in)
+(at (select {r: (find w x) from: TD by: g}) 'r) -- (GDK TD fd)
+(at (select {r: (in x w) from: TI by: g where: (> x 1)}) 'r) -- (GDK (select {from: TI where: (> x 1)}) in)
+;; a null is in no set and not in one either, as on every query route
+;; (#2283); find finds it where the group's set holds one.  An I64 null and
+;; values near either limit key the one pass as any other value
+(set TN (table [x w g] (list [0N 1 2 0N 5 0N] [0N 2 1 3 0N 9] [0 0 0 1 1 1])))
+(set TNF (table [x w g] (list [0Nf 1.0 0Nf 2.0] [0Nf 1.0 3.0 0Nf] [0 0 1 1])))
+(set TNS (table [x w g] (list (as 'SYM ["a" "" "b" ""]) (as 'SYM ["" "a" "" "c"]) [0 0 1 1])))
+(set TX (table [x w g] (list [-9223372036854775807 9223372036854775807 0N 5] [9223372036854775807 0N -9223372036854775807 5] [0 0 1 1])))
+(at (select {r: (in x w) from: TN by: g}) 'r) -- (list [false true true] [false false false])
+(at (select {r: (not-in x w) from: TN by: g}) 'r) -- (list [false false false] [false true false])
+(at (select {r: (find w x) from: TN by: g}) 'r) -- (list [0 2 1] [1 0Nl 1])
+(at (select {r: (sum (in x w)) from: TN by: g}) 'r) -- [2 0]
+(at (select {r: (sum (not-in x w)) from: TN by: g}) 'r) -- [0 1]
+(at (select {r: (in x w) from: TN by: g}) 'r) -- (at (select {r: ((fn [a b] (in a b)) x w) from: TN by: g}) 'r)
+(at (select {r: (not-in x w) from: TN by: g}) 'r) -- (at (select {r: ((fn [a b] (not-in a b)) x w) from: TN by: g}) 'r)
+(at (select {r: (find w x) from: TN by: g}) 'r) -- (at (select {r: ((fn [a b] (find b a)) x w) from: TN by: g}) 'r)
+(raze (at (select {r: (in x w) from: TN by: g}) 'r)) -- (at (update {r: (in x w) from: TN by: g}) 'r)
+(raze (at (select {r: (find w x) from: TN by: g}) 'r)) -- (at (update {r: (find w x) from: TN by: g}) 'r)
+(at (select {r: (in x w) from: TNF by: g}) 'r) -- (at (select {r: ((fn [a b] (in a b)) x w) from: TNF by: g}) 'r)
+(at (select {r: (in x w) from: TNF by: g}) 'r) -- (list [false true] [false false])
+(at (select {r: (find w x) from: TNF by: g}) 'r) -- (at (select {r: ((fn [a b] (find b a)) x w) from: TNF by: g}) 'r)
+(at (select {r: (in x w) from: TNS by: g}) 'r) -- (at (select {r: ((fn [a b] (in a b)) x w) from: TNS by: g}) 'r)
+(at (select {r: (in x w) from: TNS by: g}) 'r) -- (list [true false] [false false])
+(at (select {r: (find w x) from: TNS by: g}) 'r) -- (at (select {r: ((fn [a b] (find b a)) x w) from: TNS by: g}) 'r)
+(at (select {r: (in x w) from: TX by: g}) 'r) -- (list [false true] [false true])
+(at (select {r: (in x w) from: TX by: g}) 'r) -- (at (select {r: ((fn [a b] (in a b)) x w) from: TX by: g}) 'r)
+(at (select {r: (find w x) from: TX by: g}) 'r) -- (list [0Nl 0] [0Nl 1])
+
 ;; Known bugs found alongside, not fixed here:
+;; A helper of several statements (or a lambda) whose body holds control
+;; flow (if, and, or, do, while, times, try, set) or calls a lambda through
+;; map and its kin keeps its whole-table call under by:, as dev, though its
+;; in, not-in or find of the rows in the rows should see each group's rows,
+;; as the direct call over the group's rows does:
+;; (set hm6 (fn [a] (map (fn [y] (in y w)) a)))
+;; (at (select {r: (hm6 x) from: TW by: g}) 'r) -- (list [true false] [false true] [false false])   ;; xfail BUG: a lambda handed to map in a helper: dev's [[true false] [true true] [true false]]
+;; (set hin (fn [y] (in y w)))
+;; (set hm7 (fn [a] (map hin a)))
+;; (at (select {r: (hm7 x) from: TW by: g}) 'r) -- (list [true false] [false true] [false false])   ;; xfail BUG: a helper handed to map by its name: dev's [[true false] [true true] [true false]]
+;; (set hm7d (fn [a] (let m (map hin a)) (* m (deltas a))))
+;; (at (select {r: (hm7d x) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])   ;; xfail BUG: dev's [[0Nf 0.0] [-8.0 -0.5] [2.5 0.0]]
+;; (set hml2 (fn [a] (let f (fn [y] (in y w))) (map f a)))
+;; (at (select {r: (hml2 x) from: TW by: g}) 'r) -- (list [true false] [false true] [false false])   ;; xfail BUG: a lambda bound by a let and handed to map: dev's [[true false] [true true] [true false]]
+;; (set hml3 (fn [a] (let f (fn [y] (in y w))) (let m (map f a)) (* m (deltas a))))
+;; (at (select {r: (hml3 x) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])   ;; xfail BUG: dev's [[0Nf 0.0] [-8.0 -0.5] [2.5 0.0]]
+;; (set hdod (fn [a b] (do (let b CS) 0) (let m (in a b)) (* m (deltas a))))
+;; (at (select {r: (hdod x w) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])   ;; xfail BUG: a do in the body: dev's [[0Nf 0.0] [-8.0 -0.5] [2.5 0.0]]
+;; (set hdead (fn [a b] (let s b) (if false (let s CS) 0) (let m (in a s)) (* m (deltas a))))
+;; (at (select {r: (hdead x w) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])   ;; xfail BUG: an if under a test written as false: dev's [[0Nf 0.0] [-8.0 -0.5] [2.5 0.0]]
+;; (set htrue (fn [a b] (let s CS) (if true (let s b) 0) (let m (in a s)) (* m (deltas a))))
+;; (at (select {r: (htrue x w) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])   ;; xfail BUG: an if under a test written as true: dev's [[0Nf 0.0] [-8.0 -0.5] [2.5 0.0]]
+;; (set hif (fn [a b] (if (> 0 1) (let b CS) 0) (let m (in a b)) (* m (deltas a))))
+;; (at (select {r: (hif x w) from: TW by: g}) 'r) -- (list [0Nf 0.0] [0Nf -0.5] [0Nf 0.0])   ;; xfail BUG: an if arm that never runs: dev's [[0Nf 0.0] [-8.0 -0.5] [2.5 0.0]]
+;; (at (select {r: (find w x) from: TW}) 'r) -- (find (at TW 'w) (at TW 'x))   ;; xfail BUG: a keyless select calls find row by row, so a haystack column of atoms raises type ("vec arg must be a list"), with or without where:, as map did before #2103
 ;; (at (select {c: (sum (in s (list "qq"))) from: TG by: (> n 2)}) 'c) -- [1 1]   ;; xfail BUG: an aggregate evaluated per group needs one column group key; a computed or multi-column key errors "could not resolve scalar group key symbol" (also (sum (reverse n)))
 ;; Name resolution inside a query (planned binder work), not `in` itself:
 ;; (at (select {c: (in 's (list 's)) from: TS}) 'c) -- [true]   ;; xfail BUG: a quoted symbol that names a column reads the column, here and in (== y 'y) or {c: 'y}
@@ -301,9 +657,11 @@
 ;; empty string, an integer null, a date null and the untyped null are
 ;; different values, as 'a, "a", 1 and a date are — rayforce 1 answered so.
 ;; Every null used to equal every other one, and distinct collapsed them.
-(in [' 'a] "") -- [false false]
+;; A string set against a SYM subject is the exception: `in` reads its
+;; strings as the symbols they spell, "" as the null symbol, as a query does.
+(in [' 'a] "") -- [true false]
 (in [0Nl 1] "") -- [false false]
-(in ['a '] [""]) -- [false false]
+(in ['a '] [""]) -- [false true]
 (in [0Nl 1] [""]) -- [false false]
 (in (list 0Nl ') (list "")) -- [false false]
 (in (list null 1) [0Nl]) -- [false false]
@@ -355,14 +713,163 @@
 (set SETY (list 'qq 'zz))
 (set TYS (table [y n] (list ['p 'qq 'zz] [1 2 3])))
 (at (select {from: TYS where: (in y SETY)}) 'n) -- [2 3]
-;; a LIST column's cell may be a vector: no verdict per row, a clean error
-(set TLS (table [l n] (list (list ["a" "b"] "a" ["c"]) [1 2 3])))
-(select {from: TLS where: (in l ["a"])}) !- nyi
+;; a LIST column answers on every route of a query as the bare in over its
+;; cells.  As the subject each cell's membership is the answer, a list when
+;; a cell is a vector, which a where: takes as no mask, as `where` does
+(set LS (list ["a" "b"] "a" ["c"]))
+(set TLS (table [l n] (list LS [1 2 3])))
+(where (in LS ["a"])) !- type
+(select {from: TLS where: (in l ["a"])}) !- type
+(select {from: TLS where: (not-in l "a")}) !- type
+(at (select {r: (in l ["a"]) from: TLS}) 'r) -- (in LS ["a"])
+(at (select {r: (in l "a") from: TLS}) 'r) -- (in LS "a")
+(at (select {r: (not-in l ["a" "c"]) from: TLS}) 'r) -- (not-in LS ["a" "c"])
+(at (update {r: (in l "a") from: TLS}) 'r) -- (in LS "a")
+;; a column of atoms of mixed types, which (table) would not keep a LIST
+(set LA (list "a" "c" 1 "b" 'x 2.5))
+(set GA [0 0 1 1 2 2])
+(set TLA (drop (table [l n g] (list (concat (list [0]) LA) (concat -1 (til 6)) (concat 0 GA))) 1))
+(type (at TLA 'l)) -- 'LIST
+(at (select {from: TLA where: (in l ["a" "b"]) n: n}) 'n) -- (where (in LA ["a" "b"]))
+(at (select {from: TLA where: (in l "a") n: n}) 'n) -- (where (in LA "a"))
+(at (select {from: TLA where: (not-in l ["a" "b"]) n: n}) 'n) -- (where (not-in LA ["a" "b"]))
+(at (select {from: TLA where: (in l [1 2]) n: n}) 'n) -- (where (in LA [1 2]))
+(at (select {from: TLA where: (in l ['x]) n: n}) 'n) -- (where (in LA ['x]))
+(at (select {from: TLA where: (and (> n 0) (in l ["a" "b"])) n: n}) 'n) -- (where (and (> (til 6) 0) (in LA ["a" "b"])))
+(at (select {r: (in l ["a" "b"]) from: TLA}) 'r) -- (in LA ["a" "b"])
+(at (select {r: (not-in l [1 2]) from: TLA}) 'r) -- (not-in LA [1 2])
+(at (select {r: (in l 2.5) from: TLA}) 'r) -- (in LA 2.5)
+(at (select {r: (in l ["a" "b"]) from: TLA where: (> n 2)}) 'r) -- (in (drop LA 3) ["a" "b"])
+(at (select {r: (sum (in l ["a" "b"])) from: TLA by: g}) 'r) -- (map (fn [k] (sum (in (at LA (where (== GA k))) ["a" "b"]))) [0 1 2])
+(at (update {r: (in l ["a" "b"]) from: TLA}) 'r) -- (in LA ["a" "b"])
+(at (update {n: 99 from: TLA where: (in l ["a" "b"])}) 'n) -- [99 1 2 99 4 5]
+(at (update {n: 99 from: TLA where: (not-in l ["a" "b"])}) 'n) -- [0 99 99 3 99 99]
+;; as the set its cells are values of any type, matched whole
+(set LB (list [9 9] 1 "a" 3 'x 2.5))
+(set TLB (table [n l f y g] (list (til 6) LB [1.0 2.5 3.0 0.5 1.5 2.0] ['a 'x 'c 'd 'e 'b] GA)))
+(at (select {from: TLB where: (in n l) n: n}) 'n) -- (where (in (til 6) LB))
+(at (select {from: TLB where: (not-in n l) n: n}) 'n) -- (where (not-in (til 6) LB))
+(at (select {from: TLB where: (in f l) n: n}) 'n) -- (where (in [1.0 2.5 3.0 0.5 1.5 2.0] LB))
+(at (select {from: TLB where: (in y l) n: n}) 'n) -- (where (in ['a 'x 'c 'd 'e 'b] LB))
+(at (select {r: (in n l) from: TLB}) 'r) -- (in (til 6) LB)
+(at (update {r: (in n l) from: TLB}) 'r) -- (in (til 6) LB)
+(at (select {r: (in n l) from: TLB by: g}) 'r) -- (map (fn [k] (in (at (til 6) (where (== GA k))) (at LB (where (== GA k))))) [0 1 2])
+(at (select {r: (in f l) from: TLB}) 'r) -- (in [1.0 2.5 3.0 0.5 1.5 2.0] LB)
+;; a projection reads the whole columns, not each row's cell against the
+;; other column's cell, which answered false on every row here
+(set FB [1.0 2.5 3.0 0.5 1.5 2.0])
+(at (select {r: (not-in f l) from: TLB}) 'r) -- (not-in FB LB)
+(at (select {r: (not (in f l)) from: TLB}) 'r) -- (not (in FB LB))
+(at (select {n: n r: (in f l) from: TLB}) 'r) -- (in FB LB)
+(at (select {r: (in f l) from: TLB where: (> n 0)}) 'r) -- (in (drop FB 1) (drop LB 1))
+(at (select {r: (in l f) from: TLB}) 'r) -- (in LB FB)
+(at (select {r: (not-in l f) from: TLB}) 'r) -- (not-in LB FB)
+(at (update {r: (in f l) from: TLB}) 'r) -- (in FB LB)
+(at (update {r: (in f l) from: TLB where: (> n 0)}) 'r) -- (concat false (in (drop FB 1) (drop LB 1)))
+(at (update {r: (in l f) from: TLB}) 'r) -- (in LB FB)
+;; so does one an earlier output names, or a helper or a lambda written in
+;; place reaches through its arguments, a let or a source column
+(at (select {a: l r: (in f a) from: TLB}) 'r) -- (in FB LB)
+(at (select {a: l r: (in f a) from: TLB where: (> n 0)}) 'r) -- (in (drop FB 1) (drop LB 1))
+(set HIN (fn [x y] (in x y)))
+(at (select {r: (HIN f l) from: TLB}) 'r) -- (in FB LB)
+(at (select {r: ((fn [x y] (in x y)) f l) from: TLB}) 'r) -- (in FB LB)
+(set HIL (fn [x] (in x l)))
+(at (select {r: (HIL f) from: TLB}) 'r) -- (in FB LB)
+(set HNI (fn [x y] (not-in y x)))
+(at (select {r: (HNI f l) from: TLB}) 'r) -- (not-in LB FB)
+(set HLET (fn [x y] (let z y) (in x z)))
+(at (select {r: (HLET f l) from: TLB}) 'r) -- (in FB LB)
+(at (select {r: ((fn [x y] (let z y) (not-in x z)) f l) from: TLB}) 'r) -- (not-in FB LB)
+(at (update {r: (HLET f l) from: TLB}) 'r) -- (in FB LB)
+(set HIF (fn [x y] (if (> 2 1) (let z y) (let z x)) (in x z)))
+(at (select {r: (HIF f l) from: TLB}) 'r) -- (in FB LB)
+(set HIF2 (fn [x y] (if (< 2 1) (let z x) (let z y)) (in x z)))
+(at (select {r: (HIF2 f l) from: TLB}) 'r) -- (in FB LB)
+(set HIF3 (fn [x y] (let z y) (if (> 1 2) (let z x) 0) (in x z)))
+(at (select {r: (HIF3 f l) from: TLB}) 'r) -- (in FB LB)
+(set HIF4 (fn [x y] (let z y) (if (> 1 2) (let z 7) 0) (in x z)))
+(at (select {r: (HIF4 f l) from: TLB}) 'r) -- (in FB LB)
+;; a lambda map gives each value of the column reads the set whole, as bare
+(at (select {r: (map (fn [c] (in c l)) f) from: TLB}) 'r) -- (map (fn [c] (in c LB)) FB)
+;; under by: a LIST column answers as a typed column of the same values:
+;; select reads the whole columns and splits the answer by group, update
+;; reads each group's rows
+(set WN [9.0 9.0 2.5 9.0 9.0 9.0])
+(set TLN (drop (table [f l w g] (list (concat 0.0 FB) (concat (list [0]) (as 'LIST WN)) (concat 0.0 WN) (concat 0 GA))) 1))
+(type (at TLN 'l)) -- 'LIST
+(at (select {r: (in f l) from: TLN by: g}) 'r) -- (at (select {r: (in f w) from: TLN by: g}) 'r)
+(at (select {r: (sum (in f l)) from: TLN by: g}) 'r) -- (at (select {r: (sum (in f w)) from: TLN by: g}) 'r)
+(at (update {r: (in f l) from: TLN by: g}) 'r) -- (at (update {r: (in f w) from: TLN by: g}) 'r)
+(at (update {r: (in f l) from: TLN by: g}) 'r) -- (take false 6)
+(at (select {r: (map (fn [c] (in c l)) f) from: TLN}) 'r) -- (at (select {r: (map (fn [c] (in c w)) f) from: TLN}) 'r)
+(at (select {r: (map (fn [c] (in c w)) f) from: TLN}) 'r) -- (map (fn [c] (in c WN)) FB)
+(at (select {r: (in f l) from: TLN}) 'r) -- (at (select {r: (in f w) from: TLN}) 'r)
+(at (select {r: (in f l) from: TLN}) 'r) -- [false true false false false false]
+;; a computed LIST set answers the same
+(at (select {r: (in n (reverse l)) from: TLB}) 'r) -- (in (til 6) (reverse LB))
+(at (select {from: TLB where: (in f (reverse l)) n: n}) 'n) -- (where (in [1.0 2.5 3.0 0.5 1.5 2.0] (reverse LB)))
+;; a string, GUID or SYM column against a LIST column answers as before
+(set LSL (list [9 9] "a" "" 'x))
+(set TSL (table [s l] (list ["a" "b" "zz" ""] LSL)))
+(at (select {r: (in s l) from: TSL}) 'r) -- (in ["a" "b" "zz" ""] LSL)
+(at (select {r: (not-in s l) from: TSL}) 'r) -- (not-in ["a" "b" "zz" ""] LSL)
+(set GG (guid 3))
+(set LG (list [9 9] (at GG 1) "x"))
+(set TG (table [u l] (list GG LG)))
+(at (select {r: (in u l) from: TG}) 'r) -- (in GG LG)
+(at (select {r: (in u l) from: TG}) 'r) -- [false true false]
+(set LSY (list "a" 'b 1))
+(set TSY (drop (table [y l] (list ['z 'a 'b 'c] (concat (list [0]) LSY))) 1))
+(type (at TSY 'l)) -- 'LIST
+(at (select {from: TSY where: (in y l) n: y}) 'n) -- ['a 'b]
+;; an atom against it is one verdict, spread over the rows
+(at (select {r: (in 1 l) from: TLB}) 'r) -- (take (in 1 LB) 6)
+(at (select {r: (not-in 1 l) from: TLB}) 'r) -- (take (not-in 1 LB) 6)
+(at (select {from: TLB where: (in 1 l) n: n}) 'n) -- (where (take (in 1 LB) 6))
+(at (select {from: TLB where: (in 'x l) n: n}) 'n) -- (where (take (in 'x LB) 6))
+(at (select {from: TLB where: (in 2.5 l) n: n}) 'n) -- (where (take (in 2.5 LB) 6))
+(at (select {from: TLB where: (not-in 7 l) n: n}) 'n) -- (where (take (not-in 7 LB) 6))
+(set LE (list [1 2] "" "a" "" (list) "b"))
+(set TLE (table [l g n] (list LE [1 1 2 2 3 3] (til 6))))
+(at (select {from: TLE where: (in "a" l) n: n}) 'n) -- (where (take (in "a" LE) 6))
+(at (select {from: TLE where: (in "zz" l) n: n}) 'n) -- (where (take (in "zz" LE) 6))
+(at (select {from: TLE where: (not-in "a" l) n: n}) 'n) -- (where (take (not-in "a" LE) 6))
+(at (select {from: TLE where: (not-in "zz" l) n: n}) 'n) -- (where (take (not-in "zz" LE) 6))
+(at (select {from: TLE where: (and (> n 1) (in "a" l)) n: n}) 'n) -- [2 3 4 5]
+(at (select {from: TLE where: (and (> n 2) (in "a" l)) n: n}) 'n) -- [3 4 5]
+(at (select {r: (in "a" l) from: TLE by: g}) 'r) -- (map (fn [k] (in "a" (at LE (where (== [1 1 2 2 3 3] k))))) [1 2 3])
+(at (select {c: (count n) from: TLE where: (in "a" l) by: g}) 'c) -- [2 2 2]
+(at (update {n: 99 from: TLE where: (in "a" l)}) 'n) -- (take 99 6)
+(at (update {n: 99 from: TLE where: (in "zz" l)}) 'n) -- (til 6)
+;; a string atom against a string atom answers per character, as bare
+(at (select {r: (in "a" "a") from: TLE}) 'r) -- (take (enlist (in "a" "a")) 6)
+(at (select {r: (not-in "a" "abc") from: TLE}) 'r) -- (take (enlist (not-in "a" "abc")) 6)
+;; "" against a LIST column is a value on every route, as the bare in
+(at (select {from: TLE where: (in "" l) n: n}) 'n) -- (where (take (in "" LE) 6))
+(at (select {from: TLE where: (not-in "" l) n: n}) 'n) -- (where (take (not-in "" LE) 6))
+(at (update {n: 99 from: TLE where: (in "" l)}) 'n) -- (take 99 6)
+(at (select {r: (in l "") from: TLE}) 'r) -- (in LE "")
+(at (select {r: (in l ["" "a"]) from: TLE}) 'r) -- (in LE ["" "a"])
+(at (select {r: (in "" "") from: TLE}) 'r) -- (take (enlist (in "" "")) 6)
+(at (select {r: (in "" "a") from: TLE}) 'r) -- (take (enlist (in "" "a")) 6)
+(at (select {r: (in "" (list "" "a")) from: TLE}) 'r) -- (take (in "" (list "" "a")) 6)
+(at (select {from: TLE where: (in "" (list "" "a")) n: n}) 'n) -- (where (take (in "" (list "" "a")) 6))
+;; a "" cell of a LIST column is a value too, kept by not-in
+(set LA2 (list "a" "" 1))
+(set TLA2 (drop (table [l n] (list (concat (list [0]) LA2) [-1 0 1 2])) 1))
+(at (select {from: TLA2 where: (not-in l ["a"]) n: n}) 'n) -- (where (not-in LA2 ["a"]))
+(at (select {from: TLA2 where: (in l (list "" 1)) n: n}) 'n) -- (where (in LA2 (list "" 1)))
+(at (select {r: (not-in l "") from: TLA2}) 'r) -- (not-in LA2 "")
 
 ;; a numeric column against a string set matches no row, as bare; a SYM
-;; column reads the strings as symbols in a query, as == does (#1493)
+;; column reads the strings as symbols, in a query as == does (#1493), and
+;; bare alike
 (set TY (table [y n] (list ['p 'qq] [1 2])))
-(in ['p 'qq] ["qq"]) -- [false false]
+(in ['p 'qq] ["qq"]) -- [false true]
+;; a list's cells keep comparing a symbol with a string as different values
+;; (a query has no answer for a list column: nyi)
+(in (list ['a 'b] 'c) ["a" "c"]) -- (list [false false] false)
 (count (select {from: TY where: (in y ["qq"])})) -- 1
 (count (select {from: TY where: (not-in y ["qq"])})) -- 1
 (count (select {from: TY where: (in n ["qq"])})) -- 0
@@ -375,3 +882,730 @@
 (at (select {from: TM where: (in s (list "zz"))}) 'n) -- [3]
 (set TM 0)
 (.sys.exec "rm -rf rf_in_str") -- 0
+
+;; "" in a string column is a value on every route of a query: each answer
+;; equals the bare `in` (and ==) over the same strings
+(set SE ["" "a" "" "b" "c" ""])
+(set TE (table [s n g] (list SE (til 6) [0 0 1 1 2 2])))
+(at (select {from: TE where: (in s ["" "a"]) n: n}) 'n) -- (where (in SE ["" "a"]))
+(at (select {from: TE where: (in s ["" "a"]) n: n}) 'n) -- (at (select {from: TE where: (or (== s "") (== s "a")) n: n}) 'n)
+(at (select {from: TE where: (in s [""]) n: n}) 'n) -- (where (in SE [""]))
+(at (select {from: TE where: (in s (list "" "a")) n: n}) 'n) -- (where (in SE (list "" "a")))
+(at (select {from: TE where: (in s "") n: n}) 'n) -- (where (in SE ""))
+(at (select {from: TE where: (in s "") n: n}) 'n) -- (where (== SE ""))
+(at (select {from: TE where: (not-in s ["a"]) n: n}) 'n) -- (where (not-in SE ["a"]))
+(at (select {from: TE where: (not-in s ["" "a"]) n: n}) 'n) -- (where (not-in SE ["" "a"]))
+(at (select {from: TE where: (not-in s "") n: n}) 'n) -- (where (not-in SE ""))
+(at (select {from: TE where: (in s (concat [""] ["a"])) n: n}) 'n) -- (where (in SE ["" "a"]))
+(set FSE (fn [] (concat [""] ["a"])))
+(at (select {from: TE where: (in s (FSE)) n: n}) 'n) -- (where (in SE (FSE)))
+(set VSE ["" "a"])
+(set LSE (list "" "a"))
+(at (select {from: TE where: (in s VSE) n: n}) 'n) -- (where (in SE VSE))
+(at (select {from: TE where: (in s LSE) n: n}) 'n) -- (where (in SE LSE))
+(at (select {from: TE where: (not-in s LSE) n: n}) 'n) -- (where (not-in SE LSE))
+(at (select {from: TE where: (and (> n -1) (in s ["" "a"])) n: n}) 'n) -- (where (in SE ["" "a"]))
+(at (select {x: (in s ["" "a"]) from: TE}) 'x) -- (in SE ["" "a"])
+(at (select {x: (not-in s ["a"]) from: TE}) 'x) -- (not-in SE ["a"])
+(at (select {x: (in s "") from: TE}) 'x) -- (in SE "")
+(at (select {x: (in s (list "" "a")) from: TE}) 'x) -- (in SE (list "" "a"))
+(at (select {x: (in s (list (concat "" "") "a")) from: TE}) 'x) -- (in SE ["" "a"])
+(at (select {x: (not-in s (list (concat "" "") "a")) from: TE}) 'x) -- (not-in SE ["" "a"])
+(at (select {x: (if (in s (list (concat "" "") "a")) 1 0) from: TE}) 'x) -- (as 'I64 (in SE ["" "a"]))
+(at (select {x: (not (in s (list "" "a"))) from: TE}) 'x) -- (not (in SE ["" "a"]))
+(at (select {c: (sum (in s ["" "a"])) by: g from: TE}) 'c) -- [2 1 1]
+(at (select {c: (sum (in s "")) by: g from: TE}) 'c) -- [1 1 1]
+(at (select {c: (sum (not-in s ["a"])) by: g from: TE}) 'c) -- [1 2 2]
+(at (select {c: (count n) by: g from: TE where: (in s ["" "a"])}) 'c) -- [2 1 1]
+(asc (at (select {c: (count n) by: (in s ["" "a"]) from: TE}) 'c)) -- [2 4]
+(at (update {n: 99 from: TE where: (in s ["" "a"])}) 'n) -- [99 99 99 3 4 99]
+(at (update {n: 99 from: TE where: (not-in s ["a"])}) 'n) -- [99 1 99 99 99 99]
+(at (update {x: (in s ["" "a"]) from: TE}) 'x) -- (in SE ["" "a"])
+;; "" as the atom: one verdict, spread over the rows, as the bare answer
+(set S2 ["a" "b"])
+(set TE2 (table [s n] (list S2 [0 1])))
+(in "" SE) -- true
+(not-in "" S2) -- true
+(at (select {x: (in "" s) from: TE}) 'x) -- (take (in "" SE) 6)
+(at (select {x: (not-in "" s) from: TE}) 'x) -- (take (not-in "" SE) 6)
+(at (select {x: (in "" s) from: TE2}) 'x) -- (take (in "" S2) 2)
+(at (select {x: (not-in "" s) from: TE2}) 'x) -- (take (not-in "" S2) 2)
+(at (update {x: (in "" s) from: TE}) 'x) -- (take (in "" SE) 6)
+(at (update {x: (not-in "" s) from: TE2}) 'x) -- (take (not-in "" S2) 2)
+(at (select {x: (in "" s) from: TE where: (> n 2)}) 'x) -- (take (in "" (drop SE 3)) 3)
+(at (select {from: TE where: (in "" s) n: n}) 'n) -- (where (take (in "" SE) 6))
+(at (select {from: TE2 where: (not-in "" s) n: n}) 'n) -- (where (take (not-in "" S2) 2))
+;; against a column of another type "" is that column's null, a member of
+;; no column nor of its negation, as ' is of a SYM column
+(set NY (table [s n g] (list (as 'SYM ["a" "" "b" "a"]) (til 4) [0 0 1 1])))
+(set NI (table [s n g] (list [1 0Nl 2 1] (til 4) [0 0 1 1])))
+(set NG (table [s n g] (list (concat (guid 3) 0Ng) (til 4) [0 0 1 1])))
+(set NULLE (fn [X] (list (at (select {x: (in "" s) from: X}) 'x) (at (select {x: (not-in "" s) from: X}) 'x) (at (select {from: X where: (in "" s) n: n}) 'n) (at (select {from: X where: (not-in "" s) n: n}) 'n) (at (update {n: 99 from: X where: (not-in "" s)}) 'n) (at (update {x: (not-in "" s) from: X}) 'x) (at (select {c: (sum (not-in "" s)) by: g from: X}) 'c) (at (select {c: (sum (in "" s)) by: g from: X}) 'c) (at (select {x: (not-in "" s) from: X where: (> n 0)}) 'x))))
+(set NULLX (list [false false false false] [false false false false] (take [0] 0) (take [0] 0) [0 1 2 3] [false false false false] [0 0] [0 0] [false false false]))
+(NULLE NY) -- NULLX
+(NULLE NI) -- NULLX
+(NULLE NG) -- NULLX
+(at (select {x: (not-in "" s) from: NY}) 'x) -- (at (select {x: (not-in ' s) from: NY}) 'x)
+;; against a LIST column, whole or per group, "" answers as the bare in,
+;; whatever the other cells hold
+(set TLE (table [l g] (list (list [1 2] "" "a" "" (list) "b") [1 1 2 2 3 3])))
+(in "" (at TLE 'l)) -- true
+(at (select {r: (in "" l) from: TLE}) 'r) -- (take (in "" (at TLE 'l)) 6)
+(at (select {r: (not-in "" l) from: TLE}) 'r) -- (take (not-in "" (at TLE 'l)) 6)
+(map (fn [x] (in "" x)) (list (list [1 2] "") (list "a" "") (list (list) "b"))) -- [true true false]
+(at (select {r: (in "" l) from: TLE by: g}) 'r) -- (map (fn [x] (in "" x)) (list (list [1 2] "") (list "a" "") (list (list) "b")))
+(at (select {r: (not-in "" l) from: TLE by: g}) 'r) -- (map (fn [x] (not-in "" x)) (list (list [1 2] "") (list "a" "") (list (list) "b")))
+;; against a string column, under by:, hash-indexed and parted: the bare answer
+(in "" ["" "a"]) -- true
+(at (select {c: (sum (in "" s)) by: g from: TE}) 'c) -- [1 1 1]
+(at (select {c: (sum (not-in "" s)) by: g from: TE}) 'c) -- [0 0 0]
+(set TEH2 (table [s n] (list (.idx.hash SE) (til 6))))
+(at (select {x: (in "" s) from: TEH2}) 'x) -- (take (in "" SE) 6)
+(at (select {from: TEH2 where: (not-in "" s) n: n}) 'n) -- (where (take (not-in "" SE) 6))
+;; a hash index leaves "" rows out: a "" needle takes the scan, same answer
+(set TEH (table [s n] (list (.idx.hash SE) (til 6))))
+(at (select {from: TEH where: (in s ["" "a"]) n: n}) 'n) -- (where (in SE ["" "a"]))
+(at (select {from: TEH where: (in s "") n: n}) 'n) -- (where (in SE ""))
+(at (select {from: TEH where: (not-in s ["a"]) n: n}) 'n) -- (where (not-in SE ["a"]))
+;; past the parallel threshold, plain and hashed
+(set BSE (take (concat SE ["d" "e" "f" "g" "h" "i" "j" "k" "l" "m"]) 200000))
+(set TB (table [s n] (list BSE (til 200000))))
+(set TBH (table [s n] (list (.idx.hash BSE) (til 200000))))
+(at (select {from: TB where: (in s ["" "a"]) n: n}) 'n) -- (where (in BSE ["" "a"]))
+(at (select {from: TB where: (not-in s ["a"]) n: n}) 'n) -- (where (not-in BSE ["a"]))
+(at (select {x: (in s ["" "a"]) from: TB}) 'x) -- (in BSE ["" "a"])
+(at (select {from: TBH where: (in s ["" "a"]) n: n}) 'n) -- (where (in BSE ["" "a"]))
+(at (select {from: TBH where: (in s ["" "zz"]) n: n}) 'n) -- (where (in BSE [""]))
+(at (select {from: TBH where: (not-in s ["a"]) n: n}) 'n) -- (where (not-in BSE ["a"]))
+(set TB 0)
+(set TBH 0)
+;; stored columns: splayed, compressed, hashed, parted and compressed parted
+(.sys.exec "rm -rf rf_in_str_e") -- 0
+(.db.splayed.set "rf_in_str_e/sp/" TE {compress: false})
+(.db.splayed.set "rf_in_str_e/sc/" TE {compress: true})
+(.db.splayed.set "rf_in_str_e/sh/" (table [s n g] (list (.idx.hash SE) (til 6) [0 0 1 1 2 2])) {compress: true})
+(.db.splayed.set "rf_in_str_e/p/1/t/" TE "rf_in_str_e/p/.sym")
+(.db.splayed.set "rf_in_str_e/p/2/t/" TE "rf_in_str_e/p/.sym")
+(.db.splayed.set "rf_in_str_e/pc/1/t/" TE "rf_in_str_e/pc/.sym" {compress: true})
+(.db.splayed.set "rf_in_str_e/pc/2/t/" TE "rf_in_str_e/pc/.sym" {compress: true})
+(set INE (fn [X] (list (at (select {from: X where: (in s ["" "a"]) n: n}) 'n) (at (select {from: X where: (not-in s ["a"]) n: n}) 'n) (at (select {from: X where: (in s "") n: n}) 'n) (at (select {x: (in s ["" "a"]) from: X}) 'x))))
+(set INE1 (list (where (in SE ["" "a"])) (where (not-in SE ["a"])) (where (in SE "")) (in SE ["" "a"])))
+(set INE2 (list (concat (at INE1 0) (at INE1 0)) (concat (at INE1 1) (at INE1 1)) (concat (at INE1 2) (at INE1 2)) (concat (at INE1 3) (at INE1 3))))
+(INE (.db.splayed.get "rf_in_str_e/sp/")) -- INE1
+(INE (.db.splayed.get "rf_in_str_e/sc/")) -- INE1
+(INE (.db.splayed.get "rf_in_str_e/sh/")) -- INE1
+(INE (.db.parted.get "rf_in_str_e/p/" 't)) -- INE2
+(INE (.db.parted.get "rf_in_str_e/pc/" 't)) -- INE2
+(set PE (.db.parted.get "rf_in_str_e/p/" 't))
+(at (select {x: (in "" s) from: PE}) 'x) -- (take (in "" SE) 12)
+(at (select {from: PE where: (not-in "" s) n: n}) 'n) -- (where (take (not-in "" SE) 12))
+(at (select {c: (sum (in "" s)) by: g from: PE}) 'c) -- [1 1 1]
+(set PE 0)
+(.sys.exec "rm -rf rf_in_str_e") -- 0
+
+;; ========== A SET OR A LIST READ FROM THE ROWS, KEYLESS ==========
+;; In a select without by:, an in / not-in of a column in a column, and a
+;; find whose list is a column, read that set or list whole: the output
+;; answers as the direct call over the columns (the rows where: keeps), as
+;; update answers, beside a helper the planner does not inline, inside such
+;; a helper's body, and find alone.  Before, such an output ran row by row:
+;; each row's cell was tested against its own cell of the set, and find of
+;; a cell raised type.
+(set TW (table [w x g] (list [1.0 2.5 3.0 0.5 1.5 2.0] [2.5 9.0 1.0 0.5 3.0 7.0] [0 0 1 1 2 2])))
+(set TWK (select {from: TW where: (> x 1.0)}))
+(set XA (at TW 'x))
+(set WA (at TW 'w))
+(set XK (at TWK 'x))
+(set WK (at TWK 'w))
+(set hk (fn [a] (let y a) (* 0 y)))
+(set hk1 (fn [a] (* 0 a)))
+(set hin (fn [a b] (let y b) (in a y)))
+(set hnin (fn [a b] (let y b) (not-in a y)))
+(set hfd (fn [a b] (let y b) (find y a)))
+(set hfdl (fn [a b] (let y a) (find y b)))
+(set hfdc (fn [a] (let y a) (find [1.0 3.0] y)))
+(set hds (fn [a b] (let m (in a b)) (* m (deltas a))))
+(set hfree (fn [z] (let q 1) (+ z (in x w))))
+(set hnest (fn [a b] (let q 1) (hin a b)))
+(set myfind find)
+;; beside a helper the planner does not inline
+(at (select {r: (+ (in x w) (hk x)) from: TW}) 'r) -- (+ (in XA WA) (hk XA))
+(at (select {r: (+ (in x w) (hk x)) from: TW}) 'r) -- (at (update {r: (+ (in x w) (hk x)) from: TW}) 'r)
+(at (select {r: (+ (in x w) (hk x)) from: TW where: (> x 1.0)}) 'r) -- (+ (in XK WK) (hk XK))
+(at (select {r: (+ (not-in x w) (hk x)) from: TW}) 'r) -- (+ (not-in XA WA) (hk XA))
+(at (select {r: (+ (not-in x w) (hk x)) from: TW where: (> x 1.0)}) 'r) -- (+ (not-in XK WK) (hk XK))
+(at (select {a: (hk x) r: (in x w) from: TW}) 'r) -- (in XA WA)
+(at (select {a: (hk x) r: (in x w) from: TW where: (> x 1.0)}) 'r) -- (in XK WK)
+;; the helper written in one statement is inlined, and answered so before
+(at (select {r: (+ (in x w) (hk1 x)) from: TW}) 'r) -- (+ (in XA WA) (hk1 XA))
+;; find of a column, either side, alone, beside a helper and under where:
+(at (select {r: (find w x) from: TW}) 'r) -- (find WA XA)
+(at (select {r: (find x w) from: TW}) 'r) -- (find XA WA)
+(at (select {r: (find w (+ x 0.0)) from: TW}) 'r) -- (find WA XA)
+(at (select {r: (myfind w x) from: TW}) 'r) -- (find WA XA)
+(at (select {r: (find w x) from: TW}) 'r) -- (at (update {r: (find w x) from: TW}) 'r)
+(at (select {r: (find w x) from: TW where: (> x 1.0)}) 'r) -- (find WK XK)
+(at (select {r: (find x w) from: TW where: (> x 1.0)}) 'r) -- (find XK WK)
+(at (select {r: (+ (find w x) (hk x)) from: TW}) 'r) -- (+ (find WA XA) (hk XA))
+(at (select {a: (hk x) r: (find w x) from: TW}) 'r) -- (find WA XA)
+;; an atom needle: the one index, spread over the rows as update writes it
+(at (select {r: (find w 3.0) from: TW}) 'r) -- (take (find WA 3.0) 6)
+(at (select {r: (find w 3.0) s: x from: TW}) 'r) -- (at (update {r: (find w 3.0) from: TW}) 'r)
+(at (select {r: (find w 3.0) from: TW where: (> x 1.0)}) 'r) -- (take (find WK 3.0) 4)
+;; a list that reads no row is looked up per row, as before
+(at (select {r: (find [1.0 3.0] x) from: TW}) 'r) -- (find [1.0 3.0] XA)
+;; inside a helper's body, straight-line: a needle and a set, or a list,
+;; from the rows
+(at (select {r: (hin x w) from: TW}) 'r) -- (hin XA WA)
+(at (select {r: (hin x w) from: TW where: (> x 1.0)}) 'r) -- (hin XK WK)
+(at (select {r: (hnin x w) from: TW where: (> x 1.0)}) 'r) -- (hnin XK WK)
+(at (select {r: (hnest x w) from: TW}) 'r) -- (hnest XA WA)
+(at (select {r: (hfree x) from: TW}) 'r) -- (+ XA (in XA WA))
+(at (select {r: (hfd x w) from: TW}) 'r) -- (hfd XA WA)
+(at (select {r: (hfd x w) from: TW where: (> x 1.0)}) 'r) -- (hfd XK WK)
+(at (select {r: (hfdl x w) from: TW}) 'r) -- (hfdl XA WA)
+(at (select {r: (hds x w) from: TW}) 'r) -- (hds XA WA)
+(at (select {r: (hds x w) from: TW where: (> x 1.0)}) 'r) -- (hds XK WK)
+(at (select {r: (hds x w) from: TW}) 'r) -- (at (update {r: (hds x w) from: TW}) 'r)
+;; a set or a list the helper is given as a constant is read per row, as before
+(at (select {r: (hin x [2.5 7.0]) from: TW}) 'r) -- (hin XA [2.5 7.0])
+(at (select {r: (hfdc x) from: TW}) 'r) -- (hfdc XA)
+(at (select {r: (+ (in x [2.5 7.0]) (hk x)) from: TW}) 'r) -- (+ (in XA [2.5 7.0]) (hk XA))
+;; called with the columns, an effect in the helper runs once, as in the
+;; direct call; given a constant set, once per row, as before
+(set cnt 0)
+(set hcnt (fn [a b] (let y b) (set cnt (+ cnt 1)) (in a y)))
+(at (select {r: (hcnt x w) from: TW}) 'r) -- (in XA WA)
+cnt -- 1
+(set cnt 0)
+(at (select {r: (hcnt x [2.5 7.0]) from: TW}) 'r) -- (in XA [2.5 7.0])
+cnt -- 6
+;; a helper whose value is a constant after the lookup: called with the
+;; columns, its one value spread over the rows, as update writes it, and
+;; no row over no kept rows; the lookup is no aggregate of the rows
+(set hfive (fn [a b] (let m (in a b)) 5))
+(set hfivef (fn [a b] (let m (find b a)) 5))
+(at (select {r: (hfive x w) from: TW}) 'r) -- [5 5 5 5 5 5]
+(at (select {r: (hfivef x w) from: TW}) 'r) -- [5 5 5 5 5 5]
+(at (select {r: (hfive x w) from: TW}) 'r) -- (at (update {r: (hfive x w) from: TW}) 'r)
+(at (select {r: (hfive x w) from: TW where: (> x 100.0)}) 'r) -- []
+(at (select {r: (hfivef x w) from: TW where: (> x 100.0)}) 'r) -- []
+;; find's list written in the select with list or enlist is taken whole,
+;; as the direct call takes it: alone, beside a helper, under a call, under
+;; where: and through an earlier output (#2707)
+(at (select {r: (find (list w x) x) from: TW}) 'r) -- (find (list WA XA) XA)
+(at (select {r: (find (list w x) x) a: (hk x) from: TW}) 'r) -- (find (list WA XA) XA)
+(at (select {r: (+ (find (list w x) x) (hk x)) from: TW}) 'r) -- (+ (find (list WA XA) XA) (* 0 XA))
+(at (select {r: (+ 1 (find (list w x) x)) from: TW}) 'r) -- (+ 1 (find (list WA XA) XA))
+(at (select {r: (find (list w x) x) from: TW where: (> x 1.0)}) 'r) -- (find (list WK XK) XK)
+(at (select {r: (find (list x w) w) from: TW}) 'r) -- (find (list XA WA) WA)
+(at (select {r: (find (list w 9.0) x) from: TW}) 'r) -- (find (list WA 9.0) XA)
+(at (select {r: (find (list w 9.0) x) from: TW}) 'r) -- (at (update {r: (find (list w 9.0) x) from: TW}) 'r)
+(at (select {r: (find (enlist x) x) from: TW}) 'r) -- (find (enlist XA) XA)
+;; an atom needle's one index is spread over the rows, as update writes it
+(find (list WA XA) 2.5) -- 0Nl
+(at (select {r: (find (list w x) 2.5) from: TW}) 'r) -- [0Nl 0Nl 0Nl 0Nl 0Nl 0Nl]
+(find (enlist WA) 1.0) -- 0Nl
+(at (select {r: (find (enlist w) 1.0) from: TW}) 'r) -- [0Nl 0Nl 0Nl 0Nl 0Nl 0Nl]
+(at (select {r: (find (enlist w) 1.0) from: TW}) 'r) -- (at (update {r: (find (enlist w) 1.0) from: TW}) 'r)
+(at (select {r: (find (enlist w) 1.0) from: TW where: (> x 1.0)}) 'r) -- [0Nl 0Nl 0Nl 0Nl]
+(at (select {p: (list w x) r: (find p x) from: TW}) 'r) -- (find (map (fn [a b] (list a b)) WA XA) XA)
+;; a set written in the select with list or enlist is taken whole, as the
+;; direct call takes it: alone, beside a helper and under where:
+(at (select {r: (in x (list w 9.0)) from: TW}) 'r) -- (in XA (list WA 9.0))
+(at (select {r: (in x (list w 9.0)) a: (hk x) from: TW}) 'r) -- (in XA (list WA 9.0))
+(at (select {r: (not-in x (list w 9.0)) from: TW}) 'r) -- (not-in XA (list WA 9.0))
+(at (select {r: (not-in x (list w 9.0)) a: (hk x) from: TW}) 'r) -- (not-in XA (list WA 9.0))
+(at (select {r: (in x (enlist w)) from: TW}) 'r) -- (in XA (enlist WA))
+(at (select {r: (in x (enlist w)) a: (hk x) from: TW}) 'r) -- (in XA (enlist WA))
+(at (select {r: (in x (list w x)) from: TW}) 'r) -- (in XA (list WA XA))
+(at (select {r: (in x (list w x)) a: (hk x) from: TW}) 'r) -- (in XA (list WA XA))
+(at (select {r: (in x (list w x)) from: TW where: (> x 1.0)}) 'r) -- (in XK (list WK XK))
+(at (select {r: (in x (do (let q 1) (list w 9.0))) from: TW}) 'r) -- (in XA (list WA 9.0))
+;; its arguments are still read: a whole-column verb in one reads the
+;; columns whole, as the direct call
+(at (select {r: (in (reverse x) (list w 9.0)) from: TW}) 'r) -- (in (reverse XA) (list WA 9.0))
+(at (select {r: (find (list w x) (reverse x)) from: TW}) 'r) -- (find (list WA XA) (reverse XA))
+;; a list a helper's body builds is the helper's value, read whole as the
+;; direct call reads it, however the helper is spelled
+(set hl (fn [a] (let q 1) (list a 9.0)))
+(set hl1 (fn [a] (list a 9.0)))
+(set hl3 (fn [a] (let q a) (list q 9.0)))
+(set hlq (fn [a] (let q 9.0) (list a q)))
+(set hl4 (fn [a] (let q 1) (enlist a)))
+(set hl5 (fn [a] (let q 1) (concat (enlist a) 9.0)))
+(at (select {r: (in x (hl w)) from: TW}) 'r) -- (in XA (hl WA))
+(at (select {r: (in x (hl1 w)) from: TW}) 'r) -- (in XA (hl1 WA))
+(at (select {r: (in x (hl3 w)) from: TW}) 'r) -- (in XA (hl3 WA))
+(at (select {r: (in x (hlq w)) from: TW}) 'r) -- (in XA (hlq WA))
+(at (select {r: (in x (hl4 w)) from: TW}) 'r) -- (in XA (hl4 WA))
+(at (select {r: (in x (hl5 w)) from: TW}) 'r) -- (in XA (hl5 WA))
+(at (select {r: (in x (hl w)) a: (hk x) from: TW}) 'r) -- (in XA (hl WA))
+(at (select {r: (in x (hl w)) from: TW where: (> x 1.0)}) 'r) -- (in XK (hl WK))
+(at (select {r: (find (hl w) x) from: TW}) 'r) -- (find (hl WA) XA)
+(at (select {r: (find (hl1 w) x) from: TW}) 'r) -- (find (hl1 WA) XA)
+;; an in or a not-in with a LIST column operand is the bare in over the
+;; whole columns (the rows where: keeps), a list written in the query too
+(set TLL (table [k L n] (list [1 2 3] (list [1 2 3] [4 5] [3 9]) [3 4 9])))
+(set TLK (select {from: TLL where: (> k 1)}))
+(at (select {r: (in L (list n 9)) from: TLL}) 'r) -- (in (at TLL 'L) (list (at TLL 'n) 9))
+(at (select {r: (in L (list n 9)) from: TLL}) 'r) -- (at (update {r: (in L (list n 9)) from: TLL}) 'r)
+(at (select {r: (in L (enlist n)) from: TLL}) 'r) -- (in (at TLL 'L) (enlist (at TLL 'n)))
+(at (select {r: (not-in L (list n 9)) from: TLL}) 'r) -- (not-in (at TLL 'L) (list (at TLL 'n) 9))
+(at (select {r: (in L (list n 9)) a: (hk n) from: TLL}) 'r) -- (in (at TLL 'L) (list (at TLL 'n) 9))
+(at (select {r: (in L (list n 9)) from: TLL where: (> k 1)}) 'r) -- (in (at TLK 'L) (list (at TLK 'n) 9))
+;; a typed needle in a set written with list is the direct call too
+(at (select {r: (in n (list n 9)) from: TLL}) 'r) -- (in (at TLL 'n) (list (at TLL 'n) 9))
+(at (select {r: (in n (list n 9)) a: (hk n) from: TLL}) 'r) -- (in (at TLL 'n) (list (at TLL 'n) 9))
+(at (select {r: (in n (list n 9)) from: TLL where: (> k 1)}) 'r) -- (in (at TLK 'n) (list (at TLK 'n) 9))
+;; find's list, a LIST column or one written in the select, is read whole
+(at (select {r: (find L n) from: TLL}) 'r) -- (find (at TLL 'L) (at TLL 'n))
+(at (select {r: (find L n) a: (hk n) from: TLL}) 'r) -- (find (at TLL 'L) (at TLL 'n))
+(at (select {r: (find L n) from: TLL where: (> k 1)}) 'r) -- (find (at TLK 'L) (at TLK 'n))
+(at (select {r: (find (enlist L) L) from: TLL}) 'r) -- (find (enlist (at TLL 'L)) (at TLL 'L))
+(at (select {r: (find (list L n) n) from: TLL}) 'r) -- (find (list (at TLL 'L) (at TLL 'n)) (at TLL 'n))
+(at (select {r: (find (list n 9) n) from: TLL}) 'r) -- (find (list (at TLL 'n) 9) (at TLL 'n))
+(at (select {r: (find (list n 9) n) from: TLL}) 'r) -- [0Nl 0Nl 1]
+(at (select {r: (find (list n 9) n) a: (hk n) from: TLL}) 'r) -- (find (list (at TLL 'n) 9) (at TLL 'n))
+(at (select {r: (find (list n 9) n) from: TLL where: (> k 1)}) 'r) -- (find (list (at TLK 'n) 9) (at TLK 'n))
+(set TLL 0)
+(set TLK 0)
+;; neighbours that answered so before: an aggregate of such an output
+(at (select {r: (sum (+ (in x w) (hk x))) from: TW}) 'r) -- (enlist (sum (+ (in XA WA) (hk XA))))
+(at (select {r: (sum (find w x)) from: TW}) 'r) -- (enlist (sum (find WA XA)))
+(at (select {r: (sum (hin x w)) from: TW where: (> x 1.0)}) 'r) -- (enlist (sum (hin XK WK)))
+(at (select {r: (sum (hds x w)) from: TW}) 'r) -- (enlist (sum (hds XA WA)))
+;; a text column, and a LIST column a helper is given as its set: the column
+;; is the set or the list, as bare
+(set TL (table [k L s n] (list [1 2 3] (list [1 2 3] [4 5] [3 9]) (list "ab" "cd" "ab") [3 4 9])))
+(at (select {r: (find s s) from: TL}) 'r) -- (find (at TL 's) (at TL 's))
+(at (select {r: (find s "ab") from: TL}) 'r) -- (take (find (at TL 's) "ab") 3)
+(at (select {r: (hfd "cd" s) from: TL}) 'r) -- (take (hfd "cd" (at TL 's)) 3)
+(at (select {r: (hin n L) from: TL}) 'r) -- (hin (at TL 'n) (at TL 'L))
+;; over no kept rows
+(count (select {r: (+ (find n n) (hk n)) from: TL where: (> k 5)})) -- 0
+(count (select {r: (+ (in n n) (hk n)) from: TL where: (> k 5)})) -- 0
+;; an update is unchanged
+(at (update {r: (hin x w) from: TW}) 'r) -- (hin XA WA)
+(at (update {r: (find w x) from: TW}) 'r) -- (find WA XA)
+;; a find of the rows beside an aggregate of the rows, in its needle, its
+;; list or around it, answers as the direct call over the whole columns,
+;; the aggregate's too, and over the kept rows under where: (#2708)
+(at (select {r: (find w (sum x)) from: TW}) 'r) -- (take (find WA (sum XA)) 6)
+(at (select {r: (find w (first x)) from: TW}) 'r) -- (take (find WA (first XA)) 6)
+(at (select {r: (find w (first x)) from: TW}) 'r) -- (at (update {r: (find w (first x)) from: TW}) 'r)
+(at (select {r: (find w (first x)) a: (hk x) from: TW}) 'r) -- (take (find WA (first XA)) 6)
+(at (select {r: (+ (find w (first x)) (hk x)) from: TW}) 'r) -- (+ (take (find WA (first XA)) 6) (* 0 XA))
+(at (select {r: (find w (first x)) a: x from: TW}) 'r) -- (take (find WA (first XA)) 6)
+(at (select {r: (find w (first x)) from: TW where: (> x 1.0)}) 'r) -- (take (find WK (first XK)) 4)
+(at (select {r: (find (list w x) (first x)) from: TW}) 'r) -- (take (find (list WA XA) (first XA)) 6)
+(at (select {r: (find (list w x) (first x)) from: TW where: (> x 1.0)}) 'r) -- (take (find (list WK XK) (first XK)) 4)
+(at (select {r: (find w (- x (avg x))) from: TW}) 'r) -- (find WA (- XA (avg XA)))
+(at (select {r: (find (- w (avg w)) x) from: TW}) 'r) -- (find (- WA (avg WA)) XA)
+(at (select {r: (+ (sum x) (find w x)) from: TW}) 'r) -- (+ (sum XA) (find WA XA))
+(at (select {r: (+ (sum x) (find w x)) from: TW where: (> x 1.0)}) 'r) -- (+ (sum XK) (find WK XK))
+(at (select {r: (+ (find w (first x)) (count x)) from: TW where: (> x 1.0)}) 'r) -- (take (+ (find WK (first XK)) (count XK)) 4)
+(at (select {r: (find w (list 1.0 (first x))) from: TW}) 'r) -- (find WA (list 1.0 (first XA)))
+(select {r: (find w (list 1.0 (first x))) a: (hk x) from: TW}) !- length
+(at (select {r: (find L (first n)) from: TL}) 'r) -- (take (find (at TL 'L) (first (at TL 'n))) 3)
+(at (select {r: (find n (max k)) from: TL where: (> k 1)}) 'r) -- (take (find [4 9] 3) 2)
+(at (select {r: (find n (max n)) from: TL where: (> k 1)}) 'r) -- [1 1]
+;; under by: each group answers as before
+(at (select {r: (find w (first x)) from: TW by: g}) 'r) -- [1 0Nl 0Nl]
+;; a helper whose set is reached
+;; only through an if whose test reads a row is still called once per row
+;; (the planner cannot tell its arm per row), and so each row's cell is
+;; tested against its own cell of the set
+;; (at (select {r: ((fn [a b] (let y b) (if (> a 2.0) (in a y) false)) x w) from: TW}) 'r) -- ((fn [a b] (let y b) (if (> a 2.0) (in a y) false)) XA WA)   ;; xfail BUG: a helper's in under an if whose test reads a row is called per row, each cell against its own cell of the set
+;; (at (select {r: ((fn [a b] (let y b) (if (> (count a) 2) (in a y) (not-in a y))) x w) from: TW}) 'r) -- ((fn [a b] (let y b) (if (> (count a) 2) (in a y) (not-in a y))) XA WA)   ;; xfail BUG: a helper's if over (count a) of a parameter is read per row, where (count a) is 1
+(set TW 0)
+(set TWK 0)
+(set TL 0)
+
+;; ========== DATE, TIME AND TIMESTAMP OF DIFFERENT TYPES ==========
+;; in, not-in and find meet a DATE, TIME and TIMESTAMP of different types as
+;; == does: by the instant each holds (a DATE is midnight of its day, a TIME
+;; that many milliseconds from 2000.01.01), and a null equals a null.  Every
+;; pair of the three types is checked against == cell by cell, atom and
+;; vector, typed and list operands on either side, list sets past the hash
+;; cutoff, over an attached hash index, and inside a query.
+(set L (fn [x] (as 'LIST x)))
+;; the oracle: whether == meets a cell of A with some cell of B
+(set EQIN (fn [A B] (L (map (fn [x] (any (== x B))) (L A)))))
+(set CHKIN (fn [A B] (and (identical (L (in A B)) (EQIN A B)) (identical (L (in (L A) B)) (EQIN A B)) (identical (L (in A (L B))) (EQIN A B)) (identical (L (in (L A) (L B))) (EQIN A B)) (identical (L (map (fn [x] (in x B)) (L A))) (EQIN A B)) (identical (L (map (fn [x] (in x (L B))) (L A))) (EQIN A B)) (identical (not-in A B) (not (in A B))))))
+;; inside a query a null row is in no set and in no complement
+(set QIN (fn [A B] (and (identical (at (select {from: (table [a] (list A)) where: (in a B)}) 'a) (at A (where (and (in A B) (not (nil? A)))))) (identical (at (select {from: (table [a] (list A)) where: (not-in a B)}) 'a) (at A (where (and (not-in A B) (not (nil? A)))))) (identical (at (select {from: (table [a] (list A)) where: (in a (L B))}) 'a) (at A (where (and (in A B) (not (nil? A)))))) (identical (at (select {x: (in a B) from: (table [a] (list A))}) 'x) (and (in A B) (not (nil? A)))) (identical (select {m: (any (in a B)) from: (table [a] (list A)) by: a}) (select {m: (any k) from: (table [a k] (list A (and (in A B) (not (nil? A))))) by: a})))))
+;; over a hash index on the set (null-free), and on a null-free column in a query
+(set IXIN (fn [A B] (and (identical (in A (.idx.hash B)) (in A B)) (identical (at (select {from: (table [b] (list (.idx.hash B))) where: (in b A)}) 'b) (at B (where (in B A)))))))
+(set NONULL (fn [x] (at x (where (not (nil? x))))))
+(set ALL (fn [A B] (and (CHKIN A B) (CHKIN B A) (QIN A B) (QIN B A) (IXIN A (NONULL B)) (IXIN B (NONULL A)))))
+
+;; days, the same instants as times and timestamps, and some no other type holds
+(set D [2000.01.01 2000.01.02 2000.01.03 1999.12.31 2024.01.01 2000.01.01 0Nd])
+(set T (concat [00:00:00.000 24:00:00.000 48:00:00.000 01:00:00.000 00:00:00.001] (as 'TIME [-86400000 0N])))
+(set P [2000.01.01D00:00:00.000000000 2000.01.02D00:00:00.000000000 2000.01.01D01:00:00.000000000 1999.12.31D00:00:00.000000000 2000.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000 2000.01.01D00:00:00.001000000 0Np])
+(ALL D T) -- true
+(ALL D P) -- true
+(ALL T P) -- true
+;; past the list-set and kernel hash cutoffs
+(set D2 (take D 80))
+(set T2 (take T 80))
+(set P2 (take P 80))
+(ALL D2 P) -- true
+(ALL T2 D) -- true
+(ALL P2 T) -- true
+(ALL D2 (take P 70)) -- true
+
+;; the examples
+(== 2024.01.01 2024.01.01D00:00:00.000000000) -- true
+(in 2024.01.01 (enlist 2024.01.01D00:00:00.000000000)) -- true
+(in 2024.01.01 2024.01.01D00:00:00.000000000) -- true
+(in [2024.01.01 2024.01.03] [2024.01.01D00:00:00.000000000 2024.01.02D00:00:00.000000000]) -- [true false]
+(not-in [2024.01.01 2024.01.03] [2024.01.01D00:00:00.000000000]) -- [false true]
+(in 00:00:00.000 [2000.01.01]) -- true
+(in 2000.01.03 [48:00:00.000]) -- true
+(in [2024.01.01D00:00:00.000000001] [2024.01.01]) -- [false]
+;; a null meets a null of another temporal type, outside a query
+(in 0Nd [0Np]) -- true
+(in [0Nd 2024.01.01] [0Nt]) -- [true false]
+;; a list set holding several types: each cell meets its own instant
+(in [2000.01.02 2000.01.05] (list 1 24:00:00.000 'a)) -- [true false]
+(in (list 2000.01.02 2000.01.02D00:00:00.000000000 24:00:00.000 7) (list 2000.01.02D00:00:00.000000000)) -- [true true true false]
+;; distinct and the set operations still keep a temporal value to its own type
+(distinct (list 2024.01.02D00:00:00.000000000 2024.01.02)) -- (list 2024.01.02D00:00:00.000000000 2024.01.02)
+
+;; exact at the ends of the ranges: a date past the TIMESTAMP range is no
+;; timestamp, not the range's last one, and an instant a TIME cannot hold
+;; (past its milliseconds, or on its null's bit pattern) is no TIME
+(in 2300.01.01 (as 'TIMESTAMP [9223372036854775807])) -- false
+(in [2300.01.01 1600.01.01] (as 'TIMESTAMP [9223372036854775807 -9223372036854775807])) -- [false false]
+(in (as 'TIMESTAMP [9223372036854775807 -9223372036854775807]) [2300.01.01 1600.01.01]) -- [false false]
+(in (as 'TIMESTAMP [2147483647000000 2147483648000000 -2147483648000000]) (concat (as 'TIME [2147483647]) 0Nt)) -- [true false false]
+(in (as 'TIME [2147483647 -2147483647]) (as 'TIMESTAMP [2147483647000000 -2147483647000000])) -- [true true]
+(count (select {from: (table [p] (list (as 'TIMESTAMP [9223372036854775807 0]))) where: (in p [2300.01.01 2000.01.01])})) -- 1
+(count (select {from: (table [p] (list (.idx.hash (as 'TIMESTAMP [9223372036854775807 0])))) where: (in p [2300.01.01 2000.01.01])})) -- 1
+
+;; a partitioned table: the partition keys meet a set of another temporal
+;; type by instant, and partitions are pruned by that rule
+(.sys.exec "rm -rf rf_in_tpd rf_in_tpt") -- 0
+(.db.splayed.set "rf_in_tpd/2024.01.15/t/" (table [v] (list [1 2])))
+(.db.splayed.set "rf_in_tpd/2024.01.16/t/" (table [v] (list [3 4])))
+(set PD (.db.parted.get "rf_in_tpd/" 't))
+(at (select {from: PD where: (in date [2024.01.16D00:00:00.000000000])}) 'v) -- [3 4]
+(at (select {from: PD where: (in date [2024.01.16D00:00:00.000000001])}) 'v) -- []
+(at (select {from: PD where: (not-in date [2024.01.16D00:00:00.000000000])}) 'v) -- [1 2]
+(at (select {s: (sum v) from: PD where: (in date [2024.01.16D00:00:00.000000000])}) 's) -- [7]
+(at (select {n: (count v) from: PD where: (in date [2024.01.15D00:00:00.000000000 2024.01.16D00:00:00.000000000])}) 'n) -- [4]
+(at (select {s: (sum v) from: PD where: (not-in date [2024.01.16D00:00:00.000000000])}) 's) -- [3]
+(.db.splayed.set "rf_in_tpt/2024.01.15.00.00.00/t/" (table [v] (list [1 2])))
+(.db.splayed.set "rf_in_tpt/2024.01.16.00.00.00/t/" (table [v] (list [3 4])))
+(set PT (.db.parted.get "rf_in_tpt/" 't))
+(at (select {from: PT where: (in part [2024.01.16 2300.01.01])}) 'v) -- [3 4]
+(at (select {from: PT where: (not-in part [2024.01.16])}) 'v) -- [1 2]
+(at (select {s: (sum v) from: PT where: (in part [2024.01.16])}) 's) -- [7]
+(set PD 0)
+(set PT 0)
+(.sys.exec "rm -rf rf_in_tpd rf_in_tpt") -- 0
+
+;; zone statistics decide a set by the instants it holds, in the column's
+;; units: a saved (generation 2) column's chunk directory, and an in-memory
+;; column carrying a chunk zone (a saved column read whole), both
+;; directions, under where:, and, by:, top-K, a projection and not-in
+(.sys.exec "rm -rf rf_in_tzone") -- 0
+(set DD (+ 2024.01.01 (% (til 100000) 50)))
+(.db.splayed.set "rf_in_tzone/t/" (table [d p v] (list DD (as 'TIMESTAMP DD) (til 100000))))
+(set SZ (.db.splayed.get "rf_in_tzone/t/"))
+(set ZQ (fn [X] (list (count (at (select {from: X where: (in d [2024.01.02D00:00:00.000000000])}) 'v)) (count (at (select {from: X where: (in p [2024.01.02])}) 'v)) (count (select {from: X where: (in d [2024.01.02D00:00:00.000000000 2024.01.02D00:00:00.000000001])})) (count (at (select {from: X where: (and (in d [2024.01.02D00:00:00.000000000]) (> v 1))}) 'v)) (count (at (select {from: X where: (and (> v 1) (in p [2024.01.02]))}) 'v)) (at (select {n: (count v) from: X where: (in p [2024.01.02 2024.01.03]) by: d}) 'n) (at (select {v: v from: X where: (in d [2024.01.02D00:00:00.000000000]) asc: v take: 3}) 'v) (at (select {v: v from: X where: (in p [2024.01.02]) desc: v take: 2}) 'v) (sum (at (select {x: (in p [2024.01.02]) from: X}) 'x)) (count (at (select {from: X where: (not-in d [2024.01.02D00:00:00.000000000])}) 'v)))))
+(ZQ SZ) -- (list 2000 2000 2000 1999 1999 [2000 2000] [1 51 101] [99951 99901] 2000 98000)
+;; the columns read whole, each carrying its chunk zone
+(set SZ (.db.splayed.get "rf_in_tzone/t/"))
+(set MZ (table [d p v] (list (at SZ 'd) (at SZ 'p) (at SZ 'v))))
+(ZQ MZ) -- (list 2000 2000 2000 1999 1999 [2000 2000] [1 51 101] [99951 99901] 2000 98000)
+(ZQ (table [d p v] (list DD (as 'TIMESTAMP DD) (til 100000)))) -- (list 2000 2000 2000 1999 1999 [2000 2000] [1 51 101] [99951 99901] 2000 98000)
+(set SZ 0)
+(set MZ 0)
+(.sys.exec "rm -rf rf_in_tzone") -- 0
+
+;; a null atom cell of a LIST column is a value, as the bare in reads it:
+;; in and not-in answer its membership in every place, a set holding a
+;; null too, and a null atom against a LIST column holding one is a member
+(set TN (drop (table [l n s] (list (concat (list [0]) (list 1 2 0Nl 4)) [0 1 2 3 4] ['z 'a 'b 'c 'd])) 1))
+(set TF (drop (table [l n] (list (concat (list [0]) (list 1.5 0Nf 2.5 "x")) [0 1 2 3 4])) 1))
+(not-in (at TN 'l) [1 2 3 4]) -- [false false true false]
+(at (select {r: (not-in l [1 2 3 4]) from: TN}) 'r) -- [false false true false]
+(at (select {r: (in l l) from: TN}) 'r) -- [true true true true]
+(at (select {r: (in l (list 0Nl 'a)) from: TN}) 'r) -- [false false true false]
+(at (select {r: (in l (list 0Nf "x")) from: TF}) 'r) -- [false true false true]
+(at (select {from: TN where: (in l (list 0Nl 'a))}) 'n) -- [3]
+(at (update {r: (not-in l [1 2 3 4]) from: TN}) 'r) -- [false false true false]
+(set hn (fn [x y] (in x y)))
+(set hnl (fn [x y] (do (let z x) (in z y))))
+(at (select {r: (hn l (list 0Nl 'a)) from: TN}) 'r) -- [false false true false]
+(at (select {r: (hnl l (list 0Nl 'a)) from: TN}) 'r) -- [false false true false]
+(at (select {r: ((fn [x] (in x (list 0Nl 'a))) l) from: TN}) 'r) -- [false false true false]
+(in 0Nl (at TN 'l)) -- true
+(at (select {r: (in 0Nl l) from: TN}) 'r) -- [true true true true]
+(at (update {r: (in 0Nl l) from: TN}) 'r) -- [true true true true]
+(count (select {from: TN where: (in 0Nl l)})) -- 4
+;; a typed column keeps the query's rule: a null row is in no set
+(at (select {r: (in n [0Nl 1]) from: (table [n] (list [1 0Nl 3]))}) 'r) -- [true false false]
+
+;; ========== A SET READ FROM THE ROWS UNDER A KEYLESS where: ==========
+;; In a select without by:, in and not-in of a column in another column
+;; test the rows the where: keeps against those rows' set, as the direct
+;; call over the kept rows does (they tested the kept rows against the whole
+;; column).  A constant set, a global vector as long as the table included,
+;; is the same whatever the where: keeps.  update with where: keeps its own
+;; rule: the membership over the whole table, written to the kept rows.
+(set TR (table [w x g s q n m a b l] (list [1.0 2.5 3.0 0.5 1.5 2.0] [2.5 9.0 1.0 0.5 3.0 7.0] [0 0 1 1 2 2] ['a 'b 'c 'd 'e 'f] ['c 'z 'd 'a 'q 'e] [1 2 3 4 5 6] [3 9 1 4 2 7] ["a" "b" "c" "d" "e" "f"] ["c" "z" "d" "a" "q" "e"] (list 1.0 2.5 3.0 0.5 1.5 2.0))))
+(set KR (select {from: TR where: (> g 0)}))
+(set KRX (at KR 'x))
+(set KRW (at KR 'w))
+(at (select {r: (in x w) from: TR where: (> g 0)}) 'r) -- [false true true false]
+(at (select {r: (in x w) from: TR where: (> g 0)}) 'r) -- (in KRX KRW)
+(at (select {r: (not-in x w) from: TR where: (> g 0)}) 'r) -- (not-in KRX KRW)
+(at (select {r: (in w x) from: TR where: (> g 0)}) 'r) -- (in KRW KRX)
+(at (select {r: (in s q) from: TR where: (> g 0)}) 'r) -- (in (at KR 's) (at KR 'q))
+(at (select {r: (not-in s q) from: TR where: (> g 0)}) 'r) -- (not-in (at KR 's) (at KR 'q))
+(at (select {r: (in n m) from: TR where: (> g 0)}) 'r) -- (in (at KR 'n) (at KR 'm))
+(at (select {r: (in a b) from: TR where: (> g 0)}) 'r) -- (in (at KR 'a) (at KR 'b))
+(at (select {r: (not-in a b) from: TR where: (> g 0)}) 'r) -- (not-in (at KR 'a) (at KR 'b))
+(at (select {r: (in x l) from: TR where: (> g 0)}) 'r) -- (in KRX (at KR 'l))
+(at (select {r: (in x (+ w 0.0)) from: TR where: (> g 0)}) 'r) -- (in KRX KRW)
+(at (select {r: ((fn [u v] (in u v)) x w) from: TR where: (> g 0)}) 'r) -- (in KRX KRW)
+(at (select {r: (in x (distinct w)) from: TR where: (> g 0)}) 'r) -- (in KRX (distinct KRW))
+(at (select {r: (in x (reverse w)) from: TR where: (> g 0)}) 'r) -- (in KRX (reverse KRW))
+(at (select {r: (and (in x w) (> x 0.7)) from: TR where: (> g 0)}) 'r) -- (and (in KRX KRW) (> KRX 0.7))
+(at (select {r: (in x w) from: TR where: (> g 0) desc: x}) 'r) -- (at (in KRX KRW) (idesc KRX))
+(at (select {r: (in x w) from: TR where: (> g 0) take: 2}) 'r) -- (take (in KRX KRW) 2)
+;; none, all, and few rows kept (one row of six is compacted before the
+;; projection, two are not)
+(set KR0 (select {from: TR where: (> g 5)}))
+(at (select {r: (in x w) from: TR where: (> g 5)}) 'r) -- (in (at KR0 'x) (at KR0 'w))
+(at (select {r: (in x w) from: TR where: (>= g 0)}) 'r) -- (in (at TR 'x) (at TR 'w))
+(set KR1 (select {from: TR where: (== n 3)}))
+(at (select {r: (in x w) from: TR where: (== n 3)}) 'r) -- (in (at KR1 'x) (at KR1 'w))
+(set KR2 (select {from: TR where: (== g 1)}))
+(at (select {r: (in x w) from: TR where: (== g 1)}) 'r) -- (in (at KR2 'x) (at KR2 'w))
+;; inside an aggregate and beside other outputs
+(at (select {r: (sum (in x w)) from: TR where: (> g 0)}) 'r) -- (enlist (sum (in KRX KRW)))
+(at (select {r: (sum (not-in s q)) from: TR where: (> g 0)}) 'r) -- (enlist (sum (not-in (at KR 's) (at KR 'q))))
+(at (select {r: (in x w) y: x from: TR where: (> g 0)}) 'r) -- (in KRX KRW)
+(at (select {r: (in x w) t: (sum x) from: TR where: (> g 0)}) 'r) -- (in KRX KRW)
+;; beside an output the plan does not take, row by row each row's cell was
+;; tested against its own cell of the set, with or without where:
+(at (select {r: (in x w) m: (map (fn [y] (+ y 1)) x) from: TR where: (> g 0)}) 'r) -- (in KRX KRW)
+(at (select {r: (not-in x w) m: (map (fn [y] (+ y 1)) x) from: TR where: (> g 0)}) 'r) -- (not-in KRX KRW)
+(at (select {r: (in x w) d: (count (distinct x)) from: TR where: (> g 0)}) 'r) -- (in KRX KRW)
+(at (select {r: (not (in x w)) m: (map (fn [y] (+ y 1)) x) from: TR where: (> g 0)}) 'r) -- (not (in KRX KRW))
+(at (select {r: (+ 0 (in x w)) m: (map (fn [y] (+ y 1)) x) from: TR where: (> g 0)}) 'r) -- (+ 0 (in KRX KRW))
+;; Known difference, not changed here: the query tests a null row as a
+;; member of no set, one holding a null included, where the bare in finds a
+;; null in a set that holds one (the same as before):
+;; (do (set TRN (table [x w g] (list [1.0 0Nf 3.0 4.0 0Nf] [0Nf 9.0 3.0 1.0 2.0] [1 1 1 0 1]))) (at (select {r: (in x w) from: TRN where: (> g 0)}) 'r)) -- (in [1.0 0Nf 3.0 0Nf] [0Nf 9.0 3.0 2.0])   ;; xfail BUG: gives [false false true false], the bare in [false true true true]
+;; Known bug, not fixed here: under an and, an or or an if arm the output
+;; beside such an output keeps its per-row reading, as a whole-column verb
+;; there does, so each row's cell is tested against its own cell of w:
+;; (at (select {r: (and (in x w) (> x 0.7)) m: (map (fn [y] (+ y 1)) x) from: TR where: (> g 0)}) 'r) -- (and (in KRX KRW) (> KRX 0.7))   ;; xfail BUG: gives [false false false false]
+(at (select {r: (in s q) m: (map (fn [y] (+ y 1)) x) from: TR}) 'r) -- (in (at TR 's) (at TR 'q))
+(at (select {r: (in x w) m: (map (fn [y] (+ y 1)) x) from: TR}) 'r) -- (in (at TR 'x) (at TR 'w))
+;; a constant set reads the same whatever the where: keeps
+(at (select {r: (in x [1.0 0.5 9.0]) from: TR where: (> g 0)}) 'r) -- (in KRX [1.0 0.5 9.0])
+(set WTR [9.0 1.0 1.0 1.0 1.0 1.0])
+(at (select {r: (in x WTR) from: TR where: (> g 0)}) 'r) -- (in KRX WTR)
+(at (select {r: (in x WTR) m: (map (fn [y] (+ y 1)) x) from: TR where: (> g 0)}) 'r) -- (in KRX WTR)
+(at (select {r: (in x [9.0 1.0 1.0 1.0 1.0 1.0]) from: TR where: (> g 0)}) 'r) -- (in KRX [9.0 1.0 1.0 1.0 1.0 1.0])
+(at (select {r: (not-in s ['a 'b 'b 'b 'b 'b]) from: TR where: (> g 0)}) 'r) -- (not-in (at KR 's) ['a 'b 'b 'b 'b 'b])
+(at (select {r: (in 0.5 w) from: TR where: (> g 0)}) 'r) -- [true true true true]
+;; a set computed from globals and literals reads no row either, whatever
+;; its length: shorter, as long as the table (values that tell a whole read
+;; from the kept rows' read apart) and longer, a cast, and a lambda's
+;; parameter
+(set W2R [9.0 1.0])
+(set W6R [3.0 7.0 9.0 9.0 9.0 9.0])
+(set W10R [1.0 0.5 3.0 7.0 9.0 9.0 9.0 9.0 9.0 9.0])
+(set N3R [1 2 6])
+(at (select {r: (in x (+ W2R 0.0)) from: TR where: (> g 0)}) 'r) -- (in KRX W2R)
+(at (select {r: (in x (+ W6R 0.0)) from: TR where: (> g 0)}) 'r) -- (in KRX W6R)
+(at (select {r: (in x (+ W6R 0.0)) from: TR where: (> g 0)}) 'r) -- [false false true true]
+(at (select {r: (sum (in x (+ W6R 0.0))) from: TR where: (> g 0)}) 'r) -- (enlist (sum (in KRX W6R)))
+(at (select {r: (not-in x (+ W10R 0.0)) from: TR where: (> g 0)}) 'r) -- (not-in KRX W10R)
+(at (select {r: (in x (neg (neg W2R))) from: TR where: (> g 0)}) 'r) -- (in KRX W2R)
+(at (select {r: (in x (as 'F64 N3R)) from: TR where: (> g 0)}) 'r) -- (in KRX (as 'F64 N3R))
+(at (select {r: (in x (as 'F64 [9 1])) from: TR where: (> g 0)}) 'r) -- (in KRX W2R)
+((fn [v] (at (select {r: (in x (+ v 0.0)) from: TR where: (> g 0)}) 'r)) W6R) -- (in KRX W6R)
+;; a set as long as the table that mixes a column with a global reads rows
+(at (select {r: (in x (+ w (* 0.0 W6R))) from: TR where: (> g 0)}) 'r) -- (in KRX KRW)
+;; a set over an aggregate of the rows reads no row either: the aggregate
+;; is one value, whatever lies below it; shorter, as long as and longer than
+;; the table, and an if under one condition for every row
+(at (select {r: (in x (+ W2R (* 0.0 (sum w)))) from: TR where: (> g 0)}) 'r) -- (in KRX W2R)
+(at (select {r: (not-in x (+ W2R (* 0.0 (sum w)))) from: TR where: (> g 0)}) 'r) -- (not-in KRX W2R)
+(at (select {r: (in x (+ W2R (- (count x) (count x)))) from: TR where: (> g 0)}) 'r) -- (in KRX W2R)
+(at (select {r: (in x (* W2R (/ (max w) (max w)))) from: TR where: (> g 0)}) 'r) -- (in KRX W2R)
+(at (select {r: (sum (in x (+ W2R (* 0.0 (sum w))))) from: TR where: (> g 0)}) 'r) -- (enlist (sum (in KRX W2R)))
+(at (select {r: (in x (+ W6R (* 0.0 (sum w)))) from: TR where: (> g 0)}) 'r) -- (in KRX W6R)
+(at (select {r: (in x (+ W6R (* 0.0 (first w)))) from: TR where: (> g 0)}) 'r) -- [false false true true]
+(at (select {r: (in x (+ W10R (* 0.0 (sum w)))) from: TR where: (> g 0)}) 'r) -- (in KRX W10R)
+(at (select {r: (in x (if (> (count x) 0) W2R W2R)) from: TR where: (> g 0)}) 'r) -- (in KRX W2R)
+(at (select {r: (in x (if (> (count x) 100) w W2R)) from: TR where: (> g 0)}) 'r) -- (in KRX W2R)
+(at (select {r: (in x (if (> (count x) 100) w W6R)) from: TR where: (> g 0)}) 'r) -- (in KRX W6R)
+;; an if per row reads the rows, a membership's value as long as its needle
+(at (select {r: (in x (if (> g 1) w (+ w 1.0))) from: TR where: (> g 0)}) 'r) -- (in KRX (if (> (at KR 'g) 1) KRW (+ KRW 1.0)))
+(at (select {r: (in x (if (> g 0) 7.0 1.0)) from: TR where: (> g 0)}) 'r) -- (in KRX (if (> (at KR 'g) 0) 7.0 1.0))
+(at (select {r: (in x (as 'F64 (in W6R w))) from: TR where: (> g 0)}) 'r) -- (in KRX (as 'F64 (in W6R KRW)))
+;; first of a LIST column is one cell, a vector of its own length
+(set TRL (table [x g lv] (list [1.0 2.0 3.0 9.0] [0 1 1 1] (list [3.0 5.0 9.0 2.0] [7.0] [3.0 2.0] [0.0]))))
+(set KRL (select {from: TRL where: (> g 0)}))
+(at (select {r: (in x (first lv)) from: TRL where: (> g 0)}) 'r) -- (in (at KRL 'x) (first (at KRL 'lv)))
+;; a set of one value of the kept rows, and a running function's set,
+;; which runs over the whole table and is read at the kept rows
+(at (select {r: (in x (max w)) from: TR where: (> g 0)}) 'r) -- (in KRX (max KRW))
+;; one value as large as the table's row count is no vector of its rows
+(at (select {r: (in n (max n)) from: TR where: (> g 0)}) 'r) -- (in (at KR 'n) (max (at KR 'n)))
+(at (select {r: (in n (max n)) from: TR where: (> g 0)}) 'r) -- [false false false true]
+(at (select {r: (in x (sums w)) from: TR where: (> g 0)}) 'r) -- (in KRX (at (sums (at TR 'w)) (where (> (at TR 'g) 0))))
+;; the where: itself reads the set over the whole table
+(at (select {from: TR where: (and (> g 0) (in x w))}) 'n) -- (at (at TR 'n) (where (and (> (at TR 'g) 0) (in (at TR 'x) (at TR 'w)))))
+(at (select {from: TR where: (and (> g 0) (not-in s q))}) 'n) -- (at (at TR 'n) (where (and (> (at TR 'g) 0) (not-in (at TR 's) (at TR 'q)))))
+;; update's rule, unchanged
+(at (update {r: (in x w) from: TR where: (> g 0)}) 'r) -- [false false true true true false]
+(at (update {r: (not-in x w) from: TR where: (> g 0)}) 'r) -- [false false false false false true]
+;; past the parallel threshold: half the rows kept (read lazily) and a
+;; seventh of them (compacted first)
+(set WRB (til 200000))
+(set TRB (table [w x] (list WRB (- 199999 WRB))))
+(set KRB (select {from: TRB where: (< w 100000)}))
+(at (select {r: (in x w) from: TRB where: (< w 100000)}) 'r) -- (in (at KRB 'x) (at KRB 'w))
+(sum (at (select {r: (in x w) from: TRB where: (< w 100000)}) 'r)) -- 0
+(count (select {from: TRB where: (and (< w 100000) (in x w))})) -- 100000
+(set S3R [5 7 100005])
+(at (select {r: (sum (in x (+ S3R 0))) from: TRB where: (< w 100000)}) 'r) -- [1]
+(sum (at (select {r: (in x (+ S3R 0)) from: TRB where: (< w 100000)}) 'r)) -- 1
+(set KRB (select {from: TRB where: (< w 30000)}))
+(at (select {r: (not-in x w) from: TRB where: (< w 30000)}) 'r) -- (not-in (at KRB 'x) (at KRB 'w))
+(set TRB 0)
+(set KRB 0)
+;; 2M rows: a set over an aggregate of the rows, half the rows kept (read
+;; lazily) and a tenth of them (compacted first)
+(set I2M (til 2000000))
+(set T2M (table [x w g] (list (as 'F64 (% (* I2M 7) 1000)) (as 'F64 (% (* I2M 13) 1000)) (% I2M 10))))
+(set W2B [5.0 7.0])
+(set K2M (select {from: T2M where: (> g 4)}))
+(sum (at (select {r: (in x (+ W2B (* 0.0 (sum w)))) from: T2M where: (> g 4)}) 'r)) -- (sum (in (at K2M 'x) W2B))
+(set K2M (select {from: T2M where: (== g 3)}))
+(at (select {r: (sum (in x (+ W2B (* 0.0 (sum w))))) from: T2M where: (== g 3)}) 'r) -- (enlist (sum (in (at K2M 'x) W2B)))
+(sum (at (select {r: (in x w) from: T2M where: (== g 3)}) 'r)) -- (sum (in (at K2M 'x) (at K2M 'w)))
+(set T2M 0)
+(set K2M 0)
+(set I2M 0)
+;; splayed and parted
+(.sys.exec "rm -rf rf_in_rowset") -- 0
+(.db.splayed.set "rf_in_rowset/sp/" (select {w: w x: x g: g s: s q: q from: TR}))
+(set SRW (.db.splayed.get "rf_in_rowset/sp/"))
+(at (select {r: (in x w) from: SRW where: (> g 0)}) 'r) -- (in KRX KRW)
+(at (select {r: (in s q) from: SRW where: (> g 0)}) 'r) -- (in (at KR 's) (at KR 'q))
+(.db.splayed.set "rf_in_rowset/p/1/t/" (table [w x g] (list [1.0 2.5 3.0] [2.5 9.0 1.0] [0 0 1])) "rf_in_rowset/p/.sym")
+(.db.splayed.set "rf_in_rowset/p/2/t/" (table [w x g] (list [0.5 1.5 2.0] [0.5 3.0 7.0] [1 2 2])) "rf_in_rowset/p/.sym")
+(set PRW (.db.parted.get "rf_in_rowset/p/" 't))
+(at (select {r: (in x w) from: PRW where: (> g 0)}) 'r) -- (in KRX KRW)
+(at (select {r: (sum (in x w)) from: PRW where: (> g 0)}) 'r) -- (enlist (sum (in KRX KRW)))
+(at (select {r: (in x w) from: PRW}) 'r) -- (in (at TR 'x) (at TR 'w))
+;; an aggregate over a parted table of more rows, whose partitions each hold
+;; values the others' kept rows lack: the kept rows of every partition
+(set IRP (til 1000))
+(set MKRP (fn [k] (table [x w g] (list (as 'F64 (% (+ (* IRP 7) k) 1000)) (as 'F64 (% (+ (* IRP 13) (* k 101)) 1000)) (% (+ IRP k) 10)))))
+(.db.splayed.set "rf_in_rowset/q/1/t/" (MKRP 1) "rf_in_rowset/q/.sym")
+(.db.splayed.set "rf_in_rowset/q/2/t/" (MKRP 2) "rf_in_rowset/q/.sym")
+(.db.splayed.set "rf_in_rowset/q/3/t/" (MKRP 3) "rf_in_rowset/q/.sym")
+(set PRQ (.db.parted.get "rf_in_rowset/q/" 't))
+(set FRQ (select {x: x w: w g: g from: PRQ}))
+(set KRQ (select {from: FRQ where: (> g 6)}))
+(at (select {r: (sum (in x w)) from: PRQ where: (> g 6)}) 'r) -- (enlist (sum (in (at KRQ 'x) (at KRQ 'w))))
+(at (select {r: (sum (not-in x w)) c: (count x) from: PRQ where: (> g 6)}) 'r) -- (enlist (sum (not-in (at KRQ 'x) (at KRQ 'w))))
+(at (select {r: (sum (in x w)) from: PRQ}) 'r) -- (enlist (sum (in (at FRQ 'x) (at FRQ 'w))))
+(at (select {r: (sum (in x [1.0 2.0 3.0])) from: PRQ where: (> g 6)}) 'r) -- (enlist (sum (in (at KRQ 'x) [1.0 2.0 3.0])))
+(at (select {r: (sum (in x (+ W2R (* 0.0 (sum w))))) from: PRQ where: (> g 6)}) 'r) -- (enlist (sum (in (at KRQ 'x) W2R)))
+(at (select {r: (sum (in x (+ [1.0 2.0 3.0] 0.0))) from: PRQ where: (> g 6)}) 'r) -- (enlist (sum (in (at KRQ 'x) [1.0 2.0 3.0])))
+(at (select {r: (sum (in x (+ [1.0 2.0 3.0] 0.0))) from: PRQ}) 'r) -- (enlist (sum (in (at FRQ 'x) [1.0 2.0 3.0])))
+(set SRW 0)
+(set PRW 0)
+(set PRQ 0)
+(set FRQ 0)
+(set TRL 0)
+(set KRL 0)
+(set KRQ 0)
+(.sys.exec "rm -rf rf_in_rowset") -- 0
+(set TR 0)
+(set KR 0)
+
+;; a LIST written in place as the subject answers as the bare in over the
+;; whole column (#2692): in a keyless projection, a helper, a lambda
+;; written in place, a let and a where:, not each row's cell against it
+(set TL (drop (table [k Lm f n] (list [0 1 1 2 2] (concat (list [0]) (list 1 7 'a 2.5)) [0.0 1.0 2.5 3.0 9.0] [0 1 2 3 4])) 1))
+(in (list 1 "a" 3 4) (at TL 'n)) -- [true false true true]
+(at (select {r: (in (list 1 "a" 3 4) n) from: TL}) 'r) -- [true false true true]
+(at (select {r: (not-in (list 1 "a" 3 4) n) from: TL}) 'r) -- [false true false false]
+(at (select {r: (in (list 1 "a" 3 4) n) s: n from: TL}) 'r) -- [true false true true]
+(at (select {r: (in (list 1 "a") n) from: TL}) 'r) -- [true false]
+(at (select {r: (in (quote (1 "a" 3 4)) n) from: TL}) 'r) -- [true false true true]
+(set hll (fn [x] (in (list 1 "a" 3 4) x)))
+(at (select {r: (hll n) from: TL}) 'r) -- [true false true true]
+(at (select {r: ((fn [x] (in (list 1 "a" 3 4) x)) n) from: TL}) 'r) -- [true false true true]
+(at (select {r: (do (let z (list 1 "a" 3 4)) (in z n)) from: TL}) 'r) -- [true false true true]
+(set hlz (fn [x] (do (let z (list 1 "a" 3 4)) (in z x))))
+(at (select {r: (hlz n) from: TL}) 'r) -- [true false true true]
+(at (select {from: TL where: (in (list 1 "a" 3 4) n)}) 'n) -- [1 3 4]
+(at (update {r: (in (list 1 "a" 3 4) n) from: TL}) 'r) -- [true false true true]
+;; a LIST set under by: is each group's rows, as a typed one is (#2683)
+(at (select {r: (in Lm f) from: TL by: k}) 'r) -- (list [true false] [false false])
+;; a let of a list holding a cell as long as the rows keeps the row-by-row
+;; reading against a column, but its in over a LIST column is the bare in
+;; as #2677 reads it, alone and beside a row output
+(at (select {r: (do (let z (list 1 "a" 3 n)) (in z Lm)) from: TL}) 'r) -- (in (list 1 "a" 3 (at TL 'n)) (at TL 'Lm))
+(at (select {r: (do (let z (list 1 "a" 3 n)) (in z Lm)) s: n from: TL}) 'r) -- (in (list 1 "a" 3 (at TL 'n)) (at TL 'Lm))
+
+;; under by:, avg, min and max of a column's in, not-in or find in a column
+;; are each group's atom collected in a typed vector, as the call written
+;; per group, (do (in x w)), gives them, and serialize and read back as
+;; such; their values are each group's direct call (#2714)
+(set TQ (table [g k x w] (list [1 1 2 2 3] [0 1 2 3 4] [5 6 7 8 1] [6 5 9 9 0Nl])))
+(set RQ (select {a: (avg (in x w)) m: (min (not-in x w)) x: (max (find w x)) v: (avg (find w x)) from: TQ by: g}))
+(set DQ (select {a: (avg (do (in x w))) m: (min (do (not-in x w))) x: (max (do (find w x))) v: (avg (do (find w x))) from: TQ by: g}))
+(type (at RQ 'a)) -- 'F64
+(type (at RQ 'm)) -- 'B8
+(type (at RQ 'x)) -- 'I64
+(type (at RQ 'v)) -- 'F64
+(at RQ 'a) -- [1.0 0.0 0.0]
+RQ -- DQ
+(de (ser RQ)) -- RQ
+(de (ser (at RQ 'a))) -- [1.0 0.0 0.0]
+(set RW (select {a: (avg (in x w)) m: (max (in x w)) from: TQ by: g where: (> k 0)}))
+(type (at RW 'a)) -- 'F64
+RW -- (select {a: (avg (do (in x w))) m: (max (do (in x w))) from: TQ by: g where: (> k 0)})
+(de (ser RW)) -- RW
+(set RK (select {a: (avg (in x w)) from: TQ by: (+ g 0)}))
+(type (at RK 'a)) -- 'F64
+(de (ser RK)) -- RK
+(set TQ 0)
+;; made in the per-group pass: avg of in from its count of trues, min and
+;; max of find from the places it found, a group that found none null,
+;; each group's atom as the call on its cell gives it, on every key type
+(set TN (table [g x w] (list ['a 'a 'b 'b 'c 'c 'c] [5 6 7 8 1 2 0Nl] [6 0Nl 9 9 2 2 3])))
+(set RN (select {a: (avg (find w x)) m: (min (find w x)) x: (max (find w x)) b: (avg (not-in x w)) n: (min (in x w)) y: (max (in x w)) from: TN by: g}))
+RN -- (select {a: (avg (do (find w x))) m: (min (do (find w x))) x: (max (do (find w x))) b: (avg (do (not-in x w))) n: (min (do (in x w))) y: (max (do (in x w))) from: TN by: g})
+(at RN 'a) -- [0.0 0Nf 0.0]
+(at RN 'm) -- [0 0Nl 0]
+(at RN 'x) -- [0 0Nl 0]
+(de (ser RN)) -- RN
+(set TM (table [g x w] (list [1 1 1 2] [3 2 9 4] [2 3 4 4])))
+(at (select {a: (avg (find w x)) from: TM by: g}) 'a) -- [0.5 0.0]
+(at (select {m: (min (find w x)) x: (max (find w x)) from: TM by: g}) 'x) -- [1 0]
+(at (select {m: (min (find w x)) x: (max (find w x)) from: TM by: g}) 'm) -- [0 0]
+(set TM 0)
+(set TN 0)
+(set RN 0)
+(set RQ 0)
+(set DQ 0)
+(set RW 0)
+(set RK 0)

@@ -7,9 +7,8 @@
 ;;   • exec_date_trunc          — DAG path with RAY_DATE / RAY_TIME /
 ;;                                RAY_TIMESTAMP input vectors, exercised
 ;;                                from `select s: col.date` / `col.time`
-;;   • ray_{date,time,timestamp}_clock_fn  — overloaded forms with a
-;;                                temporal argument that route to
-;;                                ray_temporal_truncate
+;;   • ray_{date,time}_fn       — a temporal argument routes to
+;;                                ray_temporal_to
 ;;
 ;; Reachability notes:
 ;;   The DAG-level YEAR/MONTH/HOUR/MINUTE cases of exec_date_trunc are
@@ -25,9 +24,9 @@
 ;;   `(date …)` calls.  See test/rfl/temporal/timestamp.rfl for the
 ;;   full string-parse matrix.
 ;;
-;;   The `(date 'local)` / `(.time.utc)` clock branches return
-;;   wall-clock dependent values; we exercise the call shape and only
-;;   assert on the result type so the test is deterministic.
+;;   The `(.time.utc)` / `(.time.local)` clocks return wall-clock
+;;   dependent values; we exercise the call shape and only assert on the
+;;   result type so the test is deterministic.
 
 ;; ═══════════════════════════════════════════════════════════════════
 ;;                  1.  (date X) — atom overload
@@ -212,16 +211,14 @@
 ;; ═══════════════════════════════════════════════════════════════════
 ;;       7.  Clock builtins — type-only assertions (wall-clock)
 ;; ═══════════════════════════════════════════════════════════════════
-;; (date 'local) / (date 'global) — argument is a symbol (non-temporal),
-;; so the clock branch fires.  Result values are time-dependent so we
-;; only check the result type.  'local routes through localtime() and
-;; 'global through gmtime(); both produce DATE / TIME / TIMESTAMP atoms.
-;; The is_global_arg helper inspects the sym text to pick the branch.
-(type (date 'local))                           -- 'date
-(type (time 'local))                           -- 'time
+;; date and time read no clock: the current date and time of day are
+;; those of (.time.local) or (.time.utc).  Result values are
+;; time-dependent so we only check the result type.
+(type (date (.time.local)))                    -- 'date
+(type (time (.time.local)))                    -- 'time
 (type (.time.local))                           -- 'timestamp
-(type (date 'global))                          -- 'date
-(type (time 'global))                          -- 'time
+(type (date (.time.utc)))                      -- 'date
+(type (time (.time.utc)))                      -- 'time
 (type (.time.utc))                             -- 'timestamp
 
 ;; The clock reads carry the system clock's sub-second part rather than
@@ -235,9 +232,9 @@
 (set clock-samples (fn [f n] (do (set cs-acc (list (f))) (set cs-tries 0) (while (and (< (count cs-acc) n) (< cs-tries 5000000)) (do (set cs-v (f)) (if (!= cs-v (last cs-acc)) (set cs-acc (concat cs-acc (list cs-v))) 0) (set cs-tries (+ cs-tries 1)))) cs-acc)))
 (set clock-ts (concat (clock-samples (fn [] (as 'i64 (.time.utc))) 3) (list (as 'i64 (.time.local)) (as 'i64 (.time.local)))))
 (any (!= 0 (% (as 'i64 clock-ts) 1000000000)))  -- true
-(set clock-tm (concat (clock-samples (fn [] (as 'i64 (time 'global))) 5) (list (as 'i64 (time 'local)) (as 'i64 (time 0)))))
+(set clock-tm (concat (clock-samples (fn [] (as 'i64 (time (.time.utc)))) 5) (list (as 'i64 (time (.time.local))))))
 (any (!= 0 (% (as 'i64 clock-tm) 1000)))        -- true
-(count (clock-samples (fn [] (as 'i64 (time 'global))) 5))  -- 5
+(count (clock-samples (fn [] (as 'i64 (time (.time.utc)))) 5))  -- 5
 
 ;; ═══════════════════════════════════════════════════════════════════
 ;;       8.  Duration arithmetic — DATE / TIMESTAMP differences

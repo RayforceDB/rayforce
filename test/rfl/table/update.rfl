@@ -141,18 +141,19 @@ t -- (table [ID Name Value] (list [1 2] [alice bob] [10.0 20.0]))
 (set t (table [ID Name Value] (list [1 2] [alice bob] [10.0 20.0])))(upsert t 1 (table [Name Value] (list (as 'SYM []) (as 'F64 [])))) -- (table [ID Name Value] (list [1 2] [alice bob] [10.0 20.0]))
 ;; Duplicate column names in payload mustn't slip through a mere presence check.
 ;; row has two 'a' columns, target has one — gather would silently drop the second 'a'.
-(set t (table [a b] (list [1] [10])))(upsert t 1 (table [a a b] (list [2] [3] [20]))) !- value
+;; A table holds each column name once (#2607), so neither side can be built.
+(set t (table [a b] (list [1] [10])))(upsert t 1 (table [a a b] (list [2] [3] [20]))) !- domain
 ;; Symmetric: target has duplicate 'a' columns + source has single 'a' — ambiguous target slot.
-(set t (table [a a b] (list [1] [2] [10])))(upsert t 1 (table [a b] (list [3] [20]))) !- value
+(set t (table [a a b] (list [1] [2] [10])))(upsert t 1 (table [a b] (list [3] [20]))) !- domain
 ;; Equal-multiplicity duplicates: counts match but name-keyed gather can't disambiguate positions.
-(set t (table [a a b] (list [1] [2] [10])))(upsert t 1 (table [a a b] (list [3] [4] [20]))) !- value
-;; Same rule for DICT payload: dict with duplicate keys is ambiguous — upsert rejects.
-(set t (table [a b] (list [1] [10])))(upsert t 1 (dict [a a b] (list 3 4 20))) !- value
+(set t (table [a a b] (list [1] [2] [10])))(upsert t 1 (table [a a b] (list [3] [4] [20]))) !- domain
+;; Same rule for DICT payload: a dict holds each key once (#2607).
+(set t (table [a b] (list [1] [10])))(upsert t 1 (dict [a a b] (list 3 4 20))) !- domain
 ;; And: target table has duplicate 'a' columns + dict has unique 'a' — wiring is ambiguous.
-(set t (table [a a b] (list [1] [2] [10])))(upsert t 1 (dict [a b] (list 3 20))) !- value
+(set t (table [a a b] (list [1] [2] [10])))(upsert t 1 (dict [a b] (list 3 20))) !- domain
 ;; Equal-multiplicity duplicates via DICT: table has two 'a's, dict lists 'a' twice —
 ;; even with matching counts, name-keyed gather would wire both target 'a's to the first dict 'a'.
-(set t (table [a a b] (list [1] [2] [10])))(upsert t 1 (dict [a a b] (list 3 4 20))) !- value
+(set t (table [a a b] (list [1] [2] [10])))(upsert t 1 (dict [a a b] (list 3 4 20))) !- domain
 ;; ========== UPDATE WITH FLOAT MULTIPLICATION TESTS ==========
 ;; (regression tests for type mismatch bug when multiplying I64 by F64 in update)
 ;; The column keeps its type (#1458): an F64 expression into an I64 column is a

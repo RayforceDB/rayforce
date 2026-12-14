@@ -862,10 +862,10 @@ static test_result_t test_pq_parallel(void) {
     PASS();
 }
 static void pq_remove_native(const char* dir, const char** columns, int n) {
-    char path[512];
-    for (int i = 0; i < n; i++) { snprintf(path,sizeof(path),"%s/%s",dir,columns[i]); unlink(path); }
+    char path[1024];
+    for (int i = 0; i < n; i++) { TEST_PATHF(path, "%s/%s",dir,columns[i]); unlink(path); }
     const char* special[] = {".d",".sym",".sym.lk",".sym.ix",".sym.ixh"};
-    for (int i = 0; i < 5; i++) { snprintf(path,sizeof(path),"%s/%s",dir,special[i]); unlink(path); }
+    for (int i = 0; i < 5; i++) { TEST_PATHF(path, "%s/%s",dir,special[i]); unlink(path); }
     rmdir(dir);
 }
 /* The direct import picks its pass layout from memory; RAY_PQ_PASS_COLS
@@ -2211,8 +2211,8 @@ static test_result_t test_pq_splayed_inline_indexes(void) {
  * pin is still live: forcing an explicit hash onto each decoded batch in
  * pq_write_reader makes it fail ("column 1 segment 0"). */
 static test_result_t test_pq_parted_no_segment_hash(void) {
-    char root[160];
-    snprintf(root, sizeof(root), "%s", ray_test_tmp("/tmp/rayforce-pq-nohash"));
+    char root[1024];
+    TEST_PATHF(root, "%s", ray_test_tmp("/tmp/rayforce-pq-nohash"));
     (void)ray_test_rm_rf(root);
     ray_pool_destroy(); TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
     ray_t* r = ray_parquet_parted_typed(FIX "zones.parquet", root, "t", NULL);
@@ -3116,6 +3116,91 @@ static test_result_t test_pq_sym_grouped_failures(void) {
     ray_release(types); unlink(src); unlink(big);
     PASS();
 }
+
+/* 40009 distinct strings, each row's own up to it: a dictionary page's
+ * strings are new to the symbol file past the seed lookup's parallel bound */
+static const char* pq_synth_wide(int64_t r, char* buf, uint32_t* len) {
+    *len = (uint32_t)snprintf(buf, 256, "w%lld", (long long)((r * 7919) % 40009));
+    return buf;
+}
+
+/* An import cancelled at each of its dispatches (#2210): by a cancel
+ * request, or by the pool's flag alone, which skips the dispatch's tasks
+ * without the request.  The grouped symbol import decodes and settles in
+ * dispatches, and its passes after them read what the tasks wrote.  Each
+ * import either reports cancel and publishes nothing, or gives the file's
+ * rows exactly; the direct import, and a file whose symbol columns have
+ * dictionary pages (seeded across the pool), as well: one of few strings,
+ * and one of many, whose new strings the seed looks up by a dispatch. */
+static test_result_t test_pq_cancel_dispatch(void) {
+#if defined(DEBUG)
+    pq_sym_env_clear();
+    char src[3][160], dir[160], partial[200];
+    snprintf(src[0], sizeof(src[0]), "/tmp/rayforce-pq-cancel-%d.parquet", (int)getpid());
+    snprintf(src[1], sizeof(src[1]), "/tmp/rayforce-pq-cancel-dict-%d.parquet", (int)getpid());
+    snprintf(src[2], sizeof(src[2]), "/tmp/rayforce-pq-cancel-wide-%d.parquet", (int)getpid());
+    snprintf(dir, sizeof(dir), "/tmp/rayforce-pq-cancel-%d", (int)getpid());
+    snprintf(partial, sizeof(partial), "%s.parquet-partial", dir);
+    TEST_ASSERT_TRUE(pq_synth(src[0], 20000, 9, pq_synth_mixed));
+    pq_synth_dict = 6;   /* s and t dictionary-encoded: the direct import seeds their pages */
+    bool made = pq_synth(src[1], 20000, 9, pq_synth_mixed);
+    pq_synth_dict = 0;
+    made = made && pq_synth(src[2], 34000, 2, pq_synth_wide);
+    TEST_ASSERT_TRUE(made);
+    int64_t tids[] = {ray_sym_intern("I32",3), ray_sym_intern("SYM",3), ray_sym_intern("SYM",3)};
+    ray_t* types = ray_vec_from_raw(RAY_SYM, tids, 3);
+    /* the wide file's PLAIN pages are seeded under the reproducible option */
+    int64_t okeys[] = {ray_sym_intern("types",5), ray_sym_intern("reproducible",12)};
+    ray_t* ovals = ray_list_new(2);
+    ray_retain(types);
+    ((ray_t**)ray_data(ovals))[0] = types;
+    ((ray_t**)ray_data(ovals))[1] = ray_bool(true);
+    ovals->len = 2;
+    ray_t* ropts = ray_dict_new(ray_vec_from_raw(RAY_SYM, okeys, 2), ovals);
+    const char* names[] = {"x","s","t"};
+    TEST_ASSERT_EQ_I(pq_pool(4), RAY_OK);
+    ray_heap_test_scribble(true);
+    int cancelled = 0;
+    for (int f = 0; f < 3; f++)
+        for (int grouped = 0; grouped < 2; grouped++)
+            for (int mode = 0; mode < 2; mode++)
+                for (uint32_t k = 1; k <= 32; k++) {
+                    pq_set_symmode(grouped ? "grouped" : "direct");
+                    uint64_t skips = ray_pool_skips(ray_pool_get());
+                    ray_pool_test_cancel_at(k, mode == 1);
+                    ray_t* res = ray_parquet_splayed_typed(src[f], dir, f == 2 ? ropts : types);
+                    ray_pool_test_cancel_at(0, false);
+                    ray_clear_interrupt();
+                    pq_set_symmode(NULL);
+                    TEST_ASSERT_NOT_NULL(res);
+                    if (RAY_IS_ERR(res)) {
+                        bool is_cancel = !strcmp(ray_err_code(res), "cancel");
+                        ray_error_free(res);
+                        pq_remove_native(partial, names, 3);
+                        TEST_ASSERT_FMT(is_cancel, "file %d, grouped %d, mode %d, cancel at dispatch %u: an error other than cancel", f, grouped, mode, k);
+                        TEST_ASSERT_FMT(access(dir, F_OK) != 0, "file %d, grouped %d, mode %d, cancel at dispatch %u: published", f, grouped, mode, k);
+                        cancelled++;
+                        continue;
+                    }
+                    ray_release(res);
+                    bool ok = f == 2 ? pq_synth_check(dir, 34000, pq_synth_wide)
+                                     : pq_synth_check(dir, 20000, pq_synth_mixed);
+                    pq_remove_native(dir, names, 3);
+                    TEST_ASSERT_FMT(ok, "file %d, grouped %d, mode %d, cancel at dispatch %u: not the file's rows", f, grouped, mode, k);
+                    /* no task skipped: the import made fewer than k dispatches */
+                    if (!ray_pool_skipped(ray_pool_get(), skips)) break;
+                }
+    ray_heap_test_scribble(false);
+    TEST_ASSERT_TRUE(cancelled > 0);
+    ray_pool_destroy();
+    ray_release(ropts); ray_release(types); unlink(src[0]); unlink(src[1]); unlink(src[2]);
+    PASS();
+#else
+    SKIP("the cancel hook is in debug builds");
+#endif
+}
+/* a failed assertion leaves the cancel hook and the scribble armed */
+static void pq_cancel_teardown(void) { ray_test_hooks_off(); pq_teardown(); }
 
 /* Training visits only the first encoding chunk, including when its end
  * falls inside a large group or after several small groups. The remaining
@@ -4456,10 +4541,10 @@ static test_result_t test_pq_sym_seeded_chunked(void) {
  * definition levels of an optional one on v1 and v2 pages. */
 static test_result_t test_pq_hybrid_end_import(void) {
     pq_sym_env_clear();
-    char dir[256], partial[300], sym[300], path[300];
-    snprintf(dir, sizeof(dir), "%s", ray_test_tmp("/tmp/rayforce-pq-hybrid"));
-    snprintf(partial, sizeof(partial), "%s.parquet-partial", dir);
-    snprintf(sym, sizeof(sym), "%s/.sym", dir);
+    char dir[1024], partial[1024], sym[1024], path[300];
+    TEST_PATHF(dir, "%s", ray_test_tmp("/tmp/rayforce-pq-hybrid"));
+    TEST_PATHF(partial, "%s.parquet-partial", dir);
+    TEST_PATHF(sym, "%s/.sym", dir);
     const char* names[] = {"s"};
     const char* files[] = {"ids-%s.parquet", "defs-%s-v1.parquet", "defs-%s-v2.parquet"};
     const char* shapes[] = {"padded", "truncated", "long-rle", "zero-run", "run-after"};
@@ -4547,9 +4632,9 @@ static test_result_t test_pq_failed_import_leaves_nothing(void) {
     int64_t ids[] = {ray_sym_intern("I32",3),ray_sym_intern("SYM",3),ray_sym_intern("I16",3),
         ray_sym_intern("I64",3),ray_sym_intern("DATE",4),ray_sym_intern("TIMESTAMP",9),ray_sym_intern("F64",3)};
     ray_t* types = ray_vec_from_raw(RAY_SYM, ids, 7);
-    char dir[256], partial[300];
-    snprintf(dir, sizeof(dir), "%s", ray_test_tmp("/tmp/rayforce-pq-unstage"));
-    snprintf(partial, sizeof(partial), "%s.parquet-partial", dir);
+    char dir[1024], partial[1024];
+    TEST_PATHF(dir, "%s", ray_test_tmp("/tmp/rayforce-pq-unstage"));
+    TEST_PATHF(partial, "%s.parquet-partial", dir);
     pq_rm_rf(dir); pq_rm_rf(partial);
     int bad = 0;
     for (int k = 0; k < 3; k++) {   /* splayed direct, splayed grouped, parted */
@@ -4596,7 +4681,7 @@ static test_result_t test_pq_failed_import_leaves_nothing(void) {
         if (!synced_err) { fprintf(stderr, "  import %d: not the sync's error\n", k); bad++; }
         if (res) { if (RAY_IS_ERR(res)) ray_error_free(res); else ray_release(res); }
         if (access(partial, F_OK) != 0) { fprintf(stderr, "  import %d: removed a directory after the rename\n", k); bad++; }
-        char symp[300]; snprintf(symp, sizeof(symp), "%s/.sym", dir);
+        char symp[1024]; TEST_PATHF(symp, "%s/.sym", dir);
         ray_t* t = k < 2 ? ray_read_splayed(dir, symp) : ray_read_parted(dir, "t");
         if (!t || RAY_IS_ERR(t) || ray_table_nrows(t) != 18) { fprintf(stderr, "  import %d: the destination is not intact\n", k); bad++; }
         if (t) { if (RAY_IS_ERR(t)) ray_error_free(t); else ray_release(t); }
@@ -4607,10 +4692,10 @@ static test_result_t test_pq_failed_import_leaves_nothing(void) {
 #if !defined(RAY_OS_WINDOWS)
     /* an unwritable destination: nothing is staged, nothing left */
     if (geteuid() != 0) {
-        char parent[256], dest[300], dpart[340];
-        snprintf(parent, sizeof(parent), "%s", ray_test_tmp("/tmp/rayforce-pq-unstage-ro"));
-        snprintf(dest, sizeof(dest), "%s/out", parent);
-        snprintf(dpart, sizeof(dpart), "%s.parquet-partial", dest);
+        char parent[1024], dest[1024], dpart[1024];
+        TEST_PATHF(parent, "%s", ray_test_tmp("/tmp/rayforce-pq-unstage-ro"));
+        TEST_PATHF(dest, "%s/out", parent);
+        TEST_PATHF(dpart, "%s.parquet-partial", dest);
         pq_rm_rf(parent);
         TEST_ASSERT_EQ_I(mkdir(parent, 0755), 0);
         TEST_ASSERT_EQ_I(chmod(parent, 0555), 0);
@@ -8694,6 +8779,7 @@ const test_entry_t parquet_entries[] = {
     {"parquet/stage_mem",test_pq_stage_mem,pq_setup,pq_teardown},
     {"parquet/stage_early_sym_count",test_pq_stage_early_sym_count,pq_setup,pq_teardown},
     {"parquet/sym_grouped_failures",test_pq_sym_grouped_failures,pq_setup,pq_teardown},
+    {"parquet/cancel_dispatch",test_pq_cancel_dispatch,pq_setup,pq_cancel_teardown},
     {"parquet/train_prefix",test_pq_train_prefix,pq_setup,pq_teardown},
     {"parquet/chunked_cancel",test_pq_chunked_cancel,pq_setup,pq_teardown},
     {"parquet/dict_page_size",test_pq_dict_page_size,pq_setup,pq_teardown},

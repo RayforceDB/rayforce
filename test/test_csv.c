@@ -1911,7 +1911,8 @@ static test_result_t test_csv_native_pooled_batches(void) {
     ray_heap_init(); (void)ray_sym_init();
     FILE* fp = fopen(TMP_CSV,"wb"); TEST_ASSERT_NOT_NULL(fp);
     fprintf(fp,"id,text\n1,first long pooled string\n2,second long pooled string\n3,\n4,fourth long pooled string\n5,last long pooled string\n"); fclose(fp);
-    char dir[128]; snprintf(dir,sizeof(dir),"/tmp/rayforce-csv-stream-%d",(int)getpid());
+    const char* dir = ray_test_tmp("/tmp/rayforce-csv-stream");
+    (void)ray_test_rm_rf(dir);
     const int8_t types[] = {RAY_I32,RAY_STR};
     TEST_ASSERT_EQ_I(ray_csv_save_splayed_named_opts(TMP_CSV,',',true,types,2,NULL,0,dir,2),RAY_OK);
     ray_t* table = ray_read_splayed(dir,NULL); TEST_ASSERT_FALSE(RAY_IS_ERR(table));
@@ -1923,9 +1924,7 @@ static test_result_t test_csv_native_pooled_batches(void) {
         TEST_ASSERT_EQ_I(((int32_t*)ray_data(ray_table_get_col_idx(table,0)))[i],i+1);
     }
     ray_release(table);
-    const char* files[] = {"id","text",".d"}; char path[160];
-    for (int i = 0; i < 3; i++) { snprintf(path,sizeof(path),"%s/%s",dir,files[i]); unlink(path); }
-    rmdir(dir); unlink(TMP_CSV); ray_sym_destroy(); ray_heap_destroy();
+    (void)ray_test_rm_rf(dir); unlink(TMP_CSV); ray_sym_destroy(); ray_heap_destroy();
     PASS();
 }
 
@@ -1997,8 +1996,9 @@ static test_result_t test_csv_streaming_infers_like_read(void) {
 
 static test_result_t test_csv_parted_zones(void) {
     ray_heap_init(); (void)ray_sym_init();
-    char root[128],leaf[160],path[200];
-    snprintf(root,sizeof(root),"/tmp/rayforce-csv-zones-%d",(int)getpid());
+    const char* root = ray_test_tmp("/tmp/rayforce-csv-zones");
+    char leaf[1024],path[1024];
+    (void)ray_test_rm_rf(root);
     FILE* f=fopen(TMP_CSV,"w"); TEST_ASSERT_TRUE(f != NULL);
     fputs("x,y,s\n",f);
     for(int i=0;i<65539;i++) fprintf(f,"%d,%d,value-%d\n",i,65538-i,i%257);
@@ -2006,8 +2006,8 @@ static test_result_t test_csv_parted_zones(void) {
     int8_t types[]={RAY_I32,RAY_I64,RAY_SYM};
     TEST_ASSERT_EQ_I(ray_csv_save_parted_named_opts(TMP_CSV,',',true,types,3,NULL,0,root,"hits",65536),RAY_OK);
     for(int p=0;p<2;p++) {
-        snprintf(leaf,sizeof(leaf),"%s/%d/hits",root,p);
-        snprintf(path,sizeof(path),"%s/.sym",root);
+        TEST_PATHF(leaf,"%s/%d/hits",root,p);
+        TEST_PATHF(path,"%s/.sym",root);
         ray_t* t=ray_read_splayed(leaf,path); TEST_ASSERT_FALSE(RAY_IS_ERR(t));
         TEST_ASSERT_EQ_I(ray_table_nrows(t),p ? 3 : 65536);
         for(int c=0;c<2;c++) {
@@ -2031,11 +2031,8 @@ static test_result_t test_csv_parted_zones(void) {
             TEST_ASSERT_TRUE(!strcmp(ray_str_ptr(cell),expected));
         }
         ray_release(t);
-        const char* names[]={"x","y","s",".d"};
-        for(int c=0;c<4;c++) { snprintf(path,sizeof(path),"%s/%s",leaf,names[c]); unlink(path); }
-        rmdir(leaf); snprintf(path,sizeof(path),"%s/%d",root,p); rmdir(path);
     }
-    snprintf(path,sizeof(path),"%s/.sym",root); unlink(path); rmdir(root); unlink(TMP_CSV);
+    (void)ray_test_rm_rf(root); unlink(TMP_CSV);
     ray_sym_destroy(); ray_heap_destroy(); PASS();
 }
 
@@ -2046,10 +2043,10 @@ static test_result_t test_csv_parted_zones(void) {
  * existing root (non-staged path, which runs ray_splay_build_indexes).
  * A guard that passes today; it cannot go red until the policy changes. */
 static test_result_t csv_parted_assert_no_hash(const char* root) {
-    char leaf[200], sym[200];
-    snprintf(sym, sizeof(sym), "%s/.sym", root);
+    char leaf[1024], sym[1024];
+    TEST_PATHF(sym, "%s/.sym", root);
     for (int p = 0; p < 2; p++) {
-        snprintf(leaf, sizeof(leaf), "%s/%d/t", root, p);
+        TEST_PATHF(leaf, "%s/%d/t", root, p);
         ray_t* t = ray_read_splayed(leaf, sym);
         TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
         for (int c = 0; c < 2; c++) {
@@ -2063,8 +2060,8 @@ static test_result_t csv_parted_assert_no_hash(const char* root) {
 }
 static test_result_t test_csv_parted_no_segment_hash(void) {
     ray_heap_init(); (void)ray_sym_init();
-    char root[160];
-    snprintf(root, sizeof(root), "%s", ray_test_tmp("/tmp/rayforce-csv-nohash"));
+    char root[1024];
+    TEST_PATHF(root, "%s", ray_test_tmp("/tmp/rayforce-csv-nohash"));
     (void)ray_test_rm_rf(root);
     FILE* f = fopen(TMP_CSV, "w"); TEST_ASSERT_TRUE(f != NULL);
     fputs("u,c\n", f);
@@ -2908,7 +2905,165 @@ static test_result_t test_csv_line_end_reference(void) {
     PASS();
 }
 
+/* Cell i of column c of a table, as text, into buf: a symbol's or a
+ * string's characters, an integer's digits. */
+static const char* csv_cp_cell(ray_t* tbl, int64_t c, int64_t i, char* buf, size_t n, size_t* len) {
+    ray_t* col = ray_table_get_col_idx(tbl, c);
+    if (col->type == RAY_STR) return ray_str_vec_get(col, i, len);
+    if (col->type == RAY_SYM) {
+        ray_t* str = ray_sym_vec_cell(col, i);
+        const char* p = str ? ray_str_ptr(str) : NULL;
+        *len = p ? strlen(p) : 0;
+        return p;
+    }
+    *len = (size_t)snprintf(buf, n, "%lld", (long long)((int64_t*)ray_data(col))[i]);
+    return buf;
+}
+
+/* tbl holds ref's rows, of ref's column types, compared as text */
+static bool csv_cp_same(ray_t* tbl, ray_t* ref) {
+    if (!tbl || RAY_IS_ERR(tbl) || ray_table_ncols(tbl) != ray_table_ncols(ref) ||
+        ray_table_nrows(tbl) != ray_table_nrows(ref))
+        return false;
+    for (int64_t c = 0; c < ray_table_ncols(ref); c++) {
+        if (ray_table_get_col_idx(tbl, c)->type != ray_table_get_col_idx(ref, c)->type) return false;
+        for (int64_t i = 0; i < ray_table_nrows(ref); i++) {
+            char b1[32], b2[32];
+            size_t l1, l2;
+            const char* p1 = csv_cp_cell(tbl, c, i, b1, sizeof b1, &l1);
+            const char* p2 = csv_cp_cell(ref, c, i, b2, sizeof b2, &l2);
+            if (!p1 || !p2 || l1 != l2 || memcmp(p1, p2, l1)) return false;
+        }
+    }
+    return true;
+}
+
+/* A load whose dispatches a cancel skips, by a cancel request or by the
+ * pool's flag alone, answers cancel or the whole table (#2210): a column of
+ * symbols, of strings compared as text, a file of numbers alone, and a
+ * splayed save of symbols, whose skipped finish read the strings its
+ * skipped parse never wrote, or answered out of memory.  A cancel flag left
+ * from before a load that skips nothing leaves its table whole. */
+static bool g_csv_pool_resized;
+static test_result_t test_csv_read_cancel_pool(void) {
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    TEST_ASSERT_NOT_NULL(rt);
+    ray_pool_destroy();
+    g_csv_pool_resized = true;
+    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    char path[2][160], dir[128], sym[160];
+    snprintf(path[0], sizeof path[0], "%s", TMP_CSV);
+    snprintf(path[1], sizeof path[1], "%s.num", TMP_CSV);
+    snprintf(dir, sizeof dir, "/tmp/rayforce-csv-cpool-%d", (int)getpid());
+    snprintf(sym, sizeof sym, "%s/.sym", dir);
+    csv_test_rm_rf(dir);
+    FILE* f = fopen(path[0], "w");
+    TEST_ASSERT_NOT_NULL(f);
+    fputs("s,v\n", f);
+    for (int64_t i = 0; i < 200000; i++)
+        fprintf(f, "key-%05lld-of-the-csv,%lld\n", (long long)((i * 7919) % 200), (long long)i);
+    fclose(f);
+    f = fopen(path[1], "w");
+    TEST_ASSERT_NOT_NULL(f);
+    fputs("a,b\n", f);
+    for (int64_t i = 0; i < 200000; i++)
+        fprintf(f, "%lld,%lld\n", (long long)((i * 7919) % 200003), (long long)(i * 3));
+    fclose(f);
+    /* route: the file, the column types, splayed */
+    static const struct { int file; int8_t t0, t1; bool splayed; } routes[] = {
+        { 0, RAY_SYM, RAY_I64, false },
+        { 0, RAY_STR, RAY_I64, false },
+        { 1, RAY_I64, RAY_I64, false },
+        { 0, RAY_SYM, RAY_I64, true  },
+    };
+    int cancelled = 0;
+    for (size_t r = 0; r < sizeof routes / sizeof routes[0]; r++) {
+        int8_t types[2] = { routes[r].t0, routes[r].t1 };
+        const char* src = path[routes[r].file];
+        ray_t* ref = ray_read_csv_ex(src, ',', true, types, 2, NULL, 0, NULL);
+        TEST_ASSERT_TRUE(ref && !RAY_IS_ERR(ref) && ray_table_nrows(ref) == 200000);
+        TEST_ASSERT_TRUE(ray_table_get_col_idx(ref, 0)->type == types[0]);
+        ray_heap_test_scribble(true);
+        /* mode 2: the pool's flag set as dispatch k returns, its tasks all
+         * run, so the load's next step finds it with nothing skipped */
+        for (int mode = 0; mode < 3; mode++)
+            for (uint32_t k = 1; k <= 16; k++) {
+                uint64_t skips = ray_pool_skips(ray_pool_get());
+                if (mode == 2) ray_pool_test_cancel_after(k, true);
+                else ray_pool_test_cancel_at(k, mode == 1);
+                ray_t* got = NULL;
+                ray_err_t e = RAY_OK;
+                if (routes[r].splayed)
+                    e = ray_csv_save_splayed_named_opts(src, ',', true, types, 2, NULL, 0, dir, 100000);
+                else
+                    got = ray_read_csv_ex(src, ',', true, types, 2, NULL, 0, NULL);
+                ray_pool_test_cancel_at(0, false);
+                ray_clear_interrupt();
+                bool is_err = routes[r].splayed ? e != RAY_OK : (!got || RAY_IS_ERR(got));
+                if (is_err) {
+                    bool is_cancel = routes[r].splayed ? e == RAY_ERR_CANCEL
+                                   : got && strcmp(ray_err_code(got), "cancel") == 0;
+                    if (got) ray_error_free(got);
+                    TEST_ASSERT_FMT(is_cancel, "route %zu, mode %d, cancel at dispatch %u: an error other than cancel",
+                                    r, mode, k);
+                    cancelled++;
+                    continue;
+                }
+                if (routes[r].splayed) got = ray_read_splayed(dir, sym);
+                bool ok = csv_cp_same(got, ref);
+                if (got && !RAY_IS_ERR(got)) ray_release(got);
+                else if (got) ray_error_free(got);
+                TEST_ASSERT_FMT(ok, "route %zu, mode %d, cancel at dispatch %u: not the table", r, mode, k);
+                /* no task skipped: the load made fewer than k dispatches
+                 * (after its last, a cancel at its end skips nothing) */
+                if (mode < 2 && !ray_pool_skipped(ray_pool_get(), skips)) break;
+            }
+        ray_heap_test_scribble(false);
+        ray_release(ref);
+        csv_test_rm_rf(dir);
+    }
+    TEST_ASSERT_TRUE(cancelled > 0);
+    /* a flag left set by an earlier cancel: a load on a pool of the main
+     * thread alone dispatches nothing, skips nothing, and answers its table */
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(1), RAY_OK);
+    f = fopen(path[0], "w");
+    TEST_ASSERT_NOT_NULL(f);
+    fputs("s,v\nab,1\ncd,2\nab,3\n", f);
+    fclose(f);
+    ray_cancel();
+    int8_t st[2] = { RAY_SYM, RAY_I64 };
+    ray_t* small = ray_read_csv_ex(path[0], ',', true, st, 2, NULL, 0, NULL);
+    ray_cancel_reset();
+    TEST_ASSERT_TRUE(small && !RAY_IS_ERR(small));
+    TEST_ASSERT_EQ_I(ray_table_nrows(small), 3);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(ray_table_get_col_idx(small, 1)))[2], 3);
+    ray_release(small);
+    unlink(path[0]);
+    unlink(path[1]);
+    /* the tests after it in this process get the pool they would have had */
+    ray_pool_destroy();
+    g_csv_pool_resized = false;
+    TEST_ASSERT_EQ_I(ray_pool_init_total(0), RAY_OK);
+    ray_runtime_destroy(rt);
+    PASS();
+}
+
+/* a failed assertion leaves the cancel hook and the scribble armed, and
+ * the pool resized */
+static void csv_cancel_pool_teardown(void) {
+    ray_pool_test_cancel_at(0, false);
+    ray_cancel_reset();
+    ray_heap_test_scribble(false);
+    if (g_csv_pool_resized) {
+        ray_pool_destroy();
+        (void)ray_pool_init_total(0);
+        g_csv_pool_resized = false;
+    }
+}
+
 const test_entry_t csv_entries[] = {
+    { "csv/read_cancel_pool", test_csv_read_cancel_pool, NULL, csv_cancel_pool_teardown },
     { "csv/splayed_cancel", test_csv_splayed_cancel, NULL, NULL },
     { "csv/splayed_cancel_hash", test_csv_splayed_cancel_hash, NULL, NULL },
     { "csv/splayed_cancel_symfile", test_csv_splayed_cancel_symfile, NULL, NULL },

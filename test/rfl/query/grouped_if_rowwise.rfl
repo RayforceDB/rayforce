@@ -234,14 +234,27 @@
 ;; effect is evaluated as before and no part of it twice: under an aggregate
 ;; once per group (3 groups), as a plain output once over the rows, and an
 ;; arm of a vector condition is run as the choice needs both: once per group.
+;; The helper keeps its calls: a `let` among its statements (#2074).
 (set n 0)
-(set fx (fn [v] (set n (+ n 1)) v))
+(set fx (fn [v] (let w v) (set n (+ n 1)) w))
 (count (select {from: F by: g q: (avg (if (fx (> c 4)) d (+ d 1)))})) -- 3
 n -- 3
 (count (select {from: F by: g q: (if (fx (> c 4)) d (+ d 1))})) -- 3
 n -- 4
 (count (select {from: F by: g q: (avg (if (> c 4) d (fx (+ d 1))))})) -- 3
 n -- 7
+;; the same helper without the `let` is written in place as a `do`, which
+;; runs its statement once for the query (#2074)
+(set fx1 (fn [v] (set n (+ n 1)) v))
+(set n 0)
+(count (select {from: F by: g q: (avg (if (fx1 (> c 4)) d (+ d 1)))})) -- 3
+n -- 1
+(set n 0)
+(count (select {from: F by: g q: (if (fx1 (> c 4)) d (+ d 1))})) -- 3
+n -- 1
+(set n 0)
+(count (select {from: F by: g q: (avg (if (> c 4) d (fx1 (+ d 1))))})) -- 3
+n -- 1
 
 ;; ── splayed ─────────────────────────────────────────────────────────────────
 (.sys.exec "rm -rf /tmp/rfl_grouped_if_rowwise/") -- 0

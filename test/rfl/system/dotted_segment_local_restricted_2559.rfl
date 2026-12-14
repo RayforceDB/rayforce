@@ -1,0 +1,20 @@
+;; @requires: posix  (a server is started through a POSIX shell via .sys.exec)
+;; #2559: from a restricted client, a dotted segment named like a parameter
+;; or a let that holds a restricted builtin raises access, as its direct
+;; call does; one holding a builtin it may call answers.  Fixtures use the
+;; rf_test_ds2559 prefix.
+(.sys.exec "rm -rf rf_test_ds2559; mkdir -p rf_test_ds2559") -- 0
+(write "rf_test_ds2559/note.txt" "kept")
+(write "rf_test_ds2559/boot.rfl" "(set p \"rf_test_ds2559/note.txt\")\n(set d 2024.03.02)\n")
+(.sys.exec "test/serve.sh rf_test_ds2559/s -U pw rf_test_ds2559/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "rf_test_ds2559/s/port")) ":u:pw"))))
+(set ask (fn [q] (try (.ipc.send h q) (fn [e] (at e 'code)))))
+(ask "((fn [dd] d.dd) count)") -- 1
+(ask "((fn [rd] (rd p)) read)") -- 'access
+(ask "((fn [rd] p.rd) read)") -- 'access
+(ask "(do (let rd read) p.rd)") -- 'access
+(ask "((fn [rd] ((fn [] p.rd))) read)") -- 'access
+(ask "((fn [rd] p.rd) (fn [x] (read x)))") -- 'access
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop rf_test_ds2559/s") -- 0
+(.sys.exec "rm -rf rf_test_ds2559; true") -- 0

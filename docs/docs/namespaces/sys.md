@@ -3,7 +3,7 @@
 Process-level introspection (build, memory, host info) and command-style operations (shell-out, profiler toggle, IPC listener bind, env dump, GC trigger). The dotted `.sys.<name>` builtins are the typed entry points; `.sys.cmd` parses a colon-style command string and dispatches to the same handlers — used by the REPL's `:listen 5000` style commands.
 
 !!! note "Restricted under `-U`"
-    `.sys.exec`, `.sys.cmd`, `.sys.listen`, `.sys.querylog.enable`, `.sys.join.par.min`, `.sys.profile.enable`, `.sys.profile.reset` and `.sys.trust` are `RAY_FN_RESTRICTED` — they can run arbitrary shell commands, change the process's network surface, change server-wide logging, profiling or execution behaviour, or hand restricted callers more rights. The introspection entries (`.sys.args`, `.sys.build`, `.sys.info`, `.sys.mem`, `.sys.prof`, `.sys.profile`, `.sys.querylog`, `.sys.querylog.stats`, `.sys.gc`, `.sys.env`, `.sys.timeit`) are unrestricted.
+    `.sys.exec`, `.sys.cmd`, `.sys.listen`, `.sys.listeners`, `.sys.querylog.enable`, `.sys.join.par.min`, `.sys.profile.enable`, `.sys.profile.reset` and `.sys.trust` are `RAY_FN_RESTRICTED` — they can run arbitrary shell commands, change or read the process's network surface, change server-wide logging, profiling or execution behaviour, or hand restricted callers more rights. The introspection entries (`.sys.args`, `.sys.build`, `.sys.info`, `.sys.mem`, `.sys.prof`, `.sys.profile`, `.sys.querylog`, `.sys.querylog.stats`, `.sys.gc`, `.sys.env`, `.sys.timeit`) are unrestricted.
 
 ## Reference
 
@@ -25,7 +25,8 @@ Process-level introspection (build, memory, host info) and command-style operati
 | [`.sys.env`](#sys-env) | variadic (0–1) | — | Number of global bindings (the REPL's `:env` lists them) |
 | [`.sys.exec`](#sys-exec) | variadic | restricted | Execute a shell command; exit code, or `{code, out}` with `'out` |
 | [`.sys.cmd`](#sys-cmd) | unary | restricted | Run a system command by name (`env`, `timeit`, `listen`), or else the string as a shell command, returning its exit code (128 + the signal number for a command a signal killed) |
-| [`.sys.listen`](#sys-listen) | unary | restricted | Bind an IPC listener on a TCP port |
+| [`.sys.listen`](#sys-listen) | unary | restricted | Bind an IPC listener on a TCP port (0: a free one the kernel picks); returns the listener id |
+| [`.sys.listeners`](#sys-listeners) | variadic | restricted | The process's TCP listeners as a table: `id`, the `host` address and the `port` each is bound to. Refused under `-U`, as `.sys.listen` is |
 | [`.sys.trust`](#sys-trust) | unary | restricted | Mark lambdas a restricted (`-U`) caller may run with the restriction lifted, isolated from the caller; returns its argument |
 | [`.sys.timeit`](#sys-timeit) | variadic (0–1) | — | Toggle / set the per-expression profiler |
 
@@ -45,7 +46,7 @@ Signature: `(.sys.args)`. Returns the process's command-line arguments as a dict
 | `source` | str | — | The file currently being evaluated: the innermost `load`, or the command-line script, by the path that was actually opened. Empty at the REPL, under a pipe, or in a hook or timer that runs outside any file. `file` is the script named on the command line (`$0`); `source` follows nested loads (`$BASH_SOURCE`). |
 | `user` | dict | after `--` | The application's own arguments. |
 
-The top-level schema is **stable** — every launcher key is always present with its effective value (the default when the flag wasn't passed), so `(get (.sys.args) 'port)` never misses. Auth passwords (`-u` / `-U`) and the RAM budget (`-m` / `--mem`) are deliberately **not** exposed; the effective budget is [`anon-watermark`](#sys-mem) in `(.sys.mem)`.
+The top-level schema is **stable** — every launcher key is always present with its effective value (the default when the flag wasn't passed), so `(get (.sys.args) 'port)` never misses. Auth passwords (`-u` / `-U`), the RAM budget (`-m` / `--mem`) and the per-request limit (`--query-mem`) are deliberately **not** exposed; the effective budget is [`anon-watermark`](#sys-mem) in `(.sys.mem)`.
 
 ```lisp
 ;; load a sibling of the running file, whichever directory it was started from
@@ -139,7 +140,7 @@ watermark, a few diagnostic counters and the symbol-table size, all `i64`:
 | `sort-perpart-runs` | Diagnostic: partitions processed by the streaming parted `asc:` / `desc:` paths (ordered concat of pre-sorted partitions, or per-partition top-k). |
 | `window-perpart-runs` | Diagnostic: segments processed by the streaming parted window path (the window's partition key includes the table's partition key). |
 | `join-perpart-runs` | Diagnostic: segments processed by the broadcast-streaming join (one side parted, each segment joined against the whole other side). |
-| `sym-map-runs` | Diagnostic: calls of `upper` / `lower` / `trim`, `substr` at scalar bounds, `replace` with atom arguments or `concat` with constants over a SYM column of 4096 rows or more that ran once per distinct symbol — one per call, not per symbol. |
+| `sym-map-runs` | Diagnostic: calls of `upper` / `lower` / `trim`, `substr` at scalar bounds, `replace` with atom arguments or a `concat` of three or more operands with constants over a SYM column of 4096 rows or more that ran once per distinct symbol — one per call, not per symbol. |
 | `sym-map-row-runs` | Diagnostic: of those, the calls over a column whose dictionary has more than 64 entries per row (a few rows of a column over a large symbol table): the rows are transformed, no pass over the dictionary. |
 | `sym-map-same-runs` | Diagnostic: of those, the calls in which every symbol mapped to its own string (`trim` of trimmed text, `lower` of lowercase): the column is the result, nothing interned. |
 | `sym-count` | Entries in the global symbol table. |
@@ -329,7 +330,7 @@ logging is enabled with the `-Q` startup flag or `(.sys.querylog.enable 1)`.
 
 | Column | Meaning |
 |---|---|
-| `seq` | The row's number among all queries logged since the process started: 1, 2, 3, … with no gap and no repeat, whichever connection a query came from. |
+| `seq` | The row's number among all queries logged since the runtime started (for a server, the process): 1, 2, 3, … with no gap and no repeat, whichever connection a query came from. |
 | `time` | Wall-clock time the query finished (timestamp, nanosecond resolution). |
 | `duration-ms` | Total wall time to answer the query. |
 | `result-rows` | Rows in the result (a scalar counts as 1). |
@@ -544,13 +545,36 @@ Signature: `(.sys.cmd "name args")`. Parses a colon-style command name (without 
 
 ## `.sys.listen` { #sys-listen }
 
-Signature: `(.sys.listen port)`. Binds an IPC listener on `port` using the runtime's main poll. Returns the listener id (i64).
+Signature: `(.sys.listen port)` or `(.sys.listen "HOST:PORT")`. Binds an IPC listener on `port` using the runtime's main poll. Returns the listener id (i64).
 
-Errors: `type` (port not an int / not parseable from string), `domain` (port outside `[1, 65535]`), `nyi` (no main loop — embedded library without a poll), `io` (`bind` failure, e.g. port already in use).
+- A port number listens on every IPv4 interface. `"HOST:PORT"` listens on one IPv4 address, `"[V6]:PORT"` on one IPv6 address (`"[::1]:5000"`). An IPv6 address listens on IPv6 only, `"[::]:5000"` included: for both families on one port, open one listener of each.
+- Port `0` takes a free port from the kernel; [`.sys.listeners`](#sys-listeners) tells which.
+- On every OS a port another socket holds on the same address, or on the wildcard (`0.0.0.0` or `::`) against a specific address of the same family in either order, is refused; a port whose previous listener just exited can be bound at once, even while its old connections are still open or in `TIME_WAIT`.
+
+Errors: `type` (port not an int / not parseable from string, a malformed `"HOST:PORT"`), `domain` (port outside `[0, 65535]`), `nyi` (no main loop — embedded library without a poll), `io` (`bind` failure, e.g. port already in use, or a host that is not an address).
 
 ```text
 (.sys.listen 5000)
 ;; => 12  (listener id)
+(.sys.listen "[::1]:0")
+;; => 13
+```
+
+## `.sys.listeners` { #sys-listeners }
+
+Signature: `(.sys.listeners)`. It takes no argument; any argument is a `rank` error.
+
+Returns a table with one row per TCP listener of the runtime's main poll, in id order: those `.sys.listen` opened, and the one `-p` opened. It is refused to a restricted (`-U`) client, as `.sys.listen` is.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `id` | i64 | The listener id, as `.sys.listen` returned it. |
+| `host` | str | The address it is bound to: `"0.0.0.0"` for every IPv4 interface, `"::1"`, ... |
+| `port` | i64 | The port it is bound to, the one the kernel gave for port `0`. |
+
+```text
+(set lid (.sys.listen 0))
+(select {port: port from: (.sys.listeners) where: (== id lid)})
 ```
 
 ## `.sys.trust` { #sys-trust }

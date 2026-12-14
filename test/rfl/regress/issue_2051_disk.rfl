@@ -1,0 +1,30 @@
+;; @requires: posix
+;; #2051 over a splayed and a parted table: a concat of two operands with a
+;; symbol column answers as the direct call on the column's values, as over
+;; an in-memory table (issue_2051.rfl); strings and three operands join row
+;; by row, and names join through strings.
+(.sys.exec "rm -rf /tmp/rfl_issue_2051")
+(set T1 (table [y c k] (list ['ab 'c] (list "ab" "c") [1 1])))
+(set T2 (table [y c k] (list ['de 'f] (list "de" "f") [2 2])))
+(.db.splayed.set "/tmp/rfl_issue_2051/s/" T1 "/tmp/rfl_issue_2051/s.sym")
+(set S (.db.splayed.get "/tmp/rfl_issue_2051/s/" "/tmp/rfl_issue_2051/s.sym"))
+(select {r: (concat y "x") from: S}) !- type
+(at (select {r: (concat y 'x) from: S}) 'r) -- ['ab 'c 'x]
+(at (select {r: (concat y 'x) by: k from: S}) 'r) -- (list ['ab 'c 'x])
+(update {r: (concat y 'x) from: S}) !- length
+(at (select {r: (concat c "x") from: S}) 'r) -- ["abx" "cx"]
+(at (select {r: (as 'SYM (concat (as 'STR y) "x")) from: S}) 'r) -- ['abx 'cx]
+(.db.splayed.set "/tmp/rfl_issue_2051/p/2024.01.01/t/" T1 "/tmp/rfl_issue_2051/p/.sym")
+(.db.splayed.set "/tmp/rfl_issue_2051/p/2024.01.02/t/" T2 "/tmp/rfl_issue_2051/p/.sym")
+(set P (.db.parted.get "/tmp/rfl_issue_2051/p" 't))
+(select {r: (concat y "x") from: P}) !- type
+(select {r: (concat "x" y) from: P where: (> k 1)}) !- type
+(at (select {r: (concat y 'x) from: P}) 'r) -- ['ab 'c 'de 'f 'x]
+(at (select {r: (concat y 'x) from: P where: (> k 1)}) 'r) -- ['de 'f 'x]
+(at (select {r: (concat y 'x) by: k from: P asc: k}) 'r) -- (list ['ab 'c 'x] ['de 'f 'x])
+(select {r: (concat y 'x) k: k from: P}) !- length
+(at (select {r: (concat c "x") from: P}) 'r) -- ["abx" "cx" "dex" "fx"]
+(at (select {r: (concat y "-" c) from: P}) 'r) -- ["ab-ab" "c-c" "de-de" "f-f"]
+(at (select {r: (as 'SYM (concat (as 'STR y) "x")) from: P}) 'r) -- ['abx 'cx 'dex 'fx]
+(at (select {n: (count k) by: {g: (as 'SYM (concat (as 'STR y) "x"))} from: P where: (> k 1) asc: g}) 'g) -- ['dex 'fx]
+(.sys.exec "rm -rf /tmp/rfl_issue_2051")

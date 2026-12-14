@@ -60,11 +60,15 @@
 (sum (find bi big)) -- (sum (til 70000))
 
 ;; ─────────────────────────── dict lookup through the keys' index ───────────
-(set d (dict gi [1 2 3 4 5 6]))
-(at d (at g 2)) -- 4
+;; a dict holds each key once (#2607): its keys are the distinct guids
+(set du (.idx.hash (at g [0 1 2 3])))
+(.idx.has? du) -- true
+(set d (dict du [1 2 3 4]))
+(at d (at g 2)) -- 3
 (at d (at g 5)) -- 0N
-(at d (at g [2 0 5])) -- (list 4 1 0N)
-(at d (at g [2 0 5])) -- (at (dict h [1 2 3 4 5 6]) (at g [2 0 5]))
+(at d (at g [2 0 5])) -- (list 3 1 0N)
+(at d (at g [2 0 5])) -- (at (dict (at g [0 1 2 3]) [1 2 3 4]) (at g [2 0 5]))
+(dict gi [1 2 3 4 5 6]) !- domain
 
 ;; ─────────────────────────── concat keeps the index for new keys ───────────
 (set c1 (concat gi (at g [4])))

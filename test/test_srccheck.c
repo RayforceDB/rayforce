@@ -552,6 +552,175 @@ static test_result_t test_as_matrix_types(void) {
     PASS();
 }
 
+/* The core makes its own function objects with ray_fn_core_unary, _binary
+ * or _vary, which give them their own name.  The public constructors make
+ * an embedder's native, which a query judges as a call with an effect that
+ * takes its arguments whole (#2585, #2604), so a core path that made one
+ * with them would move its query's answers.  Outside env.c, which defines
+ * them, the code (not its comments or strings) may name a public
+ * constructor only at a registration that names the object, marked by a
+ * comment that starts "registered: " after it on its line.  Each marker
+ * clears one name: the nearest unmarked one before it on that line.  A
+ * name is caught as an identifier however it is used (called, spaced,
+ * parenthesised, taken as a pointer), and as a token-pasting piece. */
+static const char* const pub_ctor_names[] = { "ray_fn_unary", "ray_fn_binary", "ray_fn_vary", NULL };
+
+static bool ident_ch(char c) {
+    return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+/* Is the identifier [s, s+n) a public constructor's name, or, next to a
+ * `##` on the given side, a piece that pastes into one? */
+static bool pub_ctor_ident(const char* s, size_t n, bool paste_after, bool paste_before) {
+    for (int i = 0; pub_ctor_names[i]; i++) {
+        const char* nm = pub_ctor_names[i];
+        size_t ln = strlen(nm);
+        if (n == ln && memcmp(s, nm, n) == 0) return true;
+        if (paste_after && n >= 4 && n < ln && memcmp(s, nm, n) == 0) return true;
+        if (paste_before && n >= 4 && n < ln && memcmp(s, nm + ln - n, n) == 0) return true;
+    }
+    return false;
+}
+
+/* The lines of the public constructors' names that no marker clears, in
+ * `text`; up to `max` of them in `lines`.  Returns how many there are. */
+static int pub_ctor_unmarked(const char* text, int* lines, int max) {
+    size_t len = strlen(text);
+    char* code = (char*)malloc(len + 1);       /* comments and literals blanked */
+    size_t* mark = (size_t*)malloc((len / 2 + 1) * sizeof(size_t));
+    if (!code || !mark) { free(code); free(mark); return -1; }
+    size_t nmark = 0;
+    for (size_t i = 0; i < len;) {
+        char c = text[i];
+        if (c == '/' && text[i + 1] == '*') {
+            const char* e = strstr(text + i + 2, "*/");
+            size_t end = e ? (size_t)(e - text) + 2 : len;
+            const char* body = text + i + 2;
+            while (*body == ' ') body++;
+            if (strncmp(body, "registered: ", 12) == 0) mark[nmark++] = i;
+            for (; i < end; i++) code[i] = text[i] == '\n' ? '\n' : ' ';
+        } else if (c == '/' && text[i + 1] == '/') {
+            for (; i < len && text[i] != '\n'; i++) code[i] = ' ';
+        } else if (c == '"' || c == '\'') {
+            code[i++] = ' ';
+            for (; i < len && text[i] != c && text[i] != '\n'; i++) {
+                code[i] = ' ';
+                if (text[i] == '\\' && i + 1 < len) { i++; code[i] = text[i] == '\n' ? '\n' : ' '; }
+            }
+            if (i < len) { code[i] = text[i] == '\n' ? '\n' : ' '; i++; }
+        } else code[i] = text[i], i++;
+    }
+    code[len] = 0;
+    /* the names, by offset */
+    size_t* hit = (size_t*)malloc((len / 4 + 1) * sizeof(size_t));
+    bool* cleared = (bool*)calloc(len / 4 + 1, sizeof(bool));
+    if (!hit || !cleared) { free(code); free(mark); free(hit); free(cleared); return -1; }
+    size_t nhit = 0;
+    for (size_t i = 0; i < len;) {
+        if (!ident_ch(code[i]) || (i > 0 && ident_ch(code[i - 1]))) { i++; continue; }
+        size_t j = i;
+        while (j < len && ident_ch(code[j])) j++;
+        size_t a = j, b = i;
+        while (a < len && (code[a] == ' ' || code[a] == '\t')) a++;
+        while (b > 0 && (code[b - 1] == ' ' || code[b - 1] == '\t')) b--;
+        bool paste_after = a + 1 < len && code[a] == '#' && code[a + 1] == '#';
+        bool paste_before = b >= 2 && code[b - 1] == '#' && code[b - 2] == '#';
+        if (pub_ctor_ident(code + i, j - i, paste_after, paste_before)) hit[nhit++] = i;
+        i = j;
+    }
+    /* each marker clears the nearest unmarked name before it on its line */
+    for (size_t m = 0; m < nmark; m++) {
+        for (size_t h = nhit; h-- > 0;) {
+            if (hit[h] > mark[m] || cleared[h]) continue;
+            if (memchr(text + hit[h], '\n', mark[m] - hit[h])) break;
+            cleared[h] = true;
+            break;
+        }
+    }
+    int n = 0;
+    for (size_t h = 0; h < nhit; h++) {
+        if (cleared[h]) continue;
+        if (n < max) {
+            int ln = 1;
+            for (size_t k = 0; k < hit[h]; k++) ln += text[k] == '\n';
+            lines[n] = ln;
+        }
+        n++;
+    }
+    free(code); free(mark); free(hit); free(cleared);
+    return n;
+}
+
+static void check_public_ctor(const char* p, const char* rel, srccheck_acc_t* acc) {
+    acc->nseen++;
+    if (strcmp(rel, "src/lang/env.c") == 0 || strcmp(rel, "src/lang/env.h") == 0) return;
+    FILE* f = fopen(p, "rb");
+    if (!f) return;
+    char* text = NULL;
+    size_t cap = 0, len = 0, got;
+    char chunk[8192];
+    while ((got = fread(chunk, 1, sizeof chunk, f)) > 0) {
+        if (len + got + 1 > cap) {
+            cap = (len + got + 1) * 2;
+            char* t = (char*)realloc(text, cap);
+            if (!t) break;
+            text = t;
+        }
+        memcpy(text + len, chunk, got);
+        len += got;
+    }
+    fclose(f);
+    int line = 0;
+    int n = text ? (text[len] = 0, pub_ctor_unmarked(text, &line, 1)) : -1;
+    free(text);
+    if (n == 0) return;
+    if (!acc->nbad) {
+        if (n < 0) snprintf(acc->bad, sizeof acc->bad, "%s could not be read whole", rel);
+        else snprintf(acc->bad, sizeof acc->bad, "%s:%d makes a function object with a public constructor", rel, line);
+    }
+    acc->nbad += n < 0 ? 1 : n;
+}
+
+static int pub_ctor_count(const char* text) {
+    int line[1];
+    return pub_ctor_unmarked(text, line, 1);
+}
+
+static test_result_t test_core_fn_own_ctor(void) {
+    /* every way to name a public constructor is caught */
+    TEST_ASSERT_EQ_I(pub_ctor_count("    ray_t* fn = ray_fn_vary(\"path\", RAY_FN_NONE, f);"), 1);
+    TEST_ASSERT_EQ_I(pub_ctor_count("x = ray_fn_unary(n, 0, f);"), 1);
+    TEST_ASSERT_EQ_I(pub_ctor_count("x = ray_fn_vary (n, 0, f);"), 1);
+    TEST_ASSERT_EQ_I(pub_ctor_count("x = (ray_fn_vary)(n, 0, f);"), 1);
+    TEST_ASSERT_EQ_I(pub_ctor_count("x = ray_fn_binary\n    (n, 0, f);"), 1);
+    TEST_ASSERT_EQ_I(pub_ctor_count("ray_t* (*mk)(const char*, uint8_t, ray_vary_f) = ray_fn_vary;"), 1);
+    TEST_ASSERT_EQ_I(pub_ctor_count("x = mk(&ray_fn_unary);"), 1);
+    TEST_ASSERT_EQ_I(pub_ctor_count("#define MK(k) ray_fn_##k(n, 0, f)"), 1);
+    TEST_ASSERT_EQ_I(pub_ctor_count("#define MK(k) ray_fn_ ## k(n, 0, f)"), 1);
+    TEST_ASSERT_EQ_I(pub_ctor_count("#define MK(p) p##_vary(n, 0, f)"), 1);
+    /* one marker clears one name, on its own line, after it */
+    TEST_ASSERT_EQ_I(pub_ctor_count("o = ray_fn_unary(n, 0, f);   /* registered: named below */"), 0);
+    TEST_ASSERT_EQ_I(pub_ctor_count("a = ray_fn_unary(n, 0, f); b = ray_fn_vary(n, 0, g);   /* registered: x */"), 1);
+    TEST_ASSERT_EQ_I(pub_ctor_count("/* registered: x */ o = ray_fn_unary(n, 0, f);"), 1);
+    TEST_ASSERT_EQ_I(pub_ctor_count("o = ray_fn_unary(n, 0, f);\n/* registered: x */"), 1);
+    TEST_ASSERT_EQ_I(pub_ctor_count("o = ray_fn_unary(n, 0, f);   // registered: x"), 1);
+    TEST_ASSERT_EQ_I(pub_ctor_count("o = ray_fn_unary(n, 0, \"/* registered: x */\");"), 1);
+    /* not a public constructor: the core's own, another name, a comment or a string */
+    TEST_ASSERT_EQ_I(pub_ctor_count("    ray_t* fn = ray_fn_core_vary(\"path\", RAY_FN_NONE, f);"), 0);
+    TEST_ASSERT_EQ_I(pub_ctor_count("x = my_ray_fn_vary(n); y = ray_fn_vary_x(n); z = ray_fn_unaryx;"), 0);
+    TEST_ASSERT_EQ_I(pub_ctor_count("/* ray_fn_unary / ray_fn_binary / ray_fn_vary give */"), 0);
+    TEST_ASSERT_EQ_I(pub_ctor_count("// ray_fn_vary(n, 0, f)\ns = \"ray_fn_vary(\"; c = '\\'';"), 0);
+    TEST_ASSERT_EQ_I(pub_ctor_count("#define NM(k) v##k(n)\n#define V(x) x##_value"), 0);
+    struct stat st;
+    const char* root = stat("src/table/table.c", &st) == 0 ? "." : "..";
+    char dir[64]; snprintf(dir, sizeof dir, "%s/src", root);
+    srccheck_acc_t acc = { "", 0, 0, false };
+    walk(dir, "src", &acc, check_public_ctor);
+    TEST_ASSERT_FMT(acc.nseen > 50, "source tree not scanned (%d files)", acc.nseen);
+    TEST_ASSERT_FMT(acc.nbad == 0, "%s (%d sites)", acc.bad, acc.nbad);
+    PASS();
+}
+
 const test_entry_t srccheck_entries[] = {
     { "srccheck/no_legacy_getters", test_no_legacy_getters, NULL, NULL },
     { "srccheck/no_raw_column_list",  test_no_raw_column_list,  NULL, NULL },
@@ -565,5 +734,6 @@ const test_entry_t srccheck_entries[] = {
     { "srccheck/no_p3_markers",              test_no_p3_markers,              NULL, NULL },
     { "srccheck/encidx_float_bits",          test_encidx_float_bits,          NULL, NULL },
     { "srccheck/as_matrix_types",            test_as_matrix_types,            NULL, NULL },
+    { "srccheck/core_fn_own_ctor",           test_core_fn_own_ctor,           NULL, NULL },
     { NULL, NULL, NULL, NULL },
 };

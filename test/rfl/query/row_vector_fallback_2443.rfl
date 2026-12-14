@@ -1,0 +1,43 @@
+;; A select left to the evaluator by an output the planner cannot compile
+;; reads a vector as long as the table, written in place or held by a
+;; global, as the rows where it reads it elementwise or as an if's arm of
+;; one type with the other (a type shown without running the arm): as
+;; the output does alone, and as the update does (#2443).
+(set T (table [k v s] (list ['a 'a 'b 'c 'c] [1 2 3 4 5] ["s1" "s2" "s3" "s4" "s5"])))
+(set W2443 [10 20 30 40 50])
+
+;; the issue's forms
+(at (select {p: (if (> v 2) [1 2 3 4 5] v) from: T}) 'p) -- [1 2 3 4 5]
+(at (select {p: (if (> v 2) [1 2 3 4 5] v) q: (as 'STR k) from: T}) 'p) -- [1 2 3 4 5]
+(at (select {q: (as 'STR k) p: (if (> v 2) [1 2 3 4 5] v) from: T}) 'p) -- [1 2 3 4 5]
+(at (select {p: (if (> v 2) [1 2 3 4 5] v) q: (as 'STR k) from: T where: (> v 1)}) 'p) -- [2 3 4 5]
+(at (update {p: (if (> v 2) [1 2 3 4 5] v) q: (as 'STR k) from: T}) 'p) -- [1 2 3 4 5]
+
+;; the other arm, a global, a symbol vector
+(at (select {p: (if (> v 2) v [10 20 30 40 50]) q: (reverse v) from: T}) 'p) -- [10 20 3 4 5]
+(at (select {p: (if (> v 2) W2443 v) q: (as 'STR k) from: T}) 'p) -- [1 2 30 40 50]
+(at (select {p: (if (> v 2) ['a 'b 'c 'd 'e] k) q: (as 'STR k) from: T}) 'p) -- [a a c d e]
+
+;; read elementwise
+(at (select {p: (+ W2443 v) q: (as 'STR k) from: T}) 'p) -- [11 22 33 44 55]
+(at (select {p: (+ [10 20 30 40 50] v) q: (as 'STR k) from: T where: (> v 1)}) 'p) -- [22 33 44 55]
+(at (select {p: (* 2 W2443) q: (reverse v) from: T where: (> v 3)}) 'p) -- [80 100]
+
+;; the neighbour answers as it does alone, and no private column is left
+(at (select {p: (+ W2443 v) q: (as 'STR k) from: T}) 'q) -- ["a" "a" "b" "c" "c"]
+(cols (select {p: (+ W2443 v) q: (as 'STR k) from: T})) -- [p q]
+
+;; a vector read whole stays whole: an index, a count
+(at (select {p: (at W2443 0) q: (as 'STR k) from: T}) 'p) -- (at (select {p: (at W2443 0) from: T}) 'p)
+(at (select {p: (count W2443) q: (as 'STR k) from: T}) 'p) -- [5 5 5 5 5]
+
+;; beside an alias read of an aggregate, and under by:, where the planner
+;; names its own hidden columns: each private id kind keeps its range
+(at (select {s: (sum v) r: (+ s (sum v)) p: (+ W2443 v) q: (as 'STR k) from: T}) 'r) -- [30 30 30 30 30]
+(at (select {s: (sum v) r: (+ s (sum v)) p: (+ W2443 v) q: (as 'STR k) from: T}) 'p) -- [11 22 33 44 55]
+(at (select {s: (sum v) r: (+ s (sum v)) p: (if (> v 2) W2443 v) q: (as 'STR k) from: T where: (> v 1)}) 'p) -- [2 30 40 50]
+(cols (select {s: (sum v) r: (+ s (sum v)) p: (if (> v 2) W2443 v) q: (as 'STR k) from: T})) -- [s r p q]
+(set G2443 (table [v g] (list [1 2 3 4 5] ['x 'x 'y 'y 'y])))
+(at (select {s: (sum v) r: (+ s (sum v)) p: (max (+ W2443 v)) from: G2443 by: g}) 'r) -- [6 24]
+(at (select {s: (sum v) r: (+ s (sum v)) p: (max (+ W2443 v)) from: G2443 by: g}) 'p) -- [22 55]
+(at (select {s: (sum v) r: (+ s (+ (sum v) (max W2443))) from: G2443 by: g}) 'r) -- [26 74]

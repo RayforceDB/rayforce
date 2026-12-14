@@ -166,6 +166,48 @@ class GraphTests(unittest.TestCase):
             self.assertIn(f'- the {n} change (#15)\n', breaking)
         self.assertEqual(breaking.count('\n- '), 3)
 
+    def test_breaking_text_shapes(self):
+        # the text on one line, wrapped, and wrapped with an indent, each
+        # with and without the credit paragraph a merge adds below it
+        text = 'a count by: k of a list is one value where: it was one per row.'
+        shapes = {
+            'one line': 'BREAKING CHANGE: ' + text,
+            'wrapped': 'BREAKING CHANGE: a count\nby: k of a list is one value\nwhere: it was one per row.',
+            'indented': 'BREAKING CHANGE: a count\n  by: k of a list is one value\n  where: it was one per row.',
+            'first line short': 'BREAKING CHANGE:\na count by: k of a list\nis one value where: it was one per row.',
+        }
+        credits = {
+            'none': '',
+            'one': '\n\nCo-authored-by: A B <a@example.com>',
+            'two kinds': '\n\nCo-authored-by: A B <a@example.com>\nSigned-off-by: C <c@example.com>',
+            'a rule above': '\n\n---------\n\nCo-authored-by: A B <a@example.com>',
+            'same paragraph': '\nCo-authored-by: A B <a@example.com>',
+        }
+        for shape, block in shapes.items():
+            for credit, tail in credits.items():
+                for closing in ('', 'Fixes #12\n'):
+                    with self.subTest(shape=shape, credit=credit, closing=closing):
+                        self.assertEqual(notes.breaking([('fix: x (#9)', 'Prose.\n\n' + closing + block + tail)]),
+                                         [text + ' (#9)'])
+
+    def test_breaking_text_ends(self):
+        for end in ('Fixes #12', 'Refs #12, #13', 'Part of #12', 'Refs: #12', 'Closes owner/repo#12',
+                    'Fixes https://example.com/issues/12',
+                    'Change-Id: I12', 'Signed-off-by: C <c@example.com>'):
+            with self.subTest(end=end):
+                self.assertEqual(notes.breaking([('fix: x', 'BREAKING CHANGE: wrapped\ntext\n' + end)]), ['wrapped text'])
+        # a closing word in the text does not end it, and another change does
+        self.assertEqual(notes.breaking([('fix: x', 'BREAKING CHANGE: a handle\nclosed twice raises\n'
+                                                     'BREAKING CHANGE: the second\nchange')]),
+                         ['a handle closed twice raises', 'the second change'])
+
+    def test_credit_paragraph_hides_no_prose(self):
+        # above the credits the last paragraph is still the only one read
+        body = 'BREAKING CHANGE: a mid-body paragraph\n\nProse.\n\nCo-authored-by: A B <a@example.com>'
+        self.assertEqual(notes.breaking([('fix: x', body)]), [])
+        self.assertEqual(notes.breaking([('fix: x', 'Co-authored-by: A B <a@example.com>')]), [])
+        self.assertEqual(notes.breaking([('fix: x', '')]), [])
+
     def test_no_breaking_section_without_markers(self):
         self.git('tag', 'v2.9.0')
         self.add('feat: plain feature')
@@ -371,6 +413,27 @@ class GraphTests(unittest.TestCase):
         with patch.object(notes, 'git', side_effect=fail):
             with self.assertRaisesRegex(notes.NotesError, 'git log failed'):
                 self.generate('1.0.0', self.root)
+
+    def test_pinned_summary_and_full_changelog(self):
+        Path('releases').mkdir()
+        summary = Path('releases/1.0.0.md')
+        summary.write_text('Read this first')
+        self.git('add', 'releases')
+        missing = self.add('docs: short')
+        with self.assertRaisesRegex(notes.NotesError, 'Missing full'):
+            self.generate('1.0.0', missing)
+        Path('releases/CHANGELOG-1.0.0.md').write_text('Long version')
+        self.git('add', 'releases')
+        pinned = self.add('docs: full')
+        for invalid in ['', 'é' * 4001, '<!-- release-notes-source-v1 {} -->']:
+            summary.write_text(invalid)
+            self.git('add', 'releases')
+            with self.assertRaisesRegex(notes.NotesError, 'Invalid release summary'):
+                self.generate('1.0.0', self.add('docs: invalid'))
+        body = self.generate('1.0.0', pinned)
+        self.assertTrue(body.startswith('Read this first'))
+        self.assertIn(f'/blob/{pinned}/releases/CHANGELOG-1.0.0.md', body)
+        self.assertEqual(notes.metadata(body)['source'], pinned)
 
     def test_cli_wrapper_only_uses_stub_gh(self):
         script = Path(__file__).with_name('release-notes.sh').resolve()

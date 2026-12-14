@@ -20,7 +20,7 @@
 (at (select {from: T s: (sum (hq v)) where: (> v 15)}) 's) -- (at (select {from: T s: (sum (count v)) where: (> v 15)}) 's)
 (at (select {from: T s: (sum (hq v)) where: (> v 15) z: (first (+ d 0))}) 's) -- [9]
 (at (select {from: T2 s: (sum (hk v))}) 's) -- [35]
-(at (select {from: T s: (count (hq v))}) 's) -- (at (select {from: T s: (count C)}) 's)
+(at (select {from: T s: (count (hq v))}) 's) -- [4]
 (at (select {from: T s: (sum (+ 1 (hq v)))}) 's) -- (at (select {from: T s: (sum (+ 1 (count v)))}) 's)
 ;; values that do not depend on the row count are unchanged
 (at (select {from: T s: (avg (hq v))}) 's) -- [4.0]

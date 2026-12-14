@@ -27,3 +27,57 @@
 ;; Basic pmap - same results as map
 (pmap (fn [x] (* x x)) [1 2 3 4 5]) -- [1 4 9 16 25]
 (pmap (fn [x] (sum (til 100))) (til 5)) -- [4950 4950 4950 4950 4950]
+
+;; ---- a body of element-wise builtins runs once over the whole vector ----
+;; Its answer is the walk's: a fresh plain vector, never the input's own
+;; link or index (an identity body over a linked or indexed column).
+(set dim_mw (table [id age] (list [100 200 300] [18 25 42])))
+(set lk_mw (.col.link 'dim_mw [2 0 1 2 0 1 2 0 1 2]))
+(.col.link? lk_mw) -- true
+(.col.link? (map (fn [x] x) lk_mw)) -- false
+(map (fn [x] x) lk_mw) -- [2 0 1 2 0 1 2 0 1 2]
+(map (fn [x] (+ x 1)) lk_mw) -- [3 1 2 3 1 2 3 1 2 3]
+(set ix_mw (.idx.zone [5 1 4 2 3 6 7 8 9 0]))
+(.idx.has? ix_mw) -- true
+(.idx.has? (map (fn [x] x) ix_mw)) -- false
+(map (fn [x] (* x 2)) ix_mw) -- [10 2 8 4 6 12 14 16 18 0]
+;; nulls, overflow and the walk's types
+(map (fn [x] (+ x 1)) [1 0Nl 9223372036854775807 4 5 6 7 8 9 10]) -- [2 0Nl 0Nl 5 6 7 8 9 10 11]
+(map (fn [x] (> x 1)) [1 0Nl 3 4 0 1 2 -1 0Nl 5]) -- [false false true true false false true false false true]
+(map (fn [x] (+ x 0.5)) (as 'I32 [1 0Nl 3 4 5 6 7 8 9 10])) -- [1.5 0Nf 3.5 4.5 5.5 6.5 7.5 8.5 9.5 10.5]
+(map (fn [x] (fill 0 x)) [0Nf 2.5 0Nf 1.0 0Nf 2.0 3.0 4.0 5.0 0Nf]) -- [0.0 2.5 0.0 1.0 0.0 2.0 3.0 4.0 5.0 0.0]
+;; an error on the first element is the walk's, and so is one later on
+(map (fn [x] (+ x 'a)) (til 10)) !- type
+(map (fn [x] (+ x 1)) (list 1 'a 3)) !- type
+;; a captured local that shadows a builtin's name is the closure's own
+;; function, not the element-wise builtin
+((fn [neg] (map (fn [x] (neg x)) (til 10))) (fn [y] (* y (count y)))) -- (til 10)
+((fn [] (let neg (fn [y] (* y (count y)))) (map (fn [x] (neg x)) (til 10)))) -- (til 10)
+;; so is a `let` in a frame the global lambda's call sees: the top level's
+(set neg_mw (fn [x] (neg x)))
+(do (let neg reverse) (map neg_mw [1 2 3 4 5 6 7 8 9 10 1])) -- [1 2 3 4 5 6 7 8 9 10 1]
+(do (let neg (fn [y] (* y (count y)))) (map neg_mw (til 12))) -- (til 12)
+(set inc_mw (fn [x] (+ x 1)))
+(do (let + (fn [a b] (* a (count a)))) (map inc_mw (til 12))) -- (til 12)
+;; while a query runs: a global body over a column answers as the walk
+(set tq_mw (table [g k] (list (% (til 12) 3) (til 12))))
+(set nab_mw (fn [x] (neg (abs (- x 5)))))
+(at (update {c: (map nab_mw k) from: tq_mw}) 'c) -- [-5 -4 -3 -2 -1 0 -1 -2 -3 -4 -5 -6]
+(set tq2_mw (table [g k] (list (% (til 24) 2) (til 24))))
+(at (select {c: (sum (map nab_mw k)) from: tq2_mw by: g}) 'c) -- [-90 -96]
+(count (select {from: tq_mw where: (< (map nab_mw k) -2)})) -- 7
+;; a comparison over dates past the TIMESTAMP range (2292.04.09 to
+;; 2292.04.20 here) answers exactly, run and walk alike; the DATE may be the
+;; input or come from a DATE literal; over many rows too
+(set D_mw (as 'DATE (+ (til 12) 106750)))
+(all (map (fn [x] (< (- x 1) (+ x 1))) D_mw)) -- true
+(map (fn [x] (< (- x 1) (+ x 1))) D_mw) -- (map (fn [x] x (< (- x 1) (+ x 1))) D_mw)
+(where (map (fn [x] (== x 2292.04.13)) D_mw)) -- [4]
+(map (fn [x] (== x 2292.04.13)) D_mw) -- (map (fn [x] x (== x 2292.04.13)) D_mw)
+(where (map (fn [x] (< (+ x 2000.01.01) 2292.04.13)) (+ (til 12) 106745))) -- (til 9)
+(map (fn [x] (< (+ x 2000.01.01) 2292.04.13)) (+ (til 12) 106745)) -- (map (fn [x] x (< (+ x 2000.01.01) 2292.04.13)) (+ (til 12) 106745))
+(set TD_mw (table [d] (list (as 'DATE (til 140000)))))
+(set eqd_mw (fn [x] (== x 2292.04.13)))
+(set eqdw_mw (fn [x] x (== x 2292.04.13)))
+(where (at (update {c: (map eqd_mw d) from: TD_mw}) 'c)) -- [106754]
+(at (update {c: (map eqd_mw d) from: TD_mw}) 'c) -- (at (update {c: (map eqdw_mw d) from: TD_mw}) 'c)

@@ -80,6 +80,14 @@ ray_t*  ray_table_get_col_enc_idx(ray_t* tbl, int64_t idx);
 ray_t*  ray_table_slot(ray_t* tbl, int64_t name_id);
 ray_t*  ray_table_slot_idx(ray_t* tbl, int64_t idx);
 
+/* The first slot of `tbl`, which must be a RAY_TABLE, read inline from its
+ * {schema, cols} payload (table.c), or NULL when it has no column: for a
+ * check a hot route makes on every call. */
+static inline ray_t* ray_table_slot0(ray_t* tbl) {
+    ray_t* cols = ((ray_t**)tbl->data)[1];   /* neither is ever a slice */
+    return cols && cols->len > 0 ? ((ray_t**)cols->data)[0] : NULL;
+}
+
 /* Segment s of a parted slot (borrowed; never decodes): the encoded
  * wrapper's segment object or the plain wrapper's segment.  NULL when the
  * slot is absent or not parted, s is out of range, or the segment is

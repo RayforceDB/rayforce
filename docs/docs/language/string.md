@@ -47,7 +47,7 @@ String operations in Rayforce follow these null semantics:
 
 - **Null input produces null output** — if any required input row is null, the output row is null
 - **`replace`'s `from` and `to` are text, not null inputs.** A `""` input row gives `""`, but an empty `to` deletes each match, `(replace "ab" "a" "")` is `"b"`, and an empty `from` matches nothing, `(replace "ab" "" "Q")` is `"ab"`. The same holds in a query, keyless, under `where:` and `by:`, and in `update`
-- **`concat` is the exception: the null is empty text.** `""` (and the SYM null `'`) joins as no characters, wherever it comes from: a literal, a column's cell or an expression. `(concat "" "a")` is `"a"`, and in a query `(concat s "!")` over `["x" ""]` is `["x!" "!"]` and `(concat s "")` is `["x" ""]`. A row is `""` only when every operand is empty
+- **`concat` is the exception: the null is empty text.** `""` (and the SYM null `'`) joins as no characters, wherever it comes from: a literal, a column's cell or an expression. `(concat "" "a")` is `"a"`, and in a query `(concat s "!")` over `["x" ""]` is `["x!" "!"]` and `(concat s "")` is `["x" ""]`; the SYM null joins as no characters in a query `concat` of three or more operands. A row is `""` only when every operand is empty
 - Null propagation applies uniformly to both RAY_SYM and RAY_STR columns
 - Null state is carried through the execution pipeline per morsel (1024 elements)
 
@@ -57,7 +57,7 @@ In the C API DAG, null propagation is handled automatically per morsel. String t
 
 ## String Functions
 
-Rayfall exposes the common string transforms as direct builtins. On vector inputs, `upper`, `lower`, `trim`, `substr`, and `replace` are lazy-aware and use the same morsel-based DAG opcodes that query expressions use. `str-find` uses the thread pool for large direct vector searches. `ilike` remains a C API DAG opcode.
+Rayfall exposes the common string transforms as direct builtins. On vector inputs, `upper`, `lower`, `trim`, `substr`, and `replace` are lazy-aware and use the same morsel-based DAG opcodes that query expressions use. `str-find` uses the thread pool for large direct vector searches. `ilike` is a query form (see `like`) and a C API DAG opcode.
 
 ### concat
 
@@ -69,6 +69,25 @@ same in a direct call and on every query route (projection, `where:`, `by:`,
 `update`). A direct call takes two arguments; inside a query, `concat`
 takes 2 to 255 operands on every route, a `by:` projection and a helper
 included, and joins them left to right: `(concat s "-" u)`.
+
+In a query, strings join row by row, as do three or more operands, symbols
+included. Two strings that read no row (literals, names holding them, pure calls on
+them) are the direct call's one text value instead:
+`(first (concat "ab" "cd"))` is `"a"` in a select, as outside one, and in
+each group under `by:`
+([#2679](https://github.com/RayforceDB/rayforce/issues/2679), [#2689](https://github.com/RayforceDB/rayforce/issues/2689), [#2694](https://github.com/RayforceDB/rayforce/issues/2694)). A `concat` of two operands with a symbol operand, a column or an
+atom, answers as the direct call on the same values ([#2051](https://github.com/RayforceDB/rayforce/issues/2051)): a string beside
+symbols is a `type` error and a symbol is appended, so over a symbol column
+`y` of three rows `(concat y 'x)` is a four-item output alone and a `length`
+error beside the rows. An operand is judged by the value it gives, an `if`
+giving the symbol column or a cast `(as 'SYM s)` included, and a helper whose
+body is such a `concat` answers as that `concat`, whatever its arguments. To join names row by row, join them as
+strings and cast back:
+
+```lisp
+(select {r: (as 'SYM (concat (as 'STR y) "x")) from: t})
+(select {r: (as 'SYM (concat (as 'STR y) "-" (as 'STR z))) from: t})
+```
 
 ```lisp
 (concat "hello" " world")   ; "hello world"
@@ -82,6 +101,8 @@ included, and joins them left to right: `(concat s "-" u)`.
 **`(like str pattern)`** — binary · element-wise
 
 Case-sensitive glob pattern matching. Returns a boolean (or boolean vector for vector input). Supports `*` (match any sequence of characters) and `?` (match any single character). Works on both RAY_SYM and RAY_STR columns. The pattern is a string atom, written or computed (`(like name (first p))`), matched against every row; or a string column or vector, matched row by row, each row's text against that row's pattern (`(like name pat)` with `pat` a STR column), with a `length` error when the two have different lengths. Any other pattern, a symbol, a SYM column or a number, is a `type` error, in a query as in a direct call. A query's `ilike` takes its pattern the same way.
+
+`(ilike str pattern)` is the case-insensitive match (ASCII case folded on both sides). It exists only in a query: in an output, `where:`, `by:` or `update`, whether the planner compiles the clause or evaluates it (beside a condition it does not compile, or row by row in an `if`), and in a helper the query calls. It is reached only as the head of a call: read as a value (assigned, passed to `map`, returned, put in a list) the name is undefined, in a query as outside one. Outside a query the name is undefined, and a local or global of that name is what the name means in a query too.
 
 ```lisp
 (like "hello world" "*world")
@@ -108,7 +129,7 @@ Transforms string or symbol atoms and vectors. `trim` removes leading and traili
 
 **`(substr str start len)`** — variadic · atom/vector · lazy-aware
 
-Extracts a substring using a 1-based start position and a length. Start values below 1 clamp to the first byte. Negative lengths consume through the end. `start` and `len` may be integer atoms or `I64`/`I32` vectors for vector inputs.
+Extracts a substring using a 1-based start position and a length. Start values below 1 clamp to the first byte. Negative lengths consume through the end. `start` and `len` may be integer or `F64` atoms, or `I64`, `I32` or `F64` vectors with one value or one per element of the text; an atom text is one element, so a vector of one value beside it is that value (`(substr "abcdef" [2] 3)` is `"bcd"`, and a null in it gives an empty result), and a vector of any other length beside it is a `type` error, unless the other of start and length is null, which gives an empty result as it does beside any start or length. A float is read as its integer, as `2.7` is `2`, and a null float as a null, which gives an empty result; a float beyond the `I64` range is read as the largest or most negative integer, so `1e300` starts past the end and `-1e300` at the first byte. A start or length computed in place, such as `(sum n)`, is read by its value. Anything else, such as a string, a date or an `I16` vector, is a `type` error, and a vector of another length is a `length` error. A query takes them the same way: a column of `I16`, `U8` or `BOOL` is a `type` error there too, while an atom such as `(as 'I16 2)` or `(as 'I32 2)` is its value, beside an atom text too. A start or length that reads no row and is not a number written in place, such as `[1 2 3 4]`, `(til 4)`, `(at [3 2] [0])` or a name, is given to `substr` whole with the whole text column, as the direct call over the column takes it, in select as in update and beside an output read row by row, so a vector of another length is the direct call's `length` error. An atom text beside a start or length read per row, such as `(+ n 0)`, is that text beside the whole column: the direct call's `type` error, or, beside a null start or length, its empty text in every row ([#2084](https://github.com/RayforceDB/rayforce/issues/2084)). Under `by:`, a start or length built on the group's aggregates, such as `(max n)`, `(sum n)` or `(- (max n) 1)`, is one value per group, and beside an atom text each group answers the direct call on its own value, through an alias of `substr` or a lambda written in place too, as for the other builtins described in [select](../queries/select.md): `(select {r: (substr "abcdefgh" (max n) 3) from: t by: k})` gives one text per group, a symbol text one symbol per group, and a null start or length an empty text per group, as `update` gives for each of the group's rows ([#2106](https://github.com/RayforceDB/rayforce/issues/2106)).
 
 ```lisp
 (substr "abcdef" 2 3)
@@ -122,7 +143,7 @@ Extracts a substring using a 1-based start position and a length. Start values b
 
 **`(replace str from to)`** — variadic · atom/vector · lazy-aware
 
-Replaces all occurrences of `from` with `to`. The `from` and `to` arguments must be string or symbol atoms. An empty `to` deletes each occurrence; an empty `from` matches nothing and returns the input unchanged; an empty input gives `""`.
+Replaces all occurrences of `from` with `to`. The `from` and `to` arguments must be string or symbol atoms. An empty `to` deletes each occurrence; an empty `from` matches nothing and returns the input unchanged; an empty input gives `""`. Under `by:`, a `from` or `to` built on the group's aggregates, such as `(first s)`, is that group's value, and each group answers the direct call on it ([#2106](https://github.com/RayforceDB/rayforce/issues/2106)).
 
 ```lisp
 (replace "banana" "na" "NA")
@@ -158,6 +179,8 @@ Splits a string or symbol at each occurrence of the delimiter, a string atom, an
 
 Returns the first 0-based byte index of `needle` in each string or symbol value. The search is a literal substring match: `?`, `*`, `[`, `]` and `.` are ordinary bytes with no special meaning; use [`like`](#like) for glob patterns. A missing substring returns `0Nl`, matching the collection `find` convention for "not found". Empty `needle` returns `0`. Large string/symbol vectors run through the thread pool and poll cancellation between morsels.
 
+The needle is one string or symbol atom. A vector needle is a `type` error, and so is a string or symbol column as the needle after a string or symbol atom in a query, `(select {r: (str-find "x" c) from: t})`, however the atom is written: a literal, a name or a computed `(at ['x] 0)`, and however `str-find` is spelled: called, through `apply`, an alias or a function that receives it, in a `select` output, beside other outputs, under `where:` and over splayed and parted tables ([#2023](https://github.com/RayforceDB/rayforce/issues/2023), [#2031](https://github.com/RayforceDB/rayforce/issues/2031)). Over no kept row or an empty table the atom raises it too, one a lambda gives, `(f)`, included: the lambda runs once there, as its body written in place does ([#2126](https://github.com/RayforceDB/rayforce/issues/2126)). The refusal follows the column's cell itself, so a fresh copy of it made inside a lambda, `(fn [c] (str-find 'x (de (ser c))))`, is one value and is searched as one. `map`, `pmap`, `map-left` and `map-right` give their function the element a column's cell stands for, so through them `str-find`, `in` and `not-in` answer as outside a query with the columns as values: `(select {r: (map str-find "x" c) from: t})` answers, and `(map-left str-find s c)` is the `type` error, as `(map-left str-find S C)` is. The same holds where a helper reads the column, whether the planner inlines the helper or calls it per row (after it calls another lambda, or recursively), and where the query names the column quoted, `(str-find 'x 's)` ([#2043](https://github.com/RayforceDB/rayforce/issues/2043)). Under `by:`, a needle built on the group's aggregates beside a text that holds none, `(str-find "abc" (first s))`, is that group's needle, and each group answers the direct call on it ([#2106](https://github.com/RayforceDB/rayforce/issues/2106)).
+
 ```lisp
 (str-find "banana" "na")
 ; 2
@@ -179,6 +202,15 @@ Joins string or symbol atoms, vectors, or lists using a string/symbol delimiter.
 (str-join (list "a" 'b "c") "/")
 ; "a/b/c"
 ```
+
+In a query, `str-join` of a column joins the whole column, or each group's
+rows under `by:`, into one text, as the direct call on the column does (see
+[Joining a column with `str-join`](../queries/select.md#joining-a-column-with-str-join)).
+To join each cell on its own, map over the column:
+`(map (fn [x] (str-join x "-")) l)`. A call around the joined text gives
+what the same call around an aggregate gives, and a helper whose body
+joins a column answers as that body written in place, in an arm of an `if`
+too.
 
 ### format
 

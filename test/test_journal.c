@@ -125,7 +125,9 @@ static bool write_journal_entry(FILE* f, ray_t* val) {
 /* ── Helper: create a temp path and optionally get .log / .qdb paths ── */
 
 static void make_base(char* base, size_t sz, const char* prefix) {
-    snprintf(base, sz, "/tmp/jrn_test_%s_XXXXXX", prefix);
+    /* under the runner's per-process root, removed whole at exit with the
+     * .log files a test leaves */
+    ray_test_pathf(__FILE__, __LINE__, base, sz, "%s/jrn_test_%s_XXXXXX", ray_test_tmp_root(), prefix);
     int fd = mkstemp(base);
     if (fd >= 0) {
         close(fd);
@@ -933,8 +935,11 @@ static test_result_t test_journal_open_long_base_releases_lock(void) {
     const char* root = ray_test_tmp("/tmp/jrn_test_longbase");
     const char* comp = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; /* 50 chars */
     int off = snprintf(dir, sizeof(dir), "%s", root);
-    /* the root plus 18 * 51 stays under 1000 bytes; a leaf of 'b' fills the base to 1019 bytes */
-    for (int i = 0; i < 18; i++) off += snprintf(dir + off, sizeof(dir) - (size_t)off, "/%s", comp);
+    if (off >= 1000) SKIP("the test root leaves no room for a 1019-byte base (a long TMPDIR)");
+    /* as many "/<50 chars>" as keep the directory under 1000 bytes (18 under
+     * a short root): it ends past 948, so the leaf stays under NAME_MAX; a
+     * leaf of 'b' fills the base to 1019 bytes */
+    for (int i = 0, n = (999 - off) / 51; i < n; i++) off += snprintf(dir + off, sizeof(dir) - (size_t)off, "/%s", comp);
     TEST_ASSERT_TRUE(off < 1000);
     TEST_ASSERT_EQ_I(ray_test_mkdir_p(dir), 0);
     char base[2048];

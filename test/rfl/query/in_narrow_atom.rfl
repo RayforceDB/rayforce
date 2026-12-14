@@ -228,11 +228,12 @@
 (at (select {from: P where: (in d 1999.01.01)}) 'id) -- [5]
 (at (select {from: P where: (in t 23:59:59.999)}) 'id) -- [3]
 (at (select {from: P where: (in d -1i)}) 'id) -- []
-;; an atom on the value side, and in by:
+;; an atom on the value side, one value spread over the rows (#2008), and
+;; in by:
 (set A (table [id h f] (list (til 3) [-1h 2h 3h] [0.5 1.0 2.0])))
-(at (select {r: (in -1h h) from: A}) 'r) -- [true]
+(at (select {r: (in -1h h) from: A}) 'r) -- [true true true]
 (at (select {from: A where: (in -1h h)}) 'id) -- [0 1 2]
-(at (select {r: (in (as 'F32 0.5) f) from: A}) 'r) -- [true]
+(at (select {r: (in (as 'F32 0.5) f) from: A}) 'r) -- [true true true]
 (at (select {from: A where: (in -1i [-1 2])}) 'id) -- [0 1 2]
 (at (select {n: (count id) from: A by: (in h -1h)}) 'n) -- [1 2]
 (.sys.exec "rm -rf /tmp/rfl_in_narrow")

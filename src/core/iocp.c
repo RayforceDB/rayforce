@@ -122,26 +122,10 @@ ray_poll_t* ray_poll_create(void)
 void ray_poll_destroy(ray_poll_t* poll)
 {
     if (!poll) return;
-
-    for (uint32_t i = 0; i < poll->n_sels; i++) {
-        ray_selector_t* sel = poll->sels[i];
-        if (!sel) continue;
-        if (sel->close_fn) sel->close_fn(poll, sel);
-        if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
-        ray_poll_buf_free(sel->tx.buf);
-        ray_sys_free(sel);
-        poll->sels[i] = NULL;
-    }
-
+    ray_poll_empty(poll);
     if (poll->sels) ray_sys_free(poll->sels);
-    if (poll->timers) {
-        ray_timers_destroy((ray_timers_t*)poll->timers);
-        poll->timers = NULL;
-    }
-    if (poll->mcast) {
-        ray_mcast_destroy((ray_mcast_t*)poll->mcast);
-        poll->mcast = NULL;
-    }
+    ray_poll_detach(poll);
+    ray_wipe_secret("auth_secret", poll->auth_secret, sizeof poll->auth_secret);
     ray_sys_free(poll);
 }
 
@@ -179,6 +163,8 @@ int64_t ray_poll_register(ray_poll_t* poll, ray_poll_reg_t* reg)
 
     sel->fd       = reg->fd;
     sel->id       = id;
+    sel->round    = poll->round;
+    sel->serial   = ray_poll_next_serial();
     sel->type     = reg->type;
     sel->data     = reg->data;
     sel->open_fn  = reg->open_fn;
@@ -208,25 +194,18 @@ void ray_poll_tx_cancel(ray_poll_t* poll, ray_selector_t* sel)
 
 void ray_poll_deregister(ray_poll_t* poll, int64_t id)
 {
-    if (!poll || id < 0 || (uint32_t)id >= poll->n_sels) return;
-    ray_selector_t* sel = poll->sels[id];
+    ray_selector_t* sel = ray_poll_close_begin(poll, id);
     if (!sel) return;
 
     if (sel->close_fn) sel->close_fn(poll, sel);
-    if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
-    ray_poll_buf_free(sel->tx.buf);
-    ray_sys_free(sel);
-    poll->sels[id] = NULL;
-    if (poll->n_live > 0) poll->n_live--;
+    ray_poll_close_end(poll, sel);
 }
 
 /* ===== Event dispatch (same order and rules as the epoll backend) ===== */
 
 static void poll_dispatch(ray_poll_t* poll, uint64_t eid, int events)
 {
-    ray_selector_t* sel = NULL;
-    if (eid < poll->n_sels)
-        sel = poll->sels[eid];
+    ray_selector_t* sel = ray_poll_event_sel(poll, eid);
     if (!sel) return;
 
     /* Process readable data first — even if hangup is also set.  A client
@@ -235,7 +214,9 @@ static void poll_dispatch(ray_poll_t* poll, uint64_t eid, int events)
         /* Loop: read data -> call read_fn -> if state advanced, read more.
          * Handles multi-phase protocols (handshake -> header -> payload)
          * arriving in a single wakeup. */
-        for (;;) {
+        sel->rx_cut = false;
+        for (int turn = 0;; turn++) {
+            if (turn >= RAY_POLL_RX_TURN) { sel->rx_cut = true; return; }   /* more to read before a write or a hangup */
             if (sel->rx.recv_fn && sel->rx.buf) {
                 while (sel->rx.buf->offset < sel->rx.buf->size) {
                     int64_t nr = sel->rx.recv_fn(
@@ -266,14 +247,14 @@ static void poll_dispatch(ray_poll_t* poll, uint64_t eid, int events)
             ray_t* obj = sel->rx.read_fn(poll, sel);
 
             /* Re-validate: read_fn may have deregistered this selector */
-            if (eid >= poll->n_sels || !poll->sels[eid]) return;
-            sel = poll->sels[eid];
+            sel = ray_poll_event_sel(poll, eid);
+            if (!sel) return;
 
             if (obj && sel->data_fn)
                 sel->data_fn(poll, sel, obj);
 
-            if (eid >= poll->n_sels || !poll->sels[eid]) return;
-            sel = poll->sels[eid];
+            sel = ray_poll_event_sel(poll, eid);
+            if (!sel) return;
 
             /* If no rx buffer (state machine done or not set), stop */
             if (!sel->rx.buf) break;
@@ -284,11 +265,11 @@ static void poll_dispatch(ray_poll_t* poll, uint64_t eid, int events)
     }
 
     if (events & EV_OUT) {
-        if (eid >= poll->n_sels || !poll->sels[eid]) return;
-        sel = poll->sels[eid];
+        sel = ray_poll_event_sel(poll, eid);
+        if (!sel) return;
         if (sel->tx.buf && ray_poll_tx_flush(poll, sel) < 0) {
-            if (eid < poll->n_sels && poll->sels[eid]) {
-                sel = poll->sels[eid];
+            sel = ray_poll_event_sel(poll, eid);
+            if (sel) {
                 if (sel->error_fn)
                     sel->error_fn(poll, sel);
                 else
@@ -300,8 +281,8 @@ static void poll_dispatch(ray_poll_t* poll, uint64_t eid, int events)
 
     /* Error / hangup — after data is drained */
     if (events & EV_HUP) {
-        if (eid < poll->n_sels && poll->sels[eid]) {
-            sel = poll->sels[eid];
+        sel = ray_poll_event_sel(poll, eid);
+        if (sel) {
             if (sel->error_fn)
                 sel->error_fn(poll, sel);
             else
@@ -428,6 +409,7 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
             if (!nstd && slice == remain) break; /* whole wait elapsed */
         }
 
+        poll->round++;
         if (!failed) {
             for (uint32_t j = 0; j < nfds && n > 0; j++) {
                 short re = pfds[j].revents;
@@ -457,6 +439,8 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
         ray_sys_free(sevs);
         if (failed) return -1;
 
+        if (timeout_ms == 0 || poll->code >= 0) ray_poll_finish_turns(poll);
+
         if (poll->timers) {
             if (ray_timers_fire_expired((ray_timers_t*)poll->timers) > 0)
                 ray_heap_note_activity();
@@ -465,7 +449,9 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
         if (bounded) break;
     }
 
-    return poll->code >= 0 ? poll->code : 0;
+    if (poll->code < 0) return 0;
+    ray_poll_finish_turns(poll);
+    return poll->code;
 }
 
 int64_t ray_poll_run(ray_poll_t* poll)

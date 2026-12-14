@@ -150,8 +150,62 @@ enum {
                        * and the rest of the chain with the locals bound as
                        * an OP_SCOPE_EVAL window does, push the result and
                        * jump past the chain */
+    OP_RESOLVEH,      /* OP_RESOLVE_W for the head of a call: a name bound
+                       * nowhere may name a query-only builtin
+                       * (ray_env_query_only_head), which only a call
+                       * head reaches */
+    OP_LOADB,         /* push the builtin a call head's name held when the
+                       * body compiled: cpool[1-byte index] is an I64 vector
+                       * {stamp, builtin, name}.  While the stamp is
+                       * g_builtin_epoch the builtin is pushed; otherwise the
+                       * name's global is read again: the same builtin
+                       * restamps the site, anything else is pushed in its
+                       * place, resolved as OP_RESOLVEH resolves.  OP_CALL1,
+                       * OP_CALL2 and OP_CALLN check the head's kind and
+                       * take OP_CALLF's general call for any other value */
+    OP_LOADB_W,       /* OP_LOADB with a 2-byte constant pool index */
+    OP_SYMHEAD,       /* after a call head that is not a name (#2026):
+                       * operands 2-byte constant index of the call's AST,
+                       * 2-byte constant index of the I64 vector of locals
+                       * to bind, 2-byte signed jump.  Any head but a symbol
+                       * stays and the call goes on.  A symbol is popped and
+                       * the call, with the symbol as a literal head and its
+                       * arguments as written, runs on the tree walker with
+                       * the locals bound as an OP_SCOPE_EVAL window does;
+                       * the result is pushed and the code jumps past the
+                       * compiled arguments and call */
+    OP_CLEARENV,      /* a scoped `do`'s slots (#2060): operands first slot,
+                       * count (1 byte each, 1 to 255); each is released and
+                       * emptied.  With count 0 the slot is a scope's spill
+                       * slot: its frame is popped and the slot emptied
+                       * (#2081) */
+    OP_LOADENVC,      /* a name with more than one visible slot, a nested
+                       * `do`'s `let` hiding an outer one (#2060), or with
+                       * a slot outside a `do` whose window may bind it
+                       * (#2081): operand 2-byte constant index of an I64
+                       * vector, the name then its slots, innermost first,
+                       * and as 256 + its slot each such `do`'s spill
+                       * slot, whose frame may bind the name.  Pushes the first
+                       * bound slot, else resolves as OP_LOADENVG does; with
+                       * the name given as -1 - name (a closure's capture),
+                       * else pushes NULL for an OP_STOREENV */
+    OP_PATHGETB,      /* a dotted name a segment of which, past the first,
+                       * names a local (#2559): operand 2-byte constant
+                       * index of an I64 vector {name, head, segment...}.
+                       * Pops one value per segment listed, the last on
+                       * top, each the first bound slot of that segment's
+                       * name or NULL (compile_shadowed_load's capture
+                       * form), and below them, when head is 1, the head
+                       * loaded as the name alone loads; when head is 0 the
+                       * name resolves as OP_RESOLVE resolves it.  Each
+                       * bound value is its segment's binding in the walk
+                       * (ray_env_path_get_bound); pushes the value, or a
+                       * name error when it is undefined */
     OP__COUNT
 };
+/* The most segments one OP_PATHGETB binds; a name with more takes a window. */
+enum { PATHGETB_MAX = 16 };
+
 
 /* ===== Compiled Lambda Layout =====
  *
@@ -206,6 +260,17 @@ enum {
  * not known.  Never serialized. */
 #define LAMBDA_QTBL(lam)      (*((uint32_t*)&((ray_t**)ray_data(lam))[LAMBDA_SLOT_NLOCALS] + 1))
 #define LAMBDA_TRUSTED(lam)   (*((uint64_t*)&((ray_t**)ray_data(lam))[LAMBDA_SLOT_TRUSTED]))
+
+/* Set once the process has made a closure (a lambda with LAMBDA_CLOSURE) or
+ * a function whose text may make one, and never cleared: until then a query
+ * looks for no call of one (#2202). */
+extern int32_t g_closures_made;
+static inline bool ray_closures_made(void) { return __atomic_load_n(&g_closures_made, __ATOMIC_RELAXED) != 0; }
+static inline void ray_closure_note(void) {
+    if (!ray_closures_made()) __atomic_store_n(&g_closures_made, 1, __ATOMIC_RELAXED);
+}
+/* Notes one when `e`, a function's text, writes a lambda or calls eval. */
+void ray_closure_note_text(ray_t* e);
 
 #define LAMBDA_IS_COMPILED(lam) ((lam)->attrs & RAY_FN_COMPILED)
 
@@ -294,6 +359,17 @@ void ray_compile_reset(void);
 /* Look up the source span for a bytecode IP from a lambda's debug vector.
  * Returns a span with id==0 if not found. */
 ray_span_t ray_bc_dbg_get(ray_t* dbg, int32_t ip);
+/* The name a call's head was, for the call opcode at ip, or 0 (#2012). */
+int64_t ray_bc_head_name(ray_t* bc, int32_t ip);
+/* What a call head's name was to the compiled body (ray_bc_head): bound
+ * nowhere in it, a parameter or a `let`, or a closure's capture. */
+#define RAY_BC_HEAD_NAME    0
+#define RAY_BC_HEAD_LOCAL   1
+#define RAY_BC_HEAD_CAPTURE 2
+int64_t ray_bc_head(ray_t* bc, int32_t ip, int* kind);
+/* The window constant the call at ip opens when it calls eval or resolve
+ * through an alias (#2785), or -1. */
+int32_t ray_bc_window(ray_t* bc, int32_t ip);
 
 /* Print a ray_t value to a FILE stream. */
 void ray_lang_print(FILE* fp, ray_t* val);
@@ -306,6 +382,10 @@ void ray_eval_clear_interrupt(void);
 int  ray_eval_is_interrupted(void);
 /* Depth of the evaluation in progress on this thread: 0 between statements. */
 int  ray_eval_depth(void);
+/* From `on` to off nothing is evaluated on this thread: each evaluation and
+ * call raises limit.  For a query that is to raise limit and must not run
+ * what is left of it. */
+void ray_eval_refuse(bool on);
 
 /* Return the current eval context's nfo (source location) object, or NULL. */
 /* A top-level request has ended and released its parsed text: sweep the
@@ -313,6 +393,10 @@ int  ray_eval_depth(void);
  * when the request made none).  Every entry point that parses and
  * evaluates text, or evaluates a received object, calls it. */
 void   ray_eval_request_end(void);
+/* End a request's --query-mem scope (ray_query_mem_begin).  When the request
+ * crossed the limit, the interrupt that stopped it is cleared and its result,
+ * whatever it is, is released and a limit error returned; else `result`. */
+ray_t* ray_query_mem_result(ray_t* result);
 ray_t* ray_eval_get_nfo(void);
 void   ray_eval_set_nfo(ray_t* nfo);
 
@@ -425,7 +509,6 @@ ray_t* ray_quantile_prob_arg(ray_t* q_obj, double scale, const char* name,
                              double* out_q);
 ray_t* ray_dev_fn(ray_t* x);
 ray_t* ray_stddev_fn(ray_t* x);
-ray_t* ray_stddev_pop_fn(ray_t* x);
 ray_t* ray_var_fn(ray_t* x);
 ray_t* ray_var_pop_fn(ray_t* x);
 ray_t* ray_cov_fn(ray_t* x, ray_t* y);
@@ -464,12 +547,26 @@ ray_t* ray_rotate_fn(ray_t* vec, ray_t* n_obj);
 ray_t* ray_cut_fn(ray_t* vec, ray_t* idxs);
 ray_t* ray_cross_fn(ray_t* a, ray_t* b);
 ray_t* ray_at_fn(ray_t* vec, ray_t* idx);
+/* The registered `at` builtin's object (borrowed), whatever the global
+ * `at` holds now; NULL before the builtins are registered. */
+ray_t* ray_at_builtin(void);
+
+/* Builtins a planner rewrite calls by their registered object, whatever a
+ * global of that name is later bound to (#2553). */
+typedef enum {
+    RAY_BI_ENLIST, RAY_BI_COUNT, RAY_BI_TAKE, RAY_BI_FIRST, RAY_BI_LAST, RAY_BI_ADD,
+    RAY_BI_DO, RAY_BI_LET,   /* a helper's statements written in place (#2753) */
+    RAY_BI_N
+} ray_builtin_id_t;
+/* The registered builtin's object (borrowed); NULL before the builtins are
+ * registered. */
+ray_t* ray_registered_builtin(ray_builtin_id_t id);
 ray_t* ray_find_fn(ray_t* vec, ray_t* val);
 ray_t* ray_fill_fn(ray_t* replacement, ray_t* value);
 ray_t* ray_til_fn(ray_t* x);
 ray_t* ray_reverse_fn(ray_t* x);
-ray_t* ray_lag_fn(ray_t* x);
-ray_t* ray_lead_fn(ray_t* x);
+ray_t* ray_lag_fn(ray_t** args, int64_t n);
+ray_t* ray_lead_fn(ray_t** args, int64_t n);
 ray_t* ray_deltas_fn(ray_t* x);
 ray_t* ray_ratios_fn(ray_t* x);
 ray_t* ray_fills_fn(ray_t* x);
@@ -573,6 +670,12 @@ ray_t* ray_type_fn(ray_t* val);
 ray_t* ray_set_fn(ray_t* name_obj, ray_t* val_expr);
 ray_t* ray_let_fn(ray_t* name_obj, ray_t* val_expr);
 ray_t* ray_cond_fn(ray_t** args, int64_t n);
+/* fn is the `if` builtin's function, ray_cond_fn or its entry while a
+ * per-row pass checks arms (ray_cond_rowif_hook). */
+bool ray_is_cond_fn(const void* fn);
+/* on: the `if` builtin asks ray_query_rowif_check on the thread whose
+ * per-row pass set ray_rowif_active, until the matching off (#1991). */
+void ray_cond_rowif_hook(bool on);
 /* The elementwise `if`: the boolean vector `mask` picks per row between two
  * evaluated, materialized arms; none is consumed. */
 ray_t* ray_cond_rows(ray_t* mask, ray_t* then_v, ray_t* else_v);

@@ -500,7 +500,13 @@ int64_t  ray_heap_anon_peak(void);
  * for the calling thread: in a process that serves IPC on one thread
  * while another waits on a sync send, an interrupt requested meanwhile is
  * the waiting send's (it forwards it to its server), and a client's cancel
- * of a served request stops only that request. */
+ * of a served request stops only that request.  That pair is within the
+ * rule of one evaluating thread (ray_runtime_create) only as far as the
+ * wait goes: the waiting thread does not evaluate meanwhile.  It would
+ * evaluate a message the server it waits for sends besides the reply, and
+ * an .ipc.on.close hook if the connection ends.  So the server it waits for
+ * must send it nothing but the reply, no such hook may be set, the value
+ * sent must be materialised, and the two threads must use different polls. */
 
 void     ray_request_interrupt(void);
 void     ray_clear_interrupt(void);
@@ -794,7 +800,11 @@ ray_t* ray_sym_vec_new(uint8_t sym_width, int64_t capacity);  /* RAY_SYM with ad
  * to release.  Read such a site by hand; it keeps the plain write, or
  * retains first. */
 ray_t* ray_vec_append(ray_t* vec, const void* elem);   /* growing write; elem copied */
-ray_t* ray_vec_append_raw(ray_t* vec, const void* src, int64_t count);  /* one reserve + one memcpy; growing write */
+/* One reserve and one copy of `count` raw cells; a growing write.  The
+ * cells are copied verbatim, and a null sentinel among them is a null from
+ * then on: the vector's null flag is raised when one is copied in, as
+ * ray_vec_from_raw does, so the caller need not raise it (#2594). */
+ray_t* ray_vec_append_raw(ray_t* vec, const void* src, int64_t count);
 /* Growing write (it takes vec on success: release the answer, not vec);
  * elem copied.  A failure (type, range, oom) answers an owned error, vec
  * untouched and still the caller's. */
@@ -928,13 +938,12 @@ uint32_t ray_sym_count(void);
 /* Bytes of string storage the global symbol table holds (its arena). */
 size_t   ray_sym_bytes(void);
 
-/* Borrow a snapshot of the sym → string array.  Returns a pointer to
- * the underlying ray_t** strings table along with its length; valid
- * only while no concurrent ray_sym_intern occurs (i.e. read-only
- * execution phases): interning can move the array, though never the
- * atoms it points to.  Lock is taken once for the snapshot and dropped
- * before return — caller may iterate freely.  Both *out_strings and
- * *out_count must be non-NULL. */
+/* Borrow the sym → string array: a flat ray_t** indexed by symbol id,
+ * along with its length.  The array and every index below that length stay
+ * valid until ray_sym_destroy or ray_runtime_destroy, whatever is interned
+ * meanwhile, on any thread: interning never moves the array handed out,
+ * nor the atoms it points to.  Symbols interned later are not in it; borrow
+ * again for them.  Both *out_strings and *out_count must be non-NULL. */
 void ray_sym_strings_borrow(ray_t*** out_strings, uint32_t* out_count);
 bool     ray_sym_ensure_cap(uint32_t needed);
 
@@ -942,9 +951,11 @@ bool     ray_sym_ensure_cap(uint32_t needed);
  * the whole process-global intern table to `path` (tmp + fsync + atomic
  * rename, replacing whatever was there; single-writer contract);
  * ray_sym_load restores it, requiring every entry to land at the id equal
- * to its file position so ids from the saved session stay valid (see
- * ray_runtime_create_with_sym).  Stored tables do not use these: their
- * symbols live in per-table symfiles managed by the storage layer. */
+ * to its file position so ids from the saved session stay valid in a
+ * runtime created from that file (ray_runtime_create_with_sym); in any
+ * other later runtime they are not (ray_runtime_destroy).  Stored tables
+ * do not use these: their symbols live in per-table symfiles managed by
+ * the storage layer. */
 ray_err_t ray_sym_save(const char* path);
 ray_err_t ray_sym_load(const char* path);
 
@@ -957,7 +968,8 @@ ray_err_t ray_sym_load(const char* path);
 /* Borrowed: the binding's own value, NULL when the name is unbound.  Valid
  * until the name is rebound or removed (a later ray_env_set, or Rayfall
  * that sets it), and for a dotted name (`a.b`) also until its head `a` is
- * rebound or written; retain it to keep it past that. */
+ * rebound or written; retain it to keep it past that, never past
+ * ray_runtime_destroy. */
 ray_t*    ray_env_get(int64_t sym_id);
 /* Binds sym_id to val, retained (the caller keeps and releases its own
  * reference), releasing the value bound before.  Either way the caller
@@ -1092,12 +1104,32 @@ ray_t*  ray_dict_remove(ray_t* d, ray_t* key_atom);             /* COW; consumes
  * Single-runtime: only one ray_runtime_t may be live at a time in the
  * same process. Creating a second without destroying the first is
  * undefined.  Symbols, env, and builtins are process-global; the
- * runtime owns their lifetime. */
+ * runtime owns their lifetime.
+ *
+ * What a builtin set ends with the runtime too: .ipc.txlimit,
+ * .ipc.transport, .log.posts, .sys.join.par.min, .idx.uses, the query log
+ * and the profiler start from their defaults in the next runtime, which has
+ * no journal open, no .repl.connect session and no interrupt pending.  These
+ * belong to the process and carry over: rand's stream, guid's state and the
+ * random state HNSW indexes are built with, ray_heap_set_anon_watermark, the
+ * worker pool, ray_progress_set_callback, the environment variables
+ * .os.setenv sets, and the counters .sys.mem reports since process
+ * start. */
 
 typedef struct ray_runtime_s ray_runtime_t;
 
 /* Create a runtime with an empty symbol table. argc/argv are forwarded
- * so embedders can hand off CLI flags; pass 0/NULL when not applicable. */
+ * so embedders can hand off CLI flags; pass 0/NULL when not applicable.
+ *
+ * One thread evaluates in a runtime at a time.  Evaluating is ray_eval_str,
+ * ray_select and the like, and also whatever runs Rayfall code for a
+ * caller: ray_poll_run and ray_poll_run_for (requests, hooks, timers);
+ * ray_poll_destroy, ray_ipc_close and ray_runtime_destroy with a poll still
+ * attached (close hooks); ray_ipc_connect and a sync send, which evaluate
+ * what the server sends meanwhile, and the close hook if the connection
+ * ends; and any send of a lazy value, which is evaluated first.  The
+ * engine's own worker threads are its affair.  Another thread may stop an
+ * evaluation with ray_request_interrupt. */
 ray_runtime_t* ray_runtime_create(int argc, char** argv);
 
 /* Create a runtime and pre-load the persisted symbol table at sym_path.
@@ -1113,7 +1145,40 @@ ray_runtime_t* ray_runtime_create_with_sym_err(const char* sym_path,
                                                 ray_err_t*  out_sym_err);
 
 /* Tear down the runtime: lang state, env, VMs, heap.  Always pair with
- * exactly one ray_runtime_create* call. */
+ * exactly one ray_runtime_create* call.
+ *
+ * What a runtime gave out is valid until this call.  Release everything
+ * before making it; afterwards these are invalid, whatever their reference
+ * counts and whichever thread made or holds them, a copy kept in static or
+ * thread-local storage included:
+ *   - every ray_t*, owned or borrowed: values, results of ray_fmt, error
+ *     objects, tables mapped from disk, what ray_sym_str and ray_env_get
+ *     answer.  No function may be given one, ray_retain, ray_release,
+ *     ray_free and ray_error_free included;
+ *   - every pointer borrowed from one: ray_data, ray_data_slice_path,
+ *     ray_vec_get, ray_str_ptr, ray_str_vec_get, ray_err_msg,
+ *     ray_sym_vec_domain;
+ *   - buffers of ray_alloc_raw, ray_calloc_raw and ray_realloc_raw, which
+ *     may not be given to ray_free_raw or ray_realloc_raw either;
+ *   - the array of ray_sym_strings_borrow;
+ *   - symbol ids, unless the next runtime is created from this one's symbol
+ *     table, saved with ray_sym_save (ray_runtime_create_with_sym): the
+ *     saved ids are kept then.
+ * A poll, and the connection handles that live in it, inbound or outbound,
+ * end earlier: destroy the poll first.  Detach it, ray_poll_destroy, then
+ * this call (Host-Driven Event Loop API, below).
+ * A poll still attached at this call is emptied by it: its connections and
+ * listeners are closed, which runs the close hooks, and its timers and
+ * multicast subscriptions are dropped, as ray_poll_destroy does it.
+ * ray_poll_destroy may then follow.
+ * A poll detached but not destroyed is not known here: destroy it before.
+ *
+ * Still valid afterwards: the static RAY_NULL_OBJ and RAY_OOM_OBJ; the
+ * static texts of ray_err_code, ray_err_code_str, ray_error_usage,
+ * ray_version_string and ray_git_commit; and ray_error_msg under its own
+ * rule.  A callback given to ray_progress_set_callback stays registered, in
+ * the next runtime too, until it is replaced: keep its `user` valid as long.
+ * Append-only logs (ray_aof_*) do not depend on a runtime. */
 void ray_runtime_destroy(ray_runtime_t* rt);
 
 /* ===== Host-Driven Event Loop API =====
@@ -1126,6 +1191,11 @@ void ray_runtime_destroy(ray_runtime_t* rt);
 typedef struct ray_poll ray_poll_t;
 
 ray_poll_t* ray_poll_create(void);
+/* Closes the poll's connections and listeners, running the close hooks, and
+ * drops its timers.  A connection a close hook opens meanwhile is closed
+ * too, without a close hook of its own.  The order is: detach the poll
+ * (ray_runtime_set_poll(NULL)), ray_poll_destroy, then
+ * ray_runtime_destroy. */
 void        ray_poll_destroy(ray_poll_t* poll);
 
 /* Mark IPC evaluations on connections subsequently created by poll as
@@ -1160,12 +1230,33 @@ bool ray_poll_auth_check(const ray_poll_t* poll, const uint8_t* credentials, siz
  * should snapshot it on accepted connections, as ray_poll_set_restricted. */
 bool ray_poll_auth_restricted(const ray_poll_t* poll);
 
+/* Listen for native IPC clients on poll: host is an IPv4 or IPv6 literal
+ * ("127.0.0.1", "::1"; an IPv6 address listens on IPv6 only, "::" too), or
+ * NULL/empty for every IPv4 interface.  Port 0 takes a free port from the
+ * kernel (ray_poll_listener_port tells which).  Returns the listener's id,
+ * or -1 with errno set (EINVAL for a host that is not an address). */
+int64_t ray_ipc_listen_at(ray_poll_t* poll, const char* host, uint16_t port);
+/* The port the listener id is bound to (from getsockname), or -1 when id is
+ * not a TCP listener of poll: this one, or one an embedder registered for
+ * its own wire protocol. */
+int  ray_poll_listener_port(ray_poll_t* poll, int64_t id);
+/* Stop listening: the listener id is closed and its port is free again.
+ * The connections it accepted stay open; connections the kernel had queued
+ * but not yet handed over are reset.  An id that is not a TCP listener of
+ * poll is left as it is.  Ids are reused: an id kept after its listener was
+ * closed may name a later listener. */
+void ray_poll_listener_close(ray_poll_t* poll, int64_t id);
+
 /* Run until ray_poll_exit is called. */
 int64_t ray_poll_run(ray_poll_t* poll);
 
 /* Serve events and timers for at most timeout_ms milliseconds.
  * A negative timeout preserves ray_poll_run's blocking behavior; zero
- * performs one non-blocking drain.  Returns 0 (or an exit code) normally
+ * performs one non-blocking drain: each connection with input is read until
+ * it is found empty once.  Connections take turns of 64 messages.  With a
+ * timeout above zero a connection gets one turn in a call (two are possible
+ * on shared memory), and what it has left waits for the next call; messages
+ * that run long can still take the call past its timeout.  Returns 0 (or an exit code) normally
  * and -1 when poll is NULL or the platform event queue fails. */
 int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms);
 

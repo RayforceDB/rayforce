@@ -1,0 +1,15 @@
+;; Under by:, an inner and or or whose operand aggregates an aggregate of
+;; the group is not refused where no group reaches it, whatever the by: key:
+;; a computed key plans the select again (#2235).  by: k is the control.
+(set T (table [k x] (list [1 1 2 2 3 3 4] [1 2 3 4 5 6 9])))
+(set f6 (fn [v] (sum v)))
+(at (select {r: (and (< (max x) 0) (and true (> (sum (max x)) 5))) from: T by: k}) 'r) -- [false false false false]
+(at (select {r: (and (< (max x) 0) (and true (> (sum (max x)) 5))) from: T by: (rank x)}) 'r) -- [false false false false false false false]
+(at (select {r: (and (< (max x) 0) (and true (> (sum (max x)) 5))) from: T by: (til 7)}) 'r) -- [false false false false false false false]
+(at (select {r: (and (< (max x) 0) (and true (> (f6 (max x)) 5))) from: T by: (% (til 7) 2)}) 'r) -- [false false]
+(at (select {r: (or (> (max x) 0) (or false (> (sum (max x)) 5))) from: T by: (% (til 7) 2)}) 'r) -- [true true]
+(at (select {r: (and (< (max x) 0) (and true (> (sum (max x)) 5))) s: (sum (- x (avg x))) from: T by: (% k 2)}) 'r) -- [false false]
+;; a group that reaches the operand is refused, as by: k is
+(at (select {r: (and (> (max x) 2) (and true (> (sum (max x)) 5))) from: T by: k}) 'r) !- domain
+(at (select {r: (and (> (max x) 2) (and true (> (sum (max x)) 5))) from: T by: (rank x)}) 'r) !- domain
+(at (select {r: (and (> (max x) 0) (and true (> (sum (max x)) 5))) from: T by: (% (til 7) 2)}) 'r) !- domain

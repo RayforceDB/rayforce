@@ -344,7 +344,7 @@ static test_result_t test_prop_aggregates(void) {
         { ray_sum_fn, "sum" }, { ray_avg_fn, "avg" },
         { ray_min_fn, "min" }, { ray_max_fn, "max" },
         { ray_var_fn, "var" }, { ray_var_pop_fn, "var_pop" },
-        { ray_stddev_fn, "stddev" }, { ray_stddev_pop_fn, "stddev_pop" },
+        { ray_stddev_fn, "stddev" }, { ray_dev_fn, "dev" },
     };
     for (size_t i = 0; i < sizeof(aggs)/sizeof(aggs[0]); i++) {
         ray_t* res = ray_lazy_materialize(aggs[i].fn(col));

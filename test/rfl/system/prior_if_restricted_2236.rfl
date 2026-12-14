@@ -1,0 +1,30 @@
+;; @requires: posix  (a server is started through a POSIX shell via .sys.exec)
+;; #2236: in a select without by:, a helper holding a prior under an if, an
+;; and or an or, with a let or a statement before its value, is read over
+;; the whole column as its direct call: on a restricted server a
+;; restricted builtin its body calls raises access, named or written in
+;; place, and runs nothing.  Fixtures use the
+;; rf_test_pir2236 prefix.
+(.sys.exec "rm -rf rf_test_pir2236; mkdir -p rf_test_pir2236") -- 0
+(write "rf_test_pir2236/boot.rfl" "(set t (table [v] (list [1 2 4 7 11])))\n(set hb (fn [x G] (let y 0) (if (> (count x) 2) (+ (prior - x) (count (G \"touch rf_test_pir2236/ran\"))) y)))\n(set ha (fn [x G] (set Q 1) (and (> (count x) 2) (G \"touch rf_test_pir2236/ran\") (prior - x))))\n")
+(.sys.exec "test/serve.sh rf_test_pir2236/s -U pw rf_test_pir2236/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "rf_test_pir2236/s/port")) ":u:pw"))))
+(set ask (fn [q] (try (do (.ipc.send h q) 'answered) (fn [e] (at e 'code)))))
+(ask "(do (let G .sys.exec) (select {r: (hb v G) from: t}))") -- 'access
+(ask "(do (let G .sys.exec) (select {r: (ha v G) from: t}))") -- 'access
+(ask "(do (let G .sys.exec) (select {r: ((fn [x] (let y 0) (if (> (count x) 2) (+ (prior - x) (count (G \"touch rf_test_pir2236/ran\"))) y)) v) from: t}))") -- 'access
+(ask "(do (let G .sys.exec) (select {r: ((fn [x] (set Q 1) (and (> (count x) 2) (G \"touch rf_test_pir2236/ran\") (prior - x))) v) from: t}))") -- 'access
+;; a helper that calls none answers there, as its direct call
+(at (.ipc.send h "(do (let G count) (select {r: (hb v G) from: t}))") 'r) -- [1 2 3 4 5]
+(.sys.exec "test ! -e rf_test_pir2236/ran") -- 0
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop rf_test_pir2236/s") -- 0
+;; unrestricted, the body runs once over the column, as the direct call
+(set t (table [v] (list [1 2 4 7 11])))
+(set cnt 0)
+(set bump (fn [s] (set cnt (+ cnt 1)) s))
+(set hb (fn [x G] (let y 0) (if (> (count x) 2) (+ (prior - x) (count (G "ab"))) y)))
+(set cnt 0)
+(at (select {r: (hb v bump) from: t}) 'r) -- [2 3 4 5 6]
+cnt -- 1
+(.sys.exec "rm -rf rf_test_pir2236; true") -- 0

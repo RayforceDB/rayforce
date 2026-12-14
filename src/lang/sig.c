@@ -129,8 +129,6 @@ static const ray_sig_entry_t sigs[] = {
     /* docs:  ([accuracy](../language/math.md#variance-and-standard-deviation-accuracy)) */
     {"dev", "(dev <x: num, atom, vector or list>)",
      "Population standard deviation; a vector of another type than numbers and temporals is a type error, empty or not"},
-    {"dev_pop", "(dev_pop <x: num, atom, vector or list>)",
-     "Population standard deviation"},
     {"stddev", "(stddev <x: num, atom, vector or list>)",
      "Sample standard deviation (Bessel-corrected; not an alias of `dev`); a vector of another type than numbers and temporals is a type error, empty or not"},
     {"mode", "(mode <x: atom, vector or list>)",
@@ -192,10 +190,10 @@ static const ray_sig_entry_t sigs[] = {
      "Moving population variance over trailing N rows and non-null values"},
     {"xrank", "(xrank <buckets: int> <x: numeric vector>)",
      "Assign N rank buckets (quantile ranking)"},
-    {"lag", "(lag <x: vector>)",
-     "Shift values one row back; first row is null/sentinel"},
-    {"lead", "(lead <x: vector>)",
-     "Shift values one row forward; last row is null/sentinel"},
+    {"lag", "(lag <x: vector> [<n: int>])",
+     "Shift values one row back, or `n` rows; the first rows are null/sentinel"},
+    {"lead", "(lead <x: vector> [<n: int>])",
+     "Shift values one row forward, or `n` rows; the last rows are null/sentinel"},
     {"deltas", "(deltas <x: numeric vector>)",
      "Adjacent differences, of the type `-` gives: TIMESTAMP → TIMESPAN, TIME → TIMESPAN, DATE → I32 (days), TIMESPAN → TIMESPAN, other integers → I64, floats → F64; first row is null"},
     {"ratios", "(ratios <x: numeric vector>)",
@@ -248,12 +246,12 @@ static const ray_sig_entry_t sigs[] = {
     {"binr", "(binr <sorted: I64 vector> <value: i64 atom or I64 vector>)",
      "Binary search — right boundary (sorted input)"},
     {"top", "(top <x: vector> <n: int>)",
-     "Largest N elements (descending)"},
+     "Largest N elements (descending); a `LIST` of atoms of one numeric or temporal type as its vector"},
     {"bot", "(bot <x: vector> <n: int>)",
-     "Smallest N elements (ascending)"},
+     "Smallest N elements (ascending); a `LIST` of atoms of one numeric or temporal type as its vector"},
     {"take", "(take <collection: vector, list, str, dict or table> <count: int, or a [start amount] range>)",
      "Take first N elements (negative N takes from end); past the length it cycles"},
-    /* docs:  (`select … take:` stops at the table's length). A float or boolean count is a `type` error, as for `drop`. A parted table handle (`.db.parted.get`) is taken as its flat table: the same rows `(at table (til n))` returns, cycling past the row count */
+    /* docs:  (`select … take:` stops at the table's length). A float or boolean count is a `type` error, as for `drop`. A parted table handle (`.db.parted.get`) is taken as its flat table: the same rows `(at table (til n))` returns, cycling past the row count. From a table without rows, a count fills each column, a `LIST` column beside others with nulls */
     {"drop", "(drop <collection: vector, list, str, dict or table> <count: int>)",
      "Drop first N elements (negative N drops from end)"},
     {"rotate", "(rotate <collection: vector, list, str, dict or table> <count: int>)",
@@ -265,9 +263,10 @@ static const ray_sig_entry_t sigs[] = {
     {"within", "(within <x: vector or atom> <range: a [lo hi] vector>)",
      "Check which elements fall within an inclusive `[lo hi]` range: `(and (>= x lo) (<= x hi))`, for every pair of types the comparisons accept, nulls ranked as they rank them"},
     {"find", "(find <x: vector or list> <value>)",
-     "Find index of first occurrence"},
+     "Find index of first occurrence; a date, time or timestamp finds one of another of those types by its instant, as `==` meets them"},
     {"in", "(in <value: atom or vector> <set: vector or list>)",
-     "Membership test; a string in a list is one whole value"},
+     "Membership test; a string in a list is one whole value; a date, time or timestamp meets one of another of those types by its instant, as `==` does"},
+    /* docs: . In a query, `in` and `not-in` with a LIST operand (a LIST column, or a LIST written as the subject, as `(list 1 "a")`, in a helper, a lambda or a `let` too) answer as the bare call over the whole columns, not row by row */
     {"not-in", "(not-in <value: atom or vector> <set: vector or list>)",
      "Negated membership test"},
     {"except", "(except <a: vector or list> <b: vector or list>)",
@@ -280,12 +279,12 @@ static const ray_sig_entry_t sigs[] = {
      "Cartesian product as pairs"},
     {"concat", "(concat <left: atom, vector, list, dict or table> <right: any two atoms, vectors or lists, but an atom and a vector only of the atom's type (a str and a STR vector join cell by cell); a dict with a dict; a table with a table that has each of its columns, of the same types>)",
      "Join two atoms, vectors or lists, mixed types giving a list"},
-    /* docs: ; an atom joins a vector only of its own type, and a string joins each cell of a `STR` vector (`(concat "ab" ["c"])` → `["abc"]`, so `(concat "ab" [1 2])` is a `type` error); merge two dicts; append the rows of a table to a table that has each of its columns, of the same types (a parted table is refused: use `union-all`). The STR null `""` is empty text, in a direct call and on every query route: `(concat "" "a")` is `"a"`, and `(concat s "")` in a select keeps each cell of `s` */
+    /* docs: ; an atom joins a vector only of its own type, and a string joins each cell of a `STR` vector (`(concat "ab" ["c"])` → `["abc"]`, so `(concat "ab" [1 2])` is a `type` error); merge two dicts; append the rows of a table to a table that has each of its columns, of the same types (a parted table is refused: use `union-all`). The STR null `""` is empty text, in a direct call and on every query route: `(concat "" "a")` is `"a"`, and `(concat s "")` in a select keeps each cell of `s`. In a query two strings join row by row, while a symbol operand answers as the direct call ([#2051](https://github.com/RayforceDB/rayforce/issues/2051)), and two strings that read no row (literals, names holding them, pure calls on them) are the direct call's text ([#2679](https://github.com/RayforceDB/rayforce/issues/2679), [#2689](https://github.com/RayforceDB/rayforce/issues/2689), [#2694](https://github.com/RayforceDB/rayforce/issues/2694)); join names through strings, `(as 'SYM (concat (as 'STR y) "x"))` */
     {"fill", "(fill <replacement: atom> <x: vector>)",
      "Replace null values; the replacement is the first argument; f32 input stays f32"},
     /* docs: . A replacement of another numeric or temporal type is cast to the vector's type first, as `(as 'T r)` casts it, so the result is the vector's type whichever cell comes first: `(fill 3 [0Nf 1.5])` is `[3.0 1.5]`, `(fill 2.5 [0N 1])` is `[2 1]` (a float casts to an integer, DATE, TIME or TIMESTAMP toward zero, and to a TIMESPAN to the nearest nanosecond, half away from zero), and `(fill true [0N 1 2])` is `[1 1 2]`. A null atom follows the same rule: `(fill 2.5 0N)` is `2`, so a select projection that fills row by row answers as the vector does. A replacement `as` cannot cast to the vector's type (a DATE into a TIMESPAN vector or a TIMESPAN into a DATE, TIME or TIMESTAMP one; `as` casts a TIME or TIMESTAMP into a TIMESPAN), or one of another kind (a number with a GUID, symbol or string), gives the `LIST` of each cell, whichever comes first: `(fill 3 ["" "ab"])` is `(list 3 "ab")` */
     {"xbar", "(xbar <x: numeric or temporal vector> <bucket: non-zero num>)",
-     "Round down to nearest multiple (bucketing)"},
+     "Round down to nearest multiple (bucketing); with a float operand it is `floor(x / b) * b` in a query as in a direct call, `(xbar 0.5 0.1)` → `0.5` ([#2744](https://github.com/RayforceDB/rayforce/issues/2744))"},
     {"rand", "(rand <count: i64 or i32 atom> <max: i64 or i32 atom, above 0>)",
      "N random integers, uniform from 0 up to, not including, `max` (any positive I64); **deterministic**: the same sequence in every process, on every platform"},
     {"at", "(at <collection: vector, list, str, dict or table> <index: int, an integer vector, or a dict key>)",
@@ -319,6 +318,7 @@ static const ray_sig_entry_t sigs[] = {
      "Extract single row from table as dict"},
     {"dict", "(dict <keys: vector> <values: vector or list>)",
      "Create dictionary from evaluated keys and values vectors"},
+    /* docs: . A value vector needs a value for every key (`length` otherwise); a list leaves the rest null, and values past the last key are dropped */
     {"remove", "(remove <d: dict> <key>)",
      "Remove key from dictionary"},
     {"unify", "(unify <a: dict or table> <b: dict or table>)",
@@ -356,10 +356,12 @@ static const ray_sig_entry_t sigs[] = {
     {"trunc", "(trunc <unit: sym, one of year quarter month week day hour minute second> <x: date, time or timestamp>)",
      "Floor a DATE, TIME or TIMESTAMP (atom or vector) to the start of the calendar or clock unit that holds it"},
     /* docs: : `'year` `'quarter` `'month` `'week` `'day` `'hour` `'minute` `'second`. The result has the type of the second argument */
-    {"date", "(date <x: timestamp, date or 0>)",
-     "Current date, or extract date from timestamp; answers a DATE"},
-    {"time", "(time <x: timestamp, time or 0>)",
-     "Current wall-clock time (millisecond resolution), or extract time from timestamp; answers a TIME"},
+    {"date", "(date <x: date, timestamp or 0>)",
+     "Current date, or the date of a DATE or TIMESTAMP (atom or vector); answers a DATE"},
+    /* docs: . `(date 0)`, the I64 atom 0, is the current local date; any other argument, `0i`, `0h`, `'local`, `'global` and a vector of zeros included, is a `type` error. The UTC date is `(date (.time.utc))` */
+    {"time", "(time <x: time, timestamp or 0>)",
+     "Current wall-clock time (millisecond resolution), or the time of day of a TIME or TIMESTAMP (atom or vector); answers a TIME"},
+    /* docs: . `(time 0)`, the I64 atom 0, is the current local time; any other argument, `0i`, `0h`, `'local`, `'global` and a vector of zeros included, is a `type` error. The UTC time is `(time (.time.utc))` */
     {"yyyy", "(yyyy <x: date, time or timestamp>)",
      "Year of a date or timestamp"},
     {"mm", "(mm <x: date, time or timestamp>)",
@@ -520,8 +522,8 @@ static const ray_sig_entry_t sigs[] = {
      "Open an IPC session and route REPL input to it"},
     {".json.format", "(.json.format <x: any value but a function>)",
      "A value as JSON text (a table as an array of objects); in a query element-wise: one string per row of a column, on every route"},
-    {".sys.listen", "(.sys.listen <port: int or str of digits, or address: str, \"HOST:PORT\">)",
-     "Bind an IPC listener on a TCP port"},
+    {".sys.listen", "(.sys.listen <port: int or str of digits, or address: str, \"HOST:PORT\" or \"[V6]:PORT\">)",
+     "Bind an IPC listener on a TCP port (0: a free one the kernel picks); returns the listener id"},
     {".time.timer.del", "(.time.timer.del <id: i64>)",
      "Cancel a scheduled timer by id; returns null"},
     {".log.write", "(.log.write <expr: any serializable value>)",
@@ -538,7 +540,7 @@ static const ray_sig_entry_t own_sigs[] = {
     /* docs:  (a collection `val` gives one row per element; same as `map-right`). Same-type atom results form a typed vector, otherwise a list. String results that repeat shared strings beyond 1 GiB of extra data ([values that repeat their parts](../data-types/collections.md#values-that-repeat-their-parts)) fail with `limit`. Exactly 2 or 3 arguments, else `domain` */
     {"pmap", "(pmap <fn: fn> <x: vector or list>) or (pmap <fn: fn> <val: any> <x: vector or list>)",
      "`map` with the calls run in parallel on the pool's workers when the function is proven pure and the calls are worth it; the same result, result types, error and 2 or 3 arguments as `map`"},
-    /* docs: , else `domain` */
+    /* docs: , else `domain`. No call is made twice: a failed call's error is the answer, not made again */
     {"map-left", "(map-left <fn: fn> <left: any> <right: any>)",
      "Map each element of the left over the whole right"},
     {"map-right", "(map-right <fn: fn> <left: any> <right: any>)",
@@ -565,7 +567,7 @@ static const ray_sig_entry_t own_sigs[] = {
     /* docs: . A comparison, or `+` `-` `*` over an `I16`/`I32`/`I64`/`F64` vector, returns a typed vector; any other fn returns a list */
     {"if", "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])",
      "Conditional: (if c1 r1 c2 r2 ... else?) — first truthy condition wins"},
-    /* docs: . A boolean-vector condition chooses per row between the two arms, as in a query: both arms are always evaluated (their side effects happen, and an arm that raises raises), arms are vectors of its length or atoms, and a length-1 vector gives a 1-element vector. In a query the arms give one column: numbers promote, a temporal beside a null keeps its type, two different temporal types (DATE, TIME, TIMESTAMP, TIMESPAN) or a temporal beside a number raise `type` ([control flow](../language/control-flow.md#conditionals-if)) */
+    /* docs: . A boolean-vector condition chooses per row between the two arms, as in a query: both arms are always evaluated (their side effects happen, and an arm that raises raises), arms are vectors of its length or atoms, a row that takes a function raises `type` (one no row takes leaves the other arm's answer), and a length-1 vector gives a 1-element vector. In a query the arms give one column: an arm written as a vector, of another length than the rows and not one value, raises `length` when a row takes it; numbers promote, a temporal beside a null keeps its type, two different temporal types (DATE, TIME, TIMESTAMP, TIMESPAN) or a temporal beside a number raise `type` ([control flow](../language/control-flow.md#conditionals-if)) */
     {"while", "(while <cond: bool> <body>...)",
      "Iterate while cond is truthy; returns null"},
     /* docs: . A vector condition is one truth value (non-empty is true); in a query, a vector as long as the rows (or the group) is true or false when every cell agrees and otherwise raises `nyi`, whatever computes it ([control flow](../language/control-flow.md#iteration-while)) */
@@ -584,18 +586,19 @@ static const ray_sig_entry_t own_sigs[] = {
      "Functional table update (returns new table)"},
     {"pivot", "(pivot <t: table> <index: sym> <pivot: sym> <value: sym> <agg: fn>)",
      "Pivot table — reshape long to wide format"},
-    {"insert", "(insert <target: quoted name of a table, list or vector> <value: row or values>)",
+    {"insert", "(insert <target: a table, list or vector, or the quoted name of one> <value: row or values>) or (insert <target: list or vector, or the quoted name of one> <index: i64 atom or I64 vector> <value: any>) or (insert <target: parted table, or the quoted name of one> <partition-key: atom> <rows: list, table or dict>)",
      "Append rows, or grow a parted table's in-memory live tail with an explicit partition key"},
-    /* docs: ; a quoted target names the innermost visible local or parameter before a global, through a literal `insert` head or a global alias of it */
+    /* docs: ; every column of the payload adds the same number of rows (`length` otherwise, and a named table keeps its value); a quoted target names the innermost visible local or parameter before a global, through a literal `insert` head or a global alias of it */
     {"upsert", "(upsert <t: table> <key: sym or sym vector> <row: dict>)",
      "Insert or update flat-table rows by key match (target, key, row); a null key matches a null-keyed row for every key type, and a key value the key column cannot hold is a `domain` error"},
     {"select", "(select <query: dict with from:, and optionally by:, where:, take:, and named columns>)",
      "Query table with optional filter, projection, grouping, and aggregation"},
+    /* docs: . A `by:` key whose value is one atom, such as `(at [5 6] 0)`, `(if true 5 6)` or a name holding `5`, is the key of every row: the rows form one group, written bare or as a by-dict value ([#2149](https://github.com/RayforceDB/rayforce/issues/2149)) . Under `by:`, an output whose groups each give an atom of one type is a column of that type, decided from the values whatever expression gives them, `(+ 3 4)` or a name holding 7 as `7`; over no group a computed output stays an empty LIST ([#2163](https://github.com/RayforceDB/rayforce/issues/2163)) */
     {"update", "(update <query: dict with from:, and optionally by:, where:, and named columns>)",
      "Add or modify columns: `{from: 't …}` updates the named table in place, `{from: t …}` returns a new table"},
-    {"window", "(window <query: dict with from:, part:, order:, frame: and funcs:>)",
+    {"window", "(window <query: dict with from:, part:, asc:, desc:, frame: and funcs:>)",
      "Partitioned window query"},
-    /* docs: . `frame:` is `'whole`, `'running`, or a positive trailing row count. `first` and `last` give the frame's first or last row, a null included, in the value column's type; `min` and `max` skip nulls and keep the value column's type too, ordering SYM and STR by text and GUID by bytes, as `min` and `max` do outside a window */
+    /* docs: . `frame:` is `'whole`, `'running`, or a positive trailing row count. `first` and `last` give the frame's first or last row, a null included, in the value column's type; `min` and `max` skip nulls and keep the value column's type too, ordering SYM and STR by text and GUID by bytes, as `min` and `max` do outside a window. `asc:` and `desc:` name the sort columns in the order written: `asc:` sorts ascending, `desc:` descending. `(lag col)` and `(lead col)` give the value one row back or ahead in the partition's order, `(lag col n)` and `(lead col n)` the value `n` rows away, in the value column's type and null where the partition has no such row; `n` is evaluated once, as the direct call's argument is, and a count that reads a column of the table is a `domain` error; `frame:` does not bear on them. The `part:` keys group rows as `select`'s `by:` does: a float `-0.0` is the key `0.0` ([#2170](https://github.com/RayforceDB/rayforce/issues/2170)), every null or NaN float is one key, and two GUIDs are one key when their bytes are ([#2169](https://github.com/RayforceDB/rayforce/issues/2169)). `(rank col)` is the builtin `rank` over each partition's rows, read in the partition's order: a row's 0-based place in the ascending order of `col` within its partition; `frame:` does not bear on it */
     {"inner-join", "(inner-join <keys: sym vector> <left: table> <right: table>)",
      "Inner join — only matching rows from both sides"},
     {"left-join", "(left-join <keys: sym vector> <left: table> <right: table>)",
@@ -786,7 +789,7 @@ static const ray_sig_entry_t own_sigs[] = {
      "Approximate k nearest neighbours through an HNSW index"},
     {"replace", "(replace <text: str or sym> <from: str or sym> <to: str or sym>)",
      "Replace all occurrences of a string/symbol atom. An empty `to` deletes each match; an empty `from` matches nothing and returns the input"},
-    {"substr", "(substr <text: str or sym> <start: int, or I64/I32 vector> <length: int, or I64/I32 vector>)",
+    {"substr", "(substr <text: str or sym> <start: number, or I64/I32/F64 vector> <length: number, or I64/I32/F64 vector>)",
      "Substring by 1-based start and length; 0 clamps to start"},
     {".mem.ts", "(.mem.ts <expr>)",
      "Evaluate once and return result, time, allocation, peak-memory, result-size, and worker statistics as a dict"},
@@ -798,6 +801,8 @@ static const ray_sig_entry_t own_sigs[] = {
      "Host and process info (cores, page size, total memory, workers, pid, hostname)"},
     {".sys.mem", "(.sys.mem)",
      "Memory allocator statistics (alloc / peak / slab hits)"},
+    {".sys.listeners", "(.sys.listeners)",
+     "The process's TCP listeners as a table: `id`, the `host` address and the `port` each is bound to. Refused under `-U`, as `.sys.listen` is"},
     {".sys.env", "(.sys.env [<name: str>])",
      "Number of global bindings (the REPL's `:env` lists them)"},
     {".sys.gc", "(.sys.gc [<mode: i64, 0 or 1>])",
@@ -843,7 +848,7 @@ static const ray_sig_entry_t own_sigs[] = {
      "Send a value over an IPC handle (sync request); optional third argument is a deadline in ms"},
     {"do", "(do <expr>...)",
      "Sequential execution, returns last value"},
-    /* docs: . Inside a query the earlier forms run once per query, over the selected rows, and the last form is planned as if alone, seeing their `let`s ([`do` inside a query](../language/control-flow.md#do-inside-a-query)) */
+    /* docs: . Inside a query the earlier forms run once per query, over the selected rows, and the last form is planned as if alone, seeing their `let`s; under `by:` a `do` holding a `let` of a group's value (an aggregate of the rows) answers as the direct call over each group's rows ([`do` inside a query](../language/control-flow.md#do-inside-a-query)) */
     {"list", "(list <x: any>...)",
      "A list of its arguments, of any types"},
     {"enlist", "(enlist <x: any>...)",
@@ -859,8 +864,10 @@ static const ray_sig_entry_t own_sigs[] = {
     /* docs: ; a value that [repeats its parts](../data-types/collections.md#values-that-repeat-their-parts) beyond 1 GiB of extra output fails with `limit` */
     {"and", "(and <a: bool or num> <b: bool or num> ...)",
      "Logical AND; element-wise on vectors and lists, each element by its truthiness (zero, null and NaN are false), in a query too (lengths must match)"},
+    /* docs: ; under `by:`, an operand that reads a group's aggregate and gives one value over every group's values is a `domain` error wherever it stands, when a group reaches it ([select](../queries/select.md), [#2136](https://github.com/RayforceDB/rayforce/issues/2136)) */
     {"or", "(or <a: bool or num> <b: bool or num> ...)",
      "Logical OR; element-wise on vectors and lists, each element by its truthiness, in a query too (lengths must match)"},
+    /* docs: ; under `by:`, an operand that reads a group's aggregate and gives one value over every group's values is a `domain` error wherever it stands, when a group reaches it ([select](../queries/select.md), [#2136](https://github.com/RayforceDB/rayforce/issues/2136)) */
 };
 
 /* A builtin's registered name keeps at most 13 characters, so a longer name

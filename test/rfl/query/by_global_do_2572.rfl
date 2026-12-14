@@ -1,0 +1,88 @@
+;; Under by:, first or last of a one-value if whose arm is a do with an
+;; effect and a global as its last form reads the global's value after the
+;; statements run, each group its rows, as the global written without the
+;; effect (#2572).  The effect runs once in each group that takes the arm,
+;; as for a vector written there (#2555).
+(set t (table [v k] (list [1 2 3 4] [1 2 1 2])))
+(set G [3 5 6 7])
+(set n 0)
+(at (select {r: (first (if true (do (set n (+ n 1)) G) 0)) from: t by: k}) 'r) -- [3 5]
+(at (select {r: (first (if true G 0)) from: t by: k}) 'r) -- [3 5]
+n -- 2
+(at (select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) G) 0)) from: t by: k}) 'r) -- [0 5]
+(at (select {r: (first (if (> (sum v) 5) G 0)) from: t by: k}) 'r) -- [0 5]
+n -- 3
+(at (select {r: (last (if false 0 (do (set n (+ n 1)) G))) from: t by: k}) 'r) -- [6 7]
+n -- 5
+;; the value is the one the statements leave
+(at (select {r: (first (if true (do (set G [9 8 7 6]) G) 0)) from: t by: k}) 'r) -- [9 8]
+(set G [3 5 6 7])
+(set hset (fn [] (set G [4 3 2 1])))
+(at (select {r: (first (if (> (sum v) 5) (do (hset) G) 0)) from: t by: k}) 'r) -- [0 3]
+(set G [3 5 6 7])
+(at (select {r: (first (if true (do (eval (quote (set G [7 7 7 7]))) G) 0)) from: t by: k}) 'r) -- [7 7]
+(set G [3 5 6 7])
+(at (select {r: (first (if true (do (let G [9 8 7 6]) G) 0)) from: t by: k}) 'r) -- [9 8]
+;; another length, as written, is the length error; one value spreads,
+;; and under a test on an aggregate is refused, as written
+(select {r: (first (if true (do (set G [9 8]) G) 0)) from: t by: k}) !- length
+(set G [3 5 6 7])
+(select {r: (first (if true (do (set G (concat G 4)) G) 0)) from: t by: k}) !- length
+(set G [3 5 6 7])
+(at (select {r: (first (if true (do (set G 42) G) 0)) from: t by: k}) 'r) -- [42 42]
+(set G [3 5 6 7])
+(select {r: (first (if (> (sum v) 5) (do (set G 42) G) 0)) from: t by: k}) !- domain
+(set G [3 5 6 7])
+;; a global of another length keeps its route
+(set S [3 5])
+(at (select {r: (first (if true (do (set n (+ n 1)) S) 0)) from: t by: k}) 'r) -- [3 3]
+;; no added column reaches the result
+(key (select {r: (first (if true (do (set n (+ n 1)) G) 0)) from: t by: k})) -- [k r]
+(key (select {r: (first (if true (do (set n (+ n 1)) G) 0)) c: (sum v) from: t by: k})) -- [k r c]
+;; whatever the statements leave is read as the same value written there:
+;; only a typed vector of the table's length is read at the group's rows
+(set G [3 5 6 7])
+(at (select {r: (first (if true (do (set G "abcd") G) 0)) from: t by: k}) 'r) -- (at (select {r: (first (if true "abcd" 0)) from: t by: k}) 'r)
+(set G [3 5 6 7])
+(at (select {r: (last (if true (do (set G "abcd") G) 0)) from: t by: k}) 'r) -- (at (select {r: (last (if true "abcd" 0)) from: t by: k}) 'r)
+(set G [3 5 6 7])
+(at (select {r: (first (if true (do (set G (list 1 2 3 4)) G) 0)) from: t by: k}) 'r) -- [1 1]
+(at (select {r: (first (if true (list 1 2 3 4) 0)) from: t by: k}) 'r) -- [1 1]
+(set G [3 5 6 7])
+(at (select {r: (first (if true (do (set G 5) G) 0)) from: t by: k}) 'r) -- [5 5]
+(set G [3 5 6 7])
+(at (select {r: (first (if true (do (let G 'a) G) 0)) from: t by: k}) 'r) -- (at (select {r: (first (if true 'a 0)) from: t by: k}) 'r)
+(set G [3 5 6 7])
+(at (select {r: (count (if true (do (set G 5) G) 0)) from: t by: k}) 'r) -- [1 1]
+(set G [3 5 6 7])
+(at (select {r: (count (if true (do (set G (list 1 2 3 4)) G) 0)) from: t by: k}) 'r) -- [4 4]
+(set G [3 5 6 7])
+(at (select {r: (sum (if true (do (set G 5) G) 0)) from: t by: k}) 'r) -- [10 10]
+(set G [3 5 6 7])
+(at (select {r: (count (if true (do (let G 5) G) 0)) from: t by: k}) 'r) -- [1 1]
+(set G [3 5 6 7])
+(at (select {r: (first (if true (do (set G t) G) 0)) from: t by: k}) 'r) -- (at (select {r: (first (if true t 0)) from: t by: k}) 'r)
+(set G [3 5 6 7])
+(select {r: (first (if true (do (set G {a: 1 b: 2}) G) 0)) from: t by: k}) !- type
+(set G [3 5 6 7])
+(type (first (at (select {r: (first (if true (do (set G (fn [x] x)) G) 0)) from: t by: k}) 'r))) -- 'LAMBDA
+;; a builtin left in G raises domain, as count, + or list written there does
+(set G [3 5 6 7])
+(select {r: (first (if true (do (set G count) G) 0)) from: t by: k}) !- domain
+(set G [3 5 6 7])
+(select {r: (first (if true (do (set G count) count) 0)) from: t by: k}) !- domain
+(set G [3 5 6 7])
+(select {r: (last (if true (do (set G +) G) 0)) from: t by: k}) !- domain
+(set G [3 5 6 7])
+(select {r: (first (if true (do (set G list) G) 0)) from: t by: k}) !- domain
+(set G [3 5 6 7])
+(select {r: (first (if (> (sum v) 3) (do (set G (fn [x] x)) G) 0)) from: t by: k}) !- domain
+(set G [3 5 6 7])
+(select {r: (first (if (> (sum v) 3) (do (set G "abcd") G) 0)) from: t by: k}) !- domain
+;; a typed vector of another type is typed by both arms, as written
+(set G [3 5 6 7])
+(at (select {r: (first (if true (do (set G [true false true false]) G) 0)) from: t by: k}) 'r) -- [1 0]
+(set G [3 5 6 7])
+(at (select {r: (first (if true (do (set G [1.5 2.5 3.5 4.5]) G) 0)) from: t by: k}) 'r) -- [1.5 2.5]
+(set G [3 5 6 7])
+(at (select {r: (first (if (> (sum v) 3) (do (set G [true false true false]) G) 0)) from: t by: k}) 'r) -- (at (select {r: (first (if (> (sum v) 3) [true false true false] 0)) from: t by: k}) 'r)

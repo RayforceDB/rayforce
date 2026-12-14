@@ -1,0 +1,41 @@
+;; A lag or lead of a LIST column read by an aggregate, an if arm or another
+;; call (#2424, #2395).  n holds numbers, l a mix; w holds (lag l) and wn
+;; (lag n), worked out over the whole table, as a running call is.
+(set T (select {from: (table [k i n l] (list [0 1 1 2 2 3 3] [0 1 2 3 4 5 6] (list [0] 10 20 30 40 50 60) (list [0] [1 2] [3 4 5] [6] "x" 'q 7))) where: (> i 0)}))
+(set T (update {w: (lag l) wn: (lag n) from: T}))
+(set h (fn [x] (lag x)))
+(set L lead)
+(set fib (fn [x] (if (> (count x) 1) (+ (fib (take x 1)) (fib (take x 1))) (sum x))))
+
+;; an aggregate that reads the cells raises type, as the direct call does
+(sum (lag (at T 'l))) !- type
+(select {r: (sum (lag l)) from: T}) !- type
+(select {r: (sum (lag l)) from: T by: k}) !- type
+(select {r: (sum (lag (lag l))) from: T where: (> i 2)}) !- type
+(select {r: (max (lead l)) from: T}) !- type
+(select {r: (any (lag l)) from: T by: k}) !- type
+(select {r: (wavg (lag l) i) from: T by: k}) !- type
+(select {r: (sum (h l)) from: T}) !- type
+(select {r: (avg (L l)) from: T by: k}) !- type
+(select {r: (+ 1 (sum ((fn [x] (lag x)) l))) from: T by: k}) !- type
+(update {r: (sum (lag l)) from: T}) !- type
+(update {r: (dev (lag l)) from: T by: k}) !- type
+;; and gives the numbers' aggregate where the direct call does
+(med (lag (at T 'n))) -- 30.0
+(at (select {r: (med (lag n)) from: T}) 'r) -- [30.0]
+(at (select {r: (med (lag n)) from: T where: (> i 2)}) 'r) -- [35.0]
+(at (select {r: (sum (lag n)) from: T where: (> i 2)}) 'r) -- [140]
+(at (select {r: (med (lag n)) q: (sum i) from: T where: (> i 1) by: k}) 'r) -- [10.0 25.0 45.0]
+(at (select {r: (med (h n)) q: (sum i) from: T where: (> i 1) by: k}) 'r) -- [10.0 25.0 45.0]
+
+;; under where: and by: the call runs over the whole table, in an if arm and
+;; in another call, as alone and as over a typed column
+(at (select {r: (if true (lag l) i) from: T where: (> i 2)}) 'r) -- (at (select {r: w from: T where: (> i 2)}) 'r)
+(at (select {r: (lag l) from: T where: (> i 2)}) 'r) -- (at (select {r: w from: T where: (> i 2)}) 'r)
+(at (select {r: (reverse (lag l)) from: T where: (> i 2)}) 'r) -- (list 'q "x" [6] [3 4 5])
+(at (select {r: (reverse (lag i)) from: T where: (> i 2)}) 'r) -- [5 4 3 2]
+(at (select {r: (distinct (lag l)) from: T where: (> i 2)}) 'r) -- (list [3 4 5] [6] "x" 'q)
+(at (select {r: (reverse (lag l)) from: T by: k}) 'r) -- (at (select {r: (reverse w) from: T by: k}) 'r)
+(at (select {r: (nil? (lag l)) q: (sum i) from: T where: (> i 1) by: k}) 'r) -- (list [false] [false false] [false false])
+;; a helper that calls itself twice is no lag
+(at (select {r: (sum (+ i (fib i))) from: (take T 1) by: k}) 'r) -- [2]

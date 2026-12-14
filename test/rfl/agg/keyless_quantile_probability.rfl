@@ -109,18 +109,21 @@
 ;; No rows, an empty table or a where: that keeps none: no row for the
 ;; probability to be wrong about, so the answer is dev's, as for a literal
 ;; (one row, [0Nf], #1614), and by: gives no groups.  A probability that reads no
-;; column is still evaluated: an error in evaluating it is the select's.
+;; column is still evaluated: an error in evaluating it is the select's.  A
+;; column probability raises the type error it raises over rows, keyless and
+;; under by: (#2052).
 (set E981 (select {from: Q2981 where: (> s 99)}))
 (at (select {q: (quantile s 0.25) from: E981}) 'q) -- [0Nf]
 (at (select {q: (quantile s (first t)) from: E981}) 'q) -- [0Nf]
-(at (select {q: (quantile s t) from: E981}) 'q) -- [0Nf]
+(at (select {q: (quantile s t) from: E981}) 'q) !- type
 (at (select {q: (quantile s 1.25) from: E981}) 'q) -- [0Nf]
 (at (select {q: (quantile s 0Nf) from: E981}) 'q) -- [0Nf]
 (at (select {q: (quantile s (HV981 5)) from: E981}) 'q) -- [0Nf]
 (at (select {p: (percentile s 125) from: E981}) 'p) -- [0Nf]
 ((fn [t] (at (select {q: (quantile s t) from: E981}) 'q)) 1.5) -- [0Nf]
 (at (select {q: (quantile s (first t)) c: (count s) from: E981}) 'q) -- [0Nf]
-(count (select {q: (quantile s t) from: E981 by: t})) -- 0
+(select {q: (quantile s t) from: E981 by: t}) !- type
+(select {q: (quantile s t) from: Q2981 by: t}) !- type
 (count (select {q: (quantile s 1.25) from: E981 by: t})) -- 0
 (at (select {q: (quantile s (+ P981 'a)) from: E981}) 'q) !- type
 (at (select {q: (quantile s 0.25) from: Q2981 where: false}) 'q) -- [0Nf]

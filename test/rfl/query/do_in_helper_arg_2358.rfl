@@ -1,0 +1,70 @@
+;; #2358: under by:, a do in a pure helper's argument whose let reads a
+;; running call, a whole-column verb or a helper call is each group's
+;; direct call, as the same do in a builtin's argument is
+(set T (table [g s v w] (list [1 2 1 2 1 2 2 1] ['a 'b 'a 'a 'b 'b 'a 'b] [1 2 3 4 5 6 7 8] [10 20 30 40 50 60 70 80])))
+(set h (fn [x] (* x 2)))
+(set f (fn [x] (sum x)))
+;; group 1 is v [1 3 5 8], group 2 [2 4 6 7]
+(at (select {r: (h (do (let c (sums v)) c)) from: T by: g}) 'r) -- (list [2 8 18 34] [4 12 24 38])
+(at (select {r: (h (do (let c (sums v)) (- c v))) from: T by: g}) 'r) -- (list [0 2 8 18] [0 4 12 24])
+(at (select {r: (h (do (let c (reverse v)) c)) from: T by: g}) 'r) -- (list [16 10 6 2] [14 12 8 4])
+(at (select {r: (h (do (let c (reverse v)) (if (> v 2) c 0))) from: T by: g}) 'r) -- (list [0 10 6 2] [0 12 8 4])
+(at (select {r: (h (do (let c (f v)) (- c v))) from: T by: g}) 'r) -- (list [32 28 24 18] [34 30 26 24])
+(at (select {r: (h (do (let c (f v)) (if (> v 2) c 0))) from: T by: g}) 'r) -- (list [0 34 34 34] [0 38 38 38])
+;; as the same do in a builtin's argument, by two keys and with where:
+(at (select {r: (h (do (let c (reverse v)) c)) from: T by: [g s]}) 'r) -- (at (select {r: (* (do (let c (reverse v)) c) 2) from: T by: [g s]}) 'r)
+(at (select {r: (h (do (let c (sums v)) c)) from: T where: (> v 1) by: g}) 'r) -- (at (select {r: (* (do (let c (sums v)) c) 2) from: T where: (> v 1) by: g}) 'r)
+;; a running call around a do binding a group's value runs over the group's rows
+(at (select {r: (sums (do (let c (sum v)) (if (> v 2) c 0))) from: T by: g}) 'r) -- (list [0 17 34 51] [0 19 38 57])
+;; an aggregate of a helper's call holding a do written in elsewhere
+(at (update {r: (sum (h (do (let c (sum v)) c))) from: T by: g}) 'r) -- [34 38 34 38 34 38 38 34]
+;; unchanged: no by:, and a do of no group's value
+(at (select {r: (h (do (let c (* v 2)) c)) from: T}) 'r) -- [4 8 12 16 20 24 28 32]
+(at (select {r: (h (do (let c (* v 2)) c)) from: T by: g}) 'r) -- (list [4 12 20 32] [8 16 24 28])
+;; an aggregate of a helper's call holding a do whose let reads a
+;; whole-column verb and whose last form aggregates: as the builtin twin,
+;; an aggregate of an aggregate of the group, also in update with where:
+(select {r: (sum (h (do (let c (reverse v)) (sum c)))) from: T by: g}) !- domain
+(select {r: (sum (* (do (let c (reverse v)) (sum c)) 2)) from: T by: g}) !- domain
+(select {r: (sum (h (do (let c (reverse v)) (first c)))) from: T by: g}) !- domain
+(update {r: (sum (h (do (let c (reverse v)) (sum c)))) from: T where: (> v 1) by: g}) !- domain
+(update {r: (sum (h (do (let c (reverse v)) (first c)))) from: T where: (> v 1) by: g}) !- domain
+(select {r: (sum (h (do (let c (reverse v)) (sum c)))) from: T where: (> v 99) by: g}) !- domain
+;; over a where: keeping no row, an aggregate of a helper's call holding
+;; such a do is the typed empty column its aggregate gives, as before
+(type (at (select {r: (sum (h (do (let c (sums v)) c))) from: T where: (> v 99) by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (h (do (let c (sums v)) (- c v)))) from: T where: (> v 99) by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (h (do (let c (sums v)) (if (> v 2) c 0)))) from: T where: (> v 99) by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (h (do (let c (reverse v)) c))) from: T where: (> v 99) by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (h (do (let c (reverse v)) (- c v)))) from: T where: (> v 99) by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (h (do (let c (reverse v)) (if (> v 2) c 0)))) from: T where: (> v 99) by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (h (do (let c (f v)) (- c v)))) from: T where: (> v 99) by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (h (do (let c (f v)) (if (> v 2) c 0)))) from: T where: (> v 99) by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (h (do (let c (deltas v)) c))) from: T where: (> v 99) by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (h (do (let c (deltas v)) (- c v)))) from: T where: (> v 99) by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (h (do (let c (deltas v)) (if (> v 2) c 0)))) from: T where: (> v 99) by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (h (do (let c (prior + v)) c))) from: T where: (> v 99) by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (h (do (let c (prior + v)) (- c v)))) from: T where: (> v 99) by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (h (do (let c (prior + v)) (if (> v 2) c 0)))) from: T where: (> v 99) by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (h (do (let c (h v)) c))) from: T where: (> v 99) by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (h (do (let c (h v)) (- c v)))) from: T where: (> v 99) by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (h (do (let c (h v)) (if (> v 2) c 0)))) from: T where: (> v 99) by: g}) 'r)) -- 'I64
+(at (select {r: (sum (h (do (let c (sums v)) c))) from: T where: (> v 99) by: [g s]}) 'r) -- (take [0] 0)
+;; and so is one each group already evaluated: the direct call's type
+(type (at (select {r: (sum (h (do (let c (sum v)) (- c v)))) from: T where: (> v 99) by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (h (do (let c (sum v)) (if (> v 2) c 0)))) from: T where: (> v 99) by: g}) 'r)) -- 'I64
+;; over no rows, such outputs take the typed empty of their aggregate,
+;; the builtin twin's type: over a where: keeping none and an empty table
+(set E (take T 0))
+(type (at (select {r: (sum (h (do (let c (- v (avg v))) c))) from: T where: (> v 99) by: g}) 'r)) -- 'F64
+(type (at (select {r: (sum (h (do (let c (- v (avg v))) c))) from: E by: g}) 'r)) -- 'F64
+(type (at (select {r: (sum (h (do (let c (- v (avg v))) (- c v)))) from: T where: (> v 99) by: g}) 'r)) -- 'F64
+(type (at (select {r: (sum (h (do (let c (- v (avg v))) (- c v)))) from: E by: g}) 'r)) -- 'F64
+(type (at (select {r: (sum (h (do (let c (- v (avg v))) (if (> v 2) c 0)))) from: T where: (> v 99) by: g}) 'r)) -- 'F64
+(type (at (select {r: (sum (h (do (let c (- v (avg v))) (if (> v 2) c 0)))) from: E by: g}) 'r)) -- 'F64
+(type (at (select {r: (sum (h (do (let c (max w)) (- c v)))) from: T where: (> v 99) by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (h (do (let c (max w)) (- c v)))) from: E by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (h (do (let c (max w)) (if (> v 2) c 0)))) from: T where: (> v 99) by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (h (do (let c (max w)) (if (> v 2) c 0)))) from: E by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (h (do (let c (prior + v)) (if (> v 2) c 0)))) from: E by: g}) 'r)) -- 'I64
+(type (at (select {r: (sum (* (do (let c (- v (avg v))) c) 2)) from: E by: g}) 'r)) -- 'F64

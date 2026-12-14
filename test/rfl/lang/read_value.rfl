@@ -113,8 +113,17 @@
 (type (key (rt (dict (as 'I64 []) (as 'I64 []))))) -- 'I64
 (count (rt (dict (as 'SYM []) (list)))) -- 0
 
-;; Dictionary and table order, duplicates and column kinds are preserved.
-(key (rt (dict ['b 'a 'b] [1 2 3]))) -- ['b 'a 'b]
+;; Dictionary and table order and column kinds are preserved; a dict holds
+;; each key once (#2607).
+(key (rt (dict ['b 'a 'c] [1 2 3]))) -- ['b 'a 'c]
+(dict ['b 'a 'b] [1 2 3]) !- domain
+(try (read-value "(dict ['b 'a 'b] [1 2 3])") (fn [e] (at e 'msg))) -- "read-value: duplicate key `b`"
+(try (read-value "{a:1 a:2}") (fn [e] (at e 'msg))) -- "read-value: duplicate key `a`"
+(try (read-value "(dict [1 1] [1 2])") (fn [e] (at e 'msg))) -- "read-value: duplicate key 1"
+(try (read-value "(table [a a] (list [1] [2]))") (fn [e] (at e 'msg))) -- "read-value: duplicate column name `a`"
+(try (read-value "(list 1 {x: {b:1 b:2}})") (fn [e] (at e 'msg))) -- "read-value: duplicate key `b`"
+(try (read-value "(table [a] (list (list {c:1 c:2})))") (fn [e] (at e 'msg))) -- "read-value: duplicate key `c`"
+(read-value "{a:1 b:{c:2}}") -- {a:1 b:{c:2}}
 (same (rt (table [a b] (list [1 2] ["x" "y"]))) (table [a b] (list [1 2] ["x" "y"]))) -- true
 (type (rt (table [a] (list [1])))) -- 'TABLE
 (count (rt (table [a b] (list [1 2 3] [4 5 6])))) -- 3

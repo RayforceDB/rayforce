@@ -1,0 +1,117 @@
+;; Under by:, an output whose groups give atoms of one type is the typed
+;; column of that type, decided from the values whatever spelling gave
+;; them and whatever stands beside it, where a computed one was a LIST of
+;; the atoms (#2163).  A LIST of atoms prints as the typed column does, so
+;; each check reads the column's type beside its value (tv).
+(set t (table [k x] (list [1 1 2 2 2 3] [1 2 3 4 5 6])))
+(set K7 7)
+(set K [7 8])
+(set c 0)
+(set h7 (fn [] 7))
+(set hid (fn [n] n))
+(set hf (fn [v] (first v)))
+(set he (fn [n] (set c (+ c 1)) n))
+(set tv (fn [v] (list (type v) v)))
+(+ 3 4) -- 7
+(tv [7 7 7]) -- (list 'I64 [7 7 7])
+
+;; the spellings of 7, alone: I64 each
+(tv (at (select {r: 7 from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: (+ 3 4) from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: (at K 0) from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: (do 7) from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: (neg -7) from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: (hid 7) from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: (+ K7 0) from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: K7 from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: (h7) from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: ((fn [] 7)) from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: (do (let y 7) y) from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+;; beside an aggregate
+(tv (at (select {r: 7 s: (sum x) from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: (+ 3 4) s: (sum x) from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: K7 s: (sum x) from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: (h7) s: (sum x) from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: (+ 3 4) s: (first x) from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+;; beside a column, a call that reads one, and a name
+(tv (at (select {r: 7 y: x from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: (+ 3 4) y: x from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: K7 y: x from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: (h7) y: x from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: (+ 3 4) y: (+ x 1) from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: 7 q: K7 from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: (+ 3 4) q: K7 from: t by: k}) 'q)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: (do (let y 7) y) q: K7 from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+;; values that differ per group
+(tv (at (select {r: (hf x) from: t by: k}) 'r)) -- (list 'I64 [1 3 6])
+(tv (at (select {r: (at x 0) y: x from: t by: k}) 'r)) -- (list 'I64 [1 3 6])
+
+;; strings, some too long to be held in the cell, symbols and GUIDs that
+;; differ per group
+(set u (table [k s y g] (list [1 1 2 2 3] ["a" "b" "a string longer than a cell" "d" ""] ['p 'q 'r 's 't] (guid 5))))
+(set hs (fn [v] (first v)))
+(tv (at (select {r: (hs s) q: s from: u by: k}) 'r)) -- (list 'STR ["a" "a string longer than a cell" ""])
+(tv (at (select {r: (at s 0) q: s from: u by: k}) 'r)) -- (list 'STR ["a" "a string longer than a cell" ""])
+(tv (at (select {r: (hs y) q: s from: u by: k}) 'r)) -- (list 'SYM ['p 'r 't])
+(tv (at (select {r: (at g 0) q: s from: u by: k}) 'r)) -- (list 'GUID (at (at u 'g) [0 2 4]))
+
+;; other types, nulls among them
+(tv (at (select {r: (+ 1.5 7) from: t by: k}) 'r)) -- (list 'F64 [8.5 8.5 8.5])
+(tv (at (select {r: (> 2 1) from: t by: k}) 'r)) -- (list 'B8 [true true true])
+(tv (at (select {r: (concat "a" "b") from: t by: k}) 'r)) -- (list 'STR ["ab" "ab" "ab"])
+(tv (at (select {r: (at ['p 'q] 0) from: t by: k}) 'r)) -- (list 'SYM ['p 'p 'p])
+(tv (at (select {r: (+ 2024.01.01 1) from: t by: k}) 'r)) -- (list 'DATE [2024.01.02 2024.01.02 2024.01.02])
+(tv (at (select {r: (as 'I32 5) from: t by: k}) 'r)) -- (list 'I32 (as 'I32 [5 5 5]))
+(tv (at (select {r: (+ 0Nl 1) from: t by: k}) 'r)) -- (list 'I64 [0Nl 0Nl 0Nl])
+(nil? (at (at (select {r: (+ 0Nl 1) from: t by: k}) 'r) 0)) -- true
+(type (at (select {r: (first (guid 1)) from: t by: k}) 'r)) -- 'GUID
+
+;; other keys, a where:, a sort and a take
+(tv (at (select {r: (+ 3 4) from: t by: {g: k}}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: (+ 3 4) from: t by: (% x 2)}) 'r)) -- (list 'I64 [7 7])
+(tv (at (select {r: (+ 3 4) from: t by: [k x]}) 'r)) -- (list 'I64 [7 7 7 7 7 7])
+(tv (at (select {r: K7 from: t where: (> x 2) by: k}) 'r)) -- (list 'I64 [7 7])
+(set R (select {r: (+ 3 4) c: (count x) from: t by: k desc: c take: 2}))
+R -- (table [k r c] (list [2 1] [7 7] [3 2]))
+(tv (at R 'r)) -- (list 'I64 [7 7])
+((fn [p] (tv (at (select {r: (+ p 1) from: t by: k}) 'r))) 6) -- (list 'I64 [7 7 7])
+;; a helper with an effect runs as before
+(set c 0)
+(tv (at (select {r: (he 7) from: t by: k}) 'r)) -- (list 'I64 [7 7 7])
+c -- 1
+
+;; as before: no group keeps a computed output's LIST and a literal's typed
+;; column (#2011); groups of unrelated types keep the LIST; numbers widen
+;; as on dev; a value that is no atom is each group's cell; update by:
+(tv (at (select {r: (+ 3 4) from: (take t 0) by: k}) 'r)) -- (list 'LIST (list))
+(tv (at (select {r: K7 from: t where: (> x 9) by: k}) 'r)) -- (list 'LIST (list))
+(tv (at (select {r: 7 from: (take t 0) by: k}) 'r)) -- (list 'I64 (as 'I64 []))
+(tv (at (select {r: (if (== (first k) 1) 'a "b") from: t by: k}) 'r)) -- (list 'LIST (list 'a "b" "b"))
+(tv (at (select {r: (if (== (first k) 1) 1 1.5) from: t by: k}) 'r)) -- (list 'F64 [1.0 1.5 1.5])
+(tv (at (select {r: (til 2) from: t by: k}) 'r)) -- (list 'LIST (list [0 1] [0 1] [0 1]))
+(tv (at (select {r: (take x 1) from: t by: k}) 'r)) -- (list 'LIST (list [1] [3] [6]))
+(tv (at (update {r: (+ 3 4) from: t by: k}) 'r)) -- (list 'I64 [7 7 7 7 7 7])
+(tv (at (select {r: (sum x) from: t by: k}) 'k)) -- (list 'I64 [1 2 3])
+;; a key that is a LIST stays one, projected as itself or not
+(set w (select {from: (table [l x] (list (list [0] "b" "b" "c") [1 2 3 4])) where: (> x 1)}))
+(tv (at (select {n: (count x) from: w by: l}) 'l)) -- (list 'LIST (list "b" "c"))
+(tv (at (select {l: l n: (count x) from: w by: l}) 'l)) -- (list 'LIST (list "b" "c"))
+(tv (at (select {q: q n: (count x) from: w by: {q: l}}) 'q)) -- (list 'LIST (list "b" "c"))
+(tv (at (select {m: (first l) l: l from: w by: [l]}) 'l)) -- (list 'LIST (list "b" "c"))
+;; update by: is untouched: beside an aggregate, a global LIST as long as the
+;; groups but not as a group's rows is the length error (#2137), where the
+;; select gives a typed column; a global vector is as before too
+(set lL (list 10 20 30))
+(set kL [10 20 30])
+(set u3 (table [g v] (list [1 1 2 2 3 3] [1 2 3 4 5 6])))
+(update {r: (+ (sum v) lL) from: u3 by: g}) !- length
+(update {r: (+ lL (count v)) from: u3 by: g}) !- length
+(update {v: (+ (sum v) lL) from: u3 by: g}) !- type
+(tv (at (select {r: (+ (sum v) lL) from: u3 by: g}) 'r)) -- (list 'I64 [13 27 41])
+(at (update {r: (+ (sum v) kL) from: u3 by: g}) 'r) -- [13 13 27 27 41 41]
+(update {r: (+ (sum v) kL) from: (take u3 4) by: g}) !- length
+;; a B8 or U8 null, which a vector of its type cannot hold, stays a LIST cell
+(set nl (fn [v] (list (type v) (map nil? v))))
+(nl (at (select {r: (at [true] 5) y: x from: t by: k}) 'r)) -- (list 'LIST [true true true])
+(nl (at (select {r: (at (as 'U8 [1]) 5) y: x from: t by: k}) 'r)) -- (list 'LIST [true true true])
+(tv (at (select {r: (at [true] 0) y: x from: t by: k}) 'r)) -- (list 'B8 [true true true])

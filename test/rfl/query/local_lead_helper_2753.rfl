@@ -1,0 +1,48 @@
+;; a parameter or a let holding a helper with statements before its value
+;; answers as the helper's own name in a query: written in place, its
+;; statements run once (#2753)
+(set t (table [v] (list [1 2 3])))
+(set h (fn [x] 1 (concat x 9)))
+(at (select {r: (h v) from: t}) 'r) -- [1 2 3 9]
+((fn [L] (at (select {r: (L v) from: t}) 'r)) h) -- [1 2 3 9]
+(do (let L h) (at (select {r: (L v) from: t}) 'r)) -- [1 2 3 9]
+((fn [L] (at (select {r: (L v) from: t where: (> v 1)}) 'r)) h) -- [2 3 9]
+((fn [L] (select {a: v r: (L v) from: t})) h) !- length
+;; an effect in the statements runs once, as through the own name
+(set n 0)
+(set e (fn [x] (set n (+ n 1)) (+ x 1)))
+((fn [L] (at (select {r: (L v) from: t}) 'r)) e) -- [2 3 4]
+n -- 1
+(set n 0)
+(do (let L e) (at (update {r: (L v) from: t}) 'r)) -- [2 3 4]
+n -- 1
+;; beside an aggregate a value that reads no row is one value
+(set n 0)
+((fn [L] (at (select {r: (L 5) s: (sum v) from: t}) 'r)) e) -- [6]
+n -- 1
+;; a vector of another length is the length error the own name raises
+(set U [10 20])
+(set hu (fn [x] 0 (+ x U)))
+(select {r: (hu v) from: t}) !- length
+((fn [L] (select {r: (L v) from: t})) hu) !- length
+;; whatever else the frame binds
+(do (let A1 1) (let L (fn [x] 1 (concat x 9))) (at (select {r: (L v) from: t}) 'r)) -- [1 2 3 9]
+((fn [A1 L] (at (select {r: (L v) from: t}) 'r)) 1 h) -- [1 2 3 9]
+;; called inside a lambda written in the query, such a local is that
+;; helper too, the lambda read over the whole column as with the own name
+;; (#2755)
+(set gZ (fn [z] 0 (sum z)))
+((fn [] (let g (fn [z] 0 (sum z))) (at (select {r: ((fn [x] (- x (g x))) v) from: t}) 'r))) -- [-5 -4 -3]
+((fn [g] (at (select {r: ((fn [x] (- x (g x))) v) from: t}) 'r)) gZ) -- (at (select {r: ((fn [x] (- x (gZ x))) v) from: t}) 'r)
+(do (let A1 1) (let g gZ) (at (select {r: ((fn [x y] (+ y (g x))) v 1) from: t}) 'r)) -- [7]
+;; the do and let it is written with are the builtins, whatever a local or a
+;; global of those names holds
+(set hl (fn [x] (let y 2) (+ x y)))
+((fn [do L] (at (select {r: (L v) from: t}) 'r)) (fn [a b] 77) h) -- [1 2 3 9]
+(do (let do (fn [a b] 77)) (let L h) (at (select {r: (L v) from: t}) 'r)) -- [1 2 3 9]
+(do (let do (fn [a b] 77)) (at (select {r: (h v) from: t}) 'r)) -- [1 2 3 9]
+((fn [let L] (at (select {r: (L v) from: t}) 'r)) (fn [a b] 77) hl) -- [3 4 5]
+;; a local of a compiled function named like a builtin the helper's body
+;; calls, which the query does not name, is not in its window: the helper
+;; answers as its own name (#2757)
+((fn [concat L] (at (select {r: (L v) from: t}) 'r)) (fn [a b] 77) h) -- [1 2 3 9]

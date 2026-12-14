@@ -25,6 +25,7 @@
 
 #include <stdatomic.h>
 #include "lang/format.h"
+#include "table/dict.h"
 #include "lang/internal.h"
 #include "lang/env.h"
 #include "ops/ops.h"
@@ -33,7 +34,9 @@
 #include "ops/idxop.h"
 #include "ops/linkop.h"
 #include "table/sym.h"
+#include "table/dict.h"        /* ray_dict_upsert_sole: alter set on a sole dict */
 #include "mem/heap.h"
+#include "mem/cow.h"         /* ray_rc_sync: alter writes a sole target in place only single-threaded */
 #include <stdio.h>
 #include <inttypes.h>
 
@@ -266,7 +269,7 @@ ray_t* pivot_col_names(ray_t* pcol, int64_t* rows, int64_t n, ray_t* tbl) {
         if (own && RAY_IS_ERR(own)) err = own;
         else {
             ids[j] = ray_sym_intern(t, tl);
-            if (ids[j] < 0) err = ray_error("oom", NULL);
+            if (ids[j] < 0) err = ray_sym_intern_error(t, tl);
             if (own) ray_release(own);
         }
         if (al) ray_release(a);
@@ -671,25 +674,7 @@ static ray_t* pivot_fn_impl(ray_t* tbl, ray_t* index_arg, ray_t* pivot_col_name,
     if (dag_ok) {
         ray_graph_t* g = ray_graph_new(tbl);
         if (!g) { scratch_free(ic_hdr); return ray_error("oom", NULL); }
-        /* Same user-length hazard as idx_syms/icols above: heap-carve.
-         *
-         * SECOND, independent hazard uncovered by lifting the index-count
-         * cap: ray_scan() appends a node to `g`, which grows g->nodes via
-         * realloc once node_count crosses node_cap (GRAPH_INIT_CAP=4096,
-         * doubling) — moving the whole array.  Any ray_op_t* returned by an
-         * EARLIER ray_scan() call in the loop below is a pointer into the
-         * OLD (now freed) g->nodes block once a LATER call in the same
-         * loop crosses that boundary — exactly the hazard op_node's own
-         * contract warns about ("never store [a node pointer] across a
-         * node allocation; re-resolve from the id instead").  n_idx used
-         * to be capped well under 4096, so this was unreachable; a 5000+
-         * duplicated-index pivot now reaches it and segfaults inside
-         * exec_group on a garbage node id read through the stale pointer.
-         * Fix: collect each scan's stable ->id through every ray_scan call
-         * in this block, and only resolve id -> pointer in ONE pass after
-         * the LAST scan call (v_op below) — that resolve reads the FINAL
-         * g->nodes block, and nothing after it grows the graph again
-         * before ray_pivot_op consumes the pointers. */
+        /* Same user-length hazard as idx_syms/icols above: heap-carve. */
         ray_t* iids_hdr = NULL;
         ray_op_t** idx_ops = (ray_op_t**)scratch_alloc(&iids_hdr,
                 (size_t)vla_idx * (sizeof(ray_op_t*) + sizeof(uint32_t)));
@@ -708,9 +693,6 @@ static ray_t* pivot_fn_impl(ray_t* tbl, ray_t* index_arg, ray_t* pivot_col_name,
         ray_t* vs = ray_sym_str(value_col_name->i64);
         ray_op_t* v_op = (vs && p_scan) ? ray_scan(g, ray_str_ptr(vs)) : NULL;
         if (v_op) {
-            /* Resolve now: v_op (the LAST scan call above) is still fresh;
-             * idx_ops/p_op must be re-read from their ids (see comment
-             * above — their own earlier pointers may already be stale). */
             for (int64_t i = 0; i < n_idx; i++) idx_ops[i] = op_node(g, idx_ids[i]);
             ray_op_t* p_op = op_node(g, p_id);
             ray_op_t* root = ray_pivot_op(g, idx_ops, (uint32_t)n_idx, p_op, v_op, agg_op);
@@ -735,11 +717,7 @@ static ray_t* pivot_fn_impl(ray_t* tbl, ray_t* index_arg, ray_t* pivot_col_name,
     if (!g) { scratch_free(ic_hdr); return ray_error("oom", NULL); }
 
     uint32_t n_keys = (uint32_t)n_idx + 1;
-    /* Same two hazards as the DAG fast path above (user-length heap-carve
-     * + stale ray_op_t* across a reallocating ray_scan loop): collect ids
-     * through every scan call, resolve to pointers in one pass right
-     * before ray_group — val_scan below is the LAST scan call in this
-     * function, so it stays fresh without needing the id round-trip. */
+    /* user-length, as idx_syms above: heap-carve */
     ray_t* kids_hdr = NULL;
     ray_op_t** key_ops = (ray_op_t**)scratch_alloc(&kids_hdr,
             (size_t)n_keys * (sizeof(ray_op_t*) + sizeof(uint32_t)));
@@ -760,14 +738,14 @@ static ray_t* pivot_fn_impl(ray_t* tbl, ray_t* index_arg, ray_t* pivot_col_name,
     /* Value column scan for COUNT (just need a column ref for group) */
     ray_t* vs = ray_sym_str(value_col_name->i64);
     ray_op_t* val_scan = (vs && ok) ? ray_scan(g, ray_str_ptr(vs)) : NULL;
-    if (!val_scan) { scratch_free(kids_hdr); ray_graph_free(g); scratch_free(ic_hdr); return ray_error("domain", "pivot: failed to build DAG"); }
+    if (!val_scan) { scratch_free(kids_hdr); scratch_free(ic_hdr); return ray_graph_free_err(g, "domain", "pivot: failed to build DAG"); }
     for (uint32_t i = 0; i < n_keys; i++) key_ops[i] = op_node(g, key_ids[i]);
 
     uint16_t grp_agg_ops[1] = { OP_COUNT };
     ray_op_t* grp_agg_ins[1] = { val_scan };
     ray_op_t* grp_root = ray_group(g, key_ops, n_keys, grp_agg_ops, grp_agg_ins, 1);
     scratch_free(kids_hdr);
-    if (!grp_root) { ray_graph_free(g); scratch_free(ic_hdr); return ray_error("oom", NULL); }
+    if (!grp_root) { scratch_free(ic_hdr); return ray_graph_free_err(g, "oom", NULL); }
 
     ray_t* grouped = ray_execute(g, grp_root);
     ray_graph_free(g);
@@ -1296,6 +1274,8 @@ ray_t* ray_xcol_fn(ray_t* tbl, ray_t* names) {
         return ray_error("length", "xcol: expected %lld names, got %lld",
                          (long long)ncols, (long long)n);
     }
+    err = ray_names_check(syms, n, "xcol");
+    if (err) { ray_free_raw(syms); return err; }
 
     ray_t* out = ray_table_new(ncols);
     if (!out || RAY_IS_ERR(out)) { ray_free_raw(syms); return out ? out : ray_error("oom", NULL); }
@@ -1321,6 +1301,8 @@ ray_t* ray_xcols_fn(ray_t* tbl, ray_t* cols) {
     int64_t n = 0;
     ray_t* err = table_sym_arg(cols, "xcols", &syms, &n);
     if (err) return err;
+    err = ray_names_check(syms, n, "xcols");
+    if (err) { ray_free_raw(syms); return err; }
 
     ray_t* out = ray_table_new(n);
     if (!out || RAY_IS_ERR(out)) { ray_free_raw(syms); return out ? out : ray_error("oom", NULL); }
@@ -1349,6 +1331,8 @@ ray_t* ray_xkey_fn(ray_t* tbl, ray_t* keys_arg) {
     ray_t* err = table_sym_arg(keys_arg, "xkey", &key_syms, &nkeys);
     if (err) return err;
     if (nkeys <= 0) { ray_free_raw(key_syms); return ray_error("domain", "xkey: at least one key column is required"); }
+    err = ray_names_check(key_syms, nkeys, "xkey");
+    if (err) { ray_free_raw(key_syms); return err; }
 
     ray_t** key_cols = (ray_t**)ray_alloc_raw((size_t)nkeys * sizeof(ray_t*));
     if (!key_cols) { ray_free_raw(key_syms); return ray_error("oom", NULL); }
@@ -1463,6 +1447,37 @@ ray_t* ray_xkey_fn(ray_t* tbl, ray_t* keys_arg) {
     }
 
     ray_free_raw(ht);
+
+    /* One plain typed key column is the dict's keys as it is, a typed
+     * vector: a scalar lookup compares values of one type (or probes an
+     * index the column carries), and `at` with a vector of keys resolves
+     * them in one `find`.  A LIST of boxed cells was searched by atom_eq
+     * over every key per lookup.  A SYM column over a symbol file gives its
+     * keys as the runtime ids the boxed cells above carry, the ids a
+     * lookup's symbols have.  Composite and LIST keys stay boxed. */
+    if (nkeys == 1 && ray_is_vec(key_cols[0])) {
+        ray_t* kc = key_cols[0];
+        ray_t* tk;
+        if (kc->type == RAY_SYM && ray_sym_vec_domain(kc) != ray_sym_runtime_domain()) {
+            tk = ray_sym_vec_new(RAY_SYM_W64, nrows);
+            if (!tk || RAY_IS_ERR(tk)) {
+                ray_release(keys); ray_release(vals);
+                ray_free_raw(key_cols); ray_free_raw(key_syms);
+                return tk ? tk : ray_error("oom", NULL);
+            }
+            tk->len = nrows;
+            ray_t** cells = (ray_t**)ray_data(keys);
+            int64_t* ids = (int64_t*)ray_data(tk);
+            for (int64_t r = 0; r < nrows; r++)
+                ids[r] = RAY_ATOM_IS_NULL(cells[r]) ? 0 : cells[r]->i64;
+        } else {
+            ray_retain(kc);
+            tk = kc;
+        }
+        ray_release(keys);
+        keys = tk;
+    }
+
     ray_free_raw(key_cols);
     ray_free_raw(key_syms);
     return ray_dict_new(keys, vals);
@@ -1594,39 +1609,64 @@ ray_t* ray_xgroup_fn(ray_t* tbl, ray_t* keys_arg) {
 
     ray_free_raw(ht);
 
+    /* Row ids by group in one counting pass: `counts` becomes each group's
+     * start in `order`, the rows are scattered in table order, and each
+     * group's ids are then one contiguous run.  Scanning every row once per
+     * group made this rows × groups. */
+    int64_t* order = NULL;
+    if (nrows > 0) {
+        order = (int64_t*)ray_alloc_raw((size_t)nrows * sizeof(int64_t));
+        if (!order) {
+            ray_release(keys);
+            ray_free_raw(gids);
+            ray_free_raw(counts);
+            ray_free_raw(key_cols);
+            ray_free_raw(key_syms);
+            return ray_error("oom", NULL);
+        }
+        int64_t run = 0;
+        for (int64_t i = 0; i < ngroups; i++) {
+            int64_t c = counts[i];
+            counts[i] = run;
+            run += c;
+        }
+        for (int64_t r = 0; r < nrows; r++)
+            order[counts[gids[r]]++] = r;
+    }
+    ray_free_raw(gids);
+    gids = NULL;
+
     ray_t* vals = ray_list_new(ngroups);
     if (!vals || RAY_IS_ERR(vals)) {
         ray_release(keys);
-        ray_free_raw(gids);
+        ray_free_raw(order);
         ray_free_raw(counts);
         ray_free_raw(key_cols);
         ray_free_raw(key_syms);
         return vals ? vals : ray_error("oom", NULL);
     }
     for (int64_t i = 0; i < ngroups; i++) {
-        ray_t* ridx = ray_vec_new(RAY_I64, counts[i]);
+        int64_t start = i > 0 ? counts[i - 1] : 0;
+        int64_t len = counts[i] - start;
+        ray_t* ridx = ray_vec_new(RAY_I64, len);
         if (!ridx || RAY_IS_ERR(ridx)) {
             ray_release(keys);
             ray_release(vals);
-            ray_free_raw(gids);
+            ray_free_raw(order);
             ray_free_raw(counts);
             ray_free_raw(key_cols);
             ray_free_raw(key_syms);
             return ridx ? ridx : ray_error("oom", NULL);
         }
-        int64_t* rid = (int64_t*)ray_data(ridx);
-        int64_t pos = 0;
-        for (int64_t r = 0; r < nrows; r++) {
-            if (gids[r] == i) rid[pos++] = r;
-        }
-        ridx->len = counts[i];
+        memcpy(ray_data(ridx), order + start, (size_t)len * sizeof(int64_t));
+        ridx->len = len;
 
         ray_t* slice = ray_at_fn(tbl, ridx);
         ray_release(ridx);
         if (!slice || RAY_IS_ERR(slice)) {
             ray_release(keys);
             ray_release(vals);
-            ray_free_raw(gids);
+            ray_free_raw(order);
             ray_free_raw(counts);
             ray_free_raw(key_cols);
             ray_free_raw(key_syms);
@@ -1637,7 +1677,7 @@ ray_t* ray_xgroup_fn(ray_t* tbl, ray_t* keys_arg) {
         if (!nvals_obj || RAY_IS_ERR(nvals_obj)) {
             ray_release(keys);
             ray_release(vals);
-            ray_free_raw(gids);
+            ray_free_raw(order);
             ray_free_raw(counts);
             ray_free_raw(key_cols);
             ray_free_raw(key_syms);
@@ -1646,7 +1686,7 @@ ray_t* ray_xgroup_fn(ray_t* tbl, ray_t* keys_arg) {
         vals = nvals_obj;
     }
 
-    ray_free_raw(gids);
+    ray_free_raw(order);
     ray_free_raw(counts);
     ray_free_raw(key_cols);
     ray_free_raw(key_syms);
@@ -1775,24 +1815,12 @@ ray_t* ray_alter_set_cow_fail(ray_t* original_var, ray_t* cow_result,
 }
 
 /* A FILE-domain SYM vector re-expressed in the runtime domain: a new W64
- * vector of runtime ids (they do not fit a narrow file width), nulls kept.
- * The file's vocabulary is interned on the first request for its lookup
- * table; the file itself is never written.  Borrows `v`. */
+ * vector of runtime ids (they do not fit a narrow file width), nulls kept
+ * (ray_sym_vec_runtime_copy: the vector's own strings interned, or the
+ * vocabulary's LUT when the vector covers most of it); the file itself is
+ * never written.  Borrows `v`. */
 static ray_t* alter_sym_to_runtime(ray_t* v) {
-    struct ray_sym_domain_s* dom = ray_sym_vec_domain(v);
-    const int64_t* lut = ray_sym_domain_runtime_lut(dom);
-    if (!lut) return ray_error("oom", NULL);
-    int64_t cnt = ray_sym_domain_count(dom);
-    ray_t* nv = ray_sym_vec_new(RAY_SYM_W64, v->len);
-    if (!nv || RAY_IS_ERR(nv)) return nv;
-    nv->len = v->len;
-    int64_t* out = (int64_t*)ray_data(nv);
-    for (int64_t r = 0; r < v->len; r++) {
-        int64_t p = ray_read_sym(ray_data(v), r, RAY_SYM, v->attrs);
-        out[r] = (p >= 0 && p < cnt) ? lut[p] : 0;
-    }
-    if (v->attrs & RAY_ATTR_HAS_NULLS) nv->attrs |= RAY_ATTR_HAS_NULLS;
-    return nv;
+    return ray_sym_vec_runtime_copy(v);
 }
 
 /* Store one cell for `alter ... set`.  A STR vector holds pool-backed cells
@@ -1820,10 +1848,11 @@ static ray_t* alter_store_cell(ray_t* var, int64_t i, ray_t* elem) {
          * file does not hold (or whose position does not fit the vector's
          * width); dropping that -1 lost the write without an error (#1494).
          * Move the vector to the runtime domain, as a dict upsert does for
-         * its keys, and write the symbol there. */
-        if (var->type == RAY_SYM && elem && elem->type == -RAY_SYM &&
-            ray_sym_vec_domain(var) != ray_sym_runtime_domain()) {
-            ray_t* rv = alter_sym_to_runtime(var);
+         * its keys, and write the symbol there.  A narrow runtime vector
+         * declines a symbol past its width: widened the same way. */
+        if (var->type == RAY_SYM && elem && elem->type == -RAY_SYM) {
+            ray_t* rv = ray_sym_vec_domain(var) != ray_sym_runtime_domain()
+                      ? alter_sym_to_runtime(var) : ray_sym_vec_runtime_copy(var);
             ray_release(var);
             if (!rv || RAY_IS_ERR(rv)) return rv ? rv : ray_error("oom", NULL);
             if (store_typed_elem(rv, i, elem) == 0) return rv;
@@ -1916,6 +1945,9 @@ static ray_t* alter_target(ray_t** args, int64_t n,
 ray_t* ray_alter_fn(ray_t** args, int64_t n) {
     bool via_callee = ray_env_mutator_callee_take();   /* before anything else runs */
     if (n < 3) return ray_error("domain", "alter: expects at least 3 arguments (var, op, ...), got %lld", (long long)n);
+    /* its target is a name given at run time: a narrow window binds every
+     * local first (#2757) */
+    ray_env_widen_windows();
     /* First arg: evaluate to get the symbol */
     ray_t* name_sym = ray_eval(args[0]);
     if (!name_sym || RAY_IS_ERR(name_sym)) return name_sym ? name_sym : ray_error("type", "alter: variable name argument evaluated to null");
@@ -1951,9 +1983,13 @@ static ray_t* alter_target(ray_t** args, int64_t n,
         /* (alter 'v set idx val) — idx can be scalar or vector of indices */
         ray_release(op_name);
         if (n < 4) { ray_release(name_sym); return ray_error("domain", "alter set: expects 4 arguments (var, set, idx, val), got %lld", (long long)n); }
+        /* a deferred operand (an aggregate of the target, say) is used as
+         * the value it stands for */
         ray_t* idx = ray_eval(args[2]);
+        if (ray_is_lazy(idx)) idx = ray_lazy_materialize(idx);
         if (!idx || RAY_IS_ERR(idx)) { ray_release(name_sym); return idx ? idx : ray_error("type", "alter set: index argument evaluated to null"); }
         ray_t* val = ray_eval(args[3]);
+        if (ray_is_lazy(val)) val = ray_lazy_materialize(val);
         if (!val || RAY_IS_ERR(val)) { ray_release(idx); ray_release(name_sym); return val ? val : ray_error("type", "alter set: value argument evaluated to null"); }
         /* A dict is addressed by key, not position: `idx` is a key atom or
          * a vector/list of keys, each written with ray_dict_upsert (an
@@ -1965,6 +2001,24 @@ static ray_t* alter_target(ray_t** args, int64_t n,
             int64_t nkeys = many ? ray_len(idx) : 1;
             bool pairwise = many && (ray_is_vec(val) || val->type == RAY_LIST) &&
                             ray_len(val) == nkeys;
+            /* One key into a dict held only by its binding (and the
+             * wrapper's pin): written into the dict itself.  Copying it
+             * made a loop of writes quadratic in the dict's size.  Decided
+             * after the operands ran; never under shared counts. */
+            if (!many && ray_is_atom(idx) && !ray_rc_sync &&
+                ray_env_target_sole(target, var, 1)) {
+                ray_t* err = ray_dict_upsert_sole(var, idx, val);
+                ray_release(idx); ray_release(val);
+                if (err) { ray_release(name_sym); return err; }
+                /* A dotted leaf written where it lies needs no rebind. */
+                ray_err_t bind_err = target->dotted ? RAY_OK
+                                   : ray_env_target_set(target, var);
+                if (bind_err != RAY_OK) {
+                    ray_release(name_sym);
+                    return ray_error(ray_err_code_str(bind_err), "alter: cannot publish target");
+                }
+                return name_sym;
+            }
             /* ray_dict_upsert consumes its dict and copies anything shared
              * before writing; the caller keeps its own reference to var. */
             ray_retain(var);
@@ -2016,6 +2070,33 @@ static ray_t* alter_target(ray_t** args, int64_t n,
         if (var->type == RAY_LIST) {
             int64_t vlen = ray_len(var);
             ray_t** elems = (ray_t**)ray_data(var);
+            /* A list held only by its binding (and the wrapper's pin) has
+             * its cells replaced where they lie: building a new list made a
+             * loop of writes quadratic in the list's length. */
+            if (!ray_rc_sync && ray_env_target_sole(target, var, 1)) {
+                if (!ray_int_key(idx) && !(ray_is_vec(idx) && ray_int_key_type(idx->type))) {
+                    int8_t it = idx->type;
+                    ray_release(idx); ray_release(val); ray_release(name_sym);
+                    return ray_error("type", "alter set: index must be an integer atom or an integer vector, got %s", ray_type_name(it));
+                }
+                int64_t nidx = ray_is_atom(idx) ? 1 : idx->len;
+                for (int64_t k = 0; k < nidx; k++) {
+                    int64_t i = ray_is_atom(idx) ? as_i64(idx)
+                              : read_col_i64(ray_data(idx), k, idx->type, idx->attrs);
+                    if (i < 0 || i >= vlen) continue;
+                    ray_retain(val);   /* before the cell's release, which may hold it */
+                    ray_release(elems[i]);
+                    elems[i] = val;
+                }
+                ray_release(idx); ray_release(val);
+                ray_err_t bind_err = target->dotted ? RAY_OK
+                                   : ray_env_target_set(target, var);
+                if (bind_err != RAY_OK) {
+                    ray_release(name_sym);
+                    return ray_error(ray_err_code_str(bind_err), "alter: cannot publish target");
+                }
+                return name_sym;
+            }
             ray_t* new_list = ray_alloc(vlen * sizeof(ray_t*));
             if (!new_list) { ray_release(idx); ray_release(val); ray_release(name_sym); return ray_error("oom", NULL); }
             new_list->type = RAY_LIST;
@@ -2185,11 +2266,24 @@ static ray_t* alter_target(ray_t** args, int64_t n,
         ray_release(op_name);
         if (n < 3) { ray_release(name_sym); return ray_error("arity", "alter concat: expects 3 arguments (var, concat, val), got %lld", (long long)n); }
         ray_t* val = ray_eval(args[2]);
+        if (ray_is_lazy(val)) val = ray_lazy_materialize(val);   /* the value it stands for */
         if (!val || RAY_IS_ERR(val)) { ray_release(name_sym); return val ? val : ray_error("type", "alter concat: value argument evaluated to null"); }
-        ray_t* new_vec = ray_concat_fn(var, val);
+        /* A target held only by its binding (and the wrapper's pin) takes
+         * the append in place; ray_append_sole answers holding the
+         * reference retained here, so the wrapper's pin stays its own. */
+        ray_t* new_vec = NULL;
+        if (ray_env_target_sole(target, var, 1)) {
+            ray_retain(var);
+            new_vec = ray_append_sole(var, val, true);
+            if (!new_vec || RAY_IS_ERR(new_vec)) ray_release(var);
+        }
+        bool in_place = new_vec == var;
+        if (!new_vec) new_vec = ray_concat_fn(var, val);
         ray_release(val);
         if (!new_vec || RAY_IS_ERR(new_vec)) { ray_release(name_sym); return new_vec ? new_vec : ray_error("oom", NULL); }
-        ray_err_t bind_err = ray_env_target_set(target, new_vec);
+        /* A dotted leaf written where it lies needs no rebind (as for set). */
+        ray_err_t bind_err = in_place && target->dotted ? RAY_OK
+                           : ray_env_target_set(target, new_vec);
         ray_release(new_vec);
         if (bind_err != RAY_OK) {
             ray_release(name_sym);
@@ -2203,6 +2297,7 @@ static ray_t* alter_target(ray_t** args, int64_t n,
         ray_release(op_name);
         if (n < 3) { ray_release(name_sym); return ray_error("arity", "alter remove: expects 3 arguments (var, remove, idx), got %lld", (long long)n); }
         ray_t* idx = ray_eval(args[2]);
+        if (ray_is_lazy(idx)) idx = ray_lazy_materialize(idx);   /* the value it stands for */
         if (!idx || RAY_IS_ERR(idx)) { ray_release(name_sym); return idx ? idx : ray_error("type", "alter remove: index argument evaluated to null"); }
 
         if (!var || var->type != RAY_LIST) {
@@ -2445,12 +2540,12 @@ ray_t* ray_table_distinct_fn(ray_t* tbl) {
         ray_t* name_str = ray_sym_str(name_id);
         if (!name_str) { scratch_free(keys_hdr); ray_graph_free(g); return ray_error("domain", "table-distinct: column name symbol not found at index %lld", (long long)c); }
         keys[c] = ray_scan(g, ray_str_ptr(name_str));
-        if (!keys[c]) { scratch_free(keys_hdr); ray_graph_free(g); return ray_error("oom", NULL); }
+        if (!keys[c]) { scratch_free(keys_hdr); return ray_graph_free_err(g, "oom", NULL); }
     }
 
     ray_op_t* root = ray_distinct(g, keys, (uint32_t)ncols);
     scratch_free(keys_hdr);
-    if (!root) { ray_graph_free(g); return ray_error("oom", NULL); }
+    if (!root) return ray_graph_free_err(g, "oom", NULL);
 
     ray_t* result = ray_execute(g, root);
     ray_graph_free(g);

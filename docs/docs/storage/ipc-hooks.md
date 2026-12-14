@@ -17,7 +17,7 @@ The server side exposes the inbound connection lifecycle to Rayfall code through
 | `.ipc.on.close` | `(fn [h] ...)` | An established connection, inbound or outbound, about to close, before its socket is closed and per-conn state is freed. Fires exactly once per connection on any teardown: the peer's close or reset, a socket error, a local `.ipc.close`, or a multicast eviction seen from the subscriber's side. Never fires for a connection that died mid-handshake. Inbound closes pair 1-to-1 with `.ipc.on.open`; outbound ones have no open event. | Ignored. |
 | `.ipc.on.sync` | `(fn [m] ...)` | Inbound sync request, after the payload is deserialised into `m`. Replaces the default in-process `eval`. | Serialised and shipped to the client as the response. |
 | `.ipc.on.async` | `(fn [m] ...)` | Inbound async message. Same dispatch point as `on.sync`, but the wire produces no response. With a journal open and the [posts switch](../namespaces/log.md#log-posts) on, the message is journaled like a sync request, and replay evaluates it without the hook, as it does for `on.sync`; with the switch off, the default, it is not journaled. | Ignored (errors are logged to stderr). |
-| `.ipc.on.auth` | `(fn [u p] ...)` | After the constant-time secret compare in `-u`/`-U` auth passes. Servers started without auth never reach this hook. | Truthy = accept connection, falsy / error = reject and close. |
+| `.ipc.on.auth` | `(fn [u p] ...)` | After the constant-time secret compare in `-u`/`-U` auth passes. Servers started without auth never reach this hook. The password string `p` is cleared once the hook has returned and its answer is dropped, including when the hook answers `p` or raises it, unless the hook kept it (bound it to a name). | Truthy = accept connection, falsy / error = reject and close. |
 | `.ipc.handle` | `(.ipc.handle)` | Builtin readable inside any of the five hooks above — returns the current connection's handle. | `-1` outside any hook. |
 
 ## Installing Hooks
@@ -87,7 +87,7 @@ The argument `h` passed to `on.open` / `on.close` always equals `(.ipc.handle)` 
 
 A handle read here stays valid for the connection's lifetime: store it and `.ipc.post` to it later (publish/subscribe), or `.ipc.close` it to drop the client. After the connection closes, the integer may be reused by a future connection — don't cache handles across `on.close`.
 
-Inside `on.close` the handle still resolves — `(.ipc.handle h)` answers, with `inbound` saying which direction closed — but the peer is gone or going, so sending on it is pointless. The hook runs inside the poller's teardown of that connection; reconnect from a timer (`.time.timer.set`) rather than from inside the hook.
+Inside `on.close` the handle still resolves — `(.ipc.handle h)` answers, with `inbound` saying which direction closed — and a connection closed on this side still sends: the peer gets what the hook posts, and answers it, before the close. When the connection ends over what the peer did (it closed, or it was dropped because its queue was full), `.ipc.post` does not wait for the peer to read: a message that cannot go out at once raises `io`. Give an `.ipc.send` there a time limit. The hook runs inside the poller's teardown of that connection; reconnect from a timer (`.time.timer.set`) rather than from inside the hook.
 
 ```lisp
 ;; a subscriber that notices its publisher dropped it

@@ -37,9 +37,44 @@
 #endif
 
 ray_sock_t ray_sock_listen(uint16_t port);
-/* Bind to a specific IPv4 address; host NULL/empty means INADDR_ANY.  An
- * unparseable host fails the listen (errno EINVAL), never falls back. */
+/* Bind to one address: an IPv4 literal, or an IPv6 literal (anything with
+ * a ':'), which listens on IPv6 only (IPV6_V6ONLY), "::" included.  host
+ * NULL/empty means INADDR_ANY.  An unparseable host fails the listen (errno
+ * EINVAL), never falls back.  Port 0 takes a free port from the kernel.
+ *
+ * On every OS the listen fails with EADDRINUSE while another socket
+ * listens on the port, or is bound to it (not as a connection), on an
+ * overlapping address of the same family: the same address, or the
+ * wildcard ("0.0.0.0" or "::") and a specific address in either order (two
+ * different specific addresses do not overlap, nor does an IPv6 address
+ * overlap an IPv4 one).  It succeeds right after a restart, while the old
+ * server's connections are still open or in TIME_WAIT.  How (#2612):
+ *  - Linux: SO_REUSEADDR; the kernel refuses an overlap.
+ *  - macOS: SO_REUSEADDR there compares exact addresses only, so the bind
+ *    is tried without it first; when that is refused it is repeated with
+ *    the option, and the overlapping addresses are probed (the family's
+ *    wildcard for a specific host, each local address of the family for
+ *    the wildcard).  A listener on an address the host no longer has is
+ *    not seen; a dual-stack [::] listener counts as the wildcard of both
+ *    families.  Another process's probe (the same fallback, for another
+ *    address of the port) holds the wildcard for microseconds, so a hit is
+ *    checked again 1, 2 and 3 ms later and refuses only if every check
+ *    hits; a probe held across all four (its process stalled mid-probe)
+ *    can still refuse a listen that would have succeeded.
+ *  - Windows: SO_EXCLUSIVEADDRUSE. */
 ray_sock_t ray_sock_listen_at(const char* host, uint16_t port);
+/* The port a bound TCP socket is bound to (getsockname), and its address
+ * as text in host (when host is not NULL; cap >= 46 holds any).  -1 when
+ * s is not bound to an IPv4 or IPv6 address.  Whether s listens is not
+ * asked: a poll knows its listeners by the mark ray_ipc_listen_at sets
+ * (ray_poll_listener_port). */
+int        ray_sock_listen_name(ray_sock_t s, char* host, size_t cap);
+/* Split "HOST:REST" at the first ':', or "[V6]:REST" at the ':' after the
+ * bracket: the host is [*host, *host + *hlen) without brackets, and REST
+ * starts at s + *rest.  False when no ':' follows the host or a '[' is not
+ * closed. */
+bool       ray_sock_split_host(const char* s, size_t len, const char** host,
+                               size_t* hlen, size_t* rest);
 ray_sock_t ray_sock_accept(ray_sock_t srv);
 /* Connect to host:port.  timeout_ms > 0 bounds the connect: the socket
  * connects non-blocking and waits at most timeout_ms for completion (a
@@ -83,7 +118,10 @@ ray_err_t  ray_sock_set_nonblocking(ray_sock_t s);
  * budget_ms > 0 turns on kernel keepalive tuned so that a silent peer is
  * declared dead about budget_ms after the last thing it sent: the first
  * probe goes out at budget_ms/2 of idle, then three more at budget_ms/6
- * (whole seconds, at least 1 each — the kernel's granularity).  Keepalive
+ * (whole seconds, at least 1 each — the kernel's granularity — and at
+ * most RAY_SOCK_KEEPALIVE_MAX_S each, the largest Linux accepts: from a
+ * budget of 65,534,000 ms the first probe waits 32767 s, and from
+ * 196,602,000 ms so does each later one).  Keepalive
  * only probes while nothing is in flight, so a live peer that is merely
  * slow to read or to answer is never affected.
  *
@@ -93,9 +131,10 @@ ray_err_t  ray_sock_set_nonblocking(ray_sock_t s);
  * flight, but it fires on a live peer that stops reading for budget_ms
  * too (a zero receive window), so it is opt-in only.
  *
- * budget_ms <= 0 turns keepalive off.  Best-effort: an option the
- * platform lacks is skipped.  Returns 0, or -1 if keepalive itself could
- * not be enabled. */
+ * budget_ms <= 0 turns keepalive off.  An option the platform lacks is
+ * skipped.  Every option is tried; returns 0, or -1 if the system refuses
+ * any option it has (the others are still set). */
+#define RAY_SOCK_KEEPALIVE_MAX_S 32767
 int        ray_sock_set_keepalive(ray_sock_t s, int budget_ms, bool user_timeout);
 ray_err_t  ray_sock_set_blocking(ray_sock_t s);
 

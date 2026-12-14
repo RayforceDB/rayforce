@@ -81,12 +81,44 @@ static inline bool ray_vec_has_nulls(const ray_t* v) {
 /* Sentinel null test on a raw generation-0 element array (range views,
  * scan pieces); SYM at the width class in `attrs`. */
 bool ray_raw_is_null(int8_t type, uint8_t attrs, const void* base, int64_t idx);
+/* ray_vec_append without raising HAS_NULLS for a written sentinel (#2520).
+ * Internal only, never in the public header: it may skip the per-cell
+ * check only for a caller that scans its finished vector and raises the
+ * flag itself before anyone reads it, as the JSON parser does when an
+ * array ends.  A vector built with it and left unscanned reads a sentinel
+ * as a value, the bug the check fixes. */
+ray_t* ray_vec_append_unmarked(ray_t* vec, const void* elem);
+
+/* As ray_vec_append_raw without its sentinel scan (#2594).  Internal only,
+ * never in the public header: for a caller whose cells cannot hold a null
+ * the flag does not already cover, such as one that raises the flag from
+ * its source itself or appends row ids and records that hold no sentinel.
+ * Any other caller uses ray_vec_append_raw, which raises the flag. */
+ray_t* ray_vec_append_raw_unmarked(ray_t* vec, const void* src, int64_t count);
+/* The consuming form, as ray_vec_append_raw_take. */
+static inline ray_t* ray_vec_append_raw_unmarked_take(ray_t* v, const void* src, int64_t n) {
+    ray_t* r = ray_vec_append_raw_unmarked(v, src, n);
+    if (RAY_TAKE_FAILED_(v, r)) ray_release(v);
+    return r ? r : ray_error("oom", NULL);
+}
 
 /* Room for len more bytes in the STR pool *pool, created on first use and
  * grown as ray_str_vec_append grows it: RAY_OK with the bytes' offset in
  * *off (the caller copies them and advances (*pool)->len), RAY_ERR_RANGE
  * when the end would pass UINT32_MAX, RAY_ERR_OOM (*pool unchanged). */
 ray_err_t ray_str_pool_reserve(ray_t** pool, size_t len, int64_t* off);
+
+/* Room for len more pool bytes in the STR vector vec, its pool its own:
+ * ray_str_vec_set of strings totalling len bytes then allocates nothing.
+ * A growing write (#1942): takes vec and answers it or its copy; on an oom
+ * or range error (the range checked first, with ray_str_vec_set's message)
+ * the caller keeps vec as it was. */
+ray_t* ray_str_vec_reserve(ray_t* vec, size_t len);
+
+/* v[0] ++ ... ++ v[n-1] (n >= 2) in one pass: the result of folding
+ * ray_vec_concat over them left to right, each vector copied once.  Borrows
+ * the vectors; an owned new vector or an error. */
+ray_t* ray_vec_concat_n(ray_t* const* v, int64_t n);
 
 /* Copy null bits from src to dst (sentinel-based). dst and src must have
  * the same length. Internal helper. */

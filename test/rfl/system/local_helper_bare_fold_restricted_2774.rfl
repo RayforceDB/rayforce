@@ -1,0 +1,19 @@
+;; @requires: posix  (a server is started through a POSIX shell via .sys.exec)
+;; #2774: a let or a parameter holding a helper, called bare in a keyless
+;; select, is read as that helper by the planner and called through the
+;; evaluator's call path: on a restricted server a local rebound to
+;; .sys.exec, or a helper so held whose body calls it, raises access and
+;; runs nothing.  Fixtures use the rf_test_bl2774 prefix.
+(.sys.exec "rm -rf rf_test_bl2774; mkdir -p rf_test_bl2774") -- 0
+(write "rf_test_bl2774/boot.rfl" "(set t (table [v] (list [1 2 3 4])))\n(set gf (fn [z] (fold + z)))\n")
+(.sys.exec "test/serve.sh rf_test_bl2774/s -U pw rf_test_bl2774/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "rf_test_bl2774/s/port")) ":u:pw"))))
+(set ask (fn [q] (try (.ipc.send h q) (fn [e] (at e 'code)))))
+(ask "((fn [L] (at (select {r: (L v) from: t}) 'r)) gf)") -- [10]
+(ask "((fn [L] (at (select {r: (L \"touch rf_test_bl2774/ran\") from: t}) 'r)) .sys.exec)") -- 'access
+(ask "(do (let L .sys.exec) (at (select {r: (L \"touch rf_test_bl2774/ran\") from: t where: (> v 1)}) 'r))") -- 'access
+(ask "((fn [L] (at (select {r: (L v) from: t}) 'r)) (fn [z] (.sys.exec \"touch rf_test_bl2774/ran\") (fold + z)))") -- 'access
+(.sys.exec "test ! -e rf_test_bl2774/ran") -- 0
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop rf_test_bl2774/s") -- 0
+(.sys.exec "rm -rf rf_test_bl2774; true") -- 0

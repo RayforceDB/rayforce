@@ -46,6 +46,7 @@
 #include "app/repl.h"
 #include "core/profile.h"
 #include "core/ipc.h"
+#include "core/mcast.h"
 #include "core/sock.h"
 #include "core/platform.h"
 #include "core/pool.h"      /* ray_pool_default_total: the -c warning test */
@@ -755,17 +756,6 @@ static test_result_t test_repl_create_inherits_profile(void) {
  * ray_repl_t* has term==NULL and ray_repl_run picks the run_piped
  * branch.  This is the only seam through which piped semantics are
  * unit-testable without a child process. */
-/* A port nothing listens on right now: one the kernel hands out and is
- * given back.  A fixed one could be held by a suite running at the same
- * time (#1140).  0 when no socket could be had. */
-static uint16_t repl_free_port(void) {
-    ray_sock_t s = ray_sock_listen(0);
-    if (s == RAY_INVALID_SOCK) return 0;
-    uint16_t port = ray_test_listen_port(s);
-    ray_sock_close(s);
-    return port;
-}
-
 static int run_piped_with_input(const char* script) {
     int p[2];
     if (pipe(p) != 0) return -1;
@@ -1470,6 +1460,106 @@ static test_result_t test_repl_remote_connect_disconnect(void) {
     ray_release(addr);
     repl_stop_server(&s);
     PASS();
+}
+
+/* A session left open ends with its runtime (#2341): in the next one
+ * disconnect closes nothing, though another connection has its handle's
+ * number. */
+static test_result_t test_repl_remote_per_runtime(void) {
+    repl_server_t s;
+    if (repl_start_server(&s) != 0) FAIL("server start failed");
+    ray_t* addr = mk_addr_str(s.port);
+    ray_t* opened = ray_repl_connect_fn(addr);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(opened));
+    int64_t was = ray_repl_remote_handle();
+    ray_release(opened);
+    ray_release(addr);
+    ray_poll_t* p = (ray_poll_t*)ray_runtime_get_poll();
+    ray_runtime_set_poll(NULL);
+    ray_poll_destroy(p);
+    repl_stop_server(&s);
+    ray_runtime_destroy(__RUNTIME);
+
+    repl_setup();
+    if (repl_start_server(&s) != 0) FAIL("server start failed");
+    TEST_ASSERT_FALSE(ray_repl_remote_active());
+    TEST_ASSERT_NULL(ray_repl_remote_addr());
+    int64_t h = ray_ipc_connect("127.0.0.1", s.port, NULL, NULL, 0);
+    TEST_ASSERT_EQ_I(h, was);
+    ray_t* args = NULL;
+    TEST_ASSERT_EQ_PTR(ray_repl_disconnect_fn(&args, 0), RAY_NULL_OBJ);
+    ray_t* q = ray_str("(+ 1 2)", 7);
+    ray_t* r = ray_ipc_send(h, q);
+    ray_release(q);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->i64, 3);
+    ray_release(r);
+    ray_ipc_close(h);
+    repl_stop_server(&s);
+    PASS();
+}
+
+/* A poll with a connection, a listener, a timer and a subscription ends
+ * with its runtime in either order.  Destroyed first, the runtime empties
+ * the poll still attached, and the poll is destroyed after it; destroyed
+ * first, the poll is let go of by the runtime.  The close hook runs once,
+ * and the listener it opens, in a slot already passed, is closed too. */
+static test_result_t poll_and_runtime(bool runtime_first) {
+    repl_server_t s;
+    if (repl_start_server(&s) != 0) FAIL("server start failed");
+    int64_t first = ray_ipc_connect("127.0.0.1", s.port, NULL, NULL, 0);
+    int64_t h = ray_ipc_connect("127.0.0.1", s.port, NULL, NULL, 0);
+    TEST_ASSERT_TRUE(first >= 0 && h > first);
+    ray_ipc_close(first);   /* the hook's listener takes this slot */
+    repl_stop_server(&s);
+    /* Both listeners take ports from the kernel (port 0); the hook names
+     * its own in pvar, for the check that it is closed at the end. */
+    char src[1024], var[32], pvar[32];
+    snprintf(var, sizeof var, "RF_CLOSE_HOOK_%d", runtime_first);
+    snprintf(pvar, sizeof pvar, "RF_CLOSE_HOOK_PORT_%d", runtime_first);
+    snprintf(src, sizeof src,
+        "(do (set .ipc.on.close (fn [h] (let l (.sys.listen 0))"
+        " (.os.setenv \"%s\" (format \"%%\" (first (at (select {port: port from: (.sys.listeners) where: (== id l)}) 'port))))"
+        " (.os.setenv \"%s\" (concat (.os.getenv \"%s\") \"x\"))))"
+        " (.os.setenv \"%s\" \"ran\") (.time.timer.set 100000 1 (fn [x] x)) (.sys.listen 0) 1)",
+        pvar, var, var, var);
+    ray_t* r = ray_eval_str(src);
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FMT(!RAY_IS_ERR(r), "setup: %s %s", ray_err_code(r), ray_err_msg(r) ? ray_err_msg(r) : "");
+    ray_release(r);
+    ray_poll_t* p = (ray_poll_t*)ray_runtime_get_poll();
+    ray_t* topic = ray_sym(ray_sym_intern("topic", 5));
+    r = ray_mcast_sub(p, h, topic, RAY_NULL_OBJ);
+    TEST_ASSERT_FALSE(r && RAY_IS_ERR(r));
+    if (r) ray_release(r);
+    ray_release(topic);
+    TEST_ASSERT_TRUE(p->n_live >= 2 && p->timers && p->mcast);
+    if (runtime_first) {
+        ray_runtime_destroy(__RUNTIME);
+        TEST_ASSERT_EQ_I(p->n_live, 0);
+        TEST_ASSERT_NULL(p->timers);
+        TEST_ASSERT_NULL(p->mcast);
+        ray_poll_destroy(p);
+    } else {
+        ray_poll_destroy(p);
+        TEST_ASSERT_NULL(ray_runtime_get_poll());
+        ray_runtime_destroy(__RUNTIME);
+    }
+    const char* ran = getenv(var);
+    TEST_ASSERT_FMT(ran && strcmp(ran, "ranx") == 0, "the close hook: %s", ran ? ran : "(unset)");
+    const char* hp = getenv(pvar);
+    unsigned hook_port = hp ? (unsigned)strtoul(hp, NULL, 10) : 0;
+    TEST_ASSERT_FMT(hook_port > 0 && hook_port <= 65535, "the hook's listener port: %s", hp ? hp : "(unset)");
+    ray_sock_t k = ray_sock_connect("127.0.0.1", (uint16_t)hook_port, 200);
+    bool open = k != RAY_INVALID_SOCK;
+    if (open) ray_sock_close(k);
+    TEST_ASSERT(!open, "the listener the hook opened is still there");
+    repl_setup();
+    PASS();
+}
+static test_result_t test_poll_and_runtime(void) {
+    test_result_t r = poll_and_runtime(true);
+    return r.status == TEST_PASS ? poll_and_runtime(false) : r;
 }
 
 /* Disconnect when no session is active — must short-circuit and
@@ -2283,12 +2373,9 @@ static test_result_t test_repl_run_piped_lazy_result(void) {
  * :listen with a valid ephemeral port returns a listener handle.  We
  * close it immediately so it doesn't linger between tests. */
 static test_result_t test_repl_run_piped_listen_ok(void) {
-    /* A port of its own (repl_free_port).  If it fails (port occupied)
-     * the test still passes because the loop continues and the main
-     * assertion is rc == 0. */
-    char cmd[32];
-    snprintf(cmd, sizeof cmd, ":listen %u\n", (unsigned)repl_free_port());
-    int rc = run_piped_with_input(cmd);
+    /* Port 0: a free port from the kernel, in the bind itself, so no
+     * suite running at the same time can hold it (#1140). */
+    int rc = run_piped_with_input(":listen 0\n");
     TEST_ASSERT_EQ_I(rc, 0);
     PASS();
 }
@@ -2298,19 +2385,21 @@ static test_result_t test_repl_run_piped_listen_ok(void) {
  *
  * The child:
  *   1. Creates a poll and wires it to the runtime.
- *   2. Redirects stdin to a pipe with ":listen PORT\n" + EOF.
+ *   2. Redirects stdin to a pipe with ":listen 0\n", a line that writes
+ *      the port the kernel gave to a file, and EOF.
  *   3. Calls ray_repl_run — enters run_piped (not run_interactive).
  *   4. After stdin EOF, run_piped checks n_sels > 0 → calls ray_poll_run.
  *   5. A SIGALRM calls ray_poll_exit(poll,0) which unblocks epoll_wait
  *      and lets the child exit cleanly (exit(0) flushes llvm-cov
- *      profdata).  The parent sends it as soon as a handshake on PORT is
- *      answered, which only the poll loop does; the child's alarm(2)
- *      stays as the bound. */
+ *      profdata).  The parent sends it as soon as a handshake on that
+ *      port is answered, which only the poll loop does; the child's
+ *      alarm(2) stays as the bound. */
 #ifndef RAY_OS_WINDOWS
 static int run_piped_with_poll_listen(void)
 {
-    uint16_t port = repl_free_port();
-    if (!port) return -1;
+    char portfile[1024];
+    TEST_PATHF(portfile, "%s", ray_test_tmp("/tmp/rf_repl_piped_listen_port"));
+    unlink(portfile);
     int pfd[2];
     if (pipe(pfd) != 0) return -1;
 
@@ -2327,14 +2416,16 @@ static int run_piped_with_poll_listen(void)
         repl_exec_child("piped-listen");
     }
 
-    /* Parent: write ":listen PORT\n" then close write end to signal EOF.
-     * The port is this test's own (repl_free_port), so the probe below
-     * never reaches another suite's listener; all we need is n_sels > 0
-     * when stdin EOF fires. */
+    /* Parent: write ":listen 0\n" and the line that names its port, then
+     * close the write end to signal EOF.  The port is the one the kernel
+     * gave the child's listener, so the probe below never reaches another
+     * suite's listener; all we need is n_sels > 0 when stdin EOF fires. */
     close(pfd[0]);
     usleep(50 * 1000);  /* let child start up */
-    char cmd[32];
-    snprintf(cmd, sizeof cmd, ":listen %u\n", (unsigned)port);
+    char cmd[2048];
+    TEST_PATHF(cmd,
+               ":listen 0\n(write \"%s\" (format \"%%\\n\" (first (at (.sys.listeners) 'port))))\n",
+               portfile);
     if (write(pfd[1], cmd, strlen(cmd)) < 0) { /* tolerate error */ }
     close(pfd[1]);  /* EOF triggers fgets null → stdin done */
 
@@ -2343,11 +2434,23 @@ static int run_piped_with_poll_listen(void)
      * end the loop now instead of at the child's 2 s alarm. */
     int status = 0;
     bool signalled = false;
+    unsigned port = 0;
     for (int i = 0; i < 400; i++) {
         pid_t r = waitpid(pid, &status, WNOHANG);
         if (r == pid) goto done_piped_poll;
-        if (!signalled) {
-            ray_sock_t s = ray_sock_connect("127.0.0.1", port, 100);
+        if (!port) {
+            /* the whole line, newline included: a write seen half-way
+             * names no port yet */
+            FILE* f = fopen(portfile, "r");
+            char line[32] = "";
+            if (f) {
+                if (fgets(line, sizeof line, f) && strchr(line, '\n') &&
+                    (sscanf(line, "%u", &port) != 1 || port > 65535)) port = 0;
+                fclose(f);
+            }
+        }
+        if (!signalled && port) {
+            ray_sock_t s = ray_sock_connect("127.0.0.1", (uint16_t)port, 100);
             if (s != RAY_INVALID_SOCK) {
                 struct timeval tv = { 0, 100 * 1000 };
                 setsockopt((int)s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -2367,6 +2470,7 @@ static int run_piped_with_poll_listen(void)
     return -2;
 
 done_piped_poll:
+    unlink(portfile);
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     if (WIFSIGNALED(status)) return -WTERMSIG(status);
     return -1;
@@ -2751,9 +2855,7 @@ static test_result_t test_repl_pty_listen_ok(void) {
 #ifndef RAY_OS_WINDOWS
     /* :listen with valid port + poll attached → h_listen returns
      * ray_i64(id), hitting lines 800-801 in handle_command. */
-    char in[40];
-    snprintf(in, sizeof in, ":listen %u\n:q\n", (unsigned)repl_free_port());
-    int rc = run_pty_listen_with_poll(in);
+    int rc = run_pty_listen_with_poll(":listen 0\n:q\n");
     TEST_ASSERT_FMT(rc == 0 || rc == -1, "unexpected child exit: %d", rc);
 #endif
     PASS();
@@ -3697,6 +3799,8 @@ const test_entry_t repl_entries[] = {
 
     /* Remote-REPL session — ray_repl_connect_fn / ray_repl_disconnect_fn */
     { "repl/remote/connect_disconnect", test_repl_remote_connect_disconnect,     repl_setup, repl_teardown },
+    { "repl/remote/per_runtime",        test_repl_remote_per_runtime,            repl_setup, repl_teardown },
+    { "repl/remote/poll_and_runtime",   test_poll_and_runtime,                   repl_setup, repl_teardown },
     { "repl/remote/disconnect_inactive", test_repl_remote_disconnect_when_inactive, repl_setup, repl_teardown },
     { "repl/remote/connect_type_error", test_repl_remote_connect_type_error,     repl_setup, repl_teardown },
     { "repl/remote/connect_null_arg",   test_repl_remote_connect_null_arg,       repl_setup, repl_teardown },

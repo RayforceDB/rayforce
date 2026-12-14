@@ -1,0 +1,26 @@
+;; A select or update with where: and a do binding a let keeps the
+;; positions of the rows where: keeps in a vector of the kept count,
+;; written only for kept rows.  Kept counts that fill the vector's block
+;; exactly (4, 12, 28, 60, 124 positions) and those around them, each with
+;; rows dropped after the last kept one, each followed by allocations of
+;; the neighbouring sizes, 40 rounds: every answer is checked, and the
+;; heap's own allocations around the vector go on as it left them.
+(set N 170)
+(set t (table [k x] (list (til N) (* 10 (til N)))))
+(set ms [1 2 3 4 5 7 8 9 11 12 13 15 16 17 27 28 29 31 32 33 59 60 61 63 64 65 123 124 125 128])
+(set churn (fn [m] (do (set z1 (til m)) (set z2 (til (+ m 1))) (set z3 (list (til 2) (til 4) (til 12) (til 28))) (count z3))))
+(set sel1 (fn [m] (do (set a (at (select {r: (do (let q x) q) from: t where: (< k m)}) 'r)) (churn m) (== a (* 10 (til m))))))
+(set upd1 (fn [m] (do (set a (at (update {r: (do (let q x) (+ q 1)) from: t where: (< k m)}) 'r)) (churn m) (== (take a m) (+ 1 (* 10 (til m)))))))
+(set rounds (fn [f] (do (set ok true) (set i 0) (while (< i 40) (do (set ok (and ok (all (map (fn [m] (all (f m))) ms)))) (set i (+ i 1)))) ok)))
+(rounds sel1) -- true
+(rounds upd1) -- true
+;; the same over a parted table
+(.sys.exec "rm -rf rf_test_wdkp") -- 0
+(.db.splayed.set "rf_test_wdkp/2024.01.01/t/" (table [k x] (list (til 100) (* 10 (til 100)))) "rf_test_wdkp/.sym")
+(.db.splayed.set "rf_test_wdkp/2024.01.02/t/" (table [k x] (list (+ 100 (til 70)) (* 10 (+ 100 (til 70))))) "rf_test_wdkp/.sym")
+(set P (.db.parted.get "rf_test_wdkp/" 't))
+(set selp (fn [m] (do (set a (at (select {r: (do (let q x) q) from: P where: (< k m)}) 'r)) (churn m) (== a (* 10 (til m))))))
+(rounds selp) -- true
+(at (select {r: (do (let q x) q) from: P where: (< k 4)}) 'r) -- [0 10 20 30]
+(at (select {r: (do (let q x) q) from: t where: (< k 0)}) 'r) -- (as 'I64 [])
+(.sys.exec "rm -rf rf_test_wdkp") -- 0

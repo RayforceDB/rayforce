@@ -1,0 +1,63 @@
+;; #2559: a dotted segment named like a lambda's parameter or a let calls
+;; what that name holds there, as its direct call does, not the global of
+;; that name; the name is undefined when the binding holds no function of
+;; one argument.
+(set d 2024.03.02)
+(set v [1 2 3])
+((fn [dd] d.dd) count) -- ((fn [dd] (dd d)) count)
+((fn [dd] d.dd) (fn [x] 42)) -- 42
+((fn [dd] d.dd) reverse) -- 2024.03.02
+((fn [] (let dd count) d.dd)) -- 1
+(do (let dd count) d.dd) -- 1
+((fn [mm] v.mm) count) -- 3
+((fn [neg] v.neg) count) -- 3
+((fn [neg] (let r v.neg) r) reverse) -- [3 2 1]
+;; a closure reads the segment from the frame it closes over
+((fn [dd] ((fn [] d.dd))) count) -- 1
+((fn [mm] ((fn [] v.mm))) (fn [x] (+ 1 (count x)))) -- 4
+;; a binding that holds no function of one argument: undefined
+((fn [dd] d.dd) 5) !- name
+((fn [dd] d.dd) +) !- name
+((fn [dd] d.dd) (fn [x y] 1)) !- name
+((fn [x] (let dd 5) x.dd) d) !- name
+;; with no such binding, the global accessor as before
+((fn [z] d.dd) 0) -- 2
+d.dd -- 2
+v.neg -- [-1 -2 -3]
+;; a column named like an accessor does not hide it
+(set t (table [d dd] (list [2024.03.02 2024.04.05] [7 8])))
+(at (select {r: d.dd from: t}) 'r) -- [2 5]
+(at (update {r: d.dd from: t}) 'r) -- [2 5]
+;; compiled code walks the name with the locals its segments name, a
+;; member or a column first, and no window: the tree walker's answer
+(set tx (table [x y] (list [1 2] [3 4])))
+(set my {S: 7})
+((fn [x] tx.x) 0) -- [1 2]
+((fn [S] my.S) 0) -- 7
+((fn [y] tx.y) count) -- [3 4]
+((fn [dd neg] d.dd.neg) count reverse) -- 1
+(((fn [dd] (fn [mm] v.mm.dd)) neg) count) -- -3
+;; a let that has not run binds nothing: the global accessor, or the member
+((fn [x] (if (> x 0) (let dd count)) d.dd) 0) -- 2
+((fn [x] (if (> x 0) (let dd count)) d.dd) 1) -- 1
+((fn [z] (if (> z 0) (let x count)) tx.x) 0) -- [1 2]
+;; the tree walker's answer, and a closure's first call and its later ones
+((fn [dd] (eval (parse "(first (enlist d.dd))"))) count) -- 1
+((fn [mm] (eval (parse "(first (enlist v.mm))"))) (fn [x y] 1)) !- name
+(set cc ((fn [dd] (fn [] d.dd)) count))
+(cc) -- 1
+(cc) -- 1
+;; a lambda written in a select whose binding is itself a lambda: as the
+;; call written there
+(set tw (table [w] (list [1 2])))
+(at (select {r: ((fn [dd] d.dd) (fn [x] 42)) from: tw}) 'r) -- (at (select {r: ((fn [dd] (dd d)) (fn [x] 42)) from: tw}) 'r)
+(at (select {r: ((fn [dd] d.dd) (fn [x y] 1)) from: tw}) 'r) !- name
+;; a helper reading a source column through such a name: as its direct
+;; call, per group and over the rows
+(set tg (table [c g] (list [2024.03.02 2024.03.05 2024.04.07] [1 1 2])))
+(set hd (fn [dd] c.dd))
+(set hp (fn [dd] (dd c)))
+(at (select {r: (hd count) from: tg by: g}) 'r) -- (at (select {r: (hp count) from: tg by: g}) 'r)
+(at (select {r: (hd count) from: tg}) 'r) -- (at (select {r: (hp count) from: tg}) 'r)
+(at (update {r: (hd count) from: tg}) 'r) -- (at (update {r: (hp count) from: tg}) 'r)
+(at (select {r: (hd (fn [z] (first z))) from: tg by: g}) 'r) -- (at (select {r: (hp (fn [z] (first z))) from: tg by: g}) 'r)

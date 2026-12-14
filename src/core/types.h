@@ -168,4 +168,46 @@ static inline int8_t ray_arith_type(int8_t a, int8_t b) {
     return t == RAY_BOOL ? RAY_I64 : t;
 }
 
+/* ══════════════════════════════════════════
+ * DATE, TIME and TIMESTAMP of different types
+ *
+ * Two values of different temporal types are equal, as == compares them,
+ * when they hold one instant: a DATE counts days, a TIME milliseconds and
+ * a TIMESTAMP nanoseconds from the same origin.  in, not-in and find meet
+ * such a pair by re-expressing one side in the other's type.
+ * ══════════════════════════════════════════ */
+
+/* Element types a and b are two different ones of DATE, TIME, TIMESTAMP. */
+static inline bool temporal_cross(int8_t a, int8_t b) {
+#define TEMPORAL_ELEM(t) ((t) == RAY_DATE || (t) == RAY_TIME || (t) == RAY_TIMESTAMP)
+    return a != b && TEMPORAL_ELEM(a) && TEMPORAL_ELEM(b);
+#undef TEMPORAL_ELEM
+}
+
+static inline int64_t temporal_unit_ns(int8_t t) {
+    return t == RAY_DATE ? INT64_C(86400000000000) : t == RAY_TIME ? INT64_C(1000000) : 1;
+}
+
+/* v, a payload of temporal type `from`, as the payload of temporal type `to`
+ * holding the same instant, counted exactly.  False for the null and for a
+ * value no `to` holds: a part of a day against a DATE, of a millisecond
+ * against a TIME, or an instant past the range of `to` (a DATE beyond the
+ * TIMESTAMP range is no timestamp, not the range's end).  The units divide
+ * one another, so one product or one quotient decides. */
+static inline bool temporal_recast(int8_t from, int64_t v, int8_t to, int64_t* out) {
+    if (v == (from == RAY_TIMESTAMP ? NULL_I64 : (int64_t)NULL_I32)) return false;
+    int64_t uf = temporal_unit_ns(from), ut = temporal_unit_ns(to), q;
+    if (uf >= ut) {
+        if (__builtin_mul_overflow(v, uf / ut, &q)) return false;
+    } else {
+        int64_t f = ut / uf;
+        if (v % f) return false;
+        q = v / f;
+    }
+    /* a TIMESTAMP product is a multiple of 10^6, never the null's bit pattern */
+    if (to != RAY_TIMESTAMP && (q > INT32_MAX || q <= (int64_t)NULL_I32)) return false;
+    *out = q;
+    return true;
+}
+
 #endif /* RAY_TYPES_H */

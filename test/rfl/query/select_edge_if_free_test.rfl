@@ -1,0 +1,137 @@
+;; Under where:, first or last of an if whose taken arm has an effect reads
+;; that arm at the kept rows in a select, as the same if without the effect
+;; does, when each test reads no row column and has no effect (not only a
+;; literal test, #2569) and the arm's value is a literal, a quoted value, a
+;; global, a local or an elementwise builtin over such values.  The effect
+;; runs once.  Each answer is the twin's, measured without the effect.
+(set t (table [v k] (list [1 2 3 4] [1 2 1 2])))
+(set G [3 5 6 7])
+(set H [10 20 30 40])
+(set Z 1)
+(set n 0)
+;; a test that reads no row column: (> 1 0), a global, an aggregate
+(at (select {r: (first (if (> 1 0) (do (set n (+ n 1)) [3 5 6 7]) 0)) c: v from: t where: (> v 1)}) 'r) -- [5 5 5]
+(at (select {r: (first (if (> Z 0) (do (set n (+ n 1)) G) 0)) c: v from: t where: (> v 1)}) 'r) -- [5 5 5]
+(at (select {r: (first (if (> Z 0) (do (set n (+ n 1)) [3 5 6 7]) 0)) from: t where: (> v 1)}) 'r) -- [5]
+(at (select {r: (last (if (> Z 0) (do (set n (+ n 1)) G) 0)) from: t where: (< v 4)}) 'r) -- [6]
+n -- 4
+;; a local, a parameter, a quoted vector
+((fn [] (let w [3 5 6 7]) (at (select {r: (first (if true (do (set n (+ n 1)) w) 0)) c: v from: t where: (> v 1)}) 'r))) -- [5 5 5]
+((fn [p] (at (select {r: (first (if (> Z 0) (do (set n (+ n 1)) p) 0)) from: t where: (> v 1)}) 'r)) [3 5 6 7]) -- [5]
+(at (select {r: (first (if true (do (set n (+ n 1)) (quote [3 5 6 7])) 0)) c: v from: t where: (> v 1)}) 'r) -- [5 5 5]
+n -- 7
+;; an elementwise builtin, a cast
+(at (select {r: (first (if true (do (set n (+ n 1)) (+ G 1)) 0)) c: v from: t where: (> v 1)}) 'r) -- [6 6 6]
+(at (select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) (+ G 1)) 0)) c: v from: t where: (> v 1)}) 'r) -- [6 6 6]
+(at (select {r: (last (if (> Z 0) (do (set n (+ n 1)) (+ G H)) 0)) c: v from: t where: (< v 4)}) 'r) -- [36 36 36]
+(at (select {r: (first (if (> 1 0) (do (set n (+ n 1)) (+ [1 2 3 4] 1)) 0)) from: t where: (> v 1)}) 'r) -- [3]
+(at (select {r: (first (if (> Z 0) (do (set n (+ n 1)) (as 'F64 G)) 0)) c: v from: t where: (> v 1)}) 'r) -- [5.0 5.0 5.0]
+((fn [] (let w [3 5 6 7]) (at (select {r: (last (if (> (sum v) 5) (do (set n (+ n 1)) (neg w)) 0)) c: v from: t where: (< v 4)}) 'r))) -- [-6 -6 -6]
+n -- 13
+;; keyless under an aggregate test: the kept rows' value, not the vector as a cell
+(at (select {r: (first (if (> (sum v) 5) (do (set n (+ n 1)) (+ G 1)) 0)) from: t where: (> v 1)}) 'r) -- [6]
+(at (select {r: (last (if (> (sum v) 5) (do (set n (+ n 1)) (quote [3 5 6 7])) 0)) from: t where: (< v 4)}) 'r) -- [6]
+n -- 15
+;; a vector of another length is the twin's length error, after the effect
+(select {r: (first (if (> Z 0) (do (set n (+ n 1)) [3 5]) 0)) c: v from: t where: (> v 1)}) !- length
+(select {r: (first (if (> Z 0) [3 5] 0)) c: v from: t where: (> v 1)}) !- length
+(select {r: (last (if true (do (set n (+ n 1)) (+ [3 5] 1)) 0)) from: t}) !- length
+(select {r: (last (if true (+ [3 5] 1) 0)) from: t}) !- length
+n -- 17
+;; as before: a call that is not elementwise keeps its route, an untaken arm is not run
+(at (select {r: (first (if (> Z 0) (do (set n (+ n 1)) (til 4)) 0)) c: v from: t where: (> v 1)}) 'r) -- [0 0 0]
+(at (select {r: (first (if (> Z 5) (do (set n (+ n 1)) G) 0)) c: v from: t where: (> v 1)}) 'r) -- [0 0 0]
+(at (select {r: (first (if (> Z 0) (do (set n (+ n 1)) G) 0)) c: v from: t}) 'r) -- [3 3 3 3]
+n -- 19
+;; a name a let in the arm binds is not the value bound now, a local's or
+;; a global's: the arm keeps its route, as the twin reads it
+((fn [] (let w [3 5 6 7]) (at (select {r: (first (if true (do (set n (+ n 1)) (do (let w [1 2]) w)) 0)) c: v from: t where: (> v 1)}) 'r))) -- [1 1 1]
+((fn [] (let w [3 5 6 7]) (at (select {r: (first (if true (do (let w [1 2]) w) 0)) c: v from: t where: (> v 1)}) 'r))) -- [1 1 1]
+(set W [3 5 6 7])
+(at (select {r: (first (if (> Z 0) (do (set n (+ n 1)) (do (let W [1 2]) W)) 0)) c: v from: t where: (> v 1)}) 'r) -- [1 1 1]
+(at (select {r: (first (if (> Z 0) (do (let W [1 2]) W) 0)) c: v from: t where: (> v 1)}) 'r) -- [1 1 1]
+n -- 21
+;; a cast to a target of no typed vector keeps its route
+(count (at (select {r: (first (if (> Z 0) (do (set n (+ n 1)) (as 'LIST G)) 0)) c: v from: t where: (> v 1)}) 'r)) -- 3
+n -- 22
+;; a test the if route does not read (or, and, in, do, let) keeps the
+;; route it had: one value, the effect once, keyless and beside a column
+(count (first (at (select {r: (first (if (or (> Z 0) false) (do (set n (+ n 1)) G) 0)) from: t where: (> v 1)}) 'r))) -- 1
+(count (first (at (select {r: (first (if (and (> Z 0) (< Z 5)) (do (set n (+ n 1)) G) 0)) from: t where: (> v 1)}) 'r))) -- 1
+(count (first (at (select {r: (first (if (in Z [1 2]) (do (set n (+ n 1)) (+ G 1)) 0)) from: t where: (> v 1)}) 'r))) -- 1
+(count (first (at (select {r: (first (if (do true) (do (set n (+ n 1)) G) 0)) from: t where: (> v 1)}) 'r))) -- 1
+(count (first (at (select {r: (first (if (let q9 true) (do (set n (+ n 1)) G) 0)) from: t where: (> v 1)}) 'r))) -- 1
+(count (first (at (select {r: (first (if (or (> Z 0) false) (do (set n (+ n 1)) [3 5]) 0)) from: t}) 'r))) -- 1
+n -- 28
+(count (at (select {r: (first (if (or (> Z 0) false) (do (set n (+ n 1)) G) 0)) c: v from: t where: (> v 1)}) 'r)) -- 3
+(count (at (select {r: (first (if (in Z [1 2]) (do (set n (+ n 1)) (+ G 1)) 0)) c: v from: t where: (> v 1)}) 'r)) -- 3
+(count (at (select {r: (first (if (do true) (do (set n (+ n 1)) G) 0)) c: v from: t where: (> v 1)}) 'r)) -- 3
+(count (at (select {r: (first (if (let q9 true) (do (set n (+ n 1)) G) 0)) c: v from: t where: (> v 1)}) 'r)) -- 3
+n -- 32
+;; the one row first or last reads: its first (last) kept cell not null, a
+;; typed null when every kept cell is; symbols as they are
+(set GN [3 0N 0N 7])
+(set S [a b c d])
+(at (select {r: (first (if (> Z 0) (do (set n (+ n 1)) GN) 0)) from: t where: (> v 1)}) 'r) -- [7]
+(at (select {r: (last (if (> Z 0) (do (set n (+ n 1)) GN) 0)) c: v from: t where: (< v 4)}) 'r) -- [3 3 3]
+(at (select {r: (first (if (> Z 0) (do (set n (+ n 1)) GN) 0)) from: t where: (within v [2 3])}) 'r) -- [0Nl]
+(at (select {r: (last (if (> Z 0) (do (set n (+ n 1)) GN) 0)) c: v from: t where: (within v [2 3])}) 'r) -- [0Nl 0Nl]
+(at (select {r: (first (if (> Z 0) (do (set n (+ n 1)) S) 0)) from: t where: (> v 1)}) 'r) -- [b]
+(at (select {r: (last (if (> Z 0) (do (set n (+ n 1)) S) 0)) c: v from: t where: (< v 4)}) 'r) -- [c c c]
+n -- 38
+;; kept rows across morsels of 1024 rows, nulls among them
+(set t2 (table [v] (list (til 3000))))
+(set Q (concat (+ (til 998) 7) (concat [0N 0N] (concat (+ (til 1000) 1005) (concat [0N] (+ (til 999) 2006))))))
+(at (select {r: (last (if (> Z 0) (do (set n (+ n 1)) Q) 0)) from: t2 where: (or (< v 1000) (== v 2000))}) 'r) -- [1004]
+(at (select {r: (last (if (> Z 0) Q 0)) from: t2 where: (or (< v 1000) (== v 2000))}) 'r) -- [1004]
+(first (at (select {r: (last (if (> Z 0) (do (set n (+ n 1)) Q) 0)) c: v from: t2 where: (or (< v 1000) (== v 2000))}) 'r)) -- 1004
+(at (select {r: (first (if (> Z 0) (do (set n (+ n 1)) Q) 0)) from: t2 where: (or (within v [998 999]) (== v 2000) (> v 2500))}) 'r) -- [2506]
+(first (at (select {r: (first (if (> Z 0) (do (set n (+ n 1)) Q) 0)) c: v from: t2 where: (or (within v [998 999]) (== v 2000) (> v 2500))}) 'r)) -- 2506
+(at (select {r: (last (if (> Z 0) (do (set n (+ n 1)) Q) 0)) from: t2 where: (or (within v [998 999]) (== v 2000))}) 'r) -- [0Nl]
+n -- 43
+;; a where: that keeps no row reads as before: keyless, a test that reads
+;; no column takes the column-free route, the whole vector's first, the
+;; effect once (the twin gives [0Nl]; as before); an aggregate test runs
+;; no arm, [0Nl]; beside a column, no row, the effect once
+(at (select {r: (first (if (> Z 0) (do (set n (+ n 1)) G) 0)) from: t where: (> v 10)}) 'r) -- [3]
+(at (select {r: (first (if (> Z 0) G 0)) from: t where: (> v 10)}) 'r) -- [0Nl]
+n -- 44
+(at (select {r: (first (if (> (sum v) -5) (do (set n (+ n 1)) G) 0)) from: t where: (> v 10)}) 'r) -- [0Nl]
+n -- 44
+(at (select {r: (last (if (> Z 0) (do (set n (+ n 1)) G) 0)) c: v from: t where: (> v 10)}) 'r) -- []
+n -- 45
+;; the effect binds a name the arm then calls, or a global, to a lambda
+;; that reads a column: read after the effect, the arm's length error
+(set FL (list (fn [x] (+ x v))))
+(select {r: (first (if (> Z 0) (do (set cb (at FL 0)) G) 0)) from: t where: (> v 1)}) !- length
+(select {r: (first (if (> Z 0) (do (set cb (at FL 0)) G) 0)) c: (sum v) from: t where: (> v 1)}) !- length
+(set FK (list (fn [x] (+ x (count k)))))
+(set neg2 neg)
+(select {r: (first (if (> Z 0) (do (set neg2 (at FK 0)) (neg2 G)) 0)) from: t where: (> v 1)}) !- length
+;; beside a column under where:, a string the test takes while the other
+;; arm, not taken, has an effect and is off the rows: first and last read
+;; its characters, as the twin does; the string whole is for an if whose
+;; arms are all strings (#2652, edge_if_effect_str.rfl).  No arm runs.
+(set n 0)
+(set G5 (til 5))
+(set T5 (table [c v] (list [10 20 30 40 50] [1 2 3 4 5])))
+(at (select {c: c r: (first (if (> Z 0) "cd" G5)) from: T5 where: (> v 2)}) 'r) -- ["c" "c" "c"]
+(at (select {c: c r: (last (if (< Z 0) G5 "cd")) from: T5 where: (> v 2)}) 'r) -- ["d" "d" "d"]
+(at (select {c: c r: (first (if (> Z 0) "cd" (do (set n (+ n 1)) G5))) from: T5 where: (> v 2)}) 'r) -- (at (select {c: c r: (first (if (> Z 0) "cd" G5)) from: T5 where: (> v 2)}) 'r)
+(at (select {c: c r: (first (if (> Z 0) "cd" (do (set n (+ n 1)) (+ G5 1)))) from: T5 where: (> v 2)}) 'r) -- (at (select {c: c r: (first (if (> Z 0) "cd" (+ G5 1))) from: T5 where: (> v 2)}) 'r)
+(at (select {c: c r: (first (if (< Z 0) (do (set n (+ n 1)) G5) "cd")) from: T5 where: (> v 2)}) 'r) -- (at (select {c: c r: (first (if (< Z 0) G5 "cd")) from: T5 where: (> v 2)}) 'r)
+(at (select {c: c r: (first (if (< Z 0) (do (set n (+ n 1)) (+ G5 1)) "cd")) from: T5 where: (> v 2)}) 'r) -- (at (select {c: c r: (first (if (< Z 0) (+ G5 1) "cd")) from: T5 where: (> v 2)}) 'r)
+(at (select {c: c r: (first (if true "cd" (do (set n (+ n 1)) G5))) from: T5 where: (> v 2)}) 'r) -- (at (select {c: c r: (first (if true "cd" G5)) from: T5 where: (> v 2)}) 'r)
+(at (select {c: c r: (first (if true "cd" (do (set n (+ n 1)) (+ G5 1)))) from: T5 where: (> v 2)}) 'r) -- (at (select {c: c r: (first (if true "cd" (+ G5 1))) from: T5 where: (> v 2)}) 'r)
+(at (select {c: c r: (first (if false (do (set n (+ n 1)) G5) "cd")) from: T5 where: (> v 2)}) 'r) -- (at (select {c: c r: (first (if false G5 "cd")) from: T5 where: (> v 2)}) 'r)
+(at (select {c: c r: (first (if false (do (set n (+ n 1)) (+ G5 1)) "cd")) from: T5 where: (> v 2)}) 'r) -- (at (select {c: c r: (first (if false (+ G5 1) "cd")) from: T5 where: (> v 2)}) 'r)
+n -- 0
+(at (select {c: c r: (last (if (> Z 0) "cd" (do (set n (+ n 1)) G5))) from: T5 where: (> v 2)}) 'r) -- (at (select {c: c r: (last (if (> Z 0) "cd" G5)) from: T5 where: (> v 2)}) 'r)
+(at (select {c: c r: (last (if (> Z 0) "cd" (do (set n (+ n 1)) (+ G5 1)))) from: T5 where: (> v 2)}) 'r) -- (at (select {c: c r: (last (if (> Z 0) "cd" (+ G5 1))) from: T5 where: (> v 2)}) 'r)
+(at (select {c: c r: (last (if (< Z 0) (do (set n (+ n 1)) G5) "cd")) from: T5 where: (> v 2)}) 'r) -- (at (select {c: c r: (last (if (< Z 0) G5 "cd")) from: T5 where: (> v 2)}) 'r)
+(at (select {c: c r: (last (if (< Z 0) (do (set n (+ n 1)) (+ G5 1)) "cd")) from: T5 where: (> v 2)}) 'r) -- (at (select {c: c r: (last (if (< Z 0) (+ G5 1) "cd")) from: T5 where: (> v 2)}) 'r)
+(at (select {c: c r: (last (if true "cd" (do (set n (+ n 1)) G5))) from: T5 where: (> v 2)}) 'r) -- (at (select {c: c r: (last (if true "cd" G5)) from: T5 where: (> v 2)}) 'r)
+(at (select {c: c r: (last (if true "cd" (do (set n (+ n 1)) (+ G5 1)))) from: T5 where: (> v 2)}) 'r) -- (at (select {c: c r: (last (if true "cd" (+ G5 1))) from: T5 where: (> v 2)}) 'r)
+(at (select {c: c r: (last (if false (do (set n (+ n 1)) G5) "cd")) from: T5 where: (> v 2)}) 'r) -- (at (select {c: c r: (last (if false G5 "cd")) from: T5 where: (> v 2)}) 'r)
+(at (select {c: c r: (last (if false (do (set n (+ n 1)) (+ G5 1)) "cd")) from: T5 where: (> v 2)}) 'r) -- (at (select {c: c r: (last (if false (+ G5 1) "cd")) from: T5 where: (> v 2)}) 'r)
+n -- 0

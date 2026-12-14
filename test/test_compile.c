@@ -37,10 +37,15 @@
 #include "core/runtime.h"   /* __VM, ray_vm_init: a VM for the small-stack thread */
 #include "ops/ops.h"
 #include "core/pool.h"      /* ray_pool_init / ray_pool_destroy: the worker count */
+#include "core/platform.h"  /* ray_sleep_ms, ray_parallel_flag */
+#include "mem/cow.h"         /* ray_rc_sync: the two-thread rebind test */
+#include "mem/heap.h"        /* the allocation test seam: the spill record test */
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
 #include <pthread.h>
+#include <sched.h>
 #endif
 
 /* __RUNTIME is internal test plumbing; runtime API declarations come from
@@ -1149,7 +1154,7 @@ static test_result_t test_compile_default_switch_case(void) {
  * 29. the depth guard holds on a thread with a small stack (#1546)
  *     A body nested 2000 levels deep is within the 2048-level count, but
  *     at 160 B a level in an optimized build it needs about 320 KB of C
- *     stack to compile, and over 4 KB a level in a sanitizer build.  Called
+ *     stack to compile, and about 7.5 KB a level in a sanitizer build.  Called
  *     first on a 256 KB thread (the VM an IPC hook binds), the compiler
  *     must stop at the end of that thread's stack and leave the body to the
  *     tree walker, which skips the deep branch and returns the parameter.
@@ -1192,6 +1197,826 @@ static test_result_t test_compile_depth_guard_small_stack(void) {
 #else
     SKIP("requires POSIX thread stack attributes");
 #endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 29'. a body the main thread's stack may not hold compiles on a larger one
+ *     What a nesting level costs the compiler in C stack is the build's
+ *     choice: about 160 B optimized, about 7.5 KB in an unoptimized
+ *     sanitizer build, which on an 8 MB main stack stops at its stack
+ *     reserve near 950 levels of nested if's.  On a 64 MB thread the stack
+ *     is no bound in any build: a 1500-level chain compiles and returns the
+ *     parameter (the tree walker would stop at its depth limit, 512), a
+ *     closure body past the capture walk's guard (1024 levels) compiles
+ *     with its captures bound, never with a captured name resolved as a
+ *     global (the global gB here), and a 2500-level body is left to the
+ *     tree walker, which raises limit.  No depth near 2000 is pinned: the
+ *     bytecode's 16-bit jumps already reject a chain of about 1700-1800
+ *     levels in every build, so where the walker takes over there is the
+ *     jump range's doing, not the guard's.
+ * ════════════════════════════════════════════════════════════════════ */
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+typedef struct { const char* expr; int64_t want; } depth_count_case_t;   /* want < 0: limit */
+static const depth_count_case_t depth_count_cases[] = {
+    { "((mkBI 1500) 1)", 1 },
+    { "((mkBI 2500) 1)", -1 },
+    { "(((mkBK 1100) 100) 1)", 101 },
+    { "(((mkBK 1500) 100) 1)", 101 },
+    { "(((mkBK 2500) 100) 1)", -1 },
+};
+static void* compile_large_stack_worker(void* out) {
+    int* bad = out;   /* 0, 1 + the first case that went wrong, or -1: no VM */
+    ray_vm_t* vm = malloc(sizeof *vm);
+    if (!vm) { *bad = -1; return NULL; }
+    ray_vm_init(vm, -1);
+    __VM = vm;
+    for (size_t i = 0; i < sizeof depth_count_cases / sizeof depth_count_cases[0] && !*bad; i++) {
+        const depth_count_case_t* k = &depth_count_cases[i];
+        ray_t* r = ray_eval_str(k->expr);
+        bool ok;
+        if (r && RAY_IS_ERR(r)) {
+            ok = k->want < 0 && strcmp(ray_err_code(r), "limit") == 0;
+            ray_error_free(r);
+            ray_clear_error_trace();
+        } else {
+            ok = r && r->type == -RAY_I64 && r->i64 == k->want;
+            if (r) ray_release(r);
+        }
+        if (!ok) *bad = (int)i + 1;
+    }
+    if (vm->raise_val) ray_release(vm->raise_val);
+    if (vm->return_val) ray_release(vm->return_val);
+    if (vm->trace) ray_release(vm->trace);
+    __VM = NULL;
+    free(vm);
+    return NULL;
+}
+#endif
+
+static test_result_t test_compile_depth_guard_large_stack(void) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    EVAL_OK("(set wrapB (fn [inner] (concat (take (parse \"(if true 0)\") 2) (enlist inner))))");
+    EVAL_OK("(set buildB (fn [leaf n] (let a (parse leaf)) (times n (let a (wrapB a))) a))");
+    EVAL_OK("(set mkBI (fn [n] (eval (concat (take (parse \"(fn [x] 0)\") 2) (enlist (buildB \"x\" n))))))");
+    EVAL_OK("(set mkBK (fn [n] (eval (concat (take (parse \"(fn [gB] 0)\") 2) (enlist (concat (take (parse \"(fn [x] 0)\") 2) (enlist (buildB \"(+ gB x)\" n))))))))");
+    EVAL_OK("(set gB 5000)");
+    pthread_attr_t attr; pthread_t worker; int bad = 0;
+    TEST_ASSERT_EQ_I(pthread_attr_init(&attr), 0);
+    int rc = pthread_attr_setstacksize(&attr, (size_t)64 << 20);
+    if (!rc) rc = pthread_create(&worker, &attr, compile_large_stack_worker, &bad);
+    pthread_attr_destroy(&attr);
+    TEST_ASSERT_EQ_I(rc, 0);
+    TEST_ASSERT_EQ_I(pthread_join(worker, NULL), 0);
+    if (bad < 0) FAILF("no VM for the worker");
+    TEST_ASSERT_FMT(bad == 0, "case %d went wrong", bad - 1);
+    PASS();
+#else
+    SKIP("requires POSIX thread stack attributes");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 29a. a query's expression nested past what the stack holds raises limit:
+ *     on a 1 MB thread each query answers up to some level and raises limit
+ *     from the next one on, never another answer, and the main thread
+ *     answers past that level.  In a build with large frames the parser
+ *     refuses the deepest texts first, with its own error.
+ * ════════════════════════════════════════════════════════════════════ */
+typedef struct { const char* head; const char* wrap; const char* tail; int64_t want[3]; } plan_depth_q_t;
+static const plan_depth_q_t plan_depth_qs[] = {
+    { "(at (select {r: ", "(+ 0 ", " from: pdT}) 'r)", { 1, 2, 3 } },
+    { "(at (update {r: ", "(+ 0 ", " from: pdT where: (> n 0)}) 'r)", { 1, 2, 3 } },
+    { "(at (select {r: ", "(pdH ", " from: pdT}) 'r)", { 1, 2, 3 } },
+    { "(at (select {r: n from: pdT where: (> ", "(+ 0 ", " 0)}) 'r)", { 1, 2, 3 } },
+    { "(at (select {r: (+ 1 (sum ", "(+ 0 ", ")) from: pdT by: k}) 'r)", { 2, 3, 4 } },
+};
+enum { PLAN_DEPTH_N = sizeof plan_depth_qs / sizeof *plan_depth_qs };
+/* queries that write pdW, which plan_depth_look then reads */
+static const plan_depth_q_t plan_depth_ws[] = {
+    { "(update {n: ", "(+ 0 ", " from: 'pdW})", { 0 } },
+    { "(update {n: (+ 1 ", "(+ 0 ", ") from: 'pdW where: (> n 1)})", { 0 } },
+    { "(update {m: ", "(+ 0 ", " from: 'pdW})", { 0 } },
+    { "(update {n: 9 from: 'pdW where: (> ", "(+ 0 ", " 1)})", { 0 } },
+    { "(update {n: (sum ", "(+ 0 ", ") from: 'pdW by: n})", { 0 } },
+    { "(delete {from: 'pdW where: (> ", "(+ 0 ", " 1)})", { 0 } },
+};
+static const plan_depth_q_t plan_depth_look = { "(at (if (== (count (key pdW)) 1) pdW (table [z] (list [1]))) '", "", ")", { 1, 2, 3 } };
+enum { PLAN_DEPTH_W = sizeof plan_depth_ws / sizeof *plan_depth_ws };
+/* 1 the answer, 0 limit, 2 the parser's refusal of the text, -1 anything else */
+static int plan_depth_run(const plan_depth_q_t* q, int levels) {
+    size_t cap = strlen(q->head) + strlen(q->tail) + (size_t)levels * (strlen(q->wrap) + 1) + 8;
+    char* text = malloc(cap);
+    if (!text) return -1;
+    size_t hn = strlen(q->head), wn = strlen(q->wrap), tn = strlen(q->tail);
+    char* p = text;
+    memcpy(p, q->head, hn);
+    p += hn;
+    for (int i = 0; i < levels; i++, p += wn) memcpy(p, q->wrap, wn);
+    *p++ = 'n';
+    for (int i = 0; i < levels; i++) *p++ = ')';
+    memcpy(p, q->tail, tn + 1);
+    ray_t* r = ray_eval_str(text);
+    free(text);
+    int got = -1;
+    if (r && RAY_IS_ERR(r)) {
+        if (strcmp(ray_err_code(r), "limit") == 0) got = 0;
+        else if (strcmp(ray_err_code(r), "parse") == 0) got = 2;
+        ray_error_free(r);
+        ray_clear_error_trace();
+    } else if (r) {
+        if (r->type == RAY_I64 && r->len == 3 && memcmp(ray_data(r), q->want, sizeof q->want) == 0) got = 1;
+        ray_release(r);
+    }
+    return got;
+}
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+static void* plan_depth_worker(void* out) {
+    int* bound = out;   /* the first level of each query that raises, or -1 */
+    ray_vm_t* vm = malloc(sizeof *vm);
+    if (!vm) return NULL;
+    ray_vm_init(vm, -1);
+    __VM = vm;
+    for (int k = 0; k < PLAN_DEPTH_N; k++) {
+        const plan_depth_q_t* q = &plan_depth_qs[k];
+        int lo = 8, hi = 1000, top;
+        while (hi > 2 * lo && plan_depth_run(q, hi) == 2) hi = hi * 3 / 4;   /* a level the parser takes */
+        top = hi;
+        bool ok = plan_depth_run(q, lo) == 1 && plan_depth_run(q, hi) == 0;
+        while (ok && hi - lo > 1) {
+            int mid = (lo + hi) / 2, got = plan_depth_run(q, mid);
+            if (got == 1) lo = mid; else if (got == 0) hi = mid; else ok = false;
+        }
+        /* one level under the bound, at it and past it */
+        for (int d = -4; ok && d <= 8 && hi + d <= top; d++) ok = plan_depth_run(q, hi + d) == (d < 0);
+        for (int d = hi + 40; ok && d < top; d += 120) ok = plan_depth_run(q, d) == 0;
+        bound[k] = ok ? hi : -1;
+    }
+    /* a named table is written by the query that answers, not by one that
+     * raises */
+    bound[PLAN_DEPTH_N] = 1;
+    for (int k = 0; k < PLAN_DEPTH_W; k++) {
+        ray_t* s = ray_eval_str("(set pdW (table [n] (list [1 2 3])))");
+        if (s && !RAY_IS_ERR(s)) ray_release(s);
+        int d = 900, got;
+        while ((got = plan_depth_run(&plan_depth_ws[k], d)) == 2 && d > 16) d = d * 3 / 4;
+        if (got != 0) bound[PLAN_DEPTH_N] = -2 - k;
+        if (plan_depth_run(&plan_depth_look, 0) != 1) bound[PLAN_DEPTH_N] = -12 - k;
+    }
+    if (vm->raise_val) ray_release(vm->raise_val);
+    if (vm->return_val) ray_release(vm->return_val);
+    if (vm->trace) ray_release(vm->trace);
+    __VM = NULL;
+    free(vm);
+    return NULL;
+}
+#endif
+static test_result_t test_compile_plan_depth_small_stack(void) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    EVAL_OK("(set pdT (table [n k] (list [1 2 3] [1 2 3])))");
+    EVAL_OK("(set pdH (fn [x] (+ x 0)))");
+    pthread_attr_t attr; pthread_t worker; int bound[PLAN_DEPTH_N + 1] = {0};
+    TEST_ASSERT_EQ_I(pthread_attr_init(&attr), 0);
+    int rc = pthread_attr_setstacksize(&attr, 1024 * 1024);
+    if (!rc) rc = pthread_create(&worker, &attr, plan_depth_worker, bound);
+    pthread_attr_destroy(&attr);
+    TEST_ASSERT_EQ_I(rc, 0);
+    TEST_ASSERT_EQ_I(pthread_join(worker, NULL), 0);
+    for (int k = 0; k < PLAN_DEPTH_N; k++) {
+        TEST_ASSERT_FMT(bound[k] > 8, "query %d: no clean bound on a 1 MB stack", k);
+        TEST_ASSERT_FMT(plan_depth_run(&plan_depth_qs[k], bound[k] + 1) == 1, "query %d, %d levels on the main thread", k, bound[k] + 1);
+    }
+    TEST_ASSERT_FMT(bound[PLAN_DEPTH_N] == 1, "a query that raised wrote its table (%d)", bound[PLAN_DEPTH_N]);
+    /* the next query is not touched */
+    EVAL_I64("(count (select {r: (+ n 1) from: pdT}))", 3);
+    PASS();
+#else
+    SKIP("requires POSIX thread stack attributes");
+#endif
+}
+
+/* A query nested deep, on stacks of 256 KB to 1 MB: every form below answers
+ * or raises limit (or the parser refuses the text) and the thread ends.  The
+ * evaluator goes down to the stack's reserve, and a walk over the rest of the
+ * text may start there; a do's and a helper's walks have large frames.  A
+ * grouped select begun at the end of a recursion has room for its tables. */
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+static const struct { const char* wrap; const char* end; const char* in; } nest_walks[] = {
+    { "(in 3 ", ")", "n" },      { "(+ 0 ", ")", "(do 1 n)" },       { "(+ 0 ", ")", "(do (let a (sum n)) (- n a))" },
+    { "(+ 0 ", ")", "(sum V)" }, { "(pdH ", ")", "(pdH n)" },         { "((fn [z] (in 1 z)) ", ")", "n" },
+    { "(if true ", " 0)", "n" }, { "(pdC ", ")", "(pdC n)" },         { "(do (let a 1) ", ")", "n" },
+};
+static const char* const nest_heads[][2] = {
+    { "(select {r: ", " from: pdT})" }, { "(select {r: ", " from: pdT by: k})" }, { "(update {r: ", " from: pdT where: (> n 1)})" },
+    { "(select {r: n from: pdT where: (> ", " 0)})" },
+};
+#if defined(RAY_STACK_SANITIZED)
+enum { NEST_SANITIZED = 1 };
+#else
+enum { NEST_SANITIZED = 0 };
+#endif
+/* A query that raises limit has run none of the insert nested in it, and one
+ * that answers has run it once, up to the 256 levels a do is hoisted from
+ * (two a round here; past them it runs per row). */
+static void nest_insert_check(int* wrong) {
+    static const char wrap[] = "(do (let a (sum n)) (- a ", in[] = "(do (insert 'pdI (list 9 9)) (pdH n))";
+    for (int n = 5; n < 300; n += 3) {
+        ray_t* s = ray_eval_str("(set pdI (table [n k] (list [1 2 3] [1 1 2])))");
+        if (s && !RAY_IS_ERR(s)) ray_release(s);
+        char* text = malloc(160 + (size_t)n * (sizeof wrap + 2));
+        if (!text) { *wrong = -1; return; }
+        char* p = text + snprintf(text, 64, "(select {r: ");
+        for (int i = 0; i < n; i++, p += sizeof wrap - 1) memcpy(p, wrap, sizeof wrap - 1);
+        p += snprintf(p, 60, "%s", in);
+        for (int i = 0; i < n; i++, p += 2) memcpy(p, "))", 2);
+        snprintf(p, 40, " from: pdI})");
+        ray_t* r = ray_eval_str(text);
+        free(text);
+        bool limit = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "limit") == 0, answer = r && !RAY_IS_ERR(r);
+        if (r && RAY_IS_ERR(r)) { ray_error_free(r); ray_clear_error_trace(); } else if (r) ray_release(r);
+        ray_t* c = ray_eval_str("(count pdI)");
+        if (c && c->type == -RAY_I64 && ((limit && c->i64 != 3 && !(NEST_SANITIZED && c->i64 == 4)) || (answer && n <= 120 && c->i64 != 4))) ++*wrong;
+        if (c && !RAY_IS_ERR(c)) ray_release(c);
+    }
+}
+static void* nest_walks_worker(void* out) {
+    int* wrong = out;
+    ray_vm_t* vm = malloc(sizeof *vm);
+    if (!vm) { *wrong = -1; return NULL; }
+    ray_vm_init(vm, -1);
+    __VM = vm;
+    static const int depths[] = { 5, 60, 150, 250, 500, 1000 };
+    for (size_t w = 0; w < sizeof nest_walks / sizeof *nest_walks; w++)
+        for (size_t h = 0; h < sizeof nest_heads / sizeof *nest_heads; h++)
+            for (size_t d = 0; d < sizeof depths / sizeof *depths; d++) {
+                size_t wn = strlen(nest_walks[w].wrap), en = strlen(nest_walks[w].end);
+                char* text = malloc(128 + (size_t)depths[d] * (wn + en));
+                if (!text) { *wrong = -1; break; }
+                char* p = text + snprintf(text, 64, "%s", nest_heads[h][0]);
+                for (int i = 0; i < depths[d]; i++, p += wn) memcpy(p, nest_walks[w].wrap, wn);
+                p += snprintf(p, 40, "%s", nest_walks[w].in);
+                for (int i = 0; i < depths[d]; i++, p += en) memcpy(p, nest_walks[w].end, en);
+                snprintf(p, 40, "%s", nest_heads[h][1]);
+                ray_t* r = ray_eval_str(text);
+                free(text);
+                /* five levels are too deep for no build but a sanitizer's */
+                if (r && RAY_IS_ERR(r) && depths[d] == 5 && !NEST_SANITIZED && strcmp(ray_err_code(r), "limit") == 0) ++*wrong;
+                if (r && RAY_IS_ERR(r)) { ray_error_free(r); ray_clear_error_trace(); } else if (r) ray_release(r);
+            }
+    nest_insert_check(wrong);
+    for (int n = 4; n < 1000; n += n < 160 ? 1 : 60) {
+        static const char* const ends[] = { "pdR", "pdRt", "pdRf" };
+        char q[64];
+        snprintf(q, sizeof q, "(%s %d)", ends[n % 3], n);
+        ray_t* r = ray_eval_str(q);
+        if (r && RAY_IS_ERR(r)) { if (strcmp(ray_err_code(r), "limit") != 0) ++*wrong; ray_error_free(r); ray_clear_error_trace(); }
+        else if (r) ray_release(r);
+    }
+    if (vm->raise_val) ray_release(vm->raise_val);
+    if (vm->return_val) ray_release(vm->return_val);
+    if (vm->trace) ray_release(vm->trace);
+    __VM = NULL;
+    free(vm);
+    return NULL;
+}
+#endif
+static test_result_t test_compile_nest_walks_small_stack(void) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    EVAL_OK("(set pdT (table [n k] (list [1 2 3] [1 1 2])))");
+    EVAL_OK("(set pdB (table [n k] (list (til 70000) (% (til 70000) 7))))");
+    EVAL_OK("(set V [1 2 3])");
+    EVAL_OK("(set pdH (fn [x] 1 (+ x 0)))");
+    EVAL_OK("(set pdC ((fn [n] (fn [x] (+ x n))) 0))");
+    EVAL_OK("(set pdR (fn [m] (if (> m 0) (+ 0 (eval (list pdR (- m 1)))) (count (select {r: (sum n) from: pdB by: k})))))");
+    EVAL_OK("(set pdRt (fn [m] (if (> m 0) (+ 0 (eval (list pdRt (- m 1)))) (count (select {r: (top n 3) from: pdT by: k where: (> n 1)})))))");
+    EVAL_OK("(set pdRf (fn [m] (if (> m 0) (+ 0 (eval (list pdRf (- m 1)))) (count (select {r: (first n) s: (last n) from: pdB by: k where: (> n 9)})))))");
+    static const size_t kb[] = { 256, 512, 1024 };
+    for (size_t i = 0; i < sizeof kb / sizeof *kb; i++) {
+#if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
+        if (kb[i] < 1024) continue;   /* one level of the evaluator takes most of it */
+#endif
+        pthread_attr_t attr; pthread_t worker; int wrong = 0;
+        TEST_ASSERT_EQ_I(pthread_attr_init(&attr), 0);
+        int rc = pthread_attr_setstacksize(&attr, kb[i] * 1024);
+        if (!rc) rc = pthread_create(&worker, &attr, nest_walks_worker, &wrong);
+        pthread_attr_destroy(&attr);
+        TEST_ASSERT_EQ_I(rc, 0);
+        TEST_ASSERT_EQ_I(pthread_join(worker, NULL), 0);
+        TEST_ASSERT_FMT(wrong == 0, "%d wrong on a stack of %d KB", wrong, (int)kb[i]);
+    }
+    /* what a query kept of the stack it gave back */
+    EVAL_I64("(count (select {r: (+ n 1) from: pdT}))", 3);
+    PASS();
+#else
+    SKIP("requires POSIX thread stack attributes");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 29a'. helpers inside each other, each with 900 nested calls in its body
+ *     (#2315): the query's own text is one call deep.  It answers or raises
+ *     limit on the main thread, and raises limit on a 1 MB thread.
+ * ════════════════════════════════════════════════════════════════════ */
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+enum { PDEEP_LEVELS = 900, PDEEP_HELPERS = 5 };
+static const plan_depth_q_t plan_deep_qs[] = {
+    { "(at (select {r: (pdE2 ", "", ") from: pdT}) 'r)", { 1, 2, 3 } },
+    { "(at (select {r: (pdE3 ", "", ") from: pdT}) 'r)", { 1, 2, 3 } },
+    { "(at (select {r: (pdE5 ", "", ") from: pdT}) 'r)", { 1, 2, 3 } },
+    { "(at (select {r: n from: pdT where: (> (pdE3 ", "", ") 0)}) 'r)", { 1, 2, 3 } },
+    { "(at (select {r: (+ 1 (sum (pdE3 ", "", "))) from: pdT by: k}) 'r)", { 2, 3, 4 } },
+    { "(at (update {r: (pdE3 ", "", ") from: pdT}) 'r)", { 1, 2, 3 } },
+    { "(at (update {r: (pdE5 ", "", ") from: pdT where: (> n 0)}) 'r)", { 1, 2, 3 } },
+};
+enum { PDEEP_N = sizeof plan_deep_qs / sizeof *plan_deep_qs };
+static bool plan_deep_define(void) {
+    size_t cap = PDEEP_LEVELS * 6 + 64;
+    char* text = malloc(cap);
+    if (!text) return false;
+    bool ok = true;
+    for (int h = 1; ok && h <= PDEEP_HELPERS; h++) {
+        char* p = text + snprintf(text, cap, "(set pdE%d (fn [x] ", h);
+        for (int i = 0; i < PDEEP_LEVELS; i++, p += 5) memcpy(p, "(+ 0 ", 5);
+        size_t room = cap - (size_t)(p - text);
+        p += h == 1 ? snprintf(p, room, "x") : snprintf(p, room, "(pdE%d x)", h - 1);
+        memset(p, ')', PDEEP_LEVELS + 2);
+        p[PDEEP_LEVELS + 2] = '\0';
+        ray_t* r = ray_eval_str(text);
+        ok = r && !RAY_IS_ERR(r);
+        if (ok) ray_release(r); else ray_error_free(r);
+    }
+    free(text);
+    return ok;
+}
+static void* plan_deep_worker(void* out) {
+    int* got = out;
+    ray_vm_t* vm = malloc(sizeof *vm);
+    if (!vm) return NULL;
+    ray_vm_init(vm, -1);
+    __VM = vm;
+    for (int k = 0; k < PDEEP_N; k++) got[k] = plan_depth_run(&plan_deep_qs[k], 0);
+    if (vm->raise_val) ray_release(vm->raise_val);
+    if (vm->return_val) ray_release(vm->return_val);
+    if (vm->trace) ray_release(vm->trace);
+    __VM = NULL;
+    free(vm);
+    return NULL;
+}
+#endif
+static test_result_t test_compile_plan_depth_helpers(void) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    EVAL_OK("(set pdT (table [n k] (list [1 2 3] [1 2 3])))");
+    TEST_ASSERT_TRUE(plan_deep_define());
+    for (int k = 0; k < PDEEP_N; k++)
+        TEST_ASSERT_FMT(plan_depth_run(&plan_deep_qs[k], 0) >= 0, "query %d neither answers nor raises limit", k);
+    pthread_attr_t attr; pthread_t worker; int got[PDEEP_N];
+    for (int k = 0; k < PDEEP_N; k++) got[k] = -1;
+    TEST_ASSERT_EQ_I(pthread_attr_init(&attr), 0);
+    int rc = pthread_attr_setstacksize(&attr, 1024 * 1024);
+    if (!rc) rc = pthread_create(&worker, &attr, plan_deep_worker, got);
+    pthread_attr_destroy(&attr);
+    TEST_ASSERT_EQ_I(rc, 0);
+    TEST_ASSERT_EQ_I(pthread_join(worker, NULL), 0);
+    for (int k = 0; k < PDEEP_N; k++) TEST_ASSERT_FMT(got[k] == 0, "query %d on a 1 MB stack: %d", k, got[k]);
+    EVAL_I64("(count (select {r: (+ n 1) from: pdT}))", 3);
+    PASS();
+#else
+    SKIP("requires POSIX thread stack attributes");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 29b. the scan for a window that may bind a name (#2081) holds the guard
+ *     too: it walks the body before any of it compiles, through the forms
+ *     in tail position and then into each, so on a 128 KB thread the
+ *     2000-level body of 29 overflowed it in a sanitizer build.  It gives
+ *     the body up to the tree walker as the compile does.
+ * ════════════════════════════════════════════════════════════════════ */
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+static void* scan_small_stack_worker(void* out) {
+    ray_vm_t* vm = malloc(sizeof *vm);   /* too large for this stack */
+    if (!vm) return NULL;
+    ray_vm_init(vm, -1);
+    __VM = vm;
+    ray_t *r = ray_eval_str("(deeps 7)");
+    *(int64_t*)out = (r && !RAY_IS_ERR(r) && r->type == -RAY_I64) ? r->i64 : -1;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    if (vm->raise_val) ray_release(vm->raise_val);
+    if (vm->return_val) ray_release(vm->return_val);
+    if (vm->trace) ray_release(vm->trace);
+    __VM = NULL;
+    free(vm);
+    return NULL;
+}
+#endif
+
+static test_result_t test_compile_window_scan_small_stack(void) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    EVAL_OK("(set wrapS (fn [inner] (concat (take (parse \"(if true 0)\") 2) (enlist inner))))");
+    EVAL_OK("(set buildS (fn [n] (let a (parse \"x\")) (times n (let a (wrapS a))) a))");
+    EVAL_OK("(set deepS (buildS 2000))");
+    /* (fn [x] (if false deepS x)): the `if`'s results are in tail position */
+    EVAL_OK("(set deeps (eval (concat (take (parse \"(fn [x] 0)\") 2) "
+              "(enlist (concat (take (parse \"(if false 0)\") 2) (list deepS (parse \"x\")))))))");
+    pthread_attr_t attr; pthread_t worker; int64_t got = -2;
+    TEST_ASSERT_EQ_I(pthread_attr_init(&attr), 0);
+    int rc = pthread_attr_setstacksize(&attr, 128 * 1024);
+    if (!rc) rc = pthread_create(&worker, &attr, scan_small_stack_worker, &got);
+    pthread_attr_destroy(&attr);
+    TEST_ASSERT_EQ_I(rc, 0);
+    TEST_ASSERT_EQ_I(pthread_join(worker, NULL), 0);
+    TEST_ASSERT_EQ_I(got, 7);
+    EVAL_I64("(deeps 9)", 9);
+    PASS();
+#else
+    SKIP("requires POSIX thread stack attributes");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 29c. a window's names kept past it (#2081) need the spill frame's
+ *     record: each allocation of the call failed in turn, the call
+ *     answers the name's value or raises, never reading the name as
+ *     unbound, which it did when the failed record dropped the name.
+ * ════════════════════════════════════════════════════════════════════ */
+static test_result_t test_compile_window_spill_alloc_fail(void) {
+#ifdef DEBUG
+    const char* src = "((fn [] (eval (parse \"(let w 3)\")) w))";
+    ray_mem_trace_t tr;
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    ray_t* r = ray_eval_str(src);
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == 3);
+    ray_release(r);
+    int64_t failed = 0;
+    for (int64_t nth = 1; nth <= (int64_t)tr.alloc_count + 4; nth++) {
+        ray_alloc_fail_set_for_test(nth, 1);
+        r = ray_eval_str(src);
+        ray_alloc_fail_set_for_test(0, 0);
+        if (r && RAY_IS_ERR(r)) {
+            const char* code = ray_err_code(r);
+            TEST_ASSERT_FMT(strcmp(code, "name") != 0,
+                            "allocation %lld: the name read as unbound", (long long)nth);
+            failed++;
+            ray_error_free(r);
+        } else {
+            TEST_ASSERT_FMT(r && r->type == -RAY_I64 && r->i64 == 3,
+                            "allocation %lld: a wrong value", (long long)nth);
+            ray_release(r);
+        }
+        ray_error_clear();
+    }
+    TEST_ASSERT_TRUE(failed > 0);
+    EVAL_I64("((fn [] (eval (parse \"(let w 3)\")) w))", 3);
+    PASS();
+#else
+    SKIP("requires the allocation test seam (DEBUG)");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 30. a global rebound on one thread while another calls (#2028)
+ *     rbwait, run on a second thread, calls rbg until rbg stops answering
+ *     3; rbg called rbk = count once already, so its code holds count.
+ *     The main thread rebinds rbk to a builtin that answers 3 too, to a
+ *     lambda, and to count again before first: the caller's next call must
+ *     answer first's 1.  When the code kept count, the loop ran to its
+ *     bound and answered 3.  Everything either thread runs is compiled and
+ *     every value the main thread binds is made before the second thread
+ *     starts: during the race the main thread only writes the global.
+ * ════════════════════════════════════════════════════════════════════ */
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+typedef struct { _Atomic int started; int64_t got; } rebind_thr_t;
+static void* rebind_caller(void* raw) {
+    rebind_thr_t* t = raw;
+    ray_vm_t vm;
+    ray_vm_init(&vm, -1);
+    __VM = &vm;
+    ray_rc_sync = true;
+    atomic_store(&t->started, 1);
+    ray_t *r = ray_eval_str("(rbwait 20000000)");
+    t->got = (r && !RAY_IS_ERR(r) && r->type == -RAY_I64) ? r->i64 : -1;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    if (vm.raise_val) ray_release(vm.raise_val);
+    if (vm.return_val) ray_release(vm.return_val);
+    if (vm.trace) ray_release(vm.trace);
+    __VM = NULL;
+    return NULL;
+}
+#endif
+
+static test_result_t test_compile_rebind_other_thread(void) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    EVAL_OK("(set rbk count)");
+    EVAL_OK("(set rbg (fn [] (rbk [1 2 3])))");
+    EVAL_I64("(rbg)", 3);
+    EVAL_OK("(set rbl (fn [x] 3))");
+    EVAL_I64("(rbl 0)", 3);
+    EVAL_OK("(set rbwait (fn [n] (let c 0) (let v 3) "
+            "(while (and (== v 3) (< c n)) (let v (rbg)) (let c (+ c 1))) v))");
+    EVAL_I64("(rbwait 1)", 3);
+    int64_t rbk = ray_sym_intern("rbk", 3);
+    static const char* const names[] = { "last", "rbl", "count", "first" };
+    ray_t* vals[4];
+    for (int i = 0; i < 4; i++) {
+        vals[i] = ray_env_get_global(ray_sym_intern(names[i], strlen(names[i])));
+        TEST_ASSERT_NOT_NULL(vals[i]);
+        ray_retain(vals[i]);
+    }
+    rebind_thr_t t = { 0, -2 };
+    atomic_store(&ray_parallel_flag, 1);
+    ray_rc_sync = true;
+    pthread_t caller;
+    int rc = pthread_create(&caller, NULL, rebind_caller, &t);
+    if (!rc) {
+        while (!atomic_load(&t.started)) sched_yield();
+        ray_sleep_ms(20);   /* the caller is in its loop when the rebinds land */
+        for (int i = 0; i < 4; i++) ray_env_set(rbk, vals[i]);
+        pthread_join(caller, NULL);
+    }
+    atomic_store(&ray_parallel_flag, 0);
+    ray_rc_sync = false;
+    for (int i = 0; i < 4; i++) ray_release(vals[i]);
+    TEST_ASSERT_EQ_I(rc, 0);
+    TEST_ASSERT_EQ_I(t.got, 1);
+    EVAL_I64("(rbg)", 1);
+    PASS();
+#else
+    SKIP("requires POSIX threads");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 31. a `let` in one thread's frame while another thread calls (#2038)
+ *     shg called shk = count once, so its code holds count.  A second
+ *     thread calls shg in a loop: no frame of its own binds shk, so every
+ *     call answers 3.  Meanwhile the main thread, inside a `do` whose
+ *     `let` binds shk to first, calls shg in a loop: every call answers 1.
+ *     The code is shared and the frame is the main thread's: the second
+ *     thread's calls must not mark the site as answering count for both.
+ *     Everything is compiled and the `do` parsed before the second thread
+ *     starts, and the main thread evaluates it nested.
+ * ════════════════════════════════════════════════════════════════════ */
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+typedef struct { _Atomic int started; int64_t got; } shadow_thr_t;
+static void* shadow_caller(void* raw) {
+    shadow_thr_t* t = raw;
+    ray_vm_t vm;
+    ray_vm_init(&vm, -1);
+    __VM = &vm;
+    ray_rc_sync = true;
+    atomic_store(&t->started, 1);
+    ray_t *r = ray_eval_str("(shloop 300000 3)");
+    t->got = (r && !RAY_IS_ERR(r) && r->type == -RAY_I64) ? r->i64 : -1;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    if (vm.raise_val) ray_release(vm.raise_val);
+    if (vm.return_val) ray_release(vm.return_val);
+    if (vm.trace) ray_release(vm.trace);
+    __VM = NULL;
+    return NULL;
+}
+#endif
+
+static test_result_t test_compile_let_shadow_other_thread(void) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    EVAL_OK("(set shk count)");
+    EVAL_OK("(set shg (fn [] (shk [1 2 3])))");
+    EVAL_I64("(shg)", 3);
+    /* how many of n calls of shg answered `want` */
+    EVAL_OK("(set shloop (fn [n want] (let c 0) (let ok 0) "
+            "(while (< c n) (if (== (shg) want) (let ok (+ ok 1))) (let c (+ c 1))) ok))");
+    EVAL_I64("(shloop 1 3)", 1);
+    EVAL_I64("(do (let shk first) (shloop 1 1))", 1);
+    ray_t* ast = ray_parse("(do (let shk first) (shloop 300000 1))");
+    TEST_ASSERT_TRUE(ast && !RAY_IS_ERR(ast));
+    shadow_thr_t t = { 0, -2 };
+    atomic_store(&ray_parallel_flag, 1);
+    ray_rc_sync = true;
+    pthread_t caller;
+    int64_t mine = -2;
+    int rc = pthread_create(&caller, NULL, shadow_caller, &t);
+    if (!rc) {
+        while (!atomic_load(&t.started)) sched_yield();
+        ray_sleep_ms(5);   /* the caller is in its loop while the `let` holds */
+        /* one level down, as a nested evaluation: only a top-level one
+         * clears the process's progress span, which the other thread's
+         * top-level evaluation clears */
+        __VM->eval_depth++;
+        ray_t* r = ray_eval(ast);
+        __VM->eval_depth--;
+        mine = (r && !RAY_IS_ERR(r) && r->type == -RAY_I64) ? r->i64 : -1;
+        if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+        pthread_join(caller, NULL);
+    }
+    atomic_store(&ray_parallel_flag, 0);
+    ray_rc_sync = false;
+    ray_release(ast);
+    TEST_ASSERT_EQ_I(rc, 0);
+    TEST_ASSERT_EQ_I(mine, 300000);
+    TEST_ASSERT_EQ_I(t.got, 300000);
+    EVAL_I64("(shg)", 3);
+    PASS();
+#else
+    SKIP("requires POSIX threads");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 32. a `let` under restriction (-U) (#2038)
+ *     A restricted request binds only in frames it opened: a `let` at its
+ *     top is refused and hides nothing; one inside its own `do` hides the
+ *     global from a compiled call as from the interpreted one, and is gone
+ *     with the `do`.
+ * ════════════════════════════════════════════════════════════════════ */
+static test_result_t test_compile_let_shadow_restricted(void) {
+    EVAL_OK("(set rsk count)");
+    EVAL_OK("(set rsg (fn [] (rsk [5 6 7])))");
+    EVAL_I64("(rsg)", 3);
+    ray_restrict_save_t saved;
+    ray_eval_restrict_enter(true, &saved);
+    ray_t* refused = ray_eval_str("(let rsk first)");
+    ray_t* after = ray_eval_str("(list (rsk [5 6 7]) (rsg))");
+    ray_t* inner = ray_eval_str("(do (let rsk first) (list (rsk [5 6 7]) (rsg)))");
+    ray_t* gone = ray_eval_str("(list (rsk [5 6 7]) (rsg))");
+    ray_eval_restrict_leave(&saved);
+    bool access = refused && RAY_IS_ERR(refused) &&
+                  strcmp(ray_err_code(refused), "access") == 0;
+    ray_t* fmt[3] = { after, inner, gone };
+    char got[3][32] = { "", "", "" };
+    for (int i = 0; i < 3; i++) {
+        if (fmt[i] && !RAY_IS_ERR(fmt[i])) {
+            ray_t* f = ray_fmt(fmt[i], 0);
+            if (f && !RAY_IS_ERR(f))
+                snprintf(got[i], sizeof got[i], "%.*s", (int)ray_str_len(f), ray_str_ptr(f));
+            if (f) { if (RAY_IS_ERR(f)) ray_error_free(f); else ray_release(f); }
+        }
+        if (fmt[i]) { if (RAY_IS_ERR(fmt[i])) ray_error_free(fmt[i]); else ray_release(fmt[i]); }
+    }
+    if (refused) { if (RAY_IS_ERR(refused)) ray_error_free(refused); else ray_release(refused); }
+    TEST_ASSERT_TRUE(access);
+    TEST_ASSERT_STR_EQ(got[0], "[3 3]");
+    TEST_ASSERT_STR_EQ(got[1], "[5 5]");
+    TEST_ASSERT_STR_EQ(got[2], "[3 3]");
+    EVAL_I64("(rsg)", 3);
+    PASS();
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 33. pmap under a frame `let` (#2038)
+ *     The calling thread reads the frame and a pool worker does not, so a
+ *     function calling a name the `let` hides is not proven for the workers:
+ *     pmap answers as map does, on every run, for a function that already
+ *     ran while the name held count and for one first compiled inside the
+ *     pmap.  A clock that moves 1 ms a reading, read by the probe and by
+ *     the workers, makes every call look heavy, so the rest goes to the
+ *     workers whenever the proof allows;
+ *     the workers' element count shows which route ran.  Named for the TSan
+ *     job's `parallel` filter.
+ * ════════════════════════════════════════════════════════════════════ */
+static _Atomic int64_t g_sp_clock;
+static int64_t sp_clock(void) { return atomic_fetch_add(&g_sp_clock, 1000000) + 1000000; }
+
+static test_result_t test_compile_let_shadow_parallel_pmap(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init(3), RAY_OK);   /* 4 with the caller */
+    ray_pmap_test_clock(sp_clock);
+    ray_pmap_test_task_clock(sp_clock);
+    EVAL_OK("(set spL (map (fn [i] (+ (* 10 i) (til 3))) (til 1024)))");
+    EVAL_OK("(set spk count)");
+    EVAL_OK("(set spg (fn [x] (spk x)))");
+    EVAL_I64("(spg [1])", 1);
+    /* nothing hidden: the workers make most of the elements */
+    int64_t c0 = ray_pmap_test_parallel_elems();
+    EVAL_I64("(sum (pmap spg spL))", 3072);
+    TEST_ASSERT_TRUE(ray_pmap_test_parallel_elems() > c0);
+    /* the firsts: 10 times the sum of til 1024 */
+    EVAL_I64("(do (let spk first) (sum (map spg spL)))", 5237760);
+    int64_t c1 = ray_pmap_test_parallel_elems();
+    for (int i = 0; i < 12; i++) {
+        EVAL_I64("(do (let spk first) (sum (pmap spg spL)))", 5237760);
+        EVAL_OK("(set sph (fn [x] (spk x)))");
+        EVAL_I64("(do (let spk first) (sum (pmap sph spL)))", 5237760);
+    }
+    TEST_ASSERT_EQ_I(ray_pmap_test_parallel_elems(), c1);   /* all on this thread */
+    /* the frame gone: the global, on the workers again */
+    EVAL_I64("(sum (pmap spg spL))", 3072);
+    TEST_ASSERT_TRUE(ray_pmap_test_parallel_elems() > c1);
+    ray_pmap_test_clock(NULL);
+    ray_pmap_test_task_clock(NULL);
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init(0), RAY_OK);
+    PASS();
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 33b. pmap judges a builtin by its own object, not by what its name is
+ *      bound to now (#2115)
+ *     rand reached through another name, with its own name rebound to +,
+ *     is still rand: impure, so every element runs on this thread.  neg
+ *     reached through another name, with its own name rebound to a lambda,
+ *     is still neg: pure, so the workers make most of the elements.  The
+ *     same clock as test 33 makes every call look heavy.
+ * ════════════════════════════════════════════════════════════════════ */
+static test_result_t test_compile_rebound_builtin_parallel_pmap(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init(3), RAY_OK);   /* 4 with the caller */
+    ray_pmap_test_clock(sp_clock);
+    ray_pmap_test_task_clock(sp_clock);
+    EVAL_OK("(set rbL (til 1024))");
+    EVAL_OK("(set rbr rand)");
+    EVAL_OK("(set rand +)");
+    EVAL_OK("(set rbf (fn [x] (+ x (count (rbr 3 10)))))");
+    int64_t c0 = ray_pmap_test_parallel_elems();
+    EVAL_I64("(sum (pmap rbf rbL))", 526848);
+    TEST_ASSERT_EQ_I(ray_pmap_test_parallel_elems(), c0);   /* all on this thread */
+    EVAL_OK("(set rand rbr)");
+    EVAL_OK("(set rbn neg)");
+    EVAL_OK("(set neg (fn [x] x))");
+    EVAL_OK("(set rbg (fn [x] (rbn x)))");
+    EVAL_I64("(sum (pmap rbg rbL))", -523776);
+    TEST_ASSERT_TRUE(ray_pmap_test_parallel_elems() > c0);
+    EVAL_OK("(set neg rbn)");
+    ray_pmap_test_clock(NULL);
+    ray_pmap_test_task_clock(NULL);
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init(0), RAY_OK);
+    PASS();
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 34. A head that gives a symbol under -U (#2026)
+ *     The symbol names a function, which takes the restriction as the same
+ *     call at the top level does: a restricted builtin, unary or variadic,
+ *     is refused with access in a compiled function as on the tree walker,
+ *     an unrestricted one runs, and a trusted lambda runs lifted.
+ * ════════════════════════════════════════════════════════════════════ */
+static const char* u26_code(ray_t* r, char* buf, size_t n) {
+    if (!r) snprintf(buf, n, "null");
+    else if (RAY_IS_ERR(r)) snprintf(buf, n, "err:%s", ray_err_code(r));
+    else {
+        ray_t* f = ray_fmt(r, 0);
+        if (f && !RAY_IS_ERR(f)) snprintf(buf, n, "%.*s", (int)ray_str_len(f), ray_str_ptr(f));
+        else snprintf(buf, n, "fmt?");
+        if (f) { if (RAY_IS_ERR(f)) ray_error_free(f); else ray_release(f); }
+    }
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    return buf;
+}
+
+static test_result_t test_compile_symbol_head_restricted(void) {
+    EVAL_OK("(set u26rd (fn [] ('read \"/nonexistent-2026\")))");
+    EVAL_OK("(set u26cv (fn [] ((first ['.csv.read]) \"/nonexistent-2026.csv\")))");
+    EVAL_OK("(set u26ct (fn [] ((first ['count]) [1 2 3])))");
+    EVAL_OK("(set u26tr (fn [p] (read p)))");
+    EVAL_OK("(.sys.trust 'u26tr)");
+    EVAL_OK("(set u26tc (fn [] ('u26tr \"/nonexistent-2026\")))");
+    static const char* pairs[][2] = {
+        { "('read \"/nonexistent-2026\")",                       "(u26rd)" },
+        { "((first ['.csv.read]) \"/nonexistent-2026.csv\")",   "(u26cv)" },
+        { "((first ['count]) [1 2 3])",                          "(u26ct)" },
+        { "('u26tr \"/nonexistent-2026\")",                     "(u26tc)" },
+    };
+    static const char* want[] = { "err:access", "err:access", "3", NULL };
+    char top[4][64], fun[4][64];
+    ray_restrict_save_t saved;
+    ray_eval_restrict_enter(true, &saved);
+    for (int i = 0; i < 4; i++) {
+        u26_code(ray_eval_str(pairs[i][0]), top[i], sizeof top[i]);
+        u26_code(ray_eval_str(pairs[i][1]), fun[i], sizeof fun[i]);
+    }
+    ray_eval_restrict_leave(&saved);
+    for (int i = 0; i < 4; i++) {
+        TEST_ASSERT_STR_EQ(fun[i], top[i]);
+        if (want[i]) TEST_ASSERT_STR_EQ(fun[i], want[i]);
+    }
+    /* the trusted lambda ran lifted: its read failed, not the restriction */
+    TEST_ASSERT_TRUE(strncmp(fun[3], "err:", 4) == 0 && strcmp(fun[3], "err:access") != 0);
+    PASS();
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 35. An if over a cell of a LIST column under -U (#2264)
+ *     The plan stops at a cell it does not read, and the query runs once
+ *     more with the if left to the evaluator: under the restriction it
+ *     answers as before, and a restricted call in an arm is refused with
+ *     access, as the direct call is.
+ * ════════════════════════════════════════════════════════════════════ */
+static test_result_t test_compile_if_cell_restricted(void) {
+    EVAL_OK("(set T2264u (table [k v l] (list ['a 'a 'b] [1 2 3] (list [1 2] \"two\" 'three))))");
+    static const char* q[] = {
+        "(at (select {p: (if true (first l) \"q\") from: T2264u}) 'p)",
+        "(at (update {p: (if true (first l) \"q\") from: T2264u}) 'p)",
+        "(select {p: (if (> v 2) (first l) ('read \"/nonexistent-2264\")) from: T2264u})",
+        "(select {p: (if (> v 2) ('read \"/nonexistent-2264\") (first l)) from: T2264u})",
+        "(if (> [1 2 3] 2) (first (list [1 2])) ('read \"/nonexistent-2264\"))",
+    };
+    static const char* want[] = { "[1 2]", "err:length", "err:access", "err:access", "err:access" };
+    char got[5][64];
+    ray_restrict_save_t saved;
+    ray_eval_restrict_enter(true, &saved);
+    for (int i = 0; i < 5; i++) u26_code(ray_eval_str(q[i]), got[i], sizeof got[i]);
+    ray_eval_restrict_leave(&saved);
+    for (int i = 0; i < 5; i++) TEST_ASSERT_STR_EQ(got[i], want[i]);
+    PASS();
 }
 
 /* ════════════════════════════════════════════════════════════════════
@@ -1406,8 +2231,21 @@ const test_entry_t compile_entries[] = {
     { "compile/already_compiled",    test_compile_already_compiled,    compile_setup, compile_teardown },
     { "compile/head_is_lambda",      test_compile_head_is_lambda_literal, compile_setup, compile_teardown },
     { "compile/self_zero_args",      test_compile_self_zero_args,      compile_setup, compile_teardown },
+    { "compile/let_shadow_other_thread", test_compile_let_shadow_other_thread, compile_setup, compile_teardown },
+    { "compile/let_shadow_restricted",   test_compile_let_shadow_restricted,   compile_setup, compile_teardown },
+    { "compile/let_shadow_parallel_pmap", test_compile_let_shadow_parallel_pmap, compile_setup, compile_teardown },
+    { "compile/rebound_builtin_parallel_pmap", test_compile_rebound_builtin_parallel_pmap, compile_setup, compile_teardown },
+    { "compile/symbol_head_restricted", test_compile_symbol_head_restricted, compile_setup, compile_teardown },
+    { "compile/if_cell_restricted",     test_compile_if_cell_restricted,     compile_setup, compile_teardown },
     { "compile/default_switch_case", test_compile_default_switch_case, compile_setup, compile_teardown },
     { "compile/depth_guard_small_stack", test_compile_depth_guard_small_stack, compile_setup, compile_teardown },
+    { "compile/depth_guard_large_stack", test_compile_depth_guard_large_stack, compile_setup, compile_teardown },
+    { "compile/plan_depth_small_stack", test_compile_plan_depth_small_stack, compile_setup, compile_teardown },
+    { "compile/nest_walks_small_stack", test_compile_nest_walks_small_stack, compile_setup, compile_teardown },
+    { "compile/plan_depth_helpers", test_compile_plan_depth_helpers, compile_setup, compile_teardown },
+    { "compile/window_scan_small_stack", test_compile_window_scan_small_stack, compile_setup, compile_teardown },
+    { "compile/window_spill_alloc_fail", test_compile_window_spill_alloc_fail, compile_setup, compile_teardown },
+    { "compile/rebind_other_thread", test_compile_rebind_other_thread, compile_setup, compile_teardown },
     { "compile/shared_lazy_pmap_settles_once", test_compile_shared_lazy_pmap_settles_once, compile_setup, compile_teardown },
     { "compile/shared_lazy_failure_for_each", test_compile_shared_lazy_failure_for_each, compile_setup, compile_teardown },
     { NULL, NULL, NULL, NULL },

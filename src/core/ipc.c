@@ -254,10 +254,23 @@ static ray_poll_t* ipc_ctx_poll(void) {
     return __VM ? (ray_poll_t*)__VM->ipc_poll : NULL;
 }
 
-static void ipc_ctx_set(int64_t handle, ray_poll_t* poll) {
+typedef struct { int64_t handle; uint64_t serial; ray_poll_t* poll; } ipc_ctx_t;
+
+static void ipc_ctx_restore(ipc_ctx_t c) {
     if (!__VM) return;
-    __VM->ipc_handle = handle;
-    __VM->ipc_poll   = poll;
+    __VM->ipc_handle = c.handle;
+    __VM->ipc_serial = c.serial;
+    __VM->ipc_poll   = c.poll;
+}
+
+/* The connection at `handle` is the one served from here on; answers what
+ * ipc_ctx_restore gives back. */
+static ipc_ctx_t ipc_ctx_enter(int64_t handle, ray_poll_t* poll) {
+    ipc_ctx_t prev = { ipc_ctx_handle(), __VM ? __VM->ipc_serial : 0, ipc_ctx_poll() };
+    if (!poll) poll = prev.poll;
+    ray_selector_t* sel = ray_poll_get(poll, handle);
+    ipc_ctx_restore((ipc_ctx_t){ handle, sel ? sel->serial : 0, poll });
+    return prev;
 }
 
 static _Thread_local bool g_auto_journal_eval = false;
@@ -291,6 +304,10 @@ int64_t ray_ipc_current_handle(void) {
     return ipc_ctx_handle();
 }
 
+bool ray_ipc_current_open(void) {
+    return __VM && ray_poll_still(ipc_ctx_poll(), __VM->ipc_handle, __VM->ipc_serial);
+}
+
 /* Fetch the hook lambda if one is installed and is in fact a lambda.
  * Non-lambda bindings (cleared via `set .ipc.on.X 0` or never bound)
  * yield NULL — caller falls back to default behaviour.  Returns a
@@ -319,7 +336,7 @@ static ray_t* hook_lookup(int idx) {
  * (silent, and invisible at the call site) or failing the close (which
  * would break the FFI teardown that runtime.c:50-54 explicitly supports).
  *
- * Binding also restores `.ipc.handle` inside the hook: ipc_ctx_set stores
+ * Binding also restores `.ipc.handle` inside the hook: ipc_ctx_enter stores
  * through __VM and returns early without one, so on a VM-less thread the
  * hook would otherwise see a handle of -1.
  *
@@ -329,10 +346,11 @@ static ray_t* hook_lookup(int idx) {
  * release raise_val and trace, then free.  Grown scope frames are not
  * walked, matching that same teardown — a hook that returns normally has
  * already popped its scopes. */
-typedef struct { ray_vm_t* owned; } hook_vm_t;
+typedef struct { ray_vm_t* owned; ray_t* exec; } hook_vm_t;
 
 static bool hook_vm_bind(hook_vm_t* hv) {
     hv->owned = NULL;
+    hv->exec = NULL;
     if (__VM) return true;                      /* already on a VM thread */
     ray_vm_t* vm = (ray_vm_t*)ray_alloc_raw(sizeof(ray_vm_t));
     if (!vm) {
@@ -342,6 +360,11 @@ static bool hook_vm_bind(hook_vm_t* hv) {
         return false;
     }
     ray_vm_init(vm, -1);                        /* id -1: not a pool VM */
+    /* The hook's calls run in an exec area from this thread's heap, not
+     * in a sys mapping made and unmade per dispatch. */
+    hv->exec = ray_alloc(sizeof(ray_exec_t));
+    if (hv->exec && !RAY_IS_ERR(hv->exec)) vm->exec_area = ray_data(hv->exec);
+    else { hv->exec = NULL; vm->exec_busy = true; }
     __VM = vm;
     hv->owned = vm;
     return true;
@@ -352,6 +375,7 @@ static void hook_vm_unbind(hook_vm_t* hv) {
     if (hv->owned->raise_val) ray_release(hv->owned->raise_val);
     if (hv->owned->return_val) ray_release(hv->owned->return_val);
     if (hv->owned->trace) ray_release(hv->owned->trace);
+    if (hv->exec) { ray_free(hv->exec); hv->exec = NULL; }
     __VM = NULL;
     ray_free_raw(hv->owned);
     hv->owned = NULL;
@@ -378,6 +402,7 @@ static void ipc_drop(ray_t* r) {
  * in, exposed thread-locally so the hook body can use the handle with
  * `.ipc.post` / `.ipc.send` / `.ipc.close`. */
 static void hook_call_lifecycle(ray_poll_t* poll, int idx, int64_t handle) {
+    if (poll && poll->hooks_off) return;
     ray_t* fn = hook_lookup(idx);
     if (!fn) return;
     hook_vm_t hv;
@@ -388,11 +413,9 @@ static void hook_call_lifecycle(ray_poll_t* poll, int idx, int64_t handle) {
         hook_vm_unbind(&hv);
         return;
     }
-    int64_t prev = ipc_ctx_handle();
-    ray_poll_t* prev_poll = ipc_ctx_poll();
-    ipc_ctx_set(handle, poll ? poll : prev_poll);
+    ipc_ctx_t prev = ipc_ctx_enter(handle, poll);
     ray_t* r = call_fn1(fn, arg);
-    ipc_ctx_set(prev, prev_poll);
+    ipc_ctx_restore(prev);
     if (r && RAY_IS_ERR(r)) {
         const char* name = (idx == IPC_HOOK_OPEN) ? ".ipc.on.open" : ".ipc.on.close";
         fprintf(stderr, "ipc: %s hook raised an error (handle=%lld)\n",
@@ -401,6 +424,18 @@ static void hook_call_lifecycle(ray_poll_t* poll, int idx, int64_t handle) {
     ray_release(arg);
     ipc_drop(r);
     hook_vm_unbind(&hv);
+}
+
+/* Release the password atom the auth hook was given, clearing its bytes
+ * first when this is the last reference to them (#2589).  A hook that
+ * kept the string keeps it whole. */
+static void ipc_release_secret(ray_t* p) {
+    bool last = ray_atomic_load(&p->rc) == 1;
+    if (last && ray_str_len(p) >= 7) {          /* long: the bytes are a vector of their own */
+        if (ray_atomic_load(&p->obj->rc) != 1) last = false;
+    }
+    if (last) ray_wipe_secret("hook password", (void*)ray_str_ptr(p), ray_str_len(p));
+    ray_release(p);
 }
 
 /* Call the on.auth hook with (user, pass) string atoms.  Returns:
@@ -437,22 +472,24 @@ static int hook_call_auth(ray_poll_t* poll, int64_t handle,
         if (p && !RAY_IS_ERR(p)) ray_release(p);
         return 0;  /* allocation failure → reject conservatively */
     }
-    int64_t prev = ipc_ctx_handle();
-    ray_poll_t* prev_poll = ipc_ctx_poll();
-    ipc_ctx_set(handle, poll ? poll : prev_poll);
+    ipc_ctx_t prev = ipc_ctx_enter(handle, poll);
     ray_t* r = call_fn2(fn, u, p);
-    ipc_ctx_set(prev, prev_poll);
+    ipc_ctx_restore(prev);
     ray_release(u);
-    ray_release(p);
 
     int ok;
     if (!r || RAY_IS_ERR(r)) {
         fprintf(stderr, "ipc: .ipc.on.auth hook raised an error — rejecting\n");
         ok = 0;
+        ray_raise_clear();   /* the hook's uncaught (raise x) value: nothing reads it */
     } else {
         ok = is_truthy(r) ? 1 : 0;
     }
+    /* The answer first: a hook that answers its password, as (fn [u p] p)
+     * or (list p), or raises it, holds it until the answer and the raised
+     * value go, and only then is the last reference ours to clear (#2589). */
     ipc_drop(r);
+    ipc_release_secret(p);
     return ok;
 }
 
@@ -523,8 +560,8 @@ static int conn_wait_readable(ray_selector_t* sel, int wait_ms)
  * at the deadline (ETIMEDOUT) as ray_sock_send_until does.  On a
  * transport, a full ring waits for the peer to read; the socket is
  * watched meanwhile so a peer that died with the ring full is noticed. */
-static int64_t conn_send_all(ray_selector_t* sel, const uint8_t* buf, size_t len,
-                             int64_t deadline_ms)
+static int64_t conn_send_all_raw(ray_selector_t* sel, const uint8_t* buf, size_t len,
+                                 int64_t deadline_ms)
 {
     ray_xport_t* x = sel->xport;
     if (!x) return ray_sock_send_until((ray_sock_t)sel->fd, buf, len, deadline_ms);
@@ -561,6 +598,20 @@ static int64_t conn_send_all(ray_selector_t* sel, const uint8_t* buf, size_t len
 #endif
 }
 
+/* The same, unless an earlier frame was cut short; a write that fails, its
+ * deadline included, cuts this one. */
+static int64_t conn_send_all(ray_selector_t* sel, const uint8_t* buf, size_t len,
+                             int64_t deadline_ms)
+{
+    if (sel->tx_cut) { errno = EPIPE; return -1; }
+    int64_t n = conn_send_all_raw(sel, buf, len, deadline_ms);
+    if (n < 0) {
+        sel->tx_cut = true;
+        if (!sel->xport && (errno == EPIPE || errno == ECONNRESET)) sel->peer_gone = true;
+    }
+    return n;
+}
+
 static int conn_tx_drain_blocking(ray_poll_t* poll, ray_selector_t* sel,
                                   int64_t deadline_ms)
 {
@@ -572,9 +623,7 @@ static int conn_tx_drain_blocking(ray_poll_t* poll, ray_selector_t* sel,
             conn_send_all(sel, buf->data + buf->offset, (size_t)rem,
                           deadline_ms) < 0)
             return -1;
-        sel->tx.buf = buf->next;
-        buf->next = NULL;
-        ray_poll_buf_free(buf);
+        ray_poll_tx_pop(sel);
     }
     ray_poll_tx_cancel(poll, sel);
     return 0;
@@ -834,6 +883,11 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
      * summary row per handled query.  No-op when logging is disabled. */
     ray_qlog_ctx_t qc;
     ray_qlog_begin(&qc);
+    /* --query-mem does not bound a journaled request.  Its frame is in the
+     * log before it runs, and replay runs it to its end with no limit, so
+     * stopping it live would leave the server in a state that recovery does
+     * not rebuild. */
+    if (!auto_journaled) ray_query_mem_begin();
 
     ray_t* msg = deser_frame(payload, payload_len, hdr->flags);
 
@@ -922,6 +976,7 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
      * client blocks forever waiting for a reply (issue #285). */
     if (result && ray_is_lazy(result))
         result = ray_lazy_materialize(result);  /* consumes the retain */
+    result = ray_query_mem_result(result);
     eval_error = result && RAY_IS_ERR(result);
 
     if (record_lifts) {
@@ -1145,6 +1200,13 @@ static int g_xport_policy = RAY_IPC_XPORT_AUTO;
 
 int ray_ipc_xport_policy_get(void) { return g_xport_policy; }
 
+void ray_ipc_settings_reset(void)
+{
+    g_tx_limit_bytes  = RAY_IPC_TX_DEFAULT_BYTES;
+    g_tx_limit_frames = 0;
+    g_xport_policy    = RAY_IPC_XPORT_AUTO;
+}
+
 bool ray_ipc_xport_policy_set(int policy)
 {
     if (policy < RAY_IPC_XPORT_AUTO || policy > RAY_IPC_XPORT_RDMA) return false;
@@ -1226,7 +1288,7 @@ static void   serve_upgrade(ray_poll_t* poll, int64_t id, ray_ipc_conn_data_t* c
                             ray_poll_buf_t* payload);
 static int    client_upgrade(ray_poll_t* poll, int64_t id, int want, int64_t deadline);
 #ifdef RAY_IPC_XPORT
-static void   shm_offers_drop_conn(ray_poll_t* poll, int64_t id, const void* cd);
+static void   shm_offers_drop_conn(ray_poll_t* poll, int64_t id, uint64_t serial);
 static bool   client_switch(ray_poll_t* poll, int64_t id, ray_xport_t* x);
 static void   shm_side_listen(ray_poll_t* poll);
 #endif
@@ -1465,10 +1527,22 @@ static void ipc_install_oob_cancel(void)
  * context is saved and given back.  A byte taken in the nested request is
  * that request's, and the outer one answers to its own byte again once it
  * resumes. */
-typedef struct {
+typedef struct ipc_req_ctx {
     ray_cancel_save_t csave;
     int prev_fd, prev_seq, prev_taken, prev_kind;
+    struct ipc_req_ctx* outer;
 } ipc_req_ctx_t;
+static _Thread_local ipc_req_ctx_t* g_req_ctx;   /* of the request this thread evaluates */
+
+/* `fd` is about to close: no request answers to it any more, neither the
+ * running one nor an outer one, so a byte on the next socket with its number
+ * cancels none of them. */
+static void ipc_request_fd_closes(int fd)
+{
+    for (ipc_req_ctx_t* c = g_req_ctx; c; c = c->outer)
+        if (c->prev_fd == fd) c->prev_fd = -1;
+    if (ipc_active_fd(atomic_load_explicit(&g_ipc_active, memory_order_relaxed)) == fd) ipc_unpublish();
+}
 
 /* A request on `fd` answering to cancel number `seq` starts.  The order
  * matters (#1758).  The outer request's pair is unpublished and any
@@ -1487,6 +1561,8 @@ static void ipc_request_enter(ipc_req_ctx_t* c, int fd, int seq, int kind)
     c->prev_fd   = ipc_active_fd(prev);
     c->prev_seq  = ipc_active_seq(prev);
     ipc_unpublish();
+    c->outer  = g_req_ctx;
+    g_req_ctx = c;
     c->prev_taken = atomic_load(&g_ipc_oob_taken);
     ray_cancel_request_begin(&c->csave);
     c->prev_kind = g_ipc_active_kind;
@@ -1509,6 +1585,7 @@ static void ipc_request_enter(ipc_req_ctx_t* c, int fd, int seq, int kind)
 static bool ipc_request_leave(ipc_req_ctx_t* c)
 {
     ipc_unpublish();
+    g_req_ctx = c->outer;
     ray_cancel_request_end(&c->csave);
     bool taken = atomic_load(&g_ipc_oob_taken) != 0;
     atomic_store(&g_ipc_oob_taken, c->prev_taken);
@@ -1584,8 +1661,10 @@ static ray_t* ipc_accept(ray_poll_t* poll, ray_selector_t* sel)
         return NULL;
     }
 
-    /* Request 2 bytes for handshake */
+    /* Request 2 bytes for handshake.  An accepted connection is never a
+     * listener. */
     ray_selector_t* ns = ray_poll_get(poll, id);
+    if (ns) ns->listener = false;
     if (ns) ray_poll_rx_request(poll, ns, 2);
 
     return NULL;
@@ -1679,6 +1758,11 @@ static ray_t* ipc_read_creds(ray_poll_t* poll, ray_selector_t* sel)
         int hook_ok = hook_call_auth(poll, sel->id, sel->rx.buf->data + 1, cred_len);
         if (hook_ok == 0) ok = false;
     }
+    /* The receive buffer is reused for the next reads, which overwrite
+     * only its first bytes: the credentials go now, whatever the answer
+     * (#2589). */
+    ray_wipe_secret("received", sel->rx.buf->data, (size_t)need);
+    sel->rx.buf->offset = 0;   /* nothing received is left for ipc_on_close */
 
     uint8_t result = ok ? 0x00 : 0x01;
     ray_sock_send((ray_sock_t)sel->fd, &result, 1);
@@ -1741,6 +1825,7 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
     ray_ipc_header_t hdr     = cd->hdr;
     ray_poll_buf_t*  payload = sel->rx.buf;
     int64_t          id      = sel->id;
+    const uint64_t   serial  = sel->serial;
     sel->rx.buf = NULL;
     cd->phase = RAY_IPC_PHASE_HEADER;
     sel->rx.read_fn = ipc_read_header;
@@ -1805,9 +1890,7 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
      * runs inside eval_payload.  Save/restore so a hook that itself
      * opens a nested IPC round-trip doesn't leave the wrong handle
      * visible when its caller resumes. */
-    int64_t prev_handle = ipc_ctx_handle();
-    ray_poll_t* prev_poll = ipc_ctx_poll();
-    ipc_ctx_set(id, poll);
+    ipc_ctx_t prev = ipc_ctx_enter(id, poll);
 
     /* If THIS client already requested cancel (an OOB byte is pending on its
      * socket) — e.g. it Ctrl-C'd while its request waited behind another
@@ -1835,7 +1918,7 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
         if (ipc_request_leave(&rc)) taken = 1;
     }
 
-    ipc_ctx_set(prev_handle, prev_poll);
+    ipc_ctx_restore(prev);
     ray_eval_restrict_leave(&prev_restricted);
     ray_poll_buf_free(payload);
 
@@ -1843,12 +1926,12 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
      * very connection (`.ipc.close` on its own handle) — revalidate the
      * selector before writing to its fd. */
     if (hdr.msgtype == RAY_IPC_MSG_SYNC) {
-        ray_selector_t* cur = ray_poll_get(poll, id);
+        ray_selector_t* cur = ray_poll_still(poll, id, serial);
         /* Flush any multicast frame still queued to this fd before the RESP,
          * so the reply lands on a frame boundary instead of splicing into a
          * half-sent push.  A drain error means the peer is gone — skip the
          * write and let the poll/pump layer deregister it. */
-        if (cur && cur->data == (void*)cd &&
+        if (cur &&
             conn_tx_drain_blocking(poll, cur, -1) == 0)
             {
                 ray_ipc_conn_data_t* rcd = (ray_ipc_conn_data_t*)cur->data;
@@ -1895,10 +1978,19 @@ static void ipc_on_close(ray_poll_t* poll, ray_selector_t* sel)
      * so one handler can tell the direction. */
     if (sel->data) {
         ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
+        /* A login that stops partway (a short or broken read, the peer
+         * gone, the server stopped) leaves the credentials it sent in the
+         * receive buffer, which is freed next: clear them first (#2589). */
+        if (sel->rx.read_fn == ipc_read_creds && sel->rx.buf && sel->rx.buf->offset > 0)
+            ray_wipe_secret("partial", sel->rx.buf->data, (size_t)sel->rx.buf->offset);
         if (cd->phase == RAY_IPC_PHASE_HEADER ||
             cd->phase == RAY_IPC_PHASE_PAYLOAD) {
             hook_call_lifecycle(poll, IPC_HOOK_CLOSE, sel->id);
+            ray_mcast_on_close(poll, sel->id);   /* what the hook subscribed */
         }
+        /* After the hook: what it posts and sends goes where the peer reads,
+         * and a move to a transport that a send of its completed ends here. */
+        ray_poll_xport_detach(poll, sel);
         /* A RESP deposited for a sync wait that never consumed it
          * (connection died mid-round-trip) would otherwise leak. */
         if (cd->sync_resp) {
@@ -1921,11 +2013,12 @@ static void ipc_on_close(ray_poll_t* poll, ray_selector_t* sel)
             cd->switch_xport = NULL;
         }
 #ifdef RAY_IPC_XPORT
-        shm_offers_drop_conn(poll, sel->id, cd);
+        shm_offers_drop_conn(poll, sel->id, sel->serial);
 #endif
         ray_sys_free(sel->data);
         sel->data = NULL;
     }
+    ipc_request_fd_closes((int)sel->fd);
     ray_sock_close((ray_sock_t)sel->fd);
 }
 
@@ -1957,8 +2050,10 @@ static void ipc_on_close(ray_poll_t* poll, ray_selector_t* sel)
 
 /* One UPGRADE frame, written straight to the socket: the connection is on
  * TCP while it negotiates, and its queue was drained first. */
-static int upgrade_send(ray_sock_t fd, const uint8_t* rec, size_t n)
+static int upgrade_send(ray_selector_t* sel, const uint8_t* rec, size_t n)
 {
+    if (sel->tx_cut) return -1;
+    ray_sock_t fd = (ray_sock_t)sel->fd;
     ray_ipc_header_t hdr = {
         .prefix  = RAY_SERDE_PREFIX,
         .version = RAY_SERDE_WIRE_VERSION,
@@ -1967,8 +2062,9 @@ static int upgrade_send(ray_sock_t fd, const uint8_t* rec, size_t n)
         .msgtype = RAY_IPC_MSG_UPGRADE,
         .size    = (int64_t)n,
     };
-    if (ray_sock_send(fd, &hdr, sizeof hdr) < 0) return -1;
-    return ray_sock_send(fd, rec, n) < 0 ? -1 : 0;
+    if (ray_sock_send(fd, &hdr, sizeof hdr) >= 0 && ray_sock_send(fd, rec, n) >= 0) return 0;
+    sel->tx_cut = true;
+    return -1;
 }
 
 #ifdef RAY_IPC_XPORT
@@ -1990,7 +2086,7 @@ typedef struct {
     uint8_t      token[XP_TOKEN_LEN];
     ray_poll_t*  poll;
     int64_t      conn_id;
-    const void*  cd;        /* the connection's data, to tell a reused id apart */
+    uint64_t     serial;    /* the connection's, to tell a reused id apart */
     ray_xport_t* xport;
     int          fds[3];
     int64_t      made_ms;
@@ -2022,11 +2118,11 @@ static void shm_offers_expire(void)
             shm_offer_drop(&g_offers[i]);
 }
 
-static void shm_offers_drop_conn(ray_poll_t* poll, int64_t id, const void* cd)
+static void shm_offers_drop_conn(ray_poll_t* poll, int64_t id, uint64_t serial)
 {
     for (int i = 0; i < SHM_OFFERS_MAX; i++)
         if (g_offers[i].used && g_offers[i].poll == poll &&
-            g_offers[i].conn_id == id && g_offers[i].cd == cd)
+            g_offers[i].conn_id == id && g_offers[i].serial == serial)
             shm_offer_drop(&g_offers[i]);
 }
 
@@ -2161,10 +2257,9 @@ static void server_switch(ray_poll_t* poll, int64_t id, ray_xport_t* x)
 {
     ray_selector_t* conn = ray_poll_get(poll, id);
     if (!conn) { x->ops->destroy(x); return; }
-    ray_sock_t sock = (ray_sock_t)conn->fd;
     if (conn_move(poll, id, x, true)) {
         uint8_t switched = XP_SWITCHED;
-        if (upgrade_send(sock, &switched, 1) < 0) ray_poll_deregister(poll, id);
+        if (upgrade_send(conn, &switched, 1) < 0) ray_poll_deregister(poll, id);
     }
 }
 
@@ -2184,7 +2279,7 @@ static bool client_switch(ray_poll_t* poll, int64_t id, ray_xport_t* x)
     int64_t deadline = cd ? cd->switch_deadline : -1;
     uint8_t switched = XP_SWITCHED;
     if (conn_tx_drain_blocking(poll, conn, deadline) < 0 ||
-        upgrade_send((ray_sock_t)conn->fd, &switched, 1) < 0) {
+        upgrade_send(conn, &switched, 1) < 0) {
         x->ops->destroy(x);
         ray_poll_deregister(poll, id);
         return false;
@@ -2245,8 +2340,7 @@ static ray_t* shm_side_read(ray_poll_t* poll, ray_selector_t* sel)
     for (int i = 0; i < 3; i++) close(taken.fds[i]);
     ray_poll_deregister(poll, sel->id);
 
-    ray_selector_t* conn = ray_poll_get(poll, taken.conn_id);
-    if (!sent || !conn || conn->data != taken.cd) {
+    if (!sent || !ray_poll_still(poll, taken.conn_id, taken.serial)) {
         taken.xport->ops->destroy(taken.xport);
         return NULL;
     }
@@ -2421,10 +2515,12 @@ static int upgrade_wait(ray_poll_t* poll, int64_t id, int64_t deadline, ray_poll
     ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
     cd->upgrade_waiting = true;
     cd->upgrade_resp    = NULL;
+    const uint64_t serial = sel->serial;
     for (;;) {
         int rc = ray_poll_serve_rx(poll, id);
-        sel = ray_poll_get(poll, id);
-        if (!sel || sel->data != (void*)cd) return -1;
+        sel = ray_poll_still(poll, id, serial);
+        if (!sel) return -1;
+        if (rc > 0) continue;   /* all that has come, as a sync send's wait below */
         if (cd->upgrade_resp) {
             *reply = cd->upgrade_resp;
             cd->upgrade_resp    = NULL;
@@ -2445,7 +2541,7 @@ static int upgrade_exchange(ray_poll_t* poll, int64_t id, const uint8_t* rec, si
 {
     ray_selector_t* sel = ray_poll_get(poll, id);
     if (!sel || conn_tx_drain_blocking(poll, sel, deadline) < 0 ||
-        upgrade_send((ray_sock_t)sel->fd, rec, n) < 0)
+        upgrade_send(sel, rec, n) < 0)
         return -1;
     return upgrade_wait(poll, id, deadline, reply);
 }
@@ -2493,7 +2589,7 @@ static void serve_upgrade(ray_poll_t* poll, int64_t id, ray_ipc_conn_data_t* cd,
         shm_side_t* side = shm_side_for(poll);
         if (side && *me && memcmp(r + 1, me, RAY_SHM_IDENTITY_LEN) == 0) {
             shm_offers_expire();
-            shm_offers_drop_conn(poll, id, cd);   /* at most one offer per connection */
+            shm_offers_drop_conn(poll, id, sel->serial);   /* at most one offer per connection */
             shm_offer_t* slot = NULL;
             for (int i = 0; i < SHM_OFFERS_MAX && !slot; i++)
                 if (!g_offers[i].used) slot = &g_offers[i];
@@ -2507,7 +2603,7 @@ static void serve_upgrade(ray_poll_t* poll, int64_t id, ray_ipc_conn_data_t* cd,
                     memcpy(slot->token, token, sizeof token);
                     slot->poll    = poll;
                     slot->conn_id = id;
-                    slot->cd      = cd;
+                    slot->serial  = sel->serial;
                     slot->xport   = x;
                     memcpy(slot->fds, fds, sizeof fds);
                     slot->made_ms = ray_time_now_ms();
@@ -2540,7 +2636,7 @@ static void serve_upgrade(ray_poll_t* poll, int64_t id, ray_ipc_conn_data_t* cd,
     (void)kind; (void)cd;
 #endif
     if (conn_tx_drain_blocking(poll, sel, -1) < 0 ||
-        upgrade_send((ray_sock_t)sel->fd, answer, alen) < 0) {
+        upgrade_send(sel, answer, alen) < 0) {
         if (rdma) rdma->ops->destroy(rdma);
         ray_poll_deregister(poll, id);
         return;
@@ -2557,17 +2653,19 @@ static void serve_upgrade(ray_poll_t* poll, int64_t id, ray_ipc_conn_data_t* cd,
 /* The client's wait for the server's XP_SWITCHED with `x` made: the rx
  * pump moves the connection as the frame is read (client_switch).  0 when
  * it moved to `x`; -1 when it did not (the caller closes it). */
-static int client_await_switch(ray_poll_t* poll, int64_t id, ray_ipc_conn_data_t* cd,
-                               ray_xport_t* x, int64_t deadline)
+static int client_await_switch(ray_poll_t* poll, int64_t id, ray_xport_t* x, int64_t deadline)
 {
+    ray_selector_t* sel = ray_poll_get(poll, id);
+    ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
     cd->switch_xport    = x;
     cd->switch_deadline = deadline;
+    const uint64_t serial = sel->serial;
     ray_poll_buf_t* reply = NULL;
     int rc = upgrade_wait(poll, id, deadline, &reply);
     uint8_t k = reply_kind(reply);
     ray_poll_buf_free(reply);
-    ray_selector_t* sel = ray_poll_get(poll, id);
-    if (!sel || sel->data != (void*)cd) return -1;   /* closed: its close took x */
+    sel = ray_poll_still(poll, id, serial);
+    if (!sel) return -1;                             /* closed: its close took x */
     if (cd->switch_xport) {                          /* never moved */
         cd->switch_xport->ops->destroy(cd->switch_xport);
         cd->switch_xport = NULL;
@@ -2627,7 +2725,7 @@ static int client_upgrade(ray_poll_t* poll, int64_t id, int want, int64_t deadli
             if (fetched < 0) return -1;
             ray_xport_t* x = ray_shm_attach(ring, fds);   /* consumes fds */
             if (!x) return -1;
-            return client_await_switch(poll, id, cd, x, deadline);
+            return client_await_switch(poll, id, x, deadline);
         }
         ray_poll_buf_free(reply);
         return miss;   /* refused: stay on TCP (AUTO never tries RDMA on one host) */
@@ -2658,12 +2756,12 @@ static int client_upgrade(ray_poll_t* poll, int64_t id, int want, int64_t deadli
             uint8_t word = reach ? XP_READY : XP_REFUSE;
             sel = ray_poll_get(poll, id);
             if (!sel || conn_tx_drain_blocking(poll, sel, deadline) < 0 ||
-                upgrade_send((ray_sock_t)sel->fd, &word, 1) < 0) {
+                upgrade_send(sel, &word, 1) < 0) {
                 x->ops->destroy(x);
                 return -1;
             }
             if (!reach) { x->ops->destroy(x); return miss; }
-            return client_await_switch(poll, id, cd, x, deadline);
+            return client_await_switch(poll, id, x, deadline);
         }
         ray_poll_buf_free(reply);
         x->ops->destroy(x);
@@ -2696,6 +2794,8 @@ int64_t ray_ipc_listen_at(ray_poll_t* poll, const char* host, uint16_t port)
         ray_sock_close(fd);
         return -1;
     }
+    ray_selector_t* ls = ray_poll_get(poll, id);
+    if (ls) ls->listener = true;   /* the mark ray_poll_listener_port reads */
 #ifdef RAY_IPC_XPORT
     /* And the private Unix socket the same-host transport hands its
      * rings over.  Best effort: without it, no shared-memory offers. */
@@ -2751,7 +2851,8 @@ static ray_selector_t* conn_resolve(ray_poll_t** poll_out, int64_t handle)
  * Mirrors the per-event rx loop in the poll backends; used by sync
  * sends to wait for their RESP while still dispatching any interleaved
  * frames (pushed ASYNCs, nested SYNC requests).  Returns 0 when the
- * socket has no more data right now, -1 if the selector was
+ * socket has no more data right now, 1 when there may be more (its turn
+ * ended: call again), -1 if the selector was
  * deregistered (peer closed or protocol error). */
 static int conn_pump(ray_poll_t* poll, int64_t id)
 {
@@ -3007,14 +3108,18 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
          * bytes at most.  (255 passed this check before and wrapped the
          * length byte to 0, #1947.) */
         if (cred_len < 0 || cred_len > 254) {
+            ray_wipe_secret("cred", cred, sizeof cred);
             ray_sock_close(fd);
             return RAY_IPC_ERR_CREDENTIALS;
         }
         cred_len++; /* include null terminator */
         uint8_t len_byte = (uint8_t)cred_len;
-        if (ray_sock_send(fd, &len_byte, 1) < 0 ||
-            ray_sock_send(fd, cred, cred_len) < 0) {
-            int e = errno;
+        bool sent = ray_sock_send(fd, &len_byte, 1) >= 0 &&
+                    ray_sock_send(fd, cred, cred_len) >= 0;
+        int e = errno;
+        /* Sent or not, the copy is no longer needed (#2589). */
+        ray_wipe_secret("cred", cred, sizeof cred);
+        if (!sent) {
             ray_sock_close(fd);
             return handshake_fail_code(e);
         }
@@ -3097,10 +3202,10 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
      * server pushes meanwhile is dispatched, not lost. */
     if ((peer_caps & RAY_IPC_CAP_XPORT) || want != RAY_IPC_XPORT_AUTO) {
         int64_t deadline = ray_time_now_ms() + connect_to;
+        const uint64_t serial = ns ? ns->serial : 0;
         int rc = client_upgrade(poll, id, want, deadline);
         if (rc < 0) {
-            ray_selector_t* cur = ray_poll_get(poll, id);
-            if (cur && cur->data == (void*)cd) ray_poll_deregister(poll, id);
+            if (ray_poll_still(poll, id, serial)) ray_poll_deregister(poll, id);
             return rc == RAY_IPC_ERR_TRANSPORT ? RAY_IPC_ERR_TRANSPORT : RAY_IPC_ERR_UPGRADE;
         }
     }
@@ -3112,11 +3217,35 @@ void ray_ipc_close(int64_t handle)
 {
     ray_poll_t* poll;
     ray_selector_t* sel = conn_resolve(&poll, handle);
-    if (!sel) return;
+    if (!sel || sel->closing) return;   /* closing already: as a closed handle */
     /* Deregister fires ipc_on_close: socket closed, conn data freed,
      * and the on.close hook for inbound connections — so a server can
      * kick a client through the same handle its hooks were given. */
+    sel->by_us = true;
     ray_poll_deregister(poll, sel->id);
+}
+
+uint64_t ray_ipc_handle_serial(int64_t handle)
+{
+    ray_selector_t* sel = conn_resolve(NULL, handle);
+    return sel ? sel->serial : 0;
+}
+
+void ray_ipc_close_serial(int64_t handle, uint64_t serial)
+{
+    if (serial && ray_ipc_handle_serial(handle) == serial) ray_ipc_close(handle);
+}
+
+void ray_ipc_drop(int64_t handle, uint64_t serial)
+{
+    ray_poll_t* poll;
+    ray_selector_t* sel = conn_resolve(&poll, handle);
+    if (!sel || sel->serial != serial) return;
+    /* A peer that wrote and went: the poll loop runs what it wrote, then
+     * ends the connection on the hangup. */
+    char b;
+    if (sel->peer_gone && recv((ray_sock_t)sel->fd, &b, 1, MSG_PEEK) > 0) return;
+    ray_poll_deregister(poll, handle);
 }
 
 /* Sync round-trip on any connection handle.  Writes a SYNC frame, then
@@ -3285,6 +3414,7 @@ static ray_t* sync_send_wait(int64_t handle, ray_t* msg, uint8_t extra_flags,
     cd->sync_ready   = false;
     cd->sync_resp    = NULL;
     int64_t id = sel->id;
+    const uint64_t serial = sel->serial;
     /* The request this thread evaluates was cancelled: its server is told
      * once, and the cancel stays the request's (it unwinds on the reply). */
     bool req_cancel_sent = false;
@@ -3293,13 +3423,17 @@ static ray_t* sync_send_wait(int64_t handle, ray_t* msg, uint8_t extra_flags,
         /* Process anything already buffered/readable first, then block
          * for more.  The pump can deregister the selector (peer died) —
          * conn data is freed with it, so re-resolve every iteration.
-         * The data-pointer compare also guards against this id being
-         * reused by a NEW connection opened inside a dispatched eval:
-         * that conn's state must not be mistaken for ours. */
+         * ray_poll_still also guards against this id being reused by a NEW
+         * connection opened inside a dispatched eval: that conn's state
+         * must not be mistaken for ours. */
         int rc = conn_pump(poll, id);
-        sel = ray_poll_get(poll, id);
-        if (!sel || sel->data != (void*)cd)
+        sel = ray_poll_still(poll, id, serial);
+        if (!sel)
             return ray_error("io", "connection closed");
+        /* All that has come is run first, however many turns it takes: what
+         * is behind the reply before the send returns, and a reply behind
+         * other messages is found before the deadline is looked at. */
+        if (rc > 0) continue;
         if (cd->sync_ready) {
             ray_t* result = cd->sync_resp;
             cd->sync_resp    = NULL;
@@ -3402,11 +3536,19 @@ ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg)
     }
     ray_poll_t* poll;
     ray_selector_t* sel = conn_resolve(&poll, handle);
-    ray_err_t rc = (!sel || conn_tx_drain_blocking(poll, sel, -1) < 0 ||
-                    conn_write_msg(sel, msg,
-                                   RAY_IPC_MSG_ASYNC, 0,
-                                   conn_threshold(sel), -1) < 0)
+    /* In the close hook of a connection that ends over what its peer did (it
+     * went, or let its queue fill), nothing waits for that peer to read:
+     * what does not go out at once is an error, and nothing may follow a
+     * message cut short. */
+    bool now = sel && sel->closing && !sel->by_us;
+    int64_t deadline = now ? 0 : -1;
+    ray_err_t rc = (!sel || (now && sel->tx.buf) || conn_tx_drain_blocking(poll, sel, -1) < 0)
                    ? RAY_ERR_IO : RAY_OK;
+    if (rc == RAY_OK && conn_write_msg(sel, msg, RAY_IPC_MSG_ASYNC, 0,
+                                       conn_threshold(sel), deadline) < 0) {
+        rc = RAY_ERR_IO;
+        if (now && sel->tx_cut) ray_poll_deregister(poll, sel->id);   /* not for a message refused unwritten */
+    }
     if (owned) ray_release(msg);
     return rc;
 }
@@ -3418,19 +3560,11 @@ static void conn_tx_limits(ray_selector_t* sel, int64_t* bytes, int64_t* frames)
 }
 
 /* Bytes still to be written across the queue, and the number of queued
- * frames.  Saturates at INT64_MAX rather than overflowing. */
+ * frames: the totals the queue keeps as frames join and leave it. */
 static int64_t conn_tx_pending(ray_selector_t* sel, int64_t* frames_out)
 {
-    int64_t pending = 0, frames = 0;
-    for (ray_poll_buf_t* b = sel ? sel->tx.buf : NULL; b; b = b->next) {
-        if (b->size > b->offset) {
-            int64_t rem = b->size - b->offset;
-            pending = (pending > INT64_MAX - rem) ? INT64_MAX : pending + rem;
-            frames++;
-        }
-    }
-    if (frames_out) *frames_out = frames;
-    return pending;
+    if (frames_out) *frames_out = sel ? sel->tx.queued_frames : 0;
+    return sel ? sel->tx.queued_bytes : 0;
 }
 
 /* Admit `frame` to the queue if the configured backlog allows it. */
@@ -3443,14 +3577,17 @@ static int conn_tx_append(ray_poll_t* poll, ray_selector_t* sel, ray_poll_buf_t*
     conn_tx_limits(sel, &limit_bytes, &limit_frames);
     int64_t frames = 0;
     int64_t pending = conn_tx_pending(sel, &frames);
-    if (add < 0 || pending > limit_bytes - add) return -1;
+    if (pending > limit_bytes - add) return -1;
     if (limit_frames > 0 && frames + 1 > limit_frames) return -1;
 
-    ray_poll_buf_t** tail = &sel->tx.buf;
-    while (*tail) tail = &(*tail)->next;
-    *tail = frame;
+    frame->next = NULL;
+    if (sel->tx.buf) sel->tx.tail->next = frame;
+    else             sel->tx.buf = frame;
+    sel->tx.tail = frame;
+    sel->tx.queued_frames = frames + 1;
 
     int64_t now = pending + add;
+    sel->tx.queued_bytes = now;
     if (now > sel->tx.hwm_bytes) sel->tx.hwm_bytes = now;
     if (poll && now > poll->tx_hwm_bytes) poll->tx_hwm_bytes = now;
     return 0;
@@ -3507,16 +3644,54 @@ ray_err_t ray_ipc_frame_async_at(ray_t* msg, size_t compress_threshold,
     return RAY_OK;
 }
 
+/* A publication behind a standing queue first lets the queue take the
+ * room its peer has made since it formed.  Only the loop's wait and a
+ * reply's drain wrote it otherwise, so a request that kept publishing left
+ * it standing until it ended, while the subscriber sat idle on an empty
+ * ring or socket.
+ *
+ * A transport tells its room by a read of shared memory, so every
+ * publication tries it.  A socket tells it only by a send, so a try that
+ * moves nothing doubles the number of publications that pass before the
+ * next, up to RAY_IPC_TX_RETRY_MAX, and one that moves something makes
+ * the next publication try again: a peer that does not read costs a send
+ * per RAY_IPC_TX_RETRY_MAX publications, and one that reads again is
+ * written within that many.  -1 when the write failed. */
+#define RAY_IPC_TX_RETRY_MAX 64
+
+static int conn_tx_retry(ray_poll_t* poll, ray_selector_t* sel)
+{
+    if (!sel->xport && sel->tx.retry_skip > 0) {
+        sel->tx.retry_skip--;
+        return 0;
+    }
+    ray_poll_buf_t* head = sel->tx.buf;
+    int64_t at = head->offset;
+    if (ray_poll_tx_flush(poll, sel) < 0) return -1;
+    /* the head is still queued, and so still allocated, when it is the head */
+    if (sel->tx.buf != head || head->offset != at)
+        sel->tx.retry_gap = 0;
+    else if (sel->tx.retry_gap < RAY_IPC_TX_RETRY_MAX)
+        sel->tx.retry_gap = sel->tx.retry_gap ? (uint16_t)(sel->tx.retry_gap * 2) : 1;
+    sel->tx.retry_skip = sel->tx.retry_gap;
+    return 0;
+}
+
 ray_err_t ray_ipc_try_send_frame(int64_t handle, ray_poll_frame_t* frame)
 {
     if (!frame) return RAY_ERR_TYPE;
     ray_poll_t* poll;
     ray_selector_t* sel = conn_resolve(&poll, handle);
-    if (!sel) return RAY_ERR_IO;
+    if (!sel || sel->tx_cut) return RAY_ERR_IO;
 
     /* The queue node holds its own reference; the caller keeps its own. */
     ray_poll_buf_t* node = ray_poll_buf_from_frame(frame);
     if (!node) return RAY_ERR_OOM;
+
+    if (sel->tx.buf && conn_tx_retry(poll, sel) < 0) {
+        ray_poll_buf_free(node);
+        return RAY_ERR_IO;
+    }
 
     int rc = 0;
     if (sel->tx.buf) {
@@ -3528,7 +3703,10 @@ ray_err_t ray_ipc_try_send_frame(int64_t handle, ray_poll_frame_t* frame)
     if (rc == 0) {
         ray_poll_buf_free(node);
     } else if (rc > 0) {
+        if (!sel->tx.buf)               /* a new queue starts trying at once */
+            sel->tx.retry_gap = sel->tx.retry_skip = 0;
         if (conn_tx_append(poll, sel, node) < 0) {
+            if (node->offset > 0) sel->tx_cut = true;
             ray_poll_buf_free(node);
             return RAY_ERR_IO;
         }

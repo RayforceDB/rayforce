@@ -1,0 +1,34 @@
+;; #2067: avgs on an empty TIMESPAN vector answered F64 where a TIMESPAN
+;; vector with rows answers TIMESPAN: the run returned early for an empty
+;; input, before the conversion that makes the running mean of durations
+;; durations.  Every return of the run now goes through that conversion,
+;; so a time-series builtin's result type no longer depends on the length.
+(set E (as 'TIMESPAN []))
+(set P (as 'TIMESPAN [1 2]))
+(set M (fn [e] (at e 'msg)))
+
+;; the issue's forms
+(type (avgs E)) -- 'TIMESPAN
+(type (avgs P)) -- 'TIMESPAN
+(type (mavg 2 E)) -- 'TIMESPAN
+(type (mdev 2 E)) -- 'TIMESPAN
+
+;; a step after it takes the empty value as it takes one with rows
+(try (prds (avgs E)) M) -- "prds expects a numeric vector, got TIMESPAN"
+(try (prds (avgs P)) M) -- "prds expects a numeric vector, got TIMESPAN"
+(type (sums (avgs E))) -- 'TIMESPAN
+(type (deltas (avgs E))) -- 'TIMESPAN
+
+;; in a query over no rows and over rows
+(set T (table [k c] (list [1 2] P)))
+(type (at (select {r: (avgs c) from: (take T 0)}) 'r)) -- 'TIMESPAN
+(type (at (select {r: (avgs c) from: T}) 'r)) -- 'TIMESPAN
+
+;; a chain over an empty vector is checked at the call, as one with rows
+;; is (#2064)
+(set Y (as 'SYM []))
+(try (do (sums (lag Y)) 5) M) -- "sums expects a numeric vector, got SYM"
+(try (do (sum (lag Y)) 5) M) -- "sum expects a numeric or time-duration vector, got SYM"
+(try (do (prds (avgs E)) 5) M) -- "prds expects a numeric vector, got TIMESPAN"
+(do (sums (lag (as 'I64 []))) 5) -- 5
+(sums (lag (as 'I64 []))) -- (as 'I64 [])

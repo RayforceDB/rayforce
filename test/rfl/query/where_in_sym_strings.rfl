@@ -24,6 +24,41 @@
 (count (select {from: P where: (== s "a")})) -- 4
 (count (select {from: P where: (in s (list "a" "b"))})) -- 6
 (count (select {from: P where: (in s ["a" "b"])})) -- 6
+;; one symbol found in a column read from disk: looked up in the column's
+;; own symbol file, never interned; a symbol it does not hold is no row
+(set TD (.db.splayed.get "/tmp/rfl_where_in_sym_strings/1/t/" "/tmp/rfl_where_in_sym_strings/.sym"))
+(find (at TD 's) 'c) -- 2
+(find (at TD 's) 'a) -- 0
+(find (drop (at TD 's) 1) 'a) -- 2
+(find (at TD 's) 'zz_find_absent_1493) -- 0Nl
+(find (at TD 's) ') -- 0Nl
+(find (at TD 's) "a") -- 0Nl
+(in 'b (at TD 's)) -- true
+(in 'zz_find_absent_1493 (at TD 's)) -- false
+(find (at TD 's) (list 'c 'a)) -- [2 0]
+;; a file of 255 symbols ("" and 254 more) is one byte a cell.  Another
+;; table saved later with the same symbol file adds symbols past 255: none
+;; of them meets a cell of the first, though the low byte of its position
+;; equals one, nor does a symbol the file does not hold
+(set W8T (table [s] (list (as 'SYM (concat (map (fn [i] (format "fw8_%" i)) (til 254)) [""])))))
+(.db.splayed.set "/tmp/rfl_where_in_sym_strings/w8/a/" W8T "/tmp/rfl_where_in_sym_strings/w8/.sym")
+(set W8N (as 'SYM (map (fn [i] (format "fw8_new_%" i)) (til 300))))
+(.db.splayed.set "/tmp/rfl_where_in_sym_strings/w8/b/" (table [s] (list W8N)) "/tmp/rfl_where_in_sym_strings/w8/.sym")
+(set W8L (at (.db.splayed.get "/tmp/rfl_where_in_sym_strings/w8/a/" "/tmp/rfl_where_in_sym_strings/w8/.sym") 's))
+(sum (map (fn [x] (in x W8L)) W8N)) -- 0
+(sum (map (fn [x] (if (nil? (find W8L x)) 0 1)) W8N)) -- 0
+(find W8L 'zz_fw8_absent) -- 0Nl
+(in 'zz_fw8_absent W8L) -- false
+(find W8L 'fw8_253) -- 253
+(find W8L ') -- 254
+;; the same past 65535: a file of 300 symbols is two bytes a cell
+(set W16T (table [s] (list (as 'SYM (map (fn [i] (format "fw16_%" i)) (til 300))))))
+(.db.splayed.set "/tmp/rfl_where_in_sym_strings/w16/a/" W16T "/tmp/rfl_where_in_sym_strings/w16/.sym")
+(set W16N (as 'SYM (map (fn [i] (format "fw16_new_%" i)) (til 66000))))
+(.db.splayed.set "/tmp/rfl_where_in_sym_strings/w16/b/" (table [s] (list W16N)) "/tmp/rfl_where_in_sym_strings/w16/.sym")
+(set W16L (at (.db.splayed.get "/tmp/rfl_where_in_sym_strings/w16/a/" "/tmp/rfl_where_in_sym_strings/w16/.sym") 's))
+(sum (map (fn [x] (in x W16L)) (drop W16N 65000))) -- 0
+(find W16L 'fw16_299) -- 299
 ;; A fresh process reading the saved tables has not interned their symbols:
 ;; the strings still read as the symbols the columns hold (plain, hashed and
 ;; compressed splayed, parted), with == and in agreeing
@@ -117,10 +152,48 @@
 (count (select {from: B1543 where: (in s (concat ["a"] [""]))})) -- 750000
 (count (select {from: B1543 where: (not-in s (concat ["a"] [""]))})) -- 250000
 (count (select {from: B1543 where: (in s (f1543 "a"))})) -- 500000
-;; outside a query `in` keeps comparing a symbol with a string as different values
-(in (at T1543 's) (f1543 "a")) -- [false false false false]
-(in (at T1543 's) (concat ["a"] [""])) -- [false false false false]
-(in 'a (f1543 "a")) -- false
+;; outside a query `in` reads the strings as the same symbols: a bare call
+;; answers what the select does, for a vector, an atom, a list set, "" and
+;; an empty set, and not-in alike; a string subject against symbols matches
+;; nothing in both
+(in (at T1543 's) (f1543 "a")) -- [true false false true]
+(in (at T1543 's) (concat ["a"] [""])) -- [true false true true]
+(in 'a (f1543 "a")) -- true
+(set S1543 (as 'SYM ["a" "b" "c" "a" "d" ""]))
+(set R1543 ["a" "b" "c" "a" "d" ""])
+(set U1543 (table [s r] (list S1543 R1543)))
+(set E1543 (take ["a"] 0))
+(in S1543 ["a" "b"]) -- [true true false true false false]
+(in S1543 ["a" "b"]) -- (at (select {x: (in s ["a" "b"]) from: U1543}) 'x)
+(in S1543 "a") -- (at (select {x: (in s "a") from: U1543}) 'x)
+(in S1543 ["a" ""]) -- [true false false true false true]
+(in S1543 ["a" ""]) -- (at (select {x: (in s ["a" ""]) from: U1543}) 'x)
+(in S1543 "") -- (at (select {x: (in s "") from: U1543}) 'x)
+(in S1543 E1543) -- [false false false false false false]
+(in S1543 E1543) -- (at (select {x: (in s E1543) from: U1543}) 'x)
+(in S1543 (list "a" 'b)) -- [true true false true false false]
+(in S1543 (list "a" 'b)) -- (at (select {x: (in s (list "a" 'b)) from: U1543}) 'x)
+(in S1543 ["zz_1543_absent"]) -- [false false false false false false]
+(not-in S1543 ["a" "b"]) -- [false false true false true false]
+(not-in S1543 ["a" "b"]) -- (at (select {x: (not-in s ["a" "b"]) from: U1543}) 'x)
+(not-in S1543 ["a" ""]) -- (at (select {x: (not-in s ["a" ""]) from: U1543}) 'x)
+(in R1543 ['a 'b]) -- [false false false false false false]
+(in R1543 ['a 'b]) -- (at (select {x: (in r ['a 'b]) from: U1543}) 'x)
+(in R1543 'a) -- (at (select {x: (in r 'a) from: U1543}) 'x)
+(in 'a ["a" "b"]) -- true
+(in 'z ["a" "b"]) -- false
+(in 'a "a") -- true
+(in ' ["a" ""]) -- true
+(in ' ["a"]) -- false
+(in "a" ['a 'b]) -- false
+(in "a" 'a) -- false
+((fn [v] (in v ["a" "b"])) S1543) -- (at (select {x: ((fn [v] (in v ["a" "b"])) s) from: U1543}) 'x)
+;; a column past the parallel threshold and one read from disk (its own
+;; symbol file) answer the same bare
+(sum (in (at B1543 's) ["a" ""])) -- 750000
+(at (in (at P 's) ["a" "b"]) [0 1 2 3]) -- [true true false true]
+(sum (in (at P 's) ["a" "b"])) -- 6
+(sum (in (at P 's) "zz_1543_absent")) -- 0
 ;; a string no symbol spells matches no row and is never interned: many
 ;; distinct absent strings leave the symbol table where it was
 (set ABS1493 (as 'STR (map (fn [j] (format "b16_absent_%" j)) (til 500))))

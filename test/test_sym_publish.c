@@ -282,8 +282,8 @@ static test_result_t publication_settles_dotted_names(void) {
 /* A table that still has names only a mapped file backs is not inspected: the
  * publication reports it as its own status, and succeeds once they are loaded. */
 static test_result_t publication_refuses_a_lazy_table(void) {
-    char path[512];
-    snprintf(path, sizeof path, "%s/publish-lazy.sym", ray_test_tmp_root());
+    char path[1024];
+    TEST_PATHF(path, "%s/publish-lazy.sym", ray_test_tmp_root());
     for (int i = 0; i < 300; i++) {
         char nm[32];
         int n = snprintf(nm, sizeof nm, "lazy_filler_%d", i);

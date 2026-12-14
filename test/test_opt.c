@@ -1877,33 +1877,19 @@ static test_result_t test_opt_pushdown_expand_blocked(void) {
 }
 
 /*
- * Test: graph_alloc_node_opt realloc fix-up.
+ * Test: the graph grows while an optimizer pass runs.
  *
- * Build a graph with > GRAPH_INIT_CAP (4096) nodes, then add one
- * filter with an AND predicate.  When the optimizer's split_and_filter
- * pass calls graph_alloc_node_opt to allocate the new outer-filter
- * node, the array is at capacity and must realloc + fix up all stored
- * input pointers.
- *
- * We pad the graph by allocating many ray_const_i64 nodes (cheap, each
- * adds one node) until we're just shy of cap, then build the AND filter
- * on top.  The split must produce the correct structure after realloc.
- *
- * We also include OP_GROUP / OP_SELECT / OP_SORT / OP_WINDOW nodes
- * (with structural ext->keys/columns/part_keys pointers) to exercise
- * the per-opcode fix-up branches in graph_alloc_node_opt.  Those nodes
- * are not in the optimized root's live subgraph, so DCE will mark
- * them dead — but the realloc fix-up still walks them.
+ * A filter over an AND, beside GROUP / SELECT / SORT / WINDOW nodes, in a
+ * graph padded to its size: split_and_filter's outer filter makes the node
+ * array grow.  It does not move (#2269), and the split is as in a small one.
  */
-static test_result_t test_opt_realloc_during_split(void) {
+static test_result_t test_opt_grow_during_split(void) {
     ray_heap_init();
 
     ray_t* tbl = make_test_table();
     ray_graph_t* g = ray_graph_new(tbl);
 
-    /* Build the predicate FIRST, before we cause a realloc — we want
-     * stored input pointers across the AND/EQ predicate so the fix-up
-     * has something to relocate. */
+    /* Build the predicate FIRST, before the graph grows. */
     ray_op_t* v1   = ray_scan(g, "v1");
     ray_op_t* id1  = ray_scan(g, "id1");
     ray_op_t* v3   = ray_scan(g, "v3");
@@ -1917,10 +1903,8 @@ static test_result_t test_opt_realloc_during_split(void) {
     uint32_t eq_id   = eq->id;
     uint32_t gt_id   = gt->id;
 
-    /* Build extra structural ops to exercise the per-opcode fix-up
-     * branches in graph_alloc_node_opt.  These are NOT in the live
-     * subgraph reachable from filt — DCE will mark them dead — but
-     * they exist in g->ext_nodes when realloc fires. */
+    /* Structural ops outside the live subgraph reachable from filt: DCE
+     * marks them dead. */
     {
         /* OP_GROUP with key + agg input */
         ray_op_t* key = ray_scan(g, "id1");
@@ -1957,14 +1941,14 @@ static test_result_t test_opt_realloc_during_split(void) {
     }
 
     /* Now pad the graph until we're at exactly node_cap, so the very
-     * next allocation (split_and_filter's outer node) forces a realloc. */
+     * next allocation (split_and_filter's outer node) grows it. */
     while (g->node_count < g->node_cap) {
         (void)ray_const_i64(g, 0);
     }
-    /* node_count == node_cap now — next allocation will realloc */
     TEST_ASSERT_EQ_U(g->node_count, g->node_cap);
 
     uint32_t cap_before = g->node_cap;
+    ray_op_t* nodes = g->nodes;
 
     ray_op_t* opt = ray_optimize(g, filt);
     TEST_ASSERT_NOT_NULL(opt);
@@ -1972,18 +1956,18 @@ static test_result_t test_opt_realloc_during_split(void) {
     /* After AND-split, the original FILTER node (filt_id) should have
      * one of the predicates (eq or gt), and a NEW outer FILTER (id ==
      * old node_count == cap_before) wraps it with the other predicate. */
-    TEST_ASSERT_TRUE(g->node_cap > cap_before);  /* realloc fired */
+    TEST_ASSERT_TRUE(g->node_cap > cap_before);  /* it grew, in place */
+    TEST_ASSERT_EQ_PTR(g->nodes, nodes);
 
     /* Walk from new root: must be FILTER -> FILTER -> SCAN(v1) chain,
-     * with predicates pointing at eq and gt (post-fix-up). */
+     * with predicates pointing at eq and gt */
     TEST_ASSERT_EQ_I(opt->opcode, OP_FILTER);
     TEST_ASSERT_NOT_NULL(op_child(g, opt, 0));
     TEST_ASSERT_EQ_I(op_child(g, opt, 0)->opcode, OP_FILTER);
 
     /* After AND-split + reorder, the inner predicate is the cheaper
      * (eq on i64) and outer predicate is gt on f64 — but here we just
-     * need the predicates to point to valid live nodes (no use-after-
-     * realloc).  Both pred nodes' IDs must still resolve to live ops. */
+     * need the predicates to point to valid live nodes.  Both pred nodes' IDs must still resolve to live ops. */
     ray_op_t* outer_pred = op_child(g, opt, 1);
     ray_op_t* inner = op_child(g, opt, 0);
     ray_op_t* inner_pred = op_child(g, inner, 1);
@@ -1996,8 +1980,7 @@ static test_result_t test_opt_realloc_during_split(void) {
     TEST_ASSERT_EQ_PTR(outer_pred, &g->nodes[outer_pred->id]);
     TEST_ASSERT_EQ_PTR(inner_pred, &g->nodes[inner_pred->id]);
 
-    /* And the filter chain bottoms out at SCAN(v1) — verifying the
-     * input-pointer fix-up walked the whole chain correctly. */
+    /* And the filter chain bottoms out at SCAN(v1). */
     ray_op_t* scan_node = op_child(g, inner, 0);
     TEST_ASSERT_NOT_NULL(scan_node);
     TEST_ASSERT_EQ_I(scan_node->opcode, OP_SCAN);
@@ -3387,14 +3370,10 @@ static test_result_t test_factorize_expand_group_non_src(void) {
 }
 
 /*
- * Test: graph_alloc_node_opt fix-up for JOIN and ANTIJOIN ext nodes.
- * When graph realloc fires during split_and_filter, the fix-up loop must
- * also relocate input pointers stored in OP_JOIN and OP_ANTIJOIN ext nodes.
- *
- * Exercises the OP_JOIN and OP_ANTIJOIN branches (lines ~1075-1103) of the
- * pointer fix-up inside graph_alloc_node_opt.
+ * Test: the graph grows during split_and_filter, beside JOIN and ANTIJOIN
+ * ext nodes.
  */
-static test_result_t test_opt_realloc_with_join_ext(void) {
+static test_result_t test_opt_grow_with_join_ext(void) {
     ray_heap_init();
     (void)ray_sym_init();
 
@@ -3424,7 +3403,7 @@ static test_result_t test_opt_realloc_with_join_ext(void) {
     (void)ray_join(g, scan_v_l, lkeys, scan_v_r, rkeys, 1, 0);
     (void)ray_antijoin(g, scan_v_l, lkeys, scan_v_r, rkeys, 1);
 
-    /* Build AND filter to trigger realloc via split */
+    /* Build AND filter to trigger growth via split */
     ray_op_t* scan_k2 = ray_scan(g, "k");
     ray_op_t* scan_v2 = ray_scan(g, "v");
     ray_op_t* c1 = ray_const_i64(g, 1);
@@ -3434,15 +3413,17 @@ static test_result_t test_opt_realloc_with_join_ext(void) {
     ray_op_t* and_p = ray_and(g, eq1, gt5);
     ray_op_t* filt = ray_filter(g, scan_v2, and_p);
 
-    /* Force realloc by filling node cap */
+    /* Force growth by filling node cap */
     while (g->node_count < g->node_cap) {
         (void)ray_const_i64(g, 0);
     }
 
     uint32_t cap_before = g->node_cap;
+    ray_op_t* nodes = g->nodes;
     ray_op_t* opt = ray_optimize(g, filt);
     TEST_ASSERT_NOT_NULL(opt);
-    TEST_ASSERT_TRUE(g->node_cap > cap_before);  /* realloc fired */
+    TEST_ASSERT_TRUE(g->node_cap > cap_before);  /* it grew, in place */
+    TEST_ASSERT_EQ_PTR(g->nodes, nodes);
 
     ray_graph_free(g);
     ray_release(tbl);
@@ -3581,7 +3562,7 @@ const test_entry_t opt_entries[] = {
     { "opt/window_dce", test_opt_window_dce, NULL, NULL },
     { "opt/pushdown_past_expand", test_opt_pushdown_past_expand, NULL, NULL },
     { "opt/pushdown_expand_blocked", test_opt_pushdown_expand_blocked, NULL, NULL },
-    { "opt/realloc_during_split", test_opt_realloc_during_split, NULL, NULL },
+    { "opt/grow_during_split", test_opt_grow_during_split, NULL, NULL },
     { "opt/const_fold_f64_arith", test_const_fold_f64_arith, NULL, NULL },
     { "opt/const_fold_f64_sub", test_const_fold_f64_sub, NULL, NULL },
     { "opt/const_fold_f64_mul", test_const_fold_f64_mul, NULL, NULL },
@@ -3627,7 +3608,7 @@ const test_entry_t opt_entries[] = {
     { "opt/pushdown_expand_if_pred", test_opt_pushdown_expand_if_pred, NULL, NULL },
     { "opt/factorize_expand_non_group", test_factorize_expand_non_group, NULL, NULL },
     { "opt/factorize_expand_group_non_src", test_factorize_expand_group_non_src, NULL, NULL },
-    { "opt/realloc_with_join_ext", test_opt_realloc_with_join_ext, NULL, NULL },
+    { "opt/grow_with_join_ext", test_opt_grow_with_join_ext, NULL, NULL },
     { "opt/type_infer_unary", test_type_infer_unary, NULL, NULL },
     { NULL, NULL, NULL, NULL },
 };

@@ -34,15 +34,7 @@ RAY_TLS bool ray_rc_sync = false;
  * -------------------------------------------------------------------------- */
 
 void ray_retain(ray_t* v) {
-    if (!v || RAY_IS_ERR(v)) return;
-    if (v->attrs & RAY_ATTR_ARENA) return;
-#ifdef DEBUG
-    ray_dfd_check_live(v, "ray_retain (stale retain of freed block)");
-#endif
-    if (RAY_LIKELY(!ray_rc_sync))
-        v->rc++;
-    else
-        ray_atomic_inc(&v->rc);
+    ray_retain_inline(v);
 }
 
 /* --------------------------------------------------------------------------
@@ -50,7 +42,7 @@ void ray_retain(ray_t* v) {
  * -------------------------------------------------------------------------- */
 
 void ray_release(ray_t* v) {
-    if (ray_release_last(v)) ray_free_last_ref(v);
+    ray_release_inline(v);
 }
 
 /* --------------------------------------------------------------------------

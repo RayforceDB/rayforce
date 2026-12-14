@@ -1,0 +1,91 @@
+;; #2051: a concat of two operands, one of them a symbol, column or atom,
+;; answers in a query what the direct call gives outside it on the same
+;; values.  A string beside symbols is a type error; a symbol or a symbol
+;; column is appended, and that longer vector is treated as any other vector
+;; of its length: alone it is the output, beside the rows or in update it is
+;; a length error, and under by: each group gets the direct call over its
+;; own rows.  Strings still join row by row, as do three or more operands;
+;; names join through strings.
+(set T (table [y z c d k] (list ['ab 'c 'de] ['p 'q 'r] (list "ab" "c" "de") (list "1" "2" "3") [1 1 2])))
+(set Y (at T 'y))
+;; a string beside a symbol column, either side, the empty string too
+(select {r: (concat y "x") from: T}) !- type
+(select {r: (concat "x" y) from: T}) !- type
+(select {r: (concat y "") from: T}) !- type
+(update {r: (concat y "x") from: T}) !- type
+(select {from: T where: (in (concat y "x") ['abx])}) !- type
+(select {n: (count (concat y "x")) by: k from: T}) !- type
+(concat Y "x") !- type
+;; a symbol beside a symbol column: the append
+(at (select {r: (concat y 'x) from: T}) 'r) -- (concat Y 'x)
+(at (select {r: (concat y 'x) from: T}) 'r) -- ['ab 'c 'de 'x]
+(at (select {r: (concat 'x y) from: T}) 'r) -- (concat 'x Y)
+(select {r: (concat y 'x) k: k from: T}) !- length
+(update {r: (concat y 'x) from: T}) !- length
+(select {from: T where: (in (concat y 'x) ['abx])}) !- length
+(select {n: (count x) by: (concat y 'x) from: (table [x y] (list [1 2 3] Y))}) !- length
+(at (select {r: (concat y 'x) by: k from: T asc: k}) 'r) -- (list (concat ['ab 'c] 'x) (concat ['de] 'x))
+(at (select {n: (count (concat y 'x)) by: k from: T asc: k}) 'n) -- [3 2]
+;; two symbol columns, and a symbol column beside a string column
+(at (select {r: (concat y z) from: T}) 'r) -- (concat Y (at T 'z))
+(at (select {r: (concat y c) from: T}) 'r) -- (concat Y (at T 'c))
+(at (select {r: (concat c y) from: T}) 'r) -- (concat (at T 'c) Y)
+;; a symbol beside a string column
+(select {r: (concat c 'x) from: T}) !- type
+(select {r: (concat 'x c) from: T}) !- type
+(concat (at T 'c) 'x) !- type
+;; symbols reduced per group, and symbol scalars
+(at (select {r: (concat (first y) 'zz) by: k from: T asc: k}) 'r) -- (list ['ab 'zz] ['de 'zz])
+(at (select {r: (concat 'a 'b) from: T}) 'r) -- ['a 'b]
+(at (select {r: (concat 'a "b") from: T}) 'r) -- (concat 'a "b")
+;; through an inlined helper; a query let over a string column still joins
+(set sx (fn [v] (concat v 'x)))
+(at (select {r: (sx y) from: T}) 'r) -- ['ab 'c 'de 'x]
+(at (select {r: (let w c (concat w "x")) from: T}) 'r) -- ["abx" "cx" "dex"]
+;; null symbols are symbols
+(set TN (table [y] (list ['p ' 'q])))
+(at (select {r: (concat y 'a) from: TN}) 'r) -- ['p ' 'q 'a]
+(at (select {r: (concat y ') from: TN}) 'r) -- ['p ' 'q ']
+(select {r: (concat y "a") from: TN}) !- type
+;; an empty table
+(set E (take T 0))
+(at (select {r: (concat y 'x) from: E}) 'r) -- (concat (at E 'y) 'x)
+(select {r: (concat y "x") from: E}) !- type
+;; unchanged: strings join row by row, and three or more operands join
+(at (select {r: (concat c "x") from: T}) 'r) -- ["abx" "cx" "dex"]
+(at (select {r: (concat c d) from: T}) 'r) -- ["ab1" "c2" "de3"]
+(at (select {r: (concat y "-" z) from: T}) 'r) -- ['ab-p 'c-q 'de-r]
+(at (select {r: (concat y 'x 'w) from: T}) 'r) -- ['abxw 'cxw 'dexw]
+;; names join row by row through strings, in every part of a query
+(at (select {r: (as 'SYM (concat (as 'STR y) "x")) from: T}) 'r) -- ['abx 'cx 'dex]
+(at (update {r: (as 'SYM (concat (as 'STR y) "x")) from: T}) 'r) -- ['abx 'cx 'dex]
+(at (select {from: T where: (in (as 'SYM (concat (as 'STR y) "x")) ['abx 'dex])}) 'k) -- [1 2]
+(at (select {n: (count k) by: {g: (as 'SYM (concat (as 'STR y) (as 'STR z)))} from: T asc: g}) 'g) -- ['abp 'cq 'der]
+;; a lambda written in place and a helper answer as the concat written in
+;; their place: under by:, each group's own call, a cell of the group too
+(set hc2051 (fn [a b] (concat a b)))
+(set ha2051 hc2051)
+(at (select {r: ((fn [p q] (concat p q)) y 'x) from: T by: k}) 'r) -- (list ['ab 'c 'x] ['de 'x])
+(at (select {r: (hc2051 'x (first y)) from: T by: k}) 'r) -- (list ['x 'ab] ['x 'de])
+(at (select {r: (ha2051 "x" (first y)) from: T by: k}) 'r) -- (list (concat "x" 'ab) (concat "x" 'de))
+(at (select {r: ((fn [p q] (concat p q)) y (do y)) from: T by: k}) 'r) -- (list ['ab 'c 'ab 'c] ['de 'de])
+;; a computed argument as a column argument: a cast to SYM gives symbols
+(at (select {r: ((fn [p q] (concat p q)) (as 'SYM c) (as 'SYM c)) from: T by: k}) 'r) -- (list ['ab 'c 'ab 'c] ['de 'de])
+(at (select {r: ((fn [p q] (concat p q)) (as 'SYM d) 'x) from: T by: k}) 'r) -- (list ['1 '2 'x] ['3 'x])
+;; a where: membership in the direct call's mixed list: inside a query a
+;; string compared with a symbol is read as the symbol it spells (#1936)
+(count (select {from: T where: (in y (concat (as 'STR y) (as 'SYM z)))})) -- 3
+;; an operand is judged by the value it gives, however it is written: an
+;; if, a do or a let giving the symbol column is that column, in select
+;; and update alike, through a helper too
+(select {r: (concat "x" (if (> k 0) y y)) from: T}) !- type
+(update {r: (concat "x" (if (> k 0) y y)) from: T}) !- type
+(update {r: (concat y (if (> k 0) y y)) from: T}) !- length
+(update {r: (concat (if (> k 0) c c) (let q y)) from: T}) !- length
+(update {r: (hc2051 y (if (> k 0) y y)) from: T}) !- length
+(update {r: (concat "x" (if (> k 0) y y)) from: T where: (> k 1)}) !- type
+;; three or more operands join row by row, an operand written as an if
+;; included, and through a helper under by:
+(at (select {r: (concat (if (> k 0) y y) d k) from: T}) 'r) -- (list "ab1" "c2" "de3" 1 1 2)
+(set h32051 (fn [a b c] (concat a b c)))
+(at (select {r: (h32051 y "-" y) from: T by: k}) 'r) -- (list ['ab-ab 'c-c] ['de-de])

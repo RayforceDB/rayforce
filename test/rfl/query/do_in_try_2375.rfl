@@ -1,0 +1,27 @@
+;; #2375: under by:, a try around a do that binds a group's value, inside
+;; an aggregate, a call or an if's arm, is evaluated as the direct call over
+;; each group's rows, its let bound from the group's rows
+(set t (table [v g k] (list [1 2 3 4] [1 2 1 2] ['p 'p 'p 'q])))
+(at (select {r: (sum (try (do (let c (sum v)) (if (> v 2) c 0)) 0)) from: t by: g}) 'r) -- [4 6]
+(at (select {r: (try (do (let c (sum v)) (if (> v 2) c 0)) 0) from: t by: g}) 'r) -- (list [0 4] [0 6])
+(at (update {r: (sum (try (do (let c (sum v)) (if (> v 2) c 0)) 0)) from: t by: g}) 'r) -- [4 6 4 6]
+(at (select {r: (sum (try (do (let c (sum v)) (if (> v 2) c 0)) (fn [e] -1))) from: t by: [g k]}) 'r) -- [4 0 4]
+(at (select {r: (sum (try (+ 0 (do (let c (sum v)) (if (> v 2) c 0))) 0)) from: t where: (> v 1) by: g}) 'r) -- [6 3]
+(at (select {r: (sum (if (> 1 0) (try (do (let c (sum v)) (if (> v 2) c 0)) 0) 1)) from: t by: g}) 'r) -- [4 6]
+(set h (fn [a] a))
+(at (update {r: (h (try (do (let c (sum v)) (if (> v 2) c 0)) 0)) from: t by: g}) 'r) -- [0 0 4 6]
+;; a do the try holds whose let would be written in outside a try
+(at (select {r: (sum (try (do (let c (sum v)) (- c v)) 0)) from: t by: g}) 'r) -- [4 6]
+(at (select {r: (sum (try (do (let c (sum v)) c) 0)) from: t by: g}) 'r) -- [4 6]
+(at (select {r: (count (try (do (let c (sum v)) c) 0)) from: t by: g}) 'r) -- [1 1]
+;; the handler answers the group whose do raises, the other group its value
+(at (select {r: (sum (try (do (let c (sum v)) (if (> c 5) (raise 'boom) c)) (fn [e] -1))) from: t by: g}) 'r) -- [4 -1]
+(at (update {r: (sum (try (do (let c (sum v)) (if (> c 5) (raise 'boom) c)) 0)) from: t by: g}) 'r) -- [4 0 4 0]
+;; an effect in it runs once per group
+(set N 0)
+(at (select {r: (sum (try (do (set N (+ N 1)) (let c (sum v)) (if (> v 2) c 0)) 0)) from: t by: g}) 'r) -- [4 6]
+N -- 2
+;; no by:, and a do binding no group's value, are unchanged
+;; without by:, a do in a try runs once per row in a projection
+(at (select {r: (sum (try (do (let c (sum v)) (if (> v 2) c 0)) 0)) from: t}) 'r) -- [7]
+(at (select {r: (sum (try (do (let c (* v 2)) (+ c 1)) 0)) from: t by: g}) 'r) -- [10 14]

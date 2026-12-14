@@ -4,10 +4,12 @@
 ;; common type do (#1337).  The planner folded the pair into one integer
 ;; lane, and the fill blended the raw counts: days beside nanoseconds.  The
 ;; refusal is OP_IF's type promotion (ray_if, src/ops/graph.c), so every
-;; route raises it: a column or an atom on either arm, a per-row or a
-;; one-value condition, select (keyless, where:, by:, a by: key, an
-;; aggregate's argument) and update.  A temporal arm beside a null literal,
-;; typed or not, keeps its type, and so do two arms of the same type.
+;; route raises it: a column or an atom on either arm, a per-row condition,
+;; select (keyless, where:, by:, a by: key, an aggregate's argument) and
+;; update.  A condition that is one value for the whole column takes one arm
+;; for every row, as outside a query, so it answers with that arm (#2104).
+;; A temporal arm beside a null literal, typed or not, keeps its type, and so
+;; do two arms of the same type.
 
 (set T (table [g i k d t p s] (list [0 1 1] [10 20 30] [a a b] (+ 2024.01.01 (til 3)) (as 'TIME [3600000 7200000 10800000]) (+ 2024.01.01D01:00:00.000000000 (* 3600000000000 (til 3))) (as 'TIMESPAN [3600000000000 7200000000000 10800000000000]))))
 (set R (fn [x] (at x 'r)))
@@ -21,7 +23,7 @@
 (select {from: T r: (if (> g 0) d t)}) !- type
 (select {from: T r: (if (> g 0) 2020.01.01 10:00:00.000)}) !- type
 (select {from: T r: (if (> g 0) d 10:00:00.000)}) !- type
-(select {from: T r: (if true d t)}) !- type
+(R (select {from: T r: (if true d t)})) -- [2024.01.01 2024.01.02 2024.01.03]
 (select {from: T r: (if (> g 0) d t) where: (> i 15)}) !- type
 (select {from: T r: (if (> g 0) d t) by: k}) !- type
 (select {from: T r: (first (if (> g 0) d t)) by: k}) !- type
@@ -31,7 +33,7 @@
 (select {from: T r: (if (> g 0) d p)}) !- type
 (select {from: T r: (if (> g 0) 2020.01.01 2020.01.01D10:00:00.000000000)}) !- type
 (select {from: T r: (if (> g 0) d 2020.01.01D10:00:00.000000000)}) !- type
-(select {from: T r: (if true d p)}) !- type
+(R (select {from: T r: (if true d p)})) -- [2024.01.01 2024.01.02 2024.01.03]
 (select {from: T r: (if (> g 0) d p) where: (> i 15)}) !- type
 (select {from: T r: (if (> g 0) d p) by: k}) !- type
 (select {from: T r: (first (if (> g 0) d p)) by: k}) !- type
@@ -41,7 +43,7 @@
 (select {from: T r: (if (> g 0) d s)}) !- type
 (select {from: T r: (if (> g 0) 2020.01.01 0D10:00:00.000000000)}) !- type
 (select {from: T r: (if (> g 0) d 0D10:00:00.000000000)}) !- type
-(select {from: T r: (if true d s)}) !- type
+(R (select {from: T r: (if true d s)})) -- [2024.01.01 2024.01.02 2024.01.03]
 (select {from: T r: (if (> g 0) d s) where: (> i 15)}) !- type
 (select {from: T r: (if (> g 0) d s) by: k}) !- type
 (select {from: T r: (first (if (> g 0) d s)) by: k}) !- type
@@ -51,7 +53,7 @@
 (select {from: T r: (if (> g 0) t d)}) !- type
 (select {from: T r: (if (> g 0) 10:00:00.000 2020.01.01)}) !- type
 (select {from: T r: (if (> g 0) t 2020.01.01)}) !- type
-(select {from: T r: (if true t d)}) !- type
+(R (select {from: T r: (if true t d)})) -- [01:00:00.000 02:00:00.000 03:00:00.000]
 (select {from: T r: (if (> g 0) t d) where: (> i 15)}) !- type
 (select {from: T r: (if (> g 0) t d) by: k}) !- type
 (select {from: T r: (first (if (> g 0) t d)) by: k}) !- type
@@ -61,7 +63,7 @@
 (select {from: T r: (if (> g 0) t p)}) !- type
 (select {from: T r: (if (> g 0) 10:00:00.000 2020.01.01D10:00:00.000000000)}) !- type
 (select {from: T r: (if (> g 0) t 2020.01.01D10:00:00.000000000)}) !- type
-(select {from: T r: (if true t p)}) !- type
+(R (select {from: T r: (if true t p)})) -- [01:00:00.000 02:00:00.000 03:00:00.000]
 (select {from: T r: (if (> g 0) t p) where: (> i 15)}) !- type
 (select {from: T r: (if (> g 0) t p) by: k}) !- type
 (select {from: T r: (first (if (> g 0) t p)) by: k}) !- type
@@ -71,7 +73,7 @@
 (select {from: T r: (if (> g 0) t s)}) !- type
 (select {from: T r: (if (> g 0) 10:00:00.000 0D10:00:00.000000000)}) !- type
 (select {from: T r: (if (> g 0) t 0D10:00:00.000000000)}) !- type
-(select {from: T r: (if true t s)}) !- type
+(R (select {from: T r: (if true t s)})) -- [01:00:00.000 02:00:00.000 03:00:00.000]
 (select {from: T r: (if (> g 0) t s) where: (> i 15)}) !- type
 (select {from: T r: (if (> g 0) t s) by: k}) !- type
 (select {from: T r: (first (if (> g 0) t s)) by: k}) !- type
@@ -81,7 +83,7 @@
 (select {from: T r: (if (> g 0) p d)}) !- type
 (select {from: T r: (if (> g 0) 2020.01.01D10:00:00.000000000 2020.01.01)}) !- type
 (select {from: T r: (if (> g 0) p 2020.01.01)}) !- type
-(select {from: T r: (if true p d)}) !- type
+(R (select {from: T r: (if true p d)})) -- [2024.01.01D01:00:00.000000000 2024.01.01D02:00:00.000000000 2024.01.01D03:00:00.000000000]
 (select {from: T r: (if (> g 0) p d) where: (> i 15)}) !- type
 (select {from: T r: (if (> g 0) p d) by: k}) !- type
 (select {from: T r: (first (if (> g 0) p d)) by: k}) !- type
@@ -91,7 +93,7 @@
 (select {from: T r: (if (> g 0) p t)}) !- type
 (select {from: T r: (if (> g 0) 2020.01.01D10:00:00.000000000 10:00:00.000)}) !- type
 (select {from: T r: (if (> g 0) p 10:00:00.000)}) !- type
-(select {from: T r: (if true p t)}) !- type
+(R (select {from: T r: (if true p t)})) -- [2024.01.01D01:00:00.000000000 2024.01.01D02:00:00.000000000 2024.01.01D03:00:00.000000000]
 (select {from: T r: (if (> g 0) p t) where: (> i 15)}) !- type
 (select {from: T r: (if (> g 0) p t) by: k}) !- type
 (select {from: T r: (first (if (> g 0) p t)) by: k}) !- type
@@ -101,7 +103,7 @@
 (select {from: T r: (if (> g 0) p s)}) !- type
 (select {from: T r: (if (> g 0) 2020.01.01D10:00:00.000000000 0D10:00:00.000000000)}) !- type
 (select {from: T r: (if (> g 0) p 0D10:00:00.000000000)}) !- type
-(select {from: T r: (if true p s)}) !- type
+(R (select {from: T r: (if true p s)})) -- [2024.01.01D01:00:00.000000000 2024.01.01D02:00:00.000000000 2024.01.01D03:00:00.000000000]
 (select {from: T r: (if (> g 0) p s) where: (> i 15)}) !- type
 (select {from: T r: (if (> g 0) p s) by: k}) !- type
 (select {from: T r: (first (if (> g 0) p s)) by: k}) !- type
@@ -111,7 +113,7 @@
 (select {from: T r: (if (> g 0) s d)}) !- type
 (select {from: T r: (if (> g 0) 0D10:00:00.000000000 2020.01.01)}) !- type
 (select {from: T r: (if (> g 0) s 2020.01.01)}) !- type
-(select {from: T r: (if true s d)}) !- type
+(R (select {from: T r: (if true s d)})) -- [0D01:00:00.000000000 0D02:00:00.000000000 0D03:00:00.000000000]
 (select {from: T r: (if (> g 0) s d) where: (> i 15)}) !- type
 (select {from: T r: (if (> g 0) s d) by: k}) !- type
 (select {from: T r: (first (if (> g 0) s d)) by: k}) !- type
@@ -121,7 +123,7 @@
 (select {from: T r: (if (> g 0) s t)}) !- type
 (select {from: T r: (if (> g 0) 0D10:00:00.000000000 10:00:00.000)}) !- type
 (select {from: T r: (if (> g 0) s 10:00:00.000)}) !- type
-(select {from: T r: (if true s t)}) !- type
+(R (select {from: T r: (if true s t)})) -- [0D01:00:00.000000000 0D02:00:00.000000000 0D03:00:00.000000000]
 (select {from: T r: (if (> g 0) s t) where: (> i 15)}) !- type
 (select {from: T r: (if (> g 0) s t) by: k}) !- type
 (select {from: T r: (first (if (> g 0) s t)) by: k}) !- type
@@ -131,7 +133,7 @@
 (select {from: T r: (if (> g 0) s p)}) !- type
 (select {from: T r: (if (> g 0) 0D10:00:00.000000000 2020.01.01D10:00:00.000000000)}) !- type
 (select {from: T r: (if (> g 0) s 2020.01.01D10:00:00.000000000)}) !- type
-(select {from: T r: (if true s p)}) !- type
+(R (select {from: T r: (if true s p)})) -- [0D01:00:00.000000000 0D02:00:00.000000000 0D03:00:00.000000000]
 (select {from: T r: (if (> g 0) s p) where: (> i 15)}) !- type
 (select {from: T r: (if (> g 0) s p) by: k}) !- type
 (select {from: T r: (first (if (> g 0) s p)) by: k}) !- type

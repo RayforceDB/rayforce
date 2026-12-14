@@ -4365,6 +4365,7 @@ static ray_t* dl_parse_rule_from_head_and_body(dl_rule_t* out, ray_t* head,
             /* Intern the string as a sym so it can be stored in a RAY_SYM
              * column.  Matches the body-literal parser convention. */
             int64_t sym = ray_sym_intern(ray_str_ptr(harg), ray_str_len(harg));
+            if (sym < 0) return ray_sym_intern_error(ray_str_ptr(harg), ray_str_len(harg));
             dl_rule_head_const_typed(out, i, sym, RAY_SYM);
         } else {
             return ray_error("type", "rule: head arguments must be ?variables or constants");

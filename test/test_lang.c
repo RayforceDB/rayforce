@@ -28,6 +28,8 @@
 #include <rayforce.h>
 #include <rayforce.h>
 #include "mem/heap.h"
+#include "core/block.h"
+#include <math.h>
 #include "store/part.h"
 #include "store/splay.h"
 #include "store/serde.h"
@@ -39,6 +41,7 @@
 #include "table/sym.h"
 #include "lang/internal.h"
 #include "lang/callprof.h"
+#include "lang/env.h"
 #include "core/pool.h"
 #include <string.h>
 #include <stddef.h>
@@ -823,7 +826,9 @@ static test_result_t test_query_group_classifier_membership_fallback(void) {
 /* ---- Test: query helper row provenance survives a runtime re-init ----
  * The row-wise builtin tables and the per-object verdict cache behind the
  * bytecode provenance flags are keyed on the symbol-table epoch; a stale
- * entry would silently turn text concat into a collection append. */
+ * entry would silently turn text concat into a collection append.  The
+ * column is a string column: concat joins strings row by row, while a
+ * symbol operand makes it the direct call (#2051). */
 static test_result_t test_query_helper_reinit(void) {
     for (int round = 0; round < 2; round++) {
         if (round) {
@@ -833,15 +838,15 @@ static test_result_t test_query_helper_reinit(void) {
             ray_t* shift = ray_eval_str("(set shifted (list 'zz0 'zz1 'zz2 'zz3 'zz4 'zz5 'zz6 'zz7))");
             if (shift && !RAY_IS_ERR(shift)) ray_release(shift); else if (shift) ray_error_free(shift);
         }
-        ray_t* setup = ray_eval_str("(do (set T (table [x s] (list [1 2 3] ['a 'b 'c])))"
+        ray_t* setup = ray_eval_str("(do (set T (table [x s] (list [1 2 3] (list \"a\" \"b\" \"c\"))))"
                                     " (set hup (fn [v] 1 (concat (upper v) \"!\")))"
                                     " (set hif (fn [v] 1 (if (> 1 0) (concat v \"?\") v))) 1)");
         TEST_ASSERT_NOT_NULL(setup);
         TEST_ASSERT_FALSE(RAY_IS_ERR(setup));
         ray_release(setup);
-        ASSERT_EQ("(at (update {r: (hup s) from: T}) 'r)", "['A! 'B! 'C!]");
-        ASSERT_EQ("(at (update {r: (hif s) from: T}) 'r)", "['a? 'b? 'c?]");
-        ASSERT_EQ("(at (select {from: T where: (in (hup s) ['A! 'C!])}) 'x)", "[1 3]");
+        ASSERT_EQ("(at (update {r: (hup s) from: T}) 'r)", "[\"A!\" \"B!\" \"C!\"]");
+        ASSERT_EQ("(at (update {r: (hif s) from: T}) 'r)", "[\"a?\" \"b?\" \"c?\"]");
+        ASSERT_EQ("(at (select {from: T where: (in (hup s) [\"A!\" \"C!\"])}) 'x)", "[1 3]");
     }
     PASS();
 }
@@ -1207,21 +1212,67 @@ static test_result_t test_closure_tmpl_live_entry_own_nfo(void) {
     PASS();
 }
 
+/* The dotted-head rewrite (#2463) builds an `(at …)` chain for each run of a
+ * query whose dotted head a frame binds.  Live memory must stay flat over
+ * many runs: `ray_list_append_take` retains the item, so the builder has to
+ * release its own references (the audit found a leak of three atoms per
+ * `ns.Mif`, plus the intermediate lists for a longer head). */
+static test_result_t test_dotted_let_frame_no_leak(void) {
+    static const char* const setup[] = {
+        "(set ns.Mif if)", "(set lam (fn [a b c] 99))", "(set D99 {Mif: lam})",
+        "(set deepD {a: {b: {Mif: lam}}})",
+        "(set t (table [v g] (list [1 2 3 4] ['p 'q 'p 'q])))",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof setup[0]; i++) {
+        ray_t* r = ray_eval_str(setup[i]);
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "setup %zu: %s", i, ray_error_msg());
+        ray_release(r);
+    }
+    /* a deep head so the chain has intermediate `(at …)` lists; warm up once
+     * so the symbols it interns are kept before the trace */
+    const char* q = "(at (select {r: (do (let ns deepD) (ns.a.b.Mif (> v 2) 1 0)) from: t}) 'r)";
+    ray_t* w = ray_eval_str(q);
+    TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "warmup: %s", ray_error_msg());
+    ray_release(w);
+    ray_clear_error_trace();
+    ray_heap_gc();
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    for (int n = 0; n < 500; n++) {
+        ray_t* r = ray_eval_str(q);
+        bool ok = r && !RAY_IS_ERR(r);
+        if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+        if (!ok) { ray_mem_trace_t tr; ray_mem_trace_end(&tr); TEST_ASSERT_FMT(false, "run %d failed", n); }
+    }
+    ray_clear_error_trace();
+    ray_heap_gc();
+    ray_mem_trace_t tr;
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT_FMT(tr.net_bytes == 0, "the dotted-head rewrite leaks: %lld bytes over 500 runs", (long long)tr.net_bytes);
+    const char* const drop[] = { "(set ns 0)", "(set lam 0)", "(set D99 0)", "(set deepD 0)", "(set t 0)" };
+    for (size_t i = 0; i < sizeof drop / sizeof drop[0]; i++) {
+        ray_t* r = ray_eval_str(drop[i]);
+        if (r && !RAY_IS_ERR(r)) ray_release(r); else if (r) ray_error_free(r);
+    }
+    PASS();
+}
+
 /* ---- #1615: a like pattern's dropped plan-time error leaves no trace ----
  * A pattern computed from no column is evaluated once when the query is
  * planned; when that raises, the error is dropped and the pattern keeps its
- * deferred route.  A select that keeps no row then answers no rows, and the
- * thread's last-error message and usage, the VM's trace and its pending
- * raise are what they were before the select. */
+ * deferred route.  A select that keeps no row, with the pattern under a
+ * branch no row takes, then answers no rows (without the branch the
+ * pattern's error is the query's, as over rows: #2052), and the thread's
+ * last-error message and usage, the VM's trace and its pending raise are
+ * what they were before the select. */
 static test_result_t test_like_pattern_probe_leaves_no_trace(void) {
     ray_t* r = ray_eval_str("(set T1615 (table [t v] (list (as 'STR (list \"ab\" \"cd\")) [0 1])))");
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
     ray_release(r);
     static const char* const qs[] = {
-        "(select {k: (like t (take \"a*\" \"bad\")) from: T1615 where: (< v 0)})",
-        "(select {k: (ilike t (take \"a*\" \"bad\")) from: T1615 where: (< v 0)})",
-        "(select {k: (sum (like t (take \"a*\" \"bad\"))) by: v from: T1615 where: (< v 0)})",
         "(select {k: (if (> v 5) (like t (take \"a*\" \"bad\")) false) from: T1615 where: (< v 0)})",
+        "(select {k: (if (> v 5) (ilike t (take \"a*\" \"bad\")) false) from: T1615 where: (< v 0)})",
+        "(select {k: (sum (if (> v 5) (like t (take \"a*\" \"bad\")) false)) by: v from: T1615 where: (< v 0)})",
+        "(select {k: (and (> v 5) (like t (take \"a*\" \"bad\"))) from: T1615 where: (< v 0)})",
     };
     for (int before = 0; before < 2; before++) {
         for (size_t i = 0; i < sizeof qs / sizeof qs[0]; i++) {
@@ -1296,11 +1347,12 @@ static char* stack_nest(const char* pre, const char* open, int n, const char* le
     char* s = malloc(cap);
     if (!s) return NULL;
     char* w = s;
-    w += sprintf(w, "%s", pre);
-    for (int i = 0; i < n; i++) w += sprintf(w, "%s", open);
-    w += sprintf(w, "%s", leaf);
-    for (int i = 0; i < n; i++) w += sprintf(w, "%s", close);
-    sprintf(w, "%s", post);
+    const char* end = s + cap;
+    w += snprintf(w, (size_t)(end - w), "%s", pre);
+    for (int i = 0; i < n; i++) w += snprintf(w, (size_t)(end - w), "%s", open);
+    w += snprintf(w, (size_t)(end - w), "%s", leaf);
+    for (int i = 0; i < n; i++) w += snprintf(w, (size_t)(end - w), "%s", close);
+    snprintf(w, (size_t)(end - w), "%s", post);
     return s;
 }
 typedef struct { stack_case_t* cases; int n; int bad; char why[256]; } stack_run_t;
@@ -1423,6 +1475,39 @@ static test_result_t test_fn_vary(void) {
     TEST_ASSERT_EQ_I(fn->type, RAY_VARY);
     ray_release(fn);
 
+    PASS();
+}
+
+/* A copy of a builtin carries the name id its registration stored, and one
+ * of an unregistered function the -1 that says it has none, whatever the
+ * copy's block held before (#2225). */
+static test_result_t test_fn_copy_own_sym(void) {
+    const char* names[] = { "neg", "+", "list", "if" };   /* unary, binary, vary, special form */
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+        int64_t sym = ray_sym_intern(names[i], strlen(names[i]));
+        ray_t* fn = ray_env_get(sym);
+        TEST_ASSERT_NOT_NULL(fn);
+        for (int block = 0; block < 2; block++) {
+            ray_t* dirty = ray_alloc(sizeof(int64_t));   /* the block the copy is likely to take */
+            TEST_ASSERT_NOT_NULL(dirty);
+            memset(ray_data(dirty), 0x5a, sizeof(int64_t));
+            ray_release(dirty);
+            ray_t* copy = block ? ray_block_copy(fn) : ray_alloc_copy(fn);
+            TEST_ASSERT_NOT_NULL(copy);
+            TEST_ASSERT_FALSE(RAY_IS_ERR(copy));
+            TEST_ASSERT_EQ_I(copy->type, fn->type);
+            TEST_ASSERT_EQ_I(ray_fn_own_sym(copy), sym);
+            TEST_ASSERT_EQ_I(ray_env_builtin_own_sym(copy), sym);
+            ray_release(copy);
+        }
+    }
+    ray_t* fn = ray_fn_unary("own_sym_none", RAY_FN_NONE, dummy_unary);
+    TEST_ASSERT_NOT_NULL(fn);
+    ray_t* copy = ray_alloc_copy(fn);
+    TEST_ASSERT_NOT_NULL(copy);
+    TEST_ASSERT_EQ_I(ray_fn_own_sym(copy), -1);
+    ray_release(copy);
+    ray_release(fn);
     PASS();
 }
 
@@ -1760,6 +1845,58 @@ static test_result_t test_eval_literal_fallback_preserves_boxed_data(void) {
     PASS();
 }
 
+/* #2012: a name holding a symbol is refused as a call head, but an argument
+ * list of a request (literal fallback) whose head is such a name keeps the
+ * rule for requests: it resolves the symbol, and an unbound one leaves the
+ * list as data, so a journal written before replays the same. */
+static test_result_t test_eval_literal_fallback_name_holding_symbol(void) {
+    ray_t* setup = ray_eval_str("(do (set echo (fn [x] x)) (set side 'buy) (set kf 'echo))");
+    TEST_ASSERT_NOT_NULL(setup);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(setup));
+    ray_release(setup);
+
+    /* (echo (side 100)): side holds 'buy, which names nothing → data */
+    ray_t* msg = ray_eval_str("(list 'echo (list 'side 100))");
+    TEST_ASSERT_NOT_NULL(msg);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(msg));
+    ray_t** me = (ray_t**)ray_data(msg);
+    ((ray_t**)ray_data(me[1]))[0]->attrs &= (uint8_t)~ATTR_QUOTED;   /* a bare name */
+    me[1]->attrs |= RAY_EVAL_LITERAL_FALLBACK;
+    ray_t* r = ray_eval(msg);
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->type, RAY_LIST);
+    TEST_ASSERT_EQ_I(r->len, 2);
+    TEST_ASSERT_EQ_I(((ray_t**)ray_data(r))[0]->type, -RAY_SYM);
+    TEST_ASSERT_EQ_I(((ray_t**)ray_data(r))[1]->i64, 100);
+    ray_release(r);
+
+    /* the same list without the fallback is refused, naming the head */
+    me[1]->attrs &= (uint8_t)~RAY_EVAL_LITERAL_FALLBACK;
+    ray_t* e = ray_eval(me[1]);
+    TEST_ASSERT_NOT_NULL(e);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    TEST_ASSERT_STR_EQ(ray_err_code(e), "type");
+    ray_error_free(e);
+    ray_release(msg);
+
+    /* (echo (kf 7)): kf holds 'echo, a function → called, as before */
+    ray_t* m2 = ray_eval_str("(list 'echo (list 'kf 7))");
+    TEST_ASSERT_NOT_NULL(m2);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(m2));
+    ray_t** m2e = (ray_t**)ray_data(m2);
+    ((ray_t**)ray_data(m2e[1]))[0]->attrs &= (uint8_t)~ATTR_QUOTED;
+    m2e[1]->attrs |= RAY_EVAL_LITERAL_FALLBACK;
+    ray_t* r2 = ray_eval(m2);
+    ray_release(m2);
+    TEST_ASSERT_NOT_NULL(r2);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r2));
+    TEST_ASSERT_EQ_I(r2->type, -RAY_I64);
+    TEST_ASSERT_EQ_I(r2->i64, 7);
+    ray_release(r2);
+    PASS();
+}
+
 /* ---- Test: eval if true ---- */
 static test_result_t test_eval_if_true(void) {
     ray_t* result = ray_eval_str("(if true 1 2)");
@@ -2009,6 +2146,179 @@ static test_result_t test_eval_map(void) {
     PASS();
 }
 
+/* A builtin is the core's object, never a name an object carries (#2580),
+ * and only the core's objects are known to have no effect (#2585):
+ * an embedder's native made under a builtin's name (ray_fn_unary,
+ * ray_fn_binary, ray_fn_vary) answers as the same native made under
+ * another name.  A column of the name it is bound under hides it in head
+ * position, as it hides a user's function; a special form of a control
+ * form's name builds a new value, as any other special form does. */
+static ray_t* own_id1(ray_t* x) { ray_retain(x); return x; }
+static int64_t g_own_calls;
+static ray_t* own_count(ray_t* x) { g_own_calls++; ray_retain(x); return x; }
+static ray_t* own_b42(ray_t* x, ray_t* y) { (void)x; (void)y; return ray_i64(42); }
+static ray_t* own_vfirst(ray_t** a, int64_t n) { if (n < 1) return ray_i64(0); ray_retain(a[0]); return a[0]; }
+static ray_t* own_fid(ray_t** a, int64_t n) { return n > 0 ? ray_eval(a[0]) : ray_i64(0); }
+static ray_t* own_make(int kind, const char* name) {
+    switch (kind) {
+    case 0: return ray_fn_unary(name, RAY_FN_NONE, own_id1);
+    case 1: return ray_fn_binary(name, RAY_FN_NONE, own_b42);
+    case 2: return ray_fn_vary(name, RAY_FN_NONE, own_vfirst);
+    default: return ray_fn_vary(name, RAY_FN_SPECIAL_FORM, own_fid);
+    }
+}
+/* `q` formatted, or its error code */
+static void own_answer(const char* q, char* out, size_t cap) {
+    ray_t* r = ray_eval_str(q);
+    if (!r) { snprintf(out, cap, "NULL"); return; }
+    if (RAY_IS_ERR(r)) { snprintf(out, cap, "ERR %s", ray_err_code(r)); ray_error_free(r); return; }
+    ray_t* s = ray_fmt(r, 0);
+    snprintf(out, cap, "%.*s", s ? (int)ray_str_len(s) : 0, s ? ray_str_ptr(s) : "");
+    if (s) ray_release(s);
+    ray_release(r);
+}
+static test_result_t test_builtin_by_own_object(void) {
+    ray_t* r = ray_eval_str(
+        "(do (set t (table [a s] (list [1 2 2 3] [\"x\" \"y\" \"y\" \"z\"])))"
+        " (set tn (table [neg a] (list [1 2 3] [4 5 6])))"
+        " (set ts (table [str-find a] (list [1 2 3] [4 5 6])))"
+        " (set tc (table [count a] (list [1 2 3] [4 5 6])))"
+        " (set ti (table [if a] (list [true false true] [4 5 6])))"
+        " (set tl (table [list a] (list [1 2 3] [4 5 6]))) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    static const struct { const char* bind; int kind; const char* q; } cs[] = {
+        { "neg",      0, "(select {r: (neg a) from: tn})" },
+        { "neg",      0, "(select {c: (count a) from: tn by: {k: (neg a)}})" },
+        { "neg",      0, "(select {r: (neg neg) from: tn where: (> (neg a) 4)})" },
+        { "neg",      0, "(update {a: (neg a) from: tn})" },
+        { "str-find", 1, "(select {r: (str-find a 1) from: ts})" },
+        { "count",    0, "(select {r: (count a) from: tc by: a})" },
+        { "if",       3, "(select {r: (if a) from: ti})" },
+        { "list",     2, "(select {r: (list a 1) from: tl})" },
+        { "mydo",     3, "(select {r: (concat (mydo s) (mydo s)) from: t})" },
+        { "mydo",     3, "(select {r: (concat (mydo s) \"!\") from: t by: a})" },
+    };
+    /* the name each is made under: the builtin's, then another */
+    static const char* const made_as[] = {
+        "neg", "neg", "neg", "neg", "str-find", "count", "if", "list", "do", "do" };
+    for (size_t k = 0; k < sizeof cs / sizeof *cs; k++) {
+        int64_t id = ray_sym_intern(cs[k].bind, strlen(cs[k].bind));
+        ray_t* core = ray_env_get_global(id);
+        if (core) ray_retain(core);
+        char ans[2][512], other[64];
+        snprintf(other, sizeof other, "z%s", made_as[k]);
+        for (int v = 0; v < 2; v++) {
+            ray_t* o = own_make(cs[k].kind, v ? other : made_as[k]);
+            TEST_ASSERT_TRUE(o && !RAY_IS_ERR(o) && ray_env_bind(id, o) == RAY_OK);
+            ray_release(o);
+            own_answer(cs[k].q, ans[v], sizeof ans[v]);
+        }
+        if (core) { TEST_ASSERT_TRUE(ray_env_bind(id, core) == RAY_OK); ray_release(core); }
+        TEST_ASSERT_FMT(strcmp(ans[0], ans[1]) == 0, "case %zu: made as %s: %s; as %s: %s",
+                        k, made_as[k], ans[0], other, ans[1]);
+    }
+    /* A native the core did not make may have an effect (#2585): a query
+     * never calls it whole before per row, and calls it as often as a
+     * Rayfall function with one where both run per row.  Elsewhere it
+     * takes its arguments whole, once, as update does (#2586,
+     * native_takes_whole). */
+    char a[512];
+    static const char* const eff[] = {
+        "(select {from: t2 by: ((fn [x] (if (> x 3) (CALL x) 0)) s) c: (count v)})",
+    };
+    r = ray_eval_str("(do (set t2 (table [s v] (list [1 2 3 4 5 6] [10 20 30 40 50 60])))"
+                     " (set n 0) (set e (fn [x] (do (set n (+ n 1)) x))) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    ray_t* hc = ray_fn_unary("h", RAY_FN_NONE, own_count);
+    TEST_ASSERT_TRUE(hc && ray_env_bind(ray_sym_intern("h", 1), hc) == RAY_OK);
+    ray_release(hc);
+    for (size_t k = 0; k < sizeof eff / sizeof *eff; k++) {
+        char q[512], qa[2][512];
+        const char* at = strstr(eff[k], "CALL");
+        for (int v = 0; v < 2; v++) {
+            snprintf(q, sizeof q, "%.*s%s%s", (int)(at - eff[k]), eff[k], v ? "e" : "h", at + 4);
+            if (v) own_answer("(set n 0)", qa[v], sizeof qa[v]);
+            else g_own_calls = 0;
+            own_answer(q, qa[v], sizeof qa[v]);
+        }
+        own_answer("n", a, sizeof a);
+        char hn[32];
+        snprintf(hn, sizeof hn, "%lld", (long long)g_own_calls);
+        TEST_ASSERT_FMT(strcmp(qa[0], qa[1]) == 0, "effect %zu: %s against %s", k, qa[0], qa[1]);
+        TEST_ASSERT_FMT(strcmp(a, hn) == 0, "effect %zu: the native ran %s times, the function %s", k, hn, a);
+    }
+    /* the core's own objects, bound back: the builtin of the name wins over the column */
+    own_answer("(select {r: (neg a) from: tn})", a, sizeof a);
+    TEST_ASSERT_STR_EQ(a, "(table [r] (list [-4 -5 -6]))");
+    own_answer("(select {r: (concat (do s) (do s)) from: t})", a, sizeof a);
+    TEST_ASSERT_STR_EQ(a, "(table [r] (list [\"xx\" \"yy\" \"yy\" \"zz\"]))");
+    PASS();
+}
+
+/* A native the core did not make takes its arguments whole on every route
+ * of a select (#2586), as the direct call and update give them: the
+ * column once without by:, each group's rows under by:, the rows a where:
+ * keeps.  RAY_FN_ATOMIC still asks for a call per row. */
+static int64_t g_whole_calls;
+static ray_t* whole_rev(ray_t* x) {
+    g_whole_calls++;
+    if (!x || x->type != RAY_I64) { ray_retain(x); return x; }
+    ray_t* r = ray_vec_new(RAY_I64, x->len);
+    if (!r || RAY_IS_ERR(r)) return r;
+    for (int64_t i = 0; i < x->len; i++) ((int64_t*)ray_data(r))[i] = ((int64_t*)ray_data(x))[x->len - 1 - i];
+    r->len = x->len;
+    return r;
+}
+static ray_t* whole_len(ray_t* x) { g_whole_calls++; return ray_i64(x && x->type >= 0 ? ray_len(x) : 1); }
+static ray_t* whole_rev2(ray_t* x, ray_t* y) { (void)y; return whole_rev(x); }
+static test_result_t test_native_takes_whole(void) {
+    static const struct { const char* name; int kind; uint8_t attrs; } fs[] = {
+        { "hrev", 0, RAY_FN_NONE }, { "hl", 1, RAY_FN_NONE }, { "hb", 2, RAY_FN_NONE }, { "ha", 0, RAY_FN_ATOMIC } };
+    for (size_t k = 0; k < sizeof fs / sizeof *fs; k++) {
+        ray_t* o = fs[k].kind == 0 ? ray_fn_unary(fs[k].name, fs[k].attrs, whole_rev)
+                 : fs[k].kind == 1 ? ray_fn_unary(fs[k].name, fs[k].attrs, whole_len)
+                 : ray_fn_binary(fs[k].name, fs[k].attrs, whole_rev2);
+        TEST_ASSERT_TRUE(o && !RAY_IS_ERR(o));
+        TEST_ASSERT_TRUE(ray_env_bind(ray_sym_intern(fs[k].name, strlen(fs[k].name)), o) == RAY_OK);
+        ray_release(o);
+    }
+    ray_t* r = ray_eval_str("(set g (table [k v] (list [1 2 1 2] [10 20 30 40])))");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    static const struct { const char* q; const char* want; int64_t calls; } cs[] = {
+        { "(select {r: (hrev v) from: g})", "(table [r] (list [40 30 20 10]))", 1 },
+        { "(select {r: (hrev v) by: k from: g})", "(table [k r] (list [1 2] (list [30 10] [40 20])))", 2 },
+        { "(select {r: (hrev v) from: g where: (> v 15)})", "(table [r] (list [40 30 20]))", 1 },
+        { "(select {r: (first (hrev v)) from: g where: (> v 100)})", "(table [r] (list [0Nl]))", 1 },
+        { "(select {c: ((fn [x] (hrev x)) v) from: g where: (> v 15)})", "(table [c] (list [40 30 20]))", 1 },
+        { "(select {c: (+ 1 (hrev v)) from: g})", "(table [c] (list [41 31 21 11]))", 1 },
+        { "(select {c: ((fn [x] (hrev x)) v) by: k from: g})", "(table [k c] (list [1 2] (list [30 10] [40 20])))", 2 },
+        { "(select {c: (hl v) from: g})", "(table [c] (list [4 4 4 4]))", 1 },
+        { "(select {c: (hl v) by: k from: g})", "(table [k c] (list [1 2] [2 2]))", 2 },
+        { "(select {r: (hb v 1) from: g})", "(table [r] (list [40 30 20 10]))", 1 },
+        { "(select {r: (hb v 1) by: k from: g})", "(table [k r] (list [1 2] (list [30 10] [40 20])))", 2 },
+        { "(select {r: (ha v) from: g})", "(table [r] (list [10 20 30 40]))", 4 },
+        { "(select {r: (ha v) by: k from: g})", "(table [k r] (list [1 2] (list [10 30] [20 40])))", 4 },
+    };
+    for (size_t k = 0; k < sizeof cs / sizeof *cs; k++) {
+        char a[512];
+        g_whole_calls = 0;
+        own_answer(cs[k].q, a, sizeof a);
+        TEST_ASSERT_FMT(strcmp(a, cs[k].want) == 0, "case %zu: %s", k, a);
+        TEST_ASSERT_FMT(g_whole_calls == cs[k].calls, "case %zu: %lld calls", k, (long long)g_whole_calls);
+    }
+    /* the direct call and update, which the select now matches */
+    char a[512], b[512];
+    own_answer("(hrev (at g 'v))", a, sizeof a);
+    TEST_ASSERT_STR_EQ(a, "[40 30 20 10]");
+    own_answer("(at (update {r: (hrev v) from: g}) 'r)", a, sizeof a);
+    own_answer("(at (select {r: (hrev v) from: g}) 'r)", b, sizeof b);
+    TEST_ASSERT_STR_EQ(a, b);
+    own_answer("(select {r: (reverse v) by: k from: g})", a, sizeof a);
+    own_answer("(select {r: (hrev v) by: k from: g})", b, sizeof b);
+    TEST_ASSERT_STR_EQ(a, b);
+    PASS();
+}
+
 /* ---- Test: pmap with binary fn and value ---- */
 static test_result_t test_eval_pmap(void) {
     ray_t* result = ray_eval_str("(pmap * 2 [1 2 3])");
@@ -2048,6 +2358,32 @@ static test_result_t test_pmap_parallel(void) {
     int64_t c0 = ray_pmap_test_parallel_elems();
     TEST_ASSERT_TRUE(pm_same("(pmap heavy N)", "(map heavy N)"));
     TEST_ASSERT_TRUE(ray_pmap_test_parallel_elems() > c0);
+    /* each worker's task VM frees its exec area with the VM: once the
+     * workers' heaps have grown, the same pmap commits nothing more.  How far
+     * each heap grows depends on how the elements fall to the workers and on
+     * the heaps earlier tests in the process left them, so the warm-up runs
+     * until a run commits nothing, which a leak never reaches; the runs
+     * after it may grow one worker's heap by one more pool, no more (#2576). */
+    const int64_t one_pool = (int64_t)1 << RAY_HEAP_POOL_ORDER;
+    int warm = 1;
+    for (;;) {
+        int64_t a = ray_heap_anon_committed();
+        r = pm_eval("(pmap heavy N)");
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_len(r) == 4000);
+        ray_release(r);
+        if (ray_heap_anon_committed() == a) break;
+        TEST_ASSERT_FMT(++warm <= 8, "pmap: still committing after %d runs", warm - 1);
+    }
+    int64_t a0 = ray_heap_anon_committed();
+    for (int k = 0; k < 8; k++) {
+        int64_t e0 = ray_pmap_test_parallel_elems();
+        r = pm_eval("(pmap heavy N)");
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_len(r) == 4000);
+        ray_release(r);
+        TEST_ASSERT_TRUE(ray_pmap_test_parallel_elems() > e0);
+    }
+    TEST_ASSERT_FMT(ray_heap_anon_committed() - a0 <= one_pool, "pmap: %lld bytes more committed over 8 runs",
+                    (long long)(ray_heap_anon_committed() - a0));
 
     /* not proven pure: no element reaches a worker */
     const char* impure[] = {
@@ -2102,6 +2438,261 @@ static test_result_t test_pmap_parallel(void) {
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_len(r) == 4000);
     ray_release(r);
     TEST_ASSERT_TRUE(ray_pmap_test_parallel_elems() > c4);
+    PASS();
+}
+
+/* An embedder's native function is never parallel-safe by its name
+ * (#2577): one made through ray_fn_unary / ray_fn_vary and bound under a
+ * builtin's name (upper, a special form named and) runs on the calling
+ * thread only, each element once, whether pmap is handed it or a lambda
+ * calls it.  The proof refuses it and any lambda calling it, and proves
+ * the core's own objects under those names: asked directly, as whether a
+ * proven body is dispatched hangs on the host's clock and pool. */
+static pthread_mutex_t g_emb_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t g_emb_tid[64];
+static int g_emb_ntid;
+static _Atomic(int64_t) g_emb_calls;
+static void emb_note(void) {
+    struct timespec t0, t;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    do clock_gettime(CLOCK_MONOTONIC, &t);
+    while ((t.tv_sec - t0.tv_sec) * 1000000000L + (t.tv_nsec - t0.tv_nsec) < 20000);
+    atomic_fetch_add(&g_emb_calls, 1);
+    pthread_t me = pthread_self();
+    pthread_mutex_lock(&g_emb_mu);
+    int k = 0;
+    while (k < g_emb_ntid && !pthread_equal(g_emb_tid[k], me)) k++;
+    if (k == g_emb_ntid && k < 64) g_emb_tid[g_emb_ntid++] = me;
+    pthread_mutex_unlock(&g_emb_mu);
+}
+static ray_t* emb_unary(ray_t* x) { emb_note(); return ray_i64(x && x->type == -RAY_I64 ? x->i64 : 0); }
+static ray_t* emb_vary(ray_t** args, int64_t n) { (void)args; (void)n; emb_note(); return ray_i64(1); }
+static void emb_reset(void) { g_emb_ntid = 0; atomic_store(&g_emb_calls, 0); }
+static bool emb_calling_thread_only(void) {
+    return g_emb_ntid == 1 && pthread_equal(g_emb_tid[0], pthread_self());
+}
+static test_result_t test_pmap_embedder_fn(void) {
+    ray_pool_t* pool = ray_pool_get();
+    if (!pool || pool->n_workers == 0) SKIP("no pool workers");
+    int64_t up = ray_sym_intern("upper", 5), an = ray_sym_intern("and", 3);
+    ray_t* up0 = ray_env_get_global(up);
+    ray_t* an0 = ray_env_get_global(an);
+    TEST_ASSERT_TRUE(up0 && an0);
+    ray_retain(up0); ray_retain(an0);
+    ray_t* fu = ray_fn_unary("upper", RAY_FN_NONE, emb_unary);
+    ray_t* fa = ray_fn_vary("and", RAY_FN_SPECIAL_FORM, emb_vary);
+    TEST_ASSERT_TRUE(ray_env_bind(up, fu) == RAY_OK && ray_env_bind(an, fa) == RAY_OK);
+    ray_release(fu); ray_release(fa);
+    const char* qs[] = {
+        "(pmap upper (til 2000))",
+        "(pmap (fn [x] (upper x)) (til 2000))",
+        "(pmap (fn [x] (and x 1)) (til 2000))",
+    };
+    for (size_t k = 0; k < sizeof qs / sizeof *qs; k++) {
+        emb_reset();
+        int64_t c = ray_pmap_test_parallel_elems();
+        ray_t* r = pm_eval(qs[k]);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_len(r) == 2000);
+        ray_release(r);
+        TEST_ASSERT_FMT(ray_pmap_test_parallel_elems() == c, "case %zu ran on the workers", k);
+        TEST_ASSERT_FMT(emb_calling_thread_only(), "case %zu ran on %d threads", k, g_emb_ntid);
+        TEST_ASSERT_FMT(atomic_load(&g_emb_calls) == 2000, "case %zu: %lld calls",
+                        k, (long long)atomic_load(&g_emb_calls));
+    }
+    /* the proof, which no clock or pool decides: the embedder's objects
+     * and a lambda calling them are not proven ... */
+    static const char* const lams[] = {
+        "(fn [x] (upper x))", "(fn [x] (and x 1))", "(fn [v] (and (count (distinct v)) (upper \"a\")))" };
+    TEST_ASSERT_FALSE(ray_pmap_fn_pure(ray_env_get_global(up)));
+    TEST_ASSERT_FALSE(ray_pmap_fn_pure(ray_env_get_global(an)));
+    for (size_t k = 0; k < sizeof lams / sizeof *lams; k++) {
+        ray_t* f = pm_eval(lams[k]);
+        TEST_ASSERT_TRUE(f && !RAY_IS_ERR(f) && f->type == RAY_LAMBDA);
+        ray_lambda_ready(f);   /* judged as compiled, as pmap judges it */
+        bool pure = ray_pmap_fn_pure(f);
+        ray_release(f);
+        TEST_ASSERT_FMT(!pure, "embedder lambda %zu proven", k);
+    }
+    /* ... the core's own objects under those names, bound back, are */
+    TEST_ASSERT_TRUE(ray_env_bind(up, up0) == RAY_OK && ray_env_bind(an, an0) == RAY_OK);
+    ray_release(up0); ray_release(an0);
+    TEST_ASSERT_TRUE(ray_pmap_fn_pure(ray_env_get_global(up)));
+    TEST_ASSERT_TRUE(ray_pmap_fn_pure(ray_env_get_global(ray_sym_intern("distinct", 8))));
+    for (size_t k = 0; k < sizeof lams / sizeof *lams; k++) {
+        ray_t* f = pm_eval(lams[k]);
+        TEST_ASSERT_TRUE(f && !RAY_IS_ERR(f) && f->type == RAY_LAMBDA);
+        ray_lambda_ready(f);
+        bool pure = ray_pmap_fn_pure(f);
+        ray_release(f);
+        TEST_ASSERT_FMT(pure, "core lambda %zu not proven", k);
+    }
+    PASS();
+}
+
+/* A failed element runs once (#2579): the worker's error is the answer,
+ * with map's message and frames, and the calling thread does not make it
+ * again.  An embedder native the seam takes as pure counts its calls per
+ * element: each element up to the failing one exactly once, none past it
+ * more than once, and the answer is map's. */
+#define EMB_ONCE_N 2000
+#define EMB_ONCE_BAD 1500
+static _Atomic(int32_t) g_emb_once[EMB_ONCE_N];
+static ray_t* g_emb_once_fn;
+static bool emb_once_pure(ray_t* fn) { return fn == g_emb_once_fn || ray_pmap_fn_pure(fn); }
+static ray_t* emb_once(ray_t* x) {
+    int64_t i = x && x->type == -RAY_I64 ? x->i64 : -1;
+    struct timespec t0, t;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    do clock_gettime(CLOCK_MONOTONIC, &t);
+    while ((t.tv_sec - t0.tv_sec) * 1000000000L + (t.tv_nsec - t0.tv_nsec) < 20000);
+    if (i >= 0 && i < EMB_ONCE_N) atomic_fetch_add(&g_emb_once[i], 1);
+    if (i == EMB_ONCE_BAD) return ray_error("domain", "once: element %lld fails", (long long)i);
+    return ray_i64(i);
+}
+static test_result_t test_pmap_error_once(void) {
+    ray_pool_t* pool = ray_pool_get();
+    if (!pool || pool->n_workers == 0) SKIP("no pool workers");
+    int64_t sym = ray_sym_intern("once", 4);
+    ray_t* f = ray_fn_unary("once", RAY_FN_NONE, emb_once);
+    TEST_ASSERT_TRUE(ray_env_bind(sym, f) == RAY_OK);
+    g_emb_once_fn = f;
+    ray_release(f);
+    ray_pmap_test_pure(emb_once_pure);
+    ray_t* em = pm_eval("(map once (til 2000))");
+    TEST_ASSERT_TRUE(em && RAY_IS_ERR(em));
+    const char* qs[] = { "(pmap once (til 2000))", "(pmap (fn [x] (+ 1 (once x))) (til 2000))" };
+    bool ran = false;
+    for (size_t k = 0; k < sizeof qs / sizeof *qs; k++) {
+        for (int j = 0; j < EMB_ONCE_N; j++) atomic_store(&g_emb_once[j], 0);
+        int64_t c = ray_pmap_test_parallel_elems();
+        ray_t* ep = pm_eval(qs[k]);
+        ran = ran || ray_pmap_test_parallel_elems() > c;
+        TEST_ASSERT_TRUE(ep && RAY_IS_ERR(ep));
+        TEST_ASSERT_STR_EQ(ray_err_code(ep), ray_err_code(em));
+        TEST_ASSERT_TRUE(ray_err_msg(ep) != NULL);
+        TEST_ASSERT_STR_EQ(ray_err_msg(ep), ray_err_msg(em));
+        ray_error_free(ep);
+        for (int j = 0; j < EMB_ONCE_N; j++) {
+            int32_t n = atomic_load(&g_emb_once[j]);
+            TEST_ASSERT_FMT(j <= EMB_ONCE_BAD ? n == 1 : n <= 1,
+                            "case %zu: element %d ran %d times", k, j, (int)n);
+        }
+    }
+    ray_error_free(em);
+    /* the frames a try hands its handler are map's */
+    ray_t* r = pm_eval("(set oncef (fn [x] (+ 1 (once x))))");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    for (int j = 0; j < EMB_ONCE_N; j++) atomic_store(&g_emb_once[j], 0);
+    TEST_ASSERT_TRUE(pm_same("(try (pmap oncef (til 2000)) (fn [e] e))",
+                             "(try (map oncef (til 2000)) (fn [e] e))"));
+    TEST_ASSERT_EQ_I(atomic_load(&g_emb_once[EMB_ONCE_BAD]), 2);   /* once each */
+    ray_pmap_test_pure(NULL);
+    g_emb_once_fn = NULL;
+    TEST_ASSERT_TRUE(ran);
+    PASS();
+}
+
+/* An in-place write into a value its binding alone holds makes its answer
+ * (the name) before it writes: with each allocation failing in turn, a
+ * write answers oom and leaves the binding as it was, or answers the
+ * write, never oom over a write already in place: (insert 'v 9) on a
+ * vector, (insert 'L 'z) on a list, (insert 'ns.k 9) on a dotted leaf,
+ * (alter 'v concat 9). */
+static bool ipw_true(const char* q) {
+    ray_t* r = ray_eval_str(q);
+    bool ok = r && !RAY_IS_ERR(r) && r->type == -RAY_BOOL && r->b8;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    return ok;
+}
+static test_result_t test_inplace_write_fail(void) {
+    static const struct { const char* reset; const char* write; const char* same; const char* done; } cases[] = {
+        { "(set v (til 3))", "(insert 'v 9)", "(identical v (til 3))", "(identical v [0 1 2 9])" },
+        { "(set L (list 1 'a))", "(insert 'L 'z)", "(identical L (list 1 'a))", "(identical L (list 1 'a 'z))" },
+        { "(set ns (dict ['k 'j] (list (til 3) 0)))", "(insert 'ns.k 9)",
+          "(identical ns.k (til 3))", "(identical ns.k [0 1 2 9])" },
+        { "(set v (til 3))", "(alter 'v concat 9)", "(identical v (til 3))", "(identical v [0 1 2 9])" },
+    };
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+        bool done = false;
+        for (int64_t n = 1; n <= 200 && !done; n++) {
+            ray_t* r = ray_eval_str(cases[c].reset);
+            TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+            ray_release(r);
+            ray_alloc_fail_set_for_test(n, 1);
+            r = ray_eval_str(cases[c].write);
+            bool hit = ray_alloc_fail_armed_for_test() == 0;
+            ray_alloc_fail_set_for_test(0, 0);
+            if (r && RAY_IS_ERR(r)) {
+                TEST_ASSERT_FMT(strcmp(ray_err_code(r), "oom") == 0, "case %zu, allocation %lld: %s",
+                                c, (long long)n, ray_err_code(r));
+                ray_error_free(r);
+                TEST_ASSERT_FMT(ipw_true(cases[c].same), "case %zu, allocation %lld: written beside an oom",
+                                c, (long long)n);
+            } else {
+                if (r) ray_release(r);
+                TEST_ASSERT_FMT(ipw_true(cases[c].done), "case %zu, allocation %lld: wrong value", c, (long long)n);
+                done = !hit;
+            }
+        }
+        TEST_ASSERT_TRUE(done);
+    }
+    PASS();
+}
+
+/* A symbol written into a narrow SYM vector (a csv column of low symbols:
+ * one byte a cell) that it does not fit widens the vector first; with each
+ * allocation failing in turn, every write answers oom and leaves the
+ * binding as it was, or answers the write, never a write already in place
+ * beside an oom: insert at the end, at one index, at several indices, and
+ * a dict upsert of a new key into narrow keys. */
+static bool nw_true(const char* q) {
+    ray_t* r = ray_eval_str(q);
+    bool ok = r && !RAY_IS_ERR(r) && r->type == -RAY_BOOL && r->b8;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    return ok;
+}
+static test_result_t test_sym_narrow_write_fail(void) {
+    ray_t* r = ray_eval_str("(do (.csv.write (table [k v] (list ['sum 'count 'first] [0 1 2])) \"rfl_nw_fail.csv\") "
+                            "(set KW8 (get (.csv.read [SYM I64] \"rfl_nw_fail.csv\") 'k)) "
+                            "(.sys.exec \"rm -f rfl_nw_fail.csv\") 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    TEST_ASSERT_TRUE(nw_true("(== 3 (- (.mem.objsize KW8) (.mem.objsize (take KW8 0))))"));
+    static const struct { const char* reset; const char* write; const char* same; const char* done; } cases[] = {
+        { "(set sw (take KW8 3))", "(insert 'sw 'rfl_nw_a)",
+          "(identical sw (take KW8 3))", "(identical sw ['sum 'count 'first 'rfl_nw_a])" },
+        { "(set sw (take KW8 3))", "(insert 'sw 1 'rfl_nw_b)",
+          "(identical sw (take KW8 3))", "(identical sw ['sum 'rfl_nw_b 'count 'first])" },
+        { "(set sw (take KW8 3))", "(insert 'sw [0 2] 'rfl_nw_c)",
+          "(identical sw (take KW8 3))", "(identical sw ['rfl_nw_c 'sum 'count 'rfl_nw_c 'first])" },
+        { "(set dw (dict (take KW8 3) [0 1 2]))", "(alter 'dw set 'rfl_nw_d 3)",
+          "(identical (key dw) (take KW8 3))", "(identical (key dw) ['sum 'count 'first 'rfl_nw_d])" },
+    };
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+        bool done = false;
+        for (int64_t n = 1; n <= 200 && !done; n++) {
+            r = ray_eval_str(cases[c].reset);
+            TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+            ray_release(r);
+            ray_alloc_fail_set_for_test(n, 1);
+            r = ray_eval_str(cases[c].write);
+            bool hit = ray_alloc_fail_armed_for_test() == 0;
+            ray_alloc_fail_set_for_test(0, 0);
+            if (r && RAY_IS_ERR(r)) {
+                TEST_ASSERT_FMT(strcmp(ray_err_code(r), "oom") == 0, "case %zu, allocation %lld: %s",
+                                c, (long long)n, ray_err_code(r));
+                ray_error_free(r);
+                TEST_ASSERT_FMT(nw_true(cases[c].same), "case %zu, allocation %lld: written beside an oom",
+                                c, (long long)n);
+            } else {
+                if (r) ray_release(r);
+                TEST_ASSERT_FMT(nw_true(cases[c].done), "case %zu, allocation %lld: wrong value", c, (long long)n);
+                done = !hit;
+            }
+        }
+        TEST_ASSERT_TRUE(done);
+    }
     PASS();
 }
 
@@ -2243,12 +2834,14 @@ static test_result_t test_pmap_proof_identity(void) {
     TEST_ASSERT_TRUE(pm_ran_here("(do (set concat rand) "
                                  "(pmap (fn [x] (do (count (distinct (% (til 3000) (+ 2 x)))) (concat 1 10))) N))"));
     TEST_ASSERT_FALSE(ray_pmap_fn_pure(ray_env_get_global(ray_sym_intern("concat", 6))));
-    /* compiled while reverse meant rand; reverse restored: the bytecode
-     * still holds rand */
-    r = pm_eval("(do (set f (fn [x] (do (count (distinct (% (til 3000) (+ 2 x)))) (reverse 1 10)))) (set reverse rand) "
+    /* compiled while concat meant rand; concat restored: the code calls
+     * concat again (#2028), and the pool still holds rand, so pmap keeps
+     * it here */
+    r = pm_eval("(do (set f (fn [x] (do (count (distinct (% (til 3000) (+ 2 x)))) (concat 1 10)))) "
                 "(f -1) (set reverse orig_reverse) (set concat orig_concat) 0)");
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
     TEST_ASSERT_TRUE(pm_ran_here("(pmap f N)"));
+    ASSERT_EQ("(f -1)", "[1 10]");
     /* a name rebound between compile and call, and between two pmaps */
     r = pm_eval("(do (set myop orig_plus) (set g (fn [x] (do (count (distinct (% (til 3000) (+ 2 x)))) (myop x 1)))) (g 0) 0)");
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
@@ -2315,6 +2908,250 @@ static test_result_t test_map_typed_domains_and_nulls(void) {
         TEST_ASSERT_TRUE(RAY_ATOM_IS_NULL(((ray_t**)ray_data(result))[1]));
         TEST_ASSERT_EQ_I(((ray_t**)ray_data(result))[0]->type, -t);
         ray_release(result);
+    }
+    PASS();
+}
+
+/* (map f v) with a one-parameter body built from element-wise builtins runs
+ * f once over the whole vector (collection.c, map_whole).  Its answer is the
+ * walk's for every operator and every element type, nulls, overflow, zero
+ * divisors, NaN and -0.0 included, over vectors of 10 elements (the
+ * shortest that take the chunked run), over one chunk of 65,536 elements and
+ * over several: each body below is compared with the same
+ * body behind a leading `x` statement, which keeps it out of the whole-vector
+ * route, by value, type and serialized bytes; an error is compared by code
+ * and message.  SYM, STR and GUID vectors, closures, longer bodies and
+ * bodies calling anything else take the walk. */
+static ray_t* mw_eval(const char* body, const char* vec, bool walk) {
+    char q[512];
+    snprintf(q, sizeof q, "(map (fn [x] %s%s) %s)", walk ? "x " : "", body, vec);
+    return ray_eval_str(q);
+}
+static bool mw_same(const char* body, const char* vec, char* why, size_t cap) {
+    ray_t* a = mw_eval(body, vec, false);
+    ray_t* b = mw_eval(body, vec, true);
+    bool ok;
+    if (!a || !b) ok = false;
+    else if (RAY_IS_ERR(a) || RAY_IS_ERR(b)) {
+        ok = RAY_IS_ERR(a) && RAY_IS_ERR(b) && strcmp(ray_err_code(a), ray_err_code(b)) == 0 &&
+             strcmp(ray_err_msg(a) ? ray_err_msg(a) : "", ray_err_msg(b) ? ray_err_msg(b) : "") == 0;
+        snprintf(why, cap, "errors %s / %s", RAY_IS_ERR(a) ? ray_err_code(a) : "-",
+                 RAY_IS_ERR(b) ? ray_err_code(b) : "-");
+    } else {
+        ray_env_set(ray_sym_intern("mwA", 3), a);
+        ray_env_set(ray_sym_intern("mwB", 3), b);
+        ray_t* v = ray_eval_str("(and (identical mwA mwB) (== (type mwA) (type mwB)) "
+                                "(identical (ser mwA) (ser mwB)))");
+        ok = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL && v->b8;
+        if (v && RAY_IS_ERR(v)) ray_error_free(v); else if (v) ray_release(v);
+        ray_t* fa = ray_fmt(a, 0);
+        ray_t* fb = ray_fmt(b, 0);
+        snprintf(why, cap, "%.*s / %.*s", fa ? (int)ray_str_len(fa) : 0, fa ? ray_str_ptr(fa) : "",
+                 fb ? (int)ray_str_len(fb) : 0, fb ? ray_str_ptr(fb) : "");
+        if (fa) ray_release(fa);
+        if (fb) ray_release(fb);
+    }
+    if (a) { if (RAY_IS_ERR(a)) ray_error_free(a); else ray_release(a); }
+    if (b) { if (RAY_IS_ERR(b)) ray_error_free(b); else ray_release(b); }
+    return ok;
+}
+static test_result_t test_map_whole_vector(void) {
+    ray_t* r = ray_eval_str(
+        "(do (set Vb [true false true false true true false false true false]) (set Vu8 (as 'U8 [1 0 255 7 2 3 128 127 9 10])) "
+        "(set Vi16 (as 'I16 [1 0 -1 32767 -32767 0Nl 2 -2 7 -7])) "
+        "(set Vi32 (as 'I32 [1 0 -1 2147483647 -2147483647 0Nl 2 -2 7 -7])) "
+        "(set Vi64 [1 0 -1 9223372036854775807 -9223372036854775807 0Nl 2 -2 7 -7]) "
+        "(set Vi64n [0Nl 1 0 -1 2 0Nl 3 -3 4 5]) "
+        "(set Vf32 (as 'F32 [1.5 0.0 -2.5 0Nf 1e30 -0.0 2.0 -1e30 0.5 3.0])) "
+        "(set Vf64 [1.5 0.0 -2.0 0Nf 1e300 -0.0 2.0 -1e300 0.5 3.0]) "
+        "(set Vf64n [0Nf 1.0 0.0 -1.0 0Nf 2.5 -2.5 3.0 4.0 5.0]) "
+        "(set Vdate (as 'DATE [1 0 -1 0Nl 10000 -10000 2 3 4 5])) (set Vtime (as 'TIME [1 0 -1 0Nl 86399999 -86399999 2 3 4 5])) "
+        "(set Vts (as 'TIMESTAMP [1 0 -1 0Nl 4611686018427387904 -4611686018427387904 2 3 4 5])) "
+        "(set Vtsp (as 'TIMESPAN [1 0 -1 0Nl 86400000000000 -86400000000000 2 3 4 5])) "
+        "(set Vsym ['a 'b 'a 'c 'a 'b 'd 'a 'e 'f]) (set Vstr [\"a\" \"\" \"bc\" \"d\" \"e\" \"f\" \"g\" \"h\" \"i\" \"j\"]) (set Vguid (guid 10)) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    static const char* vecs[] = {
+        "Vb", "Vu8", "Vi16", "Vi32", "Vi64", "Vi64n", "Vf32", "Vf64", "Vf64n",
+        "Vdate", "Vtime", "Vts", "Vtsp", "Vsym", "Vstr", "Vguid",
+    };
+    static const char* bodies[] = {
+        "x", "(neg x)", "(abs x)", "(round x)", "(floor x)", "(ceil x)", "(sqrt x)",
+        "(log x)", "(exp x)", "(+ x 1)", "(+ 1 x)", "(- x 1)", "(- 1 x)", "(* x 2)",
+        "(* x 3037000500)", "(* x 1e300)", "(/ x 2)", "(/ 7 x)", "(% x 3)", "(% 7 x)",
+        "(% x -3)", "(div x 2)", "(div 7 x)", "(div x -2)", "(pow x 2)", "(pow 2 x)",
+        "(fill 5 x)", "(fill x 5)", "(> x 0)", "(< x 0)", "(>= x 1)", "(<= x 1)", "(== x 0)",
+        "(!= x 0)", "(== x 0Nl)", "(< x 0Nf)", "(+ x 0Nl)", "(+ x 0Nf)", "(+ x 2.5)",
+        "(- 2.5 x)", "(+ x true)", "(+ x 1i)", "(+ x 1h)", "(* x 0.0)", "(+ x x)",
+        "(- x x)", "(* (+ x 1) (- x 1))", "(neg (abs x))", "(> (+ x 1) x)", "(+ x 'a)",
+        "(+ x \"a\")", "(== x 'a)", "(+ x 2000.01.01)", "(+ x 00:00:01.000)",
+        "(- x 2000.01.01)", "(== x x)",
+    };
+    char why[512];
+    for (size_t v = 0; v < sizeof vecs / sizeof *vecs; v++)
+        for (size_t b = 0; b < sizeof bodies / sizeof *bodies; b++)
+            TEST_ASSERT_FMT(mw_same(bodies[b], vecs[v], why, sizeof why),
+                            "(map (fn [x] %s) %s): whole %s", bodies[b], vecs[v], why);
+
+    /* over more than one chunk (65,536 elements), a null in a later chunk,
+     * nulls the body removes, a slice whose window holds no null */
+    r = ray_eval_str("(do (set Vbig (+ (til 140000) 9223372036854675806)) "
+                     "(set Vbig2 (+ (til 140000) 0.5)) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    static const char* big_bodies[] = {
+        "x", "(+ x 1)", "(fill 0 x)", "(> x 5)", "(neg x)", "(* x 2.5)", "(== x 0Nl)", "(- x x)",
+    };
+    static const char* big_vecs[] = {
+        "Vbig", "Vbig2", "(take Vbig 10)", "(take Vbig 70000)", "(drop Vbig 65000)",
+    };
+    for (size_t b = 0; b < sizeof big_bodies / sizeof *big_bodies; b++)
+        for (size_t k = 0; k < sizeof big_vecs / sizeof *big_vecs; k++)
+            TEST_ASSERT_FMT(mw_same(big_bodies[b], big_vecs[k], why, sizeof why),
+                            "(map (fn [x] %s) %s): whole %.80s", big_bodies[b], big_vecs[k], why);
+
+    /* Bodies whose vector op answers otherwise than its calls, all through
+     * fill: the chunk goes to the walk.  The first cell's check turns away
+     * (fill x 1i) over temporal vectors (I64 cells, each call an I32) and a
+     * long string filled over nulls (cells in the answer's own pool); the
+     * later chunks' type check turns away (fill 'a x) and (fill "s" x) over
+     * a chunk with no null (answered unchanged) next to an all-null one
+     * (answered as symbols or strings). */
+    r = ray_eval_str("(do (set Vlate (concat (til 65536) (take 0Nl 74464))) "
+                     "(set Vearly (concat (take 0Nl 65536) (til 74464))) "
+                     "(set Vnulls (take 0Nl 140000)) (set Vdlate (as 'DATE Vlate)) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    static const struct { const char* body; const char* vec; } turned[] = {
+        { "(fill x 1i)", "Vdate" }, { "(fill x 1i)", "Vtime" }, { "(fill x 1i)", "Vts" },
+        { "(fill x 1i)", "Vtsp" }, { "(fill x 1i)", "Vdlate" },
+        { "(fill \"a string longer than sixteen chars\" x)", "Vnulls" },
+        { "(fill 'a x)", "Vlate" }, { "(fill 'a x)", "Vearly" }, { "(fill \"s\" x)", "Vlate" },
+    };
+    for (size_t k = 0; k < sizeof turned / sizeof *turned; k++)
+        TEST_ASSERT_FMT(mw_same(turned[k].body, turned[k].vec, why, sizeof why),
+                        "(map (fn [x] %s) %s): whole %.80s", turned[k].body, turned[k].vec, why);
+
+    /* while a query runs, too: a global body over a column runs once per
+     * chunk and answers as the walk.  Over a table whose columns are named
+     * like the body's builtins, a helper's body sees those columns (here
+     * an error), and the run sees what the walk sees. */
+    r = ray_eval_str("(do (set Tmw (table [g x k] (list (% (til 140000) 3) (til 140000) (til 140000)))) "
+                     "(set Tsh (table [neg log abs k] (list (til 12) (til 12) (til 12) (til 12)))) "
+                     "(set negmw (fn [x] (neg x))) (set negmw_w (fn [x] x (neg x))) "
+                     "(set polymw (fn [x] (+ (abs (- x 5)) (log (+ x 1))))) "
+                     "(set polymw_w (fn [x] x (+ (abs (- x 5)) (log (+ x 1))))) "
+                     "(set negsh (fn [x] (neg x))) (set negsh_w (fn [x] x (neg x))) "
+                     "(set polysh (fn [x] (+ (abs (- x 5)) (log (+ x 1))))) "
+                     "(set polysh_w (fn [x] x (+ (abs (- x 5)) (log (+ x 1))))) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    static const char* inq[][2] = {
+        { "(at (update {c: (map negmw k) from: Tmw}) 'c)", "(at (update {c: (map negmw_w k) from: Tmw}) 'c)" },
+        { "(at (update {c: (map polymw x) from: Tmw}) 'c)", "(at (update {c: (map polymw_w x) from: Tmw}) 'c)" },
+        { "(at (select {c: (sum (map negmw k)) from: Tmw by: g}) 'c)",
+          "(at (select {c: (sum (map negmw_w k)) from: Tmw by: g}) 'c)" },
+        { "(count (select {from: Tmw where: (> (map negmw k) -70000)}))",
+          "(count (select {from: Tmw where: (> (map negmw_w k) -70000)}))" },
+        { "(at (update {c: (map negsh k) from: Tsh}) 'c)", "(at (update {c: (map negsh_w k) from: Tsh}) 'c)" },
+        { "(at (update {c: (map polysh k) from: Tsh}) 'c)", "(at (update {c: (map polysh_w k) from: Tsh}) 'c)" },
+    };
+    for (size_t k = 0; k < sizeof inq / sizeof *inq; k++) {
+        ray_t* a = ray_eval_str(inq[k][0]);
+        ray_t* b = ray_eval_str(inq[k][1]);
+        TEST_ASSERT_FMT(a && b, "%s", inq[k][0]);
+        bool same;
+        if (RAY_IS_ERR(a) || RAY_IS_ERR(b)) {
+            same = RAY_IS_ERR(a) && RAY_IS_ERR(b) && strcmp(ray_err_code(a), ray_err_code(b)) == 0 &&
+                   strcmp(ray_err_msg(a) ? ray_err_msg(a) : "", ray_err_msg(b) ? ray_err_msg(b) : "") == 0;
+            if (RAY_IS_ERR(a)) ray_error_free(a); else ray_release(a);
+            if (RAY_IS_ERR(b)) ray_error_free(b); else ray_release(b);
+        } else {
+            ray_env_set(ray_sym_intern("mwA", 3), a);
+            ray_env_set(ray_sym_intern("mwB", 3), b);
+            ray_t* v = ray_eval_str("(and (identical mwA mwB) (identical (ser mwA) (ser mwB)))");
+            same = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL && v->b8;
+            if (v && RAY_IS_ERR(v)) ray_error_free(v); else if (v) ray_release(v);
+            ray_release(a); ray_release(b);
+        }
+        TEST_ASSERT_FMT(same, "%s", inq[k][0]);
+    }
+    ray_mem_stats_t qst;
+    ray_mem_stats(&qst);
+    size_t q0 = qst.alloc_count;
+    r = ray_eval_str("(at (update {c: (map negmw k) from: Tmw}) 'c)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->len == 140000);
+    ray_release(r);
+    ray_mem_stats(&qst);
+    TEST_ASSERT_FMT(qst.alloc_count - q0 < 10000, "%zu allocations for 140,000 rows in a query",
+                    (size_t)(qst.alloc_count - q0));
+    r = ray_eval_str("(do (set Tmw 0) (set Tsh 0) 0)");
+    ray_release(r);
+
+    /* the body runs per chunk, not per element: no element is boxed */
+    ray_mem_stats_t st;
+    ray_mem_stats(&st);
+    size_t a0 = st.alloc_count;
+    r = ray_eval_str("(map (fn [x] (+ x 1)) Vbig)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->len == 140000);
+    ray_release(r);
+    ray_mem_stats(&st);
+    TEST_ASSERT_FMT(st.alloc_count - a0 < 1000, "%zu allocations for 140,000 elements",
+                    (size_t)(st.alloc_count - a0));
+    /* the body's temporaries are a chunk's, not the vector's: five
+     * intermediate results over 2M elements stay under 1.5x the answer */
+    r = ray_eval_str("(do (set Vmem (til 2000000)) 0)");
+    ray_release(r);
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    r = ray_eval_str("(map (fn [x] (+ (* (+ x 1) 2) (- (* x x) (* 3 x)))) Vmem)");
+    ray_mem_trace_t tr;
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->len == 2000000);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(r))[1999999], 1999999LL * 1999999 - 1999999 + 2);
+    ray_release(r);
+    TEST_ASSERT_FMT(tr.peak_live_bytes < 24000000ULL, "peak %llu bytes",
+                    (unsigned long long)tr.peak_live_bytes);
+    r = ray_eval_str("(do (set Vmem 0) 0)");
+    ray_release(r);
+
+    /* the identity body answers a vector of its own, as the walk does */
+    ray_t* src = ray_env_get(ray_sym_intern("Vi64", 4));
+    r = ray_eval_str("(map (fn [x] x) Vi64)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    TEST_ASSERT_TRUE(r != src);
+    ray_release(r);
+    /* a SYM column keeps the walk: its cells come back in the runtime domain */
+    r = ray_eval_str("(map (fn [x] x) Vsym)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_SYM);
+    TEST_ASSERT_TRUE(r != ray_env_get(ray_sym_intern("Vsym", 4)));
+    ray_release(r);
+
+    /* closures, two parameters, a body calling a lambda, a global or `if`: the walk */
+    static const struct { const char* q; const char* want; } walk[] = {
+        { "((fn [k] (map (fn [x] (+ x k)) [1 2 3])) 10)", "[11 12 13]" },
+        { "(map (fn [x] (+ x Kmw)) [1 2 3])", "[101 102 103]" },
+        { "(map (fn [x] (incmw x)) [1 2 3])", "[2 3 4]" },
+        { "(map (fn [x] (if (> x 1) x 0)) [1 2 3])", "[0 2 3]" },
+        { "(map (fn [x] (+ x [10 20])) [1 2])", "(list [11 21] [12 22])" },
+        { "(map (fn [x] (count x)) [1 2])", "[1 1]" },
+        { "(map (fn [x] 7) [1 2])", "[7 7]" },
+        { "(map (fn [x] (+ x 1)) (til 0))", "(list)" },
+        { "(map (fn [x] (+ x 1)) (list 1 2.5))", "(list 2 3.5)" },
+        { "(map (fn [x] (+ x 1)) (take (til 10) -3))", "[8 9 10]" },
+    };
+    r = ray_eval_str("(do (set Kmw 100) (set incmw (fn [y] (+ y 1))) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    for (size_t k = 0; k < sizeof walk / sizeof *walk; k++) {
+        r = ray_eval_str(walk[k].q);
+        ray_t* w = ray_eval_str(walk[k].want);
+        TEST_ASSERT_TRUE(r && w && !RAY_IS_ERR(r) && !RAY_IS_ERR(w));
+        ray_t* fr = ray_fmt(r, 0);
+        ray_t* fw = ray_fmt(w, 0);
+        bool same = ray_str_len(fr) == ray_str_len(fw) &&
+                    memcmp(ray_str_ptr(fr), ray_str_ptr(fw), ray_str_len(fr)) == 0;
+        TEST_ASSERT_FMT(same, "%s: %.*s", walk[k].q, (int)ray_str_len(fr), ray_str_ptr(fr));
+        ray_release(fr); ray_release(fw); ray_release(r); ray_release(w);
     }
     PASS();
 }
@@ -2486,6 +3323,7 @@ static test_result_t test_eval_in_guid_unflagged_nulls(void) {
     u = ray_vec_append(u, g3);
     u = ray_vec_append(u, z);
     TEST_ASSERT_TRUE(u && !RAY_IS_ERR(u));
+    u->attrs &= (uint8_t)~RAY_ATTR_HAS_NULLS;   /* as written directly: the append flags it (#2520) */
     TEST_ASSERT_TRUE((u->attrs & RAY_ATTR_HAS_NULLS) == 0);
     ray_env_set(ray_sym_intern("_gf", 3), f);
     ray_env_set(ray_sym_intern("_gu", 3), u);
@@ -2523,6 +3361,8 @@ static test_result_t test_eval_find_guid_unflagged_nulls(void) {
     ray_t* u1 = ray_vec_append(ray_vec_new(RAY_GUID, 1), z); /* 0 */
     TEST_ASSERT_TRUE(f && !RAY_IS_ERR(f) && f1 && !RAY_IS_ERR(f1));
     TEST_ASSERT_TRUE(u && !RAY_IS_ERR(u) && u1 && !RAY_IS_ERR(u1));
+    u->attrs &= (uint8_t)~RAY_ATTR_HAS_NULLS;    /* as written directly: the append */
+    u1->attrs &= (uint8_t)~RAY_ATTR_HAS_NULLS;   /* flags them (#2520) */
     TEST_ASSERT_TRUE((f->attrs & RAY_ATTR_HAS_NULLS) != 0);
     TEST_ASSERT_TRUE((f1->attrs & RAY_ATTR_HAS_NULLS) != 0);
     TEST_ASSERT_TRUE((u->attrs & RAY_ATTR_HAS_NULLS) == 0);
@@ -2973,16 +3813,15 @@ static int64_t rb_eval_i64(const char* e) {
 /* ---- Test: a failed in-place insert or upsert leaves the key's index right ----
  * An in-place insert appends column by column, and the append of an indexed
  * key extends its hash over the new rows.  When a later column's append
- * then fails, the rollback truncates every column and must drop that
- * extension, or the index would cover rows that are gone.  Fail each
+ * then fails, the rollback truncates every column and puts the index back
+ * as it was, or it would cover rows that are gone (#2327).  Fail each
  * allocation of a 200-row insert, and of a 200-row upsert whose I32 payload
  * takes the row-at-a-time path (its rollback is upsert_rollback_appends),
  * in turn: 200 rows outgrow both columns' capacity, so the value column's
  * growth can fail after the key's index was extended.  After a failure the
  * key has its 100 rows, or all of them when only the call's result could
- * not be allocated; either way it is unindexed or indexed over exactly its
- * rows, and find agrees with the plain column.  Some failure must be the
- * rollback dropping an extended index.  The call is parsed once and only
+ * not be allocated; either way it is indexed over exactly its rows, and
+ * find agrees with the plain column.  The call is parsed once and only
  * its evaluation fails allocations. */
 static test_result_t test_eval_insert_upsert_rollback_index(void) {
     const char* reset = "(set _rt (table ['k 'v] (list (.idx.hash (til 100)) (til 100))))";
@@ -3024,7 +3863,7 @@ static test_result_t test_eval_insert_upsert_rollback_index(void) {
                 int64_t len = rb_eval_i64("(at (.idx.info (at _rt 'k)) 'length)");
                 TEST_ASSERT_FMT(len == n, "case %zu, allocation %lld: the index covers %lld of %lld rows",
                                 c, (long long)nth, (long long)len, (long long)n);
-            } else if (err && n == 100) {
+            } else {
                 dropped++;
             }
             if (err) failed++;
@@ -3033,7 +3872,7 @@ static test_result_t test_eval_insert_upsert_rollback_index(void) {
         }
         ray_release(op);
         TEST_ASSERT_FMT(failed > 0, "case %zu: no allocation failed the call", c);
-        TEST_ASSERT_FMT(dropped > 0, "case %zu: no rollback dropped an extended index", c);
+        TEST_ASSERT_FMT(dropped == 0, "case %zu: %lld runs left the key without its index", c, (long long)dropped);
     }
     PASS();
 }
@@ -3265,6 +4104,71 @@ static test_result_t test_eval_temporal_int_route(void) {
         TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "%s: failed", cases[k].src);
         ray_release(r);
         uint64_t moved = atomic_load_explicit(&ray_tempint_routes, memory_order_relaxed) - before;
+        TEST_ASSERT_FMT(moved == cases[k].moves, "%s: the pass ran %llu times, want %llu",
+                        cases[k].src, (unsigned long long)moved, (unsigned long long)cases[k].moves);
+    }
+    PASS();
+}
+
+/* DATE or TIMESTAMP +/- TIME over a vector is one typed pass, and nothing
+ * else is: ray_tempms_routes moves once per vector it answers. */
+static test_result_t test_eval_date_time_route(void) {
+    static const struct { const char* src; uint64_t moves; } cases[] = {
+        { "(+ (as 'DATE (til 100)) (as 'TIME (til 100)))", 1 },
+        { "(+ (as 'TIME (til 100)) (as 'DATE (til 100)))", 1 },
+        { "(- (as 'DATE (til 100)) 00:00:01.000)", 1 },
+        { "(+ 2024.01.01 (as 'TIME (til 100)))", 1 },
+        { "(+ (as 'TIMESTAMP (til 100)) (as 'TIME (til 100)))", 1 },
+        { "(+ 00:00:01.000 (as 'TIMESTAMP (til 100)))", 1 },
+        { "(- (as 'TIMESTAMP (til 100)) 0Nt)", 1 },
+        { "(+ 2024.01.01 00:00:01.000)", 0 },
+        { "(+ (as 'TIMESTAMP (til 100)) 1)", 0 },
+        { "(+ (as 'DATE (til 100)) 1D)", 0 },
+        { "(- (as 'TIME (til 100)) (as 'TIME (til 100)))", 0 },
+        { "(try (- (as 'TIME (til 100)) (as 'DATE (til 100))) 0)", 0 },
+        { "(+ (list 2024.01.01 1) (as 'TIME [1 2]))", 0 },
+    };
+    for (size_t k = 0; k < sizeof cases / sizeof *cases; k++) {
+        uint64_t before = atomic_load_explicit(&ray_tempms_routes, memory_order_relaxed);
+        ray_t* r = ray_eval_str(cases[k].src);
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "%s: failed", cases[k].src);
+        ray_release(r);
+        uint64_t moved = atomic_load_explicit(&ray_tempms_routes, memory_order_relaxed) - before;
+        TEST_ASSERT_FMT(moved == cases[k].moves, "%s: the pass ran %llu times, want %llu",
+                        cases[k].src, (unsigned long long)moved, (unsigned long long)cases[k].moves);
+    }
+    PASS();
+}
+
+/* A select of DATE or TIMESTAMP +/- TIME plans the pair (#1995): its node
+ * runs the typed pass once over the column, where the per-row evaluator ran
+ * the builtin once per cell (atoms, which the pass never sees).  What still
+ * declines keeps the evaluator: the pass does not move. */
+static test_result_t test_eval_select_date_time_route(void) {
+    ray_t* setup = ray_eval_str(
+        "(set T (table [d t p m b] (list (as 'DATE (til 100)) (as 'TIMESTAMP (til 100)) "
+        "(as 'TIMESTAMP (til 100)) (as 'TIME (til 100)) (== 0 (% (til 100) 2)))))");
+    TEST_ASSERT_FMT(setup && !RAY_IS_ERR(setup), "setup failed");
+    ray_release(setup);
+    static const struct { const char* src; uint64_t moves; } cases[] = {
+        { "(select {x: (+ d m) from: T})", 1 },
+        { "(select {x: (+ m d) from: T})", 1 },
+        { "(select {x: (- p m) from: T})", 1 },
+        { "(select {x: (+ d 12:00:00.000) from: T})", 1 },
+        { "(update {x: (+ 2024.01.01 m) from: T})", 1 },
+        { "(select {x: (+ d m) y: (- t m) from: T})", 2 },
+        { "(select {x: (+ d m) from: T where: b})", 1 },
+        { "(select {x: (nil? (+ d m)) from: T})", 0 },
+        { "(select {x: (if b (+ d m) t) from: T})", 0 },
+        { "(select {x: (+ (+ d m) 1) from: T})", 0 },
+        { "(select {x: (+ d 0Nt) from: T})", 0 },
+    };
+    for (size_t k = 0; k < sizeof cases / sizeof *cases; k++) {
+        uint64_t before = atomic_load_explicit(&ray_tempms_routes, memory_order_relaxed);
+        ray_t* r = ray_eval_str(cases[k].src);
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "%s: failed", cases[k].src);
+        ray_release(r);
+        uint64_t moved = atomic_load_explicit(&ray_tempms_routes, memory_order_relaxed) - before;
         TEST_ASSERT_FMT(moved == cases[k].moves, "%s: the pass ran %llu times, want %llu",
                         cases[k].src, (unsigned long long)moved, (unsigned long long)cases[k].moves);
     }
@@ -3864,7 +4768,8 @@ static test_result_t test_eval_select_fill_dag_admission(void) {
     }
     ray_release(tbl);
 
-    /* A column named fill is the head on the evaluator: no lowering. */
+    /* A column named fill does not hide the builtin as a call's head
+     * (#2072): the call lowers as it does over any table. */
     tbl = ray_eval_str("(table [l fill] (list [1 0N] [9 9]))");
     TEST_ASSERT_NOT_NULL(tbl);
     TEST_ASSERT_FALSE(RAY_IS_ERR(tbl));
@@ -3874,26 +4779,28 @@ static test_result_t test_eval_select_fill_dag_admission(void) {
         ray_graph_t* g = ray_graph_new(tbl);
         TEST_ASSERT_NOT_NULL(g);
         ray_op_t* op = compile_expr_dag(g, expr);
-        TEST_ASSERT_FMT(!op || op->opcode != OP_IF, "(fill 7 l) beside a column fill lowered");
+        TEST_ASSERT_FMT(op && op->opcode == OP_IF, "(fill 7 l) beside a column fill not lowered");
         ray_graph_free(g);
         ray_release(expr);
     }
     ray_release(tbl);
 
-    /* So a select answers as the evaluator does, lowered fill or not: the
-     * head is the column, or an earlier output, named fill. */
-    static const char* const shadowed[] = {
-        "(select {r: (fill 7 l) from: (table [l fill] (list [1 0N 3 0N] [9 9 9 9]))})",
-        "(select {r: (fill 7.0 l) from: (table [l fill] (list [1 0N 3 0N] [9 9 9 9]))})",
-        "(select {fill: (* l 1) r: (fill 7 l) from: (table [l] (list [1 0N 3 0N]))})",
-        "(select {fill: (* l 1) r: (fill 7.0 l) from: (table [l] (list [1 0N 3 0N]))})",
+    /* So a select answers as fill over the column does, beside a column
+     * or an earlier output named fill: the head is the builtin, lowered
+     * or not (#2072). */
+    static const char* const named[] = {
+        "(at (select {r: (fill 7 l) from: (table [l fill] (list [1 0N 3 0N] [9 9 9 9]))}) 'r)",
+        "(at (select {r: (fill 7.0 l) from: (table [l fill] (list [1 0N 3 0N] [9 9 9 9]))}) 'r)",
+        "(at (select {fill: (* l 1) r: (fill 7 l) from: (table [l] (list [1 0N 3 0N]))}) 'r)",
+        "(at (select {fill: (* l 1) r: (fill 7.0 l) from: (table [l] (list [1 0N 3 0N]))}) 'r)",
     };
-    for (size_t k = 0; k < sizeof shadowed / sizeof *shadowed; k++) {
-        ray_t* sr = ray_eval_str(shadowed[k]);
-        TEST_ASSERT_FMT(sr && RAY_IS_ERR(sr), "%s: answered, want the head error", shadowed[k]);
-        ray_error_free(sr);
+    for (size_t k = 0; k < sizeof named / sizeof *named; k++) {
+        ray_t* sr = ray_eval_str(named[k]);
+        TEST_ASSERT_FMT(sr && !RAY_IS_ERR(sr) && sr->type == RAY_I64 && ray_len(sr) == 4 &&
+                        ((int64_t*)ray_data(sr))[1] == 7 && ((int64_t*)ray_data(sr))[3] == 7,
+                        "%s: want [1 7 3 7]", named[k]);
+        if (sr && RAY_IS_ERR(sr)) ray_error_free(sr); else if (sr) ray_release(sr);
     }
-    ray_error_clear();
 
     /* The answers, against fill over the column outside a select: rows a
      * left join left unmatched are null, every third row matched.  The
@@ -3962,58 +4869,676 @@ static test_result_t test_eval_select_fill_dag_admission(void) {
     PASS();
 }
 
+/* ---- #2080: a float start or length beyond the int64 range ----
+ * A float start or length of substr is read as its integer; one beyond the
+ * int64 range, an infinity included, is the largest or the most negative
+ * integer, as that integer answers: +inf starts past the end, -inf at the
+ * first byte, and an infinite length takes the rest.  The language turns an
+ * infinity into the float null, so the values are bound from C.  Atoms and
+ * F64 vectors, in the direct call and in a select, over STR and SYM. */
+static test_result_t test_substr_float_bounds_out_of_range(void) {
+    ray_t* v = ray_vec_new(RAY_F64, 4);
+    TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
+    v->len = 4;
+    double* d = (double*)ray_data(v);
+    d[0] = INFINITY; d[1] = -INFINITY; d[2] = 1e300; d[3] = -1e300;
+    ray_t* pi = ray_f64(INFINITY);
+    ray_t* ni = ray_f64(-INFINITY);
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("_SBV", 4), v), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("_SBP", 4), pi), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("_SBN", 4), ni), RAY_OK);
+    ray_release(v);
+    ray_release(pi);
+    ray_release(ni);
+    static const char* const checks[] = {
+        "(== (substr \"abcd\" _SBP 2) \"\")",
+        "(== (substr \"abcd\" _SBN 2) \"ab\")",
+        "(== (substr \"abcd\" 2 _SBP) \"bcd\")",
+        "(== (substr \"abcd\" 2 _SBN) \"bcd\")",
+        "(== (substr 'abcd _SBN 2) 'ab)",
+        "(all (== (substr [\"abcd\" \"efgh\" \"ijkl\" \"mnop\"] _SBV 2) [\"\" \"ef\" \"\" \"mn\"]))",
+        "(all (== (substr ['abcd 'efgh 'ijkl 'mnop] _SBV 2) ['  'ef '  'mn]))",
+        "(all (== (substr ['abcd 'efgh 'ijkl 'mnop] 2 _SBV) ['bcd 'fgh 'jkl 'nop]))",
+        "(all (== (at (select {r: (substr s _SBV 2) from: (table [s] (list (list \"abcd\" \"efgh\" \"ijkl\" \"mnop\")))}) 'r) (list \"\" \"ef\" \"\" \"mn\")))",
+        "(all (== (at (select {r: (substr s _SBN 2) from: (table [s] (list ['abcd 'efgh]))}) 'r) ['ab 'ef]))",
+    };
+    for (size_t i = 0; i < sizeof checks / sizeof checks[0]; i++) {
+        ray_t* r = ray_eval_str(checks[i]);
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "%s: %s", checks[i], ray_error_msg());
+        TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->u8, "%s: not true", checks[i]);
+        ray_release(r);
+    }
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("_SBV", 4), NULL), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("_SBP", 4), NULL), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("_SBN", 4), NULL), RAY_OK);
+    PASS();
+}
+
 /* ---- Test: an empty-operand type probe that fails leaves nothing behind ----
  * An empty operand makes the atomic mappers probe `fn` on a fabricated
  * zero atom to learn the result type.  A probe the builtin rejects —
  * `(/ empty_DATE 2)`, `(neg empty_DATE)` — used to leak its error object
- * and leave its message behind.  select's empty-result probe evaluates an
- * elementwise projection over the empty columns, and a whole-column
- * failure there (`(+ d)`, `(neg d 1)`, `(pow d 2 3)`: the wrong arity) is
- * swallowed by query.c itself, not inside a mapper.  Repeated, through the
- * builtins and through select, nothing stays allocated and no message is
- * left over; the valid probe is the control. */
+ * and leave its message behind; its type error is now the call's, as one
+ * element's is (#2096), while a list's probe, whose zero atom is not of
+ * its cells' type, is still swallowed.  select's empty-result probe evaluates an
+ * elementwise projection over the empty columns; its type or arity error
+ * (`(/ d 2)`, `(+ d)`, `(neg d 1)`, `(pow d 2 3)`) is the select's, as over
+ * rows (#2052); a domain error the probe meets (`(prior i)`, keyless and
+ * under by:) needs the rows' values and is dropped.  Repeated, through the
+ * builtins and through select, nothing stays allocated, a swallowed probe
+ * leaves no message over, and a select that raises raises each time; the
+ * valid probe is the control.  So with an output that is an if, whose first
+ * condition the probe runs over a copy of the query (#2105). */
 static test_result_t test_eval_empty_probe_error_ownership(void) {
-    ray_t* setup = ray_eval_str("(set _EP (table [d] (list (as 'DATE []))))");
+    ray_t* setup = ray_eval_str("(set _EP (table [d i g] (list (as 'DATE []) (as 'I64 []) (as 'SYM []))))");
     TEST_ASSERT_NOT_NULL(setup);
     TEST_ASSERT_FALSE(RAY_IS_ERR(setup));
     ray_release(setup);
-    static const char* const exprs[] = {
-        "(+ (at _EP 'd) 2)",                          /* valid: control */
-        "(/ (at _EP 'd) 2)",                          /* binary, rejected */
-        "(div (at _EP 'd) 2)",
-        "(neg (at _EP 'd))",                          /* unary, rejected */
-        "(at (select {x: (/ d 2) from: _EP}) 'x)",    /* select's probe */
-        "(at (select {x: (neg d) from: _EP}) 'x)",
-        "(at (select {x: (+ d) from: _EP}) 'x)",      /* whole-column failure, */
-        "(at (select {x: (neg d 1) from: _EP}) 'x)",  /* swallowed in query.c */
-        "(at (select {x: (pow d 2 3) from: _EP}) 'x)",
+    static const struct { const char* expr; bool raises; } cases[] = {
+        { "(+ (at _EP 'd) 2)", false },                          /* valid: control */
+        /* the type error one element raises is the empty vector's (#2096) */
+        { "(/ (at _EP 'd) 2)", true },                           /* binary, rejected */
+        { "(div (at _EP 'd) 2)", true },
+        { "(neg (at _EP 'd))", true },                           /* unary, rejected */
+        { "(neg (at _EP 'g))", true },                           /* a cell not null */
+        { "(== (at _EP 'g) 'x)", false },                        /* valid: control */
+        /* a list's zero atom is not its cells' type: swallowed */
+        { "(+ (list) \"a\")", false },
+        { "(neg (list))", false },
+        { "(at (select {x: (/ d 2) from: _EP}) 'x)", true },     /* select's probe */
+        { "(at (select {x: (neg d) from: _EP}) 'x)", true },
+        { "(at (select {x: (+ d) from: _EP}) 'x)", true },       /* whole-column failure */
+        { "(at (select {x: (neg d 1) from: _EP}) 'x)", true },
+        { "(at (select {x: (pow d 2 3) from: _EP}) 'x)", true },
+        /* the probe's domain error needs the rows' values: dropped */
+        { "(at (select {x: (prior i) from: _EP by: g}) 'x)", false },
+        { "(at (select {x: (prior i) from: _EP}) 'x)", false },
+        /* an if's first condition, run with its arms left out (#2105): the
+         * query copied with that output rewritten, a new column and an
+         * existing one written */
+        { "(at (update {x: (if (neg g) 1 0) from: _EP}) 'x)", true },
+        { "(at (select {x: (if (neg d) 1 0) from: _EP by: g}) 'x)", true },
+        { "(at (update {x: (if (== g 'x) (neg g) 0) from: _EP}) 'x)", false },
+        { "(at (update {i: (if (== g 'x) 1 0) from: _EP}) 'i)", false },
+        /* an arm or a later condition run alone over the row first: one
+         * that raises leaves the output as before, its error dropped */
+        { "(at (select {x: (if (neg d) (neg g) 0) from: _EP}) 'x)", false },
+        { "(at (update {x: (if (neg d) 1 (> (neg g) 0) 2 0) from: _EP}) 'x)", false },
+        { "(at (select {x: (if (neg d) (+ i 1) 0) from: _EP by: g}) 'x)", true },
     };
-    for (size_t e = 0; e < sizeof(exprs) / sizeof(exprs[0]); e++) {
+    for (size_t e = 0; e < sizeof(cases) / sizeof(cases[0]); e++) {
+        const char* x = cases[e].expr;
         /* warm up: first-use allocations (symbols, caches) are not a leak */
         for (int i = 0; i < 4; i++) {
-            ray_t* r = ray_eval_str(exprs[e]);
+            ray_t* r = ray_eval_str(x);
             if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
         }
         ray_error_clear();
         ray_mem_stats_t s0, s1;
         ray_mem_stats(&s0);
         for (int i = 0; i < 1000; i++) {
-            ray_t* r = ray_eval_str(exprs[e]);
+            ray_t* r = ray_eval_str(x);
             TEST_ASSERT_NOT_NULL(r);
-            TEST_ASSERT_FMT(!RAY_IS_ERR(r), "%s: %s", exprs[e], ray_error_msg());
-            TEST_ASSERT_FMT(ray_len(r) == 0, "%s: %lld rows", exprs[e], (long long)ray_len(r));
+            if (cases[e].raises) {
+                TEST_ASSERT_FMT(RAY_IS_ERR(r), "%s: no error", x);
+                ray_error_free(r);
+                continue;
+            }
+            TEST_ASSERT_FMT(!RAY_IS_ERR(r), "%s: %s", x, ray_error_msg());
+            TEST_ASSERT_FMT(ray_len(r) == 0, "%s: %lld rows", x, (long long)ray_len(r));
             ray_release(r);
         }
         ray_mem_stats(&s1);
         TEST_ASSERT_FMT(s1.bytes_allocated <= s0.bytes_allocated,
                         "%s: %zu bytes left allocated after 1000 probes",
-                        exprs[e], s1.bytes_allocated - s0.bytes_allocated);
+                        x, s1.bytes_allocated - s0.bytes_allocated);
+        if (cases[e].raises) { ray_error_clear(); continue; }
         const char* msg = ray_error_msg();   /* NULL when no message is set */
         TEST_ASSERT_FMT(!msg || !msg[0], "%s: stale message \"%s\"",
-                        exprs[e], msg ? msg : "");
+                        x, msg ? msg : "");
     }
     ray_t* drop = ray_eval_str("(set _EP 0)");
     if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
+    PASS();
+}
+
+/* ---- Test: a select over no rows raises only what rows raise (#2052) ----
+ * Every builtin in the global table that is not restricted and not a
+ * special form (by its attribute flags) and does not print, applied to every column type in
+ * several shapes, keyless and under by:.  When the select over no rows
+ * raises the error of its run over a row of ones, the same select over one
+ * row and over four rows raises it too, with the same text: the run takes
+ * the route the rows take, with one-row vectors, never atoms.  And that
+ * run, with the walk that admits it, adds no symbol (counted around it): a
+ * new one may change what a later query answers.  A select over no rows
+ * whose own route raises while the rows answer is counted apart: it is not
+ * this run's (cov or wavg called with a third argument raise arity over no
+ * rows only, as before). */
+static int sweep_eval_err(const char* src, char* msg, size_t cap) {
+    ray_t* r = ray_eval_str(src);
+    int raised = !r || RAY_IS_ERR(r);
+    if (msg && cap) {
+        msg[0] = 0;
+        if (r && RAY_IS_ERR(r)) {
+            const char* m = ray_error_msg();
+            snprintf(msg, cap, "%s: %s", ray_err_code(r), m ? m : "");
+        }
+    }
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_error_clear();
+    return raised;
+}
+
+/* The sweep over the statements `routes` (each takes the expression and
+ * then the table), named `what` in its counts. */
+static test_result_t empty_query_builtin_sweep(const char* const* routes, size_t nroutes,
+                                               const char* what) {
+    ray_t* setup = ray_eval_str(
+        "(do (set _SW4 (table [k b u h j i e f d t ts sp y s g l] (list "
+        "['p 'q 'p 'q] [true false true false] (as 'U8 [1 2 3 4]) (as 'I16 [1 2 3 4]) "
+        "(as 'I32 [1 2 3 4]) [3 1 4 1] (as 'F32 [1.5 0.5 2.5 4.0]) [1.5 0.5 2.5 4.0] "
+        "[2024.01.01 2024.01.02 2024.01.03 2024.01.04] (as 'TIME [1 2 3 4]) "
+        "(as 'TIMESTAMP [1 2 3 4]) (as 'TIMESPAN [1 2 3 4]) ['x 'b 'ax 'b] "
+        "(list \"ax\" \"b\" \"xa\" \"b\") (guid 4) (list [1 2] [3] [4 5] [6]))))"
+        " (set _SW1 (take _SW4 1)) (set _SW0 (take _SW4 0))"
+        " (set _SWV (table [k b u h j i e f d t ts sp y s g l] (list ['k] [true] (as 'U8 [1])"
+        " (as 'I16 [1]) (as 'I32 [1]) [1] (as 'F32 [1.0]) [1.0] (as 'DATE [1]) (as 'TIME [1])"
+        " (as 'TIMESTAMP [1]) (as 'TIMESPAN [1]) ['y] (list \"s\") (at _SW1 'g) (at _SW1 'l)))) 0)");
+    TEST_ASSERT_NOT_NULL(setup);
+    TEST_ASSERT_FMT(!RAY_IS_ERR(setup), "setup: %s", ray_error_msg());
+    ray_release(setup);
+    ray_t* env = ray_eval_str("(env 0)");
+    TEST_ASSERT_NOT_NULL(env);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(env));
+    TEST_ASSERT_EQ_I(env->type, RAY_DICT);
+    ray_t* keys = ray_dict_keys(env);
+    ray_t* vals = ray_dict_vals(env);
+    TEST_ASSERT_EQ_I(vals->type, RAY_LIST);
+    static const char* const cols[] = { "b", "u", "h", "j", "i", "e", "f", "d", "t",
+                                        "ts", "sp", "y", "s", "g", "l" };
+    static const char* const shapes[] = { "(%s %s)", "(%s %s %s)", "(%s %s 1)", "(%s 1 %s)",
+                                          "(%s %s 0 1)", "(%s - %s)", "(%s + %s)", "(%s %s -)",
+                                          "(%s 'SYM %s)", "(%s %s \"a\")", "(+ i (%s - %s))" };
+    ray_t* quiet[3] = { ray_env_get(ray_sym_intern("print", 5)), ray_env_get(ray_sym_intern("println", 7)),
+                        ray_env_get(ray_sym_intern("show", 4)) };
+    int64_t nb = 0, nq = 0, probed = 0, bad = 0, grew = 0, own = 0, route_syms = 0, valued = 0;
+    char expr[256], q[384], m0[512], m1[512], mv[512];
+    for (int64_t ki = 0; ki < ray_len(keys); ki++) {
+        ray_t* v = ((ray_t**)ray_data(vals))[ki];
+        if (!v || v->type < RAY_UNARY || v->type > RAY_VARY) continue;
+        if (v->attrs & (RAY_FN_RESTRICTED | RAY_FN_SPECIAL_FORM)) continue;
+        if (v == quiet[0] || v == quiet[1] || v == quiet[2]) continue;   /* they print */
+        ray_t* nm = ray_sym_str(ray_read_sym(ray_data(keys), ki, RAY_SYM, keys->attrs));
+        if (!nm) continue;
+        char name[64];
+        snprintf(name, sizeof name, "%.*s", (int)ray_str_len(nm), ray_str_ptr(nm));
+        nb++;
+        for (size_t c = 0; c < sizeof cols / sizeof cols[0]; c++)
+        for (size_t sh = 0; sh < sizeof shapes / sizeof shapes[0]; sh++) {
+            if (sh == 1) snprintf(expr, sizeof expr, shapes[sh], name, cols[c], cols[c]);
+            else snprintf(expr, sizeof expr, shapes[sh], name, cols[c]);
+            for (size_t rt = 0; rt < nroutes; rt++) {
+                nq++;
+                snprintf(q, sizeof q, routes[rt], expr, "_SW1");
+                int r1 = sweep_eval_err(q, m1, sizeof m1);
+                snprintf(q, sizeof q, routes[rt], expr, "_SW0");
+                uint32_t n0 = ray_sym_count();
+                int64_t p0 = ray_select_norows_raised_for_test;
+                int64_t s0 = ray_select_norows_syms_for_test;
+                int r0 = sweep_eval_err(q, m0, sizeof m0);
+                bool mine = ray_select_norows_raised_for_test != p0;
+                if (ray_select_norows_syms_for_test != s0) {
+                    grew++;
+                    fprintf(stderr, "  symbol added by the run over rows: %s\n", q);
+                }
+                if (ray_sym_count() != n0) route_syms++;
+                if (!r0) continue;
+                probed += mine;
+                char q4[384];
+                snprintf(q4, sizeof q4, routes[rt], expr, "_SW4");
+                int r4 = sweep_eval_err(q4, NULL, 0);
+                if (!mine) {
+                    if (!r1 || !r4) own++;   /* as on dev */
+                    continue;
+                }
+                if (r1 && r4 && strcmp(m0, m1) != 0) {
+                    /* the error a row of the run's own values gives, where
+                     * the rows' values raise another first */
+                    snprintf(q4, sizeof q4, routes[rt], expr, "_SWV");
+                    if (sweep_eval_err(q4, mv, sizeof mv) && !strcmp(m0, mv)) { valued++; continue; }
+                }
+                if (!r1 || !r4 || strcmp(m0, m1) != 0) {
+                    bad++;
+                    fprintf(stderr, "  %s raises \"%s\"; one row: %s; four rows: %s\n", q, m0,
+                            r1 ? m1 : "answers", r4 ? "raises" : "answers");
+                }
+            }
+        }
+    }
+    ray_release(env);
+    ray_t* drop = ray_eval_str("(do (set _SW4 0) (set _SW1 0) (set _SW0 0) (set _SWV 0))");
+    if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
+    fprintf(stderr, "  %lld builtins, %lld %s, %lld raised by the run over rows (%lld with "
+            "the text of a row of its values, the rows' raising another first), %lld by the "
+            "route over no rows while rows answer, %lld add a symbol on their route (a name "
+            "the route makes: b_count, B8)\n",
+            (long long)nb, (long long)nq, what, (long long)probed, (long long)valued,
+            (long long)own, (long long)route_syms);
+    TEST_ASSERT_FMT(nb > 100, "only %lld builtins", (long long)nb);
+    TEST_ASSERT_FMT(probed > 100, "only %lld %s raised by the run", (long long)probed, what);
+    TEST_ASSERT_FMT(bad == 0, "%lld of %lld %s raise over no rows only", (long long)bad,
+                    (long long)nq, what);
+    TEST_ASSERT_FMT(grew == 0, "%lld of %lld runs over rows add a symbol", (long long)grew, (long long)nq);
+    PASS();
+}
+
+static test_result_t test_eval_empty_select_builtin_sweep(void) {
+    static const char* const routes[] = { "(select {r: %s from: %s})",
+                                          "(select {r: %s from: %s by: k})" };
+    return empty_query_builtin_sweep(routes, 2, "selects");
+}
+
+/* What the run over rows of a query over no rows is left out for (#2105):
+ * each pair is a query the planner tells raises nothing, run for no row,
+ * and a twin it must run.  Without the test of what raises nothing the
+ * first runs;
+ * widened past what the planner types, the second runs for no row. */
+static test_result_t test_eval_empty_quiet_vs_run(void) {
+    ray_t* setup = ray_eval_str(
+        "(do (set _QE (take (table [a b y d k] (list [1 2] [1.5 2.5] ['p 'q] "
+        "[2024.01.01 2024.01.02] [1 2])) 0)) (set _QS ['x 'q]) (set _QV 3) 0)");
+    TEST_ASSERT_NOT_NULL(setup);
+    TEST_ASSERT_FMT(!RAY_IS_ERR(setup), "setup: %s", ray_error_msg());
+    ray_release(setup);
+    /* the quiet query, its twin, and whether the twin raises the rows'
+     * error, which it does where an earlier output or a by: key rebinds a
+     * name the quiet one reads */
+    static const struct { const char* quiet; const char* twin; bool raises; } pairs[] = {
+        { "(select {r: (if (> a 1) 1 0) from: _QE})",
+          "(select {a: (as 'STR a) r: (if (> a 1) 1 0) from: _QE})", true },
+        { "(select {r: (if (in y _QS) 1 0) from: _QE})",
+          "(select {r: (if (in y [1 2]) 1 0) from: _QE})", false },
+        { "(select {r: (if (not (> a 1)) 1 0) from: _QE})",
+          "(select {r: (if (not d) 1 0) from: _QE})", false },
+        { "(select {r: (if (> (/ a 2) 1) 1 0) from: _QE})",
+          "(select {a: (as 'STR a) r: (if (> (/ a 2) 1) 1 0) from: _QE})", true },
+        { "(select {r: (if (> (sum a) 0) 1 0) from: _QE})",
+          "(select {a: (as 'STR a) r: (if (> (sum a) 0) 1 0) from: _QE})", true },
+        { "(select {r: (if (> a 1) (sum b) 0) from: _QE})",
+          "(select {b: (as 'STR a) r: (if (> a 1) (sum b) 0) from: _QE})", false },
+        { "(select {r: (sum a) from: _QE by: k})",
+          "(select {a: (as 'STR a) r: (sum a) from: _QE by: k})", false },
+        { "(select {r: (if (> a _QV) 1 0) from: _QE by: k})",
+          "(select {r: (if (> a _QV) 1 0) from: _QE by: {_QV: (as 'STR a)}})", true },
+        { "(select {r: a from: _QE where: (> (% a 2) 0)})",
+          "(select {r: a from: _QE where: (% a 2)})", true },
+    };
+    for (size_t i = 0; i < sizeof pairs / sizeof pairs[0]; i++)
+        for (int twin = 0; twin < 2; twin++) {
+            const char* q = twin ? pairs[i].twin : pairs[i].quiet;
+            int64_t runs0 = ray_select_norows_runs_for_test;
+            ray_t* r = ray_eval_str(q);
+            TEST_ASSERT_NOT_NULL(r);
+            bool err = RAY_IS_ERR(r);
+            if (err) ray_error_free(r); else ray_release(r);
+            ray_error_clear();
+            int64_t runs = ray_select_norows_runs_for_test - runs0;
+            TEST_ASSERT_FMT(twin ? runs > 0 && err == pairs[i].raises : runs == 0 && !err,
+                            "%s: %lld runs over rows, %s", q, (long long)runs, err ? "raises" : "answers");
+        }
+    ray_t* drop = ray_eval_str("(do (set _QE 0) (set _QS 0) (set _QV 0))");
+    if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
+    PASS();
+}
+
+/* Each query over no rows, or under a where: that keeps none, returns,
+ * asking the planner for at most NAMES names: it answers, or raises the
+ * code given.  The table has had no query over its rows before the first
+ * round.  Then each query, over rows too, with no name to be had, or the
+ * second or third refused: it answers or raises. */
+static test_result_t test_eval_empty_query_returns(void) {
+    enum { NAMES = 64 };
+    ray_t* setup = ray_eval_str(
+        "(do (set _RT (table [s n m t] (list ['a 'b 'a 'b] [1 2 3 4] [5 6 7 8] "
+        "[10:00:00.000 10:01:00.000 10:02:00.000 10:03:00.000]))) (set _RV [1 2 3 4]) "
+        "(set _RD (fn [x] (do (let k (sums x)) (+ k 1)))) 0)");
+    TEST_ASSERT_FMT(setup && !RAY_IS_ERR(setup), "setup: %s", ray_error_msg());
+    ray_release(setup);
+    static const struct { const char* outs; const char* code; } cases[] = {
+        { "n: (sum n) r: (if (> (+ n 'q) 0) (sums n) 0)", "type" },
+        { "n: (sum n) r: (if (> n 0) (sums n) (sums n))", NULL },
+        { "n: (sum n) r: (if (> (+ n 'q) 0) (+ (last (sums n)) (last (msum 2 n))) 0)", "type" },
+        { "n: (sum n) r: (if (> n 0) (_RD n) (_RD n))", NULL },
+        { "r: (+ (sum (if (> n 2) n m)) (max (if (> m 6) m n)))", NULL },
+        { "r: (+ (do (let a (* n 2)) (sum a)) (do (let b (* m 2)) (sum b)))", NULL },
+        { "r: (+ (first (asc n)) (last (desc m)))", NULL },
+        { "r: (reverse (- (max n) (min n)))", NULL },
+        { "r: (list (max (+ t 1)) (min (+ t 2)))", NULL },
+        { "r: (+ (- (max n) (min n)) (- (max m) (min m)))", NULL },
+    };
+    static const char* const froms[] = { "from: (take _RT 0) by: s", "from: _RT by: s where: (> n 99)",
+                                         "from: _RT by: s", "from: _RT" };
+    static const int64_t lefts[] = { NAMES, 0, 1, 2 };
+    char q[256];
+    for (size_t l = 0; l < sizeof lefts / sizeof lefts[0]; l++)
+    for (size_t f = 0; f < (l ? 4 : 2); f++)
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        snprintf(q, sizeof q, "(select {%s %s})", cases[i].outs, froms[f]);
+        ray_plan_names_left_for_test = lefts[l];
+        ray_plan_names_refused_for_test = 0;
+        ray_t* r = ray_eval_str(q);
+        int64_t left = ray_plan_names_left_for_test;
+        ray_plan_names_left_for_test = -1;
+        TEST_ASSERT_FMT(r != NULL, "%s: no value", q);
+        char code[16] = "";
+        if (RAY_IS_ERR(r)) { snprintf(code, sizeof code, "%s", ray_err_code(r)); ray_error_free(r); }
+        else ray_release(r);
+        ray_error_clear();
+        if (l) continue;
+        TEST_ASSERT_FMT(left > 0, "%s: asked for %d names", q, NAMES);
+        TEST_ASSERT_FMT(strcmp(code, cases[i].code ? cases[i].code : "") == 0, "%s: %s", q, code[0] ? code : "answers");
+    }
+    ray_t* drop = ray_eval_str("(do (set _RT 0) (set _RV 0) (set _RD 0))");
+    if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
+    PASS();
+}
+
+/* Under by: with a where:, only a percentile or quantile of a membership,
+ * with a literal probability, asks whether the where: keeps a row (#2287):
+ * its mask is evaluated once, no column gathered.  A query without one, a
+ * membership's aggregate or a call of two arguments among them, never
+ * evaluates it. */
+static test_result_t test_eval_in_by_where_runs(void) {
+    ray_t* t = ray_eval_str("(set _WT (table [k j p q] (list [1 1 2 2 3] [4 0 4 4 7] [1 2 3 4 5] [5 4 3 2 1])))");
+    TEST_ASSERT_FMT(t && !RAY_IS_ERR(t), "setup");
+    ray_release(t);
+    /* `err`: the query raises it.  A paired aggregate of a membership asks
+     * once, as a percentile does, whether the where: keeps a row (#2296) */
+    static const struct { const char* q; int64_t runs; const char* err; } cases[] = {
+        { "(select {r: (sum j) from: _WT where: (> j 0) by: k})", 0, NULL },
+        { "(select {r: (- 10 (sum (in 4 j))) from: _WT where: (> j 0) by: k})", 0, NULL },
+        { "(select {r: (sum (* p q)) from: _WT where: (in (% j 10) [4 7]) by: k})", 0, NULL },
+        { "(select {r: (percentile j 50) from: _WT where: (> j 0) by: k})", 0, NULL },
+        { "(select {r: (wavg j (in 4 j)) from: _WT where: (> j 0) by: k})", 1, "type" },
+        { "(select {r: (percentile (in 4 j) 50) from: _WT by: k})", 0, NULL },
+        { "(select {r: (percentile (in 4 j) 50) from: _WT where: (> j 0) by: k})", 1, NULL },
+        { "(select {r: (quantile (in 4 j) 0.5) from: _WT where: (> j 100) by: k})", 1, NULL },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        int64_t runs0 = ray_in_by_where_runs_for_test;
+        ray_t* r = ray_eval_str(cases[i].q);
+        TEST_ASSERT_FMT(r != NULL, "%s: no value", cases[i].q);
+        if (cases[i].err) {
+            TEST_ASSERT_FMT(RAY_IS_ERR(r) && strcmp(ray_err_code(r), cases[i].err) == 0, "%s: not %s", cases[i].q, cases[i].err);
+            ray_error_free(r);
+            ray_error_clear();
+        } else {
+            TEST_ASSERT_FMT(!RAY_IS_ERR(r), "%s: no answer", cases[i].q);
+            ray_release(r);
+        }
+        int64_t runs = ray_in_by_where_runs_for_test - runs0;
+        TEST_ASSERT_FMT(runs == cases[i].runs, "%s: the where: mask evaluated %lld times, not %lld",
+                        cases[i].q, (long long)runs, (long long)cases[i].runs);
+    }
+    ray_t* drop = ray_eval_str("(set _WT 0)");
+    if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
+    PASS();
+}
+
+/* A select by: the refold check refuses goes on with each and/or operand
+ * no group may reach deferred (#2235): a cancel after the refusal is the
+ * cancel, not the refusal it otherwise gives way to. */
+static ray_t* refold_irq_fn(ray_t* x) {
+    ray_request_interrupt();
+    ray_retain(x);
+    return x;
+}
+static test_result_t test_eval_refold_deferred_cancel(void) {
+    ray_t* t = ray_eval_str("(set _RT (table [k x] (list [1 1 2 2 3 3 4] [1 2 3 4 5 6 9])))");
+    TEST_ASSERT_FMT(t && !RAY_IS_ERR(t), "setup");
+    ray_release(t);
+    ray_t* f = ray_fn_unary("_rirq", RAY_FN_ATOMIC, refold_irq_fn);
+    TEST_ASSERT_FMT(f && !RAY_IS_ERR(f), "builtin");
+    ray_env_set(ray_sym_intern("_rirq", 5), f);
+    ray_release(f);
+    ray_t* r = ray_eval_str("(select {r: (and (> (max x) 3) (_rirq (> (max x) 4)) (> (sum (max x)) 5)) from: _RT by: k})");
+    bool still = ray_interrupted();
+    ray_clear_interrupt();
+    TEST_ASSERT_FMT(r && RAY_IS_ERR(r), "answered under a cancel");
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "cancel");
+    TEST_ASSERT_FMT(still, "the interrupt was cleared");
+    ray_error_free(r);
+    ray_error_clear();
+    /* with no cancel, the refusal where a group reaches the operand */
+    r = ray_eval_str("(select {r: (and (> (max x) 3) (> (max x) 4) (> (sum (max x)) 5)) from: _RT by: k})");
+    TEST_ASSERT_FMT(r && RAY_IS_ERR(r), "answered a reached refold");
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "domain");
+    ray_error_free(r);
+    ray_error_clear();
+    ray_t* drop = ray_eval_str("(do (set _RT 0) (set _rirq 0))");
+    if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
+    PASS();
+}
+
+/* The same over update, with by: and without, writing a new column and,
+ * under by:, the existing I64 column i, and over the count of a
+ * select and a delete whose where: is the expression (#2075): their plans
+ * over no rows evaluate nothing, or evaluate it over empty columns, which
+ * answer where a row raises.  The table is a value, so no named table is
+ * written. */
+static test_result_t test_eval_empty_update_builtin_sweep(void) {
+    static const char* const routes[] = { "(update {r: %s from: %s})",
+                                          "(update {r: %s from: %s by: k})",
+                                          "(update {i: %s from: %s by: k})" };
+    return empty_query_builtin_sweep(routes, 3, "updates");
+}
+
+/* The same with the expression as the condition of an if, which every row
+ * runs (#2105): an update evaluates an if row by row, so over no rows it
+ * evaluated nothing; a select and an update over no rows now raise the
+ * error the condition raises over a row, by: and without, writing a new
+ * column and the existing I64 column i. */
+static test_result_t test_eval_empty_if_builtin_sweep(void) {
+    static const char* const routes[] = { "(update {r: (if %s 1 0) from: %s})",
+                                          "(update {i: (if %s 1 0) from: %s by: k})",
+                                          "(select {r: (if %s 1 0) from: %s by: k})" };
+    return empty_query_builtin_sweep(routes, 3, "updates and selects of an if");
+}
+
+/* The same with an arm that raises over a symbol column, (neg y), or a
+ * later condition beside the first: the rows of such an if may take
+ * another route than one of constant arms (an arm that raises sends them
+ * row by row; an update refuses an aggregate condition beside a column),
+ * so the run raises only when the arms and later conditions raise nothing
+ * over the row, and what it raises the rows raise (#2105 review). */
+static test_result_t test_eval_empty_if_arm_builtin_sweep(void) {
+    static const char* const routes[] = { "(select {r: (if %s (neg y) 0) from: %s})",
+                                          "(update {r: (if %s 1 (> i 0) 2 0) from: %s})",
+                                          "(update {i: (if %s (neg i) 0) from: %s by: k})" };
+    return empty_query_builtin_sweep(routes, 3, "queries of an if with an arm or a later condition");
+}
+
+static test_result_t test_eval_empty_count_delete_builtin_sweep(void) {
+    static const char* const routes[] = { "(count (select {where: %s from: %s}))",
+                                          "(delete {where: %s from: %s})" };
+    return empty_query_builtin_sweep(routes, 2, "counts and deletes");
+}
+
+/* ---- Test: a builtin over an empty vector raises the type error of one
+ * element (#2096) ----
+ * The arithmetic, comparison and unary numeric builtins, applied to an
+ * empty vector of each type alone, beside each constant and beside an
+ * empty vector of each type: where the same call over one element raises
+ * type, the empty call raises it with the same text, called directly,
+ * through a lambda and quoted through eval, and a select over no rows
+ * raises what the select over one row does.  An empty LIST or string
+ * vector is not checked: its cells have no type to check. */
+static test_result_t test_eval_empty_vector_builtin_type_sweep(void) {
+    static const char* const names[] = {
+        "+", "-", "*", "/", "%", "div", "pow", "min", "max", "xbar",
+        ">", "<", ">=", "<=", "==", "!=",
+        "neg", "abs", "round", "floor", "ceil", "sqrt", "log", "exp",
+    };
+    /* column name, empty vector, one-element vector */
+    static const char* const ty[][3] = {
+        { "b", "(as 'B8 [])", "[true]" }, { "u", "(as 'U8 [])", "(as 'U8 [1])" },
+        { "h", "(as 'I16 [])", "(as 'I16 [1])" }, { "i", "(as 'I32 [])", "(as 'I32 [1])" },
+        { "j", "(as 'I64 [])", "[1]" }, { "e", "(as 'F32 [])", "(as 'F32 [1.0])" },
+        { "f", "(as 'F64 [])", "[1.0]" }, { "d", "(as 'DATE [])", "[2024.01.01]" },
+        { "t", "(as 'TIME [])", "(as 'TIME [1])" },
+        { "ts", "(as 'TIMESTAMP [])", "(as 'TIMESTAMP [1])" },
+        { "sp", "(as 'TIMESPAN [])", "(as 'TIMESPAN [1])" },
+        { "y", "(as 'SYM [])", "['x]" }, { "g", "(take (guid 1) 0)", "(guid 1)" },
+        { "s", "(as 'STR [])", "(as 'STR (list \"a\"))" }, { "l", "(list)", "(list [1 2])" },
+    };
+    enum { NTY = sizeof ty / sizeof ty[0], NTYPED = NTY - 2 };   /* s and l last */
+    static const char* const cs[] = { "1", "1.5", "\"a\"", "'x", "2024.01.01", "true" };
+    enum { NC = sizeof cs / sizeof cs[0] };
+    char setup[2048] = "(do (set _EV1 (table [k";
+    for (int c = 0; c < NTY; c++) { strcat(setup, " "); strcat(setup, ty[c][0]); }
+    strcat(setup, "] (list ['k]");
+    for (int c = 0; c < NTY; c++) { strcat(setup, " "); strcat(setup, ty[c][2]); }
+    strcat(setup, "))) (set _EV0 (take _EV1 0)) 0)");
+    ray_t* r = ray_eval_str(setup);
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FMT(!RAY_IS_ERR(r), "setup: %s", ray_error_msg());
+    ray_release(r);
+    int64_t checked = 0, untyped = 0, answered = 0, bad = 0;
+    char call0[256], call1[256], q[512], m0[512], m1[512], mx[512];
+    /* the second probe's SYM cell: id 1, which the runtime interns as it
+     * registers its builtins (nonnull_atom_for_elem_type) */
+    TEST_ASSERT_NOT_NULL(ray_sym_str(1));
+    for (size_t n = 0; n < sizeof names / sizeof names[0]; n++) {
+        ray_t* fnv = ray_env_get(ray_sym_intern(names[n], strlen(names[n])));
+        TEST_ASSERT_FMT(fnv && fnv->type >= RAY_UNARY && fnv->type <= RAY_VARY,
+                        "%s: not a builtin", names[n]);
+        bool unary = n >= 16;   /* the first sixteen take two arguments */
+        /* a: operand index (type) or -1 - constant index; b the same */
+        for (int a = -NC; a < NTY; a++)
+        for (int b = unary ? 0 : -NC; b < (unary ? 1 : NTY); b++) {
+            if (unary && a < 0) continue;
+            if (!unary && a < 0 && b < 0) continue;
+            const char* ea = a >= 0 ? ty[a][1] : cs[-1 - a];
+            const char* oa = a >= 0 ? ty[a][2] : cs[-1 - a];
+            const char* eb = b >= 0 ? ty[b][1] : cs[-1 - b];
+            const char* ob = b >= 0 ? ty[b][2] : cs[-1 - b];
+            if (unary) {
+                snprintf(call0, sizeof call0, "(%s %s)", names[n], ea);
+                snprintf(call1, sizeof call1, "(%s %s)", names[n], oa);
+            } else {
+                snprintf(call0, sizeof call0, "(%s %s %s)", names[n], ea, eb);
+                snprintf(call1, sizeof call1, "(%s %s %s)", names[n], oa, ob);
+            }
+            int r1 = sweep_eval_err(call1, m1, sizeof m1);
+            if (!r1) {
+                /* one element answers: so does the empty call, the second
+                 * probe of a SYM or GUID operand included */
+                if (sweep_eval_err(call0, m0, sizeof m0)) {
+                    bad++;
+                    fprintf(stderr, "  %s: \"%s\"; one element answers\n", call0, m0);
+                }
+                answered++;
+                continue;
+            }
+            if (strncmp(m1, "type:", 5) != 0) continue;
+            int r0 = sweep_eval_err(call0, m0, sizeof m0);
+            bool typed = a < NTYPED && (unary || b < NTYPED);
+            if (!typed) {
+                /* answers, but where a route before the mapper raises for
+                 * the type alone (a TIMESPAN beside a string vector) */
+                untyped += !r0;
+                continue;
+            }
+            checked++;
+            if (!r0 || strcmp(m0, m1) != 0) {
+                bad++;
+                fprintf(stderr, "  %s: \"%s\"; one element: \"%s\"\n", call0,
+                        r0 ? m0 : "answers", m1);
+                continue;
+            }
+            /* through a lambda, and quoted through eval */
+            if (unary) snprintf(q, sizeof q, "((fn [x] (%s x)) %s)", names[n], ea);
+            else snprintf(q, sizeof q, "((fn [x y] (%s x y)) %s %s)", names[n], ea, eb);
+            if (!sweep_eval_err(q, mx, sizeof mx) || strcmp(mx, m1) != 0) {
+                bad++;
+                fprintf(stderr, "  %s: \"%s\"; direct: \"%s\"\n", q, mx, m1);
+            }
+            snprintf(q, sizeof q, "(eval (quote %s))", call0);
+            if (!sweep_eval_err(q, mx, sizeof mx) || strcmp(mx, m1) != 0) {
+                bad++;
+                fprintf(stderr, "  %s: \"%s\"; direct: \"%s\"\n", q, mx, m1);
+            }
+            /* a select over no rows raises what it raises over a row */
+            char ex[128];
+            const char* qa = a >= 0 ? ty[a][0] : cs[-1 - a];
+            const char* qb = b >= 0 ? ty[b][0] : cs[-1 - b];
+            if (unary) snprintf(ex, sizeof ex, "(%s %s)", names[n], qa);
+            else snprintf(ex, sizeof ex, "(%s %s %s)", names[n], qa, qb);
+            snprintf(q, sizeof q, "(select {r: %s from: _EV1})", ex);
+            int q1 = sweep_eval_err(q, m1, sizeof m1);
+            snprintf(q, sizeof q, "(select {r: %s from: _EV0})", ex);
+            int q0 = sweep_eval_err(q, m0, sizeof m0);
+            if (q1 != q0 || strcmp(m0, m1) != 0) {
+                bad++;
+                fprintf(stderr, "  %s: \"%s\"; over a row: \"%s\"\n", q,
+                        q0 ? m0 : "answers", q1 ? m1 : "answers");
+            }
+        }
+    }
+    /* within, the pair of >= and <=: an empty vector against a range of
+     * each kind raises as one element against it */
+    static const char* const pairs[] = { "[1 2]", "[1.5 2.5]", "['a 'b]", "[2024.01.01 2024.01.02]",
+                                         "[true false]", "(list \"a\" \"b\")" };
+    int64_t within_checked = 0;
+    for (size_t p = 0; p < sizeof pairs / sizeof pairs[0]; p++)
+    for (int a = 0; a < NTYPED; a++) {
+        snprintf(call0, sizeof call0, "(within %s %s)", ty[a][1], pairs[p]);
+        snprintf(call1, sizeof call1, "(within %s %s)", ty[a][2], pairs[p]);
+        if (!sweep_eval_err(call1, m1, sizeof m1)) {
+            if (sweep_eval_err(call0, m0, sizeof m0)) {
+                bad++;
+                fprintf(stderr, "  %s: \"%s\"; one element answers\n", call0, m0);
+            }
+            answered++;
+            continue;
+        }
+        if (strncmp(m1, "type:", 5) != 0) continue;
+        within_checked++;
+        const char* forms[3] = { call0, NULL, NULL };
+        char lam[320], ev[320];
+        snprintf(lam, sizeof lam, "((fn [x] (within x %s)) %s)", pairs[p], ty[a][1]);
+        snprintf(ev, sizeof ev, "(eval (quote %s))", call0);
+        forms[1] = lam; forms[2] = ev;
+        for (int k = 0; k < 3; k++) {
+            int r0 = sweep_eval_err(forms[k], m0, sizeof m0);
+            if (!r0 || strcmp(m0, m1) != 0) {
+                bad++;
+                fprintf(stderr, "  %s: \"%s\"; one element: \"%s\"\n", forms[k],
+                        r0 ? m0 : "answers", m1);
+            }
+        }
+        snprintf(q, sizeof q, "(select {r: (within %s %s) from: _EV1})", ty[a][0], pairs[p]);
+        int q1 = sweep_eval_err(q, m1, sizeof m1);
+        snprintf(q, sizeof q, "(select {r: (within %s %s) from: _EV0})", ty[a][0], pairs[p]);
+        int q0 = sweep_eval_err(q, m0, sizeof m0);
+        if (q1 != q0 || strcmp(m0, m1) != 0) {
+            bad++;
+            fprintf(stderr, "  %s: \"%s\"; over a row: \"%s\"\n", q,
+                    q0 ? m0 : "answers", q1 ? m1 : "answers");
+        }
+    }
+    ray_t* drop = ray_eval_str("(do (set _EV1 0) (set _EV0 0))");
+    if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
+    fprintf(stderr, "  %lld calls over an empty vector raise the type error of one "
+            "element (%lld of within), %lld over a list or string vector answer, "
+            "%lld answer as one element does\n",
+            (long long)(checked + within_checked), (long long)within_checked, (long long)untyped,
+            (long long)answered);
+    /* 2,920 of them answered [] before #2096; the others already raised */
+    TEST_ASSERT_FMT(checked >= 2920, "only %lld calls checked", (long long)checked);
+    TEST_ASSERT_FMT(within_checked >= 1, "no within call checked");
+    TEST_ASSERT_FMT(bad == 0, "%lld of %lld calls differ", (long long)bad,
+                    (long long)(checked + within_checked + untyped + answered));
     PASS();
 }
 
@@ -4155,6 +5680,66 @@ static test_result_t test_eval_select_temporal_int_dag_admission(void) {
                      (op->flags & OP_FLAG_TEMPORAL_INT));
     ray_graph_free(g);
     ray_release(expr);
+    ray_release(tbl);
+    PASS();
+}
+
+/* ---- Test: a DATE or TIMESTAMP minus its own type lowers (#1989) ----
+ * ray_sub_fn subtracts the raw counts in the lane, wrapping, and types the
+ * difference I32 (days) or TIMESPAN (nanoseconds), null where either side
+ * is or where it wraps onto the sentinel: compile_expr_dag lowers it to
+ * the lane's SUB cast to that type, flagged as a temporal +/- integer is
+ * (dag_temporal_diff), so it keeps that pair's readers.  A side is a
+ * column, a lowered pair or a non-null literal.  TIME - TIME (a unit
+ * conversion), two temporal types, a null literal, two literals, a
+ * difference in an `if` arm and its other readers decline (NULL). */
+static test_result_t test_eval_select_temporal_diff_admission(void) {
+    ray_t* tbl = ray_eval_str(
+        "(table [d e t u ts tz i b] (list [2024.01.01 2024.01.02] [2023.01.01 2025.01.02] "
+        "[10:00:00.000 11:00:00.000] [09:00:00.000 12:00:00.000] "
+        "[2024.01.01D10:00:00.000000000 2024.01.02D10:00:00.000000000] "
+        "[2023.01.01D10:00:00.000000000 2025.01.02D10:00:00.000000000] (as 'I32 [2 3]) [true false]))");
+    TEST_ASSERT_TRUE(tbl && !RAY_IS_ERR(tbl));
+    static const struct { const char* src; int8_t type; int8_t lane; } lowers[] = {
+        { "(- d e)", RAY_I32, RAY_I32 },                { "(- e d)", RAY_I32, RAY_I32 },
+        { "(- d d)", RAY_I32, RAY_I32 },                { "(- d 2024.01.01)", RAY_I32, RAY_I32 },
+        { "(- 2024.01.01 d)", RAY_I32, RAY_I32 },       { "(- (+ d 1) e)", RAY_I32, RAY_I32 },
+        { "(- d (- e i))", RAY_I32, RAY_I32 },          { "(- ts tz)", RAY_TIMESPAN, RAY_I64 },
+        { "(- ts 2024.01.01D00:00:00.000000000)", RAY_TIMESPAN, RAY_I64 },
+        { "(- 2024.01.01D00:00:00.000000000 ts)", RAY_TIMESPAN, RAY_I64 },
+        { "(- (+ ts 1) tz)", RAY_TIMESPAN, RAY_I64 },
+    };
+    static const char* const declines[] = {
+        "(- t u)", "(- t 10:00:00.000)", "(- d ts)", "(- ts d)", "(- d 0Nd)", "(- 0Np ts)",
+        "(- 2024.01.02 2024.01.01)", "(+ d e)", "(- (- d e) 1)", "(+ (- ts tz) 1)", "(nil? (- d e))",
+        "(== (- d e) 0)", "(abs (- d e))", "(as 'I64 (- ts tz))", "(if b (- d e) 0)",
+        "(if b (- ts tz) (- tz ts))", "(xbar (- d e) 2)",
+    };
+    size_t nl = sizeof lowers / sizeof *lowers, nd = sizeof declines / sizeof *declines;
+    for (size_t k = 0; k < nl + nd; k++) {
+        bool want = k < nl;
+        const char* src = want ? lowers[k].src : declines[k - nl];
+        ray_t* expr = ray_parse(src);
+        TEST_ASSERT_TRUE(expr && !RAY_IS_ERR(expr));
+        ray_graph_t* g = ray_graph_new(tbl);
+        TEST_ASSERT_NOT_NULL(g);
+        ray_op_t* op = compile_expr_dag(g, expr);
+        TEST_ASSERT_FMT((op != NULL) == want, "%s: lowered=%d, want %d", src, op != NULL, want);
+        if (op) {
+            TEST_ASSERT_FMT(op->opcode == OP_CAST && op->out_type == lowers[k].type &&
+                            (op->flags & OP_FLAG_TEMPORAL_INT),
+                            "%s: opcode %d out_type %d", src, (int)op->opcode, (int)op->out_type);
+            ray_op_t* m = &g->nodes[op->in_id[0]];
+            TEST_ASSERT_FMT(m->opcode == OP_SUB && (m->flags & OP_FLAG_TEMPORAL_INT),
+                            "%s: input opcode %d", src, (int)m->opcode);
+            /* planned in the lane, where it wraps as the builtin's does */
+            int8_t mt = m->out_type;
+            int8_t lane = mt == RAY_DATE ? RAY_I32 : mt == RAY_TIMESTAMP || mt == RAY_TIMESPAN ? RAY_I64 : mt;
+            TEST_ASSERT_FMT(lane == lowers[k].lane, "%s: planned %d", src, (int)m->out_type);
+        }
+        ray_graph_free(g);
+        ray_release(expr);
+    }
     ray_release(tbl);
     PASS();
 }
@@ -4411,20 +5996,20 @@ static test_result_t test_eval_pivot_edge_by_row(void) {
 static test_result_t test_eval_window_sym_rank_map_small(void) {
     ray_t* r = ray_eval_str("(do (set many (as 'SYM (map (fn [j] (format \"rk1447_%\" j)) (til 200000)))) "
                             "(set T (table [k i s] (list [a a] [0 1] (at many [199999 199998])))) "
-                            "(at (window {from: T part: [k] order: [i] funcs: {x: (min s) y: (max s)}}) 'x))");
+                            "(at (window {from: T part: [k] asc: [i] funcs: {x: (min s) y: (max s)}}) 'x))");
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_SYM && r->len == 2);
     ray_release(r);
     TEST_ASSERT_FMT(ray_window_test_rank_slots() <= 4096, "rank map of %lld slots for a 2-row window",
                     (long long)ray_window_test_rank_slots());
-    ray_t* ok = ray_eval_str("(== (at (window {from: T part: [k] order: [i] funcs: {x: (min s)}}) 'x) (as 'SYM [\"rk1447_199998\" \"rk1447_199998\"]))");
+    ray_t* ok = ray_eval_str("(== (at (window {from: T part: [k] asc: [i] funcs: {x: (min s)}}) 'x) (as 'SYM [\"rk1447_199998\" \"rk1447_199998\"]))");
     TEST_ASSERT_TRUE(ok && !RAY_IS_ERR(ok));
     TEST_ASSERT_TRUE(ok->type == RAY_BOOL && ((bool*)ray_data(ok))[0] && ((bool*)ray_data(ok))[1]);
     ray_release(ok);
     /* 3000 rows of the newest symbols: the hash grows past its first 1024
      * slots, and min / max agree with by:'s */
     ray_t* big = ray_eval_str("(do (set n 3000) (set B (table [k i s] (list (% (til n) 37) (til n) (at many (- 199999 (% (* 7919 (til n)) 5000)))))) "
-                              "(and (identical (at (window {from: B part: [k] order: [i] funcs: {x: (min s)}}) 'x) (at (at (select {m: (min s) from: B by: k asc: k}) 'm) (at B 'k))) "
-                              "(identical (at (window {from: B part: [k] order: [i] funcs: {x: (max s)}}) 'x) (at (at (select {m: (max s) from: B by: k asc: k}) 'm) (at B 'k)))))");
+                              "(and (identical (at (window {from: B part: [k] asc: [i] funcs: {x: (min s)}}) 'x) (at (at (select {m: (min s) from: B by: k asc: k}) 'm) (at B 'k))) "
+                              "(identical (at (window {from: B part: [k] asc: [i] funcs: {x: (max s)}}) 'x) (at (at (select {m: (max s) from: B by: k asc: k}) 'm) (at B 'k)))))");
     TEST_ASSERT_TRUE(big && !RAY_IS_ERR(big) && big->type == -RAY_BOOL && big->b8);
     ray_release(big);
     TEST_ASSERT_FMT(ray_window_test_rank_slots() > 1024 && ray_window_test_rank_slots() <= 16384,
@@ -6226,7 +7811,7 @@ static test_result_t test_eval_insert_parted_e2e_impl(const char* root) {
               "[5]");
 
     /* Symbol target returns the symbol and rebinds only that name.  The
-     * exact DICT schema is order-independent and its atoms broadcast. */
+     * exact DICT schema is order-independent and its atoms add one row. */
     ASSERT_EQ("(insert 'p 2024.01.02 "
               "        {qty: 0Nl note: \"six\" ticker: 'delta id: 6})",
               "'p");
@@ -6241,8 +7826,8 @@ static test_result_t test_eval_insert_parted_e2e_impl(const char* root) {
     ray_release(mid_set);
 
     ASSERT_EQ("(insert 'p 2024.01.02 "
-              "        {note: \"bulk\" qty: [70 80] "
-              "         ticker: 'alpha id: [7 8]})",
+              "        {note: [\"bulk\" \"bulk\"] qty: [70 80] "
+              "         ticker: ['alpha 'alpha] id: [7 8]})",
               "'p");
     ASSERT_EQ("(count mid)", "5");
     ASSERT_EQ("(count (at (select {id: id from: mid where: (>= id 7)}) 'id))",
@@ -6346,14 +7931,14 @@ static test_result_t test_eval_insert_parted_e2e_impl(const char* root) {
     TEST_ASSERT_TRUE(ray_vec_is_null(live_qty[1], 2));
     TEST_ASSERT_TRUE(ray_vec_is_null(live_qty[2], 1));
 
-    /* A positional LIST batch is column-oriented.  Scalar physical values
-     * broadcast across the vector-established batch length.  Building a
-     * fourth partition functionally also proves that more than one heap-only
-     * date can coexist without changing the published source binding. */
+    /* A positional LIST batch is column-oriented: every physical column
+     * adds the same rows.  Building a fourth partition functionally also
+     * proves that more than one heap-only date can coexist without changing
+     * the published source binding. */
     ray_t* future_set = ray_eval_str(
         "(set future (insert p 2024.01.04 "
         "                    (list [11 12] ['epsilon 'alpha] "
-        "                          \"future\" [110 120])))");
+        "                          [\"future\" \"future\"] [110 120])))");
     TEST_ASSERT_NOT_NULL(future_set);
     TEST_ASSERT_FALSE(RAY_IS_ERR(future_set));
     ray_release(future_set);
@@ -6801,7 +8386,7 @@ static test_result_t test_eval_part_skip_count_select(void) {
 /* A date literal against a timestamp column or key skips what the
  * timestamp of the start of its day skips (#1501): either side, bound to a
  * name, on a partition edge; a null date narrows nothing, a date past the
- * timestamp range saturates as the filter's does. */
+ * timestamp range lies past every timestamp, as the filter's does. */
 static test_result_t test_eval_part_skip_date_literal(void) {
     ray_t* w = ray_eval_str("(set D 2026.01.07)");
     TEST_ASSERT_NOT_NULL(w);
@@ -7061,6 +8646,177 @@ static test_result_t test_eval_select_parted_stats(void) {
         return (test_result_t){ TEST_FAIL, "parted fixture path overflow" };
     lang_parted_insert_rm_rf(root);
     test_result_t result = test_eval_select_parted_stats_impl(root);
+    lang_parted_insert_rm_rf(root);
+    return result;
+}
+
+/* ---- Test: a hoisted do over a parted table prunes its partitions (#2349) --
+ * A select whose output is a multi-form do (hoisted) under a where: on the
+ * partition key reads the partitions the where: keeps, as the select
+ * without the do: the pruning counters move, and the answer is the flat
+ * table's.  It used to decode each column the do reads from every
+ * partition. */
+static test_result_t test_eval_hoisted_do_parted_prune_impl(const char* root) {
+    const char* days[] = { "2024.01.01", "2024.01.02", "2024.01.03" };
+    const char* rows[] = {
+        "(list [1 2 3] [1 2 1])",
+        "(list [4 5] [2 1])",
+        "(list [6 7 8 9] [1 2 2 1])",
+    };
+    char src[1024];
+    int n;
+    for (int i = 0; i < 3; i++) {
+        n = snprintf(src, sizeof(src), "(.db.splayed.set \"%s/%s/t/\" (table ['v 'g] %s))", root, days[i], rows[i]);
+        TEST_ASSERT(n > 0 && (size_t)n < sizeof(src), "format splayed set");
+        ray_t* w = ray_eval_str(src);
+        TEST_ASSERT_NOT_NULL(w);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(w));
+        ray_release(w);
+    }
+    n = snprintf(src, sizeof(src), "(set p (.db.parted.get \"%s\" 't))", root);
+    TEST_ASSERT(n > 0 && (size_t)n < sizeof(src), "format parted get");
+    ray_t* setup = ray_eval_str(src);
+    TEST_ASSERT_NOT_NULL(setup);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(setup));
+    ray_release(setup);
+    setup = ray_eval_str("(set f (table ['date 'v 'g] (list [2024.01.01 2024.01.01 2024.01.01 2024.01.02 2024.01.02 "
+                         "2024.01.03 2024.01.03 2024.01.03 2024.01.03] [1 2 3 4 5 6 7 8 9] [1 2 1 2 1 1 2 2 1])))");
+    TEST_ASSERT_NOT_NULL(setup);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(setup));
+    ray_release(setup);
+
+    /* the select over `t`, its where:, partitions pruned; under the
+     * equivalence pass every save is generation 2, whose column statistics
+     * prune by a column's range too: (> v 4) drops the partition whose v is
+     * [1 2 3], each row of which it rejects */
+    struct { const char* q; const char* where; uint64_t pruned, pruned_gen2; } cases[] = {
+        { "(select {r: (do (let c (* v 2)) (sum c)) from: t where: %s by: g})", "(== date 2024.01.03)", 2, 2 },
+        { "(select {r: (do (let c (* v 2)) (sum c)) from: t where: %s})", "(== date 2024.01.03)", 2, 2 },
+        { "(select {r: (do (let c (sums v)) c) from: t where: %s})", "(> date 2024.01.01)", 1, 1 },
+        { "(select {r: (do (let c (* v 2)) (sum c)) from: t where: %s by: g})", "(and (== date 2024.01.03) (> v 6))", 2, 2 },
+        { "(update {r: (do (let c (* v 2)) (sum c)) from: t where: %s})", "(== date 2024.01.03)", 0, 0 },
+        { "(select {r: (do (let c (* v 2)) (sum c)) from: t where: %s by: g})", "(> v 4)", 0, 1 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char q[512];
+        n = snprintf(q, sizeof(q), cases[i].q, cases[i].where);
+        TEST_ASSERT(n > 0 && (size_t)n < sizeof(q), "format query");
+        n = snprintf(src, sizeof(src), "(set a (at ((fn [t] %s) p) 'r))", q);
+        TEST_ASSERT(n > 0 && (size_t)n < sizeof(src), "format parted query");
+        uint64_t runs0, parts0, runs1, parts1;
+        ray_query_test_part_prune(&runs0, &parts0);
+        ray_t* r = ray_eval_str(src);
+        ray_query_test_part_prune(&runs1, &parts1);
+        TEST_ASSERT_NOT_NULL(r);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        ray_release(r);
+        uint64_t want = ray_test_equiv_pass() ? cases[i].pruned_gen2 : cases[i].pruned;
+        TEST_ASSERT_EQ_U(parts1 - parts0, want);
+        TEST_ASSERT(want == 0 || runs1 > runs0, "a pruning run");
+        n = snprintf(src, sizeof(src), "(identical a (at ((fn [t] %s) f) 'r))", q);
+        TEST_ASSERT(n > 0 && (size_t)n < sizeof(src), "format flat query");
+        r = ray_eval_str(src);
+        TEST_ASSERT_NOT_NULL(r);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_EQ_I(r->b8, 1);
+        ray_release(r);
+    }
+    PASS();
+}
+
+static test_result_t test_eval_hoisted_do_parted_prune(void) {
+    char root[512];
+    int n = snprintf(root, sizeof(root), "/tmp/rayforce_lang_hoisted_do_prune_%ld", (long)getpid());
+    if (n <= 0 || (size_t)n >= sizeof(root))
+        return (test_result_t){ TEST_FAIL, "parted fixture path overflow" };
+    lang_parted_insert_rm_rf(root);
+    test_result_t result = test_eval_hoisted_do_parted_prune_impl(root);
+    lang_parted_insert_rm_rf(root);
+    return result;
+}
+
+/* ---- Test: a partition key plus or minus an integer lowers (#1989) ----
+ * A partition key scans as its wrapper (RAY_MAPCOMMON), typed as the key's
+ * values (dag_operand_type); dag_temporal_int_arith lowers it beside an
+ * integer of the key's own lane as a column of the key's type (#1302): an
+ * I32 column or any non-null integer literal beside a DATE key (an I64
+ * literal by its low 32 bits), an I64 column or literal beside a TIMESTAMP
+ * key.  The sum is planned in the integer's width, not widened to the
+ * key's lane, so any other integer (I16, U8, BOOL, an I64 column beside a
+ * DATE key, an I32 or a span beside a TIMESTAMP key) declines (NULL) to the
+ * builtin, as do int - DATE and every reader of the pair that declines over
+ * a column.  On dev every pair over a key declined. */
+static test_result_t test_eval_select_partition_key_temporal_int_impl(const char* root) {
+    static const char* const parts[] = { "d/2024.01.01", "d/2024.01.02", "t/2024.01.01.10.00.00", "t/2024.01.02.11.30.00" };
+    char src[1024];
+    for (int i = 0; i < 4; i++) {
+        int n = snprintf(src, sizeof(src),
+                         "(.db.splayed.set \"%s/%s/t/\" (table [v w h u b sp] (list [1 2] (as 'I32 [1 2]) "
+                         "(as 'I16 [1 2]) (as 'U8 [1 2]) [true false] [1D00:00:00.000000000 0Nn])) \"%s/%c/.sym\")",
+                         root, parts[i], root, parts[i][0]);
+        TEST_ASSERT(n > 0 && (size_t)n < sizeof(src), "format splayed set");
+        ray_t* w = ray_eval_str(src);
+        TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w));
+        ray_release(w);
+    }
+    static const struct { const char* src; int8_t type; uint16_t op; } lowers[] = {
+        { "(+ date 2)", RAY_DATE, OP_ADD },      { "(- date 2i)", RAY_DATE, OP_SUB },
+        { "(+ 2 date)", RAY_DATE, OP_ADD },      { "(+ date w)", RAY_DATE, OP_ADD },
+        { "(+ w date)", RAY_DATE, OP_ADD },      { "(- date w)", RAY_DATE, OP_SUB },
+        { "(+ date 5000000000)", RAY_DATE, OP_ADD }, { "(+ (+ date 1) w)", RAY_DATE, OP_ADD },
+        { "(+ part v)", RAY_TIMESTAMP, OP_ADD }, { "(- part 2)", RAY_TIMESTAMP, OP_SUB },
+        { "(+ 2 part)", RAY_TIMESTAMP, OP_ADD },
+        /* and the key minus its own type (dag_temporal_diff) */
+        { "(- date 2024.01.01)", RAY_I32, OP_SUB }, { "(- 2024.01.03 date)", RAY_I32, OP_SUB },
+        { "(- date date)", RAY_I32, OP_SUB },
+        { "(- part 2024.01.01D00:00:00.000000000)", RAY_TIMESPAN, OP_SUB },
+        { "(- part part)", RAY_TIMESPAN, OP_SUB },
+    };
+    static const char* const declines[] = {
+        "(+ date h)", "(+ date u)", "(+ date b)", "(+ date 1h)", "(+ date v)", "(- 5 date)",
+        "(+ date 0Ni)", "(* date 2)", "(nil? (+ date 1))", "(== (+ date 1) date)",
+        "(+ part w)", "(+ part 1i)", "(+ part h)", "(+ part sp)", "(+ part 1D00:00:00.000000000)",
+        "(- date 0Nd)", "(- date 10:00:00.000)", "(- part 0Np)", "(- part 2024.01.01)",
+    };
+    for (int t = 0; t < 2; t++) {
+        int n = snprintf(src, sizeof(src), "(.db.parted.get \"%s/%c\" 't)", root, t == 0 ? 'd' : 't');
+        TEST_ASSERT(n > 0 && (size_t)n < sizeof(src), "format parted get");
+        ray_t* tbl = ray_eval_str(src);
+        TEST_ASSERT_TRUE(tbl && !RAY_IS_ERR(tbl) && tbl->type == RAY_TABLE);
+        const char* key = t == 0 ? "date" : "part";
+        size_t nl = sizeof lowers / sizeof *lowers, nd = sizeof declines / sizeof *declines;
+        for (size_t k = 0; k < nl + nd; k++) {
+            bool want = k < nl;
+            const char* e = want ? lowers[k].src : declines[k - nl];
+            if (!strstr(e, key)) continue;   /* the pairs over this table's key */
+            ray_t* expr = ray_parse(e);
+            TEST_ASSERT_TRUE(expr && !RAY_IS_ERR(expr));
+            ray_graph_t* g = ray_graph_new(tbl);
+            TEST_ASSERT_NOT_NULL(g);
+            ray_op_t* op = compile_expr_dag(g, expr);
+            TEST_ASSERT_FMT((op != NULL) == want, "%s: lowered=%d, want %d", e, op != NULL, want);
+            if (op) {
+                TEST_ASSERT_FMT(op->opcode == OP_CAST && op->out_type == lowers[k].type &&
+                                (op->flags & OP_FLAG_TEMPORAL_INT),
+                                "%s: opcode %d out_type %d", e, (int)op->opcode, (int)op->out_type);
+                ray_op_t* m = &g->nodes[op->in_id[0]];
+                TEST_ASSERT_FMT(m->opcode == lowers[k].op, "%s: input opcode %d", e, (int)m->opcode);
+            }
+            ray_graph_free(g);
+            ray_release(expr);
+        }
+        ray_release(tbl);
+    }
+    PASS();
+}
+
+static test_result_t test_eval_select_partition_key_temporal_int(void) {
+    char root[512];
+    int n = snprintf(root, sizeof(root), "/tmp/rayforce_lang_pk_tint_%ld", (long)getpid());
+    if (n <= 0 || (size_t)n >= sizeof(root))
+        return (test_result_t){ TEST_FAIL, "parted fixture path overflow" };
+    lang_parted_insert_rm_rf(root);
+    test_result_t result = test_eval_select_partition_key_temporal_int_impl(root);
     lang_parted_insert_rm_rf(root);
     return result;
 }
@@ -7399,10 +9155,15 @@ static test_result_t test_eval_insert_parted_errors_impl(const char* root) {
               "        (table ['id 'id 'ticker 'note 'qty] "
               "               (list [5] [6] ['alpha] [\"five\"] [50])))", "");
 
-    /* Collections determine batch cardinality; atoms broadcast, but two
-     * different collection lengths and wrong physical types fail loudly. */
+    /* Every physical column adds the same rows, as in a table insert: an
+     * atom adds one, a collection its length.  An atom beside a longer
+     * collection, two different collection lengths and wrong physical types
+     * fail loudly. */
     ASSERT_ER_CODE("(insert p 2024.01.02 "
                    "        (list [5 6] ['alpha 'beta 'alpha] \"bulk\" [50 60]))",
+                   "length");
+    ASSERT_ER_CODE("(insert p 2024.01.02 "
+                   "        (list [5 6] ['alpha 'beta] \"bulk\" [50 60]))",
                    "length");
     ASSERT_ER_CODE("(insert p 2024.01.02 (list 5 'alpha \"five\" 'bad))",
                    "type");
@@ -7767,15 +9528,21 @@ static test_result_t test_eval_insert_parted_physical_types_impl(
     TEST_ASSERT_EQ_PTR(bound_before, live);
     ASSERT_ER_CODE(
         "(insert 'wide 2024.01.02 "
-        "        (list 0N wide_u8v wide_i16v wide_i32v wide_f32v "
-        "              wide_f64v wide_dv wide_tmv wide_tsv wide_gv))",
+        "        (list 0N (take wide_u8v 1) (take wide_i16v 1) "
+        "              (take wide_i32v 1) (take wide_f32v 1) "
+        "              (take wide_f64v 1) (take wide_dv 1) "
+        "              (take wide_tmv 1) (take wide_tsv 1) "
+        "              (take wide_gv 1)))",
         "type");
     TEST_ASSERT_EQ_PTR(ray_env_get(wide_id), bound_before);
     TEST_ASSERT_EQ_I(ray_table_nrows(ray_env_get(wide_id)), 4);
     ASSERT_ER_CODE(
         "(insert 'wide 2024.01.02 "
-        "        (list wide_bv 0N wide_i16v wide_i32v wide_f32v "
-        "              wide_f64v wide_dv wide_tmv wide_tsv wide_gv))",
+        "        (list (take wide_bv 1) 0N (take wide_i16v 1) "
+        "              (take wide_i32v 1) (take wide_f32v 1) "
+        "              (take wide_f64v 1) (take wide_dv 1) "
+        "              (take wide_tmv 1) (take wide_tsv 1) "
+        "              (take wide_gv 1)))",
         "type");
     TEST_ASSERT_EQ_PTR(ray_env_get(wide_id), bound_before);
     TEST_ASSERT_EQ_I(ray_table_nrows(ray_env_get(wide_id)), 4);
@@ -11622,6 +13389,35 @@ static test_result_t test_eval_vary_materializes_interpreter(void) {
     PASS();
 }
 
+/* A variadic builtin with a place in the planner's unary table
+ * (RAY_FNQ_LOWER_UNARY): a query lowers its call of one argument to that
+ * place's node, and sends a call of any other arity to the evaluator,
+ * never to the binary table's place of the same number.  Its own function
+ * answers 77, so the answer tells which ran: the place is neg's, and the
+ * binary table's place of that number is -. */
+static ray_t* vary_lower_unary_fn(ray_t** args, int64_t n) {
+    (void)args; (void)n;
+    return ray_i64(77);
+}
+
+static test_result_t test_eval_vary_lower_unary_place(void) {
+    ray_t* fn = ray_fn_vary("vneg", RAY_FN_NONE, vary_lower_unary_fn);
+    fn->aux[15] |= RAY_FNQ_ROWWISE | (uint8_t)(RAY_DAGU_NEG << RAY_FNQ_LOWER_SHIFT) | RAY_FNQ_LOWER_UNARY;
+    ray_env_set(ray_sym_intern("vneg", 4), fn);
+    ray_release(fn);
+    ASSERT_EQ("(set t (table [x] (list [1 2 3])))", "t");
+    ASSERT_EQ("(vneg 5)", "77");
+    ASSERT_EQ("(vneg 5 1)", "77");
+    /* one argument: lowered to neg, in an output and in a where: */
+    ASSERT_EQ("(at (select {r: (vneg x) from: t}) 'r)", "[-1 -2 -3]");
+    ASSERT_EQ("(at (select {r: x from: t where: (< (vneg x) -1)}) 'r)", "[2 3]");
+    /* two arguments: the evaluator, not the binary place 2 (-) */
+    ASSERT_EQ("(at (select {r: (vneg x 1) from: t}) 'r)", "[77 77 77]");
+    ASSERT_EQ("(at (select {r: x from: t where: (== (vneg x 1) 77)}) 'r)", "[1 2 3]");
+    ray_env_set(ray_sym_intern("vneg", 4), NULL);
+    PASS();
+}
+
 /* --- vm: nested lambda call chain via op_callf --- */
 static test_result_t test_eval_vm_callf_lambda(void) {
     ASSERT_EQ(
@@ -13945,9 +15741,9 @@ static test_result_t test_select_releases_input_table(void) {
     TEST_ASSERT_EQ_I(T->type, RAY_TABLE);
     uint32_t rc0 = ray_atomic_load(&T->rc);
     static const char* const shapes[] = {
-        "(window {from: __rl_T part: [instrument] order: [rid] frame: 2 funcs: {n: (count v)}})",
+        "(window {from: __rl_T part: [instrument] asc: [rid] frame: 2 funcs: {n: (count v)}})",
         "(window {from: __rl_T funcs: {n: (count v)}})",
-        "(window {from: __rl_T part: [instrument] order: [rid] frame: 'running funcs: {s: (sum v)}})",
+        "(window {from: __rl_T part: [instrument] asc: [rid] frame: 'running funcs: {s: (sum v)}})",
         "(select {from: __rl_T asc: rid})",
         "(select {from: __rl_T desc: v take: 5})",
         "(select {from: __rl_T where: (> rid 3) take: 5})",
@@ -14936,15 +16732,37 @@ static test_result_t test_temporal_wall_clock(void) {
     PASS();
 }
 
-/* ---- Test: date/time clock with 'global sym (is_global_arg path) ---- */
-static test_result_t test_temporal_clock_global(void) {
-    ray_t* r_date = ray_eval_str("(date 'global)");
+/* ---- Test: only the plain I64 atom 0 reads the clock: (date 0) and
+ * (time 0) give a DATE and a TIME; 'global, 'local, 0i and 0h are type
+ * errors; the clock's date and time are also those of .time.utc /
+ * .time.local ---- */
+static test_result_t test_temporal_no_clock_forms(void) {
+    static const char* const bad[] = {
+        "(date 'global)", "(time 'global)", "(date 'local)", "(time 'local)",
+        "(date 0i)", "(time 0i)", "(date 0h)", "(time 0h)",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        ASSERT_ER_CODE(bad[i], "type");
+
+    ray_t* c_date = ray_eval_str("(date 0)");
+    TEST_ASSERT_NOT_NULL(c_date);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(c_date));
+    TEST_ASSERT_EQ_I(c_date->type, -RAY_DATE);
+    ray_release(c_date);
+
+    ray_t* c_time = ray_eval_str("(time 0)");
+    TEST_ASSERT_NOT_NULL(c_time);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(c_time));
+    TEST_ASSERT_EQ_I(c_time->type, -RAY_TIME);
+    ray_release(c_time);
+
+    ray_t* r_date = ray_eval_str("(date (.time.utc))");
     TEST_ASSERT_NOT_NULL(r_date);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r_date));
     TEST_ASSERT_EQ_I(r_date->type, -RAY_DATE);
     ray_release(r_date);
 
-    ray_t* r_time = ray_eval_str("(time 'local)");
+    ray_t* r_time = ray_eval_str("(time (.time.local))");
     TEST_ASSERT_NOT_NULL(r_time);
     TEST_ASSERT_FALSE(RAY_IS_ERR(r_time));
     TEST_ASSERT_EQ_I(r_time->type, -RAY_TIME);
@@ -15090,7 +16908,8 @@ static test_result_t test_env_scope_private_slots(void) {
         private_hidden = ray_env_get_local(-1) == NULL;
         named_mapped = ray_env_get_local(named) == slots[1];
         changed = ray_env_set_local(named, update);
-        ray_env_scope_sync(syms, 3, slots);
+        ray_t* serr = ray_env_scope_sync(syms, 3, slots);
+        if (serr) ray_error_free(serr);
     }
     bool private_unchanged = slots[0] == first && slots[2] == last;
     bool named_updated = slots[1] == update;
@@ -15419,45 +17238,322 @@ static test_result_t test_env_write_index_lifecycle(void) {
     PASS();
 }
 
-static test_result_t test_env_write_index_flags_and_capacity(void) {
+/* The global bindings grow past the first 1024 slots (a server that is
+ * sent `set` of a new name per request used to answer oom after some 630
+ * of them): every name stays readable, through a lookup and through the
+ * listings, and rebinding, deleting and binding again keep working across
+ * the growths. */
+static test_result_t test_env_write_index_flags_and_growth(void) {
     int64_t plus = ray_sym_intern("+", 1);
     ray_t* value = ray_i64(99);
     TEST_ASSERT_EQ_I(ray_env_set(plus, value), RAY_OK);
     TEST_ASSERT_EQ_I(ray_env_bind(plus, value), RAY_OK); /* must stay user-defined */
     ray_release(value);
-    int64_t ids[1024];
-    ray_t* vals[1024];
-    int32_t count = ray_env_list_user(ids, vals, 1024);
-    bool found = false;
-    for (int32_t i = 0; i < count; i++)
-        if (ids[i] == plus) { found = true; TEST_ASSERT_EQ_I(vals[i]->i64, 99); }
-    TEST_ASSERT_TRUE(found);
-    value = ray_i64(7);
-    int64_t first = -1, rejected = -1;
-    for (int i = 0; i < 2048; i++) {
+    enum { N = 5000 };   /* past three doublings of 1024 slots */
+    int32_t before = ray_env_global_count();
+    static int64_t ids[N + 2048];
+    static ray_t* vals[N + 2048];
+    static int64_t names[N];
+    for (int i = 0; i < N; i++) {
         char name[64];
-        snprintf(name, sizeof(name), "write_index_capacity_%d", i);
-        int64_t id = ray_sym_intern(name, strlen(name));
-        ray_err_t err = ray_env_set(id, value);
-        if (err != RAY_OK) {
-            TEST_ASSERT_EQ_I(err, RAY_ERR_OOM);
-            rejected = id;
-            break;
-        }
-        if (first < 0) first = id;
+        snprintf(name, sizeof(name), "write_index_growth_%d", i);
+        names[i] = ray_sym_intern(name, strlen(name));
+        value = ray_i64(i);
+        TEST_ASSERT_EQ_I(ray_env_set(names[i], value), RAY_OK);
+        ray_release(value);
     }
-    TEST_ASSERT_TRUE(first >= 0 && rejected >= 0);
-    TEST_ASSERT_EQ_I(ray_env_set(first, value), RAY_OK); /* rebind while full */
-    TEST_ASSERT_EQ_I(ray_env_set(first, NULL), RAY_OK);
-    TEST_ASSERT_EQ_I(ray_env_set(rejected, value), RAY_OK); /* reuse after shift */
-    TEST_ASSERT_EQ_I(ray_env_get_global(rejected)->i64, 7);
-    TEST_ASSERT_EQ_I(ray_env_get_global(plus)->i64, 99);
+    TEST_ASSERT_EQ_I(ray_env_global_count(), before + N);
+    for (int i = 0; i < N; i++) {
+        ray_t* got = ray_env_get_global(names[i]);
+        TEST_ASSERT_NOT_NULL(got);
+        TEST_ASSERT_EQ_I(got->i64, i);
+    }
+    /* Rebind, delete one near the start (the slots after it shift), bind
+     * it again (it goes to the end). */
+    value = ray_i64(-1);
+    TEST_ASSERT_EQ_I(ray_env_set(names[N - 1], value), RAY_OK);
     ray_release(value);
+    TEST_ASSERT_EQ_I(ray_env_get_global(names[N - 1])->i64, -1);
+    TEST_ASSERT_EQ_I(ray_env_set(names[3], NULL), RAY_OK);
+    TEST_ASSERT_NULL(ray_env_get_global(names[3]));
+    TEST_ASSERT_EQ_I(ray_env_get_global(names[4])->i64, 4);
+    TEST_ASSERT_EQ_I(ray_env_get_global(names[N - 2])->i64, N - 2);
+    value = ray_i64(3);
+    TEST_ASSERT_EQ_I(ray_env_set(names[3], value), RAY_OK);
+    ray_release(value);
+    TEST_ASSERT_EQ_I(ray_env_get_global(names[3])->i64, 3);
+    /* The listings see every name, the user flags with them. */
+    int32_t count = ray_env_list_user(ids, vals, N + 2048);
+    bool found = false;
+    int32_t ours = 0;
+    for (int32_t i = 0; i < count; i++) {
+        if (ids[i] == plus) { found = true; TEST_ASSERT_EQ_I(vals[i]->i64, 99); }
+        for (int k = 0; k < N; k += 997)
+            if (ids[i] == names[k]) ours++;
+    }
+    TEST_ASSERT_TRUE(found);
+    TEST_ASSERT_EQ_I(ours, (N + 996) / 997);
+    ray_t* r = ray_eval_str("(count (env 0))");
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->i64, before + N);
+    ray_release(r);
+    r = ray_eval_str("(at (env 0) 'write_index_growth_4999)");
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->i64, -1);
+    ray_release(r);
+    TEST_ASSERT_EQ_I(ray_env_get_global(plus)->i64, 99);
     PASS();
 }
 
-/* (date 'local) was one day behind east of UTC and the local timestamp
- * clock (now .time.local) was identical to the UTC one (now .time.utc).  TZ is process-global and the cases run
+/* The global bindings against a model, past the first 1024 names: random
+ * binds, rebinds and deletes of 3000 names keep every name's value, the
+ * order the listing shows (the order of binding, a deleted name bound again
+ * going to the end) and the count, while the slots grow, the names' cells
+ * spread over several pages and the deletes compact the slots. */
+static test_result_t test_env_cells_model(void) {
+    enum { NAMES = 3000, STEPS = 40000 };
+    static int64_t names[NAMES], expected[NAMES];
+    static int32_t order[NAMES], pos[NAMES];     /* model: slots in order; a name's place or -1 */
+    static int64_t ids[NAMES + 2048];
+    static ray_t* vals[NAMES + 2048];
+    int32_t live = 0;
+    int32_t before = ray_env_global_count();
+    for (int i = 0; i < NAMES; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "index_model_%d", i);
+        names[i] = ray_sym_intern(name, strlen(name));
+        pos[i] = -1;
+    }
+    uint64_t rng = UINT64_C(0x8f1bbcdc0a3ce1d7);
+    for (int step = 0; step < STEPS; step++) {
+        rng = rng * UINT64_C(6364136223846793005) + 1;
+        int at = (int)((rng >> 33) % NAMES);
+        /* mostly binds until the names are many, then one delete in three */
+        bool remove = live > NAMES / 2 ? ((rng >> 20) % 3) == 0 : ((rng >> 20) % 16) == 0;
+        ray_t* value = remove ? NULL : ray_i64(step);
+        TEST_ASSERT_EQ_I(ray_env_set(names[at], value), RAY_OK);
+        if (value) ray_release(value);
+        if (remove && pos[at] >= 0) {
+            for (int32_t j = pos[at]; j + 1 < live; j++) { order[j] = order[j + 1]; pos[order[j]] = j; }
+            live--;
+            pos[at] = -1;
+        } else if (!remove) {
+            if (pos[at] < 0) { pos[at] = live; order[live++] = at; }
+            expected[at] = step;
+        }
+        /* the name written, its neighbours in the model and a few others */
+        for (int k = 0; k < 8; k++) {
+            int i = k == 0 ? at : (int)((rng >> (8 + k)) % NAMES);
+            ray_t* got = ray_env_get_global(names[i]);
+            TEST_ASSERT_EQ_I(got != NULL, pos[i] >= 0);
+            if (got) TEST_ASSERT_EQ_I(got->i64, expected[i]);
+        }
+        if (step % 4096 && step != STEPS - 1) continue;
+        TEST_ASSERT_EQ_I(ray_env_global_count(), before + live);
+        int32_t count = ray_env_list(ids, vals, NAMES + 2048);
+        TEST_ASSERT_EQ_I(count, before + live);
+        for (int32_t j = 0; j < live; j++) {
+            TEST_ASSERT_EQ_I(ids[before + j], names[order[j]]);
+            TEST_ASSERT_EQ_I(vals[before + j]->i64, expected[order[j]]);
+        }
+        for (int i = 0; i < NAMES; i++) {
+            ray_t* got = ray_env_get_global(names[i]);
+            TEST_ASSERT_EQ_I(got != NULL, pos[i] >= 0);
+            if (got) TEST_ASSERT_EQ_I(got->i64, expected[i]);
+            uint8_t rows = 0;
+            ray_t* resolved = ray_env_resolve_compiled(names[i], &rows);
+            TEST_ASSERT_EQ_I(resolved != NULL, pos[i] >= 0);
+            if (resolved) { TEST_ASSERT_EQ_I(resolved->i64, expected[i]); ray_release(resolved); }
+        }
+    }
+    TEST_ASSERT_TRUE(live > 1024);
+    /* a builtin and a dotted builtin are where they were */
+    ray_t* r = ray_eval_str("(+ 1 (count (.sys.info)))");
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    ray_release(r);
+    PASS();
+}
+
+/* Names bound and deleted leave nothing bound: 6000 of them, a few at a
+ * time, pass through cells on six pages while the slots never pass their
+ * first 1024.  The names bound throughout stay readable, the deleted ones
+ * read as undefined, and a deleted name can be bound again. */
+static test_result_t test_env_cells_deleted_names(void) {
+    enum { KEEP = 64, TEMP = 6000 };
+    static int64_t keep[KEEP], temp[TEMP];
+    int32_t before = ray_env_global_count();
+    char name[64];
+    for (int i = 0; i < KEEP; i++) {
+        snprintf(name, sizeof(name), "index_keep_%d", i);
+        keep[i] = ray_sym_intern(name, strlen(name));
+        ray_t* v = ray_i64(i);
+        TEST_ASSERT_EQ_I(ray_env_set(keep[i], v), RAY_OK);
+        ray_release(v);
+    }
+    for (int i = 0; i < TEMP; i++) {
+        snprintf(name, sizeof(name), "index_temp_%d", i);
+        temp[i] = ray_sym_intern(name, strlen(name));
+        ray_t* v = ray_i64(-i);
+        TEST_ASSERT_EQ_I(ray_env_set(temp[i], v), RAY_OK);
+        ray_release(v);
+        TEST_ASSERT_EQ_I(ray_env_get_global(temp[i])->i64, -i);
+        if (i >= 3) TEST_ASSERT_EQ_I(ray_env_set(temp[i - 3], NULL), RAY_OK);
+        TEST_ASSERT_TRUE(ray_env_global_count() <= before + KEEP + 4);
+        for (int k = 0; k < KEEP; k += 7)
+            TEST_ASSERT_EQ_I(ray_env_get_global(keep[k])->i64, k);
+    }
+    for (int i = 0; i < TEMP - 3; i++) TEST_ASSERT_NULL(ray_env_get_global(temp[i]));
+    for (int i = TEMP - 3; i < TEMP; i++) TEST_ASSERT_EQ_I(ray_env_get_global(temp[i])->i64, -i);
+    for (int i = 0; i < KEEP; i++) TEST_ASSERT_EQ_I(ray_env_get_global(keep[i])->i64, i);
+    /* an undefined name, deleted or never bound, is an error to read */
+    ray_t* r = ray_eval_str("index_temp_17");
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    ray_error_free(r);
+    r = ray_eval_str("(do (set index_temp_17 5) (+ index_temp_17 index_keep_3))");
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->i64, 8);
+    ray_release(r);
+    TEST_ASSERT_EQ_I(ray_env_global_count(), before + KEEP + 4);
+    PASS();
+}
+
+/* Names whose symbol ids lie far apart (symbols interned between them, as
+ * data does): each is bound in a page of its own, the directory widening to
+ * reach it; every other symbol reads as undefined, whether its page exists,
+ * was never allocated or lies past the directory, and so does an id no
+ * symbol has. */
+static test_result_t test_env_cells_sparse_ids(void) {
+    enum { SYMS = 40000, STEP = 1531 };
+    static int64_t ids[SYMS];
+    char name[64];
+    for (int i = 0; i < SYMS; i++) {
+        snprintf(name, sizeof(name), "cells_sparse_%d", i);
+        ids[i] = ray_sym_intern(name, strlen(name));
+    }
+    int32_t before = ray_env_global_count();
+    int32_t bound = 0;
+    for (int i = SYMS - 1; i >= 0; i -= STEP, bound++) {     /* the farthest first */
+        ray_t* v = ray_i64(i);
+        TEST_ASSERT_EQ_I(ray_env_set(ids[i], v), RAY_OK);
+        ray_release(v);
+        for (int k = SYMS - 1; k >= 0; k -= STEP) {
+            ray_t* got = ray_env_get_global(ids[k]);
+            TEST_ASSERT_EQ_I(got != NULL, k >= i);
+            if (got) TEST_ASSERT_EQ_I(got->i64, k);
+        }
+    }
+    TEST_ASSERT_EQ_I(ray_env_global_count(), before + bound);
+    for (int i = 0; i < SYMS; i++) {
+        ray_t* got = ray_env_get_global(ids[i]);
+        TEST_ASSERT_EQ_I(got != NULL, (SYMS - 1 - i) % STEP == 0);
+        if (got) TEST_ASSERT_EQ_I(got->i64, i);
+    }
+    TEST_ASSERT_NULL(ray_env_get_global(ids[SYMS - 1] + 5000000));
+    TEST_ASSERT_NULL(ray_env_get_global(ray_sym_private(0)));
+    TEST_ASSERT_NULL(ray_env_get_global(-1));
+    TEST_ASSERT_EQ_I(ray_env_set(ids[SYMS - 1 - 3 * STEP], NULL), RAY_OK);
+    TEST_ASSERT_NULL(ray_env_get_global(ids[SYMS - 1 - 3 * STEP]));
+    TEST_ASSERT_EQ_I(ray_env_get_global(ids[SYMS - 1 - 4 * STEP])->i64, SYMS - 1 - 4 * STEP);
+    ray_t* r = ray_eval_str("(+ cells_sparse_39999 (count (env 0)))");
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->i64, 39999 + before + bound - 1);
+    ray_release(r);
+    PASS();
+}
+
+/* Readers on the pool's threads while one task binds, rebinds and deletes:
+ * a name bound before and left alone is found with its value on every read,
+ * through the growths of the slots and of the cell directory, new pages and the compaction of
+ * each delete; a name being written reads as one of the values it was given
+ * or as undefined.  The values are held here, so no read meets a freed one,
+ * and they are compared by address only. */
+enum { ENV_RD_STABLE = 1500, ENV_RD_CHURN = 3000, ENV_RD_ROUNDS = 3 };
+typedef struct {
+    int64_t stable[ENV_RD_STABLE];
+    ray_t*  stable_val[ENV_RD_STABLE];
+    int64_t churn[ENV_RD_CHURN * ENV_RD_ROUNDS];
+    ray_t*  va;
+    ray_t*  vb;
+    _Atomic int done;
+    _Atomic int64_t bad, reads;
+    _Atomic int write_err;
+} env_readers_t;
+
+static void env_readers_task(void* arg, uint32_t worker, int64_t start, int64_t end) {
+    (void)worker; (void)end;
+    env_readers_t* x = (env_readers_t*)arg;
+    if (start == 0) {
+        int err = 0;
+        for (int r = 0; r < ENV_RD_ROUNDS; r++) {
+            /* new names each round: their cells are on further pages */
+            int64_t* c = x->churn + (size_t)r * ENV_RD_CHURN;
+            for (int i = 0; i < ENV_RD_CHURN; i++) err |= ray_env_set(c[i], x->va) != RAY_OK;
+            for (int i = 0; i < ENV_RD_CHURN; i += 2) err |= ray_env_set(c[i], x->vb) != RAY_OK;
+            for (int i = 0; i < 200; i++) err |= ray_env_set(c[i], NULL) != RAY_OK;              /* from the front */
+            for (int i = ENV_RD_CHURN - 1; i >= 200; i--) err |= ray_env_set(c[i], NULL) != RAY_OK;
+        }
+        atomic_store(&x->write_err, err);
+        atomic_store(&x->done, 1);
+        return;
+    }
+    int64_t bad = 0, reads = 0;
+    bool last = false;
+    for (;;) {
+        for (int i = 0; i < ENV_RD_STABLE; i++)
+            bad += ray_env_get_global(x->stable[i]) != x->stable_val[i];
+        for (int i = (int)start; i < ENV_RD_CHURN * ENV_RD_ROUNDS; i += 5) {
+            ray_t* got = ray_env_get_global(x->churn[i]);
+            bad += got && got != x->va && got != x->vb;
+        }
+        reads += ENV_RD_STABLE;
+        if (last) break;
+        last = atomic_load(&x->done) != 0;     /* one more pass over the final state */
+    }
+    atomic_fetch_add(&x->bad, bad);
+    atomic_fetch_add(&x->reads, reads);
+}
+
+static test_result_t test_env_cells_readers(void) {
+    ray_pool_t* pool = ray_pool_get();
+    if (!pool || pool->n_workers == 0) SKIP("no pool workers");
+    static env_readers_t x;
+    memset(&x, 0, sizeof x);
+    char name[64];
+    for (int i = 0; i < ENV_RD_STABLE; i++) {
+        snprintf(name, sizeof(name), "index_stable_%d", i);
+        x.stable[i] = ray_sym_intern(name, strlen(name));
+        x.stable_val[i] = ray_i64(i);
+        TEST_ASSERT_EQ_I(ray_env_set(x.stable[i], x.stable_val[i]), RAY_OK);
+    }
+    for (int i = 0; i < ENV_RD_CHURN * ENV_RD_ROUNDS; i++) {
+        snprintf(name, sizeof(name), "index_churn_%d", i);
+        x.churn[i] = ray_sym_intern(name, strlen(name));
+    }
+    x.va = ray_i64(-1);
+    x.vb = ray_i64(-2);
+    int32_t before = ray_env_global_count();
+    ray_pool_dispatch_n(pool, env_readers_task, &x, ray_pool_total_workers(pool) + 1);
+    TEST_ASSERT_EQ_I(atomic_load(&x.write_err), 0);
+    TEST_ASSERT_EQ_I(atomic_load(&x.bad), 0);
+    TEST_ASSERT_TRUE(atomic_load(&x.reads) > 0);
+    TEST_ASSERT_EQ_I(ray_env_global_count(), before);
+    for (int i = 0; i < ENV_RD_STABLE; i++) {
+        TEST_ASSERT_TRUE(ray_env_get_global(x.stable[i]) == x.stable_val[i]);
+        ray_release(x.stable_val[i]);
+    }
+    for (int i = 0; i < ENV_RD_CHURN * ENV_RD_ROUNDS; i++) TEST_ASSERT_NULL(ray_env_get_global(x.churn[i]));
+    ray_release(x.va);
+    ray_release(x.vb);
+    PASS();
+}
+
+/* (date 0) was one day behind east of UTC and the local timestamp clock
+ * (.time.local) was identical to the UTC one (.time.utc).  TZ is process-global and the cases run
  * in one process, so every observation is collected first, TZ is restored
  * (to unset if it was unset) unconditionally, and only then asserted. */
 static bool eval_is_true(const char* src) {
@@ -15488,9 +17584,9 @@ static test_result_t test_clock_local_follows_tz(void) {
             "(< (abs (- (- (as 'I64 (.time.local)) (as 'I64 (.time.utc))) %s)) 2000000000)",
             zones[k].offset_ns);
         off_ok[k] = eval_is_true(src);
-        /* the local date is the day of the local timestamp */
+        /* the local date, (date 0), is the day of the local timestamp */
         date_ok[k] = eval_is_true(
-            "(== (as 'I64 (date 'local)) (div (as 'I64 (.time.local)) 86400000000000))");
+            "(== (as 'I64 (date 0)) (div (as 'I64 (.time.local)) 86400000000000))");
     }
     if (saved) setenv("TZ", saved, 1); else unsetenv("TZ");
     tzset();
@@ -15601,10 +17697,14 @@ static test_result_t test_dotted_local_read_slot(void) {
     TEST_ASSERT(LAMBDA_IS_COMPILED(lam), "the lambda compiled on its call");
     ray_t* consts = LAMBDA_CONSTS(lam);
     TEST_ASSERT_NOT_NULL(consts);
+    /* a window's constant: an I64 vector holding the local's name */
+    int64_t dsym = ray_sym_intern("d", 1);
     bool window = false;
     for (int64_t i = 0; i < consts->len && !window; i++) {
         ray_t* k = ((ray_t**)ray_data(consts))[i];
-        window = k && k->type == RAY_I64;
+        if (!k || k->type != RAY_I64) continue;
+        for (int64_t j = 0; j < k->len && !window; j++)
+            window = ((int64_t*)ray_data(k))[j] == dsym;
     }
     TEST_ASSERT(!window, "the read walks below the head's slot, without a window");
     PASS();
@@ -15879,7 +17979,7 @@ static const char* const k_rs_pure[] = {
     "acos", "tan", "atan", "reciprocal", "signum", "pow", "top", "bot", "pearson_corr",
     "cov", "scov", "wsum", "wavg", "quantile", "percentile", "sum", "prod", "all",
     "any", "count", "avg", "min", "max", "first", "last", "med", "mode", "dev",
-    "stddev", "dev_pop", "var", "var_pop", "prior", "identical",
+    "stddev", "var", "var_pop", "prior", "identical",
     "distinct", "in", "not-in", "except", "union", "sect", "take", "drop", "rotate",
     "cut", "cross", "at", "find", "fill", "reverse", "til", "lag", "lead", "deltas",
     "ratios", "fills", "sums", "avgs", "mins", "maxs", "prds", "differ", "msum", "mavg",
@@ -16878,15 +18978,15 @@ static test_result_t test_read_os_reason(void) {
         fputs("x", f);
         fclose(f);
         TEST_ASSERT_EQ_I(chmod(path, 0), 0);
-        char src[512];
-        snprintf(src, sizeof src, "(read \"%s\")", path);
+        char src[2048];
+        TEST_PATHF(src, "(read \"%s\")", path);
         ray_t* r = ray_eval_str(src);
         bool io = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "io") == 0;
         const char* m = io ? ray_err_msg(r) : NULL;
         /* the path by its file name: a long temp root shows it by its tail */
         bool named = m && strncmp(m, "read \"", 6) == 0 && strstr(m, "rf_read_noperm\": ") && strstr(m, strerror(EACCES));
-        char mcopy[512];
-        snprintf(mcopy, sizeof mcopy, "%s", m ? m : "(none)");
+        char mcopy[1024];
+        TEST_PATHF(mcopy, "%s", m ? m : "(none)");
         if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
         /* a CSV import of the same unreadable file says so too, not the
          * reason a later call of the import's cleanup left (review of #1884) */
@@ -16897,7 +18997,7 @@ static test_result_t test_read_os_reason(void) {
         bool imp_ok[2] = { false, false };
         char imp_msg[2][512];
         for (int k = 0; k < 2; k++) {
-            snprintf(src, sizeof src, imports[k], path, path);
+            TEST_PATHF(src, imports[k], path, path);
             ray_t* ri = ray_eval_str(src);
             const char* mi = ri && RAY_IS_ERR(ri) ? ray_err_msg(ri) : NULL;
             imp_ok[k] = ri && RAY_IS_ERR(ri) && strcmp(ray_err_code(ri), "io") == 0 &&
@@ -16989,14 +19089,14 @@ static test_result_t test_col_file_messages(void) {
     TEST_ASSERT_EQ_I(truncate(path, 40), 0);
     ray_t* r = ray_col_load(path);
     bool corrupt = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "corrupt") == 0;
-    char m1[256];
-    snprintf(m1, sizeof m1, "%s", corrupt && ray_err_msg(r) ? ray_err_msg(r) : "(none)");
+    char m1[1024];
+    TEST_PATHF(m1, "%s", corrupt && ray_err_msg(r) ? ray_err_msg(r) : "(none)");
     if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
     (void)unlink(path);
     ray_t* r2 = ray_col_load(path);
     bool io = r2 && RAY_IS_ERR(r2) && strcmp(ray_err_code(r2), "io") == 0;
-    char m2[256];
-    snprintf(m2, sizeof m2, "%s", io && ray_err_msg(r2) ? ray_err_msg(r2) : "(none)");
+    char m2[1024];
+    TEST_PATHF(m2, "%s", io && ray_err_msg(r2) ? ray_err_msg(r2) : "(none)");
     if (r2) { if (RAY_IS_ERR(r2)) ray_error_free(r2); else ray_release(r2); }
     TEST_ASSERT_TRUE(corrupt);
     TEST_ASSERT_FMT(strstr(m1, "column") && strstr(m1, "shorter than its data"), "truncated: %s", m1);
@@ -17207,7 +19307,51 @@ static test_result_t test_insert_str_vec_takes(void) {
     PASS();
 }
 
+/* A string given to every group is spread into a STR vector whose slots
+ * are cleared first: its pool holds live bytes only, whatever the block it
+ * is made in held before. */
+static test_result_t test_str_broadcast_slots_clear(void) {
+    static const char* const queries[] = {
+        "(at (select {r: \"a string longer than a cell\" from: T by: k}) 'r)",
+        "(at (select {r: \"a string longer than a cell\" s: (sum x) from: T by: k}) 'r)",
+    };
+    ray_t* t = ray_eval_str("(set T (table [k x] (list (til 64) (til 64))))");
+    TEST_ASSERT_FALSE(RAY_IS_ERR(t));
+    ray_release(t);
+    for (size_t q = 0; q < sizeof queries / sizeof *queries; q++) {
+        /* freed blocks of a 64-cell column's size that hold pooled cells */
+        ray_t* used[32];
+        for (int b = 0; b < 32; b++) {
+            used[b] = ray_alloc(64 * sizeof(ray_str_t));
+            TEST_ASSERT_TRUE(used[b] && !RAY_IS_ERR(used[b]));
+            used[b]->type = RAY_U8;
+            used[b]->len = 64 * (int64_t)sizeof(ray_str_t);
+            ray_str_t* cells = (ray_str_t*)ray_data(used[b]);
+            memset(cells, 0, 64 * sizeof *cells);
+            for (int i = 0; i < 64; i++) cells[i].len = 40;
+        }
+        for (int b = 0; b < 32; b++) ray_release(used[b]);
+        ray_t* r = ray_eval_str(queries[q]);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_EQ_I(r->type, RAY_STR);
+        TEST_ASSERT_EQ_I(r->len, 64);
+        TEST_ASSERT_NOT_NULL(r->str_pool);
+        uint32_t dead;                       /* str_pool_dead, vec.c */
+        memcpy(&dead, r->str_pool->aux, sizeof dead);
+        TEST_ASSERT_EQ_U(dead, 0);
+        size_t len;
+        for (int64_t i = 0; i < 64; i++) {
+            const char* c = ray_str_vec_get(r, i, &len);
+            TEST_ASSERT_EQ_U(len, 27);
+            TEST_ASSERT_MEM_EQ(27, c, "a string longer than a cell");
+        }
+        ray_release(r);
+    }
+    PASS();
+}
+
 const test_entry_t lang_entries[] = {
+    { "lang/str_broadcast_slots_clear", test_str_broadcast_slots_clear, lang_setup, lang_teardown },
     { "lang/env/set_same_value", test_env_set_same_value, lang_setup, lang_teardown },
     { "lang/env/set_local_same_value", test_env_set_local_same_value, lang_setup, lang_teardown },
     { "lang/env/set_same_value_rayfall", test_env_set_same_value_rayfall, lang_setup, lang_teardown },
@@ -17216,6 +19360,7 @@ const test_entry_t lang_entries[] = {
     { "lang/query/group_wide_null_masks", test_group_wide_null_masks, lang_setup, lang_teardown },
     { "lang/callprof/error_unwinds", test_callprof_error_unwinds, lang_setup, lang_teardown },
     { "lang/query/like_pattern_probe_leaves_no_trace", test_like_pattern_probe_leaves_no_trace, lang_setup, lang_teardown },
+    { "lang/query/dotted_let_frame_no_leak", test_dotted_let_frame_no_leak, lang_setup, lang_teardown },
     { "lang/callprof/repeated_requests", test_callprof_repeated_requests, lang_setup, lang_teardown },
     { "lang/callprof/repl_calls", test_callprof_repl_calls, lang_setup, lang_teardown },
     { "lang/query/group_classifier_owned_oom", test_query_group_classifier_owned_oom, lang_setup, lang_teardown },
@@ -17231,7 +19376,11 @@ const test_entry_t lang_entries[] = {
     { "lang/query/narrow_sum_bound_cancel", test_narrow_sum_bound_cancel, lang_setup, lang_teardown },
     { "lang/query/group_classifier_membership_fallback", test_query_group_classifier_membership_fallback, lang_setup, lang_teardown },
     { "lang/env/write_index_lifecycle", test_env_write_index_lifecycle, lang_setup, lang_teardown },
-    { "lang/env/write_index_flags_capacity", test_env_write_index_flags_and_capacity, lang_setup, lang_teardown },
+    { "lang/env/write_index_flags_growth", test_env_write_index_flags_and_growth, lang_setup, lang_teardown },
+    { "lang/env/cells_model", test_env_cells_model, lang_setup, lang_teardown },
+    { "lang/env/cells_deleted_names", test_env_cells_deleted_names, lang_setup, lang_teardown },
+    { "lang/env/cells_sparse_ids", test_env_cells_sparse_ids, lang_setup, lang_teardown },
+    { "lang/env/cells_readers", test_env_cells_readers, lang_setup, lang_teardown },
     { "lang/env/scope_private_slots", test_env_scope_private_slots, lang_setup, lang_teardown },
     { "lang/local_mutation_fast_paths", test_local_mutation_fast_paths, lang_setup, lang_teardown },
     { "lang/local_mutation_walker_fixture", test_local_mutation_walker_fixture, lang_setup, lang_teardown },
@@ -17240,6 +19389,7 @@ const test_entry_t lang_entries[] = {
     { "lang/env/scope_frame_grows", test_env_scope_frame_grows, lang_setup, lang_teardown },
     { "lang/query/wide_table_over_64_cols", test_query_wide_table_over_64_cols, lang_setup, lang_teardown },
     { "lang/fn_unary", test_fn_unary, lang_setup, lang_teardown },
+    { "lang/fn_copy_own_sym", test_fn_copy_own_sym, lang_setup, lang_teardown },
     { "lang/fn_binary", test_fn_binary, lang_setup, lang_teardown },
     { "lang/fn_vary", test_fn_vary, lang_setup, lang_teardown },
     { "lang/lex/i64", test_lex_i64, lang_setup, lang_teardown },
@@ -17262,6 +19412,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/set", test_eval_set, lang_setup, lang_teardown },
     { "lang/eval/symbol_head_applies", test_eval_symbol_head_applies, lang_setup, lang_teardown },
     { "lang/eval/literal_fallback_preserves_boxed_data", test_eval_literal_fallback_preserves_boxed_data, lang_setup, lang_teardown },
+    { "lang/eval/literal_fallback_name_holding_symbol", test_eval_literal_fallback_name_holding_symbol, lang_setup, lang_teardown },
     { "lang/eval/if_true", test_eval_if_true, lang_setup, lang_teardown },
     { "lang/eval/if_false", test_eval_if_false, lang_setup, lang_teardown },
     { "lang/eval/let", test_eval_let, lang_setup, lang_teardown },
@@ -17283,8 +19434,15 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/first_last", test_eval_first_last, lang_setup, lang_teardown },
     { "lang/eval/map_typed_domains_nulls", test_map_typed_domains_and_nulls, lang_setup, lang_teardown },
     { "lang/eval/map", test_eval_map, lang_setup, lang_teardown },
+    { "lang/eval/map_whole_vector", test_map_whole_vector, lang_setup, lang_teardown },
     { "lang/eval/pmap", test_eval_pmap, lang_setup, lang_teardown },
+    { "lang/eval/builtin_by_own_object", test_builtin_by_own_object, lang_setup, lang_teardown },
+    { "lang/eval/native_takes_whole", test_native_takes_whole, lang_setup, lang_teardown },
     { "lang/eval/pmap_parallel", test_pmap_parallel, lang_setup, lang_teardown },
+    { "lang/eval/pmap_embedder_fn", test_pmap_embedder_fn, lang_setup, lang_teardown },
+    { "lang/eval/pmap_error_once", test_pmap_error_once, lang_setup, lang_teardown },
+    { "lang/eval/inplace_write_fail", test_inplace_write_fail, lang_setup, lang_teardown },
+    { "lang/sym/narrow_write_fail", test_sym_narrow_write_fail, lang_setup, lang_teardown },
     { "lang/eval/pmap_proof_identity", test_pmap_proof_identity, lang_setup, lang_teardown },
     { "lang/eval/pmap_probe_clock", test_pmap_probe_clock, lang_setup, lang_teardown },
     { "lang/eval/pmap_cheap_after_dispatch", test_pmap_cheap_after_dispatch, lang_setup, lang_teardown },
@@ -17308,6 +19466,8 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/guid_cancel", test_eval_guid_cancel, lang_setup, lang_teardown },
     { "lang/eval/temporal_int_slice", test_eval_temporal_int_slice, lang_setup, lang_teardown },
     { "lang/eval/temporal_int_route", test_eval_temporal_int_route, lang_setup, lang_teardown },
+    { "lang/eval/date_time_route", test_eval_date_time_route, lang_setup, lang_teardown },
+    { "lang/eval/select_date_time_route", test_eval_select_date_time_route, lang_setup, lang_teardown },
     { "lang/eval/except", test_eval_except, lang_setup, lang_teardown },
     { "lang/eval/union", test_eval_union, lang_setup, lang_teardown },
     { "lang/eval/sect", test_eval_sect, lang_setup, lang_teardown },
@@ -17332,7 +19492,20 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/select_or_eq_as_in", test_eval_select_or_eq_as_in, lang_setup, lang_teardown },
     { "lang/eval/select_temporal_mod_dag_admission", test_eval_select_temporal_mod_dag_admission, lang_setup, lang_teardown },
     { "lang/eval/select_temporal_int_dag_admission", test_eval_select_temporal_int_dag_admission, lang_setup, lang_teardown },
+    { "lang/eval/select_temporal_diff_admission", test_eval_select_temporal_diff_admission, lang_setup, lang_teardown },
+    { "lang/eval/select_partition_key_temporal_int", test_eval_select_partition_key_temporal_int, lang_setup, lang_teardown },
     { "lang/eval/empty_probe_error_ownership", test_eval_empty_probe_error_ownership, lang_setup, lang_teardown },
+    { "lang/substr/float_bounds_out_of_range", test_substr_float_bounds_out_of_range, lang_setup, lang_teardown },
+    { "lang/eval/empty_select_builtin_sweep", test_eval_empty_select_builtin_sweep, lang_setup, lang_teardown },
+    { "lang/eval/empty_quiet_vs_run", test_eval_empty_quiet_vs_run, lang_setup, lang_teardown },
+    { "lang/eval/empty_query_returns", test_eval_empty_query_returns, lang_setup, lang_teardown },
+    { "lang/eval/empty_if_builtin_sweep", test_eval_empty_if_builtin_sweep, lang_setup, lang_teardown },
+    { "lang/eval/empty_if_arm_builtin_sweep", test_eval_empty_if_arm_builtin_sweep, lang_setup, lang_teardown },
+    { "lang/eval/empty_vector_builtin_type_sweep", test_eval_empty_vector_builtin_type_sweep, lang_setup, lang_teardown },
+    { "lang/eval/empty_update_builtin_sweep", test_eval_empty_update_builtin_sweep, lang_setup, lang_teardown },
+    { "lang/eval/in_by_where_runs", test_eval_in_by_where_runs, lang_setup, lang_teardown },
+    { "lang/eval/refold_deferred_cancel", test_eval_refold_deferred_cancel, lang_setup, lang_teardown },
+    { "lang/eval/empty_count_delete_builtin_sweep", test_eval_empty_count_delete_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_i64", test_eval_select_where_in_i64, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_mixed_numeric", test_eval_select_where_in_mixed_numeric, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_nulls", test_eval_select_where_in_nulls, lang_setup, lang_teardown },
@@ -17404,6 +19577,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/insert_parted_e2e", test_eval_insert_parted_e2e, lang_setup, lang_teardown },
     { "lang/eval/if_workers_same", test_eval_if_workers_same, lang_setup, lang_teardown },
     { "lang/eval/select_parted_stats", test_eval_select_parted_stats, lang_setup, lang_teardown },
+    { "lang/eval/hoisted_do_parted_prune", test_eval_hoisted_do_parted_prune, lang_setup, lang_teardown },
     { "lang/eval/select_parted_stats_absent", test_eval_select_parted_stats_absent, lang_setup, lang_teardown },
     { "lang/eval/part_skip_keyless", test_eval_part_skip_keyless, lang_setup, lang_teardown },
     { "lang/eval/part_skip_count_select", test_eval_part_skip_count_select, lang_setup, lang_teardown },
@@ -17595,6 +19769,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/vary_materializes_op_calln", test_eval_vary_materializes_op_calln, lang_setup, lang_teardown },
     { "lang/eval/vary_materializes_op_callf", test_eval_vary_materializes_op_callf, lang_setup, lang_teardown },
     { "lang/eval/vary_materializes_interpreter", test_eval_vary_materializes_interpreter, lang_setup, lang_teardown },
+    { "lang/eval/vary_lower_unary_place", test_eval_vary_lower_unary_place, lang_setup, lang_teardown },
     { "lang/eval/vm_callf_lambda", test_eval_vm_callf_lambda, lang_setup, lang_teardown },
     { "lang/sort/sym_narrow", test_eval_sort_sym_narrow, lang_setup, lang_teardown },
     { "lang/eval/table_list_nested_vec", test_eval_table_list_nested_vec, lang_setup, lang_teardown },
@@ -17727,7 +19902,7 @@ const test_entry_t lang_entries[] = {
     { "lang/temporal/extract_time_atom",        test_temporal_extract_time_atom,        lang_setup, lang_teardown },
     { "lang/temporal/extract_time_vector",      test_temporal_extract_time_vector,      lang_setup, lang_teardown },
     { "lang/temporal/wall_clock",               test_temporal_wall_clock,          lang_setup, lang_teardown },
-    { "lang/temporal/clock_global",             test_temporal_clock_global,             lang_setup, lang_teardown },
+    { "lang/temporal/no_clock_forms",           test_temporal_no_clock_forms,           lang_setup, lang_teardown },
     { "lang/temporal/truncate_date_time_atoms", test_temporal_truncate_date_time_atoms, lang_setup, lang_teardown },
     { "lang/temporal/date_trunc_date_time_col", test_temporal_date_trunc_date_time_col, lang_setup, lang_teardown },
     { "lang/temporal/date_trunc_subday",        test_temporal_date_trunc_subday,        lang_setup, lang_teardown },

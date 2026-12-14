@@ -1,0 +1,42 @@
+;; #1973: a name bound to a value answers in a select as the same value
+;; written there and as the same value computed by a call (which the
+;; planner does not lower).  The other items of the issue are pinned in
+;; name_bound_text_arith_1973, name_bound_str_null_1973, name_bound_xbar_1973
+;; and str_column_sym_cmp_1973.
+(set t (table [s k n] (list (list "Hello World" "hello there" "other") ['a 'b 'a] [1 2 3])))
+(set sy 'a)
+
+;; the issue's query is pinned in name_bound_text_arith_1973; its call
+;; form gives the same type error
+(at (try (select {r: (+ n (at ["a" "b"] 0)) from: t}) (fn [e] e)) 'msg) -- "cannot add i64 and str"
+
+;; a STR column against a name bound to a symbol: the call form's type error
+(at (try (select {r: (== s sy) from: t}) (fn [e] e)) 'msg) -- "=: incomparable operand types, got str and sym"
+(at (try (select {r: (== s (at ['a 'b] 0)) from: t}) (fn [e] e)) 'msg) -- "=: incomparable operand types, got str and sym"
+(at (try (select {r: (!= sy s) from: t}) (fn [e] e)) 'msg) -- "<>: incomparable operand types, got sym and str"
+(select {from: t where: (== s sy)}) !- type
+(select {c: (count n) by: (== s sy) from: t}) !- type
+(update {r: (== s sy) from: t}) !- type
+
+;; a constant expression over names, written, or computed by a call: one
+;; value per source row, without by: and under where:
+(set x1 5) (set x2 7) (set f5 (fn [] 5)) (set inc (fn [x] (+ x 1))) (set D {a: 5}) (set L (list 5 6))
+(at (select {r: (+ x1 x2) from: t}) 'r) -- [12 12 12]
+(at (select {r: (+ 5 7) from: t}) 'r) -- [12 12 12]
+(at (select {r: (+ x1 (at [7] 0)) from: t}) 'r) -- [12 12 12]
+(at (select {r: (+ (at [5] 0) 7) from: t}) 'r) -- [12 12 12]
+(at (select {r: (+ x1 (f5)) from: t}) 'r) -- [10 10 10]
+(at (select {r: (inc x1) from: t}) 'r) -- [6 6 6]
+(at (select {r: (inc 5) from: t}) 'r) -- [6 6 6]
+(at (select {r: (at D 'a) from: t}) 'r) -- [5 5 5]
+(at (select {r: (at L 0) from: t}) 'r) -- [5 5 5]
+(at (select {r: (do 1 x1) from: t}) 'r) -- [5 5 5]
+(at (select {r: x1 from: t}) 'r) -- [5 5 5]
+(at (select {r: (* x1 x1) from: t}) 'r) -- [25 25 25]
+(at (select {r: (== x1 5) from: t}) 'r) -- [true true true]
+(at (select {r: (if (> x1 1) 1 2) from: t}) 'r) -- [1 1 1]
+(at (select {r: (if (> 5 1) 1 2) from: t}) 'r) -- [1 1 1]
+(at (select {r: (+ x1 1) from: t where: (> n 1)}) 'r) -- [6 6]
+(at (select {r: (+ 5 1) from: t where: (> n 1)}) 'r) -- [6 6]
+((fn [y] (at (select {r: (+ y 1) from: t}) 'r)) 5) -- [6 6 6]
+((fn [] (let y 5) (at (select {r: (+ y 1) from: t}) 'r))) -- [6 6 6]

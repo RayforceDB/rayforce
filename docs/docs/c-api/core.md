@@ -80,6 +80,33 @@ int main(int argc, char** argv) {
 }
 ```
 
+#### One evaluating thread
+
+One thread evaluates in a runtime at a time. Evaluating is `ray_eval_str`, `ray_select` and the like, and also whatever runs Rayfall code for a caller:
+
+- `ray_poll_run` and `ray_poll_run_for`, which serve requests, hooks and timers;
+- `ray_poll_destroy`, `ray_ipc_close`, and `ray_runtime_destroy` with a poll still attached, which run close hooks;
+- `ray_ipc_connect` and a sync send (`ray_ipc_send`), which evaluate what the server sends meanwhile, and the close hook if the connection ends;
+- any send of a lazy value, sync or async, which is evaluated first.
+
+The engine's own worker threads are its affair. Another thread may stop an evaluation with `ray_request_interrupt`.
+
+A process may serve IPC on one thread while another waits on a sync send only because the waiting thread does not evaluate meanwhile. The server it waits for must therefore send it nothing but the reply, no `.ipc.on.close` hook may be set (it would run on the waiting thread if the connection ended), the value sent must be materialised, and the two threads must use different polls. An interrupt requested during the wait is the waiting send's, which forwards it to its server; a client's cancel of a served request stops only that request.
+
+#### What ends with the runtime
+
+What a runtime gave out is valid until `ray_runtime_destroy`. Release everything before calling it. Afterwards the following are invalid, whatever their reference counts and whichever thread made or holds them, a copy kept in static or thread-local storage included:
+
+- every `ray_t*`, owned or borrowed: values, results of `ray_fmt`, error objects, tables mapped from disk, and what `ray_sym_str` and `ray_env_get` answer. No function may be given one, `ray_retain`, `ray_release`, `ray_free` and `ray_error_free` included;
+- every pointer borrowed from one, by `ray_data`, `ray_data_slice_path`, `ray_vec_get`, `ray_str_ptr`, `ray_str_vec_get`, `ray_err_msg` or `ray_sym_vec_domain`;
+- buffers of `ray_alloc_raw`, `ray_calloc_raw` and `ray_realloc_raw`, which may not be given to `ray_free_raw` or `ray_realloc_raw` either;
+- the array of `ray_sym_strings_borrow`;
+- symbol ids, unless the next runtime is created from this one's symbol table, saved with `ray_sym_save` (`ray_runtime_create_with_sym`): the saved ids are kept then.
+
+A poll, and the connection handles that live in it, inbound or outbound, end earlier: detach it with `ray_runtime_set_poll(NULL)` and destroy it with `ray_poll_destroy` before destroying the runtime. A poll still attached when `ray_runtime_destroy` is called is emptied by that call: its connections and listeners are closed, which runs the close hooks, and its timers and multicast subscriptions are dropped. `ray_poll_destroy` may then follow. In both calls, a connection that a close hook opens meanwhile is closed too, without a close hook of its own. A poll detached but not destroyed is not known to the runtime: destroy it before.
+
+Still valid afterwards are the static `RAY_NULL_OBJ` and `RAY_OOM_OBJ`, the static texts of `ray_err_code`, `ray_err_code_str`, `ray_error_usage`, `ray_version_string` and `ray_git_commit`, and `ray_error_msg` under its own rule (until the next error on the thread, or `ray_error_clear`). A callback given to `ray_progress_set_callback` stays registered, in the next runtime too, until it is replaced: keep its `user` valid as long. Append-only logs (`ray_aof_*`) do not depend on a runtime.
+
 #### Processes and `fork()`
 
 A child that an embedding process `fork()`s and that runs Rayforce code must `exec` a fresh program, which then calls `ray_runtime_create` itself.  Calling `ray_runtime_create` in the forked copy does not give it an allocator of its own: the copy keeps the parent's heaps.  Memory that has spilled to files is not inherited by a forked child at all, so a forked copy that reaches it faults.  See [the memory guide on spilling](../guides/memory.md#8-total-ram-and-out-of-core-spill).
@@ -331,7 +358,7 @@ ray_t* ray_vec_append_raw(ray_t* vec, const void* src, int64_t count);
 ray_t* ray_vec_insert_at(ray_t* vec, int64_t idx, const void* elem);
 ```
 
-These are growing writes too: a successful operation, on a slice or a whole vector, consumes one input reference, and on a failure the caller still owns the original input. Keep its pointer until success, and free a returned owned error with `ray_error_free`. Raw append of zero elements remains an identity/no-op and permits a NULL source; raw callers remain responsible for their existing null-hint obligations.
+These are growing writes too: a successful operation, on a slice or a whole vector, consumes one input reference, and on a failure the caller still owns the original input. Keep its pointer until success, and free a returned owned error with `ray_error_free`. Raw append of zero elements remains an identity/no-op and permits a NULL source. `ray_vec_append_raw` copies the cells verbatim, and a null sentinel among them (`0Nl` for I64, NaN for F64 and so on) is a null from then on: the vector's null flag is raised when one is copied in, as `ray_vec_from_raw` does, so the caller need not raise it. The scan this needs costs about 1.4 instructions per 8-byte cell.
 
 ### ray_vec_set
 

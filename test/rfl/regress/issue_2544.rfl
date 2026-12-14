@@ -1,0 +1,22 @@
+;; #2544: a dotted head below a let of the query's own do calls the member
+;; the let's dict holds, as the direct call does, in a select and an update.
+;; A member holding a symbol is called as the function the symbol names.
+(set mul (fn [a b] (* a b)))
+(set D {Madd: mul})
+(set L (dict ['Madd] (list mul)))
+(set t (table [v g] (list [1 2 3 4] [1 1 2 2])))
+(do (let ns D) (ns.Madd [1 2 3 4] 2)) -- [2 4 6 8]
+(at (select {r: (do (let ns D) (ns.Madd v 2)) from: t}) 'r) -- [2 4 6 8]
+(at (update {r: (do (let ns D) (ns.Madd v 2)) from: t}) 'r) -- [2 4 6 8]
+(at (select {r: (do (let ns L) (ns.Madd v 2)) from: t}) 'r) -- [2 4 6 8]
+(at (select {r: (do (let ns D) (+ 1 (ns.Madd v 2))) from: t}) 'r) -- [3 5 7 9]
+(at (select {r: (do (let ns D) (ns.Madd v 2)) from: t where: (> v 1)}) 'r) -- [4 6 8]
+(at (select {r: (do (let ns D) (ns.Madd v 2)) from: t by: g}) 'r) -- (list [2 4] [6 8])
+;; a global of the same name is not read
+(set ns {Madd: (fn [a b] 0)})
+(at (select {r: (do (let ns D) (ns.Madd v 2)) from: t}) 'r) -- [2 4 6 8]
+(at (update {r: (do (let ns D) (ns.Madd v 2)) from: t}) 'r) -- [2 4 6 8]
+(at (select {r: ((fn [z] (let ns D) (ns.Madd z 2)) v) from: t}) 'r) -- [2 4 6 8]
+;; a member the dict does not hold is undefined, as in the direct call
+(at (select {r: (do (let ns D) (ns.Nope v 2)) from: t}) 'r) !- name
+(do (let ns D) (ns.Nope [1 2 3 4] 2)) !- name

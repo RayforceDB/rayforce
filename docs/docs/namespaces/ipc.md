@@ -24,6 +24,8 @@ Connect to a Rayforce server (`./rayforce -p <port>`) and exchange messages. A c
 
 Signature: `(.ipc.open "host:port")` or `(.ipc.open "host:port:user:password")`, with an optional second argument: a connect timeout in milliseconds, `(.ipc.open "host:port" 2000)`, or an options dict, `(.ipc.open "host:port" (dict [timeout keepalive] [2000 30000]))`.
 
+An IPv6 address is written in brackets: `"[::1]:5000"`, `"[::1]:5000:user:password"`. A host name is resolved to IPv6 and IPv4 addresses alike.
+
 In `host:port:user:password` the user ends at its `:` and holds none; the password is the rest of the string, `:` included (`"h:5000:u:p:w"` sends `p:w`), and other punctuation stays as written. Each is at most 127 bytes, and `user:password` together at most 254 bytes, the most the handshake carries (a 127-byte user with a 127-byte password is a `domain` error, `credentials too long`).
 
 Returns: an `i64` handle. Negative handles never escape — errors are surfaced as Rayfall error objects:
@@ -47,7 +49,7 @@ Options dict keys (all optional; keys must be symbols):
 
 **Dead-peer detection.** A peer can become unreachable without closing the socket: a suspended host, a NAT or firewall that silently drops the flow, or a machine that loses power. No reset ever arrives. Without detection the handle stays open forever, and `.ipc.on.close` never fires. To prevent that, outbound connections enable TCP keepalive: after half the budget of silence the kernel starts probing, and it declares the peer dead about one budget after the peer last sent anything. The connection is then torn down like any other failure: a pending `.ipc.send` returns `io` and `.ipc.on.close` fires. A peer that is alive answers the probes from its kernel, even while it is busy evaluating, so a long query is never cut off.
 
-Keepalive only probes while none of our data is waiting for acknowledgement. Passing an explicit `keepalive` budget also bounds how long sent data may stay unacknowledged (`TCP_USER_TIMEOUT` on Linux), which catches a peer that vanishes mid-request. The cost is that a live peer which stops **reading** for that long also counts as dead: a large request to a server busy with something else, for example. The default does not set this bound. In that case a peer that vanishes with our data in flight is dropped by the operating system's retransmission limit, which is about 15 minutes on Linux. The budget is applied in whole seconds for the probe schedule. Platforms without these socket options skip them.
+Keepalive only probes while none of our data is waiting for acknowledgement. Passing an explicit `keepalive` budget also bounds how long sent data may stay unacknowledged (`TCP_USER_TIMEOUT` on Linux), which catches a peer that vanishes mid-request. The cost is that a live peer which stops **reading** for that long also counts as dead: a large request to a server busy with something else, for example. The default does not set this bound. In that case a peer that vanishes with our data in flight is dropped by the operating system's retransmission limit, which is about 15 minutes on Linux. The budget is applied in whole seconds for the probe schedule. The wait before the first probe and the interval between probes are each capped at 32767 seconds (about 9 hours), the largest value Linux accepts. A budget above 65,534,000 ms (about 18 hours) therefore starts probing after 32767 seconds, and the peer is declared dead before the full budget has passed. Platforms without these socket options skip them.
 
 The handshake exchanges a 2-byte `{wire_version, auth_flag}` greeting. A wire-version mismatch closes the connection before any payload is exchanged; the server first replies with its own version, so `.ipc.open` raises `io` with `wire version mismatch`. The second byte also carries the transport capability each side offers; see [Transports](../storage/ipc.md#transports) for how a connection then moves off TCP, and `(.ipc.handle h)` to see where it landed.
 
@@ -144,7 +146,7 @@ Returns the null object on a successful local send. Errors: `type` (`h` not an `
 
 ## `.ipc.close` { #ipc-close }
 
-Signature: `(.ipc.close h)`. Closes the connection for the handle — either an outbound handle from `.ipc.open` or an inbound one a server-side hook received (a server can kick a client). Closing an inbound connection fires `.ipc.on.close` as usual. Returns the null object.
+Signature: `(.ipc.close h)`. Closes the connection for the handle — either an outbound handle from `.ipc.open` or an inbound one a server-side hook received (a server can kick a client). Closing an inbound connection fires `.ipc.on.close` as usual. Returns the null object. A handle that is closed, or is being closed, is left as it is: `.ipc.close` of one does nothing, so a close hook may close its own handle or any other, and the hook runs once for each connection. While its close hook runs, a handle still answers `(.ipc.handle h)`, and `.ipc.post` and `.ipc.send` on it work while the peer is there, over TCP and over shared memory alike. In the hook of a connection that ends over what the peer did (it closed, or its queue was full), `.ipc.post` raises `io` instead of waiting for the peer to read.
 
 ```text
 (.ipc.close h)

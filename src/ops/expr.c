@@ -104,7 +104,6 @@ static bool atom_to_numeric(ray_t* atom, double* out_f, int64_t* out_i, bool* ou
             *out_is_f64 = true;
             return true;
         case -RAY_I64:
-        case -RAY_SYM:
         case -RAY_DATE:
         case -RAY_TIME:
         case -RAY_TIMESTAMP:
@@ -1729,6 +1728,55 @@ static void expr_xbar_guards(ray_graph_t* g, ray_op_t* root, ray_expr_t* out,
     }
 }
 
+/* DATE or TIMESTAMP +/- TIME by its operands' planned types: the pair
+ * dag_temporal_time_arith (src/ops/query.c) plants as one + or - node.  No
+ * fused instruction computes it (a DATE sum is exact, the null outside the
+ * TIMESTAMP range), so the fused compiler leaves such a node to
+ * exec_elementwise_binary, which runs the builtin's typed pass. */
+static bool ew_date_time_pair(uint16_t opcode, int8_t lt, int8_t rt) {
+    if (opcode != OP_ADD && opcode != OP_SUB) return false;
+    if ((lt == RAY_DATE || lt == RAY_TIMESTAMP) && rt == RAY_TIME) return true;
+    return opcode == OP_ADD && lt == RAY_TIME && (rt == RAY_DATE || rt == RAY_TIMESTAMP);
+}
+
+/* A constant operand as an atom of its planned temporal type t (a constant
+ * payload may be held in another integer width); a vector is itself. */
+static ray_t* ew_temporal_atom(ray_t* x, int8_t t, ray_t* buf) {
+    if (!ray_is_atom(x)) return x;
+    int64_t v;
+    switch (x->type) {
+    case -RAY_I32: case -RAY_DATE: case -RAY_TIME:
+        v = x->i32 == NULL_I32 ? NULL_I64 : x->i32; break;
+    default: v = x->i64; break;
+    }
+    memset(buf, 0, sizeof *buf);
+    buf->type = (int8_t)-t;
+    if (t == RAY_TIMESTAMP) buf->i64 = v;
+    else buf->i32 = v == NULL_I64 ? NULL_I32 : (int32_t)v;
+    return buf;
+}
+
+/* Is node `id` an operand of + - * / % div pow, the verbs that read a value
+ * as a number?  Asked only of a symbol register read as a value (a column
+ * not consumed solely by comparisons, or a symbol constant): arithmetic on
+ * it raises the builtin's type error in the executor
+ * (exec_binary_odd_operands), where a fused lane would add the symbols'
+ * ids (#2110). */
+__attribute__((noinline, cold))
+static bool expr_sym_arith_reader(ray_graph_t* g, uint32_t id, uint32_t nc) {
+    for (uint32_t k = 0; k < nc; k++) {
+        const ray_op_t* n = &g->nodes[k];
+        if (n->arity < 2 || (n->in_id[0] != id && n->in_id[1] != id)) continue;
+        switch (n->opcode) {
+            case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
+            case OP_MOD: case OP_IDIV: case OP_POW:
+                return true;
+            default: break;
+        }
+    }
+    return false;
+}
+
 /* Compile expression DAG into flat instruction array.
  * Returns true on success. Only compiles element-wise subtrees. */
 bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, ray_t** err) {
@@ -1814,6 +1862,10 @@ bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, r
             int8_t type = n->out_type;
             if (RAY_IS_PARTED(type)) type = (int8_t)RAY_PARTED_BASETYPE(type);
             if (type == RAY_TIMESPAN) EXPR_BAIL(EXPR_BAIL_ROOT);
+            if (n->arity == 2 && n->in_id[0] < nc && n->in_id[1] < nc &&
+                ew_date_time_pair(n->opcode, g->nodes[n->in_id[0]].out_type,
+                                  g->nodes[n->in_id[1]].out_type))
+                EXPR_BAIL(EXPR_BAIL_ROOT);
             bool cmp = n->arity == 2 && n->opcode >= OP_EQ && n->opcode <= OP_GE;
             bool eqne = n->arity == 2 && (n->opcode == OP_EQ || n->opcode == OP_NE);
             for (int i = 0; i < n->arity; i++) {
@@ -1952,9 +2004,14 @@ bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, r
                 }
                 /* Nullable SYM read as a value is out of scope: sym ids are
                  * indistinguishable from the null sentinel (id 0) in raw
-                 * integer lanes. */
+                 * integer lanes.  Arithmetic on a SYM column is the
+                 * executor's type error, never a lane of ids (#2110). */
                 if (col_nulls && elem == RAY_SYM)
                     EXPR_BAIL(EXPR_BAIL_NULLS);
+                /* need_proof: not read only by comparisons */
+                if (RAY_UNLIKELY(elem == RAY_SYM) && need_proof &&
+                    expr_sym_arith_reader(g, node->id, nc))
+                    EXPR_BAIL(EXPR_BAIL_ROOT);
                 /* Past every gate.  A source whose plain vector is ready
                  * (generation 0, or a published materialization) keeps
                  * today's capture; a generation-2 single-file source is
@@ -2034,6 +2091,12 @@ bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, r
                      * enables fused evaluation of SYM column comparisons
                      * (e.g. id2 = 'id080' compiles to integer EQ). */
                     if (ext->literal->type == -RAY_STR) {
+                        /* the id of the symbol of its text, which only a
+                         * comparison with a symbol may read (#1936); to an
+                         * arithmetic reader it is whatever the intern table
+                         * holds, if anything (#2085) */
+                        if (node->id >= nc || !sym_cmp_safe[node->id])
+                            EXPR_BAIL(EXPR_BAIL_CONST);
                         const char* s = ray_str_ptr(ext->literal);
                         size_t slen = ray_str_len(ext->literal);
                         int64_t sid = ray_sym_find(s, slen);
@@ -2043,6 +2106,15 @@ bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, r
                         if (sid < 0) { const_unres[r] = true; sid = -1; }
                         ci = sid;
                         cf = (double)sid;
+                        is_f64 = false;
+                    } else if (ext->literal->type == -RAY_SYM) {
+                        /* its id, which a comparison reads; arithmetic on
+                         * a symbol is the executor's type error (#2110) */
+                        if (!(node->id < nc && sym_cmp_safe[node->id]) &&
+                            expr_sym_arith_reader(g, node->id, nc))
+                            EXPR_BAIL(EXPR_BAIL_CONST);
+                        ci = ext->literal->i64;
+                        cf = (double)ci;
                         is_f64 = false;
                     } else {
                         EXPR_BAIL(EXPR_BAIL_CONST);
@@ -2267,7 +2339,7 @@ bool expr_compile(ray_graph_t* g, ray_t* tbl, ray_op_t* root, ray_expr_t* out, r
                     .u8_mod_zero = (op == OP_MOD && ot == RAY_I64 &&
                                     op_child(g, node, 1) &&
                                     op_child(g, node, 1)->out_type == RAY_U8),
-                    .xbar = (op == OP_MOD && (node->flags & OP_FLAG_XBAR)),
+                    .xbar = ((op == OP_MOD || op == OP_DIV) && (node->flags & OP_FLAG_XBAR)),
                 };
                 /* An xbar by a constant that is neither zero nor null (the
                  * lane's null: NaN, NULL_I64) has no row to raise on. */
@@ -2515,7 +2587,8 @@ static void expr_load_f64(double* dst, const void* data, int8_t col_type,
  * AND/OR on I64-dst: task derivation forces BOOL dst for AND/OR since Task 6,
  *   so these I64-dst cases are unreachable for null_aware programs; left plain.
  *
- * xbar (the OP_MOD of an xbar, I64 or F64 lanes, #1355): the zero-divisor
+ * xbar (the OP_MOD of an xbar, I64 or F64 lanes, #1355; a float xbar's
+ * OP_DIV, #2744): the zero-divisor
  * and null branches, taken anyway, also set *bad on a zero or null divisor
  * (expr_xbar_bad_kept then decides the error).  Untouched otherwise.
  */
@@ -2566,7 +2639,16 @@ static void expr_exec_binary(uint8_t opcode, uint8_t null_aware, uint8_t u8_mod_
             case OP_ADD: for (int64_t j = 0; j < n; j++) d[j] = ray_f64_fin(a[j] + b[j]); break;
             case OP_SUB: for (int64_t j = 0; j < n; j++) d[j] = ray_f64_fin(a[j] - b[j]); break;
             case OP_MUL: for (int64_t j = 0; j < n; j++) d[j] = ray_f64_fin(a[j] * b[j]); break;
-            case OP_DIV: for (int64_t j = 0; j < n; j++) d[j] = b[j] != 0.0 ? ray_f64_fin(a[j] / b[j]) : NULL_F64; break;
+            case OP_DIV:
+                for (int64_t j = 0; j < n; j++) d[j] = b[j] != 0.0 ? ray_f64_fin(a[j] / b[j]) : NULL_F64;
+                /* a float xbar's division (#2744): its divisor test, as the
+                 * modulo's */
+                if (xbar) {
+                    int nb = 0;
+                    for (int64_t j = 0; j < n; j++) nb |= (b[j] == 0.0) | (b[j] != b[j]);
+                    *bad = nb;
+                }
+                break;
             case OP_IDIV: for (int64_t j = 0; j < n; j++) d[j] = b[j] != 0.0 ? ray_f64_fin(floor(a[j] / b[j])) : NULL_F64; break;
             case OP_MOD:
                 for (int64_t j = 0; j < n; j++) d[j] = b[j] != 0.0 ? ray_f64_fin(ray_fmod_floor(a[j], b[j])) : NULL_F64;
@@ -4847,6 +4929,26 @@ static bool ew_unary_math_type_admitted(uint16_t opcode, int8_t t) {
 
 ray_t* exec_elementwise_unary(ray_graph_t* g, ray_op_t* op, ray_t* input) {
     if (input && !RAY_IS_ERR(input) && (ray_has_timespan(input) || op->out_type == RAY_TIMESPAN)) {
+        /* The CAST of a lowered TIMESTAMP - TIMESTAMP (dag_temporal_diff,
+         * #1989) reads the subtraction's own vector: a TIMESPAN from
+         * ray_timespan_binary, or an I64 from the integer kernel beside a
+         * literal.  The cast copies its 8-byte values, carries its nulls and
+         * marks a NULL_I64 cell null (cast_vec_numeric); the vector does that
+         * in place when nothing else holds it, so the output peaks at one
+         * column, as the builtin's does.  A shared vector, a slice, or one
+         * with an index or a link is copied as before. */
+        if (op->opcode == OP_CAST && (op->flags & OP_FLAG_TEMPORAL_INT) &&
+            (input->type == RAY_TIMESPAN || input->type == RAY_I64) &&
+            ray_is_vec(input) && input->rc == 1 &&
+            !(input->attrs & (RAY_ATTR_SLICE | RAY_ATTR_HAS_INDEX | RAY_ATTR_HAS_LINK))) {
+            input->type = RAY_TIMESPAN;
+            input->attrs &= (uint8_t)~RAY_ATTR_SORTED;
+            const int64_t* d = (const int64_t*)ray_data(input);
+            for (int64_t i = 0; i < input->len; i++)
+                if (d[i] == NULL_I64) { input->attrs |= RAY_ATTR_HAS_NULLS; break; }
+            ray_retain(input);
+            return input;
+        }
         if (op->opcode == OP_CAST) {
             const char* name = ray_type_name(op->out_type);
             ray_t* target = ray_sym(ray_sym_intern(name, strlen(name)));
@@ -5409,6 +5511,13 @@ ray_t* exec_elementwise_unary(ray_graph_t* g, ray_op_t* op, ray_t* input) {
                 }
             }
         }
+    } else {
+        /* No kernel for this input: the result was never written.  A value
+         * of a type the node was not planned for (a text column where a
+         * number was planned) raises as the builtin does. */
+        ray_release(result);
+        return ray_error("type", "%s: expects a numeric argument, got %s",
+                         ray_opcode_name(op->opcode), ray_type_name(input->type));
     }
 
     /* Propagate null bitmap from input to result.  OP_ISNULL never reaches
@@ -6409,11 +6518,51 @@ static void par_binary_fn(void* ctx, uint32_t worker_id, int64_t start, int64_t 
     }
 }
 
+/* A vector operand of no numeric type: a symbol column is read for
+ * comparisons (its ids against a resolved symbol), but arithmetic on it has
+ * no meaning, so it raises the builtin's error word for word (arith.c).  The
+ * planner declines it outside an if arm; inside one it plans the arm, which
+ * may never be taken, and the arm raises here when it runs (#2110).  Any
+ * other type is unsupported.  NULL when the operands are fine. */
+__attribute__((noinline, cold))
+static ray_t* exec_binary_odd_operands(ray_op_t* op, ray_t* lhs, ray_t* rhs,
+                                       bool l_ok, bool r_ok) {
+    bool l_sym = !l_ok && (RAY_IS_SYM(lhs->type) || lhs->type == -RAY_SYM);
+    bool r_sym = !r_ok && (RAY_IS_SYM(rhs->type) || rhs->type == -RAY_SYM);
+    if (!(l_ok || l_sym) || !(r_ok || r_sym))
+        return ray_error("type", "expr eval: unsupported column type in binary op, got %s and %s",
+                         ray_type_name(lhs->type), ray_type_name(rhs->type));
+    const char* verb = NULL;
+    bool by = false;
+    switch (op->opcode) {
+        case OP_ADD:  verb = "add"; break;
+        case OP_SUB:  verb = "subtract"; break;
+        case OP_MUL:  verb = "multiply"; break;
+        case OP_DIV:  verb = "divide"; by = true; break;
+        case OP_MOD:  verb = "mod"; by = true; break;
+        case OP_IDIV: verb = "div"; by = true; break;
+        case OP_POW:  verb = "pow"; break;
+        default: return NULL;
+    }
+    const char* ln = ray_type_name((int8_t)(lhs->type < 0 ? lhs->type : -lhs->type));
+    const char* rn = ray_type_name((int8_t)(rhs->type < 0 ? rhs->type : -rhs->type));
+    if (op->opcode == OP_POW)
+        return ray_error("type", "pow: expects numeric base and exponent, got %s and %s", ln, rn);
+    return ray_error("type", by ? "cannot %s %s by %s" : "cannot %s %s and %s", verb, ln, rn);
+}
+
 ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* rhs) {
     if (!lhs || RAY_IS_ERR(lhs)) return lhs;
     if (!rhs || RAY_IS_ERR(rhs)) return rhs;
     int8_t left_type = g->nodes[op->in_id[0]].out_type;
     int8_t right_type = g->nodes[op->in_id[1]].out_type;
+    if (ew_date_time_pair(op->opcode, left_type, right_type)) {
+        /* a planned DATE or TIMESTAMP +/- TIME (dag_temporal_time_arith):
+         * the builtin's typed pass, a literal side retagged to its type */
+        ray_t la, ra;
+        return ray_date_time_arith(op->opcode, ew_temporal_atom(lhs, left_type, &la),
+                                   ew_temporal_atom(rhs, right_type, &ra));
+    }
     if (ray_has_timespan(lhs) || ray_has_timespan(rhs) ||
         left_type == RAY_TIMESPAN || right_type == RAY_TIMESPAN ||
         (op->opcode == OP_SUB && left_type == right_type &&
@@ -6602,14 +6751,16 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
      * arms, which read the cells at the wrong width and silently
      * mismatched every row. */
     {
-        bool l_ok = l_scalar || (lhs->type >= RAY_BOOL && lhs->type <= RAY_TIMESTAMP)
-                             || RAY_IS_SYM(lhs->type);
-        bool r_ok = r_scalar || (rhs->type >= RAY_BOOL && rhs->type <= RAY_TIMESTAMP)
-                             || RAY_IS_SYM(rhs->type);
-        if (!l_ok || !r_ok) {
-            ray_release(result);
-            return ray_error("type", "expr eval: unsupported column type in binary op, got %s and %s",
-                             ray_type_name(lhs->type), ray_type_name(rhs->type));
+        bool l_ok = l_scalar ? lhs->type != -RAY_SYM
+                             : (lhs->type >= RAY_BOOL && lhs->type <= RAY_TIMESTAMP);
+        bool r_ok = r_scalar ? rhs->type != -RAY_SYM
+                             : (rhs->type >= RAY_BOOL && rhs->type <= RAY_TIMESTAMP);
+        if (RAY_UNLIKELY(!l_ok || !r_ok)) {
+            ray_t* err = exec_binary_odd_operands(op, lhs, rhs, l_ok, r_ok);
+            if (err) {
+                ray_release(result);
+                return err;
+            }
         }
     }
 
@@ -6706,8 +6857,8 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
             ? ray_sym_runtime_domain() : ray_sym_vec_domain(rhs);
         if (cdom != sdom) {
             ray_t* s = ray_sym_domain_str(sdom, r_i64_val);
-            r_i64_val = s ? ray_sym_domain_find(cdom, ray_str_ptr(s),
-                                                ray_str_len(s)) : -1;
+            r_i64_val = s ? ray_sym_domain_find_one(cdom, ray_str_ptr(s),
+                                                    ray_str_len(s)) : -1;
         }
     } else if (!r_scalar && RAY_IS_SYM(rhs->type) && l_scalar &&
                (lhs->type == -RAY_SYM || RAY_IS_SYM(lhs->type))) {
@@ -6716,12 +6867,12 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
             ? ray_sym_runtime_domain() : ray_sym_vec_domain(lhs);
         if (cdom != sdom) {
             ray_t* s = ray_sym_domain_str(sdom, l_i64_val);
-            l_i64_val = s ? ray_sym_domain_find(cdom, ray_str_ptr(s),
-                                                ray_str_len(s)) : -1;
+            l_i64_val = s ? ray_sym_domain_find_one(cdom, ray_str_ptr(s),
+                                                    ray_str_len(s)) : -1;
         }
     }
 
-    /* The OP_MOD of an xbar: a zero or null divisor is the builtin's domain
+    /* The OP_MOD of an xbar (a float's OP_DIV): a zero or null divisor is the builtin's domain
      * error.  A scalar is read once here; a vector is tested by each task
      * over the rows it computed (in cache), and only a bad one asks which
      * rows the xbar's row domain keeps.  This stands in for the

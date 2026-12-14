@@ -1,0 +1,42 @@
+;; A column handed to a helper is the column, whatever the global of its
+;; name holds.  With a global lambda of the column's name, the helper was
+;; not written in place and was read row by row, so (reverse v) read one
+;; cell (#2346).
+
+(set T (table [x f g] (list [5 0Nl 7 1] [1.5 0.0 2.5 9.0] ['a 'b 'a 'b])))
+(set h (fn [v x] (or (>= (reverse v) v) (+ (if (< 2 3) 0Nl x) 7))))
+(set h3 (fn [v x] (+ (if (< 2 3) 0 x) (reverse v))))
+(set h6 (fn [v x] (if (> (count v) 2) (reverse v) x)))
+
+;; the direct call, and the select with no global f
+(h (at T 'f) (at T 'x)) -- [true true false false]
+(at (select {r: (h f x) from: T}) 'r) -- [true true false false]
+
+;; a global lambda named f changes nothing
+(set f (fn [x] x))
+(at (select {r: (h f x) from: T}) 'r) -- [true true false false]
+(at (select {r: (h f x) from: T where: (> x 0)}) 'r) -- [true true false]
+(at (select {r: (h3 f x) from: T}) 'r) -- [9.0 2.5 0.0 1.5]
+(at (select {r: (h6 f x) from: T}) 'r) -- [9.0 2.5 0.0 1.5]
+(at (select {r: ((fn [v x] (+ (if (< 2 3) 0 x) (reverse v))) f x) from: T}) 'r) -- [9.0 2.5 0.0 1.5]
+(at (update {r: (h f x) from: T}) 'r) -- [true true false false]
+(set f (fn [a b] a))
+(at (select {r: (h f x) from: T}) 'r) -- [true true false false]
+
+;; nor one with an effect: it is not called, and nothing runs
+(set N 0)
+(set f (fn [x] (do (set N (+ N 1)) x)))
+(at (select {r: (h f x) from: T}) 'r) -- [true true false false]
+(at (select {r: (h6 f x) from: T where: (> x 0)}) 'r) -- [9.0 2.5 1.5]
+N -- 0
+
+;; as before for a builtin or a value of the name
+(set f neg)
+(at (select {r: (h f x) from: T}) 'r) -- [true true false false]
+(set f 5)
+(at (select {r: (h f x) from: T}) 'r) -- [true true false false]
+
+;; a local of the name still hides the column
+(set f (fn [x] x))
+((fn [] (let f 9) (at (select {r: f from: T}) 'r))) -- [9 9 9 9]
+((fn [f] (at (select {r: (h3 f x) from: T}) 'r)) 2) -- [2 2 2 2]

@@ -58,6 +58,8 @@ size_t ray_block_size(ray_t* v) {
 
 ray_t* ray_block_copy(ray_t* src) {
     size_t sz = ray_block_size(src);
+    if (src->type >= RAY_UNARY && src->type <= RAY_VARY)
+        sz += sizeof(int64_t);   /* a builtin's registered name (ray_fn_own_sym) */
     ray_t* dst = ray_alloc(sz);
     if (!dst) return ray_error("oom", NULL);
     /* Save allocator metadata before memcpy overwrites the header */

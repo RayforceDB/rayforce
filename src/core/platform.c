@@ -23,7 +23,10 @@
 
 /* Feature test macros must come before any includes */
 #if defined(__linux__)
-  #define _GNU_SOURCE
+  #define _GNU_SOURCE                 /* explicit_bzero: ray_secure_zero */
+#endif
+#if defined(__APPLE__)
+  #define __STDC_WANT_LIB_EXT1__ 1    /* memset_s: ray_secure_zero */
 #endif
 
 #include "platform.h"
@@ -94,6 +97,23 @@ void ray_vm_free(void* ptr, size_t size) {
     if (!ptr) return;
     munmap(ptr, size);
     ray_sys_track_sub((int64_t)size);
+}
+
+void* ray_vm_reserve(size_t size) {
+    void* p = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+
+bool ray_vm_commit(void* ptr, size_t was, size_t n) {
+    if (mprotect(ptr, n, PROT_READ | PROT_WRITE) != 0) return false;
+    ray_sys_track_add((int64_t)(n - was));
+    return true;
+}
+
+void ray_vm_unreserve(void* ptr, size_t size, size_t committed) {
+    if (!ptr) return;
+    munmap(ptr, size);
+    ray_sys_track_sub((int64_t)committed);
 }
 
 void* ray_vm_map_file(const char* path, size_t* out_size) {
@@ -875,6 +895,114 @@ uint32_t ray_cpu_set_count(void) {
     return ray_thread_count();
 }
 
+/* The topology the CPU placement and the core count read: the core of a
+ * logical CPU as (package << 16) | core_id from sysfs, -1 when it cannot
+ * be read.  Test hook: a root the sysfs paths are taken under (NULL: the
+ * real one). */
+#if !defined(RAY_OS_MACOS)
+static const char* g_topo_test_root;
+#endif
+#if defined(RAY_OS_LINUX)
+static _Atomic(int) g_topo_state;          /* 0 unread, 1 reading, 2 read */
+static int32_t g_topo_core[CPU_SETSIZE];   /* the core of each CPU, -1 unknown */
+#endif
+void ray_cpu_topology_test_root(const char* dir) {
+#if !defined(RAY_OS_MACOS)
+    g_topo_test_root = dir;
+#else
+    (void)dir;
+#endif
+#if defined(RAY_OS_LINUX)
+    atomic_store_explicit(&g_topo_state, 0, memory_order_release);   /* read again */
+#endif
+}
+
+#if !defined(RAY_OS_MACOS)
+static long topo_core_key(uint32_t cpu) {
+    const char* root = g_topo_test_root ? g_topo_test_root : "";
+    char path[1100];
+    long core = -1, pkg = 0;
+    FILE* f;
+    snprintf(path, sizeof(path), "%s/sys/devices/system/cpu/cpu%u/topology/core_id", root, cpu);
+    f = fopen(path, "r");
+    if (!f) return -1;
+    if (fscanf(f, "%ld", &core) != 1) core = -1;
+    fclose(f);
+    if (core < 0) return -1;
+    snprintf(path, sizeof(path), "%s/sys/devices/system/cpu/cpu%u/topology/physical_package_id", root, cpu);
+    f = fopen(path, "r");
+    if (f) { if (fscanf(f, "%ld", &pkg) != 1 || pkg < 0) pkg = 0; fclose(f); }
+    return (long)(((uint32_t)pkg << 16) | ((uint32_t)core & 0xFFFF));
+}
+#endif
+
+#if defined(RAY_OS_LINUX)
+/* The cores of every CPU a cpu_set_t names, read once (the workers of a
+ * pool start together: one reads, the others wait). */
+static const int32_t* topo_cores(void) {
+    int st = atomic_load_explicit(&g_topo_state, memory_order_acquire);
+    if (st == 2) return g_topo_core;
+    int zero = 0;
+    if (st == 0 && atomic_compare_exchange_strong_explicit(&g_topo_state, &zero, 1,
+                                                           memory_order_acq_rel, memory_order_acquire)) {
+        for (int c = 0; c < CPU_SETSIZE; c++) g_topo_core[c] = (int32_t)topo_core_key((uint32_t)c);
+        atomic_store_explicit(&g_topo_state, 2, memory_order_release);
+        return g_topo_core;
+    }
+    while (atomic_load_explicit(&g_topo_state, memory_order_acquire) != 2) sched_yield();
+    return g_topo_core;
+}
+#endif
+
+int ray_thread_start_at(uint32_t k, uint32_t n) {
+#if defined(RAY_OS_LINUX)
+    /* A kernel built for more CPUs than a cpu_set_t holds refuses the
+     * fixed mask: the thread is left where it is. */
+    cpu_set_t mask, one;
+    if (n == 0 || sched_getaffinity(0, sizeof(mask), &mask) != 0) return -1;
+    int cnt = CPU_COUNT(&mask);
+    if (cnt < 2) return -1;
+    /* The mask's CPUs one per core first, cores in order, then the other
+     * siblings: SMT siblings are often numbered j and j+N, and positions
+     * over the logical order would put two threads on one core while
+     * others stay idle.  A CPU whose core is unknown counts as a core. */
+    const int32_t* core = topo_cores();
+    int16_t order[CPU_SETSIZE];
+    int32_t firsts[CPU_SETSIZE];
+    int m = 0, len = 0;
+    for (int c = 0; c < CPU_SETSIZE; c++) {
+        if (!CPU_ISSET(c, &mask)) continue;
+        bool first = true;
+        if (core[c] >= 0)
+            for (int i = 0; i < m && first; i++) first = firsts[i] != core[c];
+        if (!first) continue;
+        if (core[c] >= 0) firsts[m] = core[c];
+        else firsts[m] = -1;
+        m++;
+        order[len++] = (int16_t)c;
+    }
+    for (int c = 0; c < CPU_SETSIZE; c++) {
+        if (!CPU_ISSET(c, &mask)) continue;
+        bool taken = false;
+        for (int i = 0; i < m && !taken; i++) taken = order[i] == c;
+        if (!taken) order[len++] = (int16_t)c;
+    }
+    /* up to one thread a core: spread over the cores; more: every core,
+     * then the siblings */
+    int at = (uint32_t)m >= n ? (int)((uint64_t)k * (uint64_t)m / n % (uint64_t)m)
+                              : (int)(k % (uint32_t)len);
+    int c = order[at];
+    CPU_ZERO(&one);
+    CPU_SET(c, &one);
+    if (sched_setaffinity(0, sizeof(one), &one) != 0) return -1;
+    (void)sched_setaffinity(0, sizeof(mask), &mask);
+    return c;
+#else
+    (void)k; (void)n;
+    return -1;
+#endif
+}
+
 /* Physical cores (SMT siblings collapsed).  The worker pool's kernels are
  * memory-bound; two hyperthreads sharing one core's load/store machinery
  * only add contention (measured: the full ClickBench suite runs ~11%
@@ -895,21 +1023,9 @@ uint32_t ray_physical_core_count(void) {
     uint32_t seen[MAX_IDS];
     uint32_t n_seen = 0;
     for (uint32_t cpu = 0; cpu < logical && cpu < MAX_IDS; cpu++) {
-        char path[128];
-        long core = -1, pkg = 0;
-        FILE* f;
-        snprintf(path, sizeof(path),
-                 "/sys/devices/system/cpu/cpu%u/topology/core_id", cpu);
-        f = fopen(path, "r");
-        if (!f) return logical;              /* no topology → fall back */
-        if (fscanf(f, "%ld", &core) != 1) { fclose(f); return logical; }
-        fclose(f);
-        snprintf(path, sizeof(path),
-                 "/sys/devices/system/cpu/cpu%u/topology/physical_package_id",
-                 cpu);
-        f = fopen(path, "r");
-        if (f) { if (fscanf(f, "%ld", &pkg) != 1) pkg = 0; fclose(f); }
-        uint32_t id = ((uint32_t)pkg << 16) | ((uint32_t)core & 0xFFFF);
+        long key = topo_core_key(cpu);
+        if (key < 0) return logical;         /* no topology → fall back */
+        uint32_t id = (uint32_t)key;
         uint32_t j = 0;
         while (j < n_seen && seen[j] != id) j++;
         if (j == n_seen) seen[n_seen++] = id;
@@ -1430,6 +1546,23 @@ void ray_vm_free(void* ptr, size_t size) {
     ray_sys_track_sub((int64_t)size);
 }
 
+void* ray_vm_reserve(size_t size) {
+    return VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_READWRITE);
+}
+
+bool ray_vm_commit(void* ptr, size_t was, size_t n) {
+    if (!VirtualAlloc(ptr, n, MEM_COMMIT, PAGE_READWRITE)) return false;
+    ray_sys_track_add((int64_t)(n - was));
+    return true;
+}
+
+void ray_vm_unreserve(void* ptr, size_t size, size_t committed) {
+    (void)size;
+    if (!ptr) return;
+    VirtualFree(ptr, 0, MEM_RELEASE);
+    ray_sys_track_sub((int64_t)committed);
+}
+
 /* No file identity here: the record index never takes the shortcut. */
 void* ray_vm_map_file_id(const char* path, size_t* out_size, ray_file_id_t* id) {
     if (id) memset(id, 0, sizeof(*id));
@@ -1655,6 +1788,8 @@ uint32_t ray_thread_count(void) {
 }
 uint32_t ray_cpu_set_count(void) { return ray_thread_count(); }
 void     ray_cpu_set_test_min_bytes(size_t n) { (void)n; }
+void     ray_cpu_topology_test_root(const char* dir) { (void)dir; }
+int      ray_thread_start_at(uint32_t k, uint32_t n) { (void)k; (void)n; return -1; }
 
 /* Windows: no cheap topology read here — fall back to the logical count
  * (the SMT-aware default sizing is a POSIX-side optimization). */
@@ -1763,6 +1898,11 @@ void ray_vm_free(void* ptr, size_t size) {
     if (munmap(ptr, size) != 0) ray_free_raw(ptr);
     ray_sys_track_sub((int64_t)size);
 }
+
+/* ray_vm_alloc counts the whole size, so committing adds nothing */
+void* ray_vm_reserve(size_t size) { return ray_vm_alloc(size); }
+bool  ray_vm_commit(void* ptr, size_t was, size_t n) { (void)ptr; (void)was; (void)n; return true; }
+void  ray_vm_unreserve(void* ptr, size_t size, size_t committed) { (void)committed; ray_vm_free(ptr, size); }
 
 /* No file identity here: the record index never takes the shortcut. */
 void* ray_vm_map_file_id(const char* path, size_t* out_size, ray_file_id_t* id) {
@@ -1890,6 +2030,8 @@ uint32_t ray_thread_count(void) { return 1; }
 bool ray_thread_stack_bounds(uintptr_t* lo, uintptr_t* hi) { (void)lo; (void)hi; return false; }
 uint32_t ray_cpu_set_count(void) { return ray_thread_count(); }
 void     ray_cpu_set_test_min_bytes(size_t n) { (void)n; }
+void     ray_cpu_topology_test_root(const char* dir) { (void)dir; }
+int      ray_thread_start_at(uint32_t k, uint32_t n) { (void)k; (void)n; return -1; }
 int64_t ray_os_cgroup_mem_limit(void) { return 0; }
 int64_t ray_os_cgroup_cpu_quota(void) { return 0; }
 void    ray_os_cgroup_test_root(const char* dir) { (void)dir; }
@@ -2097,13 +2239,9 @@ void ray_io_counters(bool thread, ray_io_counters_t* out) {
 
 /* ---- The stack floor for recursion guards (platform.h) ------------------- */
 static RAY_TLS uintptr_t ray_stack_floor_tl;   /* 0: not read yet; 1: no bound */
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-  #define RAY_STACK_SANITIZED 1
-#elif defined(__has_feature)
-  #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
-    #define RAY_STACK_SANITIZED 1
-  #endif
-#endif
+static RAY_TLS uintptr_t ray_stack_end_tl;      /* the lowest address of the stack */
+static RAY_TLS size_t ray_stack_room_tl;       /* half the stack less the reserve */
+RAY_TLS bool ray_stack_ample_tl;
 /* The reserve is a sixteenth of the stack, between 64 KB and 512 KB.  A
  * sanitizer build's frames reach 64 KB and more (the bytecode VM's, under
  * ASan at -O0), so there it is an eighth, between 256 KB and 1 MB: one
@@ -2133,6 +2271,9 @@ static uintptr_t ray_stack_floor_read(void) {
     if (reserve < rmin) reserve = rmin;
     if (reserve > rmax) reserve = rmax;
     if (reserve > size / 2) reserve = size / 2;
+    ray_stack_room_tl = size / 2 - reserve;
+    ray_stack_end_tl = lo;
+    ray_stack_ample_tl = reserve >= (uintptr_t)384 << 10;
     return ray_stack_floor_tl = lo + reserve;
 }
 
@@ -2150,7 +2291,68 @@ bool ray_stack_short(void) {
     return pos < floor;
 }
 
+static RAY_TLS size_t ray_stack_kept_tl;       /* added to the floor by ray_stack_keep */
+bool ray_stack_keep(size_t bytes, size_t room, size_t* was) {
+    uintptr_t floor = ray_stack_floor_tl;
+    if (RAY_UNLIKELY(!floor)) floor = ray_stack_floor_read();
+    *was = ray_stack_kept_tl;
+    if (floor == 1) return true;
+#if defined(__GNUC__) || defined(__clang__)
+    uintptr_t pos = (uintptr_t)__builtin_frame_address(0);
+#else
+    volatile char here = 0;
+    uintptr_t pos = (uintptr_t)&here;
+#endif
+    size_t more = bytes > *was ? bytes - *was : 0;
+    if (room > ray_stack_room_tl) room = ray_stack_room_tl;
+    if (pos < floor || pos - floor < more + room) return false;
+    ray_stack_kept_tl += more;
+    ray_stack_floor_tl = floor + more;
+    return true;
+}
+bool ray_stack_has(size_t bytes) {
+    if (ray_stack_ample_tl) return true;
+    if (RAY_UNLIKELY(!ray_stack_floor_tl)) ray_stack_floor_read();
+    if (ray_stack_floor_tl == 1) return true;
+#if defined(__GNUC__) || defined(__clang__)
+    uintptr_t pos = (uintptr_t)__builtin_frame_address(0);
+#else
+    volatile char here = 0;
+    uintptr_t pos = (uintptr_t)&here;
+#endif
+    return pos > ray_stack_end_tl && pos - ray_stack_end_tl >= bytes;
+}
+void ray_stack_unkeep(size_t was) {
+    if (RAY_LIKELY(ray_stack_kept_tl == was)) return;
+    ray_stack_floor_tl -= ray_stack_kept_tl - was;
+    ray_stack_kept_tl = was;
+}
+
 bool ray_env_flag(const char* name) {
     const char* v = getenv(name);
     return v && *v && strcmp(v, "0") != 0;
 }
+
+/* A secret's copy cleared before its memory is let go (#2589): a store the
+ * compiler may not drop as dead, as it may a plain memset. */
+#ifdef DEBUG
+void (*ray_wipe_secret_test_hook)(const char* copy, const void* p, size_t n);
+#endif
+#if defined(RAY_OS_WINDOWS)
+void ray_secure_zero(void* p, size_t n) {
+    if (p && n) SecureZeroMemory(p, n);
+}
+#elif defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 25))
+void ray_secure_zero(void* p, size_t n) {
+    if (p && n) explicit_bzero(p, n);
+}
+#elif defined(RAY_OS_MACOS)
+void ray_secure_zero(void* p, size_t n) {
+    if (p && n) memset_s(p, n, 0, n);
+}
+#else
+void ray_secure_zero(void* p, size_t n) {
+    volatile unsigned char* b = (volatile unsigned char*)p;
+    for (size_t i = 0; b && i < n; i++) b[i] = 0;
+}
+#endif

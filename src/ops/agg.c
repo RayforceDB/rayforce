@@ -129,7 +129,7 @@ static void nth_element_i64(int64_t* a, int64_t lo, int64_t hi, int64_t k) {
 
 /* Build a one-op DAG over a single input vector and execute it. */
 #define AGG_VEC_VIA_DAG(x, ctor) do {                       \
-    ray_graph_t* g = ray_graph_new(NULL);                   \
+    ray_graph_t* g = ray_graph_new_small(NULL);              \
     if (!g) return ray_error("oom", NULL);                  \
     ray_op_t* in = ray_graph_input_vec(g, x);              \
     ray_op_t* op = ctor(g, in);                            \
@@ -760,6 +760,27 @@ bool ray_zone_int_sum128(ray_t* x, int64_t* hi_out, uint64_t* lo_out, int64_t* n
     return true;
 }
 
+/* The error sum, avg and prod give for an element type their admission
+ * (agg_type_admitted, which their runs apply too) refuses, or NULL when
+ * `t` is admitted or `op` is not one of them.  The call on a vector, a
+ * column reference (colref_answer) and a reduction appended to a lazy
+ * time-series value (ray_lazy_append, #2064) raise it. */
+ray_t* agg_input_error(uint16_t op, int8_t t) {
+    switch (op) {
+    case OP_SUM:
+        if (agg_type_admitted(OP_SUM, t)) return NULL;
+        return ray_error("type", "sum expects a numeric or time-duration vector, got %s", ray_type_name(t));
+    case OP_AVG:
+        if (agg_type_admitted(OP_AVG, t)) return NULL;
+        return ray_error("type", "avg expects a numeric or temporal vector, got %s", ray_type_name(t));
+    case OP_PROD:
+        if (agg_type_admitted(OP_PROD, t)) return NULL;
+        return ray_error("type", "prod expects a numeric vector, got %s", ray_type_name(t));
+    default:
+        return NULL;
+    }
+}
+
 /* (at tbl 'col) of an encoded slot is a column-reference lazy
  * (collection.c).  The builtins below answer it as they answer the column:
  * on its bound source (ray_reduce_src: the directory, or range reads), with
@@ -780,14 +801,8 @@ static ray_t* colref_answer(ray_t* x, uint16_t op, bool* done) {
     int8_t t = src.type;
     bool edge = op == OP_FIRST || op == OP_LAST;
     switch (op) {
-    case OP_SUM:
-        if (!agg_type_admitted(OP_SUM, t)) r = ray_error("type", "sum expects a numeric or time-duration vector, got %s", ray_type_name(t));
-        break;
-    case OP_AVG:
-        if (!agg_type_admitted(OP_AVG, t)) r = ray_error("type", "avg expects a numeric or temporal vector, got %s", ray_type_name(t));
-        break;
-    case OP_PROD:
-        if (!agg_type_admitted(OP_PROD, t)) r = ray_error("type", "prod expects a numeric vector, got %s", ray_type_name(t));
+    case OP_SUM: case OP_AVG: case OP_PROD:
+        r = agg_input_error(op, t);
         break;
     case OP_ALL: case OP_ANY:
         if (!agg_numeric_flat_type(t)) r = ray_error("type", op == OP_ALL ? "all expects a numeric vector, got %s"
@@ -940,6 +955,26 @@ bool ray_zone_dir_int_sum128(ray_t* encv, int64_t* hi, uint64_t* lo, int64_t* nn
     return true;
 }
 
+/* A LIST (cells e, n of them) holding `el`, a cell that is not a number,
+ * answers as the vector of its cells does, `fn` of that vector, when every
+ * cell is an atom of one type (so a temporal one: DATE, TIME, TIMESTAMP,
+ * TIMESPAN) and the vector has an answer (#2013).  Else it raises the list's
+ * own type error, which names `el`.  Most callers check the first cell
+ * before their loop, so the loop over a list of numbers stays as it was. */
+__attribute__((noinline, cold))
+static ray_t* agg_list_not_numeric(ray_t** e, int64_t n, ray_t* el,
+                                   ray_t* (*fn)(ray_t*), const char* name) {
+    ray_t* v = ray_atoms_uniform_vec(e, n);
+    if (v && RAY_IS_ERR(v)) return v;
+    if (v) {
+        ray_t* r = fn(v);
+        ray_release(v);
+        if (!r || !RAY_IS_ERR(r)) return r;
+        ray_error_free(r);
+    }
+    return ray_error("type", "%s: list elements must be numeric, got %s", name, ray_type_name(el->type));
+}
+
 ray_t* ray_sum_fn(ray_t* x) {
     if (x->type == RAY_TIMESPAN) {
         ray_t* counts = ray_vec_from_raw(RAY_I64, ray_data(x), x->len);
@@ -963,7 +998,8 @@ ray_t* ray_sum_fn(ray_t* x) {
     if (ray_is_vec(x)) {
         /* Canonical admission: numeric + TIME (duration); DATE/TIMESTAMP are
          * absolute points and SYM/STR/GUID are non-numeric → type error. */
-        if (!agg_type_admitted(OP_SUM, x->type)) return ray_error("type", "sum expects a numeric or time-duration vector, got %s", ray_type_name(x->type));
+        ray_t* bad = agg_input_error(OP_SUM, x->type);
+        if (bad) return bad;
         /* Integer columns with per-chunk sums in their zone index. */
         if (x->type == RAY_I64 || x->type == RAY_I32 || x->type == RAY_I16 || x->type == RAY_U8) {
             int64_t zs, zn;
@@ -1009,6 +1045,7 @@ ray_t* ray_sum_fn(ray_t* x) {
     int64_t len = ray_len(x);
     if (len == 0) return make_i64(0);
     ray_t** elems = (ray_t**)ray_data(x);
+    if (!is_numeric(elems[0])) return agg_list_not_numeric(elems, len, elems[0], ray_sum_fn, "sum");
     int has_float = 0;
     double fsum = 0.0;
     int64_t isum = 0;
@@ -1036,8 +1073,8 @@ ray_t* ray_prod_fn(ray_t* x) {
     if (RAY_IS_PARTED(x->type)) return agg_parted_prod(x);
     if (ray_is_atom(x)) { ray_retain(x); return x; }
     if (ray_is_vec(x)) {
-        if (!agg_type_admitted(OP_PROD, x->type))
-            return ray_error("type", "prod expects a numeric vector, got %s", ray_type_name(x->type));
+        ray_t* bad = agg_input_error(OP_PROD, x->type);
+        if (bad) return bad;
         AGG_VEC_VIA_DAG(x, ray_prod);
     }
     if (!is_list(x)) return ray_error("type", "prod expects a numeric vector, atom, or list, got %s", ray_type_name(x->type));
@@ -1250,7 +1287,8 @@ ray_t* ray_avg_fn(ray_t* x) {
     if (ray_is_vec(x)) {
         /* Canonical admission: numeric + temporal (→ F64); SYM/STR/GUID are
          * non-numeric → type error (the DAG path otherwise averaged raw ids). */
-        if (!agg_type_admitted(OP_AVG, x->type)) return ray_error("type", "avg expects a numeric or temporal vector, got %s", ray_type_name(x->type));
+        ray_t* bad = agg_input_error(OP_AVG, x->type);
+        if (bad) return bad;
         /* Integer columns with per-chunk sums: the exact 128-bit total is
          * what the row-wise reduction computes too, so the answers agree
          * bit for bit. */
@@ -1268,6 +1306,7 @@ ray_t* ray_avg_fn(ray_t* x) {
     /* the answer for every empty vector but a TIMESPAN one (#1790) */
     if (len == 0) return ray_typed_null(-RAY_F64);
     ray_t** elems = (ray_t**)ray_data(x);
+    if (!is_numeric(elems[0])) return agg_list_not_numeric(elems, len, elems[0], ray_avg_fn, "avg");
     double sum = 0.0;
     int64_t cnt = 0;
     for (int64_t i = 0; i < len; i++) {
@@ -1348,17 +1387,21 @@ ray_t* ray_min_fn(ray_t* x) {
     int64_t len = ray_len(x);
     if (len == 0) return ray_error("domain", "min: empty list has no minimum");
     ray_t** elems = (ray_t**)ray_data(x);
+    if (!is_numeric(elems[0])) return agg_list_not_numeric(elems, len, elems[0], ray_min_fn, "min");
     int has_float = 0, found = 0;
-    double fmin = 0; int64_t imin = 0;
+    double fmin = 0;
+    /* the winning cell: its integer value is read once, whatever its width
+     * (a B8, U8, I16 or I32 winner answered 0, #2015) */
+    ray_t* wmin = NULL;
     for (int64_t i = 0; i < len; i++) {
         if (!is_numeric(elems[i])) return ray_error("type", "min: list elements must be numeric, got %s", ray_type_name(elems[i]->type));
         if (elems[i]->type == -RAY_F64 || elems[i]->type == -RAY_F32) has_float = 1;
         if (RAY_ATOM_IS_NULL(elems[i])) continue;
         double v = as_f64(elems[i]);
-        if (!found || v < fmin) { fmin = v; imin = elems[i]->type == -RAY_I64 ? elems[i]->i64 : 0; found = 1; }
+        if (!found || v < fmin) { fmin = v; wmin = elems[i]; found = 1; }
     }
     if (!found) return ray_typed_null(has_float ? -RAY_F64 : -RAY_I64);
-    return has_float ? make_f64(fmin) : make_i64(imin);
+    return has_float ? make_f64(fmin) : make_i64(elem_as_i64(wmin));
 }
 
 ray_t* ray_max_fn(ray_t* x) {
@@ -1420,17 +1463,21 @@ ray_t* ray_max_fn(ray_t* x) {
     int64_t len = ray_len(x);
     if (len == 0) return ray_error("domain", "max: empty list has no maximum");
     ray_t** elems = (ray_t**)ray_data(x);
+    if (!is_numeric(elems[0])) return agg_list_not_numeric(elems, len, elems[0], ray_max_fn, "max");
     int has_float = 0, found = 0;
-    double fmax = 0; int64_t imax = 0;
+    double fmax = 0;
+    /* the winning cell: its integer value is read once, whatever its width
+     * (a B8, U8, I16 or I32 winner answered 0, #2015) */
+    ray_t* wmax = NULL;
     for (int64_t i = 0; i < len; i++) {
         if (!is_numeric(elems[i])) return ray_error("type", "max: list elements must be numeric, got %s", ray_type_name(elems[i]->type));
         if (elems[i]->type == -RAY_F64 || elems[i]->type == -RAY_F32) has_float = 1;
         if (RAY_ATOM_IS_NULL(elems[i])) continue;
         double v = as_f64(elems[i]);
-        if (!found || v > fmax) { fmax = v; imax = elems[i]->type == -RAY_I64 ? elems[i]->i64 : 0; found = 1; }
+        if (!found || v > fmax) { fmax = v; wmax = elems[i]; found = 1; }
     }
     if (!found) return ray_typed_null(has_float ? -RAY_F64 : -RAY_I64);
-    return has_float ? make_f64(fmax) : make_i64(imax);
+    return has_float ? make_f64(fmax) : make_i64(elem_as_i64(wmax));
 }
 
 /* Whether a lazy value is known to hold no null: a chain of ops that only
@@ -1639,7 +1686,12 @@ static ray_t* med_f64(ray_t* x) {
         int64_t cnt_l = 0;
         for (int64_t i = 0; i < len; i++) {
             if (ray_is_atom(elems[i]) && RAY_ATOM_IS_NULL(elems[i])) continue;
-            if (!is_numeric(elems[i])) { ray_release(scratch); return ray_error("type", "med: list elements must be numeric, got %s", ray_type_name(elems[i]->type)); }
+            /* nulls are skipped first, so a list of null cells is
+             * answered here, and the error names this cell */
+            if (!is_numeric(elems[i])) {
+                ray_release(scratch);
+                return agg_list_not_numeric(elems, len, elems[i], ray_med_fn, "med");
+            }
             vals[cnt_l++] = as_f64(elems[i]);
         }
         scratch->len = cnt_l;
@@ -1789,6 +1841,23 @@ double ray_quantile_dbl_inplace(double* a, int64_t n, double q) {
     return lower + frac * (upper - lower);
 }
 
+static ray_t* quantile_core(ray_t* x, double q, const char* name);
+
+/* agg_list_not_numeric for quantile and percentile, whose answer also
+ * takes the probability q (#2018). */
+__attribute__((noinline, cold))
+static ray_t* quantile_list_not_numeric(ray_t* x, ray_t* el, double q, const char* name) {
+    ray_t* v = ray_atoms_uniform_vec((ray_t**)ray_data(x), ray_len(x));
+    if (v && RAY_IS_ERR(v)) return v;
+    if (v) {
+        ray_t* r = quantile_core(v, q, name);
+        ray_release(v);
+        if (!r || !RAY_IS_ERR(r)) return r;
+        ray_error_free(r);
+    }
+    return ray_error("type", "%s: list elements must be numeric, got %s", name, ray_type_name(el->type));
+}
+
 static ray_t* quantile_f64(ray_t* x, double q, const char* name) {
     if (RAY_IS_ERR(x)) return x;
     if (ray_is_atom(x)) {
@@ -1819,9 +1888,11 @@ static ray_t* quantile_f64(ray_t* x, double q, const char* name) {
         int64_t cnt_l = 0;
         for (int64_t i = 0; i < len; i++) {
             if (ray_is_atom(elems[i]) && RAY_ATOM_IS_NULL(elems[i])) continue;
+            /* nulls are skipped first, so a list of null cells is
+             * answered here, and the error names this cell */
             if (!is_numeric(elems[i])) {
                 ray_release(scratch);
-                return ray_error("type", "%s: list elements must be numeric, got %s", name, ray_type_name(elems[i]->type));
+                return quantile_list_not_numeric(x, elems[i], q, name);
             }
             vals[cnt_l++] = as_f64(elems[i]);
         }
@@ -1981,6 +2052,11 @@ static ray_t* var_stddev_core(ray_t* x, int sample, int take_sqrt) {
         int64_t len = ray_len(x);
         if (len == 0) return ray_typed_null(-RAY_F64);
         ray_t** elems = (ray_t**)ray_data(x);
+        if (!is_numeric(elems[0]))
+            return agg_list_not_numeric(elems, len, elems[0],
+                                        take_sqrt ? (sample ? ray_stddev_fn : ray_dev_fn)
+                                                  : (sample ? ray_var_fn : ray_var_pop_fn),
+                                        "var/stddev");
         /* Use a fresh f64 vec as a scratch buffer so we reuse the vec path's cleanup. */
         scratch = ray_vec_new(RAY_F64, len);
         if (RAY_IS_ERR(scratch)) return scratch;
@@ -2015,7 +2091,6 @@ static ray_t* var_stddev_core(ray_t* x, int sample, int take_sqrt) {
 }
 
 ray_t* ray_stddev_fn(ray_t* x)     { return stddev_core(x, 1); }
-ray_t* ray_stddev_pop_fn(ray_t* x) { return stddev_core(x, 0); }
 ray_t* ray_var_fn(ray_t* x)        { return var_stddev_core(x, 1, 0); }
 ray_t* ray_var_pop_fn(ray_t* x)    { return var_stddev_core(x, 0, 0); }
 

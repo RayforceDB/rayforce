@@ -92,7 +92,7 @@ static bool write_db(const char* root, unsigned gen2, bool ragged) {
     for (int p = 0; p < 3; p++) {
         char q[1024];
         const char* tbl = (ragged && p == 2) ? "(table [a] (list [6 7 8 9]))" : parts[p];
-        snprintf(q, sizeof q, "(.db.splayed.set \"%s/2024.01.0%d/t/\" %s {compress: %s})",
+        TEST_PATHF(q, "(.db.splayed.set \"%s/2024.01.0%d/t/\" %s {compress: %s})",
                  root, p + 1, tbl, ((gen2 >> p) & 1) ? "true" : "false");
         if (!ev_ok(q)) return false;
     }
@@ -138,9 +138,9 @@ static const char* const queries[] = {
 
 /* Every query answers on the ragged table exactly as on the reference. */
 static test_result_t ragged_matches(unsigned gen2) {
-    char rr[128], rf[128];
-    snprintf(rr, sizeof rr, ray_test_tmp(PR_TMP "/rag_%u"), gen2);
-    snprintf(rf, sizeof rf, ray_test_tmp(PR_TMP "/ref_%u"), gen2);
+    char rr[1024], rf[1024];
+    TEST_PATHF(rr, "%s/rag_%u", ray_test_tmp(PR_TMP), gen2);
+    TEST_PATHF(rf, "%s/ref_%u", ray_test_tmp(PR_TMP), gen2);
     TEST_ASSERT_TRUE(write_db(rr, gen2, true));
     TEST_ASSERT_TRUE(write_db(rf, gen2, false));
     ray_t* tr = load_db(rr);
@@ -210,7 +210,7 @@ static test_result_t test_issue_repro(void) {
  * partition's MAPCOMMON row count; ray_parted_nrows is the table's rows. */
 static test_result_t test_segments_full(void) {
     for (unsigned gen2 = 0; gen2 < 8; gen2 += 4) {
-        char root[128]; snprintf(root, sizeof root, ray_test_tmp(PR_TMP "/seg_%u"), gen2);
+        char root[1024]; TEST_PATHF(root, "%s/seg_%u", ray_test_tmp(PR_TMP), gen2);
         TEST_ASSERT_TRUE(write_db(root, gen2 | 1, true));
         ray_t* t = load_db(root);
         TEST_ASSERT_NOT_NULL(t);
@@ -238,15 +238,15 @@ static test_result_t test_segments_full(void) {
  * the null-filled reference's (a read past the 2-row b would not be). */
 static test_result_t test_large_ragged(void) {
     for (unsigned gen2 = 0; gen2 < 4; gen2++) {
-        char rr[128], rf[128], q[512];
-        snprintf(rr, sizeof rr, ray_test_tmp(PR_TMP "/lrag_%u"), gen2);
-        snprintf(rf, sizeof rf, ray_test_tmp(PR_TMP "/lref_%u"), gen2);
+        char rr[1024], rf[1024], q[2048];
+        TEST_PATHF(rr, "%s/lrag_%u", ray_test_tmp(PR_TMP), gen2);
+        TEST_PATHF(rf, "%s/lref_%u", ray_test_tmp(PR_TMP), gen2);
         for (int k = 0; k < 2; k++) {
             const char* root = k ? rf : rr;
-            snprintf(q, sizeof q, "(.db.splayed.set \"%s/2024.01.01/t/\" (table [a b] (list [1 2] [10 20])) {compress: %s})",
+            TEST_PATHF(q, "(.db.splayed.set \"%s/2024.01.01/t/\" (table [a b] (list [1 2] [10 20])) {compress: %s})",
                      root, (gen2 & 1) ? "true" : "false");
             TEST_ASSERT_TRUE(ev_ok(q));
-            snprintf(q, sizeof q, "(.db.splayed.set \"%s/2024.01.02/t/\" %s {compress: %s})", root,
+            TEST_PATHF(q, "(.db.splayed.set \"%s/2024.01.02/t/\" %s {compress: %s})", root,
                      k ? "(table [a b] (list (til 1000000) (take [0Nl] 1000000)))" : "(table [a] (list (til 1000000)))",
                      (gen2 & 2) ? "true" : "false");
             TEST_ASSERT_TRUE(ev_ok(q));
@@ -411,11 +411,11 @@ static test_result_t test_fill_every_type(void) {
     for (int gen = 0; gen < 2; gen++) {
         for (size_t k = 0; k < sizeof types / sizeof types[0]; k++) {
             int8_t ty = types[k];
-            char root[160], dir[200], symp[200];
-            snprintf(root, sizeof root, ray_test_tmp(PR_TMP "/ty_%d_%d"), gen, (int)ty);
-            snprintf(symp, sizeof symp, "%s/.sym", root);
+            char root[1024], dir[1024], symp[1024];
+            TEST_PATHF(root, "%s/ty_%d_%d", ray_test_tmp(PR_TMP), gen, (int)ty);
+            TEST_PATHF(symp, "%s/.sym", root);
             for (int p = 0; p < 2; p++) {
-                snprintf(dir, sizeof dir, "%s/2024.01.0%d/t", root, p + 1);
+                TEST_PATHF(dir, "%s/2024.01.0%d/t", root, p + 1);
                 int64_t n = p == 0 ? 3 : 5;
                 ray_t* t = ray_table_new(2);
                 ray_t* a = typed_col(RAY_I64, n);
@@ -557,10 +557,10 @@ static test_result_t test_null_image_is_writer_output(void) {
         for (size_t li = 0; li < sizeof lens / sizeof lens[0]; li++) {
             int8_t ty = types[k];
             int64_t n = lens[li];
-            char root[160], dir[200], img_path[200], out[200];
-            snprintf(root, sizeof root, ray_test_tmp(PR_TMP "/wo_%d_%lld"), (int)ty, (long long)n);
+            char root[1024], dir[1024], img_path[1024], out[1024];
+            TEST_PATHF(root, "%s/wo_%d_%lld", ray_test_tmp(PR_TMP), (int)ty, (long long)n);
             for (int p = 0; p < 2; p++) {
-                snprintf(dir, sizeof dir, "%s/2024.01.0%d/t", root, p + 1);
+                TEST_PATHF(dir, "%s/2024.01.0%d/t", root, p + 1);
                 ray_t* t = ray_table_new(2);
                 ray_t* a = typed_col(RAY_I64, p == 0 ? 3 : n);
                 t = ray_table_add_col(t, ray_sym_intern("a", 1), a);
@@ -574,14 +574,14 @@ static test_result_t test_null_image_is_writer_output(void) {
             ray_t* seg = ray_enccol_seg(ray_table_get_col_enc(t, ray_sym_intern("x", 1)), 1);
             ray_enccol_t* e = ray_enccol_of(seg);
             TEST_ASSERT_NOT_NULL(e);
-            snprintf(img_path, sizeof img_path, "%s/image", root);
+            TEST_PATHF(img_path, "%s/image", root);
             FILE* f = fopen(img_path, "wb");
             TEST_ASSERT_NOT_NULL(f);
             TEST_ASSERT_EQ_I((int64_t)fwrite(e->base, 1, (size_t)e->size, f), (int64_t)e->size);
             fclose(f);
             ray_t* plain = ray_enccol_materialize(seg);
             TEST_ASSERT_TRUE(plain && !RAY_IS_ERR(plain));
-            snprintf(out, sizeof out, "%s/writer", root);
+            TEST_PATHF(out, "%s/writer", root);
             TEST_ASSERT_EQ_I(ray_col_save_gen(plain, out, 2), RAY_OK);
             TEST_ASSERT_FMT(files_equal(img_path, out), "type %d len %lld: image is the writer's file",
                             (int)ty, (long long)n);
@@ -611,21 +611,21 @@ static test_result_t test_lazy_inherits_gen0(void) {
         ray_t* plain = ray_enccol_materialize(seg);
         TEST_ASSERT_TRUE(plain && !RAY_IS_ERR(plain));
         for (int mode = 0; mode < 2; mode++) {      /* absent, then compress true */
-            char dl[200], dp[200], fl[260], fp[260];
+            char dl[1024], dp[1024], fl[1024], fp[1024];
             ray_t* tl = ray_table_new(1);
             tl = ray_table_add_col(tl, id, seg);
             ray_t* tp = ray_table_new(1);
             tp = ray_table_add_col(tp, id, plain);
-            snprintf(dl, sizeof dl, ray_test_tmp(PR_TMP "/inh_lazy_%zu_%d"), i, mode);
-            snprintf(dp, sizeof dp, ray_test_tmp(PR_TMP "/inh_plain_%zu_%d"), i, mode);
+            TEST_PATHF(dl, "%s/inh_lazy_%zu_%d", ray_test_tmp(PR_TMP), i, mode);
+            TEST_PATHF(dp, "%s/inh_plain_%zu_%d", ray_test_tmp(PR_TMP), i, mode);
             ray_compress_t m = mode ? RAY_COMPRESS_ON : RAY_COMPRESS_ABSENT;
-            char symp[200];
-            snprintf(symp, sizeof symp, "%s/.sym", ray_test_tmp(PR_TMP "/inh"));
+            char symp[1024];
+            TEST_PATHF(symp, "%s/.sym", ray_test_tmp(PR_TMP "/inh"));
             TEST_ASSERT_EQ_I(ray_splay_save_mode(tl, dl, symp, m), RAY_OK);
             TEST_ASSERT_EQ_I(ray_splay_save_mode(tp, dp, symp, m), RAY_OK);
             ray_release(tl); ray_release(tp);
-            snprintf(fl, sizeof fl, "%s/%s", dl, cols[i]);
-            snprintf(fp, sizeof fp, "%s/%s", dp, cols[i]);
+            TEST_PATHF(fl, "%s/%s", dl, cols[i]);
+            TEST_PATHF(fp, "%s/%s", dp, cols[i]);
             TEST_ASSERT_FMT(ray_col_file_gen(fl) == (mode ? 2 : 0), "%s mode %d: generation %d", cols[i], mode,
                             (int)ray_col_file_gen(fl));
             if (!mode) TEST_ASSERT_FMT(files_equal(fl, fp), "%s: generation 0 bytes equal the heap fill's", cols[i]);
@@ -651,11 +651,11 @@ static int64_t rss_bytes(void) {
 static test_result_t test_lazy_open(void) {
     const int64_t N = 20000000;
     const char* root = ray_test_tmp(PR_TMP "/lazy");
-    char q[512];
-    snprintf(q, sizeof q, "(.db.splayed.set \"%s/2024.01.01/t/\" (table [a b str] (list [1 2 3] [10 20 30] "
+    char q[2048];
+    TEST_PATHF(q, "(.db.splayed.set \"%s/2024.01.01/t/\" (table [a b str] (list [1 2 3] [10 20 30] "
              "[\"p\" \"q\" \"r\"])) {compress: false})", root);
     TEST_ASSERT_TRUE(ev_ok(q));
-    snprintf(q, sizeof q, "(.db.splayed.set \"%s/2024.01.02/t/\" (table [a] (list (til %lld))) {compress: false})",
+    TEST_PATHF(q, "(.db.splayed.set \"%s/2024.01.02/t/\" (table [a] (list (til %lld))) {compress: false})",
              root, (long long)N);
     TEST_ASSERT_TRUE(ev_ok(q));
     ray_heap_gc();
@@ -723,9 +723,9 @@ static test_result_t test_lazy_save(void) {
         NULL,
     };
     for (unsigned gen2 = 0; gen2 < 8; gen2 += 7) {
-        char rr[128], rf[128];
-        snprintf(rr, sizeof rr, ray_test_tmp(PR_TMP "/srag_%u"), gen2);
-        snprintf(rf, sizeof rf, ray_test_tmp(PR_TMP "/sref_%u"), gen2);
+        char rr[1024], rf[1024];
+        TEST_PATHF(rr, "%s/srag_%u", ray_test_tmp(PR_TMP), gen2);
+        TEST_PATHF(rf, "%s/sref_%u", ray_test_tmp(PR_TMP), gen2);
         TEST_ASSERT_TRUE(write_db(rr, gen2, true));
         TEST_ASSERT_TRUE(write_db(rf, gen2, false));
         ray_t* tr = load_db(rr);
@@ -735,12 +735,12 @@ static test_result_t test_lazy_save(void) {
             for (int out_gen = 0; out_gen < 2; out_gen++) {
                 ray_t* got[2] = { NULL, NULL };
                 for (int k = 0; k < 2; k++) {
-                    char q[768];
+                    char q[1024];
                     bind_t(k ? tf : tr);
-                    snprintf(q, sizeof q, "(.db.splayed.set \"%s/out_%d_%d_%d/\" %s {compress: %s})",
+                    TEST_PATHF(q, "(.db.splayed.set \"%s/out_%d_%d_%d/\" %s {compress: %s})",
                              k ? rf : rr, i, out_gen, k, sq[i], out_gen ? "true" : "false");
                     TEST_ASSERT_FMT(ev_ok(q), "gen2 %u: save %s", gen2, sq[i]);
-                    snprintf(q, sizeof q, "(.db.splayed.get \"%s/out_%d_%d_%d/\")", k ? rf : rr, i, out_gen, k);
+                    TEST_PATHF(q, "(.db.splayed.get \"%s/out_%d_%d_%d/\")", k ? rf : rr, i, out_gen, k);
                     got[k] = ray_eval_str(q);
                 }
                 bool same = same_value(got[1], got[0]);
@@ -754,8 +754,8 @@ static test_result_t test_lazy_save(void) {
         ray_t* seg = ray_enccol_seg(slot, 2);
         TEST_ASSERT_TRUE(seg && seg->type == RAY_ENCCOL);
         for (int out_gen = 0; out_gen < 2; out_gen++) {
-            char path[200];
-            snprintf(path, sizeof path, "%s/seg_b_%d", rr, out_gen);
+            char path[1024];
+            TEST_PATHF(path, "%s/seg_b_%d", rr, out_gen);
             TEST_ASSERT_EQ_I(ray_col_save_gen(seg, path, out_gen ? 2 : 0), RAY_OK);
             TEST_ASSERT_EQ_I(ray_col_file_gen(path), out_gen ? 2 : 0);
             ray_t* v = ray_col_load(path);
@@ -776,8 +776,8 @@ static test_result_t test_lazy_save(void) {
  * encoded slots encoded. Explicit projections normalize output column order. */
 static test_result_t test_partition_key_position(void) {
     for (unsigned gen2 = 0; gen2 <= 7; gen2 += 7) {
-        char root[512];
-        snprintf(root, sizeof root, "%s/key_position_%u", ray_test_tmp(PR_TMP), gen2);
+        char root[1024];
+        TEST_PATHF(root, "%s/key_position_%u", ray_test_tmp(PR_TMP), gen2);
         TEST_ASSERT_TRUE(write_db(root, gen2, false));
         ray_t* src = load_db(root);
         TEST_ASSERT_NOT_NULL(src);
@@ -840,10 +840,10 @@ static test_result_t test_splay_set_streams(void) {
         { 0, false }, { 7, false }, { 5, false }, { 0, true }, { 7, true },
     };
     for (size_t k = 0; k < sizeof shapes / sizeof shapes[0]; k++) {
-        char root[256], out[300], sym[320];
-        snprintf(root, sizeof root, "%s/s%zu", ray_test_tmp(PR_TMP), k);
-        snprintf(out, sizeof out, "%s/out", root);
-        snprintf(sym, sizeof sym, "%s/.sym", out);
+        char root[1024], out[1024], sym[1024];
+        TEST_PATHF(root, "%s/s%zu", ray_test_tmp(PR_TMP), k);
+        TEST_PATHF(out, "%s/out", root);
+        TEST_PATHF(sym, "%s/.sym", out);
         TEST_ASSERT_TRUE(write_db(root, shapes[k].gen2, shapes[k].ragged));
         ray_t* src = load_db(root);
         TEST_ASSERT_NOT_NULL(src);
@@ -906,8 +906,8 @@ static test_result_t test_splay_set_missing_segment(void) {
     bare = ray_table_add_col(bare, ray_sym_intern("b", 1), w);
     TEST_ASSERT_TRUE(bare && !RAY_IS_ERR(bare));
     ray_release(w);
-    char out[300];
-    snprintf(out, sizeof out, "%s/out", ray_test_tmp(PR_TMP "/miss"));
+    char out[1024];
+    TEST_PATHF(out, "%s/out", ray_test_tmp(PR_TMP "/miss"));
     TEST_ASSERT_EQ_I(ray_splay_save(keyed, out, NULL), RAY_OK);
     ray_t* got = ray_read_splayed(out, NULL);
     TEST_ASSERT_TRUE(got && !RAY_IS_ERR(got));
@@ -918,8 +918,8 @@ static test_result_t test_splay_set_missing_segment(void) {
     TEST_ASSERT_TRUE(nn && !RAY_IS_ERR(nn) && nn->i64 == 6);   /* 2 rows of the missing segment, 4 saved nulls */
     drop_out(nn);
     ray_release(got);
-    char out2[300];
-    snprintf(out2, sizeof out2, "%s/out2", ray_test_tmp(PR_TMP "/miss"));
+    char out2[1024];
+    TEST_PATHF(out2, "%s/out2", ray_test_tmp(PR_TMP "/miss"));
     TEST_ASSERT_EQ_I(ray_splay_save(bare, out2, NULL), RAY_ERR_DOMAIN);
     TEST_ASSERT_FALSE(ray_splay_has_schema(out2));
     ray_release(keyed); ray_release(bare); ray_release(src);
@@ -930,10 +930,10 @@ static test_result_t test_splay_set_missing_segment(void) {
  * symfiles: each segment's ids are read in its own domain (the writer's id
  * cache is per source domain), so every cell keeps its string. */
 static test_result_t test_splay_set_mixed_domains(void) {
-    char qa[512], qb[512];
-    snprintf(qa, sizeof qa, "(.db.splayed.set \"%s/2024.01.01/t/\" (table [a s] (list [1 2 3] ['x 'y 'x])))",
+    char qa[2048], qb[2048];
+    TEST_PATHF(qa, "(.db.splayed.set \"%s/2024.01.01/t/\" (table [a s] (list [1 2 3] ['x 'y 'x])))",
              ray_test_tmp(PR_TMP "/mda"));
-    snprintf(qb, sizeof qb, "(.db.splayed.set \"%s/2024.01.01/t/\" (table [a s] (list [4 5] ['m 'n])))",
+    TEST_PATHF(qb, "(.db.splayed.set \"%s/2024.01.01/t/\" (table [a s] (list [4 5] ['m 'n])))",
              ray_test_tmp(PR_TMP "/mdb"));
     TEST_ASSERT_TRUE(ev_ok(qa) && ev_ok(qb));
     ray_t* ta = ray_read_parted(ray_test_tmp(PR_TMP "/mda"), "t");
@@ -955,9 +955,9 @@ static test_result_t test_splay_set_mixed_domains(void) {
     t = ray_table_add_col(t, ray_sym_intern("s", 1), w);
     ray_release(w);
     TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
-    char out[300], sym[320];
-    snprintf(out, sizeof out, "%s/out", ray_test_tmp(PR_TMP "/mda"));
-    snprintf(sym, sizeof sym, "%s/.sym", out);
+    char out[1024], sym[1024];
+    TEST_PATHF(out, "%s/out", ray_test_tmp(PR_TMP "/mda"));
+    TEST_PATHF(sym, "%s/.sym", out);
     TEST_ASSERT_EQ_I(ray_splay_save(t, out, sym), RAY_OK);
     ray_t* got = ray_read_splayed(out, sym);
     TEST_ASSERT_TRUE(got && !RAY_IS_ERR(got));
@@ -991,10 +991,10 @@ static test_result_t test_splay_set_sym_width(void) {
     TEST_ASSERT_TRUE(ev_ok(q));
     snprintf(q, sizeof q, "(.db.splayed.set \"%s/db/2024.01.02/t/\" (table [s] (list (take ['c 'a 'b] 40001))))", root);
     TEST_ASSERT_TRUE(ev_ok(q));
-    char db[300], po[300], fo[300], ps[320], fs[320];
-    snprintf(db, sizeof db, "%s/db", root);
-    snprintf(po, sizeof po, "%s/parted", root); snprintf(ps, sizeof ps, "%s/.sym", po);
-    snprintf(fo, sizeof fo, "%s/flat", root);   snprintf(fs, sizeof fs, "%s/.sym", fo);
+    char db[1024], po[1024], fo[1024], ps[1024], fs[1024];
+    TEST_PATHF(db, "%s/db", root);
+    TEST_PATHF(po, "%s/parted", root); TEST_PATHF(ps, "%s/.sym", po);
+    TEST_PATHF(fo, "%s/flat", root);   TEST_PATHF(fs, "%s/.sym", fo);
     ray_t* src = load_db(db);
     TEST_ASSERT_NOT_NULL(src);
     TEST_ASSERT_EQ_I(ray_splay_save(src, po, ps), RAY_OK);
@@ -1025,8 +1025,8 @@ static test_result_t test_splay_set_segment_type(void) {
     ray_t* f = ray_vec_new(RAY_F64, 2);
     TEST_ASSERT_TRUE(f && !RAY_IS_ERR(f));
     f->len = 2; ((double*)ray_data(f))[0] = 1.5; ((double*)ray_data(f))[1] = 2.5;
-    char fp[300];
-    snprintf(fp, sizeof fp, "%s/f64col", ray_test_tmp(PR_TMP "/segt"));
+    char fp[1024];
+    TEST_PATHF(fp, "%s/f64col", ray_test_tmp(PR_TMP "/segt"));
     TEST_ASSERT_EQ_I(ray_col_save_gen(f, fp, 2), RAY_OK);
     ray_release(f);
     ray_t* enc = ray_col_mmap(fp);
@@ -1044,8 +1044,8 @@ static test_result_t test_splay_set_segment_type(void) {
     t = ray_table_add_col(t, ray_sym_intern("b", 1), w);
     ray_release(w);
     TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
-    char out[300];
-    snprintf(out, sizeof out, "%s/out", ray_test_tmp(PR_TMP "/segt"));
+    char out[1024];
+    TEST_PATHF(out, "%s/out", ray_test_tmp(PR_TMP "/segt"));
     TEST_ASSERT_EQ_I(ray_splay_save(t, out, NULL), RAY_ERR_DOMAIN);
     TEST_ASSERT_FALSE(ray_splay_has_schema(out));
     ray_release(t); ray_release(src);

@@ -470,7 +470,7 @@ When building data pipelines, errors in one stage should not always halt the ent
 
 ### Errors in select/update
 
-If a computed column expression fails inside `select`, the entire select produces an error. Wrap the select in `try` to recover:
+If a computed column expression fails inside `select`, the entire select produces an error. A select, an update, a delete or the count of a select over no rows gives the same `type`, `arity`, `name`, `rank` or `nyi` error as over rows (see [Queries over no rows](../queries/select.md#queries-over-no-rows)). Wrap the select in `try` to recover:
 
 ```lisp
 (set trades (table [sym price qty]

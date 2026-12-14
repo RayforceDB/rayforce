@@ -42,11 +42,17 @@
 ;; expression and its `-- expected` is kept on a single line.
 
 ;; ════════════════════════════════════════════════════════════════════
-;; 1. exec_concat — 2-arg, SYM × SYM column → SYM output
+;; 1. 2-arg, SYM × SYM column: the direct call, an append (#2051); the
+;;    names join row by row through strings
 ;; ════════════════════════════════════════════════════════════════════
 (set Tcc (table [a b] (list ['ax 'bx 'cx 'dx 'ex 'fx 'gx 'hx 'ix 'jx] ['Ay 'By 'Cy 'Dy 'Ey 'Fy 'Gy 'Hy 'Iy 'Jy])))
 (count Tcc) -- 10
 (set R1 (at (select {r: (concat a b) from: Tcc}) 'r))
+(count R1) -- 20
+(at R1 0) -- 'ax
+(at R1 10) -- 'Ay
+(sum (== R1 (concat (at Tcc 'a) (at Tcc 'b)))) -- 20
+(set R1 (at (select {r: (as 'SYM (concat (as 'STR a) (as 'STR b))) from: Tcc}) 'r))
 (count R1) -- 10
 (at R1 0) -- 'axAy
 (at R1 4) -- 'exEy
@@ -66,16 +72,17 @@
 (sum (== R2 ["alpha-1" "bravo-2" "charlie-3" "delta-4" "echo-5" "foxtrot-6" "golf-7" "hotel-8" "india-9" "juliet-10"])) -- 10
 
 ;; ════════════════════════════════════════════════════════════════════
-;; 3. exec_concat — mixed: SYM column + STR atom → SYM output
+;; 3. mixed: SYM column + STR atom: the direct call's type error (#2051);
+;;    through strings the names join row by row
 ;; ════════════════════════════════════════════════════════════════════
-;; -RAY_STR scalar alone does NOT flip out_str (line 1166 only flips on
-;; vec or +RAY_STR atom).  Output is SYM.
-(set R3 (at (select {r: (concat a "_z") from: Tcc}) 'r))
+(select {r: (concat a "_z") from: Tcc}) !- type
+(select {r: (concat "p_" a) from: Tcc}) !- type
+(set R3 (at (select {r: (as 'SYM (concat (as 'STR a) "_z")) from: Tcc}) 'r))
 (at R3 0) -- 'ax_z
 (at R3 9) -- 'jx_z
 (sum (== R3 ['ax_z 'bx_z 'cx_z 'dx_z 'ex_z 'fx_z 'gx_z 'hx_z 'ix_z 'jx_z])) -- 10
 
-(set R4 (at (select {r: (concat "p_" a) from: Tcc}) 'r))
+(set R4 (at (select {r: (as 'SYM (concat "p_" (as 'STR a))) from: Tcc}) 'r))
 (at R4 0) -- 'p_ax
 (at R4 9) -- 'p_jx
 (sum (== R4 ['p_ax 'p_bx 'p_cx 'p_dx 'p_ex 'p_fx 'p_gx 'p_hx 'p_ix 'p_jx])) -- 10

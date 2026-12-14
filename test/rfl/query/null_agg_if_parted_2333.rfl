@@ -1,0 +1,16 @@
+;; @requires: posix  (parted fixture under /tmp, cleaned through a POSIX shell via .sys.exec)
+;; The generic null is no argument of an aggregate in a keyless select over
+;; a parted table either, as in the direct call (#2333); a typed null keeps
+;; its answer.
+(set R (format "/tmp/rfl_null_agg_if_parted_2333_%" (get (.sys.info) 'pid)))
+(.sys.exec (format "rm -rf %" R)) -- 0
+(.db.splayed.set (format "%/2024.01.01/t/" R) (table [x k] (list [110 230] [1 1])) (format "%/.sym" R))
+(.db.splayed.set (format "%/2024.01.02/t/" R) (table [x k] (list [320 450] [2 2])) (format "%/.sym" R))
+(set P (.db.parted.get (format "%/" R) 't))
+(select {r: (if (first null) x 0) from: P}) !- type
+(select {r: ((fn [x] (if (first null) x 0)) x) from: P}) !- type
+(select {r: (first null) from: P}) !- type
+(select {r: (count null) from: P where: (> x 200)}) !- type
+(select {r: (+ x (first null)) b: (sum x) from: P}) !- type
+(value (select {r: (if (first 0Nl) x 0) from: P})) -- (list [0 0 0 0])
+(.sys.exec (format "rm -rf %" R)) -- 0

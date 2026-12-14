@@ -38,6 +38,7 @@
 #endif
 
 #include "core/termesc.h"   /* paths and column names in traces printed escaped (#1935) */
+#include "table/dict.h"
 #include "core/timespan.h"
 #include "csv.h"
 #include "mem/heap.h"
@@ -1324,8 +1325,10 @@ static int64_t build_row_offsets_par(const char* buf, size_t buf_size,
     /* Pass 1 is the bandwidth-bound count; pass 2 is the byte-at-a-time state
      * machine.  Measured 0.90 s / 3.42 s of the scan on the 8 GB file. */
     ray_progress_span_phase("scan: quotes", prog_base, prog_len / 5);
+    /* a task a cancel skipped counted nothing (#2210) */
+    uint64_t skips = ray_pool_skips(pool);
     ray_pool_dispatch_n(pool, csv_scan_count_fn, &ctx, (uint32_t)n_chunks);
-    if (ray_interrupted()) { ray_sys_free(blk); return -1; }
+    if (ray_pool_skipped(pool, skips) || ray_interrupted()) { ray_sys_free(blk); return -1; }
 
     uint64_t total_q = 0, total_term = 0;
     for (int64_t i = 0; i < n_chunks; i++) {
@@ -1371,7 +1374,7 @@ static int64_t build_row_offsets_par(const char* buf, size_t buf_size,
     ray_progress_span_phase("scan: rows", prog_base + prog_len / 5,
                             prog_len - prog_len / 5);
     ray_pool_dispatch_n(pool, csv_scan_rows_fn, &ctx, (uint32_t)n_chunks);
-    if (ray_interrupted()) {
+    if (ray_pool_skipped(pool, skips) || ray_interrupted()) {
         scratch_free(hdr);
         ray_sys_free(blk);
         return -1;
@@ -1910,6 +1913,9 @@ typedef struct {
      * deduplicated by independent tasks. */
     int            n_part;
     int            part_shift;
+    /* The SYM column whose value holds a NUL byte, which no symbol holds
+     * (table/sym.h): its intern failed.  -1: none. */
+    int            nul_col;
 } csv_dedup_ctx_t;
 
 static inline int csv_dedup_part(const csv_dedup_ctx_t* dd, uint32_t hash) {
@@ -2079,6 +2085,19 @@ static int64_t csv_col_ents_by_row(csv_dedup_ctx_t* dd, int i, csv_dedup_ent_t**
     return n;
 }
 
+/* A value or a column name with a NUL byte, which no symbol holds
+ * (table/sym.h): the column named, and the way to load the data. */
+static ray_t* csv_nul_value_error(const ray_csv_opts_t* opts, const int64_t* names, int c) {
+    ray_t* nm = names ? ray_sym_str(names[c]) : NULL;
+    return ray_error("domain", "%s: column '%.*s' holds a NUL byte, which a symbol "
+                     "cannot; type the column STR", opts && opts->op ? opts->op : "csv",
+                     nm ? (int)ray_str_len(nm) : 0, nm ? ray_str_ptr(nm) : "");
+}
+static ray_t* csv_nul_name_error(const ray_csv_opts_t* opts, int c) {
+    return ray_error("domain", "%s: the name of column %d holds a NUL byte, which a "
+                     "symbol cannot", opts && opts->op ? opts->op : "csv", c + 1);
+}
+
 static bool csv_intern_dicts_domain(csv_dedup_ctx_t* dd, int n_sym,
                                     int64_t* col_max_ids,
                                     uint64_t prog_base, uint64_t prog_len) {
@@ -2131,6 +2150,30 @@ static bool csv_intern_dicts_domain(csv_dedup_ctx_t* dd, int n_sym,
         }
     }
     if (ok) ok = ray_sym_domain_intern_batch(dom, k, strs, lens, hashes, pos);
+    else k = 0;
+    if (!ok) {
+        /* the batch refuses a new name with a NUL byte: whose column (the
+         * fill walk above, again) */
+        int64_t kk = 0;
+        for (int i = 0; i < n_sym && kk < k && dd->nul_col < 0; i++) {
+            int64_t ne = 0;
+            if (csv_col_dict_ok(dd, i)) {
+                for (int p = 0; p < dd->n_part; p++) ne += dd->dicts[i * dd->n_part + p].n_ents;
+            } else {
+                const csv_strref_t* refs = dd->str_refs[dd->cols[i]];
+                for (int64_t r = 0; r < dd->n_rows; r++) ne += refs[r].ptr != NULL;
+            }
+            /* a NUL name the file already holds (written before the rule)
+             * interned fine: the failure was another */
+            for (int64_t e = kk; e < kk + ne; e++)
+                if (ray_sym_has_nul(strs[e], lens[e]) &&
+                    ray_sym_domain_find(dom, strs[e], lens[e]) < 0) {
+                    dd->nul_col = dd->cols[i];
+                    break;
+                }
+            kk += ne;
+        }
+    }
 
     /* Hand the positions back in the same walk. */
     k = 0;
@@ -2200,6 +2243,10 @@ static bool csv_intern_dicts(csv_dedup_ctx_t* dd, int n_sym,
                 if (RAY_UNLIKELY((e & 1023) == 0 && ray_interrupted())) return false;
                 int64_t id = ray_sym_intern_no_split_unlocked(d->ents[e].ptr,
                                                               d->ents[e].len);
+                if (id < 0 && ray_sym_has_nul(d->ents[e].ptr, d->ents[e].len)) {
+                    dd->nul_col = c;
+                    return false;
+                }
                 if (id < 0) { ok = false; id = 0; }
                 d->ents[e].gid = id;
                 if (id > max_id) max_id = id;
@@ -2220,6 +2267,10 @@ static bool csv_intern_dicts(csv_dedup_ctx_t* dd, int n_sym,
                     continue;
                 }
                 int64_t id = ray_sym_intern_no_split_unlocked(refs[r].ptr, refs[r].len);
+                if (id < 0 && ray_sym_has_nul(refs[r].ptr, refs[r].len)) {
+                    dd->nul_col = c;
+                    return false;
+                }
                 if (id < 0) { ok = false; id = 0; }
                 ids[r] = (uint32_t)id;
                 saw_null |= (id == 0);
@@ -2403,6 +2454,7 @@ typedef struct {
     bool*             empties;     /* [n_cols] SYM/STR column wrote a null */
     bool              intern_ok;
     struct ray_sym_domain_s* dom;  /* SYM target domain, NULL = runtime */
+    bool              skipped;     /* a cancel skipped a task of the run */
 } csv_finalize_ctx_t;
 
 /* dispatch 1: [0, n_fill) fill a RAY_STR column, [n_fill, n_fill+n_sym) dedupe
@@ -2484,6 +2536,7 @@ static bool csv_finalize_run(csv_finalize_ctx_t* ctx, int* fill_cols,
     ctx->dd.dom       = ctx->dom;
     ctx->dd.n_part    = n_part;
     ctx->dd.part_shift = part_shift;
+    ctx->dd.nul_col   = -1;
 
     /* Slice the phase: dedupe+fill is the bulk, the serial intern touches only
      * distinct strings, the remap is one linear pass per SYM column.  Measured
@@ -2495,17 +2548,26 @@ static bool csv_finalize_run(csv_finalize_ctx_t* ctx, int* fill_cols,
     par = par && n_tasks > 0 && n_tasks <= (int64_t)RAY_POOL_INIT_TASKS;
 
     if (prog_len) ray_progress_span_phase("finalize", prog_base, w1);
+    uint64_t skips = ray_pool_skips(pool);
     if (par) ray_pool_dispatch_n(pool, csv_finalize_task, ctx, (uint32_t)n_tasks);
     else for (int64_t i = 0; i < n_tasks; i++) csv_finalize_task(ctx, 0, i, i + 1);
     /* Cancellation drains the ticket queue WITHOUT running fn, so a skipped
      * dedupe leaves dicts[i].done == false and codes unwritten.  Bail here
      * rather than letting step B fall back on 105 columns' worth of scratch we
-     * are about to throw away. */
-    if (ray_interrupted()) goto fail;
+     * are about to throw away; the pool's flag alone skips them too, and the
+     * load then answers cancel (ctx->skipped, #2210). */
+    if ((ctx->skipped = ray_pool_skipped(pool, skips)) || ray_interrupted()) goto fail;
 
     if (prog_len) ray_progress_span_phase("intern", prog_base + w1, w2);
     ctx->intern_ok = csv_intern_dicts(&ctx->dd, n_sym, ctx->sym_max_ids,
                                       prog_base + w1, w2);
+    /* The batch intern gives up on a cancel's flag even when a dispatch of
+     * its own skipped nothing (ray_sym_domain_intern_batch), as when the
+     * cancel came after the finalize dispatch above ran whole: the load
+     * answers cancel then, not a failure of its own (#2210). */
+    if (!ctx->intern_ok && pool &&
+        atomic_load_explicit(&pool->cancelled, memory_order_relaxed))
+        ctx->skipped = true;
     if (!ctx->intern_ok || ray_interrupted()) goto fail;
 
     if (n_sym > 0) {
@@ -2516,7 +2578,7 @@ static bool csv_finalize_run(csv_finalize_ctx_t* ctx, int* fill_cols,
                                      (uint32_t)n_sym);
         else for (int64_t i = 0; i < n_sym; i++)
             csv_dedup_map_task(&ctx->dd, 0, i, i + 1);
-        if (ray_interrupted()) goto fail;
+        if ((ctx->skipped = ray_pool_skipped(pool, skips)) || ray_interrupted()) goto fail;
     }
 
     for (int i = 0; i < n_sym * n_part; i++) csv_dedup_release(&dicts[i]);
@@ -3395,7 +3457,9 @@ CSV_NOINLINE static bool csv_parse_serial(const char* buf, size_t buf_size,
  * smallest row any worker saw, so the parallel answer is the serial one.
  * -------------------------------------------------------------------------- */
 
-static void csv_parse_all(csv_par_ctx_t* ctx, bool strict, csv_bad_t* bad) {
+/* False when a cancel skipped a task of the parse: its rows hold nothing
+ * (#2210). */
+static bool csv_parse_all(csv_par_ctx_t* ctx, bool strict, csv_bad_t* bad) {
     bad->row = INT64_MAX; bad->col = -1; bad->kind = 0;
     bool* col_had_null = ctx->worker_had_null;
     csv_esc_block_t** esc_out = ctx->worker_esc;
@@ -3420,8 +3484,10 @@ static void csv_parse_all(csv_par_ctx_t* ctx, bool strict, csv_bad_t* bad) {
                 pctx.worker_bad = (csv_bad_t*)(void*)scratch;
                 for (uint32_t w = 0; w < n_workers; w++) pctx.worker_bad[w] = *bad;
             }
+            uint64_t skips = ray_pool_skips(pool);
             ray_pool_dispatch(pool, strict ? csv_parse_fn_strict : csv_parse_fn,
                               &pctx, ctx->n_rows);
+            bool all = !ray_pool_skipped(pool, skips);
             for (uint32_t w = 0; w < n_workers; w++) {
                 for (int c = 0; c < ncols; c++) {
                     if (pctx.worker_had_null[(size_t)w * (size_t)ncols + (size_t)c])
@@ -3437,7 +3503,7 @@ static void csv_parse_all(csv_par_ctx_t* ctx, bool strict, csv_bad_t* bad) {
                 if (strict && pctx.worker_bad[w].row < bad->row) *bad = pctx.worker_bad[w];
             }
             ray_sys_free(scratch);
-            return;
+            return all;
         }
     }
     if (strict) {
@@ -3450,6 +3516,7 @@ static void csv_parse_all(csv_par_ctx_t* ctx, bool strict, csv_bad_t* bad) {
                                ctx->resolved_types, ctx->col_data, ctx->str_refs,
                                col_had_null, esc_out, ctx->esc_oom);
     }
+    return true;
 }
 
 /* Text for a strict error, written to `out` (NUL-terminated) in at most
@@ -3911,6 +3978,7 @@ static ray_t* csv_materialize_rows(const char* path,
     }
 
     csv_bad_t bad;
+    bool skipped = false;   /* a cancel skipped a task of the parse */
     {
         csv_par_ctx_t ctx = {
             .buf                = buf,
@@ -3928,10 +3996,10 @@ static ray_t* csv_materialize_rows(const char* path,
             .worker_esc         = &esc,
             .esc_oom            = &esc_oom,
         };
-        csv_parse_all(&ctx, strict, &bad);
+        skipped = !csv_parse_all(&ctx, strict, &bad);
     }
 
-    if (ray_interrupted()) {
+    if (skipped || ray_interrupted()) {
         csv_esc_free(esc);
         for (int c = 0; c < ncols; c++) scratch_free(str_ref_hdrs[c]);
         for (int c = 0; c < ncols; c++) ray_release(col_vecs[c]);
@@ -3972,11 +4040,14 @@ static ray_t* csv_materialize_rows(const char* path,
         /* No progress span on the conversion path — pass a zero-length slice. */
         bool fin_ok = csv_finalize_run(&fctx, fill_cols, fill_ok,
                                        sym_cols, col_wrote_null, 0, 0);
-        if (!fin_ok || ray_interrupted()) {
+        bool cancel = fctx.skipped || ray_interrupted();
+        if (!fin_ok || cancel) {
             csv_esc_free(esc);
             for (int c = 0; c < ncols; c++) scratch_free(str_ref_hdrs[c]);
             for (int c = 0; c < ncols; c++) ray_release(col_vecs[c]);
-            return ray_interrupted() ? ray_error("cancel", "interrupted") : NULL;
+            if (cancel) return ray_error("cancel", "interrupted");
+            return fctx.dd.nul_col >= 0 ? csv_nul_value_error(opts, col_name_ids, fctx.dd.nul_col)
+                                        : NULL;
         }
     }
 
@@ -4217,6 +4288,13 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
             char* dyn_esc = NULL;
             p = scan_field(p, buf_end, delimiter, &fld, &flen, esc_buf, &dyn_esc);
             col_name_ids[c] = ray_sym_intern(fld, flen);
+            if (col_name_ids[c] < 0) {
+                ray_t* e = ray_sym_has_nul(fld, flen) ? csv_nul_name_error(opts, c)
+                                                      : ray_error("oom", NULL);
+                if (dyn_esc) ray_sys_free(dyn_esc);
+                ray_vm_unmap_file(buf, file_size);
+                return e;
+            }
             if (dyn_esc) ray_sys_free(dyn_esc);
         }
         /* Consume exactly one line terminator (\r, \n, or \r\n) after the
@@ -4235,6 +4313,10 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
             snprintf(name, sizeof(name), "V%d", c + 1);
             col_name_ids[c] = ray_sym_intern(name, strlen(name));
         }
+    }
+    {
+        ray_t* nerr = ray_names_check(col_name_ids, ncols, opts && opts->op ? opts->op : ".csv.read");
+        if (nerr) { ray_vm_unmap_file(buf, file_size); return nerr; }
     }
 
     size_t data_offset = (size_t)(p - buf);
@@ -4383,6 +4465,7 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
 
     ray_progress_span_phase("parse", prog_scan_end, prog_parse_end - prog_scan_end);
     csv_bad_t bad;
+    bool skipped = false;   /* a cancel skipped a task of the parse */
     {
         csv_par_ctx_t ctx = {
             .buf                = buf,
@@ -4400,10 +4483,10 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
             .worker_esc         = &esc,
             .esc_oom            = &esc_oom,
         };
-        csv_parse_all(&ctx, strict, &bad);
+        skipped = !csv_parse_all(&ctx, strict, &bad);
     }
 
-    if (ray_interrupted()) goto fail_parsed_cancel;
+    if (skipped || ray_interrupted()) goto fail_parsed_cancel;
     if (RAY_UNLIKELY(atomic_load_explicit(&esc_oom, memory_order_relaxed))) {
         result = ray_error("oom", NULL);
         goto fail_parsed;
@@ -4442,11 +4525,18 @@ static ray_t* csv_read_named_opts_inner(const char* path, char delimiter, bool h
                                        sym_cols, col_wrote_null,
                                        prog_parse_end,
                                        (uint64_t)file_size - prog_parse_end);
-        if (!fin_ok || ray_interrupted()) {
-            if (ray_interrupted()) goto fail_parsed_cancel;
+        bool cancel = fctx.skipped || ray_interrupted();
+        if (!fin_ok || cancel) {
+            if (cancel) goto fail_parsed_cancel;
             csv_esc_free(esc);
             for (int c = 0; c < ncols; c++) scratch_free(str_ref_hdrs[c]);
             for (int c = 0; c < ncols; c++) ray_release(col_vecs[c]);
+            if (fctx.dd.nul_col >= 0) {
+                ray_t* e = csv_nul_value_error(opts, col_name_ids, fctx.dd.nul_col);
+                scratch_free(row_offsets_hdr);
+                ray_vm_unmap_file(buf, file_size);
+                return e;
+            }
             goto fail_offsets;
         }
     }
@@ -4664,7 +4754,9 @@ bool ray_csv_source_failure(const char** call, int* errnum) {
  * shows its message; any other chunk error is reported by its code alone. */
 static void csv_keep_strict_error(ray_t* tbl, ray_err_t err, ray_csv_opts_t* opts) {
     if (!tbl) return;
-    if (err == RAY_ERR_PARSE && opts && opts->strict && !opts->err) opts->err = tbl;
+    /* a strict parse error, or the value no symbol holds (the column named) */
+    if ((err == RAY_ERR_PARSE || err == RAY_ERR_DOMAIN) && opts &&
+        (opts->strict || err == RAY_ERR_DOMAIN) && !opts->err) opts->err = tbl;
     else ray_error_free(tbl);
 }
 
@@ -4773,6 +4865,14 @@ static ray_err_t csv_save_splayed_to_dir(const char* path, char delimiter, bool 
             char* dyn_esc = NULL;
             p = scan_field(p, buf_end, delimiter, &fld, &flen, esc_buf, &dyn_esc);
             col_name_ids[c] = ray_sym_intern(fld, flen);
+            if (col_name_ids[c] < 0) {
+                bool nul = ray_sym_has_nul(fld, flen);
+                if (dyn_esc) ray_sys_free(dyn_esc);
+                ray_vm_unmap_file(buf, file_size);
+                if (!nul) return RAY_ERR_OOM;
+                if (opts && !opts->err) opts->err = csv_nul_name_error(opts, c);
+                return RAY_ERR_DOMAIN;
+            }
             if (dyn_esc) ray_sys_free(dyn_esc);
         }
         p = csv_skip_eol(p, buf_end);   /* LF, CRLF, CR or LFCR (#1891) */
@@ -4787,6 +4887,14 @@ static ray_err_t csv_save_splayed_to_dir(const char* path, char delimiter, bool 
             char name[32];
             snprintf(name, sizeof(name), "V%d", c + 1);
             col_name_ids[c] = ray_sym_intern(name, strlen(name));
+        }
+    }
+    {
+        ray_t* nerr = ray_names_check(col_name_ids, ncols, opts && opts->op ? opts->op : ".csv");
+        if (nerr) {
+            if (opts && !opts->err) opts->err = nerr; else ray_error_free(nerr);
+            ray_vm_unmap_file(buf, file_size);
+            return RAY_ERR_DOMAIN;
         }
     }
 
@@ -5224,6 +5332,14 @@ static ray_err_t csv_save_parted_impl(const char* path, char delimiter, bool hea
             char* dyn_esc = NULL;
             p = scan_field(p, buf_end, delimiter, &fld, &flen, esc_buf, &dyn_esc);
             col_name_ids[c] = ray_sym_intern(fld, flen);
+            if (col_name_ids[c] < 0) {
+                bool nul = ray_sym_has_nul(fld, flen);
+                if (dyn_esc) ray_sys_free(dyn_esc);
+                ray_vm_unmap_file(buf, file_size);
+                if (!nul) return RAY_ERR_OOM;
+                if (opts && !opts->err) opts->err = csv_nul_name_error(opts, c);
+                return RAY_ERR_DOMAIN;
+            }
             if (dyn_esc) ray_sys_free(dyn_esc);
         }
         p = csv_skip_eol(p, buf_end);   /* LF, CRLF, CR or LFCR (#1891) */
@@ -5238,6 +5354,14 @@ static ray_err_t csv_save_parted_impl(const char* path, char delimiter, bool hea
             char name[32];
             snprintf(name, sizeof(name), "V%d", c + 1);
             col_name_ids[c] = ray_sym_intern(name, strlen(name));
+        }
+    }
+    {
+        ray_t* nerr = ray_names_check(col_name_ids, ncols, opts && opts->op ? opts->op : ".csv");
+        if (nerr) {
+            if (opts && !opts->err) opts->err = nerr; else ray_error_free(nerr);
+            ray_vm_unmap_file(buf, file_size);
+            return RAY_ERR_DOMAIN;
         }
     }
 

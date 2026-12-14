@@ -1,0 +1,243 @@
+;; @requires: posix  (fixtures are made through a POSIX shell via .sys.exec)
+;; A symbol is a name: a NEW one holding a NUL byte is refused with a domain
+;; error.  Symbol text crosses the wire (ser, IPC, the journal) NUL-terminated,
+;; so such a symbol came back truncated (or desynced the reader).  Binary text
+;; belongs in a STR, which carries its length.
+;; M: the error's message (the formatted value forces a lazy result).
+(set M (fn [f] (try (do (format "%" (f)) "no error") (fn [e] (at e 'msg)))))
+(set NUL "symbol contains a NUL byte (binary text belongs in a STR)")
+
+;; cast: atom, STR vector, list
+(as 'SYMBOL "a\000b") !- domain
+(M (fn [] (as 'SYMBOL "a\000b"))) -- NUL
+(M (fn [] (as 'SYMBOL "\000"))) -- NUL
+(M (fn [] (as 'SYMBOL (as 'STR (list "x" "a\000b"))))) -- NUL
+(M (fn [] (as 'SYMBOL (list "x" "a\000b")))) -- NUL
+(as 'SYMBOL "ab") -- 'ab
+(type (as 'SYMBOL (list "x" "y"))) -- 'SYM
+
+;; replace, the string op that can put a NUL into a symbol: the atom, the row
+;; loop, and columns long enough for the by-code path (few and many distinct
+;; results; its own dictionary refuses, then the row loop answers)
+(replace 'abc "b" "\000") !- domain
+(M (fn [] (replace 'abc "b" "\000"))) -- NUL
+(M (fn [] (replace (take ['abc 'xbz] 10) "b" "\000"))) -- NUL
+(M (fn [] (replace (take ['abc 'xbz] 5000) "b" "\000"))) -- NUL
+(M (fn [] (replace (as 'SYMBOL (map (fn [i] (format "k%" i)) (til 5000))) "k" "\000"))) -- NUL
+(set T (table [s n] (list (take ['ab 'cd] 5000) (til 5000))))
+(M (fn [] (select {x: (replace s "b" "\000") from: T}))) -- NUL
+(replace 'abc "b" "x") -- 'axc
+
+;; read-value stages the symbols of the text and commits them at once: the
+;; NUL name is refused before any of them enters the table
+(read-value "(as 'SYM \"a\\000b\")") !- domain
+(M (fn [] (read-value "(as 'SYM \"a\\000b\")"))) -- (concat "read-value: " NUL)
+(M (fn [] (read-value "(as 'SYM [\"rvok\" \"a\\000b\"])"))) -- (concat "read-value: " NUL)
+(read-value "(as 'SYM \"rvplain\")") -- 'rvplain
+
+;; a SYM `if` with a text atom arm (a STR vector arm makes a LIST result)
+(set T5 (table [n s] (list (til 5) (take ['p 'q] 5))))
+(M (fn [] (select {x: (if (> n 2) s "a\000b") from: T5}))) -- NUL
+(M (fn [] (select {x: (if (> n 2) "a\000b" s) from: T5}))) -- NUL
+(at (select {x: (if (> n 2) s "ok") from: T5}) 'x) -- ['ok 'ok 'ok 'q 'p]
+
+;; a datalog rule head constant is a symbol
+(set Dl (assert-fact (datoms) 1 'role 'user))
+(M (fn [] (query Dl (find ?x) (where (lit ?x)) (rules ((lit "a\000b") (?e :role 'user)))))) -- NUL
+
+;; STR keeps NUL bytes and round-trips
+(count (de (ser "a\000b"))) -- 3
+(identical (de (ser "a\000b")) "a\000b") -- true
+(identical (de (ser (list "a\000b" 'q))) (list "a\000b" 'q)) -- true
+
+;; CSV: a SYM column refuses the value, naming the column (in memory, splayed
+;; through the table's symbol file, parted); typed STR it loads and round-trips
+(.sys.exec "rm -rf /tmp/rfl_symnul && mkdir -p /tmp/rfl_symnul") -- 0
+(write "/tmp/rfl_symnul/v.csv" "id,s\n1,a\000b\n2,c\n")
+(.csv.read [I64 SYM] "/tmp/rfl_symnul/v.csv") !- domain
+(M (fn [] (.csv.read [I64 SYM] "/tmp/rfl_symnul/v.csv"))) -- ".csv.read: column 's' holds a NUL byte, which a symbol cannot; type the column STR"
+(M (fn [] (.csv.splayed [I64 SYM] "/tmp/rfl_symnul/v.csv" "/tmp/rfl_symnul/sp"))) -- ".csv.splayed: column 's' holds a NUL byte, which a symbol cannot; type the column STR"
+(M (fn [] (.csv.parted [I64 SYM] "/tmp/rfl_symnul/v.csv" "/tmp/rfl_symnul/pt" 't))) -- ".csv.parted: column 's' holds a NUL byte, which a symbol cannot; type the column STR"
+(set t (.csv.read [I64 STR] "/tmp/rfl_symnul/v.csv"))
+(count (at (at t 's) 0)) -- 3
+(identical (de (ser t)) t) -- true
+(.csv.splayed [I64 STR] "/tmp/rfl_symnul/v.csv" "/tmp/rfl_symnul/sp2")
+(identical (at (.db.splayed.get "/tmp/rfl_symnul/sp2/") 's) (at t 's)) -- true
+
+;; CSV: a column name is a symbol
+(write "/tmp/rfl_symnul/h.csv" "id,a\000b\n1,x\n")
+(.csv.read "/tmp/rfl_symnul/h.csv") !- domain
+(M (fn [] (.csv.read "/tmp/rfl_symnul/h.csv"))) -- ".csv.read: the name of column 2 holds a NUL byte, which a symbol cannot"
+(M (fn [] (.csv.splayed "/tmp/rfl_symnul/h.csv" "/tmp/rfl_symnul/sp3"))) -- ".csv.splayed: the name of column 2 holds a NUL byte, which a symbol cannot"
+(M (fn [] (.csv.parted "/tmp/rfl_symnul/h.csv" "/tmp/rfl_symnul/pt2" 't))) -- ".csv.parted: the name of column 2 holds a NUL byte, which a symbol cannot"
+
+;; Parquet, plain (nul-0) and dictionary (nul-1) pages: read as STR the values
+;; load; typed SYM they are refused, in memory, splayed (direct and grouped
+;; symbol imports) and parted
+(.sys.exec "python3 test/data/parquet/generate.py --nul-byte /tmp/rfl_symnul") -- 0
+(set PQ "a value holds a NUL byte, which a symbol cannot; read the column as STR (column s)")
+(count (at (at (.parquet.read "/tmp/rfl_symnul/nul-0.parquet") 's) 1)) -- 3
+(count (at (at (.parquet.read "/tmp/rfl_symnul/nul-1.parquet") 's) 1)) -- 3
+(.parquet.read {types: [I64 SYM]} "/tmp/rfl_symnul/nul-0.parquet") !- parquet
+(M (fn [] (.parquet.read {types: [I64 SYM]} "/tmp/rfl_symnul/nul-0.parquet"))) -- PQ
+(M (fn [] (.parquet.read {types: [I64 SYM]} "/tmp/rfl_symnul/nul-1.parquet"))) -- PQ
+(M (fn [] (.parquet.splayed [I64 SYM] "/tmp/rfl_symnul/nul-0.parquet" "/tmp/rfl_symnul/pq0"))) -- PQ
+(M (fn [] (.parquet.splayed [I64 SYM] "/tmp/rfl_symnul/nul-1.parquet" "/tmp/rfl_symnul/pq1"))) -- PQ
+(M (fn [] (.parquet.parted [I64 SYM] "/tmp/rfl_symnul/nul-1.parquet" "/tmp/rfl_symnul/pq2" 't))) -- PQ
+(.os.setenv "RAY_PQ_SYM_MODE" "grouped") -- "grouped"
+(M (fn [] (.parquet.splayed [I64 SYM] "/tmp/rfl_symnul/nul-0.parquet" "/tmp/rfl_symnul/pq3"))) -- PQ
+(M (fn [] (.parquet.splayed [I64 SYM] "/tmp/rfl_symnul/nul-1.parquet" "/tmp/rfl_symnul/pq4"))) -- PQ
+(.os.setenv "RAY_PQ_SYM_MODE" "") -- ""
+(M (fn [] (.parquet.read "/tmp/rfl_symnul/nul-name.parquet"))) -- "a column name holds a NUL byte, which a symbol cannot"
+;; A symbol file written before the rule holds a name with a NUL byte (made
+;; here by patching the symbol file of a saved table copy: legQnul becomes
+;; leg, NUL, nul).  It enters the runtime table as written and every operation
+;; answers as for any name; storage is length-prefixed, so it saves and loads.
+(.db.splayed.set "/tmp/rfl_symnul/db0/t/" (table [id s k] (list [1 2 3] ['legQnul 'c 'legQnul] ['x 'y 'z])))
+(write "/tmp/rfl_symnul/patch.py" "import os,shutil,sys\nsrc,dst=sys.argv[1],sys.argv[2]\nshutil.copytree(src,dst)\nn=0\nfor d,_,fs in os.walk(dst):\n    for f in fs:\n        p=os.path.join(d,f)\n        b=open(p,'rb').read()\n        if b'legQnul' in b:\n            open(p,'wb').write(b.replace(b'legQnul',b'leg\\x00nul')); n+=1\nsys.exit(0 if n else 1)\n")
+(.sys.exec "python3 /tmp/rfl_symnul/patch.py /tmp/rfl_symnul/db0 /tmp/rfl_symnul/db1") -- 0
+(set L (.db.splayed.get "/tmp/rfl_symnul/db1/t/"))
+(count L) -- 3
+(set N (at (at L 's) 0))
+(as 'STR N) -- "leg\000nul"
+(at (at L 's) 1) -- 'c
+(== (at L 's) N) -- [true false true]
+;; lookups that never create find it: == against a string, find, in
+(at (select {from: L where: (== s "leg\000nul")}) 'id) -- [1 3]
+(at (select {from: L where: (== s 'c)}) 'id) -- [2]
+(find (at L 's) N) -- 0
+(in N (at L 's)) -- true
+;; group, sort, distinct
+(set G (xasc (select {n: (count id) from: L by: s}) 's))
+(at G 'n) -- [1 2]
+(== (at G 's) N) -- [false true]
+(at (asc (at L 's)) 0) -- 'c
+(== (asc (at L 's)) N) -- [false true true]
+(at (xasc L 's) 'id) -- [2 1 3]
+(== (distinct (at L 's)) N) -- [true false]
+;; identical tells it from other names (the unpatched one among them)
+(identical (at L 's) ['c 'c 'c]) -- false
+(identical (at L 's) ['legQnul 'c 'legQnul]) -- false
+(identical (at L 's) (concat (concat (enlist N) 'c) N)) -- true
+;; concat with a symbol atom on either side, min, max
+(== (concat (at L 's) 'z) N) -- [true false true false]
+(at (concat (at L 's) 'z) 3) -- 'z
+(== (concat 'z (at L 's)) N) -- [false true false true]
+(min (at L 's)) -- 'c
+(== (max (at L 's)) N) -- true
+;; the display escapes the NUL byte
+(format "%" (dict (distinct (at L 's)) [1 2])) -- "{leg\\000nul:1 c:2}"
+(format "%" (group (at L 's))) -- "{leg\\000nul:[0 2] c:[1]}"
+;; a SYM `if` over the file's column
+(== (at (select {x: (if (> id 1) s 'z) from: L}) 'x) N) -- [false false true]
+;; upsert: the other symbol column keeps its values
+(set U (upsert L 1 (table [id s k] (list [2 4] (concat 'q N) ['y2 'w]))))
+(at U 'id) -- [1 2 3 4]
+(== (at U 's) N) -- [true false true true]
+(at (at U 's) 1) -- 'q
+(at U 'k) -- ['x 'y2 'z 'w]
+;; saved to a new place (the file's domain, and the runtime one after the
+;; upsert) and loaded back: the same names
+(.db.splayed.set "/tmp/rfl_symnul/db2/t/" L)
+(set L2 (.db.splayed.get "/tmp/rfl_symnul/db2/t/"))
+(identical (at L2 's) (at L 's)) -- true
+(== (at L2 's) N) -- [true false true]
+(.db.splayed.set "/tmp/rfl_symnul/db3/t/" U)
+(set L3 (.db.splayed.get "/tmp/rfl_symnul/db3/t/"))
+(identical (at L3 's) (at U 's)) -- true
+(at L3 'k) -- ['x 'y2 'z 'w]
+;; the same table loaded a second time
+(set L4 (.db.splayed.get "/tmp/rfl_symnul/db1/t/"))
+(identical (at L4 's) (at L 's)) -- true
+;; a parted place: two partitions over the root's symbol file
+(.db.splayed.set "/tmp/rfl_symnul/p/2024.01.01/t/" L "/tmp/rfl_symnul/p/.sym")
+(.db.splayed.set "/tmp/rfl_symnul/p/2024.01.02/t/" U "/tmp/rfl_symnul/p/.sym")
+(set P (.db.parted.get "/tmp/rfl_symnul/p/" 't))
+(count P) -- 7
+(== (at (select {s: s from: P}) 's) N) -- [true false true true false true true]
+;; a LIST column holds it as an atom, stored as its text (read back by a
+;; fresh process below, whose runtime table does not hold it yet)
+(.db.splayed.set "/tmp/rfl_symnul/db5/t/" (table [a] (list (list (list N 1) (list 'c 2)))))
+;; The same operations in a process whose runtime table does not hold the
+;; name yet (N above made it known here): C evaluates the text `e`, an
+;; expression giving a string, in a fresh process that has only loaded the
+;; patched table as L; an error answers as "error: " and its message.  db6 is
+;; a second patched copy, with a symbol file of its own.
+(.sys.exec "python3 /tmp/rfl_symnul/patch.py /tmp/rfl_symnul/db0 /tmp/rfl_symnul/db6") -- 0
+(set C (fn [e] (do (.sys.exec "rm -f /tmp/rfl_symnul/c.out") (write "/tmp/rfl_symnul/c.rfl" (concat (concat "(set L (.db.splayed.get \"/tmp/rfl_symnul/db1/t/\"))\n(write \"/tmp/rfl_symnul/c.out\" (try " e) " (fn [x] (concat \"error: \" (at x 'msg)))))\n")) (.sys.exec "./rayforce /tmp/rfl_symnul/c.rfl > /dev/null < /dev/null") (read "/tmp/rfl_symnul/c.out"))))
+(C "(as 'STR (at (at L 's) 0))") -- "leg\000nul"
+(C "(format \"%\" (at (select {from: L where: (== s \"leg\\000nul\")}) 'id))") -- "[1 3]"
+(C "(format \"%\" (== (at L 's) (at (at L 's) 2)))") -- "[true false true]"
+(C "(format \"%\" (== (at L 's) (at (.db.splayed.get \"/tmp/rfl_symnul/db6/t/\") 's)))") -- "[true true true]"
+(C "(format \"%\" (dict (distinct (at L 's)) [1 2]))") -- "{leg\\000nul:1 c:2}"
+(C "(format \"%\" (dict [a b c] (at L 's)))") -- "{a:leg\\000nul b:c c:leg\\000nul}"
+(C "(format \"%\" (group (at L 's)))") -- "{leg\\000nul:[0 2] c:[1]}"
+(C "(format \"%\" (xasc (select {n: (count id) from: L by: s}) 's))") -- "(table [s n] (list [c leg\\000nul] [1 2]))"
+(C "(do (set D (dict (distinct (at L 's)) [1 2])) (format \"%\" (at (.repl.inspect 'D) 'keys)))") -- "[c leg\\000nul]"
+(C "(format \"%\" (asc (at L 's)))") -- "[c leg\\000nul leg\\000nul]"
+(C "(format \"%\" (asc (at (full-join [s] L (table [s v] (list ['zz] [9]))) 's)))") -- "[c leg\\000nul leg\\000nul zz]"
+(C "(format \"%\" (distinct (at L 's)))") -- "[leg\\000nul c]"
+(C "(format \"%\" (concat (at L 's) 'z))") -- "[leg\\000nul c leg\\000nul z]"
+(C "(format \"%\" (concat 'z (at L 's)))") -- "[z leg\\000nul c leg\\000nul]"
+(C "(format \"%\" (min (at L 's)))") -- "c"
+(C "(as 'STR (max (at L 's)))") -- "leg\000nul"
+(C "(format \"%\" (at (select {x: (if (> id 1) s 'z) from: L}) 'x))") -- "[z c leg\\000nul]"
+(C "(format \"%\" (at (upsert L 1 (table [id s k] (list [2 4] ['q 'r] ['y2 'w]))) 's))") -- "[leg\\000nul q leg\\000nul r]"
+(C "(do (.db.splayed.set \"/tmp/rfl_symnul/c1/t/\" L) (format \"%\" (at (.db.splayed.get \"/tmp/rfl_symnul/c1/t/\") 's)))") -- "[leg\\000nul c leg\\000nul]"
+(C "(do (.db.splayed.set \"/tmp/rfl_symnul/c2/t/\" (upsert L 1 (table [id s k] (list [2 4] ['q 'r] ['y2 'w])))) (format \"%\" (at (.db.splayed.get \"/tmp/rfl_symnul/c2/t/\") 's)))") -- "[leg\\000nul q leg\\000nul r]"
+(C "(do (.db.splayed.set \"/tmp/rfl_symnul/c3/2024.01.01/t/\" L \"/tmp/rfl_symnul/c3/.sym\") (format \"%\" (at (select {s: s from: (.db.parted.get \"/tmp/rfl_symnul/c3/\" 't)}) 's)))") -- "[leg\\000nul c leg\\000nul]"
+;; the name a save appended to the new place's symbol file is refused by the wire
+(C "(do (.db.splayed.set \"/tmp/rfl_symnul/c4/t/\" L) (ser (at (.db.splayed.get \"/tmp/rfl_symnul/c4/t/\") 's)))") -- "error: serialize: symbol 'leg\\000nul' contains a NUL byte, which the wire format cannot carry"
+
+;; The wire ends a name at NUL: serializing the name is refused, naming it,
+;; whatever holds it (an atom, a vector, a list, dict keys, a table's cells,
+;; a column name) and before a byte is written
+(set W "serialize: symbol 'leg\\000nul' contains a NUL byte, which the wire format cannot carry")
+(ser N) !- domain
+(M (fn [] (ser N))) -- W
+(M (fn [] (ser (at L 's)))) -- W
+(M (fn [] (ser (concat 'z (at L 's))))) -- W
+;; a vector of many names, past the encode cache's sample
+(M (fn [] (ser (concat (as 'SYMBOL (map (fn [i] (format "nulmany%" i)) (til 300))) N)))) -- W
+(M (fn [] (ser (list 1 N)))) -- W
+(M (fn [] (ser (dict (distinct (at L 's)) [1 2])))) -- W
+(M (fn [] (ser L))) -- W
+(M (fn [] (ser (table (enlist N) (list [1 2]))))) -- W
+(M (fn [] (ser P))) -- W
+(M (fn [] (ser (at L2 's)))) -- W
+;; a symbol file a save appends the name to while a loaded table holds it
+(.db.splayed.set "/tmp/rfl_symnul/q/2024.01.01/t/" (table [s] (list ['c 'd])) "/tmp/rfl_symnul/q/.sym")
+(set Q1 (.db.parted.get "/tmp/rfl_symnul/q/" 't))
+(.db.splayed.set "/tmp/rfl_symnul/q/2024.01.02/t/" (table [s] (list (at L 's))) "/tmp/rfl_symnul/q/.sym")
+(set Q2 (.db.parted.get "/tmp/rfl_symnul/q/" 't))
+(count Q2) -- 5
+(M (fn [] (ser Q2))) -- W
+(count (de (ser (at L 'k)))) -- 3
+;; IPC: a client's send and a server's reply holding it are refused, and the
+;; connection takes the next request
+(.sys.exec "test/serve.sh /tmp/rfl_symnul/srv") -- 0
+(set h (.ipc.open (format "127.0.0.1:%" (trim (read "/tmp/rfl_symnul/srv/port")))))
+(.ipc.send h "(+ 1 2)") -- 3
+(.ipc.send h N) !- domain
+(M (fn [] (.ipc.send h N))) -- W
+(M (fn [] (.ipc.send h (list 'count (at L 's))))) -- W
+(.ipc.send h "(+ 1 3)") -- 4
+(M (fn [] (.ipc.post h (at L 's)))) -- W
+(.ipc.send h "(set L (.db.splayed.get \"/tmp/rfl_symnul/db1/t/\")) (count L)") -- 3
+;; a one-cell vector of the file's column is a topic, as its atom would be,
+;; while nothing in this server has resolved the name yet
+(.ipc.send h "(.mc.sub (take (at L 's) 1))") -- 1
+(.ipc.send h "(do (.mc.unsub (take (at L 's) 1)) 1)") -- 1
+(M (fn [] (.ipc.send h "(at L 's)"))) -- W
+(.ipc.send h "(+ 1 4)") -- 5
+(M (fn [] (.ipc.send h "L"))) -- W
+(.ipc.send h "(at L 'k)") -- ['x 'y 'z]
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop /tmp/rfl_symnul/srv KILL") -- 0
+;; A fresh process under -l: the LIST column's atom loads, and .log.write
+;; refuses the name and writes the next value
+(write "/tmp/rfl_symnul/j.rfl" "(set A (at (.db.splayed.get \"/tmp/rfl_symnul/db5/t/\") 'a))\n(write \"/tmp/rfl_symnul/a.out\" (as 'STR (at (at A 0) 0)))\n(set L (.db.splayed.get \"/tmp/rfl_symnul/db1/t/\"))\n(write \"/tmp/rfl_symnul/j.out\" (try (do (.log.write (at L 's)) \"no error\") (fn [e] (at e 'msg))))\n(.log.write 1)\n")
+(.sys.exec "./rayforce -l /tmp/rfl_symnul/j /tmp/rfl_symnul/j.rfl > /dev/null") -- 0
+(read "/tmp/rfl_symnul/a.out") -- "leg\000nul"
+(read "/tmp/rfl_symnul/j.out") -- (concat ".log.write: " W)
+(.sys.exec "rm -rf /tmp/rfl_symnul") -- 0

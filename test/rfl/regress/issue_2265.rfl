@@ -1,0 +1,45 @@
+;; A select's aggregate of an if whose conditions are one value and that
+;; has an effect reads the if over the whole columns once, as the update
+;; does: the arm taken runs once, its one value standing for every row, and
+;; an arm not taken does not run (#2265).  Row by row the condition saw one
+;; row at a time.
+(set t (table [v] (list [1 2 3 4])))
+(set n 0)
+(set H (fn [x] (set n (+ n 1)) x))
+(at (select {r: (sum (if (> (sum v) 5) (do (set n (+ n 1)) 2) v)) from: t}) 'r) -- [8]
+n -- 1
+(at (select {r: (sum (if (> (sum v) 5) 2 v)) from: t}) 'r) -- [8]
+(set n 0)
+(at (select {r: (sum (if true (H 2) v)) from: t}) 'r) -- [8]
+n -- 1
+(set n 0)
+(at (select {r: (sum (if (> (sum v) 5) 2 (do (set n (+ n 1)) v))) from: t}) 'r) -- [8]
+n -- 0
+(set n 0)
+(at (select {r: (max (if (< (sum v) 5) (H 2) v)) from: t}) 'r) -- [4]
+n -- 0
+;; under where:, the kept rows
+(set n 0)
+(at (select {r: (sum (if (> (sum v) 5) (do (set n (+ n 1)) 2) v)) from: t where: (> v 1)}) 'r) -- [6]
+n -- 1
+;; as the update gives it
+(set n 0)
+(at (update {r: (sum (if (> (sum v) 5) (do (set n (+ n 1)) 2) v)) from: t}) 'r) -- [8 8 8 8]
+n -- 1
+(set n 0)
+(first (at (select {r: (prod (if (> (count v) 2) (H 2) v)) from: t}) 'r)) -- (first (at (update {r: (prod (if (> (count v) 2) (H 2) v)) from: t}) 'r))
+;; an arm not taken is not read: its aggregate's effect does not run and its
+;; error is no error; a condition naming a row column keeps the old route
+(set T2 (table [v s] (list [1 2 3 4] ['a 'b 'a 'b])))
+(set n 0)
+(at (select {r: (sum (if (> (sum v) 5) (do (set n (+ n 1)) 2) (sum (H v)))) from: T2}) 'r) -- [8]
+n -- 1
+(set n 0)
+(at (select {r: (sum (if (> (sum v) 5) (do (set n (+ n 1)) 1) (sum s))) from: T2}) 'r) -- [4]
+n -- 1
+(set n 0)
+(at (select {r: (sum (if (> v 0) (do (set n (+ n 1)) 1) (sum s))) from: T2}) 'r) -- [4]
+n -- 4
+(set n 0)
+(at (select {r: (sum (if (> v (max (H v))) 1 0)) from: T2}) 'r) -- [0]
+n -- 1

@@ -1,8 +1,8 @@
 ;; date, time, trunc, split and .emb.tokens map a free vector element by
 ;; element (#1755): an aggregate over a global as long as the table reads
 ;; each group's slice and the rows where: keeps, as over the column; one of
-;; any other length is the length error every row-shaped position gives
-;; (#1492), as under dd; a LIST global is one whole value.
+;; any other length is aggregated whole, as the direct call (#2360), as under
+;; dd; a LIST global is one whole value.
 (set M (.emb.model.get "test/data/emb/tiny"))
 (set TS [2024.03.01D10:00:00.000 2024.01.05D09:30:00.000 2024.03.01D23:59:00.000 2024.02.07D11:00:00.000])
 (set SS ["a,b" "c" "d,e,f" "g,h"])
@@ -27,21 +27,21 @@
 (at (update {from: t r: (count (.emb.tokens M WS)) where: (> v 15)}) 'r) -- [0Nl 3 3 3]
 ;; one value is spread as an atom
 (at (select {from: t r: (count (date (take W 1)))}) 'r) -- [1]
-;; any other length: the length error, as under dd
+;; any other length: aggregated whole, as the direct call and as under dd
 (set W2 (take W 2))
 (set W0 (take W 0))
 (set W5 (take W 5))
 (set WS2 (take WS 2))
-(select {from: t r: (count (dd W2))}) !- length
-(select {from: t r: (count (date W2))}) !- length
-(select {from: t r: (count (date W0))}) !- length
-(select {from: t r: (count (date W5))}) !- length
-(select {from: t by: k r: (first (time W2))}) !- length
-(select {from: t where: (> v 15) r: (count (trunc 'day W5))}) !- length
-(select {from: t where: (> v 99) r: (count (trunc 'day W2))}) !- length
-(select {from: t r: (count (split WS2 ","))}) !- length
-(select {from: t where: (> v 5) by: k r: (count (.emb.tokens M WS2))}) !- length
-(update {from: t r: (count (time W0)) by: k}) !- length
+(select {from: t r: (count (dd W2))}) -- (table [r] (list [2]))
+(select {from: t r: (count (date W2))}) -- (table [r] (list [2]))
+(select {from: t r: (count (date W0))}) -- (table [r] (list [0]))
+(select {from: t r: (count (date W5))}) -- (table [r] (list [5]))
+(select {from: t by: k r: (first (time W2))}) -- (table [k r] (list [1 2] [10:00:00.000 10:00:00.000]))
+(select {from: t where: (> v 15) r: (count (trunc 'day W5))}) -- (table [r] (list [5]))
+(select {from: t where: (> v 99) r: (count (trunc 'day W2))}) -- (table [r] (list [2]))
+(select {from: t r: (count (split WS2 ","))}) -- (table [r] (list [2]))
+(select {from: t where: (> v 5) by: k r: (count (.emb.tokens M WS2))}) -- (table [k r] (list [1 2] [2 2]))
+(update {from: t r: (count (time W0)) by: k}) -- (table [k ts s v r] (list [1 2 1 2] [2024.03.01D10:00:00.000000000 2024.01.05D09:30:00.000000000 2024.03.01D23:59:00.000000000 2024.02.07D11:00:00.000000000] ["a,b" "c" "d,e,f" "g,h"] [10 20 30 40] [0 0 0 0]))
 ;; a computed operand is no free vector: its own values are counted
 (at (select {from: t r: (count (date (take W 5)))}) 'r) -- [5]
 ;; a LIST global is one whole value in every group

@@ -1,0 +1,39 @@
+;; Over no rows a query raises as its rows do (#2052): in a named helper
+;; or a lambda written in place, an if whose conditions read nothing a row
+;; gives takes the same branch for every row, so a keyless query, or one
+;; whose where: keeps none, is run over a row of ones and raises what each
+;; row raises, as the if written in place and the direct call do (#2474).
+;; Under by: they answer as before; a condition that reads the argument
+;; keeps its answer.
+(set t (table [x k] (list [110 230 320 450] [1 1 2 2])))
+(set T0 (select {from: t where: (> x 9999)}))
+(set F (fn [x] (if (nil? (first null)) x 0)))
+(set F1 (fn [x] 1 (if (first null) x 0)))
+(set Fa (fn [x] (if true (+ x 'a) 0)))
+(set F2 (fn [x] (if (nil? 1) x 0)))
+(set Fr (fn [x] (if (> (count x) 99) (+ x 'a) 0)))
+
+;; the issue's row: the rows raise, and so does the query over none
+(select {r: (F x) from: t}) !- type
+(select {r: (F x) from: T0}) !- type
+(F (at T0 'x)) !- type
+
+;; every route over no rows, and a where: that keeps none
+(select {r: (F x) from: t where: (> x 9999)}) !- type
+;; under by: the helper answers as before, as the lambda written in place
+(select {r: (F x) from: T0 by: k}) -- (select {r: ((fn [x] (if (nil? (first null)) x 0)) x) from: T0 by: k})
+(update {r: (F x) from: T0}) !- type
+(update {r: (F x) from: T0 by: k}) -- (update {r: ((fn [x] (if (nil? (first null)) x 0)) x) from: T0 by: k})
+(select {r: (F1 x) from: T0}) !- type
+;; the lambda written in place and the if written in place raise as the helper does
+(select {r: ((fn [x] (if (nil? (first null)) x 0)) x) from: T0}) !- type
+(select {r: ((fn [x] (if (nil? (first null)) x 0)) x) from: t where: (> x 9999)}) !- type
+(select {r: (if (nil? (first null)) x 0) from: T0}) !- type
+(select {r: (Fa x) from: T0}) !- type
+(select {r: (Fa x) from: (take t 1)}) !- type
+
+;; a helper that answers over its rows keeps its answer over none
+(at (select {r: (F2 x) from: T0}) 'r) -- (at (select {r: (if (nil? 1) x 0) from: T0}) 'r)
+(at (select {r: (F2 x) from: t}) 'r) -- [0 0 0 0]
+;; a condition that reads the argument keeps its answer over no rows
+(at (select {r: (Fr x) from: T0}) 'r) -- [0]

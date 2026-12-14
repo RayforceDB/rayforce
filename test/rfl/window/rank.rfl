@@ -1,0 +1,75 @@
+;; window form — (rank col) is the builtin rank over each partition's rows:
+;; a row's 0-based place in the ascending order of col within its partition,
+;; rows equal on col placed in the partition's order.
+;;   k : a a a b b b
+;;   v : 5 2 5 4 4 7
+(set T (table [k v] (list ['a 'a 'a 'b 'b 'b] [5 2 5 4 4 7])))
+(rank [5 2 5 4 4 7]) -- [3 0 4 1 2 5]
+
+;; no part: — the whole table is one partition, and the answer the builtin's
+(at (window {from: T funcs: {r: (rank v)}}) 'r) -- [3 0 4 1 2 5]
+(at (window {from: T funcs: {r: (rank v)}}) 'r) -- (rank (at T 'v))
+
+;; part: — the builtin over a's rows [5 2 5] and over b's [4 4 7]
+(set W (window {from: T part: [k] funcs: {r: (rank v)}}))
+(at W 'r) -- [1 0 2 0 1 2]
+(type (at W 'r)) -- 'I64
+(rank [5 2 5]) -- [1 0 2]
+(rank [4 4 7]) -- [0 1 2]
+
+;; the input columns and the row order stay
+(key W) -- ['k 'v 'r]
+(at W 'v) -- [5 2 5 4 4 7]
+
+;; the function is known by the builtin the name holds: an alias of rank is
+;; rank, and a name rebound to another function is that function
+(set rk rank)
+(at (window {from: T part: [k] funcs: {r: (rk v)}}) 'r) -- [1 0 2 0 1 2]
+(at ((fn [rank] (window {from: T part: [k] funcs: {r: (rank v)}})) count) 'r) -- [3 3 3 3 3 3]
+((fn [rank] (window {from: T part: [k] funcs: {r: (rank v)}})) (fn [x] 42)) !- domain
+
+;; asc: and desc: give the partition's order, in which the builtin reads the
+;; rows: equal values are placed in it, and in the table's order without one
+;;   o : 4 3 2 1     v : 7 7 1 7
+(set O (table [k o v] (list ['x 'x 'x 'x] [4 3 2 1] [7 7 1 7])))
+(at (window {from: O part: [k] funcs: {r: (rank v)}}) 'r) -- [1 2 0 3]
+(at (window {from: O part: [k] asc: [o] funcs: {r: (rank v)}}) 'r) -- [3 2 0 1]
+(at (window {from: O part: [k] desc: [o] funcs: {r: (rank v)}}) 'r) -- [1 2 0 3]
+;; a sort does not turn the ranks: rank is ascending as the builtin is
+(at (window {from: T part: [k] desc: [v] funcs: {r: (rank v)}}) 'r) -- [1 0 2 0 1 2]
+
+;; beside aggregates, and under a frame, which does not bear on it
+(set M (window {from: T part: [k] asc: [v] frame: 2 funcs: {s: (sum v) r: (rank v) n: (count v)}}))
+(at M 's) -- [7 2 10 4 8 11]
+(at M 'r) -- [1 0 2 0 1 2]
+(at M 'n) -- [2 1 2 1 2 2]
+
+;; a null is placed as the builtin places it, and every column type the
+;; builtin takes is taken
+(set S (table [k f s y g] (list ['a 'a 'a 'b] [1.5 0Nf 0.5 2.0] ["b" "a" "b" "z"] ['q 'p 'q 'p] (as 'GUID ["00000000-0000-0000-0000-000000000003" "00000000-0000-0000-0000-000000000002" "00000000-0000-0000-0000-000000000003" "00000000-0000-0000-0000-000000000001"]))))
+(rank [1.5 0Nf 0.5]) -- [2 0 1]
+(at (window {from: S part: [k] funcs: {r: (rank f)}}) 'r) -- [2 0 1 0]
+(at (window {from: S part: [k] funcs: {r: (rank s)}}) 'r) -- [1 0 2 0]
+(at (window {from: S part: [k] funcs: {r: (rank y)}}) 'r) -- [1 0 2 0]
+(at (window {from: S part: [k] funcs: {r: (rank g)}}) 'r) -- [1 0 2 0]
+
+;; what the builtin refuses the form refuses with the builtin's error
+(set L (table [k l] (list ['a 'a 'b] (list [1 2] [3] [4 5]))))
+(rank (list [1 2] [3])) !- type
+(window {from: L part: [k] funcs: {r: (rank l)}}) !- type
+
+;; an empty table gives an empty I64 column
+(set E (window {from: (take T 0) part: [k] funcs: {r: (rank v)}}))
+(count E) -- 0
+(type (at E 'r)) -- 'I64
+
+;; rank takes one column, as the builtin takes one argument
+(window {from: T funcs: {r: (rank v 1)}}) !- arity
+(window {from: T funcs: {r: (rank)}}) !- domain
+
+;; enough partitions and rows for the parallel pass beside it
+(set N 20000)
+(set B (table [k v] (list (% (til N) 100) (- N (til N)))))
+(set BW (window {from: B part: [k] funcs: {r: (rank v) c: (count v)}}))
+(at BW 'r) -- (- 199 (div (til N) 100))
+(distinct (at BW 'c)) -- [200]

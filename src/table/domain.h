@@ -192,12 +192,15 @@ typedef struct {
     const void*          z;      /* the symbol table of a compressed file; NULL: plain */
 } ray_sym_domain_raw_t;
 bool ray_sym_domain_raw_pin(ray_sym_domain_t* dom, ray_sym_domain_raw_t* out);
-/* Reads the file of a FILE domain whole into the page cache, in parallel,
- * when the memory left after it (the RAM limit less the committed heap and
- * the files read so far) is at least `headroom`; else leaves it lazy.  Once
- * per domain.  RAY_SYM_PRELOAD=0 never reads, =1 always; RAY_SYM_TRACE
- * prints the decision. */
-void ray_sym_domain_preload(ray_sym_domain_t* dom, int64_t headroom);
+/* Leaves the whole read of a FILE domain's file to the first query that
+ * reads its entries broadly and finds it mostly not in the page cache
+ * (ray_sym_domain_raw_want): read then in parallel, once, when the memory
+ * left after it (the RAM limit less the committed heap and the files read
+ * so far) is at least `headroom`, else left lazy and due for the next
+ * broad reader.  A table open calls it,
+ * so that opening reads no symbol file whole.  RAY_SYM_PRELOAD=0 never
+ * reads, =1 always; RAY_SYM_TRACE prints the decision. */
+void ray_sym_domain_preload_arm(ray_sym_domain_t* dom, int64_t headroom);
 void ray_sym_domain_raw_unpin(ray_sym_domain_t* dom);
 /* Whether most of a pinned FILE dictionary is not in the page cache: 64
  * index blocks spread over it, one page each.  A caller that would read the
@@ -205,6 +208,14 @@ void ray_sym_domain_raw_unpin(ray_sym_domain_t* dom);
  * when it is cold.  Always false where residency cannot be asked.
  * RAY_SYM_COLD=1 / 0 (tests) answers cold / resident for every dictionary. */
 bool ray_sym_domain_raw_cold(const ray_sym_domain_raw_t* r);
+/* A reader about to read the entries `n` rows name in a pinned FILE
+ * dictionary: from RAY_SYM_WANT_MIN rows, and an eighth as many rows as
+ * the dictionary has entries, a file mostly not in the page cache
+ * (ray_sym_domain_raw_cold)
+ * takes the whole read a table open left due (ray_sym_domain_preload_arm).
+ * Where residency cannot be asked the read is taken. */
+#define RAY_SYM_WANT_MIN 65536
+void ray_sym_domain_raw_want(const ray_sym_domain_raw_t* r, int64_t n);
 const char* ray_sym_domain_raw_str_z(const ray_sym_domain_raw_t* r, int64_t pos, size_t* len);
 /* Entry `pos` (below r->count) of a compressed file decoded into `out`, which
  * holds its length (ray_sym_domain_raw_len) and 8 bytes more: a caller that
@@ -289,6 +300,26 @@ void ray_sym_domain_index_remove(const char* path);
  * FILE: builds the reverse index on first call (O(|vocabulary|)). */
 int64_t ray_sym_domain_find(ray_sym_domain_t* dom, const char* str, size_t len);
 
+/* Positions of n strings in the domain (-1 for an absent one), for a
+ * caller that resolves a few literals.  A FILE domain without its reverse
+ * index whose entries are all its file's records answers a few strings
+ * from one pass over those records, reading only the ones of a matching
+ * length (the lengths are in the record index), instead of building the
+ * index over the vocabulary.  The passes are charged what they do, in the
+ * records the build reads: a record read once for each string it is
+ * compared with, a block passed over by its lengths at a sixteenth a
+ * record for each distinct length tested; once
+ * they have done as much as one build (a pass gives up there), or for
+ * more strings, the index is built as ray_sym_domain_find builds it, so a
+ * run of lookups costs at most about one build more than building it
+ * first.
+ * False on out of memory (`out` is then incomplete). */
+#define RAY_SYM_FIND_FEW   8   /* strings at most one pass compares */
+bool ray_sym_domain_find_few(ray_sym_domain_t* dom, int64_t n, const char* const* strs,
+                             const size_t* lens, int64_t* out);
+/* One string: its position, -1 when absent (or out of memory). */
+int64_t ray_sym_domain_find_one(ray_sym_domain_t* dom, const char* str, size_t len);
+
 /* Positions in `dst` of the strings that ids[0..n) name in `src` (two
  * DIFFERENT domains): pos[i] = ray_sym_domain_find(dst, string of ids[i]),
  * -1 when `dst` lacks the string or `src` cannot resolve the id; id 0, the
@@ -327,10 +358,49 @@ size_t ray_sym_domain_test_xlat_bytes(void);
  * the sanctioned, SEQUENTIAL one-time cost of crossing a FILE domain
  * into runtime-id space (O(|vocabulary|), never O(rows)).  Contract:
  * any path that translates ids inside ray_pool_dispatch workers must
- * obtain the LUT during sequential setup (join/window setup do) —
- * interning inside a worker violates sym.c's frozen-table rule.
+ * obtain the LUT during sequential setup (join/window setup do), so its
+ * workers only read it.  A call one of pmap's workers makes may build it,
+ * as any thread may intern (#2630): under the domain lock, once.
  * Returns NULL on OOM (FILE domains with a non-empty vocabulary). */
 const int64_t* ray_sym_domain_runtime_lut(ray_sym_domain_t* dom);
+/* The runtime-id LUT when it is built (NULL otherwise, or for the runtime
+ * domain): what a caller reads without building it. */
+const int64_t* ray_sym_domain_runtime_lut_built(ray_sym_domain_t* dom);
+
+/* The runtime id of position `pos`: the id itself for the runtime domain; for a FILE domain the LUT's entry when it is built, else
+ * the one string at `pos` interned: a cell of a large vocabulary costs one
+ * lookup, not the vocabulary.  The LUT is built for a small vocabulary
+ * (RAY_SYM_LUT_SMALL entries at most), and once the cells resolved one at
+ * a time since it was last dropped (or never built), here and by
+ * ray_sym_domain_runtime_ids, reached a quarter of the vocabulary before
+ * this one (building it costs about what they did, so repeated operations
+ * on a few cells cost at most about one build more than building it
+ * first, and one operation pays for its own cells).  The count is one
+ * atomic for every thread: the cells pmap's workers resolve add to it as
+ * the calling thread's do, and whichever thread passes the mark builds the
+ * LUT, under the domain lock.  Which symbols are interned and when the LUT
+ * is built may differ from run to run; the symbols answered do not.  -1
+ * for a position the domain does not hold (or an import domain's), or
+ * when the intern fails. */
+#define RAY_SYM_LUT_SMALL 4096
+/* The part of a vocabulary whose cells, resolved one at a time, make its
+ * LUT worth building (ray_sym_domain_runtime_id). */
+#define RAY_SYM_ASK_PART  4
+int64_t ray_sym_domain_runtime_id(ray_sym_domain_t* dom, int64_t pos);
+
+/* The same for n cells (positions read from `cells` at the SYM width in
+ * `attrs`) into out[0..n): through the LUT when it is built, when the
+ * cells are at least half as many as the vocabulary, or when the
+ * vocabulary is small (it is built then), else the cells' own strings
+ * interned (a small memo of recent positions skips repeats), counted with
+ * the single cells towards building the LUT (see
+ * ray_sym_domain_runtime_id: this call builds it when they reached a
+ * quarter of the vocabulary before it).  The null stays 0; a position the
+ * domain does not hold gives -1, and the first such cell's index is left in
+ * *bad when given (-1 when there is none), found in the same pass.  False
+ * on out of memory (`out` then incomplete). */
+bool ray_sym_domain_runtime_ids(ray_sym_domain_t* dom, const void* cells, uint8_t attrs,
+                                int64_t n, int64_t* out, int64_t* bad);
 
 /* Find-or-append.  RUNTIME: delegates to ray_sym_intern.  FILE:
  * append-only in-memory tail over the mmapped base; an empty domain is
@@ -338,6 +408,17 @@ const int64_t* ray_sym_domain_runtime_lut(ray_sym_domain_t* dom);
  * the position, or -1 on OOM.  Appends are visible to every holder of
  * the shared object immediately; ray_sym_domain_flush persists them. */
 int64_t ray_sym_domain_intern(ray_sym_domain_t* dom, const char* str, size_t len);
+/* The same for the text of an existing symbol (a save copying a column's
+ * names): a name with a NUL byte, which a symbol file written before
+ * table/sym.h refused new ones may hold, is appended as written; the plain
+ * form refuses it (-1).  FILE and RUNTIME domains. */
+int64_t ray_sym_domain_intern_stored(ray_sym_domain_t* dom, const char* str, size_t len);
+/* True once `dom` has produced the atom of a name with a NUL byte (the
+ * runtime domain: ray_sym_nul_seen); set before that atom is published and
+ * kept for the domain's life (the runtime table's flag starts clear again
+ * with a new table), so a caller that resolved cells of `dom` and then reads
+ * false met no such name. */
+bool ray_sym_domain_nul_seen(ray_sym_domain_t* dom);
 
 /* Batch find-or-append of n strings (hashes[i] = (uint32_t)ray_hash_bytes
  * of strs[i]); out_pos[i] receives the position.  Repeats inside the
@@ -353,7 +434,8 @@ bool ray_sym_domain_intern_batch(ray_sym_domain_t* dom, int64_t n,
 enum {
     RAY_SYM_DOMAIN_CANCEL_PROBE = 1,
     RAY_SYM_DOMAIN_CANCEL_DEDUPE = 2,
-    RAY_SYM_DOMAIN_CANCEL_INSERT = 3   /* before the commit's insert dispatch */
+    RAY_SYM_DOMAIN_CANCEL_INSERT = 3,  /* before the commit's insert dispatch */
+    RAY_SYM_DOMAIN_CANCEL_PRELOAD = 4  /* before a whole read's chunks are read (dom_preload) */
 };
 void ray_sym_domain_batch_cancel_for_test(int phase);
 #endif
@@ -364,7 +446,8 @@ enum {
     RAY_SYM_DOMAIN_EV_SYNC_FILE = 2,   /* the symfile is about to be synced to media */
     RAY_SYM_DOMAIN_EV_COUNT     = 3,   /* the header count of an append was just written */
     RAY_SYM_DOMAIN_EV_SYNC_DIR  = 4,   /* the symfile's directory is about to be synced */
-    RAY_SYM_DOMAIN_EV_HEADER    = 5    /* a symfile's header count was just read, before it is mapped */
+    RAY_SYM_DOMAIN_EV_HEADER    = 5,   /* a symfile's header count was just read, before it is mapped */
+    RAY_SYM_DOMAIN_EV_PRELOAD   = 6    /* a symfile is about to be read whole (ray_sym_domain_preload_arm) */
 };
 void ray_sym_domain_test_hook(void (*fn)(int event, const char* path));
 /* Test hook: domains detached from the cache because their file was

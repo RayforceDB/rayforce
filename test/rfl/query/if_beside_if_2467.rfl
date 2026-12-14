@@ -1,0 +1,42 @@
+;; An `if` whose arms are a literal and a column, with a one-value
+;; condition, answers the same beside an `if` of arms of no common type
+;; as it does alone (#2467).
+(set T (table [k v s] (list ['a 'a 'b 'c 'c] [1 2 3 4 5] ["s1" "s2" "s3" "s4" "s5"])))
+
+;; alone, and in update: a SYM column
+(at (select {p: (if true "ab" k) from: T}) 'p) -- [ab ab ab ab ab]
+(at (update {p: (if true "ab" k) from: T}) 'p) -- [ab ab ab ab ab]
+(at (select {p: (if true "ab" k) q: v from: T}) 'p) -- [ab ab ab ab ab]
+
+;; beside each `if` of arms of no common type, both orders
+(at (select {p: (if true "ab" k) q: (if true 'x v) from: T}) 'p) -- [ab ab ab ab ab]
+(at (select {q: (if true 'x v) p: (if true "ab" k) from: T}) 'p) -- [ab ab ab ab ab]
+(at (select {p: (if true "ab" k) q: (if false v 'x) from: T}) 'p) -- [ab ab ab ab ab]
+(at (select {q: (if false v 'x) p: (if true "ab" k) from: T}) 'p) -- [ab ab ab ab ab]
+(at (select {p: (if true "ab" k) q: (if true 'x 1) from: T}) 'p) -- [ab ab ab ab ab]
+(at (select {q: (if true 'x 1) p: (if true "ab" k) from: T}) 'p) -- [ab ab ab ab ab]
+(at (select {p: (if true "ab" k) q: (if (> (count v) 9) (if (> v 2) s 0) v) from: T}) 'p) -- [ab ab ab ab ab]
+(at (select {q: (if (> (count v) 9) (if (> v 2) s 0) v) p: (if true "ab" k) from: T}) 'p) -- [ab ab ab ab ab]
+
+;; the neighbour answers as it does alone
+(identical (at (select {p: (if true "ab" k) q: (if true 'x v) from: T}) 'q) (at (select {q: (if true 'x v) from: T}) 'q)) -- true
+(identical (at (select {p: (if true "ab" k) q: (if false v 'x) from: T}) 'q) (at (select {q: (if false v 'x) from: T}) 'q)) -- true
+
+;; with where:
+(at (select {p: (if true "ab" k) q: (if true 'x v) from: T where: (> v 1)}) 'p) -- [ab ab ab ab]
+(at (select {q: (if false v 'x) p: (if true "ab" k) from: T where: (> v 1)}) 'p) -- [ab ab ab ab]
+(at (at (update {p: (if true "ab" k) q: (if true 'x v) from: T where: (> v 1)}) 'p) [1 2 3 4]) -- [ab ab ab ab]
+
+;; a condition over the column, still one value
+(at (select {p: (if (== (count v) 5) "ab" k) from: T}) 'p) -- [ab ab ab ab ab]
+(at (select {p: (if (== (count v) 5) "ab" k) q: (if true 'x v) from: T}) 'p) -- [ab ab ab ab ab]
+(at (select {q: (if true 'x 1) p: (if (== (count v) 5) "ab" k) from: T}) 'p) -- [ab ab ab ab ab]
+
+;; a vector arm: the column alone, not a list of vectors
+(at (select {p: (if true [1 2 3 4 5] v) from: T}) 'p) -- [1 2 3 4 5]
+(at (select {p: (if true [1 2 3 4 5] v) q: (if true 'x v) from: T}) 'p) -- [1 2 3 4 5]
+(at (select {q: (if (> (count v) 9) (if (> v 2) s 0) v) p: (if true [1 2 3 4 5] v) from: T}) 'p) -- [1 2 3 4 5]
+
+;; an arm that is a call is read as before, as it is alone
+(at (select {p: (if true (first s) k) from: T}) 'p) -- ["s1" "s1" "s1" "s1" "s1"]
+(at (select {p: (if true (first s) k) q: (if true 'x v) from: T}) 'p) -- ["s1" "s1" "s1" "s1" "s1"]

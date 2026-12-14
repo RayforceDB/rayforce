@@ -152,6 +152,13 @@ typedef void (*ray_thread_fn)(void* arg);
  * -------------------------------------------------------------------------- */
 void* ray_vm_alloc(size_t size);
 void  ray_vm_free(void* ptr, size_t size);
+/* An array that grows in place: address space for `size` bytes, of which the
+ * first `n` can be used once committed (again with a larger n to grow), zero
+ * until written.  Only committed bytes count as memory.  Where address space
+ * cannot be held apart from memory (WASM), reserving takes the memory. */
+void* ray_vm_reserve(size_t size);
+bool  ray_vm_commit(void* ptr, size_t was, size_t n);
+void  ray_vm_unreserve(void* ptr, size_t size, size_t committed);
 void* ray_vm_map_file(const char* path, size_t* out_size);
 /* The identity of a mapped file, read from the descriptor the mapping was
  * made from (not the path, which may name another file by now): inode,
@@ -209,6 +216,22 @@ int64_t ray_file_writeback_errors(void);
  * one off again.  Switches read as numbers (RAY_SYM_INDEX_MIN) parse their
  * value instead. */
 bool ray_env_flag(const char* name);
+
+/* Zero n bytes at p (NULL or 0 is a no-op) in a way the compiler keeps:
+ * for a password's copies before they go out of scope or are freed. */
+void ray_secure_zero(void* p, size_t n);
+#ifdef DEBUG
+/* Test hook (C tests only): told of each copy of a secret ray_wipe_secret
+ * has just cleared, by the copy's name (#2589). */
+extern void (*ray_wipe_secret_test_hook)(const char* copy, const void* p, size_t n);
+#endif
+/* ray_secure_zero on the copy of a secret named `copy`. */
+static inline void ray_wipe_secret(const char* copy, void* p, size_t n) {
+    ray_secure_zero(p, n);
+#ifdef DEBUG
+    if (ray_wipe_secret_test_hook) ray_wipe_secret_test_hook(copy, p, n);
+#endif
+}
 #ifdef DEBUG
 /* Test hooks (C tests only): with hold on, the background thread stops at
  * the next request it takes, before its writeback, until hold is turned
@@ -316,9 +339,44 @@ bool     ray_thread_stack_bounds(uintptr_t* lo, uintptr_t* hi);
  * the levels between. */
 bool ray_stack_short(void);
 
+/* Keeps `bytes` more than the reserve free until ray_stack_unkeep: for a
+ * walk of known depth that makes no check of its own and may start at any
+ * point in between.  *was is for ray_stack_unkeep; keeping less than is
+ * kept already changes nothing.  False, with nothing changed, when that and
+ * `room` more are not free here; of a small stack no more than half is
+ * asked for `room` and the reserve. */
+bool ray_stack_keep(size_t bytes, size_t room, size_t* was);
+void ray_stack_unkeep(size_t was);
+/* Are `bytes` left to the end of the stack, the reserve included?  For a
+ * function whose own tables are on the stack. */
+bool ray_stack_has(size_t bytes);
+/* Is the reserve itself 384 KB or more, as on an 8 MB stack?  It then holds
+ * what the engine's functions and the bounded walks take. */
+extern RAY_TLS bool ray_stack_ample_tl;        /* false until the floor is read */
+static inline bool ray_stack_ample(void) { return ray_stack_ample_tl; }
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+  #define RAY_STACK_SANITIZED 1
+#elif defined(__has_feature)
+  #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+    #define RAY_STACK_SANITIZED 1
+  #endif
+#endif
+
 /* The CPUs this process may run on: the affinity mask on Linux (taskset, a
  * cpuset or docker --cpuset-cpus narrow it), ray_thread_count elsewhere. */
 uint32_t ray_cpu_set_count(void);
+/* Moves the calling thread to a CPU of its affinity mask chosen by k of n
+ * threads, then gives the whole mask back: the thread starts there and the
+ * scheduler keeps it unless it has a reason to move it.  The mask's CPUs
+ * are taken one per core first (cores in order, then the other SMT
+ * siblings); with at most one thread a core the position is k*cores/n (mod
+ * cores), else k (mod the CPUs).  The CPU it moved to, or -1 when it did
+ * nothing (n == 0, a mask of one CPU, a mask it cannot read or set;
+ * elsewhere than Linux always). */
+int      ray_thread_start_at(uint32_t k, uint32_t n);
+/* Test hook: a root the CPU topology (sysfs .../cpu<N>/topology) is read
+ * under, read again from the next placement on; NULL: the real one. */
+void     ray_cpu_topology_test_root(const char* dir);
 /* Test hook: a mask buffer below n bytes fails as on a kernel with a wider
  * mask (EINVAL), so the retry with a larger buffer is exercised; 0 = none. */
 void     ray_cpu_set_test_min_bytes(size_t n);

@@ -1,0 +1,36 @@
+;; @also-unfused
+;; A TIMESTAMP minus a TIMESTAMP in a select (dag_temporal_diff, #1989) lowers
+;; to the subtraction and a CAST to TIMESPAN.  The cast reuses the
+;; subtraction's vector when nothing else holds it (exec_elementwise_unary):
+;; the select peaks at two 8-byte columns, as the per-row evaluator did
+;; before, not at four (the difference and a copy of it, each also gathered
+;; into the result).  The bound is the allocator's peak (not RSS), three
+;; columns.  The answers, nulls included, stay the builtin's.
+(set N 1048576)
+(set T (table [t1 t2 v] (list (as 'TIMESTAMP (* 1000000007 (til N))) (as 'TIMESTAMP (* 999 (til N))) (til N))))
+(set COL (* 8 N))
+;; two columns: ray_timespan_binary's TIMESPAN
+(set M1 (.mem.ts (select {d: (- t1 t2) from: T})))
+(< (at M1 'peak-live-bytes) (* 3 COL)) -- true
+(at (at M1 'result) 'd) -- (- (at T 't1) (at T 't2))
+;; a literal: the integer kernel's I64, retagged
+(set M2 (.mem.ts (select {d: (- t1 2024.01.01D00:00:00.000000000) from: T})))
+(< (at M2 'peak-live-bytes) (* 3 COL)) -- true
+(at (at M2 'result) 'd) -- (- (at T 't1) 2024.01.01D00:00:00.000000000)
+(set M3 (.mem.ts (update {d: (- t1 t2) from: T})))
+(< (at M3 'peak-live-bytes) (* 3 COL)) -- true
+
+;; the nulls: a null on either side, and a difference that wraps onto the
+;; sentinel through the integer kernel (the literal) or ray_timespan_binary
+(set S (table [a b] (list (as 'TIMESTAMP [-9223372036854775807 0 5 0N 9223372036854775807]) (as 'TIMESTAMP [1 0N 2 3 -1]))))
+(set R1 (at (select {d: (- a b) from: S}) 'd))
+R1 -- (- (at S 'a) (at S 'b))
+(nil? R1) -- (nil? (- (at S 'a) (at S 'b)))
+(type R1) -- 'TIMESPAN
+(set R2 (at (select {d: (- a 2000.01.01D00:00:00.000000001) from: S}) 'd))
+R2 -- (- (at S 'a) 2000.01.01D00:00:00.000000001)
+(nil? R2) -- [true false false true false]
+(type R2) -- 'TIMESPAN
+;; the column the select read is not changed by the reuse
+(type (at S 'a)) -- 'TIMESTAMP
+(at S 'b) -- (as 'TIMESTAMP [1 0N 2 3 -1])

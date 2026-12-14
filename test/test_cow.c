@@ -25,12 +25,14 @@
 #include <rayforce.h>
 #include <rayforce.h>
 #include "mem/heap.h"
+#include "table/table.h"
 #include <stdatomic.h>
 #include <string.h>
 #include <stdlib.h>
 #include "vec/str.h"
 #include "lang/eval.h"
 #include "core/runtime.h"
+#include "ops/internal.h"
 
 /* ---- Setup / Teardown -------------------------------------------------- */
 
@@ -414,6 +416,12 @@ static int take_sweep_one(const char* q, bool text) {
         ray_alloc_fail_set_for_test(0, 0);
         ray_clear_error_trace();
         bool ok;
+        if (ray_query_test_plan_oom()) {
+            fprintf(stderr, "  %s, allocation %lld fails: the plan's oom flag left set\n", q, (long long)n);
+            if (got && RAY_IS_ERR(got)) ray_error_free(got); else if (got) ray_release(got);
+            ray_release(rf); ray_release(parsed);
+            return -1;
+        }
         if (got && RAY_IS_ERR(got)) {
             ok = strcmp(ray_err_code(got), "oom") == 0;
             if (!ok) fprintf(stderr, "  %s, allocation %lld fails: %s, not oom\n", q, (long long)n, ray_err_code(got));
@@ -440,6 +448,1072 @@ static int take_sweep_one(const char* q, bool text) {
     ray_release(rf);
     ray_release(parsed);
     return ooms;
+}
+
+/* q raises `code`, with no allocation failing, and keeps nothing: its
+ * second run is traced (the first warms what a run caches). */
+static bool raise_keeps_nothing(const char* q, const char* code) {
+    ray_t* parsed = ray_parse(q);
+    if (!parsed || RAY_IS_ERR(parsed)) return false;
+    bool ok = true;
+    for (int run = 0; run < 2 && ok; run++) {
+        ray_heap_gc();
+        bool traced = run && ray_mem_trace_begin();
+        ray_clear_error_trace();
+        ray_raise_clear();
+        ray_t* got = ray_eval(parsed);
+        ray_eval_request_end();
+        ok = got && RAY_IS_ERR(got) && strcmp(ray_err_code(got), code) == 0;
+        if (!ok) fprintf(stderr, "  %s: %s, not %s\n", q, got && RAY_IS_ERR(got) ? ray_err_code(got) : "an answer", code);
+        if (got && RAY_IS_ERR(got)) ray_error_free(got); else if (got) ray_release(got);
+        ray_clear_error_trace();
+        ray_heap_gc();
+        ray_mem_trace_t tr = {0};
+        if (traced) ray_mem_trace_end(&tr);
+        if (ok && tr.net_bytes != 0) {
+            fprintf(stderr, "  %s: %lld bytes kept\n", q, (long long)tr.net_bytes);
+            ok = false;
+        }
+    }
+    ray_release(parsed);
+    return ok;
+}
+
+/* An output that calls around an aggregate under by: is rewritten before
+ * it is evaluated; a failed allocation anywhere in the query answers `oom`
+ * and keeps nothing of the rewrite, and neither does a query that raises
+ * after the rewrite: the select's owned references hold it (#2257). */
+static test_result_t test_cow_by_compound_fail(void) {
+    static const char* const setup[] = {
+        "(set T8 (table [v g h] (list [1 2 3 4 5 6] [1 1 2 2 3 3] ['a 'b 'a 'a 'b 'b])))",
+        "(set in8 (fn [x] (let y (neg x)) (+ y 1)))",
+        "(set pl8 (fn [x] (+ (in8 x) ((fn [z] (neg z)) x))))",
+        "(set hh8 (fn [x y] (pl8 (- x y))))",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
+        ray_t* r = ray_eval_str(setup[i]);
+        TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+        ray_release(r);
+    }
+    static const char* const qs[] = {
+        "(select {r: (neg (sum v)) from: T8 by: g})",
+        "(select {r: (pl8 (sum v)) from: T8 by: g})",
+        "(select {r: (+ (neg (sum v)) (abs (max v))) from: T8 by: g})",
+        "(select {r: (neg (sum v)) s: (pl8 (max v)) from: T8 by: g})",
+        "(select {a: (sum v) c: v r: (neg (sum v)) s: (pl8 (max v)) from: T8 by: g})",
+        "(select {r: (neg (sum v)) from: T8 by: g desc: r take: 2})",
+        "(select {r: (neg (sum v)) s: (pl8 (max v)) from: T8 by: [g h]})",
+        "(select {r: (+ (neg (sum v)) (pl8 (count v))) s: (hh8 (sum v) (avg v)) from: T8 by: g})",
+        "(select {r: (neg (sum v)) from: (select {v: v g: g from: T8 where: (> v 1)}) by: g})",
+        "(update {r: (neg (sum v)) from: T8 by: g})",
+        "(select {r: (neg (sum v)) from: T8 where: (> v 1) by: g})",
+        "(select {s: (- (max v) (min v)) from: T8 where: (> v 1) by: g})",
+        "(select {r: (neg (sum v)) s: (pl8 (max v)) from: T8 where: (> v 1) by: g})",
+        "(select {r: (neg (sum v)) s: (hh8 (max v) (min v)) from: T8 where: (> v 1) by: g})",
+        /* a where: that keeps no row (#2286) */
+        "(select {r: (neg (sum v)) s: (pl8 (max v)) from: T8 where: (> v 100) by: g})",
+        "(select {r: (neg (sum v)) from: T8 where: (> v 100) by: g})",
+        "(select {r: (pl8 (sum v)) from: T8 where: (> v 100) by: g})",
+        "(select {a: (sum v) r: (+ (neg (sum v)) (abs (max v))) from: T8 where: (> v 100) by: g})",
+        "(select {r: (neg (sum v)) s: (hh8 (max v) (min v)) from: T8 where: (> v 100) by: [g h]})",
+    };
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++)
+        TEST_ASSERT_FMT(take_sweep_one(qs[i], false) > 0, "%s: an allocation failure answered other than the answer or oom keeping nothing", qs[i]);
+    static const struct { const char* q; const char* code; } raising[] = {
+        { "(select {r: (neg (sum v)) from: T8 where: (> nosuch 1) by: g})", "schema" },
+        { "(select {r: (neg (sum v)) from: T8 by: g take: 'x})", "domain" },
+        { "(select {r: (neg (sum v)) s: (top v 0) from: T8 by: g})", "range" },
+    };
+    for (size_t i = 0; i < sizeof raising / sizeof *raising; i++)
+        TEST_ASSERT_FMT(raise_keeps_nothing(raising[i].q, raising[i].code), "%s: not %s keeping nothing", raising[i].q, raising[i].code);
+    ray_t* z = ray_eval_str("(do (set T8 0) (set in8 0) (set pl8 0) (set hh8 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    PASS();
+}
+
+/* Under by:, an aggregate of an atom's membership is rewritten before
+ * the query runs (#2238, #2287): its one pass, its one-row wrapper, its
+ * helpers' twins, and in an update the select's value per group.  A
+ * failed allocation anywhere answers the answer or `oom` and keeps no
+ * byte of the rewritten forms. */
+static test_result_t test_cow_in_by_fail(void) {
+    static const char* const setup[] = {
+        "(set Tq (table [i y k j] (list [3 1 4 1 5] ['p 'q 'p 'q 'q] [1 2 1 2 2] [4 0 4 4 7])))",
+        "(set Uq (fn [v] (sum v)))",
+        "(set g0q (fn [] (in 'q y)))",
+        "(set g1q (fn [v] (in v y)))",
+        /* each helper run once as written: a run that falls back to it
+         * compiles it, and that body is its own, not the query's */
+        "(Uq [1 2])",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
+        ray_t* r = ray_eval_str(setup[i]);
+        TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+        ray_release(r);
+    }
+    static const char* const qs[] = {
+        "(select {r: (sum (in 'q y)) from: Tq by: k})",
+        "(select {r: (sum (in 3 [1 2 3])) from: Tq by: k})",
+        "(select {r: (Uq (in 'q y)) s: (count (g0q)) from: Tq by: k})",
+        "(select {r: (+ 1 (sum (g1q 'q))) from: Tq by: k})",
+        "(select {r: (- i (sum (g0q))) from: Tq by: k})",
+        "(select {r: (percentile (in 4 j) 50) s: (sum (in (as 'I32 4) j)) from: Tq by: k})",
+        "(select {r: (quantile (in 4 j) 0.5) from: Tq where: (> j 0) by: k})",
+        "(update {r: (sum (in 'q y)) s: (sum i) from: Tq by: k})",
+        "(update {r: (- 10 (sum (in (as 'I32 4) j))) from: Tq by: k})",
+        "(update {r: (- i (sum (g1q 'q))) s: (count (g0q)) from: Tq by: k})",
+    };
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++)
+        TEST_ASSERT_FMT(take_sweep_one(qs[i], false) > 0, "%s: an allocation failure answered other than the answer or oom keeping nothing", qs[i]);
+    ray_t* z = ray_eval_str("(do (set Tq 0) (set Uq 0) (set g0q 0) (set g1q 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    PASS();
+}
+
+/* Under by:, a call whose verb reads a group's value is put off, and runs
+ * per group, over the column in C, or cell by cell (#2150).  A failed
+ * allocation anywhere answers the answer or `oom` and keeps nothing. */
+static test_result_t test_cow_by_verb_fail(void) {
+    static const char* const setup[] = {
+        "(set Tv (table [v g] (list [1 2 3 4 5 6] [1 1 2 2 3 3])))",
+        "(set Uv [3 1 5])",
+        "(set pv (fn [x] (let y (* x 2)) (% (asc y) 7)))",
+        "(set iv (fn [x] (if (> x 5) (reverse x) 0)))",
+        "(set mv (fn [x] (asc (as 'F64 (+ x (reverse Uv))))))",
+        "(set cv (fn [x] (reverse (list x 9))))",
+        "(set ov (fn [x] (if (> x 5) (reverse (+ x Uv)) (asc (+ x (desc Uv))))))",
+        "(set uv (fn [x] (asc (+ x Uv))))",
+        "(set nv (fn [x] (do (asc (uv x)))))",
+        "(pv 1)", "(iv 1)", "(mv 1)", "(cv 1)", "(ov 1)", "(uv 1)", "(nv 1)",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
+        ray_t* r = ray_eval_str(setup[i]);
+        TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+        ray_release(r);
+    }
+    static const char* const qs[] = {
+        "(select {r: (+ 1 (reverse (sum v))) from: Tv by: g})",
+        "(select {r: (pv (sum v)) from: Tv by: g})",
+        "(select {r: (iv (sum v)) s: (+ (iv (max v)) (pv (sum v))) from: Tv by: g})",
+        "(select {r: (mv (sum v)) from: Tv by: g})",
+        "(select {r: (cv (sum v)) from: Tv by: g})",
+        "(select {r: (and (> (max v) 3) (> (reverse (+ (max v) Uv)) 0)) from: Tv by: g})",
+        "(select {r: (iv (+ (sum v) (asc (max v)))) from: Tv where: (> v 1) by: g})",
+        "(select {r: (ov (sum v)) from: Tv by: g})",
+        "(select {r: (uv (sum v)) from: Tv by: g})",
+        "(select {r: (nv (sum v)) from: Tv by: g})",
+    };
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++)
+        TEST_ASSERT_FMT(take_sweep_one(qs[i], false) > 0, "%s: an allocation failure answered other than the answer or oom keeping nothing", qs[i]);
+    ray_t* z = ray_eval_str("(do (set Tv 0) (set Uv 0) (set pv 0) (set iv 0) (set mv 0) (set cv 0) (set ov 0) (set uv 0) (set nv 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    PASS();
+}
+
+/* A failed allocation while a query is planned answers `oom` and keeps
+ * nothing: a classifier that could not build what it reads is not told
+ * "not this shape" (#2301), and a helper whose inlining fails keeps none of
+ * what the walk built (#2302). */
+static test_result_t test_cow_plan_fail(void) {
+    static const char* const setup[] = {
+        "(set Tq (table [i y k j] (list [3 1 4 1 5] ['p 'q 'p 'q 'q] [1 2 1 2 2] [4 0 4 4 7])))",
+        "(set Th (table [g v l] (list ['a 'a 'b 'c 'c] [1 2 3 4 5] (list [1 2] \"two\" 'three 4 \"five\"))))",
+        "(set Hh (fn [g v l] (if (== (first g) 'a) v (if (== (first g) 'b) (* 1.5 v) (reverse l)))))",
+        /* each helper run once as written: a run that falls back to it
+         * compiles it, and that body is its own, not the query's */
+        "(set Hn (fn [g v l] (if (== (first g) 'a) (as 'I32 v) (if (== (first g) 'b) v (reverse l)))))",
+        "(Hh ['a] [1] (list 1))",
+        "(Hn ['a] [1] (list 1))",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
+        ray_t* r = ray_eval_str(setup[i]);
+        TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+        ray_release(r);
+    }
+    static const char* const qs[] = {
+        "(select {r: (+ 1 (sum (in 3 [1 2 3]))) from: Tq by: k})",
+        "(select {r: (+ 1 (sum true)) from: Tq by: k})",
+        "(select {r: (count (in 3 [1 2 3])) from: Tq by: k})",
+        "(update {r: (sum (in 3 [1 2 3])) from: Tq by: k})",
+        "(select {r: (in (first y) y) from: Tq where: (> j 0)})",
+        "(update {r: (in (first y) y) from: Tq where: (> j 0)})",
+        "(update {l: (Hh g v l) from: Th by: g})",
+        "(update {p: (Hh g v l) from: Th by: g})",
+        "(update {p: (Hn g v l) from: Th by: g})",
+        "(update {l: (Hn g v l) from: Th by: g})",
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++)
+        if (take_sweep_one(qs[i], false) <= 0) bad++;
+    /* the membership queries over a parted table read from disk */
+    {
+        const char* dir = ray_test_tmp("/tmp/rf_cow_planp");
+        (void)ray_test_rm_rf(dir);
+        char q[2048];
+        for (int p = 1; p <= 2; p++) {
+            TEST_PATHF(q, "(.db.splayed.set \"%s/2024.01.0%d/t/\" (table [i y k j] (list [3 1 4 1 5] ['p 'q 'p 'q 'q] [1 2 1 2 2] [4 0 4 4 7])) \"%s/.sym\")", dir, p, dir);
+            ray_t* w = ray_eval_str(q);
+            TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "a partition is written");
+            ray_release(w);
+        }
+        TEST_PATHF(q, "(set Tp (.db.parted.get \"%s\" 't))", dir);
+        ray_t* w = ray_eval_str(q);
+        TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "the parted table is read");
+        ray_release(w);
+        static const char* const pqs[] = {
+            "(select {r: (count (in 3 [1 2 3])) from: Tp by: k})",
+            "(select {r: (+ 1 (sum (in 3 [1 2 3]))) from: Tp by: k})",
+        };
+        for (size_t i = 0; i < sizeof pqs / sizeof *pqs; i++)
+            if (take_sweep_one(pqs[i], false) <= 0) bad++;
+        ray_t* z = ray_eval_str("(set Tp 0)");
+        if (z && !RAY_IS_ERR(z)) ray_release(z);
+        (void)ray_test_rm_rf(dir);
+    }
+    /* a helper's first run compiles its body, which the helper holds: the
+     * bytes go when the helper is dropped (#2302) */
+    ray_t* hu = ray_eval_str("(set Hu 0)");   /* the name interned before the trace */
+    if (hu && !RAY_IS_ERR(hu)) ray_release(hu);
+    ray_heap_gc();
+    bool traced = ray_mem_trace_begin();
+    hu = ray_eval_str("(set Hu (fn [g v l] (if (== (first g) 'a) v (if (== (first g) 'b) (* 1.5 v) (reverse l)))))");
+    TEST_ASSERT(hu && !RAY_IS_ERR(hu), "setup");
+    ray_release(hu);
+    ray_t* ur = ray_eval_str("(update {p: (Hu g v l) from: Th by: g})");
+    bool answered = ur && !RAY_IS_ERR(ur);
+    if (ur && RAY_IS_ERR(ur)) ray_error_free(ur); else if (ur) ray_release(ur);
+    ray_t* drop = ray_eval_str("(set Hu 0)");
+    if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
+    ray_heap_gc();
+    ray_mem_trace_t tr = {0};
+    if (traced) ray_mem_trace_end(&tr);
+    TEST_ASSERT_FMT(answered, "the unwarmed helper's update did not answer");
+    TEST_ASSERT_FMT(!traced || tr.net_bytes == 0, "%lld bytes kept after the helper was dropped", (long long)tr.net_bytes);
+    ray_t* z = ray_eval_str("(do (set Tq 0) (set Th 0) (set Hh 0) (set Hn 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    TEST_ASSERT_FMT(bad == 0, "%d queries answered other than the answer or oom keeping nothing", bad);
+    PASS();
+}
+
+/* An output that calls a closure (#2202), however it is reached: with each
+ * allocation failed in turn, the search for the call included, the answer
+ * is the answer or oom, keeping nothing. */
+static test_result_t test_cow_closure_fail(void) {
+    static const char* const setup[] = {
+        "(set Tc (table [x k g] (list [3 1 4 1 5 2] [1 2 3 4 5 6] [1 2 1 2 1 2])))",
+        "(set L [1 2 3 4 5 6])",
+        "(set mk (fn [n] (fn [x] (+ n (sum x)))))",
+        "(set me (fn [n] (fn [x] (+ n x))))",
+        "(set cS (mk 2))",
+        "(set cE (me 2))",
+        "(set cR ((fn [n] (fn [x] (if (> x n) (- x 1) 0))) 2))",
+        "(set pS (fn [x] (+ 2 (sum x))))",
+        "(set ap (fn [f y] (f y)))",
+        "(set H (fn [x] (let f (mk 2)) (f x)))",
+        "(set fs (list pS cS))",
+        /* each run once: its compiled body is its own, not the query's */
+        "(list (cS L) (cE L) (cR L) (pS L) (ap cS L) (H L) ((mk 3) L))",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
+        ray_t* r = ray_eval_str(setup[i]);
+        TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+        ray_release(r);
+    }
+    static const char* const qs[] = {
+        "(select {r: ((mk 3) x) from: Tc})",
+        "(select {r: (cS x) from: Tc})",
+        "(select {r: (+ x (cS x)) from: Tc})",
+        "(select {m: (cS x) n: (cE x) o: (+ n m) from: Tc})",
+        "(select {r: (H x) from: Tc where: (> k 2)})",
+        "(select {r: (ap (if true cS pS) x) from: Tc})",
+        "(select {r: (ap (at fs 1) x) from: Tc})",
+        "(select {r: (eval (quote (cS x))) from: Tc})",
+        "(select {r: (+ L (cS x)) from: Tc where: (> k 2)})",
+        "(select {m: (cE x) s: (sum x) n: (+ s (sum m)) o: (+ m 1) from: Tc by: g})",
+        "(select {r: (+ L (cE x)) from: Tc by: g})",
+        "(update {r: (cE x) from: Tc})",
+        "(update {x: (+ L (cE x)) from: Tc where: (> k 2)})",
+        "(update {r: ((mk 3) x) from: Tc by: g})",
+        /* proven a function of each row (clo_row) */
+        "(select {r: (cR x) from: Tc by: g})",
+        "(select {m: (cR x) n: (+ m (cS x)) from: Tc where: (> k 2) by: g})",
+        "(update {x: (cR x) from: Tc where: (> k 2)})",
+        "(update {x: (cR x) r: (cE x) from: Tc where: (> k 5)})",
+        "(update {r: (cR x) from: Tc by: g})",
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++)
+        if (take_sweep_one(qs[i], false) <= 0) bad++;
+    ray_t* z = ray_eval_str("(do (set Tc 0) (set L 0) (set cS 0) (set cE 0) (set cR 0) (set fs 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    TEST_ASSERT_FMT(bad == 0, "%d queries answered other than the answer or oom keeping nothing", bad);
+    PASS();
+}
+
+/* The text of the value `name` holds, owned; NULL when it cannot be made. */
+static ray_t* plan_fail_text_of(const char* name) {
+    ray_t* v = ray_eval_str(name);
+    if (!v || RAY_IS_ERR(v)) { if (v) ray_error_free(v); return NULL; }
+    if (ray_is_lazy(v)) v = ray_lazy_materialize(v);
+    ray_t* f = v && !RAY_IS_ERR(v) ? ray_fmt(v, 1) : NULL;
+    if (v && !RAY_IS_ERR(v)) ray_release(v);
+    if (f && RAY_IS_ERR(f)) { ray_error_free(f); return NULL; }
+    return f;
+}
+static bool plan_fail_same_text(ray_t* a, ray_t* b) {
+    return a && b && ray_str_len(a) == ray_str_len(b) && memcmp(ray_str_ptr(a), ray_str_ptr(b), ray_str_len(a)) == 0;
+}
+
+/* `q` writes the table `name` names, made afresh by `setup` before each
+ * run.  With each allocation failed in turn: a run that raises raises oom
+ * and has written nothing, and a run that answers answers as with none
+ * failing and has written the table exactly once (#2301).  -1 on a
+ * failure, else the number of runs that raised. */
+/* Run after each evaluation of a sweep's setup when set: a state the
+ * language does not write (share_index_setup). */
+static bool (*g_pfw_setup_hook)(void);
+
+/* T over private copies of S's columns, each sharing its index and pool
+ * with S's (as ray_alloc_copy shares them): a column of T whose rows are
+ * its own, whose index and pool another holds. */
+static bool share_index_setup(void) {
+    ray_t* S = ray_env_get(ray_sym_intern("S", 1));
+    if (!S || S->type != RAY_TABLE) return false;
+    ray_t* t = ray_table_new(3);
+    const char* nm[] = { "s", "w", "v" };
+    for (int i = 0; i < 3 && t && !RAY_IS_ERR(t); i++) {
+        int64_t id = ray_sym_intern(nm[i], 1);
+        ray_t* c = ray_table_slot(S, id);
+        ray_t* cp = c ? ray_alloc_copy(c) : NULL;
+        if (!cp || RAY_IS_ERR(cp)) { ray_release(t); return false; }
+        t = ray_table_add_col(t, id, cp);
+        ray_release(cp);
+    }
+    if (!t || RAY_IS_ERR(t)) return false;
+    ray_env_set(ray_sym_intern("T", 1), t);
+    ray_release(t);
+    return true;
+}
+
+static int plan_fail_write_sweep(const char* setup, const char* q, const char* name) {
+    ray_t* r = ray_eval_str(setup);
+    if (!r || RAY_IS_ERR(r)) { fprintf(stderr, "  %s: no setup\n", setup); return -1; }
+    ray_release(r);
+    if (g_pfw_setup_hook && !g_pfw_setup_hook()) return -1;
+    ray_t* before = plan_fail_text_of(name);
+    ray_t* ans = ray_eval_str(q);
+    ray_t* ansf = ans && !RAY_IS_ERR(ans) ? ray_fmt(ans, 1) : NULL;
+    if (ans && RAY_IS_ERR(ans)) ray_error_free(ans); else if (ans) ray_release(ans);
+    ray_t* after = plan_fail_text_of(name);
+    if (!before || !ansf || RAY_IS_ERR(ansf) || !after || plan_fail_same_text(before, after)) {
+        fprintf(stderr, "  %s: no reference\n", q);
+        return -1;
+    }
+    ray_t* parsed = ray_parse(q);
+    if (!parsed || RAY_IS_ERR(parsed)) return -1;
+    int ooms = 0, bad = 0;
+    for (int64_t n = 1; n <= 20000 && !bad; n++) {
+        r = ray_eval_str(setup);
+        if (!r || RAY_IS_ERR(r)) { bad = 1; break; }
+        ray_release(r);
+        if (g_pfw_setup_hook && !g_pfw_setup_hook()) { bad = 1; break; }
+        ray_clear_error_trace();
+        ray_raise_clear();
+        ray_alloc_fail_set_for_test(n, 1);
+        ray_t* got = ray_eval(parsed);
+        ray_eval_request_end();
+        bool fired = ray_alloc_fail_armed_for_test() == 0;
+        ray_alloc_fail_set_for_test(0, 0);
+        ray_clear_error_trace();
+        if (ray_query_test_plan_oom()) {
+            fprintf(stderr, "  %s, allocation %lld fails: the plan's oom flag left set\n", q, (long long)n);
+            bad = 1;
+        }
+        ray_t* now = plan_fail_text_of(name);
+        if (got && RAY_IS_ERR(got)) {
+            if (strcmp(ray_err_code(got), "oom") != 0) {
+                fprintf(stderr, "  %s, allocation %lld fails: %s, not oom\n", q, (long long)n, ray_err_code(got));
+                bad = 1;
+            } else if (!plan_fail_same_text(now, before)) {
+                fprintf(stderr, "  %s, allocation %lld fails: oom, and %s was written\n", q, (long long)n, name);
+                bad = 1;
+            }
+            ray_error_free(got);
+            ooms++;
+        } else {
+            ray_t* gf = got ? ray_fmt(got, 1) : NULL;
+            if (!plan_fail_same_text(gf, ansf)) {
+                fprintf(stderr, "  %s, allocation %lld fails: an answer, not the reference\n", q, (long long)n);
+                bad = 1;
+            } else if (!plan_fail_same_text(now, after)) {
+                fprintf(stderr, "  %s, allocation %lld fails: %s not written exactly once\n", q, (long long)n, name);
+                bad = 1;
+            }
+            if (gf && RAY_IS_ERR(gf)) ray_error_free(gf); else if (gf) ray_release(gf);
+            if (got) ray_release(got);
+        }
+        if (now) ray_release(now);
+        if (!fired) break;
+    }
+    ray_release(parsed);
+    ray_release(before);
+    ray_release(ansf);
+    ray_release(after);
+    return bad ? -1 : ooms;
+}
+
+/* An update of a named table that raises oom while it is planned has
+ * written nothing: the table in memory, and one read from disk (#2301). */
+static test_result_t test_cow_plan_fail_write(void) {
+    static const char* const mk =
+        "(set T (table [i y k j v] (list [3 1 4 1 5] ['p 'q 'p 'q 'q] [1 2 1 2 2] [4 0 4 4 7] [10 20 30 40 50])))";
+    static const char* const qs[] = {
+        "(update {r: (in (first y) y) v: (+ v 1) from: 'T where: (> j 0)})",
+        "(update {v: (+ v 1) r: (in (first y) y) from: 'T where: (> j 0)})",
+        "(update {r: (in (first y) y) v: (+ v 1) from: 'T})",
+        "(update {r: (sum (in 3 [1 2 3])) v: (+ v (count (in 3 [1 2 3]))) from: 'T by: k})",
+        "(update {v: (+ v (sum (in 3 [1 2 3]))) from: 'T by: k})",
+        "(update {v: (+ 1 v) from: 'T where: (in (first y) y)})",
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++)
+        if (plan_fail_write_sweep(mk, qs[i], "T") < 0) bad++;
+    /* a string column written in place: a string that does not fit its
+     * cell goes to the column's pool, which grows as the rows are written;
+     * at lengths 20 to 400, one of the writes after the first grows it */
+    for (int len = 20; len <= 400; len += 20) {
+        char su[512], cell[401];
+        memset(cell, 'x', (size_t)len);
+        cell[len] = 0;
+        snprintf(su, sizeof su, "(update {s: \"%s\" from: 'T where: (> v 1)})", cell);
+        if (plan_fail_write_sweep("(set T (table [s v] (list (list \"a\" \"b\" \"c\" \"d\" \"e\") [1 2 3 4 5])))", su, "T") < 0) bad++;
+    }
+    /* several target columns: every one is made ready (its index dropped,
+     * its pool its own with room for its rows) before the first is
+     * written, so a failure in a later column leaves an earlier one as it
+     * was; a numeric column before a string column, two string columns,
+     * and a numeric, a string, a SYM and a LIST target in every order,
+     * over a table with its columns in two orders */
+    static const char* const mkm[] = {
+        "(set T (table [v s y l w] (list [1 2 3 4 5] (list \"a\" \"b\" \"c\" \"d\" \"e\") ['a 'b 'c 'd 'e]"
+        " (list [1 2] \"b\" 'c [4] [5]) (list \"p\" \"q\" \"r\" \"s\" \"t\"))))",
+        "(set T (table [l w y s v] (list (list [1 2] \"b\" 'c [4] [5]) (list \"p\" \"q\" \"r\" \"s\" \"t\")"
+        " ['a 'b 'c 'd 'e] (list \"a\" \"b\" \"c\" \"d\" \"e\") [1 2 3 4 5])))",
+    };
+    static const char* const tg[] = {
+        "v: (+ v 10)", "s: \"a string longer than twelve bytes\"", "y: 'z", "l: 9",
+    };
+    /* a column whose pool another table's column shares (take): a short
+     * string needs no pool bytes, but the pool is made the column's own
+     * before any column is written */
+    if (plan_fail_write_sweep("(do (set S (table [v s] (list [1 2 3 4 5] [\"a string longer than twelve bytes\""
+                              " \"b\" \"c\" \"d\" \"e\"]))) (set T (take S 5)))",
+                              "(update {v: (+ v 10) s: \"x\" from: 'T where: (> v 1)})", "(list T S)") < 0) bad++;
+    /* indexed targets: a failed update leaves every target column its
+     * index (.idx.info but its capacity), its attributes and a lookup of
+     * every key as they were; a numeric and a string target, two numeric
+     * ones beside a string one, over a small table and one whose string
+     * pool must grow */
+    static const char* const sti =
+        "(do (.idx.uses T) (list T (map (fn [c] (map (fn [x] (find (at T c) x)) (at T c))) (key T)) (.idx.uses T)"
+        " (map (fn [c] (do (let i (.idx.info (at T c))) (if (nil? i) i (at i ['kind 'length 'n_keys 'n_groups 'delta])))) (key T))"
+        " (map (fn [c] (.attr.get (at T c))) (key T))))";
+    static const char* const mki[] = {
+        "(set T (table [v s w f] (list (.idx.hash [1 2 3 4 5 6]) (.idx.hash [\"a\" \"b\" \"c\" \"d\" \"e\" \"f\"])"
+        " (.idx.hash [10 20 30 40 50 60]) [1.5 2.5 3.5 4.5 5.5 6.5])))",
+        "(set T (table [v s] (list (.idx.hash (til 300))"
+        " (.idx.hash (take [\"alpha\" \"beta\" \"a string longer than twelve\"] 300)))))",
+    };
+    /* a string column whose index another table's column shares, and
+     * whose pool the write replaces (shared too) before a later column
+     * fails: the failed write puts the pool back and leaves the index as
+     * it was (T is made in C: share_index_setup) */
+    static const char* const sts =
+        "(do (.idx.uses T) (list T S (map (fn [x] (find (at T 's) x)) (at T 's)) (.idx.uses T)"
+        " (map (fn [c] (do (let i (.idx.info (at T c))) (if (nil? i) i (at i ['kind 'length 'n_keys 'n_groups 'delta])))) (key T))"
+        " (map (fn [c] (.attr.get (at T c))) (key T))))";
+    static const char* const mks =
+        "(set S (table [s w v] (list (.idx.hash [\"a string longer than twelve bytes\" \"b\" \"c\" \"d\" \"e\"])"
+        " [\"p\" \"q\" \"r\" \"s\" \"t\"] [1 2 3 4 5])))";
+    g_pfw_setup_hook = share_index_setup;
+    if (plan_fail_write_sweep(mks, "(update {s: \"x\" w: \"another string beyond the cell\" from: 'T where: (> v 1)})", sts) <= 0) bad++;
+    if (plan_fail_write_sweep(mks, "(update {s: \"a second string beyond the cell\" w: \"another string beyond the cell\" from: 'T where: (> v 1)})", sts) <= 0) bad++;
+    if (plan_fail_write_sweep(mks, "(insert 'T (list \"a third string beyond the cell\" \"another string beyond the cell\" 9))", sts) <= 0) bad++;
+    g_pfw_setup_hook = NULL;
+    static const char* const qi[] = {
+        "(update {v: (+ v 10) s: \"%s\" from: 'T where: (> v 2)})",
+        "(update {s: \"%s\" v: (+ v 1) from: 'T where: (> v 2)})",
+        "(update {s: \"%.20s\" from: 'T where: (> v 2)})",
+        "(update {v: (+ v 1) s: \"%.20s\" from: 'T where: (> v 2)})",
+        "(update {w: (+ w 1) s: \"%s\" v: (* v 2) from: 'T where: (> v 2)})",
+    };
+    {
+        char cell[101];
+        for (int i = 0; i < 100; i++) cell[i] = (char)('a' + i % 26);
+        cell[100] = 0;
+        for (size_t m = 0; m < sizeof mki / sizeof *mki; m++)
+            for (size_t i = 0; i < sizeof qi / sizeof *qi; i++) {
+                if (m == 1 && i == 4) continue;   /* no w */
+                char su[512];
+                snprintf(su, sizeof su, qi[i], cell);
+                if (plan_fail_write_sweep(mki[m], su, sti) <= 0) bad++;
+            }
+    }
+    for (size_t m = 0; m < sizeof mkm / sizeof *mkm; m++) {
+        char su[512];
+        snprintf(su, sizeof su, "(update {%s %s from: 'T where: (> v 1)})", tg[0], tg[1]);
+        if (plan_fail_write_sweep(mkm[m], su, "T") < 0) bad++;
+        snprintf(su, sizeof su, "(update {%s w: \"another string beyond the cell\" from: 'T where: (> v 1)})", tg[1]);
+        if (plan_fail_write_sweep(mkm[m], su, "T") < 0) bad++;
+        /* the 24 orders of the four targets */
+        for (int a = 0; a < 4; a++) for (int b = 0; b < 4; b++) for (int c = 0; c < 4; c++) {
+            int d = 6 - a - b - c;
+            if (a == b || a == c || b == c || d < 0 || d > 3 || d == a || d == b || d == c) continue;
+            snprintf(su, sizeof su, "(update {%s %s %s %s from: 'T where: (> v 1)})", tg[a], tg[b], tg[c], tg[d]);
+            if (plan_fail_write_sweep(mkm[m], su, "T") < 0) bad++;
+        }
+    }
+    /* the same over a splayed table read from disk */
+    const char* dir = ray_test_tmp("/tmp/rf_cow_planw");
+    (void)ray_test_rm_rf(dir);
+    char q[1024];
+    TEST_PATHF(q, "(.db.splayed.set \"%s/t/\" (table [i y k j v] (list [3 1 4 1 5] ['p 'q 'p 'q 'q] [1 2 1 2 2] [4 0 4 4 7] [10 20 30 40 50])))", dir);
+    ray_t* w = ray_eval_str(q);
+    TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "the splayed table is written");
+    ray_release(w);
+    char mkd[1024];
+    TEST_PATHF(mkd, "(set T (.db.splayed.get \"%s/t/\"))", dir);
+    for (size_t i = 0; i < 2; i++)
+        if (plan_fail_write_sweep(mkd, qs[i], "T") < 0) bad++;
+    ray_t* z = ray_eval_str("(set T 0)");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    (void)ray_test_rm_rf(dir);
+    TEST_ASSERT_FMT(bad == 0, "%d updates raised having written, or wrote other than once", bad);
+    PASS();
+}
+
+/* A large insert of a few repeated keys into a small indexed table holds no
+ * delta in proportion to the batch: the extension folds it once it is due,
+ * as an append does, and can still undo the write (#2332).  The peak bytes
+ * the indexed insert of 1,000,000 rows of 10 keys holds beyond the same
+ * insert into a plain table are about what they were before #2332.
+ *
+ * The trace counts every thread's allocations and the heap's state before
+ * it, so a peak can come out higher in some orders of the suite; each is
+ * the least of three runs, from a heap swept and released before each. */
+static int64_t insert_peak(const char* mk) {
+    int64_t best = -1;
+    for (int run = 0; run < 3; run++) {
+        ray_t* r = ray_eval_str(mk);
+        if (!r || RAY_IS_ERR(r)) return -1;
+        ray_release(r);
+        r = ray_eval_str("(set B (table [k v] (list (% (til 1000000) 10) (til 1000000))))");
+        if (!r || RAY_IS_ERR(r)) return -1;
+        ray_release(r);
+        ray_heap_gc();
+        (void)ray_heap_release_now();
+        if (!ray_mem_trace_begin()) return -1;
+        r = ray_eval_str("(insert 'G B)");
+        ray_mem_trace_t tr = {0};
+        ray_mem_trace_end(&tr);
+        if (!r || RAY_IS_ERR(r)) { if (r) ray_error_free(r); return -1; }
+        ray_release(r);
+        if (best < 0 || (int64_t)tr.peak_live_bytes < best) best = (int64_t)tr.peak_live_bytes;
+    }
+    return best;
+}
+
+static test_result_t test_cow_insert_delta_bounded(void) {
+    int64_t plain = insert_peak("(set G (table [k v] (list (til 10) (til 10))))");
+    int64_t indexed = insert_peak("(set G (table [k v] (list (.idx.hash (til 10)) (til 10))))");
+    ray_t* i = ray_eval_str("(at (.idx.info (at G 'k)) 'n_keys)");
+    bool kept = i && !RAY_IS_ERR(i) && i->type == -RAY_I64 && i->i64 == 1000010;
+    if (i) { if (RAY_IS_ERR(i)) ray_error_free(i); else ray_release(i); }
+    ray_t* z = ray_eval_str("(do (set G 0) (set B 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    TEST_ASSERT_FMT(plain > 0 && indexed > 0 && kept, "the inserts ran and the index was kept");
+    /* the index's rows, their fold's copy and a delta of at most half the
+     * rows: 28,426,112 bytes before #2332, 28,557,440 with it, and up to
+     * 31,096,960 in one order of the suite; a delta of the whole batch,
+     * folded at the commit, held 36,815,104 */
+    TEST_ASSERT_FMT(indexed - plain < 33 * 1000000,
+                    "the indexed insert holds %lld bytes beyond the plain one's %lld",
+                    (long long)(indexed - plain), (long long)plain);
+    PASS();
+}
+
+/* The bytes kept by a whole round: the table made, q run with allocation
+ * n failing (0: none), the table dropped.  *fired: the failure was reached. */
+static int64_t undo_round_net(const char* mk, const char* q, int64_t n, bool* fired) {
+    ray_heap_gc();
+    if (!ray_mem_trace_begin()) return -1;
+    ray_clear_error_trace();
+    ray_raise_clear();
+    ray_t* r = ray_eval_str(mk);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_alloc_fail_set_for_test(n, 1);
+    r = ray_eval_str(q);
+    *fired = n && ray_alloc_fail_armed_for_test() == 0;
+    ray_alloc_fail_set_for_test(0, 0);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    r = ray_eval_str("(set G 0)");
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_clear_error_trace();
+    ray_heap_gc();
+    ray_mem_trace_t tr = {0};
+    ray_mem_trace_end(&tr);
+    return (int64_t)tr.net_bytes;
+}
+
+/* An extension undone frees the delta it made: an insert whose repeated
+ * key enters a delta the index did not have, then whose numeric null
+ * makes the index drop, keeps nothing once the table goes, and so does
+ * an insert that folded with no delta before it and then failed (#2332). */
+static test_result_t test_cow_insert_undo_frees_delta(void) {
+    static const char* const mk[] = {
+        "(set G (table [k v] (list (.idx.hash [1 2 3]) [1 2 3])))",
+        "(set G (table [k v] (list (.idx.hash (til 4)) (til 4))))",
+    };
+    static const char* const q[] = {
+        "(insert 'G (list [1 0N] [4 5]))",
+        "(insert 'G (list (% (til 9000) 4) (til 9000)))",
+    };
+    int bad = 0;
+    bool fired;
+    for (size_t i = 0; i < 2; i++) {
+        (void)undo_round_net(mk[i], q[i], 0, &fired);   /* warms what a round caches */
+        int64_t net = undo_round_net(mk[i], q[i], 0, &fired);
+        if (net != 0) { fprintf(stderr, "  %s: %lld bytes kept\n", q[i], (long long)net); bad++; }
+    }
+    for (int64_t n = 1; n <= 20000; n++) {
+        int64_t net = undo_round_net(mk[1], q[1], n, &fired);
+        if (net != 0) { fprintf(stderr, "  %s, allocation %lld fails: %lld bytes kept\n", q[1], (long long)n, (long long)net); bad++; break; }
+        if (!fired) break;
+    }
+    TEST_ASSERT_FMT(bad == 0, "%d rounds kept bytes", bad);
+    PASS();
+}
+
+/* A helper whose if a select may write in place (#2203), with a function
+ * under an aggregate (#2328): a failed allocation anywhere answers the answer or `oom` and keeps
+ * nothing. */
+static test_result_t test_cow_if_twin_fail(void) {
+    static const char* const setup[] = {
+        "(set Tw (table [x] (list [11 23 32 45])))",
+        "(set gw +)",
+        "(set fw (list + neg))",
+        "(set w3 (fn [x] (if (== 1 (count (at fw 0))) x 0)))",
+        "(set w4 (fn [x] (if (> (max x) 3) (+ x 1) (count gw))))",
+        "(w3 [1 2])", "(w4 [1 2])",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
+        ray_t* r = ray_eval_str(setup[i]);
+        TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+        ray_release(r);
+    }
+    static const char* const qs[] = {
+        "(select {r: (w3 x) from: Tw})",
+        "(select {r: (w4 x) from: Tw})",
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++) if (take_sweep_one(qs[i], false) <= 0) bad++;
+    ray_t* z = ray_eval_str("(do (set Tw 0) (set gw 0) (set fw 0) (set w3 0) (set w4 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    TEST_ASSERT_FMT(bad == 0, "%d queries answered other than the answer or oom keeping nothing", bad);
+    PASS();
+}
+
+/* An insert, upsert or delete of a named table that raises oom has written
+ * nothing, and one that answers has written the table exactly once: in
+ * memory, splayed on disk and parted, a value at each column type the
+ * writers treat apart (a boxed and a STR cell, a hash index) included. */
+static test_result_t test_cow_write_fail(void) {
+    static const char* const mk =
+        "(set G (table [k s v t] (list [1 2 3] ['a 'b 'c] [10 20 30] (list \"p\" \"q\" \"r\"))))";
+    static const char* const qs[] = {
+        "(insert 'G (list 4 'd 40 \"s\"))",
+        "(insert 'G (table [k s v t] (list [4 5] ['d 'e] [40 50] (list \"s\" \"u\"))))",
+        "(insert 'G (table [k s v t] (list (til 100) (take ['x] 100) (til 100) (take (list \"s\") 100))))",
+        "(upsert 'G 1 (list 2 'w 99 \"s\"))",
+        "(upsert 'G 1 (list 7 'w 99 \"s\"))",
+        "(upsert 'G 1 (table [k s v t] (list [2 8] ['x 'y] [1 2] (list \"s\" \"u\"))))",
+        /* a matched row written before the appends that follow it, and after */
+        "(upsert 'G 1 (table [k s v t] (list (concat [2] (+ 10 (til 40))) (take ['x] 41) (til 41) (take (list \"s\") 41))))",
+        "(upsert 'G 1 (table [k s v t] (list (concat (+ 10 (til 40)) [2]) (take ['x] 41) (til 41) (take (list \"s\") 41))))",
+        /* a column left out: its null */
+        "(upsert 'G 1 (table [k s v] (list [2 8] ['x 'y] [1 2])))",
+        "(delete {from: 'G where: (> k 1)})",
+    };
+    /* the column by column upsert, and columns with a hash index */
+    static const char* const mkv =
+        "(set G (table [k v w] (list [1 2 3] (.idx.hash [10 20 30]) [1.5 2.5 3.5])))";
+    static const char* const qv[] = {
+        "(upsert 'G 1 (table [k v w] (list [2 8 9] [7 8 9] [0.5 0.25 0.125])))",
+        "(upsert 'G 1 (table [k v w] (list (+ 10 (til 40)) (til 40) (take [0.5] 40))))",
+        "(insert 'G (table [k v w] (list [4 5] [40 50] [4.5 5.5])))",
+        "(delete {from: 'G where: (> k 1)})",
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++)
+        if (plan_fail_write_sweep(mk, qs[i], "G") <= 0) bad++;
+    for (size_t i = 0; i < sizeof qv / sizeof *qv; i++)
+        if (plan_fail_write_sweep(mkv, qv[i], "G") <= 0) bad++;
+
+    /* A hash index on the key and a sorted column, and a hash index on a
+     * column a matched row writes: compared with the values, each column's
+     * index (.idx.info but its capacity, which a failed write may leave
+     * grown) and attributes, and a lookup of every key, each counted as a
+     * use of the index.  A write that raises leaves them as they were; one
+     * that answers, as the single write leaves them. */
+    static const char* const mkh =
+        "(set G (table [k v w] (list (.idx.hash [1 2 3]) (.attr.set 'sorted [10 20 30]) [1.5 2.5 3.5])))";
+    static const char* const sth =
+        "(do (.idx.uses G) (list G (map (fn [x] (find (at G 'k) x)) (at G 'k)) (.idx.uses G)"
+        " (map (fn [c] (do (let i (.idx.info (at G c))) (if (nil? i) i (at i ['kind 'length 'n_keys 'n_groups 'delta])))) (key G)) (map (fn [c] (.attr.get (at G c))) (key G))))";
+    static const char* const qh[] = {
+        "(insert 'G (list 4 40 4.5))",
+        "(insert 'G (list 2 40 4.5))",                    /* a key held: the index's delta */
+        "(insert 'G (table [k v w] (list [4 5] [40 50] [4.5 5.5])))",
+        /* the index's slot table grows */
+        "(insert 'G (table [k v w] (list (+ 10 (til 100)) (+ 100 (til 100)) (take [0.5] 100))))",
+        "(upsert 'G 1 (list 2 99 9.5))",
+        "(upsert 'G 1 (list 7 99 9.5))",
+        "(upsert 'G 1 (table [k v w] (list [2 8 9] [7 8 9] [0.5 0.25 0.125])))",
+        "(upsert 'G 1 (table [k v w] (list (+ 10 (til 40)) (til 40) (take [0.5] 40))))",
+        /* cell by cell: a payload column of another type */
+        "(upsert 'G 1 (table [k v w] (list [2 8] (as 'I32 [7 8]) [0.5 0.25])))",
+        "(upsert 'G 1 (table [k v w] (list [8 9] (as 'I32 [7 8]) [0.5 0.25])))",
+        "(delete {from: 'G where: (> k 1)})",
+    };
+    static const char* const mkh2 =
+        "(set G (table [k v] (list [1 2 3] (.idx.hash [10 20 30]))))";
+    static const char* const sth2 =
+        "(do (.idx.uses G) (list G (map (fn [x] (find (at G 'v) x)) (at G 'v)) (.idx.uses G)"
+        " (map (fn [c] (do (let i (.idx.info (at G c))) (if (nil? i) i (at i ['kind 'length 'n_keys 'n_groups 'delta])))) (key G)) (map (fn [c] (.attr.get (at G c))) (key G))))";
+    static const char* const qh2[] = {
+        "(insert 'G (list 4 40))",
+        "(upsert 'G 1 (list 2 99))",
+        "(upsert 'G 1 (list 7 99))",
+        "(upsert 'G 1 (table [k v] (list [2 8] [7 8])))",
+        "(upsert 'G 1 (table [k v] (list [8 9] [7 8])))",
+    };
+    for (size_t i = 0; i < sizeof qh / sizeof *qh; i++)
+        if (plan_fail_write_sweep(mkh, qh[i], sth) <= 0) bad++;
+    for (size_t i = 0; i < sizeof qh2 / sizeof *qh2; i++)
+        if (plan_fail_write_sweep(mkh2, qh2[i], sth2) <= 0) bad++;
+    /* a write large enough that the index's delta is due while it is
+     * extended: folded then, and undone exactly, with and without a delta
+     * the index held before the write */
+    static const char* const mkhd =
+        "(do (set G (table [k v w] (list (.idx.hash [1 2 3]) (.attr.set 'sorted [10 20 30]) [1.5 2.5 3.5])))"
+        " (insert 'G (list 2 40 4.5)) (insert 'G (list 3 50 5.5)))";
+    static const char* const qhd =
+        "(insert 'G (table [k v w] (list (% (til 9000) 4) (+ 100 (til 9000)) (take [0.5] 9000))))";
+    if (plan_fail_write_sweep(mkh, qhd, sth) <= 0) bad++;
+    if (plan_fail_write_sweep(mkhd, qhd, sth) <= 0) bad++;
+
+    /* splayed on disk, and parted: the files are never written */
+    const char* dir = ray_test_tmp("/tmp/rf_cow_wfail");
+    (void)ray_test_rm_rf(dir);
+    char q[2048];
+    TEST_PATHF(q, "(.db.splayed.set \"%s/s/\" (table [k s v] (list [1 2 3] ['a 'b 'c] [10 20 30])))", dir);
+    ray_t* w = ray_eval_str(q);
+    TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "the splayed table is written");
+    ray_release(w);
+    for (int p = 1; p <= 2; p++) {
+        TEST_PATHF(q, "(.db.splayed.set \"%s/p/2024.01.0%d/t/\" (table [k s v] (list [1 2 3] ['a 'b 'c] [10 20 30])) \"%s/p/.sym\")", dir, p, dir);
+        w = ray_eval_str(q);
+        TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "a partition is written");
+        ray_release(w);
+    }
+    char mks[1024], mkp[1024], mkl[1024];
+    TEST_PATHF(mks, "(set G (.db.splayed.get \"%s/s/\"))", dir);
+    TEST_PATHF(mkp, "(set G (.db.parted.get \"%s/p\" 't))", dir);
+    /* a live tail the binding alone holds: a same-key insert appends in place */
+    TEST_PATHF(mkl, "(do (set G (.db.parted.get \"%s/p\" 't)) (insert 'G 2024.01.03 (list 9 'z 90)))", dir);
+    static const char* const qsp[] = {
+        "(insert 'G (list 4 'd 40))",
+        "(insert 'G (table [k s v] (list [4 5] ['d 'e] [40 50])))",
+        "(upsert 'G 1 (list 2 'w 99))",
+        "(upsert 'G 1 (list 7 'w 99))",
+        "(upsert 'G 1 (table [k s v] (list [2 8] ['x 'y] [1 2])))",
+        "(delete {from: 'G where: (> k 1)})",
+    };
+    for (size_t i = 0; i < sizeof qsp / sizeof *qsp; i++)
+        if (plan_fail_write_sweep(mks, qsp[i], "G") <= 0) bad++;
+    static const char* const qp[] = {
+        "(insert 'G 2024.01.03 (list 4 'd 40))",
+        "(insert 'G 2024.01.03 (table [k s v] (list [4 5] ['d 'e] [40 50])))",
+        "(insert 'G 2024.01.04 (list 4 'd 40))",
+        "(delete {from: 'G where: (> k 1)})",
+    };
+    for (size_t i = 0; i < sizeof qp / sizeof *qp; i++) {
+        if (plan_fail_write_sweep(mkp, qp[i], "G") <= 0) bad++;
+        if (plan_fail_write_sweep(mkl, qp[i], "G") <= 0) bad++;
+    }
+    /* the same with a hash index on k and a sorted v, written with them */
+    TEST_PATHF(q, "(.db.splayed.set \"%s/hs/\" (table [k v w] (list (.idx.hash [1 2 3]) (.attr.set 'sorted [10 20 30]) [1.5 2.5 3.5])))", dir);
+    w = ray_eval_str(q);
+    TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "the indexed splayed table is written");
+    ray_release(w);
+    for (int p = 1; p <= 2; p++) {
+        TEST_PATHF(q, "(.db.splayed.set \"%s/hp/2024.01.0%d/t/\" (table [k v] (list (.idx.hash [1 2 3]) (.attr.set 'sorted [10 20 30]))) \"%s/hp/.sym\")", dir, p, dir);
+        w = ray_eval_str(q);
+        TEST_ASSERT_FMT(w && !RAY_IS_ERR(w), "an indexed partition is written");
+        ray_release(w);
+    }
+    TEST_PATHF(mks, "(set G (.db.splayed.get \"%s/hs/\"))", dir);
+    for (size_t i = 0; i < 5; i++)
+        if (plan_fail_write_sweep(mks, qh[i], sth) <= 0) bad++;
+    static const char* const stp =
+        "(list G (find (at G 'k) 2) (map (fn [c] (.attr.get (at G c))) (key G)))";
+    TEST_PATHF(mkp, "(set G (.db.parted.get \"%s/hp\" 't))", dir);
+    TEST_PATHF(mkl, "(do (set G (.db.parted.get \"%s/hp\" 't)) (insert 'G 2024.01.03 (list 9 90)))", dir);
+    static const char* const qhp[] = {
+        "(insert 'G 2024.01.03 (list 4 40))",
+        "(insert 'G 2024.01.03 (table [k v] (list [4 5] [40 50])))",
+        "(delete {from: 'G where: (> k 1)})",
+    };
+    for (size_t i = 0; i < sizeof qhp / sizeof *qhp; i++) {
+        if (plan_fail_write_sweep(mkp, qhp[i], stp) <= 0) bad++;
+        if (plan_fail_write_sweep(mkl, qhp[i], stp) <= 0) bad++;
+    }
+    ray_t* z = ray_eval_str("(set G 0)");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    (void)ray_test_rm_rf(dir);
+    TEST_ASSERT_FMT(bad == 0, "%d writes raised having written, or wrote other than once", bad);
+    PASS();
+}
+
+/* A constant folded while a query is planned (opt.c, fold_unary_const and
+ * fold_binary_const): when the folded value cannot be made, the node is
+ * left as written and the oom the allocation gave is freed, not kept.  A
+ * helper inlined: when its expansion cannot be built, or an aggregate its
+ * body brings cannot be reduced, the query raises oom; evaluated as
+ * written, the helper's call could answer otherwise (hy reads the column
+ * yv inlined, the global yv called).  The count of a select plans as the
+ * select does and follows the same rule.  Each run answers the answer or
+ * oom, keeping nothing, and leaves the plan's oom flag clear (#2330). */
+static test_result_t test_cow_fold_fail(void) {
+    static const char* const setup[] = {
+        "(set Tf (table [x] (list [11 23 32 45 101 7])))",
+        "(set cf neg)",
+        "(set gf (fn [x] (if (> (max x) 99) (cf (xbar x 5)) x)))",
+        "(set hf (fn [x] (+ x (neg (+ 2 3)))))",
+        "(set kf (fn [x] (if (> (xbar x 5) 50) (cf (xbar x 5)) (or (< x 9) (> (cf (xbar x 5)) -12)))))",
+        "(set Tk (table [x] (list [3 6 8 12 20 30])))",
+        "(set yv 1000)",
+        "(set Ty (table [x yv] (list [1 2 3 4 5 6] [10 20 30 40 50 60])))",
+        "(set hy (fn [a] (+ a yv)))",
+        "(set apf (fn [f v] (f v)))",
+        "(set g1 (fn [x] (if (> (max x) 99) (map cf (xbar x 5)) x)))",
+        "(set g2 (fn [x] (if (> (max x) 99) (apf cf (xbar x 5)) x)))",
+        "(set g4 (fn [x] (if (> (max x) 99) (+ (xbar x 5) (count (list cf))) x)))",
+        "(g1 [1 2])", "(g2 [1 2])", "(g4 [1 2])",
+        "(set gy (fn [x] (if (> (max x) 3) (+ (xbar x 5) yv) x)))",
+        "(gf [1 2])", "(hf [1 2])", "(kf [1 2])", "(hy 1)", "(gy [1 2])",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
+        ray_t* r = ray_eval_str(setup[i]);
+        TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+        ray_release(r);
+    }
+    static const char* const qs[] = {
+        "(select {r: (gf x) from: Tf})",
+        "(select {r: (hf x) from: Tf})",
+        "(select {r: (+ x (* 2 3)) from: Tf})",
+        "(select {r: (+ x (neg 4)) from: Tf where: (> x (abs -10))})",
+        "(update {r: (kf x) from: Tk where: (> x 5)})",
+        "(count (select {from: Tf where: (> (gf x) -30)}))",
+        "(count (select {from: Tf where: (> (hf x) 10)}))",
+        "(count (select {from: Tf where: (> (g1 x) -30)}))",
+        "(count (select {from: Tf where: (> (g2 x) -30)}))",
+        "(count (select {from: Tf where: (> (g4 x) 30)}))",
+        "(select {r: (hy x) from: Ty})",
+        "(count (select {from: Ty where: (> (hy x) 40)}))",
+        "(select {r: (gy x) from: Ty})",
+        "(count (select {from: Ty where: (> (gy x) 40)}))",
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++) if (take_sweep_one(qs[i], false) <= 0) bad++;
+    /* a delete plans as an update does: in place, and of a value */
+    static const char* const qd[] = {
+        "(delete {from: 'Td where: (> (g1 x) -30)})",
+        "(delete {from: 'Td where: (> (g4 x) 30)})",
+        "(delete {from: 'Td where: (> (hy x) 40)})",
+        "(delete {from: 'Td where: (> (gy x) 40)})",
+    };
+    for (size_t i = 0; i < sizeof qd / sizeof *qd; i++)
+        if (plan_fail_write_sweep("(set Td (table [x yv] (list [11 23 32 45 101 7] [10 20 30 40 50 60])))", qd[i], "Td") <= 0) bad++;
+    for (size_t i = 0; i < sizeof qd / sizeof *qd; i++) {
+        char q[160];
+        snprintf(q, sizeof q, "(count %s)", qd[i]);
+        q[strlen("(count (delete {from: ")] = ' ';   /* 'Td -> Td: a value */
+        if (take_sweep_one(q, false) <= 0) bad++;
+    }
+    ray_t* z = ray_eval_str("(do (set Tf 0) (set Tk 0) (set Ty 0) (set Td 0) (set cf 0) (set gf 0) (set hf 0) (set kf 0) (set hy 0) (set gy 0) (set yv 0)"
+                            " (set g1 0) (set g2 0) (set g4 0) (set apf 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    TEST_ASSERT_FMT(bad == 0, "%d queries answered other than the answer or oom keeping nothing", bad);
+    PASS();
+}
+
+/* asof-join, flat and streamed a day at a time over parted tables: a
+ * failed allocation answers the join or raises oom, keeping nothing,
+ * whichever allocation it is (#2359). */
+static test_result_t test_cow_asof_join_fail(void) {
+    static const char* const setup[] = {
+        "(set La (table [s t p] (list ['a 'b 'a 'b] [1 2 3 4] [10 20 30 40])))",
+        "(set Ra (table [s t q] (list ['a 'a 'b 'b] [0 2 1 3] [5 6 7 8])))",
+    };
+    for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
+        ray_t* r = ray_eval_str(setup[i]);
+        TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+        ray_release(r);
+    }
+    static const char* const qs[] = {
+        "(asof-join [s t] La Ra)",
+        "(asof-join [t] La Ra)",
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++) if (take_sweep_one(qs[i], false) <= 0) bad++;
+    /* the per-day streaming join of two parted tables */
+    const char* dir = ray_test_tmp("/tmp/rf_cow_asof");
+    (void)ray_test_rm_rf(dir);
+    static const char* const parts[] = {
+        "(.db.splayed.set \"%s/t/2024.01.01/t/\" (table [s t p] (list ['a 'b] [1 2] [10 20])))",
+        "(.db.splayed.set \"%s/t/2024.01.02/t/\" (table [s t p] (list ['a 'b] [3 4] [30 40])))",
+        "(.db.splayed.set \"%s/q/2024.01.01/q/\" (table [s t q] (list ['a 'b] [0 1] [5 6])))",
+        "(.db.splayed.set \"%s/q/2024.01.02/q/\" (table [s t q] (list ['a] [2] [7])))",
+        "(set Pl (.db.parted.get \"%s/t/\" 't))",
+        "(set Pr (.db.parted.get \"%s/q/\" 'q))",
+    };
+    for (size_t i = 0; i < sizeof parts / sizeof *parts; i++) {
+        char q[1024];
+        TEST_PATHF(q, parts[i], dir);
+        ray_t* r = ray_eval_str(q);
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "the parted tables are written");
+        ray_release(r);
+    }
+    if (take_sweep_one("(asof-join [s t] (select {from: Pl}) (select {from: Pr}))", false) <= 0) bad++;
+    ray_t* z = ray_eval_str("(do (set La 0) (set Ra 0) (set Pl 0) (set Pr 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    (void)ray_test_rm_rf(dir);
+    TEST_ASSERT_FMT(bad == 0, "%d joins answered other than the answer or oom keeping nothing", bad);
+    PASS();
+}
+
+/* A window join written two tables first, (window-join left right keys
+ * 'time), frees its evaluated arguments: rounds that make the tables, join
+ * them and drop them keep no bytes, whether the join answers or raises,
+ * and a failed allocation answers the join or raises oom. */
+static int64_t wj_round_net(const char* q) {
+    ray_heap_gc();
+    if (!ray_mem_trace_begin()) return -1;
+    ray_clear_error_trace();
+    ray_raise_clear();
+    ray_t* r = ray_eval_str(
+        "(do (set Wt (table [s t p] (list [1 1 2] [100 200 300] [10 20 30])))"
+        " (set Wq (table [s t b] (list [1 1 2] [50 150 250] [5 15 25]))))");
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    r = ray_eval_str(q);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    r = ray_eval_str("(do (set Wt 0) (set Wq 0))");
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_clear_error_trace();
+    ray_heap_gc();
+    ray_mem_trace_t tr = {0};
+    ray_mem_trace_end(&tr);
+    return (int64_t)tr.net_bytes;
+}
+
+static test_result_t test_cow_window_join_tables_first(void) {
+    static const char* const qs[] = {
+        "(window-join Wt Wq ['s] 't)",
+        "(window-join Wt Wq (list 's) 't)",
+        "(window-join Wt Wq [] 't)",
+        "(window-join Wt 1 ['s] 't)",         /* type: not a table */
+        "(window-join Wt Wq ['s] 1)",         /* type: time key */
+        "(window-join Wt Wq (list 1) 't)",    /* type: equality key */
+        "(window-join Wt Wq ['z] 't)",        /* nyi: no such column */
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++) {
+        (void)wj_round_net(qs[i]);   /* warms what a round caches */
+        for (int k = 0; k < 3; k++) {
+            int64_t net = wj_round_net(qs[i]);
+            if (net != 0) { fprintf(stderr, "  %s: %lld bytes kept\n", qs[i], (long long)net); bad++; break; }
+        }
+    }
+    /* the answer: each trade's prevailing quote */
+    ray_t* r = ray_eval_str(
+        "(do (set Wt (table [s t p] (list [1 1 2] [100 200 300] [10 20 30])))"
+        " (set Wq (table [s t b] (list [1 1 2] [50 150 250] [5 15 25])))"
+        " (at (window-join Wt Wq ['s] 't) 'b))");
+    ray_t* f = r && !RAY_IS_ERR(r) ? ray_fmt(r, 1) : NULL;
+    bool same = f && !RAY_IS_ERR(f) && ray_str_len(f) == 9 && memcmp(ray_str_ptr(f), "[5 15 25]", 9) == 0;
+    if (!same && f && !RAY_IS_ERR(f)) fprintf(stderr, "  answer: %.*s\n", (int)ray_str_len(f), ray_str_ptr(f));
+    if (f && RAY_IS_ERR(f)) ray_error_free(f); else if (f) ray_release(f);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    /* and under each failed allocation: the answer or oom, keeping nothing */
+    if (take_sweep_one("(window-join Wt Wq ['s] 't)", false) <= 0) bad++;
+    ray_t* z = ray_eval_str("(do (set Wt 0) (set Wq 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    TEST_ASSERT_FMT(same, "the join answers each trade's prevailing quote");
+    TEST_ASSERT_FMT(bad == 0, "%d window joins kept bytes or raised other than oom", bad);
+    PASS();
+}
+
+/* A keys-first window join whose intervals are not [lo hi] vectors raises
+ * domain, and, when an allocation of its interval check fails, oom: under
+ * each failed allocation it raises domain or oom and keeps nothing. */
+static test_result_t test_cow_window_join_intervals_fail(void) {
+    ray_t* r = ray_eval_str(
+        "(do (set Ki (table [s t p] (list [1 1 2] [100 200 300] [10 20 30])))"
+        " (set Kj (table [s t b] (list [1 1 2] [50 150 250] [5 15 25]))))");
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+    ray_release(r);
+    static const char* const qs[] = {
+        "(window-join [s t] [1 2] Ki Kj {mb: (min b)})",
+        "(window-join1 [s t] [1 2] Ki Kj {mb: (min b)})",
+    };
+    int bad = 0, ooms = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs && !bad; i++) {
+        ray_t* parsed = ray_parse(qs[i]);
+        TEST_ASSERT(parsed && !RAY_IS_ERR(parsed), "parse");
+        for (int64_t n = 0; n <= 20000; n++) {
+            ray_heap_gc();
+            bool traced = ray_mem_trace_begin();
+            ray_clear_error_trace();
+            ray_raise_clear();
+            ray_alloc_fail_set_for_test(n, n ? 1 : 0);
+            ray_t* got = ray_eval(parsed);
+            ray_eval_request_end();
+            bool fired = n && ray_alloc_fail_armed_for_test() == 0;
+            ray_alloc_fail_set_for_test(0, 0);
+            ray_clear_error_trace();
+            const char* code = got && RAY_IS_ERR(got) ? ray_err_code(got) : NULL;
+            bool ok = code && (strcmp(code, "domain") == 0 || (n && strcmp(code, "oom") == 0));
+            if (code && strcmp(code, "oom") == 0) ooms++;
+            if (!ok) fprintf(stderr, "  %s, allocation %lld fails: %s\n", qs[i], (long long)n, code ? code : "an answer");
+            if (got && RAY_IS_ERR(got)) ray_error_free(got); else if (got) ray_release(got);
+            ray_clear_error_trace();
+            ray_heap_gc();
+            ray_mem_trace_t tr = {0};
+            if (traced) ray_mem_trace_end(&tr);
+            if (ok && n && tr.net_bytes != 0) {   /* run 0 warms what a run caches */
+                fprintf(stderr, "  %s, allocation %lld fails: %lld bytes kept\n", qs[i], (long long)n, (long long)tr.net_bytes);
+                ok = false;
+            }
+            if (!ok) { bad++; break; }
+            if (n && !fired) break;
+        }
+        ray_release(parsed);
+    }
+    ray_t* z = ray_eval_str("(do (set Ki 0) (set Kj 0))");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    TEST_ASSERT_FMT(bad == 0 && ooms > 0, "%d joins raised other than domain or oom, or kept bytes (%d oom)", bad, ooms);
+    PASS();
 }
 
 /* The consuming `_take` writes in the overwrite form (#1864), a site of
@@ -507,20 +1581,20 @@ static test_result_t test_cow_take_sites_fail(void) {
     const char* dir = ray_test_tmp("/tmp/rf_cow_take9");
     (void)ray_test_rm_rf(dir);
     TEST_ASSERT_EQ_I(ray_test_mkdir_p(dir), 0);
-    char path[512], q[1024];
-    snprintf(path, sizeof path, "%s/j.log", dir);
+    char path[1024], q[1024];
+    TEST_PATHF(path, "%s/j.log", dir);
     FILE* f = fopen(path, "wb");
     TEST_ASSERT(f != NULL, "fixture");
     fclose(f);
-    snprintf(q, sizeof q, "(.log.validate \"%s\")", path);                           /* ops/journal.c */
+    TEST_PATHF(q, "(.log.validate \"%s\")", path);                                   /* ops/journal.c */
     TEST_ASSERT_FMT(take_sweep_one(q, false) >= 0, "%s", q);
-    snprintf(q, sizeof q, "(.db.splayed.set \"%s/s/\" (table [a b] (list (list [1 2] [3]) (list \"p\" \"q\"))))", dir);
+    TEST_PATHF(q, "(.db.splayed.set \"%s/s/\" (table [a b] (list (list [1 2] [3]) (list \"p\" \"q\"))))", dir);
     ray_t* r = ray_eval_str(q);
     TEST_ASSERT(r && !RAY_IS_ERR(r), "fixture");
     ray_release(r);
-    snprintf(q, sizeof q, "(.db.splayed.get \"%s/s/\")", dir);                         /* store/col.c */
+    TEST_PATHF(q, "(.db.splayed.get \"%s/s/\")", dir);                                 /* store/col.c */
     TEST_ASSERT_FMT(take_sweep_one(q, false) >= 0, "%s", q);
-    snprintf(q, sizeof q, "(count (.db.splayed.set \"%s/w/\" T9))", dir);               /* store/splay.c */
+    TEST_PATHF(q, "(count (.db.splayed.set \"%s/w/\" T9))", dir);                       /* store/splay.c */
     TEST_ASSERT_FMT(take_sweep_one(q, false) >= 0, "%s", q);
     (void)ray_test_rm_rf(dir);
     ray_t* z = ray_eval_str("(do (set T9 0) (set Db9 0) (set E9 0) (set V9 0) (set Z9 0))");
@@ -646,6 +1720,183 @@ static test_result_t test_cow_insert_inplace_fail(void) {
     if (z && !RAY_IS_ERR(z)) ray_release(z);
     PASS();
 }
+
+/* An atom of in nested deep, in calls that read their parameter twice or in
+ * plain ones, when an allocation fails: the query answers its answer or oom,
+ * never another answer or the limit error of one nested too deep (#2176). */
+static test_result_t test_cow_in_atom_fail(void) {
+    ray_t* b = ray_eval_str("(do (set IT (table [n] (list [1 2 3]))) (set IH (fn [x] (div (+ x x) 2))))");
+    TEST_ASSERT(b && !RAY_IS_ERR(b), "setup");
+    ray_release(b);
+    struct { const char* head; const char* wrap; const char* atom; const char* tail; int levels; } qs[] = {
+        { "(at (select {r: (in ", "(IH ", "(first n)", " n) from: IT}) 'r)", 10 },
+        { "(at (select {r: (in ", "(IH ", "1", " n) from: IT}) 'r)", 10 },
+        { "(at (select {r: (in ", "(+ 0 ", "1", " n) from: IT}) 'r)", 40 },
+        { "(at (update {r: (in ", "(+ 0 ", "(first n)", " n) from: IT}) 'r)", 20 },
+        /* under where: (#2310) */
+        { "(at (select {r: (in ", "", "1", " n) from: IT where: (> n 1)}) 'r)", 0 },
+        { "(at (select {r: (in ", "", "(first n)", " n) from: IT where: (> n 1)}) 'r)", 0 },
+        { "(at (select {r: (in ", "(IH ", "(first n)", " n) from: IT where: (> n 1)}) 'r)", 10 },
+        { "(at (select {r: (in ", "(+ 0 ", "1", " n) from: IT where: (> n 1)}) 'r)", 20 },
+        { "(at (update {r: (in ", "(+ 0 ", "1", " n) from: IT where: (> n 1)}) 'r)", 20 },
+        { "(at (update {r: (in ", "(+ 0 ", "(first n)", " n) from: IT where: (> n 1)}) 'r)", 20 },
+    };
+    for (size_t qi = 0; qi < sizeof qs / sizeof *qs; qi++) {
+        char q[1024];
+        size_t at = (size_t)snprintf(q, sizeof q, "%s", qs[qi].head);
+        for (int k = 0; k < qs[qi].levels; k++) at += (size_t)snprintf(q + at, sizeof q - at, "%s", qs[qi].wrap);
+        at += (size_t)snprintf(q + at, sizeof q - at, "%s", qs[qi].atom);
+        for (int k = 0; k < qs[qi].levels; k++) at += (size_t)snprintf(q + at, sizeof q - at, ")");
+        snprintf(q + at, sizeof q - at, "%s", qs[qi].tail);
+        ray_t* want = ray_eval_str(q);
+        TEST_ASSERT_FMT(want && !RAY_IS_ERR(want) && want->type == RAY_BOOL && want->len >= 1, "query %d: the answer", (int)qi);
+        int ooms = 0;
+        for (int64_t n = 1; n <= 20000; n++) {
+            ray_alloc_fail_set_for_test(n, 1);
+            ray_t* r = ray_eval_str(q);
+            bool fired = ray_alloc_fail_armed_for_test() == 0;
+            ray_alloc_fail_set_for_test(0, 0);
+            ray_clear_error_trace();
+            TEST_ASSERT_FMT(r != NULL, "query %d, allocation %lld: C NULL", (int)qi, (long long)n);
+            if (RAY_IS_ERR(r)) {
+                TEST_ASSERT_FMT(strcmp(ray_err_code(r), "oom") == 0, "query %d, allocation %lld fails: %s, not oom", (int)qi, (long long)n, ray_err_code(r));
+                ray_error_free(r);
+                ooms++;
+            } else {
+                TEST_ASSERT_FMT(r->type == RAY_BOOL && r->len == want->len && memcmp(ray_data(r), ray_data(want), (size_t)want->len) == 0,
+                                "query %d, allocation %lld fails: another answer, %lld rows", (int)qi, (long long)n, (long long)r->len);
+                ray_release(r);
+            }
+            if (!fired) break;
+        }
+        TEST_ASSERT_FMT(ooms > 0, "query %d: no failure reached", (int)qi);
+        ray_release(want);
+    }
+    PASS();
+}
+
+/* A window join written keys first with no equality key,
+ * (window-join [t] iv L R aggs), raises domain and frees its evaluated
+ * arguments: rounds that make the tables, run it and drop them keep no
+ * bytes, as rounds of the join with an equality key do. */
+static int64_t wj_keys_round_net(const char* q) {
+    ray_heap_gc();
+    if (!ray_mem_trace_begin()) return -1;
+    ray_clear_error_trace();
+    ray_raise_clear();
+    ray_t* r = ray_eval_str(
+        "(do (set Kt (table [s t p] (list [1 1 2] [100 200 300] [10 20 30])))"
+        " (set Kq (table [s t b] (list [1 1 2] [50 150 250] [5 15 25]))))");
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    r = ray_eval_str(q);
+    bool raised = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "domain") == 0;
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    r = ray_eval_str("(do (set Kt 0) (set Kq 0))");
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_clear_error_trace();
+    ray_heap_gc();
+    ray_mem_trace_t tr = {0};
+    ray_mem_trace_end(&tr);
+    return raised || strstr(q, "[s t]") ? (int64_t)tr.net_bytes : -2;
+}
+
+static test_result_t test_cow_window_join_one_key(void) {
+    static const char* const qs[] = {
+        "(window-join [t] (map-left + [-60 60] (at Kt 't)) Kt Kq {mb: (min b)})",
+        "(window-join1 [t] (map-left + [-60 60] (at Kt 't)) Kt Kq {mb: (min b)})",
+        "(window-join [s t] (map-left + [-60 60] (at Kt 't)) Kt Kq {mb: (min b)})",
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++) {
+        (void)wj_keys_round_net(qs[i]);   /* warms what a round caches */
+        for (int k = 0; k < 3; k++) {
+            int64_t net = wj_keys_round_net(qs[i]);
+            if (net == -2) { fprintf(stderr, "  %s: not domain\n", qs[i]); bad++; break; }
+            if (net != 0) { fprintf(stderr, "  %s: %lld bytes kept\n", qs[i], (long long)net); bad++; break; }
+        }
+    }
+    TEST_ASSERT_FMT(bad == 0, "%d window joins kept bytes or raised other than domain", bad);
+    PASS();
+}
+
+/* The formatted value of the expression `src`, owned (a STR atom). */
+static ray_t* cow_formatted(const char* src) {
+    char q[512];
+    snprintf(q, sizeof q, "(format \"%%\" %s)", src);
+    return ray_eval_str(q);
+}
+
+static bool cow_same_str(ray_t* a, ray_t* b) {
+    return a && b && !RAY_IS_ERR(a) && !RAY_IS_ERR(b) &&
+           ray_str_len(a) == ray_str_len(b) &&
+           memcmp(ray_str_ptr(a), ray_str_ptr(b), ray_str_len(a)) == 0;
+}
+
+/* The writes into a value its binding alone holds (insert and alter concat
+ * on a vector or list, alter set on a dict, a dotted set) go into the bound
+ * value, so a failed allocation part way must leave it as it was, never a
+ * part of the write.  Each run answers or fails `oom`; after every failure
+ * the binding reads as before or as after, and the next write is answered. */
+static test_result_t test_cow_sole_writes_fail(void) {
+    static const struct { const char *bind, *op, *before, *after, *next; } cs[] = {
+        { "(set SW [\"ab\" \"cd\"])", "(insert 'SW \"a string longer than twelve\")",
+          "[\"ab\" \"cd\"]", "[\"ab\" \"cd\" \"a string longer than twelve\"]", "(insert 'SW \"e\")" },
+        { "(set SW (list 1 2 3))", "(alter 'SW concat (list 4 5 6 7 8 9 10 11 12 13))",
+          "(list 1 2 3)", "(list 1 2 3 4 5 6 7 8 9 10 11 12 13)", "(insert 'SW 0)" },
+        { "(set SW [1 2 3 4])", "(insert 'SW (til 40))",
+          "[1 2 3 4]", "(concat [1 2 3 4] (til 40))", "(insert 'SW 0)" },
+        { "(set SW (dict ['a 'b] [1 2]))", "(alter 'SW set 'c 3)",
+          "(dict ['a 'b] [1 2])", "(dict ['a 'b 'c] (list 1 2 3))", "(alter 'SW set 'd 4)" },
+        { "(set SW (dict ['a 'b] [1 2]))", "(alter 'SW set 'a 9)",
+          "(dict ['a 'b] [1 2])", "(dict ['a 'b] (list 9 2))", "(alter 'SW set 'd 4)" },
+        { "(set SW (dict [\"a\"] [1]))", "(alter 'SW set \"a key longer than twelve\" 2)",
+          "(dict [\"a\"] [1])", "(dict [\"a\" \"a key longer than twelve\"] (list 1 2))", "(alter 'SW set \"b\" 4)" },
+        { "(set SW (dict ['a 'b] [1 2]))", "(set SW.c 3)",
+          "(dict ['a 'b] [1 2])", "(dict ['a 'b 'c] (list 1 2 3))", "(set SW.d 4)" },
+        /* keys and values both full: the value's growth fails after the key
+         * went in */
+        { "(set SW (dict ['a 'b 'c 'd] (list 1 2 3 4)))", "(alter 'SW set 'e 5)",
+          "(dict ['a 'b 'c 'd] (list 1 2 3 4))", "(dict ['a 'b 'c 'd 'e] (list 1 2 3 4 5))", "(alter 'SW set 'f 6)" },
+    };
+    for (size_t ci = 0; ci < sizeof cs / sizeof *cs; ci++) {
+        ray_t* w0 = cow_formatted(cs[ci].before);
+        ray_t* w1 = cow_formatted(cs[ci].after);
+        TEST_ASSERT(w0 && !RAY_IS_ERR(w0) && w1 && !RAY_IS_ERR(w1), "expected values");
+        int ooms = 0;
+        for (int64_t n = 1; n <= 4000; n++) {
+            ray_t* b = ray_eval_str(cs[ci].bind);
+            TEST_ASSERT(b && !RAY_IS_ERR(b), "setup");
+            ray_release(b);
+            ray_alloc_fail_set_for_test(n, 1);
+            ray_t* r = ray_eval_str(cs[ci].op);
+            bool fired = ray_alloc_fail_armed_for_test() == 0;
+            ray_alloc_fail_set_for_test(0, 0);
+            ray_clear_error_trace();
+            if (r && RAY_IS_ERR(r)) {
+                TEST_ASSERT_FMT(strcmp(ray_err_code(r), "oom") == 0, "%s, allocation %lld fails: %s, not oom", cs[ci].op, (long long)n, ray_err_code(r));
+                ray_error_free(r);
+                ooms++;
+                ray_heap_gc();
+                ray_t* f = cow_formatted("SW");
+                TEST_ASSERT_FMT(cow_same_str(f, w0) || cow_same_str(f, w1),
+                                "%s, allocation %lld fails: the value is neither as it was nor whole: %.*s",
+                                cs[ci].op, (long long)n, f && !RAY_IS_ERR(f) ? (int)ray_str_len(f) : 0,
+                                f && !RAY_IS_ERR(f) ? ray_str_ptr(f) : "");
+                ray_release(f);
+                ray_t* nx = ray_eval_str(cs[ci].next);
+                TEST_ASSERT_FMT(nx && !RAY_IS_ERR(nx), "%s, allocation %lld fails: the next write is not answered", cs[ci].op, (long long)n);
+                ray_release(nx);
+            } else if (r) ray_release(r);
+            if (!fired) break;
+        }
+        ray_release(w0);
+        ray_release(w1);
+        TEST_ASSERT_FMT(ooms > 0, "%s: no failure reached", cs[ci].op);
+    }
+    ray_t* z = ray_eval_str("(set SW 0)");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    PASS();
+}
 #endif
 
 const test_entry_t cow_entries[] = {
@@ -658,10 +1909,27 @@ const test_entry_t cow_entries[] = {
 #ifdef DEBUG
     { "cow/failed_write_keeps_input", test_cow_failed_write_keeps_input, cow_setup, cow_teardown },
     { "cow/table_add_col_fail", test_cow_table_add_col_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/in_atom_fail", test_cow_in_atom_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/assert_fact_fail", test_cow_assert_fact_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/take_sites_fail", test_cow_take_sites_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/by_compound_fail", test_cow_by_compound_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/in_by_fail", test_cow_in_by_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/if_twin_fail", test_cow_if_twin_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/fold_fail", test_cow_fold_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/by_verb_fail", test_cow_by_verb_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/asof_join_fail", test_cow_asof_join_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/window_join_tables_first", test_cow_window_join_tables_first, cow_rt_setup, cow_rt_teardown },
+    { "cow/window_join_intervals_fail", test_cow_window_join_intervals_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/plan_fail", test_cow_plan_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/closure_fail", test_cow_closure_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/plan_fail_write", test_cow_plan_fail_write, cow_rt_setup, cow_rt_teardown },
+    { "cow/write_fail", test_cow_write_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/insert_delta_bounded", test_cow_insert_delta_bounded, cow_rt_setup, cow_rt_teardown },
+    { "cow/insert_undo_frees_delta", test_cow_insert_undo_frees_delta, cow_rt_setup, cow_rt_teardown },
     { "cow/take_forms_fail", test_cow_take_forms_fail, cow_setup, cow_teardown },
     { "cow/insert_inplace_fail", test_cow_insert_inplace_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/window_join_one_key", test_cow_window_join_one_key, cow_rt_setup, cow_rt_teardown },
+    { "cow/sole_writes_fail", test_cow_sole_writes_fail, cow_rt_setup, cow_rt_teardown },
 #endif
     { NULL, NULL, NULL, NULL },
 };

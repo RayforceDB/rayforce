@@ -18,6 +18,9 @@
 ;;   LIST column raises type, whatever the cell's length (#1574): a new
 ;;   column under where: must be a typed vector.  A cell that is an atom
 ;;   fills the kept rows as any atom does.
+;; - a new column under by: whose group gives a LIST is a LIST, as the
+;;   LIST column's own update by: answers (#2230); a LIST of another length
+;;   than its group is the length error the LIST column gets.
 ;; Every form is crossed with by:, keyless, where: keeping all, some and no
 ;; rows, a copy, in place, and a new column.
 (set U (table [g v i l] (list ['a 'a 'a 'b 'b] [1 2 3 4 5] [1 0 2 1 0] (list [1 2] [3] [7] [8 9 10] [4]))))
@@ -116,7 +119,7 @@
 (do (set M U) (update {l: (at l i) from: 'M where: (> v 2)}) (at M 'l)) -- (list [1 2] [3] [4] [8 9 10] [7])
 (at (update {l: (at l i) from: U where: (> v 9)}) 'l) -- (list [1 2] [3] [7] [8 9 10] [4])
 (do (set M U) (update {l: (at l i) from: 'M where: (> v 9)}) (at M 'l)) -- (list [1 2] [3] [7] [8 9 10] [4])
-(at (update {w: (at l i) from: U by: g}) 'w) !- type
+(at (update {w: (at l i) from: U by: g}) 'w) -- (list [3] [1 2] [7] [4] [8 9 10])
 (at (update {w: (at l i) from: U }) 'w) -- (list [3] [1 2] [7] [3] [1 2])
 (at (update {w: (at l i) from: U where: (> v 0)}) 'w) !- type
 (at (update {w: (at l i) from: U where: (> v 2)}) 'w) !- type
@@ -146,7 +149,7 @@
 (do (set M U) (update {l: (list 7 8) from: 'M where: (> v 2)}) (at M 'l)) !- length
 (at (update {l: (list 7 8) from: U where: (> v 9)}) 'l) !- length
 (do (set M U) (update {l: (list 7 8) from: 'M where: (> v 9)}) (at M 'l)) !- length
-(at (update {w: (list 7 8) from: U by: g}) 'w) !- type
+(at (update {w: (list 7 8) from: U by: g}) 'w) !- length
 (at (update {w: (list 7 8) from: U }) 'w) !- length
 (at (update {w: (list 7 8) from: U where: (> v 0)}) 'w) !- type
 (at (update {w: (list 7 8) from: U where: (> v 2)}) 'w) !- type
@@ -161,7 +164,7 @@
 (do (set M U) (update {l: (list 7 8 9 10 11) from: 'M where: (> v 2)}) (at M 'l)) -- (list [1 2] [3] 9 10 11)
 (at (update {l: (list 7 8 9 10 11) from: U where: (> v 9)}) 'l) -- (list [1 2] [3] [7] [8 9 10] [4])
 (do (set M U) (update {l: (list 7 8 9 10 11) from: 'M where: (> v 9)}) (at M 'l)) -- (list [1 2] [3] [7] [8 9 10] [4])
-(at (update {w: (list 7 8 9 10 11) from: U by: g}) 'w) !- type
+(at (update {w: (list 7 8 9 10 11) from: U by: g}) 'w) !- length
 (at (update {w: (list 7 8 9 10 11) from: U }) 'w) -- [7 8 9 10 11]
 (at (update {w: (list 7 8 9 10 11) from: U where: (> v 0)}) 'w) !- type
 (at (update {w: (list 7 8 9 10 11) from: U where: (> v 2)}) 'w) !- type
@@ -176,7 +179,7 @@
 (do (set M U) (update {l: l from: 'M where: (> v 2)}) (at M 'l)) -- (list [1 2] [3] [7] [8 9 10] [4])
 (at (update {l: l from: U where: (> v 9)}) 'l) -- (list [1 2] [3] [7] [8 9 10] [4])
 (do (set M U) (update {l: l from: 'M where: (> v 9)}) (at M 'l)) -- (list [1 2] [3] [7] [8 9 10] [4])
-(at (update {w: l from: U by: g}) 'w) !- type
+(at (update {w: l from: U by: g}) 'w) -- (list [1 2] [3] [7] [8 9 10] [4])
 (at (update {w: l from: U }) 'w) -- (list [1 2] [3] [7] [8 9 10] [4])
 (at (update {w: l from: U where: (> v 0)}) 'w) !- type
 (at (update {w: l from: U where: (> v 2)}) 'w) !- type
@@ -191,7 +194,7 @@
 (do (set M U) (update {l: (reverse l) from: 'M where: (> v 2)}) (at M 'l)) -- (list [1 2] [3] [7] [3] [1 2])
 (at (update {l: (reverse l) from: U where: (> v 9)}) 'l) -- (list [1 2] [3] [7] [8 9 10] [4])
 (do (set M U) (update {l: (reverse l) from: 'M where: (> v 9)}) (at M 'l)) -- (list [1 2] [3] [7] [8 9 10] [4])
-(at (update {w: (reverse l) from: U by: g}) 'w) !- type
+(at (update {w: (reverse l) from: U by: g}) 'w) -- (list [7] [3] [1 2] [4] [8 9 10])
 (at (update {w: (reverse l) from: U }) 'w) -- (list [4] [8 9 10] [7] [3] [1 2])
 (at (update {w: (reverse l) from: U where: (> v 0)}) 'w) !- type
 (at (update {w: (reverse l) from: U where: (> v 2)}) 'w) !- type

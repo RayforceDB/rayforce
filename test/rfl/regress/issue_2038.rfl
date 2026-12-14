@@ -1,0 +1,79 @@
+;; #2038: a `let` in a scope frame (a script's top level, a `do`) hides a
+;; global from the functions called under it without writing the global.
+;; A compiled function that had already called the global while it held a
+;; builtin kept calling that builtin, where the interpreted call and a
+;; fresh function saw the `let`.  Each case compares the compiled call with
+;; the same call written where it runs.  The `do` gives each its frame.
+(set v [5 6 7])
+
+;; the issue's case
+(set k count)
+(set g (fn [] (k v)))
+(g) -- 3
+(do (let k first) (list (k v) (g) ((fn [] (k v))))) -- (list 5 5 5)
+;; the frame is gone: the global again
+(list (k v) (g)) -- (list 3 3)
+
+;; a `let` of another name leaves the call alone
+(do (let z first) (list (k v) (g))) -- (list 3 3)
+
+;; `let` then `set`: the frame still hides the global the `set` writes
+(do (let k first) (set k last) (list (k v) (g))) -- (list 5 5)
+(list (k v) (g)) -- (list 7 7)
+(set k count)
+;; `set` then `let`
+(do (set k last) (let k first) (list (k v) (g))) -- (list 5 5)
+(set k count)
+(g) -- 3
+
+;; a second `let` of the name in the same frame
+(do (let k first) (let k last) (list (k v) (g))) -- (list 7 7)
+
+;; nested frames: the innermost binding, then the outer one, then none
+(do (let k first) (set r1 (do (let k last) (list (k v) (g)))) (list r1 (list (k v) (g)))) -- (list (list 7 7) (list 5 5))
+(do (do (let k first) (g)) (g)) -- 3
+(do (let z 0) (do (let k first) (g))) -- 5
+
+;; a lambda in the global, a builtin in the frame, and the reverse
+(set k (fn [x] 42))
+(set g1 (fn [] (k v)))
+(g1) -- 42
+(do (let k first) (list (k v) (g1))) -- (list 5 5)
+(g1) -- 42
+(set k count)
+(g1) -- 3
+(do (let k (fn [x] 99)) (list (k v) (g1))) -- (list 99 99)
+(g1) -- 3
+
+;; a value that is not callable, or a symbol, raises on both routes
+(do (let k 5) (k v)) !- type
+(do (let k 5) (g)) !- type
+(set e1 (try (do (let k 'first) (k v)) (fn [e] (at e 'msg))))
+(set e2 (try (do (let k 'first) (g)) (fn [e] (at e 'msg))))
+(== e1 e2) -- true
+(g) -- 3
+
+;; a function made under the `let` is a closure: it captured the binding
+(do (let k last) (set g2 (fn [] (k v))) (g2)) -- 7
+(g2) -- 7
+
+;; a dotted head: a `let` of the dictionary
+(set d (dict ['f] (list count)))
+(set g3 (fn [] (d.f v)))
+(g3) -- 3
+(do (let d (dict ['f] (list first))) (list (d.f v) (g3))) -- (list 5 5)
+(g3) -- 3
+;; and a `let` of the dotted name itself
+(do (let d.f first) (list (d.f v) (g3))) -- (list 5 5)
+(g3) -- 3
+
+;; a function that runs the call in a loop sees the `let` on every turn
+(set g4 (fn [n] (let s 0) (times n (let s (+ s (k v)))) s))
+(g4 2) -- 6
+(do (let k first) (g4 2)) -- 10
+(g4 2) -- 6
+
+;; an index variable named like the head: an integer, on both routes
+(do (times [k 1] (k v))) !- type
+(do (times [k 1] (g))) !- type
+(g) -- 3

@@ -310,3 +310,24 @@
 (at cwB 'k) -- [0 1 2 4]
 (at cwA 'v) -- [0 10 20 30]
 (at cwB 'v) -- [0 10 20 40]
+
+;; ── a row's names are matched through one map per side ──────────────
+;; Each name of a dict row or a table payload must name exactly one target
+;; column and appear once; columns left out are null-filled; a wide row in
+;; any order lands by name.
+(set tq (table [a b c] (list [1 2] [10 20] ['x 'y])))
+(upsert tq 'a {a: 2 b: 99}) -- (table [a b c] (list [1 2] [10 99] ['x 'y]))
+(upsert tq 'a {a: 5 c: 'n}) -- (table [a b c] (list [1 2 5] [10 20 0N] ['x 'y 'n]))
+(upsert tq 'a {b: 1}) !- value
+(upsert tq 'a {a: 1 q: 1}) !- value
+(upsert tq 'a (table [b a] (list [55 66] [2 9]))) -- (table [a b c] (list [1 2 9] [10 55 66] ['x 'y ']))
+(upsert tq 'a (table [b q] (list [55] [2]))) !- value
+(upsert tq 'a (table [b c] (list [55] ['m]))) !- value
+(upsert tq 2 (table [a b c] (list [1 7] [10 70] ['x 'u]))) -- (table [a b c] (list [1 2 7] [10 20 70] ['x 'y 'u]))
+(set tqn (as 'SYM (map (fn [i] (concat "c" (as 'STR i))) (til 300))))
+(set tqw (table tqn (map (fn [i] (til 3)) (til 300))))
+(set tqr (upsert tqw 'c0 (dict (reverse tqn) (map (fn [i] (- 299 i)) (til 300)))))
+(at tqr 'c7) -- [7 1 2]
+(set tqr (upsert tqw 'c0 (dict (reverse tqn) (map (fn [i] (+ 1000 i)) (til 300)))))
+(count tqr) -- 4
+(at (at tqr 'c0) 3) -- 1299

@@ -69,6 +69,8 @@ static inline bool ray_point_diff(const ray_t* a, const ray_t* b) {
     return x == y && (x == RAY_TIME || x == RAY_TIMESTAMP);
 }
 int8_t ray_timespan_binary_type(uint16_t op, int8_t a, int8_t b);
+int ray_timespan_atom_eq(ray_t* a, ray_t* b);
+ray_t ray_timespan_cell(ray_t* v, int64_t row);
 ray_t* ray_timespan_binary(uint16_t op, ray_t* a, ray_t* b);
 ray_t* ray_timespan_xbar(ray_t* values, ray_t* width);
 #ifdef DEBUG
@@ -331,7 +333,7 @@ static inline bool ray_has_timespan(const ray_t* x) {
  *   prod : numeric only
  *   all / any : numeric only, result BOOL
  *   cov / scov / wsum / wavg / pearson_corr : numeric only, result F64
- *   avg / var / var_pop / stddev / dev_pop / med / quantile
+ *   avg / var / var_pop / stddev / dev / med / quantile
  *        : numeric + temporal (result F64)
  *   min / max / first / last / count and everything else : any type
  * `t` is the positive element/column type.  DATE/TIMESTAMP are absolute points
@@ -641,6 +643,7 @@ static inline bool agg_is_truth_agg(uint16_t op) {
 #define RAY_WIN_FIRST_VALUE  11
 #define RAY_WIN_LAST_VALUE   12
 #define RAY_WIN_NTH_VALUE   13
+#define RAY_WIN_FN_RANK     14  /* the builtin rank over the partition's rows */
 
 /* Frame types */
 #define RAY_FRAME_ROWS    0
@@ -658,17 +661,17 @@ static inline bool agg_is_truth_agg(uint16_t op) {
 #define OP_FLAG_DEAD         0x02
 #define OP_FLAG_INVALID_SCAN 0x04  /* query compiler emitted an unknown column */
 #define OP_FLAG_TEMPORAL_INT 0x08  /* temporal +/- integer lowered by the query compiler (#1302) */
-#define OP_FLAG_XBAR         0x10  /* OP_MOD of an xbar: a zero or null divisor raises domain (#1355) */
+#define OP_FLAG_XBAR         0x10  /* OP_MOD (a float's OP_DIV) of an xbar: a zero or null divisor raises domain (#1355) */
 #define OP_FLAG_NARROW_AS    0x20  /* explicit as to I16/I32 can produce a null sentinel */
 #define OP_FLAG_WHERE_DEFER  0x40  /* a select's where: wired under its group for the first-N route (#1695) */
+#define OP_FLAG_RUN_TYPE     0x80  /* OP_RUN_TYPE holds the type the node's value has when it runs (#2064) */
 
 /* ray_xbar_fn's error for a zero or null bucket */
 #define RAY_XBAR_BUCKET_ERR "xbar: bucket size must be non-zero and non-null"
 
 /* Sentinel node id for "no input".  Node id 0 is a valid node (the first
  * one allocated), so zero cannot mean "none" — use the max value.  All
- * graph edges are stable uint32 ids (indices into g->nodes), never raw
- * pointers, so g->nodes may realloc freely with no fixup. */
+ * graph edges are uint32 ids (indices into g->nodes), never raw pointers. */
 #define RAY_OP_NONE  ((uint32_t)0xFFFFFFFFu)
 
 /* Operation node (fits one cache line) */
@@ -790,15 +793,17 @@ typedef struct ray_op_ext {
 
 /* Operation graph */
 typedef struct ray_graph {
-    ray_op_t*       nodes;       /* array of op nodes (malloc'd) */
+    ray_op_t*       nodes;       /* array of op nodes; never moves (graph.c) */
     uint32_t       node_count;  /* number of nodes */
-    uint32_t       node_cap;    /* allocated capacity */
+    uint32_t       node_cap;    /* nodes it has memory for; grows in place */
+    uint32_t       node_max;    /* nodes it has address space for */
     ray_t*          table;       /* bound table (provides columns for OP_SCAN) */
     ray_t**         tables;      /* table registry (indexed by table_id) */
     uint16_t       n_tables;    /* number of registered tables */
     ray_op_ext_t**  ext_nodes;   /* tracked extended nodes for cleanup */
     uint32_t       ext_count;   /* number of extended nodes */
     uint32_t       ext_cap;     /* capacity of ext_nodes array */
+    uint32_t       ext_sorted;  /* ext_nodes known to lead in id order (opt.c) */
     ray_t*          selection;   /* RAY_SEL bitmap — lazy filter (NULL = all pass) */
     ray_t*          xbar_rows;   /* borrowed rowsel: the rows an xbar buckets when no
                                   * selection is installed (an update's where:);
@@ -826,10 +831,7 @@ typedef struct ray_graph {
      * entry, popped on exit.  Looked up BEFORE ray_scan so
      * formals shadow column names naturally.
      *
-     * Stores node IDs (uint32_t), not raw ray_op_t* — the
-     * g->nodes array is dynamically resized, so any realloc
-     * between push and lookup would dangle stored pointers.
-     * Lookup re-resolves &g->nodes[id] on every call. */
+     * Stores node ids: lookup resolves &g->nodes[id]. */
     struct {
         int64_t    sym;
         uint32_t   node_id;
@@ -844,6 +846,19 @@ typedef struct ray_graph {
      * bytecode; a lambda written inline in the query keeps the query's
      * column rule for literals. */
     int             cexpr_helper_depth;
+    /* Depth of lambdas written in the query whose bodies are being
+     * inlined outside any named helper's body: a local of the frame the
+     * query runs in is what their call reads (#2503). */
+    int             cexpr_lit_depth;
+    uint32_t        cexpr_depth;   /* nested compile_expr_dag calls under way */
+    /* The nodes of the forms the text compiled so far shares, NULL until it
+     * has shared many (query.c, compile_shared, #2271); dropped by
+     * ray_optimize, which may rewrite them */
+    struct form_notes_s* cexpr_notes;
+    uint32_t        cexpr_shared;  /* shared forms met */
+    ray_t*          cexpr_root;    /* the outermost expression being compiled */
+    int8_t          cexpr_plain;   /* may its forms share nodes (compile_text_plain): 1, 0, or -1 not asked */
+    bool            count_args_run;   /* exec_group ran the arguments of its counts (#2250) */
 
     /* Output aliases of the select being compiled (src/ops/query.c):
      * the projections compiled so far, in order.  A name reference or a
@@ -891,6 +906,24 @@ typedef struct ray_graph {
      * value of that table's length, so the memo neither serves nor stores
      * while g->table differs. */
     ray_t*          memo_table;
+    /* While an untaken arm that holds an xbar runs under a selection that
+     * keeps no row (pivot.c, exec_if_untaken): that selection, and the
+     * rows the query's other consumers read (the selection it set aside,
+     * NULL for every row).  A shared node first reached there is made over
+     * those rows, as when another consumer comes first (#2373). */
+    ray_t*          if_none_sel;
+    ray_t*          if_none_outer;
+    /* For the life of the memo: each shared node's value over no rows,
+     * kept for every reader under such a selection, and the rows a node
+     * raised over while if_try_outer is set (if_none_outer when it raised,
+     * retained; IF_ALL_ROWS for every row) with the error's code and
+     * message, given again to its next reader over those rows: neither is
+     * made twice.  One block, allocated when first needed: memo_n of each. */
+    ray_t**         if_none_vals;
+    ray_t**         if_none_over;
+    const char**    if_none_code;
+    char**          if_none_msg;
+    bool            if_try_outer;
 
     /* Set when an `if` refuses its operands (a text result with a numeric
      * branch, a condition with no truth value, arms of two temporal
@@ -899,6 +932,79 @@ typedef struct ray_graph {
      * retry, since the interpreter's `if` tests one truth value and would
      * write the then-branch to every row. */
     bool            if_refused;
+    /* Set when an `if` whose arms have no common type is left to the
+     * evaluator, its condition one value (compile_if_chain_dag, #2104) */
+    bool            if_mix_one;
+    /* Set when ray_if leaves an `if` with an arm that gives a cell of a
+     * LIST column to the evaluator (#2264) */
+    bool            if_cell;
+    /* With it, the text type (RAY_SYM, RAY_STR) its other arm gave the
+     * `if` in the planner, else 0 */
+    int8_t          if_cell_text;
+    /* Set by a caller that reads exec_if's signal for such a cell
+     * (ray_if_cell_is) while it compiles: a select's outputs, an update's
+     * output, rw_value, select_cell_plan.  Any other plan (a where:, a by:
+     * key, a join, a count of a select, a delete, the window form) leaves
+     * such an `if` to the evaluator from ray_if. */
+    bool            if_cell_catch;
+    /* The note of the taken-arm walk (if_arm_per_row, pivot.c): per node,
+     * its answer and the levels below it, kept for the whole plan so the
+     * walks of nested ifs that share an argument visit it once in all
+     * (#2536).  if_arm_count: node_count when the note was made; a plan
+     * that grew since makes a new one.  if_arm_scan: the plan reads a
+     * column; when it reads none, no arm reads one and no walk is made.
+     * Freed with the plan. */
+    uint8_t*        if_arm_room;
+    ray_t*          if_arm_hdr;
+    uint32_t        if_arm_n, if_arm_count;
+    bool            if_arm_scan;
+    /* Set when ray_if left such an `if` to the evaluator for want of
+     * if_cell_catch: the evaluator then reads it as the plan would
+     * (if_cell_direct), an aggregate of it counting the rows (#2144) */
+    bool            if_cell_left;
+    /* ray_if's refusal of arms of no common type, for compile_if_chain_dag
+     * to take back (#2104): set by the refusal, with the error it recorded
+     * (NULL when one was there); compile_if_mix clears it */
+    bool            if_mix;
+    ray_t*          if_mix_err;
+    /* Set when compile_if_mix kept that refusal only because a select by:
+     * is running and its one-value condition reads a column: over the
+     * whole table it cannot say which arm each group takes, which the
+     * group's own evaluation can (#2162) */
+    bool            if_mix_by;
+    /* Set by compile_if_typed around its ray_if: a refusal of arms of no
+     * common type records their types (if_mix_tt, if_mix_et) and no error
+     * yet, built (ray_if_mix_refuse) only when compile_if_mix keeps it, so
+     * an `if` left to the evaluator builds none (#2162) */
+    bool            if_mix_defer;
+    int8_t          if_mix_tt, if_mix_et;
+    /* Set when compile_if_mix left an `if` to the evaluator only because
+     * an update by: reads one group's rows, where its condition that reads
+     * a column is one value (#2162): its arm stands as the group's direct
+     * call gives it, not spread over the rows (rw_if_mix_left) */
+    bool            if_mix_group;
+    /* The rows that reach the `if` being executed: the conditions and
+     * sides of the enclosing `if`s whose arm it runs in, up to the first
+     * arm that is not row-wise (if_reach_end), or NULL for every row.
+     * exec_if_eager asks it
+     * whether a row needs an arm of the wrong length (#1991). */
+    const struct ray_if_reach_s* if_reach;
+    /* Per node of the memo, NULL until a shared value with rows made from
+     * a stand-in is kept (#2268): the value and those rows, checked
+     * against the reach of each other consumer the memo hands it to
+     * (pivot.c ray_if_taint_hit); freed with the memo. */
+    struct ray_if_taint_s* if_taint;
+    ray_t*          if_taint_hdr;
+    /* The stand-ins given an `if`'s fill for a cell rows of its own take
+     * but no row of the reach does, in order (pivot.c if_record): a shared
+     * value made while one was added holds rows made from it
+     * (ray_if_keep); kept only while a memo is open, freed when the
+     * outermost one ends. */
+    struct ray_if_rec_s* if_recs;
+    uint32_t        if_nrec, if_caprec;
+    /* The sub-evaluations open (ray_exec_memo_push), whose memo sets the
+     * outer one aside */
+    uint32_t        if_sub;
 
     /* Set by exec_group_parted around an in-place concat group: the
      * table's parted columns are grouped from their segments (no flatten);
@@ -915,6 +1021,11 @@ typedef struct ray_graph {
     ray_op_t*       firstn_where;
     bool            firstn_declined;
 } ray_graph_t;
+
+/* The extended record of `node_id`, or NULL, in a graph of more than
+ * RAY_EXT_FEW of them: each find_ext's search of a large plan (#2284). */
+#define RAY_EXT_FEW 64
+ray_op_ext_t* ray_graph_ext_many(ray_graph_t* g, uint32_t node_id);
 
 /* ===== Morsel Iterator ===== */
 
@@ -1005,7 +1116,17 @@ bool ray_morsel_next(ray_morsel_t* m);
 
 /* ===== Operation Graph API ===== */
 
+/* The error of a builder that gave NULL: the graph's own, else oom, and the
+ * graph kept; or else `code`, and the graph freed. */
+ray_t* ray_graph_take_err(ray_graph_t* g);
+ray_t* ray_graph_free_err(ray_graph_t* g, const char* code, const char* msg);
+void ray_graph_nodes_clear(void);   /* this thread's kept node arrays */
+/* Drops what compile_expr_dag noted of the forms its text shares (query.c). */
+void ray_graph_notes_free(ray_graph_t* g);
 ray_graph_t* ray_graph_new(ray_t* tbl);
+/* For a plan known to be small, as a lazy value's, of which many live at
+ * once: at most 4,096 nodes, in a block of the heap. */
+ray_graph_t* ray_graph_new_small(ray_t* tbl);
 void        ray_graph_free(ray_graph_t* g);
 
 /* Source ops */
@@ -1066,6 +1187,8 @@ ray_op_t* ray_max2(ray_graph_t* g, ray_op_t* a, ray_op_t* b);
 ray_op_t* ray_in(ray_graph_t* g, ray_op_t* col, ray_op_t* set);
 ray_op_t* ray_not_in(ray_graph_t* g, ray_op_t* col, ray_op_t* set);
 ray_op_t* ray_if(ray_graph_t* g, ray_op_t* cond, ray_op_t* then_val, ray_op_t* else_val);
+/* ray_if's refusal of arms of the types tt and et: the error, recorded */
+void ray_if_mix_refuse(ray_graph_t* g, int8_t tt, int8_t et);
 ray_op_t* ray_like(ray_graph_t* g, ray_op_t* input, ray_op_t* pattern);
 ray_op_t* ray_ilike(ray_graph_t* g, ray_op_t* input, ray_op_t* pattern);
 ray_op_t* ray_upper(ray_graph_t* g, ray_op_t* a);
@@ -1328,6 +1451,10 @@ ray_t* ray_query_edge_value(void* fnp, ray_t* arg, uint8_t rows);
 /* The table a helper called from a query may read columns from: the
  * source schema while a projection binds aliases, else the active table. */
 ray_t* ray_query_helper_table(void);
+/* Whether `body` is the body of a lambda the last form of a query's `do`
+ * writes, in a scope still open, and `sym` a name of that do's `let`s it
+ * may read (hoist_note_fns). */
+bool   ray_query_let_hoisted(ray_t* body, int64_t sym);
 /* The two behind ray_active_query_table and ray_query_helper_table, for a
  * test paid per call of a lambda a builtin calls (call_lambda, #1762). */
 extern _Thread_local ray_t* g_active_query_table;
@@ -1339,7 +1466,8 @@ extern _Thread_local ray_t* g_query_source_table;
  * tested whole (eval.c cond_rows_test). */
 int64_t ray_query_rows_len(void);
 /* Owned: the source column `sym` names, or its cell during a per-row
- * evaluation; NULL when it names none. */
+ * evaluation, a string or symbol marked as the per-row pass marks its
+ * cells (#2043); NULL when it names none. */
 ray_t* ray_query_helper_value(int64_t sym);
 /* The evaluation state of the query in progress on this thread.  Suspend
  * saves and clears it, so code run until the matching resume evaluates as
@@ -1358,9 +1486,89 @@ typedef struct {
 } ray_query_state_t;
 void ray_query_suspend(ray_query_state_t* saved);
 void ray_query_resume(const ray_query_state_t* saved);
-/* A builtin the planner lowers row by row: its result over a column-derived
- * operand is itself column-derived. */
+/* Does the name hold a builtin the planner lowers row by row: one whose
+ * result over a column-derived operand is itself column-derived?  Judged
+ * by the function the name holds (its RAY_FNQ_ROWWISE flag), as an
+ * aggregate is: an alias of such a builtin is one, and a lambda or other
+ * value of its name is not (#2115). */
 bool ray_query_rowwise_builtin(int64_t sym_id);
+/* Registration's question: is the builtin just bound to `sym_id` lowered
+ * row by row?  Its answer sets RAY_FNQ_ROWWISE on the builtin. */
+bool ray_query_rowwise_at_registration(int64_t sym_id);
+/* Registration's record of the name a builtin the planner lowers is bound
+ * under (its own name, as opposed to an alias's), #2140. */
+void ray_query_lowered_own(ray_t* fn, int64_t sym_id);
+/* The same for the builtins the planner lowers outside those tables
+ * (within, xbar, as, ...; #2157). */
+void ray_query_named_own(ray_t* fn, int64_t sym_id);
+#ifdef DEBUG
+/* Checks, once the builtins are registered, that each builtin the planner
+ * lowers to a DAG node carries its place in the lowering tables
+ * (RAY_FNQ_LOWER); a query lowers a head by that mark (#2140). */
+void ray_query_check_lowered(void);
+#endif
+/* The per-row pass's `if`s with a written vector arm not as long as the
+ * rows (#1991).  While ray_rowif_active (and ray_cond_rowif_hook is on),
+ * the interpreter's `if` asks
+ * ray_query_rowif_check(args, -1) on entry and (args, slot) before it
+ * evaluates the argument at `slot`; a non-NULL answer is the `if`'s
+ * error. */
+extern _Thread_local int ray_rowif_active;
+/* The column type the planner's `if` gives arms of types a and b, or -2
+ * when they have none and it raises `type` (graph.c). */
+int8_t ray_if_arm_promote(int8_t a, int8_t b);
+ray_t* ray_query_rowif_check(ray_t** args, int64_t slot);
+/* Is the arm `b` of an `if` a lag or lead of a LIST column (graph.c)? */
+bool if_branch_is_list_shift(ray_graph_t* g, ray_op_t* b);
+/* Counts the `if`s OP_IF found under a condition per row with an arm of
+ * the wrong length that used to set the result's length (#1991), raised
+ * or not: a grouped select that reads a whole-table value per group
+ * compares it across that evaluation and reads such an output per group,
+ * as it did when the value came out misaligned. */
+extern _Thread_local uint32_t ray_if_len_seen;
+/* The length of the last such arm. */
+extern _Thread_local int64_t ray_if_len_arm;
+/* Bumped each time an `if` raises type over a cell of a LIST column that
+ * the fill does not read (pivot.c if_cell_check): that error is the
+ * expression's answer, never retried row by row. */
+extern _Thread_local uint32_t ray_if_cell_seen;
+/* Is an update by: running on this thread (query.c)?  Its groups read a
+ * cell by the plan's reduction of each group, which is not always the
+ * direct call's cell (if_cell_check). */
+bool ray_if_in_update_by(void);
+/* A shared value kept with rows made from a stand-in (#2268): `mask`, a
+ * BOOL vector of its rows or a BOOL atom for every row; t, out and side,
+ * the cell's type, the `if`'s, the arm, for the error */
+typedef struct ray_if_taint_s {
+    ray_t*  val;
+    ray_t*  mask;
+    int8_t  t, out;
+    uint8_t side;
+} ray_if_taint_t;
+/* exec_node, the memo handing over a value kept so: the value, or the
+ * type error the consumer's reach gives when a row of it takes the
+ * stand-in (pivot.c) */
+ray_t* ray_if_taint_hit(ray_graph_t* g, ray_op_t* op);
+/* exec_node, a shared value `v` made after an `if` had a stand-in: kept
+ * for the other consumers, with the rows made from the stand-ins added
+ * while it was made, or not kept when they cannot be told (each consumer
+ * makes its own) */
+void ray_if_keep(ray_graph_t* g, ray_op_t* op, ray_t* v);
+/* the memo's kept values freed; the stand-ins from `from` on, made over a
+ * sub-evaluation's rows, marked as rows not told; all of them freed */
+void ray_if_taint_free(ray_graph_t* g);
+void ray_if_recs_opaque(ray_graph_t* g, uint32_t from);
+void ray_if_recs_free(ray_graph_t* g);
+/* An `if` with an arm that gives a cell of a LIST column (#2264): while
+ * nonzero, ray_if leaves such an `if` to the evaluator (a select's outputs
+ * over the rows it kept, after exec_if met a cell its plan does not read). */
+extern _Thread_local uint32_t ray_if_cell_decline;
+/* Is `e` the error exec_if returns for such a cell, which sends the output
+ * to the evaluator? */
+bool ray_if_cell_is(ray_t* e);
+bool ray_if_cell_one(ray_t* e);
+/* Is the arm `b` a lag or lead of a LIST column (graph.c)? */
+bool if_branch_is_list_shift(ray_graph_t* g, ray_op_t* b);
 /* pmap (#1248): can `fn` be called on pool workers?  A builtin that is
  * deterministic, has no effect and never calls back into user code, or a
  * lambda built only from such calls, its locals and data (see query.c). */
@@ -1372,8 +1580,14 @@ void    ray_pmap_test_clock(int64_t (*fn)(void));
 /* Test seam: the clock pmap's workers time their chunks by (thread-safe;
  * NULL: the real one). */
 void    ray_pmap_test_task_clock(int64_t (*fn)(void));
+/* Test seam: whether pmap's dispatch takes `fn` as pure, in place of
+ * ray_pmap_fn_pure (NULL: the proof). */
+void    ray_pmap_test_pure(bool (*fn)(ray_t*));
 ray_t* ray_active_query_literal(int64_t sym);
 bool ray_query_expr_reads_rows(ray_t* expr);
+/* Is an update's output being evaluated, with no query opened inside it?
+ * There a literal symbol handed to a named helper is the symbol (#2517). */
+bool ray_query_update_named_syms(void);
 
 #ifdef __cplusplus
 }

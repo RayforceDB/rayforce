@@ -1,0 +1,84 @@
+;; An aggregate of a vector of another length than the table, written in
+;; the argument or held by a name, with nothing in the argument reading the
+;; rows, is the aggregate of that vector, as the direct call and a computed
+;; vector, (sum (til 2)), give it: one value, one row alone, spread beside
+;; a row output, each group's under by:, written to the kept rows by update
+;; (#2360).  A vector as long as the table is still read as its rows.
+(set t (table [s n k] (list ['x 'b 'ax] [1 2 3] [1 1 2])))
+(set V [true true])
+(set X [1 2])
+(set W [10 20 30])
+(set S ['b 'q])
+
+;; the issue's rows
+(at (select {a: (in (if (first V) (first s) (first s)) s) from: t}) 'a) -- [true true true]
+(at (select {a: (if (first V) n 0) from: t}) 'a) -- [1 2 3]
+(at (select {a: (sum [1 2]) from: t}) 'a) -- [3]
+(at (update {a: (sum [1 2]) from: t}) 'a) -- [3 3 3]
+(at (select {a: (+ n (sum [1 2])) from: t}) 'a) -- [4 5 6]
+(at (select {a: (+ n (sum [1 2])) from: t by: k}) 'a) -- (list [4 5] [6])
+
+;; as the same vector computed
+(at (select {a: (sum X) from: t}) 'a) -- (at (select {a: (sum (+ 1 (til 2))) from: t}) 'a)
+(at (select {a: (sum X) b: s from: t}) 'a) -- [3 3 3]
+(at (select {a: (sum X) b: (sum n) from: t}) 'a) -- [3]
+(at (select {a: (sum X) from: t by: k}) 'a) -- [3 3]
+(at (select {a: (sum X) from: t where: (> n 1)}) 'a) -- [3]
+(at (update {a: (sum X) from: t where: (> n 1)}) 'a) -- [0Nl 3 3]
+(at (update {a: (+ n (sum X)) from: t by: k}) 'a) -- [4 5 6]
+(at (select {a: (max (* 2 X)) from: t}) 'a) -- [4]
+(at (select {a: (count X) from: t}) 'a) -- [2]
+(at (select {a: (avg [1 2 3 4]) from: t}) 'a) -- [2.5]
+(at (select {a: (wsum [1 2] [3 4]) from: t}) 'a) -- [11.0]
+(at (select {a: (first S) from: t}) 'a) -- ['b]
+(at (select {a: (top X 1) from: t}) 'a) -- (list [2])
+((fn [q] (at (select {a: (sum q) from: t}) 'a)) [1 2]) -- [3]
+
+;; judged by the function a name holds
+(set sum2 sum)
+(at (select {a: (sum2 X) from: t}) 'a) -- [3]
+
+;; a vector as long as the table is still the rows, one value is spread,
+;; and an argument that reads the rows keeps the length error
+(at (select {a: (sum W) from: t where: (> n 1)}) 'a) -- [50]
+(at (select {a: (sum W) from: t by: k}) 'a) -- [30 30]
+(at (select {a: (sum [5]) from: t}) 'a) -- [15]
+(select {a: (sum (+ X n)) from: t}) !- length
+(at (select {a: (sum X) from: (take t 0)}) 'a) -- [0]
+
+;; a written symbol in the argument reads no row
+(set D2 [2024.03.01D10:00:00.000 2024.01.05D09:30:00.000])
+(at (select {a: (count (trunc 'day D2)) from: t}) 'a) -- [2]
+(at (select {a: (count (trunc 'day D2)) from: t where: (> n 1)}) 'a) -- [2]
+
+;; the walk frees what it builds: the live bytes do not grow with the
+;; number of queries, nor of failed ones
+(set aq (fn [] (select {a: (sum X) b: s c: (+ n (sum [1 2])) from: t by: k})))
+(set af (fn [] (try (select {a: (sum X) c: (+ n (sum (+ X n))) from: t}) (fn [e] 0))))
+(af) -- 0
+(times 100 (aq))
+(times 100 (af))
+(set m0 (at (.sys.mem) 'bytes-allocated))
+(times 1000 (aq))
+(times 1000 (af))
+(< (- (at (.sys.mem) 'bytes-allocated) m0) 100000) -- true
+
+;; a dotted name holding a vector is the vector it holds, nested too, and
+;; read again after it is set to another; one holding an atom beside a
+;; written vector keeps the length error
+(set D {x: [1 2] e: {x: [4 5]} y: 7})
+(at (select {a: (sum D.x) from: t}) 'a) -- [3]
+(at (select {a: (+ n (sum D.x)) from: t by: k}) 'a) -- (list [4 5] [6])
+(at (update {a: (sum D.x) from: t where: (> n 1)}) 'a) -- [0Nl 3 3]
+(at (select {a: (sum D.e.x) from: t}) 'a) -- [9]
+(at (select {a: (count D.e.x) from: t by: k}) 'a) -- [2 2]
+(set D.x [1 2 3 4])
+(at (select {a: (sum D.x) from: t}) 'a) -- [10]
+(set D.x [10 20 30])
+(at (select {a: (sum D.x) from: t where: (> n 1)}) 'a) -- [50]
+(select {a: (sum (+ D.y [1 2])) from: t}) !- length
+
+;; over a table of no rows nothing of the vector is read; a where: keeping
+;; no row aggregates it whole, as the direct call
+(at (select {a: (sum [5 9]) from: (take t 0)}) 'a) -- [0]
+(at (select {a: (sum [5 9]) from: t where: (> n 9)}) 'a) -- [14]

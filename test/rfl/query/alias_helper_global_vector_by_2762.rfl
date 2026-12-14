@@ -1,0 +1,39 @@
+;; under select by:, an output alias handed to a helper reading a global
+;; vector elementwise answers as the helper's body written in the output:
+;; the vector matched to the groups (#2137, #2762)
+(set U [10 20 30])
+(set h (fn [x] (+ x U)))
+(set hr (fn [x] (reverse (+ x U))))
+(set HA h)
+(set t (table [v g k] (list [300 100 200 5 7 9] [0 1 2 0 1 2] [0 0 1 1 0 1])))
+(at (select {s: (sum v) r: (h s) from: t by: g}) 'r) -- [315 127 239]
+(at (select {s: (sum v) r: (h s) from: t by: g}) 'r) -- (at (select {s: (sum v) r: (+ s U) from: t by: g}) 'r)
+(at (select {s: (sum v) r: (HA s) from: t by: g}) 'r) -- [315 127 239]
+(at (select {s: (sum v) r: (hr s) from: t by: g}) 'r) -- (at (select {s: (sum v) r: (reverse (+ s U)) from: t by: g}) 'r)
+((fn [L] (at (select {s: (sum v) r: (L s) from: t by: g}) 'r)) h) -- [315 127 239]
+(do (let L h) (at (select {s: (sum v) r: (L s) from: t where: (> v 6) by: g}) 'r)) -- (at (select {s: (sum v) r: (+ s U) from: t where: (> v 6) by: g}) 'r)
+;; a vector of another length than the groups: the length error, as written
+(select {s: (sum v) r: (h s) from: t by: [g k]}) !- length
+;; a clause that can set the global first keeps the helper's call, as
+;; before: the global is read where the query is planned only when no
+;; clause has an effect
+(set U3 [10 20 30])
+(set h3 (fn [x] (+ x U3)))
+(at (select {s: (sum v) a: (set U3 [1 1 1]) r: (h3 s) from: t by: g}) 'r) -- (list [306 306 306] [108 108 108] [210 210 210])
+(set U3 [10 20 30])
+;; an effect reached through a helper the where: calls keeps the helper's
+;; call too: it reads the global after the effect, as before
+(set U3 [10 20 30])
+(set setu3 (fn [] (set U3 [1 1 1])))
+(set wf3 (fn [x] (do (setu3) (> x 0))))
+(at (select {s: (sum v) r: (h3 s) from: t where: (wf3 v) by: g}) 'r) -- (list [306 306 306] [108 108 108] [210 210 210])
+(set U3 [10 20 30])
+;; an effect on another global leaves the route: the global the helper
+;; reads is read ahead, as the body written there reads it
+(set U [10 20 30])
+(at (select {s: (sum v) z: (set Z3 1) r: (hr s) from: t by: g}) 'r) -- [239 127 315]
+(at (select {s: (sum v) r: (hr s) from: t where: (do (set Z3 1) (> v 0)) by: g}) 'r) -- [239 127 315]
+(at (select {s: (sum v) r: (hr s) from: t by: (do (set Z3 1) g)}) 'r) -- [239 127 315]
+(set U6 [1 2 3 4 5 6])
+(set h6 (fn [x] (+ x U6)))
+(select {s: (sum v) z: (set Z3 1) r: (h6 s) from: t by: g}) !- length

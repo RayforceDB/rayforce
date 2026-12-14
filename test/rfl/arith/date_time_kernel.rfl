@@ -1,0 +1,53 @@
+;; DATE or TIMESTAMP plus or minus a TIME over a vector is one typed pass
+;; (tempms_arith, src/lang/eval.c), not the builtin once per cell: each
+;; cell answers as the atoms do.  A DATE sum is exact and the null outside
+;; the TIMESTAMP range (#1995); a TIMESTAMP sum wraps, and one that lands on
+;; the sentinel is null; a null on either side is null.  Each pair is
+;; checked cell by cell against the atom answer, over a cross product of
+;; values at the ends of the range, as two vectors and with either side an
+;; atom, then over a vector long enough to run on the pool.
+(set DV (as 'DATE (as 'I32 [-2147483647 -106753 -106752 -106751 -1 0 1 106750 106751 106752 2147483647 0N])))
+(set PV (concat (as 'TIMESTAMP [1707.09.22 2292.04.10 2000.01.01]) [2292.04.10D23:47:16.854775807 2292.04.10D23:47:16.853775807 0Np]))
+(set TV (as 'TIME (as 'I32 [0 1 -1 86399999 -86399999 2147483647 -2147483647 85636854 85636855 763145 763146 0N])))
+(set cross (fn [x y] (list (at x (div (til (* (count x) (count y))) (count y))) (at y (% (til (* (count x) (count y))) (count y))))))
+(set XD (cross DV TV))
+(set XP (cross PV TV))
+;; mismatches between the vector answer r and the atom answers of f over a, b
+(set bad (fn [r f a b] (do (set n 0) (set i 0) (while (< i (count r)) (if (!= (as 'I64 (at r i)) (as 'I64 (f (at a i) (at b i)))) (set n (+ n 1)) 0) (set i (+ i 1))) n)))
+(set add (fn [x y] (+ x y)))
+(set sub (fn [x y] (- x y)))
+(set A (at XD 0))
+(set B (at XD 1))
+(type (+ A B)) -- 'TIMESTAMP
+(bad (+ A B) add A B) -- 0
+(bad (+ B A) add B A) -- 0
+(bad (- A B) sub A B) -- 0
+(set A (at XP 0))
+(set B (at XP 1))
+(bad (+ A B) add A B) -- 0
+(bad (+ B A) add B A) -- 0
+(bad (- A B) sub A B) -- 0
+;; one side an atom
+(bad (+ DV 23:47:16.855) add DV (take 23:47:16.855 (count DV))) -- 0
+(bad (- DV 00:00:00.001) sub DV (take 00:00:00.001 (count DV))) -- 0
+(bad (+ 2292.04.10 TV) add (take 2292.04.10 (count TV)) TV) -- 0
+(bad (+ TV 1707.09.22) add TV (take 1707.09.22 (count TV))) -- 0
+(bad (+ PV 00:00:00.001) add PV (take 00:00:00.001 (count PV))) -- 0
+(bad (- 2292.04.10D23:47:16.854775807 TV) sub (take 2292.04.10D23:47:16.854775807 (count TV)) TV) -- 0
+;; a null atom nulls every cell
+(+ [2000.01.01 2000.01.02] 0Nt) -- [0Np 0Np]
+(- 0Nd [00:00:00.001 00:00:00.002]) -- [0Np 0Np]
+(+ 0Nt [2000.01.01D00:00:00.000000000]) -- [0Np]
+(nil? (+ [2000.01.01 2292.04.11] [00:00:00.001 00:00:00.000])) -- [false true]
+(count (+ (take 2000.01.01 0) (take 00:00:00.001 0))) -- 0
+;; on the pool: the same cells, in every range of rows
+(set L 200000)
+(set LA (take (at XD 0) L))
+(set LB (take (at XD 1) L))
+(== (as 'I64 (+ LA LB)) (as 'I64 (take (+ (at XD 0) (at XD 1)) L))) -- (take true L)
+(== (as 'I64 (- LA LB)) (as 'I64 (take (- (at XD 0) (at XD 1)) L))) -- (take true L)
+(set LA (take (at XP 0) L))
+(set LB (take (at XP 1) L))
+(== (as 'I64 (+ LB LA)) (as 'I64 (take (+ (at XP 1) (at XP 0)) L))) -- (take true L)
+(== (as 'I64 (- LA LB)) (as 'I64 (take (- (at XP 0) (at XP 1)) L))) -- (take true L)
+(sum (nil? (+ LA 00:00:00.001))) -- (sum (nil? (take (+ (at XP 0) 00:00:00.001) L)))

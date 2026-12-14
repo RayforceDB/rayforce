@@ -40,11 +40,11 @@
 ;;   (d2,a) single row: cumsum 50.
 ;;   (d2,b) Ord=[1 2] V=[60 70]: cumsum 60,130.
 (set Bcs (at (.sys.mem) 'window-perpart-runs))
-(set RScs (window {from: Pt part: [date Sym] order: [Ord] frame: 'running funcs: {cs: (sum V)}}))
+(set RScs (window {from: Pt part: [date Sym] asc: [Ord] frame: 'running funcs: {cs: (sum V)}}))
 (set Acs (at (.sys.mem) 'window-perpart-runs))
 ;; streamed: one run per segment (2 day segments).
 (- Acs Bcs) -- 2
-(set RFcs (window {from: TF part: [date Sym] order: [Ord] frame: 'running funcs: {cs: (sum V)}}))
+(set RFcs (window {from: TF part: [date Sym] asc: [Ord] frame: 'running funcs: {cs: (sum V)}}))
 (at RScs 'cs) -- (at RFcs 'cs)
 (at RScs 'cs) -- [10 30 60 40 50 60 130]
 
@@ -69,10 +69,10 @@
 ;; ══════════════════════════════════════════════════════════════════════════
 
 (set Bcs2 (at (.sys.mem) 'window-perpart-runs))
-(set RScs2 (window {from: Pt part: [Sym] order: [Ord] frame: 'running funcs: {cs: (sum V)}}))
+(set RScs2 (window {from: Pt part: [Sym] asc: [Ord] frame: 'running funcs: {cs: (sum V)}}))
 (set Acs2 (at (.sys.mem) 'window-perpart-runs))
 (- Acs2 Bcs2) -- 0
-(set RFcs2 (window {from: TF part: [Sym] order: [Ord] frame: 'running funcs: {cs: (sum V)}}))
+(set RFcs2 (window {from: TF part: [Sym] asc: [Ord] frame: 'running funcs: {cs: (sum V)}}))
 (at RScs2 'cs) -- (at RFcs2 'cs)
 (at RScs2 'cs) -- [10 80 110 170 60 60 130]
 
@@ -84,5 +84,26 @@
 (at RSmx2 'mx) -- (at RFmx2 'mx)
 (at RSmx2 'mx) -- [50 50 50 70 50 70 70]
 
+;; ── many segments: the per-segment results (case a) and the segments of the
+;; flattened table (case b) are merged once, each copied once; 40 day
+;; segments, a STR column, F64 nulls in a few segments.
+(.sys.exec "rm -rf /tmp/rfl_wps_m")
+(set r (til 200))
+(set MD (+ 2024.01.01 (div r 5)))
+(set MS (map (fn [x] (concat "a string long enough for the pool " (as 'STR x))) r))
+(set MF (at (concat [0Nf] (as 'F64 r)) (* (+ r 1) (as 'I64 (> (% r 37) 0)))))
+(set MT (table [Sym Ord V S F] (list (at ['a 'b 'c] (% r 3)) (% (* 7 r) 5) r MS MF)))
+(map (fn [i] (.db.splayed.set (concat "/tmp/rfl_wps_m/" (concat (as 'STR (+ 2024.01.01 i)) "/t/")) (at MT (+ (* 5 i) (til 5))))) (til 40))
+(set MP (.db.parted.get "/tmp/rfl_wps_m/" 't))
+(set MTF (table [date Sym Ord V S F] (list MD (at MT 'Sym) (at MT 'Ord) r MS MF)))
+(set Bm (at (.sys.mem) 'window-perpart-runs))
+(set RSm (window {from: MP part: [date Sym] asc: [Ord] frame: 'running funcs: {cs: (sum V) mf: (max F)}}))
+(- (at (.sys.mem) 'window-perpart-runs) Bm) -- 40
+(set RFm (window {from: MTF part: [date Sym] asc: [Ord] frame: 'running funcs: {cs: (sum V) mf: (max F)}}))
+(xcols RSm (cols RFm)) -- RFm
+(set RSm2 (window {from: MP part: [Sym] asc: [Ord] frame: 'running funcs: {cs: (sum V) mf: (max F)}}))
+(set RFm2 (window {from: MTF part: [Sym] asc: [Ord] frame: 'running funcs: {cs: (sum V) mf: (max F)}}))
+(xcols RSm2 (cols RFm2)) -- RFm2
+
 ;; ─── cleanup ─────────────────────────────────────────────────────────────────
-(.sys.exec "rm -rf /tmp/rfl_wps")
+(.sys.exec "rm -rf /tmp/rfl_wps /tmp/rfl_wps_m")

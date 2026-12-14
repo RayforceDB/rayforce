@@ -99,10 +99,11 @@
 (set R (left-join [k] Q (table [k w] (list [0 1] [7 8]))))
 (at (asof-join [k t] L3 R) 'u) -- (at (asof-join [k t] L3 (fresh R)) 'u)
 (.sys.exec "(cat /tmp/rf_test_1544/pre.rfl; echo '(asof-join [k t] L (left-join [k] Q (table [k w] (list [0 1] [7 8]))))') > /tmp/rf_test_1544/c6.rfl && RAY_IDX_STATS=1 ./rayforce -f /tmp/rf_test_1544/c6.rfl 2>&1 | grep -q 'idx_route asof-ordered consults=1 '") -- 0
-;; left-join whose right side has a t: route kept
+;; left-join whose right side has a t: the right t replaces Q's (#2607), so
+;; the note made for Q's t no longer holds: no route
 (set R (left-join [k] Q (table [k t] (list [0 1] [9 0]))))
 (at (asof-join [k t] L3 R) 'u) -- (at (asof-join [k t] L3 (fresh R)) 'u)
-(.sys.exec "(cat /tmp/rf_test_1544/pre.rfl; echo '(asof-join [k t] L (left-join [k] Q (table [k t] (list [0 1] [9 0]))))') > /tmp/rf_test_1544/c7.rfl && RAY_IDX_STATS=1 ./rayforce -f /tmp/rf_test_1544/c7.rfl 2>&1 | grep -q 'idx_route asof-ordered consults=1 '") -- 0
+(.sys.exec "(cat /tmp/rf_test_1544/pre.rfl; echo '(asof-join [k t] L (left-join [k] Q (table [k t] (list [0 1] [9 0]))))') > /tmp/rf_test_1544/c7.rfl && RAY_IDX_STATS=1 ./rayforce -f /tmp/rf_test_1544/c7.rfl 2>&1 | grep -q 'idx_route asof-ordered consults=1 '") -- 1
 ;; update of the time column: no route
 (set R (update {t: (- 0 t) from: Q}))
 (at (asof-join [k t] L3 R) 'u) -- (at (asof-join [k t] L3 (fresh R)) 'u)

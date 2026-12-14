@@ -1,0 +1,54 @@
+;; #2637: a lambda written in place whose body reads a member of a let (or
+;; a parameter) by a dotted name, q.b, is called as the named helper is: the
+;; dotted name reads the let's value, which no text written in place holds.
+;; It raised name: 'q.b' undefined when an aggregate of it was taken first.
+
+(set t (table [v k] (list [1 2 3 4] ['a 'b 'a 'b])))
+(set T2 (table [b] (list [5 6 7 8])))
+(set D {b: [5 6 7 8] s: 5})
+(set N {x: {b: [5 6 7 8]}})
+(set H1 (fn [zz] (let q T2) (+ zz (sum q.b))))
+
+;; the issue's shape: the named helper, the direct call, the at spelling
+(at (select {r: ((fn [zz] (let q T2) (+ zz (sum q.b))) v) from: t}) 'r) -- [27 28 29 30]
+(at (select {r: ((fn [zz] (let q T2) (+ zz (sum q.b))) v) from: t}) 'r) -- (at (select {r: (H1 v) from: t}) 'r)
+(at (select {r: ((fn [zz] (let q T2) (+ zz (sum q.b))) v) from: t}) 'r) -- ((fn [zz] (let q T2) (+ zz (sum q.b))) [1 2 3 4])
+(at (select {r: ((fn [zz] (let q T2) (+ zz (sum q.b))) v) from: t}) 'r) -- (at (select {r: ((fn [zz] (let q T2) (+ zz (sum (at q 'b)))) v) from: t}) 'r)
+
+;; other aggregates and members, beside an aggregate, under where:, by:, update
+(at (select {r: ((fn [zz] (let q T2) (+ zz (count q.b))) v) from: t}) 'r) -- [5 6 7 8]
+(at (select {r: ((fn [zz] (let q N) (+ zz (sum q.x.b))) v) from: t}) 'r) -- [27 28 29 30]
+(at (select {r: ((fn [zz] (let q D) (+ zz (first q.b))) v) from: t}) 'r) -- [6 7 8 9]
+(at (select {s: (sum v) r: ((fn [zz] (let q T2) (+ zz (sum q.b))) v) from: t}) 'r) -- [27 28 29 30]
+(at (select {r: ((fn [zz] (let q T2) (+ zz (sum q.b))) v) from: t where: (> v 1)}) 'r) -- [28 29 30]
+(at (select {r: ((fn [zz] (let q T2) (+ zz (sum q.b))) v) from: t by: k}) 'r) -- (at (select {r: (H1 v) from: t by: k}) 'r)
+(at (update {r: ((fn [zz] (let q T2) (+ zz (sum q.b))) v) from: t}) 'r) -- [27 28 29 30]
+
+;; a member read whole: as the named helper gives it
+(set H3 (fn [zz] (let q T2) (+ zz q.b)))
+(at (select {r: ((fn [zz] (let q T2) (+ zz q.b)) v) from: t}) 'r) -- (at (select {r: (H3 v) from: t}) 'r)
+(at (select {r: ((fn [zz] (let q T2) (+ zz q.b)) v) from: t}) 'r) -- [6 8 10 12]
+
+;; the named helper and the dotted global read are as before
+(at (select {r: (H1 v) from: t}) 'r) -- [27 28 29 30]
+(at (select {r: ((fn [zz] (+ zz (sum T2.b))) v) from: t}) 'r) -- [27 28 29 30]
+
+;; an if whose condition reads the let's member: as the named helper, which
+;; is called once over the column
+(set HI (fn [zz] (let q T2) (if (> (count q.b) 2) zz 0)))
+(set HS (fn [zz] (let q D) (if (> (count q.s) 2) zz 0)))
+(at (select {a: v r: ((fn [zz] (let q T2) (if (> (count q.b) 2) zz 0)) v) from: t}) 'r) -- (at (select {a: v r: (HI v) from: t}) 'r)
+(at (select {r: ((fn [zz] (let q T2) (if (> (count q.b) 2) zz 0)) v) from: t}) 'r) -- (at (select {r: (HI v) from: t}) 'r)
+(at (select {r: ((fn [zz] (let q D) (if (> (count q.s) 2) zz 0)) v) from: t}) 'r) -- (at (select {r: (HS v) from: t}) 'r)
+(at (select {r: ((fn [zz] (let q D) (if (> (count q.s) 2) zz 0)) v) from: t where: (> v 1)}) 'r) -- (at (select {r: (HS v) from: t where: (> v 1)}) 'r)
+
+;; an aggregate of the member: the lambda runs once over the column, as the
+;; named helper, the direct call and the at spelling do, not once a row
+(set HC (fn [zz] (let q T2) (set CNT (+ CNT 1)) (+ zz (sum q.b))))
+(do (set CNT 0) (select {r: ((fn [zz] (let q T2) (set CNT (+ CNT 1)) (+ zz (sum q.b))) v) from: t}) CNT) -- 1
+(do (set CNT 0) (select {r: (HC v) from: t}) CNT) -- 1
+(do (set CNT 0) (select {r: ((fn [zz] (let q T2) (set CNT (+ CNT 1)) (+ zz (sum q.b))) v) from: t where: (> v 1)}) CNT) -- 1
+(do (set CNT 0) (select {s: (sum v) r: ((fn [zz] (let q T2) (set CNT (+ CNT 1)) (+ zz (sum q.b))) v) from: t}) CNT) -- 1
+(do (set CNT 0) (select {r: ((fn [zz] (let q T2) (set CNT (+ CNT 1)) (+ zz (sum q.b))) v) from: t by: k}) CNT) -- (do (set CNT 0) (select {r: (HC v) from: t by: k}) CNT)
+(do (set CNT 0) (update {r: ((fn [zz] (let q T2) (set CNT (+ CNT 1)) (+ zz (sum q.b))) v) from: t}) CNT) -- 1
+(at (select {r: ((fn [zz] (let q T2) (set CNT (+ CNT 1)) (+ zz (sum q.b))) v) from: t where: (> v 1)}) 'r) -- [28 29 30]

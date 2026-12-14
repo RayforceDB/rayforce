@@ -66,7 +66,7 @@ Across hosts the link was the limit and the transport removes it; on one host lo
 
 ## Authentication
 
-The `-u` and `-U` flags enable password authentication for IPC connections. Clients must provide valid credentials during the handshake or the connection is rejected. The password is at most 253 bytes (`RAY_POLL_PASSWORD_MAX`), the most a client's handshake carries: the server refuses to start with a longer one rather than check a prefix of it, and it compares the whole password a client sends, its length included, in constant time over a fixed 256-byte buffer: only the exact password matches (one trailing NUL, as a client sends, is ignored; more bytes after it, NULs included, are not). A password may contain `:`; the client's user may not, since the credentials are split at their first `:`.
+The `-u` and `-U` flags enable password authentication for IPC connections. Clients must provide valid credentials during the handshake or the connection is rejected. The password is at most 253 bytes (`RAY_POLL_PASSWORD_MAX`), the most a client's handshake carries: the server refuses to start with a longer one rather than check a prefix of it, and it compares the whole password a client sends, its length included, in constant time over a fixed 256-byte buffer: only the exact password matches (one trailing NUL, as a client sends, is ignored; more bytes after it, NULs included, are not). A password may contain `:`; the client's user may not, since the credentials are split at their first `:`. Both ends clear their copies of the credentials once the check is done, whether the login is accepted or refused: the client its login buffer, the server the received bytes and its compare buffer, and the server its secret when it shuts down. A login that stops partway, the client gone or the server stopped before all the credentials arrived, has the bytes received so far cleared when its connection closes.
 
 ### -u (password required)
 
@@ -246,7 +246,7 @@ A server can fan one stream of updates out to many connected clients with the `.
 | `.mc.pub` | binary | restricted | Publish a payload to every subscriber of a topic as an async `(upd topic seq payload)`; returns the sequence number, or `0` when the topic has no subscribers (nothing is sent and the sequence does not advance) |
 | `.mc.stats` | variadic (0) | — | Multicast counters as a dict: `topics`, `subscriptions`, `published`, `delivered`, `dropped`, `framed`, `tx_limit_bytes`, `tx_limit_frames`, `tx_hwm_bytes` |
 
-`.mc.sub` and `.mc.unsub` act on the connection that sent the request, so they are called over IPC, from the client's side of an `.ipc.send`; called outside a connection they raise `domain`.
+`.mc.sub` and `.mc.unsub` act on the connection that sent the request, so they are called over IPC, from the client's side of an `.ipc.send`; called outside a connection they raise `domain`. A request that has closed its own connection has none to subscribe: `.mc.sub` raises `domain` there too, and `.mc.unsub` does nothing.
 
 A subscriber receives each publication as an asynchronous call of a function it defines, named `upd`: `(upd topic seq payload)`, where `topic` is a string, `seq` an `i64` and `payload` the published value. Sequence numbers start at `1` for each topic and rise by one for every publication that had at least one subscriber, so a subscriber detects a gap by comparing `seq` with the previous value plus one. A topic whose last subscriber leaves is forgotten, so its numbering starts again at `1` with the next subscription.
 
@@ -261,7 +261,7 @@ A subscriber receives each publication as an asynchronous call of a function it 
 ;; each later .mc.pub on the publisher now calls upd here
 ```
 
-A publication is serialized once for each distinct compression policy among the subscribers, not once per subscriber. Each connection queues what its socket cannot take immediately, bounded by [`.ipc.txlimit`](#ipctxlimit): a subscriber whose backlog would exceed the limit is removed from the topic and its connection is closed, so a lagging consumer finds out instead of silently missing updates. `.mc.stats` reports:
+A publication is serialized once for each distinct compression policy among the subscribers, not once per subscriber. Each connection queues what its socket cannot take immediately, bounded by [`.ipc.txlimit`](#ipctxlimit): a subscriber whose backlog would exceed the limit is removed from the topic and its connection is closed, so a lagging consumer finds out instead of silently missing updates. A subscriber that has closed its side is removed too; messages it sent before that and the server has not read yet still run, then its connection ends. `.mc.stats` reports:
 
 | Key | Meaning |
 |---|---|

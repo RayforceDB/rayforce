@@ -1,0 +1,17 @@
+;; An alias of a form bound after queries have run is planned as the form
+;; in the next query (#2148): a new global, and a global rebound from
+;; another value.  No alias is bound before the first query here.
+(set t (table [v] (list [1 2 3 4])))
+(set cnt 0)
+(at (select {r: (+ v 1) from: t}) 'r) -- [2 3 4 5]
+(at (update {r: (+ v 1) from: t}) 'r) -- [2 3 4 5]
+;; a new global
+(set Ndo do)
+(do (set cnt 0) (list (at (select {r: (Ndo (set cnt (+ cnt 1)) (+ v 1)) from: t}) 'r) cnt)) -- (list [2 3 4 5] 1)
+(do (set cnt 0) (list (at (select {r: (do (set cnt (+ cnt 1)) (+ v 1)) from: t}) 'r) cnt)) -- (list [2 3 4 5] 1)
+;; a global that held a number
+(set Nif 7)
+(at (select {r: (+ v Nif) from: t}) 'r) -- [8 9 10 11]
+(set Nif if)
+(set hN (fn [x] (set cnt (+ cnt 1)) (Nif true (+ x 1) 0)))
+(do (set cnt 0) (list (at (select {r: (hN v) from: t}) 'r) cnt)) -- (list [2 3 4 5] 1)

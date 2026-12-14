@@ -45,6 +45,9 @@
 #include "table/symimp.h"   /* ray_symimp_stats_t: the import dictionary's counts */
 #include "store/col.h"
 #include "store/serde.h"
+#include "store/splay.h"   /* a table open leaves the symbol file unread */
+#include "store/part.h"    /* ray_read_parted: like over a parted column */
+#include "ops/agg_engine.h"  /* ray_agg_engine_v2: the grouping that takes the dense-array path */
 #include "core/pool.h"   /* the batch intern probes on the pool */
 #include "core/platform.h"   /* ray_thread_create: lookups against a reservation */
 #include "core/profile.h"    /* ray_profile_now_ns: their bounded wait */
@@ -88,6 +91,9 @@ static void domain_ix_cleanup(void) {
 
 static void domain_teardown(void) {
     domain_ix_cleanup();
+    unsetenv("RAY_SYM_COLD");      /* what test_domain_preload_on_need sets */
+    unsetenv("RAY_SYM_PRELOAD");
+    ray_sym_domain_test_hook(NULL);
     ray_clear_interrupt();
     ray_sym_domain_batch_cancel_for_test(0);   /* disarm a hook a test left armed */
     ray_sym_destroy();
@@ -994,7 +1000,17 @@ static test_result_t test_domain_adopt_domain_refcount(void) {
 /* Pivot needs the full eval runtime, not just heap + sym table. */
 static ray_runtime_t* pvt_rt;
 static void domain_rt_setup(void)    { pvt_rt = ray_runtime_create(0, NULL); }
-static void domain_rt_teardown(void) { domain_ix_cleanup(); ray_runtime_destroy(pvt_rt); }
+static void domain_rt_teardown(void) {
+    domain_ix_cleanup();
+    unsetenv("RAY_SYM_PRELOAD");   /* what test_domain_preload_readers sets */
+    ray_clear_interrupt();
+#ifdef DEBUG
+    ray_sym_domain_batch_cancel_for_test(0);
+#endif
+    ray_agg_engine_v2 = true;
+    ray_sym_domain_test_hook(NULL);
+    ray_runtime_destroy(pvt_rt);
+}
 
 /* A SYM index column carrying a FILE domain must hand that domain to the
  * pivot output's index column (the output raw-copies cell ids, so it must
@@ -2119,8 +2135,8 @@ static test_result_t test_domain_extend_reopen_flat(void) {
 /* Write `words` as the symfile at `path` the way another process's writer
  * does: a tmp file renamed over it (a new inode). */
 static bool write_symfile_at(const char* path, const char* const* words, int n, bool in_place) {
-    char tmp[256];
-    snprintf(tmp, sizeof tmp, "%s.ext", path);
+    char tmp[1024];
+    TEST_PATHF(tmp, "%s.ext", path);
     FILE* f = fopen(in_place ? path : tmp, "wb");
     if (!f) return false;
     uint32_t magic = 0x4C525453U;   /* "STRL" */
@@ -2541,11 +2557,11 @@ static bool dom_file_bytes(const char* path, uint8_t** out, long* n) {
 static test_result_t test_domain_flush_append(void) {
     const char* pa = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_app");
     const char* pb = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_one");
-    char buf[64];
+    char buf[1024];
     for (int k = 0; k < 2; k++) {
         const char* p = k ? pb : pa;
         unlink(p);
-        snprintf(buf, sizeof(buf), "%s.lk", p); unlink(buf);
+        TEST_PATHF(buf, "%s.lk", p); unlink(buf);
     }
     ray_sym_domain_t* a = ray_sym_domain_open_or_create(pa);
     ray_sym_domain_t* b = ray_sym_domain_open_or_create(pb);
@@ -2585,7 +2601,7 @@ static test_result_t test_domain_flush_append(void) {
     for (int k = 0; k < 2; k++) {
         const char* p = k ? pb : pa;
         unlink(p);
-        snprintf(buf, sizeof(buf), "%s.lk", p); unlink(buf);
+        TEST_PATHF(buf, "%s.lk", p); unlink(buf);
     }
     PASS();
 }
@@ -2596,12 +2612,12 @@ static test_result_t test_domain_flush_append(void) {
  * new, durable or not, writes and syncs nothing: it succeeds on a file
  * made read-only. */
 static void dom_app_clean(const char* p) {
-    /* room for a 256-byte path (callers build theirs in char[256]) plus
-     * the suffix: a smaller buffer truncates the name it unlinks */
-    char b[256 + sizeof ".lk"];
+    /* a name that does not fit fails the test (TEST_PATHF) rather than
+     * unlinking a truncated one */
+    char b[1024 + sizeof ".lk"];
     unlink(p);
-    snprintf(b, sizeof(b), "%s.lk", p); unlink(b);
-    snprintf(b, sizeof(b), "%s.ix", p); unlink(b);
+    TEST_PATHF(b, "%s.lk", p); unlink(b);
+    TEST_PATHF(b, "%s.ix", p); unlink(b);
 }
 static test_result_t test_domain_flush_append_in_place(void) {
     const char* p = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_inpl");
@@ -2775,7 +2791,7 @@ static test_result_t test_domain_append_failed(void) {
     SKIP("RLIMIT_FSIZE injection is POSIX only");
 #else
     const char* p = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_afail");
-    char q[256]; snprintf(q, sizeof(q), "%s_new", p);
+    char q[1024]; TEST_PATHF(q, "%s_new", p);
     dom_app_clean(p); dom_app_clean(q);
     char buf[64];
     ray_sym_domain_t* d = ray_sym_domain_open_or_create(p);
@@ -3048,8 +3064,8 @@ static test_result_t test_domain_append_before_map(void) {
  * opened image ends at its counted records, not at its file size. */
 static test_result_t test_domain_held_torn_tail(void) {
     const char* p = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_heldtorn");
-    char buf[64], tp[256];
-    snprintf(tp, sizeof(tp), "%s.new", p);
+    char buf[64], tp[1024];
+    TEST_PATHF(tp, "%s.new", p);
     const uint8_t junk[] = { 5,0,0,0,'j','u','n','k','z' };
     const char* longer[1] = { "a-record-longer-than-the-torn-tail" };
     const char* shorter[1] = { "x" };
@@ -3130,8 +3146,8 @@ static test_result_t test_domain_held_torn_tail(void) {
         ray_sym_domain_release(d);
     }
     dom_app_clean(p);
-    char z[260];
-    snprintf(z, sizeof(z), "%s.new", p);
+    char z[1024];
+    TEST_PATHF(z, "%s.new", p);
     unlink(z);
     PASS();
 }
@@ -3204,6 +3220,344 @@ static test_result_t test_domain_append_sync_order(void) {
     PASS();
 }
 
+/* A table open reads none of its symbol file: the first reader that reads
+ * many of its entries (ray_sym_domain_raw_want, the one trigger) and finds
+ * the file mostly not in the page cache reads it whole, once per open, by
+ * the memory rule (RAY_SYM_PRELOAD: 0 never, 1 always).
+ * ray_sym_domain_raw_cold only answers whether the file is resident. */
+static int g_preload_ev;
+static void dom_preload_hook(int ev, const char* path) {
+    (void)path;
+    if (ev == RAY_SYM_DOMAIN_EV_PRELOAD) g_preload_ev++;
+}
+/* A table of n rows: symbols (s, each repeated over dup rows in a row),
+ * the row numbers (g) and 16 keys (k), saved uncompressed to dir with its
+ * symbols in the symfile sym. */
+static ray_err_t dom_preload_save_dup(const char* dir, const char* sym, int n, const char* tag, int dup) {
+    ray_t* v = ray_sym_vec_new(RAY_SYM_W32, n);
+    if (RAY_IS_ERR(v)) return RAY_ERR_OOM;
+    v->len = n;
+    uint32_t* ids = (uint32_t*)ray_data(v);
+    char buf[64];
+    for (int i = 0; i < n; i++) {
+        unsigned u = (unsigned)(i / dup);
+        int l = snprintf(buf, sizeof buf, "%s-%u-%08x-%08x", tag, u,
+                         u * 2654435761u, u * 40503u + 7u);
+        ids[i] = (uint32_t)ray_sym_intern(buf, (size_t)l);
+    }
+    ray_t* gv = ray_vec_new(RAY_I64, n);
+    if (RAY_IS_ERR(gv)) { ray_release(v); return RAY_ERR_OOM; }
+    gv->len = n;
+    for (int i = 0; i < n; i++) ((int64_t*)ray_data(gv))[i] = i;
+    ray_t* kv = ray_vec_new(RAY_I64, n);
+    if (RAY_IS_ERR(kv)) { ray_release(v); ray_release(gv); return RAY_ERR_OOM; }
+    kv->len = n;
+    for (int i = 0; i < n; i++) ((int64_t*)ray_data(kv))[i] = i % 16;
+    ray_t* tb = ray_table_add_col(ray_table_new(3), ray_sym_intern("s", 1), v);
+    tb = ray_table_add_col(tb, ray_sym_intern("g", 1), gv);
+    tb = ray_table_add_col(tb, ray_sym_intern("k", 1), kv);
+    ray_release(v);
+    ray_release(gv);
+    ray_release(kv);
+    if (RAY_IS_ERR(tb)) return RAY_ERR_OOM;
+    ray_err_t err = ray_splay_save_mode(tb, dir, sym, RAY_COMPRESS_OFF);
+    ray_release(tb);
+    return err;
+}
+/* The same at dir, its symfile dir/.sym (named in sym). */
+static ray_err_t dom_preload_table(const char* dir, char* sym, size_t cap, int n, const char* tag,
+                                   int dup) {
+    (void)ray_test_rm_rf(dir);
+    snprintf(sym, cap, "%s/.sym", dir);
+    return dom_preload_save_dup(dir, sym, n, tag, dup);
+}
+static bool dom_preload_pin(ray_t* t, ray_sym_domain_raw_t* raw) {
+    ray_t* col = t && !RAY_IS_ERR(t) ? ray_table_get_col(t, ray_sym_intern("s", 1)) : NULL;
+    return col && ray_sym_domain_raw_pin(ray_sym_vec_domain(col), raw) && raw->ib;
+}
+static test_result_t test_domain_preload_on_need(void) {
+#if defined(_WIN32)
+    PASS();   /* no whole read there */
+#else
+    enum { N = 70000 };   /* ~2.5 MB: past the smallest file read whole and RAY_SYM_WANT_MIN */
+    const char* dir = ray_test_tmp("/tmp/rayforce_test_domain_preload");
+    char sym[1100];
+    TEST_ASSERT_EQ_I(dom_preload_table(dir, sym, sizeof sym, N, "cold", 1), RAY_OK);
+    g_preload_ev = 0;
+    ray_sym_domain_test_hook(dom_preload_hook);
+    ray_sym_domain_raw_t raw;
+
+    ray_t* t1 = ray_splay_load(dir, sym);
+    TEST_ASSERT_EQ_I(g_preload_ev, 0);   /* the open reads nothing */
+    TEST_ASSERT_TRUE(dom_preload_pin(t1, &raw));
+    setenv("RAY_SYM_PRELOAD", "1", 1);
+    setenv("RAY_SYM_COLD", "0", 1);      /* resident: nothing to read */
+    ray_sym_domain_raw_want(&raw, N);
+    setenv("RAY_SYM_COLD", "1", 1);
+    ray_sym_domain_raw_want(&raw, RAY_SYM_WANT_MIN - 1);   /* a few rows */
+    TEST_ASSERT_TRUE(ray_sym_domain_raw_cold(&raw));       /* the answer reads nothing */
+    TEST_ASSERT_EQ_I(g_preload_ev, 0);
+    setenv("RAY_SYM_PRELOAD", "0", 1);   /* refused: it stays due */
+    ray_sym_domain_raw_want(&raw, N);
+    TEST_ASSERT_EQ_I(g_preload_ev, 0);
+    setenv("RAY_SYM_PRELOAD", "1", 1);
+    ray_sym_domain_raw_want(&raw, N);
+    TEST_ASSERT_EQ_I(g_preload_ev, 1);
+    ray_sym_domain_raw_want(&raw, N);     /* once */
+    TEST_ASSERT_EQ_I(g_preload_ev, 1);
+    ray_sym_domain_raw_unpin(raw.dom);
+    /* read whole once: a later open of the same file leaves nothing to read */
+    ray_t* t2 = ray_splay_load(dir, sym);
+    TEST_ASSERT_TRUE(dom_preload_pin(t2, &raw));
+    ray_sym_domain_raw_want(&raw, N);
+    TEST_ASSERT_EQ_I(g_preload_ev, 1);
+    ray_sym_domain_raw_unpin(raw.dom);
+
+    unsetenv("RAY_SYM_COLD");
+    unsetenv("RAY_SYM_PRELOAD");
+    ray_sym_domain_test_hook(NULL);
+    ray_release(t2); ray_release(t1);
+    (void)ray_test_rm_rf(dir);
+    PASS();
+#endif
+}
+
+#if defined(__linux__)
+/* The pages of a loaded table's symfile out of the page cache: the
+ * domain's mapping let go of them, then the file's dropped. */
+static bool dom_preload_evict(ray_t* t, const char* sym) {
+    ray_sym_domain_raw_t raw;
+    struct stat st;
+    if (!dom_preload_pin(t, &raw) || stat(sym, &st) != 0) return false;
+    ray_vm_release((void*)raw.map, (size_t)st.st_size);
+    int fd = open(sym, O_RDONLY);
+    bool ok = fd >= 0 && fdatasync(fd) == 0 &&
+              posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0;
+    if (fd >= 0) close(fd);
+    ok = ok && ray_sym_domain_raw_cold(&raw);   /* as the readers will find it */
+    ray_sym_domain_raw_unpin(raw.dom);
+    return ok;
+}
+
+/* The query reads the column's strings broadly (reads = 1): its table,
+ * opened and its symfile out of the page cache, is read whole by it, once.
+ * reads = 0: it reads only lengths or few entries, and leaves it unread.
+ * check (or NULL), evaluated after each run, must answer true. */
+static test_result_t dom_preload_check(const char* tag, const char* name, const char* q, int reads,
+                                       int rows, const char* check, int dup) {
+    char path[256], sym[1100];
+    snprintf(path, sizeof path, "/tmp/rayforce_test_domain_preload_%s", tag);
+    const char* dir = ray_test_tmp(path);
+    TEST_ASSERT_EQ_I(dom_preload_table(dir, sym, sizeof sym, rows, tag, dup), RAY_OK);
+    ray_t* t = ray_splay_load(dir, sym);
+    TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern(name, strlen(name)), t), RAY_OK);
+    TEST_ASSERT_TRUE(dom_preload_evict(t, sym));
+    ray_release(t);
+    g_preload_ev = 0;
+    for (int run = 0; run < 2; run++) {   /* the cold run and the one after */
+        ray_t* r = ray_eval_str(q);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+        ray_release(r);
+        TEST_ASSERT_EQ_I(g_preload_ev, reads);
+        if (check) {
+            r = ray_eval_str(check);
+            TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == -RAY_BOOL && r->b8);
+            ray_release(r);
+        }
+    }
+    char unset[64];
+    snprintf(unset, sizeof unset, "(set %s 0)", name);
+    ray_release(ray_eval_str(unset));
+    (void)ray_test_rm_rf(dir);
+    PASS();
+}
+static test_result_t dom_preload_query(const char* tag, const char* name, const char* q, int reads,
+                                       int rows) {
+    return dom_preload_check(tag, name, q, reads, rows, NULL, 1);
+}
+
+/* like over a parted SYM column: two partitions share root/.sym, which a
+ * splayed open of one of them leaves due (a parted open does not). */
+static test_result_t dom_preload_parted_like(void) {
+    const char* root = ray_test_tmp("/tmp/rayforce_test_domain_preload_parted");
+    char sym[1100], d1[1100], d2[1100];
+    (void)ray_test_rm_rf(root);
+    snprintf(sym, sizeof sym, "%s/.sym", root);
+    snprintf(d1, sizeof d1, "%s/2024.01.01/t", root);
+    snprintf(d2, sizeof d2, "%s/2024.01.02/t", root);
+    TEST_ASSERT_EQ_I(dom_preload_save_dup(d1, sym, 40000, "pa", 1), RAY_OK);
+    TEST_ASSERT_EQ_I(dom_preload_save_dup(d2, sym, 40000, "pb", 1), RAY_OK);
+    ray_t* t = ray_splay_load(d1, sym);
+    TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+    ray_t* pt = ray_read_parted(root, "t");
+    TEST_ASSERT_TRUE(pt && !RAY_IS_ERR(pt));
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("ppt_t", 5), pt), RAY_OK);
+    ray_release(pt);
+    TEST_ASSERT_TRUE(dom_preload_evict(t, sym));
+    g_preload_ev = 0;
+    const char* q = "(count (select {from: ppt_t where: (like s \"*-7*\")}))";
+    for (int i = 0; i < 2; i++) {
+        ray_t* r = ray_eval_str(q);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+        ray_release(r);
+        TEST_ASSERT_EQ_I(g_preload_ev, 1);
+    }
+    ray_release(ray_eval_str("(set ppt_t 0)"));
+    ray_release(t);
+    (void)ray_test_rm_rf(root);
+    PASS();
+}
+#endif
+
+/* A cancel during the whole read: the chunks after it are left, the file
+ * does not count as read, and the read stays due -- the query answers the
+ * cancel, the next one reads the file again and answers the strings' own. */
+static test_result_t test_domain_preload_cancel(void) {
+#if defined(__linux__) && defined(DEBUG)
+    setenv("RAY_SYM_PRELOAD", "1", 1);
+    unsetenv("RAY_SYM_COLD");
+    ray_sym_domain_test_hook(dom_preload_hook);
+    const char* dir = ray_test_tmp("/tmp/rayforce_test_domain_preload_cancel");
+    char sym[1100];
+    /* rows past the parallel like's threshold: the cancelled run's like
+     * tasks are skipped, so only the whole read could bring the file in */
+    TEST_ASSERT_EQ_I(dom_preload_table(dir, sym, sizeof sym, 120000, "cn", 1), RAY_OK);
+    ray_t* t = ray_splay_load(dir, sym);
+    TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("pcn_t", 5), t), RAY_OK);
+    TEST_ASSERT_TRUE(dom_preload_evict(t, sym));
+    const char* q = "(sum (like (at pcn_t 's) \"*-7*\"))";
+    g_preload_ev = 0;
+    ray_sym_domain_batch_cancel_for_test(RAY_SYM_DOMAIN_CANCEL_PRELOAD);
+    ray_t* r = ray_eval_str(q);
+    bool cancelled = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "cancel") == 0;
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_clear_interrupt();
+    TEST_ASSERT_TRUE(cancelled);
+    TEST_ASSERT_EQ_I(g_preload_ev, 1);
+    /* the read stopped at its first chunk: the file is still cold.  With
+     * no pool workers (TEST_CORES=0) the like runs serially and reads the
+     * strings itself, so only a pool can show it. */
+    if (ray_pool_get() && ray_pool_get()->n_workers > 0) {
+        ray_sym_domain_raw_t raw;
+        TEST_ASSERT_TRUE(dom_preload_pin(t, &raw));
+        bool cold = ray_sym_domain_raw_cold(&raw);
+        ray_sym_domain_raw_unpin(raw.dom);
+        TEST_ASSERT(cold, "the cancelled read left the file cold");
+    }
+    TEST_ASSERT_TRUE(dom_preload_evict(t, sym));   /* anything the cancelled run read: out again */
+    r = ray_eval_str(q);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    TEST_ASSERT_EQ_I(g_preload_ev, 2);   /* due again: read whole this time */
+    r = ray_eval_str("(== (sum (like (at pcn_t 's) \"*-7*\")) (sum (like (as 'STR (at pcn_t 's)) \"*-7*\")))");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == -RAY_BOOL && r->b8);
+    ray_release(r);
+    ray_release(ray_eval_str("(set pcn_t 0)"));
+    ray_release(t);
+    unsetenv("RAY_SYM_PRELOAD");
+    ray_sym_domain_test_hook(NULL);
+    (void)ray_test_rm_rf(dir);
+#endif
+    PASS();
+}
+
+/* Broad readers of a cold symfile read it whole: like, a key derived from
+ * the column (decided over its distinct values), a string function over
+ * every row, a like in a top-k's where:.  Lengths per group and a dict
+ * keyed by the column read none of it. */
+static test_result_t test_domain_preload_readers(void) {
+#if defined(__linux__)
+    setenv("RAY_SYM_PRELOAD", "1", 1);
+    unsetenv("RAY_SYM_COLD");
+    ray_sym_domain_test_hook(dom_preload_hook);
+    test_result_t r = dom_preload_query("like", "plk_t", "(sum (like (at plk_t 's) \"*-7*\"))", 1, 70000);
+    if (r.status == TEST_PASS)
+        r = dom_preload_query("dkey", "pdk_t",
+                              "(count (select {from: pdk_t by: (substr s 0 9) c: (count s)}))", 1, 70000);
+    if (r.status == TEST_PASS)
+        r = dom_preload_query("find", "pfd_t",
+                              "(sum (at (select {from: pfd_t f: (str-find s \"-7\")}) 'f))", 1, 70000);
+    if (r.status == TEST_PASS)
+        r = dom_preload_query("fpred", "pfp_t",
+                              "(count (select {from: pfp_t where: (like s \"*-7*\") asc: g take: 10}))", 1, 70000);
+    /* the lengths of the index only: nothing read whole */
+    if (r.status == TEST_PASS)
+        r = dom_preload_query("slen", "psl_t",
+                              "(count (select {from: psl_t by: k l: (avg (strlen s))}))", 0, 70000);
+    if (r.status == TEST_PASS)
+        r = dom_preload_query("slen1", "ps1_t", "(count (select {from: ps1_t l: (avg (strlen s))}))", 0, 70000);
+    if (r.status == TEST_PASS)
+        r = dom_preload_query("dict", "pdc_t", "(count (dict (at pdc_t 's) (at pdc_t 'g)))", 0, 70000);
+    /* a where keeping 70000 of 600000 rows, an if over the SYM column
+     * among the keys: those rows name under an eighth of the dictionary */
+    if (r.status == TEST_PASS)
+        r = dom_preload_query("ifkey", "pif_t",
+                              "(count (select {from: pif_t by: {k: k src: (if (== k 0) s \"\") dst: s}"
+                              " c: (count s) where: (< g 70000) desc: c take: 10}))", 0, 600000);
+    /* like over a parted column (string.c, its segments) */
+    if (r.status == TEST_PASS) r = dom_preload_parted_like();
+    /* a key derived from the column beside another key: the derived key's
+     * distinct values, read in chunks (each symbol on two rows, so the
+     * column is not near-unique) */
+    if (r.status == TEST_PASS)
+        r = dom_preload_check("chunk", "pch_t",
+                              "(count (select {from: pch_t by: {kk: k p: (substr s 0 9)} c: (count g)}))",
+                              1, 140000, NULL, 2);
+    /* the same key under a cut on its count (an enclosing where: > c over
+     * each symbol on two rows): the two-pass grouping of the distinct
+     * values, as test/rfl/group/derived_key_vocab_aggs.rfl's enclosing where */
+    if (r.status == TEST_PASS)
+        r = dom_preload_check("dk2", "pd2_t",
+                              "(count ((fn [t] (select {from: (select {from: t by: (substr s 0 9)"
+                              " l: (avg (strlen s)) c: (count s) mn: (min s) where: (!= s \"\")})"
+                              " where: (> c 1)})) pd2_t))", 1, 140000, NULL, 2);
+    if (r.status == TEST_PASS)
+        r = dom_preload_query("ilike", "pil_t",
+                              "(count (select {from: pil_t where: (ilike s \"*-7*\")}))", 1, 70000);
+    /* if over the whole column: a SYM result, a text result */
+    if (r.status == TEST_PASS)
+        r = dom_preload_query("ifsym", "pis_t",
+                              "(count (distinct (at (select {from: pis_t r: (if (> g 5) s 'zz)}) 'r)))", 1, 70000);
+    if (r.status == TEST_PASS)
+        r = dom_preload_query("iftxt", "pit_t",
+                              "(count (select {from: pit_t by: {kk: k src: (if (== k 0) s \"\")} c: (count g)}))",
+                              1, 70000);
+    /* a grouped min over the cold column: read whole, or with the read
+     * refused the entries the rows name ranked in position order; the
+     * answer is the strings' own either way */
+    if (r.status == TEST_PASS)
+        r = dom_preload_check("rank", "prk_t", "(set R (xasc (select {from: prk_t by: k mn: (min s)}) 'k))", 1, 70000,
+                              "(all (== (as 'STR (at R 'mn)) (at (xasc (select {from: (table [k s] (list (at prk_t 'k)"
+                              " (as 'STR (at prk_t 's)))) by: k mn: (min s)}) 'k) 'mn)))", 1);
+    if (r.status == TEST_PASS) {
+        setenv("RAY_SYM_PRELOAD", "0", 1);
+        r = dom_preload_check("rank0", "pr0_t", "(set R (xasc (select {from: pr0_t by: k mx: (max s)}) 'k))", 0, 70000,
+                              "(all (== (as 'STR (at R 'mx)) (at (xasc (select {from: (table [k s] (list (at pr0_t 'k)"
+                              " (as 'STR (at pr0_t 's)))) by: k mx: (max s)}) 'k) 'mx)))", 1);
+        setenv("RAY_SYM_PRELOAD", "1", 1);
+    }
+    /* the dense-array grouping (the engine that otherwise takes these off):
+     * a min reads the entries, a length aggregate only the index */
+    if (r.status == TEST_PASS) {
+        ray_agg_engine_v2 = false;
+        r = dom_preload_check("damin", "pdm_t", "(set R (xasc (select {from: pdm_t by: k mn: (min s)}) 'k))", 1, 70000,
+                              "(all (== (as 'STR (at R 'mn)) (at (xasc (select {from: (table [k s] (list (at pdm_t 'k)"
+                              " (as 'STR (at pdm_t 's)))) by: k mn: (min s)}) 'k) 'mn)))", 1);
+        if (r.status == TEST_PASS)
+            r = dom_preload_query("dalen", "pdl_t",
+                                  "(count (select {from: pdl_t by: k l: (avg (strlen s))}))", 0, 70000);
+        ray_agg_engine_v2 = true;
+    }
+    unsetenv("RAY_SYM_PRELOAD");
+    ray_sym_domain_test_hook(NULL);
+    return r;
+#else
+    PASS();   /* residency is asked on Linux only */
+#endif
+}
+
 /* ray_sym_domain_compress over a symfile with a torn tail: the bytes past
  * the counted records are ignored, the file is compressed and reads back
  * with exactly its counted entries. */
@@ -3238,6 +3592,246 @@ static test_result_t test_domain_compress_torn_tail(void) {
     TEST_ASSERT_EQ_I(ray_sym_domain_find(d, "junkz", 5), -1);
     ray_sym_domain_release(d);
     dom_app_clean(p);
+    PASS();
+}
+
+/* ray_sym_domain_compress with a cancel landing at any of its dispatches.
+ * The coding of each window of records runs on the pool, and a cancelled
+ * dispatch skips its tasks: their records are never coded.  The function
+ * used to write the window anyway, from lengths of zero, and rename the
+ * file over the domain, so the domain kept its count and lost its records.
+ * It now answers RAY_ERR_CANCEL and leaves the plain file in place; or,
+ * with no cancel, compresses it whole.  Both kinds of cancel.  On two
+ * workers a window is four chunks of some 2 MiB, so the 600,000 strings
+ * here take three windows, and a cancel lands on each of their dispatches.
+ * Neither answer leaves the temporary file behind. */
+#define ZC_N 600000
+static uint32_t g_zc_total;   /* the pool the test found, threads with main; 0 for none */
+static bool g_zc_saved;
+#define ZC_PATH 1024      /* p and q hold ZC_PATH bytes, tp 2 * ZC_PATH */
+static void dom_zc_paths(char* p, char* q, char* tp) {
+    ray_test_pathf(__FILE__, __LINE__, p, ZC_PATH, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_zccan"));
+    ray_test_pathf(__FILE__, __LINE__, q, ZC_PATH, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_zccan_run"));
+    /* the temporary file ray_sym_domain_compress writes beside the domain */
+    ray_test_pathf(__FILE__, __LINE__, tp, 2 * ZC_PATH, "%s.z.%llu.tmp", q, (unsigned long long)getpid());
+}
+/* What the test leaves when it fails early: its files, and the pool it
+ * replaced, put back as it found it. */
+static void domain_zc_teardown(void) {
+    char p[ZC_PATH], q[ZC_PATH], tp[2 * ZC_PATH];
+    dom_zc_paths(p, q, tp);
+    dom_app_clean(p);
+    dom_app_clean(q);
+    unlink(tp);
+    ray_pool_test_cancel_at(0, false);
+    if (g_zc_saved) {
+        ray_pool_destroy();
+        if (g_zc_total) (void)ray_pool_init_total(g_zc_total);
+        g_zc_saved = false;
+    }
+    domain_teardown();
+}
+static test_result_t test_domain_compress_cancel(void) {
+    char p[ZC_PATH], q[ZC_PATH], tp[2 * ZC_PATH];
+    dom_zc_paths(p, q, tp);
+    dom_app_clean(p);
+    ray_pool_t* found = ray_pool_live();
+    g_zc_total = found ? ray_pool_total_workers(found) : 0;
+    g_zc_saved = true;
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(2), RAY_OK);
+    char buf[64];
+    ray_sym_domain_t* d = ray_sym_domain_open_or_create(p);
+    TEST_ASSERT_NOT_NULL(d);
+    for (int i = 0; i < ZC_N; i++) {   /* some 21 MiB: three windows */
+        int l = snprintf(buf, sizeof(buf), "compress-cancel-%06d-some-text", i);
+        TEST_ASSERT_TRUE(ray_sym_domain_intern(d, buf, (size_t)l) >= 0);
+    }
+    TEST_ASSERT_EQ_I(ray_sym_domain_flush_append(d, true), RAY_OK);
+    int64_t n0 = ray_sym_domain_count(d);
+    ray_sym_domain_release(d);
+    uint8_t* img = NULL; long n = 0;
+    TEST_ASSERT_TRUE(dom_file_bytes(p, &img, &n));
+    for (int mode = 0; mode < 2; mode++) {
+        uint32_t last = 0;   /* the last dispatch a cancel stopped */
+        for (uint32_t k = 1; k <= 8; k++) {
+            dom_app_clean(q);
+            FILE* f = fopen(q, "wb");
+            TEST_ASSERT_NOT_NULL(f);
+            TEST_ASSERT_EQ_I(fwrite(img, 1, (size_t)n, f), (size_t)n);
+            fclose(f);
+            ray_pool_test_cancel_at(k, mode == 1);
+            ray_err_t e = ray_sym_domain_compress(q);
+            ray_pool_test_cancel_at(0, false);
+            ray_clear_interrupt();
+            TEST_ASSERT_FMT(access(tp, F_OK) != 0, "mode %d, cancel at dispatch %u: the temporary file is left", mode, k);
+            uint8_t* now = NULL; long nn = 0;
+            TEST_ASSERT_TRUE(dom_file_bytes(q, &now, &nn));
+            bool coded = nn >= 4 && !memcmp(now, "STRZ", 4);
+            bool same = nn == n && !memcmp(now, img, (size_t)n);
+            ray_sys_free(now);
+            if (e != RAY_OK) {
+                TEST_ASSERT_FMT(e == RAY_ERR_CANCEL, "mode %d, cancel at dispatch %u: error %d, not cancel", mode, k, (int)e);
+                TEST_ASSERT_FMT(same, "mode %d, cancel at dispatch %u: the file changed", mode, k);
+                last = k;
+            } else {
+                TEST_ASSERT_FMT(coded, "mode %d, cancel at dispatch %u: not compressed", mode, k);
+            }
+            d = ray_sym_domain_open(q);
+            TEST_ASSERT_FMT(d != NULL, "mode %d, cancel at dispatch %u (answer %d, %s): the domain does not open",
+                            mode, k, (int)e, coded ? "compressed" : same ? "unchanged" : "changed");
+            TEST_ASSERT_EQ_I(ray_sym_domain_count(d), n0);
+            for (int i = 0; i < ZC_N; i += 9973) {
+                int l = snprintf(buf, sizeof(buf), "compress-cancel-%06d-some-text", i);
+                TEST_ASSERT_FMT(ray_sym_domain_find(d, buf, (size_t)l) == i + 1,
+                                "mode %d, cancel at dispatch %u: %s not found", mode, k, buf);
+            }
+            ray_sym_domain_release(d);
+        }
+        /* a cancel stopped a window past the first */
+        TEST_ASSERT_FMT(last >= 2, "mode %d: a cancel stopped dispatch %u at most", mode, last);
+    }
+    ray_sys_free(img);
+    PASS();
+}
+
+/* A file of n entries ("few-entry-<i>" at position i + 1), plain or
+ * compressed (each record FSST-coded): the domain open on it. */
+static ray_sym_domain_t* dom_few_file_n(const char* p, bool z, int n) {
+    dom_app_clean(p);
+    char buf[64];
+    ray_sym_domain_t* d = ray_sym_domain_open_or_create(p);
+    if (!d) return NULL;
+    for (int i = 0; i < n; i++) {
+        int l = snprintf(buf, sizeof(buf), "few-entry-%d", i);
+        if (ray_sym_domain_intern(d, buf, (size_t)l) < 0) { ray_sym_domain_release(d); return NULL; }
+    }
+    if (ray_sym_domain_flush_append(d, true) != RAY_OK) { ray_sym_domain_release(d); return NULL; }
+    ray_sym_domain_release(d);
+    if (z && ray_sym_domain_compress(p) != RAY_OK) return NULL;
+    return ray_sym_domain_open(p);
+}
+static ray_sym_domain_t* dom_few_file(const char* p, bool z) { return dom_few_file_n(p, z, 10000); }
+
+/* Cells resolved one at a time count towards building the runtime-id LUT
+ * from when it was last absent: once they build it and the vocabulary then
+ * grows (the LUT dropped), the count starts over, and one more vector of
+ * the cells builds nothing. */
+static test_result_t test_domain_rt_asks_reset(void) {
+    const char* p = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_asks");
+    ray_sym_domain_t* d = dom_few_file_n(p, false, 6000);
+    TEST_ASSERT_NOT_NULL(d);
+    uint16_t cells[1000];
+    int64_t got[1000];
+    for (int k = 0; k < 1000; k++) cells[k] = (uint16_t)(1 + (k * 7) % 6000);
+    int calls = 0;
+    while (!ray_sym_domain_runtime_lut_built(d) && calls < 20) {
+        TEST_ASSERT_TRUE(ray_sym_domain_runtime_ids(d, cells, RAY_SYM_W16, 1000, got, NULL));
+        calls++;
+    }
+    TEST_ASSERT_TRUE(calls >= 2 && calls < 20);
+    TEST_ASSERT_TRUE(ray_sym_domain_intern(d, "few-entry-new", 13) == 6001);
+    TEST_ASSERT_TRUE(ray_sym_domain_runtime_lut_built(d) == NULL);
+    TEST_ASSERT_TRUE(ray_sym_domain_runtime_ids(d, cells, RAY_SYM_W16, 1000, got, NULL));
+    TEST_ASSERT_TRUE(ray_sym_domain_runtime_lut_built(d) == NULL);
+    ray_sym_domain_release(d);
+    dom_app_clean(p);
+    PASS();
+}
+
+/* ray_sym_domain_runtime_id / _ids over a vocabulary past the small size,
+ * plain and compressed: a cell's runtime id names its entry's string, the
+ * null stays 0, a position past the vocabulary gives -1, and the cells of
+ * a narrow vector get the ids one lookup each gives, before and after the
+ * vocabulary's LUT is built. */
+static test_result_t test_domain_runtime_ids_cells(void) {
+    for (int z = 0; z < 2; z++) {
+        const char* p = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_rtids");
+        ray_sym_domain_t* d = dom_few_file(p, z);
+        TEST_ASSERT_NOT_NULL(d);
+        if (z) {
+            uint8_t* img = NULL; long n = 0;
+            TEST_ASSERT_TRUE(dom_file_bytes(p, &img, &n));
+            TEST_ASSERT_TRUE(n >= 4 && !memcmp(img, "STRZ", 4));
+            ray_sys_free(img);
+        }
+        char buf[64];
+        const int64_t pos[6] = { 1, 60, 0, 6000, 600, 60 };
+        int64_t one[6];
+        for (int k = 0; k < 6; k++) {
+            one[k] = ray_sym_domain_runtime_id(d, pos[k]);
+            if (pos[k] == 0) { TEST_ASSERT_EQ_I(one[k], 0); continue; }
+            ray_t* s = ray_sym_str(one[k]);
+            TEST_ASSERT_NOT_NULL(s);
+            int l = snprintf(buf, sizeof(buf), "few-entry-%lld", (long long)(pos[k] - 1));
+            TEST_ASSERT_EQ_I((int64_t)ray_str_len(s), l);
+            TEST_ASSERT_TRUE(memcmp(ray_str_ptr(s), buf, (size_t)l) == 0);
+        }
+        TEST_ASSERT_EQ_I(ray_sym_domain_runtime_id(d, 10001), -1);
+        uint16_t cells[6];
+        for (int k = 0; k < 6; k++) cells[k] = (uint16_t)pos[k];
+        int64_t got[6];
+        TEST_ASSERT_TRUE(ray_sym_domain_runtime_ids(d, cells, RAY_SYM_W16, 6, got, NULL));
+        for (int k = 0; k < 6; k++) TEST_ASSERT_EQ_I(got[k], one[k]);
+        /* the first cell out of range is named in the same pass */
+        const uint16_t out_cells[4] = { 1, 10001, 0, 10002 };
+        int64_t bad = 7;
+        TEST_ASSERT_TRUE(ray_sym_domain_runtime_ids(d, out_cells, RAY_SYM_W16, 4, got, &bad));
+        TEST_ASSERT_EQ_I(bad, 1);
+        TEST_ASSERT_EQ_I(got[0], one[0]);
+        TEST_ASSERT_EQ_I(got[1], -1);
+        TEST_ASSERT_EQ_I(got[3], -1);
+        TEST_ASSERT_TRUE(ray_sym_domain_runtime_ids(d, cells, RAY_SYM_W16, 6, got, &bad));
+        TEST_ASSERT_EQ_I(bad, -1);
+        const int64_t* lut = ray_sym_domain_runtime_lut(d);
+        TEST_ASSERT_NOT_NULL(lut);
+        for (int k = 0; k < 6; k++) TEST_ASSERT_EQ_I(lut[pos[k]], one[k]);
+        TEST_ASSERT_TRUE(ray_sym_domain_runtime_ids(d, cells, RAY_SYM_W16, 6, got, NULL));
+        for (int k = 0; k < 6; k++) TEST_ASSERT_EQ_I(got[k], one[k]);
+        bad = 7;
+        TEST_ASSERT_TRUE(ray_sym_domain_runtime_ids(d, out_cells, RAY_SYM_W16, 4, got, &bad));
+        TEST_ASSERT_EQ_I(bad, 1);
+        TEST_ASSERT_EQ_I(got[2], 0);
+        TEST_ASSERT_EQ_I(got[3], -1);
+        ray_sym_domain_release(d);
+        dom_app_clean(p);
+    }
+    PASS();
+}
+
+/* ray_sym_domain_find_few / _find_one over a file without its reverse
+ * index, plain and compressed: a present string, an absent one, "", and a
+ * string whose shorter prefix is an entry in the same block of records are
+ * found where ray_sym_domain_find finds them, by passes over the records
+ * and, once the passes have read as much as building the index does,
+ * through the index; more strings than one pass compares go through the
+ * index. */
+static test_result_t test_domain_find_few_passes(void) {
+    for (int z = 0; z < 2; z++) {
+        const char* p = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_findfew");
+        ray_sym_domain_t* d = dom_few_file(p, z);
+        TEST_ASSERT_NOT_NULL(d);
+        /* few-entry-999 (position 1000) shares its block with entries as
+         * long as few-entry-9990 (position 9991) */
+        const char* s[5] = { "few-entry-9990", "few-entry-599", "few-entry-999x", "", "few-entry-59" };
+        const int64_t want[5] = { 9991, 600, -1, 0, 60 };
+        size_t l[5];
+        for (int k = 0; k < 5; k++) l[k] = strlen(s[k]);
+        int64_t got[RAY_SYM_FIND_FEW + 1];
+        for (int round = 0; round < 40; round++) {
+            TEST_ASSERT_TRUE(ray_sym_domain_find_few(d, 5, s, l, got));
+            for (int k = 0; k < 5; k++) TEST_ASSERT_EQ_I(got[k], want[k]);
+            TEST_ASSERT_EQ_I(ray_sym_domain_find_one(d, s[round % 5], l[round % 5]), want[round % 5]);
+        }
+        const char* m[RAY_SYM_FIND_FEW + 1];
+        size_t ml[RAY_SYM_FIND_FEW + 1];
+        for (int k = 0; k <= RAY_SYM_FIND_FEW; k++) { m[k] = s[k % 5]; ml[k] = l[k % 5]; }
+        TEST_ASSERT_TRUE(ray_sym_domain_find_few(d, RAY_SYM_FIND_FEW + 1, m, ml, got));
+        for (int k = 0; k <= RAY_SYM_FIND_FEW; k++) TEST_ASSERT_EQ_I(got[k], want[k % 5]);
+        for (int k = 0; k < 5; k++) TEST_ASSERT_EQ_I(ray_sym_domain_find(d, s[k], l[k]), want[k]);
+        ray_sym_domain_release(d);
+        dom_app_clean(p);
+    }
     PASS();
 }
 
@@ -4317,8 +4911,8 @@ static test_result_t test_domain_index_writers(void) {
     ix_unlink_all();
 
     const char* p = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_ixi");
-    char pix[256];
-    snprintf(pix, sizeof pix, "%s.ix", p);
+    char pix[1024];
+    TEST_PATHF(pix, "%s.ix", p);
     unlink(p);
     unlink(pix);
     dom = ray_sym_domain_create_import(p);
@@ -4363,8 +4957,8 @@ static test_result_t test_domain_index_writers(void) {
     }
     unlink(p);
     unlink(pix);
-    char plk[256];
-    snprintf(plk, sizeof plk, "%s.lk", p);
+    char plk[1024];
+    TEST_PATHF(plk, "%s.lk", p);
     unlink(plk);
     unsetenv("RAY_SYM_INDEX_MIN");
     PASS();
@@ -4618,6 +5212,117 @@ static test_result_t test_domain_ixh_sidecar(void) {
     PASS();
 }
 
+/* A sidecar whose header claims the image (its count, size, inode and
+ * file times) but holds another image's hashes: what is left when a file
+ * is replaced by another of the same size at the same inode within one
+ * tick of the file times, as the flushed ["", "fa", "fb"] and the next
+ * ["", "ga", "gb"] of test_domain_extend_after_flush were about half the
+ * time (#2200).  Made here by giving the first file's sidecar the second
+ * file's header identity.  The open does not take it: it hashes the
+ * records and writes the sidecar anew, so a later extend over the grown
+ * file compares its prefix with this image's hashes and is accepted. */
+static test_result_t test_domain_ixh_other_image(void) {
+    setenv("RAY_SYM_INDEX_MIN", "0", 1);
+    ix_unlink_all();
+    unlink(ray_test_tmp(TMP_DOM_SYM_PATH_LIT ".lk"));
+    const char* hp = ray_test_tmp(TMP_DOM_SYM_PATH_LIT ".ixh");
+    const char* first[] = { "", "fa", "fb" };
+    const char* base[]  = { "", "ga", "gb" };
+    TEST_ASSERT(write_symfile(TMP_DOM_SYM_PATH, first, 3), "first file");
+    ray_sym_domain_t* dom = ray_sym_domain_open(TMP_DOM_SYM_PATH);   /* its sidecar */
+    TEST_ASSERT_NOT_NULL(dom);
+    ray_sym_domain_release(dom);
+    size_t la = 0, lb = 0;
+    uint8_t* ha = slurp(hp, &la);
+    TEST_ASSERT(write_symfile(TMP_DOM_SYM_PATH, base, 3), "base file");
+    dom = ray_sym_domain_open(TMP_DOM_SYM_PATH);                     /* the base's sidecar */
+    TEST_ASSERT_NOT_NULL(dom);
+    ray_sym_domain_release(dom);
+    uint8_t* hb = slurp(hp, &lb);
+    TEST_ASSERT_TRUE(ha && hb && la == lb && la > 48);
+    memcpy(ha + 16, hb + 16, 32);   /* count, size, inode, file times: the base's */
+    TEST_ASSERT_TRUE(spit(hp, ha, la));
+    free(ha); free(hb);
+
+    int64_t c0 = ray_sym_domain_test_ixh_hashed();
+    dom = ray_sym_domain_open(TMP_DOM_SYM_PATH);
+    TEST_ASSERT_NOT_NULL(dom);
+    TEST_ASSERT_EQ_I(ray_sym_domain_test_ixh_hashed(), c0 + 1);   /* not taken: hashed */
+    TEST_ASSERT(dom_holds(dom, base, 3), "base read");
+    const char* grown[] = { "", "ga", "gb", "gc", "gd" };
+    TEST_ASSERT(write_symfile(TMP_DOM_SYM_PATH, grown, 5), "external growth");
+    ray_sym_domain_t* again = ray_sym_domain_open(TMP_DOM_SYM_PATH);
+    TEST_ASSERT_EQ_PTR(again, dom);
+    TEST_ASSERT(dom_holds(dom, grown, 5), "grown file extended");
+    ray_sym_domain_release(again);
+    ray_sym_domain_release(dom);
+
+    /* The extend's side: the grown file's index and sidecar, those of
+     * another file of the same lengths that differs only in the last block,
+     * claimed for it.  The prefix agrees, so the extend's check passes
+     * either way; a sidecar taken leaves that block's hash, another image's,
+     * as the domain's, and the next growth is refused against it. */
+    ix_unlink_all();
+    char w[70][4];
+    const char* bw[70];
+    const char* xw[70];
+    for (int i = 0; i < 70; i++) {
+        snprintf(w[i], sizeof w[i], "k%02d", i);
+        bw[i] = i ? w[i] : "";
+        xw[i] = bw[i];
+    }
+    xw[58] = "x58";
+    const char* other = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "2");
+    char oix[1024], oixh[1024], gix[1024];
+    TEST_PATHF(oix, "%s.ix", other);
+    TEST_PATHF(oixh, "%s.ixh", other);
+    TEST_PATHF(gix, "%s.ix", TMP_DOM_SYM_PATH);
+    TEST_ASSERT(write_symfile(other, xw, 60), "other file");
+    ray_sym_domain_t* od = ray_sym_domain_open(other);   /* its index and sidecar */
+    TEST_ASSERT_NOT_NULL(od);
+    ray_sym_domain_release(od);
+    TEST_ASSERT(write_symfile(TMP_DOM_SYM_PATH, bw, 40), "base of 40");
+    dom = ray_sym_domain_open(TMP_DOM_SYM_PATH);
+    TEST_ASSERT_NOT_NULL(dom);
+    TEST_ASSERT(write_symfile(TMP_DOM_SYM_PATH, bw, 60), "grown to 60");
+    size_t gsz = 0;
+    ray_file_id_t gid;
+    void* gm = ray_vm_map_file_id(TMP_DOM_SYM_PATH, &gsz, &gid);
+    TEST_ASSERT_TRUE(gm && gid.valid);
+    ray_vm_unmap_file(gm, gsz);
+    uint64_t gino = gid.ino;
+    uint64_t gstamp = (uint64_t)gid.mtime_ns ^ ((uint64_t)gid.ctime_ns * UINT64_C(0x9E3779B97F4A7C15));
+    const char* from[2] = { oix, oixh };
+    const char* to[2] = { gix, hp };
+    for (int f = 0; f < 2; f++) {   /* the grown file's identity: inode, then file times */
+        size_t l = 0;
+        uint8_t* c = slurp(from[f], &l);
+        TEST_ASSERT_TRUE(c && l > 48);
+        memcpy(c + 32, &gino, 8);
+        memcpy(c + 40, &gstamp, 8);
+        TEST_ASSERT_TRUE(spit(to[f], c, l));
+        free(c);
+    }
+    again = ray_sym_domain_open(TMP_DOM_SYM_PATH);
+    TEST_ASSERT_EQ_PTR(again, dom);
+    TEST_ASSERT(dom_holds(dom, bw, 60), "grown to 60, extended");
+    ray_sym_domain_release(again);
+    ix_unlink_all();
+    TEST_ASSERT(write_symfile(TMP_DOM_SYM_PATH, bw, 70), "grown to 70");
+    again = ray_sym_domain_open(TMP_DOM_SYM_PATH);
+    TEST_ASSERT_EQ_PTR(again, dom);
+    TEST_ASSERT(dom_holds(dom, bw, 70), "grown to 70, extended");
+    ray_sym_domain_release(again);
+    ray_sym_domain_release(dom);
+    unlink(other); unlink(oix); unlink(oixh);
+    unlink(ray_test_tmp(TMP_DOM_SYM_PATH_LIT "2.lk"));
+
+    unsetenv("RAY_SYM_INDEX_MIN");
+    ix_unlink_all();
+    unlink(ray_test_tmp(TMP_DOM_SYM_PATH_LIT ".lk"));
+    PASS();
+}
+
 /* An open takes the sidecar when its slots sum to its header (it reads no
  * records); a remount that sees growth sums them again:
  *  - a sidecar written over in place since the open, at its size, with
@@ -4669,16 +5374,16 @@ static test_result_t test_domain_ixh_lazy(void) {
         } else {
             /* another root, of the same lengths, copied over this one in
              * place, its index and sidecar with it */
-            char other[300];
-            snprintf(other, sizeof other, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_other"));
+            char other[1024];
+            TEST_PATHF(other, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_other"));
             ix_gen(&ix_vb, "LZ", N + 30);   /* other strings, same lengths */
             TEST_ASSERT(ix_write_vocab(other, &ix_vb, N + 3), "other root");
             ray_sym_domain_t* od = ray_sym_domain_open(other);
             TEST_ASSERT_NOT_NULL(od);
             ray_sym_domain_release(od);
-            char oix[320], oixh[320];
-            snprintf(oix, sizeof oix, "%s.ix", other);
-            snprintf(oixh, sizeof oixh, "%s.ixh", other);
+            char oix[1024], oixh[1024];
+            TEST_PATHF(oix, "%s.ix", other);
+            TEST_PATHF(oixh, "%s.ixh", other);
             size_t l1 = 0, l2 = 0, l3 = 0;
             uint8_t* a = slurp(other, &l1);
             uint8_t* b = slurp(oix, &l2);
@@ -4688,7 +5393,7 @@ static test_result_t test_domain_ixh_lazy(void) {
             free(a); free(b); free(c);
             TEST_ASSERT_NULL(ray_sym_domain_open(TMP_DOM_SYM_PATH));
             unlink(other); unlink(oix); unlink(oixh);
-            snprintf(oix, sizeof oix, "%s.lk", other); unlink(oix);
+            TEST_PATHF(oix, "%s.lk", other); unlink(oix);
         }
         ray_sym_domain_release(dom);
     }
@@ -4934,16 +5639,16 @@ static test_result_t test_domain_ixh_held(void) {
             }
         }
         if (v == 1) {
-            char other[300];
-            snprintf(other, sizeof other, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_other"));
+            char other[1024];
+            TEST_PATHF(other, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_other"));
             ix_gen(&ix_vb, "HD", N + 10);   /* other strings, same lengths */
             TEST_ASSERT(ix_write_vocab(other, &ix_vb, N + 3), "other root");   /* as many blocks */
             ray_sym_domain_t* od = ray_sym_domain_open(other);
             TEST_ASSERT_NOT_NULL(od);
             ray_sym_domain_release(od);
-            char oix[320], oixh[320];
-            snprintf(oix, sizeof oix, "%s.ix", other);
-            snprintf(oixh, sizeof oixh, "%s.ixh", other);
+            char oix[1024], oixh[1024];
+            TEST_PATHF(oix, "%s.ix", other);
+            TEST_PATHF(oixh, "%s.ixh", other);
             size_t l1 = 0, l2 = 0, l3 = 0;
             uint8_t* a = slurp(other, &l1);
             uint8_t* b = slurp(oix, &l2);
@@ -4954,7 +5659,7 @@ static test_result_t test_domain_ixh_held(void) {
             free(a); free(b); free(c);
             TEST_ASSERT_NULL(ray_sym_domain_open(TMP_DOM_SYM_PATH));
             unlink(other); unlink(oix); unlink(oixh);
-            snprintf(oix, sizeof oix, "%s.lk", other); unlink(oix);
+            TEST_PATHF(oix, "%s.lk", other); unlink(oix);
         }
         free(h);
         ray_sym_domain_release(dom);
@@ -5062,6 +5767,7 @@ const test_entry_t domain_entries[] = {
     { "domain/inplace_rewrite",         test_domain_inplace_rewrite,         domain_setup, domain_teardown },
     { "domain/ixh_sidecar",             test_domain_ixh_sidecar,             domain_setup, domain_teardown },
     { "domain/ixh_lazy",                test_domain_ixh_lazy,                domain_setup, domain_teardown },
+    { "domain/ixh_other_image",         test_domain_ixh_other_image,         domain_setup, domain_teardown },
     { "domain/ixh_append",              test_domain_ixh_append,              domain_setup, domain_teardown },
     { "domain/ixh_held",                test_domain_ixh_held,                domain_setup, domain_teardown },
     { "domain/ixh_stale_open",          test_domain_ixh_stale_open,          domain_setup, domain_teardown },
@@ -5074,7 +5780,14 @@ const test_entry_t domain_entries[] = {
     { "domain/append_before_map", test_domain_append_before_map, domain_setup, domain_teardown },
     { "domain/held_torn_tail", test_domain_held_torn_tail, domain_setup, domain_teardown },
     { "domain/append_sync_order", test_domain_append_sync_order, domain_setup, domain_teardown },
+    { "domain/preload_on_need", test_domain_preload_on_need, domain_setup, domain_teardown },
+    { "domain/preload_readers", test_domain_preload_readers, domain_rt_setup, domain_rt_teardown },
+    { "domain/preload_cancel", test_domain_preload_cancel, domain_rt_setup, domain_rt_teardown },
     { "domain/compress_torn_tail", test_domain_compress_torn_tail, domain_setup, domain_teardown },
+    { "domain/compress_cancel", test_domain_compress_cancel, domain_setup, domain_zc_teardown },
+    { "domain/rt_asks_reset", test_domain_rt_asks_reset, domain_setup, domain_teardown },
+    { "domain/runtime_ids_cells", test_domain_runtime_ids_cells, domain_setup, domain_teardown },
+    { "domain/find_few_passes", test_domain_find_few_passes, domain_setup, domain_teardown },
     { "domain/append_failed", test_domain_append_failed, domain_setup, domain_teardown },
     { "domain/import_dict", test_domain_import_dict, domain_setup, domain_teardown },
     { "domain/import_dict_reclaim", test_domain_import_dict_reclaim, domain_setup, domain_teardown },

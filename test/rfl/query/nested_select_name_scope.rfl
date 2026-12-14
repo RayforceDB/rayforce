@@ -15,9 +15,13 @@
 (set N1 (at (select {from: u by: k x: (sum v)}) 'x))
 (set N2 (at (select {from: (select {from: u by: k x: (sum v)}) y: (max x)}) 'y))
 (set N3 (at (select {from: u by: k x: (sum v) v: (count k) z: (+ x v)}) 'z))
-(set H1 (fn [] (let q N1) q))
-(set H2 (fn [] (let q N2) q))
-(set H3 (fn [] (let q N3) q))
+;; A closure is never inlined.  (A helper with no parameters and a let,
+;; (fn [] (let q N1) q), was not either until #2126; it is now written in
+;; place, as its one-parameter twin is.)
+(set held (fn [x] (fn [] x)))
+(set H1 (held N1))
+(set H2 (held N2))
+(set H3 (held N3))
 (set N0 (at (select {from: u x: (sum v)}) 'x))
 ;; #1567: a name in both tables, by:
 (at (select {from: t by: g r: (count (at (select {from: u by: k x: (sum v)}) 'x))}) 'r) -- [3 3]
@@ -58,7 +62,7 @@
 ;; pure builtins: its columns are its own too (#1567's common form, a helper
 ;; taking a table), as the same value bound first
 (set N4 (at (select {from: (take u 3) x: v}) 'x))
-(set H4 (fn [] (let q N4) q))
+(set H4 (held N4))
 (at (select {from: t by: g r: (count (at (select {from: (take u 3) x: v}) 'x))}) 'r) -- (at (select {from: t by: g r: (count (H4))}) 'r)
 (at (select {from: t by: g r: (count (at (select {from: (take u 3) x: v}) 'x))}) 'r) -- [3 3]
 (at ((fn [q] (select {from: t by: g r: (count (at (select {from: q by: k x: (sum v)}) 'x))})) u) 'r) -- (at (select {from: t by: g r: (count (H1))}) 'r)

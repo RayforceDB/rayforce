@@ -1,0 +1,32 @@
+;; #2347, #2348: under by: without where:, over a parted table, a do
+;; binding a row-wise let answers as over its flat copy, by two keys and in
+;; update by: too; a let of an if choosing per row is a value of the rows
+(.sys.exec "rm -rf rf_test_pdo2347") -- 0
+(set F (table [date v w g h] (list [2024.01.01 2024.01.01 2024.01.01 2024.01.01 2024.01.01 2024.01.03 2024.01.03 2024.01.03 2024.01.03 2024.01.03 2024.01.03 2024.01.03 2024.01.03 2024.01.04] (+ 1 (til 14)) (* 10 (+ 1 (til 14))) [1 2 3 1 2 3 1 2 3 1 2 3 1 2] [1 1 2 2 1 1 2 2 1 1 2 2 1 1])))
+(count (map (fn [d] (.db.splayed.set (format "rf_test_pdo2347/%/t" d) (select {v: v w: w g: g h: h from: F where: (== date d)}) "rf_test_pdo2347/.sym")) [2024.01.01 2024.01.02 2024.01.03 2024.01.04])) -- 4
+(set P (.db.parted.get "rf_test_pdo2347/" 't))
+
+;; #2347: by two keys
+(at (select {r: (do (let c v) c) from: P by: [g h]}) 'r) -- (list [1 10 13] [2 5 14] [3 12] [4 7] [6 9] [8 11])
+(at (select {r: (do (let c (* v 2)) c) from: P by: [g h]}) 'r) -- (list [2 20 26] [4 10 28] [6 24] [8 14] [12 18] [16 22])
+(at (select {r: (do (let c v) (+ c 1)) from: P by: [g h]}) 'r) -- (at (select {r: (do (let c v) (+ c 1)) from: F by: [g h]}) 'r)
+(at (select {r: (do (let c v) (- c (sum c))) from: P by: g}) 'r) -- (list [-34 -31 -28 -25 -22] [-38 -35 -32 -29 -26] [-27 -24 -21 -18])
+;; #2348: update by:
+(at (update {c: (do (let c v) c) from: P by: g}) 'c) -- [1 2 3 4 5 6 7 8 9 10 11 12 13 14]
+(at (update {c: (do (let c v) (+ c 1)) from: P by: h}) 'c) -- [2 3 4 5 6 7 8 9 10 11 12 13 14 15]
+(at (update {c: (do (let c v) (- c (sum c))) from: P by: h}) 'c) -- (at (update {c: (do (let c v) (- c (sum c))) from: F by: h}) 'c)
+(at (update {c: (do (let c (* v 2)) (sum c)) from: P by: g}) 'c) -- [70 80 60 70 80 60 70 80 60 70 80 60 70 80]
+;; unchanged: a do binding a group's value, and outputs without a do
+(at (select {r: (do (let c (sum v)) (- v c)) from: P by: [g h]}) 'r) -- (at (select {r: (do (let c (sum v)) (- v c)) from: F by: [g h]}) 'r)
+(at (select {r: (* v 2) from: P by: [g h]}) 'r) -- (list [2 20 26] [4 10 28] [6 24] [8 14] [12 18] [16 22])
+(at (select {r: (sum v) from: P by: g}) 'r) -- [35 40 30]
+;; a let of an if over the rows, over the parted table and in memory
+(at (select {r: (do (let c (if (> v 2) v 0)) c) from: P by: [g h]}) 'r) -- (list [0 10 13] [0 5 14] [3 12] [4 7] [6 9] [8 11])
+(set T (table [g s v w] (list [1 2 1 2 1 2 2 1] ['a 'b 'a 'a 'b 'b 'a 'b] [1 2 3 4 5 6 7 8] [10 20 30 40 50 60 70 80])))
+(at (select {r: (do (let c (if (> v 2) v 0)) c) from: T by: [g s]}) 'r) -- (list [0 3] [0 6] [4 7] [5 8])
+(at (select {r: (do (let c (if (> v 2) v 0)) (- c v)) from: T by: [g s]}) 'r) -- (list [-1 0] [-2 0] [0 0] [0 0])
+(at (select {r: (if (> v 2) v 0) from: T by: [g s]}) 'r) -- (list [0 3] [0 6] [4 7] [5 8])
+(at (update {r: (do (let c (if (> v 2) v 0)) c) from: T by: g}) 'r) -- [0 0 3 4 5 6 7 8]
+(at (update {r: (do (let c (if (> v 2) v 0)) c) from: T where: (> w 15)}) 'r) -- [0Nl 0 3 4 5 6 7 8]
+(set P 0)
+(.sys.exec "rm -rf rf_test_pdo2347") -- 0

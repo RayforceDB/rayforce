@@ -1,0 +1,25 @@
+;; @requires: posix  (a server is started through a POSIX shell via .sys.exec)
+;; #2767: a let or a parameter holding a helper, called in a lambda written
+;; in the query, is read as that helper by the planner, and called through
+;; the evaluator's call path: on a restricted server a local rebound to a
+;; restricted builtin raises access there, as the direct call does, and runs
+;; nothing.  Fixtures use the rf_test_lhl2767 prefix.
+(.sys.exec "rm -rf rf_test_lhl2767; mkdir -p rf_test_lhl2767") -- 0
+(write "rf_test_lhl2767/boot.rfl" "(set t (table [v g] (list [1 2 3 4 5 6] [1 1 2 2 3 3])))\n(set hr (fn [z] (reverse z)))\n(set gs0 (fn [z] 0 (sum z)))\n")
+(.sys.exec "test/serve.sh rf_test_lhl2767/s -U pw rf_test_lhl2767/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "rf_test_lhl2767/s/port")) ":u:pw"))))
+(set ask (fn [q] (try (.ipc.send h q) (fn [e] (at e 'code)))))
+;; the helper answers as its own name
+(ask "((fn [L] (at (select {r: ((fn [x] ((fn [w] (L w)) x)) v) from: t by: g}) 'r)) hr)") -- (list [2 1] [4 3] [6 5])
+(ask "((fn [L] (at (select {r: ((fn [x] (- x (L x))) v) from: t by: g}) 'r)) gs0)") -- (list [-2 -1] [-4 -3] [-6 -5])
+;; rebound to .sys.exec, the local is called, and refused
+(ask "((fn [L] (at (select {r: ((fn [x] ((fn [w] (L w)) x)) \"touch rf_test_lhl2767/ran\") from: t by: g}) 'r)) .sys.exec)") -- 'access
+(ask "((fn [L] (at (select {r: ((fn [x] (- 0 (L x))) \"touch rf_test_lhl2767/ran\") from: t}) 'r)) .sys.exec)") -- 'access
+(ask "((fn [] (let L .sys.exec) (at (select {r: ((fn [x] ((fn [w] (L w)) x)) \"touch rf_test_lhl2767/ran\") from: t by: g}) 'r)))") -- 'access
+(ask "((fn [] (let L .sys.exec) (at (update {r: ((fn [x] (L x)) \"touch rf_test_lhl2767/ran\") from: t by: g}) 'r)))") -- 'access
+;; a helper the local holds whose body calls it is refused too
+(ask "((fn [L] (at (select {r: ((fn [x] ((fn [w] (L w)) x)) v) from: t by: g}) 'r)) (fn [z] (.sys.exec \"touch rf_test_lhl2767/ran\") z))") -- 'access
+(.sys.exec "test ! -e rf_test_lhl2767/ran") -- 0
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop rf_test_lhl2767/s") -- 0
+(.sys.exec "rm -rf rf_test_lhl2767; true") -- 0

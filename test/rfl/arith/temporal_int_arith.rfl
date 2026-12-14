@@ -245,7 +245,7 @@
 (try (at (select {r: (+ d 1) s: (+ r 1) from: A}) 's) (fn [e] (at e 'msg))) -- [2024.01.03 2024.01.04 0Nd 0Nd 2024.01.07]
 (try (at (select {r: (+ t 1) s: (lag r) from: A}) 's) (fn [e] (at e 'msg))) -- "lag expects a vector input, got time"
 (try (at (select {r: (sums (+ t 1)) from: A}) 'r) (fn [e] (at e 'msg))) -- "sums expects a vector input, got time"
-(try (at (select {r: (substr s 1 (+ d 1)) from: A}) 'r) (fn [e] (at e 'msg))) -- "substr: length must be an integer atom or I64/I32 vector"
+(try (at (select {r: (substr s 1 (+ d 1)) from: A}) 'r) (fn [e] (at e 'msg))) -- "substr: length must be a number atom or an I64, I32 or F64 vector"
 (try (at (select {r: (replace s "a" (+ d 1)) from: A}) 'r) (fn [e] (at e 'msg))) -- "replace: to must be string or symbol atom"
 
 ;; a computed integer operand that wraps onto its own sentinel is a null for

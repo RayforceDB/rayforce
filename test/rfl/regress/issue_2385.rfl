@@ -1,0 +1,42 @@
+;; #2385: a scope push past the evaluator's scopes raises limit, saying the
+;; scopes ran out, not oom: memory is not short.  Depths short of the
+;; scopes answer as before.
+(set T (table [x] (list [3 1 4 1])))
+(set h (fn [x] 1 (+ 2 (sum x))))
+(set msg (fn [e] (at e 'msg)))
+
+;; a query output that calls a closure, short of the scopes and past them
+(at (select {r: (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (h x))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) from: T}) 'r) -- [11]
+(select {r: (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (h x)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) from: T}) !- limit
+(try (select {r: (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (h x)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) from: T}) msg) -- "scopes: nested deeper than 64"
+(select {r: (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (reverse x))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) from: T}) !- limit
+;; an update, a select by: and a select where:
+(update {r: (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (h x)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) from: T}) !- limit
+(select {r: (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (h x)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) from: T by: x}) !- limit
+(select {r: (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (h x)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) from: T where: (> x 1)}) !- limit
+;; the planner opens no scope for a sum
+(at (select {r: (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (sum x))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) from: T}) 'r) -- [9]
+;; no query
+(do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (h [3 1 4 1]))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) -- 11
+(do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (h [3 1 4 1]))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) !- limit
+
+;; a query whose fallback pushes a scope of its own, at the depths around the
+;; last scope: the same answer and the outer let, or limit; never a binding
+;; lost (name) or oom
+(set rep (fn [s n] (fold concat (take (list s) n))))
+(set deep (fn [n q] (try (eval (parse (format "(do (let a 7) (list %%% a))" (rep "(do " n) q (rep ")" n)))) (fn [e] (at e 'code)))))
+(set sweep (fn [q] (let want (list (eval (parse q)) 7)) (distinct (map (fn [n] (let r (deep n q)) (if (identical r 'limit) 'limit (if (identical r want) 'same r))) (+ 50 (til 20))))))
+(set U (table [x] (list [3 1 4 1])))
+;; update where: the planner declines
+(sweep "(update {r: (+ x 1) from: U where: (like (as 'STR x) \"1\")})") -- ['same 'limit]
+;; delete where: the planner declines
+(sweep "(delete {from: U where: (like (as 'STR x) \"1\")})") -- ['same 'limit]
+;; an update output the planner declines, with and without where:
+(sweep "(update {r: (like (as 'STR x) \"1\") from: U})") -- ['same 'limit]
+(sweep "(update {r: (like (as 'STR x) \"1\") from: U where: (> x 1)})") -- ['same 'limit]
+;; a by: the evaluator computes, named and not
+(sweep "(select {r: (sum x) from: U by: (like (as 'STR x) \"1\")})") -- ['same 'limit]
+(sweep "(select {r: (sum x) from: U by: {g: (like (as 'STR x) \"1\")}})") -- ['same 'limit]
+;; a computed group key, over rows and over none
+(sweep "(select {r: (sum x) from: U by: (xbar 2 x)})") -- ['same 'limit]
+(sweep "(select {r: (sum x) from: U where: (> x 9) by: (xbar 2 x)})") -- ['same 'limit]

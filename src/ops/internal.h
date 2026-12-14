@@ -78,6 +78,21 @@ int64_t ray_group_test_radix_bufs_forced(void);   /* times it forced the fallbac
  * whether it was reached. */
 void ray_select_keys_alloc_fail_for_test(int64_t nth);
 bool ray_select_keys_alloc_fail_fired_for_test(void);
+/* Test seam (query.c): the selects over no rows that raised the error of
+ * their run over rows of zeros (#2052). */
+extern int64_t ray_select_norows_raised_for_test;
+extern int64_t ray_select_norows_syms_for_test;   /* symbols those runs added */
+extern int64_t ray_select_norows_runs_for_test;   /* the runs over rows made */
+/* Test seam (query.c): how many names the planner may still make on this
+ * thread; the next one fails at 0.  Below 0: no limit.  And the names
+ * refused: past 100,000 the process stops, so a search that does not end
+ * at a refusal fails its test at once. */
+extern _Thread_local int64_t ray_plan_names_left_for_test;
+extern _Thread_local int64_t ray_plan_names_refused_for_test;
+/* Test seam (query.c): the where: masks evaluated to tell whether a
+ * percentile or quantile of a membership under by: has rows to read. */
+extern int64_t ray_in_by_where_runs_for_test;
+extern int64_t ray_in_by_where_rows_for_test;   /* the rows those masks read */
 #endif
 
 /* Test seam (DEBUG): a holistic aggregate's per-group buffers fail their
@@ -111,6 +126,18 @@ void ray_test_cancel_at_poll(uint32_t nth);
 static inline bool ray_cancel_poll(void) { return ray_interrupted(); }
 #endif
 
+/* A float start or length of substr as the integer it is read as: false
+ * for NaN, which is a null.  A float beyond the int64 range is the largest
+ * or the most negative non-null integer, as that integer start or length
+ * answers, so the conversion is defined and `start - 1` cannot overflow. */
+static inline bool substr_f64_count(double d, int64_t* out) {
+    if (d != d) return false;
+    if (d >= 9223372036854775807.0) *out = INT64_MAX;          /* 2^63 and up */
+    else if (d <= -9223372036854775807.0) *out = -INT64_MAX;   /* -2^63 and down */
+    else *out = (int64_t)d;
+    return true;
+}
+
 /* Shared strict parser for launcher flags and .sys.args.  When core_count is
  * true, values are limited to the heap registry's total worker capacity. */
 int parse_sys_int_arg(const char* s, bool nonnegative, bool core_count,
@@ -125,6 +152,7 @@ void ray_group_dag_probe_fail_set_for_test(int invocation);
 /* True if every leaf is constant or reduced to a scalar. */
 bool op_tree_is_scalar(ray_graph_t* g, uint32_t id);
 bool op_tree_is_atom(ray_graph_t* g, uint32_t id);
+bool op_tree_is_const_atom(ray_graph_t* g, uint32_t id);
 
 /* Borrow only while the symbol table stays read-only through the dispatch
  * barrier. Workers compare or copy source-domain codes without interning.
@@ -406,6 +434,10 @@ static inline ray_t* col_vec_new(const ray_t* src, int64_t cap) {
 
 /* Propagate str_pool from source to gathered result.
  * Source may be a slice — resolve to owner's pool. */
+/* The views of column cells map and its kin hand to their function
+ * (collection.c, #2031): the per-row pass drops the free ones as it ends. */
+void ray_iter_views_drop(void);
+
 static inline void col_propagate_str_pool(ray_t* dst, const ray_t* src) {
     if (src->type != RAY_STR || dst->type != RAY_STR) return;
     const ray_t* owner = (src->attrs & RAY_ATTR_SLICE) ? src->slice_parent : src;
@@ -537,12 +569,15 @@ static inline void parted_fill_nulls(ray_t* flat, int64_t off, int64_t n) {
 }
 
 /* Gather from a parted column using global row indices (sorted ascending).
- * Walks match_idx with an advancing segment cursor — O(count + n_segs). */
-static inline void parted_gather_col(ray_t* parted_col, const int64_t* match_idx,
+ * Walks match_idx with an advancing segment cursor — O(count + n_segs).
+ * Polls for a cancel once per RAY_CANCEL_ROWS rows: false when one
+ * stopped it, dst_col's cells then not all written (the caller releases
+ * it and answers the cancel). */
+static inline bool parted_gather_col(ray_t* parted_col, const int64_t* match_idx,
                                      int64_t count, ray_t* dst_col,
                                      const int64_t* cnt, int64_t ncnt) {
     int64_t n_segs = parted_col->len;
-    if (n_segs == 0) return;  /* zero-length VLA is UB in C17 */
+    if (n_segs == 0) return true;  /* zero-length VLA is UB in C17 */
     ray_t** segs = (ray_t**)ray_data(parted_col);
     int8_t base = (int8_t)RAY_PARTED_BASETYPE(parted_col->type);
     /* Output width is fixed by dst_col (callers allocate it at the max
@@ -563,20 +598,25 @@ static inline void parted_gather_col(ray_t* parted_col, const int64_t* match_idx
 
     /* Walk match_idx (sorted ascending) with advancing segment cursor */
     int64_t seg = 0;
-    for (int64_t i = 0; i < count; i++) {
-        int64_t row = match_idx[i];
-        while (seg < n_segs - 1 && row >= seg_ends[seg]) seg++;
-        if (!segs[seg]) {
-            parted_fill_nulls(dst_col, i, 1);   /* a missing segment's row */
-            continue;
+    for (int64_t b = 0; b < count; b += RAY_CANCEL_ROWS) {
+        if (ray_cancel_poll()) return false;
+        int64_t e = count - b > RAY_CANCEL_ROWS ? b + RAY_CANCEL_ROWS : count;
+        for (int64_t i = b; i < e; i++) {
+            int64_t row = match_idx[i];
+            while (seg < n_segs - 1 && row >= seg_ends[seg]) seg++;
+            if (!segs[seg]) {
+                parted_fill_nulls(dst_col, i, 1);   /* a missing segment's row */
+                continue;
+            }
+            int64_t seg_start = (seg > 0) ? seg_ends[seg - 1] : 0;
+            int64_t local_row = row - seg_start;
+            parted_copy_cells(dst, base, out_attrs, i, segs[seg], local_row, 1);
+            if (ray_vec_may_have_nulls(segs[seg]) &&
+                ray_vec_is_null(segs[seg], local_row))
+                ray_vec_set_null(dst_col, i, true);
         }
-        int64_t seg_start = (seg > 0) ? seg_ends[seg - 1] : 0;
-        int64_t local_row = row - seg_start;
-        parted_copy_cells(dst, base, out_attrs, i, segs[seg], local_row, 1);
-        if (ray_vec_may_have_nulls(segs[seg]) &&
-            ray_vec_is_null(segs[seg], local_row))
-            ray_vec_set_null(dst_col, i, true);
     }
+    return true;
 }
 
 /* Append one string element from a parted segment, preserving nulls. */
@@ -597,7 +637,8 @@ static inline ray_t* parted_str_append_elem(ray_t* out, ray_t* seg,
 
 /* Deep-copy gather from parted RAY_STR segments by row index.
  * Resolves each string from its source segment's pool and appends
- * into the output vector's own pool. Safe for multi-pool segments. */
+ * into the output vector's own pool. Safe for multi-pool segments.
+ * Polls for a cancel once per RAY_CANCEL_ROWS rows and answers it. */
 static inline ray_t* parted_gather_str_rows_c(ray_t** segs, int64_t n_segs,
                                               const int64_t* row_indices,
                                               int64_t count,
@@ -622,6 +663,11 @@ static inline ray_t* parted_gather_str_rows_c(ray_t** segs, int64_t n_segs,
 
     int64_t seg = 0;
     for (int64_t i = 0; i < count; i++) {
+        if (i % RAY_CANCEL_ROWS == 0 && ray_cancel_poll()) {
+            ray_release(out);
+            if (ends_hdr) scratch_free(ends_hdr);
+            return ray_error("cancel", "interrupted");
+        }
         int64_t row = row_indices[i];
         while (seg < n_segs - 1 && row >= seg_ends[seg]) seg++;
         if (!segs[seg]) {
@@ -647,6 +693,37 @@ static inline ray_t* parted_gather_str_rows(ray_t** segs, int64_t n_segs,
     return parted_gather_str_rows_c(segs, n_segs, row_indices, count, NULL, 0);
 }
 
+/* Rows [from, to) of parted RAY_STR segment s appended to out; a NULL
+ * segment's rows are null strings.  Polls for a cancel once per
+ * RAY_CANCEL_ROWS rows (#1747): on a cancel out is released and the answer
+ * is `cancel`. */
+static inline ray_t* parted_str_append_rows(ray_t* out, ray_t** segs, int64_t s,
+                                            int64_t from, int64_t to) {
+    bool none = !segs[s] || RAY_IS_ERR(segs[s]);
+    const char* pool_base = !none && segs[s]->str_pool
+                          ? (const char*)ray_data(segs[s]->str_pool) : NULL;
+    for (int64_t b = from; b < to; b += RAY_CANCEL_ROWS) {
+        if (ray_cancel_poll()) {
+            ray_release(out);
+            return ray_error("cancel", "interrupted");
+        }
+        int64_t e = to - b > RAY_CANCEL_ROWS ? b + RAY_CANCEL_ROWS : to;
+        if (none) {
+            for (int64_t i = b; i < e; i++) {
+                out = ray_str_vec_append(out, "", 0);
+                if (RAY_IS_ERR(out)) return out;
+                ray_vec_set_null(out, out->len - 1, true);
+            }
+        } else {
+            for (int64_t i = b; i < e; i++) {
+                out = parted_str_append_elem(out, segs[s], i, pool_base);
+                if (RAY_IS_ERR(out)) return out;
+            }
+        }
+    }
+    return out;
+}
+
 /* First n rows from parted RAY_STR segments; a NULL segment's rows (its
  * partition count) are null strings. */
 static inline ray_t* parted_head_str_c(ray_t** segs, int64_t n_segs, int64_t n,
@@ -657,20 +734,8 @@ static inline ray_t* parted_head_str_c(ray_t** segs, int64_t n_segs, int64_t n,
     for (int64_t s = 0; s < n_segs && remaining > 0; s++) {
         int64_t seg_len = parted_seg_rows(segs, s, cnt, ncnt);
         int64_t take = seg_len < remaining ? seg_len : remaining;
-        if (!segs[s] || RAY_IS_ERR(segs[s])) {
-            for (int64_t i = 0; i < take; i++) {
-                out = ray_str_vec_append(out, "", 0);
-                if (RAY_IS_ERR(out)) return out;
-                ray_vec_set_null(out, out->len - 1, true);
-            }
-        } else {
-            const char* pool_base = segs[s]->str_pool
-                                  ? (const char*)ray_data(segs[s]->str_pool) : NULL;
-            for (int64_t i = 0; i < take; i++) {
-                out = parted_str_append_elem(out, segs[s], i, pool_base);
-                if (RAY_IS_ERR(out)) return out;
-            }
-        }
+        out = parted_str_append_rows(out, segs, s, 0, take);
+        if (RAY_IS_ERR(out)) return out;
         remaining -= take;
     }
     return out;
@@ -695,20 +760,8 @@ static inline ray_t* parted_tail_str_c(ray_t** segs, int64_t n_segs, int64_t n,
         int64_t seg_start = 0;
         if (skipped + seg_len <= skip) { skipped += seg_len; continue; }
         if (skipped < skip) { seg_start = skip - skipped; skipped = skip; }
-        if (!segs[s] || RAY_IS_ERR(segs[s])) {
-            for (int64_t i = seg_start; i < seg_len; i++) {
-                out = ray_str_vec_append(out, "", 0);
-                if (RAY_IS_ERR(out)) return out;
-                ray_vec_set_null(out, out->len - 1, true);
-            }
-        } else {
-            const char* pool_base = segs[s]->str_pool
-                                  ? (const char*)ray_data(segs[s]->str_pool) : NULL;
-            for (int64_t i = seg_start; i < seg_len; i++) {
-                out = parted_str_append_elem(out, segs[s], i, pool_base);
-                if (RAY_IS_ERR(out)) return out;
-            }
-        }
+        out = parted_str_append_rows(out, segs, s, seg_start, seg_len);
+        if (RAY_IS_ERR(out)) return out;
         skipped += seg_len;
     }
     return out;
@@ -730,10 +783,17 @@ static inline ray_t* parted_flatten_str_append_c(ray_t** segs, int64_t n_segs,
     for (int64_t s = 0; s < n_segs; s++) {
         if (!segs[s] || RAY_IS_ERR(segs[s])) {
             int64_t n = parted_seg_rows(segs, s, cnt, ncnt);
-            for (int64_t i = 0; i < n; i++) {
-                out = ray_str_vec_append(out, "", 0);
-                if (RAY_IS_ERR(out)) return out;
-                ray_vec_set_null(out, out->len - 1, true);
+            for (int64_t b = 0; b < n; b += RAY_CANCEL_ROWS) {
+                if (ray_cancel_poll()) {
+                    ray_release(out);
+                    return ray_error("cancel", "interrupted");
+                }
+                int64_t e = n - b > RAY_CANCEL_ROWS ? b + RAY_CANCEL_ROWS : n;
+                for (int64_t i = b; i < e; i++) {
+                    out = ray_str_vec_append(out, "", 0);
+                    if (RAY_IS_ERR(out)) return out;
+                    ray_vec_set_null(out, out->len - 1, true);
+                }
             }
             continue;
         }
@@ -843,6 +903,46 @@ static inline ray_t* parted_flatten_str(ray_t** segs, int64_t n_segs, int64_t to
  * on release (issue #355).  NULL segments contribute zero rows, matching
  * parted_gather_col's row numbering. */
 
+/* Rows [from, to) of parted RAY_LIST segment s shared (retained) into
+ * dst from *pos on; a NULL segment's rows are the null object.  Polls for a
+ * cancel once per RAY_CANCEL_ROWS rows (#1747): false when one stopped it,
+ * *pos then counting the cells retained so far. */
+static inline bool parted_list_share_rows(ray_t** dst, int64_t* pos, ray_t** segs,
+                                          int64_t s, int64_t from, int64_t to) {
+    bool none = !segs[s] || RAY_IS_ERR(segs[s]);
+    ray_t** src = none ? NULL : (ray_t**)ray_data(segs[s]);
+    int64_t p = *pos;
+    for (int64_t b = from; b < to; b += RAY_CANCEL_ROWS) {
+        if (ray_cancel_poll()) { *pos = p; return false; }
+        int64_t e = to - b > RAY_CANCEL_ROWS ? b + RAY_CANCEL_ROWS : to;
+        if (none) {
+            for (int64_t i = b; i < e; i++) {
+                ray_retain(RAY_NULL_OBJ);
+                dst[p++] = RAY_NULL_OBJ;
+            }
+        } else {
+            /* Each retain writes the cell's header, a miss per cell when
+             * the cells are cold: ask for the header 16 cells ahead. */
+            for (int64_t i = b; i < e; i++) {
+                if (i + 16 < e && src[i + 16]) __builtin_prefetch(src[i + 16]);
+                ray_t* x = src[i];
+                if (x) ray_retain(x);
+                dst[p++] = x;
+            }
+        }
+    }
+    *pos = p;
+    return true;
+}
+
+/* A LIST copy a cancel stopped: its pos cells retained so far released
+ * with it, and the answer `cancel`. */
+static inline ray_t* parted_list_cancelled(ray_t* out, int64_t pos) {
+    out->len = pos;
+    ray_release(out);
+    return ray_error("cancel", "interrupted");
+}
+
 /* Flatten all rows from parted RAY_LIST segments; a NULL segment yields its
  * partition's rows as the null object. */
 static inline ray_t* parted_flatten_list_c(ray_t** segs, int64_t n_segs,
@@ -854,20 +954,11 @@ static inline ray_t* parted_flatten_list_c(ray_t** segs, int64_t n_segs,
     ray_t** dst = (ray_t**)ray_data(out);
     int64_t pos = 0;
     for (int64_t s = 0; s < n_segs; s++) {
-        if (!segs[s] || RAY_IS_ERR(segs[s])) {
-            int64_t n = parted_seg_rows(segs, s, cnt, ncnt);
-            for (int64_t i = 0; i < n && pos < total; i++) {
-                ray_retain(RAY_NULL_OBJ);
-                dst[pos++] = RAY_NULL_OBJ;
-            }
-            continue;
-        }
-        ray_t** src = (ray_t**)ray_data(segs[s]);
-        for (int64_t i = 0; i < segs[s]->len && pos < total; i++) {
-            ray_t* e = src[i];
-            if (e) ray_retain(e);
-            dst[pos++] = e;
-        }
+        int64_t n = !segs[s] || RAY_IS_ERR(segs[s]) ? parted_seg_rows(segs, s, cnt, ncnt)
+                                                    : segs[s]->len;
+        if (n > total - pos) n = total - pos;
+        if (!parted_list_share_rows(dst, &pos, segs, s, 0, n))
+            return parted_list_cancelled(out, pos);
     }
     out->len = pos;
     return out;
@@ -889,20 +980,10 @@ static inline ray_t* parted_head_list_c(ray_t** segs, int64_t n_segs, int64_t n,
     ray_t** dst = (ray_t**)ray_data(out);
     int64_t pos = 0;
     for (int64_t s = 0; s < n_segs && pos < n; s++) {
-        int64_t seg_len = parted_seg_rows(segs, s, cnt, ncnt);
-        if (!segs[s] || RAY_IS_ERR(segs[s])) {
-            for (int64_t i = 0; i < seg_len && pos < n; i++) {
-                ray_retain(RAY_NULL_OBJ);
-                dst[pos++] = RAY_NULL_OBJ;
-            }
-            continue;
-        }
-        ray_t** src = (ray_t**)ray_data(segs[s]);
-        for (int64_t i = 0; i < seg_len && pos < n; i++) {
-            ray_t* e = src[i];
-            if (e) ray_retain(e);
-            dst[pos++] = e;
-        }
+        int64_t take = parted_seg_rows(segs, s, cnt, ncnt);
+        if (take > n - pos) take = n - pos;
+        if (!parted_list_share_rows(dst, &pos, segs, s, 0, take))
+            return parted_list_cancelled(out, pos);
     }
     out->len = pos;
     return out;
@@ -928,19 +1009,9 @@ static inline ray_t* parted_tail_list_c(ray_t** segs, int64_t n_segs, int64_t n,
         int64_t seg_start = 0;
         if (skipped + seg_len <= skip) { skipped += seg_len; continue; }
         if (skipped < skip) { seg_start = skip - skipped; skipped = skip; }
-        if (!segs[s] || RAY_IS_ERR(segs[s])) {
-            for (int64_t i = seg_start; i < seg_len && pos < n; i++) {
-                ray_retain(RAY_NULL_OBJ);
-                dst[pos++] = RAY_NULL_OBJ;
-            }
-        } else {
-            ray_t** src = (ray_t**)ray_data(segs[s]);
-            for (int64_t i = seg_start; i < seg_len && pos < n; i++) {
-                ray_t* e = src[i];
-                if (e) ray_retain(e);
-                dst[pos++] = e;
-            }
-        }
+        int64_t seg_end = seg_len - seg_start > n - pos ? seg_start + (n - pos) : seg_len;
+        if (!parted_list_share_rows(dst, &pos, segs, s, seg_start, seg_end))
+            return parted_list_cancelled(out, pos);
         skipped += seg_len;
     }
     out->len = pos;
@@ -951,7 +1022,8 @@ static inline ray_t* parted_tail_list(ray_t** segs, int64_t n_segs, int64_t n) {
 }
 
 /* Gather rows (global row indices, sorted ascending) from parted RAY_LIST
- * segments — LIST counterpart of parted_gather_str_rows. */
+ * segments — LIST counterpart of parted_gather_str_rows.  Polls for a
+ * cancel once per RAY_CANCEL_ROWS rows and answers it. */
 static inline ray_t* parted_gather_list_rows_c(ray_t** segs, int64_t n_segs,
                                                const int64_t* idx, int64_t count,
                                                const int64_t* cnt, int64_t ncnt) {
@@ -962,6 +1034,11 @@ static inline ray_t* parted_gather_list_rows_c(ray_t** segs, int64_t n_segs,
     int64_t seg_start = 0;
     int64_t seg_end = n_segs > 0 ? parted_seg_rows(segs, 0, cnt, ncnt) : 0;
     for (int64_t j = 0; j < count; j++) {
+        if (j % RAY_CANCEL_ROWS == 0 && ray_cancel_poll()) {
+            out->len = j;   /* the cells retained so far */
+            ray_release(out);
+            return ray_error("cancel", "interrupted");
+        }
         int64_t r = idx[j];
         while (seg < n_segs - 1 && r >= seg_end) {
             seg_start = seg_end;
@@ -988,7 +1065,8 @@ static inline ray_t* parted_gather_list_rows(ray_t** segs, int64_t n_segs,
 
 /* Filter parted RAY_LIST segments by a boolean predicate over the column's
  * global rows; a NULL segment spans its partition's rows, which pass as
- * the null object. */
+ * the null object.  Polls for a cancel once per RAY_CANCEL_ROWS rows of a
+ * segment and answers it. */
 static inline ray_t* parted_filter_list_c(ray_t** segs, int64_t n_segs,
                                           const uint8_t* pred, int64_t pass_count,
                                           const int64_t* cnt, int64_t ncnt) {
@@ -1000,6 +1078,7 @@ static inline ray_t* parted_filter_list_c(ray_t** segs, int64_t n_segs,
         int64_t seg_len = parted_seg_rows(segs, s, cnt, ncnt);
         if (!segs[s] || RAY_IS_ERR(segs[s])) {
             for (int64_t i = 0; i < seg_len && pos < pass_count; i++) {
+                if (i % RAY_CANCEL_ROWS == 0 && ray_cancel_poll()) goto cancelled;
                 if (!pred[off + i]) continue;
                 ray_retain(RAY_NULL_OBJ);
                 dst[pos++] = RAY_NULL_OBJ;
@@ -1009,6 +1088,7 @@ static inline ray_t* parted_filter_list_c(ray_t** segs, int64_t n_segs,
         }
         ray_t** src = (ray_t**)ray_data(segs[s]);
         for (int64_t i = 0; i < seg_len; i++) {
+            if (i % RAY_CANCEL_ROWS == 0 && ray_cancel_poll()) goto cancelled;
             if (!pred[off + i]) continue;
             if (pos >= pass_count) break;
             ray_t* e = src[i];
@@ -1019,6 +1099,10 @@ static inline ray_t* parted_filter_list_c(ray_t** segs, int64_t n_segs,
     }
     out->len = pos;
     return out;
+cancelled:
+    out->len = pos;   /* the cells retained so far */
+    ray_release(out);
+    return ray_error("cancel", "interrupted");
 }
 static inline ray_t* parted_filter_list(ray_t** segs, int64_t n_segs,
                                         const uint8_t* pred, int64_t pass_count) {
@@ -1072,7 +1156,7 @@ static inline bool pool_cancelled(ray_pool_t* pool) {
 ray_op_ext_t* graph_alloc_ext_node_ex(ray_graph_t* g, size_t extra);
 
 /* Allocate a plain 32-byte node, growing g->nodes if needed.  Defined in
- * graph.c.  Shared with opt.c (no second copy of the realloc logic). */
+ * graph.c.  Shared with opt.c (no second copy of the growth logic). */
 ray_op_t* graph_alloc_node(ray_graph_t* g);
 
 /* Compile a Rayfall AST sub-expression to a DAG node.  Defined in
@@ -1096,6 +1180,7 @@ ray_t* query_cd_gate_where_rows(ray_t* tbl, ray_t* where_expr, int64_t n_table,
 #define EXT_TRAIL(ext) ((char*)((ext) + 1))
 
 static inline ray_op_ext_t* find_ext(ray_graph_t* g, uint32_t node_id) {
+    if (RAY_UNLIKELY(g->ext_count > RAY_EXT_FEW)) return ray_graph_ext_many(g, node_id);
     for (uint32_t i = 0; i < g->ext_count; i++) {
         if (g->ext_nodes[i] && g->ext_nodes[i]->base.id == node_id)
             return g->ext_nodes[i];
@@ -1104,9 +1189,8 @@ static inline ray_op_ext_t* find_ext(ray_graph_t* g, uint32_t node_id) {
 }
 
 /* Resolve a node id to its ray_op_t* in g->nodes.  Returns NULL for the
- * RAY_OP_NONE sentinel.  Node ids are stable indices, so the returned
- * pointer is only valid until the next g->nodes realloc — never store it
- * across a node allocation; re-resolve from the id instead. */
+ * RAY_OP_NONE sentinel.  The array grows in place, so the
+ * pointer is good as long as the graph (#2269). */
 static inline ray_op_t* op_node(ray_graph_t* g, uint32_t id) {
     return id == RAY_OP_NONE ? NULL : &g->nodes[id];
 }
@@ -1742,8 +1826,13 @@ void ray_query_test_cd_firstn_set_max(int64_t cap);
 /* query.c test hook: selects whose parted source was pruned before fetch,
  * and the partitions they dropped, since process start. */
 void ray_query_test_part_prune(uint64_t* runs, uint64_t* pruned_parts);
+/* query.c test hook: the plan's oom flag on this thread, clear between
+ * queries (#2330). */
+bool ray_query_test_plan_oom(void);
 /* Expressions a grouped select evaluated once per group (#1729; debug). */
 uint64_t ray_query_test_group_evals(void);
+/* outputs read as a row-aligned membership column, debug builds (#2704) */
+uint64_t ray_query_test_members_aligned(void);
 /* query.c test hook: rows of data[0, n) of `type` (BOOL, U8, I16, I32,
  * I64, DATE, TIME, TIMESTAMP) for which `x op rhs` holds, op 1..6 = == !=
  * < <= > >=; ref: through the reference widening compare instead of the
@@ -1994,6 +2083,41 @@ ray_t* ray_count_distinct_per_group(ray_t* src, const int64_t* row_gid,
  * null, errors pass through).  See agg.c. */
 ray_t* ray_timespan_of_f64_atom(ray_t* r);
 ray_t* ray_timespan_of_f64_vec(ray_t* col);
+/* The type a time-series op's run gives on a flat vector of type `t`, or 0
+ * when the run refuses `t` or `opcode` is not one of them (collection.c). */
+int8_t ray_ts_result_type(uint16_t opcode, int8_t t);
+/* ray_ts_result_type for opcode OP_LAG .. OP_MDEV and t > 0, remembered:
+ * entry [opcode - OP_LAG][t] is filled from ray_ts_result_type the first
+ * time it is asked and read with one load after that.  0 is "not asked
+ * yet" or a refusal, which ask ray_ts_result_type again (collection.c). */
+extern uint8_t g_ts_result_memo[OP_MDEV - OP_LAG + 1][128];
+static inline __attribute__((always_inline)) int8_t ray_ts_result_type_memo(uint16_t opcode, int8_t t) {
+    uint8_t* e = &g_ts_result_memo[opcode - OP_LAG][(uint8_t)t & 127];
+    int8_t r = (int8_t)__atomic_load_n(e, __ATOMIC_RELAXED);
+    if (__builtin_expect(r != 0, 1)) return r;
+    r = ray_ts_result_type(opcode, t);
+    if (r > 0) __atomic_store_n(e, (uint8_t)r, __ATOMIC_RELAXED);
+    return r;
+}
+/* The element type a node's value has when it runs, known without running
+ * it (#2064).  Meaningful only while the node has OP_FLAG_RUN_TYPE: pad[0]
+ * means other things on other nodes (an OP_SCAN keeps its table there).
+ * Set with ray_op_note_run_type on: a time-series step ray_lazy_append adds
+ * over a value of known type, and the OP_CONST vector a shared value
+ * settles to (> 0: the type); and the step a time-series builtin's call
+ * starts over a vector (< 0: minus the vector's type, the step's input,
+ * from which ray_lazy_append works out the step's type when it extends
+ * it). */
+#define OP_RUN_TYPE(op) (*(int8_t*)&(op)->pad[0])
+static inline void ray_op_note_run_type(ray_op_t* op, int8_t t) {
+    OP_RUN_TYPE(op) = t;
+    op->flags |= OP_FLAG_RUN_TYPE;
+}
+/* The error a time-series op's run raises on a flat vector of type `t`,
+ * or NULL when it accepts `t` (collection.c). */
+ray_t* ray_ts_input_error(uint16_t opcode, int8_t t);
+/* The error sum, avg and prod raise on element type `t`, or NULL (agg.c). */
+ray_t* agg_input_error(uint16_t op, int8_t t);
 
 /* Parallel exact median per group via ray_pool_dispatch_n.  idx_buf is
  * the group-contiguous row-index layout produced by the upstream
@@ -2136,6 +2260,12 @@ bool dag_can_stream(ray_graph_t* g, ray_op_t* root);
  * Read-only and bounded; false declines a rewrite, not the language program.
  * This does not prove structural-domain or exception-order equivalence. */
 bool ray_expr_subset_invariant(ray_graph_t* g, uint32_t root_id);
+/* Is node `op` one value per row of the query's table, row for row: a scan
+ * of the default table, or element-wise, running or `if` nodes over one?
+ * A reduction of the rows, a constant, and anything unclassified is not.
+ * Defined in exec.c; the set of an in / not-in under a where: (exec.c) and
+ * a parted keyless aggregate of one (group.c) ask it. */
+bool ray_op_rows_aligned(ray_graph_t* g, ray_op_t* op);
 /* Does node `id` read the default table's rows, through filters, aliases
  * and materializations only?  Defined in opt.c; the correspondence
  * ray_expr_subset_invariant leaves to its caller. */
@@ -2154,6 +2284,8 @@ bool ray_group_expr_rowlocal_ok(ray_graph_t* g, uint32_t root_id);
  * per-column concat; vectors: direct concat).  Returns an OWNED result.
  * Defined in exec.c; consumed by the streaming parted asof path in query.c. */
 ray_t* ray_result_merge(ray_t* accum, ray_t* partial);
+/* The same over parts[0..n) in order, each part copied once (exec.c). */
+ray_t* ray_result_merge_n(ray_t* const* parts, int64_t n);
 
 /* Slice-group fusion probe (exec.c): arm g's slice-group hint instead of
  * executing the WHERE filter when its predicate is exactly in/eq on the
@@ -2677,9 +2809,33 @@ ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
 
 /* ── pivot_exec.c ── */
 ray_t* exec_if(ray_graph_t* g, ray_op_t* op);
+bool   ray_if_text_mix(ray_graph_t* g, ray_op_t* op);
 
 /* Is a descriptor view worth rebuilding over its own bytes (string.c)? */
 bool ray_str_view_should_compact(uint64_t pooled_bytes, int64_t pool_len);
+
+/* A yes/no walk over a plan that stops 64 levels down and visits a node the
+ * plan shares once.  `room` holds, per node walked to its end without a
+ * stop, 1 + the levels below it: met again further down it needs no second
+ * walk, only the same look at the depth.  It is made once the walk has made
+ * RAY_DAG_WALK_PLAIN visits, so a small plan allocates nothing; when it
+ * cannot be made the walk goes on as a plain one. */
+#define RAY_DAG_WALK_DEPTH 64
+#define RAY_DAG_WALK_PLAIN 64
+typedef struct {
+    uint8_t* room;
+    ray_t*   hdr;
+    uint32_t n;
+    uint32_t visits;
+} ray_dag_walk_t;
+
+static inline uint8_t* ray_dag_walk_room(ray_dag_walk_t* w, const ray_graph_t* g) {
+    if (w->visits <= RAY_DAG_WALK_PLAIN && ++w->visits > RAY_DAG_WALK_PLAIN) {
+        w->room = (uint8_t*)scratch_calloc(&w->hdr, g->node_count);
+        w->n = w->room ? g->node_count : 0;
+    }
+    return w->room;
+}
 
 /* Shared-node memo around a sub-evaluation over a swapped g->table
  * (exec.c): push sets the outer memo aside and arms one for the current
@@ -2690,6 +2846,18 @@ typedef struct {
     uint32_t  n;
     ray_t*    hdr;
     ray_t*    table;
+    /* its values kept with rows made from a stand-in, the stand-ins
+     * added before the sub-evaluation (#2268) */
+    struct ray_if_taint_s* taint;
+    ray_t*    taint_hdr;
+    uint32_t  nrec;
+    /* the values over no rows and the rows raised over (#2373), of the
+     * outer table's rows */
+    ray_t**   none_vals;
+    ray_t**   none_over;
+    const char** none_code;
+    char**    none_msg;
+    bool      try_outer;
 } ray_exec_memo_save_t;
 void ray_exec_memo_push(ray_graph_t* g, ray_op_t* root, ray_exec_memo_save_t* save);
 void ray_exec_memo_pop(ray_graph_t* g, const ray_exec_memo_save_t* save);

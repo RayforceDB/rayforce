@@ -1,0 +1,27 @@
+;; first or last of a list or enlist of one value written in place is that
+;; value: under by: it aggregates nothing of the group, at any depth, and
+;; answers as at one level (#2446).
+(set t (table [n k] (list [1 2 3] [1 1 2])))
+
+;; a running call, one level and nested
+(at (select {r: (first (list (sums n))) from: t by: k}) 'r) -- (list [1 3] [6])
+(at (select {r: (first (list (first (list (sums n))))) from: t by: k}) 'r) -- (list [1 3] [6])
+(at (select {r: (first (list (first (list (first (list (sums n))))))) from: t by: k}) 'r) -- (list [1 3] [6])
+(at (select {r: (last (list (last (enlist (sums n))))) from: t by: k}) 'r) -- (list [1 3] [6])
+(at (select {r: (first (enlist (first (list (deltas n))))) from: t by: k}) 'r) -- (at (select {r: (first (list (deltas n))) from: t by: k}) 'r)
+(at (select {r: (first (list (first (list (sums n))))) from: t by: k where: (> n 1)}) 'r) -- (at (select {r: (first (list (sums n))) from: t by: k where: (> n 1)}) 'r)
+(at (update {r: (first (list (first (list (sums n))))) from: t by: k}) 'r) -- (at (update {r: (first (list (sums n))) from: t by: k}) 'r)
+
+;; a column and an aggregate: each group's direct call
+(at (select {r: (first (list (first (list n)))) from: t by: k}) 'r) -- (list [1 2] [3])
+(at (select {r: (first (list (sum n))) from: t by: k}) 'r) -- [3 3]
+(at (select {r: (last (list (first (list (sum n))))) from: t by: k}) 'r) -- [3 3]
+(at (select {r: (first (list (count n))) from: t by: k where: (> n 1)}) 'r) -- [1 1]
+(at (update {r: (first (list (first (list (sum n))))) from: t by: k}) 'r) -- [3 3 3]
+
+;; an aggregate of an aggregate of the group is still refused
+(select {r: (sum (first (list (sum n)))) from: t by: k}) !- domain
+(select {r: (first (list (sum (sum n)))) from: t by: k}) !- domain
+(select {r: (count (first (list (count n)))) from: t by: k}) !- domain
+(select {r: (first (sums (first (list n)))) from: t by: k}) !- domain
+

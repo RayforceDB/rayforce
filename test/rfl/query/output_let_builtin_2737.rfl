@@ -1,0 +1,29 @@
+;; A let written inside an output's do that holds a builtin is that
+;; builtin's own name there, as a let around the select is (#2529): beside
+;; an aggregate and counted under where: the call is one value, as the own
+;; name written in its place, where it was read row by row (#2737).
+(set T (table [w x s] (list [1 2 3 1 2 3] [3 1 4 1 5 9] ['a 'b 'a 'c 'b 'a])))
+(at (select {o: (+ 1 2) n: (sum x) from: T}) 'o) -- [3]
+(at (select {o: (do (let L +) (L 1 2)) n: (sum x) from: T}) 'o) -- [3]
+(at (select {o: (do (let L neg) (L 3)) n: (sum x) from: T}) 'o) -- [-3]
+(at (select {o: (do (let L +) (count (L 1 2))) from: T where: (> w 1)}) 'o) -- [1]
+(at (select {o: (do (let L in) (L 1 [1 2])) n: (sum x) from: T}) 'o) -- [true]
+(at (select {o: (do (let L not-in) (L 1 [1 2])) n: (sum x) from: T}) 'o) -- [false]
+(at (select {o: (do (let L in) (count (L 1 [1 2]))) from: T where: (> w 1)}) 'o) -- [1]
+(at (select {o: (do (let L within) (L 2 (list 1 3))) n: (sum x) from: T}) 'o) -- [true]
+;; a call that reads the rows keeps reading them; alone it is one value a row
+(at (select {o: (do (let L +) (L x 1)) from: T}) 'o) -- [4 2 5 2 6 10]
+(at (select {o: (do (let L +) (L 1 2)) from: T}) 'o) -- [3 3 3 3 3 3]
+;; a let of anything else in an output keeps its answer
+(at (select {o: (do (let z 5) (+ x z)) n: (sum x) from: T}) 'o) -- [8 6 9 6 10 14]
+;; a column named like the own name: the query answers as on dev
+(set TP (table [w x +] (list [1 2 3] [3 1 4] [7 8 9])))
+(select {o: (do (let L +) (L 1 2)) n: (sum x) from: TP}) !- type
+;; in and not-in so bound that read a column answer as the own name too: a
+;; vector tested is the direct call, its length or domain error beside the
+;; rows, and an atom tested in a column beside an aggregate is one value
+(set TW (table [x w s] (list [1 2 3 1 2 3] [1 1 1 3 3 3] ['a 'b 'a 'c 'b 'a])))
+(at (select {o: (do (let L in) (L [1 3] w)) from: TW}) 'o) -- [true true]
+(select {o: (do (let L in) (L [1 3] w)) from: TW where: (> x 1)}) !- length
+(select {o: (do (let L not-in) (L [1 3] w)) v: x from: TW}) !- domain
+(at (select {o: (do (let L in) (L 'a s)) n: (sum x) from: TW}) 'o) -- [true]

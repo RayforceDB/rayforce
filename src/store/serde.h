@@ -97,6 +97,10 @@ int64_t ray_ser_raw(uint8_t* buf, ray_t* obj);
 /* Deserialize object from buffer. Returns reconstructed ray_t*.
  * *len is updated to reflect bytes consumed. */
 ray_t*  ray_de_raw(uint8_t* buf, int64_t* len);
+/* The dedupe scratch of decoding a sym vector of n cells: slot count and
+ * bytes, in 64 bits; false when the bytes exceed `limit` (SIZE_MAX for the
+ * target's own decode), so a 32-bit size never wraps (#2647). */
+bool    ray_serde_sym_scratch(uint64_t n, uint64_t limit, uint64_t* cap, uint64_t* bytes);
 
 /* Decode a raw payload using the record layout associated with its header.
  * Needed by journals, which may contain frames written before a wire-format
@@ -114,6 +118,9 @@ ray_t*  ray_de(ray_t* bytes);
  * object was simply not serializable. */
 const char* ray_serde_fail_code(void);
 void ray_serde_fail_clear(void);              /* call before ray_serde_size */
+/* That refusal as an error (its code and message), or NULL when the size
+ * pass left none. */
+ray_t* ray_serde_fail_error(void);
 
 /* True when obj, or anything the serializer would walk inside it (list
  * items, dict keys and values, table columns, ...), is a process-local

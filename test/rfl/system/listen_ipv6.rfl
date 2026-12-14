@@ -1,0 +1,24 @@
+;; @requires: posix  (the server is spawned and stopped through test/serve.sh)
+;; @requires: ipv6  (::1, the IPv6 loopback)
+;; A listener on an IPv6 address, "[V6]:PORT" in .sys.listen and in -p, and
+;; a client that reaches it with .ipc.open "[V6]:PORT".
+
+;; in this process: the kernel's port on ::1, reported with its address
+(set lid (.sys.listen "[::1]:0"))
+(set L (select {host: host port: port from: (.sys.listeners) where: (== id lid)}))
+(at L 'host)   -- ["::1"]
+(> (first (at L 'port)) 0) -- true
+;; the port is held on ::1: a second bind there fails
+(.sys.listen (format "[::1]:%" (first (at L 'port)))) !- io
+
+;; a server of its own on -p "[::1]:0" (serve.sh's handshake probe goes to
+;; 127.0.0.1, so it waits with --listen), and a client over IPv6
+(.sys.exec "rm -rf /tmp/rfl_listen6; test/serve.sh --listen /tmp/rfl_listen6 -p '[::1]:0'") -- 0
+(set port (as 'i64 (trim (read "/tmp/rfl_listen6/port"))))
+(.sys.exec "grep -q \"listening on \\[::1\\]:$(cat /tmp/rfl_listen6/port)\" /tmp/rfl_listen6/server.log") -- 0
+(set h (.ipc.open (format "[::1]:%" port)))
+(.ipc.send h "(+ 1 2)") -- 3
+(.ipc.send h "(at (.sys.listeners) 'host)") -- ["::1"]
+(.ipc.send h "(at (.sys.listeners) 'port)") -- (enlist port)
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop /tmp/rfl_listen6; rm -rf /tmp/rfl_listen6") -- 0

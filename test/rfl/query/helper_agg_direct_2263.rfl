@@ -1,0 +1,39 @@
+;; Under by:, an aggregate of a named helper with statements before a value
+;; that aggregates its parameter, (fn [x] 1 x (sum x)), answers each group's
+;; direct call, as a closure doing the same does (#2263): the group's value
+;; is not spread over the group's rows and aggregated again.  Without by:
+;; the helper's scalar still stands for every row (#1576), and a form the
+;; planner opens, written or a one-statement helper, still raises domain.
+(set t (table [g x] (list ['a 'a 'b 'a 'b 'b] [110 230 320 470 590 640])))
+(set h1 (fn [x] (sum x)))
+(set h2 (fn [x] 1 x (sum x)))
+(set hf (fn [x] 1 x (first x)))
+(set hq (fn [y] (let q (count y)) q))
+(set hk (fn [x] 1 x 7))
+(set C  ((fn [f] (fn [x] (f x))) sum))
+(set KN ((fn [n] (fn [x] (* n (sum x)))) 1))
+(set Nu ((fn [f] (fn [x] (sum x))) sum))
+
+;; the issue's rows: the helper answers as the closures and the direct call
+(at (select {r: (sum (h2 x)) from: t by: g}) 'r) -- [810 1550]
+(at (select {r: (sum (KN x)) from: t by: g}) 'r) -- [810 1550]
+(at (select {r: (sum (C x)) from: t by: g}) 'r) -- [810 1550]
+(sum (h2 [110 230 470])) -- 810
+(sum (h2 [320 590 640])) -- 1550
+(select {r: (sum (sum x)) from: t by: g}) !- domain
+(select {r: (sum (h1 x)) from: t by: g}) !- domain
+(select {r: (sum (Nu x)) from: t by: g}) !- domain
+
+;; under by: with where:, in update by:, beside an aggregate, other aggregates
+(at (select {r: (sum (h2 x)) from: t where: (> x 200) by: g}) 'r) -- [700 1550]
+(at (update {r: (sum (h2 x)) from: t by: g}) 'r) -- [810 810 1550 810 1550 1550]
+(at (select {r: (sum (h2 x)) b: (sum x) from: t by: g}) 'r) -- [810 1550]
+(at (select {r: (count (h2 x)) from: t by: g}) 'r) -- [1 1]
+(at (select {r: (sum (hf x)) from: t by: g}) 'r) -- [110 320]
+
+;; without by:, and other helpers, the scalar still spreads (#1576)
+(at (select {r: (sum (h2 x)) from: t}) 'r) -- [14160]
+(at (select {r: (sum (h2 x)) from: t where: (> x 200)}) 'r) -- [11250]
+(at (update {r: (sum (h2 x)) from: t}) 'r) -- [14160 14160 14160 14160 14160 14160]
+(at (select {r: (sum (hq x)) from: t by: g}) 'r) -- [9 9]
+(at (select {r: (sum (hk x)) from: t by: g}) 'r) -- [21 21]

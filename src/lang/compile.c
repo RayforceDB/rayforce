@@ -29,6 +29,7 @@
 #include "table/dict.h"  /* ray_dict_probe_sym_borrowed — captured heads */
 #include "core/block.h"  /* ray_block_size — a literal's weight */
 #include "core/platform.h"  /* ray_stack_short — the depth guard */
+#include "vec/vec.h"       /* ray_vec_append_raw_unmarked */
 #include <stdbool.h>
 #include <string.h>
 
@@ -53,6 +54,24 @@ typedef struct {
     struct { int64_t sym_id; int32_t slot; } locals[256];
     int32_t  n_locals;
     int32_t  n_fixed;    /* params: the slots that are always bound */
+    /* A nested `do` scopes its `let`s, as the tree walker's frame does
+     * (#2060): the locals from scope_base on are the innermost scoped
+     * `do`'s own, hidden (sym_id -1) when it ends.  loop_depth counts the
+     * loops around the code being compiled; tail_dos are the `do` forms in
+     * the lambda's tail position, compiled inline since nothing in the
+     * frame runs after them. */
+    int32_t  scope_base;
+    int32_t  loop_depth;
+    ray_t   *tail_dos[16];
+    int32_t  n_tail_dos;
+    int32_t  n_shadows;   /* `let`s that took a slot hiding an outer one */
+    int32_t  n_caps_end; /* a closure's captures: slots n_fixed to this */
+    uint64_t let_slots[4];   /* the slots a `let` wrote so far */
+    /* The spill slots of the scopes being compiled whose windows may bind
+     * a name (#2081), innermost last: the function's, then each `do`'s. */
+    int32_t  spill_slots[16];
+    int32_t  n_spill;
+    bool     spill_fn;   /* spill_slots[0] is the function's */
     bool     dynamic_globals;  /* a closure body: free names resolve at call
                                 * time (OP_RESOLVE), never a builtin baked at
                                 * compile time, since the template outlives
@@ -69,11 +88,28 @@ typedef struct {
                            * appended to the pool last (OP_IFTREE) */
     ray_t   *if_syms;     /* the locals vector the last site used: shared by the sites
                            * that see the same locals */
+    /* The calls whose head is a name: the call opcode's offset and the name,
+     * kept after the code in the bytecode block (ray_bc_head_name).  The
+     * first ones inline; more in heads_obj (I64 pairs). */
+    struct { int32_t ip; int64_t sym; } heads[16];
+    int32_t  n_heads;
+    ray_t   *heads_obj;
+    /* The calls eval or resolve may be reached through (any call of one
+     * argument or more whose head the compiler did not see is eval or
+     * resolve): the call opcode's offset and the window that call opens
+     * when it is one of them, kept after the call-head table
+     * (ray_bc_window, #2785).  I64 pairs. */
+    ray_t   *wins_obj;
+    ray_t   *win_syms;    /* the last such window, and its constant: shared */
+    int32_t  win_idx;     /* by the sites that see the same locals */
     ray_t   *deps;        /* when set (an I64 vector): every call head looked
                            * up at compile time and the builtin it named (0
                            * for anything else), the bindings the bytecode
                            * depends on (ray_compile_definition) */
 } compiler_t;
+
+/* One entry of the call-head table after the code: offset, then name. */
+#define BC_HEAD_SZ (sizeof(int32_t) + sizeof(int64_t))
 
 static void compile_expr(compiler_t *c, ray_t *ast);
 static bool compile_fn_template(compiler_t *c, ray_t *ast);
@@ -107,6 +143,68 @@ static void compiler_destroy(compiler_t *c) {
     if (c->cindex_obj) ray_release(c->cindex_obj);
     ray_release(c->code_obj);
     if (c->deps) { ray_release(c->deps); c->deps = NULL; }
+    if (c->heads_obj) ray_release(c->heads_obj);
+    if (c->wins_obj) ray_release(c->wins_obj);
+    if (c->win_syms) ray_release(c->win_syms);
+}
+
+/* A call whose head is a name: the name against the call opcode at ip, for
+ * the error when the name holds a symbol (#2012).  Optional, as the spans
+ * are: one that cannot be kept is dropped. */
+static void head_append(compiler_t *c, int32_t ip, int64_t sym) {
+    int32_t inl = (int32_t)(sizeof(c->heads) / sizeof(c->heads[0]));
+    if (c->n_heads < inl) {
+        c->heads[c->n_heads].ip = ip;
+        c->heads[c->n_heads].sym = sym;
+        c->n_heads++;
+        return;
+    }
+    if (!c->heads_obj) {
+        ray_t *v = ray_vec_new(RAY_I64, 0);
+        if (!v || RAY_IS_ERR(v)) { ray_error_free(v); return; }
+        c->heads_obj = v;
+    }
+    int64_t pair[2] = { (int64_t)ip, sym };
+    ray_t *nv = ray_vec_append_raw_unmarked(c->heads_obj, pair, 2);   /* an offset and a symbol id, never a sentinel */
+    if (!nv || RAY_IS_ERR(nv)) { ray_error_free(nv); return; }
+    c->heads_obj = nv;
+    c->n_heads++;
+}
+
+static int64_t window_sym(compiler_t *c, int32_t i);
+static int32_t window_len(compiler_t *c, int32_t nsyms);
+static int32_t add_constant(compiler_t *c, ray_t *val);
+/* The call opcode at ip may call eval or resolve through a name that holds
+ * it when the body runs (#2785): record the window of this frame's locals
+ * that call opens then, as eval by its own name opens it (OP_SCOPE_EVAL).
+ * Optional, as the spans are: one that cannot be kept is dropped, and the
+ * call then sees no local, as before. */
+static void win_append(compiler_t *c, int32_t ip) {
+    if (c->n_locals <= 0) return;   /* no local to bind */
+    int32_t nsyms = window_len(c, c->n_locals);
+    bool same = c->win_syms && c->win_syms->len == nsyms;
+    for (int32_t i = 0; same && i < nsyms; i++) same = ((int64_t*)ray_data(c->win_syms))[i] == window_sym(c, i);
+    if (!same) {
+        ray_t *syms = ray_alloc((size_t)(nsyms > 0 ? nsyms : 1) * sizeof(int64_t));
+        if (!syms || RAY_IS_ERR(syms)) { if (syms) ray_error_free(syms); return; }
+        syms->type = RAY_I64;
+        syms->len = nsyms;
+        for (int32_t i = 0; i < nsyms; i++) ((int64_t*)ray_data(syms))[i] = window_sym(c, i);
+        int32_t idx = add_constant(c, syms);
+        if (c->error) { ray_release(syms); return; }
+        if (c->win_syms) ray_release(c->win_syms);
+        c->win_syms = syms;   /* the reference add_constant took is the pool's */
+        c->win_idx = idx;
+    }
+    if (!c->wins_obj) {
+        ray_t *v = ray_vec_new(RAY_I64, 0);
+        if (!v || RAY_IS_ERR(v)) { ray_error_free(v); return; }
+        c->wins_obj = v;
+    }
+    int64_t pair[2] = { (int64_t)ip, (int64_t)c->win_idx };
+    ray_t *nv = ray_vec_append_raw_unmarked(c->wins_obj, pair, 2);   /* an offset and an index, never a sentinel */
+    if (!nv || RAY_IS_ERR(nv)) { ray_error_free(nv); return; }
+    c->wins_obj = nv;
 }
 
 /* ── Debug info helpers ── */
@@ -120,7 +218,7 @@ static void dbg_append(compiler_t* c, int32_t offset, int64_t span_id) {
         c->dbg_obj = v;
     }
     int64_t pair[2] = { (int64_t)offset, span_id };
-    ray_t* nv = ray_vec_append_raw(c->dbg_obj, pair, 2);
+    ray_t* nv = ray_vec_append_raw_unmarked(c->dbg_obj, pair, 2);   /* an offset and a span id, never a sentinel */
     if (!nv || RAY_IS_ERR(nv)) {
         ray_error_free(nv);
         ray_release(c->dbg_obj);
@@ -274,6 +372,42 @@ static int32_t find_local(compiler_t *c, int64_t sym_id) {
     return -1;
 }
 
+/* The slot a `let` of sym_id binds: the innermost scope's own local of
+ * that name, else a new one, which in a nested `do` hides an outer local
+ * of the name until the `do` ends (#2060). */
+static int32_t add_local(compiler_t *c, int64_t sym_id);
+static int32_t let_slot(compiler_t *c, int64_t sym_id) {
+    for (int32_t i = c->n_locals - 1; i >= c->scope_base; i--)
+        if (c->locals[i].sym_id == sym_id) return c->locals[i].slot;
+    if (c->scope_base > 0 && find_local(c, sym_id) >= 0) c->n_shadows++;
+    return add_local(c, sym_id);
+}
+
+/* The name a window binds slot i under: its local's, or, for a slot that
+ * a later visible slot of the name hides (#2060), -2 - name, which the
+ * window binds only when the hiding slot is empty and never writes back
+ * (ray_env_scope_bind, ray_env_scope_sync).  Decided here, so a function
+ * that hides no name pays nothing at run time. */
+static int64_t window_sym(compiler_t *c, int32_t i) {
+    if (i >= c->n_locals)   /* past the slots (window_len) */
+        return RAY_WINDOW_DO_TAG(c->spill_slots[c->spill_fn ? 1 : 0]);
+    for (int32_t k = 0; k < c->n_spill; k++)
+        if (i == c->spill_slots[k]) return k == 0 && c->spill_fn ? RAY_WINDOW_SPILL_FN : RAY_WINDOW_SPILL;
+    int64_t id = c->locals[i].sym_id;
+    if (id < 0 || c->n_shadows == 0) return id;
+    for (int32_t j = i + 1; j < c->n_locals; j++)
+        if (c->locals[j].sym_id == id) return -2 - id;
+    return id;
+}
+
+/* The length of a window's syms over its first nsyms slots: one more,
+ * for RAY_WINDOW_DO_TAG, when they hold an open `do`'s spill slot, so its
+ * bind looks for that `do`'s spill frame (#2081). */
+static int32_t window_len(compiler_t *c, int32_t nsyms) {
+    int32_t first_do = c->spill_fn ? 1 : 0;
+    return c->n_spill > first_do && nsyms > c->spill_slots[c->n_spill - 1] ? nsyms + 1 : nsyms;
+}
+
 static int32_t add_local(compiler_t *c, int64_t sym_id) {
     if (c->n_locals >= 256) return -1;
     int32_t slot = c->n_locals;
@@ -337,7 +471,7 @@ static void emit_jump_back(compiler_t *c, int32_t target) {
 /* Cached sym IDs for special forms */
 static _Thread_local int64_t sf_set = -1, sf_let = -1, sf_if = -1, sf_do = -1, sf_while = -1, sf_times = -1, sf_fn = -1, sf_self = -1, sf_try = -1, sf_return = -1, sf_null = -1;
 static _Thread_local int64_t sf_eval = -1, sf_resolve = -1, sf_select = -1;
-static _Thread_local int64_t sf_alter = -1, sf_insert = -1;
+static _Thread_local int64_t sf_alter = -1, sf_insert = -1, sf_quote = -1;
 
 static void init_sf_syms(void) {
     if (sf_set >= 0) return;
@@ -348,6 +482,7 @@ static void init_sf_syms(void) {
     sf_while= ray_sym_intern("while", 5);
     sf_times= ray_sym_intern("times", 5);
     sf_fn   = ray_sym_intern("fn",  2);
+    sf_quote= ray_sym_intern("quote", 5);
     sf_self = ray_sym_intern("self", 4);
     sf_try  = ray_sym_intern("try",  3);
     sf_return = ray_sym_intern("return", 6);
@@ -371,10 +506,47 @@ static bool sym_is_local_ref(compiler_t *c, int64_t id) {
     if (id == sf_self || id == sf_eval || id == sf_resolve) return true;
     const int64_t* segs = NULL;
     int nseg = ray_sym_is_dotted(id) ? ray_sym_segs(id, &segs) : 0;
-    for (int32_t i = c->n_locals - 1; i >= 0; i--)
-        if (c->locals[i].sym_id == id ||
-            (nseg > 1 && c->locals[i].sym_id == segs[0])) return true;   /* params, lets, captures */
+    for (int32_t i = c->n_locals - 1; i >= 0; i--) {
+        if (c->locals[i].sym_id == id) return true;   /* params, lets, captures */
+        /* a dotted name below a local, or one whose segment a local names:
+         * that segment calls what the local holds (#2559) */
+        for (int k = 0; k < nseg; k++)
+            if (c->locals[i].sym_id == segs[k]) return true;
+    }
     return false;
+}
+/* Mark in `named` the local slots whose names `ast` names, quoted or not,
+ * in a symbol vector, or as a segment of a dotted name; `*dyn` is set when
+ * it names eval or resolve, which read names at run time. */
+static void mark_local_id(compiler_t *c, int64_t id, uint8_t *named, bool *dyn) {
+    if (id == sf_eval || id == sf_resolve) *dyn = true;
+    for (int32_t i = 0; i < c->n_locals && i < 256; i++)
+        if (c->locals[i].sym_id == id) named[i] = 1;
+}
+static void ast_mark_locals(compiler_t *c, ray_t *ast, uint8_t *named, bool *dyn) {
+    if (!ast) return;
+    if (ast->type == -RAY_SYM) {
+        mark_local_id(c, ast->i64, named, dyn);
+        const int64_t* segs = NULL;
+        int nseg = ray_sym_is_dotted(ast->i64) ? ray_sym_segs(ast->i64, &segs) : 0;
+        for (int k = 0; k < nseg; k++) mark_local_id(c, segs[k], named, dyn);
+        return;
+    }
+    if (ast->type == RAY_SYM) {
+        const int64_t *ids = (const int64_t*)ray_data(ast);
+        for (int64_t i = 0; i < ast->len; i++) mark_local_id(c, ids[i], named, dyn);
+        return;
+    }
+    if (ast->type == RAY_LIST) {
+        ray_t **elems = (ray_t**)ray_data(ast);
+        for (int64_t i = 0; i < ast->len; i++) ast_mark_locals(c, elems[i], named, dyn);
+        return;
+    }
+    if (ast->type == RAY_DICT) {  /* slot[0]=keys, slot[1]=vals */
+        ray_t **slots = (ray_t**)ray_data(ast);
+        ast_mark_locals(c, slots[0], named, dyn);
+        ast_mark_locals(c, slots[1], named, dyn);   /* not-a-table */
+    }
 }
 static bool ast_refs_locals(compiler_t *c, ray_t *ast) {
     if (!ast) return false;
@@ -430,18 +602,18 @@ static void compile_if_chain(compiler_t *c, ray_t *ast, ray_t **args, int64_t na
     if (start > 255) { c->error = true; return; }
     int64_t k = c->if_sites ? c->if_sites->len / 2 : 0;
     if (k > 0xFFFF) { c->error = true; return; }
-    int32_t nsyms = c->n_locals;
+    int32_t nsyms = window_len(c, c->n_locals);
     ray_t *syms = c->if_syms;
     bool same = syms && syms->len == nsyms;
     for (int32_t i = 0; same && i < nsyms; i++)
-        same = ((int64_t *)ray_data(syms))[i] == c->locals[i].sym_id;
+        same = ((int64_t *)ray_data(syms))[i] == window_sym(c, i);
     if (!same) {
         syms = ray_alloc((size_t)(nsyms > 0 ? nsyms : 1) * sizeof(int64_t));
         if (!syms || RAY_IS_ERR(syms)) { c->error = true; return; }
         syms->type = RAY_I64;
         syms->len = nsyms;
         for (int32_t i = 0; i < nsyms; i++)
-            ((int64_t *)ray_data(syms))[i] = c->locals[i].sym_id;
+            ((int64_t *)ray_data(syms))[i] = window_sym(c, i);
         if (c->if_syms) ray_release(c->if_syms);
         c->if_syms = syms;   /* the compiler's reference; the table retains its own */
     }
@@ -534,19 +706,226 @@ static void compile_sf_let(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n) 
      * the lazy, the branch then reloads a dead handle). */
     emit(c, OP_FORCE);
     emit(c, OP_DUP);
-    int32_t slot = find_local(c, name_obj->i64);
-    if (slot < 0) slot = add_local(c, name_obj->i64);
+    int32_t slot = let_slot(c, name_obj->i64);
     if (slot < 0) { c->error = true; return; }
+    c->let_slots[slot >> 6] |= UINT64_C(1) << (slot & 63);
     emit(c, OP_STOREENV);
     emit(c, (uint8_t)slot);
 }
 
-/* (do expr1 expr2 ...) */
+/* Whether evaluating e binds a name in the frame it runs in: a `let`, or
+ * a `times` index, outside any `fn` literal, nested `do` or quoted form,
+ * each of which has a frame (or no evaluation) of its own. */
+static bool binds_in_frame(ray_t *e, int depth) {
+    if (!e || e->type != RAY_LIST || e->len == 0 || depth > 256) return false;
+    ray_t **es = (ray_t **)ray_data(e);
+    ray_t *h = es[0];
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+        if (h->i64 == sf_let) return true;
+        if (h->i64 == sf_fn || h->i64 == sf_do || h->i64 == sf_quote) return false;
+        int64_t iname;
+        ray_t *cexpr;
+        if (h->i64 == sf_times && e->len >= 2 && ray_times_binding(es[1], &iname, &cexpr))
+            return true;
+    }
+    for (int64_t i = 0; i < e->len; i++)
+        if (binds_in_frame(es[i], depth + 1)) return true;
+    return false;
+}
+
+/* Whether e holds a window that can bind a name the compiler does not
+ * see (#2081): an `eval` call, or a call with a quoted `let` or `times`
+ * head, which runs on the tree walker (#2026).  Not inside a `fn` literal
+ * or a quoted form, nor a nested `do` unless into_do and the `do` is in
+ * the lambda's tail position, so inline: any other `do` that holds one is
+ * scoped, with a spill slot of its own. */
+static bool is_tail_do(compiler_t *c, ray_t *ast);
+static bool binder_window(compiler_t *c, ray_t *e, bool into_do, int depth) {
+    if (!e || e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED) || depth > 256) return false;
+    if (ray_stack_short()) { c->error = true; return false; }   /* the tree walker runs it */
+    ray_t **es = (ray_t **)ray_data(e);
+    ray_t *h = es[0];
+    if (h && h->type == -RAY_SYM) {
+        if (h->attrs & ATTR_QUOTED) {
+            if (h->i64 == sf_let || h->i64 == sf_times) return true;
+        } else {
+            if (h->i64 == sf_fn || h->i64 == sf_quote) return false;
+            if (h->i64 == sf_do && !(into_do && is_tail_do(c, e))) return false;
+            if (h->i64 == sf_eval && find_local(c, sf_eval) < 0) return true;
+        }
+    } else if (h && h->type == RAY_LIST && h->len == 2) {
+        ray_t **hs = (ray_t **)ray_data(h);
+        if (hs[0] && hs[0]->type == -RAY_SYM && hs[0]->i64 == sf_quote && hs[1] &&
+            hs[1]->type == -RAY_SYM && (hs[1]->i64 == sf_let || hs[1]->i64 == sf_times))
+            return true;
+    }
+    for (int64_t i = 0; i < e->len; i++)
+        if (binder_window(c, es[i], into_do, depth + 1)) return true;
+    return false;
+}
+
+/* Whether e, the lambda's last body form, holds a window outside its tail
+ * position (#2081).  A window in tail position, as the last form itself,
+ * a tail `do`'s last form or an `if`'s result, is the last code the frame
+ * runs, so a name its `let` introduces is seen by nothing after it: the
+ * lambda needs no spill slot for it, and pays nothing. */
+static bool binder_window_nontail(compiler_t *c, ray_t *e, int depth) {
+    if (ray_stack_short()) { c->error = true; return false; }   /* the tree walker runs it */
+    if (!e || e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED) || depth > 64)
+        return binder_window(c, e, true, 0);
+    ray_t **es = (ray_t **)ray_data(e);
+    ray_t *h = es[0];
+    bool binder = false;
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+        if (h->i64 == sf_do) {
+            for (int64_t i = 1; i < e->len - 1; i++)
+                if (binder_window(c, es[i], true, 0)) return true;
+            return binder_window_nontail(c, es[e->len - 1], depth + 1);
+        }
+        if (h->i64 == sf_if && e->len >= 3) {   /* (if c1 r1 c2 r2 ... else?) */
+            for (int64_t i = 1; i < e->len; i += 2) {
+                if (i == e->len - 1) return binder_window_nontail(c, es[i], depth + 1);
+                if (binder_window(c, es[i], true, 0) || binder_window_nontail(c, es[i + 1], depth + 1))
+                    return true;
+            }
+            return false;
+        }
+        binder = h->i64 == sf_eval && find_local(c, sf_eval) < 0;
+    } else if (h && h->type == -RAY_SYM) {
+        binder = h->i64 == sf_let || h->i64 == sf_times;
+    } else if (h && h->type == RAY_LIST && h->len == 2) {
+        ray_t **hs = (ray_t **)ray_data(h);
+        binder = hs[0] && hs[0]->type == -RAY_SYM && hs[0]->i64 == sf_quote && hs[1] &&
+                 hs[1]->type == -RAY_SYM && (hs[1]->i64 == sf_let || hs[1]->i64 == sf_times);
+    }
+    if (!binder) return binder_window(c, e, true, 0);
+    for (int64_t i = 1; i < e->len; i++)   /* its arguments run before it */
+        if (binder_window(c, es[i], true, 0)) return true;
+    return false;
+}
+
+/* Before a return: each open scope's spill frame is popped, innermost
+ * first. */
+static void emit_spill_end(compiler_t *c, int32_t slot);
+static void emit_spill_ends(compiler_t *c) {
+    for (int32_t k = c->n_spill - 1; k >= 0; k--) emit_spill_end(c, c->spill_slots[k]);
+}
+
+/* The `do` forms in the lambda's tail position, from a body form that
+ * is its last: a `do`'s last form and an `if`'s results are in tail
+ * position too. */
+static void collect_tail_dos(compiler_t *c, ray_t *e, int depth) {
+    if (ray_stack_short()) { c->error = true; return; }   /* the tree walker runs it */
+    while (e && e->type == RAY_LIST && e->len > 0 && depth < 64) {
+        ray_t **es = (ray_t **)ray_data(e);
+        ray_t *h = es[0];
+        if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return;
+        if (h->i64 == sf_do && e->len >= 2) {
+            if (c->n_tail_dos < (int32_t)(sizeof(c->tail_dos) / sizeof(c->tail_dos[0])))
+                c->tail_dos[c->n_tail_dos++] = e;
+            e = es[e->len - 1];
+            depth++;
+            continue;
+        }
+        if (h->i64 == sf_if && e->len >= 3) {
+            int64_t items = e->len - 1;   /* (if c1 r1 c2 r2 ... else?) */
+            for (int64_t i = 2; i < e->len; i += 2) collect_tail_dos(c, es[i], depth + 1);
+            if (items % 2 == 1) collect_tail_dos(c, es[e->len - 1], depth + 1);
+        }
+        return;
+    }
+}
+
+static bool is_tail_do(compiler_t *c, ray_t *ast) {
+    for (int32_t i = 0; i < c->n_tail_dos; i++) if (c->tail_dos[i] == ast) return true;
+    return false;
+}
+
+/* OP_CLEARENV over the slots [first, first + count). */
+static void emit_clearenv(compiler_t *c, int32_t first, int32_t count) {
+    /* a count is 1 to 255: 0 is a spill end's (emit_spill_end), and a
+     * scope of more slots compiles no lambda, which runs on the tree
+     * walker */
+    if (count < 1 || count > 255) { c->error = true; return; }
+    emit(c, OP_CLEARENV);
+    emit(c, (uint8_t)first);
+    emit(c, (uint8_t)count);
+}
+
+/* OP_CLEARENV of count 0: the scope whose spill slot is `slot` ends, or
+ * starts again in a loop; its spill frame is popped and the slot emptied
+ * (#2081). */
+static void emit_spill_end(compiler_t *c, int32_t slot) {
+    emit(c, OP_CLEARENV);
+    emit(c, (uint8_t)slot);
+    emit(c, 0);
+}
+
+/* (do expr1 expr2 ...).  A `do` that binds a name in its frame scopes it,
+ * as the tree walker's `do` pushes a frame (#2060): a `let` there of a
+ * name bound outside it takes a slot of its own, which hides the outer
+ * one until the `do` ends; then its names are hidden in turn and their
+ * slots released (cleared on entry too inside a loop, where the `do` runs
+ * again).  A `do` that binds nothing, or that is in the lambda's tail
+ * position, where no code of the frame runs after it, is inline. */
 static void compile_sf_do(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n) {
+    bool scoped = false, window = false;
+    if (!is_tail_do(c, ast)) {
+        for (int64_t i = 1; i < n && !scoped; i++) scoped = binds_in_frame(elems[i], 0);
+        for (int64_t i = 1; i < n && !window; i++) window = binder_window(c, elems[i], false, 0);
+        scoped |= window;
+    }
+    if (!scoped) {
+        for (int64_t i = 1; i < n; i++) {
+            if (i > 1) emit(c, OP_POP);
+            compile_expr(c, elems[i]);
+        }
+        return;
+    }
+    int32_t base = c->n_locals, saved_base = c->scope_base;
+    if (base >= 256) { c->error = true; return; }
+    c->scope_base = base;
+    int32_t entry = -1;
+    if (c->loop_depth > 0) {
+        if (window) emit_spill_end(c, base);   /* the spill slot, allocated below */
+        entry = c->code_len;                   /* its count is patched at the end */
+        emit_clearenv(c, base, 1);
+    }
+    int32_t spill = -1;
+    if (window) {
+        /* A window here may `let` any name in scope (#2081): the `do`'s
+         * first slot is its spill slot, recording the frame that keeps
+         * what the window's `let`s bound, the `do`'s bindings, for a name
+         * with no slot inside the `do`.  A read here of a name with a slot
+         * outside the `do` looks in that frame first (OP_LOADENVC). */
+        spill = add_local(c, -1);
+        if (spill < 0 || c->n_spill >= (int32_t)(sizeof(c->spill_slots) / sizeof(c->spill_slots[0]))) {
+            c->error = true;
+            return;
+        }
+        c->spill_slots[c->n_spill++] = spill;
+    }
     for (int64_t i = 1; i < n; i++) {
         if (i > 1) emit(c, OP_POP);
         compile_expr(c, elems[i]);
     }
+    int32_t count = c->n_locals - base;
+    if (spill >= 0) {
+        c->n_spill--;
+        emit_spill_end(c, spill);
+    }
+    for (int32_t i = base; i < c->n_locals; i++) c->locals[i].sym_id = -1;   /* out of scope */
+    if (count > 0) emit_clearenv(c, base, count);
+    if (entry >= 0 && !c->error) {
+        if (count > 0) {
+            c->code[entry + 2] = (uint8_t)count;
+        } else {   /* nothing to clear: a jump to the next instruction */
+            c->code[entry] = OP_JMP;
+            c->code[entry + 1] = 0;
+            c->code[entry + 2] = 0;
+        }
+    }
+    c->scope_base = saved_base;
 }
 
 /* (while cond body...) — the only backward branch the compiler
@@ -568,10 +947,12 @@ static void compile_sf_while(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n
      * non-NULL lazy handle containing it — same rule as sf_if. */
     emit(c, OP_FORCE);
     int32_t jmpf_pos = emit_jump(c, OP_JMPF);
+    c->loop_depth++;
     for (int64_t i = 2; i < n; i++) {
         compile_expr(c, elems[i]);
         emit(c, OP_POP);
     }
+    c->loop_depth--;
     emit_jump_back(c, top);
     patch_jump(c, jmpf_pos);
     int32_t idx = add_constant(c, RAY_NULL_OBJ);
@@ -612,17 +993,16 @@ static void compile_sf_times(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n
             c->error = true;
             return;
         }
-        ray_t *idx_fn = ray_fn_binary("times idx", RAY_FN_NONE, ray_times_idx_fn);
+        ray_t *idx_fn = ray_fn_core_binary("times idx", RAY_FN_NONE, ray_times_idx_fn);
         if (!idx_fn || RAY_IS_ERR(idx_fn)) { c->error = true; return; }
         idx_idx = add_constant(c, idx_fn);
         ray_release(idx_fn);
-        islot = find_local(c, iname);
-        if (islot < 0) islot = add_local(c, iname);
+        islot = let_slot(c, iname);
         lslot = add_local(c, -1);
         if (islot < 0 || lslot < 0 || c->error) { c->error = true; return; }
     }
-    ray_t *norm_fn = ray_fn_unary("times norm", RAY_FN_NONE, ray_times_norm_fn);
-    ray_t *dec_fn  = ray_fn_unary("times dec",  RAY_FN_NONE, ray_times_dec_fn);
+    ray_t *norm_fn = ray_fn_core_unary("times norm", RAY_FN_NONE, ray_times_norm_fn);
+    ray_t *dec_fn  = ray_fn_core_unary("times dec",  RAY_FN_NONE, ray_times_dec_fn);
     if (!norm_fn || RAY_IS_ERR(norm_fn) || !dec_fn || RAY_IS_ERR(dec_fn)) {
         if (norm_fn && !RAY_IS_ERR(norm_fn)) ray_release(norm_fn);
         if (dec_fn  && !RAY_IS_ERR(dec_fn))  ray_release(dec_fn);
@@ -663,10 +1043,12 @@ static void compile_sf_times(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n
         emit(c, OP_STOREENV);
         emit(c, (uint8_t)islot);
     }
+    c->loop_depth++;
     for (int64_t i = 2; i < n; i++) {
         compile_expr(c, elems[i]);
         emit(c, OP_POP);
     }
+    c->loop_depth--;
     /* counter = counter - 1 */
     emit_const(c, dec_idx);
     emit(c, OP_LOADENV);
@@ -688,15 +1070,15 @@ static void compile_sf_fn(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n) {
     if (c->error) return;
     /* The literal captures the window, which binds the locals it
      * mentions and nothing a caller of this frame had in scope. */
-    bool refs = ast_refs_locals(c, ast);
-    int32_t nsyms = refs ? c->n_locals : 0;
+    bool refs = c->n_spill > 0 || ast_refs_locals(c, ast);   /* the spill slots too */
+    int32_t nsyms = window_len(c, refs ? c->n_locals : 0);
     ray_t *syms = ray_alloc((size_t)(nsyms > 0 ? nsyms : 1) * sizeof(int64_t));
     if (!syms || RAY_IS_ERR(syms)) { c->error = true; return; }
     syms->type = RAY_I64;
     syms->len = nsyms;
     int64_t *ids = (int64_t*)ray_data(syms);
     for (int32_t i = 0; i < nsyms; i++)
-        ids[i] = c->locals[i].sym_id;
+        ids[i] = window_sym(c, i);
     int32_t syms_idx = add_constant(c, syms);
     ray_release(syms);
     if (c->error) return;
@@ -757,7 +1139,48 @@ static void compile_sf_return(compiler_t *c, ray_t *ast, ray_t **elems, int64_t 
     }
     for (int32_t i = 0; i < c->trap_depth; i++)
         emit(c, OP_TRAP_END);
+    emit_spill_ends(c);
     emit(c, OP_RET);
+}
+
+/* The window plan of a dynamic form whose text leaves a local of the frame
+ * unnamed (#2757): a list of the window binding only the locals the text
+ * names and the whole window `syms`.  OP_SCOPE_EVAL binds the first and
+ * links the frame to the second, so a builtin that reaches a name given
+ * at run time (eval, resolve, alter, insert, update, delete, upsert, env,
+ * a call through a symbol) binds the rest when it runs
+ * (ray_env_widen_windows): only such a call sees the unnamed locals, and
+ * text written in place by the query's planner, whose free names are the
+ * globals', does not.  NULL when the text names every local, or names eval
+ * or resolve, which read names at run time: the whole window then; an
+ * error out of memory. */
+static ray_t *window_plan(compiler_t *c, ray_t *ast, ray_t *syms) {
+    int32_t nsyms = (int32_t)syms->len;
+    const int64_t *ids = (const int64_t*)ray_data(syms);
+    uint8_t named[256] = {0};
+    bool dyn = false;
+    ast_mark_locals(c, ast, named, &dyn);
+    bool unnamed = false;
+    for (int32_t i = 0; i < c->n_locals && i < nsyms && !unnamed; i++)
+        unnamed = !named[i] && c->locals[i].sym_id >= 0 && ids[i] >= -1;
+    if (!unnamed || dyn) return NULL;
+    ray_t *narrow = ray_alloc((size_t)(nsyms > 0 ? nsyms : 1) * sizeof(int64_t));
+    ray_t *plan = ray_list_new(2);
+    if (!narrow || RAY_IS_ERR(narrow) || !plan || RAY_IS_ERR(plan)) {
+        if (narrow && !RAY_IS_ERR(narrow)) ray_release(narrow);
+        if (plan && !RAY_IS_ERR(plan)) ray_release(plan);
+        return ray_error("oom", NULL);
+    }
+    narrow->type = RAY_I64;
+    narrow->len = nsyms;
+    int64_t *nids = (int64_t*)ray_data(narrow);
+    for (int32_t i = 0; i < nsyms; i++)
+        nids[i] = i < c->n_locals && !named[i] && c->locals[i].sym_id >= 0 && ids[i] >= -1 ? -1 : ids[i];
+    ray_t **pl = (ray_t**)ray_data(plan);
+    pl[0] = narrow;
+    pl[1] = syms; ray_retain(syms);
+    plan->len = 2;
+    return plan;
 }
 
 /* Unrecognized special form: dynamic eval on the entire form.  The
@@ -770,21 +1193,30 @@ static void compile_dyn_form(compiler_t *c, ray_t *ast, bool all_locals) {
     /* The window binds the locals the form mentions (none in the
      * common globals-only case) and marks where the text's scope
      * ends: a function the text calls, or a window of whoever called
-     * this frame, sees none of them (OP_SCOPE_EVAL). */
+     * this frame, sees none of them (OP_SCOPE_EVAL).  A local the text
+     * does not name is bound only when a builtin that reaches a name given
+     * at run time runs in the window (window_plan): a query's planner
+     * writes a helper's body into the text, whose free names are the
+     * globals', and a local of such a name bound up front would capture
+     * them (#2757). */
     bool refs = all_locals || ast_refs_locals(c, ast);
-    int32_t nsyms = refs ? c->n_locals : 0;
+    int32_t nsyms = window_len(c, refs ? c->n_locals : 0);
     ray_t *syms = ray_alloc((size_t)(nsyms > 0 ? nsyms : 1) * sizeof(int64_t));
     if (!syms || RAY_IS_ERR(syms)) { c->error = true; return; }
     syms->type = RAY_I64;
     syms->len  = nsyms;
     int64_t *ids = (int64_t*)ray_data(syms);
     for (int32_t i = 0; i < nsyms; i++)
-        ids[i] = c->locals[i].sym_id;   /* slot i <-> ids[i] */
+        ids[i] = window_sym(c, i);   /* slot i <-> ids[i] */
+    ray_t *plan = refs && !all_locals ? window_plan(c, ast, syms) : NULL;
+    if (plan && RAY_IS_ERR(plan)) { ray_release(syms); c->error = true; return; }
     int32_t syms_idx = add_constant(c, syms);
     ray_release(syms);
+    int32_t plan_idx = plan ? add_constant(c, plan) : syms_idx;
+    if (plan) ray_release(plan);
     if (c->error) return;
 
-    emit_const(c, syms_idx);
+    emit_const(c, plan_idx);
     emit(c, OP_SCOPE_EVAL);
     int32_t idx = add_constant(c, ast);
     emit_const(c, idx);
@@ -814,20 +1246,62 @@ static ray_t *call_head_fn(compiler_t *c, ray_t *head) {
     return fn;
 }
 
+/* Whether a call head may give a symbol when it runs: a quoted symbol, a
+ * dotted path or an expression other than a lambda literal.  A plain name
+ * may hold one, which the call refuses (#2012). */
+static bool symbol_head_possible(ray_t *head) {
+    if (head->type == -RAY_SYM)
+        return (head->attrs & ATTR_QUOTED) || ray_sym_is_dotted(head->i64);
+    if (head->type != RAY_LIST || head->len == 0) return false;
+    ray_t *h0 = ((ray_t **)ray_data(head))[0];
+    return !(h0 && h0->type == -RAY_SYM && !(h0->attrs & ATTR_QUOTED) && h0->i64 == sf_fn);
+}
+
 /* The window an `eval` or `resolve` call runs in: every local of this
  * frame.  -1 with c->error set when it cannot be built. */
 static int32_t eval_window_syms(compiler_t *c) {
     /* With no locals too: the window still marks where the text's
      * scope ends, so a caller's window below it stays hidden. */
-    ray_t *syms = ray_alloc((size_t)(c->n_locals > 0 ? c->n_locals : 1) * sizeof(int64_t));
+    int32_t nsyms = window_len(c, c->n_locals);
+    ray_t *syms = ray_alloc((size_t)(nsyms > 0 ? nsyms : 1) * sizeof(int64_t));
     if (!syms || RAY_IS_ERR(syms)) { c->error = true; return -1; }
     syms->type = RAY_I64;
-    syms->len  = c->n_locals;
+    syms->len  = nsyms;
     int64_t *ids = (int64_t*)ray_data(syms);
-    for (int32_t i = 0; i < c->n_locals; i++) ids[i] = c->locals[i].sym_id;
+    for (int32_t i = 0; i < nsyms; i++) ids[i] = window_sym(c, i);
     int32_t idx = add_constant(c, syms);
     ray_release(syms);
     return c->error ? -1 : idx;
+}
+
+/* A call head whose name holds a builtin now: OP_LOADB, which pushes that
+ * builtin while the name still holds it and checks the name again once a
+ * global that held a builtin is rebound (g_builtin_epoch).  The site's
+ * stamp starts at 0, which no epoch is, so its first run checks.  The
+ * builtin and the name are constants as well: the pool keeps the builtin
+ * alive, and pmap's purity check sees what the name is bound to. */
+static void emit_baked_head(compiler_t *c, ray_t *fn, ray_t *head) {
+    add_constant(c, head);
+    add_constant(c, fn);
+    if (c->error) return;
+    ray_t *site = ray_vec_new(RAY_I64, 3);
+    if (!site || RAY_IS_ERR(site)) { ray_error_free(site); c->error = true; return; }
+    site->len = 3;
+    int64_t *sd = (int64_t *)ray_data(site);
+    sd[0] = 0;
+    sd[1] = (int64_t)(uintptr_t)fn;
+    sd[2] = head->i64;
+    int32_t idx = add_constant(c, site);
+    ray_release(site);
+    if (c->error) return;
+    if (idx < 256) {
+        emit(c, OP_LOADB);
+        emit(c, (uint8_t)idx);
+    } else {
+        emit(c, OP_LOADB_W);
+        emit(c, (uint8_t)(idx >> 8));
+        emit(c, (uint8_t)(idx & 0xFF));
+    }
 }
 
 /* compile_call's call opcode, once the callee and the arguments are on
@@ -843,6 +1317,8 @@ static void emit_call_op(compiler_t *c, ray_t *fn, bool baked, int64_t argc) {
         else if (fn->type == RAY_VARY)                { emit(c, OP_CALLNR); emit(c, (uint8_t)argc); emitted = true; }
     }
     if (!emitted && fn && (baked || fn->type == RAY_LAMBDA)) {
+        /* A baked head was loaded by OP_LOADB, which pushes whatever the
+         * name holds once it is rebound: the call checks the kind. */
         switch (fn->type) {
         case RAY_UNARY:
             if (argc == 1) { emit(c, OP_CALL1); emitted = true; }
@@ -897,7 +1373,10 @@ static void compile_call(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n,
     if (fn && (fn->attrs & RAY_FN_SPECIAL_FORM)) {
         /* A mutator's target may be a computed symbol, not a literal mention
          * of the local. Its eval window must still expose the current frame. */
-        compile_dyn_form(c, ast, ray_fn_is_local_mutator(fn));
+        /* resolve reached through a global that holds it reads a name given
+         * at run time: the whole window, as by its own name (#2785) */
+        compile_dyn_form(c, ast, ray_fn_is_local_mutator(fn) ||
+                                 (void*)(uintptr_t)fn->i64 == (void*)ray_resolve_fn);
         return;
     }
 
@@ -949,15 +1428,52 @@ static void compile_call(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n,
     bool baked = fn && !c->dynamic_globals &&
                  (fn->type == RAY_UNARY || fn->type == RAY_BINARY || fn->type == RAY_VARY);
     if (baked) {
-        int32_t idx = add_constant(c, fn);
-        emit_const(c, idx);
+        emit_baked_head(c, fn, head);
+        if (c->error) return;
+    } else if (!fn && head->type == -RAY_SYM && !(head->attrs & ATTR_QUOTED) &&
+               !head_local && find_local(c, head->i64) < 0 &&
+               !ray_sym_is_dotted(head->i64) && head->i64 != sf_self) {
+        /* A name bound nowhere now: resolved when the call runs, where it
+         * may name a query-only builtin, which only a call head reaches. */
+        int32_t idx = add_constant(c, head);
+        if (c->error) return;
+        emit(c, OP_RESOLVEH);
+        emit(c, (uint8_t)(idx >> 8));
+        emit(c, (uint8_t)(idx & 0xFF));
     } else {
         compile_expr(c, head);
+    }
+    /* A head that is not a plain name (a quoted symbol, a dotted path, a
+     * computed expression) may give a symbol, which names the function
+     * the call makes, as on the tree walker (#2026).  OP_SYMHEAD checks
+     * the head before any argument runs, since a symbol may name a special
+     * form, which takes its arguments as written.  A name holding a symbol
+     * is refused instead (#2012), and a name or a lambda literal head pays
+     * nothing. */
+    int32_t sh_pos = -1, sh_win = -1;
+    if (symbol_head_possible(head)) {
+        int32_t ast_idx = add_constant(c, ast);
+        if (c->error) return;
+        emit(c, OP_SYMHEAD);
+        emit(c, (uint8_t)(ast_idx >> 8));
+        emit(c, (uint8_t)(ast_idx & 0xFF));
+        sh_win = c->code_len;   /* the window: every local the arguments leave */
+        emit(c, 0);
+        emit(c, 0);
+        sh_pos = c->code_len;
+        emit(c, 0);
+        emit(c, 0);
     }
     int64_t argc = n - 1;
     if (argc > 64) { c->error = true; return; }
     for (int64_t i = 1; i < n; i++)
         compile_expr(c, elems[i]);
+    if (sh_win >= 0) {
+        int32_t win = eval_window_syms(c);
+        if (c->error) return;
+        c->code[sh_win] = (uint8_t)(win >> 8);
+        c->code[sh_win + 1] = (uint8_t)(win & 0xFF);
+    }
 
     /* Record call-site span so errors point to the call expression, not the last arg */
     EMIT_DBG(c, ast);
@@ -970,18 +1486,37 @@ static void compile_call(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n,
         emit(c, OP_SCOPE_EVAL);
     }
 
+    /* A name head, against the call opcode: compiled code that finds the
+     * name holding a symbol names it in the error (#2012), a baked head's
+     * name too once it is rebound.  A dotted path keeps the plain error. */
+    if (head->type == -RAY_SYM && !(head->attrs & ATTR_QUOTED) &&
+        !ray_sym_is_dotted(head->i64)) {
+        /* what the name is to this body (RAY_BC_HEAD_*): a builtin wins
+         * over a query's column of its name, never over a parameter or a
+         * `let`, and over a capture only of a column (#2072) */
+        int32_t hs = find_local(c, head->i64);
+        int64_t kind = hs < 0 ? RAY_BC_HEAD_NAME
+                     : hs >= c->n_fixed && hs < c->n_caps_end &&
+                       !((c->let_slots[hs >> 6] >> (hs & 63)) & 1) ? RAY_BC_HEAD_CAPTURE
+                     : RAY_BC_HEAD_LOCAL;
+        head_append(c, c->code_len, head->i64 | (kind << 32));
+    }
+    /* any other call may reach eval or resolve through what its head holds
+     * when it runs: the window it then opens (#2785) */
+    if (dyn_syms_idx < 0 && argc >= 1) win_append(c, c->code_len);
     emit_call_op(c, fn, baked, argc);
     if (dyn_syms_idx >= 0) {
         emit_const(c, dyn_syms_idx);
         emit(c, OP_SCOPE_END);
     }
+    if (sh_pos >= 0) patch_jump(c, sh_pos);
 }
 
 /* A dotted name whose head is a local: load the head as the name alone
  * would load, then walk the remaining segments (OP_PATHGET: the walk the
  * tree walker applies past a head, a head holding null included).  False, emitting nothing, when a
- * later segment names a local too: the walk's accessor step would find
- * that local in an eval window, so the caller keeps the dynamic form. */
+ * later segment names a local too: compile_dotted_bound walks it with
+ * that local as the segment's binding. */
 static bool compile_dotted_local(compiler_t *c, ray_t *ast) {
     const int64_t *segs = NULL;
     int n = ray_sym_segs(ast->i64, &segs);
@@ -995,6 +1530,98 @@ static bool compile_dotted_local(compiler_t *c, ray_t *ast) {
     int32_t idx = add_constant(c, ast);
     if (c->error) return true;
     emit(c, OP_PATHGET);
+    emit(c, (uint8_t)(idx >> 8));
+    emit(c, (uint8_t)(idx & 0xFF));
+    return true;
+}
+
+/* Whether a read of `id` here must look in an open `do`'s spill frame
+ * (#2081): a slot of the name lies outside a `do` whose window may bind
+ * it, the `do`'s binding then, which that frame keeps. */
+static bool reads_do_spill(compiler_t *c, int64_t id) {
+    if (c->n_spill <= (c->spill_fn ? 1 : 0)) return false;
+    int32_t top = c->spill_slots[c->n_spill - 1];
+    for (int32_t i = 0; i < top; i++)
+        if (c->locals[i].sym_id == id) return true;
+    return false;
+}
+
+/* OP_LOADENVC of a name: the first bound of its visible slots, innermost
+ * first, and of the spill frames of the open `do`s (reads_do_spill) at
+ * their spill slots, else the global; with sym_id given as -1 - name,
+ * else nothing (an empty slot, as a closure captures one). */
+static void compile_shadowed_load(compiler_t *c, int64_t sym_id) {
+    int64_t name = sym_id < 0 ? -1 - sym_id : sym_id;   /* a capture's: nothing when none is bound */
+    int32_t first_do = c->spill_fn ? 1 : 0, len = 1;
+    for (int32_t i = 0; i < c->n_locals; i++) len += c->locals[i].sym_id == name;
+    if (c->n_spill > first_do) len += c->n_spill - first_do;
+    ray_t *spec = ray_vec_new(RAY_I64, len);
+    if (!spec || RAY_IS_ERR(spec)) { c->error = true; return; }
+    int64_t *ids = (int64_t *)ray_data(spec);
+    ids[0] = sym_id;
+    int32_t k = 1, d = c->n_spill - 1;
+    for (int32_t i = c->n_locals - 1; i >= 0; i--) {
+        if (d >= first_do && c->spill_slots[d] == i) { ids[k++] = 256 + i; d--; continue; }
+        if (c->locals[i].sym_id == name) ids[k++] = c->locals[i].slot;
+    }
+    spec->len = k;
+    int32_t idx = add_constant(c, spec);
+    ray_release(spec);
+    if (c->error) return;
+    emit(c, OP_LOADENVC);
+    emit(c, (uint8_t)(idx >> 8));
+    emit(c, (uint8_t)(idx & 0xFF));
+}
+
+/* A dotted name a segment of which, past the first, names a local
+ * (#2559): the head loaded as the name alone loads when it is a local,
+ * each such segment's local as a closure's capture loads it (nothing while
+ * none of its slots is bound), then OP_PATHGETB walks the name with those
+ * as the segments' bindings, a container's member and a column first, as
+ * the tree walker's walk does.  No frame is opened for it.  False,
+ * emitting nothing, when no segment past the first names a local or more
+ * do than OP_PATHGETB binds. */
+static bool compile_dotted_bound(compiler_t *c, ray_t *ast) {
+    const int64_t *segs = NULL;
+    int n = ray_sym_segs(ast->i64, &segs);
+    if (n < 2) return false;
+    int64_t at[PATHGETB_MAX];
+    int nb = 0;
+    for (int i = 1; i < n; i++) {
+        if (find_local(c, segs[i]) < 0) continue;
+        if (nb == PATHGETB_MAX) return false;
+        at[nb++] = i;
+    }
+    if (nb == 0) return false;
+    bool head = find_local(c, segs[0]) >= 0;
+    ray_t *spec = ray_vec_new(RAY_I64, 2 + nb);
+    if (!spec || RAY_IS_ERR(spec)) { c->error = true; return true; }
+    int64_t *sp = (int64_t *)ray_data(spec);
+    sp[0] = ast->i64;
+    sp[1] = head;
+    for (int k = 0; k < nb; k++) sp[2 + k] = at[k];
+    spec->len = 2 + nb;
+    if (head) {
+        ray_t *h = ray_sym(segs[0]);
+        if (!h || RAY_IS_ERR(h)) { ray_release(spec); c->error = true; return true; }
+        compile_expr(c, h);
+        ray_release(h);
+    }
+    for (int k = 0; k < nb; k++) {
+        /* a parameter's slot, always bound and the name's only one: read
+         * as the name alone reads it */
+        int64_t nm = segs[at[k]];
+        int32_t slot = find_local(c, nm), nvis = 0;
+        for (int32_t i = 0; i < c->n_locals; i++) nvis += c->locals[i].sym_id == nm;
+        if (slot >= 0 && slot < c->n_fixed && nvis == 1 && !(c->n_spill > 0 && reads_do_spill(c, nm))) {
+            emit(c, OP_LOADENV);
+            emit(c, (uint8_t)slot);
+        } else compile_shadowed_load(c, -1 - nm);
+    }
+    int32_t idx = add_constant(c, spec);
+    ray_release(spec);
+    if (c->error) return true;
+    emit(c, OP_PATHGETB);
     emit(c, (uint8_t)(idx >> 8));
     emit(c, (uint8_t)(idx & 0xFF));
     return true;
@@ -1078,7 +1705,15 @@ static void compile_expr_at(compiler_t *c, ray_t *ast) {
                 return;
             }
             int32_t slot = find_local(c, ast->i64);
-            if (slot >= 0 && slot < c->n_fixed) {
+            int32_t nvis = 0;
+            if (slot >= c->n_fixed)
+                for (int32_t i = 0; i < c->n_locals; i++) nvis += c->locals[i].sym_id == ast->i64;
+            if (nvis > 1 || (slot >= 0 && c->n_spill > 0 && reads_do_spill(c, ast->i64))) {
+                /* A nested `do`'s `let` hides an outer slot of the name
+                 * (#2060); before it runs, the outer one is seen.  So does
+                 * a `let` in a `do`'s window, kept in its spill frame. */
+                compile_shadowed_load(c, ast->i64);
+            } else if (slot >= 0 && slot < c->n_fixed) {
                 emit(c, OP_LOADENV);
                 emit(c, (uint8_t)slot);
             } else if (slot >= 0) {
@@ -1094,7 +1729,7 @@ static void compile_expr_at(compiler_t *c, ray_t *ast) {
                 /* A member of a local dictionary must resolve through this
                  * frame, not a same-named global root: read the head's slot
                  * and walk the rest, or evaluate the name in a window. */
-                if (!compile_dotted_local(c, ast))
+                if (!compile_dotted_local(c, ast) && !compile_dotted_bound(c, ast))
                     compile_dyn_form(c, ast, true);
             } else if (ast->i64 == sf_self) {
                 /* `self` as a value is the running lambda, as the tree
@@ -1119,6 +1754,12 @@ static void compile_expr_at(compiler_t *c, ray_t *ast) {
     }
 
     if (ast->type != RAY_LIST) {
+        /* A dict literal with a repeated key is refused when it is
+         * evaluated (#2607): the tree walker raises that at run time. */
+        if (ast->type == RAY_DICT) {
+            ray_t *bad = ray_dict_keys_check(((ray_t**)ray_data(ast))[0], "dict");
+            if (bad) { ray_error_free(bad); compile_dyn_form(c, ast, false); return; }
+        }
         int32_t idx = add_constant(c, ast);
         emit_const(c, idx);
         return;
@@ -1248,10 +1889,20 @@ static bool ast_collect_syms_at(ray_t *ast, ray_t **out, bool *dynamic, int dept
     if (ast->type == -RAY_SYM) {
         int64_t id = ast->i64;
         if (id == sf_eval || id == sf_resolve) *dynamic = true;
-        const int64_t *have = (const int64_t*)ray_data(*out);
-        for (int64_t i = 0; i < (*out)->len; i++) if (have[i] == id) return true;
-        *out = ray_vec_append(*out, &id);
-        return *out && !RAY_IS_ERR(*out);
+        /* a dotted name mentions each of its segments too: one named like
+         * a captured local calls what it holds (#2559) */
+        const int64_t *segs = NULL;
+        int nseg = ray_sym_is_dotted(id) ? ray_sym_segs(id, &segs) : 0;
+        for (int s = -1; s < nseg; s++) {
+            int64_t nm = s < 0 ? id : segs[s];
+            const int64_t *have = (const int64_t*)ray_data(*out);
+            bool seen = false;
+            for (int64_t i = 0; i < (*out)->len && !seen; i++) seen = have[i] == nm;
+            if (seen) continue;
+            *out = ray_vec_append(*out, &nm);
+            if (!*out || RAY_IS_ERR(*out)) return false;
+        }
+        return true;
     }
     if (ast->type == RAY_SYM) {
         for (int64_t i = 0; i < ast->len; i++) {
@@ -1354,6 +2005,31 @@ static bool compile_fn_template(compiler_t *c, ray_t *ast) {
     g_template_depth--;
     return ok;
 }
+/* Whether a `fn` literal with these parameters, whose body mentions
+ * `mentioned` (dynamic: uses eval or resolve), may read a name a window
+ * bound with no slot into a spill frame (#2081): with a spill slot open,
+ * a dynamic body, or a name it mentions that is no local, parameter or
+ * builtin.  A template cannot capture such a name, so the literal is made
+ * on the tree walker, whose closure captures it from the spill frames
+ * (ray_env_capture_locals_rows). */
+static bool reads_spill(compiler_t *c, ray_t *params, ray_t *mentioned, bool dynamic) {
+    if (c->n_spill == 0) return false;
+    if (dynamic) return true;
+    const int64_t *ms = (const int64_t *)ray_data(mentioned);
+    for (int64_t i = 0; i < mentioned->len; i++) {
+        int64_t id = ms[i];
+        if (id < 0 || id == sf_self || find_local(c, id) >= 0 || ray_sym_is_reserved(id)) continue;
+        bool param = false;
+        for (int64_t k = 0; k < params->len && !param; k++)
+            param = ray_read_sym(ray_data(params), k, RAY_SYM, params->attrs) == id;
+        if (param) continue;
+        ray_t *g = ray_env_get_global(id);
+        if (g && (g->type == RAY_UNARY || g->type == RAY_BINARY || g->type == RAY_VARY)) continue;
+        return true;
+    }
+    return false;
+}
+
 static bool compile_fn_template_at(compiler_t *c, ray_t *ast) {
     ray_t **elems = (ray_t**)ray_data(ast);
     int64_t n = ray_len(ast);
@@ -1394,6 +2070,7 @@ static bool compile_fn_template_at(compiler_t *c, ray_t *ast) {
     int64_t tweight = 0, tnodes = AST_NAME_NODES;
     for (int64_t i = 2; i < n && ok; i++)
         ok = ast_collect_syms_at(elems[i], &mentioned, &dynamic, 0, &tweight, false, &tnodes);
+    if (ok && reads_spill(c, params, mentioned, dynamic)) ok = false;
     if (!ok) { ray_release(mentioned); if (own_params) ray_release(params); return false; }
 
     /* Capture names and the enclosing slots they come from, in slot order. */
@@ -1419,6 +2096,21 @@ static bool compile_fn_template_at(compiler_t *c, ray_t *ast) {
         ((int64_t*)ray_data(slots))[slots->len++] = c->locals[i].slot;
     }
     ray_release(mentioned);
+    /* A name a nested `do`'s `let` hides (#2060) is captured from the
+     * first of its slots that is bound, innermost first, read into a
+     * private slot: the outer one while the inner `let` has not run. */
+    for (int64_t k = 0; k < names->len && !c->error; k++) {
+        int64_t id = ((int64_t*)ray_data(names))[k];
+        int32_t nvis = 0;
+        for (int32_t i = 0; i < c->n_locals; i++) nvis += c->locals[i].sym_id == id;
+        if (nvis < 2 && !reads_do_spill(c, id)) continue;
+        int32_t tmp = add_local(c, -1);
+        if (tmp < 0) { c->error = true; break; }
+        compile_shadowed_load(c, -1 - id);
+        emit(c, OP_STOREENV);
+        emit(c, (uint8_t)tmp);
+        ((int64_t*)ray_data(slots))[k] = tmp;
+    }
 
     ray_t *body = ray_alloc((size_t)(n - 2) * sizeof(ray_t*));
     ray_t *tmpl = ray_alloc(LAMBDA_SLOTS * sizeof(ray_t*));
@@ -1564,6 +2256,7 @@ static bool compile_lambda_deps(ray_t *lambda, ray_t *capnames, bool dynamic_glo
      * (its `let` had not run when the closure was made), so it reads like
      * a `let` slot: the global of that name, or a name error. */
     c.n_fixed = c.n_locals;
+    c.n_caps_end = c.n_locals;
 
     /* A closure's captures are locals of its body, bound before it runs:
      * a `let` of a captured name writes the same slot, a capture named
@@ -1595,16 +2288,30 @@ static bool compile_lambda_deps(ray_t *lambda, ray_t *capnames, bool dynamic_glo
             }
             ray_release(pairs);
         }
+        c.n_caps_end = c.n_locals;
     }
 
     /* Compile body expressions */
     ray_t *body = LAMBDA_BODY(lambda);
     int64_t body_count = ray_len(body);
     ray_t **body_exprs = (ray_t **)ray_data(body);
+    init_sf_syms();
+    if (body_count > 0) collect_tail_dos(&c, body_exprs[body_count - 1], 0);
+    /* a window in the body may `let` a name with no slot (#2081) */
+    bool window = false;
+    for (int64_t i = 0; i < body_count && !window; i++)
+        window = i < body_count - 1 ? binder_window(&c, body_exprs[i], true, 0)
+                                    : binder_window_nontail(&c, body_exprs[i], 0);
+    if (window && !c.error) {
+        int32_t spill = add_local(&c, -1);
+        if (spill < 0) c.error = true;
+        else { c.spill_slots[c.n_spill++] = spill; c.spill_fn = true; }
+    }
     for (int64_t i = 0; i < body_count; i++) {
         if (i > 0) emit(&c, OP_POP);
         compile_expr(&c, body_exprs[i]);
     }
+    emit_spill_ends(&c);
     emit(&c, OP_RET);
 
     if (c.error) {
@@ -1620,7 +2327,14 @@ static bool compile_lambda_deps(ray_t *lambda, ray_t *capnames, bool dynamic_glo
     }
 
     /* Build bytecode vector */
-    ray_t *bc = ray_alloc(c.code_len);
+    /* After the code, outside len: the count of call heads that are names,
+     * then each one's call opcode offset and name (ray_bc_head_name). */
+    int32_t n_heads = c.n_heads;   /* the inline ones, then heads_obj's */
+    /* then the count of the calls' windows (ray_bc_window), and each one's
+     * call opcode offset and window constant */
+    int32_t n_wins = c.wins_obj ? (int32_t)(c.wins_obj->len / 2) : 0;
+    ray_t *bc = ray_alloc((size_t)c.code_len + sizeof(int32_t) + (size_t)n_heads * BC_HEAD_SZ +
+                          sizeof(int32_t) + (size_t)n_wins * 2 * sizeof(int32_t));
     if (!bc || RAY_IS_ERR(bc)) {   /* the spans are the compiler's until the lambda takes them (#1865) */
         ray_error_free(bc);
         if (c.dbg_obj) ray_release(c.dbg_obj);
@@ -1629,6 +2343,31 @@ static bool compile_lambda_deps(ray_t *lambda, ray_t *capnames, bool dynamic_glo
     bc->type = RAY_U8;
     bc->len = c.code_len;
     memcpy(ray_data(bc), c.code, c.code_len);
+    {
+        uint8_t *t = (uint8_t *)ray_data(bc) + c.code_len;
+        memcpy(t, &n_heads, sizeof(int32_t));
+        t += sizeof(int32_t);
+        for (int32_t i = 0; i < n_heads; i++, t += BC_HEAD_SZ) {
+            int32_t inl = (int32_t)(sizeof(c.heads) / sizeof(c.heads[0]));
+            int32_t ip;
+            int64_t sym;
+            if (i < inl) { ip = c.heads[i].ip; sym = c.heads[i].sym; }
+            else {
+                const int64_t *e = (const int64_t *)ray_data(c.heads_obj) + 2 * (i - inl);
+                ip = (int32_t)e[0]; sym = e[1];
+            }
+            memcpy(t, &ip, sizeof(int32_t));
+            memcpy(t + sizeof(int32_t), &sym, sizeof(int64_t));
+        }
+        memcpy(t, &n_wins, sizeof(int32_t));
+        t += sizeof(int32_t);
+        for (int32_t i = 0; i < n_wins; i++, t += 2 * sizeof(int32_t)) {
+            const int64_t *e = (const int64_t *)ray_data(c.wins_obj) + 2 * i;
+            int32_t ip = (int32_t)e[0], idx = (int32_t)e[1];
+            memcpy(t, &ip, sizeof(int32_t));
+            memcpy(t + sizeof(int32_t), &idx, sizeof(int32_t));
+        }
+    }
 
     /* Build constants list */
     ray_t *consts = ray_alloc(c.n_consts * sizeof(ray_t *));
@@ -1659,6 +2398,58 @@ static bool compile_lambda_deps(ray_t *lambda, ray_t *capnames, bool dynamic_glo
     if (deps) { *deps = c.deps; c.deps = NULL; }
     compiler_destroy(&c);
     return true;
+}
+
+/* The name a call's head was, for the call opcode at ip, from the table
+ * compile_lambda_deps keeps after the code; 0 when the head was not a name.
+ * Read only when the call fails. */
+int64_t ray_bc_head_name(ray_t* bc, int32_t ip) {
+    int kind;
+    return ray_bc_head(bc, ip, &kind);
+}
+
+/* ray_bc_head_name, and what the name was to the body (RAY_BC_HEAD_*). */
+int64_t ray_bc_head(ray_t* bc, int32_t ip, int* kind) {
+    *kind = RAY_BC_HEAD_NAME;
+    if (!bc) return 0;
+    const uint8_t* t = (const uint8_t*)ray_data(bc) + bc->len;
+    int32_t n;
+    memcpy(&n, t, sizeof(int32_t));
+    t += sizeof(int32_t);
+    for (int32_t i = 0; i < n; i++, t += BC_HEAD_SZ) {
+        int32_t at;
+        memcpy(&at, t, sizeof(int32_t));
+        if (at == ip) {
+            int64_t sym;
+            memcpy(&sym, t + sizeof(int32_t), sizeof(int64_t));
+            *kind = (int)(sym >> 32);
+            return sym & INT64_C(0xFFFFFFFF);
+        }
+    }
+    return 0;
+}
+
+/* The window constant the call opcode at ip opens when it calls eval or
+ * resolve (win_append, #2785), or -1: from the table after the call-head
+ * table.  Read only when such a call runs. */
+int32_t ray_bc_window(ray_t* bc, int32_t ip) {
+    if (!bc) return -1;
+    const uint8_t* t = (const uint8_t*)ray_data(bc) + bc->len;
+    int32_t n;
+    memcpy(&n, t, sizeof(int32_t));
+    t += sizeof(int32_t) + (size_t)n * BC_HEAD_SZ;
+    memcpy(&n, t, sizeof(int32_t));
+    t += sizeof(int32_t);
+    for (int32_t i = 0; i < n; i++, t += 2 * sizeof(int32_t)) {
+        int32_t at;
+        memcpy(&at, t, sizeof(int32_t));
+        if (at == ip) {
+            int32_t idx;
+            memcpy(&idx, t + sizeof(int32_t), sizeof(int32_t));
+            return idx;
+        }
+    }
+    return -1;
 }
 
 ray_span_t ray_bc_dbg_get(ray_t* dbg, int32_t ip) {

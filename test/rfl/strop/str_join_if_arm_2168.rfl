@@ -1,0 +1,70 @@
+;; str-join of a column in an arm of an if reads the rows the direct call
+;; reads, as an aggregate in that arm does: the whole table, the kept rows
+;; under where:, each group's rows under by: (#2168).  An update's if that
+;; chooses per row joined each row's own cell, an update under where: took
+;; the whole table's join, and a select by: took the whole table's join in
+;; every group.
+
+(set T (table [k s g l] (list [1 2 3 4] (list "ax" "b" "c" "d") ['u 'u 'v 'v] (list ["a" "b"] ["c"] ["d" "e"] ["f"]))))
+(set Z (take T 0))
+(set H (fn [x] (str-join x "-")))
+(set HI (fn [c x] (if c (str-join x "-") "z")))
+
+;; The direct call over the rows each form reads.
+(if (> [1 2 3 4] 1) (str-join (list "ax" "b" "c" "d") "-") "z") -- ["z" "ax-b-c-d" "ax-b-c-d" "ax-b-c-d"]
+(if (> [1 2] 1) (str-join (list "ax" "b") "-") "z") -- ["z" "ax-b"]
+
+;; update, keyless: the whole table's join where the row takes the arm.
+(at (update {r: (if (> k 1) (str-join s "-") "z") from: T}) 'r) -- ["z" "ax-b-c-d" "ax-b-c-d" "ax-b-c-d"]
+(at (update {r: (if (< k 2) "z" (str-join s "-")) from: T}) 'r) -- ["z" "ax-b-c-d" "ax-b-c-d" "ax-b-c-d"]
+(at (update {r: (if (> k 1) (H s) "z") from: T}) 'r) -- ["z" "ax-b-c-d" "ax-b-c-d" "ax-b-c-d"]
+(at (update {r: (if (> k 1) ((fn [x] (str-join x "-")) s) "z") from: T}) 'r) -- ["z" "ax-b-c-d" "ax-b-c-d" "ax-b-c-d"]
+(at (update {r: (if (> k 1) (concat (str-join s "-") "!") "z") from: T}) 'r) -- ["z" "ax-b-c-d!" "ax-b-c-d!" "ax-b-c-d!"]
+(at (update {r: (if (> k 2) (str-join s "-") (if (> k 1) "y" "z")) from: T}) 'r) -- ["z" "y" "ax-b-c-d" "ax-b-c-d"]
+(at (update {r: (if (> k 1) (str-join (at l 0) "-") "z") from: T}) 'r) -- ["z" "a-b" "a-b" "a-b"]
+(at (update {a: k r: (if (> k 1) (str-join s "-") "z") from: T}) 'r) -- ["z" "ax-b-c-d" "ax-b-c-d" "ax-b-c-d"]
+
+;; update under where: the kept rows' join, written to the kept rows.
+(at (update {r: (if (> 1 0) (str-join s "-") "z") from: T where: (> k 2)}) 'r) -- ["" "" "c-d" "c-d"]
+(at (update {r: (if (> k 1) (str-join s "-") "z") from: T where: (> k 2)}) 'r) -- ["" "" "c-d" "c-d"]
+(at (update {r: (if (> k 1) (H s) "z") from: T where: (> k 2)}) 'r) -- ["" "" "c-d" "c-d"]
+(at (update {r: (if (> k 1) ((fn [x] (str-join x "-")) s) "z") from: T where: (> k 2)}) 'r) -- ["" "" "c-d" "c-d"]
+(at (update {r: (if (> k 1) (concat (str-join s "-") "!") "z") from: T where: (> k 2)}) 'r) -- ["" "" "c-d!" "c-d!"]
+(at (update {r: (if (> k 1) (str-join (at l 0) "-") "z") from: T where: (> k 2)}) 'r) -- ["" "" "d-e" "d-e"]
+
+;; update by: each group's join.
+(at (update {r: (if (> k 1) (str-join s "-") "z") from: T by: g}) 'r) -- ["z" "ax-b" "c-d" "c-d"]
+(at (update {r: (if (> k 1) (H s) "z") from: T by: g}) 'r) -- ["z" "ax-b" "c-d" "c-d"]
+(at (update {r: (if (> k 1) ((fn [x] (str-join x "-")) s) "z") from: T by: g}) 'r) -- ["z" "ax-b" "c-d" "c-d"]
+(at (update {r: (if (> k 2) (str-join s "-") (if (> k 1) "y" "z")) from: T by: g}) 'r) -- ["z" "y" "c-d" "c-d"]
+
+;; select by: each group's join, not the whole table's.
+(at (select {r: (if (> k 0) (str-join s "-") "") from: T by: g}) 'r) -- (list ["ax-b" "ax-b"] ["c-d" "c-d"])
+(at (select {r: (if (> k 1) (str-join s "-") "z") from: T by: g}) 'r) -- (list ["z" "ax-b"] ["c-d" "c-d"])
+(at (select {r: (if (< k 2) "z" (str-join s "-")) from: T by: g}) 'r) -- (list ["z" "ax-b"] ["c-d" "c-d"])
+(at (select {r: (if (> k 1) (H s) "z") from: T by: g}) 'r) -- (list ["z" "ax-b"] ["c-d" "c-d"])
+(at (select {r: (if (> k 1) ((fn [x] (str-join x "-")) s) "z") from: T by: g}) 'r) -- (list ["z" "ax-b"] ["c-d" "c-d"])
+(at (select {r: (if (> k 1) (concat (str-join s "-") "!") "z") from: T by: g}) 'r) -- (list ["z" "ax-b!"] ["c-d!" "c-d!"])
+(at (select {r: (HI (> k 1) s) from: T by: g}) 'r) -- (list ["z" "ax-b"] ["c-d" "c-d"])
+(at (select {r: (if (> k 1) (str-join s "-") "z") from: T where: (> k 1) by: g}) 'r) -- (list ["b"] ["c-d" "c-d"])
+(at (select {r: (if (> k 2) (str-join s "-") (if (> k 1) "y" "z")) from: T where: (> k 1) by: g}) 'r) -- (list ["y"] ["c-d" "c-d"])
+;; beside a row column, under by: too: the group's join
+(at (select {r: (concat s (str-join s "-")) from: T by: g}) 'r) -- (list ["axax-b" "bax-b"] ["cc-d" "dc-d"])
+(at (select {r: (and (> k 1) (== (str-join s "-") "ax-b")) from: T by: g}) 'r) -- (list [false true] [false false])
+
+;; A helper whose body holds the if: as its body written in place.
+(at (select {r: (HI (> k 1) s) from: T}) 'r) -- ["z" "ax-b-c-d" "ax-b-c-d" "ax-b-c-d"]
+(at (select {r: (HI (> k 1) s) from: T where: (> k 2)}) 'r) -- ["c-d" "c-d"]
+(at (update {r: (HI (> k 1) s) from: T}) 'r) -- ["z" "ax-b-c-d" "ax-b-c-d" "ax-b-c-d"]
+
+;; No rows, one row.
+(count (at (update {r: (if (> k 1) (str-join s "-") "z") from: Z}) 'r)) -- 0
+(count (at (select {r: (if (> k 1) (str-join s "-") "z") from: Z by: g}) 'r)) -- 0
+(at (update {r: (if (> k 1) (str-join s "-") "z") from: (take T 1)}) 'r) -- ["z"]
+(at (update {r: (if (> k 0) (str-join s "-") "z") from: (take T 1)}) 'r) -- ["ax"]
+(at (select {r: (if (> k 0) (str-join s "-") "z") from: (take T 1) by: g}) 'r) -- (list ["ax"])
+
+;; Without str-join of a column the if reads each row as before.
+(at (update {r: (if (> k 1) s "z") from: T}) 'r) -- ["z" "b" "c" "d"]
+(at (update {r: (if (> k 1) (str-join ["p" "q"] "-") "z") from: T}) 'r) -- ["z" "p-q" "p-q" "p-q"]
+(at (select {r: (if (> k 1) (upper s) s) from: T by: g}) 'r) -- (list ["ax" "B"] ["C" "D"])

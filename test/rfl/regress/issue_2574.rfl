@@ -1,0 +1,71 @@
+;; #2574: in a keyless select, a named helper whose body reads a member
+;; through a dotted name is called once over the column, as its at
+;; spelling and its direct call are, also when the member is named like a
+;; builtin, a parameter or a let, and when an accessor follows it.
+(set t (table [v] (list [1 2 3 4])))
+(set P (table [date count price] (list [2024.01.01 2024.01.02 2024.01.03 2024.01.04] [5 6 7 8] [10 20 30 40])))
+(set T2 (table [a] (list [10 20 30 40])))
+(set D {a: [10 20 30 40] s: 5})
+(set E {type: [1 2 3 4]})
+
+;; a member named like a builtin
+(set h2 (fn [zz] (+ zz P.count)))
+(set h3 (fn [zz] (+ zz (at P 'count))))
+(at (select {r: (h2 v) from: t}) 'r) -- (at (select {r: (h3 v) from: t}) 'r)
+(at (select {r: (h2 v) from: t}) 'r) -- (h2 [1 2 3 4])
+(select {r: (h2 v) from: t where: (> v 2)}) !- length
+(select {r: (h3 v) from: t where: (> v 2)}) !- length
+(set he (fn [zz] (+ zz E.type)))
+(at (select {r: (he v) from: t}) 'r) -- (he [1 2 3 4])
+;; a head the helper, or a lambda it is written in, can bind (a let
+;; before or after the read, or a parameter): row by row, as the same
+;; helper without that binding, and as before
+(set X (table [b] (list [1 2 3 4])))
+(set h4 (fn [zz] (let q P) (count q.date)))
+(at (select {r: (h4 v) from: t}) 'r) -- [4 4 4 4]
+(set c1 (fn [zz] (let r (count X.count)) r))
+(set c2 (fn [zz] (let r (count X.count)) (let X P) r))
+(at (select {r: (c2 v) from: t}) 'r) -- (at (select {r: (c1 v) from: t}) 'r)
+(at (select {r: (c2 v) from: t}) 'r) -- [1 1 1 1]
+(set c5 (fn [zz] (let r (enlist zz X.count)) (let X P) r))
+(set c6 (fn [zz] (let r (enlist zz X.count)) r))
+(at (select {r: (c5 v) from: t}) 'r) -- (at (select {r: (c6 v) from: t}) 'r)
+(set g1 (fn [zz] (let P X) ((fn [y] (count P.count)) zz)))
+(set g3 (fn [zz] ((fn [y] (count X.count)) zz)))
+(set g4 (fn [P] ((fn [y] (count P.count)) P)))
+(at (select {r: (g1 v) from: t}) 'r) -- (at (select {r: (g3 v) from: t}) 'r)
+(at (select {r: (g4 v) from: t}) 'r) -- (at (select {r: (g3 v) from: t}) 'r)
+(at (select {r: (g3 v) from: t}) 'r) -- [1 1 1 1]
+;; a lambda written in one whose frame binds no head: called once
+(set g5 (fn [zz] (let w 1) ((fn [y] (+ y P.count)) zz)))
+(at (select {r: (g5 v) from: t}) 'r) -- (g5 [1 2 3 4])
+;; a member named like a parameter or a let of the helper
+(set h8 (fn [a] (+ a T2.a)))
+(set h9 (fn [zz] (let a count) (+ zz T2.a)))
+(at (select {r: (h8 v) from: t}) 'r) -- (h8 [1 2 3 4])
+(at (select {r: (h9 v) from: t}) 'r) -- (h9 [1 2 3 4])
+
+;; a member followed by an accessor
+(set h5 (fn [zz] (+ zz T2.a.neg)))
+(set h6 (fn [zz] (let q T2) (+ zz q.a.reverse)))
+(set h7 (fn [zz] (+ zz D.s.neg)))
+(set h10 (fn [zz] (+ zz P.count.neg)))
+(set h5a (fn [zz] (+ zz (neg (at T2 'a)))))
+(at (select {r: (h5 v) from: t}) 'r) -- (at (select {r: (h5a v) from: t}) 'r)
+(at (select {r: (h5 v) from: t}) 'r) -- (h5 [1 2 3 4])
+(at (select {r: (h6 v) from: t}) 'r) -- (h6 [1 2 3 4])
+(at (select {r: (h7 v) from: t}) 'r) -- (h7 [1 2 3 4])
+(at (select {r: (h10 v) from: t}) 'r) -- (h10 [1 2 3 4])
+(select {r: (h5 v) from: t where: (> v 1)}) !- length
+(select {r: (h5a v) from: t where: (> v 1)}) !- length
+
+;; an accessor, no member: as before
+(set d 2024.03.02)
+(set hd (fn [zz] (+ zz d.dd)))
+(at (select {r: (hd v) from: t}) 'r) -- [3 4 5 6]
+;; a head a column of the query hides: as before
+(set t3 (table [v P] (list [1 2 3 4] [7 7 7 7])))
+(set hp (fn [zz] (+ zz P.count)))
+(at (select {r: (hp v) from: t3}) 'r) -- [2 3 4 5]
+;; written in place: a whole enlist reads the member once, as named
+(at (select {r: ((fn [a] (let w (+ a T2.a)) (enlist w)) v) from: t}) 'r) -- (list (+ [1 2 3 4] (at T2 'a)))

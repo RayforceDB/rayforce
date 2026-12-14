@@ -1,0 +1,26 @@
+;; A dotted name in a query whose segment names a let of the query's do is
+;; read by a function object the planner makes for the walk (#2567).  That
+;; object is the core's own, made with ray_fn_core_vary: a query calls it
+;; as it calls the plain spelling (dd head) written in the same place, as
+;; many times under by:, not as a native an embedder makes.
+(set E {a: 1 b: 2})
+(set D {dd: 7 x: 1})
+(set M {x: [1 2 3]})
+(set t (table [k w] (list [1 1 2] [1 2 3])))
+(set tl (table [k w] (list [1 1 2] (list [1 2] [3] [4 5 6]))))
+(set n 0)
+(set cf (fn [x] (do (set n (+ n 1)) 42)))
+(set cx (fn [x] (do (set n (+ n 1)) x)))
+(do (set n 0) (select {r: (do (let dd cf) E.dd) from: t by: k}) n) -- (do (set n 0) (select {r: (do (let dd cf) (dd E)) from: t by: k}) n)
+(do (set n 0) (select {r: (do (let dd cf) E.dd) from: t by: k}) n) -- 1
+(do (set n 0) (select {r: (do (let dd cx) E.dd) from: tl by: k}) n) -- 1
+(select {r: (do (let dd cx) E.dd) from: t by: k}) -- (select {r: (do (let dd cx) (dd E)) from: t by: k})
+(do (set n 0) (select {r: (do (let dd cf) M.x.dd) from: tl by: k}) n) -- 1
+(do (set n 0) (select {r: (do (let dd cx) M.x.dd) from: t by: k}) n) -- 1
+(do (set n 0) (select {r: (do (let dd cx) D.x.dd) from: t by: k}) n) -- 1
+(do (set n 0) (select {r: (do (let dd cf) D.x.dd) from: tl by: k}) n) -- 1
+(do (set n 0) (select {r: (do (let dd cf) w.dd) from: tl by: k}) n) -- (do (set n 0) (select {r: (do (let dd cf) (dd w)) from: tl by: k}) n)
+(do (set n 0) (select {r: (do (let dd cf) w.dd) from: tl by: k}) n) -- 3
+(do (set n 0) (select {r: (do (let dd cx) w.dd) from: tl by: k}) n) -- (do (set n 0) (select {r: (do (let dd cx) (dd w)) from: tl by: k}) n)
+(select {r: (do (let dd cx) w.dd) from: tl by: k}) -- (select {r: (do (let dd cx) (dd w)) from: tl by: k})
+(at (select {r: (do (let dd cx) w.dd) from: tl by: k}) 'r) -- (list (list [1 2] [3]) (list [4 5 6]))

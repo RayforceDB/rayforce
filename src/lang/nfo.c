@@ -78,6 +78,64 @@ void ray_nfo_insert(ray_t* nfo, ray_t* node, ray_span_t span) {
     if (new_vals != vals) slots[3] = new_vals;
 }
 
+/* The newest record of each node of a long nfo, so a lookup does not scan
+ * the records newest first: compiling a body asks for every node it emits,
+ * which scanned past every record made after the node — quadratic in a long
+ * body, and in the forms after it in its text.  Per thread, one nfo at a
+ * time: a table of record positions over the nfo's first `n` records, made
+ * again when the nfo or its record count is another.  It holds a reference
+ * to the nfo, so its address names it while the entry lives.  An nfo of
+ * fewer than NFO_GET_INDEX_MIN records is scanned. */
+#define NFO_GET_INDEX_MIN 256
+static _Thread_local struct {
+    ray_t*   nfo;
+    ray_t*   tab;     /* positions, -1 empty */
+    uint64_t mask;
+    int64_t  n;       /* the records the table holds */
+} nfo_get_index;
+
+static void nfo_get_index_drop(void) {
+    if (nfo_get_index.nfo) ray_release(nfo_get_index.nfo);
+    if (nfo_get_index.tab) ray_free(nfo_get_index.tab);
+    nfo_get_index.nfo = nfo_get_index.tab = NULL;
+    nfo_get_index.n = 0;
+}
+
+static inline uint64_t nfo_key_slot(int64_t key, uint64_t mask) {
+    uint64_t h = (uint64_t)key * 0x9E3779B97F4A7C15ULL;
+    return (h ^ (h >> 29)) & mask;
+}
+
+/* The position of the newest record of `needle` among the n records of
+ * `nfo` (keys `k`), -1 when none; -2 when the table cannot be made (the
+ * caller scans). */
+static int64_t nfo_get_indexed(ray_t* nfo, const int64_t* k, int64_t n, int64_t needle) {
+    if (nfo_get_index.nfo != nfo || nfo_get_index.n != n) {
+        uint64_t cap = 1024;
+        while (cap < (uint64_t)n * 2) cap <<= 1;
+        ray_t* tab = ray_alloc(cap * sizeof(int64_t));
+        if (!tab || RAY_IS_ERR(tab)) return -2;
+        ray_retain(nfo);
+        nfo_get_index_drop();
+        int64_t* t = (int64_t*)ray_data(tab);
+        for (uint64_t i = 0; i < cap; i++) t[i] = -1;
+        for (int64_t i = 0; i < n; i++) {
+            uint64_t s = nfo_key_slot(k[i], cap - 1);
+            while (t[s] >= 0 && k[t[s]] != k[i]) s = (s + 1) & (cap - 1);
+            t[s] = i;   /* a later record of the same node replaces the earlier */
+        }
+        nfo_get_index.nfo = nfo;
+        nfo_get_index.tab = tab;
+        nfo_get_index.mask = cap - 1;
+        nfo_get_index.n = n;
+    }
+    const int64_t* t = (const int64_t*)ray_data(nfo_get_index.tab);
+    uint64_t mask = nfo_get_index.mask;
+    for (uint64_t s = nfo_key_slot(needle, mask); t[s] >= 0; s = (s + 1) & mask)
+        if (k[t[s]] == needle) return t[s];
+    return -1;
+}
+
 ray_span_t ray_nfo_get(ray_t* nfo, ray_t* node) {
     ray_span_t none = { .id = 0 };
     if (!nfo) return none;
@@ -90,6 +148,15 @@ ray_span_t ray_nfo_get(ray_t* nfo, ray_t* node) {
     int64_t n      = ray_len(keys);
     int64_t* kdata = (int64_t*)ray_data(keys);
     int64_t* vdata = (int64_t*)ray_data(vals);
+
+    if (n >= NFO_GET_INDEX_MIN) {
+        int64_t i = nfo_get_indexed(nfo, kdata, n, needle);
+        if (i != -2) {
+            ray_span_t span = none;
+            if (i >= 0) span.id = vdata[i];
+            return span;
+        }
+    }
 
     /* Newest first: the parser frees some nodes it recorded (a lambda's
      * parameter vector, for one), and a node allocated later at the same
@@ -126,6 +193,7 @@ static _Thread_local struct { ray_t* src; ray_t* starts; } nfo_line_cache[NFO_LI
 static _Thread_local int nfo_line_cache_next;
 
 void ray_nfo_line_cache_clear(void) {
+    nfo_get_index_drop();
     for (int i = 0; i < NFO_LINE_CACHE; i++) {
         if (nfo_line_cache[i].src) ray_release(nfo_line_cache[i].src);
         if (nfo_line_cache[i].starts) ray_release(nfo_line_cache[i].starts);

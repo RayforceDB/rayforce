@@ -1,0 +1,81 @@
+;; #2560: a named helper whose body reads a member through a dotted name
+;; answers in a keyless select as the same helper spelled with at, and as
+;; its direct call: called once over the column, not row by row.
+(set t (table [v k] (list [1 2 3 4] ['a 'b 'a 'b])))
+(set T2 (table [a] (list [10 20 30 40])))
+(set D {a: [10 20 30 40] s: 5})
+(set N {b: {c: [10 20 30 40]}})
+(set hd (fn [zz] (let q T2) (+ zz q.a)))
+(set ha (fn [zz] (let q T2) (+ zz (at q 'a))))
+(set hg (fn [zz] (+ zz T2.a)))
+(set hn (fn [zz] (+ zz N.b.c)))
+(set hx (fn [zz] (let q T2) (let w q.a) (+ zz w)))
+(set hs (fn [zz] (let q D) (if (> (count zz) 2) q.s 0)))
+(set hb (fn [zz] T2.a))
+
+(at (select {r: (hd v) from: t}) 'r) -- [11 22 33 44]
+(at (select {r: (hg v) from: t}) 'r) -- [11 22 33 44]
+(at (select {r: (hn v) from: t}) 'r) -- [11 22 33 44]
+(at (select {r: (hx v) from: t}) 'r) -- [11 22 33 44]
+(at (select {r: (hd v) from: t}) 'r) -- (at (select {r: (ha v) from: t}) 'r)
+(at (select {r: (hd v) from: t}) 'r) -- (hd [1 2 3 4])
+(at (update {r: (hd v) from: t}) 'r) -- [11 22 33 44]
+;; under where: the dotted spelling is called once with the kept rows, as
+;; its direct call is: three values beside T2's four.  The at spelling is
+;; written in place as its do (#2641), whose (at q 'a) is a vector as long
+;; as the table, read as a column (#2643), as the do written there reads it
+(select {r: (hd v) from: t where: (> v 1)}) !- length
+(at (select {r: (ha v) from: t where: (> v 1)}) 'r) -- [22 33 44]
+(at (select {r: (ha v) from: t where: (> v 1)}) 'r) -- (at (select {r: (do (let q T2) (+ v (at q 'a))) from: t where: (> v 1)}) 'r)
+(hd [2 3 4]) !- length
+(at (select {r: (hs v) from: t}) 'r) -- [5]
+(at (select {r: (hs v) from: t}) 'r) -- (at (select {r: ((fn [zz] (let q D) (if (> (count zz) 2) (at q 's) 0)) v) from: t}) 'r)
+(at (select {r: (hb v) from: t}) 'r) -- [10 20 30 40]
+
+;; under by: a free vector as long as the table is read as rows, as before
+(at (select {r: (hg v) from: t by: k}) 'r) -- (list [11 33] [22 44])
+
+;; a segment that names a function is a call, not a member read: as before
+(set d 2024.03.02)
+(set hdd (fn [zz] (+ zz d.dd)))
+(at (select {r: (hdd v) from: t}) 'r) -- [3 4 5 6]
+
+;; a segment named like a parameter or a let of the helper's body, where
+;; the head holds a member of that name: the member, read once (#2574)
+(set hpa (fn [a] (+ a T2.a)))
+(set hla (fn [zz] (let a count) (+ zz T2.a)))
+(at (select {r: (hpa v) from: t}) 'r) -- (hpa [1 2 3 4])
+(at (select {r: (hla v) from: t}) 'r) -- (hla [1 2 3 4])
+(hpa [1 2 3 4]) -- [11 22 33 44]
+
+;; a lambda written in place and inlined is read as its inlined text, whose
+;; dotted read of a table column is a vector as long as the table beside
+;; the column: read as a column, as the direct call reads it (#2643); one
+;; whose dotted name reads a let of its body is called, as the named helper
+;; is (#2637)
+(at (select {r: ((fn [zz] (+ zz T2.a)) v) from: t}) 'r) -- [11 22 33 44]
+(at (select {r: ((fn [zz] (let q T2) (+ zz q.a)) v) from: t}) 'r) -- [11 22 33 44]
+;; a parameter named like the member is not inlined: called once, as the
+;; direct call ((fn [a] (+ a T2.a)) [1 2 3 4]) gives (#2574)
+(at (select {r: ((fn [a] (+ a T2.a)) v) from: t}) 'r) -- [11 22 33 44]
+(set hz (fn [zz] (let y (* zz 2)) (if (> (count zz) 0) y 0)))
+;; T2.a beside it is read as a column, as a global holding it is (#2643)
+(at (select {r: (+ (hz v) T2.a) from: t}) 'r) -- [12 24 36 48]
+(select {r: (+ (hz v) T2.a) from: t by: k}) !- length
+;; a whole enlist of a let that reads the member: once, named or written
+;; in place, as the at spelling and the direct call (#2549)
+(set he (fn [zz] (let w (+ zz T2.a)) (enlist w)))
+(at (select {r: (he v) from: t}) 'r) -- (list [11 22 33 44])
+(at (select {r: ((fn [zz] (let w (+ zz T2.a)) (enlist w)) v) from: t}) 'r) -- (list [11 22 33 44])
+(at (select {r: (he v) from: t}) 'r) -- (at (select {r: ((fn [zz] (let w (+ zz (at T2 'a))) (enlist w)) v) from: t}) 'r)
+(he [1 2 3 4]) -- (list [11 22 33 44])
+;; in place too, a segment named like its parameter or let, where the
+;; head holds a member of that name: the member, once (#2574)
+(at (select {r: ((fn [a] (let w (+ a T2.a)) (enlist w)) v) from: t}) 'r) -- (list [11 22 33 44])
+(at (select {r: ((fn [zz] (let a count) (let w (+ zz T2.a)) (enlist w)) v) from: t}) 'r) -- (list [11 22 33 44])
+;; a helper whose first statement is the bare name fn: its statements, not
+;; a lambda written in place
+(set hf (fn [zz] fn (let q T2) (+ zz q.a)))
+(at (select {r: (hf v) from: t}) 'r) -- [11 22 33 44]
+(at (select {r: (hf v) from: t}) 'r) -- (at (select {r: ((fn [zz] fn (let q T2) (+ zz (at q 'a))) v) from: t}) 'r)
+(at (select {r: (hf v) from: t}) 'r) -- (hf [1 2 3 4])

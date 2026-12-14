@@ -32,7 +32,7 @@
 ;; value columns instead — robust to whichever side (or neither) carries the
 ;; extra provenance column.
 
-(.sys.exec "rm -rf /tmp/rfl_join_bcast_p /tmp/rfl_join_bcast_sp")
+(.sys.exec "rm -rf /tmp/rfl_join_bcast_p /tmp/rfl_join_bcast_sp /tmp/rfl_join_bcast_m")
 
 ;; ── PARTED: 3 day-segments, columns [Sym V]. ────────────────────────────────
 ;;   Day 1: a, b        Day 2: b, c        Day 3: b, d
@@ -56,14 +56,10 @@
 (set SMALL (table [Sym W] (list [a b b c e] (as 'I64 [10 20 21 30 50]))))
 
 ;; SMALL_FULL is SMALL minus 'e': FULL join's right-only-unmatched path
-;; coalesces the right key into the LEFT-typed output column, and PARTED's
-;; Sym column is a FILE-domain (on-disk vocabulary) column when it's the
-;; left operand — 'e' was never interned into that on-disk vocabulary, so
-;; representing it there fails with a "domain" error.  That's a real,
-;; pre-existing FULL-join representability limit for FILE-domain SYM
-;; columns, orthogonal to broadcast streaming (FULL never streams here
-;; regardless); side-step it for this decline-path test by using a right
-;; side whose every Sym already exists somewhere in PARTED.
+;; coalesces the right key into the LEFT-typed output column, which keeps
+;; PARTED's FILE domain while every right-only key is in its vocabulary.
+;; 'e' is not ('e' moves the column to runtime ids: the FULL-with-SMALL
+;; case below).
 (set SMALL_FULL (table [Sym W] (list [a b b c] (as 'I64 [10 20 21 30]))))
 
 ;; A second parted table, for the both-sides-parted decline case.
@@ -181,6 +177,14 @@
 (at RS7bs 'W) -- (at RF7bs 'W)
 (at RS7bs 'V) -- (at RF7bs 'V)
 
+;; FULL with a right-only key no symfile holds ('e')
+(set RS7c (xasc (full-join [Sym] PARTED SMALL) [Sym V W]))
+(set RF7c (xasc (full-join [Sym] FLAT SMALL) [Sym V W]))
+(at RS7c 'Sym) -- (at RF7c 'Sym)
+(at RS7c 'Sym) -- [a b b b b b b c d e]
+(at RS7c 'V) -- (at RF7c 'V)
+(at RS7c 'W) -- (at RF7c 'W)
+
 ;; BOTH sides parted — decline (only exactly-one-side-parted is eligible).
 (set B8 (at (.sys.mem) 'join-perpart-runs))
 (set RS8 (inner-join [Sym] PARTED SMALL_PARTED))
@@ -194,5 +198,25 @@
 (at RS8s 'V) -- (at RF8s 'V)
 (at RS8s 'W) -- (at RF8s 'W)
 
+;; ── many segments: the per-segment results, and a flattened side's
+;; segments, are merged once, each copied once.  40 segments with a STR
+;; column held in pools and an F64 whose nulls sit in a few of them.
+(.sys.exec "rm -rf /tmp/rfl_join_bcast_m")
+(set r (til 200))
+(set ML (table [Sym V S F] (list (at [a b c d e] (% r 5)) r (map (fn [x] (concat "a string long enough for the pool " (as 'STR x))) r) (at (concat [0Nf] (as 'F64 r)) (* (+ r 1) (as 'I64 (> (% r 37) 0)))))))
+(map (fn [i] (.db.splayed.set (concat "/tmp/rfl_join_bcast_m/" (concat (as 'STR (+ 2024.01.01 i)) "/t/")) (at ML (+ (* 5 i) (til 5))) "/tmp/rfl_join_bcast_m/.sym")) (til 40))
+(set MP (.db.parted.get "/tmp/rfl_join_bcast_m/" 't))
+(count MP) -- 200
+(set MR (table [Sym W] (list [a b c d x] [1 2 3 4 5])))
+(set B9 (at (.sys.mem) 'join-perpart-runs))
+(set MJ (inner-join [Sym] MP MR))
+(- (at (.sys.mem) 'join-perpart-runs) B9) -- 40
+(xasc (xcols MJ [Sym V S F W]) [V]) -- (xasc (inner-join [Sym] ML MR) [V])
+(xasc (xcols (left-join [Sym] MP MR) [Sym V S F W]) [V]) -- (xasc (left-join [Sym] ML MR) [V])
+(xasc (xcols (anti-join [Sym] MP MR) [Sym V S F]) [V]) -- (xasc (anti-join [Sym] ML MR) [V])
+;; the right side parted, and a full join: MP is flattened
+(xasc (xcols (left-join [Sym] MR MP) [Sym W V S F]) [Sym V]) -- (xasc (left-join [Sym] MR ML) [Sym V])
+(xasc (xcols (full-join [Sym] MP MR) [Sym V S F W]) [Sym V]) -- (xasc (full-join [Sym] ML MR) [Sym V])
+
 ;; ─── cleanup ─────────────────────────────────────────────────────────────
-(.sys.exec "rm -rf /tmp/rfl_join_bcast_p /tmp/rfl_join_bcast_sp")
+(.sys.exec "rm -rf /tmp/rfl_join_bcast_p /tmp/rfl_join_bcast_sp /tmp/rfl_join_bcast_m")

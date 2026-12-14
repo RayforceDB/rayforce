@@ -1,0 +1,54 @@
+;; @requires: posix  (parted fixture under /tmp, cleaned through a POSIX shell via .sys.exec)
+;; A select whose output is a multi-form do (hoisted) over a parted table
+;; reads the partitions its where: keeps, then the kept rows partition by
+;; partition, as the select without the do reads them (#2349): it used to
+;; decode each column the do reads from every partition.  The answers are
+;; the flat table's; lang/eval/hoisted_do_parted_prune counts the pruning.
+(set R (format "/tmp/rfl_hoisted_do_parted_prune_2349_%" (get (.sys.info) 'pid)))
+(.sys.exec (format "rm -rf %" R)) -- 0
+(set F (table [date v w g] (list [2024.01.01 2024.01.01 2024.01.01 2024.01.01 2024.01.01 2024.01.03 2024.01.03 2024.01.03 2024.01.03 2024.01.03 2024.01.03 2024.01.03 2024.01.03 2024.01.04] (+ 1 (til 14)) (* 10 (+ 1 (til 14))) [1 2 3 1 2 3 1 2 3 1 2 3 1 2])))
+(set wr (fn [d] (.db.splayed.set (format "%/%/t/" R d) (select {v: v w: w g: g from: F where: (== date d)}) (format "%/.sym" R))))
+(count (map wr [2024.01.01 2024.01.02 2024.01.03 2024.01.04])) -- 4
+(set P (.db.parted.get (format "%/" R) 't))
+(set h (fn [x] (* x 2)))
+;; one partition kept: under by:, without it, a value per group, per row
+(at (select {r: (do (let c (* v 2)) (sum c)) from: P where: (== date 2024.01.03) by: g}) 'r) -- [54 60 38]
+(at (select {r: (do (let c (* v 2)) (sum c)) from: P where: (== date 2024.01.03)}) 'r) -- [152]
+(at (select {r: (do (let m (sum v)) (* m 2)) from: P where: (== date 2024.01.03) by: g}) 'r) -- [54 60 38]
+(at (select {r: (do (let c (* v 2)) c) from: P where: (== date 2024.01.04)}) 'r) -- [28]
+(at (select {r: (do (let c (sums v)) c) from: P where: (== date 2024.01.03)}) 'r) -- [6 13 21 30 40 51 63 76]
+(at (select {r: (h (do (let c (* v 2)) c)) from: P where: (== date 2024.01.04)}) 'r) -- [56]
+;; a where: on the key and a column, on a column alone, a set of days
+(at (select {r: (do (let c (* v 2)) (sum c)) from: P where: (and (== date 2024.01.03) (> v 7)) by: g}) 'r) -- [38 42 46]
+(at (select {r: (do (let c (* v 2)) (sum c)) from: P where: (== w 30) by: g}) 'r) -- [6]
+(at (select {r: (do (let c (* v 2)) (sum c)) from: P where: (in date [2024.01.01 2024.01.04]) by: g}) 'r) -- [10 42 6]
+;; no partition kept: the empty answer of the flat table
+(at (select {r: (do (let c (* v 2)) (sum c)) from: P where: (== date 2024.01.09)}) 'r) -- [0]
+(count (select {r: (do (let c (* v 2)) (sum c)) from: P where: (== date 2024.01.09) by: g})) -- 0
+;; each the flat table's answer
+(set Q (list (fn [t] (select {r: (do (let c (* v 2)) (sum c)) from: t where: (== date 2024.01.03) by: g})) (fn [t] (select {r: (do (let c (- v (avg v))) c) from: t where: (== date 2024.01.03)})) (fn [t] (select {r: (do (let c v) (if (> c 5) c 0)) from: t where: (> date 2024.01.02)})) (fn [t] (select {r: (do (let m (sum v)) (* m 2)) from: t where: (< date 2024.01.03) by: g})) (fn [t] (update {r: (do (let c (* v 2)) (sum c)) from: t where: (== date 2024.01.03)})) (fn [t] (select {r: (sum (do (let c (* v 2)) c)) from: t where: (== date 2024.01.01) by: g}))))
+(map (fn [q] (identical (at (q P) 'r) (at (q F) 'r))) Q) -- [true true true true true true]
+;; a ragged table, one partition without the column w: its rows read as nulls
+(set RG (format "%/rg" R))
+(.db.splayed.set (format "%/2024.01.01/t/" RG) (table [v w] (list [1 2 3] [10 20 30])))
+(.db.splayed.set (format "%/2024.01.02/t/" RG) (table [v w] (list [4 5 6 7] [40 50 60 70])))
+(.db.splayed.set (format "%/2024.01.03/t/" RG) (table [v] (list [8 9])))
+(set PR (.db.parted.get (format "%/" RG) 't))
+(at (select {r: (do (let c (+ v w)) c) from: PR where: (> v 2)}) 'r) -- [33 44 55 66 77 0Nl 0Nl]
+(at (select {r: (do (let c (+ v w)) (sum c)) from: PR where: (== date 2024.01.02)}) 'r) -- [242]
+(at (select {r: (do (let c (sums w)) c) from: PR where: (> v 5)}) 'r) -- [60 130 130 130]
+;; a table wider than sel_compact gathers (256 columns): its kept rows are
+;; read column by column, as before, through the select's kept rows and
+;; through an update's
+(set WR (format "%/wide" R))
+(set wn (concat ['v] (as 'SYMBOL (map (fn [i] (format "c%" i)) (til 300)))))
+(set wt (fn [vs] (table wn (concat (list vs) (map (fn [i] (* vs i)) (til 300))))))
+(.db.splayed.set (format "%/2024.01.01/t/" WR) (wt [1 2 3]))
+(.db.splayed.set (format "%/2024.01.02/t/" WR) (wt [4 5 6 7]))
+(set PW (.db.parted.get (format "%/" WR) 't))
+(set FW (update {date: (concat [2024.01.01 2024.01.01 2024.01.01] [2024.01.02 2024.01.02 2024.01.02 2024.01.02]) from: (wt [1 2 3 4 5 6 7])}))
+(set QW (list (fn [t] (select {r: (do (let c (* v 2)) (sum c)) from: t where: (> v 5)})) (fn [t] (select {r: (do (let c (+ v c7)) c) from: t where: (> v 2)})) (fn [t] (select {r: (do (let c (* v 2)) (sum c)) from: t where: (== date 2024.01.02)})) (fn [t] (select {r: (do (let c (* v 2)) (sum c)) from: t where: (> v 2) by: c1})) (fn [t] (update {r: (do (let c (* v 2)) c) from: t where: (> v 2)})) (fn [t] (update {r: (do (let c (* v 2)) (sum c)) from: t where: (> v 2)}))))
+(map (fn [q] (identical (at (q PW) 'r) (at (q FW) 'r))) QW) -- [true true true true true true]
+(at (select {r: (do (let c (+ v c7)) c) from: PW where: (> v 2)}) 'r) -- [24 32 40 48 56]
+(at (update {r: (do (let c (* v 2)) c) from: PW where: (> v 2)}) 'r) -- [0Nl 0Nl 6 8 10 12 14]
+(.sys.exec (format "rm -rf %" R)) -- 0

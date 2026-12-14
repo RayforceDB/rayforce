@@ -1,0 +1,16 @@
+;; @requires: posix
+;; A select over a parted table of no rows of an `if` whose condition is
+;; one value: an arm reading the partition key answers as the key in that
+;; arm, the value taken (#2134).
+
+(.sys.exec "rm -rf /tmp/rf_if_empty_2134")
+(.db.splayed.set "/tmp/rf_if_empty_2134/2024.01.01/t/" (take (table [n s k] (list [1 2] ["a" "b"] [1 2])) 0))
+(.db.splayed.set "/tmp/rf_if_empty_2134/2024.01.02/t/" (take (table [n s k] (list [1 2] ["a" "b"] [1 2])) 0))
+(set E (.db.parted.get "/tmp/rf_if_empty_2134/" 't))
+(count E) -- 0
+(if (> (count (at E 'date)) 99) (upper (at E 'date)) 1.5) -- 1.5
+(at (select {r: (if (> (count date) 99) date 1.5) from: E}) 'r) -- [1.5]
+(at (select {r: (if (> (count date) 99) (upper date) 1.5) from: E}) 'r) -- [1.5]
+(at (select {r: (if (> (count n) 99) (upper date) 1.5) from: E}) 'r) -- [1.5]
+(at (select {r: (if (> (count n) 99) (at n "zq9") 1.5) from: E}) 'r) -- [1.5]
+(.sys.exec "rm -rf /tmp/rf_if_empty_2134")

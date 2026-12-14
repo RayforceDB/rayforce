@@ -22,7 +22,11 @@
  */
 
 #include "core/poll.h"
+#include "core/mcast.h"
+#include "core/runtime.h"   /* ray_runtime_get_poll */
+#include "core/sock.h"
 #include "core/timer.h"
+#include "core/platform.h"   /* ray_secure_zero */
 #include "mem/sys.h"
 #include <errno.h>
 #include <string.h>
@@ -32,6 +36,20 @@
 void ray_poll_exit(ray_poll_t* poll, int64_t code)
 {
     if (poll) poll->code = code;
+}
+
+int ray_poll_listener_port(ray_poll_t* poll, int64_t id)
+{
+    ray_selector_t* sel = ray_poll_get(poll, id);
+    if (!sel || sel->closing || sel->type != RAY_SEL_SOCKET || !sel->listener) return -1;
+    return ray_sock_listen_name((ray_sock_t)sel->fd, NULL, 0);
+}
+
+void ray_poll_listener_close(ray_poll_t* poll, int64_t id)
+{
+    /* The accepted connections are selectors of their own: closing the
+     * listening socket leaves them as they are. */
+    if (ray_poll_listener_port(poll, id) >= 0) ray_poll_deregister(poll, id);
 }
 
 void ray_poll_set_restricted(ray_poll_t* poll, bool restricted)
@@ -96,6 +114,7 @@ bool ray_poll_auth_check(const ray_poll_t* poll, const uint8_t* credentials, siz
     }
     size_t dl = n ^ secret_len;
     different |= (uint8_t)(dl != 0);
+    ray_wipe_secret("supplied", supplied, sizeof supplied);
     return different == 0;
 }
 
@@ -111,9 +130,48 @@ bool ray_poll_auth_restricted(const ray_poll_t* poll)
 
 ray_selector_t* ray_poll_get(ray_poll_t* poll, int64_t id)
 {
-    if (!poll || id < 0 || (uint32_t)id >= poll->n_sels)
+    /* the whole id: its low 32 bits alone pass for a handle of 2^32 + 1 */
+    if (!poll || id < 0 || id >= (int64_t)poll->n_sels)
         return NULL;
-    return poll->sels[id];
+    ray_selector_t* sel = poll->sels[id];
+    return sel && !sel->gone ? sel : NULL;
+}
+
+ray_selector_t* ray_poll_still(ray_poll_t* poll, int64_t id, uint64_t serial)
+{
+    ray_selector_t* sel = ray_poll_get(poll, id);
+    return sel && sel->serial == serial ? sel : NULL;
+}
+
+uint64_t ray_poll_next_serial(void)
+{
+    static _Atomic uint64_t last;
+    return ++last;
+}
+
+ray_selector_t* ray_poll_event_sel(ray_poll_t* poll, uint64_t id)
+{
+    ray_selector_t* sel = id < poll->n_sels ? poll->sels[id] : NULL;
+    return sel && !sel->closing && sel->round != poll->round ? sel : NULL;
+}
+
+ray_selector_t* ray_poll_close_begin(ray_poll_t* poll, int64_t id)
+{
+    if (!poll || id < 0 || id >= (int64_t)poll->n_sels) return NULL;
+    ray_selector_t* sel = poll->sels[id];
+    if (!sel) return NULL;
+    if (sel->closing) { sel->gone = true; return NULL; }
+    sel->closing = true;
+    return sel;
+}
+
+void ray_poll_close_end(ray_poll_t* poll, ray_selector_t* sel)
+{
+    poll->sels[sel->id] = NULL;
+    if (poll->n_live > 0) poll->n_live--;
+    if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
+    ray_poll_buf_free(sel->tx.buf);
+    ray_sys_free(sel);
 }
 
 bool ray_poll_idle(ray_poll_t* poll)
@@ -122,6 +180,33 @@ bool ray_poll_idle(ray_poll_t* poll)
     if (poll->n_live > 0) return false;
     if (!poll->timers) return true;
     return ray_timers_next_deadline_ms((ray_timers_t*)poll->timers) == INT64_MAX;
+}
+
+void ray_poll_empty(ray_poll_t* poll)
+{
+    if (!poll) return;
+    /* A close hook may open connections: the first pass closes what was
+     * there, the second the rest, with the hooks off. */
+    poll->round++;
+    for (int pass = 0; pass < 2; pass++) {
+        poll->hooks_off = pass > 0;
+        uint32_t n = poll->n_sels;
+        for (uint32_t i = 0; i < n; i++)
+            if (pass > 0 || ray_poll_event_sel(poll, i)) {
+                if (poll->sels[i]) poll->sels[i]->by_us = true;
+                ray_poll_deregister(poll, i);
+            }
+    }
+    poll->hooks_off = false;
+    ray_timers_destroy((ray_timers_t*)poll->timers);
+    poll->timers = NULL;
+    ray_mcast_destroy((ray_mcast_t*)poll->mcast);
+    poll->mcast = NULL;
+}
+
+void ray_poll_detach(const ray_poll_t* poll)
+{
+    if (ray_runtime_get_poll() == (const void*)poll) ray_runtime_set_poll(NULL);
 }
 
 void ray_poll_drain_timers(ray_poll_t* poll)
@@ -133,6 +218,7 @@ void ray_poll_drain_timers(ray_poll_t* poll)
          * the wait to it) or for any selector event, fires what is due. */
         if (ray_poll_run_for(poll, 1000) < 0) break;
     }
+    ray_poll_finish_turns(poll);   /* no pass follows to read the rest */
 }
 
 ray_poll_buf_t* ray_poll_buf_new(int64_t size)
@@ -223,14 +309,18 @@ int64_t ray_poll_sel_recv(ray_selector_t* sel, uint8_t* buf, int64_t len)
 
 int64_t ray_poll_sel_send(ray_selector_t* sel, const uint8_t* buf, int64_t len)
 {
+    if (sel->tx_cut) { errno = EPIPE; return -1; }
     if (sel->xport) {
         int64_t n = sel->xport->ops->write(sel->xport, buf, len, false);
-        if (n < 0) { errno = EPIPE; return -1; }
+        if (n < 0) { sel->tx_cut = true; errno = EPIPE; return -1; }
         if (n == 0) { errno = EAGAIN; return -1; }
         return n;
     }
     if (!sel->tx.send_fn) { errno = EPIPE; return -1; }
-    return sel->tx.send_fn(sel->fd, (uint8_t*)buf, len);
+    int64_t n = sel->tx.send_fn(sel->fd, (uint8_t*)buf, len);
+    if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) sel->tx_cut = true;
+    if (n < 0 && (errno == EPIPE || errno == ECONNRESET)) sel->peer_gone = true;
+    return n;
 }
 
 static void sel_fail(ray_poll_t* poll, ray_selector_t* sel)
@@ -244,9 +334,12 @@ int ray_poll_serve_rx(ray_poll_t* poll, int64_t id)
     /* Loop: read data → call read_fn → if state advanced, read more.
      * Handles multi-phase protocols (handshake → header → payload)
      * arriving in a single wakeup. */
-    for (;;) {
-        ray_selector_t* sel = ray_poll_get(poll, id);
-        if (!sel) return -1;
+    ray_selector_t* sel = ray_poll_get(poll, id);
+    if (!sel) return -1;
+    const uint64_t serial = sel->serial;
+    sel->rx_cut = false;
+    for (int turn = 0;; turn++) {
+        if (turn >= RAY_POLL_RX_TURN) { sel->rx_cut = true; return 1; }
         if (sel->rx.buf && (sel->rx.recv_fn || sel->xport)) {
             while (sel->rx.buf->offset < sel->rx.buf->size) {
                 int64_t nr = ray_poll_sel_recv(sel,
@@ -273,20 +366,31 @@ int ray_poll_serve_rx(ray_poll_t* poll, int64_t id)
         ray_t* obj = sel->rx.read_fn(poll, sel);
 
         /* Re-validate: read_fn may have deregistered this selector */
-        sel = ray_poll_get(poll, id);
+        sel = ray_poll_still(poll, id, serial);
         if (!sel) return -1;
 
         if (obj && sel->data_fn)
             sel->data_fn(poll, sel, obj);
 
         /* If data_fn deregistered the selector, stop */
-        sel = ray_poll_get(poll, id);
+        sel = ray_poll_still(poll, id, serial);
         if (!sel) return -1;
 
         /* No rx buffer (state machine done or not set): stop */
         if (!sel->rx.buf) return 0;
         /* The buffer already holds enough for the next phase: loop; else
          * try reading more (may EAGAIN → done for now). */
+    }
+}
+
+void ray_poll_finish_turns(ray_poll_t* poll)
+{
+    for (bool more = true; more;) {
+        more = false;
+        for (uint32_t i = 0; i < poll->n_sels; i++) {
+            ray_selector_t* sel = poll->sels[i];
+            if (sel && sel->rx_cut && !sel->closing && ray_poll_serve_rx(poll, (int64_t)i) > 0) more = true;
+        }
     }
 }
 
@@ -327,6 +431,7 @@ int ray_poll_xport_attach(ray_poll_t* poll, ray_selector_t* sel, ray_xport_t* xp
     if (id < 0) return -1;
     sel->xport      = xport;
     sel->xport_id   = id;
+    sel->xport_serial = poll->sels[id]->serial;
     sel->rx_on_sock = false;
     poll->n_xport++;
     /* The socket's write readiness means nothing now: room is announced
@@ -335,15 +440,15 @@ int ray_poll_xport_attach(ray_poll_t* poll, ray_selector_t* sel, ray_xport_t* xp
     return 0;
 }
 
-/* Called by a backend's deregister: the transport and its wake selector
- * go with the connection. */
+/* Called by the connection's close_fn once its hook has run: the transport
+ * and its wake selector go with the connection. */
 void ray_poll_xport_detach(ray_poll_t* poll, ray_selector_t* sel)
 {
     if (!sel->xport) return;
     ray_xport_t* x = sel->xport;
     sel->xport = NULL;
     if (poll->n_xport > 0) poll->n_xport--;
-    ray_poll_deregister(poll, sel->xport_id);
+    if (ray_poll_still(poll, sel->xport_id, sel->xport_serial)) ray_poll_deregister(poll, sel->xport_id);
     x->ops->destroy(x);
 }
 
@@ -365,13 +470,22 @@ int ray_poll_tx_flush(ray_poll_t* poll, ray_selector_t* sel)
             }
             if (nw == 0) return -1;
             buf->offset += nw;
+            sel->tx.queued_bytes -= nw;
         }
 
-        sel->tx.buf = buf->next;
-        buf->next = NULL;
-        ray_poll_buf_free(buf);
+        ray_poll_tx_pop(sel);
     }
 
     ray_poll_tx_cancel(poll, sel);
     return 1;
+}
+
+void ray_poll_tx_pop(ray_selector_t* sel)
+{
+    ray_poll_buf_t* buf = sel->tx.buf;
+    sel->tx.buf = buf->next;
+    sel->tx.queued_bytes -= buf->size - buf->offset;
+    sel->tx.queued_frames--;
+    buf->next = NULL;
+    ray_poll_buf_free(buf);
 }

@@ -1,0 +1,108 @@
+;; update with by: answers a group whose result is a LIST as the direct call
+;; on the group's rows does, scattered back in row order (#2230): a new
+;; column becomes a LIST, each group's result boxed into its rows, a typed
+;; one's cells included.  It raised `type` ("a group gives a LIST").
+(set T (table [k v l] (list ['a 'a 'b] [1 2 3] (list [1 2] "two" 'three))))
+(set E (fn [e] (at e 'code)))
+(set f2230 (fn [x] (reverse x)))
+
+;; a LIST column itself, reversed, through a helper: select by:'s groups
+(at (select {p: (reverse l) from: T by: k}) 'p) -- (list (list "two" [1 2]) (list 'three))
+(at (update {p: l from: T by: k}) 'p) -- (list [1 2] "two" 'three)
+(at (update {p: (reverse l) from: T by: k}) 'p) -- (list "two" [1 2] 'three)
+(at (update {p: (f2230 l) from: T by: k}) 'p) -- (list "two" [1 2] 'three)
+(at (update {p: (map (fn [x] (list x)) v) from: T by: k}) 'p) -- (list [1] [2] [3])
+(type (at (update {p: (reverse l) from: T by: k}) 'p)) -- 'LIST
+;; the other columns are untouched
+(at (update {p: (reverse l) from: T by: k}) 'l) -- (list [1 2] "two" 'three)
+
+;; an if choosing per group: a LIST in one group and a typed result in
+;; another, in either order, an aggregate too; each cell is the group's own
+(at (update {p: (if (== (first k) 'a) (reverse l) (reverse v)) from: T by: k}) 'p) -- (list "two" [1 2] 3)
+(at (update {p: (if (== (first k) 'a) (reverse v) (reverse l)) from: T by: k}) 'p) -- (list 2 1 'three)
+(at (update {p: (if (== (first k) 'a) (sum v) (reverse l)) from: T by: k}) 'p) -- (list 3 3 'three)
+;; groups of two numeric types before the LIST keep their own types
+(set T3 (table [k v l] (list ['a 'a 'b 'c 'c] [1 2 3 4 5] (list [1 2] "two" 'three 4 "five"))))
+(map type (at (update {p: (if (== (first k) 'a) (reverse v) (if (== (first k) 'b) (* 1.5 v) (reverse l))) from: T3 by: k}) 'p)) -- ['i64 'i64 'f64 'str 'i64]
+(map type (at (update {p: (if (== (first k) 'c) (reverse l) (* 1.5 v)) from: T3 by: k}) 'p)) -- ['f64 'f64 'f64 'str 'i64]
+;; each group's expression runs once: the groups stored cast before the
+;; LIST are boxed as they gave, not evaluated again, as select by: gives them
+(set N2230 0)
+(set c2230 (fn [k v l] (do (set N2230 (+ N2230 1)) (if (== (first k) 'a) v (if (== (first k) 'b) (+ (* 1.5 v) N2230) (reverse l))))))
+(at (update {p: (c2230 k v l) from: T3 by: k}) 'p) -- (list 1 2 6.5 "five" 4)
+N2230 -- 3
+(set N2230 0)
+(raze (at (select {p: (c2230 k v l) from: T3 by: k}) 'p)) -- (list 1 2 6.5 "five" 4)
+N2230 -- 3
+;; I32, I64 then F64 before the LIST: each keeps its own type and values
+(set T5 (table [k v] (list ['a 'a 'b 'c 'd 'e 'e] [1 2 3 4 5 6 7])))
+(set i2230 (fn [k v] (if (== (first k) 'a) (as 'I32 v) (if (== (first k) 'b) v (if (== (first k) 'c) (* 1.5 v) (if (== (first k) 'd) (list 'z) (as 'I32 v)))))))
+(at (update {p: (i2230 k v) from: T5 by: k}) 'p) -- (list (as 'I32 1) (as 'I32 2) 3 6.0 'z (as 'I32 6) (as 'I32 7))
+(map type (at (update {p: (i2230 k v) from: T5 by: k}) 'p)) -- ['i32 'i32 'i64 'f64 'sym 'i32 'i32]
+
+;; a LIST of one cell is that cell on every row of its group, as a typed
+;; result of one value is; into an existing LIST column too
+(at (update {p: (take v 1) from: T by: k}) 'p) -- [1 1 3]
+(at (update {p: (enlist (first l)) from: T by: k}) 'p) -- (list [1 2] [1 2] 'three)
+(at (update {p: (take l 1) from: T by: k}) 'p) -- (list [1 2] [1 2] 'three)
+(at (update {l: (take l 1) from: T by: k}) 'l) -- (list [1 2] [1 2] 'three)
+;; a whole list in a name: every row holds it, as without by:
+(set L2230 (list 1 "a"))
+(at (update {p: L2230 from: T by: k}) 'p) -- (at (update {p: L2230 from: T}) 'p)
+
+;; a LIST of another length keeps the length error a typed vector gets
+(E (try (update {p: (take v 3) from: T by: k}) (fn [e] e))) -- 'length
+(E (try (update {p: (take l 3) from: T by: k}) (fn [e] e))) -- 'length
+(E (try (update {p: (take l 2) from: T by: k}) (fn [e] e))) -- 'length
+(try (update {p: (take l 3) from: T by: k}) (fn [e] (at e 'msg))) -- "update by: expression result length 3 does not match group size 2"
+;; an existing typed column keeps its type: a LIST into it stays the error,
+;; as without by:
+(update {v: (reverse l) from: T by: k}) !- type
+(try (update {v: (reverse l) from: T by: k}) (fn [e] (at e 'msg))) -- "update by: a group gives a LIST, which a typed column cannot hold"
+(update {v: (reverse l) from: T}) !- type
+
+;; every cell of one type: the column stays a LIST, as without by:
+(set h2230 (fn [x] (drop (list 1 "a" "b" "c") 1)))
+(type (at (update {p: (take (h2230 v) (count v)) from: T by: k}) 'p)) -- 'LIST
+(type (at (update {p: (take (h2230 v) (count v)) from: T}) 'p)) -- 'LIST
+
+;; one group, groups of one row, no rows
+(set T1 (table [k v l] (list ['a 'a 'a] [1 2 3] (list [1 2] "two" 'three))))
+(at (update {p: (reverse l) from: T1 by: k}) 'p) -- (list 'three "two" [1 2])
+(at (update {p: (enlist (first l)) from: T1 by: k}) 'p) -- (list [1 2] [1 2] [1 2])
+(set T2 (table [k v l] (list ['a 'b 'c] [1 2 3] (list [1 2] "two" 'three))))
+(at (update {p: (reverse l) from: T2 by: k}) 'p) -- (list [1 2] "two" 'three)
+(at (update {p: (map (fn [x] (list x)) v) from: T2 by: k}) 'p) -- (list [1] [2] [3])
+(count (update {p: (reverse l) from: (take T 0) by: k})) -- 0
+
+;; lag and lead of a LIST (#2175): each group's own, as its direct call
+;; gives it
+(at (update {p: (lag l) from: T3 by: k}) 'p) -- (list null [1 2] null null 4)
+(at (update {p: (lead l) from: T3 by: k}) 'p) -- (list "two" null null "five" null)
+(at (update {p: (lag l) from: T1 by: k}) 'p) -- (list null [1 2] "two")
+(at (update {p: (lead l) from: T2 by: k}) 'p) -- (list null null null)
+(at (update {p: (lag (reverse l)) from: T3 by: k}) 'p) -- (list null "two" null null "five")
+
+;; a parted table
+(.sys.exec "rm -rf /tmp/rfl_update_by_list_2230")
+(.db.splayed.set "/tmp/rfl_update_by_list_2230/2024.01.01/t/" (table [k v] (list ['a 'b 'a] [1 2 3])))
+(.db.splayed.set "/tmp/rfl_update_by_list_2230/2024.01.02/t/" (table [k v] (list ['b 'a] [4 5])))
+(set P (.db.parted.get "/tmp/rfl_update_by_list_2230/" 't))
+(at (update {p: (if (== (first k) 'a) (map (fn [x] (list x)) v) (reverse v)) from: P by: k}) 'p) -- (list [1] 4 [3] 2 [5])
+(at (update {p: (lag (map (fn [x] (list x)) v)) from: P by: k}) 'p) -- (list null null [1] [2] [3])
+(.sys.exec "rm -rf /tmp/rfl_update_by_list_2230")
+
+;; the cells are shared, not moved: the source and the result both hold
+;; them after the other is gone, and repeating the update keeps no memory
+(set R (update {p: (reverse l) from: T by: k}))
+(set T (table [k v l] (list ['a 'a 'b] [1 2 3] (list [1 2] "two" 'three))))
+(at R 'p) -- (list "two" [1 2] 'three)
+(at R 'l) -- (list [1 2] "two" 'three)
+(set R 0)
+(at T 'l) -- (list [1 2] "two" 'three)
+(update {p: (if (== (first k) 'a) (reverse v) (reverse l)) from: T by: k})
+(set mem0 (at (.sys.mem) 'bytes-allocated))
+(times 200 (update {p: (if (== (first k) 'a) (reverse v) (reverse l)) from: T by: k}))
+(times 200 (update {p: (enlist (first l)) from: T by: k}))
+(times 200 (update {p: (i2230 k v) from: T5 by: k}))
+(< (- (at (.sys.mem) 'bytes-allocated) mem0) 100000) -- true

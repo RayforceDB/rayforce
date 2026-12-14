@@ -10,7 +10,7 @@
 (count R) -- N
 (all (== (at R 'mx) V)) -- true
 (sum (as 'I64 (== (at R 'mx) 0Nl))) -- 0
-(set R2 (window {from: T part: [k] order: [v] frame: 'running funcs: {cs: (sum v)}}))
+(set R2 (window {from: T part: [k] asc: [v] frame: 'running funcs: {cs: (sum v)}}))
 (all (== (at R2 'cs) V)) -- true
 ;; exactly one past the ring
 (set N1 65537)

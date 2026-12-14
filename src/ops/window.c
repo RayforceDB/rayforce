@@ -29,7 +29,20 @@
  * Window function execution
  * ============================================================================ */
 
-/* Compare rows ra and rb on the given key columns. Returns true if any differ. */
+/* Two GUID cells, apart from the loop below so that its other key types
+ * do not pay for their offsets. */
+static __attribute__((noinline)) bool win_guids_differ(ray_t* col, int64_t ra, int64_t rb) {
+    const uint8_t* g = (const uint8_t*)ray_data(col);
+    uint64_t a[2], b[2];
+    memcpy(a, g + (size_t)ra * 16, 16);
+    memcpy(b, g + (size_t)rb * 16, 16);
+    return ((a[0] ^ b[0]) | (a[1] ^ b[1])) != 0;
+}
+
+/* Compare rows ra and rb on the given key columns. Returns true if any differ.
+ * Two floats are the same key when they are equal or both NaN, a null
+ * included, as select by: groups them (0.0 and -0.0 are equal); two GUIDs
+ * when their 16 bytes are (#2169). */
 static inline bool win_keys_differ(ray_t* const* vecs, uint32_t n_keys,
                                     int64_t ra, int64_t rb) {
     for (uint32_t k = 0; k < n_keys; k++) {
@@ -43,13 +56,13 @@ static inline bool win_keys_differ(ray_t* const* vecs, uint32_t n_keys,
         case RAY_F64: {
             double a = ((const double*)ray_data(col))[ra];
             double b = ((const double*)ray_data(col))[rb];
-            if (a != b) return true;
+            if (a != b && !(a != a && b != b)) return true;   /* two nulls (NaN) are equal */
             break;
         }
         case RAY_F32: {
             float a = ((const float*)ray_data(col))[ra];
             float b = ((const float*)ray_data(col))[rb];
-            if (a != b) return true;
+            if (a != b && !(a != a && b != b)) return true;   /* two nulls (NaN) are equal */
             break;
         }
         case RAY_I32: case RAY_DATE: case RAY_TIME:
@@ -82,6 +95,9 @@ static inline bool win_keys_differ(ray_t* const* vecs, uint32_t n_keys,
             if (!ray_str_t_eq(&elems[ra], pool, &elems[rb], pool)) return true;
             break;
         }
+        case RAY_GUID:
+            if (win_guids_differ(col, ra, rb)) return true;
+            break;
         default: break;
         }
     }
@@ -449,7 +465,8 @@ static void win_compute_partition(
             if (is_f64[f]) {
                 double* out = (double*)ray_data(rvec);
                 for (int64_t i = ps; i < pe; i++) {
-                    int64_t src = i + offset;
+                    /* offset can be any int64: i + offset is not formed past the end */
+                    int64_t src = offset < pe - i ? i + offset : pe;
                     if (src < pe) {
                         out[sorted_idx[i]] = win_read_f64(fvec, sorted_idx[src]);
                         if (ray_vec_is_null(fvec, sorted_idx[src]))
@@ -462,7 +479,8 @@ static void win_compute_partition(
             } else {
                 int64_t* out = (int64_t*)ray_data(rvec);
                 for (int64_t i = ps; i < pe; i++) {
-                    int64_t src = i + offset;
+                    /* offset can be any int64: i + offset is not formed past the end */
+                    int64_t src = offset < pe - i ? i + offset : pe;
                     if (src < pe) {
                         out[sorted_idx[i]] = win_read_i64(fvec, sorted_idx[src]);
                         if (ray_vec_is_null(fvec, sorted_idx[src]))
@@ -654,6 +672,21 @@ static void pkey_gather_fn(void* arg, uint32_t wid,
     }
 }
 
+/* Drop the partition starts (part_offsets[1..n_parts]) of a single F64
+ * key's sorted bits `k` that fall between 0.0 and -0.0: they differ in the
+ * sign bit alone and are one key.  Reads the starts only.  The new count. */
+static __attribute__((noinline, cold)) int64_t win_f64_join_zeros(const uint64_t* k,
+                                                                  int64_t* part_offsets,
+                                                                  int64_t n_parts) {
+    int64_t w = 0;
+    for (int64_t j = 1; j <= n_parts; j++) {
+        int64_t i = part_offsets[j];
+        if (((k[i] | k[i - 1]) << 1) == 0) continue;
+        part_offsets[++w] = i;
+    }
+    return w;
+}
+
 /* Segment count of a parted table = length of any parted column's segs
  * array (mirrors build_segment_table's own read, exec.c:3377-3384). */
 static int64_t window_parted_seg_count(ray_t* tbl) {
@@ -695,7 +728,8 @@ static ray_t* win_row_numbers(ray_t* v, int64_t n) {
 }
 
 /* The cells of `v` at the rows `rows` names, in v's type; a null row is
- * that type's null. */
+ * that type's null.  A LIST has no sentinel: its null cell is the
+ * value-null, as a left join's miss is (join_gather_list_col). */
 static ray_t* win_gather_rows(ray_t* v, ray_t* rows) {
     int64_t n = rows->len;
     ray_t* ix_hdr = NULL;
@@ -709,9 +743,20 @@ static ray_t* win_gather_rows(ray_t* v, ray_t* rows) {
         ix[i] = nl ? 0 : r[i];
     }
     ray_t* out = gather_by_idx(v, ix, n);
-    if (out && !RAY_IS_ERR(out) && any)
-        for (int64_t i = 0; i < n; i++)
-            if (r[i] == NULL_I64) ray_vec_set_null(out, i, true);
+    if (out && !RAY_IS_ERR(out) && any) {
+        if (out->type == RAY_LIST) {
+            ray_t** cells = (ray_t**)ray_data(out);
+            for (int64_t i = 0; i < n; i++) {
+                if (r[i] != NULL_I64) continue;
+                if (cells[i]) ray_release(cells[i]);   /* row 0's, gathered as a stand-in */
+                ray_retain(RAY_NULL_OBJ);
+                cells[i] = RAY_NULL_OBJ;
+            }
+        } else {
+            for (int64_t i = 0; i < n; i++)
+                if (r[i] == NULL_I64) ray_vec_set_null(out, i, true);
+        }
+    }
     scratch_free(ix_hdr);
     return out ? out : ray_error("oom", NULL);
 }
@@ -1006,35 +1051,35 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
                 }
             }
             if (eligible) {
-                ray_t* merged = NULL;
+                /* The per-segment results are kept and merged once, each
+                 * copied once (a running result was re-copied per segment). */
+                ray_t* parts_hdr = NULL;
+                ray_t** parts = (ray_t**)scratch_alloc(&parts_hdr, (size_t)nseg * sizeof(ray_t*));
+                if (!parts) return ray_error("oom", NULL);
                 for (int64_t s = 0; s < nseg; s++) {
                     ray_t* seg = build_segment_table(tbl, (int32_t)s);
                     if (!seg || RAY_IS_ERR(seg)) {
-                        ray_release(merged);
+                        for (int64_t j = 0; j < s; j++) ray_release(parts[j]);
+                        scratch_free(parts_hdr);
                         return seg ? seg : ray_error("oom", NULL);
                     }
                     /* seg is flat (no PARTED/MAPCOMMON column) so this
                      * recursion re-checks eligibility as false and falls
                      * through to the ordinary flat compute — terminates. */
                     ray_t* rseg = exec_window(g, op, seg);
+                    ray_release(seg);
                     if (!rseg || RAY_IS_ERR(rseg)) {
-                        ray_release(seg);
-                        ray_release(merged);
+                        for (int64_t j = 0; j < s; j++) ray_release(parts[j]);
+                        scratch_free(parts_hdr);
                         return rseg ? rseg : ray_error("oom", NULL);
                     }
-                    ray_release(seg);
                     atomic_fetch_add_explicit(&ray_window_perpart_runs_ctr, 1,
                                                memory_order_relaxed);
-                    if (!merged) {
-                        merged = rseg;
-                    } else {
-                        ray_t* m = ray_result_merge(merged, rseg);
-                        ray_release(merged);
-                        ray_release(rseg);
-                        if (!m || RAY_IS_ERR(m)) return m ? m : ray_error("oom", NULL);
-                        merged = m;
-                    }
+                    parts[s] = rseg;
                 }
+                ray_t* merged = ray_result_merge_n(parts, nseg);
+                for (int64_t j = 0; j < nseg; j++) ray_release(parts[j]);
+                scratch_free(parts_hdr);
                 return merged;
             }
         }
@@ -1054,21 +1099,24 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
                 (RAY_IS_PARTED(m.type) || m.type == RAY_MAPCOMMON)) {
                 int64_t nseg = window_parted_seg_count(tbl);
                 ray_t* flat = NULL;
-                for (int64_t s = 0; s < nseg; s++) {
-                    ray_t* seg = build_segment_table(tbl, (int32_t)s);
-                    if (!seg || RAY_IS_ERR(seg)) {
-                        ray_release(flat);
-                        return seg ? seg : ray_error("oom", NULL);
+                if (nseg > 0) {
+                    /* All segment tables, then one merge copying each once. */
+                    ray_t* parts_hdr = NULL;
+                    ray_t** parts = (ray_t**)scratch_alloc(&parts_hdr, (size_t)nseg * sizeof(ray_t*));
+                    if (!parts) return ray_error("oom", NULL);
+                    for (int64_t s = 0; s < nseg; s++) {
+                        ray_t* seg = build_segment_table(tbl, (int32_t)s);
+                        if (!seg || RAY_IS_ERR(seg)) {
+                            for (int64_t j = 0; j < s; j++) ray_release(parts[j]);
+                            scratch_free(parts_hdr);
+                            return seg ? seg : ray_error("oom", NULL);
+                        }
+                        parts[s] = seg;
                     }
-                    if (!flat) {
-                        flat = seg;
-                    } else {
-                        ray_t* m = ray_result_merge(flat, seg);
-                        ray_release(flat);
-                        ray_release(seg);
-                        if (!m || RAY_IS_ERR(m)) return m ? m : ray_error("oom", NULL);
-                        flat = m;
-                    }
+                    flat = ray_result_merge_n(parts, nseg);
+                    for (int64_t j = 0; j < nseg; j++) ray_release(parts[j]);
+                    scratch_free(parts_hdr);
+                    if (!flat || RAY_IS_ERR(flat)) return flat ? flat : ray_error("oom", NULL);
                 }
                 /* flat has no parted columns: recurses exactly once. */
                 ray_t* r = exec_window(g, op, flat);
@@ -1175,13 +1223,14 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
         }
     }
 
-    /* first / last keep the value's type (#1443).  The kernels below write
+    /* first / last, and lag / lead, keep the value's type (#1443).  The kernels below write
      * I64 or F64.  A fixed-width type (and SYM, read as runtime ids) is
      * narrowed back from that result (win_narrow).  STR, GUID and LIST, which
      * the kernels cannot carry, run over the rows' numbers, null where the
      * value is, and the cells are gathered from the value column once every
      * partition is done (win_gather_rows).  by_row[f] keeps that column and
      * whether this call owns it. */
+    ray_t* fail = NULL;   /* the error a function's own call raised, for the oom: exit */
     ray_t** by_row = (ray_t**)calloc(n_funcs ? n_funcs : 1, 2 * sizeof(ray_t*) + 2);
     if (!by_row) {
         for (uint32_t j = 0; j < n_funcs; j++)
@@ -1202,7 +1251,8 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
     for (uint32_t f = 0; f < n_funcs; f++) {
         uint8_t kind = ext->window.func_kinds[f];
         ray_t* fv = func_vecs[f];
-        bool edge = kind == RAY_WIN_FIRST_VALUE || kind == RAY_WIN_LAST_VALUE;
+        bool edge = kind == RAY_WIN_FIRST_VALUE || kind == RAY_WIN_LAST_VALUE ||
+                    kind == RAY_WIN_LAG || kind == RAY_WIN_LEAD;
         bool ext_m = kind == RAY_WIN_MIN || kind == RAY_WIN_MAX;
         if (ext_m && fv && fv->type == RAY_LIST) {
             win_drop_by_row(by_row, by_row_owned, n_funcs);
@@ -1625,7 +1675,9 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
                 int64_t run_size = chunk_size;
                 int64_t* src = indices;
                 int64_t* dst = tmp;
-                while (run_size < nrows) {
+                /* a cancelled round leaves its output unwritten: stop, as
+                 * the check after the sort answers cancel */
+                while (run_size < nrows && !pool_cancelled(pool)) {
                     int64_t n_pairs = (nrows + 2 * run_size - 1) / (2 * run_size);
                     sort_merge_ctx_t mctx = {
                         .cmp_ctx = &cmp_ctx, .src = src, .dst = dst,
@@ -1649,9 +1701,13 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
         }
     }
 
+    /* A cancel skips the sort's dispatched passes, so sorted_idx holds no
+     * rows: the partition scan below compares keys through it.  Stop here. */
+    ray_t* poff_hdr = NULL;
+    if (pool_cancelled(ray_pool_get())) goto cancelled;
+
     /* --- Pass 2: Find partition boundaries --- */
     /* Overallocate part_offsets to worst case (single-pass, no counting pass) */
-    ray_t* poff_hdr = NULL;
     int64_t* part_offsets = (int64_t*)scratch_alloc(&poff_hdr,
                                 (size_t)(nrows + 1) * sizeof(int64_t));
     if (!part_offsets) { scratch_free(indices_hdr); goto oom; }
@@ -1696,10 +1752,15 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
             else
                 pkey_gather_fn(&gctx, 0, 0, nrows);
 
-            /* Sequential scan on contiguous data (no random access) */
+            /* Sequential scan on contiguous data (no random access).  A
+             * single F64 key's 0.0 and -0.0 differ in the sign bit alone
+             * and are one key, as the sort (radix_f64_ord) and select by:
+             * take them (#2170): the starts between the two are dropped after. */
             for (int64_t i = 1; i < nrows; i++)
                 if (pkey_sorted[i] != pkey_sorted[i - 1])
                     part_offsets[++n_parts] = i;
+            if (n_part == 1 && sort_vecs[0]->type == RAY_F64 && n_parts > 0)
+                n_parts = win_f64_join_zeros(pkey_sorted, part_offsets, n_parts);
 
             scratch_free(pkey_hdr);
         } else {
@@ -1722,6 +1783,7 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
     {
         ray_pool_t* cpool = ray_pool_get();
         if (pool_cancelled(cpool)) {
+cancelled:
             scratch_free(poff_hdr);
             scratch_free(indices_hdr);
             if (radix_itmp_hdr) scratch_free(radix_itmp_hdr);
@@ -1808,6 +1870,34 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
             }
         }
 
+        /* rank is the builtin's function over each partition's rows, taken
+         * in the partition's order: each row gets the builtin's answer for
+         * it.  It sorts and allocates, so it runs here and not in a worker. */
+        for (uint32_t f = 0; f < n_funcs; f++) {
+            if (ext->window.func_kinds[f] != RAY_WIN_FN_RANK || !func_vecs[f]) continue;
+            int64_t* out = (int64_t*)ray_data(result_vecs[f]);
+            for (int64_t p = 0; p < n_parts; p++) {
+                int64_t ps = part_offsets[p], len = part_offsets[p + 1] - ps;
+                ray_t* rows = gather_by_idx(func_vecs[f], sorted_idx + ps, len);
+                ray_t* r = rows && !RAY_IS_ERR(rows) ? ray_rank_fn(rows) : rows;
+                if (rows && !RAY_IS_ERR(rows)) ray_release(rows);
+                if (!r || RAY_IS_ERR(r) || r->type != RAY_I64 || r->len != len) {
+                    if (r && RAY_IS_ERR(r)) fail = r;
+                    else if (r) ray_release(r);
+                    for (uint32_t j = 0; j < n_funcs; j++) {
+                        ray_release(result_vecs[j]);
+                        result_vecs[j] = NULL;
+                    }
+                    scratch_free(poff_hdr);
+                    scratch_free(indices_hdr);
+                    goto oom;
+                }
+                const int64_t* rd = (const int64_t*)ray_data(r);
+                for (int64_t i = 0; i < len; i++) out[sorted_idx[ps + i]] = rd[i];
+                ray_release(r);
+            }
+        }
+
         /* Set RAY_ATTR_HAS_NULLS on vectors that actually received nulls */
         for (uint32_t f = 0; f < n_funcs; f++)
             win_finalize_nulls(result_vecs[f]);
@@ -1833,6 +1923,7 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
         }
         ray_t* fv = by_row[f] ? by_row[f] : func_vecs[f];
         bool keeps = kind == RAY_WIN_FIRST_VALUE || kind == RAY_WIN_LAST_VALUE ||
+                     kind == RAY_WIN_LAG || kind == RAY_WIN_LEAD ||
                      kind == RAY_WIN_MIN || kind == RAY_WIN_MAX;
         if (!keeps || !fv || fv->type == RAY_I64 || fv->type == RAY_F64) continue;
         if (by_perm[f]) win_rank_rows(result_vecs[f], by_perm[f]);
@@ -1927,5 +2018,5 @@ oom:
     win_drop_by_row(by_row, by_row_owned, n_funcs);
     /* Same free-order rule as the success path above. */
     scratch_free(frame_hdr);
-    return ray_error("oom", NULL);
+    return fail ? fail : ray_error("oom", NULL);
 }

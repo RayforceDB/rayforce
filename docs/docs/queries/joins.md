@@ -10,7 +10,7 @@ The `inner-join` function performs an equi-join on one or more key columns. Only
 
 `(inner-join [keys] left right)`
 
-Join two tables on shared key columns. Returns a table with all columns from both sides (key columns appear once).
+Join two tables on shared key columns. Returns a table with all columns from both sides; key columns, and any other column both sides hold, appear once (see [A column both tables hold](#a-column-both-tables-hold)).
 
 ### Examples
 
@@ -51,6 +51,30 @@ Join on multiple keys:
 Every named key must exist in both input tables. A misspelled or missing key is
 a `domain` error instead of an empty result. A string key must be paired with a
 string key on the other side.
+
+### A column both tables hold
+
+When both tables hold a column that is not a key, the result keeps one column
+of that name, in the left table's place. A row whose left row found a right row
+takes the right value; a left row that found none keeps its left value. So the
+right value replaces the left one only where a match exists, and a `full-join`
+row from the right alone takes its right value. This holds for `inner-join`,
+`left-join`, `full-join`, `asof-join` and the two-table form of `window-join`.
+When the two columns differ in type and the result takes cells from both, the
+column holds both kinds of cell, as `concat` of the two would.
+
+```lisp
+(set u (table [a b] (list [1 2] [30 40])))
+(set v (table [a b] (list [1 3] [7 8])))
+(left-join [a] u v)
+; a b
+; - --
+; 1  7
+; 2 40
+```
+
+An aggregation output of `window-join` or `window-join1` named like a left
+column is a `domain` error.
 
 The order of the result's rows is not specified: sort it when you need one
 (see [Row order](#row-order)).
@@ -327,7 +351,7 @@ The `window-join` function extends the as-of join with a time window. For each l
 
 `(window-join [keys time-col] intervals left right {col: (agg expr) ...})`
 
-Window join with per-row time intervals. `intervals` is a list of two vectors `[lo hi]` defining the time window for each left row. Aggregation functions are applied to all right rows falling within each window.
+Window join with per-row time intervals. `intervals` is a list of two vectors `[lo hi]` defining the time window for each left row. Aggregation functions are applied to all right rows falling within each window. An output named like a column of the left table is a `domain` error naming it, as the result would hold that name twice.
 
 ### Examples
 

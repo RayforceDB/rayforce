@@ -88,36 +88,11 @@ ray_poll_t* ray_poll_create(void)
 void ray_poll_destroy(ray_poll_t* poll)
 {
     if (!poll) return;
-
-    /* Deregister all selectors */
-    for (uint32_t i = 0; i < poll->n_sels; i++) {
-        ray_selector_t* sel = poll->sels[i];
-        if (!sel) continue;
-        if (sel->close_fn) sel->close_fn(poll, sel);
-        /* A transport goes with its connection; its wake selector is
-         * freed by this same loop (the transport closes the descriptor). */
-        if (sel->xport) {
-            ray_xport_t* x = sel->xport;
-            sel->xport = NULL;
-            x->ops->destroy(x);
-        }
-        epoll_ctl((int)poll->fd, EPOLL_CTL_DEL, (int)sel->fd, NULL);
-        if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
-        ray_poll_buf_free(sel->tx.buf);
-        ray_sys_free(sel);
-        poll->sels[i] = NULL;
-    }
-
+    ray_poll_empty(poll);
     if (poll->sels) ray_sys_free(poll->sels);
     close((int)poll->fd);
-    if (poll->timers) {
-        ray_timers_destroy((ray_timers_t*)poll->timers);
-        poll->timers = NULL;
-    }
-    if (poll->mcast) {
-        ray_mcast_destroy((ray_mcast_t*)poll->mcast);
-        poll->mcast = NULL;
-    }
+    ray_poll_detach(poll);
+    ray_wipe_secret("auth_secret", poll->auth_secret, sizeof poll->auth_secret);
     ray_sys_free(poll);
 }
 
@@ -153,6 +128,8 @@ int64_t ray_poll_register(ray_poll_t* poll, ray_poll_reg_t* reg)
 
     sel->fd       = reg->fd;
     sel->id       = id;
+    sel->round    = poll->round;
+    sel->serial   = ray_poll_next_serial();
     sel->type     = reg->type;
     sel->data     = reg->data;
     sel->open_fn  = reg->open_fn;
@@ -193,18 +170,12 @@ void ray_poll_tx_cancel(ray_poll_t* poll, ray_selector_t* sel)
 
 void ray_poll_deregister(ray_poll_t* poll, int64_t id)
 {
-    if (!poll || id < 0 || (uint32_t)id >= poll->n_sels) return;
-    ray_selector_t* sel = poll->sels[id];
+    ray_selector_t* sel = ray_poll_close_begin(poll, id);
     if (!sel) return;
 
     epoll_ctl((int)poll->fd, EPOLL_CTL_DEL, (int)sel->fd, NULL);
-    ray_poll_xport_detach(poll, sel);
     if (sel->close_fn) sel->close_fn(poll, sel);
-    if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
-    ray_poll_buf_free(sel->tx.buf);
-    ray_sys_free(sel);
-    poll->sels[id] = NULL;
-    if (poll->n_live > 0) poll->n_live--;
+    ray_poll_close_end(poll, sel);
 }
 
 /* ===== Transports: what no descriptor announces =====
@@ -365,6 +336,7 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
          * server reading its script from a pipe took that for an exit request and
          * ended with status 0. */
         int wait_errno = errno;
+        poll->round++;
         if (poll->n_xport > 0) xport_woke(poll);
         if (n < 0) {
             if (wait_errno == EINTR) continue;
@@ -373,10 +345,7 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
 
         for (int i = 0; i < n; i++) {
             uint64_t eid = events[i].data.u64;
-            ray_selector_t* sel = NULL;
-
-            if (eid < poll->n_sels)
-                sel = poll->sels[eid];
+            ray_selector_t* sel = ray_poll_event_sel(poll, eid);
             if (!sel) continue;
 
             /* The socket of an upgraded connection carries nothing but the
@@ -387,6 +356,11 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
              * standing.  Before that frame it is read as before. */
             if (sel->xport && !sel->rx_on_sock && (events[i].events & EPOLLIN) &&
                 xport_sock_spoke(sel)) {
+                /* What the peer wrote before it went is in the ring. */
+                if (sel->xport->ops->pending(sel->xport) &&
+                    ray_poll_serve_rx(poll, (int64_t)eid) != 0) goto next_event;
+                sel = ray_poll_event_sel(poll, eid);
+                if (!sel) goto next_event;
                 if (sel->error_fn) sel->error_fn(poll, sel);
                 else ray_poll_deregister(poll, sel->id);
                 goto next_event;
@@ -396,7 +370,9 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
              * A client may send a message and close; epoll reports both
              * EPOLLIN and EPOLLHUP in the same event. */
             if (events[i].events & EPOLLIN) {
-                if (ray_poll_serve_rx(poll, (int64_t)eid) < 0) goto next_event;
+                /* Gone, or its turn is over: what a write that fails or a
+                 * hangup would end waits until the rest is read. */
+                if (ray_poll_serve_rx(poll, (int64_t)eid) != 0) goto next_event;
             }
 
             if (events[i].events & EPOLLOUT) {
@@ -406,8 +382,8 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
             /* Error / hangup — after data is drained */
             if (events[i].events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
                 /* Re-check: selector may have been freed by data_fn */
-                if (eid < poll->n_sels && poll->sels[eid]) {
-                    sel = poll->sels[eid];
+                sel = ray_poll_event_sel(poll, eid);
+                if (sel) {
                     if (sel->error_fn)
                         sel->error_fn(poll, sel);
                     else
@@ -417,6 +393,8 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
 
         next_event:;
         }
+
+        if (timeout_ms == 0 || poll->code >= 0) ray_poll_finish_turns(poll);
 
         if (poll->timers) {
             /* A fired timer is work, and on a timer-driven server it is the
@@ -436,7 +414,9 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
         if (bounded) break;
     }
 
-    return poll->code >= 0 ? poll->code : 0;
+    if (poll->code < 0) return 0;
+    ray_poll_finish_turns(poll);
+    return poll->code;
 }
 
 int64_t ray_poll_run(ray_poll_t* poll)

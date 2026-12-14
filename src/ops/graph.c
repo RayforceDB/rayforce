@@ -37,7 +37,74 @@
  * Graph allocation helpers
  * -------------------------------------------------------------------------- */
 
+/* The nodes a graph holds.  A builder's caller keeps the node it was given
+ * (ray_select_op(g, root, ...) after the outputs are built), so the array
+ * never moves: it has address space for GRAPH_MAX_CAP nodes, memory for
+ * GRAPH_INIT_CAP, and grows in place.  A plan that needs more than it can
+ * hold raises limit (#2269). */
 #define GRAPH_INIT_CAP 4096
+#if defined(RAY_OS_WASM)
+#define GRAPH_MAX_CAP   (1u << 17)  /* reserving takes the memory here */
+#define GRAPH_AS_SHARE  1
+#else
+#define GRAPH_MAX_CAP   (1u << 22)
+#define GRAPH_AS_SHARE  16
+#endif
+
+/* Arrays of graphs that were freed, kept for the next ones: a query makes no
+ * system call for its nodes.  Each has GRAPH_MAX_CAP nodes of address space
+ * and GRAPH_INIT_CAP of memory; a graph that grew gives its array back. */
+#define GRAPH_KEEP 8
+static RAY_TLS ray_op_t* t_nodes[GRAPH_KEEP];
+static RAY_TLS uint32_t  t_nodes_n;
+
+static bool graph_nodes_heap(ray_graph_t* g) {
+    g->nodes = (ray_op_t*)ray_alloc_raw(GRAPH_INIT_CAP * sizeof(ray_op_t));
+    g->node_max = GRAPH_INIT_CAP;
+    return g->nodes != NULL;
+}
+
+/* A process may have little address space (ulimit -v), and queries nest: an
+ * array takes at most 1/GRAPH_AS_SHARE of what is left, so the stack and the
+ * heap have room to grow.  With less than that for any, or no memory for it,
+ * the array is a block of the heap, as a small graph's is: node_max is
+ * GRAPH_INIT_CAP and it does not grow. */
+__attribute__((noinline, cold))
+static bool graph_nodes_reserve(ray_graph_t* g) {
+    for (uint32_t max = GRAPH_MAX_CAP; max > GRAPH_INIT_CAP; max /= 4) {
+        size_t size = (size_t)max * sizeof(ray_op_t);
+        if (GRAPH_AS_SHARE > 1) {
+            void* room = ray_vm_reserve(size * GRAPH_AS_SHARE);
+            if (!room) continue;
+            ray_vm_unreserve(room, size * GRAPH_AS_SHARE, 0);
+        }
+        ray_op_t* nodes = (ray_op_t*)ray_vm_reserve(size);
+        if (!nodes) continue;
+        if (!ray_vm_commit(nodes, 0, GRAPH_INIT_CAP * sizeof(ray_op_t))) {
+            ray_vm_unreserve(nodes, size, 0);
+            break;
+        }
+        g->nodes = nodes;
+        g->node_max = max;
+        return true;
+    }
+    return graph_nodes_heap(g);
+}
+
+static void graph_nodes_free(ray_graph_t* g) {
+    if (RAY_LIKELY(g->node_cap == GRAPH_INIT_CAP && g->node_max == GRAPH_MAX_CAP && t_nodes_n < GRAPH_KEEP)) {
+        t_nodes[t_nodes_n++] = g->nodes;
+        return;
+    }
+    if (g->node_max == GRAPH_INIT_CAP) { ray_free_raw(g->nodes); return; }
+    ray_vm_unreserve(g->nodes, (size_t)g->node_max * sizeof(ray_op_t), (size_t)g->node_cap * sizeof(ray_op_t));
+}
+
+/* This thread's kept arrays go with its heap (src/mem/heap.c). */
+void ray_graph_nodes_clear(void) {
+    while (t_nodes_n)
+        ray_vm_unreserve(t_nodes[--t_nodes_n], (size_t)GRAPH_MAX_CAP * sizeof(ray_op_t), GRAPH_INIT_CAP * sizeof(ray_op_t));
+}
 
 /* Keep the first owned failure. NULL here means a known allocation failed,
  * not an unsupported lowering. Errors are not refcounted literals. */
@@ -60,27 +127,25 @@ static inline bool graph_ins_ok(ray_op_t* const* ins, uint32_t n) {
     return true;
 }
 
-/* Graph edges are stable uint32 node ids (indices into g->nodes), so a
-   realloc of g->nodes needs no pointer fixups — the former graph_fix_ptr /
-   graph_fixup_ptrs / graph_fixup_ext_ptrs machinery is gone entirely. */
-
-/* L3: node_count is uint32_t — theoretical overflow at 2^32 nodes is
-   unreachable in practice (would require ~128 GB for the nodes array). */
-ray_op_t* graph_alloc_node(ray_graph_t* g) {
-    if (g->node_count >= g->node_cap) {
-        /* H2: Overflow guard — if node_cap is already > UINT32_MAX/2,
-           doubling would wrap around to a smaller value. */
-        if (g->node_cap > UINT32_MAX / 2) {
-            graph_compile_failure(g, ray_error("limit", "graph node capacity exhausted"));
-            return NULL;
-        }
-        uint32_t new_cap = g->node_cap * 2;
-        ray_op_t* new_nodes = (ray_op_t*)ray_realloc_raw(g->nodes,
-                                                      new_cap * sizeof(ray_op_t));
-        if (!new_nodes) { graph_compile_failure(g, NULL); return NULL; }
-        g->nodes = new_nodes;
-        g->node_cap = new_cap;
+/* Twice the nodes, in place; a full graph is the limit error, recorded as a
+ * failed allocation is. */
+__attribute__((noinline, cold))
+static bool graph_grow(ray_graph_t* g) {
+    if (g->node_cap >= g->node_max) {
+        graph_compile_failure(g, ray_error("limit", "query plan holds more than %u nodes", (unsigned)g->node_max));
+        return false;
     }
+    size_t was = (size_t)g->node_cap * sizeof(ray_op_t);
+    if (!ray_vm_commit(g->nodes, was, was * 2)) { graph_compile_failure(g, NULL); return false; }
+    g->node_cap *= 2;
+    return true;
+}
+static inline bool graph_has_room(ray_graph_t* g) {
+    return RAY_LIKELY(g->node_count < g->node_cap) || graph_grow(g);
+}
+
+ray_op_t* graph_alloc_node(ray_graph_t* g) {
+    if (!graph_has_room(g)) return NULL;
     ray_op_t* n = &g->nodes[g->node_count];
     memset(n, 0, sizeof(ray_op_t));
     n->id = g->node_count;
@@ -97,23 +162,7 @@ ray_op_ext_t* graph_alloc_ext_node_ex(ray_graph_t* g, size_t extra) {
     ext->third_in = RAY_OP_NONE;
 
     /* Also add a placeholder in the nodes array for ID tracking */
-    if (g->node_count >= g->node_cap) {
-        if (g->node_cap > UINT32_MAX / 2) {
-            ray_free_raw(ext);
-            graph_compile_failure(g, ray_error("limit", "graph node capacity exhausted"));
-            return NULL;
-        }
-        uint32_t new_cap = g->node_cap * 2;
-        ray_op_t* new_nodes = (ray_op_t*)ray_realloc_raw(g->nodes,
-                                                      new_cap * sizeof(ray_op_t));
-        if (!new_nodes) {
-            ray_free_raw(ext);
-            graph_compile_failure(g, NULL);
-            return NULL;
-        }
-        g->nodes = new_nodes;
-        g->node_cap = new_cap;
-    }
+    if (!graph_has_room(g)) { ray_free_raw(ext); return NULL; }
     ext->base.id = g->node_count;
     /* H4: Do NOT copy ext->base to nodes[] here — the caller fills in
        fields first and then syncs via g->nodes[ext->base.id] = ext->base. */
@@ -158,12 +207,16 @@ static ray_op_ext_t* graph_alloc_ext_node(ray_graph_t* g) {
  * ray_graph_new / ray_graph_free
  * -------------------------------------------------------------------------- */
 
-ray_graph_t* ray_graph_new(ray_t* tbl) {
+static ray_graph_t* graph_new(ray_t* tbl, bool small) {
     ray_graph_t* g = (ray_graph_t*)ray_calloc_raw(sizeof(ray_graph_t));
     if (!g) return NULL;
 
-    g->nodes = (ray_op_t*)ray_alloc_raw(GRAPH_INIT_CAP * sizeof(ray_op_t));
-    if (!g->nodes) { ray_free_raw(g); return NULL; }
+    if (small) {
+        if (!graph_nodes_heap(g)) { ray_free_raw(g); return NULL; }
+    } else if (RAY_LIKELY(t_nodes_n)) {
+        g->nodes = t_nodes[--t_nodes_n];
+        g->node_max = GRAPH_MAX_CAP;
+    } else if (!graph_nodes_reserve(g)) { ray_free_raw(g); return NULL; }
     g->node_cap = GRAPH_INIT_CAP;
     g->node_count = 0;
     g->table = tbl;
@@ -185,10 +238,28 @@ ray_graph_t* ray_graph_new(ray_t* tbl) {
     return g;
 }
 
+ray_graph_t* ray_graph_new(ray_t* tbl) { return graph_new(tbl, false); }
+ray_graph_t* ray_graph_new_small(ray_t* tbl) { return graph_new(tbl, true); }
+
+ray_t* ray_graph_take_err(ray_graph_t* g) {
+    ray_t* err = g->compile_err;
+    g->compile_err = NULL;
+    return err ? err : ray_error("oom", NULL);
+}
+
+ray_t* ray_graph_free_err(ray_graph_t* g, const char* code, const char* msg) {
+    ray_t* err = g->compile_err;
+    g->compile_err = NULL;
+    ray_graph_free(g);
+    return err ? err : msg ? ray_error(code, "%s", msg) : ray_error(code, NULL);
+}
+
 void ray_graph_free(ray_graph_t* g) {
     if (!g) return;
 
     ray_graph_binds_free(g);
+    if (g->if_arm_hdr) { ray_free(g->if_arm_hdr); g->if_arm_hdr = NULL; }
+    if (g->cexpr_notes) ray_graph_notes_free(g);
     if (g->compile_err) { ray_error_free(g->compile_err); g->compile_err = NULL; }   /* errors are not refcounted */
 
     /* Unconsumed slice-group hint (error paths / shapes that never
@@ -234,7 +305,7 @@ void ray_graph_free(ray_graph_t* g) {
     }
     ray_free_raw(g->ext_nodes);
 
-    ray_free_raw(g->nodes);
+    graph_nodes_free(g);
     if (g->table) ray_release(g->table);
 
     /* Release table registry */
@@ -428,12 +499,11 @@ ray_op_t* ray_const_table(ray_graph_t* g, ray_t* tbl) {
 
 static ray_op_t* make_unary(ray_graph_t* g, uint16_t opcode, ray_op_t* a, int8_t out_type) {
     if (!a) return NULL;   /* an input that failed to build */
-    /* Save ID before alloc — realloc may invalidate the pointer */
     uint32_t a_id = a->id;
     uint32_t est = a->est_rows;
     ray_op_t* n = graph_alloc_node(g);
     if (!n) return NULL;
-    a = &g->nodes[a_id];  /* re-resolve after potential realloc */
+    a = &g->nodes[a_id];
 
     n->opcode = opcode;
     n->arity = 1;
@@ -465,13 +535,12 @@ static ray_op_t* make_unary_param(ray_graph_t* g, uint16_t opcode, ray_op_t* a,
 
 static ray_op_t* make_binary(ray_graph_t* g, uint16_t opcode, ray_op_t* a, ray_op_t* b, int8_t out_type) {
     if (!a || !b) return NULL;   /* an input that failed to build */
-    /* Save IDs before alloc — realloc may invalidate the pointers */
     uint32_t a_id = a->id;
     uint32_t b_id = b->id;
     uint32_t est = a->est_rows > b->est_rows ? a->est_rows : b->est_rows;
     ray_op_t* n = graph_alloc_node(g);
     if (!n) return NULL;
-    a = &g->nodes[a_id];  /* re-resolve after potential realloc */
+    a = &g->nodes[a_id];
     b = &g->nodes[b_id];
 
     n->opcode = opcode;
@@ -542,6 +611,10 @@ static int8_t promote_if_type(int8_t a, int8_t b) {
     return promote(a, b);
 }
 
+/* The column type ray_if gives two arms of types a and b, or -2 when they
+ * have none and it raises `type` (the per-row pass asks, #1991). */
+int8_t ray_if_arm_promote(int8_t a, int8_t b) { return promote_if_type(a, b); }
+
 /* --------------------------------------------------------------------------
  * Unary element-wise ops
  * -------------------------------------------------------------------------- */
@@ -573,18 +646,20 @@ ray_op_t* ray_cast(ray_graph_t* g, ray_op_t* a, int8_t target_type) {
  * Binary element-wise ops
  * -------------------------------------------------------------------------- */
 
-/* DATE, TIME and TIMESTAMP compare on one nanosecond scale, as the eval path
- * does (temporal_as_ns): a DATE lane holds days, a TIME milliseconds, a
- * TIMESTAMP nanoseconds, and the comparison kernels compare raw lane values.
- * When the two sides are different temporal types and one is a literal, the
- * literal is rewritten in the other side's units: exactly for a TIMESTAMP
- * side, rounded as the operator needs for a DATE or TIME side
- * (x*u > L <=> x > floor(L/u), x*u >= L <=> x >= ceil(L/u), ...), clamped to
- * the lane.  The column keeps its own units, so its fast paths, index routing
- * and partition pruning still apply, and no cell is scaled (a DATE far from
- * 2000 overflows nanoseconds).  An equality the column's units cannot express
- * holds for no row (`!=` for every row), and is written as a comparison with
- * the lane's maximum that has that answer.  Two non-literal sides are
+/* DATE, TIME and TIMESTAMP compare as the instants they hold, exactly, as
+ * the eval path does (temporal_cmp, cmp.c): a DATE lane holds days, a TIME
+ * milliseconds, a TIMESTAMP nanoseconds, and the comparison kernels compare
+ * raw lane values.  When the two sides are different temporal types and one
+ * is a literal, the literal is rewritten in the other side's units: exactly
+ * for a TIMESTAMP side, rounded as the operator needs for a DATE or TIME side
+ * (x*u > L <=> x > floor(L/u), x*u >= L <=> x >= ceil(L/u), ...).  The
+ * column keeps its own units, so its fast paths, index routing and partition
+ * pruning still apply, and no cell is scaled (a DATE far from 2000 overflows
+ * nanoseconds).  A literal past every value of the lane (a date beyond the
+ * TIMESTAMP range against a TIMESTAMP column) holds or fails for every row,
+ * and so does an equality the column's units cannot express (false for `==`,
+ * true for `!=`): each is written as a comparison with an end of the lane
+ * that has that answer, nulls included.  Two non-literal sides are
  * declined, and the caller falls back to the eval path. */
 static int8_t cmp_temporal_type(ray_graph_t* g, ray_op_t* x) {
     int8_t t = x->out_type;
@@ -618,32 +693,54 @@ static ray_t* cmp_temporal_literal_of(ray_graph_t* g, ray_op_t* x) {
 }
 
 /* `lit` as a literal of type `ct` for `col *op lit`.  A null literal becomes
- * ct's null.  An `==` / `!=` that ct's units cannot express turns *op into
- * `>` / `<=` against ct's largest value: false, resp. true, for every row. */
+ * ct's null.  A comparison whose answer is the same for every non-null cell
+ * (an `==` / `!=` that ct's units cannot express, a literal beyond the lane)
+ * turns *op into one against an end of the lane with that answer:
+ *   false for every row      `> max`
+ *   true for every row       `<= max`
+ *   true for every value     `>= min`  (a null fails, as null > x does)
+ *   false for every value    `< min`   (a null passes, as null < x does)
+ * where min is the lane's lowest value (one above its null). */
+static ray_t* cmp_temporal_lane(int8_t ct, int64_t v) {
+    return ct == RAY_TIMESTAMP ? ray_timestamp(v) : ct == RAY_DATE ? ray_date((int32_t)v)
+                                                                  : ray_time((int32_t)v);
+}
+
 static ray_t* cmp_temporal_rewrite(ray_t* lit, int8_t ct, uint16_t* op) {
     uint16_t opcode = *op;
     if (RAY_ATOM_IS_NULL(lit)) return ray_typed_null((int8_t)-ct);
     int8_t lt = (int8_t)-lit->type;
+    int64_t hi = ct == RAY_TIMESTAMP ? INT64_MAX : INT32_MAX;
+    int64_t lo = ct == RAY_TIMESTAMP ? INT64_MIN + 1 : (int64_t)INT32_MIN + 1;
     int64_t v = lt == RAY_TIMESTAMP ? lit->i64 : (int64_t)lit->i32;
-    int64_t ns;
-    if (__builtin_mul_overflow(v, cmp_temporal_unit(lt), &ns))
-        ns = v < 0 ? INT64_MIN + 1 : INT64_MAX;          /* saturate */
-    if (ns == INT64_MIN) ns = INT64_MIN + 1;               /* not the null sentinel */
-    int64_t u = cmp_temporal_unit(ct);
-    int64_t q = ns / u, r = ns % u;
+    /* below 2^78 for any of the three types: exact in 128 bits */
+    __int128 ns = (__int128)v * cmp_temporal_unit(lt);
+    __int128 u = cmp_temporal_unit(ct);
+    __int128 q = ns / u, r = ns % u;
     if (r != 0) {
         switch (opcode) {
         case OP_GT: case OP_LE: if (r < 0) q--; break;       /* floor */
         case OP_GE: case OP_LT: if (r > 0) q++; break;       /* ceiling */
         default:                                           /* ==, != between units */
             *op = opcode == OP_EQ ? OP_GT : OP_LE;
-            return ct == RAY_DATE ? ray_date(INT32_MAX) : ray_time(INT32_MAX);
+            return cmp_temporal_lane(ct, hi);
         }
     }
-    if (ct == RAY_TIMESTAMP) return ray_timestamp(q);
-    if (q > INT32_MAX) q = INT32_MAX;
-    if (q < (int64_t)INT32_MIN + 1) q = (int64_t)INT32_MIN + 1;
-    return ct == RAY_DATE ? ray_date(q) : ray_time(q);
+    if (q > hi) {                       /* past every value: col < lit */
+        bool holds = opcode == OP_LT || opcode == OP_LE || opcode == OP_NE;
+        *op = holds ? OP_LE : OP_GT;
+        return cmp_temporal_lane(ct, hi);
+    }
+    if (q < lo) {                       /* before every value: col > lit */
+        switch (opcode) {
+        case OP_GT: case OP_GE: *op = OP_GE; return cmp_temporal_lane(ct, lo);
+        case OP_LT: case OP_LE: *op = OP_LT; return cmp_temporal_lane(ct, lo);
+        default:
+            *op = opcode == OP_EQ ? OP_GT : OP_LE;
+            return cmp_temporal_lane(ct, hi);
+        }
+    }
+    return cmp_temporal_lane(ct, (int64_t)q);
 }
 
 static uint16_t cmp_flip(uint16_t opcode) {
@@ -754,6 +851,24 @@ static bool if_branch_is_list_scan(ray_graph_t* g, ray_op_t* b) {
     return ray_table_col_meta(g->table, ext->sym, &m) && m.type == RAY_LIST;
 }
 
+/* Is `b` a lag or lead of a LIST column (of a chain of them), which carries
+ * the column's cells into other rows (#2251)? */
+bool if_branch_is_list_shift(ray_graph_t* g, ray_op_t* b) {
+    if (!b || (b->opcode != OP_LAG && b->opcode != OP_LEAD)) return false;
+    while (b && (b->opcode == OP_LAG || b->opcode == OP_LEAD) && b->arity == 1)
+        b = &g->nodes[b->in_id[0]];
+    return if_branch_is_list_scan(g, b);
+}
+
+/* The value of node `id` if it is a BOOL literal: 1 or 0; else -1. */
+static int if_const_bool(ray_graph_t* g, uint32_t id) {
+    ray_op_t* b = &g->nodes[id];
+    if (b->opcode != OP_CONST) return -1;
+    ray_op_ext_t* bx = find_ext(g, id);
+    if (!bx || !bx->literal || bx->literal->type != -RAY_BOOL) return -1;
+    return bx->literal->b8 ? 1 : 0;
+}
+
 /* Is node `id` a bare null atom literal (`0N`, `0Nf`, `0Ni`, ...)? */
 static bool if_const_null_atom(ray_graph_t* g, uint32_t id) {
     ray_op_t* b = &g->nodes[id];
@@ -772,6 +887,15 @@ static bool if_const_str_atom(ray_graph_t* g, uint32_t id) {
     ray_op_ext_t* bx = find_ext(g, id);
     return bx && bx->literal && bx->literal->type == -RAY_STR;
 }
+
+void ray_if_mix_refuse(ray_graph_t* g, int8_t tt, int8_t et) {
+    ray_t* err = ray_error("type", "if: branches mix %s and %s",
+                           ray_type_name(tt), ray_type_name(et));
+    g->if_mix_err = g->compile_err ? NULL : err;
+    graph_compile_failure(g, err);
+}
+
+_Thread_local uint32_t ray_if_cell_decline;
 
 ray_op_t* ray_if(ray_graph_t* g, ray_op_t* cond, ray_op_t* then_val, ray_op_t* else_val) {
     if (!cond || !then_val || !else_val) return NULL;   /* an input that failed to build */
@@ -796,17 +920,53 @@ ray_op_t* ray_if(ray_graph_t* g, ray_op_t* cond, ray_op_t* then_val, ray_op_t* e
              tt != RAY_GUID && if_const_null_atom(g, then_id))
         out_type = et;
     if (out_type == IF_TYPE_MIX) {
+        g->if_mix = true;
         g->if_refused = true;
-        graph_compile_failure(g, ray_error("type", "if: branches mix %s and %s",
-                                           ray_type_name(tt), ray_type_name(et)));
+        if (g->if_mix_defer) { g->if_mix_tt = tt; g->if_mix_et = et; return NULL; }
+        ray_if_mix_refuse(g, tt, et);
         return NULL;
     }
     if (out_type < 0) return NULL;
+    /* A function arm has no cell to fill a row with (#2294): the evaluator's
+     * if decides, which raises type for a row that takes it. */
+    if ((tt >= RAY_LAMBDA && tt <= RAY_VARY) || (et >= RAY_LAMBDA && et <= RAY_VARY)) return NULL;
     /* A LIST column scans as the untyped node (out_type 0), which promote()
      * also folds to BOOL and the fill then reads the cell pointers as bytes.
      * No fill exists for ragged cells: decline so the projection falls back. */
     if (if_branch_is_list_scan(g, then_val) || if_branch_is_list_scan(g, else_val))
         return NULL;
+    /* A lag or lead of one carries the same cells (#2251), with the LIST
+     * type.  A BOOL literal condition reads only the branch it takes. */
+    if (RAY_UNLIKELY(tt == RAY_LIST || et == RAY_LIST)) {
+        int c = if_const_bool(g, cond_id);
+        bool t_shift = if_branch_is_list_shift(g, then_val);
+        bool e_shift = if_branch_is_list_shift(g, else_val);
+        if ((c != 0 && t_shift) || (c != 1 && e_shift))
+            return NULL;
+        /* Any other arm typed LIST gives a cell of a LIST column (first,
+         * last, at, a helper over them): one value of any type (#2264,
+         * #2268).  The plan runs as before; OP_IF reads a taken cell only
+         * when it is one value of the `if`'s type, and leaves the output to
+         * the evaluator otherwise (exec_if).  g->if_cell marks the plan;
+         * under ray_if_cell_decline (a select's outputs over the rows it
+         * kept, select_cell_rows) the `if` goes to the evaluator from here. */
+        if ((tt == RAY_LIST && !t_shift) || (et == RAY_LIST && !e_shift)) {
+            if (!g->if_cell_catch) {   /* no caller reads its signal */
+                g->if_cell_left = true;
+                return NULL;
+            }
+            g->if_cell = true;
+            /* the text type the planner gives such an `if` from its other
+             * arm, which an update by: keeps across its groups */
+            if (tt != et) {
+                ray_op_t* o = tt == RAY_LIST ? else_val : then_val;
+                int8_t ot = o->out_type;
+                if (ot == RAY_STR || (ot == RAY_SYM && if_const_str_atom(g, o->id))) g->if_cell_text = RAY_STR;
+                else if (ot == RAY_SYM) g->if_cell_text = RAY_SYM;
+            }
+            if (RAY_UNLIKELY(ray_if_cell_decline)) return NULL;
+        }
+    }
     /* IF preserves string types: promote() handles RAY_STR (wins over SYM);
      * SYM override only applies when neither side is RAY_STR */
     if (out_type != RAY_STR &&
@@ -851,7 +1011,7 @@ ray_op_t* ray_if(ray_graph_t* g, ray_op_t* cond, ray_op_t* then_val, ray_op_t* e
     ray_op_ext_t* ext = graph_alloc_ext_node(g);
     if (!ext) return NULL;
 
-    /* Re-resolve after potential realloc (else_val stored as index, not pointer) */
+    /* else_val is stored as an id, not a pointer */
     cond = &g->nodes[cond_id];
     then_val = &g->nodes[then_id];
 
@@ -1464,14 +1624,12 @@ ray_op_t* ray_window_op(ray_graph_t* g, ray_op_t* table_node,
     size_t fp_sz    = (size_t)n_funcs * sizeof(int64_t);
     size_t total    = fp_off + fp_sz;
 
-    /* Save IDs before alloc — realloc may invalidate pointers */
     uint32_t table_id = table_node->id;
     uint32_t est   = table_node->est_rows;
 
     ray_op_ext_t* ext = graph_alloc_ext_node_ex(g, total);
     if (!ext) { scratch_free(ids_hdr); return NULL; }
 
-    /* Re-resolve table_node after potential realloc */
     table_node = &g->nodes[table_id];
 
     ext->base.opcode   = OP_WINDOW;
@@ -1598,7 +1756,7 @@ ray_op_t* ray_extract(ray_graph_t* g, ray_op_t* col, int64_t field) {
 
     ray_op_ext_t* ext = graph_alloc_ext_node(g);
     if (!ext) return NULL;
-    col = &g->nodes[col_id];  /* re-resolve after potential realloc */
+    col = &g->nodes[col_id];
 
     ext->base.opcode = OP_EXTRACT;
     ext->base.arity = 1;
@@ -1629,7 +1787,7 @@ ray_op_t* ray_date_trunc(ray_graph_t* g, ray_op_t* col, int64_t field) {
 
     ray_op_ext_t* ext = graph_alloc_ext_node(g);
     if (!ext) return NULL;
-    col = &g->nodes[col_id];  /* re-resolve after potential realloc */
+    col = &g->nodes[col_id];
 
     ext->base.opcode = OP_DATE_TRUNC;
     ext->base.arity = 1;
@@ -1820,7 +1978,6 @@ ray_op_t* ray_dijkstra(ray_graph_t* g, ray_op_t* src, ray_op_t* dst,
                       uint8_t max_depth) {
     if (!g || !src || !rel || !weight_col) return NULL;
 
-    /* Save IDs before alloc — realloc may invalidate the pointers */
     uint32_t src_id = src->id;
     uint32_t dst_id = dst ? dst->id : 0;
 
@@ -1980,7 +2137,6 @@ ray_op_t* ray_astar(ray_graph_t* g, ray_op_t* src, ray_op_t* dst,
     if (!g || !src || !dst || !rel || !weight_col || !lat_col || !lon_col || !node_props)
         return NULL;
 
-    /* Save IDs before alloc — realloc may invalidate the pointers */
     uint32_t src_id = src->id;
     uint32_t dst_id = dst->id;
 
@@ -2013,7 +2169,6 @@ ray_op_t* ray_k_shortest(ray_graph_t* g, ray_op_t* src, ray_op_t* dst,
                        ray_rel_t* rel, const char* weight_col, uint16_t k) {
     if (!g || !src || !dst || !rel || !weight_col || k == 0) return NULL;
 
-    /* Save IDs before alloc — realloc may invalidate the pointers */
     uint32_t src_id = src->id;
     uint32_t dst_id = dst->id;
 
@@ -2198,7 +2353,7 @@ ray_t* ray_lazy_promote(ray_t* lazy) {
         return ray_error("domain", "lazy column: name not scannable");
     memcpy(nb, ray_str_ptr(nm), nl);
     nb[nl] = '\0';                                      /* ray_scan interns strlen(name) bytes */
-    ray_graph_t* g = ray_graph_new(tbl);                /* retains tbl */
+    ray_graph_t* g = ray_graph_new_small(tbl);           /* retains tbl */
     if (!g) return ray_error("oom", NULL);
     ray_op_t* sc = ray_scan(g, nb);
     if (!sc) { ray_graph_free(g); return ray_error("oom", NULL); }
@@ -2301,9 +2456,10 @@ static ray_t* lazy_fresh(ray_t* lazy) {
     ray_t* r = NULL;
     ray_t* err = lazy_settle(lazy, &r);
     if (err) return err;
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     ray_op_t* c = !g ? NULL : r->type == RAY_TABLE ? ray_const_table(g, r)
                 : ray_is_atom(r) ? ray_const_atom(g, r) : ray_const_vec(g, r);
+    if (c && ray_is_vec(r)) ray_op_note_run_type(c, r->type);   /* #2064 */
     ray_release(r);
     if (!c) { if (g) ray_graph_free(g); return ray_error("oom", NULL); }
     return ray_lazy_wrap(g, c);                   /* frees g on failure */
@@ -2327,6 +2483,60 @@ static ray_t* lazy_append_shared(ray_t* lazy, uint16_t opcode, bool param, int64
     return res;
 }
 
+/* The type `prev`'s value has when it runs, if known without running it,
+ * else 0 (#2064), from what is recorded on it (OP_RUN_TYPE).  A step
+ * appended here records its type, worked out from the type of the value
+ * it extends; a shared value that settles records the type of the vector
+ * it settles to; and a time-series builtin called on a vector
+ * records that vector's type on the step it starts, whose own type is
+ * worked out here.  A step's type is ray_ts_result_type of its opcode and
+ * its input's type, made of what the runs themselves allocate with, so an
+ * append reads one recorded byte and makes one or two lookups, however
+ * long the chain.  Any other value is unknown.  An empty vector is
+ * known: no run's type depends on the length (#2067). */
+static inline __attribute__((always_inline)) int8_t lazy_value_type(ray_op_t* prev) {
+    if (!(prev->flags & OP_FLAG_RUN_TYPE)) return 0;
+    int8_t v = OP_RUN_TYPE(prev);
+    return v > 0 ? v : ray_ts_result_type_memo(prev->opcode, (int8_t)-v);   /* a call's step */
+}
+
+/* Whether sum, avg or prod (`op`) admits element type `t`: their own
+ * admission, agg_type_admitted, with the opcode constant so it folds. */
+static inline __attribute__((always_inline)) bool lazy_agg_admits(uint16_t op, int8_t t) {
+    switch (op) {
+    case OP_SUM:  return agg_type_admitted(OP_SUM, t);
+    case OP_AVG:  return agg_type_admitted(OP_AVG, t);
+    default:      return agg_type_admitted(OP_PROD, t);
+    }
+}
+
+_Static_assert(OP_SUM < OP_LAG && OP_PROD < OP_LAG && OP_AVG < OP_LAG,
+               "lazy_append_refusal tells a reduction from a step by opcode order");
+
+/* The error appending `opcode` to `prev` raises at once, as the call on
+ * the value `prev` gives would (#2064), or NULL when the value's type is
+ * unknown (lazy_value_type) or accepted.  `opcode` is a time-series step
+ * other than mcount, or sum, prod or avg; the appends flag those in their
+ * opcode switch.  *rt is the type the appended step gives, 0 unknown. */
+static inline __attribute__((always_inline)) ray_t* lazy_append_refusal(ray_op_t* prev, uint16_t opcode, int8_t* rt) {
+    int8_t t = lazy_value_type(prev);
+    if (!t) return NULL;
+    if (opcode < OP_LAG)                          /* sum, avg or prod */
+        return __builtin_expect(lazy_agg_admits(opcode, t), 1) ? NULL : agg_input_error(opcode, t);
+    int8_t r = ray_ts_result_type_memo(opcode, t);
+    if (__builtin_expect(r == 0, 0)) return ray_ts_input_error(opcode, t);
+    *rt = r;
+    return NULL;
+}
+
+/* The error for a handle with no plan: what building it failed with, which
+ * its graph holds, or that it has been read. */
+static ray_t* lazy_unbuilt(ray_graph_t* g) {
+    ray_t* err = g ? g->compile_err : NULL;
+    if (g) g->compile_err = NULL;
+    return err ? err : ray_error("domain", "lazy handle already materialized");
+}
+
 ray_t* ray_lazy_append(ray_t* lazy, uint16_t opcode) {
     if (__builtin_expect(lazy_needs_settle(lazy), 0)) return lazy_append_shared(lazy, opcode, false, 0);
     ray_t* perr = ray_lazy_promote(lazy);
@@ -2334,36 +2544,36 @@ ray_t* ray_lazy_append(ray_t* lazy, uint16_t opcode) {
     ray_graph_t* g    = RAY_LAZY_GRAPH(lazy);
     ray_op_t*    prev = RAY_LAZY_OP(lazy);
     if (!g || !prev)
-        return ray_error("domain", "lazy handle already materialized");
+        return lazy_unbuilt(g);
 
-    /* Determine output type based on opcode */
+    /* Determine output type based on opcode; `check` marks the opcodes
+     * lazy_append_refusal checks. */
     int8_t out_type;
+    bool check = true;
     switch (opcode) {
         case OP_COUNT:
         case OP_COUNT_DISTINCT:
-            out_type = RAY_I64; break;
+            out_type = RAY_I64; check = false; break;
         case OP_ALL:
         case OP_ANY:
-            out_type = RAY_BOOL; break;
+            out_type = RAY_BOOL; check = false; break;
         case OP_AVG:
+            out_type = RAY_F64; break;
         case OP_STDDEV:
         case OP_STDDEV_POP:
         case OP_VAR:
         case OP_VAR_POP:
         case OP_VAR_K:
         case OP_VAR_D:
-            out_type = RAY_F64; break;
+            out_type = RAY_F64; check = false; break;
         case OP_SUM:
         case OP_PROD:
             out_type = (prev->out_type == RAY_F64) ? RAY_F64 : RAY_I64; break;
-        case OP_DISTINCT:
-            out_type = prev->out_type; break;     /* distinct preserves type */
+        case OP_DISTINCT:                         /* these preserve type */
         case OP_ASC:
-            out_type = prev->out_type; break;     /* asc preserves type */
         case OP_DESC:
-            out_type = prev->out_type; break;     /* desc preserves type */
         case OP_REVERSE:
-            out_type = prev->out_type; break;     /* reverse preserves type */
+            out_type = prev->out_type; check = false; break;
         case OP_LAG:
         case OP_LEAD:
             out_type = prev->out_type; break;     /* shifts preserve type */
@@ -2386,11 +2596,17 @@ ray_t* ray_lazy_append(ray_t* lazy, uint16_t opcode) {
         case OP_DIFFER:
             out_type = RAY_BOOL; break;
         default:
-            out_type = prev->out_type; break;
+            out_type = prev->out_type; check = false; break;
+    }
+    int8_t rt = 0;
+    if (check) {
+        ray_t* refused = lazy_append_refusal(prev, opcode, &rt);
+        if (refused) return refused;
     }
 
     ray_op_t* op = make_unary(g, opcode, prev, out_type);
-    if (!op) return ray_error("oom", NULL);
+    if (!op) return ray_graph_take_err(g);
+    if (rt > 0) ray_op_note_run_type(op, rt);
     RAY_LAZY_OP(lazy) = op;
     /* The VM's op_call1 always releases arg after calling fn(arg).  Since
      * ray_lazy_append returns the SAME lazy object it received, the caller
@@ -2407,12 +2623,13 @@ ray_t* ray_lazy_append_param(ray_t* lazy, uint16_t opcode, int64_t param) {
     ray_graph_t* g    = RAY_LAZY_GRAPH(lazy);
     ray_op_t*    prev = RAY_LAZY_OP(lazy);
     if (!g || !prev)
-        return ray_error("domain", "lazy handle already materialized");
+        return lazy_unbuilt(g);
 
     int8_t out_type;
+    bool check = true;                            /* as in ray_lazy_append */
     switch (opcode) {
         case OP_MCOUNT:
-            out_type = RAY_I64; break;
+            out_type = RAY_I64; check = false; break;
         case OP_MAVG:
         case OP_MVAR:
         case OP_MDEV:
@@ -2425,11 +2642,17 @@ ray_t* ray_lazy_append_param(ray_t* lazy, uint16_t opcode, int64_t param) {
             out_type = prev->out_type;
             break;
         default:
-            out_type = prev->out_type; break;
+            out_type = prev->out_type; check = false; break;
+    }
+    int8_t rt = 0;
+    if (check) {
+        ray_t* refused = lazy_append_refusal(prev, opcode, &rt);
+        if (refused) return refused;
     }
 
     ray_op_t* op = make_unary_param(g, opcode, prev, out_type, param);
-    if (!op) return ray_error("oom", NULL);
+    if (!op) return ray_graph_take_err(g);
+    if (rt > 0) ray_op_note_run_type(op, rt);
     RAY_LAZY_OP(lazy) = op;
     ray_retain(lazy);
     return lazy;
@@ -2457,10 +2680,12 @@ ray_t* ray_lazy_materialize(ray_t* val) {
     ray_graph_t* g  = RAY_LAZY_GRAPH(val);
     ray_op_t*    op = RAY_LAZY_OP(val);
     if (!g || !op) {
+        ray_t* err = lazy_unbuilt(g);
+        if (g) ray_graph_free(g);
         RAY_LAZY_GRAPH(val) = NULL;
         RAY_LAZY_OP(val) = NULL;
         ray_release(val);
-        return ray_error("domain", "lazy handle already materialized");
+        return err;
     }
 
     /* Run the full optimizer pipeline before execution. ray_optimize

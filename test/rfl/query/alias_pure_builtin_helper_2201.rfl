@@ -1,0 +1,119 @@
+;; A helper whose body calls a name bound to a pure builtin, such as cc
+;; bound to concat, answers in a select as the helper that calls the
+;; builtin by its own name: in a select without by:, a builtin of the list
+;; the planner does not lower row by row is judged by the function the name
+;; holds (#2201).  It ran row by row, a call per cell.
+(set T (table [i y] (list [3 1 4 1] ['p 'q 'p 'q])))
+(set cc concat)
+(set hA (fn [x] (cc x 9)))
+(set hN (fn [x] (concat x 9)))
+(concat (at T 'i) 9) -- [3 1 4 1 9]
+(at (select {r: (hN i) from: T}) 'r) -- [3 1 4 1 9]
+(at (select {r: (hA i) from: T}) 'r) -- [3 1 4 1 9]
+(at (select {r: (hA i) from: T where: (> i 1)}) 'r) -- [3 4 9]
+(at (select {r: (hA i) from: T where: (> i 1)}) 'r) -- (at (select {r: (hN i) from: T where: (> i 1)}) 'r)
+(at (select {r: ((fn [x] (cc x 9)) i) from: T}) 'r) -- [3 1 4 1 9]
+;; over no rows, as the helper by name: concat of the empty column and 9
+(at (select {r: (hA i) from: T where: (> i 9)}) 'r) -- [9]
+(at (select {r: (hA i) from: T where: (> i 9)}) 'r) -- (at (select {r: (hN i) from: T where: (> i 9)}) 'r)
+
+(set en enlist)
+(set ha (fn [x] (en (count x))))
+(set hb (fn [x] (enlist (count x))))
+(at (select {r: (hb i) a: i from: T}) 'r) -- [4 4 4 4]
+(at (select {r: (ha i) a: i from: T}) 'r) -- [4 4 4 4]
+(at (select {r: (ha i) from: T}) 'r) -- (at (select {r: (hb i) from: T}) 'r)
+(at (select {q: (count i) r: (ha i) from: T}) 'r) -- (at (select {q: (count i) r: (hb i) from: T}) 'r)
+(set hk (fn [x] (en 5)))
+(at (select {r: (hk i) from: T}) 'r) -- [5 5 5 5]
+(at (select {r: (hk i) from: T}) 'r) -- (at (select {r: ((fn [x] (enlist 5)) i) from: T}) 'r)
+(at (select {r: (hk i) from: T where: (> i 9)}) 'r) -- (at (select {r: ((fn [x] (enlist 5)) i) from: T where: (> i 9)}) 'r)
+
+;; enlist of a count alone stays one value, on every spelling
+(at (select {r: (ha i) from: T}) 'r) -- [4]
+(at (select {r: ((fn [x] (en (count x))) i) from: T}) 'r) -- [4]
+(at (select {r: (ha i) from: T where: (> i 9)}) 'r) -- [0]
+
+;; left as written, each the direct call's answer, where the helper calling
+;; the builtin by name answers apart from it (#2250): an alias of a builtin
+;; the planner lowers row by row, and any alias under by: or in an update
+(set t (table [v g] (list [1 2 4 7 11] [1 2 1 2 1])))
+(set tp top)
+(set lg lag)
+(set su sums)
+(set tl til)
+(set h1 (fn [x] (count (tp x 2))))
+(set h2 (fn [x] (if (> (count (lg x)) 2) (lg x) 0)))
+(set h3 (fn [x] (first (reverse (su x)))))
+(set h4 (fn [x] (count (tl (count x)))))
+(set h5 (fn [x] (let y 1) (count (en x))))
+(at (select {r: (h1 v) from: t by: g}) 'r) -- [2 2]
+(at (select {r: (h2 v) from: t by: g}) 'r) -- (list [0Nl 1 4] 0)
+(at (select {r: (h3 v) from: t where: (> v 1)}) 'r) -- [24]
+(at (select {r: (h4 v) from: t by: g}) 'r) -- [3 2]
+(at (select {r: (h5 v) from: t by: g}) 'r) -- [1 1]
+(at (update {r: (h4 v) from: t by: g}) 'r) -- [3 2 3 2 3]
+(list (h1 [1 4 11]) (h2 [1 4 11]) (h3 [2 4 7 11]) (h4 [1 4 11]) (h5 [1 4 11])) -- (list 2 [0Nl 1 4] 24 3 1)
+
+;; under by: and in update the alias already answered as the name
+(at (select {r: (hA i) from: T by: y}) 'r) -- (at (select {r: (hN i) from: T by: y}) 'r)
+(try (at (update {r: (hA i) from: T}) 'r) (fn [e] (at e 'code))) -- (try (at (update {r: (hN i) from: T}) 'r) (fn [e] (at e 'code)))
+
+;; an alias of an arithmetic builtin answers as the builtin, as on dev
+(set pl +)
+(at (select {r: ((fn [x] (pl x 1)) i) from: T}) 'r) -- [4 2 5 2]
+
+;; a name bound to a user helper is not pure, alias or not: its effect
+;; runs once per row, as on dev
+(set n2201 0)
+(set cu (fn [a b] (set n2201 (+ n2201 1)) (concat a b)))
+(set hU (fn [x] (cu x 9)))
+(at (select {r: (hU i) from: T}) 'r) -- (list [3 9] [1 9] [4 9] [1 9])
+n2201 -- 4
+
+;; a name a frame around the select binds to another builtin: the helper's
+;; reverse is still the global one, as the helper of that name and the
+;; direct call have it
+(set hR (fn [x] (reverse x)))
+(set rv reverse)
+(set hRv (fn [x] (rv x)))
+(at ((fn [rv] (select {r: (hRv i) e: (rv i) from: T})) neg) 'r) -- [1 4 1 3]
+(at ((fn [rv] (select {r: (hRv i) e: (rv i) from: T})) neg) 'e) -- [-3 -1 -4 -1]
+(at ((fn [reverse] (select {r: (hR i) e: (reverse i) from: T})) neg) 'r) -- [1 4 1 3]
+(at ((fn [cc] (select {r: (hA i) from: T})) take) 'r) -- [3 1 4 1 9]
+((fn [cc] (hA [3 1 4 1])) take) -- [3 1 4 1 9]
+;; beside a call of the frame's own cc the helper runs as written, and
+;; never calls the frame's take
+(at ((fn [cc] (select {r: (hA i) e: (cc i 4) from: T})) take) 'r) -- (list [3 9] [1 9] [4 9] [1 9])
+
+;; an output or a column named as the alias: the helper runs as written, and
+;; its alias is still the builtin
+(at (select {en: i r: (hk i) from: T}) 'r) -- (list [5] [5] [5] [5])
+(at (select {en: (count i) r: (hk i) from: T}) 'r) -- (list [5] [5] [5] [5])
+(at (select {en: (count i) r: (ha i) from: T}) 'r) -- (list [1] [1] [1] [1])
+;; a lambda written in the query reads the output, as on dev
+(select {en: i r: ((fn [x] (count (en x))) i) from: T}) !- type
+(set hc (fn [x] (count (en x))))
+(set hd (fn [x] (+ 1 (hc x))))
+(at (select {en: i r: (hc i) from: T}) 'r) -- [1 1 1 1]
+(at (select {en: i r: (hd i) from: T}) 'r) -- [2 2 2 2]
+(at (select {cc: i r: (hA i) from: T}) 'r) -- (list [3 9] [1 9] [4 9] [1 9])
+(at (select {r: (hA i) from: (table [i cc] (list [3 1] [0 0]))}) 'r) -- (list [3 9] [1 9])
+
+;; an if whose condition is one value, as the helper by name (#2179)
+(set tl til)
+(set hi (fn [x] (if (> (count (tl 3)) 2) (tl 3) 0)))
+(set hj (fn [x] (if (> (count (til 3)) 2) (til 3) 0)))
+(at (select {r: (hi i) from: T}) 'r) -- [0 1 2]
+(at (select {r: (hj i) from: T}) 'r) -- [0 1 2]
+(at (select {r: (hi i) from: T where: (> i 9)}) 'r) -- [0 1 2]
+
+;; str-join through a dotted name or a local of the query, under an if: one
+;; value of the column, as before
+(set S1 (table [s k n] (list ["a" "b" "c"] [1 1 2] [1 2 3])))
+(set u1 (dict ['sj] (list str-join)))
+(set hs (fn [x] (u1.sj x ",")))
+(at (select {r: (if (> (count n) 2) (hs s) "z") from: S1}) 'r) -- ["a,b,c"]
+(at (select {r: (if (> n 1) (hs s) "z") from: S1}) 'r) -- ["z" "a,b,c" "a,b,c"]
+(at (select {r: (if (> n 1) (hs s) "z") from: S1 by: k}) 'r) -- (list ["z" "a,b"] ["c"])
+((fn [w] (at (select {r: (if (> n 1) ((fn [x] (w x ",")) s) "z") from: S1}) 'r)) str-join) -- ["z" "a,b,c" "a,b,c"]

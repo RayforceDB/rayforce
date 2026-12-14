@@ -1,0 +1,47 @@
+;; A call that reads no row of the table and gives a vector as long as the
+;; table, (til 4) or (at T2 'a) over a global table, is evaluated once and,
+;; in a projection, read as that vector written in place: a column, as a
+;; name holding it and the direct call read it.  It was read whole in every
+;; row, a list of vectors (#2643).  An aggregate of it keeps its own rule.
+(set t (table [v k] (list [1 2 3 4] ['a 'b 'a 'b])))
+(set T2 (table [a] (list [10 20 30 40])))
+(set D {a: [10 20 30 40] s: 5})
+(set W [10 20 30 40])
+
+;; the issue's rows
+(at (select {r: (do (let q (table [a] (list [10 20 30 40]))) (+ v q.a)) from: t}) 'r) -- [11 22 33 44]
+(at (select {r: (do (let q T2) (+ v (at q 'a))) from: t}) 'r) -- [11 22 33 44]
+(at (select {r: ((fn [zz] (let q T2) (+ zz (at q 'a))) v) from: t}) 'r) -- [11 22 33 44]
+((fn [zz] (let q T2) (+ zz (at q 'a))) [1 2 3 4]) -- [11 22 33 44]
+(at (select {r: (+ v (at T2 'a)) from: t}) 'r) -- [11 22 33 44]
+(at (select {r: (+ v (at D 'a)) from: t}) 'r) -- [11 22 33 44]
+(at (select {r: (+ v T2.a) from: t}) 'r) -- [11 22 33 44]
+(at (select {r: (+ v (til 4)) from: t}) 'r) -- [1 3 5 7]
+(at (update {r: (+ v (til 4)) from: t}) 'r) -- [1 3 5 7]
+(at (select {r: (+ v W) from: t}) 'r) -- [11 22 33 44]
+(at (select {r: (+ v (reverse W)) from: t}) 'r) -- [41 32 23 14]
+
+;; as the vector written in place, under where: and take:
+(at (select {r: (+ v (til 4)) from: t where: (> v 1)}) 'r) -- [3 5 7]
+(at (select {r: (+ v [0 1 2 3]) from: t where: (> v 1)}) 'r) -- [3 5 7]
+(at (select {r: (+ v (til 4)) from: t take: 2}) 'r) -- [1 3]
+(at (select {r: (do (let q (at T2 'a)) (+ v q)) from: t}) 'r) -- [11 22 33 44]
+
+;; another length keeps its per-row reading; an aggregate its own rule
+(at (select {r: (+ v (til 3)) from: t}) 'r) -- (list [1 2 3] [2 3 4] [3 4 5] [4 5 6])
+(at (select {r: (sum (til 4)) from: t by: k}) 'r) -- [6 6]
+(at (select {r: (count (til 4)) from: t}) 'r) -- [4]
+(at (select {r: (list v (til 4)) from: t}) 'r) -- (list (list 1 [0 1 2 3]) (list 2 [0 1 2 3]) (list 3 [0 1 2 3]) (list 4 [0 1 2 3]))
+
+;; a parameter or let of the frame the select runs in reads no row either
+((fn [w] (at (select {r: (+ v (at w 'a)) from: t}) 'r)) T2) -- [11 22 33 44]
+((fn [n] (at (select {r: (+ v (til n)) from: t}) 'r)) 4) -- [1 3 5 7]
+((fn [] (let w T2) (at (select {r: (+ v (at w 'a)) from: t}) 'r))) -- [11 22 33 44]
+(at (select {r: (+ v (at T2 'a)) from: t desc: v}) 'r) -- [44 33 22 11]
+(at (select {r: (+ v (at T2 'a)) from: t take: -2}) 'r) -- [33 44]
+
+;; a literal symbol naming an output is that output (select.md): the call
+;; reads it, so it is left as written, here (at T2 v)
+(select {a: v r: (+ v (at T2 'a)) from: t}) !- type
+;; an output that reads no row by itself keeps its route
+(at (select {r: (til 4) from: t}) 'r) -- (list [0 1 2 3] [0 1 2 3] [0 1 2 3] [0 1 2 3])

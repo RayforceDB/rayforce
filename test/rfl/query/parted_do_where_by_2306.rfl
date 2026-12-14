@@ -1,0 +1,40 @@
+;; #2306: a select over a parted table with where: and by: whose output is a
+;; do binding a row-wise let answers as over its flat copy: each group reads
+;; its own kept rows, not the whole column with a 0 where where: dropped one
+(.sys.exec "rm -rf rf_test_pdo2306") -- 0
+(.db.splayed.set "rf_test_pdo2306/2024.01.01/t/" (table [v w g s] (list [1 2 3] [10 20 30] [1 2 1] ['a 'b 'c])) "rf_test_pdo2306/.sym")
+(.db.splayed.set "rf_test_pdo2306/2024.01.02/t/" (table [v w g s] (list [4 5] [40 50] [2 1] ['a 'b])) "rf_test_pdo2306/.sym")
+(.db.splayed.set "rf_test_pdo2306/2024.01.03/t/" (table [v w g s] (list [6 7 8] [60 70 80] [2 2 1] ['c 'a 'b])) "rf_test_pdo2306/.sym")
+(set P (.db.parted.get "rf_test_pdo2306/" 't))
+(set F (select {from: P where: (>= 1 0)}))
+(set G 3)
+
+;; the issue's forms: where: (> v 1) keeps v 2 to 8; g 2 holds 2 4 6 7, g 1 3 5 8
+(at (select {r: (do (let c v) c) from: P where: (> v 1) by: g}) 'r) -- (list [2 4 6 7] [3 5 8])
+(at (select {r: (do (let c (* v 2)) c) from: P where: (> v 1) by: g}) 'r) -- (list [4 8 12 14] [6 10 16])
+(at (select {r: (do (let c (if (> v 2) v 0)) (sum c)) from: P where: (> v 1) by: g}) 'r) -- [17 16]
+(at (select {r: (do (let c (if (> v 2) v 0)) (sum c)) from: P where: (> v 1)}) 'r) -- [33]
+
+;; as over the flat copy: other where: clauses, two lets, a column of
+;; symbols, a global, an if, a reversal
+(at (select {r: (do (let c v) c) from: P where: (> w 20) by: g}) 'r) -- (at (select {r: (do (let c v) c) from: F where: (> w 20) by: g}) 'r)
+(at (select {r: (do (let c v) c) from: P where: (in s ['a 'c]) by: s}) 'r) -- (at (select {r: (do (let c v) c) from: F where: (in s ['a 'c]) by: s}) 'r)
+(at (select {r: (do (let c (+ v w)) (- c v)) from: P where: (> v 1) by: g}) 'r) -- (at (select {r: (do (let c (+ v w)) (- c v)) from: F where: (> v 1) by: g}) 'r)
+(at (select {r: (do (let c (+ v w)) (- c v)) from: P where: (in s ['a 'c]) by: s}) 'r) -- (at (select {r: (do (let c (+ v w)) (- c v)) from: F where: (in s ['a 'c]) by: s}) 'r)
+(at (select {r: (do (let c v) (let e (* c w)) (+ c e)) from: P where: (> w 20) by: g}) 'r) -- (at (select {r: (do (let c v) (let e (* c w)) (+ c e)) from: F where: (> w 20) by: g}) 'r)
+(at (select {r: (do (let c (* v 2)) (if (> c 4) c 0)) from: P where: (> v 1) by: g}) 'r) -- (at (select {r: (do (let c (* v 2)) (if (> c 4) c 0)) from: F where: (> v 1) by: g}) 'r)
+(at (select {r: (do (let c (reverse v)) c) from: P where: (> w 20) by: g}) 'r) -- (at (select {r: (do (let c (reverse v)) c) from: F where: (> w 20) by: g}) 'r)
+(at (select {r: (do (let c s) c) from: P where: (in s ['a 'c]) by: s}) 'r) -- (at (select {r: (do (let c s) c) from: F where: (in s ['a 'c]) by: s}) 'r)
+(at (select {r: (do (let c (* v G)) c) from: P where: (> v 1) by: g}) 'r) -- (at (select {r: (do (let c (* v G)) c) from: F where: (> v 1) by: g}) 'r)
+(at (select {r: (do (let c (+ v w)) (- c v)) from: P where: (in s ['a 'c]) by: s}) 'r) -- (list [10 40 70] [30 60])
+(at (select {r: (do (let c s) c) from: P where: (> v 1) by: g}) 'r) -- (list ['b 'a 'c 'a] ['c 'b 'b])
+
+;; unchanged: by: alone, where: alone, neither, the written form, a let of
+;; a group's value, and an update with where:
+(at (select {r: (do (let c (* v 2)) c) from: P by: g}) 'r) -- (at (select {r: (do (let c (* v 2)) c) from: F by: g}) 'r)
+(at (select {r: (do (let c (* v 2)) c) from: P where: (> v 1)}) 'r) -- [4 6 8 10 12 14 16]
+(at (select {r: (* v 2) from: P where: (> v 1) by: g}) 'r) -- (list [4 8 12 14] [6 10 16])
+(at (select {r: (do (let c (sum v)) (- v c)) from: P where: (> v 1) by: g}) 'r) -- (at (select {r: (do (let c (sum v)) (- v c)) from: F where: (> v 1) by: g}) 'r)
+(at (update {r: (do (let c (* v 2)) c) from: P where: (> v 1)}) 'r) -- [0Nl 4 6 8 10 12 14 16]
+(set P 0)
+(.sys.exec "rm -rf rf_test_pdo2306") -- 0

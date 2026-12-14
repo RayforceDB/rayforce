@@ -22,6 +22,7 @@
  */
 
 #include "lang/eval.h"
+#include "table/dict.h"
 #include "core/runtime.h"
 #include "core/platform.h"   /* ray_stack_short: the depth guard */
 #include "lang/internal.h"
@@ -48,6 +49,7 @@
 #include "lang/callprof.h" /* per-call-site profiler */
 #include "store/serde.h"   /* ray_serde_size — result footprint for spans */
 #include "table/sym.h"
+#include "table/domain.h"   /* ray_sym_domain_xlat: SYM compare across domains */
 #include "store/col.h"    /* ray_col_want_rows — gather read-ahead */
 #include "mem/heap.h"
 #include "core/pool.h"
@@ -103,6 +105,19 @@ void ray_eval_set_rows(int8_t rows) { g_eval_rows = rows; }
 #include <signal.h>
 #include <time.h>
 
+int32_t g_closures_made;
+static bool text_makes_lambda(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED)) return false;
+    if (depth > 256) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* f = es[0] && es[0]->type == -RAY_SYM ? ray_env_get_global(es[0]->i64) : es[0];
+    if (f && ((f->type == RAY_VARY && (void*)(uintptr_t)f->i64 == (void*)ray_fn) ||
+              (f->type == RAY_UNARY && (void*)(uintptr_t)f->i64 == (void*)ray_eval_builtin_fn))) return true;
+    for (int64_t i = 0; i < e->len; i++) if (text_makes_lambda(es[i], depth + 1)) return true;
+    return false;
+}
+void ray_closure_note_text(ray_t* e) { if (!ray_closures_made() && text_makes_lambda(e, 0)) ray_closure_note(); }
+
 /* Maximum recursion depth for ray_eval() to prevent stack overflow.
  * The depth counter lives on the per-thread VM (__VM->eval_depth).  The
  * evaluation also stops, with the same error, once the thread's stack is
@@ -110,6 +125,7 @@ void ray_eval_set_rows(int8_t rows) { g_eval_rows = rows; }
  * level costs depends on the build (over 11 KB a frame under ASan at -O0),
  * and a secondary thread's stack can be far smaller than the main one's. */
 #define RAY_EVAL_MAX_DEPTH 512
+#define EVAL_REFUSED (1 << 24)   /* added to the depth: past the maximum */
 
 typedef struct {
     ray_t* vec;  /* owned until this evaluation root finishes */
@@ -350,6 +366,7 @@ void ray_eval_request_interrupt(void) { ray_request_interrupt(); }
 void ray_eval_clear_interrupt(void)   { ray_clear_interrupt(); }
 int  ray_eval_is_interrupted(void)    { return ray_interrupted(); }
 int  ray_eval_depth(void)             { return __VM ? (int)__VM->eval_depth : 0; }
+void ray_eval_refuse(bool on) { if (__VM) __VM->eval_depth += on ? EVAL_REFUSED : -EVAL_REFUSED; }
 
 ray_t* ray_eval_get_nfo(void) { return __VM ? __VM->nfo : NULL; }
 void   ray_eval_set_nfo(ray_t* nfo) { if (__VM) __VM->nfo = nfo; }
@@ -556,6 +573,8 @@ static inline bool fn_is_restricted(ray_t* fn_obj) {
     return __VM->restricted && (fn_obj->attrs & RAY_FN_RESTRICTED) && !ray_fn_restricted_named(fn_obj);
 }
 
+bool ray_fn_refused(ray_t* fn) { return fn_is_restricted(fn); }
+
 /* A lambda the server marked with .sys.trust, called by restricted code:
  * its body runs with the restriction lifted, isolated from the caller's
  * scope frames and query.  call_lambda_impl lifts and isolates it, and
@@ -600,7 +619,7 @@ static const struct { void* fn; uint8_t nargs; uint8_t mask; } g_row_args[] = {
     { (void*)ray_replace_fn,         3, 1 },
     /* a timestamp vector's dates and times, a truncation's values, a text
      * vector split row by row, each text's tokens (#1755) */
-    { (void*)ray_date_clock_fn,      1, 1 }, { (void*)ray_time_clock_fn,      1, 1 },
+    { (void*)ray_date_fn,            1, 1 }, { (void*)ray_time_fn,            1, 1 },
     { (void*)ray_trunc_fn,           2, 2 }, { (void*)ray_split_fn,           2, 1 },
     { (void*)ray_emb_tokens_fn,      2, 2 },
 };
@@ -639,7 +658,7 @@ int64_t ray_fn_row_arity(ray_t* fn) {
     if (fn->type == RAY_BINARY) return 2;
     if (fn->type != RAY_VARY) return 0;
     void* f = (void*)(uintptr_t)fn->i64;
-    if (f == (void*)ray_and_vary_fn || f == (void*)ray_or_vary_fn || f == (void*)ray_cond_fn)
+    if (f == (void*)ray_and_vary_fn || f == (void*)ray_or_vary_fn || ray_is_cond_fn(f))
         return 2;
     for (size_t i = 0; i < sizeof g_row_args / sizeof g_row_args[0]; i++)
         if (g_row_args[i].fn == f) return g_row_args[i].nargs;
@@ -667,7 +686,7 @@ bool ray_fn_row_arg(ray_t* fn, int64_t nargs, int64_t pos) {
          * however many: an if as a query evaluates one whose test reads
          * rows (outside a query a vector test is one truth value) */
         if (f == (void*)ray_and_vary_fn || f == (void*)ray_or_vary_fn ||
-            f == (void*)ray_cond_fn) return nargs >= 2;
+            ray_is_cond_fn(f)) return nargs >= 2;
         if (fn->attrs & RAY_FN_ATOMIC) return true;
         break;
     default:
@@ -678,6 +697,30 @@ bool ray_fn_row_arg(ray_t* fn, int64_t nargs, int64_t pos) {
         if (g_row_args[i].fn == f && g_row_args[i].nargs == nargs)
             return (g_row_args[i].mask >> (pos - 1)) & 1;
     return false;
+}
+
+/* The cells e[0..n) as a new vector of their type when they are all atoms of
+ * one numeric or temporal type; NULL when they are not, an error on oom.
+ * The aggregates of a LIST use it (agg.c, sort.c); list_collapse_uniform
+ * below keeps its own copy of the checks, since two-argument min and max run
+ * it on every LIST result and a call here cost them (#2018). */
+ray_t* ray_atoms_uniform_vec(ray_t** e, int64_t n) {
+    if (n <= 0 || !e[0]) return NULL;
+    int8_t t = e[0]->type;
+    switch (t) {
+    case -RAY_BOOL: case -RAY_U8: case -RAY_I16: case -RAY_I32: case -RAY_I64:
+    case -RAY_TIMESPAN: case -RAY_F32: case -RAY_F64: case -RAY_DATE: case -RAY_TIME: case -RAY_TIMESTAMP:
+        break;
+    default:
+        return NULL;
+    }
+    for (int64_t i = 1; i < n; i++)
+        if (!e[i] || e[i]->type != t) return NULL;
+    ray_t* vec = ray_vec_new((int8_t)-t, n);
+    if (!vec || RAY_IS_ERR(vec)) return vec ? vec : ray_error("oom", NULL);
+    vec->len = n;
+    for (int64_t i = 0; i < n; i++) store_typed_elem(vec, i, e[i]);
+    return vec;
 }
 
 /* A LIST whose elements are all atoms of one numeric or temporal type, as
@@ -803,7 +846,8 @@ static bool expr_rebinds_nothing(ray_t* e, int depth) {
     if (!pure && fn->type == RAY_VARY) {
         ray_vary_fn vf = (ray_vary_fn)(uintptr_t)fn->i64;
         pure = vf == ray_and_vary_fn || vf == ray_or_vary_fn ||
-               vf == ray_cond_fn || vf == ray_select;
+               vf == ray_lag_fn || vf == ray_lead_fn ||
+               ray_is_cond_fn((const void*)vf) || vf == ray_select;
     }
     if (!pure) return false;
     for (int64_t i = 1; i < n; i++)
@@ -992,6 +1036,269 @@ static ray_t* undefined_name_error(int64_t sym) {
 
 static ray_t* head_not_callable_error(int8_t type) {
     return ray_error("type", "head is not callable, got %s", ray_type_name(type));
+}
+
+/* A call whose head is a name holding a symbol (#2012): the symbol is not
+ * looked up again as a name on either route. */
+static ray_t* head_holds_symbol_error(int64_t name, int64_t sym) {
+    ray_t* n = ray_sym_str(name);   /* borrowed */
+    ray_t* s = ray_sym_str(sym);    /* borrowed */
+    return ray_error("type", "head %.*s holds the symbol '%.*s, which is not callable",
+                     n ? (int)ray_str_len(n) : 1, n ? ray_str_ptr(n) : "?",
+                     s ? (int)ray_str_len(s) : 1, s ? ray_str_ptr(s) : "?");
+}
+
+/* An interpreted call of obj whose head, h as written, evaluated to the
+ * symbol sym (owned, consumed): the function the symbol names, owned, or
+ * NULL with *ret set to the answer.  A name holding a symbol is refused, as
+ * compiled code refuses it (#2012); a symbol the head computes otherwise
+ * (`(list 'f 1)`, `('f 1)`), or a dotted path reaches, names the function.
+ * Under the literal fallback (a request's argument list, live or replayed
+ * from a journal) the name's symbol is resolved as before, so a request
+ * rebuilds the state it built when it ran, and an unknown name answers obj
+ * itself. */
+static ray_t* symbol_head_fn(ray_t* obj, ray_t* sym, ray_t** ret) {
+    int literal_fallback = (obj->attrs & RAY_EVAL_LITERAL_FALLBACK) != 0;
+    ray_t* h = ((ray_t**)ray_data(obj))[0];
+    if (!literal_fallback && !(h->attrs & ATTR_QUOTED) && h->type == -RAY_SYM &&
+        !ray_sym_is_dotted(h->i64)) {
+        *ret = head_holds_symbol_error(h->i64, sym->i64);
+        ray_release(sym);
+        return NULL;
+    }
+    ray_env_widen_windows();   /* a name given at run time (#2757) */
+    ray_t* fn = ray_env_resolve(sym->i64);
+    if (!fn) fn = ray_env_query_only_head(sym->i64);   /* a call head (#1970) */
+    if (!fn) {
+        if (literal_fallback) {
+            ray_release(sym);
+            ray_retain(obj);
+            *ret = obj; return NULL;
+        }
+        *ret = undefined_name_error(sym->i64);
+        ray_release(sym);
+        return NULL;
+    }
+    /* env_resolve may also surface a real error (e.g. nyi from a
+     * dotted-target deref) — propagate it directly. */
+    if (RAY_IS_ERR(fn)) {
+        const char* code = ray_err_code(fn);
+        if (literal_fallback && code && strcmp(code, "name") == 0) {
+            ray_release(sym);
+            ray_error_free(fn);
+            ray_retain(obj);
+            *ret = obj; return NULL;
+        }
+        ray_release(sym); *ret = fn; return NULL;
+    }
+    ray_release(sym);
+    return fn;   /* env_resolve hands back an owned ref; no extra retain. */
+}
+
+/* OP_SYMHEAD's call: the AST of a compiled call whose head gave the symbol
+ * sym, with sym as its literal head, so the tree walker calls what the
+ * symbol names (symbol_head_fn) with the arguments as written (#2026).
+ * Owned. */
+static __attribute__((noinline, cold)) ray_t* vm_symbol_call(ray_t* sym, ray_t* ast) {
+    ray_t* q = ray_sym(sym->i64);
+    if (!q || RAY_IS_ERR(q)) return q;
+    q->attrs |= ATTR_QUOTED;
+    ray_t** es = (ray_t**)ray_data(ast);
+    ray_t* call = ray_list_new(ast->len);
+    if (call && !RAY_IS_ERR(call)) call = ray_list_append(call, q);
+    for (int64_t i = 1; i < ast->len && call && !RAY_IS_ERR(call); i++)
+        call = ray_list_append(call, es[i]);
+    ray_release(q);
+    return call;
+}
+
+static ray_t* vm_prof_eval(ray_t* ast, ray_t* self, int32_t ip);
+
+
+/* OP_CLEARENV: the n slots from *slots are released and emptied, a scoped
+ * `do`'s locals as it ends, or as it starts again in a loop (#2060). */
+static __attribute__((noinline, cold)) void vm_clear_slots(ray_t** slots, uint8_t n) {
+    if (RAY_UNLIKELY(n == 0)) {   /* a spill end (#2081) */
+        ray_env_spill_end(slots);
+        return;
+    }
+    for (uint8_t i = 0; i < n; i++) {
+        if (slots[i]) ray_release(slots[i]);
+        slots[i] = NULL;
+    }
+}
+
+/* OP_LOADENVC: spec is the name then its visible slots, innermost first
+ * (#2060), among them, as 256 + its slot, the spill slot of each open `do`
+ * whose window may bind the name (#2081).  The first bound one is the
+ * value, as the tree walker finds the innermost frame binding the name:
+ * a spill slot's binding is the name's in the spill frame it records
+ * (ray_env_spill_get).  With none bound, the name resolves as an empty
+ * `let` slot's does, or, for a closure's capture (the name given as
+ * -1 - name), is NULL.  The value goes in *out, its row flag in
+ * *out_rows, and NULL is returned; or the error, owned. */
+static __attribute__((noinline, cold)) ray_t* vm_load_shadowed(ray_t* spec, ray_t** slots,
+                                                               uint8_t* rows, ray_t** out,
+                                                               uint8_t* out_rows) {
+    const int64_t* ids = (const int64_t*)ray_data(spec);
+    for (int64_t i = 1; i < spec->len; i++) {
+        if (ids[i] >= 256) {
+            ray_t* sv = NULL;
+            int got = ray_env_spill_get(slots[ids[i] - 256], ids[0] < 0 ? -1 - ids[0] : ids[0],
+                                        &sv, out_rows);
+            if (got < 0) return sv;
+            if (got == 0) continue;
+            *out = sv;
+            return NULL;
+        }
+        ray_t* val = slots[ids[i]];
+        if (!val) continue;
+        if (ray_is_lazy(val)) {
+            val = ray_lazy_materialize(val);
+            slots[ids[i]] = NULL;
+            if (!val || RAY_IS_ERR(val))
+                return val ? val : ray_error("type", "lambda: a lazy local answered no value");
+            slots[ids[i]] = val;
+        }
+        ray_retain(val);
+        *out = val;
+        *out_rows = rows[ids[i]];
+        return NULL;
+    }
+    if (ids[0] < 0) {   /* a capture's: the slot stays empty */
+        *out = NULL;
+        *out_rows = 0;
+        return NULL;
+    }
+    uint8_t val_rows = 0;
+    ray_t* val = ray_env_resolve_compiled(ids[0], &val_rows);
+    if (!val) return undefined_name_error(ids[0]);
+    if (RAY_IS_ERR(val)) return val;
+    *out = val;
+    *out_rows = val_rows;
+    return NULL;
+}
+
+/* A window's sync failed (#2081): the call's result, a value or an error,
+ * is let go, and the sync's error (owned) is the window's. */
+static __attribute__((noinline, cold)) ray_t* vm_window_sync_failed(ray_t* err, ray_t* res) {
+    if (res && RAY_IS_ERR(res)) ray_error_free(res);
+    else if (res) ray_release(res);
+    return err;
+}
+
+/* OP_SYMHEAD once the head, *top on the stack, gave a symbol (#2026): ops
+ * are its operands, slots and rows the frame's locals, at the opcode's
+ * offset.  The call runs on the tree walker in a window binding the locals,
+ * as an OP_SCOPE_EVAL window does, and the locals take back what it left in
+ * them.  The result replaces the head in *top, its row flag in *top_rows,
+ * and NULL is returned; or the error, owned, with *top cleared. */
+/* Does `fn` read names given at run time: eval, resolve (#2785)? */
+static inline bool vm_fn_reads_names(const ray_t* fn) {
+    if (fn->type == RAY_UNARY) return (void*)(uintptr_t)fn->i64 == (void*)ray_eval_builtin_fn;
+    return fn->type == RAY_VARY && (void*)(uintptr_t)fn->i64 == (void*)ray_resolve_fn;
+}
+
+/* The window (a constant of `fn`) the call opcode at `at` recorded for eval
+ * or resolve reached through a name (compile.c win_append), or NULL. */
+static __attribute__((noinline, cold)) ray_t* vm_call_window(ray_t* fn, int32_t at, ray_t** cpool) {
+    if (!fn || !LAMBDA_BC(fn)) return NULL;
+    int32_t idx = ray_bc_window(LAMBDA_BC(fn), at);
+    if (idx < 0 || idx >= ray_len(LAMBDA_CONSTS(fn))) return NULL;
+    ray_t* w = cpool[idx];
+    return w && w->type == RAY_I64 ? w : NULL;
+}
+
+static __attribute__((noinline, cold)) ray_t* vm_symhead_call(const uint8_t* ops, ray_t** cpool,
+                                                              ray_t** slots, uint8_t* rows, ray_t* self,
+                                                              int32_t at, ray_t** top, uint8_t* top_rows) {
+    ray_t* ast = cpool[(ops[0] << 8) | ops[1]];
+    ray_t* syms = cpool[(ops[2] << 8) | ops[3]];
+    ray_t* h = *top;
+    ray_t* call = vm_symbol_call(h, ast);   /* the literal head and the arguments */
+    *top = NULL;
+    ray_release(h);
+    if (!call || RAY_IS_ERR(call)) return call ? call : ray_error("oom", NULL);
+    const int64_t* ids = (const int64_t*)ray_data(syms);
+    int32_t n = (int32_t)syms->len;
+    if (ray_env_scope_bind(ids, n, slots, rows, self) != RAY_OK) {
+        ray_release(call);
+        return ray_error("limit", "stack overflow");
+    }
+    ray_env_mark_eval_window();
+    ray_t* res = RAY_UNLIKELY(ray_callprof_on()) ? vm_prof_eval(call, self, at) : ray_eval(call);
+    uint8_t res_rows = vrows_from(g_eval_rows);
+    ray_release(call);
+    ray_t* before[256];
+    int32_t nsync = n < 256 ? n : 256;
+    for (int32_t i = 0; i < nsync; i++) before[i] = slots[i];
+    ray_t* serr = ray_env_scope_sync(ids, n, slots);
+    /* the window's names could not be kept: its error stands */
+    if (RAY_UNLIKELY(serr != NULL)) return vm_window_sync_failed(serr, res);
+    /* a local rebound in the window has unknown provenance */
+    for (int32_t i = 0; i < nsync; i++) if (slots[i] != before[i]) rows[i] = 2;
+    if (!res || RAY_IS_ERR(res)) return res ? res : ray_error("oom", NULL);
+    *top = res;
+    *top_rows = res_rows;
+    return NULL;
+}
+
+/* OP_LOADB's check once g_builtin_epoch has moved past the site's stamp:
+ * site is {stamp, builtin, name}.  While the name's global still holds the
+ * builtin, and no `let` in a frame still on a stack binds the name, the
+ * site is restamped with the epoch read before the global (a write, or such
+ * a `let`, moves the epoch after its value is in place) and the builtin is
+ * the head.  Otherwise the name was rebound, deleted or shadowed, and the
+ * head is what it resolves to now, as a name bound to anything else
+ * resolves (OP_RESOLVEH); the site stays unstamped, so every run reads it
+ * again (#2038).
+ * Owned; an error when the name is bound nowhere. */
+static ray_t* vm_baked_head(int64_t* site, uint8_t* rows) {
+    int64_t epoch = (int64_t)atomic_load_explicit(&g_builtin_epoch, memory_order_acquire);
+    ray_t* baked = (ray_t*)(uintptr_t)site[1];
+    if (ray_env_global_path(site[2]) == baked && !ray_env_shadowed(site[2])) {
+        __atomic_store_n(&site[0], epoch, __ATOMIC_RELAXED);
+        ray_retain(baked);
+        return baked;
+    }
+    ray_t* val = ray_env_resolve_compiled(site[2], rows);
+    if (!val) val = ray_env_query_only_head(site[2]);
+    if (!val) return undefined_name_error(site[2]);
+    return val;
+}
+
+/* A compiled call's head, at the call opcode at ip, gave a value no call
+ * takes: when the head is a name (the compiler kept it against the opcode)
+ * that found a query's column, the builtin of that name, owned, which wins
+ * over the column in head position (ray_env_head_builtin, #2072); NULL
+ * otherwise.  Reached only past every callable head. */
+static __attribute__((noinline, cold)) ray_t* vm_head_builtin(ray_t* fn, int32_t ip) {
+    int kind = RAY_BC_HEAD_NAME;
+    int64_t name = fn && fn->type == RAY_LAMBDA ? ray_bc_head(LAMBDA_BC(fn), ip, &kind) : 0;
+    if (!name || kind == RAY_BC_HEAD_LOCAL) return NULL;   /* a parameter or a `let` is what it holds */
+    if (kind == RAY_BC_HEAD_NAME) return ray_env_head_builtin(name, true);
+    /* a capture: only one of a query's column, while that query is the
+     * innermost one, as the tree walker's frame holds it (colcap) */
+    ray_t* cap = LAMBDA_CLOSURE(fn);
+    ray_t* flags = LAMBDA_CAPROWS(fn);
+    ray_t* keys = cap && cap->type == RAY_DICT ? ray_dict_keys(cap) : NULL;
+    if (!keys || keys->type != RAY_SYM || !flags || flags->type != RAY_U8 || flags->len != keys->len ||
+        !LAMBDA_CAPQ(fn) || LAMBDA_CAPQ(fn) != ray_env_query_serial())
+        return NULL;
+    for (int64_t k = 0; k < keys->len; k++)
+        if (ray_read_sym(ray_data(keys), k, RAY_SYM, keys->attrs) == name)
+            return (((const uint8_t*)ray_data(flags))[k] & RAY_CAP_COLUMN) ? ray_env_builtin_global(name) : NULL;
+    return NULL;
+}
+
+/* A compiled call's head is not callable.  The compiler kept the name the
+ * head was against the call opcode at ip: a name holding a symbol says so
+ * (#2012). */
+static ray_t* vm_head_not_callable(ray_t* head, ray_t* fn, int32_t ip) {
+    int64_t name = head->type == -RAY_SYM && fn && fn->type == RAY_LAMBDA
+        ? ray_bc_head_name(LAMBDA_BC(fn), ip) : 0;
+    return name ? head_holds_symbol_error(name, head->i64)
+                : head_not_callable_error(head->type);
 }
 
 /* (.sys.trust f), (.sys.trust 'name), (.sys.trust ['a 'b]): mark lambdas
@@ -1456,6 +1763,12 @@ ray_t* ray_try_fn(ray_t* expr, ray_t* handler_expr) {
  * query's per-row pass evaluates `expr` its own way and finishes here, so
  * the two agree on what is caught and how (query.c rw_eval_try). */
 ray_t* ray_try_finish(ray_t* result, ray_t* handler_expr) {
+    /* A lazy value (lag, sums, mavg ...) checks its input when it runs:
+     * it runs here, so its error is this try's to catch (#2053). */
+    if (RAY_UNLIKELY(ray_is_lazy(result))) {
+        result = ray_lazy_materialize(result);   /* consumes the handle */
+        if (!result) result = ray_error("oom", NULL);
+    }
     if (!RAY_IS_ERR(result)) return result;
     if (is_return_marker(result)) return result;   /* a `return` is not an error */
 
@@ -1581,6 +1894,72 @@ static ray_t* zero_atom_for_elem_type(ray_t* coll) {
     }
 }
 
+/* An empty collection whose zero atom (zero_atom_for_elem_type) is of its
+ * cells' type, so a probe's type error is the one a cell raises: not a
+ * LIST or a string vector.  An operand that is not a collection is the
+ * caller's own. */
+static inline bool empty_probe_typed(ray_t* x, int coll) {
+    return !coll || (x->type != RAY_LIST && x->type != RAY_STR);
+}
+
+/* The zero atom of a SYM or GUID vector is that type's null, which most
+ * builtins pass through whatever its type; a cell that is not null is
+ * what the type check sees.  NULL for every other operand. */
+static ray_t* nonnull_atom_for_elem_type(ray_t* x, int coll) {
+    if (!coll) return NULL;
+    /* id 1: a name the runtime interns when it registers its builtins, so
+     * it always exists.  Interning one here would add a symbol (#2085),
+     * and fails while the table is frozen for a run over no rows. */
+    if (x->type == RAY_SYM) return ray_sym(1);
+    if (x->type == RAY_GUID) {
+        static const uint8_t one_guid[16] = {1};
+        return ray_guid(one_guid);
+    }
+    return NULL;
+}
+
+static void probe_free(ray_t* x) {
+    if (!x) return;
+    if (RAY_IS_ERR(x)) ray_error_free(x); else ray_release(x);
+}
+
+/* A probe's type error, which an empty vector raises as one element does
+ * (#2096), or NULL: (+ empty_I64 "a") raises as (+ [1] "a").  When the
+ * zero atoms answer, a SYM or GUID operand is probed again with a cell
+ * that is not null: (neg empty_SYM) raises as (neg ['x]). */
+static __attribute__((noinline, cold)) ray_t*
+empty_probe_type_error(ray_binary_fn bfn, ray_unary_fn ufn, ray_t* probe,
+                       ray_t* l, int lc, ray_t* r, int rc) {
+    if (!empty_probe_typed(l, lc) || (bfn && !empty_probe_typed(r, rc)))
+        return NULL;
+    if (probe && RAY_IS_ERR(probe))
+        return ray_err_from_obj(probe) == RAY_ERR_TYPE ? probe : NULL;
+    if (!probe) return NULL;
+    ray_t* nl = nonnull_atom_for_elem_type(l, lc);
+    ray_t* nr = bfn ? nonnull_atom_for_elem_type(r, rc) : NULL;
+    if (!nl && !nr) return NULL;
+    ray_t* e = NULL;
+    /* an atom that could not be made (oom) runs no probe; its message is
+     * cleared below with the rest */
+    bool err = (nl && RAY_IS_ERR(nl)) || (nr && RAY_IS_ERR(nr));
+    if (bfn) {
+        ray_t* pl = nl ? nl : lc ? zero_atom_for_elem_type(l) : l;
+        ray_t* pr = nr ? nr : rc ? zero_atom_for_elem_type(r) : r;
+        err = err || (pl && RAY_IS_ERR(pl)) || (pr && RAY_IS_ERR(pr));
+        if (!err && pl && pr) e = bfn(pl, pr);
+        if (lc && pl != nl) probe_free(pl);
+        if (rc && pr != nr) probe_free(pr);
+    } else if (nl && !err) {
+        e = ufn(nl);
+    }
+    probe_free(nl); probe_free(nr);
+    if (e && RAY_IS_ERR(e) && ray_err_from_obj(e) == RAY_ERR_TYPE) return e;
+    err = err || (e && RAY_IS_ERR(e));
+    probe_free(e);
+    if (err) ray_error_clear();
+    return NULL;
+}
+
 static bool str_cells_repeat(ray_t* const* cells, int64_t n);
 
 /* The scalar fill/min/max results for wide cells have a common type, but the
@@ -1647,9 +2026,8 @@ static ray_t* atomic_collapse_wide(ray_t* list) {
  * (ray_atom_is_null_fn), whatever the vector's HAS_NULLS flag says; a null
  * written to the result sets that flag, as store_typed_elem did.  min/max
  * order null lowest (ray_lte_fn / ray_gte_fn): min of a null and a value
- * is the null, max is the value.  DATE cells compare as their saturating
- * nanosecond conversion does (temporal_as_ns): days beyond the TIMESTAMP
- * range all order alike. */
+ * is the null, max is the value.  DATE cells compare their days, as the
+ * atom comparison of two dates does (#1998). */
 static inline bool fastmap_int_type(int8_t t) {
     return t == RAY_I64 || t == RAY_I32 || t == RAY_I16 ||
            t == RAY_DATE || t == RAY_TIME || t == RAY_TIMESTAMP;
@@ -1676,15 +2054,6 @@ static inline void fastmap_write_i64(void* d, int8_t t, int64_t i, int64_t v, bo
     case RAY_I32: case RAY_DATE: case RAY_TIME: ((int32_t*)d)[i] = null ? NULL_I32 : (int32_t)v; break;
     default: ((int16_t*)d)[i] = null ? NULL_I16 : (int16_t)v; break;
     }
-}
-
-/* DATE days as temporal_as_ns orders them: saturated past +-106751 days */
-#define FASTMAP_DATE_SAT 106751
-/* Past +-106751 days temporal_as_ns saturates: all such days compare equal,
- * and strictly beyond every day inside the range — one step out, not on it. */
-static inline int64_t fastmap_date_key(int64_t days) {
-    return days > FASTMAP_DATE_SAT ? FASTMAP_DATE_SAT + 1
-         : days < -FASTMAP_DATE_SAT ? -FASTMAP_DATE_SAT - 1 : days;
 }
 
 static ray_t* fastmap_fill(ray_t* r, ray_t* v) {
@@ -1775,9 +2144,75 @@ static inline double fastmap_side_f64(const fastmap_side_t* s, int64_t i, bool* 
     return (double)v;
 }
 
+
+/* min / max of two temporal types whose winners can have either type: a
+ * TIME against a DATE, a TIMESTAMP or a TIMESPAN, and a TIMESTAMP against a
+ * TIMESPAN (a DATE against a TIMESTAMP is a TIMESTAMP, against a TIMESPAN a
+ * type error: NULL, the map's).  Each cell is its winner in its own type,
+ * as for two atoms (#2003): a vector when every winner has one type, the
+ * LIST of the cells, as select gives, when they have two. */
+__attribute__((noinline, cold))
+static ray_t* minmax_temporal_mix(bool is_min, ray_t* a, ray_t* b) {
+    if (!a || !b || RAY_IS_ERR(a) || RAY_IS_ERR(b)) return NULL;
+    bool av = a->type > 0, bv = b->type > 0;
+    if ((av && !ray_is_vec(a)) || (bv && !ray_is_vec(b)) || (!av && !bv)) return NULL;
+    if (av && bv && a->len != b->len) return NULL;
+    int64_t n = av ? a->len : b->len;
+    if (n == 0) return NULL;
+    int8_t ta = av ? a->type : (int8_t)-a->type, tb = bv ? b->type : (int8_t)-b->type;
+    if (ta == tb) return NULL;
+    bool time = ta == RAY_TIME || tb == RAY_TIME;
+    bool stamp_span = (ta == RAY_TIMESTAMP && tb == RAY_TIMESPAN) ||
+                      (ta == RAY_TIMESPAN && tb == RAY_TIMESTAMP);
+    if (!(time ? (ta == RAY_DATE || ta == RAY_TIMESTAMP || ta == RAY_TIMESPAN ||
+                  tb == RAY_DATE || tb == RAY_TIMESTAMP || tb == RAY_TIMESPAN)
+               : stamp_span))
+        return NULL;
+    ray_binary_fn fn = is_min ? ray_min2_fn : ray_max2_fn;
+    ray_t* list = ray_alloc(n * sizeof(ray_t*));
+    if (!list) return ray_error("oom", NULL);
+    list->type = RAY_LIST;
+    list->len = 0;
+    ray_t** cells = (ray_t**)ray_data(list);
+    int8_t t = 0;
+    bool one = true;
+    for (int64_t i = 0; i < n; i++) {
+        if ((i & 0xFFFF) == 0xFFFF && EVAL_INTERRUPTED()) {
+            ray_release(list);
+            return ray_error("cancel", "interrupted");
+        }
+        int la = 0, lb = 0;
+        ray_t* x = av ? collection_elem(a, i, &la) : a;
+        ray_t* y = bv ? collection_elem(b, i, &lb) : b;
+        if (RAY_IS_ERR(x) || RAY_IS_ERR(y)) {   /* a cell it could not read */
+            if (RAY_IS_ERR(x) && RAY_IS_ERR(y)) ray_error_free(y);
+            else if (lb && !RAY_IS_ERR(y)) ray_release(y);
+            else if (la && !RAY_IS_ERR(x)) ray_release(x);
+            ray_release(list);
+            return RAY_IS_ERR(x) ? x : y;
+        }
+        ray_t* c = fn(x, y);
+        if (la) ray_release(x);
+        if (lb) ray_release(y);
+        if (!c || RAY_IS_ERR(c)) { ray_release(list); return c ? c : ray_error("oom", NULL); }
+        cells[i] = c;
+        list->len = i + 1;
+        if (!t) t = c->type;
+        else if (c->type != t) one = false;
+    }
+    if (!one) return list;
+    ray_t* vec = ray_vec_new((int8_t)-t, n);
+    if (!vec || RAY_IS_ERR(vec)) { ray_release(list); return vec ? vec : ray_error("oom", NULL); }
+    vec->len = n;
+    for (int64_t i = 0; i < n; i++) store_typed_elem(vec, i, cells[i]);
+    ray_release(list);
+    return vec;
+}
+
 static ray_t* fastmap_minmax(bool is_min, ray_t* a, ray_t* b) {
     fastmap_side_t sa, sb;
-    if (!fastmap_side(a, &sa) || !fastmap_side(b, &sb)) return NULL;
+    /* a TIMESPAN is no fastmap side: its pairs with a TIME or a TIMESTAMP */
+    if (!fastmap_side(a, &sa) || !fastmap_side(b, &sb)) return minmax_temporal_mix(is_min, a, b);
     if (!sa.data && !sb.data) return NULL;
     if (sa.data && sb.data && a->len != b->len) return NULL;
     int64_t n = sa.data ? a->len : b->len;
@@ -1787,9 +2222,8 @@ static ray_t* fastmap_minmax(bool is_min, ray_t* a, ray_t* b) {
         int8_t ot = sa.type;
         if (sa.type != sb.type) {
             ot = ray_num_type(sa.type, sb.type);   /* 0 for a temporal against another type */
-            if (!ot) return NULL;
+            if (!ot) return minmax_temporal_mix(is_min, a, b);
         }
-        bool date = ot == RAY_DATE;
         ray_t* out = ray_vec_new(ot, n);
         if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
         out->len = n;
@@ -1798,9 +2232,9 @@ static ray_t* fastmap_minmax(bool is_min, ray_t* a, ray_t* b) {
             bool na, nb;
             int64_t x = fastmap_side_i64(&sa, i, &na);
             int64_t y = fastmap_side_i64(&sb, i, &nb);
-            /* null orders lowest; a saturated date orders like its bound */
-            int64_t key_x = na ? INT64_MIN : date ? fastmap_date_key(x) : x;
-            int64_t key_y = nb ? INT64_MIN : date ? fastmap_date_key(y) : y;
+            /* null orders lowest */
+            int64_t key_x = na ? INT64_MIN : x;
+            int64_t key_y = nb ? INT64_MIN : y;
             bool pick_a = is_min ? key_x <= key_y : key_x >= key_y;
             bool nv = pick_a ? na : nb;
             fastmap_write_i64(dst, ot, i, pick_a ? x : y, nv);
@@ -2375,6 +2809,128 @@ static ray_t* tempint_arith(uint16_t dag_opcode, ray_t* left, ray_t* right,
     return out;
 }
 
+/* ---- DATE / TIMESTAMP +/- TIME ----
+ *
+ * DATE + TIME, TIME + DATE, DATE - TIME, and the same with a TIMESTAMP: a
+ * TIMESTAMP.  ray_add_fn / ray_sub_fn answer a cell as the point plus the
+ * TIME's milliseconds in nanoseconds; a null on either side is null; a DATE
+ * sum is exact and the null outside the TIMESTAMP range (date_shift_ns), a
+ * TIMESTAMP sum wraps in 64 bits and reads as null when it lands on the
+ * sentinel.  No DAG opcode carries the pair, so it ran the boxed
+ * per-element loop; here it is one typed pass with the same answers. */
+enum { TM_VV, TM_VA, TM_AV };              /* point vec time vec, point vec time atom, point atom time vec */
+
+typedef struct {
+    const void* p;  const int32_t* t;  int64_t* out;
+    int64_t pc, tc;                        /* the atom side's value (tc in ns) */
+    bool date, sub;
+    uint8_t shape;
+    _Atomic(uint8_t) has_null;
+} tempms_ctx_t;
+
+static inline __attribute__((always_inline))
+void tempms_span(tempms_ctx_t* c, int64_t lo, int64_t hi,
+                 const bool date, const bool sub, const int shape) {
+    const int32_t* p32 = (const int32_t*)c->p;
+    const int64_t* p64 = (const int64_t*)c->p;
+    bool any = false;
+    for (int64_t j = lo; j < hi; j++) {
+        int64_t pv = shape == TM_AV ? c->pc : date ? (int64_t)p32[j] : p64[j];
+        bool pn = shape != TM_AV && (date ? pv == NULL_I32 : pv == NULL_I64);
+        int64_t tv;
+        bool tn = false;
+        if (shape == TM_VA) tv = c->tc;
+        else { int32_t t = c->t[j]; tn = t == NULL_I32; tv = (int64_t)t * 1000000; }
+        int64_t o;
+        if (date) o = date_shift_ns(pv, false, tv, sub);
+        else o = (int64_t)(sub ? (uint64_t)pv - (uint64_t)tv : (uint64_t)pv + (uint64_t)tv);
+        o = pn || tn ? NULL_I64 : o;
+        c->out[j] = o;
+        any |= o == NULL_I64;
+    }
+    if (any) atomic_store_explicit(&c->has_null, 1, memory_order_relaxed);
+}
+
+#define TEMPMS_SHAPES(D, S)                                                    \
+    switch (c->shape) {                                                        \
+    case TM_VV: tempms_span(c, lo, hi, D, S, TM_VV); break;                    \
+    case TM_VA: tempms_span(c, lo, hi, D, S, TM_VA); break;                    \
+    default:    tempms_span(c, lo, hi, D, S, TM_AV); break;                    \
+    }
+
+static void tempms_fn(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
+    (void)wid;
+    tempms_ctx_t* c = (tempms_ctx_t*)vctx;
+    if (c->date) { if (c->sub) { TEMPMS_SHAPES(true, true) } else { TEMPMS_SHAPES(true, false) } }
+    else         { if (c->sub) { TEMPMS_SHAPES(false, true) } else { TEMPMS_SHAPES(false, false) } }
+}
+#undef TEMPMS_SHAPES
+
+_Atomic(uint64_t) ray_tempms_routes;
+
+/* NULL when the operands are not a DATE or TIMESTAMP +/- TIME pair of plain
+ * vectors and atoms (the caller then takes its usual route); otherwise the
+ * TIMESTAMP result vector, or an error. */
+static ray_t* tempms_arith(uint16_t dag_opcode, ray_t* left, ray_t* right, int64_t len) {
+    if (dag_opcode != OP_ADD && dag_opcode != OP_SUB) return NULL;
+    bool lvec = ray_is_vec(left), rvec = ray_is_vec(right);
+    if (!lvec && !ray_is_atom(left)) return NULL;
+    if (!rvec && !ray_is_atom(right)) return NULL;
+    if (!lvec && !rvec) return NULL;
+    int8_t lt = lvec ? left->type : (int8_t)-left->type;
+    int8_t rt = rvec ? right->type : (int8_t)-right->type;
+    ray_t *pv, *tv;
+    if ((lt == RAY_DATE || lt == RAY_TIMESTAMP) && rt == RAY_TIME) { pv = left; tv = right; }
+    else if (dag_opcode == OP_ADD && lt == RAY_TIME && (rt == RAY_DATE || rt == RAY_TIMESTAMP)) { pv = right; tv = left; }
+    else return NULL;
+    bool pvec = pv == left ? lvec : rvec, tvec = tv == left ? lvec : rvec;
+    ray_t* out = ray_vec_new(RAY_TIMESTAMP, len);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    out->len = len;
+    atomic_fetch_add_explicit(&ray_tempms_routes, 1, memory_order_relaxed);
+    int64_t* d = (int64_t*)ray_data(out);
+    if ((!pvec && RAY_ATOM_IS_NULL(pv)) || (!tvec && RAY_ATOM_IS_NULL(tv))) {
+        for (int64_t j = 0; j < len; j++) d[j] = NULL_I64;
+        if (len) out->attrs |= RAY_ATTR_HAS_NULLS;
+        return out;
+    }
+    bool date = (pv == left ? lt : rt) == RAY_DATE;
+    tempms_ctx_t c = {
+        .p = pvec ? ray_data(pv) : NULL, .t = tvec ? (const int32_t*)ray_data(tv) : NULL,
+        .out = d,
+        .pc = pvec ? 0 : date ? (int64_t)pv->i32 : pv->i64,
+        .tc = tvec ? 0 : (int64_t)tv->i32 * 1000000,
+        .date = date, .sub = dag_opcode == OP_SUB,
+        .shape = pvec && tvec ? TM_VV : pvec ? TM_VA : TM_AV,
+    };
+    ray_pool_t* pool = ray_pool_get();
+    if (pool && len >= RAY_PARALLEL_THRESHOLD) {
+        ray_pool_dispatch(pool, tempms_fn, &c, len);
+        if (ray_interrupted() ||
+            atomic_load_explicit(&pool->cancelled, memory_order_relaxed)) {
+            ray_release(out);
+            return ray_error("cancel", "interrupted");
+        }
+    } else {
+        tempms_fn(&c, 0, 0, len);
+    }
+    if (atomic_load_explicit(&c.has_null, memory_order_relaxed))
+        out->attrs |= RAY_ATTR_HAS_NULLS;
+    return out;
+}
+
+/* The pass for a planned DATE or TIMESTAMP +/- TIME node (the executor,
+ * src/ops/expr.c): two vectors of one length, or a vector and an atom. */
+ray_t* ray_date_time_arith(uint16_t opcode, ray_t* left, ray_t* right) {
+    bool lvec = ray_is_vec(left), rvec = ray_is_vec(right);
+    if (lvec && rvec && left->len != right->len)
+        return ray_error("length", "expr eval: binary op operand lengths must match, got %lld and %lld",
+                         (long long)left->len, (long long)right->len);
+    int64_t len = lvec ? left->len : rvec ? right->len : 1;
+    ray_t* r = tempms_arith(opcode, left, right, len);
+    return r ? r : ray_error("nyi", "expr eval: not a DATE or TIMESTAMP +/- TIME pair");
+}
+
 /* An element-wise op over a value that holds one list at several positions
  * maps that list once (#1627): the result for a shared list (and the
  * other operand, and the op) is kept for the rest of the outermost map and
@@ -2387,6 +2943,73 @@ static inline bool map_memo_wanted(const ray_t* x) {
            (x->type == RAY_LIST || x->type == RAY_DICT || x->type == RAY_TABLE);
 }
 typedef struct { ray_binary_fn fn2; ray_unary_fn fn1; uint16_t op; ray_t* l; ray_t* r; } map_ctx_t;
+
+/* atomic_map_binary_op_c over an empty operand: out of line, so the
+ * mapper's own code is the same whatever the empty case does. */
+static __attribute__((noinline)) ray_t*
+atomic_map_binary_empty(ray_binary_fn fn, ray_t* left, int left_coll, ray_t* right, int right_coll) {
+    /* Empty collection — no first element to probe, so fabricate a
+     * zero-valued atom of each operand's element type and run `fn`
+     * on it to learn the output type.  Without this the result was
+     * hardcoded to I64 and lost the semantics of type-preserving
+     * ops (e.g. `(xbar empty_TIME_col 10000)` returned an I64 empty
+     * vector instead of a TIME one). */
+    ray_t* la = left_coll  ? zero_atom_for_elem_type(left)  : left;
+    ray_t* ra = right_coll ? zero_atom_for_elem_type(right) : right;
+    ray_t* probe = (la && ra && !RAY_IS_ERR(la) && !RAY_IS_ERR(ra))
+                   ? fn(la, ra) : NULL;
+    /* The probe and the fabricated operands are ours.  A failed
+     * probe — `(/ empty_DATE 2)`: ray_div_fn rejects the fabricated
+     * DATE — that is not a type error, or a failed fabrication, is
+     * freed and its message cleared; the empty result keeps its I64
+     * fallback type.  A caller's own operand (not fabricated) is not
+     * touched. */
+    bool fab_failed = (left_coll  && la && RAY_IS_ERR(la)) ||
+                      (right_coll && ra && RAY_IS_ERR(ra));
+    bool failed = fab_failed || (probe && RAY_IS_ERR(probe));
+    if (left_coll  && la) { if (RAY_IS_ERR(la)) ray_error_free(la); else ray_release(la); }
+    if (right_coll && ra) { if (RAY_IS_ERR(ra)) ray_error_free(ra); else ray_release(ra); }
+    /* the type error one element raises (#2096): the probe's, or a
+     * second probe's (empty_probe_type_error) */
+    ray_t* te = fab_failed ? NULL
+              : empty_probe_type_error(fn, NULL, probe, left, left_coll, right, right_coll);
+    if (te) { if (te != probe) probe_free(probe); return te; }
+    if (probe && !RAY_IS_ERR(probe) && probe->type < 0) {
+        int8_t t = (int8_t)(-probe->type);
+        ray_release(probe);
+        return ray_vec_new(t, 0);
+    }
+    if (probe) { if (RAY_IS_ERR(probe)) ray_error_free(probe); else ray_release(probe); }
+    if (failed) ray_error_clear();
+    return ray_vec_new(RAY_I64, 0);
+}
+
+/* atomic_map_unary_c over an empty collection: out of line, as
+ * atomic_map_binary_empty. */
+static __attribute__((noinline)) ray_t* atomic_map_unary_empty(ray_unary_fn fn, ray_t* arg) {
+    /* Empty — fabricate a zero atom of the element type and run
+     * `fn` to learn the output type; fall back to I64 if the
+     * probe can't resolve a typed atom.  The probe is ours: a
+     * failed one (or a failed fabricated operand) is freed and its
+     * message cleared, since only the type is wanted from it. */
+    ray_t* z = zero_atom_for_elem_type(arg);
+    ray_t* probe = (z && !RAY_IS_ERR(z)) ? fn(z) : NULL;
+    bool fab_failed = z && RAY_IS_ERR(z);
+    bool failed = fab_failed || (probe && RAY_IS_ERR(probe));
+    if (z) { if (RAY_IS_ERR(z)) ray_error_free(z); else ray_release(z); }
+    /* the type error one element raises (#2096) */
+    ray_t* te = fab_failed ? NULL
+              : empty_probe_type_error(NULL, fn, probe, arg, 1, NULL, 0);
+    if (te) { if (te != probe) probe_free(probe); return te; }
+    if (probe && !RAY_IS_ERR(probe) && probe->type < 0) {
+        int8_t t = (int8_t)(-probe->type);
+        ray_release(probe);
+        return ray_vec_new(t, 0);
+    }
+    if (probe) { if (RAY_IS_ERR(probe)) ray_error_free(probe); else ray_release(probe); }
+    if (failed) ray_error_clear();
+    return ray_vec_new(RAY_I64, 0);
+}
 
 static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right);
 static inline __attribute__((always_inline)) ray_t* atomic_map_unary_c(ray_unary_fn fn, ray_t* arg);
@@ -2618,36 +3241,7 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
         len = left_coll ? ray_len(left) : ray_len(right);
     }
 
-    if (len == 0) {
-        /* Empty collection — no first element to probe, so fabricate a
-         * zero-valued atom of each operand's element type and run `fn`
-         * on it to learn the output type.  Without this the result was
-         * hardcoded to I64 and lost the semantics of type-preserving
-         * ops (e.g. `(xbar empty_TIME_col 10000)` returned an I64 empty
-         * vector instead of a TIME one). */
-        ray_t* la = left_coll  ? zero_atom_for_elem_type(left)  : left;
-        ray_t* ra = right_coll ? zero_atom_for_elem_type(right) : right;
-        ray_t* probe = (la && ra && !RAY_IS_ERR(la) && !RAY_IS_ERR(ra))
-                       ? fn(la, ra) : NULL;
-        /* The probe and the fabricated operands are ours.  A failed
-         * probe — `(/ empty_DATE 2)`: ray_div_fn rejects the fabricated
-         * DATE — or a failed fabrication is freed and its message
-         * cleared; the empty result keeps its I64 fallback type.  A
-         * caller's own operand (not fabricated) is not touched. */
-        bool failed = (probe && RAY_IS_ERR(probe)) ||
-                      (left_coll  && la && RAY_IS_ERR(la)) ||
-                      (right_coll && ra && RAY_IS_ERR(ra));
-        if (left_coll  && la) { if (RAY_IS_ERR(la)) ray_error_free(la); else ray_release(la); }
-        if (right_coll && ra) { if (RAY_IS_ERR(ra)) ray_error_free(ra); else ray_release(ra); }
-        if (probe && !RAY_IS_ERR(probe) && probe->type < 0) {
-            int8_t t = (int8_t)(-probe->type);
-            ray_release(probe);
-            return ray_vec_new(t, 0);
-        }
-        if (probe) { if (RAY_IS_ERR(probe)) ray_error_free(probe); else ray_release(probe); }
-        if (failed) ray_error_clear();
-        return ray_vec_new(RAY_I64, 0);
-    }
+    if (len == 0) return atomic_map_binary_empty(fn, left, left_coll, right, right_coll);
 
     /* Probe first element to determine output type */
     int la0 = 0, ra0 = 0;
@@ -2696,6 +3290,10 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
     if (!force_boxed) {
         ray_t* r = tempint_arith(dag_opcode, left, right, out_type, len);
         if (r) { ray_release(e0); return r; }
+        if (out_type == RAY_TIMESTAMP) {
+            r = tempms_arith(dag_opcode, left, right, len);
+            if (r) { ray_release(e0); return r; }
+        }
     }
 
     /* DAG executor — for F64 and comparisons */
@@ -2748,7 +3346,7 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
         }
 
         if (can_dag) {
-                ray_graph_t* g = ray_graph_new(NULL);
+                ray_graph_t* g = ray_graph_new_small(NULL);
                 if (g) {
                     /* A scalar on the left of a comparison with a vector is
                      * the mirrored comparison with the scalar on the right
@@ -2875,7 +3473,7 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
                 struct ray_sym_domain_s* dom = ray_sym_vec_domain(vv);
                 if (dom != ray_sym_runtime_domain()) {
                     ray_t* ts = ray_sym_str(atom->i64);
-                    int64_t pos = ts ? ray_sym_domain_find(dom,
+                    int64_t pos = ts ? ray_sym_domain_find_one(dom,
                                           ray_str_ptr(ts),
                                           ray_str_len(ts))
                                      : -1;
@@ -2927,7 +3525,22 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
             ray_t* out = ray_vec_new(RAY_BOOL, n);
             ray_t* lut_hdr = NULL;
             int64_t* lut = NULL;
-            if (ldom != rdom && lcount > 0 && out && !RAY_IS_ERR(out)) {
+            /* Fewer rows than half the left vocabulary: the left CELLS are
+             * translated instead (each distinct one once, through the
+             * pair's translation cache), so the cost follows the rows. */
+            ray_t* lpos_hdr = NULL;
+            if (ldom != rdom && lcount > 0 && n < lcount / 2 && out && !RAY_IS_ERR(out)) {
+                lpos_hdr = ray_alloc(n * (int64_t)sizeof(int64_t));
+                if (lpos_hdr) {
+                    int64_t* lp = (int64_t*)ray_data(lpos_hdr);
+                    for (int64_t i = 0; i < n; i++)
+                        lp[i] = ray_read_sym(ray_data(left), i, RAY_SYM, left->attrs);
+                    if (ray_sym_domain_xlat(ldom, rdom, lp, n, lp) < 0) {
+                        ray_release(lpos_hdr);
+                        lpos_hdr = NULL;
+                    }
+                }
+            } else if (ldom != rdom && lcount > 0 && out && !RAY_IS_ERR(out)) {
                 lut_hdr = ray_alloc(lcount * (int64_t)sizeof(int64_t));
                 if (lut_hdr) {
                     lut = (int64_t*)ray_data(lut_hdr);
@@ -2940,12 +3553,12 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
                     }
                 }
             }
-            if (out && !RAY_IS_ERR(out) && (ldom == rdom || lcount == 0 || lut)) {
+            if (out && !RAY_IS_ERR(out) && (ldom == rdom || lcount == 0 || lut || lpos_hdr)) {
                 out->len = n;
                 bool* obuf = (bool*)ray_data(out);
-                const void* ld = ray_data(left);
+                const void* ld = lpos_hdr ? ray_data(lpos_hdr) : ray_data(left);
                 const void* rd = ray_data(right);
-                uint8_t lattrs = left->attrs, rattrs = right->attrs;
+                uint8_t lattrs = lpos_hdr ? (uint8_t)RAY_SYM_W64 : left->attrs, rattrs = right->attrs;
                 bool invert = (dag_opcode == OP_NE);
                 symcmp_ctx_t sctx = {
                     .ld = ld, .rd = rd, .lattrs = lattrs, .rattrs = rattrs,
@@ -2956,10 +3569,12 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
                 };
                 symcmp_eq_run(&sctx, n);
                 if (lut_hdr) ray_release(lut_hdr);
+                if (lpos_hdr) ray_release(lpos_hdr);
                 ray_release(e0);
                 return out;
             }
             if (lut_hdr) ray_release(lut_hdr);
+            if (lpos_hdr) ray_release(lpos_hdr);
             map_drop_vec(out);   /* a failed ray_vec_new is an owned error */
             /* Fall through to slow path on allocation failure. */
         }
@@ -3426,7 +4041,7 @@ __attribute__((noinline)) static ray_t* unary_kernel_vec(ray_unary_fn fn, ray_t*
     if ((fn == ray_floor_fn || fn == ray_ceil_fn) &&
         v->type != RAY_F64 && v->type != RAY_F32)
         return out_type == v->type ? int_vec_copy(v, len) : NULL;
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return NULL;
     ray_op_t* in = ray_const_vec(g, v);
     /* round answers a float for an integer cell (as it does for an atom):
@@ -3475,25 +4090,7 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_unary_c(ray_unary
      * for its builtin's vector kernel (MAP_KERNEL_MIN_LEN) off the path of
      * a short one, so a short call pays nothing for the kernel */
     if (RAY_UNLIKELY((uint64_t)len - 1 >= (uint64_t)MAP_KERNEL_MIN_LEN - 1)) {
-        if (len == 0) {
-            /* Empty — fabricate a zero atom of the element type and run
-             * `fn` to learn the output type; fall back to I64 if the
-             * probe can't resolve a typed atom.  The probe is ours: a
-             * failed one (or a failed fabricated operand) is freed and its
-             * message cleared, since only the type is wanted from it. */
-            ray_t* z = zero_atom_for_elem_type(arg);
-            ray_t* probe = (z && !RAY_IS_ERR(z)) ? fn(z) : NULL;
-            bool failed = (z && RAY_IS_ERR(z)) || (probe && RAY_IS_ERR(probe));
-            if (z) { if (RAY_IS_ERR(z)) ray_error_free(z); else ray_release(z); }
-            if (probe && !RAY_IS_ERR(probe) && probe->type < 0) {
-                int8_t t = (int8_t)(-probe->type);
-                ray_release(probe);
-                return ray_vec_new(t, 0);
-            }
-            if (probe) { if (RAY_IS_ERR(probe)) ray_error_free(probe); else ray_release(probe); }
-            if (failed) ray_error_clear();
-            return ray_vec_new(RAY_I64, 0);
-        }
+        if (len == 0) return atomic_map_unary_empty(fn, arg);
         e0 = atomic_unary_first(fn, arg);
         if (RAY_IS_ERR(e0)) return e0;
         out_type = -(e0->type);
@@ -4272,6 +4869,8 @@ ray_t* ray_table_fn(ray_t* names, ray_t* cols) {
 
     if (_bxn) ray_release(_bxn);
     if (_bxc) ray_release(_bxc);
+    ray_t* bad = ray_table_names_check(tbl, "table");
+    if (bad) { ray_release(tbl); return bad; }
     return tbl;
 }
 
@@ -4358,7 +4957,7 @@ ray_t* ray_let_fn(ray_t* name_obj, ray_t* val_expr) {
     if (ray_is_lazy(val))
         val = ray_lazy_materialize(val);
     if (RAY_IS_ERR(val)) return val;
-    ray_err_t err = ray_env_set_local_rows(name_obj->i64, val, rows);
+    ray_err_t err = ray_env_let_local_rows(name_obj->i64, val, rows);
     if (err != RAY_OK) {
         ray_release(val);
         return err == RAY_ERR_ACCESS ? ray_error("access", "restricted")
@@ -4450,6 +5049,20 @@ ray_t* ray_cond_rows(ray_t* mask, ray_t* then_v, ray_t* else_v) {
     ray_t* arms[2] = { then_v, else_v };
     for (int k = 0; k < 2; k++) {
         ray_t* a = arms[k];
+        if (a->type >= RAY_LAMBDA && a->type <= RAY_VARY) {
+            /* a function has no cell to give a row: a row that takes it is
+             * the type error a dict or a table is; when none does, the
+             * answer is the other arm's */
+            const uint8_t* b = (const uint8_t*)ray_data(mask);
+            int64_t i = 0;
+            while (i < len && (b[i] != 0) == (k == 1)) i++;
+            if (i < len)
+                return ray_error("type", "if: an arm of a vector condition must be a vector or an atom, got %s",
+                                 ray_type_name(a->type));
+            ray_t* o = arms[1 - k];
+            if (o->type >= RAY_LAMBDA && o->type <= RAY_VARY) continue;   /* both: as before */
+            return ray_cond_rows(mask, o, o);
+        }
         if (ray_is_atom(a)) continue;
         if (!ray_is_vec(a))
             return ray_error("type", "if: an arm of a vector condition must be a vector or an atom, got %s",
@@ -4458,7 +5071,7 @@ ray_t* ray_cond_rows(ray_t* mask, ray_t* then_v, ray_t* else_v) {
             return ray_error("length", "if: condition has %lld rows, %s arm has %lld",
                              (long long)len, k ? "else" : "then", (long long)a->len);
     }
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* ops[3] = { ray_const_vec(g, mask), NULL, NULL };
     for (int k = 0; k < 2 && ops[0]; k++)
@@ -4477,8 +5090,196 @@ ray_t* ray_cond_rows(ray_t* mask, ray_t* then_v, ray_t* else_v) {
     return r ? r : ray_error("oom", NULL);
 }
 
-ray_t* ray_cond_fn(ray_t** args, int64_t n) {
-    if (n < 2) return ray_error("domain", "if: expected at least 2 args (cond then), got %lld", (long long)n);
+/* A lambda written in a query is query text and runs on the tree walker
+ * (lambda_wants_compile); called directly, or by a name, it runs compiled.
+ * Compiled, an `if` whose condition is a boolean vector runs the rest of
+ * its chain in a window over the body's slots (OP_IFTREE), which takes
+ * back only the names that had a slot before that condition
+ * (ray_env_scope_sync): a `let` there of a name with none binds nothing
+ * past the `if`, and a read after it reaches the name's global.  The tree
+ * walker bound the name in the body's frame, so the lambda written in a
+ * query read the arm's value where its direct call read the global.
+ * g_tw_body and g_tw_depth: the body of the query lambda the tree walker
+ * runs and the scope depth of its frame (-1: none); g_tw_dos: the frames
+ * of the `do`s open in it above that one (ray_do_fn).  A vector `if`
+ * evaluated in that frame, or in such a `do`'s, drops after it the names a
+ * `let` in its later arms or tests bound there, when the compiled body
+ * gives them no slot before its condition: bound in none of those frames
+ * nor in the call frame (save to a column of the query's source table,
+ * which the compiled body reads there too; an alias of the query is
+ * bound), no `let` of the query's do of the name (ray_query_let_hoisted),
+ * no `let` of the name written before, and no form
+ * in the body that keeps such a name past a window (eval, times, a quoted
+ * let: a spill frame, #2081).  Any other name, or a body the scan cannot
+ * read, binds as before. */
+static _Thread_local ray_t* g_tw_body;
+static _Thread_local int32_t g_tw_depth = -1;
+static _Thread_local int32_t g_tw_dos;
+
+/* At most this many names a `let` in the arms binds: past it the scan
+ * bails and the body keeps its earlier reading (a test pins it). */
+enum { TW_NAMES = 8 };
+typedef struct {
+    ray_t** post;            /* the arms after the vector condition */
+    int64_t names[TW_NAMES];
+    int     nn;
+    uint32_t kept;           /* bit k: a let of names[k] is written before */
+    bool    found, bail;
+} tw_scan_t;
+
+static _Thread_local int64_t g_tw_let = -1, g_tw_fn, g_tw_quote, g_tw_eval, g_tw_times;
+
+/* The names a `let` binds in `e`, an arm or a later test, outside a
+ * lambda literal and a quoted form. */
+static void tw_arm_lets(ray_t* e, tw_scan_t* s, int depth) {
+    if (s->bail || !e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return;
+    if (depth > 64) { s->bail = true; return; }
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+        if (h->i64 == g_tw_fn || h->i64 == g_tw_quote) return;
+        if (h->i64 == g_tw_let && e->len == 3 && es[1] && es[1]->type == -RAY_SYM &&
+            !ray_sym_is_dotted(es[1]->i64)) {
+            int k = 0;
+            while (k < s->nn && s->names[k] != es[1]->i64) k++;
+            if (k == s->nn) {
+                if (s->nn == TW_NAMES) { s->bail = true; return; }
+                s->names[s->nn++] = es[1]->i64;
+            }
+        }
+    }
+    for (int64_t i = 0; i < e->len; i++) tw_arm_lets(es[i], s, depth + 1);
+}
+
+/* The body's text in the order the compiler reads it: a `let` of a name
+ * before the arms (s->post) gives it a slot there (kept); eval, times, or
+ * let anywhere but at the head of a form, keeps a name with none (bail). */
+static void tw_scan_body(ray_t* e, tw_scan_t* s, int depth) {
+    if (s->bail || !e) return;
+    if (depth > 64) { s->bail = true; return; }
+    if (e->type == -RAY_SYM) {
+        if (e->i64 == g_tw_eval || e->i64 == g_tw_times || (e->i64 == g_tw_let && (e->attrs & ATTR_QUOTED)))
+            s->bail = true;
+        return;
+    }
+    if (e->type != RAY_LIST || e->len < 1) return;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (!s->found && es[0] && es[0]->type == -RAY_SYM && es[0]->i64 == g_tw_let && e->len == 3 && es[1] &&
+        es[1]->type == -RAY_SYM)
+        for (int k = 0; k < s->nn; k++)
+            if (s->names[k] == es[1]->i64) s->kept |= 1u << k;
+    uintptr_t lo = (uintptr_t)es, hi = (uintptr_t)(es + e->len), at = (uintptr_t)s->post;
+    bool site = !s->found && lo <= at && at < hi;
+    for (int64_t i = 0; i < e->len && !s->bail; i++) {
+        if (site && es + i == s->post) s->found = true;
+        if (i > 0 && es[i] && es[i]->type == -RAY_SYM && es[i]->i64 == g_tw_let) { s->bail = true; return; }
+        tw_scan_body(es[i], s, depth + 1);
+    }
+}
+
+/* What the text alone says for the vector `if` whose later arms and tests
+ * are the `na` forms at `post` in the body `body`: the names a `let` in
+ * them binds, those of them a `let` written before the condition keeps
+ * (kept), and whether the body holds a form that keeps every such name
+ * (bail, or the `if` not found where the compiler reads it).  It depends
+ * on the text only, so it is kept per body and `if` (g_tw_cache): a body
+ * called once a group or a row is read once.  A lambda written in a query
+ * is made again for each call, its body a new list of the same forms, so
+ * an entry is keyed by those forms and holds them: no address in it names
+ * another text while it is kept, and the cache is emptied when a
+ * top-level evaluation starts and ends. */
+enum { TW_CACHE = 8, TW_BODY = 8 };
+typedef struct {
+    int64_t blen;            /* 0: the entry is empty */
+    ray_t* bx[TW_BODY];
+    ray_t** post;
+    int64_t na;
+    tw_scan_t s;
+} tw_cache_t;
+static _Thread_local tw_cache_t g_tw_cache[TW_CACHE];
+static _Thread_local int g_tw_cache_next;
+
+static void tw_cache_drop(tw_cache_t* c) {
+    int64_t n = c->blen;
+    c->blen = 0;
+    for (int64_t i = 0; i < n; i++) if (c->bx[i]) ray_release(c->bx[i]);
+}
+
+static void tw_cache_clear(void) {
+    for (int i = 0; i < TW_CACHE; i++) tw_cache_drop(&g_tw_cache[i]);
+    g_tw_cache_next = 0;
+}
+
+static void tw_scan_text(ray_t* body, ray_t** post, int64_t na, tw_scan_t* s) {
+    s->post = post; s->nn = 0; s->kept = 0; s->found = s->bail = false;
+    for (int64_t i = 0; i < na; i++) tw_arm_lets(post[i], s, 0);
+    if (s->bail || s->nn == 0) return;
+    ray_t** bs = (ray_t**)ray_data(body);
+    for (int64_t i = 0; i < body->len && !s->bail; i++) tw_scan_body(bs[i], s, 0);
+    if (!s->found) s->bail = true;
+}
+
+/* The text part for the `if` at `post`, from the cache when the body's
+ * forms and the `if` were read before. */
+static void tw_scan_cached(ray_t* body, ray_t** post, int64_t na, tw_scan_t* s) {
+    int64_t blen = body->len;
+    ray_t** bs = (ray_t**)ray_data(body);
+    if (blen < 1 || blen > TW_BODY) { tw_scan_text(body, post, na, s); return; }
+    for (int i = 0; i < TW_CACHE; i++) {
+        tw_cache_t* c = &g_tw_cache[i];
+        if (c->blen == blen && c->post == post && c->na == na &&
+            memcmp(c->bx, bs, (size_t)blen * sizeof(ray_t*)) == 0) {
+            *s = c->s;
+            return;
+        }
+    }
+    tw_cache_t* c = &g_tw_cache[g_tw_cache_next];
+    g_tw_cache_next = (g_tw_cache_next + 1) % TW_CACHE;
+    tw_cache_drop(c);
+    tw_scan_text(body, post, na, &c->s);
+    for (int64_t i = 0; i < blen; i++) { c->bx[i] = bs[i]; if (bs[i]) ray_retain(bs[i]); }
+    c->post = post;
+    c->na = na;
+    c->blen = blen;
+    *s = c->s;
+}
+
+/* The names to drop after the vector `if` whose later arms and tests are
+ * the `na` forms at `post`, evaluated in the frame at depth `at` (the
+ * body's at g_tw_depth, or a `do`'s above it): s->nn of them in s->names,
+ * none when any is in doubt. */
+static __attribute__((noinline, cold)) void tw_drop_names(ray_t** post, int64_t na, int32_t at, tw_scan_t* s) {
+    if (g_tw_let < 0) {
+        g_tw_fn = ray_sym_intern("fn", 2);
+        g_tw_quote = ray_sym_intern("quote", 5);
+        g_tw_eval = ray_sym_intern("eval", 4);
+        g_tw_times = ray_sym_intern("times", 5);
+        g_tw_let = ray_sym_intern("let", 3);
+    }
+    tw_scan_cached(g_tw_body, post, na, s);
+    if (s->bail) { s->nn = 0; return; }
+    /* bound before: a parameter, an earlier let, a capture, an alias or
+     * a `let` of the query (its do's, hoisted); a column of the source
+     * table the call frame holds is read again after the `if`, as by the
+     * compiled body; a `let` written before the condition keeps a slot */
+    int keep = 0;
+    for (int k = 0; k < s->nn; k++) {
+        if (s->kept >> k & 1) continue;
+        bool bound = false;
+        for (int32_t d = at - 1; d >= g_tw_depth - 2 && !bound; d--)
+            bound = ray_env_frame_binds_local(d, s->names[k]);
+        if (!bound) bound = ray_query_let_hoisted(g_tw_body, s->names[k]);
+        if (!bound) s->names[keep++] = s->names[k];
+    }
+    s->nn = keep;
+}
+
+/* The `if` after its argument count is checked.  rowif: the per-row pass
+ * has `if`s with an arm of the wrong length registered (#1991), asked
+ * before the arm a row takes is evaluated; the plain instance has no
+ * check at all. */
+static inline __attribute__((always_inline))
+ray_t* cond_body(ray_t** args, int64_t n, bool rowif) {
     int64_t i = 0;
     for (; i + 1 < n; i += 2) {
         ray_t* cond = ray_eval(args[i]);
@@ -4497,17 +5298,39 @@ ray_t* ray_cond_fn(ray_t** args, int64_t n) {
                 ray_release(cond);
                 return ray_error("domain", "if: a boolean-vector condition needs an else arm");
             }
+            /* in the frame of a query lambda's body: the names its arms
+             * bind with no slot compiled go after it (g_tw_body); an `if`
+             * in its arms is this one's */
+            int32_t tw_at = g_tw_depth, tw_in = tw_at + g_tw_dos;
+            tw_scan_t tws;
+            tws.nn = 0;
+            if (RAY_UNLIKELY(tw_at >= 0) && ray_env_scope_depth() == tw_in) {
+                tw_drop_names(args + i + 1, n - i - 1, tw_in, &tws);
+                g_tw_depth = -1;
+            }
+            /* the choice is per row: its value is of the rows when the
+             * condition or an arm is (#2347) */
+            int8_t rows = g_eval_rows;
             ray_t* tv = ray_eval(args[i + 1]);
+            rows = rows_join(rows, g_eval_rows);
             if (tv && !RAY_IS_ERR(tv) && ray_is_lazy(tv)) tv = ray_lazy_materialize(tv);
-            if (!tv || RAY_IS_ERR(tv)) { ray_release(cond); return tv ? tv : ray_error("oom", NULL); }
+            if (!tv || RAY_IS_ERR(tv)) {
+                g_tw_depth = tw_at;
+                ray_release(cond);
+                return tv ? tv : ray_error("oom", NULL);
+            }
             ray_t* ev = (n - i - 2 == 1) ? ray_eval(args[i + 2])
                                             : ray_cond_fn(args + i + 2, n - i - 2);
+            rows = rows_join(rows, g_eval_rows);
             if (ev && !RAY_IS_ERR(ev) && ray_is_lazy(ev)) ev = ray_lazy_materialize(ev);
             ray_t* out = (!ev || RAY_IS_ERR(ev)) ? (ev ? ev : ray_error("oom", NULL))
                                                  : ray_cond_rows(cond, tv, ev);
             ray_release(cond);
             ray_release(tv);
             if (ev && !RAY_IS_ERR(ev)) ray_release(ev);
+            g_eval_rows = rows;
+            g_tw_depth = tw_at;
+            for (int k = 0; k < tws.nn; k++) (void)ray_env_set_local_rows(tws.names[k], NULL, 0);
             return out;
         }
         /* A non-boolean vector condition is still tested whole: the
@@ -4516,17 +5339,82 @@ ray_t* ray_cond_fn(ray_t** args, int64_t n) {
         if (!ray_is_atom(cond)) __VM->rows_cond++;
         int truthy = is_truthy(cond);
         ray_release(cond);
-        if (truthy) return ray_eval(args[i + 1]);
+        if (truthy) {
+            if (rowif) {
+                ray_t* e = ray_query_rowif_check(args, i + 1);
+                if (e) return e;
+            }
+            return ray_eval(args[i + 1]);
+        }
     }
-    if (i < n) return ray_eval(args[i]);
+    if (i < n) {
+        if (rowif) {
+            ray_t* e = ray_query_rowif_check(args, i);
+            if (e) return e;
+        }
+        return ray_eval(args[i]);
+    }
     /* No else branch: return 0 */
     return make_i64(0);
+}
+
+ray_t* ray_cond_fn(ray_t** args, int64_t n) {
+    if (n < 2) return ray_error("domain", "if: expected at least 2 args (cond then), got %lld", (long long)n);
+    return cond_body(args, n, false);
+}
+
+/* The `if` builtin's entry while a per-row pass has `if`s with an arm of
+ * the wrong length registered (#1991, ray_cond_rowif_hook): on the thread
+ * running that pass it asks ray_query_rowif_check; elsewhere it is the
+ * plain `if`.  Outside such a pass the builtin is ray_cond_fn itself, so
+ * an ordinary `if` runs no check at all. */
+static ray_t* cond_rowif_fn(ray_t** args, int64_t n) {
+    if (n < 2 || !ray_rowif_active) return ray_cond_fn(args, n);
+    ray_t* e = ray_query_rowif_check(args, -1);
+    if (e) return e;
+    return cond_body(args, n, true);
+}
+
+bool ray_is_cond_fn(const void* f) {
+    return f == (const void*)ray_cond_fn || f == (const void*)cond_rowif_fn;
+}
+
+static ray_t* g_if_builtin;        /* the `if` builtin's object */
+/* The `at` builtin's object as registered, held whatever the global `at`
+ * is later bound to: a rewrite the planner makes calls it (#2548). */
+static ray_t* g_at_builtin;
+ray_t* ray_at_builtin(void) { return g_at_builtin; }
+/* The objects ray_registered_builtin hands out, held from registration on
+ * (#2553). */
+static ray_t* g_registered_builtins[RAY_BI_N];
+ray_t* ray_registered_builtin(ray_builtin_id_t id) {
+    return (unsigned)id < RAY_BI_N ? g_registered_builtins[id] : NULL;
+}
+static int    g_cond_hooks;        /* passes that asked for the hook */
+static volatile int g_cond_hook_lock;
+
+/* A per-row pass runs on the main thread only (pmap refuses a lambda that
+ * runs a query, IPC dispatch is single-threaded): the store below races
+ * with no evaluation of an `if` on another thread.  Keep it so. */
+void ray_cond_rowif_hook(bool on) {
+    if (!g_if_builtin) return;
+    while (__atomic_exchange_n(&g_cond_hook_lock, 1, __ATOMIC_ACQUIRE)) {}
+    int n = on ? ++g_cond_hooks : --g_cond_hooks;
+    if (on ? n == 1 : n == 0)
+        __atomic_store_n(&g_if_builtin->i64,
+                         (int64_t)(uintptr_t)(on ? cond_rowif_fn : ray_cond_fn),
+                         __ATOMIC_RELEASE);
+    __atomic_store_n(&g_cond_hook_lock, 0, __ATOMIC_RELEASE);
 }
 
 /* (do expr1 expr2 ...) — evaluate in sequence, return last. Pushes local scope. */
 ray_t* ray_do_fn(ray_t** args, int64_t n) {
     if (n == 0) return make_i64(0);
-    if (ray_env_push_scope() != RAY_OK) return ray_error("oom", NULL);
+    if (ray_env_push_scope() != RAY_OK) return ray_env_scope_limit();
+    /* in the frame of a query lambda's body, or of a `do` open in it: its
+     * frame is one of them (g_tw_body) */
+    bool tw = RAY_UNLIKELY(g_tw_depth >= 0) && ray_env_scope_depth() == g_tw_depth + g_tw_dos + 1;
+    g_tw_dos += tw;
     ray_t* result = NULL;
     for (int64_t i = 0; i < n; i++) {
         if (result) {
@@ -4534,10 +5422,12 @@ ray_t* ray_do_fn(ray_t** args, int64_t n) {
         }
         result = ray_eval(args[i]);
         if (RAY_IS_ERR(result)) {
+            g_tw_dos -= tw;
             ray_env_pop_scope();
             return result;
         }
     }
+    g_tw_dos -= tw;
     ray_env_pop_scope();
     return result;
 }
@@ -4690,7 +5580,7 @@ ray_t* ray_times_fn(ray_t** args, int64_t n) {
         if (name >= 0) {
             ray_t* idx = make_i64(r);
             if (RAY_IS_ERR(idx)) return idx;
-            ray_err_t e = ray_env_set_local_rows(name, idx, 0);
+            ray_err_t e = ray_env_let_local_rows(name, idx, 0);
             ray_release(idx);
             if (e == RAY_ERR_ACCESS) return ray_error("access", "restricted");
             if (e != RAY_OK) return ray_error(ray_err_code_str(e), "times: cannot bind '%.*s' (%s)", (int)(ray_sym_str(name) ? ray_str_len(ray_sym_str(name)) : 1), ray_sym_str(name) ? ray_str_ptr(ray_sym_str(name)) : "?", ray_err_code_str(e));
@@ -4768,9 +5658,12 @@ static void closure_tmpl_drop(closure_tmpl_t* e) {
     memset(e, 0, sizeof *e);
 }
 
+static void closure_prune_reset(void);
+static void closure_prune_sweep(void);
 /* The runtime is going away with everything the entries retain: release
  * them (called by the thread destroying it, before the heap goes). */
 static void closure_tmpl_reset(void) {
+    closure_prune_reset();
     for (int i = 0; i < CLOSURE_TMPL_SLOTS; i++) closure_tmpl_drop(&g_closure_tmpl[i]);
     g_closure_tmpl_next = 0;
     g_closure_tmpl_epoch = 0;
@@ -4815,10 +5708,25 @@ static void closure_tmpl_sweep(void) {
  * goes at the next sweep, which the next new entry makes in any case.
  * Inside an evaluation (a nested load or string eval) the enclosing
  * request still holds its text, and its own end sweeps. */
+ray_t* ray_query_mem_result(ray_t* result) {
+    int64_t over = ray_query_mem_end();
+    if (!over) return result;
+    ray_clear_interrupt();
+    /* Whatever it answered: a request that met no checkpoint past the limit
+     * finished, and its result is refused all the same. */
+    if (result && !RAY_IS_ERR(result)) ray_release(result);
+    else if (result && result != RAY_OOM_OBJ) ray_error_free(result);
+    return ray_error("limit", "query memory %lld exceeds --query-mem %lld",
+                     (long long)over, (long long)ray_query_mem_limit());
+}
+
 void ray_eval_request_end(void) {
-    if (!__VM || __VM->eval_depth > 0 || !g_closure_tmpl_made) return;
-    g_closure_tmpl_made = 0;
-    closure_tmpl_sweep();
+    if (!__VM || __VM->eval_depth > 0) return;
+    if (g_closure_tmpl_made) {
+        g_closure_tmpl_made = 0;
+        closure_tmpl_sweep();
+    }
+    closure_prune_sweep();   /* after: an entry of the table holds a body too */
 }
 
 /* Is any of a literal's body nodes recorded in `nfo`? */
@@ -5047,6 +5955,135 @@ static void lambda_compile(ray_t* lambda) {
     else definition_compile(lambda);
 }
 
+/* `closure` (a captures dict, consumed) with only the keys `body` (a lambda's
+ * statements) can reach, and *caprows, its row flags in key order, cut to
+ * match.  NULL when none is left; `closure` itself when every key is
+ * reachable, or when the walk cannot tell (eval or resolve in the body, a
+ * body too deep or too large). */
+/* The symbols a literal's body mentions, kept per literal (its body
+ * nodes, held) while the symbol table's epoch stands, so a
+ * closure made again from the same text does not walk it again.  A small
+ * direct-mapped table; a literal past CLOSURE_PRUNE_MAX_BODY statements or
+ * RAY_CLOSURE_TMPL_MAX_BYTES of text is walked each time. */
+enum { CLOSURE_PRUNE_SLOTS = 32, CLOSURE_PRUNE_MAX_BODY = 8 };
+typedef struct {
+    ray_t*   body[CLOSURE_PRUNE_MAX_BODY];
+    int64_t  nbody;
+    ray_t*   mentioned;
+    bool     dynamic;
+    uint64_t epoch;
+} closure_prune_memo_t;
+static _Thread_local closure_prune_memo_t g_closure_prune[CLOSURE_PRUNE_SLOTS];
+static _Thread_local bool g_closure_prune_made;   /* an entry since the last sweep */
+
+/* Release an entry of this runtime; one of a runtime since destroyed is
+ * forgotten, its objects gone with that runtime's heap. */
+static void closure_prune_memo_drop(closure_prune_memo_t* e) {
+    if (e->mentioned && e->epoch == ray_sym_epoch()) {
+        for (int64_t i = 0; i < e->nbody; i++) if (e->body[i]) ray_release(e->body[i]);
+        ray_release(e->mentioned);
+    }
+    memset(e, 0, sizeof *e);
+}
+static void closure_prune_reset(void) {
+    for (int i = 0; i < CLOSURE_PRUNE_SLOTS; i++) closure_prune_memo_drop(&g_closure_prune[i]);
+    g_closure_prune_made = false;
+}
+/* A top-level request has ended: an entry whose literal only the memo
+ * holds now can never be hit again, and would pin that request's text. */
+static void closure_prune_sweep(void) {
+    if (!g_closure_prune_made) return;
+    g_closure_prune_made = false;
+    for (int i = 0; i < CLOSURE_PRUNE_SLOTS; i++) {
+        closure_prune_memo_t* e = &g_closure_prune[i];
+        if (!e->mentioned) continue;
+        if (e->epoch != ray_sym_epoch() || ray_atomic_load(&e->body[0]->rc) <= 1) closure_prune_memo_drop(e);
+    }
+}
+
+/* The mentioned symbols of the literal whose statements are `body`, borrowed
+ * from the memo (*owned false) or owned by the caller (*owned true); NULL when
+ * the walk fails. */
+static ray_t* closure_prune_mentioned(ray_t* body, bool* dynamic, bool* owned) {
+    *owned = false;
+    ray_t** bn = (ray_t**)ray_data(body);
+    uint64_t epoch = ray_sym_epoch();
+    bool keep = body->len >= 1 && body->len <= CLOSURE_PRUNE_MAX_BODY;
+    closure_prune_memo_t* e = keep ? &g_closure_prune[((uintptr_t)bn[0] >> 4) % CLOSURE_PRUNE_SLOTS] : NULL;
+    if (e && e->mentioned && e->epoch == epoch && e->nbody == body->len) {
+        bool same = true;
+        for (int64_t k = 0; k < body->len && same; k++) same = e->body[k] == bn[k];
+        if (same) { *dynamic = e->dynamic; return e->mentioned; }
+    }
+    int64_t weight = 0;
+    ray_t* m = ray_closure_mentioned_syms(body, dynamic, &weight);
+    if (!m) return NULL;
+    if (!e || weight > RAY_CLOSURE_TMPL_MAX_BYTES) { *owned = true; return m; }
+    closure_prune_memo_drop(e);
+    for (int64_t k = 0; k < body->len; k++) { ray_retain(bn[k]); e->body[k] = bn[k]; }
+    e->nbody = body->len;
+    e->mentioned = m;
+    e->dynamic = *dynamic;
+    e->epoch = epoch;
+    g_closure_prune_made = true;
+    return m;
+}
+
+static ray_t* closure_prune_unread(ray_t* closure, ray_t** caprows, ray_t* body) {
+    ray_t* keys = ray_dict_keys(closure);
+    ray_t* vals = ray_dict_vals(closure);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST || keys->len != vals->len) return closure;
+    bool dynamic = false, owned = false;
+    ray_t* m = closure_prune_mentioned(body, &dynamic, &owned);
+    if (!m) return closure;
+    if (dynamic) { if (owned) ray_release(m); return closure; }
+    const int64_t* ms = (const int64_t*)ray_data(m);
+    int64_t n = keys->len, kept = 0, nm = m->len;
+    uint8_t keep[256];
+    if (n > (int64_t)sizeof keep) { if (owned) ray_release(m); return closure; }
+    /* the captures' keys are W64 (ray_env_capture_locals_rows) */
+    const int64_t* ks = (keys->attrs & RAY_SYM_W_MASK) == RAY_SYM_W64 ? (const int64_t*)ray_data(keys) : NULL;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t id = ks ? ks[i] : ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);
+        uint8_t k = 0;
+        for (int64_t j = 0; j < nm; j++) k |= ms[j] == id;
+        keep[i] = k;
+        kept += k;
+    }
+    if (owned) ray_release(m);
+    if (kept == n) return closure;
+    ray_t* fl = *caprows;
+    if (fl && (fl->type != RAY_U8 || fl->len != n)) return closure;
+    ray_t* nk = kept ? ray_sym_vec_new(RAY_SYM_W64, kept) : NULL;
+    ray_t* nv = kept ? ray_list_new((int32_t)kept) : NULL;
+    ray_t* nf = kept && fl ? ray_vec_new(RAY_U8, kept) : NULL;
+    if (kept && (!nk || RAY_IS_ERR(nk) || !nv || RAY_IS_ERR(nv) || (fl && (!nf || RAY_IS_ERR(nf))))) {
+        if (nk && !RAY_IS_ERR(nk)) ray_release(nk); else if (nk) ray_error_free(nk);
+        if (nv && !RAY_IS_ERR(nv)) ray_release(nv); else if (nv) ray_error_free(nv);
+        if (nf && !RAY_IS_ERR(nf)) ray_release(nf); else if (nf) ray_error_free(nf);
+        return closure;   /* out of memory: every capture, as before */
+    }
+    if (nk) nk->len = 0;
+    if (nf) nf->len = 0;
+    bool any_flag = false;
+    for (int64_t i = 0; i < n && kept; i++) {
+        if (!keep[i]) continue;
+        ((int64_t*)ray_data(nk))[nk->len++] = ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);
+        nv = ray_list_append(nv, ((ray_t**)ray_data(vals))[i]);
+        if (!nv || RAY_IS_ERR(nv)) {
+            ray_release(nk); if (nf) ray_release(nf);
+            if (nv) ray_error_free(nv);
+            return closure;
+        }
+        if (nf) { uint8_t r = ((uint8_t*)ray_data(fl))[i]; ((uint8_t*)ray_data(nf))[nf->len++] = r; any_flag |= r != 0; }
+    }
+    ray_t* out = kept ? ray_dict_new(nk, nv) : NULL;   /* consumes both */
+    if (kept && (!out || RAY_IS_ERR(out))) { if (nf) ray_release(nf); return closure; }
+    ray_release(closure);
+    if (fl) { ray_release(fl); *caprows = any_flag ? nf : NULL; if (nf && !any_flag) ray_release(nf); }
+    return out;
+}
+
 ray_t* ray_fn(ray_t** args, int64_t n) {
     if (n < 2) return ray_error("domain", "fn: expected at least 2 args (params body), got %lld", (long long)n);
     /* args[0] = param vector (list of name symbols), args[1..n-1] = body exprs */
@@ -5083,6 +6120,18 @@ ray_t* ray_fn(ray_t** args, int64_t n) {
         }
     }
 
+    /* A body that reads names given at run time (eval, resolve, a computed
+     * mutator target) captures every local: a narrow window binds them all
+     * first (#2757) */
+    if (RAY_UNLIKELY(ray_env_narrow_window_open())) {
+        bool dyn = false;
+        for (int64_t i = 1; i < n && !dyn; i++) {
+            int64_t weight = 0;
+            ray_t* m = ray_closure_mentioned_syms(args[i], &dyn, &weight);
+            if (!m) dyn = true; else ray_release(m);
+        }
+        if (dyn) ray_env_widen_windows();
+    }
     ray_t* caprows = NULL;
     uint32_t capq = 0;
     ray_t* closure = ray_env_capture_locals_rows(&caprows, &capq);
@@ -5091,6 +6140,12 @@ ray_t* ray_fn(ray_t** args, int64_t n) {
      * literal rule by running on the tree walker, so it is never compiled.
      * The serial of the query frame marks it. */
     if (!capq) capq = ray_env_query_serial();
+    /* it captures every local it can see, those a narrow window has not
+     * bound included, as a window binding them all gave it (#2757) */
+    if (capq && RAY_UNLIKELY(ray_env_narrow_window_open())) {
+        closure = ray_env_capture_narrow(closure, &caprows);
+        if (closure && RAY_IS_ERR(closure)) { if (caprows) ray_release(caprows); return closure; }
+    }
 
     /* Create lambda object (layout in eval.h): params, body, bytecode,
      * constants, n_locals, nfo, dbg, closure, capture row flags, query. */
@@ -5137,7 +6192,15 @@ ray_t* ray_fn(ray_t** args, int64_t n) {
         LAMBDA_NFO(lambda) = NULL;
     }
     LAMBDA_DBG(lambda) = NULL;
+    /* Only the captures the body can reach, as a compiled template captures
+     * (compile_fn_template_at): a local the body never names, with no eval
+     * or resolve in it, is no capture, and a lambda that reaches none is no
+     * closure, as the same literal compiled is (#2750).  A lambda made in
+     * a query is query text, read by the query's rules: as it was. */
+    if (closure && !capq) closure = closure_prune_unread(closure, &LAMBDA_CAPROWS(lambda), body);
     LAMBDA_CLOSURE(lambda) = closure;
+    if (closure) ray_closure_note();
+    else if (!capq) ray_closure_note_text(body);
 
     /* Share the literal's compiled template unless the lambda is query text
      * or has a closure the compiler cannot bind (the compiler's own gate). */
@@ -5309,7 +6372,7 @@ static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
          * query's aliases and locals; source columns stay visible through
          * its table, then the globals, as in a body the planner inlines. */
         if (ray_env_push_call_scope(ray_query_helper_table(), named) != RAY_OK)
-            return ray_error("oom", NULL);
+            return ray_env_scope_limit();
         uint8_t result_rows = 0;
         ray_t* result = vm_exec_counted(lambda, call_args, argc, row_args, &result_rows);
         ray_env_pop_scope();
@@ -5333,16 +6396,17 @@ static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
      * a column: the captures' frame for a closure, an empty call frame
      * otherwise, as a compiled helper keeps its locals in VM slots. */
     bool call_frame = has_closure || query;
-    if (has_closure && ray_env_push_capture(LAMBDA_CLOSURE(lambda), LAMBDA_CAPROWS(lambda),
-                                            LAMBDA_CAPQ(lambda)) != RAY_OK)
-        return ray_error("oom", NULL);
+    ray_err_t captured = has_closure ? ray_env_push_capture(LAMBDA_CLOSURE(lambda), LAMBDA_CAPROWS(lambda),
+                                                          LAMBDA_CAPQ(lambda)) : RAY_OK;
+    if (captured != RAY_OK)
+        return captured == RAY_ERR_LIMIT ? ray_env_scope_limit() : ray_error("oom", NULL);
     if (query && has_closure) ray_env_mark_call_scope(ray_query_helper_table(), named);
     if (query && !has_closure &&
         ray_env_push_call_scope(ray_query_helper_table(), named) != RAY_OK)
-        return ray_error("oom", NULL);
+        return ray_env_scope_limit();
     if (ray_env_push_scope() != RAY_OK) {
         if (call_frame) ray_env_pop_scope();
-        return ray_error("oom", NULL);
+        return ray_env_scope_limit();
     }
     /* Closures made inside the body capture down to this call's frames
      * (its captures or columns, and its parameters), never the caller's
@@ -5376,6 +6440,14 @@ static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
     int64_t body_count = ray_len(body);
     ray_t** body_exprs = (ray_t**)ray_data(body);
     ray_t* result = NULL;
+    /* a query lambda's body: a vector `if` in its frame binds as compiled
+     * (g_tw_body) */
+    ray_t* tw_body = g_tw_body;
+    int32_t tw_depth = g_tw_depth, tw_dos = g_tw_dos;
+    bool tw = LAMBDA_CAPQ(lambda) && body->type == RAY_LIST;
+    g_tw_body = tw ? body : NULL;
+    g_tw_depth = tw ? ray_env_scope_depth() : -1;
+    g_tw_dos = 0;
     __VM->lambda_depth++;
     for (int64_t i = 0; i < body_count; i++) {
         if (result) ray_release(result);
@@ -5388,12 +6460,18 @@ static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
                 g_eval_rows = -1;
                 break;
             }
+            g_tw_body = tw_body;
+            g_tw_depth = tw_depth;
+            g_tw_dos = tw_dos;
             __VM->lambda_depth--;
             ray_env_pop_scope();
             if (call_frame) ray_env_pop_scope();
             return result;
         }
     }
+    g_tw_body = tw_body;
+    g_tw_depth = tw_depth;
+    g_tw_dos = tw_dos;
     __VM->lambda_depth--;
     if (out_rows) *out_rows = g_eval_rows;   /* the body's last value's provenance */
 
@@ -5631,36 +6709,34 @@ static ray_t* rowwise_apply(int8_t fn_type, void* fnp, ray_t** args, const uint8
 
 /* Whether a builtin keeps row provenance: the planner lowers it row by
  * row, so its result over a column-derived operand is column-derived.
- * Cached by object for one symbol-table epoch: the builtin objects live
- * as long as the runtime, and a re-init frees and reallocates them. */
-static bool vm_fn_rowwise(const ray_t* fn_obj) {
-    static _Thread_local struct { const ray_t* fn; bool rowwise; } cache[64];
-    static _Thread_local uint64_t epoch;
-    if (epoch != ray_sym_epoch() || !epoch) {
-        memset(cache, 0, sizeof cache);
-        epoch = ray_sym_epoch();
-    }
-    size_t h = ((uintptr_t)fn_obj >> 4) & 63;
-    if (cache[h].fn == fn_obj) return cache[h].rowwise;
-    const char* name = ray_fn_name(fn_obj);
-    bool rowwise = ray_query_rowwise_builtin(ray_sym_intern(name, strlen(name)));
-    cache[h].fn = fn_obj;
-    cache[h].rowwise = rowwise;
-    return rowwise;
+ * The builtin's own flag, set where it is registered (#2115). */
+static inline bool vm_fn_rowwise(const ray_t* fn_obj) {
+    return ray_fn_query_rowwise(fn_obj);
 }
 
 /* Control forms return one of their operands, so the operand's provenance
- * is the form's; every other special form builds a new value. */
+ * is the form's; every other special form builds a new value.  A form is
+ * the core's by its own name: an embedder's carrying one of these names
+ * is not (#2580). */
 static bool form_inherits_rows(const ray_t* head) {
     static const char* const forms[] = { "if", "do", "let", "set", "and", "or", "try" };
-    const char* name = ray_fn_name(head);
+    const char* name = ray_fn_core_name(head);
     for (size_t i = 0; i < sizeof forms / sizeof *forms; i++)
         if (strcmp(name, forms[i]) == 0) return true;
     return false;
 }
 
-static bool vm_text_value(const ray_t* v) {
-    return v->type == RAY_SYM || v->type == RAY_STR || v->type == -RAY_SYM || v->type == -RAY_STR;
+/* Set by compiled code around a step of a query's concat of three or more
+ * operands, folded left to right. */
+static _Thread_local bool g_concat_fold_step;
+
+/* The text a query's concat joins row by row: strings, and symbols too in a
+ * step of a fold of three or more operands.  A symbol operand of a
+ * two-operand concat makes it the direct call on the values, which appends
+ * symbols and refuses a string beside them (#2051). */
+static bool vm_text_value(const ray_t* v, bool sym_ok) {
+    return v->type == RAY_STR || v->type == -RAY_STR ||
+           (sym_ok && (v->type == RAY_SYM || v->type == -RAY_SYM));
 }
 
 /* A unary builtin applied by compiled code to `arg` (borrowed). */
@@ -5703,7 +6779,7 @@ static ray_t* vm_call_binary_raw(ray_t* fn_obj, ray_t* left, ray_t* right,
         result = (fn == ray_identical_fn || fn == (ray_binary_fn)ray_eq_fn || fn == (ray_binary_fn)ray_neq_fn)
                  ? fn(left, right) : ray_error("type", "%s: the generic null is not an argument; only identical, == and != take it", ray_fn_name(fn_obj));
     } else if (fn == ray_concat_fn && (left_rows == 1 || right_rows == 1) &&
-               vm_text_value(left) && vm_text_value(right) &&
+               vm_text_value(left, g_concat_fold_step) && vm_text_value(right, g_concat_fold_step) &&
                (left_rows == 1 || ray_is_atom(left)) && (right_rows == 1 || ray_is_atom(right))) {
         /* Query text concat: a column's cells joined row by row, as the
          * planner does for the query's own expressions.  Without row data
@@ -5732,6 +6808,29 @@ static ray_t* vm_call_binary(ray_t* fn_obj, ray_t* left, ray_t* right,
                              uint8_t left_rows, uint8_t right_rows, uint8_t* out_rows) {
     return ray_sig_note(ray_fn_name(fn_obj),
                         vm_call_binary_raw(fn_obj, left, right, left_rows, right_rows, out_rows));
+}
+
+/* A query's concat of three or more operands in compiled code, joined left
+ * to right with the binary step (#1592); takes fn_args[0..n-1].  Out of line,
+ * so the dispatch loop does not carry it. */
+static __attribute__((noinline)) ray_t* vm_concat_fold(ray_t* fn_obj, ray_t** fn_args, int32_t n,
+                                                     uint64_t args_bits, uint8_t* rows_out) {
+    ray_t* acc = fn_args[0];
+    uint8_t acc_rows = (uint8_t)(args_bits & 1);
+    fn_args[0] = NULL;
+    for (int32_t i = 1; i < n; i++) {
+        uint8_t step_rows = 0;
+        ray_t* next = fn_args[i];
+        fn_args[i] = NULL;
+        if (!acc || RAY_IS_ERR(acc)) { ray_release(next); continue; }
+        g_concat_fold_step = true;
+        acc = vm_call_binary(fn_obj, acc, next, acc_rows,
+                             (uint8_t)((args_bits >> i) & 1), &step_rows);
+        g_concat_fold_step = false;
+        acc_rows = step_rows ? 1 : 0;
+    }
+    *rows_out = acc_rows;
+    return acc;
 }
 
 /* The calls above, timed by the call profiler under the running lambda
@@ -5770,6 +6869,25 @@ ray_t* vm_prof_eval(ray_t* ast, ray_t* self, int32_t ip) {
     return result;
 }
 
+/* The executor's retain and release, inlined into its dispatch loop: the
+ * out-of-line pair in cow.c cost a call on every load, pop and call of a
+ * compiled body.  They are the steps ray_retain / ray_release take
+ * (mem/cow.h), the DEBUG stale-block checks included.  Not in an unoptimized
+ * build: there each copy keeps its own stack slots, and the executor's frame
+ * grew from 80 KB to 128 KB (clang, ASan), more than a small thread has. */
+#ifdef __OPTIMIZE__
+#define ray_retain(v)  ray_retain_inline(v)
+#define ray_release(v) ray_release_inline(v)
+#endif
+
+/* The exec state of a compiled call returns to where it came from: the
+ * VM's own area (vm_block NULL) is marked free again, a heap block is
+ * freed. */
+static inline void vm_exec_put(ray_t* vm_block) {
+    if (vm_block) ray_free(vm_block);
+    else __VM->exec_busy = false;
+}
+
 /* `row_args` bit i: parameter i is derived from the rows of the active
  * query.  The flag rides on vm.rows beside every stack slot: loads and
  * stores copy it, a builtin the planner lowers row by row keeps it,
@@ -5781,6 +6899,96 @@ ray_t* vm_prof_eval(ray_t* ast, ray_t* self, int32_t ip) {
  * code in an unrelated object grew or shrank.  How much depends on the
  * machine: on one box an 896-byte shift cost 5-10% on VM-bound loops; a
  * second measurement saw under 2% on the same loops and 4-6% on others. */
+/* What vm_call_not_callable answers: the value, and whether it carries the
+ * query's rows.  Two registers, no memory. */
+typedef struct { ray_t* val; uint8_t rows; } vm_head_call_t;
+
+static __attribute__((noinline, cold)) vm_head_call_t vm_call_not_callable(ray_t* head, ray_t* fn, int32_t ip,
+                                                                          ray_t** args, const uint8_t* rows,
+                                                                          int32_t n) {
+    bool out_rows = false;
+    ray_t* b = vm_head_builtin(fn, ip);
+    if (!b) {
+        for (int32_t i = 0; i < n; i++) ray_release(args[i]);
+        return (vm_head_call_t){ vm_head_not_callable(head, fn, ip), 0 };
+    }
+    ray_t* r = NULL;
+    uint8_t any = 0;
+    for (int32_t i = 0; i < n; i++) any = vrows_join(any, rows[i]);
+    /* the arms of the general call (op_callf_n), counts included */
+    if (fn_is_restricted(b)) {
+        for (int32_t i = 0; i < n; i++) ray_release(args[i]);
+        r = ray_error("access", "restricted");
+    } else if (b->type == RAY_UNARY && n == 2 &&
+               unary_binary_overload((ray_unary_fn)(uintptr_t)b->i64)) {
+        ray_binary_fn binary = unary_binary_overload((ray_unary_fn)(uintptr_t)b->i64);
+        for (int32_t i = 0; i < 2; i++) {
+            if (args[i] && ray_is_lazy(args[i])) {
+                args[i] = ray_lazy_materialize(args[i]);   /* consumes the argument */
+                if (!args[i] || RAY_IS_ERR(args[i])) {
+                    r = args[i] ? args[i] : ray_error("type", "call: an argument answered no value");
+                    ray_release(args[1 - i]);
+                    ray_release(b);
+                    return (vm_head_call_t){ r, 0 };
+                }
+            }
+        }
+        r = (is_collection(args[0]) || is_collection(args[1]))
+            ? minmax_map(binary, args[0], args[1]) : binary(args[0], args[1]);
+        ray_release(args[0]);
+        ray_release(args[1]);
+    } else if ((b->type == RAY_UNARY && n != 1) ||
+               (b->type == RAY_BINARY && n != 2 &&
+                !(n > 2 && (ray_binary_fn)(uintptr_t)b->i64 == (ray_binary_fn)ray_concat_fn &&
+                  ray_active_query_table()))) {
+        for (int32_t i = 0; i < n; i++) ray_release(args[i]);
+        r = ray_sig_arity(ray_fn_name(b), b->type == RAY_UNARY ? "1" : "2", n);
+    } else if (b->type == RAY_BINARY && n > 2) {
+        /* a query's concat of several operands, left to right (#1592) */
+        uint8_t acc_rows = rows[0] == 1;
+        r = args[0];
+        for (int32_t i = 1; i < n; i++) {
+            uint8_t step_rows = 0;
+            if (!r || RAY_IS_ERR(r)) { ray_release(args[i]); continue; }
+            r = vm_call_binary(b, r, args[i], acc_rows, rows[i] == 1, &step_rows);
+            acc_rows = step_rows ? 1 : 0;
+        }
+        out_rows = acc_rows == 1;
+    } else if (b->type == RAY_BINARY && n == 2) {
+        uint8_t out = 0;
+        r = vm_call_binary(b, args[0], args[1], rows[0], rows[1], &out);   /* consumes both */
+        out_rows = out == 1;
+    } else if (b->type == RAY_UNARY && n == 1) {
+        ray_t* a = args[0];
+        if (!(b->attrs & RAY_FN_LAZY_AWARE) && a && ray_is_lazy(a)) {
+            a = ray_lazy_materialize(a);   /* consumes the argument */
+            if (!a || RAY_IS_ERR(a)) { ray_release(b); return (vm_head_call_t){ a ? a : ray_error("type", "lambda: a lazy argument answered no value"), 0 }; }
+        }
+        uint8_t ar[1] = { rows[0] };
+        r = (b->attrs & RAY_FN_ROWWISE) ? rowwise_apply(RAY_UNARY, (void*)(uintptr_t)b->i64, &a, ar, 1) : NULL;
+        bool done = r != NULL;
+        if (!r && rows[0] == 1 && vm_fn_is_edge(b->i64))
+            r = ray_query_edge_value((void*)(uintptr_t)b->i64, a, rows[0]);
+        if (!r) r = vm_apply_unary(b, a);
+        ray_release(a);
+        out_rows = done || (rows[0] && vm_fn_rowwise(b));
+    } else if (b->type == RAY_VARY) {
+        ray_t* own[64];
+        for (int32_t i = 0; i < n; i++) own[i] = args[i];
+        if (!(b->attrs & RAY_FN_LAZY_AWARE)) {
+            r = materialize_owned_args(own, n);   /* releases them all on error */
+            if (r) { ray_release(b); return (vm_head_call_t){ r, 0 }; }
+        }
+        r = (b->attrs & RAY_FN_ROWWISE) ? rowwise_apply(RAY_VARY, (void*)(uintptr_t)b->i64, own, rows, n) : NULL;
+        bool done = r != NULL;
+        if (!r) r = ((ray_vary_fn)(uintptr_t)b->i64)(own, n);
+        for (int32_t i = 0; i < n; i++) ray_release(own[i]);
+        out_rows = done || (any && vm_fn_rowwise(b));
+    }
+    ray_release(b);
+    return (vm_head_call_t){ r, out_rows };
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((aligned(4096)))
 #endif
@@ -5825,6 +7033,13 @@ static ray_t* vm_exec_rows(ray_t* lambda, ray_t** call_args, int64_t argc,
         [OP_PATHGET]       = &&op_pathget,
         [OP_JMPFV]         = &&op_jmpfv,
         [OP_IFTREE]        = &&op_iftree,
+        [OP_RESOLVEH]      = &&op_resolveh,
+        [OP_LOADB]         = &&op_loadb,
+        [OP_LOADB_W]       = &&op_loadb_w,
+        [OP_SYMHEAD]       = &&op_symhead,
+        [OP_CLEARENV]      = &&op_clearenv,
+        [OP_LOADENVC]      = &&op_loadenvc,
+        [OP_PATHGETB]      = &&op_pathgetb,
     };
 
     /* Arity check before allocating VM state */
@@ -5842,7 +7057,7 @@ static ray_t* vm_exec_rows(ray_t* lambda, ray_t** call_args, int64_t argc,
      * lambda back (map, fold, a sort key...) re-enters here on the C stack,
      * a frame per level with no count of its own: a body recursing through
      * one stops at the thread's stack reserve, as the evaluator does. */
-    if (RAY_UNLIKELY(ray_stack_short()))
+    if (RAY_UNLIKELY(ray_stack_short() || __VM->eval_depth >= EVAL_REFUSED))
         return ray_error("limit", "stack overflow");
 
     /* Scope-stack baseline: OP_SCOPE_BEGIN windows that error out before
@@ -5850,9 +7065,25 @@ static ray_t* vm_exec_rows(ray_t* lambda, ray_t** call_args, int64_t argc,
      * paths unwind back to this depth. */
     int32_t scope_base = ray_env_scope_depth();
 
-    ray_t *vm_block = ray_alloc(sizeof(ray_exec_t));
-    if (!vm_block || RAY_IS_ERR(vm_block)) return ray_error("oom", NULL);
-    ray_exec_t *vmp = (ray_exec_t *)ray_data(vm_block);
+    /* The outermost compiled call on this thread runs in the VM's own exec
+     * area, allocated on first use and freed with the VM, so a builtin that
+     * calls a lambda per element (map, fold, a sort key) allocates and
+     * frees no ~26 KB block per call.  A call nested through a builtin
+     * while the area is in use takes a heap block. */
+    ray_t *vm_block = NULL;
+    ray_exec_t *vmp;
+    if (RAY_LIKELY(!__VM->exec_busy)) {
+        if (RAY_UNLIKELY(!__VM->exec_area)) {
+            __VM->exec_area = ray_sys_alloc(sizeof(ray_exec_t));
+            if (!__VM->exec_area) return ray_error("oom", NULL);
+        }
+        vmp = (ray_exec_t *)__VM->exec_area;
+        __VM->exec_busy = true;
+    } else {
+        vm_block = ray_alloc(sizeof(ray_exec_t));
+        if (!vm_block || RAY_IS_ERR(vm_block)) return ray_error("oom", NULL);
+        vmp = (ray_exec_t *)ray_data(vm_block);
+    }
     /* Only the header needs clearing: every stack, return and trap slot is
      * written before it is read, and the locals are set below.  Zeroing
      * the whole block cost more than a small call's body. */
@@ -5884,6 +7115,9 @@ static ray_t* vm_exec_rows(ray_t* lambda, ray_t** call_args, int64_t argc,
     ray_t **cpool = (ray_t **)ray_data(LAMBDA_CONSTS(lambda));
     int32_t ip = 0;
     ray_t *vm_err_obj = NULL;
+    uint8_t cf_n = 0;     /* the general call's argument count (op_callf_n) */
+    int32_t cf_at = 0;    /* and the offset of the call opcode it serves */
+    int32_t c1_at = 0;    /* the offset of the OP_CALL1 or OP_CALL1R running */
 
 #define DISPATCH() goto *dispatch[code[ip++]]
 #define PUSH(v)    do { if (vm.sp >= VM_STACK_SIZE) goto vm_error_limit; vm.rows[vm.sp] = 0; vm.ps[vm.sp++] = (v); } while(0)
@@ -6000,6 +7234,50 @@ op_resolve_w: {
     DISPATCH();
 }
 
+op_resolveh: {
+    uint16_t idx = (uint16_t)((code[ip] << 8) | code[ip + 1]);
+    ip += 2;
+    ray_t *name_obj = cpool[idx];
+    uint8_t val_rows = 0;
+    ray_t *val = ray_env_resolve_compiled(name_obj->i64, &val_rows);
+    if (!val) val = ray_env_query_only_head(name_obj->i64);
+    if (!val) { vm_err_obj = undefined_name_error(name_obj->i64); goto vm_error; }
+    if (RAY_IS_ERR(val)) { vm_err_obj = val; goto vm_error; }
+    PUSHR(val, val_rows);
+    DISPATCH();
+}
+
+/* OP_LOADB / OP_LOADB_W: the site's stamp against g_builtin_epoch, then
+ * the builtin baked into the site; vm_baked_head when the epoch moved. */
+#define VM_LOADB(SITE_OBJ) {                                                \
+    int64_t *site = (int64_t *)(SITE_OBJ)->data;   /* never a slice */      \
+    if (RAY_UNLIKELY(__atomic_load_n(&site[0], __ATOMIC_RELAXED) !=         \
+                     (int64_t)atomic_load_explicit(&g_builtin_epoch,        \
+                                                   memory_order_relaxed))) {\
+        uint8_t val_rows = 0;                                               \
+        ray_t *val = vm_baked_head(site, &val_rows);                        \
+        if (RAY_IS_ERR(val)) { vm_err_obj = val; goto vm_error; }           \
+        PUSHR(val, val_rows);                                               \
+        DISPATCH();                                                         \
+    }                                                                       \
+    ray_t *val = (ray_t *)(uintptr_t)site[1];                               \
+    ray_retain(val);                                                        \
+    PUSH(val);                                                              \
+    DISPATCH();                                                             \
+}
+
+op_loadb: {
+    uint8_t idx = code[ip++];
+    VM_LOADB(cpool[idx])
+}
+
+op_loadb_w: {
+    uint16_t idx = (uint16_t)((code[ip] << 8) | code[ip + 1]);
+    ip += 2;
+    VM_LOADB(cpool[idx])
+}
+#undef VM_LOADB
+
 op_storeglobal: {
     uint8_t idx = code[ip++];
     ray_t *name_obj = cpool[idx];
@@ -6101,10 +7379,38 @@ op_iftree: {
     ray_t *before[256];
     int64_t nsync = syms->len < 256 ? syms->len : 256;
     for (int64_t i = 0; i < nsync; i++) before[i] = LOCAL(i);
-    ray_env_scope_sync((const int64_t*)ray_data(syms), (int32_t)syms->len, &vm.ps[vm.fp]);
+    ray_t *serr = ray_env_scope_sync((const int64_t*)ray_data(syms), (int32_t)syms->len, &vm.ps[vm.fp]);
+    if (RAY_UNLIKELY(serr != NULL)) { vm_err_obj = vm_window_sync_failed(serr, res); goto vm_error; }
     for (int64_t i = 0; i < nsync; i++) if (LOCAL(i) != before[i]) LROWS(i) = 2;
     PUSHR(res, 0);
     ip += offset;
+    DISPATCH();
+}
+
+op_symhead: {
+    if (RAY_LIKELY(!PEEK() || PEEK()->type != -RAY_SYM)) { ip += 6; DISPATCH(); }
+    /* out of line: the call replaces the head on the stack */
+    ray_t *err = vm_symhead_call(code + ip, cpool, &vm.ps[vm.fp], &vm.rows[vm.fp], vm.fn,
+                                 ip - 1, &vm.ps[vm.sp - 1], &vm.rows[vm.sp - 1]);
+    if (RAY_UNLIKELY(err != NULL)) { vm.sp--; vm_err_obj = err; goto vm_error; }
+    ip += 6 + (int16_t)((code[ip + 4] << 8) | code[ip + 5]);
+    DISPATCH();
+}
+
+op_clearenv: {
+    vm_clear_slots(&vm.ps[vm.fp + code[ip]], code[ip + 1]);
+    ip += 2;
+    DISPATCH();
+}
+
+op_loadenvc: {
+    uint16_t idx = (uint16_t)((code[ip] << 8) | code[ip + 1]);
+    ip += 2;
+    if (vm.sp >= VM_STACK_SIZE) goto vm_error_limit;
+    ray_t *err = vm_load_shadowed(cpool[idx], &vm.ps[vm.fp], &vm.rows[vm.fp],
+                                  &vm.ps[vm.sp], &vm.rows[vm.sp]);
+    if (RAY_UNLIKELY(err != NULL)) { vm_err_obj = err; goto vm_error; }
+    vm.sp++;
     DISPATCH();
 }
 
@@ -6133,7 +7439,9 @@ op_jmpf: {
  * the handler's first test, so the hot handler keeps its own registers. */
 #define VM_CALL1(APPLY) {                                                   \
     ray_t *arg = POP();                                                     \
-    uint8_t arg_rows = POPPED_ROWS();                                       \
+    /* an array of one: rowwise_apply reads one flag per argument */        \
+    uint8_t arg_rows_v[1] = { POPPED_ROWS() };                              \
+    uint8_t arg_rows = arg_rows_v[0];                                       \
     ray_t *fn_obj = POP();                                                  \
     if (RAY_UNLIKELY(fn_is_restricted(fn_obj))) {                           \
         ray_release(arg);                                                   \
@@ -6155,7 +7463,7 @@ op_jmpf: {
     ray_t *result = RAY_UNLIKELY(fn_obj->type == RAY_UNARY &&               \
                                  (fn_obj->attrs & RAY_FN_ROWWISE))          \
         ? rowwise_apply(RAY_UNARY, (void*)(uintptr_t)fn_obj->i64, &arg,     \
-                        &arg_rows, 1) : NULL;   /* per row in a query */    \
+                        arg_rows_v, 1) : NULL;   /* per row in a query */    \
     bool rowwise_done = result != NULL;                                     \
     if (!result && arg_rows == 1 && fn_obj->type == RAY_UNARY &&            \
         vm_fn_is_edge(fn_obj->i64))   /* first / last (#1673) */            \
@@ -6237,8 +7545,20 @@ op_call1r:
     if (RAY_UNLIKELY(!vm.ps[vm.sp - 2] || vm.ps[vm.sp - 2]->type != RAY_UNARY ||
                      RAY_IS_NULL(vm.ps[vm.sp - 1])))
         goto op_callf;
+    c1_at = ip - 1;
     ip++;
+    goto op_call1_run;
 op_call1:
+    c1_at = ip - 1;
+op_call1_run:
+    /* The head was a unary builtin when the body compiled (OP_LOADB, or a
+     * closure's OP_CALL1R); a name rebound since then to anything else
+     * takes the general call. */
+    if (RAY_UNLIKELY(vm.ps[vm.sp - 2]->type != RAY_UNARY)) { cf_n = 1; cf_at = ip - 1; goto op_callf_n; }
+    /* eval reached through a name (#2785): the general call, which opens
+     * the window the call site recorded */
+    if (RAY_UNLIKELY((void*)(uintptr_t)vm.ps[vm.sp - 2]->i64 == (void*)ray_eval_builtin_fn) &&
+        ray_bc_window(LAMBDA_BC(vm.fn), c1_at) >= 0) { cf_n = 1; cf_at = c1_at; goto op_callf_n; }
     if (RAY_UNLIKELY(ray_callprof_on())) goto op_call1_prof;
     VM_CALL1(vm_apply_unary(fn_obj, arg))
 
@@ -6252,7 +7572,60 @@ op_call2r:
     VM_CALL2(vm_call_binary(fn_obj, left, right, left_rows, right_rows, &result_rows))
 
 op_call2:
+    if (RAY_UNLIKELY(vm.ps[vm.sp - 3]->type != RAY_BINARY)) { cf_n = 2; cf_at = ip - 1; goto op_callf_n; }
     if (RAY_UNLIKELY(ray_callprof_on())) goto op_call2_prof;
+    {
+        /* A baked + - * < > == on two plain, non-null I64 atoms is computed
+         * here, without the builtin's dispatch.  The exact function pointer
+         * is tested, so a rebound name takes the general call.  An operand
+         * carrying a query's rows (a column's first in a helper the query
+         * calls) takes the general call too: the result keeps the rows
+         * there, and a row-wise builtin after it (format) renders row by
+         * row.  + - * write the result into the left operand when this
+         * stack slot holds its only reference: nothing else can see the
+         * atom, and its block is reused instead of a new one.  Not while
+         * counts are atomic (pool workers and the thread dispatching to
+         * them): workers count a shared atom, a global say, at the same
+         * time, and a plain read of its count would race their updates. */
+        ray_t *r_ = vm.ps[vm.sp - 1], *l_ = vm.ps[vm.sp - 2], *f_ = vm.ps[vm.sp - 3];
+        if ((uintptr_t)l_ > 31 && (uintptr_t)r_ > 31 && !RAY_IS_NULL(l_) && !RAY_IS_NULL(r_) &&
+            l_->type == -RAY_I64 && r_->type == -RAY_I64 && !(l_->attrs | r_->attrs) &&
+            l_->i64 != NULL_I64 && r_->i64 != NULL_I64 &&
+            !(vm.rows[vm.sp - 1] | vm.rows[vm.sp - 2]) && !(f_->attrs & RAY_FN_RESTRICTED)) {
+            ray_binary_fn bf_ = (ray_binary_fn)(uintptr_t)f_->i64;
+            /* uint64 wrap, as ray_add_fn / ray_sub_fn / ray_mul_fn compute it */
+            uint64_t a_ = (uint64_t)l_->i64, b_ = (uint64_t)r_->i64;
+            int kind_ = 0;   /* 1: an I64 result, 2: a BOOL result */
+            int64_t v_ = 0;
+            if      (bf_ == ray_add_fn) { kind_ = 1; v_ = (int64_t)(a_ + b_); }
+            else if (bf_ == ray_sub_fn) { kind_ = 1; v_ = (int64_t)(a_ - b_); }
+            else if (bf_ == ray_mul_fn) { kind_ = 1; v_ = (int64_t)(a_ * b_); }
+            else if (bf_ == ray_lt_fn)  { kind_ = 2; v_ = l_->i64 < r_->i64; }
+            else if (bf_ == ray_gt_fn)  { kind_ = 2; v_ = l_->i64 > r_->i64; }
+            else if (bf_ == (ray_binary_fn)ray_eq_fn) { kind_ = 2; v_ = l_->i64 == r_->i64; }
+            if (kind_) {
+                ray_t *res_;
+                if (kind_ == 1 && !ray_rc_sync && l_->rc == 1) {
+                    l_->i64 = v_;
+                    res_ = l_;
+                    ray_release(r_);
+                } else {
+                    res_ = kind_ == 1 ? make_i64(v_) : make_bool((uint8_t)v_);
+                    if (!res_ || RAY_IS_ERR(res_)) {
+                        if (res_) ray_error_free(res_);
+                        goto op_call2_slow;
+                    }
+                    ray_release(l_);
+                    ray_release(r_);
+                }
+                ray_release(f_);
+                vm.sp -= 3;
+                PUSH(res_);
+                DISPATCH();
+            }
+        }
+    }
+op_call2_slow:
     VM_CALL2(vm_call_binary(fn_obj, left, right, left_rows, right_rows, &result_rows))
 
 op_callnr: {
@@ -6264,6 +7637,7 @@ op_callnr: {
 }
 
 op_calln:
+    if (RAY_UNLIKELY(code[ip] > 64 || vm.ps[vm.sp - 1 - code[ip]]->type != RAY_VARY)) goto op_callf;
     if (RAY_UNLIKELY(ray_callprof_on())) goto op_calln_prof;
     VM_CALLN(fn(fn_args, n))
 
@@ -6285,8 +7659,40 @@ op_pathget: {
     DISPATCH();
 }
 
-op_callf: {
-    uint8_t n = code[ip++];
+op_pathgetb: {
+    uint16_t pidx = (uint16_t)((code[ip] << 8) | code[ip + 1]);
+    ip += 2;
+    ray_t *spec = cpool[pidx];
+    const int64_t *sp = (const int64_t *)ray_data(spec);
+    int ns = (int)spec->len - 2;
+    ray_t *bv[PATHGETB_MAX];
+    int64_t bi[PATHGETB_MAX];
+    int nb = 0;
+    for (int k = ns - 1; k >= 0; k--) bv[k] = POP();
+    for (int k = 0; k < ns; k++)   /* an unbound slot: no binding */
+        if (bv[k]) { bi[nb] = sp[2 + k]; bv[nb] = bv[k]; nb++; }
+    ray_t *ph = sp[1] ? POP() : NULL;
+    uint8_t prows = 0;   /* the head's row flag, as OP_RESOLVE pushes it */
+    /* no binding: no table is passed, none of which is read */
+    const int64_t *pbi = nb ? bi : NULL;
+    ray_t *pv = sp[1] ? ray_env_path_get_bound(ph, sp[0], pbi, bv, nb)
+                      : ray_env_resolve_bound(sp[0], &prows, pbi, bv, nb);
+    if (ph) ray_release(ph);
+    for (int k = 0; k < nb; k++) ray_release(bv[k]);
+    if (RAY_UNLIKELY(!pv)) {
+        vm_err_obj = undefined_name_error(sp[0]);
+        goto vm_error;
+    }
+    if (RAY_IS_ERR(pv)) { vm_err_obj = pv; goto vm_error; }
+    PUSHR(pv, prows);
+    DISPATCH();
+}
+
+op_callf:
+    cf_n = code[ip++];
+    cf_at = ip - 2;
+op_callf_n: {
+    uint8_t n = cf_n;
     if (n > 64) goto vm_error;
     ray_t *fn_args[64];
     uint8_t arg_rows[64];
@@ -6368,6 +7774,21 @@ op_callf: {
         bool rowwise_done = false;   /* an element-wise builtin applied per row (#1594) */
         int32_t prof_frame = -1;
         if (RAY_UNLIKELY(ray_callprof_on())) prof_frame = ray_callprof_enter_vm(vm.fn, ip - 1);
+        /* eval or resolve reached through a name (#2785): the window of
+         * this frame's locals the call site recorded, as eval by its own
+         * name opens (OP_SCOPE_EVAL) */
+        ray_t *cwin = RAY_UNLIKELY(vm_fn_reads_names(fn_obj)) ? vm_call_window(vm.fn, cf_at, cpool) : NULL;
+        if (RAY_UNLIKELY(cwin != NULL)) {
+            if (ray_env_scope_bind((const int64_t*)ray_data(cwin), (int32_t)cwin->len,
+                                   &vm.ps[vm.fp], &vm.rows[vm.fp], vm.fn) != RAY_OK) {
+                for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]);
+                ray_release(fn_obj);
+                goto vm_error_limit;
+            }
+            /* not marked as an eval window: what lies below stays visible
+             * to the text, as it was with no window, so a lambda made in a
+             * form still reads that form's locals (#2785) */
+        }
         switch (fn_obj->type) {
         case RAY_UNARY:
             if (fn_is_restricted(fn_obj)) { for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]); result = ray_error("access", "restricted"); break; }
@@ -6432,19 +7853,8 @@ unary_done:
                 /* A query's concat takes several operands: compiled code
                  * joins them left to right with the binary step, as the
                  * interpreter does (#1592). */
-                ray_t* acc = fn_args[0];
-                uint8_t acc_rows = (uint8_t)(args_bits & 1);
-                fn_args[0] = NULL;
-                for (int32_t i = 1; i < n; i++) {
-                    uint8_t step_rows = 0;
-                    ray_t* next = fn_args[i];
-                    fn_args[i] = NULL;
-                    if (!acc || RAY_IS_ERR(acc)) { ray_release(next); continue; }
-                    acc = vm_call_binary(fn_obj, acc, next, acc_rows,
-                                         (uint8_t)((args_bits >> i) & 1), &step_rows);
-                    acc_rows = step_rows ? 1 : 0;
-                }
-                result = acc;
+                uint8_t acc_rows = 0;
+                result = vm_concat_fold(fn_obj, fn_args, n, args_bits, &acc_rows);
                 lambda_rows = acc_rows;
                 break;
             }
@@ -6494,12 +7904,29 @@ unary_done:
             for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]);
             break;
         }
-        default:
-            for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]);
-            result = head_not_callable_error(fn_obj->type);
+        default: {
+            /* no function: the builtin a column's name hides, or the error */
+            vm_head_call_t hc = vm_call_not_callable(fn_obj, vm.fn, cf_at, fn_args, arg_rows, n);
+            result = hc.val;
+            rowwise_done = hc.rows;
             break;
         }
+        }
         if (RAY_UNLIKELY(prof_frame >= 0)) ray_callprof_exit(prof_frame);
+        if (RAY_UNLIKELY(cwin != NULL)) {
+            /* the window's names synced back into the slots, as
+             * OP_SCOPE_END does */
+            ray_t *before[256];
+            int64_t nsync = cwin->len < 256 ? cwin->len : 256;
+            for (int64_t i = 0; i < nsync; i++) before[i] = LOCAL(i);
+            ray_t *serr = ray_env_scope_sync((const int64_t*)ray_data(cwin), (int32_t)cwin->len, &vm.ps[vm.fp]);
+            if (RAY_UNLIKELY(serr != NULL)) {
+                if (result && !RAY_IS_ERR(result)) ray_release(result);
+                else if (result) ray_error_free(result);
+                result = serr;
+            }
+            for (int64_t i = 0; i < nsync; i++) if (LOCAL(i) != before[i]) LROWS(i) = 2;
+        }
         uint8_t result_rows = rowwise_done ? 1
             : fn_obj->type == RAY_LAMBDA ? vrows_from(lambda_rows)
             : fn_obj->type == RAY_BINARY ? (uint8_t)(lambda_rows == 1)
@@ -6604,7 +8031,7 @@ op_ret: {
         ray_release(vm.fn);
         __VM->lambda_depth--;
 #undef vm
-        ray_free(vm_block);
+        vm_exec_put(vm_block);
         return result;  /* caller owns the POP'd reference */
 #define vm (*vmp)
     }
@@ -6642,6 +8069,16 @@ op_trap: {
 }
 
 op_trap_end: {
+    /* The body's value runs under the trap when it is lazy, as
+     * ray_try_finish runs it (#2053). */
+    if (RAY_UNLIKELY((uintptr_t)PEEK() > 31 && PEEK()->type == RAY_LAZY)) {
+        ray_t* lazy = POP();
+        uint8_t lazy_rows = POPPED_ROWS();
+        ray_t* v = ray_lazy_materialize(lazy);   /* consumes the handle */
+        if (!v) v = ray_error("oom", NULL);
+        if (RAY_IS_ERR(v)) { vm_err_obj = v; goto vm_error; }
+        PUSHR(v, lazy_rows);
+    }
     if (vm.tp > 0) {
         vm.tp--;
         ray_release(vm.ts[vm.tp].fn);
@@ -6698,7 +8135,7 @@ op_bindcaps: {
         if (!val) continue;
         ray_retain(val);
         LOCAL(slot) = val;
-        LROWS(slot) = live ? ((uint8_t*)ray_data(flags))[at] : 0;
+        LROWS(slot) = live ? ((uint8_t*)ray_data(flags))[at] & (uint8_t)~RAY_CAP_COLUMN : 0;
     }
     DISPATCH();
 }
@@ -6781,6 +8218,7 @@ op_mkclosure: {
             vm_err_obj = cerr ? cerr : ray_error("oom", NULL);
             goto vm_error;
         }
+        ray_closure_note();
     } else { ray_release(keys); ray_release(vals); }
     if (any_flag) { LAMBDA_CAPROWS(lam) = flags; LAMBDA_CAPQ(lam) = ray_env_query_serial(); }
     else ray_release(flags);
@@ -6842,6 +8280,18 @@ op_scope_begin: {
      * OP_CALLD that follows can resolve them via the tree walker. */
     bool eval_window = code[ip - 1] == OP_SCOPE_EVAL;
     ray_t *syms = POP();
+    /* a narrow window (compile.c window_plan, #2757): only the locals the
+     * text names are bound; the frame keeps the whole window's names, so a
+     * builtin that reaches a name given at run time binds the rest from the
+     * slots when it runs (ray_env_widen_windows) */
+    const int64_t *full = NULL;
+    if (RAY_UNLIKELY(syms->type == RAY_LIST)) {
+        ray_t *plan = syms;
+        syms = ((ray_t**)ray_data(plan))[0];
+        full = (const int64_t*)ray_data(((ray_t**)ray_data(plan))[1]);   /* not-a-table */
+        ray_retain(syms);
+        ray_release(plan);   /* the code's constant: the names stay alive */
+    }
     /* The locals' row provenance travels with the bindings, so the tree
      * walker inside the window sees it as it sees any local's. */
     ray_err_t err = ray_env_scope_bind((const int64_t*)ray_data(syms),
@@ -6849,6 +8299,7 @@ op_scope_begin: {
                                        &vm.ps[vm.fp], &vm.rows[vm.fp], vm.fn);
     ray_release(syms);
     if (err != RAY_OK) goto vm_error_limit;
+    if (full) ray_env_window_link(full);
     /* An eval window serves the evaluated text: a lambda that text calls
      * resolves its free names past it (ray_env_resolve_compiled). */
     if (eval_window) ray_env_mark_eval_window();
@@ -6867,8 +8318,9 @@ op_scope_end: {
     ray_t *before[256];   /* a frame has at most 256 slots (compile.c add_local) */
     int64_t nsync = syms->len < 256 ? syms->len : 256;
     for (int64_t i = 0; i < nsync; i++) before[i] = LOCAL(i);
-    ray_env_scope_sync((const int64_t*)ray_data(syms),
-                       (int32_t)syms->len, &vm.ps[vm.fp]);
+    ray_t *serr = ray_env_scope_sync((const int64_t*)ray_data(syms),
+                                     (int32_t)syms->len, &vm.ps[vm.fp]);
+    if (RAY_UNLIKELY(serr != NULL)) { ray_release(syms); vm_err_obj = serr; goto vm_error; }
     for (int64_t i = 0; i < nsync; i++) if (LOCAL(i) != before[i]) LROWS(i) = 2;
     ray_release(syms);
     DISPATCH();
@@ -6921,8 +8373,7 @@ vm_error_cleanup: {
             vm.tp--;
             ray_release(vm.ts[vm.tp].fn);
         }
-        while (ray_env_scope_depth() > scope_base)
-            ray_env_pop_scope();
+        ray_env_unwind_return(&vm.ps[vm.fp], scope_base);
         PUSHR(rv, 0);
         goto op_ret;
     }
@@ -7029,7 +8480,7 @@ vm_error_cleanup: {
         ray_release(vm.ts[i].fn);
     __VM->lambda_depth--;
 #undef vm
-    ray_free(vm_block);
+    vm_exec_put(vm_block);
     if (vm_err_obj)
         return vm_err_obj;
     if (vm_err_detail)
@@ -7047,6 +8498,8 @@ vm_error_cleanup: {
 #undef LROWS
 #undef vm
 }
+#undef ray_retain
+#undef ray_release
 
 
 /* ray_enlist_fn, ray_dict_fn, ray_nil_fn, ray_where_fn, ray_group_indices_fn,
@@ -7109,8 +8562,35 @@ static ray_t* dict_get_or_create_subdict(ray_t* parent, ray_t* key,
     return parent;
 }
 
+/* A registration bit beside the RAY_FN_* attrs byte: the builtin is one the
+ * planner lowers row by row, its RAY_FNQ_ROWWISE flag (#2115).  The flag
+ * shares aux[15] with the end of a name of RAY_FN_NAME_INLINE bytes, so
+ * such a builtin's name is shorter. */
+#define RAY_REG_ROWWISE 0x100u
+/* The builtin's place in the planner's lowering tables (RAY_DAGB_* for a
+ * binary or variadic builtin, RAY_DAGU_* for a unary one), its
+ * RAY_FNQ_LOWER mark: a query lowers a head by the function its name
+ * holds (#2140).  Every lowered builtin is lowered row by row too. */
+#define RAY_REG_LOWER(i) ((uint32_t)(i) << 9)
+#define RAY_REG_LOWER_MASK (0x3fu << 9)
+/* With RAY_REG_LOWER(RAY_DAGU_*) on a variadic builtin: its place is in the
+ * unary table, its call of one argument lowered there (RAY_FNQ_LOWER_UNARY).
+ * The place and this bit sit 8 bits above their aux[15] marks, so one shift
+ * moves both. */
+#define RAY_REG_LOWER_UNARY 0x8000u
+_Static_assert((RAY_REG_LOWER_MASK >> 8) == RAY_FNQ_LOWER && (RAY_REG_LOWER_UNARY >> 8) == RAY_FNQ_LOWER_UNARY,
+               "a registration's lowering bits sit 8 bits above their aux[15] marks");
+static void reg_set_flags(const char* name, ray_t* obj, uint32_t attrs) {
+    if (!(attrs & RAY_REG_ROWWISE)) return;
+    reg_check(strlen(name) < RAY_FN_NAME_INLINE, name,
+              "a builtin lowered row by row needs a name shorter than the inline name");
+    obj->aux[15] |= RAY_FNQ_ROWWISE |
+                    (uint8_t)((attrs & (RAY_REG_LOWER_MASK | RAY_REG_LOWER_UNARY)) >> 8);
+}
+
 static void reg_bind(const char* name, ray_t* obj) {
     int64_t sym = ray_sym_intern(name, strlen(name));
+    if (obj->type >= RAY_UNARY && obj->type <= RAY_VARY) ray_fn_set_own_sym(obj, sym);
     if (name[0] == '.' && ray_sym_is_dotted(sym)) {
         const int64_t* segs;
         int nsegs = ray_sym_segs(sym, &segs);
@@ -7181,83 +8661,98 @@ static void reg_bind(const char* name, ray_t* obj) {
         return;
     }
     reg_check(ray_env_bind(sym, obj) == RAY_OK, name, "binding failed");
+    if (obj->type >= RAY_UNARY && obj->type <= RAY_VARY && (obj->aux[15] & RAY_FNQ_LOWER))
+        ray_query_lowered_own(obj, sym);
+    else
+        ray_query_named_own(obj, sym);
+#ifdef DEBUG
+    /* the flag is the planner's rule for the name that now holds it */
+    assert(ray_fn_query_rowwise(obj) == (obj->type >= RAY_UNARY && obj->type <= RAY_VARY &&
+                                         ray_query_rowwise_at_registration(sym)) &&
+           "RAY_REG_ROWWISE differs from the planner's rule");
+#endif
 }
 
-static void register_binary(const char* name, uint8_t attrs, ray_binary_fn fn) {
-    ray_t* obj = ray_fn_binary(name, attrs, fn);
+static void register_binary(const char* name, uint32_t attrs, ray_binary_fn fn) {
+    ray_t* obj = ray_fn_binary(name, (uint8_t)attrs, fn);   /* registered: reg_bind names it */
+    reg_set_flags(name, obj, attrs);
     reg_bind(name, obj);
     ray_release(obj);
 }
 
 /* Register binary with a DAG opcode for vectorized execution */
-static void register_binary_op(const char* name, uint8_t attrs, ray_binary_fn fn, uint16_t opcode) {
-    ray_t* obj = ray_fn_binary(name, attrs, fn);
+static void register_binary_op(const char* name, uint32_t attrs, ray_binary_fn fn, uint16_t opcode) {
+    ray_t* obj = ray_fn_binary(name, (uint8_t)attrs, fn);   /* registered: reg_bind names it */
     RAY_FN_SET_OPCODE(obj, opcode);
+    reg_set_flags(name, obj, attrs);
     reg_bind(name, obj);
     ray_release(obj);
 }
 
-static void register_unary(const char* name, uint8_t attrs, ray_unary_fn fn) {
-    ray_t* obj = ray_fn_unary(name, attrs, fn);
+static void register_unary(const char* name, uint32_t attrs, ray_unary_fn fn) {
+    ray_t* obj = ray_fn_unary(name, (uint8_t)attrs, fn);   /* registered: reg_bind names it */
+    reg_set_flags(name, obj, attrs);
     reg_bind(name, obj);
     ray_release(obj);
 }
 
-static void register_unary_op(const char* name, uint8_t attrs, ray_unary_fn fn, uint16_t opcode) {
-    ray_t* obj = ray_fn_unary(name, attrs, fn);
+static void register_unary_op(const char* name, uint32_t attrs, ray_unary_fn fn, uint16_t opcode) {
+    ray_t* obj = ray_fn_unary(name, (uint8_t)attrs, fn);   /* registered: reg_bind names it */
     RAY_FN_SET_OPCODE(obj, opcode);
+    reg_set_flags(name, obj, attrs);
     reg_bind(name, obj);
     ray_release(obj);
 }
 
-static void register_vary(const char* name, uint8_t attrs, ray_vary_fn fn) {
-    ray_t* obj = ray_fn_vary(name, attrs, fn);
+static void register_vary(const char* name, uint32_t attrs, ray_vary_fn fn) {
+    ray_t* obj = ray_fn_vary(name, (uint8_t)attrs, fn);   /* registered: reg_bind names it */
+    reg_set_flags(name, obj, attrs);
     reg_bind(name, obj);
     ray_release(obj);
 }
 
 static void ray_register_builtins(void) {
-    register_binary_op("+",   RAY_FN_ATOMIC, ray_add_fn, OP_ADD);
-    register_binary_op("-",   RAY_FN_ATOMIC, ray_sub_fn, OP_SUB);
-    register_binary_op("*",   RAY_FN_ATOMIC, ray_mul_fn, OP_MUL);
-    register_binary_op("/",   RAY_FN_ATOMIC, ray_div_fn, OP_DIV);
-    register_binary_op("%",   RAY_FN_ATOMIC, ray_mod_fn, OP_MOD);
-    register_binary_op(">",   RAY_FN_ATOMIC, ray_gt_fn,  OP_GT);
-    register_binary_op("<",   RAY_FN_ATOMIC, ray_lt_fn,  OP_LT);
-    register_binary_op(">=",  RAY_FN_ATOMIC, ray_gte_fn,    OP_GE);
-    register_binary_op("<=",  RAY_FN_ATOMIC, ray_lte_fn,    OP_LE);
-    register_binary_op("==",  RAY_FN_ATOMIC, ray_eq_fn,  OP_EQ);
-    register_binary_op("!=",  RAY_FN_ATOMIC, ray_neq_fn,    OP_NE);
+    register_binary_op("+",   RAY_FN_ATOMIC | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_ADD), ray_add_fn, OP_ADD);
+    register_binary_op("-",   RAY_FN_ATOMIC | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_SUB), ray_sub_fn, OP_SUB);
+    register_binary_op("*",   RAY_FN_ATOMIC | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_MUL), ray_mul_fn, OP_MUL);
+    register_binary_op("/",   RAY_FN_ATOMIC | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_DIV), ray_div_fn, OP_DIV);
+    register_binary_op("%",   RAY_FN_ATOMIC | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_MOD), ray_mod_fn, OP_MOD);
+    register_binary_op(">",   RAY_FN_ATOMIC | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_GT), ray_gt_fn,  OP_GT);
+    register_binary_op("<",   RAY_FN_ATOMIC | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_LT), ray_lt_fn,  OP_LT);
+    register_binary_op(">=",  RAY_FN_ATOMIC | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_GE), ray_gte_fn,    OP_GE);
+    register_binary_op("<=",  RAY_FN_ATOMIC | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_LE), ray_lte_fn,    OP_LE);
+    register_binary_op("==",  RAY_FN_ATOMIC | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_EQ), ray_eq_fn,  OP_EQ);
+    register_binary_op("!=",  RAY_FN_ATOMIC | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_NE), ray_neq_fn,    OP_NE);
     /* Special-form so args are passed unevaluated and the kernel can
      * short-circuit on the first determining scalar (matches v1 and the
      * Lisp/Clojure convention). */
-    register_vary("and", RAY_FN_SPECIAL_FORM, ray_and_vary_fn);
-    register_vary("or",  RAY_FN_SPECIAL_FORM, ray_or_vary_fn);
-    register_unary_op("not",  RAY_FN_NONE,   ray_not_fn, OP_NOT);
-    register_unary_op("neg",  RAY_FN_ATOMIC, ray_neg_fn, OP_NEG);
-    register_unary("round",   RAY_FN_ATOMIC, ray_round_fn);
-    register_unary_op("floor", RAY_FN_ATOMIC, ray_floor_fn, OP_FLOOR);
-    register_unary_op("ceil",  RAY_FN_ATOMIC, ray_ceil_fn,  OP_CEIL);
-    register_unary_op("abs",   RAY_FN_ATOMIC, ray_abs_fn,  OP_ABS);
-    register_unary_op("sqrt",  RAY_FN_ATOMIC, ray_sqrt_fn, OP_SQRT);
-    register_unary_op("log",   RAY_FN_ATOMIC, ray_log_fn,  OP_LOG);
-    register_unary_op("exp",   RAY_FN_ATOMIC, ray_exp_fn,  OP_EXP);
-    register_unary_op("sin",        RAY_FN_NONE, ray_sin_fn,        OP_SIN);
-    register_unary_op("asin",       RAY_FN_NONE, ray_asin_fn,       OP_ASIN);
-    register_unary_op("cos",        RAY_FN_NONE, ray_cos_fn,        OP_COS);
-    register_unary_op("acos",       RAY_FN_NONE, ray_acos_fn,       OP_ACOS);
-    register_unary_op("tan",        RAY_FN_NONE, ray_tan_fn,        OP_TAN);
-    register_unary_op("atan",       RAY_FN_NONE, ray_atan_fn,       OP_ATAN);
-    register_unary_op("reciprocal", RAY_FN_NONE, ray_reciprocal_fn, OP_RECIPROCAL);
-    register_unary_op("signum",     RAY_FN_NONE, ray_signum_fn,     OP_SIGNUM);
-    register_binary_op("pow", RAY_FN_ATOMIC, ray_pow_fn, OP_POW);
+    register_vary("and", RAY_FN_SPECIAL_FORM | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_AND), ray_and_vary_fn);
+    register_vary("or",  RAY_FN_SPECIAL_FORM | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_OR), ray_or_vary_fn);
+    register_unary_op("not",  RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_NOT),   ray_not_fn, OP_NOT);
+    register_unary_op("neg",  RAY_FN_ATOMIC | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_NEG), ray_neg_fn, OP_NEG);
+    register_unary("round",   RAY_FN_ATOMIC | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_ROUND), ray_round_fn);
+    register_unary_op("floor", RAY_FN_ATOMIC | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_FLOOR), ray_floor_fn, OP_FLOOR);
+    register_unary_op("ceil",  RAY_FN_ATOMIC | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_CEIL), ray_ceil_fn,  OP_CEIL);
+    register_unary_op("abs",   RAY_FN_ATOMIC | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_ABS), ray_abs_fn,  OP_ABS);
+    register_unary_op("sqrt",  RAY_FN_ATOMIC | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_SQRT), ray_sqrt_fn, OP_SQRT);
+    register_unary_op("log",   RAY_FN_ATOMIC | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_LOG), ray_log_fn,  OP_LOG);
+    register_unary_op("exp",   RAY_FN_ATOMIC | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_EXP), ray_exp_fn,  OP_EXP);
+    register_unary_op("sin",        RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_SIN), ray_sin_fn,        OP_SIN);
+    register_unary_op("asin",       RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_ASIN), ray_asin_fn,       OP_ASIN);
+    register_unary_op("cos",        RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_COS), ray_cos_fn,        OP_COS);
+    register_unary_op("acos",       RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_ACOS), ray_acos_fn,       OP_ACOS);
+    register_unary_op("tan",        RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_TAN), ray_tan_fn,        OP_TAN);
+    register_unary_op("atan",       RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_ATAN), ray_atan_fn,       OP_ATAN);
+    register_unary_op("reciprocal", RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_RECIPROCAL), ray_reciprocal_fn, OP_RECIPROCAL);
+    register_unary_op("signum",     RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_SIGNUM), ray_signum_fn,     OP_SIGNUM);
+    register_binary_op("pow", RAY_FN_ATOMIC | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_POW), ray_pow_fn, OP_POW);
     /* Partial-sort top/bottom-N (topk_take_vec): O(N + K log K) via the
      * selection topk_indices_single runs, on the pool for long vectors (a
      * comparator heap for SYM/STR/GUID); falls back to full sort + take
      * when it declines (K >= N, unsupported types).  Per-group usage
      * works through the eval-level scatter. */
-    register_binary("top", RAY_FN_AGGR, ray_top_fn);
-    register_binary("bot", RAY_FN_AGGR, ray_bot_fn);
+    register_binary("top", RAY_FN_AGGR | RAY_REG_ROWWISE, ray_top_fn);
+    register_binary("bot", RAY_FN_AGGR | RAY_REG_ROWWISE, ray_bot_fn);
     /* pearson_corr: 2-input scalar reducer.  Marked AGGR + LAZY_AWARE so
      * the planner picks it up via is_streaming_aggr_binary_call and lowers
      * a `(pearson_corr x y)` reference inside `(select ... by ...)` to an
@@ -7268,18 +8763,20 @@ static void ray_register_builtins(void) {
      * lazy_append shell), so the flag made eval hand it raw lazy handles
      * that it rejected with a bogus "expects two vectors" type error.
      * Without the flag eval materializes lazy args before the call. */
-    register_binary("pearson_corr", RAY_FN_AGGR, ray_pearson_corr_fn);
-    register_binary("cov",  RAY_FN_AGGR, ray_cov_fn);
-    register_binary("scov", RAY_FN_AGGR, ray_scov_fn);
-    register_binary("wsum", RAY_FN_AGGR, ray_wsum_fn);
-    register_binary("wavg", RAY_FN_AGGR, ray_wavg_fn);
-    register_binary("quantile",   RAY_FN_AGGR, ray_quantile_fn);
-    register_binary("percentile", RAY_FN_AGGR, ray_percentile_fn);
+    register_binary("pearson_corr", RAY_FN_AGGR | RAY_REG_ROWWISE, ray_pearson_corr_fn);
+    register_binary("cov",  RAY_FN_AGGR | RAY_REG_ROWWISE, ray_cov_fn);
+    register_binary("scov", RAY_FN_AGGR | RAY_REG_ROWWISE, ray_scov_fn);
+    register_binary("wsum", RAY_FN_AGGR | RAY_REG_ROWWISE, ray_wsum_fn);
+    register_binary("wavg", RAY_FN_AGGR | RAY_REG_ROWWISE, ray_wavg_fn);
+    register_binary("quantile",   RAY_FN_AGGR | RAY_REG_ROWWISE, ray_quantile_fn);
+    register_binary("percentile", RAY_FN_AGGR | RAY_REG_ROWWISE, ray_percentile_fn);
 
     /* Special forms */
     register_binary("set", RAY_FN_SPECIAL_FORM | RAY_FN_RESTRICTED, ray_set_fn);
     register_binary("let", RAY_FN_SPECIAL_FORM, ray_let_fn);
-    register_vary("if",    RAY_FN_SPECIAL_FORM, ray_cond_fn);
+    register_vary("if",    RAY_FN_SPECIAL_FORM | RAY_REG_ROWWISE, ray_cond_fn);
+    g_if_builtin = ray_env_get(ray_sym_intern("if", 2));
+    if (g_if_builtin) ray_retain(g_if_builtin);
     register_vary("do",    RAY_FN_SPECIAL_FORM, ray_do_fn);
     register_vary("while", RAY_FN_SPECIAL_FORM, ray_while_fn);
     register_vary("times", RAY_FN_SPECIAL_FORM, ray_times_fn);
@@ -7288,24 +8785,25 @@ static void ray_register_builtins(void) {
     /* Aggregation builtins */
     /* RAY_FN_LAZY_AWARE: these fns have 'if (ray_is_lazy(x)) return ray_lazy_append(...)' shells
      * and must NOT have their args materialised by the dispatcher. */
-    register_unary("sum",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE, ray_sum_fn);
-    register_unary("prod",  RAY_FN_AGGR | RAY_FN_LAZY_AWARE, ray_prod_fn);
-    register_unary("all",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE, ray_all_fn);
-    register_unary("any",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE, ray_any_fn);
-    register_unary("count", RAY_FN_AGGR | RAY_FN_LAZY_AWARE, ray_count_fn);
-    register_unary("avg",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE, ray_avg_fn);
-    register_unary("min",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE, ray_min_fn);
-    register_unary("max",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE, ray_max_fn);
-    register_unary("first", RAY_FN_AGGR | RAY_FN_LAZY_AWARE, ray_first_fn);
-    register_unary("last",  RAY_FN_AGGR | RAY_FN_LAZY_AWARE, ray_last_fn);
+    register_unary("sum",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_sum_fn);
+    register_unary("prod",  RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_prod_fn);
+    register_unary("all",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_all_fn);
+    register_unary("any",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_any_fn);
+    register_unary("count", RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_count_fn);
+    register_unary("avg",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_avg_fn);
+    register_unary("min",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_min_fn);
+    register_unary("max",   RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_max_fn);
+    register_unary("first", RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_first_fn);
+    /* first's private name, for the query planner's rewrites (#2718) */
+    ray_env_set_first_head(ray_env_get_global(ray_sym_intern("first", 5)));
+    register_unary("last",  RAY_FN_AGGR | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_last_fn);
     /* med/dev/stddev/var materialise inline (no ray_lazy_append shell) — not LAZY_AWARE */
-    register_unary("med",   RAY_FN_AGGR, ray_med_fn);
-    register_unary("mode",  RAY_FN_AGGR, ray_mode_fn);
-    register_unary("dev",        RAY_FN_AGGR, ray_dev_fn);
-    register_unary("stddev",     RAY_FN_AGGR, ray_stddev_fn);
-    register_unary("dev_pop",    RAY_FN_AGGR, ray_stddev_pop_fn);
-    register_unary("var",        RAY_FN_AGGR, ray_var_fn);
-    register_unary("var_pop",    RAY_FN_AGGR, ray_var_pop_fn);
+    register_unary("med",   RAY_FN_AGGR | RAY_REG_ROWWISE, ray_med_fn);
+    register_unary("mode",  RAY_FN_AGGR | RAY_REG_ROWWISE, ray_mode_fn);
+    register_unary("dev",        RAY_FN_AGGR | RAY_REG_ROWWISE, ray_dev_fn);
+    register_unary("stddev",     RAY_FN_AGGR | RAY_REG_ROWWISE, ray_stddev_fn);
+    register_unary("var",        RAY_FN_AGGR | RAY_REG_ROWWISE, ray_var_fn);
+    register_unary("var_pop",    RAY_FN_AGGR | RAY_REG_ROWWISE, ray_var_pop_fn);
 
     /* Error handling */
     register_unary("raise", RAY_FN_NONE, ray_raise_fn);
@@ -7323,8 +8821,8 @@ static void ray_register_builtins(void) {
     /* Collection operations */
     register_binary("identical", RAY_FN_NONE, ray_identical_fn);
     register_unary("distinct", RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_distinct_fn);
-    register_binary("in",      RAY_FN_NONE, ray_in_eval_fn);
-    register_binary("not-in",  RAY_FN_NONE, ray_not_in_fn);
+    register_binary("in",      RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_IN), ray_in_eval_fn);
+    register_binary("not-in",  RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_NOT_IN), ray_not_in_fn);
     register_binary("except",  RAY_FN_NONE, ray_except_fn);
     register_binary("union",   RAY_FN_NONE, ray_union_fn);
     register_binary("sect",    RAY_FN_NONE, ray_sect_fn);
@@ -7333,22 +8831,24 @@ static void ray_register_builtins(void) {
     register_binary("rotate",  RAY_FN_NONE, ray_rotate_fn);
     register_binary("cut",     RAY_FN_NONE, ray_cut_fn);
     register_binary("cross",   RAY_FN_NONE, ray_cross_fn);
-    register_binary("at",      RAY_FN_NONE, ray_at_fn);
+    register_binary("at",      RAY_REG_ROWWISE, ray_at_fn);
+    g_at_builtin = ray_env_get(ray_sym_intern("at", 2));
+    if (g_at_builtin) ray_retain(g_at_builtin);
     register_binary("find",    RAY_FN_NONE, ray_find_fn);
     register_binary("fill",    RAY_FN_ATOMIC, ray_fill_fn);
-    register_unary("reverse",  RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_reverse_fn);
+    register_unary("reverse",  RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_reverse_fn);
     register_unary("til",      RAY_FN_NONE, ray_til_fn);
-    register_unary_op("lag",    RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_lag_fn,    OP_LAG);
-    register_unary_op("lead",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_lead_fn,   OP_LEAD);
-    register_unary_op("deltas", RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_deltas_fn, OP_DELTAS);
-    register_unary_op("ratios", RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_ratios_fn, OP_RATIOS);
-    register_unary_op("fills",  RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_fills_fn,  OP_FILLS);
-    register_unary_op("sums",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_sums_fn,   OP_SUMS);
-    register_unary_op("avgs",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_avgs_fn,   OP_AVGS);
-    register_unary_op("mins",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_mins_fn,   OP_MINS);
-    register_unary_op("maxs",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_maxs_fn,   OP_MAXS);
-    register_unary_op("prds",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_prds_fn,   OP_PRDS);
-    register_unary_op("differ", RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_differ_fn, OP_DIFFER);
+    register_vary("lag",    RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_LAG) | RAY_REG_LOWER_UNARY, ray_lag_fn);
+    register_vary("lead",   RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_LEAD) | RAY_REG_LOWER_UNARY, ray_lead_fn);
+    register_unary_op("deltas", RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_DELTAS), ray_deltas_fn, OP_DELTAS);
+    register_unary_op("ratios", RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_RATIOS), ray_ratios_fn, OP_RATIOS);
+    register_unary_op("fills",  RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_FILLS), ray_fills_fn,  OP_FILLS);
+    register_unary_op("sums",   RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_SUMS), ray_sums_fn,   OP_SUMS);
+    register_unary_op("avgs",   RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_AVGS), ray_avgs_fn,   OP_AVGS);
+    register_unary_op("mins",   RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_MINS), ray_mins_fn,   OP_MINS);
+    register_unary_op("maxs",   RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_MAXS), ray_maxs_fn,   OP_MAXS);
+    register_unary_op("prds",   RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_PRDS), ray_prds_fn,   OP_PRDS);
+    register_unary_op("differ", RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_DIFFER), ray_differ_fn, OP_DIFFER);
     register_binary("msum",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_msum_fn);
     register_binary("mavg",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_mavg_fn);
     register_binary("mmin",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_mmin_fn);
@@ -7358,8 +8858,8 @@ static void ray_register_builtins(void) {
     register_binary("mdev",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_mdev_fn);
 
     /* Sorting operations */
-    register_unary("asc",      RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_asc_fn);
-    register_unary("desc",     RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_desc_fn);
+    register_unary("asc",      RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_asc_fn);
+    register_unary("desc",     RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_desc_fn);
     register_unary("iasc",     RAY_FN_NONE, ray_iasc_fn);
     register_unary("idesc",    RAY_FN_NONE, ray_idesc_fn);
     register_unary("rank",     RAY_FN_NONE, ray_rank_fn);
@@ -7392,7 +8892,7 @@ static void ray_register_builtins(void) {
      * vector fast path itself (tight per-element loop, no per-atom
      * allocation) and recurses through atomic_map_binary for the rare
      * (collection, collection) zip case. */
-    register_binary("xbar",    RAY_FN_NONE,   ray_xbar_fn);
+    register_binary("xbar",    RAY_REG_ROWWISE,   ray_xbar_fn);
     register_binary("trunc",   RAY_FN_NONE,   ray_trunc_fn);
 
     /* Join operations */
@@ -7429,7 +8929,7 @@ static void ray_register_builtins(void) {
     register_vary(".parquet.each",     RAY_FN_RESTRICTED, ray_parquet_each_fn);
     register_vary(".parquet.splayed",  RAY_FN_RESTRICTED, ray_parquet_splayed_fn);
     register_vary(".parquet.parted",   RAY_FN_RESTRICTED, ray_parquet_parted_fn);
-    register_binary("as",       RAY_FN_NONE, ray_cast_fn);
+    register_binary("as",       RAY_REG_ROWWISE, ray_cast_fn);
     register_unary("type",      RAY_FN_NONE, ray_type_fn);
     register_unary("read",      RAY_FN_RESTRICTED, ray_read_file_fn);
     register_unary("read-bytes", RAY_FN_RESTRICTED, ray_read_bytes_fn);
@@ -7443,14 +8943,14 @@ static void ray_register_builtins(void) {
     /* Additional builtins (ported from rayforce) */
     register_vary("enlist",     RAY_FN_NONE, ray_enlist_fn);
     register_binary("dict",     RAY_FN_NONE, ray_dict_fn);
-    register_unary("nil?",      RAY_FN_NONE, ray_nil_fn);
+    register_unary("nil?",      RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_ISNULL), ray_nil_fn);
     register_unary("where",     RAY_FN_NONE, ray_where_fn);
     register_unary("group",     RAY_FN_NONE, ray_group_indices_fn);
     register_binary("concat",   RAY_FN_NONE, ray_concat_fn);
     register_unary("raze",      RAY_FN_NONE, ray_raze_fn);
     register_unary("ungroup",   RAY_FN_NONE, ray_ungroup_fn);
-    register_binary("within",   RAY_FN_NONE, ray_within_fn);
-    register_binary("div",      RAY_FN_ATOMIC, ray_idiv_fn);
+    register_binary("within",   RAY_REG_ROWWISE, ray_within_fn);
+    register_binary("div",      RAY_FN_ATOMIC | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_IDIV), ray_idiv_fn);
     register_binary("rand",     RAY_FN_NONE, ray_rand_fn);
     register_binary("bin",      RAY_FN_NONE, ray_bin_fn);
     register_binary("binr",     RAY_FN_NONE, ray_binr_fn);
@@ -7459,13 +8959,13 @@ static void ray_register_builtins(void) {
 
     /* String operations */
     register_binary("split",     RAY_FN_NONE, ray_split_fn);
-    register_binary("str-find",  RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_str_find_fn);
+    register_binary("str-find",  RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_STR_FIND), ray_str_find_fn);
     register_binary("str-join",  RAY_FN_NONE, ray_str_join_fn);
-    register_unary ("upper",     RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_upper_fn);
-    register_unary ("lower",     RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_lower_fn);
-    register_unary ("trim",      RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_trim_fn);
-    register_vary  ("substr",    RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_substr_fn);
-    register_vary  ("replace",   RAY_FN_NONE | RAY_FN_LAZY_AWARE, ray_replace_fn);
+    register_unary ("upper",     RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_UPPER), ray_upper_fn);
+    register_unary ("lower",     RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_LOWER), ray_lower_fn);
+    register_unary ("trim",      RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_TRIM), ray_trim_fn);
+    register_vary  ("substr",    RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_substr_fn);
+    register_vary  ("replace",   RAY_FN_NONE | RAY_FN_LAZY_AWARE | RAY_REG_ROWWISE, ray_replace_fn);
 
     /* Serialization */
     register_unary("ser",        RAY_FN_NONE, ray_ser_fn);
@@ -7490,25 +8990,41 @@ static void ray_register_builtins(void) {
     register_vary("alter",       RAY_FN_SPECIAL_FORM | RAY_FN_RESTRICTED, ray_alter_fn);
 
     /* Pattern matching */
-    register_binary("like",      RAY_FN_NONE, ray_like_fn);
+    register_binary("like",      RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_LIKE), ray_like_fn);
+    /* ilike is query-only (#1826): bound by no global name, it is the
+     * function a query's evaluator calls for a clause the planner
+     * declines, the kernel the planned OP_ILIKE runs (#1970). */
+    {
+        ray_t* obj = ray_fn_binary("ilike", RAY_FN_NONE, ray_ilike_fn);   /* registered: named below */
+        reg_check(obj && !RAY_IS_ERR(obj), "ilike", "out of memory");
+        reg_set_flags("ilike", obj, RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGB_ILIKE));
+        ray_fn_set_own_sym(obj, ray_sym_intern("ilike", 5));
+        ray_env_bind_query_only(ray_sym_intern("ilike", 5), obj);
+        ray_query_lowered_own(obj, ray_sym_intern("ilike", 5));
+#ifdef DEBUG
+        assert(ray_query_rowwise_at_registration(ray_sym_intern("ilike", 5)) &&
+               "RAY_REG_ROWWISE differs from the planner's rule");
+#endif
+        ray_release(obj);
+    }
 
-    /* Temporal clocks */
-    register_unary("date",       RAY_FN_NONE, ray_date_clock_fn);
-    register_unary("time",       RAY_FN_NONE, ray_time_clock_fn);
+    /* date and time of a temporal value */
+    register_unary("date",       RAY_FN_NONE, ray_date_fn);
+    register_unary("time",       RAY_FN_NONE, ray_time_fn);
 
     /* Temporal field accessors: unary builtins that map 1:1 onto
      * ray_temporal_extract.  Registered here so `(ss ts)` / `(dd d)`
      * participate in the normal call machinery and `ts.ss` / `d.dd`
      * resolve through env_resolve's "is segment a callable" lookup
      * instead of a bespoke sym→field table. */
-    register_unary("ss",         RAY_FN_NONE, ray_extract_ss_fn);
-    register_unary("hh",         RAY_FN_NONE, ray_extract_hh_fn);
-    register_unary("minute",     RAY_FN_NONE, ray_extract_minute_fn);
-    register_unary("yyyy",       RAY_FN_NONE, ray_extract_yyyy_fn);
-    register_unary("mm",         RAY_FN_NONE, ray_extract_mm_fn);
-    register_unary("dd",         RAY_FN_NONE, ray_extract_dd_fn);
-    register_unary("dow",        RAY_FN_NONE, ray_extract_dow_fn);
-    register_unary("doy",        RAY_FN_NONE, ray_extract_doy_fn);
+    register_unary("ss",         RAY_REG_ROWWISE, ray_extract_ss_fn);
+    register_unary("hh",         RAY_REG_ROWWISE, ray_extract_hh_fn);
+    register_unary("minute",     RAY_REG_ROWWISE, ray_extract_minute_fn);
+    register_unary("yyyy",       RAY_REG_ROWWISE, ray_extract_yyyy_fn);
+    register_unary("mm",         RAY_REG_ROWWISE, ray_extract_mm_fn);
+    register_unary("dd",         RAY_REG_ROWWISE, ray_extract_dd_fn);
+    register_unary("dow",        RAY_REG_ROWWISE, ray_extract_dow_fn);
+    register_unary("doy",        RAY_REG_ROWWISE, ray_extract_doy_fn);
 
     /* Eval, parse, print, meta */
     register_unary("eval",       RAY_FN_NONE, ray_eval_builtin_fn);
@@ -7530,6 +9046,7 @@ static void ray_register_builtins(void) {
     register_unary(".sys.cmd",    RAY_FN_RESTRICTED, ray_syscmd_string_dispatch_fn);
     register_vary (".sys.timeit", RAY_FN_NONE,       ray_sys_timeit_fn);
     register_unary(".sys.listen", RAY_FN_RESTRICTED, ray_sys_listen_fn);
+    register_vary (".sys.listeners", RAY_FN_RESTRICTED, ray_sys_listeners_fn);
     register_unary(".sys.trust",  RAY_FN_RESTRICTED, ray_sys_trust_fn);
     register_vary (".sys.env",    RAY_FN_NONE,       ray_sys_env_fn);
     register_vary (".sys.args",   RAY_FN_NONE,       ray_sys_args_fn);
@@ -7761,7 +9278,20 @@ static void ray_register_builtins(void) {
      * OP_STRLEN chain opcode — the flag made eval pass raw lazy handles
      * that fell through to the eager paths and errored.  Without the
      * flag eval materializes lazy args before the call. */
-    register_unary("strlen",               RAY_FN_NONE, ray_strlen_fn);
+    register_unary("strlen",               RAY_REG_ROWWISE | RAY_REG_LOWER(RAY_DAGU_STRLEN), ray_strlen_fn);
+    static const char* const registered_names[RAY_BI_N] = {
+        [RAY_BI_ENLIST] = "enlist", [RAY_BI_COUNT] = "count", [RAY_BI_TAKE] = "take",
+        [RAY_BI_FIRST] = "first", [RAY_BI_LAST] = "last", [RAY_BI_ADD] = "+",
+        [RAY_BI_DO] = "do", [RAY_BI_LET] = "let",
+    };
+    for (int i = 0; i < RAY_BI_N; i++) {
+        ray_t* f = ray_env_get(ray_sym_intern(registered_names[i], strlen(registered_names[i])));
+        if (f && !RAY_IS_ERR(f)) ray_retain(f); else f = NULL;
+        g_registered_builtins[i] = f;
+    }
+#ifdef DEBUG
+    ray_query_check_lowered();
+#endif
 }
 
 /* ══════════════════════════════════════════
@@ -7778,9 +9308,14 @@ ray_err_t ray_lang_init(void) {
 void ray_lang_destroy(void) {
     if (__VM && __VM->raise_val) { ray_release(__VM->raise_val); __VM->raise_val = NULL; }
     closure_tmpl_reset();
+    tw_cache_clear();
     ray_callprof_destroy();
     /* Reset global Datalog rule storage */
     ray_dl_reset_rules();
+    if (g_at_builtin) { ray_release(g_at_builtin); g_at_builtin = NULL; }
+    if (g_if_builtin) { ray_release(g_if_builtin); g_if_builtin = NULL; }
+    for (int i = 0; i < RAY_BI_N; i++)
+        if (g_registered_builtins[i]) { ray_release(g_registered_builtins[i]); g_registered_builtins[i] = NULL; }
     ray_env_destroy();
     ray_compile_reset();
     g_call_self_sym = -1;
@@ -7822,6 +9357,84 @@ ray_t* ray_eval(ray_t* obj) {
     return eval_impl(obj, NULL);
 }
 
+/* The interpreter's query concat of three or more operands, elems[1..n-1],
+ * joined left to right as the binary concat below joins two (#1592): each
+ * step joins text row by row, symbols as well as strings (#2051), and is
+ * otherwise the call.  The result's provenance is left in g_eval_rows, as
+ * ray_eval leaves it. */
+static ray_t* eval_concat_fold_steps(ray_t* head, ray_t** elems, int64_t n, int8_t* rows_out) {
+    if (fn_is_restricted(head)) return ray_error("access", "restricted");
+    char nm[16];
+    memcpy(nm, ray_fn_name(head), 14); nm[14] = '\0';   /* inline name: 13 characters and a NUL */
+    bool rowwise = vm_fn_rowwise(head);
+    ray_t* acc = ray_eval(elems[1]);
+    int8_t acc_rows = g_eval_rows;
+    if (acc && RAY_IS_ERR(acc)) return acc;
+    for (int64_t i = 2; i < n; i++) {
+        ray_t* right = ray_eval(elems[i]);
+        int8_t right_rows = g_eval_rows;
+        if (right && RAY_IS_ERR(right)) { if (acc) ray_release(acc); return right; }
+        if (acc && ray_is_lazy(acc)) {
+            acc = ray_lazy_materialize(acc);
+            if (!acc || RAY_IS_ERR(acc)) {
+                if (right) ray_release(right);
+                return acc ? acc : ray_error("type", "call: an argument answered no value");
+            }
+        }
+        if (right && ray_is_lazy(right)) {
+            right = ray_lazy_materialize(right);
+            if (!right || RAY_IS_ERR(right)) {
+                ray_release(acc);
+                return right ? right : ray_error("type", "call: an argument answered no value");
+            }
+        }
+        RAY_ASSERT_VALUE(acc); RAY_ASSERT_VALUE(right);
+        if (RAY_IS_NULL(acc) || RAY_IS_NULL(right)) {
+            int8_t lt = acc->type, rt = right->type;
+            ray_release(acc);
+            ray_release(right);
+            return ray_error("type", "binary op: null operand not supported, got %s and %s", ray_type_name(lt), ray_type_name(rt));
+        }
+        int8_t rows = rowwise ? rows_join(acc_rows, right_rows) : 0;
+        ray_t* result;
+        if (vm_text_value(acc, true) && vm_text_value(right, true)) {
+            bool lr = acc_rows >= 0 ? acc_rows > 0 : ray_query_expr_reads_rows(elems[1]);
+            bool rr = right_rows >= 0 ? right_rows > 0 : ray_query_expr_reads_rows(elems[i]);
+            bool scalar_ok = !ray_eval_query_helper_active() || lr || rr;
+            if (scalar_ok && (ray_is_atom(acc) || lr) && (ray_is_atom(right) || rr)) {
+                result = ray_concat_text_fn(acc, right,
+                                            (acc->type == -RAY_STR && lr) ||
+                                            (right->type == -RAY_STR && rr));
+                rows = lr || rr;
+            } else {
+                result = ray_concat_fn(acc, right);
+                rows = 0;
+            }
+        } else {
+            result = ray_concat_fn(acc, right);
+        }
+        result = ray_sig_note(nm, result);
+        ray_release(acc);
+        ray_release(right);
+        acc = result;
+        acc_rows = rows;
+        if (!acc || RAY_IS_ERR(acc)) break;
+    }
+    *rows_out = acc_rows;
+    return acc;
+}
+
+/* Takes `head`. */
+static __attribute__((noinline)) ray_t* eval_concat_fold(ray_t* head, ray_t** elems, int64_t n) {
+    int8_t rows = 0;
+    ray_t* ret = n - 1 > 255
+        ? ray_error("arity", "concat: expected 2 to 255 arguments, got %lld", (long long)(n - 1))
+        : eval_concat_fold_steps(head, elems, n, &rows);
+    ray_release(head);
+    g_eval_rows = rows;
+    return ret;
+}
+
 static ray_t* eval_impl(ray_t* obj, bool* summed) {
 
     if (!obj || RAY_IS_ERR(obj)) return obj;
@@ -7833,6 +9446,7 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
 
     if (__VM->eval_depth == 0) {
         affine_sum_cache_clear();
+        tw_cache_clear();
         /* Scope the parallelism counters to THIS top-level query.  The
          * slots are process-cumulative otherwise, so a serial op would
          * inherit the worker count of whatever ran before it (e.g. table
@@ -7924,7 +9538,16 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
     /* Non-list vectors (incl. RAY_DICT/RAY_TABLE): return themselves —
      * dict literals are self-evaluating; values stay unevaluated.  Use
      * the (dict ...) builtin for evaluated construction. */
-    if (obj->type != RAY_LIST) { ray_retain(obj); ret = obj; rows = 0; goto out; }
+    if (obj->type != RAY_LIST) {
+        /* A dict built as a value holds distinct keys (#2607).  A query's
+         * clause dict is no value: the query reads it unevaluated, and its
+         * asc: and desc: may repeat. */
+        if (obj->type == RAY_DICT) {
+            ray_t* bad = ray_dict_keys_check(ray_dict_slots(obj)[0], "dict");
+            if (bad) { ret = bad; rows = 0; goto out; }
+        }
+        ray_retain(obj); ret = obj; rows = 0; goto out;
+    }
 
     /* Empty list */
     if (ray_len(obj) == 0) { ray_retain(obj); ret = obj; rows = 0; goto out; }
@@ -7933,6 +9556,11 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
     ray_t** elems = (ray_t**)ray_data(obj);
     int literal_fallback = (obj->attrs & RAY_EVAL_LITERAL_FALLBACK) != 0;
     ray_t* head = ray_eval(elems[0]);
+    if (RAY_IS_ERR(head) && elems[0]->type == -RAY_SYM && !(elems[0]->attrs & ATTR_QUOTED)) {
+        /* a query-only builtin is reached as a call head only (#1970) */
+        ray_t* q = ray_env_query_only_head(elems[0]->i64);
+        if (q) { ray_error_free(head); head = q; }
+    }
     if (RAY_IS_ERR(head)) {
         const char* code = ray_err_code(head);
         if (literal_fallback && code && strcmp(code, "name") == 0) {
@@ -7943,36 +9571,20 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
         ret = head; goto out;
     }
 
-    /* A symbol in functional position names the function to apply.  A name
-     * head (e.g. from `(quote f)`) already resolved during head-eval above;
-     * this handles a literal-symbol head (e.g. from `(list 'f 1)`), which
-     * would otherwise fall through to the `type` error below. */
-    if (head->type == -RAY_SYM) {
-        ray_t* fn = ray_env_resolve(head->i64);
-        if (!fn) {
-            if (literal_fallback) {
-                ray_release(head);
-                ray_retain(obj);
-                ret = obj; goto out;
-            }
-            ret = undefined_name_error(head->i64);
-            ray_release(head);
-            goto out;
+    if (RAY_UNLIKELY((uint8_t)(head->type - RAY_LAMBDA) > RAY_VARY - RAY_LAMBDA)) {
+        /* A name that found a query's column, which no call can take: the
+         * builtin of that name wins in head position (#2072). */
+        if (elems[0]->type == -RAY_SYM && !(elems[0]->attrs & ATTR_QUOTED)) {
+            ray_t* b = ray_env_head_builtin(elems[0]->i64, false);
+            if (b) { ray_release(head); head = b; }
         }
-        /* env_resolve may also surface a real error (e.g. nyi from a
-         * dotted-target deref) — propagate it directly. */
-        if (RAY_IS_ERR(fn)) {
-            const char* code = ray_err_code(fn);
-            if (literal_fallback && code && strcmp(code, "name") == 0) {
-                ray_release(head);
-                ray_error_free(fn);
-                ray_retain(obj);
-                ret = obj; goto out;
-            }
-            ray_release(head); ret = fn; goto out;
+        /* A head that evaluated to a symbol: the function it names, or the
+         * refusal of a name holding one (symbol_head_fn). */
+        if (head->type == -RAY_SYM) {
+            ray_t* r = NULL;
+            head = symbol_head_fn(obj, head, &r);
+            if (!head) { ret = r; goto out; }
         }
-        ray_release(head);
-        head = fn;   /* env_resolve hands back an owned ref; no extra retain. */
     }
 
     int64_t n = ray_len(obj);
@@ -8111,30 +9723,10 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                 !(head->attrs & RAY_FN_SPECIAL_FORM) && ray_active_query_table()) {
                 /* A query's concat takes up to 255 operands (OP_CONCAT).  Where
                  * the interpreter evaluates it, a by: projection or a fallback,
-                 * join them left to right, each step the binary text concat
-                 * below: (concat a b c) is (concat (concat a b) c) (#1592). */
-                if (n - 1 > 255) {
-                    ray_release(head);
-                    ret = ray_error("arity", "concat: expected 2 to 255 arguments, got %lld", (long long)(n - 1));
-                    goto out;
-                }
-                ray_t* nested = ray_list_new(3);
-                nested = ray_list_append_take(nested, elems[0]);
-                nested = ray_list_append_take(nested, elems[1]);
-                nested = ray_list_append_take(nested, elems[2]);
-                for (int64_t i = 3; i < n && nested && !RAY_IS_ERR(nested); i++) {
-                    ray_t* outer = ray_list_new(3);
-                    outer = ray_list_append_take(outer, elems[0]);
-                    outer = ray_list_append_take(outer, nested);
-                    outer = ray_list_append_take(outer, elems[i]);
-                    ray_release(nested);
-                    nested = outer;
-                }
-                ray_release(head);
-                if (!nested || RAY_IS_ERR(nested)) { ret = nested ? nested : ray_error("oom", NULL); goto out; }
-                ret = ray_eval(nested);
+                 * join them left to right: (concat a b c) is
+                 * (concat (concat a b) c) (#1592). */
+                ret = eval_concat_fold(head, elems, n);
                 rows = g_eval_rows;
-                ray_release(nested);
                 goto out;
             }
             if (n != 3) {
@@ -8240,10 +9832,8 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
             if ((fn_attrs & RAY_FN_ATOMIC) && (is_collection(left) || is_collection(right)))
                 result = atomic_map_binary_op(fn, fn_opcode, left, right);
             else if (fn == ray_concat_fn && ray_active_query_table() &&
-                     (left->type == RAY_SYM || left->type == RAY_STR ||
-                      left->type == -RAY_SYM || left->type == -RAY_STR) &&
-                     (right->type == RAY_SYM || right->type == RAY_STR ||
-                      right->type == -RAY_SYM || right->type == -RAY_STR)) {
+                     (left->type == RAY_STR || left->type == -RAY_STR) &&
+                     (right->type == RAY_STR || right->type == -RAY_STR)) {
                 /* Row by row, a column's cell is an atom: it still carries
                  * the column's row provenance, and a STR cell its type.  An
                  * interpreted helper's result has unknown provenance; its
@@ -8349,8 +9939,19 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
             if (argc > 64) { ray_release(head); ret = ray_error("domain", "call: too many args, max 64, got %lld", (long long)argc); goto out; }
             ray_t* args[64];
             int8_t arg_rows[64];
+            bool named = elems[0]->type == -RAY_SYM && !(elems[0]->attrs & ATTR_QUOTED);
             for (int64_t i = 0; i < argc; i++) {
-                args[i] = ray_eval(elems[i + 1]);
+                /* an update's output hands a named helper a literal symbol
+                 * as the symbol, as the direct call does (#2517) */
+                ray_t* ai = elems[i + 1];
+                if (named && ai && ai->type == -RAY_SYM && (ai->attrs & ATTR_QUOTED) &&
+                    ray_query_update_named_syms()) {
+                    ray_retain(ai);
+                    args[i] = ai;
+                    arg_rows[i] = 0;
+                    continue;
+                }
+                args[i] = ray_eval(ai);
                 arg_rows[i] = g_eval_rows;
                 if (!args[i] || RAY_IS_ERR(args[i])) {
                     ray_t* err = (!args[i]) ? ray_error("type", "call: an argument answered no value") : args[i];
@@ -8367,7 +9968,6 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                 bool r = arg_rows[i] >= 0 ? arg_rows[i] > 0 : ray_query_expr_reads_rows(elems[i + 1]);
                 if (r) row_args |= UINT64_C(1) << i;
             }
-            bool named = elems[0]->type == -RAY_SYM && !(elems[0]->attrs & ATTR_QUOTED);
             int8_t result_rows = -1;
             ray_t* result = call_lambda_impl(head, args, argc, query, row_args, named, &result_rows);
             rows = result_rows;
@@ -8423,6 +10023,7 @@ out:
         /* Release pins before a final progress callback can start more work,
          * and before a caller is allowed to destroy its runtime. */
         affine_sum_cache_clear();
+        tw_cache_clear();
         /* a pool worker's own VM (pmap, #1248) ends no progress: the bar
          * is the dispatching thread's */
         if (!ray_pool_on_worker()) ray_progress_end();

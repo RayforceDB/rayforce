@@ -1,0 +1,55 @@
+;; #2053: lag, sums, mavg and the other time-series builtins answer a lazy
+;; value, which checks its input when it runs.  try only looked at whether
+;; its body answered an error, so on a string vector the lazy value left the
+;; try and failed later, with no handler around it.  try now runs a lazy
+;; body's value itself, in the tree walker and in compiled code.
+(set S ["a" "b"])
+(set Y (as 'SYM ["a" "b"]))
+
+;; the issue's case, written with deltas: lag and lead take a string
+;; vector since #2175.  The error the handler sees
+(try (deltas S) (fn [e] 'caught)) -- 'caught
+(try (deltas S) (fn [e] (at e 'code))) -- 'type
+(try (deltas S) (fn [e] (at e 'msg))) -- "deltas expects a numeric or temporal vector, got STR"
+
+;; every time-series builtin that escaped, on a string vector
+(try (deltas S) 0) -- 0
+(try (ratios S) 0) -- 0
+(try (sums S) 0) -- 0
+(try (prds S) 0) -- 0
+(try (avgs S) 0) -- 0
+(try (mins S) 0) -- 0
+(try (maxs S) 0) -- 0
+(try (mavg 2 S) 0) -- 0
+(try (msum 2 S) 0) -- 0
+(try (mdev 2 S) 0) -- 0
+(try (mvar 2 S) 0) -- 0
+(try (mmin 2 S) 0) -- 0
+(try (mmax 2 S) 0) -- 0
+
+;; a symbol vector, and a chain of lazy steps
+(try (sums Y) 0) -- 0
+(try (mavg 2 Y) 0) -- 0
+(try (sums (lag S)) 0) -- 0
+
+;; in a compiled function
+(set f (fn [x] (try (deltas x) (fn [e] 'caught))))
+(f S) -- 'caught
+(set h (fn [x] (+ 1 (try (sums x) 0))))
+(h S) -- 1
+
+;; a body that ends with something else keeps its own value; a refused
+;; input raises at the call since #2057, so try catches it there
+(set d (fn [x] (try (do (deltas x) 5) 0)))
+(d S) -- 0
+(d [1 2 3]) -- 5
+
+;; valid input answers as before
+(try (lag [1 2 3]) 0) -- [0Nl 1 2]
+(f [1 2 3]) -- [0Nl 1 1]
+(h [1 2 3]) -- [2 4 7]
+(try (sum (sums [1 2 3])) 0) -- 10
+(sum (try (sums [1 2 3]) 0)) -- 10
+
+;; in a query, try already caught it row by row
+(at (select {r: (try (deltas s) 0) from: (table [s] (list S))}) 'r) -- [0 0]

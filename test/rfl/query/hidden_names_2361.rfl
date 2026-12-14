@@ -1,0 +1,51 @@
+;; The names the planner binds or adds a column under for a value of its
+;; own are private ids, which no name a program writes can be (#2361).  A
+;; column, a global, a let, a parameter or an output named #do0, #run0,
+;; #ifcol0, __ha0 or __by_key, as the planner once named them, is an
+;; ordinary name: the query answers as it does with any other name.
+(set U (table [k x g] (list [1 2 3 4 5 6] [5 3 7 1 2 9] [1 1 2 2 3 3])))
+(set T (table [k x g #do0] (list [1 2 3 4 5 6] [5 3 7 1 2 9] [1 1 2 2 3 3] [60 50 40 30 20 10])))
+(set Z (table [k x g zz] (list [1 2 3 4 5 6] [5 3 7 1 2 9] [1 1 2 2 3 3] [60 50 40 30 20 10])))
+(set cl (fn [y] (+ y 5)))
+;; a hoisted do's let, beside a column of its old name
+(at (select {r: (do (let q (+ x 1)) (* q 2)) from: T}) 'r) -- [12 8 16 4 6 20]
+(at (update {r: (do (let q (+ x 1)) (* q 2)) from: T}) 'r) -- [12 8 16 4 6 20]
+(key (update {r: (do (let q (+ x 1)) (* q 2)) from: T})) -- ['k 'x 'g '#do0 'r]
+(at (update {r: (do (let q (+ x 1)) (* q 2)) from: T}) '#do0) -- [60 50 40 30 20 10]
+(key (select {#do0: (+ x 1) r: (do (let q (+ x 1)) (* q 2)) from: U})) -- ['#do0 'r]
+(at (select {#do0: (+ x 1) r: (do (let q (+ x 1)) (* q 2)) from: U}) '#do0) -- [6 4 8 2 3 10]
+(at (select {r: (do (let q (+ x 1)) (* q #do0)) from: U}) 'r) !- schema
+(at ((fn [#do0] (select {r: (do (let q (+ x 1)) (* q #do0)) from: U})) 100) 'r) -- [600 400 800 200 300 1000]
+(at (select {r: (do (let #do0 100) (let q (+ x 1)) (* q #do0)) from: U}) 'r) -- [600 400 800 200 300 1000]
+;; a running call's hidden column
+(set #run0 100)
+(at (select {r: (+ #run0 (sums x)) from: U by: g}) 'r) -- (list [105 108] [115 116] [118 127])
+(at ((fn [#run0] (select {r: (+ #run0 (sums x)) from: U by: g})) 100) 'r) -- (list [105 108] [115 116] [118 127])
+;; an if's hidden column
+(set #ifcol0 100)
+(at (select {r: (+ #ifcol0 (reverse (if (> k 3) x k))) from: U by: g}) 'r) -- (list [102 101] [101 103] [109 102])
+;; a decomposed aggregate's hidden column
+(set __ha0 100)
+(at (select {r: (+ __ha0 (- (max x) (min x))) from: U by: g}) 'r) -- [102 106 107]
+(at ((fn [__ha0] (select {r: (+ __ha0 (avg x)) from: U by: g where: (> x 2)})) 100) 'r) -- [104.0 107.0 109.0]
+(at (select {r: (do (let __ha1 100) (+ __ha1 (first x))) from: U by: (xbar k 2)}) 'r) -- [105 103 101 109]
+;; a computed by: key's hidden column
+(at (select {r: (cl x) from: (table [k x g __by_key] (list [1 2 3 4 5 6] [5 3 7 1 2 9] [1 1 2 2 3 3] [60 50 40 30 20 10])) by: (% k 2)}) 'r) -- (at (select {r: (cl x) from: Z by: (% k 2)}) 'r)
+(select {c: (count (distinct x)) from: (table [__by_key x] (list [1 2] [3 4])) by: (% x 2)}) -- (select {c: (count (distinct x)) from: (table [zz x] (list [1 2] [3 4])) by: (% x 2)})
+(set __by_key 100)
+(at (select {r: (+ __by_key (count (distinct x))) from: U by: (% k 2)}) 'r) -- [103 103]
+;; a running call or a closure under a computed key: the select re-entered
+;; for its running calls holds the key's hidden column, which the outer
+;; select names; the program gets the key's name
+(set M (table [k x g] (list [1 2 3 4 5 6] [5 3 7 1 2 9] [1 1 2 2 3 3])))
+(value (select {r: (sums x) from: M by: (% k 2)})) -- (list [1 0] (list [5 15 18] [8 16 27]))
+(value (select {r: (+ 1 (sums x)) from: M where: (> x 2) by: (xbar k 2)})) -- (list [0 2 6] (list [6] [9 16] [28]))
+(value (select {r: (+ 0 (cl x)) from: M by: (% k 2)})) -- (list [1 0] (list [10 12 7] [8 6 14]))
+(value (select {r: (sums x) from: M where: (> x 2) by: (cl k)})) -- (list [6 7 8 11] (list [5] [8] [15] [27]))
+(key (select {r: (sums x) from: M by: (% k 2)})) -- ['k 'r]
+;; an aggregate an output reads beside an alias under by: (__ad<k>)
+(set __ad0 100)
+(at (select {s: (sum x) r: (+ s (+ __ad0 (sum x))) from: M by: g}) 'r) -- [116 116 122]
+(at ((fn [__ad0] (select {s: (sum x) r: (+ s (+ __ad0 (sum x))) from: M by: g})) 100) 'r) -- [116 116 122]
+(at (select {__ad0: (+ x 1) s: (sum x) r: (+ s (sum x)) from: M by: g}) '__ad0) -- (list [6 4] [8 2] [3 10])
+(at (select {__ad1: (+ x 1) s: (sum x) r: (+ s (max x)) t: (+ s (min x)) from: M by: g}) '__ad1) -- (list [6 4] [8 2] [3 10])

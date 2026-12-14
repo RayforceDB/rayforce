@@ -29,6 +29,7 @@
 
 #define RAY_SCOPE_CAP  64
 #define RAY_FRAME_CAP  64
+#define RAY_FRAME_SHADOWS 4   /* names a frame's `let`s hide, kept inline (#2038) */
 #define RAY_SCOPE_LEXICAL 0
 #define RAY_SCOPE_QUERY   1
 #define RAY_SCOPE_CALL    2  /* interpreted named call: stop at globals */
@@ -65,9 +66,17 @@ typedef struct {
     const int64_t* slot_names;
     uint8_t* slot_rows;
     int32_t slot_count;
+    /* A narrow window's whole set of names (slot i <-> slot_full[i]), the
+     * slots slot_names leaves out (-1) still unbound: bound when a builtin
+     * that reaches a name given at run time runs (ray_env_widen_windows,
+     * #2757).  NULL once bound, and for any other frame. */
+    const int64_t* slot_full;
     /* RAY_SCOPE_CALL only: the call was made by name, so the body's text
      * was written outside the query and its literal symbols are literals. */
     uint8_t  named;
+    /* RAY_SCOPE_CALL only: a column's cell bound here carries the marks
+     * of a per-row cell, which go when the frame does (#2043). */
+    uint8_t  cells_marked;
     /* RAY_SCOPE_CALL only: the query's source table (borrowed, may be
      * NULL).  Lookups that reach this frame still see its columns before
      * falling to the globals, as a helper body compiled in a query does;
@@ -82,6 +91,35 @@ typedef struct {
      * captures' row flags; those flags apply only while a frame with this
      * serial is the innermost query again. */
     uint32_t serial;
+    /* The names a `let` bound in this frame, dotted ones by their first
+     * segment, each counted once in the process-wide count compiled call
+     * sites consult (ray_env_shadowed) until the frame is popped. */
+    int64_t  shadows_inline[RAY_FRAME_SHADOWS];
+    int64_t* shadows;  /* -> shadows_inline, or heap once grown */
+    int32_t  n_shadows;
+    int32_t  shadows_cap;
+    /* Bit i: keys[i] is among the names above, so a `let` run again on it
+     * has nothing to record.  Cleared when a key is removed (the keys
+     * shift); a name recorded twice is harmless, as each count is undone
+     * at the pop. */
+    uint64_t noted;
+    /* Bit i: keys[i] is a closure's capture of a query's column, its cell
+     * or its group's rows (a capture flag's RAY_CAP_COLUMN), which a
+     * builtin of its name wins over in head position (#2072). */
+    uint64_t colcap;
+    /* A compiled scope's spill frame only (#2081), the one lexical frame
+     * with a serial (its spill id), and unset on any other: the slots of
+     * the bytecode frame whose windows spill into it.  A `return` the tree
+     * walker runs in a compiled callee pops the callee's frames, not those
+     * of a caller (ray_env_unwind_return). */
+    ray_t**  spill_owner;
+    /* The names bound in this frame and in every frame under it, one bit
+     * each (the id's low six bits): a push starts from the frame under it,
+     * a binding adds its name.  Every bit from a helper's call frame with
+     * a table on, since it binds a source column on its first read.  Never
+     * cleared before the pop, so it may hold more: a clear bit says no
+     * frame binds the name (ray_env_get_query_head). */
+    uint64_t names;
 } ray_scope_frame_t;
 
 /* ===== Per-thread VM =====
@@ -118,6 +156,7 @@ typedef struct {
     int32_t          scope_base;
     /* ── warm: per-dispatch context (core/ipc.c saves/restores) */
     int64_t          ipc_handle; /* connection handle of the hook/eval on this stack; -1 = none */
+    uint64_t         ipc_serial; /* that connection's serial: the handle may be another's by now */
     void            *ipc_poll;   /* opaque ray_poll_t* that dispatched it; NULL = none */
     /* ── projection-pushdown hint (query eval): a consuming select publishes the
      * column syms it references before evaluating its `from:`; the first nested
@@ -131,6 +170,13 @@ typedef struct {
      * RAY_VM_REENTRY_MAX, a backstop to the stack reserve where the
      * platform gives no bound (ulimit -s unlimited). */
     int32_t          vm_reentry;
+    /* The ray_exec_t of the outermost compiled call on this stack, and
+     * whether a call is running in it; a call nested through a builtin
+     * takes a heap block while it is.  A runtime's VM sys-allocates it on
+     * first use and frees it with the VM; a VM bound for one pmap task or
+     * one hook dispatch takes it from the thread's heap. */
+    void            *exec_area;
+    bool             exec_busy;
     bool             proj_active;
     ray_t           *proj_dict;   /* the publisher's query dict (borrowed): a join
                                    * judges its clauses against the joined columns */

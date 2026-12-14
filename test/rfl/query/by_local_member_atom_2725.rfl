@@ -1,0 +1,24 @@
+;; Under by:, in and not-in through a let or a parameter that holds the
+;; builtin, with an atom or a vector written on the tested side, answer as
+;; the own name does: an aggregate of the group's one membership, in the
+;; type the aggregate gives (#2238), where they raised type or length
+;; (#2725).
+(set T (table [g x w] (list [1 1 1 2 2 2] [1 2 3 1 2 3] [1 1 1 3 3 3])))
+(at (select {s: (sum (in 1 w)) from: T by: g}) 's) -- [1 0]
+(do (let f in) (at (select {s: (sum (f 1 w)) from: T by: g}) 's)) -- [1 0]
+((fn [f] (at (select {s: (sum (f 1 w)) from: T by: g}) 's)) not-in) -- [0 1]
+(do (let f in) (at (select {s: (count (f 1 w)) from: T by: g}) 's)) -- [1 1]
+(do (let f in) (at (select {s: (sum (f 1 w)) from: T by: g where: (> x 1)}) 's)) -- [1 0]
+(do (let f in) (at (select {s: (sum (f [1 3] w)) from: T by: g}) 's)) -- [1 1]
+(do (let f not-in) (at (select {s: (count (f [1 3] w)) from: T by: g}) 's)) -- [2 2]
+(do (let f in) (at (select {s: (first (f [1 3] w)) from: T by: g}) 's)) -- [true false]
+(do (let f in) (at (select {s: (first (f [1 3] w)) n: (sum x) from: T by: g}) 's)) -- [true false]
+(do (let in not-in) (at (select {s: (sum (in 1 w)) from: T by: g}) 's)) -- [0 1]
+(do (let f in) (at (update {s: (sum (f 1 w)) from: T by: g}) 's)) -- [1 1 1 0 0 0]
+;; as the own name and a global alias answer them
+(set GI in)
+(at (select {s: (first (GI [1 3] w)) n: (sum x) from: T by: g}) 's) -- [true false]
+(at (update {s: (sum (in 1 w)) from: T by: g}) 's) -- [1 1 1 0 0 0]
+;; a local beside a column of its name: the local wins (#2728)
+(set TF (table [g x w f] (list [1 1 1 2 2 2] [1 2 3 1 2 3] [1 1 1 3 3 3] [7 8 9 7 8 9])))
+(do (let f in) (at (select {s: (sum (f 1 w)) from: TF by: g}) 's)) -- [1 0]

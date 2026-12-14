@@ -1,0 +1,69 @@
+;; Under by:, an aggregate of a value written as a value (an atom, a
+;; one-element vector, a name bound to one, an element-wise call over
+;; them) stands for every row of the group beside a column too, as it does
+;; alone and in update (#2292).  Group 1 has two rows, group 2 one.
+(set T2292 (table [k j] (list [1 1 2] [4 0 4])))
+(set W2292 [4])
+(set A2292 4)
+
+;; the issue's outputs: one answer in select and update
+(at (select {r: (+ 0 (sum [4])) from: T2292 by: k}) 'r) -- [8 4]
+(at (select {r: (== j (sum [4])) from: T2292 by: k}) 'r) -- (list [false false] [true])
+(at (update {r: (== j (sum [4])) from: T2292 by: k}) 'r) -- [false false true]
+(at (select {r: (in (sum [4]) j) from: T2292 by: k}) 'r) -- [false true]
+(at (update {r: (in (sum [4]) j) from: T2292 by: k}) 'r) -- [false false true]
+
+;; beside a column, each spelling of the one value
+(at (select {r: (+ j (sum [4])) from: T2292 by: k}) 'r) -- (list [12 8] [8])
+(at (update {r: (+ j (sum [4])) from: T2292 by: k}) 'r) -- [12 8 8]
+(at (select {r: (+ j (sum 4)) from: T2292 by: k}) 'r) -- (list [12 8] [8])
+(at (select {r: (+ j (sum W2292)) from: T2292 by: k}) 'r) -- (list [12 8] [8])
+(at (select {r: (+ j (sum A2292)) from: T2292 by: k}) 'r) -- (list [12 8] [8])
+(at (select {r: (+ j (sum (+ A2292 1))) from: T2292 by: k}) 'r) -- (list [14 10] [9])
+(at (select {r: (+ j (sum [4.5])) from: T2292 by: k}) 'r) -- (list [13.0 9.0] [8.5])
+(at (select {r: (do (let x 4) (+ j (sum x))) from: T2292 by: k}) 'r) -- (list [12 8] [8])
+
+;; (sum 1) is the group's row count
+(at (select {r: (+ j (sum 1)) from: T2292 by: k}) 'r) -- (list [6 2] [5])
+(at (update {r: (+ j (sum 1)) from: T2292 by: k}) 'r) -- [6 2 5]
+
+;; prod multiplies the group's rows; a null stays null
+(at (select {r: (+ j (prod [4])) from: T2292 by: k}) 'r) -- (list [20 16] [8])
+(at (select {r: (+ j (prod 0Nl)) from: T2292 by: k}) 'r) -- (list [0Nl 0Nl] [0Nl])
+(at (select {r: (+ j (sum 0Nl)) from: T2292 by: k}) 'r) -- (list [4 0] [4])
+
+;; the deviations: a group of one row has no sample deviation
+(at (select {r: (+ j (var [4])) from: T2292 by: k}) 'r) -- (list [4.0 0.0] [0Nf])
+
+;; aggregates that give the value itself, and count, are unchanged
+(at (select {r: (+ j (max [4])) from: T2292 by: k}) 'r) -- (list [8 4] [8])
+(at (select {r: (+ j (count [4])) from: T2292 by: k}) 'r) -- (list [5 1] [5])
+(at (select {r: (+ j (count 4)) from: T2292 by: k}) 'r) -- (list [5 1] [5])
+
+;; a vector as long as the table is still the group's slice; a computed
+;; one-element vector is aggregated as it stands
+(at (select {r: (+ j (sum [1 2 3])) from: T2292 by: k}) 'r) -- (list [7 3] [7])
+(at (select {r: (+ j (sum (take [4 5] 1))) from: T2292 by: k}) 'r) -- (list [8 4] [8])
+
+;; under a where:, the group's kept rows
+(at (select {r: (+ j (sum [4])) from: T2292 by: k where: (> j 1)}) 'r) -- (list [8] [8])
+
+;; a let of a constant is a value written in the query, as update reads it
+(at (select {r: (do (let k2 2) (+ j (sum k2))) from: T2292 by: k}) 'r) -- (list [8 4] [6])
+(at (update {r: (do (let k2 2) (+ j (sum k2))) from: T2292 by: k}) 'r) -- [8 4 6]
+;; a do holding a let of a group's value is each group's direct call (#2240)
+(at (select {r: (do (let k2 2) (let c (+ (sum j) (sum k2))) c) from: T2292 by: k}) 'r) -- [6 6]
+
+;; an aggregate a helper's body holds keeps its answer: only a value
+;; written in the query's own text is spread
+(set H2292 (fn [x] (sum x)))
+(set H2292b (fn [x] (let q 1) (sum x)))
+(at (select {r: (+ j (H2292 [4])) from: T2292 by: k}) 'r) -- (list [8 4] [8])
+(at (update {r: (+ j (H2292 [4])) from: T2292 by: k}) 'r) -- [8 4 8]
+(at (select {r: (+ 0 (H2292 [4])) from: T2292 by: k}) 'r) -- [4 4]
+(at (select {r: (+ j (H2292 4)) from: T2292 by: k}) 'r) -- (list [8 4] [8])
+(at (select {r: (H2292 [4]) from: T2292 by: k}) 'r) -- [4 4]
+(at (select {r: (+ j (H2292b [4])) from: T2292 by: k}) 'r) -- (list [8 4] [8])
+(at (select {r: (+ 0 (H2292b [4])) from: T2292 by: k}) 'r) -- [8 4]
+;; beside such a helper call, a written one is spread
+(at (select {r: (+ (sum [4]) (H2292 [4])) from: T2292 by: k}) 'r) -- [12 8]

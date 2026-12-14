@@ -1,0 +1,33 @@
+;; A dotted head whose first segment the query's own let binds is read
+;; through the `at` builtin as registered, so a rebind of the global `at`
+;; does not change the answer: the direct call reads the member without
+;; `at` (#2548, #2463).
+(set ns.Mif if)
+(set m99 (fn [a b c] (+ 90 b)))
+(set D99 {Mif: m99})
+(set t (table [v k] (list [1 2 3 4] [1 2 1 2])))
+(set at0 at)
+;; before any rebind: the answers the rebinds below keep
+(at0 (select {r: (do (let ns D99) (ns.Mif (> v 2) v 0)) from: t}) 'r) -- [91 92 93 94]
+(do (let ns D99) (ns.Mif (> [1 2 3 4] 2) [1 2 3 4] 0)) -- [91 92 93 94]
+;; the issue's form: at rebound to a lambda
+(set at (fn [d k] (fn [a b c] 7)))
+(at0 (select {r: (do (let ns D99) (ns.Mif (> v 2) v 0)) from: t}) 'r) -- [91 92 93 94]
+(do (let ns D99) (ns.Mif (> [1 2 3 4] 2) [1 2 3 4] 0)) -- [91 92 93 94]
+(at0 (select {r: (do (let ns D99) (ns.Mif (> v 2) v 0)) from: t where: (> v 1)}) 'r) -- [92 93 94]
+(at0 (select {r: (do (let ns D99) (ns.Mif (> v 2) v 0)) from: t by: k}) 'r) -- (list [91 93] [92 94])
+(at0 (select {r: (do (let ns D99) (ns.Mif (> v 2) v 0)) c: v from: t}) 'r) -- [91 92 93 94]
+(at0 (update {r: (do (let ns D99) (ns.Mif (> v 2) v 0)) from: t}) 'r) -- [91 92 93 94]
+(at0 (update {r: (do (let ns D99) (ns.Mif (> v 2) v 0)) from: t where: (> v 1)}) 'r) -- [0Nl 92 93 94]
+(at0 (select {r: (do (let ns D99) (sum (ns.Mif (> v 2) v 0))) from: t}) 'r) -- [370]
+;; the user's at still answers where the user calls it
+((at 1 2) 0 0 0) -- 7
+;; at rebound to another builtin, and to a value that is no function
+(set at first)
+(at0 (select {r: (do (let ns D99) (ns.Mif (> v 2) v 0)) from: t}) 'r) -- [91 92 93 94]
+(set at 5)
+(at0 (select {r: (do (let ns D99) (ns.Mif (> v 2) v 0)) from: t}) 'r) -- [91 92 93 94]
+;; a local at in the query does not change it either
+(at0 (select {r: (do (let at (fn [d k] 0)) (let ns D99) (ns.Mif (> v 2) v 0)) from: t}) 'r) -- [91 92 93 94]
+(set at at0)
+(at0 (select {r: (do (let ns D99) (ns.Mif (> v 2) v 0)) from: t}) 'r) -- [91 92 93 94]

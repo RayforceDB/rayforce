@@ -84,6 +84,12 @@ static int64_t ser_size(ray_t* obj);   /* the size pass, below */
  *   UNARY/BINARY/VARY: function name as null-terminated string
  *   ERROR:      8-byte sdata (packed error code)
  *   NULL (type=0 with len=0): just the type byte
+ *
+ *   A SYM's text ends at its NUL, so a name holding one has no wire form:
+ *   interning refuses a new such name (table/sym.h), and one a symbol file
+ *   written before that rule holds is refused by the size pass with a domain
+ *   error naming it (ser_sym_nul), before any byte is written.  Binary text
+ *   is a STR, which carries its length.
  * -------------------------------------------------------------------------- */
 
 /* Attribute bits that may cross the wire and be reconstructed verbatim on
@@ -134,6 +140,23 @@ static size_t safe_strlen(const uint8_t* buf, int64_t max) {
     return (size_t)max;
 }
 
+static int64_t ser_note_col_failure(ray_t* err);
+
+/* The size pass's refusal of a symbol name holding a NUL byte (the wire
+ * format note above): a domain error naming it, each NUL shown as \000. */
+static __attribute__((noinline, cold)) int64_t ser_sym_nul(const char* p, size_t n) {
+    char esc[32 * 4 + 1];
+    size_t o = 0;
+    for (size_t i = 0; i < n && i < 32; i++) {
+        if (p[i]) esc[o++] = p[i];
+        else { memcpy(esc + o, "\\000", 4); o += 4; }
+    }
+    esc[o] = '\0';
+    return ser_note_col_failure(ray_error("domain", "serialize: symbol '%s%s' contains a NUL "
+                                          "byte, which the wire format cannot carry",
+                                          esc, n > 32 ? "..." : ""));
+}
+
 /* Table schema slot: an I64 vector of column NAME ids — name-ids live in
  * the global table (sym-domain Phase 2: global resolution is correct). */
 static int64_t schema_names_serde_size(ray_t* schema) {
@@ -142,6 +165,8 @@ static int64_t schema_names_serde_size(ray_t* schema) {
     int64_t* ids = (int64_t*)ray_data(schema);
     for (int64_t i = 0; i < schema->len; i++) {
         ray_t* s = ray_sym_str(ids[i]);
+        if (s && RAY_UNLIKELY(ray_sym_has_nul(ray_str_ptr(s), ray_str_len(s))))
+            return ser_sym_nul(ray_str_ptr(s), ray_str_len(s));
         size += (s ? (int64_t)ray_str_len(s) : 0) + 1;
     }
     return size;
@@ -267,10 +292,17 @@ static int64_t serde_fixed_esz(int8_t type) {
  * through ray_sym_vec_cell, not the global table (sym-domain Phase 2;
  * identical strings while the domain is the runtime singleton).  Also
  * honors narrow W8/16/32 index widths.  sym_cells_size and
- * sym_cells_write must stay in lockstep. */
+ * sym_cells_write must stay in lockstep.  The size is -1 for a name with a
+ * NUL byte (ser_sym_nul): the write pass then never runs. */
+static __attribute__((noinline, cold)) int64_t sym_cells_nul(ray_t* obj, int64_t size);
 static int64_t sym_cells_size(ray_t* obj) {
     int64_t size = 0;
     int64_t i = 0;
+    /* A name with a NUL byte marks its table before its atom is published
+     * (ray_sym_domain_nul_seen): with the mark clear here, a cell resolved
+     * below holds one only if the mark is set meanwhile (checked last). */
+    struct ray_sym_domain_s* dom = ray_sym_vec_domain(obj);
+    bool nul = ray_sym_domain_nul_seen(dom);
     if (sym_enc_cacheable(obj)) {
         const void* data = ray_data(obj);
         uint8_t attrs = obj->attrs;
@@ -283,6 +315,8 @@ static int64_t sym_cells_size(ray_t* obj) {
                 ray_t* a = ray_sym_str(id);
                 uint32_t l = a ? (uint32_t)ray_str_len(a) : 0u;
                 const char* pp = a ? ray_str_ptr(a) : NULL;
+                /* checked before it is cached: a hit is a name without one */
+                if (pp && RAY_UNLIKELY(ray_sym_has_nul(pp, l))) return ser_sym_nul(pp, l);
                 if (pp) { e->ptr = pp; e->len = l; e->id = id; }
                 size += (int64_t)l + 1;
             }
@@ -291,9 +325,33 @@ static int64_t sym_cells_size(ray_t* obj) {
             if (++seen == SYM_ENC_SAMPLE && hits * 4u < seen) { i++; break; }
         }
     }
+    if (RAY_UNLIKELY(nul)) {
+        for (; i < obj->len; i++) {
+            ray_t* a = ray_sym_vec_cell(obj, i);
+            const char* p = a ? ray_str_ptr(a) : NULL;
+            size_t n = a ? ray_str_len(a) : 0;
+            if (p && RAY_UNLIKELY(ray_sym_has_nul(p, n))) return ser_sym_nul(p, n);
+            size += (int64_t)n + 1;
+        }
+        return size;
+    }
     for (; i < obj->len; i++) {
         ray_t* a = ray_sym_vec_cell(obj, i);
         size += (a ? (int64_t)ray_str_len(a) : 0) + 1;
+    }
+    if (RAY_UNLIKELY(ray_sym_domain_nul_seen(dom))) return sym_cells_nul(obj, size);
+    return size;
+}
+
+/* The cells of a vector whose table was marked as holding a name with a NUL
+ * byte while they were resolved: the size, or the refusal of the first such
+ * name the vector holds. */
+static int64_t sym_cells_nul(ray_t* obj, int64_t size) {
+    for (int64_t i = 0; i < obj->len; i++) {
+        ray_t* a = ray_sym_vec_cell(obj, i);
+        const char* p = a ? ray_str_ptr(a) : NULL;
+        size_t n = a ? ray_str_len(a) : 0;
+        if (p && ray_sym_has_nul(p, n)) return ser_sym_nul(p, n);
     }
     return size;
 }
@@ -514,7 +572,11 @@ static int64_t serde_parted_col_size(const serde_parted_t* x, ray_t* col) {
             else return 0;
             continue;
         }
-        if (type == RAY_SYM)      size += sym_cells_size(seg);
+        if (type == RAY_SYM) {
+            int64_t cells = sym_cells_size(seg);
+            if (cells < 0) return cells;
+            size += cells;
+        }
         else if (type == RAY_STR) size += str_cells_size(seg);
         else if (type == RAY_LIST) {
             ray_t** elems = (ray_t**)ray_data(seg);
@@ -685,6 +747,13 @@ static _Thread_local char g_ser_fail_code[8];
 
 void ray_serde_fail_clear(void) { g_ser_fail_code[0] = '\0'; }
 const char* ray_serde_fail_code(void) { return g_ser_fail_code[0] ? g_ser_fail_code : NULL; }
+ray_t* ray_serde_fail_error(void) {
+    if (!g_ser_fail_code[0]) return NULL;
+    char code[8], msg[256];
+    snprintf(code, sizeof code, "%s", g_ser_fail_code);
+    snprintf(msg, sizeof msg, "%s", ray_error_msg() ? ray_error_msg() : "");
+    return ray_error(code, "%s", msg);
+}
 
 /* Set when the size pass meets a process-local handle (an I64 atom with
  * any of RAY_HANDLE_ATTRS): its .i64 slot is a pointer into this process,
@@ -1093,6 +1162,8 @@ static int64_t serde_size_impl(ray_t* obj) {
             /* SYM ATOM: atoms are runtime-domain by design — global
              * resolution is correct (sym-domain Phase 2). */
             ray_t* s = ray_sym_str(obj->i64);
+            if (s && RAY_UNLIKELY(ray_sym_has_nul(ray_str_ptr(s), ray_str_len(s))))
+                return ser_sym_nul(ray_str_ptr(s), ray_str_len(s));
             return 1 + 1 + (s ? (int64_t)ray_str_len(s) : 0) + 1; /* +1 for null terminator */
         }
         case RAY_STR: {
@@ -1122,7 +1193,10 @@ static int64_t serde_size_impl(ray_t* obj) {
     case RAY_TIMESPAN: case RAY_TIMESTAMP:
     case RAY_F64:       return 1 + 1 + 8 + obj->len * 8;
     case RAY_GUID:      return 1 + 1 + 8 + obj->len * 16;
-    case RAY_SYM:       return 1 + 1 + 8 + sym_cells_size(obj);
+    case RAY_SYM: {
+        int64_t cells = sym_cells_size(obj);
+        return cells < 0 ? cells : 1 + 1 + 8 + cells;
+    }
     case RAY_STR:       return 1 + 1 + 8 + str_cells_size(obj);
     case RAY_LIST: {
         int64_t size = 1 + 1 + 8;
@@ -1462,10 +1536,36 @@ static int64_t ser_raw_impl(uint8_t* buf, ray_t* obj) {
  * thread's stack reserve (ray_stack_short), whatever a level costs in this
  * build.  Thread-local: ray_de_raw may run on worker-pool threads.
  * (RAY_DE_MAX_DEPTH is defined above, beside ser's matching bound.) */
+/* The scratch the decode of a sym vector of n cells dedupes in: the slot
+ * count in *cap (a power of two at least 2n) and the bytes in *bytes, both
+ * computed in 64 bits.  False when the bytes exceed `limit`, what the target
+ * can address (SIZE_MAX), so on a 32-bit target a count whose size would wrap
+ * is refused instead of sized short (#2647).  A wire count is at most 1e9; a
+ * count past 2^40 is refused before it is sized. */
+bool ray_serde_sym_scratch(uint64_t n, uint64_t limit, uint64_t* cap, uint64_t* bytes) {
+    *cap = 16;
+    *bytes = UINT64_MAX;
+    if (n > ((uint64_t)1 << 40)) return false;
+    while (*cap < n * 2) *cap <<= 1;
+    uint64_t per = sizeof(uint32_t) + sizeof(const char*) + sizeof(size_t) + sizeof(int64_t);
+    *bytes = *cap * sizeof(uint32_t) + n * per;
+    return *bytes <= limit;
+}
+
 static _Thread_local int g_de_depth = 0;
 static _Thread_local uint8_t g_de_wire_version = RAY_SERDE_WIRE_VERSION;
 
 static ray_t* de_raw_inner(uint8_t* buf, int64_t* len);
+
+/* One part of a container: a list's element, a table's schema or columns,
+ * a dict's keys or values, a lambda's parameters, body or closure.  The
+ * null marker decodes to RAY_NULL_OBJ, so a C NULL here means the payload
+ * ended before the part began: a frame cut short or a count that lies,
+ * which is refused, not read as a null (#2649). */
+static ray_t* de_part(uint8_t* buf, int64_t* len, const char* kind) {
+    ray_t* r = ray_de_raw(buf, len);
+    return r ? r : ray_error("domain", "deserialize %s: payload ends inside a %s", kind, kind);
+}
 
 ray_t* ray_de_raw(uint8_t* buf, int64_t* len) {
     if (g_de_depth >= RAY_DE_MAX_DEPTH)
@@ -1635,6 +1735,9 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
          * declared count larger than the bytes left cannot be real — reject
          * it BEFORE allocating so a tiny frame can't force a huge alloc. */
         if (l > *len) return ray_error("domain", "deserialize sym vector: length %lld exceeds %lld remaining bytes", (long long)l, (long long)*len);
+        uint64_t cap64, work64;
+        if (!ray_serde_sym_scratch((uint64_t)l, SIZE_MAX, &cap64, &work64))
+            return ray_error("limit", "deserialize sym vector: %lld cells need %llu bytes of scratch, more than this target addresses", (long long)l, (unsigned long long)work64);
 
         /* Decode interns each string into the GLOBAL table and builds a
          * W64 runtime-domain vec — correct: a freshly materialized wire
@@ -1648,12 +1751,9 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
              * so a column of two distinct values still pays l full interns.
              * Instead: dedupe lock-free, then intern the distinct strings
              * once, under a single lock. */
-            size_t cap = 16;
-            while (cap < (size_t)l * 2) cap <<= 1;
+            size_t cap = (size_t)cap64;      /* both fit: checked above */
             size_t nd_max = (size_t)l;
-            size_t work_sz = cap * sizeof(uint32_t)
-                           + nd_max * (sizeof(uint32_t) + sizeof(const char*) +
-                                       sizeof(size_t) + sizeof(int64_t));
+            size_t work_sz = (size_t)work64;
             uint8_t* work = (uint8_t*)ray_alloc_raw(work_sz);
             if (!work) {
                 vec->len = 0;
@@ -1774,8 +1874,12 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
          * reject before allocating l pointers. */
         if (l > *len) return ray_error("domain", "deserialize list: length %lld exceeds %lld remaining bytes", (long long)l, (long long)*len);
 
-        ray_t* list = ray_alloc(l * sizeof(ray_t*));
-        if (!list || RAY_IS_ERR(list)) return list;
+        if ((uint64_t)l > SIZE_MAX / sizeof(ray_t*))
+            return ray_error("limit", "deserialize list: %lld elements need more memory than this target addresses", (long long)l);
+        ray_t* list = ray_alloc((size_t)l * sizeof(ray_t*));
+        /* a failed allocation is oom: a C NULL from here would read as a
+         * payload that ends inside the container around it (#2649) */
+        if (!list || RAY_IS_ERR(list)) return list ? list : ray_error("oom", NULL);
         list->type = RAY_LIST;
         list->attrs = (list_attrs & RAY_SERDE_ATTR_WIRE_MASK) |
                       (g_serde_keep_marks ? (list_attrs & RAY_SERDE_LIST_LITERAL) : 0);
@@ -1784,19 +1888,14 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
 
         int64_t saved = *len;
         for (int64_t i = 0; i < l; i++) {
+            /* A null element, as the result of a (println ...) in an IPC
+             * VERBOSE reply [captured_str, result], arrives as the null
+             * marker and decodes to RAY_NULL_OBJ; only a payload that ends
+             * before the element is an error (#2649). */
             elems[i] = ray_de_raw(buf + (saved - *len), len);
-            /* The SERDE_NULL wire marker now deserializes to RAY_NULL_OBJ
-             * directly (de_raw_inner returns the singleton), so the guard
-             * below only catches a genuine buffer-underrun NULL.  Either way
-             * we substitute the singleton so lists round-trip nulls and
-             * downstream code (ray_lang_print, etc.) always sees a valid
-             * pointer — e.g. an IPC VERBOSE response is `[captured_str,
-             * result]` where `result` is RAY_NULL_OBJ for any (println ...) /
-             * (set ...) eval; rejecting NULL would error the whole frame as
-             * "domain". */
-            if (!elems[i]) {
-                elems[i] = RAY_NULL_OBJ;
-            } else if (RAY_IS_ERR(elems[i])) {
+            if (!elems[i])
+                elems[i] = ray_error("domain", "deserialize list: payload ends inside a list, at element %lld of %lld", (long long)i, (long long)l);
+            if (RAY_IS_ERR(elems[i])) {
                 /* Clean up already-deserialized elements */
                 for (int64_t j = 0; j < i; j++) ray_release(elems[j]);
                 list->len = 0;
@@ -1815,11 +1914,11 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
 
         int64_t saved = *len;
         /* Deserialize schema (I64 vector of sym IDs) */
-        ray_t* schema = ray_de_raw(buf, len);
+        ray_t* schema = de_part(buf, len, "table");
         if (!schema || RAY_IS_ERR(schema)) return schema;
 
         /* Deserialize columns (as LIST) */
-        ray_t* cols = ray_de_raw(buf + (saved - *len), len);
+        ray_t* cols = de_part(buf + (saved - *len), len, "table");
         if (!cols || RAY_IS_ERR(cols)) {
             ray_release(schema);
             return cols;
@@ -1859,9 +1958,12 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
             int64_t name_id = (schema->type == RAY_I64)
                 ? ((int64_t*)name_data)[i]
                 : ray_read_sym(name_data, i, RAY_SYM, schema->attrs);
-            /* A legacy numeric schema carries raw ids: none may be a query's
-             * private column id (table/sym.h), which no name can reach. */
-            if (schema->type == RAY_I64 && ray_sym_is_private(name_id)) {
+            /* A legacy numeric schema carries raw ids: each must be a name
+             * of the sym table (#2648), and none may be a query's private
+             * column id (table/sym.h), which no name can reach. */
+            if (schema->type == RAY_I64 &&
+                (name_id < 0 || name_id >= (int64_t)ray_sym_count() ||
+                 ray_sym_is_private(name_id))) {
                 ray_release(tbl);
                 ray_release(schema);
                 ray_release(cols);
@@ -1878,6 +1980,7 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
         }
 
         ray_t* shape_err = ray_table_validate_rectangular(tbl, "deserialize table");
+        if (!shape_err) shape_err = ray_table_names_check(tbl, "deserialize table");
         if (shape_err) {
             ray_release(tbl);
             ray_release(schema);
@@ -1897,10 +2000,10 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
         *len -= 1;
 
         int64_t saved = *len;
-        ray_t* keys = ray_de_raw(buf, len);
+        ray_t* keys = de_part(buf, len, "dict");
         if (!keys || RAY_IS_ERR(keys)) return keys;
 
-        ray_t* vals = ray_de_raw(buf + (saved - *len), len);
+        ray_t* vals = de_part(buf + (saved - *len), len, "dict");
         if (!vals || RAY_IS_ERR(vals)) {
             ray_release(keys);
             return vals;
@@ -1917,13 +2020,19 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
             ray_release(vals);
             return e;
         }
+        ray_t* key_err = ray_dict_keys_check(keys, "deserialize dict");
+        if (key_err) {
+            ray_release(keys);
+            ray_release(vals);
+            return key_err;
+        }
 
         /* Build dict: alloc with 2 slots */
         ray_t* dict = ray_alloc(2 * sizeof(ray_t*));
         if (!dict || RAY_IS_ERR(dict)) {
             ray_release(keys);
             ray_release(vals);
-            return dict;
+            return dict ? dict : ray_error("oom", NULL);
         }
         dict->type = RAY_DICT;
         dict->attrs = dict_attrs & RAY_SERDE_ATTR_WIRE_MASK;
@@ -1940,10 +2049,10 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
         *len -= 1;
 
         int64_t saved = *len;
-        ray_t* params = ray_de_raw(buf, len);
+        ray_t* params = de_part(buf, len, "lambda");
         if (!params || RAY_IS_ERR(params)) return params;
 
-        ray_t* body = ray_de_raw(buf + (saved - *len), len);
+        ray_t* body = de_part(buf + (saved - *len), len, "lambda");
         if (!body || RAY_IS_ERR(body)) {
             ray_release(params);
             return body;
@@ -1951,7 +2060,7 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
 
         ray_t* closure = NULL;
         if (lam_attrs & RAY_SERDE_LAMBDA_HAS_CLOSURE) {
-            closure = ray_de_raw(buf + (saved - *len), len);
+            closure = de_part(buf + (saved - *len), len, "lambda");
             if (!closure || RAY_IS_ERR(closure)) {
                 ray_release(params);
                 ray_release(body);
@@ -1974,7 +2083,7 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
             ray_release(params);
             ray_release(body);
             ray_release(closure);
-            return lambda;
+            return lambda ? lambda : ray_error("oom", NULL);
         }
         lambda->type = RAY_LAMBDA;
         lambda->attrs = 0;
@@ -1983,6 +2092,8 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
         ((ray_t**)ray_data(lambda))[0] = params;
         ((ray_t**)ray_data(lambda))[1] = body;   /* not-a-table */
         LAMBDA_CLOSURE(lambda) = closure;
+        if (closure) ray_closure_note();
+        else ray_closure_note_text(body);
         if (g_serde_keep_marks && (lam_attrs & RAY_SERDE_LAMBDA_TRUSTED)) {
             if (ray_eval_lambda_trust(lambda, -1) && (lam_attrs & RAY_SERDE_LAMBDA_TRUSTED_NAMED))
                 LAMBDA_TRUSTED(lambda) |= 1;

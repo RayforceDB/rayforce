@@ -28,6 +28,7 @@
 
 /* Duplicate of find_ext() from opt.c — kept local for self-containment. */
 static ray_op_ext_t* find_ext(ray_graph_t* g, uint32_t node_id) {
+    if (g->ext_count > RAY_EXT_FEW) return ray_graph_ext_many(g, node_id);
     for (uint32_t i = 0; i < g->ext_count; i++) {
         if (g->ext_nodes[i] && g->ext_nodes[i]->base.id == node_id)
             return g->ext_nodes[i];

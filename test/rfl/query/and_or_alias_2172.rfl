@@ -1,0 +1,28 @@
+;; Under by:, a name bound to and or or answers as the call spelled with
+;; the builtin's own name (#2172); the alias is written as the form in a
+;; query (#2148).
+(set T (table [k x] (list [1 1 2 2 3 3] [1 2 3 4 5 6])))
+(set f5 (fn [v] (> v 2)))
+(set f6 (fn [v] (sum v)))
+(set kt (fn [v] true))
+(set AND and)
+(set OR or)
+;; the issue's forms, each beside its spelled call
+(at (select {r: (and true (kt (max x))) from: T by: k}) 'r) -- [true true true]
+(at (select {r: (AND true (kt (max x))) from: T by: k}) 'r) -- [true true true]
+(at (select {r: (and 0Nl (f5 (max x))) from: T by: k}) 'r) -- [false false false]
+(at (select {r: (AND 0Nl (f5 (max x))) from: T by: k}) 'r) -- [false false false]
+;; an operand that aggregates an aggregate: not refused where no group
+;; reaches it (#2235), the domain error where one does (#2159)
+(map (fn [x] (and false (> (f6 (max x)) 5))) (list [1 2] [3 4] [5 6])) -- [false false false]
+(at (select {r: (and false (> (f6 (max x)) 5)) from: T by: k}) 'r) -- [false false false]
+(at (select {r: (AND false (> (f6 (max x)) 5)) from: T by: k}) 'r) -- [false false false]
+(at (select {r: (OR true (> (f6 (max x)) 5)) from: T by: k}) 'r) -- [true true true]
+(at (select {r: (and true (> (f6 (max x)) 5)) from: T by: k}) 'r) !- domain
+(at (select {r: (AND true (> (f6 (max x)) 5)) from: T by: k}) 'r) !- domain
+;; or, one group, no group, and inside a lambda
+(at (select {r: (or false (kt (max x))) from: T by: k}) 'r) -- [true true true]
+(at (select {r: (OR false (kt (max x))) from: T by: k}) 'r) -- [true true true]
+(at (select {r: (OR true (f5 (max x))) from: T where: (< x 3) by: k}) 'r) -- [true]
+(at (select {r: (AND true (kt (max x))) from: T where: (> x 100) by: k}) 'r) -- []
+((fn [z] (at (select {r: (AND true (kt (max x))) from: T by: k}) 'r)) 0) -- [true true true]

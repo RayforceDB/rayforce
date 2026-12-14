@@ -1,0 +1,24 @@
+;; @requires: posix  (a server is started through a POSIX shell via .sys.exec)
+;; #2710: in a select without by:, a whole-column verb or a written set beside
+;; an aggregate is read over the whole columns.  On a restricted server it
+;; answers there, through an alias too, and a request that rebinds the verb's
+;; name to a restricted builtin is refused, as any call of one is.
+(.sys.exec "rm -rf /tmp/rftest_kvar; mkdir -p /tmp/rftest_kvar; true") -- 0
+(write "/tmp/rftest_kvar/boot.rfl" "(set t (table [w v] (list [1.0 2.5 3.0 0.5] [2.5 9.0 1.0 0.5])))\n(set rv reverse)\n")
+(.sys.exec "test/serve.sh /tmp/rftest_kvar/s -U pw /tmp/rftest_kvar/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "/tmp/rftest_kvar/s/port")) ":u:pw"))))
+(set ask (fn [q] (try (do (.ipc.send h q) 'answered) (fn [e] (at e 'code)))))
+(at (.ipc.send h "(select {r: (+ (reverse v) (sum v)) from: t})") 'r) -- [13.5 14.0 22.0 15.5]
+(at (.ipc.send h "(select {r: (+ (rv v) (sum v)) from: t where: (> v 0.7)})") 'r) -- [13.5 21.5 15.0]
+(at (.ipc.send h "(do (let f reverse) (select {r: (+ (f v) (avg v)) from: t}))") 'r) -- [3.75 4.25 12.25 5.75]
+(at (.ipc.send h "(select {r: (in v (list w (sum v))) from: t})") 'r) -- [false false false false]
+;; the verb's name rebound to a restricted builtin, by a quoted let head
+(ask "(do ('let 'reverse .sys.exec) (select {r: (+ (reverse \"touch /tmp/rftest_kvar/ran\") (sum v)) from: t}))") -- 'access
+(ask "(do ('let 'rv .sys.exec) (select {r: (+ (rv \"touch /tmp/rftest_kvar/ran\") (sum v)) from: t}))") -- 'access
+;; and by eval
+(ask "(do (eval (parse \"(let rv .sys.exec)\")) (select {r: (in v (list w (sum v) (rv \"touch /tmp/rftest_kvar/ran\"))) from: t}))") -- 'access
+;; none ran
+(.sys.exec "test ! -e /tmp/rftest_kvar/ran") -- 0
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_kvar/s") -- 0
+(.sys.exec "rm -rf /tmp/rftest_kvar; true") -- 0

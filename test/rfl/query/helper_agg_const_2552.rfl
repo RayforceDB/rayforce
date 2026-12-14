@@ -1,0 +1,58 @@
+;; A helper of one statement whose value aggregates a constant, an atom
+;; written in it, answers as its body written in place, as a helper with
+;; statements before its value does (#2074): the aggregate reads the
+;; query's rows, as (sum 5) written in a select counts them (#2552).
+(set T (table [i k] (list [3 1 4 1] [1 2 1 2])))
+(set T0 (select {from: T where: (> i 99)}))
+(set h (fn [x] (sum 5)))
+
+;; the issue's rows
+(at (select {r: (h i) from: T}) 'r) -- [20]
+(at (select {r: (h i) from: T by: k}) 'r) -- [10 10]
+(at (update {r: (h i) from: T}) 'r) -- [20 20 20 20]
+(at (select {r: ((fn [x] (sum 5)) 0) from: T}) 'r) -- [20]
+;; as the body written in place, and as a helper with a statement before
+(at (select {r: (h i) from: T}) 'r) -- (at (select {r: (sum 5) from: T}) 'r)
+(at (select {r: (h i) from: T}) 'r) -- (at (select {r: ((fn [x] 1 (sum 5)) i) from: T}) 'r)
+;; where:, beside a column, over no rows, with no parameter
+(at (select {r: (h i) from: T where: (> i 1)}) 'r) -- [10]
+(select {r: (h i) b: i from: T}) -- (select {r: (sum 5) b: i from: T})
+(at (select {r: (h i) from: T0}) 'r) -- (at (select {r: (sum 5) from: T0}) 'r)
+(set h0 (fn [] (sum 5)))
+(at (select {r: (h0) from: T}) 'r) -- [20]
+;; other aggregates, nested in a call, beside the argument
+(set hc (fn [x] (count 5)))
+(at (select {r: (hc i) from: T}) 'r) -- [1]
+(set ha (fn [x] (avg 2.5)))
+(at (select {r: (ha i) from: T}) 'r) -- [2.5]
+(set h1 (fn [x] (+ 1 (sum 5))))
+(at (select {r: (h1 i) from: T}) 'r) -- [21]
+(set hx (fn [x] (+ x (sum 5))))
+(at (select {r: (hx i) from: T}) 'r) -- [23 21 24 21]
+(set hf (fn [x] (first (+ 1 2))))
+(at (select {r: (hf i) from: T}) 'r) -- [3]
+;; the direct call is unchanged
+(h [3 1 4 1]) -- 5
+;; an aggregate of the argument, of a vector or of a call that gives one
+;; answers as before
+(set hs (fn [x] (sum x)))
+(at (select {r: (hs i) from: T}) 'r) -- [9]
+(set hv (fn [x] (sum [5 6])))
+(at (select {r: (hv i) from: T}) 'r) -- [11]
+(set ht (fn [] (if (> (count i) 2) i (> (count (til 3)) 2) 0 (+ i 1))))
+(at (select {r: (ht) from: (take T 0)}) 'r) -- [0]
+;; an aggregate of a global's value keeps the call as written: (count c)
+;; reads the value as the direct call does
+(set c 5)
+(set hg (fn [x] (count c)))
+(at (select {r: (hg i) from: T}) 'r) -- [1 1 1 1]
+;; a parameter named as the aggregate is the argument, as the direct call
+;; reads it: the call is kept
+(set fi (fn [x] x))
+(set hp (fn [sum] (sum 5)))
+(at (select {r: (hp fi) from: T}) 'r) -- [5 5 5 5]
+(at (select {r: ((fn [sum] (sum 5)) count) from: T}) 'r) -- [1 1 1 1]
+;; a local of the caller named as the aggregate is not read by the body
+;; written in place, as for a helper with a statement before its value
+((fn [sum] (at (select {r: (h i) from: T}) 'r)) count) -- [20]
+((fn [sum] (at (select {r: (h i) from: T by: k}) 'r)) count) -- [10 10]

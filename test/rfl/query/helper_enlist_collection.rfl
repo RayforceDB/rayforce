@@ -1,0 +1,51 @@
+;; A helper whose value is a whole enlist of one collection, named or written
+;; in place, is one value in a keyless select, as an enlist of an atom is
+;; (#2166, #2221): alone and beside an output of one value, that one value;
+;; beside an output that keeps the rows, its element, the collection, in
+;; every row, in either order.  It raised length beside a row output.
+(set t (table [v k] (list [1 2 3 4] [1 2 1 2])))
+(set t1 (table [v] (list [7])))
+(set t0 (table [v] (list (take [1] 0))))
+(set T2 (table [b] (list [5 6 7 8])))
+(set he (fn [zz] (enlist (at T2 'b))))
+(set hel (fn [x] (let s (at T2 'b)) (enlist s)))
+(set het (fn [x] (enlist (top x 2))))
+(set hec (fn [x] (enlist (fold concat x))))
+;; alone and beside one value: one value, as the direct call, as before
+(at (select {r: (he v) from: t}) 'r) -- (list [5 6 7 8])
+(at (select {r: (he v) from: t}) 'r) -- (he [1 2 3 4])
+(value (select {a: (sum v) r: (he v) from: t})) -- (list [10] (list [5 6 7 8]))
+(at (select {r: (het v) from: t}) 'r) -- (list [4 3])
+(at (select {r: (hec v) from: t where: (> v 1)}) 'r) -- (list [2 3 4])
+;; beside a row output: the collection in every row
+(at (select {a: v r: (he v) from: t}) 'r) -- (list [5 6 7 8] [5 6 7 8] [5 6 7 8] [5 6 7 8])
+(at (select {r: (he v) a: v from: t}) 'r) -- (list [5 6 7 8] [5 6 7 8] [5 6 7 8] [5 6 7 8])
+(at (select {a: v r: (hel v) from: t}) 'r) -- (list [5 6 7 8] [5 6 7 8] [5 6 7 8] [5 6 7 8])
+(at (select {a: v r: (he v) from: t where: (> v 1)}) 'r) -- (list [5 6 7 8] [5 6 7 8] [5 6 7 8])
+(at (select {a: v r: (het v) from: t}) 'r) -- (list [4 3] [4 3] [4 3] [4 3])
+(at (select {r: (het v) a: v from: t}) 'r) -- (list [4 3] [4 3] [4 3] [4 3])
+(at (select {a: v r: ((fn [x] (enlist (top x 2))) v) from: t}) 'r) -- (list [4 3] [4 3] [4 3] [4 3])
+(at (select {a: v r: (het v) from: t where: (> v 1)}) 'r) -- (list [4 3] [4 3] [4 3])
+(at (select {a: v r: (hec v) from: t}) 'r) -- (list [1 2 3 4] [1 2 3 4] [1 2 3 4] [1 2 3 4])
+(at (select {a: v r: ((fn [x] (enlist (fold concat x))) v) from: t where: (> v 1)}) 'r) -- (list [2 3 4] [2 3 4] [2 3 4])
+;; one row, and no rows
+(at (select {a: v r: (he v) from: t1}) 'r) -- (list [5 6 7 8])
+(count (select {a: v r: (het v) from: t0})) -- 0
+;; written in the query, an enlist of a global's column, and under by: as
+;; before
+(at (select {a: v r: (enlist (at T2 'b)) from: t}) 'r) -- (list (list [5 6 7 8]) (list [5 6 7 8]) (list [5 6 7 8]) (list [5 6 7 8]))
+(at (select {r: (he v) from: t by: k}) 'r) -- (list (list [5 6 7 8]) (list [5 6 7 8]))
+;; a helper that reads no row, with no parameters or given a constant,
+;; raises length beside a row output, as its at spelling (#2626); alone,
+;; the direct call's value as one cell
+(set h0 (fn [] (enlist (at T2 'b))))
+(set hd (fn [zz] (enlist T2.b)))
+(select {a: v r: (h0) from: t}) !- length
+(select {r: (h0) a: v from: t}) !- length
+(select {a: v r: (he 1) from: t}) !- length
+(select {a: v r: (hd 1) from: t}) !- length
+(at (select {r: (he 1) from: t}) 'r) -- (list (list [5 6 7 8]))
+(at (select {r: (he 1) from: t}) 'r) -- (list (he 1))
+(at (select {r: (hd 1) from: t}) 'r) -- (at (select {r: (he 1) from: t}) 'r)
+;; dotted, as its at spelling
+(at (select {a: v r: (hd v) from: t}) 'r) -- (at (select {a: v r: (he v) from: t}) 'r)

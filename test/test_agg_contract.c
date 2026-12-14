@@ -49,7 +49,7 @@ static void contract_teardown(void) {
 
 static const char* const unary_names[] = {
     "count", "sum", "avg", "min", "max", "first", "last", "prod",
-    "var", "var_pop", "stddev", "dev_pop", "all", "any", "med"
+    "var", "var_pop", "stddev", "dev", "all", "any", "med"
 };
 static const struct {
     int8_t input;
@@ -654,12 +654,12 @@ static test_result_t test_derived_key_per_symbol_route(void) {
      * workers from here on, whatever the host's count. */
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(8), RAY_OK);
-    r = ray_eval_str("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_dkgate\") "
-                     "(set j (til 240000)) "
-                     "(set uu (as 'SYMBOL (map (fn [k] (format (if (== 0 (% k 2)) \"http://a/%.html\" \"https://b/%.php\") (% k 50000))) j))) "
-                     "(set ww (as 'SYMBOL (map (fn [k] (format \"w%\" k)) j))) "
-                     "(.db.splayed.set \"/tmp/rf_agg_contract_dkgate/t\" (table [w u v] (list ww uu (% j 7)))) "
-                     "(set TF (.db.splayed.get \"/tmp/rf_agg_contract_dkgate/t\")) 0)");
+    r = ray_eval_str(ray_test_tmp("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_dkgate\") "
+                                  "(set j (til 240000)) "
+                                  "(set uu (as 'SYMBOL (map (fn [k] (format (if (== 0 (% k 2)) \"http://a/%.html\" \"https://b/%.php\") (% k 50000))) j))) "
+                                  "(set ww (as 'SYMBOL (map (fn [k] (format \"w%\" k)) j))) "
+                                  "(.db.splayed.set \"/tmp/rf_agg_contract_dkgate/t\" (table [w u v] (list ww uu (% j 7)))) "
+                                  "(set TF (.db.splayed.get \"/tmp/rf_agg_contract_dkgate/t\")) 0)"));
     TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
     ray_derived_key_mem_budget_set_for_test(16 * 1024 * 1024);
     agg_route_reset();
@@ -728,9 +728,9 @@ static test_result_t test_derived_key_per_symbol_route(void) {
      * order of the texts, as the materialized inner select's do: a kind
      * the second half of the rows alone shows comes last, whatever task
      * coded its rows. */
-    r = ray_eval_str("(do (set u3 (as 'SYMBOL (map (fn [k] (format (if (== 0 (% k 2)) \"http://a/%.html\" (< k 120000) \"https://b/%.php\" \"https://c/%.jpg\") (% k 25000))) j))) "
-                     "(.db.splayed.set \"/tmp/rf_agg_contract_dkgate/t3\" (table [w u v] (list ww u3 (% j 7)))) "
-                     "(set TF3 (.db.splayed.get \"/tmp/rf_agg_contract_dkgate/t3\")) 0)");
+    r = ray_eval_str(ray_test_tmp("(do (set u3 (as 'SYMBOL (map (fn [k] (format (if (== 0 (% k 2)) \"http://a/%.html\" (< k 120000) \"https://b/%.php\" \"https://c/%.jpg\") (% k 25000))) j))) "
+                                  "(.db.splayed.set \"/tmp/rf_agg_contract_dkgate/t3\" (table [w u v] (list ww u3 (% j 7)))) "
+                                  "(set TF3 (.db.splayed.get \"/tmp/rf_agg_contract_dkgate/t3\")) 0)"));
     TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
     ray_derived_key_mem_budget_set_for_test(16 * 1024 * 1024);
     agg_route_reset();
@@ -767,7 +767,7 @@ static test_result_t test_derived_key_per_symbol_route(void) {
         TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "the capped pass answers the same groups in the same order");
         ray_release(r);
     }
-    r = ray_eval_str("(.sys.exec \"rm -rf /tmp/rf_agg_contract_dkgate\")");
+    r = ray_eval_str(ray_test_tmp("(.sys.exec \"rm -rf /tmp/rf_agg_contract_dkgate\")"));
     if (r) ray_release(r);
 #endif
     /* A user lambda shadowing `substr` is what the compiled key would call. */
@@ -836,14 +836,12 @@ static test_result_t test_text_projection_budget_routes(void) {
           "(and (all (== (as 'STR (at R 'kind)) [\"html\" \"php\"])) (all (== (at R 'c) [2000 4000])) "
           "(all (== (at R 'd) (at (select {from: (select {from: MI by: [kind v]}) by: [kind] d: (count v) asc: kind}) 'd))))" },
         /* row-wise: compared with a STR column (k = 0, 1 mod 3 match: 4000
-         * rows), with another output (every row), shadowed, named twice */
+         * rows), with another output (every row), shadowed */
         { "(set R (select {from: (select {from: Ts lu: (lower URL) kind: (if (like lu \"*.html\") \"html\" \"php\") s: s v: v}) where: (== kind s) c: (count v)}))", 0,
           "(all (== (at R 'c) [4000]))" },
         { "(set R (select {from: (select {from: Ts lu: (lower URL) kind: (if (like lu \"*.html\") \"html\" \"php\") k2: (if (like lu \"*.php\") \"php\" \"html\") v: v}) where: (== kind k2) c: (count v)}))", 0,
           "(all (== (at R 'c) [6000]))" },
         { "(set R (select {from: (select {from: TSh URL: (lower URL) kind: (if (like URL \"*7.html\") \"a\" \"b\") v: v}) by: kind c: (count v) asc: kind}))", 0,
-          "(and (all (== (as 'STR (at R 'kind)) [\"a\" \"b\"])) (all (== (at R 'c) [600 5400])))" },
-        { "(set R (select {from: (select {from: TSh lu: (lower URL) lu: (upper URL) kind: (if (like lu \"*7.HTML\") \"a\" \"b\") v: v}) by: kind c: (count v) asc: kind}))", 0,
           "(and (all (== (as 'STR (at R 'kind)) [\"a\" \"b\"])) (all (== (at R 'c) [600 5400])))" },
         /* an effect under the alias: once per row */
         { "(do (set h3 0) (set tick (fn [x] (do (set h3 (+ h3 1)) (lower x)))) (set R (select {from: (select {from: T lu: (tick URL) kind: (if (like lu \"*.html\") \"html\" \"php\") v: v}) by: kind c: (count v) asc: kind})))", 0,
@@ -916,13 +914,13 @@ static test_result_t test_text_projection_budget_routes(void) {
      * of two partitions, whose column is no one vector: row-wise.  Both
      * the materialized select's groups (html rows 1000 per w, php 2000)
      * and distinct counts. */
-    r = ray_eval_str("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_tpb\") "
-                     "(.db.splayed.set \"/tmp/rf_agg_contract_tpb/s/t/\" T \"/tmp/rf_agg_contract_tpb/s/.sym\") "
-                     "(set TS (.db.splayed.get \"/tmp/rf_agg_contract_tpb/s/t/\" \"/tmp/rf_agg_contract_tpb/s/.sym\")) "
-                     "(.db.splayed.set \"/tmp/rf_agg_contract_tpb/p/2024.01.01/t/\" (take T 3000) \"/tmp/rf_agg_contract_tpb/p/.sym\") "
-                     "(.db.splayed.set \"/tmp/rf_agg_contract_tpb/p/2024.01.02/t/\" (take T -3000) \"/tmp/rf_agg_contract_tpb/p/.sym\") "
-                     "(set TP (.db.parted.get \"/tmp/rf_agg_contract_tpb/p/\" 't)) "
-                     "(set OS (select {from: MI by: [kind w] c: (count v) d: (count (distinct v)) asc: [kind w]})) 0)");
+    r = ray_eval_str(ray_test_tmp("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_tpb\") "
+                                  "(.db.splayed.set \"/tmp/rf_agg_contract_tpb/s/t/\" T \"/tmp/rf_agg_contract_tpb/s/.sym\") "
+                                  "(set TS (.db.splayed.get \"/tmp/rf_agg_contract_tpb/s/t/\" \"/tmp/rf_agg_contract_tpb/s/.sym\")) "
+                                  "(.db.splayed.set \"/tmp/rf_agg_contract_tpb/p/2024.01.01/t/\" (take T 3000) \"/tmp/rf_agg_contract_tpb/p/.sym\") "
+                                  "(.db.splayed.set \"/tmp/rf_agg_contract_tpb/p/2024.01.02/t/\" (take T -3000) \"/tmp/rf_agg_contract_tpb/p/.sym\") "
+                                  "(set TP (.db.parted.get \"/tmp/rf_agg_contract_tpb/p/\" 't)) "
+                                  "(set OS (select {from: MI by: [kind w] c: (count v) d: (count (distinct v)) asc: [kind w]})) 0)"));
     TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
     static const char* const stored[] = {
         "(set R (select {from: (select {from: TS lu: (lower URL) kind: (if (like lu \"*.html\") \"html\" \"php\") w: w v: v}) by: [kind w] c: (count v) d: (count (distinct v)) asc: [kind w]}))",
@@ -937,7 +935,7 @@ static test_result_t test_text_projection_budget_routes(void) {
         TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "%s: the materialized select's groups", stored[c]);
         ray_release(r);
     }
-    r = ray_eval_str("(.sys.exec \"rm -rf /tmp/rf_agg_contract_tpb\")");
+    r = ray_eval_str(ray_test_tmp("(.sys.exec \"rm -rf /tmp/rf_agg_contract_tpb\")"));
     if (r) ray_release(r);
 #endif
     PASS();
@@ -1256,10 +1254,10 @@ static test_result_t test_if_coded_route(void) {
     ray_release(r);
 #ifndef RAY_OS_WINDOWS
     /* a parted table: row-wise, the same groups */
-    r = ray_eval_str("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_ifc\") "
-                     "(.db.splayed.set \"/tmp/rf_agg_contract_ifc/p/2024.01.01/t/\" (take T 36000) \"/tmp/rf_agg_contract_ifc/p/.sym\") "
-                     "(.db.splayed.set \"/tmp/rf_agg_contract_ifc/p/2024.01.02/t/\" (take T -36000) \"/tmp/rf_agg_contract_ifc/p/.sym\") "
-                     "(set TP (.db.parted.get \"/tmp/rf_agg_contract_ifc/p/\" 't)) 0)");
+    r = ray_eval_str(ray_test_tmp("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_ifc\") "
+                                  "(.db.splayed.set \"/tmp/rf_agg_contract_ifc/p/2024.01.01/t/\" (take T 36000) \"/tmp/rf_agg_contract_ifc/p/.sym\") "
+                                  "(.db.splayed.set \"/tmp/rf_agg_contract_ifc/p/2024.01.02/t/\" (take T -36000) \"/tmp/rf_agg_contract_ifc/p/.sym\") "
+                                  "(set TP (.db.parted.get \"/tmp/rf_agg_contract_ifc/p/\" 't)) 0)"));
     TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
     agg_route_reset();
     r = ray_eval_str("(set RP (select {from: (select {from: TP lu: (lower s) kind: (if (like lu \"*.html\") \"html\" (like lu \"*.php\") \"php\" \"other\") w: w x: x}) by: [kind w] c: (count x) asc: [kind w]}))");
@@ -1269,7 +1267,7 @@ static test_result_t test_if_coded_route(void) {
     TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
     TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "the parted table's groups row-wise");
     ray_release(r);
-    r = ray_eval_str("(.sys.exec \"rm -rf /tmp/rf_agg_contract_ifc\")");
+    r = ray_eval_str(ray_test_tmp("(.sys.exec \"rm -rf /tmp/rf_agg_contract_ifc\")"));
     if (r) ray_release(r);
 #endif
     PASS();
@@ -2682,7 +2680,7 @@ static test_result_t test_native_binary_output(void) {
 
 static test_result_t test_nullable_differential(void) {
     const char* types[] = {"I16", "I32", "I64", "F32", "F64", "DATE", "TIME", "TIMESTAMP", "SYM", "STR"};
-    const char* operations[] = {"sum v", "min v", "max v", "avg v", "var v", "var_pop v", "stddev v", "dev_pop v", "prod v", "first v", "last v", "med v", "mode v", "quantile v 0.25", "top v 2", "bot v 2"};
+    const char* operations[] = {"sum v", "min v", "max v", "avg v", "var v", "var_pop v", "stddev v", "dev v", "prod v", "first v", "last v", "med v", "mode v", "quantile v 0.25", "top v 2", "bot v 2"};
     for (size_t t = 0; t < sizeof(types)/sizeof(types[0]); t++) {
         char source[512];
         if (t < 8) {
@@ -3562,14 +3560,17 @@ static test_result_t test_parallel_dominant_consumers(void) {
     PASS();
 }
 
-/* Exercise inference failures without relying on allocator fault timing. */
+/* Exercise inference failures without relying on allocator fault timing.
+ * The probe is made as the core makes its own natives: a native an
+ * embedder makes (ray_fn_unary) may have an effect and is never called
+ * over no rows (#2585). */
 static const char* empty_probe_error;
 static ray_t* empty_probe(ray_t* input) {
     (void)input;
     return ray_error(empty_probe_error, "empty inference probe");
 }
 static test_result_t test_empty_inference_errors(void) {
-    ray_t* fn = ray_fn_unary("empty_probe", RAY_FN_AGGR, empty_probe);
+    ray_t* fn = ray_fn_core_unary("empty_probe", RAY_FN_AGGR, empty_probe);
     TEST_ASSERT_NOT_NULL(fn);
     ray_env_set(ray_sym_intern("empty_probe", 11), fn);
     ray_release(fn);
@@ -3578,7 +3579,9 @@ static test_result_t test_empty_inference_errors(void) {
         empty_probe_error = codes[i];
         ray_t* out = ray_eval_str("(select {from:(table [k v] (list [1 2] [3 4])) by:k where:(< k 0) a:(empty_probe v)})");
         TEST_ASSERT_NOT_NULL(out);
-        if (i < 2) {
+        /* type: the error this aggregate raises over rows, raised by the
+         * select's run over a row when its where: keeps none (#2052) */
+        if (i < 1) {
             TEST_ASSERT_FALSE(RAY_IS_ERR(out));
             TEST_ASSERT_EQ_I(ray_table_nrows(out), 0);
             ray_t* col = ray_table_get_col(out, ray_sym_intern("a", 1));
@@ -3589,6 +3592,50 @@ static test_result_t test_empty_inference_errors(void) {
             TEST_ASSERT_STR_EQ(ray_err_code(out), codes[i]);
         }
         ray_release(out);
+    }
+    PASS();
+}
+
+/* A builtin a restricted connection may not call is not called to type an
+ * empty column either: a select whose where: keeps no row calls each
+ * aggregate once over an empty vector only when the call is allowed, and
+ * raises access where it is not, as the call does.  The probe counts its
+ * calls; run unrestricted, each form reaches it. */
+static int64_t restricted_probe_calls;
+static ray_t* restricted_probe(ray_t* input) {
+    (void)input;
+    restricted_probe_calls++;
+    return ray_i64(0);
+}
+static test_result_t test_empty_group_restricted_probe(void) {
+    ray_t* fn = ray_fn_unary("rprobe", RAY_FN_AGGR | RAY_FN_RESTRICTED, restricted_probe);
+    TEST_ASSERT_NOT_NULL(fn);
+    ray_env_set(ray_sym_intern("rprobe", 6), fn);
+    ray_release(fn);
+    ray_t* t = ray_eval_str("(set T (table [k v w] (list [\"a\" \"b\"] [1 2] [1.5 2.5])))");
+    TEST_ASSERT_NOT_NULL(t); TEST_ASSERT_FALSE(RAY_IS_ERR(t));
+    ray_release(t);
+    const char* forms[] = {
+        "(select {from: T by: k where: (== k \"z\") a: (rprobe v)})",
+        "(select {from: T by: k where: (== k \"z\") s: (sum v) a: (rprobe v) m: (med w) d: (distinct v) n: (count v) f: (first w)})",
+        "(select {from: T by: k where: (== k \"z\") a: (rprobe (do (let p v) p))})",
+    };
+    for (int i = 0; i < 3; i++) {
+        restricted_probe_calls = 0;
+        ray_t* out = ray_eval_str(forms[i]);
+        TEST_ASSERT_NOT_NULL(out);
+        if (RAY_IS_ERR(out)) ray_error_free(out); else ray_release(out);
+        int64_t open_calls = restricted_probe_calls;
+        restricted_probe_calls = 0;
+        ray_eval_set_restricted(true);
+        out = ray_eval_str(forms[i]);
+        ray_eval_set_restricted(false);
+        TEST_ASSERT_NOT_NULL(out);
+        bool refused = RAY_IS_ERR(out) && strcmp(ray_err_code(out), "access") == 0;
+        if (RAY_IS_ERR(out)) ray_error_free(out); else ray_release(out);
+        TEST_ASSERT_TRUE(open_calls > 0);
+        TEST_ASSERT_EQ_I(restricted_probe_calls, 0);
+        TEST_ASSERT_TRUE(refused);
     }
     PASS();
 }
@@ -5158,10 +5205,10 @@ static bool pfs_evict(void) {
     DIR* d = opendir(ray_test_tmp(PFS_DIR));
     if (!d) return false;
     bool ok = true;
-    char path[512];
+    char path[1024];
     for (struct dirent* e; (e = readdir(d)); ) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        snprintf(path, sizeof path, "%s%s", ray_test_tmp(PFS_DIR), e->d_name);
+        TEST_PATHF(path, "%s%s", ray_test_tmp(PFS_DIR), e->d_name);
         int fd = open(path, O_RDONLY);
         if (fd < 0) continue;
         if (fdatasync(fd) != 0 || posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) != 0) ok = false;
@@ -8328,6 +8375,7 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/cd_bounded_select", test_cd_bounded_select, contract_setup, contract_teardown },
     { "agg_contract/cd_bounded_filtered", test_cd_bounded_filtered, contract_setup, contract_teardown },
     { "agg_contract/empty_inference_errors", test_empty_inference_errors, contract_setup, contract_teardown },
+    { "agg_contract/empty_group_restricted_probe", test_empty_group_restricted_probe, contract_setup, contract_teardown },
     { "agg_contract/nth_bounds", test_nth_bounds, contract_setup, contract_teardown },
     { "agg_contract/native_binary_output", test_native_binary_output, contract_setup, contract_teardown },
     { "agg_contract/native_streaming_output", test_native_streaming_output, contract_setup, contract_teardown },

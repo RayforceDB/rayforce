@@ -12,7 +12,7 @@
 | | | |
 |---|---|---|
 | [Arithmetic](#arithmetic) (24) | [Comparison](#comparison) (8) | [Logic](#logic) (3) |
-| [Aggregation](#aggregation) (25) | [Higher-Order](#higher-order) (13) | [Collection](#collection) (41) |
+| [Aggregation](#aggregation) (24) | [Higher-Order](#higher-order) (13) | [Collection](#collection) (41) |
 | [Sorting & Ordering](#sorting) (10) | [Control Flow & Special Forms](#control) (13) | [Table Operations](#table-ops) (21) |
 | [Query](#query) (4) | [Joins](#joins) (7) | [Pivot](#pivot) (1) |
 | [Linear Algebra](#linalg) (5) | [String](#string-ops) (11) | [Temporal](#temporal) (4) |
@@ -79,7 +79,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.repl.definition` | Where the function a named global holds was written: file, `(fn …)` span, text, and a digest of the loaded source |
 | `.repl.signature` | How a named global is called: kind, calling convention, special form, lambda parameters, documented usage; calls nothing |
 | `.sys.cmd` | Run a system command by name (`env`, `timeit`, `listen`), or else the string as a shell command, returning its exit code (128 + the signal number for a command a signal killed) |
-| `.sys.listen` | Bind an IPC listener on a TCP port |
+| `.sys.listen` | Bind an IPC listener on a TCP port (0: a free one the kernel picks); returns the listener id |
 | `.sys.trust` | Mark lambdas a restricted (`-U`) caller may run with the restriction lifted, isolated from the caller; returns its argument |
 | `.time.sleep` | Block the calling thread for `ms` milliseconds (an integer) or a timespan; returns null |
 | `.time.timer.del` | Cancel a scheduled timer by id; returns null |
@@ -96,13 +96,12 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `cols` | Get table column names |
 | `cos` | Cosine, radians; returns f64 |
 | `count` | Count of elements |
-| `date` | Current date, or extract date from timestamp; answers a DATE |
+| `date` | Current date, or the date of a DATE or TIMESTAMP (atom or vector); answers a DATE |
 | `dd` | Day of the month (1 to 31) of a date or timestamp |
 | `de` | Deserialize from binary format back to value; a list holding an error value (built in C, never in Rayfall, where a caught error is a dict) reads back as its first error |
 | `deltas` | Adjacent differences, of the type `-` gives: TIMESTAMP → TIMESPAN, TIME → TIMESPAN, DATE → I32 (days), TIMESPAN → TIMESPAN, other integers → I64, floats → F64; first row is null |
 | `desc` | Sort descending |
 | `dev` | Population standard deviation; a vector of another type than numbers and temporals is a type error, empty or not |
-| `dev_pop` | Population standard deviation |
 | `differ` | Boolean change flag versus previous row; first row is true |
 | `distinct` | Remove duplicates, keeping each value at its first occurrence |
 | `diverse` | Check if all elements are unique (no duplicates) |
@@ -128,9 +127,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `idesc` | Indices that would sort descending (grade down) |
 | `inv` | Inverse of a square matrix |
 | `key` | Get column names (table) or keys (dict) |
-| `lag` | Shift values one row back; first row is null/sentinel |
 | `last` | Last element of a vector |
-| `lead` | Shift values one row forward; last row is null/sentinel |
 | `load` | Load and evaluate a Rayfall script file. A relative path is tried against the working directory, then below `RAYFORCE_HOME` when set; absolute paths are used as given; a failure names every path tried |
 | `log` | Natural logarithm |
 | `lower` | Lowercase string or symbol atoms/vectors |
@@ -172,7 +169,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `sym-name` | Resolve integer sym IDs to symbols (passthrough for sym atoms) |
 | `tan` | Tangent, radians; returns f64 |
 | `til` | Generate range [0..n) |
-| `time` | Current wall-clock time (millisecond resolution), or extract time from timestamp; answers a TIME |
+| `time` | Current wall-clock time (millisecond resolution), or the time of day of a TIME or TIMESTAMP (atom or vector); answers a TIME |
 | `trim` | Strip leading/trailing whitespace |
 | `type` | Get the type name of a value; a function value answers `UNARY`, `BINARY`, `VARY` or `LAMBDA` |
 | `ungroup` | Flatten a grouped table's nested list columns into one row per element |
@@ -212,7 +209,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `at` | Index a collection; vector keys batch dictionary lookups. A typed vector indexed by an integer vector keeps its type: a null or out-of-range index gives the type's null (`false`/`0x00` for BOOL/U8) |
 | `bin` | Binary search — left boundary (sorted input) |
 | `binr` | Binary search — right boundary (sorted input) |
-| `bot` | Smallest N elements (ascending) |
+| `bot` | Smallest N elements (ascending); a `LIST` of atoms of one numeric or temporal type as its vector |
 | `concat` | Join two atoms, vectors or lists, mixed types giving a list |
 | `cov` | Population covariance over paired non-null numeric inputs |
 | `cross` | Cartesian product as pairs |
@@ -225,10 +222,10 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `except` | Elements of A not in B. Not a set: the duplicates of A are kept |
 | `fill` | Replace null values; the replacement is the first argument; f32 input stays f32 |
 | `filter` | Keep elements where boolean mask is true |
-| `find` | Find index of first occurrence |
+| `find` | Find index of first occurrence; a date, time or timestamp finds one of another of those types by its instant, as `==` meets them |
 | `get` | Lookup key in dict or column in table |
 | `identical` | Whole-value equality: same type, shape and contents; returns one boolean |
-| `in` | Membership test; a string in a list is one whole value |
+| `in` | Membership test; a string in a list is one whole value; a date, time or timestamp meets one of another of those types by its instant, as `==` does |
 | `let` | Bind value to local variable (lexical scope); at the top level it binds a global, refused for a restricted caller |
 | `like` | Glob-style pattern match: `*` any run, `?` one character, `[abc]`, `[a-z]` or `[!abc]` a character class |
 | `lsq` | `(lsq b a)` is `b mmu inv a` for a square `a`; for an `a` with more columns than rows, the least-squares solution |
@@ -259,7 +256,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `str-join` | Join string/symbol atoms, vectors, or lists with a delimiter |
 | `table` | Create table from column names and list of vectors |
 | `take` | Take first N elements (negative N takes from end); past the length it cycles |
-| `top` | Largest N elements (descending) |
+| `top` | Largest N elements (descending); a `LIST` of atoms of one numeric or temporal type as its vector |
 | `trunc` | Floor a DATE, TIME or TIMESTAMP (atom or vector) to the start of the calendar or clock unit that holds it |
 | `try` | Error handling: (try expr handler-fn-or-fallback-value); the handler gets the raised value, or `{code msg}` for an engine error (`usage` when it is about a builtin's call, `trace`, its frames, when it was raised inside a function, `remote`, the frames of a server it came back from) |
 | `unify` | A two-element list of both values, as given (no merge, no type coercion) |
@@ -271,7 +268,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `write-bytes` | Write a `U8` byte vector to a file |
 | `wsum` | Weighted sum, `sum(weights * values)`, skipping null pairs |
 | `xasc` | Sort table ascending by column(s) |
-| `xbar` | Round down to nearest multiple (bucketing) |
+| `xbar` | Round down to nearest multiple (bucketing); with a float operand it is `floor(x / b) * b` in a query as in a direct call, `(xbar 0.5 0.1)` → `0.5` ([#2744](https://github.com/RayforceDB/rayforce/issues/2744)) |
 | `xcol` | Rename all table columns; names must match column count |
 | `xcols` | Project/reorder named columns |
 | `xdesc` | Sort table descending by column(s) |
@@ -349,6 +346,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.sys.gc` | Trigger GC / heap flush, returns `0`; mode `1` also releases free pages now, best effort |
 | `.sys.info` | Host and process info (cores, page size, total memory, workers, pid, hostname) |
 | `.sys.join.par.min` | Read or set the probe-side rows from which a hash join's probe goes parallel; returns the value in effect |
+| `.sys.listeners` | The process's TCP listeners as a table: `id`, the `host` address and the `port` each is bound to. Refused under `-U`, as `.sys.listen` is |
 | `.sys.mem` | Memory allocator statistics (alloc / peak / slab hits) |
 | `.sys.prof` | Last profiled query's per-step statistics as a table (opt-in via `:t`) |
 | `.sys.profile` | Per-call-site profile of Rayfall code as a table (opt-in via `.sys.profile.enable`) |
@@ -386,6 +384,8 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `if` | Conditional: (if c1 r1 c2 r2 ... else?) — first truthy condition wins |
 | `inner-join` | Inner join — only matching rows from both sides |
 | `insert` | Append rows, or grow a parted table's in-memory live tail with an explicit partition key |
+| `lag` | Shift values one row back, or `n` rows; the first rows are null/sentinel |
+| `lead` | Shift values one row forward, or `n` rows; the last rows are null/sentinel |
 | `left-join` | Left join — all left rows, unmatched filled with null. Keys are a symbol list |
 | `list` | A list of its arguments, of any types |
 | `map` | `(map f v)` applies `f` to each element of `v`; `(map f val v)` calls `f(val, elem)` for each element, passing `val` whole each time |
@@ -455,7 +455,7 @@ Arithmetic operators auto-map over vectors and broadcast scalars. Numeric typed-
 | `reciprocal` | unary | atomic/DAG | Reciprocal `1/x`; zero returns `0Nf` | `(reciprocal 4)` → `0.25` |
 | `signum` | unary | atomic/DAG | Sign as i64: `-1`, `0`, or `1`; null stays null | `(signum -3.5)` → `-1` |
 | `pow` | binary | atomic/DAG | Power (x^y, returns f64; lowers in query expressions) | `(pow 2 10)` → `1024.0` |
-| `xbar` | binary | atomic | Round down to nearest multiple (bucketing) | `(xbar [3 7 12] 5)` → `[0 5 10]` |
+| `xbar` | binary | atomic | Round down to nearest multiple (bucketing); with a float operand it is `floor(x / b) * b` in a query as in a direct call, `(xbar 0.5 0.1)` → `0.5` ([#2744](https://github.com/RayforceDB/rayforce/issues/2744)) | `(xbar [3 7 12] 5)` → `[0 5 10]` |
 
 ```lisp
 ; Vector arithmetic — atomic ops broadcast scalars
@@ -503,8 +503,8 @@ Boolean logic operators. Work on scalars and vectors alike.
 
 | Function | Type | Flags | Description | Example |
 |---|---|---|---|---|
-| `and` | binary | — | Logical AND; element-wise on vectors and lists, each element by its truthiness (zero, null and NaN are false), in a query too (lengths must match) | `(and true false)` → `false` |
-| `or` | binary | — | Logical OR; element-wise on vectors and lists, each element by its truthiness, in a query too (lengths must match) | `(or true false)` → `true` |
+| `and` | binary | — | Logical AND; element-wise on vectors and lists, each element by its truthiness (zero, null and NaN are false), in a query too (lengths must match); under `by:`, an operand that reads a group's aggregate and gives one value over every group's values is a `domain` error wherever it stands, when a group reaches it ([select](../queries/select.md), [#2136](https://github.com/RayforceDB/rayforce/issues/2136)) | `(and true false)` → `false` |
+| `or` | binary | — | Logical OR; element-wise on vectors and lists, each element by its truthiness, in a query too (lengths must match); under `by:`, an operand that reads a group's aggregate and gives one value over every group's values is a `domain` error wherever it stands, when a group reaches it ([select](../queries/select.md), [#2136](https://github.com/RayforceDB/rayforce/issues/2136)) | `(or true false)` → `true` |
 | `not` | unary | — | Logical NOT; element-wise over a BOOL, numeric or temporal vector (zero and null are not true) | `(not true)` → `false` |
 
 ```lisp
@@ -533,7 +533,6 @@ Aggregation functions reduce vectors to scalar values. Functions marked **aggr**
 | `mode` | unary | aggr | Most frequent non-null value; ties keep the first encountered value | `(mode [1 2 2 3])` → `2` |
 | `dev` | unary | aggr | Population standard deviation; a vector of another type than numbers and temporals is a type error, empty or not | `(dev [2 4 4 4 5 5 7 9])` → `2.0` |
 | `stddev` | unary | aggr | Sample standard deviation (Bessel-corrected; not an alias of `dev`); a vector of another type than numbers and temporals is a type error, empty or not | `(stddev [1 2 3])` → `1.0` |
-| `dev_pop` | unary | aggr | Population standard deviation | `(dev_pop [1 2 3])` |
 | `var` | unary | aggr | Sample variance; a vector of another type than numbers and temporals is a type error, empty or not | `(var [1 2 3])` → `1.0` |
 | `var_pop` | unary | aggr | Population variance ([accuracy](../language/math.md#variance-and-standard-deviation-accuracy)) | `(var_pop [1 2 3])` |
 | `pearson_corr` | binary | aggr | Pearson correlation over paired non-null numeric inputs | `(pearson_corr [1 2 3] [2 4 6])` → `1.0` |
@@ -543,6 +542,21 @@ Aggregation functions reduce vectors to scalar values. Functions marked **aggr**
 | `wavg` | binary | aggr | Weighted average, `wsum / sum(weights)`; null for zero total weight | `(wavg [1 3] [10 20])` → `17.5` |
 | `quantile` | binary | aggr | Exact linear-interpolated quantile; probability is `0.0..1.0`; a vector of another type than numbers and temporals is a type error, empty or not | `(quantile [1 2 3 4] 0.5)` → `2.5` |
 | `percentile` | binary | aggr | Exact linear-interpolated percentile; probability is `0..100` | `(percentile [1 2 3 4] 50)` → `2.5` |
+
+A `LIST` whose cells are all atoms of one temporal type (DATE, TIME,
+TIMESTAMP or TIMESPAN) is reduced by `min`, `max`, `avg`, `med`, `dev`,
+`stddev`, `var`, `var_pop`, `sum`, `quantile`, `percentile`, `top`
+and `bot` as the vector of those cells is, with the same value, type and
+nulls: `(max (list 2026.01.01 2026.01.02))` is `2026.01.02`, as
+`(max (concat 2026.01.01 2026.01.02))` is. `top` and `bot` take a `LIST` of
+atoms of one numeric type the same way: `(top (list 1i 3i) 1)` is the I32
+vector `[3]`, as `(top (concat 1i 3i) 1)` is; on a `LIST` of mixed cells
+they stay a `type` error. One exception keeps another type: `med`,
+`quantile` and `percentile` of a `LIST` of TIMESPAN nulls only answer `0Nf`,
+where the vector answers `0Nn` ([#2016](https://github.com/RayforceDB/rayforce/issues/2016)). Where the
+vector form is a `type` error (`sum` of DATEs, `prod`, `all`, `any`), or the
+cells have more than one type (`(max (list 2026.01.01 2026.01.02D00:00:00.000000000))`,
+`(max (list 2026.01.01 1))`), the list is the `type` error it was.
 
 Numeric reducers skip nulls where applicable. Pairwise binary reducers skip a row when either vector input is null. Inside `select`/`by:`, these reducers lower to morsel-based DAG aggregation paths that can run in parallel and poll for cancellation.
 
@@ -579,7 +593,7 @@ Functions that take other functions as arguments for mapping, folding, and filte
 | Function | Type | Flags | Description | Example |
 |---|---|---|---|---|
 | `map` | variadic | — | `(map f v)` applies `f` to each element of `v`; `(map f val v)` calls `f(val, elem)` for each element, passing `val` whole each time (a collection `val` gives one row per element; same as `map-right`). Same-type atom results form a typed vector, otherwise a list. String results that repeat shared strings beyond 1 GiB of extra data ([values that repeat their parts](../data-types/collections.md#values-that-repeat-their-parts)) fail with `limit`. Exactly 2 or 3 arguments, else `domain` | `(map (fn [x] (* x 2)) [1 2 3])` → `[2 4 6]`, `(map + 100 [1 2 3])` → `[101 102 103]` |
-| `pmap` | variadic | — | `map` with the calls run in parallel on the pool's workers when the function is proven pure and the calls are worth it; the same result, result types, error and 2 or 3 arguments as `map`, else `domain` | `(pmap (fn [x] (* x x)) [1 2 3])` → `[1 4 9]` |
+| `pmap` | variadic | — | `map` with the calls run in parallel on the pool's workers when the function is proven pure and the calls are worth it; the same result, result types, error and 2 or 3 arguments as `map`, else `domain`. No call is made twice: a failed call's error is the answer, not made again | `(pmap (fn [x] (* x x)) [1 2 3])` → `[1 4 9]` |
 | `fold` | variadic | — | Reduce with a function, from an initial value or else the first element | `(fold + 0 [1 2 3])` → `6` |
 | `fold-left` | variadic | — | Left-associative fold | `(fold-left - 10 [1 2 3])` → `4` |
 | `fold-while` | variadic | — | Fold that stops when the accumulator fails pred | `(fold-while (fn [a] (< a 100)) + 0 (til 1000))` → `105` |
@@ -662,30 +676,30 @@ list and read it back with `first`:
 
 Operations on vectors and lists as collections — set operations, indexing, searching, and construction.
 
-Outside queries, `in` matches null to null. `not-in` inverts each membership result, preserving nested list/vector shapes. For numeric, temporal, SYM, and GUID membership evaluated during a query (including called functions), null input rows return `false` for both operations. STR membership is not supported by the typed query-plan kernel. A string atom tested against a list is one whole value and returns one boolean: `(in "ab" (list "ab" "c"))` → `true`. A string tested against a string returns one result per character: `(in "ab" "abc")` → `[true true]`. A vector or list of strings is tested element by element: `(in ["p" "qq"] (list "qq"))` → `[false true]`. In a query, a `SYM` column against a string, a string vector or a list of strings reads each string as the symbol it spells, as `==` does: `(select {from: t where: (in s (list "a" "b"))})` keeps the rows holding `'a` or `'b`; each string is looked up in the column's own symbols (a string no row holds matches nothing), and `""` selects the null rows, as `(== s "")` does, whether the set is written out, bound to a name or computed while the query runs (`(in s (concat ["a"] [""]))`, `(in s (f "a"))`); a `GUID` column against strings is a `type` error, as for `==`.
+Outside queries, `in` matches null to null. `not-in` inverts each membership result, preserving nested list/vector shapes. For numeric, temporal, SYM, and GUID membership evaluated during a query (including called functions), null input rows return `false` for both operations. A string's `""` is a value, not a null, in a query as outside one: `(in s ["" "a"])` over a STR column keeps the `""` rows, `not-in` keeps them when the set leaves `""` out, and `(in "" s)` is `true` when the column holds `""`, as `(== s "")` reads them. A string atom tested against a list is one whole value and returns one boolean: `(in "ab" (list "ab" "c"))` → `true`. A string tested against a string returns one result per character: `(in "ab" "abc")` → `[true true]`. A vector or list of strings is tested element by element: `(in ["p" "qq"] (list "qq"))` → `[false true]`. In a query, a `SYM` column against a string, a string vector or a list of strings reads each string as the symbol it spells, as `==` does: `(select {from: t where: (in s (list "a" "b"))})` keeps the rows holding `'a` or `'b`; each string is looked up in the column's own symbols (a string no row holds matches nothing), and `""` selects the null rows, as `(== s "")` does, whether the set is written out, bound to a name or computed while the query runs (`(in s (concat ["a"] [""]))`, `(in s (f "a"))`); a `GUID` column against strings is a `type` error, as for `==`. As an output of a keyless `select` or of an `update`, an atom's membership in a column, `(in 1 n)`, is one value spread over the rows, taken over the rows a `where:` keeps, however the atom is written: an atom holding an aggregate is its value over those rows, and any other is evaluated once per keyless query, an effect included; a global name bound directly to `in` or `not-in` takes the rule, and so does a `let` or a parameter holding it over a table with no column of its name ([#2723](https://github.com/RayforceDB/rayforce/issues/2723)), while a dict path holding it does not; a column of the queried table named like such a global hides it, so the head is that column, while a column named `in` or `not-in` does not hide the builtin itself, under `by:` too ([#2072](https://github.com/RayforceDB/rayforce/issues/2072)); a call of a lambda written in place whose body calls `in` or `not-in` answers as its body written with the arguments in place, errors included, when the call has one builtin-only body without an effect, distinct parameters, no argument with an effect, at most one argument that may raise and that one read on every path first, and no name a local binds, and as before otherwise, and so does such a call inside the atom, `(in ((fn [z] z) 1) n)` as `(in 1 n)`, and such a call of a global lambda by its name or through `apply` over two atoms written as such, `(g 'x)` as `(in 'x s)`, also through a helper that calls it, `(g2 'x)` with `g2` = `(fn [v] (g v))`, and through a closure whose captured values are all atoms, each written as its value ([Membership of an atom in a column](../queries/select.md#membership-of-an-atom-in-a-column)).
 
-Query `concat` joins text row by row when an operand comes from a source column, including computed text columns. Scalar text operands also retain query string concatenation. Literal and bound collections keep ordinary `concat` semantics, as do calls inside user functions whose operands do not derive from the query's rows. Numeric collection concatenation evaluates over the whole column, or each group inside an aggregate. Non-text collection concatenation is binary. Scalars broadcast to the projected collection length; a one-row input column is still a column. Non-scalar output columns of different lengths are rejected before `take:`; a standalone collection projection may change the row count. When a `where:` selection is applied to a collection projection, its rows must align with the input rows. A `concat` operand the planner has no node for (a reordered, indexed or cast column) is evaluated over the whole column in a projection, matching update, `where:` and `by:`. Inside a helper body a quoted symbol is the symbol itself and a nested helper's free names are globals or source columns, never its caller's formals; helpers built from pure builtins are inlined, never closures. Grouped outputs the planner cannot serve natively keep the requested output order; an output named like a group key keeps both columns, the key first. Helpers the planner cannot inline run as bytecode from a query fallback with row provenance tracked per value: `concat` keeps text semantics through `let`, nested calls and results, a bound vector stays a collection, and a free source-column name is the row's cell (or the whole column) rather than an output alias. Such a helper can also be the `by:` key, evaluated over the rows `where:` keeps: a body built from pure builtins and pure helpers runs whole first, and again row by row when a conditional in it tested a vector or the whole-column run failed (a failed run is swallowed whole, its `raise` payload included); a body with an effect (`set`, `eval`, system or I/O builtins, a computed or unknown callee) runs row by row from the start, so the effect happens once per row, whether the key is written bare (`by: (h x)`) or as a by-dict value (`by: {k: (h x)}`), and the select reads every partition of a parted table for it, skipping none by statistics; callees are followed wherever they are bound, so a pure helper reached through a parameter, a `let` or a capture keeps the whole-column semantics. A source column shadows a global of the same name inside a helper, on the planned path and in fallbacks alike. The same holds for a helper a higher-order builtin calls inside a query (`map`, `pmap`, `apply`, `fold`, `scan`, `prior` and their `-left`, `-right` and `-while` forms), whether it is named or fetched at run time, such as `(map (at (value (env 0)) k) [1 2])`: it sees the column, or the group's rows under `by:`, as the direct call does ([#1762](https://github.com/RayforceDB/rayforce/issues/1762)). A text cell reduced from a column (`first`, `last`, `min`, `max`) is a cell of those rows, so a grouped `(concat (first s) 'zz)` joins each group's cell with the literal, an empty cell is empty text, and a cell of a STR column keeps STR output, at every operand position (a query `concat` takes up to 255 operands).
+Query `concat` joins strings row by row when an operand comes from a source column, including computed text columns; scalar string operands also retain query string concatenation, and so do three or more operands, symbols included, while two strings that read no row (literals, names holding them, pure calls on them) are the direct call's one text value ([#2679](https://github.com/RayforceDB/rayforce/issues/2679), [#2689](https://github.com/RayforceDB/rayforce/issues/2689)). A `concat` of two operands with a symbol operand, a column or an atom, answers as the direct call on the same values: a string beside symbols is a `type` error, and a symbol or a symbol column is appended, a vector treated as any other of its length (the output alone, a `length` error beside the rows or in `update`, each group's direct call under `by:`) ([#2051](https://github.com/RayforceDB/rayforce/issues/2051)); an operand is judged by the value it gives (an `if`, a `do`, a `let` or a cast `(as 'SYM s)`), through a helper or a lambda written in place too, and in a query (`where:`, an output, `update` or `by:`) `in` reads the direct call's mixed list of strings and symbols as a set of symbols ([#1936](https://github.com/RayforceDB/rayforce/issues/1936)). Names join row by row through strings: `(as 'SYM (concat (as 'STR y) "x"))`. Literal and bound collections keep ordinary `concat` semantics, as do calls inside user functions whose operands do not derive from the query's rows. Numeric collection concatenation evaluates over the whole column, or each group inside an aggregate. Non-text collection concatenation is binary. Scalars broadcast to the projected collection length; a one-row input column is still a column. Non-scalar output columns of different lengths are rejected before `take:`; a standalone collection projection may change the row count. When a `where:` selection is applied to a collection projection, its rows must align with the input rows. A `concat` operand the planner has no node for (a reordered, indexed or cast column) is evaluated over the whole column in a projection, matching update, `where:` and `by:`. Inside a helper body a quoted symbol is the symbol itself and a nested helper's free names are globals or source columns, never its caller's formals; helpers built from pure builtins are inlined, in a select without `by:` an alias of one the planner does not lower row by row included ([#2201](https://github.com/RayforceDB/rayforce/issues/2201), [#2250](https://github.com/RayforceDB/rayforce/issues/2250)), never closures. Grouped outputs the planner cannot serve natively keep the requested output order; an output named like a group key keeps both columns, the key first. Helpers the planner cannot inline run as bytecode from a query fallback with row provenance tracked per value: `concat` keeps text semantics through `let`, nested calls and results, a bound vector stays a collection, and a free source-column name is the row's cell (or the whole column) rather than an output alias. In a `select` or an `update`, a call of a helper whose statements before its value bind nothing but a `let` of a pure expression and name no parameter (bound to a global name, a lambda written in place, or called by a helper whose one statement calls it), in a query with no other effect, is written in place as `(do <the statements> <the value>)` first, with any one-statement helper its value calls written in place inside it, so it answers as its body written in place and a statement with an effect runs once for the query; a call that would copy into the query a name a parameter or `let` of the caller hides there is left as written ([#2074](https://github.com/RayforceDB/rayforce/issues/2074)). A head naming a global bound to `if`, `do`, `try`, `fn`, `quote`, `and` or `or` is that form here, as outside a query, unless a parameter, a `let`, a local of the caller or a column of its name hides it, which keeps every call of that alias in the query as written, a parameter or a `let` anywhere in the query included; a global bound to `let` binds nothing ([#2148](https://github.com/RayforceDB/rayforce/issues/2148)). In the `by:` key such a call is written when its statements have an effect, and several calls are written when each one's statements with an effect only `set` data, a helper written inside the value of one with an effect among them; a statement with an effect that reads a column reads the whole column, or the rows `where:` keeps, as the `do` written in place does ([#2092](https://github.com/RayforceDB/rayforce/issues/2092)), except where the written form holds a `reverse`, `asc` or `desc` of a value not known to be a vector ([#2117](https://github.com/RayforceDB/rayforce/issues/2117)) or a `prior` under `if`, `and`, `or` or another form that evaluates its operands as it goes, or in an `update` beside an `if` ([#2118](https://github.com/RayforceDB/rayforce/issues/2118)), or a `prior` argument meets a global's value ([#2119](https://github.com/RayforceDB/rayforce/issues/2119)), or several calls beside one with an effect read a global; the query's other calls are then written only as before [#2092](https://github.com/RayforceDB/rayforce/issues/2092). Such a helper can also be the `by:` key, evaluated over the rows `where:` keeps: a body built from pure builtins and pure helpers runs whole first, and again row by row when a conditional in it tested a vector or the whole-column run failed (a failed run is swallowed whole, its `raise` payload included); a body with an effect (`set`, `eval`, system or I/O builtins, a computed or unknown callee) runs row by row from the start, so the effect happens once per row, whether the key is written bare (`by: (h x)`) or as a by-dict value (`by: {k: (h x)}`), and the select reads every partition of a parted table for it, skipping none by statistics; callees are followed wherever they are bound, so a pure helper reached through a parameter, a `let` or a capture keeps the whole-column semantics. A source column shadows a global of the same name inside a helper, on the planned path and in fallbacks alike, except a builtin's name as a call's head, which a column does not hide ([#2072](https://github.com/RayforceDB/rayforce/issues/2072)). The same holds for a helper a higher-order builtin calls inside a query (`map`, `pmap`, `apply`, `fold`, `scan`, `prior` and their `-left`, `-right` and `-while` forms), whether it is named or fetched at run time, such as `(map (at (value (env 0)) k) [1 2])`: it sees the column, or the group's rows under `by:`, as the direct call does ([#1762](https://github.com/RayforceDB/rayforce/issues/1762)). A text cell reduced from a column (`first`, `last`, `min`, `max`) is a cell of those rows, so a grouped `(concat (first s) "zz")` over a STR column joins each group's cell with the literal and an empty cell is empty text, at every operand position (a query `concat` takes up to 255 operands); over a SYM column a grouped `(concat (first s) 'zz)` is each group's direct call, the two symbols.
 
 | Function | Type | Flags | Description | Example |
 |---|---|---|---|---|
 | `distinct` | unary | — | Remove duplicates, keeping each value at its first occurrence, in the order the values first appear, for every type, list cells included; a null is kept once; `-0.0` equals `0.0` in float vector cells, as between atoms | `(distinct [3 1 3 2])` → `[3 1 2]` |
-| `in` | binary | — | Membership test; a string in a list is one whole value | `(in "ab" (list "ab" "c"))` → `true` |
+| `in` | binary | — | Membership test; a string in a list is one whole value; a date, time or timestamp meets one of another of those types by its instant, as `==` does. In a query, `in` and `not-in` with a LIST operand (a LIST column, or a LIST written as the subject, as `(list 1 "a")`, in a helper, a lambda or a `let` too) answer as the bare call over the whole columns, not row by row | `(in "ab" (list "ab" "c"))` → `true` |
 | `not-in` | binary | — | Negated membership test | `(not-in 2 [1 3])` → `true` |
 | `except` | binary | — | Elements of A not in B. Not a set: the duplicates of A are kept | `(except [1 1 2 3] [3])` → `[1 1 2]` |
 | `union` | binary | — | Set union: distinct elements of the left operand, then those of the right it lacks, in order of first appearance | `(union [1 2] [2 3])` → `[1 2 3]` |
 | `sect` | binary | — | Elements of A that are also in B. Not a set: the duplicates of A are kept | `(sect [1 1 2 2 3] [1 2])` → `[1 1 2 2]` |
-| `take` | binary | — | Take first N elements (negative N takes from end); past the length it cycles (`select … take:` stops at the table's length). A float or boolean count is a `type` error, as for `drop`. A parted table handle (`.db.parted.get`) is taken as its flat table: the same rows `(at table (til n))` returns, cycling past the row count | `(take [10 20 30] 2)` → `[10 20]`; `(take [1 2 3] -5)` → `[2 3 1 2 3]` |
+| `take` | binary | — | Take first N elements (negative N takes from end); past the length it cycles (`select … take:` stops at the table's length). A float or boolean count is a `type` error, as for `drop`. A parted table handle (`.db.parted.get`) is taken as its flat table: the same rows `(at table (til n))` returns, cycling past the row count. From a table without rows, a count fills each column, a `LIST` column beside others with nulls | `(take [10 20 30] 2)` → `[10 20]`; `(take [1 2 3] -5)` → `[2 3 1 2 3]` |
 | `drop` | binary | — | Drop first N elements (negative N drops from end) | `(drop [10 20 30] 1)` → `[20 30]` |
 | `rotate` | binary | — | Rotate left by N positions (negative rotates right) | `(rotate [1 2 3 4] 1)` → `[2 3 4 1]` |
 | `cut` | binary | — | Split a collection at sorted 0-based indices | `(cut [1 2 3 4] [2])` → `([1 2] [3 4])` |
 | `cross` | binary | — | Cartesian product as pairs | `(cross [1 2] ['a 'b])` → `((1 'a) (1 'b) (2 'a) (2 'b))` |
 | `at` | binary | — | Index a collection; vector keys batch dictionary lookups. A typed vector indexed by an integer vector keeps its type: a null or out-of-range index gives the type's null (`false`/`0x00` for BOOL/U8). A string takes the same keys: an integer atom gives a one-character string, a collection of them a string, `(at "boom" [1 3])` is `"om"`, and an empty key of any type the empty string; any other key, a boolean or a date included, is the same `type` error as for a vector (`at: index must be an integer, got sym`), and an out-of-range, negative or null position on a string is a `domain` error | `(at [10 20 30] 1)` → `20`, `(at [10 20 30] [2 9])` → `[30 0Nl]` |
-| `find` | binary | — | Find index of first occurrence | `(find [10 20 30] 20)` → `1` |
+| `find` | binary | — | Find index of first occurrence; a date, time or timestamp finds one of another of those types by its instant, as `==` meets them | `(find [10 20 30] 20)` → `1` |
 | `fill` | binary | atomic | Replace null values; the replacement is the first argument; f32 input stays f32. A replacement of another numeric or temporal type is cast to the vector's type first, as `(as 'T r)` casts it, so the result is the vector's type whichever cell comes first: `(fill 3 [0Nf 1.5])` is `[3.0 1.5]`, `(fill 2.5 [0N 1])` is `[2 1]` (a float casts to an integer, DATE, TIME or TIMESTAMP toward zero, and to a TIMESPAN to the nearest nanosecond, half away from zero), and `(fill true [0N 1 2])` is `[1 1 2]`. A null atom follows the same rule: `(fill 2.5 0N)` is `2`, so a select projection that fills row by row answers as the vector does. A replacement `as` cannot cast to the vector's type (a DATE into a TIMESPAN vector or a TIMESPAN into a DATE, TIME or TIMESTAMP one; `as` casts a TIME or TIMESTAMP into a TIMESPAN), or one of another kind (a number with a GUID, symbol or string), gives the `LIST` of each cell, whichever comes first: `(fill 3 ["" "ab"])` is `(list 3 "ab")` | `(fill 0 [1 0Nl 3])` → `[1 0 3]` |
 | `reverse` | unary | — | Reverse element order; a table reverses its rows (columns and types kept), a dictionary its entries (keys and values together) | `(reverse [1 2 3])` → `[3 2 1]` |
 | `til` | unary | — | Generate range [0..n) | `(til 5)` → `[0 1 2 3 4]` |
-| `lag` | unary | lazy/DAG | Shift values one row back; first row is null/sentinel | `(lag [10 20 30])` → `[0Nl 10 20]` |
-| `lead` | unary | lazy/DAG | Shift values one row forward; last row is null/sentinel | `(lead [10 20 30])` → `[20 30 0Nl]` |
+| `lag` | variadic | lazy/DAG | Shift values one row back, or `n` rows; the first rows are null/sentinel | `(lag [10 20 30])` → `[0Nl 10 20]`, `(lag [10 20 30] 2)` → `[0Nl 0Nl 10]` |
+| `lead` | variadic | lazy/DAG | Shift values one row forward, or `n` rows; the last rows are null/sentinel | `(lead [10 20 30])` → `[20 30 0Nl]`, `(lead [10 20 30] 2)` → `[30 0Nl 0Nl]` |
 | `deltas` | unary | lazy/DAG | Adjacent differences, of the type `-` gives: TIMESTAMP → TIMESPAN, TIME → TIMESPAN, DATE → I32 (days), TIMESPAN → TIMESPAN, other integers → I64, floats → F64; first row is null | `(deltas [10 15 13])` → `[0Nl 5 -2]` |
 | `ratios` | unary | lazy/DAG | Adjacent ratios as f64; first row is null | `(ratios [2 4 8])` → `[0Nf 2.0 2.0]` |
 | `fills` | unary | lazy/DAG | Forward-fill nullable vectors, or every column of a table | `(fills (as 'I64 (list 0N 2 0N)))` → `[0Nl 2 2]` |
@@ -703,7 +717,7 @@ Query `concat` joins text row by row when an operand comes from a source column,
 | `mvar` | binary | lazy/DAG | Moving population variance over trailing N rows and non-null values | `(mvar 2 [1 3 5])` → `[0.0 1.0 1.0]` |
 | `mdev` | binary | lazy/DAG | Moving population standard deviation over trailing N rows and non-null values | `(mdev 2 [1 3 5])` → `[0.0 1.0 1.0]` |
 | `enlist` | variadic | — | Wrap value(s) in a vector (list of atoms) | `(enlist 1 2 3)` → `[1 2 3]` |
-| `concat` | binary | — | Join two atoms, vectors or lists, mixed types giving a list; an atom joins a vector only of its own type, and a string joins each cell of a `STR` vector (`(concat "ab" ["c"])` → `["abc"]`, so `(concat "ab" [1 2])` is a `type` error); merge two dicts; append the rows of a table to a table that has each of its columns, of the same types (a parted table is refused: use `union-all`). The STR null `""` is empty text, in a direct call and on every query route: `(concat "" "a")` is `"a"`, and `(concat s "")` in a select keeps each cell of `s` | `(concat [1 2] [3 4])` → `[1 2 3 4]` |
+| `concat` | binary | — | Join two atoms, vectors or lists, mixed types giving a list; an atom joins a vector only of its own type, and a string joins each cell of a `STR` vector (`(concat "ab" ["c"])` → `["abc"]`, so `(concat "ab" [1 2])` is a `type` error); merge two dicts; append the rows of a table to a table that has each of its columns, of the same types (a parted table is refused: use `union-all`). The STR null `""` is empty text, in a direct call and on every query route: `(concat "" "a")` is `"a"`, and `(concat s "")` in a select keeps each cell of `s`. In a query two strings join row by row, while a symbol operand answers as the direct call ([#2051](https://github.com/RayforceDB/rayforce/issues/2051)), and two strings that read no row (literals, names holding them, pure calls on them) are the direct call's text ([#2679](https://github.com/RayforceDB/rayforce/issues/2679), [#2689](https://github.com/RayforceDB/rayforce/issues/2689), [#2694](https://github.com/RayforceDB/rayforce/issues/2694)); join names through strings, `(as 'SYM (concat (as 'STR y) "x"))` | `(concat [1 2] [3 4])` → `[1 2 3 4]` |
 | `raze` | unary | — | Flatten a list of vectors into one vector; a list of string atoms that repeats shared strings beyond 1 GiB of extra data ([values that repeat their parts](../data-types/collections.md#values-that-repeat-their-parts)) fails with `limit` | `(raze (list [1 2] [3 4]))` → `[1 2 3 4]` |
 | `where` | unary | — | Indices where boolean vector is true | `(where [true false true])` → `[0 2]` |
 | `group` | unary | — | Group indices by value (returns dict) | `(group ['a 'b 'a])` → dict |
@@ -758,8 +772,8 @@ Sort vectors, compute sort indices, and rank elements.
 | `iasc` | unary | — | Indices that would sort ascending (grade up) | `(iasc [30 10 20])` → `[1 2 0]` |
 | `idesc` | unary | — | Indices that would sort descending (grade down) | `(idesc [30 10 20])` → `[0 2 1]` |
 | `rank` | unary | — | Rank of each element (0-based) | `(rank [30 10 20])` → `[2 0 1]` |
-| `top` | binary | aggr | Largest N elements (descending) | `(top [5 1 9 3] 2)` → `[9 5]` |
-| `bot` | binary | aggr | Smallest N elements (ascending) | `(bot [5 1 9 3] 2)` → `[1 3]` |
+| `top` | binary | aggr | Largest N elements (descending); a `LIST` of atoms of one numeric or temporal type as its vector | `(top [5 1 9 3] 2)` → `[9 5]` |
+| `bot` | binary | aggr | Smallest N elements (ascending); a `LIST` of atoms of one numeric or temporal type as its vector | `(bot [5 1 9 3] 2)` → `[1 3]` |
 | `xasc` | binary | — | Sort table ascending by column(s) | `(xasc trades 'price)` |
 | `xdesc` | binary | — | Sort table descending by column(s) | `(xdesc trades 'price)` |
 | `xrank` | binary | — | Assign N rank buckets (quantile ranking) | `(xrank 4 [10 20 30 40])` → `[0 1 2 3]` |
@@ -784,8 +798,8 @@ Special forms receive their arguments unevaluated. These are the core language p
 |---|---|---|---|---|
 | `set` | binary | special, restricted | Bind value to global variable. Returns the value it binds, so a large value assigned through `.ipc.send` comes back whole as the reply: `(.ipc.send h "(do (set x expr) null)")` assigns it and replies `null` (see [Remote assignments](../namespaces/ipc.md#remote-assignments)) | `(set x 42)` |
 | `let` | binary | special | Bind value to local variable (lexical scope); at the top level it binds a global, refused for a restricted caller. Returns the value it binds, as `set` does: sent through `.ipc.send`, that value is the reply (see [Remote assignments](../namespaces/ipc.md#remote-assignments)) | `(let y (+ x 1))` |
-| `if` | variadic | special | Conditional: (if c1 r1 c2 r2 ... else?) — first truthy condition wins. A boolean-vector condition chooses per row between the two arms, as in a query: both arms are always evaluated (their side effects happen, and an arm that raises raises), arms are vectors of its length or atoms, and a length-1 vector gives a 1-element vector. In a query the arms give one column: numbers promote, a temporal beside a null keeps its type, two different temporal types (DATE, TIME, TIMESTAMP, TIMESPAN) or a temporal beside a number raise `type` ([control flow](../language/control-flow.md#conditionals-if)) | `(if (> x 0) "pos" "neg")`, `(if [true false] [1 2] [3 4])` → `[1 4]` |
-| `do` | variadic | special | Sequential execution, returns last value. Inside a query the earlier forms run once per query, over the selected rows, and the last form is planned as if alone, seeing their `let`s ([`do` inside a query](../language/control-flow.md#do-inside-a-query)) | `(do (set x 1) (set y 2) (+ x y))` |
+| `if` | variadic | special | Conditional: (if c1 r1 c2 r2 ... else?) — first truthy condition wins. A boolean-vector condition chooses per row between the two arms, as in a query: both arms are always evaluated (their side effects happen, and an arm that raises raises), arms are vectors of its length or atoms, a row that takes a function raises `type` (one no row takes leaves the other arm's answer), and a length-1 vector gives a 1-element vector. In a query the arms give one column: an arm written as a vector, of another length than the rows and not one value, raises `length` when a row takes it; numbers promote, a temporal beside a null keeps its type, two different temporal types (DATE, TIME, TIMESTAMP, TIMESPAN) or a temporal beside a number raise `type` ([control flow](../language/control-flow.md#conditionals-if)) | `(if (> x 0) "pos" "neg")`, `(if [true false] [1 2] [3 4])` → `[1 4]` |
+| `do` | variadic | special | Sequential execution, returns last value. Inside a query the earlier forms run once per query, over the selected rows, and the last form is planned as if alone, seeing their `let`s; under `by:` a `do` holding a `let` of a group's value (an aggregate of the rows) answers as the direct call over each group's rows ([`do` inside a query](../language/control-flow.md#do-inside-a-query)) | `(do (set x 1) (set y 2) (+ x y))` |
 | `while` | variadic | special | Iterate while cond is truthy; returns null. A vector condition is one truth value (non-empty is true); in a query, a vector as long as the rows (or the group) is true or false when every cell agrees and otherwise raises `nyi`, whatever computes it ([control flow](../language/control-flow.md#iteration-while)) | `(while (> n 0) (set n (- n 1)))` |
 | `times` | variadic | special | Run body exactly n times (count evaluated once); `(times [i n] ...)` binds `i` to 0..n-1, one per pass (at the top level a global, refused for a restricted caller); returns null | `(times 5 (set n (+ n 1)))`, `(times [i 3] (println i))` |
 | `fn` | variadic | special | Create lambda function | `(fn [x y] (+ x y))` |
@@ -818,7 +832,7 @@ Create and manipulate tables, dictionaries, and their metadata.
 |---|---|---|---|---|
 | `list` | variadic | — | A list of its arguments, of any types | `(list [1 2] ['a 'b])` |
 | `table` | binary | — | Create table from column names and list of vectors. A LIST of numeric atoms of one type keeps that type; mixed numeric atoms use the wider type (BOOL < U8 < I16 < I32 < I64 < F64); F32 atoms alone give F32, and F32 mixed with any other numeric type gives F64. Typed nulls stay null except in BOOL and U8 columns, which store false and zero respectively; a list of string atoms that repeats shared strings beyond 1 GiB of extra data ([values that repeat their parts](../data-types/collections.md#values-that-repeat-their-parts)) fails with `limit` | `(table [x y] (list [1 2] ['a 'b]))` |
-| `dict` | binary | — | Create dictionary from evaluated keys and values vectors | `(dict ['a 'b] [1 2])` |
+| `dict` | binary | — | Create dictionary from evaluated keys and values vectors. A value vector needs a value for every key (`length` otherwise); a list leaves the rest null, and values past the last key are dropped | `(dict ['a 'b] [1 2])` |
 | `key` | unary | — | Get column names (table) or keys (dict) | `(key trades)` → `[sym price size]` |
 | `cols` | unary | — | Get table column names | `(cols trades)` → `[sym price size time date]` |
 | `value` | unary | — | Get column data (table) or values (dict) | `(value d)` |
@@ -876,10 +890,10 @@ Special forms that bridge to the Rayforce DAG executor for high-performance colu
 
 | Function | Type | Flags | Description | Example |
 |---|---|---|---|---|
-| `select` | variadic | special | Query table with optional filter, projection, grouping, and aggregation | `(select {from: t a: a})` |
-| `window` | variadic | special | Partitioned window query. `frame:` is `'whole`, `'running`, or a positive trailing row count. `first` and `last` give the frame's first or last row, a null included, in the value column's type; `min` and `max` skip nulls and keep the value column's type too, ordering SYM and STR by text and GUID by bytes, as `min` and `max` do outside a window | `(window {from: t part: [sym] order: [time] frame: 5 funcs: {avg5: (avg price)}})` |
+| `select` | variadic | special | Query table with optional filter, projection, grouping, and aggregation. A `by:` key whose value is one atom, such as `(at [5 6] 0)`, `(if true 5 6)` or a name holding `5`, is the key of every row: the rows form one group, written bare or as a by-dict value ([#2149](https://github.com/RayforceDB/rayforce/issues/2149)) . Under `by:`, an output whose groups each give an atom of one type is a column of that type, decided from the values whatever expression gives them, `(+ 3 4)` or a name holding 7 as `7`; over no group a computed output stays an empty LIST ([#2163](https://github.com/RayforceDB/rayforce/issues/2163)) | `(select {from: t a: a})` |
+| `window` | variadic | special | Partitioned window query. `frame:` is `'whole`, `'running`, or a positive trailing row count. `first` and `last` give the frame's first or last row, a null included, in the value column's type; `min` and `max` skip nulls and keep the value column's type too, ordering SYM and STR by text and GUID by bytes, as `min` and `max` do outside a window. `asc:` and `desc:` name the sort columns in the order written: `asc:` sorts ascending, `desc:` descending. `(lag col)` and `(lead col)` give the value one row back or ahead in the partition's order, `(lag col n)` and `(lead col n)` the value `n` rows away, in the value column's type and null where the partition has no such row; `n` is evaluated once, as the direct call's argument is, and a count that reads a column of the table is a `domain` error; `frame:` does not bear on them. The `part:` keys group rows as `select`'s `by:` does: a float `-0.0` is the key `0.0` ([#2170](https://github.com/RayforceDB/rayforce/issues/2170)), every null or NaN float is one key, and two GUIDs are one key when their bytes are ([#2169](https://github.com/RayforceDB/rayforce/issues/2169)). `(rank col)` is the builtin `rank` over each partition's rows, read in the partition's order: a row's 0-based place in the ascending order of `col` within its partition; `frame:` does not bear on it | `(window {from: t part: [sym] asc: [time] frame: 5 funcs: {avg5: (avg price)}})` |
 | `update` | variadic | special, restricted (named target) | Add or modify columns: `{from: 't …}` updates the named table in place, `{from: t …}` returns a new table | `(update {from: t b: (* a 2)})` |
-| `insert` | variadic | special, restricted (named target) | Append rows, or grow a parted table's in-memory live tail with an explicit partition key; a quoted target names the innermost visible local or parameter before a global, through a literal `insert` head or a global alias of it | `(insert 't 2024.01.16 rows)` |
+| `insert` | variadic | special, restricted (named target) | Append rows, or grow a parted table's in-memory live tail with an explicit partition key; every column of the payload adds the same number of rows (`length` otherwise, and a named table keeps its value); a quoted target names the innermost visible local or parameter before a global, through a literal `insert` head or a global alias of it | `(insert 't 2024.01.16 rows)` |
 | `upsert` | variadic | special, restricted (named target) | Insert or update flat-table rows by key match (target, key, row); a null key matches a null-keyed row for every key type, and a key value the key column cannot hold is a `domain` error | `(upsert t 'x {x: 10 y: 20})` |
 
 ```lisp
@@ -996,18 +1010,21 @@ String functions are available as direct builtins. The transform functions are l
 
 ## Date & Time { #temporal }
 
-Temporal constructors. Pass `0` to get the current clock value. Cross-temporal comparisons are supported (dates, times, timestamps are all converted to nanoseconds internally).
+Temporal constructors. Pass the I64 atom `0` to get the current local clock value; any other argument that is not a DATE, TIME or TIMESTAMP (`0i`, `0h`, `'local`, `'global`, a vector or a column of zeros) is a `type` error, in a query as in a direct call. The UTC date and time are `(date (.time.utc))` and `(time (.time.utc))`. Cross-temporal comparisons are supported (dates, times, timestamps are all converted to nanoseconds internally).
 
 | Function | Type | Flags | Description | Example |
 |---|---|---|---|---|
-| `date` | unary | — | Current date, or extract date from timestamp; answers a DATE | `(date 0)` → today's date |
-| `time` | unary | — | Current wall-clock time (millisecond resolution), or extract time from timestamp; answers a TIME | `(time 0)` → current time |
+| `date` | unary | — | Current date, or the date of a DATE or TIMESTAMP (atom or vector); answers a DATE. `(date 0)`, the I64 atom 0, is the current local date; any other argument, `0i`, `0h`, `'local`, `'global` and a vector of zeros included, is a `type` error. The UTC date is `(date (.time.utc))` | `(date 0)` → today's date |
+| `time` | unary | — | Current wall-clock time (millisecond resolution), or the time of day of a TIME or TIMESTAMP (atom or vector); answers a TIME. `(time 0)`, the I64 atom 0, is the current local time; any other argument, `0i`, `0h`, `'local`, `'global` and a vector of zeros included, is a `type` error. The UTC time is `(time (.time.utc))` | `(time 0)` → current time |
 | `trunc` | binary | — | Floor a DATE, TIME or TIMESTAMP (atom or vector) to the start of the calendar or clock unit that holds it: `'year` `'quarter` `'month` `'week` `'day` `'hour` `'minute` `'second`. The result has the type of the second argument | `(trunc 'month 2024.05.17)` → `2024.05.01` |
 
 ```lisp
 ; Get current date/time
 (date 0)                    ; 2026.04.16
-(time 0)                    ; 14:30:00.000000000
+(time 0)                    ; 14:30:00.000
+; The date and the time of day of a timestamp
+(date 2024.03.15D14:30:00.123456789)  ; 2024.03.15
+(time 2024.03.15D14:30:00.123456789)  ; 14:30:00.123
 (.time.utc)                 ; 2026.04.16D13:30:00.000000000, UTC
 (.time.local)               ; 2026.04.16D14:30:00.000000000, local time (here UTC+1)
 ```

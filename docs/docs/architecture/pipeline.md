@@ -89,7 +89,7 @@ Bottom-up pass that propagates types from leaf nodes (SCAN, CONST) through the D
 
 ### 2. Constant Folding
 
-Evaluates operations on constant inputs at optimization time. For example, `ray_add(const(2), const(3))` is replaced with `const(5)`. Applies to all element-wise arithmetic, comparisons, and logical operations.
+Evaluates operations on constant inputs at optimization time. For example, `ray_add(const(2), const(3))` is replaced with `const(5)`. Applies to all element-wise arithmetic, comparisons, and logical operations. A symbol constant folds only under `==` and `!=`: its id is no ordered value and no number.
 
 ### 3. Idiom Rewrite
 
@@ -233,8 +233,15 @@ Grouped aggregates run on the parallel aggregation engine, which picks a strateg
 - **Radix** — unbounded integer or symbol keys (many-million-group inputs) are hash-partitioned and reduced per partition.
 - **Shared directory** — float, string, GUID, and list keys use a shared parallel key directory.
 
-Without an explicit ordering clause, full grouped results can follow the selected
-strategy's group order. Use `asc:` or `desc:` when result positions matter.
+Without an explicit ordering clause the order of the groups in a full grouped
+result is unspecified: it follows the selected strategy, so it may depend on
+the route, the row count, the data, and the worker count. Grouped
+count-distinct over 262,144 rows or more with an integer, temporal, float
+or symbol key and value, for example, runs a fused kernel when the pool has
+workers and the general route when it has none, and the two emit the same
+groups in different orders (a string or GUID column takes the general route
+at any size). Use `asc:` or `desc:` when
+result positions matter; they give a defined order.
 A strategy that cannot allocate its tables falls back to another one (the
 dense routes to the hash route, a per-partition group to the flattened
 table), so a failed allocation can change the order of the groups and, by
@@ -250,14 +257,16 @@ evaluated into a column first and grouped as its by-dict spelling
 `by: {k: (% v 3)}` is, and an unordered `take:` keeps the first groups seen
 whatever the spelling. An xbar key with a literal bucket is grouped on its
 quotient `(div x b)`, whose range is the bucket count, and comes back as its
-buckets; its full result is in that dense strategy's order. A key that reads
-other rows (a running function such as `(deltas k)`) is evaluated over the
-whole table and grouped the same way when the select has no `where:`; under a
-`where:` it keeps the legacy grouping, in key order.
+buckets; today its full result comes back in that dense strategy's order,
+which, like any full grouped result, is not part of the contract. A key that
+reads other rows (a running function such as `(deltas k)`) is evaluated over
+the whole table and grouped the same way when the select has no `where:`;
+under a `where:` it keeps the legacy grouping, which today emits its groups in
+key order.
 
-Arithmetic over aggregates (`(- (max v1) (min v2))`, `(pow (pearson_corr a b) 2)`) is decomposed at compile time: the aggregates run as hidden slots inside the same group pass, and the outer expression is evaluated once over the grouped result. This applies to any number of keys and to binary aggregates. The exception is an aggregate whose argument has no DAG node, such as a global vector indexed by a column (`(first (at V i))`) or a DATE plus an integer: then the whole output, wrapper included, is evaluated per group, as the lone aggregate is, so a helper in the wrapper runs once per group.
+Arithmetic over aggregates (`(- (max v1) (min v2))`, `(pow (pearson_corr a b) 2)`) is decomposed at compile time: the aggregates run as hidden slots inside the same group pass, and the outer expression is evaluated once over the grouped result, so in a `select` a vector beside the aggregates is matched element by element to the groups: one as long as the groups is read per group, any other length is a `length` error ([select](../queries/select.md), [#2137](https://github.com/RayforceDB/rayforce/issues/2137)). This applies to any number of keys and to binary aggregates. The exception is an aggregate whose argument has no DAG node, such as a global vector indexed by a column (`(first (at V i))`) or a DATE plus an integer: then the whole output, wrapper included, is evaluated per group, as the lone aggregate is, so a helper in the wrapper runs once per group.
 
-Ordered top-N clauses (`desc: c take: 10`, `asc: m take: 5`) are selected inside the strategies: radix partitions and dense finishes finalize the ordering aggregate to one value per group in parallel, keep a bounded candidate set each, take the threshold from the union, and emit only the kept groups (ties included), so a 10M-group query never materializes 10M output rows. Routes that emit every group trim afterwards with the same decision. An unordered `take: N` emits the first N groups in first-seen order; on the dense task-local path that is a selection of the N smallest first rows. The grouped count-distinct rewrite (group by key and value, then count per key) counts every group in key order and then picks the first N seen: a short scan from the first selected row finds them when N is small, otherwise every group's first row is found in parallel and the groups are sorted by it. Under a `where:` the group reads the row selection in place, so it finds the first N groups among the kept rows without first copying the table's columns. Over a table in memory or a splayed one, a `where:` that reads only its own row (comparisons and arithmetic over the table's columns) is not first run over every row: the route tests it at the rows its scan for the first N groups reads, then at the rows of those groups, so the take costs about what it costs without the `where:`. A `where:` that keeps fewer than half of the first rows, a key with fewer groups than the take within its first rows, or any shape the route declines runs the `where:` over the table as before. The exception is a sparse `where:` under a computed input: the group first gathers just the columns it reads, then groups the dense survivors. A `where:` on the single key of a parted table is normally applied to the grouped result; with an unordered take it filters the rows instead, so the take still bounds the group. The radix full path restores first-seen order with a scatter, count and compaction that are all dispatched across the pool.
+Ordered top-N clauses (`desc: c take: 10`, `asc: m take: 5`) are selected inside the strategies: radix partitions and dense finishes finalize the ordering aggregate to one value per group in parallel, keep a bounded candidate set each, take the threshold from the union, and emit only the kept groups (ties included), so a 10M-group query never materializes 10M output rows. Routes that emit every group trim afterwards with the same decision. An unordered `take: N` emits the first N groups in first-seen order; on the dense task-local path that is a selection of the N smallest first rows. The grouped count-distinct rewrite (group by key and value, then count per key) counts every group in key order and then picks the first N seen: a short scan from the first selected row finds them when N is small, otherwise every group's first row is found in parallel and the groups are sorted by it. Under a `where:` the group reads the row selection in place, so it finds the first N groups among the kept rows without first copying the table's columns. Over a table in memory or a splayed one, a `where:` that reads only its own row (comparisons and arithmetic over the table's columns) is not first run over every row: the route tests it at the rows its scan for the first N groups reads, then at the rows of those groups, so the take costs about what it costs without the `where:`. A `where:` that keeps fewer than half of the first rows, a key with fewer groups than the take within its first rows, or any shape the route declines runs the `where:` over the table as before. The exception is a sparse `where:` under a computed input: the group first gathers just the columns it reads, then groups the dense survivors. A `where:` that compares the single key of a parted table with a literal is normally applied to the grouped result, which reads every row of the partitions read but needs no row filter: that pays for a key of few values or a comparison that keeps most rows. When the key's chunk statistics (the extrema of each 64K-row chunk of an integer or temporal key) say the comparison keeps at most half as many rows as the rows may hold keys, it filters the rows first instead, so the group's cost follows the rows kept rather than every key of the partitions read. The keys are bounded by the union of the chunks' extrema intervals, so a few outlying values do not inflate them; a chunk whose interval is much wider than its rows, a partition without chunk statistics, or a key with fewer than one value per eight rows keeps the comparison after the group. With an unordered take it also filters the rows, so the take still bounds the group. The radix full path restores first-seen order with a scatter, count and compaction that are all dispatched across the pool.
 
 ### Per-Thread Heaps
 

@@ -33,7 +33,28 @@ other result, are never evaluated:
 
 Inside a query (a projection, `where:`, a `by:` key), a chain with a fallback is evaluated row by row like the three-argument form; a chain without a fallback is left to the evaluator. This holds wherever the `if` sits in the expression: in an argument of a builtin call (`(== a (if c 'x 'y))`, `(not ...)`), of `and` and `or`, of `do`, in the value of a `let`, in the expression of a `try`, and in the body of a helper the planner inlines (a pure one-statement lambda). So `(and (> p 0) (== a (if c 'x 'y)))` compares each row with its own arm. These forms keep their own rules: `and` and `or` stop on a scalar that decides them, `do` evaluates in turn, and `try` hands an error raised anywhere in its expression, a mix of arm types included, to its handler for the whole column. Arguments are evaluated left to right, as outside a query, so a `let` in one binds for the arguments after it only: `(== a (let a (if c 'x 'y)))` compares the column with the new value, and `(== (let a (if c 'x 'y)) a)` compares the new value with itself.
 
-A `where:` predicate or a `by:` output that the planner leaves to the evaluator chooses per row as well, because the evaluator's `if` chooses per row for a boolean-vector condition (below). That covers a side effect in the expression (a lambda that sets a global, `set`, a `try` handler that raises), an `if` inside a helper the planner does not inline (several statements, a closure, recursion), a nested query in an arm or beside the `if` such as `(== a (if c (first (at (select {k: k from: U}) 'k)) 'y))`, and a `by:` output where a `let` in one aggregate's argument binds a name the rest of the output also reads: that output is evaluated per group as written, and each group's `if` chooses per row within the group. A side effect in an arm runs once per evaluation, whatever the condition holds, since both arms are evaluated.
+An arm written as a vector, a literal such as `[1 2]` or a name holding a typed vector, whose length is neither one nor the rows' has no value for some rows. When a row takes it, the `if` raises `length`, on every route: `(select {n: (if (> v 1) [1 2] 0) from: T})` over a five-row `T` raises, and a `try` around the `if` gives its handler's value to every row. The error comes from the values the rows already computed, so nothing in the expression runs twice; like any error it stops the query, and an output after it is not evaluated. Only when a `try` in the expression is around such an `if` is the expression around that `if` evaluated a second time, with the `if` raising for every row, so that the `try` answers every row: a side effect there (a helper that counts its calls, a `println`) runs twice for those rows. When the arms also have no common column type, such as `['x 'y]` beside `0`, the `if` raises the `type` error the planner raises for those arms before it reads a row, on every route; an error the expression around the `if` raises first, such as `+` on a symbol, is still that error. An arm no row takes plays no part, so `(if (> v 100) [1 2] 0)` over the same table is five zeros; over no rows it is the empty column; the rows that reach an `if` in another `if`'s arm, and the rows a select's `where:` keeps, are the ones that count. A `take:` does not narrow them: the `if` is read over every row before the take, as an `update` with `where:` reads the expression over every row of the table, so `(select {n: (if (> v 3) [1 2] 0) from: T take: 3})` raises though none of the three rows it keeps takes the arm. A `by:` output, and an `update` with `by:`, reads such an arm against each group's rows. A condition that is a single value takes one arm for every row, and the `if` is that arm whatever its length: `(if true [1 2] 0)` is the projection `[1 2]`, which, as any standalone collection projection, may change the row count ([#1991](https://github.com/RayforceDB/rayforce/issues/1991)). The arm such a condition does not take plays no part either: when the arm taken is a column of the `if`'s type it is the answer and the other arm is not run, and otherwise an error in the other arm, such as `+` on a string, does not stop the query, the taken arm standing in its place, so `(select {n: (if (> (count v) 99) (+ v "a") v) from: T})` is `v`, as the `if` gives outside a query; a taken arm of one value, such as `1.5` or `(sum v)`, is then spread over the rows, or the rows a `where:` keeps (none when it keeps none), as beside a valid arm in its place; over a table with no rows it is the one value, `[1.5]`, as beside a valid empty column. An arm the planner leaves to the evaluator, one with an effect, a `raise` or `(at i "zq9")`, answers the same over a table with no rows: the select evaluates the `if` once over the empty columns, as `update` and the direct call do, so it gives the taken arm's error (its `type` error included) or its value shaped as beside a valid arm, `[1.5]`, an effect in the taken arm running once ([#2134](https://github.com/RayforceDB/rayforce/issues/2134); see [Queries over no rows](../queries/select.md#queries-over-no-rows)); so does such an `if` as an argument of an elementwise builtin, `(+ 1 (if (> (count i) 99) (at i "zq9") 1.5))` being `[2.5]`, one without a fallback whose taken arm raises, and a helper with an effect in an arm, called once as the direct call calls it ([#2198](https://github.com/RayforceDB/rayforce/issues/2198)), and so at any depth, `(+ 1 (neg (if (> (count i) 99) (at i "zq9") 1.5)))` being `[-0.5]` ([#2242](https://github.com/RayforceDB/rayforce/issues/2242)). When the taken arm raises, its error is the query's and the other arm is not run, so with both arms raising the error is the taken arm's, as outside a query. In a `select` without `by:`, an aggregate that raises in the arm a condition of aggregates does not take raises nothing: `(select {r: (if (> (sum i) 5) i (sum s)) from: T})` over a symbol column `s` is `i`, as outside a query, alone, inside an elementwise builtin such as `(+ 1 (if ...))` and along a chain of such conditions. The taken arm must be read elementwise: columns, atoms, aggregates and elementwise builtins over them; any other arm, such as `(reverse i)` or `[1 2]`, an `if` with an effect, and a select over no rows raise the error as before ([#2179](https://github.com/RayforceDB/rayforce/issues/2179)). Its length plays no part either: a taken column of any length is the answer (an empty one is the empty column, over no rows too), and `update` evaluates an `if` whose conditions are all one value over the whole columns and gives the select's answer or error, never `nyi`, for such an `if`, however a condition is written (`'q` or `(quote q)`), including `not` or a cast of one value and a lambda called in place, with arguments of one value or with none, `((fn [] (== (first y) 'q)))` ([#2126](https://github.com/RayforceDB/rayforce/issues/2126)). In a select too, a condition that is a lambda call, written in place or named, with or without parameters, is that one value, as the condition written in place is ([#2142](https://github.com/RayforceDB/rayforce/issues/2142)). A builtin that reads the whole column, or gives a whole value, beside such an `if` or in the arm it takes is read over the whole columns, in a select as in `update` and the direct call: `(if (> (count i) 2) (til 4) i)` is `[0 1 2 3]`, `(+ (if true 1 0) (reverse i))` is the direct call's `[2 5 2 4]`, and `(+ (if true 1 0) (prior - i))` is `[1 -1 4 -2]` ([#2131](https://github.com/RayforceDB/rayforce/issues/2131)). So it is when such an `if` sits in another call there, at any depth, as in a `let`, a call of `neg` or a helper: `(+ (neg (if true 1 0)) (reverse i))` is `[0 3 0 2]` and `(+ (neg (if true 1 0)) (til 4))` is `[-1 0 1 2]` ([#2208](https://github.com/RayforceDB/rayforce/issues/2208)). An expression with an effect is read over the whole columns too, and its effect runs once, as in the direct call and `update`: a value of the rows' length is the answer, one value is spread over the rows, and a value of another length raises `length`, as in `update`, when the arm taken, or the expression around it, reads a column, so `(if (> (count i) 0) (do (set n (+ n 1)) (distinct i)) 0)` raises with its effect run once ([#2152](https://github.com/RayforceDB/rayforce/issues/2152)); when neither reads one, as in `(if true (do (set n (+ n 1)) (til 2)) i)`, every row gets that value, as row by row. So is such an `if` as an aggregate's argument in a `select`, as in `update`: over `v` `[1 2 3 4]`, `(sum (if (> (sum v) 5) (do (set n (+ n 1)) 2) v))` is `[8]`, the arm taken run once and its one value standing for every row, an arm not taken not read, where row by row the condition saw one row and gave `[10]`; a condition that reads a row column keeps the row-by-row reading ([#2265](https://github.com/RayforceDB/rayforce/issues/2265)). Beside an output read row by row, such as `(+ v 1)`, that one value stands on every row, `[8 8 8 8]` as in `update`, where the select gave the taken arm's own aggregate, `(sum 2)`, on every row, `[2 2 2 2]` ([#2512](https://github.com/RayforceDB/rayforce/issues/2512)). Without an effect, a select still reads such an expression row by row when its value over the whole columns has another length than the rows', such as `(if true (til 2) i)`. A taken arm that reads the whole column or gives a whole value, `distinct`, `reverse`, `asc`, `desc`, `iasc`, `idesc`, `where` or a `concat` of collections, by any name that holds it, is the exception: in a `select` without `by:`, an `if` with no effect anywhere in the output and whose conditions read no row is that arm, read as the arm alone is. An effect, in a condition or an arm, keeps the reading row by row, with the effect run as often as before. So `(if (> (sum i) 5) (distinct [7 7]) i)` is `[7]` once, the direct call's value, where it gave a copy of `[7]` per row, and beside another output it raises the `length` error that arm alone raises ([#2522](https://github.com/RayforceDB/rayforce/issues/2522)). A string in an arm is a string whatever symbols happen to be interned: only a comparison with a symbol reads it as the symbol it spells ([#2085](https://github.com/RayforceDB/rayforce/issues/2085)). Arithmetic on a symbol, a column or a literal, in an arm is the builtin's `type` error when a row takes the arm, never a number made from the symbols' ids, and an arm no row takes raises nothing ([#2110](https://github.com/RayforceDB/rayforce/issues/2110)).
+
+Over no rows no arm is run, but every row runs an `if`'s first condition, so its error is raised as over rows, by a select and an update alike ([#2105](https://github.com/RayforceDB/rayforce/issues/2105)). This holds when the arms and later conditions raise nothing over a row of the columns' types. When one of them raises there, the rows are evaluated row by row, and the query over no rows answers as before. An `update` whose `if` aggregates a column and reads one row by row, where its first condition alone does not do both, also answers as before: its rows may refuse it with `nyi`.
+
+A `where:` predicate or a `by:` output that the planner leaves to the evaluator chooses per row as well, because the evaluator's `if` chooses per row for a boolean-vector condition (below). That covers a side effect in the expression (a lambda that sets a global, `set`, a `try` handler that raises), an `if` inside a helper the planner does not inline (several statements, a closure, recursion), a nested query in an arm or beside the `if` such as `(== a (if c (first (at (select {k: k from: U}) 'k)) 'y))`, and a `by:` output where a `let` in one aggregate's argument binds a name the rest of the output also reads: that output is evaluated per group as written, and each group's `if` chooses per row within the group. A side effect in an arm runs once per evaluation, whatever the condition holds, since both arms are evaluated (but see the second evaluation under a `try` above).
+
+An `update` that writes an existing column over a table with no rows, with an `if` the evaluator runs row by row (a condition that gives a vector for each row, such as `(if (not s) 1 0)` over a symbol column `s`), answers as it does over rows: no row gives a value, so the column keeps its type and holds no row ([#2141](https://github.com/RayforceDB/rayforce/issues/2141)).
+
+The error each row would raise comes first, as for any query over no rows ([#2052](https://github.com/RayforceDB/rayforce/issues/2052)): the first condition, which every row evaluates, is run over one row of the column types, so `(if (distinct i) 1 0)` or `(if (drop 1 i) 1 0)` over an integer column, or a condition calling an unbound name, raises the rows' error with their text.
+
+- Over a column of lists the row holds no list of the rows' type, so only a name or an arity error counts there: `(if (reverse l) 1 0)` over no rows is the empty column, as over rows.
+- An error the row raises that the types do not make, such as `(til (- i 2))` refusing a negative count, is not the rows' and is dropped, and a `try` later in the statement catches its own error.
+- A condition that sets a value, reads a value as a key or chooses by a value, such as `(at d s)` with `d` a dictionary, or a nested `if`, `and` or `or`, is not run, and the update raises its `type` error for the empty list, as before ([#2164](https://github.com/RayforceDB/rayforce/issues/2164)).
+
+Then the arms are typed, as the planned `if` types them before it reads a row, so over no rows every arm counts, not only the arms rows would take: arms whose types mix raise the `if`'s `type` error, and an arm of a type the column does not take raises the `type` error rows taking it raise, such as `1.5` beside `0` into an integer column, `0` beside `true` into a boolean column (which over rows that all take `true` gives the column of `true`), or a null of another type, `0Nl` into a date column.
+
+- An arm that reads a column, such as `f` or `(+ f 1)`, has a type only a row tells, so it is not checked, and over no rows the column is empty where rows taking it raise; so it is for a later condition in a chain, which a row reaches only by its values. Over rows these raise only where a row's values reach them: `(if (> (asc i) 99) f 0)` is `[0 0 0]` and `(if (> i 0) 1 (distinct i) 2 0)` is `[1 1 1]` ([#2164](https://github.com/RayforceDB/rayforce/issues/2164)).
+- When an arm reads no column and has no type the planner gives before a row, such as `(list)`, the update raises its `type` error for the empty list, as before.
+
+An `if` without a fallback, `(if (not s) 1)` or a chain ending in an arm, gives no row's value over no rows either, so the column keeps its type and holds no row ([#2164](https://github.com/RayforceDB/rayforce/issues/2164)). This holds when each of its conditions reads a column and is known to give each row one atom: a column of atoms, or `not`, `nil?`, arithmetic or a comparison over columns and atoms. The rows' values then choose which arm a row stores, or the integer `0` of a row that takes none, so over rows `(if (> i 99) 'a)` into an integer column is `[0 0 0]` and `(if (> i 1) 'a)` into a symbol column raises for the row that takes no arm. The column must take that `0` or an arm known to be an atom: `(if (> i 1) 1 (> i 0) 0)` into a symbol column raises `type`, as every row does. An `if` with any other condition keeps its error, as before: one value for every row (`true`, `(list 1)`; with `true` last, as in `(if (> i 1) 'a true 'b)`, every row takes an arm and none stores the `0`), a comparison with a vector, which every row refuses, and a list or another builtin's call, such as `(concat i 1)` or `(in i [1 2])`, though rows may answer there.
+
+An empty list that reads no column, `(update {i: (list) from: E})` or `()`, is the `length` error it is over rows, under `where:` too; a new column over no rows is the empty list, as before.
 
 A name a `let` in an earlier form of a `do` binds is seen by its last form: `(select {from: T where: (do (let k (if (== act 'New) 'x 'y)) (== a k))})` keeps the rows whose `a` equals that row's arm, since the earlier forms run once over the rows first ([#1612](https://github.com/RayforceDB/rayforce/issues/1612); see [`do` inside a query](#do-inside-a-query)).
 
@@ -52,7 +73,7 @@ When the condition is a boolean vector, `if` chooses per row, outside a query as
 
 Both arms are always evaluated, whatever the condition holds, so their side effects happen and an arm that raises raises: `(if (< v 100) v (raise 7))` raises as soon as `v` is a vector, even if no cell is `>= 100`. A boolean vector of length one gives a vector of length one, not an atom: `(if [true] 1 2)` is `[1]`. An empty one gives an empty vector.
 
-The result type follows the promotion `if` has in a query: numbers promote, a temporal beside a number or another temporal type raises `type`. An arm of the wrong length raises `length`, and an arm that is neither a vector nor an atom raises `type`. A vector choice needs its fallback, so `(if [true false] 1)` raises `domain`.
+The result type follows the promotion `if` has in a query: numbers promote, a temporal beside a number or another temporal type raises `type`. An arm of the wrong length raises `length`, and an arm that is neither a vector nor an atom raises `type`. A function has no cell to give a row: a row that takes one raises `type`, in a query too, and when no row takes it the answer is the other arm, `(if [false false] + [2024.01.01 2024.01.02])` the two dates ([#2294](https://github.com/RayforceDB/rayforce/issues/2294)). Under a `where:` only the rows it keeps are asked. A vector choice needs its fallback, so `(if [true false] 1)` raises `domain`.
 
 In a chain, a boolean-vector condition chooses per row between its result and the rest of the chain, which is evaluated whole; a later condition that is a single value picks a whole result, as it does alone:
 
@@ -92,6 +113,69 @@ error: type: if: branches mix DATE and I64
 ‣ (select {from: t r: (if (> g 0) (as 'I64 d) 0)})     ; the raw day count
 ```
 
+A condition that is one value for the whole column, such as `(> (count s)
+2)`, takes one arm for every row, as outside a query, so its arms need no
+common type: the `if` is the arm it takes, on every route
+([#2104](https://github.com/RayforceDB/rayforce/issues/2104)). Such an `if`
+answers as one whose other arm had the taken arm's type: a single value
+taken beside a column arm is spread over the rows, so an aggregate of it
+reads one value per row, as `(sum 1)` does. The same holds with an
+effect in an arm. Over four rows, `(count (if (> (count v) 9) (do (set n 1)
+v) 0))` is `[4]` in a select and `[4 4 4 4]` in an `update`
+([#2144](https://github.com/RayforceDB/rayforce/issues/2144)). In the
+`update` and the select an effect in the arm taken runs once
+([#2265](https://github.com/RayforceDB/rayforce/issues/2265)), and beside an
+output read row by row the select gives the `update`'s value on every row
+([#2512](https://github.com/RayforceDB/rayforce/issues/2512)). What counts as
+an effect is any call not known to have none, such as a nested query, `eval`,
+`rand` or a `map` of a helper. The direct call counts the one value: `1`. Inside
+arithmetic, in a select and an `update` alike, and under `by:` in a select,
+such an output with an effect counts the one value once. Under `by:` in an
+`update`, an aggregate of such an `if`, whose tests read a column and have no
+effect, with the effect in an arm's `do` before its last form, answers as the
+same `if` without the effect, each group's rows and types included:
+`(count (if (> (count v) 9) (do (set n 1) v) 0))` by a key of two groups of
+two rows is `[2 2 2 2]`. Each group's value is made first, and the effect
+then runs once in each group that takes that arm
+([#2563](https://github.com/RayforceDB/rayforce/issues/2563)). Over arms
+with no common type, a symbol or a string beside a column of numbers among
+them, each group takes its arm there too, with the effect and without:
+`(first (if (> (count v) 2) 'a v))` by a key of two groups of two rows is
+`[1 2 1 2]`, as the `select` by the same key and each group's direct call
+give. Until 2026-12 the `update` raised `type` there
+([#2680](https://github.com/RayforceDB/rayforce/issues/2680)). An `if` with a condition per
+row still needs a common type for its own arms: in the arm taken it raises as
+above, in the arm not taken it is not run, and around such an `if` it raises
+when that `if` gives the other type. Under `where:`, an arm written as a
+vector, a literal such as `[1 2]` or a name holding one, still raises `type`
+beside an arm of no common type, since such an arm is read against the rows
+before the `where:`. A chain of several pairs reads as the `if`s it nests:
+`(if (> (count v) 9) 0 (> (count v) 2) s 0)` is `[a b c d]`. Under `by:` a
+condition that is one value of the rows it reads, such as `(== (first s)
+'a)`, is read over each group's rows: each group takes its own arm, as the
+call over that group's rows does, so a `select` answers one cell per group
+and an aggregate of the `if` reads the arm its group took
+([#2162](https://github.com/RayforceDB/rayforce/issues/2162)). An `update`
+keeps one type for its column, so groups that took arms of two types raise
+its group type error. An `if` whose
+arms are all constants, inside another's arm, keeps its earlier answer, the
+arm taken spread over the rows: `(if (> (count v) 2) 'x (if (> (count v) 9)
+0 'x))` is `[x x x x]`:
+
+```lisp
+‣ (set t (table [v s] (list [1 2 3 4] ['a 'b 'c 'd])))
+‣ (count (select {from: t where: (in s (if (> (count s) 2) s 0))}))
+4
+‣ (at (select {r: (if (> (count v) 9) s 0) from: t}) 'r)
+[0 0 0 0]
+‣ (at (update {r: (if (> (count v) 2) s 0) from: t}) 'r)
+[a b c d]
+‣ (select {r: (if (> (count v) 2) (if (> v 2) s 0) v) from: t})
+error: type: if: branches mix SYM and I64
+‣ (at (select {r: (if (> (count v) 9) (if (> v 2) s 0) v) from: t}) 'r)
+[1 2 3 4]
+```
+
 Text arms keep the type of the text. String literals (`(if c "a" "b")`, the
 same chain, or a nested `(if (> n 2) "a" (if (> n 1) "b" "c"))`) give a string (`STR`)
 column, as a string literal standing alone in a select does, so the two
@@ -122,9 +206,10 @@ against each other.
 
 ## Sequential Evaluation: do
 
-`do` evaluates expressions in order and returns the last result. At the top
-level, interpreted `do` gives `let` bindings a block scope. In a compiled
-function body, `do` runs inline and a `let` can remain visible afterward:
+`do` evaluates expressions in order and returns the last result. It gives
+`let` bindings a block scope, at the top level and inside a function alike: a
+`let` in a `do` hides an outer binding of the name until the `do` ends, and is
+gone after it.
 
 For the full name lookup rules, see [Names and scope](name-resolution.md).
 
@@ -143,7 +228,12 @@ key or an aggregate), a `do` of several forms runs its earlier forms **once per
 query**, in order, over the selected rows: the rows `where:` keeps, or every row
 without one. Its last form is then planned as if it stood alone, and the names a
 `let` among the earlier forms binds are visible to it. `from:` and `where:` are
-still evaluated once each.
+still evaluated once each. A global bound to `do`, `(set mydo do)`, is `do`
+here too: `(mydo s v)` runs `s` once per query, as `(do s v)` does, and the same
+holds for a global bound to `if`, `try`, `fn`, `quote`, `and` or `or`
+([#2148](https://github.com/RayforceDB/rayforce/issues/2148)). A `let` or a
+parameter around the query holding `if`, `and` or `or` is that form too
+([#2513](https://github.com/RayforceDB/rayforce/issues/2513)).
 
 ```text
 ‣ (set T (table [a i g] (list ['x 'y 'x 'y] [1 2 3 4] [0 1 0 1])))
@@ -155,33 +245,203 @@ still evaluated once each.
 
 - **Effects happen once.** A `set`, a helper that writes a global or a
   `println` among the earlier forms runs once for the query, not once per row
-  or per group.
+  or per group, except in a `do` evaluated for each group under `by:`
+  (below), where it runs once per group.
 - **Errors are raised.** A `raise`, a type error or an unknown name in an
   earlier form fails the query, as it would outside one.
+- **A `do` of literals is its last form.** When every earlier form is a
+  literal (an atom, a vector or a quoted form, no name and no call), a
+  `select` or an `update` reads the `do` as its last form written alone,
+  unless that form may bind a name the `do` scopes (outside a `quote`
+  and a `fn`): it names `let` or a builtin that runs code, such as
+  `eval`, by any name, or calls a computed value, a dotted name or a
+  container, a lambda written in place aside. In
+  `(first (if (> (sum v) 5) (do 0 [3 5 6 7]) 0))` the vector, as long as
+  the table, is read as a column, at the rows `where:` keeps, as without
+  the `do`, and one of another length is the same `length` error
+  ([#2569](https://github.com/RayforceDB/rayforce/issues/2569),
+  [#2571](https://github.com/RayforceDB/rayforce/issues/2571)). So is a
+  name, a quoted form or a call: `(do 0 G)`, `(do 0 (+ G 1))` and
+  `(do 0 (if (> Z 0) G (til 4)))` read as `G`, `(+ G 1)` and the `if`.
+- **A `do` with an effect stays a `do`.** An effect among the earlier forms
+  keeps the `do`, and the effect runs once. In an `update` under `where:`,
+  `first` or `last` of a one-value `if` whose tests read no column reads
+  the arm it takes as the same `if` without the effect does. When that arm
+  is such a `do`, its other earlier forms literals, and its last form is a
+  written vector as long as the table (a literal, a quoted vector, a name
+  holding one that is no column, a parameter or a local even of a column's
+  name, or an inner `if` taking one), the vector is read at the rows
+  `where:` keeps: with `where: (> v 1)` keeping the last three of four
+  rows, `(first (if (> Z 0) (do (set n 1) [3 5 6 7]) (til 4)))` with `Z` 1
+  is 5. So is an elementwise builtin's call or a cast (`as`) over such
+  vectors and aggregates of a column: `(+ G 1)` there is 6. When the
+  tests are known before the `if` runs, the arm is the one they pick before the effect
+  runs; a test with no effect may be evaluated again for this, an effect
+  never is. A last form that is another call, `(set G2 [3 5 6 7])` or
+  `(til 4)` among them, is read whole, as is a
+  `do` that keeps a `let`, a call or a name before its last form without
+  the effect, a vector of another length, and, unless each arm it may take
+  is written, an `if` whose test is not known before it runs: one the
+  planner does not judge free of effects (an `(eval …)`, say), or one of
+  an inner `if` with an effect of its own, after another effect, that is
+  not a literal
+  ([#2571](https://github.com/RayforceDB/rayforce/issues/2571)).
+- **Under a test on an aggregate as well.** With a test such as
+  `(> (sum v) 5)`, the update reads the rows `where:` keeps, and an effect
+  arm's value is read as without the effect there too: a call of
+  elementwise builtins, `til` and `as` that reads no vector of the rows,
+  as `(til 4)`, and a `do` that keeps a `let`, a call or a name, whole.
 - **A `let`'s value is a binding of the query.** Its provenance decides how the
   last form reads it, not its length. A value computed from the rows is
   column-like: it lines up with the selected rows, beside an aggregate, under
-  `by:` and in `update … where:` alike, on in-memory and partitioned tables. Any
+  `by:` and in `update … where:` alike, on in-memory and partitioned tables
+  (under `where:` and `by:` together too: each group reads its own kept rows,
+  [#2306](https://github.com/RayforceDB/rayforce/issues/2306); under `by:`
+  of any keys and in `update … by:` over a partitioned table, which the
+  query then reads in memory, the columns it reads, as its flat copy,
+  [#2347](https://github.com/RayforceDB/rayforce/issues/2347),
+  [#2348](https://github.com/RayforceDB/rayforce/issues/2348); over a
+  partitioned table, such a query reads only the partitions its `where:`
+  keeps, then the kept rows partition by partition, as the same select
+  without the `do` does,
+  [#2349](https://github.com/RayforceDB/rayforce/issues/2349)). An `if`
+  whose condition is a boolean vector chooses per row, so its value is
+  computed from the rows when its condition or an arm is:
+  `(let c (if (> v 2) v 0))` is column-like as `(let c (* v 2))` is. Any
   other value follows the rule for a vector written in the query (a global, a
   parameter): it is a constant, and in an aggregate one as long as the table
   is read as a column ([Aggregate sources](../queries/select.md#aggregate-sources)).
   The name is never read as a column, and a `let` of a name the query also has
   as a column or a global hides it in that `do`'s last form only: the other
   clauses still read the column or the global.
-- **Under `by:`, the earlier forms run over the whole selection, not per
-  group.** A `let` bound to an aggregate is therefore the aggregate of every
-  selected row:
+- **A `do` in a helper's argument binds over the rows too.** Without
+  `by:`, a `let`, or a `do` holding one, in the argument of a helper the
+  planner does not inline (a named lambda, a closure or a lambda written in
+  place) binds its value over the selected rows, and the helper is called
+  once with the column, as `update` and the direct call call it:
+  `(h (do (let c (sum v)) (- v c)))` reads the column's sum, and an
+  aggregate of such a call, `(sum (h (do (let c (sums v)) c)))`, folds the
+  direct call's value. So does a `let` below a builtin's call:
+  `(- v (let c (sum v)))` subtracts the column's sum from each row. A
+  helper with an effect then runs once. A `do`
+  binding nothing, an effect and then a value, is still read row by row
+  ([#2460](https://github.com/RayforceDB/rayforce/issues/2460)).
+- **A nested `do` reads the outer `do`'s names.** When the last form is,
+  or holds, another `do`, that `do`'s earlier forms run once over the
+  selected rows too, after the outer ones, and read the names the outer
+  `let`s bound, over in-memory tables as over partitioned ones:
+  `(do (let r (* v 2)) (do (let c (* r 3)) c))` is the direct call's
+  `(* v 6)`, with `where:` and `by:` too
+  ([#2307](https://github.com/RayforceDB/rayforce/issues/2307)).
+  A nested `do`'s `let` that binds no group's value runs over the whole
+  selection, as the flat form does.
+- **Under `by:`, a `do` holding a `let` of a group's value is each
+  group's.** A `let` in an output's `do` whose expression reads the rows
+  only inside an aggregate (`(sum v)`, `(hk (sum v))`), or reads such a
+  name, binds a group's value
+  ([#2240](https://github.com/RayforceDB/rayforce/issues/2240)). So does a
+  `let` that reads the rows beside an aggregate (`(- v (avg v))`) or
+  through a call that is not element-wise: a running call (`sums`,
+  `deltas`), a whole-column verb (`asc`, `reverse`, `rank`) or a helper
+  (`(f v)`) ([#2309](https://github.com/RayforceDB/rayforce/issues/2309)).
+  A `do` holding one is evaluated as the direct call over each group's
+  rows binds and reads it:
+  - When every earlier form is `(let NAME (AGG EXPR))`, with `AGG` a
+    builtin aggregate (`sum`, `avg`, `min`, `max`, `count`, `first`,
+    `last`, `med`, `dev`, `var`) and `EXPR` a numeric column or arithmetic
+    of numeric columns and numbers, each `NAME` bound once and no column's
+    name nor called as a function, and the last form reads each `NAME`
+    only through arithmetic (`+ - * / %`) and comparisons of numbers,
+    never inside an aggregate or an `if`, the output is planned as its last
+    form with each `let`'s expression written where its name is read:
+    `(do (let c (sum v)) (- v c))` runs as `(- v (sum v))` does. It is
+    written in inside a call too: `(sum (do (let c (sum v)) (- v c)))` is
+    each group's `(sum (- v (sum v)))`.
+    A `let` may also be `(let NAME (VERB EXPR))`, with `VERB` a
+    whole-column verb `asc`, `desc`, `reverse`, `iasc`, `idesc` or `rank`,
+    which reads each group's rows under `by:`
+    ([Whole-column projections](../queries/select.md#whole-column-projections)); the last form then
+    reads its `NAME` through arithmetic and comparisons as above, or as the
+    argument of a builtin aggregate: `(do (let c (asc v)) (last c))` runs as
+    `(last (asc v))` does.
+  - Every other such `do` is evaluated for each group, all its forms over
+    the group's rows: an effect in it runs once per group, in group order.
+    An `update` with `by:` reads it so too, once over each group's
+    columns, each `if` in it choosing per row, never row by row.
+    It is evaluated as written: `first`, `last` or a helper's name bound
+    by the `do` and then called is the bound value, as in the direct call.
+    So is an output that holds such a `do`: in a call's argument, an
+    aggregate's argument, an `if`'s arm, an `and` or `or` operand, a
+    single-form `do` or a helper's argument, the whole output is evaluated
+    as the direct call over each group's rows
+    ([#2311](https://github.com/RayforceDB/rayforce/issues/2311)):
+    `(sum (do (let c (sum v)) (if (> v 2) c 0)))` is each group's sum of
+    its own arm, and an effect in the `do` runs once per group. A running
+    call of a group's value raises as the direct call does:
+    `(sums (do (let c (sum v)) (sum c)))` is `type`, `sums` of a number.
+    So is a `try` around such a `do`, or around any `do` binding a group's
+    value, since a `do` in a `try` is never written in: under `by:`,
+    `(sum (try (do (let c (sum v)) (- c v)) 0))` is each group's sum, its
+    `c` that group's, as the `try` alone is
+    ([#2375](https://github.com/RayforceDB/rayforce/issues/2375)).
+    An aggregate of a helper's call holding such a `do`, as
+    `(sum (h (do (let c (sum v)) (sum c))))` or
+    `(sum (h (do (let c (reverse v)) (sum c))))`, still raises `domain`, as
+    an aggregate of an aggregate of the group, as its builtin twin
+    `(sum (* (do (let c (reverse v)) (sum c)) 2))` does. Over no rows,
+    a `where:` keeping none or an empty table, an aggregate of a helper's
+    call holding such a `do` is the empty column of its aggregate's type,
+    the builtin twin's: `(sum (h (do (let c (sums v)) c)))` is an empty
+    `I64` column, and with `(let c (- v (avg v)))` an empty `F64` column.
+    A `do` in a helper's argument
+    is never written in either, so there too any `do` binding a group's
+    value makes the output each group's direct call, a running call, a
+    whole-column verb or a helper call in its `let` reading the group's
+    rows: `(h (do (let c (reverse v)) c))` is each group's reversal, and a
+    running call around such a `do` runs over the group's rows
+    ([#2358](https://github.com/RayforceDB/rayforce/issues/2358)).
+    A name bound and then called is its value when the call runs, so
+    `(do (let sum (max v)) (let c (sum v)) (+ c sum))` raises `type`, as
+    calling a number does.
+  - A `do` whose last form is, or holds, a `do` binding a group's value,
+    of the columns or of a name the outer `do` binds one per row, is such
+    a `do` too: `(do (let r (* v 2)) (do (let c (sum r)) (- r c)))` is
+    each group's `r` less its sum.
+
+  A `do` whose `let`s bind no group's value (`(/ v w)`, `(+ v G)`, an
+  element-wise builtin's call as `(abs v)`) is evaluated as before, its
+  earlier forms once over the whole selection, and so is a `do` over no
+  rows.
+
+  A running call keeps its rule outside a `do`: written in an output under
+  `by:` it runs over the whole table
+  ([Running functions under `where:`](../queries/select.md#running-functions-under-where)),
+  while bound by a `do`'s `let` it reads each group's rows, as the direct
+  call does. With `k` `[1 2 1 2 1 2]` and `v` `[1 10 2 20 3 30]`, by `k`:
+
+  | call | bound by a `let`, then `last` | written in the output, `last` | direct call per group |
+  |---|---|---|---|
+  | `sums` | `[6 60]` | `[36 66]` | `[6 60]` |
+  | `(prior - v)` | `[1 10]` | `[-17 27]` | `[1 10]` |
+  | `deltas` | `[1 10]` | `[-17 27]` | `[1 10]` |
+
+  A `do` evaluated for each group reads a vector as long as the table, a
+  global or a parameter, as the direct call reads it: whole, beside the
+  group's rows, so `(do (let c (sums i)) (let d W) (+ i d))` raises
+  `length`. Make such a vector a column of the table, `(update {w: W
+  from: T})`, and read the column.
+
+  Two forms still read the whole selection: a `do` inside a lambda
+  written in place, and a group's value bound by `set` rather than `let`,
+  `(do (set GG (max v)) (let r (* v GG)) r)`.
 
   ```text
   ‣ (set T6 (table [i g] (list (til 6) (% (til 6) 2))))
   ‣ (at (select {v: (do (let s (sum i)) (+ (sum i) s)) from: T6 by: g}) 'v)
-  [21 24]
+  [12 18]
   ```
 
-  `s` is 15, the sum over all six rows, so each group gets its own sum (6, 9)
-  plus 15, not twice its own sum (`[12 18]`). To use each group's value, write
-  the aggregate in the last form, or call a helper of more than one statement,
-  which runs once per group.
+  `s` is each group's sum (6, 9), so each group gets twice its own sum.
 
 These are the forms a clause always evaluates: the clause itself, a call's
 arguments, the first argument of `and` and `or`, the condition of an `if`, and
@@ -195,9 +455,22 @@ each time the code around it runs, and its earlier forms run with it:
   (`(do (let s (sum i)) (+ i s))`), as an `if` over a column that also
   aggregates does there;
 - in a later argument of `and` or `or`, once, when that argument is evaluated;
-- in a `try`, with the `try`: once per row in a projection;
+- in a `try`, with the `try`: once per row in a projection, and, when it
+  binds a group's value, once per group under `by:`, inside an aggregate or
+  a call too
+  ([#2375](https://github.com/RayforceDB/rayforce/issues/2375));
 - in a helper's body, each time the helper is called: once per row in a
   projection when the planner does not inline it, once per group under `by:`.
+  A helper whose earlier forms bind nothing but a `let` of a pure
+  expression and name no parameter is written in place in a `select` or an
+  `update` as a `do` of its forms, in an output or, when the forms have an
+  effect, in the `by:` key, so they run once for the query and a form that
+  reads a column reads the whole column, or the rows `where:` keeps, unless a name it would copy there is a parameter or `let` of the caller that the query sees
+  ([#2074](https://github.com/RayforceDB/rayforce/issues/2074),
+  [#2092](https://github.com/RayforceDB/rayforce/issues/2092)). This holds
+  as well for a helper that a `select` hands a running call such as
+  `(msum 2 v)`: its forms run once, as in the direct call
+  ([#2153](https://github.com/RayforceDB/rayforce/issues/2153)).
 
 Its earlier forms run there, so their effects happen and their errors are
 raised. The one exception is an `if` arm in `update` that would otherwise
@@ -437,7 +710,7 @@ Nested lambdas capture visible lexical bindings when they are created:
 12
 ```
 
-Inside the closure its captures are locals: a `let` of `x` rebinds it for that call only, and a capture named like a builtin is the callee. See [Lambdas & the VM](syntax.md#lambdas-the-vm) for how closures compile.
+Inside the closure its captures are locals: a `let` of `x` rebinds it for that call only, and a capture named like a builtin is the callee, unless it captured a query's column, which does not hide the builtin as a call's head ([#2072](https://github.com/RayforceDB/rayforce/issues/2072)). See [Lambdas & the VM](syntax.md#lambdas-the-vm) for how closures compile.
 
 ## Early Return: return
 

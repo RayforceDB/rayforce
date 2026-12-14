@@ -488,7 +488,8 @@ static bool insp_members(ray_t* v, const char* pfx, size_t plen, int64_t limit,
     bool ok = *keys && !RAY_IS_ERR(*keys) && *types && !RAY_IS_ERR(*types);
     if (ok) {
         for (int64_t i = 0; i < out; i++) {
-            ((int64_t*)ray_data(*keys))[i] = m[i].id >= 0 ? m[i].id : ray_sym_intern(m[i].s, m[i].n);
+            /* a stored key column's name enters as stored */
+            ((int64_t*)ray_data(*keys))[i] = m[i].id >= 0 ? m[i].id : ray_sym_intern_stored(m[i].s, m[i].n);
             ((int64_t*)ray_data(*types))[i] = m[i].type;
         }
         (*keys)->len = out;

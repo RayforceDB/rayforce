@@ -1,4 +1,4 @@
-;; @requires: posix  (test/serve.sh: bash, kill, ss or lsof)
+;; @requires: posix  (test/serve.sh: bash, kill, ps)
 ;; test/serve.sh starts the servers of the IPC tests (#1140).  A test stops at
 ;; its first failing assertion and a run can be interrupted, so the stop at the
 ;; end of a test file is not what keeps a server from outliving it: the server,
@@ -11,10 +11,14 @@
 (.sys.exec "test/serve.sh --owner $(cat /tmp/rfl_serve_cleanup/owner) /tmp/rfl_serve_cleanup/a") -- 0
 (.sys.exec "sleep 120 </dev/null >/dev/null 2>&1 & echo $! > /tmp/rfl_serve_cleanup/helper; test/serve.sh --owner $(cat /tmp/rfl_serve_cleanup/owner) --tie $! /tmp/rfl_serve_cleanup") -- 0
 
-;; the server is up, and it is the one on the port it wrote
+;; the server is up, and it is the one on the port it wrote: the port the
+;; kernel gave its -p 0 listener, which it reports in (.sys.listeners)
 (.sys.exec "kill -0 $(cat /tmp/rfl_serve_cleanup/a/pid)") -- 0
-(set h (.ipc.open (format "127.0.0.1:%" (trim (read "/tmp/rfl_serve_cleanup/a/port")))))
+(set aport (as 'i64 (trim (read "/tmp/rfl_serve_cleanup/a/port"))))
+(set h (.ipc.open (format "127.0.0.1:%" aport)))
 (.ipc.send h "(+ 1 2)") -- 3
+(.ipc.send h "(at (.sys.listeners) 'port)") -- (enlist aport)
+(.ipc.send h "(at (.sys.listeners) 'host)") -- ["0.0.0.0"]
 (.ipc.close h)
 
 ;; the owner goes: the server and the helper follow, the files are removed
@@ -31,6 +35,25 @@
 ;; since): --stop leaves that process alone, as the watchdog does
 (.sys.exec "D=/tmp/rfl_serve_cleanup/c; mkdir -p $D; sleep 120 </dev/null >/dev/null 2>&1 & echo $! > $D/pid; echo 'Thu Jan  1 00:00:00 1970' > $D/start; test/serve.sh --stop $D KILL && kill -0 $(cat $D/pid)") -- 0
 (.sys.exec "D=/tmp/rfl_serve_cleanup/c; P=$(cat $D/pid); ps -o lstart= -p $P > $D/start; test/serve.sh --stop $D KILL && ! kill -0 $P 2>/dev/null") -- 0
+
+;; --stop is back only when the watchdog is done with the directory, so the
+;; next server can have it at once: its files stay, and --stop stops it
+(.sys.exec "D=/tmp/rfl_serve_cleanup/d; for i in 1 2 3 4 5; do test/serve.sh $D && test/serve.sh --stop $D || exit 1; for f in pid port start watch; do [ ! -e $D/$f ] || exit 2; done; done") -- 0
+(.sys.exec "D=/tmp/rfl_serve_cleanup/d; test/serve.sh $D || exit 1; sleep 0.5; P=$(cat $D/pid) && [ -s $D/port ] && test/serve.sh --stop $D && ! kill -0 $P 2>/dev/null") -- 0
+
+;; a directory that names another server by the time the watchdog looks (one
+;; started without --stop in between) keeps its files
+(.sys.exec "D=/tmp/rfl_serve_cleanup/e; test/serve.sh $D || exit 1; P=$(cat $D/pid); W=$(head -n 1 $D/watch); echo 1 > $D/pid; kill $P; for i in $(seq 100); do kill -0 $W 2>/dev/null || break; sleep 0.1; done; ! kill -0 $W 2>/dev/null && [ -e $D/pid ] && [ -e $D/port ] && [ -e $D/start ]") -- 0
+
+;; a server that cannot listen is not waited for: serve.sh fails and leaves
+;; no files naming it
+(.sys.exec "D=/tmp/rfl_serve_cleanup/f; test/serve.sh $D -p '[::zz]:0' && exit 1; [ ! -e $D/port ] && [ ! -e $D/pid ] && grep -q 'failed to listen on \\[::zz\\]:0' $D/server.log") -- 0
+
+;; --port draws lie outside the range the kernel takes servers' ports and
+;; outgoing connections' local ports from (unless that range leaves no room):
+;; no server of the tests and no client socket comes to hold one a test
+;; expects a refused connect on
+(.sys.exec "D=/tmp/rfl_serve_cleanup/x; rm -rf $D; mkdir -p $D; if [ -r /proc/sys/net/ipv4/ip_local_port_range ]; then set -- $(cat /proc/sys/net/ipv4/ip_local_port_range); a=$1 b=$2; else a=$(sysctl -n net.inet.ip.portrange.first) b=$(sysctl -n net.inet.ip.portrange.last); fi; [ $((a - 1024 + 65535 - b)) -lt 1024 ] && exit 0; for i in $(seq 32); do P=$(test/serve.sh --port) || exit 1; [ $P -lt $a ] || [ $P -gt $b ] || exit 2; done") -- 0
 
 ;; owner2 is the one process still running (the others were waited for above)
 (.sys.exec "D=/tmp/rfl_serve_cleanup; kill $(cat $D/owner2) 2>/dev/null; rm -rf $D; exit 0") -- 0

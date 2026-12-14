@@ -1,0 +1,145 @@
+;; Under a where:, an update output of a vector as long as the table beside
+;; an aggregate reads the vector as the kept rows, as the same select does
+;; and as the update does without the aggregate (#2100): it was the length
+;; error, the vector kept every row over the kept rows alone.
+(set t (table [a b] (list [10 20 30] [1 2 3])))
+(set v3 [7 8 9])
+(at (select {r: (+ [100 200 300] (count a)) from: t where: (> a 10)}) 'r) -- [202 302]
+(at (update {r: (+ [100 200 300] (count a)) from: t where: (> a 10)}) 'r) -- [0Nl 202 302]
+(at (update {r: (+ [100 200 300] (sum b)) from: t where: (> a 10)}) 'r) -- [0Nl 205 305]
+(at (update {r: (* (avg a) [1 2 3]) from: t where: (> a 10)}) 'r) -- [0Nf 50.0 75.0]
+(at (update {r: (- [100 200 300] (+ (max b) 1)) from: t where: (< a 25)}) 'r) -- [97 197 0Nl]
+(at (update {r: (+ [100 200 300] (count a)) from: t where: (> a 20)}) 'r) -- [0Nl 0Nl 301]
+;; a name bound to the vector, and a free vector the aggregate reads, as
+;; the kept rows too: (count v3) counts them, as in the select
+(at (update {r: (+ v3 (count a)) from: t where: (> a 10)}) 'r) -- [0Nl 10 11]
+(at (update {r: (+ [100 200 300] (count v3)) from: t where: (> a 10)}) 'r) -- [0Nl 202 302]
+(at (select {r: (+ [100 200 300] (count v3)) from: t where: (> a 10)}) 'r) -- [202 302]
+(at (update {r: (+ v3 (sum v3)) from: t where: (> a 10)}) 'r) -- [0Nl 25 26]
+;; a name a let or a parameter binds, as the select reads it
+(set G [100 200 300])
+((fn [] (let L [100 200 300]) (at (update {r: (+ L (count a)) from: t where: (> a 10)}) 'r))) -- [0Nl 202 302]
+((fn [] (let L [100 200 300]) (at (select {r: (+ L (count a)) from: t where: (> a 10)}) 'r))) -- [202 302]
+((fn [L] (at (update {r: (+ L (count a)) from: t where: (> a 10)}) 'r)) [100 200 300]) -- [0Nl 202 302]
+((fn [L] (at (update {r: (if (> (count a) 0) L 0) from: t where: (> a 10)}) 'r)) [100 200 300]) -- [0Nl 200 300]
+((fn [L] (at (select {r: (if (> (count a) 0) L 0) from: t where: (> a 10)}) 'r)) [100 200 300]) -- [200 300]
+;; a vector a closure captures is not read so: the length error
+((fn [L] (do (set hc (fn [x] (+ L (count x)))) (update {r: (hc a) from: t where: (> a 10)}))) [100 200 300]) !- length
+;; an if's arm is read so too
+(at (update {r: (if (> (count a) 1) [100 200 300] [1 2 3]) from: t where: (> a 10)}) 'r) -- [0Nl 200 300]
+(at (select {r: (if (> (count a) 1) [100 200 300] [1 2 3]) from: t where: (> a 10)}) 'r) -- [200 300]
+;; an aggregate that reads no such vector: the kept rows, as the select
+;; beside a column reads them
+(at (update {r: (+ [100 200 300] (count t)) from: t where: (> a 10)}) 'r) -- [0Nl 203 303]
+(at (select {x: a r: (+ [100 200 300] (count t)) from: t where: (> a 10)}) 'r) -- [203 303]
+;; a helper's body is read as written in its place
+(set f (fn [x] (+ [100 200 300] (count x))))
+(at (update {r: (f a) from: t where: (> a 10)}) 'r) -- [0Nl 202 302]
+(at (select {r: (f a) from: t where: (> a 10)}) 'r) -- [202 302]
+;; an existing column keeps the dropped rows' values, in place too
+(at (update {b: (+ [100 200 300] (count a)) from: t where: (> a 10)}) 'b) -- [1 202 302]
+(set u (table [a b] (list [10 20 30] [1 2 3])))
+(update {b: (+ [100 200 300] (count a)) from: 'u where: (> a 10)})
+(at u 'b) -- [1 202 302]
+;; beside another output
+(at (update {r: (+ [100 200 300] (count a)) s: (+ v3 (sum b)) from: t where: (> a 10)}) 's) -- [0Nl 13 14]
+;; unchanged: no aggregate, no where:, a where: keeping no row
+(at (update {r: (+ [100 200 300] b) from: t where: (> a 10)}) 'r) -- [0Nl 202 303]
+(at (update {r: (+ [100 200 300] 2) from: t where: (> a 10)}) 'r) -- [0Nl 202 302]
+(at (update {r: (+ [100 200 300] (count a)) from: t}) 'r) -- [103 203 303]
+(at (update {r: (+ [100 200 300] (count a)) from: t where: (> a 40)}) 'r) -- [0Nl 0Nl 0Nl]
+;; a cell of a LIST column beside the vector, and a vector in an if's
+;; condition: read as the kept rows, as the select reads them
+(set t2 (table [a l] (list [10 20 30] (list [1 2 3 4] [5] [6 7]))))
+(at (update {r: (+ [100 200 300] (first l)) from: t2 where: (> a 10)}) 'r) -- [0Nl 205 305]
+(at (select {r: (+ [100 200 300] (first l)) from: t2 where: (> a 10)}) 'r) -- [205 305]
+(at (update {r: (if (> [1 2 3] (count a)) 1 2) from: t where: (> a 10)}) 'r) -- [0Nl 2 1]
+(at (select {r: (if (> [1 2 3] (count a)) 1 2) from: t where: (> a 10)}) 'r) -- [2 1]
+;; nine such vectors, as the select reads them
+(set w (table [a] (list [10 20 30])))
+(at (update {r: (+ [1 1 1] (+ [2 2 2] (+ [3 3 3] (+ [4 4 4] (+ [5 5 5] (+ [6 6 6] (+ [7 7 7] (+ [8 8 8] (+ [9 9 9] (count a)))))))))) from: w where: (> a 10)}) 'r) -- [0Nl 47 47]
+(at (select {r: (+ [1 1 1] (+ [2 2 2] (+ [3 3 3] (+ [4 4 4] (+ [5 5 5] (+ [6 6 6] (+ [7 7 7] (+ [8 8 8] (+ [9 9 9] (count a)))))))))) from: w where: (> a 10)}) 'r) -- [47 47]
+;; at most fifteen such vectors, in calls nested at most sixteen deep;
+;; past either the update keeps the length error, the select reads them
+(set w1 [1 1 1])
+(set w2 [2 2 2])
+(set w3 [3 3 3])
+(set w4 [4 4 4])
+(set w5 [5 5 5])
+(set w6 [6 6 6])
+(set w7 [7 7 7])
+(set w8 [8 8 8])
+(set w9 [9 9 9])
+(set w10 [10 10 10])
+(set w11 [11 11 11])
+(set w12 [12 12 12])
+(set w13 [13 13 13])
+(set w14 [14 14 14])
+(set w15 [15 15 15])
+(set w16 [16 16 16])
+(at (update {r: (+ (+ (+ (+ w1 w2) (+ w3 w4)) (+ (+ w5 w6) (+ w7 w8))) (+ (+ (+ w9 w10) (+ w11 w12)) (+ (+ w13 w14) (+ w15 (count a))))) from: w where: (> a 10)}) 'r) -- [0Nl 122 122]
+(update {r: (+ (+ (+ (+ w1 w2) (+ w3 w4)) (+ (+ w5 w6) (+ w7 w8))) (+ (+ (+ w9 w10) (+ w11 w12)) (+ (+ w13 w14) (+ w15 (+ w16 (count a)))))) from: w where: (> a 10)}) !- length
+(at (select {r: (+ (+ (+ (+ w1 w2) (+ w3 w4)) (+ (+ w5 w6) (+ w7 w8))) (+ (+ (+ w9 w10) (+ w11 w12)) (+ (+ w13 w14) (+ w15 (+ w16 (count a)))))) from: w where: (> a 10)}) 'r) -- [138 138]
+(at (update {r: (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (count a)))))))))))))))) from: w where: (> a 10)}) 'r) -- [0Nl 17 17]
+(update {r: (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (+ w1 (count a))))))))))))))))) from: w where: (> a 10)}) !- length
+;; a column of the hidden vector's old name is the user's own
+(set u2 (table [a __rg0] (list [10 20 30] [5 6 7])))
+(at (update {r: (+ G (count a)) from: u2 where: (> a 10)}) 'r) -- [0Nl 202 302]
+(at (update {r: (+ (+ G __rg0) (count a)) from: u2 where: (> a 10)}) 'r) -- [0Nl 208 309]
+(at (select {r: (+ (+ G __rg0) (count a)) from: u2 where: (> a 10)}) 'r) -- [208 309]
+;; and a column of any name the hidden vector could take keeps its values
+(set u3 (table (concat 'a (as 'SYM "__rg 0")) (list [10 20 30] [5 6 7])))
+(at (update {r: (+ G (count a)) from: u3 where: (> a 10)}) 'r) -- [0Nl 202 302]
+(at (update {r: (+ G (count a)) from: u3 where: (> a 10)}) (as 'SYM "__rg 0")) -- [5 6 7]
+;; an if whose arms have two types, which the select's if refuses or
+;; widens, keeps the length error
+(update {r: (if (> (count t) 0) ['u 'v 'w] 0) from: t where: (> a 10)}) !- length
+(select {r: (if (> (count t) 0) ['u 'v 'w] 0) from: t where: (> a 10)}) !- type
+(update {r: (if (> (count t) 0) [100 200 300] 0.5) from: t where: (> a 10)}) !- length
+(update {r: (if (> (count a) 0) [1.5 2.5 3.5] (* [1 2 3] 2)) from: t where: (> a 10)}) !- length
+;; an arm computed with the other's type is read as the kept rows too, as
+;; the select reads it: the arms' type is their values'
+(at (update {r: (if (> (count t) 0) [100 200 300] (* [100 200 300] 2)) from: t where: (> a 10)}) 'r) -- [0Nl 200 300]
+(at (select {s: a r: (if (> (count t) 0) [100 200 300] (* [100 200 300] 2)) from: t where: (> a 10)}) 'r) -- [200 300]
+(set vf [1.5 2.5 3.5])
+(at (update {r: (if (> (count a) 0) vf (* vf 2)) from: t where: (> a 10)}) 'r) -- [0Nf 2.5 3.5]
+(at (select {r: (if (> (count a) 0) vf (* vf 2)) from: t where: (> a 10)}) 'r) -- [2.5 3.5]
+;; an arm the select's if reads whole (a reverse, a cast, a plus the plan
+;; declines, a raise) gives no type: the update keeps its length error,
+;; as the select beside a column does
+(update {r: (if (> (count a) 0) [100 200 300] (reverse [100 200 300])) from: t where: (> a 10)}) !- length
+(at (select {r: (if (> (count a) 0) [100 200 300] (reverse [100 200 300])) from: t where: (> a 10)}) 'r) -- [100 200 300]
+(select {x: a r: (if (> (count a) 0) [100 200 300] (reverse [100 200 300])) from: t where: (> a 10)}) !- length
+(update {r: (if (> (count a) 0) ['u 'v 'w] (reverse ['u 'v 'w])) from: t where: (> a 10)}) !- length
+(set VD (as 'DATE [1 2 3]))
+(update {r: (if (> (count a) 0) VD (as 'DATE [1 2 3])) from: t where: (> a 10)}) !- length
+(update {r: (if (> (count a) 0) (+ VD 1) VD) from: t where: (> a 10)}) !- length
+(at (select {r: (if (> (count a) 0) (+ VD 1) VD) from: t where: (> a 10)}) 'r) -- [2000.01.03 2000.01.04 2000.01.05]
+(set VI [100 200 300])
+(set VS ['u 'v 'w])
+(update {r: (if (> (count a) 99) (neg VS) (* VI 2)) from: t where: (> a 10)}) !- length
+(select {x: a r: (if (> (count a) 99) (neg VS) (* VI 2)) from: t where: (> a 10)}) !- length
+;; an arm that raises is never run to learn its type, and an arm that is
+;; run leaves no raise, return or error trace behind: a later error in the
+;; same evaluation is its own, not the arm's raise
+(select {x: a r: (if (> (count a) 0) (* VI 2) (raise "boom")) from: t where: (> a 10)}) !- length
+(update {r: (if (> (count a) 0) (* VI 2) (raise "boom")) from: t where: (> a 10)}) !- length
+(select {x: a r: (if (> (count a) 0) (* VI 2) (raise "boom")) from: t where: (> a 10)}) !- length
+(do (try (update {r: (if (> (count a) 0) (* VI 2) (raise "boom")) from: t where: (> a 10)}) (fn [e] 0)) (at (try (as 'I64 "x") (fn [e] e)) 'code)) -- 'domain
+(do (try (update {r: (if (> (count a) 0) (raise "boom") (* VI 2)) from: t where: (> a 10)}) (fn [e] 0)) (at (try (as 'I64 "x") (fn [e] e)) 'code)) -- 'domain
+(do (try (update {r: (if (> (count a) 0) (* VI 2) (+ VI "a")) from: t where: (> a 10)}) (fn [e] 0)) (at (try (as 'I64 "x") (fn [e] e)) 'code)) -- 'domain
+(do (try (update {r: (if (> (count a) 0) (* VI 2) (raise "boom")) from: t where: (> a 10)}) (fn [e] 0)) (at (select {x: a r: (* VI 2) from: t where: (> a 10)}) 'r)) -- [400 600]
+;; an expression with an effect is not evaluated twice: it keeps its
+;; first answer, and each effect runs as often as before
+(set n 0)
+(set gv (fn [x] (+ (count x) (do (set n (+ n 1)) 0))))
+(update {r: (+ [100 200 300] (+ (gv a) (gv b))) from: t where: (> a 10)}) !- length
+n -- 2
+;; a helper's statements before its value run once and the value is
+;; written in place (#2112), so the expression has no effect left
+(set n 0)
+(set g (fn [x] (set n (+ n 1)) (count x)))
+(at (update {r: (+ [100 200 300] (+ (g a) (g b))) from: t where: (> a 10)}) 'r) -- [0Nl 204 304]
+n -- 2
+(at (update {r: (* (g a) (+ [100 200 300] (count a))) from: t where: (> a 10)}) 'r) -- [0Nl 404 604]
+n -- 3

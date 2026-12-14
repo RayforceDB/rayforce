@@ -1,0 +1,17 @@
+;; take and drop read a count: a null count of any integer width raises, as
+;; 0N does, instead of being read as a huge magnitude that take would then
+;; try to build (#take-null)
+(take [1 2 3] 0N) !- type
+(take [1 2 3] (as 'I32 0N)) !- type
+(take [1 2 3] (as 'I16 0N)) !- type
+(drop [1 2 3] 0N) !- type
+(drop [1 2 3] (as 'I32 0N)) !- type
+(drop [1 2 3] (as 'I16 0N)) !- type
+(take (table [a] (list [1 2 3])) (as 'I32 0N)) !- type
+;; valid counts of each width still work
+(take [10 20 30] 2) -- [10 20]
+(take [10 20 30] (as 'I32 2)) -- [10 20]
+(take [10 20 30] (as 'I16 -2)) -- [20 30]
+(drop [10 20 30] (as 'I32 1)) -- [20 30]
+;; a U8 has no null: (as 'U8 0N) is 0, so take takes none, as take 0 does
+(take [10 20 30] (as 'U8 0N)) -- (take [10 20 30] 0)

@@ -52,6 +52,7 @@
 #include "ops/hash.h"          /* ray_hash_bytes */
 #include "core/numparse.h"     /* ray_parse_f64, ray_strtod_c, ray_snprintf_c */
 #include "table/sym.h"
+#include "vec/vec.h"         /* ray_vec_append_unmarked */
 #include "core/platform.h"   /* ray_stack_short: the depth guard */
 #include <math.h>
 #include <stdarg.h>
@@ -607,7 +608,8 @@ static bool jarr_start(jp_t* jp, jarr_t* a, int kind) {
  * answer; on failure *slot stays (a failed append leaves its input, #1857),
  * the first error is kept in jp->err and any other freed (#1865). */
 static bool jv_append(jp_t* jp, ray_t** slot, const void* x) {
-    ray_t* n = ray_vec_append(*slot, x);
+    /* unmarked: jarr_finish flags a typed run's nulls after its last cell */
+    ray_t* n = ray_vec_append_unmarked(*slot, x);
     if (!n || RAY_IS_ERR(n)) { if (!jp->err) jp->err = n ? n : ray_error("oom", NULL); else ray_error_free(n); return false; }
     *slot = n;
     return true;

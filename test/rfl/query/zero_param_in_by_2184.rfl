@@ -1,0 +1,37 @@
+;; Under by:, a named helper with no parameters whose body calls in or
+;; not-in answers as the call written there (#2184): each group's own
+;; membership, as every spelling does (#2238).  It ran per group with its
+;; value spread over the group's rows: (sum (g0)) by: k was [0 2] where
+;; (sum (in 'q y)) was [2 2]; both are [0 1].
+(set Tk (table [i y k] (list [3 1 4 1] ['p 'q 'p 'q] [1 2 1 2])))
+(set g0 (fn [] (in 'q y)))
+(set g1 (fn [v] (in v y)))
+(set h0 (fn [] (not-in 'q y)))
+(set gg0 (fn [] (g0)))
+(set U (fn [v] (sum v)))
+
+;; every spelling of the select by: answers as the written call
+(at (select {r: (sum (in 'q y)) from: Tk by: k}) 'r) -- [0 1]
+(at (select {r: (sum (g0)) from: Tk by: k}) 'r) -- [0 1]
+(at (select {r: (sum ((fn [] (in 'q y)))) from: Tk by: k}) 'r) -- [0 1]
+(at (select {r: (sum (g1 'q)) from: Tk by: k}) 'r) -- [0 1]
+(at (select {r: (sum (gg0)) from: Tk by: k}) 'r) -- [0 1]
+(at (select {r: (sum (not-in 'q y)) from: Tk by: k}) 'r) -- [1 0]
+(at (select {r: (sum (h0)) from: Tk by: k}) 'r) -- [1 0]
+(at (select {r: (first (g0)) from: Tk by: k}) 'r) -- (at (select {r: (first (in 'q y)) from: Tk by: k}) 'r)
+(at (select {r: (count (g0)) from: Tk by: k}) 'r) -- [1 1]
+;; under where:, over the kept rows
+(at (select {r: (sum (g0)) from: Tk by: k where: (> i 2)}) 'r) -- (at (select {r: (sum (in 'q y)) from: Tk by: k where: (> i 2)}) 'r)
+(at (select {r: (first (gg0)) from: Tk by: k where: (> i 2)}) 'r) -- (at (select {r: (first (in 'q y)) from: Tk by: k where: (> i 2)}) 'r)
+;; over no rows, the written call's typed empty column
+(at (select {r: (sum (g0)) from: (take Tk 0) by: k}) 'r) -- (at (select {r: (sum (in 'q y)) from: (take Tk 0) by: k}) 'r)
+(at (select {r: (g0) from: (take Tk 0) by: k}) 'r) -- (at (select {r: (in 'q y) from: (take Tk 0) by: k}) 'r)
+;; an update by: under a user aggregate, as written, and under sum
+(at (update {r: (U (g0)) from: Tk by: k}) 'r) -- (at (update {r: (U (in 'q y)) from: Tk by: k}) 'r)
+(at (update {r: (sum (g0)) from: Tk by: k}) 'r) -- [0 1 0 1]
+;; a second time, with whatever the first left cached: the same answer
+(at (select {r: (sum (g0)) from: Tk by: k}) 'r) -- [0 1]
+(at (select {r: (sum (gg0)) from: Tk by: k}) 'r) -- [0 1]
+;; the helper rebound: its new body is the one read
+(set g0 (fn [] (not-in 'q y)))
+(at (select {r: (sum (g0)) from: Tk by: k}) 'r) -- [1 0]

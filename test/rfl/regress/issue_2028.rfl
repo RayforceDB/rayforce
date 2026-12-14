@@ -1,0 +1,114 @@
+;; #2028: a compiled function kept calling the builtin a global held at its
+;; first call after the global was rebound, where the interpreted call and a
+;; fresh function saw the new value.  Every rebinding is now seen on the
+;; next call, as the interpreted call sees it.
+(set msg (fn [e] (at e 'msg)))
+
+;; the issue's case
+(set k count)
+(set g (fn [] (k [1 2 3])))
+(g) -- 3
+(set k first)
+(k [1 2 3]) -- 1
+(g) -- 1
+((fn [] (k [1 2 3]))) -- 1
+;; and back
+(set k count)
+(g) -- 3
+
+;; builtin to lambda
+(set k1 count)
+(set g1 (fn [] (k1 [1 2 3])))
+(g1) -- 3
+(set k1 (fn [x] 42))
+(g1) -- 42
+;; lambda to builtin, as before
+(set k1 count)
+(g1) -- 3
+
+;; binary builtin to binary builtin, and to a unary one
+(set k2 +)
+(set g2 (fn [] (k2 2 3)))
+(g2) -- 5
+(set k2 *)
+(g2) -- 6
+(set k2 count)
+(try (g2) msg) -- (try (k2 2 3) msg)
+
+;; called with a parameter
+(set k3 count)
+(set g3 (fn [x] (k3 x)))
+(g3 [7 8]) -- 2
+(set k3 first)
+(g3 [7 8]) -- 7
+
+;; a variadic builtin to another variadic builtin and to a lambda
+(set k4 list)
+(set g4 (fn [] (k4 1 2)))
+(g4) -- (list 1 2)
+(set k4 enlist)
+(g4) -- (enlist 1 2)
+(set k4 (fn [a b] (+ a b)))
+(g4) -- 3
+
+;; to a symbol: refused naming the head (#2012), on both routes
+(set k5 count)
+(set g5 (fn [] (k5 [1 2 3])))
+(g5) -- 3
+(set k5 'count)
+(try (k5 [1 2 3]) msg) -- "head k5 holds the symbol 'count, which is not callable"
+(try (g5) msg) -- "head k5 holds the symbol 'count, which is not callable"
+(set k5 'nosuch)
+(try (g5) msg) -- "head k5 holds the symbol 'nosuch, which is not callable"
+
+;; to a value that is not callable, and deleted
+(set k6 count)
+(set g6 (fn [] (k6 [1 2 3])))
+(g6) -- 3
+(set k6 5)
+(try (g6) msg) -- (try (k6 [1 2 3]) msg)
+(del k6)
+(g6) !- name
+(set k6 last)
+(g6) -- 3
+
+;; rebound inside the function itself, before the call and in a loop
+(set k7 count)
+(set g7 (fn [] (set k7 first) (k7 [5 6 7])))
+(g7) -- 5
+(set k8 count)
+(set acc8 [])
+(set g8 (fn [] (times 2 (set acc8 (concat acc8 (k8 [5 6 7]))) (set k8 last))))
+(g8)
+acc8 -- [3 7]
+;; the head is read before the arguments, on both routes
+(set k9 count)
+(k9 (do (set k9 first) [5 6 7])) -- 3
+(set k9 count)
+(set g9 (fn [] (k9 (do (set k9 first) [5 6 7]))))
+(g9) -- 3
+(g9) -- 5
+
+;; a dotted head: the dictionary changed in place and rebound
+(set d (dict [f] (list count)))
+(set gd (fn [] (d.f [1 2 3])))
+(gd) -- 3
+(set d.f first)
+(gd) -- 1
+(set d (dict [f] (list sum)))
+(gd) -- 6
+
+;; a function that has not run yet compiles against the new value, as before
+(set ka count)
+(set ga (fn [] (ka [1 2 3])))
+(set ka first)
+(ga) -- 1
+
+;; a builtin's own name rebound and restored
+(set plus0 +)
+(set gp (fn [a b] (+ a b)))
+(gp 2 3) -- 5
+(set + *)
+(gp 2 3) -- 6
+(set + plus0)
+(gp 2 3) -- 5

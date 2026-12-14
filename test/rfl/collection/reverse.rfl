@@ -52,12 +52,14 @@
 (at (reverse _reverse_boxed) 'a) -- [1 2]
 (at (reverse _reverse_boxed) 'b) -- "x"
 
-;; OP_REVERSE vector-input guard: a lazy chain whose previous op is
-;; an aggregator (SUM, MAX) yields a scalar at materialisation; OP_REVERSE
-;; must reject the non-vec input rather than dispatching to
-;; reverse_vec_eager.  Covers exec.c L1085.
-(reverse (sum [1 2 3 4])) !- type
-(reverse (max [1 2 3 4])) !- type
+;; a lazy chain whose previous op is an aggregator (SUM, MAX) yields an
+;; atom at materialisation; OP_REVERSE gives it back, as (reverse 10)
+;; does, never dispatching it to reverse_vec_eager.  It was a type error
+;; until #2117: the chain answers as the builtin on the same value, which
+;; is also what lets a query output give (reverse (sum v)) as (sum v)
+(reverse (sum [1 2 3 4])) -- 10
+(reverse (max [1 2 3 4])) -- 4
+(reverse 10) -- 10
 
 ;; ---- RAY_IS_ERR propagation: reverse(erroring arg) ----
 (reverse (+ "a" 1))     !- type

@@ -49,7 +49,7 @@ Compressed F32/F64 writes and whole-column materialization require default FP co
 
 Returns `tbl` (retained), so the call can be threaded inside a larger expression.
 
-Errors: `type` (dir/sym not strings, tbl not a table), `domain` (paths empty / too long; a parted column built through the C API whose segments come to a different row count than the table's, which Rayfall cannot produce), `nyi` (a parted column of a type without a streamed form, such as a list column; nothing is written), `limit` (a list column nested deeper than 512 levels, or one that [repeats its parts](../data-types/collections.md#values-that-repeat-their-parts) beyond 1 GiB of extra output; nothing is written), and any `io`/`oom`/`corrupt` error code surfaced by the splayed writer.
+Errors: `type` (dir/sym not strings, tbl not a table), `domain` (a path empty or too long, see [Path lengths](#path-lengths); a parted column built through the C API whose segments come to a different row count than the table's, which Rayfall cannot produce), `nyi` (a parted column of a type without a streamed form, such as a list column; nothing is written), `limit` (a list column nested deeper than 512 levels, or one that [repeats its parts](../data-types/collections.md#values-that-repeat-their-parts) beyond 1 GiB of extra output; nothing is written), and any `io`/`oom`/`corrupt` error code surfaced by the splayed writer.
 
 ```lisp
 (set t (table [city temp rain]
@@ -82,7 +82,7 @@ Use it to merge partitions one at a time into one splayed table, and to add the 
 
 Errors (all but the last item are raised before anything is written):
 
-- `domain`: `tbl` does not have the target's column names. Also a symbol-file path given for a target whose `SYM` columns have symbol files of their own, or an unknown option or a non-bool option value.
+- `domain`: `tbl` does not have the target's column names, or a path is empty or too long (see [Path lengths](#path-lengths)). Also a symbol-file path given for a target whose `SYM` columns have symbol files of their own, or an unknown option or a non-bool option value.
 - `type`: a column's type differs from the target's, `dir` or `sym_path` is not a string, `tbl` is not a table, or the third or fourth argument is not a string or an options dict.
 - `nyi`: `tbl` is a parted table (write it with `.db.splayed.set`, or append its partitions one at a time), or the target has a list column.
 - `access`: the call comes from an IPC peer of a server started with `-U`.
@@ -112,7 +112,7 @@ Returns a `table` with every column memory-mapped. Generation-0 columns are read
 
 Signature: `(.db.parted.get "db_root" 'tbl_name)`. The table name **must** be a quoted symbol atom (e.g. `'trades`), not a string.
 
-Calling it again on the same thread reuses unchanged partitions while the earlier view is still held. The loader checks the resolved generation directory and each schema/column file's device, inode, size, modification time and change time. New or changed partitions are loaded afresh; disappeared partitions are dropped. An earlier view keeps its rows when a writer publishes a replacement generation.
+Calling it again on the same thread reuses unchanged partitions while the earlier view is still held. For a partition behind `.current`, the loader checks the resolved generation path and the device, inode, size, modification time and change time of the generation directory and of its `.d`, not the column files: a published generation is never written again, and one edited in place from outside the engine is not noticed until `.current` moves (see [Atomic table replacement](../storage/index.md#atomic-table-replacement)). A partition written in place by its first write, with no `.current`, is checked file by file. New partitions and partitions whose `.current` moved are loaded afresh; disappeared partitions are dropped. An earlier view keeps its rows when a writer publishes a replacement generation.
 
 A root whose `.sym` was replaced at the same path (another file there, as when a rebuild is moved into place) is read over the new file, even while tables read from the old one are held. Those tables keep the old file's symbols until they are released (see [Append-Only .sym Files](../storage/index.md#append-only-sym-files)). Such a mount used to fail with `corrupt`. A `.sym` changed in place other than by an append (whatever the lengths of the records written over it), or replaced by a file that is not a symbol file, is still `corrupt`. A table held while its root's files are overwritten in place is not supported: see [Append-Only .sym Files](../storage/index.md#append-only-sym-files).
 
@@ -140,7 +140,7 @@ The directory names decide the key type and the partition order. `YYYY.MM.DD` na
 (select {from: trades where: (== date 2024.01.15)})
 ```
 
-Errors: `domain` (arity != 2 or `tbl_name` invalid), `type` (root not a string or name not a sym), `name` (sym ID unknown).
+Errors: `domain` (arity != 2, `tbl_name` invalid, or the root empty or over 1023 bytes), `type` (root not a string or name not a sym), `name` (sym ID unknown).
 
 ### Pruning by partition statistics
 
@@ -164,9 +164,11 @@ A `where:` comparison of a parted integer or temporal data column with a literal
 
 Use `(insert parted partition-key rows)` to build a fresh logical view containing immutable history and a growing current partition; the source value remains unchanged. Quote a bound symbol, as in `(insert 'parted partition-key rows)`, to rebind it to that fresh view. A validated zero-row batch returns the existing view without rebinding or creating a partition. The source is normally a table returned by `.db.parted.get`.
 
-The row payload describes the physical splayed schema only: omit the virtual `date` or `part` column, and supply exactly one matching value per physical column. A list follows physical column order. A table or dictionary may reorder its payload, but must contain every physical column name exactly once. Atoms append one row; equal-length vectors append a batch, with atom values broadcast across that batch. Concrete vector types must match exactly. Generic `null` is accepted for sentinel-nullable columns; it becomes the empty value for `SYM`/`STR`, while non-nullable `BOOL`/`U8` reject it.
+The row payload describes the physical splayed schema only: omit the virtual `date` or `part` column, and supply exactly one matching value per physical column. A list follows physical column order. A table or dictionary may reorder its payload, but must contain every physical column name exactly once. Every physical column adds the same number of rows: atoms append one row, equal-length vectors a batch; an atom beside vectors of another length, or vectors of different lengths, is a `length` error, as for a flat table. Concrete vector types must match exactly. Generic `null` is accepted for sentinel-nullable columns; it becomes the empty value for `SYM`/`STR`, while non-nullable `BOOL`/`U8` reject it.
 
 The key may equal the table's last partition key, growing the current segment, or be strictly later, starting a new current segment. Inserts into any earlier or non-last partition are rejected; historical partitions are immutable. The loaded partition keys must already be strictly increasing in their logical type. Integer directory names are ordered by value, so `1`, `2`, `10` need no zero-padding; two spellings of one value (`1` and `01`) load as equal keys and are rejected here as `corrupt`. All historical physical segments must be present. A missing segment in the last partition can be repaired only by a non-empty same-key append; until repaired it blocks advancing the key. Missing `BOOL`/`U8` cannot be null-backfilled when the partition already has rows, but a zero-row segment needs no backfill.
+
+A nested (`LIST`) column takes a list or dictionary row's value as one cell, whether a vector, a list, an atom or `null`, so such a row adds one row to it, as for a flat table. A table payload supplies the column as a list of cells, one per row.
 
 For a non-empty insert, the quoted-symbol form leaves the target bound to the grown view. Existing historical mmap segments are retained, while a segment receiving live rows becomes heap-backed. Queries and values that already retained the previous table remain stable snapshots; queries that resolve the symbol after the rebind see the new rows. The first same-key insert copies the active segment off its mapped file; a later key builds a new tail.
 
@@ -192,9 +194,10 @@ A typical production cycle loads history once, batches rows into the live tail d
    price: [151.0 410.0]})
 
 ;; A positional list follows physical order: [sym price qty].
-;; The scalar price broadcasts across the two-row vector batch.
+;; Every column adds the same rows: an atom adds one, so a price shared by
+;; the two-row batch is written as a two-element vector.
 (insert 'trades 2024.01.16
-  (list ['AAPL 'GOOG] 151.25 [50 25]))
+  (list ['AAPL 'GOOG] [151.25 151.25] [50 25]))
 
 ;; Disk history and the heap-backed current day query as one table.
 (select {from: trades where: (== date 2024.01.16)})
@@ -240,7 +243,7 @@ Returns a sorted `sym` vector of the table names available under a parted `db_ro
 
 An existing root with no partition directories (a freshly-created or non-parted directory) lists **no tables** — the call returns an empty `sym` vector rather than failing.
 
-Errors: `domain` (arity != 1), `type` (root not a string), `io` (root missing or unreadable — `opendir` fails).
+Errors: `domain` (arity != 1, or the root empty or over 1023 bytes), `type` (root not a string), `io` (root missing or unreadable — `opendir` fails).
 
 ## `.db.parted.fill` { #db-parted-fill }
 
@@ -259,7 +262,28 @@ Returns a sorted `sym` vector of the partition names that were filled (an **empt
 (select {from: (.db.parted.get "/data/db" 'news)})
 ```
 
-The filled copies are empty, so aggregate results across the db are unchanged — only the on-disk uniformity is. An existing root with no partition directories is a no-op: the call returns an empty `sym` vector. Errors: `domain` (arity != 1), `type` (root not a string), `io` (root missing or unreadable), plus any `oom`/`corrupt` surfaced while reading a template or writing a copy.
+The filled copies are empty, so aggregate results across the db are unchanged — only the on-disk uniformity is. An existing root with no partition directories is a no-op: the call returns an empty `sym` vector. Errors: `domain` (arity != 1, or the root empty or over 1023 bytes), `type` (root not a string), `io` (root missing or unreadable), plus any `oom`/`corrupt` surfaced while reading a template or writing a copy.
+
+## Path lengths { #path-lengths }
+
+A path argument of `.db.splayed.set`, `.db.splayed.append`, `.db.splayed.get`, `.db.parted.get`, `.db.parted.tables` and `.db.parted.fill` holds at most 1023 bytes. An empty or longer one is a `domain` error, as for `.fs.size` and `.fs.list`: `.db.splayed.get path is empty or too long, got 1100 bytes`. A value that is not a string is a `type` error.
+
+A save builds longer paths under its directory, and each of them must fit in 1023 bytes too. So the longest directory a save takes is 1023 bytes less the longest name it writes there. For a column of an `L`-byte name, that name is:
+
+- `/<column>.tmp` (`L` + 5), compressed (generation-2) or not;
+- `/<column>.link.tmp` (`L` + 11) for a linked column;
+- `/.<column>.sym.tmp` (`L` + 10) for a `SYM` column with its own symbol file (`{symfile: 'column}`);
+- `/.stream-<column>.pool` (`L` + 14) for a column written a segment at a time: every column of a parted table, and every column of an append to a table already there; `/.stream-<column>.col.g2` (`L` + 16) when that column is compressed.
+
+The longest also counts `/.write.lock` (12) and `/.d.tmp` (7). A save over a table already there, and an append to one, writes into a new generation, `dir/.generations/g-<time>-<pid>-<n>`. There the longest name, or `/.current.tmp` (13) if longer, comes after the generation's own name, about 35 bytes more. With a 20-byte column name, a first save takes a directory of up to 998 bytes, and a save over that table up to about 963.
+
+A save over the limit is a `domain` error with the same message and the longest directory that fits for that table, `.db.splayed.set path is empty or too long, got 999 bytes (at most 998 for this table)`. Trailing slashes on the directory are not counted: `"/data/t/"` saves wherever `"/data/t"` does, and the longest that fits is given without them (`... got 1013 bytes (at most 1011 for this table, without the trailing /)`). It is raised before anything is written: a first save leaves no directory, and a table already there stays as it was. These limits are the ones the writer always had; before, a save over them failed with `range` or `io` partway through. One case did not fail: a linked column whose `.link.tmp` did not fit was saved without its link. It is refused now.
+
+On macOS the kernel also refuses a path that is too long once the symbolic links in it are expanded. `/tmp` there is a link to `/private/tmp`, so a path under `/tmp` is 8 bytes longer to the kernel. A save measures an absolute directory and symbol-file path that way: the part of it that exists, with its links expanded, and the rest as written. The longest that fits is still given as the path you wrote: a 1,011-byte directory under `/tmp` gives `... got 1011 bytes (at most 1003 for this table)` there. On Linux, a path is measured as written.
+
+A symbol-file path (`sym_path`) holds at most 1019 bytes in a save, as the writer adds `.tmp` and `.lk` to it, and 1023 bytes in a load. A longer one is a `domain` error (`.db.splayed.set symfile path is empty or too long, got 1100 bytes`) only when the table has `SYM` columns that use it. A table without them saves and loads as before. The empty `sym_path` is unchanged, and `.db.splayed.append` refuses an empty or over-long one whatever the table.
+
+A file system also limits each name in a path, to 255 bytes on most. An append writes names such as `.stream-<column>.col` for each column, so a column name of more than about 240 bytes cannot be appended. That stays an `io` error.
 
 ## See also
 

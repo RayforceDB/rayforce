@@ -1,0 +1,54 @@
+;; Under by:, a helper that mixes a group's value with a collection of its
+;; own, a vector as long as the groups, answers as its body written in the
+;; output: the vector is matched to the groups, as beside an aggregate, and
+;; reverse, asc and desc of the group's value give each group's own (#2150,
+;; option B).  A helper the planner does not write in place, and one whose
+;; collection a builtin makes, are read once over the groups as before.
+(set t (table [v g] (list [300 100 200] [0 1 2])))
+(set U [10 20 30])
+(set ha1 (fn [x] (+ (asc x) U)))
+(set ha2 (fn [x] (+ (reverse x) U)))
+(set ha3 (fn [x] (asc (+ x U))))
+(set ha4 (fn [x] (reverse (+ x U))))
+(set ha5 (fn [x] (asc (+ x (desc U)))))
+(set hlit (fn [x] (+ (desc x) [1 2 3])))
+(at (select {r: (ha1 (sum v)) from: t by: g}) 'r) -- [310 120 230]
+(at (select {r: (ha2 (sum v)) from: t by: g}) 'r) -- [310 120 230]
+(at (select {r: (ha3 (sum v)) from: t by: g}) 'r) -- [310 120 230]
+(at (select {r: (ha4 (sum v)) from: t by: g}) 'r) -- [310 120 230]
+(at (select {r: (ha5 (sum v)) from: t by: g}) 'r) -- [330 120 210]
+(at (select {r: (hlit (first v)) s: (count v) from: t by: g}) 'r) -- [301 102 203]
+;; each as its body written in the output
+(at (select {r: (ha5 (sum v)) from: t by: g}) 'r) -- (at (select {r: (asc (+ (sum v) (desc U))) from: t by: g}) 'r)
+;; over two of the three groups, U is the length error, as written
+(select {r: (ha1 (max v)) from: t by: g where: (> v 150)}) !- length
+(select {r: (+ (asc (max v)) U) from: t by: g where: (> v 150)}) !- length
+(at (update {r: (ha1 (sum v)) from: t by: g}) 'r) -- [310 120 230]
+;; a vector of another length: the length error, as written
+(set U2 [10 20])
+(set hb (fn [x] (+ (asc x) U2)))
+(select {r: (hb (sum v)) from: t by: g}) !- length
+;; a column named like the helper's free name: each group's rows of the
+;; column, as the body written in the output reads them (#2749)
+(set tU (table [v g U] (list [300 100 200] [0 1 2] [1 2 3])))
+(at (select {r: (ha1 (sum v)) from: tU by: g}) 'r) -- (list [301] [102] [203])
+(at (select {r: (ha1 (sum v)) from: tU by: g}) 'r) -- (at (select {r: (+ (asc (sum v)) U) from: tU by: g}) 'r)
+;; as before: a collection a builtin makes, a cast, a closure (each group's
+;; call, #2174), an effect
+(set hk (fn [x] (asc (as 'F64 (+ x U)))))
+(at (select {r: (hk (sum v)) from: t by: g}) 'r) -- [120.0 230.0 310.0]
+(set ht (fn [x] (+ (reverse x) (til 3))))
+(at (select {r: (ht (sum v)) from: t by: g}) 'r) -- [200 101 302]
+(set hc ((fn [z] (fn [x] (+ (asc x) z))) U))
+(at (select {r: (hc (sum v)) from: t by: g}) 'r) -- (list [310 320 330] [110 120 130] [210 220 230])
+(set cnt 0)
+(set he (fn [x] (set cnt (+ cnt 1)) (+ (asc x) U)))
+(at (select {r: (he (sum v)) from: t by: g}) 'r) -- [310 120 230]
+cnt -- 1
+;; repeated, the queries keep no memory
+(times 20 (select {r: (ha1 (sum v)) s: (ha5 (max v)) from: t by: g}))
+(set _m (.mem.ts (do (times 20 (select {r: (ha1 (sum v)) s: (ha5 (max v)) from: t by: g})) 0)))
+(< (abs (at _m 'net-bytes)) 4096) -- true
+(set _m 0)
+(set t 0)
+(set tU 0)

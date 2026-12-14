@@ -1,0 +1,46 @@
+;; @also-unfused
+;; A STR column against a symbol is a type error in a query, as outside one
+;; (#1973).  An output the planner does not lower is evaluated row by row;
+;; each row's cell was a lone string there, which a query reads as the
+;; symbol it spells, so the comparison answered.  The cell stands for its
+;; column: the same error as the column, on every route.
+(set t (table [s k n] (list (list "x" "a" "y") ['a 'b 'a] [1 2 3])))
+(set S (at t 's))
+
+;; a symbol atom computed by a call, either side, == and !=
+(select {r: (== s (at [a] 0)) from: t}) !- type
+(select {r: (!= s (at [a] 0)) from: t}) !- type
+(select {r: (== (at [a] 0) s) from: t}) !- type
+(select {r: (!= (at [a] 0) s) from: t}) !- type
+(select {r: (== s ((fn [] 'a))) from: t}) !- type
+(at (try (select {r: (== s (at [a] 0)) from: t}) (fn [e] e)) 'msg) -- "=: incomparable operand types, got str and sym"
+(at (try (select {r: (!= (at [a] 0) s) from: t}) (fn [e] e)) 'msg) -- "<>: incomparable operand types, got sym and str"
+;; a symbol vector, either side
+(select {r: (== s (at [a b c] [0 1 2])) from: t}) !- type
+(select {r: (!= (at [a b c] [0 1 2]) s) from: t}) !- type
+;; the order comparisons, as outside a query
+(select {r: (< s (at [a] 0)) from: t}) !- type
+;; a by: key and an if's condition, in select and update
+(select {c: (count n) by: (== s (at [a] 0)) from: t}) !- type
+(update {n: (if (== s (at [a] 0)) 1 0) from: t}) !- type
+(select {r: (if (== s (at [a] 0)) 1 0) from: t}) !- type
+;; controls, raised before the fix as well: the builtin, a where:, an
+;; update output
+(== S 'a) !- type
+(< S 'a) !- type
+(select {from: t where: (== s (at [a] 0))}) !- type
+(update {r: (== s (at [a] 0)) from: t}) !- type
+
+;; a cell of a LIST column of strings reads as the symbol it spells, as a
+;; list of symbols would be (a control: it answered so before, and still
+;; does)
+(set L (update {l: (list "x" "a" "y") from: t}))
+(type (at L 'l)) -- 'LIST
+(at (select {r: (== l (at [a] 0)) from: L}) 'r) -- [false true false]
+(at (select {r: (!= (at [a] 0) l) from: L}) 'r) -- [true false true]
+
+;; a string a query computes still reads as the symbol it spells (controls)
+(at (select {r: (== k (at ["a"] 0)) from: t}) 'r) -- [true false true]
+(at (select {r: (== k ((fn [] "a"))) from: t}) 'r) -- [true false true]
+(at (select {r: (== s ((fn [] "a"))) from: t}) 'r) -- [false true false]
+(at (select {r: (== s (at ["a"] 0)) from: t}) 'r) -- [false true false]

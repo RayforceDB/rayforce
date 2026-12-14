@@ -1,0 +1,50 @@
+;; #2537: an `if` whose test is the same for every row, with an arm that
+;; is a whole-column projection, inside a call of a builtin, in a select
+;; or an update with no by:: the call reads the arm the `if` takes, as
+;; the direct call does and as the call written with that arm in the
+;; if's place does.  At the top of the output the `if` is that arm (#2522).
+
+(set T (table [i k f] (list [3 1 4 1] [1 2 1 2] [0.5 1.5 2.5 3.5])))
+(set H (fn [i] (+ 1 (if (> (sum i) 5) (distinct [7 7]) i))))
+
+;; the issue's shape: the direct call and the call with the arm in place
+(at (select {r: (+ 1 (if (> (sum i) 5) (distinct [7 7]) i)) from: T}) 'r) -- [8]
+(at (select {r: (+ 1 (if (> (sum i) 5) (distinct [7 7]) i)) from: T}) 'r) -- (H [3 1 4 1])
+(at (select {r: (+ 1 (if (> (sum i) 5) (distinct [7 7]) i)) from: T}) 'r) -- (at (select {r: (+ 1 (distinct [7 7])) from: T}) 'r)
+
+;; either arm, nested calls, aggregates over the arm, beside another output
+(at (select {r: (+ 1 (if (< (sum i) 5) i (distinct [7 7]))) from: T}) 'r) -- [8]
+(at (select {r: (+ 1 (if (< (sum i) 5) (distinct [7 7]) i)) from: T}) 'r) -- [4 2 5 2]
+(at (select {r: (+ 1 (* 2 (if true (distinct [7 7]) i))) from: T}) 'r) -- [15]
+(at (select {r: (count (if (> (sum i) 5) (distinct [7 7]) i)) from: T}) 'r) -- (at (select {r: (count (distinct [7 7])) from: T}) 'r)
+(at (select {r: (sum (if (> (sum i) 5) (distinct i) f)) from: T}) 'r) -- (at (select {r: (sum (distinct i)) from: T}) 'r)
+(at (select {r: (first (if (> (count i) 99) f (reverse i))) from: T}) 'r) -- (at (select {r: (first (reverse i)) from: T}) 'r)
+;; beside another output, the length the call with the arm in place raises
+(select {r: (+ 1 (if (> (sum i) 5) (distinct [7 7]) i)) j: i from: T}) !- length
+(select {r: (+ 1 (distinct [7 7])) j: i from: T}) !- length
+
+;; where: reads the condition over the rows it keeps (3 and 4: 7, not 9)
+(at (select {r: (+ 1 (if (> (sum i) 8) (distinct [7 7]) i)) from: T where: (> i 1)}) 'r) -- [4 5]
+(at (select {r: (+ 1 (if (> (sum i) 6) (distinct [7 7]) i)) from: T where: (> i 1)}) 'r) -- [8]
+(at (select {r: (+ 1 (if (> (sum i) 6) (distinct [7 7]) i)) from: T where: (> i 1)}) 'r) -- (at (select {r: (+ 1 (distinct [7 7])) from: T where: (> i 1)}) 'r)
+
+;; an update, with and without where:
+(at (update {r: (count (if (> (sum i) 5) (distinct [7 7]) i)) from: T}) 'r) -- (at (update {r: (count (distinct [7 7])) from: T}) 'r)
+(at (update {r: (+ 1 (if (> (sum i) 8) (distinct [7 7]) i)) from: T where: (> i 1)}) 'r) -- (at (update {r: (+ 1 i) from: T where: (> i 1)}) 'r)
+(at (update {r: (+ 1 (if (> (sum i) 6) (distinct [7 7]) i)) from: T where: (> i 1)}) 'r) -- (at (update {r: (+ 1 (distinct [7 7])) from: T where: (> i 1)}) 'r)
+
+;; as before: a where: with an effect runs once, by: reads the test per
+;; group, a helper's body keeps its route, an arm taken that is no
+;; whole-column projection is read as before, and over no rows the output
+;; answers as the direct call (#2198)
+(set TE (take T 0))
+(at (select {r: (+ 1 (if true (distinct [7 7]) i)) from: TE}) 'r) -- [8]
+(at (select {r: (+ 1 (if true (at i "zq9") i)) from: TE}) 'r) !- type
+(at (select {r: (+ 1 (if false (distinct [7 7]) 1.5)) from: T}) 'r) -- [2.5 2.5 2.5 2.5]
+(set N 0)
+(set E (fn [x] (do (set N (+ N 1)) x)))
+(at (select {r: (+ 1 (if (> (sum i) 5) (distinct [7 7]) i)) from: T where: (> (E i) 1)}) 'r) -- (list [8] [8])
+N -- 1
+(at (select {r: (+ 1 (if (> (sum i) 5) (distinct [7 7]) i)) from: T by: k}) 'r) -- (at (select {r: (+ 1 (if (> (sum i) 5) (distinct [7 7]) i)) from: T by: k}) 'r)
+(at (select {r: ((fn [] (+ 1 (if (> (sum i) 5) (distinct [7 7]) i)))) from: T}) 'r) -- (list [8] [8] [8] [8])
+(at (select {r: (+ 1 (if (> (sum i) 5) (til 3) 0.5)) from: T}) 'r) -- [1 2 3]

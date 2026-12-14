@@ -1,0 +1,38 @@
+;; A closure whose body calls in or not-in, or that stands in in's atom, is
+;; called once over the rows, as the direct call, whatever it captures: an
+;; atom as a vector (#2312).  It is not written as its body, whose in would
+;; read its argument row by row.  Each answer is the closure called over the
+;; column's values, or over the kept rows or each group's rows.
+(set T (table [i k] (list [3 1 4 1] [1 2 1 2])))
+(set I [3 1 4 1])
+(set ca ((fn [n] (fn [x] (+ n (count (filter x (in x [1 3])))))) 0))
+(set cv ((fn [u] (fn [x] (+ (- (count u) 2) (count (filter x (in x [1 3])))))) [7 8]))
+(set cn ((fn [n] (fn [x] (+ n (count (filter x (not-in x [1])))))) 0))
+(set c2 ((fn [n] (fn [x] (+ n [10 20]))) 0))
+(set cd ((fn [n] (fn [x] (distinct (+ n x)))) 0))
+
+;; the issue's table: an atom capture answers as a vector capture
+(count (ca I)) -- 1
+(at (select {r: (count (ca i)) from: T}) 'r) -- [1]
+(at (select {r: (count (cv i)) from: T}) 'r) -- [1]
+(at (select {r: (count (cn i)) from: T}) 'r) -- [1]
+(sum (ca I)) -- 3
+(at (select {r: (sum (ca i)) from: T}) 'r) -- [3]
+(sum (cn I)) -- 2
+(at (select {r: (sum (cn i)) from: T}) 'r) -- [2]
+(ca [3 4]) -- 1
+(at (select {r: (count (ca i)) from: T where: (> i 1)}) 'r) -- [1]
+(at (select {r: (+ (sum [1 2]) (ca i)) from: T}) 'r) -- [6]
+(at (update {r: (if (> i 1) (ca i) 0) from: T}) 'r) -- [3 0 3 0]
+(at (update {r: (+ i (sum (ca i))) from: T}) 'r) -- [6 4 7 4]
+(at (select {r: (in (c2 i) i) from: T where: (> i 1)}) 'r) -- [false false]
+(in (cd [3 4]) [3 4]) -- [true true]
+(at (update {r: (in (cd i) i) from: T where: (> i 1)}) 'r) -- [true false true false]
+
+;; under by:, each group's rows
+(at (select {r: (count (ca i)) from: T by: k}) 'r) -- [1 1]
+(ca [3 4]) -- 1
+(ca [1 1]) -- 2
+(at (select {r: (sum (ca i)) from: T by: k}) 'r) -- [1 2]
+(at (select {r: (sum (cn i)) from: T by: k}) 'r) -- [2 0]
+(at (update {r: (sum (ca i)) from: T by: k}) 'r) -- [1 2 1 2]

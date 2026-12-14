@@ -1,0 +1,27 @@
+;; @requires: posix  (a server is started through a POSIX shell via .sys.exec)
+;; #2544: from a restricted client, a dotted head below a let of the query's
+;; own do calls the let's member, in a select, an update and the direct call;
+;; a member that is a restricted builtin, held as the function or as its
+;; symbol, raises access there as its direct call does.  Fixtures use the
+;; rf_test_dh2544 prefix.
+(.sys.exec "rm -rf rf_test_dh2544; mkdir -p rf_test_dh2544") -- 0
+(write "rf_test_dh2544/note.txt" "kept")
+(write "rf_test_dh2544/boot.rfl" "(set mul (fn [a b] (* a b)))\n(set D {Madd: mul})\n(set R (dict ['rd] (list read)))\n(set RS {rd: read})\n(set t (table [v] (list [1 2 3 4])))\n")
+(.sys.exec "test/serve.sh rf_test_dh2544/s -U pw rf_test_dh2544/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "rf_test_dh2544/s/port")) ":u:pw"))))
+(set ask (fn [q] (try (.ipc.send h q) (fn [e] (at e 'code)))))
+(ask "(at (update {r: (do (let ns D) (ns.Madd v 2)) from: t}) 'r)") -- [2 4 6 8]
+(ask "(at (select {r: (do (let ns D) (ns.Madd v 2)) from: t}) 'r)") -- [2 4 6 8]
+(ask "(do (let ns D) (ns.Madd [1 2 3 4] 2))") -- [2 4 6 8]
+(ask "(at (update {r: ((fn [z] (let ns D) (ns.Madd z 2)) v) from: t}) 'r)") -- [2 4 6 8]
+;; a restricted builtin as the member is refused
+(ask "(do (let ns R) (ns.rd \"rf_test_dh2544/note.txt\"))") -- 'access
+(ask "(at (select {r: (do (let ns R) (ns.rd \"rf_test_dh2544/note.txt\")) from: t}) 'r)") -- 'access
+(ask "(at (update {r: (do (let ns R) (ns.rd \"rf_test_dh2544/note.txt\")) from: t}) 'r)") -- 'access
+(ask "(at (select {r: ((fn [z] (let ns R) (ns.rd \"rf_test_dh2544/note.txt\")) v) from: t}) 'r)") -- 'access
+(ask "(do (let ns RS) (ns.rd \"rf_test_dh2544/note.txt\"))") -- 'access
+(ask "(at (select {r: (do (let ns RS) (ns.rd \"rf_test_dh2544/note.txt\")) from: t}) 'r)") -- 'access
+(ask "(at (update {r: (do (let ns RS) (ns.rd \"rf_test_dh2544/note.txt\")) from: t}) 'r)") -- 'access
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop rf_test_dh2544/s") -- 0
+(.sys.exec "rm -rf rf_test_dh2544; true") -- 0

@@ -44,7 +44,7 @@ ray_op_ext_t* find_ext(ray_graph_t* g, uint32_t node_id);
 bool ray_expr_subset_invariant(ray_graph_t* g, uint32_t root_id);
 
 /* Shared 32-byte node allocator (graph.c).  Forwarded by graph_alloc_node_opt;
- * node ids are realloc-stable so no pointer fixups are needed. */
+ * a node keeps its place (#2269). */
 ray_op_t* graph_alloc_node(ray_graph_t* g);
 
 /* Node-id edge accessors (mirror src/ops/internal.h).  Local copies keep opt.c
@@ -255,10 +255,33 @@ static bool is_const(ray_op_t* n) {
     return n && n->opcode == OP_CONST;
 }
 
-/* O(ext_count) per call; acceptable for typical graph sizes (tens to
-   hundreds of nodes).  L2: intentional duplication to keep files
-   self-contained — also present in expr.c. */
+/* The builders add extended nodes in the order of their ids, and the passes
+ * below add a few for older nodes: g->ext_sorted is how many lead in order.
+ * Past RAY_EXT_FEW of them those are searched by halves, or every pass takes
+ * quadratic time on a large plan (#2284). */
+__attribute__((noinline))
+ray_op_ext_t* ray_graph_ext_many(ray_graph_t* g, uint32_t node_id) {
+    /* the executor's threads search one graph at once: each finds a count
+     * that is right, whichever is kept */
+    uint32_t had = __atomic_load_n(&g->ext_sorted, __ATOMIC_RELAXED), n = had;
+    while (n < g->ext_count && g->ext_nodes[n] &&
+           (n == 0 || g->ext_nodes[n]->base.id > g->ext_nodes[n - 1]->base.id)) n++;
+    if (n != had) __atomic_store_n(&g->ext_sorted, n, __ATOMIC_RELAXED);
+    uint32_t lo = 0, hi = n;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (g->ext_nodes[mid]->base.id < node_id) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < n && g->ext_nodes[lo]->base.id == node_id) return g->ext_nodes[lo];
+    for (; n < g->ext_count; n++)
+        if (g->ext_nodes[n] && g->ext_nodes[n]->base.id == node_id) return g->ext_nodes[n];
+    return NULL;
+}
+/* L2: intentional duplication to keep files self-contained — the search is
+ * also in internal.h. */
 ray_op_ext_t* find_ext(ray_graph_t* g, uint32_t node_id) {
+    if (RAY_UNLIKELY(g->ext_count > RAY_EXT_FEW)) return ray_graph_ext_many(g, node_id);
     for (uint32_t i = 0; i < g->ext_count; i++) {
         if (g->ext_nodes[i] && g->ext_nodes[i]->base.id == node_id)
             return g->ext_nodes[i];
@@ -452,7 +475,10 @@ static bool fold_unary_const(ray_graph_t* g, ray_op_t* node) {
             return false;
     }
 
-    if (!folded || RAY_IS_ERR(folded)) return false;
+    /* not folded for lack of memory: the node stays as written, and the
+     * oom is freed, not kept (#2330) */
+    if (!folded) return false;
+    if (RAY_IS_ERR(folded)) { ray_error_free(folded); return false; }
     if (!replace_with_const(g, node, folded)) {
         ray_release(folded);
         return false;
@@ -476,10 +502,10 @@ static bool fold_binary_const(ray_graph_t* g, ray_op_t* node) {
         (lhs->out_type == RAY_TIMESPAN && rhs->out_type == RAY_TIME))
         return false;
 
-    /* Symbol ids cannot be constant-folded as ordered integers (#738). */
-    if ((node->opcode == OP_LT || node->opcode == OP_LE ||
-         node->opcode == OP_GT || node->opcode == OP_GE) &&
-        (le->literal->type == -RAY_SYM || re->literal->type == -RAY_SYM))
+    /* Symbol ids cannot be constant-folded as ordered integers (#738), nor
+     * as numbers: arithmetic on a symbol raises when it runs (#2110). */
+    if ((le->literal->type == -RAY_SYM || re->literal->type == -RAY_SYM) &&
+        node->opcode != OP_EQ && node->opcode != OP_NE)
         return false;
 
     double lf = 0.0, rf = 0.0;
@@ -616,7 +642,10 @@ static bool fold_binary_const(ray_graph_t* g, ray_op_t* node) {
             return false;
     }
 
-    if (!folded || RAY_IS_ERR(folded)) return false;
+    /* not folded for lack of memory: the node stays as written, and the
+     * oom is freed, not kept (#2330) */
+    if (!folded) return false;
+    if (RAY_IS_ERR(folded)) { ray_error_free(folded); return false; }
     if (!replace_with_const(g, node, folded)) {
         ray_release(folded);
         return false;
@@ -635,6 +664,12 @@ static bool atom_to_bool(ray_t* v, bool* out) {
         *out = vi != 0;
     }
     return true;
+}
+
+_Thread_local bool ray_opt_and_or_rows = false;
+
+__attribute__((noinline, cold)) static bool and_or_keeps_rows(void) {
+    return ray_opt_and_or_rows;
 }
 
 /* Try to read an atom-bool value from a CONST node.  Returns false if the
@@ -684,7 +719,13 @@ static bool simplify_and_or_const(ray_graph_t* g, ray_op_t* node) {
         return true;
     }
 
-    /* Dominant arm: AND-with-false → false; OR-with-true → true. */
+    /* Dominant arm: AND-with-false → false; OR-with-true → true.  While a
+     * by: key is planned (ray_opt_and_or_rows) the arm with the constant
+     * second is left to the kernels, which give one value per row of X, as
+     * the builtin does ((or [1 2 3] 5) is [true true true]): the folded
+     * constant was one value, which a by: key refused (#2006).  With the
+     * constant first the builtin stops at it and answers that one value. */
+    if (rhs_const && and_or_keeps_rows()) return false;
     ray_t* lit = ray_bool(is_and ? false : true);
     if (!lit || RAY_IS_ERR(lit)) {
         if (lit) ray_release(lit);
@@ -1190,8 +1231,8 @@ static void factorize_pass(ray_graph_t* g, ray_op_t* root) {
  * -------------------------------------------------------------------------- */
 
 /* Allocate a new node in the graph (for use during optimization passes).
- * Forwards to graph.c's graph_alloc_node — node ids are realloc-stable, so
- * no pointer fixups are needed and there is no second copy of the logic. */
+ * Forwards to graph.c's graph_alloc_node — so there is no second copy
+ * of the logic; NULL when the graph has no room. */
 ray_op_t* graph_alloc_node_opt(ray_graph_t* g) {
     return graph_alloc_node(g);
 }
@@ -1474,20 +1515,12 @@ static ray_op_t* pass_predicate_pushdown(ray_graph_t* g, ray_op_t* root) {
                  * reachable via ext->keys) becomes the FILTER; consumers of
                  * FILTER consume GROUP.  Both dense and ext copies of
                  * GROUP's inputs[0] must be updated (graph.c:843 copies).
-                 *
-                 * REALLOC SAFETY: ray_const_table allocates a new node and
-                 * may realloc g->nodes.  graph_fixup_ptrs patches all stored
-                 * pointers inside g->nodes[] and ext nodes, but our local C
-                 * variables n/child/pred are NOT fixed up.  Save node ids
-                 * and re-derive pointers after the allocation. */
+                 */
                 uint32_t n_id     = n->id;
                 uint32_t child_id = child->id;
-                /* Save root->id before ray_const_table: that call may realloc
-                 * g->nodes, invalidating the root pointer itself. */
                 uint32_t root_id  = root->id;
                 ray_op_t* tbl_node = ray_const_table(g, g->table);
                 if (!tbl_node) continue;
-                /* Re-derive pointers (realloc may have moved g->nodes) */
                 n     = &g->nodes[n_id];
                 child = &g->nodes[child_id];
                 gext  = find_ext(g, child_id);
@@ -1708,7 +1741,6 @@ static ray_op_t* split_and_filter(ray_graph_t* g, ray_op_t* filter_node) {
     if (!filter_input_default_domain(g, input->id) ||
         !ray_expr_subset_invariant(g, pred->id)) return filter_node;
 
-    /* Save IDs before potential realloc */
     uint32_t filter_id = filter_node->id;
     uint32_t pred_a_id = pred_a->id;
     uint32_t pred_b_id = pred_b->id;
@@ -1717,7 +1749,6 @@ static ray_op_t* split_and_filter(ray_graph_t* g, ray_op_t* filter_node) {
     ray_op_t* outer = graph_alloc_node_opt(g);
     if (!outer) return &g->nodes[filter_id];  /* OOM: leave unsplit */
 
-    /* Re-fetch after potential realloc */
     filter_node = &g->nodes[filter_id];
     pred_a = &g->nodes[pred_a_id];
     pred_b = &g->nodes[pred_b_id];
@@ -1804,11 +1835,10 @@ static ray_op_t* pass_filter_reorder(ray_graph_t* g, ray_op_t* root) {
             if (n->arity != 2 || !n_in1) continue;
             if (n_in1->opcode != OP_AND) continue;
 
-            /* Split AND and update consumers to point to new outer.
-             * split_and_filter may realloc g->nodes, so re-fetch n afterwards. */
+            /* Split AND and update consumers to point to new outer. */
             uint32_t orig_id = i;
             ray_op_t* new_outer = split_and_filter(g, n);
-            n = &g->nodes[orig_id];  /* re-fetch after potential realloc */
+            n = &g->nodes[orig_id];
             if (new_outer->id != orig_id) {
                 redirect_consumers(g, orig_id, new_outer, new_outer->id, orig_id);
                 if (orig_id == root_id) root_id = new_outer->id;
@@ -2368,6 +2398,7 @@ static void pass_partition_pruning(ray_graph_t* g, ray_op_t* root) {
 
 ray_op_t* ray_optimize(ray_graph_t* g, ray_op_t* root) {
     if (!g || !root) return root;
+    if (RAY_UNLIKELY(g->cexpr_notes != NULL)) ray_graph_notes_free(g);
 
     ray_profile_span_start("optimize");
 

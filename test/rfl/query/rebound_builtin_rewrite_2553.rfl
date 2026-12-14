@@ -1,0 +1,26 @@
+;; A rewrite the planner makes calls the builtins it writes by their
+;; registered objects, not by names a program may rebind (#2553): an update
+;; of a name holding a list puts the list in every row whatever enlist,
+;; take or count are bound to.
+(set t (table [v k] (list [1 2 3] [1 2 1])))
+(set L (list 1 'a "s"))
+(set at0 at)
+(set R (at0 (update {r: L from: t}) 'r))
+(set RB (at0 (update {r: L from: t by: k}) 'r))
+R -- (list L L L)
+(set enlist (fn [x] 42))
+(at0 (update {r: L from: t}) 'r) -- R
+(at0 (update {r: L from: t by: k}) 'r) -- RB
+(update {r: L from: t where: (> v 1)}) !- type
+(set take (fn [a b] 7))
+(at0 (update {r: L from: t}) 'r) -- R
+(at0 (update {r: L from: t by: k}) 'r) -- RB
+(set count (fn [x] 2))
+(at0 (update {r: L from: t}) 'r) -- R
+(at0 (update {r: L from: t by: k}) 'r) -- RB
+(at0 (select {r: L from: t}) 'r) -- R
+;; first, last and + rebound leave a query that names none of them as it was
+(set f (fn [x] (til x)))
+(set A (at0 (select {r: (in v (f 3)) from: t}) 'r))
+(set + (fn [a b] (raise 'boom)))
+(at0 (select {r: (in v (f 3)) from: t}) 'r) -- A

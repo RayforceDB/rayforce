@@ -1,0 +1,28 @@
+;; a helper's vector as long as the table, a literal or a global, read
+;; elementwise, answers as its body written in the output when another
+;; output leaves the select to the evaluator (#2754)
+(set t (table [v] (list [300 100 200 5 7 9])))
+(set V6 [1 2 3 4 5 6])
+(set U [10 20 30])
+(set h3 (fn [x] (+ x [1 2 3 4 5 6])))
+(set hv (fn [x] (+ x V6)))
+(set hn (fn [x] (hv x)))
+(at (select {r: (h3 v) s: (enlist v) from: t}) 'r) -- [301 102 203 9 12 15]
+(at (select {r: (h3 v) s: (enlist v) from: t}) 'r) -- (at (select {r: (+ v [1 2 3 4 5 6]) s: (enlist v) from: t}) 'r)
+(at (select {r: (hv v) s: (enlist v) from: t}) 'r) -- (at (select {r: (+ v V6) s: (enlist v) from: t}) 'r)
+(at (select {r: (hn v) s: (enlist v) from: t where: (> v 6)}) 'r) -- [301 102 203 12 15]
+((fn [L] (at (select {r: (L v) s: (enlist v) from: t}) 'r)) hv) -- [301 102 203 9 12 15]
+;; a vector of another length: as written, each row's call
+(set hu (fn [x] (+ x U)))
+(at (select {r: (hu v) s: (enlist v) from: t}) 'r) -- (at (select {r: (+ v U) s: (enlist v) from: t}) 'r)
+;; a helper with an effect given the vector keeps reading it whole
+(set n 0)
+(set he (fn [x] (set n (+ n 1)) (+ x 1)))
+(at (select {r: (he V6) s: (enlist v) from: t}) 'r) -- [2 3 4 5 6 7]
+;; a helper handed the vector, read by + directly or through another helper,
+;; answers as (+ V6 1) written there; the row-by-row projection rule
+;; (a helper passing on its parameter keeps the whole vector) is date's
+(set hp (fn [x] (+ x 1)))
+(set hpass (fn [x] (hp x)))
+(at (select {r: (hp V6) s: (enlist v) from: t}) 'r) -- [2 3 4 5 6 7]
+(at (select {r: (hpass V6) s: (enlist v) from: t}) 'r) -- (at (select {r: (+ V6 1) s: (enlist v) from: t}) 'r)

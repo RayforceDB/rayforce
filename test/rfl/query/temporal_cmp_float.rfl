@@ -110,3 +110,50 @@
 ;; a null literal of the other temporal type is that type's null
 (at (select {c: (== d 0Np) from: (table [d] (list dnul))}) 'c) -- (== dnul 0Np)
 (at (select {c: (> d 0Np) from: (table [d] (list dnul))}) 'c) -- (> dnul 0Np)
+;; a date beyond the TIMESTAMP range is past the last timestamp, not on it:
+;; every row answers as its atoms do, the range's own ends and a null included
+(set TSE (enlist 2292.04.10D23:47:16.854775807 (as 'TIMESTAMP 1707.09.22) 2024.01.01D00:00:00.000000000 0Np))
+(set TE (table [ts] (list TSE)))
+(at (select {c: (< ts 2300.01.01) from: TE}) 'c) -- [true true true true]
+(at (select {c: (>= ts 2300.01.01) from: TE}) 'c) -- [false false false false]
+(at (select {c: (== ts 2300.01.01) from: TE}) 'c) -- [false false false false]
+(at (select {c: (!= ts 2300.01.01) from: TE}) 'c) -- [true true true true]
+(at (select {c: (> 2300.01.01 ts) from: TE}) 'c) -- [true true true true]
+(at (select {c: (> ts 1600.01.01) from: TE}) 'c) -- [true true true false]
+(at (select {c: (<= ts 1600.01.01) from: TE}) 'c) -- [false false false true]
+(at (select {c: (== ts 1600.01.01) from: TE}) 'c) -- [false false false false]
+(at (select {c: (!= ts 1600.01.01) from: TE}) 'c) -- [true true true true]
+(at (select {c: (< ts 2292.04.11) from: TE}) 'c) -- (map (fn [x] (< x 2292.04.11)) TSE)
+(set DLATE 2300.01.01)
+(at (select {c: (< ts DLATE) from: TE}) 'c) -- [true true true true]
+(count (select {from: TE where: (< ts 2292.04.11)})) -- 4
+;; the same through the count of a null-free column
+(set TE2 (table [ts] (list (take TSE 3))))
+(count (select {from: TE2 where: (< ts 2292.04.11)})) -- 3
+(count (select {from: TE2 where: (== ts 2300.01.01)})) -- 0
+(count (select {from: TE2 where: (!= ts 2300.01.01)})) -- 3
+(count (select {from: TE2 where: (> ts 1600.01.01)})) -- 3
+(count (select {from: TE2 where: (<= ts 1600.01.01)})) -- 0
+;; a TIME column against a date or a timestamp its milliseconds cannot reach
+(set TME (table [tm] (list (as 'TIME [2147483647 0 -2147483647 0N]))))
+(at (select {c: (== tm 2100.01.01) from: TME}) 'c) -- [false false false false]
+(at (select {c: (< tm 2100.01.01) from: TME}) 'c) -- [true true true true]
+(at (select {c: (> tm 1990.01.01) from: TME}) 'c) -- [true true true false]
+(at (select {c: (< tm 2100.01.01) from: TME}) 'c) -- (map (fn [x] (< x 2100.01.01)) (at TME 'tm))
+(at (select {c: (< tm 2100.01.01D00:00:00.000000000) from: TME}) 'c) -- [true true true true]
+(at (select {c: (> tm 1990.01.01D00:00:00.000000000) from: TME}) 'c) -- [true true true false]
+;; a DATE column past the range against a TIMESTAMP column: row by row, the
+;; instants
+(set DE (as 'DATE (+ (til 12) 106750)))
+(set TDE (table [d ts] (list DE (take 2292.04.10D23:47:16.854775807 12))))
+(at (select {c: (> d ts) from: TDE}) 'c) -- (concat [false false] (take true 10))
+(at (update {c: (<= d ts) from: TDE}) 'c) -- (concat [true true] (take false 10))
+(count (select {from: TDE where: (> d ts)})) -- 10
+;; past the parallel threshold
+(set DB (as 'DATE (+ (til 70000) 106000)))
+(set TDB (table [d ts] (list DB (take 2292.04.10D23:47:16.854775807 70000))))
+(sum (as 'I64 (at (update {c: (> d ts) from: TDB}) 'c))) -- 69248
+(count (select {from: TDB where: (> d ts)})) -- 69248
+(set TSB (concat (take 2292.04.10D23:47:16.854775807 69999) [2024.01.01D00:00:00.000000000]))
+(count (select {from: (table [ts] (list TSB)) where: (< ts 2292.04.11)})) -- 70000
+(count (select {from: (table [ts] (list TSB)) where: (>= ts 2292.04.11)})) -- 0

@@ -1,0 +1,52 @@
+;; A select over no rows of an `if` whose conditions are each one value,
+;; two or more elementwise calls down, or of a helper with an effect in an
+;; arm inside such a call, answers as the direct call (#2242).  The per-row
+;; pass read no row, so each gave () and ran nothing.
+
+(set T (table [i y] (list [3 1 4 1] ['p 'q 'p 'q])))
+(set TE (take T 0))
+
+;; two and three calls down: the direct call's value, shaped as one call down
+(+ 1 (neg (if (> (count (at TE 'i)) 99) (at (at TE 'i) "zq9") 1.5))) -- -0.5
+(at (select {r: (+ 1 (neg (if (> (count i) 99) (at i "zq9") 1.5))) from: TE}) 'r) -- [-0.5]
+(at (select {r: (neg (+ 1 (if (> (count i) 99) (at i "zq9") 1.5))) from: TE}) 'r) -- [-2.5]
+(at (select {r: (* 2 (neg (+ 1 (if (> (count i) 99) (at i "zq9") 1.5)))) from: TE}) 'r) -- [-5.0]
+;; beside a column, or under a where: that keeps none, the empty column
+(at (select {r: (+ i (neg (if (> (count i) 99) (at i "zq9") 1.5))) from: TE}) 'r) -- []
+(at (select {r: (+ 1 (neg (if (> (count i) 99) (at i "zq9") 1.5))) from: T where: (> i 9)}) 'r) -- []
+;; over rows the answer is as before, one value as on dev
+(at (select {r: (+ 1 (neg (if (> (count i) 99) (at i "zq9") 1.5))) from: T}) 'r) -- [-0.5]
+
+;; the taken arm's error, as the direct call raises it
+(+ 1 (neg (if (> (count (at TE 'i)) 99) (do 1 (at TE 'i)) (* (at TE 'i) "p")))) !- type
+(at (select {r: (+ 1 (neg (if (> (count i) 99) (do (set N 1) i) (* i "p")))) from: TE}) 'r) !- type
+(at (select {r: (+ 1 (neg (if true (at i "zq9")))) from: TE}) 'r) !- type
+
+;; an effect in the arm taken runs once, as in the direct call
+(set N 0)
+(at (select {r: (+ 1 (neg (if (> (count i) 99) (at i "zq9") (do (set N (+ N 1)) 1.5)))) from: TE}) 'r) -- [-0.5]
+N -- 1
+
+;; a helper with an effect in an arm, inside a call: called once
+(set N 0)
+(set H2 (fn [x] (if (> (count x) 99) (at x "zq9") (do (set N (+ N 1)) 1.5))))
+(set H4 (fn [x] (if (> (count x) 99) (do (set N (+ N 1)) x) (* x "p"))))
+(+ 1 (H2 (at TE 'i))) -- 2.5
+N -- 1
+(at (select {r: (+ 1 (H2 i)) from: TE}) 'r) -- [2.5]
+N -- 2
+(at (select {r: (neg (+ 1 (H2 i))) from: TE}) 'r) -- [-2.5]
+N -- 3
+(+ 1 (H4 (at TE 'i))) !- type
+(at (select {r: (+ 1 (H4 i)) from: TE}) 'r) !- type
+
+;; an effect in another argument runs once, as one call down and in the
+;; direct call
+(set N 0)
+(+ (do (set N (+ N 1)) 1) (neg (if (> (count (at TE 'i)) 99) (at (at TE 'i) "zq9") 1.5))) -- -0.5
+N -- 1
+(at (select {r: (+ (do (set N (+ N 1)) 1) (neg (if (> (count i) 99) (at i "zq9") 1.5))) from: TE}) 'r) -- [-0.5]
+N -- 2
+;; two such arguments in one call answer as before and run nothing
+(at (select {r: (+ (H2 i) (neg (if (> (count i) 99) (at i "zq9") 1.5))) from: TE}) 'r) -- ()
+N -- 2

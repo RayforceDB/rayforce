@@ -57,22 +57,34 @@
 (at (select {v: (HE h) from: T}) 'v) -- [16]
 cnt -- 1
 
-;; ── unchanged: called once per row, as on dev ──
-;; a closure, whose captures the walk cannot see
+;; a closure is called once, with the column (#2202)
 (set Hc ((fn [z] (fn [x] (let q z) (sum x))) 1))
-(at (select {v: (Hc h) from: T}) 'v) -- [0N 2 3 0N 5 6]
-;; an aggregate reached only through an if arm
-(set Hi (fn [x] (let q 1) (if (> (count x) 100) (sum x) 0)))
+(at (select {v: (Hc h) from: T}) 'v) -- [16]
+
+;; ── unchanged: called once per row, as on dev ──
+;; an aggregate reached only through an if arm (the first statement names
+;; the parameter, so the call is not written in place as a do, #2092)
+(set Hi (fn [x] x (let q 1) (if (> (count x) 100) (sum x) 0)))
 (at (select {v: (Hi h) from: T}) 'v) -- [0 0 0 0 0 0]
 ;; an aggregate of a constant or a global, not of the argument
 (set G [1 2 3])
-(set Hg (fn [x] (let q 1) (+ x (sum G))))
+(set Hg (fn [x] x (let q 1) (+ x (sum G))))
 (at (select {v: (Hg h) from: T}) 'v) -- [0N 8 9 0N 11 12]
-;; a parameter rebound to a constant, in order or inside a nested do
+;; without that statement, written in place, as the do written in place
+(set Hi2 (fn [x] (let q 1) (if (> (count x) 100) (sum x) 0)))
+(at (select {v: (Hi2 h) from: T}) 'v) -- [0]
+(at (select {v: (do (let q 1) (if (> (count h) 100) (sum h) 0)) from: T}) 'v) -- [0]
+(set Hg2 (fn [x] (let q 1) (+ x (sum G))))
+(at (select {v: (Hg2 h) from: T}) 'v) -- [0Nl 8 9 0Nl 11 12]
+(at (select {v: (do (let q 1) (+ h (sum G))) from: T}) 'v) -- [0Nl 8 9 0Nl 11 12]
+;; a parameter rebound to a constant, in order; rebound inside a nested do
+;; it is the parameter again after the do (#2060), as outside a query
 (set Hr (fn [x] (let x [3 1 2]) (sum x)))
 (at (select {v: (Hr h) from: T}) 'v) -- [6 6 6 6 6 6]
 (set Hr2 (fn [x] (do (let x [3 1 2]) 0) (sum x)))
-(at (select {v: (Hr2 h) from: T}) 'v) -- [6 6 6 6 6 6]
+(at (select {v: (Hr2 h) from: T}) 'v) -- (enlist (Hr2 (at T 'h)))
+(set Hr3 (fn [x] (do (if true (let x [3 1 2]) 0) (sum x))))
+(at (select {v: (Hr3 h) from: T}) 'v) -- [6 6 6 6 6 6]
 ;; an aggregate passed in as an argument
 (set Hf (fn [fu x] (let q 1) (fu x)))
 (at (select {v: (Hf sum h) from: T}) 'v) -- [0N 2 3 0N 5 6]

@@ -22,6 +22,7 @@
  */
 
 #include "ops/internal.h"
+#include "ops/temporal.h"
 #include "ops/colbind.h"
 #include "ops/hash.h"
 #include "ops/rowsel.h"
@@ -5205,7 +5206,7 @@ ray_t* exec_reduction(ray_graph_t* g, ray_op_t* op, ray_t* input) {
             case OP_VAR:        return ray_var_fn(input);
             case OP_VAR_POP:    return ray_var_pop_fn(input);
             case OP_STDDEV:     return ray_stddev_fn(input);
-            case OP_STDDEV_POP: return ray_stddev_pop_fn(input);
+            case OP_STDDEV_POP: return ray_dev_fn(input);
             /* OP_PROD has no scalar builtin; prod of a single element is
              * that element. */
             case OP_PROD:       ray_retain(input); return input;
@@ -13560,6 +13561,39 @@ static int group_expr_src_syms(ray_graph_t* g, uint32_t root_id,
     return n;
 }
 
+/* Does the row-local subtree at `root_id` (one group_expr_src_syms admitted)
+ * hold an in / not-in whose set is one value per row (ray_op_rows_aligned)? */
+static bool group_expr_in_row_set(ray_graph_t* g, uint32_t root_id) {
+    uint32_t nc = g->node_count;
+    if (nc > 4096 || root_id >= nc) return true;
+    uint32_t stack[64];
+    int sp = 0;
+    bool visited[4096];
+    memset(visited, 0, nc * sizeof(bool));
+    stack[sp++] = root_id;
+    while (sp > 0) {
+        uint32_t nid = stack[--sp];
+        if (nid >= nc || visited[nid]) continue;
+        visited[nid] = true;
+        ray_op_t* node = &g->nodes[nid];
+        if (node->opcode == OP_SCAN || node->opcode == OP_CONST) continue;
+        if ((node->opcode == OP_IN || node->opcode == OP_NOT_IN) &&
+            node->arity == 2 && node->in_id[1] < nc &&
+            ray_op_rows_aligned(g, &g->nodes[node->in_id[1]])) return true;
+        for (int i = 0; i < node->arity && i < 2; i++) {
+            if (node->in_id[i] == RAY_OP_NONE) continue;
+            if (sp >= 64) return true;
+            stack[sp++] = node->in_id[i];
+        }
+        ray_op_ext_t* nx = find_ext(g, nid);
+        if (nx && nx->third_in != RAY_OP_NONE && nx->third_in != 0) {
+            if (sp >= 64) return true;
+            stack[sp++] = nx->third_in;
+        }
+    }
+    return false;
+}
+
 /* Materialize a pure row-local expr subtree over partition `p` of parted_tbl.
  * Borrows segment[p] of each source column named in src_syms[] (all must be
  * plain PARTED columns) into a throwaway sub-table, evaluates `root` via
@@ -14001,6 +14035,7 @@ static bool grp_plain_seg_gap(ray_t* parted_tbl, int64_t sym) {
     return false;
 }
 
+static bool count_arg_may_raise(ray_graph_t* g, ray_t* tbl, uint32_t id);
 static bool group_seg_stream_ok(ray_graph_t* g, ray_op_t* op, ray_op_ext_t* ext,
                                 ray_t* parted_tbl, int64_t group_limit) {
     if (!ray_agg_engine_v2 || g_group_test_route >= 1 || g->selection || g->sg_col ||
@@ -14028,7 +14063,11 @@ static bool group_seg_stream_ok(ray_graph_t* g, ray_op_t* op, ray_op_ext_t* ext,
             aop != OP_STDDEV && aop != OP_STDDEV_POP) return false;
         if ((ext->agg_ins2 && ext->agg_ins2[a] != RAY_OP_NONE) || (ext->agg_k && ext->agg_k[a])) return false;
         ray_op_ext_t* ae = find_ext(g, ext->agg_ins[a]);
-        if (aop == OP_COUNT && (!ae || ae->base.opcode != OP_SCAN)) continue;
+        if (aop == OP_COUNT && (!ae || ae->base.opcode != OP_SCAN)) {
+            /* an argument that may raise is run over the flat copy (#2250) */
+            if (ext->agg_ins[a] != RAY_OP_NONE && count_arg_may_raise(g, parted_tbl, ext->agg_ins[a])) return false;
+            continue;
+        }
         ray_col_meta_t m;
         if (!ae || ae->base.opcode != OP_SCAN || !ray_table_col_meta(parted_tbl, ae->sym, &m) ||
             !RAY_IS_PARTED(m.type)) return false;
@@ -14334,6 +14373,9 @@ static ray_t* exec_group_parted(ray_graph_t* g, ray_op_t* op, ray_t* parted_tbl,
              * row-local scalar exprs and record its source columns. */
             int ns = group_expr_src_syms(g, ext->agg_ins[a], esrc, (int)bsz);
             if (ns <= 0) { can_partition = 0; break; }
+            /* Keyless, an in / not-in of a set read from the rows tests the
+             * whole (kept) column, not one partition's: the concat path */
+            if (n_keys == 0 && group_expr_in_row_set(g, ext->agg_ins[a])) { can_partition = 0; break; }
             char nbuf[24];
             int nl = snprintf(nbuf, sizeof(nbuf), "_gpa%u", (unsigned)a);
             int64_t synth = ray_sym_intern(nbuf, (size_t)nl);
@@ -15383,8 +15425,8 @@ grp_done:
  * a TIMESPAN column here, once, whichever engine produced it.  Output columns
  * are the keys followed by the aggregates, in order.  (MEDIAN comes out of
  * ray_median_per_group_buf already typed.) */
-/* Takes the group op's id, not the op: running the group may re-plan and
- * realloc g->nodes, so a pointer into it taken before the run can dangle. */
+/* Takes the group op's id, not the op: a run that re-plans the group works on
+ * ids. */
 static ray_t* group_retag_duration_means(ray_graph_t* g, uint32_t gid, ray_t* result) {
     if (!result || RAY_IS_ERR(result) || result->type != RAY_TABLE) return result;
     ray_op_ext_t* ext = find_ext(g, gid);
@@ -15463,9 +15505,266 @@ bool ray_group_alloc_fail_fired_for_test(void) { return g_group_fail_fired; }
 int64_t ray_group_alloc_count_for_test(void) { return g_group_fail_nth - g_group_fail_left; }
 #endif
 
+static bool group_tbl_parted(ray_t* tbl) {
+    for (int64_t c = 0, n = ray_table_ncols(tbl); c < n; c++) {
+        ray_col_meta_t m;                       /* an encoded parted column is one too */
+        if (ray_table_col_meta_idx(tbl, c, &m) && (RAY_IS_PARTED(m.type) || m.type == RAY_MAPCOMMON)) return true;
+    }
+    return false;
+}
+/* A count's argument is left unevaluated only when it is proven unable to
+ * raise (#2250).  count_arg_type gives the type of the values a node is
+ * proven to give over tbl, 0 when nothing is proven.  Proven, by the plan's
+ * operation and its operands' types (a number is BOOL to F64, a time is
+ * DATE, TIME or TIMESTAMP, text is SYM or STR):
+ *   a column of the from: table, and an atom;
+ *   the math functions, neg, abs, not, the rounding family of numbers;
+ *   + - * / % div, pow, min and max of two, and, or of numbers;
+ *   an xbar whose bucket is a literal, neither zero nor null: its modulo
+ *   (a float's division) carries no OP_FLAG_XBAR; one that does is never
+ *   proven;
+ *   a time's lowered arithmetic: a time and an integer, two of one type, a
+ *   DATE or TIMESTAMP and a TIME; a duration's, as ray_timespan_binary_type
+ *   has it;
+ *   comparisons of numbers, of one time type, of text;
+ *   a cast between numbers and times; nil?;
+ *   in and not-in of a literal set of the column's kind;
+ *   upper lower trim strlen, like, str-find, substr, replace of text, their
+ *   other arguments atoms, and concat of text;
+ *   reverse, and the running and moving functions as ray_ts_result_type has them, of a
+ *   value a row;
+ *   a field or the trunc of a time by a unit its type has;
+ *   an if with both arms, of numbers, of one time type, or of one text type.
+ * A vector that is no column is not proven: its length may not be the rows'.
+ * Nor is any other operation: one added later is evaluated until it is
+ * listed here.  `left` bounds the nodes looked at. */
+static inline bool cat_num(int8_t t)  { return t >= RAY_BOOL && t <= RAY_F64; }
+static inline bool cat_time(int8_t t) { return t >= RAY_DATE && t <= RAY_TIMESTAMP; }
+static inline bool cat_text(int8_t t) { return t == RAY_SYM || t == RAY_STR; }
+
+/* the atom a node holds, or NULL */
+static ray_t* count_arg_atom(ray_graph_t* g, uint32_t id) {
+    ray_op_ext_t* x = id < g->node_count && g->nodes[id].opcode == OP_CONST ? find_ext(g, id) : NULL;
+    return x && x->literal && x->literal->type < 0 ? x->literal : NULL;
+}
+static bool count_arg_text_atom(ray_graph_t* g, uint32_t id, bool sym) {
+    ray_t* a = count_arg_atom(g, id);
+    return a && (a->type == -RAY_STR || (sym && a->type == -RAY_SYM));
+}
+static bool count_arg_int_atom(ray_graph_t* g, uint32_t id) {
+    ray_t* a = count_arg_atom(g, id);
+    return a && (a->type == -RAY_I64 || a->type == -RAY_I32) && !RAY_ATOM_IS_NULL(a);
+}
+
+static int8_t count_arg_type(ray_graph_t* g, ray_t* tbl, uint32_t id, int* left);
+
+static int8_t count_arg_type2(ray_graph_t* g, const ray_op_t* n, int8_t a, int8_t b) {
+    bool span = a == RAY_TIMESPAN || b == RAY_TIMESPAN;
+    switch (n->opcode) {
+    case OP_MOD:
+        if (n->flags & OP_FLAG_XBAR) return 0;
+        /* fallthrough */
+    case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_IDIV: case OP_MIN2: case OP_MAX2:
+        if (n->flags & OP_FLAG_XBAR) return 0;   /* a float xbar's division */
+        if (cat_num(a) && cat_num(b)) return cat_num(n->out_type) ? n->out_type : 0;
+        if (span) { int8_t t = ray_timespan_binary_type(n->opcode, a, b); return t > 0 ? t : 0; }
+        if (n->opcode == OP_MUL || n->opcode == OP_DIV || n->opcode == OP_IDIV) return 0;
+        if (n->opcode == OP_MIN2 || n->opcode == OP_MAX2) return a == b && cat_time(a) && n->out_type == a ? a : 0;
+        if (n->opcode == OP_MOD) return cat_time(a) && cat_num(b) ? n->out_type : 0;
+        if (cat_time(a) && cat_num(b)) return n->out_type;
+        if (cat_num(a) && cat_time(b)) return n->out_type;
+        if (a == b && cat_time(a) && n->opcode == OP_SUB) return a == RAY_DATE ? RAY_I32 : RAY_TIMESPAN;
+        if ((n->flags & OP_FLAG_TEMPORAL_INT) && cat_time(a) && cat_time(b) && (a == RAY_TIME) != (b == RAY_TIME) &&
+            (b == RAY_TIME || n->opcode == OP_ADD)) return RAY_TIMESTAMP;
+        return 0;
+    case OP_POW: return cat_num(a) && cat_num(b) ? RAY_F64 : 0;
+    case OP_AND: case OP_OR: return cat_num(a) && cat_num(b) ? RAY_BOOL : 0;
+    case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE:
+        if (cat_num(a) && cat_num(b)) return RAY_BOOL;
+        if (span) return ray_timespan_binary_type(n->opcode, a, b) > 0 ? RAY_BOOL : 0;
+        if (a == b && (cat_time(a) || cat_text(a))) return RAY_BOOL;
+        /* a SYM column and a string atom */
+        return (a == RAY_SYM && count_arg_text_atom(g, n->in_id[1], false)) ||
+               (b == RAY_SYM && count_arg_text_atom(g, n->in_id[0], false)) ? RAY_BOOL : 0;
+    case OP_LIKE: return cat_text(a) && count_arg_text_atom(g, n->in_id[1], false) ? RAY_BOOL : 0;
+    case OP_STR_FIND: return cat_text(a) && count_arg_text_atom(g, n->in_id[1], true) ? RAY_I64 : 0;
+    default: return 0;
+    }
+}
+
+static int8_t count_arg_type1(ray_graph_t* g, const ray_op_t* n, int8_t a) {
+    switch (n->opcode) {
+    case OP_NEG: case OP_ABS: case OP_CEIL: case OP_FLOOR: case OP_ROUND: case OP_SQRT: case OP_LOG: case OP_EXP:
+    case OP_SIN: case OP_ASIN: case OP_COS: case OP_ACOS: case OP_TAN: case OP_ATAN: case OP_RECIPROCAL: case OP_SIGNUM:
+        return cat_num(a) && cat_num(n->out_type) ? n->out_type : 0;
+    case OP_NOT: return cat_num(a) ? RAY_BOOL : 0;
+    case OP_ISNULL: return RAY_BOOL;
+    case OP_CAST:
+        if ((cat_num(a) || cat_time(a)) && (cat_num(n->out_type) || cat_time(n->out_type))) return n->out_type;
+        /* the cast of a lowered difference (dag_temporal_diff) */
+        return (n->flags & OP_FLAG_TEMPORAL_INT) && a == RAY_TIMESPAN && n->out_type == RAY_TIMESPAN ? RAY_TIMESPAN : 0;
+    case OP_UPPER: case OP_LOWER: case OP_TRIM: return cat_text(a) ? a : 0;
+    case OP_STRLEN: return cat_text(a) ? RAY_I64 : 0;
+    case OP_EXTRACT: case OP_DATE_TRUNC: {
+        ray_op_ext_t* x = cat_time(a) ? find_ext(g, n->id) : NULL;
+        if (!x) return 0;
+        if (n->opcode == OP_DATE_TRUNC) return ray_temporal_trunc_type(a, (int)x->sym) == a ? a : 0;
+        if (x->sym == RAY_EXTRACT_DATE) return a != RAY_TIME ? RAY_DATE : 0;
+        if (x->sym == RAY_EXTRACT_TIME) return a != RAY_DATE ? RAY_TIME : 0;
+        return x->sym >= RAY_EXTRACT_YEAR && x->sym <= RAY_EXTRACT_EPOCH ? RAY_I64 : 0;
+    }
+    default: return 0;
+    }
+}
+
+static int8_t count_arg_type(ray_graph_t* g, ray_t* tbl, uint32_t id, int* left) {
+    ray_op_t* n = op_node(g, id);
+    if (!n || (*left)-- <= 0) return 0;
+    if (n->opcode == OP_SCAN) {
+        ray_op_ext_t* x = find_ext(g, id);
+        uint16_t tbl_id = 0;
+        if (x) memcpy(&tbl_id, x->base.pad, sizeof(tbl_id));
+        if (!x || tbl_id != 0 || (n->flags & OP_FLAG_INVALID_SCAN)) return 0;
+        int8_t t = n->out_type;                       /* the base type, from the table (ray_scan_sym) */
+        ray_col_meta_t m;
+        if (t == RAY_MAPCOMMON)                       /* the partition key, or its flat copy */
+            t = !ray_table_col_meta(tbl, x->sym, &m) ? 0 : m.type != RAY_MAPCOMMON ? m.type
+              : m.attrs == RAY_MC_DATE ? RAY_DATE : m.attrs == RAY_MC_TIMESTAMP ? RAY_TIMESTAMP : 0;
+        return cat_num(t) || cat_time(t) || cat_text(t) || t == RAY_TIMESPAN ? t : 0;
+    }
+    if (n->opcode == OP_CONST) {
+        ray_t* a = count_arg_atom(g, id);
+        int8_t t = a ? (int8_t)-a->type : 0;
+        return cat_num(t) || cat_time(t) || cat_text(t) || t == RAY_TIMESPAN ? t : 0;
+    }
+    if (n->arity < 1 || n->arity > 3) return 0;
+    int8_t a = count_arg_type(g, tbl, n->in_id[0], left);
+    if (!a) return 0;
+    switch (n->opcode) {
+    case OP_IN: case OP_NOT_IN: {
+        ray_op_t* s = op_node(g, n->in_id[1]);
+        ray_op_ext_t* x = s && s->opcode == OP_CONST ? find_ext(g, s->id) : NULL;
+        int8_t t = x && x->literal && ray_is_vec(x->literal) ? x->literal->type : 0;
+        return (cat_num(a) && cat_num(t)) || (t == a && (cat_time(a) || cat_text(a))) ||
+               (a == RAY_SYM && t == RAY_STR) ? RAY_BOOL : 0;
+    }
+    case OP_CONCAT: {
+        ray_op_ext_t* x = find_ext(g, id);
+        if (!x || !cat_text(a) || x->sym < 2) return 0;
+        const uint32_t* trail = (const uint32_t*)EXT_TRAIL(x);
+        for (int64_t i = 1; i < x->sym; i++)
+            if (!cat_text(count_arg_type(g, tbl, i == 1 ? n->in_id[1] : trail[i - 2], left))) return 0;
+        return cat_text(n->out_type) ? n->out_type : 0;
+    }
+    case OP_REVERSE: return op_tree_is_scalar(g, n->in_id[0]) ? 0 : a;
+    case OP_LAG: case OP_LEAD: case OP_DELTAS: case OP_RATIOS: case OP_FILLS: case OP_SUMS: case OP_AVGS:
+    case OP_MINS: case OP_MAXS: case OP_PRDS: case OP_DIFFER:
+    case OP_MSUM: case OP_MAVG: case OP_MMIN: case OP_MMAX: case OP_MCOUNT: case OP_MVAR: case OP_MDEV: {
+        ray_op_ext_t* x = n->opcode >= OP_MSUM ? find_ext(g, id) : NULL;
+        if (n->opcode >= OP_MSUM && (!x || x->param < 1)) return 0;
+        int8_t t = op_tree_is_scalar(g, n->in_id[0]) ? 0 : ray_ts_result_type(n->opcode, a);
+        return t > 0 ? t : 0;
+    }
+    case OP_IF: case OP_SUBSTR: case OP_REPLACE: {
+        ray_op_ext_t* x = find_ext(g, id);
+        if (!x || x->third_in == 0 || x->third_in == RAY_OP_NONE) return 0;
+        if (n->opcode == OP_SUBSTR)
+            return cat_text(a) && count_arg_int_atom(g, n->in_id[1]) && count_arg_int_atom(g, x->third_in) ? a : 0;
+        if (n->opcode == OP_REPLACE)
+            return cat_text(a) && count_arg_text_atom(g, n->in_id[1], true) && count_arg_text_atom(g, x->third_in, true) ? a : 0;
+        int8_t t = cat_num(a) ? count_arg_type(g, tbl, n->in_id[1], left) : 0;
+        int8_t e = t ? count_arg_type(g, tbl, x->third_in, left) : 0;
+        if (cat_num(t) && cat_num(e)) return cat_num(n->out_type) ? n->out_type : 0;
+        return t == e && n->out_type == t && (cat_time(t) || cat_text(t)) ? t : 0;
+    }
+    default: break;
+    }
+    if (n->arity == 1) return count_arg_type1(g, n, a);
+    int8_t b = n->arity == 2 ? count_arg_type(g, tbl, n->in_id[1], left) : 0;
+    return b ? count_arg_type2(g, n, a, b) : 0;
+}
+
+static bool count_arg_may_raise(ray_graph_t* g, ray_t* tbl, uint32_t id) {
+    int left = 64;
+    return count_arg_type(g, tbl, id, &left) == 0;
+}
+/* Are nodes x and y one elementwise expression: the same operations over the
+ * same columns and atoms?  No is always safe. */
+static bool count_arg_same(ray_graph_t* g, uint32_t x, uint32_t y, int* left) {
+    if (x == y) return true;
+    if (x >= g->node_count || y >= g->node_count || (*left)-- <= 0) return false;
+    const ray_op_t* a = &g->nodes[x];
+    const ray_op_t* b = &g->nodes[y];
+    if (a->opcode != b->opcode || a->out_type != b->out_type || a->flags != b->flags || a->arity != b->arity) return false;
+    if (a->opcode == OP_SCAN) {
+        ray_op_ext_t* p = find_ext(g, x);
+        ray_op_ext_t* q = find_ext(g, y);
+        return p && q && p->sym == q->sym && memcmp(p->base.pad, q->base.pad, sizeof(uint16_t)) == 0;
+    }
+    if (a->opcode == OP_CONST) {
+        ray_t* p = count_arg_atom(g, x);
+        ray_t* q = count_arg_atom(g, y);
+        return p && q && p->type == q->type && (p->type == -RAY_I64 || p->type == -RAY_F64) && p->i64 == q->i64 &&
+               RAY_ATOM_IS_NULL(p) == RAY_ATOM_IS_NULL(q);
+    }
+    if (!((a->opcode >= OP_NEG && a->opcode <= OP_MAX2) || a->opcode == OP_ROUND || a->opcode == OP_IDIV) ||
+        a->arity < 1 || a->arity > 2) return false;
+    return count_arg_same(g, a->in_id[0], b->in_id[0], left) &&
+           (a->arity == 1 || count_arg_same(g, a->in_id[1], b->in_id[1], left));
+}
+
+/* Does another aggregate run the argument of count `a`: one that reads its
+ * values, or an earlier count, which has run it? */
+static bool count_arg_shared(ray_graph_t* g, const ray_op_ext_t* ext, uint32_t a) {
+    for (uint32_t b = 0; b < ext->n_aggs; b++) {
+        int left = 64;
+        if (b != a && ext->agg_ins[b] != RAY_OP_NONE && (b < a || ext->agg_ops[b] != OP_COUNT) &&
+            count_arg_same(g, ext->agg_ins[a], ext->agg_ins[b], &left)) return true;
+    }
+    return false;
+}
+
+/* A count reads no value of its argument, but an error in it is the
+ * query's, as a sum's is (#2250): an argument that may raise is run once,
+ * over the table as the other aggregates' are.  NULL, or the error. */
+static ray_t* sg_hint_to_selection(ray_graph_t* g, ray_t* tbl);
+static __attribute__((noinline)) ray_t* group_count_args(ray_graph_t* g, ray_op_ext_t* ext, ray_t* tbl) {
+    for (uint32_t a = 0; a < ext->n_aggs; a++) {
+        if (ext->agg_ops[a] != OP_COUNT || ext->agg_ins[a] == RAY_OP_NONE) continue;
+        if (op_node(g, ext->agg_ins[a])->opcode == OP_SCAN || !count_arg_may_raise(g, tbl, ext->agg_ins[a])) continue;
+        if (count_arg_shared(g, ext, a)) continue;
+        if (!g->count_args_run && group_tbl_parted(tbl)) return NULL;
+        /* over the kept rows: a where: still to be tested at the rows read
+         * runs first (the caller's decline), one resolved to index slices
+         * becomes the selection */
+        if (g->firstn_where) { g->firstn_declined = true; return NULL; }
+        ray_t* err = g->sg_col ? sg_hint_to_selection(g, tbl) : NULL;
+        if (err) return err;
+        g->count_args_run = true;
+        ray_t* saved = g->table;
+        g->table = tbl;
+        ray_t* v = exec_node(g, op_node(g, ext->agg_ins[a]));
+        g->table = saved;
+        if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
+        ray_release(v);
+    }
+    return NULL;
+}
+
 ray_t* exec_group(ray_graph_t* g, ray_op_t* op, ray_t* tbl, int64_t group_limit) {
     uint32_t gid = op->id;
-    if (g->firstn_where && !group_firstn_where_ok(g, op, tbl, group_limit)) {
+    /* once a graph, over the rows themselves: a parted table comes back here
+     * a partition at a time, and a group made while one runs has the same
+     * counts */
+    if (!g->count_args_run) {
+        ray_op_ext_t* ext = find_ext(g, gid);
+        bool expr = false;
+        for (uint32_t a = 0; ext && a < ext->n_aggs; a++)
+            expr |= ext->agg_ops[a] == OP_COUNT && ext->agg_ins[a] != RAY_OP_NONE && g->nodes[ext->agg_ins[a]].opcode != OP_SCAN;
+        ray_t* err = RAY_UNLIKELY(expr) ? group_count_args(g, ext, tbl) : NULL;
+        if (err) return err;
+    }
+    if (g->firstn_where && (g->firstn_declined || !group_firstn_where_ok(g, op, tbl, group_limit))) {
         g->firstn_declined = true;
         return NULL;
     }
@@ -16586,6 +16885,20 @@ static int64_t grp_synth_name(ray_t* tbl, const char* base, uint32_t i, char* bu
     return -1;
 }
 
+/* The name of the result's key column k, whose node is key_id: the column
+ * a scan reads, else, for a constant, the synthetic `_k<k>` the expression
+ * path gives it over rows (grp_synth_name).  A constant's extension holds
+ * its value, not a name: read as a symbol id, a literal key over a table
+ * with no rows was named with the empty symbol (#2194). */
+static int64_t grp_key_out_name(ray_graph_t* g, uint32_t key_id, ray_t* tbl, uint32_t k) {
+    ray_op_t* kn = op_node(g, key_id);
+    ray_op_ext_t* key_ext = find_ext(g, key_id);
+    if (!kn || kn->opcode != OP_CONST) return key_ext ? key_ext->sym : (int64_t)k;
+    char buf[24];
+    int64_t s = grp_synth_name(tbl, "_k", k, buf, sizeof buf);
+    return s >= 0 ? s : (int64_t)k;
+}
+
 /* An xbar key with a positive integer literal bucket: `(xbar x b)` lowers to
  * x - (x mod b), cast back to x's type when x is temporal (query.c).  Its
  * values are b apart, so a range-sized dense slab of them is b times larger
@@ -16835,8 +17148,7 @@ static ray_t* exec_group_v2_exprs_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
     if (ok) {
         /* Shadow GROUP node: original key/scan/second inputs by node,
          * expression keys and inputs replaced by scans of the synthetic
-         * columns.  Build all scans BEFORE the group node — node creation
-         * may realloc g->nodes and dangle earlier ray_op_t pointers. */
+         * columns.  Build all scans BEFORE the group node. */
         uint32_t in_ids[na];
         uint32_t key_ids[nkk];
         bool has2 = false, hask = false;
@@ -17882,9 +18194,9 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
      * v2 kernels only.  A group bound for the legacy engine is re-planned
      * with each such slot as SUM over a not-null indicator of the same input
      * (SUM over BOOL emits I64), so the op is valid whichever route the group
-     * takes and no caller has to predict it.  Node creation may realloc
-     * g->nodes: work on ids, build the pointer arrays after the last new
-     * node, and return straight away (`op` itself may dangle). */
+     * takes and no caller has to predict it.  Work on
+     * ids, build the pointer arrays after the last new node, and return
+     * straight away. */
     for (uint32_t a = 0; a < ext->n_aggs; a++) {
         if (ext->agg_ops[a] != OP_COUNT_NN) continue;
         uint32_t na = ext->n_aggs, nk = ext->n_keys;
@@ -18448,6 +18760,23 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         return rerr;
     }
 
+    /* An input that names a column may still hold another number of values
+     * than the rows: an `if` whose condition is a short vector gives that
+     * many when no row takes the arm of the column.  The loops below read an
+     * input at every row, so it is the length error a constant one is
+     * (group_const_inputs_check), with the same exceptions. */
+    for (uint32_t a = 0; a < n_aggs && nrows > 0; a++) {
+        ray_t* in[2] = { agg_owned[a] && ext->agg_ops[a] != OP_COUNT ? agg_vecs[a] : NULL,
+                         agg_owned2[a] ? agg_vecs2[a] : NULL };
+        for (int k = 0; k < 2; k++) {
+            if (!in[k] || !(ray_is_vec(in[k]) || in[k]->type == RAY_LIST) ||
+                in[k]->len == 1 || in[k]->len == nrows) continue;
+            rerr = ray_error("length", "aggregate input has %lld values for %lld rows",
+                             (long long)in[k]->len, (long long)nrows);
+            goto resolve_fail;
+        }
+    }
+
     /* Normalize scalar agg inputs to full-length vectors.
      * Constants and scalar sub-expressions (len=1) must be broadcast to nrows
      * before row-wise aggregation loops. */
@@ -18470,7 +18799,7 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             }
             AGG_OWN_SRC_RELEASE();
             scratch_free(vla_hdr);
-            return bcast && RAY_IS_ERR(bcast) ? bcast : ray_error("oom", NULL);
+            return bcast ? bcast : ray_error("type", "an aggregate of a value no column holds");
         }
 
         if (agg_owned[a]) ray_release(agg_vecs[a]);
@@ -18495,7 +18824,7 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                 if (key_owned[k] && key_vecs[k]) ray_release(key_vecs[k]);
             }
             scratch_free(vla_hdr);
-            return bcast && RAY_IS_ERR(bcast) ? bcast : ray_error("oom", NULL);
+            return bcast ? bcast : ray_error("type", "an aggregate of a value no column holds");
         }
 
         if (agg_owned2[a]) ray_release(agg_vecs2[a]);
@@ -20101,9 +20430,16 @@ da_path:;
                     da_ctx.agg_raw = (ray_sym_domain_raw_t*)rm;
                     da_ctx.agg_raw_ok = (uint8_t*)(rm + (size_t)n_aggs * sizeof(ray_sym_domain_raw_t));
                     for (uint32_t a = 0; a < n_aggs; a++)
-                        if (da_agg_cols[a] && da_agg_cols[a]->type == RAY_SYM)
+                        if (da_agg_cols[a] && da_agg_cols[a]->type == RAY_SYM) {
                             da_ctx.agg_raw_ok[a] = ray_sym_domain_raw_pin(
                                 ray_sym_vec_domain(da_agg_cols[a]), &da_ctx.agg_raw[a]) ? 1 : 0;
+                            /* min / max compare the entries' text; strlen
+                             * reads only the lengths of the index */
+                            if (da_ctx.agg_raw_ok[a] &&
+                                (ext->agg_ops[a] == OP_MIN || ext->agg_ops[a] == OP_MAX))
+                                ray_sym_domain_raw_want(&da_ctx.agg_raw[a],
+                                    rowsel ? ray_rowsel_meta(rowsel)->total_pass : n_scan);
+                        }
                 }
             }
 
@@ -22839,8 +23175,7 @@ v2_emit:;
         /* Add key columns to result */
         for (uint32_t k = 0; k < n_keys; k++) {
             if (!key_cols[k]) continue;
-            ray_op_ext_t* key_ext = find_ext(g, ext->keys[k]);
-            int64_t name_id = key_ext ? key_ext->sym : k;
+            int64_t name_id = grp_key_out_name(g, ext->keys[k], tbl, k);
             result = ray_table_add_col(result, name_id, key_cols[k]);
             ray_release(key_cols[k]);
         }
@@ -23025,8 +23360,7 @@ sequential_fallback:;
             }
         }
 
-        ray_op_ext_t* key_ext = find_ext(g, ext->keys[k]);
-        int64_t name_id = key_ext ? key_ext->sym : k;
+        int64_t name_id = grp_key_out_name(g, ext->keys[k], tbl, k);
         result = ray_table_add_col(result, name_id, new_col);
         ray_release(new_col);
     }
@@ -25495,7 +25829,7 @@ batch_fail:
                 /* STDDEV/VAR from the merged state (pp_var_fold): the
                  * population variance and the non-null count
                  *   var_samp = var_pop * N/(N-1)
-                 *   dev_pop = sqrt(var_pop), stddev_samp = sqrt(var_samp) */
+                 *   dev = sqrt(var_pop), stddev_samp = sqrt(var_samp) */
                 int64_t vp_ci  = (int64_t)n_keys + std_vp_slot[std_i];
                 int64_t cnt_ci = (int64_t)n_keys + std_cnt_slot[std_i];
                 ray_t* vp_col  = (vp_ci < rncols) ? ray_table_col_idx(result, vp_ci) : NULL;

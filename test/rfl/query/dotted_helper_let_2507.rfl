@@ -1,0 +1,31 @@
+;; A let of a dotted head's first segment in a helper's body reads through
+;; that let, as a let in the query's own text does (#2463): the body's
+;; rewrite is skipped only for the helper's parameters, which the inliner
+;; substitutes (#2507).  ns holds the dict D99, so ns.Mif is D99's Mif (a
+;; lambda), not the global form ns.Mif.
+(set ns.Mif if)
+(set lam (fn [a b c] 99))
+(set D99 {Mif: lam})
+(set deepD {a: {Mif: lam}})
+(set t (table [v g] (list [1 2 3 4] ['p 'q 'p 'q])))
+;; a let in a named helper's body, over select, by:, update and where:
+(set H (fn [zz] (let ns D99) (ns.Mif (> zz 2) 1 0)))
+(at (select {r: (H v) from: t}) 'r) -- [99 99 99 99]
+(at (select {r: (H v) from: t by: g}) 'r) -- [99 99]
+(at (update {r: (H v) from: t}) 'r) -- [99 99 99 99]
+(at (select {from: t where: (> (H v) 50)}) 'v) -- [1 2 3 4]
+(H 3) -- 99
+;; inside a do, nested two segments deep, and beside another output
+(set Hd (fn [zz] (do (let ns D99) (ns.Mif (> zz 2) 1 0))))
+(at (select {r: (Hd v) from: t}) 'r) -- [99 99 99 99]
+(set Hn (fn [zz] (let ns deepD) (ns.a.Mif (> zz 2) 1 0)))
+(at (select {r: (Hn v) from: t}) 'r) -- [99 99 99 99]
+(at (select {q: (+ v 1) r: (H v) from: t}) 'r) -- [99 99 99 99]
+;; a helper's parameter of the first segment is left to the inliner
+(set Hp (fn [ns zz] (ns.Mif (> zz 2) 1 0)))
+(at (select {r: (Hp D99 v) from: t}) 'r) -- [99 99 99 99]
+(Hp D99 3) -- 99
+;; a helper with no binding of ns reads the global form
+(set Hg (fn [zz] (ns.Mif (> zz 2) 1 0)))
+(at (select {r: (Hg v) from: t}) 'r) -- [0 0 1 1]
+(Hg [1 2 3 4]) -- [0 0 1 1]

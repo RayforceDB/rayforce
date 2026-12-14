@@ -1,0 +1,70 @@
+;; A call whose head a parameter, a let or a captured variable holds is
+;; planned by what it holds when the table has a column of that name too:
+;; a query without by: answers as over a table without the column (#2370).
+(set T (table [n g pq] (list [1 2 3 4] ['p 'q 'p 'q] [7 8 9 10])))
+(set U (table [n g] (list [1 2 3 4] ['p 'q 'p 'q])))
+((fn [pq] (at (select {r: (pq n) from: U}) 'r)) reverse) -- [4 3 2 1]
+((fn [pq] (at (select {r: (pq n) from: T}) 'r)) reverse) -- [4 3 2 1]
+((fn [pq] (at (update {r: (pq n) from: T}) 'r)) reverse) -- [4 3 2 1]
+((fn [pq] (at (select {r: (pq n) from: T}) 'r)) sums) -- [1 3 6 10]
+((fn [] (do (let pq reverse) (at (select {r: (pq n) from: T}) 'r)))) -- [4 3 2 1]
+(((fn [pq] (fn [] (at (select {r: (pq n) from: T}) 'r))) sums)) -- [1 3 6 10]
+((fn [pq] (at (select {r: (+ 1 (pq n)) from: T}) 'r)) reverse) -- [5 4 3 2]
+((fn [pq] (at (select {r: (pq n) from: T where: (> n 1)}) 'r)) reverse) -- [4 3 2]
+((fn [pq] (at (select {r: (pq n) from: T take: 2}) 'r)) reverse) -- [4 3]
+((fn [pq] (at (select {q: n r: (pq n) from: T}) 'r)) sums) -- [1 3 6 10]
+((fn [pq] (at (select {r: (if (> n 2) (pq n) 0) from: T}) 'r)) (fn [x] (sum x))) -- [0 0 10 10]
+((fn [pq] (at (update {r: (if (> n 2) (pq n) 0) from: T}) 'r)) sums) -- [0 0 6 10]
+;; over no rows the output has its type
+((fn [pq] (at (select {r: (pq n) from: (take T 0)}) 'r)) reverse) -- (take [0] 0)
+;; a query with by: answers as before; a select in from: goes by its own
+;; clauses
+((fn [pq] (at (select {r: (pq n) from: T by: g}) 'r)) sums) -- (list [1 6] [3 10])
+((fn [pq] (at (select {r: (list (pq n)) from: T by: g}) 'r)) sums) -- (list (list [1 4]) (list [2 6]))
+((fn [pq] (at (select {r: (+ (sum n) (pq 2 n)) from: T by: g}) 'r)) msum) -- (list [5 8] [8 12])
+((fn [pq] (at (select {s: (last r) from: (select {r: (pq n) g: g from: T}) by: g}) 's)) reverse) -- [2 1]
+;; as a value the name is the local, as before, and with no local a user's
+;; global stays hidden by the column (#2070)
+((fn [pq] (at (select {r: (+ n pq) from: T}) 'r)) 100) -- [101 102 103 104]
+(set pq reverse)
+(select {r: (pq n) from: T}) !- type
+;; in a global helper's body the name is the column, never the caller's
+;; local: a query that uses such a helper answers as before, an I64 column
+;; or a LIST column of functions
+(set pq 0)
+(set T (table [n m pq] (list [1 2 3 4] [10 20 30 40] [7 8 9 10])))
+(set L (update {pq: (map (fn [x] neg) n) from: (table [n m] (list [1 2 3 4] [10 20 30 40]))}))
+(type (at L 'pq)) -- 'LIST
+(set h (fn [x] (pq x)))
+(set h2 (fn [x] (+ 1 (h x))))
+((fn [pq] (select {r: (h m) from: T})) sums) !- type
+((fn [pq] (select {r: (h m) from: T})) (fn [x] (* x 10))) !- type
+((fn [pq] (update {r: (h m) from: T})) sums) !- type
+((fn [pq] (select {a: (pq n) r: (h m) from: T})) sums) !- type
+((fn [pq] (select {r: (+ (pq n) (h m)) from: T})) sums) !- type
+((fn [pq] (select {r: (+ (pq n) (h2 m)) from: T where: (> n 1)})) (fn [x] (* x 10))) !- type
+((fn [pq hh] (select {a: (pq n) r: (hh m) from: T})) sums h) !- type
+((fn [pq] (at (select {r: (h m) from: L}) 'r)) sums) -- [-10 -20 -30 -40]
+((fn [pq] (at (select {r: (h2 m) from: L}) 'r)) reverse) -- [-9 -19 -29 -39]
+((fn [pq] (at (select {r: (+ (pq n) (h m)) from: L}) 'r)) (fn [x] (* x 10))) -- [0 0 0 0]
+((fn [pq] (select {a: (pq n) r: (h m) from: L})) sums) !- type
+;; the same local over the same columns, with no such helper
+((fn [pq] (at (select {r: (pq n) from: L}) 'r)) sums) -- [1 3 6 10]
+((fn [pq] (at (select {a: (neg m) r: (pq n) from: T}) 'r)) sums) -- [1 3 6 10]
+;; nor does a function the local holds read another local of the caller: a
+;; name in its body is the column or the global
+((fn [pq m] (at (select {r: (pq n) from: T}) 'r)) (fn [x] (+ x m)) 5) -- [11 22 33 44]
+((fn [pq m] (at (select {r: (pq n) from: T where: (> n 1)}) 'r)) (fn [x] (+ x m)) 5) -- [22 33 44]
+((fn [pq m] (at (update {r: (pq n) from: T}) 'r)) (fn [x] (+ x m)) 5) -- [11 22 33 44]
+((fn [pq m] (at (update {r: (pq n) from: T where: (> n 1)}) 'r)) (fn [x] (+ x m)) 5) -- [0Nl 22 33 44]
+(set k2370 1)
+((fn [pq k2370] (at (select {r: (pq n) from: T}) 'r)) (fn [x] (+ x k2370)) 100) -- [2 3 4 5]
+;; a column that no local has the name of, and a parameter that one has
+((fn [pq zz] (at (select {r: (pq n) from: T}) 'r)) (fn [x] (+ x m)) 5) -- [11 22 33 44]
+((fn [pq zz] (at (update {r: (pq n) from: T}) 'r)) (fn [x] (+ x m)) 5) -- [11 22 33 44]
+((fn [pq zz] (at (select {r: (pq n) from: T}) 'r)) (fn [x] (sums m)) 5) -- [10 30 60 100]
+((fn [pq x] (at (select {r: (pq n) from: T}) 'r)) (fn [x] (sums x)) 5) -- [1 3 6 10]
+;; a delete is planned as before, in a select too
+((fn [pq m] (at (delete {from: T where: (> (pq n) 15)}) 'n)) (fn [x] (+ x m)) 5) -- [1]
+((fn [pq zz] (at (delete {from: T where: (> (pq n) 15)}) 'n)) (fn [x] (+ x m)) 5) -- [1]
+((fn [pq m] (at (select {r: (do (let d (delete {from: T where: (> (pq n) 15)})) (count d)) from: T}) 'r)) (fn [x] (+ x m)) 5) -- [1]

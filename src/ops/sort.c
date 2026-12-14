@@ -1800,6 +1800,9 @@ static bool sort_str_msd_inplace(int64_t* sorted_idx, int64_t nrows,
                                 (size_t)n_live * sizeof(ray_strkey_t));
         if (!keys) return false;
         strsort_build_keys(keys, n_live, sorted_idx, elems, pool, parts);
+        /* A cancel skips the build: the keys hold no row, and every walk
+         * below reads a string through one.  The caller answers cancel. */
+        if (pool_cancelled(pool_p)) { scratch_free(keys_hdr); return true; }
 
         /* --- Vergesort run detection on packed keys. ---
          * Early-aborts on the first inversion (so random input pays O(1)).
@@ -1926,7 +1929,10 @@ static bool sort_str_msd_inplace(int64_t* sorted_idx, int64_t nrows,
                 }
             }
 
-            if (!desc) {
+            /* A cancel skips the scatter: the records hold no row. */
+            if (pool_cancelled(pool_p)) {
+                /* sorted_idx keeps its own rows; the caller answers cancel */
+            } else if (!desc) {
                 /* Scatter row indices back (ASC order, parallel). */
                 strsort_emit_ctx_t ectx = { sorted_idx, keys_sorted };
                 if (go_parallel)
@@ -2803,7 +2809,11 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                                                          nf_arg, 1, nrows,
                                                          NULL, NULL,
                                                          enum_ranks + k);
-                        if (!sk_idx || RAY_IS_ERR(sk_idx)) { rank_ok = false; break; }
+                        if (!sk_idx || RAY_IS_ERR(sk_idx)) {
+                            if (sk_idx) ray_error_free(sk_idx);   /* a cancel or oom: the outer sort answers its own */
+                            rank_ok = false;
+                            break;
+                        }
                         int64_t* sk_idx_data = (int64_t*)ray_data(sk_idx);
                         uint32_t* r = (uint32_t*)scratch_alloc(&rank_hdrs[k],
                                           (size_t)nrows * sizeof(uint32_t));
@@ -2993,7 +3003,9 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
     }
 
     /* --- Merge sort fallback ------------------------------------------------ */
-    if (!radix_done) {
+    /* A cancel skipped the encode, so the indices are no rows: compare none.
+     * Only a sort of more than 64 rows dispatches. */
+    if (!radix_done && !(nrows > 64 && pool_cancelled(ray_pool_get()))) {
         if (!iota_done)
             for (int64_t i = 0; i < nrows; i++) indices[i] = i;
         /* No default array is built: a NULL nulls_first already means the
@@ -3041,7 +3053,10 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                 int64_t* src = indices;
                 int64_t* dst = tmp;
 
-                while (run_size < nrows) {
+                /* A cancel skips a dispatched round, leaving its output
+                 * unwritten, and a later round on this thread would merge
+                 * through it: stop.  The check below answers cancel. */
+                while (run_size < nrows && !pool_cancelled(pool)) {
                     int64_t n_pairs = (nrows + 2 * run_size - 1) / (2 * run_size);
                     sort_merge_ctx_t mctx = {
                         .cmp_ctx = &cmp_ctx, .src = src, .dst = dst,
@@ -3065,6 +3080,21 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
     }
 
 str_msd_done:;
+    /* A cancel skips dispatched passes, so sorted_idx is no permutation:
+     * answer cancel rather than hand a caller indices it writes through.
+     * Only a sort of more than 64 rows dispatches (and has the pool). */
+    if (nrows > 64 && pool_cancelled(ray_pool_get())) {
+        if (sorted_keys_out && *sorted_keys_out && keys_hdr_out)
+            scratch_free(*keys_hdr_out);
+        if (sorted_keys_out) *sorted_keys_out = NULL;
+        if (keys_hdr_out) *keys_hdr_out = NULL;
+        for (uint32_t k = 0; k < n_cols; k++)
+            scratch_free(enum_rank_hdrs[k]);
+        scratch_free(enum_rank_hdrs_hdr);
+        scratch_free(radix_itmp_hdr);
+        scratch_free(indices_hdr);
+        return ray_error("cancel", NULL);
+    }
     /* If sorted_keys_out was requested but never set, null it out */
     if (sorted_keys_out && !*sorted_keys_out) {
         *sorted_keys_out = NULL;
@@ -3613,6 +3643,14 @@ ray_t* topk_take_vec(ray_t* v, int64_t k, uint8_t desc) {
     if (ray_is_lazy(v)) v = ray_lazy_materialize(v);
     if (!ray_is_vec(v)) {
         if (ray_is_empty_list(v)) { ray_retain(v); return v; }   /* (list) in, (list) out (#1790) */
+        /* a LIST of atoms of one numeric or temporal type as its vector (#2018) */
+        ray_t* u = v->type == RAY_LIST ? ray_atoms_uniform_vec((ray_t**)ray_data(v), ray_len(v)) : NULL;
+        if (u && RAY_IS_ERR(u)) return u;
+        if (u) {
+            ray_t* r = topk_take_vec(u, k, desc);
+            ray_release(u);
+            return r;
+        }
         return ray_error("type", "top/bot expects a vector");
     }
     int64_t len = ray_len(v);
@@ -4362,7 +4400,7 @@ ray_t* ray_asc_fn(ray_t* x) {
     if (n <= 1) { ray_retain(x); return x; }
 
     /* Concrete vector: start a fresh chain. */
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* in = ray_graph_input_vec(g, x);
     ray_op_t* op = ray_asc_op(g, in);
@@ -4392,7 +4430,7 @@ ray_t* ray_desc_fn(ray_t* x) {
     if (n <= 1) { ray_retain(x); return x; }
 
     /* Concrete vector: start a fresh chain. */
-    ray_graph_t* g = ray_graph_new(NULL);
+    ray_graph_t* g = ray_graph_new_small(NULL);
     if (!g) return ray_error("oom", NULL);
     ray_op_t* in = ray_graph_input_vec(g, x);
     ray_op_t* op = ray_desc_op(g, in);
@@ -4651,9 +4689,13 @@ static bool sorted_check_run(ray_t** key_cols, int64_t n_keys,
     } else if (has_sym) {
         parallel = false;
     }
-    if (parallel)
+    if (parallel) {
+        uint64_t skips = ray_pool_skips(pool);
         ray_pool_dispatch(pool, sorted_check_fn, &sctx, nrows);
-    else
+        /* a task a cancel skipped compared nothing: not known in order
+         * (#2210) */
+        if (ray_pool_skipped(pool, skips)) return false;
+    } else
         sorted_check_fn(&sctx, 0, start, nrows);
     return atomic_load_explicit(&ordered, memory_order_relaxed) != 0;
 }
@@ -4885,8 +4927,17 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
                 detectable = false;
         }
         if (detectable) {
-            if (sorted_check_run(key_cols, n_keys, descending, nrows,
-                                 prepared_ranks, prepared_hdrs)) {
+            ray_pool_t* cpool = ray_pool_get();
+            uint64_t cskips = ray_pool_skips(cpool);
+            bool ordered = sorted_check_run(key_cols, n_keys, descending, nrows,
+                                            prepared_ranks, prepared_hdrs);
+            /* the check cancelled: answer cancel, not a sort (#2210) */
+            if (ray_pool_skipped(cpool, cskips)) {
+                for (int64_t k = 0; k < n_keys; k++) scratch_free(prepared_hdrs[k]);
+                scratch_free(k_hdr);
+                return ray_error("cancel", NULL);
+            }
+            if (ordered) {
                 ray_t* out = (descending || n_keys <= 1) ? NULL
                     : sort_stamp_ordered_table(tbl, key_ids[0], key_cols[0],
                                                n_keys > 1 ? key_ids[1] : -1);
@@ -5017,6 +5068,7 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
     /* Gather remaining non-LIST, non-decode columns in batches.
      * Single-key sorts use the radix-partitioned gather; multi-key
      * fallback to the multi_gather pool dispatch. */
+    uint64_t gskips = ray_pool_skips(gather_pool);
     for (int64_t base = 0; base < ncols; ) {
         char*   g_srcs[MGATHER_MAX_COLS];
         char*   g_dsts[MGATHER_MAX_COLS];
@@ -5047,6 +5099,19 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
             else
                 multi_gather_fn(&mg, 0, 0, nrows);
         }
+    }
+
+    /* A cancel skips the gather: the columns hold no row, and the key
+     * column would be stamped sorted below.  Answer cancel (#2210). */
+    if (ray_pool_skipped(gather_pool, gskips)) {
+        for (int64_t c = 0; c < ncols; c++)
+            if (new_cols[c]) ray_release(new_cols[c]);
+        scratch_free(nc_hdr);
+        scratch_free(cn_hdr);
+        if (sorted_keys_hdr) scratch_free(sorted_keys_hdr);
+        scratch_free(k_hdr);
+        ray_release(idx);
+        return ray_error("cancel", NULL);
     }
 
     /* Propagate str_pool / null bitmaps from source columns.

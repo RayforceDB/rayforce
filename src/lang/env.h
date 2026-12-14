@@ -39,13 +39,93 @@ static inline const char* ray_fn_name(const ray_t* fn) {
     return (const char*)fn->aux + 2;
 }
 
+/* A builtin's own registered name, interned once where it is registered
+ * (reg_bind) and kept in the first word of the block's data, which the
+ * smallest block has past the header; -1 for a function object no
+ * registration named.  A load, where reading the name back interned it. */
+static inline int64_t ray_fn_own_sym(const ray_t* fn) {
+    return ((const int64_t*)(const void*)fn->data)[0];
+}
+static inline void ray_fn_set_own_sym(ray_t* fn, int64_t sym) {
+    ((int64_t*)(void*)fn->data)[0] = sym;
+}
+
+/* A function object the core makes for its own use outside registration
+ * (a query's rewrite, a compiled form's step): ray_fn_unary,
+ * ray_fn_binary or ray_fn_vary with `name` as its own name, so it is the
+ * core's object.  One the public constructors make for an embedder has
+ * none, whatever name it carries (#2580), and a query judges it as having
+ * an effect (#2585). */
+ray_t* ray_fn_core_unary(const char* name, uint8_t fn_attrs, ray_unary_fn fn);
+ray_t* ray_fn_core_binary(const char* name, uint8_t fn_attrs, ray_binary_fn fn);
+ray_t* ray_fn_core_vary(const char* name, uint8_t fn_attrs, ray_vary_fn fn);
+
+/* The name a builtin is known by when the core decides what it is: the
+ * name it carries for an object with an own name (one the core
+ * registered or made, ray_fn_core_*), and "" for any other, which names
+ * no builtin.
+ * The text an object carries is a label (errors, spans, format) and
+ * says what it is only through this. */
+static inline const char* ray_fn_core_name(const ray_t* fn) {
+    return ray_fn_own_sym(fn) >= 0 ? ray_fn_name(fn) : "";
+}
+
+/* aux[15] of a builtin: its query flags, set where the builtins are
+ * registered.  The byte also ends a name of RAY_FN_NAME_INLINE bytes, so
+ * only a builtin whose name is shorter carries one (registration checks).
+ * RAY_FNQ_ROWWISE: the planner lowers the builtin row by row, so its
+ * result over a column's rows is the rows' (ray_query_rowwise_builtin). */
+#define RAY_FNQ_ROWWISE 0x01
+/* RAY_FNQ_LOWER: the builtin's place in the planner's lowering tables, 0
+ * when it is not lowered to a DAG node; registration gives it
+ * (RAY_REG_LOWER in eval.c, #2140). */
+#define RAY_FNQ_LOWER 0x7e
+#define RAY_FNQ_LOWER_SHIFT 1
+/* RAY_FNQ_LOWER_UNARY: a variadic builtin's place is in the unary table,
+ * read for a call of one argument only; a call of any other arity goes to
+ * the evaluator (RAY_REG_LOWER_UNARY in eval.c). */
+#define RAY_FNQ_LOWER_UNARY 0x80
+/* The places in the lowering tables: a binary (or variadic) builtin's in
+ * the binary table, a unary builtin's, or a variadic one's marked
+ * RAY_FNQ_LOWER_UNARY, in the unary table.  Registration
+ * gives each lowered builtin its place (RAY_REG_LOWER). */
+enum {
+    RAY_DAGB_ADD = 1, RAY_DAGB_SUB, RAY_DAGB_MUL, RAY_DAGB_DIV, RAY_DAGB_MOD,
+    RAY_DAGB_GT, RAY_DAGB_LT, RAY_DAGB_GE, RAY_DAGB_LE, RAY_DAGB_EQ,
+    RAY_DAGB_NE, RAY_DAGB_OR, RAY_DAGB_IN, RAY_DAGB_AND, RAY_DAGB_IDIV,
+    RAY_DAGB_POW, RAY_DAGB_LIKE, RAY_DAGB_ILIKE, RAY_DAGB_NOT_IN,
+    RAY_DAGB_STR_FIND,
+    RAY_DAGB_N
+};
+enum {
+    RAY_DAGU_LAG = 1, RAY_DAGU_NEG, RAY_DAGU_NOT, RAY_DAGU_ABS, RAY_DAGU_EXP,
+    RAY_DAGU_LOG, RAY_DAGU_SIN, RAY_DAGU_COS, RAY_DAGU_TAN, RAY_DAGU_LEAD,
+    RAY_DAGU_SUMS, RAY_DAGU_AVGS, RAY_DAGU_MINS, RAY_DAGU_MAXS,
+    RAY_DAGU_PRDS, RAY_DAGU_ASIN, RAY_DAGU_ACOS, RAY_DAGU_ATAN,
+    RAY_DAGU_CEIL, RAY_DAGU_SQRT, RAY_DAGU_TRIM, RAY_DAGU_ISNULL,
+    RAY_DAGU_FILLS, RAY_DAGU_FLOOR, RAY_DAGU_ROUND, RAY_DAGU_UPPER,
+    RAY_DAGU_LOWER, RAY_DAGU_DELTAS, RAY_DAGU_RATIOS, RAY_DAGU_DIFFER,
+    RAY_DAGU_STRLEN, RAY_DAGU_SIGNUM, RAY_DAGU_RECIPROCAL,
+    RAY_DAGU_N
+};
+static inline bool ray_fn_query_rowwise(const ray_t* fn) {
+    return fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY && (fn->aux[15] & RAY_FNQ_ROWWISE);
+}
+
 /* Global environment: symbol -> function object dict */
 ray_err_t ray_env_init(void);
 void     ray_env_destroy(void);
 ray_t*    ray_env_get(int64_t sym_id);
 /* Borrowed flat global binding, ignoring local/query frames. */
 ray_t*    ray_env_get_global(int64_t sym_id);
+bool      ray_env_query_only_rowwise(int64_t sym_id);
+/* The query-only builtin bound to `sym_id` (ray_env_bind_query_only), or
+ * NULL.  Borrowed. */
+ray_t*    ray_env_query_only_fn(int64_t sym_id);
 ray_t*    ray_env_path_get(ray_t* head, int64_t sym_id);
+ray_t*    ray_env_path_get_if(ray_t* head, int64_t sym_id, bool (*admit)(ray_t*));
+ray_t*    ray_env_path_get_bound(ray_t* head, int64_t sym_id, const int64_t* bidx, ray_t* const* bval, int nb);
+ray_t*    ray_env_resolve_bound(int64_t sym_id, uint8_t* rows, const int64_t* bidx, ray_t* const* bval, int nb);
 ray_t*    ray_env_get_local(int64_t sym_id);
 /* A dotted name's leaf sits under a global chain of dicts held only once. */
 bool      ray_env_dotted_sole(int64_t sym_id, ray_t* leaf);
@@ -171,14 +251,18 @@ int64_t ray_env_builtin_sym(const ray_t* fn);
 
 /* A builtin's own registered name, read from the function object: after
  * (set first raise) the object `first` holds reports `raise`, where
- * ray_env_builtin_sym answers the first global holding it.  A name longer
- * than the object inlines is completed from the global env.  -1 when `fn`
- * is no builtin. */
+ * ray_env_builtin_sym answers the first global holding it.  It is the id
+ * registration stored (ray_fn_own_sym), or ray_fn_core_*'s for an object
+ * the core made; -1 when `fn` is no builtin or an object the core did not
+ * name, as an embedder's native is, whatever name it carries (#2580). */
 #define RAY_FN_NAME_INLINE 13
 int64_t ray_env_builtin_own_sym(const ray_t* fn);
 
-/* Local scope stack for lexical binding (let, do, lambda) */
+/* Local scope stack for lexical binding (let, do, lambda).  A push fails
+ * only when the RAY_SCOPE_CAP scopes are in use: RAY_ERR_LIMIT, raised as
+ * ray_env_scope_limit(). */
 ray_err_t ray_env_push_scope(void);
+ray_t*    ray_env_scope_limit(void);
 void      ray_env_mark_lexical_scope(int32_t below);
 /* A named-call boundary: lookups below it see only `table`'s columns
  * (NULL for none) and then the globals. */
@@ -189,6 +273,50 @@ void      ray_env_mark_call_scope(ray_t* table, bool named);
 /* True inside a helper called from a query (a call frame above the
  * query's frames); `named` reports whether it was called by name. */
 bool      ray_env_in_query_helper(bool* named);
+/* Bind a query-only builtin (ilike, #1826): no global holds it.  The head
+ * of a call in query text (a query's clause, or a helper it calls) whose
+ * name is bound nowhere, neither a local, a column nor a global, calls
+ * this function; anywhere else, and read as a value, the name stays
+ * undefined.  Retains `fn`. */
+void      ray_env_bind_query_only(int64_t sym_id, ray_t* fn);
+/* The query-only builtin a call head names (owned), or NULL. */
+ray_t*    ray_env_query_only_head(int64_t sym_id);
+ray_t*    ray_env_head_builtin(int64_t sym_id, bool in_callee);
+ray_t*    ray_env_get_head(int64_t sym_id);
+/* ray_env_get_head for the planner's lowering of a call head, the same
+ * answer; `*framed` is false when no frame the lookup reads binds the name,
+ * so no lexical local does either (ray_env_has_lexical_local is false). */
+ray_t*    ray_env_get_query_head(int64_t sym_id, bool* framed);
+/* The name's global holds the builtin of its name, judged by the object
+ * (its own registered name), whether or not a user wrote it back there. */
+bool      ray_env_global_builtin(int64_t sym_id);
+/* That builtin, owned, or NULL when the global holds another value. */
+ray_t*    ray_env_builtin_global(int64_t sym_id);
+
+/* The global names bound directly to the in or not-in builtin (#2008),
+ * for the query gates that look for a membership call without resolving
+ * every head: a bit per name, its id modulo 64, set while some such name
+ * has it.  Kept where a global is bound, as the globals themselves are. */
+extern uint64_t g_env_member_mask;
+/* The bits of the names among them other than in and not-in themselves. */
+extern uint64_t g_env_member_alias_mask;
+/* The same for the global names bound to a lambda whose body has
+ * statements before its value or whose one statement is a call (#2074),
+ * and by the next six bits of their ids: a name is one of them only when
+ * both its bits are set. */
+extern uint64_t g_env_leads_mask, g_env_leads_mask2;
+/* Moved each time a global is bound to a lambda or stops being bound to one,
+ * or a name of in, not-in or apply moves: what is known of the global
+ * lambdas holds while it stays. */
+extern uint64_t g_env_lambda_gen;
+/* The global names bound to a lambda or to the apply builtin, kept the same
+ * way: a call through one may reach in or not-in (#2062). */
+extern uint64_t g_env_callee_mask;
+/* The same names by the next six bits of their ids: a name is one only
+ * when it has its bit in both. */
+extern uint64_t g_env_callee_hi_mask;
+/* g_env_member_mask | g_env_callee_mask: a head either may be. */
+extern uint64_t g_env_head_mask;
 /* Bind a local with a row-provenance flag (0 no, 1 rows, 2 unknown). */
 ray_err_t ray_env_set_local_rows(int64_t sym_id, ray_t* val, uint8_t rows);
 /* Provenance flag of the binding `sym_id` resolves to, or -1 if unbound. */
@@ -207,6 +335,20 @@ ray_t*    ray_env_resolve_compiled(int64_t sym_id, uint8_t* rows);
 typedef struct { int64_t sym; uint64_t fe, ge; ray_t* val; uint8_t rows; } ray_resolve_cache_t;
 extern _Thread_local uint64_t g_frame_epoch;
 extern _Atomic uint64_t g_global_epoch;
+/* Moves when a global that held a builtin (or a dictionary that may hold
+ * one) is rebound or deleted: a compiled call site that loads the builtin
+ * its name held when the body compiled (OP_LOADB) checks the name again. */
+extern _Atomic uint64_t g_builtin_epoch;
+/* The global `sym_id` names, dotted names walked through the global's
+ * dictionaries, scope frames passed by; borrowed, NULL when none. */
+ray_t*    ray_env_global_path(int64_t sym_id);
+/* ray_env_set_local_rows for a `let` (a times index, a query local): in a
+ * scope frame the name is also one the frame hides, so until the frame is
+ * popped compiled call sites naming it resolve it on every run (#2038). */
+ray_err_t ray_env_let_local_rows(int64_t sym_id, ray_t* val, uint8_t rows);
+/* Whether a `let` in a frame still on a stack may bind `sym` (a dotted
+ * name by its first segment): false only when none does. */
+bool      ray_env_shadowed(int64_t sym);
 extern _Thread_local ray_resolve_cache_t g_resolve_cache[1 << RAY_RESOLVE_CACHE_BITS];
 static inline uint32_t ray_resolve_cache_slot(int64_t sym_id) {
     return (uint32_t)(((uint64_t)sym_id * UINT64_C(0x9E3779B97F4A7C15)) >> (64 - RAY_RESOLVE_CACHE_BITS));
@@ -216,6 +358,13 @@ static inline uint32_t ray_resolve_cache_slot(int64_t sym_id) {
 ray_t*    ray_env_get_compiled(int64_t sym_id);
 /* Mark the top scope frame as a compiled frame's `eval`/`resolve` window. */
 void      ray_env_mark_eval_window(void);
+/* A narrow window (#2757): link the window just bound to every slot's
+ * name; bind the names such windows left out, before a builtin reaches a
+ * binding by a name it is given at run time. */
+void      ray_env_window_link(const int64_t* full);
+void      ray_env_widen_windows(void);
+bool      ray_env_narrow_window_open(void);
+ray_t*    ray_env_capture_narrow(ray_t* closure, ray_t** caprows);
 ray_err_t ray_env_push_query_scope(void);
 void ray_env_pop_scope(void);
 /* Run code in isolation from the frames now on the stack: until the
@@ -227,6 +376,13 @@ int32_t   ray_env_scope_depth(void);
 /* True when a query scope frame sits at index >= depth: a nested query has
  * bound its own columns since the frame that was at depth-1 was pushed. */
 bool      ray_env_query_scope_above(int32_t depth);
+/* The value bound to a name in the frame at depth d itself, borrowed. */
+ray_t*    ray_env_frame_value(int32_t d, int64_t sym_id);
+/* Whether the frame at depth d itself binds a name to a value that is no
+ * query's column: not a capture of a column of the source table, nor one
+ * a helper's call frame binds as it is read.  A captured alias or local
+ * of the query is bound. */
+bool      ray_env_frame_binds_local(int32_t d, int64_t sym_id);
 ray_err_t ray_env_set_local(int64_t sym_id, ray_t* val);
 ray_t*    ray_env_get_lexical_local(int64_t sym_id);
 /* A read of the lazy handle `lazy` a lookup found bound to `sym_id`: forced
@@ -238,12 +394,17 @@ ray_t*    ray_env_read_bound(int64_t sym_id, ray_t* lazy);
  * passed by (see ray_scope_frame_t.eval_window). */
 ray_t*    ray_env_get_lexical_local_callee(int64_t sym_id);
 bool      ray_env_has_lexical_local(int64_t sym_id);
+bool      ray_env_any_lexical_local(void);
+bool      ray_env_frames_bind_any(const int64_t* syms, int n);
 int32_t   ray_env_lexical_scope_depth(int64_t sym_id);
 ray_err_t ray_env_set_query_local(int64_t sym_id, ray_t* val);
 ray_t*    ray_env_capture_locals(void);
 /* The same, also returning the captures' row flags (RAY_U8, owned, NULL
  * when none is set) and the serial of the innermost query frame (0 if
  * none): the flags are meaningful only under that frame. */
+/* A capture flag's bit for a query's column (its row flag is 1 besides):
+ * read as row provenance, the flag is taken without it. */
+#define RAY_CAP_COLUMN 0x80
 ray_t*    ray_env_capture_locals_rows(ray_t** flags, uint32_t* serial);
 ray_err_t ray_env_push_capture(ray_t* capture, ray_t* flags, uint32_t serial);
 /* Serial of the innermost query frame, 0 outside queries. */
@@ -257,9 +418,38 @@ uint32_t  ray_env_query_serial(void);
  * are private compiler slots: skip them in bind/sync without compacting
  * the slot-indexed symbol array.
  * sync: write the frame's (possibly let-updated) values back into the
- * slots, then pop the frame. */
+ * slots, then pop the frame; NULL, or the error (owned) when the names a
+ * window bound could not be kept (out of memory, the scope depth). */
 ray_err_t ray_env_scope_bind(const int64_t* syms, int32_t n, ray_t** slots,
                              uint8_t* rows, ray_t* self_obj);
-void      ray_env_scope_sync(const int64_t* syms, int32_t n, ray_t** slots);
+ray_t*    ray_env_scope_sync(const int64_t* syms, int32_t n, ray_t** slots);
+/* Pop the scope frames of the compiled frame at `slots` that a `return`
+ * run by the tree walker ends, down to `base`, keeping its callers' spill
+ * frames. */
+void      ray_env_unwind_return(ray_t** slots, int32_t base);
+
+/* In a window's syms: the private slot of each open scope that holds the
+ * frame a `let` in a window binds into when no slot of the scope can hold
+ * the binding (#2081), RAY_WINDOW_SPILL for a `do`'s, RAY_WINDOW_SPILL_FN
+ * for the compiled function's.  The sync moves into the innermost one's,
+ * the last so marked, a name with no slot, and, when that is a `do`'s, a
+ * name whose slots are all outside the `do`: the binding is the `do`'s
+ * and the outer slot keeps its value.  Code after the window reads the
+ * name there (OP_LOADENVC, ray_env_spill_get), a later window's bind
+ * leaves it to that frame, and a closure made in a window captures it;
+ * ray_env_spill_end pops the frame when the scope ends. */
+#define RAY_WINDOW_SPILL    INT64_MIN
+#define RAY_WINDOW_SPILL_FN (INT64_MIN + 1)
+#define RAY_WINDOW_IS_SPILL(s) ((s) <= RAY_WINDOW_SPILL_FN)
+/* The last of a window's syms when it holds a `do`'s spill slot, past
+ * the slots, naming the outermost such slot p: its bind then looks for
+ * those `do`s' spill frames, out of line, from p on, and a window with
+ * none pays nothing for it. */
+#define RAY_WINDOW_DO_TAG(p) (INT64_MIN + 3 + (int64_t)(p))
+void      ray_env_spill_end(ray_t** slot);
+/* The binding of `name` in the spill frame a spill slot records (`rec`):
+ * 1 with *out (retained, a lazy one forced) and *rows; 0 when the frame
+ * is gone or binds no such name; -1 with *out an owned error. */
+int       ray_env_spill_get(ray_t* rec, int64_t name, ray_t** out, uint8_t* rows);
 
 #endif /* RAY_ENV_H */

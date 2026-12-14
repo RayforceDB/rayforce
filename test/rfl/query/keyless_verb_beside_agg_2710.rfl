@@ -1,0 +1,67 @@
+;; In a select without by:, an output that holds an aggregate of the rows
+;; beside a whole-column verb, or beside a set written with list, answers as
+;; the direct call over the whole (kept) columns, as update does: not each
+;; row's cell with the aggregate folded first (#2710).
+(set TW (table [w x g] (list [1.0 2.5 3.0 0.5 1.5 2.0] [2.5 9.0 1.0 0.5 3.0 7.0] [0 0 1 1 2 2])))
+(set TK (select {from: TW where: (> x 1.0)}))
+(set TE (select {from: TW where: (> x 100.0)}))
+(set hk (fn [a] (let y a) (* 0 y)))
+(set dir (fn [T f] (f (at T 'x) (at T 'w))))
+
+;; the issue's rows
+(at (select {r: (+ (reverse x) (sum x)) from: TW}) 'r) -- [30.0 26.0 23.5 24.0 32.0 25.5]
+(at (select {r: (+ (reverse x) (sum x)) from: TW}) 'r) -- (+ (reverse (at TW 'x)) (sum (at TW 'x)))
+(at (select {r: (+ (+ (reverse x) (sum x)) (hk x)) from: TW}) 'r) -- [30.0 26.0 23.5 24.0 32.0 25.5]
+(at (select {r: (+ (reverse x) (sum x)) from: TW where: (> x 1.0)}) 'r) -- [28.5 24.5 30.5 24.0]
+(at (select {r: (+ (reverse x) (sum x)) from: TW where: (> x 1.0)}) 'r) -- (+ (reverse (at TK 'x)) (sum (at TK 'x)))
+(at (update {r: (+ (reverse x) (sum x)) from: TW}) 'r) -- [30.0 26.0 23.5 24.0 32.0 25.5]
+(at (select {r: (in x (list w (sum x))) from: TW}) 'r) -- [false false false false false false]
+(at (select {r: (in x (list w (sum x))) from: TW}) 'r) -- (in (at TW 'x) (list (at TW 'w) (sum (at TW 'x))))
+(at (select {r: (in x (list w (sum x))) a: (hk x) from: TW}) 'r) -- [false false false false false false]
+(at (select {r: (in x (list w (sum x))) from: TW where: (> x 1.0)}) 'r) -- [false false false false]
+(at (update {r: (in x (list w (sum x))) from: TW}) 'r) -- [false false false false false false]
+
+;; reverse, asc and desc with sum, avg, first and count; alone, beside a
+;; column, as another output and under where:, each the direct call
+(set fs (list (fn [x w] (+ (reverse x) (sum x))) (fn [x w] (+ (reverse x) (avg x))) (fn [x w] (+ (reverse x) (first x))) (fn [x w] (+ (reverse x) (count x))) (fn [x w] (+ (asc x) (sum x))) (fn [x w] (+ (asc x) (avg x))) (fn [x w] (+ (asc x) (first x))) (fn [x w] (+ (asc x) (count x))) (fn [x w] (+ (desc x) (sum x))) (fn [x w] (+ (desc x) (avg x))) (fn [x w] (+ (desc x) (first x))) (fn [x w] (+ (desc x) (count x))) (fn [x w] (in x (list w (sum x)))) (fn [x w] (in x (list w (avg x)))) (fn [x w] (in x (list w (first x)))) (fn [x w] (in x (list w (count x))))))
+(set keyless (list (at (select {r: (+ (reverse x) (sum x)) from: TW}) 'r) (at (select {r: (+ (reverse x) (avg x)) from: TW}) 'r) (at (select {r: (+ (reverse x) (first x)) from: TW}) 'r) (at (select {r: (+ (reverse x) (count x)) from: TW}) 'r) (at (select {r: (+ (asc x) (sum x)) from: TW}) 'r) (at (select {r: (+ (asc x) (avg x)) from: TW}) 'r) (at (select {r: (+ (asc x) (first x)) from: TW}) 'r) (at (select {r: (+ (asc x) (count x)) from: TW}) 'r) (at (select {r: (+ (desc x) (sum x)) from: TW}) 'r) (at (select {r: (+ (desc x) (avg x)) from: TW}) 'r) (at (select {r: (+ (desc x) (first x)) from: TW}) 'r) (at (select {r: (+ (desc x) (count x)) from: TW}) 'r) (at (select {r: (in x (list w (sum x))) from: TW}) 'r) (at (select {r: (in x (list w (avg x))) from: TW}) 'r) (at (select {r: (in x (list w (first x))) from: TW}) 'r) (at (select {r: (in x (list w (count x))) from: TW}) 'r)))
+keyless -- (map (fn [f] (dir TW f)) fs)
+(set beside (list (at (select {r: (+ (reverse x) (sum x)) b: x from: TW}) 'r) (at (select {r: (+ (asc x) (avg x)) b: x from: TW}) 'r) (at (select {r: (+ (desc x) (first x)) b: x from: TW}) 'r) (at (select {r: (in x (list w (count x))) b: x from: TW}) 'r)))
+beside -- (list (dir TW (at fs 0)) (dir TW (at fs 5)) (dir TW (at fs 10)) (dir TW (at fs 15)))
+(set another (list (at (select {s: (sum w) r: (+ (reverse x) (count x)) from: TW}) 'r) (at (select {s: (sum w) r: (+ (asc x) (first x)) from: TW}) 'r) (at (select {s: (sum w) r: (+ (desc x) (avg x)) from: TW}) 'r) (at (select {s: (sum w) r: (in x (list w (sum x))) from: TW}) 'r)))
+another -- (list (dir TW (at fs 3)) (dir TW (at fs 6)) (dir TW (at fs 9)) (dir TW (at fs 12)))
+(set kept (list (at (select {r: (+ (reverse x) (avg x)) from: TW where: (> x 1.0)}) 'r) (at (select {r: (+ (asc x) (count x)) from: TW where: (> x 1.0)}) 'r) (at (select {r: (+ (desc x) (sum x)) from: TW where: (> x 1.0)}) 'r) (at (select {r: (in x (list w (first x))) from: TW where: (> x 1.0)}) 'r)))
+kept -- (list (dir TK (at fs 1)) (dir TK (at fs 7)) (dir TK (at fs 8)) (dir TK (at fs 14)))
+;; update and update where: as before
+(at (update {r: (+ (desc x) (avg x)) from: TW}) 'r) -- (dir TW (at fs 9))
+(at (update {r: (+ (reverse x) (sum x)) from: TW where: (> x 1.0)}) 'r) -- [28.5 24.5 0Nf 0Nf 30.5 24.0]
+;; over no rows: an empty column, as before
+(count (at (select {r: (+ (reverse x) (sum x)) from: TW where: (> x 100.0)}) 'r)) -- 0
+(count (at (select {r: (in x (list w (sum x))) from: TW where: (> x 100.0)}) 'r)) -- 0
+;; under by:, each group's rows, as before
+(at (select {r: (+ (reverse x) (sum x)) from: TW by: g}) 'r) -- (list [20.5 14.0] [2.0 2.5] [17.0 13.0])
+
+;; the same shape on other operands: a verb of another column, an aggregate
+;; of another column, not-in, the verb inside the aggregate too
+(at (select {r: (+ (reverse w) (count x)) from: TW}) 'r) -- (+ (reverse (at TW 'w)) (count (at TW 'x)))
+(at (select {r: (in x (list w (sum w))) from: TW}) 'r) -- (in (at TW 'x) (list (at TW 'w) (sum (at TW 'w))))
+(at (select {r: (not-in x (list w (sum x))) from: TW}) 'r) -- (not-in (at TW 'x) (list (at TW 'w) (sum (at TW 'x))))
+(at (select {r: (+ (reverse x) (sum (reverse x))) from: TW where: (> x 1.0)}) 'r) -- (+ (reverse (at TK 'x)) (sum (reverse (at TK 'x))))
+;; unchanged: a row column beside an aggregate, an aggregate of a verb, a
+;; verb's one value beside an aggregate
+(at (select {r: (+ x (sum x)) from: TW}) 'r) -- [25.5 32.0 24.0 23.5 26.0 30.0]
+(at (select {r: (sum (reverse x)) from: TW}) 'r) -- [23.0]
+(at (select {r: (+ (first (reverse x)) (sum x)) from: TW}) 'r) -- [30.0]
+
+;; a name the output reads: an earlier output, a let, a parameter and a
+;; global sharing it with the column
+(at (select {x: (* 2 x) r: (+ (reverse x) (sum x)) from: TW}) 'r) -- [60.0 52.0 47.0 48.0 64.0 51.0]
+(at (select {s: (sum x) r: (+ (reverse x) (+ s (sum x))) from: TW}) 'r) -- [53.0 49.0 46.5 47.0 55.0 48.5]
+(do (let x [10.0 20.0 30.0 40.0 50.0 60.0]) (at (select {r: (+ (reverse x) (sum x)) from: TW}) 'r)) -- [270.0 260.0 250.0 240.0 230.0 220.0]
+((fn [x] (at (select {r: (+ (reverse x) (sum x)) from: TW}) 'r)) [10.0 20.0 30.0 40.0 50.0 60.0]) -- [270.0 260.0 250.0 240.0 230.0 220.0]
+((fn [v] (at (select {r: (+ (reverse v) (sum x)) from: TW}) 'r)) [1.0 2.0 3.0 4.0 5.0 6.0]) -- [29.0 28.0 27.0 26.0 25.0 24.0]
+(set x [10.0 20.0 30.0 40.0 50.0 60.0])
+(at (select {r: (+ (reverse x) (sum x)) from: TW}) 'r) -- [30.0 26.0 23.5 24.0 32.0 25.5]
+(at (select {r: (+ (reverse x) (sum x)) from: TW}) 'r) -- (at (update {r: (+ (reverse x) (sum x)) from: TW}) 'r)
+(set v [10.0 20.0 30.0 40.0 50.0 60.0])
+(at (select {r: (+ (reverse v) (sum x)) from: TW}) 'r) -- [83.0 73.0 63.0 53.0 43.0 33.0]

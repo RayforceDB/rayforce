@@ -1,0 +1,54 @@
+;; A whole enlist of aggregates as a select's only output is one value, the
+;; value the call gives outside a query, on every spelling: written alone,
+;; through a name bound to enlist, in a helper with one parameter or none,
+;; or in a lambda written in place (#2166).  enlist is told by its function
+;; object, not its name.  Beside a row output, under by: and in update it is
+;; that value on every row, as before.
+(set T (table [i y] (list [3 1 4 1] ['p 'q 'p 'q])))
+(set en enlist)
+(set h1 (fn [w] (enlist (count i))))
+(set h0 (fn [] (enlist (count i))))
+(enlist (count (at T 'i))) -- [4]
+(at (select {r: (enlist (count i)) from: T}) 'r) -- [4]
+(at (select {r: (en (count i)) from: T}) 'r) -- [4]
+(at (select {r: ((fn [x] (enlist (count x))) i) from: T}) 'r) -- [4]
+(at (select {r: (h1 0) from: T}) 'r) -- [4]
+(at (select {r: (h0) from: T}) 'r) -- [4]
+(count (select {r: (h1 0) from: T})) -- 1
+(count (select {r: ((fn [x] (enlist (count x))) i) from: T})) -- 1
+;; under where:, the kept rows; over no kept row, the count of none
+(at (select {r: (h1 0) from: T where: (> i 1)}) 'r) -- [2]
+(at (select {r: ((fn [x] (enlist (count x))) i) from: T where: (> i 1)}) 'r) -- [2]
+(at (select {r: (h0) from: T where: (> i 9)}) 'r) -- [0]
+(at (select {r: ((fn [x] (enlist (count x))) i) from: T where: (> i 9)}) 'r) -- (at (select {r: (enlist (count i)) from: T where: (> i 9)}) 'r)
+;; other aggregates
+(set hs (fn [w] (enlist (sum i))))
+(set hf (fn [] (enlist (first i))))
+(at (select {r: (hs 0) from: T}) 'r) -- [9]
+(at (select {r: (hf) from: T}) 'r) -- [3]
+(at (select {r: (hf) from: T where: (> i 9)}) 'r) -- (at (select {r: (enlist (first i)) from: T where: (> i 9)}) 'r)
+;; beside an output of one value, one value too, and the select one row,
+;; as written alone (it was one value per row)
+(at (select {r: (h1 0) q: (count i) from: T}) 'r) -- [4]
+(count (select {r: (h1 0) q: (count i) from: T})) -- 1
+(at (select {r: ((fn [x] (enlist (sum x))) i) q: (count i) from: T}) 'r) -- [9]
+(at (select {r: (h0) q: (count i) from: T}) 'r) -- (at (select {r: (enlist (count i)) q: (count i) from: T}) 'r)
+(at (select {r: (enlist (count i)) q: (count i) from: T}) 'r) -- [4]
+;; beside a row output, under by: and in update: on every row, as before
+(at (select {a: i r: (h1 0) from: T}) 'r) -- [4 4 4 4]
+(at (select {a: i r: (enlist (count i)) from: T}) 'r) -- [4 4 4 4]
+(at (select {r: (h1 0) from: T by: y}) 'r) -- (list [2] [2])
+(at (update {r: (h0) from: T}) 'r) -- [4 4 4 4]
+(at (update {r: ((fn [x] (enlist (count x))) i) from: T}) 'r) -- [4 4 4 4]
+;; an enlist of a column is one value per row, on every spelling
+(at (select {r: ((fn [x] (enlist x)) i) from: T}) 'r) -- (list [3] [1] [4] [1])
+(at (select {r: (enlist i) from: T}) 'r) -- (list [3] [1] [4] [1])
+;; a constant's enlist is a constant on every row, through a name bound to
+;; enlist too (it was [5] alone and the length error beside a row output)
+(at (select {r: (enlist 5) from: T}) 'r) -- [5 5 5 5]
+(at (select {r: (en 5) from: T}) 'r) -- [5 5 5 5]
+(at (select {a: i r: (en 5) from: T}) 'r) -- [5 5 5 5]
+(at (select {r: (en 5) from: T where: (> i 1)}) 'r) -- (at (select {r: (enlist 5) from: T where: (> i 1)}) 'r)
+;; a local bound to enlist is enlist; one bound to list is list
+((fn [enlist] (at (select {r: (enlist 5) from: T}) 'r)) enlist) -- [5 5 5 5]
+((fn [enlist] (at (select {r: (enlist 5) from: T}) 'r)) list) -- (list [5] [5] [5] [5])

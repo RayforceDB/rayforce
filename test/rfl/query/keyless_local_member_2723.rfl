@@ -1,0 +1,50 @@
+;; In a keyless select, under where:, beside a column and in an update, in
+;; and not-in through a let or a parameter that holds the builtin answer as
+;; the own name: an atom's membership in a column is one value over the
+;; kept rows (#2008), and a vector written on the tested side is the direct
+;; call, where the local was read row by row (#2723).
+(set T (table [g x w] (list [1 1 1 2 2 2] [1 2 3 1 2 3] [1 1 1 3 3 3])))
+(at (select {o: (in 1 w) from: T}) 'o) -- [true true true true true true]
+(do (let L in) (at (select {o: (L 1 w) from: T}) 'o)) -- [true true true true true true]
+((fn [L] (at (select {o: (L 1 w) from: T}) 'o)) not-in) -- [false false false false false false]
+(do (let L in) (at (select {o: (sum (L 1 w)) from: T}) 'o)) -- [6]
+(do (let L in) (at (select {o: (L 1 w) from: T where: (> x 1)}) 'o)) -- [true true true true]
+(do (let L in) (at (select {o: (L 1 w) v: x from: T}) 'o)) -- [true true true true true true]
+(do (let L in) (at (select {o: (L [1 3] w) from: T}) 'o)) -- [true true]
+(do (let L not-in) (at (select {o: (L [1 3] w) from: T}) 'o)) -- [false false]
+(do (let L in) (at (update {o: (L 1 w) from: T}) 'o)) -- [true true true true true true]
+(do (let in not-in) (at (select {o: (in 1 w) from: T}) 'o)) -- [false false false false false false]
+;; an update with where: reads the kept rows through the local, as the own
+;; name does; a plain update reads the whole column, as the own name does
+(set TW (table [w x s] (list [1 2 3 1 2 3] [3 1 4 1 5 9] ['a 'b 'a 'c 'b 'a])))
+(at (update {r: (in 'c s) from: TW where: (> w 1)}) 'r) -- [false false false false false false]
+(do (let L in) (at (update {r: (L 'c s) from: TW where: (> w 1)}) 'r)) -- [false false false false false false]
+((fn [P] (at (update {r: (P 3 x) from: TW where: (> w 1)}) 'r)) in) -- [false false false false false false]
+((fn [P] (at (update {r: (P 3 x) from: TW where: (> w 1)}) 'r)) not-in) -- (at (update {r: (not-in 3 x) from: TW where: (> w 1)}) 'r)
+(do (let L in) (at (update {r: (L 'c s) from: TW}) 'r)) -- [true true true true true true]
+;; with an effect in the query the local answers as the own name too
+(set zz 0)
+(do (let L in) (at (select {o: (L 1 w) e: (set zz 1) from: T}) 'o)) -- (at (select {o: (in 1 w) e: (set zz 1) from: T}) 'o)
+;; without by:, a local named like a column is what it holds and the query
+;; answers as over a table without that column (#2072)
+(set TF (table [g x w L] (list [1 1 1 2 2 2] [1 2 3 1 2 3] [1 1 1 3 3 3] [7 8 9 7 8 9])))
+(do (let L in) (at (select {o: (L 1 w) from: TF}) 'o)) -- [true true true true true true]
+;; where the query cannot write the local as in (a column named in, a let
+;; of in inside the query, the global in rebound), an atom's membership is
+;; still one value, as through a global alias; a vector on the tested side
+;; is then read row by row, as on dev
+(set TI (table [g x w in] (list [1 1 1 2 2 2] [1 2 3 1 2 3] [1 1 1 3 3 3] [7 8 9 7 8 9])))
+(do (let L in) (at (select {o: (L 1 w) from: TI}) 'o)) -- [true true true true true true]
+(do (let L in) (at (select {o: (L [1 3] w) from: TI}) 'o)) -- (list [true false] [true false] [true false] [false true] [false true] [false true])
+(do (let L in) (at (select {o: (do (let in +) (L 1 w)) from: T}) 'o)) -- [true true true true true true]
+(do (let L in) (at (select {o: (L 1 w) p: (do (let in +) 0) from: T}) 'o)) -- [true true true true true true]
+;; a let inside the output's do is hoisted into the frame, where L is read
+;; as the builtin it holds: the vector tested is the own name's call (#2737)
+(do (let L in) (at (select {o: (do (let in +) (L [1 3] w)) from: T}) 'o)) -- [true true]
+(set IN0 in)
+(set in (fn [a b] 99))
+(do (let L IN0) (at (select {o: (L 1 w) from: T}) 'o)) -- [true true true true true true]
+(at (select {o: (IN0 1 w) from: T}) 'o) -- [true true true true true true]
+(do (let L IN0) (at (select {o: (L [1 3] w) from: T}) 'o)) -- (list [true false] [true false] [true false] [false true] [false true] [false true])
+(set in IN0)
+(at (select {o: (in 1 w) from: T}) 'o) -- [true true true true true true]

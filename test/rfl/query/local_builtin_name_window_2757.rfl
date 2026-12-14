@@ -1,0 +1,104 @@
+;; in a compiled function, a local named like a builtin a helper's body
+;; calls, which the query's text does not name, is not in the query's
+;; window: the helper through a parameter or a let answers as its own name,
+;; written in place, its statements run once (#2757)
+(set t (table [v g] (list [1 2 3 4 5 6] [0 1 0 1 0 1])))
+(set n 0)
+(set hc (fn [x] 1 (concat x 9)))
+(set hs (fn [x] (set n (+ n 1)) (+ x 1)))
+(set hr (fn [x] 0 (reverse x)))
+((fn [concat] (at (select {r: (hc v) from: t}) 'r)) (fn [a b] 77)) -- [1 2 3 4 5 6 9]
+((fn [concat L] (at (select {r: (L v) from: t}) 'r)) (fn [a b] 77) hc) -- [1 2 3 4 5 6 9]
+((fn [concat] (let L hc) (at (select {r: (L v) from: t}) 'r)) (fn [a b] 77)) -- [1 2 3 4 5 6 9]
+((fn [L] (let concat (fn [a b] 77)) (at (select {r: (L v) from: t}) 'r)) hc) -- [1 2 3 4 5 6 9]
+((fn [+ L] (do (set n 0) (at (select {r: (L v) from: t}) 'r) n)) (fn [a b] 77) hs) -- 1
+((fn [set L] (do (set n 0) (at (update {r: (L v) from: t}) 'r))) (fn [a b] 77) hs) -- [2 3 4 5 6 7]
+((fn [reverse L] (at (select {r: (L v) from: t by: g}) 'r)) (fn [a] 77) hr) -- (list [5 3 1] [6 4 2])
+((fn [reverse L] (at (select {r: ((fn [y] (L y)) v) from: t}) 'r)) (fn [a] 77) hr) -- [6 5 4 3 2 1]
+;; a local the query's text names is that local
+((fn [concat L] (at (select {r: (concat (L v) 0) from: t}) 'r)) (fn [a b] 77) (fn [x] (* x 2))) -- [77 77 77 77 77 77]
+((fn [sum L] (select {r: (L v) s: (sum v) from: t})) (fn [a b] 77) hc) !- arity
+;; a mutation through a computed name still reaches an unnamed local
+((fn [v go] (do (and go (alter (as 'SYM "v") concat [3])) (count v))) [1 2] true) -- 3
+(set A2757 alter)
+((fn [v go] (do (and go (A2757 (as 'SYM "v") concat [3])) (count v))) [1 2] true) -- 3
+((fn [v go] (do (and go (insert (as 'SYM "v") 3)) (count v))) [1 2] true) -- 3
+((fn [v] (and true (> (eval (parse "(count v)")) 2))) [1 2 3]) -- true
+(set R2757 0)
+;; a call through a symbol computed at run time calls the local it names
+((fn [f w] (do (and w (do (set R2757 ((as 'SYM "f") 1 2)) true)) R2757)) + true) -- 3
+;; an update whose from: is a computed name finds the local it names
+((fn [tt w] (do (and w (do (set R2757 (update {b: 1 from: (as 'SYM "tt")})) true)) R2757)) (table [a] (list [1 2])) true) -- 'tt
+;; resolve and a dotted name built at run time read it too
+((fn [v w] (do (and w (do (set R2757 (resolve (as 'SYM "v"))) true)) R2757)) [1 2] true) -- [1 2]
+((fn [d w] (do (and w (do (set R2757 (as 'SYM "d.a")) true)) R2757)) {a: 5} true) -- 'd.a
+;; in an interpreted frame the local still wins for the helper's free name
+(do (let concat (fn [a b] 77)) (let L hc) (count (at (select {r: (L v) from: t}) 'r))) -- (do (let concat (fn [a b] 77)) (count (at (select {r: (hc v) from: t}) 'r)))
+;; eval and resolve through an alias read the whole frame, as by their own
+;; names, with a global of the local's name present: a global, a parameter,
+;; a let, a dotted name, a late-bound global, map, a lambda in the form and
+;; a select
+(set v [9 9 9 9 9])
+(set E2757 eval)
+(set RS2757 resolve)
+(set ns2757 {e: eval})
+(set tq2757 (table [a] (list [1 2 3])))
+((fn [v w] (do (set R2757 0) (and w (do (set R2757 (E2757 (parse "(count v)"))) true)) R2757)) [1 2 3] true) -- 3
+((fn [v w] (do (set R2757 0) (and w (do (set R2757 (RS2757 (as 'SYM "v"))) true)) R2757)) [1 2 3] true) -- [1 2 3]
+((fn [v w EE] (do (set R2757 0) (and w (do (set R2757 (EE (parse "(count v)"))) true)) R2757)) [1 2 3] true eval) -- 3
+((fn [v w RR] (do (set R2757 0) (and w (do (set R2757 (RR (as 'SYM "v"))) true)) R2757)) [1 2 3] true resolve) -- [1 2 3]
+((fn [v w] (let K eval) (do (set R2757 0) (and w (do (set R2757 (K (parse "(count v)"))) true)) R2757)) [1 2 3] true) -- 3
+((fn [v w] (do (set R2757 0) (and w (do (set R2757 (ns2757.e (parse "(count v)"))) true)) R2757)) [1 2 3] true) -- 3
+((fn [v w] (do (set R2757 0) (and w (do (set R2757 (map E2757 (list (parse "(count v)")))) true)) R2757)) [1 2 3] true) -- [3]
+((fn [v w] (do (set R2757 0) (and w (do (set R2757 ((fn [q] (E2757 (parse "(count v)"))) 0)) true)) R2757)) [1 2 3] true) -- 3
+((fn [v w] (at (select {r: (+ a (E2757 (parse "(count v)"))) from: tq2757 where: w}) 'r)) [1 2 3] true) -- [4 5 6]
+(set late2757 (fn [v w] (do (set R2757 0) (and w (do (set R2757 (G2757 (parse "(count v)"))) true)) R2757)))
+(set G2757 eval)
+(late2757 [1 2 3] true) -- 3
+(set late2757r (fn [v w] (do (set R2757 0) (and w (do (set R2757 (H2757 (as 'SYM "v"))) true)) R2757)))
+(set H2757 resolve)
+(late2757r [1 2 3] true) -- [1 2 3]
+;; a global rebound to eval or resolve by a lambda the form calls, before
+;; the call through it in the same form: every local, as dev
+(set P2757 (parse "(count v)"))
+(set rb2757 (fn [] (set G2757 eval) true))
+(set rr2757 (fn [] (set G2757 resolve) true))
+(set st2757 (fn [x] (set R2757 x) true))
+(set G2757 neg)
+((fn [v w] (do (and w (rb2757) (st2757 (G2757 P2757))) R2757)) [1 2 3] true) -- 3
+(set G2757 neg)
+((fn [v w] (at (select {z: (rb2757) r: (+ a (G2757 P2757)) from: tq2757 where: w}) 'r)) [1 2 3] true) -- [4 5 6]
+(set G2757 neg)
+((fn [v w] (do (and w (rr2757) (st2757 (G2757 (as 'SYM "v")))) R2757)) [1 2 3] true) -- [1 2 3]
+;; a lambda made in the form whose body reads names given at run time
+;; captures every local
+((fn [v w] (do (and w (st2757 (map (fn [s] (alter s concat [4])) (enlist (as 'SYM "v"))))) (count v))) [1 2 3] true) -- 3
+;; after eval in one form, a query in the next answers as the own name
+((fn [concat L w] (do (and w (st2757 (eval (parse "1")))) (at (select {r: (L a) from: tq2757}) 'r))) (fn [a b] 77) (fn [x] 1 (concat x 9)) true) -- [1 2 3 9]
+;; a linked column read inside a form reads its target table by name as a
+;; plain statement does: the global, beside a local of that name the form
+;; does not name (dev read the local there, as its window bound every local)
+(set dim2757 (table [id age] (list [100 200 300] [1 2 3])))
+(set lk2757 (fn [dim2757 w] (let lk (.col.link 'dim2757 [2 0 1])) (do (set R2757 0) (and w (st2757 lk.age)) R2757)))
+(lk2757 (table [id age] (list [7 8 9] [70 80 90])) true) -- [3 1 2]
+((fn [dim2757] (let lk (.col.link 'dim2757 [2 0 1])) (at (select {r: (+ a lk.age) from: tq2757}) 'r)) (table [id age] (list [7 8 9] [70 80 90]))) -- [4 3 5]
+((fn [dim2757] (let lk (.col.link 'dim2757 [2 0 1])) lk.age) (table [id age] (list [7 8 9] [70 80 90]))) -- [3 1 2]
+;; a lambda made in a query captures every local it can see, those the
+;; narrow window leaves unbound included: a parameter or a let holding eval
+;; or resolve, called in it, reads the local on every row and route
+(set A2757 99)
+(set PA2757 (parse "A2757"))
+(set t52757 (table [a] (list [1 2 3 4 5])))
+((fn [A2757 K] (at (select {r: ((fn [y] (K PA2757)) a) from: t52757}) 'r)) 5 eval) -- [5 5 5 5 5]
+((fn [A2757 K] (at (select {r: ((fn [y] (K PA2757)) a) from: t52757 by: a}) 'r)) 5 eval) -- [5 5 5 5 5]
+((fn [A2757 K] (at (update {r: ((fn [y] (K PA2757)) a) from: t52757}) 'r)) 5 eval) -- [5 5 5 5 5]
+((fn [A2757] (let K eval) (at (select {r: ((fn [y] (K PA2757)) a) from: t52757}) 'r)) 5) -- [5 5 5 5 5]
+((fn [A2757 K] (at (select {r: ((fn [y] (K PA2757)) a) from: t52757 where: (> a 2)}) 'r)) 5 eval) -- [5 5 5]
+((fn [A2757 K] (at (select {r: ((fn [y] (K (as 'SYM "A2757"))) a) from: t52757}) 'r)) 5 resolve) -- [5 5 5 5 5]
+;; past 64 locals too: every local the narrow window leaves unbound is
+;; captured, none dropped for want of room
+(set z692757 -1)
+(set PZ2757 (parse "z692757"))
+((fn [A2757 K] (let z02757 0) (let z12757 1) (let z22757 2) (let z32757 3) (let z42757 4) (let z52757 5) (let z62757 6) (let z72757 7) (let z82757 8) (let z92757 9) (let z102757 10) (let z112757 11) (let z122757 12) (let z132757 13) (let z142757 14) (let z152757 15) (let z162757 16) (let z172757 17) (let z182757 18) (let z192757 19) (let z202757 20) (let z212757 21) (let z222757 22) (let z232757 23) (let z242757 24) (let z252757 25) (let z262757 26) (let z272757 27) (let z282757 28) (let z292757 29) (let z302757 30) (let z312757 31) (let z322757 32) (let z332757 33) (let z342757 34) (let z352757 35) (let z362757 36) (let z372757 37) (let z382757 38) (let z392757 39) (let z402757 40) (let z412757 41) (let z422757 42) (let z432757 43) (let z442757 44) (let z452757 45) (let z462757 46) (let z472757 47) (let z482757 48) (let z492757 49) (let z502757 50) (let z512757 51) (let z522757 52) (let z532757 53) (let z542757 54) (let z552757 55) (let z562757 56) (let z572757 57) (let z582757 58) (let z592757 59) (let z602757 60) (let z612757 61) (let z622757 62) (let z632757 63) (let z642757 64) (let z652757 65) (let z662757 66) (let z672757 67) (let z682757 68) (let z692757 69) (at (select {r: ((fn [y] (K PZ2757)) a) from: t52757}) 'r)) 5 eval) -- [69 69 69 69 69]
+((fn [A2757 K] (let z02757 0) (let z12757 1) (let z22757 2) (let z32757 3) (let z42757 4) (let z52757 5) (let z62757 6) (let z72757 7) (let z82757 8) (let z92757 9) (let z102757 10) (let z112757 11) (let z122757 12) (let z132757 13) (let z142757 14) (let z152757 15) (let z162757 16) (let z172757 17) (let z182757 18) (let z192757 19) (let z202757 20) (let z212757 21) (let z222757 22) (let z232757 23) (let z242757 24) (let z252757 25) (let z262757 26) (let z272757 27) (let z282757 28) (let z292757 29) (let z302757 30) (let z312757 31) (let z322757 32) (let z332757 33) (let z342757 34) (let z352757 35) (let z362757 36) (let z372757 37) (let z382757 38) (let z392757 39) (let z402757 40) (let z412757 41) (let z422757 42) (let z432757 43) (let z442757 44) (let z452757 45) (let z462757 46) (let z472757 47) (let z482757 48) (let z492757 49) (let z502757 50) (let z512757 51) (let z522757 52) (let z532757 53) (let z542757 54) (let z552757 55) (let z562757 56) (let z572757 57) (let z582757 58) (let z592757 59) (let z602757 60) (let z612757 61) (let z622757 62) (let z632757 63) (let z642757 64) (let z652757 65) (let z662757 66) (let z672757 67) (let z682757 68) (let z692757 69) (at (update {r: ((fn [y] (K PZ2757)) a) from: t52757}) 'r)) 5 eval) -- [69 69 69 69 69]
+((fn [A2757 K] (let z02757 0) (let z12757 1) (let z22757 2) (let z32757 3) (let z42757 4) (let z52757 5) (let z62757 6) (let z72757 7) (let z82757 8) (let z92757 9) (let z102757 10) (let z112757 11) (let z122757 12) (let z132757 13) (let z142757 14) (let z152757 15) (let z162757 16) (let z172757 17) (let z182757 18) (let z192757 19) (let z202757 20) (let z212757 21) (let z222757 22) (let z232757 23) (let z242757 24) (let z252757 25) (let z262757 26) (let z272757 27) (let z282757 28) (let z292757 29) (let z302757 30) (let z312757 31) (let z322757 32) (let z332757 33) (let z342757 34) (let z352757 35) (let z362757 36) (let z372757 37) (let z382757 38) (let z392757 39) (let z402757 40) (let z412757 41) (let z422757 42) (let z432757 43) (let z442757 44) (let z452757 45) (let z462757 46) (let z472757 47) (let z482757 48) (let z492757 49) (let z502757 50) (let z512757 51) (let z522757 52) (let z532757 53) (let z542757 54) (let z552757 55) (let z562757 56) (let z572757 57) (let z582757 58) (let z592757 59) (let z602757 60) (let z612757 61) (let z622757 62) (let z632757 63) (let z642757 64) (let z652757 65) (let z662757 66) (let z672757 67) (let z682757 68) (let z692757 69) (at (select {r: ((fn [y] (K PA2757)) a) from: t52757 by: a}) 'r)) 5 eval) -- [5 5 5 5 5]

@@ -1,0 +1,116 @@
+;; In an update under where:, first and last of a one-value if whose test
+;; reads no column and whose taken arm has an effect before a written
+;; vector (a literal, or a name holding one) read the vector at the rows
+;; where: keeps, as the same if without the effect and as under a test on
+;; an aggregate (#2515, #2561); the effect runs once (#2571).
+(set t (table [v k] (list [1 2 3 4] [1 2 1 2])))
+(set G [3 5 6 7])
+(set Z 1)
+(set n 0)
+;; the issue's forms
+(at (update {r: (first (if true (do (set n (+ n 1)) [3 5 6 7]) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+n -- 1
+(at (update {r: (first (if false 0 (do (set n (+ n 1)) G))) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+n -- 2
+;; as the same if without the effect
+(at (update {r: (first (if true [3 5 6 7] 0)) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+;; last, and a where: keeping the middle rows
+(at (update {r: (last (if true (do (set n (+ n 1)) [3 5 6 7]) 0)) from: t where: (< v 4)}) 'r) -- [6 6 6 0Nl]
+(at (update {r: (last (if true (do (set n (+ n 1)) G) 0)) from: t where: (in v [2 3])}) 'r) -- [0Nl 6 6 0Nl]
+n -- 4
+;; a float, a symbol and a boolean vector
+(at (update {r: (first (if true (do (set n (+ n 1)) [3.5 5.5 6.5 7.5]) 0)) from: t where: (> v 1)}) 'r) -- [0Nf 5.5 5.5 5.5]
+(at (update {r: (first (if true (do (set n (+ n 1)) ['a 'b 'c 'd]) 'z)) from: t where: (> v 2)}) 'r) -- (at (update {r: (first (if true ['a 'b 'c 'd] 'z)) from: t where: (> v 2)}) 'r)
+(at (update {r: (first (if true (do (set n (+ n 1)) [true false true false]) false)) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if true [true false true false] false)) from: t where: (> v 1)}) 'r)
+;; the nulls of the kept rows skipped, as a query's first and last skip them
+(at (update {r: (first (if true (do (set n (+ n 1)) [3 0N 6 0N]) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 6 6 6]
+(at (update {r: (last (if true (do (set n (+ n 1)) [3 0N 6 0N]) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 6 6 6]
+(at (update {r: (first (if true (do (set n (+ n 1)) [0N 0N 6 7]) 0)) from: t where: (< v 3)}) 'r) -- (at (update {r: (first (if true [0N 0N 6 7] 0)) from: t where: (< v 3)}) 'r)
+;; a one-arm if, a chain, a test on a global, an inner if
+(at (update {r: (first (if true (do (set n (+ n 1)) G))) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+(at (update {r: (first (if false 1 true (do (set n (+ n 1)) G) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+(at (update {r: (first (if (> Z 0) (do (set n (+ n 1)) [3 5 6 7]) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+(at (update {r: (first (if true (do (set n (+ n 1)) (if true G 0)) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+;; a test that reads no column picks the arm, the arm not taken a call;
+;; a test with no effect evaluated again, never the effect (#2571)
+(set n 0)
+(at (update {r: (first (if (> Z 0) (do (set n (+ n 1)) [3 5 6 7]) (til 4))) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if (> Z 0) [3 5 6 7] (til 4))) from: t where: (> v 1)}) 'r)
+(at (update {r: (first (if (> Z 0) (do (set n (+ n 1)) [3 5 6 7]) (til 4))) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+(at (update {r: (first (if (< Z 0) (til 4) true (do (set n (+ n 1)) G))) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if (< Z 0) (til 4) true G)) from: t where: (> v 1)}) 'r)
+(at (update {r: (first (if true (do (set n (+ n 1)) (if (> Z 0) G (til 4))) 0)) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if true (if (> Z 0) G (til 4)) 0)) from: t where: (> v 1)}) 'r)
+(at (update {r: (first (if (> Z 0) (if (> Z 5) (til 4) (do (set n (+ n 1)) G)) 0)) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if (> Z 0) (if (> Z 5) (til 4) G) 0)) from: t where: (> v 1)}) 'r)
+(at (update {r: (first (if Z (do (set n (+ n 1)) G) (til 4))) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if Z G (til 4))) from: t where: (> v 1)}) 'r)
+(at (update {r: (first (if 0 (til 4) (do (set n (+ n 1)) G))) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if 0 (til 4) G)) from: t where: (> v 1)}) 'r)
+n -- 7
+;; the arm a call takes is the call's, read whole as before
+(at (update {r: (first (if (< Z 0) (do (set n (+ n 1)) [3 5 6 7]) (til 4))) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if (< Z 0) [3 5 6 7] (til 4))) from: t where: (> v 1)}) 'r)
+n -- 7
+;; the effect sets what the test reads: the arm taken before it ran
+(set Z1 1)
+(at (update {r: (first (if (> Z1 0) (do (set Z1 -1) [3 5 6 7]) (til 4))) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+Z1 -- -1
+(set Z1 1)
+(at (update {r: (first (if true (do (set Z1 -1) (if (> Z1 0) G (til 4))) 0)) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if true (if (> Z1 0) G (til 4)) 0)) from: t where: (> v 1)}) 'r)
+;; an effect arm reached through a do of literals: as the same ifs without
+;; the do and the effect.  (The same text without the effect, a do of
+;; literals ending in an if, reads whole on dev: a separate bug.)
+(set n 0)
+(at (update {r: (first (if (> Z 0) (do 0 (if (== Z 1) (do (set n (+ n 1)) G) (til 4))) (til 4))) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if (> Z 0) (if (== Z 1) G (til 4)) (til 4))) from: t where: (> v 1)}) 'r)
+(at (update {r: (first (if true (do 0 (if (> Z 0) (do (set n (+ n 1)) G) (til 4))) 0)) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if true (if (> Z 0) G (til 4)) 0)) from: t where: (> v 1)}) 'r)
+(at (update {r: (last (if (> Z 0) (do 0 (if (== Z 1) (do (set n (+ n 1)) G) (til 4))) (til 4))) from: t where: (in v [2 3])}) 'r) -- (at (update {r: (last (if (> Z 0) (if (== Z 1) G (til 4)) (til 4))) from: t where: (in v [2 3])}) 'r)
+(at (update {r: (last (if true (do 0 (if (> Z 0) (do (set n (+ n 1)) G) (til 4))) 0)) from: t where: (in v [2 3])}) 'r) -- (at (update {r: (last (if true (if (> Z 0) G (til 4)) 0)) from: t where: (in v [2 3])}) 'r)
+(at (update {r: (first (if (> Z 0) (do 0 (if (== Z 1) (do (set n (+ n 1)) G) (til 4))) (til 4))) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+n -- 5
+;; a parameter or a local named as a column is the local, as without the effect
+((fn [k] (at (update {r: (first (if true (do (set n (+ n 1)) k) 0)) from: t where: (> v 1)}) 'r)) [30 50 60 70]) -- ((fn [k] (at (update {r: (first (if true k 0)) from: t where: (> v 1)}) 'r)) [30 50 60 70])
+((fn [k] (at (update {r: (first (if true (do (set n (+ n 1)) k) 0)) from: t where: (> v 1)}) 'r)) [30 50 60 70]) -- [0Nl 50 50 50]
+((fn [] (let k [30 50 60 70]) (at (update {r: (first (if true (do (set n (+ n 1)) k) 0)) from: t where: (> v 1)}) 'r))) -- [0Nl 50 50 50]
+(at (update {r: (first (if true (do (set n (+ n 1)) k) 0)) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if true k 0)) from: t where: (> v 1)}) 'r)
+;; a last form that is a call, a set among them, stays whole
+(at (update {r: (first (if true (do (set n (+ n 1)) (set G4 [9 8 7 6])) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 9 9 9]
+;; two effects, each once, and a global the effect sets
+(set n 0)
+(at (update {r: (first (if true (do (set n (+ n 1)) (set n (+ n 1)) G) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+n -- 2
+(set G3 0)
+(at (update {r: (first (if true (do (set G3 [3 5 6 7]) G3) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+;; a parameter, a local, a dotted name, a quoted vector
+((fn [w] (at (update {r: (first (if true (do (set n (+ n 1)) w) 0)) from: t where: (> v 1)}) 'r)) [3 5 6 7]) -- [0Nl 5 5 5]
+((fn [] (let w [3 5 6 7]) (at (update {r: (first (if true (do (set n (+ n 1)) w) 0)) from: t where: (> v 1)}) 'r))) -- [0Nl 5 5 5]
+(set d {g: [3 5 6 7]})
+(at (update {r: (first (if true (do (set n (+ n 1)) d.g) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+(at (update {r: (first (if true (do (set n (+ n 1)) (quote [3 5 6 7])) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+;; the arm not taken a call
+(at (update {r: (first (if true (do (set n (+ n 1)) [3 5 6 7]) (til 4))) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+;; into an existing column, and beside another output
+(at (update {k: (first (if true (do (set n (+ n 1)) G) 0)) from: t where: (> v 1)}) 'k) -- [1 5 5 5]
+(at (update {r: (first (if true (do (set n (+ n 1)) G) 0)) s: (+ v 1) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+;; the outputs' effects in the order they ran before
+(set lg [])
+(at (update {a: (do (set lg (concat lg 0)) 7) r: (first (if true (do (set lg (concat lg 1)) [3 5 6 7]) 0)) s: (do (set lg (concat lg 2)) (+ v 1)) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+lg -- [0 2 1]
+;; a where: keeping no row, no where:, the arm not taken: as before
+(set n 0)
+(at (update {r: (first (if true (do (set n (+ n 1)) [3 5 6 7]) 0)) from: t where: (> v 9)}) 'r) -- [0Nl 0Nl 0Nl 0Nl]
+n -- 1
+(at (update {r: (first (if true (do (set n (+ n 1)) [3 5 6 7]) 0)) from: t}) 'r) -- [3 3 3 3]
+n -- 2
+(at (update {r: (first (if false (do (set n (+ n 1)) [3 5 6 7]) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 0 0 0]
+n -- 2
+;; an update the effect runs on another table reads its own kept rows
+(set u (table [w] (list [7 8 9])))
+(set inner (fn [] (at (update {r: (first (if true (do (set n (+ n 1)) [0N 5 6]) 0)) from: u where: (> w 7)}) 'r)))
+(set R 0)
+(at (update {r: (first (if true (do (set R (inner)) [0N 5 6 7]) 0)) from: t where: (> v 1)}) 'r) -- [0Nl 5 5 5]
+R -- [0Nl 5 5]
+;; a do that keeps a let, a call or a name before its last form without
+;; the effect: as that do; a dotted name of the table's column
+(at (update {r: (first (if true (do (set n (+ n 1)) (let w [3 5 6 7]) w) 0)) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if true (do (let w [3 5 6 7]) w) 0)) from: t where: (> v 1)}) 'r)
+(at (update {r: (first (if true (do (set n (+ n 1)) (+ 1 2) G) 0)) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if true (do (+ 1 2) G) 0)) from: t where: (> v 1)}) 'r)
+(at (update {r: (first (if true (do (set n (+ n 1)) Z G) 0)) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if true (do Z G) 0)) from: t where: (> v 1)}) 'r)
+(at (update {r: (first (if true (do (set n (+ n 1)) t.v) 0)) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if true t.v 0)) from: t where: (> v 1)}) 'r)
+;; a call's value is the call's own, as without the effect
+(at (update {r: (first (if true (do (set n (+ n 1)) (til 4)) 0)) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if true (til 4) 0)) from: t where: (> v 1)}) 'r)
+(at (update {r: (first (if true (do (set n (+ n 1)) (reverse G)) 0)) from: t where: (> v 1)}) 'r) -- (at (update {r: (first (if true (reverse G) 0)) from: t where: (> v 1)}) 'r)
+;; the select reads the kept rows as before
+(at (select {r: (last (if true (do (set n (+ n 1)) [3 5 6 7]) 0)) c: v from: t where: (< v 4)}) 'r) -- [6 6 6]

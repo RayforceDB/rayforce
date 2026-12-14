@@ -1,0 +1,25 @@
+;; @requires: posix  (fixtures are written through a POSIX shell via .sys.exec)
+;; A paired aggregate of an atom's membership over a parted table raises
+;; type when rows are read, and over a where: keeping no row keeps its
+;; answer, as over the same rows in memory (#2296).  Fixtures use the
+;; rf_test_ipa2296 prefix.
+(.sys.exec "rm -rf rf_test_ipa2296") -- 0
+(set T (table [k x v] (list [a a b b a] [1 2 3 4 5] [1 2 3 1 2])))
+(.db.splayed.set "rf_test_ipa2296/2024.01.01/t/" (select {from: T where: (< x 3)}))
+(.db.splayed.set "rf_test_ipa2296/2024.01.02/t/" (select {from: T where: (>= x 3)}))
+(set P (.db.parted.get "rf_test_ipa2296/" 't))
+(set c 2)
+(set hc (fn [] 2))
+(at (select {r: (wavg (in 2 v) x) from: P where: (> x 99)}) 'r) -- [0Nf]
+(type (at (select {r: (wavg (in 2 v) x) from: P where: (> x 99)}) 'r)) -- 'F64
+(type (at (select {r: (wavg x (in c v)) from: P where: (> x 99)}) 'r)) -- 'F64
+(type (at (select {r: (cov (in (if true 2 3) v) x) from: P where: (> x 99)}) 'r)) -- 'F64
+(type (at (select {r: (pearson_corr (in ((fn [] 2)) v) x) from: P where: (> x 99)}) 'r)) -- 'F64
+(at (select {r: (wsum (in (hc) v) x) from: P where: (> x 99)}) 'r) -- [0.0]
+(type (at (select {r: (top (in 2 v) 2) from: P where: (> x 99)}) 'r)) -- 'LIST
+(identical (select {r: (wavg (in 2 v) x) from: P where: (> x 99)}) (select {r: (wavg (in 2 v) x) from: T where: (> x 99)})) -- true
+(identical (select {r: (top (in c v) 2) from: P where: (> x 99)}) (select {r: (top (in c v) 2) from: T where: (> x 99)})) -- true
+(select {r: (wavg (in 2 v) x) from: P}) !- type
+(select {r: (wavg (in 2 v) x) from: P where: (> x 3)}) !- type
+(select {r: (top (in c v) 2) from: P where: (> x 3)}) !- type
+(.sys.exec "rm -rf rf_test_ipa2296") -- 0

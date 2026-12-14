@@ -1,0 +1,49 @@
+;; An aggregate of a one-element value computed from values written in the
+;; query answers the same in a select and an update, alone and inside
+;; arithmetic (#2436).  Groups of two rows and one.
+(set T (table [k j] (list [1 1 2] [4 0 4])))
+(set V1 [4])
+
+;; an element-wise call of a written vector spreads in update as in select
+(at (select {r: (sum (* 2 [4])) from: T by: k}) 'r) -- [16 8]
+(at (update {r: (sum (* 2 [4])) from: T by: k}) 'r) -- [16 16 8]
+(at (update {r: (sum (neg [4])) from: T by: k}) 'r) -- [-8 -8 -4]
+(at (update {r: (sum (as 'F64 [4])) from: T by: k}) 'r) -- [8.0 8.0 4.0]
+(at (update {r: (sum (if true [4] [5])) from: T by: k}) 'r) -- [8 8 4]
+(at (update {r: (sum (* 2 V1)) from: T by: k}) 'r) -- [16 16 8]
+((fn [v] (at (update {r: (sum (* 2 v)) from: T by: k}) 'r)) [4]) -- [16 16 8]
+(at (update {r: (prod (* 2 [4])) from: T by: k}) 'r) -- [64 64 8]
+;; without by:, and under a where:
+(at (select {r: (sum (* 2 [4])) from: T}) 'r) -- [24]
+(at (update {r: (sum (* 2 [4])) from: T}) 'r) -- [24 24 24]
+(at (update {r: (sum (* 2 [4])) from: T where: (> j 0)}) 'r) -- [16 0Nl 16]
+;; a collection a call computes is aggregated as it stands, on both
+(at (select {r: (sum (take [4 5] 1)) from: T by: k}) 'r) -- [4 4]
+(at (update {r: (sum (take [4 5] 1)) from: T by: k}) 'r) -- [4 4 4]
+(at (update {r: (sum (* 2 (take [4 5] 1))) from: T by: k}) 'r) -- [8 8 8]
+(at (select {r: (+ 0 (sum (at [4 5] [0]))) from: T by: k}) 'r) -- [4 4]
+
+;; an atom a call computes spreads inside arithmetic as it does alone
+(at (select {r: (sum (at [4 5] 0)) from: T by: k}) 'r) -- [8 4]
+(at (select {r: (+ 0 (sum (at [4 5] 0))) from: T by: k}) 'r) -- [8 4]
+(at (select {r: (* 1 (prod (at [4 5] 0))) from: T by: k}) 'r) -- [16 4]
+(at (select {r: (+ 0 (sum (* 2 (at [4 5] 0)))) from: T by: k}) 'r) -- [16 8]
+(at (update {r: (+ 0 (sum (at [4 5] 0))) from: T by: k}) 'r) -- [8 8 4]
+
+;; a lambda written in place answers as the named helper (#2214), its
+;; body's aggregate over its parameter: 4
+(set hs (fn [x] (sum x)))
+(at (select {r: ((fn [x] (sum x)) 4) from: T by: k}) 'r) -- [4 4]
+(at (select {r: (hs 4) from: T by: k}) 'r) -- [4 4]
+
+;; a null atom a call computes spreads as the aggregate alone spreads it
+(at (select {r: (sum (at [0N 5] 0)) from: T by: k}) 'r) -- [0 0]
+(at (select {r: (+ 0 (sum (at [0N 5] 0))) from: T by: k}) 'r) -- [0 0]
+(at (select {r: (+ 0 (prod (at [0N 5] 0))) from: T by: k}) 'r) -- [0Nl 0Nl]
+;; an aggregate of an aggregate of a written value is still refused
+(try (select {r: (+ 0 (sum (sum [1 2]))) from: T by: k}) (fn [e] (at e 'code))) -- 'domain
+;; past 64 such aggregates in one output none is spread, as before: the
+;; output keeps one answer, not some aggregates spread and some not
+(at (select {r: (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (sum (at [1 5] 0))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) from: T by: k}) 'r) -- [128 64]
+(at (select {r: (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (sum (at [1 5] 0)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) from: T by: k}) 'r) -- [65 65]
+(at (select {r: (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (+ (sum (at [1 5] 0)) (sum (at [1 5] 0)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) from: T by: k}) 'r) -- [71 71]

@@ -631,8 +631,9 @@ static ray_t* col_read_rec(const uint8_t** pp, size_t* remaining) {
             *pp += 4; *remaining -= 4;
             if (slen > *remaining) return ray_error("corrupt", "column file: a string atom runs past the end of the file");
             if (type == -RAY_SYM) {
-                /* Stored as a string; re-intern → runtime-domain atom. */
-                int64_t id = ray_sym_intern((const char*)*pp, (size_t)slen);
+                /* Stored as a string; re-intern → runtime-domain atom.
+                 * The file's text as written (ray_sym_intern_stored). */
+                int64_t id = ray_sym_intern_stored((const char*)*pp, (size_t)slen);
                 *pp += slen; *remaining -= slen;
                 if (id < 0) return ray_error("oom", NULL);
                 return ray_sym(id);
@@ -683,7 +684,7 @@ static ray_t* col_read_rec(const uint8_t** pp, size_t* remaining) {
             memcpy(&slen, *pp, 4);
             *pp += 4; *remaining -= 4;
             if (slen > *remaining) { ray_release(vec); return ray_error("corrupt", "column file: SYM cell %lld runs past the end of the file", (long long)i); }
-            int64_t id = ray_sym_intern((const char*)*pp, (size_t)slen);
+            int64_t id = ray_sym_intern_stored((const char*)*pp, (size_t)slen);
             *pp += slen; *remaining -= slen;
             if (id < 0) { ray_release(vec); return ray_error("oom", NULL); }
             out[i] = id;

@@ -28,6 +28,10 @@ Atoms report the lowercase name (`'i32`), vectors and columns the uppercase one 
 
 `min` and `max` of a TIMESPAN and a number are a TIMESPAN, whichever wins: the number counts nanoseconds (see the [timespan guide](../guides/timespan.md#min-and-max-with-a-number)).
 
+`min` and `max` of two different temporal types compare the two instants or durations in nanoseconds, and each cell is its winner in the winner's own type, the same on every route: atoms, vectors, a vector beside an atom, `select` (with `where:`, and under `by:` each group's cells) and `update` (with the rules below for `where:` and `by:`). A DATE against a TIMESTAMP is a TIMESTAMP, and a DATE against a TIMESPAN is a `type` error. For the other pairs (a TIME against a DATE, a TIMESTAMP or a TIMESPAN, and a TIMESTAMP against a TIMESPAN) the result is a vector of one type when every cell's winner has that type, and otherwise the `LIST` of the cells: `(max (as 'TIME (as 'I32 [86400001 1])) (as 'DATE (as 'I32 [1 1])))` is `(list 24:00:00.001 2000.01.02)`, since one day and one millisecond is later than one day, and one day is later than one millisecond.
+
+`update` stores that `LIST` as a column, as `select` returns it. Under `where:`, an output whose value over the table is a `LIST` of temporal atoms only (nulls included), of two types that mix (a TIME with a DATE, a TIMESTAMP or a TIMESPAN, or a TIMESTAMP with a TIMESPAN), is evaluated a second time, over the rows `where:` keeps, as `select ... where:` reads them: when that is a typed vector and the kept rows' cells all have its type, they are the column, null on the other rows (they replace a column of that type); otherwise the update is the `type` error of a `LIST` under `where:`, as it always was. So kept winners of two types are that error, and so is a `LIST` column, even one holding such atoms, since over the kept rows it is a `LIST` again; any other `LIST`, of strings, symbols, numbers or one temporal type, is not evaluated again and is that error too. The rule reads the value, not the function that made it: a helper answering such a `LIST` itself, `(map f x)` with `f` returning a TIME or a DATE, is judged the same way. With no row kept, the new column is all null, of the type the evaluation over no row gives. The second evaluation happens only for such a `LIST`, never for a typed value, so a helper the output calls runs twice there. Under `by:`, an output whose value over the table is such a `LIST`, whatever expression made it, is also evaluated per group, and a group whose cells all have the type of its own evaluation is a vector of that type, whatever the other groups hold: with `h` returning a TIME or a DATE, a group of `(map h x)` whose cells are all TIME is a TIME vector, not a `LIST` (a helper the output calls runs once over the table and once per group); every other output under `by:` is evaluated over the table and split by group.
+
 Over a nonempty list (a `LIST`, whose cells may be of different types), an atomic builtin maps each cell on its own. What it returns depends on the builtin:
 
 - **`+ - * / % div`** return a `LIST` of the cells' results, each the cell promoted with the other operand (the table above): `(+ (list 1 2.5) 0)` is `(list 1 2.5)`. With every cell of one type it is still a `LIST`: `(+ (list 1 2) 0)` is `(list 1 2)`, which prints as `[1 2]`, not an I64 vector.
@@ -39,6 +43,8 @@ Over a nonempty list (a `LIST`, whose cells may be of different types), an atomi
 The empty list is the exception to `(map f x)`: `(neg (list))` is an empty I64 vector, where `(map neg (list))` is an empty `LIST`; `abs`, `floor` and `ceil` do the same, and `round`, `sqrt`, `log` and `exp` give an empty F64 vector.
 
 Two operands of one type keep it, and an integer result wraps in that width, as i64 does: `(+ 0xff 0x01)` is `0x00`, `(* 300h 300h)` is `24464`. A result that wraps exactly onto the i16, i32 or i64 minimum is that type's null (`(+ 32767h 1h)` is `0Nh`), and both vector and indexed reads report it as null even if neither input contains a null (see the [types guide](../guides/types.md#implicit-coercion)).
+
+Arithmetic on a string, a symbol or a GUID is a `type` error, in a query as outside one: `(+ 1 "a")` is `cannot add i64 and str`, `(/ "a" 1)` is `cannot divide str by i64`, `(pow 2 "a")` is `pow: expects numeric base and exponent, got i64 and str`. In a query a string column, or a string held by a name, gives the same messages; a string written in the query's text is read as a symbol there (see [Comparison](#comparison)), so `(+ n "a")` in a select is `cannot add i64 and sym`.
 
 Because `update` keeps a column's type, the f64 that f32 with an integer gives does not go back into an f32 column: `(update {f: (+ f 1) from: t})` over an `F32` column `f` is a `type` error. Add an f32 literal, `(+ f 1e)`, or cast the result with `as 'F32` (see [Column types](../queries/select.md#column-types)).
 
@@ -255,7 +261,10 @@ The operand types must be comparable; any other pair is a `type` error:
 
 - numbers (`BOOL`, `U8`, `I16`, `I32`, `I64`, `F32`, `F64`) with each other
   and with `TIMESPAN`;
-- `DATE`, `TIME` and `TIMESTAMP` with each other, on one nanosecond scale;
+- `DATE`, `TIME` and `TIMESTAMP` with each other: two of one type by their
+  stored values (every two dates have an exact order, also past the
+  timestamp range), two of different types by the instants they hold,
+  exactly (a date past the timestamp range orders past every timestamp);
   `TIME` and `TIMESTAMP` also with `TIMESPAN`;
 - `GUID`, `SYM` and `STR` each with its own type.
 
@@ -277,7 +286,8 @@ symbol spells matches nothing, and `""` is the null symbol. `<` `<=` `>`
 `asc` on symbols, so `(>= sym "c")` keeps `kiwi` and `zoo` but not `Kiwi`.
 Nothing is interned: a string that is not yet a symbol stays one. A string
 vector, or a string column, against a symbol is still a `type` error, as
-outside a query. A list of strings is compared cell by cell, each string as
+outside a query, however the column is read: by name, quoted (`'c`), or by a
+helper the query calls, inlined or called per row. A list of strings is compared cell by cell, each string as
 the symbol it spells, as a list of symbols would be, on both routes; a cell
 that is not a string compares as itself (a number is a `type` error), and
 outside a query a list of strings against a symbol stays a `type` error. `min` and `max` of a symbol and a string stay a `type`
@@ -312,10 +322,10 @@ and order and row counts must agree, otherwise `==` raises `length`. An atom
 broadcasts over all cells. Other comparisons and arithmetic keep their
 existing behavior. In particular, `!=` still rejects dictionaries and tables.
 Nonempty dictionary key vector types must match; different key types raise `type`.
-Identical key vectors (including duplicate keys) compare values positionally;
-otherwise each left value compares with the first right value for its key,
-including repeated left keys. For example, `[a a b]` versus `[a a c]` with
-values `[1 2 3]` on both sides yields `{a:true a:false b:false c:false}`.
+Identical key vectors compare values positionally; otherwise each left value
+compares with the right value for its key. For example, `[a b]` versus
+`[a c]` with values `[1 2]` on both sides yields `{a:true b:false c:false}`.
+A dictionary holds each key once, so none is repeated on either side.
 Keyed-table comparisons support single and composite keys, including durations.
 
 ### `(identical a b)`
@@ -447,6 +457,21 @@ boolean vector, element by element, as on a typed vector.
 ## Aggregation
 
 Aggregation functions reduce a vector to a single scalar. They carry the `FN_AGGR` flag and are recognized by the `select`/`update` query planner for group-by operations.
+
+A `LIST` whose cells are all atoms of one temporal type (DATE, TIME,
+TIMESTAMP or TIMESPAN) is reduced by `min`, `max`, `avg`, `med`, `dev`,
+`stddev`, `var`, `var_pop`, `sum`, `quantile`, `percentile`, `top`
+and `bot` as the vector of those cells is, with the same value, type and
+nulls: `(max (list 2026.01.01 2026.01.02))` is `2026.01.02`, as
+`(max (concat 2026.01.01 2026.01.02))` is. `top` and `bot` take a `LIST` of
+atoms of one numeric type the same way: `(top (list 1i 3i) 1)` is the I32
+vector `[3]`, as `(top (concat 1i 3i) 1)` is; on a `LIST` of mixed cells
+they stay a `type` error. One exception keeps another type: `med`,
+`quantile` and `percentile` of a `LIST` of TIMESPAN nulls only answer `0Nf`,
+where the vector answers `0Nn` ([#2016](https://github.com/RayforceDB/rayforce/issues/2016)). Where the
+vector form is a `type` error (`sum` of DATEs, `prod`, `all`, `any`), or the
+cells have more than one type (`(max (list 2026.01.01 2026.01.02D00:00:00.000000000))`,
+`(max (list 2026.01.01 1))`), the list is the `type` error it was.
 
 ### `(sum x)` — aggregate
 
@@ -624,7 +649,7 @@ or quantile of a vector is exact at any magnitude.
 ### `(dev x)` — aggregate
 
 Population standard deviation. The standard deviation of a TIMESPAN vector
-(`dev`, `stddev`, `dev_pop`, `mdev`) is a TIMESPAN, rounded to the
+(`dev`, `stddev`, `mdev`) is a TIMESPAN, rounded to the
 nanosecond; a variance of durations is a squared duration and stays F64.
 
 ```lisp
@@ -639,14 +664,6 @@ Sample standard deviation.
 (stddev [1 2 3])  ; 1.0
 ```
 
-### `(dev_pop x)` — aggregate
-
-Population standard deviation.
-
-```lisp
-(dev_pop [1 2 3])  ; 0.816...
-```
-
 ### `(var x)` / `(var_pop x)` — aggregate
 
 Sample and population variance.
@@ -658,7 +675,7 @@ Sample and population variance.
 
 #### Variance and standard deviation accuracy
 
-`var`, `var_pop`, `stddev`, `dev` and `dev_pop` give the same
+`var`, `var_pop`, `stddev` and `dev` give the same
 value, to the bound below, on every route a query takes: keyless or
 grouped, `select` or `update`, in-memory, splayed or partitioned, any key
 type, any number of workers. Each sums the differences of the values from a
@@ -909,18 +926,24 @@ Sorting and ranking operations for vectors and tables.
 
 ### `(asc x)`
 
-Sort a vector in ascending order.
+Sort a vector in ascending order. One value, an atom, is itself; in a
+query output it answers as that value written alone, under `by:` each
+group's own
+([whole-column projections](../queries/select.md#whole-column-projections)).
 
 ```lisp
 (asc [3 1 2])  ; [1 2 3]
+(asc 5)        ; 5
 ```
 
 ### `(desc x)`
 
-Sort a vector in descending order.
+Sort a vector in descending order. One value, an atom, is itself, in a
+query output too, as for `asc`.
 
 ```lisp
 (desc [3 1 2])  ; [3 2 1]
+(desc 5)        ; 5
 ```
 
 ### `(iasc x)`
@@ -992,12 +1015,18 @@ Take the first `n` elements from a vector, or repeat/cycle `x` to length `n`.
 
 Reverse a vector, a table's rows, or a dictionary's entries. A table keeps
 its column names and types; a dictionary's keys and values move together.
+One value, an atom, is itself: in a query output `(reverse 5)` is `5` in
+every row and `(reverse (sum v))` is `(sum v)`
+([#2117](https://github.com/RayforceDB/rayforce/issues/2117)), under
+`by:` each group's own
+([#2150](https://github.com/RayforceDB/rayforce/issues/2150)).
 
 ```lisp
 (reverse [1 2 3])  ; [3 2 1]
 (set t (table [a b] (list [1 2 3] ["x" "y" "z"])))
 (at (reverse t) 'a)  ; [3 2 1]
 (reverse (dict ['a 'b 'c] [10 20 30]))  ; {c:30 b:20 a:10}
+(reverse 5)  ; 5
 ```
 
 ### `(where x)`
@@ -1021,9 +1050,13 @@ Find the index of the first occurrence of `val` in vector `x`.
 
 Round each element down to the nearest multiple of `n` (bucketing).
 A temporal `x` keeps its type. A null `x`, atom or element, gives the null of
-the result type. A float bucket (F32 or F64) on a DATE, TIME or TIMESTAMP `x`
-is a `type` error, in a query as outside one; an empty `x` still gives an
-empty result, with no error.
+the result type. `xbar` takes a number (B8, U8, I16, I32, I64, F32, F64)
+bucketed by a number, and a DATE, TIME or TIMESTAMP `x` bucketed by an
+integer or by a temporal value; any other pair, such as a symbol or a date
+bucket on a number, is a `type` error (`xbar: unsupported operand types, got
+i64 and date`), in a query as outside one. A float bucket (F32 or F64) on a
+DATE, TIME or TIMESTAMP `x` is a `type` error too; an empty `x` still gives
+an empty result, with no error.
 
 ```lisp
 (xbar [3 7 12 18] 5)       ; [0 5 10 15]
@@ -1047,6 +1080,14 @@ same type form a typed vector; anything else forms a list.
 (map (fn [x] (* x x)) [1 2 3])  ; [1 4 9]
 ```
 
+When `f` is a one-parameter function whose body is one expression built from
+its parameter, atom literals and the element-wise operators (`+ - * / % div`,
+the comparisons, `neg abs round floor ceil sqrt log exp pow fill`), and `x` is
+a numeric, temporal or boolean vector of at least 10 elements, `f` runs once
+per chunk of 65,536 elements instead of once per element. The result is the
+one the per-element calls give, nulls and errors included, and a cancel is
+checked before each chunk, at the elements the per-element calls check it.
+
 ### `(map f val x)`
 
 The three-argument form holds one operand fixed: it calls `f(val, elem)` for
@@ -1061,6 +1102,17 @@ one row per element, as `map-right` does. Results are collected as in
 
 `map` takes exactly 2 or 3 arguments and raises `domain` otherwise; the
 extra arguments are not ignored.
+
+In a query evaluated row by row, `f` gets the element a column's cell
+as `x` stands for, so the answer is the one outside the query with the
+columns as values: `(select {r: (map str-find "x" c) from: t})` answers
+as `(map str-find "x" C)` does, and `(map-left str-find s c)` raises as
+`(map-left str-find S C)` does, the held column being a vector pattern.
+`val` held fixed stays the column, and so does the column's own name in
+`f`'s body. An element of a string column is still that column's value:
+compared with a symbol it is the `type` error, as `(== s c)` is in the
+query. `pmap`, `map-left` and `map-right` do the same
+([#2031](https://github.com/RayforceDB/rayforce/issues/2031)).
 
 ### `(fold f init x)`
 
@@ -1157,9 +1209,10 @@ order the calls run in cannot be seen. The proof judges the functions a call
 will reach, not the names written in the body. A builtin is recognized by its
 own registered name, whatever names it is bound to now: with `reverse` bound
 to `rand`, a call of `reverse` is a call of `rand`. A lambda that was already
-compiled is judged by what its compiled code holds: a builtin the compiler
-baked in stays the function it was then, and a name resolved at call time is
-judged by its binding when `pmap` is called. The proof is taken at every call,
+compiled is judged by what its compiled code holds and by what its names are
+bound to when `pmap` is called: a builtin the compiler kept for a name counts
+even after the name is rebound (the code calls the new value then, but the
+proof does not tell the two apart), and every name is judged by its binding. The proof is taken at every call,
 so a rebinding between two calls is seen. A function is proven pure when it
 is:
 
@@ -1176,7 +1229,10 @@ is:
 Anything else runs as `map` does, on the calling thread, in order. That includes
 a body that uses `set`, prints, does I/O, calls `rand`, `eval` or a dotted
 (`.sys`, `.ipc`, `.db`, ...) builtin, calls a user function, a local or a lambda
-literal, or is a trusted (`.sys.trust`) lambda. It also includes any call
+literal, or is a trusted (`.sys.trust`) lambda, and a body naming a function
+or a value that a `let` in a live frame hides, such as `(do (let k first)
+(pmap g xs))` for a `g` that calls `k`: a worker does not see that frame, so
+the calls stay where the `let` is seen. It also includes any call
 inside a `select`, inside another `pmap`'s calls, under `.sys.profile` or the
 query profiler, and on a pool with no workers (`-c 1`).
 

@@ -404,13 +404,24 @@ static ray_t* missing_seg(int8_t type, int64_t rows, struct ray_sym_domain_s* do
  * at a few microseconds per column file an unchanged root of twenty
  * thousand files cost a tenth of a second per call before any row was
  * read.  Loaded partition tables are therefore kept here, keyed by the
- * partition's table path, and reused while the generation directory they
- * were read from and every file in it are the ones on disk.
+ * partition's table path, and reused while the directory they were read
+ * from is the one on disk.
  *
- * Identity includes the resolved generation, device, inode, size, mtime
- * and ctime of every schema/column file.  Symbol columns must also use
- * the domain opened for this mount (in particular, a missing .sym must
- * not be hidden by reuse).
+ * A table behind .current was read from a published generation, which no
+ * writer of the engine changes once .current names it: a save or an append
+ * writes a new generation and moves .current.  Its identity is the resolved
+ * generation path plus the device, inode, size, mtime and ctime of the
+ * generation directory and of its .d, two stats however many columns it
+ * has.  A copy relinked under the same path has another directory inode, and
+ * a name a prune freed and a later writer took again is another directory
+ * with another .d.  A file edited in place inside a published generation by
+ * something other than the engine is not noticed until .current moves; the
+ * storage guide says not to do that.  A table without .current (written in
+ * place by its first write) keeps the signature of .d and of every column
+ * file, since the next in-place write may rewrite any of them.
+ *
+ * Symbol columns must also use the domain opened for this mount (in
+ * particular, a missing .sym must not be hidden by reuse).
  *
  * Ownership is thread-local: ray_t reference counts are not atomic on
  * ordinary callers.  Each thread keeps at most RAY_PART_CACHE_MAX tables
@@ -441,8 +452,9 @@ typedef struct part_cache_entry_s {
     char*            key;       /* "<root>/<partition>/<table>" as mounted */
     char*            resolved;  /* generation directory the table came from */
     ray_t*           tbl;       /* the loaded splayed table; one ref held here */
-    part_file_sig_t* sigs;      /* [0] = .d, then one per column in table order */
+    part_file_sig_t* sigs;      /* see part_sig_path */
     int64_t          nsigs;
+    bool             gen;       /* resolved through .current */
     uint64_t         seq;       /* the last mount that touched this entry */
     uint64_t         hash;      /* ray_hash_bytes of key */
     struct part_cache_entry_s* chain;   /* next in the same bucket */
@@ -514,11 +526,15 @@ static bool part_sig_eq(const part_file_sig_t* a, const part_file_sig_t* b) {
            a->ctime_s == b->ctime_s && a->ctime_ns == b->ctime_ns;
 }
 
-/* Path of signature slot i: the schema file, then the table's columns. */
-static bool part_sig_path(const char* resolved, ray_t* tbl, int64_t i,
+/* Path of signature slot i.  A published generation: the generation
+ * directory, then its schema file.  A table written in place: the schema
+ * file, then the table's columns. */
+static bool part_sig_path(const char* resolved, ray_t* tbl, bool gen, int64_t i,
                           char* out, size_t out_sz) {
     int n;
-    if (i == 0) {
+    if (gen && i == 0) {
+        n = snprintf(out, out_sz, "%s", resolved);
+    } else if (gen ? i == 1 : i == 0) {
         n = snprintf(out, out_sz, "%s/.d", resolved);
     } else {
         ray_t* name = ray_sym_str(ray_table_col_name(tbl, i - 1));
@@ -529,11 +545,15 @@ static bool part_sig_path(const char* resolved, ray_t* tbl, int64_t i,
     return n > 0 && (size_t)n < out_sz;
 }
 
-static bool part_sigs_take(const char* resolved, ray_t* tbl,
+static int64_t part_nsigs(ray_t* tbl, bool gen) {
+    return gen ? 2 : 1 + ray_table_ncols(tbl);
+}
+
+static bool part_sigs_take(const char* resolved, ray_t* tbl, bool gen,
                            part_file_sig_t* sigs, int64_t n) {
     char path[1100];
     for (int64_t i = 0; i < n; i++) {
-        if (!part_sig_path(resolved, tbl, i, path, sizeof(path))) return false;
+        if (!part_sig_path(resolved, tbl, gen, i, path, sizeof(path))) return false;
         if (!part_file_sig(path, &sigs[i])) return false;
     }
     return true;
@@ -544,7 +564,7 @@ static bool part_entry_current(const part_cache_entry_t* e) {
     char path[1100];
     part_file_sig_t now;
     for (int64_t i = 0; i < e->nsigs; i++) {
-        if (!part_sig_path(e->resolved, e->tbl, i, path, sizeof(path))) return false;
+        if (!part_sig_path(e->resolved, e->tbl, e->gen, i, path, sizeof(path))) return false;
         if (!part_file_sig(path, &now)) return false;
         if (!part_sig_eq(&now, &e->sigs[i])) return false;
     }
@@ -565,19 +585,20 @@ static void part_entry_free(part_cache_entry_t* e) {
  * partition loads it and evicts another, and a mapping per entry and per
  * string made each miss cost more than the load. */
 static part_cache_entry_t* part_entry_new(const char* key, const char* resolved,
-                                          ray_t* tbl) {
-    int64_t n = 1 + ray_table_ncols(tbl);
+                                          ray_t* tbl, bool gen) {
+    int64_t n = part_nsigs(tbl, gen);
     size_t kl = strlen(key) + 1, rl = strlen(resolved) + 1;
     size_t sz = sizeof(part_cache_entry_t) + (size_t)n * sizeof(part_file_sig_t);
     part_cache_entry_t* e = (part_cache_entry_t*)ray_calloc_raw(sz + kl + rl);
     if (!e) return NULL;
     e->sigs     = (part_file_sig_t*)(e + 1);
     e->nsigs    = n;
+    e->gen      = gen;
     e->key      = (char*)e + sz;
     e->resolved = e->key + kl;
     memcpy(e->key, key, kl);
     memcpy(e->resolved, resolved, rl);
-    if (!part_sigs_take(resolved, tbl, e->sigs, n)) {
+    if (!part_sigs_take(resolved, tbl, gen, e->sigs, n)) {
         part_entry_free(e);
         return NULL;
     }
@@ -688,6 +709,16 @@ static bool part_domain_matches(ray_t* tbl, struct ray_sym_domain_s* dom) {
     return true;
 }
 
+#ifdef DEBUG
+static RAY_TLS void (*g_part_after_load)(const char*, void*);
+static RAY_TLS void* g_part_after_load_ctx;
+
+void ray_parted_test_after_load(void (*fn)(const char* path, void* ctx), void* ctx) {
+    g_part_after_load = fn;
+    g_part_after_load_ctx = ctx;
+}
+#endif
+
 /* Open one partition's table for mount `seq`: the kept table when the
  * partition is unchanged, otherwise a fresh load that replaces whatever
  * was kept for this path.  Errors come back exactly as from
@@ -698,6 +729,8 @@ static ray_t* part_open(const char* path, struct ray_sym_domain_s* dom,
     char resolved[1024];
     if (ray_splay_resolve_dir(path, resolved, sizeof(resolved)) != RAY_OK)
         return ray_read_splayed_dom(path, dom);   /* the loader reports it */
+    /* Resolved elsewhere than the table directory: through .current. */
+    bool gen = strcmp(resolved, path) != 0;
 
     uint64_t hash = ray_hash_bytes(path, strlen(path));
     part_cache_entry_t* e = part_cache_find(path, hash);
@@ -713,8 +746,17 @@ static ray_t* part_open(const char* path, struct ray_sym_domain_s* dom,
     }
     /* changed, if kept: replaced below once the fresh load succeeds */
 
+    /* A generation's signature does not depend on the table: taken before
+     * the load too, so that the kept one describes the directory read. */
+    part_file_sig_t before[2];
+    bool described = gen && part_sigs_take(resolved, NULL, true, before, 2);
+
     ray_t* tbl = ray_read_splayed_dom(path, dom);
     if (!tbl || RAY_IS_ERR(tbl)) return tbl;
+#ifdef DEBUG
+    if (g_part_after_load) g_part_after_load(path, g_part_after_load_ctx);
+#endif
+    if (gen && !described) return tbl;
 
     /* Keep it only if the generation did not move during the load; the
      * table and the signature must describe the same directory. */
@@ -722,8 +764,13 @@ static ray_t* part_open(const char* path, struct ray_sym_domain_s* dom,
     if (ray_splay_resolve_dir(path, now, sizeof(now)) != RAY_OK ||
         strcmp(now, resolved) != 0)
         return tbl;
-    part_cache_entry_t* fresh = part_entry_new(path, resolved, tbl);
+    part_cache_entry_t* fresh = part_entry_new(path, resolved, tbl, gen);
     if (!fresh) return tbl;
+    if (gen && !(part_sig_eq(&fresh->sigs[0], &before[0]) &&
+                 part_sig_eq(&fresh->sigs[1], &before[1]))) {
+        part_entry_free(fresh);
+        return tbl;
+    }
 
     /* Looked up again: the load may have pruned the entry found above. */
     part_cache_entry_t* old = part_cache_find(path, hash);

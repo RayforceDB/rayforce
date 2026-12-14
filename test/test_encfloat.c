@@ -1891,7 +1891,7 @@ static test_result_t test_fp_environment(void) {
     ray_encw_t w = {0};
     ray_encw_vec_t vout; ray_encw_vec_init(&vout);
     _Alignas(64) uint8_t out[8192];
-    char path[512], stream[512];
+    char path[1024], stream[1024];
     const int64_t n = 2055;
     if (fesetround(FE_TONEAREST) != 0) { why = "restore nearest"; goto done; }
     for (int pass = 0; pass < 2; pass++) {
@@ -1908,8 +1908,8 @@ static test_result_t test_fp_environment(void) {
             if (pass) ((float*)ray_data(fl_vec))[i] = (float)d;
             else ((double*)ray_data(fl_vec))[i] = d;
         }
-        snprintf(path, sizeof path, "%s/fpenv-%d", ray_test_tmp(FL_TMP), pass);
-        snprintf(stream, sizeof stream, "%s/fpenv-stream-%d", ray_test_tmp(FL_TMP), pass);
+        TEST_PATHF(path, "%s/fpenv-%d", ray_test_tmp(FL_TMP), pass);
+        TEST_PATHF(stream, "%s/fpenv-stream-%d", ray_test_tmp(FL_TMP), pass);
         if (fl_roundtrip(fl_vec, RAY_ENC_ALP, path) != 0 ||
             desc_enc(path, 0) != RAY_ENC_ALP || desc_enc(path, 2) != RAY_ENC_ALP) {
             why = "nearest ALP bit roundtrip/fixture"; goto done;

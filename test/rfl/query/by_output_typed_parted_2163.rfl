@@ -1,0 +1,20 @@
+;; @requires: posix
+;; by_output_typed_2163 over a parted table: an output whose groups give
+;; atoms of one type is the typed column of that type (#2163).
+(.sys.exec "rm -rf rf_test_ot2163")
+(set t (table [k x] (list [1 1 2 2 2 3] [1 2 3 4 5 6])))
+(.db.splayed.set "rf_test_ot2163/2024.01.01/t/" t)
+(.db.splayed.set "rf_test_ot2163/2024.01.02/t/" t)
+(set P (.db.parted.get "rf_test_ot2163/" 't))
+(set K7 7)
+(set h7 (fn [] 7))
+(set tv (fn [v] (list (type v) v)))
+(tv (at (select {r: (+ 3 4) from: P by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: K7 from: P by: k}) 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: (h7) y: x from: P by: k}) 'r)) -- (list 'I64 [7 7 7])
+(set R (select {r: (+ 3 4) s: (sum x) from: P by: k}))
+R -- (table [k r s] (list [1 2 3] [7 7 7] [6 24 12]))
+(tv (at R 'r)) -- (list 'I64 [7 7 7])
+(tv (at (select {r: (+ 3 4) from: P where: (> x 2) by: k}) 'r)) -- (list 'I64 [7 7])
+(tv (at (select {r: (+ 3 4) from: P where: (> x 9) by: k}) 'r)) -- (list 'LIST (list))
+(.sys.exec "rm -rf rf_test_ot2163")

@@ -1,0 +1,24 @@
+;; #2284: the executor finds a node's extended record by halves in a large
+;; plan.  It searched from the start, and the first select here took 20 s.
+;; Every output answers as the same output does alone.
+(set T (table [g v] (list ['a 'a 'b 'b] [1 2 3 4])))
+(set one (fn [x] (+ (* x 2) (- x 1))))
+(set d1 (fn [x] (+ (one x) (one (+ x 1)))))
+(set d2 (fn [x] (+ (d1 x) (d1 (+ x 1)))))
+(set d3 (fn [x] (+ (d2 x) (d2 (+ x 1)))))
+(set d4 (fn [x] (+ (d3 x) (d3 (+ x 1)))))
+(set d5 (fn [x] (+ (d4 x) (d4 (+ x 1)))))
+(set d6 (fn [x] (+ (d5 x) (d5 (+ x 1)))))
+(set d7 (fn [x] (+ (d6 x) (d6 (+ x 1)))))
+(set d8 (fn [x] (+ (d7 x) (d7 (+ x 1)))))
+(set sel (fn [n e c] (eval (parse (format "(select {% from: T %})" (str-join (map (fn [k] (format "o%: %" k e)) (til n)) " ") c)))))
+;; the distinct values of n outputs, the by: key left out
+(set outs (fn [n e c] (distinct (map (fn [k] (at (sel n e c) (as 'SYM (format "o%" k)))) (list 0 (- n 1))))))
+(outs 64 "(sum (d8 v))" "") -- (list [18944])
+(outs 64 "(sum (d8 v))" "where: (> v 1)") -- (list [15360])
+(outs 64 "(sum (d8 v))" "by: g") -- (list [7936 11008])
+(outs 32 "(d8 v)" "") -- (list [3584 4352 5120 5888])
+;; many ifs: records the optimizer adds for older nodes too
+(outs 500 "(if (> v 2) (- v 1) (+ v (- 5 2)))" "") -- (list [4 5 2 3])
+;; about the 64 records where the search changes
+(distinct (raze (map (fn [n] (outs n "(+ v 1)" "where: (> v 1)")) (+ 20 (til 50))))) -- (list [3 4 5])

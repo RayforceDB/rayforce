@@ -1,0 +1,27 @@
+;; @requires: posix  (fixtures are written through a POSIX shell via .sys.exec)
+;; Over a parted table, a select left to the evaluator reads a vector as
+;; long as the table as the rows where an if takes it as an arm of the
+;; type of its other arm, a parted column (#2443).  Fixtures use the
+;; rf_test_rvf2443 prefix.
+(.sys.exec "rm -rf rf_test_rvf2443") -- 0
+(set T (table [k v] (list ['a 'a 'b 'c 'c] [1 2 3 4 5])))
+(set W2443 [10 20 30 40 50])
+(.db.splayed.set "rf_test_rvf2443/2024.01.01/t/" (select {from: T where: (< v 3)}))
+(.db.splayed.set "rf_test_rvf2443/2024.01.02/t/" (select {from: T where: (>= v 3)}))
+(set P (.db.parted.get "rf_test_rvf2443/" 't))
+
+;; the issue's form: alone, and beside a neighbour in both orders
+(at (select {p: (if (> v 2) [1 2 3 4 5] v) from: P}) 'p) -- [1 2 3 4 5]
+(at (select {p: (if (> v 2) [1 2 3 4 5] v) q: (as 'STR k) from: P}) 'p) -- [1 2 3 4 5]
+(at (select {q: (reverse v) p: (if (> v 2) [1 2 3 4 5] v) from: P}) 'p) -- [1 2 3 4 5]
+(at (select {p: (if (> v 2) [1 2 3 4 5] v) q: (as 'STR k) from: P where: (> v 1)}) 'p) -- [2 3 4 5]
+
+;; the other arm, a global, a symbol column
+(at (select {p: (if (> v 2) v [10 20 30 40 50]) q: (as 'STR k) from: P}) 'p) -- [10 20 3 4 5]
+(at (select {p: (if (> v 2) W2443 v) q: (as 'STR k) from: P where: (> v 1)}) 'p) -- [2 30 40 50]
+(at (select {p: (if (> v 2) ['a 'b 'c 'd 'e] k) q: (as 'STR k) from: P}) 'p) -- [a a c d e]
+
+;; read elementwise, and the select over the parted table as over T
+(at (select {p: (+ W2443 v) q: (as 'STR k) from: P}) 'p) -- [11 22 33 44 55]
+(identical (select {p: (if (> v 2) W2443 v) q: (as 'STR k) from: P}) (select {p: (if (> v 2) W2443 v) q: (as 'STR k) from: T})) -- true
+(.sys.exec "rm -rf rf_test_rvf2443") -- 0

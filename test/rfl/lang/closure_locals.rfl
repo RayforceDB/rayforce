@@ -85,13 +85,13 @@
 (return 5) -- 5
 
 ;; every call of a closure runs the same compiled body: a let inside do
-;; writes the function's slot on the first call as on the next
+;; leaves the function's slot on the first call as on the next (#2060)
 (set mkd (fn [k] (fn [] (let r 0) (do (let r k)) r)))
 (set d1 (mkd 5))
-(list (d1) (d1) (d1)) -- [5 5 5]
-(set mkq (fn [k] (fn [n] (let r 0) (do (let r k)) (if (== n 0) r (+ r (self (- n 1)))))))
+(list (d1) (d1) (d1)) -- [0 0 0]
+(set mkq (fn [k] (fn [n] (let r 0) (do (let r k)) (if (== n 0) r (+ r (+ k (self (- n 1))))))))
 (set rr (mkq 10))
-(list (rr 2) (rr 2) (rr 2)) -- [30 30 30]
+(list (rr 2) (rr 2) (rr 2)) -- [20 20 20]
 ;; a let of a builtin name that did not run leaves the builtin
 (set fc (fn [flag xs] (if flag (let count (fn [v] 42)) 0) (count xs)))
 (fc false [1 2 3]) -- 3
@@ -184,8 +184,12 @@
 (list (gw 1) pw (rdw)) -- [5 100 100]
 (set pw 200)
 (list pw (rdw)) -- [200 200]
-(set fw2 (fn [x] (eval (do (let x 10) 0)) x))
+(set fw2 (fn [x] (eval (+ (let x 10) 0)) x))
 (fw2 1) -- 10
+;; one in a `do` there ends with that `do` (#2060)
+(set fw2d (fn [x] (eval (do (let x 10) 0)) x))
+(fw2d 1) -- 1
+(do (let x 1) (eval (do (let x 10) 0)) x) -- 1
 (set xw 100)
 (set rxw (fn [] xw))
 (set fw3 (fn [x] (eval (rxw))))
@@ -309,11 +313,12 @@ r6 -- [6 3]
 (set gD count)
 (set cD ((fn [y] (eval litD)) 0))
 (cD [1 2 3]) -- 3
-;; and keeps them from then on, as a named function always has
+;; and sees a later rebinding on its next call, as the interpreted call
+;; does (#2028)
 (set D6.f count)
-(h6 [1 2 3]) -- 6
+(h6 [1 2 3]) -- 3
 (set g6 sum)
-(f6 [1 2 3]) -- 3
+(f6 [1 2 3]) -- 6
 ;; a closure body names a builtin it resolves when it runs: rebound to a
 ;; lambda, or to a builtin of another arity, the call follows the new value
 (set g7 count)
@@ -416,7 +421,7 @@ r6 -- [6 3]
 (set spliceL (fn [c] (eval (concat (take baseL 2) (enlist (concat (parse "(+ (count x))") (enlist (concat (parse "(count)") (enlist c)))))))))
 (set mkTb (fn [i] (spliceL (table [a] (list (+ i (til 50000)))))))
 (set mkLm (fn [i] (let c (+ i (til 50000))) (spliceL (list (fn [] c)))))
-(set mkSl (fn [i] (spliceL (take (dict (take ['a 'b] (+ i 50000)) (til (+ i 50000))) [0 2]))))
+(set mkSl (fn [i] (spliceL (take (dict (til (+ i 50000)) (til (+ i 50000))) [0 2]))))
 (set SVl (as 'STR (map (fn [i] (format "a long string, number %, padded out to a length well past the inline size" i)) (til 1500))))
 (set mkSv (fn [i] (spliceL (concat SVl (as 'STR (list (format "%" i)))))))
 (set heldL (fn [mk] (set bsL (map mk (til 4))) (set bsL 0) (.sys.gc) (let h (heapL)) (set bsL (map mk (til 300))) (set bsL 0) (.sys.gc) (- (heapL) h)))
@@ -433,32 +438,31 @@ r6 -- [6 3]
 (set cellL (map (fn [i] (if (== 0 (% i 2)) i (format "%" i))) (til 2000)))
 (set fcell (spliceL (table [c] (list (map (fn [i] cellL) (til 20000))))))
 (< (timeit (fcell 1)) 1000) -- true
-;; a body nested past the compiler's depth guard (2048 levels) is left to the
-;; tree walker instead of recursing further down the C stack. a chain of
-;; nested if's shows which engine ran: the compiled body runs it as jumps and
-;; returns the parameter, the tree walker recurses per level and stops at its
-;; depth limit (512). 2500 is past the guard yet within the bytecode jump
-;; range, so the shape pins the guard. the guard also stops short of the end
-;; of the thread's stack, which an unoptimized sanitizer build reaches before
-;; 2048 levels (over 4 KB a level), so the depths that must compile stay at
-;; 1500 or below, which every platform's sanitizer build compiles
+;; a body nested deeper than the compiler takes is left to the tree walker
+;; instead of recursing further down the C stack. a chain of nested if's
+;; shows which engine ran: the compiled body runs it as jumps and returns the
+;; parameter, the tree walker recurses per level and stops at its depth
+;; limit (512). how deep the compiler goes also depends on the thread's
+;; stack: it stops short of the stack's end, which an unoptimized sanitizer
+;; build reaches near 950 levels on an 8 MB main stack (about 7.5 KB a
+;; level). so only a depth every build compiles is pinned here; the deeper
+;; ones (1100 and 1500 levels) run on a 64 MB thread in
+;; compile/depth_guard_large_stack (test/test_compile.c)
 (set wrapI (fn [inner] (concat (take (parse "(if true 0)") 2) (enlist inner))))
 (set buildI (fn [n] (let a (parse "x")) (times n (let a (wrapI a))) a))
 (set mkI (fn [n] (eval (concat (take (parse "(fn [x] 0)") 2) (enlist (buildI n))))))
 ((mkI 600) 1) -- 1
-((mkI 1500) 1) -- 1
 ((mkI 2500) 1) !- limit
-;; a closure body nested past the capture walk's guard (1024 levels) keeps its
-;; captures: it compiles with every capture bound, never with a captured name
-;; resolved as a global (the global kd here); past the compiler's own guard
-;; it is left to the tree walker, which stops at its depth limit
+;; a closure body this deep compiles with its captures bound, never with a
+;; captured name resolved as a global (the global kd here); past what the
+;; compiler takes it is left to the tree walker, which stops at its depth
+;; limit. bodies past the capture walk's guard (1024 levels) are in
+;; compile/depth_guard_large_stack
 (set wrapK (fn [inner] (concat (take (parse "(if true 0)") 2) (enlist inner))))
 (set buildK (fn [n] (let a (parse "(+ kd x)")) (times n (let a (wrapK a))) a))
 (set mkK (fn [n] (eval (concat (take (parse "(fn [kd] 0)") 2) (enlist (concat (take (parse "(fn [x] 0)") 2) (enlist (buildK n))))))))
 (set kd 5000)
 (((mkK 600) 100) 1) -- 101
-(((mkK 1100) 100) 1) -- 101
-(((mkK 1500) 100) 1) -- 101
 (((mkK 2500) 100) 1) !- limit
 ;; closures made from one literal match by capture set in either order
 (set mkd2 (fn [flag k] (if false (set 1 2)) (if flag (let extra2 1)) (fn [] (list k (try extra2 'none)))))

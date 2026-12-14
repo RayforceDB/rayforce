@@ -53,6 +53,36 @@ static test_result_t test_dict_new_null_keys(void) {
     PASS();
 }
 
+/* An atom as a side is refused, the error naming its type: read before the
+ * side is released (#2275). */
+static test_result_t dict_new_names_type(ray_t* keys, ray_t* vals, const char* want) {
+    ray_t* d = ray_dict_new(keys, vals);   /* consumes both */
+    TEST_ASSERT_TRUE(RAY_IS_ERR(d));
+    const char* msg = ray_err_msg(d);
+    TEST_ASSERT_NOT_NULL(msg);
+    TEST_ASSERT_FMT(strcmp(msg, want) == 0, "got \"%s\", want \"%s\"", msg, want);
+    ray_error_free(d);
+    PASS();
+}
+/* An f64 atom in a block past the standard pool's size: its pool goes back
+ * to the system with it, so a read of it after its release faults.  A small
+ * block keeps its type byte once released, and would hide one. */
+static ray_t* dict_big_atom(void) {
+    ray_t* a = ray_alloc((size_t)64 << 20);
+    if (a && !RAY_IS_ERR(a)) { a->type = -RAY_F64; a->f64 = 1.5; }
+    return a;
+}
+static test_result_t test_dict_new_atom_keys(void) {
+    ray_t* a = dict_big_atom();
+    TEST_ASSERT_TRUE(a && !RAY_IS_ERR(a));
+    return dict_new_names_type(a, ray_list_new(0), "dict: keys must be list/vector-like, got f64");
+}
+static test_result_t test_dict_new_atom_vals(void) {
+    ray_t* a = dict_big_atom();
+    TEST_ASSERT_TRUE(a && !RAY_IS_ERR(a));
+    return dict_new_names_type(ray_vec_new(RAY_SYM, 0), a, "dict: vals must be list/vector-like, got f64");
+}
+
 /* NULL vals input — keys is released by ray_dict_new and an error returned. */
 static test_result_t test_dict_new_null_vals(void) {
     ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, 0);
@@ -658,6 +688,47 @@ static test_result_t test_dict_find_idx_guid(void) {
 
 /* find_idx — keys_have_nulls path with non-null query: must skip null
  * slots and match a valid one. */
+/* A probe of another type than the keys, through a duration (TIMESPAN keys
+ * and an I64 or F64 probe, I64 keys and a TIMESPAN probe), compares each
+ * cell in place: no allocation, so every allocation failing around it
+ * leaves the answer the key's index, never a miss. */
+static test_result_t test_dict_find_idx_cross_no_alloc(void) {
+    ray_t* kspan = ray_vec_new(RAY_TIMESPAN, 3);
+    ray_t* ki64 = ray_vec_new(RAY_I64, 3);
+    TEST_ASSERT_TRUE(kspan && !RAY_IS_ERR(kspan) && ki64 && !RAY_IS_ERR(ki64));
+    for (int64_t i = 0; i < 3; i++) {
+        ((int64_t*)ray_data(kspan))[i] = i + 1;
+        ((int64_t*)ray_data(ki64))[i] = i + 1;
+    }
+    kspan->len = ki64->len = 3;
+    ray_t* v1 = ray_vec_new(RAY_I64, 3);
+    ray_t* v2 = ray_vec_new(RAY_I64, 3);
+    TEST_ASSERT_TRUE(v1 && !RAY_IS_ERR(v1) && v2 && !RAY_IS_ERR(v2));
+    v1->len = v2->len = 3;
+    memset(ray_data(v1), 0, 24);
+    memset(ray_data(v2), 0, 24);
+    ray_t* dspan = ray_dict_new(kspan, v1);
+    ray_t* di64 = ray_dict_new(ki64, v2);
+    TEST_ASSERT_TRUE(dspan && !RAY_IS_ERR(dspan) && di64 && !RAY_IS_ERR(di64));
+    ray_t* p_i64 = ray_i64(2);
+    ray_t* p_f64 = ray_f64(2.0);
+    ray_t* p_span = ray_timespan(2);
+    TEST_ASSERT_TRUE(p_i64 && p_f64 && p_span);
+    struct { ray_t* d; ray_t* p; } cases[] = { { dspan, p_i64 }, { dspan, p_f64 }, { di64, p_span } };
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+        TEST_ASSERT_EQ_I(ray_dict_find_idx(cases[c].d, cases[c].p), 1);
+        for (int64_t n = 1; n <= 4; n++) {
+            ray_alloc_fail_set_for_test(n, 1);
+            int64_t idx = ray_dict_find_idx(cases[c].d, cases[c].p);
+            ray_alloc_fail_set_for_test(0, 0);
+            TEST_ASSERT_FMT(idx == 1, "case %zu, allocation %lld failing: %lld", c, (long long)n, (long long)idx);
+        }
+    }
+    ray_release(p_i64); ray_release(p_f64); ray_release(p_span);
+    ray_release(dspan); ray_release(di64);
+    PASS();
+}
+
 static test_result_t test_dict_find_idx_with_nulls(void) {
     int64_t v1 = 10, v2 = 0, v3 = 30;
     ray_t* keys = ray_vec_new(RAY_I64, 3);
@@ -1389,6 +1460,8 @@ static test_result_t test_dict_upsert_empty_sym_keys_adopt_i64(void) {
 const test_entry_t dict_entries[] = {
     { "dict/new_null_keys",                test_dict_new_null_keys,                dict_setup, dict_teardown },
     { "dict/new_null_vals",                test_dict_new_null_vals,                dict_setup, dict_teardown },
+    { "dict/new_atom_keys",                test_dict_new_atom_keys,                dict_setup, dict_teardown },
+    { "dict/new_atom_vals",                test_dict_new_atom_vals,                dict_setup, dict_teardown },
     { "dict/new_err_keys",                 test_dict_new_err_keys,                 dict_setup, dict_teardown },
     { "dict/new_err_vals",                 test_dict_new_err_vals,                 dict_setup, dict_teardown },
     { "dict/new_both_errors",              test_dict_new_both_errors,              dict_setup, dict_teardown },
@@ -1408,6 +1481,7 @@ const test_entry_t dict_entries[] = {
     { "dict/find_idx_f32",                 test_dict_find_idx_f32,                 dict_setup, dict_teardown },
     { "dict/find_idx_guid",                test_dict_find_idx_guid,                dict_setup, dict_teardown },
     { "dict/find_idx_with_nulls",          test_dict_find_idx_with_nulls,          dict_setup, dict_teardown },
+    { "dict/find_idx_cross_no_alloc",      test_dict_find_idx_cross_no_alloc,      dict_setup, dict_teardown },
     { "dict/upsert_into_nondict",          test_dict_upsert_into_nondict,          dict_setup, dict_teardown },
     { "dict/upsert_null_d",                test_dict_upsert_null_d,                dict_setup, dict_teardown },
     { "dict/upsert_null_val",              test_dict_upsert_null_val,              dict_setup, dict_teardown },

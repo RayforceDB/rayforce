@@ -12,8 +12,9 @@
 ;; distinctive code, so the exit code says whether it ran; the wall clock
 ;; says whether it ran before the producer let go.  Process substitution
 ;; keeps the write end open in the background without making the shell
-;; wait for it, so the elapsed time is rayforce's alone.  Ports are free
-;; ones from test/serve.sh --port, not fixed ones another suite's server
+;; wait for it, so the elapsed time is rayforce's alone.  A listener takes
+;; a free port from the kernel (-p 0), and a refused connect goes to one
+;; from test/serve.sh --port, not to fixed ones another suite's server
 ;; could hold (#1140).
 (.sys.exec "rm -f /tmp/rfl_pt.sh /tmp/rfl_pt.rfl")
 (.sys.exec "printf '%s\n' '(.time.timer.set 100 1 (fn [t] (exit 7)))' > /tmp/rfl_pt.rfl")
@@ -24,7 +25,7 @@
 
 ;; the same with a listener: IPC is served while stdin is open, and the
 ;; timer still fires early
-(.sys.exec "sed -i.bak \"s#./rayforce -i#./rayforce -i -p $(test/serve.sh --port)#\" /tmp/rfl_pt.sh; bash /tmp/rfl_pt.sh") -- 0
+(.sys.exec "sed -i.bak \"s#./rayforce -i#./rayforce -i -p 0#\" /tmp/rfl_pt.sh; bash /tmp/rfl_pt.sh") -- 0
 
 ;; timer-only input that reaches EOF at once: the process stays for the
 ;; timer instead of exiting 0 with it unfired

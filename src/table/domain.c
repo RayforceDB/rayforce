@@ -328,6 +328,9 @@ struct ray_sym_domain_s {
     _Atomic(int64_t)  count;
     _Atomic(dom_dir_t*) atoms;
     int64_t   atoms_cap;   /* slots the directory covers; guarded by g_dom_lock */
+    /* FILE: an atom of a name with a NUL byte has been made (stored before
+     * that atom's slot is published); ray_sym_domain_nul_seen. */
+    _Atomic(bool) nul_seen;
 
     /* FILE: per-domain ray_arena_t backing every materialized string atom
      * (lazy file slots + runtime-appended interns).  Atoms carry
@@ -366,6 +369,11 @@ struct ray_sym_domain_s {
      * semantics; reads are lock-free.  Appends invalidate it (retire +
      * NULL); the next request rebuilds over the grown vocabulary. */
     _Atomic(int64_t*) runtime_lut;
+    /* FILE: cells translated one at a time (ray_sym_domain_runtime_id /
+     * _ids without the LUT) since the LUT was last absent, by every thread
+     * (pool workers too): past a quarter of the vocabulary the LUT is built
+     * (dom_rt_ask). */
+    _Atomic(int64_t)  rt_asks;
 
     /* FILE, lazy: reverse index — (hash32 << 32) | (pos + 1), 0 = empty.
      * Same bucket encoding as g_sym (sym.c).  Invariant: when buckets
@@ -373,6 +381,16 @@ struct ray_sym_domain_s {
      * inserts incrementally; growth rebuilds).  Guarded by g_dom_lock. */
     uint64_t* buckets;
     uint64_t  bucket_mask; /* cap - 1; 0 = not built yet */
+    /* What ray_sym_domain_find_few's passes have read while the reverse
+     * index was not built, in records the build would read (see
+     * dom_scan_few_locked).  Guarded by g_dom_lock. */
+    int64_t   scan_seen;
+    /* The strings ray_sym_domain_find_few looked up last (DOM_FIND_MEMO,
+     * replaced in turn): a position found stays the string's (positions
+     * never move), an absence holds while the entry count is the one it was
+     * found at.  Guarded by g_dom_lock. */
+    struct dom_find_memo_s* find_memo;
+    uint32_t  find_memo_next;
     /* Batch interns currently probing a snapshot of `buckets` outside the
      * lock (guarded by g_dom_lock).  While non-zero, whatever an extend
      * or an index rebuild replaces is retired instead of freed. */
@@ -391,8 +409,12 @@ struct ray_sym_domain_s {
     uint8_t*  zbuf;
     size_t    zcap;
 
-    /* FILE: the bytes of the file read whole at open (ray_sym_domain_preload); 0: lazy */
+    /* FILE: the bytes of the file read whole (dom_preload); 0: lazy */
     size_t    preloaded;
+    /* FILE: 1 + the headroom of the whole read a table open left to the
+     * first query that reads the entries broadly (ray_sym_domain_preload_arm);
+     * 0: none due */
+    _Atomic(int64_t) preload_due;
 
     struct ray_sym_domain_s* next; /* cache chain */
 };
@@ -1055,6 +1077,7 @@ static void dom_destroy(ray_sym_domain_t* d) {
     ray_sys_free(d->blk);
     dom_ck_free(&d->wck);
     ray_sys_free(atomic_load_explicit(&d->runtime_lut, memory_order_relaxed));
+    ray_sys_free(d->find_memo);
     for (dom_retired_t* r = d->retired; r;) {
         dom_retired_t* nxt = r->next;
         ray_sys_free(r->ptr);
@@ -1356,6 +1379,20 @@ static void dom_blk_bh_mapped(dom_blk_t* b, const uint64_t* bh, const ray_file_i
     b->bh_msz = msz;
     b->bh_sum = x->sum;
     b->bh_last = x->last;
+}
+
+/* Does the sidecar's last-block hash `x->last` hash the last block of the
+ * image `map` (`size` bytes) as `b` reads it?  Its header's identity
+ * (inode, times, size, count) is the same for another image written at
+ * the same inode within one tick of the file times (a file replaced, its
+ * inode taken again for the next one at the same size), whose hashes the
+ * sidecar then holds: refused, the records are hashed anew.  One block,
+ * at most DOM_IX_STRIDE records, is read. */
+static bool dom_ixh_last_matches(const dom_blk_t* b, const uint8_t* map, size_t size,
+                                 const dom_ixhh_t* x) {
+    if (!b || b->n <= 0 || !b->ib) return false;
+    uint64_t lo = b->ib[b->n - 1].off, hi = dom_blk_lim(b, b->n - 1);
+    return lo <= hi && hi <= size && dom_bh_of(map + lo, hi - lo) == x->last;
 }
 
 /* Before a remount compares against the hashes of the image a domain
@@ -1749,6 +1786,10 @@ static bool dom_index_image(ray_sym_domain_t* d, int64_t count) {
         ray_file_id_t hid;
         dom_ixhh_t hh;
         const uint64_t* bh = dom_ixh_load(d->path, count, &d->map_id, &hm, &hs, &hid, &hh);
+        if (bh && !dom_ixh_last_matches(b, map, size, &hh)) {
+            ray_vm_unmap_file(hm, hs);
+            bh = NULL;
+        }
         if (bh) {
             dom_blk_bh_mapped(b, bh, &hid, hs, &hh);
             dom_keep_map(d, hm, hs);
@@ -1803,7 +1844,10 @@ static ray_t* dom_atom_at_locked(ray_sym_domain_t* d, int64_t pos) {
     const uint8_t* p = dom_entry_locked(d, pos, &slen);
     if (!p) return NULL;
     a = ray_arena_str(d->arena, (const char*)p, slen);
-    if (!a || !dom_slot_set_locked(d, pos, a)) return NULL;
+    if (!a) return NULL;
+    if (ray_sym_has_nul((const char*)p, slen))
+        atomic_store_explicit(&d->nul_seen, true, memory_order_relaxed);
+    if (!dom_slot_set_locked(d, pos, a)) return NULL;
     return a;
 }
 
@@ -1874,6 +1918,10 @@ static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size) {
             ray_file_id_t hid;
             dom_ixhh_t hh;
             const uint64_t* bh = dom_ixh_load(d->path, fresh_count, &nid, &hm, &hs, &hid, &hh);
+            if (bh && !dom_ixh_last_matches(nb, nbase, map_size, &hh)) {
+                ray_vm_unmap_file(hm, hs);
+                bh = NULL;
+            }
             if (bh) {
                 dom_blk_bh_mapped(nb, bh, &hid, hs, &hh);
                 if (nixh) ray_vm_unmap_file(nixh, nixhs);
@@ -2036,6 +2084,7 @@ static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size) {
             int64_t* lut = atomic_load_explicit(&d->runtime_lut, memory_order_relaxed);
             if (lut) {
                 atomic_store_explicit(&d->runtime_lut, NULL, memory_order_release);
+                atomic_store_explicit(&d->rt_asks, 0, memory_order_relaxed);
                 if (!dom_drop_locked(d, lut)) {
                     ray_esc_fprintf(stderr, "rayforce: sym domain '%s': OOM retiring "
                                     "runtime LUT after external extend — cannot "
@@ -2059,12 +2108,18 @@ static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size) {
 }
 
 /* ---- preload ----
- * A symbol file the memory holds with room to spare is read whole when its
- * table opens (ray_sym_domain_preload): the pool's workers read it in
- * DOM_PL_CHUNK pieces, many requests in flight, so the page cache holds it
- * before the first query and the query's reads of the mapping are minor
- * faults.  A storage request takes its latency however fast the device is,
- * so one sequential stream reads at a fraction of its throughput.  A file
+ * A symbol file the memory holds with room to spare is read whole
+ * (dom_preload): the pool's workers read it in DOM_PL_CHUNK
+ * pieces, many requests in flight, so the page cache holds it and the
+ * reads of the mapping are minor faults.  A storage request takes its
+ * latency however fast the device is, so one sequential stream, or the
+ * faults of a query that reads the entries one at a time, read at a
+ * fraction of its throughput.  A table open does not read it
+ * (ray_sym_domain_preload_arm): that would make every open pay for the
+ * whole file, also for the queries that read no string of it.  The first
+ * query that reads the entries broadly and finds the file mostly not in
+ * the page cache (ray_sym_domain_raw_want) reads it then, once per open
+ * (a read the memory rule refuses stays due for the next one).  A file
  * left out stays lazy (read by the faults of the queries that touch it).
  * The kernel still evicts these pages under pressure; the lazy path then
  * reads them again. */
@@ -2077,12 +2132,15 @@ typedef struct {
     size_t size;
 } dom_pl_ctx_t;
 
+static void dom_preload_cancel_for_test(void);   /* the RAY_SYM_DOMAIN_CANCEL_PRELOAD phase */
+
 static void dom_preload_fn(void* raw, uint32_t wid, int64_t c0, int64_t c1) {
     (void)wid;
     const dom_pl_ctx_t* x = (const dom_pl_ctx_t*)raw;
     uint8_t* buf = (uint8_t*)ray_sys_alloc(DOM_PL_CHUNK);
     if (!buf) return;   /* the pages stay lazy */
     for (int64_t c = c0; c < c1; c++) {
+        if (ray_interrupted()) break;   /* a cancel: the rest is left unread (dom_preload) */
         size_t off = (size_t)c * DOM_PL_CHUNK;
         size_t n = x->size - off < DOM_PL_CHUNK ? x->size - off : DOM_PL_CHUNK;
         for (size_t got = 0; got < n;) {
@@ -2095,14 +2153,26 @@ static void dom_preload_fn(void* raw, uint32_t wid, int64_t c0, int64_t c1) {
     ray_sys_free(buf);
 }
 
-void ray_sym_domain_preload(ray_sym_domain_t* d, int64_t headroom) {
+/* Reads the file of a FILE domain whole into the page cache, in parallel,
+ * when the memory left after it (the RAM limit less the committed heap and
+ * the files read so far) is at least `headroom`; else leaves it lazy.  Once
+ * per domain.  1: read now; 0: not now (RAY_SYM_PRELOAD=0, too little
+ * memory left -- the committed heap counted is the asking query's too, so a
+ * later query may find the room -- or a cancel stopped the read); -1: never (read before, too small, or
+ * the file cannot be opened).  RAY_SYM_PRELOAD=0 never reads, =1 always;
+ * RAY_SYM_TRACE prints the decision. */
+static int dom_preload(ray_sym_domain_t* d, int64_t headroom) {
 #if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
-    if (!d || d->kind != DOM_FILE || d->preloaded) return;
+    if (!d || d->kind != DOM_FILE) return -1;
+    dom_lock();   /* an append may remap the file */
+    bool done = d->preloaded != 0;
     size_t size = d->map_size;
-    if (!d->map || size < DOM_PL_MIN) return;
+    bool mapped = d->map != NULL;
+    dom_unlock();
+    if (done || !mapped || size < DOM_PL_MIN) return -1;
     const char* e = getenv("RAY_SYM_PRELOAD");
     int mode = (e && *e) ? atoi(e) : -1;   /* -1: by the memory left; 0 never; 1 always */
-    if (mode == 0) return;
+    if (mode == 0) return 0;
     bool trace = ray_env_flag("RAY_SYM_TRACE");
     int64_t lim = ray_sys_ram_limit();
     int64_t anon = ray_heap_anon_committed();
@@ -2113,30 +2183,73 @@ void ray_sym_domain_preload(ray_sym_domain_t* d, int64_t headroom) {
         if (trace)
             ray_esc_fprintf(stderr, "sym preload %s: lazy (%zu B; would leave %lld B, needs %lld B)\n",
                     d->path, size, (long long)left, (long long)headroom);
-        return;
+        return 0;
     }
     int fd = open(d->path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         atomic_fetch_sub_explicit(&g_dom_preloaded, (int64_t)size, memory_order_relaxed);
-        return;
+        return -1;
     }
-    d->preloaded = size;
+    /* read once: a later open leaves it due again, and two readers may
+     * take the reads of two opens */
+    dom_lock();
+    bool mine = !d->preloaded;
+    if (mine) d->preloaded = size;
+    dom_unlock();
+    if (!mine) {
+        close(fd);
+        atomic_fetch_sub_explicit(&g_dom_preloaded, (int64_t)size, memory_order_relaxed);
+        return -1;
+    }
+    dom_event(RAY_SYM_DOMAIN_EV_PRELOAD, d->path);
     int64_t t0 = trace ? ray_profile_now_ns() : 0;
     dom_pl_ctx_t x = { fd, size };
     int64_t nc = (int64_t)((size + DOM_PL_CHUNK - 1) / DOM_PL_CHUNK);
     ray_pool_t* pool = ray_pool_get();
+    dom_preload_cancel_for_test();
     if (ray_pool_par_dispatch_ok(pool, nc, 2))
         ray_pool_dispatch_n(pool, dom_preload_fn, &x, (uint32_t)nc);
     else
         dom_preload_fn(&x, 0, 0, nc);
     close(fd);
+    if (ray_interrupted()) {
+        /* Cancelled (the chunks after it, or the pool's tasks, skipped): the
+         * file is not read whole, and the read stays due for the next broad
+         * reader, which finds what this one read in the page cache. */
+        dom_lock();
+        d->preloaded = 0;
+        dom_unlock();
+        atomic_fetch_sub_explicit(&g_dom_preloaded, (int64_t)size, memory_order_relaxed);
+        return 0;
+    }
     if (trace)
         ray_esc_fprintf(stderr, "sym preload %s: read %zu B in %.2f s (leaves %lld B, needs %lld B)\n",
                 d->path, size, (double)(ray_profile_now_ns() - t0) / 1e9,
                 (long long)left, (long long)headroom);
+    return 1;
 #else
     (void)d; (void)headroom;
+    return -1;
 #endif
+}
+
+void ray_sym_domain_preload_arm(ray_sym_domain_t* d, int64_t headroom) {
+    if (!d || d->kind != DOM_FILE || headroom < 0) return;
+    /* tables sharing the file: the smallest headroom any of them asks for */
+    int64_t want = headroom + 1;
+    int64_t cur = atomic_load_explicit(&d->preload_due, memory_order_relaxed);
+    while ((cur == 0 || want < cur) &&
+           !atomic_compare_exchange_weak_explicit(&d->preload_due, &cur, want,
+                                                  memory_order_relaxed, memory_order_relaxed))
+        ;
+}
+
+/* The read an open left due, taken by the one caller that finds it so;
+ * one refused for now stays due for the next broad reader. */
+static void dom_preload_due(ray_sym_domain_t* d) {
+    int64_t want = atomic_exchange_explicit(&d->preload_due, 0, memory_order_relaxed);
+    if (want > 0 && dom_preload(d, want - 1) == 0)
+        ray_sym_domain_preload_arm(d, want - 1);
 }
 
 static void dom_preload_release(ray_sym_domain_t* d) {
@@ -2385,6 +2498,12 @@ bool ray_sym_domain_is_text(const ray_sym_domain_t* dom) {
     return dom && dom->text;
 }
 
+bool ray_sym_domain_nul_seen(ray_sym_domain_t* dom) {
+    if (!dom) return false;
+    if (dom->kind == DOM_RUNTIME) return ray_sym_nul_seen();
+    return atomic_load_explicit(&dom->nul_seen, memory_order_acquire);
+}
+
 void ray_sym_domain_retain(ray_sym_domain_t* dom) {
     if (!dom || dom->immortal) return;
     dom_lock();
@@ -2508,6 +2627,23 @@ bool ray_sym_domain_raw_cold(const ray_sym_domain_raw_t* r) {
 #endif
 }
 
+void ray_sym_domain_raw_want(const ray_sym_domain_raw_t* r, int64_t n) {
+    /* n rows name at most n entries: below an eighth of the dictionary
+     * their faults read less than the whole file would */
+    if (n < RAY_SYM_WANT_MIN || n < r->count / 8 || r->count < RAY_SYM_WANT_MIN || !r->dom ||
+        r->dom->kind != DOM_FILE ||
+        !atomic_load_explicit(&r->dom->preload_due, memory_order_relaxed)) return;
+#if defined(__linux__)
+    if (!ray_sym_domain_raw_cold(r)) return;   /* in the page cache already */
+#else
+    /* residency unknown: the broad reader takes the read (RAY_SYM_COLD as
+     * on Linux) */
+    const char* force = getenv("RAY_SYM_COLD");
+    if (force && force[0] == '0') return;
+#endif
+    dom_preload_due(r->dom);
+}
+
 void ray_sym_domain_raw_unpin(ray_sym_domain_t* dom) {
     (void)dom;   /* the snapshot outlives its readers by contract: no pin
                   * across a reopen (domain.h, ray_sym_domain_raw_pin) */
@@ -2516,6 +2652,11 @@ void ray_sym_domain_raw_unpin(ray_sym_domain_t* dom) {
  * can branch on NULL == "runtime domain, ids pass through".  Never
  * indexed: every position is out of range when count == 0. */
 static const int64_t g_empty_lut[1] = { -1 };
+
+const int64_t* ray_sym_domain_runtime_lut_built(ray_sym_domain_t* dom) {
+    if (!dom || dom->kind != DOM_FILE) return NULL;
+    return atomic_load_explicit(&dom->runtime_lut, memory_order_acquire);
+}
 
 const int64_t* ray_sym_domain_runtime_lut(ray_sym_domain_t* dom) {
     if (!dom || dom->kind == DOM_RUNTIME) return NULL;
@@ -2537,9 +2678,10 @@ const int64_t* ray_sym_domain_runtime_lut(ray_sym_domain_t* dom) {
         /* THE sanctioned interning of a file vocabulary into the global
          * table: one sequential pass over the VOCABULARY (never the
          * rows), straight from the records — no domain atom is made for
-         * it.  Callers that hand ids to ray_pool_dispatch workers
-         * must request this LUT during sequential setup — interning
-         * inside a worker violates sym.c's frozen-table rule. */
+         * it.  Kernels that hand ids to ray_pool_dispatch workers
+         * request this LUT during sequential setup, so their workers
+         * only read it; a pmap worker's call may build it here (any
+         * thread may intern, #2630). */
         size_t off = dom->rec0;
         for (int64_t i = 0; i < count; i++) {
             const char* p = NULL;
@@ -2547,7 +2689,9 @@ const int64_t* ray_sym_domain_runtime_lut(ray_sym_domain_t* dom) {
             if (!dom_next_locked(dom, i, &off, &p, &l)) {
                 ray_sys_free(lut); dom_unlock(); return NULL;
             }
-            lut[i] = ray_sym_intern(p, l);
+            /* the file's names as written: one with a NUL byte, from
+             * before table/sym.h refused new ones, enters too */
+            lut[i] = ray_sym_intern_stored(p, l);
             if (lut[i] < 0) {
                 /* 7a-review hardening: never publish a LUT carrying -1
                  * intern failures — a silent -1 makes cross-domain keys
@@ -2561,6 +2705,106 @@ const int64_t* ray_sym_domain_runtime_lut(ray_sym_domain_t* dom) {
     }
     dom_unlock();
     return lut;
+}
+
+/* The runtime id of the string at FILE position `pos` (0 <= pos < count): its
+ * bytes from the mapping (`raw`, when pinned and the position is the
+ * file's) or from its atom, interned (any thread may intern, #2630).
+ * -1: the position names no string; -2: the intern failed (out of memory). */
+static int64_t dom_runtime_id_one(ray_sym_domain_t* dom, const ray_sym_domain_raw_t* raw,
+                                  int64_t pos) {
+    const char* p = NULL;
+    size_t l = 0;
+    if (raw && pos < raw->count) {
+        p = ray_sym_domain_raw_str(raw, pos, &l);
+    } else {
+        ray_t* a = ray_sym_domain_str(dom, pos);
+        if (a) { p = ray_str_ptr(a); l = ray_str_len(a); }
+    }
+    if (!p) return -1;
+    int64_t id = ray_sym_intern(p, l);
+    return id < 0 ? -2 : id;
+}
+
+/* n more cells of FILE domain `dom` (count entries) about to be resolved
+ * one at a time, without its LUT: true when the cells resolved since the
+ * LUT was last dropped (or never built), before these, reach a
+ * RAY_SYM_ASK_PART of the vocabulary, and the LUT is built instead (it
+ * costs about what that many cells did).  So one operation pays for its
+ * own cells only, however many there are, and repeated operations on a few
+ * cells of a large vocabulary cost at most about one build more than
+ * building it first.  One count for every thread: pool workers' cells
+ * (pmap's calls) add to it as the calling thread's do, and which of them
+ * passes the mark first and builds the LUT (under the lock) is a matter of
+ * timing, which no answer depends on. */
+static bool dom_rt_ask(ray_sym_domain_t* dom, int64_t n, int64_t count) {
+    return atomic_fetch_add_explicit(&dom->rt_asks, n, memory_order_relaxed) >= count / RAY_SYM_ASK_PART;
+}
+
+int64_t ray_sym_domain_runtime_id(ray_sym_domain_t* dom, int64_t pos) {
+    if (!dom || dom->kind == DOM_RUNTIME) return pos;
+    if (dom->kind == DOM_IMPORT) return -1;
+    int64_t count = atomic_load_explicit(&dom->count, memory_order_acquire);
+    if (pos < 0 || pos >= count) return -1;
+    const int64_t* lut = atomic_load_explicit(&dom->runtime_lut, memory_order_acquire);
+    if (!lut && (count <= RAY_SYM_LUT_SMALL || dom_rt_ask(dom, 1, count)))
+        lut = ray_sym_domain_runtime_lut(dom);   /* NULL on OOM: the one lookup */
+    if (lut) return lut[pos];
+    ray_sym_domain_raw_t raw;
+    bool pinned = ray_sym_domain_raw_pin(dom, &raw);
+    int64_t id = dom_runtime_id_one(dom, pinned ? &raw : NULL, pos);
+    return id < 0 ? -1 : id;
+}
+
+bool ray_sym_domain_runtime_ids(ray_sym_domain_t* dom, const void* cells, uint8_t attrs,
+                                int64_t n, int64_t* out, int64_t* bad) {
+    if (bad) *bad = -1;
+    if (!dom || dom->kind == DOM_RUNTIME) {
+        for (int64_t i = 0; i < n; i++) out[i] = ray_read_sym(cells, i, RAY_SYM, attrs);
+        return true;
+    }
+    if (dom->kind == DOM_IMPORT) {
+        for (int64_t i = 0; i < n; i++) out[i] = -1;
+        if (bad && n > 0) *bad = 0;
+        return true;
+    }
+    int64_t count = atomic_load_explicit(&dom->count, memory_order_acquire);
+    const int64_t* lut = atomic_load_explicit(&dom->runtime_lut, memory_order_acquire);
+    if (!lut && n > 0 && (n >= count / 2 || count <= RAY_SYM_LUT_SMALL || dom_rt_ask(dom, n, count)) &&
+        !(lut = ray_sym_domain_runtime_lut(dom)))
+        return false;
+    if (lut) {
+        for (int64_t i = 0; i < n; i++) {
+            int64_t p = ray_read_sym(cells, i, RAY_SYM, attrs);
+            if (RAY_LIKELY(p >= 0 && p < count)) { out[i] = lut[p]; continue; }
+            out[i] = -1;
+            if (bad && *bad < 0) *bad = i;
+        }
+        return true;
+    }
+    /* A few cells of a large vocabulary: each one's string interned, a
+     * repeat of a recent position answered from a small memo. */
+    ray_sym_domain_raw_t raw;
+    bool pinned = ray_sym_domain_raw_pin(dom, &raw);
+    enum { MEMO = 256 };
+    int64_t memo_pos[MEMO], memo_id[MEMO];
+    for (int i = 0; i < MEMO; i++) memo_pos[i] = -1;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t p = ray_read_sym(cells, i, RAY_SYM, attrs);
+        if (p < 0 || p >= count) {
+            out[i] = -1;
+            if (bad && *bad < 0) *bad = i;
+            continue;
+        }
+        int m = (int)(p & (MEMO - 1));
+        if (memo_pos[m] == p) { out[i] = memo_id[m]; continue; }
+        int64_t id = dom_runtime_id_one(dom, pinned ? &raw : NULL, p);
+        if (id == -2) return false;
+        memo_pos[m] = p;
+        memo_id[m] = id;
+        out[i] = id;
+    }
+    return true;
 }
 
 /* (Re)build the reverse index over every published entry.  Called under
@@ -2658,6 +2902,190 @@ int64_t ray_sym_domain_find(ray_sym_domain_t* dom, const char* str, size_t len) 
     int64_t found = dom_probe_locked(dom, h, str, len);
     dom_unlock();
     return found;
+}
+
+/* One pass over the records of d's mapped file (every entry d holds while
+ * it has no reverse index) for the n strings (out[k] = -1 on entry, set to
+ * a position when found): a block of the record index whose lengths match
+ * none of the strings left is passed over without reading its records,
+ * and the pass ends once every string is found.  What it does counts to
+ * d->scan_seen, in records the index build would read: a record read
+ * counts once for each string it is compared with (once at least), a
+ * block passed over a sixteenth a record for each distinct length its
+ * lengths were tested against.  The pass gives up once the
+ * count reaches d's entry count (one build's worth): 1 done, -1 given up
+ * (the caller builds the index), 0 out of memory (a compressed entry's
+ * decode).  Under the lock. */
+static int dom_scan_few_locked(ray_sym_domain_t* d, int64_t n, const char* const* strs,
+                               const size_t* lens, int64_t* out) {
+    int64_t left = n, cost = 0, passed = 0;
+    const int64_t budget = d->base_count - d->scan_seen;
+    const dom_ixb_t* ib = d->blk->ib;
+    int64_t base = d->base_count;
+    /* the distinct lengths of the strings left (a long one is told by the
+     * escape alone): what a block's lengths are tested against */
+    uint16_t tl[RAY_SYM_FIND_FEW];
+    int64_t nt = 0, tl_left = -1;
+    int rc = 1;
+    for (int64_t k = 0; k * DOM_IX_STRIDE < base && left; k++) {
+        if (cost + (passed >> 4) >= budget) { rc = -1; break; }
+        if (tl_left != left) {
+            nt = 0;
+            for (int64_t q = 0; q < n; q++) {
+                if (out[q] >= 0 || lens[q] >= DOM_LEN_LONG) continue;
+                int64_t t = 0;
+                while (t < nt && tl[t] != (uint16_t)lens[q]) t++;
+                if (t == nt) tl[nt++] = (uint16_t)lens[q];
+            }
+            tl_left = left;
+        }
+        int64_t lo = k * DOM_IX_STRIDE;
+        int64_t hi = lo + DOM_IX_STRIDE < base ? lo + DOM_IX_STRIDE : base;
+        const uint16_t* bl = ib[k].len;
+        int any = 0;
+        for (int j = 0; j < (int)DOM_IX_STRIDE; j++) any |= bl[j] == DOM_LEN_LONG;
+        for (int64_t t = 0; t < nt && !any; t++)
+            for (int j = 0; j < (int)DOM_IX_STRIDE; j++) any |= bl[j] == tl[t];
+        if (!any) { passed += (hi - lo) * (nt ? nt : 1); continue; }
+        const uint8_t* p = (const uint8_t*)d->map + ib[k].off;
+        for (int64_t j = lo; j < hi && left; j++) {
+            uint32_t rl = dom_rd32(p);
+            const uint8_t* rec = p + 4;
+            p = rec + rl;
+            size_t dl = d->z ? dom_z_len(d->z, ib, j, rec, rl) : (size_t)rl;
+            const uint8_t* bytes = NULL;
+            int64_t cmp = 0;
+            for (int64_t q = 0; q < n; q++) {
+                if (out[q] >= 0 || lens[q] != dl) continue;
+                cmp++;
+                if (!bytes && !(bytes = d->z ? dom_z_decode_locked(d, rec, rl, dl) : rec))
+                    return 0;
+                if (dl == 0 || memcmp(bytes, strs[q], dl) == 0) { out[q] = j; left--; }
+            }
+            cost += cmp ? cmp : 1;
+        }
+    }
+    d->scan_seen += cost + (passed >> 4);
+    return rc;
+}
+
+/* The strings of DOM_FIND_MEMO_LEN bytes at most a domain's lookups of a
+ * few strings found or missed last (struct ray_sym_domain_s.find_memo). */
+#define DOM_FIND_MEMO     16
+#define DOM_FIND_MEMO_LEN 48
+typedef struct dom_find_memo_s {
+    uint32_t hash;
+    uint16_t len;
+    bool     used;
+    int64_t  pos;      /* -1: absent while the domain held `count` entries */
+    int64_t  count;
+    char     str[DOM_FIND_MEMO_LEN];
+} dom_find_memo_t;
+
+static int64_t dom_find_memo_get_locked(ray_sym_domain_t* d, uint32_t h, const char* str,
+                                        size_t len, int64_t count) {
+    for (int k = 0; d->find_memo && k < DOM_FIND_MEMO; k++) {
+        const dom_find_memo_t* m = &d->find_memo[k];
+        if (!m->used || m->hash != h || m->len != len || memcmp(m->str, str, len) != 0) continue;
+        if (m->pos >= 0) return m->pos;
+        return m->count == count ? -1 : -2;
+    }
+    return -2;
+}
+
+static void dom_find_memo_put_locked(ray_sym_domain_t* d, uint32_t h, const char* str,
+                                     size_t len, int64_t pos, int64_t count) {
+    if (len > DOM_FIND_MEMO_LEN) return;
+    if (!d->find_memo) {
+        d->find_memo = (dom_find_memo_t*)ray_sys_alloc(DOM_FIND_MEMO * sizeof(dom_find_memo_t));
+        if (!d->find_memo) return;
+        memset(d->find_memo, 0, DOM_FIND_MEMO * sizeof(dom_find_memo_t));
+    }
+    dom_find_memo_t* m = NULL;
+    for (int k = 0; k < DOM_FIND_MEMO && !m; k++) {
+        dom_find_memo_t* e = &d->find_memo[k];
+        if (e->used && e->hash == h && e->len == len && memcmp(e->str, str, len) == 0) m = e;
+    }
+    if (!m) m = &d->find_memo[d->find_memo_next++ % DOM_FIND_MEMO];
+    m->hash = h; m->len = (uint16_t)len; m->used = true; m->pos = pos; m->count = count;
+    memcpy(m->str, str, len);
+}
+
+static bool dom_find_few_locked(ray_sym_domain_t* dom, int64_t n, const char* const* strs,
+                                const size_t* lens, int64_t* out, int64_t count);
+
+bool ray_sym_domain_find_few(ray_sym_domain_t* dom, int64_t n, const char* const* strs,
+                             const size_t* lens, int64_t* out) {
+    for (int64_t q = 0; q < n; q++) out[q] = -1;
+    if (!dom || n <= 0) return true;
+    if (dom->kind == DOM_RUNTIME) {
+        for (int64_t q = 0; q < n; q++) out[q] = strs[q] ? ray_sym_find(strs[q], lens[q]) : -1;
+        return true;
+    }
+    if (dom->kind == DOM_IMPORT) return true;
+    int64_t count = atomic_load_explicit(&dom->count, memory_order_acquire);
+    if (count == 0) return true;
+    if (n > RAY_SYM_FIND_FEW) {
+        dom_lock();
+        bool ok = dom_find_few_locked(dom, n, strs, lens, out, count);
+        dom_unlock();
+        return ok;
+    }
+    /* the strings a lookup found or missed lately answer at once; the rest
+     * are looked up and remembered */
+    const char* left[RAY_SYM_FIND_FEW];
+    uint32_t hs[RAY_SYM_FIND_FEW];
+    int64_t m = 0;
+    dom_lock();
+    for (int64_t q = 0; q < n; q++) {
+        left[q] = NULL;
+        if (!strs[q]) continue;
+        hs[q] = (uint32_t)ray_hash_bytes(strs[q], lens[q]);
+        int64_t p = dom_find_memo_get_locked(dom, hs[q], strs[q], lens[q], count);
+        if (p >= -1) { out[q] = p; continue; }
+        left[q] = strs[q];
+        m++;
+    }
+    bool ok = m == 0 || dom_find_few_locked(dom, n, left, lens, out, count);
+    for (int64_t q = 0; ok && m && q < n; q++)
+        if (left[q]) dom_find_memo_put_locked(dom, hs[q], left[q], lens[q], out[q], count);
+    dom_unlock();
+    return ok;
+}
+
+/* ray_sym_domain_find_few's lookup of the strings not NULL in strs, under
+ * the lock: out[q] is set for each of them. */
+static bool dom_find_few_locked(ray_sym_domain_t* dom, int64_t n, const char* const* strs,
+                                const size_t* lens, int64_t* out, int64_t count) {
+    /* Without the reverse index every entry is a record of the mapped
+     * file: an append builds the index first, and an extend maps the
+     * grown file whole. */
+    if (!dom->buckets && n <= RAY_SYM_FIND_FEW &&
+        dom->scan_seen < count) {
+        const char* sv[RAY_SYM_FIND_FEW] = { 0 };
+        size_t lv[RAY_SYM_FIND_FEW] = { 0 };
+        int64_t m = 0, at[RAY_SYM_FIND_FEW], pos[RAY_SYM_FIND_FEW];
+        for (int64_t q = 0; q < n; q++)
+            if (strs[q]) { sv[m] = strs[q]; lv[m] = lens[q]; pos[m] = -1; at[m++] = q; }
+        int rc = dom_scan_few_locked(dom, m, sv, lv, pos);
+        if (rc == 0) return false;
+        if (rc > 0) {
+            for (int64_t i = 0; i < m; i++) out[at[i]] = pos[i];
+            return true;
+        }
+        /* the passes have done a build's worth: the index answers */
+    }
+    if (!dom->buckets && !dom_build_index_locked(dom, 0)) return false;
+    for (int64_t q = 0; q < n; q++)
+        if (strs[q])
+            out[q] = dom_probe_locked(dom, (uint32_t)ray_hash_bytes(strs[q], lens[q]),
+                                      strs[q], lens[q]);
+    return true;
+}
+
+int64_t ray_sym_domain_find_one(ray_sym_domain_t* dom, const char* str, size_t len) {
+    int64_t pos = -1;
+    return str && ray_sym_domain_find_few(dom, 1, &str, &len, &pos) ? pos : -1;
 }
 
 /* ---- translation cache (ray_sym_domain_xlat) ------------------------------ */
@@ -2873,6 +3301,8 @@ static int64_t dom_append_locked(ray_sym_domain_t* d, uint32_t h,
      * only the file prefix [0, base_count)). */
     ray_t* s = ray_arena_str(d->arena, str, len);
     if (!s) return -1;
+    if (ray_sym_has_nul(str, len))
+        atomic_store_explicit(&d->nul_seen, true, memory_order_relaxed);
 
     (void)dom_slot_set_locked(d, count, s);   /* its chunk exists (above) */
     atomic_store_explicit(&d->count, count + 1, memory_order_release);
@@ -2900,14 +3330,18 @@ static int64_t dom_append_locked(ray_sym_domain_t* d, uint32_t h,
             abort();
         }
         atomic_store_explicit(&d->runtime_lut, NULL, memory_order_release);
+        atomic_store_explicit(&d->rt_asks, 0, memory_order_relaxed);
     }
 
     return count;
 }
 
-int64_t ray_sym_domain_intern(ray_sym_domain_t* dom, const char* str, size_t len) {
+/* stored: the text of an existing symbol, which may hold a NUL byte
+ * (ray_sym_domain_intern_stored); else a new name with one is refused. */
+static int64_t dom_intern(ray_sym_domain_t* dom, const char* str, size_t len, bool stored) {
     if (!dom || !str) return -1;
-    if (dom->kind == DOM_RUNTIME) return ray_sym_intern(str, len);
+    if (dom->kind == DOM_RUNTIME)
+        return stored ? ray_sym_intern_stored(str, len) : ray_sym_intern(str, len);
     if (dom->kind == DOM_IMPORT) {
         uint64_t h = ray_hash_bytes(str, len);
         int64_t pos = -1;
@@ -2934,9 +3368,19 @@ int64_t ray_sym_domain_intern(ray_sym_domain_t* dom, const char* str, size_t len
 
     uint32_t h = (uint32_t)ray_hash_bytes(str, len);
     int64_t pos = dom_probe_locked(dom, h, str, len);
-    if (pos < 0) pos = dom_append_locked(dom, h, str, len);
+    /* a symbol is a name (sym.h): no new one with a NUL byte */
+    if (pos < 0 && (stored || !ray_sym_has_nul(str, len)))
+        pos = dom_append_locked(dom, h, str, len);
     dom_unlock();
     return pos;
+}
+
+int64_t ray_sym_domain_intern(ray_sym_domain_t* dom, const char* str, size_t len) {
+    return dom_intern(dom, str, len, false);
+}
+
+int64_t ray_sym_domain_intern_stored(ray_sym_domain_t* dom, const char* str, size_t len) {
+    return dom_intern(dom, str, len, true);
 }
 
 /* ---- batch intern ---------------------------------------------------------- */
@@ -2974,6 +3418,9 @@ typedef struct {
     /* Set when a probe met an entry it could not compare (no atom, no
      * raw bytes): the misses are then resolved under the lock instead. */
     _Atomic(bool)        unsure;
+    /* Set when a distinct miss holds a NUL byte: the serial path refuses
+     * it (sym.h) before it appends anything. */
+    _Atomic(bool)        nul;
     int                  part_shift;
 } dom_batch_ctx_t;
 
@@ -3049,6 +3496,8 @@ static void dom_batch_dedupe_fn(void* raw, uint32_t wid, int64_t start, int64_t 
             } else {
                 tab[slot] = i;
                 b->uniq[lo + k++] = i;
+                if (ray_sym_has_nul(b->strs[i], b->lens[i]))
+                    atomic_store_explicit(&b->nul, true, memory_order_relaxed);
             }
         }
         b->uniq_n[p] = k;
@@ -3140,10 +3589,18 @@ static void dom_batch_cancel_for_test(int phase) {
 #else
 #define dom_batch_cancel_for_test(...) ((void)0)
 #endif
+static void dom_preload_cancel_for_test(void) {
+    dom_batch_cancel_for_test(RAY_SYM_DOMAIN_CANCEL_PRELOAD);
+}
 
 static bool dom_batch_append_serial_locked(ray_sym_domain_t* dom, int64_t n,
                                            const char* const* strs, const size_t* lens,
                                            const uint32_t* hashes, int64_t* out_pos) {
+    /* a new name with a NUL byte fails the batch before it appends any */
+    for (int64_t i = 0; i < n; i++)
+        if (out_pos[i] < 0 && ray_sym_has_nul(strs[i], lens[i]) &&
+            dom_probe_locked(dom, hashes[i], strs[i], lens[i]) < 0)
+            return false;
     for (int64_t i = 0; i < n; i++) {
         if (out_pos[i] >= 0) continue;
         int64_t pos = dom_probe_locked(dom, hashes[i], strs[i], lens[i]);
@@ -3302,6 +3759,7 @@ bool ray_sym_domain_intern_batch(ray_sym_domain_t* dom, int64_t n,
      * first; without one there is nothing to fall back to. */
     bool indexed = dom->buckets || dom_build_index_locked(dom, n + 1);
     if (!indexed) ok = false;
+    if (atomic_load_explicit(&b.nul, memory_order_relaxed)) ok = false;   /* serial: refused */
     bool unchanged = ok && dom->buckets == b.buckets &&
                      atomic_load_explicit(&dom->count, memory_order_relaxed) == b.count &&
                      !atomic_load_explicit(&b.unsure, memory_order_relaxed);
@@ -3416,6 +3874,7 @@ bool ray_sym_domain_intern_batch(ray_sym_domain_t* dom, int64_t n,
                         abort();
                     }
                     atomic_store_explicit(&dom->runtime_lut, NULL, memory_order_release);
+                    atomic_store_explicit(&dom->rt_asks, 0, memory_order_relaxed);
                 }
             } else {
                 /* Nothing published: undo the assigned positions and the
@@ -4119,8 +4578,14 @@ ray_err_t ray_sym_domain_compress(const char* path) {
             int64_t nc = (n - k0 + cb - 1) / cb;
             if (nc > wn) nc = wn;
             x.k0 = k0;
-            if (pool && nc > 1) ray_pool_dispatch_n(pool, dom_zc_chunk_fn, &x, (uint32_t)nc);
-            else dom_zc_chunk_fn(&x, 0, 0, nc);
+            if (pool && nc > 1) {
+                ray_pool_dispatch_n(pool, dom_zc_chunk_fn, &x, (uint32_t)nc);
+                /* a cancel skips the tasks: their records were never coded,
+                 * and the file must not take the domain's place */
+                if (dom_batch_cancelled(pool)) { err = RAY_ERR_CANCEL; break; }
+            } else {
+                dom_zc_chunk_fn(&x, 0, 0, nc);
+            }
             if (atomic_load_explicit(&x.oom, memory_order_relaxed)) { err = RAY_ERR_OOM; break; }
             for (int64_t c = 0; c < nc; c++) {
                 int64_t ka = k0 + c * cb, kb = ka + cb < n ? ka + cb : n;

@@ -375,14 +375,14 @@ static ray_err_t write_splayed_gen2(const char* dir, ray_t* tbl) {
     ray_t* names = ray_vec_new(RAY_STR, nc);
     for (int64_t c = 0; c < nc; c++) {
         ray_t* nm = ray_sym_str(ray_table_col_name(tbl, c));
-        char p[512];
-        if (snprintf(p, sizeof p, "%s/%.*s", dir, (int)ray_str_len(nm), ray_str_ptr(nm)) >= (int)sizeof p) { ray_release(names); return RAY_ERR_IO; }
+        char p[1024];
+        if (TEST_PATHF(p, "%s/%.*s", dir, (int)ray_str_len(nm), ray_str_ptr(nm)) >= (int)sizeof p) { ray_release(names); return RAY_ERR_IO; }
         ray_err_t e = ray_col_save_gen(ray_table_get_col_idx(tbl, c), p, 2);
         if (e != RAY_OK) { ray_release(names); return e; }
         names = ray_str_vec_append(names, ray_str_ptr(nm), ray_str_len(nm));
     }
-    char p[512];
-    if (snprintf(p, sizeof p, "%s/.d", dir) >= (int)sizeof p) { ray_release(names); return RAY_ERR_IO; }
+    char p[1024];
+    if (TEST_PATHF(p, "%s/.d", dir) >= (int)sizeof p) { ray_release(names); return RAY_ERR_IO; }
     ray_err_t e = ray_col_save(names, p);
     ray_release(names);
     return e;
@@ -394,7 +394,7 @@ static ray_err_t write_splayed_gen2(const char* dir, ray_t* tbl) {
 static ray_t* load_parted(const char* root, int gen2_mask, bool ragged) {
     static const int64_t rows[3] = { 3000, 1024, 70000 };
     {   /* the shared root symfile the SYM segments' ids resolve over */
-        char sp[512]; snprintf(sp, sizeof sp, "%s/.sym", root);
+        char sp[1024]; TEST_PATHF(sp, "%s/.sym", root);
         if (ray_test_mkdir_p(root) != 0) return NULL;
         ray_sym_domain_t* d = ray_sym_domain_open_or_create(sp);
         if (!d) return NULL;
@@ -404,8 +404,8 @@ static ray_t* load_parted(const char* root, int gen2_mask, bool ragged) {
         if (fe != RAY_OK) return NULL;
     }
     for (int p = 0; p < 3; p++) {
-        char dir[512]; snprintf(dir, sizeof dir, "%s/2024.01.0%d/t", root, p + 1);
-        char symp[512]; snprintf(symp, sizeof symp, "%s/.sym", root);
+        char dir[1024]; TEST_PATHF(dir, "%s/2024.01.0%d/t", root, p + 1);
+        char symp[1024]; TEST_PATHF(symp, "%s/.sym", root);
         ray_t* a = gen_col(RAY_I64, rows[p], true, 0);
         ray_t* s = gen_col(RAY_STR, rows[p], true, 0);
         ray_t* b = gen_col(RAY_F64, rows[p], true, 0);
@@ -421,11 +421,11 @@ static ray_t* load_parted(const char* root, int gen2_mask, bool ragged) {
         ray_release(t);
         if (e != RAY_OK) return NULL;
         if (ragged && p == 2) {
-            char f[600]; snprintf(f, sizeof f, "%s/b", dir); remove(f);
+            char f[1024]; TEST_PATHF(f, "%s/b", dir); remove(f);
             ray_t* names = ray_vec_new(RAY_STR, 3);
             names = ray_str_vec_append(names, "a", 1); names = ray_str_vec_append(names, "s", 1);
             names = ray_str_vec_append(names, "y", 1);
-            snprintf(f, sizeof f, "%s/.d", dir);
+            TEST_PATHF(f, "%s/.d", dir);
             e = ray_col_save(names, f);
             ray_release(names);
             if (e != RAY_OK) return NULL;
@@ -590,7 +590,7 @@ static test_result_t test_table_col_src(void) {
 
 static test_result_t test_range_parted_boundary(void) {
     for (int p = 0; p < 2; p++) {
-        char dir[256]; snprintf(dir, sizeof dir, ray_test_tmp(CR_TMP "/pdb/2024.01.0%d/t"), p + 1);
+        char dir[1024]; TEST_PATHF(dir, "%s/pdb/2024.01.0%d/t", ray_test_tmp(CR_TMP), p + 1);
         ray_t* t = ray_table_new(1);
         ray_t* a = ray_vec_new(RAY_I64, 3000); a->len = 3000;
         for (int i = 0; i < 3000; i++) ((int64_t*)ray_data(a))[i] = p * 3000 + i;

@@ -27,19 +27,26 @@
 #include <rayforce.h>
 #include <rayforce.h>
 #include "core/runtime.h"   /* ray_runtime_t, ray_runtime_create*, __RUNTIME */
+#include "core/qlog.h"      /* ray_qlog_begin */
+#include "store/enccol.h"   /* ray_enccol_cache_bytes */
+#include "core/pool.h"      /* ray_pool_get: the process-wide worker pool */
 #include "core/sock.h"      /* ray_sock_* */
 #include "core/poll.h"      /* ray_poll_t, ray_poll_create/destroy */
 #include "core/timer.h"     /* ray_timers_t, ray_timers_pump_for */
 #include "core/platform.h"  /* ray_os_cgroup_mem_limit */
 #include "mem/heap.h"       /* ray_heap_anon_watermark */
+#include "mem/cow.h"        /* ray_rc_sync */
 #include "lang/format.h"    /* ray_fmt for eval_err */
 #include "lang/eval.h"      /* ray_raise_render */
 #include "lang/env.h"       /* ray_fn_unary */
 #include "core/termesc.h"   /* ray_esc_write: error lines escaped (#1935) */
+#include <stdatomic.h>
 #include <stdio.h>
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <time.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -50,12 +57,17 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #endif
+#ifdef RAY_OS_MACOS
+#include <pthread.h>
+#endif
 
 static char* make_tmpdir(void) {
-    char tmpl[] = "/tmp/rayforce-rt-test-XXXXXX";
-    char* dir = mkdtemp(tmpl);
-    if (!dir) return NULL;
-    return strdup(tmpl);
+    /* under the runner's per-process root, which follows TMPDIR; a test
+     * removes it whole with ray_test_rm_rf, as a saved sym file leaves a .lk */
+    char* tmpl = strdup(ray_test_tmp("/tmp/rayforce-rt-test-XXXXXX"));
+    if (!tmpl) return NULL;
+    if (!mkdtemp(tmpl)) { free(tmpl); return NULL; }
+    return tmpl;
 }
 
 /* Absent sym file: stat fails with ENOENT, which is the "first run"
@@ -63,8 +75,8 @@ static char* make_tmpdir(void) {
 static test_result_t test_create_with_sym_absent_is_ok(void) {
     char* dir = make_tmpdir();
     TEST_ASSERT_NOT_NULL(dir);
-    char path[256];
-    snprintf(path, sizeof(path), "%s/missing.sym", dir);
+    char path[1024];
+    TEST_PATHF(path, "%s/missing.sym", dir);
 
     ray_err_t err = RAY_ERR_OOM;  /* poison — should be overwritten */
     ray_runtime_t* rt = ray_runtime_create_with_sym_err(path, &err);
@@ -72,7 +84,7 @@ static test_result_t test_create_with_sym_absent_is_ok(void) {
     TEST_ASSERT_EQ_I((int)err, (int)RAY_OK);
 
     ray_runtime_destroy(rt);
-    rmdir(dir);
+    (void)ray_test_rm_rf(dir);
     free(dir);
     PASS();
 }
@@ -91,9 +103,9 @@ static test_result_t test_create_with_sym_io_error_surfaces(void) {
 
     /* Create a regular file, then ask to stat a path that treats it as a
      * directory prefix — POSIX returns ENOTDIR. */
-    char blocker[256], path[256];
-    snprintf(blocker, sizeof(blocker), "%s/not-a-dir", dir);
-    snprintf(path, sizeof(path), "%s/not-a-dir/sym", dir);
+    char blocker[1024], path[1024];
+    TEST_PATHF(blocker, "%s/not-a-dir", dir);
+    TEST_PATHF(path, "%s/not-a-dir/sym", dir);
     FILE* f = fopen(blocker, "w");
     TEST_ASSERT_NOT_NULL(f);
     fclose(f);
@@ -108,7 +120,7 @@ static test_result_t test_create_with_sym_io_error_surfaces(void) {
 
     ray_runtime_destroy(rt);
     unlink(blocker);
-    rmdir(dir);
+    (void)ray_test_rm_rf(dir);
     free(dir);
     PASS();
 }
@@ -118,14 +130,14 @@ static test_result_t test_create_with_sym_io_error_surfaces(void) {
 static test_result_t test_create_with_sym_plain_variant_absent(void) {
     char* dir = make_tmpdir();
     TEST_ASSERT_NOT_NULL(dir);
-    char path[256];
-    snprintf(path, sizeof(path), "%s/also-missing.sym", dir);
+    char path[1024];
+    TEST_PATHF(path, "%s/also-missing.sym", dir);
 
     ray_runtime_t* rt = ray_runtime_create_with_sym(path);
     TEST_ASSERT_NOT_NULL(rt);
 
     ray_runtime_destroy(rt);
-    rmdir(dir);
+    (void)ray_test_rm_rf(dir);
     free(dir);
     PASS();
 }
@@ -138,8 +150,8 @@ static test_result_t test_create_with_sym_corrupt_file(void) {
     char* dir = make_tmpdir();
     TEST_ASSERT_NOT_NULL(dir);
 
-    char path[256];
-    snprintf(path, sizeof(path), "%s/corrupt.sym", dir);
+    char path[1024];
+    TEST_PATHF(path, "%s/corrupt.sym", dir);
     FILE* f = fopen(path, "wb");
     TEST_ASSERT_NOT_NULL(f);
     /* Write STR_LIST_MAGIC ("STRL" little-endian) followed by a truncated
@@ -162,7 +174,7 @@ static test_result_t test_create_with_sym_corrupt_file(void) {
 
     ray_runtime_destroy(rt);
     unlink(path);
-    rmdir(dir);
+    (void)ray_test_rm_rf(dir);
     free(dir);
     PASS();
 }
@@ -177,8 +189,8 @@ static test_result_t test_create_with_sym_load_preserves_user_ids(void) {
     char* dir = make_tmpdir();
     TEST_ASSERT_NOT_NULL(dir);
 
-    char path[256];
-    snprintf(path, sizeof(path), "%s/ids.sym", dir);
+    char path[1024];
+    TEST_PATHF(path, "%s/ids.sym", dir);
 
     /* Pass 1: intern a name then persist the sym table. */
     ray_runtime_t* rt1 = ray_runtime_create(0, NULL);
@@ -202,10 +214,10 @@ static test_result_t test_create_with_sym_load_preserves_user_ids(void) {
     ray_runtime_destroy(rt2);
     unlink(path);
     /* ray_sym_save may also create a lock file. */
-    char lock_path[320];
-    snprintf(lock_path, sizeof(lock_path), "%s.lk", path);
+    char lock_path[1100];
+    TEST_PATHF(lock_path, "%s.lk", path);
     unlink(lock_path);
-    rmdir(dir);
+    (void)ray_test_rm_rf(dir);
     free(dir);
     PASS();
 }
@@ -250,6 +262,690 @@ static test_result_t test_lambda_self_sym_per_runtime(void) {
     PASS();
 }
 
+/* What a builtin set in one runtime is not there in the next (#2341). */
+static test_result_t state_is(const char* expr, const char* want) {
+    ray_t* r = ray_eval_str(expr);
+    TEST_ASSERT_NOT_NULL(r);
+    ray_t* s = ray_fmt(r, 0);
+    bool same = s && !RAY_IS_ERR(s) && ray_str_len(s) == strlen(want) && memcmp(ray_str_ptr(s), want, strlen(want)) == 0;
+    if (!same) fprintf(stderr, "%s: %.*s, not %s\n", expr, s ? (int)ray_str_len(s) : 0, s ? ray_str_ptr(s) : "", want);
+    if (s) ray_release(s);
+    if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r);
+    TEST_ASSERT(same, "a setting differs");
+    PASS();
+}
+#define STATE_IS(e, w) do { test_result_t t_ = state_is(e, w); if (t_.status != TEST_PASS) return t_; } while (0)
+static test_result_t test_settings_per_runtime(void) {
+    char log[1024], open[1024], save[2048];
+    TEST_PATHF(log, "%s", ray_test_tmp("/tmp/rf_settings_2341"));
+    TEST_PATHF(open, "(do (.log.open 'async \"%s\") 1)", log);
+    TEST_PATHF(save, "(do (.db.splayed.set \"%s_t/\" (table [v] (list (%% (til 200000) 7))) {compress: true}) "
+             "(set D (.db.splayed.get \"%s_t/\")) (count (reverse (at D 'v))) D)", log, log);
+    for (int pass = 0; pass < 3; pass++) {
+        ray_runtime_t* rt = ray_runtime_create(0, NULL);
+        TEST_ASSERT_NOT_NULL(rt);
+        TEST_ASSERT_FALSE(ray_interrupted());
+        TEST_ASSERT_FALSE(ray_qlog_enabled());
+        TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), 0);
+        /* not counting: the first call answers no use of the index */
+        STATE_IS("(do (set T (table [k] (list (.idx.hash (% (til 100000) 977))))) (set S (select {from: T where: (== k 5)})) (count S))", "103");
+        STATE_IS("(count (.idx.uses T))", "0");
+        STATE_IS("(do (set S (select {from: T where: (== k 5)})) (count S))", "103");
+        STATE_IS("(at (.sys.querylog.stats) 'next)", "1");
+        STATE_IS("(.ipc.txlimit)", "{bytes:268435456 frames:0}");
+        STATE_IS("(.ipc.transport)", "auto");
+        STATE_IS("(.log.posts)", "0");
+        STATE_IS("(at (.log.status) 'open)", "false");
+        STATE_IS("(at (.log.status) 'opened_ok)", "false");
+        STATE_IS("(nil? (at (.log.status) 'path))", "true");
+        STATE_IS("(try (do (.log.purge) 0) (fn [e] 1))", "1");
+        STATE_IS("(.sys.join.par.min)", "8193");
+        STATE_IS("(count (.sys.querylog))", "0");
+        STATE_IS("(count (.sys.prof))", "0");
+        STATE_IS("(do (.ipc.txlimit 2097152 7) (.ipc.transport 'tcp) 1)", "1");
+        STATE_IS("(do (.log.posts 1) (.sys.join.par.min 65536) (.sys.profile.enable 1) 1)", "1");
+        STATE_IS(open, "1");
+        STATE_IS("(.sys.querylog.enable 1)", "1");
+        ray_qlog_ctx_t qc;
+        ray_qlog_begin(&qc);
+        ray_qlog_end(&qc, "1", 1, RAY_NULL_OBJ);
+        STATE_IS("(count (.sys.querylog))", "1");
+        STATE_IS("(.ipc.txlimit)", "{bytes:2097152 frames:7}");
+        STATE_IS("(at (.log.status) 'open)", "true");
+        /* a compressed table still held, its column decoded */
+        ray_t* held = ray_eval_str(save);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(held));
+        ray_t* col = ray_table_col_idx(held, 0);
+        TEST_ASSERT(col && !RAY_IS_ERR(col), "no column");
+        TEST_ASSERT(ray_enccol_cache_bytes() > 0, "the column is not decoded");
+        ray_request_interrupt();
+        ray_runtime_destroy(rt);
+    }
+    PASS();
+}
+
+/* The membership rule asks whether a head is the name in or not-in itself
+ * by symbol id, and those ids belong to the runtime: a sym file loaded
+ * before the builtins register moves them.  Over a table with a column
+ * named in, an alias of in whose id shares in's mask bit makes the head in
+ * ask that question; with an id kept from an earlier runtime it would read
+ * the column as hiding in, and (in 1 n) would give one row instead of the
+ * membership spread over the rows (#2065). */
+static bool member_reinit_round(int64_t* in_id) {
+    *in_id = ray_sym_intern("in", 2);
+    char alias[32];
+    for (int i = 0; i < 4096; i++) {
+        int n = snprintf(alias, sizeof(alias), "member_alias_%d", i);
+        if (ray_sym_intern(alias, (size_t)n) % 64 == *in_id % 64) break;
+    }
+    char src[512];
+    snprintf(src, sizeof(src),
+             "(do (set %s in) (set ui (table [in n] (list [1 2 3] [1 2 3])))"
+             " (at (select {r: (in 1 n) from: ui}) 'r))", alias);
+    ray_t* r = ray_eval_str(src);
+    bool ok = r && !RAY_IS_ERR(r) && r->type == RAY_BOOL && ray_len(r) == 3;
+    for (int64_t i = 0; ok && i < 3; i++) ok = ((const uint8_t*)ray_data(r))[i] == 1;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    return ok;
+}
+static test_result_t test_member_own_name_per_runtime(void) {
+    char* dir = make_tmpdir();
+    TEST_ASSERT_NOT_NULL(dir);
+    char path[1024];
+    TEST_PATHF(path, "%s/pad.sym", dir);
+    FILE* f = fopen(path, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    uint32_t magic = 0x4C525453U;  /* STR_LIST_MAGIC */
+    int64_t count = 37;
+    fwrite(&magic, sizeof(magic), 1, f);
+    fwrite(&count, sizeof(count), 1, f);
+    for (int64_t i = 0; i < count; i++) {
+        char name[32];   /* id 0 is the empty symbol in every runtime */
+        uint32_t len = i ? (uint32_t)snprintf(name, sizeof(name), "member_pad_%d", (int)i) : 0;
+        fwrite(&len, sizeof(len), 1, f);
+        fwrite(name, 1, len, f);
+    }
+    fclose(f);
+
+    int64_t ids[2];
+    bool ok[2];
+    for (int pass = 0; pass < 2; pass++) {
+        ray_err_t err = RAY_OK;
+        ray_runtime_t* rt = pass ? ray_runtime_create_with_sym_err(path, &err)
+                                 : ray_runtime_create(0, NULL);
+        TEST_ASSERT_NOT_NULL(rt);
+        TEST_ASSERT_EQ_I((int)err, (int)RAY_OK);
+        ok[pass] = member_reinit_round(&ids[pass]);
+        ray_runtime_destroy(rt);
+    }
+    unlink(path);
+    char lock_path[1100];
+    TEST_PATHF(lock_path, "%s.lk", path);
+    unlink(lock_path);
+    (void)ray_test_rm_rf(dir);
+    free(dir);
+    TEST_ASSERT_TRUE(ids[0] != ids[1]);
+    TEST_ASSERT_TRUE(ok[0]);
+    TEST_ASSERT_TRUE(ok[1]);
+    PASS();
+}
+
+/* A lambda written in place whose body calls in is told by the name fn at
+ * its head, by symbol id, and that id belongs to the runtime: a sym file
+ * loaded before the builtins register moves it.  With an id kept from an
+ * earlier runtime the select would not see the lambda, and
+ * ((fn [v] (in v s)) 'x) would give one row instead of its twin's
+ * membership spread over the rows (#2054). */
+static bool in_twin_reinit_round(int64_t* fn_id) {
+    *fn_id = ray_sym_intern("fn", 2);
+    ray_t* r = ray_eval_str("(at (select {r: ((fn [v] (in v s)) 'x)"
+                            " from: (table [s] (list ['x 'b 'ax]))}) 'r)");
+    bool ok = r && !RAY_IS_ERR(r) && r->type == RAY_BOOL && ray_len(r) == 3;
+    for (int64_t i = 0; ok && i < 3; i++) ok = ((const uint8_t*)ray_data(r))[i] == 1;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    return ok;
+}
+static test_result_t test_in_twin_fn_id_per_runtime(void) {
+    char* dir = make_tmpdir();
+    TEST_ASSERT_NOT_NULL(dir);
+    char path[1024];
+    TEST_PATHF(path, "%s/pad.sym", dir);
+    FILE* f = fopen(path, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    uint32_t magic = 0x4C525453U;  /* STR_LIST_MAGIC */
+    int64_t count = 37;
+    fwrite(&magic, sizeof(magic), 1, f);
+    fwrite(&count, sizeof(count), 1, f);
+    for (int64_t i = 0; i < count; i++) {
+        char name[32];   /* id 0 is the empty symbol in every runtime */
+        uint32_t len = i ? (uint32_t)snprintf(name, sizeof(name), "twin_pad_%d", (int)i) : 0;
+        fwrite(&len, sizeof(len), 1, f);
+        fwrite(name, 1, len, f);
+    }
+    fclose(f);
+
+    int64_t ids[2];
+    bool ok[2];
+    for (int pass = 0; pass < 2; pass++) {
+        ray_err_t err = RAY_OK;
+        ray_runtime_t* rt = pass ? ray_runtime_create_with_sym_err(path, &err)
+                                 : ray_runtime_create(0, NULL);
+        TEST_ASSERT_NOT_NULL(rt);
+        TEST_ASSERT_EQ_I((int)err, (int)RAY_OK);
+        ok[pass] = in_twin_reinit_round(&ids[pass]);
+        ray_runtime_destroy(rt);
+    }
+    unlink(path);
+    char lock_path[1100];
+    TEST_PATHF(lock_path, "%s.lk", path);
+    unlink(lock_path);
+    (void)ray_test_rm_rf(dir);
+    free(dir);
+    TEST_ASSERT_TRUE(ids[0] != ids[1]);
+    TEST_ASSERT_TRUE(ok[0]);
+    TEST_ASSERT_TRUE(ok[1]);
+    PASS();
+}
+
+/* A compiled call runs in an exec area its thread's VM owns: the first call
+ * allocates it, every outermost call after it reuses it, and the VM frees it
+ * when the runtime goes.  A call nested through a builtin (a lambda mapping
+ * a lambda) takes a heap block while the area is in use, and an error that
+ * unwinds through calls, caught or not, leaves the area free for the next
+ * call: that call allocates exactly what the same call did before. */
+static int64_t exec_area_allocs(const char* src, int64_t want) {
+    ray_mem_stats_t st;
+    ray_mem_stats(&st);
+    size_t a0 = st.alloc_count;
+    ray_t* r = ray_eval_str(src);
+    bool ok = r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == want;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    ray_mem_stats(&st);
+    return ok ? (int64_t)(st.alloc_count - a0) : -1;
+}
+/* Anonymous pool bytes the calling thread's heap holds. */
+static int64_t own_heap_anon_pools(void) {
+    ray_heap_t* h = ray_tl_heap;
+    int64_t n = 0;
+    if (h)
+        for (uint32_t i = 0; i < h->pool_count; i++)
+            if (!h->pools[i].backed) n += (int64_t)BSIZEOF(h->pools[i].pool_order);
+    return n;
+}
+/* Of those, the ones that held no live block of an ended thread's when the
+ * thread adopted the heap: the pools a destroy gives back.  A pool that
+ * held one stays mapped through the destroy, the heap handed on idle again
+ * (#2114); earlier tests in the process leave such blocks. */
+static int64_t own_heap_anon_pools_returned(void) {
+    ray_heap_t* h = ray_tl_heap;
+    int64_t n = 0;
+    if (h)
+        for (uint32_t i = 0; i < h->pool_count; i++)
+            if (!h->pools[i].backed && !h->pools[i].adopted)
+                n += (int64_t)BSIZEOF(h->pools[i].pool_order);
+    return n;
+}
+/* Is the block at a in the calling thread's heap's record of the blocks an
+ * ended thread left live (#2114)? */
+static bool own_heap_records(const void* a) {
+    ray_heap_t* h = ray_tl_heap;
+    if (!h) return false;
+    for (uint64_t k = 0; k < h->adopt_n; k++)
+        if (h->adopt_live[k] == (uintptr_t)a) return true;
+    return false;
+}
+static test_result_t exec_area_cycles(bool adopts) {
+    /* The worker pool is process-wide: the first kernel that may dispatch
+     * creates it (task ring, worker slots, thread table: sys blocks) and
+     * every runtime after it reuses it, so it stays when a runtime goes.
+     * It is made before the first measurement. */
+    (void)ray_pool_get();
+    for (int pass = 0; pass < 3; pass++) {
+        /* A thread with no heap adopts an idle one (a heap an ended thread
+         * handed on) with the pools it still has, counted since before this
+         * pass, and destroying the runtime unmaps those that hold no block
+         * the ended thread left live.  Read before the heap is taken (the
+         * adoption's record of such blocks goes with the destroy), then
+         * take it, so the pools it brings are known: the runtime must leave
+         * exactly the ones it gives back less. */
+        int64_t base = ray_heap_anon_committed();
+        ray_heap_init();
+        int64_t held = own_heap_anon_pools_returned();
+        /* the case set up for it: pass 0 takes the idle heap and its pool */
+        if (adopts && pass == 0) TEST_ASSERT_TRUE(own_heap_anon_pools() > 0);
+        ray_runtime_t* rt = ray_runtime_create(0, NULL);
+        TEST_ASSERT_NOT_NULL(rt);
+        ray_t* r = ray_eval_str(
+            "(do (set f (fn [x] (+ x 1)))"
+            "    (set inner (fn [x] (if (== x 3) (+ x 'a) (* x 2))))"
+            "    (set outer (fn [v] (sum (map inner v))))"
+            "    (set mid (fn [y] (+ (f y) (outer [1 2]))))"
+            "    (set nest (fn [v] (sum (map mid v)))) 0)");
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+        ray_release(r);
+        TEST_ASSERT_TRUE(exec_area_allocs("(f 1)", 2) >= 0);   /* compiles f */
+        int64_t d0 = exec_area_allocs("(f 1)", 2);
+        int64_t d1 = exec_area_allocs("(f 1)", 2);
+        TEST_ASSERT_FMT(d0 >= 0 && d0 == d1, "%lld then %lld allocations", (long long)d0, (long long)d1);
+        /* lambda -> map -> lambda -> map -> lambda */
+        TEST_ASSERT_TRUE(exec_area_allocs("(nest [1 2 3])", 27) >= 0);
+        /* errors unwinding through nested calls, uncaught and caught */
+        r = ray_eval_str("(outer [1 2 3])");
+        TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+        ray_error_free(r);
+        r = ray_eval_str("(nest [5 6])");
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->i64 == 25);
+        ray_release(r);
+        r = ray_eval_str("(map outer (list [1] [3]))");
+        TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+        ray_error_free(r);
+        TEST_ASSERT_EQ_I(exec_area_allocs("(try (outer [3]) (fn [e] -1))", -1) >= 0, 1);
+        TEST_ASSERT_EQ_I(exec_area_allocs("(f 1)", 2), d0);
+        ray_runtime_destroy(rt);
+        TEST_ASSERT_FMT(ray_heap_anon_committed() == base - held,
+                        "pass %d: %lld bytes left committed",
+                        pass, (long long)(ray_heap_anon_committed() - (base - held)));
+    }
+    PASS();
+}
+static test_result_t test_vm_exec_area_freed_with_runtime(void) {
+    (void)ray_pool_get();
+    /* Whatever heap an earlier test left this thread is handed on idle and
+     * taken back with a fresh record, so the measure does not depend on
+     * what that test did with it since (a recorded block it freed itself
+     * no longer keeps its pool). */
+    ray_heap_abandon();
+    return exec_area_cycles(false);
+}
+
+/* A heap an ended thread handed on keeps a pool while a block of it is
+ * live, and the pool stays counted.  The block is released on this thread,
+ * which has no heap, so it is left live (ray_free_block) and the runtime
+ * that adopts the heap next keeps its pool through the destroy: memory
+ * counted before the pass, which the check must not take for the
+ * runtime's own. */
+static ray_t* g_idle_heap_blk;
+static int64_t g_idle_heap_pools;
+static void idle_heap_alloc(void* arg) {
+    (void)arg;
+    g_idle_heap_blk = ray_vec_new(RAY_I64, 16);
+    g_idle_heap_pools = own_heap_anon_pools();
+}
+static test_result_t test_vm_exec_area_freed_with_adopted_heap(void) {
+    /* Workers starting after the thread ends would adopt its heap first. */
+    (void)ray_pool_get();
+    ray_heap_abandon();   /* no heap on this thread: the runtime adopts */
+    ray_thread_t t;
+    TEST_ASSERT_TRUE(ray_thread_create(&t, idle_heap_alloc, NULL) == RAY_OK);
+    TEST_ASSERT_TRUE(ray_thread_join(t) == RAY_OK);
+    TEST_ASSERT_NOT_NULL(g_idle_heap_blk);
+    /* the ended thread's heap is idle with a counted pool */
+    TEST_ASSERT_TRUE(g_idle_heap_pools > 0);
+    ray_release(g_idle_heap_blk);   /* no heap here: left live, the pool stays */
+    g_idle_heap_blk = NULL;
+    return exec_area_cycles(true);
+}
+
+/* A block an ended thread made and kept stays valid when a runtime that
+ * adopted the thread's idle heap is destroyed: the destroy unmaps the
+ * runtime's own pools and every empty one, frees the runtime's blocks in the
+ * pool it keeps, and hands the heap on idle again, as the heap stood before
+ * the runtime took it (#2114).  Once the block is released, the next
+ * runtime to adopt the heap gives the pool back with the rest.  Committed
+ * memory is read before the thread takes the heap, so the adoption's record
+ * of the live blocks, gone with the destroy, is not counted. */
+static ray_t* g_kept_blk;
+static void kept_heap_alloc(void* arg) {
+    (void)arg;
+    g_kept_blk = ray_vec_new(RAY_I64, 16);
+    if (!g_kept_blk || RAY_IS_ERR(g_kept_blk)) return;
+    for (int64_t i = 0; i < 16; i++) ((int64_t*)ray_data(g_kept_blk))[i] = i * 7;
+    g_kept_blk->len = 16;
+}
+static bool kept_blk_intact(ray_t* v) {
+    if (v->len != 16) return false;
+    for (int64_t i = 0; i < 16; i++)
+        if (((int64_t*)ray_data(v))[i] != i * 7) return false;
+    return true;
+}
+/* A runtime on this thread, from an adopted heap, that allocates and
+ * computes and is destroyed. */
+static bool adopted_runtime_cycle(void) {
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    if (!rt) return false;
+    ray_t* r = ray_eval_str("(do (set big (til 100000)) (set f (fn [x] (+ x 1))) (sum (map f (til 1000))))");
+    bool ok = r && !RAY_IS_ERR(r) && r->i64 == 500500;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    ray_runtime_destroy(rt);
+    return ok;
+}
+static test_result_t test_runtime_destroy_keeps_adopted_live_block(void) {
+    (void)ray_pool_get();
+    ray_heap_abandon();   /* no heap on this thread: the runtime adopts */
+    ray_thread_t t;
+    TEST_ASSERT_TRUE(ray_thread_create(&t, kept_heap_alloc, NULL) == RAY_OK);
+    TEST_ASSERT_TRUE(ray_thread_join(t) == RAY_OK);
+    TEST_ASSERT_TRUE(g_kept_blk && !RAY_IS_ERR(g_kept_blk));
+    uint64_t recorded = 0;
+    for (int pass = 0; pass < 3; pass++) {
+        int64_t base = ray_heap_anon_committed();
+        ray_heap_init();
+        TEST_ASSERT_TRUE(own_heap_anon_pools() > 0);   /* the ended thread's heap */
+        TEST_ASSERT_TRUE(own_heap_records(g_kept_blk));
+        /* the runtime's own blocks die with it, in the kept pool too: the
+         * next adoption records what the ended thread left, no more */
+        if (pass == 0) recorded = ray_tl_heap->adopt_n;
+        TEST_ASSERT_FMT(ray_tl_heap->adopt_n == recorded, "pass %d: %llu blocks recorded, %llu at first",
+                        pass, (unsigned long long)ray_tl_heap->adopt_n, (unsigned long long)recorded);
+        TEST_ASSERT_TRUE(adopted_runtime_cycle());
+        /* the block, read after the destroy */
+        TEST_ASSERT_TRUE(kept_blk_intact(g_kept_blk));
+        /* its pool stays, the runtime's own are gone */
+        TEST_ASSERT_FMT(ray_heap_anon_committed() == base,
+                        "pass %d: %lld bytes left committed",
+                        pass, (long long)(ray_heap_anon_committed() - base));
+    }
+    /* released under a new runtime, which took the heap again */
+    int64_t base = ray_heap_anon_committed();
+    ray_heap_init();
+    /* every pool the heap brings but those an earlier ended thread's blocks
+     * keep; the block's own among them when no other such block is in it,
+     * as the block is released next */
+    int64_t held = own_heap_anon_pools_returned();
+    {
+        ray_heap_t* h = ray_tl_heap;
+        uintptr_t a = (uintptr_t)g_kept_blk;
+        for (uint32_t i = 0; i < h->pool_count; i++) {
+            uintptr_t pb = (uintptr_t)h->pools[i].base;
+            uintptr_t pe = pb + BSIZEOF(h->pools[i].pool_order);
+            if (a < pb || a >= pe || !h->pools[i].adopted || h->pools[i].backed) continue;
+            uint64_t others = 0;
+            for (uint64_t k = 0; k < h->adopt_n; k++)
+                if (h->adopt_live[k] >= pb && h->adopt_live[k] < pe && h->adopt_live[k] != a) others++;
+            if (others == 0) held += (int64_t)BSIZEOF(h->pools[i].pool_order);
+        }
+    }
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    TEST_ASSERT_NOT_NULL(rt);
+    ray_release(g_kept_blk);
+    g_kept_blk = NULL;
+    ray_runtime_destroy(rt);
+    /* nothing of the heap is live now: the destroy gives back all of it */
+    TEST_ASSERT_FMT(ray_heap_anon_committed() == base - held,
+                    "%lld bytes left committed",
+                    (long long)(ray_heap_anon_committed() - (base - held)));
+    PASS();
+}
+
+/* The bound of #2114's record: a block the ended thread left, which the
+ * adopting runtime frees and allocates again at the same address, reads as
+ * the ended thread's.  Its destroy keeps it and its pool mapped (the block
+ * reads as written), and runtimes created and destroyed after it keep
+ * exactly that pool: committed memory does not grow. */
+static test_result_t test_runtime_destroy_adopted_reuse_bounded(void) {
+    (void)ray_pool_get();
+    ray_heap_abandon();
+    ray_thread_t t;
+    TEST_ASSERT_TRUE(ray_thread_create(&t, kept_heap_alloc, NULL) == RAY_OK);
+    TEST_ASSERT_TRUE(ray_thread_join(t) == RAY_OK);
+    TEST_ASSERT_TRUE(g_kept_blk && !RAY_IS_ERR(g_kept_blk));
+    int64_t base = ray_heap_anon_committed();
+    ray_heap_init();
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    TEST_ASSERT_NOT_NULL(rt);
+    ray_t* old = g_kept_blk;
+    ray_release(g_kept_blk);
+    g_kept_blk = NULL;
+    ray_t* v = ray_vec_new(RAY_I64, 16);
+    TEST_ASSERT_TRUE(v == old);   /* the same address: the corner */
+    for (int64_t i = 0; i < 16; i++) ((int64_t*)ray_data(v))[i] = i * 7;
+    v->len = 16;
+    ray_runtime_destroy(rt);
+    TEST_ASSERT_TRUE(kept_blk_intact(v));   /* mapped, as written */
+    int64_t kept = ray_heap_anon_committed();
+    TEST_ASSERT_TRUE(kept == base);         /* the pool the block is in */
+    for (int cycle = 0; cycle < 5; cycle++) {
+        ray_heap_init();
+        TEST_ASSERT_TRUE(adopted_runtime_cycle());
+        TEST_ASSERT_TRUE(kept_blk_intact(v));
+        TEST_ASSERT_FMT(ray_heap_anon_committed() == kept,
+                        "cycle %d: %lld bytes more committed",
+                        cycle, (long long)(ray_heap_anon_committed() - kept));
+    }
+    PASS();
+}
+
+/* A block released on a thread with no heap goes back to its owner, as a
+ * release on any other thread does (#2132): onto the foreign list of the
+ * heap the ended thread left, which the next thread to take that heap
+ * drains.  That thread does not record the block as live, and its
+ * runtime's destroy keeps nothing of it. */
+static test_result_t test_runtime_heapless_release_returned(void) {
+    (void)ray_pool_get();
+    ray_heap_abandon();
+    ray_thread_t t;
+    TEST_ASSERT_TRUE(ray_thread_create(&t, kept_heap_alloc, NULL) == RAY_OK);
+    TEST_ASSERT_TRUE(ray_thread_join(t) == RAY_OK);
+    TEST_ASSERT_TRUE(g_kept_blk && !RAY_IS_ERR(g_kept_blk));
+    ray_t* blk = g_kept_blk;
+    ray_release(g_kept_blk);   /* no heap on this thread */
+    g_kept_blk = NULL;
+    ray_heap_init();
+    TEST_ASSERT_FALSE(own_heap_records(blk));   /* freed, not live */
+    TEST_ASSERT_TRUE(adopted_runtime_cycle());
+    ray_heap_init();
+    TEST_ASSERT_FALSE(own_heap_records(blk));
+    PASS();
+}
+
+/* The moment the race below can only hit by chance, held still.  A block
+ * an ended thread left, released on another thread, reads a count of 0
+ * before it is on any list: ray_release_last took the count to 0 and
+ * ray_free_node has not yet stored 1 (#2114).  A destroy that reads it as
+ * free unmaps its pool, and the releasing thread then writes into memory
+ * that is gone.  The block here is the only one its pool holds and its
+ * buddy is free, so nothing but the count could keep that pool. */
+#define INFLIGHT_N (((int64_t)1 << 21) - 4)   /* one block of half a pool */
+#define INFLIGHT_HOLDS 64
+static ray_t*  g_if_blk;
+static ray_t*  g_if_hold[INFLIGHT_HOLDS + 1];
+static int64_t g_if_nhold;
+/* Is blk in one of the n pools the heap had, [b[i], e[i])?  Told by its
+ * address, not its pool's header: gcc 12 at -O3, seeing the block just
+ * allocated, reads ray_pool_of's header load through it as a write into
+ * zero bytes (-Werror=stringop-overflow). */
+static bool inflight_in_old_pool(const ray_t* blk, const uintptr_t* b, const uintptr_t* e,
+                                 uint32_t n) {
+    uintptr_t a = (uintptr_t)blk;
+    for (uint32_t i = 0; i < n; i++)
+        if (a >= b[i] && a < e[i]) return true;
+    return false;
+}
+static void inflight_alloc(void* arg) {
+    (void)arg;
+    g_if_nhold = 0;
+    g_if_hold[g_if_nhold++] = ray_vec_new(RAY_I64, 16);   /* a pool for the rest */
+    /* The heap this thread took may be one earlier tests left, its pools
+     * holding their live blocks.  Fill the free halves of the pools it has,
+     * so the block lands in a pool of its own. */
+    static uintptr_t old_b[RAY_MAX_POOLS], old_e[RAY_MAX_POOLS];
+    uint32_t nold = ray_tl_heap->pool_count;
+    for (uint32_t i = 0; i < nold; i++) {
+        old_b[i] = (uintptr_t)ray_tl_heap->pools[i].base;
+        old_e[i] = old_b[i] + BSIZEOF(ray_tl_heap->pools[i].pool_order);
+    }
+    g_if_blk = NULL;
+    while (g_if_nhold <= INFLIGHT_HOLDS) {
+        ray_t* v = ray_vec_new(RAY_I64, INFLIGHT_N);
+        if (!v || RAY_IS_ERR(v)) return;
+        if (!inflight_in_old_pool(v, old_b, old_e, nold)) { g_if_blk = v; break; }
+        g_if_hold[g_if_nhold++] = v;
+    }
+    if (!g_if_blk) return;
+    ray_t* buddy = ray_vec_new(RAY_I64, INFLIGHT_N);
+    if (!buddy || RAY_IS_ERR(buddy)) return;
+    g_if_blk->len = 3;
+    ray_release(buddy);
+}
+static ray_heap_t* g_if_heap;
+static size_t      g_if_bytes;
+static void inflight_finish(void* arg) {
+    (void)arg;
+    ray_heap_init();   /* the idle heap the destroy handed on */
+    ray_release(g_if_blk);
+    for (int64_t i = 0; i < g_if_nhold; i++) ray_release(g_if_hold[i]);
+    g_if_blk   = NULL;
+    g_if_nhold = 0;
+    ray_mem_stats_t st;
+    ray_mem_stats(&st);
+    g_if_heap  = ray_tl_heap;
+    g_if_bytes = st.bytes_allocated;
+}
+/* A failed run returns before inflight_finish: release what it still
+ * holds, up to INFLIGHT_HOLDS + 1 blocks of half a pool and a small one,
+ * so the tests after it in this process do not take a heap that holds them.  On a thread with
+ * a heap: a release on one with none leaves the block live (#2132). */
+static void inflight_teardown(void) {
+    if (!g_if_blk && g_if_nhold == 0) return;
+    ray_heap_init();
+    if (g_if_blk) {
+        /* stopped between the two stores: as ray_free_node, then the free */
+        if (ray_atomic_load(&g_if_blk->rc) == 0) ray_atomic_store(&g_if_blk->rc, 1);
+        ray_release(g_if_blk);
+    }
+    for (int64_t i = 0; i < g_if_nhold; i++)
+        if (g_if_hold[i] && !RAY_IS_ERR(g_if_hold[i])) ray_release(g_if_hold[i]);
+    g_if_blk   = NULL;
+    g_if_nhold = 0;
+}
+static test_result_t test_runtime_destroy_adopted_inflight_keeps_pool(void) {
+    (void)ray_pool_get();
+    ray_heap_abandon();
+    ray_thread_t t;
+    TEST_ASSERT_TRUE(ray_thread_create(&t, inflight_alloc, NULL) == RAY_OK);
+    TEST_ASSERT_TRUE(ray_thread_join(t) == RAY_OK);
+    TEST_ASSERT_FMT(g_if_blk != NULL, "no fresh pool after %lld half-pool blocks",
+                    (long long)(g_if_nhold - 1));
+    TEST_ASSERT_TRUE(g_if_blk->len == 3);
+    ray_heap_init();
+    TEST_ASSERT_TRUE(own_heap_records(g_if_blk));
+    /* The setup holds: nothing else recorded in the block's pool. */
+    uintptr_t pb = (uintptr_t)ray_pool_of(g_if_blk);
+    uintptr_t pe = pb + BSIZEOF(ray_pool_of(g_if_blk)->pool_order);
+    int64_t others = 0;
+    for (uint64_t k = 0; k < ray_tl_heap->adopt_n; k++) {
+        uintptr_t a = ray_tl_heap->adopt_live[k];
+        others += a >= pb && a < pe && a != (uintptr_t)g_if_blk;
+    }
+    TEST_ASSERT_FMT(others == 0, "%lld other recorded blocks in its pool", (long long)others);
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    TEST_ASSERT_NOT_NULL(rt);
+    ray_heap_t* held = ray_tl_heap;
+    ray_atomic_store(&g_if_blk->rc, 0);   /* mid-release on another thread */
+    ray_runtime_destroy(rt);
+    TEST_ASSERT_TRUE(g_if_blk->len == 3);  /* its pool is still mapped */
+    ray_atomic_store(&g_if_blk->rc, 1);   /* ray_free_node's store, then the free */
+    TEST_ASSERT_TRUE(ray_thread_create(&t, inflight_finish, NULL) == RAY_OK);
+    TEST_ASSERT_TRUE(ray_thread_join(t) == RAY_OK);
+    /* The destroy counted the block in flight as held, so its free takes it
+     * off once: the books do not wrap below zero. */
+    TEST_ASSERT_TRUE(g_if_heap == held);   /* the heap the destroy handed on */
+    TEST_ASSERT_FMT(g_if_bytes < ((size_t)1 << 40), "%zu bytes allocated", g_if_bytes);
+    PASS();
+}
+
+/* Another thread releases the blocks an ended thread left while the
+ * runtime that adopted their heap is destroyed (#2114).  A block on its way
+ * to being freed (its count already 0, on no list yet) keeps its pool: the
+ * destroy counts a recorded block as gone only when a freelist holds it,
+ * so the releasing thread never writes into a pool unmapped under it.  The
+ * releases then land on the idle heap's foreign list, and the next thread
+ * to take that heap takes them back.
+ *
+ * The blocks come in buddy pairs, and only the first of each pair is
+ * released during the destroy; the second goes after it.  A free merges a
+ * block with a buddy whose count reads 0, and one being released reads 0
+ * before it is free, so a free next to it can take it while the releasing
+ * thread still writes it.  That holds for any free racing a release on
+ * another thread, not for the destroy alone (#2133).  With the buddy held
+ * live the destroy frees nothing next to a block in flight, so this runs
+ * the destroy against real releases, clean under the sanitizers; the
+ * moment itself, a pool whose only recorded block is in flight, is held
+ * still by the test above. */
+#define RACE_PAIRS 256
+static ray_t* g_race_a[RACE_PAIRS];
+static ray_t* g_race_b[RACE_PAIRS];
+static _Atomic int g_race_go;
+static void race_alloc(void* arg) {
+    (void)arg;
+    for (int i = 0; i < RACE_PAIRS; i++) {
+        g_race_a[i] = ray_vec_new(RAY_I64, 4);
+        g_race_b[i] = ray_vec_new(RAY_I64, 4);
+    }
+}
+static void race_release(void* arg) {
+    (void)arg;
+    ray_heap_init();      /* its frees go to the owner's foreign list: a
+                           * thread with no heap leaves the block */
+    ray_rc_sync = true;   /* counts another thread reads: atomic, as a worker's */
+    while (atomic_load_explicit(&g_race_go, memory_order_acquire) < 1) {}
+    for (int i = RACE_PAIRS; i-- > 0; ) ray_release(g_race_a[i]);
+    while (atomic_load_explicit(&g_race_go, memory_order_acquire) < 2) {}
+    for (int i = RACE_PAIRS; i-- > 0; ) ray_release(g_race_b[i]);
+}
+static test_result_t test_runtime_destroy_adopted_release_race(void) {
+    (void)ray_pool_get();
+    for (int iter = 0; iter < 16; iter++) {
+        ray_heap_abandon();
+        ray_thread_t t;
+        TEST_ASSERT_TRUE(ray_thread_create(&t, race_alloc, NULL) == RAY_OK);
+        TEST_ASSERT_TRUE(ray_thread_join(t) == RAY_OK);
+        for (int i = 0; i < RACE_PAIRS; i++)
+            TEST_ASSERT_TRUE(g_race_a[i] && !RAY_IS_ERR(g_race_a[i]) &&
+                             g_race_b[i] && !RAY_IS_ERR(g_race_b[i]));
+        ray_heap_init();
+        ray_runtime_t* rt = ray_runtime_create(0, NULL);
+        TEST_ASSERT_NOT_NULL(rt);
+        atomic_store_explicit(&g_race_go, 0, memory_order_relaxed);
+        ray_thread_t r;
+        TEST_ASSERT_TRUE(ray_thread_create(&r, race_release, NULL) == RAY_OK);
+        atomic_store_explicit(&g_race_go, 1, memory_order_release);
+        ray_runtime_destroy(rt);
+        atomic_store_explicit(&g_race_go, 2, memory_order_release);
+        TEST_ASSERT_TRUE(ray_thread_join(r) == RAY_OK);
+    }
+    PASS();
+}
+
+/* A heap that adopted an ended thread's blocks and is merged into another
+ * (ray_heap_merge) brings its record along: the destroy of the heap it
+ * joined keeps the block, as its own destroy would have (#2114). */
+static test_result_t test_runtime_merge_carries_adopted_record(void) {
+    (void)ray_pool_get();
+    ray_heap_abandon();
+    ray_thread_t t;
+    TEST_ASSERT_TRUE(ray_thread_create(&t, kept_heap_alloc, NULL) == RAY_OK);
+    TEST_ASSERT_TRUE(ray_thread_join(t) == RAY_OK);
+    TEST_ASSERT_TRUE(g_kept_blk && !RAY_IS_ERR(g_kept_blk));
+    ray_heap_init();                       /* takes the ended thread's heap */
+    ray_heap_t* adopted = ray_tl_heap;
+    TEST_ASSERT_TRUE(own_heap_records(g_kept_blk));
+    ray_heap_set_tl(NULL);
+    ray_heap_init();                       /* another heap for this thread */
+    TEST_ASSERT_TRUE(ray_tl_heap != adopted);
+    ray_heap_push_pending(adopted);
+    ray_heap_drain_pending();              /* merged into it */
+    TEST_ASSERT_TRUE(own_heap_records(g_kept_blk));
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    TEST_ASSERT_NOT_NULL(rt);
+    ray_runtime_destroy(rt);
+    TEST_ASSERT_TRUE(kept_blk_intact(g_kept_blk));
+    ray_heap_init();   /* released on a thread with no heap, it would be left */
+    ray_release(g_kept_blk);
+    g_kept_blk = NULL;
+    PASS();
+}
+
 /* Sym file whose stat st_size exceeds half of physical RAM must trigger the
  * pre-flight OOM guard and surface RAY_ERR_OOM through out_sym_err.
  * We use ftruncate to create a SPARSE file (no backing bytes), sized from
@@ -272,8 +968,8 @@ static test_result_t test_create_with_sym_oversized_file(void) {
     int64_t total_ram = (int64_t)((double)pages * (double)psize);
     off_t huge = (off_t)(total_ram / 2 + (1 << 20));
 
-    char path[256];
-    snprintf(path, sizeof(path), "%s/huge.sym", dir);
+    char path[1024];
+    TEST_PATHF(path, "%s/huge.sym", dir);
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     TEST_ASSERT((fd) >= (0), "fd >= 0");
     int rc = ftruncate(fd, huge);
@@ -289,8 +985,30 @@ static test_result_t test_create_with_sym_oversized_file(void) {
 
     ray_runtime_destroy(rt);
     unlink(path);
-    rmdir(dir);
+    (void)ray_test_rm_rf(dir);
     free(dir);
+    PASS();
+}
+
+/* Test bodies run in a row in one process, as a worker of the suite runs
+ * them: each must leave the thread and its heap in a state the next can
+ * start from.  These orders failed every time once, a test's state
+ * reaching the next (#2114): the exec-area measure counted a pool whose
+ * recorded block the merge test had freed since, and the next order hands
+ * the streaming test a block an earlier test wrote. */
+#define RUNTIME_STEP(f) do { test_result_t r_ = (f)(); if (r_.status != TEST_PASS) return r_; } while (0)
+static test_result_t test_runtime_merge_then_exec_area(void) {
+    RUNTIME_STEP(test_runtime_merge_carries_adopted_record);
+    RUNTIME_STEP(test_vm_exec_area_freed_with_runtime);
+    PASS();
+}
+/* The adoption tests whose state the exec test that runs this follows
+ * (test_exec.c). */
+test_result_t ray_test_runtime_adoption_steps(void);
+test_result_t ray_test_runtime_adoption_steps(void) {
+    RUNTIME_STEP(test_runtime_destroy_adopted_reuse_bounded);
+    RUNTIME_STEP(test_runtime_merge_carries_adopted_record);
+    RUNTIME_STEP(test_create_with_sym_oversized_file);
     PASS();
 }
 
@@ -391,6 +1109,279 @@ static test_result_t test_sock_listen_bind_fails_eaddrinuse(void) {
 
     TEST_ASSERT_EQ_I((int)srv, (int)RAY_INVALID_SOCK);
     PASS();
+}
+
+#ifndef RAY_OS_WINDOWS
+/* A listener of our own on addr (host order) and a port the kernel picks,
+ * with SO_REUSEADDR as most servers set it.  Its fd, or -1. */
+static int sock_raw_listener(uint32_t addr, uint16_t* port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family      = AF_INET;
+    sa.sin_addr.s_addr = htonl(addr);
+    socklen_t alen = sizeof(sa);
+    if (bind(fd, (struct sockaddr*)&sa, sizeof(sa)) < 0 || listen(fd, 8) < 0 ||
+        getsockname(fd, (struct sockaddr*)&sa, &alen) < 0) {
+        close(fd);
+        return -1;
+    }
+    *port = ntohs(sa.sin_port);
+    return fd;
+}
+
+/* A blocking connection to 127.0.0.1:port.  Its fd, or -1. */
+static int sock_raw_client(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family      = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port        = htons(port);
+    if (connect(fd, (struct sockaddr*)&sa, sizeof(sa)) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static uint16_t sock_port_of(int fd) {
+    struct sockaddr_in sa;
+    socklen_t alen = sizeof(sa);
+    memset(&sa, 0, sizeof(sa));
+    if (getsockname(fd, (struct sockaddr*)&sa, &alen) < 0) return 0;
+    return ntohs(sa.sin_port);
+}
+#endif
+
+/* A specific address on a port another socket listens on through the
+ * wildcard is in use: the listen fails with EADDRINUSE.  On macOS
+ * SO_REUSEADDR alone let it bind, and the two split the clients (#2612). */
+static test_result_t test_sock_listen_refused_under_wildcard(void) {
+#ifdef RAY_OS_WINDOWS
+    SKIP("POSIX sockets");
+#else
+    uint16_t port = 0;
+    int raw = sock_raw_listener(INADDR_ANY, &port);
+    TEST_ASSERT(raw >= 0, "wildcard listener");
+    ray_sock_t srv = ray_sock_listen_at("127.0.0.1", port);
+    int err = errno;
+    if (srv != RAY_INVALID_SOCK) ray_sock_close(srv);
+    close(raw);
+    TEST_ASSERT(srv == RAY_INVALID_SOCK, "127.0.0.1 bound under a wildcard listener");
+    TEST_ASSERT_EQ_I(err, EADDRINUSE);
+    PASS();
+#endif
+}
+
+/* The reverse order: the wildcard on a port a specific address listens on
+ * is in use too (#2612). */
+static test_result_t test_sock_listen_wildcard_refused_under_specific(void) {
+#ifdef RAY_OS_WINDOWS
+    SKIP("POSIX sockets");
+#else
+    uint16_t port = 0;
+    int raw = sock_raw_listener(INADDR_LOOPBACK, &port);
+    TEST_ASSERT(raw >= 0, "127.0.0.1 listener");
+    ray_sock_t srv = ray_sock_listen(port);
+    int err = errno;
+    if (srv != RAY_INVALID_SOCK) ray_sock_close(srv);
+    close(raw);
+    TEST_ASSERT(srv == RAY_INVALID_SOCK, "wildcard bound under a 127.0.0.1 listener");
+    TEST_ASSERT_EQ_I(err, EADDRINUSE);
+    PASS();
+#endif
+}
+
+#ifndef RAY_OS_WINDOWS
+/* Whether a socket that is not a connection holds port on 127.0.0.1 or the
+ * wildcard: a bind with SO_REUSEADDR there is refused. */
+static bool sock_port_held(uint16_t port) {
+    uint32_t addrs[2] = { INADDR_LOOPBACK, INADDR_ANY };
+    bool held = false;
+    for (int i = 0; i < 2 && !held; i++) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) continue;
+        int yes = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family      = AF_INET;
+        sa.sin_addr.s_addr = htonl(addrs[i]);
+        sa.sin_port        = htons(port);
+        held = bind(fd, (struct sockaddr*)&sa, sizeof(sa)) < 0 && errno == EADDRINUSE;
+        close(fd);
+    }
+    return held;
+}
+
+/* One restart: listen on host, take a connection, close the listener (and,
+ * when closed, the connection, server side first so the server's end sits
+ * in TIME_WAIT), then listen on the same port again.  NULL when the second
+ * listen succeeds and takes a new client, else what went wrong, with *err
+ * the errno of a refused second listen and *taken set when another socket
+ * holds the port by then: once the listener is closed, the kernel may hand
+ * the port to another process's bind to port 0 (another test worker's),
+ * and the refusal is then right. */
+static const char* sock_restart_case(const char* host, bool closed,
+                                     int* err, bool* taken) {
+    const char* why = NULL;
+    *err = 0;
+    *taken = false;
+    int cli = -1, cli2 = -1;
+    ray_sock_t conn = RAY_INVALID_SOCK, conn2 = RAY_INVALID_SOCK;
+    ray_sock_t srv2 = RAY_INVALID_SOCK;
+
+    ray_sock_t srv = ray_sock_listen_at(host, 0);
+    if (srv == RAY_INVALID_SOCK) return "first listen";
+    uint16_t port = sock_port_of((int)srv);
+    if (port == 0) { why = "first listen's port"; goto out; }
+    cli = sock_raw_client(port);
+    if (cli < 0) { why = "first connect"; goto out; }
+    conn = ray_sock_accept(srv);
+    if (conn == RAY_INVALID_SOCK) { why = "first accept"; goto out; }
+    if (closed) {
+        ray_sock_close(conn);
+        conn = RAY_INVALID_SOCK;
+        char b;
+        if (recv(cli, &b, 1, 0) != 0) { why = "client saw no EOF"; goto out; }
+        close(cli);
+        cli = -1;
+    }
+    ray_sock_close(srv);
+    srv = RAY_INVALID_SOCK;
+
+#ifdef RAY_OS_MACOS
+    /* The old connection must still hold the port against a bind without
+     * SO_REUSEADDR, or this would not test the rebind after a refusal. */
+    {
+        int probe = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family      = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sa.sin_port        = htons(port);
+        int rc = probe < 0 ? 0 : bind(probe, (struct sockaddr*)&sa, sizeof(sa));
+        int err = errno;
+        if (probe >= 0) close(probe);
+        if (probe < 0 || rc == 0 || err != EADDRINUSE) {
+            why = "the old connection did not hold the port";
+            goto out;
+        }
+    }
+#endif
+
+    srv2 = ray_sock_listen_at(host, port);
+    if (srv2 == RAY_INVALID_SOCK) {
+        *err = errno;
+        *taken = *err == EADDRINUSE && sock_port_held(port);
+        why = "listen right after a restart";
+        goto out;
+    }
+    cli2 = sock_raw_client(port);
+    if (cli2 < 0) { why = "connect after the restart"; goto out; }
+    conn2 = ray_sock_accept(srv2);
+    if (conn2 == RAY_INVALID_SOCK) why = "accept after the restart";
+
+out:
+    if (conn2 != RAY_INVALID_SOCK) ray_sock_close(conn2);
+    if (cli2 >= 0) close(cli2);
+    if (srv2 != RAY_INVALID_SOCK) ray_sock_close(srv2);
+    if (conn != RAY_INVALID_SOCK) ray_sock_close(conn);
+    if (cli >= 0) close(cli);
+    if (srv != RAY_INVALID_SOCK) ray_sock_close(srv);
+    return why;
+}
+#endif
+
+/* A restarted server listens again at once: the connections the old one
+ * left behind, still open or in TIME_WAIT, do not hold the port against
+ * it, on a specific address or the wildcard (#2612). */
+static test_result_t test_sock_listen_rebinds_over_old_connections(void) {
+#ifdef RAY_OS_WINDOWS
+    SKIP("POSIX sockets");
+#else
+    const char* hosts[2] = { "127.0.0.1", NULL };
+    for (int h = 0; h < 2; h++) {
+        for (int closed = 0; closed < 2; closed++) {
+            /* A port another socket took meanwhile is tried again on a
+             * fresh one, a few times. */
+            for (int attempt = 1; ; attempt++) {
+                int err;
+                bool taken;
+                const char* why = sock_restart_case(hosts[h], closed != 0, &err, &taken);
+                if (!why) break;
+                if (!taken || attempt == 5)
+                    FAILF("%s (host %s, connection %s, attempt %d, errno %d%s)",
+                          why, hosts[h] ? hosts[h] : "*",
+                          closed ? "closed" : "open", attempt, err,
+                          taken ? ", port taken by another socket" : "");
+            }
+        }
+    }
+    PASS();
+#endif
+}
+
+#ifdef RAY_OS_MACOS
+static void* sock_close_soon(void* arg) {
+    struct timespec ts = { 0, 500000 };     /* 0.5 ms */
+    nanosleep(&ts, NULL);
+    close(*(int*)arg);
+    return NULL;
+}
+#endif
+
+/* On macOS a listen refused at first (here by a socket bound to the
+ * wildcard) is bound again with SO_REUSEADDR and the overlap probed.  Two
+ * processes doing that at once for different addresses of one port see
+ * each other's probe, a socket bound to the wildcard for microseconds; a
+ * probe hit is checked again 1, 2 and 3 ms later, so a holder gone within
+ * that does not refuse the listen.  Here the holder is released 0.5 ms
+ * after the listen starts.  Measured on a 12-core Mac, idle and with every
+ * core twice oversubscribed, 30 rounds of 20: with the re-checks 18 to 20
+ * listens of 20 were taken, without them 0 to 2; at least 10 must be. */
+static test_result_t test_sock_listen_outlasts_a_transient_probe(void) {
+#ifndef RAY_OS_MACOS
+    SKIP("the probe fallback is macOS only");
+#else
+    int taken = 0;
+    for (int i = 0; i < 20; i++) {
+        int holder = socket(AF_INET, SOCK_STREAM, 0);
+        TEST_ASSERT(holder >= 0, "holder socket");
+        int yes = 1;
+        setsockopt(holder, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family      = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_ANY);
+        socklen_t alen = sizeof(sa);
+        if (bind(holder, (struct sockaddr*)&sa, sizeof(sa)) < 0 ||
+            getsockname(holder, (struct sockaddr*)&sa, &alen) < 0) {
+            close(holder);
+            FAIL("holder bind");
+        }
+        uint16_t port = ntohs(sa.sin_port);
+        pthread_t t;
+        if (pthread_create(&t, NULL, sock_close_soon, &holder) != 0) {
+            close(holder);
+            FAIL("pthread_create");
+        }
+        ray_sock_t srv = ray_sock_listen_at("127.0.0.1", port);
+        pthread_join(t, NULL);
+        if (srv != RAY_INVALID_SOCK) {
+            taken++;
+            ray_sock_close(srv);
+        }
+    }
+    TEST_ASSERT_FMT(taken >= 10, "a holder gone after 0.5 ms refused %d of 20 listens",
+                    20 - taken);
+    PASS();
+#endif
 }
 
 /* ray_sock_connect with an unresolvable hostname must return
@@ -1809,11 +2800,27 @@ const test_entry_t runtime_entries[] = {
     { "runtime/create_with_sym_corrupt_file", test_create_with_sym_corrupt_file, NULL, NULL },
     { "runtime/create_with_sym_load_preserves_user_ids", test_create_with_sym_load_preserves_user_ids, NULL, NULL },
     { "runtime/lambda_self_sym_per_runtime", test_lambda_self_sym_per_runtime, NULL, NULL },
+    { "runtime/settings_per_runtime", test_settings_per_runtime, NULL, NULL },
+    { "runtime/member_own_name_per_runtime", test_member_own_name_per_runtime, NULL, NULL },
+    { "runtime/in_twin_fn_id_per_runtime", test_in_twin_fn_id_per_runtime, NULL, NULL },
+    { "runtime/vm_exec_area_freed_with_runtime", test_vm_exec_area_freed_with_runtime, NULL, NULL },
+    { "runtime/vm_exec_area_freed_with_adopted_heap", test_vm_exec_area_freed_with_adopted_heap, NULL, NULL },
+    { "runtime/destroy_keeps_adopted_live_block", test_runtime_destroy_keeps_adopted_live_block, NULL, NULL },
+    { "runtime/destroy_adopted_reuse_bounded", test_runtime_destroy_adopted_reuse_bounded, NULL, NULL },
+    { "runtime/heapless_release_returned", test_runtime_heapless_release_returned, NULL, NULL },
+    { "runtime/destroy_adopted_inflight_keeps_pool", test_runtime_destroy_adopted_inflight_keeps_pool, NULL, inflight_teardown },
+    { "runtime/destroy_adopted_release_race", test_runtime_destroy_adopted_release_race, NULL, NULL },
+    { "runtime/merge_carries_adopted_record", test_runtime_merge_carries_adopted_record, NULL, NULL },
+    { "runtime/merge_then_exec_area", test_runtime_merge_then_exec_area, NULL, NULL },
     { "runtime/create_with_sym_oversized_file", test_create_with_sym_oversized_file, NULL, NULL },
     { "runtime/oom_sentinel_is_well_formed", test_oom_sentinel_is_well_formed, NULL, NULL },
     { "runtime/ram_limit_caps_total_ram", test_ram_limit_caps_total_ram, NULL, NULL },
     { "runtime/sock_close_invalid",                  test_sock_close_invalid,                  NULL, NULL },
     { "runtime/sock_listen_bind_fails_eaddrinuse",   test_sock_listen_bind_fails_eaddrinuse,   NULL, NULL },
+    { "runtime/sock_listen_refused_under_wildcard",  test_sock_listen_refused_under_wildcard,  NULL, NULL },
+    { "runtime/sock_listen_wildcard_refused_under_specific", test_sock_listen_wildcard_refused_under_specific, NULL, NULL },
+    { "runtime/sock_listen_rebinds_over_old_connections", test_sock_listen_rebinds_over_old_connections, NULL, NULL },
+    { "runtime/sock_listen_outlasts_a_transient_probe", test_sock_listen_outlasts_a_transient_probe, NULL, NULL },
     { "runtime/sock_connect_bad_host",               test_sock_connect_bad_host,               NULL, NULL },
     { "runtime/sock_connect_no_timeout",             test_sock_connect_no_timeout,             NULL, NULL },
 

@@ -130,7 +130,7 @@ static test_result_t test_gather_pool_range(void) {
         ray_t* t = ray_table_new(1);
         t = ray_table_add_col(t, ray_sym_intern("s", 1), v); ray_release(v);
         char dir[256]; snprintf(dir, sizeof dir, LG_TMP "/gp/2024.01.0%d/t", p + 1);
-        char symp[256]; snprintf(symp, sizeof symp, "%s", ray_test_tmp(LG_TMP "/gp/.sym"));
+        char symp[1024]; TEST_PATHF(symp, "%s", ray_test_tmp(LG_TMP "/gp/.sym"));
         TEST_ASSERT_EQ_I(ray_splay_save_mode(t, ray_test_tmp(dir), symp, RAY_COMPRESS_ON), RAY_OK);
         ray_release(t);
     }

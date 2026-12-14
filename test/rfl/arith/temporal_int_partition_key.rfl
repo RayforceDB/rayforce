@@ -1,0 +1,77 @@
+;; @also-unfused
+;; #1989: a partition key plus or minus an integer in a select lowers to the
+;; DAG as a column of the key's type does (dag_temporal_int_arith, #1302):
+;; the key scans as its wrapper (RAY_MAPCOMMON), typed as the key's values,
+;; beside an integer of the key's own lane (I32 or a literal beside a DATE
+;; key, I64 beside a TIMESTAMP key; any other stays with the builtin).  An
+;; aggregate's argument keeps the per-group builtin it had.  Before, every
+;; such pair fell to the per-row evaluator.
+;; Each pair answers as before: the parted select is held to the same select
+;; over a flat copy of the table, which #1302 holds to the builtin, for every
+;; pair and enclosing form below, over a DATE and a TIMESTAMP key, a
+;; partition without the trailing columns, an empty partition, and fused and
+;; unfused.  An output beside it now answers as it does alone: an `if` whose
+;; arms mix a symbol and a number raises, where the pair used to take the
+;; whole select to the per-row evaluator, which made it a LIST column.
+(set mk (fn [n o] (table [s v h u b w sp] (list (at ['x 'y 'z] (% (til n) 3)) (if (== 0 (% (til n) 7)) 0Nl (- (til n) o)) (as 'I16 (- (% (til n) 300) 150)) (as 'U8 (% (til n) 250)) (== 0 (% (til n) 2)) (if (== 0 (% (til n) 5)) 0Ni (as 'I32 (- (* 1000 (til n)) o))) (+ 1D00:00:00.000000000 (* 1000000 (til n)))))))
+(set mk2 (fn [n o] (table [s v h u b] (list (at ['x 'y 'z] (% (til n) 3)) (if (== 0 (% (til n) 7)) 0Nl (- (til n) o)) (as 'I16 (% (til n) 300)) (as 'U8 (% (til n) 250)) (== 0 (% (til n) 2))))))
+(.db.splayed.set "/tmp/rfl_tik/dd/2024.01.01/t/" (mk 70 0) "/tmp/rfl_tik/dd/.sym")
+(.db.splayed.set "/tmp/rfl_tik/dd/2024.01.02/t/" (mk 70 35) "/tmp/rfl_tik/dd/.sym")
+(.db.splayed.set "/tmp/rfl_tik/dd/2024.01.03/t/" (mk 70 70) "/tmp/rfl_tik/dd/.sym")
+(.db.splayed.set "/tmp/rfl_tik/dt/2024.01.01.10.00.00/t/" (mk 70 0) "/tmp/rfl_tik/dt/.sym")
+(.db.splayed.set "/tmp/rfl_tik/dt/2024.01.02.11.30.00/t/" (mk 70 35) "/tmp/rfl_tik/dt/.sym")
+(.db.splayed.set "/tmp/rfl_tik/dr/2024.01.01/t/" (mk 70 0) "/tmp/rfl_tik/dr/.sym")
+(.db.splayed.set "/tmp/rfl_tik/dr/2024.01.02/t/" (mk2 70 35) "/tmp/rfl_tik/dr/.sym")
+(.db.splayed.set "/tmp/rfl_tik/dr/2024.01.03/t/" (mk 70 70) "/tmp/rfl_tik/dr/.sym")
+(.db.splayed.set "/tmp/rfl_tik/de/2024.01.01/t/" (mk 70 0) "/tmp/rfl_tik/de/.sym")
+(.db.splayed.set "/tmp/rfl_tik/de/2024.01.02/t/" (mk 0 0) "/tmp/rfl_tik/de/.sym")
+(.db.splayed.set "/tmp/rfl_tik/de/2024.01.03/t/" (mk 70 70) "/tmp/rfl_tik/de/.sym")
+(set PDD (.db.parted.get "/tmp/rfl_tik/dd" 't))
+(set PDT (.db.parted.get "/tmp/rfl_tik/dt" 't))
+(set PDR (.db.parted.get "/tmp/rfl_tik/dr" 't))
+(set PDE (.db.parted.get "/tmp/rfl_tik/de" 't))
+(set FDD (select {from: PDD where: (>= 1 0)}))
+(set FDT (select {from: PDT where: (>= 1 0)}))
+(set FDR (select {from: PDR where: (>= 1 0)}))
+(set FDE (select {from: PDE where: (>= 1 0)}))
+(count FDR) -- 210
+(count FDE) -- 140
+
+;; the select over the key, its answers as before
+(at (select {d: (+ date 1) from: PDD take: 2}) 'd) -- [2024.01.02 2024.01.02]
+(at (select {d: (- date 1i) from: PDD take: -2}) 'd) -- [2024.01.02 2024.01.02]
+(at (select {d: (+ date w) from: PDD where: (== v 1)}) 'd) -- [2026.09.27 2122.06.22]
+(repr (at (select {d: (+ date 2147483647) from: PDD take: 1}) 'd)) -- "[-5877587.06.21]"
+;; a TIMESTAMP key is named part
+(at (select {d: (+ part 1) from: PDT take: 1}) 'd) -- [2024.01.01D10:00:00.000000001]
+(at (select {d: (- part 1i) from: PDT take: -1}) 'd) -- [2024.01.02D11:29:59.999999999]
+
+;; the differential: every pair, every enclosing form, every table
+(set R (fn [q] (try (repr (eval (parse q))) (fn [e] (format "ERR %" (at e 'code))))))
+(set X ["1" "-1" "1i" "1h" "0Ni" "0Nl" "2147483647" "2147483648" "-2147483648" "v" "w" "h" "u" "b" "(+ v 1)"])
+(set PAIRS (fn [k] (concat (raze (map (fn [x] (list (format "(+ % %)" k x) (format "(+ % %)" x k) (format "(- % %)" k x) (format "(- % %)" x k))) X)) (list (format "(+ (+ % 1) 1)" k) (format "(- (+ % 1) w)" k) (format "(+ (- % 1) v)" k)))))
+(set TSP (list "(+ part 1D00:00:00.000000000)" "(- part 0Nn)" "(+ part sp)" "(- sp part)"))
+(set FORMS (list "(select {d: % from: %})" "(select {d: % s: s from: %})" "(select {d: % from: % where: (> v 10)})" "(select {d: % from: % where: (< v -1000000)})" "(select {d: % from: % take: 5})" "(select {d: % from: % take: -5})" "(select {d: % from: % asc: v})" "(select {d: % from: % desc: d})" "(select {d: (nil? %) from: %})" "(select {d: (== % 2024.01.02) from: %})" "(select {d: (if b % 0Nd) from: %})" "(select {d: % e: (+ d 1) from: %})" "(select {d: (first %) from: % by: s})" "(select {d: (max %) from: % by: s})" "(select {d: (count %) from: % by: s})" "(select {d: (last %) from: %})" "(select {n: (count v) from: % by: {k: %}})" "(select {from: % where: (> % 2024.01.02)})" "(select {d: (xbar % 2) from: %})" "(update {d: % from: %})" "(select {d: (distinct %) from: %})"))
+(set ARMS (fn [p] (map (fn [f] (format f p "%")) FORMS)))
+(set DIFF (fn [t ps] (do (set QL (raze (map ARMS ps))) (filter QL (map (fn [q] (not (== (R (format q (concat "P" t))) (R (format q (concat "F" t)))))) QL)))))
+;; beside an output the per-row evaluator used to take: an `if` whose arms mix
+;; a symbol and a number raises as it does alone, where it was a LIST column
+;; while this pair failed to compile and so took the whole select to the
+;; evaluator (#1989)
+(R "(select {n: (if (> v 1) 'hi 0) from: PDD})") -- "ERR type"
+(R "(select {n: (if (> v 1) 'hi 0) d: (+ date 1) from: PDD})") -- "ERR type"
+(R "(select {d: (- part 1) n: (if (> v 1) 'hi 0) from: PDT})") -- "ERR type"
+(count (DIFF "DD" (PAIRS "date"))) -- 0
+(count (DIFF "DT" (concat (PAIRS "part") TSP))) -- 0
+(count (DIFF "DR" (PAIRS "date"))) -- 0
+(count (DIFF "DE" (PAIRS "date"))) -- 0
+
+;; beside other outputs, over the pairs that lower over the key
+(set LAM (fn [x] (+ x 1)))
+(set MFORMS (list "(select {n: (if (> v 1) 'hi 0) d: % from: %})" "(select {d: % n: (if (> v 1) 'hi 0) from: %})" "(select {n: (if (> v 1) 2024.01.01 12:00:00.000) d: % from: %})" "(select {n: (+ v 1) d: % from: %})" "(select {n: (LAM v) d: % from: %})" "(select {n: (if (> v 1) 'hi 0) d: % from: % where: (> v 3)})" "(select {n: (if (> v 1) 'hi 0) d: % from: % take: 4})" "(select {n: (first (if (> v 1) 'hi 0)) d: (first %) from: % by: s})" "(select {n: (count v) d: (max %) from: % by: s})" "(update {n: (if (> v 1) 'hi 0) d: % from: %})" "(select {n: (if (> v 1) 'hi 0) d: % from: % asc: v})"))
+(set MDIFF (fn [t ps] (do (set QL (raze (map (fn [p] (map (fn [f] (format f p "%")) MFORMS)) ps))) (filter QL (map (fn [q] (not (== (R (format q (concat "P" t))) (R (format q (concat "F" t)))))) QL)))))
+(set MD (list "(+ date 1)" "(- date 1i)" "(+ 2147483648 date)" "(+ date w)" "(- (+ date 1) w)"))
+(count (MDIFF "DD" MD)) -- 0
+(count (MDIFF "DR" MD)) -- 0
+(count (MDIFF "DE" MD)) -- 0
+(count (MDIFF "DT" (list "(+ part 1)" "(- part v)" "(+ 1 part)" "(- part 2)"))) -- 0

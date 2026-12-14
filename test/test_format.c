@@ -2069,8 +2069,8 @@ static bool locale_print_csv(char* out, size_t cap) {
     ray_release(f);
     if (pn == 0) return false;
     const char* path = ray_test_tmp("/tmp/rfl_fmt_locale.csv");
-    char src[256];
-    snprintf(src, sizeof src, "(.csv.write (table [a b] (list [1.5 -0.25] [1 2])) \"%s\")", path);
+    char src[1024];
+    TEST_PATHF(src, "(.csv.write (table [a b] (list [1.5 -0.25] [1 2])) \"%s\")", path);
     ray_t* w = ray_eval_str(src);
     if (!w || RAY_IS_ERR(w)) { if (w && !RAY_IS_ERR(w)) ray_release(w); return false; }
     ray_release(w);
