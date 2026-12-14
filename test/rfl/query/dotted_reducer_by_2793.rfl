@@ -20,3 +20,9 @@
 (at (select {my: (dict ['X] (list [1 2])) r: (max my.X) from: u by: g}) 'r) -- [2 2]
 ;; The parameter owns the dotted head even after a same-named output.
 ((fn [my] (at (select {my: 0 r: (sum my.X) from: u by: g}) 'r)) (dict ['X] (list [10 20 30 40]))) -- [60 40]
+;; The second argument is a group-local input too, not the global [10 20 30 40].
+(set my (dict ['X] (list [10 20 30 40])))
+(set t (table [g w] (list [0 0 1 1] [1 1 1 1])))
+(at (select {my: (dict ['X] (list [1 3])) r: (wavg w my.X) from: t by: g}) 'r) -- [2.0 2.0]
+(at (select {my: (dict ['X] (list [1 3])) r: (wsum w my.X) from: t by: g}) 'r) -- [4.0 4.0]
+(at (select {r: (wavg w my.X) my: (dict ['X] (list [1 3])) from: t by: g}) 'r) -- [15.0 35.0]

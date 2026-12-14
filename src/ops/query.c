@@ -13984,6 +13984,10 @@ static int is_group_dag_agg_expr(ray_t* expr, ray_t* tbl) {
     ray_t* iarg;
     if (simplify_agg_idiom(expr, tbl, &iop, &iarg))
         return !agg_input_needs_group_eval(iarg, tbl, iop == OP_COUNT);
+    /* The second input may also walk an earlier output (#2793). */
+    if (expr->len == 3 && (op == OP_WAVG || op == OP_WSUM || op == OP_COV ||
+                           op == OP_SCOV || op == OP_PEARSON_CORR) &&
+        elems[2]->type == RAY_LIST && agg_input_needs_group_eval(elems[2], tbl, false)) return 0;
     /* a later argument of wavg, wsum, cov, ... holding a do each group
      * evaluates: the aggregate per group, as for its first (#2311) */
     for (int64_t i = 2; !g_hoist_nodo && i < expr->len; i++)
