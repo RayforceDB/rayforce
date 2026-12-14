@@ -39055,7 +39055,10 @@ static ray_t* hoist_do_inner(ray_t* e, hoist_ctx_t* c, int depth, bool aggregate
     if (c->late && depth > 0 && is_agg_expr(e) && !hoist_has_do(e, depth) && hoist_has_do_any(e, depth))
         c->defer_tail = true;
     if (c->defer_tail) { ray_retain(e); return e; }
-    if (!hoist_has_do(e, depth)) { ray_retain(e); return e; }
+    if (!hoist_has_do(e, depth)) {
+        if (c->late && late_runtime_form(e, 0)) c->defer_tail = true;
+        ray_retain(e); return e;
+    }
     if (walk_short_any()) return query_stack_error("do");
     ray_t** es = (ray_t**)ray_data(e);
     int kind = hoist_head_kind(e);
@@ -39212,7 +39215,6 @@ static ray_t* hoist_do_inner(ray_t* e, hoist_ctx_t* c, int depth, bool aggregate
         }
         if (fns) ray_release(fns);
         if (!last || RAY_IS_ERR(last)) return last ? last : ray_error("oom", NULL);
-        if (c->late && late_runtime_form(last, 0)) return last;
         ray_t* out = hoist_do_inner(last, c, depth + 1, aggregate);
         ray_release(last);
         return out;
