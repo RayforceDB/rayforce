@@ -2118,8 +2118,8 @@ static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size) {
  * (ray_sym_domain_preload_arm): that would make every open pay for the
  * whole file, also for the queries that read no string of it.  The first
  * query that reads the entries broadly and finds the file mostly not in
- * the page cache (ray_sym_domain_raw_cold, ray_sym_domain_raw_want) reads
- * it then, once per open.  A file
+ * the page cache (ray_sym_domain_raw_want) reads it then, once per open
+ * (a read the memory rule refuses stays due for the next one).  A file
  * left out stays lazy (read by the faults of the queries that touch it).
  * The kernel still evicts these pages under pressure; the lazy path then
  * reads them again. */
@@ -2153,19 +2153,23 @@ static void dom_preload_fn(void* raw, uint32_t wid, int64_t c0, int64_t c1) {
 /* Reads the file of a FILE domain whole into the page cache, in parallel,
  * when the memory left after it (the RAM limit less the committed heap and
  * the files read so far) is at least `headroom`; else leaves it lazy.  Once
- * per domain; true when it read the file now.  RAY_SYM_PRELOAD=0 never
- * reads, =1 always; RAY_SYM_TRACE prints the decision. */
-static bool dom_preload(ray_sym_domain_t* d, int64_t headroom) {
+ * per domain.  1: read now; 0: not now (RAY_SYM_PRELOAD=0, or too little
+ * memory left: the committed heap counted is the asking query's too, so a
+ * later query may find the room); -1: never (read before, too small, or
+ * the file cannot be opened).  RAY_SYM_PRELOAD=0 never reads, =1 always;
+ * RAY_SYM_TRACE prints the decision. */
+static int dom_preload(ray_sym_domain_t* d, int64_t headroom) {
 #if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
-    if (!d || d->kind != DOM_FILE) return false;
-    dom_lock();
+    if (!d || d->kind != DOM_FILE) return -1;
+    dom_lock();   /* an append may remap the file */
     bool done = d->preloaded != 0;
-    dom_unlock();
     size_t size = d->map_size;
-    if (done || !d->map || size < DOM_PL_MIN) return false;
+    bool mapped = d->map != NULL;
+    dom_unlock();
+    if (done || !mapped || size < DOM_PL_MIN) return -1;
     const char* e = getenv("RAY_SYM_PRELOAD");
     int mode = (e && *e) ? atoi(e) : -1;   /* -1: by the memory left; 0 never; 1 always */
-    if (mode == 0) return false;
+    if (mode == 0) return 0;
     bool trace = ray_env_flag("RAY_SYM_TRACE");
     int64_t lim = ray_sys_ram_limit();
     int64_t anon = ray_heap_anon_committed();
@@ -2176,12 +2180,12 @@ static bool dom_preload(ray_sym_domain_t* d, int64_t headroom) {
         if (trace)
             ray_esc_fprintf(stderr, "sym preload %s: lazy (%zu B; would leave %lld B, needs %lld B)\n",
                     d->path, size, (long long)left, (long long)headroom);
-        return false;
+        return 0;
     }
     int fd = open(d->path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         atomic_fetch_sub_explicit(&g_dom_preloaded, (int64_t)size, memory_order_relaxed);
-        return false;
+        return -1;
     }
     /* read once: a later open leaves it due again, and two readers may
      * take the reads of two opens */
@@ -2192,7 +2196,7 @@ static bool dom_preload(ray_sym_domain_t* d, int64_t headroom) {
     if (!mine) {
         close(fd);
         atomic_fetch_sub_explicit(&g_dom_preloaded, (int64_t)size, memory_order_relaxed);
-        return false;
+        return -1;
     }
     dom_event(RAY_SYM_DOMAIN_EV_PRELOAD, d->path);
     int64_t t0 = trace ? ray_profile_now_ns() : 0;
@@ -2208,10 +2212,10 @@ static bool dom_preload(ray_sym_domain_t* d, int64_t headroom) {
         ray_esc_fprintf(stderr, "sym preload %s: read %zu B in %.2f s (leaves %lld B, needs %lld B)\n",
                 d->path, size, (double)(ray_profile_now_ns() - t0) / 1e9,
                 (long long)left, (long long)headroom);
-    return true;
+    return 1;
 #else
     (void)d; (void)headroom;
-    return false;
+    return -1;
 #endif
 }
 
@@ -2226,12 +2230,12 @@ void ray_sym_domain_preload_arm(ray_sym_domain_t* d, int64_t headroom) {
         ;
 }
 
-/* The read an open left due, taken by the one caller that finds it so.
- * True when that caller read the file whole now. */
-static bool dom_preload_due(ray_sym_domain_t* d) {
-    if (!d || d->kind != DOM_FILE) return false;
+/* The read an open left due, taken by the one caller that finds it so;
+ * one refused for now stays due for the next broad reader. */
+static void dom_preload_due(ray_sym_domain_t* d) {
     int64_t want = atomic_exchange_explicit(&d->preload_due, 0, memory_order_relaxed);
-    return want > 0 && dom_preload(d, want - 1);
+    if (want > 0 && dom_preload(d, want - 1) == 0)
+        ray_sym_domain_preload_arm(d, want - 1);
 }
 
 static void dom_preload_release(ray_sym_domain_t* d) {
@@ -2592,10 +2596,7 @@ bool ray_sym_domain_ix_info(ray_sym_domain_t* dom, ray_sym_domain_ix_info_t* out
 
 bool ray_sym_domain_raw_cold(const ray_sym_domain_raw_t* r) {
     const char* force = getenv("RAY_SYM_COLD");   /* tests: "1" cold, "0" resident */
-    if (force && force[0] == '1') {
-        if (r->ib) (void)dom_preload_due(r->dom);   /* the answer stays forced */
-        return r->ib != NULL;
-    }
+    if (force && force[0] == '1') return r->ib != NULL;
     if (force && force[0] == '0') return false;
 #if defined(__linux__)
     if (!r->ib || r->count < RAY_SYM_INDEX_STRIDE) return false;
@@ -2605,20 +2606,26 @@ bool ray_sym_domain_raw_cold(const ray_sym_domain_raw_t* r) {
         int64_t k = samples > 1 ? i * (nb - 1) / (samples - 1) : 0;
         if (!ray_vm_resident(r->map + r->ib[k].off, 1)) cold++;
     }
-    /* more than an eighth of the samples are not resident: cold, unless
-     * the read an open left due brings the file in now */
-    return cold * 8 > samples && !dom_preload_due(r->dom);
+    return cold * 8 > samples;   /* more than an eighth of the samples are not resident */
 #else
-    /* residency unknown: the broad read takes the read an open left due */
-    (void)dom_preload_due(r->dom);
+    (void)r;
     return false;
 #endif
 }
 
 void ray_sym_domain_raw_want(const ray_sym_domain_raw_t* r, int64_t n) {
     if (n < RAY_SYM_WANT_MIN || r->count < RAY_SYM_WANT_MIN || !r->dom ||
+        r->dom->kind != DOM_FILE ||
         !atomic_load_explicit(&r->dom->preload_due, memory_order_relaxed)) return;
-    (void)ray_sym_domain_raw_cold(r);
+#if defined(__linux__)
+    if (!ray_sym_domain_raw_cold(r)) return;   /* in the page cache already */
+#else
+    /* residency unknown: the broad reader takes the read (RAY_SYM_COLD as
+     * on Linux) */
+    const char* force = getenv("RAY_SYM_COLD");
+    if (force && force[0] == '0') return;
+#endif
+    dom_preload_due(r->dom);
 }
 
 void ray_sym_domain_raw_unpin(ray_sym_domain_t* dom) {

@@ -194,9 +194,10 @@ typedef struct {
 bool ray_sym_domain_raw_pin(ray_sym_domain_t* dom, ray_sym_domain_raw_t* out);
 /* Leaves the whole read of a FILE domain's file to the first query that
  * reads its entries broadly and finds it mostly not in the page cache
- * (ray_sym_domain_raw_cold, ray_sym_domain_raw_want): read then in parallel, once, when the memory
+ * (ray_sym_domain_raw_want): read then in parallel, once, when the memory
  * left after it (the RAM limit less the committed heap and the files read
- * so far) is at least `headroom`, else left lazy.  A table open calls it,
+ * so far) is at least `headroom`, else left lazy and due for the next
+ * broad reader.  A table open calls it,
  * so that opening reads no symbol file whole.  RAY_SYM_PRELOAD=0 never
  * reads, =1 always; RAY_SYM_TRACE prints the decision. */
 void ray_sym_domain_preload_arm(ray_sym_domain_t* dom, int64_t headroom);
@@ -204,16 +205,14 @@ void ray_sym_domain_raw_unpin(ray_sym_domain_t* dom);
 /* Whether most of a pinned FILE dictionary is not in the page cache: 64
  * index blocks spread over it, one page each.  A caller that would read the
  * entries its rows name in row order reads them in position order instead
- * when it is cold.  A cold file whose whole read a table open left due
- * (ray_sym_domain_preload_arm) is read now and answers resident.  Always
- * false where residency cannot be asked (the read left due is made).
- * RAY_SYM_COLD=1 / 0 (tests) answers cold / resident for every dictionary;
- * 1 still makes the read left due. */
+ * when it is cold.  Always false where residency cannot be asked.
+ * RAY_SYM_COLD=1 / 0 (tests) answers cold / resident for every dictionary. */
 bool ray_sym_domain_raw_cold(const ray_sym_domain_raw_t* r);
-/* A reader with no cold path of its own about to read `n` entries of a
- * pinned FILE dictionary: from RAY_SYM_WANT_MIN of them in a dictionary of
- * as many, a file mostly not in the page cache takes the whole read a
- * table open left due (as ray_sym_domain_raw_cold does). */
+/* A reader about to read the entries `n` rows name in a pinned FILE
+ * dictionary: from RAY_SYM_WANT_MIN rows in a dictionary of as many
+ * entries, a file mostly not in the page cache (ray_sym_domain_raw_cold)
+ * takes the whole read a table open left due (ray_sym_domain_preload_arm).
+ * Where residency cannot be asked the read is taken. */
 #define RAY_SYM_WANT_MIN 65536
 void ray_sym_domain_raw_want(const ray_sym_domain_raw_t* r, int64_t n);
 const char* ray_sym_domain_raw_str_z(const ray_sym_domain_raw_t* r, int64_t pos, size_t* len);

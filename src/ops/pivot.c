@@ -843,6 +843,7 @@ static bool if_sym_side_init(if_sym_side_t* side, ray_t* v) {
     side->dom = dom;
     side->dn = dn;
     side->raw_ok = ray_sym_domain_raw_pin(dom, &side->raw);
+    if (side->raw_ok) ray_sym_domain_raw_want(&side->raw, v->len);
     return true;
 }
 
@@ -1564,6 +1565,7 @@ static bool if_txt_side_init(if_txt_side_t* s, ray_t* v, bool scalar, int64_t le
         return true;
     }
     if (!ray_sym_domain_raw_pin(dom, &s->raw)) return false;
+    ray_sym_domain_raw_want(&s->raw, v->len);
     s->dom = dom;
     s->kind = IF_TXT_SYM_FILE;
     return true;

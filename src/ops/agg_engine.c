@@ -11569,8 +11569,9 @@ static void agg_sym_rank_free(agg_sym_rank_t* r) {
 
 static bool agg_sym_rank_build(ray_t* src, const int64_t* rows, int64_t nrows, agg_sym_rank_t* out) {
     ray_sym_domain_raw_t raw;
-    if (!ray_sym_domain_raw_pin(ray_sym_vec_domain(src), &raw) || !raw.ib ||
-        !ray_sym_domain_raw_cold(&raw)) return false;
+    if (!ray_sym_domain_raw_pin(ray_sym_vec_domain(src), &raw) || !raw.ib) return false;
+    ray_sym_domain_raw_want(&raw, nrows);
+    if (!ray_sym_domain_raw_cold(&raw)) return false;
     const void* data = ray_data(src);
     uint8_t* held = ray_calloc_raw((size_t)raw.count);
     if (!held) return false;
@@ -11687,6 +11688,9 @@ static int64_t agg_index_winner(void* raw, const int64_t* rows, int64_t count) {
     struct ray_sym_domain_s* dom = ray_sym_vec_domain(c->src);
     ray_sym_domain_raw_t vocab;
     bool vocab_ok = ray_sym_domain_raw_pin(dom, &vocab);
+    /* min / max compare every row's entry (first / last read one) */
+    if (vocab_ok && !c->rank && c->kind != OP_FIRST && c->kind != OP_LAST)
+        ray_sym_domain_raw_want(&vocab, count);
     for (int64_t j = 0; j < count; j++) {
         if ((j & 65535) == 0 && ray_interrupted()) return -1;
         int64_t r = rows[c->kind == OP_LAST ? count - 1 - j : j];

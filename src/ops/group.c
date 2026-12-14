@@ -19307,6 +19307,7 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             } else if (agg_vecs[a]->type == RAY_SYM) {
                 sc_agg_raw_ok[a] = ray_sym_domain_raw_pin(
                     ray_sym_vec_domain(agg_vecs[a]), &sc_agg_raw[a]) ? 1 : 0;
+                if (sc_agg_raw_ok[a]) ray_sym_domain_raw_want(&sc_agg_raw[a], agg_vecs[a]->len);
                 if (!sc_sym_strings)
                     ray_sym_strings_borrow(&sc_sym_strings, &sc_sym_count);
             }
@@ -20430,9 +20431,12 @@ da_path:;
                     da_ctx.agg_raw = (ray_sym_domain_raw_t*)rm;
                     da_ctx.agg_raw_ok = (uint8_t*)(rm + (size_t)n_aggs * sizeof(ray_sym_domain_raw_t));
                     for (uint32_t a = 0; a < n_aggs; a++)
-                        if (da_agg_cols[a] && da_agg_cols[a]->type == RAY_SYM)
+                        if (da_agg_cols[a] && da_agg_cols[a]->type == RAY_SYM) {
                             da_ctx.agg_raw_ok[a] = ray_sym_domain_raw_pin(
                                 ray_sym_vec_domain(da_agg_cols[a]), &da_ctx.agg_raw[a]) ? 1 : 0;
+                            if (da_ctx.agg_raw_ok[a])
+                                ray_sym_domain_raw_want(&da_ctx.agg_raw[a], da_agg_cols[a]->len);
+                        }
                 }
             }
 

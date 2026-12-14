@@ -1887,6 +1887,7 @@ ray_t* ray_dict_keys_check(ray_t* keys, const char* who) {
         ray_sym_domain_t* dom = ray_sym_vec_domain(keys);
         ray_sym_domain_raw_t raw;
         bool pinned = ray_sym_domain_raw_pin(dom, &raw);
+        if (pinned) ray_sym_domain_raw_want(&raw, n);
         int64_t empty_at = -1;
         for (int64_t i = 0; i < n && empty_at < 0; i++) {
             int64_t pos = ray_read_sym(base, i, RAY_SYM, keys->attrs);
