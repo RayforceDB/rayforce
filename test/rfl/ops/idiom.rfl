@@ -52,7 +52,7 @@
 ;; ──────────────────────────────────────────────────────────────────────
 
 ;; count(distinct): duplicates that are not adjacent, so a run-length
-;; dedup (5 runs) or a plain count (6) would both be wrong.
+;; dedup (6 runs) or a plain count (6) would both be wrong.
 (count (distinct [3 1 3 2 1 3])) -- 3
 (distinct [3 1 3 2 1 3]) -- [3 1 2]
 ;; null and 0 are different values: 0Nl must not fold into 0.
@@ -73,7 +73,7 @@
 (count (reverse [0Nl 5 0Nl 5])) -- 4
 (desc    [0Nl 5 0Nl 5]) -- [5 5 0Nl 0Nl]
 (reverse [0Nl 5 0Nl 2]) -- [2 0Nl 5 0Nl]
-;; control: count over distinct over a passthrough op — the inner asc is
+;; control: count over distinct over a passthrough op — the inner desc is
 ;; under distinct, not under count, so the result is the distinct count.
 (count (distinct (desc [0Nl 5 0Nl 5]))) -- 2
 
@@ -83,6 +83,9 @@
 (last  (asc (- [5 13 1 17] 10))) -- 7
 (first (asc (- [3.0 0.5 2.0] 2.0))) -- -1.5
 (last  (asc (- [3.0 0.5 2.0] 2.0))) -- 1.0
+;; direct null-free floating-point inputs
+(first (asc [3.0 0.5 2.0])) -- 0.5
+(last  (asc [3.0 0.5 2.0])) -- 3.0
 
 ;; null-bearing: the null lands first under asc wherever it started, so
 ;; first is the null (not min 2), and last is the max non-null.
@@ -106,8 +109,7 @@
 (first (reverse (asc [3 1 4]))) -- 4
 (last  (reverse (asc [3 1 4]))) -- 1
 
-;; a chain held by a name is shared: first/last/count on it must not
-;; rewrite it out from under the name.
+;; Stored vectors retain their values across repeated reads.
 (set LA (asc [5 2 8 2]))
 (first LA) -- 2
 (last  LA) -- 8
@@ -117,7 +119,7 @@ LA -- [2 2 5 8]
 (count LD) -- 3
 LD -- [5 2 8]
 
-;; table column with duplicates and a null (bare, OP_SCAN input)
+;; table column with duplicates and a null
 (set TI (table [v] (list [4 2 4 9 0Nl 4])))
 (count (distinct (at TI 'v))) -- 4
 (count (desc     (at TI 'v))) -- 6
