@@ -63512,10 +63512,12 @@ by_dict_done:
                         alias_expr = keyless_alias_paths(expr, &paths);
                         if (alias_expr && !RAY_IS_ERR(alias_expr)) expr = alias_expr;
                     }
+                    bool delayed_prefix = false;
                     ray_t* late_do = NULL;
                     if (!marked && !RAY_IS_ERR(alias_expr) && output_col > 0 && hoist_value_has_do(expr)) {
                         hoist_ctx_t late = { .tbl = tbl, .next = &late_do_id, .late = true };
                         late_do = hoist_value(expr, &late);
+                        delayed_prefix = late.defer_tail;
                         if (late_do && !RAY_IS_ERR(late_do)) expr = late_do;
                         else {
                             expr = dict_elems[i + 1];
@@ -63629,7 +63631,17 @@ by_dict_done:
                         select_fallback_prereduce_ctx_t pc = { .tbl = tbl };
                         reduced = select_fallback_prereduce(expr, &pc);
                         if (RAY_UNLIKELY(reduced && RAY_IS_ERR(reduced))) reduced = select_prereduce_taken(expr, tbl, reduced);
-                        if (reduced && !RAY_IS_ERR(reduced)) expr = reduced;
+                        if (reduced && !RAY_IS_ERR(reduced)) {
+                            /* Once the earlier reducers have run, lift remaining unconditional
+                             * prefixes before the evaluator fans out across rows. */
+                            if (delayed_prefix && hoist_value_has_do(reduced) && !late_runtime_form(reduced, 0)) {
+                                hoist_ctx_t resume = { .tbl = tbl, .next = &late_do_id, .late = true };
+                                ray_t* rest = hoist_value(reduced, &resume);
+                                ray_release(reduced);
+                                reduced = rest ? rest : ray_error("oom", NULL);
+                            }
+                            if (!RAY_IS_ERR(reduced)) expr = reduced;
+                        }
                     }
                     ray_t* col;
                     ray_t* expanded = NULL;
