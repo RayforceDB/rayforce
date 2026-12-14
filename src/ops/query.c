@@ -57116,14 +57116,25 @@ static ray_t* keyless_cond_arg(ray_t* e, void* ctx) {
 /* Only completed direct bindings in enclosing do blocks are visible here. */
 static bool keyless_list_head(keyless_alias_path_t* c, ray_t* h) {
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+    int64_t root = keyless_dotted_root(h);
     int64_t name = h->i64;
     for (keyless_scope_t* s = c->scope; s; s = s->outer) {
         ray_t** forms = ray_data(s->body);
         for (int64_t j = s->next - 1; j > 0; --j) {
-            if (query_lead_let_name(forms[j]) != name) continue;
-            ray_t* value = ((ray_t**)ray_data(forms[j]))[2]; /* not-a-table */
-            if (!value || value->type != -RAY_SYM || (value->attrs & ATTR_QUOTED)) return false;
-            name = value->i64;
+            ray_t* form = forms[j];
+            for (;;) {
+                int64_t bound = query_lead_let_name(form);
+                if (bound < 0) break;
+                ray_t* value = ((ray_t**)ray_data(form))[2]; /* not-a-table */
+                if (bound == root) return false;
+                if (bound == name) {
+                    if (!value || value->type != -RAY_SYM || (value->attrs & ATTR_QUOTED)) return false;
+                    name = value->i64;
+                    root = keyless_dotted_root(value);
+                    break;
+                }
+                form = value;
+            }
         }
     }
     return !ray_env_has_lexical_local(name) && !query_head_col_hides(c->tbl, name) &&
