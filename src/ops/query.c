@@ -57055,6 +57055,16 @@ static ray_t* keyless_dispatch(ray_t** args, int64_t n) {
 
 /* Keep the path evaluation at its original call site. A scalar alias
  * supplies its cell, and a row alias supplies one member per kept row. */
+static ray_t* keyless_alias_paths(ray_t* e, void* ctx);
+/* A condition selects a value but does not supply its rows. */
+typedef struct { keyless_alias_path_t* paths; int64_t index; } keyless_cond_t;
+static ray_t* keyless_cond_arg(ray_t* e, void* ctx) {
+    keyless_cond_t* args = ctx;
+    if (args->index++ != 1) return keyless_alias_paths(e, args->paths);
+    keyless_alias_path_t condition = *args->paths;
+    return keyless_alias_paths(e, &condition);
+}
+
 static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
     keyless_alias_path_t* c = ctx;
     if (!e || (e->attrs & ATTR_QUOTED) || c->depth > 64) { ray_retain(e); return e; }
@@ -57118,7 +57128,10 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
     /* Quoting hides the column from the later null-skipping walk. Track
      * exact reads within this subtree only, not across sibling calls. */
     inner.exact_read = false;
-    ray_t* mapped = select_alias_map_list(e, bind ? 2 : 1, keyless_alias_paths, &inner);
+    keyless_cond_t args = { &inner, 1 };
+    ray_t* mapped = !bind && hoist_head_kind(e) == HK_IF
+        ? select_alias_map_list(e, 1, keyless_cond_arg, &args)
+        : select_alias_map_list(e, bind ? 2 : 1, keyless_alias_paths, &inner);
     ray_t* target = e->len == 3 ? ((ray_t**)ray_data(e))[1] : NULL; /* not-a-table */
     if (target && target->type == -RAY_SYM && ray_sym_is_dotted(target->i64) &&
         c->inside_do && !bind && mapped && !RAY_IS_ERR(mapped) && mapped != e &&

@@ -282,3 +282,10 @@ effect -- 2
 (set my {X: [8 9 10]})
 (set T (table [v] (list [1 2 3])))
 (at (select {my: {X: [1 2]} c: (let z (do (let k (count my.X)) k)) from: T}) 'c) -- [2 2 2]
+(set T (table [my.X v] (list [11 22 33] [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let k (first (if (count my.X) [0Nl 7 8] [9 9 9]))) k)) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(set T (table [my.X v] (list [11 22 33] [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let k (last (if (count my.X) [7 8 0Nl] [9 9 9]))) k)) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(set T (table [my.X v] (list [0Nl 22 0Nl] [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let k (first (if (count my.X) my.X [9 9 9]))) k)) from: T}) 'c) -- [22 22 22]
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let k (last (if (count my.X) my.X [9 9 9]))) k)) from: T}) 'c) -- [22 22 22]
