@@ -37375,6 +37375,9 @@ static __attribute__((noinline)) ray_t* query_enter(ray_t** args, int64_t n, con
  * argument, a `try`, a helper's or a lambda's body) is evaluated where it
  * stands, by the evaluator. */
 
+static ray_t* keyless_edge_exact(ray_t**, int64_t);
+static ray_t* keyless_edge_cond(ray_t**, int64_t);
+static ray_t* keyless_box_scope(ray_t**, int64_t);
 enum { HK_NONE, HK_DO, HK_LET, HK_IF, HK_AND, HK_OR, HK_BUILTIN };
 static inline __attribute__((always_inline)) int hoist_head_kind_fn(ray_t* e, ray_t** fnp) {
     static _Thread_local int64_t ids[5];
@@ -37385,7 +37388,10 @@ static inline __attribute__((always_inline)) int hoist_head_kind_fn(ray_t* e, ra
         epoch = ray_sym_epoch();
     }
     ray_t* h = ((ray_t**)ray_data(e))[0];
-    if (edge_skip_call(e)) { *fnp = h; return HK_BUILTIN; }
+    if (edge_skip_call(e) || (h && h->type == RAY_VARY &&
+        ((void*)(uintptr_t)h->i64 == (void*)keyless_edge_exact ||
+         (void*)(uintptr_t)h->i64 == (void*)keyless_edge_cond ||
+         (void*)(uintptr_t)h->i64 == (void*)keyless_box_scope))) { *fnp = h; return HK_BUILTIN; }
     /* the do and let a helper's statements are written with (#2753) */
     if (h && (h == ray_registered_builtin(RAY_BI_DO) || h == ray_registered_builtin(RAY_BI_LET))) {
         *fnp = h;
@@ -57113,6 +57119,13 @@ static ray_t* keyless_cond_arg(ray_t* e, void* ctx) {
     return call;
 }
 
+static ray_t* keyless_box_scope(ray_t** args, int64_t n) {
+    if (n != 1) return ray_error("length", NULL);
+    bool saved = g_edge_mask;
+    ray_t* value = ray_eval(args[0]);
+    g_edge_mask = saved;
+    return value;
+}
 /* Resolve a potentially rebound call in the live do frame. List consumes
  * rows as cells; only non-boxing heads can propagate them to first/last. */
 static ray_t* keyless_edge_call(ray_t** args, int64_t n, bool exact) {
@@ -57266,7 +57279,21 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
         call->len = 3;
         return call;
     }
-    if (keyless_list_head(c, h)) return mapped;
+    if (keyless_list_head(c, h)) {
+        if (!inner.conditional_read) return mapped;
+        ray_t* fn = ray_fn_core_vary("do", RAY_FN_SPECIAL_FORM, keyless_box_scope);
+        ray_t* call = fn && !RAY_IS_ERR(fn) ? ray_list_new(2) : fn;
+        if (!call || RAY_IS_ERR(call)) {
+            if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+            ray_release(mapped);
+            return call ? call : ray_error("oom", NULL);
+        }
+        ray_t** slots = ray_data(call);
+        slots[0] = fn;
+        slots[1] = mapped; /* not-a-table */
+        call->len = 2;
+        return call;
+    }
     c->exact_read |= inner.exact_read;
     c->conditional_read |= inner.conditional_read;
     if (mapped == e || e->len != 2 || !h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) ||
