@@ -45,6 +45,7 @@
 #include "table/symimp.h"   /* ray_symimp_stats_t: the import dictionary's counts */
 #include "store/col.h"
 #include "store/serde.h"
+#include "store/splay.h"   /* a table open leaves the symbol file unread */
 #include "core/pool.h"   /* the batch intern probes on the pool */
 #include "core/platform.h"   /* ray_thread_create: lookups against a reservation */
 #include "core/profile.h"    /* ray_profile_now_ns: their bounded wait */
@@ -88,6 +89,9 @@ static void domain_ix_cleanup(void) {
 
 static void domain_teardown(void) {
     domain_ix_cleanup();
+    unsetenv("RAY_SYM_COLD");      /* what test_domain_preload_on_need sets */
+    unsetenv("RAY_SYM_PRELOAD");
+    ray_sym_domain_test_hook(NULL);
     ray_clear_interrupt();
     ray_sym_domain_batch_cancel_for_test(0);   /* disarm a hook a test left armed */
     ray_sym_destroy();
@@ -3204,6 +3208,112 @@ static test_result_t test_domain_append_sync_order(void) {
     PASS();
 }
 
+/* A table open reads none of its symbol file: the first reader that asks
+ * whether the entries are cold (ray_sym_domain_raw_cold, the readers that
+ * read them broadly) or reads many of them (ray_sym_domain_raw_want) reads
+ * the file whole, once per open, by the memory rule (RAY_SYM_PRELOAD: 0
+ * never, 1 always). */
+static int g_preload_ev;
+static void dom_preload_hook(int ev, const char* path) {
+    (void)path;
+    if (ev == RAY_SYM_DOMAIN_EV_PRELOAD) g_preload_ev++;
+}
+/* A one-column table of n distinct symbols saved uncompressed to dir, its
+ * symfile dir/.sym (named in sym). */
+static ray_err_t dom_preload_table(const char* dir, char* sym, size_t cap, int n, const char* tag) {
+    (void)ray_test_rm_rf(dir);
+    snprintf(sym, cap, "%s/.sym", dir);
+    ray_t* v = ray_sym_vec_new(RAY_SYM_W32, n);
+    if (RAY_IS_ERR(v)) return RAY_ERR_OOM;
+    v->len = n;
+    uint32_t* ids = (uint32_t*)ray_data(v);
+    char buf[64];
+    for (int i = 0; i < n; i++) {
+        int l = snprintf(buf, sizeof buf, "%s-%d-%08x-%08x", tag, i,
+                         (unsigned)i * 2654435761u, (unsigned)i * 40503u + 7u);
+        ids[i] = (uint32_t)ray_sym_intern(buf, (size_t)l);
+    }
+    ray_t* tb = ray_table_add_col(ray_table_new(1), ray_sym_intern("s", 1), v);
+    ray_release(v);
+    if (RAY_IS_ERR(tb)) return RAY_ERR_OOM;
+    ray_err_t err = ray_splay_save_mode(tb, dir, sym, RAY_COMPRESS_OFF);
+    ray_release(tb);
+    return err;
+}
+static bool dom_preload_pin(ray_t* t, ray_sym_domain_raw_t* raw) {
+    ray_t* col = t && !RAY_IS_ERR(t) ? ray_table_get_col(t, ray_sym_intern("s", 1)) : NULL;
+    return col && ray_sym_domain_raw_pin(ray_sym_vec_domain(col), raw) && raw->ib;
+}
+static test_result_t test_domain_preload_on_need(void) {
+#if defined(_WIN32)
+    PASS();   /* no whole read there */
+#else
+    enum { N = 70000 };   /* ~2.5 MB: past the smallest file read whole and RAY_SYM_WANT_MIN */
+    const char* dir = ray_test_tmp("/tmp/rayforce_test_domain_preload");
+    const char* dir2 = ray_test_tmp("/tmp/rayforce_test_domain_preload_want");
+    char sym[1100], sym2[1100];
+    TEST_ASSERT_EQ_I(dom_preload_table(dir, sym, sizeof sym, N, "cold"), RAY_OK);
+    TEST_ASSERT_EQ_I(dom_preload_table(dir2, sym2, sizeof sym2, N, "want"), RAY_OK);
+    g_preload_ev = 0;
+    ray_sym_domain_test_hook(dom_preload_hook);
+    ray_sym_domain_raw_t raw;
+
+    /* RAY_SYM_PRELOAD=0: the open reads nothing, the read left due is
+     * taken by the first cold answer and refused */
+    setenv("RAY_SYM_PRELOAD", "0", 1);
+    ray_t* t1 = ray_splay_load(dir, sym);
+    TEST_ASSERT_EQ_I(g_preload_ev, 0);
+    TEST_ASSERT_TRUE(dom_preload_pin(t1, &raw));
+    setenv("RAY_SYM_COLD", "1", 1);
+    TEST_ASSERT_TRUE(ray_sym_domain_raw_cold(&raw));
+    setenv("RAY_SYM_PRELOAD", "1", 1);
+    TEST_ASSERT_TRUE(ray_sym_domain_raw_cold(&raw));
+    TEST_ASSERT_EQ_I(g_preload_ev, 0);
+    ray_sym_domain_raw_unpin(raw.dom);
+
+    /* an open leaves it due again, reading nothing; a resident answer and
+     * a reader of few entries leave it, the first cold answer reads the
+     * file, the next nothing */
+    ray_t* t2 = ray_splay_load(dir, sym);
+    TEST_ASSERT_EQ_I(g_preload_ev, 0);
+    TEST_ASSERT_TRUE(dom_preload_pin(t2, &raw));
+    setenv("RAY_SYM_COLD", "0", 1);
+    TEST_ASSERT_FALSE(ray_sym_domain_raw_cold(&raw));
+    setenv("RAY_SYM_COLD", "1", 1);
+    ray_sym_domain_raw_want(&raw, RAY_SYM_WANT_MIN - 1);
+    TEST_ASSERT_EQ_I(g_preload_ev, 0);
+    TEST_ASSERT_TRUE(ray_sym_domain_raw_cold(&raw));
+    TEST_ASSERT_EQ_I(g_preload_ev, 1);
+    TEST_ASSERT_TRUE(ray_sym_domain_raw_cold(&raw));
+    TEST_ASSERT_EQ_I(g_preload_ev, 1);
+    ray_sym_domain_raw_unpin(raw.dom);
+    /* read whole once: a later open of the same file leaves nothing to read */
+    ray_t* t3 = ray_splay_load(dir, sym);
+    TEST_ASSERT_TRUE(dom_preload_pin(t3, &raw));
+    TEST_ASSERT_TRUE(ray_sym_domain_raw_cold(&raw));
+    TEST_ASSERT_EQ_I(g_preload_ev, 1);
+    ray_sym_domain_raw_unpin(raw.dom);
+
+    /* a reader of many entries with no cold path of its own reads it too */
+    ray_t* t4 = ray_splay_load(dir2, sym2);
+    TEST_ASSERT_EQ_I(g_preload_ev, 1);
+    TEST_ASSERT_TRUE(dom_preload_pin(t4, &raw));
+    ray_sym_domain_raw_want(&raw, N);
+    TEST_ASSERT_EQ_I(g_preload_ev, 2);
+    ray_sym_domain_raw_want(&raw, N);
+    TEST_ASSERT_EQ_I(g_preload_ev, 2);
+    ray_sym_domain_raw_unpin(raw.dom);
+
+    unsetenv("RAY_SYM_COLD");
+    unsetenv("RAY_SYM_PRELOAD");
+    ray_sym_domain_test_hook(NULL);
+    ray_release(t4); ray_release(t3); ray_release(t2); ray_release(t1);
+    (void)ray_test_rm_rf(dir);
+    (void)ray_test_rm_rf(dir2);
+    PASS();
+#endif
+}
+
 /* ray_sym_domain_compress over a symfile with a torn tail: the bytes past
  * the counted records are ignored, the file is compressed and reads back
  * with exactly its counted entries. */
@@ -5426,6 +5536,7 @@ const test_entry_t domain_entries[] = {
     { "domain/append_before_map", test_domain_append_before_map, domain_setup, domain_teardown },
     { "domain/held_torn_tail", test_domain_held_torn_tail, domain_setup, domain_teardown },
     { "domain/append_sync_order", test_domain_append_sync_order, domain_setup, domain_teardown },
+    { "domain/preload_on_need", test_domain_preload_on_need, domain_setup, domain_teardown },
     { "domain/compress_torn_tail", test_domain_compress_torn_tail, domain_setup, domain_teardown },
     { "domain/compress_cancel", test_domain_compress_cancel, domain_setup, domain_zc_teardown },
     { "domain/rt_asks_reset", test_domain_rt_asks_reset, domain_setup, domain_teardown },

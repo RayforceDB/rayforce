@@ -1065,6 +1065,7 @@ static int fp_compile_cmp(ray_graph_t* g, ray_op_t* pred_op, ray_t* tbl,
                 out->like_lut_count = (uint32_t)dn;
                 out->like_sym_strings = NULL;  /* resolve via like_dom */
                 out->like_raw_ok = ray_sym_domain_raw_pin(out->like_dom, &out->like_raw) ? 1 : 0;
+                if (out->like_raw_ok) ray_sym_domain_raw_want(&out->like_raw, src->len);
             }
         }
         out->cval_in_dict = 1;
