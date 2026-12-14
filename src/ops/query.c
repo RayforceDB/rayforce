@@ -57194,11 +57194,11 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
         mapped = call;
     }
     if ((!inner.exact_read && !inner.conditional_read) || !mapped || RAY_IS_ERR(mapped)) return mapped;
-    c->exact_read |= inner.exact_read;
     /* A list boxes its inputs as cells, not as output rows. */
-    if (!inner.exact_read && h && h->type == -RAY_SYM &&
+    if (h && h->type == -RAY_SYM &&
         !ray_env_has_lexical_local(h->i64) && !query_head_col_hides(c->tbl, h->i64) &&
         !query_head_bound(h->i64) && query_lead_fn_is(ray_env_get_head(h->i64), (const void*)ray_list_fn)) return mapped;
+    c->exact_read |= inner.exact_read;
     c->conditional_read |= inner.conditional_read;
     if (mapped == e || e->len != 2 || !h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) ||
         ray_env_has_lexical_local(h->i64) || query_head_col_hides(c->tbl, h->i64) ||
