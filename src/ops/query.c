@@ -57042,7 +57042,13 @@ static ray_t* keyless_frame_exact(ray_t* col, ray_t* path) {
     return keyless_frame_read(col, path, keyless_exact_value);
 }
 
+typedef struct keyless_scope {
+    struct keyless_scope* outer;
+    ray_t* body;
+    int64_t next;
+} keyless_scope_t;
 typedef struct keyless_alias_path {
+    keyless_scope_t* scope;
     ray_t* tbl;
     ray_t* result;
     const uint32_t* scalars;
@@ -57107,6 +57113,28 @@ static ray_t* keyless_cond_arg(ray_t* e, void* ctx) {
     return call;
 }
 
+/* Only completed direct bindings in enclosing do blocks are visible here. */
+static bool keyless_list_head(keyless_alias_path_t* c, ray_t* h) {
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+    int64_t name = h->i64;
+    for (keyless_scope_t* s = c->scope; s; s = s->outer) {
+        ray_t** forms = ray_data(s->body);
+        for (int64_t j = s->next - 1; j > 0; --j) {
+            if (query_lead_let_name(forms[j]) != name) continue;
+            ray_t* value = ((ray_t**)ray_data(forms[j]))[2]; /* not-a-table */
+            if (!value || value->type != -RAY_SYM || (value->attrs & ATTR_QUOTED)) return false;
+            name = value->i64;
+        }
+    }
+    return !ray_env_has_lexical_local(name) && !query_head_col_hides(c->tbl, name) &&
+           !query_head_bound(name) && query_lead_fn_is(ray_env_get_head(name), (const void*)ray_list_fn);
+}
+static ray_t* keyless_do_arg(ray_t* e, void* ctx) {
+    keyless_alias_path_t* paths = ctx;
+    ray_t* mapped = keyless_alias_paths(e, paths);
+    paths->scope->next++;
+    return mapped;
+}
 static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
     keyless_alias_path_t* c = ctx;
     if (!e || (e->attrs & ATTR_QUOTED) || c->depth > 64) { ray_retain(e); return e; }
@@ -57164,6 +57192,8 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
     if (!bind && (select_alias_skip_form(h) || (walk_keeps_form(h) && !do_call && !hoist_try_call(e)))) { ray_retain(e); return e; }
     if (bind && ray_sym_is_dotted(name_id) && c->inside_do && body_lets_name(c->source, h->i64, 0)) bind = false;
     keyless_alias_path_t inner = *c;
+    keyless_scope_t block = { c->scope, e, 1 };
+    if (do_call) inner.scope = &block;
     inner.inside_do |= do_call;
     inner.in_agg |= is_agg_expr(e);
     inner.depth++;
@@ -57173,7 +57203,7 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
     keyless_cond_t args = { &inner, 1, e->len };
     ray_t* mapped = !bind && hoist_head_kind(e) == HK_IF
         ? select_alias_map_list(e, 1, keyless_cond_arg, &args)
-        : select_alias_map_list(e, bind ? 2 : 1, keyless_alias_paths, &inner);
+        : select_alias_map_list(e, bind ? 2 : 1, do_call ? keyless_do_arg : keyless_alias_paths, &inner);
     ray_t* target = e->len == 3 ? ((ray_t**)ray_data(e))[1] : NULL; /* not-a-table */
     if (target && target->type == -RAY_SYM && ray_sym_is_dotted(target->i64) &&
         c->inside_do && !bind && mapped && !RAY_IS_ERR(mapped) && mapped != e &&
@@ -57195,10 +57225,7 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
     }
     if ((!inner.exact_read && !inner.conditional_read) || !mapped || RAY_IS_ERR(mapped)) return mapped;
     /* A list boxes its inputs as cells, not as output rows. */
-    if (h && h->type == -RAY_SYM &&
-        !ray_env_has_lexical_local(h->i64) && !query_head_col_hides(c->tbl, h->i64) &&
-        !query_head_bound(h->i64) && !(c->inside_do && body_lets_name(c->source, h->i64, 0)) &&
-        query_lead_fn_is(ray_env_get_head(h->i64), (const void*)ray_list_fn)) return mapped;
+    if (keyless_list_head(c, h)) return mapped;
     c->exact_read |= inner.exact_read;
     c->conditional_read |= inner.conditional_read;
     if (mapped == e || e->len != 2 || !h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) ||
