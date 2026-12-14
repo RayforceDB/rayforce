@@ -57286,7 +57286,7 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
     keyless_alias_path_t inner = *c;
     keyless_scope_t block = { c->scope, e, 1 };
     if (do_call) inner.scope = &block;
-    inner.inside_do |= do_call;
+    inner.inside_do |= do_call || hoist_try_call(e);
     inner.in_agg |= is_agg_expr(e);
     inner.depth++;
     /* Quoting hides the column from the later null-skipping walk. Track

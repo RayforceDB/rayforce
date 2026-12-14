@@ -98,6 +98,9 @@ my -- (dict ['X] (list [10 20 30]))
 (count (at emptyR 'my)) -- 0
 (count (at emptyR 'c)) -- 0
 (at (select {r: v my: {X: [1 2]} c: (count my.X) from: derivedT}) 'c) -- [2 2 2]
+;; A binding in an unused handler cannot shadow the protected read.
+(at (select {my: {X: [1 2]} c: (count (try my.X (let my [7 8 9 10]))) from: derivedT}) 'c) -- [2]
+(at (select {my: {X: [1 2]} c: (count (try my.Z (let my [7 8 9 10]))) from: derivedT}) 'c) -- [4]
 (at (select {my: (dict ['X] (list [1 2])) c: (count (try (do (let other 0) my.X) [7 8 9 10])) from: derivedT}) 'c) -- [2]
 (at (select {my: {X: [1 2]} c: (count (try (do (let my {X: [3 4 5]}) my.X) [7 8 9 10])) from: derivedT}) 'c) -- [3]
 (at (select {r: v my: {X: [1 2]} c: (first my.X) from: derivedT}) 'c) -- [1 1 1]
