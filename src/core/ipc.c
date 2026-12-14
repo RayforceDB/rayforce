@@ -841,7 +841,11 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
      * summary row per handled query.  No-op when logging is disabled. */
     ray_qlog_ctx_t qc;
     ray_qlog_begin(&qc);
-    ray_query_mem_begin();
+    /* --query-mem does not bound a journaled request.  Its frame is in the
+     * log before it runs, and replay runs it to its end with no limit, so
+     * stopping it live would leave the server in a state that recovery does
+     * not rebuild. */
+    if (!auto_journaled) ray_query_mem_begin();
 
     ray_t* msg = deser_frame(payload, payload_len, hdr->flags);
 
