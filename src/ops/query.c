@@ -21592,8 +21592,17 @@ static ray_t* last_skip_fn(ray_t* x)  { return edge_skip(x, true); }
 static _Thread_local bool g_edge_mask;
 static ray_t* edge_arm(ray_t** args, int64_t n) {
     if (n != 1) return ray_error("length", NULL);
+    bool saved = g_edge_mask;
     ray_t* x = ray_eval(args[0]);
-    g_edge_mask = true;
+    g_edge_mask = saved || (x && !RAY_IS_ERR(x));
+    return x;
+}
+/* A failed try body contributes no rows to its handler's result. */
+static ray_t* edge_try_body(ray_t** args, int64_t n) {
+    if (n != 1) return ray_error("length", NULL);
+    bool saved = g_edge_mask;
+    ray_t* x = ray_eval(args[0]);
+    if (!x || RAY_IS_ERR(x)) g_edge_mask = saved;
     return x;
 }
 static ray_t* edge_predicate(ray_t** args, int64_t n) {
@@ -33173,6 +33182,12 @@ static bool expr_reads_named_columns_only_at(ray_t* e, ray_t* tbl, int mode) {
     if (e->type == RAY_LIST) {
         ray_t** el = (ray_t**)ray_data(e);
         if (ray_len(e) == 2 && value_fn_head(el[0])) return true;   /* a value, never looked up */
+        if (ray_len(e) == 2 && el[0] && el[0]->type == RAY_VARY &&
+            ((ray_vary_fn)(uintptr_t)el[0]->i64 == edge_arm ||
+             (ray_vary_fn)(uintptr_t)el[0]->i64 == edge_try_body ||
+             (ray_vary_fn)(uintptr_t)el[0]->i64 == first_cond_fn ||
+             (ray_vary_fn)(uintptr_t)el[0]->i64 == last_cond_fn))
+            return expr_reads_named_columns_only_at(el[1], tbl, mode);
         /* A generated exact read carries its own source slot. */
         if (ray_len(e) == 3 && keyless_exact_head(el[0]) &&
             query_value_atom(el[1]) != el[1] && el[2] && el[2]->type == -RAY_I64) return true;
@@ -57212,7 +57227,7 @@ static ray_t* keyless_dispatch(ray_t** args, int64_t n) {
  * supplies its cell, and a row alias supplies one member per kept row. */
 static ray_t* keyless_alias_paths(ray_t* e, void* ctx);
 /* A reduced condition selects an arm, while a vector mask supplies rows. */
-typedef struct { keyless_alias_path_t* paths; int64_t index, len; } keyless_cond_t;
+typedef struct { keyless_alias_path_t* paths; int64_t index, len; bool handler; } keyless_cond_t;
 /* Follow direct bindings backwards from a scalar arm's result. A discarded
  * read is not a row input to that result. Never evaluate an initializer. */
 typedef struct {
@@ -57286,7 +57301,7 @@ static bool keyless_arm_rows(ray_t* e, keyless_alias_path_t* paths, keyless_scop
 static ray_t* keyless_cond_arg(ray_t* e, void* ctx) {
     keyless_cond_t* args = ctx;
     int64_t i = args->index++;
-    bool arm = !(i & 1) || i == args->len - 1;
+    bool arm = args->handler || !(i & 1) || i == args->len - 1;
     keyless_alias_path_t condition = *args->paths;
     condition.conditional_read = false;
     condition.exact_read = false;
@@ -57296,8 +57311,10 @@ static ray_t* keyless_cond_arg(ray_t* e, void* ctx) {
     }
     if ((!condition.exact_read && !condition.conditional_read) || !mapped || RAY_IS_ERR(mapped)) return mapped;
     args->paths->conditional_read = true;
-    if (arm && !condition.exact_read) return mapped;
-    ray_t* fn = ray_fn_core_vary("predicate", RAY_FN_SPECIAL_FORM, arm ? edge_arm : edge_predicate);
+    bool guarded = args->handler && i == 1 && !condition.exact_read;
+    if (arm && !condition.exact_read && !guarded) return mapped;
+    ray_t* fn = ray_fn_core_vary("predicate", RAY_FN_SPECIAL_FORM,
+                                 guarded ? edge_try_body : arm ? edge_arm : edge_predicate);
     if (!fn || RAY_IS_ERR(fn)) { ray_release(mapped); return fn; }
     ray_t* call = ray_list_new(2);
     if (!call || RAY_IS_ERR(call)) { ray_release(fn); ray_release(mapped); return call; }
@@ -57485,8 +57502,8 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
     /* Quoting hides the column from the later null-skipping walk. Track
      * exact reads within this subtree only, not across sibling calls. */
     inner.exact_read = inner.conditional_read = false;
-    keyless_cond_t args = { &inner, 1, e->len };
-    ray_t* mapped = !bind && hoist_head_kind(e) == HK_IF
+    keyless_cond_t args = { &inner, 1, e->len, hoist_try_call(e) };
+    ray_t* mapped = !bind && (args.handler || hoist_head_kind(e) == HK_IF)
         ? select_alias_map_list(e, 1, keyless_cond_arg, &args)
         : select_alias_map_list(e, bind ? 2 : 1, do_call ? keyless_do_arg : keyless_alias_paths, &inner);
     ray_t* target = e->len == 3 ? ((ray_t**)ray_data(e))[1] : NULL; /* not-a-table */

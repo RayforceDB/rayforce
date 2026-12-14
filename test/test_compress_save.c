@@ -272,15 +272,23 @@ static test_result_t test_keyless_exact_column_try(void) {
     int64_t name = ray_sym_intern("exactSource", 11);
     TEST_ASSERT_EQ_I(ray_env_set(name, t), RAY_OK);
     const char* query = "(at (select {my: {X: [9]} c: (count (try my.X [1 2])) from: exactSource}) 'c)";
-
-    ray_enccol_test_fail_alloc(1);
-    ray_t* r = ray_eval_str(query);
-    ray_enccol_test_fail_alloc(0);
-    TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "select returned an error: %s", ray_error_msg());
-    TEST_ASSERT_TRUE(r->type == RAY_I64 && r->len == 1);
-    TEST_ASSERT_EQ_I(((int64_t*)ray_data(r))[0], 2);
-    ray_release(r);
-    TEST_ASSERT_NULL(ray_enccol_decoded_peek(enc));
+    const char* probes[] = {
+        query,
+        "(at (select {my: {X: [9]} c: (first (try my.X [1 2])) from: exactSource}) 'c)",
+        "(at (select {my: {X: [9]} c: (last (try my.X [1 2])) from: exactSource}) 'c)"
+    };
+    const int64_t expected[] = {2, 1, 2};
+    ray_t* r;
+    for (size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
+        ray_enccol_test_fail_alloc(1);
+        r = ray_eval_str(probes[i]);
+        ray_enccol_test_fail_alloc(0);
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "select returned an error: %s", ray_error_msg());
+        TEST_ASSERT_TRUE(r->type == RAY_I64 && r->len == 1);
+        TEST_ASSERT_EQ_I(((int64_t*)ray_data(r))[0], expected[i]);
+        ray_release(r);
+        TEST_ASSERT_NULL(ray_enccol_decoded_peek(enc));
+    }
 
     /* A successful body leaves the fallback's encoded column unread. */
     ray_enccol_test_fail_alloc(1);

@@ -628,3 +628,10 @@ effect -- 12
 (at (select {r: v my: {X: [9]} c: (first (do (let count sum) (let a (count my.X)) (+ [0Nl 7] a))) from: T}) 'c) -- [0Nl 0Nl 0Nl]
 (at (select {r: v my: {X: [9]} c: (first (do (let count first) (let a (count my.X)) (+ [0Nl 7] a))) from: T}) 'c) -- [0Nl 0Nl 0Nl]
 (at (select {r: v my: {X: [9]} c: (first (do (let count last) (let a (count my.X)) (+ [0Nl 7] a))) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+;; Only the successful try path supplies rows to first and last.
+(set T (table [my.X v] (list [11 22 33] [1 2 3])))
+(at (select {my: {X: [9]} c: (first (try [0Nl 7] my.X)) from: T}) 'c) -- [0Nl]
+(at (select {my: {X: [9]} c: (last (try [7 0Nl] my.X)) from: T}) 'c) -- [0Nl]
+(at (select {my: {X: [9]} c: (first (try (+ (if 1 my.X v) 'bad) [0Nl 7])) from: T}) 'c) -- [0Nl]
+(set T (table [my.X v] (list [0Nl 22 0Nl] [1 2 3])))
+(at (select {my: {X: [9]} c: (first (try (raise 1) my.X)) from: T}) 'c) -- [22]
