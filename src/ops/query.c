@@ -57180,6 +57180,11 @@ static bool keyless_arm_rows(ray_t* e, ray_t* tbl, keyless_scope_t* scope, int d
     ray_t** items = ray_data(e);
     ray_t* h = items[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(h->i64)) return false;
+    for (keyless_scope_t* s = scope; s; s = s->outer) {
+        ray_t** forms = ray_data(s->body);
+        for (int64_t j = s->next - 1; j > 0; --j)
+            if (query_lead_let_name(forms[j]) == h->i64) return false;
+    }
     if (qfa_form_of(ray_env_get_head(h->i64)) == QFA_DO) {
         keyless_scope_t block = { scope, e, e->len - 1 };
         return keyless_arm_rows(items[block.next], tbl, &block, depth + 1);
@@ -57373,6 +57378,8 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
         call->len = 3;
         mapped = call;
     }
+    if (do_call && inner.in_agg && !inner.exact_read && !inner.conditional_read && mapped != e)
+        inner.exact_read = keyless_arm_rows(e, c->tbl, c->scope, 0);
     if ((!inner.exact_read && !inner.conditional_read) || !mapped || RAY_IS_ERR(mapped)) return mapped;
     /* A list boxes its inputs as cells, not as output rows. */
     if (c->inside_do && h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) &&
