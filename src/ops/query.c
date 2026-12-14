@@ -57022,6 +57022,7 @@ typedef struct keyless_alias_path {
     ray_t* source;
     bool inside_do;
     bool exact_read;
+    bool predicate;
     bool in_agg;
     int depth;
 } keyless_alias_path_t;
@@ -57056,14 +57057,18 @@ static ray_t* keyless_dispatch(ray_t** args, int64_t n) {
 /* Keep the path evaluation at its original call site. A scalar alias
  * supplies its cell, and a row alias supplies one member per kept row. */
 static ray_t* keyless_alias_paths(ray_t* e, void* ctx);
-/* A condition selects a value but does not supply its rows. */
+/* A reduced condition selects an arm, while a vector mask supplies rows. */
 typedef struct { keyless_alias_path_t* paths; int64_t index, len; } keyless_cond_t;
 static ray_t* keyless_cond_arg(ray_t* e, void* ctx) {
     keyless_cond_t* args = ctx;
     int64_t i = args->index++;
     if (!(i & 1) || i == args->len - 1) return keyless_alias_paths(e, args->paths);
     keyless_alias_path_t condition = *args->paths;
-    return keyless_alias_paths(e, &condition);
+    condition.predicate = true;
+    condition.exact_read = false;
+    ray_t* mapped = keyless_alias_paths(e, &condition);
+    args->paths->exact_read |= condition.exact_read;
+    return mapped;
 }
 
 static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
@@ -57153,7 +57158,7 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
         mapped = call;
     }
     if (!inner.exact_read || !mapped || RAY_IS_ERR(mapped)) return mapped;
-    c->exact_read = true;
+    if (!c->predicate || !is_agg_expr(e)) c->exact_read = true;
     if (mapped == e || e->len != 2 || !h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) ||
         ray_env_has_lexical_local(h->i64) || query_head_col_hides(c->tbl, h->i64) ||
         query_head_bound(h->i64) || (c->inside_do && body_lets_name(c->source, h->i64, 0))) return mapped;
