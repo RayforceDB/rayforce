@@ -39103,7 +39103,8 @@ static bool late_runtime_scan(ray_t* e, int depth, bool exact_only) {
     if (h && h->type == RAY_VARY) {
         void* fn = (void*)(uintptr_t)h->i64;
         if (fn == (void*)keyless_edge_exact || fn == (void*)keyless_edge_cond) return true;
-        if (!exact_only && (fn == (void*)keyless_box_scope || fn == (void*)edge_predicate)) return true;
+        if (!exact_only && (fn == (void*)edge_arm || fn == (void*)edge_try_body ||
+                            fn == (void*)keyless_box_scope || fn == (void*)edge_predicate)) return true;
     }
     for (int64_t j = 0; j < e->len; ++j)
         if (late_runtime_scan(cells[j], depth + 1, exact_only)) return true;
@@ -39120,7 +39121,7 @@ static bool late_runtime_form(ray_t* e, int depth) {
  * verb pushed).  Owned, or the error an earlier form raised. */
 static ray_t* hoist_do_inner(ray_t* e, hoist_ctx_t* c, int depth, bool aggregate) {
     /* Keep later siblings behind effects hidden in a deferred reducer. */
-    if (c->late && depth > 0 && is_agg_expr(e) && !hoist_has_do(e, depth) && hoist_has_do_any(e, depth))
+    if (depth > 0 && is_agg_expr(e) && !hoist_has_do(e, depth) && hoist_has_do_any(e, depth))
         c->defer_tail = true;
     if (c->defer_tail) { ray_retain(e); return e; }
     if (!hoist_has_do(e, depth)) {
@@ -57260,7 +57261,8 @@ static bool keyless_arm_walk(ray_t* e, ray_t* tbl, keyless_scope_t* scope, int d
         if (target) return false;
         int64_t root = keyless_dotted_root(e);
         /* A generated frame lookup marks these only if it reads the source. */
-        if (root >= 0 && seen->dynamic_source && body_lets_name(seen->dynamic_source, root, 0)) return false;
+        if (root >= 0 && seen->dynamic_source &&
+            (body_lets_name(seen->dynamic_source, root, 0) || body_lets_name(seen->dynamic_source, e->i64, 0))) return false;
         if (root >= 0) {
             for (keyless_scope_t* s = scope; s; s = s->outer) {
                 ray_t** forms = ray_data(s->body);
@@ -57444,7 +57446,8 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
              * Keep decoding at the read site so try can catch its error. */
             ray_t* col = ray_table_slot(c->tbl, e->i64);
             if (col) {
-                bool dynamic = c->inside_do && !c->discarded && body_lets_name(c->source, root, 0);
+                bool dynamic = c->inside_do && !c->discarded &&
+                               (body_lets_name(c->source, root, 0) || body_lets_name(c->source, e->i64, 0));
                 if (dynamic) c->conditional_read = true;
                 else c->exact_read = true;
                 ray_t* quoted = query_quote_impl(col, true);

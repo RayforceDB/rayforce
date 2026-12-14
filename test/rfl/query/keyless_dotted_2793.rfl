@@ -635,3 +635,13 @@ effect -- 12
 (at (select {my: {X: [9]} c: (first (try (+ (if 1 my.X v) 'bad) [0Nl 7])) from: T}) 'c) -- [0Nl]
 (set T (table [my.X v] (list [0Nl 22 0Nl] [1 2 3])))
 (at (select {my: {X: [9]} c: (first (try (raise 1) my.X)) from: T}) 'c) -- [22]
+;; Preserve effect order across a protected reducer, with and without an alias.
+(set T (table [X v] (list [11 22 33] [1 2 3])))
+(set effect 0)
+(select {c: (+ (first (try (do (set effect (+ effect 1)) X) 0)) (do (set effect (* effect 10)) 0)) from: T})
+effect -- 10
+(set T (table [my.X v] (list [11 22 33] [1 2 3])))
+(set effect 0)
+(select {my: {X: [9]} c: (+ (first (try (do (set effect (+ effect 1)) my.X) 0)) (do (set effect (* effect 10)) 0)) from: T})
+effect -- 10
+(at (select {my: {X: [9]} c: (first (try (do (let my.X [0Nl 7]) my.X) 0)) from: T}) 'c) -- [0Nl]
