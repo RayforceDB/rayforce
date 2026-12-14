@@ -57030,9 +57030,12 @@ static ray_t* select_fold_cast_bounds(ray_t* dict, ray_t* tbl, ray_t* where) {
 }
 
 /* A row-free dict read through a later aggregate's dotted argument is
- * one value. A dict built from a source column still belongs to each row. */
+ * one value. A dict built from a source column still belongs to each row.
+ * `result`/`scalar_cols` give the outputs made so far; in the first pass,
+ * before any is made, `names` lists the `n_names` earlier one-value outputs. */
 static bool keyless_dict_alias(ray_t* e, ray_t* tbl, ray_t** elems, int64_t i, int64_t n,
-                               ray_t* result, const uint32_t* scalar_cols, int64_t* refs) {
+                               ray_t* result, const uint32_t* scalar_cols, int64_t* refs,
+                               const int64_t* names, int64_t n_names) {
     if (!e || (e->attrs & ATTR_QUOTED)) return false;
     if (e->type == -RAY_SYM) {
         if (ray_sym_is_dotted(e->i64)) return false;
@@ -57050,15 +57053,22 @@ static bool keyless_dict_alias(ray_t* e, ray_t* tbl, ray_t** elems, int64_t i, i
             !query_expr_effect_free(e) || clause_runs_code_in(e, tbl, false)) return false;
         /* A broadcast scalar is still one value. Scratch holds one name per
          * output, so there is room for all prior names and one extra. */
-        int64_t prior = result ? ray_table_ncols(result) : 0;
+        int64_t prior = result ? ray_table_ncols(result) : n_names;
         if (prior >= INT32_MAX) return false;
         int64_t local;
         int used = collect_col_refs_walk(e, tbl, refs ? refs : &local, (int)prior + 1, 0, true);
         if (used > prior) return false;
         for (int k = 0; k < used; k++) {
             int64_t j = prior - 1;
-            while (j >= 0 && ray_table_col_name(result, j) != refs[k]) j--;
-            if (j < 0 || !scalar_cols[j]) return false;
+            if (result) {
+                while (j >= 0 && ray_table_col_name(result, j) != refs[k]) j--;
+                if (j < 0 || !scalar_cols[j]) return false;
+            } else {
+                /* first pass: an earlier one-value output of the name
+                 * shadows the column, as the second pass reads it */
+                while (j >= 0 && names[j] != refs[k]) j--;
+                if (j < 0) return false;
+            }
         }
     }
     int64_t name = elems[i]->i64;
@@ -63592,7 +63602,7 @@ by_dict_done:
                     }
                     bool helper_one = false;
                     g_one_by_fold = false;
-                    any_row_proj = !keyless_dict_alias(e, tbl, dict_elems, i, dict_n, NULL, NULL, NULL) &&
+                    any_row_proj = !keyless_dict_alias(e, tbl, dict_elems, i, dict_n, NULL, NULL, alias_syms, scalars, n_scalars) &&
                         select_fallback_row_proj(e, tbl, dict_elems, i, scalars, n_scalars, &any_agg, &helper_one);
                     if (helper_one && i / 2 < 64) helper_one_mask |= 1ull << (i / 2);
                     if (g_one_by_fold && !any_row_proj && i / 2 < 64) by_value_mask |= 1ull << (i / 2);
@@ -63698,7 +63708,7 @@ by_dict_done:
                     }
                     if (once) { marked = expr; expr = RAY_NULL_OBJ; }
                     bool dict_alias = !marked && bcast_len > 0 && keyless_dict_alias(expr, tbl, dict_elems, i, dict_n,
-                                                                     result, scalar_cols, alias_syms);
+                                                                     result, scalar_cols, alias_syms, NULL, 0);
                     ray_t* alias_expr = NULL;
                     if (!marked && output_col > 0 &&
                         keyless_reads_dotted_output(expr, ray_dict_keys(dict), i / 2, -1, false, 0)) {

@@ -595,3 +595,14 @@ hits -- 1
 (at (select {r: v my: {X: [9]} c: (first (if 0 my.X (do (let a (count my.X)) (+ [0Nl 7 8] a)))) from: T}) 'c) -- [0Nl 0Nl 0Nl]
 (at (select {r: v my: {X: [9]} c: (first (if 0 my.X (do (let my {X: [0Nl 7 8]}) (+ v my.X)))) from: T}) 'c) -- [9 9 9]
 (at (select {r: v my: {X: [9]} c: (first (do (let my {X: [0Nl 7 8]}) (+ v my.X))) from: T}) 'c) -- [9 9 9]
+;; an earlier one-value output shadowing the source column: the dict reads
+;; that one value in the first pass too, as a renamed output does
+(set T (table [v] (list [1 2 3])))
+(at (select {v: (sum v) my: (dict ['X] (list (list v 99))) c: (count my.X) from: T}) 'c) -- [2]
+(at (select {s: (sum v) my: (dict ['X] (list (list s 99))) c: (count my.X) from: T}) 'c) -- [2]
+(at (select {v: (sum v) my: (dict ['X] (list (list v 99))) c: (count my.X) r: v from: T}) 'c) -- [2]
+;; the column itself, unshadowed or shadowed only later or by rows: per row
+(at (select {my: (dict ['X] (list (list v 99))) v: (sum v) c: (count my.X) from: T}) 'c) -- [3 3 3]
+(at (select {s: (sum v) my: (dict ['X] (list (list v 99))) c: (count my.X) from: T}) 'c) -- [3 3 3]
+(at (select {v: (+ v 1) my: (dict ['X] (list (list v 99))) c: (count my.X) from: T}) 'c) -- [3 3 3]
+(at (select {w: v my: (dict ['X] (list (list w 99))) c: (count my.X) from: T}) 'c) -- [3 3 3]
