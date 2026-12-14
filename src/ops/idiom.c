@@ -47,6 +47,18 @@ static inline ray_op_t* op_child(ray_graph_t* g, const ray_op_t* op, int i) {
  * ---------------------------------------------------------------------------
  */
 
+static ray_op_t* make_unary_replacement(ray_graph_t* g, uint16_t opcode,
+                                        uint32_t src_id, int8_t out_type) {
+    ray_op_t* repl = graph_alloc_node_opt(g);
+    if (!repl) return NULL;
+    repl->opcode    = opcode;
+    repl->arity     = 1;
+    repl->in_id[0]  = src_id;
+    repl->out_type  = out_type;
+    repl->est_rows  = 1;
+    return repl;
+}
+
 /* (count (distinct v)) → OP_COUNT_DISTINCT(v)
  *
  * node     = OP_COUNT
@@ -58,14 +70,7 @@ static ray_op_t* rw_count_distinct(ray_graph_t* g, ray_op_t* node) {
     if (!distinct || !op_child(g, distinct, 0)) return NULL;
     ray_op_t* src = op_child(g, distinct, 0);
 
-    ray_op_t* repl = graph_alloc_node_opt(g);
-    if (!repl) return NULL;
-    repl->opcode    = OP_COUNT_DISTINCT;
-    repl->arity     = 1;
-    repl->in_id[0]  = src ? src->id : RAY_OP_NONE;
-    repl->out_type  = RAY_I64;
-    repl->est_rows  = 1;
-    return repl;
+    return make_unary_replacement(g, OP_COUNT_DISTINCT, src->id, RAY_I64);
 }
 
 /* (count (X v)) → (count v)  for any X that preserves cardinality
@@ -77,14 +82,7 @@ static ray_op_t* rw_count_passthrough(ray_graph_t* g, ray_op_t* node) {
     if (!inner || !op_child(g, inner, 0)) return NULL;
     ray_op_t* src = op_child(g, inner, 0);
 
-    ray_op_t* repl = graph_alloc_node_opt(g);
-    if (!repl) return NULL;
-    repl->opcode    = OP_COUNT;
-    repl->arity     = 1;
-    repl->in_id[0]  = src ? src->id : RAY_OP_NONE;
-    repl->out_type  = RAY_I64;
-    repl->est_rows  = 1;
-    return repl;
+    return make_unary_replacement(g, OP_COUNT, src->id, RAY_I64);
 }
 
 /* The table and column a scan reads, by metadata (no decode). */
@@ -154,14 +152,7 @@ static ray_op_t* rw_first_asc_to_min(ray_graph_t* g, ray_op_t* node) {
     if (!asc || !op_child(g, asc, 0)) return NULL;
     ray_op_t* src = op_child(g, asc, 0);
 
-    ray_op_t* repl = graph_alloc_node_opt(g);
-    if (!repl) return NULL;
-    repl->opcode    = OP_MIN;
-    repl->arity     = 1;
-    repl->in_id[0]  = src ? src->id : RAY_OP_NONE;
-    repl->out_type  = src->out_type;
-    repl->est_rows  = 1;
-    return repl;
+    return make_unary_replacement(g, OP_MIN, src->id, src->out_type);
 }
 
 /* (last (asc v)) → OP_MAX(v) — same null-free precondition.
@@ -172,14 +163,7 @@ static ray_op_t* rw_last_asc_to_max(ray_graph_t* g, ray_op_t* node) {
     if (!asc || !op_child(g, asc, 0)) return NULL;
     ray_op_t* src = op_child(g, asc, 0);
 
-    ray_op_t* repl = graph_alloc_node_opt(g);
-    if (!repl) return NULL;
-    repl->opcode    = OP_MAX;
-    repl->arity     = 1;
-    repl->in_id[0]  = src ? src->id : RAY_OP_NONE;
-    repl->out_type  = src->out_type;
-    repl->est_rows  = 1;
-    return repl;
+    return make_unary_replacement(g, OP_MAX, src->id, src->out_type);
 }
 
 /* ---------------------------------------------------------------------------

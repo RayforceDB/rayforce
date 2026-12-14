@@ -46,3 +46,91 @@
 ;; (last (asc v)) on null-bearing input — last after asc is the
 ;; largest non-null in this case (nulls at the start).
 (last (asc [1 0Nl 2])) -- 2
+
+;; ──────────────────────────────────────────────────────────────────────
+;; Discriminating values and nonmatching controls
+;; ──────────────────────────────────────────────────────────────────────
+
+;; count(distinct): duplicates that are not adjacent, so a run-length
+;; dedup (5 runs) or a plain count (6) would both be wrong.
+(count (distinct [3 1 3 2 1 3])) -- 3
+(distinct [3 1 3 2 1 3]) -- [3 1 2]
+;; null and 0 are different values: 0Nl must not fold into 0.
+(count (distinct [0 0Nl 0 0Nl 0])) -- 2
+(distinct [0 0Nl 0 0Nl 0]) -- [0 0Nl]
+;; the distinct's input is itself a chain (asc): count_distinct over asc
+(count (distinct (asc [3 1 3 2 1 3]))) -- 3
+(distinct (asc [3 1 3 2 1 3])) -- [1 2 3]
+;; controls: a consumer of distinct other than count is not rewritten,
+;; and must still see the deduplicated values (sum of all cells is 13).
+(sum (distinct [3 1 3 2 1 3])) -- 6
+(first (distinct [3 1 3 2])) -- 3
+(last  (distinct [3 1 3 2])) -- 2
+
+;; count passthrough: count keeps every null and every duplicate cell
+;; that asc/desc/reverse carry, so it is not the distinct count.
+(count (desc    [0Nl 5 0Nl 5])) -- 4
+(count (reverse [0Nl 5 0Nl 5])) -- 4
+(desc    [0Nl 5 0Nl 5]) -- [5 5 0Nl 0Nl]
+(reverse [0Nl 5 0Nl 2]) -- [2 0Nl 5 0Nl]
+;; control: count over distinct over a passthrough op — the inner asc is
+;; under distinct, not under count, so the result is the distinct count.
+(count (distinct (desc [0Nl 5 0Nl 5]))) -- 2
+
+;; first(asc) / last(asc): values whose min/max differ from the input's
+;; first and last cells, with negatives (computed, not literal).
+(first (asc (- [5 13 1 17] 10))) -- -9
+(last  (asc (- [5 13 1 17] 10))) -- 7
+(first (asc (- [3.0 0.5 2.0] 2.0))) -- -1.5
+(last  (asc (- [3.0 0.5 2.0] 2.0))) -- 1.0
+
+;; null-bearing: the null lands first under asc wherever it started, so
+;; first is the null (not min 2), and last is the max non-null.
+(first (asc [5 2 0Nl])) -- 0Nl
+(last  (asc [0Nl 7 0Nl 3])) -- 7
+(first (asc [2.5 1.5 0Nf])) -- 0Nf
+(last  (asc [2.5 0Nf 1.5])) -- 2.5
+;; all-null input: both ends are the null
+(first (asc [0Nl 0Nl])) -- 0Nl
+(last  (asc [0Nl 0Nl])) -- 0Nl
+
+;; precondition sees a non-literal under asc (reverse/distinct/desc): no
+;; rewrite, the slow path must still give min / max.
+(first (asc (reverse [4 1 2]))) -- 1
+(last  (asc (distinct [4 1 4 2]))) -- 4
+(first (asc (reverse [4 0Nl 2]))) -- 0Nl
+(first (asc (desc [3 1 4]))) -- 1
+
+;; controls: first/last whose child is not asc.  A wrong min/max rewrite
+;; would give 1 / 4 here.
+(first (reverse (asc [3 1 4]))) -- 4
+(last  (reverse (asc [3 1 4]))) -- 1
+
+;; a chain held by a name is shared: first/last/count on it must not
+;; rewrite it out from under the name.
+(set LA (asc [5 2 8 2]))
+(first LA) -- 2
+(last  LA) -- 8
+(count LA) -- 4
+LA -- [2 2 5 8]
+(set LD (distinct [5 2 5 8 2]))
+(count LD) -- 3
+LD -- [5 2 8]
+
+;; table column with duplicates and a null (bare, OP_SCAN input)
+(set TI (table [v] (list [4 2 4 9 0Nl 4])))
+(count (distinct (at TI 'v))) -- 4
+(count (desc     (at TI 'v))) -- 6
+(count (reverse  (at TI 'v))) -- 6
+(first (asc      (at TI 'v))) -- 0Nl
+(last  (asc      (at TI 'v))) -- 9
+
+;; select by: per-group values where first-in-group differs from the
+;; group min, and count differs from count distinct.
+(set TS (table [k v] (list ['a 'b 'a 'b 'a 'b] (- [17 7 12 15 17 2] 10))))
+(at (select {m: (first (asc v)) from: TS by: k asc: k}) 'm) -- [2 -8]
+(at (select {m: (last  (asc v)) from: TS by: k asc: k}) 'm) -- [7 5]
+(at (select {m: (count (distinct v)) from: TS by: k asc: k}) 'm) -- [2 3]
+(at (select {m: (count (desc v)) from: TS by: k asc: k}) 'm) -- [3 3]
+;; control: plain first in the group is the first row, not the min
+(at (select {m: (first v) from: TS by: k asc: k}) 'm) -- [7 -3]
