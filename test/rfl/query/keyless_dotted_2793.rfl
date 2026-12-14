@@ -327,3 +327,9 @@ effect -- 1
 (at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let k (first (at (list (if X 7 0Nl) [0Nl 7 8] X) 1))) k)) from: T}) 'c) -- [0Nl 0Nl 0Nl]
 (set T (table [my.X v] (list [false true true] [1 2 3])))
 (at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let k (first (at (list (if my.X 7 0Nl) [0Nl 7 8] my.X) 1))) k)) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(set box2793 list)
+(set T (table [X v] (list [0Nl 7 8] [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let box2793 +) (let k (first (box2793 0 X))) k)) from: T}) 'c) -- [7 7 7]
+(set box2793 list)
+(set T (table [my.X v] (list [0Nl 7 8] [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let box2793 +) (let k (first (box2793 0 my.X))) k)) from: T}) 'c) -- [7 7 7]
