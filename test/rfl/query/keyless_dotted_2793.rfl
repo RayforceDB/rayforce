@@ -606,3 +606,16 @@ hits -- 1
 (at (select {s: (sum v) my: (dict ['X] (list (list v 99))) c: (count my.X) from: T}) 'c) -- [3 3 3]
 (at (select {v: (+ v 1) my: (dict ['X] (list (list v 99))) c: (count my.X) from: T}) 'c) -- [3 3 3]
 (at (select {w: v my: (dict ['X] (list (list w 99))) c: (count my.X) from: T}) 'c) -- [3 3 3]
+;; Bindings in earlier operands and locally replaced reducers resolve in execution order.
+(set T (table [my.X v] (list [11 22 33] [1 2 3])))
+(at (select {r: v my: {X: [9]} c: (first (do (if (count (let my {X: [0Nl 7 8]})) my.X v))) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(at (select {r: v my: {X: [9]} c: (first (do (+ (count (let my {X: [0Nl 7 8]})) my.X))) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(set T (table [my.X v] (list [0Nl 22 33] [1 2 3])))
+(at (select {r: v my: {X: [9]} c: (first (do (let count (fn [x] x)) (let a (count my.X)) (+ 0 a))) from: T}) 'c) -- [22 22 22]
+(at (select {r: v my: {X: [9]} c: (first (do (let f (fn [x] (let my x))) (let a my.X) (+ 0 a))) from: T}) 'c) -- [22 22 22]
+(at (select {r: v my: {X: [9]} c: (first (do (if 0 (let count (fn [x] x)) 1) (let a (count my.X)) (+ 0 a))) from: T}) 'c) -- [3 3 3]
+(at (select {r: v my: {X: [9]} c: (first (do (let idfn (fn [x] x)) (let a (idfn my.X)) (+ 0 a))) from: T}) 'c) -- [22 22 22]
+(set effect 0)
+(set T (table [my.X v] (list [0Nl 22 33] [1 2 3])))
+(at (select {r: v my: {X: [9]} c: (first (do (let count (fn [x] (do (set effect (+ 1 (* 10 effect))) x))) (let a (count my.X)) (do (set effect (+ 2 (* 10 effect))) (+ 0 a)))) from: T}) 'c) -- [22 22 22]
+effect -- 12

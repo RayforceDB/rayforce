@@ -39085,10 +39085,10 @@ static bool late_runtime_scan(ray_t* e, int depth, bool exact_only) {
     ray_t** cells = ray_data(e);
     ray_t* h = cells[0];
     if (h && h->type == RAY_BINARY && (uintptr_t)h->i64 == (uintptr_t)keyless_frame_arm) return true;
-    if (!exact_only && h && h->type == RAY_VARY) {
+    if (h && h->type == RAY_VARY) {
         void* fn = (void*)(uintptr_t)h->i64;
-        if (fn == (void*)keyless_edge_exact || fn == (void*)keyless_edge_cond ||
-            fn == (void*)keyless_box_scope || fn == (void*)edge_predicate) return true;
+        if (fn == (void*)keyless_edge_exact || fn == (void*)keyless_edge_cond) return true;
+        if (!exact_only && (fn == (void*)keyless_box_scope || fn == (void*)edge_predicate)) return true;
     }
     for (int64_t j = 0; j < e->len; ++j)
         if (late_runtime_scan(cells[j], depth + 1, exact_only)) return true;
@@ -57216,6 +57216,7 @@ typedef struct { keyless_alias_path_t* paths; int64_t index, len; } keyless_cond
 /* Follow direct bindings backwards from a scalar arm's result. A discarded
  * read is not a row input to that result. Never evaluate an initializer. */
 typedef struct {
+    ray_t* dynamic_source;
     ray_t* form[HOIST_MAX_LETS];
     int depth[HOIST_MAX_LETS], n;
 } keyless_seen_t;
@@ -57243,6 +57244,8 @@ static bool keyless_arm_walk(ray_t* e, ray_t* tbl, keyless_scope_t* scope, int d
         }
         if (target) return false;
         int64_t root = keyless_dotted_root(e);
+        /* A generated frame lookup marks these only if it reads the source. */
+        if (root >= 0 && seen->dynamic_source && body_lets_name(seen->dynamic_source, root, 0)) return false;
         if (root >= 0) {
             for (keyless_scope_t* s = scope; s; s = s->outer) {
                 ray_t** forms = ray_data(s->body);
@@ -57270,13 +57273,15 @@ static bool keyless_arm_walk(ray_t* e, ray_t* tbl, keyless_scope_t* scope, int d
         if (keyless_arm_walk(items[i], tbl, scope, depth + 1, target, seen)) return true;
     return false;
 }
-static bool keyless_arm_depends(ray_t* e, ray_t* tbl, keyless_scope_t* scope, int depth, ray_t* target) {
+static bool keyless_arm_depends(ray_t* e, ray_t* tbl, keyless_scope_t* scope, int depth, ray_t* target, ray_t* dynamic_source) {
     keyless_seen_t seen;
+    seen.dynamic_source = dynamic_source;
     seen.n = 0;
     return keyless_arm_walk(e, tbl, scope, depth, target, &seen);
 }
-static bool keyless_arm_rows(ray_t* e, ray_t* tbl, keyless_scope_t* scope, int depth) {
-    return keyless_arm_depends(e, tbl, scope, depth, NULL);
+static bool keyless_arm_rows(ray_t* e, keyless_alias_path_t* paths, keyless_scope_t* scope) {
+    return keyless_arm_depends(e, paths->tbl, scope, 0, NULL,
+                               paths->conditional_read ? paths->source : NULL);
 }
 static ray_t* keyless_cond_arg(ray_t* e, void* ctx) {
     keyless_cond_t* args = ctx;
@@ -57287,7 +57292,7 @@ static ray_t* keyless_cond_arg(ray_t* e, void* ctx) {
     condition.exact_read = false;
     ray_t* mapped = keyless_alias_paths(e, &condition);
     if (arm && condition.in_agg && !condition.exact_read) {
-        condition.exact_read = keyless_arm_rows(e, condition.tbl, condition.scope, 0);
+        condition.exact_read = keyless_arm_rows(e, &condition, condition.scope);
     }
     if ((!condition.exact_read && !condition.conditional_read) || !mapped || RAY_IS_ERR(mapped)) return mapped;
     args->paths->conditional_read = true;
@@ -57376,6 +57381,17 @@ static ray_t* keyless_isolate(ray_t* mapped) {
     call->len = 2;
     return call;
 }
+static bool keyless_reduces(ray_t* init, keyless_scope_t* scope) {
+    if (!is_agg_expr(init)) return false;
+    ray_t* head = ((ray_t**)ray_data(init))[0];
+    if (!head || head->type != -RAY_SYM) return true;
+    for (; scope; scope = scope->outer) {
+        ray_t** forms = ray_data(scope->body);
+        for (int64_t j = scope->next - 1; j > 0; --j)
+            if (query_lead_let_name(forms[j]) == head->i64) return false;
+    }
+    return true;
+}
 static ray_t* keyless_do_arg(ray_t* e, void* ctx) {
     keyless_alias_path_t* paths = ctx;
     /* Rewrite discarded operands too, but do not attribute their reads to the tail. */
@@ -57385,8 +57401,8 @@ static ray_t* keyless_do_arg(ray_t* e, void* ctx) {
         ray_t** forms = ray_data(paths->scope->body);
         ray_t* tail = forms[paths->scope->body->len - 1];
         keyless_scope_t completed = { paths->scope->outer, paths->scope->body, paths->scope->body->len - 1 };
-        if (name >= 0 && paths->in_agg && !is_agg_expr(((ray_t**)ray_data(e))[2]) &&
-            keyless_arm_depends(tail, paths->tbl, &completed, 0, e)) {
+        if (name >= 0 && paths->in_agg && !keyless_reduces(((ray_t**)ray_data(e))[2], paths->scope) &&
+            keyless_arm_depends(tail, paths->tbl, &completed, 0, e, NULL)) {
             ray_t* mapped = keyless_alias_paths(e, paths);
             paths->scope->next++;
             return mapped;
@@ -57493,7 +57509,7 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
         mapped = call;
     }
     if (do_call && inner.in_agg && !inner.exact_read && mapped != e)
-        inner.exact_read = keyless_arm_rows(e, c->tbl, c->scope, 0);
+        inner.exact_read = keyless_arm_rows(e, &inner, c->scope);
     if ((!inner.exact_read && !inner.conditional_read) || !mapped || RAY_IS_ERR(mapped)) return mapped;
     /* A list boxes its inputs as cells, not as output rows. */
     if (c->inside_do && h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) &&
