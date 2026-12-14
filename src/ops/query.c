@@ -25234,7 +25234,8 @@ static ray_t* closure_out_eval(ray_t* e, ray_t* tbl, ray_t* ones, const uint32_t
  * An `if` in `expr` chooses per row (query_eval_bound), as in a projection:
  * `(count (distinct (if c d (+ d 1))))` counts the values the rows take,
  * not the `then` column's (#1305). */
-static ray_t* eval_expr_whole_column_impl(ray_t* expr, ray_t* tbl) {
+static ray_t* ordered_residual(ray_t* e, ray_t* tbl);
+static ray_t* eval_column_mode(ray_t* expr, ray_t* tbl, bool ordered) {
     if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
     ray_t* bind_err_ = NULL;
     ray_t* _aqt = bind_referenced_query(tbl, &expr, 1, &bind_err_);   /* decodes what expr reads */
@@ -25242,7 +25243,7 @@ static ray_t* eval_expr_whole_column_impl(ray_t* expr, ray_t* tbl) {
      * is in progress (a nested select inside one of its outputs). */
     int64_t _aqr = g_active_query_row;
     g_active_query_row = -1;
-    ray_t* result = bind_err_ ? bind_err_ : query_eval_bound(expr, tbl);
+    ray_t* result = bind_err_ ? bind_err_ : ordered ? ordered_residual(expr, tbl) : query_eval_bound(expr, tbl);
     /* distinct/asc/desc/reverse return a lazy DAG chain (RAY_LAZY) — force it
      * to a concrete vector while the source columns it captured are still
      * bound in this scope. */
@@ -25255,6 +25256,8 @@ static ray_t* eval_expr_whole_column_impl(ray_t* expr, ray_t* tbl) {
         return ray_error("domain", "select: whole-column expression evaluation failed");
     return result;
 }
+static ray_t* eval_expr_whole_column_impl(ray_t* expr, ray_t* tbl) { return eval_column_mode(expr, tbl, false); }
+
 
 static ray_t* eval_expr_whole_column(ray_t* expr, ray_t* tbl) {
     ray_t* expanded = query_inline_helpers(expr, tbl);
@@ -25411,6 +25414,7 @@ typedef struct {
     ray_t*  tbl;
     int64_t nrows;
     int64_t next;           /* the next hidden name (rw_eval_call) */
+    bool ordered;
 } rw_ctx_t;
 
 static ray_t* rw_value(ray_t* e, rw_ctx_t* c, int depth);
@@ -25854,7 +25858,7 @@ static ray_t* rw_eval_call(ray_t* e, rw_ctx_t* c, int depth) {
          * 0) (til 4)): the length a builtin cannot match, where the direct
          * call reads the arm the `if` takes, an atom 1 (#2131).  Read so
          * once more. */
-        if (RAY_UNLIKELY(one) && RAY_IS_ERR(out) && strcmp(ray_err_code(out), "length") == 0)
+        if (!c->ordered && RAY_UNLIKELY(one) && RAY_IS_ERR(out) && strcmp(ray_err_code(out), "length") == 0)
             out = rw_eval_call_taken(e, x, out, c, depth);
     }
     ray_release(x);
@@ -25986,6 +25990,8 @@ static __attribute__((noinline)) ray_t* rw_one_value(ray_t* e, ray_t* out) {
  * own, compiled whole or refused as one, as when it is written nested,
  * rather than blended from its pieces into boxed cells (#2104). */
 static ray_t* rw_value(ray_t* e, rw_ctx_t* c, int depth) {
+    /* Deferred effects must run in argument order, without speculative execution or retry. */
+    if (c->ordered) goto direct;
     ray_graph_t* g = ray_graph_new(c->tbl);
     if (!g) return ray_error("oom", NULL);
     /* `e`'s own plan, whatever the query around it met (#2264): an `if`
@@ -26019,6 +26025,7 @@ static ray_t* rw_value(ray_t* e, rw_ctx_t* c, int depth) {
         !expr_refs_row_column(e, c->tbl))
         out = rw_one_value(e, out);
     if (out) return out;
+direct:
     if (depth <= 32 && rw_if_kind(e, c->tbl)) {
         if (RAY_UNLIKELY(g_if_mix.left && e->len >= 6 && !(e->len & 1)) && rw_if_mix_left(e, c->tbl)) {
             ray_t* ne = rw_nest_chain(e);
@@ -26072,6 +26079,14 @@ static bool rw_pure(ray_t* e, ray_t* tbl, int depth) {
     for (int64_t i = 1; i < e->len; i++)
         if (!rw_pure(es[i], tbl, depth + 1)) return false;
     return true;
+}
+
+static ray_t* ordered_residual(ray_t* e, ray_t* tbl) {
+    rw_ctx_t c = { .tbl = tbl, .nrows = ray_table_nrows(tbl), .ordered = true };
+    if (ray_env_push_scope() != RAY_OK) return ray_env_scope_limit();
+    ray_t* v = rw_value(e, &c, 0);
+    ray_env_pop_scope();
+    return v;
 }
 
 /* The value of `e` over `tbl`'s rows with each `if` in it choosing per row,
@@ -63512,6 +63527,7 @@ by_dict_done:
                         alias_expr = keyless_alias_paths(expr, &paths);
                         if (alias_expr && !RAY_IS_ERR(alias_expr)) expr = alias_expr;
                     }
+                    bool ordered = false;
                     bool delayed_prefix = false;
                     ray_t* late_do = NULL;
                     if (!marked && !RAY_IS_ERR(alias_expr) && output_col > 0 && hoist_value_has_do(expr)) {
@@ -63634,7 +63650,7 @@ by_dict_done:
                         if (reduced && !RAY_IS_ERR(reduced)) {
                             /* Keep the residual evaluation ordered and once per projection. */
                             if (delayed_prefix && hoist_value_has_do(reduced) && !late_runtime_form(reduced, 0))
-                                whole_verb = 1;
+                                ordered = whole_verb = 1;
                             expr = reduced;
                         }
                     }
@@ -63783,7 +63799,7 @@ by_dict_done:
                                     ? (RAY_UNLIKELY(one_value && expr_agg) && (col = agg_call_if_one_whole(expr, eval_tbl, nrows))
                                        ? col : eval_whole_edge_skip(expr, eval_tbl))   /* #1674, #1673, #2512 */
                                     : (whole_verb || one_value || (prior_whole && nrows > 0))
-                                    ? eval_expr_whole_column_impl(expr, eval_tbl)
+                                    ? eval_column_mode(expr, eval_tbl, ordered)
                                     : nrows == 0 ? select_fallback_empty_col(expr, expanded_src ? expanded_src : dict_elems[i + 1], eval_tbl, rowif_pre_rows,
                                                                                  expr_agg || helper_agg, &empty_one, empty_lone)
                                     : (col = select_per_row_mix(expr, eval_tbl, nrows, dict_elems[i + 1], g->if_mix_one))
