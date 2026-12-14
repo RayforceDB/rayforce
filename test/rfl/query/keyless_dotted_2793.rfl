@@ -490,3 +490,39 @@ tailhits -- 1
 (try (at (select {r: v my: {X: [1 2]} c: (+ (+ (do (let seed (count my.X)) (if (== 1 0) (let edgef +) 0) (if (do (set hits 1) (> v 9)) (first (edgef (do (set hits (+ hits 1)) 0) my.X)) 0)) 'bad) (do (set tailhits (+ tailhits 1)) v)) from: T}) 'c) 999) -- 999
 hits -- 2
 tailhits -- 0
+(set T (table [my.X v] (list [0Nl 7 8] [1 2 3])))
+(set edgef +)
+(set hits 0)
+(set tailhits 0)
+(try (at (select {r: v my: {X: [1 2]} c: (+ (do (let seed (count my.X)) (if (== 1 0) (let edgef +) 0) (if (do (set hits 1) (> v 9)) (first (edgef (do (set hits (+ hits 1)) 0) my.X)) 0)) (type v (if (do (set tailhits (+ tailhits 1)) (> v 1)) 10 20))) from: T}) 'c) 999) -- 999
+hits -- 2
+tailhits -- 0
+(set T (table [my.X v] (list [0Nl 7 8] [1 2 3])))
+(set edgef +)
+(set hits 0)
+(set tailhits 0)
+(at (select {r: v my: {X: [1 2]} c: (+ (do (let seed (count my.X)) (if (== 1 0) (let edgef +) 0) (if (do (set hits 1) (> v 9)) (first (edgef (do (set hits (+ hits 1)) 0) my.X)) 0)) (if (do (set tailhits (+ tailhits 1)) (> v 9)) (do (set tailhits 2) 10) 20)) from: T}) 'c) -- [20 20 20]
+hits -- 2
+tailhits -- 2
+(set T (table [my.X v] (list [0Nl 7 8] [1 2 3])))
+(set edgef +)
+(set hits 0)
+(set tailhits 0)
+(at (select {r: v my: {X: [1 2]} c: (+ (do (let seed (count my.X)) (if (== 1 0) (let edgef +) 0) (if (do (set hits 1) (> v 9)) (first (edgef (do (set hits (+ hits 1)) 0) my.X)) 0)) (if (do (set tailhits (+ tailhits 1)) (reverse (- v 1))) 10 20)) from: T}) 'c) -- [10 10 20]
+hits -- 2
+tailhits -- 1
+(set T (table [my.X v] (list [0Nl 7 8] [1 2 3])))
+(set edgef +)
+(set hits 0)
+(set tailhits 0)
+(at (select {r: v my: {X: [1 2]} c: (+ (do (let seed (count my.X)) (if (== 1 0) (let edgef +) 0) (if (do (set hits 1) (> v 9)) (first (edgef (do (set hits (+ hits 1)) 0) my.X)) 0)) (do (let if (fn [x y z] x)) (if (do (set tailhits (+ tailhits 1)) (- v 1)) 10 20))) from: T}) 'c) -- [0 1 2]
+hits -- 2
+tailhits -- 1
+(set savedplus +)
+(set T (table [my.X v] (list [0Nl 7 8] [1 2 3])))
+(set edgef +)
+(set hits 0)
+(set tailhits 0)
+(at (select {r: v my: {X: [1 2]} c: (+ (do (let seed (count my.X)) (if (== 1 0) (let edgef +) 0) (if (do (set hits 1) (> v 9)) (first (edgef (do (set hits (+ hits 1)) 0) my.X)) 0)) (if (do (set + -) (> v 1)) 10 20)) from: T}) 'c) -- [20 10 10]
+hits -- 2
+(set + savedplus)
