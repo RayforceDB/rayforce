@@ -46,6 +46,8 @@
 #include "store/col.h"
 #include "store/serde.h"
 #include "store/splay.h"   /* a table open leaves the symbol file unread */
+#include "store/part.h"    /* ray_read_parted: like over a parted column */
+#include "ops/agg_engine.h"  /* ray_agg_engine_v2: the grouping that takes the dense-array path */
 #include "core/pool.h"   /* the batch intern probes on the pool */
 #include "core/platform.h"   /* ray_thread_create: lookups against a reservation */
 #include "core/profile.h"    /* ray_profile_now_ns: their bounded wait */
@@ -1001,6 +1003,7 @@ static void domain_rt_setup(void)    { pvt_rt = ray_runtime_create(0, NULL); }
 static void domain_rt_teardown(void) {
     domain_ix_cleanup();
     unsetenv("RAY_SYM_PRELOAD");   /* what test_domain_preload_readers sets */
+    ray_agg_engine_v2 = true;
     ray_sym_domain_test_hook(NULL);
     ray_runtime_destroy(pvt_rt);
 }
@@ -3213,29 +3216,29 @@ static test_result_t test_domain_append_sync_order(void) {
     PASS();
 }
 
-/* A table open reads none of its symbol file: the first reader that asks
- * whether the entries are cold (ray_sym_domain_raw_cold, the readers that
- * read them broadly) or reads many of them (ray_sym_domain_raw_want) reads
- * the file whole, once per open, by the memory rule (RAY_SYM_PRELOAD: 0
- * never, 1 always). */
+/* A table open reads none of its symbol file: the first reader that reads
+ * many of its entries (ray_sym_domain_raw_want, the one trigger) and finds
+ * the file mostly not in the page cache reads it whole, once per open, by
+ * the memory rule (RAY_SYM_PRELOAD: 0 never, 1 always).
+ * ray_sym_domain_raw_cold only answers whether the file is resident. */
 static int g_preload_ev;
 static void dom_preload_hook(int ev, const char* path) {
     (void)path;
     if (ev == RAY_SYM_DOMAIN_EV_PRELOAD) g_preload_ev++;
 }
-/* A table of n distinct symbols (s), their row numbers (g) and 16 keys (k)
- * saved uncompressed to dir, its symfile dir/.sym (named in sym). */
-static ray_err_t dom_preload_table(const char* dir, char* sym, size_t cap, int n, const char* tag) {
-    (void)ray_test_rm_rf(dir);
-    snprintf(sym, cap, "%s/.sym", dir);
+/* A table of n rows: symbols (s, each repeated over dup rows in a row),
+ * the row numbers (g) and 16 keys (k), saved uncompressed to dir with its
+ * symbols in the symfile sym. */
+static ray_err_t dom_preload_save_dup(const char* dir, const char* sym, int n, const char* tag, int dup) {
     ray_t* v = ray_sym_vec_new(RAY_SYM_W32, n);
     if (RAY_IS_ERR(v)) return RAY_ERR_OOM;
     v->len = n;
     uint32_t* ids = (uint32_t*)ray_data(v);
     char buf[64];
     for (int i = 0; i < n; i++) {
-        int l = snprintf(buf, sizeof buf, "%s-%d-%08x-%08x", tag, i,
-                         (unsigned)i * 2654435761u, (unsigned)i * 40503u + 7u);
+        unsigned u = (unsigned)(i / dup);
+        int l = snprintf(buf, sizeof buf, "%s-%u-%08x-%08x", tag, u,
+                         u * 2654435761u, u * 40503u + 7u);
         ids[i] = (uint32_t)ray_sym_intern(buf, (size_t)l);
     }
     ray_t* gv = ray_vec_new(RAY_I64, n);
@@ -3257,6 +3260,16 @@ static ray_err_t dom_preload_table(const char* dir, char* sym, size_t cap, int n
     ray_release(tb);
     return err;
 }
+static ray_err_t dom_preload_save(const char* dir, const char* sym, int n, const char* tag) {
+    return dom_preload_save_dup(dir, sym, n, tag, 1);
+}
+/* The same at dir, its symfile dir/.sym (named in sym). */
+static ray_err_t dom_preload_table(const char* dir, char* sym, size_t cap, int n, const char* tag,
+                                   int dup) {
+    (void)ray_test_rm_rf(dir);
+    snprintf(sym, cap, "%s/.sym", dir);
+    return dom_preload_save_dup(dir, sym, n, tag, dup);
+}
 static bool dom_preload_pin(ray_t* t, ray_sym_domain_raw_t* raw) {
     ray_t* col = t && !RAY_IS_ERR(t) ? ray_table_get_col(t, ray_sym_intern("s", 1)) : NULL;
     return col && ray_sym_domain_raw_pin(ray_sym_vec_domain(col), raw) && raw->ib;
@@ -3268,7 +3281,7 @@ static test_result_t test_domain_preload_on_need(void) {
     enum { N = 70000 };   /* ~2.5 MB: past the smallest file read whole and RAY_SYM_WANT_MIN */
     const char* dir = ray_test_tmp("/tmp/rayforce_test_domain_preload");
     char sym[1100];
-    TEST_ASSERT_EQ_I(dom_preload_table(dir, sym, sizeof sym, N, "cold"), RAY_OK);
+    TEST_ASSERT_EQ_I(dom_preload_table(dir, sym, sizeof sym, N, "cold", 1), RAY_OK);
     g_preload_ev = 0;
     ray_sym_domain_test_hook(dom_preload_hook);
     ray_sym_domain_raw_t raw;
@@ -3327,31 +3340,71 @@ static bool dom_preload_evict(ray_t* t, const char* sym) {
 
 /* The query reads the column's strings broadly (reads = 1): its table,
  * opened and its symfile out of the page cache, is read whole by it, once.
- * reads = 0: it reads only lengths or few entries, and leaves it unread. */
-static test_result_t dom_preload_query(const char* tag, const char* name, const char* q, int reads,
-                                       int rows) {
+ * reads = 0: it reads only lengths or few entries, and leaves it unread.
+ * check (or NULL), evaluated after each run, must answer true. */
+static test_result_t dom_preload_check(const char* tag, const char* name, const char* q, int reads,
+                                       int rows, const char* check, int dup) {
     char path[256], sym[1100];
     snprintf(path, sizeof path, "/tmp/rayforce_test_domain_preload_%s", tag);
     const char* dir = ray_test_tmp(path);
-    TEST_ASSERT_EQ_I(dom_preload_table(dir, sym, sizeof sym, rows, tag), RAY_OK);
+    TEST_ASSERT_EQ_I(dom_preload_table(dir, sym, sizeof sym, rows, tag, dup), RAY_OK);
     ray_t* t = ray_splay_load(dir, sym);
     TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
     TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern(name, strlen(name)), t), RAY_OK);
     TEST_ASSERT_TRUE(dom_preload_evict(t, sym));
     ray_release(t);
     g_preload_ev = 0;
-    ray_t* r = ray_eval_str(q);
-    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
-    ray_release(r);
-    TEST_ASSERT_EQ_I(g_preload_ev, reads);
-    r = ray_eval_str(q);
-    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
-    ray_release(r);
-    TEST_ASSERT_EQ_I(g_preload_ev, reads);
+    for (int run = 0; run < 2; run++) {   /* the cold run and the one after */
+        ray_t* r = ray_eval_str(q);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+        ray_release(r);
+        TEST_ASSERT_EQ_I(g_preload_ev, reads);
+        if (check) {
+            r = ray_eval_str(check);
+            TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == -RAY_BOOL && r->b8);
+            ray_release(r);
+        }
+    }
     char unset[64];
     snprintf(unset, sizeof unset, "(set %s 0)", name);
     ray_release(ray_eval_str(unset));
     (void)ray_test_rm_rf(dir);
+    PASS();
+}
+static test_result_t dom_preload_query(const char* tag, const char* name, const char* q, int reads,
+                                       int rows) {
+    return dom_preload_check(tag, name, q, reads, rows, NULL, 1);
+}
+
+/* like over a parted SYM column: two partitions share root/.sym, which a
+ * splayed open of one of them leaves due (a parted open does not). */
+static test_result_t dom_preload_parted_like(void) {
+    const char* root = ray_test_tmp("/tmp/rayforce_test_domain_preload_parted");
+    char sym[1100], d1[1100], d2[1100];
+    (void)ray_test_rm_rf(root);
+    snprintf(sym, sizeof sym, "%s/.sym", root);
+    snprintf(d1, sizeof d1, "%s/2024.01.01/t", root);
+    snprintf(d2, sizeof d2, "%s/2024.01.02/t", root);
+    TEST_ASSERT_EQ_I(dom_preload_save(d1, sym, 40000, "pa"), RAY_OK);
+    TEST_ASSERT_EQ_I(dom_preload_save(d2, sym, 40000, "pb"), RAY_OK);
+    ray_t* t = ray_splay_load(d1, sym);
+    TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+    ray_t* pt = ray_read_parted(root, "t");
+    TEST_ASSERT_TRUE(pt && !RAY_IS_ERR(pt));
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("ppt_t", 5), pt), RAY_OK);
+    ray_release(pt);
+    TEST_ASSERT_TRUE(dom_preload_evict(t, sym));
+    g_preload_ev = 0;
+    const char* q = "(count (select {from: ppt_t where: (like s \"*-7*\")}))";
+    for (int i = 0; i < 2; i++) {
+        ray_t* r = ray_eval_str(q);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+        ray_release(r);
+        TEST_ASSERT_EQ_I(g_preload_ev, 1);
+    }
+    ray_release(ray_eval_str("(set ppt_t 0)"));
+    ray_release(t);
+    (void)ray_test_rm_rf(root);
     PASS();
 }
 #endif
@@ -3389,6 +3442,52 @@ static test_result_t test_domain_preload_readers(void) {
         r = dom_preload_query("ifkey", "pif_t",
                               "(count (select {from: pif_t by: {k: k src: (if (== k 0) s \"\") dst: s}"
                               " c: (count s) where: (< g 70000) desc: c take: 10}))", 0, 600000);
+    /* like over a parted column (string.c, its segments) */
+    if (r.status == TEST_PASS) r = dom_preload_parted_like();
+    /* a key derived from the column beside another key: the derived key's
+     * distinct values, read in chunks (each symbol on two rows, so the
+     * column is not near-unique) */
+    if (r.status == TEST_PASS)
+        r = dom_preload_check("chunk", "pch_t",
+                              "(count (select {from: pch_t by: {kk: k p: (substr s 0 9)} c: (count g)}))",
+                              1, 140000, NULL, 2);
+    if (r.status == TEST_PASS)
+        r = dom_preload_query("ilike", "pil_t",
+                              "(count (select {from: pil_t where: (ilike s \"*-7*\")}))", 1, 70000);
+    /* if over the whole column: a SYM result, a text result */
+    if (r.status == TEST_PASS)
+        r = dom_preload_query("ifsym", "pis_t",
+                              "(count (distinct (at (select {from: pis_t r: (if (> g 5) s 'zz)}) 'r)))", 1, 70000);
+    if (r.status == TEST_PASS)
+        r = dom_preload_query("iftxt", "pit_t",
+                              "(count (select {from: pit_t by: {kk: k src: (if (== k 0) s \"\")} c: (count g)}))",
+                              1, 70000);
+    /* a grouped min over the cold column: read whole, or with the read
+     * refused the entries the rows name ranked in position order; the
+     * answer is the strings' own either way */
+    if (r.status == TEST_PASS)
+        r = dom_preload_check("rank", "prk_t", "(set R (xasc (select {from: prk_t by: k mn: (min s)}) 'k))", 1, 70000,
+                              "(all (== (as 'STR (at R 'mn)) (at (xasc (select {from: (table [k s] (list (at prk_t 'k)"
+                              " (as 'STR (at prk_t 's)))) by: k mn: (min s)}) 'k) 'mn)))", 1);
+    if (r.status == TEST_PASS) {
+        setenv("RAY_SYM_PRELOAD", "0", 1);
+        r = dom_preload_check("rank0", "pr0_t", "(set R (xasc (select {from: pr0_t by: k mx: (max s)}) 'k))", 0, 70000,
+                              "(all (== (as 'STR (at R 'mx)) (at (xasc (select {from: (table [k s] (list (at pr0_t 'k)"
+                              " (as 'STR (at pr0_t 's)))) by: k mx: (max s)}) 'k) 'mx)))", 1);
+        setenv("RAY_SYM_PRELOAD", "1", 1);
+    }
+    /* the dense-array grouping (the engine that otherwise takes these off):
+     * a min reads the entries, a length aggregate only the index */
+    if (r.status == TEST_PASS) {
+        ray_agg_engine_v2 = false;
+        r = dom_preload_check("damin", "pdm_t", "(set R (xasc (select {from: pdm_t by: k mn: (min s)}) 'k))", 1, 70000,
+                              "(all (== (as 'STR (at R 'mn)) (at (xasc (select {from: (table [k s] (list (at pdm_t 'k)"
+                              " (as 'STR (at pdm_t 's)))) by: k mn: (min s)}) 'k) 'mn)))", 1);
+        if (r.status == TEST_PASS)
+            r = dom_preload_query("dalen", "pdl_t",
+                                  "(count (select {from: pdl_t by: k l: (avg (strlen s))}))", 0, 70000);
+        ray_agg_engine_v2 = true;
+    }
     unsetenv("RAY_SYM_PRELOAD");
     ray_sym_domain_test_hook(NULL);
     return r;

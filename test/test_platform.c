@@ -468,6 +468,58 @@ static test_result_t test_cpu_set_count_wide_mask(void) {
     PASS();
 }
 
+/* ray_thread_start_at moves the calling thread to a CPU of its mask and
+ * gives the whole mask back; one CPU, or n == 0, leaves it as it is. */
+static test_result_t test_thread_start_at(void) {
+#ifdef RAY_OS_LINUX
+    cpu_set_t before, got, two, one;
+    CPU_ZERO(&before);
+    if (sched_getaffinity(0, sizeof(before), &before) != 0)
+        SKIP("the kernel's CPU mask is wider than a cpu_set_t: no fixed-size snapshot");
+    if (CPU_COUNT(&before) < 2) SKIP("needs at least 2 CPUs");
+    int a = -1, b = -1;
+    for (int c = 0; c < CPU_SETSIZE && b < 0; c++)
+        if (CPU_ISSET(c, &before)) { if (a < 0) a = c; else b = c; }
+    bool ok = true;
+    /* the whole mask back, whatever the place */
+    for (uint32_t k = 0; k < 8 && ok; k++) {
+        ray_thread_start_at(k, 8);
+        ok = sched_getaffinity(0, sizeof(got), &got) == 0 && CPU_EQUAL(&got, &before);
+    }
+    bool kept = ok;
+    /* narrowed to two CPUs: on one of them, the two-CPU mask back */
+    CPU_ZERO(&two); CPU_SET(a, &two); CPU_SET(b, &two);
+    bool on_two = sched_setaffinity(0, sizeof(two), &two) == 0;
+    for (uint32_t k = 0; k < 6 && on_two; k++) {
+        ray_thread_start_at(k, 3);
+        int cpu = sched_getcpu();
+        on_two = (cpu == a || cpu == b) &&
+                 sched_getaffinity(0, sizeof(got), &got) == 0 && CPU_EQUAL(&got, &two);
+    }
+    /* n == 0: nothing happens (no division by it) */
+    bool n0 = sched_setaffinity(0, sizeof(two), &two) == 0;
+    if (n0) {
+        ray_thread_start_at(1, 0);
+        n0 = sched_getaffinity(0, sizeof(got), &got) == 0 && CPU_EQUAL(&got, &two);
+    }
+    /* one CPU: nothing to choose, the thread stays on it */
+    CPU_ZERO(&one); CPU_SET(b, &one);
+    bool single = sched_setaffinity(0, sizeof(one), &one) == 0;
+    if (single) {
+        ray_thread_start_at(0, 2);
+        ray_thread_start_at(1, 2);
+        single = sched_getcpu() == b &&
+                 sched_getaffinity(0, sizeof(got), &got) == 0 && CPU_EQUAL(&got, &one);
+    }
+    (void)sched_setaffinity(0, sizeof(before), &before);
+    TEST_ASSERT(kept, "the mask is the one the thread had");
+    TEST_ASSERT(on_two, "on a CPU of the two-CPU mask, which is given back");
+    TEST_ASSERT(n0, "n == 0 leaves the mask");
+    TEST_ASSERT(single, "one CPU: stays on it");
+#endif
+    PASS();
+}
+
 const test_entry_t platform_entries[] = {
     { "platform/vm_alloc_free", test_vm_alloc_free, NULL, NULL },
     { "platform/vm_alloc_aligned", test_vm_alloc_aligned, NULL, NULL },
@@ -477,6 +529,7 @@ const test_entry_t platform_entries[] = {
     { "platform/cgroup_stat_flush", test_cgroup_stat_flush, NULL, NULL },
     { "platform/cgroup_cpu_quota", test_cgroup_cpu_quota, NULL, NULL },
     { "platform/cpu_set_count_wide_mask", test_cpu_set_count_wide_mask, NULL, NULL },
+    { "platform/thread_start_at", test_thread_start_at, NULL, NULL },
     { "platform/file_writebehind_fds", test_file_writebehind_fds, NULL, NULL },
     { "platform/file_writeback_errors", test_file_writeback_errors, NULL, NULL },
     { "platform/file_writeback_fork", test_file_writeback_fork, NULL, NULL },
