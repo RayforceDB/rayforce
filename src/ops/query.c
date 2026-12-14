@@ -57057,10 +57057,11 @@ static ray_t* keyless_dispatch(ray_t** args, int64_t n) {
  * supplies its cell, and a row alias supplies one member per kept row. */
 static ray_t* keyless_alias_paths(ray_t* e, void* ctx);
 /* A condition selects a value but does not supply its rows. */
-typedef struct { keyless_alias_path_t* paths; int64_t index; } keyless_cond_t;
+typedef struct { keyless_alias_path_t* paths; int64_t index, len; } keyless_cond_t;
 static ray_t* keyless_cond_arg(ray_t* e, void* ctx) {
     keyless_cond_t* args = ctx;
-    if (args->index++ != 1) return keyless_alias_paths(e, args->paths);
+    int64_t i = args->index++;
+    if (!(i & 1) || i == args->len - 1) return keyless_alias_paths(e, args->paths);
     keyless_alias_path_t condition = *args->paths;
     return keyless_alias_paths(e, &condition);
 }
@@ -57128,7 +57129,7 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
     /* Quoting hides the column from the later null-skipping walk. Track
      * exact reads within this subtree only, not across sibling calls. */
     inner.exact_read = false;
-    keyless_cond_t args = { &inner, 1 };
+    keyless_cond_t args = { &inner, 1, e->len };
     ray_t* mapped = !bind && hoist_head_kind(e) == HK_IF
         ? select_alias_map_list(e, 1, keyless_cond_arg, &args)
         : select_alias_map_list(e, bind ? 2 : 1, keyless_alias_paths, &inner);
