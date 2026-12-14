@@ -317,7 +317,20 @@ def generate(requested, target, pinned=None, repo='RayforceDB/rayforce', api=Non
         raise NotesError('Empty or wrapper-only release source delta; explicit release decision required')
     data = dict(tag=tag, artifact=artifact, source=source,
                 tree=git('rev-parse', artifact + '^{tree}'))
-    return (render(subjects, repo, requested, prev, breaking(commits)) + '\n\n<!-- ' + MARKER + ' '
+    path = f'releases/{requested}.md'
+    if git('ls-tree', '--name-only', source, '--', path):
+        summary = git('show', source + ':' + path).strip()
+        full = f'releases/CHANGELOG-{requested}.md'
+        if not summary or len(summary.encode()) > 8000 or '<!-- release-notes-source-' in summary:
+            raise NotesError('Invalid release summary')
+        if not git('ls-tree', '--name-only', source, '--', full):
+            raise NotesError('Missing full changelog')
+        body = (summary + f'\n\n[Migration notes and fixes](https://github.com/{repo}/blob/{source}/{full})')
+        if prev:
+            body += f' · [All commits](https://github.com/{repo}/compare/{prev}...{tag})'
+    else:
+        body = render(subjects, repo, requested, prev, breaking(commits))
+    return (body + '\n\n<!-- ' + MARKER + ' '
             + json.dumps(data, sort_keys=True, separators=(',', ':')) + ' -->\n')
 
 

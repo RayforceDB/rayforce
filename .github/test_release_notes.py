@@ -414,6 +414,27 @@ class GraphTests(unittest.TestCase):
             with self.assertRaisesRegex(notes.NotesError, 'git log failed'):
                 self.generate('1.0.0', self.root)
 
+    def test_pinned_summary_and_full_changelog(self):
+        Path('releases').mkdir()
+        summary = Path('releases/1.0.0.md')
+        summary.write_text('Read this first')
+        self.git('add', 'releases')
+        missing = self.add('docs: short')
+        with self.assertRaisesRegex(notes.NotesError, 'Missing full'):
+            self.generate('1.0.0', missing)
+        Path('releases/CHANGELOG-1.0.0.md').write_text('Long version')
+        self.git('add', 'releases')
+        pinned = self.add('docs: full')
+        for invalid in ['', 'é' * 4001, '<!-- release-notes-source-v1 {} -->']:
+            summary.write_text(invalid)
+            self.git('add', 'releases')
+            with self.assertRaisesRegex(notes.NotesError, 'Invalid release summary'):
+                self.generate('1.0.0', self.add('docs: invalid'))
+        body = self.generate('1.0.0', pinned)
+        self.assertTrue(body.startswith('Read this first'))
+        self.assertIn(f'/blob/{pinned}/releases/CHANGELOG-1.0.0.md', body)
+        self.assertEqual(notes.metadata(body)['source'], pinned)
+
     def test_cli_wrapper_only_uses_stub_gh(self):
         script = Path(__file__).with_name('release-notes.sh').resolve()
         bin_dir = Path('bin')
