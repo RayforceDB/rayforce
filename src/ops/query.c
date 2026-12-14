@@ -57195,6 +57195,10 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
     }
     if ((!inner.exact_read && !inner.conditional_read) || !mapped || RAY_IS_ERR(mapped)) return mapped;
     c->exact_read |= inner.exact_read;
+    /* A list boxes its inputs as cells, not as output rows. */
+    if (!inner.exact_read && h && h->type == -RAY_SYM &&
+        !ray_env_has_lexical_local(h->i64) && !query_head_col_hides(c->tbl, h->i64) &&
+        !query_head_bound(h->i64) && query_lead_fn_is(ray_env_get_head(h->i64), (const void*)ray_list_fn)) return mapped;
     c->conditional_read |= inner.conditional_read;
     if (mapped == e || e->len != 2 || !h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) ||
         ray_env_has_lexical_local(h->i64) || query_head_col_hides(c->tbl, h->i64) ||
@@ -57203,6 +57207,7 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
     if (!fn || fn->type != RAY_UNARY) return mapped;
     void* fp = (void*)(uintptr_t)fn->i64;
     if (fp != (void*)ray_first_fn && fp != (void*)ray_last_fn) return mapped;
+    if (!inner.exact_read && !expr_reads_no_column(((ray_t**)ray_data(mapped))[1], c->tbl)) return mapped; /* not-a-table */
     ray_t* skip = !inner.exact_read
                 ? (fp == (void*)ray_first_fn ? ray_fn_core_vary("first", RAY_FN_SPECIAL_FORM, first_cond_fn)
                                              : ray_fn_core_vary("last", RAY_FN_SPECIAL_FORM, last_cond_fn))

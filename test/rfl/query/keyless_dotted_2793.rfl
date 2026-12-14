@@ -315,3 +315,11 @@ effect -- 1
 (at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let k (first (+ 0 (if (== 0 1) 9 my.X 7 0Nl)))) k)) from: T}) 'c) -- [7 7 7]
 (set T (table [my.X v] (list [false true true] [1 2 3])))
 (at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let k (first (if (== 0 1) 9 (== my.X true) 7 0Nl))) k)) from: T}) 'c) -- [7 7 7]
+(set T (table [my.X v] (list [false true true] [0Nl 7 8])))
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let k (first (if (== 0 1) 9 (at my.X 1) v [9 9 9]))) k)) from: T}) 'c) -- [7 7 7]
+(set T (table [my.X v] (list [false true true] [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let k (first (at (list (if my.X 7 0Nl) [0Nl 7 8]) 1))) k)) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(set T (table [my.X v] (list [false true true] [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let k (first (at (list (if my.X 7 0Nl) [0Nl 7 8]) 0))) k)) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(set T (table [my.X v] (list [false true true] [1 2 3])))
+(at (select {r: v my: {X: [1 2]} c: (+ 0 (do (let k (first (at (if my.X 7 0Nl) [0 1 2]))) k)) from: T}) 'c) -- [7 7 7]
