@@ -57320,7 +57320,7 @@ static ray_t* keyless_box_scope(ray_t** args, int64_t n) {
 static ray_t* keyless_edge_call(ray_t** args, int64_t n, bool exact) {
     if (n != 2 || !args[0] || args[0]->type != -RAY_SYM) return ray_error("type", NULL);
     ray_t* head = ray_env_get_head(args[0]->i64);
-    bool boxed = query_lead_fn_is(head, (const void*)ray_list_fn);
+    bool boxed = fn_is_planner_agg(head) || query_lead_fn_is(head, (const void*)ray_list_fn);
     if (head && head->type == RAY_UNARY && args[1] && args[1]->type == RAY_LIST && args[1]->len == 2) {
         bool last = (uintptr_t)head->i64 == (uintptr_t)ray_last_fn;
         if (last || (uintptr_t)head->i64 == (uintptr_t)ray_first_fn) {
@@ -63882,12 +63882,6 @@ by_dict_done:
                         col = reduced;
                     } else if (RAY_UNLIKELY(marked != NULL)) {
                         col = select_closure_place(closure_out_eval(marked, tbl, result, scalar_cols, once ? bcast_len : 0), nrows, &scalar_col, once);
-                        if (col && !RAY_IS_ERR(col) && !scalar_col && ray_len(col) == nrows && !any_row_proj) {
-                            any_row_proj = 1;
-                            bcast_len = nrows;
-                            tbl = select_closure_rebind(tbl, result, scalar_cols, nrows);
-                            if (RAY_IS_ERR(tbl)) { ray_release(col); col = tbl; tbl = NULL; }
-                        }
                     } else {
                         /* Expand after aggregate classification: a helper's
                          * own reduction retains its row-local scope. Use the
@@ -64119,6 +64113,13 @@ by_dict_done:
                     g_rowif_pre_rows = prev_pre_rows;
                     g_rowif_kept_id = prev_kept_id;
                     g_rowif_parted = prev_parted;
+                    /* Actual row outputs override the tentative single-row plan. */
+                    if (!any_row_proj && col && !RAY_IS_ERR(col) && !scalar_col && ray_len(col) == nrows) {
+                        any_row_proj = 1;
+                        bcast_len = nrows;
+                        tbl = select_closure_rebind(tbl, result, scalar_cols, nrows);
+                        if (RAY_IS_ERR(tbl)) { ray_release(col); col = tbl; tbl = NULL; }
+                    }
                     if (!col || RAY_IS_ERR(col)) {
                         ray_t* err = col ? col : ray_error("domain", "select: failed to evaluate output column expression");
                         ray_release(result);
