@@ -57160,6 +57160,35 @@ static ray_t* keyless_dispatch(ray_t** args, int64_t n) {
 static ray_t* keyless_alias_paths(ray_t* e, void* ctx);
 /* A reduced condition selects an arm, while a vector mask supplies rows. */
 typedef struct { keyless_alias_path_t* paths; int64_t index, len; } keyless_cond_t;
+/* Follow direct bindings backwards from a scalar arm's result. A discarded
+ * read is not a row input to that result. Never evaluate an initializer. */
+static bool keyless_arm_rows(ray_t* e, ray_t* tbl, keyless_scope_t* scope, int depth) {
+    if (!e || depth > 32 || (e->attrs & ATTR_QUOTED)) return false;
+    if (e->type == -RAY_SYM) {
+        for (keyless_scope_t* s = scope; s; s = s->outer) {
+            ray_t** forms = ray_data(s->body);
+            for (int64_t j = s->next - 1; j > 0; --j) {
+                if (query_lead_let_name(forms[j]) != e->i64) continue;
+                keyless_scope_t prior = { s->outer, s->body, j };
+                ray_t** binding = ray_data(forms[j]);
+                return keyless_arm_rows(binding[2], tbl, &prior, depth + 1);
+            }
+        }
+        return tbl_has_col(tbl, e->i64);
+    }
+    if (e->type != RAY_LIST || e->len < 2) return false;
+    ray_t** items = ray_data(e);
+    ray_t* h = items[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(h->i64)) return false;
+    if (qfa_form_of(ray_env_get_head(h->i64)) == QFA_DO) {
+        keyless_scope_t block = { scope, e, e->len - 1 };
+        return keyless_arm_rows(items[block.next], tbl, &block, depth + 1);
+    }
+    if (is_agg_expr(e) || !head_reads_rows_elementwise(e)) return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (keyless_arm_rows(items[i], tbl, scope, depth + 1)) return true;
+    return false;
+}
 static ray_t* keyless_cond_arg(ray_t* e, void* ctx) {
     keyless_cond_t* args = ctx;
     int64_t i = args->index++;
@@ -57168,6 +57197,9 @@ static ray_t* keyless_cond_arg(ray_t* e, void* ctx) {
     condition.conditional_read = false;
     condition.exact_read = false;
     ray_t* mapped = keyless_alias_paths(e, &condition);
+    if (arm && condition.in_agg && !condition.exact_read && !condition.conditional_read) {
+        condition.exact_read = keyless_arm_rows(e, condition.tbl, condition.scope, 0);
+    }
     if ((!condition.exact_read && !condition.conditional_read) || !mapped || RAY_IS_ERR(mapped)) return mapped;
     args->paths->conditional_read = true;
     if (arm && !condition.exact_read) return mapped;
@@ -57243,6 +57275,12 @@ static bool keyless_list_head(keyless_alias_path_t* c, ray_t* h) {
 }
 static ray_t* keyless_do_arg(ray_t* e, void* ctx) {
     keyless_alias_path_t* paths = ctx;
+    /* Rewrite discarded operands too, but do not attribute their reads to the tail. */
+    keyless_alias_path_t discarded;
+    if (paths->scope->next < paths->scope->body->len - 1) {
+        discarded = *paths;
+        paths = &discarded;
+    }
     ray_t* mapped = keyless_alias_paths(e, paths);
     paths->scope->next++;
     return mapped;
@@ -57380,7 +57418,6 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
     if (!fn || fn->type != RAY_UNARY) return mapped;
     void* fp = (void*)(uintptr_t)fn->i64;
     if (fp != (void*)ray_first_fn && fp != (void*)ray_last_fn) return mapped;
-    if (!inner.exact_read && !expr_reads_no_column(((ray_t**)ray_data(mapped))[1], c->tbl)) return mapped; /* not-a-table */
     ray_t* skip = !inner.exact_read
                 ? (fp == (void*)ray_first_fn ? ray_fn_core_vary("first", RAY_FN_SPECIAL_FORM, first_cond_fn)
                                              : ray_fn_core_vary("last", RAY_FN_SPECIAL_FORM, last_cond_fn))
