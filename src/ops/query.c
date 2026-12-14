@@ -13819,9 +13819,12 @@ static inline bool fn_is_list_or_type(const ray_t* fn) {
 /* Does the expression `e` call a set verb -- except, sect, union -- by a
  * name still bound to it?  Its result keeps no row's position.  With
  * `one`, is `e` itself a call of list or type too. */
-static bool expr_calls_set_verb_or(ray_t* e, bool one) {
+static bool expr_calls_set_or_lambda(ray_t* e, bool one) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
     ray_t** es = (ray_t**)ray_data(e);
+    /* A generated dotted alias call may return a member unrelated to
+     * source row positions. Reduce that member within each group (#2793). */
+    if (es[0] && es[0]->type == RAY_LAMBDA) return true;
     if (es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)) {
         ray_t* fn = ray_env_get_head(es[0]->i64);
         if (fn && fn->type == RAY_BINARY) {
@@ -13832,7 +13835,7 @@ static bool expr_calls_set_verb_or(ray_t* e, bool one) {
         } else if (one && fn && fn_is_list_or_type(fn)) return true;
     }
     for (int64_t i = 0; i < e->len; i++)
-        if (expr_calls_set_verb_or(es[i], false)) return true;
+        if (expr_calls_set_or_lambda(es[i], false)) return true;
     return false;
 }
 
@@ -13913,7 +13916,7 @@ static bool agg_input_needs_group_eval(ray_t* arg, ray_t* tbl, bool collections)
              * result is no row-aligned input, so aggregate what it returns
              * within each group. */
             return true;
-        } else if (expr_calls_whole_col_verb(arg) || expr_calls_set_verb_or(arg, collections) ||
+        } else if (expr_calls_whole_col_verb(arg) || expr_calls_set_or_lambda(arg, collections) ||
                    expr_reads_group_whole(arg, tbl) || expr_tests_rows_in_rows(arg, tbl)) {
             /* `(rank v)`, `(asc v)`: a whole-column verb over the whole
              * table, sliced by group, ranks or orders across the groups;
@@ -13981,6 +13984,10 @@ static int is_group_dag_agg_expr(ray_t* expr, ray_t* tbl) {
     ray_t* iarg;
     if (simplify_agg_idiom(expr, tbl, &iop, &iarg))
         return !agg_input_needs_group_eval(iarg, tbl, iop == OP_COUNT);
+    /* The second input may also walk an earlier output (#2793). */
+    if (expr->len == 3 && (op == OP_WAVG || op == OP_WSUM || op == OP_COV ||
+                           op == OP_SCOV || op == OP_PEARSON_CORR) &&
+        elems[2]->type == RAY_LIST && agg_input_needs_group_eval(elems[2], tbl, false)) return 0;
     /* a later argument of wavg, wsum, cov, ... holding a do each group
      * evaluates: the aggregate per group, as for its first (#2311) */
     for (int64_t i = 2; !g_hoist_nodo && i < expr->len; i++)
@@ -42029,7 +42036,13 @@ static ray_t* fv_value(ray_t* e, ray_t* tbl, const fv_cols_t* fc) {
             if (tbl_has_col(tbl, s)) return NULL;
             if (ray_sym_is_dotted(s)) {
                 const int64_t* segs;
-                if (ray_sym_segs(s, &segs) >= 1 && tbl_has_col(tbl, segs[0])) return NULL;
+                if (ray_sym_segs(s, &segs) >= 1) {
+                    if (tbl_has_col(tbl, segs[0])) return NULL;
+                    /* Under by:, leave paths through earlier outputs for
+                     * grouped alias substitution, not a global vector (#2793). */
+                    if (fc->by) for (int64_t i = 0; i < fc->naliases; i++)
+                        if (fc->aliases[i] == segs[0] && !ray_env_has_lexical_local(segs[0])) return NULL;
+                }
             }
             b = ray_env_get(s);
         }
