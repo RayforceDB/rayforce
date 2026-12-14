@@ -19307,7 +19307,6 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             } else if (agg_vecs[a]->type == RAY_SYM) {
                 sc_agg_raw_ok[a] = ray_sym_domain_raw_pin(
                     ray_sym_vec_domain(agg_vecs[a]), &sc_agg_raw[a]) ? 1 : 0;
-                if (sc_agg_raw_ok[a]) ray_sym_domain_raw_want(&sc_agg_raw[a], agg_vecs[a]->len);
                 if (!sc_sym_strings)
                     ray_sym_strings_borrow(&sc_sym_strings, &sc_sym_count);
             }
@@ -20434,7 +20433,10 @@ da_path:;
                         if (da_agg_cols[a] && da_agg_cols[a]->type == RAY_SYM) {
                             da_ctx.agg_raw_ok[a] = ray_sym_domain_raw_pin(
                                 ray_sym_vec_domain(da_agg_cols[a]), &da_ctx.agg_raw[a]) ? 1 : 0;
-                            if (da_ctx.agg_raw_ok[a])
+                            /* min / max compare the entries' text; strlen
+                             * reads only the lengths of the index */
+                            if (da_ctx.agg_raw_ok[a] &&
+                                (ext->agg_ops[a] == OP_MIN || ext->agg_ops[a] == OP_MAX))
                                 ray_sym_domain_raw_want(&da_ctx.agg_raw[a], da_agg_cols[a]->len);
                         }
                 }

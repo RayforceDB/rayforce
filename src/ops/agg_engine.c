@@ -11688,9 +11688,6 @@ static int64_t agg_index_winner(void* raw, const int64_t* rows, int64_t count) {
     struct ray_sym_domain_s* dom = ray_sym_vec_domain(c->src);
     ray_sym_domain_raw_t vocab;
     bool vocab_ok = ray_sym_domain_raw_pin(dom, &vocab);
-    /* min / max compare every row's entry (first / last read one) */
-    if (vocab_ok && !c->rank && c->kind != OP_FIRST && c->kind != OP_LAST)
-        ray_sym_domain_raw_want(&vocab, count);
     for (int64_t j = 0; j < count; j++) {
         if ((j & 65535) == 0 && ray_interrupted()) return -1;
         int64_t r = rows[c->kind == OP_LAST ? count - 1 - j : j];

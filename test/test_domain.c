@@ -3223,8 +3223,8 @@ static void dom_preload_hook(int ev, const char* path) {
     (void)path;
     if (ev == RAY_SYM_DOMAIN_EV_PRELOAD) g_preload_ev++;
 }
-/* A table of n distinct symbols (s) and their row numbers (g) saved
- * uncompressed to dir, its symfile dir/.sym (named in sym). */
+/* A table of n distinct symbols (s), their row numbers (g) and 16 keys (k)
+ * saved uncompressed to dir, its symfile dir/.sym (named in sym). */
 static ray_err_t dom_preload_table(const char* dir, char* sym, size_t cap, int n, const char* tag) {
     (void)ray_test_rm_rf(dir);
     snprintf(sym, cap, "%s/.sym", dir);
@@ -3242,10 +3242,16 @@ static ray_err_t dom_preload_table(const char* dir, char* sym, size_t cap, int n
     if (RAY_IS_ERR(gv)) { ray_release(v); return RAY_ERR_OOM; }
     gv->len = n;
     for (int i = 0; i < n; i++) ((int64_t*)ray_data(gv))[i] = i;
-    ray_t* tb = ray_table_add_col(ray_table_new(2), ray_sym_intern("s", 1), v);
+    ray_t* kv = ray_vec_new(RAY_I64, n);
+    if (RAY_IS_ERR(kv)) { ray_release(v); ray_release(gv); return RAY_ERR_OOM; }
+    kv->len = n;
+    for (int i = 0; i < n; i++) ((int64_t*)ray_data(kv))[i] = i % 16;
+    ray_t* tb = ray_table_add_col(ray_table_new(3), ray_sym_intern("s", 1), v);
     tb = ray_table_add_col(tb, ray_sym_intern("g", 1), gv);
+    tb = ray_table_add_col(tb, ray_sym_intern("k", 1), kv);
     ray_release(v);
     ray_release(gv);
+    ray_release(kv);
     if (RAY_IS_ERR(tb)) return RAY_ERR_OOM;
     ray_err_t err = ray_splay_save_mode(tb, dir, sym, RAY_COMPRESS_OFF);
     ray_release(tb);
@@ -3319,9 +3325,10 @@ static bool dom_preload_evict(ray_t* t, const char* sym) {
     return ok;
 }
 
-/* The query reads the column's strings broadly: its table, opened and its
- * symfile out of the page cache, is read whole by it, once. */
-static test_result_t dom_preload_query(const char* tag, const char* name, const char* q) {
+/* The query reads the column's strings broadly (reads = 1): its table,
+ * opened and its symfile out of the page cache, is read whole by it, once.
+ * reads = 0: it reads only lengths or few entries, and leaves it unread. */
+static test_result_t dom_preload_query(const char* tag, const char* name, const char* q, int reads) {
     char path[256], sym[1100];
     snprintf(path, sizeof path, "/tmp/rayforce_test_domain_preload_%s", tag);
     const char* dir = ray_test_tmp(path);
@@ -3335,11 +3342,11 @@ static test_result_t dom_preload_query(const char* tag, const char* name, const 
     ray_t* r = ray_eval_str(q);
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
     ray_release(r);
-    TEST_ASSERT_EQ_I(g_preload_ev, 1);
+    TEST_ASSERT_EQ_I(g_preload_ev, reads);
     r = ray_eval_str(q);
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
     ray_release(r);
-    TEST_ASSERT_EQ_I(g_preload_ev, 1);
+    TEST_ASSERT_EQ_I(g_preload_ev, reads);
     char unset[64];
     snprintf(unset, sizeof unset, "(set %s 0)", name);
     ray_release(ray_eval_str(unset));
@@ -3350,22 +3357,31 @@ static test_result_t dom_preload_query(const char* tag, const char* name, const 
 
 /* Broad readers of a cold symfile read it whole: like, a key derived from
  * the column (decided over its distinct values), a string function over
- * every row, a like in a top-k's where:. */
+ * every row, a like in a top-k's where:.  Lengths per group and a dict
+ * keyed by the column read none of it. */
 static test_result_t test_domain_preload_readers(void) {
 #if defined(__linux__)
     setenv("RAY_SYM_PRELOAD", "1", 1);
     unsetenv("RAY_SYM_COLD");
     ray_sym_domain_test_hook(dom_preload_hook);
-    test_result_t r = dom_preload_query("like", "plk_t", "(sum (like (at plk_t 's) \"*-7*\"))");
+    test_result_t r = dom_preload_query("like", "plk_t", "(sum (like (at plk_t 's) \"*-7*\"))", 1);
     if (r.status == TEST_PASS)
         r = dom_preload_query("dkey", "pdk_t",
-                              "(count (select {from: pdk_t by: (substr s 0 9) c: (count s)}))");
+                              "(count (select {from: pdk_t by: (substr s 0 9) c: (count s)}))", 1);
     if (r.status == TEST_PASS)
         r = dom_preload_query("find", "pfd_t",
-                              "(sum (at (select {from: pfd_t f: (str-find s \"-7\")}) 'f))");
+                              "(sum (at (select {from: pfd_t f: (str-find s \"-7\")}) 'f))", 1);
     if (r.status == TEST_PASS)
         r = dom_preload_query("fpred", "pfp_t",
-                              "(count (select {from: pfp_t where: (like s \"*-7*\") asc: g take: 10}))");
+                              "(count (select {from: pfp_t where: (like s \"*-7*\") asc: g take: 10}))", 1);
+    /* the lengths of the index only: nothing read whole */
+    if (r.status == TEST_PASS)
+        r = dom_preload_query("slen", "psl_t",
+                              "(count (select {from: psl_t by: k l: (avg (strlen s))}))", 0);
+    if (r.status == TEST_PASS)
+        r = dom_preload_query("slen1", "ps1_t", "(count (select {from: ps1_t l: (avg (strlen s))}))", 0);
+    if (r.status == TEST_PASS)
+        r = dom_preload_query("dict", "pdc_t", "(count (dict (at pdc_t 's) (at pdc_t 'g)))", 0);
     unsetenv("RAY_SYM_PRELOAD");
     ray_sym_domain_test_hook(NULL);
     return r;
