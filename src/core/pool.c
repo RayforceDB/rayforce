@@ -527,7 +527,7 @@ static void worker_loop(void* arg) {
      * slower on a two-node box).  Spread from their first instruction, the
      * workers place what they touch on every node; an idle CPU they last
      * ran on keeps them where they are. */
-    ray_thread_start_at(wctx.worker_id, pool->n_workers + 1);
+    (void)ray_thread_start_at(wctx.worker_id, pool->n_workers + 1);
 
     /* Each worker thread gets its own heap — a fresh one, or one abandoned
      * by an earlier worker (pools and slab caches intact). */

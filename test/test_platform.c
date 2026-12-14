@@ -468,8 +468,9 @@ static test_result_t test_cpu_set_count_wide_mask(void) {
     PASS();
 }
 
-/* ray_thread_start_at moves the calling thread to a CPU of its mask and
- * gives the whole mask back; one CPU, or n == 0, leaves it as it is. */
+/* ray_thread_start_at moves the calling thread to the CPU at position
+ * k*count/n (mod count) of its mask, answers it and gives the whole mask
+ * back; one CPU, or n == 0, leaves it as it is and answers -1. */
 static test_result_t test_thread_start_at(void) {
 #ifdef RAY_OS_LINUX
     cpu_set_t before, got, two, one;
@@ -496,18 +497,22 @@ static test_result_t test_thread_start_at(void) {
         on_two = (cpu == a || cpu == b) &&
                  sched_getaffinity(0, sizeof(got), &got) == 0 && CPU_EQUAL(&got, &two);
     }
+    /* the CPU it moved to: k*2/2 % 2 for k = 0, 1, 3 is 0, 1, 1 */
+    int at0 = ray_thread_start_at(0, 2), at1 = ray_thread_start_at(1, 2), at3 = ray_thread_start_at(3, 2);
     /* n == 0: nothing happens (no division by it) */
     bool n0 = sched_setaffinity(0, sizeof(two), &two) == 0;
+    int r0 = 0;
     if (n0) {
-        ray_thread_start_at(1, 0);
+        r0 = ray_thread_start_at(1, 0);
         n0 = sched_getaffinity(0, sizeof(got), &got) == 0 && CPU_EQUAL(&got, &two);
     }
     /* one CPU: nothing to choose, the thread stays on it */
     CPU_ZERO(&one); CPU_SET(b, &one);
     bool single = sched_setaffinity(0, sizeof(one), &one) == 0;
+    int r1 = 0, r2 = 0;
     if (single) {
-        ray_thread_start_at(0, 2);
-        ray_thread_start_at(1, 2);
+        r1 = ray_thread_start_at(0, 2);
+        r2 = ray_thread_start_at(1, 2);
         single = sched_getcpu() == b &&
                  sched_getaffinity(0, sizeof(got), &got) == 0 && CPU_EQUAL(&got, &one);
     }
@@ -516,6 +521,12 @@ static test_result_t test_thread_start_at(void) {
     TEST_ASSERT(on_two, "on a CPU of the two-CPU mask, which is given back");
     TEST_ASSERT(n0, "n == 0 leaves the mask");
     TEST_ASSERT(single, "one CPU: stays on it");
+    TEST_ASSERT_EQ_I(at0, a);
+    TEST_ASSERT_EQ_I(at1, b);
+    TEST_ASSERT_EQ_I(at3, b);
+    TEST_ASSERT_EQ_I(r0, -1);
+    TEST_ASSERT_EQ_I(r1, -1);
+    TEST_ASSERT_EQ_I(r2, -1);
 #endif
     PASS();
 }
