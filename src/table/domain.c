@@ -2132,12 +2132,15 @@ typedef struct {
     size_t size;
 } dom_pl_ctx_t;
 
+static void dom_preload_cancel_for_test(void);   /* the RAY_SYM_DOMAIN_CANCEL_PRELOAD phase */
+
 static void dom_preload_fn(void* raw, uint32_t wid, int64_t c0, int64_t c1) {
     (void)wid;
     const dom_pl_ctx_t* x = (const dom_pl_ctx_t*)raw;
     uint8_t* buf = (uint8_t*)ray_sys_alloc(DOM_PL_CHUNK);
     if (!buf) return;   /* the pages stay lazy */
     for (int64_t c = c0; c < c1; c++) {
+        if (ray_interrupted()) break;   /* a cancel: the rest is left unread (dom_preload) */
         size_t off = (size_t)c * DOM_PL_CHUNK;
         size_t n = x->size - off < DOM_PL_CHUNK ? x->size - off : DOM_PL_CHUNK;
         for (size_t got = 0; got < n;) {
@@ -2153,9 +2156,9 @@ static void dom_preload_fn(void* raw, uint32_t wid, int64_t c0, int64_t c1) {
 /* Reads the file of a FILE domain whole into the page cache, in parallel,
  * when the memory left after it (the RAM limit less the committed heap and
  * the files read so far) is at least `headroom`; else leaves it lazy.  Once
- * per domain.  1: read now; 0: not now (RAY_SYM_PRELOAD=0, or too little
- * memory left: the committed heap counted is the asking query's too, so a
- * later query may find the room); -1: never (read before, too small, or
+ * per domain.  1: read now; 0: not now (RAY_SYM_PRELOAD=0, too little
+ * memory left -- the committed heap counted is the asking query's too, so a
+ * later query may find the room -- or a cancel stopped the read); -1: never (read before, too small, or
  * the file cannot be opened).  RAY_SYM_PRELOAD=0 never reads, =1 always;
  * RAY_SYM_TRACE prints the decision. */
 static int dom_preload(ray_sym_domain_t* d, int64_t headroom) {
@@ -2203,11 +2206,22 @@ static int dom_preload(ray_sym_domain_t* d, int64_t headroom) {
     dom_pl_ctx_t x = { fd, size };
     int64_t nc = (int64_t)((size + DOM_PL_CHUNK - 1) / DOM_PL_CHUNK);
     ray_pool_t* pool = ray_pool_get();
+    dom_preload_cancel_for_test();
     if (ray_pool_par_dispatch_ok(pool, nc, 2))
         ray_pool_dispatch_n(pool, dom_preload_fn, &x, (uint32_t)nc);
     else
         dom_preload_fn(&x, 0, 0, nc);
     close(fd);
+    if (ray_interrupted()) {
+        /* Cancelled (the chunks after it, or the pool's tasks, skipped): the
+         * file is not read whole, and the read stays due for the next broad
+         * reader, which finds what this one read in the page cache. */
+        dom_lock();
+        d->preloaded = 0;
+        dom_unlock();
+        atomic_fetch_sub_explicit(&g_dom_preloaded, (int64_t)size, memory_order_relaxed);
+        return 0;
+    }
     if (trace)
         ray_esc_fprintf(stderr, "sym preload %s: read %zu B in %.2f s (leaves %lld B, needs %lld B)\n",
                 d->path, size, (double)(ray_profile_now_ns() - t0) / 1e9,
@@ -3575,6 +3589,9 @@ static void dom_batch_cancel_for_test(int phase) {
 #else
 #define dom_batch_cancel_for_test(...) ((void)0)
 #endif
+static void dom_preload_cancel_for_test(void) {
+    dom_batch_cancel_for_test(RAY_SYM_DOMAIN_CANCEL_PRELOAD);
+}
 
 static bool dom_batch_append_serial_locked(ray_sym_domain_t* dom, int64_t n,
                                            const char* const* strs, const size_t* lens,

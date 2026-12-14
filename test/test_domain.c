@@ -1003,6 +1003,10 @@ static void domain_rt_setup(void)    { pvt_rt = ray_runtime_create(0, NULL); }
 static void domain_rt_teardown(void) {
     domain_ix_cleanup();
     unsetenv("RAY_SYM_PRELOAD");   /* what test_domain_preload_readers sets */
+    ray_clear_interrupt();
+#ifdef DEBUG
+    ray_sym_domain_batch_cancel_for_test(0);
+#endif
     ray_agg_engine_v2 = true;
     ray_sym_domain_test_hook(NULL);
     ray_runtime_destroy(pvt_rt);
@@ -3409,6 +3413,47 @@ static test_result_t dom_preload_parted_like(void) {
 }
 #endif
 
+/* A cancel during the whole read: the chunks after it are left, the file
+ * does not count as read, and the read stays due -- the query answers the
+ * cancel, the next one reads the file again and answers the strings' own. */
+static test_result_t test_domain_preload_cancel(void) {
+#if defined(__linux__) && defined(DEBUG)
+    setenv("RAY_SYM_PRELOAD", "1", 1);
+    unsetenv("RAY_SYM_COLD");
+    ray_sym_domain_test_hook(dom_preload_hook);
+    const char* dir = ray_test_tmp("/tmp/rayforce_test_domain_preload_cancel");
+    char sym[1100];
+    TEST_ASSERT_EQ_I(dom_preload_table(dir, sym, sizeof sym, 70000, "cn", 1), RAY_OK);
+    ray_t* t = ray_splay_load(dir, sym);
+    TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("pcn_t", 5), t), RAY_OK);
+    TEST_ASSERT_TRUE(dom_preload_evict(t, sym));
+    const char* q = "(sum (like (at pcn_t 's) \"*-7*\"))";
+    g_preload_ev = 0;
+    ray_sym_domain_batch_cancel_for_test(RAY_SYM_DOMAIN_CANCEL_PRELOAD);
+    ray_t* r = ray_eval_str(q);
+    bool cancelled = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "cancel") == 0;
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_clear_interrupt();
+    TEST_ASSERT_TRUE(cancelled);
+    TEST_ASSERT_EQ_I(g_preload_ev, 1);
+    TEST_ASSERT_TRUE(dom_preload_evict(t, sym));   /* what the cancelled run read: out again */
+    r = ray_eval_str(q);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    TEST_ASSERT_EQ_I(g_preload_ev, 2);   /* due again: read whole this time */
+    r = ray_eval_str("(== (sum (like (at pcn_t 's) \"*-7*\")) (sum (like (as 'STR (at pcn_t 's)) \"*-7*\")))");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == -RAY_BOOL && r->b8);
+    ray_release(r);
+    ray_release(ray_eval_str("(set pcn_t 0)"));
+    ray_release(t);
+    unsetenv("RAY_SYM_PRELOAD");
+    ray_sym_domain_test_hook(NULL);
+    (void)ray_test_rm_rf(dir);
+#endif
+    PASS();
+}
+
 /* Broad readers of a cold symfile read it whole: like, a key derived from
  * the column (decided over its distinct values), a string function over
  * every row, a like in a top-k's where:.  Lengths per group and a dict
@@ -5720,6 +5765,7 @@ const test_entry_t domain_entries[] = {
     { "domain/append_sync_order", test_domain_append_sync_order, domain_setup, domain_teardown },
     { "domain/preload_on_need", test_domain_preload_on_need, domain_setup, domain_teardown },
     { "domain/preload_readers", test_domain_preload_readers, domain_rt_setup, domain_rt_teardown },
+    { "domain/preload_cancel", test_domain_preload_cancel, domain_rt_setup, domain_rt_teardown },
     { "domain/compress_torn_tail", test_domain_compress_torn_tail, domain_setup, domain_teardown },
     { "domain/compress_cancel", test_domain_compress_cancel, domain_setup, domain_zc_teardown },
     { "domain/rt_asks_reset", test_domain_rt_asks_reset, domain_setup, domain_teardown },

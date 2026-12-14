@@ -895,6 +895,59 @@ uint32_t ray_cpu_set_count(void) {
     return ray_thread_count();
 }
 
+/* The topology the CPU placement and the core count read: the core of a
+ * logical CPU as (package << 16) | core_id from sysfs, -1 when it cannot
+ * be read.  Test hook: a root the sysfs paths are taken under (NULL: the
+ * real one). */
+static const char* g_topo_test_root;
+#if defined(RAY_OS_LINUX)
+static _Atomic(int) g_topo_state;          /* 0 unread, 1 reading, 2 read */
+static int32_t g_topo_core[CPU_SETSIZE];   /* the core of each CPU, -1 unknown */
+#endif
+void ray_cpu_topology_test_root(const char* dir) {
+    g_topo_test_root = dir;
+#if defined(RAY_OS_LINUX)
+    atomic_store_explicit(&g_topo_state, 0, memory_order_release);   /* read again */
+#endif
+}
+
+#if !defined(RAY_OS_MACOS)
+static long topo_core_key(uint32_t cpu) {
+    const char* root = g_topo_test_root ? g_topo_test_root : "";
+    char path[1100];
+    long core = -1, pkg = 0;
+    FILE* f;
+    snprintf(path, sizeof(path), "%s/sys/devices/system/cpu/cpu%u/topology/core_id", root, cpu);
+    f = fopen(path, "r");
+    if (!f) return -1;
+    if (fscanf(f, "%ld", &core) != 1) core = -1;
+    fclose(f);
+    if (core < 0) return -1;
+    snprintf(path, sizeof(path), "%s/sys/devices/system/cpu/cpu%u/topology/physical_package_id", root, cpu);
+    f = fopen(path, "r");
+    if (f) { if (fscanf(f, "%ld", &pkg) != 1 || pkg < 0) pkg = 0; fclose(f); }
+    return (long)(((uint32_t)pkg << 16) | ((uint32_t)core & 0xFFFF));
+}
+#endif
+
+#if defined(RAY_OS_LINUX)
+/* The cores of every CPU a cpu_set_t names, read once (the workers of a
+ * pool start together: one reads, the others wait). */
+static const int32_t* topo_cores(void) {
+    int st = atomic_load_explicit(&g_topo_state, memory_order_acquire);
+    if (st == 2) return g_topo_core;
+    int zero = 0;
+    if (st == 0 && atomic_compare_exchange_strong_explicit(&g_topo_state, &zero, 1,
+                                                           memory_order_acq_rel, memory_order_acquire)) {
+        for (int c = 0; c < CPU_SETSIZE; c++) g_topo_core[c] = (int32_t)topo_core_key((uint32_t)c);
+        atomic_store_explicit(&g_topo_state, 2, memory_order_release);
+        return g_topo_core;
+    }
+    while (atomic_load_explicit(&g_topo_state, memory_order_acquire) != 2) sched_yield();
+    return g_topo_core;
+}
+#endif
+
 int ray_thread_start_at(uint32_t k, uint32_t n) {
 #if defined(RAY_OS_LINUX)
     /* A kernel built for more CPUs than a cpu_set_t holds refuses the
@@ -903,16 +956,41 @@ int ray_thread_start_at(uint32_t k, uint32_t n) {
     if (n == 0 || sched_getaffinity(0, sizeof(mask), &mask) != 0) return -1;
     int cnt = CPU_COUNT(&mask);
     if (cnt < 2) return -1;
-    int want = (int)((uint64_t)k * (uint64_t)cnt / n % (uint64_t)cnt), seen = 0;
+    /* The mask's CPUs one per core first, cores in order, then the other
+     * siblings: SMT siblings are often numbered j and j+N, and positions
+     * over the logical order would put two threads on one core while
+     * others stay idle.  A CPU whose core is unknown counts as a core. */
+    const int32_t* core = topo_cores();
+    int16_t order[CPU_SETSIZE];
+    int32_t firsts[CPU_SETSIZE];
+    int m = 0, len = 0;
     for (int c = 0; c < CPU_SETSIZE; c++) {
-        if (!CPU_ISSET(c, &mask) || seen++ < want) continue;
-        CPU_ZERO(&one);
-        CPU_SET(c, &one);
-        if (sched_setaffinity(0, sizeof(one), &one) != 0) return -1;
-        (void)sched_setaffinity(0, sizeof(mask), &mask);
-        return c;
+        if (!CPU_ISSET(c, &mask)) continue;
+        bool first = true;
+        if (core[c] >= 0)
+            for (int i = 0; i < m && first; i++) first = firsts[i] != core[c];
+        if (!first) continue;
+        if (core[c] >= 0) firsts[m] = core[c];
+        else firsts[m] = -1;
+        m++;
+        order[len++] = (int16_t)c;
     }
-    return -1;
+    for (int c = 0; c < CPU_SETSIZE; c++) {
+        if (!CPU_ISSET(c, &mask)) continue;
+        bool taken = false;
+        for (int i = 0; i < m && !taken; i++) taken = order[i] == c;
+        if (!taken) order[len++] = (int16_t)c;
+    }
+    /* up to one thread a core: spread over the cores; more: every core,
+     * then the siblings */
+    int at = (uint32_t)m >= n ? (int)((uint64_t)k * (uint64_t)m / n % (uint64_t)m)
+                              : (int)(k % (uint32_t)len);
+    int c = order[at];
+    CPU_ZERO(&one);
+    CPU_SET(c, &one);
+    if (sched_setaffinity(0, sizeof(one), &one) != 0) return -1;
+    (void)sched_setaffinity(0, sizeof(mask), &mask);
+    return c;
 #else
     (void)k; (void)n;
     return -1;
@@ -939,21 +1017,9 @@ uint32_t ray_physical_core_count(void) {
     uint32_t seen[MAX_IDS];
     uint32_t n_seen = 0;
     for (uint32_t cpu = 0; cpu < logical && cpu < MAX_IDS; cpu++) {
-        char path[128];
-        long core = -1, pkg = 0;
-        FILE* f;
-        snprintf(path, sizeof(path),
-                 "/sys/devices/system/cpu/cpu%u/topology/core_id", cpu);
-        f = fopen(path, "r");
-        if (!f) return logical;              /* no topology → fall back */
-        if (fscanf(f, "%ld", &core) != 1) { fclose(f); return logical; }
-        fclose(f);
-        snprintf(path, sizeof(path),
-                 "/sys/devices/system/cpu/cpu%u/topology/physical_package_id",
-                 cpu);
-        f = fopen(path, "r");
-        if (f) { if (fscanf(f, "%ld", &pkg) != 1) pkg = 0; fclose(f); }
-        uint32_t id = ((uint32_t)pkg << 16) | ((uint32_t)core & 0xFFFF);
+        long key = topo_core_key(cpu);
+        if (key < 0) return logical;         /* no topology → fall back */
+        uint32_t id = (uint32_t)key;
         uint32_t j = 0;
         while (j < n_seen && seen[j] != id) j++;
         if (j == n_seen) seen[n_seen++] = id;
@@ -1716,6 +1782,7 @@ uint32_t ray_thread_count(void) {
 }
 uint32_t ray_cpu_set_count(void) { return ray_thread_count(); }
 void     ray_cpu_set_test_min_bytes(size_t n) { (void)n; }
+void     ray_cpu_topology_test_root(const char* dir) { (void)dir; }
 int      ray_thread_start_at(uint32_t k, uint32_t n) { (void)k; (void)n; return -1; }
 
 /* Windows: no cheap topology read here — fall back to the logical count
@@ -1957,6 +2024,7 @@ uint32_t ray_thread_count(void) { return 1; }
 bool ray_thread_stack_bounds(uintptr_t* lo, uintptr_t* hi) { (void)lo; (void)hi; return false; }
 uint32_t ray_cpu_set_count(void) { return ray_thread_count(); }
 void     ray_cpu_set_test_min_bytes(size_t n) { (void)n; }
+void     ray_cpu_topology_test_root(const char* dir) { (void)dir; }
 int      ray_thread_start_at(uint32_t k, uint32_t n) { (void)k; (void)n; return -1; }
 int64_t ray_os_cgroup_mem_limit(void) { return 0; }
 int64_t ray_os_cgroup_cpu_quota(void) { return 0; }
