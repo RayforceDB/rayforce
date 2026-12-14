@@ -20430,9 +20430,16 @@ da_path:;
                     da_ctx.agg_raw = (ray_sym_domain_raw_t*)rm;
                     da_ctx.agg_raw_ok = (uint8_t*)(rm + (size_t)n_aggs * sizeof(ray_sym_domain_raw_t));
                     for (uint32_t a = 0; a < n_aggs; a++)
-                        if (da_agg_cols[a] && da_agg_cols[a]->type == RAY_SYM)
+                        if (da_agg_cols[a] && da_agg_cols[a]->type == RAY_SYM) {
                             da_ctx.agg_raw_ok[a] = ray_sym_domain_raw_pin(
                                 ray_sym_vec_domain(da_agg_cols[a]), &da_ctx.agg_raw[a]) ? 1 : 0;
+                            /* min / max compare the entries' text; strlen
+                             * reads only the lengths of the index */
+                            if (da_ctx.agg_raw_ok[a] &&
+                                (ext->agg_ops[a] == OP_MIN || ext->agg_ops[a] == OP_MAX))
+                                ray_sym_domain_raw_want(&da_ctx.agg_raw[a],
+                                    rowsel ? ray_rowsel_meta(rowsel)->total_pass : n_scan);
+                        }
                 }
             }
 

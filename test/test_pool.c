@@ -1953,6 +1953,56 @@ static test_result_t test_auto_follows_cpu_set(void) {
 
 #if defined(__linux__)
 #include <dirent.h>
+/* The threads of this process, by id, into tids (at most cap); the count. */
+static int pool_task_ids(int* tids, int cap) {
+    DIR* d = opendir("/proc/self/task");
+    if (!d) return -1;
+    int n = 0;
+    struct dirent* e;
+    while ((e = readdir(d)) && n < cap)
+        if (e->d_name[0] != '.') tids[n++] = atoi(e->d_name);
+    closedir(d);
+    return n;
+}
+/* A pool's workers start spread (ray_thread_start_at) but unpinned: each
+ * has the creator's affinity mask once the pool is up, here a mask
+ * narrowed to two CPUs. */
+static test_result_t test_workers_keep_creator_mask(void) {
+    cpu_set_t before, two, got;
+    CPU_ZERO(&before);
+    if (sched_getaffinity(0, sizeof(before), &before) != 0)
+        SKIP("the kernel's CPU mask is wider than a cpu_set_t: no fixed-size snapshot");
+    if (CPU_COUNT(&before) < 2) SKIP("needs at least 2 CPUs");
+    CPU_ZERO(&two);
+    for (int c = 0, k = 0; c < CPU_SETSIZE && k < 2; c++)
+        if (CPU_ISSET(c, &before)) { CPU_SET(c, &two); k++; }
+    static int pre[4096], post[4096];
+    int npre = pool_task_ids(pre, 4096);
+    int set_rc = sched_setaffinity(0, sizeof(two), &two);
+    ray_pool_t local;
+    ray_err_t rc = set_rc == 0 ? ray_pool_create(&local, 4) : RAY_ERR_IO;
+    int npost = rc == RAY_OK ? pool_task_ids(post, 4096) : -1;
+    int fresh = 0, same = 0;
+    for (int i = 0; i < npost; i++) {
+        bool old = false;
+        for (int j = 0; j < npre && !old; j++) old = post[i] == pre[j];
+        if (old) continue;
+        fresh++;
+        same += sched_getaffinity(post[i], sizeof(got), &got) == 0 && CPU_EQUAL(&got, &two);
+    }
+    if (rc == RAY_OK) ray_pool_free(&local);
+    (void)sched_setaffinity(0, sizeof(before), &before);
+    TEST_ASSERT_EQ_I(set_rc, 0);
+    TEST_ASSERT_EQ_I(rc, RAY_OK);
+    TEST_ASSERT_TRUE(npre > 0);
+    TEST_ASSERT_EQ_I(fresh, 4);
+    TEST_ASSERT_EQ_I(same, 4);
+    PASS();
+}
+#endif
+
+#if defined(__linux__)
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <sys/mman.h>
@@ -2803,6 +2853,7 @@ const test_entry_t pool_entries[] = {
 #endif
 #if defined(__linux__)
     { "pool/auto_follows_cpu_set",  test_auto_follows_cpu_set,  NULL, NULL },
+    { "pool/workers_keep_creator_mask", test_workers_keep_creator_mask, NULL, NULL },
 #endif
     { "pool/cpu_quota_child",       test_cpu_quota_child,       NULL, NULL },
     { "pool/parallel_sum", test_parallel_sum, NULL, NULL },

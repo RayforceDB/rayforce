@@ -11569,8 +11569,9 @@ static void agg_sym_rank_free(agg_sym_rank_t* r) {
 
 static bool agg_sym_rank_build(ray_t* src, const int64_t* rows, int64_t nrows, agg_sym_rank_t* out) {
     ray_sym_domain_raw_t raw;
-    if (!ray_sym_domain_raw_pin(ray_sym_vec_domain(src), &raw) || !raw.ib ||
-        !ray_sym_domain_raw_cold(&raw)) return false;
+    if (!ray_sym_domain_raw_pin(ray_sym_vec_domain(src), &raw) || !raw.ib) return false;
+    ray_sym_domain_raw_want(&raw, nrows);
+    if (!ray_sym_domain_raw_cold(&raw)) return false;
     const void* data = ray_data(src);
     uint8_t* held = ray_calloc_raw((size_t)raw.count);
     if (!held) return false;

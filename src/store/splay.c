@@ -2293,10 +2293,12 @@ static ray_t* splay_load_once(const char* dir, const char* sym_path,
     return tbl;
 }
 
-/* The table's symbol files read whole while the memory left after them
- * still holds RAY_SYM_PRELOAD_COLS (default 1) of its columns at 8 bytes a
- * row: the room a query's columns and its work take.  One file per column
- * goes in column order, so a small machine reads some of them. */
+/* The table's symbol files are read whole by the first query that reads
+ * their entries broadly (ray_sym_domain_preload_arm), not by the open, if
+ * the memory left after them then still holds RAY_SYM_PRELOAD_COLS
+ * (default 1) of its columns at 8 bytes a row: the room a query's columns
+ * and its work take.  One file at a time, as queries need them, so a small
+ * machine reads some of them. */
 static void splay_preload_syms(ray_t* tbl) {
     int64_t k = 1;
     const char* e = getenv("RAY_SYM_PRELOAD_COLS");
@@ -2312,7 +2314,7 @@ static void splay_preload_syms(ray_t* tbl) {
             ray_enccol_t* ec = ray_enccol_of(col);
             if (ec && ec->type == RAY_SYM) d = ec->dom;
         }
-        if (d && d != ray_sym_runtime_domain()) ray_sym_domain_preload(d, headroom);
+        if (d && d != ray_sym_runtime_domain()) ray_sym_domain_preload_arm(d, headroom);
     }
 }
 

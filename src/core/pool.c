@@ -519,6 +519,16 @@ static void worker_loop(void* arg) {
 
     ray_pool_t* pool = wctx.pool;
 
+    /* Workers start spread over the CPUs the process may use.  A new thread
+     * starts beside its creator, so a pool made by a query's first dispatch
+     * would run that query on the creator's NUMA node: what its threads
+     * touch first (the columns it reads, the heaps the pool keeps) stays on
+     * that node, and every later query reads it from there (hot runs 20-35%
+     * slower on a two-node box).  Spread from their first instruction, the
+     * workers place what they touch on every node; an idle CPU they last
+     * ran on keeps them where they are. */
+    (void)ray_thread_start_at(wctx.worker_id, pool->n_workers + 1);
+
     /* Each worker thread gets its own heap — a fresh one, or one abandoned
      * by an earlier worker (pools and slab caches intact). */
     ray_heap_init();
