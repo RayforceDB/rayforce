@@ -3264,9 +3264,6 @@ static ray_err_t dom_preload_save_dup(const char* dir, const char* sym, int n, c
     ray_release(tb);
     return err;
 }
-static ray_err_t dom_preload_save(const char* dir, const char* sym, int n, const char* tag) {
-    return dom_preload_save_dup(dir, sym, n, tag, 1);
-}
 /* The same at dir, its symfile dir/.sym (named in sym). */
 static ray_err_t dom_preload_table(const char* dir, char* sym, size_t cap, int n, const char* tag,
                                    int dup) {
@@ -3389,8 +3386,8 @@ static test_result_t dom_preload_parted_like(void) {
     snprintf(sym, sizeof sym, "%s/.sym", root);
     snprintf(d1, sizeof d1, "%s/2024.01.01/t", root);
     snprintf(d2, sizeof d2, "%s/2024.01.02/t", root);
-    TEST_ASSERT_EQ_I(dom_preload_save(d1, sym, 40000, "pa"), RAY_OK);
-    TEST_ASSERT_EQ_I(dom_preload_save(d2, sym, 40000, "pb"), RAY_OK);
+    TEST_ASSERT_EQ_I(dom_preload_save_dup(d1, sym, 40000, "pa", 1), RAY_OK);
+    TEST_ASSERT_EQ_I(dom_preload_save_dup(d2, sym, 40000, "pb", 1), RAY_OK);
     ray_t* t = ray_splay_load(d1, sym);
     TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
     ray_t* pt = ray_read_parted(root, "t");
