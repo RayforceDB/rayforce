@@ -21587,6 +21587,32 @@ static ray_t* edge_skip(ray_t* x, bool last) {
 }
 static ray_t* first_skip_fn(ray_t* x) { return edge_skip(x, false); }
 static ray_t* last_skip_fn(ray_t* x)  { return edge_skip(x, true); }
+/* Only a vector predicate feeding this edge contributes rows. A nested
+ * condition in a helper computing a scalar predicate must not count. */
+static _Thread_local bool g_edge_mask;
+static ray_t* edge_predicate(ray_t** args, int64_t n) {
+    if (n != 1) return ray_error("length", NULL);
+    bool saved = g_edge_mask;
+    ray_t* value = ray_eval(args[0]);
+    if (value && !RAY_IS_ERR(value) && ray_is_lazy(value)) value = ray_lazy_materialize(value);
+    g_edge_mask = saved || (value && !RAY_IS_ERR(value) && value->type == RAY_BOOL);
+    return value;
+}
+static ray_t* conditional_edge(ray_t** args, int64_t n, bool last) {
+    if (n != 1) return ray_error("length", NULL);
+    bool saved = g_edge_mask;
+    g_edge_mask = false;
+    ray_t* x = ray_eval(args[0]);
+    bool mask = g_edge_mask;
+    g_edge_mask = saved;
+    if (!x || RAY_IS_ERR(x)) return x;
+    ray_t* result = mask ? edge_skip(x, last)
+                  : last ? ray_last_fn(x) : ray_first_fn(x);
+    ray_release(x);
+    return result;
+}
+static ray_t* first_cond_fn(ray_t** args, int64_t n) { return conditional_edge(args, n, false); }
+static ray_t* last_cond_fn(ray_t** args, int64_t n) { return conditional_edge(args, n, true); }
 
 /* Is `e` first or last of one argument as eval_whole_edge_skip writes them,
  * the function object in the head?  Without an effect of its own: as pure
@@ -21594,6 +21620,7 @@ static ray_t* last_skip_fn(ray_t* x)  { return edge_skip(x, true); }
 static bool edge_skip_call(ray_t* e) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2) return false;
     ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (h && h->type == RAY_VARY) return (uintptr_t)h->i64 == (uintptr_t)first_cond_fn || (uintptr_t)h->i64 == (uintptr_t)last_cond_fn;
     return h && h->type == RAY_UNARY &&
            ((ray_unary_fn)(uintptr_t)h->i64 == first_skip_fn || (ray_unary_fn)(uintptr_t)h->i64 == last_skip_fn);
 }
@@ -21612,7 +21639,7 @@ static ray_t* edge_skip_unwrap(ray_t* e, int depth) {
     for (int64_t i = 0; i < e->len; i++) {
         ray_t* x;
         if (i == 0 && edge_skip_call(e)) {
-            bool last = (ray_unary_fn)(uintptr_t)es[0]->i64 == last_skip_fn;
+            bool last = (ray_unary_fn)(uintptr_t)es[0]->i64 == last_skip_fn || (uintptr_t)es[0]->i64 == (uintptr_t)last_cond_fn;
             /* the name, which the checks reading this text resolve, only
              * while it holds the registered builtin: a first or last bound
              * to anything else leaves the skip call, which they read as
@@ -57022,7 +57049,7 @@ typedef struct keyless_alias_path {
     ray_t* source;
     bool inside_do;
     bool exact_read;
-    bool predicate;
+    bool conditional_read;
     bool in_agg;
     int depth;
 } keyless_alias_path_t;
@@ -57064,11 +57091,20 @@ static ray_t* keyless_cond_arg(ray_t* e, void* ctx) {
     int64_t i = args->index++;
     if (!(i & 1) || i == args->len - 1) return keyless_alias_paths(e, args->paths);
     keyless_alias_path_t condition = *args->paths;
-    condition.predicate = true;
+    condition.conditional_read = false;
     condition.exact_read = false;
     ray_t* mapped = keyless_alias_paths(e, &condition);
-    args->paths->exact_read |= condition.exact_read;
-    return mapped;
+    if ((!condition.exact_read && !condition.conditional_read) || !mapped || RAY_IS_ERR(mapped)) return mapped;
+    args->paths->conditional_read = true;
+    ray_t* fn = ray_fn_core_vary("predicate", RAY_FN_SPECIAL_FORM, edge_predicate);
+    if (!fn || RAY_IS_ERR(fn)) { ray_release(mapped); return fn; }
+    ray_t* call = ray_list_new(2);
+    if (!call || RAY_IS_ERR(call)) { ray_release(fn); ray_release(mapped); return call; }
+    ray_t** cells = ray_data(call);
+    cells[0] = fn;
+    cells[1] = mapped;
+    call->len = 2;
+    return call;
 }
 
 static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
@@ -57133,7 +57169,7 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
     inner.depth++;
     /* Quoting hides the column from the later null-skipping walk. Track
      * exact reads within this subtree only, not across sibling calls. */
-    inner.exact_read = false;
+    inner.exact_read = inner.conditional_read = false;
     keyless_cond_t args = { &inner, 1, e->len };
     ray_t* mapped = !bind && hoist_head_kind(e) == HK_IF
         ? select_alias_map_list(e, 1, keyless_cond_arg, &args)
@@ -57157,8 +57193,9 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
         call->len = 3;
         mapped = call;
     }
-    if (!inner.exact_read || !mapped || RAY_IS_ERR(mapped)) return mapped;
-    if (!c->predicate || !is_agg_expr(e)) c->exact_read = true;
+    if ((!inner.exact_read && !inner.conditional_read) || !mapped || RAY_IS_ERR(mapped)) return mapped;
+    c->exact_read |= inner.exact_read;
+    c->conditional_read |= inner.conditional_read;
     if (mapped == e || e->len != 2 || !h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) ||
         ray_env_has_lexical_local(h->i64) || query_head_col_hides(c->tbl, h->i64) ||
         query_head_bound(h->i64) || (c->inside_do && body_lets_name(c->source, h->i64, 0))) return mapped;
@@ -57166,7 +57203,10 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
     if (!fn || fn->type != RAY_UNARY) return mapped;
     void* fp = (void*)(uintptr_t)fn->i64;
     if (fp != (void*)ray_first_fn && fp != (void*)ray_last_fn) return mapped;
-    ray_t* skip = fp == (void*)ray_first_fn
+    ray_t* skip = !inner.exact_read
+                ? (fp == (void*)ray_first_fn ? ray_fn_core_vary("first", RAY_FN_SPECIAL_FORM, first_cond_fn)
+                                             : ray_fn_core_vary("last", RAY_FN_SPECIAL_FORM, last_cond_fn))
+                : fp == (void*)ray_first_fn
                 ? ray_fn_core_unary("first", RAY_FN_NONE, first_skip_fn)
                 : ray_fn_core_unary("last", RAY_FN_NONE, last_skip_fn);
     if (!skip || RAY_IS_ERR(skip)) { ray_release(mapped); return skip; }
