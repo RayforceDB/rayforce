@@ -380,10 +380,10 @@ The IPC layer is also accessible from C, enabling you to embed Rayforce clients 
 | `ray_ipc_close_serial(handle, serial)` | Close the connection at `handle` only if its serial is still `serial`; otherwise, or for a `serial` of 0, do nothing. |
 | `ray_poll_set_restricted(poll, restricted)` | Make connections created afterward evaluate in restricted (read-only) mode. Call before servicing an embedded listener. |
 | `ray_ipc_listen_at(poll, host, port)` | Listen on the given poll loop, on one IPv4 or IPv6 address (`NULL`: every IPv4 interface; an IPv6 address listens on IPv6 only). Port 0 takes a free port. Returns the listener id, or -1 with `errno` set. Used by `-p` mode. |
-| `ray_poll_listener_port(poll, id)` | The port a listener is bound to (the kernel's, for port 0), or -1 for an id that is not a TCP listener. |
+| `ray_poll_listener_port(poll, id)` | The port a listener is bound to (the kernel's, for port 0), or -1 for an id that is not a TCP listener. A listener is one `ray_ipc_listen_at` opened (as `-p` and `.sys.listen` do); `rayforce.h` has no call that registers a socket of another wire protocol as one. |
 | `ray_poll_listener_close(poll, id)` | Stop listening; the connections the listener accepted stay open. |
 | `ray_poll_listener_auth_set(poll, id, password, restricted)` | Give one listener its own password (`NULL` or empty: none) and role, in place of the poll's. Returns `RAY_OK`; `RAY_ERR_LIMIT` for a password past `RAY_POLL_PASSWORD_MAX` (set anyway, so the listener refuses every login); `RAY_ERR_OOM` (the listener then refuses every login); `RAY_ERR_DOMAIN` for an id that is not a listener of poll. |
-| `ray_poll_listener_auth_required(poll, id)` / `ray_poll_listener_auth_check(poll, id, creds, len)` / `ray_poll_listener_restricted(poll, id)` | The listener's own setting, else the poll's, for embedder wires. An id that is not a listener of poll fails closed: a login is required, none matches, and the role is restricted. |
+| `ray_poll_listener_auth_required(poll, id)` / `ray_poll_listener_auth_check(poll, id, creds, len)` / `ray_poll_listener_restricted(poll, id)` | The listener's own setting, else the poll's, for an embedder wire that passes an id these calls recognize (one `ray_ipc_listen_at` returned and not yet closed). An id that is not a listener of poll fails closed: a login is required, none matches, and the role is restricted. |
 
 The connection inspection and identity helpers (`ray_ipc_tx_info`, `ray_ipc_handle_serial`, and `ray_ipc_close_serial`) require the internal header `src/core/ipc.h`. They are not declared in the public `rayforce.h`.
 
@@ -425,7 +425,10 @@ One poll can serve a read-only port with one password and a read-write port
 with another. A listener with no setting of its own uses the poll's
 (`ray_poll_auth_set`, `ray_poll_set_restricted`); outbound connections
 (`.ipc.open`, `ray_ipc_connect`) keep the poll's role and never take a
-listener's.
+listener's. A listener here is one `ray_ipc_listen_at` opened (as `-p` and
+`.sys.listen` do). The public header has no call that registers a socket of an
+embedder's own wire protocol as a listener; a socket registered through
+internal headers is one only if it carries the mark `ray_ipc_listen_at` sets.
 
 ```c
 int64_t ro = ray_ipc_listen_at(poll, "127.0.0.1", 7701);
@@ -440,9 +443,12 @@ is wiped once no login still pending on that listener needs it), and a later
 listener that reuses the id starts with none of its own. A connection is held to
 what was in force when it was accepted: setting a new password or role, or
 closing the listener, leaves connections already accepted (and logins still
-pending) as they were. An embedder wire reads `ray_poll_listener_auth_required`
-and `ray_poll_listener_restricted` when it accepts, and checks the login with
-`ray_poll_listener_auth_check` while the listener still exists. Every call is
+pending) as they were. An embedder wire that applies a listener's setting
+passes an id these calls recognize (one `ray_ipc_listen_at` returned and not
+yet closed; any other id fails closed). It reads
+`ray_poll_listener_auth_required` and `ray_poll_listener_restricted` when it
+accepts, and checks the login with `ray_poll_listener_auth_check` while the
+listener still exists. Every call is
 made on the thread that owns the poll.
 
 ### Example: C Client
