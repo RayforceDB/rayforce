@@ -2672,6 +2672,13 @@ static test_result_t test_vec_reserve_slice(void) {
     ray_t* p = ray_vec_from_raw(RAY_I64, vals, 6);
     size_t pcap = ray_block_data_bytes(p);
     for (int64_t add = 0; add <= 1000; add += 1000) {
+        ray_t* sorted = ray_vec_slice(p, 3, 3);
+        TEST_ASSERT_TRUE(sorted && !RAY_IS_ERR(sorted));
+        sorted->attrs |= RAY_ATTR_SORTED;
+        ray_t* own = ray_vec_reserve(sorted, add);
+        TEST_ASSERT_TRUE(own && !RAY_IS_ERR(own));
+        TEST_ASSERT_TRUE(own->attrs & RAY_ATTR_SORTED);
+        ray_release(own);
         ray_t* s = ray_vec_slice(p, 1, 3);
         TEST_ASSERT_TRUE(s && !RAY_IS_ERR(s) && (s->attrs & RAY_ATTR_SLICE));
         ray_t* w = ray_vec_reserve(s, add);

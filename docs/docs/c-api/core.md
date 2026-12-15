@@ -362,7 +362,7 @@ These are growing writes too: a successful operation, on a slice or a whole vect
 
 ### ray_vec_reserve
 
-Makes room for `additional` more cells past the length of a fixed-width vector, so that appends totalling that many cells (`ray_vec_append`, `ray_vec_append_raw`) allocate nothing. `ray_vec_new(type, capacity)` sets the capacity only at creation; this sets it later, for a caller that appends a count it knows in batches (a stream decoded in chunks, a binding's iterator with a size hint) and would otherwise pay a regrowth, and hold the old and the new block, at each doubling.
+Makes room in the payload block for `additional` more cells past the length of a fixed-width vector, so that appends totalling that many cells (`ray_vec_append`, `ray_vec_append_raw`) write into that block and do not regrow the cells. That is the whole promise: what else an append allocates, such as extending an attached hash index over the new rows, it still allocates. `ray_vec_new(type, capacity)` sets the capacity only at creation; this sets it later, for a caller that appends a count it knows in batches (a stream decoded in chunks, a binding's iterator with a size hint) and would otherwise pay a regrowth, and hold the old and the new block, at each doubling.
 
 ```c
 ray_t* ray_vec_reserve(ray_t* vec, int64_t additional);
@@ -372,12 +372,12 @@ if (RAY_IS_ERR(nv)) { ray_release(v); return nv; }
 v = nv;
 for (int64_t i = 0; i < n; i += 256) {
     int64_t k = n - i < 256 ? n - i : 256;
-    v = ray_vec_append_raw(v, src + i, k);   /* never grows: checked as any append */
+    v = ray_vec_append_raw(v, src + i, k);   /* the cells never regrow: checked as any append */
     /* ... */
 }
 ```
 
-A growing write, with the contract of `ray_vec_append_raw`: on success it takes the caller's vector and answers it, its copy when it was shared, a vector of its own when it was a slice, or a grown block. On a failure it answers an owned error and the vector is untouched and still the caller's. Only the capacity changes: the length, the cells, an attached index and the attributes (the null flag, the sorted flag, a symbol vector's width and domain) stay. The answer is the caller's own, unshared, vector also when `additional` is 0. Growth follows the append rule, so it may reserve more than asked and a reserve before each batch stays amortized. A file-mapped vector held alone is copied to the heap; its hash index is carried over, and an index of another kind is dropped, as its first append would drop it.
+A growing write, with the contract of `ray_vec_append_raw`: on success it takes the caller's vector and answers it, its copy when it was shared, a vector of its own when it was a slice, or a grown block. On a failure it answers an owned error and the vector is untouched and still the caller's. Only the capacity changes: the length, the cells, an attached index and the attributes (the null flag, the sorted flag, a symbol vector's width and domain) stay. The answer is the caller's own, unshared, vector also when `additional` is 0. Growth follows the append rule, so it may reserve more than asked and a reserve before each batch stays amortized. A file-mapped vector is copied to the heap (held alone, the mapping is released; shared, the other holders keep it). An index that rides a column file's mapping, on the mapped vector or borrowed by a heap copy of it, is never carried over by reference and never dropped: the answer gets its own copy, of whatever kind it is (hash, sort, bloom, zone, chunk zone, part), also when `additional` is 0. That copy is an allocation, and when it fails the reserve answers `oom` with the input untouched and still indexed.
 
 Errors: `type` for a non-vector or a `STR` vector (its slots are fixed-width but its strings are not; appends go through `ray_str_vec_append`), `range` for a negative `additional`, `oom` when the size does not fit or the memory is not there.
 
