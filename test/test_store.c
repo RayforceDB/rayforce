@@ -2019,6 +2019,8 @@ static void parted_append_teardown(void) {
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_flt"));
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_long"));
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_short"));
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_long_int"));
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_short_int"));
     ray_parted_test_lock_churn(0, 0);
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_lck"));
     (void)unlink(ray_test_tmp("/tmp/rf_parted_append_flt.sym"));
@@ -2714,6 +2716,52 @@ static test_result_t test_parted_append_long_root_reason(void) {
     /* the limit is RAY_ERR_PATH_MAX (120): a root within it is named whole */
     if (strlen(ray_test_tmp(sbase)) <= 120) {
         TEST_ASSERT_TRUE(msg && strstr(msg, ray_test_tmp(sbase)));
+        TEST_ASSERT_TRUE(msg && !strstr(msg, "..."));
+    } else {
+        TEST_ASSERT_TRUE(msg && strstr(msg, "parted ..."));
+    }
+    ray_error_free(r);
+
+    /* An integer set with a name past int64: the root is 377 bytes, so
+     * named whole ("parted " + 377) it would fill the 255-byte message and
+     * cut off the name and the reason.  Shortened, both survive, and the
+     * failed append leaves the partitions as they were. */
+    const char* ibase = "/tmp/rf_parted_append_long_int";
+    char iroot[1024];
+    if (!parted_root_padded(ibase, 377, iroot, sizeof(iroot)))
+        SKIP("TMPDIR too long for a 377-byte root");
+    TEST_ASSERT_EQ_I((int64_t)strlen(ray_test_tmp(iroot)), 377);
+    TEST_PATHF(q, "(do (.sys.exec \"rm -rf %s && mkdir -p %s/1 %s/99999999999999999999\") "
+                  "(set R \"%s\") 0)", ibase, iroot, iroot, iroot);
+    r = append_eval(q);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    r = append_eval("(.db.parted.append R 't 2 (table [v] (list [1])))");
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "corrupt");
+    msg = ray_err_msg(r);
+    TEST_ASSERT_TRUE(msg && strncmp(msg, "parted ...", 10) == 0);
+    TEST_ASSERT_TRUE(msg && strstr(msg, ": partition directory 99999999999999999999: "
+                                        "integer name does not fit int64"));
+    tail = ray_test_tmp(iroot) + strlen(ray_test_tmp(iroot)) - 16;
+    TEST_ASSERT_TRUE(msg && strstr(msg, tail));
+    ray_error_free(r);
+    TEST_PATHF(q, "(.sys.exec \"[ -d %s/1 ] && [ -d %s/99999999999999999999 ] && "
+                  "[ ! -e %s/2 ]\")", iroot, iroot, iroot);
+    TEST_ASSERT_EQ_I(parted_append_count(q), 0);
+
+    /* negative: the same failure under a short root names it whole */
+    const char* sibase = "/tmp/rf_parted_append_short_int";
+    TEST_PATHF(q, "(do (.sys.exec \"rm -rf %s && mkdir -p %s/1 %s/99999999999999999999\") "
+                  "(set R \"%s\") 0)", sibase, sibase, sibase, sibase);
+    r = append_eval(q);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    r = append_eval("(.db.parted.append R 't 2 (table [v] (list [1])))");
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "corrupt");
+    msg = ray_err_msg(r);
+    TEST_ASSERT_TRUE(msg && strstr(msg, "integer name does not fit int64"));
+    if (strlen(ray_test_tmp(sibase)) <= 120) {
+        TEST_ASSERT_TRUE(msg && strstr(msg, ray_test_tmp(sibase)));
         TEST_ASSERT_TRUE(msg && !strstr(msg, "..."));
     } else {
         TEST_ASSERT_TRUE(msg && strstr(msg, "parted ..."));
