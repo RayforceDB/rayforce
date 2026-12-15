@@ -240,9 +240,10 @@ A deferred request ends once, in the first of these ways:
 | `(.ipc.reply.err token message)` | an error, code `domain`, carrying `message` |
 | the timeout (default 30000 ms; 1 to 86400000) | an error, code `limit` |
 | the hook raising an error after `.ipc.defer` | that error |
+| a cancel from the client (Ctrl-C, or its send deadline) that arrives while the hook is still running after `.ipc.defer`, and the hook returns without raising | an error, code `cancel`, sent when the hook returns |
 | the connection closing (when the server notices a half-close or a reset depends on the platform's poll backend, see Limits) | nothing is sent; the close hook fires once, as usual |
 
-Each of the first four unlinks the deferral, deletes its timer, and resumes reads on the connection. A token is unique to the process and never reused: once it has ended, `.ipc.reply` and `.ipc.reply.err` refuse it with a `domain` error. `(.ipc.deferred)` is how many requests are outstanding.
+Each of the first five unlinks the deferral, deletes its timer, and resumes reads on the connection. A token is unique to the process and never reused: once it has ended, `.ipc.reply` and `.ipc.reply.err` refuse it with a `domain` error. `(.ipc.deferred)` is how many requests are outstanding.
 
 Limits:
 
@@ -250,7 +251,7 @@ Limits:
 - One deferred request per connection: the connection reads nothing else until it is answered. A client that pipelines requests waits for the first reply before the second is read.
 - The reply is an ordinary `RAY_IPC_MSG_RESP` frame. Nothing changes on the wire, for the client or for a non-Rayforce peer.
 - The reply is written with the same blocking write a synchronous reply uses. A client that does not read its socket can hold the loop there, as it can for any reply today.
-- A cancel the client sent while its request waited is delivered as that request's reply, an error with code `cancel`, so it does not cancel the client's next request.
+- A cancel the client sent while its request waited is delivered as that request's reply, an error with code `cancel`, so it does not cancel the client's next request. A cancel that arrives while the hook still runs ends the request when the hook returns; one that arrives after that is answered when the reply or the timeout is due. On a connection moved to shared memory the cancel names its request: a late cancel for an earlier request is dropped, and the next reply confirms it to the client either way.
 - A graceful half-close (a FIN: the client calls `shutdown(SHUT_WR)`, as `nc -N` does) is not the same as a reset (an RST, or a socket error). On Linux (epoll) and macOS (kqueue), a client that half-closes after a deferred request still gets the reply, as it would for a synchronous request: the reply is written in full, then the connection closes. On those backends a FIN that arrives while the request is deferred is not acted on until the reply is sent or the deadline passes, so a client that has gone away keeps its deferral open until then, for up to the timeout (30 s by default). On Windows (WSAPoll) a FIN may instead close the connection at once, before the reply is sent (see below).
 - When a reset (or socket error) ends a deferral depends on the platform's poll backend. No backend promises prompt cleanup; the timeout is the only bound that holds everywhere.
   - Linux (epoll): as soon as epoll reports it (`EPOLLERR`/`EPOLLHUP`), which it does even while reads are paused.
