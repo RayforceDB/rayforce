@@ -315,7 +315,7 @@ static ray_t* collect_part_dirs(const char* db_root, char*** out_dirs,
     if (infer_mc_type(part_dirs, part_count, &mc_type, &bad) != RAY_OK) {
         ray_t* e = ray_error("corrupt",
             "parted %s: partition directory %s: integer name does not fit int64",
-            db_root, part_dirs[bad]);
+            EPATH(db_root), part_dirs[bad]);
         for (int64_t i = 0; i < part_count; i++) ray_free_raw(part_dirs[i]);
         ray_free_raw(part_dirs);
         return e;
