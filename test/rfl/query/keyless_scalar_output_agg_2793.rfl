@@ -82,5 +82,14 @@ hits -- 1
 ;; unchanged: under by: an aggregate of the group's aggregate is refused
 (select {my: (sum v) r: (count my) from: t by: g}) !- domain
 (select {my: (sum v) r: (first my) from: t by: g}) !- domain
+;; first of a list column is a vector, not one value: the output itself reads
+;; it whole, and the later outputs that read it are the known gap select.md
+;; documents (the one-row reading, (count a) is 1), pinned here so a fix
+;; changes this file and the docs together
+(set lt (table [l] (list (list [1 2 3] [4 5] [6 7 8 9]))))
+(at (select {a: (first l) r: a from: lt}) 'r) -- [1 2 3]
+(at (select {a: (first l) r: (count a) from: lt}) 'r) -- [1]
+(select {a: (first l) r: (first a) from: lt}) !- domain
+(set lt 0)
 (set my 0)
 (set t 0)

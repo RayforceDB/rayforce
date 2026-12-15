@@ -97,9 +97,15 @@ also sit inside arithmetic on that value, as in `(count (+ my 0))`.
 
 The rule covers only an earlier output that is an aggregate giving one
 scalar value, such as `(sum v)`. An earlier output that is not an aggregate,
-such as `k: (+ a 1)`, or an aggregate whose result is a vector, such as
-`first` of a list column, is not covered and keeps the reading it has in any
+such as `k: (+ a 1)`, is not covered and keeps the reading it has in any
 other output.
+
+Known gap: `first` or `last` of a list column gives a vector, but such an
+output is read as one value too. In `(select {a: (first l) r: (count a) from: t})`
+over a list column `l`, `(count a)` is `1` rather than the count of that
+vector, and `(select {a: (first l) r: (first a) from: t})` raises `domain`.
+The rule above does not cover this case, and the reading shown here is not
+the intended one.
 
 Only the plain, unquoted name binds this way:
 
