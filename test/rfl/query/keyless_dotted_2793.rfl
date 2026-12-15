@@ -30,12 +30,39 @@
 ;; a later output does not bind the path: the global dict is read (#2798)
 (at (select {c: (count my.X) f: (first my.X) my: (dict ['X] (list [1 2])) from: t}) 'c) -- [3]
 (at (select {c: (count my.X) f: (first my.X) my: (dict ['X] (list [1 2])) from: t}) 'f) -- [10]
+;; Reads on either side of the same output see the global, then the output.
+(set both (select {a: (count my.X) my: (dict ['X] (list [1 2])) c: (count my.X) from: t}))
+(at both 'a) -- [3]
+(at both 'c) -- [2]
+(set both (select {a: (first my.X) my: (dict ['X] (list [1 2])) c: (first my.X) from: t}))
+(at both 'a) -- [10]
+(at both 'c) -- [1]
+;; Each effect runs once, at its own projection.
+(set hits 0)
+(set both (select {a: (count (do (set hits (+ (* hits 10) 1)) my.X)) my: (do (set hits (+ (* hits 10) 2)) (dict ['X] (list [1 2]))) c: (first (do (set hits (+ (* hits 10) 3)) my.X)) from: t}))
+(at both 'a) -- [3]
+(at both 'c) -- [1]
+hits -- 123
+(set hits 0)
+;; A row-valued alias supplies one member per kept row.
+(set dictRows (table [v d] (list [300 100 200] (map (fn [x] (dict ['X] (list x))) [11 22 33]))))
+(set both (select {a: (first my.X) my: d c: (first my.X) from: dictRows where: (< v 300)}))
+(at both 'a) -- [20 20]
+(at both 'c) -- [22 22]
+(set dictRows 0)
+(set both 0)
+;; The earlier plain read still uses the global scalar over all three rows.
+(set N2793 7)
+(at (select {a: (sum N2793) N2793: {X: [1 2]} c: (count N2793.X) r: v from: t}) 'a) -- [21 21 21]
+(set N2793 0)
 ;; no output named my: the global dict
 (at (select {c: (count my.X) f: (first my.X) from: t}) 'c) -- [3]
 (at (select {c: (count my.X) f: (first my.X) from: t}) 'f) -- [10]
 ;; a let or a parameter around the query is read before an output (#2790),
 ;; with or without an earlier output named my
 (set LD (dict ['X] (list [7 8 9 10])))
+(do (let my LD) (at (select {a: (first my.X) my: (dict ['X] (list [1 2])) c: (first my.X) from: t}) 'c)) -- [7]
+(do (let my.X [9]) (at (select {a: (first my.X) my: (dict ['X] (list [1 2])) c: (first my.X) from: t}) 'c)) -- [9]
 (at (select {my: LD c: (count my.X) from: t}) 'c) -- [4]
 (at (select {my: LD c: (sum my.X) from: t}) 'c) -- [34]
 (at (select {my: LD c: (count my.X) from: t where: (> v 1000)}) 'c) -- [4]
@@ -58,6 +85,7 @@ my -- (dict ['X] (list [10 20 30]))
 (set my 0)
 (set LD 0)
 (set exactT (table [my.X v] (list [11 22 33] [1 2 3])))
+(at (select {a: (first my.X) my: (dict ['X] (list [90 91])) c: (first (do (let n (count v)) my.X)) from: exactT where: (> v 1)}) 'c) -- [22]
 (at (select {my: (dict ['X] (list [90 91])) c: (first my.X) from: exactT}) 'c) -- [11]
 (set lexT (table [v LD] (list [1 2 3] [5 6 7])))
 (do (let LD (dict ['X] (list [7 8 9 10]))) (at (select {my: LD c: (count my.X) r: v from: lexT}) 'c)) -- [4 4 4]

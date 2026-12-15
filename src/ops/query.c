@@ -41204,13 +41204,16 @@ static ray_t* ord_dotted_call(ray_t* e, int64_t id, int64_t to) {
 }
 
 /* `e` with each free read of `id` read as `to`: owned. */
-static ray_t* ord_rename(ray_t* e, int64_t id, int64_t to, int depth) {
+static ray_t* ord_rename(ray_t* e, int64_t id, int64_t to, bool keyless, int depth) {
     if (!e) return NULL;
     if (e->type == -RAY_SYM) {
         /* In a later projection 'id reads the alias just like id. Only
          * bare names walk dotted paths. A (quote ...) below stays data. */
         if (e->i64 == id) return ray_sym(to);
-        if (!(e->attrs & ATTR_QUOTED) && ord_head(e->i64) == id) return ord_dotted_call(e, id, to);
+        /* A lexical binding of the path or its root wins over a keyless output. */
+        if (!(e->attrs & ATTR_QUOTED) && ord_head(e->i64) == id &&
+            !(keyless && (ray_env_has_lexical_local(id) || ray_env_has_lexical_local(e->i64))))
+            return ord_dotted_call(e, id, to);
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 64 ||
         ord_quote_head(((ray_t**)ray_data(e))[0]) || ord_binds(e, id)) {
@@ -41220,7 +41223,7 @@ static ray_t* ord_rename(ray_t* e, int64_t id, int64_t to, int depth) {
     ray_t* out = NULL;
     for (int64_t i = 0; i < e->len; i++) {
         ray_t* c = ((ray_t**)ray_data(e))[i];
-        ray_t* r = ord_rename(c, id, to, depth + 1);
+        ray_t* r = ord_rename(c, id, to, keyless, depth + 1);
         if (!r || RAY_IS_ERR(r)) { if (out) ray_release(out); return r ? r : ray_error("oom", NULL); }
         if (r != c && !out) {
             out = ray_alloc_copy(e);
@@ -41440,7 +41443,7 @@ static ray_t* query_outputs_in_order(ray_t* dict, bool upd, int64_t** from, int6
                 w = ray_sym(tt[r]);
                 if (w && !RAY_IS_ERR(w)) w->attrs = v->attrs;
             } else {
-                w = ord_rename(v, fr[r], tt[r], 0);
+                w = ord_rename(v, fr[r], tt[r], !by && !sort, 0);
             }
             ray_release(v);
             if (!w || RAY_IS_ERR(w)) { ray_release(nk); ray_release(nv); return w ? w : ray_error("oom", NULL); }
@@ -45351,15 +45354,41 @@ static int64_t keyless_dotted_root(ray_t* e) {
     return segs[0];
 }
 
+/* ord_dotted_call represents id.X as ((fn [id] id.X) <private output>).
+ * Keep the written path for source columns and local bindings. Only the
+ * lookup among earlier outputs uses the private name. */
+typedef struct { int64_t path, root, output; } keyless_dotted_t;
+static bool keyless_dotted_path(ray_t* e, keyless_dotted_t* d) {
+    if (e->type == -RAY_SYM) {
+        d->root = keyless_dotted_root(e);
+        if (d->root < 0) return false;
+        d->path = e->i64;
+        d->output = d->root;
+        return true;
+    }
+    if (!g_ord_n || e->type != RAY_LIST || e->len != 2) return false;
+    ray_t** call = ray_data(e);
+    if (!call[0] || call[0]->type != RAY_LAMBDA || !call[1] || call[1]->type != -RAY_SYM ||
+        !query_hidden_is(call[1]->i64, QH_ORD)) return false;
+    ray_t* params = LAMBDA_PARAMS(call[0]);
+    ray_t* body = LAMBDA_BODY(call[0]);
+    if (!params || params->type != RAY_SYM || params->len != 1 || !body || body->len != 1) return false;
+    ray_t* path = ((ray_t**)ray_data(body))[0];
+    d->root = keyless_dotted_root(path);
+    if (d->root < 0 || d->root != sym_cell_runtime_id(params, 0)) return false;
+    d->path = path->i64;
+    d->output = call[1]->i64;
+    return true;
+}
+
 /* An aggregate's dotted argument may depend on an earlier output.
  * With no key vector, check only the output named by `name`. */
 static bool keyless_reads_dotted_inner(ray_t* source, ray_t* e, ray_t* keys, int64_t before, int64_t name,
                                         bool in_agg, int depth) {
     if (!e || (e->attrs & ATTR_QUOTED) || depth > 64) return false;
-    if (in_agg && e->type == -RAY_SYM) {
-        int64_t root = keyless_dotted_root(e);
-        return root >= 0 && (keys ? select_has_prior_output(keys, before, root) : root == name);
-    }
+    keyless_dotted_t d;
+    if (in_agg && keyless_dotted_path(e, &d))
+        return keys ? select_has_prior_output(keys, before, d.output) : d.output == name;
     if (e->type != RAY_LIST || e->len == 0) return false;
     ray_t** es = (ray_t**)ray_data(e);
     /* A plain binding name cannot be a dotted read even if the head
@@ -57739,7 +57768,14 @@ static ray_t* keyless_alias_rows(ray_t* head, ray_t* path) {
     }
     ray_t* tbl = g_active_query_table;
     if (g_active_query_row >= 0 || !tbl) return hoist_path_fn(head, path);
-    ray_t* e = ray_sym(path->i64);
+    /* A renamed row output is bound only under its private name. */
+    int64_t output = -1;
+    if (g_ord_n) {
+        int64_t root = ord_head(path->i64);
+        for (int i = 0; i < g_ord_n; i++)
+            if (g_ord_from[i] == root && tbl_has_col(tbl, g_ord_to[i])) { output = g_ord_to[i]; break; }
+    }
+    ray_t* e = output >= 0 ? hoist_rename_path(path->i64, output) : ray_sym(path->i64);
     if (!e || RAY_IS_ERR(e)) return e ? e : ray_error("oom", NULL);
     ray_t* v = eval_expr_per_row_impl(e, tbl, ray_table_nrows(tbl));
     ray_release(e);
@@ -58084,26 +58120,26 @@ static ray_t* keyless_do_arg(ray_t* e, void* ctx) {
 static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
     keyless_alias_path_t* c = ctx;
     if (!e || (e->attrs & ATTR_QUOTED) || c->depth > 64) { ray_retain(e); return e; }
-    if (c->in_agg) {
-        int64_t root = keyless_dotted_root(e);
-        if (root >= 0 && (c->inside_do || !body_lets_name(c->source, root, 0))) {
+    keyless_dotted_t d;
+    if (c->in_agg && keyless_dotted_path(e, &d)) {
+        if (c->inside_do || !body_lets_name(c->source, d.root, 0)) {
             /* An exact source name wins over walking the earlier alias.
              * Keep decoding at the read site so try can catch its error. */
-            ray_t* col = ray_table_slot(c->tbl, e->i64);
+            ray_t* col = ray_table_slot(c->tbl, d.path);
             if (col) {
                 bool dynamic = c->inside_do && !c->discarded &&
-                               (body_lets_name(c->source, root, 0) || body_lets_name(c->source, e->i64, 0));
+                               (body_lets_name(c->source, d.root, 0) || body_lets_name(c->source, d.path, 0));
                 if (dynamic) c->conditional_read = true;
                 else c->exact_read = true;
                 ray_t* quoted = query_quote_impl(col, true);
                 if (!quoted || (!c->inside_do && col->type != RAY_ENCCOL)) return quoted;
                 ray_binary_fn read = dynamic ? keyless_frame_arm : c->inside_do ? keyless_frame_exact : keyless_read_exact;
-                ray_t* call = query_path_call(read, quoted, e->i64);
+                ray_t* call = query_path_call(read, quoted, d.path);
                 ray_release(quoted);
                 return call ? call : ray_error("oom", NULL);
             }
             for (int64_t i = ray_table_ncols(c->result) - 1; i >= 0; i--) {
-                if (ray_table_col_name(c->result, i) != root) continue;
+                if (ray_table_col_name(c->result, i) != d.output) continue;
                 ray_t* head;
                 bool scalar = c->scalars[i];
                 if (scalar) {
@@ -58115,13 +58151,13 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
                     head = query_quote_impl(cell, true);
                     if (alloc) ray_release(cell);
                 } else {
-                    head = ray_sym(root);
+                    head = ray_sym(d.output);
                 }
                 if (!head || RAY_IS_ERR(head)) return head ? head : ray_error("oom", NULL);
                 ray_binary_fn read = scalar ? keyless_scalar_path : keyless_alias_rows;
-                if (c->inside_do && body_lets_name(c->source, root, 0))
+                if (c->inside_do && body_lets_name(c->source, d.root, 0))
                     read = scalar ? keyless_frame_scalar : keyless_frame_rows;
-                ray_t* call = query_path_call(read, head, e->i64);
+                ray_t* call = query_path_call(read, head, d.path);
                 ray_release(head);
                 return call ? call : ray_error("oom", NULL);
             }
@@ -64360,7 +64396,8 @@ by_dict_done:
                                 keyless_defer_do(expr, ray_dict_keys(dict), i / 2);
                     for (int64_t j = 0; once && j < output_col; j++) {
                         int64_t name = ray_table_col_name(result, j);
-                        if ((!scalar_cols[j] || (bcast_len > 1 && expr_reads_name_in(expr, name, 0, true))) &&
+                        if ((!scalar_cols[j] || query_hidden_is(name, QH_ORD) ||
+                             (bcast_len > 1 && expr_reads_name_in(expr, name, 0, true))) &&
                             keyless_reads_dotted_output(expr, NULL, 0, name, false, 0))
                             once = false;
                     }
