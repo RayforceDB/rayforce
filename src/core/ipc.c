@@ -2023,7 +2023,8 @@ ray_t* ray_ipc_defer(int64_t timeout_ms)
     ray_selector_t* sel = ray_poll_still(s->poll, s->id, s->serial);
     ray_ipc_conn_data_t* cd = sel ? (ray_ipc_conn_data_t*)sel->data : NULL;
     if (!cd) return ray_error("io", ".ipc.defer: the connection is closed");
-    if (cd->defer)   /* cannot happen: reads are paused while one is outstanding */
+    if (cd->defer)   /* reads are paused while one is outstanding; before that, only
+                      * a request read by the deferring hook's own callback wait */
         return ray_error("domain", ".ipc.defer: a deferred request is already outstanding on this connection");
 
     ipc_defer_t* d = (ipc_defer_t*)ray_sys_alloc(sizeof(*d));
@@ -3945,9 +3946,11 @@ static ray_t* sync_send_wait(int64_t handle, ray_t* msg, uint8_t extra_flags,
         if (owned) ray_release(msg);
         return ray_error("io", "nested sync send on busy handle");
     }
-    if (cd->defer) {
+    if (cd->defer && cd->defer->paused) {
         /* Reads are paused until the deferred reply goes out. Waiting
-         * for a callback response would block the loop that resumes them. */
+         * for a callback response would block the loop that resumes them.
+         * The hook that deferred may still call back before it returns:
+         * reads pause only then (dispatch), so this wait reads as any. */
         if (owned) ray_release(msg);
         return ray_error("io", "sync send on handle with deferred reply");
     }
