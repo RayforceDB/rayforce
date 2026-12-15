@@ -147,13 +147,19 @@
 (.db.parted.append R6 T255 2024.01.16 (table [v] (list [2])))
 (get (.db.parted.get R6 T255) 'v) -- [1 2]
 (.db.parted.append R6 (as 'SYM (take "t" 256)) 2024.01.16 (table [v] (list [3]))) !- domain
-;; A root of 750 bytes (padded to it, whatever the temporary directory):
+;; A root of 750 bytes (padded to it for a base B of 24..741 bytes):
 ;; the table's path in its partition fits (1017 bytes), the staged one
 ;; (in the root's dot directory, named by the pid) does not.  A fresh
-;; root is refused and not made; nothing is left behind.  The padding is
-;; three components of 1..240 bytes sized from the base's length, so the
-;; root is 750 bytes for any base of 24..741 bytes (a scratch root of
-;; 7..724), each component under a directory entry's 255.
+;; root is refused and not made; nothing is left behind.
+;; B is not the 21-byte literal below: test/main.c rewrites every "/tmp"
+;; path in this file to the process's scratch root (TMPDIR or /tmp, then
+;; /rayforce_t.<pid>) before evaluating it, so (count B) is the scratch
+;; root's length plus 17 ("/rf_parted_append").  The padding is three
+;; components of 1..240 bytes, Q = 744 - (count B) in total, so L is
+;; (count B) + 3 + Q = 747 bytes and R7 750 for any Q of 3..720: a base
+;; of 24..741 bytes, i.e. a scratch root of 7..724 bytes.  Each component
+;; stays under a directory entry's 255; outside that range the range
+;; assertion below fails.
 (set B "/tmp/rf_parted_append")
 (set Q (- 744 (count B)))
 (and (>= Q 3) (<= Q 720)) -- true
