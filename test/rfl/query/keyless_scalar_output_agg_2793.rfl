@@ -1,7 +1,8 @@
-;; #2793 follow-up: in a keyless select an aggregate of an earlier output
-;; that is one value reads that value, as any earlier output of one value is
-;; read (select.md): (count my) is 1 and (first my) is the value, never the
-;; count or first of a global dict named my.
+;; #2793 follow-up: in a keyless select an aggregate whose argument names an
+;; earlier output that is a scalar-valued aggregate reads that output's one
+;; value (select.md): (count my) is 1 and (first my) is the value, never the
+;; count or first of a global dict named my. Only scalar-valued aggregates
+;; are covered; first/last of a list column is left to its own task.
 (set t (table [v g] (list [300 100 200 400 500 600] [0 1 2 0 1 2])))
 (set my (dict ['X 'Y] (list [10 20 30] 7)))
 (at (select {my: (sum v) r: (count my) from: t}) 'r) -- [1]
@@ -12,6 +13,12 @@
 (at (select {my: (sum v) r: (count (+ my 0)) from: t}) 'r) -- [1]
 (at (select {my: (sum v) r: (count my) n: (count v) from: t}) 'r) -- [1]
 (at (select {my: (sum v) r: (count my) from: t}) 'my) -- [2100]
+;; other scalar-valued aggregates as the earlier output
+(at (select {my: (avg v) r: (count my) from: t}) 'r) -- [1]
+(at (select {my: (avg v) r: (first my) from: t}) 'r) -- [350.0]
+(at (select {my: (min v) r: (first my) from: t}) 'r) -- [100]
+(at (select {my: (count v) r: (count my) from: t}) 'r) -- [1]
+(at (select {my: (count v) r: (first my) from: t}) 'r) -- [6]
 ;; a chain of such outputs, each one value
 (at (select {a: (sum v) b: (count a) c: (first b) from: t}) 'b) -- [1]
 (at (select {a: (sum v) b: (count a) c: (first b) from: t}) 'c) -- [1]
@@ -34,8 +41,8 @@ hits -- 1
 (at (select {my: (sum v) r: (count (bump my)) from: t where: (> v 9999)}) 'r) -- [1]
 hits -- 1
 (set hits 0)
-;; an aggregate of an earlier output that is no aggregate reads it as one
-;; select reads it, as before: (+ a 1) is one value, beside the aggregates
+;; outside the rule: an earlier output that is no aggregate. Pinned here
+;; are only the tested examples below, not a general reading
 (set k (dict ['X 'Y] (list [10 20 30] 7)))
 (at (select {a: (sum v) k: (+ a 1) r: (count k) from: t}) 'r) -- [1]
 (at (select {a: (sum v) k: (+ a 1) r: (first k) from: t}) 'r) -- [2101]
@@ -46,7 +53,7 @@ hits -- 1
 (at (select {a: (sum v) k: (+ a 1) r: (first (bump k)) from: t}) 'r) -- [2101]
 hits -- 1
 (set hits 0)
-;; such an output is not taken for one value: (til 3) is three, as before
+;; such an output that is three values is not taken for one value
 (count (select {a: (sum v) k: (til 3) r: (count k) from: t})) -- 6
 (at (select {a: (sum v) k: (+ a [1 2 3]) r: (count k) from: t}) 'r) -- [3 3 3]
 (at (select {a: (sum v) k: (+ a [1 2 3]) r: (count k) from: t}) 'k) -- [2101 2102 2103]
@@ -82,26 +89,39 @@ hits -- 1
 ;; unchanged: under by: an aggregate of the group's aggregate is refused
 (select {my: (sum v) r: (count my) from: t by: g}) !- domain
 (select {my: (sum v) r: (first my) from: t by: g}) !- domain
-;; an output named like a source column: inside an aggregate the source
-;; column wins, unlike arithmetic on the name, which reads the output. This
-;; holds only while every output is an aggregate: any output that is not,
-;; whether or not it reads v (s: v, s: (+ (sum g) 1), s: 7), changes the
-;; reading (select.md says not to rely on it, so that reading is not pinned)
-(at (select {v: (sum v) r: (count v) from: t}) 'r) -- [6]
-(at (select {v: (sum v) r: (count v) from: t}) 'v) -- [2100]
-(at (select {v: (sum v) r: (first v) from: t}) 'r) -- [300]
-(at (select {v: (sum v) r: (count v) from: t where: (> v 250)}) 'r) -- [4]
+;; an output named like a source column: arithmetic on the name reads the
+;; output (guaranteed, select.md)
 (at (select {v: (sum v) r: (+ v 1) from: t}) 'r) -- [2101]
 (at (select {v: (sum v) r: (+ v 1) from: t where: (> v 250)}) 'r) -- [1801]
-;; another aggregate output of v leaves the source reading in place
-(at (select {v: (sum v) r: (count v) s: (sum v) from: t}) 'r) -- [6]
+(at (select {v: (sum v) r: (count v) from: t}) 'v) -- [2100]
+;; characterization only, not a guarantee: what an aggregate of that name
+;; reads is unsettled (select.md says not to rely on it). Today it is the
+;; source column when every output is an aggregate and the sum once s: v,
+;; s: 7 or s: (+ (sum g) 1) is added. Neither reading is required here:
+;; each check accepts the source reading or the sum reading, and only
+;; rejects anything else (a third value, an error, a wrong row count)
+(in (first (at (select {v: (sum v) r: (count v) from: t}) 'r)) [6 1]) -- true
+(in (first (at (select {v: (sum v) r: (first v) from: t}) 'r)) [300 2100]) -- true
+(in (first (at (select {v: (sum v) r: (count v) from: t where: (> v 250)}) 'r)) [4 1]) -- true
+(in (first (at (select {v: (sum v) r: (count v) s: (sum v) from: t}) 'r)) [6 1]) -- true
+(in (first (at (select {v: (sum v) r: (count v) s: (sum g) from: t}) 'r)) [6 1]) -- true
+(in (first (at (select {v: (sum v) r: (count v) s: 7 from: t}) 'r)) [6 1]) -- true
+(in (first (at (select {v: (sum v) r: (count v) s: (+ (sum g) 1) from: t}) 'r)) [6 1]) -- true
+(in (first (at (select {s: 7 v: (sum v) r: (count v) from: t}) 'r)) [6 1]) -- true
+(count (select {v: (sum v) r: (count v) from: t})) -- 1
+(count (select {v: (sum v) r: (count v) s: 7 from: t})) -- 1
+;; s: v names the earlier output (one value), so the result is one row
+(count (select {v: (sum v) r: (count v) s: v from: t})) -- 1
+(at (select {v: (sum v) r: (count v) s: v from: t}) 's) -- [2100]
 ;; the documented way out: an output name that is no source column keeps the
 ;; source column for the aggregate and the output for the arithmetic
 (at (select {w: (sum v) s: (+ w 1) r: (count v) from: t}) 'r) -- [6]
 (at (select {w: (sum v) r: (count v) s: (+ w 1) from: t}) 'r) -- [6]
 (at (select {w: (sum v) r: (count v) s: (+ w 1) from: t}) 's) -- [2101]
-;; ... also beside an output that is no aggregate and does not read the
-;; name, or a row output, a constant, filtered, empty or under by:
+;; ... also with no other output, and beside an output that is no aggregate
+;; and does not read the name, a row output, a constant, filtered, empty or
+;; under by:
+(at (select {w: (sum v) r: (count v) from: t}) 'r) -- [6]
 (at (select {w: (sum v) r: (count v) s: (+ (sum g) 1) from: t}) 'r) -- [6]
 (at (select {w: (sum v) s: (+ (sum g) 1) r: (count v) from: t}) 'r) -- [6]
 (at (select {w: (sum v) r: (count v) s: (+ (sum g) 1) from: t}) 's) -- [7]
@@ -113,8 +133,5 @@ hits -- 1
 (at (select {w: (sum v) r: (count v) s: (+ (sum g) 1) from: (take t 0)}) 'r) -- [0]
 (at (select {w: (sum v) r: (count v) s: (+ (sum g) 1) from: t by: g}) 'r) -- [2 2 2]
 (at (select {w: (sum v) r: (count v) s: (+ w 1) from: t by: g}) 's) -- [701 601 801]
-;; an aggregate of another column beside the same-name output keeps the
-;; source reading, as only aggregates are written
-(at (select {v: (sum v) r: (count v) s: (sum g) from: t}) 'r) -- [6]
 (set my 0)
 (set t 0)

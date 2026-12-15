@@ -95,49 +95,47 @@ reads that column rather than looking up `X` in the alias. As with other
 `[0Nl 22 33 0Nl]` gives `22` for `first` and `33` for `last`.
 
 Without `by:`, an aggregate whose argument is the plain, unquoted name of an
-earlier scalar aggregate output reads that output's one value, not a global
-of the same name. With `my: (sum v)`, `(count my)` is `1` and `(first my)`
-is the sum. That is also the case when `where:` keeps no rows or the source
-is empty: the sum is then `0` and `(count my)` is still `1`. The name may
-also sit inside arithmetic on that value, as in `(count (+ my 0))`.
+earlier output that is itself an aggregate giving one scalar value, such as
+`my: (sum v)`, reads that output's one value, not a global of the same name.
+With `my: (sum v)`, `(count my)` is `1` and `(first my)` is the sum. That is
+also the case when `where:` keeps no rows or the source is empty: the sum is
+then `0` and `(count my)` is still `1`. The name may also sit inside
+arithmetic on that value, as in `(count (+ my 0))`.
 
-The rule covers only an earlier output that is an aggregate giving one
-scalar value, such as `(sum v)`. An earlier output that is not an aggregate,
-such as `k: (+ a 1)`, is not covered and keeps the reading it has in any
-other output.
+This rule is limited to scalar-valued aggregates; the tested ones are
+`sum`, `count`, `min` and `avg` of a numeric column. It says nothing about an
+aggregate that can give a vector, such as `first` or `last` of a list
+column; do not rely on how a later aggregate reads such an output.
+
+An earlier output that is not an aggregate is not covered by the rule
+either. The tested examples: with `a: (sum v) k: (+ a 1)`, `(first k)` is
+`2101` and `(count k)` is `1`; with `k: (+ a [1 2 3])`, `(count k)` is `3`
+on each of the three rows.
 
 The examples above name the output `my`, which is no source column. When
-the output reuses the name of a source column, as `v: (sum v)` does, a
-second output that aggregates `v` reads the source column, unlike a second
-output of arithmetic on `v`, which reads the sum:
+the output reuses the name of a source column, as `v: (sum v)` does,
+arithmetic on `v` in a later output reads the sum:
 
 ```lisp
 (set t (table [v g] (list [300 100 200 400 500 600] [0 1 2 0 1 2])))
-(at (select {v: (sum v) r: (count v) from: t}) 'r) ; [6]
-(at (select {v: (sum v) r: (first v) from: t}) 'r) ; [300]
 (at (select {v: (sum v) r: (+ v 1) from: t}) 'r)   ; [2101]
 ```
 
-That reading is not settled. It holds only while every output of the
-select is an aggregate. Add any output that is not, written before or after
-`r: (count v)` and whether it reads `v` or not, such as `s: v`,
-`s: (+ (sum g) 1)` or `s: 7`, and `(count v)` reads the sum instead, so `r`
-changes from `[6]` to `[1]`. Do not rely on either reading in a select
-without `by:`; give the output a name that is no source column. With
-`w: (sum v)`, `(count v)` reads the source column whatever the other outputs
-are, and `(+ w 1)` reads the sum:
+What an aggregate of `v` reads in that select is not settled, and is not a
+guarantee. The current behaviour, recorded only to describe it: with
+`{v: (sum v) r: (count v) from: t}`, where every output is an aggregate,
+`r` is `[6]`, the source rows. Adding `s: v`, `s: 7` or
+`s: (+ (sum g) 1)` changes `r` to `[1]`, the sum; adding another aggregate
+such as `s: (sum g)` does not. Either reading may change. Do not rely on
+either one in a select without `by:`; give the output a name that is no
+source column. With `w: (sum v)`, `(count v)` reads the source column and
+`(+ w 1)` reads the sum, beside the other outputs tested here:
 
 ```lisp
+(at (select {w: (sum v) r: (count v) from: t}) 'r)                  ; [6]
 (at (select {w: (sum v) r: (count v) s: (+ (sum g) 1) from: t}) 'r) ; [6]
 (at (select {w: (sum v) r: (count v) s: (+ w 1) from: t}) 's)       ; [2101]
 ```
-
-Known gap: `first` or `last` of a list column gives a vector, but such an
-output is read as one value too. In `(select {a: (first l) r: (count a) from: t})`
-over a list column `l`, `(count a)` is `1` rather than the count of that
-vector, and `(select {a: (first l) r: (first a) from: t})` raises `domain`.
-The rule above does not cover this case, and the reading shown here is not
-the intended one.
 
 Only the plain, unquoted name binds this way:
 
