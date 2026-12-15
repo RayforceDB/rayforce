@@ -6152,7 +6152,8 @@ int ray_index_find_vec(ray_t* col, ray_t* nd, int64_t* out, bool* any_miss) {
 /* A heap copy of child vector `v` (same type and length). */
 static ray_t* hx_vec_copy(const ray_t* v) {
     ray_t* c = ray_vec_new(v->type, v->len > 0 ? v->len : 1);
-    if (!c || RAY_IS_ERR(c)) return NULL;
+    if (!c) return NULL;
+    if (RAY_IS_ERR(c)) { ray_error_free(c); return NULL; }
     memcpy(ray_data(c), ray_data((ray_t*)v), (size_t)v->len * (size_t)ray_elem_size(v->type));
     c->len = v->len;
     return c;

@@ -551,6 +551,7 @@ ray_t* vec_reserve_slice(ray_t* vec, int64_t cap) {
     if (vec->len) memcpy(ray_data(out), ray_data(vec), (size_t)vec->len * esz);
     out->len = vec->len;
     if (vec->type == RAY_SYM) ray_sym_vec_adopt_domain(out, vec);
+    out->attrs |= vec->attrs & RAY_ATTR_SORTED;
     out->attrs |= (vec->attrs | vec->slice_parent->attrs) & RAY_ATTR_HAS_NULLS;
     ray_release(vec);
     return out;
