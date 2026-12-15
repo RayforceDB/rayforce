@@ -45,7 +45,9 @@
 
 static uint32_t epoll_selector_events(ray_selector_t* sel)
 {
-    uint32_t events = EPOLLIN | EPOLLRDHUP;
+    /* A paused selector keeps EPOLLRDHUP (and the implicit EPOLLHUP/ERR):
+     * the peer going still ends it while nothing of its input is read. */
+    uint32_t events = (sel && sel->rx_paused) ? EPOLLRDHUP : (EPOLLIN | EPOLLRDHUP);
     /* An upgraded connection's socket is always writable and carries
      * nothing: waiting on EPOLLOUT for its queue would spin the loop while
      * the ring is full.  Its transport announces room on event_fd. */
@@ -168,6 +170,13 @@ void ray_poll_tx_cancel(ray_poll_t* poll, ray_selector_t* sel)
     epoll_selector_mod(poll, sel);
 }
 
+void ray_poll_rx_pause(ray_poll_t* poll, ray_selector_t* sel, bool paused)
+{
+    if (!sel || sel->rx_paused == paused) return;
+    sel->rx_paused = paused;
+    epoll_selector_mod(poll, sel);
+}
+
 void ray_poll_deregister(ray_poll_t* poll, int64_t id)
 {
     ray_selector_t* sel = ray_poll_close_begin(poll, id);
@@ -210,8 +219,9 @@ static bool xport_serve(ray_poll_t* poll)
             if (ray_poll_serve_tx(poll, (int64_t)i) < 0) continue;
         }
         /* Still reading the socket: what landed waits for the peer's last
-         * TCP frame, and the socket's own events serve that. */
-        if (!sel->rx_on_sock && x->ops->pending(x)) {
+         * TCP frame, and the socket's own events serve that.  Paused
+         * (ray_poll_rx_pause): it waits in the ring until resumed. */
+        if (!sel->rx_on_sock && !sel->rx_paused && x->ops->pending(x)) {
             served = true;
             ray_poll_serve_rx(poll, (int64_t)i);
         }
@@ -225,7 +235,7 @@ static bool xport_news(ray_poll_t* poll)
         ray_selector_t* sel = poll->sels[i];
         if (!sel || !sel->xport) continue;
         ray_xport_t* x = sel->xport;
-        if ((!sel->rx_on_sock && x->ops->pending(x)) || (sel->tx.buf && x->ops->room(x)))
+        if ((!sel->rx_on_sock && !sel->rx_paused && x->ops->pending(x)) || (sel->tx.buf && x->ops->room(x)))
             return true;
     }
     return false;
@@ -264,7 +274,7 @@ static int xport_pass(ray_poll_t* poll)
         if (!sel || !sel->xport) continue;
         ray_xport_t* x = sel->xport;
         bool want_room = sel->tx.buf != NULL;
-        if (!x->ops->prepare_sleep(x, !sel->rx_on_sock, want_room)) news = true;
+        if (!x->ops->prepare_sleep(x, !sel->rx_on_sock && !sel->rx_paused, want_room)) news = true;
         if (want_room && !x->fd_tells_room) queued = true;
     }
     if (news) { xport_woke(poll); return 0; }

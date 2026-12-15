@@ -90,6 +90,18 @@ void ray_poll_tx_cancel(ray_poll_t* poll, ray_selector_t* sel)
     kqueue_set_write(poll, sel, EV_DELETE);
 }
 
+/* The read filter is disabled, not deleted, while paused: no EV_EOF is
+ * reported meanwhile, so a peer that goes is noticed on resume. */
+void ray_poll_rx_pause(ray_poll_t* poll, ray_selector_t* sel, bool paused)
+{
+    if (!poll || !sel || sel->rx_paused == paused) return;
+    sel->rx_paused = paused;
+    struct kevent kev;
+    EV_SET(&kev, (uintptr_t)sel->fd, EVFILT_READ, paused ? EV_DISABLE : EV_ENABLE, 0, 0,
+           (void*)(uintptr_t)sel->id);
+    kevent((int)poll->fd, &kev, 1, NULL, 0, NULL);
+}
+
 int64_t ray_poll_register(ray_poll_t* poll, ray_poll_reg_t* reg)
 {
     if (!poll || !reg) return -1;

@@ -182,6 +182,11 @@ struct ray_selector {
     bool             peer_gone;        /* a write on its socket found the peer gone: the loop gets the hangup */
     bool             by_us;            /* closed by this side's own choice, not over what the peer did */
     bool             rx_cut;           /* its last turn ended before its input did */
+    /* Reads stopped by its owner (core/ipc.c: a deferred sync reply is
+     * outstanding): the loop asks for none of its input until resumed, and
+     * the rx pump reads nothing.  A hangup is still reported where the
+     * backend can (epoll, WSAPoll); kqueue learns of it on resume. */
+    bool             rx_paused;
     uint64_t         round;            /* poll->round when it was registered */
     uint64_t         serial;           /* this selector's alone, 1.. : its id and its memory are used again */
     uint64_t         xport_serial;     /* of the selector at xport_id */
@@ -283,6 +288,9 @@ void              ray_poll_frame_release(ray_poll_frame_t* f);
 ray_poll_buf_t*   ray_poll_buf_from_frame(ray_poll_frame_t* f); /* node holding a new ref */
 void            ray_poll_tx_request(ray_poll_t* poll, ray_selector_t* sel);
 void            ray_poll_tx_cancel(ray_poll_t* poll, ray_selector_t* sel);
+/* Stop (paused) or resume reading the selector: sets `rx_paused` and
+ * tells the backend.  Bytes the peer sends meanwhile wait in its socket. */
+void            ray_poll_rx_pause(ray_poll_t* poll, ray_selector_t* sel, bool paused);
 int             ray_poll_tx_flush(ray_poll_t* poll, ray_selector_t* sel);
 /* Unlink and free the head of the transmit queue (which must not be
  * empty); whatever of it was not written leaves the queue's totals with it. */

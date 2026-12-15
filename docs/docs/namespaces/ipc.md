@@ -6,7 +6,7 @@ Connect to a Rayforce server (`./rayforce -p <port>`) and exchange messages. A c
     A handle is a handle, whichever side of the wire you are on: the `i64` returned by `.ipc.open` and the `h` a server-side hook receives (or reads via `.ipc.handle`) name connections in the same namespace, and `.ipc.send`, `.ipc.post`, and `.ipc.close` accept either. A server can therefore push messages back through the handle its hooks were given — from inside the hook or any time later. Handles are only meaningful inside the process that owns the connection; they are not stable identifiers across processes or reconnects.
 
 !!! note "Restricted under `-U`"
-    `.ipc.open`, `.ipc.close`, `.ipc.send`, and `.ipc.post` are `RAY_FN_RESTRICTED` — IPC chaining is blocked on a `-U` server (a peer cannot dial outward to a third server). `.ipc.handle` and `.ipc.handles` are always available: hooks read the current connection ID, and a client of a `-U` server can list its connections.
+    `.ipc.open`, `.ipc.close`, `.ipc.send`, and `.ipc.post` are `RAY_FN_RESTRICTED` — IPC chaining is blocked on a `-U` server (a peer cannot dial outward to a third server). `.ipc.defer`, `.ipc.reply`, and `.ipc.reply.err` are restricted too: a deferred reply speaks for the server on another client's connection. `.ipc.handle`, `.ipc.handles` and `.ipc.deferred` are always available: hooks read the current connection ID, a client of a `-U` server can list its connections, and it can count its deferred requests.
 
 ## Reference
 
@@ -19,6 +19,10 @@ Connect to a Rayforce server (`./rayforce -p <port>`) and exchange messages. A c
 | [`.ipc.handle`](#ipc-handle) | variadic | — | Current connection handle inside any `.ipc.on.*` hook, `-1` outside |
 | [`.ipc.handles`](#ipc-handles) | variadic | — | Every open IPC connection of this process as a table, one row per connection in handle order: the columns of `(.ipc.handle h)` and `opened`, when it was accepted or opened. Allowed under `-U` |
 | [`.ipc.transport`](#ipc-transport) | variadic | restricted | Read or set the transport policy, `'auto`, `'tcp`, `'shm` or `'rdma`: what this process offers as a server and asks for as a client |
+| [`.ipc.defer`](#deferred-sync-replies) | variadic | restricted | Inside `.ipc.on.sync`, defer the reply to the sync request being handled: returns its token, the hook's value is not sent, and reads on its connection pause until `.ipc.reply` or `.ipc.reply.err` answers the token, or a `limit` error is sent at the timeout (default 30000 ms, at most 86400000) |
+| [`.ipc.reply`](#deferred-sync-replies) | binary | restricted | Send `value` as the reply to the deferred sync request `token` names, and resume reading its connection; returns `true` |
+| [`.ipc.reply.err`](#deferred-sync-replies) | binary | restricted | Answer the deferred sync request `token` names with an error carrying `message`, and resume reading its connection; returns `true` |
+| [`.ipc.deferred`](#deferred-sync-replies) | variadic | — | How many deferred sync requests are outstanding in this process. Allowed under `-U` |
 
 ## `.ipc.open` { #ipc-open }
 
@@ -213,6 +217,42 @@ A connection that has already moved keeps its transport when the policy changes.
 (.ipc.transport 'tcp)    ;; => tcp — from now on nothing moves off TCP
 (.ipc.transport 'bogus)  ;; domain error
 ```
+
+## Deferred sync replies { #deferred-sync-replies }
+
+A `.ipc.on.sync` hook can answer a sync request after it returns. Inside the hook, `(.ipc.defer [timeout-ms])` defers the request being handled and returns its token, an `i64`. The hook's value is then not sent, and reads on that connection pause: the client's next frame waits in its socket until the reply goes out. The server keeps serving every other connection, its timers and its async messages meanwhile. Nothing runs in the background and no loop is nested. The reply is sent by whatever code calls `.ipc.reply`: another connection's request, a timer, and so on.
+
+```lisp
+(set .ipc.on.sync (fn [m]
+  (if (== m "slow")
+      (do (set tok (.ipc.defer 5000)) 0)   ;; the 0 is not sent
+      (eval (parse m)))))
+;; later, on another connection's request:
+(.ipc.reply tok 42)             ;; => true; the slow client's send returns 42
+(.ipc.reply.err tok "not now")  ;; or an error: the client gets domain, "not now"
+```
+
+A deferred request ends once, in the first of these ways:
+
+| Ends with | The client receives |
+|---|---|
+| `(.ipc.reply token value)` | `value` |
+| `(.ipc.reply.err token message)` | an error, code `domain`, carrying `message` |
+| the timeout (default 30000 ms; 1 to 86400000) | an error, code `limit` |
+| the hook raising an error after `.ipc.defer` | that error |
+| the connection closing | nothing is sent; the close hook fires as usual |
+
+Each of the first four unlinks the deferral, deletes its timer, and resumes reads on the connection. A token is unique to the process and never reused: once it has ended, `.ipc.reply` and `.ipc.reply.err` refuse it with a `domain` error. `(.ipc.deferred)` is how many requests are outstanding.
+
+Limits:
+
+- `.ipc.defer` works only inside `.ipc.on.sync` while it handles a sync request, and only once per request. Outside that it raises a `domain` error. A second `.ipc.defer` in the same request raises one too, which the hook then sends as its error.
+- One deferred request per connection: the connection reads nothing else until it is answered. A client that pipelines requests waits for the first reply before the second is read.
+- The reply is an ordinary `RAY_IPC_MSG_RESP` frame. Nothing changes on the wire, for the client or for a non-Rayforce peer.
+- The reply is written with the same blocking write a synchronous reply uses. A client that does not read its socket can hold the loop there, as it can for any reply today.
+- A cancel the client sent while its request waited is delivered as that request's reply, an error with code `cancel`, so it does not cancel the client's next request.
+- `.ipc.defer`, `.ipc.reply` and `.ipc.reply.err` are restricted: a `-U` server refuses them to a restricted peer. `.ipc.deferred` is allowed.
+- Not covered: a non-blocking outbound request (`.ipc.send` on a deadline still blocks the caller), and fan-out to several upstreams. The deferred reply lets one server hold a slow request while it serves others; it does not make outbound sends asynchronous.
 
 ## Server-side connection hooks
 

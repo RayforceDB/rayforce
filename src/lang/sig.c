@@ -701,6 +701,14 @@ static const ray_sig_entry_t own_sigs[] = {
     /* docs: ; a frame that would exceed a connection's limit is refused and a multicast subscriber is dropped and closed */
     {".ipc.transport", "(.ipc.transport [<policy: sym, 'auto, 'tcp, 'shm or 'rdma>])",
      "Read or set the transport policy, `'auto`, `'tcp`, `'shm` or `'rdma`: what this process offers as a server and asks for as a client"},
+    {".ipc.defer", "(.ipc.defer [<timeout-ms: int>])",
+     "Inside `.ipc.on.sync`, defer the reply to the sync request being handled: returns its token, the hook's value is not sent, and reads on its connection pause until `.ipc.reply` or `.ipc.reply.err` answers the token, or a `limit` error is sent at the timeout (default 30000 ms, at most 86400000)"},
+    {".ipc.reply", "(.ipc.reply <token: i64> <value>)",
+     "Send `value` as the reply to the deferred sync request `token` names, and resume reading its connection; returns `true`"},
+    {".ipc.reply.err", "(.ipc.reply.err <token: i64> <message: str>)",
+     "Answer the deferred sync request `token` names with an error carrying `message`, and resume reading its connection; returns `true`"},
+    {".ipc.deferred", "(.ipc.deferred)",
+     "How many deferred sync requests are outstanding in this process. Allowed under `-U`"},
     {".mc.sub", "(.mc.sub <topic: sym or str> [<filter: null>])",
      "Subscribe the calling connection to a multicast topic (symbol or string); the filter argument must be null. Returns the sequence number the next publication will carry"},
     /* docs: . A non-null filter raises `nyi`. See [Multicast topics](../storage/ipc.md#multicast) */
