@@ -1272,8 +1272,11 @@ bool ray_poll_auth_restricted(const ray_poll_t* poll);
  * or -1 with errno set (EINVAL for a host that is not an address). */
 int64_t ray_ipc_listen_at(ray_poll_t* poll, const char* host, uint16_t port);
 /* The port the listener id is bound to (from getsockname), or -1 when id is
- * not a TCP listener of poll: this one, or one an embedder registered for
- * its own wire protocol. */
+ * not a TCP listener of poll.  A listener here is one ray_ipc_listen_at
+ * opened (as -p and .sys.listen do): that call marks the selector it
+ * registers.  This header has no call that registers a socket of an
+ * embedder's own wire protocol as a listener; a selector registered
+ * through internal headers counts only if it carries that same mark. */
 int  ray_poll_listener_port(ray_poll_t* poll, int64_t id);
 /* Stop listening: the listener id is closed and its port is free again.
  * The connections it accepted stay open; connections the kernel had queued
@@ -1286,8 +1289,10 @@ void ray_poll_listener_close(ray_poll_t* poll, int64_t id);
  *
  * One poll can serve, say, a read-only port with one password and a
  * read-write port with another.  A listener here is what
- * ray_poll_listener_port answers for: one ray_ipc_listen_at opened, or one
- * an embedder registered for its own wire protocol.
+ * ray_poll_listener_port answers for: one ray_ipc_listen_at opened.  A
+ * socket an embedder registers for its own wire protocol is not one unless
+ * it carries the listener mark ray_ipc_listen_at sets, which this header
+ * gives no way to set.
  *
  * A listener with no setting of its own uses the poll's (ray_poll_auth_set,
  * ray_poll_set_restricted), as before.  Outbound connections
