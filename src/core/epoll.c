@@ -45,9 +45,13 @@
 
 static uint32_t epoll_selector_events(ray_selector_t* sel)
 {
-    /* A paused selector keeps EPOLLRDHUP (and the implicit EPOLLHUP/ERR):
-     * the peer going still ends it while nothing of its input is read. */
-    uint32_t events = (sel && sel->rx_paused) ? EPOLLRDHUP : (EPOLLIN | EPOLLRDHUP);
+    /* A paused selector (a deferred sync reply is outstanding) watches no
+     * input.  EPOLLRDHUP is level-triggered: kept, a peer that half-closes
+     * after its request (SHUT_WR) would end the connection before the reply
+     * went out.  Resets and socket errors still arrive as EPOLLERR/EPOLLHUP,
+     * which epoll reports whatever was asked for; a clean disconnect is seen
+     * when the reply is sent or the deadline passes. */
+    uint32_t events = (sel && sel->rx_paused) ? 0 : (EPOLLIN | EPOLLRDHUP);
     /* An upgraded connection's socket is always writable and carries
      * nothing: waiting on EPOLLOUT for its queue would spin the loop while
      * the ring is full.  Its transport announces room on event_fd. */
@@ -393,6 +397,12 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
             if (events[i].events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
                 /* Re-check: selector may have been freed by data_fn */
                 sel = ray_poll_event_sel(poll, eid);
+                /* A half-close reported in this wakeup, for a request that
+                 * paused the selector meanwhile (its reply is deferred),
+                 * ends nothing: the peer may still read the reply.  A
+                 * reset or error does (EPOLLERR/EPOLLHUP). */
+                if (ray_poll_hangup_spared(sel, (events[i].events & (EPOLLERR | EPOLLHUP)) != 0))
+                    sel = NULL;
                 if (sel) {
                     if (sel->error_fn)
                         sel->error_fn(poll, sel);

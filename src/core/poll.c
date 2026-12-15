@@ -143,6 +143,11 @@ ray_selector_t* ray_poll_still(ray_poll_t* poll, int64_t id, uint64_t serial)
     return sel && sel->serial == serial ? sel : NULL;
 }
 
+bool ray_poll_hangup_spared(const ray_selector_t* sel, bool fault)
+{
+    return sel && sel->rx_paused && !fault;
+}
+
 uint64_t ray_poll_next_serial(void)
 {
     static _Atomic uint64_t last;

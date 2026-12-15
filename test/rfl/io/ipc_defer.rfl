@@ -91,10 +91,15 @@
 ;; the timed-out token is gone too
 (try (.ipc.send dfr_h "(.ipc.reply dfr_tok 2)") (fn [e] (get e 'code))) -- 'domain
 
-;; ── the connection closes while the request waits: nothing is sent ──
+;; ── the client is gone while the request waits (a clean disconnect): it is
+;; not noticed while the request is deferred; the deferral ends when the
+;; reply goes out, which then goes nowhere, and the token is spent ──
 (.sys.exec "DFR_MSG=slow DFR_OUT=/tmp/rftest_defer/o4 DFR_OUT2=/tmp/rftest_defer/o4b ./rayforce -f /tmp/rftest_defer/client.rfl >/dev/null 2>&1 & echo $! > /tmp/rftest_defer/pid4")
 (dfr_until 1) -- 1
 (.sys.exec "kill -9 $(cat /tmp/rftest_defer/pid4) 2>/dev/null; true")
+(.sys.exec "sleep 0.5") -- 0
+(.ipc.send dfr_h "(.ipc.deferred)") -- 1
+(.ipc.send dfr_h "(.ipc.reply dfr_tok 7)") -- true
 (dfr_until 0) -- 0
 (try (.ipc.send dfr_h "(.ipc.reply dfr_tok 7)") (fn [e] (get e 'code))) -- 'domain
 
