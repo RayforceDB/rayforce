@@ -3046,6 +3046,14 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
                              const char* user, const char* password,
                              const ray_ipc_open_opts_t* opts)
 {
+    /* Public since #2602: NULL takes the defaults, and a transport that is
+     * none of RAY_IPC_XPORT_* is refused before any socket, not read as a
+     * policy (our_caps and client_upgrade know only those four). */
+    static const ray_ipc_open_opts_t dflt = RAY_IPC_OPEN_OPTS_DEFAULT;
+    if (!opts) opts = &dflt;
+    if (opts->transport < RAY_IPC_XPORT_AUTO || opts->transport > RAY_IPC_XPORT_RDMA)
+        return RAY_IPC_ERR_TRANSPORT;
+
     int    timeout_ms         = opts->timeout_ms;
     size_t compress_threshold = opts->compress_threshold;
     int    keepalive_ms       = opts->keepalive_ms;

@@ -3217,6 +3217,69 @@ static test_result_t test_ipc_keepalive_sockopts(void) {
     ray_test_server_stop(&srv);
     PASS();
 }
+
+/* The public connect (#2602): ray_ipc_connect_with with
+ * RAY_IPC_OPEN_OPTS_DEFAULT, or NULL, is ray_ipc_connect; a keepalive_ms
+ * in the struct lands on the socket as through .ipc.open's `keepalive`. */
+static test_result_t test_ipc_connect_with_keepalive(void) {
+    ray_test_server_t srv;
+    RAY_TEST_SERVER_START(srv);
+    ray_poll_t* poll = ray_ipc_active_poll();
+
+    /* NULL: the defaults — keepalive at 60s, no user timeout, and the
+     * loopback compression default. */
+    int64_t h = ray_ipc_connect_with("127.0.0.1", srv.port, NULL, NULL, NULL);
+    TEST_ASSERT((h) >= (0), "NULL opts connect");
+    int fd = (int)ray_poll_get(poll, h)->fd;
+    TEST_ASSERT_EQ_I(sockopt_int(fd, SOL_SOCKET, SO_KEEPALIVE), 1);
+    TEST_ASSERT_EQ_I(sockopt_int(fd, IPPROTO_TCP, TCP_KEEPIDLE), 30);
+    TEST_ASSERT_EQ_I(sockopt_int(fd, IPPROTO_TCP, TCP_USER_TIMEOUT), 0);
+    TEST_ASSERT_EQ_U(ray_ipc_handle_threshold(h), RAY_IPC_COMPRESS_NEVER);
+    ray_ipc_close(h);
+
+    /* A budget, and a forced compression threshold, on a TCP-only link. */
+    ray_ipc_open_opts_t o = RAY_IPC_OPEN_OPTS_DEFAULT;
+    o.keepalive_ms       = 12000;
+    o.compress_threshold = 0;
+    o.transport          = RAY_IPC_XPORT_TCP;
+    h = ray_ipc_connect_with("127.0.0.1", srv.port, NULL, NULL, &o);
+    TEST_ASSERT((h) >= (0), "budget connect");
+    fd = (int)ray_poll_get(poll, h)->fd;
+    TEST_ASSERT_EQ_I(sockopt_int(fd, SOL_SOCKET, SO_KEEPALIVE), 1);
+    TEST_ASSERT_EQ_I(sockopt_int(fd, IPPROTO_TCP, TCP_KEEPIDLE), 6);
+    TEST_ASSERT_EQ_I(sockopt_int(fd, IPPROTO_TCP, TCP_KEEPINTVL), 2);
+    TEST_ASSERT_EQ_I(sockopt_int(fd, IPPROTO_TCP, TCP_KEEPCNT), 3);
+    TEST_ASSERT_EQ_I(sockopt_int(fd, IPPROTO_TCP, TCP_USER_TIMEOUT), 12000);
+    TEST_ASSERT_EQ_U(ray_ipc_handle_threshold(h), 0);
+    ray_t* msg = ray_str("(+ 1 2)", 7);
+    ray_t* r = ray_ipc_send(h, msg);
+    ray_release(msg);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->i64, 3);
+    ray_release(r);
+    ray_ipc_close(h);
+
+    /* Off. */
+    o = (ray_ipc_open_opts_t)RAY_IPC_OPEN_OPTS_DEFAULT;
+    o.keepalive_ms = RAY_IPC_KEEPALIVE_OFF;
+    h = ray_ipc_connect_with("127.0.0.1", srv.port, NULL, NULL, &o);
+    TEST_ASSERT((h) >= (0), "off connect");
+    fd = (int)ray_poll_get(poll, h)->fd;
+    TEST_ASSERT_EQ_I(sockopt_int(fd, SOL_SOCKET, SO_KEEPALIVE), 0);
+    ray_ipc_close(h);
+
+    /* A transport that is none of RAY_IPC_XPORT_*: refused up front. */
+    o = (ray_ipc_open_opts_t)RAY_IPC_OPEN_OPTS_DEFAULT;
+    o.transport = 7;
+    TEST_ASSERT_EQ_I(ray_ipc_connect_with("127.0.0.1", srv.port, NULL, NULL, &o),
+                     RAY_IPC_ERR_TRANSPORT);
+    o.transport = -1;
+    TEST_ASSERT_EQ_I(ray_ipc_connect_with("127.0.0.1", srv.port, NULL, NULL, &o),
+                     RAY_IPC_ERR_TRANSPORT);
+
+    ray_test_server_stop(&srv);
+    PASS();
+}
 #endif
 
 /* ---- keepalive range (#2587) ------------------------------------------
@@ -6970,6 +7033,7 @@ const test_entry_t ipc_entries[] = {
     { "ipc/open_opts/keepalive_parse",     test_ipc_open_opts_keepalive_parse,      ipc_setup, ipc_teardown },
 #if defined(__linux__)
     { "ipc/keepalive_sockopts",            test_ipc_keepalive_sockopts,             ipc_setup, ipc_teardown },
+    { "ipc/connect_with_keepalive",        test_ipc_connect_with_keepalive,         ipc_setup, ipc_teardown },
 #endif
 #ifndef RAY_OS_WINDOWS
     { "ipc/keepalive_range",               test_ipc_keepalive_range,                NULL,      NULL },
