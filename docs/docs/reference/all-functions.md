@@ -317,7 +317,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.ipc.arrived` | When the IPC request being served arrived, as a timestamp (the kernel's receive time of its final byte, with `.ipc.rxtime` on); null outside a request or when not known |
 | `.ipc.auto_journal_eval` | `true` while evaluating inside an auto-journaled IPC request (the request itself is the journal entry and `.log.write` refuses), `false` otherwise |
 | `.ipc.defer` | Inside `.ipc.on.sync`, defer the reply to the sync request being handled: returns its token, the hook's value is not sent, and reads on its connection pause until `.ipc.reply` or `.ipc.reply.err` answers the token, or a `limit` error is sent at the timeout (default 30000 ms, at most 86400000) |
-| `.ipc.deferred` | How many deferred sync requests are outstanding in this process. Allowed under `-U` |
+| `.ipc.deferred` | How many deferred sync requests are outstanding on the calling thread (its poll loop). Allowed under `-U` |
 | `.ipc.handle` | Current connection handle inside any `.ipc.on.*` hook, `-1` outside |
 | `.ipc.handles` | Every open IPC connection of this process as a table, one row per connection in handle order: the columns of `(.ipc.handle h)` and `opened`, when it was accepted or opened. Allowed under `-U` |
 | `.ipc.open` | Open a connection to host:port (optional connect timeout in ms, or an options dict with `timeout`, `compress`, `keepalive`, `transport`), returns handle |
@@ -1225,7 +1225,7 @@ IPC for connecting to remote Rayforce instances. Uses binary serialization on th
 | `.ipc.defer` | variadic | restricted | Inside `.ipc.on.sync`, defer the reply to the sync request being handled: returns its token, the hook's value is not sent, and reads on its connection pause until `.ipc.reply` or `.ipc.reply.err` answers the token, or a `limit` error is sent at the timeout (default 30000 ms, at most 86400000) | `(set .ipc.on.sync (fn [m] (if (== m "slow") (do (set tok (.ipc.defer 5000)) 0) (eval (parse m)))))` |
 | `.ipc.reply` | binary | restricted | Send `value` as the reply to the deferred sync request `token` names, and resume reading its connection; returns `true` | `(.ipc.reply tok 42)` |
 | `.ipc.reply.err` | binary | restricted | Answer the deferred sync request `token` names with an error carrying `message`, and resume reading its connection; returns `true` | `(.ipc.reply.err tok "not ready")` |
-| `.ipc.deferred` | variadic | — | How many deferred sync requests are outstanding in this process. Allowed under `-U` | `(.ipc.deferred)` |
+| `.ipc.deferred` | variadic | — | How many deferred sync requests are outstanding on the calling thread (its poll loop). Allowed under `-U` | `(.ipc.deferred)` |
 | `.ipc.rxtime` | variadic | restricted | Read or set receive timing (Linux, plain TCP, off by default): inbound requests carry the kernel's receive time of their final byte, read by `.ipc.arrived` and `.sys.querylog.timing`; returns the setting in force | `(.ipc.rxtime 1)` |
 | `.ipc.arrived` | variadic | — | When the IPC request being served arrived, as a timestamp (the kernel's receive time of its final byte, with `.ipc.rxtime` on); null outside a request or when not known | `(.ipc.arrived)` |
 | `.mc.sub` | variadic | — | Subscribe the calling connection to a multicast topic (symbol or string); the filter argument must be null. Returns the sequence number the next publication will carry. A non-null filter raises `nyi`. See [Multicast topics](../storage/ipc.md#multicast) | `(.ipc.send h (list '.mc.sub "depth" null))` |
