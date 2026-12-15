@@ -2361,6 +2361,37 @@ bool ray_splay_has_schema(const char* dir) {
     }
 }
 
+ray_err_t ray_splay_probe_schema(const char* dir, bool* has) {
+    char resolved[1024], schema[1100];
+    *has = false;
+    int64_t t0 = ray_profile_now_ns();
+    for (int attempt = 1;; attempt++) {
+        bool active;
+        ray_err_t err = splay_current_dir(dir, resolved, sizeof(resolved), &active);
+        if (err != RAY_OK) return err;   /* an unreadable or broken .current */
+        if (!active) {
+            int n = snprintf(resolved, sizeof(resolved), "%s", dir);
+            if (n < 0 || (size_t)n >= sizeof(resolved)) return RAY_ERR_RANGE;
+        }
+        int n = snprintf(schema, sizeof(schema), "%s/.d", resolved);
+        if (n < 0 || (size_t)n >= sizeof(schema)) return RAY_ERR_RANGE;
+        struct stat st;
+        if (stat(schema, &st) == 0) {
+            if (!S_ISREG(st.st_mode)) return RAY_ERR_CORRUPT;
+            *has = true;
+            return RAY_OK;
+        }
+        int e = errno;
+        int why = splay_retry(dir, resolved, attempt, t0);
+        if (why == 1) continue;                 /* a publish replaced it: again */
+        if (why < 0) return why == -1 ? RAY_ERR_CANCEL : RAY_ERR_IO;
+        /* a directory with neither a manifest nor a schema is not a table; a
+         * manifest naming a generation without one is a broken table */
+        if (e != ENOENT) return RAY_ERR_IO;
+        return active ? RAY_ERR_CORRUPT : RAY_OK;
+    }
+}
+
 ray_t* ray_splay_load(const char* dir, const char* sym_path) {
     return splay_load_impl(dir, sym_path, false);
 }

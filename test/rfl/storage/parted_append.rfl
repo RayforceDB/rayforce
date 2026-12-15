@@ -138,4 +138,39 @@
 (.db.parted.append "/tmp/rf_parted_append/s2" 't (as 'SYM "2024.01.01") (table [v] (list [3]))) !- type
 (.sys.exec "[ ! -e /tmp/rf_parted_append/s2 ]") -- 0
 
+;; Long names: every path an append writes is at most 1023 bytes, checked
+;; before anything is written; a path too long is refused, never truncated.
+;; A table name of one directory entry (255 bytes) is taken.
+(set T255 (as 'SYM (take "t" 255)))
+(set R6 "/tmp/rf_parted_append/long")
+(.db.parted.append R6 T255 2024.01.15 (table [v] (list [1])))
+(.db.parted.append R6 T255 2024.01.16 (table [v] (list [2])))
+(get (.db.parted.get R6 T255) 'v) -- [1 2]
+(.db.parted.append R6 (as 'SYM (take "t" 256)) 2024.01.16 (table [v] (list [3]))) !- domain
+;; A root of 750 bytes (padded to it, whatever the temporary directory):
+;; the table's path in its partition fits (1017 bytes), the staged one
+;; (in the root's dot directory, named by the pid) does not.  A fresh
+;; root is refused and not made; nothing is left behind.
+(set P (format "/tmp/rf_parted_append/%/%" (take "a" 240) (take "b" 240)))
+(set L (format "%/%" P (take "c" (- 750 (+ (count P) 4)))))
+(.sys.exec (format "mkdir -p %" L)) -- 0
+(set R7 (format "%/db" L))
+(count R7) -- 750
+(.db.parted.append R7 T255 2024.01.15 (table [v] (list [1]))) !- domain
+(.sys.exec (format "[ -z \"$(ls -A %)\" ]" L)) -- 0
+;; a root that holds partitions: refused the same way, and nothing changes
+(.db.parted.append R7 't 2024.01.15 (table [v] (list [1])))
+(.sys.exec (format "ls -laR %/ | grep -v '^total' | grep -v ' \\.\\.\\?$' | awk '{print $NF, $5}' > %/../before" R7 R7)) -- 0
+;; a new table (an empty copy in each earlier partition), into the last
+;; partition and into a later one
+(.db.parted.append R7 (as 'SYM (take "u" 255)) 2024.01.15 (table [v] (list [2]))) !- domain
+(.db.parted.append R7 (as 'SYM (take "u" 255)) 2024.01.16 (table [v] (list [2]))) !- domain
+(.sys.exec (format "ls -laR %/ | grep -v '^total' | grep -v ' \\.\\.\\?$' | awk '{print $NF, $5}' | diff - %/../before" R7 R7)) -- 0
+;; short names still go through the staging directory of a deep root, and
+;; the last partition holding the table grows in place
+(.db.parted.append R7 't 2024.01.16 (table [v] (list [2])))
+(.db.parted.append R7 't 2024.01.16 (table [v] (list [3])))
+(get (.db.parted.get R7 't) 'v) -- [1 2 3]
+(.sys.exec (format "[ -z \"$(ls -A % | grep parted-append)\" ]" R7)) -- 0
+
 (.sys.exec "rm -rf /tmp/rf_parted_append") -- 0

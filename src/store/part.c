@@ -55,6 +55,7 @@
 #include <sys/stat.h>
 #include <unistd.h>      /* getpid: the staging directory of an append */
 #include <stdatomic.h>
+#include <stdarg.h>
 
 /* Validate YYYY.MM.DD format: exactly 10 chars, dots at pos 4/7, and a real
  * calendar date.  A blanket day 01-31 check let calendar-impossible names like
@@ -223,13 +224,25 @@ static int int_name_cmp(const void* a, const void* b) {
  * table first added in partition 12 was invisible to .db.parted.tables.
  * The symfile (".sym") and its lock are dotfiles, and partition names are
  * digit/dot-only, so neither is ever picked up here.
+ * A readdir that fails part way ends the listing as its end would for a
+ * reader, which mounts what it could list; `strict` (an append, which must
+ * not take a cut-short listing for the root's partitions) makes it an "io"
+ * error instead.
  * Returns NULL on success (count may be 0: an empty or non-parted root),
  * else the error object to hand back to the caller.
  * Caller must free each entry with ray_sys_free and the array itself.
  * -------------------------------------------------------------------------- */
 
+/* test hook: ray_parted_test_fault (part.h), a mask of RAY_PA_FAULT_* */
+static _Atomic unsigned g_pa_fault;
+
+void ray_parted_test_fault(unsigned mask) { atomic_store(&g_pa_fault, mask); }
+
+static bool pa_fault(unsigned bit) { return (atomic_load(&g_pa_fault) & bit) != 0; }
+
 static ray_t* collect_part_dirs(const char* db_root, char*** out_dirs,
-                                int64_t* out_count, uint8_t* out_mc_type) {
+                                int64_t* out_count, uint8_t* out_mc_type,
+                                bool strict) {
     if (out_mc_type) *out_mc_type = RAY_MC_SYM;
     DIR* d = opendir(db_root);
     if (!d)
@@ -241,7 +254,14 @@ static ray_t* collect_part_dirs(const char* db_root, char*** out_dirs,
     ray_err_t err = RAY_OK;
 
     struct dirent* ent;
-    while ((ent = readdir(d)) != NULL) {
+    for (;;) {
+        errno = 0;
+        ent = readdir(d);
+        if (strict && ent && pa_fault(RAY_PA_FAULT_ROOT_LIST)) { ent = NULL; errno = EIO; }
+        if (!ent) {
+            if (strict && errno != 0) err = RAY_ERR_IO;   /* a listing cut short */
+            break;
+        }
         if (ent->d_name[0] == '.') continue;
 
         /* Partition directory name format validation is intentionally loose:
@@ -876,7 +896,7 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
     char** part_dirs = NULL;
     int64_t part_count = 0;
     uint8_t mc_type = RAY_MC_SYM;
-    ray_t* collect_err = collect_part_dirs(db_root, &part_dirs, &part_count, &mc_type);
+    ray_t* collect_err = collect_part_dirs(db_root, &part_dirs, &part_count, &mc_type, false);
     if (collect_err) {
         if (trace)
             fprintf(stderr, "parted.get: collect dirs failed err=%s\n",
@@ -1179,9 +1199,38 @@ fail_dirs:
  * a `.d` schema) of ONE partition directory `pdir`, as a sorted array of
  * malloc'd names.  Caller frees each name and the array.  Returns RAY_OK
  * (count may be 0), RAY_ERR_IO if pdir can't be opened, or RAY_ERR_OOM.
+ * An entry that is not a readable table is skipped, unless `strict`, for a
+ * caller (an append) that must see every sibling: then only an entry that is
+ * not a directory, or a directory with neither a manifest nor a schema (see
+ * ray_splay_probe_schema), is skipped; a path that does not fit is
+ * RAY_ERR_RANGE, and an entry it cannot classify, or a failed listing, is
+ * that error.
  * -------------------------------------------------------------------------- */
+static _Atomic bool g_fail_list;   /* test hook: ray_parted_test_fail_list */
+
+void ray_parted_test_fail_list(bool on) { atomic_store(&g_fail_list, on); }
+
+/* strict: is pdir's entry `tdir` a table?  RAY_OK with *has, or the error */
+static ray_err_t strict_table_entry(const char* tdir, bool* has) {
+    *has = false;
+    struct stat st;
+    if (stat(tdir, &st) != 0) {
+        int e = errno;
+#ifndef RAY_OS_WINDOWS
+        struct stat lst;
+        /* removed since it was listed: gone, not unreadable */
+        if (e == ENOENT && lstat(tdir, &lst) != 0 && errno == ENOENT) return RAY_OK;
+#else
+        if (e == ENOENT) return RAY_OK;
+#endif
+        return RAY_ERR_IO;                     /* e.g. a dangling link */
+    }
+    if (!S_ISDIR(st.st_mode)) return RAY_OK;  /* a file: not a table */
+    return ray_splay_probe_schema(tdir, has);
+}
+
 static ray_err_t collect_table_dirs(const char* pdir, char*** out_names,
-                                    int64_t* out_count) {
+                                    int64_t* out_count, bool strict) {
     *out_names = NULL;
     *out_count = 0;
     DIR* d = opendir(pdir);
@@ -1191,12 +1240,29 @@ static ray_err_t collect_table_dirs(const char* pdir, char*** out_names,
     int64_t count = 0, cap = 0;
     ray_err_t oom = RAY_OK;
     struct dirent* ent;
-    while ((ent = readdir(d)) != NULL) {
+    for (;;) {
+        errno = 0;
+        ent = readdir(d);
+        if (strict && ent && atomic_load(&g_fail_list)) { ent = NULL; errno = EIO; }
+        if (!ent) {
+            if (strict && errno != 0) oom = RAY_ERR_IO;   /* a listing cut short */
+            break;
+        }
         if (ent->d_name[0] == '.') continue;   /* ".", "..", and the ".sym" dotfile */
         char tdir[1024];
         int dn = snprintf(tdir, sizeof(tdir), "%s/%s", pdir, ent->d_name);
-        if (dn < 0 || (size_t)dn >= sizeof(tdir)) continue;
-        if (!ray_splay_has_schema(tdir)) continue; /* not a table */
+        if (dn < 0 || (size_t)dn >= sizeof(tdir)) {
+            if (strict) { oom = RAY_ERR_RANGE; break; }
+            continue;
+        }
+        if (strict) {
+            bool has;
+            ray_err_t pe = strict_table_entry(tdir, &has);
+            if (pe != RAY_OK) { oom = pe; break; }
+            if (!has) continue;
+        } else if (!ray_splay_has_schema(tdir)) {
+            continue; /* not a table */
+        }
         if (count >= cap) {
             int64_t ncap = cap == 0 ? 16 : cap * 2;
             char** tmp = (char**)ray_realloc_raw(names, (size_t)ncap * sizeof(char*));
@@ -1214,7 +1280,7 @@ static ray_err_t collect_table_dirs(const char* pdir, char*** out_names,
     if (oom != RAY_OK) {
         for (int64_t i = 0; i < count; i++) ray_free_raw(names[i]);
         ray_free_raw(names);
-        return RAY_ERR_OOM;
+        return oom;
     }
 
     /* Deterministic order. */
@@ -1285,7 +1351,7 @@ ray_t* ray_parted_tables(const char* db_root) {
 
     char** part_dirs = NULL;
     int64_t part_count = 0;
-    ray_t* e = collect_part_dirs(db_root, &part_dirs, &part_count, NULL);
+    ray_t* e = collect_part_dirs(db_root, &part_dirs, &part_count, NULL, false);
     if (e) return e;
     if (part_count <= 0) {
         /* Existing-but-empty (or non-parted) root → no tables.  Return an
@@ -1306,7 +1372,7 @@ ray_t* ray_parted_tables(const char* db_root) {
 
     char** names = NULL;
     int64_t count = 0;
-    ray_err_t te = collect_table_dirs(pdir, &names, &count);
+    ray_err_t te = collect_table_dirs(pdir, &names, &count, false);
     if (te != RAY_OK)
         return ray_error(ray_err_code_str(te),
             "parted %s: cannot read partition %s", db_root, pdir);
@@ -1344,7 +1410,7 @@ ray_t* ray_parted_fill(const char* db_root) {
 
     char** part_dirs = NULL;
     int64_t part_count = 0;
-    ray_t* e = collect_part_dirs(db_root, &part_dirs, &part_count, NULL);
+    ray_t* e = collect_part_dirs(db_root, &part_dirs, &part_count, NULL, false);
     if (e) return e;
     if (part_count <= 0) {
         /* Empty (or non-parted) root → nothing to fill.  Matches the
@@ -1378,7 +1444,7 @@ ray_t* ray_parted_fill(const char* db_root) {
         if (pn < 0 || (size_t)pn >= sizeof(pdir)) { err = RAY_ERR_RANGE; break; }
         char** names = NULL;
         int64_t cnt = 0;
-        ray_err_t te = collect_table_dirs(pdir, &names, &cnt);
+        ray_err_t te = collect_table_dirs(pdir, &names, &cnt, false);
         if (te != RAY_OK) { err = te; break; }
         for (int64_t i = 0; i < cnt; i++) {
             bool seen = false;
@@ -1519,6 +1585,35 @@ ray_t* ray_parted_fill(const char* db_root) {
  * -------------------------------------------------------------------------- */
 
 static _Atomic unsigned long g_append_stage_seq;
+static _Atomic bool g_race_root;   /* test hook: ray_parted_test_race_root */
+
+void ray_parted_test_race_root(bool on) { atomic_store(&g_race_root, on); }
+
+/* Every path an append reads or writes is at most PA_PATH_CAP - 1 bytes, the
+ * bound the splay layer's own path buffers have.  The lengths are checked
+ * before anything is written (a path that does not fit is refused, not
+ * truncated); pa_path composes one and says whether it fit. */
+#define PA_PATH_CAP 1024
+/* a table or partition name: one directory entry */
+#define PA_NAME_MAX 255
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 2, 3)))
+#endif
+static bool pa_path(char out[PA_PATH_CAP], const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(out, PA_PATH_CAP, fmt, ap);
+    va_end(ap);
+    if (n >= 0 && n < PA_PATH_CAP) return true;
+    out[0] = '\0';
+    return false;
+}
+
+/* <root>/<part>/<name> fits */
+static bool pa_fits(size_t rl, const char* part, const char* name) {
+    return rl + 1 + strlen(part) + 1 + strlen(name) < PA_PATH_CAP;
+}
 
 /* the root's key type a partition-key atom asks for (RAY_MC_SYM is 0),
  * 0xff for none */
@@ -1617,6 +1712,12 @@ static ray_err_t pa_lock(const char* root, ray_fd_t* fd, bool* created) {
         bool existed = stat(root, &st) == 0;
         if (existed && !S_ISDIR(st.st_mode)) return RAY_ERR_IO;
         if (!existed && ray_mkdir_p(root) != RAY_OK) return RAY_ERR_IO;
+        if (!existed && atomic_load(&g_race_root)) {
+            /* test hook: another writer commits to the root between our
+             * first look at it and the lock */
+            char keep[PA_PATH_CAP];
+            if (pa_path(keep, "%s/keep", root)) (void)mkdir(keep, 0755);
+        }
         ray_fd_t f = ray_file_open(path, RAY_OPEN_READ | RAY_OPEN_WRITE | RAY_OPEN_CREATE);
         if (f == RAY_FD_INVALID) {
             if (errno == ENOENT) continue;
@@ -1645,6 +1746,80 @@ static ray_err_t pa_lock(const char* root, ray_fd_t* fd, bool* created) {
 static void pa_unlock(ray_fd_t fd) {
     (void)ray_file_unlock(fd);
     ray_file_close(fd);
+}
+
+/* Is the root's .sym there?  Absent only when stat says ENOENT: any other
+ * failure is not taken for absence (an append that took it so would read
+ * without it, or drop a .sym it did not write), but answered as an error. */
+static ray_err_t pa_sym_there(const char* sym_path, bool* there) {
+    struct stat st;
+    *there = false;
+    if (pa_fault(RAY_PA_FAULT_SYM_STAT)) { errno = EIO; return RAY_ERR_IO; }
+    if (stat(sym_path, &st) == 0) { *there = true; return RAY_OK; }
+    return errno == ENOENT ? RAY_OK : RAY_ERR_IO;
+}
+
+/* The longest prefix of root (its first rl bytes, no trailing slash) that is
+ * an existing directory, 0 if none: the directories below it are the ones a
+ * lock's mkdir creates. */
+static size_t pa_existing_prefix(const char* root, size_t rl) {
+    for (size_t j = rl; j > 0; j--) {
+        if (j != rl && root[j] != '/') continue;
+        char p[PA_PATH_CAP];
+        if (!pa_path(p, "%.*s", (int)j, root)) continue;
+        struct stat st;
+        if (stat(p, &st) == 0 && S_ISDIR(st.st_mode)) return j;
+    }
+    return 0;
+}
+
+/* Sync the entry of each directory made below `from` (the root and its
+ * ancestors up to rl), so a durable publication survives a crash with the
+ * directories it needs. */
+static ray_err_t pa_sync_new_dirs(const char* root, size_t from, size_t rl) {
+    for (size_t j = from + 1; j <= rl; j++) {
+        if (j != rl && root[j] != '/') continue;
+        char p[PA_PATH_CAP];
+        if (!pa_path(p, "%.*s", (int)j, root)) return RAY_ERR_RANGE;
+        ray_err_t e = ray_file_sync_dir(p);
+        if (e != RAY_OK) return e;
+    }
+    return RAY_OK;
+}
+
+/* Removes the root a failed first append made, but only when nothing else is
+ * in it, checked under the root's lock (held by the caller).  The lock file
+ * and, when this call wrote it (remove_sym), the .sym are this call's; any
+ * other entry is another writer's commit that happened after the root was
+ * first seen missing, so the root is kept.  Never a recursive removal: the
+ * staging directory and the empty copies are removed before this runs.
+ * A scan that fails (open, or a readdir cut short) has not shown the root to
+ * be empty: everything in it is kept, the .sym and the lock file included. */
+static void pa_drop_empty_root(const char* root, const char* sym_path, bool remove_sym) {
+    DIR* d = opendir(root);
+    if (!d) return;
+    bool other = false;
+    struct dirent* ent;
+    for (;;) {
+        errno = 0;
+        ent = readdir(d);
+        if (ent && pa_fault(RAY_PA_FAULT_DROP_SCAN)) { ent = NULL; errno = EIO; }
+        if (!ent) {
+            if (errno != 0) other = true;   /* not seen to be empty: kept */
+            break;
+        }
+        const char* n = ent->d_name;
+        if (strcmp(n, ".") == 0 || strcmp(n, "..") == 0 || strcmp(n, ".parted.lock") == 0) continue;
+        if (remove_sym && strcmp(n, ".sym") == 0) continue;
+        other = true;
+        break;
+    }
+    closedir(d);
+    if (other) return;
+    if (remove_sym) (void)unlink(sym_path);
+    char lock[PA_PATH_CAP];
+    if (pa_path(lock, "%s/.parted.lock", root)) (void)unlink(lock);
+    (void)rmdir(root);   /* empty: removed; anything that arrived since: kept */
 }
 
 /* `rows` in the order of `tmpl`'s columns, checked against it: the same
@@ -1766,19 +1941,34 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
     if (rl >= sizeof(root)) return ray_error("domain", ".db.parted.append: the root path is too long");
     memcpy(root, db_root, rl);
     root[rl] = '\0';
-    char sym_path[1100];
-    snprintf(sym_path, sizeof(sym_path), "%s/.sym", root);
+    /* Lengths first, before the root is locked or made: the table's path in
+     * the key's partition (the staged ones are checked when staging). */
+    if (strlen(table_name) > PA_NAME_MAX || !pa_fits(rl, name, table_name))
+        return ray_error("domain", ".db.parted.append: the path of table %s in partition %s is longer than %d bytes",
+                         EPATH(table_name), name, PA_PATH_CAP - 1);
+    char sym_path[PA_PATH_CAP];
+    if (!pa_path(sym_path, "%s/.sym", root))
+        return ray_error("domain", ".db.parted.append: the root path is too long");
 
     /* A batch without rows is checked as one with rows (when the root is
      * there to check it against) and writes nothing: no lock, no root. */
     bool empty_rows = ray_table_nrows(rows) == 0;
     ray_fd_t lock = RAY_FD_INVALID;
-    bool created = false;
+    bool created = false;      /* the root was missing at the first look: a hint, the lock decides */
+    bool sym_before = true;    /* the root's .sym was there under the lock */
+    size_t had = rl;           /* the longest ancestor of the root that existed before the lock */
+    ray_err_t sym_e = RAY_OK;  /* the look at the .sym under the lock */
     if (!empty_rows) {
+        had = pa_existing_prefix(root, rl);
         ray_err_t le = pa_lock(root, &lock, &created);
         if (le != RAY_OK)
             return ray_error(ray_err_code_str(le), ".db.parted.append \"%s\": cannot lock the root (%s)",
                              EPATH(root), ray_err_code_str(le));
+        /* a .sym that cannot be stat-ed is not taken for absent: the call
+         * fails below, and a cleanup keeps it (sym_before stays true) */
+        bool sb = true;
+        sym_e = pa_sym_there(sym_path, &sb);
+        if (sym_e == RAY_OK) sym_before = sb;
     }
 
     char** parts = NULL;
@@ -1793,12 +1983,17 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
     ray_t* ordered = NULL;
     ray_t* err = NULL;
     bool published = false;
-    char stage[1100] = {0};
-    char path[1100], dst[1100];
+    char stage[PA_PATH_CAP] = {0};
+    char path[PA_PATH_CAP], dst[PA_PATH_CAP], tdir[PA_PATH_CAP];
     struct stat st;
 
+    if (sym_e != RAY_OK) {
+        err = ray_error(ray_err_code_str(sym_e), ".db.parted.append \"%s\": cannot stat the root's .sym (%s)",
+                        EPATH(root), ray_err_code_str(sym_e));
+        goto done;
+    }
     if (!empty_rows || stat(root, &st) == 0) {
-        err = collect_part_dirs(root, &parts, &np, &mc);
+        err = collect_part_dirs(root, &parts, &np, &mc, true);
         if (err) goto done;
     }
 
@@ -1839,6 +2034,12 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
 
     /* The table: in every partition, or in none (it is new to the root). */
     int64_t nhas = 0;
+    for (int64_t p = 0; p < np; p++)
+        if (!pa_fits(rl, parts[p], table_name)) {
+            err = ray_error("domain", ".db.parted.append: the path of table %s in partition %s is longer than %d bytes",
+                            EPATH(table_name), parts[p], PA_PATH_CAP - 1);
+            goto done;
+        }
     if (np > 0) {
         has = (bool*)ray_calloc_raw((size_t)np * sizeof(bool));
         if (!has) { err = ray_error("oom", NULL); goto done; }
@@ -1852,9 +2053,20 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
                         ".db.parted.fill adds it", parts[miss], table_name);
         goto done;
     }
-    bool sym_there = stat(sym_path, &st) == 0;
+    bool sym_there = false;
+    {
+        ray_err_t se = pa_sym_there(sym_path, &sym_there);
+        if (se != RAY_OK) {
+            err = ray_error(ray_err_code_str(se), ".db.parted.append \"%s\": cannot stat the root's .sym (%s)",
+                            EPATH(root), ray_err_code_str(se));
+            goto done;
+        }
+    }
     if (nhas > 0) {
-        snprintf(path, sizeof(path), "%s/%s/%s", root, parts[np - 1], table_name);
+        if (!pa_path(path, "%s/%s/%s", root, parts[np - 1], table_name)) {   /* checked above */
+            err = ray_error("domain", ".db.parted.append: a table path is too long");
+            goto done;
+        }
         tmpl = ray_read_splayed(path, sym_there ? sym_path : NULL);
         if (!tmpl || RAY_IS_ERR(tmpl)) {
             err = tmpl ? tmpl : ray_error("io", NULL);
@@ -1872,7 +2084,10 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
 
     /* The last partition holding the table: a new generation of it. */
     if (cmp == 0 && nhas > 0) {
-        snprintf(path, sizeof(path), "%s/%s/%s", root, target, table_name);
+        if (!pa_path(path, "%s/%s/%s", root, target, table_name)) {   /* checked above */
+            err = ray_error("domain", ".db.parted.append: a table path is too long");
+            goto done;
+        }
         err = ray_splay_append_ex(ordered, path, sym_path, false, index, durable, &published);
         if (err && published) {
             ray_error_free(err);
@@ -1883,15 +2098,48 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
         goto done;
     }
 
+    /* A new partition also gets an empty copy of every other table of the
+     * last partition: their names, read before anything is staged. */
+    if (cmp > 0 && np > 0) {
+        char ldir[PA_PATH_CAP];
+        ray_err_t ce = pa_path(ldir, "%s/%s", root, parts[np - 1]) ? RAY_OK : RAY_ERR_RANGE;
+        if (ce == RAY_OK) ce = collect_table_dirs(ldir, &others, &nothers, true);
+        if (ce != RAY_OK) {
+            err = ray_error(ray_err_code_str(ce), ".db.parted.append: cannot list the tables of partition %s (%s)",
+                            parts[np - 1], ray_err_code_str(ce));
+            goto done;
+        }
+    }
+    /* Every source path fits, and (below, once the staging directory is
+     * named) every staged one: checked before anything is staged, so a name
+     * too long writes nothing. */
+    size_t longest = strlen(table_name);
+    for (int64_t i = 0; i < nothers; i++) {
+        if (strcmp(others[i], table_name) == 0) continue;
+        if (!pa_fits(rl, parts[np - 1], others[i]) || strlen(others[i]) > PA_NAME_MAX) {
+            err = ray_error("domain", ".db.parted.append: the path of table %s in partition %s is longer than %d bytes",
+                            EPATH(others[i]), parts[np - 1], PA_PATH_CAP - 1);
+            goto done;
+        }
+        if (strlen(others[i]) > longest) longest = strlen(others[i]);
+    }
+    /* the longest entry of the staging directory: "/t" or "/p", or the
+     * "/e<index>" of the last empty copy of a table new to the root */
+    size_t sub = 2;
+    if (nhas == 0 && np > 0) {
+        char eb[32];
+        sub = (size_t)snprintf(eb, sizeof(eb), "/e%lld", (long long)(np - 1));
+    }
+
     /* Everything else is built in a dot directory of the root, which no
      * reader lists, and renamed into place. */
     for (;;) {
         unsigned long seq = atomic_fetch_add(&g_append_stage_seq, 1);
-        int sn = snprintf(stage, sizeof(stage), "%s/.parted-append-%lu-%lu", root,
-                          (unsigned long)getpid(), seq);
-        if (sn < 0 || (size_t)sn >= 1024) {
-            stage[0] = '\0';
-            err = ray_error("domain", ".db.parted.append: the root path is too long");
+        if (!pa_path(stage, "%s/.parted-append-%lu-%lu", root, (unsigned long)getpid(), seq) ||
+            strlen(stage) + sub + 1 + longest >= PA_PATH_CAP) {
+            stage[0] = '\0';               /* not made */
+            err = ray_error("domain", ".db.parted.append: the staged path of table %s is longer than %d bytes; shorten the root or the table names",
+                            EPATH(table_name), PA_PATH_CAP - 1);
             goto done;
         }
 #ifdef RAY_OS_WINDOWS
@@ -1917,11 +2165,9 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
         if (!placed) { ray_release(empty); err = ray_error("oom", NULL); goto done; }
         for (int64_t p = 0; p < np && !err; p++) {
             if (cmp == 0 && p == np - 1) break;      /* the rows go there */
-            snprintf(path, sizeof(path), "%s/e%lld", stage, (long long)p);
-            int dn = snprintf(dst, sizeof(dst), "%s/%s/%s", root, parts[p], table_name);
-            ray_err_t we = dn > 0 && (size_t)dn < 1024 ? RAY_OK : RAY_ERR_RANGE;
-            char tdir[1200];
-            snprintf(tdir, sizeof(tdir), "%s/%s", path, table_name);
+            ray_err_t we = pa_path(path, "%s/e%lld", stage, (long long)p) &&
+                           pa_path(dst, "%s/%s/%s", root, parts[p], table_name) &&
+                           pa_path(tdir, "%s/%s", path, table_name) ? RAY_OK : RAY_ERR_RANGE;
             if (we == RAY_OK) we = pa_write(empty, tdir, sym_path, index, durable);
             if (we == RAY_OK) we = ray_file_rename_new(tdir, dst);
             if (we == RAY_OK) {
@@ -1946,10 +2192,8 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
 
     if (cmp == 0) {
         /* the last partition, which has no such table yet */
-        char tdir[1200];
-        snprintf(tdir, sizeof(tdir), "%s/t/%s", stage, table_name);
-        int dn = snprintf(dst, sizeof(dst), "%s/%s/%s", root, target, table_name);
-        ray_err_t we = dn > 0 && (size_t)dn < 1024 ? RAY_OK : RAY_ERR_RANGE;
+        ray_err_t we = pa_path(tdir, "%s/t/%s", stage, table_name) &&
+                       pa_path(dst, "%s/%s/%s", root, target, table_name) ? RAY_OK : RAY_ERR_RANGE;
         if (we == RAY_OK) we = pa_write(ordered, tdir, sym_path, index, durable);
         if (we == RAY_OK) we = ray_file_rename_new(tdir, dst);
         if (we == RAY_OK) {
@@ -1965,28 +2209,29 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
 
     /* A new partition: the rows, and an empty copy of every other table of
      * the last partition, then one rename publishes it. */
-    snprintf(path, sizeof(path), "%s/p", stage);
     {
-        char tdir[1200];
-        snprintf(tdir, sizeof(tdir), "%s/%s", path, table_name);
-        ray_err_t we = pa_write(ordered, tdir, sym_path, index, durable);
-        if (we == RAY_OK && np > 0) {
-            char ldir[1100];
-            snprintf(ldir, sizeof(ldir), "%s/%s", root, parts[np - 1]);
-            we = collect_table_dirs(ldir, &others, &nothers);
+        ray_err_t we = pa_path(path, "%s/p", stage) &&
+                       pa_path(tdir, "%s/%s", path, table_name) &&
+                       pa_path(dst, "%s/%s", root, name) ? RAY_OK : RAY_ERR_RANGE;
+        if (we == RAY_OK) we = pa_write(ordered, tdir, sym_path, index, durable);
+        if (we == RAY_OK) {
             for (int64_t i = 0; we == RAY_OK && i < nothers; i++) {
                 if (strcmp(others[i], table_name) == 0) continue;
-                char src[1200], odir[1200];
-                snprintf(src, sizeof(src), "%s/%s", ldir, others[i]);
-                snprintf(odir, sizeof(odir), "%s/%s", path, others[i]);
-                we = pa_write_empty_of(src, odir, stat(sym_path, &st) == 0 ? sym_path : NULL,
-                                       index, durable);
+                char src[PA_PATH_CAP], odir[PA_PATH_CAP];
+                if (!pa_path(src, "%s/%s/%s", root, parts[np - 1], others[i]) ||
+                    !pa_path(odir, "%s/%s", path, others[i])) {
+                    we = RAY_ERR_RANGE;
+                    break;
+                }
+                bool sy = false;
+                we = pa_sym_there(sym_path, &sy);
+                if (we == RAY_OK)
+                    we = pa_write_empty_of(src, odir, sy ? sym_path : NULL, index, durable);
             }
         }
         /* the staged partition's own entries, then the rename */
-        if (we == RAY_OK && durable) we = ray_file_sync_dir(tdir);
-        int dn = snprintf(dst, sizeof(dst), "%s/%s", root, name);
-        if (we == RAY_OK && (dn < 0 || (size_t)dn >= 1024)) we = RAY_ERR_RANGE;
+        if (we == RAY_OK && (durable || pa_fault(RAY_PA_FAULT_STAGE_SYNC)))
+            we = pa_fault(RAY_PA_FAULT_STAGE_SYNC) ? RAY_ERR_IO : ray_file_sync_dir(tdir);
         if (we == RAY_OK) we = ray_file_rename_new(path, dst);
         if (we == RAY_OK) {
             published = true;
@@ -2002,13 +2247,19 @@ done:
     if (stage[0]) ray_splay_remove_tree(stage);
     if (err && !published) {
         /* nothing published: the empty copies of a table the root did not
-         * hold go again, and so does a root this call made */
+         * hold go again; a root this call made goes only if it is still
+         * empty under the lock (see pa_drop_empty_root) */
         for (int64_t i = 0; i < nplaced; i++) ray_splay_remove_tree(placed[i]);
-        if (created && lock != RAY_FD_INVALID) {
-#ifndef RAY_OS_WINDOWS
-            ray_splay_remove_tree(root);
-#endif
-        }
+        if (created && lock != RAY_FD_INVALID) pa_drop_empty_root(root, sym_path, !sym_before);
+    }
+    if (durable && published && had < rl) {
+        /* the directories this call made above the root, and the root: their
+         * entries are synced after the publication, which is what they are for */
+        ray_err_t se = pa_sync_new_dirs(root, had, rl);
+        if (se != RAY_OK && !err)
+            err = ray_error(ray_err_code_str(se), ".db.parted.append: the rows were published, "
+                            "but making the new directories of root \"%s\" durable failed (%s); "
+                            "reopen the table before appending them again", EPATH(root), ray_err_code_str(se));
     }
     for (int64_t i = 0; i < nplaced; i++) ray_free_raw(placed[i]);
     ray_free_raw(placed);
@@ -2020,8 +2271,5 @@ done:
     if (tmpl) ray_release(tmpl);
     if (ordered) ray_release(ordered);
     if (lock != RAY_FD_INVALID) pa_unlock(lock);
-#ifdef RAY_OS_WINDOWS
-    if (err && !published && created) ray_splay_remove_tree(root);
-#endif
     return err;
 }
