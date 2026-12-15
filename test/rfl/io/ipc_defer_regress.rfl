@@ -206,10 +206,15 @@
 ;; ── a cancel the client sent while its request waited: the reply is the
 ;; cancel error, and the client's next request is not cancelled.  Without
 ;; the byte the reply is the one sent.  The client is a raw socket (perl),
-;; since a rayforce client cannot send its cancel while it waits.
-(write "/tmp/rftest_dfx/cancel.pl" "use IO::Socket::INET; use IO::Select; use Socket; my ($port, $hex, $oob, $sent) = @ARGV; my $all = pack('H*', $hex); my $hs = substr($all, 0, 2); my $frames = substr($all, 2); my $c = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp') or die 'connect'; binmode $c; syswrite($c, $hs); my $r = ''; while (length($r) < 2) { my $n = sysread($c, my $b, 2 - length($r)); die 'no handshake' unless $n; $r .= $b; } syswrite($c, $frames); if ($oob eq 'oob') { select(undef, undef, undef, 0.3); send($c, 'x', MSG_OOB) or die 'oob'; } open my $sf, '>', $sent or die; print $sf 'sent'; close $sf; sub reply { my $got = ''; my $sel = IO::Select->new($c); my $t0 = time; while (time - $t0 < 6) { next unless $sel->can_read(0.5); my $n = sysread($c, my $b, 65536); last unless $n; $got .= $b; last if length($got) > 0; } return length($got) ? (index($got, 'cancel') >= 0 ? 'cancel' : 'value') : 'none'; } my $first = reply(); my $plus = substr(pack('H*', '0430fadeface040000011100000000000000f3000700000000000000282b2031203229'), 2); syswrite($c, $plus); my $second = reply(); print \"$first $second\";")
-(.sys.exec (format "perl /tmp/rftest_dfx/cancel.pl % 0430fadeface040000010e00000000000000f3000400000000000000736c6f77 oob /tmp/rftest_dfx/cc1sent > /tmp/rftest_dfx/cc1 &" dfx_port))
+;; since a rayforce client cannot send its cancel while it waits.  It sends
+;; the cancel byte only once the test has seen the request deferred and
+;; created the gate file (it gives up after 20 s without one), so the byte
+;; cannot reach the server before the request it cancels is deferred.
+(write "/tmp/rftest_dfx/cancel.pl" "use IO::Socket::INET; use IO::Select; use Socket; my ($port, $hex, $oob, $sent, $gate) = @ARGV; my $all = pack('H*', $hex); my $hs = substr($all, 0, 2); my $frames = substr($all, 2); my $c = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp') or die 'connect'; binmode $c; syswrite($c, $hs); my $r = ''; while (length($r) < 2) { my $n = sysread($c, my $b, 2 - length($r)); die 'no handshake' unless $n; $r .= $b; } syswrite($c, $frames); if ($oob eq 'oob') { my $open = 0; for (1 .. 400) { if (-e $gate) { $open = 1; last; } select(undef, undef, undef, 0.05); } die 'no gate' unless $open; send($c, 'x', MSG_OOB) or die 'oob'; } open my $sf, '>', $sent or die; print $sf 'sent'; close $sf; sub reply { my $got = ''; my $sel = IO::Select->new($c); my $t0 = time; while (time - $t0 < 6) { next unless $sel->can_read(0.5); my $n = sysread($c, my $b, 65536); last unless $n; $got .= $b; last if length($got) > 0; } return length($got) ? (index($got, 'cancel') >= 0 ? 'cancel' : 'value') : 'none'; } my $first = reply(); my $plus = substr(pack('H*', '0430fadeface040000011100000000000000f3000700000000000000282b2031203229'), 2); syswrite($c, $plus); my $second = reply(); print \"$first $second\";")
+(.sys.exec (format "perl /tmp/rftest_dfx/cancel.pl % 0430fadeface040000010e00000000000000f3000400000000000000736c6f77 oob /tmp/rftest_dfx/cc1sent /tmp/rftest_dfx/cc1gate > /tmp/rftest_dfx/cc1 &" dfx_port))
 (dfx_until 1) -- 1
+(.sys.exec "test -e /tmp/rftest_dfx/cc1sent") -- 1
+(.sys.exec "touch /tmp/rftest_dfx/cc1gate") -- 0
 (dfx_file "/tmp/rftest_dfx/cc1sent") -- 0
 (.ipc.send dfx_h "(.ipc.reply dfx_tok 42)") -- true
 (dfx_file "/tmp/rftest_dfx/cc1") -- 0
