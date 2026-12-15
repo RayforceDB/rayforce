@@ -2009,7 +2009,9 @@ static test_result_t test_splay_append_durable(void) {
  * writes nothing.  A table mounted before the append keeps its rows. */
 static void parted_append_teardown(void) {
     ray_splay_test_fail_publish_sync(false);
+    ray_parted_test_race_root(false);
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_dur"));
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_race"));
     ray_runtime_destroy(g_append_rt);
 }
 static int64_t parted_append_count(const char* q) {
@@ -2064,6 +2066,62 @@ static test_result_t test_parted_append_durable(void) {
     TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 't))"), 4);
     /* the view mounted first is a snapshot */
     TEST_ASSERT_EQ_I(parted_append_count("(count M)"), 2);
+    PASS();
+}
+
+/* .db.parted.append (#2797): a first append that fails after it took the
+ * root's lock keeps the root when another writer committed to it meanwhile.
+ * The root was missing at the call's first look, so the call's creation flag
+ * is stale: the root goes only if it is empty under the lock.  The refusal is
+ * the staged path's (long names, checked after the lock) with the root
+ * missing.  Afterwards the root takes an append as usual, and the other
+ * writer's entry is still there. */
+static test_result_t test_parted_append_keeps_shared_root(void) {
+    const char* base = "/tmp/rf_parted_append_race";
+    size_t bl = strlen(base);
+    /* The root is 765 bytes once "/tmp" is moved under the test root (the
+     * rewrite of the source below): the partition's path (765 + 1 + 10 + 1 +
+     * 240) fits, and the staged one (the root, ".parted-append-<pid>-<n>",
+     * then 240 + 3) does not. */
+    size_t lit = bl + 765 - strlen(ray_test_tmp(base));
+    char root[1024];
+    memcpy(root, base, bl);
+    size_t len = bl;
+    while (len < lit) {
+        size_t room = lit - len;
+        if (room == 1) { root[len++] = 'a'; break; }
+        size_t seg = room - 1 < 100 ? room - 1 : 100;   /* a name is at most 255 */
+        root[len++] = '/';
+        memset(root + len, 'a', seg);
+        len += seg;
+    }
+    root[len] = '\0';
+    TEST_ASSERT_EQ_I((int64_t)strlen(ray_test_tmp(root)), 765);
+
+    char q[4096];   /* three paths of up to 1023 bytes */
+    snprintf(q, sizeof(q), "(do (.sys.exec \"rm -rf %s\") (set R \"%s\") 0)", base, root);
+    ray_t* r = append_eval(q);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+
+    /* the other writer's commit lands between the first look and the lock */
+    ray_parted_test_race_root(true);
+    r = append_eval("(.db.parted.append R (as 'SYM (take \"b\" 240)) 2024.01.15 (table [v] (list [1])))");
+    ray_parted_test_race_root(false);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "domain");
+    ray_error_free(r);
+    /* the root and the other writer's entry are kept; nothing of the failed call is left */
+    snprintf(q, sizeof(q), "(.sys.exec \"[ -d %s/keep ] && [ ! -e %s/2024.01.15 ] && "
+                           "[ -z \\\"$(ls -A %s | grep parted-append)\\\" ]\")", root, root, root);
+    TEST_ASSERT_EQ_I(parted_append_count(q), 0);
+
+    /* and the root takes an append as usual */
+    r = append_eval("(.db.parted.append R 't 2024.01.15 (table [v] (list [1])))");
+    TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r));
+    if (r) ray_release(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 't))"), 1);
+    snprintf(q, sizeof(q), "(.sys.exec \"[ -d %s/keep ]\")", root);
+    TEST_ASSERT_EQ_I(parted_append_count(q), 0);
     PASS();
 }
 
@@ -9362,6 +9420,7 @@ const test_entry_t store_entries[] = {
     { "store/dict_acc_spill",                test_dict_acc_spill,                store_setup, store_teardown },
     { "store/splay_append_durable",          test_splay_append_durable,          append_setup, append_teardown },
     { "store/parted_append_durable",         test_parted_append_durable,         append_setup, parted_append_teardown },
+    { "store/parted_append_keeps_shared_root", test_parted_append_keeps_shared_root, append_setup, parted_append_teardown },
     { "store/stream_inline_zone", test_stream_inline_zone, store_setup, store_teardown },
     { "store/zone_acc_sentinel_without_flag", test_zone_acc_sentinel_without_flag, store_setup, store_teardown },
     { "store/stream_sentinel_has_nulls", test_stream_sentinel_publishes_has_nulls, store_setup, store_teardown },

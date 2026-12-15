@@ -75,6 +75,9 @@ ray_t*    ray_parted_fill(const char* db_root);
  * owned error; one raised after the rows were published says so. */
 ray_t*    ray_parted_append(const char* db_root, const char* table_name, ray_t* key,
                             ray_t* rows, ray_index_opt_t index, bool durable);
+/* test hook: on, an append that finds its root missing creates a foreign
+ * entry in it just before taking the lock (another writer's commit) */
+void      ray_parted_test_race_root(bool on);
 
 /* `rows` cells of `type`'s null on the heap: the sentinel ray_vec_set_null
  * writes, HAS_NULLS set; the non-nullable BOOL / U8 read 0; STR cells are
