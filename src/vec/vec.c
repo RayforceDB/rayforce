@@ -1944,11 +1944,44 @@ const char* ray_str_vec_get(ray_t* vec, int64_t idx, size_t* out_len) {
  * by ray_str_vec_compact). New pooled strings are appended to the pool.
  * -------------------------------------------------------------------------- */
 
+/* A slice view owns neither the descriptors nor the pool it reads: its aux
+ * holds slice_parent/slice_offset, not str_pool, and ray_cow keeps a unique
+ * view's header, so an in-place write would land in the parent.  Build an
+ * owned vector of the view's strings with the replacement at idx, as
+ * vec_set_slice_cow does for fixed-width types.  s may point into the
+ * parent's pool: the view (and so the parent) stays alive until the copy is
+ * done.  On success the caller's reference to the view is taken; on failure
+ * the view is untouched and still the caller's. */
+static __attribute__((cold, noinline))
+ray_t* str_vec_set_slice_cow(ray_t* vec, int64_t idx, const char* s, size_t len) {
+    ray_t* out = ray_vec_new(RAY_STR, vec->len);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    for (int64_t i = 0; i < vec->len; i++) {
+        size_t el = len;
+        const char* ep = s;
+        if (i != idx) {
+            ep = ray_str_vec_get(vec, i, &el);
+            if (!ep) { ep = ""; el = 0; }
+        }
+        ray_t* next = ray_str_vec_append(out, ep, el);
+        if (!next || RAY_IS_ERR(next)) {
+            ray_release(out);   /* append failed: out is still ours */
+            return next ? next : ray_error("oom", NULL);
+        }
+        out = next;
+    }
+    ray_release(vec);
+    return out;
+}
+
 ray_t* ray_str_vec_set(ray_t* vec, int64_t idx, const char* s, size_t len) {
     if (!vec || RAY_IS_ERR(vec)) return vec;
     if (vec->type != RAY_STR) return ray_error("type", "str_vec_set: expects a str vector, got %s", ray_type_name(vec->type));
     if (idx < 0 || idx >= vec->len) return ray_error("range", "str_vec_set: index out of bounds [0,%lld), got %lld", (long long)vec->len, (long long)idx);
     if (len > UINT32_MAX) return ray_error("range", "str_vec_set: string length exceeds %lld bytes, got %lld", (long long)UINT32_MAX, (long long)len);
+
+    if (RAY_UNLIKELY(vec->attrs & RAY_ATTR_SLICE))
+        return str_vec_set_slice_cow(vec, idx, s, len);
 
     ray_t* original = vec;
     vec = ray_cow(vec);
