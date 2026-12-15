@@ -77,11 +77,12 @@ the expression itself, or on a nested select.
 In a grouped select a later output may build on an earlier aggregate. An
 alias that is one value per group — an aggregate, or an output built on one
 — is read from the group result, so `nn` below is computed from the
-per-group sum, and a chain of such outputs costs one column each. An output
-reads only the outputs written before it, in every select and update, with
-or without `by:`: a name, `(at my 'U)` or a dotted path `my.U` whose name
-an output written after it holds is read as with no such output, its
-global or column
+per-group sum, and a chain of such outputs costs one column each.
+
+In both `select` and `update`, with or without `by:`, a later output
+never changes what an earlier expression reads. For example, if `my` is
+defined later, `my`, `(at my 'U)` and `my.U` resolve the original column
+or global just as they would without that later output
 ([#2799](https://github.com/RayforceDB/rayforce/issues/2799),
 [#2804](https://github.com/RayforceDB/rayforce/issues/2804)). An alias
 of a per-row expression (`vals: price`) is substituted where it is named,
