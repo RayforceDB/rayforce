@@ -222,7 +222,7 @@ The query is assembled as data: while the `(list ...)` is built, `(quote price)`
 
 ### .ipc.txlimit
 
-Every connection queues outbound bytes the socket cannot take immediately (asynchronous `.ipc.post` sends and multicast fan-out). The queue is bounded per connection: a frame that would push the backlog past the limit is refused, and for a multicast subscriber that means it is dropped from the topic and closed, so a lagging consumer learns of the loss explicitly instead of silently missing updates.
+Every connection queues outbound multicast bytes the socket cannot take immediately. `.ipc.post` does not use this queue: it writes its message directly, after whatever is already queued, and waits for the peer to make room when the socket cannot take it. The queue is bounded per connection: a frame that would push the backlog past the limit is refused, and for a multicast subscriber that means it is dropped from the topic and closed, so a lagging consumer learns of the loss explicitly instead of silently missing updates.
 
 ```lisp
 (.ipc.txlimit)                 ; {bytes:268435456 frames:0} — the process default

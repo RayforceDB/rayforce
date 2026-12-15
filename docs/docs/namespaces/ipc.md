@@ -94,6 +94,8 @@ Errors: `type` (`h` not an `i64`/`i32`, `msg` not serialisable, or the timeout n
 
 While waiting for its response, `.ipc.send` keeps servicing the connection: an async message pushed by the peer in the meantime is dispatched (evaluated, or routed through `.ipc.on.async`) before the round-trip returns, and a sync request arriving from the peer is answered. Frames are never silently swallowed by the wait.
 
+It services **only that connection**. The wait runs on the thread that called `.ipc.send`, and that thread's poll loop does not run until the reply arrives or the deadline expires. A server whose hook, timer or request calls `.ipc.send` reads no other connection meanwhile, accepts no new one and fires no timer, so one slow peer holds up every client of that server. Give such a call a deadline sized to what the server's other clients can wait.
+
 ```text
 ;; String-form query
 (.ipc.send h "(select {from: trades where: (> price 100) take: 10})")
@@ -128,6 +130,8 @@ To assign without receiving the value, make the expression return `null`: `(do (
 ## `.ipc.post` { #ipc-post }
 
 Signature: `(.ipc.post h msg)`. Sends `msg` asynchronously — fire-and-forget. Unlike `.ipc.send`, it does **not** wait for a reply: the peer runs the message through its `.ipc.on.async` hook (or default evaluation) and sends nothing back.
+
+Not waiting for a reply is not the same as never waiting. `.ipc.post` writes the whole message before it returns: first any bytes already queued on the connection (multicast fan-out), then the message itself. When the peer is not reading (busy evaluating, or slow) and the socket buffer, or the ring of a shared-memory or RDMA connection, is full, `.ipc.post` blocks the calling thread until the peer makes room. There is no deadline, and the thread's poll loop does not run meanwhile, so a server that posts to a stalled client stops serving its other clients until that client reads. The message is not put on the connection's transmit queue, so `.ipc.txlimit` does not bound it and the queue figures of `.ipc.handle` do not count it. The one exception is the close hook of a connection the peer ended (see [`.ipc.close`](#ipc-close)): there a message that cannot go out at once raises `io`.
 
 Because no response is returned, the only failures the caller can observe are **local** ones. A remote evaluation error is logged on the receiving side and dropped — it never reaches the sender.
 
