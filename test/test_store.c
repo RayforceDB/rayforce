@@ -2369,7 +2369,12 @@ static test_result_t test_parted_append_target_unreadable(void) {
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
     TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 'u))"), 1);
 
-    char root[1024], cur[1100], saved[512], tdir[1100], moved[1100];
+    /* each path is sized from its source's capacity plus its suffix and
+     * NUL, so none of the snprintf calls below can truncate */
+    char root[1024], saved[512];
+    char tdir[sizeof(root) + sizeof("/2024.01.15/t")];
+    char cur[sizeof(tdir) + sizeof("/.current")];
+    char moved[sizeof(root) + sizeof("/2024.01.15/t.kept")];
     snprintf(root, sizeof(root), "%s", ray_test_tmp(TGT));
     snprintf(tdir, sizeof(tdir), "%s/2024.01.15/t", root);
     snprintf(cur, sizeof(cur), "%s/.current", tdir);
