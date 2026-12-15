@@ -2020,6 +2020,8 @@ static void parted_append_teardown(void) {
     ray_parted_test_lock_churn(0, 0);
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_lck"));
     (void)unlink(ray_test_tmp("/tmp/rf_parted_append_flt.sym"));
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_tgt"));
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_case"));
     ray_runtime_destroy(g_append_rt);
 }
 static int64_t parted_append_count(const char* q) {
@@ -2336,6 +2338,162 @@ static test_result_t test_parted_append_root_faults(void) {
     PASS();
 }
 #undef FLT
+
+/* .db.parted.append (#2797): the table appended to is looked at strictly in
+ * every partition.  A directory of it whose manifest is broken (corrupt), or
+ * an entry of its name that stat cannot follow (io), is that error, refused
+ * before anything is written: not "missing", so no advice to run
+ * .db.parted.fill, no new partition, no staging directory.  Restored, the
+ * root mounts as before and the same append goes through.  A table that is
+ * really absent from a partition (no entry) is still refused as one fill
+ * repairs. */
+#define TGT "/tmp/rf_parted_append_tgt"
+static test_result_t tgt_refused(const char* q, const char* want_code, const char* part) {
+    ray_t* r = append_eval(q);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), want_code);
+    const char* m = ray_err_msg(r);
+    TEST_ASSERT_TRUE(m && strstr(m, "cannot read table") && strstr(m, part));
+    TEST_ASSERT_TRUE(!strstr(m, "fill") && !strstr(m, "published"));
+    ray_error_free(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec \"[ ! -e " TGT "/2024.01.17 ] && "
+                                         "[ -z \\\"$(ls -A " TGT " | grep parted-append)\\\" ]\")"), 0);
+    PASS();
+}
+static test_result_t test_parted_append_target_unreadable(void) {
+    ray_t* r = append_eval("(do (.sys.exec \"rm -rf " TGT "\") "
+                           "(set R \"" TGT "\") "
+                           "(.db.parted.append R 't 2024.01.15 (table [v] (list [1]))) "
+                           "(.db.parted.append R 't 2024.01.16 (table [v] (list [2]))) "
+                           "(.db.parted.append R 'u 2024.01.16 (table [w] (list [8]))) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 'u))"), 1);
+
+    char root[1024], cur[1100], saved[512], tdir[1100], moved[1100];
+    snprintf(root, sizeof(root), "%s", ray_test_tmp(TGT));
+    snprintf(tdir, sizeof(tdir), "%s/2024.01.15/t", root);
+    snprintf(cur, sizeof(cur), "%s/.current", tdir);
+    bool had_cur = sib_read(cur, saved, sizeof(saved));
+
+    const char* later = "(.db.parted.append R 't 2024.01.17 (table [v] (list [3])))";
+    const char* last  = "(.db.parted.append R 't 2024.01.16 (table [v] (list [3])))";
+    /* a manifest that is not one, in a partition before the last */
+    TEST_ASSERT_TRUE(sib_write(cur, "garbage\n"));
+    test_result_t tr = tgt_refused(later, "corrupt", "2024.01.15");
+    if (tr.status != TEST_PASS) return tr;
+    tr = tgt_refused(last, "corrupt", "2024.01.15");
+    if (tr.status != TEST_PASS) return tr;
+    if (had_cur) TEST_ASSERT_TRUE(sib_write(cur, saved));
+    else TEST_ASSERT_EQ_I(unlink(cur), 0);
+#ifndef RAY_OS_WINDOWS
+    /* an entry of the table's name that stat cannot follow: a dangling link */
+    snprintf(moved, sizeof(moved), "%s/2024.01.15/t.kept", root);
+    TEST_ASSERT_EQ_I(rename(tdir, moved), 0);
+    TEST_ASSERT_EQ_I(symlink("nowhere", tdir), 0);
+    tr = tgt_refused(later, "io", "2024.01.15");
+    if (tr.status != TEST_PASS) return tr;
+    TEST_ASSERT_EQ_I(unlink(tdir), 0);
+    TEST_ASSERT_EQ_I(rename(moved, tdir), 0);
+#else
+    (void)moved;
+#endif
+
+    /* restored: the root mounts as before, and the append goes through */
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 't))"), 2);
+    TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get R 't) 'v))"), 3);
+    r = append_eval(later);
+    TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r)); if (r) ray_release(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 't))"), 3);
+
+    /* really absent from a partition: refused as one fill repairs */
+    TEST_ASSERT_EQ_I(ray_test_rm_rf(ray_test_tmp(TGT "/2024.01.15/u")), 0);
+    r = append_eval("(.db.parted.append R 'u 2024.01.17 (table [w] (list [9])))");
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "corrupt");
+    TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), "partition 2024.01.15 has no table u") &&
+                     strstr(ray_err_msg(r), ".db.parted.fill"));
+    ray_error_free(r);
+    PASS();
+}
+#undef TGT
+
+/* .db.parted.append (#2797): a table is named as its directory is listed.
+ * Where a lookup finds the table under another spelling (FOLD_CASE: looked
+ * up lower-cased, as a case-insensitive filesystem does; the listing stays
+ * exact), appending under that spelling is refused before anything is
+ * staged, at a later key (where an empty copy of the listed table would
+ * otherwise be staged over the rows) and at the last key; the listed
+ * spelling still appends.  Without the hook the filesystem decides: where it
+ * folds case the same refusal; where it does not, 'Trades is a table of its
+ * own and 'trades keeps its rows. */
+#define CSE "/tmp/rf_parted_append_case"
+static bool cse_folds(const char* root) {
+    char a[1100], b[1100];
+    snprintf(a, sizeof(a), "%s/CaseProbe", root);
+    snprintf(b, sizeof(b), "%s/caseprobe", root);
+    if (!sib_write(a, "x")) return false;
+    struct stat st;
+    bool folds = stat(b, &st) == 0;
+    (void)unlink(a);
+    return folds;
+}
+static test_result_t cse_refused(const char* q) {
+    ray_t* r = append_eval(q);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "domain");
+    TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), "under another spelling"));
+    ray_error_free(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec \"[ ! -e " CSE "/2024.01.16 ] && [ ! -e " CSE "/2024.01.17 ] && "
+                                         "[ -z \\\"$(ls -A " CSE " | grep parted-append)\\\" ]\")"), 0);
+    PASS();
+}
+static test_result_t test_parted_append_case_alias(void) {
+    ray_t* r = append_eval("(do (.sys.exec \"rm -rf " CSE "\") "
+                           "(set R \"" CSE "\") "
+                           "(.db.parted.append R 'trades 2024.01.15 (table [v] (list [1]))) "
+                           "(.db.parted.append R 'q 2024.01.15 (table [w] (list [5]))) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+
+    ray_parted_test_fault(RAY_PA_FAULT_FOLD_CASE);
+    test_result_t tr = cse_refused("(.db.parted.append R 'Trades 2024.01.16 (table [v] (list [2])))");
+    if (tr.status == TEST_PASS)
+        tr = cse_refused("(.db.parted.append R 'Trades 2024.01.15 (table [v] (list [2])))");
+    ray_parted_test_fault(0);
+    if (tr.status != TEST_PASS) return tr;
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 'trades))"), 1);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 'q))"), 1);
+
+    /* the listed spelling appends, the hook armed or not */
+    ray_parted_test_fault(RAY_PA_FAULT_FOLD_CASE);
+    r = append_eval("(.db.parted.append R 'trades 2024.01.16 (table [v] (list [2])))");
+    ray_parted_test_fault(0);
+    TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r)); if (r) ray_release(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 'trades))"), 2);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 'q))"), 1);
+
+    char root[1024];
+    snprintf(root, sizeof(root), "%s", ray_test_tmp(CSE));
+    const char* other = "(.db.parted.append R 'Trades 2024.01.17 (table [v] (list [7])))";
+    if (cse_folds(root)) {
+        /* this filesystem folds case: refused as above */
+        r = append_eval(other);
+        TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+        TEST_ASSERT_STR_EQ(ray_err_code(r), "domain");
+        TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), "under another spelling"));
+        ray_error_free(r);
+        TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec \"[ ! -e " CSE "/2024.01.17 ]\")"), 0);
+    } else {
+        /* it tells them apart: a table of its own, nothing lost */
+        r = append_eval(other);
+        TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r)); if (r) ray_release(r);
+        TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 'Trades))"), 1);
+        TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get R 'Trades) 'v))"), 7);
+        TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 'trades))"), 2);
+    }
+    TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get R 'trades) 'v))"), 3);
+    PASS();
+}
+#undef CSE
 
 /* .db.parted.append (#2797): the root's lock is retried only while it is
  * replaced, as failed first appends removing the root they made replace it
@@ -9727,6 +9885,8 @@ const test_entry_t store_entries[] = {
     { "store/parted_append_keeps_shared_root", test_parted_append_keeps_shared_root, append_setup, parted_append_teardown },
     { "store/parted_append_strict_siblings", test_parted_append_strict_siblings, append_setup, parted_append_teardown },
     { "store/parted_append_root_faults",    test_parted_append_root_faults,    append_setup, parted_append_teardown },
+    { "store/parted_append_target_unreadable", test_parted_append_target_unreadable, append_setup, parted_append_teardown },
+    { "store/parted_append_case_alias",     test_parted_append_case_alias,     append_setup, parted_append_teardown },
     { "store/parted_append_lock_churn",     test_parted_append_lock_churn,     append_setup, parted_append_teardown },
     { "store/stream_inline_zone", test_stream_inline_zone, store_setup, store_teardown },
     { "store/zone_acc_sentinel_without_flag", test_zone_acc_sentinel_without_flag, store_setup, store_teardown },

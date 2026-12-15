@@ -86,11 +86,14 @@ void      ray_parted_test_fail_list(bool on);
  * listings are untouched).  DROP_SCAN: the scan that decides whether a failed
  * first append's root is empty fails part way.  STAGE_SYNC: the sync of a
  * staged new partition fails, before its rename publishes it.  SYM_STAT: the
- * stat of the root's .sym fails with EIO. */
+ * stat of the root's .sym fails with EIO.  FOLD_CASE: the append looks a
+ * table up lower-cased, as a case-insensitive filesystem finds it (its
+ * listings stay exact). */
 #define RAY_PA_FAULT_ROOT_LIST  1u
 #define RAY_PA_FAULT_DROP_SCAN  2u
 #define RAY_PA_FAULT_STAGE_SYNC 4u
 #define RAY_PA_FAULT_SYM_STAT   8u
+#define RAY_PA_FAULT_FOLD_CASE  16u
 void      ray_parted_test_fault(unsigned mask);
 /* test hook: the next `replacements` lock attempts of an append find the
  * root's lock file removed (the root too, when empty) just after taking it,

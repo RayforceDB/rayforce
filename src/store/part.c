@@ -1672,6 +1672,13 @@ static ray_t* pa_key_name(ray_t* key, char* out, size_t cap) {
         bool ok = len > 0 && len < cap && len < 256 && p[0] != '.';
         for (size_t i = 0; ok && i < len; i++)
             if (p[i] != '.' && (p[i] < '0' || p[i] > '9')) ok = false;
+#ifdef RAY_OS_WINDOWS
+        /* Windows drops a trailing dot from a directory name: "5." would be
+         * made as "5", and read back as another key (an integer one) */
+        if (ok && p[len - 1] == '.')
+            return ray_error("domain", ".db.parted.append: a symbol key ending in a dot names another directory on Windows, got '%.*s'",
+                             (int)(len < 64 ? len : 64), p);
+#endif
         if (!ok)
             return ray_error("domain", ".db.parted.append: a symbol key names a directory of digits and dots, not starting with a dot, got '%.*s'",
                              (int)(len < 64 ? len : 64), p);
@@ -1762,7 +1769,7 @@ static ray_err_t pa_lock(const char* root, ray_fd_t* fd, bool* created, bool* ch
             /* test hook: another writer commits to the root between our
              * first look at it and the lock */
             char keep[PA_PATH_CAP];
-            if (pa_path(keep, "%s/keep", root)) (void)mkdir(keep, 0755);
+            if (pa_path(keep, "%s/keep", root)) (void)ray_mkdir(keep);
         }
         ray_fd_t f = ray_file_open(path, RAY_OPEN_READ | RAY_OPEN_WRITE | RAY_OPEN_CREATE);
         if (f == RAY_FD_INVALID) {
@@ -1984,6 +1991,52 @@ static ray_err_t pa_write_empty_of(const char* src, const char* dir, const char*
     return e;
 }
 
+/* An append's look at table `tname` in partition `part` (see
+ * strict_table_entry): RAY_OK with *has, false only where nothing is there,
+ * or a directory with neither a manifest nor a schema.  A table that is there
+ * but cannot be read (an unreadable or broken manifest or schema) is that
+ * error, never "no table": taken for missing, it would turn an unreadable
+ * table into the advice to run .db.parted.fill, or into an empty copy
+ * written beside it.  Fill keeps its own, yes/no look (partition_has_table).
+ * FOLD_CASE (test hook) looks the name up lower-cased, as a case-insensitive
+ * filesystem finds it. */
+static ray_err_t pa_probe_table(const char* root, const char* part,
+                                const char* tname, bool* has) {
+    *has = false;
+    char tdir[PA_PATH_CAP];
+    if (!pa_path(tdir, "%s/%s/%s", root, part, tname)) return RAY_ERR_RANGE;
+    if (pa_fault(RAY_PA_FAULT_FOLD_CASE)) {
+        size_t off = strlen(tdir) - strlen(tname);
+        for (size_t i = off; tdir[i]; i++)
+            if (tdir[i] >= 'A' && tdir[i] <= 'Z') tdir[i] = (char)(tdir[i] - 'A' + 'a');
+    }
+    return strict_table_entry(tdir, has);
+}
+
+/* Is `name` an entry of directory `dir` under exactly that spelling?  The
+ * listing, not a lookup, says so: a case-insensitive filesystem (macOS and
+ * Windows by default, a casefolded Linux directory) finds "trades" for
+ * "Trades", and Windows drops a trailing dot or space; where the filesystem
+ * tells the names apart the two agree.  RAY_OK with *listed, or the
+ * listing's error. */
+static ray_err_t pa_entry_listed(const char* dir, const char* name, bool* listed) {
+    *listed = false;
+    DIR* d = opendir(dir);
+    if (!d) return RAY_ERR_IO;
+    ray_err_t e = RAY_OK;
+    for (;;) {
+        errno = 0;
+        struct dirent* ent = readdir(d);
+        if (!ent) {
+            if (errno != 0) e = RAY_ERR_IO;
+            break;
+        }
+        if (strcmp(ent->d_name, name) == 0) { *listed = true; break; }
+    }
+    closedir(d);
+    return e;
+}
+
 ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key,
                          ray_t* rows, ray_index_opt_t index, bool durable) {
     if (!db_root || !*db_root || !table_name)
@@ -1992,6 +2045,16 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
         strstr(table_name, "..") || table_name[0] == '.' || !table_name[0])
         return ray_error("domain", ".db.parted.append: table name '%s' must be a plain name (no '/', '..' or leading '.')",
                          EPATH(table_name));
+#ifdef RAY_OS_WINDOWS
+    {
+        /* Windows drops a trailing dot or space from a name: the table would
+         * be made, and listed, under another name */
+        char last = table_name[strlen(table_name) - 1];
+        if (last == '.' || last == ' ')
+            return ray_error("domain", ".db.parted.append: table name '%s' ends in a dot or space, which Windows drops",
+                             EPATH(table_name));
+    }
+#endif
     uint8_t want = key && !RAY_IS_ERR(key) ? pa_key_mc(key->type) : PA_MC_NONE;
     if (want == PA_MC_NONE || RAY_ATOM_IS_NULL(key))
         return ray_error("type", ".db.parted.append: the partition key must be a non-null date, timestamp, i64 or sym atom, got %s",
@@ -2128,8 +2191,15 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
     if (np > 0) {
         has = (bool*)ray_calloc_raw((size_t)np * sizeof(bool));
         if (!has) { err = ray_error("oom", NULL); goto done; }
-        for (int64_t p = 0; p < np; p++)
-            if ((has[p] = partition_has_table(root, parts[p], table_name))) nhas++;
+        for (int64_t p = 0; p < np; p++) {
+            ray_err_t pe = pa_probe_table(root, parts[p], table_name, &has[p]);
+            if (pe != RAY_OK) {
+                err = ray_error(ray_err_code_str(pe), ".db.parted.append: cannot read table %s in partition %s (%s)",
+                                EPATH(table_name), parts[p], ray_err_code_str(pe));
+                goto done;
+            }
+            if (has[p]) nhas++;
+        }
     }
     if (nhas > 0 && nhas < np) {
         int64_t miss = 0;
@@ -2137,6 +2207,29 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
         err = ray_error("corrupt", ".db.parted.append: partition %s has no table %s, which other partitions have; "
                         ".db.parted.fill adds it", parts[miss], table_name);
         goto done;
+    }
+    if (nhas > 0) {
+        /* The rows go into the last partition's table, or beside empty
+         * copies of its other tables: it must be listed under this very
+         * name.  Found under another spelling (a case-insensitive or
+         * name-normalizing filesystem), the append would grow that table
+         * under a name readers do not list, or stage an empty copy of it
+         * over the rows; refused, before anything is staged. */
+        char ldir[PA_PATH_CAP];
+        bool listed = false;
+        ray_err_t le = pa_path(ldir, "%s/%s", root, parts[np - 1]) ? RAY_OK : RAY_ERR_RANGE;
+        if (le == RAY_OK) le = pa_entry_listed(ldir, table_name, &listed);
+        if (le != RAY_OK) {
+            err = ray_error(ray_err_code_str(le), ".db.parted.append: cannot list the tables of partition %s (%s)",
+                            parts[np - 1], ray_err_code_str(le));
+            goto done;
+        }
+        if (!listed) {
+            err = ray_error("domain", ".db.parted.append: partition %s holds table %s under another spelling "
+                            "(this filesystem does not tell the names apart); append under the name it is listed as",
+                            parts[np - 1], EPATH(table_name));
+            goto done;
+        }
     }
     bool sym_there = false;
     {
