@@ -47,4 +47,36 @@
 (at (select {my: (sum v) r: ((fn [v] (do (let z (+ my (sum v))) z)) [10 20]) from: t by: g}) 'r) -- [33 34]
 (at (select {my: (sum v) r: ((fn [] (do (let d (dict ['X] (list [1 2]))) (let z (+ my (sum d.X))) z))) from: t by: g}) 'r) -- [6 7]
 (at (select {my: (sum v) r: ((fn [] (do (if false (let z (sum missing)) 0) my))) from: t by: g}) 'r) -- [3 4]
+;; An aggregate after a conditional let reads the group's rows until the
+;; let runs. The condition and the selected initializer run just once.
+(at (select {my: (sum v) r: ((fn [] (do (if false (let v [10 20]) 0) (+ my (sum v))))) from: t by: g}) 'r) -- [6 8]
+(at (select {my: (sum v) r: ((fn [] (do (if true (let v [10 20]) 0) (+ my (sum v))))) from: t by: g}) 'r) -- [33 34]
+(at (select {my: (sum v) r: ((fn [] (do (if (> (sum v) 3) (let v [10 20]) 0) (+ my (sum v))))) from: t by: g}) 'r) -- [6 34]
+(at (select {my: (sum v) r: ((fn [] (do (if (== g 0) (let v [30 40]) 0) (+ my (sum (+ v g)))))) from: t by: g}) 'r) -- [73 9]
+(set checks 0)
+(set calls 0)
+(set check2795 (fn [x] (set checks (+ checks 1)) x))
+(set bump2795 (fn [x] (set calls (+ calls 1)) x))
+(at (select {my: (sum v) r: ((fn [] (do (if (check2795 (== g 1)) (let v (sum (bump2795 (+ v 10)))) 0) (+ my (sum v))))) from: t by: g}) 'r) -- [6 18]
+checks -- 2
+calls -- 1
+;; A source read in an initializer does not make the arm eager.
+(at (select {my: (sum v) r: ((fn [] (do (if false (let z (sum (+ v missing))) 0) my))) from: t by: g}) 'r) -- [3 4]
+(select {my: (sum v) r: ((fn [] (do (if (== g 1) (let z (sum (+ v missing))) 0) my))) from: t by: g}) !- name
+;; The earlier output keeps its own scope and its vector per group, even
+;; for a singleton. Renaming the intervening local must leave it unchanged.
+(set twin (at (select {my: (+ v 1) r: ((fn [] (do (let w 100) (if false (let my 10) 0) my))) from: t by: g}) 'r))
+twin -- (list [2 3] [5])
+(at (select {my: (+ v 1) r: ((fn [] (do (let v 100) (if false (let my 10) 0) my))) from: t by: g}) 'r) -- twin
+(at (select {my: (+ v 1) r: ((fn [] (do (let v 100) (if false (let my [10 20]) 0) (sum my)))) from: t by: g}) 'r) -- [5 5]
+(at (select {my: (+ v 1) r: ((fn [x] (do (let v 100) (if (== g 1) (let my 10) 0) (+ my x))) v) from: t by: g}) 'r) -- (list [3 5] [14])
+;; The initializer and the fallback share the earlier output's evaluation.
+(set calls 0)
+(at (select {my: (bump2795 (+ v 1)) r: ((fn [] (do (let v 100) (if (== g 1) (let my (+ my 1)) 0) my))) from: t by: g}) 'r) -- (list [2 3] [6])
+calls -- 1
+(set check2795 0)
+(set bump2795 0)
+(set checks 0)
+(set calls 0)
+(set twin 0)
 (set t 0)
