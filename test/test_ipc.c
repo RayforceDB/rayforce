@@ -5193,12 +5193,12 @@ static test_result_t outbound_close_hook_on(uint16_t port) {
     PASS();
 }
 
-/* ray_ipc_tx_info's conn_id tells a connection from the next one in the
- * same handle (#2380): connections opened one after another, each closed
- * before the next, take one handle and get different ids, and so do two
- * opened back to back, however coarse the clock behind opened_ns.  A stale
- * id closes nothing through ray_ipc_close_serial. */
-static test_result_t outbound_conn_id_on(uint16_t port) {
+/* ray_ipc_handle_serial tells a connection from the next one in the same
+ * handle (#2380): connections opened one after another, each closed before
+ * the next, take one handle and get different serials, and so do two opened
+ * back to back, however coarse the clock behind opened_ns.  A stale serial
+ * closes nothing through ray_ipc_close_serial; the current one closes. */
+static test_result_t outbound_handle_serial_on(uint16_t port) {
     ray_ipc_xport_policy_set(RAY_IPC_XPORT_TCP);
     ray_ipc_tx_info_t ti;
     int64_t h0 = -1;
@@ -5208,28 +5208,27 @@ static test_result_t outbound_conn_id_on(uint16_t port) {
         TEST_ASSERT_TRUE(h >= 0);
         if (i == 0) h0 = h;
         TEST_ASSERT_EQ_I(h, h0);                  /* the freed slot is taken again */
-        TEST_ASSERT_EQ_I(ray_ipc_tx_info(h, &ti), RAY_OK);
-        TEST_ASSERT_FALSE(ti.inbound);
-        TEST_ASSERT_TRUE(ti.conn_id != 0);
-        TEST_ASSERT_TRUE(ti.conn_id > prev);      /* never one handed out before */
-        TEST_ASSERT_TRUE(ti.conn_id == ray_ipc_handle_serial(h));
+        uint64_t id = ray_ipc_handle_serial(h);
+        TEST_ASSERT_TRUE(id != 0);
+        TEST_ASSERT_TRUE(id > prev);              /* never one handed out before */
         TEST_ASSERT_EQ_I(send_i64(h, "(+ 1 2)"), 3);
-        TEST_ASSERT_EQ_I(ray_ipc_tx_info(h, &ti), RAY_OK);
-        TEST_ASSERT_TRUE(ti.conn_id == ray_ipc_handle_serial(h));   /* the same all its life */
+        TEST_ASSERT_TRUE(ray_ipc_handle_serial(h) == id);   /* the same all its life */
         if (prev) {
-            ray_ipc_close_serial(h, prev);        /* the earlier connection's id: not this one */
+            ray_ipc_close_serial(h, prev);        /* the earlier connection's: not this one */
             TEST_ASSERT_EQ_I(ray_ipc_tx_info(h, &ti), RAY_OK);
+            TEST_ASSERT_TRUE(ray_ipc_handle_serial(h) == id);
         }
-        prev = ti.conn_id;
-        ray_ipc_close(h);
+        ray_ipc_close_serial(h, 0);               /* 0 names no connection */
+        TEST_ASSERT_EQ_I(ray_ipc_tx_info(h, &ti), RAY_OK);
+        prev = id;
+        ray_ipc_close_serial(h, id);              /* its own serial closes it */
         TEST_ASSERT_EQ_I(ray_ipc_tx_info(h, &ti), RAY_ERR_IO);
+        TEST_ASSERT_TRUE(ray_ipc_handle_serial(h) == 0);
     }
     int64_t a = connect_retry(port), b = connect_retry(port);
     TEST_ASSERT_TRUE(a >= 0 && b >= 0 && a != b);
-    ray_ipc_tx_info_t ta, tb;
-    TEST_ASSERT_EQ_I(ray_ipc_tx_info(a, &ta), RAY_OK);
-    TEST_ASSERT_EQ_I(ray_ipc_tx_info(b, &tb), RAY_OK);
-    TEST_ASSERT_TRUE(ta.conn_id > prev && tb.conn_id > prev && ta.conn_id != tb.conn_id);
+    uint64_t sa = ray_ipc_handle_serial(a), sb = ray_ipc_handle_serial(b);
+    TEST_ASSERT_TRUE(sa > prev && sb > prev && sa != sb);
     ray_ipc_close(a);
     ray_ipc_close(b);
     PASS();
@@ -5237,18 +5236,18 @@ static test_result_t outbound_conn_id_on(uint16_t port) {
 
 static test_result_t test_ipc_hooks_lifecycle(void)     { return with_server("/tmp/ipc_hooks_life", hooks_lifecycle_on); }
 static test_result_t test_ipc_outbound_close_hook(void) { return with_server("/tmp/ipc_out_close", outbound_close_hook_on); }
-static test_result_t test_ipc_outbound_conn_id(void)    { return with_server("/tmp/ipc_out_conn_id", outbound_conn_id_on); }
+static test_result_t test_ipc_outbound_handle_serial(void) { return with_server("/tmp/ipc_out_serial", outbound_handle_serial_on); }
 #else
 static test_result_t test_ipc_hooks_lifecycle(void)     { SKIP("test/serve.sh needs a POSIX shell"); }
 static test_result_t test_ipc_outbound_close_hook(void) { SKIP("test/serve.sh needs a POSIX shell"); }
-static test_result_t test_ipc_outbound_conn_id(void)    { SKIP("test/serve.sh needs a POSIX shell"); }
+static test_result_t test_ipc_outbound_handle_serial(void) { SKIP("test/serve.sh needs a POSIX shell"); }
 #endif
 
 #ifndef RAY_OS_WINDOWS
 /* A raw client of a listener on this process's poll, past the handshake (no
  * login): the handle it was accepted on, after serving the poll for it, or
  * -1.  *s is its socket. */
-static int64_t conn_id_accept(ray_poll_t* poll, uint16_t port, ray_sock_t* s) {
+static int64_t serial_accept(ray_poll_t* poll, uint16_t port, ray_sock_t* s) {
     *s = ray_sock_connect("127.0.0.1", port, 2000);
     if (*s == RAY_INVALID_SOCK) return -1;
     uint8_t hs[2] = { RAY_SERDE_WIRE_VERSION, 0x00 };
@@ -5263,8 +5262,8 @@ static int64_t conn_id_accept(ray_poll_t* poll, uint16_t port, ray_sock_t* s) {
 }
 
 /* The same on the accepting side (#2380): a client that goes and the next
- * one, accepted on the same handle, have different conn_ids. */
-static test_result_t test_ipc_inbound_conn_id(void) {
+ * one, accepted on the same handle, have different serials. */
+static test_result_t test_ipc_inbound_handle_serial(void) {
     ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
     TEST_ASSERT_NOT_NULL(poll);
     int64_t lid = ray_ipc_listen(poll, 0);
@@ -5275,24 +5274,24 @@ static test_result_t test_ipc_inbound_conn_id(void) {
     uint64_t prev = 0;
     for (int i = 0; i < 3; i++) {
         ray_sock_t s;
-        int64_t h = conn_id_accept(poll, port, &s);
+        int64_t h = serial_accept(poll, port, &s);
         TEST_ASSERT_TRUE(h >= 0);
         if (i == 0) h0 = h;
         TEST_ASSERT_EQ_I(h, h0);
+        uint64_t id = ray_ipc_handle_serial(h);
+        TEST_ASSERT_TRUE(id != 0 && id > prev);
+        prev = id;
         ray_ipc_tx_info_t ti;
-        TEST_ASSERT_EQ_I(ray_ipc_tx_info(h, &ti), RAY_OK);
-        TEST_ASSERT_TRUE(ti.conn_id != 0 && ti.conn_id > prev);
-        TEST_ASSERT_TRUE(ti.conn_id == ray_ipc_handle_serial(h));
-        prev = ti.conn_id;
         ray_sock_close(s);                       /* the peer hangs up; the loop closes it */
         for (int j = 0; j < 1000 && ray_ipc_tx_info(h, &ti) == RAY_OK; j++) ray_poll_run_for(poll, 10);
         TEST_ASSERT_EQ_I(ray_ipc_tx_info(h, &ti), RAY_ERR_IO);
+        TEST_ASSERT_TRUE(ray_ipc_handle_serial(h) == 0);
     }
     ray_poll_deregister(poll, lid);
     PASS();
 }
 #else
-static test_result_t test_ipc_inbound_conn_id(void) { SKIP("raw client sockets are POSIX here"); }
+static test_result_t test_ipc_inbound_handle_serial(void) { SKIP("raw client sockets are POSIX here"); }
 #endif
 
 /* ---- #1489: a client's cancel ends a (.time.sleep) on the server -------
@@ -7014,8 +7013,8 @@ const test_entry_t ipc_entries[] = {
     { "ipc/send_lazy_msg",               test_ipc_send_lazy_msg,                  ipc_setup, ipc_teardown },
     { "ipc/hooks_lifecycle",             test_ipc_hooks_lifecycle,                ipc_setup, ipc_teardown },
     { "ipc/outbound_close_hook",         test_ipc_outbound_close_hook,            ipc_setup, ipc_teardown },
-    { "ipc/outbound_conn_id",            test_ipc_outbound_conn_id,               ipc_setup, ipc_teardown },
-    { "ipc/inbound_conn_id",             test_ipc_inbound_conn_id,                ipc_setup, ipc_teardown },
+    { "ipc/outbound_handle_serial",      test_ipc_outbound_handle_serial,         ipc_setup, ipc_teardown },
+    { "ipc/inbound_handle_serial",       test_ipc_inbound_handle_serial,          ipc_setup, ipc_teardown },
     { "ipc/hooks_auth_narrow",           test_ipc_hooks_auth_narrow,              ipc_setup, ipc_teardown },
 #ifdef DEBUG
     { "ipc/auth_clears_credentials",     test_ipc_auth_clears_credentials,        ipc_setup, ipc_teardown },

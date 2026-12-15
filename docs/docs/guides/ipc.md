@@ -375,22 +375,22 @@ The IPC layer is also accessible from C, enabling you to embed Rayforce clients 
 | `ray_ipc_send(handle, msg)` | Synchronous send: serialize `msg`, send, wait for response, return deserialized result. |
 | `ray_ipc_send_async(handle, msg)` | Fire-and-forget send: serialize and send `msg` without waiting for a response. |
 | `ray_ipc_close(handle)` | Close the connection and free the handle. |
-| `ray_ipc_tx_info(handle, &info)` | Fill a `ray_ipc_tx_info_t` for a live connection, or answer `RAY_ERR_IO` for a handle that holds none: its transmit limits and backlog, `inbound`, `transport`, `opened_ns` (when it was accepted or opened) and `conn_id`. `conn_id` is the connection's identity: never 0, the same for its whole life, and never given to another connection in the process. |
-| `ray_ipc_handle_serial(handle)` / `ray_ipc_close_serial(handle, serial)` | The `conn_id` of the connection at `handle` (0 for none), and a close that does nothing when `handle` holds another connection by now. |
+| `ray_ipc_tx_info(handle, &info)` | Fill a `ray_ipc_tx_info_t` for a live connection, or answer `RAY_ERR_IO` for a handle that holds none: its transmit limits and backlog, `inbound`, `transport` and `opened_ns` (when it was accepted or opened). |
+| `ray_ipc_handle_serial(handle)` | The serial of the connection at `handle`, or 0 when it holds none. The serial is the connection's identity: never 0, the same for its whole life, and never given to another connection in the process. |
+| `ray_ipc_close_serial(handle, serial)` | Close the connection at `handle` only if its serial is still `serial`; otherwise, or for a `serial` of 0, do nothing. |
 | `ray_poll_set_restricted(poll, restricted)` | Make connections created afterward evaluate in restricted (read-only) mode. Call before servicing an embedded listener. |
 | `ray_ipc_listen_at(poll, host, port)` | Listen on the given poll loop, on one IPv4 or IPv6 address (`NULL`: every IPv4 interface; an IPv6 address listens on IPv6 only). Port 0 takes a free port. Returns the listener id, or -1 with `errno` set. Used by `-p` mode. |
 | `ray_poll_listener_port(poll, id)` | The port a listener is bound to (the kernel's, for port 0), or -1 for an id that is not a TCP listener. |
 | `ray_poll_listener_close(poll, id)` | Stop listening; the connections the listener accepted stay open. |
 
-A handle is a slot number: once a connection closes, the next connection opened or accepted can take the same handle. That includes a close done by the poll loop when the peer hangs up. A program that keeps a handle for later keeps its `conn_id` too, read with `ray_ipc_tx_info` right after the open. Before it sends on the handle or closes it, it checks that `conn_id` is still the one there. Do not use `opened_ns` for this check: it is wall-clock time, and two connections opened within one tick of a coarse clock share it.
+A handle is a slot number: once a connection closes, the next connection opened or accepted can take the same handle. That includes a close done by the poll loop when the peer hangs up. A program that keeps a handle for later keeps its serial too, read with `ray_ipc_handle_serial` right after the open. Before it sends on the handle, it checks that the serial is still the one there, and it closes with `ray_ipc_close_serial`. Do not use `opened_ns` from `ray_ipc_tx_info` for this check: it is wall-clock time, and two connections opened within one tick of a coarse clock share it.
 
 ```c
-ray_ipc_tx_info_t info;
-uint64_t id = ray_ipc_tx_info(h, &info) == RAY_OK ? info.conn_id : 0;
+uint64_t serial = ray_ipc_handle_serial(h);
 /* ... later ... */
-if (ray_ipc_tx_info(h, &info) == RAY_OK && info.conn_id == id)
+if (serial && ray_ipc_handle_serial(h) == serial)
     ray_ipc_send_async(h, msg);   /* still our connection */
-ray_ipc_close_serial(h, id);      /* closes only our connection */
+ray_ipc_close_serial(h, serial);  /* closes only our connection */
 ```
 
 An embedded read-only server can use only the public, pointer-based API:
