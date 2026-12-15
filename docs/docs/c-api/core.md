@@ -613,6 +613,12 @@ int64_t name = ray_sym_intern("price", 5);
 tbl = ray_table_add_col(tbl, name, price_vec);
 ```
 
+Unlike Rayfall's `table`, this function allows duplicate or empty names and
+columns of different lengths. The caller must ensure distinct, nonempty names
+and equal row counts before using the finished table. See
+[Column Name Management](../data-types/collections.md#column-name-management)
+for renaming and serialization.
+
 ### ray_table_get_col
 
 Looks up a column by symbol ID. Returns the column vector, borrowed: not released by the caller, valid while the table lives and that column is not replaced. Returns `NULL` if not found, for a value that is not a table, and also for an encoded column that fails to decode (use `ray_table_col` to get that error).

@@ -143,12 +143,16 @@ ray> (set t (table [sym price qty] (list [AAPL GOOG MSFT] [150.0 140.0 380.0] [1
 ray> (select {from:t where: (> price 145.0)})
 ```
 
-Column names are distinct and none is the empty symbol. `table`, `xcol`,
+Rayfall tables require distinct, nonempty column names and equal row counts. `table`, `xcol`,
 `xcols`, `xkey`, a `select`'s result, a CSV header, a splayed table read from
 disk and a table decoded with `de` or over IPC each refuse a repeated name or
 an empty one with a `domain` error that names it:
 
 ```lisp
+ray> (count (table [a b] (list [1] [2])))
+1
+ray> (table [a b] (list [1] [2 3]))
+error: domain: table: all columns must have 1 rows, got 2
 ray> (table [a a] (list [1] [2]))
 error: domain: table: duplicate column name `a`
 ```
@@ -184,9 +188,10 @@ A table is a `ray_t` with `type = RAY_TABLE` (98). Internally it contains:
 - **Columns** — a list of typed vectors, one per column
 
 ```c
-// C API: table construction
-ray_t* tbl = ray_table_new(3);               // 3 columns
-ray_table_add_col(tbl, sym_id, col_vec);      // add named column
+// C API: add a column to a new table
+ray_t* tbl = ray_table_new(3);               // capacity for 3 columns
+tbl = ray_table_add_col(tbl, sym_id, col_vec); // consumes tbl, retains col_vec on success
+if (!tbl || RAY_IS_ERR(tbl)) return tbl;       // propagate failure to the caller
 
 // Access
 ray_t* col = ray_table_get_col(tbl, sym_id); // by name (symbol ID)
@@ -196,6 +201,11 @@ int64_t nc = ray_table_ncols(tbl);           // column count
 ray_t* sch = ray_table_schema(tbl);          // I64 vec of col name IDs
 ```
 
+Rayfall's `table` rejects columns of unequal length. In C, `ray_table_add_col`
+checks that the column is list/vector-like but does not compare row counts
+or check for duplicate or empty names. `ray_table_nrows` reads the first
+column, so it cannot tell you whether the others match.
+
 ### Column Name Management
 
 | C Function | Description |
@@ -203,6 +213,16 @@ ray_t* sch = ray_table_schema(tbl);          // I64 vec of col name IDs
 | `ray_table_col_name(tbl, idx)` | Get symbol ID of column at index |
 | `ray_table_set_col_name(tbl, idx, id)` | Rename column at index |
 | `ray_table_schema(tbl)` | Get the full schema as an I64 vector |
+
+`ray_table_set_col_name` also allows duplicate and empty names. Hold the
+only reference to the table and use a valid index (an out-of-range index
+is a no-op returning `RAY_OK`). Check for `RAY_ERR_OOM`, which leaves the
+table unchanged. For example, swapping
+two names can temporarily give both columns the same name. Keep intermediate
+states private. Before querying, sharing or serializing the table, ensure
+that every name is distinct and nonempty and all columns have the same row
+count. Serialization can succeed even when `de` or the IPC receiver will
+reject the table with a `domain` error.
 
 ## Dictionaries
 
@@ -223,17 +243,26 @@ The `{…}` literal is the convenient surface but is narrower than the API.  The
 - Bareword keys → `RAY_SYM` vec.  Identifier characters (letters, digits, `_`, `-`) are *all* interned as symbols — so `{1: "a"}` looks like an integer-keyed dict but actually stores the symbol named `"1"`, and `(at d 1)` with an `i64` atom will *miss*.
 - Quoted-string keys → `RAY_STR` vec.  A mix of bareword and quoted keys in the same literal falls back to a `RAY_LIST` of boxed atoms.
 
-Keys are distinct. `dict`, the `{…}` literal and a dict decoded with `de` or
+Rayfall dictionaries require distinct keys. `dict`, the `{…}` literal and a dict decoded with `de` or
 over IPC refuse a key equal to an earlier one, equal as a lookup compares them
 (a null equals a null, `-0.0` equals `0.0`), and the empty symbol, with a
 `domain` error that names the key:
 
 ```lisp
+ray> (dict [1 2] [10 20])
+{1:10 2:20}
 ray> {a: 1 a: 2}
 error: domain: dict: duplicate key `a`
 ray> (dict [1 2 1] [10 20 30])
 error: domain: dict: duplicate key 1
 ```
+
+In C, `ray_dict_new` consumes both inputs even on failure. It checks that
+both are lists or vectors with equal counts, but leaves key validation to
+the caller. Exclude the empty symbol and ensure keys are distinct under
+lookup equality. For example, `[1 2]` and `[10 20]` form a valid dictionary,
+but replacing the keys with `[1 1]` can produce a dictionary that serializes
+successfully and fails with `domain` on decode (`de` or IPC).
 
 To build a dict whose keys are real `RAY_I64` / `RAY_GUID` / temporal values — i.e. ones a numeric or temporal lookup atom will actually match, a number of another width included — use `(dict keys vals)` with an explicitly typed keys vector or call `ray_dict_new` from C.  `==` of two dicts whose keys differ in type matches their keys as `atom_eq` does.
 
