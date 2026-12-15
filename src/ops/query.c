@@ -36030,7 +36030,7 @@ static ray_t* select_alias_subst(ray_t* expr, void* vctx) {
             if (c->names[i] != expr->i64) continue;
             if (c->kinds[i] == SEL_ALIAS_GROUP) {
                 if (c->in_agg) {
-                    ray_t* s = ray_sym_str(expr->i64);
+                    ray_t* s = query_out_name_str(expr->i64);
                     return ray_error("domain",
                         "select by: `%.*s` is an aggregate of the group and cannot be aggregated again",
                         s ? (int)ray_str_len(s) : 1, s ? ray_str_ptr(s) : "?");
@@ -40709,24 +40709,25 @@ static bool ord_names_mask(ray_t* e, uint64_t mask, ray_t* keys, int64_t at, con
     return false;
 }
 
+/* The order pass runs before qfa_canon. A call through an alias of
+ * quote is data too: never put a private name in its argument. */
+static bool ord_quote_head(ray_t* h) {
+    if (select_quote_head(h)) return true;
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+        ray_t* fn = ray_env_get_head(h->i64);
+        if (fn && fn->type == -RAY_SYM && ray_sym_is_dotted(h->i64)) fn = ray_env_get_global(fn->i64);
+        h = fn;
+    }
+    return qfa_form_of(h) == QFA_QUOTE;
+}
+
 /* Does `e` read the name `id` freely (a name, or a dotted path through it)? */
 static bool ord_reads(ray_t* e, int64_t id, int depth) {
     if (!e || depth > 64) return false;
     if (e->type == -RAY_SYM) return !(e->attrs & ATTR_QUOTED) && ord_head(e->i64) == id;
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
-    if (select_quote_head(((ray_t**)ray_data(e))[0]) || ord_binds(e, id)) return false;
+    if (ord_quote_head(((ray_t**)ray_data(e))[0]) || ord_binds(e, id)) return false;
     for (int64_t i = 0; i < e->len; i++) if (ord_reads(((ray_t**)ray_data(e))[i], id, depth + 1)) return true;
-    return false;
-}
-
-/* Does `e` hold the quoted name `id` ('id, or a dotted path through it)?
- * A select's output reads such a name as the output's column, which the
- * rename does not see. */
-static bool ord_quotes(ray_t* e, int64_t id, int depth) {
-    if (!e || depth > 64) return false;
-    if (e->type == -RAY_SYM) return (e->attrs & ATTR_QUOTED) && ord_head(e->i64) == id;
-    if (e->type != RAY_LIST) return false;
-    for (int64_t i = 0; i < e->len; i++) if (ord_quotes(((ray_t**)ray_data(e))[i], id, depth + 1)) return true;
     return false;
 }
 
@@ -40760,10 +40761,14 @@ static ray_t* ord_dotted_call(ray_t* e, int64_t id, int64_t to) {
 /* `e` with each free read of `id` read as `to`: owned. */
 static ray_t* ord_rename(ray_t* e, int64_t id, int64_t to, int depth) {
     if (!e) return NULL;
-    if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED) && ord_head(e->i64) == id)
-        return e->i64 == id ? ray_sym(to) : ord_dotted_call(e, id, to);
+    if (e->type == -RAY_SYM) {
+        /* In a later projection 'id reads the alias just like id. Only
+         * bare names walk dotted paths. A (quote ...) below stays data. */
+        if (e->i64 == id) return ray_sym(to);
+        if (!(e->attrs & ATTR_QUOTED) && ord_head(e->i64) == id) return ord_dotted_call(e, id, to);
+    }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 64 ||
-        select_quote_head(((ray_t**)ray_data(e))[0]) || ord_binds(e, id)) {
+        ord_quote_head(((ray_t**)ray_data(e))[0]) || ord_binds(e, id)) {
         ray_retain(e);
         return e;
     }
@@ -40946,11 +40951,6 @@ static ray_t* query_outputs_in_order(ray_t* dict, bool upd, int64_t** from, int6
         for (int64_t k = j; k < nkeys && !helper; k++)
             helper = !select_clause_key(rid, sym_cell_runtime_id(keys, k)) && query_expr_has_helper(vs[k]);
         if (helper) continue;
-        /* a later output quoting the name reads it as the output's column */
-        bool quoted = false;
-        for (int64_t k = j + 1; k < nkeys && !quoted && !upd; k++)
-            quoted = !select_clause_key(rid, sym_cell_runtime_id(keys, k)) && ord_quotes(vs[k], kj, 0);
-        if (quoted) continue;
         fr[*n] = kj;
         tt[*n] = query_hidden_id(QH_ORD, j);
         (*n)++;

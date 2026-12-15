@@ -48,13 +48,28 @@
 ;; a query that runs code by name is left as written
 (at (select {s: (sum v) r: (eval 'N) N: (sum v) from: t by: g}) 'r) -- (at (select {s: (sum v) r: (eval 'N) from: t by: g}) 'r)
 (at (select {s: (sum v) r: (resolve 'N) N: (sum v) from: t by: g}) 'r) -- (at (select {s: (sum v) r: (resolve 'N) from: t by: g}) 'r)
-;; a later output quoting the name reads the output: the query is left as written
-(at (select {r: (count N) N: (sum v) b: 'N from: t}) 'b) -- [621]
-(at (select {r: (count N) N: (sum v) b: 'N from: t by: g}) 'b) -- [507 114]
-(at (select {r: (count N) N: (+ v 1) b: 'N from: t}) 'b) -- [301 101 201 6 8 10]
-(cols (select {r: (count N) N: (sum v) b: 'N from: t by: g})) -- [g r N b]
-(at (select {r: (count N) N: (sum v) b: (quote N) from: t}) 'b) -- [N]
-(at (update {r: (count N) N: (sum v) b: 'N from: t}) 'b) -- [N N N N N N]
+;; In the same select, r reads the global and 'N reads the preceding output.
+(select {r: (count N) N: (sum v) b: 'N from: t}) -- (table [r N b] (list [1] [621] [621]))
+(select {r: (count N) N: (sum v) b: 'N from: t by: g}) -- (table [g r N b] (list [0 1] [1 1] [507 114] [507 114]))
+(select {r: (count N) N: (+ v 1) b: 'N from: t}) -- (table [r N b] (list [1 1 1 1 1 1] [301 101 201 6 8 10] [301 101 201 6 8 10]))
+(select {r: (count N) c: (count V) N: (sum v) V: (min v) b: (+ 'N 'V) from: t by: g}) -- (table [g r c N V b] (list [0 1] [1 1] [2 2] [507 114] [7 5] [514 119]))
+;; Only an exact alias is read. An explicit quote keeps its data, even by another name.
+(select {r: (count N) N: (sum v) b: (quote N) from: t}) -- (table [r N b] (list [1] [621] [N]))
+(select {r: (count N) N: (sum v) b: (+ 'N 1) c: (quote N) d: 'N.U from: t by: g}) -- (table [g r N b c d] (list [0 1] [1 1] [507 114] [508 115] [N N] [N.U N.U]))
+(set ordQuote quote)
+(select {r: (count N) N: (sum v) b: (ordQuote 'N) from: t by: g}) -- (table [g r N b] (list [0 1] [1 1] [507 114] [N N]))
+(set ordQuote 0)
+(try (select {r: (count N) N: (sum v) b: (count 'N) from: t by: g}) (fn [e] (at e 'msg))) -- "select by: `N` is an aggregate of the group and cannot be aggregated again"
+;; Reading the output does not replay its leading statement.
+(set ordCalls 0)
+(select {r: (count N) N: (do (set ordCalls (+ ordCalls 1)) (sum v)) b: 'N from: t by: g}) -- (table [g r N b] (list [0 1] [1 1] [507 114] [507 114]))
+ordCalls -- 1
+(set ordCalls 0)
+;; An update does not read its own outputs.
+(set ordUpdate (update {r: (count N) N: (sum v) b: 'N from: t}))
+(at ordUpdate 'r) -- [1 1 1 1 1 1]
+(at ordUpdate 'b) -- [N N N N N N]
+(set ordUpdate 0)
 ;; an update over a select by: with no outputs writes the source column it keeps
 (set t1 (table [g v] (list [1] [10])))
 (cols (update {from: (select {from: t1 by: g}) r: v v: 99})) -- [g v r]
