@@ -940,6 +940,21 @@ ray_err_t ray_index_carry_append(ray_t* src, ray_t* dst);
 ray_t* ray_index_append_take(ray_t* v);
 void   ray_index_append_extend(ray_t* v, ray_t* idx, int64_t n0);
 
+/* ===== An index of a vector's own, off a column file's mapping =====
+ *
+ * A column loaded by mmap carries its index in the file's mapping (the
+ * RAY_INDEX block, or only its child vectors, at mmod 1, or RAY_MARK_MMAP):
+ * a heap copy of the column borrows it without a reference, and the
+ * mapping's owner unmaps it.  ray_index_borrows_mapping says whether `idx`
+ * reads any byte of such a mapping.  ray_index_own_copy answers a
+ * sole-owned heap copy of `idx` of any kind a vector carries (HASH, with
+ * its delta; SORT, BLOOM, ZONE, CHUNK_ZONE, PART, DICT, and a marker-only
+ * NONE): its kind, markers (less RAY_MARK_MMAP), saved aux and scalars as
+ * they were, each child vector copied.  NULL on OOM, and for an index no
+ * vector carries (UKEY); `idx` is never changed. */
+bool   ray_index_borrows_mapping(ray_t* idx);
+ray_t* ray_index_own_copy(ray_t* idx);
+
 /* ===== An index kept through a write that may be undone (#2327) =====
  *
  * An insert or upsert of a named table in place takes each column's index

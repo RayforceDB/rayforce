@@ -1376,20 +1376,97 @@ static test_result_t test_index_hash_region_interrupt(void) {
     PASS();
 }
 
-/* ─── ray_vec_reserve on a mapped column held alone (#2597) ───────────
+/* ─── ray_vec_reserve on a column whose index rides its file's mapping ───
  *
- * Its index rides the column's mapping, which goes when the column is
- * freed: a reserve moving the header to a heap block would carry a pointer
- * into the unmapped region.  The reserve copies the cells to the heap
- * instead; a hash index is carried over as an append carries it, an index
- * of another kind dropped as an append drops it.  A shared column's heap
- * copy, which borrowed the mapped index, gets the same: it outlives the
- * mapping here.  Under ASan a dangling index faults at the lookup or the
- * free. */
+ * A mapped column's index (here a hash and a chunk-zone index) lives in the
+ * column file's mapping, which goes when the column's last holder releases
+ * it; a heap copy of the column borrows that index without a reference.  A
+ * reserve answers a heap vector, which may outlive the mapping, so the
+ * answer gets an index of its own of the same kind, with the same contents,
+ * for an `additional` of 0 as for a positive one: never dropped, never
+ * borrowed.  Three inputs: the mapped column held alone (the reserve
+ * releases the mapping), the mapped column shared (the other holder keeps
+ * it), and a heap copy of the column borrowing its index.  Each allocation
+ * the reserve makes is failed in turn (DEBUG builds): the reserve answers
+ * an owned "oom" and the input is as it was, its index still attached.
+ * Under ASan a borrowed byte read after the mapping is gone faults. */
+
+typedef struct {
+    int      kind;
+    int64_t  built_for_len;
+    uint32_t n_chunks;
+    int64_t  n_groups;
+    int      nch;
+    int8_t   type[4];
+    int64_t  len[4];
+    void*    bytes[4];
+} rsv_snap_t;
+
+static int rsv_children(ray_index_t* ix, ray_t* out[4]) {
+    if (ix->kind == RAY_IDX_HASH) {
+        out[0] = ix->u.hash.table; out[1] = ix->u.hash.gkeys;
+        out[2] = ix->u.hash.offs;  out[3] = ix->u.hash.rows;
+        return 4;
+    }
+    if (ix->kind == RAY_IDX_CHUNK_ZONE) {
+        out[0] = ix->u.chunk_zone.mins;      out[1] = ix->u.chunk_zone.maxs;
+        out[2] = ix->u.chunk_zone.null_bits; out[3] = ix->u.chunk_zone.aggs;
+        return 4;
+    }
+    return 0;
+}
+
+static void rsv_snap(ray_t* v, rsv_snap_t* s) {
+    memset(s, 0, sizeof *s);
+    ray_index_t* ix = ray_index_payload(v->index);
+    s->kind = ix->kind;
+    s->built_for_len = ix->built_for_len;
+    if (ix->kind == RAY_IDX_HASH) s->n_groups = ix->u.hash.n_groups;
+    if (ix->kind == RAY_IDX_CHUNK_ZONE) s->n_chunks = ix->u.chunk_zone.n_chunks;
+    ray_t* ch[4];
+    s->nch = rsv_children(ix, ch);
+    for (int i = 0; i < s->nch; i++) {
+        if (!ch[i]) { s->type[i] = 0; continue; }
+        s->type[i] = ch[i]->type;
+        s->len[i] = ch[i]->len;
+        size_t b = (size_t)ch[i]->len * ray_elem_size(ch[i]->type);
+        s->bytes[i] = malloc(b ? b : 1);
+        memcpy(s->bytes[i], ray_data(ch[i]), b);
+    }
+}
+
+static void rsv_snap_free(rsv_snap_t* s) {
+    for (int i = 0; i < s->nch; i++) free(s->bytes[i]);
+}
+
+/* v's index is s's, child for child; `own`: held by v, not on a mapping. */
+static bool rsv_same(ray_t* v, const rsv_snap_t* s, bool own) {
+    if (!(v->attrs & RAY_ATTR_HAS_INDEX) || !v->index) return false;
+    ray_index_t* ix = ray_index_payload(v->index);
+    if (ix->kind != s->kind || ix->built_for_len != s->built_for_len) return false;
+    if (ix->kind == RAY_IDX_HASH && ix->u.hash.n_groups != s->n_groups) return false;
+    if (ix->kind == RAY_IDX_CHUNK_ZONE && ix->u.chunk_zone.n_chunks != s->n_chunks) return false;
+    if (own && (v->index->mmod != 0 || (ix->markers & RAY_MARK_MMAP))) return false;
+    ray_t* ch[4];
+    if (rsv_children(ix, ch) != s->nch) return false;
+    for (int i = 0; i < s->nch; i++) {
+        if (!ch[i] != !s->type[i]) return false;
+        if (!ch[i]) continue;
+        if (own && ch[i]->mmod != 0) return false;
+        if (ch[i]->type != s->type[i] || ch[i]->len != s->len[i]) return false;
+        size_t b = (size_t)ch[i]->len * ray_elem_size(ch[i]->type);
+        if (memcmp(ray_data(ch[i]), s->bytes[i], b) != 0) return false;
+    }
+    return true;
+}
+
 static test_result_t test_index_mapped_reserve(void) {
     ray_heap_init();
-    for (int kind = 0; kind < 2; kind++) {
-        int64_t n = 600;
+    const int64_t n = 600;
+    for (int kind = 0; kind < 2; kind++)
+    for (int mode = 0; mode < 3; mode++)          /* 0 held alone, 1 shared, 2 a heap copy borrowing */
+    for (int ai = 0; ai < 2; ai++) {
+        int64_t add = ai ? 1000 : 0;
         ray_t* v = ray_vec_new(RAY_I64, n);
         for (int64_t i = 0; i < n; i++) { int64_t x = i * 3; v = ray_vec_append(v, &x); }
         TEST_ASSERT_FALSE(RAY_IS_ERR(v));
@@ -1407,44 +1484,120 @@ static test_result_t test_index_mapped_reserve(void) {
         ray_t* m = ray_col_mmap(path);
         TEST_ASSERT_FALSE(RAY_IS_ERR(m));
         TEST_ASSERT_EQ_U(m->mmod, 1);
-        TEST_ASSERT_TRUE(m->attrs & RAY_ATTR_HAS_INDEX);   /* the index rides the mapping */
+        TEST_ASSERT_EQ_I(ray_index_kind(m), kind ? RAY_IDX_CHUNK_ZONE : RAY_IDX_HASH);
+        TEST_ASSERT_TRUE(ray_index_borrows_mapping(m->index));
+        rsv_snap_t s;
+        rsv_snap(m, &s);
+        uint8_t flags = m->attrs & (RAY_ATTR_SORTED | RAY_ATTR_HAS_NULLS);
+        ray_t* midx = m->index;
 
-        /* Shared: a heap copy with room; the mapped column stays as it was. */
-        ray_retain(m);
-        ray_t* c = ray_vec_reserve(m, 1000);
-        TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c != m);
-        TEST_ASSERT_EQ_U(c->mmod, 0);
-        TEST_ASSERT_EQ_I(c->len, n);
-        TEST_ASSERT_TRUE(ray_block_data_bytes(c) >= (size_t)(n + 1000) * 8);
-        TEST_ASSERT_EQ_I(((int64_t*)ray_data(c))[n - 1], (n - 1) * 3);
-        TEST_ASSERT_TRUE(m->rc == 1 && m->mmod == 1 && m->len == n && (m->attrs & RAY_ATTR_HAS_INDEX));
-        /* The copy holds an index of its own, not one borrowed from the
-         * mapping: it outlives the mapping, released below. */
-        if (kind == 0) TEST_ASSERT_EQ_I(ray_index_kind(c), RAY_IDX_HASH);
-        else TEST_ASSERT_FALSE(c->attrs & RAY_ATTR_HAS_INDEX);
-        TEST_ASSERT_TRUE(!(c->attrs & RAY_ATTR_HAS_INDEX) || c->index->mmod != 1);
+        /* the input the reserve gets */
+        ray_t* in = m;
+        if (mode == 1) ray_retain(m);
+        if (mode == 2) {
+            ray_retain(m);
+            in = ray_cow(m);                 /* a heap copy, the mapped index borrowed */
+            TEST_ASSERT_TRUE(in && !RAY_IS_ERR(in) && in != m && in->mmod == 0);
+            TEST_ASSERT_TRUE(in->index == midx);
+        }
+        uint32_t rc0 = in->rc;
 
-        /* Held alone: copied to the heap, the mapping released. */
-        ray_t* g = ray_vec_reserve(m, 1000);
+        ray_t* g = NULL;
+#ifdef DEBUG
+        int fails = 0;
+        for (int64_t nth = 1; nth < 64; nth++) {
+            ray_alloc_fail_set_for_test(nth, 1);
+            ray_t* got = ray_vec_reserve(in, add);
+            bool fired = ray_alloc_fail_armed_for_test() == 0;
+            ray_alloc_fail_set_for_test(0, 0);
+            if (!fired) { g = got; break; }
+            fails++;
+            TEST_ASSERT_FMT(got && RAY_IS_ERR(got), "kind %d mode %d add %lld: allocation %lld failed, no error",
+                            kind, mode, (long long)add, (long long)nth);
+            TEST_ASSERT_STR_EQ(ray_err_code(got), "oom");
+            ray_error_free(got);
+            /* the input as it was: its reference, cells and borrowed index */
+            TEST_ASSERT_TRUE(in->rc == rc0 && in->len == n && in->index == midx);
+            TEST_ASSERT_TRUE(in->mmod == (mode == 2 ? 0 : 1));
+            TEST_ASSERT_EQ_I(((int64_t*)ray_data(in))[n - 1], (n - 1) * 3);
+            TEST_ASSERT_TRUE((in->attrs & (RAY_ATTR_SORTED | RAY_ATTR_HAS_NULLS)) == flags);
+            TEST_ASSERT_TRUE(rsv_same(in, &s, false));
+        }
+        TEST_ASSERT_FMT(fails > 0, "kind %d mode %d add %lld: no allocation failed", kind, mode, (long long)add);
+#else
+        g = ray_vec_reserve(in, add);
+#endif
         TEST_ASSERT_TRUE(g && !RAY_IS_ERR(g));
         TEST_ASSERT_EQ_U(g->mmod, 0);
+        TEST_ASSERT_TRUE(g->rc == 1);
         TEST_ASSERT_EQ_I(g->len, n);
-        TEST_ASSERT_TRUE(ray_block_data_bytes(g) >= (size_t)(n + 1000) * 8);
+        TEST_ASSERT_TRUE(ray_block_data_bytes(g) >= (size_t)(n + add) * 8);
         TEST_ASSERT_EQ_I(((int64_t*)ray_data(g))[n - 1], (n - 1) * 3);
-        if (kind == 0) {
-            TEST_ASSERT_EQ_I(ray_index_kind(g), RAY_IDX_HASH);
-            TEST_ASSERT_EQ_I(ray_index_find_row(g, 30), 10);
-        } else {
-            TEST_ASSERT_FALSE(g->attrs & RAY_ATTR_HAS_INDEX);
+        TEST_ASSERT_TRUE((g->attrs & (RAY_ATTR_SORTED | RAY_ATTR_HAS_NULLS)) == flags);
+        TEST_ASSERT_FALSE(ray_index_borrows_mapping(g->index));
+        if (mode == 1) {
+            /* the other holder's column as it was */
+            TEST_ASSERT_TRUE(g != m);
+            TEST_ASSERT_TRUE(m->rc == 1 && m->mmod == 1 && m->len == n && m->index == midx);
         }
+        if (mode >= 1) ray_release(m);       /* the mapping's last holder */
+
+        /* The mapping is gone: the answer's index is its own, of the same
+         * kind and contents, and answers. */
+        TEST_ASSERT_TRUE(rsv_same(g, &s, true));
+        if (kind == 0) TEST_ASSERT_EQ_I(ray_index_find_row(g, 30), 10);
+
         int64_t x = -1;
         ray_t* g2 = ray_vec_append(g, &x);
-        TEST_ASSERT_TRUE(g2 == g);
+        TEST_ASSERT_TRUE(g2 && !RAY_IS_ERR(g2));
+        if (add) TEST_ASSERT_TRUE(g2 == g);  /* within the room reserved */
         if (kind == 0) TEST_ASSERT_EQ_I(ray_index_find_row(g2, -1), n);
         ray_release(g2);
-        /* The mapping is gone; the shared copy's index still answers. */
-        if (kind == 0) TEST_ASSERT_EQ_I(ray_index_find_row(c, 30), 10);
-        ray_release(c);
+        rsv_snap_free(&s);
+        unlink(path);
+    }
+    ray_heap_destroy();
+    PASS();
+}
+
+/* The other kinds a fixed-width column file carries keep through a reserve
+ * the same way: the answer's index is its own, of the kind it was. */
+static test_result_t test_index_mapped_reserve_kinds(void) {
+    ray_heap_init();
+    const int64_t n = 600;
+    for (int kind = 0; kind < 4; kind++)
+    for (int ai = 0; ai < 2; ai++) {
+        ray_t* v = ray_vec_new(RAY_I64, n);
+        for (int64_t i = 0; i < n; i++) { int64_t x = i / 50; v = ray_vec_append(v, &x); }
+        TEST_ASSERT_FALSE(RAY_IS_ERR(v));
+        ray_t* w = v;
+        ray_t* r = kind == 0 ? ray_index_attach_sort(&w)
+                 : kind == 1 ? ray_index_attach_zone(&w)
+                 : kind == 2 ? ray_index_attach_bloom(&w)
+                 :             ray_index_attach_part(&w);
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "kind %d: attach", kind);
+        ray_idx_kind_t k = ray_index_kind(w);
+        TEST_ASSERT_TRUE(k != RAY_IDX_NONE);
+
+        char path[] = "/tmp/idx_reserve_k_XXXXXX";
+        int fd = mkstemp(path);
+        TEST_ASSERT_TRUE(fd >= 0);
+        close(fd);
+        TEST_ASSERT_EQ_I(ray_col_save(w, path), RAY_OK);
+        ray_release(w);
+
+        ray_t* m = ray_col_mmap(path);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(m));
+        TEST_ASSERT_FMT(ray_index_kind(m) == k, "kind %d: not mapped back", kind);
+        TEST_ASSERT_TRUE(ray_index_borrows_mapping(m->index));
+        ray_t* g = ray_vec_reserve(m, ai ? 1000 : 0);   /* held alone: the mapping goes */
+        TEST_ASSERT_TRUE(g && !RAY_IS_ERR(g));
+        TEST_ASSERT_EQ_U(g->mmod, 0);
+        TEST_ASSERT_FMT(ray_index_kind(g) == k, "kind %d: answer's index is kind %d", kind, (int)ray_index_kind(g));
+        TEST_ASSERT_FALSE(ray_index_borrows_mapping(g->index));
+        TEST_ASSERT_EQ_I(ray_index_payload(g->index)->built_for_len, n);
+        TEST_ASSERT_EQ_I(((int64_t*)ray_data(g))[n - 1], (n - 1) / 50);
+        ray_release(g);
         unlink(path);
     }
     ray_heap_destroy();
@@ -4872,6 +5025,7 @@ const test_entry_t index_entries[] = {
     { "index/drop_under_shared_cow",         test_index_drop_under_shared_cow,         NULL, NULL },
     { "index/mapped_drop_unmaps_tail", test_index_mapped_drop_unmaps_tail, NULL, NULL },
     { "index/mapped_reserve", test_index_mapped_reserve, NULL, NULL },
+    { "index/mapped_reserve_kinds", test_index_mapped_reserve_kinds, NULL, NULL },
     { "index/hash_narrow_roundtrip", test_index_hash_narrow_roundtrip, NULL, NULL },
     { "index/hash_narrow_interrupted", test_index_hash_narrow_interrupted, NULL, NULL },
     { "index/hash_part_invariant", test_index_hash_part_invariant, NULL, NULL },
