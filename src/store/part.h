@@ -81,6 +81,17 @@ void      ray_parted_test_race_root(bool on);
 /* test hook: on, the listing of the last partition an append copies fails
  * part way, as a readdir error does */
 void      ray_parted_test_fail_list(bool on);
+/* test hook: faults an append meets, a mask; 0 disarms.  ROOT_LIST: the
+ * append's listing of the root's partitions fails part way (readers' own
+ * listings are untouched).  DROP_SCAN: the scan that decides whether a failed
+ * first append's root is empty fails part way.  STAGE_SYNC: the sync of a
+ * staged new partition fails, before its rename publishes it.  SYM_STAT: the
+ * stat of the root's .sym fails with EIO. */
+#define RAY_PA_FAULT_ROOT_LIST  1u
+#define RAY_PA_FAULT_DROP_SCAN  2u
+#define RAY_PA_FAULT_STAGE_SYNC 4u
+#define RAY_PA_FAULT_SYM_STAT   8u
+void      ray_parted_test_fault(unsigned mask);
 
 /* `rows` cells of `type`'s null on the heap: the sentinel ray_vec_set_null
  * writes, HAS_NULLS set; the non-nullable BOOL / U8 read 0; STR cells are
