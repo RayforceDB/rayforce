@@ -257,6 +257,7 @@ static ray_t* cow_full_str(void) {
 typedef ray_t* (*cow_op_t)(ray_t*);
 static ray_t* op_vec_append(ray_t* v)     { int64_t x = 99; return ray_vec_append(v, &x); }
 static ray_t* op_vec_append_raw(ray_t* v) { int64_t x[3] = {7, 8, 9}; return ray_vec_append_raw(v, x, 3); }
+static ray_t* op_vec_reserve(ray_t* v)    { return ray_vec_reserve(v, 1000); }
 static ray_t* op_vec_insert_at(ray_t* v)  { int64_t x = 99; return ray_vec_insert_at(v, 1, &x); }
 static ray_t* op_str_append(ray_t* v)     { return ray_str_vec_append(v, "another long string here", 24); }
 static ray_t* op_str_set(ray_t* v)        { return ray_str_vec_set(v, 0, "a replacement longer than inline", 32); }
@@ -302,6 +303,7 @@ static test_result_t test_cow_failed_write_keeps_input(void) {
     struct { const char* name; ray_t* (*make)(void); cow_op_t op; } cases[] = {
         { "ray_vec_append",      cow_full_i64,  op_vec_append },
         { "ray_vec_append_raw",  cow_full_i64,  op_vec_append_raw },
+        { "ray_vec_reserve",     cow_full_i64,  op_vec_reserve },
         { "ray_vec_insert_at",   cow_full_i64,  op_vec_insert_at },
         { "ray_str_vec_append",  cow_full_str,  op_str_append },
         { "ray_str_vec_set",     cow_full_str,  op_str_set },

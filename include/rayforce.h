@@ -758,8 +758,8 @@ ray_t* ray_vec_new(int8_t type, int64_t capacity);   /* owned, length 0, or owne
 
 ray_t* ray_sym_vec_new(uint8_t sym_width, int64_t capacity);  /* RAY_SYM with adaptive width; owned */
 
-/* The growing writes: ray_vec_append, ray_vec_append_raw, ray_vec_set,
- * ray_vec_insert_at, ray_str_vec_append, ray_str_vec_set,
+/* The growing writes: ray_vec_append, ray_vec_append_raw, ray_vec_reserve,
+ * ray_vec_set, ray_vec_insert_at, ray_str_vec_append, ray_str_vec_set,
  * ray_str_vec_insert_at, ray_str_vec_compact, ray_list_append,
  * ray_list_set and ray_list_insert_at.
  *   On success they take the caller's reference to `vec` (or `list`) and
@@ -805,6 +805,19 @@ ray_t* ray_vec_append(ray_t* vec, const void* elem);   /* growing write; elem co
  * then on: the vector's null flag is raised when one is copied in, as
  * ray_vec_from_raw does, so the caller need not raise it (#2594). */
 ray_t* ray_vec_append_raw(ray_t* vec, const void* src, int64_t count);
+/* Room in the payload block for `additional` more cells of a fixed-width
+ * (non-STR) vector, so that appends totalling that many cells do not
+ * regrow the cells; nothing more is promised (an attached hash index still
+ * allocates as an append extends it).  A growing write with
+ * ray_vec_append_raw's contract (a shared vector copied, a slice detached,
+ * the input untouched on failure).  Only the capacity changes: length,
+ * cells, index and attributes stay.  An index on a column file's mapping,
+ * of any kind, becomes the answer's own copy, also for an `additional` of
+ * 0; with no memory for it the reserve fails.  It may reserve more than
+ * asked (appends' amortized growth), and answers the caller's own vector
+ * also for an `additional` of 0.  Errors: type (not a vector, or STR),
+ * range (additional < 0), oom (too large, or no memory). */
+ray_t* ray_vec_reserve(ray_t* vec, int64_t additional);
 /* Growing write (it takes vec on success: release the answer, not vec);
  * elem copied.  A failure (type, range, oom) answers an owned error, vec
  * untouched and still the caller's. */
