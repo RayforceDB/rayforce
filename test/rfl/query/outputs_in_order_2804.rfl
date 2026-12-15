@@ -48,6 +48,19 @@
 ;; a query that runs code by name is left as written
 (at (select {s: (sum v) r: (eval 'N) N: (sum v) from: t by: g}) 'r) -- (at (select {s: (sum v) r: (eval 'N) from: t by: g}) 'r)
 (at (select {s: (sum v) r: (resolve 'N) N: (sum v) from: t by: g}) 'r) -- (at (select {s: (sum v) r: (resolve 'N) from: t by: g}) 'r)
+;; a later output quoting the name reads the output: the query is left as written
+(at (select {r: (count N) N: (sum v) b: 'N from: t}) 'b) -- [621]
+(at (select {r: (count N) N: (sum v) b: 'N from: t by: g}) 'b) -- [507 114]
+(at (select {r: (count N) N: (+ v 1) b: 'N from: t}) 'b) -- [301 101 201 6 8 10]
+(cols (select {r: (count N) N: (sum v) b: 'N from: t by: g})) -- [g r N b]
+(at (select {r: (count N) N: (sum v) b: (quote N) from: t}) 'b) -- [N]
+(at (update {r: (count N) N: (sum v) b: 'N from: t}) 'b) -- [N N N N N N]
+;; an update over a select by: with no outputs writes the source column it keeps
+(set t1 (table [g v] (list [1] [10])))
+(cols (update {from: (select {from: t1 by: g}) r: v v: 99})) -- [g v r]
+(update {from: (select {from: t1 by: g}) r: v v: 99}) -- (table [g v r] (list [1] [99] [10]))
+(cols (update {r: (count v) v: 1 from: (select {from: t by: g})})) -- [g v k r]
+(set t1 0)
 (set t 0)
 (set N 0)
 (set V 0)

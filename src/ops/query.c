@@ -40719,6 +40719,17 @@ static bool ord_reads(ray_t* e, int64_t id, int depth) {
     return false;
 }
 
+/* Does `e` hold the quoted name `id` ('id, or a dotted path through it)?
+ * A select's output reads such a name as the output's column, which the
+ * rename does not see. */
+static bool ord_quotes(ray_t* e, int64_t id, int depth) {
+    if (!e || depth > 64) return false;
+    if (e->type == -RAY_SYM) return (e->attrs & ATTR_QUOTED) && ord_head(e->i64) == id;
+    if (e->type != RAY_LIST) return false;
+    for (int64_t i = 0; i < e->len; i++) if (ord_quotes(((ray_t**)ray_data(e))[i], id, depth + 1)) return true;
+    return false;
+}
+
 /* A dotted path `e` through the renamed output `id`, read through its new
  * name `to`: (L to), L the lambda (fn [id] e) the fn form's own function
  * makes, an object, so the path walks the output's value as before */
@@ -40843,7 +40854,8 @@ static int ord_from_has_col(ray_t* f, int64_t id, int depth) {
             ray_t* bk = ray_dict_keys(by);
             for (int64_t i = 0; bk && bk->type == RAY_SYM && i < bk->len; i++) if (sym_cell_runtime_id(bk, i) == id) return 1;
         } else return -1;
-        return 0;
+        if (outputs) return 0;
+        /* no output: the source's other columns are kept */
     }
     if (sel && outputs) return 0;
     return ord_from_has_col(inner, id, depth + 1);
@@ -40934,6 +40946,11 @@ static ray_t* query_outputs_in_order(ray_t* dict, bool upd, int64_t** from, int6
         for (int64_t k = j; k < nkeys && !helper; k++)
             helper = !select_clause_key(rid, sym_cell_runtime_id(keys, k)) && query_expr_has_helper(vs[k]);
         if (helper) continue;
+        /* a later output quoting the name reads it as the output's column */
+        bool quoted = false;
+        for (int64_t k = j + 1; k < nkeys && !quoted && !upd; k++)
+            quoted = !select_clause_key(rid, sym_cell_runtime_id(keys, k)) && ord_quotes(vs[k], kj, 0);
+        if (quoted) continue;
         fr[*n] = kj;
         tt[*n] = query_hidden_id(QH_ORD, j);
         (*n)++;
