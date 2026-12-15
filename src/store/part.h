@@ -78,6 +78,9 @@ ray_t*    ray_parted_append(const char* db_root, const char* table_name, ray_t* 
 /* test hook: on, an append that finds its root missing creates a foreign
  * entry in it just before taking the lock (another writer's commit) */
 void      ray_parted_test_race_root(bool on);
+/* test hook: the number the next staging directory of an append takes
+ * (<root>/.parted-append-<pid>-<n>), so a test can name its length */
+unsigned long ray_parted_test_stage_seq(void);
 /* test hook: on, the listing of the last partition an append copies fails
  * part way, as a readdir error does */
 void      ray_parted_test_fail_list(bool on);

@@ -97,6 +97,13 @@ void ray_splay_remove_tree(const char* path);
  * 1024-byte buffers hold: which (0 the table directory, 1 the symfile) and
  * by how many bytes.  Reading clears it. */
 bool ray_splay_path_over(int* which, int64_t* over);
+/* By how many bytes the longest path a first save of tbl into dir (a
+ * directory that holds no table yet; it need not exist) builds would pass
+ * the store's 1023-byte limit, measured as that save measures it: its
+ * /.write.lock, /.d.tmp and each column's longest file.  *over <= 0: every
+ * path fits.  RAY_OK, or the error resolving a column's generation. */
+ray_err_t ray_splay_fresh_path_over(ray_t* tbl, const char* dir, ray_compress_t mode,
+                                    bool sym_col, int64_t* over);
 /* Does tbl hold SYM data a shared symfile encodes? */
 bool ray_splay_has_sym_cols(ray_t* tbl);
 

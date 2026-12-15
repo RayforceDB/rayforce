@@ -1087,6 +1087,31 @@ static ray_err_t splay_check_path_lens(ray_t* tbl, const char* dir, const uint8_
     return RAY_OK;
 }
 
+ray_err_t ray_splay_fresh_path_over(ray_t* tbl, const char* dir, ray_compress_t mode,
+                                    bool sym_col, int64_t* over) {
+    *over = 0;
+    if (!tbl || RAY_IS_ERR(tbl) || tbl->type != RAY_TABLE || !dir) return RAY_ERR_TYPE;
+    /* /.write.lock (ray_splay_write_begin measures it first), longer than
+     * the schema's /.d.tmp (7); a fresh directory has no generation */
+    size_t need = 12;
+    int64_t nc = ray_table_ncols(tbl);
+    for (int64_t c = 0; c < nc; c++) {
+        ray_t* na = ray_sym_str(ray_table_col_name(tbl, c));
+        if (!na) continue;
+        ray_t* slot = splay_slot(tbl, c);
+        uint8_t g = 0;
+        ray_err_t e = ray_col_resolve_gen_err(mode, slot, NULL, ray_str_ptr(na),
+                                              ray_str_len(na), &g);
+        if (e != RAY_OK) return e;
+        size_t n = splay_col_path_need(slot, ray_str_len(na), g, sym_col);
+        if (n > need) need = n;
+    }
+    size_t len = strlen(dir);
+    while (len > 1 && dir[len - 1] == '/') len--;
+    *over = (int64_t)(len + need) + splay_path_extra(dir) - SPLAY_PATH_MAX;
+    return RAY_OK;
+}
+
 /* write: the held lock's state (mode, current generation; receives the
  * resolved generations), or NULL for a private directory. */
 static ray_err_t splay_write_table_cols(ray_t* tbl, ray_t* gen_src, const char* dir,

@@ -1599,6 +1599,7 @@ static _Atomic unsigned long g_append_stage_seq;
 static _Atomic bool g_race_root;   /* test hook: ray_parted_test_race_root */
 
 void ray_parted_test_race_root(bool on) { atomic_store(&g_race_root, on); }
+unsigned long ray_parted_test_stage_seq(void) { return atomic_load(&g_append_stage_seq); }
 
 /* Every path an append reads or writes is at most PA_PATH_CAP - 1 bytes, the
  * bound the splay layer's own path buffers have.  The lengths are checked
@@ -1980,9 +1981,10 @@ static ray_err_t pa_write(ray_t* tbl, const char* dir, const char* sym_path,
                                  RAY_SYMFILE_SHARED, index, durable);
 }
 
-/* An empty table shaped like the one in src, written into dir. */
-static ray_err_t pa_write_empty_of(const char* src, const char* dir, const char* sym_path,
-                                   ray_index_opt_t index, bool durable) {
+/* An empty table shaped like the one in src: RAY_OK with *out owned, or the
+ * error reading src (its own code: io, corrupt, ...) or making the copy. */
+static ray_err_t pa_empty_of(const char* src, const char* sym_path, ray_t** out) {
+    *out = NULL;
     ray_t* full = ray_read_splayed(src, sym_path);
     if (!full || RAY_IS_ERR(full)) {
         ray_err_t e = full ? ray_err_from_obj(full) : RAY_ERR_IO;
@@ -1996,8 +1998,33 @@ static ray_err_t pa_write_empty_of(const char* src, const char* dir, const char*
         if (empty) ray_error_free(empty);
         return e;
     }
-    ray_err_t e = pa_write(empty, dir, sym_path, index, durable);
+    *out = empty;
+    return RAY_OK;
+}
+
+/* An empty table shaped like the one in src, written into dir. */
+static ray_err_t pa_write_empty_of(const char* src, const char* dir, const char* sym_path,
+                                   ray_index_opt_t index, bool durable) {
+    ray_t* empty = NULL;
+    ray_err_t e = pa_empty_of(src, sym_path, &empty);
+    if (e != RAY_OK) return e;
+    e = pa_write(empty, dir, sym_path, index, durable);
     ray_release(empty);
+    return e;
+}
+
+/* Does a first save of tbl (as pa_write saves it) into <stage><sub>/<name>
+ * fit, every file it writes there included: the directory, its /.write.lock
+ * and /.d.tmp, and each column's longest file (#2588's limits)?  RAY_OK with
+ * *fits, or the error resolving a column. */
+static ray_err_t pa_stage_fits(ray_t* tbl, const char* stage, const char* sub,
+                               const char* name, bool* fits) {
+    *fits = false;
+    char dir[PA_PATH_CAP];
+    if (!pa_path(dir, "%s%s/%s", stage, sub, name)) return RAY_OK;
+    int64_t over = 0;
+    ray_err_t e = ray_splay_fresh_path_over(tbl, dir, RAY_COMPRESS_ABSENT, false, &over);
+    if (e == RAY_OK) *fits = over <= 0;
     return e;
 }
 
@@ -2137,6 +2164,8 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
     int64_t nplaced = 0;
     char** others = NULL;          /* the other tables of the last partition */
     int64_t nothers = 0;
+    ray_t** oempty = NULL;         /* their empty copies, measured before staging */
+    ray_t* newempty = NULL;        /* the empty copy of a table new to the root */
     ray_t* tmpl = NULL;
     ray_t* ordered = NULL;
     ray_t* err = NULL;
@@ -2197,10 +2226,18 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
      * exact check (other tables included) is made when staging. */
     if (cmp > 0) {
         char probe[PA_PATH_CAP];
-        if (!pa_path(probe, "%s/.parted-append-%lu-%lu", root, (unsigned long)getpid(),
-                     (unsigned long)atomic_load(&g_append_stage_seq)) ||
-            strlen(probe) + 2 + 1 + strlen(table_name) >= PA_PATH_CAP) {
-            err = ray_error("domain", ".db.parted.append: the staged path of table %s is longer than %d bytes; shorten the root or the table names",
+        bool fits = false;
+        ray_err_t fe = RAY_OK;
+        if (pa_path(probe, "%s/.parted-append-%lu-%lu", root, (unsigned long)getpid(),
+                    (unsigned long)atomic_load(&g_append_stage_seq)))
+            fe = pa_stage_fits(rows, probe, "/p", table_name, &fits);   /* rows: ordered's columns */
+        if (fe != RAY_OK) {
+            err = ray_error(ray_err_code_str(fe), ".db.parted.append: cannot measure the staged path of table %s (%s)",
+                            EPATH(table_name), ray_err_code_str(fe));
+            goto done;
+        }
+        if (!fits) {
+            err = ray_error("domain", ".db.parted.append: the staged path of table %s, with the files written in it, is longer than %d bytes; shorten the root or the table names",
                             EPATH(table_name), PA_PATH_CAP - 1);
             goto done;
         }
@@ -2332,9 +2369,12 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
         }
     }
     /* Every source path fits, and (below, once the staging directory is
-     * named) every staged one: checked before anything is staged, so a name
-     * too long writes nothing. */
-    size_t longest = strlen(table_name);
+     * named) every staged one, with the files a save writes in it: checked
+     * before anything is staged, so a name too long writes nothing.  The
+     * empty copies to be written are made here to be measured: one of a
+     * table new to the root, and one of each other table of the last
+     * partition (a table that cannot be read is its error, io or corrupt,
+     * before anything is staged; it is read again when copied). */
     for (int64_t i = 0; i < nothers; i++) {
         if (strcmp(others[i], table_name) == 0) continue;
         if (!pa_fits(rl, parts[np - 1], others[i]) || strlen(others[i]) > PA_NAME_MAX) {
@@ -2342,24 +2382,55 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
                             EPATH(others[i]), parts[np - 1], PA_PATH_CAP - 1);
             goto done;
         }
-        if (strlen(others[i]) > longest) longest = strlen(others[i]);
     }
-    /* the longest entry of the staging directory: "/t" or "/p", or the
-     * "/e<index>" of the last empty copy of a table new to the root */
-    size_t sub = 2;
-    if (nhas == 0 && np > 0) {
-        char eb[32];
-        sub = (size_t)snprintf(eb, sizeof(eb), "/e%lld", (long long)(np - 1));
+    if (nothers > 0) {
+        oempty = (ray_t**)ray_calloc_raw((size_t)nothers * sizeof(ray_t*));
+        if (!oempty) { err = ray_error("oom", NULL); goto done; }
+        for (int64_t i = 0; i < nothers; i++) {
+            if (strcmp(others[i], table_name) == 0) continue;
+            char src[PA_PATH_CAP];
+            ray_err_t oe = pa_path(src, "%s/%s/%s", root, parts[np - 1], others[i])
+                               ? pa_empty_of(src, sym_there ? sym_path : NULL, &oempty[i])
+                               : RAY_ERR_RANGE;
+            if (oe != RAY_OK) {
+                err = ray_error(ray_err_code_str(oe), ".db.parted.append: cannot read table %s in partition %s (%s)",
+                                EPATH(others[i]), parts[np - 1], ray_err_code_str(oe));
+                goto done;
+            }
+        }
+    }
+    /* the last empty copy of a table new to the root goes to "/e<index>",
+     * the longest such name: index np - 1, or np - 2 when the rows go to
+     * the last partition (it gets no empty copy) */
+    int64_t elast = cmp > 0 ? np - 1 : np - 2;
+    char esub[32] = {0};
+    if (nhas == 0 && elast >= 0) {
+        newempty = empty_table_like(ordered);
+        if (!newempty || RAY_IS_ERR(newempty)) {
+            err = newempty ? newempty : ray_error("oom", NULL);
+            newempty = NULL;
+            goto done;
+        }
+        snprintf(esub, sizeof(esub), "/e%lld", (long long)elast);
     }
 
     /* Everything else is built in a dot directory of the root, which no
      * reader lists, and renamed into place. */
     for (;;) {
         unsigned long seq = atomic_fetch_add(&g_append_stage_seq, 1);
-        if (!pa_path(stage, "%s/.parted-append-%lu-%lu", root, (unsigned long)getpid(), seq) ||
-            strlen(stage) + sub + 1 + longest >= PA_PATH_CAP) {
+        bool fits = pa_path(stage, "%s/.parted-append-%lu-%lu", root, (unsigned long)getpid(), seq);
+        ray_err_t fe = RAY_OK;
+        if (fits) fe = pa_stage_fits(ordered, stage, cmp > 0 ? "/p" : "/t", table_name, &fits);
+        for (int64_t i = 0; fe == RAY_OK && fits && i < nothers; i++)
+            if (oempty[i]) fe = pa_stage_fits(oempty[i], stage, "/p", others[i], &fits);
+        if (fe == RAY_OK && fits && newempty)
+            fe = pa_stage_fits(newempty, stage, esub, table_name, &fits);
+        if (fe != RAY_OK || !fits) {
             stage[0] = '\0';               /* not made */
-            err = ray_error("domain", ".db.parted.append: the staged path of table %s is longer than %d bytes; shorten the root or the table names",
+            err = fe != RAY_OK
+                ? ray_error(ray_err_code_str(fe), ".db.parted.append: cannot measure the staged path of table %s (%s)",
+                            EPATH(table_name), ray_err_code_str(fe))
+                : ray_error("domain", ".db.parted.append: the staged path of table %s, with the files written in it, is longer than %d bytes; shorten the root or the table names",
                             EPATH(table_name), PA_PATH_CAP - 1);
             goto done;
         }
@@ -2379,11 +2450,10 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
 
     /* A table new to the root: an empty copy in every partition before the
      * one the rows go to, so it mounts across the root. */
-    if (nhas == 0 && np > 0) {
-        ray_t* empty = empty_table_like(ordered);
-        if (!empty || RAY_IS_ERR(empty)) { err = empty ? empty : ray_error("oom", NULL); goto done; }
+    if (newempty) {
+        ray_t* empty = newempty;
         placed = (char**)ray_calloc_raw((size_t)np * sizeof(char*));
-        if (!placed) { ray_release(empty); err = ray_error("oom", NULL); goto done; }
+        if (!placed) { err = ray_error("oom", NULL); goto done; }
         for (int64_t p = 0; p < np && !err; p++) {
             if (cmp == 0 && p == np - 1) break;      /* the rows go there */
             ray_err_t we = pa_path(path, "%s/e%lld", stage, (long long)p) &&
@@ -2407,7 +2477,6 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
                 err = ray_error(ray_err_code_str(we), ".db.parted.append: cannot add an empty %s to partition %s (%s)",
                                 table_name, parts[p], ray_err_code_str(we));
         }
-        ray_release(empty);
         if (err) goto done;
     }
 
@@ -2484,6 +2553,10 @@ done:
     }
     for (int64_t i = 0; i < nplaced; i++) ray_free_raw(placed[i]);
     ray_free_raw(placed);
+    for (int64_t i = 0; oempty && i < nothers; i++)
+        if (oempty[i]) ray_release(oempty[i]);
+    ray_free_raw(oempty);
+    if (newempty) ray_release(newempty);
     for (int64_t i = 0; i < nothers; i++) ray_free_raw(others[i]);
     ray_free_raw(others);
     ray_free_raw(has);
