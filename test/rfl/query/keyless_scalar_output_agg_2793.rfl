@@ -34,6 +34,40 @@ hits -- 1
 (at (select {my: (sum v) r: (count (bump my)) from: t where: (> v 9999)}) 'r) -- [1]
 hits -- 1
 (set hits 0)
+;; an aggregate of an earlier output that is no aggregate reads it as one
+;; select reads it, as before: (+ a 1) is one value, beside the aggregates
+(set k (dict ['X 'Y] (list [10 20 30] 7)))
+(at (select {a: (sum v) k: (+ a 1) r: (count k) from: t}) 'r) -- [1]
+(at (select {a: (sum v) k: (+ a 1) r: (first k) from: t}) 'r) -- [2101]
+(at (select {a: (sum v) k: (+ a 1) r: (first k) from: t}) 'k) -- [2101]
+(at (select {a: (sum v) k: (+ a 1) r: (first k) from: t where: (> v 250)}) 'r) -- [1801]
+(at (select {a: (sum v) k: (+ a 1) r: (count k) from: t where: (> v 9999)}) 'r) -- [1]
+(at (select {a: (sum v) k: (+ a 1) r: (first k) from: (take t 0)}) 'r) -- [1]
+(at (select {a: (sum v) k: (+ a 1) r: (first (bump k)) from: t}) 'r) -- [2101]
+hits -- 1
+(set hits 0)
+;; such an output is not taken for one value: (til 3) is three, as before
+(count (select {a: (sum v) k: (til 3) r: (count k) from: t})) -- 6
+(at (select {a: (sum v) k: (+ a [1 2 3]) r: (count k) from: t}) 'r) -- [3 3 3]
+(at (select {a: (sum v) k: (+ a [1 2 3]) r: (count k) from: t}) 'k) -- [2101 2102 2103]
+;; when an earlier aggregate output is read by an aggregate, or an aggregate
+;; reads no column, the select reads that output over the one row
+(at (select {a: (sum v) b: (count a) k: (+ b 1) r: (count k) from: t}) 'r) -- [1]
+(at (select {a: (sum v) b: (count a) k: (+ b 1) r: (first k) from: t}) 'r) -- [2]
+(set gl [1 2 3])
+(at (select {a: (sum gl) k: (+ a 1) r: (count k) from: t}) 'r) -- [1]
+(at (select {a: (sum gl) k: (+ a 1) r: (first k) from: t where: (> v 250)}) 'r) -- [7]
+;; both kinds named in one argument, in a select that splits for another
+;; output, the where: written first or last
+(at (select {a: (sum v) b: (count a) k: (+ a 1) r: (first (+ a k)) from: t}) 'r) -- [4201]
+(at (select {a: (sum v) b: (count a) k: (+ a 1) r: (count (+ a k)) from: t}) 'r) -- [1]
+(at (select {a: (sum v) b: (count a) k: (+ a 1) r: (first (+ a k)) from: t where: (> v 250)}) 'r) -- [3601]
+(at (select {where: (> v 250) a: (sum v) b: (count a) k: (+ a 1) r: (first (+ a k)) from: t}) 'r) -- [3601]
+(at (select {where: (> v 9999) a: (sum v) b: (count a) k: (+ a 1) r: (first (+ a k)) from: t}) 'r) -- [1]
+(at (select {where: (> v 250) a: (sum gl) k: (+ a 1) r: (first (+ a k)) from: t}) 'r) -- [13]
+(set gl 0)
+(set k 0)
+(set hits 0)
 (set bump 0)
 ;; unchanged: a later output does not bind the name, so the global is read
 (at (select {r: (count my) my: (sum v) from: t}) 'r) -- [2]
