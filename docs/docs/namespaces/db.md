@@ -8,7 +8,7 @@ Persist and reload tables. Rayforce stores tables in two on-disk shapes:
 The `get` builtins memory-map every column file — load is constant-time regardless of dataset size. `set` writes a table's columns to a splayed directory. A loaded parted table can also grow an in-memory live tail with `insert`; that operation is deliberately separate from persistence.
 
 !!! note "Restricted under `-U`"
-    `.db.splayed.set`, `.db.splayed.append` and `.db.parted.fill` are `RAY_FN_RESTRICTED` (they write to disk). The `get`/`tables` builtins are read-only and unrestricted.
+    `.db.splayed.set`, `.db.splayed.append`, `.db.parted.fill` and `.db.parted.append` are `RAY_FN_RESTRICTED` (they write to disk). The `get`/`tables` builtins are read-only and unrestricted.
 
 ## Reference
 
@@ -20,6 +20,7 @@ The `get` builtins memory-map every column file — load is constant-time regard
 | [`.db.parted.get`](#db-parted-get) | variadic | — | Load partitioned table from root directory |
 | [`.db.parted.tables`](#db-parted-tables) | variadic | — | List table names under a parted root (from the most recent partition) |
 | [`.db.parted.fill`](#db-parted-fill) | variadic | restricted | Backfill missing tables across a parted db's partitions |
+| [`.db.parted.append`](#db-parted-append) | variadic | restricted | Append a table's rows to one partition of a parted table on disk |
 
 ## `.db.splayed.set` { #db-splayed-set }
 
@@ -175,7 +176,7 @@ For a non-empty insert, the quoted-symbol form leaves the target bound to the gr
 Once the current partition is heap-backed, a same-key insert through a quoted symbol appends in place: when the binding is the only holder of the table, the batch lands in the existing segments with amortized growth, so the cost follows the rows appended, not the rows the partition already holds. The binding keeps the same table. If anything else holds the table or one of its columns — a snapshot bound to another name, a query still running over it — the insert copies the active segment instead and rebinds. The copy is a table of the binding's own, so the next insert appends in place again; the snapshot keeps its rows either way. By-value `(insert parted …)` always copies. A failed insert leaves the table with the rows it had.
 
 !!! warning "Memory only — no implicit durability"
-    Live-tail insert does **not** create or change any on-disk partition, column, `.d`, or `.sym` file. An unpersisted tail is lost when the process exits. `upsert` is not supported on parted tables.
+    Live-tail insert does **not** create or change any on-disk partition, column, `.d`, or `.sym` file. An unpersisted tail is lost when the process exits. `upsert` is not supported on parted tables. To persist rows, append them to their partition on disk with [`.db.parted.append`](#db-parted-append).
 
 All `SYM` segments in the parted table share the FILE domain loaded from the database's `.sym`. Existing rows store stable positions in that domain. A live insert resolves existing symbols there and appends novel symbols to an in-memory extension shared by every symbol column and partition; it never rewrites historical positions. Live insert alone persists neither the new vocabulary nor its rows. Explicit `.db.splayed.set` rollover writes the enlarged `.sym` first; if a later column write fails, unused vocabulary entries can remain durable and the affected physical partition must be repaired or rewritten before reload.
 
@@ -264,9 +265,54 @@ Returns a sorted `sym` vector of the partition names that were filled (an **empt
 
 The filled copies are empty, so aggregate results across the db are unchanged — only the on-disk uniformity is. An existing root with no partition directories is a no-op: the call returns an empty `sym` vector. Errors: `domain` (arity != 1, or the root empty or over 1023 bytes), `type` (root not a string), `io` (root missing or unreadable), plus any `oom`/`corrupt` surfaced while reading a template or writing a copy.
 
+## `.db.parted.append` { #db-parted-append }
+
+Append rows to one partition of a parted table on disk.
+
+- `(.db.parted.append "db_root" 'tbl key rows)`
+- `(.db.parted.append "db_root" 'tbl key rows opts)` — `opts` takes `index` and `durable`, as for [`.db.splayed.append`](#db-splayed-append). Any other key is a `domain` error.
+
+`rows` is a table of the parted table's physical columns, in any order, each of the type it has on disk; the virtual `date` or `part` column is left out, as for a parted [`insert`](#in-memory-live-tail-inserts). Symbols are written to the root's `.sym`, which every partition shares. Returns `rows`.
+
+`key` is an atom of the root's key type: a `date` for `YYYY.MM.DD` partitions, a `timestamp` for `YYYY.MM.DD.HH.MM.SS` ones, an `i64` for digit-only ones and a `sym` for the others (see [`.db.parted.get`](#db-parted-get)). It goes where `insert` would take it:
+
+- the **last** partition's key: the rows are added to that partition, as `.db.splayed.append` adds them (a new generation of its columns, published by its `.current`). The directory keeps its name: in a root of `1`, `02`, the key `2` grows `02`.
+- a **later** key: a new partition. It is written in a directory of the root whose name starts with a dot, which no reader lists, with the rows and an empty copy of every other table of the last partition (so those tables still mount), then renamed to the key's name, `2024.01.16`, `2024.01.15.09.30.00`, `17` or the symbol's text, without replacing anything.
+- an **earlier** key is a `domain` error: earlier partitions are history, as for `insert`.
+
+A root with no partitions takes any key; it is made when it is not there. A table the root does not hold yet is added: its rows go to the key's partition, and every earlier partition gets an empty copy of it, so the table mounts across the root. A table that some partitions hold and others do not is refused (`corrupt`): [`.db.parted.fill`](#db-parted-fill) gives it to those that lack it. A table with no rows is checked as any other and writes nothing.
+
+```lisp
+(set dbroot "/tmp/rayforce-parted-append")
+(.db.parted.append dbroot 'trades 2024.01.15 (table [sym price qty] (list ['AAPL 'GOOG] [150.5 2800.0] [100 50])))
+(set trades (.db.parted.get dbroot 'trades))
+(.db.parted.append dbroot 'trades 2024.01.15 (table [qty sym price] (list [75] ['MSFT] [410.0])))
+(.db.parted.append dbroot 'trades 2024.01.16 (table [sym price qty] (list ['AAPL] [151.0] [10])))
+(count trades)                               ; 2: the table mounted before keeps its rows
+(count (.db.parted.get dbroot 'trades))      ; 4
+(.db.parted.append dbroot 'trades 2024.01.14 (table [sym price qty] (list ['IBM] [190.0] [5])))   ; domain error
+```
+
+**A table already mounted does not see the rows.** A view returned by `.db.parted.get` is a snapshot: it keeps the partitions and the generation it mapped, and an append neither changes it nor rebinds it. Call `.db.parted.get` again to see the rows. It reuses the partitions that did not change (see [`.db.parted.get`](#db-parted-get)), so only the grown or new partition is mapped again. A process that keeps rows in a live tail with `insert` and persists them with `.db.parted.append` does both itself, in the order it chooses: the append does not add the rows to the tail, nor the tail to the disk.
+
+**Writers.** Every `.db.parted.append` to a root holds the root's lock, `.parted.lock` in the root, from its first look at the partitions to the publication, so two appends to one root, from one process or several, run one after the other, and each checks its key against the partitions the other left. Writes that do not go through it (`.db.splayed.set` or `.db.splayed.append` on a partition, a copy into the root) are not serialized with it.
+
+**Publication.** Nothing is written before every check has passed: the key, its directory name, the columns and their types. The commit point is the `.current` switch of the grown partition, or the rename that puts the new partition, or the new table, under its name. A failure before it leaves the root as it was: the staging directory is removed, and so are the empty copies of a new table and a root the call made. New symbols may stay in `.sym`, which only grows, as after a failed save. After the commit point, with `durable` (the default), the directory that gained the name is synced. If that fails, the call answers `io` with a message that says the rows were published, and they were: a reader sees them, but they may not survive a power loss. Mount the table and check its rows before appending them again.
+
+A new partition is written as `.db.splayed.set` writes a table without options, uncompressed: a root whose partitions are compressed gets a plain one. Rows appended to an existing partition keep each column's generation, as `.db.splayed.append` keeps it.
+
+Errors (all but the last item are raised before anything is written):
+
+- `domain`: an earlier key; a key with no directory name (a negative integer, a date or timestamp outside the years 0000 to 9999, a timestamp with a fraction of a second, a symbol that is empty, starts with a dot or holds anything but digits and dots); `rows` lacks a column of the table, has another, names one twice or has the root's virtual key column; a table name that is empty or not a plain name; an unknown option or a non-bool option value; a wrong number of arguments.
+- `type`: `key` is not of the root's key type, or its name would be read back as another type (`'5` in a fresh root is an `i64` key, not a `sym`); a column of `rows` has another type than on disk; `db_root` is not a string, the table name not a symbol, `rows` not a table or `opts` not a dict.
+- `nyi`: `rows` is a parted table (append its partitions one at a time).
+- `corrupt`: some partitions hold the table and others do not, or the last two partitions spell one key (`1` and `01`).
+- `access`: the call comes from an IPC peer of a server started with `-U`.
+- Also any `io`, `oom`, `limit` or `corrupt` error from the writer. Before the commit point nothing is published. An `io` error after it says that the rows were published.
+
 ## Path lengths { #path-lengths }
 
-A path argument of `.db.splayed.set`, `.db.splayed.append`, `.db.splayed.get`, `.db.parted.get`, `.db.parted.tables` and `.db.parted.fill` holds at most 1023 bytes. An empty or longer one is a `domain` error, as for `.fs.size` and `.fs.list`: `.db.splayed.get path is empty or too long, got 1100 bytes`. A value that is not a string is a `type` error.
+A path argument of `.db.splayed.set`, `.db.splayed.append`, `.db.splayed.get`, `.db.parted.get`, `.db.parted.tables`, `.db.parted.fill` and `.db.parted.append` holds at most 1023 bytes. An empty or longer one is a `domain` error, as for `.fs.size` and `.fs.list`: `.db.splayed.get path is empty or too long, got 1100 bytes`. A value that is not a string is a `type` error.
 
 A save builds longer paths under its directory, and each of them must fit in 1023 bytes too. So the longest directory a save takes is 1023 bytes less the longest name it writes there. For a column of an `L`-byte name, that name is:
 
@@ -282,6 +328,8 @@ A save over the limit is a `domain` error with the same message and the longest 
 On macOS the kernel also refuses a path that is too long once the symbolic links in it are expanded. `/tmp` there is a link to `/private/tmp`, so a path under `/tmp` is 8 bytes longer to the kernel. A save measures an absolute directory and symbol-file path that way: the part of it that exists, with its links expanded, and the rest as written. The longest that fits is still given as the path you wrote: a 1,011-byte directory under `/tmp` gives `... got 1011 bytes (at most 1003 for this table)` there. On Linux, a path is measured as written.
 
 A symbol-file path (`sym_path`) holds at most 1019 bytes in a save, as the writer adds `.tmp` and `.lk` to it, and 1023 bytes in a load. A longer one is a `domain` error (`.db.splayed.set symfile path is empty or too long, got 1100 bytes`) only when the table has `SYM` columns that use it. A table without them saves and loads as before. The empty `sym_path` is unchanged, and `.db.splayed.append` refuses an empty or over-long one whatever the table.
+
+`.db.parted.append` builds a new partition, or a table new to the root, under `db_root/.parted-append-<pid>-<n>/` (about 30 bytes, and 2 more for the `p/` or `t/` below it) before it renames it into place, so a table directory there is held to the limits above with that prefix in place of `<partition>/`.
 
 A file system also limits each name in a path, to 255 bytes on most. An append writes names such as `.stream-<column>.col` for each column, so a column name of more than about 240 bytes cannot be appended. That stays an `io` error.
 

@@ -540,6 +540,15 @@ For every table present in **any** partition, ensures **every** partition has it
 (count (.db.parted.get "db" 'news))     ; unchanged
 ```
 
+### `.db.parted.append` — Append Rows to a Partition on Disk
+
+Appends a table's rows to the partition of a given key: the last partition grows (a new generation of it, published by its `.current`), a strictly later key makes a new partition (built in a dot directory of the root and renamed into place, with an empty copy of the last partition's other tables), and an earlier key is refused before anything is written, as a parted `insert` refuses it. The root's partition-key type and its directory spelling are kept, symbols go to the root's `.sym`, and appends to one root are serialized by the root's `.parted.lock`. A table already mounted keeps its rows; mount it again to see the new ones. See [`.db.parted.append`](../namespaces/db.md#db-parted-append).
+
+```lisp
+(.db.parted.append "db" 'trades 2024.01.16 (table [sym price qty] (list ['AAPL] [151.0] [10])))
+(count (.db.parted.get "db" 'trades))   ; the rows on disk, the new ones included
+```
+
 ## Symbol Table Management
 
 Symbol tables are persisted automatically when you use `.db.splayed.set`. A `.sym` file is written into the table directory containing all interned symbol strings. When loading with `.db.splayed.get` or `.db.parted.get`, the symbol table is loaded first so that symbol columns decode correctly.

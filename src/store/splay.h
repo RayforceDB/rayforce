@@ -150,6 +150,11 @@ ray_err_t ray_splay_save_layout(ray_t* tbl, const char* dir, const char* sym_pat
  * success, else an owned error. */
 ray_t*    ray_splay_append(ray_t* tbl, const char* dir, const char* sym_path, bool sym_given,
                            ray_index_opt_t index, bool durable);
+/* The same; *published (when given) is set once the rows are published,
+ * the .current rename (or a first write's schema) done: an error with it
+ * set came after the commit point, as a failed directory sync does. */
+ray_t*    ray_splay_append_ex(ray_t* tbl, const char* dir, const char* sym_path, bool sym_given,
+                              ray_index_opt_t index, bool durable, bool* published);
 /* The `symfile` option of an options dict (NULL or no key: SHARED): the
  * symbol 'shared or 'column, anything else a domain error.  Returns NULL or
  * an owned error. */
@@ -184,6 +189,9 @@ void      ray_splay_test_parted_reset(void);
  * directory sync after a durable publish's .current rename fails (io). */
 int64_t   ray_splay_test_link_syncs(void);
 void      ray_splay_test_fail_publish_sync(bool on);
+/* Is that hook set?  .db.parted.append fails its own sync after a publish
+ * (the directory that gained the partition or the table) by it too. */
+bool      ray_splay_test_publish_sync_fails(void);
 
 /* Loader accepting a shared FILE domain. It resolves the generation first,
  * then refreshes the cached domain to include any externally appended symbols. */

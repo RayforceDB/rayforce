@@ -1780,6 +1780,7 @@ int64_t ray_splay_test_link_syncs(void) { return atomic_load(&g_link_syncs); }
 /* An injected failure of the directory sync that follows the .current
  * rename (test hook): the commit point has passed when it fails. */
 void ray_splay_test_fail_publish_sync(bool on) { atomic_store(&g_fail_publish_sync, on); }
+bool ray_splay_test_publish_sync_fails(void) { return atomic_load(&g_fail_publish_sync); }
 
 /* `<from>/<name>.link` copied to `<to>/<name>.link` when it exists: the
  * link a column carries is the target's, whatever the new rows' column.
@@ -1839,6 +1840,12 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
 
 ray_t* ray_splay_append(ray_t* tbl, const char* dir, const char* sym_path, bool sym_given,
                         ray_index_opt_t index, bool durable) {
+    return ray_splay_append_ex(tbl, dir, sym_path, sym_given, index, durable, NULL);
+}
+
+ray_t* ray_splay_append_ex(ray_t* tbl, const char* dir, const char* sym_path, bool sym_given,
+                           ray_index_opt_t index, bool durable, bool* published) {
+    if (published) *published = false;
     if (!tbl || RAY_IS_ERR(tbl) || tbl->type != RAY_TABLE)
         return ray_error("type", ".db.splayed.append expects a table");
     int64_t nc = ray_table_ncols(tbl);
@@ -1865,6 +1872,7 @@ ray_t* ray_splay_append(ray_t* tbl, const char* dir, const char* sym_path, bool 
         /* no table published there: the rows are the table, as a save writes it */
         err = ray_splay_write_table_ctx(tbl, &write, sym_path, durable);
         err = ray_splay_write_finish(&write, err, durable);
+        if (err == RAY_OK && published) *published = true;
         if (err == RAY_ERR_LIMIT) {
             const char* why = ray_col_limit_msg();
             if (why) return ray_error("limit", "%s", why);
@@ -1922,7 +1930,8 @@ ray_t* ray_splay_append(ray_t* tbl, const char* dir, const char* sym_path, bool 
     err = ray_splay_write_finish(&write, err, durable);
     /* The commit point is the .current rename.  A failure after it (the
      * directory sync) leaves the rows published: say so, as a retry would
-     * append them twice. */
+     * append them twice; the caller is told which side it failed on. */
+    if (published && (err == RAY_OK || splay_generation_is_current(&write))) *published = true;
     if (err != RAY_OK && splay_generation_is_current(&write))
         return ray_error(ray_err_code_str(err), ".db.splayed.append: the rows were published, "
                          "but making the publication durable failed; reopen the table "

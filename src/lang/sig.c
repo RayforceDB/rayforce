@@ -623,6 +623,9 @@ static const ray_sig_entry_t own_sigs[] = {
      "List table names under a parted root (from the most recent partition)"},
     {".db.parted.fill", "(.db.parted.fill <root: str>)",
      "Backfill missing tables across a parted db's partitions"},
+    {".db.parted.append", "(.db.parted.append <root: str> <table: sym> <key: atom> <rows: table> [<options>])",
+     "Append a table's rows to one partition of a parted table on disk"},
+    /* docs: ; the key is the last partition's (it grows) or later (a new partition); `rows` has the physical columns, no virtual key; optional `{index: bool, durable: bool}`; a table already mounted keeps its rows until the next `.db.parted.get` */
     {".db.splayed.get", "(.db.splayed.get <dir: str> [<options>])",
      "Load splayed table from a directory"},
     {".db.splayed.set", "(.db.splayed.set <dir: str> <table: table> [<options>...])",

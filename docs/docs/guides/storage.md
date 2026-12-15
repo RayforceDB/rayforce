@@ -1,6 +1,6 @@
 # Data Persistence Guide
 
-Rayforce provides multiple storage layers, from simple CSV for interchange to high-performance columnar files for production workloads. CSV I/O, splayed tables (`.db.splayed.set`/`.db.splayed.get`), and partitioned tables (`.db.parted.get`/`.db.parted.tables`/`.db.parted.fill`) are all available directly from Rayfall. Only raw single-column persistence (`ray_col_*`) is C-API-only.
+Rayforce provides multiple storage layers, from simple CSV for interchange to high-performance columnar files for production workloads. CSV I/O, splayed tables (`.db.splayed.set`/`.db.splayed.get`), and partitioned tables (`.db.parted.get`/`.db.parted.tables`/`.db.parted.fill`/`.db.parted.append`) are all available directly from Rayfall. Only raw single-column persistence (`ray_col_*`) is C-API-only.
 
 ## 1. CSV I/O { #csv-io }
 

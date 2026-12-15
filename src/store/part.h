@@ -25,6 +25,7 @@
 #define RAY_PART_H
 
 #include <rayforce.h>
+#include "store/splay.h"   /* ray_index_opt_t */
 
 /* Partitioned table */
 ray_t*    ray_read_parted(const char* db_root, const char* table_name);
@@ -62,6 +63,18 @@ ray_t*    ray_parted_tables(const char* db_root);
  * sorted RAY_SYM vector of the partition names that were filled (empty when
  * nothing needed fixing), or an error. */
 ray_t*    ray_parted_fill(const char* db_root);
+
+/* Append `rows` (a table of the parted table's physical columns, the
+ * virtual key left out) to partition `key` of `table_name` under `db_root`
+ * (#2797): the key equals the last partition's (it grows) or is strictly
+ * later (a new partition, staged in a dot directory and renamed in, with an
+ * empty copy of the last partition's other tables); an earlier one is a
+ * domain error.  A root without the table gets it, an empty copy in every
+ * earlier partition.  Checked before anything is written, under the root's
+ * `.parted.lock`; rows without rows write nothing.  NULL on success, else an
+ * owned error; one raised after the rows were published says so. */
+ray_t*    ray_parted_append(const char* db_root, const char* table_name, ray_t* key,
+                            ray_t* rows, ray_index_opt_t index, bool durable);
 
 /* `rows` cells of `type`'s null on the heap: the sentinel ray_vec_set_null
  * writes, HAS_NULLS set; the non-nullable BOOL / U8 read 0; STR cells are

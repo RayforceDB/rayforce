@@ -53,6 +53,8 @@
 #include <inttypes.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <unistd.h>      /* getpid: the staging directory of an append */
+#include <stdatomic.h>
 
 /* Validate YYYY.MM.DD format: exactly 10 chars, dots at pos 4/7, and a real
  * calendar date.  A blanket day 01-31 check let calendar-impossible names like
@@ -1480,4 +1482,546 @@ ray_t* ray_parted_fill(const char* db_root) {
         return ray_error(ray_err_code_str(err), "parted %s: fill failed", db_root);
     }
     return result;
+}
+
+/* --------------------------------------------------------------------------
+ * ray_parted_append — append rows to one partition of a parted table on disk
+ * (#2797).
+ *
+ * The partition key is spelled as the root's directories spell it, and the
+ * root keeps its key type: a date as YYYY.MM.DD, a whole-second timestamp as
+ * YYYY.MM.DD.HH.MM.SS, a non-negative integer in decimal, a symbol as its
+ * own (digit and dot) text.  The key equals the last partition's (its
+ * directory, however that spells the value, grows) or is strictly later (a
+ * new partition); an earlier one is refused, as a parted insert refuses it.
+ *
+ * Everything is checked before anything is written, under the root's
+ * `.parted.lock`, which every call holds from its first read of the root to
+ * its publication, so two appends to one root never interleave.  Writers
+ * that do not take it (.db.splayed.set on a partition, a copy) are not
+ * serialized with it.
+ *
+ * Publication is one rename or one `.current` switch:
+ *   - the last partition, holding the table: .db.splayed.append on it (a new
+ *     generation, published by its `.current`);
+ *   - a later key: the partition is built in a dot directory of the root
+ *     (no reader lists it) — the rows, and an empty copy of every other
+ *     table of the last partition, so those still mount — and renamed to its
+ *     name without replacing anything;
+ *   - the last partition, without the table (the root holds no such table
+ *     yet): the table is built in the dot directory and renamed into it.
+ * A table the root does not hold yet also gets an empty copy in every
+ * earlier partition, each renamed in before the rows are published, so it
+ * mounts across the root; they are removed again if the call fails before
+ * publication.  A failure after publication (syncing the directory that
+ * gained the name) answers with a message that says the rows were
+ * published.
+ * -------------------------------------------------------------------------- */
+
+static _Atomic unsigned long g_append_stage_seq;
+
+/* the root's key type a partition-key atom asks for (RAY_MC_SYM is 0),
+ * 0xff for none */
+#define PA_MC_NONE 0xff
+static uint8_t pa_key_mc(int8_t t) {
+    switch (t) {
+    case -RAY_DATE:      return RAY_MC_DATE;
+    case -RAY_TIMESTAMP: return RAY_MC_TIMESTAMP;
+    case -RAY_I64:       return RAY_MC_I64;
+    case -RAY_SYM:       return RAY_MC_SYM;
+    default:             return PA_MC_NONE;
+    }
+}
+
+static const char* pa_mc_name(uint8_t mc) {
+    switch (mc) {
+    case RAY_MC_DATE:      return "date";
+    case RAY_MC_TIMESTAMP: return "timestamp";
+    case RAY_MC_I64:       return "i64";
+    default:               return "sym";
+    }
+}
+
+/* The directory name of a partition key, as the loader reads it back. */
+static ray_t* pa_key_name(ray_t* key, char* out, size_t cap) {
+    int n = -1;
+    if (key->type == -RAY_DATE) {
+        int y, m, d;
+        date_to_ymd(key->i32, &y, &m, &d);
+        if (y >= 0 && y <= 9999) n = snprintf(out, cap, "%04d.%02d.%02d", y, m, d);
+        if (n < 0 || !is_date_dir(out))
+            return ray_error("domain", ".db.parted.append: the date key has no YYYY.MM.DD directory name (years 0000 to 9999)");
+    } else if (key->type == -RAY_TIMESTAMP) {
+        int64_t ns = key->i64, secs = ns / 1000000000LL;
+        if (ns % 1000000000LL != 0)
+            return ray_error("domain", ".db.parted.append: a timestamp key names a directory to the second; it has a fraction of a second");
+        int64_t days = secs / 86400, tod = secs % 86400;
+        if (tod < 0) { tod += 86400; days--; }
+        int y, m, d;
+        date_to_ymd((int32_t)days, &y, &m, &d);
+        if (y >= 0 && y <= 9999)
+            n = snprintf(out, cap, "%04d.%02d.%02d.%02d.%02d.%02d", y, m, d,
+                         (int)(tod / 3600), (int)(tod / 60 % 60), (int)(tod % 60));
+        int64_t back;
+        if (n < 0 || !is_ts_dir(out) || !parse_ts_dir(out, &back) || back != ns)
+            return ray_error("domain", ".db.parted.append: the timestamp key has no YYYY.MM.DD.HH.MM.SS directory name");
+    } else if (key->type == -RAY_I64) {
+        if (key->i64 < 0)
+            return ray_error("domain", ".db.parted.append: an integer key names a directory of digits; it is negative");
+        n = snprintf(out, cap, "%lld", (long long)key->i64);
+    } else {
+        ray_t* s = ray_sym_str(key->i64);
+        size_t len = s ? ray_str_len(s) : 0;
+        const char* p = s ? ray_str_ptr(s) : "";
+        bool ok = len > 0 && len < cap && len < 256 && p[0] != '.';
+        for (size_t i = 0; ok && i < len; i++)
+            if (p[i] != '.' && (p[i] < '0' || p[i] > '9')) ok = false;
+        if (!ok)
+            return ray_error("domain", ".db.parted.append: a symbol key names a directory of digits and dots, not starting with a dot, got '%.*s'",
+                             (int)(len < 64 ? len : 64), p);
+        memcpy(out, p, len);
+        out[len] = '\0';
+        n = (int)len;
+    }
+    if (n <= 0 || (size_t)n >= cap)
+        return ray_error("domain", ".db.parted.append: the key's directory name is too long");
+    return NULL;
+}
+
+/* key name vs a partition name of the same key type: <0, 0, >0 */
+static int pa_name_cmp(uint8_t mc, const char* a, const char* b) {
+    if (mc == RAY_MC_DATE) {
+        int32_t x = parse_date_dir(a), y = parse_date_dir(b);
+        return (x > y) - (x < y);
+    }
+    if (mc == RAY_MC_TIMESTAMP || mc == RAY_MC_I64) {
+        int64_t x = 0, y = 0;
+        if (mc == RAY_MC_I64) { parse_int_dir(a, &x); parse_int_dir(b, &y); }
+        else { parse_ts_dir(a, &x); parse_ts_dir(b, &y); }
+        return (x > y) - (x < y);
+    }
+    int c = strcmp(a, b);
+    return (c > 0) - (c < 0);
+}
+
+/* The root's lock, created with the root when there is none: held from the
+ * first read of the partitions to the publication.  A failed first append
+ * removes a root it made, lock file included; a waiter then holds a lock on
+ * a file nobody can find, and takes it again, as ray_splay_write_begin does. */
+static ray_err_t pa_lock(const char* root, ray_fd_t* fd, bool* created) {
+    char path[1100];
+    int n = snprintf(path, sizeof(path), "%s/.parted.lock", root);
+    if (n < 0 || (size_t)n >= sizeof(path)) return RAY_ERR_RANGE;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        struct stat st;
+        bool existed = stat(root, &st) == 0;
+        if (existed && !S_ISDIR(st.st_mode)) return RAY_ERR_IO;
+        if (!existed && ray_mkdir_p(root) != RAY_OK) return RAY_ERR_IO;
+        ray_fd_t f = ray_file_open(path, RAY_OPEN_READ | RAY_OPEN_WRITE | RAY_OPEN_CREATE);
+        if (f == RAY_FD_INVALID) {
+            if (errno == ENOENT) continue;
+            return RAY_ERR_IO;
+        }
+        if (ray_file_lock_ex(f) != RAY_OK && ray_file_trylock_ex(f) != RAY_OK) {
+            ray_file_close(f);
+            return RAY_ERR_IO;
+        }
+#ifndef RAY_OS_WINDOWS
+        struct stat held, named;
+        if (fstat(f, &held) != 0 || stat(path, &named) != 0 ||
+            held.st_ino != named.st_ino || held.st_dev != named.st_dev) {
+            (void)ray_file_unlock(f);
+            ray_file_close(f);
+            continue;
+        }
+#endif
+        *fd = f;
+        *created = !existed;
+        return RAY_OK;
+    }
+    return RAY_ERR_IO;
+}
+
+static void pa_unlock(ray_fd_t fd) {
+    (void)ray_file_unlock(fd);
+    ray_file_close(fd);
+}
+
+/* `rows` in the order of `tmpl`'s columns, checked against it: the same
+ * names, each once, each of the type it has there.  NULL tmpl: the rows'
+ * own order, checked for what a mount needs.  Owned table or owned error. */
+/* The sync of the directory that gained a published name (ray_file_sync_dir
+ * syncs the parent of its argument); the splay test hook fails it too. */
+static ray_err_t pa_sync_published(const char* dst) {
+    return ray_splay_test_publish_sync_fails() ? RAY_ERR_IO : ray_file_sync_dir(dst);
+}
+
+static ray_t* pa_rows_like(ray_t* rows, ray_t* tmpl, const char* key_col) {
+    int64_t rn = ray_table_ncols(rows);
+    if (rn <= 0)
+        return ray_error("domain", ".db.parted.append: the rows have no columns");
+    for (int64_t i = 0; i < rn; i++) {
+        ray_col_meta_t m;
+        if (!ray_table_col_meta_idx(rows, i, &m) || RAY_IS_PARTED(m.type) || m.type == RAY_MAPCOMMON)
+            return ray_error("nyi", ".db.parted.append: the rows are a parted table; append its partitions one at a time");
+    }
+    for (int64_t i = 0; i < rn; i++) {
+        int64_t id = ray_table_col_name(rows, i);
+        ray_t* na = ray_sym_str(id);
+        if (na && ray_str_len(na) == strlen(key_col) &&
+            memcmp(ray_str_ptr(na), key_col, ray_str_len(na)) == 0)
+            return ray_error("domain", ".db.parted.append: the rows have a column '%s', the root's virtual key; leave it out",
+                             key_col);
+        for (int64_t j = i + 1; j < rn; j++)
+            if (ray_table_col_name(rows, j) == id)
+                return ray_error("domain", ".db.parted.append: the rows name a column twice");
+    }
+    if (!tmpl) { ray_retain(rows); return rows; }
+    int64_t tn = ray_table_ncols(tmpl);
+    if (tn != rn)
+        return ray_error("domain", ".db.parted.append: the rows have %lld columns, the table %lld",
+                         (long long)rn, (long long)tn);
+    ray_t* out = ray_table_new(tn);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    for (int64_t c = 0; c < tn; c++) {
+        int64_t id = ray_table_col_name(tmpl, c);
+        ray_t* na = ray_sym_str(id);
+        int nl = na ? (int)ray_str_len(na) : 1;
+        const char* np = na ? ray_str_ptr(na) : "?";
+        int64_t j = 0;
+        while (j < rn && ray_table_col_name(rows, j) != id) j++;
+        if (j == rn) {
+            ray_release(out);
+            return ray_error("domain", ".db.parted.append: the rows have no column '%.*s'", nl, np);
+        }
+        ray_col_meta_t mt, mr;
+        if (!ray_table_col_meta_idx(tmpl, c, &mt) || !ray_table_col_meta_idx(rows, j, &mr) ||
+            mt.type != mr.type) {
+            ray_release(out);
+            return ray_error("type", ".db.parted.append: column '%.*s' is %s in the rows, %s in the table",
+                             nl, np, ray_type_name(mr.type), ray_type_name(mt.type));
+        }
+        ray_t* col = ray_table_col_idx(rows, j);
+        if (!col || RAY_IS_ERR(col)) {
+            ray_release(out);
+            return col ? col : ray_error("io", ".db.parted.append: column '%.*s' of the rows cannot be read", nl, np);
+        }
+        out = ray_table_add_col(out, id, col);
+        if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    }
+    return out;
+}
+
+/* Write tbl into the fresh directory dir, as a first save writes it. */
+static ray_err_t pa_write(ray_t* tbl, const char* dir, const char* sym_path,
+                          ray_index_opt_t index, bool durable) {
+    return ray_splay_save_layout(tbl, dir, sym_path, RAY_COMPRESS_ABSENT,
+                                 RAY_SYMFILE_SHARED, index, durable);
+}
+
+/* An empty table shaped like the one in src, written into dir. */
+static ray_err_t pa_write_empty_of(const char* src, const char* dir, const char* sym_path,
+                                   ray_index_opt_t index, bool durable) {
+    ray_t* full = ray_read_splayed(src, sym_path);
+    if (!full || RAY_IS_ERR(full)) {
+        ray_err_t e = full ? ray_err_from_obj(full) : RAY_ERR_IO;
+        if (full) ray_error_free(full);
+        return e;
+    }
+    ray_t* empty = empty_table_like(full);
+    ray_release(full);
+    if (!empty || RAY_IS_ERR(empty)) {
+        ray_err_t e = empty ? ray_err_from_obj(empty) : RAY_ERR_OOM;
+        if (empty) ray_error_free(empty);
+        return e;
+    }
+    ray_err_t e = pa_write(empty, dir, sym_path, index, durable);
+    ray_release(empty);
+    return e;
+}
+
+ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key,
+                         ray_t* rows, ray_index_opt_t index, bool durable) {
+    if (!db_root || !*db_root || !table_name)
+        return ray_error("io", ".db.parted.append: no root or table name");
+    if (strchr(table_name, '/') || strchr(table_name, '\\') ||
+        strstr(table_name, "..") || table_name[0] == '.' || !table_name[0])
+        return ray_error("domain", ".db.parted.append: table name '%s' must be a plain name (no '/', '..' or leading '.')",
+                         EPATH(table_name));
+    uint8_t want = key && !RAY_IS_ERR(key) ? pa_key_mc(key->type) : PA_MC_NONE;
+    if (want == PA_MC_NONE || RAY_ATOM_IS_NULL(key))
+        return ray_error("type", ".db.parted.append: the partition key must be a non-null date, timestamp, i64 or sym atom, got %s",
+                         key ? ray_type_name(key->type) : "null");
+    if (!rows || RAY_IS_ERR(rows) || rows->type != RAY_TABLE)
+        return ray_error("type", ".db.parted.append: the rows must be a table, got %s",
+                         rows ? ray_type_name(rows->type) : "null");
+    char name[256];
+    ray_t* e = pa_key_name(key, name, sizeof(name));
+    if (e) return e;
+
+    /* paths: <root>/.sym, <root>/<partition>/<table> */
+    char root[1024];
+    size_t rl = strlen(db_root);
+    while (rl > 1 && db_root[rl - 1] == '/') rl--;
+    if (rl >= sizeof(root)) return ray_error("domain", ".db.parted.append: the root path is too long");
+    memcpy(root, db_root, rl);
+    root[rl] = '\0';
+    char sym_path[1100];
+    snprintf(sym_path, sizeof(sym_path), "%s/.sym", root);
+
+    /* A batch without rows is checked as one with rows (when the root is
+     * there to check it against) and writes nothing: no lock, no root. */
+    bool empty_rows = ray_table_nrows(rows) == 0;
+    ray_fd_t lock = RAY_FD_INVALID;
+    bool created = false;
+    if (!empty_rows) {
+        ray_err_t le = pa_lock(root, &lock, &created);
+        if (le != RAY_OK)
+            return ray_error(ray_err_code_str(le), ".db.parted.append \"%s\": cannot lock the root (%s)",
+                             EPATH(root), ray_err_code_str(le));
+    }
+
+    char** parts = NULL;
+    int64_t np = 0;
+    uint8_t mc = RAY_MC_SYM;
+    bool* has = NULL;
+    char** placed = NULL;          /* empty copies renamed into earlier partitions */
+    int64_t nplaced = 0;
+    char** others = NULL;          /* the other tables of the last partition */
+    int64_t nothers = 0;
+    ray_t* tmpl = NULL;
+    ray_t* ordered = NULL;
+    ray_t* err = NULL;
+    bool published = false;
+    char stage[1100] = {0};
+    char path[1100], dst[1100];
+    struct stat st;
+
+    if (!empty_rows || stat(root, &st) == 0) {
+        err = collect_part_dirs(root, &parts, &np, &mc);
+        if (err) goto done;
+    }
+
+    /* The key: of the root's type, a name read back as that type, and not
+     * before the last partition. */
+    if (np > 0 && mc != want) {
+        err = ray_error("type", ".db.parted.append: the root's partition keys are %s, the key is %s",
+                        pa_mc_name(mc), ray_type_name(key->type));
+        goto done;
+    }
+    {
+        char** all = (char**)ray_alloc_raw((size_t)(np + 1) * sizeof(char*));
+        if (!all) { err = ray_error("oom", NULL); goto done; }
+        for (int64_t p = 0; p < np; p++) all[p] = parts[p];
+        all[np] = name;
+        uint8_t after = RAY_MC_SYM;
+        int64_t bad = 0;
+        ray_err_t ie = infer_mc_type(all, np + 1, &after, &bad);
+        ray_free_raw(all);
+        if (ie != RAY_OK || after != want) {
+            err = ray_error("type", ".db.parted.append: the key's directory name '%s' would read back as a %s key, not %s",
+                            name, ie != RAY_OK ? "corrupt" : pa_mc_name(after), pa_mc_name(want));
+            goto done;
+        }
+    }
+    int cmp = np > 0 ? pa_name_cmp(mc, name, parts[np - 1]) : 1;
+    if (cmp < 0) {
+        err = ray_error("domain", ".db.parted.append: partition key %s is before the last partition %s; "
+                        "only the last or a later partition may grow", name, parts[np - 1]);
+        goto done;
+    }
+    if (np > 1 && pa_name_cmp(mc, parts[np - 2], parts[np - 1]) == 0) {
+        err = ray_error("corrupt", ".db.parted.append: partitions %s and %s are one key",
+                        parts[np - 2], parts[np - 1]);
+        goto done;
+    }
+    const char* target = cmp == 0 ? parts[np - 1] : name;   /* the spelling on disk */
+
+    /* The table: in every partition, or in none (it is new to the root). */
+    int64_t nhas = 0;
+    if (np > 0) {
+        has = (bool*)ray_calloc_raw((size_t)np * sizeof(bool));
+        if (!has) { err = ray_error("oom", NULL); goto done; }
+        for (int64_t p = 0; p < np; p++)
+            if ((has[p] = partition_has_table(root, parts[p], table_name))) nhas++;
+    }
+    if (nhas > 0 && nhas < np) {
+        int64_t miss = 0;
+        while (has[miss]) miss++;
+        err = ray_error("corrupt", ".db.parted.append: partition %s has no table %s, which other partitions have; "
+                        ".db.parted.fill adds it", parts[miss], table_name);
+        goto done;
+    }
+    bool sym_there = stat(sym_path, &st) == 0;
+    if (nhas > 0) {
+        snprintf(path, sizeof(path), "%s/%s/%s", root, parts[np - 1], table_name);
+        tmpl = ray_read_splayed(path, sym_there ? sym_path : NULL);
+        if (!tmpl || RAY_IS_ERR(tmpl)) {
+            err = tmpl ? tmpl : ray_error("io", NULL);
+            tmpl = NULL;
+            goto done;
+        }
+    }
+    ordered = pa_rows_like(rows, tmpl, mc == RAY_MC_DATE ? "date" : "part");
+    if (!ordered || RAY_IS_ERR(ordered)) {
+        err = ordered ? ordered : ray_error("oom", NULL);
+        ordered = NULL;
+        goto done;
+    }
+    if (empty_rows) goto done;     /* checked; nothing to write */
+
+    /* The last partition holding the table: a new generation of it. */
+    if (cmp == 0 && nhas > 0) {
+        snprintf(path, sizeof(path), "%s/%s/%s", root, target, table_name);
+        err = ray_splay_append_ex(ordered, path, sym_path, false, index, durable, &published);
+        if (err && published) {
+            ray_error_free(err);
+            err = ray_error("io", ".db.parted.append: the rows were published to partition %s, "
+                            "but making the publication durable failed; reopen the table "
+                            "before appending them again", target);
+        }
+        goto done;
+    }
+
+    /* Everything else is built in a dot directory of the root, which no
+     * reader lists, and renamed into place. */
+    for (;;) {
+        unsigned long seq = atomic_fetch_add(&g_append_stage_seq, 1);
+        int sn = snprintf(stage, sizeof(stage), "%s/.parted-append-%lu-%lu", root,
+                          (unsigned long)getpid(), seq);
+        if (sn < 0 || (size_t)sn >= 1024) {
+            stage[0] = '\0';
+            err = ray_error("domain", ".db.parted.append: the root path is too long");
+            goto done;
+        }
+#ifdef RAY_OS_WINDOWS
+        if (CreateDirectoryA(stage, NULL)) break;
+        if (GetLastError() != ERROR_ALREADY_EXISTS)
+#else
+        if (mkdir(stage, 0755) == 0) break;
+        if (errno != EEXIST)
+#endif
+        {
+            stage[0] = '\0';
+            err = ray_error("io", ".db.parted.append \"%s\": cannot make a staging directory", EPATH(root));
+            goto done;
+        }
+    }
+
+    /* A table new to the root: an empty copy in every partition before the
+     * one the rows go to, so it mounts across the root. */
+    if (nhas == 0 && np > 0) {
+        ray_t* empty = empty_table_like(ordered);
+        if (!empty || RAY_IS_ERR(empty)) { err = empty ? empty : ray_error("oom", NULL); goto done; }
+        placed = (char**)ray_calloc_raw((size_t)np * sizeof(char*));
+        if (!placed) { ray_release(empty); err = ray_error("oom", NULL); goto done; }
+        for (int64_t p = 0; p < np && !err; p++) {
+            if (cmp == 0 && p == np - 1) break;      /* the rows go there */
+            snprintf(path, sizeof(path), "%s/e%lld", stage, (long long)p);
+            int dn = snprintf(dst, sizeof(dst), "%s/%s/%s", root, parts[p], table_name);
+            ray_err_t we = dn > 0 && (size_t)dn < 1024 ? RAY_OK : RAY_ERR_RANGE;
+            char tdir[1200];
+            snprintf(tdir, sizeof(tdir), "%s/%s", path, table_name);
+            if (we == RAY_OK) we = pa_write(empty, tdir, sym_path, index, durable);
+            if (we == RAY_OK) we = ray_file_rename_new(tdir, dst);
+            if (we == RAY_OK) {
+                size_t dl = strlen(dst);
+                placed[nplaced] = (char*)ray_alloc_raw(dl + 1);
+                if (placed[nplaced]) {
+                    memcpy(placed[nplaced], dst, dl + 1);
+                    nplaced++;
+                    if (durable) we = ray_file_sync_dir(dst);
+                } else {
+                    ray_splay_remove_tree(dst);   /* not tracked: not kept */
+                    we = RAY_ERR_OOM;
+                }
+            }
+            if (we != RAY_OK)
+                err = ray_error(ray_err_code_str(we), ".db.parted.append: cannot add an empty %s to partition %s (%s)",
+                                table_name, parts[p], ray_err_code_str(we));
+        }
+        ray_release(empty);
+        if (err) goto done;
+    }
+
+    if (cmp == 0) {
+        /* the last partition, which has no such table yet */
+        char tdir[1200];
+        snprintf(tdir, sizeof(tdir), "%s/t/%s", stage, table_name);
+        int dn = snprintf(dst, sizeof(dst), "%s/%s/%s", root, target, table_name);
+        ray_err_t we = dn > 0 && (size_t)dn < 1024 ? RAY_OK : RAY_ERR_RANGE;
+        if (we == RAY_OK) we = pa_write(ordered, tdir, sym_path, index, durable);
+        if (we == RAY_OK) we = ray_file_rename_new(tdir, dst);
+        if (we == RAY_OK) {
+            published = true;
+            if (durable) we = pa_sync_published(dst);
+        }
+        if (we != RAY_OK)
+            err = ray_error(ray_err_code_str(we), published
+                ? ".db.parted.append: the rows were published to partition %s, but making the publication durable failed (%s); reopen the table before appending them again"
+                : ".db.parted.append: cannot write partition %s (%s)", target, ray_err_code_str(we));
+        goto done;
+    }
+
+    /* A new partition: the rows, and an empty copy of every other table of
+     * the last partition, then one rename publishes it. */
+    snprintf(path, sizeof(path), "%s/p", stage);
+    {
+        char tdir[1200];
+        snprintf(tdir, sizeof(tdir), "%s/%s", path, table_name);
+        ray_err_t we = pa_write(ordered, tdir, sym_path, index, durable);
+        if (we == RAY_OK && np > 0) {
+            char ldir[1100];
+            snprintf(ldir, sizeof(ldir), "%s/%s", root, parts[np - 1]);
+            we = collect_table_dirs(ldir, &others, &nothers);
+            for (int64_t i = 0; we == RAY_OK && i < nothers; i++) {
+                if (strcmp(others[i], table_name) == 0) continue;
+                char src[1200], odir[1200];
+                snprintf(src, sizeof(src), "%s/%s", ldir, others[i]);
+                snprintf(odir, sizeof(odir), "%s/%s", path, others[i]);
+                we = pa_write_empty_of(src, odir, stat(sym_path, &st) == 0 ? sym_path : NULL,
+                                       index, durable);
+            }
+        }
+        /* the staged partition's own entries, then the rename */
+        if (we == RAY_OK && durable) we = ray_file_sync_dir(tdir);
+        int dn = snprintf(dst, sizeof(dst), "%s/%s", root, name);
+        if (we == RAY_OK && (dn < 0 || (size_t)dn >= 1024)) we = RAY_ERR_RANGE;
+        if (we == RAY_OK) we = ray_file_rename_new(path, dst);
+        if (we == RAY_OK) {
+            published = true;
+            if (durable) we = pa_sync_published(dst);
+        }
+        if (we != RAY_OK)
+            err = ray_error(ray_err_code_str(we), published
+                ? ".db.parted.append: the rows were published to partition %s, but making the publication durable failed (%s); reopen the table before appending them again"
+                : ".db.parted.append: cannot write partition %s (%s)", name, ray_err_code_str(we));
+    }
+
+done:
+    if (stage[0]) ray_splay_remove_tree(stage);
+    if (err && !published) {
+        /* nothing published: the empty copies of a table the root did not
+         * hold go again, and so does a root this call made */
+        for (int64_t i = 0; i < nplaced; i++) ray_splay_remove_tree(placed[i]);
+        if (created && lock != RAY_FD_INVALID) {
+#ifndef RAY_OS_WINDOWS
+            ray_splay_remove_tree(root);
+#endif
+        }
+    }
+    for (int64_t i = 0; i < nplaced; i++) ray_free_raw(placed[i]);
+    ray_free_raw(placed);
+    for (int64_t i = 0; i < nothers; i++) ray_free_raw(others[i]);
+    ray_free_raw(others);
+    ray_free_raw(has);
+    for (int64_t p = 0; p < np; p++) ray_free_raw(parts[p]);
+    ray_free_raw(parts);
+    if (tmpl) ray_release(tmpl);
+    if (ordered) ray_release(ordered);
+    if (lock != RAY_FD_INVALID) pa_unlock(lock);
+#ifdef RAY_OS_WINDOWS
+    if (err && !published && created) ray_splay_remove_tree(root);
+#endif
+    return err;
 }

@@ -2003,6 +2003,70 @@ static test_result_t test_splay_append_durable(void) {
     PASS();
 }
 
+/* .db.parted.append (#2797): an error after the rows are published (the sync
+ * of the directory that gained them) says so, on each publication path, and
+ * the rows are there; a refusal before publication says nothing of it and
+ * writes nothing.  A table mounted before the append keeps its rows. */
+static void parted_append_teardown(void) {
+    ray_splay_test_fail_publish_sync(false);
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_dur"));
+    ray_runtime_destroy(g_append_rt);
+}
+static int64_t parted_append_count(const char* q) {
+    ray_t* r = append_eval(q);
+    int64_t n = r && !RAY_IS_ERR(r) ? r->i64 : -1;
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    return n;
+}
+static test_result_t test_parted_append_durable(void) {
+    ray_t* r = append_eval("(do (.sys.exec \"rm -rf /tmp/rf_parted_append_dur\") "
+                           "(set R \"/tmp/rf_parted_append_dur\") "
+                           "(.db.parted.append R 't 2024.01.15 (table [s v] (list ['a 'b] [1 2]))) "
+                           "(set M (.db.parted.get R 't)))");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+
+    /* the last partition, a new generation: the splayed append's commit */
+    const char* paths[] = {
+        "(.db.parted.append R 't 2024.01.15 (table [s v] (list ['c] [3])))",   /* grows the last */
+        "(.db.parted.append R 't 2024.01.16 (table [s v] (list ['d] [4])))",   /* a new partition */
+        "(.db.parted.append R 'u 2024.01.16 (table [w] (list [5])))",          /* a new table */
+    };
+    const char* counts[] = {
+        "(count (.db.parted.get R 't))", "(count (.db.parted.get R 't))",
+        "(count (.db.parted.get R 'u))",
+    };
+    int64_t want[] = { 3, 4, 1 };
+    for (int i = 0; i < 3; i++) {
+        ray_splay_test_fail_publish_sync(true);
+        r = append_eval(paths[i]);
+        ray_splay_test_fail_publish_sync(false);
+        TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+        TEST_ASSERT_STR_EQ(ray_err_code(r), "io");
+        TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), "were published"));
+        TEST_ASSERT_TRUE(strstr(ray_err_msg(r), ".db.parted.append") != NULL);
+        ray_error_free(r);
+        TEST_ASSERT_EQ_I(parted_append_count(counts[i]), want[i]);
+    }
+    /* the new table mounts across the root: an empty copy in 2024.01.15 */
+    TEST_ASSERT_EQ_I(parted_append_count("(count (select {from: (.db.parted.get R 'u) where: (== date 2024.01.15)}))"), 0);
+
+    /* refused before publication: no message of it, nothing written, and no
+     * staging directory left in the root */
+    ray_splay_test_fail_publish_sync(true);
+    r = append_eval("(.db.parted.append R 't 2024.01.17 (table [s v] (list ['e] [1.5])))");
+    ray_splay_test_fail_publish_sync(false);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "type");
+    TEST_ASSERT_TRUE(!ray_err_msg(r) || !strstr(ray_err_msg(r), "published"));
+    ray_error_free(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec \"[ ! -e /tmp/rf_parted_append_dur/2024.01.17 ] && "
+                                         "[ -z \\\"$(ls -A /tmp/rf_parted_append_dur | grep parted-append)\\\" ]\")"), 0);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 't))"), 4);
+    /* the view mounted first is a snapshot */
+    TEST_ASSERT_EQ_I(parted_append_count("(count M)"), 2);
+    PASS();
+}
+
 /* Stream a 200000-row I64 column in 70000-row slices; the file carries the
  * zone and loads with it. Values are clustered so no hash is wanted. */
 static test_result_t test_stream_inline_zone(void) {
@@ -9297,6 +9361,7 @@ const test_entry_t store_entries[] = {
     { "store/dict_acc_high_cardinality",     test_dict_acc_high_cardinality,     store_setup, store_teardown },
     { "store/dict_acc_spill",                test_dict_acc_spill,                store_setup, store_teardown },
     { "store/splay_append_durable",          test_splay_append_durable,          append_setup, append_teardown },
+    { "store/parted_append_durable",         test_parted_append_durable,         append_setup, parted_append_teardown },
     { "store/stream_inline_zone", test_stream_inline_zone, store_setup, store_teardown },
     { "store/zone_acc_sentinel_without_flag", test_zone_acc_sentinel_without_flag, store_setup, store_teardown },
     { "store/stream_sentinel_has_nulls", test_stream_sentinel_publishes_has_nulls, store_setup, store_teardown },
