@@ -2014,6 +2014,9 @@ static void parted_append_teardown(void) {
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_race"));
     ray_parted_test_fail_list(false);
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_sib"));
+    ray_parted_test_fault(0);
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_flt"));
+    (void)unlink(ray_test_tmp("/tmp/rf_parted_append_flt.sym"));
     ray_runtime_destroy(g_append_rt);
 }
 static int64_t parted_append_count(const char* q) {
@@ -2225,6 +2228,111 @@ static test_result_t test_parted_append_strict_siblings(void) {
                                          "[ ! -e /tmp/rf_parted_append_sib/2024.01.16/notes ]\")"), 0);
     PASS();
 }
+
+/* .db.parted.append (#2797): the append's own reads of the root fail closed.
+ * A listing of the root's partitions cut short (ROOT_LIST), or a stat of the
+ * .sym that fails other than as "not there" (SYM_STAT), refuses the append
+ * before anything is staged: no new partition, no staging directory, the
+ * .sym unchanged and the lock file kept.  Readers list the root as before
+ * while the append's listing fails.  A failed first append (STAGE_SYNC: the
+ * staged partition's sync, before publication) removes the root it made when
+ * its scan shows the root empty, and keeps all of it (.sym and lock file
+ * included) when that scan is cut short (DROP_SCAN).  Disarmed, the same
+ * appends go through. */
+#define FLT "/tmp/rf_parted_append_flt"
+static int64_t flt_sh(const char* cmd) {
+    char q[1024];
+    snprintf(q, sizeof(q), "(.sys.exec \"%s\")", cmd);
+    return parted_append_count(q);
+}
+static test_result_t flt_refused(const char* q, const char* want_msg) {
+    ray_t* r = append_eval(q);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "io");
+    TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), want_msg));
+    TEST_ASSERT_TRUE(!strstr(ray_err_msg(r), "published"));
+    ray_error_free(r);
+    PASS();
+}
+static test_result_t test_parted_append_root_faults(void) {
+    ray_t* r = append_eval("(do (.sys.exec \"rm -rf " FLT " " FLT ".sym\") "
+                           "(set R \"" FLT "/r\") (set F \"" FLT "/fresh\") "
+                           "(.db.parted.append R 't 2024.01.15 (table [s v] (list ['a 'b] [1 2]))) "
+                           "(.db.parted.append R 'q 2024.01.15 (table [w] (list ['x]))) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    /* the shared files of the root, and a copy of the .sym to compare with */
+    TEST_ASSERT_EQ_I(flt_sh("[ -s " FLT "/r/.sym ] && [ -e " FLT "/r/.parted.lock ] && "
+                            "cp " FLT "/r/.sym " FLT ".sym"), 0);
+    const char* untouched = "cmp -s " FLT "/r/.sym " FLT ".sym && [ -e " FLT "/r/.parted.lock ] && "
+                            "[ ! -e " FLT "/r/2024.01.16 ] && "
+                            "[ -z \\\"$(ls -A " FLT "/r | grep parted-append)\\\" ]";
+    const char* grow  = "(.db.parted.append R 't 2024.01.15 (table [s v] (list ['c] [3])))";
+    const char* added = "(.db.parted.append R 't 2024.01.16 (table [s v] (list ['d] [4])))";
+    test_result_t tr;
+
+    /* the root's listing cut short: refused on both paths, readers unaffected */
+    ray_parted_test_fault(RAY_PA_FAULT_ROOT_LIST);
+    tr = flt_refused(added, "cannot enumerate partition directories");
+    if (tr.status == TEST_PASS) tr = flt_refused(grow, "cannot enumerate partition directories");
+    int64_t n_get = parted_append_count("(count (.db.parted.get R 't))");
+    int64_t n_tab = parted_append_count("(count (.db.parted.tables R))");
+    ray_parted_test_fault(0);
+    if (tr.status != TEST_PASS) return tr;
+    TEST_ASSERT_EQ_I(n_get, 2);
+    TEST_ASSERT_EQ_I(n_tab, 2);
+    TEST_ASSERT_EQ_I(flt_sh(untouched), 0);
+
+    /* the .sym unreadable by stat: not taken for absent */
+    ray_parted_test_fault(RAY_PA_FAULT_SYM_STAT);
+    tr = flt_refused(added, "cannot stat the root's .sym");
+    if (tr.status == TEST_PASS) tr = flt_refused(grow, "cannot stat the root's .sym");
+    ray_parted_test_fault(0);
+    if (tr.status != TEST_PASS) return tr;
+    TEST_ASSERT_EQ_I(flt_sh(untouched), 0);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 't))"), 2);
+
+    /* disarmed: both go through, and the new partition copies q */
+    r = append_eval(grow);
+    TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r)); if (r) ray_release(r);
+    r = append_eval(added);
+    TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r)); if (r) ray_release(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 't))"), 4);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 'q))"), 1);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (select {from: (.db.parted.get R 't) where: (== s 'd)}))"), 1);
+
+    const char* first = "(.db.parted.append F 't 2024.01.15 (table [s v] (list ['a] [1])))";
+    /* A symbol write also creates .sym.lk, which must keep the root alive.
+     * Use a numeric table to exercise removal of an actually empty root. */
+    const char* numeric = "(.db.parted.append F 't 2024.01.15 (table [v] (list [1])))";
+    /* a failed first append whose scan shows the root empty: the root goes */
+    ray_parted_test_fault(RAY_PA_FAULT_STAGE_SYNC);
+    tr = flt_refused(numeric, "cannot write partition 2024.01.15");
+    ray_parted_test_fault(0);
+    if (tr.status != TEST_PASS) return tr;
+    TEST_ASSERT_EQ_I(flt_sh("[ ! -e " FLT "/fresh ]"), 0);
+    /* the same with SYM_STAT: no .sym is dropped on its say-so, the root still goes */
+    ray_parted_test_fault(RAY_PA_FAULT_SYM_STAT);
+    tr = flt_refused(first, "cannot stat the root's .sym");
+    ray_parted_test_fault(0);
+    if (tr.status != TEST_PASS) return tr;
+    TEST_ASSERT_EQ_I(flt_sh("[ ! -e " FLT "/fresh ]"), 0);
+
+    /* that scan cut short: nothing of the root is removed, the .sym this call
+     * wrote and the lock file included; nothing is published */
+    ray_parted_test_fault(RAY_PA_FAULT_STAGE_SYNC | RAY_PA_FAULT_DROP_SCAN);
+    tr = flt_refused(first, "cannot write partition 2024.01.15");
+    ray_parted_test_fault(0);
+    if (tr.status != TEST_PASS) return tr;
+    TEST_ASSERT_EQ_I(flt_sh("[ -d " FLT "/fresh ] && [ -s " FLT "/fresh/.sym ] && "
+                            "[ -e " FLT "/fresh/.parted.lock ] && [ ! -e " FLT "/fresh/2024.01.15 ] && "
+                            "[ -z \\\"$(ls -A " FLT "/fresh | grep parted-append)\\\" ]"), 0);
+    /* the kept root takes the append, disarmed */
+    r = append_eval(first);
+    TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r)); if (r) ray_release(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (select {from: (.db.parted.get F 't) where: (== s 'a)}))"), 1);
+    PASS();
+}
+#undef FLT
 
 /* Stream a 200000-row I64 column in 70000-row slices; the file carries the
  * zone and loads with it. Values are clustered so no hash is wanted. */
@@ -9523,6 +9631,7 @@ const test_entry_t store_entries[] = {
     { "store/parted_append_durable",         test_parted_append_durable,         append_setup, parted_append_teardown },
     { "store/parted_append_keeps_shared_root", test_parted_append_keeps_shared_root, append_setup, parted_append_teardown },
     { "store/parted_append_strict_siblings", test_parted_append_strict_siblings, append_setup, parted_append_teardown },
+    { "store/parted_append_root_faults",    test_parted_append_root_faults,    append_setup, parted_append_teardown },
     { "store/stream_inline_zone", test_stream_inline_zone, store_setup, store_teardown },
     { "store/zone_acc_sentinel_without_flag", test_zone_acc_sentinel_without_flag, store_setup, store_teardown },
     { "store/stream_sentinel_has_nulls", test_stream_sentinel_publishes_has_nulls, store_setup, store_teardown },
