@@ -338,7 +338,7 @@ logging is enabled with the `-Q` startup flag or `(.sys.querylog.enable 1)`.
 | `memory-kib` | Net process allocation across the query, KiB. |
 | `workers` | Worker threads that ran a task. |
 | `parallelism` | Effective parallelism = worker busy time ÷ wall time. |
-| `status` | `ok`, or the error kind (e.g. `type`, `name`) on failure. When an `.ipc.on.async` hook raises an error, the row gets that error's kind, though the error itself is dropped. |
+| `status` | `ok`, or the error kind (e.g. `type`, `name`, `access`) when the request ended in an error. It records how the request ended, not the errors raised along the way: see [What `status` records](#sys-querylog-status). |
 | `query` | Source text (truncated to 256 chars). |
 
 ```lisp
@@ -371,6 +371,47 @@ and the difference is the number of rows lost.
 (set rows (select {seq: seq status: status duration-ms: duration-ms from: (.sys.querylog (+ upto 1))}))
 (set lost (if (> (count rows) 0) (- (first (at rows 'seq)) (+ upto 1)) 0))
 (set upto (if (> (count rows) 0) (last (at rows 'seq)) upto))
+```
+
+### What `status` records { #sys-querylog-status }
+
+A row's `status` is the outcome of the request: the code of the error it
+ended in, or `ok` when it ended in a value. It is not a history of the errors
+raised while the request ran, and the ring has no column that counts them.
+
+- **An error caught by `try` is not recorded.** If `try` inside the request
+  catches an error and the request then returns a value, the row is `ok`.
+  This holds for a refusal too: on a `-U` server, `(try (set x 1) 0)` answers
+  `0` and its row is `ok`, while `(set x 1)` alone fails and its row is
+  `access`.
+- **A request with no async hook** gets the code of the error it ended in,
+  sync or async: an async request has no reply, but its row still says
+  `access` or `type`.
+- **An `.ipc.on.async` hook that raises an error.** The server drops the error
+  (an async request has no reply) and prints
+  `ipc: .ipc.on.async hook raised an error` to stderr, without the request
+  text or the code. The row still gets that error's code, as if the request
+  had run with no hook, and `result-rows` is 0. A hook that catches the error
+  itself, or returns a value, gives an `ok` row.
+- **An `.ipc.on.sync` hook that raises an error** sends it to the client as
+  the reply, and the row gets its code, as with no hook.
+
+Only the code is kept. The error's message and trace go to the client in a
+sync reply and are not in the ring; for a dropped async error they are kept
+nowhere.
+
+```lisp
+;; server: rayforce -p 5000 -U pw -Q 1
+;;         with a boot script holding (set .ipc.on.async (fn [p] (eval (parse p))))
+(set h (.ipc.open "127.0.0.1:5000:u:pw"))
+(set s0 (+ 1 (at (.ipc.send h "(.sys.querylog.stats)") 'next)))
+(.ipc.post h "(set y 2)")   ;; the hook's error is dropped
+(.ipc.post h "(+ 1 1)")
+(.ipc.post h "(+ 1 'a)")
+(.ipc.send h "(set x 1)")   ;; sync: no async hook, error: access
+(.ipc.send h "(+ 2 2)")     ;; => 4
+(at (.ipc.send h (format "(.sys.querylog %)" s0)) 'status)
+;; => [access ok type access ok]
 ```
 
 ## `.sys.querylog.stats` { #sys-querylog-stats }
