@@ -778,9 +778,14 @@ static void fv_private_leaked(const char* file, int line) {
     fprintf(stderr, "%s:%d: a query result holds a private id\n", file, line);
     abort();
 }
+/* the inner run of a query whose outputs were renamed to bind in order
+ * (#2804) holds them until the names are read back; that run's result is
+ * checked once named back (query_run_in_order) */
+static _Thread_local int g_ord_n;
 #define fv_assert_no_private(v) \
-    do { if (fv_holds_private((v), 0)) fv_private_leaked(__FILE__, __LINE__); } while (0)
+    do { if (!g_ord_n && fv_holds_private((v), 0)) fv_private_leaked(__FILE__, __LINE__); } while (0)
 #else
+static _Thread_local int g_ord_n;
 #define fv_assert_no_private(v) ((void)0)
 #endif
 
@@ -2514,11 +2519,14 @@ enum { QH_DO = 1, QH_RUN, QH_IFCOL, QH_HA, QH_BY_KEY,
        QH_LETS = 9,
        /* a membership of two columns under by: made a row-aligned column
         * (select_members_aligned, #2704) */
-       QH_GM = 10 };
+       QH_GM = 10,
+       /* an output renamed so an earlier output does not read it: outputs
+        * bind in written order (query_outputs_in_order, #2804) */
+       QH_ORD = 11 };
 #define QH_SPAN ((int64_t)1 << 24)
-_Static_assert((QH_GM + 1) * QH_SPAN <= RAY_SYM_PRIVATE_HI - RAY_SYM_PRIVATE_LO,
+_Static_assert((QH_ORD + 1) * QH_SPAN <= RAY_SYM_PRIVATE_HI - RAY_SYM_PRIVATE_LO,
                "the hidden kinds' ranges stay inside the private ids");
-_Static_assert((QH_GM + 1) * QH_SPAN <= RAY_FIRST_HEAD_SLOT,
+_Static_assert((QH_ORD + 1) * QH_SPAN <= RAY_FIRST_HEAD_SLOT,
                "the hidden kinds' ranges stay below first's private name (RAY_FIRST_HEAD_ID, #2718)");
 static inline int64_t query_hidden_id(int kind, int64_t k) {
     return ray_sym_private((int64_t)kind * QH_SPAN + (k & (QH_SPAN - 1)));
@@ -2526,6 +2534,7 @@ static inline int64_t query_hidden_id(int kind, int64_t k) {
 static inline bool query_hidden_is(int64_t id, int kind) {
     return ray_sym_is_private(id) && (RAY_SYM_PRIVATE_HI - id) / QH_SPAN == kind;
 }
+static ray_t* query_out_name_str(int64_t id);
 /* A free vector's private column (fv_subst), not a hidden name: those
  * read as the names they stand for. */
 static inline bool query_fv_private(int64_t id) {
@@ -30204,7 +30213,7 @@ static _Thread_local int64_t g_pp_deferred_out = -1;
 static ray_t* pp_one_per_group_fn(ray_t* v) {
     if (!v || RAY_IS_ERR(v) || !ray_is_atom(v)) { if (v) ray_retain(v); return v; }
     if (RAY_UNLIKELY(g_pp_deferred_out >= 0)) return refold_deferred_err(g_pp_deferred_out);
-    ray_t* nm = ray_sym_str(g_pp_out);
+    ray_t* nm = query_out_name_str(g_pp_out);
     return ray_error("domain", "select by: output `%.*s` did not evaluate to one value per group",
                      nm ? (int)ray_str_len(nm) : 1, nm ? ray_str_ptr(nm) : "?");
 }
@@ -36069,7 +36078,7 @@ static ray_t* select_alias_subst(ray_t* expr, void* vctx) {
             if (c->names[i] != expr->i64) continue;
             if (c->kinds[i] == SEL_ALIAS_GROUP) {
                 if (c->in_agg) {
-                    ray_t* s = ray_sym_str(expr->i64);
+                    ray_t* s = query_out_name_str(expr->i64);
                     return ray_error("domain",
                         "select by: `%.*s` is an aggregate of the group and cannot be aggregated again",
                         s ? (int)ray_str_len(s) : 1, s ? ray_str_ptr(s) : "?");
@@ -36349,14 +36358,14 @@ static ray_t* select_plan_grouped_aliases(ray_t* dict, ray_t* tbl, select_alias_
         if (sc.refs_group && sc.refs_row) {
             /* one value per group beside a value per row: the output has
              * no single shape; the column needs an aggregate around it */
-            ray_t* s = ray_sym_str(kid);
+            ray_t* s = query_out_name_str(kid);
             ray_release(v1);
             err = ray_error("domain", "select by: output `%.*s` combines a source column with a per-group value; aggregate the column",
                             s ? (int)ray_str_len(s) : 1, s ? ray_str_ptr(s) : "?");
             break;
         }
         if (sc.changed && expr_node_count(v1, SEL_ALIAS_MAX_NODES) >= SEL_ALIAS_MAX_NODES) {
-            ray_t* s = ray_sym_str(kid);
+            ray_t* s = query_out_name_str(kid);
             ray_release(v1);
             err = ray_error("limit", "select by: output `%.*s` grows too large once its aliases are expanded",
                             s ? (int)ray_str_len(s) : 1, s ? ray_str_ptr(s) : "?");
@@ -36568,7 +36577,7 @@ static ray_t* select_apply_derived(ray_t* result, ray_t* dict, select_alias_plan
         if (ray_is_lazy(col)) col = ray_lazy_materialize(col);
         if (!col || RAY_IS_ERR(col)) { ray_release(result); return col ? col : ray_error("oom", NULL); }
         if (!(ray_is_vec(col) || col->type == RAY_LIST) || ray_len(col) != n_groups) {
-            ray_t* nm = ray_sym_str(plan->derived_names[d]);
+            ray_t* nm = query_out_name_str(plan->derived_names[d]);
             ray_release(col); ray_release(result);
             int64_t dout = g_refold_deferring ? refold_deferred_out(expr, 0) : -1;   /* as the post-pass (#2235) */
             if (RAY_UNLIKELY(dout >= 0)) return refold_deferred_err(dout);
@@ -37288,7 +37297,7 @@ static ray_t* select_check_key_named_outputs(ray_t* dict) {
         if (!is_key) continue;
         if (v[i] && v[i]->type == -RAY_SYM && !(v[i]->attrs & ATTR_QUOTED) && v[i]->i64 == kid)
             continue;                                      /* `a: a`, the key itself */
-        ray_t* nm = ray_sym_str(kid);
+        ray_t* nm = query_out_name_str(kid);
         return ray_error("domain", "select by: output `%.*s` is named like a by: key but is not that key",
                          nm ? (int)ray_str_len(nm) : 0, nm ? ray_str_ptr(nm) : "");
     }
@@ -40646,10 +40655,468 @@ static __attribute__((noinline)) ray_t* select_if_arms_in_calls(ray_t* q, bool u
 }
 
 
+
+/* ── Outputs bind in written order (#2804) ───────────────────────────────
+ * An output never reads an output written after it: a name, an at or a
+ * dotted path whose name a later output holds reads what it reads with no
+ * such output, its global or column, on every route.  Done once, ahead of
+ * every route: such a later output is renamed to a private id (QH_ORD, a
+ * name no text can spell, bind or show), the outputs after it read it by
+ * that name, and the result's column takes the output's name back.  The
+ * messages that name an output read the name back (query_out_name_str). */
+
+/* The renames of the query being run, for the messages that name an output */
+static _Thread_local const int64_t* g_ord_from;
+static _Thread_local const int64_t* g_ord_to;
+
+/* ray_sym_str of an output's name, a renamed output's own name */
+static ray_t* query_out_name_str(int64_t id) {
+    if (RAY_UNLIKELY(query_hidden_is(id, QH_ORD)))
+        for (int i = 0; i < g_ord_n; i++) if (g_ord_to[i] == id) return ray_sym_str(g_ord_from[i]);
+    return ray_sym_str(id);
+}
+
+/* Does the list `e` bind `id` for its operands: a lambda form's parameter,
+ * or a let among its forms?  Such a scope is not read or rewritten. */
+static bool ord_binds(ray_t* e, int64_t id) {
+    ray_t** el = (ray_t**)ray_data(e);
+    if (select_lambda_form(e)) {
+        for (int64_t i = 0; i < ray_len(el[1]); i++) if (sym_cell_runtime_id(el[1], i) == id) return true;
+        return false;
+    }
+    for (int64_t i = 0; i < e->len; i++) {
+        ray_t* f = el[i];
+        if (f && f->type == RAY_LIST && !(f->attrs & ATTR_QUOTED) && f->len >= 3 &&
+            select_sym_is(((ray_t**)ray_data(f))[0], "let", 3)) {
+            ray_t* b = ((ray_t**)ray_data(f))[1];   /* not-a-table */
+            if (b && b->type == -RAY_SYM && b->i64 == id) return true;
+        }
+    }
+    return false;
+}
+
+/* The name `s` reads first: itself, or a dotted path's first segment */
+static int64_t ord_head(int64_t s) {
+    const int64_t* segs;
+    return ray_sym_is_dotted(s) && ray_sym_segs(s, &segs) >= 1 ? segs[0] : s;
+}
+
+/* The outputs' positions by name, an open-addressed table */
+typedef struct { int64_t* id; int64_t* pos; uint64_t mask; } ord_pos_t;
+static int64_t ord_pos_of(const ord_pos_t* m, int64_t id) {
+    for (uint64_t h = ((uint64_t)id * 0x9E3779B97F4A7C15ull) >> 20;; h++) {
+        uint64_t k = h & m->mask;
+        if (m->id[k] == -1) return -1;
+        if (m->id[k] == id) return m->pos[k];
+    }
+}
+
+/* Does `e` name, anywhere and however bound, an output written after
+ * position `at`?  `mask` has bit (id & 63) of every output's name: most
+ * names miss it at once, a hit looks the position up.  A quick test, the
+ * precise one is ord_reads. */
+static bool ord_reads_later(ray_t* e, uint64_t mask, const ord_pos_t* m, int64_t at, int depth) {
+    if (!e || depth > 64) return false;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return false;
+        int64_t id = e->i64;
+        if (((mask >> ((uint64_t)id & 63)) & 1) && ord_pos_of(m, id) > at) return true;
+        if (RAY_LIKELY(!ray_sym_is_dotted(id))) return false;
+        id = ord_head(id);
+        return ((mask >> ((uint64_t)id & 63)) & 1) && ord_pos_of(m, id) > at;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++) if (ord_reads_later(el[i], mask, m, at, depth + 1)) return true;
+    return false;
+}
+
+/* Is `id` the name of an output of `keys` after position `at`? */
+static bool ord_key_after(int64_t id, ray_t* keys, int64_t at, const int64_t* rid) {
+    for (int64_t j = at + 1; j < keys->len; j++)
+        if (sym_cell_runtime_id(keys, j) == id) return !select_clause_key(rid, id);
+    return false;
+}
+
+/* Does `e` name, anywhere and however bound, an output after position
+ * `at`: a name whose bit `mask` holds (the names after it) is looked up
+ * there, the others miss at once */
+static bool ord_names_mask(ray_t* e, uint64_t mask, ray_t* keys, int64_t at, const int64_t* rid, int depth) {
+    if (!e || depth > 64) return false;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return false;
+        int64_t id = e->i64;
+        if (((mask >> ((uint64_t)id & 63)) & 1) && ord_key_after(id, keys, at, rid)) return true;
+        if (RAY_LIKELY(!ray_sym_is_dotted(id))) return false;
+        id = ord_head(id);
+        return ((mask >> ((uint64_t)id & 63)) & 1) && ord_key_after(id, keys, at, rid);
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++) if (ord_names_mask(el[i], mask, keys, at, rid, depth + 1)) return true;
+    return false;
+}
+
+/* The order pass runs before qfa_canon. A call through an alias of
+ * quote is data too: never put a private name in its argument. */
+static bool ord_quote_head(ray_t* h) {
+    if (select_quote_head(h)) return true;
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+        ray_t* fn = ray_env_get_head(h->i64);
+        if (fn && fn->type == -RAY_SYM && ray_sym_is_dotted(h->i64)) fn = ray_env_get_global(fn->i64);
+        h = fn;
+    }
+    return qfa_form_of(h) == QFA_QUOTE;
+}
+
+/* Does `e` read the name `id` freely (a name, or a dotted path through it)? */
+static bool ord_reads(ray_t* e, int64_t id, int depth) {
+    if (!e || depth > 64) return false;
+    if (e->type == -RAY_SYM) return !(e->attrs & ATTR_QUOTED) && ord_head(e->i64) == id;
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    if (ord_quote_head(((ray_t**)ray_data(e))[0]) || ord_binds(e, id)) return false;
+    for (int64_t i = 0; i < e->len; i++) if (ord_reads(((ray_t**)ray_data(e))[i], id, depth + 1)) return true;
+    return false;
+}
+
+/* A dotted path `e` through the renamed output `id`, read through its new
+ * name `to`: (L to), L the lambda (fn [id] e) the fn form's own function
+ * makes, an object, so the path walks the output's value as before */
+static ray_t* ord_dotted_call(ray_t* e, int64_t id, int64_t to) {
+    ray_t* ps = ray_sym_vec_new(RAY_SYM_W64, 1);
+    if (!ps || RAY_IS_ERR(ps)) { if (ps) ray_error_free(ps); return ray_error("oom", NULL); }
+    ray_write_sym(ray_data(ps), 0, (uint64_t)id, RAY_SYM, ps->attrs);
+    ps->len = 1;
+    ray_t* fa[2] = { ps, e };
+    ray_t* lam = ray_fn(fa, 2);
+    ray_release(ps);
+    if (!lam || RAY_IS_ERR(lam)) return lam ? lam : ray_error("oom", NULL);
+    ray_t* call = ray_list_new(2);
+    ray_t* ts = call && !RAY_IS_ERR(call) ? ray_sym(to) : NULL;
+    if (!ts || RAY_IS_ERR(ts)) {
+        ray_release(lam);
+        if (call && RAY_IS_ERR(call)) ray_error_free(call); else if (call) ray_release(call);
+        if (ts && RAY_IS_ERR(ts)) ray_error_free(ts);
+        return ray_error("oom", NULL);
+    }
+    /* within the capacity the list was made with: no append fails */
+    call = ray_list_append(call, lam);
+    call = ray_list_append(call, ts);
+    ray_release(lam); ray_release(ts);
+    return call;
+}
+
+/* `e` with each free read of `id` read as `to`: owned. */
+static ray_t* ord_rename(ray_t* e, int64_t id, int64_t to, int depth) {
+    if (!e) return NULL;
+    if (e->type == -RAY_SYM) {
+        /* In a later projection 'id reads the alias just like id. Only
+         * bare names walk dotted paths. A (quote ...) below stays data. */
+        if (e->i64 == id) return ray_sym(to);
+        if (!(e->attrs & ATTR_QUOTED) && ord_head(e->i64) == id) return ord_dotted_call(e, id, to);
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 64 ||
+        ord_quote_head(((ray_t**)ray_data(e))[0]) || ord_binds(e, id)) {
+        ray_retain(e);
+        return e;
+    }
+    ray_t* out = NULL;
+    for (int64_t i = 0; i < e->len; i++) {
+        ray_t* c = ((ray_t**)ray_data(e))[i];
+        ray_t* r = ord_rename(c, id, to, depth + 1);
+        if (!r || RAY_IS_ERR(r)) { if (out) ray_release(out); return r ? r : ray_error("oom", NULL); }
+        if (r != c && !out) {
+            out = ray_alloc_copy(e);
+            if (!out || RAY_IS_ERR(out)) { ray_release(r); return out ? out : ray_error("oom", NULL); }
+        }
+        if (out) { ray_release(((ray_t**)ray_data(out))[i]); ((ray_t**)ray_data(out))[i] = r; }
+        else ray_release(r);
+    }
+    if (!out) { ray_retain(e); return e; }
+    out->attrs = e->attrs;
+    return out;
+}
+
+/* Does `e` call, or hold, a builtin that runs code (eval, resolve, value,
+ * parse, load, fn)?  Such code may read an output by a name it computes,
+ * which the rename does not see. */
+static bool builtin_runs_code(const ray_t* b);
+static bool ord_runs_code(ray_t* e, int depth) {
+    if (!e || depth > 64) return false;
+    if (e->type >= RAY_UNARY && e->type <= RAY_VARY) return builtin_runs_code(e);
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return false;
+        ray_t* f = ray_env_get_head(e->i64);
+        return f && f->type >= RAY_UNARY && f->type <= RAY_VARY && builtin_runs_code(f);
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++) if (ord_runs_code(el[i], depth + 1)) return true;
+    return false;
+}
+
+/* Is `id` a name the query's by: gives (a key column of the result)? */
+static bool ord_by_names(ray_t* by, int64_t id) {
+    if (!by) return false;
+    if (by->type == -RAY_SYM) return by->i64 == id;
+    if (by->type == RAY_SYM) {
+        for (int64_t i = 0; i < by->len; i++) if (sym_cell_runtime_id(by, i) == id) return true;
+        return false;
+    }
+    if (by->type == RAY_DICT) {
+        ray_t* bk = ray_dict_keys(by);
+        for (int64_t i = 0; bk && bk->type == RAY_SYM && i < bk->len; i++) if (sym_cell_runtime_id(bk, i) == id) return true;
+    }
+    return false;
+}
+
+/* Is `id` a column of what the query's from: `f` gives: 1, 0, or -1 when
+ * that is not known from the text (a call, a name holding no table).  A
+ * nested select's columns are its outputs and by: keys, or its source's
+ * when it names no output; a nested update's are its source's and its
+ * outputs. */
+static int ord_from_has_col(ray_t* f, int64_t id, int depth) {
+    if (!f || depth > 16) return -1;
+    if (f->type == RAY_TABLE) return ray_table_has_col(f, id);
+    if (f->type == -RAY_SYM && !(f->attrs & ATTR_QUOTED)) {
+        ray_t* t = ray_env_get(f->i64);
+        return t && t->type == RAY_TABLE ? ray_table_has_col(t, id) : -1;
+    }
+    if (f->type != RAY_LIST || (f->attrs & ATTR_QUOTED) || f->len != 2) return -1;
+    ray_t** fl = (ray_t**)ray_data(f);
+    bool sel = select_sym_is(fl[0], "select", 6), upd = select_sym_is(fl[0], "update", 6);
+    ray_t* d = fl[1];
+    if ((!sel && !upd) || !d || d->type != RAY_DICT) return -1;
+    ray_t* keys = ray_dict_keys(d);
+    ray_t* vals = ray_dict_vals(d);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return -1;
+    const int64_t* rid = select_clause_ids();
+    bool outputs = false;
+    ray_t* inner = NULL;
+    ray_t* by = NULL;
+    for (int64_t i = 0; i < keys->len; i++) {
+        int64_t ki = sym_cell_runtime_id(keys, i);
+        if (ki == rid[0]) inner = ((ray_t**)ray_data(vals))[i];
+        else if (ki == rid[2]) by = ((ray_t**)ray_data(vals))[i];
+        else if (!select_clause_key(rid, ki)) { outputs = true; if (ki == id) return 1; }
+    }
+    if (sel && by) {
+        if (by->type == -RAY_SYM) { if (by->i64 == id) return 1; }
+        else if (by->type == RAY_SYM) { for (int64_t i = 0; i < by->len; i++) if (sym_cell_runtime_id(by, i) == id) return 1; }
+        else if (by->type == RAY_DICT) {
+            ray_t* bk = ray_dict_keys(by);
+            for (int64_t i = 0; bk && bk->type == RAY_SYM && i < bk->len; i++) if (sym_cell_runtime_id(bk, i) == id) return 1;
+        } else return -1;
+        if (outputs) return 0;
+        /* no output: the source's other columns are kept */
+    }
+    if (sel && outputs) return 0;
+    return ord_from_has_col(inner, id, depth + 1);
+}
+
+/* The query `dict` with each output an earlier output reads renamed
+ * (*from[i] -> *to[i], *n of them, owned arrays in *hdr): owned, or NULL
+ * when none is.  An output named like a column of the from: table is not
+ * renamed: an earlier read of the name reads the column, as written order
+ * has it (an update writes that column). */
+static ray_t* query_outputs_in_order(ray_t* dict, bool upd, int64_t** from, int64_t** to, int* n, ray_t** hdr) {
+    *n = 0;
+    if (!dict || dict->type != RAY_DICT) return NULL;
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST || keys->len < 2) return NULL;
+    const int64_t* rid = select_clause_ids();
+    ray_t** vs = (ray_t**)ray_data(vals);
+    int64_t nkeys = keys->len;
+    /* the outputs' names as a 64-bit mask, and a walk of every output but
+     * the last against it: the common query names none of them, and is
+     * done here */
+    /* walked from the last output back: `after` holds the names of the
+     * outputs after the one walked */
+    uint64_t mask = 0, after = 0;
+    bool hit = false;
+    for (int64_t i = nkeys - 1; i >= 0 && !hit; i--) {
+        int64_t ki = sym_cell_runtime_id(keys, i);
+        if (select_clause_key(rid, ki)) continue;
+        if (after) hit = ord_names_mask(vs[i], after, keys, i, rid, 0);
+        after |= UINT64_C(1) << ((uint64_t)ki & 63);
+    }
+    if (!hit) return NULL;
+    for (int64_t i = 0; i < nkeys; i++) {
+        int64_t ki = sym_cell_runtime_id(keys, i);
+        if (!select_clause_key(rid, ki)) mask |= UINT64_C(1) << ((uint64_t)ki & 63);
+    }
+    /* the outputs' positions: on the stack for a small query */
+    int64_t ids_s[64], pos_s[64];
+    ray_t* mhdr = NULL;
+    uint64_t cap = 1;
+    while (cap < (uint64_t)nkeys * 2) cap <<= 1;
+    ord_pos_t m = { ids_s, pos_s, cap - 1 };
+    if (cap > 64) {
+        m.id = (int64_t*)scratch_alloc(&mhdr, (size_t)cap * 2 * sizeof(int64_t));
+        if (!m.id) return ray_error("oom", NULL);
+        m.pos = m.id + cap;
+    }
+    for (uint64_t k = 0; k < cap; k++) m.id[k] = -1;
+    for (int64_t i = 0; i < nkeys; i++) {
+        int64_t ki = sym_cell_runtime_id(keys, i);
+        if (select_clause_key(rid, ki)) continue;
+        for (uint64_t h = ((uint64_t)ki * 0x9E3779B97F4A7C15ull) >> 20;; h++) {
+            uint64_t k = h & m.mask;
+            if (m.id[k] == -1 || m.id[k] == ki) { m.id[k] = ki; m.pos[k] = i; break; }
+        }
+    }
+    bool maybe = false;
+    for (int64_t i = 0; i + 1 < nkeys && !maybe; i++)
+        if (!select_clause_key(rid, sym_cell_runtime_id(keys, i))) maybe = ord_reads_later(vs[i], mask, &m, i, 0);
+    if (mhdr) scratch_free(mhdr);
+    if (!maybe) return NULL;
+    ray_t* f = NULL;
+    ray_t* by = NULL;
+    for (int64_t i = 0; i < nkeys; i++) {
+        int64_t ki = sym_cell_runtime_id(keys, i);
+        if (ki == rid[0]) f = vs[i];
+        else if (ki == rid[2]) by = vs[i];
+        else if (!select_clause_key(rid, ki) && ord_runs_code(vs[i], 0)) return NULL;   /* as written */
+    }
+    int64_t* fr = (int64_t*)scratch_alloc(hdr, (size_t)nkeys * 2 * sizeof(int64_t));
+    if (!fr) return ray_error("oom", NULL);
+    int64_t* tt = fr + nkeys;
+    for (int64_t j = 1; j < nkeys; j++) {
+        int64_t kj = sym_cell_runtime_id(keys, j);
+        if (select_clause_key(rid, kj)) continue;
+        bool read = false;
+        for (int64_t i = 0; i < j && !read; i++) {
+            if (select_clause_key(rid, sym_cell_runtime_id(keys, i))) continue;
+            read = ord_reads(vs[i], kj, 0);
+        }
+        if (!read) continue;
+        int col = ord_from_has_col(f, kj, 0);
+        if (col != 0) continue;   /* a column, or not known: as written */
+        if (ord_by_names(by, kj)) continue;   /* named like a by: key: its refusal stands */
+        /* a helper called after it may read the output by its name */
+        bool helper = false;
+        for (int64_t k = j; k < nkeys && !helper; k++)
+            helper = !select_clause_key(rid, sym_cell_runtime_id(keys, k)) && query_expr_has_helper(vs[k]);
+        if (helper) continue;
+        fr[*n] = kj;
+        tt[*n] = query_hidden_id(QH_ORD, j);
+        (*n)++;
+    }
+    if (*n == 0) return NULL;
+    *from = fr; *to = tt;
+    ray_t* nk = ray_sym_vec_new(RAY_SYM_W64, nkeys);
+    ray_t* nv = nk && !RAY_IS_ERR(nk) ? ray_list_new(nkeys) : NULL;
+    if (!nv || RAY_IS_ERR(nv)) {
+        if (nk && !RAY_IS_ERR(nk)) ray_release(nk);
+        if (nv && RAY_IS_ERR(nv)) ray_error_free(nv);
+        return ray_error("oom", NULL);
+    }
+    for (int64_t i = 0; i < nkeys; i++) {
+        int64_t ki = sym_cell_runtime_id(keys, i);
+        bool clause = select_clause_key(rid, ki);
+        int64_t nki = ki;
+        for (int r = 0; r < *n && !clause; r++) if (fr[r] == ki) nki = tt[r];
+        ray_write_sym(ray_data(nk), i, (uint64_t)nki, RAY_SYM, nk->attrs);
+        nk->len = i + 1;
+        ray_t* v = vs[i];
+        ray_retain(v);
+        /* the outputs after a renamed one, and asc: / desc:, read it by its
+         * new name; an update's outputs read no output of the update, so
+         * its texts are kept */
+        bool sort = clause && (ki == rid[4] || ki == rid[5]);
+        for (int r = 0; r < *n && !upd; r++) {
+            int64_t at = -1;
+            for (int64_t q = 0; q < nkeys && at < 0; q++) if (sym_cell_runtime_id(keys, q) == fr[r]) at = q;
+            if (!(sort || (!clause && i > at))) continue;
+            ray_t* w;
+            if (sort && v->type == RAY_SYM) {   /* a vector of output names */
+                w = ray_sym_vec_new(RAY_SYM_W64, v->len);
+                if (w && !RAY_IS_ERR(w)) {
+                    for (int64_t q = 0; q < v->len; q++) {
+                        int64_t sq = sym_cell_runtime_id(v, q);
+                        ray_write_sym(ray_data(w), q, (uint64_t)(sq == fr[r] ? tt[r] : sq), RAY_SYM, w->attrs);
+                    }
+                    w->len = v->len;
+                }
+            } else if (sort && v->type == -RAY_SYM && v->i64 == fr[r]) {
+                w = ray_sym(tt[r]);
+                if (w && !RAY_IS_ERR(w)) w->attrs = v->attrs;
+            } else {
+                w = ord_rename(v, fr[r], tt[r], 0);
+            }
+            ray_release(v);
+            if (!w || RAY_IS_ERR(w)) { ray_release(nk); ray_release(nv); return w ? w : ray_error("oom", NULL); }
+            v = w;
+        }
+        nv = ray_list_append(nv, v);
+        ray_release(v);
+        if (!nv || RAY_IS_ERR(nv)) { ray_release(nk); return nv ? nv : ray_error("oom", NULL); }
+    }
+    ray_t* d = ray_dict_new(nk, nv);
+    return d ? d : ray_error("oom", NULL);
+}
+
+/* The result `r` (owned) with each column to[i] named from[i] again */
+static ray_t* query_outputs_named_back(ray_t* r, const int64_t* from, const int64_t* to, int n) {
+    if (!r || RAY_IS_ERR(r)) return r;
+    if (ray_is_lazy(r)) r = ray_lazy_materialize(r);
+    if (!r || RAY_IS_ERR(r) || r->type != RAY_TABLE) return r;
+    int64_t nc = ray_table_ncols(r);
+    ray_t* sch = ray_table_schema(r);
+    ray_t* out = ray_table_new(nc);
+    for (int64_t c = 0; c < nc && out && !RAY_IS_ERR(out); c++) {
+        int64_t name = ((const int64_t*)ray_data(sch))[c];
+        for (int i = 0; i < n; i++) if (name == to[i]) name = from[i];
+        out = ray_table_add_col(out, name, ray_table_col_idx(r, c));
+    }
+    ray_release(r);
+    return out ? out : ray_error("oom", NULL);
+}
+
+/* ray_select or ray_update of `dict` with its outputs in written order:
+ * NULL when nothing is renamed, else the query's result */
+static ray_t* query_run_in_order(ray_t* dict, bool upd, ray_t* (*run)(ray_t**, int64_t)) {
+    int64_t* from = NULL;
+    int64_t* to = NULL;
+    int nr = 0;
+    ray_t* hdr = NULL;
+    ray_t* d = query_outputs_in_order(dict, upd, &from, &to, &nr, &hdr);
+    if (RAY_LIKELY(d == NULL)) { if (hdr) scratch_free(hdr); return NULL; }
+    if (RAY_IS_ERR(d)) { if (hdr) scratch_free(hdr); return d; }
+    const int64_t* of = g_ord_from;
+    const int64_t* ot = g_ord_to;
+    int on = g_ord_n;
+    g_ord_from = from; g_ord_to = to; g_ord_n = nr;
+    ray_t* r = run(&d, 1);
+    ray_release(d);
+    /* an error naming a renamed output by its id: the output's own name,
+     * as the query written names it */
+    if (r && RAY_IS_ERR(r)) {
+        const char* msg = ray_err_msg(r);
+        for (int i = 0; msg && i < nr; i++) {
+            char needle[48];
+            snprintf(needle, sizeof needle, "(symbol %lld)", (long long)to[i]);
+            if (!strstr(msg, needle)) continue;
+            ray_t* nm = ray_sym_str(from[i]);
+            ray_t* e2 = nm ? ray_error(ray_err_code(r), "'%.*s' undefined", (int)ray_str_len(nm), ray_str_ptr(nm)) : NULL;
+            if (e2) { ray_error_free(r); r = e2; }
+            break;
+        }
+    }
+    r = query_outputs_named_back(r, from, to, nr);
+    g_ord_from = of; g_ord_to = ot; g_ord_n = on;
+    scratch_free(hdr);
+    fv_assert_no_private(r);
+    return r;
+}
+
 ray_t* ray_select(ray_t** args, int64_t n) {
     if (n == 1) {
         ray_t* bad = select_output_twice(args[0]);
         if (bad) return bad;
+        ray_t* r = query_run_in_order(args[0], false, ray_select);
+        if (RAY_UNLIKELY(r != NULL)) return r;
     }
     /* a do of literals and its last form: one value (#1650, #2569) */
     ray_t* strip = n == 1 ? select_strip_literal_dos(args[0]) : NULL;
@@ -42992,12 +43459,17 @@ static ray_t* fv_strip_private(ray_t* tbl) {
     if (!tbl || RAY_IS_ERR(tbl) || tbl->type != RAY_TABLE) return tbl;
     int64_t nc = ray_table_ncols(tbl);
     int64_t np = 0;
-    for (int64_t c = 0; c < nc; c++) np += ray_sym_is_private(ray_table_col_name(tbl, c));
+    /* an output renamed to bind in order (QH_ORD) is the query's own
+     * column, named back at the query's exit (#2804) */
+    for (int64_t c = 0; c < nc; c++) {
+        int64_t cn = ray_table_col_name(tbl, c);
+        np += ray_sym_is_private(cn) && !query_hidden_is(cn, QH_ORD);
+    }
     if (np == 0) return tbl;
     ray_t* out = ray_table_new((int32_t)(nc - np));
     for (int64_t c = 0; c < nc && out && !RAY_IS_ERR(out); c++) {
         int64_t cn = ray_table_col_name(tbl, c);
-        if (ray_sym_is_private(cn)) continue;
+        if (ray_sym_is_private(cn) && !query_hidden_is(cn, QH_ORD)) continue;
         ray_t* col = ray_table_slot_idx(tbl, c);
         out = ray_table_add_col(out, cn, col);
     }
@@ -49118,7 +49590,7 @@ static ray_t* refold_error(ray_t* dict, ray_t* tbl, const char* verb) {
             refold = grouped_output_refolds_agg_in(o, o, tbl) != NULL;
         if (x) ray_release(x);
         if (!refold) continue;
-        ray_t* nm = ray_sym_str(kid);
+        ray_t* nm = query_out_name_str(kid);
         return ray_error("domain", "%s by: output `%.*s` aggregates an aggregate of the group",
                          verb, nm ? (int)ray_str_len(nm) : 1, nm ? ray_str_ptr(nm) : "?");
     }
@@ -49139,7 +49611,7 @@ static ray_t* refold_error(ray_t* dict, ray_t* tbl, const char* verb) {
  * it.  A select that gives no group is the refold error, as the operand
  * alone is.  Decided from the text, once per query. */
 static ray_t* refold_deferred_err(int64_t out) {
-    ray_t* nm = out >= 0 ? ray_sym_str(out) : NULL;
+    ray_t* nm = out >= 0 ? query_out_name_str(out) : NULL;
     return ray_error("domain", "select by: output `%.*s` aggregates an aggregate of the group",
                      nm ? (int)ray_str_len(nm) : 1, nm ? ray_str_ptr(nm) : "?");
 }
@@ -62859,7 +63331,7 @@ by_dict_done:
                         around_err = NULL;
                         for (int64_t u = 0; u < n_unread && !err; u++)
                             if (expr_reads_name(expr, unread[u], 0)) {
-                                ray_t* nm = ray_sym_str(unread[u]);
+                                ray_t* nm = query_out_name_str(unread[u]);
                                 err = ray_error("length", "select: output `%.*s` has not one value per row to read",
                                                 nm ? (int)ray_str_len(nm) : 1, nm ? ray_str_ptr(nm) : "?");
                             }
@@ -63950,7 +64422,7 @@ by_dict_done:
                             /* one value, not one per group, where an operand
                              * is deferred: whether it is each group's is not
                              * known from it, so the refusal, as on dev */
-                            ray_t* nm = ray_sym_str(compound_names[ci]);
+                            ray_t* nm = query_out_name_str(compound_names[ci]);
                             cerr = dout >= 0 ? refold_deferred_err(dout) : ray_error("domain",
                                 "select by: output `%.*s` did not evaluate to one value per group",
                                 nm ? (int)ray_str_len(nm) : 1, nm ? ray_str_ptr(nm) : "?");
@@ -68233,6 +68705,10 @@ static __attribute__((noinline, cold)) ray_t* ray_update_qfa(ray_t** args, int64
 }
 
 ray_t* ray_update(ray_t** args, int64_t n) {
+    if (n == 1) {   /* outputs in written order (#2804) */
+        ray_t* r = query_run_in_order(args[0], true, ray_update);
+        if (RAY_UNLIKELY(r != NULL)) return r;
+    }
     /* a do of literals is its last form, as in a select (#2571) */
     ray_t* strip = n == 1 ? select_strip_literal_dos(args[0]) : NULL;
     if (RAY_UNLIKELY(strip != NULL)) {
@@ -69465,7 +69941,7 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                         if (!rr || !orr) {
                             ray_release(agg_result); ray_release(out_col);
                             UPDATE_BY_CLEANUP_COLS(); ray_release(groups); ray_release(tbl); DICT_VIEW_CLOSE(updv);
-                            return ray_error("type", "update by: output `%.*s` group result type %s does not match %s", (int)(ray_sym_str(kid) ? ray_str_len(ray_sym_str(kid)) : 1), ray_sym_str(kid) ? ray_str_ptr(ray_sym_str(kid)) : "?", ray_type_name(rt), ray_type_name(out_type));
+                            return ray_error("type", "update by: output `%.*s` group result type %s does not match %s", (int)(query_out_name_str(kid) ? ray_str_len(query_out_name_str(kid)) : 1), query_out_name_str(kid) ? ray_str_ptr(query_out_name_str(kid)) : "?", ray_type_name(rt), ray_type_name(out_type));
                         }
                         /* each group's own values, in case a later group
                          * gives a LIST (#2230): only a new column takes one,
@@ -76421,7 +76897,7 @@ static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
         for (int64_t a = 0; a < n_agg && !RAY_IS_ERR(result); a++) {
             ray_col_meta_t cm;
             if (!ray_table_col_meta(left_tbl, agg_names[a], &cm)) continue;
-            ray_t* nm = ray_sym_str(agg_names[a]);
+            ray_t* nm = query_out_name_str(agg_names[a]);
             ray_release(result);
             const char* who = mode ? "window-join1" : "window-join";
             result = nm ? ray_error("domain", "%s: output `%.*s` is named like a left column",
