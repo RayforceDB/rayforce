@@ -3466,13 +3466,19 @@ void ray_ipc_drop(int64_t handle, uint64_t serial)
  * the peer gets evaluated and answered.  Full-duplex, either side of
  * the wire.
  *
- * timeout_ms > 0 bounds the whole round trip, write included (#589).
+ * timeout_ms > 0 bounds the transport side (#589): draining bytes already
+ * queued on the connection, writing the request, and waiting for the
+ * reply.  It does not preempt dispatch: the deadline is looked at only
+ * between pump turns, once everything received has been dispatched, so a
+ * frame evaluated meanwhile runs to its end and the send can return past
+ * the deadline (with the reply, if it arrived meanwhile).
  * On expiry the connection is closed — on.close fires — because a RESP
  * carries no request id: a reply that arrived later would be taken as
  * the answer to the NEXT send on the handle.  A write cut off by the
  * deadline has left a partial frame on the stream, which is unusable for
  * the same reason.  Before closing, the peer is sent the same urgent-data
- * cancel as Ctrl-C, so it stops evaluating a query nobody will read. */
+ * cancel as Ctrl-C, best-effort: a peer that does not check for it keeps
+ * evaluating a query nobody will read. */
 /* The cancel byte for the sync request outstanding on `sel`: '!' on
  * TCP, the request's number on a moved connection.
  *
