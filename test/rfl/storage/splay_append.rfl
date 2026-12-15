@@ -56,12 +56,21 @@
 (.db.splayed.append (format "%/t" A) t2 {symfile: 'column}) !- domain
 (.db.splayed.append (format "%/t" A) t2 {durable: 1}) !- domain
 (.db.splayed.append (format "%/t" A) t2 {index: 'yes}) !- domain
+;; option keys that are not symbols are refused before anything is written (#2887)
+(.db.splayed.append (format "%/t" A) t2 (dict [1] [2])) !- domain
+(.db.splayed.append (format "%/t" A) t2 (format "%/t/.sym" A) (dict [1] [2])) !- domain
+(.db.splayed.append (format "%/t" A) t2 (dict ["index"] [false])) !- domain
+(.sys.exec (format "ls -A %/t > %/ls1" A A)) -- 0
 (.db.splayed.append (format "%/t" A) t2 7) !- type
 (.db.splayed.append (format "%/t" A) [1 2]) !- type
 (.db.splayed.append 'x t2) !- type
 (.db.splayed.append (format "%/t" A)) !- domain
 (.sys.exec (format "cmp %/t/.current %/cur1" A A)) -- 0
+(.sys.exec (format "ls -A %/t | cmp - %/ls1" A A)) -- 0
 (count (.db.splayed.get (format "%/t" A))) -- 8
+;; an empty options dict, whatever its key type, takes the defaults
+(.db.splayed.append (format "%/t" A) t2 (dict [] [])) -- t2
+(count (.db.splayed.get (format "%/t" A))) -- 10
 
 ;; A target without columns takes no columns: the column sets differ.
 (.db.splayed.set (format "%/ze/t" A) (table [] (list)))

@@ -357,8 +357,12 @@ ray_t* ray_append_splayed_fn(ray_t** args, int64_t n) {
     }
     /* options: index and durable, as .db.splayed.set takes them; an append
      * keeps each column's generation and the target's symfile layout, so
-     * compress and symfile are not taken */
+     * compress and symfile are not taken; keys must be symbols, an empty
+     * dict whatever its key type takes the defaults (#2887) */
     ray_t* okeys = opts ? ray_dict_keys(opts) : NULL;
+    if (okeys && okeys->len > 0 && okeys->type != RAY_SYM)
+        return ray_error("domain", ".db.splayed.append: option keys must be symbols, got %s",
+                         ray_type_name(okeys->type));
     for (int64_t i = 0; okeys && okeys->type == RAY_SYM && i < okeys->len; i++) {
         ray_t* k = ray_sym_vec_cell(okeys, i);
         bool known = k && ((ray_str_len(k) == 5 && memcmp(ray_str_ptr(k), "index", 5) == 0) ||
