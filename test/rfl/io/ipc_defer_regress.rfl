@@ -268,3 +268,52 @@
 (.ipc.close dfq_c)
 (.ipc.close dfq_h)
 (.sys.exec "test/serve.sh --stop /tmp/rftest_dfq_srv") -- 0
+
+;; ── --query-time and a hook that defers: as with --query-mem, a request
+;; whose hook ran past the deadline is refused with the time limit, even if
+;; the hook caught the cancel and returned a value.  The limit is the reply,
+;; once and before the deferral's own deadline: the deferral ends, no
+;; deadline error follows it, and the connection's next request is served.
+;; The time a request waits deferred, after its hook returned, is not hook
+;; time: a deferral longer than --query-time ends with its own deadline
+;; error, not the limit.  A server of its own, limited to 200 ms; "tlim"
+;; and "tself" loop until the deadline stops them.
+(.sys.exec "rm -rf /tmp/rftest_dft_srv")
+(.sys.exec "test/serve.sh /tmp/rftest_dft_srv --query-time 200") -- 0
+(set dft_addr (format "127.0.0.1:%" (trim (read "/tmp/rftest_dft_srv/port"))))
+(set dft_h (.ipc.open dft_addr))
+(.ipc.send dft_h "(set dft_spin (fn [] (try (do (set dft_i 0) (while 1 (set dft_i (+ dft_i 1)))) (fn [e] 0))))")
+(.ipc.send dft_h "(set .ipc.on.sync (fn [m] (if (== m \"tlim\") (do (.ipc.defer 3000) (dft_spin) 1) (if (== m \"tok\") (do (.ipc.defer 400) 1) (if (== m \"tself\") (do (.ipc.reply (.ipc.defer 5000) 5) (dft_spin) 1) (eval (parse m)))))))")
+(set dft_c (.ipc.open dft_addr))
+(set dft_msg (fn [x] (try (.ipc.send dft_c x) (fn [e] (format "% %" (get e 'code) (get e 'msg))))))
+;; the baseline: a request past the deadline, no deferral
+(like (dft_msg "(do (set dft_i 0) (while 1 (set dft_i (+ dft_i 1))))") "limit query time * ms exceeds --query-time 200 ms") -- true
+;; deferred for 3 s, then past the deadline with the cancel caught: the
+;; limit, well before the deferral's deadline, and not the deferral's error
+(set dft_ms (timeit (set dft_r (dft_msg "tlim"))))
+(like dft_r "limit query time * ms exceeds --query-time 200 ms") -- true
+(like dft_r "*deferred sync reply*") -- false
+(> dft_ms 150) -- true
+(< dft_ms 2000) -- true
+(.ipc.send dft_h "(.ipc.deferred)") -- 0
+(dft_msg "(+ 1 2)") -- 3
+;; past the 3 s deferral deadline: no second reply was left to arrive
+(.sys.exec "sleep 3.2") -- 0
+(dft_msg "(+ 2 3)") -- 5
+(.ipc.send dft_h "(.ipc.deferred)") -- 0
+;; a deferral of 400 ms, longer than the 200 ms limit, whose hook returned
+;; at once: its own deadline answers it, not --query-time
+(set dft_r (dft_msg "tok"))
+(like dft_r "limit deferred sync reply not sent in time*") -- true
+(like dft_r "*--query-time*") -- false
+(.ipc.send dft_h "(.ipc.deferred)") -- 0
+(dft_msg "(+ 1 2)") -- 3
+;; answered inside the hook, then past the deadline: the reply stands, the
+;; limit has no reply to carry it and is logged
+(dft_msg "tself") -- 5
+(.ipc.send dft_h "(.ipc.deferred)") -- 0
+(.sys.exec "for i in $(seq 100); do grep -q 'raised after its deferred reply' /tmp/rftest_dft_srv/server.log && exit 0; sleep 0.05; done; exit 1") -- 0
+(dft_msg "(+ 1 2)") -- 3
+(.ipc.close dft_c)
+(.ipc.close dft_h)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_dft_srv") -- 0
