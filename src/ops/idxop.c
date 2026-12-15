@@ -29,6 +29,7 @@
 #include "table/table.h"
 #include "store/enccol.h"
 #include "table/sym.h"
+#include "table/domain.h"   /* ray_sym_domain_retain: an index child copied */
 #include "lang/eval.h"
 #include "ops/ops.h"
 #include "ops/rowsel.h"
@@ -6557,6 +6558,81 @@ void ray_index_append_extend(ray_t* v, ray_t* idx, int64_t n0) {
         return;
     }
     attach_finalize(v, idx);
+}
+
+/* ---- An index of a vector's own, off a column file's mapping ------------- */
+
+static bool idx_child_mapped(const ray_t* c) {
+    return c && !RAY_IS_ERR(c) && c->mmod == 1;
+}
+
+bool ray_index_borrows_mapping(ray_t* idx) {
+    if (!idx || RAY_IS_ERR(idx)) return false;
+    if (idx->mmod == 1) return true;
+    ray_index_t* ix = ray_index_payload(idx);
+    if (ix->markers & RAY_MARK_MMAP) return true;
+    ray_t** slots[4];
+    int nch = idx_child_slots(ix, slots);
+    for (int i = 0; i < nch; i++)
+        if (idx_child_mapped(*slots[i])) return true;
+    return false;
+}
+
+/* A heap copy of an index's child vector `c`, its header as it was (type,
+ * attributes, length, aux: a SYM child's domain, if it names one, gets a
+ * reference of the copy's).  NULL on OOM, or for a child no index of a
+ * vector holds (a slice, an indexed or STR vector). */
+static ray_t* idx_child_copy(ray_t* c) {
+    if (!ray_is_vec(c) || c->type == RAY_STR || c->len < 0 ||
+        (c->attrs & (RAY_ATTR_SLICE | RAY_ATTR_HAS_INDEX)))
+        return NULL;
+    uint8_t esz = ray_sym_elem_size(c->type, c->attrs);
+    if (esz == 0 || (uint64_t)c->len > SIZE_MAX / esz) return NULL;
+    size_t bytes = (size_t)c->len * esz;
+    ray_t* d = ray_alloc(bytes ? bytes : esz);
+    if (!d || RAY_IS_ERR(d)) return NULL;
+    memcpy(d->aux, c->aux, sizeof d->aux);
+    d->type  = c->type;
+    d->attrs = c->attrs & (uint8_t)~RAY_ATTR_ARENA;
+    d->len   = c->len;
+    if (bytes) memcpy(ray_data(d), ray_data(c), bytes);
+    if (d->type == RAY_SYM && d->sym_domain) ray_sym_domain_retain(d->sym_domain);
+    return d;
+}
+
+ray_t* ray_index_own_copy(ray_t* idx) {
+    if (!idx || RAY_IS_ERR(idx) || idx->type != RAY_INDEX) return NULL;
+    ray_index_t* sx = ray_index_payload(idx);
+    switch ((ray_idx_kind_t)sx->kind) {
+    case RAY_IDX_HASH:
+        /* its delta too; one missing an array (a file holds no delta) is
+         * copied child for child below, as it is */
+        if ((sx->u.hash.table && sx->u.hash.gkeys && sx->u.hash.offs && sx->u.hash.rows) ||
+            ray_index_hash_delta(sx))
+            return hash_index_copy(sx);
+        break;
+    case RAY_IDX_UKEY:
+        return NULL;                  /* a table's, never a vector's */
+    default:
+        break;
+    }
+    ray_t* nb = ray_index_alloc((ray_idx_kind_t)sx->kind, sx->parent_type, sx->built_for_len);
+    if (!nb || RAY_IS_ERR(nb)) return NULL;
+    ray_index_t* dx = ray_index_payload(nb);
+    memcpy(dx, sx, sizeof(*dx));      /* kind, markers, saved aux, scalars */
+    dx->markers &= (uint8_t)~(RAY_MARK_MMAP | RAY_MARK_HASH_DELTA);
+    ray_t** ss[4];
+    ray_t** ds[4];
+    int nch = idx_child_slots(sx, ss);
+    idx_child_slots(dx, ds);
+    for (int i = 0; i < nch; i++) *ds[i] = NULL;   /* the block's release frees only copies */
+    for (int i = 0; i < nch; i++) {
+        ray_t* c = *ss[i];
+        if (!c || RAY_IS_ERR(c)) continue;
+        *ds[i] = idx_child_copy(c);
+        if (!*ds[i]) { ray_release(nb); return NULL; }
+    }
+    return nb;
 }
 
 /* Carry `src`'s hash index onto `dst`, a fresh vector holding src's rows

@@ -402,6 +402,7 @@ ray_t* vec_append_one(ray_t* vec, const void* elem, bool mark) {
     if (vec->len >= cap) {
         ray_t* new_vec = ray_cell_grow_one(vec, esz);
         if (!new_vec || RAY_IS_ERR(new_vec)) {
+            vec_index_untake(vec, original, keep);
             ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
             return new_vec ? new_vec : ray_error("oom", NULL);
         }
@@ -479,6 +480,7 @@ static ray_t* vec_append_raw_impl(ray_t* vec, const void* src, int64_t count, bo
             goto fail;
         ray_t* new_vec = ray_scratch_realloc(vec, new_data_size);
         if (!new_vec || RAY_IS_ERR(new_vec)) {
+            vec_index_untake(vec, original, keep);
             ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
             return new_vec ? new_vec : ray_error("oom", NULL);
         }
@@ -510,31 +512,36 @@ ray_t* ray_vec_append_raw_unmarked(ray_t* vec, const void* src, int64_t count) {
 /* --------------------------------------------------------------------------
  * ray_vec_reserve
  *
- * Room for `additional` more cells past the length of a fixed-width vector:
- * appends totalling that many cells (ray_vec_append, ray_vec_append_raw)
- * then allocate nothing.  A growing write, with ray_vec_append_raw's
- * contract: a shared vector is copied, a slice view is detached into a
- * vector of its own, and a failure answers an owned error and leaves the
- * input as it was, the caller's.  Only the capacity changes: the length,
- * the cells, an attached index and the attributes (HAS_NULLS, SORTED, the
- * symbol width and domain) stay.  The answer is the caller's own vector
- * also when `additional` is 0, as ray_str_vec_reserve's is (#2597).
+ * Room in the payload block for `additional` more cells past the length of
+ * a fixed-width vector: appends totalling that many cells (ray_vec_append,
+ * ray_vec_append_raw) then write into the same block, with no regrowth of
+ * the cells.  That is the whole promise: what else an append allocates (an
+ * attached hash index extended over the new rows) it still allocates.  A
+ * growing write, with ray_vec_append_raw's contract: a shared vector is
+ * copied, a slice view is detached into a vector of its own, and a failure
+ * answers an owned error and leaves the input as it was, the caller's.
+ * Only the capacity changes: the length, the cells, an attached index of
+ * any kind and the attributes (HAS_NULLS, SORTED, a link, the symbol width
+ * and domain) stay.  The answer is the caller's own vector also when
+ * `additional` is 0, as ray_str_vec_reserve's is (#2597).
+ *
+ * An index that rides a column file's mapping (ray_index_borrows_mapping)
+ * is not the answer's to keep: the mapping's owner unmaps it, and the
+ * answer, a heap vector, may outlive it.  The answer gets a copy of its own
+ * (ray_index_own_copy), of whatever kind, also for an `additional` of 0;
+ * when there is no memory for it the reserve fails, and the input keeps
+ * its index.  It is never dropped.
  *
  * Growth follows the append rule (ray_cell_growth_request), so a reserve
  * called before each batch stays amortized: it may give more room than
  * asked, never less.
  * -------------------------------------------------------------------------- */
 
-/* A vector that cannot grow in place: a slice owns no payload, and a
- * file-mapped vector held alone is freed by unmapping, which takes a
- * passenger index along with it (ray_free), so moving its header would
- * leave the index dangling.  Its cells go into a heap vector of its own
- * with room for `cap` cells; the input is released on success and kept as
- * it was on a failure.  A mapped vector's hash index is carried over (a
- * copy, as an append keeps one); an index of another kind is dropped, as
- * the first append would drop it. */
+/* A slice owns no payload: its visible cells go into a heap vector of its
+ * own with room for `cap` cells.  A slice carries no index.  The input is
+ * released on success and kept as it was on a failure. */
 static __attribute__((cold, noinline))
-ray_t* vec_reserve_detach(ray_t* vec, int64_t cap) {
+ray_t* vec_reserve_slice(ray_t* vec, int64_t cap) {
     ray_t* out = vec->type == RAY_SYM
         ? ray_sym_vec_new(vec->attrs & RAY_SYM_W_MASK, cap)
         : ray_vec_new(vec->type, cap);
@@ -544,15 +551,8 @@ ray_t* vec_reserve_detach(ray_t* vec, int64_t cap) {
     if (vec->len) memcpy(ray_data(out), ray_data(vec), (size_t)vec->len * esz);
     out->len = vec->len;
     if (vec->type == RAY_SYM) ray_sym_vec_adopt_domain(out, vec);
-    ray_t* keep = NULL;
-    if (vec->attrs & RAY_ATTR_SLICE) {
-        out->attrs |= (vec->attrs | vec->slice_parent->attrs) & RAY_ATTR_HAS_NULLS;
-    } else {
-        out->attrs |= vec->attrs & (RAY_ATTR_HAS_NULLS | RAY_ATTR_SORTED);
-        if (vec->attrs & RAY_ATTR_HAS_INDEX) keep = ray_index_append_take(vec);   /* NULL: none kept */
-    }
+    out->attrs |= (vec->attrs | vec->slice_parent->attrs) & RAY_ATTR_HAS_NULLS;
     ray_release(vec);
-    if (keep) ray_index_append_extend(out, keep, out->len);
     return out;
 }
 
@@ -568,49 +568,71 @@ ray_t* ray_vec_reserve(ray_t* vec, int64_t additional) {
     if (!ray_cell_growth_bytes(vec->len, additional, esz, &required))
         return ray_error("oom", NULL);   /* checked before anything is copied */
 
-    if (RAY_UNLIKELY((vec->attrs & RAY_ATTR_SLICE) ||
-                     (vec->mmod != 0 && ray_cow_can_reuse_header(vec))))
-        return vec_reserve_detach(vec, vec->len + additional);
+    if (RAY_UNLIKELY(vec->attrs & RAY_ATTR_SLICE))
+        return vec_reserve_slice(vec, vec->len + additional);
 
-    /* A shared vector, mapped or not, is copied to the heap first: the
-     * copy is a heap block from here on. */
+    /* The answer's own copy of an index on a column file's mapping, made
+     * first: a failure here leaves the input wholly as it was. */
+    ray_t* own_idx = NULL;
+    if (RAY_UNLIKELY((vec->attrs & RAY_ATTR_HAS_INDEX) && ray_index_borrows_mapping(vec->index))) {
+        own_idx = ray_index_own_copy(vec->index);
+        if (!own_idx) return ray_error("oom", "vec_reserve: no memory to copy the mapped index");
+    }
+
+    /* A writable heap block of the caller's own.  A file-mapped vector,
+     * shared or held alone, is copied to the heap without releasing it
+     * yet (its header cannot move: ray_free unmaps it); a shared heap
+     * vector is copied as any growing write copies it. */
     ray_t* original = vec;
-    if (!ray_cow_can_reuse_header(vec)) {
+    bool mapped = vec->mmod != 0;
+    if (RAY_UNLIKELY(mapped)) {
+        vec = ray_alloc_copy(vec);
+        if (!vec || RAY_IS_ERR(vec)) {
+            if (own_idx) ray_release(own_idx);
+            return vec ? vec : ray_error("oom", NULL);   /* the input untouched */
+        }
+    } else if (!ray_cow_can_reuse_header(vec)) {
         vec = ray_cow(vec);
-        if (!vec || RAY_IS_ERR(vec)) return vec ? vec : ray_error("oom", NULL);   /* the input untouched */
+        if (!vec || RAY_IS_ERR(vec)) {
+            if (own_idx) ray_release(own_idx);
+            return vec ? vec : ray_error("oom", NULL);   /* the input untouched */
+        }
     }
 
     if (vec->len + additional > vec_capacity(vec)) {
         size_t new_data_size;
-        if (!ray_cell_growth_request(ray_block_data_bytes(vec), required, &new_data_size)) {
-            ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
-            return ray_error("oom", NULL);
-        }
+        if (!ray_cell_growth_request(ray_block_data_bytes(vec), required, &new_data_size))
+            goto fail;
         /* The header moves whole: length, attributes and an attached index
-         * go with it (ray_scratch_realloc). */
+         * go with it (ray_scratch_realloc).  NULL leaves vec as it was. */
         ray_t* new_vec = ray_scratch_realloc(vec, new_data_size);
         if (!new_vec || RAY_IS_ERR(new_vec)) {
-            ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
+            if (own_idx) ray_release(own_idx);
+            if (mapped) ray_release(vec);              /* the heap copy; the input still the caller's */
+            else ray_cow_abandon(vec, original);       /* the caller keeps its vec (#1857) */
             return new_vec ? new_vec : ray_error("oom", NULL);
         }
         vec = new_vec;
     }
-    /* A heap vector borrowing a mapped index (the copy of a shared mapped
-     * column, or such a copy made earlier) holds no reference to it: the
-     * mapping's owner unmaps it, and the answer would outlive it.  Its hash
-     * index is copied, as an append copies it; an index of another kind,
-     * or one there is no memory to copy, is dropped, as an append drops
-     * it.  After the growth, so a failure leaves the input as it was; the
-     * sorted flag stays, as no cell changes. */
-    if ((vec->attrs & RAY_ATTR_HAS_INDEX) && vec->index && !RAY_IS_ERR(vec->index) &&
-        vec->index->mmod == 1) {
-        uint8_t sorted = vec->attrs & RAY_ATTR_SORTED;
-        ray_t* keep = ray_index_append_take(vec);
-        if (keep) ray_index_append_extend(vec, keep, vec->len);   /* no new rows: attached as is */
-        else vec_drop_index_inplace(vec);
-        vec->attrs |= sorted;
+
+    /* Nothing can fail from here.  The borrowed index is swapped for the
+     * copy: the copy's saved aux is the borrowed one's, the vector's own
+     * bytes under the index.  A borrowed RAY_INDEX block on the mapping
+     * holds no reference of vec's; a heap one (a block cloned around
+     * mapped children) holds one, released. */
+    if (own_idx) {
+        ray_t* old = vec->index;
+        vec->index = own_idx;
+        if (old->mmod != 1) ray_release(old);
     }
+    if (mapped) ray_release(original);   /* the caller's reference: unmapped when it was the last */
     return vec;
+
+fail:
+    if (own_idx) ray_release(own_idx);
+    if (mapped) ray_release(vec);
+    else ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
+    return ray_error("oom", NULL);
 }
 
 /* --------------------------------------------------------------------------
