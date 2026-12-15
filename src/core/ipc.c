@@ -3755,6 +3755,7 @@ ray_err_t ray_ipc_tx_info(int64_t handle, ray_ipc_tx_info_t* out)
                         ((ray_ipc_conn_data_t*)sel->data)->listener_id >= 0;
     out->transport    = sel->xport ? sel->xport->kind : RAY_XPORT_TCP;
     out->opened_ns    = ((ray_ipc_conn_data_t*)sel->data)->opened_ns;
+    out->conn_id      = sel->serial;   /* = ray_ipc_handle_serial(handle) */
     return RAY_OK;
 }
 
