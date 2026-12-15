@@ -2028,6 +2028,8 @@ static void parted_append_teardown(void) {
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_nlg"));
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_case"));
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_plc"));
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_hist"));
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_hctl"));
     ray_runtime_destroy(g_append_rt);
 }
 static int64_t parted_append_count(const char* q) {
@@ -2441,6 +2443,122 @@ static test_result_t test_parted_append_target_unreadable(void) {
     PASS();
 }
 #undef TGT
+
+/* .db.parted.append (#2797, review #341): a table in a partition before the
+ * last whose schema a reopen cannot read (an empty or broken .d) is refused
+ * before anything is published.  Without the check the append to a later
+ * key read only the last partition's table, published the new partition,
+ * and the next .db.parted.get failed on the earlier one.  Only the .d is
+ * read: the earlier partitions' columns are not. */
+#define HST "/tmp/rf_parted_append_hist"
+static test_result_t hst_refused(const char* q, const char* part) {
+    ray_t* r = append_eval(q);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    const char* m = ray_err_msg(r);
+    TEST_ASSERT_TRUE(m && strstr(m, "cannot read the schema of table t in partition") && strstr(m, part));
+    TEST_ASSERT_TRUE(strstr(m, "nothing was written") && !strstr(m, "published"));
+    ray_error_free(r);
+    /* nothing published, nothing staged: the later partition is not there
+     * and the last one has the rows it had */
+    TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec \"[ ! -e " HST "/2024.01.17 ] && "
+                                         "[ -z \\\"$(ls -A " HST " | grep parted-append)\\\" ]\")"), 0);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.splayed.get \"" HST "/2024.01.16/t\" \"" HST "/.sym\"))"), 1);
+    PASS();
+}
+static test_result_t test_parted_append_historical_schema(void) {
+    /* 2024.01.15/t grew once (a generation selected by .current), then
+     * 2024.01.16 was added: its schema is read through the manifest */
+    ray_t* r = append_eval("(do (.sys.exec \"rm -rf " HST "\") "
+                           "(set R \"" HST "\") "
+                           "(.db.parted.append R 't 2024.01.15 (table [s v] (list ['a] [1]))) "
+                           "(.db.parted.append R 't 2024.01.15 (table [s v] (list ['b] [2]))) "
+                           "(.db.parted.append R 't 2024.01.16 (table [s v] (list ['c] [4]))) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 't))"), 3);
+
+    char root[1024], gen[256];
+    char tdir[sizeof(root) + sizeof("/2024.01.15/t")];
+    char cur[sizeof(tdir) + sizeof("/.current")];
+    char schema[sizeof(tdir) + sizeof(gen) + sizeof("/.d")];
+    char kept[sizeof(schema) + sizeof(".kept")];
+    TEST_PATHF(root, "%s", ray_test_tmp(HST));
+    TEST_PATHF(tdir, "%s/2024.01.15/t", root);
+    TEST_PATHF(cur, "%s/.current", tdir);
+    TEST_ASSERT_TRUE(sib_read(cur, gen, sizeof(gen)));
+    gen[strcspn(gen, "\n")] = '\0';
+    TEST_ASSERT_TRUE(gen[0] != '\0');
+    TEST_PATHF(schema, "%s/%s/.d", tdir, gen);
+    TEST_PATHF(kept, "%s.kept", schema);
+    TEST_ASSERT_EQ_I(rename(schema, kept), 0);
+
+    const char* later = "(.db.parted.append R 't 2024.01.17 (table [s v] (list ['d] [8])))";
+    const char* last  = "(.db.parted.append R 't 2024.01.16 (table [s v] (list ['d] [8])))";
+    /* an empty .d (the finding): a later key, and the last partition */
+    TEST_ASSERT_TRUE(sib_write(schema, ""));
+    test_result_t tr = hst_refused(later, "2024.01.15");
+    if (tr.status != TEST_PASS) return tr;
+    tr = hst_refused(last, "2024.01.15");
+    if (tr.status != TEST_PASS) return tr;
+    /* a .d that is not a column file */
+    TEST_ASSERT_TRUE(sib_write(schema, "not a schema, just some bytes\n"));
+    tr = hst_refused(later, "2024.01.15");
+    if (tr.status != TEST_PASS) return tr;
+    /* the reopen the check stands in for fails the same way */
+    r = append_eval("(.db.parted.get R 't)");
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    ray_error_free(r);
+
+    /* restored: the append goes through, and the root reopens with it */
+    TEST_ASSERT_EQ_I(unlink(schema), 0);
+    TEST_ASSERT_EQ_I(rename(kept, schema), 0);
+    r = append_eval(later);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 't))"), 4);
+    TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get R 't) 'v))"), 15);
+    PASS();
+}
+
+/* The control: earlier partitions whose schemas are fine, read through a
+ * manifest or in place, beside other tables, never refuse an append; and in
+ * a root of many partitions every earlier one is checked, not the first. */
+#define HCT "/tmp/rf_parted_append_hctl"
+static test_result_t test_parted_append_historical_schema_ok(void) {
+    ray_t* r = append_eval("(do (.sys.exec \"rm -rf " HCT "\") "
+                           "(set R \"" HCT "/a\") "
+                           "(.db.parted.append R 't 1 (table [s v] (list ['a] [1]))) "
+                           "(.db.parted.append R 't 1 (table [s v] (list ['b] [2]))) "
+                           "(.db.parted.append R 'q 1 (table [w] (list [7]))) "
+                           "(.db.parted.append R 't 2 (table [s v] (list ['c] [4]))) "
+                           "(.db.parted.append R 't 3 (table [v s] (list [8] ['d]))) "
+                           "(.db.parted.append R 't 3 (table [s v] (list ['e] [16]))) "
+                           "(.db.parted.append R 'q 4 (table [w] (list [9]))) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 't))"), 5);
+    TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get R 't) 'v))"), 31);
+    TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get R 'q) 'w))"), 16);
+
+    /* many partitions: all fine, then one in the middle broken */
+    r = append_eval("(set B \"" HCT "/b\")");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    for (int i = 0; i < 64; i++) {
+        char q[160];
+        TEST_PATHF(q, "(.db.parted.append B 't %d (table [v] (list [%d])))", i, i);
+        r = append_eval(q);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    }
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get B 't))"), 64);
+    char schema[1100];
+    TEST_PATHF(schema, "%s/30/t/.d", ray_test_tmp(HCT "/b"));
+    TEST_ASSERT_TRUE(sib_write(schema, ""));
+    r = append_eval("(.db.parted.append B 't 64 (table [v] (list [64])))");
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), "in partition 30;"));
+    ray_error_free(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec \"[ ! -e " HCT "/b/64 ]\")"), 0);
+    PASS();
+}
+#undef HCT
+#undef HST
 
 /* .db.parted.append (#2797): a table path the system refuses for its length.
  * macOS counts the target of a link in a path (/tmp and /var are
@@ -10242,6 +10360,8 @@ const test_entry_t store_entries[] = {
     { "store/parted_append_strict_siblings", test_parted_append_strict_siblings, append_setup, parted_append_teardown },
     { "store/parted_append_root_faults",    test_parted_append_root_faults,    append_setup, parted_append_teardown },
     { "store/parted_append_target_unreadable", test_parted_append_target_unreadable, append_setup, parted_append_teardown },
+    { "store/parted_append_historical_schema", test_parted_append_historical_schema, append_setup, parted_append_teardown },
+    { "store/parted_append_historical_schema_ok", test_parted_append_historical_schema_ok, append_setup, parted_append_teardown },
     { "store/parted_append_name_too_long",  test_parted_append_name_too_long,  append_setup, parted_append_teardown },
     { "store/parted_append_case_alias",     test_parted_append_case_alias,     append_setup, parted_append_teardown },
     { "store/parted_append_lock_churn",     test_parted_append_lock_churn,     append_setup, parted_append_teardown },

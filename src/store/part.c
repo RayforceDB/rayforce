@@ -2266,6 +2266,25 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
                             parts[np - 1], EPATH(table_name));
             goto done;
         }
+        /* The last table is loaded below. Check earlier schemas before
+         * publication without loading their column data. */
+        for (int64_t p = 0; p + 1 < np; p++) {
+            if (!pa_path(path, "%s/%s/%s", root, parts[p], table_name)) {   /* checked above */
+                err = ray_error("domain", ".db.parted.append: a table path is too long");
+                goto done;
+            }
+            ray_t* se = ray_splay_check_schema(path);
+            if (se) {
+                const char* code = ray_err_code(se);
+                const char* detail = ray_err_msg(se);
+                char why[256];  /* ray_error reuses the thread's message buffer */
+                snprintf(why, sizeof(why), "%s", detail && *detail ? detail : code);
+                ray_error_free(se);
+                err = ray_error(code, ".db.parted.append: cannot read the schema of table %s in partition %s; "
+                                "nothing was written (%s)", EPATH(table_name), parts[p], why);
+                goto done;
+            }
+        }
     }
     bool sym_there = false;
     {
