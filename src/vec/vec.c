@@ -402,7 +402,6 @@ ray_t* vec_append_one(ray_t* vec, const void* elem, bool mark) {
     if (vec->len >= cap) {
         ray_t* new_vec = ray_cell_grow_one(vec, esz);
         if (!new_vec || RAY_IS_ERR(new_vec)) {
-            vec_index_untake(vec, original, keep);
             ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
             return new_vec ? new_vec : ray_error("oom", NULL);
         }
@@ -480,7 +479,6 @@ static ray_t* vec_append_raw_impl(ray_t* vec, const void* src, int64_t count, bo
             goto fail;
         ray_t* new_vec = ray_scratch_realloc(vec, new_data_size);
         if (!new_vec || RAY_IS_ERR(new_vec)) {
-            vec_index_untake(vec, original, keep);
             ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
             return new_vec ? new_vec : ray_error("oom", NULL);
         }
@@ -596,6 +594,21 @@ ray_t* ray_vec_reserve(ray_t* vec, int64_t additional) {
             return new_vec ? new_vec : ray_error("oom", NULL);
         }
         vec = new_vec;
+    }
+    /* A heap vector borrowing a mapped index (the copy of a shared mapped
+     * column, or such a copy made earlier) holds no reference to it: the
+     * mapping's owner unmaps it, and the answer would outlive it.  Its hash
+     * index is copied, as an append copies it; an index of another kind,
+     * or one there is no memory to copy, is dropped, as an append drops
+     * it.  After the growth, so a failure leaves the input as it was; the
+     * sorted flag stays, as no cell changes. */
+    if ((vec->attrs & RAY_ATTR_HAS_INDEX) && vec->index && !RAY_IS_ERR(vec->index) &&
+        vec->index->mmod == 1) {
+        uint8_t sorted = vec->attrs & RAY_ATTR_SORTED;
+        ray_t* keep = ray_index_append_take(vec);
+        if (keep) ray_index_append_extend(vec, keep, vec->len);   /* no new rows: attached as is */
+        else vec_drop_index_inplace(vec);
+        vec->attrs |= sorted;
     }
     return vec;
 }

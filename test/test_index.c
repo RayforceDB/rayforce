@@ -1382,8 +1382,10 @@ static test_result_t test_index_hash_region_interrupt(void) {
  * freed: a reserve moving the header to a heap block would carry a pointer
  * into the unmapped region.  The reserve copies the cells to the heap
  * instead; a hash index is carried over as an append carries it, an index
- * of another kind dropped as an append drops it.  Under ASan a dangling
- * index faults at the lookup or the free. */
+ * of another kind dropped as an append drops it.  A shared column's heap
+ * copy, which borrowed the mapped index, gets the same: it outlives the
+ * mapping here.  Under ASan a dangling index faults at the lookup or the
+ * free. */
 static test_result_t test_index_mapped_reserve(void) {
     ray_heap_init();
     for (int kind = 0; kind < 2; kind++) {
@@ -1416,7 +1418,11 @@ static test_result_t test_index_mapped_reserve(void) {
         TEST_ASSERT_TRUE(ray_block_data_bytes(c) >= (size_t)(n + 1000) * 8);
         TEST_ASSERT_EQ_I(((int64_t*)ray_data(c))[n - 1], (n - 1) * 3);
         TEST_ASSERT_TRUE(m->rc == 1 && m->mmod == 1 && m->len == n && (m->attrs & RAY_ATTR_HAS_INDEX));
-        ray_release(c);
+        /* The copy holds an index of its own, not one borrowed from the
+         * mapping: it outlives the mapping, released below. */
+        if (kind == 0) TEST_ASSERT_EQ_I(ray_index_kind(c), RAY_IDX_HASH);
+        else TEST_ASSERT_FALSE(c->attrs & RAY_ATTR_HAS_INDEX);
+        TEST_ASSERT_TRUE(!(c->attrs & RAY_ATTR_HAS_INDEX) || c->index->mmod != 1);
 
         /* Held alone: copied to the heap, the mapping released. */
         ray_t* g = ray_vec_reserve(m, 1000);
@@ -1436,6 +1442,9 @@ static test_result_t test_index_mapped_reserve(void) {
         TEST_ASSERT_TRUE(g2 == g);
         if (kind == 0) TEST_ASSERT_EQ_I(ray_index_find_row(g2, -1), n);
         ray_release(g2);
+        /* The mapping is gone; the shared copy's index still answers. */
+        if (kind == 0) TEST_ASSERT_EQ_I(ray_index_find_row(c, 30), 10);
+        ray_release(c);
         unlink(path);
     }
     ray_heap_destroy();
