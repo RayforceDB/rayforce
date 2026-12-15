@@ -2024,6 +2024,7 @@ static void parted_append_teardown(void) {
     (void)unlink(ray_test_tmp("/tmp/rf_parted_append_flt.sym"));
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_tgt"));
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_case"));
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_plc"));
     ray_runtime_destroy(g_append_rt);
 }
 static int64_t parted_append_count(const char* q) {
@@ -2515,6 +2516,63 @@ static test_result_t test_parted_append_case_alias(void) {
     PASS();
 }
 #undef CSE
+
+/* .db.parted.append (#2797): a table new to the root, appended at the last
+ * partition, first gets an empty copy in each earlier partition; when the
+ * final rename into the last partition then fails, the copies already placed
+ * are taken back.  Here the last partition holds a plain directory of the
+ * table's name (a nonempty marker, no schema: not a table, so the table is
+ * new to the root), which the no-replace rename refuses after the empty copy
+ * went into the first partition.  The error is the final write's, not the
+ * empty copy's, so the copy was placed; it is gone again, the marker is kept,
+ * nothing is staged, and the old table mounts as before.  The marker removed,
+ * the same append goes through. */
+#define PLC "/tmp/rf_parted_append_plc"
+static test_result_t test_parted_append_placed_rollback(void) {
+    ray_t* r = append_eval("(do (.sys.exec \"rm -rf " PLC "\") (set R \"" PLC "\") "
+                           "(.db.parted.append R 'orig 2024.01.15 (table [v] (list [1 2]))) "
+                           "(.db.parted.append R 'orig 2024.01.16 (table [v] (list [3]))) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 'orig))"), 3);
+
+    char root[1024], saved[64];
+    char mdir[sizeof(root) + sizeof("/2024.01.16/fresh")];
+    char marker[sizeof(mdir) + sizeof("/marker")];
+    TEST_PATHF(root, "%s", ray_test_tmp(PLC));
+    TEST_PATHF(mdir, "%s/2024.01.16/fresh", root);
+    TEST_PATHF(marker, "%s/marker", mdir);
+    TEST_ASSERT_EQ_I(mkdir(mdir, 0755), 0);
+    TEST_ASSERT_TRUE(sib_write(marker, "keep\n"));
+
+    const char* q = "(.db.parted.append R 'fresh 2024.01.16 (table [w] (list [7])))";
+    r = append_eval(q);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "io");
+    const char* m = ray_err_msg(r);
+    /* the final write failed, so the empty copy before it was placed */
+    TEST_ASSERT_TRUE(m && strstr(m, "cannot write partition 2024.01.16"));
+    TEST_ASSERT_TRUE(!strstr(m, "cannot add an empty") && !strstr(m, "published"));
+    ray_error_free(r);
+    TEST_ASSERT_EQ_I(flt_sh("[ ! -e " PLC "/2024.01.15/fresh ]"), 0);
+    TEST_ASSERT_EQ_I(flt_sh("[ -z \\\"$(ls -A " PLC " | grep parted-append)\\\" ]"), 0);
+    TEST_ASSERT_TRUE(sib_read(marker, saved, sizeof(saved)));
+    TEST_ASSERT_STR_EQ(saved, "keep\n");
+    TEST_ASSERT_EQ_I(flt_sh("[ \\\"$(ls -A " PLC "/2024.01.16/fresh)\\\" = marker ]"), 0);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 'orig))"), 3);
+    TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get R 'orig) 'v))"), 6);
+
+    /* the marker gone: the same append places the copy and the rows */
+    TEST_ASSERT_EQ_I(ray_test_rm_rf(mdir), 0);
+    r = append_eval(q);
+    TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r)); if (r) ray_release(r);
+    TEST_ASSERT_EQ_I(flt_sh("[ -d " PLC "/2024.01.15/fresh ]"), 0);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 'fresh))"), 1);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (select {from: (.db.parted.get R 'fresh) where: (== date 2024.01.15)}))"), 0);
+    TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get R 'fresh) 'w))"), 7);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 'orig))"), 3);
+    PASS();
+}
+#undef PLC
 
 /* .db.parted.append (#2797): the root's lock is retried only while it is
  * replaced, as failed first appends removing the root they made replace it
@@ -9988,6 +10046,7 @@ const test_entry_t store_entries[] = {
     { "store/parted_append_target_unreadable", test_parted_append_target_unreadable, append_setup, parted_append_teardown },
     { "store/parted_append_case_alias",     test_parted_append_case_alias,     append_setup, parted_append_teardown },
     { "store/parted_append_lock_churn",     test_parted_append_lock_churn,     append_setup, parted_append_teardown },
+    { "store/parted_append_placed_rollback", test_parted_append_placed_rollback, append_setup, parted_append_teardown },
     { "store/parted_append_long_root_reason", test_parted_append_long_root_reason, append_setup, parted_append_teardown },
     { "store/parted_append_pathf_refuses",  test_parted_append_pathf_refuses_overflow, append_setup, parted_append_teardown },
     { "store/stream_inline_zone", test_stream_inline_zone, store_setup, store_teardown },
