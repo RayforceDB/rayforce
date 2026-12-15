@@ -364,16 +364,6 @@ typedef struct {
     bool    inbound;        /* accepted by a listener here (true) or opened by .ipc.open (false) */
     uint8_t transport;      /* RAY_XPORT_TCP / RAY_XPORT_SHM / RAY_XPORT_RDMA: where its bytes go */
     int64_t opened_ns;      /* when it was accepted or opened (RAY_TIMESTAMP units) */
-    /* The connection's identity (#2380): its selector's serial, the value
-     * ray_ipc_handle_serial answers.  Never 0, the same for the connection's
-     * whole life (a move to shared memory or RDMA keeps it), and never
-     * handed to another connection in this process, on any poll.  A handle
-     * is a slot that the next connection takes once this one closes: a
-     * caller that kept conn_id from the open compares it before a send or
-     * close (or closes with ray_ipc_close_serial) to know the slot still
-     * holds its connection.  opened_ns cannot tell them apart: two
-     * connections opened within one clock tick share it. */
-    uint64_t conn_id;
 } ray_ipc_tx_info_t;
 
 void      ray_ipc_tx_limit_get(int64_t* bytes, int64_t* frames);
