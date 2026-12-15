@@ -150,9 +150,17 @@
 ;; A root of 750 bytes (padded to it, whatever the temporary directory):
 ;; the table's path in its partition fits (1017 bytes), the staged one
 ;; (in the root's dot directory, named by the pid) does not.  A fresh
-;; root is refused and not made; nothing is left behind.
-(set P (format "/tmp/rf_parted_append/%/%" (take "a" 240) (take "b" 240)))
-(set L (format "%/%" P (take "c" (- 750 (+ (count P) 4)))))
+;; root is refused and not made; nothing is left behind.  The padding is
+;; three components of 1..240 bytes sized from the base's length, so the
+;; root is 750 bytes for any base of 24..741 bytes (a scratch root of
+;; 7..724), each component under a directory entry's 255.
+(set B "/tmp/rf_parted_append")
+(set Q (- 744 (count B)))
+(and (>= Q 3) (<= Q 720)) -- true
+(set QA (min 240 (- Q 2)))
+(set QB (min 240 (- Q (+ QA 1))))
+(set L (format "%/%/%/%" B (take "a" QA) (take "b" QB) (take "c" (- Q (+ QA QB)))))
+(count L) -- 747
 (.sys.exec (format "mkdir -p %" L)) -- 0
 (set R7 (format "%/db" L))
 (count R7) -- 750
@@ -172,6 +180,13 @@
 (.db.parted.append R7 't 2024.01.16 (table [v] (list [3])))
 (get (.db.parted.get R7 't) 'v) -- [1 2 3]
 (.sys.exec (format "[ -z \"$(ls -A % | grep parted-append)\" ]" R7)) -- 0
+;; A short root with one component over a directory entry's 255 bytes is
+;; within the length check: the system refuses it (io, not domain) and
+;; nothing is made.
+(set R7io (format "/tmp/rf_parted_append/io/%/db" (take "n" 256)))
+(.sys.exec "mkdir -p /tmp/rf_parted_append/io") -- 0
+(.db.parted.append R7io 't 2024.01.15 (table [v] (list [1]))) !- io
+(.sys.exec "[ -z \"$(ls -A /tmp/rf_parted_append/io)\" ]") -- 0
 
 ;; The virtual key column is named by the key's type, a first append
 ;; included: a date root mounts it as `date`, any other as `part`.  Rows that
