@@ -63,7 +63,7 @@ Anything that isn't a callable lambda is treated as "no hook installed", so a st
 |---|---|
 | `.ipc.on.open` / `.ipc.on.close` | Logged to stderr, swallowed. Connection teardown proceeds. |
 | `.ipc.on.sync` | Serialised and shipped to the client as the response — same as a raw `eval` error. |
-| `.ipc.on.async` | Logged to stderr, dropped. No wire response on async. |
+| `.ipc.on.async` | Logged to stderr, dropped. No wire response on async. With query logging on, the request's [`.sys.querylog`](../namespaces/sys.md#sys-querylog-status) row still gets the error's code as its `status`. |
 | `.ipc.on.auth` | Treated as reject. Same `0x01` handshake byte as a wrong-password rejection. |
 
 ## Restricted Mode
