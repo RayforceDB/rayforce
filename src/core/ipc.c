@@ -396,6 +396,16 @@ static void ipc_drop(ray_t* r) {
     ray_release(r);
 }
 
+/* The request being served on this thread: when it arrived and when it was
+ * taken up (RAY_TIMESTAMP units), 0 / 0 for unknown (#2810).  Saved and
+ * restored around every request, so a nested one does not leave its own
+ * behind, and cleared around a connection's open and close hooks, which
+ * are no request: a hook for one connection that runs inside another's
+ * request (an .ipc.close it evaluates, a teardown its nested wait sees)
+ * must not report that request's arrival as its own. */
+static _Thread_local int64_t g_req_arrived_ns;
+static _Thread_local int64_t g_req_started_ns;
+
 /* Call a single-arg hook for lifecycle events (on.open / on.close).
  * Errors are logged and swallowed — a buggy logging hook must never
  * wedge connection teardown.  `poll` is the poll the connection lives
@@ -413,9 +423,13 @@ static void hook_call_lifecycle(ray_poll_t* poll, int idx, int64_t handle) {
         hook_vm_unbind(&hv);
         return;
     }
+    int64_t prev_arrived = g_req_arrived_ns, prev_started = g_req_started_ns;
+    g_req_arrived_ns = g_req_started_ns = 0;
     ipc_ctx_t prev = ipc_ctx_enter(handle, poll);
     ray_t* r = call_fn1(fn, arg);
     ipc_ctx_restore(prev);
+    g_req_arrived_ns = prev_arrived;
+    g_req_started_ns = prev_started;
     if (r && RAY_IS_ERR(r)) {
         const char* name = (idx == IPC_HOOK_OPEN) ? ".ipc.on.open" : ".ipc.on.close";
         fprintf(stderr, "ipc: %s hook raised an error (handle=%lld)\n",
@@ -800,13 +814,6 @@ static ray_err_t journal_lift_note(int64_t gen, int64_t off, const int64_t* ids,
  * answers with (ray_err_set_trace). */
 typedef struct { bool want; bool restricted; } ipc_reply_trace_t;
 static _Thread_local ipc_reply_trace_t g_reply_trace;
-
-/* The request being served on this thread: when it arrived and when it was
- * taken up (RAY_TIMESTAMP units), 0 / 0 for unknown (#2810).  Saved and
- * restored around every request, so a nested one does not leave its own
- * behind. */
-static _Thread_local int64_t g_req_arrived_ns;
-static _Thread_local int64_t g_req_started_ns;
 
 static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
                                 ray_ipc_header_t* hdr)
