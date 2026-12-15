@@ -119,7 +119,7 @@
 ;; answered sends that error as the reply and logs nothing, verbose or not.
 ;; The client is perl: it sends $msg with flags $flags (4: verbose) and
 ;; prints "<checksum> <length> <1 when 'own' is in the reply, else 0>".
-(.ipc.send dfx_h "(set .ipc.on.sync (fn [m] (if (== m \"selfraise\") (do (.ipc.reply (.ipc.defer 5000) 5) (raise \"late\")) (if (== m \"deferraise\") (do (.ipc.defer 5000) (raise \"own\")) (if (== m \"mid\") (do (.ipc.defer 1000) 0) (if (== m \"slow\") (do (set dfx_tok (.ipc.defer 20000)) 0) (if (== m \"big\") (do (set dfx_big (.ipc.defer 20000)) 0) (eval (parse m)))))))))")
+(.ipc.send dfx_h "(set .ipc.on.sync (fn [m] (if (== m \"selfraise\") (do (.ipc.reply (.ipc.defer 5000) 5) (raise \"late\")) (if (== m \"deferraise\") (do (.ipc.defer 5000) (raise \"own\")) (if (== m \"mid\") (do (.ipc.defer 1000) 0) (if (== m \"wait\") (do (.ipc.defer dfx_wms) 0) (if (== m \"slow\") (do (set dfx_tok (.ipc.defer 20000)) 0) (if (== m \"big\") (do (set dfx_big (.ipc.defer 20000)) 0) (eval (parse m))))))))))")
 (write "/tmp/rftest_dfx/vb.pl" "use IO::Socket::INET; use IO::Select; my ($port, $msg, $flags) = @ARGV; my $c = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp') or die 'connect'; binmode $c; syswrite($c, pack('C2', 4, 48)); my $r = ''; while (length($r) < 2) { my $n = sysread($c, my $b, 2 - length($r)); die 'no handshake' unless $n; $r .= $b; } my $payload = pack('C2', 243, 0) . pack('Q<', length($msg)) . $msg; syswrite($c, pack('C4', 250, 222, 250, 206) . pack('C4', 4, $flags, 0, 1) . pack('Q<', length($payload)) . $payload); $c->shutdown(1); my $got = ''; my $sel = IO::Select->new($c); my $t0 = time; while (time - $t0 < 10) { next unless $sel->can_read(0.5); my $n = sysread($c, my $b, 65536); last unless $n; $got .= $b; } print unpack('%32C*', $got), ' ', length($got), ' ', (index($got, 'own') >= 0 ? 1 : 0);")
 (set dfx_vport (trim (read "/tmp/rftest_dfx_srv/port")))
 (set dfx_logn (fn [] (do (.sys.exec "grep -c 'raised after its deferred reply' /tmp/rftest_dfx_srv/server.log > /tmp/rftest_dfx/logn; true") (as 'i64 (trim (read "/tmp/rftest_dfx/logn"))))))
@@ -174,25 +174,24 @@
 (== (read "/tmp/rftest_dfx/hd2") (read "/tmp/rftest_dfx/hs2")) -- true
 (dfx_until 0) -- 0
 ;; a reset while the request waits (it comes after the request, once the
-;; read filter of a kqueue server is disabled).  On every backend the
-;; deferral ends by its deadline at the latest, with the close hook fired
-;; once: "mid" defers for 1 s.
+;; read filter of a kqueue server is disabled): the deferral ends and the
+;; close hook fires once.  One run per platform; "wait" defers for dfx_wms
+;; ms.  On Linux (epoll) the reset ends it at once: a 20 s deferral is gone
+;; well inside the 10 s dfx_until waits, which only the reset can do.
+;; kqueue sees that reset only at the deadline, so elsewhere the deferral is
+;; 3 s: still outstanding once the reset is released (the reset lands while
+;; it waits, not after a deadline it already passed) and gone by that
+;; deadline.
+(set dfx_linux (== 0 (.sys.exec "test \"$(uname -s)\" = Linux")))
+(.ipc.send dfx_h (format "(set dfx_wms %)" (if dfx_linux 20000 3000)))
 (set dfx_c0 (.ipc.send dfx_h "dfx_closes"))
 (.sys.exec "rm -f /tmp/rftest_dfx/rstgo")
-(.sys.exec (format "perl /tmp/rftest_dfx/half.pl % mid rst /tmp/rftest_dfx/rstgo > /dev/null 2>&1 &" dfx_port))
+(.sys.exec (format "perl /tmp/rftest_dfx/half.pl % wait rst /tmp/rftest_dfx/rstgo > /dev/null 2>&1 &" dfx_port))
 (dfx_until 1) -- 1
+;; before the reset: the request waits on an open connection
+(== (.ipc.send dfx_h "dfx_closes") dfx_c0) -- true
 (.sys.exec "touch /tmp/rftest_dfx/rstgo") -- 0
-(dfx_until 0) -- 0
-(== (dfx_wait_closes (+ dfx_c0 1)) (+ dfx_c0 1)) -- true
-;; On Linux (epoll) the reset ends it at once: a 20 s deferral ("slow") is
-;; gone well inside the 10 s dfx_until waits.  kqueue sees that reset only at
-;; the deadline, so elsewhere this runs with "mid" again (bounded, as above).
-(set dfx_rmsg (if (== 0 (.sys.exec "test \"$(uname -s)\" = Linux")) "slow" "mid"))
-(set dfx_c0 (.ipc.send dfx_h "dfx_closes"))
-(.sys.exec "rm -f /tmp/rftest_dfx/rstgo")
-(.sys.exec (format "perl /tmp/rftest_dfx/half.pl % % rst /tmp/rftest_dfx/rstgo > /dev/null 2>&1 &" dfx_port dfx_rmsg))
-(dfx_until 1) -- 1
-(.sys.exec "touch /tmp/rftest_dfx/rstgo") -- 0
+(if dfx_linux true (== (.ipc.send dfx_h "(.ipc.deferred)") 1)) -- true
 (dfx_until 0) -- 0
 (== (dfx_wait_closes (+ dfx_c0 1)) (+ dfx_c0 1)) -- true
 ;; no busy loop while a half-closed request waits: under 1 s of server CPU
