@@ -685,7 +685,7 @@ The C builder checks less than Rayfall's constructors. Before a table built in C
 - **Column names are distinct and nonempty.** Symbol ID `0` is the empty name: `ray_sym_intern("", 0)` returns `0`. A lookup (`ray_table_get_col`, `ray_table_col`) answers the first column with a given ID, so a repeated name hides the others. No public function checks names. Check them with `ray_table_col_name`, as in the example below.
 - **Every column has the same row count.** `ray_table_validate_rectangular(tbl, context)` checks that each column is list- or vector-like, that the schema and column counts agree, and that the row counts are equal. It does not check names. It borrows `tbl`. A `NULL` answer means the table is well formed. Otherwise the answer is a new owned error whose message begins with `context`; free it with `ray_error_free`.
 
-Rayfall's `table`, `xcol`, `xcols` and `xkey` refuse both cases with a `domain` error; see [Tables](../data-types/collections.md#tables).
+Rayfall's `table` refuses both cases with a `domain` error. `xcol`, `xcols` and `xkey` refuse a repeated or empty name among the names they are given, also with a `domain` error, but do not compare row counts; see [Tables](../data-types/collections.md#tables).
 
 ```c
 /* 1 when every column name is distinct and nonempty, else 0. */
