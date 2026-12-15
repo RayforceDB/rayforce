@@ -2508,16 +2508,51 @@ static test_result_t test_parted_append_name_too_long(void) {
     TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get R 'u) 'w))"), 15);
     TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"[ -z \\\"$(ls -A % | grep parted-append)\\\" ]\" R))"), 0);
 
-    /* a deep root (750 bytes, whatever the temporary directory): a later
-     * key for a 255-byte table name is refused by its staged path's length
-     * before any partition is looked at (armed, a lookup would say
-     * otherwise); the last partition's table still grows in place */
-    r = append_eval("(do (set P (format \"" NLG "/%/%\" (take \"a\" 240) (take \"b\" 240))) "
-                    "(set L (format \"%/%\" P (take \"c\" (- 750 (+ (count P) 4))))) "
-                    "(.sys.exec (format \"mkdir -p %\" L)) (set D (format \"%/db\" L)) "
-                    "(.db.parted.append D 't 2024.01.15 (table [v] (list [1]))) (count D))");
+#ifndef RAY_OS_WINDOWS
+    /* control: an unrelated fault is still io, not a length refusal: the
+     * table's entry in a partition a dangling link (ENOENT through it) */
+    TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"mv %/2024.01.15/t %/t.kept && "
+                                         "ln -s nowhere %/2024.01.15/t\" R R R))"), 0);
+    r = append_eval("(.db.parted.append R 't 2024.01.17 (table [v] (list [9])))");
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "io");
+    TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), "cannot read table") &&
+                     !strstr(ray_err_msg(r), "longer than"));
+    ray_error_free(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"[ ! -e %/2024.01.17 ] && "
+                                         "rm %/2024.01.15/t && mv %/t.kept %/2024.01.15/t\" R R R R))"), 0);
+    TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get R 't) 'v))"), 6);
+#endif
+
+    /* Spread the padding over components of at most 240 bytes, counting
+     * each slash. Even the shortest suffix needs room for "/x". */
+    enum { DEEP = 750, SEG_MAX = 240 };
+    char deep[DEEP + 1];
+    const char* scratch = ray_test_tmp_root();
+    size_t at = strlen(scratch);
+    if (at + 2 > DEEP) SKIP("no room for a 750-byte root under the test directory");
+    TEST_PATHF(deep, "%s", scratch);
+    size_t segments = (DEEP - at + SEG_MAX) / (SEG_MAX + 1);
+    while (segments) {
+        size_t len = (DEEP - at) / segments - 1;
+        TEST_ASSERT_TRUE(len >= 1 && len <= SEG_MAX);
+        if (segments == 1) TEST_ASSERT_EQ_I(ray_test_mkdir_p(deep), 0);
+        deep[at++] = '/';
+        memset(deep + at, 'n', len);
+        at += len;
+        deep[at] = '\0';
+        segments--;
+    }
+    TEST_ASSERT_EQ_I(ray_test_rm_rf(deep), 0);
+
+    /* A later key for a 255-byte table must fail staged path validation
+     * before any partition lookup, even with the lookup fault armed. */
+    char deep_q[DEEP + 128];
+    TEST_PATHF(deep_q, "(do (set D \"%s\") (.db.parted.append D 't 2024.01.15 (table [v] (list [1]))) (count D))",
+               deep);
+    r = append_eval(deep_q);
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
-    TEST_ASSERT_EQ_I(r->i64, 750);
+    TEST_ASSERT_EQ_I(r->i64, DEEP);
     ray_release(r);
     ray_parted_test_fault(RAY_PA_FAULT_NAME_LONG);
     tr = nlg_refused("(.db.parted.append D (as 'SYM (take \"u\" 255)) 2024.01.16 (table [v] (list [2])))",
@@ -2536,21 +2571,22 @@ static test_result_t test_parted_append_name_too_long(void) {
     TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r)); if (r) ray_release(r);
     TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get D 't) 'v))"), 6);
 
-#ifndef RAY_OS_WINDOWS
-    /* control: an unrelated fault is still io, not a length refusal: the
-     * table's entry in a partition a dangling link (ENOENT through it) */
-    TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"mv %/2024.01.15/t %/t.kept && "
-                                         "ln -s nowhere %/2024.01.15/t\" R R R))"), 0);
-    r = append_eval("(.db.parted.append R 't 2024.01.17 (table [v] (list [9])))");
-    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
-    TEST_ASSERT_STR_EQ(ray_err_code(r), "io");
-    TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), "cannot read table") &&
-                     !strstr(ray_err_msg(r), "longer than"));
-    ray_error_free(r);
+    /* Empty batches still validate the staged path but create no partition. */
+    const char* empty_long = "(.db.parted.append D (as 'SYM (take \"u\" 255)) 2024.01.17 "
+                             "(take (table [v] (list [4])) 0))";
+    ray_parted_test_fault(RAY_PA_FAULT_NAME_LONG);
+    tr = nlg_refused(empty_long, "staged path");
+    ray_parted_test_fault(0);
+    if (tr.status != TEST_PASS) return tr;
+    tr = nlg_refused(empty_long, "staged path");
+    if (tr.status != TEST_PASS) return tr;
+    r = append_eval("(.db.parted.append D 't 2024.01.17 (take (table [v] (list [4])) 0))");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_TABLE);
+    TEST_ASSERT_EQ_I(ray_table_nrows(r), 0);
+    ray_release(r);
     TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"[ ! -e %/2024.01.17 ] && "
-                                         "rm %/2024.01.15/t && mv %/t.kept %/2024.01.15/t\" R R R R))"), 0);
-    TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get R 't) 'v))"), 6);
-#endif
+                                         "[ -z \\\"$(ls -A % | grep parted-append)\\\" ]\" D D))"), 0);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get D 't))"), 3);
     PASS();
 }
 #undef NLG
