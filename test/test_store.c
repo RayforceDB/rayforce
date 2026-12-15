@@ -2012,6 +2012,8 @@ static void parted_append_teardown(void) {
     ray_parted_test_race_root(false);
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_dur"));
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_race"));
+    ray_parted_test_fail_list(false);
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_sib"));
     ray_runtime_destroy(g_append_rt);
 }
 static int64_t parted_append_count(const char* q) {
@@ -2122,6 +2124,105 @@ static test_result_t test_parted_append_keeps_shared_root(void) {
     TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 't))"), 1);
     snprintf(q, sizeof(q), "(.sys.exec \"[ -d %s/keep ]\")", root);
     TEST_ASSERT_EQ_I(parted_append_count(q), 0);
+    PASS();
+}
+
+/* .db.parted.append (#2797): a new partition copies every table of the last
+ * one, so the listing of that partition must not drop a table it cannot read.
+ * A sibling whose .current is garbage, names a missing generation, or whose
+ * schema stat fails (a link loop), and a listing cut short, each refuse the
+ * append before anything is published: no new partition, no staging
+ * directory.  Restored, the same append publishes the partition with an
+ * empty copy of the sibling, and the old partition still mounts.  A plain
+ * directory and a file in the partition are not tables and are skipped. */
+static bool sib_read(const char* path, char* buf, size_t cap) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    size_t n = fread(buf, 1, cap - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    return n > 0;
+}
+static bool sib_write(const char* path, const char* s) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return false;
+    bool ok = fputs(s, f) >= 0;
+    return fclose(f) == 0 && ok;
+}
+static test_result_t parted_append_refused(const char* want_code) {
+    ray_t* r = append_eval("(.db.parted.append R 't 2024.01.16 (table [v] (list [9])))");
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), want_code);
+    TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), "cannot list the tables of partition 2024.01.15"));
+    ray_error_free(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec \"[ ! -e /tmp/rf_parted_append_sib/2024.01.16 ] && "
+                                         "[ -z \\\"$(ls -A /tmp/rf_parted_append_sib | grep parted-append)\\\" ]\")"), 0);
+    /* readers are as before: the table that is fine still mounts */
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 't))"), 1);
+    PASS();
+}
+static test_result_t test_parted_append_strict_siblings(void) {
+    ray_t* r = append_eval("(do (.sys.exec \"rm -rf /tmp/rf_parted_append_sib\") "
+                           "(set R \"/tmp/rf_parted_append_sib\") "
+                           "(.db.parted.append R 't 2024.01.15 (table [v] (list [1]))) "
+                           "(.db.parted.append R 'q 2024.01.15 (table [w] (list [10]))) "
+                           "(.db.parted.append R 'q 2024.01.15 (table [w] (list [20]))) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+
+    char root[1024], cur[1100], saved[512], gen[1100], schema[1200], moved[1200];
+    snprintf(root, sizeof(root), "%s", ray_test_tmp("/tmp/rf_parted_append_sib"));
+    snprintf(cur, sizeof(cur), "%s/2024.01.15/q/.current", root);
+    /* q grew in place: it is selected through its manifest */
+    TEST_ASSERT_TRUE(sib_read(cur, saved, sizeof(saved)));
+    TEST_ASSERT_TRUE(strncmp(saved, ".generations/", 13) == 0);
+    snprintf(gen, sizeof(gen), "%s/2024.01.15/q/%.*s", root,
+             (int)strcspn(saved, "\n"), saved);
+
+    /* not tables, skipped by the listing */
+    char junk[1100];
+    snprintf(junk, sizeof(junk), "%s/2024.01.15/junk", root);
+    TEST_ASSERT_EQ_I(mkdir(junk, 0755), 0);
+    snprintf(junk, sizeof(junk), "%s/2024.01.15/notes", root);
+    TEST_ASSERT_TRUE(sib_write(junk, "x"));
+
+    /* a manifest that is not one */
+    TEST_ASSERT_TRUE(sib_write(cur, "garbage\n"));
+    test_result_t tr = parted_append_refused("corrupt");
+    if (tr.status != TEST_PASS) return tr;
+    /* a manifest naming a generation that is not there */
+    TEST_ASSERT_TRUE(sib_write(cur, ".generations/999999-g\n"));
+    tr = parted_append_refused("corrupt");
+    if (tr.status != TEST_PASS) return tr;
+    TEST_ASSERT_TRUE(sib_write(cur, saved));
+#ifndef RAY_OS_WINDOWS
+    /* a schema stat cannot read: a link to itself */
+    snprintf(schema, sizeof(schema), "%s/.d", gen);
+    snprintf(moved, sizeof(moved), "%s/.d.kept", gen);
+    TEST_ASSERT_EQ_I(rename(schema, moved), 0);
+    TEST_ASSERT_EQ_I(symlink(".d", schema), 0);
+    tr = parted_append_refused("io");
+    if (tr.status != TEST_PASS) return tr;
+    TEST_ASSERT_EQ_I(unlink(schema), 0);
+    TEST_ASSERT_EQ_I(rename(moved, schema), 0);
+#else
+    (void)schema; (void)moved;
+#endif
+    /* a listing that fails part way */
+    ray_parted_test_fail_list(true);
+    tr = parted_append_refused("io");
+    ray_parted_test_fail_list(false);
+    if (tr.status != TEST_PASS) return tr;
+
+    /* restored: the partition is published with an empty copy of q */
+    r = append_eval("(.db.parted.append R 't 2024.01.16 (table [v] (list [9])))");
+    TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r));
+    if (r) ray_release(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 't))"), 2);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 'q))"), 2);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (select {from: (.db.parted.get R 'q) where: (== date 2024.01.16)}))"), 0);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (select {from: (.db.parted.get R 'q) where: (== date 2024.01.15)}))"), 2);
+    TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec \"[ ! -e /tmp/rf_parted_append_sib/2024.01.16/junk ] && "
+                                         "[ ! -e /tmp/rf_parted_append_sib/2024.01.16/notes ]\")"), 0);
     PASS();
 }
 
@@ -9421,6 +9522,7 @@ const test_entry_t store_entries[] = {
     { "store/splay_append_durable",          test_splay_append_durable,          append_setup, append_teardown },
     { "store/parted_append_durable",         test_parted_append_durable,         append_setup, parted_append_teardown },
     { "store/parted_append_keeps_shared_root", test_parted_append_keeps_shared_root, append_setup, parted_append_teardown },
+    { "store/parted_append_strict_siblings", test_parted_append_strict_siblings, append_setup, parted_append_teardown },
     { "store/stream_inline_zone", test_stream_inline_zone, store_setup, store_teardown },
     { "store/zone_acc_sentinel_without_flag", test_zone_acc_sentinel_without_flag, store_setup, store_teardown },
     { "store/stream_sentinel_has_nulls", test_stream_sentinel_publishes_has_nulls, store_setup, store_teardown },
