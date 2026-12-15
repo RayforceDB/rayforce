@@ -902,8 +902,10 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
     /* --query-mem does not bound a journaled request.  Its frame is in the
      * log before it runs, and replay runs it to its end with no limit, so
      * stopping it live would leave the server in a state that recovery does
-     * not rebuild. */
+     * not rebuild.  Nor does --query-time, for the same reason. */
     if (!auto_journaled) ray_query_mem_begin();
+    ray_query_time_save_t qtsave;
+    ray_query_time_begin(&qtsave, !auto_journaled);
 
     ray_t* msg = deser_frame(payload, payload_len, hdr->flags);
 
@@ -997,6 +999,9 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
      * client blocks forever waiting for a reply (issue #285). */
     if (result && ray_is_lazy(result))
         result = ray_lazy_materialize(result);  /* consumes the retain */
+    /* The time limit ends first (begun last); were both passed, the
+     * memory limit is the one answered. */
+    result = ray_query_time_end(&qtsave, result);
     result = ray_query_mem_result(result);
     eval_error = result && RAY_IS_ERR(result);
 
@@ -3672,8 +3677,13 @@ static ray_t* sync_send_wait(int64_t handle, ray_t* msg, uint8_t extra_flags,
          * within SYNC_WAIT_SLICE_MS.  The cancels looked at are the
          * process cancel (a Ctrl-C), which this send consumes, and the
          * cancel of a request this thread is evaluating, which it passes on
-         * without consuming; never another thread's request cancel (#1623). */
-        bool req_cancel = !req_cancel_sent && ray_request_cancelled();
+         * without consuming; never another thread's request cancel (#1623).
+         * A request of this thread past its --query-time deadline is passed
+         * on the same way (#2505): no checkpoint runs while it waits here,
+         * so the clock is read at each look; its server's cancel reply ends
+         * the wait, and the request answers limit. */
+        bool req_cancel = !req_cancel_sent &&
+                          (ray_request_cancelled() || ray_query_time_expired());
         int w = (ray_interrupt_pending() || req_cancel) ? -2
                                                        : conn_wait_readable(sel, wait_ms);
         if (w == -3) {

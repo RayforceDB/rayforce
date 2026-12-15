@@ -108,6 +108,24 @@ void     ray_cancel_request_end(const ray_cancel_save_t* save);
 void     ray_cancel_waiter(int delta);        /* a sync send waits (+1) or is done (-1) */
 void     ray_cancel_dispatch(bool open);      /* the calling thread's pool dispatch */
 void     ray_cancel_state_reset_for_test(void);
+/* The request deadline (--query-time, #2505; ray_query_time_set_limit in
+ * rayforce.h).  begin starts a request's budget on the calling thread and
+ * saves that of an outer request it is nested in (served during a sync
+ * send), absolute and passed or not; end gives the outer one back and,
+ * when this one's deadline passed, releases `result` and returns a limit
+ * error.  With limited false (a journaled request) the request gets no
+ * budget, but the outer one's is saved all the same: a nested request runs
+ * on the outer one's thread, which would otherwise stop it.  The pair nests
+ * as ray_cancel_request_begin/end do.  expired
+ * reads the clock now: for a wait no checkpoint bounds. */
+typedef struct {
+    const void* thread;
+    unsigned    bits;
+    int64_t     start_ns, deadline_ns, limit_ms, elapsed_ns;
+} ray_query_time_save_t;
+void     ray_query_time_begin(ray_query_time_save_t* save, bool limited);
+ray_t*   ray_query_time_end(const ray_query_time_save_t* save, ray_t* result);
+bool     ray_query_time_expired(void);
 /* The calling thread is one of the pool's workers (src/core/pool.c). */
 bool     ray_pool_on_worker(void);
 /* Pool windows that woke a worker while counting was armed (a counter),

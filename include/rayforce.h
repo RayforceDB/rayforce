@@ -512,6 +512,28 @@ void     ray_request_interrupt(void);
 void     ray_clear_interrupt(void);
 bool     ray_interrupted(void);
 
+/* ===== Request time limit (--query-time) =====
+ * The longest one request may evaluate, in milliseconds; 0 (the default)
+ * is no limit.  A request is a REPL line or an IPC message, sync or async,
+ * a string or an expression; the startup script, timers, ray_eval_str and
+ * journaled requests (as --query-mem) are not limited.  Its clock starts
+ * when it starts evaluating, not when it arrived, and is the monotonic
+ * clock.  Past it, the request stops at its next cancel checkpoint, on the
+ * pool's workers too, as at a cancel, and answers a "limit" error naming
+ * the time it had run and the limit, as --query-mem's does; a sync send
+ * it waits in forwards a cancel to its server.  A request that met no
+ * checkpoint after its deadline answers limit all the same, and keeps
+ * what it bound (it is not a rollback).  A request served while another
+ * waits in a sync send gets a fresh budget; the outer one's keeps running
+ * and, if it passed meanwhile, stops that request at its first
+ * checkpoint back.  The limit is set for the process, may be changed at
+ * any time from the evaluating thread, and applies from the next request.
+ * With no limit no checkpoint reads a clock; with one, interpreter
+ * checkpoints read it every 64th visit and row-block and worker ones at
+ * each.  The engine's --query-time MS sets it. */
+void     ray_query_time_set_limit(int64_t ms);   /* < 0 is 0 */
+int64_t  ray_query_time_limit(void);
+
 /* ===== Progress API =====
  * Pull-based, main-thread only. Worker threads never touch progress
  * state. The executor calls ray_progress_update() at natural sync
