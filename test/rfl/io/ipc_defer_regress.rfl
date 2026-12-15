@@ -230,3 +230,41 @@
 
 (.ipc.close dfx_h)
 (.sys.exec "test/serve.sh --stop /tmp/rftest_dfx_srv") -- 0
+
+;; ── --query-mem and a hook that defers: the request is refused with the
+;; limit when it went past it, even if the hook caught the limit error and
+;; returned a value.  The limit is then the reply, once and at once: the
+;; deferral ends, no deadline error follows it, and the connection's next
+;; request is served.  A server of its own, limited to 256 KiB; "qlim"
+;; takes about 1 MiB.  The deadlines are short, so a request left deferred
+;; answers with the deadline error rather than hang the test.
+(.sys.exec "rm -rf /tmp/rftest_dfq_srv")
+(.sys.exec "test/serve.sh /tmp/rftest_dfq_srv --query-mem 256K") -- 0
+(set dfq_addr (format "127.0.0.1:%" (trim (read "/tmp/rftest_dfq_srv/port"))))
+(set dfq_h (.ipc.open dfq_addr))
+(.ipc.send dfq_h "(set .ipc.on.sync (fn [m] (if (== m \"qlim\") (do (.ipc.defer 1000) (try (set dfq_v (til 100000)) (fn [e] 0)) 1) (if (== m \"qok\") (do (.ipc.defer 300) (set dfq_w (til 10)) 1) (if (== m \"qself\") (do (.ipc.reply (.ipc.defer 5000) 5) (try (set dfq_v (til 100000)) (fn [e] 0)) 1) (eval (parse m)))))))")
+(set dfq_c (.ipc.open dfq_addr))
+(set dfq_msg (fn [x] (try (.ipc.send dfq_c x) (fn [e] (format "% %" (get e 'code) (get e 'msg))))))
+;; the baseline: a request past the limit, no deferral
+(like (dfq_msg "(count (til 100000))") "limit query memory * exceeds --query-mem 262144") -- true
+;; deferred, then past the limit with the error caught: the limit at once
+(like (dfq_msg "qlim") "limit query memory * exceeds --query-mem 262144") -- true
+(.ipc.send dfq_h "(.ipc.deferred)") -- 0
+(dfq_msg "(+ 1 2)") -- 3
+;; past the 1 s deadline: no second reply was left to arrive
+(.sys.exec "sleep 1.3") -- 0
+(dfq_msg "(+ 2 3)") -- 5
+(.ipc.send dfq_h "(.ipc.deferred)") -- 0
+;; under the limit, a deferring hook that returns a value still defers:
+;; nothing answers it, so its deadline does
+(like (dfq_msg "qok") "limit deferred sync reply not sent in time*") -- true
+(dfq_msg "(+ 1 2)") -- 3
+;; answered inside the hook, then past the limit: the reply stands, the
+;; limit has no reply to carry it and is logged
+(dfq_msg "qself") -- 5
+(.ipc.send dfq_h "(.ipc.deferred)") -- 0
+(.sys.exec "for i in $(seq 100); do grep -q 'raised after its deferred reply' /tmp/rftest_dfq_srv/server.log && exit 0; sleep 0.05; done; exit 1") -- 0
+(dfq_msg "(+ 1 2)") -- 3
+(.ipc.close dfq_c)
+(.ipc.close dfq_h)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_dfq_srv") -- 0

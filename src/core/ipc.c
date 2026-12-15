@@ -807,8 +807,9 @@ static _Thread_local ipc_reply_trace_t g_reply_trace;
  * hook's sync send reading its peer's frames) never sees the outer one's.
  * `.ipc.defer` acts only while `in_hook` is set: the `.ipc.on.sync` lambda
  * of a sync request is running.  `deferred` once it has, with the token it
- * answered; `hook_failed` when the hook then ended in an error, which is
- * sent as the reply in place of the deferred one. */
+ * answered; `hook_failed` when the request then ended in an error (the
+ * hook's own, or the --query-mem limit), which is sent as the reply in
+ * place of the deferred one. */
 typedef struct ipc_defer_slot {
     ray_poll_t* poll;
     int64_t     id;
@@ -936,6 +937,9 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
     }
 
     ray_t* result = NULL;
+    /* The defer slot of the sync hook that ran, if one did: whether the
+     * request ended in an error is decided from its final result below. */
+    ipc_defer_slot_t* hook_ds = NULL;
     bool prev_auto_journal_eval = ray_ipc_set_auto_journal_eval(auto_journaled ? true : g_auto_journal_eval);
     if (msg && !RAY_IS_ERR(msg)) {
         ray_ipc_mark_request_args(msg);
@@ -957,9 +961,7 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
             result = call_fn1(hook, msg);
             if (ds) {
                 ds->in_hook = in_hook_prev;
-                /* An error after `.ipc.defer` is the reply: the request is
-                 * no longer deferred (the read pump drops its record). */
-                if (ds->deferred && result && RAY_IS_ERR(result)) ds->hook_failed = true;
+                hook_ds = ds;
             }
             ray_release(msg);
             /* Async errors have nowhere to go on the wire (async never
@@ -1046,6 +1048,16 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
     if (reply_trace.want && eval_error && result && RAY_IS_ERR(result) && result != RAY_OOM_OBJ)
         ray_err_set_trace(result, ray_error_reply_trace(req_source, reply_trace.restricted));
     if (req_source) ray_release(req_source);
+
+    /* An error after `.ipc.defer` is the reply: the request is no longer
+     * deferred (the read pump drops its record).  Decided from the final
+     * result, not the hook's: --query-mem (ray_query_mem_result) refuses a
+     * request that went past it even when the hook caught the limit error,
+     * or met no checkpoint, and returned a value.  Left deferred, that
+     * request would hold its connection paused until the reply or the
+     * deadline, and its limit error would be dropped. */
+    if (hook_ds && hook_ds->deferred && result && RAY_IS_ERR(result))
+        hook_ds->hook_failed = true;
 
     ray_qlog_end(&qc, qsrc, qsrc_len, result);
     if (__VM) {

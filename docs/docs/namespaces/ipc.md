@@ -240,10 +240,11 @@ A deferred request ends once, in the first of these ways:
 | `(.ipc.reply.err token message)` | an error, code `domain`, carrying `message` |
 | the timeout (default 30000 ms; 1 to 86400000) | an error, code `limit` |
 | the hook raising an error after `.ipc.defer` | that error |
+| the request going past `--query-mem` after `.ipc.defer`, even when the hook caught that error and returned a value | an error, code `limit`, sent when the hook returns |
 | a cancel from the client (Ctrl-C, or its send deadline) that arrives while the hook is still running after `.ipc.defer`, and the hook returns without raising | an error, code `cancel`, sent when the hook returns |
 | the connection closing (when the server notices a half-close or a reset depends on the platform's poll backend, see Limits) | nothing is sent; the close hook fires once, as usual |
 
-Each of the first five unlinks the deferral, deletes its timer, and resumes reads on the connection. A token is unique to the process and never reused: once it has ended, `.ipc.reply` and `.ipc.reply.err` refuse it with a `domain` error. `(.ipc.deferred)` is how many requests are outstanding.
+Each of the first six unlinks the deferral, deletes its timer, and resumes reads on the connection. A token is unique to the process and never reused: once it has ended, `.ipc.reply` and `.ipc.reply.err` refuse it with a `domain` error. `(.ipc.deferred)` is how many requests are outstanding.
 
 Limits:
 
