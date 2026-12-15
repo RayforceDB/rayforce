@@ -1376,6 +1376,72 @@ static test_result_t test_index_hash_region_interrupt(void) {
     PASS();
 }
 
+/* ─── ray_vec_reserve on a mapped column held alone (#2597) ───────────
+ *
+ * Its index rides the column's mapping, which goes when the column is
+ * freed: a reserve moving the header to a heap block would carry a pointer
+ * into the unmapped region.  The reserve copies the cells to the heap
+ * instead; a hash index is carried over as an append carries it, an index
+ * of another kind dropped as an append drops it.  Under ASan a dangling
+ * index faults at the lookup or the free. */
+static test_result_t test_index_mapped_reserve(void) {
+    ray_heap_init();
+    for (int kind = 0; kind < 2; kind++) {
+        int64_t n = 600;
+        ray_t* v = ray_vec_new(RAY_I64, n);
+        for (int64_t i = 0; i < n; i++) { int64_t x = i * 3; v = ray_vec_append(v, &x); }
+        TEST_ASSERT_FALSE(RAY_IS_ERR(v));
+        ray_t* w = v;
+        ray_t* r = kind ? ray_index_attach_chunk_zone(&w, 8) : ray_index_attach_hash(&w);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+
+        char path[] = "/tmp/idx_reserve_XXXXXX";
+        int fd = mkstemp(path);
+        TEST_ASSERT_TRUE(fd >= 0);
+        close(fd);
+        TEST_ASSERT_EQ_I(ray_col_save(w, path), RAY_OK);
+        ray_release(w);
+
+        ray_t* m = ray_col_mmap(path);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(m));
+        TEST_ASSERT_EQ_U(m->mmod, 1);
+        TEST_ASSERT_TRUE(m->attrs & RAY_ATTR_HAS_INDEX);   /* the index rides the mapping */
+
+        /* Shared: a heap copy with room; the mapped column stays as it was. */
+        ray_retain(m);
+        ray_t* c = ray_vec_reserve(m, 1000);
+        TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c != m);
+        TEST_ASSERT_EQ_U(c->mmod, 0);
+        TEST_ASSERT_EQ_I(c->len, n);
+        TEST_ASSERT_TRUE(ray_block_data_bytes(c) >= (size_t)(n + 1000) * 8);
+        TEST_ASSERT_EQ_I(((int64_t*)ray_data(c))[n - 1], (n - 1) * 3);
+        TEST_ASSERT_TRUE(m->rc == 1 && m->mmod == 1 && m->len == n && (m->attrs & RAY_ATTR_HAS_INDEX));
+        ray_release(c);
+
+        /* Held alone: copied to the heap, the mapping released. */
+        ray_t* g = ray_vec_reserve(m, 1000);
+        TEST_ASSERT_TRUE(g && !RAY_IS_ERR(g));
+        TEST_ASSERT_EQ_U(g->mmod, 0);
+        TEST_ASSERT_EQ_I(g->len, n);
+        TEST_ASSERT_TRUE(ray_block_data_bytes(g) >= (size_t)(n + 1000) * 8);
+        TEST_ASSERT_EQ_I(((int64_t*)ray_data(g))[n - 1], (n - 1) * 3);
+        if (kind == 0) {
+            TEST_ASSERT_EQ_I(ray_index_kind(g), RAY_IDX_HASH);
+            TEST_ASSERT_EQ_I(ray_index_find_row(g, 30), 10);
+        } else {
+            TEST_ASSERT_FALSE(g->attrs & RAY_ATTR_HAS_INDEX);
+        }
+        int64_t x = -1;
+        ray_t* g2 = ray_vec_append(g, &x);
+        TEST_ASSERT_TRUE(g2 == g);
+        if (kind == 0) TEST_ASSERT_EQ_I(ray_index_find_row(g2, -1), n);
+        ray_release(g2);
+        unlink(path);
+    }
+    ray_heap_destroy();
+    PASS();
+}
+
 /* ─── Mapped column drops its own index: the whole mapping is unmapped ──
  *
  * A column loaded by mmap with an inline index region is longer than its
@@ -4796,6 +4862,7 @@ const test_entry_t index_entries[] = {
     { "index/aux_helper_slice",          test_index_aux_helper_slice,          NULL, NULL },
     { "index/drop_under_shared_cow",         test_index_drop_under_shared_cow,         NULL, NULL },
     { "index/mapped_drop_unmaps_tail", test_index_mapped_drop_unmaps_tail, NULL, NULL },
+    { "index/mapped_reserve", test_index_mapped_reserve, NULL, NULL },
     { "index/hash_narrow_roundtrip", test_index_hash_narrow_roundtrip, NULL, NULL },
     { "index/hash_narrow_interrupted", test_index_hash_narrow_interrupted, NULL, NULL },
     { "index/hash_part_invariant", test_index_hash_part_invariant, NULL, NULL },

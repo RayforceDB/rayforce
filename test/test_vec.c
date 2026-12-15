@@ -2511,6 +2511,235 @@ static test_result_t test_vec_written_sentinel_nulls(void) {
 
 /* ---- #2594: a sentinel appended raw is a null ---------------------------- */
 
+/* ---- ray_vec_reserve (#2597) ------------------------------------------- */
+
+static int64_t reserve_cap(ray_t* v) {
+    return (int64_t)(ray_block_data_bytes(v) / ray_sym_elem_size(v->type, v->attrs));
+}
+
+/* Room for n more cells: appends of n cells in batches then never move the
+ * block.  Length, cells and flags stay; a reserve the vector already has
+ * room for, and a reserve of 0, answer the vector itself. */
+static test_result_t test_vec_reserve_basic(void) {
+    int64_t vals[3] = { 3, NULL_I64, 7 };
+    ray_t* v = ray_vec_from_raw(RAY_I64, vals, 3);
+    TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
+    TEST_ASSERT_TRUE(v->attrs & RAY_ATTR_HAS_NULLS);
+    v->attrs |= RAY_ATTR_SORTED;            /* a flag reserve must keep */
+    const int64_t n = 100000;
+    ray_t* w = ray_vec_reserve(v, n);
+    TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w));
+    v = w;
+    TEST_ASSERT_EQ_I(v->len, 3);
+    TEST_ASSERT_TRUE(reserve_cap(v) >= 3 + n);
+    TEST_ASSERT_TRUE((v->attrs & (RAY_ATTR_HAS_NULLS | RAY_ATTR_SORTED)) == (RAY_ATTR_HAS_NULLS | RAY_ATTR_SORTED));
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(v))[0], 3);
+    TEST_ASSERT_TRUE(ray_vec_is_null(v, 1));
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(v))[2], 7);
+
+    /* Room already there: the same block, nothing changed. */
+    TEST_ASSERT_TRUE(ray_vec_reserve(v, n) == v);
+    TEST_ASSERT_TRUE(ray_vec_reserve(v, 0) == v);
+    TEST_ASSERT_TRUE(v->attrs & RAY_ATTR_SORTED);
+
+    /* n cells in batches of 256: the block never moves. */
+    ray_t* block = v;
+    int64_t batch[256];
+    for (int64_t i = 0; i < n; i += 256) {
+        int64_t k = n - i < 256 ? n - i : 256;
+        for (int64_t j = 0; j < k; j++) batch[j] = i + j;
+        v = ray_vec_append_raw(v, batch, k);
+        TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
+        TEST_ASSERT_FMT(v == block, "the block moved at cell %lld", (long long)i);
+    }
+    TEST_ASSERT_EQ_I(v->len, 3 + n);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(v))[3 + n - 1], n - 1);
+    ray_release(v);
+
+    /* An empty vector and the narrow widths reserve whole cells. */
+    static const int8_t types[] = { RAY_BOOL, RAY_U8, RAY_I16, RAY_I32, RAY_F32, RAY_F64, RAY_DATE, RAY_GUID };
+    for (size_t t = 0; t < sizeof types / sizeof types[0]; t++) {
+        ray_t* e = ray_vec_new(types[t], 0);
+        TEST_ASSERT_TRUE(e && !RAY_IS_ERR(e));
+        ray_t* r = ray_vec_reserve(e, 1000);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+        TEST_ASSERT_EQ_I(r->len, 0);
+        TEST_ASSERT_FMT(reserve_cap(r) >= 1000, "type %d: room for %lld", (int)types[t], (long long)reserve_cap(r));
+        ray_release(r);
+    }
+    PASS();
+}
+
+/* A reserve does not change the cell width: a narrow SYM vector keeps its
+ * width, its domain and its ids, and reserves cells of its width. */
+static test_result_t test_vec_reserve_sym(void) {
+    ray_t* v = ray_sym_vec_new(RAY_SYM_W8, 2);
+    uint8_t ids[2] = { 1, 2 };
+    v = ray_vec_append_raw(v, ids, 2);
+    TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
+    struct ray_sym_domain_s* dom = v->sym_domain;
+    ray_t* w = ray_vec_reserve(v, 5000);
+    TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w));
+    TEST_ASSERT_EQ_I(w->attrs & RAY_SYM_W_MASK, RAY_SYM_W8);
+    TEST_ASSERT_TRUE(w->sym_domain == dom);
+    TEST_ASSERT_EQ_I(w->len, 2);
+    TEST_ASSERT_TRUE(ray_block_data_bytes(w) >= 5002 && ray_block_data_bytes(w) < 5002 * 8);
+    TEST_ASSERT_EQ_I(((uint8_t*)ray_data(w))[1], 2);
+    ray_release(w);
+    PASS();
+}
+
+/* Errors: each answers an owned error and leaves the input as it was. */
+static test_result_t test_vec_reserve_guards(void) {
+    TEST_ASSERT_TRUE(ray_vec_reserve(NULL, 1) == NULL);
+    ray_t* e = ray_error("domain", NULL);
+    TEST_ASSERT_TRUE(ray_vec_reserve(e, 1) == e);
+    ray_error_free(e);
+
+    ray_t* v = ray_vec_new(RAY_I64, 1);
+    int64_t x = 42;
+    v = ray_vec_append(v, &x);
+    size_t cap0 = ray_block_data_bytes(v);
+    struct { int64_t additional; const char* code; } bad[] = {
+        { -1, "range" },
+        { INT64_MAX, "oom" },                 /* len + additional overflows */
+        { INT64_MAX / 8, "oom" },             /* the byte count overflows */
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        ray_t* r = ray_vec_reserve(v, bad[i].additional);
+        TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+        TEST_ASSERT_STR_EQ(ray_err_code(r), bad[i].code);
+        ray_error_free(r);
+        TEST_ASSERT_TRUE(v->rc == 1 && v->len == 1 && ray_block_data_bytes(v) == cap0);
+        TEST_ASSERT_EQ_I(((int64_t*)ray_data(v))[0], 42);
+    }
+    ray_release(v);
+
+    /* STR (variable-width strings) and non-vectors are refused. */
+    ray_t* s = ray_vec_new(RAY_STR, 1);
+    ray_t* r = ray_vec_reserve(s, 4);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "type");
+    ray_error_free(r);
+    ray_release(s);
+    ray_t* l = ray_list_new(1);
+    r = ray_vec_reserve(l, 4);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "type");
+    ray_error_free(r);
+    ray_release(l);
+    ray_t* a = ray_i64(1);
+    r = ray_vec_reserve(a, 4);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "type");
+    ray_error_free(r);
+    ray_release(a);
+    PASS();
+}
+
+/* A shared vector is copied, also for a reserve of 0 or one it has room
+ * for; the other holder's vector keeps its block, cells and capacity. */
+static test_result_t test_vec_reserve_shared(void) {
+    int64_t vals[4] = { 1, 2, 3, 4 };
+    for (int64_t add = 0; add <= 100000; add += 50000) {
+        ray_t* v = ray_vec_from_raw(RAY_I64, vals, 4);
+        size_t cap0 = ray_block_data_bytes(v);
+        ray_retain(v);                        /* a second holder */
+        ray_t* w = ray_vec_reserve(v, add);
+        TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w));
+        TEST_ASSERT_TRUE(w != v);
+        TEST_ASSERT_TRUE(w->rc == 1 && v->rc == 1);
+        TEST_ASSERT_EQ_I(w->len, 4);
+        TEST_ASSERT_TRUE(reserve_cap(w) >= 4 + add);
+        TEST_ASSERT_TRUE(memcmp(ray_data(w), vals, sizeof vals) == 0);
+        TEST_ASSERT_TRUE(v->len == 4 && ray_block_data_bytes(v) == cap0);
+        TEST_ASSERT_TRUE(memcmp(ray_data(v), vals, sizeof vals) == 0);
+        int64_t x = 9;
+        ray_t* w2 = ray_vec_append(w, &x);     /* the copy is the caller's own */
+        TEST_ASSERT_TRUE(w2 && !RAY_IS_ERR(w2));
+        if (add) TEST_ASSERT_TRUE(w2 == w);   /* within the room reserved */
+        TEST_ASSERT_EQ_I(v->len, 4);
+        ray_release(w2);
+        ray_release(v);
+    }
+    PASS();
+}
+
+/* A slice is detached into a vector of its own holding the visible cells,
+ * its null flag and its SYM width and domain; the parent stays as it was. */
+static test_result_t test_vec_reserve_slice(void) {
+    int64_t vals[6] = { 10, 11, NULL_I64, 13, 14, 15 };
+    ray_t* p = ray_vec_from_raw(RAY_I64, vals, 6);
+    size_t pcap = ray_block_data_bytes(p);
+    for (int64_t add = 0; add <= 1000; add += 1000) {
+        ray_t* s = ray_vec_slice(p, 1, 3);
+        TEST_ASSERT_TRUE(s && !RAY_IS_ERR(s) && (s->attrs & RAY_ATTR_SLICE));
+        ray_t* w = ray_vec_reserve(s, add);
+        TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w));
+        TEST_ASSERT_FALSE(w->attrs & RAY_ATTR_SLICE);
+        TEST_ASSERT_EQ_I(w->len, 3);
+        TEST_ASSERT_TRUE(reserve_cap(w) >= 3 + add);
+        TEST_ASSERT_TRUE(memcmp(ray_data(w), vals + 1, 3 * sizeof(int64_t)) == 0);
+        TEST_ASSERT_TRUE(w->attrs & RAY_ATTR_HAS_NULLS);
+        TEST_ASSERT_TRUE(ray_vec_is_null(w, 1));
+        int64_t x = 99;
+        ray_t* w2 = ray_vec_append(w, &x);
+        TEST_ASSERT_TRUE(w2 && !RAY_IS_ERR(w2));
+        if (add) TEST_ASSERT_TRUE(w2 == w);
+        ray_release(w2);
+        TEST_ASSERT_TRUE(p->rc == 1 && p->len == 6 && ray_block_data_bytes(p) == pcap);
+        TEST_ASSERT_TRUE(memcmp(ray_data(p), vals, sizeof vals) == 0);
+    }
+    ray_release(p);
+
+    ray_t* sp = ray_sym_vec_new(RAY_SYM_W16, 4);
+    uint16_t ids[4] = { 1, 2, 3, 4 };
+    sp = ray_vec_append_raw(sp, ids, 4);
+    TEST_ASSERT_TRUE(sp && !RAY_IS_ERR(sp));
+    ray_t* ss = ray_vec_slice(sp, 2, 2);
+    ray_t* sw = ray_vec_reserve(ss, 300);
+    TEST_ASSERT_TRUE(sw && !RAY_IS_ERR(sw));
+    TEST_ASSERT_EQ_I(sw->attrs & RAY_SYM_W_MASK, RAY_SYM_W16);
+    TEST_ASSERT_TRUE(sw->sym_domain == sp->sym_domain);
+    TEST_ASSERT_EQ_I(sw->len, 2);
+    TEST_ASSERT_TRUE(reserve_cap(sw) >= 302);
+    TEST_ASSERT_TRUE(memcmp(ray_data(sw), ids + 2, 2 * sizeof(uint16_t)) == 0);
+    ray_release(sw);
+    ray_release(sp);
+    PASS();
+}
+
+/* An attached index stays through a reserve that moves the block: the
+ * index still answers for the vector's rows, and a later append extends a
+ * hash index as it would have without the reserve. */
+static test_result_t test_vec_reserve_index(void) {
+    for (int kind = 0; kind < 2; kind++) {
+        ray_t* v = ray_vec_new(RAY_I64, 4);
+        for (int64_t i = 0; i < 4; i++) { int64_t x = 100 + i; v = ray_vec_append(v, &x); }
+        TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
+        ray_t* r = kind ? ray_index_attach_sort(&v) : ray_index_attach_hash(&v);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+        ray_idx_kind_t k = ray_index_kind(v);
+        TEST_ASSERT_EQ_I(k, kind ? RAY_IDX_SORT : RAY_IDX_HASH);
+        ray_t* w = ray_vec_reserve(v, 100000);
+        TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w));
+        TEST_ASSERT_TRUE(w != v);             /* the block moved */
+        TEST_ASSERT_TRUE(reserve_cap(w) >= 100004);
+        TEST_ASSERT_EQ_I(ray_index_kind(w), k);
+        TEST_ASSERT_EQ_I(w->len, 4);
+        if (k == RAY_IDX_HASH) {
+            TEST_ASSERT_EQ_I(ray_index_find_row(w, 102), 2);
+            int64_t x = 555;
+            ray_t* w2 = ray_vec_append(w, &x);
+            TEST_ASSERT_TRUE(w2 == w);
+            TEST_ASSERT_EQ_I(ray_index_kind(w), RAY_IDX_HASH);
+            TEST_ASSERT_EQ_I(ray_index_find_row(w, 555), 4);
+        }
+        ray_release(w);
+    }
+    PASS();
+}
+
 static test_result_t test_vec_append_raw_sentinel_nulls(void) {
     /* The issue's case through the public API: a null appended with
      * ray_vec_append_raw read as a value until another cell was nulled. */
@@ -3882,6 +4111,12 @@ const test_entry_t vec_entries[] = {
     { "vec/from_raw_sentinel_nulls", test_vec_from_raw_sentinel_nulls, vec_setup, vec_teardown },
     { "vec/written_sentinel_nulls", test_vec_written_sentinel_nulls, vec_setup, vec_teardown },
     { "vec/append_raw_sentinel_nulls", test_vec_append_raw_sentinel_nulls, vec_setup, vec_teardown },
+    { "vec/reserve_basic", test_vec_reserve_basic, vec_setup, vec_teardown },
+    { "vec/reserve_sym", test_vec_reserve_sym, vec_setup, vec_teardown },
+    { "vec/reserve_guards", test_vec_reserve_guards, vec_setup, vec_teardown },
+    { "vec/reserve_shared", test_vec_reserve_shared, vec_setup, vec_teardown },
+    { "vec/reserve_slice", test_vec_reserve_slice, vec_setup, vec_teardown },
+    { "vec/reserve_index", test_vec_reserve_index, vec_setup, vec_teardown },
     { "vec/slice_guards", test_vec_slice_guards, vec_setup, vec_teardown },
 #ifdef DEBUG
     { "vec/concat_alloc_fail", test_vec_concat_alloc_fail, vec_rt_setup, vec_rt_teardown },

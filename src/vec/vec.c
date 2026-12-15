@@ -510,6 +510,97 @@ ray_t* ray_vec_append_raw_unmarked(ray_t* vec, const void* src, int64_t count) {
 }
 
 /* --------------------------------------------------------------------------
+ * ray_vec_reserve
+ *
+ * Room for `additional` more cells past the length of a fixed-width vector:
+ * appends totalling that many cells (ray_vec_append, ray_vec_append_raw)
+ * then allocate nothing.  A growing write, with ray_vec_append_raw's
+ * contract: a shared vector is copied, a slice view is detached into a
+ * vector of its own, and a failure answers an owned error and leaves the
+ * input as it was, the caller's.  Only the capacity changes: the length,
+ * the cells, an attached index and the attributes (HAS_NULLS, SORTED, the
+ * symbol width and domain) stay.  The answer is the caller's own vector
+ * also when `additional` is 0, as ray_str_vec_reserve's is (#2597).
+ *
+ * Growth follows the append rule (ray_cell_growth_request), so a reserve
+ * called before each batch stays amortized: it may give more room than
+ * asked, never less.
+ * -------------------------------------------------------------------------- */
+
+/* A vector that cannot grow in place: a slice owns no payload, and a
+ * file-mapped vector held alone is freed by unmapping, which takes a
+ * passenger index along with it (ray_free), so moving its header would
+ * leave the index dangling.  Its cells go into a heap vector of its own
+ * with room for `cap` cells; the input is released on success and kept as
+ * it was on a failure.  A mapped vector's hash index is carried over (a
+ * copy, as an append keeps one); an index of another kind is dropped, as
+ * the first append would drop it. */
+static __attribute__((cold, noinline))
+ray_t* vec_reserve_detach(ray_t* vec, int64_t cap) {
+    ray_t* out = vec->type == RAY_SYM
+        ? ray_sym_vec_new(vec->attrs & RAY_SYM_W_MASK, cap)
+        : ray_vec_new(vec->type, cap);
+    if (!out || RAY_IS_ERR(out))
+        return out ? out : ray_error("oom", NULL);
+    uint8_t esz = ray_sym_elem_size(vec->type, vec->attrs);
+    if (vec->len) memcpy(ray_data(out), ray_data(vec), (size_t)vec->len * esz);
+    out->len = vec->len;
+    if (vec->type == RAY_SYM) ray_sym_vec_adopt_domain(out, vec);
+    ray_t* keep = NULL;
+    if (vec->attrs & RAY_ATTR_SLICE) {
+        out->attrs |= (vec->attrs | vec->slice_parent->attrs) & RAY_ATTR_HAS_NULLS;
+    } else {
+        out->attrs |= vec->attrs & (RAY_ATTR_HAS_NULLS | RAY_ATTR_SORTED);
+        if (vec->attrs & RAY_ATTR_HAS_INDEX) keep = ray_index_append_take(vec);   /* NULL: none kept */
+    }
+    ray_release(vec);
+    if (keep) ray_index_append_extend(out, keep, out->len);
+    return out;
+}
+
+ray_t* ray_vec_reserve(ray_t* vec, int64_t additional) {
+    if (!vec || RAY_IS_ERR(vec)) return vec;
+    if (!ray_is_vec(vec))
+        return ray_error("type", "vec_reserve: expects a concrete vector type, got %s", ray_type_name(vec->type));
+    if (vec->type == RAY_STR) return ray_error("type", "vec_reserve: expects a fixed-width vector, got %s", ray_type_name(vec->type));
+    if (additional < 0) return ray_error("range", "vec_reserve: additional must be non-negative, got %lld", (long long)additional);
+
+    uint8_t esz = ray_sym_elem_size(vec->type, vec->attrs);
+    size_t required;
+    if (!ray_cell_growth_bytes(vec->len, additional, esz, &required))
+        return ray_error("oom", NULL);   /* checked before anything is copied */
+
+    if (RAY_UNLIKELY((vec->attrs & RAY_ATTR_SLICE) ||
+                     (vec->mmod != 0 && ray_cow_can_reuse_header(vec))))
+        return vec_reserve_detach(vec, vec->len + additional);
+
+    /* A shared vector, mapped or not, is copied to the heap first: the
+     * copy is a heap block from here on. */
+    ray_t* original = vec;
+    if (!ray_cow_can_reuse_header(vec)) {
+        vec = ray_cow(vec);
+        if (!vec || RAY_IS_ERR(vec)) return vec ? vec : ray_error("oom", NULL);   /* the input untouched */
+    }
+
+    if (vec->len + additional > vec_capacity(vec)) {
+        size_t new_data_size;
+        if (!ray_cell_growth_request(ray_block_data_bytes(vec), required, &new_data_size)) {
+            ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
+            return ray_error("oom", NULL);
+        }
+        /* The header moves whole: length, attributes and an attached index
+         * go with it (ray_scratch_realloc). */
+        ray_t* new_vec = ray_scratch_realloc(vec, new_data_size);
+        if (!new_vec || RAY_IS_ERR(new_vec)) {
+            ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
+            return new_vec ? new_vec : ray_error("oom", NULL);
+        }
+        vec = new_vec;
+    }
+    return vec;
+}
+
+/* --------------------------------------------------------------------------
  * ray_vec_set
  * -------------------------------------------------------------------------- */
 
