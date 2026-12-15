@@ -64,7 +64,7 @@ Append a table's rows to the splayed table in a directory, without loading the t
 
 - `(.db.splayed.append "dir" tbl)` — the symbol file is resolved as `.db.splayed.set` resolves it: `dir/.sym`, or the root's `.sym` for a partition of a parted root.
 - `(.db.splayed.append "dir" tbl "sym_path")` — name the symbol file.
-- `(.db.splayed.append "dir" tbl opts)` and `(.db.splayed.append "dir" tbl "sym_path" opts)` — the same with an options dict: `index` and `durable`, as for [`.db.splayed.set`](#db-splayed-set). Any other key is a `domain` error, `compress` and `symfile` included: an append keeps each column's generation (a compressed column stays compressed) and the table's symbol-file layout (`'shared` or `'column`).
+- `(.db.splayed.append "dir" tbl opts)` and `(.db.splayed.append "dir" tbl "sym_path" opts)` — the same with an options dict: `index` and `durable`, as for [`.db.splayed.set`](#db-splayed-set). Any other key is a `domain` error, `compress` and `symfile` included: an append keeps each column's generation (a compressed column stays compressed) and the table's symbol-file layout (`'shared` or `'column`). A key that is not a symbol, as in `(dict [1] [2])`, is a `domain` error too, refused before anything is written. An empty dict takes the defaults.
 
 `tbl` must have the target's column names, in any order; its rows are written in the target's column order. Each column must have the type of the target's column of that name. Columns may be in-memory vectors or columns of a loaded (mapped) table, such as a partition read with `.db.splayed.get`.
 
