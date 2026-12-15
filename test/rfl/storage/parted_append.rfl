@@ -173,4 +173,41 @@
 (get (.db.parted.get R7 't) 'v) -- [1 2 3]
 (.sys.exec (format "[ -z \"$(ls -A % | grep parted-append)\" ]" R7)) -- 0
 
+;; The virtual key column is named by the key's type, a first append
+;; included: a date root mounts it as `date`, any other as `part`.  Rows that
+;; carry it are refused before anything is written (no root is made); the
+;; other name is an ordinary column.
+(set R8 "/tmp/rf_parted_append/first")
+(.db.parted.append R8 't 2024.01.15 (table [date v] (list [2024.01.15] [1]))) !- domain
+(.db.parted.append R8 't 2024.01.15 (table [v date] (list [1] [2024.01.15]))) !- domain
+(.sys.exec (format "[ ! -e % ]" R8)) -- 0
+(.db.parted.append R8 't 2024.01.15 (table [part v] (list ['p] [1])))
+(.db.parted.append R8 't 2024.01.15 (table [part v] (list ['q] [2])))
+(.db.parted.append R8 't 2024.01.16 (table [part v] (list ['r] [3])))
+(.db.parted.append R8 't 2024.01.16 (table [date v] (list [2024.01.16] [4]))) !- domain
+(set T8 (.db.parted.get R8 't))
+(cols T8) -- ['date 'part 'v]
+(get T8 'date) -- [2024.01.15 2024.01.15 2024.01.16]
+(get T8 'part) -- ['p 'q 'r]
+(get T8 'v) -- [1 2 3]
+;; i64, timestamp and symbol first appends: `part` refused, `date` taken
+(set R9 "/tmp/rf_parted_append/first_i")
+(.db.parted.append R9 't 7 (table [part v] (list [7] [1]))) !- domain
+(.db.parted.append (format "%_ts" R9) 't 2024.01.15D09:30:00.000000000 (table [part v] (list [7] [1]))) !- domain
+(.db.parted.append (format "%_s" R9) 't (as 'SYM "1.2") (table [part v] (list [7] [1]))) !- domain
+(.sys.exec (format "[ ! -e % ] && [ ! -e %_ts ] && [ ! -e %_s ]" R9 R9 R9)) -- 0
+(.db.parted.append R9 't 7 (table [date v] (list [2024.01.15] [1])))
+(.db.parted.append R9 't 8 (table [date v] (list [2024.01.16] [2])))
+(.db.parted.append R9 't 8 (table [part v] (list [9] [3]))) !- domain
+(set T9 (.db.parted.get R9 't))
+(cols T9) -- ['part 'date 'v]
+(get T9 'part) -- [7 8]
+(get T9 'date) -- [2024.01.15 2024.01.16]
+;; a refused first append leaves the root free for the next one
+(set R10 "/tmp/rf_parted_append/first_r")
+(.db.parted.append R10 't 2024.02.01 (table [date v] (list [2024.02.01] [1]))) !- domain
+(.db.parted.append R10 't 2024.02.01 (table [v] (list [1])))
+(get (.db.parted.get R10 't) 'v) -- [1]
+(.sys.exec (format "[ -z \"$(ls -A % | grep -v -e '^\\.parted.lock$' -e '^2024.02.01$')\" ]" R10)) -- 0
+
 (.sys.exec "rm -rf /tmp/rf_parted_append") -- 0

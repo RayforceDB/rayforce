@@ -43,6 +43,7 @@
 #include "lang/cal.h"   /* MONTHDAYS, date_leap_year — calendar-date validation */
 #include "core/numparse.h"  /* ray_parse_i64 — overflow-checked integer names */
 #include "lang/format.h"     /* ray_type_name */
+#include "core/profile.h"    /* ray_profile_now_ns: the bound of a lock's retries */
 #include <string.h>
 #include <errno.h>
 #include "core/errpath.h"
@@ -1702,16 +1703,61 @@ static int pa_name_cmp(uint8_t mc, const char* a, const char* b) {
 /* The root's lock, created with the root when there is none: held from the
  * first read of the partitions to the publication.  A failed first append
  * removes a root it made, lock file included; a waiter then holds a lock on
- * a file nobody can find, and takes it again, as ray_splay_write_begin does. */
-static ray_err_t pa_lock(const char* root, ray_fd_t* fd, bool* created) {
+ * a file nobody can find, and takes it again, as ray_splay_write_begin does.
+ *
+ * Only that is retried: the root or its lock file gone (ENOENT) between the
+ * look and the open, or the lock taken on a file the path no longer names.
+ * Each is another writer's call ending, not a fault of this one, so a count
+ * of them is no bound (many failed first appends can each remove the root a
+ * waiter was about to lock); the wait is.  It stops when interrupted
+ * (cancel), or once the lock has kept being replaced for PA_LOCK_WAIT_NS
+ * after at least PA_LOCK_ATTEMPTS attempts (io, saying so).  Anything else
+ * (a root that is not a directory, a stat, mkdir, open, lock or fstat that
+ * fails other than with ENOENT) is a genuine error, answered at once.  The
+ * lock is the file's: it is never taken over, only taken again on the file
+ * the path names. */
+#define PA_LOCK_ATTEMPTS 8
+#define PA_LOCK_WAIT_NS  (INT64_C(60) * 1000000000)
+
+/* test hooks: ray_parted_test_lock_churn (part.h) */
+static _Atomic int64_t g_lock_churn;      /* replacements still to inject */
+static _Atomic int64_t g_lock_wait_ns;    /* > 0: the wait in place of PA_LOCK_WAIT_NS */
+static _Atomic int64_t g_lock_attempts;   /* attempts the last pa_lock made */
+
+void ray_parted_test_lock_churn(int64_t replacements, int64_t wait_ns) {
+    atomic_store(&g_lock_churn, replacements);
+    atomic_store(&g_lock_wait_ns, wait_ns);
+}
+int64_t ray_parted_test_lock_attempts(void) { return atomic_load(&g_lock_attempts); }
+
+static ray_err_t pa_lock(const char* root, ray_fd_t* fd, bool* created, bool* churned) {
+    *churned = false;
     char path[1100];
     int n = snprintf(path, sizeof(path), "%s/.parted.lock", root);
     if (n < 0 || (size_t)n >= sizeof(path)) return RAY_ERR_RANGE;
-    for (int attempt = 0; attempt < 8; attempt++) {
+    int64_t wait = atomic_load(&g_lock_wait_ns);
+    if (wait <= 0) wait = PA_LOCK_WAIT_NS;
+    int64_t t0 = ray_profile_now_ns();
+    for (int64_t attempt = 1;; attempt++) {
+        atomic_store(&g_lock_attempts, attempt);
+        if (attempt > 1) {
+            /* the last attempt met a replacement: try again, within bounds */
+            if (ray_interrupted()) return RAY_ERR_CANCEL;
+            if (attempt > PA_LOCK_ATTEMPTS && ray_profile_now_ns() - t0 >= wait) {
+                *churned = true;
+                return RAY_ERR_IO;
+            }
+        }
         struct stat st;
         bool existed = stat(root, &st) == 0;
+        if (!existed && errno != ENOENT) return RAY_ERR_IO;
         if (existed && !S_ISDIR(st.st_mode)) return RAY_ERR_IO;
-        if (!existed && ray_mkdir_p(root) != RAY_OK) return RAY_ERR_IO;
+        if (!existed && ray_mkdir_p(root) != RAY_OK) {
+            /* made and removed again by another writer meanwhile: a
+             * replacement; a root that cannot be made: an error */
+            if (errno == ENOENT) continue;
+            return RAY_ERR_IO;
+        }
         if (!existed && atomic_load(&g_race_root)) {
             /* test hook: another writer commits to the root between our
              * first look at it and the lock */
@@ -1720,27 +1766,50 @@ static ray_err_t pa_lock(const char* root, ray_fd_t* fd, bool* created) {
         }
         ray_fd_t f = ray_file_open(path, RAY_OPEN_READ | RAY_OPEN_WRITE | RAY_OPEN_CREATE);
         if (f == RAY_FD_INVALID) {
-            if (errno == ENOENT) continue;
+            int e = errno;
+            if (e == ENOENT) continue;       /* the root went since the look */
+            if (!existed) (void)rmdir(root); /* one this call made: empty, it goes */
+            errno = e;
             return RAY_ERR_IO;
         }
         if (ray_file_lock_ex(f) != RAY_OK && ray_file_trylock_ex(f) != RAY_OK) {
             ray_file_close(f);
             return RAY_ERR_IO;
         }
+        if (atomic_load(&g_lock_churn) > 0) {
+            /* test hook: a failed first append that held the lock before us
+             * removed it (and the root) as it released it */
+            atomic_fetch_sub(&g_lock_churn, 1);
+            (void)unlink(path);
+            (void)rmdir(root);
+        }
 #ifndef RAY_OS_WINDOWS
         struct stat held, named;
-        if (fstat(f, &held) != 0 || stat(path, &named) != 0 ||
-            held.st_ino != named.st_ino || held.st_dev != named.st_dev) {
+        if (fstat(f, &held) != 0) {
+            int e = errno;
             (void)ray_file_unlock(f);
             ray_file_close(f);
-            continue;
+            errno = e;
+            return RAY_ERR_IO;
+        }
+        if (stat(path, &named) != 0) {
+            int e = errno;
+            (void)ray_file_unlock(f);
+            ray_file_close(f);
+            if (e == ENOENT) continue;       /* removed: lock the one made next */
+            errno = e;
+            return RAY_ERR_IO;
+        }
+        if (held.st_ino != named.st_ino || held.st_dev != named.st_dev) {
+            (void)ray_file_unlock(f);
+            ray_file_close(f);
+            continue;                        /* replaced: lock the one named now */
         }
 #endif
         *fd = f;
         *created = !existed;
         return RAY_OK;
     }
-    return RAY_ERR_IO;
 }
 
 static void pa_unlock(ray_fd_t fd) {
@@ -1822,15 +1891,15 @@ static void pa_drop_empty_root(const char* root, const char* sym_path, bool remo
     (void)rmdir(root);   /* empty: removed; anything that arrived since: kept */
 }
 
-/* `rows` in the order of `tmpl`'s columns, checked against it: the same
- * names, each once, each of the type it has there.  NULL tmpl: the rows'
- * own order, checked for what a mount needs.  Owned table or owned error. */
 /* The sync of the directory that gained a published name (ray_file_sync_dir
  * syncs the parent of its argument); the splay test hook fails it too. */
 static ray_err_t pa_sync_published(const char* dst) {
     return ray_splay_test_publish_sync_fails() ? RAY_ERR_IO : ray_file_sync_dir(dst);
 }
 
+/* `rows` in the order of `tmpl`'s columns, checked against it: the same
+ * names, each once, each of the type it has there.  NULL tmpl: the rows'
+ * own order, checked for what a mount needs.  Owned table or owned error. */
 static ray_t* pa_rows_like(ray_t* rows, ray_t* tmpl, const char* key_col) {
     int64_t rn = ray_table_ncols(rows);
     if (rn <= 0)
@@ -1950,6 +2019,20 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
     if (!pa_path(sym_path, "%s/.sym", root))
         return ray_error("domain", ".db.parted.append: the root path is too long");
 
+    /* The root's virtual key column is named by the key's type (a date root
+     * mounts it as `date`, any other as `part`), the type the root must have:
+     * not by what an empty or missing root lists, which reads as a sym root
+     * and let a first date append publish rows with their own `date`.  The
+     * rows' own shape (columns, no key column, no name twice) is checked
+     * here, before the root is locked or made: rows refused for it never
+     * create a root that a failed call then removes under other writers. */
+    const char* key_col = want == RAY_MC_DATE ? "date" : "part";
+    {
+        ray_t* own = pa_rows_like(rows, NULL, key_col);
+        if (!own || RAY_IS_ERR(own)) return own ? own : ray_error("oom", NULL);
+        ray_release(own);
+    }
+
     /* A batch without rows is checked as one with rows (when the root is
      * there to check it against) and writes nothing: no lock, no root. */
     bool empty_rows = ray_table_nrows(rows) == 0;
@@ -1960,10 +2043,12 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
     ray_err_t sym_e = RAY_OK;  /* the look at the .sym under the lock */
     if (!empty_rows) {
         had = pa_existing_prefix(root, rl);
-        ray_err_t le = pa_lock(root, &lock, &created);
-        if (le != RAY_OK)
+        bool churn = false;
+        ray_err_t le = pa_lock(root, &lock, &created, &churn);
+        if (le != RAY_OK) {
             return ray_error(ray_err_code_str(le), ".db.parted.append \"%s\": cannot lock the root (%s)",
-                             EPATH(root), ray_err_code_str(le));
+                             EPATH(root), churn ? "its lock kept being replaced by other writers" : ray_err_code_str(le));
+        }
         /* a .sym that cannot be stat-ed is not taken for absent: the call
          * fails below, and a cleanup keeps it (sym_before stays true) */
         bool sb = true;
@@ -2074,7 +2159,7 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
             goto done;
         }
     }
-    ordered = pa_rows_like(rows, tmpl, mc == RAY_MC_DATE ? "date" : "part");
+    ordered = pa_rows_like(rows, tmpl, key_col);   /* np > 0: mc == want */
     if (!ordered || RAY_IS_ERR(ordered)) {
         err = ordered ? ordered : ray_error("oom", NULL);
         ordered = NULL;

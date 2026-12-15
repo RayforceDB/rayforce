@@ -48,6 +48,7 @@
 #include "core/sock.h"
 #include "core/platform.h"
 #include "core/runtime.h"
+#include "core/profile.h"    /* ray_profile_now_ns: the lock wait's bound */
 #include "core/pool.h"
 #include "lang/eval.h"
 #include "lang/internal.h"
@@ -2016,6 +2017,8 @@ static void parted_append_teardown(void) {
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_sib"));
     ray_parted_test_fault(0);
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_flt"));
+    ray_parted_test_lock_churn(0, 0);
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_lck"));
     (void)unlink(ray_test_tmp("/tmp/rf_parted_append_flt.sym"));
     ray_runtime_destroy(g_append_rt);
 }
@@ -2333,6 +2336,98 @@ static test_result_t test_parted_append_root_faults(void) {
     PASS();
 }
 #undef FLT
+
+/* .db.parted.append (#2797): the root's lock is retried only while it is
+ * replaced, as failed first appends removing the root they made replace it
+ * under a waiter: more replacements than the old count of 8 still lock (the
+ * root made again, or the existing one's lock file made again, its data
+ * kept), and replacements that never stop end in a bounded io error that
+ * says so, the root as it was.  A failure that is no replacement (a root
+ * that is a file, a lock path that is a directory) answers io at once,
+ * without retrying and without touching the root. */
+#define LCK "/tmp/rf_parted_append_lck"
+static test_result_t test_parted_append_lock_churn(void) {
+    ray_t* r = append_eval("(do (.sys.exec \"rm -rf " LCK "\") (set F \"" LCK "/fresh\") "
+                           "(set R \"" LCK "/r\") (set X \"" LCK "/file\") 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    const char* fresh = "(.db.parted.append F 't 2024.01.15 (table [v] (list [1])))";
+
+    /* 20 replacements of a fresh root: the 21st attempt locks, the rows land */
+    ray_parted_test_lock_churn(20, 0);
+    r = append_eval(fresh);
+    int64_t attempts = ray_parted_test_lock_attempts();
+    ray_parted_test_lock_churn(0, 0);
+    TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r)); if (r) ray_release(r);
+    TEST_ASSERT_EQ_I(attempts, 21);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get F 't))"), 1);
+    TEST_ASSERT_EQ_I(flt_sh("[ -f " LCK "/fresh/.parted.lock ]"), 0);
+
+    /* a root with data: its lock file replaced 12 times, the data kept, and
+     * the lock taken on the file the path names at the end */
+    r = append_eval("(.db.parted.append R 't 2024.01.15 (table [v] (list [1 2])))");
+    TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r)); if (r) ray_release(r);
+    ray_parted_test_lock_churn(12, 0);
+    r = append_eval("(.db.parted.append R 't 2024.01.16 (table [v] (list [3])))");
+    attempts = ray_parted_test_lock_attempts();
+    ray_parted_test_lock_churn(0, 0);
+    TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r)); if (r) ray_release(r);
+    TEST_ASSERT_EQ_I(attempts, 13);
+    TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get R 't) 'v))"), 6);
+    TEST_ASSERT_EQ_I(flt_sh("[ -f " LCK "/r/.parted.lock ]"), 0);
+    /* and without replacements, one attempt */
+    r = append_eval("(.db.parted.append R 't 2024.01.16 (table [v] (list [4])))");
+    TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r)); if (r) ray_release(r);
+    TEST_ASSERT_EQ_I(ray_parted_test_lock_attempts(), 1);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 't))"), 4);
+
+    /* replacements that never stop: io once the wait (50 ms here) is spent,
+     * after more than 8 attempts; nothing is left of the fresh root */
+    TEST_ASSERT_EQ_I(flt_sh("rm -rf " LCK "/fresh"), 0);
+    ray_parted_test_lock_churn(INT64_MAX, 50 * 1000000LL);
+    int64_t t0 = ray_profile_now_ns();
+    r = append_eval(fresh);
+    int64_t took = ray_profile_now_ns() - t0;
+    attempts = ray_parted_test_lock_attempts();
+    ray_parted_test_lock_churn(0, 0);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "io");
+    TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), "kept being replaced"));
+    ray_error_free(r);
+    TEST_ASSERT_TRUE(attempts > 8);
+    TEST_ASSERT_TRUE(took >= 50 * 1000000LL && took < 30LL * 1000000000LL);
+    TEST_ASSERT_EQ_I(flt_sh("[ ! -e " LCK "/fresh ]"), 0);
+    /* the same root, the hook off: the append goes through */
+    r = append_eval(fresh);
+    TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r)); if (r) ray_release(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get F 't))"), 1);
+
+    /* genuine errors: one attempt, io, not the replacement message */
+    TEST_ASSERT_EQ_I(flt_sh("printf x > " LCK "/file"), 0);
+    ray_parted_test_lock_churn(INT64_MAX, 0);   /* armed: never reached */
+    r = append_eval("(.db.parted.append X 't 2024.01.15 (table [v] (list [1])))");
+    attempts = ray_parted_test_lock_attempts();
+    ray_parted_test_lock_churn(0, 0);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "io");
+    TEST_ASSERT_TRUE(ray_err_msg(r) && !strstr(ray_err_msg(r), "replaced"));
+    ray_error_free(r);
+    TEST_ASSERT_EQ_I(attempts, 1);
+    TEST_ASSERT_EQ_I(flt_sh("[ \\\"$(cat " LCK "/file)\\\" = x ]"), 0);
+    /* the lock path a directory: open fails EISDIR; the root's data kept */
+    TEST_ASSERT_EQ_I(flt_sh("rm -f " LCK "/r/.parted.lock && mkdir " LCK "/r/.parted.lock"), 0);
+    r = append_eval("(.db.parted.append R 't 2024.01.16 (table [v] (list [5])))");
+    attempts = ray_parted_test_lock_attempts();
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "io");
+    TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), "cannot lock the root") &&
+                     !strstr(ray_err_msg(r), "replaced"));
+    ray_error_free(r);
+    TEST_ASSERT_EQ_I(attempts, 1);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 't))"), 4);
+    TEST_ASSERT_EQ_I(flt_sh("[ -d " LCK "/r/.parted.lock ]"), 0);
+    PASS();
+}
+#undef LCK
 
 /* Stream a 200000-row I64 column in 70000-row slices; the file carries the
  * zone and loads with it. Values are clustered so no hash is wanted. */
@@ -9632,6 +9727,7 @@ const test_entry_t store_entries[] = {
     { "store/parted_append_keeps_shared_root", test_parted_append_keeps_shared_root, append_setup, parted_append_teardown },
     { "store/parted_append_strict_siblings", test_parted_append_strict_siblings, append_setup, parted_append_teardown },
     { "store/parted_append_root_faults",    test_parted_append_root_faults,    append_setup, parted_append_teardown },
+    { "store/parted_append_lock_churn",     test_parted_append_lock_churn,     append_setup, parted_append_teardown },
     { "store/stream_inline_zone", test_stream_inline_zone, store_setup, store_teardown },
     { "store/zone_acc_sentinel_without_flag", test_zone_acc_sentinel_without_flag, store_setup, store_teardown },
     { "store/stream_sentinel_has_nulls", test_stream_sentinel_publishes_has_nulls, store_setup, store_teardown },

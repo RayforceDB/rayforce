@@ -92,6 +92,13 @@ void      ray_parted_test_fail_list(bool on);
 #define RAY_PA_FAULT_STAGE_SYNC 4u
 #define RAY_PA_FAULT_SYM_STAT   8u
 void      ray_parted_test_fault(unsigned mask);
+/* test hook: the next `replacements` lock attempts of an append find the
+ * root's lock file removed (the root too, when empty) just after taking it,
+ * as a failed first append's cleanup does; wait_ns > 0 bounds the retries in
+ * place of the 60 s default, 0 restores it.  lock_attempts: the attempts the
+ * last append's lock made. */
+void      ray_parted_test_lock_churn(int64_t replacements, int64_t wait_ns);
+int64_t   ray_parted_test_lock_attempts(void);
 
 /* `rows` cells of `type`'s null on the heap: the sentinel ray_vec_set_null
  * writes, HAS_NULLS set; the non-nullable BOOL / U8 read 0; STR cells are
