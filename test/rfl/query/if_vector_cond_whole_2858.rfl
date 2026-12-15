@@ -1,0 +1,47 @@
+;; A keyless select or update whose output holds an `if` with a vector
+;; condition over a whole-column verb, (> (reverse V) 2), answers as the
+;; direct call: the `if` chooses per element of the verb's whole value
+;; (#2858).  Read row by row, the verb saw one cell, or the whole vector
+;; once per row, so the select gave a list of vectors or another order.
+
+(set T (table [n k] (list [1 2 3] [1 1 2])))
+(set E (table [n k] (list (take [1] 0) (take [1] 0))))
+(set V [1 2 3])
+(set RV (reverse V))
+
+;; the issue's two examples, against the direct call and a bound name
+(+ (at T 'n) (if (> (reverse V) 2) (* (reverse V) 3) (+ (reverse V) 1))) -- [10 5 5]
+(at (select {r: (+ n (if (> RV 2) (* RV 3) (+ RV 1))) from: T}) 'r) -- [10 5 5]
+(at (select {r: (+ n (if (> (reverse V) 2) (* (reverse V) 3) (+ (reverse V) 1))) from: T}) 'r) -- [10 5 5]
+(at (update {r: (+ n (if (> (reverse V) 2) (* (reverse V) 3) (+ (reverse V) 1))) from: T}) 'r) -- [10 5 5]
+(at (select {r: (+ n (if (> (reverse n) 2) (* (reverse n) 3) (+ (reverse n) 1))) from: T}) 'r) -- [10 5 5]
+(at (update {r: (+ n (if (> (reverse n) 2) (* (reverse n) 3) (+ (reverse n) 1))) from: T}) 'r) -- [10 5 5]
+(at (select {r: (+ n (if (> (distinct n) 1) 1 0)) from: T}) 'r) -- [1 3 4]
+(at (update {r: (+ n (if (> (distinct n) 1) 1 0)) from: T}) 'r) -- [1 3 4]
+
+;; a where: keeps the rows the select reads
+(at (select {r: (+ n (if (> (reverse n) 2) (* (reverse n) 3) (+ (reverse n) 1))) from: T where: (> n 1)}) 'r) -- [11 6]
+
+;; no rows
+(count (at (select {r: (+ n (if (> (reverse n) 2) (* (reverse n) 3) (+ (reverse n) 1))) from: E}) 'r)) -- 0
+(count (at (update {r: (+ n (if (> (reverse n) 2) (* (reverse n) 3) (+ (reverse n) 1))) from: E}) 'r)) -- 0
+
+;; grouped: per group, in the select and the update alike
+(at (select {r: (+ n (if (> (reverse n) 2) (* (reverse n) 3) (+ (reverse n) 1))) from: T by: k}) 'r) -- (list [4 4] [12])
+(at (update {r: (+ n (if (> (reverse n) 2) (* (reverse n) 3) (+ (reverse n) 1))) from: T by: k}) 'r) -- [4 4 12]
+
+;; beside an aggregate
+(at (select {r: (+ n (if (> (reverse n) 2) 1 0)) s: (sum n) from: T}) 'r) -- [2 2 3]
+(at (select {r: (+ n (if (> (reverse n) 2) 1 0)) s: (sum n) from: T}) 's) -- [6 6 6]
+
+;; an effect in an arm runs as in the direct call: once, in a select
+(set c 0)
+(at (select {r: (+ n (if (> (reverse n) 2) (do (set c (+ c 1)) 1) 0)) from: T}) 'r) -- [2 2 3]
+c -- 1
+
+;; a one-value condition keeps its lazy arms
+(at (select {r: (if (> (count n) 2) 1 (reverse n)) from: T}) 'r) -- [1 1 1]
+(at (update {r: (+ n (if (> (count n) 1) (reverse n) 0)) from: T}) 'r) -- [4 4 4]
+
+;; a verb that is itself the condition keeps its error (#2141)
+(at (try (update {r: (if (distinct n) 1 0) from: T}) (fn [e] e)) 'msg) -- "distinct: argument must be a list, got i64"

@@ -13202,6 +13202,19 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
                     expr_nests_whole_verb_in(es[i], tbl, depth + 1, sc, agg)) return true;
             return false;
         }
+        /* in the query's own expression, an `if` whose condition reads a
+         * whole-column verb below its head, (if (> (reverse n) 2) ..): row
+         * by row the verb sees one cell, or a vector per row, where the
+         * direct call and the planner's `if` choose per element of the
+         * whole vector (#2858).  Only the conditions, each free of
+         * effects: an arm stays lazy, as written; a verb that is itself
+         * the condition, (if (distinct i) ..), keeps the rows' reading
+         * (#2052) */
+        if (!sc && !agg && ray_is_cond_fn((const void*)(uintptr_t)fn->i64)) {
+            for (int64_t i = 1; i + 1 < e->len; i += 2)
+                if (query_expr_effect_free(es[i]) && expr_nests_whole_verb_in(es[i], tbl, 0, sc, agg)) return true;
+            return false;
+        }
         if ((const void*)(uintptr_t)fn->i64 != (const void*)ray_do_fn) return false;
         /* in a body, a `do`'s forms as statements: a `let` in it reaches
          * the forms after it (#2047) */
@@ -67913,6 +67926,22 @@ static bool update_if_reads_row(ray_t* e, ray_t* tbl, int depth) {
     return false;
 }
 
+/* Does `e` hold an `if` whose condition reads a whole-column verb below
+ * its head, (if (> (reverse n) 2) ..)?  Row by row the verb sees one
+ * cell, or a whole vector per row; the direct call and a select choose
+ * per element of the verb's whole value (#2858).  A verb that is itself
+ * the condition, (if (distinct i) ..), keeps the rows' reading (#2052). */
+static bool update_if_cond_whole(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 256) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (e->len >= 3 && select_head_is_builtin(es[0], "if"))
+        for (int64_t i = 1; i < e->len - 1; i += 2)
+            if (expr_nests_whole_verb(es[i], tbl, 0)) return true;
+    for (int64_t i = 0; i < e->len; i++)
+        if (update_if_cond_whole(es[i], tbl, depth + 1)) return true;
+    return false;
+}
+
 /* `expr`, the whole output of an update without by: that the evaluator
  * reads, with its argument spread over the rows (update_spread_fn) when it
  * is an aggregate of an `if` with an effect (#2144): the if's one value
@@ -68410,6 +68439,8 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
          * column, as written alone: the if then chooses per row over its
          * arms' whole values (query_eval_rowwise_if), as in a select (#2118) */
         if (per_row && query_count_running(expr, sub, false, 0) > 0) per_row = 0;
+        /* so does a whole-column verb in an if's condition (#2858) */
+        if (per_row && update_if_cond_whole(expr, sub, 0) && rw_pure(expr, sub, 0)) per_row = 0;
         /* str-join of a column in an arm joins the rows, as in a select;
          * row by row it joined each row's own cell (#2168) */
         if (per_row && nrows > 0 && RAY_UNLIKELY(update_helper_or_str_join(expr)) &&
