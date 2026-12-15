@@ -140,7 +140,33 @@ The directory names decide the key type and the partition order. `YYYY.MM.DD` na
 (select {from: trades where: (== date 2024.01.15)})
 ```
 
-Errors: `domain` (arity != 2, `tbl_name` invalid, or the root empty or over 1023 bytes), `type` (root not a string or name not a sym), `name` (sym ID unknown).
+### Partitions with different columns
+
+The first partition in key order (the earliest date or the smallest number, as described above, not the one written first) defines the table's schema: its column names, their order and their types. Columns are matched by position, not by name. Each later partition is checked against it when the table is mounted:
+
+- A later partition whose columns are a **prefix** of the first partition's (the same names and types, in the same order, with columns missing only from the end) is accepted. Its missing trailing columns read as nulls for its rows (`false` / `0` for `BOOL` and `U8`). See [Partitions without a column (ragged tables)](../storage/index.md#partitions-without-a-column-ragged-tables).
+- A later partition with **more** columns than the first one is refused, even when it is the newest. A column added to newer partitions only is not visible as a widening of the table. Mounting fails.
+- A later partition whose column at some position has a **different name or type** is refused. That covers a renamed or retyped column, columns in another order, and a missing column that is not at the end: the columns after the gap move to earlier positions and no longer match.
+- `SYM` columns are compared by type only. Partitions written at different dictionary sizes may store different index widths.
+
+A refusal is a `corrupt` error that names the partition directory, for example `parted <root>: partition 2024.01.16/t has 4 columns, expected at most 3 (from 2024.01.15)` or `parted <root>: partition 2024.01.17/t column 1 ('qty') does not match partition 2024.01.15 (name/type mismatch)`. Nothing is mounted. A first partition with no columns is also `corrupt`.
+
+```lisp
+(set root "/tmp/rayforce-parted-ragged")
+(set symfile (format "%/.sym" root))
+(.db.splayed.set (format "%/2024.01.15/t" root)
+                 (table ['sym 'price 'qty] (list ['AAPL] [150.5] [100])) symfile)
+;; A prefix of the first partition's columns: accepted, qty reads as 0Nl here
+(.db.splayed.set (format "%/2024.01.16/t" root)
+                 (table ['sym 'price] (list ['MSFT] [410.0])) symfile)
+(.db.parted.get root 't)
+;; A missing middle column (sym qty): refused with corrupt
+(.db.splayed.set (format "%/2024.01.17/t" root)
+                 (table ['sym 'qty] (list ['IBM] [10])) symfile)
+(try (.db.parted.get root 't) (fn [e] e))
+```
+
+Errors: `domain` (arity != 2, `tbl_name` invalid, or the root empty or over 1023 bytes), `type` (root not a string or name not a sym), `name` (sym ID unknown), `corrupt` (a digit-only partition name that does not fit `int64`, or a partition whose columns do not match the first partition's, see [Partitions with different columns](#partitions-with-different-columns)).
 
 ### Pruning by partition statistics
 
