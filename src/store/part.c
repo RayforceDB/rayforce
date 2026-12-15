@@ -1180,9 +1180,36 @@ fail_dirs:
  * a `.d` schema) of ONE partition directory `pdir`, as a sorted array of
  * malloc'd names.  Caller frees each name and the array.  Returns RAY_OK
  * (count may be 0), RAY_ERR_IO if pdir can't be opened, or RAY_ERR_OOM.
- * A table whose path does not fit is skipped, unless `strict`: then it is
- * RAY_ERR_RANGE, for a caller (an append) that must see every sibling.
+ * An entry that is not a readable table is skipped, unless `strict`, for a
+ * caller (an append) that must see every sibling: then only an entry that is
+ * not a directory, or a directory with neither a manifest nor a schema (see
+ * ray_splay_probe_schema), is skipped; a path that does not fit is
+ * RAY_ERR_RANGE, and an entry it cannot classify, or a failed listing, is
+ * that error.
  * -------------------------------------------------------------------------- */
+static _Atomic bool g_fail_list;   /* test hook: ray_parted_test_fail_list */
+
+void ray_parted_test_fail_list(bool on) { atomic_store(&g_fail_list, on); }
+
+/* strict: is pdir's entry `tdir` a table?  RAY_OK with *has, or the error */
+static ray_err_t strict_table_entry(const char* tdir, bool* has) {
+    *has = false;
+    struct stat st;
+    if (stat(tdir, &st) != 0) {
+        int e = errno;
+#ifndef RAY_OS_WINDOWS
+        struct stat lst;
+        /* removed since it was listed: gone, not unreadable */
+        if (e == ENOENT && lstat(tdir, &lst) != 0 && errno == ENOENT) return RAY_OK;
+#else
+        if (e == ENOENT) return RAY_OK;
+#endif
+        return RAY_ERR_IO;                     /* e.g. a dangling link */
+    }
+    if (!S_ISDIR(st.st_mode)) return RAY_OK;  /* a file: not a table */
+    return ray_splay_probe_schema(tdir, has);
+}
+
 static ray_err_t collect_table_dirs(const char* pdir, char*** out_names,
                                     int64_t* out_count, bool strict) {
     *out_names = NULL;
@@ -1194,7 +1221,14 @@ static ray_err_t collect_table_dirs(const char* pdir, char*** out_names,
     int64_t count = 0, cap = 0;
     ray_err_t oom = RAY_OK;
     struct dirent* ent;
-    while ((ent = readdir(d)) != NULL) {
+    for (;;) {
+        errno = 0;
+        ent = readdir(d);
+        if (strict && ent && atomic_load(&g_fail_list)) { ent = NULL; errno = EIO; }
+        if (!ent) {
+            if (strict && errno != 0) oom = RAY_ERR_IO;   /* a listing cut short */
+            break;
+        }
         if (ent->d_name[0] == '.') continue;   /* ".", "..", and the ".sym" dotfile */
         char tdir[1024];
         int dn = snprintf(tdir, sizeof(tdir), "%s/%s", pdir, ent->d_name);
@@ -1202,7 +1236,14 @@ static ray_err_t collect_table_dirs(const char* pdir, char*** out_names,
             if (strict) { oom = RAY_ERR_RANGE; break; }
             continue;
         }
-        if (!ray_splay_has_schema(tdir)) continue; /* not a table */
+        if (strict) {
+            bool has;
+            ray_err_t pe = strict_table_entry(tdir, &has);
+            if (pe != RAY_OK) { oom = pe; break; }
+            if (!has) continue;
+        } else if (!ray_splay_has_schema(tdir)) {
+            continue; /* not a table */
+        }
         if (count >= cap) {
             int64_t ncap = cap == 0 ? 16 : cap * 2;
             char** tmp = (char**)ray_realloc_raw(names, (size_t)ncap * sizeof(char*));

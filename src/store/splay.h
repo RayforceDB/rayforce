@@ -82,6 +82,12 @@ ray_err_t ray_splay_write_table_ctx(ray_t* tbl, ray_splay_write_t* write,
 ray_err_t ray_splay_resolve_dir(const char* dir, char* out, size_t out_sz);
 /* Does dir hold a published table (a schema in its selected generation)? */
 bool ray_splay_has_schema(const char* dir);
+/* The same question for a caller that must tell a missing table from one it
+ * cannot read: RAY_OK with *has set, false only for a directory with neither
+ * a .current manifest nor a .d schema.  Anything else (an unreadable or
+ * broken manifest, one naming a generation without a schema, a schema that
+ * stat cannot read or that is not a file) is an error, *has false. */
+ray_err_t ray_splay_probe_schema(const char* dir, bool* has);
 
 /* Removes the directory tree `path`, best effort: a link is removed, never
  * what it points to.  Whether it went is the caller's to check. */
