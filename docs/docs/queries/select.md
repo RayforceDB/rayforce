@@ -70,6 +70,13 @@ every projection after it:
 ;   840 841
 ```
 
+That applies to arithmetic on the alias, as `p2` above shows. Inside an
+aggregate, a same-name source column can win instead: in a select without
+`by:` whose only outputs are `v: (sum v)` and `r: (count v)`, the count reads
+the source column `v`, while with `r: (+ v 1)` instead `r` reads the sum.
+That holds only while no output applies arithmetic to `v`; the next section
+has the example and the exception.
+
 Inside an aggregate, `my.X` can read a dictionary produced by an earlier
 projection. The aggregate sees the member itself, not the global `my.X`
 and not a slice of the member indexed by the group's source rows:
@@ -100,12 +107,23 @@ scalar value, such as `(sum v)`. An earlier output that is not an aggregate,
 such as `k: (+ a 1)`, is not covered and keeps the reading it has in any
 other output.
 
-Known gap: `first` or `last` of a list column gives a vector, but such an
-output is read as one value too. In `(select {a: (first l) r: (count a) from: t})`
-over a list column `l`, `(count a)` is `1` rather than the count of that
-vector, and `(select {a: (first l) r: (first a) from: t})` raises `domain`.
-The rule above does not cover this case, and the reading shown here is not
-the intended one.
+The examples above name the output `my`, which is no source column. When
+the output reuses the name of a source column, as `v: (sum v)` does, a
+second output that aggregates `v` reads the source column, unlike a second
+output of arithmetic on `v`, which reads the sum:
+
+```lisp
+(set t (table [v g] (list [300 100 200 400 500 600] [0 1 2 0 1 2])))
+(at (select {v: (sum v) r: (count v) from: t}) 'r) ; [6]
+(at (select {v: (sum v) r: (first v) from: t}) 'r) ; [300]
+(at (select {v: (sum v) r: (+ v 1) from: t}) 'r)   ; [2101]
+```
+
+The source column wins only while every other output that reads `v` is an
+aggregate. Once any output applies arithmetic to `v`, such as
+`s: (+ v 1)`, written before or after `r: (count v)`, the aggregate no longer
+reads the source column, so its result changes. Do not rely on either
+reading in such a select; give the output a name that is no source column.
 
 Only the plain, unquoted name binds this way:
 
