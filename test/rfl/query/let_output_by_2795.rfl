@@ -1,0 +1,50 @@
+;; #2795: under select by:, a let among a do's forms in a lambda binds its
+;; name for the forms after it: the plain name and the at spelling read the
+;; let, not an earlier output of that name, as without by: and as the dotted
+;; spelling does (#2790).
+(set t (table [v g k] (list [300 100 200 400 500 600] [0 1 2 0 1 2] [0 0 0 1 1 1])))
+(set GD (dict ['X] (list 1000)))
+(at (select {my: (dict ['X] (list 5)) r: ((fn [] (do (let my GD) (at my 'X)))) from: t by: g}) 'r) -- [1000 1000 1000]
+(at (select {my: (dict ['X] (list 5)) r: ((fn [] (do (let my GD) (at my 'X)))) from: t by: g where: (> v 100)}) 'r) -- [1000 1000 1000]
+(at (select {my: (dict ['X] (list 5)) r: ((fn [] (do (let my GD) (at my 'X)))) from: t by: [g k]}) 'r) -- [1000 1000 1000 1000 1000 1000]
+(at (select {my: (dict ['X] (list 5)) r: ((fn [] (do (let my GD) (at my 'X)))) from: t}) 'r) -- [1000 1000 1000 1000 1000 1000]
+(at (select {my: (dict ['X] (list 5)) r: ((fn [] (do (let my GD) (+ 1 (at my 'X))))) from: t by: g}) 'r) -- [1001 1001 1001]
+(at (select {my: (dict ['X] (list 5)) r: ((fn [] (do (let my GD) (do (+ 0 (at my 'X)))))) from: t by: g where: (> v 100)}) 'r) -- [1000 1000 1000]
+(at (select {my: (dict ['X] (list 5)) r: ((fn [] (do (let my GD) (if true (at my 'X) 0)))) from: t by: [g k]}) 'r) -- [1000 1000 1000 1000 1000 1000]
+;; the plain name
+(at (select {my: 5 r: ((fn [] (do (let my 1000) my))) from: t by: g}) 'r) -- [1000 1000 1000]
+(at (select {my: 5 r: ((fn [] (do (let my 1000) (+ 1 my)))) from: t by: [g k]}) 'r) -- [1001 1001 1001 1001 1001 1001]
+;; the let's value reads the output; the name after the let is the let's
+(at (select {my: (dict ['X] (list 5)) r: ((fn [] (do (let a (at my 'X)) (let my GD) (+ a (at my 'X))))) from: t by: g}) 'r) -- [1005 1005 1005]
+(at (select {my: (dict ['X] (list 5)) r: ((fn [] (do (let a (at my 'X)) (let my GD) (+ a (at my 'X))))) from: t}) 'r) -- [1005 1005 1005 1005 1005 1005]
+(at (select {my: (sum v) r: ((fn [] (do (let z my) (let my 1000) (+ z my)))) from: t by: g}) 'r) -- [1700 1600 1800]
+(at (select {my: (sum v) r: ((fn [] (do (let z my) (+ z 1)))) from: t by: g}) 'r) -- [701 601 801]
+;; a let in a nested do binds nothing after it: the output, as without by:
+(at (select {my: (dict ['X] (list 5)) r: ((fn [] (do (do (let my GD)) (at my 'X)))) from: t by: g}) 'r) -- [5 5 5]
+(at (select {my: (dict ['X] (list 5)) r: ((fn [] (do (do (let my GD)) (at my 'X)))) from: t}) 'r) -- [5 5 5 5 5 5]
+;; no let: the output, as before
+(at (select {my: (dict ['X] (list 5)) r: ((fn [] (do (let z GD) (at my 'X)))) from: t by: g}) 'r) -- [5 5 5]
+(set t 0)
+(set GD 0)
+;; an untaken let cannot hide an output in the other arm
+(set t (table [v g] (list [1 2 4] [0 0 1])))
+(at (select {my: 5 r: ((fn [] (do (if false (let my 10) my)))) from: t by: g}) 'r) -- [5 5]
+;; Only a taken let binds the name for the rest of the do.
+(at (select {my: 5 r: ((fn [] (do (if true (let my 10) 0) my))) from: t by: g}) 'r) -- [10 10]
+(at (select {my: 5 r: ((fn [] (do (if false (let my 10) 0) my))) from: t by: g}) 'r) -- [5 5]
+(at (select {my: 5 r: ((fn [] (do (if (> (sum v) 3) (let my (+ my 1)) 0) my))) from: t by: g}) 'r) -- [5 6]
+(at (select {my: (+ 2 3) r: ((fn [flag] (if flag 0 (let my (+ my 2))) my) (== g 1)) from: t by: g}) 'r) -- [7 5]
+(at (select {my: 5 r: ((fn [] (do (if true (do (let my 10)) 0) my))) from: t by: g}) 'r) -- [5 5]
+(at (select {my: (dict ['X] (list 5)) r: ((fn [] (do (if (== g 1) (let my (dict ['X] (list 10))) 0) (at my 'X)))) from: t by: g}) 'r) -- [5 10]
+;; An output that also uses the source rows keeps its row shape.
+(at (select {my: 5 r: ((fn [x] (do (if true (let my 10) 0) (+ my x))) v) from: t by: g}) 'r) -- (list [11 12] [14])
+;; An initializer can read both the preceding group result and this group's rows.
+(at (select {my: (sum v) r: ((fn [] (do (let z (+ my (sum v))) z))) from: t by: g}) 'r) -- [6 8]
+;; An aggregate over a local stays in the lambda. The same name in its
+;; own initializer still refers to the source column.
+(at (select {my: (sum v) r: ((fn [] (do (let v (+ my (sum v))) v))) from: t by: g}) 'r) -- [6 8]
+(at (select {my: (sum v) r: ((fn [] (do (let v [10 20]) (let z (+ my (sum v))) z))) from: t by: g}) 'r) -- [33 34]
+(at (select {my: (sum v) r: ((fn [v] (do (let z (+ my (sum v))) z)) [10 20]) from: t by: g}) 'r) -- [33 34]
+(at (select {my: (sum v) r: ((fn [] (do (let d (dict ['X] (list [1 2]))) (let z (+ my (sum d.X))) z))) from: t by: g}) 'r) -- [6 7]
+(at (select {my: (sum v) r: ((fn [] (do (if false (let z (sum missing)) 0) my))) from: t by: g}) 'r) -- [3 4]
+(set t 0)
