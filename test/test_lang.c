@@ -5348,6 +5348,59 @@ static test_result_t test_eval_in_by_where_runs(void) {
     PASS();
 }
 
+/* A helper's if whose arm not taken raises is written into the keyless
+ * select with the arm taken in every arm once the written if raised
+ * (#2342): the conditions that found that arm are asked once, not again
+ * for the second writing.  Answers, errors and the grouped form (which
+ * asks none) are as before. */
+static test_result_t test_eval_if_twin_probes(void) {
+    ray_t* t = ray_eval_str("(do (set _IT (table [i s k] (list [3 1 4 1] ['p 'q 'p 'q] [1 2 1 2]))) "
+                            "(set _Id (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 3))) (> (sum i) 5) 7 0))) "
+                            "(set _In (fn [i s] (if (> (sum i) 50) (+ (sum i) (sum (til 3))) (> (sum i) 5) 7 0))) "
+                            "(set _Iv (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 3))) (> (sum i) 5) [7 8] 0))) "
+                            "(set _If (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 3))) (> (sum i) 5) 7.5 0))) 0)");
+    TEST_ASSERT_FMT(t && !RAY_IS_ERR(t), "setup");
+    ray_release(t);
+    /* `q`: the select, `col` its output read, `want` that output, or `err`
+     * the select's error; `probes`: the conditions asked */
+    static const struct { const char* q; const char* col; const char* want; const char* err; int64_t probes; } cases[] = {
+        { "(select {r: (_Id i s) from: _IT})", "r", "[7]", NULL, 2 },
+        { "(select {r: (_Id i s) from: _IT where: (> i 1)})", "r", "[7]", NULL, 2 },
+        { "(select {r: (_Id i s) from: _IT where: (> i 100)})", "r", "[0]", NULL, 2 },
+        { "(select {r: (+ 1 (_Id i s)) from: _IT})", "r", "[8]", NULL, 2 },
+        { "(select {r: (_Id i s) total: (sum i) from: _IT})", "r", "[7]", NULL, 2 },
+        { "(select {r: (_Id i s) total: (sum i) from: _IT})", "total", "[9]", NULL, 2 },
+        { "(select {r: (_If i s) from: _IT})", "r", "[7.5]", NULL, 2 },
+        { "(select {r: (_In i s) from: _IT})", "r", "[7]", NULL, 2 },
+        { "(select {r: (_Iv i s) from: _IT})", "r", "[7 8]", NULL, 2 },
+        { "(select {r: (_Id i s) from: _IT by: k})", "r", "[7 0]", NULL, 0 },
+        { "(select {r: (_Id i s) a: (if (> (sum i) 5) (distinct [7 7 3]) i) b: i from: _IT})", NULL, NULL, "length", 2 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char q[512];
+        if (cases[i].err) snprintf(q, sizeof q, "%s", cases[i].q);
+        else snprintf(q, sizeof q, "(identical (at %s '%s) %s)", cases[i].q, cases[i].col, cases[i].want);
+        int64_t p0 = ray_if_twin_probes_for_test;
+        ray_t* r = ray_eval_str(q);
+        int64_t probes = ray_if_twin_probes_for_test - p0;
+        TEST_ASSERT_FMT(r != NULL, "%s: no value", q);
+        if (cases[i].err) {
+            bool ok = RAY_IS_ERR(r) && strcmp(ray_err_code(r), cases[i].err) == 0;
+            if (RAY_IS_ERR(r)) { ray_error_free(r); ray_error_clear(); } else ray_release(r);
+            TEST_ASSERT_FMT(ok, "%s: not %s", q, cases[i].err);
+        } else {
+            bool ok = !RAY_IS_ERR(r) && r->type == -RAY_BOOL && r->b8;
+            if (RAY_IS_ERR(r)) { ray_error_free(r); ray_error_clear(); } else ray_release(r);
+            TEST_ASSERT_FMT(ok, "%s: not %s", q, cases[i].want);
+        }
+        TEST_ASSERT_FMT(probes == cases[i].probes, "%s: %lld conditions asked, not %lld",
+                        q, (long long)probes, (long long)cases[i].probes);
+    }
+    ray_t* drop = ray_eval_str("(do (set _IT 0) (set _Id 0) (set _In 0) (set _Iv 0) (set _If 0))");
+    if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
+    PASS();
+}
+
 /* A select by: the refold check refuses goes on with each and/or operand
  * no group may reach deferred (#2235): a cancel after the refusal is the
  * cancel, not the refusal it otherwise gives way to. */
@@ -19814,6 +19867,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/empty_vector_builtin_type_sweep", test_eval_empty_vector_builtin_type_sweep, lang_setup, lang_teardown },
     { "lang/eval/empty_update_builtin_sweep", test_eval_empty_update_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/in_by_where_runs", test_eval_in_by_where_runs, lang_setup, lang_teardown },
+    { "lang/eval/if_twin_probes", test_eval_if_twin_probes, lang_setup, lang_teardown },
     { "lang/eval/refold_deferred_cancel", test_eval_refold_deferred_cancel, lang_setup, lang_teardown },
     { "lang/eval/empty_count_delete_builtin_sweep", test_eval_empty_count_delete_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_i64", test_eval_select_where_in_i64, lang_setup, lang_teardown },
