@@ -49,7 +49,14 @@ typedef struct {
     int64_t  result_rows;   /* rows in the result (atom => 1)                */
     double   memory_kib;    /* net system-allocation delta over the query    */
     double   parallelism;   /* qstats busy_ns / wall                         */
-    int32_t  workers;       /* qstats distinct workers                       */
+    /* Receive timing (#2810), written for every row so a reused slot never
+     * keeps an older request's: arrived_ns is when the kernel received the
+     * request's final byte (RAY_TIMESTAMP units), 0 when not known (receive
+     * timing off, not a timed TCP request, no or unusable kernel stamp);
+     * queued_ns is from then to the server taking the request up. */
+    int64_t  arrived_ns;
+    int64_t  queued_ns;
+    int32_t  workers;      /* qstats distinct workers                       */
     uint16_t query_len;
     uint8_t  status_len;
     char     query[RAY_QLOG_QUERY_MAX];
@@ -80,25 +87,40 @@ static inline void ray_qlog_reset(void) {
     atomic_store_explicit(&g_qlog.logged, 0, memory_order_relaxed);
 }
 
-/* Query logging wraps the same measurement scope used by `.mem.ts`. */
-typedef struct { ray_query_measure_t measure; } ray_qlog_ctx_t;
+/* Query logging wraps the same measurement scope used by `.mem.ts`.
+ * arrived_ns / started_ns: the request's receive timing (#2810), 0 for
+ * none; begin clears them, the IPC server sets them after begin. */
+typedef struct {
+    ray_query_measure_t measure;
+    int64_t arrived_ns;
+    int64_t started_ns;
+} ray_qlog_ctx_t;
 
 static inline void ray_qlog_begin(ray_qlog_ctx_t* c) {
     c->measure = (ray_query_measure_t){0};
+    c->arrived_ns = 0;
+    c->started_ns = 0;
     if (ray_qlog_enabled()) ray_query_measure_begin(&c->measure);
 }
 
 /* Close a query and append its summary row.  No-op when logging was off at
  * begin.  `src` is the query source (truncated to RAY_QLOG_QUERY_MAX); `result`
- * is the final, materialized result (an error object sets a non-ok status). */
+ * is the final, materialized result (an error object sets a non-ok status).
+ * `dropped` is the code of an error the caller freed rather than return (an
+ * `.ipc.on.async` hook's, #1962), NULL for none; it sets the status as
+ * `result` would have. */
 void ray_qlog_end(ray_qlog_ctx_t* c, const char* src, size_t src_len,
-                  ray_t* result);
+                  ray_t* result, const char* dropped);
 
 /* Materialize the ring into a fresh table (oldest row first).  Returns an
  * empty, well-formed table when the ring is empty. */
 /* The kept rows with seq >= from (every kept row for from <= 1), oldest
  * first, as a table; and {next dropped capacity}. */
 ray_t* ray_qlog_table(int64_t from);
+/* The same kept rows with seq >= from, as {seq arrived queued-ms}: each
+ * one's receive timing (#2810), null where it is not known.  A view of its
+ * own, joined to the one above on seq, so that table keeps its columns. */
+ray_t* ray_qlog_timing_table(int64_t from);
 ray_t* ray_qlog_stats(void);
 
 #endif /* RAY_QLOG_H */

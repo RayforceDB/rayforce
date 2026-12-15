@@ -19,6 +19,8 @@ Connect to a Rayforce server (`./rayforce -p <port>`) and exchange messages. A c
 | [`.ipc.handle`](#ipc-handle) | variadic | — | Current connection handle inside any `.ipc.on.*` hook, `-1` outside |
 | [`.ipc.handles`](#ipc-handles) | variadic | — | Every open IPC connection of this process as a table, one row per connection in handle order: the columns of `(.ipc.handle h)` and `opened`, when it was accepted or opened. Allowed under `-U` |
 | [`.ipc.transport`](#ipc-transport) | variadic | restricted | Read or set the transport policy, `'auto`, `'tcp`, `'shm` or `'rdma`: what this process offers as a server and asks for as a client |
+| [`.ipc.rxtime`](#ipc-rxtime) | variadic | restricted | Read or set receive timing (Linux, plain TCP, off by default): inbound requests carry the kernel's receive time of their final byte, read by `.ipc.arrived` and `.sys.querylog.timing`; returns the setting in force |
+| [`.ipc.arrived`](#ipc-arrived) | variadic | — | When the IPC request being served arrived, as a timestamp (the kernel's receive time of its final byte, with `.ipc.rxtime` on); null outside a request or when not known |
 
 ## `.ipc.open` { #ipc-open }
 
@@ -212,6 +214,35 @@ A connection that has already moved keeps its transport when the policy changes.
 (.ipc.transport)         ;; => auto
 (.ipc.transport 'tcp)    ;; => tcp — from now on nothing moves off TCP
 (.ipc.transport 'bogus)  ;; domain error
+```
+
+## `.ipc.rxtime` { #ipc-rxtime }
+
+Signature: `(.ipc.rxtime)` reads whether receive timing is on; `(.ipc.rxtime 1)` turns it on and `(.ipc.rxtime 0)` off. Returns the setting in force, `0` or `1`. Off by default, and back to off in a new runtime.
+
+With it on, the server reads each inbound plain-TCP connection with kernel receive stamps (`SO_TIMESTAMPNS`, read with `recvmsg`), and a request's arrival is the kernel's receive time of the request's **final byte**: the stamp the read that completed the frame reports. It counts the time the request sat in the socket buffer while the server was busy, so `start - arrived` estimates the request's wait after it was fully received, on the server's clock alone, with no network time and no clock sync between client and server. It is not an exact queue latency: the time the earlier bytes took to arrive is not in it. `.ipc.arrived` reads it inside a request (its `.ipc.on.sync` or `.ipc.on.async` hook included), and `.sys.querylog.timing` keeps it with each logged query.
+
+It is an estimate, and it is left out (null) rather than made up:
+
+- Linux only. Elsewhere `(.ipc.rxtime 1)` answers `0`.
+- Inbound plain TCP only: a connection that moved to shared memory or RDMA (`.ipc.transport`), and an outbound connection, have no arrival.
+- The kernel turns stamping on a short while after the first socket asks for it, and a connection starts reading with stamps at its next frame: the first requests after `(.ipc.rxtime 1)` may have no arrival.
+- No arrival when the read carried no stamp or a truncated one, or when the stamp is later than the start (the wall clock stepped back).
+- The stamp is that of the packet holding the final byte; a packet the kernel merged on receive (GRO) carries its first segment's time.
+
+With it off, the server reads every connection exactly as before. Restricted: it changes how the server reads every connection.
+
+```lisp
+(.ipc.rxtime 1)   ;; => 1 (0 where it is not built)
+(.ipc.rxtime)     ;; => 1
+```
+
+## `.ipc.arrived` { #ipc-arrived }
+
+Signature: `(.ipc.arrived)`. When the IPC request being served arrived, as a timestamp: the kernel's receive time of its final byte (see `.ipc.rxtime`). Null outside a request, in an `.ipc.on.open` or `.ipc.on.close` hook (which are no request, even when one runs inside another connection's request, as the close of a connection that request closes does), and when the arrival is not known. Inside a request evaluated while another waits (a nested one), it is the nested request's; the outer request's comes back after it. An `.ipc.on.sync` or `.ipc.on.async` hook calls it to log the request's wait with the request, without a change to the hook's arguments:
+
+```lisp
+(set .ipc.on.sync (fn [m] (do (set waited (- (.time.utc) (.ipc.arrived))) (eval (parse m)))))
 ```
 
 ## Server-side connection hooks

@@ -18454,6 +18454,33 @@ static test_result_t test_col_private_sym_cell(void) {
     PASS();
 }
 
+/* Even a let of the same value changes the binding's origin. */
+static test_result_t test_query_let_origin(void) {
+    TEST_ASSERT_EQ_I(ray_env_push_query_scope(), RAY_OK);
+    ray_t* v = ray_i64(7);
+    int64_t keys[130];
+    for (int i = 0; i < 130; ++i) {
+        char key[24];
+        int n = snprintf(key, sizeof key, "origin%d", i);
+        keys[i] = ray_sym_intern(key, n);
+        TEST_ASSERT_EQ_I(ray_env_set_query_local(keys[i], v), RAY_OK);
+        if (i % 2) TEST_ASSERT_EQ_I(ray_env_let_local_rows(keys[i], v, 1), RAY_OK);
+    }
+    bool ok = true;
+    /* Removal shifts the first overflow binding into the inline mask. */
+    TEST_ASSERT_EQ_I(ray_env_set_local(keys[0], NULL), RAY_OK);
+    ok &= !ray_env_query_let(keys[0]);
+    for (int i = 1; i < 130; ++i) {
+        ok &= ray_env_query_let(keys[i]) == (i % 2 != 0);
+        TEST_ASSERT_EQ_I(ray_env_set_query_local(keys[i], v), RAY_OK);
+        ok &= !ray_env_query_let(keys[i]);
+    }
+    ray_env_pop_scope();
+    ray_release(v);
+    TEST_ASSERT_TRUE(ok);
+    PASS();
+}
+
 /* A closure made while a query binds a private column captures every
  * other local but not that one. */
 static test_result_t test_capture_skips_private(void) {
@@ -19933,6 +19960,7 @@ const test_entry_t lang_entries[] = {
     { "lang/sym_private_range", test_sym_private_range, lang_setup, lang_teardown },
     { "lang/serde_private_schema_id", test_serde_private_schema_id, lang_setup, lang_teardown },
     { "lang/col_private_sym_cell", test_col_private_sym_cell, lang_setup, lang_teardown },
+    { "lang/query_let_origin", test_query_let_origin, lang_setup, lang_teardown },
     { "lang/capture_skips_private", test_capture_skips_private, lang_setup, lang_teardown },
     { "lang/row_arg_any_position", test_row_arg_any_position, lang_setup, lang_teardown },
 #ifdef DEBUG

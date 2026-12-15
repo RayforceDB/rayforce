@@ -33,16 +33,14 @@
 
 #define RAY_IPC_COMPRESS_THRESHOLD 2000
 
-/* Sentinel threshold: no payload length can exceed it, so a link carrying
- * it never compresses.  Compression is a sender-side, per-frame decision
- * signalled by RAY_IPC_FLAG_COMPRESSED, so a link may skip it unilaterally
- * without any negotiation — a peer on any build still reads the frame. */
-#define RAY_IPC_COMPRESS_NEVER ((size_t)-1)
-
-/* "Not specified": the link decides from peer locality
- * (ray_ipc_link_threshold).  Never stored on a connection — resolved to a
- * concrete threshold when the connection is established. */
-#define RAY_IPC_COMPRESS_AUTO  ((size_t)-2)
+/* RAY_IPC_COMPRESS_NEVER and RAY_IPC_COMPRESS_AUTO are public
+ * (include/rayforce.h, #2602).  NEVER is a threshold no payload length can
+ * exceed, so a link carrying it never compresses.  Compression is a
+ * sender-side, per-frame decision signalled by RAY_IPC_FLAG_COMPRESSED, so
+ * a link may skip it unilaterally without any negotiation — a peer on any
+ * build still reads the frame.  AUTO means "not specified": it is never
+ * stored on a connection, but resolved to a concrete threshold from peer
+ * locality (ray_ipc_link_threshold) when the connection is established. */
 
 /* ===== Dead-peer detection (#589) =====
  *
@@ -50,18 +48,9 @@
  * vanishes without closing (suspended host, NAT/firewall that silently
  * drops the flow) is torn down and `.ipc.on.close` fires, instead of the
  * connection hanging forever.  See ray_sock_set_keepalive for how the
- * budget maps onto the socket options.
- *
- *   RAY_IPC_KEEPALIVE_AUTO  keepalive at RAY_IPC_KEEPALIVE_DEFAULT_MS, no
- *                           unacknowledged-data bound
- *   RAY_IPC_KEEPALIVE_OFF   no keepalive
- *   n > 0                   keepalive at budget n ms, plus the
- *                           unacknowledged-data bound (TCP_USER_TIMEOUT) —
- *                           the caller asked for n, so a peer that stops
- *                           reading for n ms counts as dead too. */
-#define RAY_IPC_KEEPALIVE_DEFAULT_MS 60000
-#define RAY_IPC_KEEPALIVE_AUTO       0
-#define RAY_IPC_KEEPALIVE_OFF        (-1)
+ * budget maps onto the socket options.  RAY_IPC_KEEPALIVE_DEFAULT_MS,
+ * RAY_IPC_KEEPALIVE_AUTO, RAY_IPC_KEEPALIVE_OFF and what a budget n > 0
+ * means are public: include/rayforce.h (#2602). */
 
 /* Compression policy for one link: loopback and UNIX-domain peers never
  * compress (no bandwidth to buy with the CPU), everything else keeps the
@@ -118,13 +107,8 @@ size_t ray_ipc_decompress(const uint8_t* src, size_t clen,
 #define RAY_IPC_CAP_ETRACE 0x20
 #define RAY_IPC_CAP_MASK  0xF0
 
-#define RAY_IPC_XPORT_AUTO 0
-#define RAY_IPC_XPORT_TCP  1
-#define RAY_IPC_XPORT_SHM  2
-#define RAY_IPC_XPORT_RDMA 3
-
-int         ray_ipc_xport_policy_get(void);
-bool        ray_ipc_xport_policy_set(int policy);
+/* RAY_IPC_XPORT_AUTO/_TCP/_SHM/_RDMA, ray_ipc_xport_policy_get and
+ * ray_ipc_xport_policy_set are public: include/rayforce.h (#2602). */
 /* The transport policy and the transmit limits back to their defaults
  * (ray_runtime_destroy). */
 void        ray_ipc_settings_reset(void);
@@ -230,23 +214,9 @@ int64_t   ray_ipc_connect_opts(const char* host, uint16_t port,
                            int timeout_ms, size_t compress_threshold,
                            int keepalive_ms);
 
-/* Every option of .ipc.open in one place.  `transport` is a
- * RAY_IPC_XPORT_* policy for this one connection: AUTO takes the
- * process policy. */
-typedef struct {
-    int    timeout_ms;
-    size_t compress_threshold;
-    int    keepalive_ms;
-    int    transport;
-} ray_ipc_open_opts_t;
-
-/* As ray_ipc_connect_opts, with every option.  RAY_IPC_ERR_TRANSPORT (-7)
- * when the connection's transport policy names a transport the link
- * cannot take (the peer refused it, or it is not available here): the
- * connection is then closed rather than silently left on TCP. */
-int64_t   ray_ipc_connect_with(const char* host, uint16_t port,
-                               const char* user, const char* password,
-                               const ray_ipc_open_opts_t* opts);
+/* ray_ipc_open_opts_t (every option of .ipc.open in one place) and
+ * ray_ipc_connect_with, which the two connects above call, are public:
+ * include/rayforce.h (#2602). */
 
 /* Parse .ipc.open's optional second argument: an integer timeout in
  * milliseconds, or a dict with optional `timeout`, `compress` and
@@ -325,6 +295,25 @@ int       ray_ipc_request_kind(void);
  * (.time.sleep) checks it: nobody is left to receive the answer.  An async
  * message has no answer to wait for, so its sender leaving changes nothing. */
 bool      ray_ipc_request_peer_gone(void);
+/* Receive timing (#2810, .ipc.rxtime): off by default.  On, an inbound
+ * plain-TCP connection is read with kernel receive stamps (Linux only) and
+ * each request's arrival is the kernel's receive time of its final byte.
+ * ray_ipc_rxtime_set answers the setting now in force (false where it is
+ * not built).  ray_ipc_request_arrived: the arrival of the request being
+ * served on this thread (RAY_TIMESTAMP units), 0 when unknown or none is;
+ * a nested request's is its own, the outer one's comes back after it. */
+bool      ray_ipc_rxtime_on(void);
+bool      ray_ipc_rxtime_set(bool on);
+int64_t   ray_ipc_request_arrived(void);
+/* Debug builds: make every timed read on the server report no stamp, a
+ * truncated control message, or a stamp an hour ahead (a clock that
+ * stepped back). */
+#define RAY_IPC_RXTIME_FAULT_NONE_SENT 1
+#define RAY_IPC_RXTIME_FAULT_TRUNC     2
+#define RAY_IPC_RXTIME_FAULT_FUTURE    3
+#ifdef DEBUG
+void     ray_ipc_rxtime_fault_for_test(int fault);
+#endif
 /* As ray_ipc_send, bounded: timeout_ms > 0 caps the whole round trip.
  * On expiry the connection is closed (on.close fires) and an `io` error
  * is returned; timeout_ms <= 0 waits indefinitely, like ray_ipc_send. */

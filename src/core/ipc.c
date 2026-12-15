@@ -396,6 +396,16 @@ static void ipc_drop(ray_t* r) {
     ray_release(r);
 }
 
+/* The request being served on this thread: when it arrived and when it was
+ * taken up (RAY_TIMESTAMP units), 0 / 0 for unknown (#2810).  Saved and
+ * restored around every request, so a nested one does not leave its own
+ * behind, and cleared around a connection's open and close hooks, which
+ * are no request: a hook for one connection that runs inside another's
+ * request (an .ipc.close it evaluates, a teardown its nested wait sees)
+ * must not report that request's arrival as its own. */
+static _Thread_local int64_t g_req_arrived_ns;
+static _Thread_local int64_t g_req_started_ns;
+
 /* Call a single-arg hook for lifecycle events (on.open / on.close).
  * Errors are logged and swallowed — a buggy logging hook must never
  * wedge connection teardown.  `poll` is the poll the connection lives
@@ -413,9 +423,13 @@ static void hook_call_lifecycle(ray_poll_t* poll, int idx, int64_t handle) {
         hook_vm_unbind(&hv);
         return;
     }
+    int64_t prev_arrived = g_req_arrived_ns, prev_started = g_req_started_ns;
+    g_req_arrived_ns = g_req_started_ns = 0;
     ipc_ctx_t prev = ipc_ctx_enter(handle, poll);
     ray_t* r = call_fn1(fn, arg);
     ipc_ctx_restore(prev);
+    g_req_arrived_ns = prev_arrived;
+    g_req_started_ns = prev_started;
     if (r && RAY_IS_ERR(r)) {
         const char* name = (idx == IPC_HOOK_OPEN) ? ".ipc.on.open" : ".ipc.on.close";
         fprintf(stderr, "ipc: %s hook raised an error (handle=%lld)\n",
@@ -883,6 +897,8 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
      * summary row per handled query.  No-op when logging is disabled. */
     ray_qlog_ctx_t qc;
     ray_qlog_begin(&qc);
+    qc.arrived_ns = g_req_arrived_ns;
+    qc.started_ns = g_req_started_ns;
     /* --query-mem does not bound a journaled request.  Its frame is in the
      * log before it runs, and replay runs it to its end with no limit, so
      * stopping it live would leave the server in a state that recovery does
@@ -913,6 +929,9 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
     }
 
     ray_t* result = NULL;
+    /* The code of an async hook's error, kept for the log after the error
+     * is freed: ray_err_code answers a copy that outlives it (#1962). */
+    const char* dropped_code = NULL;
     bool prev_auto_journal_eval = ray_ipc_set_auto_journal_eval(auto_journaled ? true : g_auto_journal_eval);
     if (msg && !RAY_IS_ERR(msg)) {
         ray_ipc_mark_request_args(msg);
@@ -937,6 +956,8 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
             if (result && RAY_IS_ERR(result) &&
                 hdr->msgtype == RAY_IPC_MSG_ASYNC) {
                 fprintf(stderr, "ipc: .ipc.on.async hook raised an error\n");
+                dropped_code = ray_err_code(result);
+                if (!dropped_code) dropped_code = "error";
                 ray_error_free(result);   /* an error object is not reference counted */
                 result = NULL;
             }
@@ -1015,7 +1036,7 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
         ray_err_set_trace(result, ray_error_reply_trace(req_source, reply_trace.restricted));
     if (req_source) ray_release(req_source);
 
-    ray_qlog_end(&qc, qsrc, qsrc_len, result);
+    ray_qlog_end(&qc, qsrc, qsrc_len, result, dropped_code);
     if (__VM) {
         ray_raise_clear();
         __VM->raise_val = saved_raise;
@@ -1141,6 +1162,11 @@ typedef struct {
     size_t           compress_threshold;
     bool             auth_required;  /* server has -u/-U */
     bool             restricted;     /* server has -U */
+    /* The accepting listener's own password and role while the login is
+     * pending (a reference, released once it is decided), or NULL for the
+     * poll's; `auth_refuse` when that listener fails closed. */
+    ray_poll_auth_t* auth;
+    bool             auth_refuse;
     /* Sync round-trip state: while a ray_ipc_send waits on this conn it
      * pumps the rx machinery itself; a RESP frame is deposited here
      * instead of being evaluated.  Interleaved ASYNC/SYNC frames still
@@ -1176,6 +1202,10 @@ typedef struct {
     /* When the connection was accepted or opened (RAY_TIMESTAMP units), for
      * (.ipc.handles). */
     int64_t          opened_ns;
+    /* Receive timing (#2810): the thread's timed-receive count when this
+     * connection's current header was complete.  A payload whose last read
+     * moved it on was read by a timed receive. */
+    uint64_t         rx_stamp_gen;
 } ray_ipc_conn_data_t;
 
 /* Send `result` as the reply on `sel`.  An error goes with the frames hung
@@ -1197,6 +1227,8 @@ static void rdma_pending_forget(ray_ipc_conn_data_t* cd);
 /* ===== Transport policy ===== */
 
 static int g_xport_policy = RAY_IPC_XPORT_AUTO;
+/* Receive timing (.ipc.rxtime, #2810): see ipc_recv_ts_fn below. */
+static _Atomic(uint8_t) g_rxtime_on;
 
 int ray_ipc_xport_policy_get(void) { return g_xport_policy; }
 
@@ -1205,6 +1237,7 @@ void ray_ipc_settings_reset(void)
     g_tx_limit_bytes  = RAY_IPC_TX_DEFAULT_BYTES;
     g_tx_limit_frames = 0;
     g_xport_policy    = RAY_IPC_XPORT_AUTO;
+    atomic_store_explicit(&g_rxtime_on, 0u, memory_order_relaxed);
 }
 
 bool ray_ipc_xport_policy_set(int policy)
@@ -1298,6 +1331,132 @@ static int    conn_tx_drain_blocking(ray_poll_t* poll, ray_selector_t* sel,
 /* Wrappers matching ray_io_fn signature for socket recv */
 static int64_t ipc_recv_fn(int64_t fd, uint8_t* buf, int64_t len) {
     return ray_sock_recv((ray_sock_t)fd, buf, (size_t)len);
+}
+
+/* ===== Receive timing (#2810) =====
+ *
+ * Opt in (.ipc.rxtime, off by default): an inbound plain-TCP connection
+ * has SO_TIMESTAMPNS set and is read with recvmsg instead of recv, and a
+ * request's arrival is the kernel's receive time of the skb that held its
+ * final byte, as the read that completed the frame reports it.  The rx
+ * pump reads a frame exactly to its end and calls the reader right after
+ * the read that completed it, so the thread's last timed read before
+ * ipc_read_payload is that read.  It is an estimate: a segment merged by
+ * GRO carries its first packet's time, and the bytes before the final one
+ * may have come earlier.
+ *
+ * No arrival is recorded (rather than one made up) when receive timing is
+ * off or not built (anything but Linux), the connection is not plain TCP
+ * (an upgraded transport, an outbound connection), the payload was not
+ * read by a timed read, the kernel attached no stamp or a truncated one,
+ * or the stamp is later than the start (the wall clock stepped back).
+ *
+ * The default path is untouched: with timing off a connection keeps
+ * ipc_recv_fn, and ipc_read_header switches a connection between the two
+ * receive functions as the setting changes, once per frame. */
+#ifdef DEBUG
+static _Atomic(int) g_rxtime_fault;   /* RAY_IPC_RXTIME_FAULT_*, for tests */
+#endif
+/* The thread's last timed read: its fd, the stamp (0: none) and a count
+ * of timed reads, so a stamp is only ever the read's that made it. */
+#if defined(__linux__)
+static _Thread_local struct { int64_t fd; int64_t ts; uint64_t gen; } g_rx_stamp;
+#endif
+
+bool ray_ipc_rxtime_on(void) {
+    return atomic_load_explicit(&g_rxtime_on, memory_order_relaxed) != 0;
+}
+
+bool ray_ipc_rxtime_set(bool on) {
+#if defined(__linux__)
+    atomic_store_explicit(&g_rxtime_on, on ? 1u : 0u, memory_order_relaxed);
+#else
+    (void)on;
+#endif
+    return ray_ipc_rxtime_on();
+}
+
+int64_t ray_ipc_request_arrived(void) { return g_req_arrived_ns; }
+
+#ifdef DEBUG
+void ray_ipc_rxtime_fault_for_test(int fault) { atomic_store(&g_rxtime_fault, fault); }
+#endif
+
+#if defined(__linux__)
+static int64_t ipc_recv_ts_fn(int64_t fd, uint8_t* buf, int64_t len) {
+    struct iovec iov = { .iov_base = buf, .iov_len = (size_t)len };
+    union { char b[CMSG_SPACE(sizeof(struct timespec))]; struct cmsghdr a; } ctl;
+    for (;;) {
+        struct msghdr mh;
+        memset(&mh, 0, sizeof mh);
+        mh.msg_iov = &iov;
+        mh.msg_iovlen = 1;
+        mh.msg_control = ctl.b;
+        mh.msg_controllen = sizeof ctl.b;
+        ssize_t n = recvmsg((int)fd, &mh, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return 0;   /* peer closed */
+        int64_t ts = 0;
+        int fault = 0;
+#ifdef DEBUG
+        fault = atomic_load(&g_rxtime_fault);
+        if (fault == RAY_IPC_RXTIME_FAULT_TRUNC) mh.msg_flags |= MSG_CTRUNC;
+#endif
+        if (!(mh.msg_flags & MSG_CTRUNC) && fault != RAY_IPC_RXTIME_FAULT_NONE_SENT) {
+            for (struct cmsghdr* c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c)) {
+                if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_TIMESTAMPNS ||
+                    c->cmsg_len != CMSG_LEN(sizeof(struct timespec)))
+                    continue;
+                struct timespec t;
+                memcpy(&t, CMSG_DATA(c), sizeof t);
+                if (t.tv_sec > 946684800)   /* after 2000.01.01, so a timestamp */
+                    ts = ((int64_t)t.tv_sec - 946684800) * 1000000000LL + t.tv_nsec;
+            }
+        }
+        if (ts && fault == RAY_IPC_RXTIME_FAULT_FUTURE) ts += 3600LL * 1000000000LL;
+        g_rx_stamp.fd  = fd;
+        g_rx_stamp.ts  = ts;
+        g_rx_stamp.gen++;
+        return (int64_t)n;
+    }
+}
+#endif
+
+/* Once per inbound frame, as its header is complete: read the connection
+ * with the receive function the setting asks for, and note where the timed
+ * reads stood. */
+static void ipc_rxtime_track(ray_selector_t* sel, ray_ipc_conn_data_t* cd) {
+#if defined(__linux__)
+    bool on = ray_ipc_rxtime_on();
+    if (on && sel->rx.recv_fn == ipc_recv_fn && !sel->xport && cd->listener_id >= 0) {
+        int one = 1;
+        if (setsockopt((int)sel->fd, SOL_SOCKET, SO_TIMESTAMPNS, &one, sizeof one) == 0)
+            sel->rx.recv_fn = ipc_recv_ts_fn;
+    } else if (!on && sel->rx.recv_fn == ipc_recv_ts_fn) {
+        int zero = 0;
+        (void)setsockopt((int)sel->fd, SOL_SOCKET, SO_TIMESTAMPNS, &zero, sizeof zero);
+        sel->rx.recv_fn = ipc_recv_fn;
+    }
+    cd->rx_stamp_gen = g_rx_stamp.gen;
+#else
+    (void)sel; (void)cd;
+#endif
+}
+
+/* The arrival of the payload ipc_read_payload has just been handed: the
+ * stamp of the timed read that completed it, or 0. */
+static int64_t ipc_rxtime_arrived(const ray_selector_t* sel, const ray_ipc_conn_data_t* cd) {
+#if defined(__linux__)
+    if (sel->rx.recv_fn != ipc_recv_ts_fn || (sel->xport && !sel->rx_on_sock)) return 0;
+    if (g_rx_stamp.fd != sel->fd || g_rx_stamp.gen == cd->rx_stamp_gen) return 0;
+    return g_rx_stamp.ts;
+#else
+    (void)sel; (void)cd;
+    return 0;
+#endif
 }
 
 static int64_t ipc_send_fn(int64_t fd, uint8_t* buf, int64_t len)
@@ -1641,8 +1800,20 @@ static ray_t* ipc_accept(ray_poll_t* poll, ray_selector_t* sel)
     cd->phase = RAY_IPC_PHASE_HANDSHAKE;
     cd->listener_id = sel->id;
     cd->opened_ns = ray_timestamp_now_ns();
-    cd->auth_required = ray_poll_auth_required(poll);
-    cd->restricted    = poll->restricted;
+    /* The accepting listener's own setting, if it has one, else the poll's
+     * (ray_poll_listener_auth_set): read now, so a later setting applies to
+     * later connections only. */
+    cd->auth = ray_poll_auth_for_accept(sel, &cd->auth_refuse);
+    if (cd->auth_refuse) {
+        cd->auth_required = true;
+        cd->restricted    = true;
+    } else if (cd->auth) {
+        cd->auth_required = ray_poll_auth_obj_required(cd->auth);
+        cd->restricted    = cd->auth->restricted;
+    } else {
+        cd->auth_required = ray_poll_auth_required(poll);
+        cd->restricted    = poll->restricted;
+    }
     cd->compress_threshold = ray_ipc_link_threshold(new_fd);
 
     ray_poll_reg_t reg = {0};
@@ -1657,6 +1828,7 @@ static ray_t* ipc_accept(ray_poll_t* poll, ray_selector_t* sel)
     int64_t id = ray_poll_register(poll, &reg);
     if (id < 0) {
         ray_sock_close(new_fd);
+        ray_poll_auth_release(cd->auth);
         ray_sys_free(cd);
         return NULL;
     }
@@ -1709,6 +1881,8 @@ static ray_t* ipc_read_handshake(ray_poll_t* poll, ray_selector_t* sel)
         return NULL;
     }
 
+    ray_poll_auth_release(cd->auth);    /* no login: the setting is done with */
+    cd->auth = NULL;
     cd->phase = RAY_IPC_PHASE_HEADER;
     sel->rx.read_fn = ipc_read_header;
     ray_poll_rx_request(poll, sel, sizeof(ray_ipc_header_t));
@@ -1747,7 +1921,14 @@ static ray_t* ipc_read_creds(ray_poll_t* poll, ray_selector_t* sel)
 
     ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
 
-    bool ok = ray_poll_auth_check(poll, sel->rx.buf->data + 1, cred_len);
+    /* Against what was in force when the listener accepted it: the
+     * listener's own setting, or the poll's. */
+    const uint8_t* creds = sel->rx.buf->data + 1;
+    bool ok = cd->auth_refuse ? false
+            : cd->auth        ? ray_poll_auth_obj_check(cd->auth, creds, cred_len)
+            :                   ray_poll_auth_check(poll, creds, cred_len);
+    ray_poll_auth_release(cd->auth);    /* the login is decided */
+    cd->auth = NULL;
 
     /* Secondary user-defined check via `.ipc.on.auth`.  Only consulted
      * when the constant-time secret compare already passed — this hook
@@ -1801,6 +1982,7 @@ static ray_t* ipc_read_header(ray_poll_t* poll, ray_selector_t* sel)
         return NULL;
     }
 
+    ipc_rxtime_track(sel, cd);
     cd->phase = RAY_IPC_PHASE_PAYLOAD;
     sel->rx.read_fn = ipc_read_payload;
     ray_poll_rx_request(poll, sel, cd->hdr.size);
@@ -1826,6 +2008,8 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
     ray_poll_buf_t*  payload = sel->rx.buf;
     int64_t          id      = sel->id;
     const uint64_t   serial  = sel->serial;
+    /* Taken before anything else reads: the stamp is the last timed read's. */
+    int64_t          arrived = ipc_rxtime_arrived(sel, cd);
     sel->rx.buf = NULL;
     cd->phase = RAY_IPC_PHASE_HEADER;
     sel->rx.read_fn = ipc_read_header;
@@ -1892,6 +2076,14 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
      * visible when its caller resumes. */
     ipc_ctx_t prev = ipc_ctx_enter(id, poll);
 
+    /* This request's receive timing (#2810), for .ipc.arrived and the query
+     * log; the enclosing request's comes back after it. */
+    int64_t prev_arrived = g_req_arrived_ns, prev_started = g_req_started_ns;
+    int64_t started = arrived > 0 ? ray_timestamp_now_ns() : 0;
+    if (arrived > started) arrived = started = 0;   /* the clock stepped back */
+    g_req_arrived_ns = arrived;
+    g_req_started_ns = started;
+
     /* If THIS client already requested cancel (an OOB byte is pending on its
      * socket) — e.g. it Ctrl-C'd while its request waited behind another
      * client's running query — honor it now: return cancel without running,
@@ -1918,6 +2110,8 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
         if (ipc_request_leave(&rc)) taken = 1;
     }
 
+    g_req_arrived_ns = prev_arrived;
+    g_req_started_ns = prev_started;
     ipc_ctx_restore(prev);
     ray_eval_restrict_leave(&prev_restricted);
     ray_poll_buf_free(payload);
@@ -2012,6 +2206,8 @@ static void ipc_on_close(ray_poll_t* poll, ray_selector_t* sel)
             cd->switch_xport->ops->destroy(cd->switch_xport);
             cd->switch_xport = NULL;
         }
+        ray_poll_auth_release(cd->auth);   /* closed with its login pending */
+        cd->auth = NULL;
 #ifdef RAY_IPC_XPORT
         shm_offers_drop_conn(poll, sel->id, sel->serial);
 #endif
@@ -3046,6 +3242,14 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
                              const char* user, const char* password,
                              const ray_ipc_open_opts_t* opts)
 {
+    /* Public since #2602: NULL takes the defaults, and a transport that is
+     * none of RAY_IPC_XPORT_* is refused before any socket, not read as a
+     * policy (our_caps and client_upgrade know only those four). */
+    static const ray_ipc_open_opts_t dflt = RAY_IPC_OPEN_OPTS_DEFAULT;
+    if (!opts) opts = &dflt;
+    if (opts->transport < RAY_IPC_XPORT_AUTO || opts->transport > RAY_IPC_XPORT_RDMA)
+        return RAY_IPC_ERR_TRANSPORT;
+
     int    timeout_ms         = opts->timeout_ms;
     size_t compress_threshold = opts->compress_threshold;
     int    keepalive_ms       = opts->keepalive_ms;
@@ -3170,7 +3374,9 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
     cd->phase       = RAY_IPC_PHASE_HEADER;
     cd->listener_id = -1;               /* outbound: on.open never fires, on.close does */
     cd->opened_ns   = ray_timestamp_now_ns();
-    cd->restricted  = poll->restricted; /* -U narrows pushed evals too */
+    /* -U narrows pushed evals too: the poll's role, never a listener's own
+     * (ray_poll_listener_auth_set), which is for what that listener accepts. */
+    cd->restricted  = poll->restricted;
     cd->compress_threshold = (compress_threshold == RAY_IPC_COMPRESS_AUTO)
                            ? ray_ipc_link_threshold(fd)
                            : compress_threshold;

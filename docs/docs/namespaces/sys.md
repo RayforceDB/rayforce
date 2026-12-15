@@ -3,7 +3,7 @@
 Process-level introspection (build, memory, host info) and command-style operations (shell-out, profiler toggle, IPC listener bind, env dump, GC trigger). The dotted `.sys.<name>` builtins are the typed entry points; `.sys.cmd` parses a colon-style command string and dispatches to the same handlers — used by the REPL's `:listen 5000` style commands.
 
 !!! note "Restricted under `-U`"
-    `.sys.exec`, `.sys.cmd`, `.sys.listen`, `.sys.listeners`, `.sys.querylog.enable`, `.sys.join.par.min`, `.sys.profile.enable`, `.sys.profile.reset` and `.sys.trust` are `RAY_FN_RESTRICTED` — they can run arbitrary shell commands, change or read the process's network surface, change server-wide logging, profiling or execution behaviour, or hand restricted callers more rights. The introspection entries (`.sys.args`, `.sys.build`, `.sys.info`, `.sys.mem`, `.sys.prof`, `.sys.profile`, `.sys.querylog`, `.sys.querylog.stats`, `.sys.gc`, `.sys.env`, `.sys.timeit`) are unrestricted.
+    `.sys.exec`, `.sys.cmd`, `.sys.listen`, `.sys.listeners`, `.sys.querylog.enable`, `.sys.join.par.min`, `.sys.profile.enable`, `.sys.profile.reset` and `.sys.trust` are `RAY_FN_RESTRICTED` — they can run arbitrary shell commands, change or read the process's network surface, change server-wide logging, profiling or execution behaviour, or hand restricted callers more rights. The introspection entries (`.sys.args`, `.sys.build`, `.sys.info`, `.sys.mem`, `.sys.prof`, `.sys.profile`, `.sys.querylog`, `.sys.querylog.stats`, `.sys.querylog.timing`, `.sys.gc`, `.sys.env`, `.sys.timeit`) are unrestricted.
 
 ## Reference
 
@@ -19,6 +19,7 @@ Process-level introspection (build, memory, host info) and command-style operati
 | [`.sys.profile.reset`](#sys-profile-reset) | nullary | restricted | Drop the call profiler's rows |
 | [`.sys.querylog`](#sys-querylog) | variadic (0–1) | — | Ambient per-query statistics ring as a table (opt-in via `-Q` / `.sys.querylog.enable`); a `seq` column numbers every logged query from 1, and `(.sys.querylog n)` answers only the rows with `seq >= n` |
 | [`.sys.querylog.stats`](#sys-querylog-stats) | nullary | — | The query-statistics ring's counters: `next` seq, rows `dropped` by the wrap, `capacity` |
+| [`.sys.querylog.timing`](#sys-querylog-timing) | variadic (0–1) | — | Receive timing of the rows `(.sys.querylog from)` answers, as a table keyed by `seq`: `arrived` (timestamp) and `queued-ms` (wait before the server took the request up), null where not known (see `.ipc.rxtime`) |
 | [`.sys.querylog.enable`](#sys-querylog-enable) | variadic | restricted | Toggle query-statistics logging; returns new state |
 | [`.sys.join.par.min`](#sys-join-par-min) | variadic (0–1) | restricted | Read or set the probe-side rows from which a hash join's probe goes parallel; returns the value in effect |
 | [`.sys.gc`](#sys-gc) | variadic (0–1) | — | Trigger GC / heap flush, returns `0`; mode `1` also releases free pages now, best effort |
@@ -337,7 +338,7 @@ logging is enabled with the `-Q` startup flag or `(.sys.querylog.enable 1)`.
 | `memory-kib` | Net process allocation across the query, KiB. |
 | `workers` | Worker threads that ran a task. |
 | `parallelism` | Effective parallelism = worker busy time ÷ wall time. |
-| `status` | `ok`, or the error kind (e.g. `type`, `name`) on failure. |
+| `status` | `ok`, or the error kind (e.g. `type`, `name`, `access`) when the request ended in an error. It records how the request ended, not the errors raised along the way: see [What `status` records](#sys-querylog-status). |
 | `query` | Source text (truncated to 256 chars). |
 
 ```lisp
@@ -372,6 +373,47 @@ and the difference is the number of rows lost.
 (set upto (if (> (count rows) 0) (last (at rows 'seq)) upto))
 ```
 
+### What `status` records { #sys-querylog-status }
+
+A row's `status` is the outcome of the request: the code of the error it
+ended in, or `ok` when it ended in a value. It is not a history of the errors
+raised while the request ran, and the ring has no column that counts them.
+
+- **An error caught by `try` is not recorded.** If `try` inside the request
+  catches an error and the request then returns a value, the row is `ok`.
+  This holds for a refusal too: on a `-U` server, `(try (set x 1) 0)` answers
+  `0` and its row is `ok`, while `(set x 1)` alone fails and its row is
+  `access`.
+- **A request with no async hook** gets the code of the error it ended in,
+  sync or async: an async request has no reply, but its row still says
+  `access` or `type`.
+- **An `.ipc.on.async` hook that raises an error.** The server drops the error
+  (an async request has no reply) and prints
+  `ipc: .ipc.on.async hook raised an error` to stderr, without the request
+  text or the code. The row still gets that error's code, as if the request
+  had run with no hook, and `result-rows` is 0. A hook that catches the error
+  itself, or returns a value, gives an `ok` row.
+- **An `.ipc.on.sync` hook that raises an error** sends it to the client as
+  the reply, and the row gets its code, as with no hook.
+
+Only the code is kept. The error's message and trace go to the client in a
+sync reply and are not in the ring; for a dropped async error they are kept
+nowhere.
+
+```lisp
+;; server: rayforce -p 5000 -U pw -Q 1
+;;         with a boot script holding (set .ipc.on.async (fn [p] (eval (parse p))))
+(set h (.ipc.open "127.0.0.1:5000:u:pw"))
+(set s0 (+ 1 (at (.ipc.send h "(.sys.querylog.stats)") 'next)))
+(.ipc.post h "(set y 2)")   ;; the hook's error is dropped
+(.ipc.post h "(+ 1 1)")
+(.ipc.post h "(+ 1 'a)")
+(.ipc.send h "(set x 1)")   ;; sync: no async hook, error: access
+(.ipc.send h "(+ 2 2)")     ;; => 4
+(at (.ipc.send h (format "(.sys.querylog %)" s0)) 'status)
+;; => [access ok type access ok]
+```
+
 ## `.sys.querylog.stats` { #sys-querylog-stats }
 
 Signature: `(.sys.querylog.stats)`. Returns the ring's counters as a dict:
@@ -381,6 +423,29 @@ overwritten since the process started (logged beyond the capacity); and
 
 ```lisp
 (.sys.querylog.stats)   ;; => {next:4201 dropped:104 capacity:4096}
+```
+
+## `.sys.querylog.timing` { #sys-querylog-timing }
+
+Signature: `(.sys.querylog.timing)` or `(.sys.querylog.timing n)`. The receive
+timing of the rows `(.sys.querylog n)` answers, in the same order, as a table
+keyed by `seq`:
+
+| Column | Type | Meaning |
+|---|---|---|
+| `seq` | i64 | The row's `seq` in `.sys.querylog`. |
+| `arrived` | timestamp | The kernel's receive time of the request's final byte (`.ipc.rxtime`). |
+| `queued-ms` | f64 | From `arrived` to the server taking the request up, before it is journaled and evaluated: its wait in the queue. |
+
+Both are null for a row whose arrival is not known: receive timing was off,
+the request did not come over an inbound plain-TCP connection (a REPL line, a
+connection moved to shared memory or RDMA), or the kernel gave no usable
+stamp (see `.ipc.rxtime`). `.sys.querylog` keeps its columns; join the two on
+`seq` to read them together. Unrestricted, like `.sys.querylog`.
+
+```lisp
+(.ipc.rxtime 1)
+(select {seq: seq queued-ms: queued-ms from: (.sys.querylog.timing) where: (> queued-ms 10.0)})
 ```
 
 ## `.sys.querylog.enable` { #sys-querylog-enable }

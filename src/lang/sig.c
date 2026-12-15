@@ -704,6 +704,10 @@ static const ray_sig_entry_t own_sigs[] = {
     /* docs: ; a frame that would exceed a connection's limit is refused and a multicast subscriber is dropped and closed */
     {".ipc.transport", "(.ipc.transport [<policy: sym, 'auto, 'tcp, 'shm or 'rdma>])",
      "Read or set the transport policy, `'auto`, `'tcp`, `'shm` or `'rdma`: what this process offers as a server and asks for as a client"},
+    {".ipc.rxtime", "(.ipc.rxtime [<on: i64, 0 or 1>])",
+     "Read or set receive timing (Linux, plain TCP, off by default): inbound requests carry the kernel's receive time of their final byte, read by `.ipc.arrived` and `.sys.querylog.timing`; returns the setting in force"},
+    {".ipc.arrived", "(.ipc.arrived)",
+     "When the IPC request being served arrived, as a timestamp (the kernel's receive time of its final byte, with `.ipc.rxtime` on); null outside a request or when not known"},
     {".mc.sub", "(.mc.sub <topic: sym or str> [<filter: null>])",
      "Subscribe the calling connection to a multicast topic (symbol or string); the filter argument must be null. Returns the sequence number the next publication will carry"},
     /* docs: . A non-null filter raises `nyi`. See [Multicast topics](../storage/ipc.md#multicast) */
@@ -746,6 +750,8 @@ static const ray_sig_entry_t own_sigs[] = {
      "Ambient per-query statistics ring as a table (opt-in via `-Q` / `.sys.querylog.enable`); a `seq` column numbers every logged query from 1, and `(.sys.querylog n)` answers only the rows with `seq >= n`"},
     {".sys.querylog.stats", "(.sys.querylog.stats)",
      "The query-statistics ring's counters: `next` seq, rows `dropped` by the wrap, `capacity`"},
+    {".sys.querylog.timing", "(.sys.querylog.timing [<from: i64, a seq>])",
+     "Receive timing of the rows `(.sys.querylog from)` answers, as a table keyed by `seq`: `arrived` (timestamp) and `queued-ms` (wait before the server took the request up), null where not known (see `.ipc.rxtime`)"},
     {".graph.build", "(.graph.build <edges: table> <src: sym> <dst: sym> [<weight: sym>])",
      "Build a graph handle from an edge table"},
     {".graph.pagerank", "(.graph.pagerank <graph: graph handle> [<iterations: int>] [<damping: f64>])",
