@@ -1835,6 +1835,40 @@ static const char* splay_col_reason(const char* m) {
     return m;
 }
 
+/* The .d schema of the generation directory `dir`: an owned string vector,
+ * or the error the loader answers for it.  Reads only the schema file. */
+static ray_t* splay_schema_load(const char* dir, bool trace) {
+    char path[1024];
+    int path_len = snprintf(path, sizeof(path), "%s/.d", dir);
+    if (path_len < 0 || (size_t)path_len >= sizeof(path))
+        return ray_error("range", "splayed %s: .d schema path exceeds %zu-byte buffer", dir, sizeof(path));
+    ray_t* schema = ray_col_load(path);
+    if (!schema || RAY_IS_ERR(schema)) {
+        if (trace)
+            ray_esc_fprintf(stderr, "splayed.get: schema load failed path=%s err=%s\n",
+                    path, schema && RAY_IS_ERR(schema) ? ray_err_code(schema) : "io");
+        /* the directory, then the loader's own reason (#1886) */
+        char codebuf[8];
+        const char* code = schema && RAY_IS_ERR(schema) ? ray_err_code(schema) : "io";
+        snprintf(codebuf, sizeof(codebuf), "%s", code);
+        char why[256];
+        const char* sm = schema && RAY_IS_ERR(schema) ? ray_err_msg(schema) : NULL;
+        snprintf(why, sizeof why, "%s", sm ? splay_col_reason(sm) : "");
+        ray_error_free(schema);
+        char dbuf[RAY_ERR_PATH_MAX + 1];
+        return why[0]
+            ? ray_error(codebuf, "splayed %s: cannot read .d schema: %s", ray_err_path_n(dir, dbuf, 72), why)
+            : ray_error(codebuf, "splayed %s: cannot read .d schema", ray_err_path(dir, dbuf));
+    }
+
+    if (schema->type != RAY_STR) {
+        ray_release(schema);
+        return ray_error("corrupt",
+            "splayed %s: .d is not a string vector (pre-cleanup format?)", dir);
+    }
+    return schema;
+}
+
 static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
                                   bool use_mmap, bool col_syms);
 
@@ -2060,34 +2094,10 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
         ray_esc_fprintf(stderr, "splayed.get: dir=%s mmap=%d\n", dir, use_mmap ? 1 : 0);
 
     /* Load .d schema */
+    ray_t* schema = splay_schema_load(dir, trace);
+    if (!schema || RAY_IS_ERR(schema)) return schema ? schema : ray_error("io", NULL);
     char path[1024];
-    int path_len = snprintf(path, sizeof(path), "%s/.d", dir);
-    if (path_len < 0 || (size_t)path_len >= sizeof(path))
-        return ray_error("range", "splayed %s: .d schema path exceeds %zu-byte buffer", dir, sizeof(path));
-    ray_t* schema = ray_col_load(path);
-    if (!schema || RAY_IS_ERR(schema)) {
-        if (trace)
-            ray_esc_fprintf(stderr, "splayed.get: schema load failed path=%s err=%s\n",
-                    path, schema && RAY_IS_ERR(schema) ? ray_err_code(schema) : "io");
-        /* the directory, then the loader's own reason (#1886) */
-        char codebuf[8];
-        const char* code = schema && RAY_IS_ERR(schema) ? ray_err_code(schema) : "io";
-        snprintf(codebuf, sizeof(codebuf), "%s", code);
-        char why[256];
-        const char* sm = schema && RAY_IS_ERR(schema) ? ray_err_msg(schema) : NULL;
-        snprintf(why, sizeof why, "%s", sm ? splay_col_reason(sm) : "");
-        ray_error_free(schema);
-        char dbuf[RAY_ERR_PATH_MAX + 1];
-        return why[0]
-            ? ray_error(codebuf, "splayed %s: cannot read .d schema: %s", ray_err_path_n(dir, dbuf, 72), why)
-            : ray_error(codebuf, "splayed %s: cannot read .d schema", ray_err_path(dir, dbuf));
-    }
-
-    if (schema->type != RAY_STR) {
-        ray_release(schema);
-        return ray_error("corrupt",
-            "splayed %s: .d is not a string vector (pre-cleanup format?)", dir);
-    }
+    int path_len;
 
     int64_t ncols = schema->len;
 
@@ -2394,6 +2404,44 @@ ray_err_t ray_splay_probe_schema(const char* dir, bool* has) {
          * manifest naming a generation without one is a broken table */
         if (e != ENOENT) return RAY_ERR_IO;
         return active ? RAY_ERR_CORRUPT : RAY_OK;
+    }
+}
+
+/* Is the schema of dir's selected generation readable, as a load reads it?
+ * The .d is read (a string vector, each entry a readable, safe column name);
+ * no column is.  NULL when it is, else the owned error a load would answer.
+ * A publish that replaces the generation meanwhile is read again, as the
+ * loaders do. */
+ray_t* ray_splay_check_schema(const char* dir) {
+    char resolved[1024];
+    int64_t t0 = ray_profile_now_ns();
+    for (int attempt = 1;; attempt++) {
+        resolved[0] = '\0';
+        ray_err_t re = ray_splay_resolve_dir(dir, resolved, sizeof(resolved));
+        if (re != RAY_OK)
+            return ray_error(ray_err_code_str(re), "cannot resolve splayed generation");
+        ray_t* err = splay_schema_load(resolved, false);
+        if (err && !RAY_IS_ERR(err)) {
+            ray_t* schema = err;
+            err = NULL;
+            for (int64_t c = 0; !err && c < schema->len; c++) {
+                size_t nl = 0;
+                const char* nm = ray_str_vec_get(schema, c, &nl);
+                if (!nm)
+                    err = ray_error("corrupt", "splayed %s: unreadable .d entry %lld",
+                                    resolved, (long long)c);
+                else if (!splay_col_name_safe(nm, nl))
+                    err = ray_error("corrupt", "splayed %s: invalid column name in .d entry %lld",
+                                    resolved, (long long)c);
+            }
+            ray_release(schema);
+            if (!err) return NULL;
+        }
+        if (!err) err = ray_error("io", NULL);
+        int why = splay_retry(dir, resolved, attempt, t0);
+        if (why < 0) return splay_retry_error(why, dir, err);
+        if (!why) return err;
+        ray_error_free(err);
     }
 }
 
