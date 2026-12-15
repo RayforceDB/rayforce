@@ -116,6 +116,16 @@ static test_result_t test_public_poll_symbols(void) {
     void        (*exit_fn)(ray_poll_t*, int64_t) = ray_poll_exit;
     void        (*set_fn)(void*) = ray_runtime_set_poll;
     void*       (*get_fn)(void) = ray_runtime_get_poll;
+    /* Per-listener password and role (#2601). */
+    ray_err_t   (*l_set_fn)(ray_poll_t*, int64_t, const char*, bool) = ray_poll_listener_auth_set;
+    bool        (*l_req_fn)(const ray_poll_t*, int64_t) = ray_poll_listener_auth_required;
+    bool        (*l_chk_fn)(const ray_poll_t*, int64_t, const uint8_t*, size_t) = ray_poll_listener_auth_check;
+    bool        (*l_ro_fn)(const ray_poll_t*, int64_t) = ray_poll_listener_restricted;
+    TEST_ASSERT_EQ_I(RAY_POLL_LISTENER_AUTH_API, 1);
+    TEST_ASSERT_NOT_NULL((void*)l_set_fn);
+    TEST_ASSERT_NOT_NULL((void*)l_req_fn);
+    TEST_ASSERT_NOT_NULL((void*)l_chk_fn);
+    TEST_ASSERT_NOT_NULL((void*)l_ro_fn);
 
     TEST_ASSERT_NOT_NULL((void*)create_fn);
     TEST_ASSERT_NOT_NULL((void*)destroy_fn);

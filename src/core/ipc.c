@@ -1141,6 +1141,11 @@ typedef struct {
     size_t           compress_threshold;
     bool             auth_required;  /* server has -u/-U */
     bool             restricted;     /* server has -U */
+    /* The accepting listener's own password and role while the login is
+     * pending (a reference, released once it is decided), or NULL for the
+     * poll's; `auth_refuse` when that listener fails closed. */
+    ray_poll_auth_t* auth;
+    bool             auth_refuse;
     /* Sync round-trip state: while a ray_ipc_send waits on this conn it
      * pumps the rx machinery itself; a RESP frame is deposited here
      * instead of being evaluated.  Interleaved ASYNC/SYNC frames still
@@ -1641,8 +1646,20 @@ static ray_t* ipc_accept(ray_poll_t* poll, ray_selector_t* sel)
     cd->phase = RAY_IPC_PHASE_HANDSHAKE;
     cd->listener_id = sel->id;
     cd->opened_ns = ray_timestamp_now_ns();
-    cd->auth_required = ray_poll_auth_required(poll);
-    cd->restricted    = poll->restricted;
+    /* The accepting listener's own setting, if it has one, else the poll's
+     * (ray_poll_listener_auth_set): read now, so a later setting applies to
+     * later connections only. */
+    cd->auth = ray_poll_auth_for_accept(sel, &cd->auth_refuse);
+    if (cd->auth_refuse) {
+        cd->auth_required = true;
+        cd->restricted    = true;
+    } else if (cd->auth) {
+        cd->auth_required = ray_poll_auth_obj_required(cd->auth);
+        cd->restricted    = cd->auth->restricted;
+    } else {
+        cd->auth_required = ray_poll_auth_required(poll);
+        cd->restricted    = poll->restricted;
+    }
     cd->compress_threshold = ray_ipc_link_threshold(new_fd);
 
     ray_poll_reg_t reg = {0};
@@ -1657,6 +1674,7 @@ static ray_t* ipc_accept(ray_poll_t* poll, ray_selector_t* sel)
     int64_t id = ray_poll_register(poll, &reg);
     if (id < 0) {
         ray_sock_close(new_fd);
+        ray_poll_auth_release(cd->auth);
         ray_sys_free(cd);
         return NULL;
     }
@@ -1709,6 +1727,8 @@ static ray_t* ipc_read_handshake(ray_poll_t* poll, ray_selector_t* sel)
         return NULL;
     }
 
+    ray_poll_auth_release(cd->auth);    /* no login: the setting is done with */
+    cd->auth = NULL;
     cd->phase = RAY_IPC_PHASE_HEADER;
     sel->rx.read_fn = ipc_read_header;
     ray_poll_rx_request(poll, sel, sizeof(ray_ipc_header_t));
@@ -1747,7 +1767,14 @@ static ray_t* ipc_read_creds(ray_poll_t* poll, ray_selector_t* sel)
 
     ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
 
-    bool ok = ray_poll_auth_check(poll, sel->rx.buf->data + 1, cred_len);
+    /* Against what was in force when the listener accepted it: the
+     * listener's own setting, or the poll's. */
+    const uint8_t* creds = sel->rx.buf->data + 1;
+    bool ok = cd->auth_refuse ? false
+            : cd->auth        ? ray_poll_auth_obj_check(cd->auth, creds, cred_len)
+            :                   ray_poll_auth_check(poll, creds, cred_len);
+    ray_poll_auth_release(cd->auth);    /* the login is decided */
+    cd->auth = NULL;
 
     /* Secondary user-defined check via `.ipc.on.auth`.  Only consulted
      * when the constant-time secret compare already passed — this hook
@@ -2012,6 +2039,8 @@ static void ipc_on_close(ray_poll_t* poll, ray_selector_t* sel)
             cd->switch_xport->ops->destroy(cd->switch_xport);
             cd->switch_xport = NULL;
         }
+        ray_poll_auth_release(cd->auth);   /* closed with its login pending */
+        cd->auth = NULL;
 #ifdef RAY_IPC_XPORT
         shm_offers_drop_conn(poll, sel->id, sel->serial);
 #endif
@@ -3178,7 +3207,9 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
     cd->phase       = RAY_IPC_PHASE_HEADER;
     cd->listener_id = -1;               /* outbound: on.open never fires, on.close does */
     cd->opened_ns   = ray_timestamp_now_ns();
-    cd->restricted  = poll->restricted; /* -U narrows pushed evals too */
+    /* -U narrows pushed evals too: the poll's role, never a listener's own
+     * (ray_poll_listener_auth_set), which is for what that listener accepts. */
+    cd->restricted  = poll->restricted;
     cd->compress_threshold = (compress_threshold == RAY_IPC_COMPRESS_AUTO)
                            ? ray_ipc_link_threshold(fd)
                            : compress_threshold;

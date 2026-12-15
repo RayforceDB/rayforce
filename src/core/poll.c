@@ -57,24 +57,27 @@ void ray_poll_set_restricted(ray_poll_t* poll, bool restricted)
     if (poll) poll->restricted = restricted;
 }
 
+/* A password into `secret` (zeroed first), or none for NULL; one past
+ * RAY_POLL_PASSWORD_MAX can never be sent, and a prefix must not stand in
+ * for it: *unmatchable is set, authentication stays required and nothing
+ * matches. */
+static void auth_store(char secret[256], bool* unmatchable, const char* password)
+{
+    memset(secret, 0, 256);
+    *unmatchable = false;
+    if (!password) return;
+    size_t n = strlen(password);
+    if (n > RAY_POLL_PASSWORD_MAX) *unmatchable = true;
+    else memcpy(secret, password, n);
+}
+
 /* A poll has one optional password and an evaluation role. Native IPC and
  * embedders with another wire protocol must use this same verifier rather
  * than grow subtly different password rules. */
 void ray_poll_auth_set(ray_poll_t* poll, const char* password, bool restricted)
 {
     if (!poll) return;
-    memset(poll->auth_secret, 0, sizeof(poll->auth_secret));
-    poll->auth_unmatchable = false;
-    if (password) {
-        size_t n = strlen(password);
-        if (n > RAY_POLL_PASSWORD_MAX) {
-            /* No client can send it, and a prefix must not stand in for
-             * it: authentication stays required and nothing matches. */
-            poll->auth_unmatchable = true;
-        } else {
-            memcpy(poll->auth_secret, password, n);
-        }
-    }
+    auth_store(poll->auth_secret, &poll->auth_unmatchable, password);
     poll->restricted = restricted;
 }
 
@@ -82,11 +85,11 @@ void ray_poll_auth_set(ray_poll_t* poll, const char* password, bool restricted)
  * NUL included. Compare a fixed-size zero-padded buffer, as the native path
  * has always done, and the two lengths with it: no password-length-dependent
  * timing or secret output, and only the exact password matches. */
-bool ray_poll_auth_check(const ray_poll_t* poll, const uint8_t* credentials, size_t len)
+static bool auth_match(const char secret[256], bool unmatchable,
+                       const uint8_t* credentials, size_t len)
 {
-    if (!poll) return true;
-    if (poll->auth_unmatchable) return false;
-    if (poll->auth_secret[0] == '\0') return true;
+    if (unmatchable) return false;
+    if (secret[0] == '\0') return true;
     if (!credentials || len == 0) return false;
     const uint8_t* colon = memchr(credentials, ':', len);
     const uint8_t* password = colon ? colon + 1 : credentials;
@@ -98,7 +101,7 @@ bool ray_poll_auth_check(const ray_poll_t* poll, const uint8_t* credentials, siz
     uint8_t supplied[256] = {0};
     memcpy(supplied, password, n);
     const volatile uint8_t* a = supplied;
-    const volatile uint8_t* b = (const volatile uint8_t*)poll->auth_secret;
+    const volatile uint8_t* b = (const volatile uint8_t*)secret;
     /* Over the whole fixed buffer, the bytes and the lengths both: a
      * password with NULs after the secret's bytes (zero padding alone
      * would match them) has another length and is refused.  The secret's
@@ -118,6 +121,12 @@ bool ray_poll_auth_check(const ray_poll_t* poll, const uint8_t* credentials, siz
     return different == 0;
 }
 
+bool ray_poll_auth_check(const ray_poll_t* poll, const uint8_t* credentials, size_t len)
+{
+    if (!poll) return true;
+    return auth_match(poll->auth_secret, poll->auth_unmatchable, credentials, len);
+}
+
 bool ray_poll_auth_required(const ray_poll_t* poll)
 {
     return poll && (poll->auth_secret[0] != '\0' || poll->auth_unmatchable);
@@ -126,6 +135,94 @@ bool ray_poll_auth_required(const ray_poll_t* poll)
 bool ray_poll_auth_restricted(const ray_poll_t* poll)
 {
     return poll && poll->restricted;
+}
+
+/* ===== Per-listener authentication ===== */
+
+void ray_poll_auth_release(ray_poll_auth_t* a)
+{
+    if (!a || --a->rc > 0) return;
+    ray_wipe_secret("listener auth_secret", a->secret, sizeof a->secret);
+    ray_sys_free(a);
+}
+
+bool ray_poll_auth_obj_required(const ray_poll_auth_t* a)
+{
+    return a->secret[0] != '\0' || a->unmatchable;
+}
+
+bool ray_poll_auth_obj_check(const ray_poll_auth_t* a, const uint8_t* credentials, size_t len)
+{
+    return auth_match(a->secret, a->unmatchable, credentials, len);
+}
+
+ray_poll_auth_t* ray_poll_auth_for_accept(const ray_selector_t* listener, bool* refuse)
+{
+    *refuse = listener && listener->auth_refuse;
+    if (!listener || !listener->auth) return NULL;
+    listener->auth->rc++;
+    return listener->auth;
+}
+
+/* The listener `id` names, as ray_poll_listener_port finds it: a TCP
+ * listener of poll that is not being closed, native or an embedder's. */
+static ray_selector_t* listener_sel(const ray_poll_t* poll, int64_t id)
+{
+    ray_selector_t* sel = ray_poll_get((ray_poll_t*)poll, id);
+    if (!sel || sel->closing || sel->type != RAY_SEL_SOCKET || !sel->listener) return NULL;
+    return sel;
+}
+
+ray_err_t ray_poll_listener_auth_set(ray_poll_t* poll, int64_t listener_id,
+                                     const char* password, bool restricted)
+{
+    ray_selector_t* sel = listener_sel(poll, listener_id);
+    if (!sel) return RAY_ERR_DOMAIN;
+    ray_poll_auth_t* a = (ray_poll_auth_t*)ray_sys_alloc(sizeof *a);
+    if (!a) {
+        /* The setting asked for is not in force, and the one before may be
+         * weaker: refuse every login on this listener instead. */
+        ray_poll_auth_release(sel->auth);
+        sel->auth = NULL;
+        sel->auth_refuse = true;
+        return RAY_ERR_OOM;
+    }
+    a->rc = 1;
+    a->restricted = restricted;
+    auth_store(a->secret, &a->unmatchable, password);
+    /* Connections accepted before keep the reference they took. */
+    ray_poll_auth_release(sel->auth);
+    sel->auth = a;
+    sel->auth_refuse = false;
+    return a->unmatchable ? RAY_ERR_LIMIT : RAY_OK;
+}
+
+bool ray_poll_listener_auth_required(const ray_poll_t* poll, int64_t listener_id)
+{
+    const ray_selector_t* sel = listener_sel(poll, listener_id);
+    if (!sel) return true;                  /* no such listener: fails closed */
+    if (sel->auth_refuse) return true;
+    if (sel->auth) return ray_poll_auth_obj_required(sel->auth);
+    return ray_poll_auth_required(poll);
+}
+
+bool ray_poll_listener_auth_check(const ray_poll_t* poll, int64_t listener_id,
+                                  const uint8_t* credentials, size_t len)
+{
+    const ray_selector_t* sel = listener_sel(poll, listener_id);
+    if (!sel) return false;                 /* no such listener: fails closed */
+    if (sel->auth_refuse) return false;
+    if (sel->auth) return ray_poll_auth_obj_check(sel->auth, credentials, len);
+    return ray_poll_auth_check(poll, credentials, len);
+}
+
+bool ray_poll_listener_restricted(const ray_poll_t* poll, int64_t listener_id)
+{
+    const ray_selector_t* sel = listener_sel(poll, listener_id);
+    if (!sel) return true;                  /* no such listener: fails closed */
+    if (sel->auth_refuse) return true;
+    if (sel->auth) return sel->auth->restricted;
+    return ray_poll_auth_restricted(poll);
 }
 
 ray_selector_t* ray_poll_get(ray_poll_t* poll, int64_t id)
@@ -171,6 +268,7 @@ void ray_poll_close_end(ray_poll_t* poll, ray_selector_t* sel)
     if (poll->n_live > 0) poll->n_live--;
     if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
     ray_poll_buf_free(sel->tx.buf);
+    ray_poll_auth_release(sel->auth);
     ray_sys_free(sel);
 }
 
