@@ -913,6 +913,9 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
     }
 
     ray_t* result = NULL;
+    /* The code of an async hook's error, kept for the log after the error
+     * is freed: ray_err_code answers a copy that outlives it (#1962). */
+    const char* dropped_code = NULL;
     bool prev_auto_journal_eval = ray_ipc_set_auto_journal_eval(auto_journaled ? true : g_auto_journal_eval);
     if (msg && !RAY_IS_ERR(msg)) {
         ray_ipc_mark_request_args(msg);
@@ -937,6 +940,8 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
             if (result && RAY_IS_ERR(result) &&
                 hdr->msgtype == RAY_IPC_MSG_ASYNC) {
                 fprintf(stderr, "ipc: .ipc.on.async hook raised an error\n");
+                dropped_code = ray_err_code(result);
+                if (!dropped_code) dropped_code = "error";
                 ray_error_free(result);   /* an error object is not reference counted */
                 result = NULL;
             }
@@ -1015,7 +1020,7 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
         ray_err_set_trace(result, ray_error_reply_trace(req_source, reply_trace.restricted));
     if (req_source) ray_release(req_source);
 
-    ray_qlog_end(&qc, qsrc, qsrc_len, result);
+    ray_qlog_end(&qc, qsrc, qsrc_len, result, dropped_code);
     if (__VM) {
         ray_raise_clear();
         __VM->raise_val = saved_raise;

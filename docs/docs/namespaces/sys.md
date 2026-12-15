@@ -337,7 +337,7 @@ logging is enabled with the `-Q` startup flag or `(.sys.querylog.enable 1)`.
 | `memory-kib` | Net process allocation across the query, KiB. |
 | `workers` | Worker threads that ran a task. |
 | `parallelism` | Effective parallelism = worker busy time ÷ wall time. |
-| `status` | `ok`, or the error kind (e.g. `type`, `name`) on failure. |
+| `status` | `ok`, or the error kind (e.g. `type`, `name`) on failure. When an `.ipc.on.async` hook raises an error, the row gets that error's kind, though the error itself is dropped. |
 | `query` | Source text (truncated to 256 chars). |
 
 ```lisp

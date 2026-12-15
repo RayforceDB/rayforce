@@ -1046,7 +1046,7 @@ static void eval_and_print(ray_term_t* term, const char* input,
         ray_profile_span_end("top-level");
     }
 
-    ray_qlog_end(&qc, input, strlen(input), result);
+    ray_qlog_end(&qc, input, strlen(input), result, NULL);
 
     /* An interrupted statement still ends here: whatever it built before the
      * ^C is free now and goes back at the boundary below like any other. */
