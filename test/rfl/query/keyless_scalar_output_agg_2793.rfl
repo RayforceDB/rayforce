@@ -1,0 +1,52 @@
+;; #2793 follow-up: in a keyless select an aggregate of an earlier output
+;; that is one value reads that value, as any earlier output of one value is
+;; read (select.md): (count my) is 1 and (first my) is the value, never the
+;; count or first of a global dict named my.
+(set t (table [v g] (list [300 100 200 400 500 600] [0 1 2 0 1 2])))
+(set my (dict ['X 'Y] (list [10 20 30] 7)))
+(at (select {my: (sum v) r: (count my) from: t}) 'r) -- [1]
+(at (select {my: (sum v) r: (first my) from: t}) 'r) -- [2100]
+(at (select {my: (sum v) r: (last my) from: t}) 'r) -- [2100]
+(at (select {my: (sum v) r: (sum my) from: t}) 'r) -- [2100]
+(at (select {my: (sum v) r: (max my) from: t}) 'r) -- [2100]
+(at (select {my: (sum v) r: (count (+ my 0)) from: t}) 'r) -- [1]
+(at (select {my: (sum v) r: (count my) n: (count v) from: t}) 'r) -- [1]
+(at (select {my: (sum v) r: (count my) from: t}) 'my) -- [2100]
+;; a chain of such outputs, each one value
+(at (select {a: (sum v) b: (count a) c: (first b) from: t}) 'b) -- [1]
+(at (select {a: (sum v) b: (count a) c: (first b) from: t}) 'c) -- [1]
+;; beside a row output, as before
+(at (select {my: (sum v) r: (count my) n: v from: t}) 'r) -- [1 1 1 1 1 1]
+;; filtered: the kept rows' sum; no row kept: 0, still one value
+(at (select {my: (sum v) r: (count my) from: t where: (> v 250)}) 'r) -- [1]
+(at (select {my: (sum v) r: (first my) from: t where: (> v 250)}) 'r) -- [1800]
+(at (select {my: (sum v) r: (count my) from: t where: (> v 9999)}) 'r) -- [1]
+(at (select {my: (sum v) r: (first my) from: t where: (> v 9999)}) 'r) -- [0]
+;; an empty table
+(at (select {my: (sum v) r: (count my) from: (take t 0)}) 'r) -- [1]
+(at (select {my: (sum v) r: (first my) from: (take t 0)}) 'r) -- [0]
+;; an effect in the argument runs once, filtered or not
+(set hits 0)
+(set bump (fn [x] (set hits (+ hits 1)) x))
+(at (select {my: (sum v) r: (first (bump my)) from: t}) 'r) -- [2100]
+hits -- 1
+(set hits 0)
+(at (select {my: (sum v) r: (count (bump my)) from: t where: (> v 9999)}) 'r) -- [1]
+hits -- 1
+(set hits 0)
+(set bump 0)
+;; unchanged: a later output does not bind the name, so the global is read
+(at (select {r: (count my) my: (sum v) from: t}) 'r) -- [2]
+;; unchanged: a parameter named my wins inside the aggregate
+((fn [my] (at (select {my: (sum v) r: (count my) from: t}) 'r)) [1 2 3]) -- [3]
+;; unchanged: a let in the argument binds its own value
+(at (select {my: (sum v) r: (count (do (let my [1 2 3]) my)) from: t}) 'r) -- [3]
+;; unchanged: a quoted name counts the rows
+(at (select {my: (sum v) r: (count 'my) from: t}) 'r) -- [6]
+;; unchanged: the dotted path into a one-value output is the name error
+(select {my: (sum v) r: (count my.X) from: t}) !- name
+;; unchanged: under by: an aggregate of the group's aggregate is refused
+(select {my: (sum v) r: (count my) from: t by: g}) !- domain
+(select {my: (sum v) r: (first my) from: t by: g}) !- domain
+(set my 0)
+(set t 0)

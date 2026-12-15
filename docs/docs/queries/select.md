@@ -81,6 +81,12 @@ and not a slice of the member indexed by the group's source rows:
 (at (select {my: (dict ['X] (list [1 2])) n: (count my.X) from: t}) 'n) ; [2]
 ```
 
+Without `by:`, an aggregate of an earlier output that is one value reads
+that value, as any earlier output of one value is read: with `my: (sum v)`,
+`(count my)` is `1` and `(first my)` is the sum, over any rows `where:`
+keeps, none included, never the count or first of a global `my`. Under
+`by:` it is the `domain` error below.
+
 A parameter named `my` still takes precedence over that alias. In a keyless
 select, a visible `let` binding of `my` or `my.X` can also hide the alias. Without
 `by:`, if the source has a column literally named `my.X`, `(first my.X)`
