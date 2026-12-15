@@ -184,8 +184,11 @@ struct ray_selector {
     bool             rx_cut;           /* its last turn ended before its input did */
     /* Reads stopped by its owner (core/ipc.c: a deferred sync reply is
      * outstanding): the loop asks for none of its input until resumed, and
-     * the rx pump reads nothing.  A hangup is still reported where the
-     * backend can (epoll, WSAPoll); kqueue learns of it on resume. */
+     * the rx pump reads nothing.  A peer's half-close (SHUT_WR) is not a
+     * hangup: its reply can still be written.  A reset or socket error is
+     * still reported where the backend can (epoll, WSAPoll); a clean
+     * disconnect is seen when the reply goes out or the deadline passes,
+     * and kqueue learns of any hangup on resume. */
     bool             rx_paused;
     uint64_t         round;            /* poll->round when it was registered */
     uint64_t         serial;           /* this selector's alone, 1.. : its id and its memory are used again */
