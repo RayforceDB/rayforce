@@ -81,18 +81,39 @@ and not a slice of the member indexed by the group's source rows:
 (at (select {my: (dict ['X] (list [1 2])) n: (count my.X) from: t}) 'n) ; [2]
 ```
 
-Without `by:`, an aggregate of an earlier output that is one value reads
-that value, as any earlier output of one value is read: with `my: (sum v)`,
-`(count my)` is `1` and `(first my)` is the sum, over any rows `where:`
-keeps, none included, never the count or first of a global `my`. Under
-`by:` it is the `domain` error below.
-
 A parameter named `my` still takes precedence over that alias. In a keyless
 select, a visible `let` binding of `my` or `my.X` can also hide the alias. Without
 `by:`, if the source has a column literally named `my.X`, `(first my.X)`
 reads that column rather than looking up `X` in the alias. As with other
 [column aggregates](../language/math.md#first-last-nulls), it skips nulls:
 `[0Nl 22 33 0Nl]` gives `22` for `first` and `33` for `last`.
+
+Without `by:`, an aggregate whose argument is the plain, unquoted name of an
+earlier scalar aggregate output reads that output's one value, not a global
+of the same name. With `my: (sum v)`, `(count my)` is `1` and `(first my)`
+is the sum. That is also the case when `where:` keeps no rows or the source
+is empty: the sum is then `0` and `(count my)` is still `1`.
+
+Only the plain name binds this way:
+
+- `(count 'my)` is a quoted symbol, not the output, and still counts the
+  source rows.
+- A function parameter named `my` takes precedence over the output, and a
+  `let` of `my` written inside the argument reads its own value.
+- An output written after the aggregate does not bind the name, so the
+  aggregate reads the global `my`.
+
+```lisp
+(set t (table [v g] (list [300 100 200 400 500 600] [0 1 2 0 1 2])))
+(set my (dict ['X 'Y] (list [10 20 30] 7)))
+(at (select {my: (sum v) r: (count my) from: t}) 'r)    ; [1]
+(at (select {my: (sum v) r: (first my) from: t}) 'r)    ; [2100]
+(at (select {my: (sum v) r: (first my) from: t where: (> v 9999)}) 'r) ; [0]
+(at (select {my: (sum v) r: (count 'my) from: t}) 'r)   ; [6]
+(at (select {r: (count my) my: (sum v) from: t}) 'r)    ; [2]
+((fn [my] (at (select {my: (sum v) r: (count my) from: t}) 'r)) [1 2 3]) ; [3]
+(at (select {my: (sum v) r: (count (do (let my [1 2 3]) my)) from: t}) 'r) ; [3]
+```
 
 Only projections see aliases. `where:` and `by:` are evaluated against the
 source table, so `where: (> notional 100000)` raises `schema` — filter on
