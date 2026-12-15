@@ -34705,18 +34705,22 @@ static ray_t* grouped_output_refolds_agg(ray_t* expr, ray_t* tbl) {
  *            aggregate's argument a GROUP alias has no rows left to fold
  *            and is rejected.
  *
- * A lambda's formals shadow aliases in its body; `let` and `quote` forms
- * are not descended. */
+ * A ROW output that needs a conditional binding is also evaluated after
+ * grouping. Its consumers read the stored rows of each group, so the
+ * binding and its effects run only once and the rows can still be folded.
+ *
+ * Both walks respect lambda parameters and the preceding lets of each
+ * body. A let's initializer is read before its name binds. */
 
-enum { SEL_ALIAS_ROW = 0, SEL_ALIAS_GROUP = 1 };
+enum { SEL_ALIAS_ROW = 0, SEL_ALIAS_GROUP, SEL_ALIAS_DERIVED_ROW };
 #define SEL_ALIAS_MAX_NODES 65536
 
 typedef struct {
     int64_t  n_derived;
     int64_t* derived_names;   /* [n_derived] */
     ray_t**  derived_exprs;   /* [n_derived], owned */
+    bool*    per_group;       /* [n_derived] reads a ROW output from the group result */
     int64_t  n_hidden;
-    int64_t* hidden_names;    /* [n_hidden]: engine outputs to drop from the result */
     bool     sort_after;      /* asc:/desc:/take: taken out of the engine's dict */
     ray_t*   hdr;             /* scratch block behind the arrays */
 } select_alias_plan_t;
@@ -34738,17 +34742,6 @@ static bool select_lambda_form(ray_t* expr) {
     if (!expr || expr->type != RAY_LIST || expr->len < 3) return false;
     ray_t** el = (ray_t**)ray_data(expr);
     return select_sym_is(el[0], "fn", 2) && ray_is_vec(el[1]) && el[1]->type == RAY_SYM;
-}
-
-/* Aggregate calls anywhere in `expr` (is_agg_expr, the predicate
- * select_extract_aggs extracts on — wider than the DAG-shaped count that
- * sizes the engine's own hidden slots). */
-static int64_t count_agg_calls(ray_t* expr) {
-    if (!expr || expr->type != RAY_LIST) return 0;
-    int64_t c = is_agg_expr(expr) ? 1 : 0;
-    ray_t** e = (ray_t**)ray_data(expr);
-    for (int64_t i = 0; i < expr->len; i++) c += count_agg_calls(e[i]);
-    return c;
 }
 
 /* True when `expr` reads a column of `tbl` (bare or literal name; a
@@ -35509,21 +35502,37 @@ static ray_t* select_prereduce_taken(ray_t* expr, ray_t* tbl, ray_t* err) {
 }
 
 typedef struct {
+    int64_t name, at;
+    ray_t* arm;       /* the conditional let, NULL for an unconditional binding */
+    ray_t* fallback;  /* owned earlier ROW expression or hidden source column */
+} select_alias_let_t;
+
+typedef struct select_alias_scope {
+    struct select_alias_scope* outer;
+    ray_t* params;
+    select_alias_let_t* lets;
+    int n;
+    int64_t at;
+    select_alias_map_fn fn;
+    void* ctx;
+} select_alias_scope_t;
+
+typedef struct {
     const int64_t* names;
     ray_t**        exprs;
     const uint8_t* kinds;
     int            n_alias;
     ray_t*         tbl;
     bool           in_agg;
-    const int64_t* shadow;
-    int            n_shadow;
+    select_alias_scope_t* scope;
     bool           changed;
+    bool           refs_stored;  /* a ROW alias needed by reference, possibly under a conditional let */
+    bool           bind_rows;    /* marked closure outputs are expanded at the source */
+    bool           keep_rows;    /* read ROW outputs from the group result */
     bool           refs_group;
     bool           refs_row;     /* a source column read outside an aggregate */
     const int64_t* keys;         /* by: names — columns of the group result, not per-row reads */
     int            n_keys;
-    const int64_t* let_shadow;   /* names a let in scope binds: a dotted path on one is its (#2790) */
-    int            n_let_shadow;
 } select_alias_subst_ctx_t;
 
 static bool select_sym_in(int64_t sym, const int64_t* syms, int n) {
@@ -36007,7 +36016,126 @@ static int64_t select_let_form_name(ray_t* e) {
     if (!select_sym_is(el[0], "let", 3) || !el[1] || el[1]->type != -RAY_SYM || (el[1]->attrs & ATTR_QUOTED)) return -1;
     return el[1]->i64;
 }
-static ray_t* select_alias_subst_list(ray_t* expr, select_alias_subst_ctx_t* c);
+
+/* [] can be an empty vector of non-symbol type (#2126). */
+static bool select_alias_lambda(ray_t* expr) {
+    ray_t** el = (ray_t**)ray_data(expr);
+    return expr->len >= 3 && select_sym_is(el[0], "fn", 2) && ray_is_vec(el[1]) &&
+           (el[1]->type == RAY_SYM || el[1]->len == 0);
+}
+
+/* A parameter or a preceding let hides the output. If every such let
+ * was conditional, the first one needs the output as a fallback (#2795). */
+static bool select_alias_local(select_alias_scope_t* scope, int64_t name, select_alias_let_t** first) {
+    for (; scope; scope = scope->outer) {
+        for (int64_t i = 0; scope->params && i < scope->params->len; i++)
+            if (sym_cell_runtime_id(scope->params, i) == name) return true;
+        for (int i = scope->n - 1; i >= 0; i--) {
+            select_alias_let_t* b = &scope->lets[i];
+            if (b->name != name) continue;
+            if (!b->arm || !first) return true;
+            *first = b;
+        }
+    }
+    return false;
+}
+
+/* These forms can skip a binding, catch its error or repeat its effects.
+ * None introduces a scope of its own. */
+static bool select_alias_control(ray_t* head) {
+    if (!head || head->type != -RAY_SYM || (head->attrs & ATTR_QUOTED)) return false;
+    const int64_t* ids = lead_form_ids();
+    int64_t id = head->i64;
+    return id == ids[LF_IF] || id == ids[LF_AND] || id == ids[LF_OR] ||
+           id == ids[LF_TRY] || id == ids[LF_WHILE] || id == ids[LF_TIMES];
+}
+
+/* Count, or append, bindings that can reach the next statement.
+ * A nested do or fn owns its bindings. */
+static int select_alias_binds(ray_t* e, select_alias_scope_t* scope, int64_t at, bool conditional) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 3) return 0;
+    int64_t id = select_let_form_name(e);
+    if (id >= 0) {
+        if (scope) scope->lets[scope->n++] = (select_alias_let_t){ id, at, conditional ? e : NULL, NULL };
+        return 1;
+    }
+    ray_t** el = (ray_t**)ray_data(e);
+    if (!select_alias_control(el[0])) return 0;
+    int n = 0;
+    for (int64_t i = 1; i < e->len; i++) n += select_alias_binds(el[i], scope, at, true);
+    return n;
+}
+
+/* An if's arms are independent. In a loop a binding can also reach the
+ * next iteration, so leave those reads to the evaluator from the start. */
+static ray_t* select_alias_stmt(ray_t* e, void* vctx) {
+    select_alias_scope_t* scope = vctx;
+    ray_t* head = e && e->type == RAY_LIST && e->len ? ((ray_t**)ray_data(e))[0] : NULL;
+    bool loop = select_sym_is(head, "while", 5) || select_sym_is(head, "times", 5);
+    if (loop) select_alias_binds(e, scope, scope->at, true);
+    ray_t* out = scope->fn(e, scope->ctx);
+    if (!loop) select_alias_binds(e, scope, scope->at, false);
+    scope->at++;
+    return out;
+}
+
+/* Bind a needed fallback just before the first form that may replace it.
+ * The evaluator controls the number of passes and keeps the selected binding.
+ * Consumes e. */
+static ray_t* select_alias_defaults(ray_t* e, select_alias_scope_t* scope) {
+    int count = 0;
+    for (int i = 0; i < scope->n; i++) count += scope->lets[i].fallback != NULL;
+    if (!count) return e;
+    ray_t* out = ray_list_new(e->len + count);
+    if (!out || RAY_IS_ERR(out)) { ray_release(e); return out ? out : ray_error("oom", NULL); }
+    /* Both lists have room for all their elements. */
+    int k = 0;
+    for (int64_t i = 0; i < e->len; i++) {
+        while (k < scope->n && scope->lets[k].at == i) {
+            select_alias_let_t* b = &scope->lets[k++];
+            if (!b->fallback) continue;
+            ray_t** arm = (ray_t**)ray_data(b->arm);
+            ray_t* let = ray_list_new(3);
+            if (!let || RAY_IS_ERR(let)) {
+                ray_release(e); ray_release(out);
+                return let ? let : ray_error("oom", NULL);
+            }
+            let = ray_list_append(let, arm[0]);
+            let = ray_list_append(let, arm[1]);
+            let = ray_list_append(let, b->fallback);
+            out = ray_list_append(out, let);
+            ray_release(let);
+        }
+        out = ray_list_append(out, ((ray_t**)ray_data(e))[i]);
+    }
+    ray_release(e);
+    return out;
+}
+
+/* The two walks share the same scope and statement order. */
+static ray_t* select_alias_map_body(ray_t* e, bool lambda, select_alias_map_fn fn, void* ctx,
+                                    select_alias_scope_t** current) {
+    ray_t** el = (ray_t**)ray_data(e);
+    int from = lambda ? 2 : 1;
+    int nl = 0;
+    for (int64_t i = from; i < e->len; i++) nl += select_alias_binds(el[i], NULL, i, false);
+    ray_t* hdr = NULL;
+    select_alias_scope_t scope = { .outer = *current, .params = lambda ? el[1] : NULL,
+                                   .at = from, .fn = fn, .ctx = ctx };
+    if (nl) {
+        scope.lets = scratch_alloc(&hdr, (size_t)nl * sizeof(*scope.lets));
+        if (!scope.lets) return ray_error("oom", NULL);
+    }
+    *current = &scope;
+    ray_t* out = nl ? select_alias_map_list(e, from, select_alias_stmt, &scope)
+                    : select_alias_map_list(e, from, fn, ctx);
+    *current = scope.outer;
+    if (nl && out && !RAY_IS_ERR(out)) out = select_alias_defaults(out, &scope);
+    for (int i = 0; i < scope.n; i++)
+        if (scope.lets[i].fallback) ray_release(scope.lets[i].fallback);
+    if (hdr) scratch_free(hdr);
+    return out;
+}
 
 /* A dotted name whose first segment an earlier output alias names, my.X
  * beside the output my: that output's value walked, as a select without
@@ -36020,8 +36148,8 @@ static ray_t* select_alias_dotted_walk(ray_t* expr, select_alias_subst_ctx_t* c)
     const int64_t* segs;
     if (ray_sym_segs(expr->i64, &segs) < 2) return NULL;
     int64_t head = segs[0];
-    for (int i = 0; i < c->n_shadow; i++) if (c->shadow[i] == head) return NULL;
-    for (int i = 0; i < c->n_let_shadow; i++) if (c->let_shadow[i] == head) return NULL;
+    select_alias_let_t* first = NULL;
+    if (select_alias_local(c->scope, head, &first)) return NULL;
     /* a local of the scope the query runs in (a let or a parameter around
      * it) is what the path reads, as without by: */
     if (ray_env_has_lexical_local(head)) return NULL;
@@ -36061,8 +36189,8 @@ static ray_t* select_alias_subst(ray_t* expr, void* vctx) {
     select_alias_subst_ctx_t* c = (select_alias_subst_ctx_t*)vctx;
     if (!expr) return NULL;
     if (expr->type == -RAY_SYM) {
-        for (int i = 0; i < c->n_shadow; i++)
-            if (c->shadow[i] == expr->i64) { ray_retain(expr); return expr; }
+        select_alias_let_t* first = NULL;
+        if (select_alias_local(c->scope, expr->i64, &first)) { ray_retain(expr); return expr; }
         /* inside an aggregate's argument a source column is the source column */
         if (c->in_agg && tbl_has_col(c->tbl, expr->i64)) { ray_retain(expr); return expr; }
         if (RAY_UNLIKELY(ray_sym_is_dotted(expr->i64)) && !(expr->attrs & ATTR_QUOTED)) {
@@ -36086,8 +36214,22 @@ static ray_t* select_alias_subst(ray_t* expr, void* vctx) {
                 c->refs_group = true;
                 ray_retain(expr); return expr;
             }
-            c->changed = true;
+            /* The group result already holds this output, including a vector
+             * per group. Expanding it beneath intervening lets can capture
+             * their names. An aggregate can also read that vector directly. */
+            if (!c->bind_rows && (first || c->kinds[i] == SEL_ALIAS_DERIVED_ROW || c->keep_rows)) {
+                c->refs_stored = true;
+                ray_retain(expr); return expr;
+            }
             if (!c->in_agg && select_expr_reads_col(c->exprs[i], c->tbl, c->keys, c->n_keys)) c->refs_row = true;
+            c->changed = true;
+            if (first) {
+                if (!first->fallback) {
+                    first->fallback = c->exprs[i];
+                    ray_retain(first->fallback);
+                }
+                ray_retain(expr); return expr;
+            }
             ray_retain(c->exprs[i]);
             return c->exprs[i];
         }
@@ -36105,60 +36247,40 @@ static ray_t* select_alias_subst(ray_t* expr, void* vctx) {
         inner.changed = false;
         ray_t* in = select_alias_subst(marked, &inner);
         c->changed |= inner.changed; c->refs_group |= inner.refs_group; c->refs_row |= inner.refs_row;
-        if (!in || RAY_IS_ERR(in) || inner.refs_group) return in;
+        c->refs_stored |= inner.refs_stored;
+        if (!in || RAY_IS_ERR(in) || inner.refs_group || inner.refs_stored) return in;
         ray_t* m = inner.changed ? closure_out_remark(expr, in) : (ray_retain(expr), expr);
         ray_release(in);
         return m;
     }
     ray_t** el = (ray_t**)ray_data(expr);
-    if (select_sym_is(el[0], "let", 3) || select_quote_head(el[0])) { ray_retain(expr); return expr; }
-    /* a let among the list's forms binds its name in that scope: a dotted
-     * path on it reads the let, not an output (#2790) */
-    ray_t* ls_hdr = NULL;
-    select_alias_subst_ctx_t lc;
-    int nlet = 0;
-    for (int64_t i = 0; i < expr->len; i++) nlet += select_let_form_name(el[i]) >= 0;
-    if (RAY_UNLIKELY(nlet > 0)) {
-        int64_t* ls = (int64_t*)scratch_alloc(&ls_hdr, (size_t)(c->n_let_shadow + nlet) * sizeof(int64_t));
-        if (!ls) return ray_error("oom", NULL);
-        for (int i = 0; i < c->n_let_shadow; i++) ls[i] = c->let_shadow[i];
-        int k = c->n_let_shadow;
-        for (int64_t i = 0; i < expr->len; i++) { int64_t id = select_let_form_name(el[i]); if (id >= 0) ls[k++] = id; }
-        lc = *c;
-        lc.let_shadow = ls; lc.n_let_shadow = k;
-        lc.changed = false;
-        ray_t* out = select_alias_subst_list(expr, &lc);
-        scratch_free(ls_hdr);
-        c->changed |= lc.changed; c->refs_group |= lc.refs_group; c->refs_row |= lc.refs_row;
-        return out;
-    }
-    return select_alias_subst_list(expr, c);
+    if (select_quote_head(el[0])) { ray_retain(expr); return expr; }
+    /* a let's value reads an earlier output, as without by:; the name it
+     * binds is no read (#2795) */
+    if (select_let_form_name(expr) >= 0) return select_alias_map_list(expr, 2, select_alias_subst, c);
+    if (select_sym_is(el[0], "let", 3)) { ray_retain(expr); return expr; }
+    bool lambda = select_alias_lambda(expr);
+    if (lambda || select_sym_is(el[0], "do", 2))
+        return select_alias_map_body(expr, lambda, select_alias_subst, c, &c->scope);
+    bool in_agg = c->in_agg;
+    c->in_agg = in_agg || select_alias_head_is_agg(el[0], ray_len(expr) - 1);
+    /* A computed head may itself contain a lambda body. */
+    ray_t* out = select_alias_map_list(expr, el[0]->type == RAY_LIST ? 0 : 1, select_alias_subst, c);
+    c->in_agg = in_agg;
+    return out;
 }
 
-/* select_alias_subst of the list `expr`, a call or a form */
-static ray_t* select_alias_subst_list(ray_t* expr, select_alias_subst_ctx_t* c) {
-    ray_t** el = (ray_t**)ray_data(expr);
-    if (select_lambda_form(expr)) {
-        int64_t nf = ray_len(el[1]);
-        ray_t* sh_hdr = NULL;
-        int64_t* merged = (int64_t*)scratch_alloc(&sh_hdr, (size_t)(c->n_shadow + nf + 1) * sizeof(int64_t));
-        if (!merged) return ray_error("oom", NULL);
-        for (int i = 0; i < c->n_shadow; i++) merged[i] = c->shadow[i];
-        for (int64_t i = 0; i < nf; i++) merged[c->n_shadow + i] = sym_cell_runtime_id(el[1], i);
-        select_alias_subst_ctx_t inner = *c;
-        inner.shadow = merged; inner.n_shadow = c->n_shadow + (int)nf;
-        ray_t* out = select_alias_map_list(expr, 2, select_alias_subst, &inner);
-        scratch_free(sh_hdr);
-        c->changed |= inner.changed; c->refs_group |= inner.refs_group; c->refs_row |= inner.refs_row;
-        return out;
+/* A conditional read needs the actual earlier output. If we already
+ * expanded a ROW read (for example in the let's initializer), use the
+ * grouped value there too, so both reads share its original evaluation. */
+static ray_t* select_alias_output(ray_t* e, select_alias_subst_ctx_t* c) {
+    ray_t* out = select_alias_subst(e, c);
+    if (RAY_UNLIKELY(c->refs_stored && c->changed) && out && !RAY_IS_ERR(out)) {
+        ray_release(out);
+        c->keep_rows = true;
+        c->refs_row = false;
+        out = select_alias_subst(e, c);
     }
-    select_alias_subst_ctx_t inner = *c;
-    inner.in_agg = c->in_agg || select_alias_head_is_agg(el[0], ray_len(expr) - 1);
-    /* a call whose head is itself a form — `((fn [x] …) 1)` — is walked
-     * from the head, which is where such a lambda's body lives */
-    ray_t* out = select_alias_map_list(expr, el[0]->type == RAY_LIST ? 0 : 1,
-                                       select_alias_subst, &inner);
-    c->changed |= inner.changed; c->refs_group |= inner.refs_group; c->refs_row |= inner.refs_row;
     return out;
 }
 
@@ -36169,7 +36291,7 @@ static ray_t* closure_out_readers(ray_t* e, ray_t* tbl, const int64_t* names, ra
     ray_retain(e);
     for (int at = n; at > 0 && e && !RAY_IS_ERR(e); at -= 16) {
         int lo = at > 16 ? at - 16 : 0;
-        select_alias_subst_ctx_t c = { .names = names + lo, .exprs = outs + lo, .kinds = row, .n_alias = at - lo, .tbl = tbl };
+        select_alias_subst_ctx_t c = { .names = names + lo, .exprs = outs + lo, .kinds = row, .n_alias = at - lo, .tbl = tbl, .bind_rows = true };
         ray_t* x = select_alias_subst(e, &c);
         ray_release(e);
         e = x;
@@ -36193,14 +36315,17 @@ static ray_t* closure_out_unhide(ray_t* e, void* vctx) {
     return select_alias_map_list(e, 0, closure_out_unhide, vctx);
 }
 
-/* Replaces every aggregate call in a derived output by a hidden engine
- * output `__ad<k>` (added to `*engine`) and returns the rewritten
- * expression, owned.  Lambda, let and quote forms are left alone. */
+/* Extract reductions from a derived output. When a reduction depends on
+ * a local or a conditional initializer, extract only its source columns. */
 typedef struct {
     ray_t** engine;
     select_alias_plan_t* plan;
-    const int64_t* shadow;   /* lambda formals in scope: an aggregate over one stays put */
-    int n_shadow;
+    select_alias_scope_t* scope;
+    const select_alias_subst_ctx_t* rows;   /* earlier outputs read from the group result */
+    ray_t* tbl;
+    bool initializer;
+    bool conditional;
+    bool deferred;    /* inside an aggregate the lambda must evaluate */
 } select_extract_ctx_t;
 
 static bool select_expr_mentions(ray_t* expr, const int64_t* syms, int n) {
@@ -36216,34 +36341,99 @@ static bool select_expr_mentions(ray_t* expr, const int64_t* syms, int n) {
     return false;
 }
 
+static bool select_agg_reads_local(ray_t* e, select_alias_scope_t* scope) {
+    if (!scope || !e || (e->attrs & ATTR_QUOTED)) return false;
+    if (e->type == -RAY_SYM) {
+        const int64_t* segs;
+        int64_t id = e->i64;
+        if (RAY_UNLIKELY(ray_sym_is_dotted(id)) && ray_sym_segs(id, &segs) > 0) id = segs[0];
+        return select_alias_local(scope, id, NULL);
+    }
+    if (e->type != RAY_LIST) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++)
+        if (select_agg_reads_local(el[i], scope)) return true;
+    return false;
+}
+
+/* A private engine output can hold either a reduction or the source rows
+ * of a reduction that must wait for a runtime binding or branch. */
+static ray_t* select_extract_hidden(ray_t* expr, select_extract_ctx_t* c) {
+    ray_t* key = ray_sym(query_hidden_id(QH_AD, c->plan->n_hidden));
+    if (!key || RAY_IS_ERR(key)) return key ? key : ray_error("oom", NULL);
+    *c->engine = ray_dict_upsert(*c->engine, key, expr);
+    if (!*c->engine || RAY_IS_ERR(*c->engine)) {
+        ray_release(key);
+        ray_t* e = *c->engine;
+        *c->engine = NULL;
+        return e ? e : ray_error("oom", NULL);
+    }
+    c->plan->n_hidden++;
+    return key;
+}
+
+/* A source column costs a vector per group. Share it across reads, e.g.
+ * in a conditional initializer and again as the untaken fallback. */
+static ray_t* select_extract_source(ray_t* expr, select_extract_ctx_t* c) {
+    ray_t* keys = ray_dict_keys(*c->engine);
+    ray_t* vals = ray_dict_vals(*c->engine);
+    for (int64_t i = vals->len - 1; i >= 0 && vals->type == RAY_LIST; i--) {
+        int64_t name = sym_cell_runtime_id(keys, i);
+        if (!query_hidden_is(name, QH_AD)) break;
+        ray_t* v = ((ray_t**)ray_data(vals))[i];
+        if (v && v->type == -RAY_SYM && v->i64 == expr->i64) return ray_sym(name);
+    }
+    return select_extract_hidden(expr, c);
+}
+
 static ray_t* select_extract_aggs(ray_t* expr, void* vctx) {
     select_extract_ctx_t* c = (select_extract_ctx_t*)vctx;
+    if ((c->deferred || c->rows) && expr && expr->type == -RAY_SYM && !(expr->attrs & ATTR_QUOTED)) {
+        /* Outside a reduction keys and earlier outputs already have their
+         * grouped values. Inside it a source column takes precedence. */
+        int64_t id = expr->i64;
+        bool grouped = !c->deferred && (select_sym_in(id, c->rows->keys, c->rows->n_keys) ||
+                                        select_sym_in(id, c->rows->names, c->rows->n_alias));
+        select_alias_let_t* first = NULL;
+        if (!grouped && tbl_has_col(c->tbl, id) && !select_alias_local(c->scope, id, &first)) {
+            if (!first) return select_extract_source(expr, c);
+            if (!first->fallback) {
+                ray_t* col = select_extract_source(expr, c);
+                if (!col || RAY_IS_ERR(col)) return col;
+                first->fallback = col;
+            }
+        }
+    }
     if (!expr || expr->type != RAY_LIST || expr->len < 1) { ray_retain(expr); return expr; }
     ray_t** el = (ray_t**)ray_data(expr);
-    if (select_sym_is(el[0], "let", 3) || select_quote_head(el[0])) { ray_retain(expr); return expr; }
-    if (select_lambda_form(expr)) {
-        int64_t nf = ray_len(el[1]);
-        ray_t* hdr = NULL;
-        int64_t* merged = (int64_t*)scratch_alloc(&hdr, (size_t)(c->n_shadow + nf + 1) * sizeof(int64_t));
-        if (!merged) return ray_error("oom", NULL);
-        for (int i = 0; i < c->n_shadow; i++) merged[i] = c->shadow[i];
-        for (int64_t i = 0; i < nf; i++) merged[c->n_shadow + i] = sym_cell_runtime_id(el[1], i);
+    if (select_quote_head(el[0])) { ray_retain(expr); return expr; }
+    if (select_let_form_name(expr) >= 0) {
         select_extract_ctx_t inner = *c;
-        inner.shadow = merged; inner.n_shadow = c->n_shadow + (int)nf;
-        ray_t* out = select_alias_map_list(expr, 2, select_extract_aggs, &inner);
-        scratch_free(hdr);
-        return out;
+        inner.initializer = true;
+        return select_alias_map_list(expr, 2, select_extract_aggs, &inner);
     }
-    if (is_agg_expr(expr) && !select_expr_mentions(expr, c->shadow, c->n_shadow)) {
-        /* a hidden name (query_hidden_id), no name a program has (#2361) */
-        int64_t hn = query_hidden_id(QH_AD, c->plan->n_hidden);
-        ray_t* key = ray_sym(hn);
-        if (!key || RAY_IS_ERR(key)) return key ? key : ray_error("oom", NULL);
-        *c->engine = ray_dict_upsert(*c->engine, key, expr);   /* retains expr */
-        ray_release(key);
-        if (!*c->engine || RAY_IS_ERR(*c->engine)) { ray_t* e = *c->engine; *c->engine = NULL; return e ? e : ray_error("oom", NULL); }
-        c->plan->hidden_names[c->plan->n_hidden++] = hn;
-        return ray_sym(hn);
+    if (select_sym_is(el[0], "let", 3)) { ray_retain(expr); return expr; }
+    bool lambda = select_alias_lambda(expr);
+    if (lambda || select_sym_is(el[0], "do", 2)) {
+        return select_alias_map_body(expr, lambda, select_extract_aggs, c, &c->scope);
+    }
+    if (!c->conditional && select_alias_control(el[0])) {
+        select_extract_ctx_t inner = *c;
+        inner.conditional = true;
+        return select_alias_map_list(expr, 1, select_extract_aggs, &inner);
+    }
+    if (!c->deferred && is_agg_expr(expr)) {
+        /* A reduction over a stored output needs that group's value.
+         * Keep conditional reductions in the body that controls them too,
+         * carrying only source columns across the grouping step. */
+        if (!c->conditional &&
+            !(c->rows && select_expr_mentions(expr, c->rows->names, c->rows->n_alias)) &&
+            !select_agg_reads_local(expr, c->scope) &&
+            (!c->initializer || select_expr_reads_col(expr, c->tbl, NULL, 0)))
+            return select_extract_hidden(expr, c);
+        select_extract_ctx_t inner = *c;
+        inner.deferred = true;
+        return select_alias_map_list(expr, 1, select_extract_aggs, &inner);
     }
     return select_alias_map_list(expr, el[0]->type == RAY_LIST ? 0 : 1, select_extract_aggs, c);
 }
@@ -36290,9 +36480,6 @@ static ray_t* select_plan_grouped_aliases(ray_t* dict, ray_t* tbl, select_alias_
     static const char* const reserved[] = { "from", "where", "by", "take", "asc", "desc", "nearest" };
     int64_t rid[7];
     for (int i = 0; i < 7; i++) rid[i] = ray_sym_intern(reserved[i], strlen(reserved[i]));
-    int64_t hidden_max = 1;
-    for (int64_t i = 0; i < nd; i++)
-        hidden_max += count_agg_calls(((ray_t**)ray_data(vals))[i]);
     ray_t* work_hdr = NULL;
     int64_t* names = (int64_t*)scratch_alloc(&work_hdr,
         (size_t)(nd > 0 ? nd : 1) * (sizeof(int64_t) + sizeof(ray_t*) + sizeof(uint8_t)));
@@ -36300,10 +36487,10 @@ static ray_t* select_plan_grouped_aliases(ray_t* dict, ray_t* tbl, select_alias_
     ray_t** exprs = (ray_t**)(names + nd);
     uint8_t* kinds = (uint8_t*)(exprs + nd);
     plan->derived_names = (int64_t*)scratch_alloc(&plan->hdr,
-        (size_t)(nd > 0 ? nd : 1) * (sizeof(int64_t) + sizeof(ray_t*)) + (size_t)hidden_max * sizeof(int64_t));
+        (size_t)(nd > 0 ? nd : 1) * (sizeof(int64_t) + sizeof(ray_t*) + sizeof(bool)));
     if (!plan->derived_names) { scratch_free(work_hdr); return ray_error("oom", NULL); }
     plan->derived_exprs = (ray_t**)(plan->derived_names + nd);
-    plan->hidden_names  = (int64_t*)(plan->derived_exprs + nd);
+    plan->per_group = (bool*)(plan->derived_exprs + nd);
     /* The by: names: a group key is a column of the group result (one value
      * per group), so reading it beside a GROUP alias is not a per-row read. */
     ray_t* by_expr = dict_get(dict, "by");
@@ -36335,18 +36522,20 @@ static ray_t* select_plan_grouped_aliases(ray_t* dict, ray_t* tbl, select_alias_
         for (int r = 0; r < 7; r++) if (rid[r] == kid) { is_reserved = true; break; }
         if (is_reserved) continue;
         ray_t* v = ((ray_t**)ray_data(vals))[i];
-        select_alias_subst_ctx_t sc = { names, exprs, kinds, n_alias, tbl, false, NULL, 0, false, false, false, key_syms, n_key_syms, NULL, 0 };
-        ray_t* v1 = select_alias_subst(v, &sc);
+        select_alias_subst_ctx_t base = { .names = names, .exprs = exprs, .kinds = kinds, .n_alias = n_alias,
+                                          .tbl = tbl, .keys = key_syms, .n_keys = n_key_syms };
+        select_alias_subst_ctx_t sc = base;
+        ray_t* v1 = select_alias_output(v, &sc);
         if (!v1 || RAY_IS_ERR(v1)) { err = v1 ? v1 : ray_error("oom", NULL); break; }
         /* a group's value handed to a helper whose free name is a source
          * column: the column, as the body written in the output reads it
          * (#2751), so the output is planned as that body */
-        if (RAY_UNLIKELY(sc.refs_group && !sc.refs_row) && query_expr_has_helper(v)) {
+        if (RAY_UNLIKELY((sc.refs_group || sc.refs_stored) && !sc.refs_row) && query_expr_has_helper(v)) {
             ray_t* x = select_alias_helper_cols(v, tbl, keys, vals);
             if (x && RAY_IS_ERR(x)) { ray_release(v1); err = x; break; }
             if (x) {
-                select_alias_subst_ctx_t sx = { names, exprs, kinds, n_alias, tbl, false, NULL, 0, false, false, false, key_syms, n_key_syms, NULL, 0 };
-                ray_t* x1 = select_alias_subst(x, &sx);
+                select_alias_subst_ctx_t sx = base;
+                ray_t* x1 = select_alias_output(x, &sx);
                 ray_release(x);
                 if (!x1 || RAY_IS_ERR(x1)) { ray_release(v1); err = x1 ? x1 : ray_error("oom", NULL); break; }
                 ray_release(v1);
@@ -36373,12 +36562,15 @@ static ray_t* select_plan_grouped_aliases(ray_t* dict, ray_t* tbl, select_alias_
         }
         ray_t* key = ray_sym(kid);
         if (!key || RAY_IS_ERR(key)) { ray_release(v1); err = key ? key : ray_error("oom", NULL); break; }
-        if (sc.refs_group) {
+        if (sc.refs_group || sc.refs_stored) {
             /* derived: out of the engine's dict, aggregates inside it in */
             if (!engine) { engine = dict; ray_retain(engine); }
             engine = ray_dict_remove(engine, key);
             if (!engine || RAY_IS_ERR(engine)) { ray_release(key); ray_release(v1); err = engine ? engine : ray_error("oom", NULL); engine = NULL; break; }
-            select_extract_ctx_t xc = { &engine, plan, NULL, 0 };
+            /* Classify before extraction turns reductions into hidden names. */
+            bool group = sc.refs_group || expr_contains_agg(v1);
+            select_extract_ctx_t xc = { .engine = &engine, .plan = plan, .tbl = tbl,
+                                        .rows = sc.refs_stored ? &sc : NULL };
             ray_t* v2 = select_extract_aggs(v1, &xc);
             ray_release(v1);
             if (RAY_UNLIKELY(closure_out(v) != NULL) && v2 && !RAY_IS_ERR(v2)) {
@@ -36390,8 +36582,10 @@ static ray_t* select_plan_grouped_aliases(ray_t* dict, ray_t* tbl, select_alias_
             if (!v2 || RAY_IS_ERR(v2)) { ray_release(key); err = v2 ? v2 : ray_error("oom", NULL); break; }
             plan->derived_names[plan->n_derived] = kid;
             plan->derived_exprs[plan->n_derived] = v2;      /* owned by the plan */
+            plan->per_group[plan->n_derived] = sc.refs_stored;
             plan->n_derived++;
-            names[n_alias] = kid; exprs[n_alias] = v2; kinds[n_alias] = SEL_ALIAS_GROUP;
+            names[n_alias] = kid; exprs[n_alias] = v2;
+            kinds[n_alias] = group ? SEL_ALIAS_GROUP : SEL_ALIAS_DERIVED_ROW;
             n_alias++;
             ray_release(key);
             continue;
@@ -36441,7 +36635,8 @@ static bool select_derived_needs_rows(ray_t* expr) {
     if (!expr || expr->type != RAY_LIST || expr->len < 1) return false;
     ray_t** el = (ray_t**)ray_data(expr);
     if (el[0]->type != -RAY_SYM || (el[0]->attrs & ATTR_QUOTED)) return true;   /* ((fn …) …) and friends */
-    if (agg_arith_head_is_control(el[0]->i64)) return true;
+    /* A reduction left inside a lazy operand folds just this group's rows. */
+    if (is_agg_expr(expr) || agg_arith_head_is_control(el[0]->i64)) return true;
     ray_t* gv = ray_env_get_head(el[0]->i64);
     if (gv && gv->type == RAY_LAMBDA) return true;
     for (int64_t i = 1; i < expr->len; i++)
@@ -36568,7 +36763,7 @@ static ray_t* select_apply_derived(ray_t* result, ray_t* dict, select_alias_plan
         if (!expanded) { ray_retain(expr); expanded = expr; }
         ray_t* view = select_derived_view(result, dict, plan->derived_names[d]);
         if (!view || RAY_IS_ERR(view)) { ray_release(expanded); ray_release(result); return view ? view : ray_error("oom", NULL); }
-        ray_t* col = select_derived_needs_rows(expr)
+        ray_t* col = (plan->per_group[d] || select_derived_needs_rows(expr))
             ? eval_expr_per_row_impl(expanded, view, n_groups)
             : eval_expr_whole_column_impl(expanded, view);
         ray_release(view);
@@ -36632,13 +36827,12 @@ static ray_t* select_apply_derived(ray_t* result, ray_t* dict, select_alias_plan
      * the output; any earlier one is a key. */
     for (int64_t c = 0; c < ncols && out && !RAY_IS_ERR(out); c++) {
         int64_t cn = ray_table_col_name(result, c);
-        bool is_output = false, is_hidden = false, last = true;
+        bool is_output = false, last = true;
         for (int64_t i = 0; i + 1 < dv_n; i += 2)
             if (dv[i]->i64 == cn && cn != from_id && cn != where_id && cn != by_id && cn != take_id && cn != asc_id && cn != desc_id && cn != nearest_id) { is_output = true; break; }
-        for (int64_t h = 0; h < plan->n_hidden; h++) if (plan->hidden_names[h] == cn) { is_hidden = true; break; }
         for (int64_t c2 = c + 1; c2 < ncols && last; c2++)
             if (ray_table_col_name(result, c2) == cn) last = false;
-        if ((is_output && last) || is_hidden) continue;
+        if ((is_output && last) || query_hidden_is(cn, QH_AD)) continue;
         out = ray_table_add_col(out, cn, ray_table_slot_idx(result, c));
     }
     for (int64_t i = 0; i + 1 < dv_n && out && !RAY_IS_ERR(out); i += 2) {
