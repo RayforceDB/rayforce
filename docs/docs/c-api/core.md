@@ -367,15 +367,39 @@ Makes room in the payload block for `additional` more cells past the length of a
 ```c
 ray_t* ray_vec_reserve(ray_t* vec, int64_t additional);
 
-ray_t* nv = ray_vec_reserve(v, n);
-if (RAY_IS_ERR(nv)) { ray_release(v); return nv; }
-v = nv;
-for (int64_t i = 0; i < n; i += 256) {
-    int64_t k = n - i < 256 ? n - i : 256;
-    v = ray_vec_append_raw(v, src + i, k);   /* the cells never regrow: checked as any append */
-    /* ... */
+/* Appends n cells from src to v in batches of 256 after one reserve.
+ * Takes v on every answer: an owned vector, or an owned error that the
+ * caller frees with ray_error_free. */
+static ray_t* append_batches(ray_t* v, const int64_t* src, int64_t n) {
+    ray_t* nv = ray_vec_reserve(v, n);
+    if (RAY_IS_ERR(nv)) { ray_release(v); return nv; }   /* failure: v is still ours */
+    v = nv;                                              /* success: v was taken, use the answer */
+    for (int64_t i = 0; i < n; i += 256) {
+        int64_t k = n - i < 256 ? n - i : 256;
+        nv = ray_vec_append_raw(v, src + i, k);          /* the cells do not regrow */
+        if (RAY_IS_ERR(nv)) { ray_release(v); return nv; }   /* still checked, as any append */
+        v = nv;
+    }
+    return v;
 }
 ```
+
+Every answer replaces the input, including the answer to the reserve. Do not keep the pointer you passed in after a successful call: the answer may be a different block. Do not write `v = ray_vec_append_raw(v, ...)` without the check either. On a failure that loses `v`, which is still the caller's. For that form, use `ray_vec_append_raw_take`.
+
+What the reserve does to the input, by kind of vector:
+
+- **Held alone:** the answer is the same vector, or a grown block. The pointer may change.
+- **Shared** (another holder has a reference, `rc > 1`): the answer is a copy. Your reference to the input is taken, and the other holders keep the original, unchanged. This also happens when `additional` is 0. A reserve is never a way to grow a vector for another holder.
+- **Slice** (`ray_vec_slice`): the answer is a new heap vector that holds only the visible cells. The parent and other views are unchanged. The answer keeps the slice's null flag (the parent's flag counts as well), its symbol width and domain, and the slice's own sorted flag. A slice carries no index.
+- **Sorted:** the sorted flag is internal, with no public setter or test. The reserve keeps it, but the first append after it clears it, as any append does. A slice made by `ray_vec_slice` does not inherit its parent's sorted flag, so reserving that slice gives a vector without it.
+- **File-mapped:** the answer is a heap copy.
+
+Only the cells are guaranteed space. Appends totalling `additional` cells, through `ray_vec_append` or `ray_vec_append_raw`, write into the answer's payload block without reallocating it. Nothing else is guaranteed:
+
+- the reserve can give more room than asked, never less;
+- a hash index attached to the vector still allocates as appends extend it, and any other index is dropped by the first append;
+- a later write that copies (because the vector became shared again, or because it is a slice) allocates as usual;
+- `ray_vec_set`, `ray_vec_insert_at` and the `STR` writes are outside the promise.
 
 A growing write, with the contract of `ray_vec_append_raw`: on success it takes the caller's vector and answers it, its copy when it was shared, a vector of its own when it was a slice, or a grown block. On a failure it answers an owned error and the vector is untouched and still the caller's. Only the capacity changes: the length, the cells, an attached index and the attributes (the null flag, the sorted flag, a symbol vector's width and domain) stay. The answer is the caller's own, unshared, vector also when `additional` is 0. Growth follows the append rule, so it may reserve more than asked and a reserve before each batch stays amortized. A file-mapped vector is copied to the heap (held alone, the mapping is released; shared, the other holders keep it). An index that rides a column file's mapping, on the mapped vector or borrowed by a heap copy of it, is never carried over by reference and never dropped: the answer gets its own copy, of whatever kind it is (hash, sort, bloom, zone, chunk zone, part), also when `additional` is 0. That copy is an allocation, and when it fails the reserve answers `oom` with the input untouched and still indexed.
 
