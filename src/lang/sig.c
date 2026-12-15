@@ -708,7 +708,7 @@ static const ray_sig_entry_t own_sigs[] = {
     {".ipc.reply.err", "(.ipc.reply.err <token: i64> <message: str>)",
      "Answer the deferred sync request `token` names with an error carrying `message`, and resume reading its connection; returns `true`"},
     {".ipc.deferred", "(.ipc.deferred)",
-     "How many deferred sync requests are outstanding in this process. Allowed under `-U`"},
+     "How many deferred sync requests are outstanding on the calling thread (its poll loop). Allowed under `-U`"},
     {".ipc.rxtime", "(.ipc.rxtime [<on: i64, 0 or 1>])",
      "Read or set receive timing (Linux, plain TCP, off by default): inbound requests carry the kernel's receive time of their final byte, read by `.ipc.arrived` and `.sys.querylog.timing`; returns the setting in force"},
     {".ipc.arrived", "(.ipc.arrived)",
