@@ -1097,8 +1097,9 @@ static test_result_t test_cow_insert_undo_frees_delta(void) {
 }
 
 /* A helper whose if a select may write in place (#2203), with a function
- * under an aggregate (#2328): a failed allocation anywhere answers the answer or `oom` and keeps
- * nothing. */
+ * under an aggregate (#2328), or an aggregate of what reads no column in
+ * an arm (#2335): a failed allocation anywhere answers the answer or `oom`
+ * and keeps nothing. */
 static test_result_t test_cow_if_twin_fail(void) {
     static const char* const setup[] = {
         "(set Tw (table [x] (list [11 23 32 45])))",
@@ -1106,7 +1107,8 @@ static test_result_t test_cow_if_twin_fail(void) {
         "(set fw (list + neg))",
         "(set w3 (fn [x] (if (== 1 (count (at fw 0))) x 0)))",
         "(set w4 (fn [x] (if (> (max x) 3) (+ x 1) (count gw))))",
-        "(w3 [1 2])", "(w4 [1 2])",
+        "(set w5 (fn [x] (if (> (max x) 3) x (sum (til 64)))))",
+        "(w3 [1 2])", "(w4 [1 2])", "(w5 [1 2])",
     };
     for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
         ray_t* r = ray_eval_str(setup[i]);
@@ -1116,10 +1118,12 @@ static test_result_t test_cow_if_twin_fail(void) {
     static const char* const qs[] = {
         "(select {r: (w3 x) from: Tw})",
         "(select {r: (w4 x) from: Tw})",
+        "(select {r: (w5 x) from: Tw})",
+        "(select {r: (w5 x) from: Tw where: (> x 20)})",
     };
     int bad = 0;
     for (size_t i = 0; i < sizeof qs / sizeof *qs; i++) if (take_sweep_one(qs[i], false) <= 0) bad++;
-    ray_t* z = ray_eval_str("(do (set Tw 0) (set gw 0) (set fw 0) (set w3 0) (set w4 0))");
+    ray_t* z = ray_eval_str("(do (set Tw 0) (set gw 0) (set fw 0) (set w3 0) (set w4 0) (set w5 0))");
     if (z && !RAY_IS_ERR(z)) ray_release(z);
     TEST_ASSERT_FMT(bad == 0, "%d queries answered other than the answer or oom keeping nothing", bad);
     PASS();

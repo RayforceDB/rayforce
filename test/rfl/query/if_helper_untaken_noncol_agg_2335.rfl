@@ -1,0 +1,104 @@
+;; An if in a helper whose arm not taken aggregates what reads no column,
+;; (sum (til n)), runs only the arm it takes in a select, as the direct
+;; call and the update do (#2335): the select's allocations do not grow
+;; with n.  Answers and errors are as before.
+(set t (table [x s f] (list [1 2 3 4] ['a 'b 'c 'd] [1.5 2.5 3.5 4.5])))
+(set h16 (fn [x] (if (> (max x) 3) x (sum (til 16)))))
+(set h128 (fn [x] (if (> (max x) 3) x (sum (til 128)))))
+(at (select {r: (h128 x) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (h16 x) from: t}) 'r) -- [1 2 3 4]
+
+;; the arm not taken is never built: the same bytes whatever its size
+(set _a (.mem.ts (select {r: (h16 x) from: t})))
+(set _b (.mem.ts (select {r: (h128 x) from: t})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+(set _a (.mem.ts (select {r: (h16 x) from: t where: (> x 1)})))
+(set _b (.mem.ts (select {r: (h128 x) from: t where: (> x 1)})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+(at (select {r: (h128 x) from: t where: (> x 1)}) 'r) -- [2 3 4]
+
+;; as the direct call, the update, the if written in the query, a lambda
+;; written in place and a call around the helper
+(h128 [1 2 3 4]) -- [1 2 3 4]
+(at (update {r: (h128 x) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> (max x) 3) x (sum (til 128))) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: ((fn [x] (if (> (max x) 3) x (sum (til 128)))) x) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (+ 1 (h128 x)) from: t}) 'r) -- [2 3 4 5]
+
+;; the arm taken another column, or after a second condition
+(set hs (fn [x y] (if (> (max x) 3) y (sum (til 128)))))
+(at (select {r: (hs x s) from: t}) 'r) -- ['a 'b 'c 'd]
+(at (select {r: (hs x f) from: t}) 'r) -- [1.5 2.5 3.5 4.5]
+(set h3 (fn [x] (if (> (sum x) 100) x (> (max x) 3) (* 2 x) (sum (til 128)))))
+(at (select {r: (h3 x) from: t}) 'r) -- [2 4 6 8]
+
+;; A literal, an expression of literals and a column aggregate each give
+;; one row. Keeping that shape must not build the other arm (#2335, #2342).
+(set hn16 (fn [x] (if (> (max x) 3) 7 (sum (til 16)))))
+(set hn128 (fn [x] (if (> (max x) 3) 7 (sum (til 128)))))
+(at (select {r: (hn16 x) from: t}) 'r) -- [7]
+(at (select {r: (hn128 x) from: t}) 'r) -- [7]
+(set _a (.mem.ts (select {r: (hn16 x) from: t})))
+(set _b (.mem.ts (select {r: (hn128 x) from: t})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+(set ha16 (fn [x] (if (> (max x) 3) (+ 3 4) (sum (til 16)))))
+(set ha128 (fn [x] (if (> (max x) 3) (+ 3 4) (sum (til 128)))))
+(at (select {r: (ha16 x) from: t}) 'r) -- [7]
+(at (select {r: (ha128 x) from: t}) 'r) -- [7]
+(set _a (.mem.ts (select {r: (ha16 x) from: t})))
+(set _b (.mem.ts (select {r: (ha128 x) from: t})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+(set hf16 (fn [x] (if (> (max x) 3) (first x) (sum (til 16)))))
+(set hf128 (fn [x] (if (> (max x) 3) (first x) (sum (til 128)))))
+(at (select {r: (hf16 x) from: t}) 'r) -- [1]
+(at (select {r: (hf128 x) from: t}) 'r) -- [1]
+(set _a (.mem.ts (select {r: (hf16 x) from: t})))
+(set _b (.mem.ts (select {r: (hf128 x) from: t})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+
+;; The kept rows decide the condition and supply the taken aggregate.
+(at (select {r: (hf128 x) from: t where: (> x 1)}) 'r) -- [2]
+(at (select {r: (hf128 x) from: t where: (< x 4)}) 'r) -- [8128]
+(value (select {a: x r: (hn128 x) from: t})) -- (list [1 2 3 4] [7 7 7 7])
+(at (select {r: (+ 1 (hf128 x)) from: t where: (> x 1)}) 'r) -- [3]
+(set _a (.mem.ts (select {r: (+ 1 (hf16 x)) from: t where: (> x 1)})))
+(set _b (.mem.ts (select {r: (+ 1 (hf128 x)) from: t where: (> x 1)})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+
+;; Other arms can still determine shape and numeric promotion.
+(set hm (fn [x] (if (> (max x) 3) (first x) (< (max x) 2) x (sum (til 16)))))
+(at (select {r: (hm x) from: t}) 'r) -- [1 1 1 1]
+(set hp (fn [x] (if (> (max x) 3) 7 (avg (til 16)))))
+(type (at (select {r: (hp x) from: t}) 'r)) -- 'F64
+
+;; the arm taken reads no column: the if is written in, its shape kept
+(set hn (fn [x] (if (> (max x) 3) 5 (sum (til 128)))))
+(at (select {r: (hn x) from: t}) 'r) -- [5]
+(set ht (fn [x] (if (< (max x) 3) x (sum (til 128)))))
+(at (select {r: (ht x) from: t}) 'r) -- [8128 8128 8128 8128]
+
+;; an arm not taken that raises raises nothing; a condition that raises,
+;; or an arm taken that does, is the select's error
+(set hr (fn [x] (if (> (max x) 3) x (sum (til 'a)))))
+(at (select {r: (hr x) from: t}) 'r) -- [1 2 3 4]
+(set hrf (fn [x] (if (> (max x) 3) (first x) (sum (til 'a)))))
+(at (select {r: (hrf x) from: t}) 'r) -- [1]
+(select {r: (hrf x) from: t where: (< x 4)}) !- type
+(set T (table [i s] (list [3 1 4 1] ['p 'q 'p 'q])))
+(set g1 (fn [] (if (> (sum s) 5) i (sum (til 8)))))
+(select {r: (g1) from: T}) !- type
+(set g2 (fn [] (if (> (sum i) 5) (sum s) (sum (til 8)))))
+(select {r: (g2) from: T}) !- type
+(set g3 (fn [] (if (> (sum i) 5) i (sum (til 8)))))
+(at (select {r: (g3) from: T}) 'r) -- [3 1 4 1]
+(value (select {a: (g3) r: (g3) from: T where: (> i 1)})) -- (list [3 4] [3 4])
+
+;; an arm with an effect runs as before, row by row
+(set n 0)
+(set he (fn [x] (if (> (max x) 3) x (count (do (set n (+ n 1)) (til 3))))))
+(at (select {r: (he x) from: t}) 'r) -- [3 3 3 4]
+n -- 3
+(set n 0)
+(set he7 (fn [x] (if (> (max x) 3) 7 (count (do (set n (+ n 1)) (til 3))))))
+(at (select {r: (he7 x) from: t}) 'r) -- [3 3 3 7]
+n -- 3
