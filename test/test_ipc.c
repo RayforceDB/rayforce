@@ -7474,6 +7474,121 @@ static test_result_t test_ipc_rxtime_nested(void) {
     PASS();
 }
 
+/* Ask `q` as a sync request and answer its reply's value. */
+static ray_t* rxt_eval(ray_sock_t s, const char* q) {
+    ray_t* str = ray_str(q, strlen(q));
+    int rc = wire_send(s, RAY_IPC_MSG_SYNC, str);
+    ray_release(str);
+    return rc < 0 ? NULL : rxt_read(s, NULL);
+}
+
+/* An i64 reply's value, -1 for anything else. */
+static int64_t rxt_i64(ray_t* v) {
+    int64_t r = v && !RAY_IS_ERR(v) && v->type == -RAY_I64 ? v->i64 : -1;
+    drop(v);
+    return r;
+}
+
+/* Connection hooks are no request: .ipc.on.open and .ipc.on.close see no
+ * arrival, even when the close of connection B runs inside a request on
+ * connection A, nested in A's wait, and A's request has its own arrival
+ * back after the hook.  The nested request closes B with (.ipc.close). */
+static test_result_t test_ipc_rxtime_hooks_nested(void) {
+    rxt_srv_t x;
+    test_result_t sr = rxt_start(&x, true, true);
+    if (sr.status != TEST_PASS) return sr;
+    bool up = x.s != RAY_INVALID_SOCK && rxt_warm(x.s);
+    ray_sock_t b = RAY_INVALID_SOCK;
+    int64_t set = -1, hb = -1, oa = 0, ca = 0, inner = 0, a0 = 0, a1 = 0, ca_seen = 0;
+    uint8_t mt = 0xff;
+    bool asked = false;
+    if (up) {
+        set = rxt_i64(rxt_eval(x.s,
+            "(do (set _rxt_oa 0) (set _rxt_ca 0)"
+            " (set .ipc.on.open (fn [h] (set _rxt_oa (.ipc.arrived))))"
+            " (set .ipc.on.close (fn [h] (set _rxt_ca (.ipc.arrived)))) 1)"));
+        b = wire_connect(x.port);
+        /* B's handshake is done (and its open hook run) once it is answered. */
+        hb = b != RAY_INVALID_SOCK ? rxt_i64(rxt_eval(b, "(.ipc.handle)")) : -1;
+        oa = rxt_ask(x.s, "_rxt_oa");
+    }
+    if (hb >= 0) {
+        const char* q = "(do (set a0 (.ipc.arrived)) (.ipc.send (.ipc.handle) 1)"
+                        " (list a0 (.ipc.arrived) _rxt_ca))";
+        ray_t* str = ray_str(q, strlen(q));
+        int rc = wire_send(x.s, RAY_IPC_MSG_SYNC, str);
+        ray_release(str);
+        ray_t* req = rc == 0 ? rxt_read(x.s, &mt) : NULL;   /* the server's request */
+        asked = req && mt == RAY_IPC_MSG_SYNC;
+        drop(req);
+        if (asked) {
+            sleep_ms(20);
+            char close_b[96];
+            snprintf(close_b, sizeof close_b, "(do (.ipc.close %lld) (.ipc.arrived))", (long long)hb);
+            inner = rxt_ask(x.s, close_b);   /* nested: B's close hook runs in it */
+            ca = rxt_ask(x.s, "_rxt_ca");    /* nested too: what the hook saw */
+            ray_t* zero = ray_i64(0);
+            rc = wire_send(x.s, RAY_IPC_MSG_RESP, zero);
+            ray_release(zero);
+            ray_t* r = rc == 0 ? rxt_read(x.s, NULL) : NULL;
+            if (r && !RAY_IS_ERR(r) && r->type == RAY_LIST && ray_len(r) == 3) {
+                ray_t* e0 = ray_list_get(r, 0);
+                ray_t* e1 = ray_list_get(r, 1);
+                ray_t* e2 = ray_list_get(r, 2);
+                if (e0 && e0->type == -RAY_TIMESTAMP) a0 = e0->i64;
+                if (e1 && e1->type == -RAY_TIMESTAMP) a1 = e1->i64;
+                if (e2 && e2->type == -RAY_TIMESTAMP) ca_seen = e2->i64;
+            }
+            drop(r);
+        }
+    }
+    /* No hook left to fire on A's close at the stop. */
+    if (x.s != RAY_INVALID_SOCK)
+        drop(rxt_eval(x.s, "(do (set .ipc.on.open null) (set .ipc.on.close null) 1)"));
+    if (b != RAY_INVALID_SOCK) ray_sock_close(b);
+    rxt_stop(&x);
+    TEST_ASSERT(up, "a request came back stamped");
+    TEST_ASSERT_EQ_I(set, 1);
+    TEST_ASSERT(hb >= 0, "B is connected and answered");
+    TEST_ASSERT_EQ_I(oa, NULL_I64);
+    TEST_ASSERT(asked, "the server asked the client");
+    TEST_ASSERT(rxt_known(a0), "the outer request has an arrival");
+    TEST_ASSERT(rxt_known(inner) && inner > a0, "the nested request has its own");
+    TEST_ASSERT_EQ_I(ca, NULL_I64);
+    TEST_ASSERT_EQ_I(ca_seen, NULL_I64);
+    TEST_ASSERT_EQ_I(a1, a0);
+    PASS();
+}
+
+/* The setting applies to a connection already open, from its next frame:
+ * off, on, off and on again on the one connection. */
+static test_result_t test_ipc_rxtime_toggle_existing(void) {
+    rxt_srv_t x;
+    test_result_t sr = rxt_start(&x, false, false);
+    if (sr.status != TEST_PASS) return sr;
+    int64_t off0 = 0, on1 = 0, off2 = 0, on3 = 0;
+    bool up1 = false, up3 = false;
+    if (x.s != RAY_INVALID_SOCK) {
+        off0 = rxt_ask(x.s, "(.ipc.arrived)");
+        ray_ipc_rxtime_set(true);
+        up1 = rxt_warm(x.s);
+        on1 = rxt_ask(x.s, "(.ipc.arrived)");
+        ray_ipc_rxtime_set(false);
+        off2 = rxt_ask(x.s, "(.ipc.arrived)");
+        ray_ipc_rxtime_set(true);
+        up3 = rxt_warm(x.s);
+        on3 = rxt_ask(x.s, "(.ipc.arrived)");
+    }
+    rxt_stop(&x);
+    TEST_ASSERT_EQ_I(off0, NULL_I64);
+    TEST_ASSERT(up1, "turned on, the open connection is stamped");
+    TEST_ASSERT(rxt_known(on1), "an arrival once on");
+    TEST_ASSERT_EQ_I(off2, NULL_I64);
+    TEST_ASSERT(up3, "on again, stamped again");
+    TEST_ASSERT(rxt_known(on3) && on3 > on1, "with its own time");
+    PASS();
+}
+
 /* With the query log off the arrival is still there, and nothing is logged. */
 static test_result_t test_ipc_rxtime_log_disabled(void) {
     rxt_srv_t x;
@@ -7535,6 +7650,8 @@ static test_result_t test_ipc_rxtime_split_frame(void)      { SKIP("receive timi
 static test_result_t test_ipc_rxtime_coalesced_frames(void) { SKIP("receive timing is Linux-only"); }
 static test_result_t test_ipc_rxtime_stale_and_faults(void) { SKIP("receive timing is Linux-only"); }
 static test_result_t test_ipc_rxtime_nested(void)           { SKIP("receive timing is Linux-only"); }
+static test_result_t test_ipc_rxtime_hooks_nested(void)     { SKIP("receive timing is Linux-only"); }
+static test_result_t test_ipc_rxtime_toggle_existing(void)  { SKIP("receive timing is Linux-only"); }
 static test_result_t test_ipc_rxtime_log_disabled(void)     { SKIP("receive timing is Linux-only"); }
 static test_result_t test_ipc_rxtime_off_fallback(void)     { SKIP("receive timing is Linux-only"); }
 #endif
@@ -7763,6 +7880,8 @@ const test_entry_t ipc_entries[] = {
     { "ipc/rxtime/coalesced_frames",       test_ipc_rxtime_coalesced_frames,        ipc_setup, ipc_teardown },
     { "ipc/rxtime/stale_and_faults",       test_ipc_rxtime_stale_and_faults,        ipc_setup, ipc_teardown },
     { "ipc/rxtime/nested",                 test_ipc_rxtime_nested,                  ipc_setup, ipc_teardown },
+    { "ipc/rxtime/hooks_nested",           test_ipc_rxtime_hooks_nested,            ipc_setup, ipc_teardown },
+    { "ipc/rxtime/toggle_existing",        test_ipc_rxtime_toggle_existing,         ipc_setup, ipc_teardown },
     { "ipc/rxtime/log_disabled",           test_ipc_rxtime_log_disabled,            ipc_setup, ipc_teardown },
     { "ipc/rxtime/off_fallback",           test_ipc_rxtime_off_fallback,            ipc_setup, ipc_teardown },
     { "ipc/rxtime/ring_wrap",              test_ipc_rxtime_ring_wrap,               ipc_setup, ipc_teardown },
