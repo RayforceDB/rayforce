@@ -84,8 +84,9 @@ hits -- 1
 (select {my: (sum v) r: (first my) from: t by: g}) !- domain
 ;; an output named like a source column: inside an aggregate the source
 ;; column wins, unlike arithmetic on the name, which reads the output. This
-;; holds only while no output applies arithmetic to v (select.md: with
-;; s: (+ v 1) in the select the reading is not settled, so it is not pinned)
+;; holds only while every output is an aggregate: any output that is not,
+;; whether or not it reads v (s: v, s: (+ (sum g) 1), s: 7), changes the
+;; reading (select.md says not to rely on it, so that reading is not pinned)
 (at (select {v: (sum v) r: (count v) from: t}) 'r) -- [6]
 (at (select {v: (sum v) r: (count v) from: t}) 'v) -- [2100]
 (at (select {v: (sum v) r: (first v) from: t}) 'r) -- [300]
@@ -99,5 +100,21 @@ hits -- 1
 (at (select {w: (sum v) s: (+ w 1) r: (count v) from: t}) 'r) -- [6]
 (at (select {w: (sum v) r: (count v) s: (+ w 1) from: t}) 'r) -- [6]
 (at (select {w: (sum v) r: (count v) s: (+ w 1) from: t}) 's) -- [2101]
+;; ... also beside an output that is no aggregate and does not read the
+;; name, or a row output, a constant, filtered, empty or under by:
+(at (select {w: (sum v) r: (count v) s: (+ (sum g) 1) from: t}) 'r) -- [6]
+(at (select {w: (sum v) s: (+ (sum g) 1) r: (count v) from: t}) 'r) -- [6]
+(at (select {w: (sum v) r: (count v) s: (+ (sum g) 1) from: t}) 's) -- [7]
+(at (select {w: (sum v) r: (count v) s: (+ (sum g) 1) from: t}) 'w) -- [2100]
+(at (select {w: (sum v) r: (first v) s: (+ (sum g) 1) from: t}) 'r) -- [300]
+(at (select {w: (sum v) r: (count v) s: 7 from: t}) 'r) -- [6]
+(at (select {w: (sum v) r: (count v) s: v from: t}) 'r) -- [6 6 6 6 6 6]
+(at (select {w: (sum v) r: (count v) s: (+ (sum g) 1) from: t where: (> v 250)}) 'r) -- [4]
+(at (select {w: (sum v) r: (count v) s: (+ (sum g) 1) from: (take t 0)}) 'r) -- [0]
+(at (select {w: (sum v) r: (count v) s: (+ (sum g) 1) from: t by: g}) 'r) -- [2 2 2]
+(at (select {w: (sum v) r: (count v) s: (+ w 1) from: t by: g}) 's) -- [701 601 801]
+;; an aggregate of another column beside the same-name output keeps the
+;; source reading, as only aggregates are written
+(at (select {v: (sum v) r: (count v) s: (sum g) from: t}) 'r) -- [6]
 (set my 0)
 (set t 0)

@@ -71,11 +71,10 @@ every projection after it:
 ```
 
 That applies to arithmetic on the alias, as `p2` above shows. Inside an
-aggregate, a same-name source column can win instead: in a select without
-`by:` whose only outputs are `v: (sum v)` and `r: (count v)`, the count reads
-the source column `v`, while with `r: (+ v 1)` instead `r` reads the sum.
-That holds only while no output applies arithmetic to `v`; the next section
-has the example and the exception.
+aggregate in a select without `by:`, which of the two an alias that shadows
+a source column reads depends on the other outputs of the select, so do not
+rely on it; give the alias a name that is no source column. The next
+section has the examples.
 
 Inside an aggregate, `my.X` can read a dictionary produced by an earlier
 projection. The aggregate sees the member itself, not the global `my.X`
@@ -119,11 +118,26 @@ output of arithmetic on `v`, which reads the sum:
 (at (select {v: (sum v) r: (+ v 1) from: t}) 'r)   ; [2101]
 ```
 
-The source column wins only while every other output that reads `v` is an
-aggregate. Once any output applies arithmetic to `v`, such as
-`s: (+ v 1)`, written before or after `r: (count v)`, the aggregate no longer
-reads the source column, so its result changes. Do not rely on either
-reading in such a select; give the output a name that is no source column.
+That reading is not settled. It holds only while every output of the
+select is an aggregate. Add any output that is not, written before or after
+`r: (count v)` and whether it reads `v` or not, such as `s: v`,
+`s: (+ (sum g) 1)` or `s: 7`, and `(count v)` reads the sum instead, so `r`
+changes from `[6]` to `[1]`. Do not rely on either reading in a select
+without `by:`; give the output a name that is no source column. With
+`w: (sum v)`, `(count v)` reads the source column whatever the other outputs
+are, and `(+ w 1)` reads the sum:
+
+```lisp
+(at (select {w: (sum v) r: (count v) s: (+ (sum g) 1) from: t}) 'r) ; [6]
+(at (select {w: (sum v) r: (count v) s: (+ w 1) from: t}) 's)       ; [2101]
+```
+
+Known gap: `first` or `last` of a list column gives a vector, but such an
+output is read as one value too. In `(select {a: (first l) r: (count a) from: t})`
+over a list column `l`, `(count a)` is `1` rather than the count of that
+vector, and `(select {a: (first l) r: (first a) from: t})` raises `domain`.
+The rule above does not cover this case, and the reading shown here is not
+the intended one.
 
 Only the plain, unquoted name binds this way:
 
