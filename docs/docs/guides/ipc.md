@@ -383,6 +383,8 @@ The IPC layer is also accessible from C, enabling you to embed Rayforce clients 
 | `ray_poll_listener_port(poll, id)` | The port a listener is bound to (the kernel's, for port 0), or -1 for an id that is not a TCP listener. |
 | `ray_poll_listener_close(poll, id)` | Stop listening; the connections the listener accepted stay open. |
 
+The connection inspection and identity helpers (`ray_ipc_tx_info`, `ray_ipc_handle_serial`, and `ray_ipc_close_serial`) require the internal header `src/core/ipc.h`. They are not declared in the public `rayforce.h`.
+
 A handle is a slot number: once a connection closes, the next connection opened or accepted can take the same handle. That includes a close done by the poll loop when the peer hangs up. A program that keeps a handle for later keeps its serial too, read with `ray_ipc_handle_serial` right after the open. Before it sends on the handle, it checks that the serial is still the one there, and it closes with `ray_ipc_close_serial`. Do not use `opened_ns` from `ray_ipc_tx_info` for this check: it is wall-clock time, and two connections opened within one tick of a coarse clock share it.
 
 ```c
