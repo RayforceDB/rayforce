@@ -53989,10 +53989,27 @@ static bool if_twin_agg_fn(ray_t* e, ray_t* tbl, bool arm, int depth, ray_t** er
 
 static ray_t* if_twin_alone(ray_t* dict, ray_t* tbl, int64_t kid, ray_t* x, bool beside, unsigned plan);
 
+/* Keep the aggregate conditions that give the output its shape, with the
+ * chosen expression in every arm. The original form may be shared. */
+static ray_t* if_twin_keep(ray_t* e, ray_t* a, ray_t** err) {
+    ray_t* out = ray_alloc_copy(e);
+    if (!out || RAY_IS_ERR(out)) { if (!*err) *err = out ? out : ray_error("oom", NULL); return NULL; }
+    ray_t** os = (ray_t**)ray_data(out);
+    for (int64_t i = 2; i < out->len; i++) {
+        if (i % 2 && i + 1 < out->len) continue;   /* a condition */
+        ray_retain(a);
+        if (os[i]) ray_release(os[i]);
+        os[i] = a;
+    }
+    return out;
+}
+
 /* `e` with each `if` (if_twin_one) replaced by the arm it takes over the
  * rows `dict` keeps, owned; NULL when a condition is not fit to write in,
- * or raises.  *err: the query's error. */
-static ray_t* if_twin_taken(ray_t* e, ray_t* dict, ray_t* tbl, int64_t kid, unsigned plan, ray_t** err) {
+ * or raises.  `keep`: the if stays, each of its arms the arm it takes (a
+ * scalar, else NULL), so the output keeps the if's shape and reads no arm it
+ * does not take (#2342).  *err: the query's error. */
+static ray_t* if_twin_taken(ray_t* e, ray_t* dict, ray_t* tbl, int64_t kid, unsigned plan, bool keep, ray_t** err) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len || !if_twin_has_if(e)) { if (e) ray_retain(e); return e; }
     ray_t** el = (ray_t**)ray_data(e);
     if (ray_is_cond_fn(walk_head_form(el[0]))) {
@@ -54005,21 +54022,30 @@ static ray_t* if_twin_taken(ray_t* e, ray_t* dict, ray_t* tbl, int64_t kid, unsi
             int alloc = 0;
             ray_t* v = c && !RAY_IS_ERR(c) && ray_len(c) == 1 ? collection_elem(c, 0, &alloc) : NULL;
             bool known = v && !RAY_IS_ERR(v) && ray_is_atom(v), yes = known && is_truthy(v);
-            if (v && RAY_IS_ERR(v)) ray_error_free(v); else if (alloc) ray_release(v);
+            /* LIST cells belong to t; only transfer an owned boxing failure. */
+            if ((alloc && !v) || (v && RAY_IS_ERR(v))) {
+                if (c->type != RAY_LIST) *err = v ? v : ray_error("oom", NULL);
+                ray_release(t);
+                return NULL;
+            }
+            if (alloc) ray_release(v);
             ray_release(t);
             if (!known) return NULL;
             if (yes) break;
         }
         if (j >= e->len) return NULL;
         ray_t* a = el[j + 1 < e->len ? j + 1 : j];
-        if (a) ray_retain(a);
-        return a;
+        if (!keep) { if (a) ray_retain(a); return a; }
+        /* only a scalar arm is written: a collection beside rows raises as
+         * its own, which the written if would not (#2522) */
+        if (!a || a->type >= 0) return NULL;
+        return if_twin_keep(e, a, err);
     }
     ray_t* out = ray_alloc_copy(e);
     if (!out || RAY_IS_ERR(out)) { if (!*err) *err = out ? out : ray_error("oom", NULL); return NULL; }
     ray_t** os = (ray_t**)ray_data(out);
     for (int64_t i = 1; i < out->len; i++) {
-        ray_t* a = if_twin_taken(os[i], dict, tbl, kid, plan, err);
+        ray_t* a = if_twin_taken(os[i], dict, tbl, kid, plan, keep, err);
         if (!a && os[i]) { ray_release(out); return NULL; }
         if (os[i]) ray_release(os[i]);
         os[i] = a;   /* owned */
@@ -54027,13 +54053,98 @@ static ray_t* if_twin_taken(ray_t* e, ray_t* dict, ray_t* tbl, int64_t kid, unsi
     return out;
 }
 
+/* Does an arm of an if in `e` (`arm`: `e` is in one) hold an aggregate
+ * handed a call or a name that reads no column, (sum (til n))?  The text
+ * only: if_twin_arg_fit would evaluate it, in an arm the direct call may
+ * never run (#2335). */
+static bool if_twin_lazy_arm(ray_t* e, ray_t* tbl, bool arm, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len || depth > 64) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (arm && e->len > 1 && is_agg_expr(e))
+        for (int64_t i = 1; i < e->len; i++) {
+            ray_t* a = el[i];
+            bool call = a && a->type == RAY_LIST && !(a->attrs & ATTR_QUOTED) && a->len > 0;
+            if ((call || (a && a->type == -RAY_SYM && !(a->attrs & ATTR_QUOTED))) && expr_reads_no_column(a, tbl)) return true;
+        }
+    bool cond = ray_is_cond_fn(walk_head_form(el[0]));
+    for (int64_t i = 1; i < e->len; i++)
+        if (if_twin_lazy_arm(el[i], tbl, arm || (cond && (i % 2 == 0 || i + 1 == e->len)), depth + 1)) return true;
+    return false;
+}
+
+/* An unused arm can still promote an integer to a float, as (avg (til n))
+ * does. Prove an integer scalar from the form alone, without compiling or
+ * evaluating the aggregate's source. */
+static bool if_twin_integer_arm(ray_t* a, ray_t* tbl) {
+    if (!a || a->type != RAY_LIST) return a && a->type == -RAY_I64;
+    if ((a->attrs & ATTR_QUOTED) || a->len != 2 || !is_agg_expr(a)) return false;
+    ray_t** el = (ray_t**)ray_data(a);
+    uint16_t op = resolve_agg_opcode(el[0]->i64);
+    if (op == OP_COUNT) return true;
+    if (op != OP_SUM && op != OP_PROD && op != OP_MIN && op != OP_MAX && op != OP_FIRST && op != OP_LAST)
+        return false;
+    ray_t* src = el[1];
+    if (!src || src->type != RAY_LIST || (src->attrs & ATTR_QUOTED) || src->len != 2) return false;
+    ray_t* fn = fv_head_builtin(src, tbl);
+    return fn && fn->type == RAY_UNARY && (ray_unary_fn)(uintptr_t)fn->i64 == ray_til_fn;
+}
+
+/* A constant alone would spread over the rows. Restore the aggregate
+ * conditions around each chosen scalar, even under an elementwise call.
+ * if_twin_taken copied those calls and retained unchanged subtrees. Only
+ * the copies may be edited. A row arm, text or a collection can change
+ * how the select spreads the answer, so leave those forms alone. */
+static bool if_twin_keep_scalar(ray_t* e, ray_t** taken, ray_t* tbl, ray_t** err) {
+    ray_t* t = *taken;
+    if (t == e) return true;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (ray_is_cond_fn(walk_head_form(el[0]))) {
+        if (!if_twin_elementwise(t, tbl, false, 0) || if_twin_lazy_arm(t, tbl, true, 0)) return false;
+        for (int64_t i = 2; i < e->len; i += i + 2 < e->len ? 2 : 1)
+            if (el[i] != t && !if_twin_integer_arm(el[i], tbl)) return false;
+        int8_t type = t->type < 0 ? -t->type : select_proj_type(t, tbl);
+        if (type != RAY_I64 && type != RAY_F64) return false;
+        ray_t* kept = if_twin_keep(e, t, err);
+        if (!kept) return false;
+        ray_release(t);
+        *taken = kept;
+        return true;
+    }
+    ray_t** args = (ray_t**)ray_data(t);
+    for (int64_t i = 1; i < e->len; i++)
+        if (!if_twin_keep_scalar(el[i], &args[i], tbl, err)) return false;
+    return true;
+}
+
 /* The form to write for `x` (consumed), or NULL to leave the output as it
  * was.  With no function under an aggregate it is x.  With one only in an
- * arm not taken it is the arm taken, or x when that reads no column. */
+ * arm not taken it is the arm taken, or x when that reads no column.  When
+ * an arm aggregates what reads no column (if_twin_lazy_arm), the arm taken
+ * is found first and only it is looked at: one that reads a column, holds
+ * no aggregate and is fit to write in is written, so an arm not taken is
+ * never evaluated, by the look or by the written select (#2335).  A
+ * scalar needs the if's aggregate conditions to keep its shape (#2342). */
 static ray_t* if_twin_form(ray_t* x, ray_t* dict, ray_t* tbl, int64_t kid, unsigned plan, ray_t** err) {
+    if (if_twin_lazy_arm(x, tbl, false, 0)) {
+        ray_t* t = if_twin_taken(x, dict, tbl, kid, plan, false, err);
+        bool fit = t && !*err && !if_twin_agg_fn(t, tbl, true, 0, err) && !*err;
+        bool col = fit && !expr_reads_no_column(t, tbl) && !select_fallback_has_agg(t);
+        if (col || (fit && if_twin_keep_scalar(x, &t, tbl, err))) {
+            ray_release(x);
+            return t;
+        }
+        if (t) ray_release(t);
+        if (*err) { ray_release(x); return NULL; }
+        if (fit) return x;
+        /* no arm known, or the one taken is not fit: as below, whose
+         * if_twin_taken would find the same */
+        if (!if_twin_agg_fn(x, tbl, false, 0, err) && !*err) return x;
+        ray_release(x);
+        return NULL;
+    }
     bool fn = if_twin_agg_fn(x, tbl, false, 0, err);
     if (!fn && !*err) return x;
-    ray_t* t = *err ? NULL : if_twin_taken(x, dict, tbl, kid, plan, err);
+    ray_t* t = *err ? NULL : if_twin_taken(x, dict, tbl, kid, plan, false, err);
     bool fit = t && !*err && !if_twin_agg_fn(t, tbl, true, 0, err) && !*err;
     if (fit && !expr_reads_no_column(t, tbl)) { ray_release(x); return t; }
     if (t) ray_release(t);
@@ -54394,12 +54505,27 @@ static ray_t* select_if_twins_run(ray_t* dict, ray_t* tbl, unsigned plan) {
     if (RAY_IS_ERR(base)) { if (r) ray_error_free(base); else r = base; base = NULL; }
     if (nx && base && !r) {
         r = if_twin_all(base, keys, xs, nd, plan);
+        /* the written forms raised: an arm not taken may be what raised,
+         * which the direct call never runs.  Each if whose taken arm is a
+         * scalar is written once more with that arm in every arm, and run
+         * once (#2342) */
+        bool kept = false;
+        for (int64_t i = 0; i < nd && !r && !kept; i++) kept = xs[i] && if_twin_has_if(xs[i]);
+        if (kept) {
+            bool written = false;
+            for (int64_t i = 0; i < nd && !r; i++) {
+                if (!xs[i] || !if_twin_has_if(xs[i])) continue;
+                ray_t* t = if_twin_taken(xs[i], dict, tbl, sym_cell_runtime_id(keys, i), plan, true, &r);
+                if (t) { ray_release(xs[i]); xs[i] = t; written = true; }
+            }
+            if (written && !r) r = if_twin_all(base, keys, xs, nd, plan);
+        }
         /* one of several raises: each is asked on its own, once, and the
          * select run with those that answer; when that raises too, a
          * collection of one standing beside rows, each is asked once more
-         * beside a column.  So n such outputs cost 2n selects of one
-         * output and three of them all, at most, and one more of every
-         * written form when an output was dropped (below, #2481). */
+         * beside a column. This isolation step tries each output at most
+         * twice, apart from the condition probes and full retry above
+         * and the written forms retried below (#2481). */
         for (int beside = 0; beside < 2 && !r && nx > 1; beside++) {
             int64_t kept = 0;
             for (int64_t i = 0; i < nd && !r; i++) {

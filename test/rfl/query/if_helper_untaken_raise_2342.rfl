@@ -1,0 +1,41 @@
+;; #2342: an if in a helper whose arm not taken raises, and which aggregates a
+;; call that reads no column, answers in a select as the direct call does: the
+;; arm not taken is not run, so the select answers the taken arm's value.  It
+;; answered [0 0 0 0] (keyless, and with where: when no row was kept) because
+;; the written if ran the arm cell by cell.  Grouped and update forms are as
+;; before.
+(set T (table [i s k] (list [3 1 4 1] ['p 'q 'p 'q] [1 2 1 2])))
+(set d (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 3))) (> (sum i) 5) 7 0)))
+(d [3 1 4 1] ['p 'q 'p 'q]) -- 7
+(at (update {r: (d i s) from: T}) 'r) -- [7 7 7 7]
+(at (select {r: (d i s) from: T}) 'r) -- [7]
+(at (select {r: (d i s) from: T where: (> i 1)}) 'r) -- [7]
+(at (select {r: (d i s) from: T where: (> i 100)}) 'r) -- [0]
+(at (select {r: (d i s) from: T by: k}) 'r) -- [7 0]
+(at (select {r: (+ 1 (d i s)) from: T}) 'r) -- [8]
+;; the same with the arm not taken a sum of the symbol, and with the if's
+;; untaken arm a sum of the column the select reads
+(set d3 (fn [i s] (if (> (sum i) 50) (+ (sum s) 3) (> (sum i) 5) 7 0)))
+(at (select {r: (d3 i s) from: T}) 'r) -- [7]
+(at (select {r: (d3 i s) from: T where: (> i 1)}) 'r) -- [7]
+(at (select {r: (d3 i s) from: T by: k}) 'r) -- [7 0]
+(set d4 (fn [i s] (if (> (sum i) 50) (sum s) (> (sum i) 5) 7 0)))
+(at (select {r: (d4 i s) from: T}) 'r) -- [7]
+(at (select {r: (d4 i s) from: T where: (> i 1)}) 'r) -- [7]
+(at (select {r: (d4 i s) from: T by: k}) 'r) -- [7 0]
+(at (update {r: (d4 i s) from: T}) 'r) -- [7 7 7 7]
+;; the arm not taken that is no raise: as before
+(set dn (fn [i s] (if (> (sum i) 50) (+ (sum i) (sum (til 3))) (> (sum i) 5) 7 0)))
+(at (select {r: (dn i s) from: T}) 'r) -- [7]
+(at (select {r: (dn i s) from: T where: (> i 100)}) 'r) -- [0]
+(at (select {r: (dn i s) from: T by: k}) 'r) -- [7 0]
+;; the arm taken that raises for the group it takes: the direct call's error
+(set dt (fn [i s] (if (> (sum i) 5) 7 (sum s))))
+(dt [3 1 4 1] ['p 'q 'p 'q]) -- 7
+(at (select {r: (dt i s) from: T}) 'r) -- [7]
+(select {r: (dt i s) from: T by: k}) !- type
+(dt [1 2] ['p 'q]) !- type
+;; Other outputs still determine shape and must not hide a length error.
+(at (select {r: (d i s) total: (sum i) from: T}) 'r) -- [7]
+(at (select {r: (d i s) total: (sum i) from: T}) 'total) -- [9]
+(select {r: (d i s) a: (if (> (sum i) 5) (distinct [7 7 3]) i) b: i from: T}) !- length
