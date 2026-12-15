@@ -90,9 +90,12 @@ static inline void ray_qlog_begin(ray_qlog_ctx_t* c) {
 
 /* Close a query and append its summary row.  No-op when logging was off at
  * begin.  `src` is the query source (truncated to RAY_QLOG_QUERY_MAX); `result`
- * is the final, materialized result (an error object sets a non-ok status). */
+ * is the final, materialized result (an error object sets a non-ok status).
+ * `dropped` is the code of an error the caller freed rather than return (an
+ * `.ipc.on.async` hook's, #1962), NULL for none; it sets the status as
+ * `result` would have. */
 void ray_qlog_end(ray_qlog_ctx_t* c, const char* src, size_t src_len,
-                  ray_t* result);
+                  ray_t* result, const char* dropped);
 
 /* Materialize the ring into a fresh table (oldest row first).  Returns an
  * empty, well-formed table when the ring is empty. */

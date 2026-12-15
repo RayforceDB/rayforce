@@ -1087,12 +1087,13 @@ static test_result_t test_ipc_poll_based_listen(void) {
  * call. */
 #if !defined(RAY_OS_WINDOWS)
 #define NEEDS_CLIENT_PROCESS()
-static const char* client_run(bool restricted, const char* body) {
+/* client_run on listeners the caller opened on the runtime's poll: `body`
+ * runs after (set P ...), (set P1 ...) .. one per listener, and the
+ * listeners are closed after. */
+static const char* client_run_on(const int64_t* ids, int n, const char* body) {
     static char text[4096];
     ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
-    ray_poll_set_restricted(poll, restricted);
-    int64_t id = ray_ipc_listen(poll, 0);
-    if (id < 0) return NULL;
+    for (int i = 0; i < n; i++) if (ids[i] < 0) return NULL;
     char base[1024], path[1024], cmd[1024];
     TEST_PATHF(base, "%s", ray_test_tmp("/tmp/ipc_client"));
     TEST_PATHF(path, "%s.done", base);
@@ -1100,7 +1101,13 @@ static const char* client_run(bool restricted, const char* body) {
     TEST_PATHF(path, "%s.rfl", base);
     FILE* f = fopen(path, "w");
     if (!f) return NULL;
-    fprintf(f, "(set P \"127.0.0.1:%u\")\n%s\n", (unsigned)get_listen_port((ray_sock_t)ray_poll_get(poll, id)->fd), body);
+    for (int i = 0; i < n; i++) {
+        char name[16] = "P";
+        if (i) snprintf(name, sizeof name, "P%d", i);
+        fprintf(f, "(set %s \"127.0.0.1:%u\")\n", name,
+                (unsigned)get_listen_port((ray_sock_t)ray_poll_get(poll, ids[i])->fd));
+    }
+    fprintf(f, "%s\n", body);
     fclose(f);
     TEST_PATHF(cmd, "(./rayforce %s.rfl </dev/null >%s.out 2>&1; touch %s.done) &", base, base, base);
     if (system(cmd) != 0) return NULL;
@@ -1108,7 +1115,7 @@ static const char* client_run(bool restricted, const char* body) {
     for (int i = 0; i < 3000 && access(path, F_OK) != 0; i++) ray_poll_run_for(poll, 10);
     bool done = access(path, F_OK) == 0;
     ray_poll_run_for(poll, 0);
-    ray_poll_deregister(poll, id);
+    for (int i = 0; i < n; i++) ray_poll_deregister(poll, ids[i]);
     remove(path);
     TEST_PATHF(path, "%s.out", base);
     f = fopen(path, "r");
@@ -1119,8 +1126,15 @@ static const char* client_run(bool restricted, const char* body) {
     remove(path);
     return done ? text : NULL;
 }
+static const char* client_run(bool restricted, const char* body) {
+    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    ray_poll_set_restricted(poll, restricted);
+    int64_t id = ray_ipc_listen(poll, 0);
+    return client_run_on(&id, 1, body);
+}
 #else
 #define NEEDS_CLIENT_PROCESS() SKIP("starts its client through a POSIX shell")
+static const char* client_run_on(const int64_t* ids, int n, const char* body) { (void)ids; (void)n; (void)body; return NULL; }
 static const char* client_run(bool restricted, const char* body) { (void)restricted; (void)body; return NULL; }
 #endif
 
@@ -1174,6 +1188,45 @@ static test_result_t test_ipc_poll_public_restricted(void) {
     PASS();
 }
 
+
+/* ---- test_ipc_listener_role -------------------------------------------- */
+/*
+ * #2601: one poll serving a read-only listener and a read-write one, each
+ * with its own password.  A write through the read-only listener is refused,
+ * the same write through the other runs, and the poll's own role (what its
+ * outbound connections take) stays as it was.  Disposable passwords only.
+ */
+static test_result_t test_ipc_listener_role(void) {
+    NEEDS_CLIENT_PROCESS();
+    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    TEST_ASSERT_NOT_NULL(poll);
+    int64_t ids[2] = { ray_ipc_listen_at(poll, "127.0.0.1", 0), ray_ipc_listen_at(poll, "127.0.0.1", 0) };
+    TEST_ASSERT(ids[0] >= 0 && ids[1] >= 0, "two listeners");
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, ids[0], "fixture-reader", true), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, ids[1], "fixture-writer", false), RAY_OK);
+    const char* out = client_run_on(ids, 2,
+        "(set r (.ipc.open (concat P \":u:fixture-reader\") 10000))\n"
+        "(set w (.ipc.open (concat P1 \":u:fixture-writer\") 10000))\n"
+        "(println (format \"%\" (try (.ipc.send r \"(+ 3 4)\" 10000) (fn [e] e))))\n"
+        "(println (format \"%\" (try (.ipc.send r \"(set __rf2601_ro 1)\" 10000) (fn [e] e))))\n"
+        "(println (format \"%\" (try (.ipc.send w \"(set __rf2601_rw 2)\" 10000) (fn [e] e))))\n"
+        "(println (format \"%\" (try (.ipc.open (concat P \":u:fixture-writer\") 10000) (fn [e] e))))\n");
+    TEST_ASSERT_NOT_NULL(out);
+    const char* l2 = strchr(out, '\n');
+    const char* l3 = l2 ? strchr(l2 + 1, '\n') : NULL;
+    const char* l4 = l3 ? strchr(l3 + 1, '\n') : NULL;
+    if (!l4) fprintf(stderr, "  client printed: %s\n", out);
+    TEST_ASSERT_NOT_NULL(l4);
+    TEST_ASSERT(strncmp(out, "7\n", 2) == 0, "the reader reads");
+    TEST_ASSERT(strncmp(l2 + 1, "{code:access ", 13) == 0, "the reader's write is refused");
+    TEST_ASSERT(strncmp(l3 + 1, "2\n", 2) == 0, "the writer writes");
+    TEST_ASSERT(strncmp(l4 + 1, "{code:", 6) == 0, "the writer's password does not open the reader's port");
+    TEST_ASSERT_NULL(ray_env_get_global(ray_sym_intern("__rf2601_ro", 11)));
+    ray_t* rw = ray_env_get_global(ray_sym_intern("__rf2601_rw", 11));
+    TEST_ASSERT(rw && rw->type == -RAY_I64 && rw->i64 == 2, "the write landed");
+    TEST_ASSERT_FALSE(ray_poll_auth_restricted(poll));
+    PASS();
+}
 /* ---- test_ipc_restricted_trusted_verb ---------------------------------- */
 /*
  * #787: a -U server whose read verb asks a peer for its half.  The verb is
@@ -1457,6 +1510,187 @@ static test_result_t test_ipc_poll_auth_reject(void) {
 }
 
 static int wire_recv_exact(ray_sock_t s, void* buf, size_t n);
+
+/* ---- per-listener password and role (#2601) ----------------------------- */
+
+static uint16_t listener_port_of(ray_poll_t* poll, int64_t id) {
+    int p = ray_poll_listener_port(poll, id);
+    return p > 0 ? (uint16_t)p : 0;
+}
+
+/* The public calls alone: a listener's own setting, the poll's as the
+ * fallback, and every id that is not a listener failing closed. */
+static test_result_t test_ipc_listener_auth_api(void) {
+    ray_poll_t* poll = ray_poll_create();
+    TEST_ASSERT_NOT_NULL(poll);
+    ray_poll_auth_set(poll, "fixture-poll", false);
+    int64_t ro = ray_ipc_listen_at(poll, "127.0.0.1", 0);
+    int64_t rw = ray_ipc_listen_at(poll, "127.0.0.1", 0);
+    int64_t plain = ray_ipc_listen_at(poll, "127.0.0.1", 0);
+    TEST_ASSERT(ro >= 0 && rw >= 0 && plain >= 0, "three listeners");
+
+    /* Nothing of their own yet: the poll's, as before. */
+    TEST_ASSERT_TRUE(ray_poll_listener_auth_required(poll, ro));
+    TEST_ASSERT_FALSE(ray_poll_listener_restricted(poll, ro));
+    TEST_ASSERT_TRUE(ray_poll_listener_auth_check(poll, ro, (const uint8_t*)"u:fixture-poll", 14));
+
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, ro, "fixture-ro", true), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, rw, "fixture-rw", false), RAY_OK);
+    TEST_ASSERT_TRUE(ray_poll_listener_restricted(poll, ro));
+    TEST_ASSERT_FALSE(ray_poll_listener_restricted(poll, rw));
+    TEST_ASSERT_TRUE(ray_poll_listener_auth_check(poll, ro, (const uint8_t*)"u:fixture-ro", 12));
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(poll, ro, (const uint8_t*)"u:fixture-rw", 12));
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(poll, ro, (const uint8_t*)"u:fixture-poll", 14));
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(poll, ro, (const uint8_t*)"u:fixture-r", 11));
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(poll, ro, NULL, 0));
+    TEST_ASSERT_TRUE(ray_poll_listener_auth_check(poll, rw, (const uint8_t*)"fixture-rw", 10));
+    /* The third keeps the poll's; the poll's own calls are unchanged. */
+    TEST_ASSERT_TRUE(ray_poll_listener_auth_check(poll, plain, (const uint8_t*)"u:fixture-poll", 14));
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(poll, plain, (const uint8_t*)"u:fixture-ro", 12));
+    TEST_ASSERT_TRUE(ray_poll_auth_check(poll, (const uint8_t*)"u:fixture-poll", 14));
+    TEST_ASSERT_FALSE(ray_poll_auth_restricted(poll));
+
+    /* A NULL password: no login on that listener, whatever the poll's. */
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, rw, NULL, true), RAY_OK);
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_required(poll, rw));
+    TEST_ASSERT_TRUE(ray_poll_listener_auth_check(poll, rw, NULL, 0));
+    TEST_ASSERT_TRUE(ray_poll_listener_restricted(poll, rw));
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, rw, "", false), RAY_OK);
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_required(poll, rw));
+
+    /* One past the bound is set and matches nothing (fails closed). */
+    char longpw[RAY_POLL_PASSWORD_MAX + 2];
+    memset(longpw, 'k', sizeof longpw - 1);
+    longpw[sizeof longpw - 1] = '\0';
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, rw, longpw, false), RAY_ERR_LIMIT);
+    TEST_ASSERT_TRUE(ray_poll_listener_auth_required(poll, rw));
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(poll, rw, (const uint8_t*)longpw, RAY_POLL_PASSWORD_MAX));
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(poll, rw, (const uint8_t*)"u:", 2));
+
+    /* Not a listener: a connection, nothing, a NULL poll.  Refused and
+     * failing closed. */
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, 99999, "x", false), RAY_ERR_DOMAIN);
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, -1, "x", false), RAY_ERR_DOMAIN);
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(NULL, ro, "x", false), RAY_ERR_DOMAIN);
+    TEST_ASSERT_TRUE(ray_poll_listener_auth_required(poll, 99999));
+    TEST_ASSERT_TRUE(ray_poll_listener_restricted(poll, 99999));
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(poll, 99999, (const uint8_t*)"u:fixture-poll", 14));
+    TEST_ASSERT_TRUE(ray_poll_listener_auth_required(NULL, ro));
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(NULL, ro, (const uint8_t*)"u:x", 3));
+    TEST_ASSERT_TRUE(ray_poll_listener_restricted(NULL, ro));
+
+    /* Closed: the setting goes with it, and a listener that takes the id
+     * again starts with the poll's. */
+    ray_poll_listener_close(poll, ro);
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(poll, ro, (const uint8_t*)"u:fixture-ro", 12));
+    TEST_ASSERT_TRUE(ray_poll_listener_restricted(poll, ro));
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, ro, "x", false), RAY_ERR_DOMAIN);
+    int64_t again = ray_ipc_listen_at(poll, "127.0.0.1", 0);
+    TEST_ASSERT_EQ_I(again, ro);
+    TEST_ASSERT_FALSE(ray_poll_listener_restricted(poll, again));
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(poll, again, (const uint8_t*)"u:fixture-ro", 12));
+    TEST_ASSERT_TRUE(ray_poll_listener_auth_check(poll, again, (const uint8_t*)"u:fixture-poll", 14));
+
+    /* Destroyed with settings in place: wiped and freed (ASan sees a leak). */
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, again, "fixture-again", true), RAY_OK);
+    ray_poll_destroy(poll);
+    PASS();
+}
+
+/* Over the wire: each listener asks for its own password, and one with
+ * none of its own asks for the poll's. */
+static test_result_t test_ipc_listener_auth_wire(void) {
+    ray_poll_t* poll = ray_poll_create();
+    TEST_ASSERT_NOT_NULL(poll);
+    ray_poll_auth_set(poll, "fixture-poll", false);
+    int64_t ro = ray_ipc_listen_at(poll, "127.0.0.1", 0);
+    int64_t rw = ray_ipc_listen_at(poll, "127.0.0.1", 0);
+    int64_t plain = ray_ipc_listen_at(poll, "127.0.0.1", 0);
+    TEST_ASSERT(ro >= 0 && rw >= 0 && plain >= 0, "three listeners");
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, ro, "fixture-ro", true), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, rw, NULL, false), RAY_OK);
+    uint16_t pro = listener_port_of(poll, ro), prw = listener_port_of(poll, rw),
+             ppl = listener_port_of(poll, plain);
+    TEST_ASSERT(pro && prw && ppl, "ports");
+
+    ray_vm_t* srv_vm = make_server_vm();
+    TEST_ASSERT_NOT_NULL(srv_vm);
+    poll_thread_ctx_t pctx = { .poll = poll, .vm = srv_vm, .running = 1 };
+    ray_thread_t tid;
+    ray_thread_create(&tid, (void(*)(void*))poll_server_thread_fn, &pctx);
+    sleep_ms(20);
+
+    int64_t h_ro      = ray_ipc_connect("127.0.0.1", pro, "u", "fixture-ro", 0);
+    int64_t h_ro_poll = ray_ipc_connect("127.0.0.1", pro, "u", "fixture-poll", 0);
+    int64_t h_ro_none = ray_ipc_connect("127.0.0.1", pro, NULL, NULL, 0);
+    int64_t h_rw      = ray_ipc_connect("127.0.0.1", prw, NULL, NULL, 0);
+    int64_t h_pl      = ray_ipc_connect("127.0.0.1", ppl, "u", "fixture-poll", 0);
+    int64_t h_pl_ro   = ray_ipc_connect("127.0.0.1", ppl, "u", "fixture-ro", 0);
+    if (h_ro >= 0) ray_ipc_close(h_ro);
+    if (h_rw >= 0) ray_ipc_close(h_rw);
+    if (h_pl >= 0) ray_ipc_close(h_pl);
+
+    poll_stop(poll, ppl);
+    ray_thread_join(tid);
+    ray_poll_destroy(poll);
+    ray_sys_free(srv_vm);
+
+    TEST_ASSERT(h_ro >= 0, "the read-only listener takes its own password");
+    TEST_ASSERT_EQ_I(h_ro_poll, RAY_IPC_ERR_AUTH_FAILED);
+    TEST_ASSERT_EQ_I(h_ro_none, RAY_IPC_ERR_AUTH_NEEDED);
+    TEST_ASSERT(h_rw >= 0, "a listener set to no password asks for none");
+    TEST_ASSERT(h_pl >= 0, "a listener with no setting takes the poll's password");
+    TEST_ASSERT_EQ_I(h_pl_ro, RAY_IPC_ERR_AUTH_FAILED);
+    PASS();
+}
+
+/* A login pending when the listener's setting changes, and when the
+ * listener closes, is decided by the setting it was accepted under: the new
+ * password does not apply to it, and the old one, shared with the closed
+ * listener, is still there to check (ASan: no use after free). */
+static test_result_t test_ipc_listener_auth_pending_login(void) {
+    ray_poll_t* poll = ray_poll_create();
+    TEST_ASSERT_NOT_NULL(poll);
+    int64_t id = ray_ipc_listen_at(poll, "127.0.0.1", 0);
+    TEST_ASSERT(id >= 0, "listener");
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, id, "fixture-old", false), RAY_OK);
+    uint16_t port = listener_port_of(poll, id);
+
+    ray_sock_t s[2];
+    for (int i = 0; i < 2; i++) {
+        s[i] = ray_sock_connect("127.0.0.1", port, 2000);
+        TEST_ASSERT(s[i] != RAY_INVALID_SOCK, "connect");
+        uint8_t hs[2] = { RAY_SERDE_WIRE_VERSION, 0x00 };
+        TEST_ASSERT_EQ_I(ray_sock_send(s[i], hs, 2), 2);
+    }
+    for (int i = 0; i < 20; i++) ray_poll_run_for(poll, 5);
+    for (int i = 0; i < 2; i++) {
+        uint8_t resp[2];
+        TEST_ASSERT_EQ_I(wire_recv_exact(s[i], resp, 2), 0);
+        TEST_ASSERT_EQ_I(resp[1] & 0x01, 0x01);          /* a login is asked for */
+    }
+
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, id, "fixture-new", false), RAY_OK);
+    ray_poll_listener_close(poll, id);
+
+    static const char old_creds[] = "u:fixture-old", new_creds[] = "u:fixture-new";
+    uint8_t m0[1 + sizeof old_creds], m1[1 + sizeof new_creds];
+    m0[0] = (uint8_t)sizeof old_creds; memcpy(m0 + 1, old_creds, sizeof old_creds);
+    m1[0] = (uint8_t)sizeof new_creds; memcpy(m1 + 1, new_creds, sizeof new_creds);
+    TEST_ASSERT_EQ_I(ray_sock_send(s[0], m0, sizeof m0), (int64_t)sizeof m0);
+    TEST_ASSERT_EQ_I(ray_sock_send(s[1], m1, sizeof m1), (int64_t)sizeof m1);
+    for (int i = 0; i < 20; i++) ray_poll_run_for(poll, 5);
+    uint8_t r0 = 0xff, r1 = 0xff;
+    int g0 = wire_recv_exact(s[0], &r0, 1), g1 = wire_recv_exact(s[1], &r1, 1);
+    ray_sock_close(s[0]);
+    ray_sock_close(s[1]);
+    ray_poll_destroy(poll);
+    TEST_ASSERT_EQ_I(g0, 0);
+    TEST_ASSERT_EQ_I(r0, 0x00);   /* the password it was accepted under */
+    TEST_ASSERT_EQ_I(g1, 0);
+    TEST_ASSERT_EQ_I(r1, 0x01);   /* the later setting is not its */
+    PASS();
+}
 
 /* ---- test_ipc_poll_handshake_version_mismatch --------------------------- */
 /*
@@ -7054,6 +7288,10 @@ const test_entry_t ipc_entries[] = {
     { "ipc/restricted_trusted_replay",  test_ipc_restricted_trusted_replay,      ipc_setup, ipc_teardown },
     { "ipc/poll_auth_creds_path",        test_ipc_poll_auth_creds_path,           ipc_setup, ipc_teardown },
     { "ipc/poll_auth_reject",           test_ipc_poll_auth_reject,               ipc_setup, ipc_teardown },
+    { "ipc/listener_auth_api",          test_ipc_listener_auth_api,              ipc_setup, ipc_teardown },
+    { "ipc/listener_auth_wire",         test_ipc_listener_auth_wire,             ipc_setup, ipc_teardown },
+    { "ipc/listener_auth_pending_login", test_ipc_listener_auth_pending_login,   ipc_setup, ipc_teardown },
+    { "ipc/listener_role",              test_ipc_listener_role,                  ipc_setup, ipc_teardown },
     { "ipc/poll_handshake_version_mismatch", test_ipc_poll_handshake_version_mismatch, ipc_setup, ipc_teardown },
     { "ipc/send_large_compressible",    test_ipc_send_large_compressible,        ipc_setup, ipc_teardown },
     { "ipc/journal_path",               test_ipc_journal_path,                   ipc_setup, ipc_teardown },
