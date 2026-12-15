@@ -25,6 +25,7 @@
 #include "table/dict.h"
 #include "core/runtime.h"
 #include "core/platform.h"   /* ray_stack_short: the depth guard */
+#include "core/timer.h"      /* ray_time_now_ns: the --query-time deadline */
 #include "lang/internal.h"
 #include "app/repl.h"
 #include "lang/env.h"
@@ -179,9 +180,19 @@ static void affine_sum_cache_clear(void) {
  * Both live in one word, so a checkpoint still costs one relaxed load and
  * a branch; only a pending cancel takes the slow path that asks whether it
  * is addressed to the calling thread.  Every access is a lock-free atomic:
- * the signal handlers set the bits and read the request owner. */
+ * the signal handlers set the bits and read the request owner.
+ *
+ * The same word carries the request deadline (--query-time, #2505):
+ * ARMED while a request with a time limit runs, LIMIT once its deadline
+ * has passed.  Both are for the thread evaluating that request and the
+ * pool workers running its dispatch.  With no limit set neither bit is
+ * ever set, so a checkpoint reads no clock; with one, the checkpoints take
+ * the slow path, which reads the monotonic clock (see query_time_due). */
 #define CANCEL_PROCESS 1u
 #define CANCEL_REQUEST 2u
+#define CANCEL_ARMED   4u
+#define CANCEL_LIMIT   8u
+#define CANCEL_DEADLINE (CANCEL_ARMED | CANCEL_LIMIT)
 static _Atomic unsigned g_eval_interrupted = 0;
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2,
                "the interrupt flag is set from signal handlers: it must be lock-free");
@@ -210,18 +221,77 @@ static bool cancel_on_request_thread(void) {
            atomic_load_explicit(&g_cancel_dispatcher, memory_order_acquire) == rq;
 }
 
-/* Whether the cancels pending in `w` are addressed to the calling thread. */
-static bool cancel_applies(unsigned w) {
-    bool req = cancel_on_request_thread();
-    if ((w & CANCEL_REQUEST) && req) return true;
-    if (w & CANCEL_PROCESS)
-        return !(req && atomic_load_explicit(&g_cancel_waiters, memory_order_acquire) > 0);
-    return false;
+/* ── The request deadline (--query-time, #2505) ──
+ * The limit in ms (0 = none), and for the request it is armed for: its
+ * thread, the monotonic ns it started at and its deadline, the limit it
+ * started with, and the ns it had run when a checkpoint found the deadline
+ * passed.  Written by that thread at the request's begin and end only,
+ * with the ARMED bit clear; read by its checkpoints and its dispatch's
+ * workers while the bit is set. */
+static _Atomic int64_t      g_qt_limit_ms     = 0;
+static _Atomic(const void*) g_qt_thread       = NULL;
+static _Atomic int64_t      g_qt_start_ns     = 0;
+static _Atomic int64_t      g_qt_deadline_ns  = 0;
+static _Atomic int64_t      g_qt_req_limit_ms = 0;
+static _Atomic int64_t      g_qt_elapsed_ns   = 0;
+/* The interpreter's checkpoints (a compiled call, a backward jump) come
+ * every few nanoseconds: they read the clock at every QT_SPARSE-th visit
+ * only (the #2505 benchmark: about 0.3 ns a call, against about 11 ns for
+ * a read at each).  Row-block and worker checkpoints (ray_interrupted)
+ * read it at each visit. */
+#define QT_SPARSE 64u
+static _Thread_local uint32_t t_qt_skip;
+
+/* Whether the deadline armed is the calling thread's: it evaluates the
+ * request, or it is a worker running that thread's dispatch. */
+static bool query_time_on_thread(void) {
+    const void* dt = atomic_load_explicit(&g_qt_thread, memory_order_acquire);
+    if (!dt) return false;
+    if (dt == CANCEL_SELF()) return true;
+    return ray_pool_on_worker() &&
+           atomic_load_explicit(&g_cancel_dispatcher, memory_order_acquire) == dt;
 }
 
-/* The checkpoint's slow path, taken only while some cancel is pending. */
+/* The deadline bits in `w` stop the calling thread: the deadline has
+ * passed, or, read now, it is past.  The first to find it past sets LIMIT
+ * and records the time run; the pool is cancelled, so the workers of a
+ * dispatch in flight stop at their next ticket as at a cancel. */
+static bool query_time_due(unsigned w, bool sparse) {
+    if (!(w & CANCEL_DEADLINE) || !query_time_on_thread()) return false;
+    if (w & CANCEL_LIMIT) return true;
+    if (sparse && (t_qt_skip++ % QT_SPARSE) != 0) return false;
+    int64_t now = ray_time_now_ns();
+    if (now < atomic_load_explicit(&g_qt_deadline_ns, memory_order_acquire)) return false;
+    int64_t none = 0;
+    atomic_compare_exchange_strong_explicit(
+        &g_qt_elapsed_ns, &none,
+        now - atomic_load_explicit(&g_qt_start_ns, memory_order_relaxed),
+        memory_order_relaxed, memory_order_relaxed);
+    atomic_fetch_or_explicit(&g_eval_interrupted, CANCEL_LIMIT, memory_order_acq_rel);
+    ray_cancel();
+    return true;
+}
+
+/* Whether the cancels pending in `w` are addressed to the calling thread.
+ * `sparse`: an interpreter checkpoint, which reads the clock less often. */
+static bool cancel_applies_at(unsigned w, bool sparse) {
+    bool req = cancel_on_request_thread();
+    if ((w & CANCEL_REQUEST) && req) return true;
+    if ((w & CANCEL_PROCESS) &&
+        !(req && atomic_load_explicit(&g_cancel_waiters, memory_order_acquire) > 0))
+        return true;
+    return query_time_due(w, sparse);
+}
+static bool cancel_applies(unsigned w) { return cancel_applies_at(w, false); }
+
+/* The checkpoint's slow path, taken only while some cancel is pending or a
+ * deadline is armed. */
 __attribute__((noinline, cold)) static bool cancel_applies_now(void) {
-    return cancel_applies(atomic_load_explicit(&g_eval_interrupted, memory_order_acquire));
+    unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
+    /* An armed deadline and nothing else, the case of every checkpoint of a
+     * limited request: only every QT_SPARSE-th visit looks further. */
+    if (w == CANCEL_ARMED && (t_qt_skip++ % QT_SPARSE) != 0) return false;
+    return cancel_applies_at(w, w != CANCEL_ARMED);
 }
 
 /* The hot-path read: a plain load on every target, ordering nothing; a
@@ -246,11 +316,11 @@ void ray_request_interrupt(void) {
         ray_cancel();
 }
 /* Clears the process cancel.  The pool's flag is reset with it unless a
- * request cancel is pending, which may be what set it. */
+ * request cancel or a passed deadline is pending, which may be what set it. */
 void ray_clear_interrupt(void) {
     unsigned old = atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_PROCESS,
                                              memory_order_acq_rel);
-    if (!(old & CANCEL_REQUEST)) ray_cancel_reset();
+    if (!(old & (CANCEL_REQUEST | CANCEL_LIMIT))) ray_cancel_reset();
 }
 bool ray_interrupted(void) {
     unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
@@ -280,7 +350,7 @@ bool ray_take_interrupt(void) {
     unsigned old = atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_PROCESS,
                                              memory_order_acq_rel);
     if (!(old & CANCEL_PROCESS)) return false;
-    if (!(old & CANCEL_REQUEST)) ray_cancel_reset();
+    if (!(old & (CANCEL_REQUEST | CANCEL_LIMIT))) ray_cancel_reset();
     return true;
 }
 bool ray_interrupt_pending(void) {
@@ -328,7 +398,7 @@ void ray_cancel_request_end(const ray_cancel_save_t* save) {
     else
         old = atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_REQUEST, memory_order_acq_rel);
     atomic_store_explicit(&g_cancel_req_thread, save->thread, memory_order_release);
-    if ((old & CANCEL_REQUEST) && !save->cancelled && !(old & CANCEL_PROCESS))
+    if ((old & CANCEL_REQUEST) && !save->cancelled && !(old & (CANCEL_PROCESS | CANCEL_LIMIT)))
         ray_cancel_reset();
 }
 
@@ -350,15 +420,99 @@ void ray_cancel_dispatch(bool open) {
     unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
     if (!w) return;
     if (cancel_applies(w)) ray_cancel();
-    else ray_cancel_reset();
+    else if (w & ~CANCEL_ARMED) ray_cancel_reset();   /* an armed deadline alone is no cancel */
 }
 
-/* Test hook: no request owner, no waiter, no cancel. */
+/* ── --query-time (#2505) ── */
+
+void ray_query_time_set_limit(int64_t ms) {
+    atomic_store_explicit(&g_qt_limit_ms, ms < 0 ? 0 : ms, memory_order_relaxed);
+}
+int64_t ray_query_time_limit(void) {
+    return atomic_load_explicit(&g_qt_limit_ms, memory_order_relaxed);
+}
+
+/* A request starts on the calling thread.  The deadline of an outer
+ * request it runs nested in (served while that one waits in a sync send)
+ * is saved whole: absolute, and passed or not.  It keeps running
+ * meanwhile and comes back at the end.  The new request gets a fresh
+ * budget, or none with no limit set or limited false: then, with no outer
+ * deadline either, this is two atomic loads, and no clock is read. */
+void ray_query_time_begin(ray_query_time_save_t* save, bool limited) {
+    save->thread = atomic_load_explicit(&g_qt_thread, memory_order_acquire);
+    save->bits = 0;
+    int64_t lim = limited ? atomic_load_explicit(&g_qt_limit_ms, memory_order_relaxed) : 0;
+    if (!save->thread && !lim) return;
+    save->bits = atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_DEADLINE,
+                                           memory_order_acq_rel) & CANCEL_DEADLINE;
+    save->start_ns    = atomic_load_explicit(&g_qt_start_ns, memory_order_relaxed);
+    save->deadline_ns = atomic_load_explicit(&g_qt_deadline_ns, memory_order_relaxed);
+    save->limit_ms    = atomic_load_explicit(&g_qt_req_limit_ms, memory_order_relaxed);
+    save->elapsed_ns  = atomic_load_explicit(&g_qt_elapsed_ns, memory_order_relaxed);
+    atomic_store_explicit(&g_qt_thread, NULL, memory_order_release);
+    if (!lim) return;
+    int64_t now  = ray_time_now_ns();
+    int64_t span = lim > INT64_MAX / 1000000 ? INT64_MAX : lim * 1000000;
+    atomic_store_explicit(&g_qt_start_ns, now, memory_order_relaxed);
+    atomic_store_explicit(&g_qt_deadline_ns, now > INT64_MAX - span ? INT64_MAX : now + span,
+                          memory_order_relaxed);
+    atomic_store_explicit(&g_qt_req_limit_ms, lim, memory_order_relaxed);
+    atomic_store_explicit(&g_qt_elapsed_ns, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_qt_thread, CANCEL_SELF(), memory_order_release);
+    t_qt_skip = 0;
+    atomic_fetch_or_explicit(&g_eval_interrupted, CANCEL_ARMED, memory_order_release);
+}
+
+/* The request has returned.  Its deadline ends with it and the outer
+ * request's comes back (one that passed meanwhile stops that request at
+ * its first checkpoint back).  A pool cancel the deadline raised is reset
+ * unless another cancel is pending, which may want it.  When the deadline
+ * passed, whatever the request answered is released and a limit error
+ * returned in its place; else `result`. */
+ray_t* ray_query_time_end(const ray_query_time_save_t* save, ray_t* result) {
+    if (!save->thread && !atomic_load_explicit(&g_qt_thread, memory_order_relaxed))
+        return result;
+    unsigned old = atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_DEADLINE,
+                                             memory_order_acq_rel);
+    int64_t elapsed = atomic_load_explicit(&g_qt_elapsed_ns, memory_order_relaxed);
+    int64_t lim     = atomic_load_explicit(&g_qt_req_limit_ms, memory_order_relaxed);
+    atomic_store_explicit(&g_qt_thread, NULL, memory_order_release);
+    if (save->thread) {
+        atomic_store_explicit(&g_qt_start_ns, save->start_ns, memory_order_relaxed);
+        atomic_store_explicit(&g_qt_deadline_ns, save->deadline_ns, memory_order_relaxed);
+        atomic_store_explicit(&g_qt_req_limit_ms, save->limit_ms, memory_order_relaxed);
+        atomic_store_explicit(&g_qt_elapsed_ns, save->elapsed_ns, memory_order_relaxed);
+        atomic_store_explicit(&g_qt_thread, save->thread, memory_order_release);
+        t_qt_skip = 0;   /* the outer request's first checkpoint back reads the clock */
+        if (save->bits)
+            atomic_fetch_or_explicit(&g_eval_interrupted, save->bits, memory_order_release);
+    }
+    if (!(old & CANCEL_LIMIT)) return result;
+    if (!(old & (CANCEL_PROCESS | CANCEL_REQUEST)) && !(save->bits & CANCEL_LIMIT))
+        ray_cancel_reset();
+    /* Whatever it answered: a request that met no checkpoint after the one
+     * that found the deadline past finished, and is refused all the same. */
+    if (result && !RAY_IS_ERR(result)) ray_release(result);
+    else if (result && result != RAY_OOM_OBJ) ray_error_free(result);
+    return ray_error("limit", "query time %lld ms exceeds --query-time %lld ms",
+                     (long long)(elapsed / 1000000), (long long)lim);
+}
+
+/* The calling thread's request deadline has passed, the clock read now:
+ * for a wait no checkpoint bounds, as a sync send's for its reply. */
+bool ray_query_time_expired(void) {
+    unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
+    return (w & CANCEL_DEADLINE) && query_time_due(w, false);
+}
+
+/* Test hook: no request owner, no waiter, no cancel, no deadline. */
 void ray_cancel_state_reset_for_test(void) {
     atomic_store_explicit(&g_cancel_req_thread, NULL, memory_order_release);
     atomic_store_explicit(&g_cancel_dispatcher, NULL, memory_order_release);
     atomic_store_explicit(&g_cancel_waiters, 0, memory_order_release);
-    atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_REQUEST, memory_order_acq_rel);
+    atomic_store_explicit(&g_qt_thread, NULL, memory_order_release);
+    atomic_fetch_and_explicit(&g_eval_interrupted, ~(CANCEL_REQUEST | CANCEL_DEADLINE),
+                              memory_order_acq_rel);
 }
 
 /* Legacy internal names — thin wrappers kept for existing callers. */

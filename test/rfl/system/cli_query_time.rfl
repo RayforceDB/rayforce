@@ -1,0 +1,68 @@
+;; @requires: posix  (fixtures/checks run through a POSIX shell via .sys.exec)
+;; cli_query_time.rfl — --query-time MS bounds how long one request may
+;; evaluate (#2505): a REPL line or an IPC message past it ends with a limit
+;; error, the next request runs with a fresh budget, and the startup script
+;; and journaled requests are not limited.  A sync send the request waits in
+;; forwards a cancel to its server and the request answers limit.
+
+;; ---- a REPL line past the limit is refused; the lines after it run ----
+;; a builtin's wait (.time.sleep), and an interpreted loop
+(.sys.exec "printf '(.time.sleep 60000)\\n(+ 1 2)\\n(do (set i 0) (while 1 (set i (+ i 1))))\\n(+ 3 4)\\n' | ./rayforce --query-time 200 >/tmp/rfl_cqt.out 2>&1; [ $(grep -c 'limit: query time [0-9]* ms exceeds --query-time 200 ms' /tmp/rfl_cqt.out) -eq 2 ] || exit 99; grep -qx 3 /tmp/rfl_cqt.out || exit 98; grep -qx 7 /tmp/rfl_cqt.out") -- 0
+
+;; ---- a parallel query stops too, and the next one answers in full ----
+(.sys.exec "printf '(do (set i 0) (while 1 (set i (+ i (sum (til 1000000))))))\\n(sum (til 1000000))\\n' | ./rayforce --query-time 200 >/tmp/rfl_cqt.out 2>&1; grep -q 'limit: query time [0-9]* ms exceeds --query-time 200 ms' /tmp/rfl_cqt.out || exit 99; grep -qx 499999500000 /tmp/rfl_cqt.out") -- 0
+
+;; ---- under the limit, and without the flag, the same lines answer ----
+(.sys.exec "printf '(.time.sleep 50)\\n(+ 1 2)\\n' | ./rayforce --query-time 60000 2>&1 | grep -qx 3") -- 0
+(.sys.exec "printf '(.time.sleep 300)\\n(+ 1 2)\\n' | ./rayforce 2>&1 >/tmp/rfl_cqt.out; ! grep -q limit /tmp/rfl_cqt.out && grep -qx 3 /tmp/rfl_cqt.out") -- 0
+
+;; ---- the startup script is not limited; IPC requests after it are ----
+;; both payload shapes: a string, and an expression list
+(.sys.exec "rm -rf /tmp/rfl_cqts; mkdir -p /tmp/rfl_cqts; printf '(.time.sleep 400)\\n(set big 42)\\n' > /tmp/rfl_cqts/start.rfl") -- 0
+(.sys.exec "test/serve.sh /tmp/rfl_cqts/s --query-time 200 /tmp/rfl_cqts/start.rfl") -- 0
+(set h (.ipc.open (format "127.0.0.1:%" (trim (read "/tmp/rfl_cqts/s/port")))))
+(.ipc.send h "big") -- 42
+(set e (try (.ipc.send h "(.time.sleep 60000)") (fn [e] e)))
+(like (format "%" e) "*query time * ms exceeds --query-time 200 ms*") -- true
+(set e (try (.ipc.send h (list (quote .time.sleep) 60000)) (fn [e] e)))
+(like (format "%" e) "*query time * ms exceeds --query-time 200 ms*") -- true
+;; the next request has a fresh budget
+(.ipc.send h "(do (.time.sleep 100) (+ 1 2))") -- 3
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop /tmp/rfl_cqts/s") -- 0
+
+;; ---- a request waiting in a sync send on a slow peer: no checkpoint runs
+;; while it waits, so the wait looks at the deadline itself, forwards a
+;; cancel to the peer (which stops its own request) and answers limit ----
+(.sys.exec "test/serve.sh /tmp/rfl_cqts/slow") -- 0
+(.sys.exec "test/serve.sh /tmp/rfl_cqts/mid --query-time 300") -- 0
+(set h (.ipc.open (format "127.0.0.1:%" (trim (read "/tmp/rfl_cqts/mid/port")))))
+(set t0 (.time.mono))
+(set e (try (.ipc.send h (format "(do (set p (.ipc.open \"127.0.0.1:%\")) (.ipc.send p \"(.time.sleep 60000)\"))" (trim (read "/tmp/rfl_cqts/slow/port")))) (fn [e] e)))
+(like (format "%" e) "*query time * ms exceeds --query-time 300 ms*") -- true
+(< (- (.time.mono) t0) 30000) -- true
+;; the slow peer was cancelled, not left sleeping: it answers at once
+(set q (.ipc.open (format "127.0.0.1:%" (trim (read "/tmp/rfl_cqts/slow/port")))))
+(.ipc.send q "(+ 1 2)" 5000) -- 3
+(.ipc.close q)
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop /tmp/rfl_cqts/mid") -- 0
+(.sys.exec "test/serve.sh --stop /tmp/rfl_cqts/slow") -- 0
+
+;; ---- a journaled request is not limited, so recovery rebuilds the state
+;; the live server had ----
+(.sys.exec "test/serve.sh /tmp/rfl_cqts/j1 --query-time 100 -L /tmp/rfl_cqts/j") -- 0
+(set h (.ipc.open (format "127.0.0.1:%" (trim (read "/tmp/rfl_cqts/j1/port")))))
+(.ipc.send h "(do (.time.sleep 300) (set v 5))") -- 5
+(.ipc.send h "v") -- 5
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop /tmp/rfl_cqts/j1") -- 0
+
+;; ---- a value that is not a count of milliseconds is refused; --help
+;; lists the flag; .sys.args skips its value ----
+(.sys.exec "./rayforce --query-time abc </dev/null >/tmp/rfl_cqt.out 2>&1; rc=$?; grep -q 'query-time expects a count of milliseconds' /tmp/rfl_cqt.out || exit 98; [ $rc -eq 1 ]") -- 0
+(.sys.exec "./rayforce --query-time 0 </dev/null >/tmp/rfl_cqt.out 2>&1; [ $? -eq 1 ]") -- 0
+(.sys.exec "./rayforce --query-time -p 19971 </dev/null 2>&1 | grep -q \"expects a value, got flag '-p'\"") -- 0
+(.sys.exec "./rayforce --help 2>&1 | grep -q -- '--query-time MS'") -- 0
+
+(.sys.exec "rm -rf /tmp/rfl_cqt.out /tmp/rfl_cqts; true")
