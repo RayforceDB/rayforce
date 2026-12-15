@@ -45694,14 +45694,16 @@ split_aggs_read_free_vec(ray_t* dict, ray_t* tbl, ray_t** hexprs, int n_hidden,
     return false;
 }
 
-/* Does `e`, an aggregate argument that reads no column, name an output
- * written before key `before` of `keys`, as a plain name no lexical local
- * binds?  -1 when it also names a later output, holds a quoted symbol
- * naming an output or a form that binds names or keeps its text (a let,
- * a do, a lambda): such an argument keeps its route.  0 when it names
- * none. */
+/* Which outputs written before key `before` of `keys` (values `vals`) does
+ * `e`, an aggregate argument that reads no column, name as a plain name no
+ * lexical local binds?  Bit 1: an aggregate output, one value.  Bit 2: an
+ * output that is no aggregate, whose value is not known here ((+ a 1) is
+ * one value, (til 3) three), which the select reads as it did.  -1 when it
+ * also names a later output, holds a quoted symbol naming an output or a
+ * form that binds names or keeps its text (a let, a do, a lambda): such an
+ * argument keeps its route.  0 when it names none. */
 static bool walk_keeps_form(ray_t* h);
-static int agg_arg_prior_output(ray_t* e, ray_t* keys, int64_t before, int depth) {
+static int agg_arg_prior_output(ray_t* e, ray_t* keys, ray_t* vals, int64_t before, int depth) {
     if (!e || depth > 32) return -1;
     if (e->type == -RAY_SYM) {
         bool out = false;
@@ -45711,14 +45713,18 @@ static int agg_arg_prior_output(ray_t* e, ray_t* keys, int64_t before, int depth
         if (!out) return 0;
         if ((e->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(e->i64) ||
             !select_has_prior_output(keys, before, e->i64)) return -1;
-        return 1;
+        /* the latest earlier output of the name is the one read */
+        for (int64_t j = before - 1; j >= 0; j--)
+            if (sym_cell_runtime_id(keys, j) == e->i64)
+                return is_agg_expr(((ray_t**)ray_data(vals))[j]) ? 1 : 2;
+        return -1;
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return 0;
     ray_t** el = (ray_t**)ray_data(e);
     if (walk_keeps_form(el[0])) return -1;
     int hit = 0;
     for (int64_t i = 0; i < e->len; i++) {
-        int r = agg_arg_prior_output(el[i], keys, before, depth + 1);
+        int r = agg_arg_prior_output(el[i], keys, vals, before, depth + 1);
         if (r < 0) return -1;
         hit |= r;
     }
@@ -45750,21 +45756,25 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
         if (i > 0 && keyless_reads_dotted_output(v, keys, i, -1, false, 0)) { fits = false; break; }
         n_out++;
         if (is_agg_expr(v) && i > 0 && n_rw < CAP) {
-            /* an aggregate of an earlier output, which reads no column:
-             * that output is one value, so the aggregate is read over the
-             * one row the aggregates give, (count my) 1 and (first my)
-             * its value, never a global of its name (#2793) */
+            /* an aggregate of an earlier aggregate output, which reads
+             * no column: that output is one value, so the aggregate is
+             * read over the one row the aggregates give, (count my) 1 and
+             * (first my) its value, never a global of its name (#2793).
+             * One that also names an earlier output that is no aggregate
+             * ({a: (sum v) k: (+ a 1) r: (count k)}) is read as one select
+             * reads it, unsplit, which binds such an output; only when the
+             * select splits for another output is it read over that row. */
             ray_t** ae = (ray_t**)ray_data(v);
             int prior = 0;
             for (int64_t a = 1; a < ray_len(v) && prior >= 0; a++) {
                 int r = expr_contains_agg(ae[a]) || !expr_reads_no_column(ae[a], tbl)
-                      ? -1 : agg_arg_prior_output(ae[a], keys, i, 0);
+                      ? -1 : agg_arg_prior_output(ae[a], keys, vals, i, 0);
                 prior = r < 0 ? -1 : (prior | r);
             }
             if (prior > 0) {
                 ray_retain(v);
                 rws[n_rw] = v; rw_kid[n_rw] = kid; n_rw++;
-                any_free = true;
+                if (prior == 1) any_free = true;
                 continue;
             }
         }
