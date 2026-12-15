@@ -807,8 +807,9 @@ static _Thread_local ipc_reply_trace_t g_reply_trace;
  * hook's sync send reading its peer's frames) never sees the outer one's.
  * `.ipc.defer` acts only while `in_hook` is set: the `.ipc.on.sync` lambda
  * of a sync request is running.  `deferred` once it has, with the token it
- * answered; `hook_failed` when the hook then ended in an error, which is
- * sent as the reply in place of the deferred one. */
+ * answered; `hook_failed` when the request then ended in an error (the
+ * hook's own, or the --query-mem limit), which is sent as the reply in
+ * place of the deferred one. */
 typedef struct ipc_defer_slot {
     ray_poll_t* poll;
     int64_t     id;
@@ -819,6 +820,7 @@ typedef struct ipc_defer_slot {
     bool        deferred;
     bool        hook_failed;
     int64_t     token;
+    int         cancel_seq;   /* the cancel byte the request answers to */
     struct ipc_defer_slot* outer;
 } ipc_defer_slot_t;
 static _Thread_local ipc_defer_slot_t* g_defer_slot;
@@ -935,6 +937,9 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
     }
 
     ray_t* result = NULL;
+    /* The defer slot of the sync hook that ran, if one did: whether the
+     * request ended in an error is decided from its final result below. */
+    ipc_defer_slot_t* hook_ds = NULL;
     bool prev_auto_journal_eval = ray_ipc_set_auto_journal_eval(auto_journaled ? true : g_auto_journal_eval);
     if (msg && !RAY_IS_ERR(msg)) {
         ray_ipc_mark_request_args(msg);
@@ -956,9 +961,7 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
             result = call_fn1(hook, msg);
             if (ds) {
                 ds->in_hook = in_hook_prev;
-                /* An error after `.ipc.defer` is the reply: the request is
-                 * no longer deferred (the read pump drops its record). */
-                if (ds->deferred && result && RAY_IS_ERR(result)) ds->hook_failed = true;
+                hook_ds = ds;
             }
             ray_release(msg);
             /* Async errors have nowhere to go on the wire (async never
@@ -1045,6 +1048,16 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
     if (reply_trace.want && eval_error && result && RAY_IS_ERR(result) && result != RAY_OOM_OBJ)
         ray_err_set_trace(result, ray_error_reply_trace(req_source, reply_trace.restricted));
     if (req_source) ray_release(req_source);
+
+    /* An error after `.ipc.defer` is the reply: the request is no longer
+     * deferred (the read pump drops its record).  Decided from the final
+     * result, not the hook's: --query-mem (ray_query_mem_result) refuses a
+     * request that went past it even when the hook caught the limit error,
+     * or met no checkpoint, and returned a value.  Left deferred, that
+     * request would hold its connection paused until the reply or the
+     * deadline, and its limit error would be dropped. */
+    if (hook_ds && hook_ds->deferred && result && RAY_IS_ERR(result))
+        hook_ds->hook_failed = true;
 
     ray_qlog_end(&qc, qsrc, qsrc_len, result);
     if (__VM) {
@@ -1204,6 +1217,13 @@ typedef struct {
      * and the request number it carries.  At most one is outstanding. */
     bool             cancel_unconfirmed;
     uint8_t          cancel_tag;
+    /* A server took a client's numbered byte on this moved connection and
+     * no reply has confirmed it yet: the request it came during was
+     * deferred (`.ipc.defer`), or already answered by `.ipc.reply` inside
+     * its hook.  The next reply on the connection carries
+     * RAY_IPC_FLAG_CANCEL_SEEN, as the client's one unconfirmed byte
+     * would otherwise stay so for good. */
+    bool             cancel_ack_owed;
     /* When the connection was accepted or opened (RAY_TIMESTAMP units), for
      * (.ipc.handles). */
     int64_t          opened_ns;
@@ -1565,6 +1585,9 @@ static void ipc_install_oob_cancel(void)
 typedef struct ipc_req_ctx {
     ray_cancel_save_t csave;
     int prev_fd, prev_seq, prev_taken, prev_kind;
+    /* Set by ipc_request_leave: the request's own cancel was raised by the
+     * time it returned, whether or not its evaluation looked at it. */
+    bool cancelled;
     struct ipc_req_ctx* outer;
 } ipc_req_ctx_t;
 static _Thread_local ipc_req_ctx_t* g_req_ctx;   /* of the request this thread evaluates */
@@ -1621,6 +1644,9 @@ static bool ipc_request_leave(ipc_req_ctx_t* c)
 {
     ipc_unpublish();
     g_req_ctx = c->outer;
+    /* Read before the outer request's cancel comes back: unpublished, its
+     * handlers waited out, nothing raises this request's cancel any more. */
+    c->cancelled = ray_request_cancelled();
     ray_cancel_request_end(&c->csave);
     bool taken = atomic_load(&g_ipc_oob_taken) != 0;
     atomic_store(&g_ipc_oob_taken, c->prev_taken);
@@ -1680,6 +1706,10 @@ void ray_ipc_sigurg_for_test(void) { ipc_sigurg_handler(SIGURG); }
  *   - `.ipc.reply` / `.ipc.reply.err` with its token: the reply is sent;
  *   - the deadline: a `limit` error is sent as the reply;
  *   - the hook failing after it deferred: that error is the reply;
+ *   - the client's cancel arriving while the hook ran on after deferring,
+ *     the hook returning without looking at it: a `cancel` error is the
+ *     reply, sent as the hook returns (one arriving later is taken by
+ *     defer_finish, when the reply or the deadline is due);
  *   - the connection closing: nothing is sent, the record is dropped (the
  *     close hook fires as for any close).
  * Each of these unlinks the record, deletes its timer and resumes reads; a
@@ -1692,6 +1722,7 @@ typedef struct ipc_defer {
     uint64_t          serial;
     int64_t           deadline_ms;
     int64_t           timer_id;      /* -1: none */
+    int               cancel_seq;    /* the cancel byte its request answers to (CANCEL_ANY on TCP) */
     bool              verbose;       /* the client takes [captured, result] */
     bool              paused;        /* reads on the connection are paused for it */
     struct ipc_defer* next;
@@ -1732,7 +1763,9 @@ static void defer_resume(ipc_defer_t* d)
 /* End `d` by sending `reply` (borrowed) as the RESP frame of its request,
  * then resume reads and free it.  A cancel byte the client sent while the
  * request waited is taken here, so it does not cancel the client's next
- * request: the reply is then the cancel. */
+ * request: the reply is then the cancel.  On a moved connection the byte
+ * must name this request (a byte for another one is taken and dropped),
+ * and a byte taken here or while the hook ran is confirmed by this reply. */
 static void defer_finish(ipc_defer_t* d, ray_t* reply)
 {
     defer_unlink(d);
@@ -1740,8 +1773,14 @@ static void defer_finish(ipc_defer_t* d, ray_t* reply)
     if (sel) {
         ray_t* cancel = NULL;
         int took = 0;
-        if (!sel->xport && oob_cancel_for((int)sel->fd, CANCEL_ANY, &took))
+        if (oob_cancel_for((int)sel->fd, sel->xport ? d->cancel_seq : CANCEL_ANY, &took))
             reply = cancel = ray_error("cancel", "interrupted");
+        ray_ipc_conn_data_t* fcd = (ray_ipc_conn_data_t*)sel->data;
+        uint8_t ack = 0;
+        if (sel->xport && fcd && (took || fcd->cancel_ack_owed)) {
+            ack = RAY_IPC_FLAG_CANCEL_SEEN;
+            fcd->cancel_ack_owed = false;
+        }
         ray_t* wire = reply;
         ray_t* wrapped = NULL;
         if (d->verbose) {
@@ -1761,7 +1800,7 @@ static void defer_finish(ipc_defer_t* d, ray_t* reply)
             ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
             send_response(sel, wire,
                           cd ? cd->compress_threshold
-                             : ray_ipc_link_threshold((ray_sock_t)sel->fd), 0);
+                             : ray_ipc_link_threshold((ray_sock_t)sel->fd), ack);
         }
         if (wrapped) {
             /* The error cell is not reference counted: it is the caller's
@@ -1830,6 +1869,7 @@ ray_t* ray_ipc_defer(int64_t timeout_ms)
     d->id          = s->id;
     d->serial      = s->serial;
     d->verbose     = s->verbose;
+    d->cancel_seq  = s->cancel_seq;
     d->timer_id    = -1;
     d->deadline_ms = ray_time_now_ms() + timeout_ms;
 
@@ -2151,6 +2191,7 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
      * connection that sent it and never affects another client's query. */
     ray_t* result;
     ipc_defer_slot_t dslot = {0};   /* what .ipc.defer did to this request */
+    bool req_cancelled = false;     /* its cancel was raised while it ran */
     if (hdr.msgtype == RAY_IPC_MSG_SYNC) cd->rx_sync_seq++;
     int cancel_seq = !sel->xport ? CANCEL_ANY
                    : hdr.msgtype == RAY_IPC_MSG_SYNC ? (int)cd->rx_sync_seq : CANCEL_NONE;
@@ -2170,6 +2211,7 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
             .poll = poll, .id = id, .serial = serial,
             .sync = hdr.msgtype == RAY_IPC_MSG_SYNC,
             .verbose = (hdr.flags & RAY_IPC_FLAG_VERBOSE) != 0,
+            .cancel_seq = cancel_seq,
             .outer = g_defer_slot,
         };
         g_defer_slot = &dslot;
@@ -2177,6 +2219,7 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
         g_defer_slot = dslot.outer;
         g_reply_trace = (ipc_reply_trace_t){0};
         if (ipc_request_leave(&rc)) taken = 1;
+        req_cancelled = rc.cancelled;
     }
 
     ipc_ctx_restore(prev);
@@ -2196,21 +2239,48 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
         ray_selector_t* cur = ray_poll_still(poll, id, serial);
         ray_ipc_conn_data_t* rcd = cur ? (ray_ipc_conn_data_t*)cur->data : NULL;
         ipc_defer_t* d = rcd ? rcd->defer : NULL;
+        bool outstanding = d && d->token == dslot.token;
         send_now = false;
-        if (d && d->token == dslot.token) {
-            if (dslot.hook_failed) {
+        if (outstanding) {
+            /* The client cancelled while the hook ran on after deferring,
+             * and the hook returned without looking: its cancel was raised
+             * (by the SIGURG handler), or its byte is on the socket still
+             * (it came after the handler last looked).  The cancel is the
+             * reply, now, as it is when the hook does look and fails: a
+             * request the client gave up on is not held to its deadline,
+             * and on a moved connection its byte is confirmed with it. */
+            int took = 0;
+            bool cancelled = req_cancelled ||
+                             oob_cancel_for((int)cur->fd, cancel_seq, &took);
+            if (took) taken = 1;
+            if (dslot.hook_failed || cancelled) {
                 defer_unlink(d);
                 ray_sys_free(d);
                 send_now = true;
+                if (!dslot.hook_failed) {
+                    ipc_drop(result);
+                    result = ray_error("cancel", "interrupted");
+                }
             } else {
+                /* A byte for another request taken while the hook ran:
+                 * the deferred reply confirms it (defer_finish). */
+                if (taken && cur->xport) rcd->cancel_ack_owed = true;
                 d->paused = true;
                 ray_poll_rx_pause(poll, cur, true);
             }
-        } else if (dslot.hook_failed && result && RAY_IS_ERR(result)) {
+        } else if (taken && rcd && cur->xport) {
+            /* Answered inside the hook, before the byte taken while it ran
+             * on: no reply of this request is left to confirm it, so the
+             * connection's next one does. */
+            rcd->cancel_ack_owed = true;
+        }
+        if (!outstanding && dslot.hook_failed) {
             /* Answered inside the hook (`.ipc.reply`), or its connection
              * closed, and then the hook raised: no reply is left to carry
              * the error.  Log it, as an async hook's error is, rather than
-             * drop it silently. */
+             * drop it silently.  `hook_failed` is the test, not the result:
+             * a verbose request's result is the [captured, result] list,
+             * which holds the error as a cell. */
             fprintf(stderr, "ipc: .ipc.on.sync raised after its deferred reply was sent or its connection closed; the error was not sent\n");
         }
     }
@@ -2226,7 +2296,11 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
                 ray_ipc_conn_data_t* rcd = (ray_ipc_conn_data_t*)cur->data;
                 /* `cd` may have been freed by the eval (it can close its own
                  * connection), so only the revalidated one is touched. */
-                uint8_t ack = (taken && cur->xport) ? RAY_IPC_FLAG_CANCEL_SEEN : 0;
+                uint8_t ack = 0;
+                if (cur->xport && (taken || (rcd && rcd->cancel_ack_owed))) {
+                    ack = RAY_IPC_FLAG_CANCEL_SEEN;
+                    if (rcd) rcd->cancel_ack_owed = false;
+                }
                 send_response(cur, result,
                               rcd ? rcd->compress_threshold
                                   : ray_ipc_link_threshold((ray_sock_t)cur->fd),
