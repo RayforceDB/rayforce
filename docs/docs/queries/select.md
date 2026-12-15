@@ -88,15 +88,18 @@ reads that column rather than looking up `X` in the alias. As with other
 [column aggregates](../language/math.md#first-last-nulls), it skips nulls:
 `[0Nl 22 33 0Nl]` gives `22` for `first` and `33` for `last`.
 
-Without `by:`, an aggregate whose argument reads the plain, unquoted name of
-an earlier output that is itself an aggregate call, such as `(sum v)`, and
-reads no source column, reads that output's one value, not a global of the
-same name. The name may sit inside a builtin call in the argument, as in
-`(count (+ my 0))`. With `my: (sum v)`, `(count my)` is `1` and `(first my)`
+Without `by:`, an aggregate whose argument is the plain, unquoted name of an
+earlier scalar aggregate output reads that output's one value, not a global
+of the same name. With `my: (sum v)`, `(count my)` is `1` and `(first my)`
 is the sum. That is also the case when `where:` keeps no rows or the source
-is empty: the sum is then `0` and `(count my)` is still `1`. An earlier
-output that is not an aggregate call, such as `k: (+ a 1)`, keeps the reading
-it has in any other output and is not covered by this rule.
+is empty: the sum is then `0` and `(count my)` is still `1`. The name may
+also sit inside arithmetic on that value, as in `(count (+ my 0))`.
+
+The rule covers only an earlier output that is an aggregate giving one
+scalar value, such as `(sum v)`. An earlier output that is not an aggregate,
+such as `k: (+ a 1)`, or an aggregate whose result is a vector, such as
+`first` of a list column, is not covered and keeps the reading it has in any
+other output.
 
 Only the plain, unquoted name binds this way:
 
