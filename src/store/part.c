@@ -247,7 +247,7 @@ static ray_t* collect_part_dirs(const char* db_root, char*** out_dirs,
     if (out_mc_type) *out_mc_type = RAY_MC_SYM;
     DIR* d = opendir(db_root);
     if (!d)
-        return ray_error("io", "parted %s: cannot enumerate partition directories", db_root);
+        return ray_error("io", "parted %s: cannot enumerate partition directories", EPATH(db_root));
 
     char** part_dirs = NULL;
     int64_t part_count = 0;
@@ -293,7 +293,7 @@ static ray_t* collect_part_dirs(const char* db_root, char*** out_dirs,
         for (int64_t i = 0; i < part_count; i++) ray_free_raw(part_dirs[i]);
         ray_free_raw(part_dirs);
         return ray_error(ray_err_code_str(err),
-            "parted %s: cannot enumerate partition directories", db_root);
+            "parted %s: cannot enumerate partition directories", EPATH(db_root));
     }
 
     if (part_count == 0) {
@@ -315,7 +315,7 @@ static ray_t* collect_part_dirs(const char* db_root, char*** out_dirs,
     if (infer_mc_type(part_dirs, part_count, &mc_type, &bad) != RAY_OK) {
         ray_t* e = ray_error("corrupt",
             "parted %s: partition directory %s: integer name does not fit int64",
-            db_root, part_dirs[bad]);
+            EPATH(db_root), part_dirs[bad]);
         for (int64_t i = 0; i < part_count; i++) ray_free_raw(part_dirs[i]);
         ray_free_raw(part_dirs);
         return e;

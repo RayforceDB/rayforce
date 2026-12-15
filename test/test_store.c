@@ -2017,11 +2017,16 @@ static void parted_append_teardown(void) {
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_sib"));
     ray_parted_test_fault(0);
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_flt"));
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_long"));
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_short"));
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_long_int"));
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_short_int"));
     ray_parted_test_lock_churn(0, 0);
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_lck"));
     (void)unlink(ray_test_tmp("/tmp/rf_parted_append_flt.sym"));
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_tgt"));
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_case"));
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_plc"));
     ray_runtime_destroy(g_append_rt);
 }
 static int64_t parted_append_count(const char* q) {
@@ -2079,6 +2084,30 @@ static test_result_t test_parted_append_durable(void) {
     PASS();
 }
 
+/* A root literal, written under "/tmp" as the tests write them, that
+ * ray_test_tmp rewrites to exactly `want` bytes: the literal is padded with
+ * 'a' names of at most 200 bytes.  False when TMPDIR is too long for it (the
+ * rewritten base alone is over `want`, or the literal would not fit `cap`),
+ * so the caller skips instead of running on a root of another length. */
+static bool parted_root_padded(const char* base, size_t want, char* root, size_t cap) {
+    size_t bl = strlen(base);
+    size_t tl = strlen(ray_test_tmp(base));
+    if (tl > want || want - tl + bl >= cap) return false;
+    size_t lit = bl + want - tl;
+    memcpy(root, base, bl);
+    size_t len = bl;
+    while (len < lit) {
+        size_t room = lit - len;
+        if (room == 1) { root[len++] = 'a'; break; }
+        size_t seg = room - 1 < 200 ? room - 1 : 200;
+        root[len++] = '/';
+        memset(root + len, 'a', seg);
+        len += seg;
+    }
+    root[len] = '\0';
+    return true;
+}
+
 /* .db.parted.append (#2797): a first append that fails after it took the
  * root's lock keeps the root when another writer committed to it meanwhile.
  * The root was missing at the call's first look, so the call's creation flag
@@ -2088,28 +2117,17 @@ static test_result_t test_parted_append_durable(void) {
  * writer's entry is still there. */
 static test_result_t test_parted_append_keeps_shared_root(void) {
     const char* base = "/tmp/rf_parted_append_race";
-    size_t bl = strlen(base);
     /* The root is 765 bytes once "/tmp" is moved under the test root (the
      * rewrite of the source below): the partition's path (765 + 1 + 10 + 1 +
      * 240) fits, and the staged one (the root, ".parted-append-<pid>-<n>",
      * then 240 + 3) does not. */
-    size_t lit = bl + 765 - strlen(ray_test_tmp(base));
     char root[1024];
-    memcpy(root, base, bl);
-    size_t len = bl;
-    while (len < lit) {
-        size_t room = lit - len;
-        if (room == 1) { root[len++] = 'a'; break; }
-        size_t seg = room - 1 < 100 ? room - 1 : 100;   /* a name is at most 255 */
-        root[len++] = '/';
-        memset(root + len, 'a', seg);
-        len += seg;
-    }
-    root[len] = '\0';
+    if (!parted_root_padded(base, 765, root, sizeof(root)))
+        SKIP("TMPDIR too long for a 765-byte root");
     TEST_ASSERT_EQ_I((int64_t)strlen(ray_test_tmp(root)), 765);
 
     char q[4096];   /* three paths of up to 1023 bytes */
-    snprintf(q, sizeof(q), "(do (.sys.exec \"rm -rf %s\") (set R \"%s\") 0)", base, root);
+    TEST_PATHF(q, "(do (.sys.exec \"rm -rf %s\") (set R \"%s\") 0)", base, root);
     ray_t* r = append_eval(q);
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
 
@@ -2121,8 +2139,8 @@ static test_result_t test_parted_append_keeps_shared_root(void) {
     TEST_ASSERT_STR_EQ(ray_err_code(r), "domain");
     ray_error_free(r);
     /* the root and the other writer's entry are kept; nothing of the failed call is left */
-    snprintf(q, sizeof(q), "(.sys.exec \"[ -d %s/keep ] && [ ! -e %s/2024.01.15 ] && "
-                           "[ -z \\\"$(ls -A %s | grep parted-append)\\\" ]\")", root, root, root);
+    TEST_PATHF(q, "(.sys.exec \"[ -d %s/keep ] && [ ! -e %s/2024.01.15 ] && "
+                  "[ -z \\\"$(ls -A %s | grep parted-append)\\\" ]\")", root, root, root);
     TEST_ASSERT_EQ_I(parted_append_count(q), 0);
 
     /* and the root takes an append as usual */
@@ -2130,7 +2148,7 @@ static test_result_t test_parted_append_keeps_shared_root(void) {
     TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r));
     if (r) ray_release(r);
     TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 't))"), 1);
-    snprintf(q, sizeof(q), "(.sys.exec \"[ -d %s/keep ]\")", root);
+    TEST_PATHF(q, "(.sys.exec \"[ -d %s/keep ]\")", root);
     TEST_ASSERT_EQ_I(parted_append_count(q), 0);
     PASS();
 }
@@ -2178,19 +2196,19 @@ static test_result_t test_parted_append_strict_siblings(void) {
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
 
     char root[1024], cur[1100], saved[512], gen[1100], schema[1200], moved[1200];
-    snprintf(root, sizeof(root), "%s", ray_test_tmp("/tmp/rf_parted_append_sib"));
-    snprintf(cur, sizeof(cur), "%s/2024.01.15/q/.current", root);
+    TEST_PATHF(root, "%s", ray_test_tmp("/tmp/rf_parted_append_sib"));
+    TEST_PATHF(cur, "%s/2024.01.15/q/.current", root);
     /* q grew in place: it is selected through its manifest */
     TEST_ASSERT_TRUE(sib_read(cur, saved, sizeof(saved)));
     TEST_ASSERT_TRUE(strncmp(saved, ".generations/", 13) == 0);
-    snprintf(gen, sizeof(gen), "%s/2024.01.15/q/%.*s", root,
-             (int)strcspn(saved, "\n"), saved);
+    TEST_PATHF(gen, "%s/2024.01.15/q/%.*s", root,
+               (int)strcspn(saved, "\n"), saved);
 
     /* not tables, skipped by the listing */
     char junk[1100];
-    snprintf(junk, sizeof(junk), "%s/2024.01.15/junk", root);
+    TEST_PATHF(junk, "%s/2024.01.15/junk", root);
     TEST_ASSERT_EQ_I(mkdir(junk, 0755), 0);
-    snprintf(junk, sizeof(junk), "%s/2024.01.15/notes", root);
+    TEST_PATHF(junk, "%s/2024.01.15/notes", root);
     TEST_ASSERT_TRUE(sib_write(junk, "x"));
 
     /* a manifest that is not one */
@@ -2204,8 +2222,8 @@ static test_result_t test_parted_append_strict_siblings(void) {
     TEST_ASSERT_TRUE(sib_write(cur, saved));
 #ifndef RAY_OS_WINDOWS
     /* a schema stat cannot read: a link to itself */
-    snprintf(schema, sizeof(schema), "%s/.d", gen);
-    snprintf(moved, sizeof(moved), "%s/.d.kept", gen);
+    TEST_PATHF(schema, "%s/.d", gen);
+    TEST_PATHF(moved, "%s/.d.kept", gen);
     TEST_ASSERT_EQ_I(rename(schema, moved), 0);
     TEST_ASSERT_EQ_I(symlink(".d", schema), 0);
     tr = parted_append_refused("io");
@@ -2247,7 +2265,7 @@ static test_result_t test_parted_append_strict_siblings(void) {
 #define FLT "/tmp/rf_parted_append_flt"
 static int64_t flt_sh(const char* cmd) {
     char q[1024];
-    snprintf(q, sizeof(q), "(.sys.exec \"%s\")", cmd);
+    TEST_PATHF(q, "(.sys.exec \"%s\")", cmd);
     return parted_append_count(q);
 }
 static test_result_t flt_refused(const char* q, const char* want_msg) {
@@ -2435,8 +2453,8 @@ static test_result_t test_parted_append_target_unreadable(void) {
 #define CSE "/tmp/rf_parted_append_case"
 static bool cse_folds(const char* root) {
     char a[1100], b[1100];
-    snprintf(a, sizeof(a), "%s/CaseProbe", root);
-    snprintf(b, sizeof(b), "%s/caseprobe", root);
+    TEST_PATHF(a, "%s/CaseProbe", root);
+    TEST_PATHF(b, "%s/caseprobe", root);
     if (!sib_write(a, "x")) return false;
     struct stat st;
     bool folds = stat(b, &st) == 0;
@@ -2478,7 +2496,7 @@ static test_result_t test_parted_append_case_alias(void) {
     TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 'q))"), 1);
 
     char root[1024];
-    snprintf(root, sizeof(root), "%s", ray_test_tmp(CSE));
+    TEST_PATHF(root, "%s", ray_test_tmp(CSE));
     const char* other = "(.db.parted.append R 'Trades 2024.01.17 (table [v] (list [7])))";
     if (cse_folds(root)) {
         /* this filesystem folds case: refused as above */
@@ -2500,6 +2518,63 @@ static test_result_t test_parted_append_case_alias(void) {
     PASS();
 }
 #undef CSE
+
+/* .db.parted.append (#2797): a table new to the root, appended at the last
+ * partition, first gets an empty copy in each earlier partition; when the
+ * final rename into the last partition then fails, the copies already placed
+ * are taken back.  Here the last partition holds a plain directory of the
+ * table's name (a nonempty marker, no schema: not a table, so the table is
+ * new to the root), which the no-replace rename refuses after the empty copy
+ * went into the first partition.  The error is the final write's, not the
+ * empty copy's, so the copy was placed; it is gone again, the marker is kept,
+ * nothing is staged, and the old table mounts as before.  The marker removed,
+ * the same append goes through. */
+#define PLC "/tmp/rf_parted_append_plc"
+static test_result_t test_parted_append_placed_rollback(void) {
+    ray_t* r = append_eval("(do (.sys.exec \"rm -rf " PLC "\") (set R \"" PLC "\") "
+                           "(.db.parted.append R 'orig 2024.01.15 (table [v] (list [1 2]))) "
+                           "(.db.parted.append R 'orig 2024.01.16 (table [v] (list [3]))) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 'orig))"), 3);
+
+    char root[1024], saved[64];
+    char mdir[sizeof(root) + sizeof("/2024.01.16/fresh")];
+    char marker[sizeof(mdir) + sizeof("/marker")];
+    TEST_PATHF(root, "%s", ray_test_tmp(PLC));
+    TEST_PATHF(mdir, "%s/2024.01.16/fresh", root);
+    TEST_PATHF(marker, "%s/marker", mdir);
+    TEST_ASSERT_EQ_I(mkdir(mdir, 0755), 0);
+    TEST_ASSERT_TRUE(sib_write(marker, "keep\n"));
+
+    const char* q = "(.db.parted.append R 'fresh 2024.01.16 (table [w] (list [7])))";
+    r = append_eval(q);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "io");
+    const char* m = ray_err_msg(r);
+    /* the final write failed, so the empty copy before it was placed */
+    TEST_ASSERT_TRUE(m && strstr(m, "cannot write partition 2024.01.16"));
+    TEST_ASSERT_TRUE(!strstr(m, "cannot add an empty") && !strstr(m, "published"));
+    ray_error_free(r);
+    TEST_ASSERT_EQ_I(flt_sh("[ ! -e " PLC "/2024.01.15/fresh ]"), 0);
+    TEST_ASSERT_EQ_I(flt_sh("[ -z \\\"$(ls -A " PLC " | grep parted-append)\\\" ]"), 0);
+    TEST_ASSERT_TRUE(sib_read(marker, saved, sizeof(saved)));
+    TEST_ASSERT_STR_EQ(saved, "keep\n");
+    TEST_ASSERT_EQ_I(flt_sh("[ \\\"$(ls -A " PLC "/2024.01.16/fresh)\\\" = marker ]"), 0);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 'orig))"), 3);
+    TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get R 'orig) 'v))"), 6);
+
+    /* the marker gone: the same append places the copy and the rows */
+    TEST_ASSERT_EQ_I(ray_test_rm_rf(mdir), 0);
+    r = append_eval(q);
+    TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r)); if (r) ray_release(r);
+    TEST_ASSERT_EQ_I(flt_sh("[ -d " PLC "/2024.01.15/fresh ]"), 0);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 'fresh))"), 1);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (select {from: (.db.parted.get R 'fresh) where: (== date 2024.01.15)}))"), 0);
+    TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get R 'fresh) 'w))"), 7);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 'orig))"), 3);
+    PASS();
+}
+#undef PLC
 
 /* .db.parted.append (#2797): the root's lock is retried only while it is
  * replaced, as failed first appends removing the root they made replace it
@@ -2592,6 +2667,131 @@ static test_result_t test_parted_append_lock_churn(void) {
     PASS();
 }
 #undef LCK
+
+/* .db.parted.append (#2797): an error that names the root keeps its reason
+ * when the root is long.  The path is shown shortened (ray_err_path, #1883),
+ * so a root of 400 bytes still leaves room in the 255-byte message for
+ * "cannot enumerate partition directories"; a short root is named whole.
+ * The root is padded to its length after TMPDIR is applied, so this holds
+ * for any temporary directory short enough to pad it. */
+static test_result_t test_parted_append_long_root_reason(void) {
+    const char* base = "/tmp/rf_parted_append_long";
+    char root[1024];
+    if (!parted_root_padded(base, 400, root, sizeof(root)))
+        SKIP("TMPDIR too long for a 400-byte root");
+    TEST_ASSERT_EQ_I((int64_t)strlen(ray_test_tmp(root)), 400);
+
+    char q[2048];
+    TEST_PATHF(q, "(do (.sys.exec \"rm -rf %s\") (set R \"%s\") "
+                  "(.db.parted.append R 't 2024.01.15 (table [v] (list [1]))) 0)", base, root);
+    ray_t* r = append_eval(q);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+
+    /* positive: the reason survives, the path is shortened */
+    ray_parted_test_fault(RAY_PA_FAULT_ROOT_LIST);
+    r = append_eval("(.db.parted.append R 't 2024.01.16 (table [v] (list [2])))");
+    ray_parted_test_fault(0);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "io");
+    const char* msg = ray_err_msg(r);
+    TEST_ASSERT_TRUE(msg && strstr(msg, "cannot enumerate partition directories"));
+    TEST_ASSERT_TRUE(msg && strncmp(msg, "parted ...", 10) == 0);
+    /* the shortened path ends where the root does */
+    const char* tail = ray_test_tmp(root) + strlen(ray_test_tmp(root)) - 16;
+    TEST_ASSERT_TRUE(msg && strstr(msg, tail));
+    ray_error_free(r);
+
+    /* negative: a short root is named whole, not shortened */
+    const char* sbase = "/tmp/rf_parted_append_short";
+    TEST_PATHF(q, "(do (.sys.exec \"rm -rf %s\") (set R \"%s\") "
+                  "(.db.parted.append R 't 2024.01.15 (table [v] (list [1]))) 0)", sbase, sbase);
+    r = append_eval(q);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    ray_parted_test_fault(RAY_PA_FAULT_ROOT_LIST);
+    r = append_eval("(.db.parted.append R 't 2024.01.16 (table [v] (list [2])))");
+    ray_parted_test_fault(0);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    msg = ray_err_msg(r);
+    TEST_ASSERT_TRUE(msg && strstr(msg, "cannot enumerate partition directories"));
+    /* the limit is RAY_ERR_PATH_MAX (120): a root within it is named whole */
+    if (strlen(ray_test_tmp(sbase)) <= 120) {
+        TEST_ASSERT_TRUE(msg && strstr(msg, ray_test_tmp(sbase)));
+        TEST_ASSERT_TRUE(msg && !strstr(msg, "..."));
+    } else {
+        TEST_ASSERT_TRUE(msg && strstr(msg, "parted ..."));
+    }
+    ray_error_free(r);
+
+    /* An integer set with a name past int64: the root is 377 bytes, so
+     * named whole ("parted " + 377) it would fill the 255-byte message and
+     * cut off the name and the reason.  Shortened, both survive, and the
+     * failed append leaves the partitions as they were. */
+    const char* ibase = "/tmp/rf_parted_append_long_int";
+    char iroot[1024];
+    if (!parted_root_padded(ibase, 377, iroot, sizeof(iroot)))
+        SKIP("TMPDIR too long for a 377-byte root");
+    TEST_ASSERT_EQ_I((int64_t)strlen(ray_test_tmp(iroot)), 377);
+    TEST_PATHF(q, "(do (.sys.exec \"rm -rf %s && mkdir -p %s/1 %s/99999999999999999999\") "
+                  "(set R \"%s\") 0)", ibase, iroot, iroot, iroot);
+    r = append_eval(q);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    r = append_eval("(.db.parted.append R 't 2 (table [v] (list [1])))");
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "corrupt");
+    msg = ray_err_msg(r);
+    TEST_ASSERT_TRUE(msg && strncmp(msg, "parted ...", 10) == 0);
+    TEST_ASSERT_TRUE(msg && strstr(msg, ": partition directory 99999999999999999999: "
+                                        "integer name does not fit int64"));
+    tail = ray_test_tmp(iroot) + strlen(ray_test_tmp(iroot)) - 16;
+    TEST_ASSERT_TRUE(msg && strstr(msg, tail));
+    ray_error_free(r);
+    TEST_PATHF(q, "(.sys.exec \"[ -d %s/1 ] && [ -d %s/99999999999999999999 ] && "
+                  "[ ! -e %s/2 ]\")", iroot, iroot, iroot);
+    TEST_ASSERT_EQ_I(parted_append_count(q), 0);
+
+    /* negative: the same failure under a short root names it whole */
+    const char* sibase = "/tmp/rf_parted_append_short_int";
+    TEST_PATHF(q, "(do (.sys.exec \"rm -rf %s && mkdir -p %s/1 %s/99999999999999999999\") "
+                  "(set R \"%s\") 0)", sibase, sibase, sibase, sibase);
+    r = append_eval(q);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    r = append_eval("(.db.parted.append R 't 2 (table [v] (list [1])))");
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "corrupt");
+    msg = ray_err_msg(r);
+    TEST_ASSERT_TRUE(msg && strstr(msg, "integer name does not fit int64"));
+    if (strlen(ray_test_tmp(sibase)) <= 120) {
+        TEST_ASSERT_TRUE(msg && strstr(msg, ray_test_tmp(sibase)));
+        TEST_ASSERT_TRUE(msg && !strstr(msg, "..."));
+    } else {
+        TEST_ASSERT_TRUE(msg && strstr(msg, "parted ..."));
+    }
+    ray_error_free(r);
+    PASS();
+}
+
+/* TEST_PATHF refuses a text that does not fit its buffer: it fails the test
+ * through ray_test_fatal, which longjmps to the driver.  The jump is caught
+ * here, so the refusal itself is checked, and a text that fits is written. */
+static test_result_t test_parted_append_pathf_refuses_overflow(void) {
+    char small[8];
+    jmp_buf saved;
+    memcpy(saved, ray_test_jmp, sizeof(saved));
+    int was_active = ray_test_jmp_active;
+    ray_test_jmp_active = 1;
+    if (setjmp(ray_test_jmp) == 0) {
+        TEST_PATHF(small, "%s", "0123456789abcdef");
+        memcpy(ray_test_jmp, saved, sizeof(saved));
+        ray_test_jmp_active = was_active;
+        FAIL("TEST_PATHF did not refuse a 16-byte text in an 8-byte buffer");
+    }
+    memcpy(ray_test_jmp, saved, sizeof(saved));
+    ray_test_jmp_active = was_active;
+    TEST_ASSERT_TRUE(strstr(ray_test_fail_buf, "a path needs 16 bytes, its buffer holds 8") != NULL);
+    TEST_PATHF(small, "%s", "0123456");
+    TEST_ASSERT_STR_EQ(small, "0123456");
+    PASS();
+}
 
 /* Stream a 200000-row I64 column in 70000-row slices; the file carries the
  * zone and loads with it. Values are clustered so no hash is wanted. */
@@ -9894,6 +10094,9 @@ const test_entry_t store_entries[] = {
     { "store/parted_append_target_unreadable", test_parted_append_target_unreadable, append_setup, parted_append_teardown },
     { "store/parted_append_case_alias",     test_parted_append_case_alias,     append_setup, parted_append_teardown },
     { "store/parted_append_lock_churn",     test_parted_append_lock_churn,     append_setup, parted_append_teardown },
+    { "store/parted_append_placed_rollback", test_parted_append_placed_rollback, append_setup, parted_append_teardown },
+    { "store/parted_append_long_root_reason", test_parted_append_long_root_reason, append_setup, parted_append_teardown },
+    { "store/parted_append_pathf_refuses",  test_parted_append_pathf_refuses_overflow, append_setup, parted_append_teardown },
     { "store/stream_inline_zone", test_stream_inline_zone, store_setup, store_teardown },
     { "store/zone_acc_sentinel_without_flag", test_zone_acc_sentinel_without_flag, store_setup, store_teardown },
     { "store/stream_sentinel_has_nulls", test_stream_sentinel_publishes_has_nulls, store_setup, store_teardown },
