@@ -158,8 +158,11 @@
 ;; components of 1..240 bytes, Q = 744 - (count B) in total, so L is
 ;; (count B) + 3 + Q = 747 bytes and R7 750 for any Q of 3..720: a base
 ;; of 24..741 bytes, i.e. a scratch root of 7..724 bytes.  Each component
-;; stays under a directory entry's 255; outside that range the range
-;; assertion below fails.
+;; stays under a directory entry's 255.  These are limits of Q's
+;; arithmetic only, not of the file: a scratch root inside them can still
+;; fail an earlier assertion first (the R6 appends above, whose paths grow
+;; with the root, were reported to fail with a 707-byte scratch root).  The
+;; range assertion below guards Q only.
 (set B "/tmp/rf_parted_append")
 (set Q (- 744 (count B)))
 (and (>= Q 3) (<= Q 720)) -- true
