@@ -9114,6 +9114,80 @@ static test_result_t test_col_recursive_container_guards(void) {
     PASS();
 }
 
+/* ---- test_col_table_names_guard ----------------------------------------- */
+/* A table read back from a column file meets the same name rule as one
+ * built by `table`, read by serde or loaded splayed (#2607, #2611): its
+ * column names are distinct and not empty.  The decoded columns and the
+ * partly built table are released on refusal (ASan/LSan check it). */
+static bool test_write_ttbl_2cols(const char* path, int64_t name_a, int64_t name_b) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return false;
+    int64_t va[] = { 1, 2 };
+    int64_t vb[] = { 3, 4 };
+    bool ok = test_write_u32(f, 0x4C425454U /* "TTBL" */) &&
+              test_write_i8(f, (int8_t)RAY_TABLE) &&
+              test_write_i64(f, 2) &&
+              test_write_i64(f, 2) &&
+              test_write_i64(f, name_a) &&
+              test_write_i64_vec(f, va, 2) &&
+              test_write_i64(f, name_b) &&
+              test_write_i64_vec(f, vb, 2);
+    return fclose(f) == 0 && ok;
+}
+
+static test_result_t test_col_table_names_guard(void) {
+    const char* path = ray_test_tmp(TMP_COL_PATH);
+    int64_t name_a = ray_sym_intern("tn_a", 4);
+    int64_t name_b = ray_sym_intern("tn_b", 4);
+
+    /* duplicate column names are refused */
+    TEST_ASSERT_TRUE(test_write_ttbl_2cols(path, name_a, name_a));
+    ray_t* bad = ray_col_load(path);
+    TEST_ASSERT_ERR_CODE_MSG(bad, "domain", "duplicate column name `tn_a`");
+    ray_error_free(bad);
+
+    /* an empty column name is refused */
+    TEST_ASSERT_TRUE(test_write_ttbl_2cols(path, name_a, 0));
+    bad = ray_col_load(path);
+    TEST_ASSERT_ERR_CODE_MSG(bad, "domain", "empty column name");
+    ray_error_free(bad);
+
+    /* control: distinct names load as a table, hand-written ... */
+    TEST_ASSERT_TRUE(test_write_ttbl_2cols(path, name_a, name_b));
+    ray_t* ok = ray_col_load(path);
+    TEST_ASSERT_NOT_NULL(ok);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(ok));
+    TEST_ASSERT_EQ_I(ok->type, RAY_TABLE);
+    TEST_ASSERT_EQ_I(ray_table_ncols(ok), 2);
+    TEST_ASSERT_EQ_I(ray_table_nrows(ok), 2);
+    TEST_ASSERT_EQ_I(ray_table_col_name(ok, 0), name_a);
+    TEST_ASSERT_EQ_I(ray_table_col_name(ok, 1), name_b);
+    ray_release(ok);
+
+    /* ... and written by ray_col_save, round-tripped */
+    int64_t raw[] = { 5, 6, 7 };
+    ray_t* ca = ray_vec_from_raw(RAY_I64, raw, 3);
+    ray_t* cb = ray_vec_from_raw(RAY_I64, raw, 3);
+    ray_t* tbl = ray_table_new(2);
+    tbl = ray_table_add_col(tbl, name_a, ca);
+    tbl = ray_table_add_col(tbl, name_b, cb);
+    ray_release(ca);
+    ray_release(cb);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(tbl));
+    TEST_ASSERT_EQ_I(ray_col_save(tbl, path), RAY_OK);
+    ray_release(tbl);
+    ok = ray_col_load(path);
+    TEST_ASSERT_NOT_NULL(ok);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(ok));
+    TEST_ASSERT_EQ_I(ok->type, RAY_TABLE);
+    TEST_ASSERT_EQ_I(ray_table_ncols(ok), 2);
+    TEST_ASSERT_EQ_I(ray_table_nrows(ok), 3);
+    ray_release(ok);
+
+    unlink(path);
+    PASS();
+}
+
 /* ---- test_col_link_sidecar_whitespace ----------------------------------- */
 /* Covers try_load_link_sidecar trailing-whitespace trim loop (lines 489-491)
  * and the n==0 early return (line 492). ray_col_save never writes trailing
@@ -9280,6 +9354,7 @@ const test_entry_t store_entries[] = {
     { "store/col_recursive_list_in_list", test_col_recursive_list_in_list, store_setup, store_teardown },
     { "store/col_recursive_table", test_col_recursive_table, store_setup, store_teardown },
     { "store/col_recursive_container_guards", test_col_recursive_container_guards, store_setup, store_teardown },
+    { "store/col_table_names_guard", test_col_table_names_guard, store_setup, store_teardown },
     { "store/col_link_sidecar_whitespace", test_col_link_sidecar_whitespace, store_setup, store_teardown },
     { "store/col_save_nyi_type", test_col_save_nyi_type, store_setup, store_teardown },
     { "store/file_open_close", test_file_open_close, store_setup, store_teardown },
