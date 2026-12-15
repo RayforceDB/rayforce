@@ -45668,29 +45668,15 @@ static bool text_has_free_vec(ray_t* e, ray_t* tbl, int depth) {
     return false;
 }
 
-/* Does an aggregate of the split, a hidden one or an output, read a free
- * vector?  Asked only under a where:, out of line so a select without one
- * carries none of it.  `aggs` holds the first `cap` aggregate outputs;
- * past that the dict's values are read. */
+/* Does an aggregate of the split, a hidden one or one of the `n_agg`
+ * aggregate outputs `aggs`, read a free vector?  Asked only under a where:,
+ * out of line so a select without one carries none of it. */
 static __attribute__((noinline)) bool
-split_aggs_read_free_vec(ray_t* dict, ray_t* tbl, ray_t** hexprs, int n_hidden,
-                         ray_t** aggs, int n_agg, int cap) {
+split_aggs_read_free_vec(ray_t* tbl, ray_t** hexprs, int n_hidden, ray_t** aggs, int n_agg) {
     for (int h = 0; h < n_hidden; h++)
         if (text_has_free_vec(hexprs[h], tbl, 0) && agg_reads_free_vec(hexprs[h], tbl, 0)) return true;
-    if (n_agg <= cap) {
-        for (int a = 0; a < n_agg; a++)
-            if (text_has_free_vec(aggs[a], tbl, 0) && agg_reads_free_vec(aggs[a], tbl, 0)) return true;
-        return false;
-    }
-    ray_t* keys = ray_dict_keys(dict);
-    ray_t* vals = ray_dict_vals(dict);
-    const int64_t* rid = select_clause_ids();
-    int64_t nd = ray_dict_len(dict);
-    for (int64_t i = 0; i < nd; i++) {
-        ray_t* v = ((ray_t**)ray_data(vals))[i];
-        if (!select_clause_key(rid, sym_cell_runtime_id(keys, i)) && is_agg_expr(v) &&
-            agg_reads_free_vec(v, tbl, 0)) return true;
-    }
+    for (int a = 0; a < n_agg; a++)
+        if (text_has_free_vec(aggs[a], tbl, 0) && agg_reads_free_vec(aggs[a], tbl, 0)) return true;
     return false;
 }
 
@@ -45731,6 +45717,44 @@ static int agg_arg_prior_output(ray_t* e, ray_t* keys, ray_t* vals, int64_t befo
     return hit;
 }
 
+/* Is `e`, an output with no column that the split reads over the one row
+ * its aggregates give, known to be one value there: an aggregate, an atom
+ * written as such, a global or earlier output holding one value, or an
+ * elementwise builtin of such values ((+ a 1), (* 2 (sum (+ a [1 2 3]))))?
+ * A free vector ((+ a [1 2 3]), (til 3)) or anything not known is not: a
+ * select left whole reads such an output against the table's rows. */
+static bool split_output_one_value(ray_t* e, ray_t* keys, ray_t* vals, int64_t before, ray_t* tbl, int depth) {
+    if (!e || depth > 32) return false;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return true;
+        if (ray_env_has_lexical_local(e->i64) || tbl_has_col(tbl, e->i64)) return false;
+        /* the latest earlier output of the name is the one read */
+        for (int64_t j = before - 1; j >= 0; j--) {
+            int64_t kid = sym_cell_runtime_id(keys, j);
+            if (kid != e->i64 || select_clause_key(select_clause_ids(), kid)) continue;
+            ray_t* o = ((ray_t**)ray_data(vals))[j];
+            return is_agg_expr(o) || split_output_one_value(o, keys, vals, j, tbl, depth + 1);
+        }
+        for (int64_t j = before; j < ray_len(keys); j++)
+            if (sym_cell_runtime_id(keys, j) == e->i64) return false;   /* a later output's name */
+        ray_t* v = query_bound_value(e->i64);
+        return v && ray_is_atom(v);
+    }
+    if (e->type < 0) return true;
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    if (is_agg_expr(e)) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(h->i64) ||
+        query_head_col_hides(tbl, h->i64)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || !(fn->attrs & RAY_FN_ATOMIC) ||
+        (fn->attrs & RAY_FN_SPECIAL_FORM)) return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (!split_output_one_value(es[i], keys, vals, before, tbl, depth + 1)) return false;
+    return true;
+}
+
 static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned plan) {
     if (dict_get(dict, "by") || dict_get(dict, "nearest")) return NULL;
     ray_t* keys = ray_dict_keys(dict);
@@ -45742,20 +45766,30 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
     ray_t* hexprs[CAP];
     int64_t hnames[CAP];
     int n_hidden = 0;
-    ray_t* rws[CAP];
-    int64_t rw_kid[CAP];
+    /* the outputs read over the one row and the aggregate outputs, as
+     * many as the select writes: a fixed bound would leave the rest to
+     * read a global of an earlier output's name */
+    int64_t ncap = nd > 0 ? nd : 1;
+    ray_t* rw_hdr = NULL;
+    ray_t** rws = (ray_t**)scratch_alloc(&rw_hdr, (size_t)ncap * (2 * sizeof(ray_t*) + sizeof(int64_t)));
+    if (!rws) return ray_error("oom", NULL);
+    ray_t** aggs = rws + ncap;                   /* the aggregate outputs */
+    int64_t* rw_kid = (int64_t*)(aggs + ncap);
     int n_rw = 0;
     int n_out = 0;
-    ray_t* aggs[CAP];                            /* the aggregate outputs */
     int n_agg = 0;
     bool any_free = false, fits = true, plain_free = false;
+    /* forced: an aggregate of an earlier aggregate output asks for the
+     * split (#2793); all_one: every other output read over the one row is
+     * known to be one value there */
+    bool forced = false, all_one = true;
     for (int64_t i = 0; i < nd && fits; i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (select_clause_key(rid, kid)) continue;
         ray_t* v = ((ray_t**)ray_data(vals))[i];
         if (i > 0 && keyless_reads_dotted_output(v, keys, i, -1, false, 0)) { fits = false; break; }
         n_out++;
-        if (is_agg_expr(v) && i > 0 && n_rw < CAP) {
+        if (is_agg_expr(v) && i > 0) {
             /* an aggregate of an earlier aggregate output, which reads
              * no column: that output is one value, so the aggregate is
              * read over the one row the aggregates give, (count my) 1 and
@@ -45763,7 +45797,11 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
              * One that also names an earlier output that is no aggregate
              * ({a: (sum v) k: (+ a 1) r: (count k)}) is read as one select
              * reads it, unsplit, which binds such an output; only when the
-             * select splits for another output is it read over that row. */
+             * select splits for another output is it read over that row.
+             * Nor does it split a select one of whose other outputs may be
+             * more than one value ({a: (sum v) b: (count a) k: (+ a [1 2
+             * 3])}): left whole, as before, the select reads that output
+             * against the table's rows and binds a as one value. */
             ray_t** ae = (ray_t**)ray_data(v);
             int prior = 0;
             for (int64_t a = 1; a < ray_len(v) && prior >= 0; a++) {
@@ -45774,7 +45812,7 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
             if (prior > 0) {
                 ray_retain(v);
                 rws[n_rw] = v; rw_kid[n_rw] = kid; n_rw++;
-                if (prior == 1) any_free = true;
+                if (prior == 1) forced = true;
                 continue;
             }
         }
@@ -45787,16 +45825,15 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
                 free_arg = free_arg && !expr_contains_agg(ae[a]) &&
                            expr_reads_no_column(ae[a], tbl) && !expr_names_output(ae[a], keys, 0);
             if (free_arg) plain_free = true;
-            if (n_agg < CAP) aggs[n_agg] = v;
-            n_agg++;
+            aggs[n_agg++] = v;
             continue;
         }
         int h0 = n_hidden;
-        ray_t* rw = n_rw < CAP ? agg_arith_decompose(v, tbl, hexprs, hnames, &n_hidden, CAP, true) : NULL;
+        ray_t* rw = agg_arith_decompose(v, tbl, hexprs, hnames, &n_hidden, CAP, true);
         /* an output with no aggregate that reads no column is one value
          * beside the aggregates, read from the one row: (* a 2) names an
          * earlier output, 5 is a constant */
-        if (!rw && n_rw < CAP && v && !expr_contains_agg(v) && expr_reads_no_column(v, tbl)) {
+        if (!rw && v && !expr_contains_agg(v) && expr_reads_no_column(v, tbl)) {
             ray_retain(v);
             rw = v;
         }
@@ -45804,6 +45841,7 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
         rws[n_rw] = rw; rw_kid[n_rw] = kid; n_rw++;
         /* outside its aggregates the output reads no row: one value */
         if (!expr_reads_no_column(rw, tbl)) { fits = false; break; }
+        if (all_one && !split_output_one_value(v, keys, vals, i, tbl, 0)) all_one = false;
         for (int h = h0; h < n_hidden; h++) {
             ray_t** ae = (ray_t**)ray_data(hexprs[h]);
             bool free_arg = true;
@@ -45817,6 +45855,7 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
         if (tbl_has_col(tbl, hnames[h])) fits = false;
     ray_t* result = NULL;
     if (plain_free && n_rw > 0) any_free = true;
+    if (forced && all_one) any_free = true;
     if (!fits || !any_free || n_out == 0) goto done;
     ray_t* w = dict_get(dict, "where");
     if (where_names_missing_col(w, tbl)) goto done;
@@ -45834,7 +45873,7 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
          * it.  Such a select is left as written, where both read the kept
          * rows (#2088); over a parted table the partitions are no frame
          * for the vector either (#2045). */
-        if (w && split_aggs_read_free_vec(dict, tbl, hexprs, n_hidden, aggs, n_agg, CAP)) goto done;
+        if (w && split_aggs_read_free_vec(tbl, hexprs, n_hidden, aggs, n_agg)) goto done;
         if (table_has_parted_columns(tbl)) {
             bool counts = true;
             for (int64_t i = 0; i < nd && counts; i++) {
@@ -45911,6 +45950,7 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
     }
 done:
     for (int i = 0; i < n_rw; i++) ray_release(rws[i]);
+    scratch_free(rw_hdr);
     return result;
 }
 
