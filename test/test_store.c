@@ -2369,15 +2369,16 @@ static test_result_t test_parted_append_target_unreadable(void) {
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
     TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 'u))"), 1);
 
-    /* each path is sized from its source's capacity plus its suffix and
-     * NUL, so none of the snprintf calls below can truncate */
+    /* every path below is built with TEST_PATHF, which fails the test when
+     * the result does not fit (a long $TMPDIR can push the root past its
+     * buffer) instead of letting it run on a path cut short */
     char root[1024], saved[512];
     char tdir[sizeof(root) + sizeof("/2024.01.15/t")];
     char cur[sizeof(tdir) + sizeof("/.current")];
     char moved[sizeof(root) + sizeof("/2024.01.15/t.kept")];
-    snprintf(root, sizeof(root), "%s", ray_test_tmp(TGT));
-    snprintf(tdir, sizeof(tdir), "%s/2024.01.15/t", root);
-    snprintf(cur, sizeof(cur), "%s/.current", tdir);
+    TEST_PATHF(root, "%s", ray_test_tmp(TGT));
+    TEST_PATHF(tdir, "%s/2024.01.15/t", root);
+    TEST_PATHF(cur, "%s/.current", tdir);
     bool had_cur = sib_read(cur, saved, sizeof(saved));
 
     const char* later = "(.db.parted.append R 't 2024.01.17 (table [v] (list [3])))";
@@ -2392,7 +2393,7 @@ static test_result_t test_parted_append_target_unreadable(void) {
     else TEST_ASSERT_EQ_I(unlink(cur), 0);
 #ifndef RAY_OS_WINDOWS
     /* an entry of the table's name that stat cannot follow: a dangling link */
-    snprintf(moved, sizeof(moved), "%s/2024.01.15/t.kept", root);
+    TEST_PATHF(moved, "%s/2024.01.15/t.kept", root);
     TEST_ASSERT_EQ_I(rename(tdir, moved), 0);
     TEST_ASSERT_EQ_I(symlink("nowhere", tdir), 0);
     tr = tgt_refused(later, "io", "2024.01.15");
