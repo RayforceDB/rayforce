@@ -354,6 +354,11 @@ static bool exec_like_parted_sym(ray_t* input, uint8_t* dst,
          * symbol resolved in one segment is known in the next. */
         ray_sym_domain_raw_t raw;
         bool raw_ok = dom ? ray_sym_domain_raw_pin(dom, &raw) : false;
+        if (raw_ok) {
+            int64_t rows = 0;
+            for (int64_t s = 0; s < input->len; s++) if (segs[s]) rows += segs[s]->len;
+            ray_sym_domain_raw_want(&raw, rows);
+        }
         int64_t out_off = 0;
         for (int64_t s = 0; s < input->len; s++) {
             ray_t* seg = segs[s];
@@ -656,6 +661,7 @@ ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection) {
             if (par) { dpool = pool; skips = ray_pool_skips(pool); }
             /* A big FILE dictionary: mark the codes the rows name, resolve
              * them in dictionary order, then fill the rows from the table. */
+            if (rctx.raw_ok) ray_sym_domain_raw_want(&rctx.raw, work);
             if (rctx.raw_ok && dict_n >= 65536 && work >= LIKE_SWEEP_MIN_ROWS &&
                 ray_sym_domain_raw_cold(&rctx.raw)) {
                 rctx.mark = true;
@@ -1155,6 +1161,7 @@ ray_t* ray_ilike_fn(ray_t* input, ray_t* pat_v) {
         if (lut && seen) {
             ray_sym_domain_raw_t raw;
             bool raw_ok = ray_sym_domain_raw_pin(dom, &raw);
+            if (raw_ok) ray_sym_domain_raw_want(&raw, len);
             for (int64_t i = 0; i < len; i++) {
                 int64_t sid = ray_read_sym(base, i, in_type, input->attrs);
                 if ((uint64_t)sid >= (uint64_t)dict_n) { dst[i] = 0; continue; }
@@ -1347,6 +1354,7 @@ static void sym_reader_init(sym_reader_t* r, ray_t* v) {
     r->v = v;
     r->dom = ray_sym_vec_domain(v);
     r->raw_ok = r->dom ? ray_sym_domain_raw_pin(r->dom, &r->raw) : false;
+    if (r->raw_ok) ray_sym_domain_raw_want(&r->raw, v->len);
     r->runtime = !r->dom || r->dom == ray_sym_runtime_domain();
 }
 

@@ -54,6 +54,59 @@ static test_result_t test_public_ipc_client_symbols(void) {
     PASS();
 }
 
+/* The connect options are reachable through rayforce.h alone (#2602):
+ * this file does not include core/ipc.h.  Their values are part of the
+ * API, so each keeps its number. */
+static test_result_t test_public_ipc_connect_options(void) {
+    int64_t (*with_fn)(const char*, uint16_t, const char*, const char*,
+                       const ray_ipc_open_opts_t*) = ray_ipc_connect_with;
+    int  (*pget_fn)(void) = ray_ipc_xport_policy_get;
+    bool (*pset_fn)(int)  = ray_ipc_xport_policy_set;
+    TEST_ASSERT_NOT_NULL((void*)with_fn);
+    TEST_ASSERT_NOT_NULL((void*)pget_fn);
+    TEST_ASSERT_NOT_NULL((void*)pset_fn);
+
+    TEST_ASSERT_EQ_U(RAY_IPC_COMPRESS_NEVER, SIZE_MAX);
+    TEST_ASSERT_EQ_U(RAY_IPC_COMPRESS_AUTO, SIZE_MAX - 1);
+    TEST_ASSERT_EQ_I(RAY_IPC_KEEPALIVE_DEFAULT_MS, 60000);
+    TEST_ASSERT_EQ_I(RAY_IPC_KEEPALIVE_AUTO, 0);
+    TEST_ASSERT_EQ_I(RAY_IPC_KEEPALIVE_OFF, -1);
+    TEST_ASSERT_EQ_I(RAY_IPC_XPORT_AUTO, 0);
+    TEST_ASSERT_EQ_I(RAY_IPC_XPORT_TCP, 1);
+    TEST_ASSERT_EQ_I(RAY_IPC_XPORT_SHM, 2);
+    TEST_ASSERT_EQ_I(RAY_IPC_XPORT_RDMA, 3);
+
+    ray_ipc_open_opts_t o = RAY_IPC_OPEN_OPTS_DEFAULT;
+    TEST_ASSERT_EQ_I(o.timeout_ms, 0);
+    TEST_ASSERT_EQ_U(o.compress_threshold, RAY_IPC_COMPRESS_AUTO);
+    TEST_ASSERT_EQ_I(o.keepalive_ms, RAY_IPC_KEEPALIVE_AUTO);
+    TEST_ASSERT_EQ_I(o.transport, RAY_IPC_XPORT_AUTO);
+
+    /* No poll attached (setup attaches none): NULL options go as far as
+     * ray_ipc_connect does, and a bad transport is refused before that. */
+    void* had = ray_runtime_get_poll();
+    ray_runtime_set_poll(NULL);
+    int64_t h_null = ray_ipc_connect_with("127.0.0.1", 1, NULL, NULL, NULL);
+    o.transport = 4;
+    int64_t h_bad = ray_ipc_connect_with("127.0.0.1", 1, NULL, NULL, &o);
+    ray_runtime_set_poll(had);
+    TEST_ASSERT_EQ_I(h_null, RAY_IPC_ERR_NO_POLL);
+    TEST_ASSERT_EQ_I(h_bad, RAY_IPC_ERR_TRANSPORT);
+
+    /* The process policy: a value outside RAY_IPC_XPORT_* changes nothing. */
+    int before = ray_ipc_xport_policy_get();
+    bool set_tcp = ray_ipc_xport_policy_set(RAY_IPC_XPORT_TCP);
+    int now = ray_ipc_xport_policy_get();
+    bool set_bad = ray_ipc_xport_policy_set(9);
+    int after_bad = ray_ipc_xport_policy_get();
+    ray_ipc_xport_policy_set(before);
+    TEST_ASSERT_TRUE(set_tcp);
+    TEST_ASSERT_EQ_I(now, RAY_IPC_XPORT_TCP);
+    TEST_ASSERT_FALSE(set_bad);
+    TEST_ASSERT_EQ_I(after_bad, RAY_IPC_XPORT_TCP);
+    PASS();
+}
+
 static test_result_t test_public_poll_symbols(void) {
     ray_poll_t* (*create_fn)(void) = ray_poll_create;
     void        (*destroy_fn)(ray_poll_t*) = ray_poll_destroy;
@@ -63,6 +116,16 @@ static test_result_t test_public_poll_symbols(void) {
     void        (*exit_fn)(ray_poll_t*, int64_t) = ray_poll_exit;
     void        (*set_fn)(void*) = ray_runtime_set_poll;
     void*       (*get_fn)(void) = ray_runtime_get_poll;
+    /* Per-listener password and role (#2601). */
+    ray_err_t   (*l_set_fn)(ray_poll_t*, int64_t, const char*, bool) = ray_poll_listener_auth_set;
+    bool        (*l_req_fn)(const ray_poll_t*, int64_t) = ray_poll_listener_auth_required;
+    bool        (*l_chk_fn)(const ray_poll_t*, int64_t, const uint8_t*, size_t) = ray_poll_listener_auth_check;
+    bool        (*l_ro_fn)(const ray_poll_t*, int64_t) = ray_poll_listener_restricted;
+    TEST_ASSERT_EQ_I(RAY_POLL_LISTENER_AUTH_API, 1);
+    TEST_ASSERT_NOT_NULL((void*)l_set_fn);
+    TEST_ASSERT_NOT_NULL((void*)l_req_fn);
+    TEST_ASSERT_NOT_NULL((void*)l_chk_fn);
+    TEST_ASSERT_NOT_NULL((void*)l_ro_fn);
 
     TEST_ASSERT_NOT_NULL((void*)create_fn);
     TEST_ASSERT_NOT_NULL((void*)destroy_fn);
@@ -778,6 +841,7 @@ static test_result_t test_public_nullability_matrix(void) {
 
 const test_entry_t public_api_entries[] = {
     { "public/ipc_client_symbols",        test_public_ipc_client_symbols,        NULL, NULL },
+    { "public/ipc_connect_options",       test_public_ipc_connect_options,       public_api_setup, public_api_teardown },
     { "public/poll_symbols",              test_public_poll_symbols,              NULL, NULL },
     { "public/query_and_format_symbols",  test_public_query_and_format_symbols,  NULL, NULL },
 

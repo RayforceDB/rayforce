@@ -349,6 +349,15 @@ void     ray_mem_peak_reset_for_test(void);
 bool     ray_mem_trace_begin(void);
 void     ray_mem_trace_end(ray_mem_trace_t* out);
 
+/* --query-mem: the most heap one request (a REPL line, an IPC message) may
+ * hold above what it started with; 0 = no limit.  begin starts the count,
+ * end stops it and returns the live bytes at the allocation that crossed
+ * the limit (0 when none did); that allocation requested an interrupt. */
+void    ray_query_mem_set_limit(int64_t bytes);
+int64_t ray_query_mem_limit(void);
+void    ray_query_mem_begin(void);
+int64_t ray_query_mem_end(void);
+
 void ray_heap_gc(void);
 void ray_heap_release_pages(void);
 

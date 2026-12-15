@@ -46,7 +46,7 @@ Signature: `(.sys.args)`. Returns the process's command-line arguments as a dict
 | `source` | str | — | The file currently being evaluated: the innermost `load`, or the command-line script, by the path that was actually opened. Empty at the REPL, under a pipe, or in a hook or timer that runs outside any file. `file` is the script named on the command line (`$0`); `source` follows nested loads (`$BASH_SOURCE`). |
 | `user` | dict | after `--` | The application's own arguments. |
 
-The top-level schema is **stable** — every launcher key is always present with its effective value (the default when the flag wasn't passed), so `(get (.sys.args) 'port)` never misses. Auth passwords (`-u` / `-U`) and the RAM budget (`-m` / `--mem`) are deliberately **not** exposed; the effective budget is [`anon-watermark`](#sys-mem) in `(.sys.mem)`.
+The top-level schema is **stable** — every launcher key is always present with its effective value (the default when the flag wasn't passed), so `(get (.sys.args) 'port)` never misses. Auth passwords (`-u` / `-U`), the RAM budget (`-m` / `--mem`) and the per-request limit (`--query-mem`) are deliberately **not** exposed; the effective budget is [`anon-watermark`](#sys-mem) in `(.sys.mem)`.
 
 ```lisp
 ;; load a sibling of the running file, whichever directory it was started from
@@ -337,7 +337,7 @@ logging is enabled with the `-Q` startup flag or `(.sys.querylog.enable 1)`.
 | `memory-kib` | Net process allocation across the query, KiB. |
 | `workers` | Worker threads that ran a task. |
 | `parallelism` | Effective parallelism = worker busy time ÷ wall time. |
-| `status` | `ok`, or the error kind (e.g. `type`, `name`) on failure. |
+| `status` | `ok`, or the error kind (e.g. `type`, `name`) on failure. When an `.ipc.on.async` hook raises an error, the row gets that error's kind, though the error itself is dropped. |
 | `query` | Source text (truncated to 256 chars). |
 
 ```lisp

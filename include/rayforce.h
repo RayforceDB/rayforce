@@ -758,8 +758,8 @@ ray_t* ray_vec_new(int8_t type, int64_t capacity);   /* owned, length 0, or owne
 
 ray_t* ray_sym_vec_new(uint8_t sym_width, int64_t capacity);  /* RAY_SYM with adaptive width; owned */
 
-/* The growing writes: ray_vec_append, ray_vec_append_raw, ray_vec_set,
- * ray_vec_insert_at, ray_str_vec_append, ray_str_vec_set,
+/* The growing writes: ray_vec_append, ray_vec_append_raw, ray_vec_reserve,
+ * ray_vec_set, ray_vec_insert_at, ray_str_vec_append, ray_str_vec_set,
  * ray_str_vec_insert_at, ray_str_vec_compact, ray_list_append,
  * ray_list_set and ray_list_insert_at.
  *   On success they take the caller's reference to `vec` (or `list`) and
@@ -805,6 +805,19 @@ ray_t* ray_vec_append(ray_t* vec, const void* elem);   /* growing write; elem co
  * then on: the vector's null flag is raised when one is copied in, as
  * ray_vec_from_raw does, so the caller need not raise it (#2594). */
 ray_t* ray_vec_append_raw(ray_t* vec, const void* src, int64_t count);
+/* Room in the payload block for `additional` more cells of a fixed-width
+ * (non-STR) vector, so that appends totalling that many cells do not
+ * regrow the cells; nothing more is promised (an attached hash index still
+ * allocates as an append extends it).  A growing write with
+ * ray_vec_append_raw's contract (a shared vector copied, a slice detached,
+ * the input untouched on failure).  Only the capacity changes: length,
+ * cells, index and attributes stay.  An index on a column file's mapping,
+ * of any kind, becomes the answer's own copy, also for an `additional` of
+ * 0; with no memory for it the reserve fails.  It may reserve more than
+ * asked (appends' amortized growth), and answers the caller's own vector
+ * also for an `additional` of 0.  Errors: type (not a vector, or STR),
+ * range (additional < 0), oom (too large, or no memory). */
+ray_t* ray_vec_reserve(ray_t* vec, int64_t additional);
 /* Growing write (it takes vec on success: release the answer, not vec);
  * elem copied.  A failure (type, range, oom) answers an owned error, vec
  * untouched and still the caller's. */
@@ -1247,6 +1260,64 @@ int  ray_poll_listener_port(ray_poll_t* poll, int64_t id);
  * closed may name a later listener. */
 void ray_poll_listener_close(ray_poll_t* poll, int64_t id);
 
+/* ----- Per-listener password and role -----
+ *
+ * One poll can serve, say, a read-only port with one password and a
+ * read-write port with another.  A listener here is what
+ * ray_poll_listener_port answers for: one ray_ipc_listen_at opened, or one
+ * an embedder registered for its own wire protocol.
+ *
+ * A listener with no setting of its own uses the poll's (ray_poll_auth_set,
+ * ray_poll_set_restricted), as before.  Outbound connections
+ * (ray_ipc_connect) never take a listener's role: they keep the poll's.
+ *
+ * Lifetime: the setting belongs to the listener and goes with it.  Closing
+ * the listener (ray_poll_listener_close, ray_poll_destroy) drops it (the
+ * password is wiped once no login pending on that listener still needs it);
+ * an id is then refused by these calls until a later listener takes it,
+ * and that listener starts with no setting of its own.  Ids are reused, so
+ * do not keep one past its listener's close.  A new setting applies to
+ * connections accepted from then on: native IPC reads it at accept, so a
+ * login already pending, or a connection already open, keeps the password
+ * and role it was accepted under even when the listener is closed meanwhile.
+ * An embedder wire should do the same: read
+ * ray_poll_listener_auth_required and ray_poll_listener_restricted at accept,
+ * and check the login with ray_poll_listener_auth_check while the listener
+ * still exists.  Call from the thread that owns poll.
+ *
+ * Embedders can require this API with RAY_POLL_LISTENER_AUTH_API. */
+#define RAY_POLL_LISTENER_AUTH_API 1
+
+/* Give listener `listener_id` its own password and role, replacing any it
+ * had.  A NULL or empty password: no login is asked for on it, whatever the
+ * poll's.  Returns:
+ *   RAY_OK          set.
+ *   RAY_ERR_LIMIT   the password is longer than RAY_POLL_PASSWORD_MAX: it is
+ *                   set all the same, and like ray_poll_auth_set's it can
+ *                   never be matched, so the listener refuses every login
+ *                   (it fails closed) until a new setting.
+ *   RAY_ERR_OOM     no memory for the setting: the listener now refuses every
+ *                   login and its connections are restricted (it fails
+ *                   closed) until a setting succeeds.
+ *   RAY_ERR_DOMAIN  poll is NULL or listener_id is not one of its listeners:
+ *                   nothing changes.
+ * The password is copied; the caller may wipe its own copy at once.  It is
+ * never logged or returned. */
+ray_err_t ray_poll_listener_auth_set(ray_poll_t* poll, int64_t listener_id,
+                                     const char* password, bool restricted);
+/* Whether a connection to the listener must log in: its own setting, else
+ * the poll's (as ray_poll_auth_required).  True for an id that is not a
+ * listener of poll (fails closed). */
+bool ray_poll_listener_auth_required(const ray_poll_t* poll, int64_t listener_id);
+/* Check "user:password" against the listener's password, else the poll's,
+ * by the same rules and in constant time as ray_poll_auth_check.  False for
+ * an id that is not a listener of poll (fails closed). */
+bool ray_poll_listener_auth_check(const ray_poll_t* poll, int64_t listener_id,
+                                  const uint8_t* credentials, size_t len);
+/* The evaluation role of connections the listener accepts: its own, else
+ * the poll's.  True (restricted) for an id that is not a listener of poll. */
+bool ray_poll_listener_restricted(const ray_poll_t* poll, int64_t listener_id);
+
 /* Run until ray_poll_exit is called. */
 int64_t ray_poll_run(ray_poll_t* poll);
 
@@ -1374,6 +1445,89 @@ ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg);   /* borrows msg; noth
  * evaluation failed).  A server out of memory for the list answers the bare
  * result instead: check the reply's type. */
 ray_t*    ray_ipc_send_verbose(int64_t handle, ray_t* msg);
+
+/* ----- Connect options -----
+ *
+ * ray_ipc_connect_with is ray_ipc_connect with every option .ipc.open
+ * takes, in a ray_ipc_open_opts_t.  Start from RAY_IPC_OPEN_OPTS_DEFAULT
+ * and set the fields wanted: a zeroed struct is not the default, since a
+ * compress_threshold of 0 compresses every frame.
+ *
+ *     ray_ipc_open_opts_t o = RAY_IPC_OPEN_OPTS_DEFAULT;
+ *     o.keepalive_ms = 10000;
+ *     int64_t h = ray_ipc_connect_with("10.0.0.5", 5000, NULL, NULL, &o);
+ *
+ * timeout_ms          as ray_ipc_connect's: > 0 bounds the TCP connect,
+ *                     the handshake and a transport upgrade; <= 0 takes
+ *                     the default (5 s).
+ * compress_threshold  a frame whose payload is larger than this many bytes
+ *                     is sent compressed when that makes it smaller: 0
+ *                     compresses every frame, RAY_IPC_COMPRESS_NEVER none,
+ *                     RAY_IPC_COMPRESS_AUTO decides from the peer (a
+ *                     loopback or UNIX-domain peer never, any other above
+ *                     2000 bytes).  Only what this side sends.
+ * keepalive_ms        dead-peer detection, for a peer that vanishes
+ *                     without closing (a suspended host, a NAT or firewall
+ *                     that drops the flow): the connection is closed, and
+ *                     its close hook runs, instead of hanging.
+ *                       RAY_IPC_KEEPALIVE_AUTO  kernel keepalive with a
+ *                         budget of RAY_IPC_KEEPALIVE_DEFAULT_MS (60 s)
+ *                       RAY_IPC_KEEPALIVE_OFF (any value < 0)  none
+ *                       n > 0  kernel keepalive with a budget of n ms (the
+ *                         first probe after n/2 ms idle, then 3 probes n/6
+ *                         ms apart; each at least 1 s and at most 32767 s),
+ *                         plus a bound on data left unacknowledged
+ *                         (TCP_USER_TIMEOUT where the system has it), so a
+ *                         peer that stops reading for n ms counts as dead.
+ *                     Best effort: an option the system refuses is left
+ *                     unset, and the connection opens without it.
+ * transport           RAY_IPC_XPORT_AUTO takes the process policy
+ *                     (ray_ipc_xport_policy_set); RAY_IPC_XPORT_TCP stays on
+ *                     TCP; RAY_IPC_XPORT_SHM / RAY_IPC_XPORT_RDMA move the
+ *                     connection to shared memory / RDMA, or return
+ *                     RAY_IPC_ERR_TRANSPORT (the peer refused it, or it is
+ *                     not available here) with the connection closed
+ *                     rather than left on TCP.
+ *
+ * opts NULL is RAY_IPC_OPEN_OPTS_DEFAULT: the connection
+ * ray_ipc_connect(host, port, user, password, 0) opens.  A transport that
+ * is not one of RAY_IPC_XPORT_* returns RAY_IPC_ERR_TRANSPORT before any
+ * socket is opened.  Otherwise the answers are ray_ipc_connect's: the
+ * handle, or a RAY_IPC_ERR_* code.  opts is read during the call only. */
+#define RAY_IPC_COMPRESS_NEVER       ((size_t)-1)
+#define RAY_IPC_COMPRESS_AUTO        ((size_t)-2)
+
+#define RAY_IPC_KEEPALIVE_DEFAULT_MS 60000
+#define RAY_IPC_KEEPALIVE_AUTO       0
+#define RAY_IPC_KEEPALIVE_OFF        (-1)
+
+#define RAY_IPC_XPORT_AUTO           0
+#define RAY_IPC_XPORT_TCP            1
+#define RAY_IPC_XPORT_SHM            2
+#define RAY_IPC_XPORT_RDMA           3
+
+typedef struct {
+    int    timeout_ms;
+    size_t compress_threshold;
+    int    keepalive_ms;
+    int    transport;
+} ray_ipc_open_opts_t;
+
+/* Positional, in field order, so C++ before C++20 can use it too. */
+#define RAY_IPC_OPEN_OPTS_DEFAULT                                   \
+    { 0, RAY_IPC_COMPRESS_AUTO, RAY_IPC_KEEPALIVE_AUTO, RAY_IPC_XPORT_AUTO }
+
+int64_t   ray_ipc_connect_with(const char* host, uint16_t port,
+                               const char* user, const char* password,
+                               const ray_ipc_open_opts_t* opts);
+
+/* The process transport policy (.ipc.transport), one of RAY_IPC_XPORT_*:
+ * what a connection opened with RAY_IPC_XPORT_AUTO asks for, and what the
+ * listeners of this process offer their clients.  set returns false, and
+ * changes nothing, for a value that is not one of them.
+ * ray_runtime_destroy puts it back to RAY_IPC_XPORT_AUTO. */
+int       ray_ipc_xport_policy_get(void);
+bool      ray_ipc_xport_policy_set(int policy);
 
 /* ===== Append-Only Log (AOF) API =====
  *

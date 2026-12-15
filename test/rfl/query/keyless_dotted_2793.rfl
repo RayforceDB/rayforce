@@ -589,12 +589,34 @@ hits -- 1
 (at (select {r: v my: {X: [1 2]} c: (first (do (if 0 (let my {X: [0Nl 7 8]}) 0) (let a my.X) a)) from: T}) 'c) -- [22 22 22]
 (at (select {r: v my: {X: [1 2]} c: (first (do (if 1 (let my {X: [0Nl 7 8]}) 0) (let a my.X) (let b a) b)) from: T}) 'c) -- [0Nl 0Nl 0Nl]
 (at (select {r: v my: {X: [1 2]} c: (first (do (if 0 (let my {X: [0Nl 7 8]}) 0) (let a my.X) (+ 0 a))) from: T}) 'c) -- [22 22 22]
-(at (select {r: v my: {X: [1 2]} c: (first (if 0 my.X (do (if 0 (let my {X: [0Nl 7 8]}) 0) (if 1 my.X v) [0Nl 7 8]))) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+;; A discarded source read supplies no rows to a shorter literal; a literal as
+;; long as the table is itself read as rows, as with a plain column.
+(at (select {r: v my: {X: [1 2]} c: (first (if 0 my.X (do (if 0 (let my {X: [0Nl 7 8]}) 0) (if 1 my.X v) [0Nl 7]))) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(at (select {r: v my: {X: [1 2]} c: (first (if 0 my.X (do (if 0 (let my {X: [0Nl 7 8]}) 0) (if 1 my.X v) [0Nl 7 8]))) from: T}) 'c) -- [7 7 7]
 ;; Count consumes its input; an independent source vector still supplies rows.
 (set T (table [my.X v] (list [11 22 33] [1 2 3])))
-(at (select {r: v my: {X: [9]} c: (first (if 0 my.X (do (let a (count my.X)) (+ [0Nl 7 8] a)))) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(at (select {r: v my: {X: [9]} c: (first (if 0 my.X (do (let a (count my.X)) (+ [0Nl 7 8] a)))) from: T}) 'c) -- [10 10 10]
 (at (select {r: v my: {X: [9]} c: (first (if 0 my.X (do (let my {X: [0Nl 7 8]}) (+ v my.X)))) from: T}) 'c) -- [9 9 9]
 (at (select {r: v my: {X: [9]} c: (first (do (let my {X: [0Nl 7 8]}) (+ v my.X))) from: T}) 'c) -- [9 9 9]
+;; A literal as long as the table in a conditional do arm is read as rows, as
+;; with the plain column; an output's first inside a let or set value stays
+;; positional, and a shorter literal stays one value.
+(set P (table [X v] (list [11 22 33] [1 2 3])))
+(at (select {r: v c: (first (if 0 X (do (let a (count X)) (+ [0Nl 7 8] a)))) from: P}) 'c) -- [10 10 10]
+(at (select {r: v my: {X: [9]} c: (first (if 0 my.X (do (let a 3) (+ [0Nl 7 8] a)))) from: T}) 'c) -- [10 10 10]
+(at (select {r: v my: {X: [9]} c: (last (if 0 my.X (do (let a 3) (+ [7 8 0Nl] a)))) from: T}) 'c) -- [11 11 11]
+(at (select {r: v my: {X: [9]} c: (first (if 0 my.X (do (let a (sum my.X)) (+ [0Nl 7 8] a)))) from: T}) 'c) -- [73 73 73]
+(at (select {r: v my: {X: [9]} c: (+ 0 (first (if 0 my.X (do (let a 3) (+ [0Nl 7 8] a))))) from: T}) 'c) -- [10 10 10]
+(at (select {r: v my: {X: [9]} c: (do (let a 3) (first (if 0 my.X (do (let b 3) (+ [0Nl 7 8] b))))) from: T}) 'c) -- [10 10 10]
+(at (select {r: v my: {X: [9]} c: (first (if (count my.X) (do (let b 3) (+ [0Nl 7 8] b)) [9 9 9])) from: T}) 'c) -- [10 10 10]
+(set W [0Nl 7 8])
+(at (select {r: v c: (first (if 0 X (do (let a 3) (+ W a)))) from: P}) 'c) -- [10 10 10]
+(at (select {r: v my: {X: [9]} c: (first (if 0 my.X (do (let a 3) (+ W a)))) from: T}) 'c) -- [10 10 10]
+(at (select {r: v c: (+ 0 (do (let k (first (if 0 X (do (let a 3) (+ [0Nl 7 8] a))))) k)) from: P}) 'c) -- [0Nl 0Nl 0Nl]
+(at (select {r: v my: {X: [9]} c: (+ 0 (do (let k (first (if 0 my.X (do (let a 3) (+ [0Nl 7 8] a))))) k)) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(at (select {r: v my: {X: [9]} c: (+ 0 (do (set kk (first (if 0 my.X (do (let a 3) (+ [0Nl 7 8] a))))) kk)) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(at (select {r: v my: {X: [9]} c: (first (if 0 my.X (do (let a 3) (+ [0Nl 7] a)))) from: T}) 'c) -- [0Nl 0Nl 0Nl]
+(at (select {r: v my: {X: [9]} c: (first (if 1 my.X (do (let a 3) (+ [0Nl 7 8] a)))) from: T}) 'c) -- [11 11 11]
 ;; an earlier one-value output shadowing the source column: the dict reads
 ;; that one value in the first pass too, as a renamed output does
 (set T (table [v] (list [1 2 3])))
@@ -645,3 +667,28 @@ effect -- 10
 (select {my: {X: [9]} c: (+ (first (try (do (set effect (+ effect 1)) my.X) 0)) (do (set effect (* effect 10)) 0)) from: T})
 effect -- 10
 (at (select {my: {X: [9]} c: (first (try (do (let my.X [0Nl 7]) my.X) 0)) from: T}) 'c) -- [0Nl]
+;; #2808: the exact column my.X and a plain column X give one answer when a
+;; constant-false if discards them.  The chosen arm reads no row, so its
+;; value is compared with the table's rows before where: (three).  Here
+;; (+ [0Nl 7] 3) is [0Nl 10], which is two values long, so first reads the
+;; whole vector, as (first [0Nl 10]) does, and gives 0Nl.  That holds under
+;; a where: keeping two rows too.  Here (+ [0Nl 7 8] 3) is three values long,
+;; as many as the table has rows, so it is read as a column and filtered by
+;; where:.  first then skips the null and gives 10.
+(set T2808 (table [my.X v] (list [11 22 33] [1 2 3])))
+(set P2808 (table [X v] (list [11 22 33] [1 2 3])))
+(at (select {r: v my: {X: [9]} c: (first (if 0 my.X (do (let a 3) (+ [0Nl 7] a)))) from: T2808}) 'c) -- [0Nl 0Nl 0Nl]
+(at (select {r: v c: (first (if 0 X (do (let a 3) (+ [0Nl 7] a)))) from: P2808}) 'c) -- [0Nl 0Nl 0Nl]
+(at (select {r: v my: {X: [9]} c: (first (if 0 my.X (do (let a 3) (+ [0Nl 7] a)))) from: T2808 where: (> v 1)}) 'c) -- [0Nl 0Nl]
+(at (select {r: v c: (first (if 0 X (do (let a 3) (+ [0Nl 7] a)))) from: P2808 where: (> v 1)}) 'c) -- [0Nl 0Nl]
+(at (select {my: {X: [9]} c: (first (if 0 my.X (do (let a 3) (+ [0Nl 7] a)))) from: T2808}) 'c) -- [0Nl]
+(at (select {c: (first (if 0 X (do (let a 3) (+ [0Nl 7] a)))) from: P2808}) 'c) -- [0Nl]
+;; full-length controls: the arm is read as rows, filtered by where:
+(at (select {r: v my: {X: [9]} c: (first (if 0 my.X (do (let a 3) (+ [0Nl 7 8] a)))) from: T2808}) 'c) -- [10 10 10]
+(at (select {r: v c: (first (if 0 X (do (let a 3) (+ [0Nl 7 8] a)))) from: P2808}) 'c) -- [10 10 10]
+(at (select {r: v my: {X: [9]} c: (first (if 0 my.X (do (let a 3) (+ [0Nl 7 8] a)))) from: T2808 where: (> v 1)}) 'c) -- [10 10]
+(at (select {r: v c: (first (if 0 X (do (let a 3) (+ [0Nl 7 8] a)))) from: P2808 where: (> v 1)}) 'c) -- [10 10]
+(at (select {my: {X: [9]} c: (first (if 0 my.X (do (let a 3) (+ [0Nl 7 8] a)))) from: T2808}) 'c) -- [10]
+(at (select {c: (first (if 0 X (do (let a 3) (+ [0Nl 7 8] a)))) from: P2808}) 'c) -- [10]
+(set T2808 0)
+(set P2808 0)

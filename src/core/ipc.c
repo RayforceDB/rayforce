@@ -883,6 +883,11 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
      * summary row per handled query.  No-op when logging is disabled. */
     ray_qlog_ctx_t qc;
     ray_qlog_begin(&qc);
+    /* --query-mem does not bound a journaled request.  Its frame is in the
+     * log before it runs, and replay runs it to its end with no limit, so
+     * stopping it live would leave the server in a state that recovery does
+     * not rebuild. */
+    if (!auto_journaled) ray_query_mem_begin();
 
     ray_t* msg = deser_frame(payload, payload_len, hdr->flags);
 
@@ -908,6 +913,9 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
     }
 
     ray_t* result = NULL;
+    /* The code of an async hook's error, kept for the log after the error
+     * is freed: ray_err_code answers a copy that outlives it (#1962). */
+    const char* dropped_code = NULL;
     bool prev_auto_journal_eval = ray_ipc_set_auto_journal_eval(auto_journaled ? true : g_auto_journal_eval);
     if (msg && !RAY_IS_ERR(msg)) {
         ray_ipc_mark_request_args(msg);
@@ -932,6 +940,8 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
             if (result && RAY_IS_ERR(result) &&
                 hdr->msgtype == RAY_IPC_MSG_ASYNC) {
                 fprintf(stderr, "ipc: .ipc.on.async hook raised an error\n");
+                dropped_code = ray_err_code(result);
+                if (!dropped_code) dropped_code = "error";
                 ray_error_free(result);   /* an error object is not reference counted */
                 result = NULL;
             }
@@ -971,6 +981,7 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
      * client blocks forever waiting for a reply (issue #285). */
     if (result && ray_is_lazy(result))
         result = ray_lazy_materialize(result);  /* consumes the retain */
+    result = ray_query_mem_result(result);
     eval_error = result && RAY_IS_ERR(result);
 
     if (record_lifts) {
@@ -1009,7 +1020,7 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
         ray_err_set_trace(result, ray_error_reply_trace(req_source, reply_trace.restricted));
     if (req_source) ray_release(req_source);
 
-    ray_qlog_end(&qc, qsrc, qsrc_len, result);
+    ray_qlog_end(&qc, qsrc, qsrc_len, result, dropped_code);
     if (__VM) {
         ray_raise_clear();
         __VM->raise_val = saved_raise;
@@ -1135,6 +1146,11 @@ typedef struct {
     size_t           compress_threshold;
     bool             auth_required;  /* server has -u/-U */
     bool             restricted;     /* server has -U */
+    /* The accepting listener's own password and role while the login is
+     * pending (a reference, released once it is decided), or NULL for the
+     * poll's; `auth_refuse` when that listener fails closed. */
+    ray_poll_auth_t* auth;
+    bool             auth_refuse;
     /* Sync round-trip state: while a ray_ipc_send waits on this conn it
      * pumps the rx machinery itself; a RESP frame is deposited here
      * instead of being evaluated.  Interleaved ASYNC/SYNC frames still
@@ -1635,8 +1651,20 @@ static ray_t* ipc_accept(ray_poll_t* poll, ray_selector_t* sel)
     cd->phase = RAY_IPC_PHASE_HANDSHAKE;
     cd->listener_id = sel->id;
     cd->opened_ns = ray_timestamp_now_ns();
-    cd->auth_required = ray_poll_auth_required(poll);
-    cd->restricted    = poll->restricted;
+    /* The accepting listener's own setting, if it has one, else the poll's
+     * (ray_poll_listener_auth_set): read now, so a later setting applies to
+     * later connections only. */
+    cd->auth = ray_poll_auth_for_accept(sel, &cd->auth_refuse);
+    if (cd->auth_refuse) {
+        cd->auth_required = true;
+        cd->restricted    = true;
+    } else if (cd->auth) {
+        cd->auth_required = ray_poll_auth_obj_required(cd->auth);
+        cd->restricted    = cd->auth->restricted;
+    } else {
+        cd->auth_required = ray_poll_auth_required(poll);
+        cd->restricted    = poll->restricted;
+    }
     cd->compress_threshold = ray_ipc_link_threshold(new_fd);
 
     ray_poll_reg_t reg = {0};
@@ -1651,6 +1679,7 @@ static ray_t* ipc_accept(ray_poll_t* poll, ray_selector_t* sel)
     int64_t id = ray_poll_register(poll, &reg);
     if (id < 0) {
         ray_sock_close(new_fd);
+        ray_poll_auth_release(cd->auth);
         ray_sys_free(cd);
         return NULL;
     }
@@ -1703,6 +1732,8 @@ static ray_t* ipc_read_handshake(ray_poll_t* poll, ray_selector_t* sel)
         return NULL;
     }
 
+    ray_poll_auth_release(cd->auth);    /* no login: the setting is done with */
+    cd->auth = NULL;
     cd->phase = RAY_IPC_PHASE_HEADER;
     sel->rx.read_fn = ipc_read_header;
     ray_poll_rx_request(poll, sel, sizeof(ray_ipc_header_t));
@@ -1741,7 +1772,14 @@ static ray_t* ipc_read_creds(ray_poll_t* poll, ray_selector_t* sel)
 
     ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
 
-    bool ok = ray_poll_auth_check(poll, sel->rx.buf->data + 1, cred_len);
+    /* Against what was in force when the listener accepted it: the
+     * listener's own setting, or the poll's. */
+    const uint8_t* creds = sel->rx.buf->data + 1;
+    bool ok = cd->auth_refuse ? false
+            : cd->auth        ? ray_poll_auth_obj_check(cd->auth, creds, cred_len)
+            :                   ray_poll_auth_check(poll, creds, cred_len);
+    ray_poll_auth_release(cd->auth);    /* the login is decided */
+    cd->auth = NULL;
 
     /* Secondary user-defined check via `.ipc.on.auth`.  Only consulted
      * when the constant-time secret compare already passed — this hook
@@ -2006,6 +2044,8 @@ static void ipc_on_close(ray_poll_t* poll, ray_selector_t* sel)
             cd->switch_xport->ops->destroy(cd->switch_xport);
             cd->switch_xport = NULL;
         }
+        ray_poll_auth_release(cd->auth);   /* closed with its login pending */
+        cd->auth = NULL;
 #ifdef RAY_IPC_XPORT
         shm_offers_drop_conn(poll, sel->id, sel->serial);
 #endif
@@ -3040,6 +3080,14 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
                              const char* user, const char* password,
                              const ray_ipc_open_opts_t* opts)
 {
+    /* Public since #2602: NULL takes the defaults, and a transport that is
+     * none of RAY_IPC_XPORT_* is refused before any socket, not read as a
+     * policy (our_caps and client_upgrade know only those four). */
+    static const ray_ipc_open_opts_t dflt = RAY_IPC_OPEN_OPTS_DEFAULT;
+    if (!opts) opts = &dflt;
+    if (opts->transport < RAY_IPC_XPORT_AUTO || opts->transport > RAY_IPC_XPORT_RDMA)
+        return RAY_IPC_ERR_TRANSPORT;
+
     int    timeout_ms         = opts->timeout_ms;
     size_t compress_threshold = opts->compress_threshold;
     int    keepalive_ms       = opts->keepalive_ms;
@@ -3164,7 +3212,9 @@ int64_t ray_ipc_connect_with(const char* host, uint16_t port,
     cd->phase       = RAY_IPC_PHASE_HEADER;
     cd->listener_id = -1;               /* outbound: on.open never fires, on.close does */
     cd->opened_ns   = ray_timestamp_now_ns();
-    cd->restricted  = poll->restricted; /* -U narrows pushed evals too */
+    /* -U narrows pushed evals too: the poll's role, never a listener's own
+     * (ray_poll_listener_auth_set), which is for what that listener accepts. */
+    cd->restricted  = poll->restricted;
     cd->compress_threshold = (compress_threshold == RAY_IPC_COMPRESS_AUTO)
                            ? ray_ipc_link_threshold(fd)
                            : compress_threshold;

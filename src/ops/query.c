@@ -778,9 +778,14 @@ static void fv_private_leaked(const char* file, int line) {
     fprintf(stderr, "%s:%d: a query result holds a private id\n", file, line);
     abort();
 }
+/* the inner run of a query whose outputs were renamed to bind in order
+ * (#2804) holds them until the names are read back; that run's result is
+ * checked once named back (query_run_in_order) */
+static _Thread_local int g_ord_n;
 #define fv_assert_no_private(v) \
-    do { if (fv_holds_private((v), 0)) fv_private_leaked(__FILE__, __LINE__); } while (0)
+    do { if (!g_ord_n && fv_holds_private((v), 0)) fv_private_leaked(__FILE__, __LINE__); } while (0)
 #else
+static _Thread_local int g_ord_n;
 #define fv_assert_no_private(v) ((void)0)
 #endif
 
@@ -2514,7 +2519,10 @@ enum { QH_DO = 1, QH_RUN, QH_IFCOL, QH_HA, QH_BY_KEY,
        QH_LETS = 9,
        /* a membership of two columns under by: made a row-aligned column
         * (select_members_aligned, #2704) */
-       QH_GM = 10, QH_LATE_DO = 11 };
+       QH_GM = 10,
+       /* an output renamed so an earlier output does not read it: outputs
+        * bind in written order (query_outputs_in_order, #2804) */
+       QH_ORD = 11, QH_LATE_DO = 12 };
 #define QH_SPAN ((int64_t)1 << 24)
 _Static_assert((QH_LATE_DO + 1) * QH_SPAN <= RAY_SYM_PRIVATE_HI - RAY_SYM_PRIVATE_LO,
                "the hidden kinds' ranges stay inside the private ids");
@@ -2526,6 +2534,7 @@ static inline int64_t query_hidden_id(int kind, int64_t k) {
 static inline bool query_hidden_is(int64_t id, int kind) {
     return ray_sym_is_private(id) && (RAY_SYM_PRIVATE_HI - id) / QH_SPAN == kind;
 }
+static ray_t* query_out_name_str(int64_t id);
 /* A free vector's private column (fv_subst), not a hidden name: those
  * read as the names they stand for. */
 static inline bool query_fv_private(int64_t id) {
@@ -18156,7 +18165,7 @@ static ray_t* derived_key_str_chunks(ray_t* by_expr, int64_t col_sym, ray_t* dom
     if (!dom || du <= 0) return NULL;
     if (!dk_key_is_sym(by_expr, col_sym, dom_vec)) return NULL;
     ray_sym_domain_raw_t raw = {0};
-    (void)ray_sym_domain_raw_pin(dom, &raw);
+    if (ray_sym_domain_raw_pin(dom, &raw)) ray_sym_domain_raw_want(&raw, du);
     ray_t* out = NULL;
     ray_t* chdr = NULL;
     dkh_t* c = (dkh_t*)scratch_calloc(&chdr, sizeof(dkh_t));
@@ -19853,7 +19862,7 @@ static ray_t* derived_key_vocab_aggs(ray_t* tbl, ray_t* by_expr, ray_t* where_ex
         bool pack = ray_atomic_load(&H->rc) == 1 && ray_atomic_load(&Hn->rc) == 1 &&
                     !(Hn->attrs & (RAY_ATTR_SLICE | RAY_ATTR_ARENA));
         ray_sym_domain_raw_t raw = {0};
-        (void)ray_sym_domain_raw_pin(dom, &raw);
+        if (ray_sym_domain_raw_pin(dom, &raw)) ray_sym_domain_raw_want(&raw, du);
         ray_t* O2 = dk2_run(by_expr, col, Hc, Hn, pack, dom, &raw, having, alias, kind, n_aggs);
         ray_sym_domain_raw_unpin(dom);
         ray_release(H);
@@ -19884,7 +19893,7 @@ static ray_t* derived_key_vocab_aggs(ray_t* tbl, ray_t* by_expr, ray_t* where_ex
     }
     if (!dk_key_is_sym(by_expr, col, Hc)) { ray_release(H); return NULL; }
     ray_sym_domain_raw_t raw = {0};
-    (void)ray_sym_domain_raw_pin(dom, &raw);
+    if (ray_sym_domain_raw_pin(dom, &raw)) ray_sym_domain_raw_want(&raw, du);
     ray_t *chdr = NULL, *khdr = NULL, *mhdr = NULL;
     ray_t* O = NULL;
     dkh_t* c = (dkh_t*)scratch_calloc(&chdr, sizeof(dkh_t));
@@ -21771,7 +21780,6 @@ static bool if_arm_values(ray_t* a, ray_t* whole, ray_t* tbl, int64_t nrows, boo
 static bool if_arms_values(ray_t* a, ray_t* tbl, int64_t nrows, bool* off, int depth);
 static bool if_tests_row_free(ray_t* a, ray_t* tbl);
 static bool if_tests_literal(ray_t* a);
-static bool edge_if_as_before(ray_t* tbl);
 static bool query_expr_effect_free(ray_t* expr);
 /* Is `x` an if whose tests read no row column and have no effect, with an
  * effect, and an arm value off the `nrows` rows (a vector as long as the
@@ -24824,12 +24832,11 @@ _Thread_local int ray_rowif_active;
 /* The rows of the source table before a `where:` of the select fallback
  * running the per-row pass, or -1. */
 static _Thread_local int64_t g_rowif_pre_rows = -1;
-/* The private column of the select fallback's filtered table that holds
- * the rows its `where:` kept, as indices into the source table, or -1
- * (#2561). */
-static _Thread_local int64_t g_rowif_kept_id = -1;
+/* The fallback's source selection, borrowed from select_owned_t while
+ * reading an output. A nested select saves and restores it (#2561, #2808). */
+static _Thread_local ray_t* g_rowif_sel;
 /* Was that source table parted?  Its first and last of an if with an
- * effect read as before #2650 (edge_if_as_before). */
+ * effect read as before #2650, except for a do in place of a column. */
 static _Thread_local bool g_rowif_parted;
 
 static ray_t* rowif_written_vec(ray_t* arm, ray_t* tbl) {
@@ -26815,6 +26822,8 @@ static ray_t* agg_if_one_whole(ray_t* e, ray_t* tbl, int64_t nrows, bool* one, b
  * one value, an atom's spread; any other vector is the arm's length error
  * (#1492). */
 static ray_t* scalar_edge_keep_rows(ray_t* src, int64_t nrows, ray_t* sel);
+static bool edge_if_short_do(ray_t* arg, ray_t* tbl, int64_t pre, bool need_off);
+static ray_t* edge_if_short_do_eval(ray_t* arg, ray_t* tbl, int64_t pre, ray_t* sel, bool last, bool* rows);
 static int64_t rowsel_edge_row(ray_t* sel, ray_t* v, bool last);
 static ray_t* edge_at_row(ray_t* v, int64_t r);
 static __attribute__((noinline, cold)) ray_t* agg_if_edge_spread(ray_t* v, int64_t nrows, int64_t full, ray_t* sel, bool last) {
@@ -30279,7 +30288,7 @@ static _Thread_local int64_t g_pp_deferred_out = -1;
 static ray_t* pp_one_per_group_fn(ray_t* v) {
     if (!v || RAY_IS_ERR(v) || !ray_is_atom(v)) { if (v) ray_retain(v); return v; }
     if (RAY_UNLIKELY(g_pp_deferred_out >= 0)) return refold_deferred_err(g_pp_deferred_out);
-    ray_t* nm = ray_sym_str(g_pp_out);
+    ray_t* nm = query_out_name_str(g_pp_out);
     return ray_error("domain", "select by: output `%.*s` did not evaluate to one value per group",
                      nm ? (int)ray_str_len(nm) : 1, nm ? ray_str_ptr(nm) : "?");
 }
@@ -31229,8 +31238,21 @@ static ray_t* eval_scalar_agg_outputs(ray_t** dict_elems, int64_t dict_n,
          * the evaluator (#2264): the aggregate's argument is the direct
          * call over the rows, its value or its error */
         int cell_r = RAY_UNLIKELY(if_cell) ? select_cell_plan(agg_src_expr, tbl, &src) : 0;
+        /* the rows before where:: over a parted table, which gives no
+         * src_tbl, the rows its selection was built for (the partitions'
+         * rows in order, as sel_compact reads them) */
+        int64_t pre_rows = src_tbl ? ray_table_nrows(src_tbl)
+                         : sel ? (int64_t)ray_rowsel_meta(sel)->nrows : nrows;
         if (cell_r == 1 || (cell_r == 2 && (src = if_cell_direct(agg_src_expr, tbl)))) {
             column_free = true;
+        } else if (edge && nrows > 0 && pre_rows >= nrows &&
+                   edge_if_short_do(agg_src_expr, tbl, pre_rows, false)) {
+            /* a scalar if taking a row-free do in place of a column (#2808):
+             * the do once, as rows when as long as the rows before where:
+             * (kept by it), else one whole value */
+            bool rows = false;
+            src = edge_if_short_do_eval(agg_src_expr, tbl, pre_rows, sel, uf == ray_last_fn, &rows);
+            column_free = !rows;
         } else if (!empty_group_whole && (is_whole_column_projection(agg_src_expr, tbl) ||
                                    expr_is_constant_collection(agg_src_expr, tbl, NULL))) {
             src = eval_expr_whole_column_impl(agg_src_expr, tbl);
@@ -35227,9 +35249,21 @@ static bool if_arm_reads_column(ray_t* a, ray_t* tbl, int depth) {
     return reads;
 }
 
+/* Is an arm of the if `x` a do (edge_if_short_do may take it, its value
+ * then read at the rows where: keeps)? */
+static bool edge_if_do_arm(ray_t* x) {
+    ray_t** xs = (ray_t**)ray_data(x);
+    for (int64_t i = 2; i < x->len; i++) {
+        if ((i & 1) && i != x->len - 1) continue;
+        ray_t* a = xs[i];
+        if (a && a->type == RAY_LIST && !(a->attrs & ATTR_QUOTED) && a->len >= 2 &&
+            walk_head_form(((ray_t**)ray_data(a))[0]) == (const void*)ray_do_fn) return true;
+    }
+    return false;
+}
 /* Does an output of the select `dict` hold (first X) or (last X), by the
- * function its head holds, whose X is an if with an effect: one
- * edge_if_one_whole may read? */
+ * function its head holds, whose X is an if with an effect, or one with a
+ * do arm: one edge_if_one_whole may read? */
 static bool edge_if_effect_in(ray_t* e, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 32) return false;
     ray_t** es = (ray_t**)ray_data(e);
@@ -35239,7 +35273,7 @@ static bool edge_if_effect_in(ray_t* e, int depth) {
         ray_t* fn = ray_env_get_head(es[0]->i64);
         if (fn && fn->type == RAY_UNARY &&
             ((ray_unary_fn)(uintptr_t)fn->i64 == ray_first_fn || (ray_unary_fn)(uintptr_t)fn->i64 == ray_last_fn) &&
-            !query_expr_effect_free(es[1])) return true;
+            (!query_expr_effect_free(es[1]) || edge_if_do_arm(es[1]))) return true;
     }
     for (int64_t i = 0; i < e->len; i++) if (edge_if_effect_in(es[i], depth + 1)) return true;
     return false;
@@ -35377,17 +35411,110 @@ static bool if_str_judged(ray_t* x, ray_t* tbl) {
     return if_fallback_may_str(x) && if_arms_str(x, NULL, tbl, 0) && if_tests_judged(x, tbl, 0);
 }
 
-/* Did a where: of the select fallback drop rows of `tbl` over a parted
- * table, or rows whose indices it does not hold (g_rowif_kept_id: a where:
- * with an effect)?  First and last of an if with an effect then read as
- * before #2650: literal tests, a global or literal arm. */
-static bool edge_if_as_before(ray_t* tbl) {
-    if (g_rowif_pre_rows < 0 || !tbl || tbl->type != RAY_TABLE) return false;
+/* The source selection only applies to outputs over the filtered rows.
+ * A subsequent limit (nearest:) can leave fewer rows than where: kept. */
+static ray_t* rowif_selection(int64_t nrows) {
+    if (!g_rowif_sel) return NULL;
+    ray_rowsel_t* m = ray_rowsel_meta(g_rowif_sel);
+    return m->nrows == g_rowif_pre_rows && m->total_pass == nrows ? g_rowif_sel : NULL;
+}
+
+/* Does the arm `arm` of an if read a source column as written: a column's
+ * name, or an exact dotted read the keyless rewrite gave as the column's
+ * value (edge_arm of a quoted vector as long as the rows, before or after
+ * where:)?  That column's vector in `*col`. */
+static bool edge_if_col_arm(ray_t* arm, ray_t* tbl, int64_t pre, ray_t** col) {
+    *col = NULL;
+    if (!arm) return false;
+    if (arm->type == -RAY_SYM && !(arm->attrs & ATTR_QUOTED) &&
+        !ray_env_has_lexical_local(arm->i64) && tbl_has_col(tbl, arm->i64)) {
+        ray_t* c = ray_table_col(tbl, arm->i64);
+        if (c && RAY_IS_ERR(c)) ray_error_free(c);
+        else *col = c;
+        return true;
+    }
+    if (arm->type != RAY_LIST || (arm->attrs & ATTR_QUOTED) || arm->len != 2) return false;
+    ray_t** el = (ray_t**)ray_data(arm);
+    if (!el[0] || el[0]->type != RAY_VARY || (ray_vary_fn)(uintptr_t)el[0]->i64 != edge_arm) return false;
+    ray_t* q = el[1];
+    if (!q || q->type != RAY_LIST || (q->attrs & ATTR_QUOTED) || q->len != 2 ||
+        !value_fn_head(((ray_t**)ray_data(q))[0])) return false;
+    ray_t* v = ((ray_t**)ray_data(q))[1];   /* not-a-table */
+    if (!v || !ray_is_vec(v) || (v->len != pre && v->len != ray_table_nrows(tbl))) return false;
+    *col = v;
+    return true;
+}
+
+/* A scalar if can select a row-free do instead of a source column (#2808).
+ * The do's value is compared with `pre`, the rows before where: (select.md,
+ * "a vector as long as the table"): as long, it is read as rows, filtered
+ * by where:; of any other length, as one whole value, even beside a row
+ * projection.  With `need_off`, every such do must be off the rows.  An
+ * if with no column arm (every arm a do) is not one in place of a column:
+ * it is taken as before #2808, with `need_off` over the rows where: left
+ * as they were, and otherwise keeps the route it had. */
+static bool edge_if_short_do(ray_t* arg, ray_t* tbl, int64_t pre, bool need_off) {
+    if (!arg || arg->type != RAY_LIST || (arg->attrs & ATTR_QUOTED) || arg->len < 3 ||
+        rw_if_kind(arg, tbl) == 0 || !if_tests_judged(arg, tbl, 0) || select_fallback_has_agg(arg))
+        return false;
+    ray_t** arms = ray_data(arg);
+    bool short_do = false;
+    bool col_arm = false;
+    for (int64_t i = 2; i < arg->len && !col_arm; i++) {
+        if ((i & 1) && i != arg->len - 1) continue;
+        ray_t* col;
+        col_arm = edge_if_col_arm(arms[i], tbl, pre, &col);
+    }
+    if (!col_arm && (!need_off || pre != ray_table_nrows(tbl))) return false;
+    for (int64_t i = 2; i < arg->len; i++) {
+        if ((i & 1) && i != arg->len - 1) continue;
+        ray_t* arm = arms[i];
+        ray_t* col;
+        if (edge_if_col_arm(arm, tbl, pre, &col)) continue;
+        /* a do the keyless dotted rewrite marked as the rows (edge_arm), by
+         * the rows after where:: the do itself, read by its value here */
+        if (arm && arm->type == RAY_LIST && !(arm->attrs & ATTR_QUOTED) && arm->len == 2) {
+            ray_t** el = (ray_t**)ray_data(arm);
+            if (el[0] && el[0]->type == RAY_VARY && (ray_vary_fn)(uintptr_t)el[0]->i64 == edge_arm) arm = el[1];
+        }
+        bool off = false;
+        if (rw_call_kind(arm, tbl) != RW_CALL_DO ||
+            !expr_reads_no_column(arm, tbl) || !if_arm_values(arm, arm, tbl, pre, &off, 0) || (need_off && !off))
+            return false;
+        short_do = true;
+    }
+    return short_do;
+}
+
+/* The if `arg` edge_if_short_do took, evaluated once over `tbl` (the rows
+ * where: keeps), its arms lazily as written.  A value as long as `pre`,
+ * the rows before where:, is the rows (`*rows`), read at the rows where:
+ * keeps (`sel`); so is a column arm taken. A list is one whole value
+ * whatever its length, unless it is a column arm taken. */
+static ray_t* edge_if_short_do_eval(ray_t* arg, ray_t* tbl, int64_t pre, ray_t* sel, bool last, bool* rows) {
     int64_t nrows = ray_table_nrows(tbl);
-    if (g_rowif_pre_rows == nrows) return false;
-    if (g_rowif_parted) return true;
-    ray_t* kept = g_rowif_kept_id >= 0 ? ray_table_slot(tbl, g_rowif_kept_id) : NULL;
-    return !(kept && kept->type == RAY_I64 && kept->len == nrows);
+    *rows = false;
+    ray_t* src = closure_out_eval(arg, tbl, NULL, NULL, 0);
+    if (src && !RAY_IS_ERR(src) && ray_is_lazy(src)) src = ray_lazy_materialize(src);
+    if (!src || RAY_IS_ERR(src)) return src ? src : ray_error("oom", NULL);
+    if (!(ray_is_vec(src) || src->type == RAY_LIST)) return src;
+    if (src->len == nrows) {
+        /* a column arm taken: the kept rows themselves */
+        ray_t** arms = ray_data(arg);
+        for (int64_t i = 2; i < arg->len; i++) {
+            if ((i & 1) && i != arg->len - 1) continue;
+            ray_t* col;
+            if (edge_if_col_arm(arms[i], tbl, pre, &col) && col == src) { *rows = true; return src; }
+        }
+    }
+    if (src->len != pre || src->type == RAY_LIST) return src;
+    *rows = true;
+    if (pre == nrows) return src;
+    /* Only the first/last non-null kept cell is needed. */
+    int64_t r = sel ? rowsel_edge_row(sel, src, last) : -1;
+    if (r >= 0) return edge_at_row(src, r);
+    ray_release(src);
+    return ray_error("domain", "select: the rows where: keeps are not at hand");
 }
 
 /* `(first X)` or `(last X)`, by the function the head holds, whose X is an
@@ -35396,8 +35523,8 @@ static bool edge_if_as_before(ray_t* tbl) {
  * value of the rows with its nulls skipped, and a value of another length
  * the length error the same if without the effect raises (#1492, #2554).
  * With `tests`, also its tests read no row column and have no effect, or,
- * under a where: whose kept rows are not at hand (edge_if_as_before), are
- * literals, as before (#2569).  Its one value; NULL when `e` is no such
+ * under a where: whose kept rows are not at hand, are literals, as
+ * before (#2569).  Its one value; NULL when `e` is no such
  * call. */
 __attribute__((noinline, cold))
 static ray_t* edge_if_one_whole(ray_t* e, ray_t* tbl, bool tests) {
@@ -35410,20 +35537,47 @@ static ray_t* edge_if_one_whole(ray_t* e, ray_t* tbl, bool tests) {
     if (!tests && (!arg || arg->type != RAY_LIST || (arg->attrs & ATTR_QUOTED) || arg->len < 3 ||
                    !ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(arg))[0])))) return NULL;
     bool off = false;
-    bool before = edge_if_as_before(tbl);
-    g_if_arm_as_before = before;   /* the kept rows not at hand: as before */
+    int64_t pre = g_rowif_pre_rows >= 0 ? g_rowif_pre_rows : nrows;
+    ray_t* sel = pre != nrows ? rowif_selection(nrows) : NULL;
+    /* Apart from a do in place of a column, keep the rules from before
+     * #2650 on a filtered parted table or without a selection. */
+    bool before = pre != nrows && (g_rowif_parted || !sel);
+    g_if_arm_as_before = before;
     bool vals = if_arms_values(arg, tbl, nrows, &off, 0);
     g_if_arm_as_before = false;
     /* arms off the rows, or text in every arm (if_str_judged) */
     bool str = false;
-    if (!vals || !((off && nrows > 0) || (str = if_str_judged(arg, tbl)))) return NULL;
+    /* a scalar if taking a row-free do in place of a column: its value
+     * compared with the rows before where:, read at the kept rows */
+    bool short_do = !vals && nrows > 0 && (pre == nrows || sel) &&
+                    edge_if_short_do(arg, tbl, pre, pre == nrows);
+    if (!short_do && (!vals || !((off && nrows > 0) || (str = if_str_judged(arg, tbl))))) return NULL;
     ray_t* h = ((ray_t**)ray_data(e))[0];
-    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64) ||
-        ray_env_has_lexical_local(h->i64)) return NULL;
-    ray_t* fn = agg_head_fn(h->i64);
-    if (!fn || fn->type != RAY_UNARY) return NULL;
-    ray_unary_fn uf = (ray_unary_fn)(uintptr_t)fn->i64;
-    if (uf != ray_first_fn && uf != ray_last_fn) return NULL;
+    /* first or last the keyless dotted rewrite wrote as its conditional
+     * edge (first_cond_fn, last_cond_fn): the same edge of the do's value */
+    int cond_edge = short_do && h && h->type == RAY_VARY
+                  ? ((uintptr_t)h->i64 == (uintptr_t)first_cond_fn ? 1 :
+                     (uintptr_t)h->i64 == (uintptr_t)last_cond_fn ? 2 : 0) : 0;
+    ray_unary_fn uf = cond_edge == 2 ? ray_last_fn : ray_first_fn;
+    const char* uname = cond_edge == 2 ? "last" : "first";
+    if (!cond_edge) {
+        if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64) ||
+            ray_env_has_lexical_local(h->i64)) return NULL;
+        ray_t* hf = agg_head_fn(h->i64);
+        if (!hf || hf->type != RAY_UNARY) return NULL;
+        uf = (ray_unary_fn)(uintptr_t)hf->i64;
+        if (uf != ray_first_fn && uf != ray_last_fn) return NULL;
+        uname = ray_fn_name(hf);
+    }
+    if (short_do) {
+        /* Evaluate the scalar conditional once, with its normal lazy arms. */
+        bool rows = false;
+        ray_t* src = edge_if_short_do_eval(arg, tbl, pre, sel, uf == ray_last_fn, &rows);
+        if (!src || RAY_IS_ERR(src)) return src ? src : ray_error("oom", NULL);
+        ray_t* v = rows ? edge_skip(src, uf == ray_last_fn) : ray_sig_note(uname, uf(src));
+        ray_release(src);
+        return v ? v : ray_error("oom", NULL);
+    }
     /* under such a where:, tests free of the rows only when every arm is
      * text (if_str_judged), as #2652 reads them */
     if ((tests && !(before ? if_tests_literal(arg) || ((str || if_str_judged(arg, tbl)) && if_tests_row_free(arg, tbl))
@@ -35440,28 +35594,12 @@ static ray_t* edge_if_one_whole(ray_t* e, ray_t* tbl, bool tests) {
     if (!src || RAY_IS_ERR(src)) return src;
     /* no row: its one value, as it stands (select_if_one_value) */
     if (one && nrows > 0) {
-        src = agg_if_edge_spread(src, nrows, g_rowif_pre_rows, NULL, last);
+        /* Only the column-arm case above uses a parted selection (#2650). */
+        src = agg_if_edge_spread(src, nrows, g_rowif_pre_rows, g_rowif_parted ? NULL : sel, last);
         if (!src || RAY_IS_ERR(src)) return src ? src : ray_error("oom", NULL);
-        /* as long as the table before the where:: its kept rows, as the
-         * same if without the effect reads it (#2561); the one first or
-         * last reads, its first (last) kept row not null */
-        ray_t* kept = g_rowif_kept_id >= 0 && g_rowif_pre_rows != nrows && ray_is_vec(src) &&
-                      src->type != RAY_LIST && src->len == g_rowif_pre_rows
-                      ? ray_table_slot(tbl, g_rowif_kept_id) : NULL;
-        if (kept && kept->type == RAY_I64 && kept->len == nrows) {
-            const int64_t* ks = (const int64_t*)ray_data(kept);
-            int64_t r = last ? ks[nrows - 1] : ks[0];
-            bool nulls = ray_vec_may_have_nulls(src);
-            for (int64_t i = 0; nulls && i < nrows; i++) {
-                int64_t q = ks[last ? nrows - 1 - i : i];
-                if (q >= 0 && q < src->len && !ray_vec_is_null(src, q)) { r = q; break; }
-            }
-            src = edge_at_row(src, r);
-            if (RAY_IS_ERR(src)) return src;
-        }
     }
     ray_t* v = scalar_edge_skip_nulls(src, uf == ray_last_fn);
-    if (!v) v = ray_sig_note(ray_fn_name(fn), uf(src));
+    if (!v) v = ray_sig_note(uname, uf(src));
     ray_release(src);
     if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
     return v ? v : ray_error("oom", NULL);
@@ -36190,7 +36328,7 @@ static ray_t* select_alias_subst(ray_t* expr, void* vctx) {
             if (c->names[i] != expr->i64) continue;
             if (c->kinds[i] == SEL_ALIAS_GROUP) {
                 if (c->in_agg) {
-                    ray_t* s = ray_sym_str(expr->i64);
+                    ray_t* s = query_out_name_str(expr->i64);
                     return ray_error("domain",
                         "select by: `%.*s` is an aggregate of the group and cannot be aggregated again",
                         s ? (int)ray_str_len(s) : 1, s ? ray_str_ptr(s) : "?");
@@ -36470,14 +36608,14 @@ static ray_t* select_plan_grouped_aliases(ray_t* dict, ray_t* tbl, select_alias_
         if (sc.refs_group && sc.refs_row) {
             /* one value per group beside a value per row: the output has
              * no single shape; the column needs an aggregate around it */
-            ray_t* s = ray_sym_str(kid);
+            ray_t* s = query_out_name_str(kid);
             ray_release(v1);
             err = ray_error("domain", "select by: output `%.*s` combines a source column with a per-group value; aggregate the column",
                             s ? (int)ray_str_len(s) : 1, s ? ray_str_ptr(s) : "?");
             break;
         }
         if (sc.changed && expr_node_count(v1, SEL_ALIAS_MAX_NODES) >= SEL_ALIAS_MAX_NODES) {
-            ray_t* s = ray_sym_str(kid);
+            ray_t* s = query_out_name_str(kid);
             ray_release(v1);
             err = ray_error("limit", "select by: output `%.*s` grows too large once its aliases are expanded",
                             s ? (int)ray_str_len(s) : 1, s ? ray_str_ptr(s) : "?");
@@ -36619,6 +36757,36 @@ static __attribute__((noinline, cold)) ray_t* select_empty_and_or_b8(ray_t* resu
     return result;
 }
 
+/* The group result `result` as the derived output `kid` of `dict` reads
+ * it: without the columns of outputs written after it, which bind no name
+ * read before them, as in a select without by: (#2799).  Owned; `result`
+ * itself, retained, when it holds no such column. */
+static ray_t* select_derived_view(ray_t* result, ray_t* dict, int64_t kid) {
+    ray_t* keys = ray_dict_keys(dict);
+    int64_t nk = keys && keys->type == RAY_SYM ? keys->len : 0;
+    const int64_t* rid = select_clause_ids();
+    int64_t at = -1;
+    for (int64_t i = 0; i < nk && at < 0; i++) if (sym_cell_runtime_id(keys, i) == kid) at = i;
+    bool any = false;
+    for (int64_t i = at + 1; at >= 0 && i < nk && !any; i++) {
+        int64_t k = sym_cell_runtime_id(keys, i);
+        any = !select_clause_key(rid, k) && ray_table_has_col(result, k);
+    }
+    if (!any) { ray_retain(result); return result; }
+    int64_t nc = ray_table_ncols(result);
+    ray_t* sch = ray_table_schema(result);
+    ray_t* view = ray_table_new(nc);
+    for (int64_t c = 0; c < nc && view && !RAY_IS_ERR(view); c++) {
+        int64_t name = ((const int64_t*)ray_data(sch))[c];
+        bool later = false;
+        for (int64_t i = at + 1; i < nk && !later; i++)
+            later = sym_cell_runtime_id(keys, i) == name && !select_clause_key(rid, name);
+        if (later) continue;
+        view = ray_table_add_col(view, name, ray_table_col_idx(result, c));
+    }
+    return view ? view : ray_error("oom", NULL);
+}
+
 static ray_t* select_apply_derived(ray_t* result, ray_t* dict, select_alias_plan_t* plan, ray_t* source) {
     if (!result || RAY_IS_ERR(result)) return result;
     if (ray_is_lazy(result)) result = ray_lazy_materialize(result);
@@ -36648,15 +36816,18 @@ static ray_t* select_apply_derived(ray_t* result, ray_t* dict, select_alias_plan
             expanded = query_inline_walk(expr, source, NULL, 0, 0, &budget, false, &scope);
         }
         if (!expanded) { ray_retain(expr); expanded = expr; }
+        ray_t* view = select_derived_view(result, dict, plan->derived_names[d]);
+        if (!view || RAY_IS_ERR(view)) { ray_release(expanded); ray_release(result); return view ? view : ray_error("oom", NULL); }
         ray_t* col = select_derived_needs_rows(expr)
-            ? eval_expr_per_row_impl(expanded, result, n_groups)
-            : eval_expr_whole_column_impl(expanded, result);
+            ? eval_expr_per_row_impl(expanded, view, n_groups)
+            : eval_expr_whole_column_impl(expanded, view);
+        ray_release(view);
         ray_release(expanded);
         if (!col || RAY_IS_ERR(col)) { ray_release(result); return col ? col : ray_error("oom", NULL); }
         if (ray_is_lazy(col)) col = ray_lazy_materialize(col);
         if (!col || RAY_IS_ERR(col)) { ray_release(result); return col ? col : ray_error("oom", NULL); }
         if (!(ray_is_vec(col) || col->type == RAY_LIST) || ray_len(col) != n_groups) {
-            ray_t* nm = ray_sym_str(plan->derived_names[d]);
+            ray_t* nm = query_out_name_str(plan->derived_names[d]);
             ray_release(col); ray_release(result);
             int64_t dout = g_refold_deferring ? refold_deferred_out(expr, 0) : -1;   /* as the post-pass (#2235) */
             if (RAY_UNLIKELY(dout >= 0)) return refold_deferred_err(dout);
@@ -37376,7 +37547,7 @@ static ray_t* select_check_key_named_outputs(ray_t* dict) {
         if (!is_key) continue;
         if (v[i] && v[i]->type == -RAY_SYM && !(v[i]->attrs & ATTR_QUOTED) && v[i]->i64 == kid)
             continue;                                      /* `a: a`, the key itself */
-        ray_t* nm = ray_sym_str(kid);
+        ray_t* nm = query_out_name_str(kid);
         return ray_error("domain", "select by: output `%.*s` is named like a by: key but is not that key",
                          nm ? (int)ray_str_len(nm) : 0, nm ? ray_str_ptr(nm) : "");
     }
@@ -40880,10 +41051,469 @@ static __attribute__((noinline)) ray_t* select_if_arms_in_calls(ray_t* q, bool u
     return out;
 }
 
+
+
+/* ── Outputs bind in written order (#2804) ───────────────────────────────
+ * An output never reads an output written after it: a name, an at or a
+ * dotted path whose name a later output holds reads what it reads with no
+ * such output, its global or column, on every route.  Done once, ahead of
+ * every route: such a later output is renamed to a private id (QH_ORD, a
+ * name no text can spell, bind or show), the outputs after it read it by
+ * that name, and the result's column takes the output's name back.  The
+ * messages that name an output read the name back (query_out_name_str). */
+
+/* The renames of the query being run, for the messages that name an output */
+static _Thread_local const int64_t* g_ord_from;
+static _Thread_local const int64_t* g_ord_to;
+
+/* ray_sym_str of an output's name, a renamed output's own name */
+static ray_t* query_out_name_str(int64_t id) {
+    if (RAY_UNLIKELY(query_hidden_is(id, QH_ORD)))
+        for (int i = 0; i < g_ord_n; i++) if (g_ord_to[i] == id) return ray_sym_str(g_ord_from[i]);
+    return ray_sym_str(id);
+}
+
+/* Does the list `e` bind `id` for its operands: a lambda form's parameter,
+ * or a let among its forms?  Such a scope is not read or rewritten. */
+static bool ord_binds(ray_t* e, int64_t id) {
+    ray_t** el = (ray_t**)ray_data(e);
+    if (select_lambda_form(e)) {
+        for (int64_t i = 0; i < ray_len(el[1]); i++) if (sym_cell_runtime_id(el[1], i) == id) return true;
+        return false;
+    }
+    for (int64_t i = 0; i < e->len; i++) {
+        ray_t* f = el[i];
+        if (f && f->type == RAY_LIST && !(f->attrs & ATTR_QUOTED) && f->len >= 3 &&
+            select_sym_is(((ray_t**)ray_data(f))[0], "let", 3)) {
+            ray_t* b = ((ray_t**)ray_data(f))[1];   /* not-a-table */
+            if (b && b->type == -RAY_SYM && b->i64 == id) return true;
+        }
+    }
+    return false;
+}
+
+/* The name `s` reads first: itself, or a dotted path's first segment */
+static int64_t ord_head(int64_t s) {
+    const int64_t* segs;
+    return ray_sym_is_dotted(s) && ray_sym_segs(s, &segs) >= 1 ? segs[0] : s;
+}
+
+/* The outputs' positions by name, an open-addressed table */
+typedef struct { int64_t* id; int64_t* pos; uint64_t mask; } ord_pos_t;
+static int64_t ord_pos_of(const ord_pos_t* m, int64_t id) {
+    for (uint64_t h = ((uint64_t)id * 0x9E3779B97F4A7C15ull) >> 20;; h++) {
+        uint64_t k = h & m->mask;
+        if (m->id[k] == -1) return -1;
+        if (m->id[k] == id) return m->pos[k];
+    }
+}
+
+/* Does `e` name, anywhere and however bound, an output written after
+ * position `at`?  `mask` has bit (id & 63) of every output's name: most
+ * names miss it at once, a hit looks the position up.  A quick test, the
+ * precise one is ord_reads. */
+static bool ord_reads_later(ray_t* e, uint64_t mask, const ord_pos_t* m, int64_t at, int depth) {
+    if (!e || depth > 64) return false;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return false;
+        int64_t id = e->i64;
+        if (((mask >> ((uint64_t)id & 63)) & 1) && ord_pos_of(m, id) > at) return true;
+        if (RAY_LIKELY(!ray_sym_is_dotted(id))) return false;
+        id = ord_head(id);
+        return ((mask >> ((uint64_t)id & 63)) & 1) && ord_pos_of(m, id) > at;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++) if (ord_reads_later(el[i], mask, m, at, depth + 1)) return true;
+    return false;
+}
+
+/* Is `id` the name of an output of `keys` after position `at`? */
+static bool ord_key_after(int64_t id, ray_t* keys, int64_t at, const int64_t* rid) {
+    for (int64_t j = at + 1; j < keys->len; j++)
+        if (sym_cell_runtime_id(keys, j) == id) return !select_clause_key(rid, id);
+    return false;
+}
+
+/* Does `e` name, anywhere and however bound, an output after position
+ * `at`: a name whose bit `mask` holds (the names after it) is looked up
+ * there, the others miss at once */
+static bool ord_names_mask(ray_t* e, uint64_t mask, ray_t* keys, int64_t at, const int64_t* rid, int depth) {
+    if (!e || depth > 64) return false;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return false;
+        int64_t id = e->i64;
+        if (((mask >> ((uint64_t)id & 63)) & 1) && ord_key_after(id, keys, at, rid)) return true;
+        if (RAY_LIKELY(!ray_sym_is_dotted(id))) return false;
+        id = ord_head(id);
+        return ((mask >> ((uint64_t)id & 63)) & 1) && ord_key_after(id, keys, at, rid);
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++) if (ord_names_mask(el[i], mask, keys, at, rid, depth + 1)) return true;
+    return false;
+}
+
+/* The order pass runs before qfa_canon. A call through an alias of
+ * quote is data too: never put a private name in its argument. */
+static bool ord_quote_head(ray_t* h) {
+    if (select_quote_head(h)) return true;
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+        ray_t* fn = ray_env_get_head(h->i64);
+        if (fn && fn->type == -RAY_SYM && ray_sym_is_dotted(h->i64)) fn = ray_env_get_global(fn->i64);
+        h = fn;
+    }
+    return qfa_form_of(h) == QFA_QUOTE;
+}
+
+/* Does `e` read the name `id` freely (a name, or a dotted path through it)? */
+static bool ord_reads(ray_t* e, int64_t id, int depth) {
+    if (!e || depth > 64) return false;
+    if (e->type == -RAY_SYM) return !(e->attrs & ATTR_QUOTED) && ord_head(e->i64) == id;
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    if (ord_quote_head(((ray_t**)ray_data(e))[0]) || ord_binds(e, id)) return false;
+    for (int64_t i = 0; i < e->len; i++) if (ord_reads(((ray_t**)ray_data(e))[i], id, depth + 1)) return true;
+    return false;
+}
+
+/* A dotted path `e` through the renamed output `id`, read through its new
+ * name `to`: (L to), L the lambda (fn [id] e) the fn form's own function
+ * makes, an object, so the path walks the output's value as before */
+static ray_t* ord_dotted_call(ray_t* e, int64_t id, int64_t to) {
+    ray_t* ps = ray_sym_vec_new(RAY_SYM_W64, 1);
+    if (!ps || RAY_IS_ERR(ps)) { if (ps) ray_error_free(ps); return ray_error("oom", NULL); }
+    ray_write_sym(ray_data(ps), 0, (uint64_t)id, RAY_SYM, ps->attrs);
+    ps->len = 1;
+    ray_t* fa[2] = { ps, e };
+    ray_t* lam = ray_fn(fa, 2);
+    ray_release(ps);
+    if (!lam || RAY_IS_ERR(lam)) return lam ? lam : ray_error("oom", NULL);
+    ray_t* call = ray_list_new(2);
+    ray_t* ts = call && !RAY_IS_ERR(call) ? ray_sym(to) : NULL;
+    if (!ts || RAY_IS_ERR(ts)) {
+        ray_release(lam);
+        if (call && RAY_IS_ERR(call)) ray_error_free(call); else if (call) ray_release(call);
+        if (ts && RAY_IS_ERR(ts)) ray_error_free(ts);
+        return ray_error("oom", NULL);
+    }
+    /* within the capacity the list was made with: no append fails */
+    call = ray_list_append(call, lam);
+    call = ray_list_append(call, ts);
+    ray_release(lam); ray_release(ts);
+    return call;
+}
+
+/* `e` with each free read of `id` read as `to`: owned. */
+static ray_t* ord_rename(ray_t* e, int64_t id, int64_t to, int depth) {
+    if (!e) return NULL;
+    if (e->type == -RAY_SYM) {
+        /* In a later projection 'id reads the alias just like id. Only
+         * bare names walk dotted paths. A (quote ...) below stays data. */
+        if (e->i64 == id) return ray_sym(to);
+        if (!(e->attrs & ATTR_QUOTED) && ord_head(e->i64) == id) return ord_dotted_call(e, id, to);
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 64 ||
+        ord_quote_head(((ray_t**)ray_data(e))[0]) || ord_binds(e, id)) {
+        ray_retain(e);
+        return e;
+    }
+    ray_t* out = NULL;
+    for (int64_t i = 0; i < e->len; i++) {
+        ray_t* c = ((ray_t**)ray_data(e))[i];
+        ray_t* r = ord_rename(c, id, to, depth + 1);
+        if (!r || RAY_IS_ERR(r)) { if (out) ray_release(out); return r ? r : ray_error("oom", NULL); }
+        if (r != c && !out) {
+            out = ray_alloc_copy(e);
+            if (!out || RAY_IS_ERR(out)) { ray_release(r); return out ? out : ray_error("oom", NULL); }
+        }
+        if (out) { ray_release(((ray_t**)ray_data(out))[i]); ((ray_t**)ray_data(out))[i] = r; }
+        else ray_release(r);
+    }
+    if (!out) { ray_retain(e); return e; }
+    out->attrs = e->attrs;
+    return out;
+}
+
+/* Does `e` call, or hold, a builtin that runs code (eval, resolve, value,
+ * parse, load, fn)?  Such code may read an output by a name it computes,
+ * which the rename does not see. */
+static bool builtin_runs_code(const ray_t* b);
+static bool ord_runs_code(ray_t* e, int depth) {
+    if (!e || depth > 64) return false;
+    if (e->type >= RAY_UNARY && e->type <= RAY_VARY) return builtin_runs_code(e);
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return false;
+        ray_t* f = ray_env_get_head(e->i64);
+        return f && f->type >= RAY_UNARY && f->type <= RAY_VARY && builtin_runs_code(f);
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++) if (ord_runs_code(el[i], depth + 1)) return true;
+    return false;
+}
+
+/* Is `id` a name the query's by: gives (a key column of the result)? */
+static bool ord_by_names(ray_t* by, int64_t id) {
+    if (!by) return false;
+    if (by->type == -RAY_SYM) return by->i64 == id;
+    if (by->type == RAY_SYM) {
+        for (int64_t i = 0; i < by->len; i++) if (sym_cell_runtime_id(by, i) == id) return true;
+        return false;
+    }
+    if (by->type == RAY_DICT) {
+        ray_t* bk = ray_dict_keys(by);
+        for (int64_t i = 0; bk && bk->type == RAY_SYM && i < bk->len; i++) if (sym_cell_runtime_id(bk, i) == id) return true;
+    }
+    return false;
+}
+
+/* Is `id` a column of what the query's from: `f` gives: 1, 0, or -1 when
+ * that is not known from the text (a call, a name holding no table).  A
+ * nested select's columns are its outputs and by: keys, or its source's
+ * when it names no output; a nested update's are its source's and its
+ * outputs. */
+static int ord_from_has_col(ray_t* f, int64_t id, int depth) {
+    if (!f || depth > 16) return -1;
+    if (f->type == RAY_TABLE) return ray_table_has_col(f, id);
+    if (f->type == -RAY_SYM && !(f->attrs & ATTR_QUOTED)) {
+        ray_t* t = ray_env_get(f->i64);
+        return t && t->type == RAY_TABLE ? ray_table_has_col(t, id) : -1;
+    }
+    if (f->type != RAY_LIST || (f->attrs & ATTR_QUOTED) || f->len != 2) return -1;
+    ray_t** fl = (ray_t**)ray_data(f);
+    bool sel = select_sym_is(fl[0], "select", 6), upd = select_sym_is(fl[0], "update", 6);
+    ray_t* d = fl[1];
+    if ((!sel && !upd) || !d || d->type != RAY_DICT) return -1;
+    ray_t* keys = ray_dict_keys(d);
+    ray_t* vals = ray_dict_vals(d);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return -1;
+    const int64_t* rid = select_clause_ids();
+    bool outputs = false;
+    ray_t* inner = NULL;
+    ray_t* by = NULL;
+    for (int64_t i = 0; i < keys->len; i++) {
+        int64_t ki = sym_cell_runtime_id(keys, i);
+        if (ki == rid[0]) inner = ((ray_t**)ray_data(vals))[i];
+        else if (ki == rid[2]) by = ((ray_t**)ray_data(vals))[i];
+        else if (!select_clause_key(rid, ki)) { outputs = true; if (ki == id) return 1; }
+    }
+    if (sel && by) {
+        if (by->type == -RAY_SYM) { if (by->i64 == id) return 1; }
+        else if (by->type == RAY_SYM) { for (int64_t i = 0; i < by->len; i++) if (sym_cell_runtime_id(by, i) == id) return 1; }
+        else if (by->type == RAY_DICT) {
+            ray_t* bk = ray_dict_keys(by);
+            for (int64_t i = 0; bk && bk->type == RAY_SYM && i < bk->len; i++) if (sym_cell_runtime_id(bk, i) == id) return 1;
+        } else return -1;
+        if (outputs) return 0;
+        /* no output: the source's other columns are kept */
+    }
+    if (sel && outputs) return 0;
+    return ord_from_has_col(inner, id, depth + 1);
+}
+
+/* The query `dict` with each output an earlier output reads renamed
+ * (*from[i] -> *to[i], *n of them, owned arrays in *hdr): owned, or NULL
+ * when none is.  An output named like a column of the from: table is not
+ * renamed: an earlier read of the name reads the column, as written order
+ * has it (an update writes that column). */
+static ray_t* query_outputs_in_order(ray_t* dict, bool upd, int64_t** from, int64_t** to, int* n, ray_t** hdr) {
+    *n = 0;
+    if (!dict || dict->type != RAY_DICT) return NULL;
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST || keys->len < 2) return NULL;
+    const int64_t* rid = select_clause_ids();
+    ray_t** vs = (ray_t**)ray_data(vals);
+    int64_t nkeys = keys->len;
+    /* the outputs' names as a 64-bit mask, and a walk of every output but
+     * the last against it: the common query names none of them, and is
+     * done here */
+    /* walked from the last output back: `after` holds the names of the
+     * outputs after the one walked */
+    uint64_t mask = 0, after = 0;
+    bool hit = false;
+    for (int64_t i = nkeys - 1; i >= 0 && !hit; i--) {
+        int64_t ki = sym_cell_runtime_id(keys, i);
+        if (select_clause_key(rid, ki)) continue;
+        if (after) hit = ord_names_mask(vs[i], after, keys, i, rid, 0);
+        after |= UINT64_C(1) << ((uint64_t)ki & 63);
+    }
+    if (!hit) return NULL;
+    for (int64_t i = 0; i < nkeys; i++) {
+        int64_t ki = sym_cell_runtime_id(keys, i);
+        if (!select_clause_key(rid, ki)) mask |= UINT64_C(1) << ((uint64_t)ki & 63);
+    }
+    /* the outputs' positions: on the stack for a small query */
+    int64_t ids_s[64], pos_s[64];
+    ray_t* mhdr = NULL;
+    uint64_t cap = 1;
+    while (cap < (uint64_t)nkeys * 2) cap <<= 1;
+    ord_pos_t m = { ids_s, pos_s, cap - 1 };
+    if (cap > 64) {
+        m.id = (int64_t*)scratch_alloc(&mhdr, (size_t)cap * 2 * sizeof(int64_t));
+        if (!m.id) return ray_error("oom", NULL);
+        m.pos = m.id + cap;
+    }
+    for (uint64_t k = 0; k < cap; k++) m.id[k] = -1;
+    for (int64_t i = 0; i < nkeys; i++) {
+        int64_t ki = sym_cell_runtime_id(keys, i);
+        if (select_clause_key(rid, ki)) continue;
+        for (uint64_t h = ((uint64_t)ki * 0x9E3779B97F4A7C15ull) >> 20;; h++) {
+            uint64_t k = h & m.mask;
+            if (m.id[k] == -1 || m.id[k] == ki) { m.id[k] = ki; m.pos[k] = i; break; }
+        }
+    }
+    bool maybe = false;
+    for (int64_t i = 0; i + 1 < nkeys && !maybe; i++)
+        if (!select_clause_key(rid, sym_cell_runtime_id(keys, i))) maybe = ord_reads_later(vs[i], mask, &m, i, 0);
+    if (mhdr) scratch_free(mhdr);
+    if (!maybe) return NULL;
+    ray_t* f = NULL;
+    ray_t* by = NULL;
+    for (int64_t i = 0; i < nkeys; i++) {
+        int64_t ki = sym_cell_runtime_id(keys, i);
+        if (ki == rid[0]) f = vs[i];
+        else if (ki == rid[2]) by = vs[i];
+        else if (!select_clause_key(rid, ki) && ord_runs_code(vs[i], 0)) return NULL;   /* as written */
+    }
+    int64_t* fr = (int64_t*)scratch_alloc(hdr, (size_t)nkeys * 2 * sizeof(int64_t));
+    if (!fr) return ray_error("oom", NULL);
+    int64_t* tt = fr + nkeys;
+    for (int64_t j = 1; j < nkeys; j++) {
+        int64_t kj = sym_cell_runtime_id(keys, j);
+        if (select_clause_key(rid, kj)) continue;
+        bool read = false;
+        for (int64_t i = 0; i < j && !read; i++) {
+            if (select_clause_key(rid, sym_cell_runtime_id(keys, i))) continue;
+            read = ord_reads(vs[i], kj, 0);
+        }
+        if (!read) continue;
+        int col = ord_from_has_col(f, kj, 0);
+        if (col != 0) continue;   /* a column, or not known: as written */
+        if (ord_by_names(by, kj)) continue;   /* named like a by: key: its refusal stands */
+        /* a helper called after it may read the output by its name */
+        bool helper = false;
+        for (int64_t k = j; k < nkeys && !helper; k++)
+            helper = !select_clause_key(rid, sym_cell_runtime_id(keys, k)) && query_expr_has_helper(vs[k]);
+        if (helper) continue;
+        fr[*n] = kj;
+        tt[*n] = query_hidden_id(QH_ORD, j);
+        (*n)++;
+    }
+    if (*n == 0) return NULL;
+    *from = fr; *to = tt;
+    ray_t* nk = ray_sym_vec_new(RAY_SYM_W64, nkeys);
+    ray_t* nv = nk && !RAY_IS_ERR(nk) ? ray_list_new(nkeys) : NULL;
+    if (!nv || RAY_IS_ERR(nv)) {
+        if (nk && !RAY_IS_ERR(nk)) ray_release(nk);
+        if (nv && RAY_IS_ERR(nv)) ray_error_free(nv);
+        return ray_error("oom", NULL);
+    }
+    for (int64_t i = 0; i < nkeys; i++) {
+        int64_t ki = sym_cell_runtime_id(keys, i);
+        bool clause = select_clause_key(rid, ki);
+        int64_t nki = ki;
+        for (int r = 0; r < *n && !clause; r++) if (fr[r] == ki) nki = tt[r];
+        ray_write_sym(ray_data(nk), i, (uint64_t)nki, RAY_SYM, nk->attrs);
+        nk->len = i + 1;
+        ray_t* v = vs[i];
+        ray_retain(v);
+        /* the outputs after a renamed one, and asc: / desc:, read it by its
+         * new name; an update's outputs read no output of the update, so
+         * its texts are kept */
+        bool sort = clause && (ki == rid[4] || ki == rid[5]);
+        for (int r = 0; r < *n && !upd; r++) {
+            int64_t at = -1;
+            for (int64_t q = 0; q < nkeys && at < 0; q++) if (sym_cell_runtime_id(keys, q) == fr[r]) at = q;
+            if (!(sort || (!clause && i > at))) continue;
+            ray_t* w;
+            if (sort && v->type == RAY_SYM) {   /* a vector of output names */
+                w = ray_sym_vec_new(RAY_SYM_W64, v->len);
+                if (w && !RAY_IS_ERR(w)) {
+                    for (int64_t q = 0; q < v->len; q++) {
+                        int64_t sq = sym_cell_runtime_id(v, q);
+                        ray_write_sym(ray_data(w), q, (uint64_t)(sq == fr[r] ? tt[r] : sq), RAY_SYM, w->attrs);
+                    }
+                    w->len = v->len;
+                }
+            } else if (sort && v->type == -RAY_SYM && v->i64 == fr[r]) {
+                w = ray_sym(tt[r]);
+                if (w && !RAY_IS_ERR(w)) w->attrs = v->attrs;
+            } else {
+                w = ord_rename(v, fr[r], tt[r], 0);
+            }
+            ray_release(v);
+            if (!w || RAY_IS_ERR(w)) { ray_release(nk); ray_release(nv); return w ? w : ray_error("oom", NULL); }
+            v = w;
+        }
+        nv = ray_list_append(nv, v);
+        ray_release(v);
+        if (!nv || RAY_IS_ERR(nv)) { ray_release(nk); return nv ? nv : ray_error("oom", NULL); }
+    }
+    ray_t* d = ray_dict_new(nk, nv);
+    return d ? d : ray_error("oom", NULL);
+}
+
+/* The result `r` (owned) with each column to[i] named from[i] again */
+static ray_t* query_outputs_named_back(ray_t* r, const int64_t* from, const int64_t* to, int n) {
+    if (!r || RAY_IS_ERR(r)) return r;
+    if (ray_is_lazy(r)) r = ray_lazy_materialize(r);
+    if (!r || RAY_IS_ERR(r) || r->type != RAY_TABLE) return r;
+    int64_t nc = ray_table_ncols(r);
+    ray_t* sch = ray_table_schema(r);
+    ray_t* out = ray_table_new(nc);
+    for (int64_t c = 0; c < nc && out && !RAY_IS_ERR(out); c++) {
+        int64_t name = ((const int64_t*)ray_data(sch))[c];
+        for (int i = 0; i < n; i++) if (name == to[i]) name = from[i];
+        out = ray_table_add_col(out, name, ray_table_col_idx(r, c));
+    }
+    ray_release(r);
+    return out ? out : ray_error("oom", NULL);
+}
+
+/* ray_select or ray_update of `dict` with its outputs in written order:
+ * NULL when nothing is renamed, else the query's result */
+static ray_t* query_run_in_order(ray_t* dict, bool upd, ray_t* (*run)(ray_t**, int64_t)) {
+    int64_t* from = NULL;
+    int64_t* to = NULL;
+    int nr = 0;
+    ray_t* hdr = NULL;
+    ray_t* d = query_outputs_in_order(dict, upd, &from, &to, &nr, &hdr);
+    if (RAY_LIKELY(d == NULL)) { if (hdr) scratch_free(hdr); return NULL; }
+    if (RAY_IS_ERR(d)) { if (hdr) scratch_free(hdr); return d; }
+    const int64_t* of = g_ord_from;
+    const int64_t* ot = g_ord_to;
+    int on = g_ord_n;
+    g_ord_from = from; g_ord_to = to; g_ord_n = nr;
+    ray_t* r = run(&d, 1);
+    ray_release(d);
+    /* an error naming a renamed output by its id: the output's own name,
+     * as the query written names it */
+    if (r && RAY_IS_ERR(r)) {
+        const char* msg = ray_err_msg(r);
+        for (int i = 0; msg && i < nr; i++) {
+            char needle[48];
+            snprintf(needle, sizeof needle, "(symbol %lld)", (long long)to[i]);
+            if (!strstr(msg, needle)) continue;
+            ray_t* nm = ray_sym_str(from[i]);
+            ray_t* e2 = nm ? ray_error(ray_err_code(r), "'%.*s' undefined", (int)ray_str_len(nm), ray_str_ptr(nm)) : NULL;
+            if (e2) { ray_error_free(r); r = e2; }
+            break;
+        }
+    }
+    r = query_outputs_named_back(r, from, to, nr);
+    g_ord_from = of; g_ord_to = ot; g_ord_n = on;
+    scratch_free(hdr);
+    fv_assert_no_private(r);
+    return r;
+}
+
 ray_t* ray_select(ray_t** args, int64_t n) {
     if (n == 1) {
         ray_t* bad = select_output_twice(args[0]);
         if (bad) return bad;
+        ray_t* r = query_run_in_order(args[0], false, ray_select);
+        if (RAY_UNLIKELY(r != NULL)) return r;
     }
     /* a do of literals and its last form: one value (#1650, #2569) */
     ray_t* strip = n == 1 ? select_strip_literal_dos(args[0]) : NULL;
@@ -43226,12 +43856,17 @@ static ray_t* fv_strip_private(ray_t* tbl) {
     if (!tbl || RAY_IS_ERR(tbl) || tbl->type != RAY_TABLE) return tbl;
     int64_t nc = ray_table_ncols(tbl);
     int64_t np = 0;
-    for (int64_t c = 0; c < nc; c++) np += ray_sym_is_private(ray_table_col_name(tbl, c));
+    /* an output renamed to bind in order (QH_ORD) is the query's own
+     * column, named back at the query's exit (#2804) */
+    for (int64_t c = 0; c < nc; c++) {
+        int64_t cn = ray_table_col_name(tbl, c);
+        np += ray_sym_is_private(cn) && !query_hidden_is(cn, QH_ORD);
+    }
     if (np == 0) return tbl;
     ray_t* out = ray_table_new((int32_t)(nc - np));
     for (int64_t c = 0; c < nc && out && !RAY_IS_ERR(out); c++) {
         int64_t cn = ray_table_col_name(tbl, c);
-        if (ray_sym_is_private(cn)) continue;
+        if (ray_sym_is_private(cn) && !query_hidden_is(cn, QH_ORD)) continue;
         ray_t* col = ray_table_slot_idx(tbl, c);
         out = ray_table_add_col(out, cn, col);
     }
@@ -49404,7 +50039,7 @@ static ray_t* refold_error(ray_t* dict, ray_t* tbl, const char* verb) {
             refold = grouped_output_refolds_agg_in(o, o, tbl) != NULL;
         if (x) ray_release(x);
         if (!refold) continue;
-        ray_t* nm = ray_sym_str(kid);
+        ray_t* nm = query_out_name_str(kid);
         return ray_error("domain", "%s by: output `%.*s` aggregates an aggregate of the group",
                          verb, nm ? (int)ray_str_len(nm) : 1, nm ? ray_str_ptr(nm) : "?");
     }
@@ -49425,7 +50060,7 @@ static ray_t* refold_error(ray_t* dict, ray_t* tbl, const char* verb) {
  * it.  A select that gives no group is the refold error, as the operand
  * alone is.  Decided from the text, once per query. */
 static ray_t* refold_deferred_err(int64_t out) {
-    ray_t* nm = out >= 0 ? ray_sym_str(out) : NULL;
+    ray_t* nm = out >= 0 ? query_out_name_str(out) : NULL;
     return ray_error("domain", "select by: output `%.*s` aggregates an aggregate of the group",
                      nm ? (int)ray_str_len(nm) : 1, nm ? ray_str_ptr(nm) : "?");
 }
@@ -56231,7 +56866,7 @@ static ray_t* select_parted_sorted(ray_t* dict, ray_t* tbl, unsigned plan) {
  * once, whichever exit the body took. */
 typedef struct {
     ray_t* selection;   /* the WHERE selection kept past the graph that owns
-                         * it: the count(distinct) scatter reads it */
+                         * it: count(distinct) scatter or fallback first/last */
     ray_t* by_syms;     /* by: rewritten into an owned symbol vector (a by-dict,
                          * a quoted key symbol); by_expr points into it */
     /* The rewritten wrappers of a select by:'s outputs that call around an
@@ -57194,6 +57829,7 @@ typedef struct keyless_alias_path {
     bool conditional_read;
     bool discarded;
     bool in_agg;
+    bool in_bind;   /* inside a let or set value: a direct call there is positional */
     int depth;
 } keyless_alias_path_t;
 
@@ -57233,6 +57869,7 @@ typedef struct { keyless_alias_path_t* paths; int64_t index, len; bool handler; 
  * read is not a row input to that result. Never evaluate an initializer. */
 typedef struct {
     ray_t* dynamic_source;
+    bool vectors;   /* a written vector as long as the table supplies rows */
     ray_t* form[HOIST_MAX_LETS];
     int depth[HOIST_MAX_LETS], n;
 } keyless_seen_t;
@@ -57270,8 +57907,12 @@ static bool keyless_arm_walk(ray_t* e, ray_t* tbl, keyless_scope_t* scope, int d
                     if (body_lets_name(forms[j], root, 0)) return false;
             }
         }
-        return tbl_has_col(tbl, e->i64);
+        return tbl_has_col(tbl, e->i64) || (seen->vectors && row_global_value(e, tbl));
     }
+    /* A written vector as long as the table is read as a column, as the
+     * plain select reads it (Aggregate sources); one of another length, or a
+     * list, stays one value. */
+    if (!target && seen->vectors && e->type > 0 && e->type != RAY_LIST) return row_global_value(e, tbl) != NULL;
     if (e->type != RAY_LIST || e->len < 2) return false;
     ray_t** items = ray_data(e);
     ray_t* h = items[0];
@@ -57293,12 +57934,16 @@ static bool keyless_arm_walk(ray_t* e, ray_t* tbl, keyless_scope_t* scope, int d
 static bool keyless_arm_depends(ray_t* e, ray_t* tbl, keyless_scope_t* scope, int depth, ray_t* target, ray_t* dynamic_source) {
     keyless_seen_t seen;
     seen.dynamic_source = dynamic_source;
+    seen.vectors = false;
     seen.n = 0;
     return keyless_arm_walk(e, tbl, scope, depth, target, &seen);
 }
 static bool keyless_arm_rows(ray_t* e, keyless_alias_path_t* paths, keyless_scope_t* scope) {
-    return keyless_arm_depends(e, paths->tbl, scope, 0, NULL,
-                               paths->conditional_read ? paths->source : NULL);
+    keyless_seen_t seen;
+    seen.dynamic_source = paths->conditional_read ? paths->source : NULL;
+    seen.vectors = !paths->in_bind;
+    seen.n = 0;
+    return keyless_arm_walk(e, paths->tbl, scope, 0, NULL, &seen);
 }
 static ray_t* keyless_cond_arg(ray_t* e, void* ctx) {
     keyless_cond_t* args = ctx;
@@ -57500,6 +58145,7 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
     keyless_scope_t block = { c->scope, e, 1 };
     if (do_call) inner.scope = &block;
     inner.inside_do |= do_call || hoist_try_call(e);
+    inner.in_bind |= bind;
     inner.in_agg |= is_agg_expr(e);
     inner.depth++;
     /* Quoting hides the column from the later null-skipping walk. Track
@@ -57856,7 +58502,12 @@ static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan) {
     if (walk_short()) return query_stack_error("select");
     select_owned_t own = {0};
     fnlit_memo_t fnlit_was = select_fnlit_begin();
+    /* A nested select may pre-reduce an aggregate before it enters its
+     * own projection loop. It must not read the outer filter's rows. */
+    ray_t* outer_sel = g_rowif_sel;
+    g_rowif_sel = NULL;
     ray_t* r = if_cell_escaped(ray_select_body(args, n, plan, &own));
+    g_rowif_sel = outer_sel;
     select_fnlit_end(fnlit_was);
     if (RAY_UNLIKELY(own.deferred)) {
         g_refold_deferring = own.prev_deferring;
@@ -63474,32 +64125,26 @@ by_dict_done:
                  * mirroring the group-by path's materialize branch. */
                 int64_t rowif_pre_rows = where_expr && tbl && tbl->type == RAY_TABLE ? ray_table_nrows(tbl) : -1;
                 bool rowif_parted = rowif_pre_rows >= 0 && table_has_parted_columns(tbl);
-                /* the rows the where: keeps, as indices, for an output that
-                 * reads a value as long as the table at them (#2561): only
-                 * a where: with no effect is read again for them */
-                ray_t* kept_rows = NULL;
-                int64_t rowif_kept_id = -1;
-                if (RAY_UNLIKELY(where_expr && rowif_pre_rows > 1) && select_edge_if_effect(dict) &&
-                    query_expr_effect_free(where_expr)) {
-                    ray_t* mask = eval_expr_whole_column_impl(where_expr, tbl);
-                    if (mask && !RAY_IS_ERR(mask) && mask->type == RAY_BOOL && mask->len == rowif_pre_rows)
-                        kept_rows = ray_where_fn(mask);
-                    if (mask && RAY_IS_ERR(mask)) ray_error_free(mask); else if (mask) ray_release(mask);
-                    if (kept_rows && (RAY_IS_ERR(kept_rows) || kept_rows->type != RAY_I64)) {
-                        if (RAY_IS_ERR(kept_rows)) ray_error_free(kept_rows); else ray_release(kept_rows);
-                        kept_rows = NULL;
-                    }
-                }
                 if (where_expr) {
                     root = ray_optimize(g, root);
+                    /* Keep the final filter's selection over the original
+                     * table, including partition offsets. Re-evaluating the
+                     * predicate here would also flatten parted columns.
+                     * Leave effectful predicates on their existing route. */
+                    struct ray_filter_capture capture = {0};
+                    if (RAY_UNLIKELY(rowif_pre_rows > 1) && select_edge_if_effect(dict) &&
+                        query_expr_effect_free(where_expr)) {
+                        capture.filter = nearest_expr && root ? op_child(g, root, 0) : root;
+                        g->filter_capture = &capture;
+                    }
                     ray_t* fres = ray_execute(g, root);
+                    own->selection = capture.selection;
                     bool mix_one = g->if_mix_one;   /* carried to the graph rebuilt below (#2104) */
                     bool cell_if = g->if_cell;      /* and an if left for a cell (#2264) */
                     ray_graph_free(g); g = NULL;
                     if (fres && !RAY_IS_ERR(fres) && ray_is_lazy(fres))
                         fres = ray_lazy_materialize(fres);
                     if (!fres || RAY_IS_ERR(fres)) {
-                        if (kept_rows) ray_release(kept_rows);
                         if (nearest_handle_owned) ray_release(nearest_handle_owned);
                         if (nearest_query_owned)  ray_free_raw(nearest_query_owned);
                         ray_release(tbl);
@@ -63508,25 +64153,6 @@ by_dict_done:
                     }
                     ray_release(tbl);
                     tbl = fres;
-                    if (RAY_UNLIKELY(kept_rows != NULL)) {
-                        /* carried as a private column the table owns, which
-                         * no output names */
-                        if (kept_rows->len == ray_table_nrows(tbl)) {
-                            int64_t k = 0;
-                            while (tbl_has_col(tbl, ray_sym_private(k))) k++;
-                            ray_t* nt = ray_table_add_col(tbl, ray_sym_private(k), kept_rows);
-                            if (nt && !RAY_IS_ERR(nt)) { tbl = nt; rowif_kept_id = ray_sym_private(k); }
-                            else { if (nt) ray_error_free(nt); tbl = NULL; }
-                        }
-                        ray_release(kept_rows);
-                        kept_rows = NULL;
-                        if (!tbl) {
-                            if (nearest_handle_owned) ray_release(nearest_handle_owned);
-                            if (nearest_query_owned)  ray_free_raw(nearest_query_owned);
-                            scratch_free(colops_hdr);
-                            scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("oom", NULL);
-                        }
-                    }
                     g = ray_graph_new(tbl);
                     if (!g) {
                         if (nearest_handle_owned) ray_release(nearest_handle_owned);
@@ -63685,7 +64311,7 @@ by_dict_done:
                         around_err = NULL;
                         for (int64_t u = 0; u < n_unread && !err; u++)
                             if (expr_reads_name(expr, unread[u], 0)) {
-                                ray_t* nm = ray_sym_str(unread[u]);
+                                ray_t* nm = query_out_name_str(unread[u]);
                                 err = ray_error("length", "select: output `%.*s` has not one value per row to read",
                                                 nm ? (int)ray_str_len(nm) : 1, nm ? ray_str_ptr(nm) : "?");
                             }
@@ -63893,10 +64519,10 @@ by_dict_done:
                     ray_t* prev_source = g_query_source_table;
                     g_query_source_table = g->table;
                     int64_t prev_pre_rows = g_rowif_pre_rows;
-                    int64_t prev_kept_id = g_rowif_kept_id;
+                    ray_t* prev_sel = g_rowif_sel;
                     bool prev_parted = g_rowif_parted;
                     g_rowif_pre_rows = rowif_pre_rows;
-                    g_rowif_kept_id = rowif_kept_id;
+                    g_rowif_sel = own->selection;
                     g_rowif_parted = rowif_parted;
                     if (reduced && RAY_IS_ERR(reduced)) {
                         col = reduced;
@@ -64131,7 +64757,7 @@ by_dict_done:
                     if (late_do) ray_release(late_do);
                     g_query_source_table = prev_source;
                     g_rowif_pre_rows = prev_pre_rows;
-                    g_rowif_kept_id = prev_kept_id;
+                    g_rowif_sel = prev_sel;
                     g_rowif_parted = prev_parted;
                     /* Actual row outputs override the tentative single-row plan. */
                     if (!any_row_proj && col && !RAY_IS_ERR(col) && !scalar_col && ray_len(col) == nrows) {
@@ -64826,7 +65452,7 @@ by_dict_done:
                             /* one value, not one per group, where an operand
                              * is deferred: whether it is each group's is not
                              * known from it, so the refusal, as on dev */
-                            ray_t* nm = ray_sym_str(compound_names[ci]);
+                            ray_t* nm = query_out_name_str(compound_names[ci]);
                             cerr = dout >= 0 ? refold_deferred_err(dout) : ray_error("domain",
                                 "select by: output `%.*s` did not evaluate to one value per group",
                                 nm ? (int)ray_str_len(nm) : 1, nm ? ray_str_ptr(nm) : "?");
@@ -69109,6 +69735,10 @@ static __attribute__((noinline, cold)) ray_t* ray_update_qfa(ray_t** args, int64
 }
 
 ray_t* ray_update(ray_t** args, int64_t n) {
+    if (n == 1) {   /* outputs in written order (#2804) */
+        ray_t* r = query_run_in_order(args[0], true, ray_update);
+        if (RAY_UNLIKELY(r != NULL)) return r;
+    }
     /* a do of literals is its last form, as in a select (#2571) */
     ray_t* strip = n == 1 ? select_strip_literal_dos(args[0]) : NULL;
     if (RAY_UNLIKELY(strip != NULL)) {
@@ -70341,7 +70971,7 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
                         if (!rr || !orr) {
                             ray_release(agg_result); ray_release(out_col);
                             UPDATE_BY_CLEANUP_COLS(); ray_release(groups); ray_release(tbl); DICT_VIEW_CLOSE(updv);
-                            return ray_error("type", "update by: output `%.*s` group result type %s does not match %s", (int)(ray_sym_str(kid) ? ray_str_len(ray_sym_str(kid)) : 1), ray_sym_str(kid) ? ray_str_ptr(ray_sym_str(kid)) : "?", ray_type_name(rt), ray_type_name(out_type));
+                            return ray_error("type", "update by: output `%.*s` group result type %s does not match %s", (int)(query_out_name_str(kid) ? ray_str_len(query_out_name_str(kid)) : 1), query_out_name_str(kid) ? ray_str_ptr(query_out_name_str(kid)) : "?", ray_type_name(rt), ray_type_name(out_type));
                         }
                         /* each group's own values, in case a later group
                          * gives a LIST (#2230): only a new column takes one,
@@ -77297,7 +77927,7 @@ static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
         for (int64_t a = 0; a < n_agg && !RAY_IS_ERR(result); a++) {
             ray_col_meta_t cm;
             if (!ray_table_col_meta(left_tbl, agg_names[a], &cm)) continue;
-            ray_t* nm = ray_sym_str(agg_names[a]);
+            ray_t* nm = query_out_name_str(agg_names[a]);
             ray_release(result);
             const char* who = mode ? "window-join1" : "window-join";
             result = nm ? ray_error("domain", "%s: output `%.*s` is named like a left column",

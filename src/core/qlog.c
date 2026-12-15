@@ -16,7 +16,7 @@
 ray_qlog_t g_qlog;
 
 void ray_qlog_end(ray_qlog_ctx_t* c, const char* src, size_t src_len,
-                  ray_t* result) {
+                  ray_t* result, const char* dropped) {
     if (!c->measure.active) return; /* logging was off when query began */
     ray_query_metrics_t metrics;
     ray_query_measure_end(&c->measure, &metrics);
@@ -43,6 +43,9 @@ void ray_qlog_end(ray_qlog_ctx_t* c, const char* src, size_t src_len,
                          : ray_is_atom(result)         ? 1
                          :                                (int64_t)ray_len(result);
     }
+    /* An error the caller dropped (an async hook's, #1962) sets the status
+     * as a returned one would: its code only, no text. */
+    if (!RAY_IS_ERR(result) && dropped) status = dropped;
 
     row->workers     = (int32_t)metrics.workers;
     row->parallelism = metrics.parallelism;

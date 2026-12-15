@@ -365,6 +365,18 @@ static inline bool ray_stack_ample(void) { return ray_stack_ample_tl; }
 /* The CPUs this process may run on: the affinity mask on Linux (taskset, a
  * cpuset or docker --cpuset-cpus narrow it), ray_thread_count elsewhere. */
 uint32_t ray_cpu_set_count(void);
+/* Moves the calling thread to a CPU of its affinity mask chosen by k of n
+ * threads, then gives the whole mask back: the thread starts there and the
+ * scheduler keeps it unless it has a reason to move it.  The mask's CPUs
+ * are taken one per core first (cores in order, then the other SMT
+ * siblings); with at most one thread a core the position is k*cores/n (mod
+ * cores), else k (mod the CPUs).  The CPU it moved to, or -1 when it did
+ * nothing (n == 0, a mask of one CPU, a mask it cannot read or set;
+ * elsewhere than Linux always). */
+int      ray_thread_start_at(uint32_t k, uint32_t n);
+/* Test hook: a root the CPU topology (sysfs .../cpu<N>/topology) is read
+ * under, read again from the next placement on; NULL: the real one. */
+void     ray_cpu_topology_test_root(const char* dir);
 /* Test hook: a mask buffer below n bytes fails as on a kernel with a wider
  * mask (EINVAL), so the retry with a larger buffer is exercised; 0 = none. */
 void     ray_cpu_set_test_min_bytes(size_t n);

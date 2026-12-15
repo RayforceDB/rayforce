@@ -95,7 +95,14 @@ the expression itself, or on a nested select.
 In a grouped select a later output may build on an earlier aggregate. An
 alias that is one value per group — an aggregate, or an output built on one
 — is read from the group result, so `nn` below is computed from the
-per-group sum, and a chain of such outputs costs one column each. An alias
+per-group sum, and a chain of such outputs costs one column each.
+
+In both `select` and `update`, with or without `by:`, a later output
+never changes what an earlier expression reads. For example, if `my` is
+defined later, `my`, `(at my 'U)` and `my.U` resolve the original column
+or global just as they would without that later output
+([#2799](https://github.com/RayforceDB/rayforce/issues/2799),
+[#2804](https://github.com/RayforceDB/rayforce/issues/2804)). An alias
 of a per-row expression (`vals: price`) is substituted where it is named,
 so `m: (max vals)` is `(max price)`.
 
@@ -294,6 +301,12 @@ table or a dict counts it. A name holding a list (a `LIST`, such as
   `where: (first L)` filters by the mask `L` holds;
 - `by: L` is the `schema` error a table or a dict there gives (`update`:
   `domain`), since a whole value is no key.
+
+For `first` and `last` of an `if` that chooses between a column and a
+`do` independent of the rows, the `do` runs once when chosen. If it returns
+a typed vector as long as the input before `where:`, the reducer reads the
+kept rows of that vector. A list remains one whole value, even at that
+length. This applies to in-memory and parted tables alike.
 
 In `update`, a whole list into a typed column, or a new column of it under
 `where:`, is the `type` error any `LIST` value gives there; a new column of

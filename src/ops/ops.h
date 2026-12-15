@@ -805,6 +805,7 @@ typedef struct ray_graph {
     uint32_t       ext_cap;     /* capacity of ext_nodes array */
     uint32_t       ext_sorted;  /* ext_nodes known to lead in id order (opt.c) */
     ray_t*          selection;   /* RAY_SEL bitmap — lazy filter (NULL = all pass) */
+    struct ray_filter_capture* filter_capture;  /* borrowed during a select's filter execution */
     ray_t*          xbar_rows;   /* borrowed rowsel: the rows an xbar buckets when no
                                   * selection is installed (an update's where:);
                                   * NULL = every row (#1355) */

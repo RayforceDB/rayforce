@@ -19,7 +19,7 @@ Use `ray_table_col` / `ray_table_col_idx` to obtain an owned `RAY_ERROR` on a fa
 
 Every value is a reference-counted `ray_t`. `include/rayforce.h` states, next to each function, who releases what; where a function's comment says nothing, these rules hold:
 
-- **Arguments are borrowed.** The function neither keeps nor releases the caller's reference. A function that stores the value (a list item, a table column, an environment binding) takes a reference of its own, so the caller still releases its own. An argument marked *consumes* is taken: the caller does not use or release it afterwards. The growing writes take theirs on success only, and leave it untouched on failure: `ray_vec_append`, `ray_vec_append_raw`, `ray_vec_set`, `ray_vec_insert_at`, `ray_str_vec_append`, `ray_str_vec_set`, `ray_str_vec_insert_at`, `ray_str_vec_compact`, `ray_list_append`, `ray_list_set` and `ray_list_insert_at`. Release their answer, not the input, and keep the input until the answer is checked.
+- **Arguments are borrowed.** The function neither keeps nor releases the caller's reference. A function that stores the value (a list item, a table column, an environment binding) takes a reference of its own, so the caller still releases its own. An argument marked *consumes* is taken: the caller does not use or release it afterwards. The growing writes take theirs on success only, and leave it untouched on failure: `ray_vec_append`, `ray_vec_append_raw`, `ray_vec_reserve`, `ray_vec_set`, `ray_vec_insert_at`, `ray_str_vec_append`, `ray_str_vec_set`, `ray_str_vec_insert_at`, `ray_str_vec_compact`, `ray_list_append`, `ray_list_set` and `ray_list_insert_at`. Release their answer, not the input, and keep the input until the answer is checked.
 - **Results are owned.** The caller holds one reference and ends it with `ray_release`. A result marked *borrowed* points into a value the caller already holds, or into process state. It is not released, and it is valid while what it points into lives and is not changed; `ray_retain` keeps it longer. Each such comment says what it points into.
 - **Errors are owned and freed with `ray_error_free`.** `ray_release` is a no-op on an error. `RAY_OOM_OBJ`, the error made when there is no memory for one, needs no freeing, and `ray_error_free` ignores it. Given an error where they expect a value, the writes and the functions that answer an owned value built from their argument (`ray_vec_slice`, `ray_vec_concat`, the inserts, `ray_table_add_col`, `ray_dict_new`, `ray_dict_upsert`, `ray_dict_remove`) answer that same error, not a copy: free it once. The getters (`ray_vec_get`, `ray_list_get`, `ray_table_col`, `ray_table_get_col`, `ray_table_schema`, `ray_dict_keys`, `ray_dict_vals`, `ray_dict_get`) answer `NULL`. In every case the caller still frees its own error once. Three treat it otherwise, as their comments say:
     - `ray_table_validate_rectangular` answers a new error with the input's code, so both are freed;
@@ -360,6 +360,27 @@ ray_t* ray_vec_insert_at(ray_t* vec, int64_t idx, const void* elem);
 
 These are growing writes too: a successful operation, on a slice or a whole vector, consumes one input reference, and on a failure the caller still owns the original input. Keep its pointer until success, and free a returned owned error with `ray_error_free`. Raw append of zero elements remains an identity/no-op and permits a NULL source. `ray_vec_append_raw` copies the cells verbatim, and a null sentinel among them (`0Nl` for I64, NaN for F64 and so on) is a null from then on: the vector's null flag is raised when one is copied in, as `ray_vec_from_raw` does, so the caller need not raise it. The scan this needs costs about 1.4 instructions per 8-byte cell.
 
+### ray_vec_reserve
+
+Makes room in the payload block for `additional` more cells past the length of a fixed-width vector, so that appends totalling that many cells (`ray_vec_append`, `ray_vec_append_raw`) write into that block and do not regrow the cells. That is the whole promise: what else an append allocates, such as extending an attached hash index over the new rows, it still allocates. `ray_vec_new(type, capacity)` sets the capacity only at creation; this sets it later, for a caller that appends a count it knows in batches (a stream decoded in chunks, a binding's iterator with a size hint) and would otherwise pay a regrowth, and hold the old and the new block, at each doubling.
+
+```c
+ray_t* ray_vec_reserve(ray_t* vec, int64_t additional);
+
+ray_t* nv = ray_vec_reserve(v, n);
+if (RAY_IS_ERR(nv)) { ray_release(v); return nv; }
+v = nv;
+for (int64_t i = 0; i < n; i += 256) {
+    int64_t k = n - i < 256 ? n - i : 256;
+    v = ray_vec_append_raw(v, src + i, k);   /* the cells never regrow: checked as any append */
+    /* ... */
+}
+```
+
+A growing write, with the contract of `ray_vec_append_raw`: on success it takes the caller's vector and answers it, its copy when it was shared, a vector of its own when it was a slice, or a grown block. On a failure it answers an owned error and the vector is untouched and still the caller's. Only the capacity changes: the length, the cells, an attached index and the attributes (the null flag, the sorted flag, a symbol vector's width and domain) stay. The answer is the caller's own, unshared, vector also when `additional` is 0. Growth follows the append rule, so it may reserve more than asked and a reserve before each batch stays amortized. A file-mapped vector is copied to the heap (held alone, the mapping is released; shared, the other holders keep it). An index that rides a column file's mapping, on the mapped vector or borrowed by a heap copy of it, is never carried over by reference and never dropped: the answer gets its own copy, of whatever kind it is (hash, sort, bloom, zone, chunk zone, part), also when `additional` is 0. That copy is an allocation, and when it fails the reserve answers `oom` with the input untouched and still indexed.
+
+Errors: `type` for a non-vector or a `STR` vector (its slots are fixed-width but its strings are not; appends go through `ray_str_vec_append`), `range` for a negative `additional`, `oom` when the size does not fit or the memory is not there.
+
 ### ray_vec_set
 
 Sets the element at index `idx`, copied from `elem`. The index must be in range `[0, len)`. A growing write: on success it takes the caller's vector and answers it or its copy, so release the answer and not the input. If the vector is shared (`rc > 1`), a copy is made first. On a failure (a wrong type, an index out of range, no memory) it answers an owned error, and the vector is untouched and still the caller's.
@@ -689,6 +710,39 @@ ray_release(s);
 ```
 
 ## IPC client
+
+### ray_ipc_connect_with
+
+`ray_ipc_connect` with every option `.ipc.open` takes. Start from `RAY_IPC_OPEN_OPTS_DEFAULT` and set the fields you want. A zeroed struct is not the default, because a `compress_threshold` of 0 compresses every frame. `opts` is read during the call only. `NULL` takes the defaults, which open the same connection as `ray_ipc_connect(host, port, user, password, 0)`. The return values are the same as for `ray_ipc_connect`: a handle, or a negative `RAY_IPC_ERR_*` code. A `transport` that is not one of `RAY_IPC_XPORT_*` returns `RAY_IPC_ERR_TRANSPORT` (-7) before any socket is opened.
+
+| Field | Meaning |
+|---|---|
+| `timeout_ms` | `> 0` bounds the TCP connect, the handshake and a transport upgrade. `<= 0` takes the default (5 s). |
+| `compress_threshold` | Frames this side sends with a payload over this many bytes go compressed when that makes them smaller. `0` compresses every frame and `RAY_IPC_COMPRESS_NEVER` none. `RAY_IPC_COMPRESS_AUTO` decides from the peer: never for a loopback or UNIX-domain peer, and above 2000 bytes for any other. |
+| `keepalive_ms` | Dead-peer detection. `RAY_IPC_KEEPALIVE_AUTO` sets kernel keepalive with a budget of `RAY_IPC_KEEPALIVE_DEFAULT_MS` (60 s). `RAY_IPC_KEEPALIVE_OFF` (or any value below 0) sets none. `n > 0` sets keepalive with a budget of `n` ms: the first probe after `n/2` ms idle, then 3 probes `n/6` ms apart, each between 1 s and 32767 s. It also bounds data left unacknowledged (`TCP_USER_TIMEOUT` where the system has it), so a peer that stops reading for `n` ms counts as dead. A peer found dead is closed and its close hook runs. If the system refuses an option, the connection opens without it. |
+| `transport` | `RAY_IPC_XPORT_AUTO` takes the process policy. `RAY_IPC_XPORT_TCP` stays on TCP. `RAY_IPC_XPORT_SHM` and `RAY_IPC_XPORT_RDMA` move the connection to shared memory or RDMA. If the peer refuses that transport or it is not available here, the call returns `RAY_IPC_ERR_TRANSPORT` and closes the connection instead of leaving it on TCP. |
+
+`ray_ipc_xport_policy_set(policy)` sets the process policy (`.ipc.transport`) to one of `RAY_IPC_XPORT_*`. That policy is what `RAY_IPC_XPORT_AUTO` connections ask for, and what this process's listeners offer their clients. The call returns `false` and changes nothing for any other value. `ray_ipc_xport_policy_get()` reads the policy back. `ray_runtime_destroy` resets it to `RAY_IPC_XPORT_AUTO`.
+
+```c
+typedef struct {
+    int    timeout_ms;
+    size_t compress_threshold;
+    int    keepalive_ms;
+    int    transport;
+} ray_ipc_open_opts_t;
+
+int64_t ray_ipc_connect_with(const char* host, uint16_t port,
+                             const char* user, const char* password,
+                             const ray_ipc_open_opts_t* opts);
+int     ray_ipc_xport_policy_get(void);
+bool    ray_ipc_xport_policy_set(int policy);
+
+ray_ipc_open_opts_t o = RAY_IPC_OPEN_OPTS_DEFAULT;
+o.keepalive_ms = 10000;                      /* a dead peer is noticed within ~10 s */
+int64_t h = ray_ipc_connect_with("10.0.0.5", 5000, NULL, NULL, &o);
+if (h < 0) { /* a RAY_IPC_ERR_* code */ }
+```
 
 ### ray_ipc_send / ray_ipc_send_timeout / ray_ipc_send_verbose / ray_ipc_send_async
 
