@@ -1260,6 +1260,64 @@ int  ray_poll_listener_port(ray_poll_t* poll, int64_t id);
  * closed may name a later listener. */
 void ray_poll_listener_close(ray_poll_t* poll, int64_t id);
 
+/* ----- Per-listener password and role -----
+ *
+ * One poll can serve, say, a read-only port with one password and a
+ * read-write port with another.  A listener here is what
+ * ray_poll_listener_port answers for: one ray_ipc_listen_at opened, or one
+ * an embedder registered for its own wire protocol.
+ *
+ * A listener with no setting of its own uses the poll's (ray_poll_auth_set,
+ * ray_poll_set_restricted), as before.  Outbound connections
+ * (ray_ipc_connect) never take a listener's role: they keep the poll's.
+ *
+ * Lifetime: the setting belongs to the listener and goes with it.  Closing
+ * the listener (ray_poll_listener_close, ray_poll_destroy) drops it (the
+ * password is wiped once no login pending on that listener still needs it);
+ * an id is then refused by these calls until a later listener takes it,
+ * and that listener starts with no setting of its own.  Ids are reused, so
+ * do not keep one past its listener's close.  A new setting applies to
+ * connections accepted from then on: native IPC reads it at accept, so a
+ * login already pending, or a connection already open, keeps the password
+ * and role it was accepted under even when the listener is closed meanwhile.
+ * An embedder wire should do the same: read
+ * ray_poll_listener_auth_required and ray_poll_listener_restricted at accept,
+ * and check the login with ray_poll_listener_auth_check while the listener
+ * still exists.  Call from the thread that owns poll.
+ *
+ * Embedders can require this API with RAY_POLL_LISTENER_AUTH_API. */
+#define RAY_POLL_LISTENER_AUTH_API 1
+
+/* Give listener `listener_id` its own password and role, replacing any it
+ * had.  A NULL or empty password: no login is asked for on it, whatever the
+ * poll's.  Returns:
+ *   RAY_OK          set.
+ *   RAY_ERR_LIMIT   the password is longer than RAY_POLL_PASSWORD_MAX: it is
+ *                   set all the same, and like ray_poll_auth_set's it can
+ *                   never be matched, so the listener refuses every login
+ *                   (it fails closed) until a new setting.
+ *   RAY_ERR_OOM     no memory for the setting: the listener now refuses every
+ *                   login and its connections are restricted (it fails
+ *                   closed) until a setting succeeds.
+ *   RAY_ERR_DOMAIN  poll is NULL or listener_id is not one of its listeners:
+ *                   nothing changes.
+ * The password is copied; the caller may wipe its own copy at once.  It is
+ * never logged or returned. */
+ray_err_t ray_poll_listener_auth_set(ray_poll_t* poll, int64_t listener_id,
+                                     const char* password, bool restricted);
+/* Whether a connection to the listener must log in: its own setting, else
+ * the poll's (as ray_poll_auth_required).  True for an id that is not a
+ * listener of poll (fails closed). */
+bool ray_poll_listener_auth_required(const ray_poll_t* poll, int64_t listener_id);
+/* Check "user:password" against the listener's password, else the poll's,
+ * by the same rules and in constant time as ray_poll_auth_check.  False for
+ * an id that is not a listener of poll (fails closed). */
+bool ray_poll_listener_auth_check(const ray_poll_t* poll, int64_t listener_id,
+                                  const uint8_t* credentials, size_t len);
+/* The evaluation role of connections the listener accepts: its own, else
+ * the poll's.  True (restricted) for an id that is not a listener of poll. */
+bool ray_poll_listener_restricted(const ray_poll_t* poll, int64_t listener_id);
+
 /* Run until ray_poll_exit is called. */
 int64_t ray_poll_run(ray_poll_t* poll);
 
