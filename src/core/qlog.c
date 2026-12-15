@@ -47,6 +47,12 @@ void ray_qlog_end(ray_qlog_ctx_t* c, const char* src, size_t src_len,
      * as a returned one would: its code only, no text. */
     if (!RAY_IS_ERR(result) && dropped) status = dropped;
 
+    /* No arrival, or one after the start (the wall clock stepped back):
+     * nothing is recorded rather than a wait made up (#2810). */
+    bool timed = c->arrived_ns > 0 && c->started_ns >= c->arrived_ns;
+    row->arrived_ns  = timed ? c->arrived_ns : 0;
+    row->queued_ns   = timed ? c->started_ns - c->arrived_ns : 0;
+
     row->workers     = (int32_t)metrics.workers;
     row->parallelism = metrics.parallelism;
 
@@ -132,6 +138,57 @@ ray_t* ray_qlog_table(int64_t from) {
         tbl = ray_table_add_col(tbl, nid, cols[i]);
         ray_release(cols[i]);
         if (RAY_IS_ERR(tbl)) return tbl;
+    }
+    return tbl;
+}
+
+/* {seq arrived queued-ms} for the kept rows from `from` on, oldest first:
+ * the rows ray_qlog_table answers, in the same order. */
+ray_t* ray_qlog_timing_table(int64_t from) {
+    uint64_t logged = atomic_load_explicit(&g_qlog.logged, memory_order_relaxed);
+    uint64_t kept = logged < RAY_QLOG_CAP ? logged : RAY_QLOG_CAP;
+    uint64_t first = logged - kept + 1;
+    if (from > 0 && (uint64_t)from > first) first = (uint64_t)from;
+    int64_t n = first <= logged ? (int64_t)(logged - first + 1) : 0;
+
+    ray_t* cols[3] = { ray_vec_new(RAY_I64, n), ray_vec_new(RAY_TIMESTAMP, n),
+                       ray_vec_new(RAY_F64, n) };
+    for (int i = 0; i < 3; i++)
+        if (!cols[i] || RAY_IS_ERR(cols[i])) {
+            for (int j = 0; j < 3; j++)
+                if (cols[j] && !RAY_IS_ERR(cols[j])) ray_release(cols[j]);
+            return ray_error("oom", "sys.querylog.timing: column alloc");
+        }
+    int64_t* seqs = (int64_t*)ray_data(cols[0]);
+    int64_t* arrs = (int64_t*)ray_data(cols[1]);
+    double*  ques = (double*)ray_data(cols[2]);
+    for (int i = 0; i < 3; i++) cols[i]->len = n;
+    for (int64_t i = 0; i < n; i++) {
+        const ray_qlog_row_t* r = &g_qlog.slot[(first - 1 + (uint64_t)i) & (RAY_QLOG_CAP - 1)];
+        seqs[i] = r->seq;
+        if (r->arrived_ns > 0) {
+            arrs[i] = r->arrived_ns;
+            ques[i] = (double)r->queued_ns / 1e6;
+        } else {
+            ray_vec_set_null(cols[1], i, true);
+            ray_vec_set_null(cols[2], i, true);
+        }
+    }
+
+    static const char* names[] = { "seq", "arrived", "queued-ms" };
+    ray_t* tbl = ray_table_new(3);
+    if (!tbl || RAY_IS_ERR(tbl)) {
+        for (int i = 0; i < 3; i++) ray_release(cols[i]);
+        return tbl ? tbl : ray_error("oom", "sys.querylog.timing: table");
+    }
+    for (int i = 0; i < 3; i++) {
+        int64_t nid = ray_sym_intern(names[i], strlen(names[i]));
+        tbl = ray_table_add_col(tbl, nid, cols[i]);
+        ray_release(cols[i]);
+        if (RAY_IS_ERR(tbl)) {
+            for (int j = i + 1; j < 3; j++) ray_release(cols[j]);
+            return tbl;
+        }
     }
     return tbl;
 }
