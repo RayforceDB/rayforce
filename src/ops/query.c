@@ -45689,7 +45689,17 @@ split_aggs_read_free_vec(ray_t* tbl, ray_t** hexprs, int n_hidden, ray_t** aggs,
  * form that binds names or keeps its text (a let, a do, a lambda): such an
  * argument keeps its route.  0 when it names none. */
 static bool walk_keeps_form(ray_t* h);
-static int agg_arg_prior_output(ray_t* e, ray_t* keys, ray_t* vals, int64_t before, int depth) {
+static bool split_agg_one_value(ray_t* agg, ray_t* keys, ray_t* vals, int64_t before, ray_t* tbl, int depth);
+
+/* `e`, named in an aggregate of an earlier aggregate output, read for the
+ * outputs it names: 1 when one names an earlier aggregate output read as
+ * one value, 2 when one names an earlier output that is no
+ * aggregate, 0 when none names an output, -1 when that is not known.  An
+ * aggregate output known to be more than one value ({a: (first l)} over a
+ * list column l, a vector) is -1: read over the one row it would be a cell
+ * of that row, (count a) 1, never its length; left whole the select reads
+ * it as before. */
+static int agg_arg_prior_output(ray_t* e, ray_t* keys, ray_t* vals, int64_t before, ray_t* tbl, int depth) {
     if (!e || depth > 32) return -1;
     if (e->type == -RAY_SYM) {
         bool out = false;
@@ -45701,8 +45711,11 @@ static int agg_arg_prior_output(ray_t* e, ray_t* keys, ray_t* vals, int64_t befo
             !select_has_prior_output(keys, before, e->i64)) return -1;
         /* the latest earlier output of the name is the one read */
         for (int64_t j = before - 1; j >= 0; j--)
-            if (sym_cell_runtime_id(keys, j) == e->i64)
-                return is_agg_expr(((ray_t**)ray_data(vals))[j]) ? 1 : 2;
+            if (sym_cell_runtime_id(keys, j) == e->i64) {
+                ray_t* o = ((ray_t**)ray_data(vals))[j];
+                if (!is_agg_expr(o)) return 2;
+                return split_agg_one_value(o, keys, vals, j, tbl, depth + 1) ? 1 : -1;
+            }
         return -1;
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return 0;
@@ -45710,7 +45723,7 @@ static int agg_arg_prior_output(ray_t* e, ray_t* keys, ray_t* vals, int64_t befo
     if (walk_keeps_form(el[0])) return -1;
     int hit = 0;
     for (int64_t i = 0; i < e->len; i++) {
-        int r = agg_arg_prior_output(el[i], keys, vals, before, depth + 1);
+        int r = agg_arg_prior_output(el[i], keys, vals, before, tbl, depth + 1);
         if (r < 0) return -1;
         hit |= r;
     }
@@ -45733,7 +45746,8 @@ static bool split_output_one_value(ray_t* e, ray_t* keys, ray_t* vals, int64_t b
             int64_t kid = sym_cell_runtime_id(keys, j);
             if (kid != e->i64 || select_clause_key(select_clause_ids(), kid)) continue;
             ray_t* o = ((ray_t**)ray_data(vals))[j];
-            return is_agg_expr(o) || split_output_one_value(o, keys, vals, j, tbl, depth + 1);
+            return is_agg_expr(o) ? split_agg_one_value(o, keys, vals, j, tbl, depth + 1)
+                                  : split_output_one_value(o, keys, vals, j, tbl, depth + 1);
         }
         for (int64_t j = before; j < ray_len(keys); j++)
             if (sym_cell_runtime_id(keys, j) == e->i64) return false;   /* a later output's name */
@@ -45742,7 +45756,7 @@ static bool split_output_one_value(ray_t* e, ray_t* keys, ray_t* vals, int64_t b
     }
     if (e->type < 0) return true;
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
-    if (is_agg_expr(e)) return true;
+    if (is_agg_expr(e)) return split_agg_one_value(e, keys, vals, before, tbl, depth + 1);
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(h->i64) ||
@@ -45752,6 +45766,60 @@ static bool split_output_one_value(ray_t* e, ray_t* keys, ray_t* vals, int64_t b
         (fn->attrs & RAY_FN_SPECIAL_FORM)) return false;
     for (int64_t i = 1; i < e->len; i++)
         if (!split_output_one_value(es[i], keys, vals, before, tbl, depth + 1)) return false;
+    return true;
+}
+
+/* A vector type whose items are atoms: a column, vector or parted column of
+ * it reduces to one value; a list, a table or a dict may not. */
+static bool split_flat_type(int t) {
+    if (RAY_IS_PARTED(t)) t = RAY_PARTED_BASETYPE(t);
+    return t == RAY_MAPCOMMON || (t > RAY_LIST && t <= RAY_TIMESPAN);
+}
+
+/* Does `e`, an aggregate's argument, read what is known to hold more than
+ * atoms: a column of no flat type (a list column l), a global list, a list
+ * written in place, or an earlier aggregate output known to be more than
+ * one value?  What is not known is not: as before, such an argument is read
+ * as atoms. */
+static bool split_arg_many(ray_t* e, ray_t* keys, ray_t* vals, int64_t before, ray_t* tbl, int depth) {
+    if (!e || depth > 32) return false;
+    if (e->type == -RAY_SYM) {
+        if ((e->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(e->i64)) return false;
+        ray_col_meta_t m;
+        if (ray_table_col_meta(tbl, e->i64, &m)) return !split_flat_type(m.type);
+        for (int64_t j = before - 1; j >= 0; j--) {
+            int64_t kid = sym_cell_runtime_id(keys, j);
+            if (kid != e->i64 || select_clause_key(select_clause_ids(), kid)) continue;
+            ray_t* o = ((ray_t**)ray_data(vals))[j];
+            return is_agg_expr(o) && !split_agg_one_value(o, keys, vals, j, tbl, depth + 1);
+        }
+        for (int64_t j = before; j < ray_len(keys); j++)
+            if (sym_cell_runtime_id(keys, j) == e->i64) return false;   /* a later output's name */
+        ray_t* v = query_bound_value(e->i64);
+        return v && (v->type == RAY_LIST || v->type == RAY_TABLE || v->type == RAY_DICT);
+    }
+    if (e->type != RAY_LIST || e->len == 0) return false;
+    if (e->attrs & ATTR_QUOTED) return true;                 /* a list written in place */
+    if (is_agg_expr(e)) return !split_agg_one_value(e, keys, vals, before, tbl, depth + 1);
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i < e->len; i++)
+        if (split_arg_many(es[i], keys, vals, before, tbl, depth + 1)) return true;
+    return false;
+}
+
+/* Is the aggregate `agg` to be read as one value: a count, or a reduction
+ * of an argument not known to hold more than atoms?  (first l) over a list
+ * column l is the first row's vector, (top v 2) two values: not one. */
+static bool split_agg_one_value(ray_t* agg, ray_t* keys, ray_t* vals, int64_t before, ray_t* tbl, int depth) {
+    if (!agg || depth > 32 || !is_agg_expr(agg)) return false;
+    ray_t** es = (ray_t**)ray_data(agg);
+    switch (resolve_agg_call_opcode(es[0]->i64, ray_len(agg) - 1)) {
+    case OP_COUNT: return true;
+    case OP_TOP_N: case OP_BOT_N: return false;
+    default: break;
+    }
+    for (int64_t i = 1; i < ray_len(agg); i++)
+        if (split_arg_many(es[i], keys, vals, before, tbl, depth + 1)) return false;
     return true;
 }
 
@@ -45806,7 +45874,7 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
             int prior = 0;
             for (int64_t a = 1; a < ray_len(v) && prior >= 0; a++) {
                 int r = expr_contains_agg(ae[a]) || !expr_reads_no_column(ae[a], tbl)
-                      ? -1 : agg_arg_prior_output(ae[a], keys, vals, i, 0);
+                      ? -1 : agg_arg_prior_output(ae[a], keys, vals, i, tbl, 0);
                 prior = r < 0 ? -1 : (prior | r);
             }
             if (prior > 0) {

@@ -175,3 +175,51 @@ hits -- 1
 (select {my: (sum v) r: (first my) from: t by: g}) !- domain
 (set my 0)
 (set t 0)
+;; an aggregate output that is a vector, (first l) of a list column l, is no
+;; one value: no split reads it over the one row as a cell, (count a) 1;
+;; left whole, as before, the select reads it, and with no row the name is
+;; no column
+(set tl (table [v l] (list (til 3) (list [1 2 3] [4 5 6] [7 8 9]))))
+(select {a: (first l) r: (count a) from: tl}) !- schema
+(select {a: (first l) r: (first a) from: tl}) !- schema
+(select {a: (last l) r: (count a) from: tl}) !- schema
+(select {a: (last l) r: (last a) from: tl}) !- schema
+(select {a: (first l) r: (count a) from: tl where: (> v 0)}) !- schema
+(select {a: (first l) r: (first a) from: tl where: (> v 0)}) !- schema
+(select {a: (first l) r: (count a) from: (take tl 0)}) !- schema
+(value (select {a: (first l) r: (count a) n: v from: tl})) -- (list [1 2 3] [3 3 3] [0 1 2])
+(value (select {a: (first l) r: (first a) n: v from: tl})) -- (list [1 2 3] [1 1 1] [0 1 2])
+(value (select {a: (last l) r: (last a) n: v from: tl})) -- (list [7 8 9] [9 9 9] [0 1 2])
+(value (select {a: (first l) r: (count a) k: (+ (sum v) 1) from: tl})) -- (list [1 2 3] [3 3 3] [4 4 4])
+(value (select {a: (first l) r: (count a) k: (+ a 1) from: tl})) -- (list [1 2 3] [3 3 3] [2 3 4])
+(value (select {a: (last l) r: (count a) k: (+ (sum v) 1) from: tl})) -- (list [7 8 9] [3 3 3] [4 4 4])
+(value (select {a: (last l) r: (last a) k: (+ a 1) from: tl})) -- (list [7 8 9] [9 9 9] [8 9 10])
+;; nor is one through an earlier such output, of an elementwise call of a
+;; list column, of a global list, or of top: and a split asked by another
+;; output reads it no more over the one row
+(select {a: (first l) b: (count a) r: (first b) from: tl}) !- schema
+(select {a: (first (+ l 1)) r: (count a) from: tl}) !- schema
+(select {a: (first l) r: (count a) z: (sum gl) from: tl}) !- schema
+(set gls (list [1 2] [3 4]))
+(select {a: (first gls) r: (count a) from: tl}) !- name
+(select {a: (top v 2) r: (count a) from: tl}) !- name
+(set gls 0)
+;; an aggregate of a flat column, written or quoted, is one value as before
+(value (select {a: (first v) r: (count a) from: tl})) -- (list [0] [1])
+(value (select {a: (last v) r: (last a) from: tl})) -- (list [2] [2])
+(value (select {a: (first v) r: (first a) from: tl where: (> v 0)})) -- (list [1] [1])
+(value (select {a: (first v) r: (count a) from: (take tl 0)})) -- (list [0Nl] [1])
+(value (select {a: (first 'q) r: (count a) from: tl})) -- (list [q] [1])
+(value (select {a: (avg (+ v 1)) r: (first a) from: tl})) -- (list [2.0] [2.0])
+(set tl 0)
+;; two rows of three: the count read is the vector's 3, never the rows' 2
+;; nor the one row's 1
+(set tl (table [v l] (list (til 2) (list [1 2 3] [4 5 6]))))
+(select {a: (first l) r: (count a) from: tl}) !- schema
+(select {a: (last l) r: (last a) from: tl}) !- schema
+(value (select {a: (first l) r: (count a) k: (+ (sum v) 1) from: tl})) -- (list [1 2 3] [3 3 3] [2 2 2])
+(value (select {a: (first l) r: (count a) k: (+ a 1) from: tl})) -- (list [1 2 3] [3 3 3] [2 3 4])
+(value (select {a: (last l) r: (count a) k: (+ (sum v) 1) from: tl})) -- (list [4 5 6] [3 3 3] [2 2 2])
+(value (select {a: (last l) r: (last a) k: (+ a 1) from: tl})) -- (list [4 5 6] [6 6 6] [5 6 7])
+(value (select {a: (first v) r: (count a) k: (+ (sum v) 1) from: tl})) -- (list [0] [1] [2])
+(set tl 0)
