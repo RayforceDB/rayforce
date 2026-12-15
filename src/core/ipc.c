@@ -2206,11 +2206,13 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
                 d->paused = true;
                 ray_poll_rx_pause(poll, cur, true);
             }
-        } else if (dslot.hook_failed && result && RAY_IS_ERR(result)) {
+        } else if (dslot.hook_failed) {
             /* Answered inside the hook (`.ipc.reply`), or its connection
              * closed, and then the hook raised: no reply is left to carry
              * the error.  Log it, as an async hook's error is, rather than
-             * drop it silently. */
+             * drop it silently.  `hook_failed` is the test, not the result:
+             * a verbose request's result is the [captured, result] list,
+             * which holds the error as a cell. */
             fprintf(stderr, "ipc: .ipc.on.sync raised after its deferred reply was sent or its connection closed; the error was not sent\n");
         }
     }

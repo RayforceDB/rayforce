@@ -240,7 +240,7 @@ A deferred request ends once, in the first of these ways:
 | `(.ipc.reply.err token message)` | an error, code `domain`, carrying `message` |
 | the timeout (default 30000 ms; 1 to 86400000) | an error, code `limit` |
 | the hook raising an error after `.ipc.defer` | that error |
-| the connection closing (a reset or socket error at once; a clean disconnect at the reply or the timeout) | nothing is sent; the close hook fires once, as usual |
+| the connection closing (a clean disconnect is seen at the reply or the timeout; a reset as the platform allows, see Limits) | nothing is sent; the close hook fires once, as usual |
 
 Each of the first four unlinks the deferral, deletes its timer, and resumes reads on the connection. A token is unique to the process and never reused: once it has ended, `.ipc.reply` and `.ipc.reply.err` refuse it with a `domain` error. `(.ipc.deferred)` is how many requests are outstanding.
 
@@ -251,9 +251,12 @@ Limits:
 - The reply is an ordinary `RAY_IPC_MSG_RESP` frame. Nothing changes on the wire, for the client or for a non-Rayforce peer.
 - The reply is written with the same blocking write a synchronous reply uses. A client that does not read its socket can hold the loop there, as it can for any reply today.
 - A cancel the client sent while its request waited is delivered as that request's reply, an error with code `cancel`, so it does not cancel the client's next request.
-- A client that half-closes its write side (`shutdown(SHUT_WR)`, as `nc -N` does) after a deferred request still gets the reply, as a synchronous request does: the reply is written in full, then the connection closes. A reset or socket error ends the deferral at once. A clean disconnect (FIN) is seen only when the reply is sent or the deadline passes, so a vanished client holds its deferral until then: the bound is the timeout (30 s by default).
-- On kqueue platforms (macOS and the BSDs) reads are disabled, not removed, while a request is deferred, so the server learns of a close only when the deferral ends: at the reply, or at the timeout. The close hook then fires.
-- If the hook raises after `.ipc.reply` or `.ipc.reply.err` has already answered its request, there is no reply left to carry the error. The server logs it to stderr and does not send it.
+- A client that half-closes its write side (`shutdown(SHUT_WR)`, as `nc -N` does) after a deferred request still gets the reply, as a synchronous request does: the reply is written in full, then the connection closes. A clean disconnect (FIN) is not seen while the request is deferred, only when the reply is sent or the deadline passes, so a vanished client holds its deferral until then: the bound is the timeout (30 s by default).
+- How soon a reset (or socket error) ends a deferral depends on the platform's poll backend. Whatever the backend, the deferral ends by its timeout at the latest.
+  - Linux (epoll): at once, whenever it comes.
+  - macOS (kqueue): reads are disabled, not removed, while a request is deferred. A FIN or reset reported together with the request itself is sorted then (a FIN keeps the connection for its reply, a reset closes it); one that comes later is seen only when the deferral ends, at the reply or at the timeout. The close hook then fires.
+  - Windows (WSAPoll): any hangup WSAPoll reports while the request is deferred closes the connection at once, with nothing sent. The backend does not tell a half-close from a reset, so whether a half-closed client gets its deferred reply depends on whether WSAPoll reports the FIN as a hangup; this is not covered by the test suite.
+- If the hook raises after `.ipc.reply` or `.ipc.reply.err` has already answered its request, there is no reply left to carry the error. The server logs it to stderr and does not send it; this holds for a request sent with the verbose flag too.
 - `.ipc.defer`, `.ipc.reply` and `.ipc.reply.err` are restricted: a `-U` server refuses them to a restricted peer. `.ipc.deferred` is allowed.
 - Not covered: a non-blocking outbound request (`.ipc.send` on a deadline still blocks the caller), and fan-out to several upstreams. The deferred reply lets one server hold a slow request while it serves others; it does not make outbound sends asynchronous.
 

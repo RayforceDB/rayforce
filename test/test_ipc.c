@@ -411,6 +411,29 @@ static test_result_t test_ipc_listen_ipv6_overlap(void) {
 #endif
 }
 
+/* ---- test_ipc_hangup_spared --------------------------------------------- */
+/*
+ * The rule the epoll and kqueue backends share for a hangup reported on a
+ * connection whose reads are paused (a deferred sync reply is outstanding):
+ * a half-close with no fault ends nothing, a reset or socket error does, and
+ * a selector that is not paused is never spared.  The backends map their own
+ * flags onto `fault` (epoll: EPOLLERR|EPOLLHUP; kqueue: EV_ERROR or an errno
+ * in fflags); this checks the rule itself on any host.
+ */
+static test_result_t test_ipc_hangup_spared(void) {
+    ray_selector_t s;
+    memset(&s, 0, sizeof s);
+    TEST_ASSERT_FALSE(ray_poll_hangup_spared(NULL, false));
+    TEST_ASSERT_FALSE(ray_poll_hangup_spared(NULL, true));
+    s.rx_paused = false;
+    TEST_ASSERT_FALSE(ray_poll_hangup_spared(&s, false));   /* not deferred: a FIN ends it */
+    TEST_ASSERT_FALSE(ray_poll_hangup_spared(&s, true));
+    s.rx_paused = true;
+    TEST_ASSERT_TRUE(ray_poll_hangup_spared(&s, false));    /* deferred, half-closed: kept */
+    TEST_ASSERT_FALSE(ray_poll_hangup_spared(&s, true));    /* deferred, reset: ends */
+    PASS();
+}
+
 /* ---- test_ipc_send_verbose ----------------------------------------------- */
 /*
  * Exercise ray_ipc_send_verbose — covers the entire function (lines 1212-1274)
@@ -7034,6 +7057,7 @@ const test_entry_t ipc_entries[] = {
     { "ipc/listener_port_close",        test_ipc_listener_port_close,            ipc_setup, ipc_teardown },
     { "ipc/listen_ipv6",                test_ipc_listen_ipv6,                    ipc_setup, ipc_teardown },
     { "ipc/listen_ipv6_overlap",        test_ipc_listen_ipv6_overlap,            ipc_setup, ipc_teardown },
+    { "ipc/hangup_spared",              test_ipc_hangup_spared,                  NULL,      NULL },
     { "ipc/send_verbose",               test_ipc_send_verbose,                   ipc_setup, ipc_teardown },
     { "ipc/send_verbose_captures",      test_ipc_send_verbose_captures_output,   ipc_setup, ipc_teardown },
     { "ipc/eval_non_string_msg",        test_ipc_eval_non_string_msg,            ipc_setup, ipc_teardown },

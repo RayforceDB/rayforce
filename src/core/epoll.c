@@ -401,7 +401,7 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
                  * paused the selector meanwhile (its reply is deferred),
                  * ends nothing: the peer may still read the reply.  A
                  * reset or error does (EPOLLERR/EPOLLHUP). */
-                if (sel && sel->rx_paused && !(events[i].events & (EPOLLERR | EPOLLHUP)))
+                if (ray_poll_hangup_spared(sel, (events[i].events & (EPOLLERR | EPOLLHUP)) != 0))
                     sel = NULL;
                 if (sel) {
                     if (sel->error_fn)
