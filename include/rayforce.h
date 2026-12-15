@@ -1375,6 +1375,89 @@ ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg);   /* borrows msg; noth
  * result instead: check the reply's type. */
 ray_t*    ray_ipc_send_verbose(int64_t handle, ray_t* msg);
 
+/* ----- Connect options -----
+ *
+ * ray_ipc_connect_with is ray_ipc_connect with every option .ipc.open
+ * takes, in a ray_ipc_open_opts_t.  Start from RAY_IPC_OPEN_OPTS_DEFAULT
+ * and set the fields wanted: a zeroed struct is not the default, since a
+ * compress_threshold of 0 compresses every frame.
+ *
+ *     ray_ipc_open_opts_t o = RAY_IPC_OPEN_OPTS_DEFAULT;
+ *     o.keepalive_ms = 10000;
+ *     int64_t h = ray_ipc_connect_with("10.0.0.5", 5000, NULL, NULL, &o);
+ *
+ * timeout_ms          as ray_ipc_connect's: > 0 bounds the TCP connect,
+ *                     the handshake and a transport upgrade; <= 0 takes
+ *                     the default (5 s).
+ * compress_threshold  a frame whose payload is larger than this many bytes
+ *                     is sent compressed when that makes it smaller: 0
+ *                     compresses every frame, RAY_IPC_COMPRESS_NEVER none,
+ *                     RAY_IPC_COMPRESS_AUTO decides from the peer (a
+ *                     loopback or UNIX-domain peer never, any other above
+ *                     2000 bytes).  Only what this side sends.
+ * keepalive_ms        dead-peer detection, for a peer that vanishes
+ *                     without closing (a suspended host, a NAT or firewall
+ *                     that drops the flow): the connection is closed, and
+ *                     its close hook runs, instead of hanging.
+ *                       RAY_IPC_KEEPALIVE_AUTO  kernel keepalive with a
+ *                         budget of RAY_IPC_KEEPALIVE_DEFAULT_MS (60 s)
+ *                       RAY_IPC_KEEPALIVE_OFF (any value < 0)  none
+ *                       n > 0  kernel keepalive with a budget of n ms (the
+ *                         first probe after n/2 ms idle, then 3 probes n/6
+ *                         ms apart; each at least 1 s and at most 32767 s),
+ *                         plus a bound on data left unacknowledged
+ *                         (TCP_USER_TIMEOUT where the system has it), so a
+ *                         peer that stops reading for n ms counts as dead.
+ *                     Best effort: an option the system refuses is left
+ *                     unset, and the connection opens without it.
+ * transport           RAY_IPC_XPORT_AUTO takes the process policy
+ *                     (ray_ipc_xport_policy_set); RAY_IPC_XPORT_TCP stays on
+ *                     TCP; RAY_IPC_XPORT_SHM / RAY_IPC_XPORT_RDMA move the
+ *                     connection to shared memory / RDMA, or return
+ *                     RAY_IPC_ERR_TRANSPORT (the peer refused it, or it is
+ *                     not available here) with the connection closed
+ *                     rather than left on TCP.
+ *
+ * opts NULL is RAY_IPC_OPEN_OPTS_DEFAULT: the connection
+ * ray_ipc_connect(host, port, user, password, 0) opens.  A transport that
+ * is not one of RAY_IPC_XPORT_* returns RAY_IPC_ERR_TRANSPORT before any
+ * socket is opened.  Otherwise the answers are ray_ipc_connect's: the
+ * handle, or a RAY_IPC_ERR_* code.  opts is read during the call only. */
+#define RAY_IPC_COMPRESS_NEVER       ((size_t)-1)
+#define RAY_IPC_COMPRESS_AUTO        ((size_t)-2)
+
+#define RAY_IPC_KEEPALIVE_DEFAULT_MS 60000
+#define RAY_IPC_KEEPALIVE_AUTO       0
+#define RAY_IPC_KEEPALIVE_OFF        (-1)
+
+#define RAY_IPC_XPORT_AUTO           0
+#define RAY_IPC_XPORT_TCP            1
+#define RAY_IPC_XPORT_SHM            2
+#define RAY_IPC_XPORT_RDMA           3
+
+typedef struct {
+    int    timeout_ms;
+    size_t compress_threshold;
+    int    keepalive_ms;
+    int    transport;
+} ray_ipc_open_opts_t;
+
+/* Positional, in field order, so C++ before C++20 can use it too. */
+#define RAY_IPC_OPEN_OPTS_DEFAULT                                   \
+    { 0, RAY_IPC_COMPRESS_AUTO, RAY_IPC_KEEPALIVE_AUTO, RAY_IPC_XPORT_AUTO }
+
+int64_t   ray_ipc_connect_with(const char* host, uint16_t port,
+                               const char* user, const char* password,
+                               const ray_ipc_open_opts_t* opts);
+
+/* The process transport policy (.ipc.transport), one of RAY_IPC_XPORT_*:
+ * what a connection opened with RAY_IPC_XPORT_AUTO asks for, and what the
+ * listeners of this process offer their clients.  set returns false, and
+ * changes nothing, for a value that is not one of them.
+ * ray_runtime_destroy puts it back to RAY_IPC_XPORT_AUTO. */
+int       ray_ipc_xport_policy_get(void);
+bool      ray_ipc_xport_policy_set(int policy);
+
 /* ===== Append-Only Log (AOF) API =====
  *
  * Embeddable durable event log for host applications: opaque payloads,

@@ -690,6 +690,39 @@ ray_release(s);
 
 ## IPC client
 
+### ray_ipc_connect_with
+
+`ray_ipc_connect` with every option `.ipc.open` takes. Start from `RAY_IPC_OPEN_OPTS_DEFAULT` and set the fields you want. A zeroed struct is not the default, because a `compress_threshold` of 0 compresses every frame. `opts` is read during the call only. `NULL` takes the defaults, which open the same connection as `ray_ipc_connect(host, port, user, password, 0)`. The return values are the same as for `ray_ipc_connect`: a handle, or a negative `RAY_IPC_ERR_*` code. A `transport` that is not one of `RAY_IPC_XPORT_*` returns `RAY_IPC_ERR_TRANSPORT` (-7) before any socket is opened.
+
+| Field | Meaning |
+|---|---|
+| `timeout_ms` | `> 0` bounds the TCP connect, the handshake and a transport upgrade. `<= 0` takes the default (5 s). |
+| `compress_threshold` | Frames this side sends with a payload over this many bytes go compressed when that makes them smaller. `0` compresses every frame and `RAY_IPC_COMPRESS_NEVER` none. `RAY_IPC_COMPRESS_AUTO` decides from the peer: never for a loopback or UNIX-domain peer, and above 2000 bytes for any other. |
+| `keepalive_ms` | Dead-peer detection. `RAY_IPC_KEEPALIVE_AUTO` sets kernel keepalive with a budget of `RAY_IPC_KEEPALIVE_DEFAULT_MS` (60 s). `RAY_IPC_KEEPALIVE_OFF` (or any value below 0) sets none. `n > 0` sets keepalive with a budget of `n` ms: the first probe after `n/2` ms idle, then 3 probes `n/6` ms apart, each between 1 s and 32767 s. It also bounds data left unacknowledged (`TCP_USER_TIMEOUT` where the system has it), so a peer that stops reading for `n` ms counts as dead. A peer found dead is closed and its close hook runs. If the system refuses an option, the connection opens without it. |
+| `transport` | `RAY_IPC_XPORT_AUTO` takes the process policy. `RAY_IPC_XPORT_TCP` stays on TCP. `RAY_IPC_XPORT_SHM` and `RAY_IPC_XPORT_RDMA` move the connection to shared memory or RDMA. If the peer refuses that transport or it is not available here, the call returns `RAY_IPC_ERR_TRANSPORT` and closes the connection instead of leaving it on TCP. |
+
+`ray_ipc_xport_policy_set(policy)` sets the process policy (`.ipc.transport`) to one of `RAY_IPC_XPORT_*`. That policy is what `RAY_IPC_XPORT_AUTO` connections ask for, and what this process's listeners offer their clients. The call returns `false` and changes nothing for any other value. `ray_ipc_xport_policy_get()` reads the policy back. `ray_runtime_destroy` resets it to `RAY_IPC_XPORT_AUTO`.
+
+```c
+typedef struct {
+    int    timeout_ms;
+    size_t compress_threshold;
+    int    keepalive_ms;
+    int    transport;
+} ray_ipc_open_opts_t;
+
+int64_t ray_ipc_connect_with(const char* host, uint16_t port,
+                             const char* user, const char* password,
+                             const ray_ipc_open_opts_t* opts);
+int     ray_ipc_xport_policy_get(void);
+bool    ray_ipc_xport_policy_set(int policy);
+
+ray_ipc_open_opts_t o = RAY_IPC_OPEN_OPTS_DEFAULT;
+o.keepalive_ms = 10000;                      /* a dead peer is noticed within ~10 s */
+int64_t h = ray_ipc_connect_with("10.0.0.5", 5000, NULL, NULL, &o);
+if (h < 0) { /* a RAY_IPC_ERR_* code */ }
+```
+
 ### ray_ipc_send / ray_ipc_send_timeout / ray_ipc_send_verbose / ray_ipc_send_async
 
 Every send borrows `msg`: the caller releases it after the call, whatever the answer. A lazy value is materialised on a copy. An error given as `msg` is sent or refused like any value, never answered, so the caller frees it too. The synchronous sends answer an owned reply, or an owned error: a closed connection, a timeout, or the server's own error, with its frames in `ray_err_trace`. `ray_ipc_send_timeout` closes the connection when `timeout_ms > 0` runs out. `ray_ipc_send_verbose` answers a two-element list: the text the server's evaluation printed, and its result (an error object when the evaluation failed). A server out of memory for the list answers the bare result instead, so check the reply's type. `ray_ipc_send_async` answers a `ray_err_t`, with nothing to free.
