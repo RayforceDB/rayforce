@@ -1,0 +1,35 @@
+;; @requires: posix  (fixtures built and checked through .sys.exec)
+;; .db.parted.append options (#2797 follow-up): the fifth argument names
+;; options by symbol.  A nonempty dict keyed by anything else, such as
+;; (dict [1] [2]), is refused with domain before anything is written; an
+;; empty dict, a known symbol option and no options at all are taken.
+(.sys.exec "rm -rf /tmp/rf_parted_append_opts") -- 0
+(set R "/tmp/rf_parted_append_opts/db")
+(set S (format "%/.sym" R))
+(.db.splayed.set (format "%/2024.01.15/t" R) (table [s v] (list ['a] [1])) S)
+(set row (table [s v] (list ['b] [2])))
+
+;; Refusals leave the disk unchanged.
+(.sys.exec (format "ls -laR %/ | grep -v '^total' | grep -v ' \\.\\.\\?$' | awk '{print $NF, $5}' > %/../before" R R)) -- 0
+(.db.parted.append R 't 2024.01.15 row (dict [1] [2])) !- domain
+(.db.parted.append R 't 2024.01.16 row (dict [1] [2])) !- domain
+(.db.parted.append R 't 2024.01.16 row (dict [1.5] [true])) !- domain
+(.db.parted.append R 't 2024.01.16 row (dict ["durable"] [false])) !- domain
+(.db.parted.append R 't 2024.01.16 row {bogus: true}) !- domain
+(.sys.exec (format "ls -laR %/ | grep -v '^total' | grep -v ' \\.\\.\\?$' | awk '{print $NF, $5}' | diff - %/../before" R R)) -- 0
+(count (.db.parted.get R 't)) -- 1
+(.sys.exec (format "[ ! -e %/2024.01.16 ]" R)) -- 0
+
+;; No options.
+(.db.parted.append R 't 2024.01.15 row) -- row
+(count (.db.parted.get R 't)) -- 2
+
+;; An empty dict means no options.
+(.db.parted.append R 't 2024.01.15 row (dict [] [])) -- row
+(count (.db.parted.get R 't)) -- 3
+
+;; A known symbol option.
+(.db.parted.append R 't 2024.01.16 row {durable: false}) -- row
+(get (.db.parted.get R 't) 'date) -- [2024.01.15 2024.01.15 2024.01.15 2024.01.16]
+
+(.sys.exec "rm -rf /tmp/rf_parted_append_opts") -- 0

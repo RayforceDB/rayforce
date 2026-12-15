@@ -511,6 +511,12 @@ ray_t* ray_append_parted_fn(ray_t** args, int64_t n) {
         opts = args[4];
     }
     ray_t* okeys = opts ? ray_dict_keys(opts) : NULL;
+    /* Options are named by symbols; a nonempty dict keyed otherwise (e.g.
+     * (dict [1] [2])) names no option and is refused before any write.  An
+     * empty dict means no options, whatever its key type. */
+    if (okeys && okeys->type != RAY_SYM && okeys->len > 0)
+        return ray_error("domain", ".db.parted.append: option keys must be symbols (index and durable are accepted), got %s",
+                         ray_type_name(okeys->type));
     for (int64_t i = 0; okeys && okeys->type == RAY_SYM && i < okeys->len; i++) {
         ray_t* k = ray_sym_vec_cell(okeys, i);
         bool known = k && ((ray_str_len(k) == 5 && memcmp(ray_str_ptr(k), "index", 5) == 0) ||
