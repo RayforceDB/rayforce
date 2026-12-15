@@ -3945,6 +3945,12 @@ static ray_t* sync_send_wait(int64_t handle, ray_t* msg, uint8_t extra_flags,
         if (owned) ray_release(msg);
         return ray_error("io", "nested sync send on busy handle");
     }
+    if (cd->defer) {
+        /* Reads are paused until the deferred reply goes out. Waiting
+         * for a callback response would block the loop that resumes them. */
+        if (owned) ray_release(msg);
+        return ray_error("io", "sync send on handle with deferred reply");
+    }
 
     /* Build the frame before anything is written: a message that cannot
      * be framed is refused with nothing on the wire and the connection
