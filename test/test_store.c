@@ -2301,9 +2301,12 @@ static test_result_t test_parted_append_root_faults(void) {
     TEST_ASSERT_EQ_I(parted_append_count("(count (select {from: (.db.parted.get R 't) where: (== s 'd)}))"), 1);
 
     const char* first = "(.db.parted.append F 't 2024.01.15 (table [s v] (list ['a] [1])))";
+    /* A symbol write also creates .sym.lk, which must keep the root alive.
+     * Use a numeric table to exercise removal of an actually empty root. */
+    const char* numeric = "(.db.parted.append F 't 2024.01.15 (table [v] (list [1])))";
     /* a failed first append whose scan shows the root empty: the root goes */
     ray_parted_test_fault(RAY_PA_FAULT_STAGE_SYNC);
-    tr = flt_refused(first, "cannot write partition 2024.01.15");
+    tr = flt_refused(numeric, "cannot write partition 2024.01.15");
     ray_parted_test_fault(0);
     if (tr.status != TEST_PASS) return tr;
     TEST_ASSERT_EQ_I(flt_sh("[ ! -e " FLT "/fresh ]"), 0);
