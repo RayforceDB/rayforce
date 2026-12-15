@@ -103,6 +103,9 @@ typedef struct {
      * shift); a name recorded twice is harmless, as each count is undone
      * at the pop. */
     uint64_t noted;
+    /* Query frame only: bits for user let bindings rather than
+     * column setup. Beyond 64, use the extra bytes after heap rows. */
+    uint64_t query_user_lets;
     /* Bit i: keys[i] is a closure's capture of a query's column, its cell
      * or its group's rows (a capture flag's RAY_CAP_COLUMN), which a
      * builtin of its name wins over in head position (#2072). */

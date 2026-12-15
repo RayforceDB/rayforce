@@ -1,0 +1,20 @@
+;; @requires: posix
+;; #2808. Both edges share the final selection of a chained filter.
+;; Identical partitions make the source offset observable only through G.
+(set R (format "/tmp/rfl_edge_if_sel_2808_%" (get (.sys.info) 'pid)))
+(.sys.exec (format "rm -rf %" R)) -- 0
+(set N 65536)
+(set V (til N))
+(.db.splayed.set (format "%/2024.01.01/t/" R) (table [v] (list V)) (format "%/.sym" R))
+(.db.splayed.set (format "%/2024.01.02/t/" R) (table [v] (list V)) (format "%/.sym" R))
+(set P (.db.parted.get (format "%/" R) 't))
+(set G (til (* 2 N)))
+(set n 0)
+(set base (.mem.ts (select {c: v a: (do (set dummy 1) 1) from: P where: (and (== date 2024.01.02) (> v 65532))})))
+(set S (.mem.ts (select {c: v a: (first (if true (do (set n (+ n 1)) G) v)) b: (last (if true (do (set n (+ n 10)) G) v)) from: P where: (and (== date 2024.01.02) (> v 65532))})))
+(value (at S 'result)) -- (list [65533 65534 65535] [131069 131069 131069] [131071 131071 131071])
+n -- 11
+;; Allow an extra source column over the same fallback filter. Flattening
+;; the columns to evaluate where: again exceeds this by several columns.
+(< (at S 'allocated-bytes) (+ (at base 'allocated-bytes) (* 16 N))) -- true
+(.sys.exec (format "rm -rf %" R)) -- 0
