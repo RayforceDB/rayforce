@@ -295,6 +295,10 @@ static void qfa_keep_bind_dotted(qfa_keep_t* k, int64_t id) {
 }
 static const int64_t* select_clause_ids(void);
 static bool select_clause_key(const int64_t* rid, int64_t kid);
+/* A select's clauses holding all: (select_all_expand), whose columns only
+ * running it tells: a pass that reads a select written in another query's
+ * from: or output leaves it to run as written. */
+static bool select_dict_has_all(ray_t* d);
 static void qfa_keep_free(qfa_keep_t* k) {
     if (k->kept != k->inl) ray_sys_free(k->kept);
 }
@@ -14638,7 +14642,7 @@ static bool match_group_count_emit_filter(ray_t* from_expr, ray_t* where_expr,
         memcmp(ray_str_ptr(fname), "select", 6) != 0)
         return false;
     ray_t* inner = fe[1];
-    if (!inner || inner->type != RAY_DICT)
+    if (!inner || inner->type != RAY_DICT || select_dict_has_all(inner))
         return false;
     ray_t* by = dict_get(inner, "by");
     if (!by) return false;
@@ -32359,7 +32363,7 @@ static ray_t* select_form_dict(ray_t* expr) {
         (ray_vary_fn)(uintptr_t)sel_fn->i64 != ray_select)
         return NULL;
     ray_t* dict = elems[1];
-    return dict && dict->type == RAY_DICT ? dict : NULL;
+    return dict && dict->type == RAY_DICT && !select_dict_has_all(dict) ? dict : NULL;
 }
 
 /* Whether `expr` is a call of the select builtin with a from: (the shape
@@ -32867,7 +32871,7 @@ static int collect_col_refs_walk_form(ray_t* expr, ray_t* tbl, int64_t* out_syms
         /* (select D) with a table the planner sees: D's clauses in its
          * scope, from: in the enclosing one */
         if (cnt == 2 && elems[0] && elems[0]->type == -RAY_SYM && !(elems[0]->attrs & ATTR_QUOTED) &&
-            elems[1] && elems[1]->type == RAY_DICT && g_nested_scope_n < 8 &&
+            elems[1] && elems[1]->type == RAY_DICT && !select_dict_has_all(elems[1]) && g_nested_scope_n < 8 &&
             !query_head_col_hides(tbl, elems[0]->i64) && !ray_env_has_lexical_local(elems[0]->i64)) {
             ray_t* hs = ray_sym_str(elems[0]->i64);
             ray_t* fn = ray_env_get_head(elems[0]->i64);
@@ -34610,7 +34614,7 @@ static int src_rank(ray_t* e, ray_t* tbl, int depth) {
         if (name && name->type == RAY_LIST && name->len == 2 &&
             src_head_is(((ray_t**)ray_data(name))[0], "quote", 5))
             name = ((ray_t**)ray_data(name))[1];   /* not-a-table */
-        if (!d || d->type != RAY_DICT || !name || name->type != -RAY_SYM) return -1;
+        if (!d || d->type != RAY_DICT || select_dict_has_all(d) || !name || name->type != -RAY_SYM) return -1;
         ray_t* ks = ray_dict_keys(d);
         ray_t* vs = ray_dict_vals(d);
         if (!ks || ks->type != RAY_SYM || !vs || vs->type != RAY_LIST) return -1;
@@ -41080,7 +41084,7 @@ static int ord_from_has_col(ray_t* f, int64_t id, int depth) {
     ray_t** fl = (ray_t**)ray_data(f);
     bool sel = select_sym_is(fl[0], "select", 6), upd = select_sym_is(fl[0], "update", 6);
     ray_t* d = fl[1];
-    if ((!sel && !upd) || !d || d->type != RAY_DICT) return -1;
+    if ((!sel && !upd) || !d || d->type != RAY_DICT || (sel && select_dict_has_all(d))) return -1;
     ray_t* keys = ray_dict_keys(d);
     ray_t* vals = ray_dict_vals(d);
     if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return -1;
@@ -41305,7 +41309,206 @@ static ray_t* query_run_in_order(ray_t* dict, bool upd, ray_t* (*run)(ray_t**, i
     return r;
 }
 
+/* ── all: every column of from: ──────────────────────────────────────────────
+ *
+ * `(select {from: t all: true <outputs>})` keeps every column of `from:` and
+ * adds the outputs written: the same select as writing `c: c` for each column
+ * of `from:` the outputs do not name.  In the answer the columns of `from:`
+ * come first, in their order, an output named like one of them in that
+ * column's place; the other outputs follow, in the order written.  `all:` is
+ * read as written, not evaluated: `true` keeps the columns, `false` is a
+ * select without it.  With `by:` it is the same: each column of `from:` that
+ * is no key and no output is written as itself, so under the grouping it is
+ * the list of its group's values, as `c: c` is; the keys lead the answer. */
+
+static int64_t select_all_id(void) {
+    static _Thread_local int64_t id;
+    static _Thread_local uint64_t epoch;
+    if (epoch != ray_sym_epoch() || !epoch) {
+        id = ray_sym_intern("all", 3);
+        epoch = ray_sym_epoch();
+    }
+    return id;
+}
+
+static bool select_dict_has_all(ray_t* d) {
+    if (!d || d->type != RAY_DICT) return false;
+    ray_t* keys = ray_dict_keys(d);
+    if (!keys || keys->type != RAY_SYM) return false;
+    int64_t id = select_all_id();
+    const void* kd = ray_data(keys);
+    for (int64_t i = 0; i < keys->len; i++)
+        if (ray_read_sym(kd, i, RAY_SYM, keys->attrs) == id) return true;
+    return false;
+}
+
+/* Does the by: `names` (a name, or a SYM vector of names) name `id`? */
+static bool select_all_by_names(ray_t* names, int64_t id) {
+    if (!names) return false;
+    if (names->type == -RAY_SYM) return !(names->attrs & ATTR_QUOTED) && names->i64 == id;
+    if (names->type != RAY_SYM) return false;
+    const void* d = ray_data(names);
+    for (int64_t i = 0; i < names->len; i++)
+        if (ray_read_sym(d, i, RAY_SYM, names->attrs) == id) return true;
+    return false;
+}
+
+/* The select `dict` with its all: written out, owned, and in `*order` (owned)
+ * the names of the answer's columns in their order; NULL when it has no
+ * all: (or all: false and nothing to change); an owned error. */
+static ray_t* select_all_expand(ray_t* dict, ray_t** order) {
+    *order = NULL;
+    if (!dict || dict->type != RAY_DICT) return NULL;
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
+    int64_t nd = ray_dict_len(dict), all_id = select_all_id(), all_i = -1;
+    const void* kd = ray_data(keys);
+    for (int64_t i = 0; i < nd && all_i < 0; i++)
+        if (ray_read_sym(kd, i, RAY_SYM, keys->attrs) == all_id) all_i = i;
+    if (all_i < 0) return NULL;
+    ray_t** vs = (ray_t**)ray_data(vals);
+    ray_t* flag = vs[all_i];
+    if (!flag || flag->type != -RAY_BOOL)
+        return ray_error("type", "select: `all:` must be true or false, got %s",
+                         flag ? ray_type_name(flag->type) : "nothing");
+    const int64_t* cid = select_clause_ids();
+    int64_t from_id = cid[0], by_id = cid[2];
+    int64_t by_i = -1;
+    for (int64_t i = 0; i < nd; i++) {
+        int64_t k = ray_read_sym(kd, i, RAY_SYM, keys->attrs);
+        if (k == all_id && i != all_i)
+            return ray_error("domain", "select: `all:` is written twice");
+        if (k == by_id && flag->u8) by_i = i;
+    }
+    int64_t from_i = -1;
+    for (int64_t i = 0; i < nd && from_i < 0; i++)
+        if (ray_read_sym(kd, i, RAY_SYM, keys->attrs) == from_id) from_i = i;
+    /* the source: a name is read again by the select, anything else is run
+     * once here and its table handed to the select */
+    ray_t* tbl = NULL;
+    ray_t* from_val = NULL;
+    if (flag->u8) {
+        if (from_i < 0) return ray_error("domain", "select: `all:` needs `from:`");
+        ray_t* fe = vs[from_i];
+        tbl = ray_eval(fe);
+        if (!tbl || RAY_IS_ERR(tbl)) return tbl ? tbl : ray_error("oom", NULL);
+        if (tbl->type != RAY_TABLE) {
+            int8_t t = tbl->type;
+            ray_release(tbl);
+            return ray_error("type", "select: `from:` must evaluate to a table, got %s", ray_type_name(t));
+        }
+        bool by_name = fe && fe->type == -RAY_SYM && !(fe->attrs & ATTR_QUOTED);
+        from_val = by_name ? fe : tbl;
+    }
+    int64_t nc = flag->u8 ? ray_table_ncols(tbl) : 0;
+    /* the by: keys a name gives (a name, a vector of names, a dict's keys):
+     * each is its own column of the answer, not an output */
+    ray_t* bk = by_i >= 0 ? vs[by_i] : NULL;
+    ray_t* bnames = bk && bk->type == RAY_DICT ? ray_dict_keys(bk) : bk;
+    #define SELECT_ALL_IS_KEY(id) select_all_by_names(bnames, (id))
+    ray_t* nk = ray_vec_new(RAY_SYM, nd + nc);
+    ray_t* nv = ray_list_new((int32_t)(nd + nc));
+    ray_t* ord = flag->u8 ? ray_vec_new(RAY_SYM, nd + nc) : NULL;
+    ray_t* err = NULL;
+    /* the columns of from: no output names, each as itself */
+    for (int64_t c = 0; c < nc && !err; c++) {
+        int64_t cn = ray_table_col_name(tbl, c);
+        if (select_clause_key(cid, cn) || cn == all_id) {
+            ray_t* nm = ray_sym_str(cn);
+            err = nm ? ray_error("domain", "select: `all:` cannot keep the column `%.*s`, named like a clause",
+                                 (int)ray_str_len(nm), ray_str_ptr(nm))
+                     : ray_error("domain", "select: `all:` cannot keep a column named like a clause");
+            if (nm) ray_release(nm);
+            break;
+        }
+        if (SELECT_ALL_IS_KEY(cn)) continue;
+        ord = ray_vec_append_take(ord, &cn);
+        bool named = false;
+        for (int64_t i = 0; i < nd && !named; i++) named = ray_read_sym(kd, i, RAY_SYM, keys->attrs) == cn;
+        if (named) continue;
+        ray_t* self = ray_sym(cn);
+        nk = ray_vec_append_take(nk, &cn);
+        nv = ray_list_append_take(nv, self);
+        ray_release(self);
+    }
+    /* then the query as written, without all: */
+    for (int64_t i = 0; i < nd && !err; i++) {
+        if (i == all_i) continue;
+        int64_t k = ray_read_sym(kd, i, RAY_SYM, keys->attrs);
+        nk = ray_vec_append_take(nk, &k);
+        nv = ray_list_append_take(nv, i == from_i && from_val ? from_val : vs[i]);
+        if (!flag->u8 || select_clause_key(cid, k)) continue;
+        bool kept = false;
+        for (int64_t c = 0; c < nc && !kept; c++) kept = ray_table_col_name(tbl, c) == k;
+        if (!kept) ord = ray_vec_append_take(ord, &k);
+    }
+    #undef SELECT_ALL_IS_KEY
+    if (tbl) ray_release(tbl);
+    if (!err && (!nk || RAY_IS_ERR(nk) || !nv || RAY_IS_ERR(nv) || (flag->u8 && (!ord || RAY_IS_ERR(ord)))))
+        err = ray_error("oom", NULL);
+    if (err) {
+        if (nk && !RAY_IS_ERR(nk)) ray_release(nk);
+        if (nv && !RAY_IS_ERR(nv)) ray_release(nv);
+        if (ord && !RAY_IS_ERR(ord)) ray_release(ord);
+        return err;
+    }
+    ray_t* q = ray_dict_new(nk, nv);
+    if (!q || RAY_IS_ERR(q)) {
+        if (ord) ray_release(ord);
+        return q ? q : ray_error("oom", NULL);
+    }
+    *order = ord;
+    return q;
+}
+
+/* The answer `r` (owned) with its columns in the order `order` names; `r` as
+ * it is when it is no table or lacks one of them. */
+static ray_t* select_all_order(ray_t* r, ray_t* order) {
+    if (!r || RAY_IS_ERR(r) || r->type != RAY_TABLE || !order) return r;
+    int64_t n = order->len, nc = ray_table_ncols(r), nk = nc - n;
+    if (nk < 0) return r;
+    const void* od = ray_data(order);
+    /* a grouping's keys are the columns `order` does not name: they lead */
+    bool same = true;
+    for (int64_t i = 0; i < n && same; i++)
+        same = ray_table_col_name(r, nk + i) == ray_read_sym(od, i, RAY_SYM, order->attrs);
+    if (same) return r;
+    ray_t* out = ray_table_new(nc);
+    for (int64_t c = 0; c < nc && out && !RAY_IS_ERR(out); c++) {
+        int64_t id = ray_table_col_name(r, c);
+        bool listed = false;
+        for (int64_t i = 0; i < n && !listed; i++) listed = ray_read_sym(od, i, RAY_SYM, order->attrs) == id;
+        if (listed) continue;
+        ray_t* col = ray_table_col_idx(r, c);
+        if (!col || RAY_IS_ERR(col)) { ray_release(out); ray_release(r); return col ? col : ray_error("oom", NULL); }
+        out = ray_table_add_col(out, id, col);
+    }
+    for (int64_t i = 0; i < n && out && !RAY_IS_ERR(out); i++) {
+        int64_t id = ray_read_sym(od, i, RAY_SYM, order->attrs);
+        ray_t* col = ray_table_col(r, id);
+        if (!col) { ray_release(out); return r; }
+        if (RAY_IS_ERR(col)) { ray_release(out); ray_release(r); return col; }
+        out = ray_table_add_col(out, id, col);
+    }
+    if (!out || RAY_IS_ERR(out)) { ray_release(r); return out ? out : ray_error("oom", NULL); }
+    ray_release(r);
+    return out;
+}
+
 ray_t* ray_select(ray_t** args, int64_t n) {
+    if (n == 1 && args[0] && args[0]->type == RAY_DICT) {
+        ray_t* order = NULL;
+        ray_t* q = select_all_expand(args[0], &order);
+        if (RAY_UNLIKELY(q != NULL)) {
+            if (RAY_IS_ERR(q)) return q;
+            ray_t* r = ray_select(&q, 1);
+            ray_release(q);
+            r = select_all_order(r, order);
+            if (order) ray_release(order);
+            return r;
+        }
+    }
     if (n == 1) {
         ray_t* bad = select_output_twice(args[0]);
         if (bad) return bad;
@@ -41381,7 +41584,7 @@ static ray_t* sp_select_form_dict(ray_t* e) {
         es[0]->i64 != sp_id("select") || ray_env_has_lexical_local(es[0]->i64)) return NULL;
     ray_t* fn = ray_env_get_head(es[0]->i64);
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || strcmp(ray_fn_core_name(fn), "select") != 0) return NULL;
-    return es[1] && es[1]->type == RAY_DICT ? es[1] : NULL;
+    return es[1] && es[1]->type == RAY_DICT && !select_dict_has_all(es[1]) ? es[1] : NULL;
 }
 
 /* Is the output `e` row-local over `tbl`: a column, a constant (a literal, a
@@ -77419,7 +77622,7 @@ static ray_t* asof_parted_select_operand(ray_t* arg_ast, ray_t** out_dict) {
     if (!head || head->type != -RAY_SYM || (head->attrs & ATTR_QUOTED)) return NULL;
     if (head->i64 != ray_sym_intern("select", 6)) return NULL;
     ray_t* dict = e[1];
-    if (!dict || dict->type != RAY_DICT) return NULL;
+    if (!dict || dict->type != RAY_DICT || select_dict_has_all(dict)) return NULL;
     ray_t* from_expr = dict_get(dict, "from");
     if (!from_expr) return NULL;
     ray_t* tbl = ray_eval(from_expr);

@@ -43,6 +43,50 @@ Each output names one column of the result, so two outputs of one name, or a
 query's clauses may repeat: `asc:` and `desc:` sort in the order
 written, and a repeated `from:`, `where:`, `by:` or `take:` uses the first.
 
+### Every column, and more: `all:`
+
+`all: true` keeps every column of `from:` and adds the outputs written. It is
+the same select as writing `c: c` for each column of `from:` that no output
+names, without listing them:
+
+```lisp
+(select {from: t all: true notional: (* price volume)})
+; sym  price volume notional
+; ---  ----- ------ --------
+; AAPL   150    500    75000
+; GOOG   280    400   112000
+; MSFT   420    900   378000
+```
+
+The columns of `from:` come first, in their order. An output named like one
+of them replaces it in that column's place, and the other outputs follow in
+the order written:
+
+```lisp
+(cols (select {from: t all: true price: (* price 2) n: 1}))
+; [sym price volume n]
+```
+
+The outputs read the columns of `from:` as they would without `all:`: a
+column an output replaces is the source column until that output.
+
+- `all:` is read as written, not evaluated: `true` keeps the columns, `false`
+  is the select without it, and anything else raises `type`.
+- With `by:` it is still the columns written out: the keys lead, and every
+  other column of `from:` is `c: c` under the grouping, the list of its
+  group's values, as it is written by hand. A key named in `by:` (a name, a
+  vector of names, a dict's keys) is not written again.
+  `(select {from: t all: true by: sym n: (count price)})` answers `sym`,
+  `price`, `volume` and `n`. To add columns to a grouping's answer, write
+  `all:` in a select over it:
+  `(select {from: (select {s: (sum volume) from: t by: sym}) all: true r: (* s 2)})`.
+- `from:` runs once. A column of `from:` named like a clause (`from`, `where`,
+  `by`, `take`, `asc`, `desc`, `nearest`, `all`) cannot be an output, so
+  `all:` refuses a table that has one (`domain`).
+- `all` is a clause of `select` only: an output named `all` is no longer
+  possible in a `select`. In `update`, which keeps every column already,
+  `all:` is an output as before.
+
 ### Projections that build on earlier projections
 
 A projection sees every projection defined before it in the same `select`,

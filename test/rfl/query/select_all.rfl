@@ -1,0 +1,58 @@
+;; all: keeps every column of from: and adds the outputs written: the select
+;; written with `c: c` for each column of from: the outputs do not name.
+(set t (table [a b c] (list [1 2 3] [10 20 30] [AAPL MSFT GOOG])))
+
+;; every column, as from: has them
+(select {from: t all: true}) -- t
+(select {from: t all: false}) -- t
+;; an output with a new name comes after them
+(cols (select {from: t all: true d: (+ a b)})) -- [a b c d]
+(at (select {from: t all: true d: (+ a b)}) 'd) -- [11 22 33]
+(at (select {all: true d: (+ a b) from: t}) 'b) -- [10 20 30]
+;; an output named like a column of from: stays in that column's place
+(cols (select {from: t all: true b: (* b 2)})) -- [a b c]
+(at (select {from: t all: true b: (* b 2)}) 'b) -- [20 40 60]
+(cols (select {from: t all: true e: 1 a: (neg a)})) -- [a b c e]
+(at (select {from: t all: true e: 1 a: (neg a)}) 'a) -- [-1 -2 -3]
+;; an output reads the column of from:, not a later output of its name
+(at (select {from: t all: true d: (+ a 1) a: 5}) 'd) -- [2 3 4]
+;; where:, a sort and take: as without all:
+(at (select {from: t all: true where: (> a 1) d: (+ a b)}) 'd) -- [22 33]
+(cols (select {from: t all: true where: (> a 1) d: (+ a b)})) -- [a b c d]
+(at (select {from: t all: true desc: a take: 2}) 'c) -- [GOOG MSFT]
+;; the same as the outputs written out
+(select {from: t all: true d: (+ a b)}) -- (select {from: t a: a b: b c: c d: (+ a b)})
+
+;; from: run once: a select as from:, and a table built in place
+(select {from: (select {from: t where: (< a 3)}) all: true d: (* a 10)}) -- (select {from: t where: (< a 3) a: a b: b c: c d: (* a 10)})
+(cols (select {from: (table [x y] (list [1 2] [3 4])) all: true z: (+ x y)})) -- [x y z]
+(set n 0)
+(cols (select {from: (do (set n (+ n 1)) t) all: true d: a})) -- [a b c d]
+n -- 1
+
+;; with by:, as the columns written out: keys first, each other column the
+;; list of its group's values
+(select {from: t all: true by: c s: (sum b)}) -- (select {from: t by: c a: a b: b s: (sum b)})
+(cols (select {from: t all: true by: c s: (sum b)})) -- [c a b s]
+(cols (select {from: t all: true by: c b: (sum b)})) -- [c a b]
+(at (select {from: t all: true by: c b: (sum b)}) 'b) -- [10 20 30]
+(cols (select {from: t all: true by: [c a]})) -- [c a b]
+(cols (select {from: t all: true by: {k: c} n: (count a)})) -- [k a b c n]
+(select {from: t all: true by: c x: (first a) asc: x}) -- (select {from: t by: c a: a b: b x: (first a) asc: x})
+;; the columns of a grouping: all: in a select over it
+(cols (select {from: (select {s: (sum b) from: t by: c}) all: true r: (* s 2)})) -- [c s r]
+;; an all: select inside another select's from: runs as written
+(at (select {from: (select {from: t all: true d: (+ a b)}) desc: d take: 1}) 'd) -- [33]
+(cols (select {from: (select {from: t all: true d: (+ a b)}) a: a d: d})) -- [a d]
+
+;; refused
+(select {from: t all: 1}) !- type
+(select {from: t all: (== 1 1)}) !- type
+(select {all: true}) !- domain
+(select {from: t all: true all: true}) !- domain
+(select {from: [1 2 3] all: true}) !- type
+(select {from: t all: true d: a d: b}) !- domain
+(select {from: (table [a take] (list [1 2] [3 4])) all: true}) !- domain
+
+;; in update, all: is an output as before
+(at (update {from: t all: 5}) 'all) -- [5 5 5]
