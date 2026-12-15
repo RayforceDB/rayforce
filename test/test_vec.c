@@ -1953,6 +1953,116 @@ static test_result_t test_str_vec_set_paths(void) {
     PASS();
 }
 
+/* ---- str_vec_set on a slice view -------------------------------------- */
+
+/* A slice's header holds slice_parent/slice_offset where an owned STR
+ * vector holds str_pool, and ray_cow keeps a unique view's header: the set
+ * used to write the descriptor into the parent's payload and read the
+ * parent as a pool.  It now answers an owned copy with the replacement,
+ * the parent (and a shared view) untouched, the heap balanced. */
+#define SVS_P1 "pooled_value_number_one_xxxxxx"
+#define SVS_P3 "pooled_value_number_three_yyyy"
+#define SVS_NEW "new_pooled_replacement_string!!"
+
+static bool svs_eq(ray_t* v, int64_t i, const char* want) {
+    size_t l = 0;
+    const char* p = ray_str_vec_get(v, i, &l);
+    return p && l == strlen(want) && memcmp(p, want, l) == 0;
+}
+
+static ray_t* svs_parent(void) {
+    ray_t* v = ray_vec_new(RAY_STR, 4);
+    v = ray_str_vec_append(v, "a0", 2);
+    v = ray_str_vec_append(v, SVS_P1, strlen(SVS_P1));
+    v = ray_str_vec_append(v, "b2", 2);
+    v = ray_str_vec_append(v, SVS_P3, strlen(SVS_P3));
+    return v;
+}
+
+static bool svs_parent_intact(ray_t* p) {
+    return p->len == 4 && svs_eq(p, 0, "a0") && svs_eq(p, 1, SVS_P1) &&
+           svs_eq(p, 2, "b2") && svs_eq(p, 3, SVS_P3);
+}
+
+static test_result_t test_str_vec_set_slice(void) {
+    ray_heap_gc();
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    ray_t* p = svs_parent();
+    TEST_ASSERT_FALSE(RAY_IS_ERR(p));
+
+    /* unique view at a nonzero offset, nonempty pooled replacement */
+    ray_t* s = ray_vec_slice(p, 1, 3);                 /* [P1, b2, P3] */
+    TEST_ASSERT_FALSE(RAY_IS_ERR(s));
+    ray_t* r = ray_str_vec_set(s, 0, SVS_NEW, strlen(SVS_NEW));
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_FALSE(r->attrs & RAY_ATTR_SLICE);
+    TEST_ASSERT_EQ_I(r->len, 3);
+    TEST_ASSERT_TRUE(svs_eq(r, 0, SVS_NEW));
+    TEST_ASSERT_TRUE(svs_eq(r, 1, "b2"));
+    TEST_ASSERT_TRUE(svs_eq(r, 2, SVS_P3));
+    TEST_ASSERT_TRUE(svs_parent_intact(p));
+    ray_release(r);                                    /* the view was taken */
+
+    /* shared view, empty replacement: the other holder keeps its values */
+    s = ray_vec_slice(p, 1, 3);
+    ray_retain(s);
+    r = ray_str_vec_set(s, 1, "", 0);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_TRUE(r != s);
+    TEST_ASSERT_TRUE(svs_eq(r, 0, SVS_P1));
+    TEST_ASSERT_TRUE(svs_eq(r, 1, ""));
+    TEST_ASSERT_TRUE(svs_eq(r, 2, SVS_P3));
+    TEST_ASSERT_TRUE(r->attrs & RAY_ATTR_HAS_NULLS);
+    TEST_ASSERT_TRUE(s->attrs & RAY_ATTR_SLICE);
+    TEST_ASSERT_TRUE(svs_eq(s, 0, SVS_P1) && svs_eq(s, 1, "b2") && svs_eq(s, 2, SVS_P3));
+    TEST_ASSERT_TRUE(svs_parent_intact(p));
+    ray_release(r);
+
+    /* replacement read from the view's own pool: s aliases the parent */
+    size_t l = 0;
+    const char* alias = ray_str_vec_get(s, 2, &l);
+    r = ray_str_vec_set(s, 0, alias, l);              /* takes the second ref */
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_TRUE(svs_eq(r, 0, SVS_P3) && svs_eq(r, 1, "b2") && svs_eq(r, 2, SVS_P3));
+    ray_release(r);
+
+    /* failures leave the view the caller's, untouched */
+    s = ray_vec_slice(p, 2, 2);                        /* [b2, P3] */
+    ray_t* e = ray_str_vec_set(s, 2, "x", 1);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    TEST_ASSERT_STR_EQ(ray_err_code(e), "range");
+    ray_error_free(e);
+#ifdef DEBUG
+    for (int64_t n = 1; n <= 16; n++) {
+        ray_alloc_fail_set_for_test(n, 1);
+        r = ray_str_vec_set(s, 1, SVS_NEW, strlen(SVS_NEW));
+        bool fired = ray_alloc_fail_armed_for_test() == 0;
+        ray_alloc_fail_set_for_test(0, 0);
+        TEST_ASSERT_NOT_NULL(r);
+        if (RAY_IS_ERR(r)) {
+            TEST_ASSERT_STR_EQ(ray_err_code(r), "oom");
+            ray_error_free(r);
+            TEST_ASSERT_TRUE(s->attrs & RAY_ATTR_SLICE);
+            TEST_ASSERT_TRUE(svs_eq(s, 0, "b2") && svs_eq(s, 1, SVS_P3));
+            continue;
+        }
+        TEST_ASSERT_FALSE(fired);
+        s = r;                                         /* taken: s is now the copy */
+        break;
+    }
+    TEST_ASSERT_TRUE(svs_eq(s, 0, "b2") && svs_eq(s, 1, SVS_NEW));
+#endif
+    TEST_ASSERT_TRUE(svs_parent_intact(p));
+    ray_release(s);
+    ray_release(p);
+
+    ray_heap_gc();
+    ray_mem_trace_t tr;
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT_EQ_I(tr.net_bytes, 0);
+    PASS();
+}
+
 /* ---- str_vec_get/append: error and slice guards ------------------------ */
 
 static test_result_t test_str_vec_guards(void) {
@@ -4102,6 +4212,7 @@ const test_entry_t vec_entries[] = {
     { "vec/concat_text_empty", test_vec_concat_text_empty, vec_setup, vec_teardown },
     { "vec/str_append_pool_grow", test_str_vec_append_pool_grow, vec_setup, vec_teardown },
     { "vec/str_set_paths", test_str_vec_set_paths, vec_setup, vec_teardown },
+    { "vec/str_set_slice", test_str_vec_set_slice, vec_setup, vec_teardown },
     { "vec/str_guards", test_str_vec_guards, vec_setup, vec_teardown },
     { "vec/str_insert_at_paths", test_str_vec_insert_at_paths, vec_setup, vec_teardown },
     { "vec/str_insert_at_takes", test_str_vec_insert_at_takes, vec_setup, vec_teardown },
