@@ -4093,15 +4093,27 @@ static _Thread_local int32_t tl_exec_depth = 0;
  * elementwise subtrees paid O(node_count) per if — quadratic in the plan
  * (19.5 MB zeroed for a 1,316-node plan of three nested ifs).  This index
  * maps node id -> dense slot 0..n-1 for only the reachable nodes, so the
- * walk's scratch is O(subtree).  Open addressing, linear probing, load
- * kept <= 1/2; an empty slot has id == ix == RAY_OP_NONE.  info[] doubles
- * as the BFS worklist of the discovery pass and holds each node's
- * in-tree consumer count. */
+ * index and evaluation scratch are both O(reachable nodes).
+ *
+ * Two representations of the id -> slot map:
+ *  - sparse: open addressing, linear probing, load kept <= 1/2; an empty
+ *    slot has id == ix == RAY_OP_NONE.  Starts inline (no allocation).
+ *  - direct: a uint32_t per plan node (slot + 1, zero = absent).
+ * The map starts sparse and switches to direct when growing the hash
+ * table would clear at least as many bytes as the direct map. At that
+ * point nc <= 8 * n, so reserving nc uninitialized info entries still
+ * uses O(n) space.
+ *
+ * info[] doubles as the BFS worklist of the discovery pass and holds each
+ * node's in-tree consumer count and the slots of its elementwise
+ * children, so the evaluation walk never consults the map. */
 typedef struct { uint32_t id; uint32_t ix; } ew_slot_t;
-typedef struct { uint32_t id; uint32_t uses; } ew_info_t;
+typedef struct { uint32_t id; uint32_t uses; uint32_t kid[2]; } ew_info_t;
 enum { EW_INLINE_LG = 5, EW_INLINE_CAP = 16 };
 typedef struct {
-    ew_slot_t* slots; ray_t* slots_hdr; uint32_t lg;   /* 1 << lg slots */
+    ew_slot_t* slots; ray_t* slots_hdr; uint32_t lg;   /* sparse: 1 << lg slots */
+    uint32_t*  direct;                                 /* direct: nc entries, or NULL */
+    uint32_t   nc;                                     /* plan node count */
     ew_info_t* info;  ray_t* info_hdr;  uint32_t n, cap;
     /* Small walks (the usual one reaches a single node) stay in these;
      * a NULL hdr means the inline buffer is in use. */
@@ -4117,9 +4129,26 @@ static inline uint32_t ew_probe(const ew_index_t* x, uint32_t id) {
     return h;
 }
 
-/* Dense slot of node `id`, or RAY_OP_NONE when the walk never reached it. */
-static inline uint32_t ew_find(const ew_index_t* x, uint32_t id) {
-    return x->slots[ew_probe(x, id)].ix;
+/* Replace the hash table by the direct map of all nc plan nodes, and give
+ * info[] its final capacity (a walk reaches at most nc distinct nodes), so
+ * no later add grows anything.  info is not cleared: only [0, n) is read. */
+static bool ew_go_direct(ew_index_t* x) {
+    ray_t* hdr = NULL;
+    uint32_t* d = (uint32_t*)scratch_calloc(&hdr, (size_t)x->nc * sizeof(uint32_t));
+    if (!d) return false;
+    if (x->cap < x->nc) {
+        ray_t* ihdr = NULL;
+        ew_info_t* ni = (ew_info_t*)scratch_alloc(&ihdr, (size_t)x->nc * sizeof(ew_info_t));
+        if (!ni) { scratch_free(hdr); return false; }
+        memcpy(ni, x->info, (size_t)x->n * sizeof(ew_info_t));
+        if (x->info_hdr) scratch_free(x->info_hdr);
+        x->info = ni; x->info_hdr = ihdr; x->cap = x->nc;
+    }
+    for (uint32_t i = 0; i < x->n; i++) d[x->info[i].id] = i + 1;
+    if (x->slots_hdr) scratch_free(x->slots_hdr);
+    x->slots = NULL; x->lg = 0;
+    x->direct = d; x->slots_hdr = hdr;              /* slots_hdr owns either */
+    return true;
 }
 
 static bool ew_slots_alloc(ew_index_t* x, uint32_t lg) {
@@ -4136,8 +4165,8 @@ static bool ew_slots_alloc(ew_index_t* x, uint32_t lg) {
     return true;
 }
 
-static void ew_index_init(ew_index_t* x) {
-    x->slots_hdr = NULL; x->info_hdr = NULL;
+static void ew_index_init(ew_index_t* x, uint32_t nc) {
+    x->slots_hdr = NULL; x->info_hdr = NULL; x->direct = NULL; x->nc = nc;
     x->info = x->info0; x->cap = EW_INLINE_CAP; x->n = 0;
     (void)ew_slots_alloc(x, EW_INLINE_LG);        /* inline: cannot fail */
 }
@@ -4147,23 +4176,47 @@ static void ew_index_free(ew_index_t* x) {
     if (x->info_hdr)  scratch_free(x->info_hdr);
 }
 
-/* Append node `id` (not yet present); returns its slot or RAY_OP_NONE on oom. */
-static uint32_t ew_add(ew_index_t* x, uint32_t id) {
+/* Append node `id` (< nc, not yet present); returns its slot or
+ * RAY_OP_NONE on oom.  Out of line: the sparse map and any growth. */
+static uint32_t ew_add_slow(ew_index_t* x, uint32_t id) {
+    /* The info capacity is half the hash capacity. Switch before
+     * allocating either larger buffer if direct indexing is cheaper. */
     if (x->n == x->cap) {
-        if (x->cap > UINT32_MAX / 2) return RAY_OP_NONE;
-        ray_t* hdr = NULL;
-        ew_info_t* ni = (ew_info_t*)scratch_alloc(&hdr, (size_t)x->cap * 2 * sizeof(ew_info_t));
-        if (!ni) return RAY_OP_NONE;
-        memcpy(ni, x->info, (size_t)x->n * sizeof(ew_info_t));
-        if (x->info_hdr) scratch_free(x->info_hdr);
-        x->info = ni; x->info_hdr = hdr; x->cap *= 2;
+        size_t grown = (size_t)x->cap * 4 * sizeof(ew_slot_t);
+        if (grown >= (size_t)x->nc * sizeof(uint32_t)) {
+            if (!ew_go_direct(x)) return RAY_OP_NONE;
+        } else {
+            if (!ew_slots_alloc(x, x->lg + 1)) return RAY_OP_NONE;
+            ray_t* hdr = NULL;
+            size_t bytes = (size_t)x->cap * sizeof(ew_info_t);
+            ew_info_t* ni = (ew_info_t*)scratch_alloc(&hdr, bytes * 2);
+            if (!ni) return RAY_OP_NONE;
+            memcpy(ni, x->info, bytes);
+            if (x->info_hdr) scratch_free(x->info_hdr);
+            x->info = ni; x->info_hdr = hdr; x->cap *= 2;
+        }
     }
-    if (((size_t)x->n + 1) * 2 > ((size_t)1 << x->lg) && !ew_slots_alloc(x, x->lg + 1))
-        return RAY_OP_NONE;
     uint32_t ix = x->n++;
-    x->info[ix] = (ew_info_t){id, 0};
-    x->slots[ew_probe(x, id)] = (ew_slot_t){id, ix};
+    x->info[ix] = (ew_info_t){id, 0, {RAY_OP_NONE, RAY_OP_NONE}};
+    if (x->direct) x->direct[id] = ix + 1;
+    else           x->slots[ew_probe(x, id)] = (ew_slot_t){id, ix};
     return ix;
+}
+
+/* Slot of node `id` (< nc), adding it when the walk has not reached it
+ * yet; RAY_OP_NONE on oom.  The direct map, whose info[] never grows
+ * (ew_go_direct), takes the inline path: one load and two stores. */
+RAY_INLINE uint32_t ew_intern(ew_index_t* x, uint32_t id) {
+    if (x->direct) {
+        uint32_t ix = x->direct[id];
+        if (ix) return ix - 1;
+        ix = x->n++;
+        x->info[ix] = (ew_info_t){id, 0, {RAY_OP_NONE, RAY_OP_NONE}};
+        x->direct[id] = ix + 1;
+        return ix;
+    }
+    uint32_t ix = x->slots[ew_probe(x, id)].ix;
+    return ix != RAY_OP_NONE ? ix : ew_add_slow(x, id);
 }
 
 /* Iterative post-order evaluation of an elementwise subtree.
@@ -4195,42 +4248,59 @@ static ray_t* exec_elementwise_tree(ray_graph_t* g, ray_op_t* root) {
     ray_t** vals = NULL;
     uint32_t m = 0;
     ray_t* result = NULL;
-    ew_index_init(&x);
+    ew_index_init(&x, g->node_count);
 
     /* Discovery: index each reachable node and count its in-tree
      * consumers (parent edges from elementwise nodes, +1 for the root's
      * return reference) BEFORE evaluating anything.  Counting lazily
      * during the walk is wrong for diamond sharing: the first parent to
      * emit would see the shared child at 1 use, drop it to 0 and free
-     * the value while a later parent still needs it. */
-    if (ew_add(&x, root->id) == RAY_OP_NONE) { result = ray_error("oom", NULL); goto done; }
+     * the value while a later parent still needs it.  Each edge's child
+     * slot is kept in info[].kid so the walk below needs no lookups. */
+    if (root->id >= x.nc) { result = ray_error("nyi", "execute: a node of the expression is missing from the plan"); goto done; }
+    if (ew_intern(&x, root->id) == RAY_OP_NONE) { result = ray_error("oom", NULL); goto done; }
     x.info[0].uses = 1;
     for (uint32_t i = 0; i < x.n; i++) {
         ray_op_t* n = op_node(g, x.info[i].id);
         if (!n) { result = ray_error("nyi", "execute: a node of the expression is missing from the plan"); goto done; }
+        if (n->arity > 2) {
+            result = ray_error("nyi", "execute: invalid element-wise node arity");
+            goto done;
+        }
         for (int k = 0; k < n->arity; k++) {
-            ray_op_t* c = op_child(g, n, k);
-            if (c && op_is_elementwise(c->opcode)) {
-                uint32_t cix = ew_find(&x, c->id);
-                if (cix == RAY_OP_NONE && (cix = ew_add(&x, c->id)) == RAY_OP_NONE) {
+            uint32_t id = n->in_id[k];
+            if (id == RAY_OP_NONE) continue;
+            if (id >= x.nc) {
+                result = ray_error("nyi", "execute: a node of the expression is missing from the plan");
+                goto done;
+            }
+            if (op_is_elementwise(g->nodes[id].opcode)) {
+                uint32_t cix = ew_intern(&x, id);
+                if (cix == RAY_OP_NONE) {
                     result = ray_error("oom", NULL);
                     goto done;
                 }
                 x.info[cix].uses++;               /* one per edge */
+                x.info[i].kid[k] = cix;           /* after ew_intern: info may move */
             }
         }
     }
 
-    /* One carve for the slot-indexed maps plus the walk stack.  Stack
-     * bound: one discover push per edge (≤ 2·m) + one emit push per
-     * node (≤ m).  The byte-wide state map goes last so every wider
-     * field stays naturally aligned. */
+    /* All child slots are cached. Retire the index before allocating
+     * evaluation scratch, including on the direct path. */
+    scratch_free(x.slots_hdr);
+    x.slots_hdr = NULL;
+
+    /* Start with one entry. Each first visit pops one and pushes at
+     * most three (emit and two children). Other visits only pop. */
     m = x.n;
     size_t vals_sz = (size_t)m * sizeof(ray_t*);
-    size_t stk_sz  = ((size_t)3 * m + 2) * sizeof(ew_ent_t);
-    char* mem = (char*)scratch_calloc(&hdr, vals_sz + stk_sz + (size_t)m);
+    size_t stk_sz  = ((size_t)2 * m + 1) * sizeof(ew_ent_t);
+    char* mem = (char*)scratch_alloc(&hdr, vals_sz + stk_sz + (size_t)m);
     if (!mem) { m = 0; result = ray_error("oom", NULL); goto done; }
-    vals = (ray_t**)mem;
+    vals = (ray_t**)mem;                          /* the stack needs no clearing */
+    memset(mem, 0, vals_sz);
+    memset(mem + vals_sz + stk_sz, 0, (size_t)m);
     ew_ent_t* stk   = (ew_ent_t*)(mem + vals_sz);
     uint8_t*  state = (uint8_t*)(mem + vals_sz + stk_sz);
 
@@ -4277,27 +4347,22 @@ static ray_t* exec_elementwise_tree(ray_graph_t* g, ray_op_t* root) {
             }
 
             stk[sp++] = (ew_ent_t){e.ix, 1};
-            for (int k = 0; k < n->arity; k++) {
-                ray_op_t* c = op_child(g, n, k);
-                if (c && op_is_elementwise(c->opcode)) {
-                    uint32_t cix = ew_find(&x, c->id);
-                    if (cix == RAY_OP_NONE) { result = ray_error("nyi", "execute: a node of the expression is missing from the plan"); goto done; }
-                    stk[sp++] = (ew_ent_t){cix, 0};
-                }
-                /* non-elementwise children evaluate at emit time */
+            /* Unused and boundary inputs both have the sentinel slot. */
+            for (int k = 0; k < 2; k++) {
+                uint32_t child = x.info[e.ix].kid[k];
+                if (child != RAY_OP_NONE) stk[sp++] = (ew_ent_t){child, 0};
             }
         } else {                                  /* emit */
             ray_t*   in[2]    = {NULL, NULL};
             bool     owned[2] = {false, false};   /* boundary refs to release */
             uint32_t cix[2]   = {RAY_OP_NONE, RAY_OP_NONE};
             for (int k = 0; k < n->arity; k++) {
-                ray_op_t* c = op_child(g, n, k);
-                if (c && op_is_elementwise(c->opcode)) {
-                    cix[k] = ew_find(&x, c->id);
-                    in[k] = cix[k] == RAY_OP_NONE ? NULL : vals[cix[k]];
+                cix[k] = x.info[e.ix].kid[k];
+                if (cix[k] != RAY_OP_NONE) {
+                    in[k] = vals[cix[k]];
                     if (!in[k]) { result = ray_error("nyi", "execute: an input of an element-wise node has no value"); goto emit_fail; }
                 } else {
-                    in[k] = exec_node(g, c);      /* may recurse; depth-guarded */
+                    in[k] = exec_node(g, op_child(g, n, k));
                     owned[k] = true;
                     if (!in[k] || RAY_IS_ERR(in[k])) {
                         result = in[k];
