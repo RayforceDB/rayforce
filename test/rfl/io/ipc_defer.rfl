@@ -57,7 +57,10 @@
 (dfr_file "/tmp/rftest_defer/o1b") -- 0
 (read "/tmp/rftest_defer/o1") -- "42"
 (read "/tmp/rftest_defer/o1b") -- "3"
-(read "/tmp/rftest_defer/o1.tr") -- "shm"
+;; A local connection moves to shared memory on Linux only; elsewhere
+;; (macOS) it stays on TCP.  Same check as dfx_linux in ipc_defer_regress.rfl.
+(set dfr_linux (== 0 (.sys.exec "test \"$(uname -s)\" = Linux")))
+(read "/tmp/rftest_defer/o1.tr") -- (if dfr_linux "shm" "tcp")
 (dfr_until 0) -- 0
 
 ;; ── the same over TCP, the connection that does not move to shared memory ─
