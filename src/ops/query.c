@@ -26654,14 +26654,15 @@ static __attribute__((noinline, cold)) ray_t* select_if_one_whole(ray_t* expr, r
 /* Is `e` an `if` one of whose arms, or an arm of an `if` in an arm, is a
  * whole-column projection (is_whole_column_projection)?  Read before any
  * condition, so an `if` with no such arm runs none of them twice. */
-static bool if_has_whole_arm(ray_t* e, ray_t* tbl, int depth) {
+static bool if_has_whole_arm(ray_t* e, ray_t* tbl, bool vec, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 3 || depth > 32) return false;
     ray_t** es = (ray_t**)ray_data(e);
     const void* f = walk_head_form(es[0]);
     if (!f || !ray_is_cond_fn(f) || query_head_col_hides(tbl, es[0]->i64)) return false;
     for (int64_t j = 2; j <= e->len; j += 2) {
         ray_t* a = es[j < e->len ? j : e->len - 1];
-        if (a && a->type == RAY_LIST && (is_whole_column_projection(a, tbl) || if_has_whole_arm(a, tbl, depth + 1)))
+        if (a && ((vec && ray_is_vec(a)) ||
+                  (a->type == RAY_LIST && (is_whole_column_projection(a, tbl) || if_has_whole_arm(a, tbl, vec, depth + 1)))))
             return true;
         if (j >= e->len) break;
     }
@@ -26714,8 +26715,8 @@ static ray_t* query_output_as_written(int64_t kid) {
  * condition that reads a row, raises or is no atom, an `if` that takes no
  * arm.  The conditions run here; having no effect, reading them once more
  * changes nothing. */
-static __attribute__((noinline, cold)) ray_t* if_taken_arm(ray_t* expr, ray_t* written, int64_t kid, ray_t* tbl) {
-    if (!if_has_whole_arm(expr, tbl, 0)) return NULL;
+static __attribute__((noinline, cold)) ray_t* if_taken_arm(ray_t* expr, ray_t* written, int64_t kid, ray_t* tbl, bool vec) {
+    if (!if_has_whole_arm(expr, tbl, vec, 0)) return NULL;
     ray_t* text = query_output_as_written(kid);
     if (!text) text = written;
     if (!text || !query_expr_effect_free(text)) return NULL;
@@ -26759,7 +26760,7 @@ static ray_t* if_arms_in_call(ray_t* e, ray_t* written, int64_t kid, ray_t* tbl,
     ray_t** es = (ray_t**)ray_data(e);
     const void* form = walk_head_form(es[0]);
     if (form && ray_is_cond_fn(form) && !query_head_col_hides(tbl, es[0]->i64)) {
-        ray_t* arm = if_taken_arm(e, written, kid, tbl);
+        ray_t* arm = if_taken_arm(e, written, kid, tbl, false);
         /* the arm taken is the collection: another arm is read by row as
          * before, over no rows too (#2198) */
         if (!arm || !is_whole_column_projection(arm, tbl)) { ray_retain(e); return e; }
@@ -26804,7 +26805,7 @@ static bool if_has_arm_in_call(ray_t* e, ray_t* tbl, int depth) {
         query_head_col_hides(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return false;
     ray_t* f = ray_env_get_head(h->i64);
     if (!f || RAY_IS_ERR(f) || f->type < RAY_UNARY || f->type > RAY_VARY) return false;
-    if (depth > 0 && ray_is_cond_fn((const void*)(uintptr_t)f->i64)) return if_has_whole_arm(e, tbl, 0);
+    if (depth > 0 && ray_is_cond_fn((const void*)(uintptr_t)f->i64)) return if_has_whole_arm(e, tbl, false, 0);
     if (f->attrs & RAY_FN_SPECIAL_FORM) return false;
     for (int64_t i = 1; i < e->len; i++)
         if (if_has_arm_in_call(es[i], tbl, depth + 1)) return true;
@@ -53823,11 +53824,14 @@ static bool if_twin_elementwise(ray_t* e, ray_t* tbl, bool cols, int depth) {
     return true;
 }
 
-/* An arm read elementwise, or a call that reads no row, (til 4).  One that
- * reads a column whole, (reverse i), keeps the helper's route, which runs
- * it over the column where the written if may read it row by row. */
+/* An arm read elementwise, a literal vector, [7 8], or a call that reads no
+ * row, (til 4).  One that reads a column whole, (reverse i), keeps the
+ * helper's route, which runs it over the column where the written if may
+ * read it row by row. */
 static bool if_twin_arm(ray_t* a, ray_t* tbl) {
     return if_twin_elementwise(a, tbl, true, 0) ||
+           /* the whole vector, as the if written in the query gives it */
+           (a && ray_is_vec(a)) ||
            /* one value of the column, (at c 2) (#2250) */
            (expr_reads_group_whole(a, tbl) && expr_one_value(a, tbl, 0)) ||
            (a && a->type == RAY_LIST && !(a->attrs & ATTR_QUOTED) && a->len > 0 &&
@@ -54124,13 +54128,15 @@ static bool if_twin_keep_scalar(ray_t* e, ray_t** taken, ray_t* tbl, ray_t** err
  * is found first and only it is looked at: one that reads a column, holds
  * no aggregate and is fit to write in is written, so an arm not taken is
  * never evaluated, by the look or by the written select (#2335).  A
- * scalar needs the if's aggregate conditions to keep its shape (#2342). */
+ * scalar needs the if's aggregate conditions to keep its shape (#2342).
+ * A literal vector taken, [7 8], is written alone: the if written in the
+ * query gives that whole vector too. */
 static ray_t* if_twin_form(ray_t* x, ray_t* dict, ray_t* tbl, int64_t kid, unsigned plan, ray_t** err) {
     if (if_twin_lazy_arm(x, tbl, false, 0)) {
         ray_t* t = if_twin_taken(x, dict, tbl, kid, plan, false, err);
         bool fit = t && !*err && !if_twin_agg_fn(t, tbl, true, 0, err) && !*err;
         bool col = fit && !expr_reads_no_column(t, tbl) && !select_fallback_has_agg(t);
-        if (col || (fit && if_twin_keep_scalar(x, &t, tbl, err))) {
+        if (col || (fit && ray_is_vec(t)) || (fit && if_twin_keep_scalar(x, &t, tbl, err))) {
             ray_release(x);
             return t;
         }
@@ -64939,6 +64945,9 @@ by_dict_done:
                                 if (r2) ray_error_free(r2);
                             }
                         }
+                        /* a helper was written in place: its literal vector arm
+                         * is read whole below, as the if in the query (#2335) */
+                        bool via_helper = expanded != expr && query_expr_has_helper(expr);
                         expr = expanded;
                         ray_t* eval_tbl = scope.table;
                         /* A helper may expose a collection concat that must
@@ -64957,9 +64966,10 @@ by_dict_done:
                                  * is such a projection: that arm (#2522).
                                  * Only on this keyless route: a select with
                                  * by: reads its outputs per group elsewhere
-                                 * and never reaches here */
-                                ray_t* arm = !whole_verb && expr->type == RAY_LIST ? if_taken_arm(expr, dict_elems[i + 1], kid, eval_tbl) : NULL;
-                                if (arm && is_whole_column_projection(arm, eval_tbl)) { expr = arm; whole_verb = 1; }
+                                 * and never reaches here.  A literal vector arm of a
+                                 * helper written in place too (#2335) */
+                                ray_t* arm = !whole_verb && expr->type == RAY_LIST ? if_taken_arm(expr, dict_elems[i + 1], kid, eval_tbl, via_helper) : NULL;
+                                if (arm && ((via_helper && ray_is_vec(arm)) || is_whole_column_projection(arm, eval_tbl))) { expr = arm; whole_verb = 1; }
                             }
                             /* a collection made of operands that read no row,
                              * (except [7 7 3] [7 1]): once, as the direct call
