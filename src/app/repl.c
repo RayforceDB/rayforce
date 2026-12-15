@@ -1003,6 +1003,8 @@ static void eval_and_print(ray_term_t* term, const char* input,
     ray_term_clear_interrupt();
     ray_eval_clear_interrupt();
     ray_query_mem_begin();
+    ray_query_time_save_t qtsave;
+    ray_query_time_begin(&qtsave, true);
     if (term) ray_term_eval_begin(term);
 
     ray_t* nfo = ray_nfo_create(RAY_NFO_REPL_NAME, strlen(RAY_NFO_REPL_NAME), input, strlen(input));
@@ -1038,6 +1040,7 @@ static void eval_and_print(ray_term_t* term, const char* input,
         result = ray_lazy_materialize(result);
         if (profiling) ray_profile_tick("materialize");
     }
+    result = ray_query_time_end(&qtsave, result);
     result = ray_query_mem_result(result);
 
     if (term) ray_term_eval_end(term);
@@ -1046,7 +1049,7 @@ static void eval_and_print(ray_term_t* term, const char* input,
         ray_profile_span_end("top-level");
     }
 
-    ray_qlog_end(&qc, input, strlen(input), result);
+    ray_qlog_end(&qc, input, strlen(input), result, NULL);
 
     /* An interrupted statement still ends here: whatever it built before the
      * ^C is free now and goes back at the boundary below like any other. */

@@ -2908,6 +2908,12 @@ ray_t* exec_concat(ray_graph_t* g, ray_op_t* op);
 ray_t* exec_str_find(ray_graph_t* g, ray_op_t* op);
 
 /* ── exec.c ── */
+/* Save one filter's selection before compaction or reranking consumes it.
+ * The caller owns the returned reference. NULL means no selection. */
+struct ray_filter_capture {
+    ray_op_t* filter;
+    ray_t* selection;
+};
 ray_t* materialize_mapcommon(ray_t* mc);
 ray_t* materialize_mapcommon_head(ray_t* mc, int64_t n);
 ray_t* materialize_mapcommon_filter(ray_t* mc, ray_t* pred, int64_t pass_count);

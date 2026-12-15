@@ -313,6 +313,25 @@ int       ray_ipc_request_kind(void);
  * (.time.sleep) checks it: nobody is left to receive the answer.  An async
  * message has no answer to wait for, so its sender leaving changes nothing. */
 bool      ray_ipc_request_peer_gone(void);
+/* Receive timing (#2810, .ipc.rxtime): off by default.  On, an inbound
+ * plain-TCP connection is read with kernel receive stamps (Linux only) and
+ * each request's arrival is the kernel's receive time of its final byte.
+ * ray_ipc_rxtime_set answers the setting now in force (false where it is
+ * not built).  ray_ipc_request_arrived: the arrival of the request being
+ * served on this thread (RAY_TIMESTAMP units), 0 when unknown or none is;
+ * a nested request's is its own, the outer one's comes back after it. */
+bool      ray_ipc_rxtime_on(void);
+bool      ray_ipc_rxtime_set(bool on);
+int64_t   ray_ipc_request_arrived(void);
+/* Debug builds: make every timed read on the server report no stamp, a
+ * truncated control message, or a stamp an hour ahead (a clock that
+ * stepped back). */
+#define RAY_IPC_RXTIME_FAULT_NONE_SENT 1
+#define RAY_IPC_RXTIME_FAULT_TRUNC     2
+#define RAY_IPC_RXTIME_FAULT_FUTURE    3
+#ifdef DEBUG
+void     ray_ipc_rxtime_fault_for_test(int fault);
+#endif
 /* As ray_ipc_send, bounded: timeout_ms > 0 caps the whole round trip.
  * On expiry the connection is closed (on.close fires) and an `io` error
  * is returned; timeout_ms <= 0 waits indefinitely, like ray_ipc_send. */

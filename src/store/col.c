@@ -814,7 +814,10 @@ static ray_t* col_read_rec(const uint8_t** pp, size_t* remaining) {
             ray_release(col);  /* table_add_col retains */
             if (!tbl || RAY_IS_ERR(tbl)) return tbl;
         }
+        /* Same rule as serde, splay load and `table`: names distinct and
+         * not empty (#2607). */
         ray_t* shape_err = ray_table_validate_rectangular(tbl, "col load table");
+        if (!shape_err) shape_err = ray_table_names_check(tbl, "col load table");
         if (shape_err) {
             ray_release(tbl);
             return shape_err;

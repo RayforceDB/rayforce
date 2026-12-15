@@ -1,0 +1,61 @@
+;; @requires: posix  (servers are started through a POSIX shell via .sys.exec)
+;; #1962: when an `.ipc.on.async` hook raises an error, the server drops it
+;; (an async request has no reply), but the query log's status keeps its
+;; kind, as for a request with no hook.  The answers on the wire, the hook's
+;; arity and the log's columns are as before.  Fixtures use the
+;; rf_test_qlr1962 prefix.
+(.sys.exec "rm -rf rf_test_qlr1962; mkdir -p rf_test_qlr1962") -- 0
+(write "rf_test_qlr1962/boot.rfl" "(set .ipc.on.async (fn [p] (eval (parse p))))\n")
+
+;; ── restricted, no hook: the status as it always was ─────────────────
+(.sys.exec "test/serve.sh --listen rf_test_qlr1962/a -U pw -Q 1") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "rf_test_qlr1962/a/port")) ":u:pw"))))
+;; the stats query is logged under the seq it answers; the rows after it
+(set s0 (+ 1 (at (.ipc.send h "(.sys.querylog.stats)") 'next)))
+(.ipc.send h "(+ 1 2)") -- 3
+(.ipc.send h "(set x 1)") !- access
+(.ipc.post h "(set y 2)")
+(.ipc.post h "(+ 1 1)")
+(.ipc.send h "(+ 1 'a)") !- type
+(.ipc.send h "(+ 2 2)") -- 4
+(set Q (.ipc.send h (format "(.sys.querylog %)" s0)))
+(at Q 'status) -- ['ok 'access 'access 'ok 'type 'ok]
+(key Q) -- ['seq 'time 'duration-ms 'result-rows 'memory-kib 'workers 'parallelism 'status 'query]
+(.ipc.close h)
+
+;; ── restricted, with an async hook that evaluates the request ───────
+(.sys.exec "test/serve.sh --listen rf_test_qlr1962/b -U pw -Q 1 rf_test_qlr1962/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "rf_test_qlr1962/b/port")) ":u:pw"))))
+(set s0 (+ 1 (at (.ipc.send h "(.sys.querylog.stats)") 'next)))
+;; the hook's refused request: the error is dropped, its kind is logged
+(.ipc.post h "(set y 2)")
+(.ipc.post h "(+ 1 1)")
+;; a dropped error of another kind keeps its own kind
+(.ipc.post h "(+ 1 'a)")
+;; sync requests do not go through the async hook and answer as before
+(.ipc.send h "(set x 1)") !- access
+(.ipc.send h "(+ 2 2)") -- 4
+(set Q (.ipc.send h (format "(.sys.querylog %)" s0)))
+(at Q 'status) -- ['access 'ok 'type 'access 'ok]
+(at Q 'query) -- (list "(set y 2)" "(+ 1 1)" "(+ 1 'a)" "(set x 1)" "(+ 2 2)")
+;; a dropped error's row counts no result rows
+(at (at Q 'result-rows) 0) -- 0
+(key Q) -- ['seq 'time 'duration-ms 'result-rows 'memory-kib 'workers 'parallelism 'status 'query]
+;; the connection still works after the dropped errors
+(.ipc.send h "(+ 3 3)") -- 6
+(.ipc.close h)
+
+;; ── unrestricted, with the hook: it still runs the request ──────────
+(.sys.exec "test/serve.sh --listen rf_test_qlr1962/c -Q 1 rf_test_qlr1962/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (trim (read "rf_test_qlr1962/c/port")))))
+(set s0 (+ 1 (at (.ipc.send h "(.sys.querylog.stats)") 'next)))
+(.ipc.post h "(set z 3)")
+(.ipc.post h "(+ 1 'a)")
+(.ipc.send h "z") -- 3
+(at (.ipc.send h (format "(.sys.querylog %)" s0)) 'status) -- ['ok 'type 'ok]
+(.ipc.close h)
+
+(.sys.exec "test/serve.sh --stop rf_test_qlr1962/a") -- 0
+(.sys.exec "test/serve.sh --stop rf_test_qlr1962/b") -- 0
+(.sys.exec "test/serve.sh --stop rf_test_qlr1962/c") -- 0
+(.sys.exec "rm -rf rf_test_qlr1962; true") -- 0

@@ -19,7 +19,7 @@ Use `ray_table_col` / `ray_table_col_idx` to obtain an owned `RAY_ERROR` on a fa
 
 Every value is a reference-counted `ray_t`. `include/rayforce.h` states, next to each function, who releases what; where a function's comment says nothing, these rules hold:
 
-- **Arguments are borrowed.** The function neither keeps nor releases the caller's reference. A function that stores the value (a list item, a table column, an environment binding) takes a reference of its own, so the caller still releases its own. An argument marked *consumes* is taken: the caller does not use or release it afterwards. The growing writes take theirs on success only, and leave it untouched on failure: `ray_vec_append`, `ray_vec_append_raw`, `ray_vec_set`, `ray_vec_insert_at`, `ray_str_vec_append`, `ray_str_vec_set`, `ray_str_vec_insert_at`, `ray_str_vec_compact`, `ray_list_append`, `ray_list_set` and `ray_list_insert_at`. Release their answer, not the input, and keep the input until the answer is checked.
+- **Arguments are borrowed.** The function neither keeps nor releases the caller's reference. A function that stores the value (a list item, a table column, an environment binding) takes a reference of its own, so the caller still releases its own. An argument marked *consumes* is taken: the caller does not use or release it afterwards. The growing writes take theirs on success only, and leave it untouched on failure: `ray_vec_append`, `ray_vec_append_raw`, `ray_vec_reserve`, `ray_vec_set`, `ray_vec_insert_at`, `ray_str_vec_append`, `ray_str_vec_set`, `ray_str_vec_insert_at`, `ray_str_vec_compact`, `ray_list_append`, `ray_list_set` and `ray_list_insert_at`. Release their answer, not the input, and keep the input until the answer is checked.
 - **Results are owned.** The caller holds one reference and ends it with `ray_release`. A result marked *borrowed* points into a value the caller already holds, or into process state. It is not released, and it is valid while what it points into lives and is not changed; `ray_retain` keeps it longer. Each such comment says what it points into.
 - **Errors are owned and freed with `ray_error_free`.** `ray_release` is a no-op on an error. `RAY_OOM_OBJ`, the error made when there is no memory for one, needs no freeing, and `ray_error_free` ignores it. Given an error where they expect a value, the writes and the functions that answer an owned value built from their argument (`ray_vec_slice`, `ray_vec_concat`, the inserts, `ray_table_add_col`, `ray_dict_new`, `ray_dict_upsert`, `ray_dict_remove`) answer that same error, not a copy: free it once. The getters (`ray_vec_get`, `ray_list_get`, `ray_table_col`, `ray_table_get_col`, `ray_table_schema`, `ray_dict_keys`, `ray_dict_vals`, `ray_dict_get`) answer `NULL`. In every case the caller still frees its own error once. Three treat it otherwise, as their comments say:
     - `ray_table_validate_rectangular` answers a new error with the input's code, so both are freed;
@@ -191,6 +191,28 @@ On Linux the heap also locks the anonymous memory it maps under the watermark ag
 ray_heap_set_anon_watermark(INT64_C(6) << 30);   /* as -m 6G */
 ```
 
+### ray_query_time_set_limit / ray_query_time_limit
+
+The per-request time limit the engine's `--query-time MS` sets, for a program that embeds the library and serves requests with `ray_poll_run`. It is the longest one request may evaluate, in milliseconds; 0, the default, is no limit, and a negative value is 0.
+
+```c
+void    ray_query_time_set_limit(int64_t ms);   /* 0: no limit */
+int64_t ray_query_time_limit(void);             /* the limit in force */
+```
+
+- **What is limited:** a REPL line, or an IPC message, sync or async, a string or an expression. The startup script, timers, `ray_eval_str` and requests written to the journal are not limited (a journaled request is run to its end on replay, as with `--query-mem`).
+- **What is measured:** the monotonic time from when the request starts evaluating, not from when it arrived. Time spent queued behind other requests is not counted; a client that wants an end-to-end bound has `.ipc.send`'s timeout.
+- **How it stops:** at the next cancel checkpoint past the deadline, on the pool's workers too, as a cancel stops it. A sync send the request is waiting in forwards a cancel to its server, as for a client's cancel, and waits for that server's answer. The request answers a `limit` error, `query time N ms exceeds --query-time M ms`, where N is how long it had run when it was stopped. A client's own cancel still answers `cancel`.
+- **Not a rollback:** what the request had bound stays bound. A request that passed its deadline but met no checkpoint after it runs to its end, keeps its writes and still answers `limit`.
+- **Nested requests:** a request served while another waits in a sync send gets a fresh budget. The outer request's deadline keeps running meanwhile and is restored when the inner one returns; if it passed meanwhile, the outer request stops at its first checkpoint back.
+- **When it applies:** the limit belongs to the process. Set it from the evaluating thread (for example before `ray_poll_run`, or from a native function) at any time; it applies from the next request.
+- **Cost:** with no limit, no checkpoint reads a clock. With a limit, each request reads the clock when it starts, interpreter checkpoints (a compiled call, a loop's jump back) read it every 64th time, and row-block and worker checkpoints read it each time. On a loop of 3 million interpreted calls, nearly all checkpoints, this measured up to about 4% slower than with no limit; parallel row work measured the same ([#2505](https://github.com/RayforceDB/rayforce/issues/2505)).
+
+```c
+ray_query_time_set_limit(2000);   /* as --query-time 2000 */
+ray_poll_run(poll);
+```
+
 ### ray_cow
 
 For a valid non-arena heap value, reuses a sole-owner header (`rc == 1`); otherwise copies its allocation and returns a header with `rc = 1`. A successful copy consumes one input reference; other owners retain the original. If allocation fails, the input reference remains owned by the caller. Arena headers retain their existing special lifetime policy.
@@ -359,6 +381,51 @@ ray_t* ray_vec_insert_at(ray_t* vec, int64_t idx, const void* elem);
 ```
 
 These are growing writes too: a successful operation, on a slice or a whole vector, consumes one input reference, and on a failure the caller still owns the original input. Keep its pointer until success, and free a returned owned error with `ray_error_free`. Raw append of zero elements remains an identity/no-op and permits a NULL source. `ray_vec_append_raw` copies the cells verbatim, and a null sentinel among them (`0Nl` for I64, NaN for F64 and so on) is a null from then on: the vector's null flag is raised when one is copied in, as `ray_vec_from_raw` does, so the caller need not raise it. The scan this needs costs about 1.4 instructions per 8-byte cell.
+
+### ray_vec_reserve
+
+Makes room in the payload block for `additional` more cells past the length of a fixed-width vector, so that appends totalling that many cells (`ray_vec_append`, `ray_vec_append_raw`) write into that block and do not regrow the cells. That is the whole promise: what else an append allocates, such as extending an attached hash index over the new rows, it still allocates. `ray_vec_new(type, capacity)` sets the capacity only at creation; this sets it later, for a caller that appends a count it knows in batches (a stream decoded in chunks, a binding's iterator with a size hint) and would otherwise pay a regrowth, and hold the old and the new block, at each doubling.
+
+```c
+ray_t* ray_vec_reserve(ray_t* vec, int64_t additional);
+
+/* Appends n cells from src to v in batches of 256 after one reserve.
+ * Takes v on every answer: an owned vector, or an owned error that the
+ * caller frees with ray_error_free. */
+static ray_t* append_batches(ray_t* v, const int64_t* src, int64_t n) {
+    ray_t* nv = ray_vec_reserve(v, n);
+    if (RAY_IS_ERR(nv)) { ray_release(v); return nv; }   /* failure: v is still ours */
+    v = nv;                                              /* success: v was taken, use the answer */
+    for (int64_t i = 0; i < n; i += 256) {
+        int64_t k = n - i < 256 ? n - i : 256;
+        nv = ray_vec_append_raw(v, src + i, k);          /* the cells do not regrow */
+        if (RAY_IS_ERR(nv)) { ray_release(v); return nv; }   /* still checked, as any append */
+        v = nv;
+    }
+    return v;
+}
+```
+
+Every answer replaces the input, including the answer to the reserve. Do not keep the pointer you passed in after a successful call: the answer may be a different block. Do not write `v = ray_vec_append_raw(v, ...)` without the check either. On a failure that loses `v`, which is still the caller's. For that form, use `ray_vec_append_raw_take`.
+
+What the reserve does to the input, by kind of vector:
+
+- **Held alone:** the answer is the same vector, or a grown block. The pointer may change.
+- **Shared** (another holder has a reference, `rc > 1`): the answer is a copy. Your reference to the input is taken, and the other holders keep the original, unchanged. This also happens when `additional` is 0. A reserve is never a way to grow a vector for another holder.
+- **Slice** (`ray_vec_slice`): the answer is a new heap vector that holds only the visible cells. The parent and other views are unchanged. The answer keeps the slice's null flag (the parent's flag counts as well), its symbol width and domain, and the slice's own sorted flag. A slice carries no index.
+- **Sorted:** the sorted flag is internal, with no public setter or test. The reserve keeps it, but the first append after it clears it, as any append does. A slice made by `ray_vec_slice` does not inherit its parent's sorted flag, so reserving that slice gives a vector without it.
+- **File-mapped:** the answer is a heap copy.
+
+Only the cells are guaranteed space. Appends totalling `additional` cells, through `ray_vec_append` or `ray_vec_append_raw`, write into the answer's payload block without reallocating it. Nothing else is guaranteed:
+
+- the reserve can give more room than asked, never less;
+- a hash index attached to the vector still allocates as appends extend it, and any other index is dropped by the first append;
+- a later write that copies (because the vector became shared again, or because it is a slice) allocates as usual;
+- `ray_vec_set`, `ray_vec_insert_at` and the `STR` writes are outside the promise.
+
+A growing write, with the contract of `ray_vec_append_raw`: on success it takes the caller's vector and answers it, its copy when it was shared, a vector of its own when it was a slice, or a grown block. On a failure it answers an owned error and the vector is untouched and still the caller's. Only the capacity changes: the length, the cells, an attached index and the attributes (the null flag, the sorted flag, a symbol vector's width and domain) stay. The answer is the caller's own, unshared, vector also when `additional` is 0. Growth follows the append rule, so it may reserve more than asked and a reserve before each batch stays amortized. A file-mapped vector is copied to the heap (held alone, the mapping is released; shared, the other holders keep it). An index that rides a column file's mapping, on the mapped vector or borrowed by a heap copy of it, is never carried over by reference and never dropped: the answer gets its own copy, of whatever kind it is (hash, sort, bloom, zone, chunk zone, part), also when `additional` is 0. That copy is an allocation, and when it fails the reserve answers `oom` with the input untouched and still indexed.
+
+Errors: `type` for a non-vector or a `STR` vector (its slots are fixed-width but its strings are not; appends go through `ray_str_vec_append`), `range` for a negative `additional`, `oom` when the size does not fit or the memory is not there.
 
 ### ray_vec_set
 

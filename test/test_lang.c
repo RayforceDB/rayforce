@@ -2255,6 +2255,69 @@ static test_result_t test_builtin_by_own_object(void) {
     PASS();
 }
 
+/* println reached through another name, its own name then bound to
+ * something else, is still println (#2611, #2585): the query judges the
+ * builtin by the name the core registered it under, not by a global that
+ * holds it now.  A grouped key printing through the alias prints each row
+ * once, as println written directly does, and over no rows prints
+ * nothing.  stdout is read through an anonymous file; println is bound
+ * back before anything is checked. */
+static void alias_print_run(const char* q, char* out, size_t cap, bool* err) {
+    *err = true; out[0] = '\0';
+    FILE* f = tmpfile();
+    if (!f) return;
+    fflush(stdout);
+    int saved = dup(STDOUT_FILENO);
+    if (saved < 0 || dup2(fileno(f), STDOUT_FILENO) < 0) {
+        if (saved >= 0) close(saved);
+        fclose(f);
+        return;
+    }
+    ray_t* r = ray_eval_str(q);
+    fflush(stdout);
+    dup2(saved, STDOUT_FILENO);
+    close(saved);
+    *err = !r || RAY_IS_ERR(r);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    rewind(f);
+    size_t n = fread(out, 1, cap - 1, f);
+    out[n] = '\0';
+    fclose(f);
+}
+static test_result_t test_impure_builtin_by_alias(void) {
+    int64_t pl = ray_sym_intern("println", 7);
+    ray_t* core = ray_env_get(pl);
+    TEST_ASSERT_TRUE(core && core->type >= RAY_UNARY && core->type <= RAY_VARY);
+    ray_retain(core);
+    static const char* const qs[] = {
+        "(select {from: t by: (println x) c: (count x)})",
+        "(select {from: t where: (> x 100) by: (println x) c: (count x)})",
+        "(select {from: t by: (p x) c: (count x)})",
+        "(select {from: t where: (> x 100) by: (p x) c: (count x)})",
+    };
+    char out[4][256];
+    bool err[4], setup_err = false;
+    ray_t* r = ray_eval_str("(do (set t (table [x] (list [4 5 6]))) (set p println) 0)");
+    setup_err |= !r || RAY_IS_ERR(r);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    for (int i = 0; i < 2; i++) alias_print_run(qs[i], out[i], sizeof out[i], &err[i]);
+    r = ray_eval_str("(set println (fn [x] x))");
+    setup_err |= !r || RAY_IS_ERR(r);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    for (int i = 2; i < 4; i++) alias_print_run(qs[i], out[i], sizeof out[i], &err[i]);
+    /* restore println before any check can return */
+    bool restored = ray_env_set(pl, core) == RAY_OK && ray_env_get(pl) == core;
+    ray_release(core);
+    TEST_ASSERT_TRUE(restored);
+    TEST_ASSERT_FALSE(setup_err);
+    for (int i = 0; i < 4; i++) TEST_ASSERT_FMT(!err[i], "query %d raised", i);
+    TEST_ASSERT_STR_EQ(out[0], "4\n5\n6\n");
+    TEST_ASSERT_STR_EQ(out[1], "");
+    TEST_ASSERT_STR_EQ(out[2], "4\n5\n6\n");
+    TEST_ASSERT_STR_EQ(out[3], "");
+    PASS();
+}
+
 /* A native the core did not make takes its arguments whole on every route
  * of a select (#2586), as the direct call and update give them: the
  * column once without by:, each group's rows under by:, the rows a where:
@@ -11490,6 +11553,225 @@ static test_result_t test_eval_interrupt_returns_cancel(void) {
     PASS();
 }
 
+/* --- --query-time (#2505): the request deadline ---
+ * Deterministic: each test that wants a deadline passed sets a 1 ms limit
+ * and spins on the monotonic clock past it before any checkpoint looks, so
+ * no outcome depends on how fast the evaluation runs.  Each ends with the
+ * limit back at 0 and no deadline armed. */
+
+/* Whatever a test left behind on a failure: no limit, no deadline armed,
+ * no cancel pending. */
+static void qt_teardown(void) {
+    ray_query_time_set_limit(0);
+    ray_cancel_state_reset_for_test();
+    ray_clear_interrupt();
+    lang_teardown();
+}
+
+/* Spin until `ms` milliseconds of the monotonic clock have gone by. */
+static void qt_spin_ms(int64_t ms) {
+    int64_t until = ray_time_now_ns() + ms * 1000000;
+    while (ray_time_now_ns() < until) { }
+}
+/* A non-error result to hand to ray_query_time_end. */
+static ray_t* qt_ok(void) { return ray_eval_str("(+ 1 2)"); }
+
+/* No limit (the default): begin and end pass the result through, nothing
+ * reads as interrupted however long the request runs, and a negative
+ * limit is no limit. */
+static test_result_t test_query_time_disabled(void) {
+    TEST_ASSERT_EQ_I(ray_query_time_limit(), 0);
+    ray_query_time_set_limit(-5);
+    TEST_ASSERT_EQ_I(ray_query_time_limit(), 0);
+    ray_query_time_save_t s;
+    ray_query_time_begin(&s, true);
+    qt_spin_ms(3);
+    TEST_ASSERT_FALSE(ray_interrupted());
+    TEST_ASSERT_FALSE(ray_query_time_expired());
+    ray_t* r = ray_query_time_end(&s, qt_ok());
+    TEST_ASSERT_FMT(r && !RAY_IS_ERR(r) && r->i64 == 3, "the result was not passed through");
+    ray_release(r);
+    PASS();
+}
+
+/* Past the deadline a checkpoint stops the request, the end answers limit
+ * naming the time run and the limit, and nothing is left armed: the next
+ * request starts with a fresh budget, and one under it answers. */
+static test_result_t test_query_time_expiry(void) {
+    ray_query_time_set_limit(1);
+    ray_query_time_save_t s;
+    ray_query_time_begin(&s, true);
+    qt_spin_ms(3);
+    TEST_ASSERT_TRUE(ray_interrupted());
+    ray_t* c = ray_eval_str("(+ 1 2)");             /* the eval's checkpoint */
+    TEST_ASSERT_FMT(c && RAY_IS_ERR(c), "evaluated past the deadline");
+    TEST_ASSERT_STR_EQ(ray_err_code(c), "cancel");
+    ray_t* r = ray_query_time_end(&s, c);           /* frees the cancel */
+    TEST_ASSERT_FMT(r && RAY_IS_ERR(r), "no limit error");
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "limit");
+    const char* m = ray_err_msg(r);
+    TEST_ASSERT_FMT(m && strstr(m, "exceeds --query-time 1 ms") && strstr(m, "query time "),
+                    "message: %s", m ? m : "(none)");
+    ray_error_free(r);
+    TEST_ASSERT_FALSE(ray_interrupted());
+    /* the next request: a fresh budget, and a result under it is kept */
+    ray_query_time_set_limit(60000);
+    ray_query_time_begin(&s, true);
+    TEST_ASSERT_FALSE(ray_interrupted());
+    r = ray_query_time_end(&s, qt_ok());
+    TEST_ASSERT_FMT(r && !RAY_IS_ERR(r) && r->i64 == 3, "a request under its limit was refused");
+    ray_release(r);
+    ray_query_time_set_limit(0);
+    PASS();
+}
+
+/* A request that found its deadline past and finished anyway (no
+ * checkpoint after it) is refused all the same: its value is released and
+ * limit answered. */
+static test_result_t test_query_time_result_refused(void) {
+    ray_query_time_set_limit(1);
+    ray_query_time_save_t s;
+    ray_query_time_begin(&s, true);
+    qt_spin_ms(3);
+    TEST_ASSERT_TRUE(ray_query_time_expired());
+    ray_t* r = ray_query_time_end(&s, ray_i64(7));
+    TEST_ASSERT_FMT(r && RAY_IS_ERR(r), "the value was kept");
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "limit");
+    ray_error_free(r);
+    ray_query_time_set_limit(0);
+    PASS();
+}
+
+/* A journaled request (limited false) gets no budget with a limit set. */
+static test_result_t test_query_time_unlimited_request(void) {
+    ray_query_time_set_limit(1);
+    ray_query_time_save_t s;
+    ray_query_time_begin(&s, false);
+    qt_spin_ms(3);
+    TEST_ASSERT_FALSE(ray_interrupted());
+    ray_t* r = ray_query_time_end(&s, qt_ok());
+    TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "an unlimited request was refused");
+    ray_release(r);
+    ray_query_time_set_limit(0);
+    PASS();
+}
+
+/* Nested requests (one served while another waits in a sync send).  The
+ * inner one gets a fresh budget and is not stopped by the outer one's
+ * deadline passing meanwhile; when it ends, the outer one's deadline comes
+ * back, absolute, and stops it at its first checkpoint back.  The same
+ * when the outer one had found its deadline past before the inner began,
+ * and for an inner request with no budget (journaled). */
+static test_result_t test_query_time_nested(void) {
+    for (int found = 0; found < 2; found++) {
+        for (int inner_limited = 0; inner_limited < 2; inner_limited++) {
+            ray_query_time_set_limit(1);
+            ray_query_time_save_t outer, inner;
+            ray_query_time_begin(&outer, true);
+            qt_spin_ms(3);
+            if (found) TEST_ASSERT_TRUE(ray_interrupted());
+            ray_query_time_set_limit(60000);
+            ray_query_time_begin(&inner, inner_limited);
+            TEST_ASSERT_FMT(!ray_interrupted(), "the outer deadline stopped the inner request");
+            ray_t* ir = ray_query_time_end(&inner, qt_ok());
+            TEST_ASSERT_FMT(ir && !RAY_IS_ERR(ir), "the inner request was refused");
+            ray_release(ir);
+            TEST_ASSERT_FMT(ray_interrupted(), "the outer deadline was lost (found %d)", found);
+            ray_t* r = ray_query_time_end(&outer, qt_ok());
+            TEST_ASSERT_FMT(r && RAY_IS_ERR(r), "the outer request answered past its deadline");
+            TEST_ASSERT_STR_EQ(ray_err_code(r), "limit");
+            const char* m = ray_err_msg(r);
+            TEST_ASSERT_FMT(m && strstr(m, "--query-time 1 ms"), "outer limit lost: %s", m ? m : "");
+            ray_error_free(r);
+            TEST_ASSERT_FALSE(ray_interrupted());
+        }
+    }
+    /* An inner request past its own deadline answers limit and leaves the
+     * outer one, still under its own, running. */
+    ray_query_time_set_limit(60000);
+    ray_query_time_save_t outer, inner;
+    ray_query_time_begin(&outer, true);
+    ray_query_time_set_limit(1);
+    ray_query_time_begin(&inner, true);
+    qt_spin_ms(3);
+    TEST_ASSERT_TRUE(ray_interrupted());
+    ray_t* ir = ray_query_time_end(&inner, qt_ok());
+    TEST_ASSERT_FMT(ir && RAY_IS_ERR(ir), "the inner request answered past its deadline");
+    TEST_ASSERT_STR_EQ(ray_err_code(ir), "limit");
+    ray_error_free(ir);
+    TEST_ASSERT_FMT(!ray_interrupted(), "the inner deadline stopped the outer request");
+    ray_t* r = ray_query_time_end(&outer, qt_ok());
+    TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "the outer request was refused");
+    ray_release(r);
+    ray_query_time_set_limit(0);
+    PASS();
+}
+
+/* The deadline and the other cancels keep apart: clearing a process cancel
+ * leaves a passed deadline in force, and a process cancel during a
+ * request under its deadline is a cancel, cleared as before, not a limit. */
+static test_result_t test_query_time_with_cancels(void) {
+    ray_query_time_set_limit(60000);
+    ray_query_time_save_t s;
+    ray_query_time_begin(&s, true);
+    ray_request_interrupt();
+    TEST_ASSERT_TRUE(ray_interrupted());
+    ray_clear_interrupt();
+    TEST_ASSERT_FALSE(ray_interrupted());
+    ray_t* r = ray_query_time_end(&s, qt_ok());
+    TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "a cleared cancel became a limit");
+    ray_release(r);
+
+    ray_query_time_set_limit(1);
+    ray_query_time_begin(&s, true);
+    qt_spin_ms(3);
+    TEST_ASSERT_TRUE(ray_interrupted());
+    ray_clear_interrupt();
+    TEST_ASSERT_FMT(ray_interrupted(), "clearing the process cancel cleared the deadline");
+    r = ray_query_time_end(&s, qt_ok());
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "limit");
+    ray_error_free(r);
+    TEST_ASSERT_FALSE(ray_interrupted());
+    ray_query_time_set_limit(0);
+    PASS();
+}
+
+/* A limit too large to add to the clock saturates rather than wraps. */
+static test_result_t test_query_time_huge_limit(void) {
+    ray_query_time_set_limit(INT64_MAX);
+    ray_query_time_save_t s;
+    ray_query_time_begin(&s, true);
+    TEST_ASSERT_FALSE(ray_interrupted());
+    TEST_ASSERT_FALSE(ray_query_time_expired());
+    ray_t* r = ray_query_time_end(&s, qt_ok());
+    TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "refused under a saturated deadline");
+    ray_release(r);
+    ray_query_time_set_limit(0);
+    PASS();
+}
+
+/* A parallel query past the deadline stops as at a cancel, the workers
+ * included, and the pool's cancel flag is reset at the end: the next
+ * request's parallel query answers in full. */
+static test_result_t test_query_time_pool(void) {
+    ray_query_time_set_limit(1);
+    ray_query_time_save_t s;
+    ray_query_time_begin(&s, true);
+    qt_spin_ms(3);
+    ray_t* c = ray_eval_str("(sum (til 5000000))");
+    TEST_ASSERT_FMT(c && RAY_IS_ERR(c), "a parallel query answered past the deadline");
+    ray_t* r = ray_query_time_end(&s, c);
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "limit");
+    ray_error_free(r);
+    ray_query_time_set_limit(0);
+    ray_query_time_begin(&s, true);
+    r = ray_query_time_end(&s, ray_eval_str("(sum (til 5000000))"));
+    TEST_ASSERT_FMT(r && !RAY_IS_ERR(r) && r->i64 == 12499997500000LL,
+                    "the pool stayed cancelled after the request");
+    ray_release(r);
+    PASS();
+}
+
 /* --- NFO get/set --- */
 static test_result_t test_eval_nfo_getset(void) {
     ray_t* old_nfo = ray_eval_get_nfo();
@@ -18452,6 +18734,33 @@ static test_result_t test_col_private_sym_cell(void) {
     PASS();
 }
 
+/* Even a let of the same value changes the binding's origin. */
+static test_result_t test_query_let_origin(void) {
+    TEST_ASSERT_EQ_I(ray_env_push_query_scope(), RAY_OK);
+    ray_t* v = ray_i64(7);
+    int64_t keys[130];
+    for (int i = 0; i < 130; ++i) {
+        char key[24];
+        int n = snprintf(key, sizeof key, "origin%d", i);
+        keys[i] = ray_sym_intern(key, n);
+        TEST_ASSERT_EQ_I(ray_env_set_query_local(keys[i], v), RAY_OK);
+        if (i % 2) TEST_ASSERT_EQ_I(ray_env_let_local_rows(keys[i], v, 1), RAY_OK);
+    }
+    bool ok = true;
+    /* Removal shifts the first overflow binding into the inline mask. */
+    TEST_ASSERT_EQ_I(ray_env_set_local(keys[0], NULL), RAY_OK);
+    ok &= !ray_env_query_let(keys[0]);
+    for (int i = 1; i < 130; ++i) {
+        ok &= ray_env_query_let(keys[i]) == (i % 2 != 0);
+        TEST_ASSERT_EQ_I(ray_env_set_query_local(keys[i], v), RAY_OK);
+        ok &= !ray_env_query_let(keys[i]);
+    }
+    ray_env_pop_scope();
+    ray_release(v);
+    TEST_ASSERT_TRUE(ok);
+    PASS();
+}
+
 /* A closure made while a query binds a private column captures every
  * other local but not that one. */
 static test_result_t test_capture_skips_private(void) {
@@ -19437,6 +19746,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/map_whole_vector", test_map_whole_vector, lang_setup, lang_teardown },
     { "lang/eval/pmap", test_eval_pmap, lang_setup, lang_teardown },
     { "lang/eval/builtin_by_own_object", test_builtin_by_own_object, lang_setup, lang_teardown },
+    { "lang/eval/impure_builtin_by_alias", test_impure_builtin_by_alias, lang_setup, lang_teardown },
     { "lang/eval/native_takes_whole", test_native_takes_whole, lang_setup, lang_teardown },
     { "lang/eval/pmap_parallel", test_pmap_parallel, lang_setup, lang_teardown },
     { "lang/eval/pmap_embedder_fn", test_pmap_embedder_fn, lang_setup, lang_teardown },
@@ -19668,6 +19978,14 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/interrupt_flag", test_eval_interrupt_flag, lang_setup, lang_teardown },
     { "lang/eval/clear_interrupt", test_eval_clear_interrupt, lang_setup, lang_teardown },
     { "lang/eval/interrupt_cancel", test_eval_interrupt_returns_cancel, lang_setup, lang_teardown },
+    { "lang/eval/query_time_disabled", test_query_time_disabled, lang_setup, qt_teardown },
+    { "lang/eval/query_time_expiry", test_query_time_expiry, lang_setup, qt_teardown },
+    { "lang/eval/query_time_result_refused", test_query_time_result_refused, lang_setup, qt_teardown },
+    { "lang/eval/query_time_unlimited_request", test_query_time_unlimited_request, lang_setup, qt_teardown },
+    { "lang/eval/query_time_nested", test_query_time_nested, lang_setup, qt_teardown },
+    { "lang/eval/query_time_with_cancels", test_query_time_with_cancels, lang_setup, qt_teardown },
+    { "lang/eval/query_time_huge_limit", test_query_time_huge_limit, lang_setup, qt_teardown },
+    { "lang/eval/query_time_pool", test_query_time_pool, lang_setup, qt_teardown },
     { "lang/eval/nfo_getset", test_eval_nfo_getset, lang_setup, lang_teardown },
     { "lang/eval/restricted_set_get", test_eval_restricted_set_get, lang_setup, lang_teardown },
     { "lang/eval/try_handler_error", test_eval_try_handler_error, lang_setup, lang_teardown },
@@ -19931,6 +20249,7 @@ const test_entry_t lang_entries[] = {
     { "lang/sym_private_range", test_sym_private_range, lang_setup, lang_teardown },
     { "lang/serde_private_schema_id", test_serde_private_schema_id, lang_setup, lang_teardown },
     { "lang/col_private_sym_cell", test_col_private_sym_cell, lang_setup, lang_teardown },
+    { "lang/query_let_origin", test_query_let_origin, lang_setup, lang_teardown },
     { "lang/capture_skips_private", test_capture_skips_private, lang_setup, lang_teardown },
     { "lang/row_arg_any_position", test_row_arg_any_position, lang_setup, lang_teardown },
 #ifdef DEBUG

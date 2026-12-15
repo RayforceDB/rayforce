@@ -257,6 +257,7 @@ static ray_t* cow_full_str(void) {
 typedef ray_t* (*cow_op_t)(ray_t*);
 static ray_t* op_vec_append(ray_t* v)     { int64_t x = 99; return ray_vec_append(v, &x); }
 static ray_t* op_vec_append_raw(ray_t* v) { int64_t x[3] = {7, 8, 9}; return ray_vec_append_raw(v, x, 3); }
+static ray_t* op_vec_reserve(ray_t* v)    { return ray_vec_reserve(v, 1000); }
 static ray_t* op_vec_insert_at(ray_t* v)  { int64_t x = 99; return ray_vec_insert_at(v, 1, &x); }
 static ray_t* op_str_append(ray_t* v)     { return ray_str_vec_append(v, "another long string here", 24); }
 static ray_t* op_str_set(ray_t* v)        { return ray_str_vec_set(v, 0, "a replacement longer than inline", 32); }
@@ -302,6 +303,7 @@ static test_result_t test_cow_failed_write_keeps_input(void) {
     struct { const char* name; ray_t* (*make)(void); cow_op_t op; } cases[] = {
         { "ray_vec_append",      cow_full_i64,  op_vec_append },
         { "ray_vec_append_raw",  cow_full_i64,  op_vec_append_raw },
+        { "ray_vec_reserve",     cow_full_i64,  op_vec_reserve },
         { "ray_vec_insert_at",   cow_full_i64,  op_vec_insert_at },
         { "ray_str_vec_append",  cow_full_str,  op_str_append },
         { "ray_str_vec_set",     cow_full_str,  op_str_set },
@@ -1095,8 +1097,9 @@ static test_result_t test_cow_insert_undo_frees_delta(void) {
 }
 
 /* A helper whose if a select may write in place (#2203), with a function
- * under an aggregate (#2328): a failed allocation anywhere answers the answer or `oom` and keeps
- * nothing. */
+ * under an aggregate (#2328), or an aggregate of what reads no column in
+ * an arm (#2335): a failed allocation anywhere answers the answer or `oom`
+ * and keeps nothing. */
 static test_result_t test_cow_if_twin_fail(void) {
     static const char* const setup[] = {
         "(set Tw (table [x] (list [11 23 32 45])))",
@@ -1104,7 +1107,8 @@ static test_result_t test_cow_if_twin_fail(void) {
         "(set fw (list + neg))",
         "(set w3 (fn [x] (if (== 1 (count (at fw 0))) x 0)))",
         "(set w4 (fn [x] (if (> (max x) 3) (+ x 1) (count gw))))",
-        "(w3 [1 2])", "(w4 [1 2])",
+        "(set w5 (fn [x] (if (> (max x) 3) x (sum (til 64)))))",
+        "(w3 [1 2])", "(w4 [1 2])", "(w5 [1 2])",
     };
     for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
         ray_t* r = ray_eval_str(setup[i]);
@@ -1114,10 +1118,12 @@ static test_result_t test_cow_if_twin_fail(void) {
     static const char* const qs[] = {
         "(select {r: (w3 x) from: Tw})",
         "(select {r: (w4 x) from: Tw})",
+        "(select {r: (w5 x) from: Tw})",
+        "(select {r: (w5 x) from: Tw where: (> x 20)})",
     };
     int bad = 0;
     for (size_t i = 0; i < sizeof qs / sizeof *qs; i++) if (take_sweep_one(qs[i], false) <= 0) bad++;
-    ray_t* z = ray_eval_str("(do (set Tw 0) (set gw 0) (set fw 0) (set w3 0) (set w4 0))");
+    ray_t* z = ray_eval_str("(do (set Tw 0) (set gw 0) (set fw 0) (set w3 0) (set w4 0) (set w5 0))");
     if (z && !RAY_IS_ERR(z)) ray_release(z);
     TEST_ASSERT_FMT(bad == 0, "%d queries answered other than the answer or oom keeping nothing", bad);
     PASS();

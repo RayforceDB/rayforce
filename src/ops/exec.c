@@ -4654,6 +4654,12 @@ ray_t* exec_node(ray_graph_t* g, ray_op_t* op) {
     if (row_filter) tl_filter_depth++;
     ray_t* _prof_result = exec_node_inner(g, op);
     tl_exec_depth--;
+    if (row_filter && RAY_UNLIKELY(g->filter_capture) && g->filter_capture->filter == op &&
+        _prof_result == g->table && g->selection) {
+        ray_retain(g->selection);
+        g->filter_capture->selection = g->selection;
+        g->filter_capture = NULL;
+    }
     /* The outermost filter of a chain has the final selection: the
      * select's columns held back for it can be requested now. */
     if (row_filter && --tl_filter_depth == 0 && _prof_result && !RAY_IS_ERR(_prof_result))

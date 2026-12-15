@@ -1110,12 +1110,13 @@ static test_result_t test_ipc_poll_based_listen(void) {
  * call. */
 #if !defined(RAY_OS_WINDOWS)
 #define NEEDS_CLIENT_PROCESS()
-static const char* client_run(bool restricted, const char* body) {
+/* client_run on listeners the caller opened on the runtime's poll: `body`
+ * runs after (set P ...), (set P1 ...) .. one per listener, and the
+ * listeners are closed after. */
+static const char* client_run_on(const int64_t* ids, int n, const char* body) {
     static char text[4096];
     ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
-    ray_poll_set_restricted(poll, restricted);
-    int64_t id = ray_ipc_listen(poll, 0);
-    if (id < 0) return NULL;
+    for (int i = 0; i < n; i++) if (ids[i] < 0) return NULL;
     char base[1024], path[1024], cmd[1024];
     TEST_PATHF(base, "%s", ray_test_tmp("/tmp/ipc_client"));
     TEST_PATHF(path, "%s.done", base);
@@ -1123,7 +1124,13 @@ static const char* client_run(bool restricted, const char* body) {
     TEST_PATHF(path, "%s.rfl", base);
     FILE* f = fopen(path, "w");
     if (!f) return NULL;
-    fprintf(f, "(set P \"127.0.0.1:%u\")\n%s\n", (unsigned)get_listen_port((ray_sock_t)ray_poll_get(poll, id)->fd), body);
+    for (int i = 0; i < n; i++) {
+        char name[16] = "P";
+        if (i) snprintf(name, sizeof name, "P%d", i);
+        fprintf(f, "(set %s \"127.0.0.1:%u\")\n", name,
+                (unsigned)get_listen_port((ray_sock_t)ray_poll_get(poll, ids[i])->fd));
+    }
+    fprintf(f, "%s\n", body);
     fclose(f);
     TEST_PATHF(cmd, "(./rayforce %s.rfl </dev/null >%s.out 2>&1; touch %s.done) &", base, base, base);
     if (system(cmd) != 0) return NULL;
@@ -1131,7 +1138,7 @@ static const char* client_run(bool restricted, const char* body) {
     for (int i = 0; i < 3000 && access(path, F_OK) != 0; i++) ray_poll_run_for(poll, 10);
     bool done = access(path, F_OK) == 0;
     ray_poll_run_for(poll, 0);
-    ray_poll_deregister(poll, id);
+    for (int i = 0; i < n; i++) ray_poll_deregister(poll, ids[i]);
     remove(path);
     TEST_PATHF(path, "%s.out", base);
     f = fopen(path, "r");
@@ -1142,8 +1149,15 @@ static const char* client_run(bool restricted, const char* body) {
     remove(path);
     return done ? text : NULL;
 }
+static const char* client_run(bool restricted, const char* body) {
+    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    ray_poll_set_restricted(poll, restricted);
+    int64_t id = ray_ipc_listen(poll, 0);
+    return client_run_on(&id, 1, body);
+}
 #else
 #define NEEDS_CLIENT_PROCESS() SKIP("starts its client through a POSIX shell")
+static const char* client_run_on(const int64_t* ids, int n, const char* body) { (void)ids; (void)n; (void)body; return NULL; }
 static const char* client_run(bool restricted, const char* body) { (void)restricted; (void)body; return NULL; }
 #endif
 
@@ -1197,6 +1211,45 @@ static test_result_t test_ipc_poll_public_restricted(void) {
     PASS();
 }
 
+
+/* ---- test_ipc_listener_role -------------------------------------------- */
+/*
+ * #2601: one poll serving a read-only listener and a read-write one, each
+ * with its own password.  A write through the read-only listener is refused,
+ * the same write through the other runs, and the poll's own role (what its
+ * outbound connections take) stays as it was.  Disposable passwords only.
+ */
+static test_result_t test_ipc_listener_role(void) {
+    NEEDS_CLIENT_PROCESS();
+    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    TEST_ASSERT_NOT_NULL(poll);
+    int64_t ids[2] = { ray_ipc_listen_at(poll, "127.0.0.1", 0), ray_ipc_listen_at(poll, "127.0.0.1", 0) };
+    TEST_ASSERT(ids[0] >= 0 && ids[1] >= 0, "two listeners");
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, ids[0], "fixture-reader", true), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, ids[1], "fixture-writer", false), RAY_OK);
+    const char* out = client_run_on(ids, 2,
+        "(set r (.ipc.open (concat P \":u:fixture-reader\") 10000))\n"
+        "(set w (.ipc.open (concat P1 \":u:fixture-writer\") 10000))\n"
+        "(println (format \"%\" (try (.ipc.send r \"(+ 3 4)\" 10000) (fn [e] e))))\n"
+        "(println (format \"%\" (try (.ipc.send r \"(set __rf2601_ro 1)\" 10000) (fn [e] e))))\n"
+        "(println (format \"%\" (try (.ipc.send w \"(set __rf2601_rw 2)\" 10000) (fn [e] e))))\n"
+        "(println (format \"%\" (try (.ipc.open (concat P \":u:fixture-writer\") 10000) (fn [e] e))))\n");
+    TEST_ASSERT_NOT_NULL(out);
+    const char* l2 = strchr(out, '\n');
+    const char* l3 = l2 ? strchr(l2 + 1, '\n') : NULL;
+    const char* l4 = l3 ? strchr(l3 + 1, '\n') : NULL;
+    if (!l4) fprintf(stderr, "  client printed: %s\n", out);
+    TEST_ASSERT_NOT_NULL(l4);
+    TEST_ASSERT(strncmp(out, "7\n", 2) == 0, "the reader reads");
+    TEST_ASSERT(strncmp(l2 + 1, "{code:access ", 13) == 0, "the reader's write is refused");
+    TEST_ASSERT(strncmp(l3 + 1, "2\n", 2) == 0, "the writer writes");
+    TEST_ASSERT(strncmp(l4 + 1, "{code:", 6) == 0, "the writer's password does not open the reader's port");
+    TEST_ASSERT_NULL(ray_env_get_global(ray_sym_intern("__rf2601_ro", 11)));
+    ray_t* rw = ray_env_get_global(ray_sym_intern("__rf2601_rw", 11));
+    TEST_ASSERT(rw && rw->type == -RAY_I64 && rw->i64 == 2, "the write landed");
+    TEST_ASSERT_FALSE(ray_poll_auth_restricted(poll));
+    PASS();
+}
 /* ---- test_ipc_restricted_trusted_verb ---------------------------------- */
 /*
  * #787: a -U server whose read verb asks a peer for its half.  The verb is
@@ -1480,6 +1533,187 @@ static test_result_t test_ipc_poll_auth_reject(void) {
 }
 
 static int wire_recv_exact(ray_sock_t s, void* buf, size_t n);
+
+/* ---- per-listener password and role (#2601) ----------------------------- */
+
+static uint16_t listener_port_of(ray_poll_t* poll, int64_t id) {
+    int p = ray_poll_listener_port(poll, id);
+    return p > 0 ? (uint16_t)p : 0;
+}
+
+/* The public calls alone: a listener's own setting, the poll's as the
+ * fallback, and every id that is not a listener failing closed. */
+static test_result_t test_ipc_listener_auth_api(void) {
+    ray_poll_t* poll = ray_poll_create();
+    TEST_ASSERT_NOT_NULL(poll);
+    ray_poll_auth_set(poll, "fixture-poll", false);
+    int64_t ro = ray_ipc_listen_at(poll, "127.0.0.1", 0);
+    int64_t rw = ray_ipc_listen_at(poll, "127.0.0.1", 0);
+    int64_t plain = ray_ipc_listen_at(poll, "127.0.0.1", 0);
+    TEST_ASSERT(ro >= 0 && rw >= 0 && plain >= 0, "three listeners");
+
+    /* Nothing of their own yet: the poll's, as before. */
+    TEST_ASSERT_TRUE(ray_poll_listener_auth_required(poll, ro));
+    TEST_ASSERT_FALSE(ray_poll_listener_restricted(poll, ro));
+    TEST_ASSERT_TRUE(ray_poll_listener_auth_check(poll, ro, (const uint8_t*)"u:fixture-poll", 14));
+
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, ro, "fixture-ro", true), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, rw, "fixture-rw", false), RAY_OK);
+    TEST_ASSERT_TRUE(ray_poll_listener_restricted(poll, ro));
+    TEST_ASSERT_FALSE(ray_poll_listener_restricted(poll, rw));
+    TEST_ASSERT_TRUE(ray_poll_listener_auth_check(poll, ro, (const uint8_t*)"u:fixture-ro", 12));
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(poll, ro, (const uint8_t*)"u:fixture-rw", 12));
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(poll, ro, (const uint8_t*)"u:fixture-poll", 14));
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(poll, ro, (const uint8_t*)"u:fixture-r", 11));
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(poll, ro, NULL, 0));
+    TEST_ASSERT_TRUE(ray_poll_listener_auth_check(poll, rw, (const uint8_t*)"fixture-rw", 10));
+    /* The third keeps the poll's; the poll's own calls are unchanged. */
+    TEST_ASSERT_TRUE(ray_poll_listener_auth_check(poll, plain, (const uint8_t*)"u:fixture-poll", 14));
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(poll, plain, (const uint8_t*)"u:fixture-ro", 12));
+    TEST_ASSERT_TRUE(ray_poll_auth_check(poll, (const uint8_t*)"u:fixture-poll", 14));
+    TEST_ASSERT_FALSE(ray_poll_auth_restricted(poll));
+
+    /* A NULL password: no login on that listener, whatever the poll's. */
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, rw, NULL, true), RAY_OK);
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_required(poll, rw));
+    TEST_ASSERT_TRUE(ray_poll_listener_auth_check(poll, rw, NULL, 0));
+    TEST_ASSERT_TRUE(ray_poll_listener_restricted(poll, rw));
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, rw, "", false), RAY_OK);
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_required(poll, rw));
+
+    /* One past the bound is set and matches nothing (fails closed). */
+    char longpw[RAY_POLL_PASSWORD_MAX + 2];
+    memset(longpw, 'k', sizeof longpw - 1);
+    longpw[sizeof longpw - 1] = '\0';
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, rw, longpw, false), RAY_ERR_LIMIT);
+    TEST_ASSERT_TRUE(ray_poll_listener_auth_required(poll, rw));
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(poll, rw, (const uint8_t*)longpw, RAY_POLL_PASSWORD_MAX));
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(poll, rw, (const uint8_t*)"u:", 2));
+
+    /* Not a listener: a connection, nothing, a NULL poll.  Refused and
+     * failing closed. */
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, 99999, "x", false), RAY_ERR_DOMAIN);
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, -1, "x", false), RAY_ERR_DOMAIN);
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(NULL, ro, "x", false), RAY_ERR_DOMAIN);
+    TEST_ASSERT_TRUE(ray_poll_listener_auth_required(poll, 99999));
+    TEST_ASSERT_TRUE(ray_poll_listener_restricted(poll, 99999));
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(poll, 99999, (const uint8_t*)"u:fixture-poll", 14));
+    TEST_ASSERT_TRUE(ray_poll_listener_auth_required(NULL, ro));
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(NULL, ro, (const uint8_t*)"u:x", 3));
+    TEST_ASSERT_TRUE(ray_poll_listener_restricted(NULL, ro));
+
+    /* Closed: the setting goes with it, and a listener that takes the id
+     * again starts with the poll's. */
+    ray_poll_listener_close(poll, ro);
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(poll, ro, (const uint8_t*)"u:fixture-ro", 12));
+    TEST_ASSERT_TRUE(ray_poll_listener_restricted(poll, ro));
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, ro, "x", false), RAY_ERR_DOMAIN);
+    int64_t again = ray_ipc_listen_at(poll, "127.0.0.1", 0);
+    TEST_ASSERT_EQ_I(again, ro);
+    TEST_ASSERT_FALSE(ray_poll_listener_restricted(poll, again));
+    TEST_ASSERT_FALSE(ray_poll_listener_auth_check(poll, again, (const uint8_t*)"u:fixture-ro", 12));
+    TEST_ASSERT_TRUE(ray_poll_listener_auth_check(poll, again, (const uint8_t*)"u:fixture-poll", 14));
+
+    /* Destroyed with settings in place: wiped and freed (ASan sees a leak). */
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, again, "fixture-again", true), RAY_OK);
+    ray_poll_destroy(poll);
+    PASS();
+}
+
+/* Over the wire: each listener asks for its own password, and one with
+ * none of its own asks for the poll's. */
+static test_result_t test_ipc_listener_auth_wire(void) {
+    ray_poll_t* poll = ray_poll_create();
+    TEST_ASSERT_NOT_NULL(poll);
+    ray_poll_auth_set(poll, "fixture-poll", false);
+    int64_t ro = ray_ipc_listen_at(poll, "127.0.0.1", 0);
+    int64_t rw = ray_ipc_listen_at(poll, "127.0.0.1", 0);
+    int64_t plain = ray_ipc_listen_at(poll, "127.0.0.1", 0);
+    TEST_ASSERT(ro >= 0 && rw >= 0 && plain >= 0, "three listeners");
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, ro, "fixture-ro", true), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, rw, NULL, false), RAY_OK);
+    uint16_t pro = listener_port_of(poll, ro), prw = listener_port_of(poll, rw),
+             ppl = listener_port_of(poll, plain);
+    TEST_ASSERT(pro && prw && ppl, "ports");
+
+    ray_vm_t* srv_vm = make_server_vm();
+    TEST_ASSERT_NOT_NULL(srv_vm);
+    poll_thread_ctx_t pctx = { .poll = poll, .vm = srv_vm, .running = 1 };
+    ray_thread_t tid;
+    ray_thread_create(&tid, (void(*)(void*))poll_server_thread_fn, &pctx);
+    sleep_ms(20);
+
+    int64_t h_ro      = ray_ipc_connect("127.0.0.1", pro, "u", "fixture-ro", 0);
+    int64_t h_ro_poll = ray_ipc_connect("127.0.0.1", pro, "u", "fixture-poll", 0);
+    int64_t h_ro_none = ray_ipc_connect("127.0.0.1", pro, NULL, NULL, 0);
+    int64_t h_rw      = ray_ipc_connect("127.0.0.1", prw, NULL, NULL, 0);
+    int64_t h_pl      = ray_ipc_connect("127.0.0.1", ppl, "u", "fixture-poll", 0);
+    int64_t h_pl_ro   = ray_ipc_connect("127.0.0.1", ppl, "u", "fixture-ro", 0);
+    if (h_ro >= 0) ray_ipc_close(h_ro);
+    if (h_rw >= 0) ray_ipc_close(h_rw);
+    if (h_pl >= 0) ray_ipc_close(h_pl);
+
+    poll_stop(poll, ppl);
+    ray_thread_join(tid);
+    ray_poll_destroy(poll);
+    ray_sys_free(srv_vm);
+
+    TEST_ASSERT(h_ro >= 0, "the read-only listener takes its own password");
+    TEST_ASSERT_EQ_I(h_ro_poll, RAY_IPC_ERR_AUTH_FAILED);
+    TEST_ASSERT_EQ_I(h_ro_none, RAY_IPC_ERR_AUTH_NEEDED);
+    TEST_ASSERT(h_rw >= 0, "a listener set to no password asks for none");
+    TEST_ASSERT(h_pl >= 0, "a listener with no setting takes the poll's password");
+    TEST_ASSERT_EQ_I(h_pl_ro, RAY_IPC_ERR_AUTH_FAILED);
+    PASS();
+}
+
+/* A login pending when the listener's setting changes, and when the
+ * listener closes, is decided by the setting it was accepted under: the new
+ * password does not apply to it, and the old one, shared with the closed
+ * listener, is still there to check (ASan: no use after free). */
+static test_result_t test_ipc_listener_auth_pending_login(void) {
+    ray_poll_t* poll = ray_poll_create();
+    TEST_ASSERT_NOT_NULL(poll);
+    int64_t id = ray_ipc_listen_at(poll, "127.0.0.1", 0);
+    TEST_ASSERT(id >= 0, "listener");
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, id, "fixture-old", false), RAY_OK);
+    uint16_t port = listener_port_of(poll, id);
+
+    ray_sock_t s[2];
+    for (int i = 0; i < 2; i++) {
+        s[i] = ray_sock_connect("127.0.0.1", port, 2000);
+        TEST_ASSERT(s[i] != RAY_INVALID_SOCK, "connect");
+        uint8_t hs[2] = { RAY_SERDE_WIRE_VERSION, 0x00 };
+        TEST_ASSERT_EQ_I(ray_sock_send(s[i], hs, 2), 2);
+    }
+    for (int i = 0; i < 20; i++) ray_poll_run_for(poll, 5);
+    for (int i = 0; i < 2; i++) {
+        uint8_t resp[2];
+        TEST_ASSERT_EQ_I(wire_recv_exact(s[i], resp, 2), 0);
+        TEST_ASSERT_EQ_I(resp[1] & 0x01, 0x01);          /* a login is asked for */
+    }
+
+    TEST_ASSERT_EQ_I(ray_poll_listener_auth_set(poll, id, "fixture-new", false), RAY_OK);
+    ray_poll_listener_close(poll, id);
+
+    static const char old_creds[] = "u:fixture-old", new_creds[] = "u:fixture-new";
+    uint8_t m0[1 + sizeof old_creds], m1[1 + sizeof new_creds];
+    m0[0] = (uint8_t)sizeof old_creds; memcpy(m0 + 1, old_creds, sizeof old_creds);
+    m1[0] = (uint8_t)sizeof new_creds; memcpy(m1 + 1, new_creds, sizeof new_creds);
+    TEST_ASSERT_EQ_I(ray_sock_send(s[0], m0, sizeof m0), (int64_t)sizeof m0);
+    TEST_ASSERT_EQ_I(ray_sock_send(s[1], m1, sizeof m1), (int64_t)sizeof m1);
+    for (int i = 0; i < 20; i++) ray_poll_run_for(poll, 5);
+    uint8_t r0 = 0xff, r1 = 0xff;
+    int g0 = wire_recv_exact(s[0], &r0, 1), g1 = wire_recv_exact(s[1], &r1, 1);
+    ray_sock_close(s[0]);
+    ray_sock_close(s[1]);
+    ray_poll_destroy(poll);
+    TEST_ASSERT_EQ_I(g0, 0);
+    TEST_ASSERT_EQ_I(r0, 0x00);   /* the password it was accepted under */
+    TEST_ASSERT_EQ_I(g1, 0);
+    TEST_ASSERT_EQ_I(r1, 0x01);   /* the later setting is not its */
+    PASS();
+}
 
 /* ---- test_ipc_poll_handshake_version_mismatch --------------------------- */
 /*
@@ -7203,6 +7437,494 @@ static test_result_t test_ipc_turns(void) { return with_server("/tmp/ipc_turns",
 static test_result_t test_ipc_turns(void) { SKIP("test/serve.sh needs a POSIX shell"); }
 #endif
 
+/* ---- receive timing: when a request arrived (#2810) ----------------------
+ * A raw TCP client (no transport upgrade) against an in-process server with
+ * .ipc.rxtime on.  The arrival is the kernel's receive time of the frame's
+ * final byte, taken from the read that completed the frame; it is null
+ * whenever that read carried no usable stamp, and never an older read's. */
+#if defined(__linux__)
+#include "core/qlog.h"
+
+/* The next frame from the server: its message type and its value. */
+static ray_t* rxt_read(ray_sock_t s, uint8_t* msgtype) {
+    struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    ray_ipc_header_t hdr;
+    if (wire_recv_exact(s, &hdr, sizeof hdr) < 0 || hdr.size <= 0 || hdr.size > (1 << 20)) return NULL;
+    uint8_t* body = (uint8_t*)malloc((size_t)hdr.size);
+    if (!body) return NULL;
+    ray_t* v = NULL;
+    if (wire_recv_exact(s, body, (size_t)hdr.size) == 0) {
+        int64_t blen = hdr.size;
+        v = ray_de_raw(body, &blen);
+    }
+    free(body);
+    if (msgtype) *msgtype = hdr.msgtype;
+    return v;
+}
+
+/* A timestamp's value, NULL_I64 for a null one, 0 for anything else. */
+static int64_t rxt_ts_of(ray_t* v) {
+    int64_t r = v && !RAY_IS_ERR(v) && v->type == -RAY_TIMESTAMP ? v->i64 : 0;
+    drop(v);
+    return r;
+}
+
+static bool rxt_known(int64_t ts) { return ts != NULL_I64 && ts > 0; }
+
+/* Ask `q` as a sync request and answer the timestamp it returns. */
+static int64_t rxt_ask(ray_sock_t s, const char* q) {
+    ray_t* str = ray_str(q, strlen(q));
+    int rc = wire_send(s, RAY_IPC_MSG_SYNC, str);
+    ray_release(str);
+    return rc < 0 ? 0 : rxt_ts_of(rxt_read(s, NULL));
+}
+
+/* The kernel turns receive stamps on a little after the first socket asks
+ * (a deferred static key): ask until a request comes back stamped. */
+static bool rxt_warm(ray_sock_t s) {
+    for (int i = 0; i < 300; i++) {
+        if (rxt_known(rxt_ask(s, "(.ipc.arrived)"))) return true;
+        sleep_ms(10);
+    }
+    return false;
+}
+
+static const ray_qlog_row_t* rxt_row(uint64_t seq) {
+    return &g_qlog.slot[(seq - 1) & (RAY_QLOG_CAP - 1)];
+}
+static uint64_t rxt_logged(void) {
+    return atomic_load_explicit(&g_qlog.logged, memory_order_relaxed);
+}
+
+typedef struct { ray_poll_t* poll; uint16_t port; ray_vm_t* vm; ray_thread_t tid; ray_sock_t s; } rxt_srv_t;
+
+static test_result_t rxt_start(rxt_srv_t* x, bool rxtime, bool qlog) {
+    ray_qlog_reset();
+    ray_qlog_set_enabled(qlog);
+    TEST_ASSERT_EQ_I(ray_ipc_rxtime_set(rxtime), rxtime);
+    test_result_t sr = wire_start_server(&x->poll, &x->port, &x->vm, &x->tid);
+    if (sr.status != TEST_PASS) return sr;
+    x->s = wire_connect(x->port);
+    PASS();
+}
+
+static void rxt_stop(rxt_srv_t* x) {
+    if (x->s != RAY_INVALID_SOCK) ray_sock_close(x->s);
+    wire_stop_server(x->poll, x->port, x->vm, x->tid);
+    ray_ipc_rxtime_fault_for_test(0);
+    ray_ipc_rxtime_set(false);
+    ray_qlog_reset();
+}
+
+/* A frame that comes in two parts arrived when its last part did. */
+static test_result_t test_ipc_rxtime_split_frame(void) {
+    rxt_srv_t x;
+    test_result_t sr = rxt_start(&x, true, true);
+    if (sr.status != TEST_PASS) return sr;
+    bool up = x.s != RAY_INVALID_SOCK && rxt_warm(x.s);
+    ray_t* q = ray_str("(.ipc.arrived)", 14);
+    size_t len = 0;
+    uint8_t* f = up ? wire_frame(q, &len) : NULL;
+    ray_release(q);
+    int64_t mid = 0, end = 0, a = 0;
+    if (f) {
+        bool sent = ray_sock_send(x.s, f, sizeof(ray_ipc_header_t) + 3) >= 0;
+        sleep_ms(80);
+        mid = ray_timestamp_now_ns();
+        sent = sent && ray_sock_send(x.s, f + sizeof(ray_ipc_header_t) + 3,
+                                     len - sizeof(ray_ipc_header_t) - 3) >= 0;
+        a = sent ? rxt_ts_of(rxt_read(x.s, NULL)) : 0;
+        end = ray_timestamp_now_ns();
+        free(f);
+    }
+    const ray_qlog_row_t* row = rxt_logged() ? rxt_row(rxt_logged()) : NULL;
+    int64_t row_arr = row ? row->arrived_ns : -1, row_q = row ? row->queued_ns : -1;
+    rxt_stop(&x);
+    TEST_ASSERT(up, "a request came back stamped");
+    TEST_ASSERT(rxt_known(a), "the split request has an arrival");
+    TEST_ASSERT(a >= mid, "the arrival is the final part's, not the first's");
+    TEST_ASSERT(a <= end, "the arrival is not after the reply");
+    TEST_ASSERT_EQ_I(row_arr, a);
+    TEST_ASSERT(row_q >= 0 && row_q <= end - a, "queued is from the arrival to the start");
+    PASS();
+}
+
+/* Two frames in one write arrive together; the second waits for the first. */
+static test_result_t test_ipc_rxtime_coalesced_frames(void) {
+    rxt_srv_t x;
+    test_result_t sr = rxt_start(&x, true, true);
+    if (sr.status != TEST_PASS) return sr;
+    bool up = x.s != RAY_INVALID_SOCK && rxt_warm(x.s);
+    ray_t* q1 = ray_str("(do (.time.sleep 100) (.ipc.arrived))", 37);
+    ray_t* q2 = ray_str("(.ipc.arrived)", 14);
+    size_t n1 = 0, n2 = 0;
+    uint8_t* f1 = up ? wire_frame(q1, &n1) : NULL;
+    uint8_t* f2 = up ? wire_frame(q2, &n2) : NULL;
+    ray_release(q1); ray_release(q2);
+    int64_t a1 = 0, a2 = 0;
+    uint64_t seq0 = rxt_logged();
+    uint8_t* both = (f1 && f2) ? (uint8_t*)malloc(n1 + n2) : NULL;
+    if (both) {
+        memcpy(both, f1, n1);
+        memcpy(both + n1, f2, n2);
+        if (ray_sock_send(x.s, both, n1 + n2) >= 0) {
+            a1 = rxt_ts_of(rxt_read(x.s, NULL));
+            a2 = rxt_ts_of(rxt_read(x.s, NULL));
+        }
+    }
+    free(both); free(f1); free(f2);
+    uint64_t seq = rxt_logged();
+    int64_t q1ns = seq == seq0 + 2 ? rxt_row(seq0 + 1)->queued_ns : -1;
+    int64_t q2ns = seq == seq0 + 2 ? rxt_row(seq0 + 2)->queued_ns : -1;
+    /* The extended view: the same rows, keyed by the same seq. */
+    ray_t* t = ray_qlog_timing_table((int64_t)seq0 + 1);
+    ray_t* l = ray_qlog_table((int64_t)seq0 + 1);
+    bool view_ok = t && !RAY_IS_ERR(t) && l && !RAY_IS_ERR(l) && ray_table_nrows(t) == 2 &&
+                   ray_table_ncols(t) == 3 && ray_table_ncols(l) == 9;
+    if (view_ok) {
+        ray_t* ts = ray_table_get_col_idx(t, 0);
+        ray_t* ls = ray_table_get_col_idx(l, 0);
+        ray_t* ar = ray_table_get_col_idx(t, 1);
+        ray_t* qm = ray_table_get_col_idx(t, 2);
+        view_ok = ts && ls && ar && qm &&
+                  ((int64_t*)ray_data(ts))[0] == (int64_t)seq0 + 1 &&
+                  ((int64_t*)ray_data(ts))[1] == ((int64_t*)ray_data(ls))[1] &&
+                  ((int64_t*)ray_data(ar))[1] == a2 &&
+                  ((double*)ray_data(qm))[1] == (double)q2ns / 1e6;
+    }
+    if (t && !RAY_IS_ERR(t)) ray_release(t); else drop(t);
+    if (l && !RAY_IS_ERR(l)) ray_release(l); else drop(l);
+    rxt_stop(&x);
+    TEST_ASSERT(up, "a request came back stamped");
+    TEST_ASSERT(rxt_known(a1) && rxt_known(a2), "both requests have an arrival");
+    TEST_ASSERT_EQ_I(a1, a2);
+    TEST_ASSERT(q1ns >= 0, "the first request is timed");
+    TEST_ASSERT(q2ns >= 100 * 1000000LL, "the second waited out the first's 100 ms");
+    TEST_ASSERT(view_ok, ".sys.querylog.timing answers the rows of .sys.querylog by seq");
+    PASS();
+}
+
+/* A read with no usable stamp gives no arrival: not the last one seen. */
+static test_result_t test_ipc_rxtime_stale_and_faults(void) {
+    rxt_srv_t x;
+    test_result_t sr = rxt_start(&x, true, true);
+    if (sr.status != TEST_PASS) return sr;
+    bool up = x.s != RAY_INVALID_SOCK && rxt_warm(x.s);
+    int64_t a0 = up ? rxt_ask(x.s, "(.ipc.arrived)") : 0;
+    int64_t none = 0, trunc = 0, future = 0, after = 0, off = 0;
+    int64_t none_row = -1, future_row = -1;
+    if (up) {
+        ray_ipc_rxtime_fault_for_test(RAY_IPC_RXTIME_FAULT_NONE_SENT);
+        none = rxt_ask(x.s, "(.ipc.arrived)");
+        none_row = rxt_row(rxt_logged())->arrived_ns;
+        ray_ipc_rxtime_fault_for_test(RAY_IPC_RXTIME_FAULT_TRUNC);
+        trunc = rxt_ask(x.s, "(.ipc.arrived)");
+        ray_ipc_rxtime_fault_for_test(RAY_IPC_RXTIME_FAULT_FUTURE);
+        future = rxt_ask(x.s, "(.ipc.arrived)");
+        future_row = rxt_row(rxt_logged())->arrived_ns;
+        ray_ipc_rxtime_fault_for_test(0);
+        after = rxt_ask(x.s, "(.ipc.arrived)");
+        /* Off again: the connection goes back to the plain read. */
+        ray_ipc_rxtime_set(false);
+        (void)rxt_ask(x.s, "1");
+        off = rxt_ask(x.s, "(.ipc.arrived)");
+    }
+    rxt_stop(&x);
+    TEST_ASSERT(up, "a request came back stamped");
+    TEST_ASSERT(rxt_known(a0), "stamped before the faults");
+    TEST_ASSERT_EQ_I(none, NULL_I64);
+    TEST_ASSERT_EQ_I(none_row, 0);
+    TEST_ASSERT_EQ_I(trunc, NULL_I64);
+    TEST_ASSERT_EQ_I(future, NULL_I64);
+    TEST_ASSERT_EQ_I(future_row, 0);
+    TEST_ASSERT(rxt_known(after) && after > a0, "stamped again, with its own time");
+    TEST_ASSERT_EQ_I(off, NULL_I64);
+    PASS();
+}
+
+/* A request evaluated inside another has its own arrival, and the outer
+ * one's is back after it.  The server's request answers to the raw client
+ * on the same connection, and the client sends a request of its own while
+ * the server waits: the server evaluates it nested. */
+static test_result_t test_ipc_rxtime_nested(void) {
+    rxt_srv_t x;
+    test_result_t sr = rxt_start(&x, true, true);
+    if (sr.status != TEST_PASS) return sr;
+    bool up = x.s != RAY_INVALID_SOCK && rxt_warm(x.s);
+    int64_t inner = 0, a0 = 0, a1 = 0;
+    uint8_t mt = 0xff;
+    bool asked = false;
+    if (up) {
+        const char* q = "(do (set a0 (.ipc.arrived)) (.ipc.send (.ipc.handle) 1) (list a0 (.ipc.arrived)))";
+        ray_t* str = ray_str(q, strlen(q));
+        int rc = wire_send(x.s, RAY_IPC_MSG_SYNC, str);
+        ray_release(str);
+        ray_t* req = rc == 0 ? rxt_read(x.s, &mt) : NULL;   /* the server's request */
+        asked = req && mt == RAY_IPC_MSG_SYNC;
+        drop(req);
+        if (asked) {
+            sleep_ms(20);
+            inner = rxt_ask(x.s, "(.ipc.arrived)");   /* evaluated nested */
+            ray_t* zero = ray_i64(0);
+            rc = wire_send(x.s, RAY_IPC_MSG_RESP, zero);
+            ray_release(zero);
+            ray_t* r = rc == 0 ? rxt_read(x.s, NULL) : NULL;
+            if (r && !RAY_IS_ERR(r) && r->type == RAY_LIST && ray_len(r) == 2) {
+                ray_t* e0 = ray_list_get(r, 0);
+                ray_t* e1 = ray_list_get(r, 1);
+                if (e0 && e0->type == -RAY_TIMESTAMP) a0 = e0->i64;
+                if (e1 && e1->type == -RAY_TIMESTAMP) a1 = e1->i64;
+            }
+            drop(r);
+        }
+    }
+    rxt_stop(&x);
+    TEST_ASSERT(up, "a request came back stamped");
+    TEST_ASSERT(asked, "the server asked the client");
+    TEST_ASSERT(rxt_known(a0), "the outer request has an arrival");
+    TEST_ASSERT(rxt_known(inner) && inner > a0, "the nested request has its own");
+    TEST_ASSERT_EQ_I(a1, a0);
+    PASS();
+}
+
+/* Ask `q` as a sync request and answer its reply's value. */
+static ray_t* rxt_eval(ray_sock_t s, const char* q) {
+    ray_t* str = ray_str(q, strlen(q));
+    int rc = wire_send(s, RAY_IPC_MSG_SYNC, str);
+    ray_release(str);
+    return rc < 0 ? NULL : rxt_read(s, NULL);
+}
+
+/* An i64 reply's value, -1 for anything else. */
+static int64_t rxt_i64(ray_t* v) {
+    int64_t r = v && !RAY_IS_ERR(v) && v->type == -RAY_I64 ? v->i64 : -1;
+    drop(v);
+    return r;
+}
+
+/* Connection hooks are no request: .ipc.on.open and .ipc.on.close see no
+ * arrival, even when the close of connection B runs inside a request on
+ * connection A, nested in A's wait, and A's request has its own arrival
+ * back after the hook.  The nested request closes B with (.ipc.close). */
+static test_result_t test_ipc_rxtime_hooks_nested(void) {
+    rxt_srv_t x;
+    test_result_t sr = rxt_start(&x, true, true);
+    if (sr.status != TEST_PASS) return sr;
+    bool up = x.s != RAY_INVALID_SOCK && rxt_warm(x.s);
+    ray_sock_t b = RAY_INVALID_SOCK;
+    int64_t set = -1, hb = -1, oa = 0, ca = 0, inner = 0, a0 = 0, a1 = 0, ca_seen = 0;
+    uint8_t mt = 0xff;
+    bool asked = false;
+    if (up) {
+        set = rxt_i64(rxt_eval(x.s,
+            "(do (set _rxt_oa 0) (set _rxt_ca 0)"
+            " (set .ipc.on.open (fn [h] (set _rxt_oa (.ipc.arrived))))"
+            " (set .ipc.on.close (fn [h] (set _rxt_ca (.ipc.arrived)))) 1)"));
+        b = wire_connect(x.port);
+        /* B's handshake is done (and its open hook run) once it is answered. */
+        hb = b != RAY_INVALID_SOCK ? rxt_i64(rxt_eval(b, "(.ipc.handle)")) : -1;
+        oa = rxt_ask(x.s, "_rxt_oa");
+    }
+    if (hb >= 0) {
+        const char* q = "(do (set a0 (.ipc.arrived)) (.ipc.send (.ipc.handle) 1)"
+                        " (list a0 (.ipc.arrived) _rxt_ca))";
+        ray_t* str = ray_str(q, strlen(q));
+        int rc = wire_send(x.s, RAY_IPC_MSG_SYNC, str);
+        ray_release(str);
+        ray_t* req = rc == 0 ? rxt_read(x.s, &mt) : NULL;   /* the server's request */
+        asked = req && mt == RAY_IPC_MSG_SYNC;
+        drop(req);
+        if (asked) {
+            sleep_ms(20);
+            char close_b[96];
+            snprintf(close_b, sizeof close_b, "(do (.ipc.close %lld) (.ipc.arrived))", (long long)hb);
+            inner = rxt_ask(x.s, close_b);   /* nested: B's close hook runs in it */
+            ca = rxt_ask(x.s, "_rxt_ca");    /* nested too: what the hook saw */
+            ray_t* zero = ray_i64(0);
+            rc = wire_send(x.s, RAY_IPC_MSG_RESP, zero);
+            ray_release(zero);
+            ray_t* r = rc == 0 ? rxt_read(x.s, NULL) : NULL;
+            if (r && !RAY_IS_ERR(r) && r->type == RAY_LIST && ray_len(r) == 3) {
+                ray_t* e0 = ray_list_get(r, 0);
+                ray_t* e1 = ray_list_get(r, 1);
+                ray_t* e2 = ray_list_get(r, 2);
+                if (e0 && e0->type == -RAY_TIMESTAMP) a0 = e0->i64;
+                if (e1 && e1->type == -RAY_TIMESTAMP) a1 = e1->i64;
+                if (e2 && e2->type == -RAY_TIMESTAMP) ca_seen = e2->i64;
+            }
+            drop(r);
+        }
+    }
+    /* No hook left to fire on A's close at the stop. */
+    if (x.s != RAY_INVALID_SOCK)
+        drop(rxt_eval(x.s, "(do (set .ipc.on.open null) (set .ipc.on.close null) 1)"));
+    if (b != RAY_INVALID_SOCK) ray_sock_close(b);
+    rxt_stop(&x);
+    TEST_ASSERT(up, "a request came back stamped");
+    TEST_ASSERT_EQ_I(set, 1);
+    TEST_ASSERT(hb >= 0, "B is connected and answered");
+    TEST_ASSERT_EQ_I(oa, NULL_I64);
+    TEST_ASSERT(asked, "the server asked the client");
+    TEST_ASSERT(rxt_known(a0), "the outer request has an arrival");
+    TEST_ASSERT(rxt_known(inner) && inner > a0, "the nested request has its own");
+    TEST_ASSERT_EQ_I(ca, NULL_I64);
+    TEST_ASSERT_EQ_I(ca_seen, NULL_I64);
+    TEST_ASSERT_EQ_I(a1, a0);
+    PASS();
+}
+
+/* The setting applies to a connection already open, from its next frame:
+ * off, on, off and on again on the one connection. */
+static test_result_t test_ipc_rxtime_toggle_existing(void) {
+    rxt_srv_t x;
+    test_result_t sr = rxt_start(&x, false, false);
+    if (sr.status != TEST_PASS) return sr;
+    int64_t off0 = 0, on1 = 0, off2 = 0, on3 = 0;
+    bool up1 = false, up3 = false;
+    if (x.s != RAY_INVALID_SOCK) {
+        off0 = rxt_ask(x.s, "(.ipc.arrived)");
+        ray_ipc_rxtime_set(true);
+        up1 = rxt_warm(x.s);
+        on1 = rxt_ask(x.s, "(.ipc.arrived)");
+        ray_ipc_rxtime_set(false);
+        off2 = rxt_ask(x.s, "(.ipc.arrived)");
+        ray_ipc_rxtime_set(true);
+        up3 = rxt_warm(x.s);
+        on3 = rxt_ask(x.s, "(.ipc.arrived)");
+    }
+    rxt_stop(&x);
+    TEST_ASSERT_EQ_I(off0, NULL_I64);
+    TEST_ASSERT(up1, "turned on, the open connection is stamped");
+    TEST_ASSERT(rxt_known(on1), "an arrival once on");
+    TEST_ASSERT_EQ_I(off2, NULL_I64);
+    TEST_ASSERT(up3, "on again, stamped again");
+    TEST_ASSERT(rxt_known(on3) && on3 > on1, "with its own time");
+    PASS();
+}
+
+/* With the query log off the arrival is still there, and nothing is logged. */
+static test_result_t test_ipc_rxtime_log_disabled(void) {
+    rxt_srv_t x;
+    test_result_t sr = rxt_start(&x, true, false);
+    if (sr.status != TEST_PASS) return sr;
+    bool up = x.s != RAY_INVALID_SOCK && rxt_warm(x.s);
+    int64_t a = up ? rxt_ask(x.s, "(.ipc.arrived)") : 0;
+    uint64_t logged = rxt_logged();
+    rxt_stop(&x);
+    TEST_ASSERT(up, "a request came back stamped");
+    TEST_ASSERT(rxt_known(a), "the hook sees the arrival");
+    TEST_ASSERT_EQ_I((int64_t)logged, 0);
+    PASS();
+}
+
+/* Off (the default): no arrival anywhere, and .sys.querylog is unchanged. */
+static test_result_t test_ipc_rxtime_off_fallback(void) {
+    rxt_srv_t x;
+    TEST_ASSERT_FALSE(ray_ipc_rxtime_on());
+    test_result_t sr = rxt_start(&x, false, true);
+    if (sr.status != TEST_PASS) return sr;
+    int64_t a = NULL_I64, b = 0;
+    if (x.s != RAY_INVALID_SOCK) {
+        for (int i = 0; i < 5; i++) b = rxt_ask(x.s, "(.ipc.arrived)");
+        a = b;
+    }
+    uint64_t seq = rxt_logged();
+    int64_t row_arr = seq ? rxt_row(seq)->arrived_ns : -1;
+    ray_t* l = ray_qlog_table(1);
+    ray_t* t = ray_qlog_timing_table(1);
+    static const char* names[] = { "seq", "time", "duration-ms", "result-rows", "memory-kib",
+                                   "workers", "parallelism", "status", "query" };
+    bool cols = l && !RAY_IS_ERR(l) && ray_table_ncols(l) == 9;
+    for (int i = 0; cols && i < 9; i++)
+        cols = ray_table_col_name(l, i) == ray_sym_intern(names[i], strlen(names[i]));
+    bool nulls = t && !RAY_IS_ERR(t) && ray_table_nrows(t) == (int64_t)seq;
+    if (nulls) {
+        ray_t* ar = ray_table_get_col_idx(t, 1);
+        ray_t* qm = ray_table_get_col_idx(t, 2);
+        for (int64_t i = 0; nulls && i < (int64_t)seq; i++)
+            nulls = ((int64_t*)ray_data(ar))[i] == NULL_I64 &&
+                    ((double*)ray_data(qm))[i] != ((double*)ray_data(qm))[i];
+    }
+    if (l && !RAY_IS_ERR(l)) ray_release(l); else drop(l);
+    if (t && !RAY_IS_ERR(t)) ray_release(t); else drop(t);
+    rxt_stop(&x);
+    TEST_ASSERT_EQ_I(a, NULL_I64);
+    TEST_ASSERT_EQ_I((int64_t)seq, 5);
+    TEST_ASSERT_EQ_I(row_arr, 0);
+    TEST_ASSERT(cols, ".sys.querylog keeps its nine columns");
+    TEST_ASSERT(nulls, "the timing view is null for every untimed row");
+    /* Outside any request there is no arrival either. */
+    ray_t* out = ray_eval_str("(.ipc.arrived)");
+    TEST_ASSERT_EQ_I(rxt_ts_of(out), NULL_I64);
+    PASS();
+}
+#else
+static test_result_t test_ipc_rxtime_split_frame(void)      { SKIP("receive timing is Linux-only"); }
+static test_result_t test_ipc_rxtime_coalesced_frames(void) { SKIP("receive timing is Linux-only"); }
+static test_result_t test_ipc_rxtime_stale_and_faults(void) { SKIP("receive timing is Linux-only"); }
+static test_result_t test_ipc_rxtime_nested(void)           { SKIP("receive timing is Linux-only"); }
+static test_result_t test_ipc_rxtime_hooks_nested(void)     { SKIP("receive timing is Linux-only"); }
+static test_result_t test_ipc_rxtime_toggle_existing(void)  { SKIP("receive timing is Linux-only"); }
+static test_result_t test_ipc_rxtime_log_disabled(void)     { SKIP("receive timing is Linux-only"); }
+static test_result_t test_ipc_rxtime_off_fallback(void)     { SKIP("receive timing is Linux-only"); }
+#endif
+
+/* The ring reuses a slot: the row that takes it has its own timing (null
+ * when it has none), never the old row's.  A start before the arrival (the
+ * clock stepped back) records no wait. */
+#include "core/qlog.h"
+static void rxt_log_one(int64_t arrived, int64_t started) {
+    ray_qlog_ctx_t qc;
+    ray_qlog_begin(&qc);
+    qc.arrived_ns = arrived;
+    qc.started_ns = started;
+    ray_qlog_end(&qc, "q", 1, RAY_NULL_OBJ, NULL);
+}
+
+static test_result_t test_ipc_rxtime_ring_wrap(void) {
+    ray_qlog_reset();
+    ray_qlog_set_enabled(true);
+    rxt_log_one(1000, 3000);                  /* seq 1: timed, 2 us */
+    rxt_log_one(5000, 4000);                  /* seq 2: clock stepped back */
+    for (uint32_t i = 0; i < RAY_QLOG_CAP - 1; i++) rxt_log_one(0, 0);   /* seq 3 .. CAP+1 */
+    rxt_log_one(10, 15);                      /* seq CAP+2, in seq 2's slot */
+    const int64_t last = (int64_t)RAY_QLOG_CAP + 2;
+    ray_t* t = ray_qlog_timing_table(1);
+    ray_t* l = ray_qlog_table(1);
+    ray_t* tail = ray_qlog_timing_table(last);
+    bool ok = t && !RAY_IS_ERR(t) && l && !RAY_IS_ERR(l) && tail && !RAY_IS_ERR(tail) &&
+              ray_table_nrows(t) == (int64_t)RAY_QLOG_CAP && ray_table_nrows(l) == ray_table_nrows(t) &&
+              ray_table_nrows(tail) == 1;
+    int64_t first_seq = -1, nulls = 0, timed_arr = 0;
+    double timed_q = -1;
+    bool same_seq = ok;
+    if (ok) {
+        int64_t* ts = (int64_t*)ray_data(ray_table_get_col_idx(t, 0));
+        int64_t* ls = (int64_t*)ray_data(ray_table_get_col_idx(l, 0));
+        int64_t* ar = (int64_t*)ray_data(ray_table_get_col_idx(t, 1));
+        double*  qm = (double*)ray_data(ray_table_get_col_idx(t, 2));
+        first_seq = ts[0];
+        for (int64_t i = 0; i < ray_table_nrows(t); i++) {
+            if (ts[i] != ls[i]) same_seq = false;
+            if (ar[i] == NULL_I64 && qm[i] != qm[i]) nulls++;
+        }
+        timed_arr = ar[RAY_QLOG_CAP - 1];
+        timed_q = qm[RAY_QLOG_CAP - 1];
+    }
+    if (t && !RAY_IS_ERR(t)) ray_release(t); else drop(t);
+    if (l && !RAY_IS_ERR(l)) ray_release(l); else drop(l);
+    if (tail && !RAY_IS_ERR(tail)) ray_release(tail); else drop(tail);
+    ray_qlog_reset();
+    TEST_ASSERT(ok, "both views answer the kept rows");
+    TEST_ASSERT_EQ_I(first_seq, 3);
+    TEST_ASSERT(same_seq, "the timing view and the query log agree on seq");
+    TEST_ASSERT_EQ_I(nulls, (int64_t)RAY_QLOG_CAP - 1);
+    TEST_ASSERT_EQ_I(timed_arr, 10);
+    TEST_ASSERT(timed_q == 5e-6, "queued-ms is the row's own");
+    PASS();
+}
+
 const test_entry_t ipc_entries[] = {
     { "ipc/turns",                       test_ipc_turns,                          ipc_setup, ipc_teardown },
     { "ipc/callbacks_close_open",        test_ipc_callbacks_close_open,           ipc_setup, ipc_teardown },
@@ -7271,6 +7993,10 @@ const test_entry_t ipc_entries[] = {
     { "ipc/restricted_trusted_replay",  test_ipc_restricted_trusted_replay,      ipc_setup, ipc_teardown },
     { "ipc/poll_auth_creds_path",        test_ipc_poll_auth_creds_path,           ipc_setup, ipc_teardown },
     { "ipc/poll_auth_reject",           test_ipc_poll_auth_reject,               ipc_setup, ipc_teardown },
+    { "ipc/listener_auth_api",          test_ipc_listener_auth_api,              ipc_setup, ipc_teardown },
+    { "ipc/listener_auth_wire",         test_ipc_listener_auth_wire,             ipc_setup, ipc_teardown },
+    { "ipc/listener_auth_pending_login", test_ipc_listener_auth_pending_login,   ipc_setup, ipc_teardown },
+    { "ipc/listener_role",              test_ipc_listener_role,                  ipc_setup, ipc_teardown },
     { "ipc/poll_handshake_version_mismatch", test_ipc_poll_handshake_version_mismatch, ipc_setup, ipc_teardown },
     { "ipc/send_large_compressible",    test_ipc_send_large_compressible,        ipc_setup, ipc_teardown },
     { "ipc/journal_path",               test_ipc_journal_path,                   ipc_setup, ipc_teardown },
@@ -7365,6 +8091,17 @@ const test_entry_t ipc_entries[] = {
     { "ipc/wire/version_mismatch_drops",   test_ipc_wire_version_mismatch_drops,    ipc_setup, ipc_teardown },
     { "ipc/wire/unknown_msgtype_evaluated",test_ipc_wire_unknown_msgtype_is_evaluated, ipc_setup, ipc_teardown },
     { "ipc/wire/journal_note_rejected", test_ipc_wire_journal_note_rejected,     ipc_setup, ipc_teardown },
+
+    /* receive timing (#2810) */
+    { "ipc/rxtime/split_frame",            test_ipc_rxtime_split_frame,             ipc_setup, ipc_teardown },
+    { "ipc/rxtime/coalesced_frames",       test_ipc_rxtime_coalesced_frames,        ipc_setup, ipc_teardown },
+    { "ipc/rxtime/stale_and_faults",       test_ipc_rxtime_stale_and_faults,        ipc_setup, ipc_teardown },
+    { "ipc/rxtime/nested",                 test_ipc_rxtime_nested,                  ipc_setup, ipc_teardown },
+    { "ipc/rxtime/hooks_nested",           test_ipc_rxtime_hooks_nested,            ipc_setup, ipc_teardown },
+    { "ipc/rxtime/toggle_existing",        test_ipc_rxtime_toggle_existing,         ipc_setup, ipc_teardown },
+    { "ipc/rxtime/log_disabled",           test_ipc_rxtime_log_disabled,            ipc_setup, ipc_teardown },
+    { "ipc/rxtime/off_fallback",           test_ipc_rxtime_off_fallback,            ipc_setup, ipc_teardown },
+    { "ipc/rxtime/ring_wrap",              test_ipc_rxtime_ring_wrap,               ipc_setup, ipc_teardown },
 
     { NULL, NULL, NULL, NULL },
 };

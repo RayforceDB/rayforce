@@ -29,6 +29,7 @@
 /* Forward declarations */
 typedef struct ray_poll     ray_poll_t;
 typedef struct ray_selector ray_selector_t;
+typedef struct ray_poll_auth ray_poll_auth_t;
 
 /* ===== Selector types ===== */
 
@@ -167,6 +168,15 @@ struct ray_selector {
      * macOS refuses SO_ACCEPTCONN, and a socket's state alone does not
      * tell a listener from a connection being made or one reset. */
     bool             listener;
+    /* A listener's own password and role (ray_poll_listener_auth_set), or
+     * NULL: its connections then use the poll's.  Shared with the
+     * connections it accepted while their login is pending, so a new
+     * setting or the listener's close does not change it under them;
+     * released by ray_poll_close_end.  `auth_refuse`: a setting could not
+     * be stored (out of memory), so the listener refuses every login and
+     * its connections are restricted (it fails closed). */
+    ray_poll_auth_t* auth;
+    bool             auth_refuse;
     /* Being deregistered: its close_fn runs, and what that calls still finds
      * the selector in the table.  `gone` once it was deregistered again
      * meanwhile (a write or a read on it failed): ray_poll_get no longer
@@ -200,6 +210,28 @@ struct ray_selector {
     uint64_t         serial;           /* this selector's alone, 1.. : its id and its memory are used again */
     uint64_t         xport_serial;     /* of the selector at xport_id */
 };
+
+/* ===== Per-listener authentication ===== */
+
+/* One password and role.  Reference-counted: a listener holds one
+ * reference, and each connection it accepted holds one until its login is
+ * decided.  The secret is wiped when the last reference goes.  Used on the
+ * poll's thread only. */
+struct ray_poll_auth {
+    uint32_t         rc;
+    bool             unmatchable;  /* the password was past RAY_POLL_PASSWORD_MAX */
+    bool             restricted;
+    char             secret[256];  /* empty = no password */
+};
+
+/* What a connection accepted by `listener` uses, read at accept: the
+ * listener's own setting (a new reference), or NULL with *refuse set when
+ * the listener fails closed, or NULL and *refuse clear for the poll's. */
+ray_poll_auth_t* ray_poll_auth_for_accept(const ray_selector_t* listener, bool* refuse);
+void             ray_poll_auth_release(ray_poll_auth_t* a);
+bool             ray_poll_auth_obj_required(const ray_poll_auth_t* a);
+bool             ray_poll_auth_obj_check(const ray_poll_auth_t* a,
+                                         const uint8_t* credentials, size_t len);
 
 /* ===== Registration ===== */
 

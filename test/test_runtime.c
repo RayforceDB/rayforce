@@ -308,7 +308,7 @@ static test_result_t test_settings_per_runtime(void) {
         STATE_IS("(.sys.querylog.enable 1)", "1");
         ray_qlog_ctx_t qc;
         ray_qlog_begin(&qc);
-        ray_qlog_end(&qc, "1", 1, RAY_NULL_OBJ);
+        ray_qlog_end(&qc, "1", 1, RAY_NULL_OBJ, NULL);
         STATE_IS("(count (.sys.querylog))", "1");
         STATE_IS("(.ipc.txlimit)", "{bytes:2097152 frames:7}");
         STATE_IS("(at (.log.status) 'open)", "true");

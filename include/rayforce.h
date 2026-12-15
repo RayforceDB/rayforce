@@ -512,6 +512,28 @@ void     ray_request_interrupt(void);
 void     ray_clear_interrupt(void);
 bool     ray_interrupted(void);
 
+/* ===== Request time limit (--query-time) =====
+ * The longest one request may evaluate, in milliseconds; 0 (the default)
+ * is no limit.  A request is a REPL line or an IPC message, sync or async,
+ * a string or an expression; the startup script, timers, ray_eval_str and
+ * journaled requests (as --query-mem) are not limited.  Its clock starts
+ * when it starts evaluating, not when it arrived, and is the monotonic
+ * clock.  Past it, the request stops at its next cancel checkpoint, on the
+ * pool's workers too, as at a cancel, and answers a "limit" error naming
+ * the time it had run and the limit, as --query-mem's does; a sync send
+ * it waits in forwards a cancel to its server.  A request that met no
+ * checkpoint after its deadline answers limit all the same, and keeps
+ * what it bound (it is not a rollback).  A request served while another
+ * waits in a sync send gets a fresh budget; the outer one's keeps running
+ * and, if it passed meanwhile, stops that request at its first
+ * checkpoint back.  The limit is set for the process, may be changed at
+ * any time from the evaluating thread, and applies from the next request.
+ * With no limit no checkpoint reads a clock; with one, interpreter
+ * checkpoints read it every 64th visit and row-block and worker ones at
+ * each.  The engine's --query-time MS sets it. */
+void     ray_query_time_set_limit(int64_t ms);   /* < 0 is 0 */
+int64_t  ray_query_time_limit(void);
+
 /* ===== Progress API =====
  * Pull-based, main-thread only. Worker threads never touch progress
  * state. The executor calls ray_progress_update() at natural sync
@@ -758,8 +780,8 @@ ray_t* ray_vec_new(int8_t type, int64_t capacity);   /* owned, length 0, or owne
 
 ray_t* ray_sym_vec_new(uint8_t sym_width, int64_t capacity);  /* RAY_SYM with adaptive width; owned */
 
-/* The growing writes: ray_vec_append, ray_vec_append_raw, ray_vec_set,
- * ray_vec_insert_at, ray_str_vec_append, ray_str_vec_set,
+/* The growing writes: ray_vec_append, ray_vec_append_raw, ray_vec_reserve,
+ * ray_vec_set, ray_vec_insert_at, ray_str_vec_append, ray_str_vec_set,
  * ray_str_vec_insert_at, ray_str_vec_compact, ray_list_append,
  * ray_list_set and ray_list_insert_at.
  *   On success they take the caller's reference to `vec` (or `list`) and
@@ -805,6 +827,19 @@ ray_t* ray_vec_append(ray_t* vec, const void* elem);   /* growing write; elem co
  * then on: the vector's null flag is raised when one is copied in, as
  * ray_vec_from_raw does, so the caller need not raise it (#2594). */
 ray_t* ray_vec_append_raw(ray_t* vec, const void* src, int64_t count);
+/* Room in the payload block for `additional` more cells of a fixed-width
+ * (non-STR) vector, so that appends totalling that many cells do not
+ * regrow the cells; nothing more is promised (an attached hash index still
+ * allocates as an append extends it).  A growing write with
+ * ray_vec_append_raw's contract (a shared vector copied, a slice detached,
+ * the input untouched on failure).  Only the capacity changes: length,
+ * cells, index and attributes stay.  An index on a column file's mapping,
+ * of any kind, becomes the answer's own copy, also for an `additional` of
+ * 0; with no memory for it the reserve fails.  It may reserve more than
+ * asked (appends' amortized growth), and answers the caller's own vector
+ * also for an `additional` of 0.  Errors: type (not a vector, or STR),
+ * range (additional < 0), oom (too large, or no memory). */
+ray_t* ray_vec_reserve(ray_t* vec, int64_t additional);
 /* Growing write (it takes vec on success: release the answer, not vec);
  * elem copied.  A failure (type, range, oom) answers an owned error, vec
  * untouched and still the caller's. */
@@ -1107,8 +1142,8 @@ ray_t*  ray_dict_remove(ray_t* d, ray_t* key_atom);             /* COW; consumes
  * runtime owns their lifetime.
  *
  * What a builtin set ends with the runtime too: .ipc.txlimit,
- * .ipc.transport, .log.posts, .sys.join.par.min, .idx.uses, the query log
- * and the profiler start from their defaults in the next runtime, which has
+ * .ipc.transport, .ipc.rxtime, .log.posts, .sys.join.par.min, .idx.uses, the
+ * query log and the profiler start from their defaults in the next runtime, which has
  * no journal open, no .repl.connect session and no interrupt pending.  These
  * belong to the process and carry over: rand's stream, guid's state and the
  * random state HNSW indexes are built with, ray_heap_set_anon_watermark, the
@@ -1246,6 +1281,64 @@ int  ray_poll_listener_port(ray_poll_t* poll, int64_t id);
  * poll is left as it is.  Ids are reused: an id kept after its listener was
  * closed may name a later listener. */
 void ray_poll_listener_close(ray_poll_t* poll, int64_t id);
+
+/* ----- Per-listener password and role -----
+ *
+ * One poll can serve, say, a read-only port with one password and a
+ * read-write port with another.  A listener here is what
+ * ray_poll_listener_port answers for: one ray_ipc_listen_at opened, or one
+ * an embedder registered for its own wire protocol.
+ *
+ * A listener with no setting of its own uses the poll's (ray_poll_auth_set,
+ * ray_poll_set_restricted), as before.  Outbound connections
+ * (ray_ipc_connect) never take a listener's role: they keep the poll's.
+ *
+ * Lifetime: the setting belongs to the listener and goes with it.  Closing
+ * the listener (ray_poll_listener_close, ray_poll_destroy) drops it (the
+ * password is wiped once no login pending on that listener still needs it);
+ * an id is then refused by these calls until a later listener takes it,
+ * and that listener starts with no setting of its own.  Ids are reused, so
+ * do not keep one past its listener's close.  A new setting applies to
+ * connections accepted from then on: native IPC reads it at accept, so a
+ * login already pending, or a connection already open, keeps the password
+ * and role it was accepted under even when the listener is closed meanwhile.
+ * An embedder wire should do the same: read
+ * ray_poll_listener_auth_required and ray_poll_listener_restricted at accept,
+ * and check the login with ray_poll_listener_auth_check while the listener
+ * still exists.  Call from the thread that owns poll.
+ *
+ * Embedders can require this API with RAY_POLL_LISTENER_AUTH_API. */
+#define RAY_POLL_LISTENER_AUTH_API 1
+
+/* Give listener `listener_id` its own password and role, replacing any it
+ * had.  A NULL or empty password: no login is asked for on it, whatever the
+ * poll's.  Returns:
+ *   RAY_OK          set.
+ *   RAY_ERR_LIMIT   the password is longer than RAY_POLL_PASSWORD_MAX: it is
+ *                   set all the same, and like ray_poll_auth_set's it can
+ *                   never be matched, so the listener refuses every login
+ *                   (it fails closed) until a new setting.
+ *   RAY_ERR_OOM     no memory for the setting: the listener now refuses every
+ *                   login and its connections are restricted (it fails
+ *                   closed) until a setting succeeds.
+ *   RAY_ERR_DOMAIN  poll is NULL or listener_id is not one of its listeners:
+ *                   nothing changes.
+ * The password is copied; the caller may wipe its own copy at once.  It is
+ * never logged or returned. */
+ray_err_t ray_poll_listener_auth_set(ray_poll_t* poll, int64_t listener_id,
+                                     const char* password, bool restricted);
+/* Whether a connection to the listener must log in: its own setting, else
+ * the poll's (as ray_poll_auth_required).  True for an id that is not a
+ * listener of poll (fails closed). */
+bool ray_poll_listener_auth_required(const ray_poll_t* poll, int64_t listener_id);
+/* Check "user:password" against the listener's password, else the poll's,
+ * by the same rules and in constant time as ray_poll_auth_check.  False for
+ * an id that is not a listener of poll (fails closed). */
+bool ray_poll_listener_auth_check(const ray_poll_t* poll, int64_t listener_id,
+                                  const uint8_t* credentials, size_t len);
+/* The evaluation role of connections the listener accepts: its own, else
+ * the poll's.  True (restricted) for an id that is not a listener of poll. */
+bool ray_poll_listener_restricted(const ray_poll_t* poll, int64_t listener_id);
 
 /* Run until ray_poll_exit is called. */
 int64_t ray_poll_run(ray_poll_t* poll);

@@ -346,6 +346,7 @@ ray_t*    ray_env_global_path(int64_t sym_id);
  * scope frame the name is also one the frame hides, so until the frame is
  * popped compiled call sites naming it resolve it on every run (#2038). */
 ray_err_t ray_env_let_local_rows(int64_t sym_id, ray_t* val, uint8_t rows);
+bool ray_env_query_let(int64_t name);
 /* Whether a `let` in a frame still on a stack may bind `sym` (a dotted
  * name by its first segment): false only when none does. */
 bool      ray_env_shadowed(int64_t sym);
