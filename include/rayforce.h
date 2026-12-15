@@ -1246,8 +1246,9 @@ void ray_poll_set_restricted(ray_poll_t* poll, bool restricted);
  * native handshake carries the credentials in one length byte, NUL
  * included, as "user:password" (at least ":password"), so 253 bytes. */
 #define RAY_POLL_PASSWORD_MAX 253
-/* Configure one optional password for every listener on the poll, native IPC
- * and embedder-provided wire protocols alike. A NULL/empty password disables
+/* Configure the poll default. Native IPC listeners without an override
+ * use it, as does an embedder-provided wire protocol that checks its
+ * logins with ray_poll_auth_check. A NULL/empty password disables default
  * authentication. A password longer than RAY_POLL_PASSWORD_MAX can never be
  * sent, so it is not cut to a prefix: the poll then refuses every login
  * (it fails closed), and the server's -u / -U refuse to start with one.
@@ -1307,10 +1308,12 @@ void ray_poll_listener_close(ray_poll_t* poll, int64_t id);
  * connections accepted from then on: native IPC reads it at accept, so a
  * login already pending, or a connection already open, keeps the password
  * and role it was accepted under even when the listener is closed meanwhile.
- * An embedder wire should do the same: read
- * ray_poll_listener_auth_required and ray_poll_listener_restricted at accept,
- * and check the login with ray_poll_listener_auth_check while the listener
- * still exists.  Call from the thread that owns poll.
+ * An embedder wire that applies a listener's setting should do the same,
+ * passing an id these calls recognize (one ray_ipc_listen_at returned and
+ * not yet closed): read ray_poll_listener_auth_required and
+ * ray_poll_listener_restricted at accept, and check the login with
+ * ray_poll_listener_auth_check while the listener still exists.  Any other
+ * id fails closed.  Call from the thread that owns poll.
  *
  * Embedders can require this API with RAY_POLL_LISTENER_AUTH_API. */
 #define RAY_POLL_LISTENER_AUTH_API 1
