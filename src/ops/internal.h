@@ -93,6 +93,9 @@ extern _Thread_local int64_t ray_plan_names_refused_for_test;
  * percentile or quantile of a membership under by: has rows to read. */
 extern int64_t ray_in_by_where_runs_for_test;
 extern int64_t ray_in_by_where_rows_for_test;   /* the rows those masks read */
+/* Test seam (query.c): the if conditions a keyless select asked over its
+ * rows, a run each, to find the arm a helper's if takes (#2342). */
+extern int64_t ray_if_twin_probes_for_test;
 #endif
 
 /* Test seam (DEBUG): a holistic aggregate's per-group buffers fail their

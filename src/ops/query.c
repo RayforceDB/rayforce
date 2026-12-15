@@ -45844,10 +45844,11 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
                    ? ray_select_impl(&outer, 1, plan | SELECT_SCALAR_AGGS_SPLIT) : outer;
             if (outer && !RAY_IS_ERR(outer)) ray_release(outer);
         }
-        if (ik && !RAY_IS_ERR(ik)) ray_release(ik);
-        if (iv && !RAY_IS_ERR(iv)) ray_release(iv);
-        if (ok && !RAY_IS_ERR(ok)) ray_release(ok);
-        if (ov && !RAY_IS_ERR(ov)) ray_release(ov);
+        /* a builder that failed is its oom error, freed as one */
+        ray_t* parts[4] = { ik, iv, ok, ov };
+        for (int p = 0; p < 4; p++)
+            if (parts[p] && RAY_IS_ERR(parts[p])) ray_error_free(parts[p]);
+            else if (parts[p]) ray_release(parts[p]);
         if (kept) ray_release(kept);
         if (!result) result = ray_error("oom", NULL);
     }
@@ -54009,6 +54010,12 @@ static ray_t* if_twin_keep(ray_t* e, ray_t* a, ray_t** err) {
     return out;
 }
 
+#ifdef DEBUG
+/* Test seam: the if conditions if_twin_taken asked, each a run of the
+ * select over the rows it keeps. */
+int64_t ray_if_twin_probes_for_test;
+#endif
+
 /* `e` with each `if` (if_twin_one) replaced by the arm it takes over the
  * rows `dict` keeps, owned; NULL when a condition is not fit to write in,
  * or raises.  `keep`: the if stays, each of its arms the arm it takes (a
@@ -54021,6 +54028,9 @@ static ray_t* if_twin_taken(ray_t* e, ray_t* dict, ray_t* tbl, int64_t kid, unsi
         int64_t j = 1;
         for (; j + 1 < e->len; j += 2) {
             if (if_twin_agg_fn(el[j], tbl, false, 0, err) || *err) return NULL;
+#ifdef DEBUG
+            ray_if_twin_probes_for_test++;
+#endif
             ray_t* t = if_twin_alone(dict, tbl, kid, el[j], false, plan);
             if (!t || RAY_IS_ERR(t)) { if (t && !*err) *err = t; else if (t) ray_error_free(t); return NULL; }
             ray_t* c = t->type == RAY_TABLE ? ray_table_col(t, kid) : NULL;
@@ -54051,6 +54061,28 @@ static ray_t* if_twin_taken(ray_t* e, ray_t* dict, ray_t* tbl, int64_t kid, unsi
     ray_t** os = (ray_t**)ray_data(out);
     for (int64_t i = 1; i < out->len; i++) {
         ray_t* a = if_twin_taken(os[i], dict, tbl, kid, plan, keep, err);
+        if (!a && os[i]) { ray_release(out); return NULL; }
+        if (os[i]) ray_release(os[i]);
+        os[i] = a;   /* owned */
+    }
+    return out;
+}
+
+/* What if_twin_taken(e, .., keep = true, ..) answers, built from `t`, the
+ * answer of if_twin_taken(e, .., keep = false, ..) (not NULL): each if's
+ * condition probes, full runs of the select, are not run again.  Owned;
+ * NULL when an arm taken is not a scalar, or on *err. */
+static ray_t* if_twin_kept_of(ray_t* e, ray_t* t, ray_t** err) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len || !if_twin_has_if(e)) { if (e) ray_retain(e); return e; }
+    ray_t** el = (ray_t**)ray_data(e);
+    if (ray_is_cond_fn(walk_head_form(el[0])))
+        return t && t->type < 0 ? if_twin_keep(e, t, err) : NULL;
+    ray_t* out = ray_alloc_copy(e);
+    if (!out || RAY_IS_ERR(out)) { if (!*err) *err = out ? out : ray_error("oom", NULL); return NULL; }
+    ray_t** os = (ray_t**)ray_data(out);
+    ray_t** ts = (ray_t**)ray_data(t);
+    for (int64_t i = 1; i < out->len; i++) {
+        ray_t* a = if_twin_kept_of(os[i], ts[i], err);
         if (!a && os[i]) { ray_release(out); return NULL; }
         if (os[i]) ray_release(os[i]);
         os[i] = a;   /* owned */
@@ -54130,22 +54162,37 @@ static bool if_twin_keep_scalar(ray_t* e, ray_t** taken, ray_t* tbl, ray_t** err
  * never evaluated, by the look or by the written select (#2335).  A
  * scalar needs the if's aggregate conditions to keep its shape (#2342).
  * A literal vector taken, [7 8], is written alone: the if written in the
- * query gives that whole vector too. */
-static ray_t* if_twin_form(ray_t* x, ray_t* dict, ray_t* tbl, int64_t kid, unsigned plan, ray_t** err) {
+ * query gives that whole vector too.
+ * When x itself is answered after its arms were looked at, *known is set
+ * and *kept is if_twin_taken(x, .., keep = true, ..), owned or NULL, so a
+ * retry after the written x raised does not probe the conditions again. */
+static ray_t* if_twin_form(ray_t* x, ray_t* dict, ray_t* tbl, int64_t kid, unsigned plan, ray_t** err,
+                           ray_t** kept, bool* known) {
+    *kept = NULL;
+    *known = false;
     if (if_twin_lazy_arm(x, tbl, false, 0)) {
         ray_t* t = if_twin_taken(x, dict, tbl, kid, plan, false, err);
         bool fit = t && !*err && !if_twin_agg_fn(t, tbl, true, 0, err) && !*err;
         bool col = fit && !expr_reads_no_column(t, tbl) && !select_fallback_has_agg(t);
-        if (col || (fit && ray_is_vec(t)) || (fit && if_twin_keep_scalar(x, &t, tbl, err))) {
+        bool vec = fit && ray_is_vec(t);
+        /* before if_twin_keep_scalar, which may edit t and still fail */
+        ray_t* k = t && !*err && !col && !vec ? if_twin_kept_of(x, t, err) : NULL;
+        if (col || vec || (fit && !*err && if_twin_keep_scalar(x, &t, tbl, err))) {
+            if (k) ray_release(k);
             ray_release(x);
             return t;
         }
         if (t) ray_release(t);
-        if (*err) { ray_release(x); return NULL; }
+        if (*err) { if (k) ray_release(k); ray_release(x); return NULL; }
+        *kept = k;
+        *known = true;
         if (fit) return x;
         /* no arm known, or the one taken is not fit: as below, whose
          * if_twin_taken would find the same */
         if (!if_twin_agg_fn(x, tbl, false, 0, err) && !*err) return x;
+        if (k) ray_release(k);
+        *kept = NULL;
+        *known = false;
         ray_release(x);
         return NULL;
     }
@@ -54154,8 +54201,12 @@ static ray_t* if_twin_form(ray_t* x, ray_t* dict, ray_t* tbl, int64_t kid, unsig
     ray_t* t = *err ? NULL : if_twin_taken(x, dict, tbl, kid, plan, false, err);
     bool fit = t && !*err && !if_twin_agg_fn(t, tbl, true, 0, err) && !*err;
     if (fit && !expr_reads_no_column(t, tbl)) { ray_release(x); return t; }
+    if (fit) {
+        *kept = if_twin_kept_of(x, t, err);
+        *known = !*err;
+    }
     if (t) ray_release(t);
-    if (fit) return x;
+    if (fit && !*err) return x;
     ray_release(x);
     return NULL;
 }
@@ -54478,8 +54529,12 @@ static ray_t* select_if_twins_run(ray_t* dict, ray_t* tbl, unsigned plan) {
         if (kid != rid[0] && !query_expr_effect_free(vs[i])) fx = true;
     }
     ray_t* hdr = NULL;
-    ray_t** xs = (ray_t**)scratch_alloc(&hdr, (size_t)nd * sizeof(ray_t*));
+    /* xs, then each output's kept form (if_twin_form) and whether it is known */
+    ray_t** xs = (ray_t**)scratch_alloc(&hdr, (size_t)nd * (2 * sizeof(ray_t*) + sizeof(bool)));
     if (!xs) return ray_error("oom", NULL);
+    ray_t** ks = xs + nd;
+    bool* known = (bool*)(ks + nd);
+    for (int64_t i = 0; i < nd; i++) { ks[i] = NULL; known[i] = false; }
     ray_t* out = if_once_select(dict, tbl, xs, fx, false, plan);
     if (out || fx) { scratch_free(hdr); return out; }
     ray_t* r = NULL;
@@ -54504,7 +54559,7 @@ static ray_t* select_if_twins_run(ray_t* dict, ray_t* tbl, unsigned plan) {
                    * arm reads a column; the helper gives the arm taken */
                   (ray_table_nrows(tbl) == 0 && expr_refs_row_column(x, tbl)) ||
                   if_twin_captured(x, keys, vs, i, rid, 0))) { ray_release(x); x = NULL; }
-        if (x && !r) x = if_twin_form(x, dict, tbl, sym_cell_runtime_id(keys, i), plan, &r);
+        if (x && !r) x = if_twin_form(x, dict, tbl, sym_cell_runtime_id(keys, i), plan, &r, &ks[i], &known[i]);
         xs[i] = x;
         nx += x != NULL;
         nx_taken |= x != NULL;
@@ -54515,14 +54570,15 @@ static ray_t* select_if_twins_run(ray_t* dict, ray_t* tbl, unsigned plan) {
         /* the written forms raised: an arm not taken may be what raised,
          * which the direct call never runs.  Each if whose taken arm is a
          * scalar is written once more with that arm in every arm, and run
-         * once (#2342) */
+         * once (#2342); its conditions were probed by if_twin_form */
         bool kept = false;
         for (int64_t i = 0; i < nd && !r && !kept; i++) kept = xs[i] && if_twin_has_if(xs[i]);
         if (kept) {
             bool written = false;
             for (int64_t i = 0; i < nd && !r; i++) {
                 if (!xs[i] || !if_twin_has_if(xs[i])) continue;
-                ray_t* t = if_twin_taken(xs[i], dict, tbl, sym_cell_runtime_id(keys, i), plan, true, &r);
+                ray_t* t = known[i] ? ks[i] : if_twin_taken(xs[i], dict, tbl, sym_cell_runtime_id(keys, i), plan, true, &r);
+                ks[i] = NULL;
                 if (t) { ray_release(xs[i]); xs[i] = t; written = true; }
             }
             if (written && !r) r = if_twin_all(base, keys, xs, nd, plan);
@@ -54547,6 +54603,7 @@ static ray_t* select_if_twins_run(ray_t* dict, ray_t* tbl, unsigned plan) {
         }
     }
     if (base) ray_release(base);
+    for (int64_t i = 0; i < nd; i++) if (ks[i]) { ray_release(ks[i]); ks[i] = NULL; }
     for (int64_t i = 0; i < nd; i++) if (xs[i]) { ray_release(xs[i]); xs[i] = NULL; }
     /* a written form raised: the helpers written as their ifs and run once,
      * the error the select's, as the direct call raises it (#2223); nothing
