@@ -189,8 +189,11 @@ A table is a `ray_t` with `type = RAY_TABLE` (98). Internally it contains:
 
 ```c
 // C API: add a column to a new table
-ray_t* tbl = ray_table_new(3);               // capacity for 3 columns
-tbl = ray_table_add_col(tbl, sym_id, col_vec); // consumes tbl, retains col_vec on success
+ray_t* col_vec = ray_vec_new(RAY_I64, 3);      // owned by the caller
+// ... fill col_vec ...
+ray_t* tbl = ray_table_new(3);                 // capacity for 3 columns
+tbl = ray_table_add_col(tbl, sym_id, col_vec); // consumes tbl; never consumes col_vec
+ray_release(col_vec);                          // drop the caller's ref on every path
 if (!tbl || RAY_IS_ERR(tbl)) return tbl;       // propagate failure to the caller
 
 // Access
@@ -200,6 +203,12 @@ int64_t nr = ray_table_nrows(tbl);           // row count
 int64_t nc = ray_table_ncols(tbl);           // column count
 ray_t* sch = ray_table_schema(tbl);          // I64 vec of col name IDs
 ```
+
+`ray_table_add_col` consumes `tbl` on success and on error: use only the
+returned value afterwards. It never consumes `col_vec`. On success the table
+holds its own reference to the column; on error it holds none. Either way the
+caller still owns its reference, so release `col_vec` right after the call,
+before any early return.
 
 Rayfall's `table` rejects columns of unequal length. In C, `ray_table_add_col`
 checks that the column is list/vector-like but does not compare row counts
@@ -214,13 +223,12 @@ column, so it cannot tell you whether the others match.
 | `ray_table_set_col_name(tbl, idx, id)` | Rename column at index |
 | `ray_table_schema(tbl)` | Get the full schema as an I64 vector |
 
-`ray_table_set_col_name` also allows duplicate and empty names. Hold the
-only reference to the table and use a valid index (an out-of-range index
-is a no-op returning `RAY_OK`). Check for `RAY_ERR_OOM`, which leaves the
-table unchanged. For example, swapping
-two names can temporarily give both columns the same name. Keep intermediate
-states private. Before querying, sharing or serializing the table, ensure
-that every name is distinct and nonempty and all columns have the same row
+`ray_table_set_col_name` also allows duplicate and empty names. For
+example, swapping two names can temporarily give both columns the same name.
+Hold the only reference to the table and use a valid index (an out-of-range
+index is a no-op returning `RAY_OK`). Check for `RAY_ERR_OOM`, which leaves the
+table unchanged. Keep intermediate states private. Before querying, sharing
+or serializing the table, ensure that every name is distinct and nonempty and all columns have the same row
 count. Serialization can succeed even when `de` or the IPC receiver will
 reject the table with a `domain` error.
 
