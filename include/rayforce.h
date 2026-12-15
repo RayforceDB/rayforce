@@ -1246,8 +1246,9 @@ void ray_poll_set_restricted(ray_poll_t* poll, bool restricted);
  * native handshake carries the credentials in one length byte, NUL
  * included, as "user:password" (at least ":password"), so 253 bytes. */
 #define RAY_POLL_PASSWORD_MAX 253
-/* Configure one optional password for every listener on the poll, native IPC
- * and embedder-provided wire protocols alike. A NULL/empty password disables
+/* Configure the poll default. Native IPC listeners without an override
+ * use it, as does an embedder-provided wire protocol that checks its
+ * logins with ray_poll_auth_check. A NULL/empty password disables default
  * authentication. A password longer than RAY_POLL_PASSWORD_MAX can never be
  * sent, so it is not cut to a prefix: the poll then refuses every login
  * (it fails closed), and the server's -u / -U refuse to start with one.
@@ -1272,8 +1273,11 @@ bool ray_poll_auth_restricted(const ray_poll_t* poll);
  * or -1 with errno set (EINVAL for a host that is not an address). */
 int64_t ray_ipc_listen_at(ray_poll_t* poll, const char* host, uint16_t port);
 /* The port the listener id is bound to (from getsockname), or -1 when id is
- * not a TCP listener of poll: this one, or one an embedder registered for
- * its own wire protocol. */
+ * not a TCP listener of poll.  A listener here is one ray_ipc_listen_at
+ * opened (as -p and .sys.listen do): that call marks the selector it
+ * registers.  This header has no call that registers a socket of an
+ * embedder's own wire protocol as a listener; a selector registered
+ * through internal headers counts only if it carries that same mark. */
 int  ray_poll_listener_port(ray_poll_t* poll, int64_t id);
 /* Stop listening: the listener id is closed and its port is free again.
  * The connections it accepted stay open; connections the kernel had queued
@@ -1286,8 +1290,10 @@ void ray_poll_listener_close(ray_poll_t* poll, int64_t id);
  *
  * One poll can serve, say, a read-only port with one password and a
  * read-write port with another.  A listener here is what
- * ray_poll_listener_port answers for: one ray_ipc_listen_at opened, or one
- * an embedder registered for its own wire protocol.
+ * ray_poll_listener_port answers for: one ray_ipc_listen_at opened.  A
+ * socket an embedder registers for its own wire protocol is not one unless
+ * it carries the listener mark ray_ipc_listen_at sets, which this header
+ * gives no way to set.
  *
  * A listener with no setting of its own uses the poll's (ray_poll_auth_set,
  * ray_poll_set_restricted), as before.  Outbound connections
@@ -1302,10 +1308,12 @@ void ray_poll_listener_close(ray_poll_t* poll, int64_t id);
  * connections accepted from then on: native IPC reads it at accept, so a
  * login already pending, or a connection already open, keeps the password
  * and role it was accepted under even when the listener is closed meanwhile.
- * An embedder wire should do the same: read
- * ray_poll_listener_auth_required and ray_poll_listener_restricted at accept,
- * and check the login with ray_poll_listener_auth_check while the listener
- * still exists.  Call from the thread that owns poll.
+ * An embedder wire that applies a listener's setting should do the same,
+ * passing an id these calls recognize (one ray_ipc_listen_at returned and
+ * not yet closed): read ray_poll_listener_auth_required and
+ * ray_poll_listener_restricted at accept, and check the login with
+ * ray_poll_listener_auth_check while the listener still exists.  Any other
+ * id fails closed.  Call from the thread that owns poll.
  *
  * Embedders can require this API with RAY_POLL_LISTENER_AUTH_API. */
 #define RAY_POLL_LISTENER_AUTH_API 1

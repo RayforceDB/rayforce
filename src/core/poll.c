@@ -165,7 +165,8 @@ ray_poll_auth_t* ray_poll_auth_for_accept(const ray_selector_t* listener, bool* 
 }
 
 /* The listener `id` names, as ray_poll_listener_port finds it: a TCP
- * listener of poll that is not being closed, native or an embedder's. */
+ * listener of poll that is not being closed and carries the listener mark
+ * ray_ipc_listen_at sets (rayforce.h offers no other way to set it). */
 static ray_selector_t* listener_sel(const ray_poll_t* poll, int64_t id)
 {
     ray_selector_t* sel = ray_poll_get((ray_poll_t*)poll, id);
