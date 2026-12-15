@@ -2368,6 +2368,10 @@ ray_err_t ray_splay_probe_schema(const char* dir, bool* has) {
     for (int attempt = 1;; attempt++) {
         bool active;
         ray_err_t err = splay_current_dir(dir, resolved, sizeof(resolved), &active);
+        /* a .current longer than the system resolves (macOS counts the
+         * target of a link in the path against its limit): a path that does
+         * not fit, as one too long for the buffer is, not an I/O fault */
+        if (err == RAY_ERR_IO && errno == ENAMETOOLONG) return RAY_ERR_RANGE;
         if (err != RAY_OK) return err;   /* an unreadable or broken .current */
         if (!active) {
             int n = snprintf(resolved, sizeof(resolved), "%s", dir);
@@ -2385,6 +2389,7 @@ ray_err_t ray_splay_probe_schema(const char* dir, bool* has) {
         int why = splay_retry(dir, resolved, attempt, t0);
         if (why == 1) continue;                 /* a publish replaced it: again */
         if (why < 0) return why == -1 ? RAY_ERR_CANCEL : RAY_ERR_IO;
+        if (e == ENAMETOOLONG) return RAY_ERR_RANGE;   /* as the .current above */
         /* a directory with neither a manifest nor a schema is not a table; a
          * manifest naming a generation without one is a broken table */
         if (e != ENOENT) return RAY_ERR_IO;

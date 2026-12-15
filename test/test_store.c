@@ -2025,6 +2025,7 @@ static void parted_append_teardown(void) {
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_lck"));
     (void)unlink(ray_test_tmp("/tmp/rf_parted_append_flt.sym"));
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_tgt"));
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_nlg"));
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_case"));
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rf_parted_append_plc"));
     ray_runtime_destroy(g_append_rt);
@@ -2440,6 +2441,119 @@ static test_result_t test_parted_append_target_unreadable(void) {
     PASS();
 }
 #undef TGT
+
+/* .db.parted.append (#2797): a table path the system refuses for its length.
+ * macOS counts the target of a link in a path (/tmp and /var are
+ * /private/...) against its 1024-byte limit, so a path whose text fits the
+ * append's checks can still fail with ENAMETOOLONG there (NAME_LONG makes
+ * the append's table lookups fail so, as they do on macOS).  That is a path
+ * too long, answered as the length checks answer one (domain, before
+ * anything is written): not an I/O fault, and not a table taken for absent,
+ * which would stage an empty copy or a new table beside the one there.
+ * A later key is always staged: its staged path is checked before any
+ * partition is looked at, so a deep root refuses it for its length whatever
+ * the lookups would meet.  Disarmed, the same appends go through, and an
+ * I/O fault elsewhere is still io (target_unreadable, root_faults). */
+#define NLG "/tmp/rf_parted_append_nlg"
+static test_result_t nlg_refused(const char* q, const char* want_msg) {
+    ray_t* r = append_eval(q);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "domain");
+    const char* m = ray_err_msg(r);
+    TEST_ASSERT_TRUE(m && strstr(m, want_msg));
+    TEST_ASSERT_TRUE(!strstr(m, "fill") && !strstr(m, "published"));
+    ray_error_free(r);
+    PASS();
+}
+static test_result_t test_parted_append_name_too_long(void) {
+    ray_t* r = append_eval("(do (.sys.exec \"rm -rf " NLG "\") "
+                           "(set R \"" NLG "/r\") "
+                           "(.db.parted.append R 't 2024.01.15 (table [v] (list [1]))) "
+                           "(.sys.exec (format \"ls -laR %/ | grep -v '^total' | grep -v ' \\\\.\\\\.\\\\?$' "
+                           "| awk '{print $NF, $5}' > %/../before\" R R)) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    const char* same = "(.sys.exec (format \"ls -laR %/ | grep -v '^total' | grep -v ' \\\\.\\\\.\\\\?$' "
+                       "| awk '{print $NF, $5}' | diff - %/../before\" R R))";
+    TEST_ASSERT_EQ_I(parted_append_count(same), 0);
+
+    const char* added_last  = "(.db.parted.append R 'u 2024.01.15 (table [w] (list [7])))";
+    const char* added_later = "(.db.parted.append R 'u 2024.01.16 (table [w] (list [8])))";
+    const char* grow        = "(.db.parted.append R 't 2024.01.15 (table [v] (list [2])))";
+    const char* later       = "(.db.parted.append R 't 2024.01.16 (table [v] (list [3])))";
+    const char* why = "longer than the system resolves";
+    test_result_t tr;
+
+    /* refused on every path, nothing written: no new table or partition,
+     * no staging directory, no generation, the listing byte for byte */
+    ray_parted_test_fault(RAY_PA_FAULT_NAME_LONG);
+    tr = nlg_refused(added_last, why);
+    if (tr.status == TEST_PASS) tr = nlg_refused(added_later, why);
+    if (tr.status == TEST_PASS) tr = nlg_refused(grow, why);
+    if (tr.status == TEST_PASS) tr = nlg_refused(later, why);
+    ray_parted_test_fault(0);
+    if (tr.status != TEST_PASS) return tr;
+    TEST_ASSERT_EQ_I(parted_append_count(same), 0);
+    TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get R 't))"), 1);
+
+    /* disarmed: each goes through */
+    r = append_eval(added_last);
+    TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r)); if (r) ray_release(r);
+    r = append_eval(grow);
+    TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r)); if (r) ray_release(r);
+    r = append_eval(later);
+    TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r)); if (r) ray_release(r);
+    r = append_eval(added_later);
+    TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r)); if (r) ray_release(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get R 't) 'v))"), 6);
+    TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get R 'u) 'w))"), 15);
+    TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"[ -z \\\"$(ls -A % | grep parted-append)\\\" ]\" R))"), 0);
+
+    /* a deep root (750 bytes, whatever the temporary directory): a later
+     * key for a 255-byte table name is refused by its staged path's length
+     * before any partition is looked at (armed, a lookup would say
+     * otherwise); the last partition's table still grows in place */
+    r = append_eval("(do (set P (format \"" NLG "/%/%\" (take \"a\" 240) (take \"b\" 240))) "
+                    "(set L (format \"%/%\" P (take \"c\" (- 750 (+ (count P) 4))))) "
+                    "(.sys.exec (format \"mkdir -p %\" L)) (set D (format \"%/db\" L)) "
+                    "(.db.parted.append D 't 2024.01.15 (table [v] (list [1]))) (count D))");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->i64, 750);
+    ray_release(r);
+    ray_parted_test_fault(RAY_PA_FAULT_NAME_LONG);
+    tr = nlg_refused("(.db.parted.append D (as 'SYM (take \"u\" 255)) 2024.01.16 (table [v] (list [2])))",
+                     "staged path");
+    ray_parted_test_fault(0);
+    if (tr.status != TEST_PASS) return tr;
+    TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"[ ! -e %/2024.01.16 ] && "
+                                         "[ -z \\\"$(ls -A % | grep parted-append)\\\" ]\" D D))"), 0);
+    /* disarmed, the same refusal (the length decides, not the lookup) */
+    tr = nlg_refused("(.db.parted.append D (as 'SYM (take \"u\" 255)) 2024.01.16 (table [v] (list [2])))",
+                     "staged path");
+    if (tr.status != TEST_PASS) return tr;
+    r = append_eval("(.db.parted.append D 't 2024.01.15 (table [v] (list [2])))");
+    TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r)); if (r) ray_release(r);
+    r = append_eval("(.db.parted.append D 't 2024.01.16 (table [v] (list [3])))");
+    TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r)); if (r) ray_release(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get D 't) 'v))"), 6);
+
+#ifndef RAY_OS_WINDOWS
+    /* control: an unrelated fault is still io, not a length refusal: the
+     * table's entry in a partition a dangling link (ENOENT through it) */
+    TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"mv %/2024.01.15/t %/t.kept && "
+                                         "ln -s nowhere %/2024.01.15/t\" R R R))"), 0);
+    r = append_eval("(.db.parted.append R 't 2024.01.17 (table [v] (list [9])))");
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "io");
+    TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), "cannot read table") &&
+                     !strstr(ray_err_msg(r), "longer than"));
+    ray_error_free(r);
+    TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"[ ! -e %/2024.01.17 ] && "
+                                         "rm %/2024.01.15/t && mv %/t.kept %/2024.01.15/t\" R R R R))"), 0);
+    TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get R 't) 'v))"), 6);
+#endif
+    PASS();
+}
+#undef NLG
 
 /* .db.parted.append (#2797): a table is named as its directory is listed.
  * Where a lookup finds the table under another spelling (FOLD_CASE: looked
@@ -10092,6 +10206,7 @@ const test_entry_t store_entries[] = {
     { "store/parted_append_strict_siblings", test_parted_append_strict_siblings, append_setup, parted_append_teardown },
     { "store/parted_append_root_faults",    test_parted_append_root_faults,    append_setup, parted_append_teardown },
     { "store/parted_append_target_unreadable", test_parted_append_target_unreadable, append_setup, parted_append_teardown },
+    { "store/parted_append_name_too_long",  test_parted_append_name_too_long,  append_setup, parted_append_teardown },
     { "store/parted_append_case_alias",     test_parted_append_case_alias,     append_setup, parted_append_teardown },
     { "store/parted_append_lock_churn",     test_parted_append_lock_churn,     append_setup, parted_append_teardown },
     { "store/parted_append_placed_rollback", test_parted_append_placed_rollback, append_setup, parted_append_teardown },

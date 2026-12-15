@@ -94,6 +94,10 @@ void      ray_parted_test_fail_list(bool on);
 #define RAY_PA_FAULT_STAGE_SYNC 4u
 #define RAY_PA_FAULT_SYM_STAT   8u
 #define RAY_PA_FAULT_FOLD_CASE  16u
+/* NAME_LONG: the append's stat of a table's path in a partition fails with
+ * ENAMETOOLONG, as macOS fails one whose path, its links resolved (/tmp is
+ * /private/tmp), passes the 1024-byte limit although its text fits */
+#define RAY_PA_FAULT_NAME_LONG  32u
 void      ray_parted_test_fault(unsigned mask);
 /* test hook: the next `replacements` lock attempts of an append find the
  * root's lock file removed (the root too, when empty) just after taking it,

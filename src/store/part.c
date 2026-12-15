@@ -1211,12 +1211,22 @@ static _Atomic bool g_fail_list;   /* test hook: ray_parted_test_fail_list */
 
 void ray_parted_test_fail_list(bool on) { atomic_store(&g_fail_list, on); }
 
-/* strict: is pdir's entry `tdir` a table?  RAY_OK with *has, or the error */
+/* strict: is pdir's entry `tdir` a table?  RAY_OK with *has, or the error;
+ * RAY_ERR_RANGE when the system refuses the path for its length */
 static ray_err_t strict_table_entry(const char* tdir, bool* has) {
     *has = false;
     struct stat st;
-    if (stat(tdir, &st) != 0) {
+    int sr;
+    if (pa_fault(RAY_PA_FAULT_NAME_LONG)) { errno = ENAMETOOLONG; sr = -1; }
+    else sr = stat(tdir, &st);
+    if (sr != 0) {
         int e = errno;
+        /* a path the system will not resolve for its length: macOS counts
+         * the target of a link in it (/tmp, /var are /private/...) against
+         * its 1024-byte limit, so a path that fits here can still be too
+         * long there.  Not absent, not an I/O fault: a path that does not
+         * fit, as the length checks answer it */
+        if (e == ENAMETOOLONG) return RAY_ERR_RANGE;
 #ifndef RAY_OS_WINDOWS
         struct stat lst;
         /* removed since it was listed: gone, not unreadable */
@@ -2180,6 +2190,22 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
     }
     const char* target = cmp == 0 ? parts[np - 1] : name;   /* the spelling on disk */
 
+    /* A later key is always staged (in the root's dot directory, the table
+     * under "/p/"): its staged path is checked here, before any partition
+     * is probed for the table.  The sequence number only grows, so a name
+     * made with the current one is the shortest the staging can use; the
+     * exact check (other tables included) is made when staging. */
+    if (cmp > 0) {
+        char probe[PA_PATH_CAP];
+        if (!pa_path(probe, "%s/.parted-append-%lu-%lu", root, (unsigned long)getpid(),
+                     (unsigned long)atomic_load(&g_append_stage_seq)) ||
+            strlen(probe) + 2 + 1 + strlen(table_name) >= PA_PATH_CAP) {
+            err = ray_error("domain", ".db.parted.append: the staged path of table %s is longer than %d bytes; shorten the root or the table names",
+                            EPATH(table_name), PA_PATH_CAP - 1);
+            goto done;
+        }
+    }
+
     /* The table: in every partition, or in none (it is new to the root). */
     int64_t nhas = 0;
     for (int64_t p = 0; p < np; p++)
@@ -2193,6 +2219,16 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
         if (!has) { err = ray_error("oom", NULL); goto done; }
         for (int64_t p = 0; p < np; p++) {
             ray_err_t pe = pa_probe_table(root, parts[p], table_name, &has[p]);
+            if (pe == RAY_ERR_RANGE) {
+                /* its length fits the checks above, but not what the system
+                 * resolves (a link in the root counts its target on macOS):
+                 * no table there can be read or written; refused as a path
+                 * too long, before anything is written */
+                err = ray_error("domain", ".db.parted.append: the path of table %s in partition %s is longer than the system resolves "
+                                "(a symbolic link in the root counts its target); shorten the root or the table name",
+                                EPATH(table_name), parts[p]);
+                goto done;
+            }
             if (pe != RAY_OK) {
                 err = ray_error(ray_err_code_str(pe), ".db.parted.append: cannot read table %s in partition %s (%s)",
                                 EPATH(table_name), parts[p], ray_err_code_str(pe));
@@ -2282,6 +2318,13 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
         char ldir[PA_PATH_CAP];
         ray_err_t ce = pa_path(ldir, "%s/%s", root, parts[np - 1]) ? RAY_OK : RAY_ERR_RANGE;
         if (ce == RAY_OK) ce = collect_table_dirs(ldir, &others, &nothers, true);
+        if (ce == RAY_ERR_RANGE) {
+            /* a table of the last partition whose path does not fit (here,
+             * or as the system resolves it): it cannot be copied */
+            err = ray_error("domain", ".db.parted.append: a table path in partition %s is longer than the system resolves; "
+                            "shorten the root or the table names", parts[np - 1]);
+            goto done;
+        }
         if (ce != RAY_OK) {
             err = ray_error(ray_err_code_str(ce), ".db.parted.append: cannot list the tables of partition %s (%s)",
                             parts[np - 1], ray_err_code_str(ce));
