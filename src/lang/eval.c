@@ -9080,6 +9080,10 @@ static void ray_register_builtins(void) {
     /* Transport policy: which faster road a connection may move to.
      * Privileged — it decides what this process offers its peers. */
     register_vary(  ".ipc.transport", RAY_FN_RESTRICTED, ray_ipc_transport_fn);
+    /* Receive timing (#2810): privileged to set; the arrival of the request
+     * being served is anyone's to read. */
+    register_vary(  ".ipc.rxtime", RAY_FN_RESTRICTED, ray_ipc_rxtime_fn);
+    register_vary(  ".ipc.arrived", RAY_FN_NONE, ray_ipc_arrived_fn);
 
     /* Multicast/pub-sub over IPC.  Subscriptions are allowed under
      * restricted IPC; publishing stays privileged. */
@@ -9175,6 +9179,7 @@ static void ray_register_builtins(void) {
     register_vary(".sys.prof",  RAY_FN_NONE, ray_prof_fn);
     register_vary(".sys.querylog",        RAY_FN_NONE,       ray_qlog_fn);
     register_vary(".sys.querylog.stats",  RAY_FN_NONE,       ray_qlog_stats_fn);
+    register_vary(".sys.querylog.timing", RAY_FN_NONE,       ray_qlog_timing_fn);
     register_vary(".sys.querylog.enable", RAY_FN_RESTRICTED, ray_qlog_enable_fn);
     register_vary(".sys.join.par.min",    RAY_FN_RESTRICTED, ray_join_par_min_fn);
     register_vary(".sys.profile",         RAY_FN_NONE,       ray_callprof_fn);

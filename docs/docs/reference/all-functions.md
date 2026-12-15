@@ -312,10 +312,12 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.graph.topsort` | Topological sort (Kahn) |
 | `.graph.var-expand` | BFS variable-depth expansion with optional path tracking |
 | `.idx.info` | Dict describing the attached index, or a table column's format |
+| `.ipc.arrived` | When the IPC request being served arrived, as a timestamp (the kernel's receive time of its final byte, with `.ipc.rxtime` on); null outside a request or when not known |
 | `.ipc.auto_journal_eval` | `true` while evaluating inside an auto-journaled IPC request (the request itself is the journal entry and `.log.write` refuses), `false` otherwise |
 | `.ipc.handle` | Current connection handle inside any `.ipc.on.*` hook, `-1` outside |
 | `.ipc.handles` | Every open IPC connection of this process as a table, one row per connection in handle order: the columns of `(.ipc.handle h)` and `opened`, when it was accepted or opened. Allowed under `-U` |
 | `.ipc.open` | Open a connection to host:port (optional connect timeout in ms, or an options dict with `timeout`, `compress`, `keepalive`, `transport`), returns handle |
+| `.ipc.rxtime` | Read or set receive timing (Linux, plain TCP, off by default): inbound requests carry the kernel's receive time of their final byte, read by `.ipc.arrived` and `.sys.querylog.timing`; returns the setting in force |
 | `.ipc.send` | Send a value over an IPC handle (sync request); optional third argument is a deadline in ms |
 | `.ipc.transport` | Read or set the transport policy, `'auto`, `'tcp`, `'shm` or `'rdma`: what this process offers as a server and asks for as a client |
 | `.ipc.txlimit` | Transmit backlog policy: `()` reads the process default, `(bytes [frames])` sets it, `(h bytes frames)` overrides one connection |
@@ -355,6 +357,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.sys.querylog` | Ambient per-query statistics ring as a table (opt-in via `-Q` / `.sys.querylog.enable`); a `seq` column numbers every logged query from 1, and `(.sys.querylog n)` answers only the rows with `seq >= n` |
 | `.sys.querylog.enable` | Toggle query-statistics logging; returns new state |
 | `.sys.querylog.stats` | The query-statistics ring's counters: `next` seq, rows `dropped` by the wrap, `capacity` |
+| `.sys.querylog.timing` | Receive timing of the rows `(.sys.querylog from)` answers, as a table keyed by `seq`: `arrived` (timestamp) and `queued-ms` (wait before the server took the request up), null where not known (see `.ipc.rxtime`) |
 | `.sys.timeit` | Toggle / set the per-expression profiler |
 | `.time.local` | Current wall-clock timestamp in local time (a timestamp carries no zone), at the system clock's full resolution |
 | `.time.mono` | Monotonic clock in milliseconds from a platform-defined epoch, for intervals and timer deadlines |
@@ -1120,6 +1123,7 @@ System interaction, metaprogramming, diagnostics, and runtime inspection.
 | `.sys.profile.reset` | nullary | restricted | Drop the call profiler's rows | `(.sys.profile.reset)` |
 | `.sys.querylog` | variadic | — | Ambient per-query statistics ring as a table (opt-in via `-Q` / `.sys.querylog.enable`); a `seq` column numbers every logged query from 1, and `(.sys.querylog n)` answers only the rows with `seq >= n` | `(.sys.querylog)`, `(.sys.querylog 4200)` |
 | `.sys.querylog.stats` | variadic | — | The query-statistics ring's counters: `next` seq, rows `dropped` by the wrap, `capacity` | `(.sys.querylog.stats)` |
+| `.sys.querylog.timing` | variadic | — | Receive timing of the rows `(.sys.querylog from)` answers, as a table keyed by `seq`: `arrived` (timestamp) and `queued-ms` (wait before the server took the request up), null where not known (see `.ipc.rxtime`) | `(.sys.querylog.timing)`, `(.sys.querylog.timing 4200)` |
 | `.sys.querylog.enable` | variadic | restricted | Toggle query-statistics logging; returns new state | `(.sys.querylog.enable 1)` |
 | `.sys.join.par.min` | variadic | restricted | Read or set the probe-side rows from which a hash join's probe goes parallel; returns the value in effect | `(.sys.join.par.min 65536)` |
 | `.sys.info` | nullary | — | Host and process info (cores, page size, total memory, workers, pid, hostname) | `(.sys.info)` |
@@ -1214,6 +1218,8 @@ IPC for connecting to remote Rayforce instances. Uses binary serialization on th
 | `.ipc.auto_journal_eval` | variadic | — | `true` while evaluating inside an auto-journaled IPC request (the request itself is the journal entry and `.log.write` refuses), `false` otherwise | `(if (.ipc.auto_journal_eval) null (.log.write x))` |
 | `.ipc.txlimit` | variadic | restricted | Transmit backlog policy: `()` reads the process default, `(bytes [frames])` sets it, `(h bytes frames)` overrides one connection; a frame that would exceed a connection's limit is refused and a multicast subscriber is dropped and closed | `(.ipc.txlimit 8388608 64)` |
 | `.ipc.transport` | variadic | restricted | Read or set the transport policy, `'auto`, `'tcp`, `'shm` or `'rdma`: what this process offers as a server and asks for as a client | `(.ipc.transport 'tcp)` |
+| `.ipc.rxtime` | variadic | restricted | Read or set receive timing (Linux, plain TCP, off by default): inbound requests carry the kernel's receive time of their final byte, read by `.ipc.arrived` and `.sys.querylog.timing`; returns the setting in force | `(.ipc.rxtime 1)` |
+| `.ipc.arrived` | variadic | — | When the IPC request being served arrived, as a timestamp (the kernel's receive time of its final byte, with `.ipc.rxtime` on); null outside a request or when not known | `(.ipc.arrived)` |
 | `.mc.sub` | variadic | — | Subscribe the calling connection to a multicast topic (symbol or string); the filter argument must be null. Returns the sequence number the next publication will carry. A non-null filter raises `nyi`. See [Multicast topics](../storage/ipc.md#multicast) | `(.ipc.send h (list '.mc.sub "depth" null))` |
 | `.mc.unsub` | unary | — | Remove the calling connection's subscription to a topic; null; an unknown topic is not an error | `(.mc.unsub "depth")` |
 | `.mc.pub` | binary | restricted | Publish a payload to every subscriber of a topic as an async `(upd topic seq payload)`; returns the sequence number, or `0` when the topic has no subscribers (nothing is sent and the sequence does not advance) | `(.mc.pub "depth" batch)` |

@@ -3,7 +3,7 @@
 Process-level introspection (build, memory, host info) and command-style operations (shell-out, profiler toggle, IPC listener bind, env dump, GC trigger). The dotted `.sys.<name>` builtins are the typed entry points; `.sys.cmd` parses a colon-style command string and dispatches to the same handlers — used by the REPL's `:listen 5000` style commands.
 
 !!! note "Restricted under `-U`"
-    `.sys.exec`, `.sys.cmd`, `.sys.listen`, `.sys.listeners`, `.sys.querylog.enable`, `.sys.join.par.min`, `.sys.profile.enable`, `.sys.profile.reset` and `.sys.trust` are `RAY_FN_RESTRICTED` — they can run arbitrary shell commands, change or read the process's network surface, change server-wide logging, profiling or execution behaviour, or hand restricted callers more rights. The introspection entries (`.sys.args`, `.sys.build`, `.sys.info`, `.sys.mem`, `.sys.prof`, `.sys.profile`, `.sys.querylog`, `.sys.querylog.stats`, `.sys.gc`, `.sys.env`, `.sys.timeit`) are unrestricted.
+    `.sys.exec`, `.sys.cmd`, `.sys.listen`, `.sys.listeners`, `.sys.querylog.enable`, `.sys.join.par.min`, `.sys.profile.enable`, `.sys.profile.reset` and `.sys.trust` are `RAY_FN_RESTRICTED` — they can run arbitrary shell commands, change or read the process's network surface, change server-wide logging, profiling or execution behaviour, or hand restricted callers more rights. The introspection entries (`.sys.args`, `.sys.build`, `.sys.info`, `.sys.mem`, `.sys.prof`, `.sys.profile`, `.sys.querylog`, `.sys.querylog.stats`, `.sys.querylog.timing`, `.sys.gc`, `.sys.env`, `.sys.timeit`) are unrestricted.
 
 ## Reference
 
@@ -19,6 +19,7 @@ Process-level introspection (build, memory, host info) and command-style operati
 | [`.sys.profile.reset`](#sys-profile-reset) | nullary | restricted | Drop the call profiler's rows |
 | [`.sys.querylog`](#sys-querylog) | variadic (0–1) | — | Ambient per-query statistics ring as a table (opt-in via `-Q` / `.sys.querylog.enable`); a `seq` column numbers every logged query from 1, and `(.sys.querylog n)` answers only the rows with `seq >= n` |
 | [`.sys.querylog.stats`](#sys-querylog-stats) | nullary | — | The query-statistics ring's counters: `next` seq, rows `dropped` by the wrap, `capacity` |
+| [`.sys.querylog.timing`](#sys-querylog-timing) | variadic (0–1) | — | Receive timing of the rows `(.sys.querylog from)` answers, as a table keyed by `seq`: `arrived` (timestamp) and `queued-ms` (wait before the server took the request up), null where not known (see `.ipc.rxtime`) |
 | [`.sys.querylog.enable`](#sys-querylog-enable) | variadic | restricted | Toggle query-statistics logging; returns new state |
 | [`.sys.join.par.min`](#sys-join-par-min) | variadic (0–1) | restricted | Read or set the probe-side rows from which a hash join's probe goes parallel; returns the value in effect |
 | [`.sys.gc`](#sys-gc) | variadic (0–1) | — | Trigger GC / heap flush, returns `0`; mode `1` also releases free pages now, best effort |
@@ -381,6 +382,29 @@ overwritten since the process started (logged beyond the capacity); and
 
 ```lisp
 (.sys.querylog.stats)   ;; => {next:4201 dropped:104 capacity:4096}
+```
+
+## `.sys.querylog.timing` { #sys-querylog-timing }
+
+Signature: `(.sys.querylog.timing)` or `(.sys.querylog.timing n)`. The receive
+timing of the rows `(.sys.querylog n)` answers, in the same order, as a table
+keyed by `seq`:
+
+| Column | Type | Meaning |
+|---|---|---|
+| `seq` | i64 | The row's `seq` in `.sys.querylog`. |
+| `arrived` | timestamp | The kernel's receive time of the request's final byte (`.ipc.rxtime`). |
+| `queued-ms` | f64 | From `arrived` to the server taking the request up, before it is journaled and evaluated: its wait in the queue. |
+
+Both are null for a row whose arrival is not known: receive timing was off,
+the request did not come over an inbound plain-TCP connection (a REPL line, a
+connection moved to shared memory or RDMA), or the kernel gave no usable
+stamp (see `.ipc.rxtime`). `.sys.querylog` keeps its columns; join the two on
+`seq` to read them together. Unrestricted, like `.sys.querylog`.
+
+```lisp
+(.ipc.rxtime 1)
+(select {seq: seq queued-ms: queued-ms from: (.sys.querylog.timing) where: (> queued-ms 10.0)})
 ```
 
 ## `.sys.querylog.enable` { #sys-querylog-enable }

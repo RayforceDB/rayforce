@@ -1787,6 +1787,19 @@ ray_t* ray_qlog_fn(ray_t** args, int64_t n) {
     return ray_qlog_table(args[0]->i64);
 }
 
+/* (.sys.querylog.timing [from]) — {seq arrived queued-ms} for the rows
+ * (.sys.querylog from) answers, in its order (#2810): when each request
+ * arrived and how long it waited for the server, null where not known. */
+ray_t* ray_qlog_timing_fn(ray_t** args, int64_t n) {
+    if (n == 0) return ray_qlog_timing_table(1);
+    if (n != 1) return ray_error("domain", ".sys.querylog.timing takes 0 or 1 arguments");
+    if (args[0]->type != -RAY_I64)
+        return ray_error("type", ".sys.querylog.timing: from must be i64, got %s", ray_type_name(args[0]->type));
+    if (args[0]->i64 < 0)
+        return ray_error("domain", ".sys.querylog.timing: from must be >= 0, got %lld", (long long)args[0]->i64);
+    return ray_qlog_timing_table(args[0]->i64);
+}
+
 /* (.sys.querylog.stats) — {next dropped capacity}: the seq the next logged
  * query gets, the rows overwritten since start, the ring's capacity.  A
  * reader that asked from n and got a first seq above n lost the difference. */
@@ -2548,6 +2561,32 @@ ray_t* ray_ipc_transport_fn(ray_t** args, int64_t n) {
     }
     const char* name = ray_ipc_xport_policy_name(ray_ipc_xport_policy_get());
     return ray_sym(ray_sym_intern(name, strlen(name)));
+}
+
+/* (.ipc.rxtime [flag]) — receive timing (#2810): no arg reads it, 0 turns
+ * it off, non-zero on.  Answers the setting now in force as i64 (0/1): on
+ * a build without it (anything but Linux) it stays 0.  Restricted: it
+ * changes how the server reads every connection.  A journaled call keeps
+ * the live setting during replay, as .sys.querylog.enable does. */
+ray_t* ray_ipc_rxtime_fn(ray_t** args, int64_t n) {
+    if (n > 1) return ray_error("rank", ".ipc.rxtime takes 0 or 1 argument, got %lld", (long long)n);
+    if (n == 1) {
+        if (args[0]->type != -RAY_I64)
+            return ray_error("type", ".ipc.rxtime: flag must be i64, got %s", ray_type_name(args[0]->type));
+        if (!ray_journal_in_replay()) ray_ipc_rxtime_set(args[0]->i64 != 0);
+    }
+    return make_i64(ray_ipc_rxtime_on() ? 1 : 0);
+}
+
+/* (.ipc.arrived) — when the IPC request being served arrived: the kernel's
+ * receive time of its final byte, as a timestamp (#2810).  Null outside a
+ * request, and when it is not known (see .ipc.rxtime).  Inside a nested
+ * request it is that request's; its caller's comes back after it. */
+ray_t* ray_ipc_arrived_fn(ray_t** args, int64_t n) {
+    (void)args;
+    if (n != 0) return ray_error("rank", ".ipc.arrived takes no arguments");
+    int64_t a = ray_ipc_request_arrived();
+    return a > 0 ? ray_timestamp(a) : ray_typed_null(-RAY_TIMESTAMP);
 }
 
 ray_t* ray_mc_sub_fn(ray_t** args, int64_t n) {

@@ -7223,6 +7223,494 @@ static test_result_t test_ipc_turns(void) { return with_server("/tmp/ipc_turns",
 static test_result_t test_ipc_turns(void) { SKIP("test/serve.sh needs a POSIX shell"); }
 #endif
 
+/* ---- receive timing: when a request arrived (#2810) ----------------------
+ * A raw TCP client (no transport upgrade) against an in-process server with
+ * .ipc.rxtime on.  The arrival is the kernel's receive time of the frame's
+ * final byte, taken from the read that completed the frame; it is null
+ * whenever that read carried no usable stamp, and never an older read's. */
+#if defined(__linux__)
+#include "core/qlog.h"
+
+/* The next frame from the server: its message type and its value. */
+static ray_t* rxt_read(ray_sock_t s, uint8_t* msgtype) {
+    struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    ray_ipc_header_t hdr;
+    if (wire_recv_exact(s, &hdr, sizeof hdr) < 0 || hdr.size <= 0 || hdr.size > (1 << 20)) return NULL;
+    uint8_t* body = (uint8_t*)malloc((size_t)hdr.size);
+    if (!body) return NULL;
+    ray_t* v = NULL;
+    if (wire_recv_exact(s, body, (size_t)hdr.size) == 0) {
+        int64_t blen = hdr.size;
+        v = ray_de_raw(body, &blen);
+    }
+    free(body);
+    if (msgtype) *msgtype = hdr.msgtype;
+    return v;
+}
+
+/* A timestamp's value, NULL_I64 for a null one, 0 for anything else. */
+static int64_t rxt_ts_of(ray_t* v) {
+    int64_t r = v && !RAY_IS_ERR(v) && v->type == -RAY_TIMESTAMP ? v->i64 : 0;
+    drop(v);
+    return r;
+}
+
+static bool rxt_known(int64_t ts) { return ts != NULL_I64 && ts > 0; }
+
+/* Ask `q` as a sync request and answer the timestamp it returns. */
+static int64_t rxt_ask(ray_sock_t s, const char* q) {
+    ray_t* str = ray_str(q, strlen(q));
+    int rc = wire_send(s, RAY_IPC_MSG_SYNC, str);
+    ray_release(str);
+    return rc < 0 ? 0 : rxt_ts_of(rxt_read(s, NULL));
+}
+
+/* The kernel turns receive stamps on a little after the first socket asks
+ * (a deferred static key): ask until a request comes back stamped. */
+static bool rxt_warm(ray_sock_t s) {
+    for (int i = 0; i < 300; i++) {
+        if (rxt_known(rxt_ask(s, "(.ipc.arrived)"))) return true;
+        sleep_ms(10);
+    }
+    return false;
+}
+
+static const ray_qlog_row_t* rxt_row(uint64_t seq) {
+    return &g_qlog.slot[(seq - 1) & (RAY_QLOG_CAP - 1)];
+}
+static uint64_t rxt_logged(void) {
+    return atomic_load_explicit(&g_qlog.logged, memory_order_relaxed);
+}
+
+typedef struct { ray_poll_t* poll; uint16_t port; ray_vm_t* vm; ray_thread_t tid; ray_sock_t s; } rxt_srv_t;
+
+static test_result_t rxt_start(rxt_srv_t* x, bool rxtime, bool qlog) {
+    ray_qlog_reset();
+    ray_qlog_set_enabled(qlog);
+    TEST_ASSERT_EQ_I(ray_ipc_rxtime_set(rxtime), rxtime);
+    test_result_t sr = wire_start_server(&x->poll, &x->port, &x->vm, &x->tid);
+    if (sr.status != TEST_PASS) return sr;
+    x->s = wire_connect(x->port);
+    PASS();
+}
+
+static void rxt_stop(rxt_srv_t* x) {
+    if (x->s != RAY_INVALID_SOCK) ray_sock_close(x->s);
+    wire_stop_server(x->poll, x->port, x->vm, x->tid);
+    ray_ipc_rxtime_fault_for_test(0);
+    ray_ipc_rxtime_set(false);
+    ray_qlog_reset();
+}
+
+/* A frame that comes in two parts arrived when its last part did. */
+static test_result_t test_ipc_rxtime_split_frame(void) {
+    rxt_srv_t x;
+    test_result_t sr = rxt_start(&x, true, true);
+    if (sr.status != TEST_PASS) return sr;
+    bool up = x.s != RAY_INVALID_SOCK && rxt_warm(x.s);
+    ray_t* q = ray_str("(.ipc.arrived)", 14);
+    size_t len = 0;
+    uint8_t* f = up ? wire_frame(q, &len) : NULL;
+    ray_release(q);
+    int64_t mid = 0, end = 0, a = 0;
+    if (f) {
+        bool sent = ray_sock_send(x.s, f, sizeof(ray_ipc_header_t) + 3) >= 0;
+        sleep_ms(80);
+        mid = ray_timestamp_now_ns();
+        sent = sent && ray_sock_send(x.s, f + sizeof(ray_ipc_header_t) + 3,
+                                     len - sizeof(ray_ipc_header_t) - 3) >= 0;
+        a = sent ? rxt_ts_of(rxt_read(x.s, NULL)) : 0;
+        end = ray_timestamp_now_ns();
+        free(f);
+    }
+    const ray_qlog_row_t* row = rxt_logged() ? rxt_row(rxt_logged()) : NULL;
+    int64_t row_arr = row ? row->arrived_ns : -1, row_q = row ? row->queued_ns : -1;
+    rxt_stop(&x);
+    TEST_ASSERT(up, "a request came back stamped");
+    TEST_ASSERT(rxt_known(a), "the split request has an arrival");
+    TEST_ASSERT(a >= mid, "the arrival is the final part's, not the first's");
+    TEST_ASSERT(a <= end, "the arrival is not after the reply");
+    TEST_ASSERT_EQ_I(row_arr, a);
+    TEST_ASSERT(row_q >= 0 && row_q <= end - a, "queued is from the arrival to the start");
+    PASS();
+}
+
+/* Two frames in one write arrive together; the second waits for the first. */
+static test_result_t test_ipc_rxtime_coalesced_frames(void) {
+    rxt_srv_t x;
+    test_result_t sr = rxt_start(&x, true, true);
+    if (sr.status != TEST_PASS) return sr;
+    bool up = x.s != RAY_INVALID_SOCK && rxt_warm(x.s);
+    ray_t* q1 = ray_str("(do (.time.sleep 100) (.ipc.arrived))", 37);
+    ray_t* q2 = ray_str("(.ipc.arrived)", 14);
+    size_t n1 = 0, n2 = 0;
+    uint8_t* f1 = up ? wire_frame(q1, &n1) : NULL;
+    uint8_t* f2 = up ? wire_frame(q2, &n2) : NULL;
+    ray_release(q1); ray_release(q2);
+    int64_t a1 = 0, a2 = 0;
+    uint64_t seq0 = rxt_logged();
+    uint8_t* both = (f1 && f2) ? (uint8_t*)malloc(n1 + n2) : NULL;
+    if (both) {
+        memcpy(both, f1, n1);
+        memcpy(both + n1, f2, n2);
+        if (ray_sock_send(x.s, both, n1 + n2) >= 0) {
+            a1 = rxt_ts_of(rxt_read(x.s, NULL));
+            a2 = rxt_ts_of(rxt_read(x.s, NULL));
+        }
+    }
+    free(both); free(f1); free(f2);
+    uint64_t seq = rxt_logged();
+    int64_t q1ns = seq == seq0 + 2 ? rxt_row(seq0 + 1)->queued_ns : -1;
+    int64_t q2ns = seq == seq0 + 2 ? rxt_row(seq0 + 2)->queued_ns : -1;
+    /* The extended view: the same rows, keyed by the same seq. */
+    ray_t* t = ray_qlog_timing_table((int64_t)seq0 + 1);
+    ray_t* l = ray_qlog_table((int64_t)seq0 + 1);
+    bool view_ok = t && !RAY_IS_ERR(t) && l && !RAY_IS_ERR(l) && ray_table_nrows(t) == 2 &&
+                   ray_table_ncols(t) == 3 && ray_table_ncols(l) == 9;
+    if (view_ok) {
+        ray_t* ts = ray_table_get_col_idx(t, 0);
+        ray_t* ls = ray_table_get_col_idx(l, 0);
+        ray_t* ar = ray_table_get_col_idx(t, 1);
+        ray_t* qm = ray_table_get_col_idx(t, 2);
+        view_ok = ts && ls && ar && qm &&
+                  ((int64_t*)ray_data(ts))[0] == (int64_t)seq0 + 1 &&
+                  ((int64_t*)ray_data(ts))[1] == ((int64_t*)ray_data(ls))[1] &&
+                  ((int64_t*)ray_data(ar))[1] == a2 &&
+                  ((double*)ray_data(qm))[1] == (double)q2ns / 1e6;
+    }
+    if (t && !RAY_IS_ERR(t)) ray_release(t); else drop(t);
+    if (l && !RAY_IS_ERR(l)) ray_release(l); else drop(l);
+    rxt_stop(&x);
+    TEST_ASSERT(up, "a request came back stamped");
+    TEST_ASSERT(rxt_known(a1) && rxt_known(a2), "both requests have an arrival");
+    TEST_ASSERT_EQ_I(a1, a2);
+    TEST_ASSERT(q1ns >= 0, "the first request is timed");
+    TEST_ASSERT(q2ns >= 100 * 1000000LL, "the second waited out the first's 100 ms");
+    TEST_ASSERT(view_ok, ".sys.querylog.timing answers the rows of .sys.querylog by seq");
+    PASS();
+}
+
+/* A read with no usable stamp gives no arrival: not the last one seen. */
+static test_result_t test_ipc_rxtime_stale_and_faults(void) {
+    rxt_srv_t x;
+    test_result_t sr = rxt_start(&x, true, true);
+    if (sr.status != TEST_PASS) return sr;
+    bool up = x.s != RAY_INVALID_SOCK && rxt_warm(x.s);
+    int64_t a0 = up ? rxt_ask(x.s, "(.ipc.arrived)") : 0;
+    int64_t none = 0, trunc = 0, future = 0, after = 0, off = 0;
+    int64_t none_row = -1, future_row = -1;
+    if (up) {
+        ray_ipc_rxtime_fault_for_test(RAY_IPC_RXTIME_FAULT_NONE_SENT);
+        none = rxt_ask(x.s, "(.ipc.arrived)");
+        none_row = rxt_row(rxt_logged())->arrived_ns;
+        ray_ipc_rxtime_fault_for_test(RAY_IPC_RXTIME_FAULT_TRUNC);
+        trunc = rxt_ask(x.s, "(.ipc.arrived)");
+        ray_ipc_rxtime_fault_for_test(RAY_IPC_RXTIME_FAULT_FUTURE);
+        future = rxt_ask(x.s, "(.ipc.arrived)");
+        future_row = rxt_row(rxt_logged())->arrived_ns;
+        ray_ipc_rxtime_fault_for_test(0);
+        after = rxt_ask(x.s, "(.ipc.arrived)");
+        /* Off again: the connection goes back to the plain read. */
+        ray_ipc_rxtime_set(false);
+        (void)rxt_ask(x.s, "1");
+        off = rxt_ask(x.s, "(.ipc.arrived)");
+    }
+    rxt_stop(&x);
+    TEST_ASSERT(up, "a request came back stamped");
+    TEST_ASSERT(rxt_known(a0), "stamped before the faults");
+    TEST_ASSERT_EQ_I(none, NULL_I64);
+    TEST_ASSERT_EQ_I(none_row, 0);
+    TEST_ASSERT_EQ_I(trunc, NULL_I64);
+    TEST_ASSERT_EQ_I(future, NULL_I64);
+    TEST_ASSERT_EQ_I(future_row, 0);
+    TEST_ASSERT(rxt_known(after) && after > a0, "stamped again, with its own time");
+    TEST_ASSERT_EQ_I(off, NULL_I64);
+    PASS();
+}
+
+/* A request evaluated inside another has its own arrival, and the outer
+ * one's is back after it.  The server's request answers to the raw client
+ * on the same connection, and the client sends a request of its own while
+ * the server waits: the server evaluates it nested. */
+static test_result_t test_ipc_rxtime_nested(void) {
+    rxt_srv_t x;
+    test_result_t sr = rxt_start(&x, true, true);
+    if (sr.status != TEST_PASS) return sr;
+    bool up = x.s != RAY_INVALID_SOCK && rxt_warm(x.s);
+    int64_t inner = 0, a0 = 0, a1 = 0;
+    uint8_t mt = 0xff;
+    bool asked = false;
+    if (up) {
+        const char* q = "(do (set a0 (.ipc.arrived)) (.ipc.send (.ipc.handle) 1) (list a0 (.ipc.arrived)))";
+        ray_t* str = ray_str(q, strlen(q));
+        int rc = wire_send(x.s, RAY_IPC_MSG_SYNC, str);
+        ray_release(str);
+        ray_t* req = rc == 0 ? rxt_read(x.s, &mt) : NULL;   /* the server's request */
+        asked = req && mt == RAY_IPC_MSG_SYNC;
+        drop(req);
+        if (asked) {
+            sleep_ms(20);
+            inner = rxt_ask(x.s, "(.ipc.arrived)");   /* evaluated nested */
+            ray_t* zero = ray_i64(0);
+            rc = wire_send(x.s, RAY_IPC_MSG_RESP, zero);
+            ray_release(zero);
+            ray_t* r = rc == 0 ? rxt_read(x.s, NULL) : NULL;
+            if (r && !RAY_IS_ERR(r) && r->type == RAY_LIST && ray_len(r) == 2) {
+                ray_t* e0 = ray_list_get(r, 0);
+                ray_t* e1 = ray_list_get(r, 1);
+                if (e0 && e0->type == -RAY_TIMESTAMP) a0 = e0->i64;
+                if (e1 && e1->type == -RAY_TIMESTAMP) a1 = e1->i64;
+            }
+            drop(r);
+        }
+    }
+    rxt_stop(&x);
+    TEST_ASSERT(up, "a request came back stamped");
+    TEST_ASSERT(asked, "the server asked the client");
+    TEST_ASSERT(rxt_known(a0), "the outer request has an arrival");
+    TEST_ASSERT(rxt_known(inner) && inner > a0, "the nested request has its own");
+    TEST_ASSERT_EQ_I(a1, a0);
+    PASS();
+}
+
+/* Ask `q` as a sync request and answer its reply's value. */
+static ray_t* rxt_eval(ray_sock_t s, const char* q) {
+    ray_t* str = ray_str(q, strlen(q));
+    int rc = wire_send(s, RAY_IPC_MSG_SYNC, str);
+    ray_release(str);
+    return rc < 0 ? NULL : rxt_read(s, NULL);
+}
+
+/* An i64 reply's value, -1 for anything else. */
+static int64_t rxt_i64(ray_t* v) {
+    int64_t r = v && !RAY_IS_ERR(v) && v->type == -RAY_I64 ? v->i64 : -1;
+    drop(v);
+    return r;
+}
+
+/* Connection hooks are no request: .ipc.on.open and .ipc.on.close see no
+ * arrival, even when the close of connection B runs inside a request on
+ * connection A, nested in A's wait, and A's request has its own arrival
+ * back after the hook.  The nested request closes B with (.ipc.close). */
+static test_result_t test_ipc_rxtime_hooks_nested(void) {
+    rxt_srv_t x;
+    test_result_t sr = rxt_start(&x, true, true);
+    if (sr.status != TEST_PASS) return sr;
+    bool up = x.s != RAY_INVALID_SOCK && rxt_warm(x.s);
+    ray_sock_t b = RAY_INVALID_SOCK;
+    int64_t set = -1, hb = -1, oa = 0, ca = 0, inner = 0, a0 = 0, a1 = 0, ca_seen = 0;
+    uint8_t mt = 0xff;
+    bool asked = false;
+    if (up) {
+        set = rxt_i64(rxt_eval(x.s,
+            "(do (set _rxt_oa 0) (set _rxt_ca 0)"
+            " (set .ipc.on.open (fn [h] (set _rxt_oa (.ipc.arrived))))"
+            " (set .ipc.on.close (fn [h] (set _rxt_ca (.ipc.arrived)))) 1)"));
+        b = wire_connect(x.port);
+        /* B's handshake is done (and its open hook run) once it is answered. */
+        hb = b != RAY_INVALID_SOCK ? rxt_i64(rxt_eval(b, "(.ipc.handle)")) : -1;
+        oa = rxt_ask(x.s, "_rxt_oa");
+    }
+    if (hb >= 0) {
+        const char* q = "(do (set a0 (.ipc.arrived)) (.ipc.send (.ipc.handle) 1)"
+                        " (list a0 (.ipc.arrived) _rxt_ca))";
+        ray_t* str = ray_str(q, strlen(q));
+        int rc = wire_send(x.s, RAY_IPC_MSG_SYNC, str);
+        ray_release(str);
+        ray_t* req = rc == 0 ? rxt_read(x.s, &mt) : NULL;   /* the server's request */
+        asked = req && mt == RAY_IPC_MSG_SYNC;
+        drop(req);
+        if (asked) {
+            sleep_ms(20);
+            char close_b[96];
+            snprintf(close_b, sizeof close_b, "(do (.ipc.close %lld) (.ipc.arrived))", (long long)hb);
+            inner = rxt_ask(x.s, close_b);   /* nested: B's close hook runs in it */
+            ca = rxt_ask(x.s, "_rxt_ca");    /* nested too: what the hook saw */
+            ray_t* zero = ray_i64(0);
+            rc = wire_send(x.s, RAY_IPC_MSG_RESP, zero);
+            ray_release(zero);
+            ray_t* r = rc == 0 ? rxt_read(x.s, NULL) : NULL;
+            if (r && !RAY_IS_ERR(r) && r->type == RAY_LIST && ray_len(r) == 3) {
+                ray_t* e0 = ray_list_get(r, 0);
+                ray_t* e1 = ray_list_get(r, 1);
+                ray_t* e2 = ray_list_get(r, 2);
+                if (e0 && e0->type == -RAY_TIMESTAMP) a0 = e0->i64;
+                if (e1 && e1->type == -RAY_TIMESTAMP) a1 = e1->i64;
+                if (e2 && e2->type == -RAY_TIMESTAMP) ca_seen = e2->i64;
+            }
+            drop(r);
+        }
+    }
+    /* No hook left to fire on A's close at the stop. */
+    if (x.s != RAY_INVALID_SOCK)
+        drop(rxt_eval(x.s, "(do (set .ipc.on.open null) (set .ipc.on.close null) 1)"));
+    if (b != RAY_INVALID_SOCK) ray_sock_close(b);
+    rxt_stop(&x);
+    TEST_ASSERT(up, "a request came back stamped");
+    TEST_ASSERT_EQ_I(set, 1);
+    TEST_ASSERT(hb >= 0, "B is connected and answered");
+    TEST_ASSERT_EQ_I(oa, NULL_I64);
+    TEST_ASSERT(asked, "the server asked the client");
+    TEST_ASSERT(rxt_known(a0), "the outer request has an arrival");
+    TEST_ASSERT(rxt_known(inner) && inner > a0, "the nested request has its own");
+    TEST_ASSERT_EQ_I(ca, NULL_I64);
+    TEST_ASSERT_EQ_I(ca_seen, NULL_I64);
+    TEST_ASSERT_EQ_I(a1, a0);
+    PASS();
+}
+
+/* The setting applies to a connection already open, from its next frame:
+ * off, on, off and on again on the one connection. */
+static test_result_t test_ipc_rxtime_toggle_existing(void) {
+    rxt_srv_t x;
+    test_result_t sr = rxt_start(&x, false, false);
+    if (sr.status != TEST_PASS) return sr;
+    int64_t off0 = 0, on1 = 0, off2 = 0, on3 = 0;
+    bool up1 = false, up3 = false;
+    if (x.s != RAY_INVALID_SOCK) {
+        off0 = rxt_ask(x.s, "(.ipc.arrived)");
+        ray_ipc_rxtime_set(true);
+        up1 = rxt_warm(x.s);
+        on1 = rxt_ask(x.s, "(.ipc.arrived)");
+        ray_ipc_rxtime_set(false);
+        off2 = rxt_ask(x.s, "(.ipc.arrived)");
+        ray_ipc_rxtime_set(true);
+        up3 = rxt_warm(x.s);
+        on3 = rxt_ask(x.s, "(.ipc.arrived)");
+    }
+    rxt_stop(&x);
+    TEST_ASSERT_EQ_I(off0, NULL_I64);
+    TEST_ASSERT(up1, "turned on, the open connection is stamped");
+    TEST_ASSERT(rxt_known(on1), "an arrival once on");
+    TEST_ASSERT_EQ_I(off2, NULL_I64);
+    TEST_ASSERT(up3, "on again, stamped again");
+    TEST_ASSERT(rxt_known(on3) && on3 > on1, "with its own time");
+    PASS();
+}
+
+/* With the query log off the arrival is still there, and nothing is logged. */
+static test_result_t test_ipc_rxtime_log_disabled(void) {
+    rxt_srv_t x;
+    test_result_t sr = rxt_start(&x, true, false);
+    if (sr.status != TEST_PASS) return sr;
+    bool up = x.s != RAY_INVALID_SOCK && rxt_warm(x.s);
+    int64_t a = up ? rxt_ask(x.s, "(.ipc.arrived)") : 0;
+    uint64_t logged = rxt_logged();
+    rxt_stop(&x);
+    TEST_ASSERT(up, "a request came back stamped");
+    TEST_ASSERT(rxt_known(a), "the hook sees the arrival");
+    TEST_ASSERT_EQ_I((int64_t)logged, 0);
+    PASS();
+}
+
+/* Off (the default): no arrival anywhere, and .sys.querylog is unchanged. */
+static test_result_t test_ipc_rxtime_off_fallback(void) {
+    rxt_srv_t x;
+    TEST_ASSERT_FALSE(ray_ipc_rxtime_on());
+    test_result_t sr = rxt_start(&x, false, true);
+    if (sr.status != TEST_PASS) return sr;
+    int64_t a = NULL_I64, b = 0;
+    if (x.s != RAY_INVALID_SOCK) {
+        for (int i = 0; i < 5; i++) b = rxt_ask(x.s, "(.ipc.arrived)");
+        a = b;
+    }
+    uint64_t seq = rxt_logged();
+    int64_t row_arr = seq ? rxt_row(seq)->arrived_ns : -1;
+    ray_t* l = ray_qlog_table(1);
+    ray_t* t = ray_qlog_timing_table(1);
+    static const char* names[] = { "seq", "time", "duration-ms", "result-rows", "memory-kib",
+                                   "workers", "parallelism", "status", "query" };
+    bool cols = l && !RAY_IS_ERR(l) && ray_table_ncols(l) == 9;
+    for (int i = 0; cols && i < 9; i++)
+        cols = ray_table_col_name(l, i) == ray_sym_intern(names[i], strlen(names[i]));
+    bool nulls = t && !RAY_IS_ERR(t) && ray_table_nrows(t) == (int64_t)seq;
+    if (nulls) {
+        ray_t* ar = ray_table_get_col_idx(t, 1);
+        ray_t* qm = ray_table_get_col_idx(t, 2);
+        for (int64_t i = 0; nulls && i < (int64_t)seq; i++)
+            nulls = ((int64_t*)ray_data(ar))[i] == NULL_I64 &&
+                    ((double*)ray_data(qm))[i] != ((double*)ray_data(qm))[i];
+    }
+    if (l && !RAY_IS_ERR(l)) ray_release(l); else drop(l);
+    if (t && !RAY_IS_ERR(t)) ray_release(t); else drop(t);
+    rxt_stop(&x);
+    TEST_ASSERT_EQ_I(a, NULL_I64);
+    TEST_ASSERT_EQ_I((int64_t)seq, 5);
+    TEST_ASSERT_EQ_I(row_arr, 0);
+    TEST_ASSERT(cols, ".sys.querylog keeps its nine columns");
+    TEST_ASSERT(nulls, "the timing view is null for every untimed row");
+    /* Outside any request there is no arrival either. */
+    ray_t* out = ray_eval_str("(.ipc.arrived)");
+    TEST_ASSERT_EQ_I(rxt_ts_of(out), NULL_I64);
+    PASS();
+}
+#else
+static test_result_t test_ipc_rxtime_split_frame(void)      { SKIP("receive timing is Linux-only"); }
+static test_result_t test_ipc_rxtime_coalesced_frames(void) { SKIP("receive timing is Linux-only"); }
+static test_result_t test_ipc_rxtime_stale_and_faults(void) { SKIP("receive timing is Linux-only"); }
+static test_result_t test_ipc_rxtime_nested(void)           { SKIP("receive timing is Linux-only"); }
+static test_result_t test_ipc_rxtime_hooks_nested(void)     { SKIP("receive timing is Linux-only"); }
+static test_result_t test_ipc_rxtime_toggle_existing(void)  { SKIP("receive timing is Linux-only"); }
+static test_result_t test_ipc_rxtime_log_disabled(void)     { SKIP("receive timing is Linux-only"); }
+static test_result_t test_ipc_rxtime_off_fallback(void)     { SKIP("receive timing is Linux-only"); }
+#endif
+
+/* The ring reuses a slot: the row that takes it has its own timing (null
+ * when it has none), never the old row's.  A start before the arrival (the
+ * clock stepped back) records no wait. */
+#include "core/qlog.h"
+static void rxt_log_one(int64_t arrived, int64_t started) {
+    ray_qlog_ctx_t qc;
+    ray_qlog_begin(&qc);
+    qc.arrived_ns = arrived;
+    qc.started_ns = started;
+    ray_qlog_end(&qc, "q", 1, RAY_NULL_OBJ, NULL);
+}
+
+static test_result_t test_ipc_rxtime_ring_wrap(void) {
+    ray_qlog_reset();
+    ray_qlog_set_enabled(true);
+    rxt_log_one(1000, 3000);                  /* seq 1: timed, 2 us */
+    rxt_log_one(5000, 4000);                  /* seq 2: clock stepped back */
+    for (uint32_t i = 0; i < RAY_QLOG_CAP - 1; i++) rxt_log_one(0, 0);   /* seq 3 .. CAP+1 */
+    rxt_log_one(10, 15);                      /* seq CAP+2, in seq 2's slot */
+    const int64_t last = (int64_t)RAY_QLOG_CAP + 2;
+    ray_t* t = ray_qlog_timing_table(1);
+    ray_t* l = ray_qlog_table(1);
+    ray_t* tail = ray_qlog_timing_table(last);
+    bool ok = t && !RAY_IS_ERR(t) && l && !RAY_IS_ERR(l) && tail && !RAY_IS_ERR(tail) &&
+              ray_table_nrows(t) == (int64_t)RAY_QLOG_CAP && ray_table_nrows(l) == ray_table_nrows(t) &&
+              ray_table_nrows(tail) == 1;
+    int64_t first_seq = -1, nulls = 0, timed_arr = 0;
+    double timed_q = -1;
+    bool same_seq = ok;
+    if (ok) {
+        int64_t* ts = (int64_t*)ray_data(ray_table_get_col_idx(t, 0));
+        int64_t* ls = (int64_t*)ray_data(ray_table_get_col_idx(l, 0));
+        int64_t* ar = (int64_t*)ray_data(ray_table_get_col_idx(t, 1));
+        double*  qm = (double*)ray_data(ray_table_get_col_idx(t, 2));
+        first_seq = ts[0];
+        for (int64_t i = 0; i < ray_table_nrows(t); i++) {
+            if (ts[i] != ls[i]) same_seq = false;
+            if (ar[i] == NULL_I64 && qm[i] != qm[i]) nulls++;
+        }
+        timed_arr = ar[RAY_QLOG_CAP - 1];
+        timed_q = qm[RAY_QLOG_CAP - 1];
+    }
+    if (t && !RAY_IS_ERR(t)) ray_release(t); else drop(t);
+    if (l && !RAY_IS_ERR(l)) ray_release(l); else drop(l);
+    if (tail && !RAY_IS_ERR(tail)) ray_release(tail); else drop(tail);
+    ray_qlog_reset();
+    TEST_ASSERT(ok, "both views answer the kept rows");
+    TEST_ASSERT_EQ_I(first_seq, 3);
+    TEST_ASSERT(same_seq, "the timing view and the query log agree on seq");
+    TEST_ASSERT_EQ_I(nulls, (int64_t)RAY_QLOG_CAP - 1);
+    TEST_ASSERT_EQ_I(timed_arr, 10);
+    TEST_ASSERT(timed_q == 5e-6, "queued-ms is the row's own");
+    PASS();
+}
+
 const test_entry_t ipc_entries[] = {
     { "ipc/turns",                       test_ipc_turns,                          ipc_setup, ipc_teardown },
     { "ipc/callbacks_close_open",        test_ipc_callbacks_close_open,           ipc_setup, ipc_teardown },
@@ -7386,6 +7874,17 @@ const test_entry_t ipc_entries[] = {
     { "ipc/wire/version_mismatch_drops",   test_ipc_wire_version_mismatch_drops,    ipc_setup, ipc_teardown },
     { "ipc/wire/unknown_msgtype_evaluated",test_ipc_wire_unknown_msgtype_is_evaluated, ipc_setup, ipc_teardown },
     { "ipc/wire/journal_note_rejected", test_ipc_wire_journal_note_rejected,     ipc_setup, ipc_teardown },
+
+    /* receive timing (#2810) */
+    { "ipc/rxtime/split_frame",            test_ipc_rxtime_split_frame,             ipc_setup, ipc_teardown },
+    { "ipc/rxtime/coalesced_frames",       test_ipc_rxtime_coalesced_frames,        ipc_setup, ipc_teardown },
+    { "ipc/rxtime/stale_and_faults",       test_ipc_rxtime_stale_and_faults,        ipc_setup, ipc_teardown },
+    { "ipc/rxtime/nested",                 test_ipc_rxtime_nested,                  ipc_setup, ipc_teardown },
+    { "ipc/rxtime/hooks_nested",           test_ipc_rxtime_hooks_nested,            ipc_setup, ipc_teardown },
+    { "ipc/rxtime/toggle_existing",        test_ipc_rxtime_toggle_existing,         ipc_setup, ipc_teardown },
+    { "ipc/rxtime/log_disabled",           test_ipc_rxtime_log_disabled,            ipc_setup, ipc_teardown },
+    { "ipc/rxtime/off_fallback",           test_ipc_rxtime_off_fallback,            ipc_setup, ipc_teardown },
+    { "ipc/rxtime/ring_wrap",              test_ipc_rxtime_ring_wrap,               ipc_setup, ipc_teardown },
 
     { NULL, NULL, NULL, NULL },
 };

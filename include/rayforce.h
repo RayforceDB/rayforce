@@ -1120,8 +1120,8 @@ ray_t*  ray_dict_remove(ray_t* d, ray_t* key_atom);             /* COW; consumes
  * runtime owns their lifetime.
  *
  * What a builtin set ends with the runtime too: .ipc.txlimit,
- * .ipc.transport, .log.posts, .sys.join.par.min, .idx.uses, the query log
- * and the profiler start from their defaults in the next runtime, which has
+ * .ipc.transport, .ipc.rxtime, .log.posts, .sys.join.par.min, .idx.uses, the
+ * query log and the profiler start from their defaults in the next runtime, which has
  * no journal open, no .repl.connect session and no interrupt pending.  These
  * belong to the process and carry over: rand's stream, guid's state and the
  * random state HNSW indexes are built with, ray_heap_set_anon_watermark, the
