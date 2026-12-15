@@ -88,13 +88,17 @@ reads that column rather than looking up `X` in the alias. As with other
 [column aggregates](../language/math.md#first-last-nulls), it skips nulls:
 `[0Nl 22 33 0Nl]` gives `22` for `first` and `33` for `last`.
 
-Without `by:`, an aggregate whose argument is the plain, unquoted name of an
-earlier scalar aggregate output reads that output's one value, not a global
-of the same name. With `my: (sum v)`, `(count my)` is `1` and `(first my)`
+Without `by:`, an aggregate whose argument reads the plain, unquoted name of
+an earlier output that is itself an aggregate call, such as `(sum v)`, and
+reads no source column, reads that output's one value, not a global of the
+same name. The name may sit inside a builtin call in the argument, as in
+`(count (+ my 0))`. With `my: (sum v)`, `(count my)` is `1` and `(first my)`
 is the sum. That is also the case when `where:` keeps no rows or the source
-is empty: the sum is then `0` and `(count my)` is still `1`.
+is empty: the sum is then `0` and `(count my)` is still `1`. An earlier
+output that is not an aggregate call, such as `k: (+ a 1)`, keeps the reading
+it has in any other output and is not covered by this rule.
 
-Only the plain name binds this way:
+Only the plain, unquoted name binds this way:
 
 - `(count 'my)` is a quoted symbol, not the output, and still counts the
   source rows.
@@ -102,12 +106,15 @@ Only the plain name binds this way:
   `let` of `my` written inside the argument reads its own value.
 - An output written after the aggregate does not bind the name, so the
   aggregate reads the global `my`.
+- Under `by:` the same reference is the `domain` error of an aggregate of an
+  alias, as the rules below describe.
 
 ```lisp
 (set t (table [v g] (list [300 100 200 400 500 600] [0 1 2 0 1 2])))
 (set my (dict ['X 'Y] (list [10 20 30] 7)))
 (at (select {my: (sum v) r: (count my) from: t}) 'r)    ; [1]
 (at (select {my: (sum v) r: (first my) from: t}) 'r)    ; [2100]
+(at (select {my: (sum v) r: (count (+ my 0)) from: t}) 'r) ; [1]
 (at (select {my: (sum v) r: (first my) from: t where: (> v 9999)}) 'r) ; [0]
 (at (select {my: (sum v) r: (count 'my) from: t}) 'r)   ; [6]
 (at (select {r: (count my) my: (sum v) from: t}) 'r)    ; [2]
