@@ -18011,12 +18011,55 @@ static test_result_t test_exec_filter_vec_list(void) {
     PASS();
 }
 
+/* An element-wise DAG the fused compiler does not take (no table) runs
+ * node by node in exec_elementwise_tree, whose scratch is indexed over the
+ * nodes the walk reaches, not the whole plan (#2729).  Each level reads the
+ * one below three times, so the walk crosses the index's growth and rehash
+ * with shared children; the answer, and the error path's release of the
+ * values made before a length error, are as before. */
+static test_result_t test_exec_elementwise_tree_shared(void) {
+    ray_heap_init();
+    for (int fail = 0; fail < 2; fail++) {
+        ray_graph_t* g = ray_graph_new(NULL);
+        TEST_ASSERT_NOT_NULL(g);
+        int64_t xs[] = {1, 2, 3}, ws[] = {1, 2, 3, 4};
+        ray_t* xv = ray_vec_from_raw(RAY_I64, xs, 3);
+        ray_t* wv = ray_vec_from_raw(RAY_I64, ws, 4);
+        /* plan nodes the walk never reaches */
+        for (int i = 0; i < 200; i++) TEST_ASSERT_NOT_NULL(ray_const_i64(g, i));
+        ray_op_t* a = ray_const_vec(g, xv);
+        for (int i = 0; i < 40; i++)                  /* (a + a) - a == a */
+            a = ray_sub(g, ray_add(g, a, ray_neg(g, ray_neg(g, a))), a);
+        if (fail) a = ray_add(g, a, ray_const_vec(g, wv));
+        TEST_ASSERT_NOT_NULL(a);
+        ray_t* r = ray_execute(g, a);
+        if (fail) {
+            TEST_ASSERT_TRUE(RAY_IS_ERR(r));
+            TEST_ASSERT_STR_EQ(ray_err_code(r), "length");
+            ray_error_free(r);
+        } else {
+            TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+            TEST_ASSERT_EQ_I(r->len, 3);
+            for (int i = 0; i < 3; i++)
+                TEST_ASSERT_EQ_I(((int64_t*)ray_data(r))[i], xs[i]);
+            ray_release(r);
+        }
+        ray_graph_free(g);
+        ray_release(xv);
+        ray_release(wv);
+    }
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
 /* ======================================================================
  * Suite
  * ====================================================================== */
 
 const test_entry_t exec_entries[] = {
     { "exec/neg_i64", test_exec_neg_i64, NULL, NULL },
+    { "exec/elementwise_tree_shared", test_exec_elementwise_tree_shared, NULL, NULL },
     { "exec/neg_f64", test_exec_neg_f64, NULL, NULL },
     { "exec/abs", test_exec_abs, NULL, NULL },
     { "exec/not", test_exec_not, NULL, NULL },
