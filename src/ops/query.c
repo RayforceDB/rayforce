@@ -6604,12 +6604,13 @@ static bool key_impure_builtin(ray_t* fn, int64_t id) {
     /* A native the core did not make (an embedder's, ray_fn_unary and its
      * kin) may read or write anything, whatever it is named or bound to
      * (#2585). */
-    if (ray_fn_own_sym(fn) < 0) return true;
-    /* The builtin's own name, not the one it was reached by: println bound
-     * to another name is still println. */
-    int64_t own = ray_env_builtin_sym(fn);
-    if (own >= 0) id = own;
-    return key_impure_name(id);
+    int64_t own = ray_fn_own_sym(fn);
+    if (own < 0) return true;
+    /* The builtin's own registered name, not the one it was reached by nor
+     * a global holding it now: println bound to p, and println then bound
+     * to something else, is still println through p. */
+    (void)id;
+    return key_impure_name(own);
 }
 
 static bool key_literal_is_fn(ray_t* v) {

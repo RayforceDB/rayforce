@@ -2255,6 +2255,69 @@ static test_result_t test_builtin_by_own_object(void) {
     PASS();
 }
 
+/* println reached through another name, its own name then bound to
+ * something else, is still println (#2611, #2585): the query judges the
+ * builtin by the name the core registered it under, not by a global that
+ * holds it now.  A grouped key printing through the alias prints each row
+ * once, as println written directly does, and over no rows prints
+ * nothing.  stdout is read through an anonymous file; println is bound
+ * back before anything is checked. */
+static void alias_print_run(const char* q, char* out, size_t cap, bool* err) {
+    *err = true; out[0] = '\0';
+    FILE* f = tmpfile();
+    if (!f) return;
+    fflush(stdout);
+    int saved = dup(STDOUT_FILENO);
+    if (saved < 0 || dup2(fileno(f), STDOUT_FILENO) < 0) {
+        if (saved >= 0) close(saved);
+        fclose(f);
+        return;
+    }
+    ray_t* r = ray_eval_str(q);
+    fflush(stdout);
+    dup2(saved, STDOUT_FILENO);
+    close(saved);
+    *err = !r || RAY_IS_ERR(r);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    rewind(f);
+    size_t n = fread(out, 1, cap - 1, f);
+    out[n] = '\0';
+    fclose(f);
+}
+static test_result_t test_impure_builtin_by_alias(void) {
+    int64_t pl = ray_sym_intern("println", 7);
+    ray_t* core = ray_env_get(pl);
+    TEST_ASSERT_TRUE(core && core->type >= RAY_UNARY && core->type <= RAY_VARY);
+    ray_retain(core);
+    static const char* const qs[] = {
+        "(select {from: t by: (println x) c: (count x)})",
+        "(select {from: t where: (> x 100) by: (println x) c: (count x)})",
+        "(select {from: t by: (p x) c: (count x)})",
+        "(select {from: t where: (> x 100) by: (p x) c: (count x)})",
+    };
+    char out[4][256];
+    bool err[4], setup_err = false;
+    ray_t* r = ray_eval_str("(do (set t (table [x] (list [4 5 6]))) (set p println) 0)");
+    setup_err |= !r || RAY_IS_ERR(r);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    for (int i = 0; i < 2; i++) alias_print_run(qs[i], out[i], sizeof out[i], &err[i]);
+    r = ray_eval_str("(set println (fn [x] x))");
+    setup_err |= !r || RAY_IS_ERR(r);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    for (int i = 2; i < 4; i++) alias_print_run(qs[i], out[i], sizeof out[i], &err[i]);
+    /* restore println before any check can return */
+    bool restored = ray_env_set(pl, core) == RAY_OK && ray_env_get(pl) == core;
+    ray_release(core);
+    TEST_ASSERT_TRUE(restored);
+    TEST_ASSERT_FALSE(setup_err);
+    for (int i = 0; i < 4; i++) TEST_ASSERT_FMT(!err[i], "query %d raised", i);
+    TEST_ASSERT_STR_EQ(out[0], "4\n5\n6\n");
+    TEST_ASSERT_STR_EQ(out[1], "");
+    TEST_ASSERT_STR_EQ(out[2], "4\n5\n6\n");
+    TEST_ASSERT_STR_EQ(out[3], "");
+    PASS();
+}
+
 /* A native the core did not make takes its arguments whole on every route
  * of a select (#2586), as the direct call and update give them: the
  * column once without by:, each group's rows under by:, the rows a where:
@@ -19464,6 +19527,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/map_whole_vector", test_map_whole_vector, lang_setup, lang_teardown },
     { "lang/eval/pmap", test_eval_pmap, lang_setup, lang_teardown },
     { "lang/eval/builtin_by_own_object", test_builtin_by_own_object, lang_setup, lang_teardown },
+    { "lang/eval/impure_builtin_by_alias", test_impure_builtin_by_alias, lang_setup, lang_teardown },
     { "lang/eval/native_takes_whole", test_native_takes_whole, lang_setup, lang_teardown },
     { "lang/eval/pmap_parallel", test_pmap_parallel, lang_setup, lang_teardown },
     { "lang/eval/pmap_embedder_fn", test_pmap_embedder_fn, lang_setup, lang_teardown },
