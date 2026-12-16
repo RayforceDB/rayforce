@@ -30491,9 +30491,16 @@ static bool cd_scatter_by_map(ray_t* tbl, ray_t** result, const int64_t* ids, in
                               ray_t** nonagg_exprs, int64_t* nonagg_names, int64_t n_nonaggs,
                               ray_t* sel, int64_t nrows, int64_t n_groups, ray_t** err) {
     *err = NULL;
+    /* keys the maps read (KEY_READ's types, STR); others keep their routes */
+    for (int k = 0; k < nk; k++) {
+        ray_col_meta_t km;
+        if (!ray_table_col_meta(tbl, ids[k], &km) || km.type == RAY_MAPCOMMON) return false;
+        int8_t bt = RAY_IS_PARTED(km.type) ? (int8_t)RAY_PARTED_BASETYPE(km.type) : km.type;
+        if (!rgid_mk_key_type_ok(bt)) return false;
+    }
     rgid_mk_t m;
     ray_t* e = rgid_mk_open(&m, tbl, *result, ids, nk, nrows, n_groups);
-    if (e) { ray_error_free(e); return false; }   /* the caller's routes report it */
+    if (e) { *err = e; return false; }   /* the query's error, as the row map's */
     cdg_map_t map;
     memset(&map, 0, sizeof(map));
     ray_t* tab_hdr = NULL;

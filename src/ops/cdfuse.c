@@ -1878,7 +1878,6 @@ ray_t* ray_cd_bounded(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
 
 ray_t* ray_cd_bounded_gid(ray_t* tbl, ray_cd_gid_fn gid_fn, const void* gid_ctx,
                           int64_t n_groups, ray_t* val_col, ray_t* sel, int64_t nrows) {
-    if (!gid_fn) return NULL;
     return cdb_bounded_run(tbl, NULL, NULL, NULL, gid_fn, gid_ctx, n_groups, val_col, sel, nrows, false);
 }
 
