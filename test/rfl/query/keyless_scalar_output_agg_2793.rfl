@@ -1,0 +1,376 @@
+;; #2793 follow-up: in a keyless select an aggregate whose argument names an
+;; earlier output that is a scalar-valued aggregate reads that output's one
+;; value (select.md): (count my) is 1 and (first my) is the value, never the
+;; count or first of a global dict named my. Only scalar-valued aggregates
+;; are covered; first/last of a list column is left to its own task.
+(set t (table [v g] (list [300 100 200 400 500 600] [0 1 2 0 1 2])))
+(set my (dict ['X 'Y] (list [10 20 30] 7)))
+(at (select {my: (sum v) r: (count my) from: t}) 'r) -- [1]
+(at (select {my: (sum v) r: (first my) from: t}) 'r) -- [2100]
+(at (select {my: (sum v) r: (last my) from: t}) 'r) -- [2100]
+(at (select {my: (sum v) r: (sum my) from: t}) 'r) -- [2100]
+(at (select {my: (sum v) r: (max my) from: t}) 'r) -- [2100]
+(at (select {my: (sum v) r: (count (+ my 0)) from: t}) 'r) -- [1]
+(at (select {my: (sum v) r: (count my) n: (count v) from: t}) 'r) -- [1]
+(at (select {my: (sum v) r: (count my) from: t}) 'my) -- [2100]
+;; other scalar-valued aggregates as the earlier output
+(at (select {my: (avg v) r: (count my) from: t}) 'r) -- [1]
+(at (select {my: (avg v) r: (first my) from: t}) 'r) -- [350.0]
+(at (select {my: (min v) r: (first my) from: t}) 'r) -- [100]
+(at (select {my: (count v) r: (count my) from: t}) 'r) -- [1]
+(at (select {my: (count v) r: (first my) from: t}) 'r) -- [6]
+;; a chain of such outputs, each one value
+(at (select {a: (sum v) b: (count a) c: (first b) from: t}) 'b) -- [1]
+(at (select {a: (sum v) b: (count a) c: (first b) from: t}) 'c) -- [1]
+;; beside a row output, as before
+(at (select {my: (sum v) r: (count my) n: v from: t}) 'r) -- [1 1 1 1 1 1]
+;; filtered: the kept rows' sum; no row kept: 0, still one value
+(at (select {my: (sum v) r: (count my) from: t where: (> v 250)}) 'r) -- [1]
+(at (select {my: (sum v) r: (first my) from: t where: (> v 250)}) 'r) -- [1800]
+(at (select {my: (sum v) r: (count my) from: t where: (> v 9999)}) 'r) -- [1]
+(at (select {my: (sum v) r: (first my) from: t where: (> v 9999)}) 'r) -- [0]
+;; an empty table
+(at (select {my: (sum v) r: (count my) from: (take t 0)}) 'r) -- [1]
+(at (select {my: (sum v) r: (first my) from: (take t 0)}) 'r) -- [0]
+;; an effect in the argument runs once, filtered or not
+(set hits 0)
+(set bump (fn [x] (set hits (+ hits 1)) x))
+(at (select {my: (sum v) r: (first (bump my)) from: t}) 'r) -- [2100]
+hits -- 1
+(set hits 0)
+(at (select {my: (sum v) r: (count (bump my)) from: t where: (> v 9999)}) 'r) -- [1]
+hits -- 1
+(set hits 0)
+;; outside the rule: an earlier output that is no aggregate. Pinned here
+;; are only the tested examples below, not a general reading
+(set k (dict ['X 'Y] (list [10 20 30] 7)))
+(at (select {a: (sum v) k: (+ a 1) r: (count k) from: t}) 'r) -- [1]
+(at (select {a: (sum v) k: (+ a 1) r: (first k) from: t}) 'r) -- [2101]
+(at (select {a: (sum v) k: (+ a 1) r: (first k) from: t}) 'k) -- [2101]
+(at (select {a: (sum v) k: (+ a 1) r: (first k) from: t where: (> v 250)}) 'r) -- [1801]
+(at (select {a: (sum v) k: (+ a 1) r: (count k) from: t where: (> v 9999)}) 'r) -- [1]
+(at (select {a: (sum v) k: (+ a 1) r: (first k) from: (take t 0)}) 'r) -- [1]
+(at (select {a: (sum v) k: (+ a 1) r: (first (bump k)) from: t}) 'r) -- [2101]
+hits -- 1
+(set hits 0)
+;; such an output that is three values is not taken for one value
+(count (select {a: (sum v) k: (til 3) r: (count k) from: t})) -- 6
+(at (select {a: (sum v) k: (+ a [1 2 3]) r: (count k) from: t}) 'r) -- [3 3 3]
+(at (select {a: (sum v) k: (+ a [1 2 3]) r: (count k) from: t}) 'k) -- [2101 2102 2103]
+;; when an earlier aggregate output is read by an aggregate, or an aggregate
+;; reads no column, the select reads that output over the one row
+(at (select {a: (sum v) b: (count a) k: (+ b 1) r: (count k) from: t}) 'r) -- [1]
+(at (select {a: (sum v) b: (count a) k: (+ b 1) r: (first k) from: t}) 'r) -- [2]
+(set gl [1 2 3])
+(at (select {a: (sum gl) k: (+ a 1) r: (count k) from: t}) 'r) -- [1]
+(at (select {a: (sum gl) k: (+ a 1) r: (first k) from: t where: (> v 250)}) 'r) -- [7]
+;; both kinds named in one argument, in a select that splits for another
+;; output, the where: written first or last
+(at (select {a: (sum v) b: (count a) k: (+ a 1) r: (first (+ a k)) from: t}) 'r) -- [4201]
+(at (select {a: (sum v) b: (count a) k: (+ a 1) r: (count (+ a k)) from: t}) 'r) -- [1]
+(at (select {a: (sum v) b: (count a) k: (+ a 1) r: (first (+ a k)) from: t where: (> v 250)}) 'r) -- [3601]
+(at (select {where: (> v 250) a: (sum v) b: (count a) k: (+ a 1) r: (first (+ a k)) from: t}) 'r) -- [3601]
+(at (select {where: (> v 9999) a: (sum v) b: (count a) k: (+ a 1) r: (first (+ a k)) from: t}) 'r) -- [1]
+(at (select {where: (> v 250) a: (sum gl) k: (+ a 1) r: (first (+ a k)) from: t}) 'r) -- [13]
+;; an output that may be more than one value does not split the select
+;; for such an aggregate: left whole, as before, the select reads that output
+;; against the rows and binds the earlier output as one value
+(set t3 (table [v] (list (til 3))))
+(value (select {a: (sum v) b: (count a) k: (+ a [1 2 3]) from: t3})) -- (list [3 3 3] [1 1 1] [4 5 6])
+(value (select {a: (sum v) b: (first a) k: (+ a [1 2 3]) from: t3})) -- (list [3 3 3] [3 3 3] [4 5 6])
+(value (select {a: (sum v) k: (+ a [1 2 3]) b: (count a) from: t3})) -- (list [3 3 3] [4 5 6] [1 1 1])
+(value (select {a: (sum v) b: (count a) k: (+ b [1 2 3]) from: t3})) -- (list [3 3 3] [1 1 1] [2 3 4])
+(value (select {a: (sum v) b: (count a) k: [1 2 3] from: t3})) -- (list [3 3 3] [1 1 1] [1 2 3])
+(value (select {a: (sum v) b: (count a) k: (+ a [1 2 3]) from: t3 where: (> v 0)})) -- (list [3 3] [1 1] [5 6])
+(value (select {a: (sum v) b: (count a) k: (+ a [1 2 3]) from: t3 where: (> v 9)})) -- (list [] [] [])
+(value (select {a: (sum v) b: (count a) k: (+ a [1 2 3]) from: (take t3 0)})) -- (list [0 0 0] [1 1 1] [1 2 3])
+(value (select {a: (sum v) k: (+ a [1 2 3]) from: t3})) -- (list [3 3 3] [4 5 6])
+(set g3 [1 2 3])
+(value (select {a: (sum v) b: (count a) k: (+ a g3) from: t3})) -- (list [3 3 3] [1 1 1] [4 5 6])
+((fn [z] (value (select {a: (sum v) b: (count a) k: (+ a z) from: t3}))) [1 2 3]) -- (list [3 3 3] [1 1 1] [4 5 6])
+;; an output known to be one value still splits: atoms, a global atom, a
+;; parameter atom, an aggregate of a free vector
+(set g3 5)
+(value (select {a: (sum v) b: (count a) k: (+ a g3) from: t3})) -- (list [3] [1] [8])
+((fn [z] (value (select {a: (sum v) b: (count a) k: (+ a z) from: t3}))) 1) -- (list [3] [1] [4])
+(value (select {a: (sum v) b: (count a) k: (* 2 (sum (+ a [1 2 3]))) from: t3})) -- (list [3] [1] [30])
+(value (select {a: (sum v) b: (count a) k: 'x j: 5 from: t3})) -- (list [3] [1] [x] [5])
+(set g3 0)
+(set t3 0)
+;; direct aggregate outputs: past 64 of them the last
+;; still reads the output, never a global vector, list or atom of its name
+(set t10 (table [v] (list (til 10))))
+(set k [1 2 3 4 5 6])
+(at (select {k: (sum v) r0: (first k) r1: (first k) r2: (first k) r3: (first k) r4: (first k) r5: (first k) r6: (first k) r7: (first k) r8: (first k) r9: (first k) r10: (first k) r11: (first k) r12: (first k) r13: (first k) r14: (first k) r15: (first k) r16: (first k) r17: (first k) r18: (first k) r19: (first k) r20: (first k) r21: (first k) r22: (first k) r23: (first k) r24: (first k) r25: (first k) r26: (first k) r27: (first k) r28: (first k) r29: (first k) r30: (first k) r31: (first k) r32: (first k) r33: (first k) r34: (first k) r35: (first k) r36: (first k) r37: (first k) r38: (first k) r39: (first k) r40: (first k) r41: (first k) r42: (first k) r43: (first k) r44: (first k) r45: (first k) r46: (first k) r47: (first k) r48: (first k) r49: (first k) r50: (first k) r51: (first k) r52: (first k) r53: (first k) r54: (first k) r55: (first k) r56: (first k) r57: (first k) r58: (first k) r59: (first k) r60: (first k) r61: (first k) r62: (first k) c: (count k) from: t10 where: (> v 2)}) 'c) -- [1]
+(set k [1 2 3 4 5 6 7])
+(at (select {k: (sum v) r0: (first k) r1: (first k) r2: (first k) r3: (first k) r4: (first k) r5: (first k) r6: (first k) r7: (first k) r8: (first k) r9: (first k) r10: (first k) r11: (first k) r12: (first k) r13: (first k) r14: (first k) r15: (first k) r16: (first k) r17: (first k) r18: (first k) r19: (first k) r20: (first k) r21: (first k) r22: (first k) r23: (first k) r24: (first k) r25: (first k) r26: (first k) r27: (first k) r28: (first k) r29: (first k) r30: (first k) r31: (first k) r32: (first k) r33: (first k) r34: (first k) r35: (first k) r36: (first k) r37: (first k) r38: (first k) r39: (first k) r40: (first k) r41: (first k) r42: (first k) r43: (first k) r44: (first k) r45: (first k) r46: (first k) r47: (first k) r48: (first k) r49: (first k) r50: (first k) r51: (first k) r52: (first k) r53: (first k) r54: (first k) r55: (first k) r56: (first k) r57: (first k) r58: (first k) r59: (first k) r60: (first k) r61: (first k) r62: (first k) c: (count k) from: t10 where: (> v 2)}) 'c) -- [1]
+(set k (list 1 2))
+(at (select {k: (sum v) r0: (first k) r1: (first k) r2: (first k) r3: (first k) r4: (first k) r5: (first k) r6: (first k) r7: (first k) r8: (first k) r9: (first k) r10: (first k) r11: (first k) r12: (first k) r13: (first k) r14: (first k) r15: (first k) r16: (first k) r17: (first k) r18: (first k) r19: (first k) r20: (first k) r21: (first k) r22: (first k) r23: (first k) r24: (first k) r25: (first k) r26: (first k) r27: (first k) r28: (first k) r29: (first k) r30: (first k) r31: (first k) r32: (first k) r33: (first k) r34: (first k) r35: (first k) r36: (first k) r37: (first k) r38: (first k) r39: (first k) r40: (first k) r41: (first k) r42: (first k) r43: (first k) r44: (first k) r45: (first k) r46: (first k) r47: (first k) r48: (first k) r49: (first k) r50: (first k) r51: (first k) r52: (first k) r53: (first k) r54: (first k) r55: (first k) r56: (first k) r57: (first k) r58: (first k) r59: (first k) r60: (first k) r61: (first k) r62: (first k) c: (count k) from: t10 where: (> v 2)}) 'c) -- [1]
+(set k 7)
+(at (select {k: (sum v) r0: (first k) r1: (first k) r2: (first k) r3: (first k) r4: (first k) r5: (first k) r6: (first k) r7: (first k) r8: (first k) r9: (first k) r10: (first k) r11: (first k) r12: (first k) r13: (first k) r14: (first k) r15: (first k) r16: (first k) r17: (first k) r18: (first k) r19: (first k) r20: (first k) r21: (first k) r22: (first k) r23: (first k) r24: (first k) r25: (first k) r26: (first k) r27: (first k) r28: (first k) r29: (first k) r30: (first k) r31: (first k) r32: (first k) r33: (first k) r34: (first k) r35: (first k) r36: (first k) r37: (first k) r38: (first k) r39: (first k) r40: (first k) r41: (first k) r42: (first k) r43: (first k) r44: (first k) r45: (first k) r46: (first k) r47: (first k) r48: (first k) r49: (first k) r50: (first k) r51: (first k) r52: (first k) r53: (first k) r54: (first k) r55: (first k) r56: (first k) r57: (first k) r58: (first k) r59: (first k) r60: (first k) r61: (first k) r62: (first k) c: (count k) from: t10 where: (> v 2)}) 'c) -- [1]
+(set k [1 2 3 4 5 6])
+(at (select {k: (sum v) r0: (first k) r1: (first k) r2: (first k) r3: (first k) r4: (first k) r5: (first k) r6: (first k) r7: (first k) r8: (first k) r9: (first k) r10: (first k) r11: (first k) r12: (first k) r13: (first k) r14: (first k) r15: (first k) r16: (first k) r17: (first k) r18: (first k) r19: (first k) r20: (first k) r21: (first k) r22: (first k) r23: (first k) r24: (first k) r25: (first k) r26: (first k) r27: (first k) r28: (first k) r29: (first k) r30: (first k) r31: (first k) r32: (first k) r33: (first k) r34: (first k) r35: (first k) r36: (first k) r37: (first k) r38: (first k) r39: (first k) r40: (first k) r41: (first k) r42: (first k) r43: (first k) r44: (first k) r45: (first k) r46: (first k) r47: (first k) r48: (first k) r49: (first k) r50: (first k) r51: (first k) r52: (first k) r53: (first k) r54: (first k) r55: (first k) r56: (first k) r57: (first k) r58: (first k) r59: (first k) r60: (first k) r61: (first k) r62: (first k) r63: (first k) c: (count k) from: t10 where: (> v 2)}) 'c) -- [1]
+(set k [1 2 3 4 5 6 7])
+(at (select {k: (sum v) r0: (first k) r1: (first k) r2: (first k) r3: (first k) r4: (first k) r5: (first k) r6: (first k) r7: (first k) r8: (first k) r9: (first k) r10: (first k) r11: (first k) r12: (first k) r13: (first k) r14: (first k) r15: (first k) r16: (first k) r17: (first k) r18: (first k) r19: (first k) r20: (first k) r21: (first k) r22: (first k) r23: (first k) r24: (first k) r25: (first k) r26: (first k) r27: (first k) r28: (first k) r29: (first k) r30: (first k) r31: (first k) r32: (first k) r33: (first k) r34: (first k) r35: (first k) r36: (first k) r37: (first k) r38: (first k) r39: (first k) r40: (first k) r41: (first k) r42: (first k) r43: (first k) r44: (first k) r45: (first k) r46: (first k) r47: (first k) r48: (first k) r49: (first k) r50: (first k) r51: (first k) r52: (first k) r53: (first k) r54: (first k) r55: (first k) r56: (first k) r57: (first k) r58: (first k) r59: (first k) r60: (first k) r61: (first k) r62: (first k) r63: (first k) c: (count k) from: t10 where: (> v 2)}) 'c) -- [1]
+(set k (list 1 2))
+(at (select {k: (sum v) r0: (first k) r1: (first k) r2: (first k) r3: (first k) r4: (first k) r5: (first k) r6: (first k) r7: (first k) r8: (first k) r9: (first k) r10: (first k) r11: (first k) r12: (first k) r13: (first k) r14: (first k) r15: (first k) r16: (first k) r17: (first k) r18: (first k) r19: (first k) r20: (first k) r21: (first k) r22: (first k) r23: (first k) r24: (first k) r25: (first k) r26: (first k) r27: (first k) r28: (first k) r29: (first k) r30: (first k) r31: (first k) r32: (first k) r33: (first k) r34: (first k) r35: (first k) r36: (first k) r37: (first k) r38: (first k) r39: (first k) r40: (first k) r41: (first k) r42: (first k) r43: (first k) r44: (first k) r45: (first k) r46: (first k) r47: (first k) r48: (first k) r49: (first k) r50: (first k) r51: (first k) r52: (first k) r53: (first k) r54: (first k) r55: (first k) r56: (first k) r57: (first k) r58: (first k) r59: (first k) r60: (first k) r61: (first k) r62: (first k) r63: (first k) c: (count k) from: t10 where: (> v 2)}) 'c) -- [1]
+(set k 7)
+(at (select {k: (sum v) r0: (first k) r1: (first k) r2: (first k) r3: (first k) r4: (first k) r5: (first k) r6: (first k) r7: (first k) r8: (first k) r9: (first k) r10: (first k) r11: (first k) r12: (first k) r13: (first k) r14: (first k) r15: (first k) r16: (first k) r17: (first k) r18: (first k) r19: (first k) r20: (first k) r21: (first k) r22: (first k) r23: (first k) r24: (first k) r25: (first k) r26: (first k) r27: (first k) r28: (first k) r29: (first k) r30: (first k) r31: (first k) r32: (first k) r33: (first k) r34: (first k) r35: (first k) r36: (first k) r37: (first k) r38: (first k) r39: (first k) r40: (first k) r41: (first k) r42: (first k) r43: (first k) r44: (first k) r45: (first k) r46: (first k) r47: (first k) r48: (first k) r49: (first k) r50: (first k) r51: (first k) r52: (first k) r53: (first k) r54: (first k) r55: (first k) r56: (first k) r57: (first k) r58: (first k) r59: (first k) r60: (first k) r61: (first k) r62: (first k) r63: (first k) c: (count k) from: t10 where: (> v 2)}) 'c) -- [1]
+(set k [1 2 3 4 5 6])
+(at (select {k: (sum v) r0: (first k) r1: (first k) r2: (first k) r3: (first k) r4: (first k) r5: (first k) r6: (first k) r7: (first k) r8: (first k) r9: (first k) r10: (first k) r11: (first k) r12: (first k) r13: (first k) r14: (first k) r15: (first k) r16: (first k) r17: (first k) r18: (first k) r19: (first k) r20: (first k) r21: (first k) r22: (first k) r23: (first k) r24: (first k) r25: (first k) r26: (first k) r27: (first k) r28: (first k) r29: (first k) r30: (first k) r31: (first k) r32: (first k) r33: (first k) r34: (first k) r35: (first k) r36: (first k) r37: (first k) r38: (first k) r39: (first k) r40: (first k) r41: (first k) r42: (first k) r43: (first k) r44: (first k) r45: (first k) r46: (first k) r47: (first k) r48: (first k) r49: (first k) r50: (first k) r51: (first k) r52: (first k) r53: (first k) r54: (first k) r55: (first k) r56: (first k) r57: (first k) r58: (first k) r59: (first k) r60: (first k) r61: (first k) r62: (first k) r63: (first k) r64: (first k) c: (count k) from: t10 where: (> v 2)}) 'c) -- [1]
+(set k [1 2 3 4 5 6 7])
+(at (select {k: (sum v) r0: (first k) r1: (first k) r2: (first k) r3: (first k) r4: (first k) r5: (first k) r6: (first k) r7: (first k) r8: (first k) r9: (first k) r10: (first k) r11: (first k) r12: (first k) r13: (first k) r14: (first k) r15: (first k) r16: (first k) r17: (first k) r18: (first k) r19: (first k) r20: (first k) r21: (first k) r22: (first k) r23: (first k) r24: (first k) r25: (first k) r26: (first k) r27: (first k) r28: (first k) r29: (first k) r30: (first k) r31: (first k) r32: (first k) r33: (first k) r34: (first k) r35: (first k) r36: (first k) r37: (first k) r38: (first k) r39: (first k) r40: (first k) r41: (first k) r42: (first k) r43: (first k) r44: (first k) r45: (first k) r46: (first k) r47: (first k) r48: (first k) r49: (first k) r50: (first k) r51: (first k) r52: (first k) r53: (first k) r54: (first k) r55: (first k) r56: (first k) r57: (first k) r58: (first k) r59: (first k) r60: (first k) r61: (first k) r62: (first k) r63: (first k) r64: (first k) c: (count k) from: t10 where: (> v 2)}) 'c) -- [1]
+(set k (list 1 2))
+(at (select {k: (sum v) r0: (first k) r1: (first k) r2: (first k) r3: (first k) r4: (first k) r5: (first k) r6: (first k) r7: (first k) r8: (first k) r9: (first k) r10: (first k) r11: (first k) r12: (first k) r13: (first k) r14: (first k) r15: (first k) r16: (first k) r17: (first k) r18: (first k) r19: (first k) r20: (first k) r21: (first k) r22: (first k) r23: (first k) r24: (first k) r25: (first k) r26: (first k) r27: (first k) r28: (first k) r29: (first k) r30: (first k) r31: (first k) r32: (first k) r33: (first k) r34: (first k) r35: (first k) r36: (first k) r37: (first k) r38: (first k) r39: (first k) r40: (first k) r41: (first k) r42: (first k) r43: (first k) r44: (first k) r45: (first k) r46: (first k) r47: (first k) r48: (first k) r49: (first k) r50: (first k) r51: (first k) r52: (first k) r53: (first k) r54: (first k) r55: (first k) r56: (first k) r57: (first k) r58: (first k) r59: (first k) r60: (first k) r61: (first k) r62: (first k) r63: (first k) r64: (first k) c: (count k) from: t10 where: (> v 2)}) 'c) -- [1]
+(set k 7)
+(at (select {k: (sum v) r0: (first k) r1: (first k) r2: (first k) r3: (first k) r4: (first k) r5: (first k) r6: (first k) r7: (first k) r8: (first k) r9: (first k) r10: (first k) r11: (first k) r12: (first k) r13: (first k) r14: (first k) r15: (first k) r16: (first k) r17: (first k) r18: (first k) r19: (first k) r20: (first k) r21: (first k) r22: (first k) r23: (first k) r24: (first k) r25: (first k) r26: (first k) r27: (first k) r28: (first k) r29: (first k) r30: (first k) r31: (first k) r32: (first k) r33: (first k) r34: (first k) r35: (first k) r36: (first k) r37: (first k) r38: (first k) r39: (first k) r40: (first k) r41: (first k) r42: (first k) r43: (first k) r44: (first k) r45: (first k) r46: (first k) r47: (first k) r48: (first k) r49: (first k) r50: (first k) r51: (first k) r52: (first k) r53: (first k) r54: (first k) r55: (first k) r56: (first k) r57: (first k) r58: (first k) r59: (first k) r60: (first k) r61: (first k) r62: (first k) r63: (first k) r64: (first k) c: (count k) from: t10 where: (> v 2)}) 'c) -- [1]
+(set k [1 2 3 4 5 6 7])
+(at (select {k: (sum v) r0: (first k) r1: (first k) r2: (first k) r3: (first k) r4: (first k) r5: (first k) r6: (first k) r7: (first k) r8: (first k) r9: (first k) r10: (first k) r11: (first k) r12: (first k) r13: (first k) r14: (first k) r15: (first k) r16: (first k) r17: (first k) r18: (first k) r19: (first k) r20: (first k) r21: (first k) r22: (first k) r23: (first k) r24: (first k) r25: (first k) r26: (first k) r27: (first k) r28: (first k) r29: (first k) r30: (first k) r31: (first k) r32: (first k) r33: (first k) r34: (first k) r35: (first k) r36: (first k) r37: (first k) r38: (first k) r39: (first k) r40: (first k) r41: (first k) r42: (first k) r43: (first k) r44: (first k) r45: (first k) r46: (first k) r47: (first k) r48: (first k) r49: (first k) r50: (first k) r51: (first k) r52: (first k) r53: (first k) r54: (first k) r55: (first k) r56: (first k) r57: (first k) r58: (first k) r59: (first k) r60: (first k) r61: (first k) r62: (first k) r63: (first k) r64: (first k) c: (first k) from: t10 where: (> v 2)}) 'c) -- [42]
+(at (select {k: (sum v) r0: (first k) r1: (first k) r2: (first k) r3: (first k) r4: (first k) r5: (first k) r6: (first k) r7: (first k) r8: (first k) r9: (first k) r10: (first k) r11: (first k) r12: (first k) r13: (first k) r14: (first k) r15: (first k) r16: (first k) r17: (first k) r18: (first k) r19: (first k) r20: (first k) r21: (first k) r22: (first k) r23: (first k) r24: (first k) r25: (first k) r26: (first k) r27: (first k) r28: (first k) r29: (first k) r30: (first k) r31: (first k) r32: (first k) r33: (first k) r34: (first k) r35: (first k) r36: (first k) r37: (first k) r38: (first k) r39: (first k) r40: (first k) r41: (first k) r42: (first k) r43: (first k) r44: (first k) r45: (first k) r46: (first k) r47: (first k) r48: (first k) r49: (first k) r50: (first k) r51: (first k) r52: (first k) r53: (first k) r54: (first k) r55: (first k) r56: (first k) r57: (first k) r58: (first k) r59: (first k) r60: (first k) r61: (first k) r62: (first k) r63: (first k) r64: (first k) c: (count k) from: t10 where: (> v 99)}) 'c) -- [1]
+(at (select {k: (sum v) r0: (first k) r1: (first k) r2: (first k) r3: (first k) r4: (first k) r5: (first k) r6: (first k) r7: (first k) r8: (first k) r9: (first k) r10: (first k) r11: (first k) r12: (first k) r13: (first k) r14: (first k) r15: (first k) r16: (first k) r17: (first k) r18: (first k) r19: (first k) r20: (first k) r21: (first k) r22: (first k) r23: (first k) r24: (first k) r25: (first k) r26: (first k) r27: (first k) r28: (first k) r29: (first k) r30: (first k) r31: (first k) r32: (first k) r33: (first k) r34: (first k) r35: (first k) r36: (first k) r37: (first k) r38: (first k) r39: (first k) r40: (first k) r41: (first k) r42: (first k) r43: (first k) r44: (first k) r45: (first k) r46: (first k) r47: (first k) r48: (first k) r49: (first k) r50: (first k) r51: (first k) r52: (first k) r53: (first k) r54: (first k) r55: (first k) r56: (first k) r57: (first k) r58: (first k) r59: (first k) r60: (first k) r61: (first k) r62: (first k) r63: (first k) r64: (first k) c: (count k) n: (+ k 1) from: t10}) 'n) -- [46]
+;; past 64 aggregate outputs of the rows the last still reads the earlier
+;; output, whatever the global of its name holds
+(set k [1 2 3 4 5 6])
+(value (select {k: (sum v) c: (count k) d: (first k) r0: (sum v) r1: (sum v) r2: (sum v) r3: (sum v) r4: (sum v) r5: (sum v) r6: (sum v) r7: (sum v) r8: (sum v) r9: (sum v) r10: (sum v) r11: (sum v) r12: (sum v) r13: (sum v) r14: (sum v) r15: (sum v) r16: (sum v) r17: (sum v) r18: (sum v) r19: (sum v) r20: (sum v) r21: (sum v) r22: (sum v) r23: (sum v) r24: (sum v) r25: (sum v) r26: (sum v) r27: (sum v) r28: (sum v) r29: (sum v) r30: (sum v) r31: (sum v) r32: (sum v) r33: (sum v) r34: (sum v) r35: (sum v) r36: (sum v) r37: (sum v) r38: (sum v) r39: (sum v) r40: (sum v) r41: (sum v) r42: (sum v) r43: (sum v) r44: (sum v) r45: (sum v) r46: (sum v) r47: (sum v) r48: (sum v) r49: (sum v) r50: (sum v) r51: (sum v) r52: (sum v) r53: (sum v) r54: (sum v) r55: (sum v) r56: (sum v) r57: (sum v) r58: (sum v) r59: (sum v) r60: (sum v) r61: (sum v) r62: (sum v) from: t10 where: (> v 2)})) -- (concat (list [42] [1] [42]) (take (list [42]) 63))
+(set k [1 2 3 4 5 6 7])
+(value (select {k: (sum v) c: (count k) d: (first k) r0: (sum v) r1: (sum v) r2: (sum v) r3: (sum v) r4: (sum v) r5: (sum v) r6: (sum v) r7: (sum v) r8: (sum v) r9: (sum v) r10: (sum v) r11: (sum v) r12: (sum v) r13: (sum v) r14: (sum v) r15: (sum v) r16: (sum v) r17: (sum v) r18: (sum v) r19: (sum v) r20: (sum v) r21: (sum v) r22: (sum v) r23: (sum v) r24: (sum v) r25: (sum v) r26: (sum v) r27: (sum v) r28: (sum v) r29: (sum v) r30: (sum v) r31: (sum v) r32: (sum v) r33: (sum v) r34: (sum v) r35: (sum v) r36: (sum v) r37: (sum v) r38: (sum v) r39: (sum v) r40: (sum v) r41: (sum v) r42: (sum v) r43: (sum v) r44: (sum v) r45: (sum v) r46: (sum v) r47: (sum v) r48: (sum v) r49: (sum v) r50: (sum v) r51: (sum v) r52: (sum v) r53: (sum v) r54: (sum v) r55: (sum v) r56: (sum v) r57: (sum v) r58: (sum v) r59: (sum v) r60: (sum v) r61: (sum v) r62: (sum v) from: t10 where: (> v 2)})) -- (concat (list [42] [1] [42]) (take (list [42]) 63))
+(set k (list 1 2))
+(value (select {k: (sum v) c: (count k) d: (first k) r0: (sum v) r1: (sum v) r2: (sum v) r3: (sum v) r4: (sum v) r5: (sum v) r6: (sum v) r7: (sum v) r8: (sum v) r9: (sum v) r10: (sum v) r11: (sum v) r12: (sum v) r13: (sum v) r14: (sum v) r15: (sum v) r16: (sum v) r17: (sum v) r18: (sum v) r19: (sum v) r20: (sum v) r21: (sum v) r22: (sum v) r23: (sum v) r24: (sum v) r25: (sum v) r26: (sum v) r27: (sum v) r28: (sum v) r29: (sum v) r30: (sum v) r31: (sum v) r32: (sum v) r33: (sum v) r34: (sum v) r35: (sum v) r36: (sum v) r37: (sum v) r38: (sum v) r39: (sum v) r40: (sum v) r41: (sum v) r42: (sum v) r43: (sum v) r44: (sum v) r45: (sum v) r46: (sum v) r47: (sum v) r48: (sum v) r49: (sum v) r50: (sum v) r51: (sum v) r52: (sum v) r53: (sum v) r54: (sum v) r55: (sum v) r56: (sum v) r57: (sum v) r58: (sum v) r59: (sum v) r60: (sum v) r61: (sum v) r62: (sum v) from: t10 where: (> v 2)})) -- (concat (list [42] [1] [42]) (take (list [42]) 63))
+(set k 7)
+(value (select {k: (sum v) c: (count k) d: (first k) r0: (sum v) r1: (sum v) r2: (sum v) r3: (sum v) r4: (sum v) r5: (sum v) r6: (sum v) r7: (sum v) r8: (sum v) r9: (sum v) r10: (sum v) r11: (sum v) r12: (sum v) r13: (sum v) r14: (sum v) r15: (sum v) r16: (sum v) r17: (sum v) r18: (sum v) r19: (sum v) r20: (sum v) r21: (sum v) r22: (sum v) r23: (sum v) r24: (sum v) r25: (sum v) r26: (sum v) r27: (sum v) r28: (sum v) r29: (sum v) r30: (sum v) r31: (sum v) r32: (sum v) r33: (sum v) r34: (sum v) r35: (sum v) r36: (sum v) r37: (sum v) r38: (sum v) r39: (sum v) r40: (sum v) r41: (sum v) r42: (sum v) r43: (sum v) r44: (sum v) r45: (sum v) r46: (sum v) r47: (sum v) r48: (sum v) r49: (sum v) r50: (sum v) r51: (sum v) r52: (sum v) r53: (sum v) r54: (sum v) r55: (sum v) r56: (sum v) r57: (sum v) r58: (sum v) r59: (sum v) r60: (sum v) r61: (sum v) r62: (sum v) from: t10 where: (> v 2)})) -- (concat (list [42] [1] [42]) (take (list [42]) 63))
+(set k [1 2 3 4 5 6])
+(value (select {k: (sum v) c: (count k) d: (first k) r0: (sum v) r1: (sum v) r2: (sum v) r3: (sum v) r4: (sum v) r5: (sum v) r6: (sum v) r7: (sum v) r8: (sum v) r9: (sum v) r10: (sum v) r11: (sum v) r12: (sum v) r13: (sum v) r14: (sum v) r15: (sum v) r16: (sum v) r17: (sum v) r18: (sum v) r19: (sum v) r20: (sum v) r21: (sum v) r22: (sum v) r23: (sum v) r24: (sum v) r25: (sum v) r26: (sum v) r27: (sum v) r28: (sum v) r29: (sum v) r30: (sum v) r31: (sum v) r32: (sum v) r33: (sum v) r34: (sum v) r35: (sum v) r36: (sum v) r37: (sum v) r38: (sum v) r39: (sum v) r40: (sum v) r41: (sum v) r42: (sum v) r43: (sum v) r44: (sum v) r45: (sum v) r46: (sum v) r47: (sum v) r48: (sum v) r49: (sum v) r50: (sum v) r51: (sum v) r52: (sum v) r53: (sum v) r54: (sum v) r55: (sum v) r56: (sum v) r57: (sum v) r58: (sum v) r59: (sum v) r60: (sum v) r61: (sum v) r62: (sum v) r63: (sum v) from: t10 where: (> v 2)})) -- (concat (list [42] [1] [42]) (take (list [42]) 64))
+(set k [1 2 3 4 5 6 7])
+(value (select {k: (sum v) c: (count k) d: (first k) r0: (sum v) r1: (sum v) r2: (sum v) r3: (sum v) r4: (sum v) r5: (sum v) r6: (sum v) r7: (sum v) r8: (sum v) r9: (sum v) r10: (sum v) r11: (sum v) r12: (sum v) r13: (sum v) r14: (sum v) r15: (sum v) r16: (sum v) r17: (sum v) r18: (sum v) r19: (sum v) r20: (sum v) r21: (sum v) r22: (sum v) r23: (sum v) r24: (sum v) r25: (sum v) r26: (sum v) r27: (sum v) r28: (sum v) r29: (sum v) r30: (sum v) r31: (sum v) r32: (sum v) r33: (sum v) r34: (sum v) r35: (sum v) r36: (sum v) r37: (sum v) r38: (sum v) r39: (sum v) r40: (sum v) r41: (sum v) r42: (sum v) r43: (sum v) r44: (sum v) r45: (sum v) r46: (sum v) r47: (sum v) r48: (sum v) r49: (sum v) r50: (sum v) r51: (sum v) r52: (sum v) r53: (sum v) r54: (sum v) r55: (sum v) r56: (sum v) r57: (sum v) r58: (sum v) r59: (sum v) r60: (sum v) r61: (sum v) r62: (sum v) r63: (sum v) from: t10 where: (> v 2)})) -- (concat (list [42] [1] [42]) (take (list [42]) 64))
+(set k (list 1 2))
+(value (select {k: (sum v) c: (count k) d: (first k) r0: (sum v) r1: (sum v) r2: (sum v) r3: (sum v) r4: (sum v) r5: (sum v) r6: (sum v) r7: (sum v) r8: (sum v) r9: (sum v) r10: (sum v) r11: (sum v) r12: (sum v) r13: (sum v) r14: (sum v) r15: (sum v) r16: (sum v) r17: (sum v) r18: (sum v) r19: (sum v) r20: (sum v) r21: (sum v) r22: (sum v) r23: (sum v) r24: (sum v) r25: (sum v) r26: (sum v) r27: (sum v) r28: (sum v) r29: (sum v) r30: (sum v) r31: (sum v) r32: (sum v) r33: (sum v) r34: (sum v) r35: (sum v) r36: (sum v) r37: (sum v) r38: (sum v) r39: (sum v) r40: (sum v) r41: (sum v) r42: (sum v) r43: (sum v) r44: (sum v) r45: (sum v) r46: (sum v) r47: (sum v) r48: (sum v) r49: (sum v) r50: (sum v) r51: (sum v) r52: (sum v) r53: (sum v) r54: (sum v) r55: (sum v) r56: (sum v) r57: (sum v) r58: (sum v) r59: (sum v) r60: (sum v) r61: (sum v) r62: (sum v) r63: (sum v) from: t10 where: (> v 2)})) -- (concat (list [42] [1] [42]) (take (list [42]) 64))
+(set k 7)
+(value (select {k: (sum v) c: (count k) d: (first k) r0: (sum v) r1: (sum v) r2: (sum v) r3: (sum v) r4: (sum v) r5: (sum v) r6: (sum v) r7: (sum v) r8: (sum v) r9: (sum v) r10: (sum v) r11: (sum v) r12: (sum v) r13: (sum v) r14: (sum v) r15: (sum v) r16: (sum v) r17: (sum v) r18: (sum v) r19: (sum v) r20: (sum v) r21: (sum v) r22: (sum v) r23: (sum v) r24: (sum v) r25: (sum v) r26: (sum v) r27: (sum v) r28: (sum v) r29: (sum v) r30: (sum v) r31: (sum v) r32: (sum v) r33: (sum v) r34: (sum v) r35: (sum v) r36: (sum v) r37: (sum v) r38: (sum v) r39: (sum v) r40: (sum v) r41: (sum v) r42: (sum v) r43: (sum v) r44: (sum v) r45: (sum v) r46: (sum v) r47: (sum v) r48: (sum v) r49: (sum v) r50: (sum v) r51: (sum v) r52: (sum v) r53: (sum v) r54: (sum v) r55: (sum v) r56: (sum v) r57: (sum v) r58: (sum v) r59: (sum v) r60: (sum v) r61: (sum v) r62: (sum v) r63: (sum v) from: t10 where: (> v 2)})) -- (concat (list [42] [1] [42]) (take (list [42]) 64))
+(set k [1 2 3 4 5 6])
+(value (select {k: (sum v) c: (count k) d: (first k) r0: (sum v) r1: (sum v) r2: (sum v) r3: (sum v) r4: (sum v) r5: (sum v) r6: (sum v) r7: (sum v) r8: (sum v) r9: (sum v) r10: (sum v) r11: (sum v) r12: (sum v) r13: (sum v) r14: (sum v) r15: (sum v) r16: (sum v) r17: (sum v) r18: (sum v) r19: (sum v) r20: (sum v) r21: (sum v) r22: (sum v) r23: (sum v) r24: (sum v) r25: (sum v) r26: (sum v) r27: (sum v) r28: (sum v) r29: (sum v) r30: (sum v) r31: (sum v) r32: (sum v) r33: (sum v) r34: (sum v) r35: (sum v) r36: (sum v) r37: (sum v) r38: (sum v) r39: (sum v) r40: (sum v) r41: (sum v) r42: (sum v) r43: (sum v) r44: (sum v) r45: (sum v) r46: (sum v) r47: (sum v) r48: (sum v) r49: (sum v) r50: (sum v) r51: (sum v) r52: (sum v) r53: (sum v) r54: (sum v) r55: (sum v) r56: (sum v) r57: (sum v) r58: (sum v) r59: (sum v) r60: (sum v) r61: (sum v) r62: (sum v) r63: (sum v) r64: (sum v) from: t10 where: (> v 2)})) -- (concat (list [42] [1] [42]) (take (list [42]) 65))
+(set k [1 2 3 4 5 6 7])
+(value (select {k: (sum v) c: (count k) d: (first k) r0: (sum v) r1: (sum v) r2: (sum v) r3: (sum v) r4: (sum v) r5: (sum v) r6: (sum v) r7: (sum v) r8: (sum v) r9: (sum v) r10: (sum v) r11: (sum v) r12: (sum v) r13: (sum v) r14: (sum v) r15: (sum v) r16: (sum v) r17: (sum v) r18: (sum v) r19: (sum v) r20: (sum v) r21: (sum v) r22: (sum v) r23: (sum v) r24: (sum v) r25: (sum v) r26: (sum v) r27: (sum v) r28: (sum v) r29: (sum v) r30: (sum v) r31: (sum v) r32: (sum v) r33: (sum v) r34: (sum v) r35: (sum v) r36: (sum v) r37: (sum v) r38: (sum v) r39: (sum v) r40: (sum v) r41: (sum v) r42: (sum v) r43: (sum v) r44: (sum v) r45: (sum v) r46: (sum v) r47: (sum v) r48: (sum v) r49: (sum v) r50: (sum v) r51: (sum v) r52: (sum v) r53: (sum v) r54: (sum v) r55: (sum v) r56: (sum v) r57: (sum v) r58: (sum v) r59: (sum v) r60: (sum v) r61: (sum v) r62: (sum v) r63: (sum v) r64: (sum v) from: t10 where: (> v 2)})) -- (concat (list [42] [1] [42]) (take (list [42]) 65))
+(set k (list 1 2))
+(value (select {k: (sum v) c: (count k) d: (first k) r0: (sum v) r1: (sum v) r2: (sum v) r3: (sum v) r4: (sum v) r5: (sum v) r6: (sum v) r7: (sum v) r8: (sum v) r9: (sum v) r10: (sum v) r11: (sum v) r12: (sum v) r13: (sum v) r14: (sum v) r15: (sum v) r16: (sum v) r17: (sum v) r18: (sum v) r19: (sum v) r20: (sum v) r21: (sum v) r22: (sum v) r23: (sum v) r24: (sum v) r25: (sum v) r26: (sum v) r27: (sum v) r28: (sum v) r29: (sum v) r30: (sum v) r31: (sum v) r32: (sum v) r33: (sum v) r34: (sum v) r35: (sum v) r36: (sum v) r37: (sum v) r38: (sum v) r39: (sum v) r40: (sum v) r41: (sum v) r42: (sum v) r43: (sum v) r44: (sum v) r45: (sum v) r46: (sum v) r47: (sum v) r48: (sum v) r49: (sum v) r50: (sum v) r51: (sum v) r52: (sum v) r53: (sum v) r54: (sum v) r55: (sum v) r56: (sum v) r57: (sum v) r58: (sum v) r59: (sum v) r60: (sum v) r61: (sum v) r62: (sum v) r63: (sum v) r64: (sum v) from: t10 where: (> v 2)})) -- (concat (list [42] [1] [42]) (take (list [42]) 65))
+(set k 7)
+(value (select {k: (sum v) c: (count k) d: (first k) r0: (sum v) r1: (sum v) r2: (sum v) r3: (sum v) r4: (sum v) r5: (sum v) r6: (sum v) r7: (sum v) r8: (sum v) r9: (sum v) r10: (sum v) r11: (sum v) r12: (sum v) r13: (sum v) r14: (sum v) r15: (sum v) r16: (sum v) r17: (sum v) r18: (sum v) r19: (sum v) r20: (sum v) r21: (sum v) r22: (sum v) r23: (sum v) r24: (sum v) r25: (sum v) r26: (sum v) r27: (sum v) r28: (sum v) r29: (sum v) r30: (sum v) r31: (sum v) r32: (sum v) r33: (sum v) r34: (sum v) r35: (sum v) r36: (sum v) r37: (sum v) r38: (sum v) r39: (sum v) r40: (sum v) r41: (sum v) r42: (sum v) r43: (sum v) r44: (sum v) r45: (sum v) r46: (sum v) r47: (sum v) r48: (sum v) r49: (sum v) r50: (sum v) r51: (sum v) r52: (sum v) r53: (sum v) r54: (sum v) r55: (sum v) r56: (sum v) r57: (sum v) r58: (sum v) r59: (sum v) r60: (sum v) r61: (sum v) r62: (sum v) r63: (sum v) r64: (sum v) from: t10 where: (> v 2)})) -- (concat (list [42] [1] [42]) (take (list [42]) 65))
+;; such a select whose aggregate reads a free vector under where: still
+;; reads it against the kept rows (#2088), past 64 aggregate outputs too
+(set gv (til 10))
+(at (select {s: (sum gv) r0: (sum v) r1: (sum v) r2: (sum v) r3: (sum v) r4: (sum v) r5: (sum v) r6: (sum v) r7: (sum v) r8: (sum v) r9: (sum v) r10: (sum v) r11: (sum v) r12: (sum v) r13: (sum v) r14: (sum v) r15: (sum v) r16: (sum v) r17: (sum v) r18: (sum v) r19: (sum v) r20: (sum v) r21: (sum v) r22: (sum v) r23: (sum v) r24: (sum v) r25: (sum v) r26: (sum v) r27: (sum v) r28: (sum v) r29: (sum v) r30: (sum v) r31: (sum v) r32: (sum v) r33: (sum v) r34: (sum v) r35: (sum v) r36: (sum v) r37: (sum v) r38: (sum v) r39: (sum v) r40: (sum v) r41: (sum v) r42: (sum v) r43: (sum v) r44: (sum v) r45: (sum v) r46: (sum v) r47: (sum v) r48: (sum v) r49: (sum v) r50: (sum v) r51: (sum v) r52: (sum v) r53: (sum v) r54: (sum v) r55: (sum v) r56: (sum v) r57: (sum v) r58: (sum v) r59: (sum v) r60: (sum v) r61: (sum v) r62: (sum v) x: (+ s 1) from: t10 where: (> v 2)}) 'x) -- [43]
+(at (select {s: (sum gv) r0: (sum v) r1: (sum v) r2: (sum v) r3: (sum v) r4: (sum v) r5: (sum v) r6: (sum v) r7: (sum v) r8: (sum v) r9: (sum v) r10: (sum v) r11: (sum v) r12: (sum v) r13: (sum v) r14: (sum v) r15: (sum v) r16: (sum v) r17: (sum v) r18: (sum v) r19: (sum v) r20: (sum v) r21: (sum v) r22: (sum v) r23: (sum v) r24: (sum v) r25: (sum v) r26: (sum v) r27: (sum v) r28: (sum v) r29: (sum v) r30: (sum v) r31: (sum v) r32: (sum v) r33: (sum v) r34: (sum v) r35: (sum v) r36: (sum v) r37: (sum v) r38: (sum v) r39: (sum v) r40: (sum v) r41: (sum v) r42: (sum v) r43: (sum v) r44: (sum v) r45: (sum v) r46: (sum v) r47: (sum v) r48: (sum v) r49: (sum v) r50: (sum v) r51: (sum v) r52: (sum v) r53: (sum v) r54: (sum v) r55: (sum v) r56: (sum v) r57: (sum v) r58: (sum v) r59: (sum v) r60: (sum v) r61: (sum v) r62: (sum v) k: (sum v) c: (count k) from: t10 where: (> v 2)}) 'c) -- [1]
+(at (select {s: (sum gv) r0: (sum v) r1: (sum v) r2: (sum v) r3: (sum v) r4: (sum v) r5: (sum v) r6: (sum v) r7: (sum v) r8: (sum v) r9: (sum v) r10: (sum v) r11: (sum v) r12: (sum v) r13: (sum v) r14: (sum v) r15: (sum v) r16: (sum v) r17: (sum v) r18: (sum v) r19: (sum v) r20: (sum v) r21: (sum v) r22: (sum v) r23: (sum v) r24: (sum v) r25: (sum v) r26: (sum v) r27: (sum v) r28: (sum v) r29: (sum v) r30: (sum v) r31: (sum v) r32: (sum v) r33: (sum v) r34: (sum v) r35: (sum v) r36: (sum v) r37: (sum v) r38: (sum v) r39: (sum v) r40: (sum v) r41: (sum v) r42: (sum v) r43: (sum v) r44: (sum v) r45: (sum v) r46: (sum v) r47: (sum v) r48: (sum v) r49: (sum v) r50: (sum v) r51: (sum v) r52: (sum v) r53: (sum v) r54: (sum v) r55: (sum v) r56: (sum v) r57: (sum v) r58: (sum v) r59: (sum v) r60: (sum v) r61: (sum v) r62: (sum v) r63: (sum v) r64: (sum v) x: (+ s 1) from: t10 where: (> v 2)}) 'x) -- [43]
+(at (select {s: (sum gv) r0: (sum v) r1: (sum v) r2: (sum v) r3: (sum v) r4: (sum v) r5: (sum v) r6: (sum v) r7: (sum v) r8: (sum v) r9: (sum v) r10: (sum v) r11: (sum v) r12: (sum v) r13: (sum v) r14: (sum v) r15: (sum v) r16: (sum v) r17: (sum v) r18: (sum v) r19: (sum v) r20: (sum v) r21: (sum v) r22: (sum v) r23: (sum v) r24: (sum v) r25: (sum v) r26: (sum v) r27: (sum v) r28: (sum v) r29: (sum v) r30: (sum v) r31: (sum v) r32: (sum v) r33: (sum v) r34: (sum v) r35: (sum v) r36: (sum v) r37: (sum v) r38: (sum v) r39: (sum v) r40: (sum v) r41: (sum v) r42: (sum v) r43: (sum v) r44: (sum v) r45: (sum v) r46: (sum v) r47: (sum v) r48: (sum v) r49: (sum v) r50: (sum v) r51: (sum v) r52: (sum v) r53: (sum v) r54: (sum v) r55: (sum v) r56: (sum v) r57: (sum v) r58: (sum v) r59: (sum v) r60: (sum v) r61: (sum v) r62: (sum v) r63: (sum v) r64: (sum v) k: (sum v) c: (count k) from: t10 where: (> v 2)}) 'c) -- [1]
+(set gv 0)
+(set t10 0)
+(set gl 0)
+(set k 0)
+(set hits 0)
+(set bump 0)
+;; unchanged: a later output does not bind the name, so the global is read
+(at (select {r: (count my) my: (sum v) from: t}) 'r) -- [2]
+;; unchanged: a parameter named my wins inside the aggregate
+((fn [my] (at (select {my: (sum v) r: (count my) from: t}) 'r)) [1 2 3]) -- [3]
+;; unchanged: a let in the argument binds its own value
+(at (select {my: (sum v) r: (count (do (let my [1 2 3]) my)) from: t}) 'r) -- [3]
+;; unchanged: a quoted name counts the rows
+(at (select {my: (sum v) r: (count 'my) from: t}) 'r) -- [6]
+;; unchanged: the dotted path into a one-value output is the name error
+(select {my: (sum v) r: (count my.X) from: t}) !- name
+;; unchanged: under by: an aggregate of the group's aggregate is refused
+(select {my: (sum v) r: (count my) from: t by: g}) !- domain
+(select {my: (sum v) r: (first my) from: t by: g}) !- domain
+;; an output named like a source column: arithmetic on the name reads the
+;; output (guaranteed, select.md)
+(at (select {v: (sum v) r: (+ v 1) from: t}) 'r) -- [2101]
+(at (select {v: (sum v) r: (+ v 1) from: t where: (> v 250)}) 'r) -- [1801]
+(at (select {v: (sum v) r: (count v) from: t}) 'v) -- [2100]
+;; characterization only, not a guarantee: what an aggregate of that name
+;; reads is unsettled (select.md says not to rely on it). Today it is the
+;; source column when every output is an aggregate and the sum once s: v,
+;; s: 7 or s: (+ (sum g) 1) is added. Neither reading is required here:
+;; r may hold the source reading or the sum reading. Every other part of
+;; the result is pinned exactly: the column names, one row, the v and s
+;; values, and (in r [..]) -- [true] is one element, so a second row, a
+;; third value, an error or a vector r all fail.
+(set x (select {v: (sum v) r: (count v) from: t}))
+(key x) -- ['v 'r]
+(count x) -- 1
+(at x 'v) -- [2100]
+(in (at x 'r) [6 1]) -- [true]
+(set x (select {v: (sum v) r: (first v) from: t}))
+(key x) -- ['v 'r]
+(count x) -- 1
+(at x 'v) -- [2100]
+(in (at x 'r) [300 2100]) -- [true]
+(set x (select {v: (sum v) r: (count v) from: t where: (> v 250)}))
+(key x) -- ['v 'r]
+(count x) -- 1
+(at x 'v) -- [1800]
+(in (at x 'r) [4 1]) -- [true]
+(set x (select {v: (sum v) r: (count v) s: (sum v) from: t}))
+(key x) -- ['v 'r 's]
+(count x) -- 1
+(at x 'v) -- [2100]
+(in (at x 'r) [6 1]) -- [true]
+(at x 's) -- [2100]
+(set x (select {v: (sum v) r: (count v) s: (sum g) from: t}))
+(key x) -- ['v 'r 's]
+(count x) -- 1
+(at x 'v) -- [2100]
+(in (at x 'r) [6 1]) -- [true]
+(at x 's) -- [6]
+(set x (select {v: (sum v) r: (count v) s: 7 from: t}))
+(key x) -- ['v 'r 's]
+(count x) -- 1
+(at x 'v) -- [2100]
+(in (at x 'r) [6 1]) -- [true]
+(at x 's) -- [7]
+(set x (select {v: (sum v) r: (count v) s: (+ (sum g) 1) from: t}))
+(key x) -- ['v 'r 's]
+(count x) -- 1
+(at x 'v) -- [2100]
+(in (at x 'r) [6 1]) -- [true]
+(at x 's) -- [7]
+(set x (select {s: 7 v: (sum v) r: (count v) from: t}))
+(key x) -- ['s 'v 'r]
+(count x) -- 1
+(at x 'v) -- [2100]
+(in (at x 'r) [6 1]) -- [true]
+(at x 's) -- [7]
+(set x 0)
+;; exact distinct-name controls for each select above: with w: (sum v) the
+;; aggregate of v reads the source column, one row, whatever the others are
+(at (select {w: (sum v) r: (count v) from: t}) 'r) -- [6]
+(at (select {w: (sum v) r: (first v) from: t}) 'r) -- [300]
+(at (select {w: (sum v) r: (count v) from: t where: (> v 250)}) 'r) -- [4]
+(at (select {w: (sum v) r: (count v) from: t where: (> v 250)}) 'w) -- [1800]
+(at (select {w: (sum v) r: (count v) s: (sum v) from: t}) 'r) -- [6]
+(at (select {w: (sum v) r: (count v) s: (sum v) from: t}) 's) -- [2100]
+(at (select {w: (sum v) r: (count v) s: (sum g) from: t}) 'r) -- [6]
+(at (select {w: (sum v) r: (count v) s: (sum g) from: t}) 's) -- [6]
+(at (select {w: (sum v) r: (count v) s: 7 from: t}) 's) -- [7]
+(at (select {s: 7 w: (sum v) r: (count v) from: t}) 'r) -- [6]
+(count (select {w: (sum v) r: (first v) from: t})) -- 1
+(count (select {w: (sum v) r: (count v) s: (sum g) from: t})) -- 1
+(count (select {s: 7 w: (sum v) r: (count v) from: t})) -- 1
+;; s: v names the earlier output (one value), so the result is one row
+(count (select {v: (sum v) r: (count v) s: v from: t})) -- 1
+(at (select {v: (sum v) r: (count v) s: v from: t}) 's) -- [2100]
+;; the documented way out: an output name that is no source column keeps the
+;; source column for the aggregate and the output for the arithmetic
+(at (select {w: (sum v) s: (+ w 1) r: (count v) from: t}) 'r) -- [6]
+(at (select {w: (sum v) r: (count v) s: (+ w 1) from: t}) 'r) -- [6]
+(at (select {w: (sum v) r: (count v) s: (+ w 1) from: t}) 's) -- [2101]
+;; ... also with no other output, and beside an output that is no aggregate
+;; and does not read the name, a row output, a constant, filtered, empty or
+;; under by:
+(at (select {w: (sum v) r: (count v) from: t}) 'r) -- [6]
+(at (select {w: (sum v) r: (count v) s: (+ (sum g) 1) from: t}) 'r) -- [6]
+(at (select {w: (sum v) s: (+ (sum g) 1) r: (count v) from: t}) 'r) -- [6]
+(at (select {w: (sum v) r: (count v) s: (+ (sum g) 1) from: t}) 's) -- [7]
+(at (select {w: (sum v) r: (count v) s: (+ (sum g) 1) from: t}) 'w) -- [2100]
+(at (select {w: (sum v) r: (first v) s: (+ (sum g) 1) from: t}) 'r) -- [300]
+(at (select {w: (sum v) r: (count v) s: 7 from: t}) 'r) -- [6]
+(at (select {w: (sum v) r: (count v) s: v from: t}) 'r) -- [6 6 6 6 6 6]
+(at (select {w: (sum v) r: (count v) s: (+ (sum g) 1) from: t where: (> v 250)}) 'r) -- [4]
+(at (select {w: (sum v) r: (count v) s: (+ (sum g) 1) from: (take t 0)}) 'r) -- [0]
+(at (select {w: (sum v) r: (count v) s: (+ (sum g) 1) from: t by: g}) 'r) -- [2 2 2]
+(at (select {w: (sum v) r: (count v) s: (+ w 1) from: t by: g}) 's) -- [701 601 801]
+;; Unequal list cells: count and first read the vector, not the one-row column.
+(set tl (table [l] (list (list [1 2 3] [4 5]))))
+(count (select {a: (first l) from: tl})) -- 1
+(at (select {a: (first l) from: tl}) 'a) -- (list [1 2 3])
+(at (select {a: (first l) r: (count a) from: tl}) 'r) -- [3]
+(at (select {a: (first l) r: (first a) from: tl}) 'r) -- [1]
+(at (select {a: (last l) r: (count a) from: tl}) 'r) -- [2]
+(set tl 0)
+(set my 0)
+(set t 0)
+;; an aggregate output that is a vector, (first l) of a list column l, is
+;; that vector: an aggregate reading it is that call of it, (count a) its
+;; length 3, never the one row's 1, and never a global of its name, absent
+;; (no schema error), an atom or a vector of another length
+(set tl (table [v l] (list (til 3) (list [1 2 3] [4 5 6] [7 8 9]))))
+(value (select {a: (first l) r: (count a) from: tl})) -- (list (list [1 2 3]) [3])
+(value (select {a: (first l) r: (first a) from: tl})) -- (list (list [1 2 3]) [1])
+(value (select {a: (first l) r: (sum a) from: tl})) -- (list (list [1 2 3]) [6])
+(value (select {a: (last l) r: (count a) from: tl})) -- (list (list [7 8 9]) [3])
+(value (select {a: (last l) r: (last a) from: tl})) -- (list (list [7 8 9]) [9])
+(value (select {a: (first l) r: (count a) from: tl where: (> v 0)})) -- (list (list [4 5 6]) [3])
+(value (select {a: (first l) r: (first a) from: tl where: (> v 0)})) -- (list (list [4 5 6]) [4])
+(value (select {a: (last l) r: (first a) from: tl where: (< v 2)})) -- (list (list [4 5 6]) [4])
+(value (select {a: (first l) r: (count a) from: (take tl 0)})) -- (list [0Nl] [1])
+(set a [9 9])
+(value (select {a: (first l) r: (count a) from: tl})) -- (list (list [1 2 3]) [3])
+(value (select {a: (first l) r: (first a) from: tl})) -- (list (list [1 2 3]) [1])
+(value (select {a: (last l) r: (last a) from: tl where: (> v 0)})) -- (list (list [7 8 9]) [9])
+(set a 7)
+(value (select {a: (first l) r: (count a) from: tl})) -- (list (list [1 2 3]) [3])
+(value (select {a: (last l) r: (last a) from: tl})) -- (list (list [7 8 9]) [9])
+(set a [9 9 9 9 9])
+(value (select {a: (first l) r: (count a) from: tl where: (> v 0)})) -- (list (list [4 5 6]) [3])
+(set a 0)
+;; beside an output read over the rows, as before: the vector spread
+(value (select {a: (first l) r: (count a) n: v from: tl})) -- (list [1 2 3] [3 3 3] [0 1 2])
+(value (select {a: (first l) r: (first a) n: v from: tl})) -- (list [1 2 3] [1 1 1] [0 1 2])
+(value (select {a: (last l) r: (last a) n: v from: tl})) -- (list [7 8 9] [9 9 9] [0 1 2])
+;; Scalar aggregate arithmetic leaves one cell (select.md, first/last);
+;; arithmetic on the vector itself still gives a vector of rows.
+(value (select {a: (first l) r: (count a) k: (+ (sum v) 1) from: tl})) -- (list (list [1 2 3]) [3] [4])
+(value (select {a: (first l) r: (count a) k: (+ a 1) from: tl})) -- (list [1 2 3] [3 3 3] [2 3 4])
+(value (select {a: (last l) r: (count a) k: (+ (sum v) 1) from: tl})) -- (list (list [7 8 9]) [3] [4])
+(value (select {a: (last l) r: (last a) k: (+ a 1) from: tl})) -- (list [7 8 9] [9 9 9] [8 9 10])
+;; through an earlier such output, of an elementwise call of a list column,
+;; of a global list, of top, beside an aggregate of one value, and a
+;; split asked by another output: each reads the vector
+(value (select {a: (first l) b: (count a) r: (first b) from: tl})) -- (list (list [1 2 3]) [3] [3])
+(select {a: (first (+ l 1)) r: (count a) from: tl}) !- type
+(value (select {a: (first l) s: (sum v) r: (count (+ a s)) from: tl})) -- (list (list [1 2 3]) [3] [3])
+(value (select {a: (first l) s: (sum v) r: (count s) q: (count a) from: tl})) -- (list (list [1 2 3]) [3] [1] [3])
+(set gl [1 2 3])
+(value (select {a: (first l) r: (count a) z: (sum gl) from: tl})) -- (list (list [1 2 3]) [3] [6])
+(set gl 0)
+(set gls (list [1 2] [3 4]))
+(value (select {a: (first gls) r: (count a) from: tl})) -- (list (list [1 2]) [2])
+(value (select {a: (top v 2) r: (count a) from: tl})) -- (list (list [2 1]) [2])
+(set gls 0)
+;; beside an aggregate of one value that asks the split, with a global of
+;; the vector's name: the split leaves the select, each read as it is
+(set c [9 9])
+(value (select {a: (sum v) b: (count a) c: (first l) q: (count c) from: tl})) -- (list [3] [1] (list [1 2 3]) [3])
+(value (select {a: (sum v) b: (count a) c: (first l) q: (count c) k: (+ (sum v) 1) from: tl})) -- (list [3] [1] (list [1 2 3]) [3] [4])
+(set c 0)
+;; in a lambda its locals are read beside the vector
+(set vf (fn [x] (select {a: (first l) r: (count (+ a x)) s: (first (+ a x)) from: tl})))
+(value (vf 10)) -- (list (list [1 2 3]) [3] [11])
+(value (vf [1 1 1])) -- (list (list [1 2 3]) [3] [2])
+(set vf 0)
+;; take:, asc: read the one row
+(value (select {a: (first l) r: (sum a) take: 1 from: tl})) -- (list (list [1 2 3]) [6])
+(value (select {a: (first l) r: (count a) from: tl asc: r})) -- (list (list [1 2 3]) [3])
+;; a column of the output's name is the column read, as before
+(set tc (table [v l a] (list (til 3) (list [1 2] [3 4] [5 6]) [10 20 30])))
+(value (select {a: (first l) r: (count a) from: tc})) -- (list (list [1 2]) [3])
+(value (select {a: (first l) r: (first a) from: tc})) -- (list (list [1 2]) [10])
+(value (select {a: (first l) r: (first a) from: tc where: (> v 0)})) -- (list (list [3 4]) [20])
+(set tc 0)
+;; an aggregate of a flat column, written or quoted, is one value as before
+(value (select {a: (first v) r: (count a) from: tl})) -- (list [0] [1])
+(value (select {a: (last v) r: (last a) from: tl})) -- (list [2] [2])
+(value (select {a: (first v) r: (first a) from: tl where: (> v 0)})) -- (list [1] [1])
+(value (select {a: (first v) r: (count a) from: (take tl 0)})) -- (list [0Nl] [1])
+(value (select {a: (first 'q) r: (count a) from: tl})) -- (list [q] [1])
+(value (select {a: (avg (+ v 1)) r: (first a) from: tl})) -- (list [2.0] [2.0])
+(set tl 0)
+;; two rows of three: the count read is the vector's 3, never the rows' 2
+;; nor the one row's 1
+(set tl (table [v l] (list (til 2) (list [1 2 3] [4 5 6]))))
+(value (select {a: (first l) r: (count a) from: tl})) -- (list (list [1 2 3]) [3])
+(value (select {a: (last l) r: (last a) from: tl})) -- (list (list [4 5 6]) [6])
+(value (select {a: (first l) r: (count a) k: (+ (sum v) 1) from: tl})) -- (list (list [1 2 3]) [3] [2])
+(value (select {a: (first l) r: (count a) k: (+ a 1) from: tl})) -- (list [1 2 3] [3 3 3] [2 3 4])
+(value (select {a: (last l) r: (count a) k: (+ (sum v) 1) from: tl})) -- (list (list [4 5 6]) [3] [2])
+(value (select {a: (last l) r: (last a) k: (+ a 1) from: tl})) -- (list [4 5 6] [6 6 6] [5 6 7])
+(value (select {a: (first v) r: (count a) k: (+ (sum v) 1) from: tl})) -- (list [0] [1] [2])
+(set tl 0)
