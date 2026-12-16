@@ -203,9 +203,11 @@ hits -- 1
 (value (select {a: (first l) r: (count a) n: v from: tl})) -- (list [1 2 3] [3 3 3] [0 1 2])
 (value (select {a: (first l) r: (first a) n: v from: tl})) -- (list [1 2 3] [1 1 1] [0 1 2])
 (value (select {a: (last l) r: (last a) n: v from: tl})) -- (list [7 8 9] [9 9 9] [0 1 2])
-(value (select {a: (first l) r: (count a) k: (+ (sum v) 1) from: tl})) -- (list [1 2 3] [3 3 3] [4 4 4])
+;; Scalar aggregate arithmetic leaves one cell (select.md, first/last);
+;; arithmetic on the vector itself still gives a vector of rows.
+(value (select {a: (first l) r: (count a) k: (+ (sum v) 1) from: tl})) -- (list (list [1 2 3]) [3] [4])
 (value (select {a: (first l) r: (count a) k: (+ a 1) from: tl})) -- (list [1 2 3] [3 3 3] [2 3 4])
-(value (select {a: (last l) r: (count a) k: (+ (sum v) 1) from: tl})) -- (list [7 8 9] [3 3 3] [4 4 4])
+(value (select {a: (last l) r: (count a) k: (+ (sum v) 1) from: tl})) -- (list (list [7 8 9]) [3] [4])
 (value (select {a: (last l) r: (last a) k: (+ a 1) from: tl})) -- (list [7 8 9] [9 9 9] [8 9 10])
 ;; through an earlier such output, of an elementwise call of a list column,
 ;; of a global list, of top, beside an aggregate of one value, and a
@@ -225,7 +227,7 @@ hits -- 1
 ;; the vector's name: the split leaves the select, each read as it is
 (set c [9 9])
 (value (select {a: (sum v) b: (count a) c: (first l) q: (count c) from: tl})) -- (list [3] [1] (list [1 2 3]) [3])
-(value (select {a: (sum v) b: (count a) c: (first l) q: (count c) k: (+ (sum v) 1) from: tl})) -- (list [3 3 3] [1 1 1] [1 2 3] [3 3 3] [4 4 4])
+(value (select {a: (sum v) b: (count a) c: (first l) q: (count c) k: (+ (sum v) 1) from: tl})) -- (list [3] [1] (list [1 2 3]) [3] [4])
 (set c 0)
 ;; in a lambda its locals are read beside the vector
 (set vf (fn [x] (select {a: (first l) r: (count (+ a x)) s: (first (+ a x)) from: tl})))
@@ -254,9 +256,9 @@ hits -- 1
 (set tl (table [v l] (list (til 2) (list [1 2 3] [4 5 6]))))
 (value (select {a: (first l) r: (count a) from: tl})) -- (list (list [1 2 3]) [3])
 (value (select {a: (last l) r: (last a) from: tl})) -- (list (list [4 5 6]) [6])
-(value (select {a: (first l) r: (count a) k: (+ (sum v) 1) from: tl})) -- (list [1 2 3] [3 3 3] [2 2 2])
+(value (select {a: (first l) r: (count a) k: (+ (sum v) 1) from: tl})) -- (list (list [1 2 3]) [3] [2])
 (value (select {a: (first l) r: (count a) k: (+ a 1) from: tl})) -- (list [1 2 3] [3 3 3] [2 3 4])
-(value (select {a: (last l) r: (count a) k: (+ (sum v) 1) from: tl})) -- (list [4 5 6] [3 3 3] [2 2 2])
+(value (select {a: (last l) r: (count a) k: (+ (sum v) 1) from: tl})) -- (list (list [4 5 6]) [3] [2])
 (value (select {a: (last l) r: (last a) k: (+ a 1) from: tl})) -- (list [4 5 6] [6 6 6] [5 6 7])
 (value (select {a: (first v) r: (count a) k: (+ (sum v) 1) from: tl})) -- (list [0] [1] [2])
 (set tl 0)

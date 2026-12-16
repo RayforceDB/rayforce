@@ -46031,7 +46031,7 @@ done:
     return result;
 }
 
-/* A keyless select of aggregates alone, one of which reads an earlier
+/* A keyless select of aggregates and scalar arithmetic, with an earlier
  * aggregate output known to be more than one value: {a: (first l) r:
  * (count a)} over a list column l.  Such an output is a value, the vector
  * [1 2 3], and the aggregate reading it is that call of it, (count a) 3,
@@ -46051,10 +46051,18 @@ static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned p
     const int64_t* rid = select_clause_ids();
     int64_t nd = ray_dict_len(dict);
     ray_t** vs = (ray_t**)ray_data(vals);
-    /* bound[i]: output i names earlier outputs and is evaluated here */
+    /* bound[i] reads earlier outputs here; rw[i] reads hidden aggregate
+     * columns in the outer select. Neither adds rows to the inner select. */
+    enum { CAP = 64 };
+    ray_t* hexprs[CAP];
+    int64_t hnames[CAP];
+    int n_hidden = 0;
     ray_t* b_hdr = NULL;
-    bool* bound = (bool*)scratch_alloc(&b_hdr, (size_t)(nd > 0 ? nd : 1) * sizeof(bool));
-    if (!bound) return ray_error("oom", NULL);
+    int64_t ncap = nd > 0 ? nd : 1;
+    ray_t** rw = (ray_t**)scratch_alloc(&b_hdr, (size_t)ncap * (sizeof(ray_t*) + sizeof(bool)));
+    if (!rw) return ray_error("oom", NULL);
+    memset(rw, 0, (size_t)ncap * sizeof(ray_t*));
+    bool* bound = (bool*)(rw + ncap);
     bool many = false, ok_shape = true;
     int64_t n_out = 0;
     for (int64_t i = 0; i < nd && ok_shape; i++) {
@@ -46063,10 +46071,16 @@ static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned p
         if (select_clause_key(rid, kid)) continue;
         ray_t* v = vs[i];
         n_out++;
-        /* an output that is no aggregate reads the rows, and that route
-         * binds the earlier outputs itself */
-        if (!is_agg_expr(v)) { ok_shape = false; break; }
         if (i > 0 && keyless_reads_dotted_output(v, keys, i, -1, false, 0)) { ok_shape = false; break; }
+        if (!is_agg_expr(v)) {
+            /* Only independent scalar arithmetic: (+ (sum x) 0), not
+             * (+ a 1) of a vector, nor a call reading rows outside a reduction. */
+            if (!v || v->type != RAY_LIST || !expr_contains_agg(v) || expr_names_output(v, keys, 0) ||
+                !split_output_one_value(v, keys, vals, i, tbl, 0)) { ok_shape = false; break; }
+            rw[i] = agg_arith_decompose(v, tbl, hexprs, hnames, &n_hidden, CAP, true);
+            ok_shape = rw[i] && expr_reads_no_column(rw[i], tbl);
+            continue;
+        }
         ray_t** ae = (ray_t**)ray_data(v);
         int prior = 0;
         for (int64_t a = 1; a < ray_len(v) && prior >= 0; a++) {
@@ -46085,8 +46099,8 @@ static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned p
     ray_t* w = dict_get(dict, "where");
     if (where_names_missing_col(w, tbl)) goto out;
     /* the aggregates that name no output: from: and where: read the rows */
-    ray_t* ik = ray_sym_vec_new(RAY_SYM_W64, nd);
-    ray_t* iv = ray_list_new((int32_t)nd);
+    ray_t* ik = ray_sym_vec_new(RAY_SYM_W64, nd + n_hidden);
+    ray_t* iv = ray_list_new((int32_t)(nd + n_hidden));
     ray_t* ok = ray_sym_vec_new(RAY_SYM_W64, nd + 1);
     ray_t* ov = ray_list_new((int32_t)(nd + 1));
     bool good = ik && !RAY_IS_ERR(ik) && iv && !RAY_IS_ERR(iv) &&
@@ -46099,11 +46113,17 @@ static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned p
                                                   : split_push(ok, &ov, &n_outer, kid, vs[i]);
             continue;
         }
+        if (rw[i]) {
+            good = split_push(ok, &ov, &n_outer, kid, rw[i]);
+            continue;
+        }
         ray_t* nm = ray_sym(kid);
         good = nm && !RAY_IS_ERR(nm) && split_push(ok, &ov, &n_outer, kid, nm) &&
                (bound[i] || split_push(ik, &iv, &n_inner, kid, vs[i]));
         if (nm && !RAY_IS_ERR(nm)) ray_release(nm); else if (nm) ray_error_free(nm);
     }
+    for (int h = 0; good && h < n_hidden; h++)
+        good = split_push(ik, &iv, &n_inner, hnames[h], hexprs[h]);
     ray_t* one = NULL;
     if (good) {
         ray_t* inner = ray_dict_new(ik, iv);   /* consumes both */
@@ -46126,7 +46146,7 @@ static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned p
     else if (good) {
         for (int64_t i = 0; good && i < nd; i++) {
             int64_t kid = sym_cell_runtime_id(keys, i);
-            if (select_clause_key(rid, kid)) continue;
+            if (rw[i] || select_clause_key(rid, kid)) continue;
             ray_t* x = NULL;
             int alloc = 0;
             if (bound[i]) {
@@ -46166,6 +46186,7 @@ static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned p
     if (ov && !RAY_IS_ERR(ov)) ray_release(ov);
     if (!result) result = ray_error("oom", NULL);
 out:
+    for (int64_t i = 0; i < nd; i++) if (rw[i]) ray_release(rw[i]);
     scratch_free(b_hdr);
     return result;
 }
@@ -50548,6 +50569,7 @@ static ray_t* select_free_agg_passes(ray_t* dict, ray_t** tblp, unsigned plan) {
     ray_t* r = select_plan_scalar_agg_split(dict, tbl, plan);
     mine.n = 0;   /* the split declined: its names are free again */
     if (!r) r = select_plan_vector_output_bind(dict, tbl, plan);
+    mine.n = 0;   /* the vector bind may also have reserved hidden names */
     if (!r) r = select_plan_scalar_agg_bind(dict, tbl, plan);
     split_query = sq;
     split_given = sg;
