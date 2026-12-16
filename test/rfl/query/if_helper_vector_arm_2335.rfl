@@ -75,9 +75,19 @@
 (at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (til 5) 0)) i s) from: T}) 'r) -- [0 1 2 3 4]
 (at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) [2 3] 0)) i s) from: T}) 'r) -- [2 3]
 
+;; with where: keeping every row the same rows decide, the whole vector
+(at (select {r: (va i s) from: T where: (> i 0)}) 'r) -- [2 3]
+;; with where: dropping rows, an arm not taken that does not raise: the kept
+;; rows decide, as the direct call on them
+(set vq (fn [i s] (if (> (sum i) 50) (sum (til 128)) (> (sum i) 5) (+ [1 2] 1) 0)))
+(vq [3 4] ['p 'p]) -- [2 3]
+(at (select {r: (vq i s) from: T where: (> i 1)}) 'r) -- [2 3]
+(at (select {r: (vq i s) from: T where: (> i 1) by: s}) 'r) -- (list [2 3])
+
 ;; an arm with an effect, or a call bound to a function of the user's, is
 ;; not one by the text alone: nothing runs it ahead to see what it gives, so
-;; its effect runs at most as often as in the direct call
+;; its effect runs at most as often as in the direct call.  Keyless, the
+;; value is not asserted here: it is not yet the direct call's [2 3].
 (set n 0)
 (set ve (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] (do (set n (+ n 1)) 1)) 0)))
 (set _r (select {r: (ve i s) from: T}))
@@ -93,3 +103,30 @@ n -- 1
 (set n 0)
 (vb [3 1 4 1] ['p 'q 'p 'q]) -- [2 3]
 n -- 1
+
+;; by: s, each group's call is the direct call on that group's rows: the
+;; same value, and the effect once, in the group that takes the arm
+(set n 0)
+(list (ve [3 4] ['p 'p]) (ve [1 1] ['q 'q])) -- (list [2 3] 0)
+n -- 1
+(set n 0)
+(at (select {r: (ve i s) from: T by: s}) 'r) -- (list [2 3] 0)
+n -- 1
+(set n 0)
+(at (select {r: (ve i s) from: T where: (> i 2) by: s}) 'r) -- (list [2 3])
+n -- 1
+(set n 0)
+(at (select {r: (ve i s) from: T where: (< i 2) by: s}) 'r) -- (list 0)
+n -- 0
+(set n 0)
+(list (vb [3 4] ['p 'p]) (vb [1 1] ['q 'q])) -- (list [2 3] 0)
+n -- 1
+(set n 0)
+(at (select {r: (vb i s) from: T by: s}) 'r) -- (list [2 3] 0)
+n -- 1
+(set n 0)
+(at (select {r: (vb i s) from: T where: (> i 2) by: s}) 'r) -- (list [2 3])
+n -- 1
+(set n 0)
+(at (select {r: (vb i s) from: T where: (< i 2) by: s}) 'r) -- (list 0)
+n -- 0
