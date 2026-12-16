@@ -4481,11 +4481,15 @@ static ray_t* or_eq_as_in(ray_t* e, ray_graph_t* g, bool framed) {
  * whatever came of it (query_depth_end). */
 static _Thread_local bool g_query_stack_short;
 static _Thread_local int g_query_under_way;   /* queries nested in one another */
+static _Thread_local bool g_query_depth_cut;
 /* From here to the end of the outermost query nothing more of it is
- * evaluated: what it raises, it has not half run. */
+ * evaluated: what it raises, it has not half run.  A query marked past the
+ * whole-verb walk's bound alone (g_query_depth_cut) is refused from here
+ * too, the stack being short. */
 __attribute__((noinline, cold))
 static void query_stack_spent(void) {
-    if (g_query_under_way <= 0 || g_query_stack_short) return;
+    if (g_query_under_way <= 0 || (g_query_stack_short && !g_query_depth_cut)) return;
+    g_query_depth_cut = false;
     g_query_stack_short = true;
     ray_eval_refuse(true);
 }
@@ -4495,9 +4499,31 @@ static ray_op_t* compile_expr_too_deep(ray_graph_t* g) {
     if (!g->compile_err) g->compile_err = ray_error("limit", "query: expression nested too deep for this thread's stack");
     return NULL;
 }
-static ray_t* query_stack_error(const char* verb) {
+/* The query is refused past the whole-verb walk's fixed bound, 64 levels
+ * (WV_MAX_DEPTH, wv_cut_may_read_whole), not for this thread's stack: a
+ * larger stack would not help, so the error says so.
+ *
+ * Only when the outermost query's text is nested past the bound and has no
+ * effect, in itself or the helpers it calls (g_query_cut_pure, query_enter):
+ * the walk reaches the bound while planning, after a `do` written in the
+ * query may have run, and a query with an effect keeps the reading it had
+ * rather than raise once part of it has run.  Having none, it runs on to
+ * its end as before, writing no table (g_query_stack_short), so a limit
+ * the evaluator raises on the way, scopes run out (#2385), is its answer;
+ * any other answer gives way to this one (query_depth_limit). */
+static _Thread_local bool g_query_cut_pure;
+__attribute__((noinline, cold))
+static void query_depth_cut_spent(void) {
+    if (g_query_under_way <= 0 || g_query_stack_short || !g_query_cut_pure) return;
+    g_query_depth_cut = true;
+    g_query_stack_short = true;
+}
+static ray_t* query_limit_error(const char* verb, bool cut) {
+    if (RAY_UNLIKELY(cut))
+        return ray_error("limit", "%s: expression nested too deep to plan (more than 64 levels)", verb);
     return ray_error("limit", "%s: expression nested too deep for this thread's stack", verb);
 }
+static ray_t* query_stack_error(const char* verb) { return query_limit_error(verb, g_query_depth_cut); }
 /* Is the stack too short for one more level of a walk over a query?  The
  * walk then answers anything: the outermost query raises limit.  Asked by
  * the walks with large frames; a small one (QUERY_WALK_FRAME at most) has
@@ -4514,15 +4540,20 @@ static inline bool walk_short(void) { return !ray_stack_ample() && walk_short_an
 __attribute__((noinline, cold))
 static ray_t* query_depth_limit(ray_t* r, const char* verb) {
     g_query_stack_short = false;
-    ray_eval_refuse(false);
+    const bool cut = g_query_depth_cut;
+    g_query_depth_cut = false;
+    if (!cut) ray_eval_refuse(false);
     if (r && RAY_IS_ERR(r)) {
         /* oom too: the evaluator answers it when its scopes run out */
         if (strcmp(ray_err_code(r), "cancel") == 0) return r;
+        /* past the bound alone, the evaluator ran unrefused: its own limit
+         * (scopes run out, #2385) stands */
+        if (cut && strcmp(ray_err_code(r), "limit") == 0) return r;
         ray_error_free(r);
         ray_clear_error_trace();
         ray_error_clear();
     } else if (r) ray_release(r);
-    return query_stack_error(verb);
+    return query_limit_error(verb, cut);
 }
 /* Every query runs between g_query_under_way++ and this.  A named table is
  * written before it, so an update and a delete ask g_query_stack_short
@@ -13103,6 +13134,114 @@ static bool expr_has_find_of_rows(ray_t* e, ray_t* tbl, int depth);
  * out of the way of the walk's own code. */
 static bool wv_lookup_reads_rows(ray_t* e, const ray_t* fn, ray_t* tbl, const wv_scope_t* sc);
 
+static bool select_head_is_builtin(ray_t* head, const char* name);
+
+/* The whole-verb walk reads no form past WV_MAX_DEPTH.  Read as none
+ * there, a whole-column verb nested past it in the query's own expression,
+ * or an `if` whose condition reads one, ran row by row, apart from the
+ * direct call: (+ 0 (+ 0 .. (if (> (reverse n) 990) 1 0))) chose by each
+ * row's own cell (#2858).  What lies past the bound is scanned instead, by
+ * a loop over its own stack, no recursion, as the walk would read it
+ * (`agg`: the aggregate walk): anything there the walk could take as such
+ * (a whole-column verb, a find, in, take, drop or substr, a builtin that
+ * calls a lambda, a helper, a computed head, a `let` or a `do` holding
+ * one; in the aggregate walk, a helper), or more forms than WV_CUT_FORMS,
+ * makes the outermost query raise limit (query_depth_cut_spent) when its
+ * text has no effect, as a stack too short for the walk does.  Elementwise
+ * calls, the query's own aggregates and `if`s over columns and constants
+ * read none, however deep, and keep their answer.  A helper's body past
+ * the bound keeps its per-row call (#2047, #2202): it is not scanned.
+ *
+ * `ifs`: the scan of update_if_cond_whole, which seeks only an `if`
+ * (spelled so, or a name holding it): its conditions are scanned as the
+ * walk reads them, and anything else only for an `if` in it.
+ *
+ * The stack holds the forms still to read: WV_CUT_STACK on this thread's
+ * stack, then a heap block grown as a wide form needs, never more than
+ * WV_CUT_FORMS (forms read plus forms waiting). */
+enum { WV_CUT_STACK = 256, WV_CUT_FORMS = 1 << 16 };
+typedef struct { ray_t* e; bool ifs; } wv_cut_ent_t;
+static __attribute__((noinline, cold)) bool wv_cut_may_read_whole(ray_t* e, ray_t* tbl, bool agg, bool ifs) {
+    wv_cut_ent_t inl[WV_CUT_STACK];
+    wv_cut_ent_t* st = inl;
+    int64_t cap = WV_CUT_STACK, n = 0, forms = 0;
+    bool r = true;
+    st[n].e = e; st[n].ifs = ifs; n++;
+#define WV_CUT_PUSH(x, m) do { ray_t* x_ = (x);                                          \
+        if (x_ && x_->type == RAY_LIST && !(x_->attrs & ATTR_QUOTED) && x_->len > 0) {    \
+            if (forms + n >= WV_CUT_FORMS) goto done;                                     \
+            if (n == cap) {                                                               \
+                wv_cut_ent_t* g_ = (wv_cut_ent_t*)(st == inl                              \
+                    ? ray_sys_alloc((size_t)(2 * cap) * sizeof *st)                       \
+                    : ray_sys_realloc(st, (size_t)(2 * cap) * sizeof *st));              \
+                if (!g_) goto done;                                                       \
+                if (st == inl) memcpy(g_, inl, sizeof inl);                               \
+                st = g_; cap *= 2;                                                        \
+            }                                                                             \
+            st[n].e = x_; st[n].ifs = (m); n++;                                           \
+        } } while (0)
+    while (n > 0) {
+        n--;
+        ray_t* x = st[n].e;
+        bool only_if = st[n].ifs;
+        if (++forms > WV_CUT_FORMS) goto done;
+        ray_t** xs = (ray_t**)ray_data(x);   /* not-a-table */
+        ray_t* h = xs[0];
+        /* the head as wv_nests_at reads it: a column of the name hiding
+         * the builtin, a lambda a helper, a list a computed head */
+        ray_t* fn = NULL;
+        bool helper = h && h->type == RAY_LIST;
+        if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+            bool col = query_head_col_hides_in(tbl, h->i64, false) && !wv_local_helper_wins(h->i64, NULL);
+            if (!col || ray_env_has_lexical_local(h->i64)) {
+                ray_t* v = wv_head_value(h->i64, NULL);
+                if (v && v->type == RAY_LAMBDA) helper = true;
+                else if (v && v->type >= RAY_UNARY && v->type <= RAY_VARY && !col) fn = v;
+            }
+        }
+        bool cond = x->len >= 3 && ((fn && (fn->attrs & RAY_FN_SPECIAL_FORM) &&
+                                     ray_is_cond_fn((const void*)(uintptr_t)fn->i64)) ||
+                                    select_head_is_builtin(h, "if"));
+        if (only_if) {
+            if (cond)   /* its conditions, as the walk's; an arm stays lazy */
+                for (int64_t i = 1; i + 1 < x->len; i += 2) WV_CUT_PUSH(xs[i], false);
+            else
+                for (int64_t i = 0; i < x->len; i++) WV_CUT_PUSH(xs[i], true);
+            continue;
+        }
+        if (helper) goto done;
+        if (!fn || x->len < 2) continue;
+        const void* f = (const void*)(uintptr_t)fn->i64;
+        if (fn->attrs & RAY_FN_SPECIAL_FORM) {
+            if (cond) {
+                /* its conditions (an arm stays lazy), none in the aggregate walk */
+                if (!agg)
+                    for (int64_t i = 1; i + 1 < x->len; i += 2) WV_CUT_PUSH(xs[i], false);
+                continue;
+            }
+            /* a `let`, or a `do` holding one, binds what it reads; a `do`
+             * binding nothing is read by its value, its last form */
+            if (wv_head_is_let_in(h, NULL) || (f == (const void*)ray_do_fn && x->len > 2 && wv_do_has_let(x, NULL)))
+                goto done;
+            if (f == (const void*)ray_do_fn) WV_CUT_PUSH(xs[x->len - 1], false);
+            continue;   /* any other form is not entered by the walk */
+        }
+        for (int k = 0; k < KEY_HOF_N; k++)
+            if (key_hof_table[k].fn == (void*)(uintptr_t)fn->i64) goto done;
+        if (!agg && (fn_is_whole_col_projection_verb(fn) || f == (const void*)ray_find_fn ||
+                     f == (const void*)ray_in_eval_fn || f == (const void*)ray_not_in_fn ||
+                     f == (const void*)ray_take_fn || f == (const void*)ray_drop_fn ||
+                     f == (const void*)ray_substr_fn))
+            goto done;
+        for (int64_t i = 1; i < x->len; i++) WV_CUT_PUSH(xs[i], false);
+    }
+    r = false;
+done:
+    if (st != inl) ray_sys_free(st);
+    return r;
+#undef WV_CUT_PUSH
+}
+
 /* `agg`: find, instead of a whole-column verb, an aggregate applied in a
  * helper's body to its argument (#1673); the query's own aggregates do not
  * count, they are classified as written.
@@ -13114,7 +13253,16 @@ static bool wv_lookup_reads_rows(ray_t* e, const ray_t* fn, ray_t* tbl, const wv
  * (#2052); only what nests below the head counts (#2858). */
 static bool wv_if_conds_whole(ray_t* e, ray_t* tbl, int depth, bool checked);
 static bool wv_nests_at(ray_t* e, ray_t* tbl, int depth, const wv_scope_t* sc, bool agg, bool cond_head) {
-    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > WV_MAX_DEPTH) return false;
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return false;
+    if (depth > WV_MAX_DEPTH) {
+        /* past the bound: limit, not a guess, when the forms there could
+         * be read whole (wv_cut_may_read_whole) */
+        if (agg && !sc) g_wv_sj_maybe = true;   /* its arguments not walked */
+        /* the query's own expression only: a helper's body past the bound
+         * keeps its per-row call (#2047, #2202) */
+        if (!sc && wv_cut_may_read_whole(e, tbl, agg, false)) query_depth_cut_spent();
+        return false;
+    }
     if ((depth & 3) == 3 && walk_short()) return false;
     /* below a call: neither at the query's top nor an `if`'s condition */
     const bool below = depth > 0 && !cond_head;
@@ -37839,7 +37987,20 @@ static __attribute__((noinline)) ray_t* query_enter(ray_t** args, int64_t n, con
     /* an ample reserve holds the engine's functions: nothing to ask or keep */
     if (deep == 0 && RAY_LIKELY(ray_stack_ample())) *kept = QUERY_KEPT_NONE;
     else if (!ray_stack_keep((size_t)deep * QUERY_WALK_FRAME, ray_stack_ample() ? 0 : QUERY_ENGINE_ROOM, kept)) return query_stack_error(verb);
-    g_query_under_way++;
+    if (g_query_under_way++ == 0) {
+        /* only a text nested past QUERY_NEST_FREE (WV_MAX_DEPTH) reaches
+         * the whole-verb walk's bound: it alone is read for effects */
+        bool pure = deep != 0;
+        for (int64_t i = 0; pure && i < n; i++) {
+            ray_t* a = args[i];
+            if (a && a->type == RAY_DICT) {   /* its clauses */
+                ray_t* cv = ray_dict_vals(a);
+                pure = cv && cv->type == RAY_LIST;
+                for (int64_t j = 0; pure && j < cv->len; j++) pure = query_text_effect_free(((ray_t**)ray_data(cv))[j]);
+            } else pure = query_text_effect_free(a);
+        }
+        g_query_cut_pure = pure;
+    }
     return NULL;
 }
 
@@ -67985,7 +68146,13 @@ static bool update_if_reads_row(ray_t* e, ray_t* tbl, int depth) {
  * a chain of conditions that are `if`s costs no depth; an arm is not
  * entered, it stays lazy per row, as written. */
 static bool update_if_cond_whole(ray_t* e, ray_t* tbl, int depth) {
-    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > WV_MAX_DEPTH) return false;
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    if (depth > WV_MAX_DEPTH) {
+        /* past the bound: limit when an `if` there could read a verb
+         * whole (wv_cut_may_read_whole), not the rows' reading */
+        if (wv_cut_may_read_whole(e, tbl, false, true)) query_depth_cut_spent();
+        return false;
+    }
     ray_t** es = (ray_t**)ray_data(e);
     if (e->len >= 3 && select_head_is_builtin(es[0], "if")) return wv_if_conds_whole(e, tbl, depth, false);
     for (int64_t i = 0; i < e->len; i++)
