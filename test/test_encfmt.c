@@ -1473,9 +1473,9 @@ static bool lk_read(const char* path, char* buf, size_t cap, size_t* n) {
 }
 
 static test_result_t link_sidecar_alloc_sweep(bool mapped) {
-    char col[256], lnk[264];
-    snprintf(col, sizeof col, "%s", ray_test_tmp(ENCFMT_TMP "/lk"));
-    snprintf(lnk, sizeof lnk, "%s.link", col);
+    char col[1024], lnk[1030];
+    TEST_PATHF(col, "%s", ray_test_tmp(ENCFMT_TMP "/lk"));
+    TEST_PATHF(lnk, "%s.link", col);
     ray_t* v = i64_ramp(8);
     TEST_ASSERT_EQ_I(ray_col_save(v, col), RAY_OK);
     ray_release(v);
@@ -1557,9 +1557,9 @@ static test_result_t test_link_sidecar_alloc_mmap(void)  { return link_sidecar_a
 /* A column with no sidecar keeps the ordinary semantics: it loads plain,
  * with no error, on both the buddy-copy and the mapped load. */
 static test_result_t test_link_sidecar_absent_is_plain(void) {
-    char col[256], lnk[264];
-    snprintf(col, sizeof col, "%s", ray_test_tmp(ENCFMT_TMP "/lkabs"));
-    snprintf(lnk, sizeof lnk, "%s.link", col);
+    char col[1024], lnk[1030];
+    TEST_PATHF(col, "%s", ray_test_tmp(ENCFMT_TMP "/lkabs"));
+    TEST_PATHF(lnk, "%s.link", col);
     ray_t* v = i64_ramp(4);
     TEST_ASSERT_EQ_I(ray_col_save(v, col), RAY_OK);
     ray_release(v);
