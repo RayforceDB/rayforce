@@ -2360,8 +2360,9 @@ ray_t* ray_hsend_fn(ray_t** args, int64_t n) {
  * response, so only a LOCAL send failure is observable here.  It has no
  * deadline: it blocks while the peer's socket does not take the message
  * (see the `.ipc.post` reference), except in the close hook of a connection
- * closed over what its peer did (the peer went, or let its queue fill), where
- * it raises `io` instead. */
+ * closed by anything other than `.ipc.close` or shutdown (the peer, a full
+ * queue, or a local failure such as an expired deadline), where it raises
+ * `io` instead. */
 ray_t* ray_hpost_fn(ray_t* handle, ray_t* msg) {
     if (!ray_is_atom(handle) || (handle->type != -RAY_I64 && handle->type != -RAY_I32))
         return ray_error("type", ".ipc.post expects an i64 or i32 handle, got %s", ray_type_name(handle->type));
