@@ -24562,6 +24562,94 @@ static int collect_quoted_col_refs(ray_t* expr, ray_t* tbl, int64_t* out_syms, i
     return collect_quoted_col_refs_in(expr, expr, tbl, out_syms, max_out, n);
 }
 
+/* ---- A global vector as long as the table, in an update's per-row pass
+ * with an effect (#2970) ----
+ * The direct call and the pure route read a global vector as long as the
+ * table as the column it lines up with: `(+ n (if c (* V 3) (+ V 1)))`
+ * takes V's element i for row i.  The per-row pass binds the table's
+ * columns one cell per row, but not a global, so each row got the whole
+ * vector and the update answered a list of vectors.  Such a global the
+ * expression reads only in elementwise positions is bound one cell per row
+ * too.  The effects run as before: the same arms, once per row taking them.
+ * The table is the one the update's per-row pass runs over (g_upd_row_tbl),
+ * so a nested query's table is not bound, and a vector is bound only when
+ * as long as that table.  (Under by:, the route that runs the per-row pass
+ * over a group's rows binds the group's own cells, as the pure update does
+ * for a vector of the group's length; other by: routes are unchanged.)
+ * A name a column, a lexical local, a string or symbol vector, or one read
+ * whole by any other call (count, sum, reverse, ...) keeps its whole value. */
+#define UPD_GV_MAX 8
+static _Thread_local ray_t* g_upd_row_tbl;   /* the table of the update whose per-row pass runs */
+
+/* a builtin read elementwise by its operands: `if` and `do` pass the cells
+ * of their arms through, and the clo_row_ops calls take each row's cell */
+static bool upd_gv_elementwise_head(ray_t* h) {
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || fn->type == RAY_LAMBDA) return false;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    if (ray_is_cond_fn(f) || f == (const void*)ray_do_fn) return true;
+    for (size_t i = 0; i < sizeof clo_row_ops / sizeof *clo_row_ops; i++)
+        if (clo_row_ops[i].fn == f) return true;
+    return false;
+}
+
+typedef struct { int64_t id; bool ok; } upd_gv_scan_t;
+
+/* Clears `s->ok` at a read of `s->id` outside an elementwise position, in a
+ * table, a dict or a lambda (not walked), or too deep to judge. */
+static void upd_gv_walk(ray_t* e, upd_gv_scan_t* s, bool elem, int depth) {
+    if (!e || !s->ok) return;
+    if (depth > 64) { s->ok = false; return; }
+    if (e->type == -RAY_SYM) {
+        if (!(e->attrs & ATTR_QUOTED) && e->i64 == s->id && !elem) s->ok = false;
+        return;
+    }
+    if (e->type == RAY_DICT || e->type == RAY_TABLE || e->type == RAY_LAMBDA) {
+        if (!(e->attrs & ATTR_QUOTED)) s->ok = false;
+        return;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return;
+    ray_t** es = (ray_t**)ray_data(e);
+    bool args = upd_gv_elementwise_head(es[0]);
+    upd_gv_walk(es[0], s, false, depth + 1);
+    for (int64_t i = 1; i < e->len; i++) upd_gv_walk(es[i], s, args, depth + 1);
+}
+
+/* the distinct names `e` reads as a symbol atom, not quoted, not a head */
+static int upd_gv_names(ray_t* e, int64_t* out, int max, int n, int depth) {
+    if (!e || n >= max || depth > 64) return n;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return n;
+        for (int i = 0; i < n; i++) if (out[i] == e->i64) return n;
+        out[n++] = e->i64;
+        return n;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return n;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i < e->len && n < max; i++) n = upd_gv_names(es[i], out, max, n, depth + 1);
+    return n;
+}
+
+/* The global vectors of the update's table's length `e` reads row by row
+ * (see above): their names in `syms`, at most UPD_GV_MAX; the count. */
+static int upd_gv_rows(ray_t* e, ray_t* tbl, int64_t nrows, int64_t* syms) {
+    int64_t names[UPD_GV_MAX * 4];
+    int nn = upd_gv_names(e, names, UPD_GV_MAX * 4, 0, 0), n = 0;
+    for (int i = 0; i < nn && n < UPD_GV_MAX; i++) {
+        int64_t id = names[i];
+        ray_col_meta_t m;
+        if (ray_table_col_meta(tbl, id, &m) || ray_sym_is_dotted(id) || ray_env_has_lexical_local(id)) continue;
+        ray_t* v = ray_env_get(id);
+        if (!v || RAY_IS_ERR(v) || !ray_is_vec(v) || v->type == RAY_STR || v->type == RAY_SYM ||
+            v->len != nrows) continue;
+        upd_gv_scan_t s = { id, true };
+        upd_gv_walk(e, &s, false, 0);
+        if (s.ok) syms[n++] = id;
+    }
+    return n;
+}
+
 static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
     /* Exact-size carve, mirrors nonagg_eval_per_group_core: ncols(tbl) is
      * a hard upper bound for collect_col_refs's deduplicated table-column
@@ -24590,6 +24678,9 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
             return err;
         }
     }
+    int64_t gv_syms[UPD_GV_MAX];
+    int n_gv = g_upd_row_tbl && tbl == g_upd_row_tbl && nrows > 0 && !query_expr_effect_free(expr)
+             ? upd_gv_rows(expr, tbl, nrows, gv_syms) : 0;
 
     if (ray_env_push_query_scope() != RAY_OK) { scratch_free(refs_hdr); return ray_env_scope_limit(); }
 
@@ -24652,6 +24743,33 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
             }
             ray_env_set_query_local(col_syms[i], arg);
             if (allocated) ray_release(arg);
+        }
+        /* the global vectors of the table's length (#2970): this row's cell */
+        for (int g = 0; g < n_gv; g++) {
+            /* the global itself, not the cell an earlier row bound; a
+             * global that is no longer as long as the table, or unbound,
+             * is left to the whole-value read as before */
+            ray_t* gv = ray_env_get_global(gv_syms[g]);
+            if (!gv || RAY_IS_ERR(gv)) continue;
+            int allocated = 0;
+            ray_t* arg = gv->len == nrows && ray_is_vec(gv) && gv->type != RAY_STR && gv->type != RAY_SYM
+                       ? collection_elem(gv, row, &allocated) : gv;
+            if (arg && RAY_IS_ERR(arg)) {
+                g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd; g_active_query_quoted = _aqq;
+                ray_env_pop_scope();
+                if (result) ray_release(result);
+                scratch_free(refs_hdr);
+                return arg;
+            }
+            ray_err_t se = ray_env_set_query_local(gv_syms[g], arg);
+            if (allocated) ray_release(arg);
+            if (se != RAY_OK) {
+                g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd; g_active_query_quoted = _aqq;
+                ray_env_pop_scope();
+                if (result) ray_release(result);
+                scratch_free(refs_hdr);
+                return ray_error("oom", NULL);
+            }
         }
 
         g_active_query_row = row;
@@ -68548,10 +68666,13 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
         } else {
             ray_t* kept0 = g_rw_kept;
             ray_t* kept_tbl0 = g_rw_kept_tbl;
+            ray_t* upd_tbl0 = g_upd_row_tbl;
             g_rw_kept = mask && mask->type == RAY_BOOL ? mask : NULL;
             g_rw_kept_tbl = sub;
+            g_upd_row_tbl = sub;   /* its global vectors of the rows' length (#2970) */
             out = expand ? eval_expr_per_row(expr, sub, nrows)
                          : eval_expr_per_row_impl(expr, sub, nrows);
+            g_upd_row_tbl = upd_tbl0;
             g_rw_kept = kept0;
             g_rw_kept_tbl = kept_tbl0;
         }
