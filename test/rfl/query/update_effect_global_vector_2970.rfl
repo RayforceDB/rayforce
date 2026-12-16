@@ -1,0 +1,86 @@
+;; An update whose `if` has an effect in an arm is evaluated row by row
+;; (#2970).  A global vector as long as the table, which the expression
+;; reads elementwise, is the column's cell for each row there, as the pure
+;; update and the direct call read it: row i takes V's element i.  Before,
+;; each row got the whole vector, and the update answered a list of
+;; vectors.  The effects are unchanged: the arm runs once per row taking it,
+;; in row order.  `tr` folds each run's row into a number, so the trace
+;; (its order and count) is checked as well.  Every effectful update runs
+;; once, after `c` and `tr` are reset; the pure controls touch neither.
+
+(set T (table [k n] (list [1 2 1 2 1] [1 2 3 4 5])))
+(set V [10 11 12 13 14])
+(set F [1.5 2.5 3.5 4.5 5.5])
+(set L (list 1 2 3 4 5))
+(set c 0)
+(set tr 0)
+
+;; ── ungrouped: the pure update's values, the arm run for rows 3 to 5 ──
+(at (update {r: (+ n (if (> n 2) (* V 3) (+ V 1))) from: T}) 'r) -- [12 14 39 43 47]
+(set c 0)
+(set tr 0)
+(at (update {r: (+ n (if (> n 2) (do (set c (+ c 1)) (set tr (+ (* tr 10) n)) (* V 3)) (+ V 1))) from: T}) 'r) -- [12 14 39 43 47]
+c -- 3
+tr -- 345
+
+;; the same over a column overwritten: a number per row, not a list
+(set c 0)
+(set tr 0)
+(at (update {n: (+ n (if (> n 2) (do (set c (+ c 1)) (set tr (+ (* tr 10) n)) (* V 3)) (+ V 1))) from: T}) 'n) -- [12 14 39 43 47]
+c -- 3
+tr -- 345
+
+;; a float vector of the table's length, read the same way
+(at (update {r: (+ n (if (> n 2) (* F 2.0) 0.5)) from: T}) 'r) -- [1.5 2.5 10.0 13.0 16.0]
+(set c 0)
+(at (update {r: (+ n (if (> n 2) (do (set c (+ c 1)) (* F 2.0)) 0.5)) from: T}) 'r) -- [1.5 2.5 10.0 13.0 16.0]
+c -- 3
+
+;; a vector arm of the table's length: the cell of each row taking it
+(at (update {r: (if (> n 2) V 0) from: T}) 'r) -- [0 0 12 13 14]
+(set c 0)
+(at (update {r: (if (> n 2) (do (set c (+ c 1)) V) 0) from: T}) 'r) -- [0 0 12 13 14]
+c -- 3
+
+;; ── filtered: the kept rows read their own cells, the others stay null ──
+(at (update {r: (+ n (if (> n 2) (* V 3) (+ V 1))) from: T where: (> n 1)}) 'r) -- [0Nl 14 39 43 47]
+(set c 0)
+(set tr 0)
+(at (update {r: (+ n (if (> n 2) (do (set c (+ c 1)) (set tr (+ (* tr 10) n)) (* V 3)) (+ V 1))) from: T where: (> n 1)}) 'r) -- [0Nl 14 39 43 47]
+c -- 3
+tr -- 345
+
+;; ── grouped: one group that is the whole table, as the pure update reads it ──
+(set G (table [k n] (list [1 1 1 1 1] [1 2 3 4 5])))
+(at (update {r: (+ n (if (> n 2) (* V 3) (+ V 1))) from: G by: k}) 'r) -- [12 14 39 43 47]
+(set c 0)
+(set tr 0)
+(at (update {r: (+ n (if (> n 2) (do (set c (+ c 1)) (set tr (+ (* tr 10) n)) (* V 3)) (+ V 1))) from: G by: k}) 'r) -- [12 14 39 43 47]
+c -- 3
+tr -- 345
+
+;; ── controls that keep their whole value ──
+;; a genuine list is one cell of each row, as the pure update gives it
+(at (update {r: (if (> n 2) L 0) from: T}) 'r) -- (list 0 0 L L L)
+(set c 0)
+(at (update {r: (if (> n 2) (do (set c (+ c 1)) L) 0) from: T}) 'r) -- (list 0 0 L L L)
+c -- 3
+;; an atom read from the vector is the same cell on every route
+(set c 0)
+(at (update {r: (+ n (if (> n 2) (do (set c (+ c 1)) (at V 0)) 0)) from: T}) 'r) -- [1 2 13 14 15]
+c -- 3
+
+;; ── a failure in the arm leaves no binding behind: the next update reads V whole ──
+(set c 0)
+(update {r: (+ n (if (> n 2) (do (set c (+ c 1)) (+ V "x")) 0)) from: T}) !- type
+c -- 1
+(at (update {r: (+ n (if (> n 2) (* V 3) (+ V 1))) from: T}) 'r) -- [12 14 39 43 47]
+V -- [10 11 12 13 14]
+
+;; V stops being as long as the table during the pass: the rows after the
+;; change read it whole, as before, and the pass still answers every row
+(set resize (fn [] (set V [1 2])))
+(set c 0)
+(count (at (update {r: (+ n (if (> n 2) (do (set c (+ c 1)) (resize) (* V 3)) (+ V 1))) from: T}) 'r)) -- 5
+c -- 3
+(set V [10 11 12 13 14])
