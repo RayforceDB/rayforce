@@ -113,7 +113,7 @@ For async fire-and-forget, see `.ipc.post` below. See [IPC & Serialization](../s
 
 ### Remote assignments { #remote-assignments }
 
-The reply to `.ipc.send` is the value of the expression the peer evaluated, and `set` and `let` evaluate to the value they bind. So `(.ipc.send h "(set x expr)")` sends the whole value of `expr` back to the caller. That costs the transfer and the memory on both sides. Past the 256 MiB decoded payload limit ([IPC & Serialization](../storage/ipc.md)), the call fails for the caller with an `io` error, although the assignment succeeded on the server.
+The reply to `.ipc.send` is the value of the expression the peer evaluated, and `set` and `let` evaluate to the value they bind. So `(.ipc.send h "(set x expr)")` sends the whole value of `expr` back to the caller. That costs the transfer and the memory on both sides. Past the 256 MiB decoded payload limit ([IPC & Serialization](../storage/ipc.md)), the call fails for the caller with an `io` error, although the assignment succeeded on the server. After receiving this payload-limit error, the caller can send another request on the same connection.
 
 To assign without receiving the value, make the expression return `null`: `(do (set x expr) null)`. Only a null crosses the wire, and an error raised on the server still comes back as the reply. `.ipc.post` sends no reply at all, so it avoids the transfer too, but it also drops a server error.
 
@@ -121,6 +121,7 @@ To assign without receiving the value, make the expression return `null`: `(do (
 (set h (.ipc.open "127.0.0.1:5078"))
 (.ipc.send h "(set e1 (til 50000000))")            ;; a 400 MB vector
 ;; => io error: IPC result exceeds the 256 MiB decoded payload limit
+(.ipc.send h "(+ 20 22)")                         ;; => 42
 (.ipc.send h "(do (set e2 (til 50000000)) null)")  ;; => null
 (.ipc.send h "(list (count e1) (count e2))")       ;; => [50000000 50000000]
 ```
