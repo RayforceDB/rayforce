@@ -647,35 +647,64 @@ int64_t ray_table_nrows(ray_t* tbl);
 
 #### Complete table example
 
+This standalone program uses only the public header. The three column names
+are distinct and nonempty by construction. For names supplied at runtime,
+see [Caller obligations](#caller-obligations).
+
 ```c
-ray_heap_init();
-ray_sym_init();
+#include <rayforce.h>
+#include <stdio.h>
 
-/* Create a 3-column table */
-ray_t* ids    = ray_vec_from_raw(RAY_I64, (int64_t[]){1, 2, 3}, 3);
-ray_t* prices = ray_vec_from_raw(RAY_F64, (double[]){9.99, 19.99, 29.99}, 3);
+int main(int argc, char** argv) {
+    ray_runtime_t* runtime = ray_runtime_create(argc, argv);
+    if (!runtime) return 1;
 
-ray_t* names = ray_vec_new(RAY_STR, 3);
-names = ray_str_vec_append(names, "Widget", 6);
-names = ray_str_vec_append(names, "Gadget", 6);
-names = ray_str_vec_append(names, "Doohickey", 9);
+    int status = 1;
+    const char* products[] = {"Widget", "Gadget", "Doohickey"};
+    const uint32_t lengths[] = {6, 6, 9};  /* bytes per string */
+    ray_t* columns[] = {
+        ray_vec_from_raw(RAY_I64, (int64_t[]){1, 2, 3}, 3),
+        ray_vec_from_raw(RAY_F64, (double[]){9.99, 19.99, 29.99}, 3),
+        ray_str_vec_from_parts(products, lengths, NULL, 3)
+    };
+    int64_t names[] = {
+        ray_sym_intern("id", 2),
+        ray_sym_intern("price", 5),
+        ray_sym_intern("name", 4)
+    };
 
-ray_t* tbl = ray_table_new(3);
-tbl = ray_table_add_col(tbl, ray_sym_intern("id", 2), ids);
-tbl = ray_table_add_col(tbl, ray_sym_intern("price", 5), prices);
-tbl = ray_table_add_col(tbl, ray_sym_intern("name", 4), names);
+    ray_t* tbl = ray_table_new(3);
+    if (!tbl || RAY_IS_ERR(tbl)) goto cleanup;
+    for (int i = 0; i < 3; i++) {
+        if (names[i] <= 0 || !columns[i] || RAY_IS_ERR(columns[i]))
+            goto cleanup;
+        /* Consumes tbl even on failure. We still own each column. */
+        tbl = ray_table_add_col(tbl, names[i], columns[i]);
+        if (!tbl || RAY_IS_ERR(tbl)) goto cleanup;
+    }
 
-printf("cols: %lld, rows: %lld\n",
-       (long long)ray_table_ncols(tbl), (long long)ray_table_nrows(tbl));
-/* Output: cols: 3, rows: 3 */
+    {   /* Scoped so no goto above jumps past its initialization. */
+        ray_t* err = ray_table_validate_rectangular(tbl, "build_table");
+        if (err) {
+            ray_error_free(err);
+            goto cleanup;
+        }
+    }
+    printf("cols: %lld, rows: %lld\n",
+           (long long)ray_table_ncols(tbl), (long long)ray_table_nrows(tbl));
+    /* Output: cols: 3, rows: 3 */
+    status = 0;
 
-ray_release(ids);
-ray_release(prices);
-ray_release(names);
-ray_release(tbl);
-
-ray_sym_destroy();
-ray_heap_destroy();
+cleanup:
+    for (int i = 0; i < 3; i++) {
+        if (RAY_IS_ERR(columns[i])) ray_error_free(columns[i]);
+        else ray_release(columns[i]);
+    }
+    if (RAY_IS_ERR(tbl)) ray_error_free(tbl);
+    else ray_release(tbl);
+    ray_runtime_destroy(runtime);
+    return status;
+}
 ```
 
 ### Caller obligations
