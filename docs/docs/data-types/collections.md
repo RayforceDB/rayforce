@@ -190,6 +190,7 @@ A table is a `ray_t` with `type = RAY_TABLE` (98). Internally it contains:
 ```c
 // C API: add a column to a new table
 ray_t* col_vec = ray_vec_new(RAY_I64, 3);      // owned by the caller
+if (!col_vec || RAY_IS_ERR(col_vec)) return col_vec; // propagate before use
 // ... fill col_vec ...
 ray_t* tbl = ray_table_new(3);                 // capacity for 3 columns
 tbl = ray_table_add_col(tbl, sym_id, col_vec); // consumes tbl; never consumes col_vec
@@ -197,11 +198,11 @@ ray_release(col_vec);                          // drop the caller's ref on every
 if (!tbl || RAY_IS_ERR(tbl)) return tbl;       // propagate failure to the caller
 
 // Access
-ray_t* col = ray_table_get_col(tbl, sym_id); // by name (symbol ID)
-ray_t* col = ray_table_get_col_idx(tbl, 0);  // by position
-int64_t nr = ray_table_nrows(tbl);           // row count
-int64_t nc = ray_table_ncols(tbl);           // column count
-ray_t* sch = ray_table_schema(tbl);          // I64 vec of col name IDs
+ray_t* col  = ray_table_get_col(tbl, sym_id); // by name (symbol ID)
+ray_t* col0 = ray_table_get_col_idx(tbl, 0);  // by position
+int64_t nr  = ray_table_nrows(tbl);           // row count
+int64_t nc  = ray_table_ncols(tbl);           // column count
+ray_t* sch  = ray_table_schema(tbl);          // I64 vec of col name IDs
 ```
 
 `ray_table_add_col` consumes `tbl` on success and on error: use only the
@@ -228,9 +229,9 @@ example, swapping two names can temporarily give both columns the same name.
 Hold the only reference to the table and use a valid index (an out-of-range
 index is a no-op returning `RAY_OK`). Check for `RAY_ERR_OOM`, which leaves the
 table unchanged. Keep intermediate states private. Before querying, sharing
-or serializing the table, ensure that every name is distinct and nonempty and all columns have the same row
-count. Serialization can succeed even when `de` or the IPC receiver will
-reject the table with a `domain` error.
+or serializing the table, ensure that every name is distinct and nonempty
+and all columns have the same row count. Serialization can succeed even
+when `de` or the IPC receiver will reject the table with a `domain` error.
 
 ## Dictionaries
 
