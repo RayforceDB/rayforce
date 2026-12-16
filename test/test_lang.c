@@ -3719,6 +3719,70 @@ static test_result_t test_eval_distinct_guid_oom(void) {
     PASS();
 }
 
+/* ---- Test: the keyless bind's aggregates past 64, short of memory ----
+ * A keyless select binds every aggregate of one value its outputs hold
+ * (#2984); past the first 64 its arrays grow on the heap.  Fail each of
+ * the four growths 600 aggregates take: the select is the oom error,
+ * neither its where: nor an output with an effect has run, the heap
+ * it took is given back, and the same select then answers whole. */
+static int64_t bind_grow_i64(const char* src) {
+    ray_t* r = ray_eval_str(src);
+    int64_t v = r && !RAY_IS_ERR(r) && r->type == -RAY_I64 ? r->i64 : INT64_MIN;
+    if (r && RAY_IS_ERR(r)) ray_error_free(r);
+    else if (r) ray_release(r);
+    return v;
+}
+
+static test_result_t test_eval_scalar_agg_bind_grow_oom(void) {
+    enum { W = 600 };
+    ray_t* s = ray_eval_str("(do (set _bt (table [n] (list [1 2 3]))) (set _bc 2) (set _bk 0) "
+                            "(set _bump (fn [x] (do (set _bk (+ _bk 1)) x))) 0)");
+    TEST_ASSERT_TRUE(s && !RAY_IS_ERR(s));
+    ray_release(s);
+    size_t cap = 64 + (size_t)W * 32;
+    char* q = (char*)malloc(cap);
+    TEST_ASSERT_NOT_NULL(q);
+    size_t at = (size_t)snprintf(q, cap, "(set _br (select {from: _bt where: (_bump (> n 1)) z: (_bump n)");
+    for (int j = 0; j < W; j++) at += (size_t)snprintf(q + at, cap - at, " r%d: (+ (sum _bc) n)", j);
+    snprintf(q + at, cap - at, "}))");
+    /* the reference: how often the effects run, and the heap it leaves */
+    ray_t* r = ray_eval_str(q);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    int64_t runs = bind_grow_i64("_bk");
+    TEST_ASSERT_TRUE(runs > 0);
+    TEST_ASSERT_EQ_I(bind_grow_i64("(count (key _br))"), W + 1);
+    TEST_ASSERT_EQ_I(bind_grow_i64("(sum (at _br 'r599))"), 13);
+    for (int64_t nth = 1; nth <= 4; nth++) {
+        ray_release(ray_eval_str("(do (set _bk 0) (set _br 0))"));
+        ray_mem_stats_t m0, m1;
+        ray_mem_stats(&m0);
+        ray_query_test_fail_bind_grow(nth);
+        r = ray_eval_str(q);
+        ray_query_test_fail_bind_grow(0);
+        ray_mem_stats(&m1);
+        bool oom = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "oom") == 0;
+        if (r && RAY_IS_ERR(r)) ray_error_free(r);
+        else if (r) ray_release(r);
+        TEST_ASSERT_FMT(oom, "nth %lld: not the oom error", (long long)nth);
+        TEST_ASSERT_FMT(bind_grow_i64("_bk") == 0, "nth %lld: an effect ran", (long long)nth);
+        TEST_ASSERT_FMT(bind_grow_i64("_br") == 0, "nth %lld: a partial answer", (long long)nth);
+        TEST_ASSERT_FMT(m1.sys_current <= m0.sys_current, "nth %lld: %lld bytes kept", (long long)nth,
+                        (long long)(m1.sys_current - m0.sys_current));
+        /* the same select, the hook disarmed, answers whole */
+        r = ray_eval_str(q);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+        ray_release(r);
+        TEST_ASSERT_EQ_I(bind_grow_i64("_bk"), runs);
+        TEST_ASSERT_EQ_I(bind_grow_i64("(count (key _br))"), W + 1);
+        TEST_ASSERT_EQ_I(bind_grow_i64("(sum (at _br 'r64))"), 13);
+        TEST_ASSERT_EQ_I(bind_grow_i64("(sum (at _br 'r599))"), 13);
+        TEST_ASSERT_EQ_I(bind_grow_i64("(sum (at _br 'z))"), 5);
+    }
+    free(q);
+    PASS();
+}
+
 /* ---- Test: a cancelled guid distinct answers "cancel", never the hashset ----
  * The kernel declines to the hashset when it is short of memory, but not
  * when it is cancelled.  Cancel each of its three dispatches in turn (the
@@ -19921,6 +19985,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/distinct_guid_skewed", test_eval_distinct_guid_skewed, lang_setup, lang_teardown },
     { "lang/eval/distinct_guid_table_growth", test_eval_distinct_guid_table_growth, lang_setup, lang_teardown },
     { "lang/eval/distinct_guid_oom", test_eval_distinct_guid_oom, lang_setup, lang_teardown },
+    { "lang/eval/scalar_agg_bind_grow_oom", test_eval_scalar_agg_bind_grow_oom, lang_setup, lang_teardown },
     { "lang/eval/cd_group_partition_oom", test_eval_cd_group_partition_oom, lang_setup, lang_teardown },
     { "lang/eval/distinct_guid_cancel", test_eval_distinct_guid_cancel, lang_setup, lang_teardown },
     { "lang/eval/insert_upsert_rollback_index", test_eval_insert_upsert_rollback_index, lang_setup, lang_teardown },

@@ -48894,12 +48894,82 @@ static ray_t* query_in_by_impl(ray_t* dict, ray_t* tbl) {
     return engine;
 }
 
+/* The aggregates the keyless bind takes first, and their hidden names:
+ * as many as the query holds (#2984).  The first 64 sit inline, so the
+ * common query allocates nothing; past them both arrays move to the heap.
+ * A fixed 64 left the 65th and later aggregates in place, each then
+ * read the aggregate of the lone value, [3 4 5], where the others gave
+ * [7 8 9]. */
+enum { SCALAR_AGG_BIND_INLINE = 64 };
+typedef struct {
+    ray_t**  hx;       /* borrowed from the query dict */
+    int64_t* hn;
+    int      n, cap;
+    int64_t  next;     /* the first k scalar_agg_bind_id has not tried */
+    ray_t*   ix[SCALAR_AGG_BIND_INLINE];
+    int64_t  in[SCALAR_AGG_BIND_INLINE];
+} scalar_agg_binds_t;
+
+static void scalar_agg_binds_init(scalar_agg_binds_t* b) {
+    b->hx = b->ix;
+    b->hn = b->in;
+    b->n = 0;
+    b->cap = SCALAR_AGG_BIND_INLINE;
+    b->next = 0;
+}
+
+static void scalar_agg_binds_free(scalar_agg_binds_t* b) {
+    if (b->hx != b->ix) ray_sys_free(b->hx);
+    if (b->hn != b->in) ray_sys_free(b->hn);
+    scalar_agg_binds_init(b);
+}
+
+/* Test hook: fail the nth growth of the arrays from now (0 = off). */
+static _Thread_local int64_t g_bind_grow_fail_at;
+void ray_query_test_fail_bind_grow(int64_t nth) { g_bind_grow_fail_at = nth; }
+
+/* Room for one more; false when the heap has none. */
+static bool scalar_agg_binds_reserve(scalar_agg_binds_t* b) {
+    if (b->n < b->cap) return true;
+    if (b->cap > INT32_MAX / 2) return false;
+    if (RAY_UNLIKELY(g_bind_grow_fail_at > 0) && --g_bind_grow_fail_at == 0) return false;
+    int cap = b->cap * 2;
+    ray_t** hx = (ray_t**)ray_sys_alloc((size_t)cap * sizeof(ray_t*));
+    int64_t* hn = hx ? (int64_t*)ray_sys_alloc((size_t)cap * sizeof(int64_t)) : NULL;
+    if (!hn) { if (hx) ray_sys_free(hx); return false; }
+    memcpy(hx, b->hx, (size_t)b->n * sizeof(ray_t*));
+    memcpy(hn, b->hn, (size_t)b->n * sizeof(int64_t));
+    if (b->hx != b->ix) ray_sys_free(b->hx);
+    if (b->hn != b->in) ray_sys_free(b->hn);
+    b->hx = hx;
+    b->hn = hn;
+    b->cap = cap;
+    return true;
+}
+
+/* A hidden name "__hb <k>" (split_hidden_id), k from `from` on, none of
+ * the bound aggregates holds.  split_hidden_id keeps the names it gives
+ * apart only while its record (SPLIT_GIVEN_CAP) has room; past it two
+ * aggregates could be given one name, so the bind checks its own.  No k
+ * is tried twice: each try may walk the whole query (split_hidden_id), so
+ * a query whose own names are the hidden ones stays linear in its tries.
+ * Negative on oom. */
+static int64_t scalar_agg_bind_id(scalar_agg_binds_t* b, ray_t* tbl, int64_t from) {
+    for (int64_t k = from > b->next ? from : b->next;; k++) {
+        int64_t id = split_hidden_id(tbl, SPLIT_HIDDEN_HB, k);
+        if (id < 0) return id;
+        bool taken = false;
+        for (int i = 0; i < b->n && !taken; i++) taken = b->hn[i] == id;
+        if (!taken) { b->next = k + 1; return id; }
+    }
+}
+
 /* `e` with each aggregate whose arguments read no column and hold no
- * aggregate replaced by a hidden name (__hbN), collected in hx/hn; `e`
+ * aggregate replaced by a hidden name (__hbN), collected in `b`; `e`
  * itself (retained) when none is.  A lambda, a quoted form and a nested
  * query keep their own text. */
 static ray_t* scalar_agg_bind_walk(ray_t* e, ray_t* tbl, ray_t* outs, int64_t before,
-                                   ray_t** hx, int64_t* hn, int* n, int cap) {
+                                   scalar_agg_binds_t* b) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) { if (e) ray_retain(e); return e; }
     ray_t** el = (ray_t**)ray_data(e);
     ray_t* h = el[0];
@@ -48918,16 +48988,21 @@ static ray_t* scalar_agg_bind_walk(ray_t* e, ray_t* tbl, ray_t* outs, int64_t be
                             !expr_names_output(el[a], outs, 0) &&
                             !(before > 0 && keyless_reads_dotted_output(el[a], outs, before, -1, true, 0)) &&
                             !agg_arg_is_text(el[a]);
-            if (free_args && *n < cap) {
-                hx[*n] = e;            /* borrowed from the query dict */
-                hn[*n] = split_hidden_id(tbl, SPLIT_HIDDEN_HB, *n);   /* no name the query holds */
-                return ray_sym(hn[(*n)++]);
+            if (free_args) {
+                /* every such aggregate is bound: one left in place would
+                 * read the lone value (#2984) */
+                if (!scalar_agg_binds_reserve(b)) return ray_error("oom", NULL);
+                int64_t id = scalar_agg_bind_id(b, tbl, b->n);   /* no name the query holds */
+                if (id < 0) return ray_error("oom", NULL);
+                b->hx[b->n] = e;            /* borrowed from the query dict */
+                b->hn[b->n++] = id;
+                return ray_sym(id);
             }
         }
     }
     ray_t* out = NULL;
     for (int64_t i = 0; i < e->len; i++) {
-        ray_t* c = scalar_agg_bind_walk(el[i], tbl, outs, before, hx, hn, n, cap);
+        ray_t* c = scalar_agg_bind_walk(el[i], tbl, outs, before, b);
         if (!c || RAY_IS_ERR(c)) { if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
         if (!out && c != el[i]) {
             out = ray_list_new((int32_t)e->len);
@@ -48966,17 +49041,26 @@ static bool where_names_missing_col(ray_t* where, ray_t* tbl) {
  * read the aggregate of the lone value: (+ (sum c) n) with c bound to 2
  * over n = [1 2 3] gave [3 4 5], not [7 8 9].  NULL when the query is not
  * such a select; else its result, or an error. */
+static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned plan,
+                                           scalar_agg_binds_t* b);
 static ray_t* select_plan_scalar_agg_bind(ray_t* dict, ray_t* tbl, unsigned plan) {
+    scalar_agg_binds_t b;
+    scalar_agg_binds_init(&b);
+    ray_t* r = select_plan_scalar_agg_bound(dict, tbl, plan, &b);
+    scalar_agg_binds_free(&b);
+    return r;
+}
+
+/* select_plan_scalar_agg_bind with the bindings `b`, which it fills and
+ * its caller frees. */
+static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned plan,
+                                           scalar_agg_binds_t* b) {
     if (dict_get(dict, "by") || dict_get(dict, "nearest")) return NULL;
     ray_t* keys = ray_dict_keys(dict);
     ray_t* vals = ray_dict_vals(dict);
     if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
     const int64_t* rid = select_clause_ids();
     int64_t nd = ray_dict_len(dict);
-    enum { CAP = 64 };
-    ray_t* hx[CAP];
-    int64_t hn[CAP];
-    int n = 0;
     bool rows = false;
     ray_t* nv = ray_list_new((int32_t)nd);
     if (!nv || RAY_IS_ERR(nv)) return nv ? nv : ray_error("oom", NULL);
@@ -48986,7 +49070,7 @@ static ray_t* select_plan_scalar_agg_bind(ray_t* dict, ray_t* tbl, unsigned plan
         bool keep = kid == rid[0] || select_clause_key(rid, kid);
         ray_t* w = kid == rid[0] ? (ray_retain(tbl), tbl)
                  : keep ? (ray_retain(v), v)
-                 : scalar_agg_bind_walk(v, tbl, keys, i, hx, hn, &n, CAP);
+                 : scalar_agg_bind_walk(v, tbl, keys, i, b);
         if (!w || RAY_IS_ERR(w)) { ray_release(nv); return w ? w : ray_error("oom", NULL); }
         /* the select reads the rows outside its aggregates: an output, not
          * an aggregate, that names a column (the outputs are then one value
@@ -48999,9 +49083,9 @@ static ray_t* select_plan_scalar_agg_bind(ray_t* dict, ray_t* tbl, unsigned plan
         ray_release(w);
     }
     if (RAY_IS_ERR(nv)) return nv;
-    for (int h = 0; h < n; h++)
-        if (tbl_has_col(tbl, hn[h])) n = 0;
-    if (n == 0 || !rows) { ray_release(nv); return NULL; }
+    for (int h = 0; h < b->n; h++)
+        if (tbl_has_col(tbl, b->hn[h])) b->n = 0;
+    if (b->n == 0 || !rows) { ray_release(nv); return NULL; }
     /* The aggregates read only the count of the rows the select keeps.
      * Over a parted table with no where:, the partitions' row counts give
      * it (parted_rows_table), and the select runs over the partitions as
@@ -49042,8 +49126,8 @@ static ray_t* select_plan_scalar_agg_bind(ray_t* dict, ray_t* tbl, unsigned plan
             whole = !select_clause_key(rid, sym_cell_runtime_id(keys, i)) && query_may_run(v, tbl, 0);
         }
         /* an aggregate that reads a free vector: as written */
-        for (int h = 0; where && h < n; h++)
-            if (agg_reads_free_vec(hx[h], tbl, 0)) { ray_release(nv); return NULL; }
+        for (int h = 0; where && h < b->n; h++)
+            if (agg_reads_free_vec(b->hx[h], tbl, 0)) { ray_release(nv); return NULL; }
         /* an output that reads one reads it against the table's rows: the
          * route of a running function, the kept rows' count and then the
          * select over the partitions with its where:, or under a where:
@@ -49081,7 +49165,10 @@ static ray_t* select_plan_scalar_agg_bind(ray_t* dict, ray_t* tbl, unsigned plan
             if (mask && RAY_IS_ERR(mask)) ray_error_free(mask);
             return NULL;
         }
-        int64_t wid = split_hidden_id(work, SPLIT_HIDDEN_HB, CAP);
+        /* past the bound names: split_hidden_id keeps them apart only
+         * while its record has room (scalar_agg_bind_id) */
+        int64_t wid = scalar_agg_bind_id(b, work, SCALAR_AGG_BIND_INLINE);
+        if (wid < 0) { ray_release(work); ray_release(nv); return ray_error("oom", NULL); }
         work = ray_table_add_col(work, wid, mask);   /* consumes work */
         ray_release(mask);
         if (!work || RAY_IS_ERR(work)) { ray_release(nv); return work ? work : ray_error("oom", NULL); }
@@ -49100,8 +49187,8 @@ static ray_t* select_plan_scalar_agg_bind(ray_t* dict, ray_t* tbl, unsigned plan
         }
     }
     /* the aggregates alone: from: and where: read the rows */
-    ray_t* ik = ray_sym_vec_new(RAY_SYM_W64, n + 2);
-    ray_t* iv = ray_list_new(n + 2);
+    ray_t* ik = ray_sym_vec_new(RAY_SYM_W64, b->n + 2);
+    ray_t* iv = ray_list_new(b->n + 2);
     int64_t ni = 0;
     bool good = ik && !RAY_IS_ERR(ik) && iv && !RAY_IS_ERR(iv);
     /* With a where:, the aggregates read only the kept rows' count: they
@@ -49118,7 +49205,7 @@ static ray_t* select_plan_scalar_agg_bind(ray_t* dict, ray_t* tbl, unsigned plan
     if (good) good = split_push(ik, &iv, &ni, rid[0], ksrc ? ksrc : msrc ? msrc : src);
     if (msrc) ray_release(msrc);
     if (good && where) good = split_push(ik, &iv, &ni, rid[1], wsym);
-    for (int h = 0; good && h < n; h++) good = split_push(ik, &iv, &ni, hn[h], hx[h]);
+    for (int h = 0; good && h < b->n; h++) good = split_push(ik, &iv, &ni, b->hn[h], b->hx[h]);
     ray_t* one = NULL;
     if (good) {
         ray_t* inner = ray_dict_new(ik, iv);
@@ -49145,12 +49232,12 @@ static ray_t* select_plan_scalar_agg_bind(ray_t* dict, ray_t* tbl, unsigned plan
         if (wsym) ray_release(wsym);
         return ray_env_scope_limit();
     }
-    for (int h = 0; h < n && !result; h++) {
-        ray_t* col = ray_table_col(one, hn[h]);
+    for (int h = 0; h < b->n && !result; h++) {
+        ray_t* col = ray_table_col(one, b->hn[h]);
         int alloc = 0;
         ray_t* a = col && !RAY_IS_ERR(col) && ray_len(col) > 0 ? collection_elem(col, 0, &alloc) : NULL;
         if (!a || RAY_IS_ERR(a)) { result = a ? a : ray_error("oom", NULL); break; }
-        if (ray_env_set_local(hn[h], a) != RAY_OK) result = ray_error("oom", NULL);
+        if (ray_env_set_local(b->hn[h], a) != RAY_OK) result = ray_error("oom", NULL);
         if (alloc) ray_release(a);
     }
     ray_release(one);
@@ -49183,8 +49270,8 @@ static ray_t* select_plan_scalar_agg_bind(ray_t* dict, ray_t* tbl, unsigned plan
         /* an output reading one of the names held that aggregate */
         const int64_t* pb = g_bound_aggs;
         int pn = g_n_bound_aggs;
-        g_bound_aggs = hn;
-        g_n_bound_aggs = n;
+        g_bound_aggs = b->hn;
+        g_n_bound_aggs = b->n;
         if (ok) result = outer && !RAY_IS_ERR(outer)
                ? ray_select_impl(&outer, 1, plan | SELECT_SCALAR_AGGS_SPLIT) : outer;
         g_bound_aggs = pb;

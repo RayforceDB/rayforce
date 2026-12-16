@@ -2134,7 +2134,10 @@ inside arithmetic or an `if` too, and beside outputs that read the rows
 bound to `2` over three rows, `(* (sum c) 2)` is one row, `12` (`0` over no
 row), as an aggregate of the rows inside arithmetic is; `{a: (sum c) r: (* a
 2)}` is `6` and `12`; `(+ (sum c) n)` adds `6` to each row's `n`, and under
-a `where:` keeping two rows adds `4`. Beside outputs that read the rows, an
+a `where:` keeping two rows adds `4`. For outputs that also read rows,
+each of 65 outputs `(+ (sum c) n)`, or of 33
+outputs `(+ (+ (sum c) (prod c)) n)`, answers as it does alone
+([#2984](https://github.com/RayforceDB/rayforce/issues/2984)). Beside outputs that read the rows, an
 output holding such an aggregate keeps the shape any output holding an
 aggregate has ([#2045](https://github.com/RayforceDB/rayforce/issues/2045)):
 when the evaluator assembles it, a vector as long as the kept rows is its
