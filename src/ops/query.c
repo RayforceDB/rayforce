@@ -46096,10 +46096,19 @@ static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned p
         n_out++;
         if (i > 0 && keyless_reads_dotted_output(v, keys, i, -1, false, 0)) { ok_shape = false; break; }
         if (!is_agg_expr(v)) {
-            /* Only independent scalar arithmetic: (+ (sum x) 0), not
-             * (+ a 1) of a vector, nor a call reading rows outside a reduction. */
-            if (!v || v->type != RAY_LIST || !expr_contains_agg(v) || expr_names_output(v, keys, 0) ||
+            if (!v || v->type != RAY_LIST || !expr_contains_agg(v) ||
                 !split_output_one_value(v, keys, vals, i, tbl, 0)) { ok_shape = false; break; }
+            if (expr_names_output(v, keys, QUERY_NAMES_DEPTH)) {
+                /* (+ (first b) 1) needs b's value, not a hidden (first b)
+                 * over the source. Bind the whole expression once, only
+                 * when all its dependencies are scalar aggregate outputs. */
+                if (!expr_reads_no_column(v, tbl) || agg_arg_prior_output(v, keys, vals, i, tbl, 0) != 1) {
+                    ok_shape = false;
+                    break;
+                }
+                bound[i] = true;
+                continue;
+            }
             /* The inner list takes nd + n_hidden, the outer nd + 1. */
             if (!vector_bind_count_hidden(v, &hidden_cap, (int)(INT32_MAX - nd))) {
                 result = ray_error("oom", NULL);
@@ -46132,7 +46141,7 @@ static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned p
         if (!hnames) { result = ray_error("oom", NULL); goto out; }
         hexprs = (ray_t**)(hnames + hidden_cap);
         for (int64_t i = 0; i < nd; i++) {
-            if (select_clause_key(rid, sym_cell_runtime_id(keys, i)) || is_agg_expr(vs[i])) continue;
+            if (bound[i] || select_clause_key(rid, sym_cell_runtime_id(keys, i)) || is_agg_expr(vs[i])) continue;
             rw[i] = agg_arith_decompose(vs[i], tbl, hexprs, hnames, &n_hidden, hidden_cap, true);
             if (!rw[i] || !expr_reads_no_column(rw[i], tbl)) goto out;
         }
