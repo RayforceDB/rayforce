@@ -712,7 +712,7 @@ cleanup:
 The C builder checks less than Rayfall's constructors. Before a table built in C is queried, saved or shared, the caller must check two things:
 
 - **Column names are distinct and nonempty.** Symbol ID `0` is the empty name: `ray_sym_intern("", 0)` returns `0`. A lookup (`ray_table_get_col`, `ray_table_col`) answers the first column with a given ID, so a repeated name hides the others. No public function checks names. Check them with `ray_table_col_name`, as in the example below.
-- **Every column has the same row count.** `ray_table_validate_rectangular(tbl, context)` checks that each column is list- or vector-like, that the schema and column counts agree, and that the row counts are equal. It does not check names. It borrows `tbl`. A `NULL` answer means the table is well formed. Otherwise the answer is a new owned error whose message begins with `context`; free it with `ray_error_free`.
+- **Every column has the same row count.** `ray_table_validate_rectangular(tbl, context)` checks that each column is list- or vector-like, that the schema and column counts agree, and that the row counts are equal. It does not check names. It borrows `tbl`. A `NULL` answer means the table is well formed. Otherwise the answer is a new owned error whose message begins with `context`; free it with `ray_error_free`. When there is no memory to make that error, the answer is `RAY_OOM_OBJ`, which has no message (`ray_err_msg` answers `NULL`; `ray_err_code` answers `"oom"`).
 
 Rayfall's `table` refuses both cases with a `domain` error. `xcol`, `xcols` and `xkey` refuse a repeated or empty name among the names they are given, also with a `domain` error, but do not compare row counts; see [Tables](../data-types/collections.md#tables).
 
@@ -732,8 +732,11 @@ static int table_names_ok(ray_t* tbl) {
 /* Before the finished table is queried, saved or shared: */
 ray_t* err = ray_table_validate_rectangular(tbl, "build_table");
 if (err) {
-    fprintf(stderr, "%s\n", ray_err_msg(err));
-    ray_error_free(err);
+    /* ray_err_msg is NULL for an error with no message and for RAY_OOM_OBJ;
+     * ray_err_code is never NULL for an error. */
+    const char* msg = ray_err_msg(err);
+    fprintf(stderr, "%s\n", msg ? msg : ray_err_code(err));
+    ray_error_free(err);  /* msg points into err: use it before this */
 } else if (!table_names_ok(tbl)) {
     /* rebuild the table with distinct, nonempty names */
 }
