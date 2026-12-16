@@ -7711,6 +7711,104 @@ static test_result_t test_ipc_rxtime_ring_wrap(void) {
     PASS();
 }
 
+/* #1962: a reused slot keeps nothing of a failed request.  A refused
+ * request (its error returned, and one whose code an async hook dropped)
+ * takes a slot; once the ring wraps, a request that succeeds takes the same
+ * slot and its row reads ok, with its own query text and row count.  The
+ * reverse, a failure taking a success's slot, still reads the failure.  A
+ * read past the last row is empty and keeps the nine columns, seq first. */
+static void qlr_log(const char* q, ray_t* result, const char* dropped) {
+    ray_qlog_ctx_t qc;
+    ray_qlog_begin(&qc);
+    ray_qlog_end(&qc, q, strlen(q), result, dropped);
+}
+
+/* the kept row with this seq: its status, query and result-rows */
+static bool qlr_row(ray_t* tbl, int64_t seq, const char** status, size_t* status_len,
+                    const char** query, size_t* query_len, int64_t* rows) {
+    if (!tbl || RAY_IS_ERR(tbl) || ray_table_ncols(tbl) != 9) return false;
+    int64_t* seqs = (int64_t*)ray_data(ray_table_get_col_idx(tbl, 0));
+    for (int64_t i = 0; i < ray_table_nrows(tbl); i++) {
+        if (seqs[i] != seq) continue;
+        ray_t* st = ray_sym_str(((int64_t*)ray_data(ray_table_get_col_idx(tbl, 7)))[i]);
+        if (!st) return false;
+        *status = ray_str_ptr(st);
+        *status_len = ray_str_len(st);
+        *query = ray_str_vec_get(ray_table_get_col_idx(tbl, 8), i, query_len);
+        *rows = ((int64_t*)ray_data(ray_table_get_col_idx(tbl, 3)))[i];
+        return *query != NULL;
+    }
+    return false;
+}
+
+#define QLR_IS(p, n, lit) ((n) == strlen(lit) && memcmp((p), (lit), (n)) == 0)
+
+static test_result_t test_ipc_qlog_reuse_after_failure(void) {
+    ray_qlog_reset();
+    ray_qlog_set_enabled(true);
+    /* seq 1: a refusal returned as an error, with a long query text */
+    ray_t* refused = ray_error("access", "set names a binding");
+    qlr_log("(set some-long-binding-name (til 1000))", refused, NULL);
+    ray_error_free(refused);
+    /* seq 2: an async hook's refusal, its code dropped */
+    qlr_log("(set y 2)", RAY_NULL_OBJ, "access");
+    /* seq 3: a success, later taken over by a failure */
+    ray_t* seven = ray_i64(7);
+    qlr_log("(til 7)", seven, NULL);
+    ray_release(seven);
+    /* the failed rows read as failures before the wrap */
+    ray_t* pre = ray_qlog_table(1);
+    const char *st = NULL, *qt = NULL;
+    size_t sn = 0, qn = 0;
+    int64_t rows = -1;
+    bool pre1 = qlr_row(pre, 1, &st, &sn, &qt, &qn, &rows) && QLR_IS(st, sn, "access") && rows == 0;
+    bool pre2 = qlr_row(pre, 2, &st, &sn, &qt, &qn, &rows) && QLR_IS(st, sn, "access");
+    if (pre && !RAY_IS_ERR(pre)) ray_release(pre); else drop(pre);
+    for (uint32_t i = 0; i < RAY_QLOG_CAP - 3; i++) qlr_log("q", RAY_NULL_OBJ, NULL);   /* seq 4 .. CAP */
+    /* seq CAP+1 and CAP+2 take seq 1's and seq 2's slots and succeed */
+    ray_t* atom = ray_i64(3);
+    qlr_log("(+ 1 2)", atom, NULL);
+    ray_release(atom);
+    ray_t* three = ray_vec_new(RAY_I64, 3);
+    for (int64_t i = 0; three && !RAY_IS_ERR(three) && i < 3; i++) ((int64_t*)ray_data(three))[i] = i;
+    if (three && !RAY_IS_ERR(three)) three->len = 3;
+    qlr_log("ok", three, NULL);
+    if (three && !RAY_IS_ERR(three)) ray_release(three); else drop(three);
+    /* seq CAP+3 takes seq 3's slot and fails */
+    ray_t* typed = ray_error("type", NULL);
+    qlr_log("(+ 1 'a)", typed, NULL);
+    ray_error_free(typed);
+    const int64_t cap = (int64_t)RAY_QLOG_CAP;
+    ray_t* t = ray_qlog_table(1);
+    bool kept = t && !RAY_IS_ERR(t) && ray_table_nrows(t) == cap &&
+                ((int64_t*)ray_data(ray_table_get_col_idx(t, 0)))[0] == 4;
+    bool ok1 = qlr_row(t, cap + 1, &st, &sn, &qt, &qn, &rows) &&
+               QLR_IS(st, sn, "ok") && QLR_IS(qt, qn, "(+ 1 2)") && rows == 1;
+    bool ok2 = qlr_row(t, cap + 2, &st, &sn, &qt, &qn, &rows) &&
+               QLR_IS(st, sn, "ok") && QLR_IS(qt, qn, "ok") && rows == 3;
+    bool err3 = qlr_row(t, cap + 3, &st, &sn, &qt, &qn, &rows) &&
+                QLR_IS(st, sn, "type") && QLR_IS(qt, qn, "(+ 1 'a)") && rows == 0;
+    /* past the last row: no rows, the same nine columns, seq first */
+    ray_t* e = ray_qlog_table(cap + 4);
+    static const char* names[] = { "seq", "time", "duration-ms", "result-rows", "memory-kib",
+                                   "workers", "parallelism", "status", "query" };
+    bool empty = e && !RAY_IS_ERR(e) && ray_table_nrows(e) == 0 && ray_table_ncols(e) == 9 &&
+                 ray_table_get_col_idx(e, 0)->type == RAY_I64;
+    for (int i = 0; empty && i < 9; i++)
+        empty = ray_table_col_name(e, i) == ray_sym_intern(names[i], strlen(names[i]));
+    if (t && !RAY_IS_ERR(t)) ray_release(t); else drop(t);
+    if (e && !RAY_IS_ERR(e)) ray_release(e); else drop(e);
+    ray_qlog_reset();
+    TEST_ASSERT(pre1, "a returned refusal is logged as access, no rows");
+    TEST_ASSERT(pre2, "a dropped refusal is logged as access");
+    TEST_ASSERT(kept, "the ring wrapped: the oldest kept row is seq 4");
+    TEST_ASSERT(ok1, "a success in a refused row's slot reads ok, with its own query and rows");
+    TEST_ASSERT(ok2, "a success in a dropped refusal's slot reads ok, with its own query and rows");
+    TEST_ASSERT(err3, "a failure in a success's slot reads its own kind, no rows");
+    TEST_ASSERT(empty, "an empty read keeps the nine columns, seq first");
+    PASS();
+}
+
 const test_entry_t ipc_entries[] = {
     { "ipc/turns",                       test_ipc_turns,                          ipc_setup, ipc_teardown },
     { "ipc/callbacks_close_open",        test_ipc_callbacks_close_open,           ipc_setup, ipc_teardown },
@@ -7885,6 +7983,7 @@ const test_entry_t ipc_entries[] = {
     { "ipc/rxtime/log_disabled",           test_ipc_rxtime_log_disabled,            ipc_setup, ipc_teardown },
     { "ipc/rxtime/off_fallback",           test_ipc_rxtime_off_fallback,            ipc_setup, ipc_teardown },
     { "ipc/rxtime/ring_wrap",              test_ipc_rxtime_ring_wrap,               ipc_setup, ipc_teardown },
+    { "ipc/qlog/reuse_after_failure",      test_ipc_qlog_reuse_after_failure,       ipc_setup, ipc_teardown },
 
     { NULL, NULL, NULL, NULL },
 };
