@@ -1112,6 +1112,26 @@ ray_err_t ray_splay_fresh_path_over(ray_t* tbl, const char* dir, ray_compress_t 
     return RAY_OK;
 }
 
+int64_t ray_splay_read_path_over(ray_t* tbl, const char* dir) {
+    size_t need = 9;   /* /.current, longer than /.d */
+    int64_t nc = tbl && !RAY_IS_ERR(tbl) && tbl->type == RAY_TABLE ? ray_table_ncols(tbl) : 0;
+    for (int64_t c = 0; c < nc; c++) {
+        ray_t* na = ray_sym_str(ray_table_col_name(tbl, c));
+        if (!na) continue;
+        size_t len = ray_str_len(na);
+        ray_t* slot = splay_slot(tbl, c);
+        /* the sidecar is read only while <column path>.link and its NUL
+         * leave a byte of the 1024-byte buffer free (store/col.c), and
+         * otherwise silently not: the column would load without its link */
+        size_t n = slot && !RAY_IS_ERR(slot) && (slot->type == RAY_I32 || slot->type == RAY_I64) &&
+                   (slot->attrs & RAY_ATTR_HAS_LINK) ? len + 7 : len + 1;
+        if (n > need) need = n;
+    }
+    size_t len = dir ? strlen(dir) : 0;
+    while (len > 1 && dir[len - 1] == '/') len--;
+    return (int64_t)(len + need) + (dir ? splay_path_extra(dir) : 0) - SPLAY_PATH_MAX;
+}
+
 /* write: the held lock's state (mode, current generation; receives the
  * resolved generations), or NULL for a private directory. */
 static ray_err_t splay_write_table_cols(ray_t* tbl, ray_t* gen_src, const char* dir,
@@ -1550,6 +1570,15 @@ ray_err_t ray_splay_write_finish(ray_splay_write_t* write, ray_err_t result,
         !splay_generation_is_current(write)) {
         splay_remove_tree_best_effort(write->dir);
     }
+    /* A .generations this write made (the table had none: its first
+     * generation) and did not publish into goes again, while empty: a write
+     * refused after begin (a column's path too long, say) leaves the table's
+     * directory as it found it. */
+    if (result != RAY_OK && write->made_generations && !splay_generation_is_current(write)) {
+        char gens[1100];
+        int n = snprintf(gens, sizeof(gens), "%s/.generations", write->root);
+        if (n > 0 && (size_t)n < sizeof(gens)) (void)rmdir(gens);
+    }
     /* The lock holder clears what it produced in the table directory;
      * without the lock only the empty directories begin created go.  The
      * schema check is repeated here, under the lock: `created` was recorded
@@ -1700,8 +1729,13 @@ ray_err_t ray_splay_write_begin(const char* dir, ray_splay_write_t* write) {
     n = snprintf(path, sizeof(path), "%s/.generations", write->root);
     if (n < 0 || (size_t)n >= sizeof(path))
         return ray_splay_write_finish(write, RAY_ERR_RANGE, false);
-    err = ray_mkdir_p(path);
-    if (err != RAY_OK) return ray_splay_write_finish(write, err, false);
+    {
+        struct stat gst;
+        bool absent = stat(path, &gst) != 0 && errno == ENOENT;
+        err = ray_mkdir_p(path);
+        if (err != RAY_OK) return ray_splay_write_finish(write, err, false);
+        write->made_generations = absent;
+    }
 
     for (;;) {
         unsigned long seq = atomic_fetch_add(&splay_generation_seq, 1);

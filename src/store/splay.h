@@ -46,6 +46,7 @@ typedef struct {
     char created[1024];     /* shallowest directory of root begin created */
     char dir[1024];
     char generation[256];
+    bool made_generations;  /* begin made the .generations directory: a failure removes it while empty */
     ray_compress_t mode;    /* the call's tri-state compress option */
     char cur[1024];         /* destination's current generation dir, "" when none (under the lock) */
     ray_err_t cur_err;      /* resolving cur failed: only an inheriting column fails on it */
@@ -104,6 +105,13 @@ bool ray_splay_path_over(int* which, int64_t* over);
  * path fits.  RAY_OK, or the error resolving a column's generation. */
 ray_err_t ray_splay_fresh_path_over(ray_t* tbl, const char* dir, ray_compress_t mode,
                                     bool sym_col, int64_t* over);
+/* By how many bytes the longest path a reader of tbl, published at dir as a
+ * first save writes it (no generation: its files are in dir itself), opens
+ * would pass the store's 1023-byte limit: its /.current (looked up first),
+ * /.d, each column's /<column> and a linked column's /<column>.link (as
+ * store/col.c reads it).  A table published by a rename (its files written
+ * under a shorter name) is readable only where this is <= 0. */
+int64_t ray_splay_read_path_over(ray_t* tbl, const char* dir);
 /* Does tbl hold SYM data a shared symfile encodes? */
 bool ray_splay_has_sym_cols(ray_t* tbl);
 

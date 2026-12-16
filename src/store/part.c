@@ -2028,6 +2028,24 @@ static ray_err_t pa_stage_fits(ray_t* tbl, const char* stage, const char* sub,
     return e;
 }
 
+/* Is tbl, published by a rename at <root>/<part>/<name>, readable there:
+ * does that directory with the longest name a reader opens in it fit (see
+ * ray_splay_read_path_over)?  The table is written under a staging
+ * directory, whose length is checked by pa_stage_fits, and renamed: the
+ * final name can be the longer one (a long partition key), and a table
+ * published where its /.current does not fit is never read again. */
+static bool pa_read_fits(ray_t* tbl, const char* root, const char* part, const char* name) {
+    char dir[PA_PATH_CAP];
+    return pa_path(dir, "%s/%s/%s", root, part, name) && ray_splay_read_path_over(tbl, dir) <= 0;
+}
+
+static ray_t* pa_read_too_long(const char* part, const char* name) {
+    /* the cause first: a long partition name is cut at the message's end */
+    return ray_error("domain", ".db.parted.append: with the files a reader opens in it, longer than %d "
+                     "bytes (shorten the root, the key or the table names): table %s in partition %s",
+                     PA_PATH_CAP - 1, EPATH(name), part);
+}
+
 /* An append's look at table `tname` in partition `part` (see
  * strict_table_entry): RAY_OK with *has, false only where nothing is there,
  * or a directory with neither a manifest nor a schema.  A table that is there
@@ -2118,6 +2136,15 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
     char sym_path[PA_PATH_CAP];
     if (!pa_path(sym_path, "%s/.sym", root))
         return ray_error("domain", ".db.parted.append: the root path is too long");
+    /* ... and read there: unless they grow a table already there, the rows
+     * are published as a table at that path, which must take the files a
+     * reader opens in it (/.current, /.d, each column).  Checked for every
+     * batch: a table already there was written with longer names than these
+     * (/.write.lock, each column's .tmp), so it is never refused by this.
+     * Checked again with the partition's own spelling once the partitions
+     * are read. */
+    if (!pa_read_fits(rows, root, name, table_name))
+        return pa_read_too_long(name, table_name);
 
     /* The root's virtual key column is named by the key's type (a date root
      * mounts it as `date`, any other as `part`), the type the root must have:
@@ -2412,6 +2439,28 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
             goto done;
         }
         snprintf(esub, sizeof(esub), "/e%lld", (long long)elast);
+    }
+
+    /* Every table this call publishes by a rename is read at its final
+     * path: the rows, a new partition's empty copies of the other tables,
+     * and the empty copies of a table new to the root in the earlier
+     * partitions.  Each such path, with the files a reader opens in it, is
+     * checked here, before anything is staged or renamed. */
+    if (!pa_read_fits(ordered, root, target, table_name)) {
+        err = pa_read_too_long(target, table_name);
+        goto done;
+    }
+    for (int64_t i = 0; cmp > 0 && i < nothers; i++)
+        if (oempty[i] && !pa_read_fits(oempty[i], root, name, others[i])) {
+            err = pa_read_too_long(name, others[i]);
+            goto done;
+        }
+    for (int64_t p = 0; newempty && p < np; p++) {
+        if (cmp == 0 && p == np - 1) break;      /* the rows go there */
+        if (!pa_read_fits(newempty, root, parts[p], table_name)) {
+            err = pa_read_too_long(parts[p], table_name);
+            goto done;
+        }
     }
 
     /* Everything else is built in a dot directory of the root, which no
