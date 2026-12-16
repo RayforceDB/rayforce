@@ -190,7 +190,10 @@ struct ray_selector {
      * upgrade_send and ray_ipc_try_send_frame. */
     bool             tx_cut;
     bool             peer_gone;        /* a write on its socket found the peer gone: the loop gets the hangup */
-    bool             by_us;            /* closed by this side's own choice, not over what the peer did */
+    /* Closed by ray_ipc_close or ray_poll_empty.  Every other close leaves it
+     * false: the peer's doing, and local failures (a sync deadline, a refused
+     * cancel, a failed write, a malformed frame) alike. */
+    bool             by_us;
     bool             rx_cut;           /* its last turn ended before its input did */
     uint64_t         round;            /* poll->round when it was registered */
     uint64_t         serial;           /* this selector's alone, 1.. : its id and its memory are used again */
