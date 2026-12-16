@@ -3743,21 +3743,36 @@ static test_result_t test_ipc_send_deadline_expires(void) {
 
 /* The deadline covers the write too: a peer that never reads fills the
  * socket buffers, and the send must not block past its deadline there.
- * Results are captured, the peer is joined, and only then asserted on. */
-static test_result_t test_ipc_send_deadline_covers_write(void) {
+ * Results are captured, the peer is joined, and only then asserted on.
+ *
+ * fail_alloc (DEBUG only) makes the 64 MB allocation fail.  ray_vec_new then
+ * returns an owned error object: it is released once with ray_error_free,
+ * a payload once with ray_release, and the heap is back where it was. */
+static test_result_t send_deadline_covers_write(bool fail_alloc) {
     silent_peer_t peer;
     TEST_ASSERT_EQ_I(silent_peer_start(&peer, false), 0);
 
     int64_t h = ray_ipc_connect("127.0.0.1", peer.port, NULL, NULL, 2000);
     uint64_t serial = h >= 0 ? ray_ipc_handle_serial(h) : 0;
     bool built = false, first_err = false, later_err = false;
-    ray_err_t code = RAY_OK;
+    ray_err_t code = RAY_OK, alloc_code = RAY_OK;
     int64_t took = -1;
 
     /* 64 MB: far past loopback socket buffering. */
     int64_t n = 8 * 1024 * 1024;
+    ray_mem_stats_t ms;
+    ray_mem_stats(&ms);
+    size_t heap_before = ms.bytes_allocated;
+#ifdef DEBUG
+    if (fail_alloc) ray_alloc_fail_set_for_test(1, 1);   /* the next one: the payload's */
+#endif
     ray_t* big = h >= 0 ? ray_vec_new(RAY_I64, n) : NULL;
-    if (big && !RAY_IS_ERR(big)) {
+#ifdef DEBUG
+    if (fail_alloc) ray_alloc_fail_set_for_test(0, 0);
+#endif
+    if (big && RAY_IS_ERR(big)) {
+        alloc_code = ray_err_from_obj(big);
+    } else if (big) {
         built = true;
         big->len = n;
         memset(ray_data(big), 0x5a, (size_t)n * sizeof(int64_t));
@@ -3776,12 +3791,23 @@ static test_result_t test_ipc_send_deadline_covers_write(void) {
         if (later_err) ray_error_free(r); else if (r) ray_release(r);
         ray_release(msg);
     }
-    if (big && !RAY_IS_ERR(big)) ray_release(big);
+    /* Owned exactly once: an error object by ray_error_free (a no-op on the
+     * OOM sentinel), a payload by ray_release. */
+    if (big) { if (RAY_IS_ERR(big)) ray_error_free(big); else ray_release(big); }
+    ray_mem_stats(&ms);
+    size_t heap_after = ms.bytes_allocated;
 
     silent_peer_stop(&peer, h, serial);
     int saw_eof = atomic_load_explicit(&peer.saw_eof, memory_order_acquire);
 
     TEST_ASSERT((h) >= (0), "connect");
+    if (fail_alloc) {
+        TEST_ASSERT_EQ_I(alloc_code, RAY_ERR_OOM);
+        TEST_ASSERT_FMT(heap_after == heap_before, "error object leaked: heap %zu, then %zu",
+                        heap_before, heap_after);
+        TEST_ASSERT_EQ_I(saw_eof, 1);
+        PASS();
+    }
     TEST_ASSERT(built, "allocate the 64 MB payload");
     TEST_ASSERT_TRUE(first_err);
     TEST_ASSERT_EQ_I(code, RAY_ERR_IO);
@@ -3790,6 +3816,17 @@ static test_result_t test_ipc_send_deadline_covers_write(void) {
     TEST_ASSERT_EQ_I(saw_eof, 1);
     PASS();
 }
+
+static test_result_t test_ipc_send_deadline_covers_write(void) {
+    return send_deadline_covers_write(false);
+}
+
+#ifdef DEBUG
+/* covers_write with its 64 MB allocation failing: the negative path. */
+static test_result_t test_ipc_send_deadline_covers_write_alloc_fail(void) {
+    return send_deadline_covers_write(true);
+}
+#endif
 
 /* A peer that completes the handshake and records the bytes it is sent until
  * the client closes, so a test can read the client's frame as it left. */
@@ -3922,7 +3959,7 @@ static int script_peer_add(script_peer_t* p, uint8_t msgtype, ray_t* obj) {
     return 0;
 }
 
-/* A reply already received wins over the deadline (#2334, review 785).
+/* A reply already received wins over the deadline (#2334).
  * The peer answers a sync send with timeout 200 ms by first posting the
  * client a message whose evaluation takes 1000 ms, then the reply 42.  The
  * client evaluates the post while it waits (nothing preempts it), so the
@@ -3943,7 +3980,13 @@ static test_result_t test_ipc_send_deadline_reply_after_long_dispatch(void) {
     peer->lfd = ray_sock_listen(0);
     if (peer->lfd == RAY_INVALID_SOCK) { free(peer); FAIL("listen"); }
     peer->port = ray_test_listen_port(peer->lfd);
-    ray_thread_create(&peer->tid, script_peer_thread, peer);
+    /* Checked before any hook is installed or any join: without the peer
+     * thread there is nothing to join, and nothing to wake either. */
+    if (ray_thread_create(&peer->tid, script_peer_thread, peer) != RAY_OK) {
+        ray_sock_close(peer->lfd);
+        free(peer);
+        FAIL("peer thread");
+    }
 
     ray_t* r = ray_eval_str(
         "(do (set _dl_post_ran 0) (set _dl_fired 0)"
@@ -8084,6 +8127,9 @@ const test_entry_t ipc_entries[] = {
 #ifndef RAY_OS_WINDOWS
     { "ipc/send_deadline/expires",         test_ipc_send_deadline_expires,          ipc_setup, ipc_teardown },
     { "ipc/send_deadline/covers_write",    test_ipc_send_deadline_covers_write,     ipc_setup, ipc_teardown },
+#ifdef DEBUG
+    { "ipc/send_deadline/covers_write_alloc_fail", test_ipc_send_deadline_covers_write_alloc_fail, ipc_setup, ipc_teardown },
+#endif
     { "ipc/send_deadline/reply_after_long_dispatch", test_ipc_send_deadline_reply_after_long_dispatch, ipc_setup, ipc_teardown },
     { "ipc/error_list_own_messages",       test_ipc_error_list_own_messages,        ipc_setup, ipc_teardown },
 #endif
