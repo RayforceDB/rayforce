@@ -2023,10 +2023,15 @@ ray_t* ray_ipc_defer(int64_t timeout_ms)
     ray_selector_t* sel = ray_poll_still(s->poll, s->id, s->serial);
     ray_ipc_conn_data_t* cd = sel ? (ray_ipc_conn_data_t*)sel->data : NULL;
     if (!cd) return ray_error("io", ".ipc.defer: the connection is closed");
-    if (cd->defer)   /* reads are paused while one is outstanding, and a sync send on
-                      * the handle is refused once it is (sync_send_wait); only a
-                      * request read and deferred by a callback wait made *before*
-                      * this hook's own `.ipc.defer` gets here */
+    if (cd->defer)   /* Nested case: a callback wait made before this hook's own
+                      * `.ipc.defer` read a pipelined request, and that request's hook
+                      * deferred it.  Its reads pause when that hook returns, so the
+                      * callback's response is never read: the wait times out (or is
+                      * interrupted) and closes the connection, and the record goes
+                      * with it.  Observed: this hook's `.ipc.defer` then fails at the
+                      * connection check above, "connection is closed".  This check is
+                      * the backstop for a connection that is still open with a
+                      * deferral outstanding. */
         return ray_error("domain", ".ipc.defer: a deferred request is already outstanding on this connection");
 
     ipc_defer_t* d = (ipc_defer_t*)ray_sys_alloc(sizeof(*d));
