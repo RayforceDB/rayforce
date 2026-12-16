@@ -53,6 +53,10 @@
 #include <inttypes.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <limits.h>
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
 /* Validate YYYY.MM.DD format: exactly 10 chars, dots at pos 4/7, and a real
  * calendar date.  A blanket day 01-31 check let calendar-impossible names like
@@ -821,23 +825,27 @@ void ray_parted_cache_clear(void) {
 }
 
 /* Does the .d schema of `dir` name column `name`?  Read only after a
- * column file the loaded schema left out was found in `dir`. */
-static bool part_schema_names(const char* dir, const char* name, size_t len) {
-    char path[1100];
+ * column file the loaded schema left out was found in `dir`.  1: it names
+ * it; 0: it does not; -1: that cannot be told (the .d path does not fit the
+ * platform's PATH_MAX, or the .d cannot be read as a name list). */
+static int part_schema_names(const char* dir, const char* name, size_t len) {
+    char path[PATH_MAX];
     int n = snprintf(path, sizeof(path), "%s/.d", dir);
-    if (n < 0 || (size_t)n >= sizeof(path)) return false;
+    if (n < 0 || (size_t)n >= sizeof(path)) return -1;
     ray_t* schema = ray_col_load(path);
     if (!schema || RAY_IS_ERR(schema)) {
         if (schema) ray_error_free(schema);
-        return false;
+        return -1;
     }
-    bool named = false;
-    if (schema->type == RAY_STR)
+    int named = -1;
+    if (schema->type == RAY_STR) {
+        named = 0;
         for (int64_t c = 0; !named && c < schema->len; c++) {
             size_t l = 0;
             const char* s = ray_str_vec_get(schema, c, &l);
             named = s && l == len && memcmp(s, name, len) == 0;
         }
+    }
     ray_release(schema);
     return named;
 }
@@ -847,31 +855,59 @@ static bool part_schema_names(const char* dir, const char* name, size_t len) {
  * That is a table written with fewer columns, whose directory holds none of
  * those columns, or a schema that lost columns the directory still holds (a
  * .d replaced by a narrower one: its rows would vanish from the mount).  The
- * second is refused as corrupt.  Only the missing columns' own names are
- * looked up, in the directory the loader resolves (the generation .current
- * names, or the table directory): column names never start with '.', so
- * locks, schemas, symfiles and generations never match, and a directory
- * is not a column file.  A file is confirmed against that directory's .d
- * before the refusal, so a generation published between the load and this
- * check (its .d names the column) is not taken for corruption.  A name that
- * is absent (ENOENT, ENOTDIR, a dangling link) is a column not written; any
- * other stat failure (a link loop, EIO) is an io error, since whether rows
- * were lost cannot be told.  Nothing is written.  NULL: consistent. */
+ * second is refused as corrupt.  Nothing is written.  NULL: consistent.
+ *
+ * `first` is the reference: each partition is checked against its columns,
+ * not against the others.  So a root whose partitions were all narrowed the
+ * same way (every .d naming the same columns, every directory still holding
+ * the rest) is not detected; only a partition that lacks columns the first
+ * one has is examined.
+ *
+ * Only the missing columns' own names are looked up, in the directory the
+ * loader resolves (the generation .current names, or the table directory):
+ * column names never start with '.', so locks, schemas, symfiles and
+ * generations never match, and a directory is not a column file.  A file is
+ * confirmed against that directory's .d before the refusal, so a generation
+ * published between the load and this check (its .d names the column) is not
+ * taken for corruption.
+ *
+ * Absence and uncheckability are kept apart, and neither is inferred from a
+ * failed step.  Each path is built in full, in a buffer PATH_MAX bytes long,
+ * the platform's own limit: a path that does not fit, a resolved directory
+ * that cannot be resolved, a column name that cannot be read, a .d that cannot
+ * be read, and any stat failure other than ENOENT/ENOTDIR (a link loop, EIO,
+ * EACCES) are io errors, because whether rows were lost cannot be told.  A name
+ * that is absent (ENOENT, ENOTDIR, a dangling link) is a column not written.  A
+ * file that is there, regular, and not named by the .d, is the product's own
+ * refusal: corrupt, however long its path is. */
 static ray_t* part_ragged_check(const char* db_root, const char* part_dir,
                                 const char* table_name, const char* path,
                                 ray_t* first, const char* first_dir,
                                 int64_t have, int64_t want) {
     char dir[1024];
     if (ray_splay_resolve_dir(path, dir, sizeof(dir)) != RAY_OK)
-        return NULL;   /* the loader already read it; a later mount reports it */
+        return ray_error("io",
+            "parted %s: partition %s/%s lacks columns of %s, and its selected "
+            "generation cannot be resolved to check them",
+            db_root, part_dir, table_name, first_dir);
     for (int64_t c = have; c < want; c++) {
         ray_t* na = ray_sym_str(ray_table_col_name(first, c));
-        if (!na) continue;
+        if (!na)
+            return ray_error("io",
+                "parted %s: partition %s/%s lacks column %lld of %s, whose "
+                "name cannot be read",
+                db_root, part_dir, table_name, (long long)c, first_dir);
         const char* name = ray_str_ptr(na);
         size_t len = ray_str_len(na);
-        char file[1100];
+        char file[PATH_MAX];
         int n = snprintf(file, sizeof(file), "%s/%.*s", dir, (int)len, name);
-        if (n < 0 || (size_t)n >= sizeof(file)) continue;
+        if (n < 0 || (size_t)n >= sizeof(file))
+            return ray_error("io",
+                "parted %s: partition %s/%s lacks column %lld ('%.*s') of %s, "
+                "and its file path is longer than the platform allows (%d "
+                "bytes): cannot be examined",
+                db_root, part_dir, table_name, (long long)c, (int)len, name,
+                first_dir, (int)sizeof(file));
         struct stat st;
         if (stat(file, &st) != 0) {
             /* Absent (a dangling link too): the column was not written. */
@@ -884,7 +920,15 @@ static ray_t* part_ragged_check(const char* db_root, const char* part_dir,
                 first_dir, strerror(errno));
         }
         if (!S_ISREG(st.st_mode)) continue;
-        if (part_schema_names(dir, name, len)) continue;
+        int named = part_schema_names(dir, name, len);
+        if (named < 0)
+            return ray_error("io",
+                "parted %s: partition %s/%s lacks column %lld ('%.*s') of %s, "
+                "and its .d cannot be read to tell whether the file there is "
+                "a column: cannot be examined",
+                db_root, part_dir, table_name, (long long)c, (int)len, name,
+                first_dir);
+        if (named) continue;
         return ray_error("corrupt",
             "parted %s: partition %s/%s has %lld columns, but holds the file of "
             "column %lld ('%.*s') of %s, which its .d schema does not name",
@@ -1073,11 +1117,16 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
          * at. */
         if (ncols_p < ncols) {
             int pn = snprintf(path, sizeof(path), "%s/%s/%s", db_root, part_dirs[p], table_name);
-            if (pn > 0 && (size_t)pn < sizeof(path)) {
-                part_err = part_ragged_check(db_root, part_dirs[p], table_name, path,
-                                             part_tables[0], part_dirs[0], ncols_p, ncols);
-                if (part_err) goto fail_tables;
+            if (pn < 0 || (size_t)pn >= sizeof(path)) {
+                /* Unreachable after the load loop built the same path; a
+                 * failure is an error, never a skipped check. */
+                part_err = ray_error("range", "parted %s: partition path %s/%s too long",
+                                     db_root, part_dirs[p], table_name);
+                goto fail_tables;
             }
+            part_err = part_ragged_check(db_root, part_dirs[p], table_name, path,
+                                         part_tables[0], part_dirs[0], ncols_p, ncols);
+            if (part_err) goto fail_tables;
         }
     }
 
