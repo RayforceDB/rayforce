@@ -118,11 +118,11 @@ A root whose `.sym` was replaced at the same path (another file there, as when a
 
 Each thread caches at most 1024 partition tables, evicting the least recently mounted entries first. GC (including `(.sys.gc)`), symbol-domain opens and the next mount release cached tables whose columns have no remaining users. Dropping a view and running GC therefore releases its mappings and copied LIST payloads, even if the database directory was deleted. Thread heap teardown and runtime shutdown clear the cache.
 
-Returns a single logical table assembled from every partition directory under `db_root/tbl_name/`. The result carries a virtual `MAPCOMMON` partition column derived from directory names, and every data column is a `RAY_PARTED_*` view over the segment files. Supported `select` shapes can prune partitions using literal bounds on the virtual column or on a date part of it (`(== (yyyy date) 2024)`), and on a data column whose partitions carry statistics (see below); see [Partition Pruning](../storage/index.md#partition-pruning) for admission limits and conservative declines.
+Returns a single logical table assembled from the table directories at `db_root/<partition>/tbl_name/`. The result carries a virtual `MAPCOMMON` partition column derived from directory names, and every data column is a `RAY_PARTED_*` view over the segment files. Supported `select` shapes can prune partitions using literal bounds on the virtual column or on a date part of it (`(== (yyyy date) 2024)`), and on a data column whose partitions carry statistics (see below); see [Partition Pruning](../storage/index.md#partition-pruning) for admission limits and conservative declines.
 
 The directory names decide the key type and the partition order. `YYYY.MM.DD` names give a `date` column; `YYYY.MM.DD.HH.MM.SS` names (a real calendar date and a time of day, seconds precision, a year whose nanoseconds fit `int64` — about 1708 to 2292) give a `timestamp` `part` column, in chronological order; digit-only names give an `int64` `part` column and are ordered by value, so `1`, `2`, `10` load as `[1 2 10]` with no zero-padding; any other digit/dot names give a `sym` `part` column in name order. A set that mixes these forms, or holds an impossible date, time or year, is a `sym` set. A digit-only name that does not fit `int64` is rejected as `corrupt`, and the message names the directory.
 
-A partition may have fewer columns than the first one: the missing ones read as nulls. If such a partition's directory still holds the file of a column its `.d` does not name, its `.d` lost columns, and the mount is refused as `corrupt` without changing anything on disk. The first partition is the reference for this check, so a root whose partitions were all narrowed the same way is not detected. See [Partitions without a column](../storage/index.md#partitions-without-a-column-ragged-tables).
+The first partition in that order defines the schema and must have at least one column. Later partitions may contain a shorter prefix with matching names and types in the same order. In table queries, missing trailing columns read as nulls (`false` for `BOOL`, `0` for `U8`). See [Partitions without a column](../storage/index.md#partitions-without-a-column-ragged-tables).
 
 !!! note "Compatibility"
     `YYYY.MM.DD.HH.MM.SS` names used to load as a `sym` `part` column; they now load as `timestamp`. Mixed sets are unchanged.
@@ -143,6 +143,25 @@ A partition may have fewer columns than the first one: the missing ones read as 
 ```
 
 Errors: `domain` (arity != 2, `tbl_name` invalid, or the root empty or over 1023 bytes), `type` (root not a string or name not a sym), `name` (sym ID unknown).
+
+### Recovering from a stale `.d`
+
+Suppose the second partition above lists only `sym` and `price` in its `.d`. Check the directory selected by `2024.01.16/trades/.current`, or `2024.01.16/trades/` itself if there is no `.current`. Only the schema and files in that directory count.
+
+- If `qty` is absent, the shorter prefix is valid and the January 16 row reads with a null quantity.
+- If a regular file named `qty` is present but that directory's `.d` omits it, `.db.parted.get` refuses the entire mount with `corrupt`. The error identifies the partition and column. The reader leaves the files unchanged.
+- If the reader cannot examine the path, for example because of a symbolic link loop, the check returns `io`. A dangling link counts as absent.
+
+This check looks only for trailing columns known from the first partition. It cannot detect the same narrowing across all partitions. A successful mount alone cannot confirm that the schema is complete.
+
+Leave the live root intact. Do not delete the unlisted file or edit the live schema. Restore a known-good backup of the entire root to a separate directory, keeping the shared `.sym`, generation pointers, schemas and column files together. Open the restored copy in a fresh process and compare the columns, row counts and values by partition with trusted records. For the original two-day example restored to `./restored-db`, expect three rows and a January 16 quantity of 75.
+
+```lisp
+(set restored (.db.parted.get "./restored-db" 'trades))
+(cols restored)  ;; date sym price qty
+(count restored) ;; 3
+(select {from: restored where: (== date 2024.01.16)})
+```
 
 ### Pruning by partition statistics
 
