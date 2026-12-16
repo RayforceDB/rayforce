@@ -43,5 +43,32 @@ c -- 1
 (at (select {r: (if (> (count n) 2) 1 (reverse n)) from: T}) 'r) -- [1 1 1]
 (at (update {r: (+ n (if (> (count n) 1) (reverse n) 0)) from: T}) 'r) -- [4 4 4]
 
+;; an `if` nested in a condition: the walk keeps its depth through it
+;; and reads the inner condition's head as the outer's (audit 715): a verb
+;; below the head is the whole column's, as in the direct call
+(+ (at T 'n) (if (if (> (reverse (at T 'n)) 2) true false) 1 0)) -- [2 2 3]
+(at (select {r: (+ n (if (if (> (reverse n) 2) true false) 1 0)) from: T}) 'r) -- [2 2 3]
+(at (update {r: (+ n (if (if (> (reverse n) 2) true false) 1 0)) from: T}) 'r) -- [2 2 3]
+(at (select {r: (+ n (if (if (if (if (if (if (if (> (reverse n) 2) true false) true false) true false) true false) true false) true false) 1 0)) from: T}) 'r) -- [2 2 3]
+(at (update {r: (+ n (if (if (if (if (if (if (if (> (reverse n) 2) true false) true false) true false) true false) true false) true false) 1 0)) from: T}) 'r) -- [2 2 3]
+;; a nested condition that is itself the verb keeps the rows' reading
+;; and its error (#2052), as the direct verb as the condition does
+(at (try (select {r: (if (if (distinct n) true false) 1 0) from: T}) (fn [e] e)) 'msg) -- "distinct: argument must be a list, got i64"
+(at (try (update {r: (if (if (distinct n) true false) 1 0) from: T}) (fn [e] e)) 'msg) -- "distinct: argument must be a list, got i64"
+(at (try (select {r: (if (distinct n) 1 0) from: T}) (fn [e] e)) 'msg) -- "distinct: argument must be a list, got i64"
+;; distinct below a nested head is the whole column's, as reverse is
+(at (select {r: (+ n (if (if (> (distinct n) 1) true false) 1 0)) from: T}) 'r) -- [1 3 4]
+(at (update {r: (+ n (if (if (> (distinct n) 1) true false) 1 0)) from: T}) 'r) -- [1 3 4]
+
+;; an arm stays lazy per row, in the update as in the select: an `if`
+;; in an arm is not taken for the outer one's condition
+(at (select {r: (+ n (if (> n 1) (if (> (reverse n) 2) 1 0) 9)) from: T}) 'r) -- [10 2 4]
+(at (update {r: (+ n (if (> n 1) (if (> (reverse n) 2) 1 0) 9)) from: T}) 'r) -- [10 2 4]
+
+;; nested past the walk's bound: no deeper walk, and the select and the
+;; update read it alike
+(count (at (select {r: (+ n (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (> (reverse n) 2) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) 1 0)) from: T}) 'r)) -- 3
+(== (at (select {r: (+ n (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (> (reverse n) 2) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) 1 0)) from: T}) 'r) (at (update {r: (+ n (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (if (> (reverse n) 2) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) true false) 1 0)) from: T}) 'r)) -- [true true true]
+
 ;; a verb that is itself the condition keeps its error (#2141)
 (at (try (update {r: (if (distinct n) 1 0) from: T}) (fn [e] e)) 'msg) -- "distinct: argument must be a list, got i64"

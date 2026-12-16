@@ -13105,10 +13105,18 @@ static bool wv_lookup_reads_rows(ray_t* e, const ray_t* fn, ray_t* tbl, const wv
 
 /* `agg`: find, instead of a whole-column verb, an aggregate applied in a
  * helper's body to its argument (#1673); the query's own aggregates do not
- * count, they are classified as written. */
-static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_scope_t* sc, bool agg) {
+ * count, they are classified as written.
+ *
+ * `cond_head`: `e` is an `if`'s condition in the query's own expression,
+ * walked at its own depth below the `if` (the walk's bound and stack check
+ * count it) but read at its head as a top-level expression is: a verb, a
+ * `let` or a `do` that is itself the condition keeps the rows' reading
+ * (#2052); only what nests below the head counts (#2858). */
+static bool wv_nests_at(ray_t* e, ray_t* tbl, int depth, const wv_scope_t* sc, bool agg, bool cond_head) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > WV_MAX_DEPTH) return false;
     if ((depth & 3) == 3 && walk_short()) return false;
+    /* below a call: neither at the query's top nor an `if`'s condition */
+    const bool below = depth > 0 && !cond_head;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     ray_t* fnv = NULL;
@@ -13180,7 +13188,7 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
          * runs over the whole column, as the direct call and update run
          * it (#2460).  A `do` binding nothing (an effect, then a value)
          * keeps its per-row reading (#2062) */
-        if (!sc && depth > 0 &&
+        if (!sc && below &&
             (wv_head_is_let(h) ? e->len == 3
                                : (const void*)(uintptr_t)fn->i64 == (const void*)ray_do_fn && e->len > 2 &&
                                  wv_do_has_let(e, NULL)))
@@ -13212,7 +13220,8 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
          * (#2052) */
         if (!sc && !agg && ray_is_cond_fn((const void*)(uintptr_t)fn->i64)) {
             for (int64_t i = 1; i + 1 < e->len; i += 2)
-                if (query_expr_effect_free(es[i]) && expr_nests_whole_verb_in(es[i], tbl, 0, sc, agg)) return true;
+                if (query_expr_effect_free(es[i]) && wv_nests_at(es[i], tbl, depth + 1, sc, agg, true))
+                    return true;
             return false;
         }
         if ((const void*)(uintptr_t)fn->i64 != (const void*)ray_do_fn) return false;
@@ -13261,7 +13270,7 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
         } else if (RAY_UNLIKELY((const void*)(uintptr_t)fn->i64 == (const void*)ray_str_join_fn)) {
             g_wv_sj_maybe = true;
         }
-    } else if (depth > 0) {
+    } else if (below) {
         /* a name holding one of the verbs is that verb, whatever it is
          * spelled (#1810): in a helper's body, only over its argument */
         if (fn_is_whole_col_projection_verb(fn)) {
@@ -13282,6 +13291,10 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
     for (int64_t i = 1; i < e->len; i++)
         if (expr_nests_whole_verb_in(es[i], tbl, depth + 1, sc, agg)) return true;
     return false;
+}
+
+static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_scope_t* sc, bool agg) {
+    return wv_nests_at(e, tbl, depth, sc, agg, false);
 }
 
 static bool expr_nests_whole_verb(ray_t* e, ray_t* tbl, int depth) {
@@ -67929,14 +67942,19 @@ static bool update_if_reads_row(ray_t* e, ray_t* tbl, int depth) {
 /* Does `e` hold an `if` whose condition reads a whole-column verb below
  * its head, (if (> (reverse n) 2) ..)?  Row by row the verb sees one
  * cell, or a whole vector per row; the direct call and a select choose
- * per element of the verb's whole value (#2858).  A verb that is itself
- * the condition, (if (distinct i) ..), keeps the rows' reading (#2052). */
+ * per element of the verb's whole value (#2858).  As in a select
+ * (wv_nests_at): a verb that is itself the condition, (if (distinct i)
+ * ..), keeps the rows' reading (#2052); each condition is walked at its
+ * own depth, under the select's bound; an arm is not entered, it stays
+ * lazy per row, as written and as the select reads it. */
 static bool update_if_cond_whole(ray_t* e, ray_t* tbl, int depth) {
-    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 256) return false;
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > WV_MAX_DEPTH) return false;
     ray_t** es = (ray_t**)ray_data(e);
-    if (e->len >= 3 && select_head_is_builtin(es[0], "if"))
+    if (e->len >= 3 && select_head_is_builtin(es[0], "if")) {
         for (int64_t i = 1; i < e->len - 1; i += 2)
-            if (expr_nests_whole_verb(es[i], tbl, 0)) return true;
+            if (wv_nests_at(es[i], tbl, depth + 1, NULL, false, true)) return true;
+        return false;
+    }
     for (int64_t i = 0; i < e->len; i++)
         if (update_if_cond_whole(es[i], tbl, depth + 1)) return true;
     return false;
