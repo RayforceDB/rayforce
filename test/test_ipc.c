@@ -6004,6 +6004,133 @@ static test_result_t test_ipc_defer_cancel_in_hook_moved_link(void) {
 #endif
 }
 
+/* ---- a deferred reply stays first in line (#2334, review 774) -----------
+ *
+ * A raw client pipelines three sync requests on one connection: "slow",
+ * "slow" and (+ 1 2).  The server's `.ipc.on.sync` defers each "slow" and
+ * then tries to call the client back on the same handle.  A sync send on
+ * that handle reads its frames while it waits, so it would take the next
+ * pipelined request and answer it ahead of the deferred one (3 before 99),
+ * or let the second "slow" find the first still outstanding.  Once a request
+ * is deferred the callback is refused before anything is written: no SYNC
+ * frame reaches the client, and the replies come in request order, the
+ * second deferral included: 99, 98, 3.  A control connection answers each
+ * deferral once its hook has returned.  Every wait is bounded (the client's
+ * socket by SO_RCVTIMEO, the control's polling by a count). */
+#if !defined(RAY_OS_WINDOWS)
+/* Read one frame from s: "S:<string>" for a request, "R:<value>" for a
+ * reply (an i64, or "err:<code>"); false when nothing came in time. */
+static bool defer_fifo_frame(ray_sock_t s, char* out, size_t cap) {
+    ray_ipc_header_t hdr;
+    if (wire_recv_exact(s, &hdr, sizeof hdr) < 0) return false;
+    if (hdr.size <= 0 || hdr.size > (1 << 20) || (hdr.flags & RAY_IPC_FLAG_COMPRESSED)) {
+        snprintf(out, cap, "?:bad frame");
+        return true;
+    }
+    uint8_t* p = (uint8_t*)ray_sys_alloc((size_t)hdr.size);
+    if (!p) return false;
+    if (wire_recv_exact(s, p, (size_t)hdr.size) < 0) { ray_sys_free(p); return false; }
+    int64_t len = hdr.size;
+    ray_t* v = ray_de_raw(p, &len);
+    ray_sys_free(p);
+    char kind = hdr.msgtype == RAY_IPC_MSG_RESP ? 'R' : hdr.msgtype == RAY_IPC_MSG_SYNC ? 'S' : 'A';
+    if (!v) snprintf(out, cap, "%c:null", kind);
+    else if (RAY_IS_ERR(v)) snprintf(out, cap, "%c:err:%s", kind, ray_err_code(v));
+    else if (v->type == -RAY_I64) snprintf(out, cap, "%c:%lld", kind, (long long)v->i64);
+    else if (v->type == -RAY_STR) snprintf(out, cap, "%c:%.*s", kind, (int)ray_str_len(v), ray_str_ptr(v));
+    else snprintf(out, cap, "%c:type %d", kind, (int)v->type);
+    drop(v);
+    return true;
+}
+
+/* Ask hc for q until it answers want, about 4 s at most. */
+static bool defer_fifo_until(int64_t hc, const char* q, int64_t want) {
+    for (int i = 0; i < 200; i++) {
+        if (send_i64(hc, q) == want) return true;
+        sleep_ms(20);
+    }
+    return false;
+}
+#endif
+
+static test_result_t test_ipc_defer_fifo_callback(void) {
+#if !defined(RAY_OS_WINDOWS)
+    if (access("./rayforce", X_OK) != 0) SKIP("needs the ./rayforce binary");
+    const char* dir = "/tmp/ipc_dfifo";
+    uint16_t port = serve_server(dir);
+    if (!port) serve_stop(dir);
+    TEST_ASSERT(port, "server started");
+    const char* hook =
+        "(do (set fn_n 0) (set fn_d 0) (set fn_cb \"\")"
+        " (set .ipc.on.sync (fn [m] (if (== m \"slow\")"
+        " (do (set fn_tok (.ipc.defer 8000)) (set fn_n (+ fn_n 1))"
+        " (set fn_cb (try (.ipc.send (.ipc.handle) \"inhook\" 1500) (fn [e] (get e 'msg))))"
+        " (set fn_d (+ fn_d 1)) 0)"
+        " (eval (parse m))))) 1)";
+    int64_t hc = connect_retry(port);
+    bool setup = hc >= 0 && send_i64(hc, hook) == 1;
+    ray_sock_t s = setup ? wire_connect(port) : RAY_INVALID_SOCK;
+    if (s == RAY_INVALID_SOCK) {
+        if (hc >= 0) ray_ipc_close(hc);
+        serve_stop(dir);
+        TEST_ASSERT(false, "server set up");
+    }
+    struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+
+    ray_t* slow = ray_str("slow", 4);
+    ray_t* sum = ray_str("(+ 1 2)", 7);
+    bool sent = wire_send(s, RAY_IPC_MSG_SYNC, slow) == 0 &&
+                wire_send(s, RAY_IPC_MSG_SYNC, slow) == 0 &&
+                wire_send(s, RAY_IPC_MSG_SYNC, sum) == 0;
+    ray_release(slow);
+    ray_release(sum);
+
+    /* The first deferral, once its hook has returned: answer it. */
+    bool first = sent && defer_fifo_until(hc, "fn_d", 1) &&
+                 send_i64(hc, "(.ipc.reply fn_tok 99)") == 1;
+    ray_t* cb = send_str(hc, "fn_cb");
+    char cbmsg[96] = "";
+    if (cb && cb->type == -RAY_STR)
+        snprintf(cbmsg, sizeof cbmsg, "%.*s", (int)ray_str_len(cb), ray_str_ptr(cb));
+    drop(cb);
+    /* The second, read only after the first was answered. */
+    bool second = first && defer_fifo_until(hc, "fn_d", 2) &&
+                  send_i64(hc, "(.ipc.reply fn_tok 98)") == 1;
+
+    char got[256] = "", fr[64];
+    for (int i = 0; i < 5 && defer_fifo_frame(s, fr, sizeof fr); i++) {
+        if (got[0]) strncat(got, " ", sizeof got - strlen(got) - 1);
+        strncat(got, fr, sizeof got - strlen(got) - 1);
+        if (strcmp(fr, "R:3") == 0) break;
+    }
+    int64_t left = send_i64(hc, "(.ipc.deferred)");
+    int64_t ran = send_i64(hc, "fn_n");
+    /* The connection is in step and serves its next request. */
+    ray_t* again = ray_str("(+ 3 4)", 7);
+    bool reused = wire_send(s, RAY_IPC_MSG_SYNC, again) == 0 &&
+                  defer_fifo_frame(s, fr, sizeof fr) && strcmp(fr, "R:7") == 0;
+    ray_release(again);
+    ray_sock_close(s);
+    ray_ipc_close(hc);
+    serve_stop(dir);
+
+    TEST_ASSERT(sent, "the three requests were pipelined");
+    TEST_ASSERT_FMT(strcmp(got, "R:99 R:98 R:3") == 0,
+                    "replies in request order, no callback written: got \"%s\"", got);
+    TEST_ASSERT(first, "the first deferral was answered");
+    TEST_ASSERT(second, "the second request deferred after the first reply");
+    TEST_ASSERT_FMT(strcmp(cbmsg, "sync send on handle with deferred reply") == 0,
+                    "the in-hook callback after .ipc.defer is refused: \"%s\"", cbmsg);
+    TEST_ASSERT_EQ_I(ran, 2);
+    TEST_ASSERT_EQ_I(left, 0);
+    TEST_ASSERT(reused, "the connection answers its next request");
+    PASS();
+#else
+    SKIP("test/serve.sh needs a POSIX shell");
+#endif
+}
+
 /* ---- #1623: a cancel is the request's or the client's it was meant for ---
  * One process that is both an IPC server (S, on a thread of its own) and
  * a client (this thread, waiting on a sync request to another server P,
@@ -7964,6 +8091,7 @@ const test_entry_t ipc_entries[] = {
     { "ipc/time_sleep_cancel_urg_blocked", test_ipc_time_sleep_cancel_urg_blocked, ipc_setup, ipc_teardown },
     { "ipc/defer_cancel_in_hook_tcp",   test_ipc_defer_cancel_in_hook_tcp,       ipc_setup, ipc_teardown },
     { "ipc/defer_cancel_in_hook_moved_link", test_ipc_defer_cancel_in_hook_moved_link, ipc_setup, ipc_teardown },
+    { "ipc/defer_fifo_callback",       test_ipc_defer_fifo_callback,            ipc_setup, ipc_teardown },
     { "ipc/cancel_scoped_server_request", test_ipc_cancel_scoped_server_request, ipc_setup, ipc_teardown },
     { "ipc/cancel_scoped_client_ctrl_c",  test_ipc_cancel_scoped_client_ctrl_c,  ipc_setup, ipc_teardown },
     { "ipc/sigurg_keeps_errno",         test_ipc_sigurg_keeps_errno,             ipc_setup, ipc_teardown },
