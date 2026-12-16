@@ -1039,15 +1039,17 @@ bool ray_cd_two_pass_preferred(ray_t** K_cols, int n_K, ray_t* X_col,
  * hash past 50 K groups scatters 16 B a row besides the row map.
  *
  * Here the K and X columns are read in order, a chunk at a time.  Phase A
- * (a task per run of CDB_TASK_ROWS rows) maps each row to its group, hashes
+ * (a task per run of a multiple of CDB_TASK_ROWS rows) maps each row to its
+ * group (through the key, a row map, or the caller's map), hashes
  * the (group, value) pair, drops a pair the task saw a moment ago and sorts
  * the rest by partition (the hash's top bits) into the chunk's record
  * buffer.  Phase B (a task per partition) adds the chunk's records of its
  * partition to that partition's set — open addressing over (value, group+1)
  * slots, 6 to 12 bytes each.  The sets hold each distinct pair once; the
- * record buffer, the staging and the per-worker counts are a few tens of MB
- * whatever the row count.  The input is read once, the sets are written in
- * place: no structure grows with the rows.
+ * record buffer and the staging hold a chunk — up to CDB_CHUNK_ROWS rows,
+ * 18 B a row, within a quarter of the budget — and the per-worker counts a
+ * few MB, whatever the row count.  The input is read once, the sets are
+ * written in place: no structure grows with the rows past a chunk.
  *
  * The sets are what grows with the distinct pairs.  A set grows when phase
  * B fills it to load 3/4 (its task stops there; the main thread gives it a
@@ -1076,6 +1078,9 @@ bool ray_cd_two_pass_preferred(ray_t** K_cols, int n_K, ray_t* X_col,
 #define CDB_CACHE       256     /* recent-pair cache entries per task */
 #define CDB_SET_MIN_BYTES 1024  /* first block of a partition set */
 #define CDB_MAX_PARTS   1024u
+#define CDB_MAX_TASKS   512     /* phase-A tasks of a chunk */
+#define CDB_CHUNK_ROWS  (INT64_C(1) << 26)  /* rows of a chunk at most (within the budget) */
+#define CDB_PART_ROWS   65536   /* rows of a chunk a partition, past 256 partitions */
 #define CDB_LOCAL_CNT   (INT64_C(4) << 20)  /* per-worker count cells before atomics */
 #define CDB_MIN_BUDGET  (INT64_C(4) << 20)  /* and a sixteenth of the watermark */
 #define CDB_RA_BYTES    (INT64_C(48) << 20) /* input requested ahead of the scan */
@@ -1924,19 +1929,36 @@ static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
     ray_pool_t* pool = ray_pool_get();
     bool par = ray_pool_par_dispatch_ok(pool, nrows, 2 * CDB_TASK_ROWS);
     uint32_t W = par ? ray_pool_total_workers(pool) : 1;
-    uint32_t P = 256;
-    while (P < CDB_MAX_PARTS && P < 8 * W) P <<= 1;
-    uint32_t T = par ? 2 * W : 1;
-    if (T > 512) T = 512;
+    /* Chunks of up to CDB_CHUNK_ROWS rows, the rows split evenly over them,
+     * in up to CDB_MAX_TASKS tasks of a multiple of CDB_TASK_ROWS rows.
+     * Phase B adds the records a chunk has for a partition at once, and the
+     * more of them, the more of them each line of the set it loads serves:
+     * the pairs are mostly new, so a small chunk pays a miss a record (100 M
+     * rows, 16 workers: phase B 190-350 ms over 1 M-row chunks, 55-95 ms
+     * over one of the whole table). */
+    int64_t nchunks = (nrows + CDB_CHUNK_ROWS - 1) / CDB_CHUNK_ROWS;
+    int64_t chunk_want = (nrows + nchunks - 1) / nchunks;
+    int64_t S = CDB_TASK_ROWS;
+    uint32_t T = 1;
+    if (par) {
+        int64_t per = (chunk_want + CDB_MAX_TASKS - 1) / CDB_MAX_TASKS;
+        S = (per + CDB_TASK_ROWS - 1) / CDB_TASK_ROWS * CDB_TASK_ROWS;
+        if (S < CDB_TASK_ROWS) S = CDB_TASK_ROWS;
+        T = (uint32_t)((chunk_want + S - 1) / S);
+    }
     /* The record buffer and the staging (18 B a row of a task, T and W
      * tasks' worth) within a quarter of the budget: shorter tasks, then
      * fewer of them, down to one a worker. */
     int64_t budget_cap = (int64_t)((double)(sel ? ray_rowsel_meta(sel)->total_pass : nrows) * (n_groups <= 50000 ? 16.0 : 24.0));
     int64_t budget = cdb_budget(budget_cap);
-    int64_t S = CDB_TASK_ROWS;
     while ((int64_t)(T + W) * S * 18 > budget / 4 && S > CDB_TASK_ROWS_MIN) S /= 2;
     while ((int64_t)(T + W) * S * 18 > budget / 4 && T > W) T--;
     int64_t chunk_rows = (int64_t)T * S;
+    /* Partitions: 8 a worker, and past 256 more as a chunk's records grow,
+     * so a partition's set stays near cache size over a large chunk (64 K
+     * rows of a chunk a partition at most; 1 M-row chunks keep 256). */
+    uint32_t P = 256;
+    while (P < CDB_MAX_PARTS && (P < 8 * W || chunk_rows / P > CDB_PART_ROWS)) P <<= 1;
 
     c.row_gid = row_gid;
     c.gid_fn = gid_fn;

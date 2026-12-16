@@ -30290,8 +30290,9 @@ static ray_t* rgid_build_multikey(ray_t* tbl, ray_t* result, ray_t* by_expr,
  * row the sum of (key - min) * stride, a key outside its span (a row a
  * where: dropped) in no group.  That is the grouping's own dense layout
  * (the v2 dense route keys its slots the same way), so a row's group costs
- * a few loads and multiplies, not a hash probe of a tuple.  Other composite
- * keys probe the tuple table rgid_mk_hash builds (rgid_mk_probe_row). */
+ * a few loads and multiplies, not a hash probe of a tuple.  Other keys
+ * probe the tuple table rgid_mk_hash builds, once a run of rows with one
+ * tuple (cdg_hash_gid_fn); a single STR key keeps the scatter's routes. */
 #define CDG_DENSE_CELLS (INT64_C(1) << 22)   /* 16 MB of cells at most */
 #define CDG_MIN_ROWS    (INT64_C(1) << 16)   /* fewer rows: the slices */
 
@@ -30305,6 +30306,7 @@ typedef struct {
     uint64_t        ncells;
     const int32_t*  cell;        /* dense: cell -> gid + 1, 0 = no group */
     const rgid_probe_mk_ctx_t* mk;  /* else the composite probe */
+    bool            str_key;     /* the composite has a STR key */
 } cdg_map_t;
 
 enum { CDG_R_U8, CDG_R_I16, CDG_R_U16, CDG_R_I32, CDG_R_U32, CDG_R_I64 };
@@ -30369,11 +30371,52 @@ static void cdg_dense_gid_fn(const void* vctx, int64_t r0, const uint16_t* idx,
         out[j] = cell[j] < nc ? (int64_t)tab[cell[j]] - 1 : -1;
 }
 
+/* A row's group by its key tuple t (no STR key): the walk of
+ * rgid_mk_probe_row, from the hash rgid_insert_fn placed the tuple by. */
+static inline int64_t cdg_probe_tuple(const rgid_probe_mk_ctx_t* x, const int64_t* t) {
+    uint64_t s = rgid_insert_hash(t, x->nk) & x->mask;
+    for (;;) {
+        int64_t g_p1 = x->hk_gid_p1[s];
+        if (g_p1 == 0) return -1;
+        const int64_t* u = x->gk + (g_p1 - 1) * x->nk;
+        int k = 0;
+        while (k < x->nk && u[k] == t[k]) k++;
+        if (k == x->nk) return g_p1 - 1;
+        s = (s + 1) & x->mask;
+    }
+}
+
+/* The tuple map: a row whose key tuple is the previous row's takes its
+ * group without a probe (rows of one group often run together, the table's
+ * sort order); a composite with a STR key probes every row (its cell is a
+ * hash of bytes).  A single key is never STR here. */
 static void cdg_hash_gid_fn(const void* vctx, int64_t r0, const uint16_t* idx,
                             int64_t n, int64_t* out) {
-    const rgid_probe_mk_ctx_t* x = ((const cdg_map_t*)vctx)->mk;
-    if (idx) for (int64_t j = 0; j < n; j++) out[j] = rgid_mk_probe_row(x, r0 + idx[j]);
-    else     for (int64_t j = 0; j < n; j++) out[j] = rgid_mk_probe_row(x, r0 + j);
+    const cdg_map_t* m = (const cdg_map_t*)vctx;
+    const rgid_probe_mk_ctx_t* x = m->mk;
+    if (m->str_key || x->nk > 8) {
+        if (idx) for (int64_t j = 0; j < n; j++) out[j] = rgid_mk_probe_row(x, r0 + idx[j]);
+        else     for (int64_t j = 0; j < n; j++) out[j] = rgid_mk_probe_row(x, r0 + j);
+        return;
+    }
+    int nk = x->nk;
+    int64_t last[8], t[8];
+    int64_t lg = 0;
+    bool have = false;
+    for (int64_t j = 0; j < n; j++) {
+        int64_t r = r0 + (idx ? idx[j] : j);
+        bool same = have;
+        for (int k = 0; k < nk; k++) {
+            t[k] = key_read_i64(x->key_data[k], r, x->key_type[k], x->key_attrs[k]);
+            same = same && t[k] == last[k];
+        }
+        if (!same) {
+            lg = cdg_probe_tuple(x, t);
+            for (int k = 0; k < nk; k++) last[k] = t[k];
+            have = true;
+        }
+        out[j] = lg;
+    }
 }
 
 /* The dense map of m's keys when they span at most CDG_DENSE_CELLS cells
@@ -30442,8 +30485,8 @@ static bool cd_map_scatter_ok(ray_t** nonagg_exprs, int64_t n_nonaggs, ray_t* tb
 
 /* Count every non-agg (cd_map_scatter_ok) per group of `result` without a
  * row map: the columns appended to *result, true; false when the map does
- * not serve the keys (a single key that is not dense: the caller's routes
- * take it) with nothing changed; an error in *err. */
+ * not serve the keys (a single STR key: the caller's routes take it) with
+ * nothing changed; an error in *err. */
 static bool cd_scatter_by_map(ray_t* tbl, ray_t** result, const int64_t* ids, int nk,
                               ray_t** nonagg_exprs, int64_t* nonagg_names, int64_t n_nonaggs,
                               ray_t* sel, int64_t nrows, int64_t n_groups, ray_t** err) {
@@ -30458,10 +30501,11 @@ static bool cd_scatter_by_map(ray_t* tbl, ray_t** result, const int64_t* ids, in
     if (cdg_dense_build(&map, &m, n_groups, nrows, &tab_hdr)) {
         fn = cdg_dense_gid_fn;
         ray_profile_tick("count-distinct: dense group map");
-    } else if (nk > 1) {
+    } else if (nk > 1 || m.ktype[0] != RAY_STR) {
         e = rgid_mk_hash(&m, n_groups);
         if (e) { rgid_mk_close(&m); *err = e; return false; }
         map.mk = &m.ctx;
+        for (int k = 0; k < nk; k++) if (m.ktype[k] == RAY_STR) map.str_key = true;
         fn = cdg_hash_gid_fn;
         ray_profile_tick("count-distinct: hashed group map");
     } else {

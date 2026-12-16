@@ -632,7 +632,7 @@
 ;; one group holds most rows: a large group the slices dedup serially
 (set hm (as 'I16 (if (< (% rm 10) 8) 0 (% rm 7))))
 (set sm (as 'SYMBOL (concat "g" (as 'STR (% (* rm 31) 5)))))
-(set Tm (table [k j h s m v f i] (list km jm hm sm (% rm 1000) vm fm rm)))
+(set Tm (table [k j h s m q v f i] (list km jm hm sm (% rm 1000) (% rm 7) vm fm rm)))
 ;; two dense keys, 12 groups
 (set Mm (xasc (select {from: Tm by: [k j] n: (count v) u: (count (distinct v)) uf: (count (distinct f))}) [k j]))
 (set Om (xasc (select {from: (distinct (select {from: Tm k: k j: j v: v})) by: [k j] u: (count v)}) [k j]))
@@ -661,13 +661,13 @@
 (set Od2 (xasc (select {from: (distinct (select {from: Tm g: (% m 5) s: s v: v})) by: [g s] u: (count v)}) [g s]))
 (count Md2) -- (count Od2)
 (at Md2 'u) -- (at Od2 'u)
-;; many groups: 1000 x 4 keys over the dense map, and with a where
-(set Mg2 (xasc (select {from: Tm by: [m j] n: (count v) u: (count (distinct v))}) [m j]))
-(set Og2 (xasc (select {from: (distinct (select {from: Tm m: m j: j v: v})) by: [m j] u: (count v)}) [m j]))
-(count Mg2) -- 4000
+;; many groups: 1000 x 7 keys over the dense map, and with a where
+(set Mg2 (xasc (select {from: Tm by: [m q] n: (count v) u: (count (distinct v))}) [m q]))
+(set Og2 (xasc (select {from: (distinct (select {from: Tm m: m q: q v: v})) by: [m q] u: (count v)}) [m q]))
+(count Mg2) -- 7000
 (at Mg2 'u) -- (at Og2 'u)
-(set Mg3 (xasc (select {from: Tm by: [m j] n: (count v) u: (count (distinct v)) where: (!= (% i 3) 1)}) [m j]))
-(set Og3 (xasc (select {from: (distinct (select {from: Tm m: m j: j v: v where: (!= (% i 3) 1)})) by: [m j] u: (count v)}) [m j]))
+(set Mg3 (xasc (select {from: Tm by: [m q] n: (count v) u: (count (distinct v)) where: (!= (% i 3) 1)}) [m q]))
+(set Og3 (xasc (select {from: (distinct (select {from: Tm m: m q: q v: v where: (!= (% i 3) 1)})) by: [m q] u: (count v)}) [m q]))
 (count Mg3) -- (count Og3)
 (at Mg3 'u) -- (at Og3 'u)
 ;; null keys: an I16 null is a cell of the dense span; an I64 null whose
