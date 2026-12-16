@@ -1065,7 +1065,7 @@ static inline ray_t* env_global_lookup(int64_t sym_id) {
  * is made by compiled code, whose own names are slots, so an `eval`
  * window on the stack belongs to a caller; the tree walker gets there
  * once it passes a lambda call's frame (`lexical`). */
-static ray_t* env_lookup_flat_impl(int64_t sym_id, uint8_t* rows, bool in_callee) {
+static ray_t* env_lookup_flat_from(int64_t sym_id, uint8_t* rows, bool in_callee, int32_t skip) {
     /* FFI/embedding callers reach this on threads that never bound a VM
      * (cf. ray_env_get_local, already guarded). Such a thread has no
      * local scopes; global bindings must still resolve. */
@@ -1074,7 +1074,7 @@ static ray_t* env_lookup_flat_impl(int64_t sym_id, uint8_t* rows, bool in_callee
          * that query's frame belongs to an outer context and is plain data
          * for the inner one. */
         bool outer = false;
-        for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
+        for (int32_t d = __VM->scope_depth - 1 - skip; d >= __VM->scope_base; d--) {
             ray_scope_frame_t* f = &__VM->scope_stack[d];
             if (f->lexical) in_callee = true;
             if (f->eval_window && in_callee) continue;
@@ -1097,7 +1097,13 @@ static ray_t* env_lookup_flat_impl(int64_t sym_id, uint8_t* rows, bool in_callee
     return env_global_lookup(sym_id);
 }
 
+static ray_t* env_lookup_flat_impl(int64_t sym_id, uint8_t* rows, bool in_callee) {
+    return env_lookup_flat_from(sym_id, rows, in_callee, 0);
+}
 
+ray_t* ray_env_get_before_query(int64_t sym_id) {
+    return env_lookup_flat_from(sym_id, NULL, false, 1);
+}
 
 ray_t* ray_env_get_local(int64_t sym_id) {
     if (!__VM) return NULL;

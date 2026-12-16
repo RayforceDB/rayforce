@@ -23,3 +23,17 @@ W -- [2 4 6 8]
 (set c 0)
 (at (update {r: (if (> n 2) (do (set c (+ c 1)) (let tmp (* V 2)) (at tmp 0)) 0) from: T}) 'r) -- [0 0 2 2]
 c -- 2
+
+;; The ninth row binding must not fall through to a whole-vector read.
+(set V1 [1 2 3 4])
+(set V2 [1 2 3 4])
+(set V3 [1 2 3 4])
+(set V4 [1 2 3 4])
+(set V5 [1 2 3 4])
+(set V6 [1 2 3 4])
+(set V7 [1 2 3 4])
+(set V8 [1 2 3 4])
+(set V9 [10 20 30 40])
+(set c 0)
+(at (update {r: (if (> n 1) (do (set c (+ c 1)) (+ (+ (+ V1 V2) (+ V3 V4)) (+ (+ V5 V6) (+ V7 (+ V8 V9))))) 0) from: T}) 'r) -- [0 36 54 72]
+c -- 3
