@@ -2180,7 +2180,16 @@ the path walks the output's value, its member when the output is a dict
 (`(+ (sum v) my.X)` beside `my: (dict ['X] (list 5))` is each group's sum
 plus 5, as `(at my 'X)` reads it). If `my: (sum v)` supplies a number
 instead, `(count my.X)` raises `domain` with `by:` and `name` without it
-([#2790](https://github.com/RayforceDB/rayforce/issues/2790)).
+([#2790](https://github.com/RayforceDB/rayforce/issues/2790)). Over no
+group (an empty table, or a `where:` that keeps no row), an aggregate of
+such a path, alone or inside its argument as in `(count (concat [3] my.X))`,
+is the empty column of the type each group would give it, as for
+`(count (at my 'X))`: `I64` for `(count my.X)` and `(first my.X)` beside
+`my: (dict ['X] (list [1 2]))`, `F64` for `(first my.X)` over an `F64`
+member. The argument is evaluated once for that type only when it reads no
+column and has no effect; otherwise the column stays an empty LIST, and an
+output with an effect is not run
+([#2793](https://github.com/RayforceDB/rayforce/issues/2793)).
 With or without `by:`, an output named like the first segment and written after
 the one reading the path is not computed yet: the path reads the global
 dict, as a plain name does, so `(+ v my.U)` beside a later `my:` is a
