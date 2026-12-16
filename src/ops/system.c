@@ -2314,7 +2314,8 @@ ray_t* ray_hclose_fn(ray_t* x) {
  *
  * The optional timeout bounds writing the request and waiting for the
  * reply (#589); it does not interrupt a message from the peer evaluated
- * during the wait, so the call can return later than the timeout.  On
+ * during the wait, so the call can return later than the timeout, and a
+ * peer that keeps every read turn full is not bounded by it.  On
  * expiry the connection is closed — a late reply would otherwise answer
  * the next send — and an `io` error is returned.  0N means no deadline,
  * as if the argument were absent. */

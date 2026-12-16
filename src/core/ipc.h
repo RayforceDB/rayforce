@@ -315,11 +315,12 @@ int64_t   ray_ipc_request_arrived(void);
 void     ray_ipc_rxtime_fault_for_test(int fault);
 #endif
 /* As ray_ipc_send, with a deadline: timeout_ms > 0 bounds writing the
- * request (after bytes already queued on the connection) and waiting for
- * the reply.  It is checked between turns of the wait, so a message from
- * the peer being evaluated meanwhile is not interrupted and the call can
- * return later than timeout_ms (with the reply, if it arrived meanwhile).
- * On expiry the peer is sent a best-effort cancel, the connection is
+ * request (after bytes already queued on the connection), cut off at the
+ * deadline, and waiting for the reply, checked only after a read turn finds
+ * the connection empty.  A message from the peer being evaluated meanwhile
+ * is not interrupted, so the call can return later than timeout_ms (with
+ * the reply, if it arrived meanwhile); a peer that keeps every turn full
+ * to its read count leaves no wall-clock bound at all.  On expiry the peer is sent a best-effort cancel, the connection is
  * closed (on.close fires) and an `io` error is returned; timeout_ms <= 0
  * waits indefinitely, like ray_ipc_send. */
 ray_t*    ray_ipc_send_timeout(int64_t handle, ray_t* msg, int64_t timeout_ms);
