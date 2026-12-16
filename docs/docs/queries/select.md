@@ -122,11 +122,9 @@ report thread stack bounds, if the binding walk detects too little stack
 space, `select` raises `limit` with the message
 `select: expression nested too deep for this thread's stack`.
 
-**Wide queries can read the wrong value.** The planner can rewrite at
-most 64 outputs that depend on earlier aggregates. For example, with
-`my: (sum v)` followed by 65 separately named `(first my)` outputs,
-the 65th can read the global `5`
-instead of `2100`. Split wide projections into separate queries.
+The rule has no limit on the number of outputs. With `my: (sum v)`
+followed by 65 or more separately named `(first my)` or `(count my)`
+outputs, every one of them reads the sum, never a global `my`.
 
 **Vector results can give incorrect answers.** When `first` or `last`
 selects a vector from a list column, avoid aggregating that output in

@@ -45749,8 +45749,22 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
     ray_t* hexprs[CAP];
     int64_t hnames[CAP];
     int n_hidden = 0;
-    ray_t* rws[CAP];
-    int64_t rw_kid[CAP];
+    /* One rewrite at most per output, so the rewrites are as many as the
+     * outputs, never capped: an output past a fixed number fell to the
+     * inner select, where (count a) of an earlier output a read a global
+     * of that name, or raised, not the output's one value (#2793). */
+    ray_t* rws_in[CAP];
+    int64_t rw_kid_in[CAP];
+    ray_t** rws = rws_in;
+    int64_t* rw_kid = rw_kid_in;
+    if (nd > CAP) {
+        rws = (ray_t**)ray_sys_alloc((size_t)nd * sizeof(ray_t*));
+        rw_kid = rws ? (int64_t*)ray_sys_alloc((size_t)nd * sizeof(int64_t)) : NULL;
+        if (!rw_kid) {
+            if (rws) ray_sys_free(rws);
+            return ray_error("oom", NULL);
+        }
+    }
     int n_rw = 0;
     int n_out = 0;
     ray_t* aggs[CAP];                            /* the aggregate outputs */
@@ -45762,7 +45776,7 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
         ray_t* v = ((ray_t**)ray_data(vals))[i];
         if (i > 0 && keyless_reads_dotted_output(v, keys, i, -1, false, 0)) { fits = false; break; }
         n_out++;
-        if (is_agg_expr(v) && i > 0 && n_rw < CAP) {
+        if (is_agg_expr(v) && i > 0) {
             /* an aggregate of an earlier aggregate output, which reads
              * no column: that output is one value, so the aggregate is
              * read over the one row the aggregates give, (count my) 1 and
@@ -45799,11 +45813,11 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
             continue;
         }
         int h0 = n_hidden;
-        ray_t* rw = n_rw < CAP ? agg_arith_decompose(v, tbl, hexprs, hnames, &n_hidden, CAP, true) : NULL;
+        ray_t* rw = agg_arith_decompose(v, tbl, hexprs, hnames, &n_hidden, CAP, true);
         /* an output with no aggregate that reads no column is one value
          * beside the aggregates, read from the one row: (* a 2) names an
          * earlier output, 5 is a constant */
-        if (!rw && n_rw < CAP && v && !expr_contains_agg(v) && expr_reads_no_column(v, tbl)) {
+        if (!rw && v && !expr_contains_agg(v) && expr_reads_no_column(v, tbl)) {
             ray_retain(v);
             rw = v;
         }
@@ -45918,6 +45932,7 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
     }
 done:
     for (int i = 0; i < n_rw; i++) ray_release(rws[i]);
+    if (rws != rws_in) { ray_sys_free(rws); ray_sys_free(rw_kid); }
     return result;
 }
 
