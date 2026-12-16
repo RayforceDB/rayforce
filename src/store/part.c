@@ -872,9 +872,11 @@ static int part_schema_names(const char* dir, const char* name, size_t len) {
  * taken for corruption.
  *
  * Absence and uncheckability are kept apart, and neither is inferred from a
- * failed step.  Each path is built in full, in a buffer PATH_MAX bytes long,
- * the platform's own limit: a path that does not fit, a resolved directory
- * that cannot be resolved, a column name that cannot be read, a .d that cannot
+ * failed step.  The partition's selected generation is resolved into a
+ * 1024-byte directory buffer, and each column file path is then built in full
+ * from it in a buffer PATH_MAX bytes long, the platform's own limit: a
+ * directory that cannot be resolved into its buffer, a file path that does not
+ * fit, a column name that cannot be read, a .d that cannot
  * be read, and any stat failure other than ENOENT/ENOTDIR (a link loop, EIO,
  * EACCES) are io errors, because whether rows were lost cannot be told.  A name
  * that is absent (ENOENT, ENOTDIR, a dangling link) is a column not written.  A

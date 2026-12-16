@@ -1,3 +1,4 @@
+;; @requires: posix  (fixtures are built and checked through a POSIX shell via .sys.exec)
 ;; The ragged check of .db.parted.get on a long path: a partition whose .d
 ;; lost a column that its directory still holds is refused as corrupt even
 ;; when that column's file path is longer than 1100 bytes.  The check once
@@ -10,22 +11,51 @@
 ;; caps a table path near 818 bytes, so the partitions are written under short
 ;; names and moved into place before the first mount.
 ;;
-;; Also here: a short control (refused the same way); a genuine missing
-;; trailing column on the long path still pads (absent, not refused); a link
-;; loop on the long path's column name is io, not absent; and a refusal
-;; changes nothing on disk.
+;; Also here: a short control (refused the same way, on every POSIX host); a
+;; genuine missing trailing column on the long path still pads (absent, not
+;; refused); a link loop on the long path's column name is io, not absent;
+;; and a refusal changes nothing on disk.
+;;
+;; Portability of the long-path part.  A 1114-byte path is beyond PATH_MAX
+;; where it is 1024 (macOS): there the fixture cannot be built by full-path
+;; syscalls, and were it built the product would rightly answer io (the file
+;; path does not fit its PATH_MAX buffer), not corrupt.  The harness also puts
+;; every "/tmp" path under TMPDIR/rayforce_t.<pid>, so a long TMPDIR leaves no
+;; room for the 655-byte root.  So before the product sees any long path, a
+;; probe (shell only, no product code) builds the same 1114-byte path, creates
+;; and stats a file there by its full path, and reads getconf PATH_MAX.  Only
+;; if all of that holds (LONG) is the long-path part built and asserted; each
+;; of its product calls must then return exactly the kind asserted, so an
+;; unexpected product error still fails.  On Linux the probe must hold (its
+;; PATH_MAX is 4096) unless TMPDIR is over ~225 bytes, so with a usual TMPDIR
+;; the real stale-file refusal is never skipped there.
 
-(.sys.exec "rm -rf /tmp/rfl_parted_ragged_long /tmp/rfl_parted_ragged_long_stage /tmp/rfl_parted_ragged_long_narrow /tmp/rfl_parted_ragged_long_saved.d /tmp/rfl_parted_ragged_long_snap /tmp/rfl_parted_ragged_short /tmp/rfl_parted_ragged_short_narrow") -- 0
+;; Short control first, independent of the long-path probe: the same refusal
+;; and recovery on short paths.
+(.sys.exec "rm -rf /tmp/rfl_parted_ragged_short /tmp/rfl_parted_ragged_short_narrow") -- 0
+(set SHORT "/tmp/rfl_parted_ragged_short")
+(set SS (format "%/.sym" SHORT))
+(.db.splayed.set (format "%/1/t" SHORT) (table [sym price x] (list (as 'sym ["a" "b"]) [1.0 2.0] [1 2])) SS)
+(.db.splayed.set (format "%/2/t" SHORT) (table [sym price x] (list (as 'sym ["c" "d"]) [3.0 4.0] [3 4])) SS)
+(.db.splayed.set (format "%/3/t" SHORT) (table [sym price x] (list (as 'sym ["e" "f"]) [5.0 6.0] [5 6])) SS)
+(.db.splayed.set "/tmp/rfl_parted_ragged_short_narrow/t" (table [sym price] (list (as 'sym ["x"]) [9.0])) SS)
+(.sys.exec (format "cp /tmp/rfl_parted_ragged_short_narrow/t/.d %/2/t/.d" SHORT)) -- 0
+(.sys.exec (format "test -f %/2/t/x" SHORT)) -- 0
+(.db.parted.get SHORT 't) !- corrupt
+(.db.splayed.set (format "%/2/t" SHORT) (table [sym price x] (list (as 'sym ["c" "d"]) [3.0 4.0] [3 4])) SS)
+(count (.db.parted.get SHORT 't)) -- 6
+(.sys.exec "rm -rf /tmp/rfl_parted_ragged_short /tmp/rfl_parted_ragged_short_narrow") -- 0
+
+;; The long-path fixture's names.
+(.sys.exec "rm -rf /tmp/rfl_parted_ragged_long /tmp/rfl_parted_ragged_long_stage /tmp/rfl_parted_ragged_long_narrow /tmp/rfl_parted_ragged_long_saved.d /tmp/rfl_parted_ragged_long_snap") -- 0
 (set BASE "/tmp/rfl_parted_ragged_long")
 (set A (take "a" 200))
 (set B (take "b" 200))
-;; The harness moves every "/tmp" path under a per-process root, so the last
-;; component is sized from the base's real length: root = 655 bytes always.
-(set C (take "c" (- 252 (count BASE))))
+;; The last root component is sized from the base's real length (TMPDIR
+;; dependent), so root = 655 bytes whenever the base leaves room for it.
+(set FITS (< (count BASE) 252))
+(set C (take "c" (if FITS (- 252 (count BASE)) 1)))
 (set ROOT (format "%/%/%/%" BASE A B C))
-(count ROOT) -- 655
-(set STAGE "/tmp/rfl_parted_ragged_long_stage/root")
-(set S (format "%/.sym" STAGE))
 (set L (as 'sym (take "q" 200)))
 (set LS (as 'str L))
 (set P2 (format "2%" (take ".1" 254)))
@@ -34,64 +64,68 @@
 (set P2T (format "%/t" ROOTP2))
 (set LF (format "%/%" P2T LS))
 (set DF (format "%/.d" P2T))
+(if FITS (count ROOT) 655) -- 655
+(if FITS (count LF) 1114) -- 1114
+
+;; The probe: shell only, in the very tree the fixture will use, removed
+;; after.  It fails (nonzero) where a full 1114-byte path cannot be created
+;; or stat'ed, or where PATH_MAX does not exceed it.
+(set LONG (and FITS (== 0 (.sys.exec (format "mkdir -p %/%/%/% && mkdir -p % && touch % && test -f % && test \"$(getconf PATH_MAX /)\" -gt 1114" BASE A B C P2T LF LF)))))
+(.sys.exec "rm -rf /tmp/rfl_parted_ragged_long") -- 0
+;; On Linux, whenever TMPDIR leaves room for the root, the long-path part
+;; must run: the PATH_MAX probe never hides it there.
+(if (and FITS (== 0 (.sys.exec "test \"$(uname -s)\" = Linux"))) LONG true) -- true
+
+;; The kind of a mount's error, 'ok when it mounts.  Only reached when LONG.
+(set KIND (fn [r] (try (do (.db.parted.get r 't) 'ok) (fn [e] (get e 'code)))))
+(set STAGE "/tmp/rfl_parted_ragged_long_stage/root")
+(set S (format "%/.sym" STAGE))
 (set NARROW "/tmp/rfl_parted_ragged_long_narrow/t")
 (set NARROWD (format "%/.d" NARROW))
 (set SAVED "/tmp/rfl_parted_ragged_long_saved.d")
 (set SNAP "/tmp/rfl_parted_ragged_long_snap")
 
-(.db.splayed.set (format "%/1/t" STAGE) (table (list 'sym 'price L) (list (as 'sym ["a" "b"]) [1.0 2.0] [1 2])) S)
-(.db.splayed.set (format "%/2/t" STAGE) (table (list 'sym 'price L) (list (as 'sym ["c" "d"]) [3.0 4.0] [3 4])) S)
-(.db.splayed.set (format "%/3/t" STAGE) (table (list 'sym 'price L) (list (as 'sym ["e" "f"]) [5.0 6.0] [5 6])) S)
-(.db.splayed.set NARROW (table [sym price] (list (as 'sym ["x"]) [9.0])) S)
-(.sys.exec (format "mkdir -p %/%/%" BASE A B)) -- 0
-(.sys.exec (format "mv % % && mv %/2 %" STAGE ROOT ROOT ROOTP2)) -- 0
-(.sys.exec (format "test -f % && cp % %" LF DF SAVED)) -- 0
-(count LF) -- 1114
+(if LONG (do (.db.splayed.set (format "%/1/t" STAGE) (table (list 'sym 'price L) (list (as 'sym ["a" "b"]) [1.0 2.0] [1 2])) S) 0) 0) -- 0
+(if LONG (do (.db.splayed.set (format "%/2/t" STAGE) (table (list 'sym 'price L) (list (as 'sym ["c" "d"]) [3.0 4.0] [3 4])) S) 0) 0) -- 0
+(if LONG (do (.db.splayed.set (format "%/3/t" STAGE) (table (list 'sym 'price L) (list (as 'sym ["e" "f"]) [5.0 6.0] [5 6])) S) 0) 0) -- 0
+(if LONG (do (.db.splayed.set NARROW (table [sym price] (list (as 'sym ["x"]) [9.0])) S) 0) 0) -- 0
+(if LONG (.sys.exec (format "mkdir -p %/%/%" BASE A B)) 0) -- 0
+(if LONG (.sys.exec (format "mv % % && mv %/2 %" STAGE ROOT ROOT ROOTP2)) 0) -- 0
+(if LONG (.sys.exec (format "test -f % && cp % %" LF DF SAVED)) 0) -- 0
 
 ;; The later partition's .d replaced by the narrow one: its column file is
 ;; still there, at 1114 bytes.  Refused as corrupt, and the refusal is
 ;; repeatable.
-(.sys.exec (format "cp % %" NARROWD DF)) -- 0
-(.db.parted.get ROOT 't) !- corrupt
-(.db.parted.get ROOT 't) !- corrupt
+(if LONG (.sys.exec (format "cp % %" NARROWD DF)) 0) -- 0
+(if LONG (KIND ROOT) 'corrupt) -- 'corrupt
+(if LONG (KIND ROOT) 'corrupt) -- 'corrupt
 
 ;; Nothing on disk changed by the refusal: same names, sizes and times, and
 ;; the narrow .d is still the one in place.
-(.sys.exec (format "find % -exec ls -ld {} + | sort > %" ROOT SNAP)) -- 0
-(.db.parted.get ROOT 't) !- corrupt
-(.sys.exec (format "find % -exec ls -ld {} + | sort | cmp -s - %" ROOT SNAP)) -- 0
-(.sys.exec (format "cmp -s % %" NARROWD DF)) -- 0
+(if LONG (.sys.exec (format "find % -exec ls -ld {} + | sort > %" ROOT SNAP)) 0) -- 0
+(if LONG (KIND ROOT) 'corrupt) -- 'corrupt
+(if LONG (.sys.exec (format "find % -exec ls -ld {} + | sort | cmp -s - %" ROOT SNAP)) 0) -- 0
+(if LONG (.sys.exec (format "cmp -s % %" NARROWD DF)) 0) -- 0
 
 ;; A link loop on the column's name (the file cannot be examined) is io, not
 ;; absent.  The file is moved aside for it and put back after.
-(.sys.exec (format "mv % %/lsave && ln -s % %" LF BASE LS LF)) -- 0
-(.db.parted.get ROOT 't) !- io
-(.sys.exec (format "rm %" LF)) -- 0
+(if LONG (.sys.exec (format "mv % %/lsave && ln -s % %" LF BASE LS LF)) 0) -- 0
+(if LONG (KIND ROOT) 'io) -- 'io
+(if LONG (.sys.exec (format "rm %" LF)) 0) -- 0
 
 ;; The genuine missing trailing column: the file is absent, the partition
 ;; mounts with two rows of nulls in that column.
-(.sys.exec (format "test ! -e %" LF)) -- 0
-(set T (.db.parted.get ROOT 't))
-(count T) -- 6
-(sum (get T 'price)) -- 21.0
-(sum (nil? (get T L))) -- 2
+(if LONG (.sys.exec (format "test ! -e %" LF)) 0) -- 0
+(if LONG (KIND ROOT) 'ok) -- 'ok
+(set T (if LONG (.db.parted.get ROOT 't) 0))
+(if LONG (count T) 6) -- 6
+(if LONG (sum (get T 'price)) 21.0) -- 21.0
+(if LONG (sum (nil? (get T L))) 2) -- 2
 
 ;; The file back and the full .d restored.  The full schema is not mounted at
 ;; this path: its column file is past the loader's own 1024-byte column path
 ;; (a limit of the store, unchanged here), so the mount is refused as range.
-(.sys.exec (format "mv %/lsave % && cp % %" BASE LF SAVED DF)) -- 0
-(.db.parted.get ROOT 't) !- range
+(if LONG (.sys.exec (format "mv %/lsave % && cp % %" BASE LF SAVED DF)) 0) -- 0
+(if LONG (KIND ROOT) 'range) -- 'range
 
-;; Short control: the same refusal on short paths.
-(set SHORT "/tmp/rfl_parted_ragged_short")
-(set SS (format "%/.sym" SHORT))
-(.db.splayed.set (format "%/1/t" SHORT) (table [sym price x] (list (as 'sym ["a" "b"]) [1.0 2.0] [1 2])) SS)
-(.db.splayed.set (format "%/2/t" SHORT) (table [sym price x] (list (as 'sym ["c" "d"]) [3.0 4.0] [3 4])) SS)
-(.db.splayed.set (format "%/3/t" SHORT) (table [sym price x] (list (as 'sym ["e" "f"]) [5.0 6.0] [5 6])) SS)
-(.db.splayed.set "/tmp/rfl_parted_ragged_short_narrow/t" (table [sym price] (list (as 'sym ["x"]) [9.0])) SS)
-(.sys.exec (format "cp /tmp/rfl_parted_ragged_short_narrow/t/.d %/2/t/.d" SHORT)) -- 0
-(.db.parted.get SHORT 't) !- corrupt
-(.db.splayed.set (format "%/2/t" SHORT) (table [sym price x] (list (as 'sym ["c" "d"]) [3.0 4.0] [3 4])) SS)
-(count (.db.parted.get SHORT 't)) -- 6
-
-(.sys.exec "rm -rf /tmp/rfl_parted_ragged_long /tmp/rfl_parted_ragged_long_stage /tmp/rfl_parted_ragged_long_narrow /tmp/rfl_parted_ragged_long_saved.d /tmp/rfl_parted_ragged_long_snap /tmp/rfl_parted_ragged_short /tmp/rfl_parted_ragged_short_narrow") -- 0
+(.sys.exec "rm -rf /tmp/rfl_parted_ragged_long /tmp/rfl_parted_ragged_long_stage /tmp/rfl_parted_ragged_long_narrow /tmp/rfl_parted_ragged_long_saved.d /tmp/rfl_parted_ragged_long_snap") -- 0
