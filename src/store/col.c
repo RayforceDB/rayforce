@@ -872,6 +872,16 @@ static bool col_join_path(char* out, size_t cap, const char* path, const char* s
     return true;
 }
 
+/* A stale sidecar would reattach the previous target.  Unlike remove(),
+ * unlink never removes an empty directory blocking the sidecar name. */
+static void col_unlink_sidecar(const char* path) {
+#ifdef RAY_OS_WINDOWS
+    (void)_unlink(path);
+#else
+    (void)unlink(path);
+#endif
+}
+
 /* Write vec's link sidecar text (the target table's sym name) to `tmp`,
  * flushed when durable.  A missing name is refused, since the save would
  * otherwise drop the link without saying so.  A tmp that cannot be created is
@@ -1601,7 +1611,7 @@ fsync_and_rename:;
     if (err != RAY_OK) {
         /* Nothing existing was replaced: drop what this save staged. */
         remove(tmp_path);
-        if (staged) remove(link_tmp);
+        if (staged) col_unlink_sidecar(link_tmp);
         return err;
     }
 
@@ -1614,15 +1624,15 @@ fsync_and_rename:;
     if (linked) {
         ray_err_t lerr = ray_file_rename(link_tmp, link_path);
         if (lerr != RAY_OK) {
-            /* Never leave a sidecar that names the previous target. */
-            remove(link_tmp);
-            remove(link_path);
+            /* Best effort: the column has already been replaced. */
+            col_unlink_sidecar(link_tmp);
+            col_unlink_sidecar(link_path);
             if (dir_err == RAY_OK) dir_err = lerr;
         } else if (durable) {
             (void)ray_file_sync_dir(link_path);
         }
     } else {
-        remove(link_path);
+        col_unlink_sidecar(link_path);
     }
     return dir_err;
 }
@@ -1754,7 +1764,7 @@ ray_err_t ray_col_save_sym_encoded_n(ray_t* vec, const char* path,
     {
         char link_path[1100];
         if (col_join_path(link_path, sizeof link_path, path, ".link"))
-            remove(link_path);
+            col_unlink_sidecar(link_path);
     }
     return RAY_OK;
 }

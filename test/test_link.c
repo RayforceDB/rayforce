@@ -1620,6 +1620,32 @@ static test_result_t link_long_sidecar_refused_at(size_t L) {
     PASS();
 }
 
+/* Block only the final rename: staging succeeds and the column is published.
+ * The empty directory is not a stale sidecar owned by the writer. */
+static test_result_t test_link_final_sidecar_directory(void) {
+    const char* base = ray_test_tmp(TMP_LINK_LONG_ROOT "/final");
+    int64_t custs_sym = link_long_begin(base);
+    char col[1100], blocker[1100];
+    TEST_ASSERT_TRUE(link_long_join(col, sizeof col, base, "/c", ""));
+    TEST_ASSERT_TRUE(link_long_join(blocker, sizeof blocker, col, ".link", ""));
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(blocker), 0);
+
+    int64_t rids[] = { 0, 1, 2 };
+    ray_t* w = make_i64_vec(rids, 3);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(ray_link_attach(&w, custs_sym)));
+    TEST_ASSERT_EQ_I(ray_col_save(w, col), RAY_ERR_IO);
+    ray_release(w);
+
+    struct stat st;
+    TEST_ASSERT_EQ_I(stat(blocker, &st), 0);
+    TEST_ASSERT_TRUE(S_ISDIR(st.st_mode));
+    TEST_ASSERT_TRUE(link_long_exists(col, ""));
+    TEST_ASSERT_FALSE(link_long_exists(col, ".tmp"));
+    TEST_ASSERT_FALSE(link_long_exists(col, ".link.tmp"));
+    (void)ray_test_rm_rf(base);
+    PASS();
+}
+
 /* Short-path controls: the same checks at a short path, mandatory. */
 static test_result_t test_link_long_path_short_control(void) {
     test_result_t r = link_long_roundtrip_at(0);
@@ -1729,6 +1755,7 @@ static test_result_t test_link_long_path_over_limit_refused(void) {
 }
 
 const test_entry_t link_entries[] = {
+    { "link/final_sidecar_directory",       test_link_final_sidecar_directory,       link_setup, link_teardown },
     { "link/long_path_short_control",       test_link_long_path_short_control,       link_setup, link_teardown },
     { "link/long_path_roundtrip_1013",      test_link_long_path_roundtrip_1013,      link_setup, link_teardown },
     { "link/long_path_roundtrip_1014",      test_link_long_path_roundtrip_1014,      link_setup, link_teardown },
