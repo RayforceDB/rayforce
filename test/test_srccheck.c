@@ -241,7 +241,7 @@ static bool tmpword_dir_empty(const char* path) {
  * that is not one plain shell word (a blank, a quote, '%', a leading '-')
  * stops the runner before any fixture runs, with status 2 and a message,
  * and creates nothing (#2968).  The fixture here only prints its arguments.
- * A plain TMPDIR still runs it serially and in -j workers: the path is one
+ * A short name runs it serially and in -j workers: the path is one
  * argument under the worker's own root, and the root is gone at exit. */
 static test_result_t test_tmp_root_one_shell_word(void) {
 #if defined(_WIN32)
@@ -265,7 +265,7 @@ static test_result_t test_tmp_root_one_shell_word(void) {
     }
 
     /* refused: nothing runs, nothing is made under TMPDIR */
-    const char* bad[] = { "has space", "q'uote", "pct%d", NULL };
+    const char* bad[] = { "has space", "q'uote", "pct%d", "path:~", NULL };
     for (int i = 0; bad[i]; i++) {
         TEST_PATHF(dir, "%s/%s", base, bad[i]);
         TEST_ASSERT_EQ_I(ray_test_mkdir_p(dir), 0);
@@ -283,14 +283,20 @@ static test_result_t test_tmp_root_one_shell_word(void) {
     TEST_ASSERT_FMT(rc == 2, "TMPDIR=-tmpword: status %d, want 2", rc);
     TEST_ASSERT_TRUE(access("-tmpword", F_OK) != 0 && access(out, F_OK) != 0);
 
-    /* a plain TMPDIR, serial then two workers: each fixture prints one
+    /* A leading tilde can expand even without a colon. */
+    rc = tmpword_run("~", rfl, out, log, "1");
+    TEST_ASSERT_FMT(rc == 2, "TMPDIR=~: status %d, want 2", rc);
+    TEST_ASSERT_TRUE(tmpword_file_has(log, "is not supported"));
+    TEST_ASSERT_TRUE(access("~", F_OK) != 0 && access(out, F_OK) != 0);
+
+    /* A Windows short name (#2981), serial then two workers: each fixture prints one
      * argument, under the root of the process that ran it */
-    TEST_PATHF(dir, "%s/plain", base);
+    TEST_PATHF(dir, "%s/RUNNER~1", base);
     TEST_PATHF(want, "<%s/rayforce_t.", dir);
     TEST_ASSERT_EQ_I(ray_test_mkdir_p(dir), 0);
     for (int j = 0; j < 2; j++) {
         rc = tmpword_run(dir, rfl, out, log, j ? "2" : "1");
-        TEST_ASSERT_FMT(rc == 0, "plain TMPDIR -j %d: status %d", j + 1, rc);
+        TEST_ASSERT_FMT(rc == 0, "RUNNER~1 TMPDIR -j %d: status %d", j + 1, rc);
         FILE* o = fopen(out, "rb");
         TEST_ASSERT_TRUE(o != NULL);
         char line[1100];

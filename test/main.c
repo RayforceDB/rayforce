@@ -1318,14 +1318,17 @@ static test_status_t run_job(const test_job_t* j, int* pass, int* fail, int* ski
  * The root replaces "/tmp" in Rayfall strings and in .sys.exec shell lines,
  * most of them unquoted (rm -rf /tmp/x), so it must stay one shell word that
  * the shell and the Rayfall reader leave as written: no blank (rm -rf "/a b/x"
- * would remove /a and b/x), quote, backslash, $, `, glob, ~, ;, & | < > ( ),
+ * would remove /a and b/x), quote, backslash, $, `, glob, ;, & | < > ( ),
  * '%' (a (format ...) placeholder), control character or leading '-'.  Bytes
- * from 0x80 up (UTF-8 names) mean nothing to either.  NULL when `dir` is
+ * from 0x80 up (UTF-8 names) mean nothing to either.  Allow literal ~ in
+ * Windows short names (RUNNER~1), but not where shells can expand it: at
+ * the start of a word or after a colon in an assignment.  NULL when `dir` is
  * fine, else the offending character's position. */
 static const char* tmp_root_unsafe(const char* dir) {
     if (*dir == '-') return dir;
     for (const char* p = dir; *p; p++) {
         unsigned char c = (unsigned char)*p;
+        if (c == '~' && p != dir && p[-1] != ':') continue;
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
             c >= 0x80 || strchr("/._-+,:@", c)) continue;
         return p;
@@ -1345,8 +1348,8 @@ static int tmp_root_init(void) {
         unsigned char c = (unsigned char)*bad;
         fprintf(stderr,
                 "TMPDIR \"%s\" is not supported: %s%c (0x%02x) at byte %d; test fixtures pass "
-                "scratch paths unquoted to the shell. Use a TMPDIR of letters, digits and "
-                "/ . _ - + , : @ only, not starting with '-'.\n",
+                "scratch paths unquoted to the shell. Use a TMPDIR of letters, digits, "
+                "non-ASCII bytes and / . _ - + , : @ ~ only; no leading '-' or '~', and no ':~'.\n",
                 test_tmp, c == '-' ? "leading " : "", c >= 0x20 && c < 0x7f ? (char)c : '?', c,
                 (int)(bad - test_tmp));
         return -1;
