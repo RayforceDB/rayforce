@@ -10458,14 +10458,25 @@ static _Thread_local bool g_arith_verb;
 /* The output agg_arith_decompose rewrites calls a named helper. */
 static _Thread_local bool g_agg_calls_helper;
 static bool qt_dotted_reads_row(int64_t id, ray_t* tbl);
+static bool expr_names_output(ray_t* e, ray_t* outs, int depth);
+/* Start expr_names_output here to scan the full query nesting limit. */
+enum { QUERY_NAMES_DEPTH = 32 - QUERY_MAX_NEST };
+
 static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
                                 ray_t** hexprs, int64_t* hnames,
-                                int* n_hidden, int cap, int* ok, bool any_agg) {
+                                int* n_hidden, int cap, int* ok, bool any_agg, ray_t* bound_keys) {
     if (!*ok || !expr) { *ok = 0; return NULL; }
     if (any_agg && expr->type == RAY_LIST && is_agg_expr(expr)) {
+        /* In bound arithmetic an alias reduction reads the actual value
+         * in the output scope. Only its independent siblings read rows. */
+        if (bound_keys && (expr_names_output(expr, bound_keys, QUERY_NAMES_DEPTH) ||
+                           (ray_len(expr) == 2 && agg_arg_text_atom(((ray_t**)ray_data(expr))[1], tbl)))) {
+            ray_retain(expr);
+            return expr;
+        }
         ray_t** el = (ray_t**)ray_data(expr);
         for (int64_t a = 1; a < ray_len(expr); a++)
-            if (expr_contains_agg(el[a]) || agg_arg_is_text(el[a])) { *ok = 0; return NULL; }
+            if (expr_contains_agg(el[a]) || (!bound_keys && agg_arg_is_text(el[a]))) { *ok = 0; return NULL; }
         if (*n_hidden >= cap) { *ok = 0; return NULL; }
         /* a hidden name, "__ha <k>" (split_hidden_id): no column of the
          * table and no name the query holds */
@@ -10560,7 +10571,7 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
         int rep_owned = 0;
         if (child && child->type == RAY_LIST) {
             rep = agg_arith_rewrite(child, tbl, hexprs, hnames,
-                                    n_hidden, cap, ok, any_agg);
+                                    n_hidden, cap, ok, any_agg, bound_keys);
             rep_owned = 1;
             /* a hidden name that failed to allocate: ineligible, never an
              * element of the rewrite */
@@ -10843,7 +10854,7 @@ static __attribute__((noinline)) bool agg_helper_reads_whole(ray_t* rw, ray_t* t
 
 static ray_t* agg_arith_decompose(ray_t* val_expr, ray_t* tbl,
                                   ray_t** hexprs, int64_t* hnames,
-                                  int* n_hidden, int cap, bool any_agg) {
+                                  int* n_hidden, int cap, bool any_agg, ray_t* bound_keys) {
     if (!val_expr || val_expr->type != RAY_LIST) return NULL;
     if (any_agg ? is_agg_expr(val_expr) : is_group_dag_agg_expr(val_expr, tbl))
         return NULL;  /* plain agg path */
@@ -10854,12 +10865,12 @@ static ray_t* agg_arith_decompose(ray_t* val_expr, ray_t* tbl,
     g_agg_share_base = saved;
     g_agg_calls_helper = false;
     ray_t* rw = agg_arith_rewrite(val_expr, tbl, hexprs, hnames,
-                                  n_hidden, cap, &ok, any_agg);
+                                  n_hidden, cap, &ok, any_agg, bound_keys);
     g_agg_share_base = base0;
     if (rw && RAY_IS_ERR(rw)) { g_plan_oom = true; ray_error_free(rw); rw = NULL; }
     if (RAY_UNLIKELY(g_agg_calls_helper) && ok && rw && !any_agg &&   /* #2111 */
         agg_helper_reads_whole(rw, tbl, hexprs + saved, hnames + saved, *n_hidden - saved)) ok = 0;
-    if (!ok || !rw || *n_hidden == saved) {
+    if (!ok || !rw || (!bound_keys && *n_hidden == saved)) {
         *n_hidden = saved;
         if (rw) ray_release(rw);
         return NULL;
@@ -10870,7 +10881,7 @@ static ray_t* agg_arith_decompose(ray_t* val_expr, ray_t* tbl,
 static ray_t* try_decompose_agg_arith(ray_t* val_expr, ray_t* tbl,
                                       ray_t** hexprs, int64_t* hnames,
                                       int* n_hidden, int cap) {
-    return agg_arith_decompose(val_expr, tbl, hexprs, hnames, n_hidden, cap, false);
+    return agg_arith_decompose(val_expr, tbl, hexprs, hnames, n_hidden, cap, false, NULL);
 }
 
 /* Dry run of the arith-of-aggs decomposition: true when `expr` is an
@@ -45540,7 +45551,6 @@ static ray_t* parted_rows_table(ray_t* tbl) {
  * spread as a constant output over every row: [4 4 4] where by: and update
  * answer 12.  The split gives each aggregate the answer it has alone.
  * NULL when the query is not such a select; else its result, or an error. */
-static bool expr_names_output(ray_t* e, ray_t* outs, int depth);
 static bool where_names_missing_col(ray_t* where, ray_t* tbl);
 
 static int64_t keyless_dotted_root(ray_t* e) {
@@ -45909,7 +45919,7 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
             continue;
         }
         int h0 = n_hidden;
-        ray_t* rw = agg_arith_decompose(v, tbl, hexprs, hnames, &n_hidden, CAP, true);
+        ray_t* rw = agg_arith_decompose(v, tbl, hexprs, hnames, &n_hidden, CAP, true, NULL);
         /* an output with no aggregate that reads no column is one value
          * beside the aggregates, read from the one row: (* a 2) names an
          * earlier output, 5 is a constant */
@@ -46034,10 +46044,7 @@ done:
     return result;
 }
 
-/* Start expr_names_output here to scan the full query nesting limit. */
-enum { QUERY_NAMES_DEPTH = 32 - QUERY_MAX_NEST };
-
-/* Count the slots agg_arith_rewrite(any_agg=true) will write. Stop at
+/* Bound the slots agg_arith_rewrite(any_agg=true) will write. Stop at
  * each reduction, including repeated calls; its arguments aren't slots.
  * Only called on arithmetic already checked by split_output_one_value. */
 static bool vector_bind_count_hidden(ray_t* e, int* count, int limit) {
@@ -46073,8 +46080,8 @@ static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned p
     const int64_t* rid = select_clause_ids();
     int64_t nd = ray_dict_len(dict);
     ray_t** vs = (ray_t**)ray_data(vals);
-    /* bound[i] reads earlier outputs here; rw[i] reads hidden aggregate
-     * columns in the outer select. Neither adds rows to the inner select. */
+    /* A rewrite reads hidden reductions as cells in the output scope
+     * when bound[i], otherwise as columns in the outer select. */
     if (nd <= 0) return NULL;
     const size_t per_output = sizeof(ray_t*) + sizeof(bool);
     if (nd >= INT32_MAX || (uint64_t)nd > SIZE_MAX / per_output) return ray_error("oom", NULL);
@@ -46099,15 +46106,8 @@ static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned p
             if (!v || v->type != RAY_LIST || !expr_contains_agg(v) ||
                 !split_output_one_value(v, keys, vals, i, tbl, 0)) { ok_shape = false; break; }
             if (expr_names_output(v, keys, QUERY_NAMES_DEPTH)) {
-                /* (+ (first b) 1) needs b's value, not a hidden (first b)
-                 * over the source. Bind the whole expression once, only
-                 * when all its dependencies are scalar aggregate outputs. */
-                if (!expr_reads_no_column(v, tbl) || agg_arg_prior_output(v, keys, vals, i, tbl, 0) != 1) {
-                    ok_shape = false;
-                    break;
-                }
+                /* Check dependencies after lowering the row reductions. */
                 bound[i] = true;
-                continue;
             }
             /* The inner list takes nd + n_hidden, the outer nd + 1. */
             if (!vector_bind_count_hidden(v, &hidden_cap, (int)(INT32_MAX - nd))) {
@@ -46141,9 +46141,11 @@ static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned p
         if (!hnames) { result = ray_error("oom", NULL); goto out; }
         hexprs = (ray_t**)(hnames + hidden_cap);
         for (int64_t i = 0; i < nd; i++) {
-            if (bound[i] || select_clause_key(rid, sym_cell_runtime_id(keys, i)) || is_agg_expr(vs[i])) continue;
-            rw[i] = agg_arith_decompose(vs[i], tbl, hexprs, hnames, &n_hidden, hidden_cap, true);
+            if (select_clause_key(rid, sym_cell_runtime_id(keys, i)) || is_agg_expr(vs[i])) continue;
+            rw[i] = agg_arith_decompose(vs[i], tbl, hexprs, hnames, &n_hidden, hidden_cap, true,
+                                        bound[i] ? keys : NULL);
             if (!rw[i] || !expr_reads_no_column(rw[i], tbl)) goto out;
+            if (bound[i] && agg_arg_prior_output(rw[i], keys, vals, i, tbl, 0) != 1) goto out;
         }
     }
     ray_t* w = dict_get(dict, "where");
@@ -46165,7 +46167,7 @@ static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned p
                                  : split_push(ok, &ov, &n_outer, kid, vs[i]);
             continue;
         }
-        if (rw[i]) {
+        if (rw[i] && !bound[i]) {
             good = split_push(ok, &ov, &n_outer, kid, rw[i]);
             continue;
         }
@@ -46196,13 +46198,14 @@ static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned p
      * values they hold: the latest of a name is the one read */
     if (good && ray_env_push_scope() != RAY_OK) { result = ray_env_scope_limit(); good = false; }
     else if (good) {
-        for (int64_t i = 0; good && i < nd; i++) {
-            int64_t kid = sym_cell_runtime_id(keys, i);
-            if (rw[i] || select_clause_key(rid, kid)) continue;
+        /* Bind hidden cells first, then the named outputs in order. */
+        for (int64_t i = -(int64_t)n_hidden; good && i < nd; i++) {
+            int64_t kid = i < 0 ? hnames[i + n_hidden] : sym_cell_runtime_id(keys, i);
+            if (i >= 0 && ((rw[i] && !bound[i]) || select_clause_key(rid, kid))) continue;
             ray_t* x = NULL;
             int alloc = 0;
-            if (bound[i]) {
-                x = ray_eval(vs[i]);
+            if (i >= 0 && bound[i]) {
+                x = ray_eval(rw[i] ? rw[i] : vs[i]);
                 if (x && !RAY_IS_ERR(x) && ray_is_lazy(x)) x = ray_lazy_materialize(x);
                 if (!x || RAY_IS_ERR(x)) { result = x ? x : ray_error("oom", NULL); good = false; break; }
                 ray_t* cell = x;
