@@ -335,8 +335,9 @@ int             ray_poll_xport_attach(ray_poll_t* poll, ray_selector_t* sel,
  * errno EAGAIN), -1 with errno (EAGAIN when nothing is there yet). */
 int64_t         ray_poll_sel_recv(ray_selector_t* sel, uint8_t* buf, int64_t len);
 int64_t         ray_poll_sel_send(ray_selector_t* sel, const uint8_t* buf, int64_t len);
-/* Connections take turns: one is read this many times (two to a message,
- * header and body) before the others are looked at.  The rest waits in its
+/* Connections take turns: one gets this many receive phases (a message is
+ * two, its header and its body) before the others are looked at.  A phase
+ * is counted per completed read_fn, not per recv call.  The rest waits in its
  * socket, whose event is raised again (no backend is edge-triggered), or in
  * its ring, which the loop looks into before it waits. */
 #define RAY_POLL_RX_TURN 128

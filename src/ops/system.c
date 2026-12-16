@@ -2315,7 +2315,7 @@ ray_t* ray_hclose_fn(ray_t* x) {
  * The optional timeout bounds writing the request and waiting for the
  * reply (#589); it does not interrupt a message from the peer evaluated
  * during the wait, so the call can return later than the timeout, and a
- * peer that keeps every read turn full is not bounded by it.  On
+ * peer that keeps every receive turn at its bound is not bounded by it.  On
  * expiry the connection is closed — a late reply would otherwise answer
  * the next send — and an `io` error is returned.  0N means no deadline,
  * as if the argument were absent. */
@@ -2357,7 +2357,11 @@ ray_t* ray_hsend_fn(ray_t** args, int64_t n) {
 /* (.ipc.post handle msg) → null on local send, error on failure.
  * Async fire-and-forget counterpart to (.ipc.send ...): the server runs
  * the message through `.ipc.on.async` (or default eval) and sends NO
- * response, so only a LOCAL send failure is observable here. */
+ * response, so only a LOCAL send failure is observable here.  It has no
+ * deadline: it blocks while the peer's socket does not take the message
+ * (see the `.ipc.post` reference), except in the close hook of a connection
+ * closed over what its peer did (the peer went, or let its queue fill), where
+ * it raises `io` instead. */
 ray_t* ray_hpost_fn(ray_t* handle, ray_t* msg) {
     if (!ray_is_atom(handle) || (handle->type != -RAY_I64 && handle->type != -RAY_I32))
         return ray_error("type", ".ipc.post expects an i64 or i32 handle, got %s", ray_type_name(handle->type));

@@ -3749,6 +3749,9 @@ size_t ray_ipc_handle_threshold(int64_t handle)
     return conn_threshold(sel);
 }
 
+/* Writes with no deadline: the drain and the write below wait for the peer
+ * to take the bytes (deadline -1), as rayforce.h documents.  Only a
+ * connection closing over its peer's doing fails at once (deadline 0). */
 ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg)
 {
     bool owned = false;
