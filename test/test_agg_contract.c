@@ -6401,15 +6401,16 @@ static test_result_t test_cd_bounded_filtered(void) {
  * table for integer keys that span few cells together, else the tuple
  * table, composite or a lone key of more than 50 000 groups (an F64 key, an
  * I64 key whose values and null lie far apart; a lone key hashes by its own
- * formula, rgid_insert_hash).
+ * formula, rgid_insert_hash) and a lone one of few groups under memory
+ * pressure.
  * Each query ticks the map it took once, and its counts equal the distinct
  * (key, value) rows counted per key. */
 static test_result_t test_cd_group_map_routes(void) {
     ray_t* setup = ray_eval_str(
         "(do (set i (til 200000))"
-        " (set GM (table [a b c d e f v] (list (as 'I16 (if (== (% i 11) 0) 0N (% i 5)))"
+        " (set GM (table [a b c d e f p v] (list (as 'I16 (if (== (% i 11) 0) 0N (% i 5)))"
         "   (if (== (% i 13) 0) 0N (* (% i 5) 1000000007)) (as 'F64 (% i 3)) (% i 4) (as 'F64 (% i 60000))"
-        "   (if (== (% i 13) 0) 0N (* (% i 60000) 1000000007))"
+        "   (if (== (% i 13) 0) 0N (* (% i 60000) 1000000007)) (as 'F64 (% (* i 7) 1000))"
         "   (if (== (% i 97) 0) 0N (% (* i 7919) 50021))))) 0)");
     TEST_ASSERT_TRUE(setup && !RAY_IS_ERR(setup)); ray_release(setup);
     static const struct { const char* by; const char* sort; const char* proj; const char* where; bool hashed; } q[] = {
@@ -6441,6 +6442,27 @@ static test_result_t test_cd_group_map_routes(void) {
         TEST_ASSERT_FMT(eq && !RAY_IS_ERR(eq) && eq->type == -RAY_BOOL && eq->b8, "query %zu: counts differ", k);
         ray_release(eq);
     }
+    /* A lone key of a few hundred groups, which the per-group slices take
+     * while they fit (an F64 key: no sampled gate ran before the map), stays
+     * on the map when the slices' 16 B a row would not fit: at a watermark
+     * a few MB above what is committed. */
+    ray_t* want = ray_eval_str("(at (xasc (select {from: (distinct (select {from: GM p: p v: v})) by: p u: (count v)}) 'p) 'u)");
+    TEST_ASSERT_TRUE(want && !RAY_IS_ERR(want) && want->type == RAY_I64);
+    int64_t watermark = ray_heap_anon_watermark();
+    ray_heap_set_anon_watermark(ray_heap_anon_committed() - ray_heap_anon_reusable() + (INT64_C(4) << 20));
+    g_ray_profile.active = true;
+    ray_t* got = ray_eval_str("(at (xasc (select {from: GM by: p n: (count v) u: (count (distinct v))}) 'p) 'u)");
+    int hashed = cdb_ticks("count-distinct: hashed group map");
+    g_ray_profile.active = false;
+    g_ray_profile.n = 0;
+    ray_heap_set_anon_watermark(watermark);
+    TEST_ASSERT_TRUE(got && !RAY_IS_ERR(got) && got->type == RAY_I64);
+    TEST_ASSERT_FMT(hashed == 1, "lone F64 key under pressure: %d hashed group maps", hashed);
+    TEST_ASSERT_EQ_I(got->len, want->len);
+    TEST_ASSERT_EQ_I(got->len, 1000);
+    for (int64_t g = 0; g < got->len; g++)
+        TEST_ASSERT_FMT(((int64_t*)ray_data(got))[g] == ((int64_t*)ray_data(want))[g], "group %lld", (long long)g);
+    ray_release(got); ray_release(want);
     PASS();
 }
 

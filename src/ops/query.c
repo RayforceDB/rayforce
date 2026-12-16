@@ -30500,15 +30500,19 @@ static bool cd_scatter_by_map(ray_t* tbl, ray_t** result, const int64_t* ids, in
         int8_t bt = RAY_IS_PARTED(km.type) ? (int8_t)RAY_PARTED_BASETYPE(km.type) : km.type;
         if (!rgid_mk_key_type_ok(bt) || (nk == 1 && bt == RAY_STR)) return false;
     }
-    /* A lone key of at most 50 000 groups keeps the route gate's choice of
-     * the per-group slices (ray_cd_bounded_preferred declined the bounded
-     * kernel before this, in cd_bounded_scatter_ok): over even groups of
-     * nearly distinct values the slices dedup each group in cache (100 M
-     * rows, 9000 groups, 100 M pairs, 16 workers: 890 ms, the map 1100).
-     * The map keeps the few-group shapes the row-map kernel would take
-     * (8 groups there: 2560 ms, the map 1180) and the many-group ones. */
+    /* A lone key of at most 50 000 groups keeps the per-group slices where
+     * they fit in memory (ray_cd_bounded_preferred's memory clause, which
+     * alone runs with no columns given; its sampled choice, when the key
+     * is one the bounded kernel reads, declined that kernel before this, in
+     * cd_bounded_scatter_ok): over even groups of nearly distinct values
+     * the slices dedup each group in cache (100 M rows, 9000 groups, 100 M
+     * pairs, 16 workers: 890 ms, the map 1100).  The map keeps the
+     * few-group shapes the row-map kernel would take (8 groups there:
+     * 2560 ms, the map 1180), the many-group ones, and every shape whose
+     * slices would not fit (8 B a row of row map and 8 of index). */
     if (nk == 1 && n_groups <= 50000 &&
-        !ray_cd_few_groups_kernel_ok(sel ? ray_rowsel_meta(sel)->total_pass : nrows, n_groups))
+        !ray_cd_few_groups_kernel_ok(sel ? ray_rowsel_meta(sel)->total_pass : nrows, n_groups) &&
+        !ray_cd_bounded_preferred(tbl, NULL, NULL, NULL, nrows, n_groups))
         return false;
     rgid_mk_t m;
     ray_t* e = rgid_mk_open(&m, tbl, *result, ids, nk, nrows, n_groups);

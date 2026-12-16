@@ -703,7 +703,9 @@
 (count Ml2) -- 60001
 (at Ml2 'u) -- (at Ol2 'u)
 (at Ml2 'n) -- (at (xasc (select {from: Tl by: f n: (count v)}) 'f) 'n)
-;; a TIMESPAN key: counted on either side of the map's 65536 rows
+;; a TIMESPAN key: counted under the map's 65536 rows (the scatter's
+;; routes) and over them (a lone key on the route its groups and workers
+;; take; the composite [k j] over the dense map)
 (set Ts1 (table [k v] (list (as 'TIMESPAN (% (til 1000) 7)) (% (til 1000) 13))))
 (at (xasc (select {from: Ts1 by: k u: (count (distinct v)) n: (count v)}) 'k) 'u) -- [13 13 13 13 13 13 13]
 (set Ts2 (table [k j v] (list (as 'TIMESPAN (% rm 7)) jm vm)))
@@ -712,18 +714,17 @@
 (set Ots (xasc (select {from: (distinct (select {from: Ts2 k: k j: j v: v})) by: [k j] u: (count v)}) [k j]))
 (count Mts) -- 28
 (at Mts 'u) -- (at Ots 'u)
-;; the groups in the grouping's own order, each count beside its key: a
-;; dense map and a tuple table, unsorted, against the plain grouping and the
-;; oracle joined by key
+;; each count beside its own key, unsorted: a dense map and a tuple table
+;; joined by key to the oracle (the join keeps the result's row order)
 (set Mo1 (select {from: Tm by: [k j] n: (count v) u: (count (distinct v))}))
-(at Mo1 'k) -- (at (select {from: Tm by: [k j] n: (count v)}) 'k)
-(at Mo1 'j) -- (at (select {from: Tm by: [k j] n: (count v)}) 'j)
 (set Jo1 (left-join [k j] Mo1 (select {from: (distinct (select {from: Tm k: k j: j v: v})) by: [k j] w: (count v)})))
+(count Mo1) -- 12
 (at Jo1 'k) -- (at Mo1 'k)
+(at Jo1 'j) -- (at Mo1 'j)
 (at Jo1 'u) -- (at Jo1 'w)
 (set Mo2 (select {from: Tn by: [c d] n: (count v) u: (count (distinct v))}))
-(at Mo2 'c) -- (at (select {from: Tn by: [c d] n: (count v)}) 'c)
-(at Mo2 'd) -- (at (select {from: Tn by: [c d] n: (count v)}) 'd)
 (set Jo2 (left-join [c d] Mo2 (select {from: (distinct (select {from: Tn c: c d: d v: v})) by: [c d] w: (count v)})))
+(count Mo2) -- 12
 (at Jo2 'c) -- (at Mo2 'c)
+(at Jo2 'd) -- (at Mo2 'd)
 (at Jo2 'u) -- (at Jo2 'w)
