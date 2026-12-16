@@ -76,9 +76,10 @@ a source column reads depends on the other outputs of the select, so do not
 rely on it; give the alias a name that is no source column. The next
 section has the examples.
 
-Inside an aggregate, `my.X` can read a dictionary produced by an earlier
-projection. The aggregate sees the member itself, not the global `my.X`
-and not a slice of the member indexed by the group's source rows:
+Inside an aggregate, `my.X` can read the `X` member of a dictionary produced
+by an earlier projection ([#2793](https://github.com/RayforceDB/rayforce/issues/2793)).
+The aggregate sees the entire member, even when the group has fewer rows
+or the global `my.X` holds a different vector.
 
 ```lisp
 (set t (table [v g] (list [1 2 3 4] [0 0 0 1])))
@@ -94,42 +95,65 @@ reads that column rather than looking up `X` in the alias. As with other
 [column aggregates](../language/math.md#first-last-nulls), it skips nulls:
 `[0Nl 22 33 0Nl]` gives `22` for `first` and `33` for `last`.
 
-Without `by:`, an aggregate whose argument is the plain, unquoted name of an
-earlier output that is itself an aggregate giving one scalar value, such as
-`my: (sum v)`, reads that output's one value, not a global of the same name.
-With `my: (sum v)`, `(count my)` is `1` and `(first my)` is the sum. That is
-also the case when `where:` keeps no rows or the source is empty: the sum is
-then `0` and `(count my)` is still `1`. The name may also sit inside
-arithmetic on that value, as in `(count (+ my 0))`. The binding follows that
-arithmetic through nested levels for as long as the thread's stack has room.
-As a tested example, `my` under 64 levels of `(+ _ 0)` reads the sum, never
-the global; that depth is an example, not a limit, and no stack size or
-nesting depth is guaranteed. When the stack runs out while the query reads the
-expression, the query raises `limit` ("value nested too deep for this
-thread's stack") instead of reading the global of that name. This does not
-guarantee that arbitrary nesting depths will parse or bind.
+Without `by:`, a later aggregate can read the single value of an earlier
+scalar aggregate such as `sum`, `count`, `min` or `avg` of a numeric column.
+Give the output a name that differs from every source column. In the
+first two queries, the plain name `my` reads the sum, even inside arithmetic.
+Avoid mixing the alias and a source column in the same aggregate argument.
+In the third query, `(+ my v)` uses the global `5` and the first value
+`300`, giving `305`.
 
-The rule is limited to scalar-valued aggregates; the tested ones are `sum`,
-`count`, `min` and `avg` of a numeric column. The dotted-name form, such as
-`my.X`, is covered by the tests for
-[#2793](https://github.com/RayforceDB/rayforce/issues/2793).
+```lisp
+(set t (table [v g] (list [300 100 200 400 500 600] [0 1 2 0 1 2])))
+(set my 5)
+(at (select {my: (sum v) r: (first my) from: t}) 'r)       ; [2100]
+(at (select {my: (sum v) r: (count (+ my 0)) from: t}) 'r) ; [1]
+(at (select {my: (sum v) r: (first (+ my v)) from: t}) 'r) ; [305]
+```
 
-Known limitation: `first` or `last` of a list column gives a vector, but a
-later aggregate of such an output can still read it as one value, which gives
-wrong results. Over a list column `l` holding `([1 2 3] [4 5])`, with
-`a: (first l)` the output `a` is `[1 2 3]`, yet in
-`(select {a: (first l) r: (count a) from: t})` `(count a)` can give `1`
-instead of `3`, and `(select {a: (first l) r: (first a) from: t})` can raise
-`domain` (ragged columns). The rule above does not cover this case, and these
-results are not the intended ones. Do not aggregate such an output.
+If `where:` keeps no rows or the source is empty, the sum is still one
+value. In this example `(first my)` then gives `0` and `(count my)` gives `1`.
 
-An earlier output that is not an aggregate is not covered by the rule
-either. The tested examples: with `a: (sum v) k: (+ a 1)`, `(first k)` is
-`2101` and `(count k)` is `1`; with `k: (+ a [1 2 3])`, `(count k)` is `3`
-on each of the three rows.
+In tests, `(first (+ my 0))` still returns the sum after 64 nested
+additions of zero. The available stack varies by build and thread, so
+no stack size or nesting depth is guaranteed. The parser separately
+limits nesting to 1024 levels. On platforms that
+report thread stack bounds, if the binding walk detects too little stack
+space, `select` raises `limit` with the message
+`select: expression nested too deep for this thread's stack`.
 
-The examples above name the output `my`, which is no source column. When
-the output reuses the name of a source column, as `v: (sum v)` does,
+**Wide queries can read the wrong value.** The planner can rewrite at
+most 64 outputs that depend on earlier aggregates. For example, with
+`my: (sum v)` followed by 65 separately named `(first my)` outputs,
+the 65th can read the global `5`
+instead of `2100`. Split wide projections into separate queries.
+
+**Vector results can give incorrect answers.** When `first` or `last`
+selects a vector from a list column, avoid aggregating that output in
+the same select. Here the result column `a` has one row containing a
+three-element vector. Extract the vector before counting its elements.
+
+```lisp
+(set tl (table [l] (list (list [1 2 3] [4 5]))))
+(first (at (select {a: (first l) from: tl}) 'a))         ; [1 2 3]
+(count (first (at (select {a: (first l) from: tl}) 'a))) ; 3
+(at (select {a: (first l) r: (count a) from: tl}) 'r)    ; [1] (incorrect)
+(select {a: (first l) r: (first a) from: tl})            ; domain (ragged columns)
+```
+
+With `a: (last l)`, the vector is `[4 5]`. The same queries can return
+`[1]` instead of `[2]` for the count and raise `domain` for `(first a)`.
+
+The scalar aggregate rule does not cover an intermediate expression
+such as `k: (+ a 1)`. Its shape matters, as these examples with `t` show.
+
+```lisp
+(at (select {a: (sum v) k: (+ a 1) r: (first k) from: t}) 'r)       ; [2101]
+(at (select {a: (sum v) k: (+ a 1) r: (count k) from: t}) 'r)       ; [1]
+(at (select {a: (sum v) k: (+ a [1 2 3]) r: (count k) from: t}) 'r) ; [3 3 3]
+```
+
+When the output reuses the name of a source column, as `v: (sum v)` does,
 arithmetic on `v` in a later output reads the sum:
 
 ```lisp
