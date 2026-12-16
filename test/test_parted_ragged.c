@@ -1057,7 +1057,8 @@ static test_result_t test_splay_set_segment_type(void) {
  * matched by position.  A later partition may drop trailing columns (ragged,
  * read as nulls) but never add one, rename, reorder or retype one.  Each
  * refusal is `corrupt` and names the partition; a prefix stays accepted.
- * Partition sets here use the fixed day names 2024.01.15..17. */
+ * The schema tests use the day names 2024.01.15..17; the key-inference
+ * tests after them use their own digit-only and dotted names. */
 
 static bool put_part(const char* root, const char* day, const char* tbl) {
     char q[1024];
@@ -1174,15 +1175,18 @@ static test_result_t test_schema_first_no_columns_refused(void) {
     PASS();
 }
 
-/* Build root/<day>/t for each name in `names` (a day-less partition name). */
+/* Build one partition root/<name>/t; `name` need not be a date. */
 static bool put_named(const char* root, const char* name, const char* tbl) {
     char q[1024];
     TEST_PATHF(q, "(.db.splayed.set \"%s/%s/t/\" %s {compress: false})", root, name, tbl);
     return ev_ok(q);
 }
 
-/* A digit-only name past int64 next to a dotted name is an opaque SYM key,
- * in either creation order; no name is refused. */
+/* A digit-only name past int64 next to a dotted name is an opaque SYM key;
+ * no name is refused.  Each set is built in both creation orders.  That does
+ * not pin the order readdir returns the names in (the filesystem decides),
+ * so it does not prove both traversal orders are covered; it checks that the
+ * outcome, including the sorted key column, does not change with it. */
 static test_result_t test_infer_mixed_overflow(void) {
     static const char* const order[2][2] = {
         { "99999999999999999999", "1.5" },
@@ -1210,9 +1214,15 @@ static test_result_t test_infer_mixed_overflow(void) {
 }
 
 /* An all-digit set with one name past int64 is corrupt, naming that
- * directory, in either creation order.  The positive controls beside it:
- * INT64_MAX itself mounts as an integer key, and leading zeros do not count
- * toward the width. */
+ * directory.  Each set is built in both creation orders; as above, that does
+ * not fix readdir's traversal order, it only checks the refusal and the named
+ * directory do not depend on it (there is one unfit name to report).
+ *
+ * Every root here also holds an `abc` partition with a real table.  The scan
+ * skips any name that is not digits and dots, so `abc` neither turns the set
+ * into a sym set (which would mount the overflow name) nor adds rows.  The
+ * positive controls beside the refusal: INT64_MAX itself mounts as an
+ * integer key, and leading zeros do not count toward the width. */
 static test_result_t test_infer_all_digit_overflow(void) {
     static const char* const order[2][2] = {
         { "99999999999999999999", "1" },
@@ -1223,6 +1233,7 @@ static test_result_t test_infer_all_digit_overflow(void) {
         TEST_PATHF(root, "%s/ovf_%d", ray_test_tmp(PR_TMP), o);
         TEST_ASSERT_TRUE(put_named(root, order[o][0], "(table [n] (list [1]))"));
         TEST_ASSERT_TRUE(put_named(root, order[o][1], "(table [n] (list [2]))"));
+        TEST_ASSERT_TRUE(put_named(root, "abc", "(table [n] (list [3]))"));
         TEST_ASSERT_FMT(refused_with(root, "partition directory 99999999999999999999: integer name does not fit int64"),
                         "order %d: all-digit overflow not refused with the expected message", o);
     }
@@ -1231,11 +1242,14 @@ static test_result_t test_infer_all_digit_overflow(void) {
     TEST_PATHF(root, "%s/ovf_max", ray_test_tmp(PR_TMP));
     TEST_ASSERT_TRUE(put_named(root, "1", "(table [n] (list [1]))"));
     TEST_ASSERT_TRUE(put_named(root, "9223372036854775807", "(table [n] (list [2]))"));
+    TEST_ASSERT_TRUE(put_named(root, "abc", "(table [n] (list [3]))"));
     ray_t* t = mount_or_err(root, NULL, 0);
     TEST_ASSERT_NOT_NULL(t);
+    TEST_ASSERT_EQ_I(ray_table_nrows(t), 2);           /* abc skipped */
     bind_t(t);
     ray_t* part = ray_eval_str("(at t 'part)");
     TEST_ASSERT_TRUE(part && !RAY_IS_ERR(part) && part->type == RAY_I64 && part->len == 2);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(part))[0], 1);
     TEST_ASSERT_EQ_I(((int64_t*)ray_data(part))[1], INT64_MAX);
     drop_out(part);
     ray_release(t);
@@ -1243,8 +1257,10 @@ static test_result_t test_infer_all_digit_overflow(void) {
     TEST_PATHF(root, "%s/ovf_lz", ray_test_tmp(PR_TMP));
     TEST_ASSERT_TRUE(put_named(root, "00000000000000000000001", "(table [n] (list [1]))"));
     TEST_ASSERT_TRUE(put_named(root, "2", "(table [n] (list [2]))"));
+    TEST_ASSERT_TRUE(put_named(root, "abc", "(table [n] (list [3]))"));
     t = mount_or_err(root, NULL, 0);
     TEST_ASSERT_NOT_NULL(t);
+    TEST_ASSERT_EQ_I(ray_table_nrows(t), 2);           /* abc skipped */
     bind_t(t);
     part = ray_eval_str("(at t 'part)");
     TEST_ASSERT_TRUE(part && !RAY_IS_ERR(part) && part->type == RAY_I64 && part->len == 2);
