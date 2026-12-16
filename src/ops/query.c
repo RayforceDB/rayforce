@@ -24596,33 +24596,36 @@ static bool upd_gv_elementwise_head(ray_t* h) {
 typedef struct { int64_t id; bool ok; } upd_gv_scan_t;
 
 /* Clears `s->ok` at a read of `s->id` outside an elementwise position, in a
- * table, a dict or a lambda (not walked). Depth was checked by upd_gv_names. */
-static void upd_gv_walk(ray_t* e, upd_gv_scan_t* s, bool elem) {
-    if (!e || !s->ok) return;
+ * table, a dict or a lambda (not walked). Check stack room here too:
+ * the name scan runs with different frames and cannot vouch for this walk. */
+static ray_t* upd_gv_walk(ray_t* e, upd_gv_scan_t* s, bool elem) {
+    if (!e) return NULL;
     if (e->type == -RAY_SYM) {
         if (!(e->attrs & ATTR_QUOTED) && e->i64 == s->id && !elem) s->ok = false;
-        return;
+        return NULL;
     }
     if (e->type == RAY_DICT || e->type == RAY_TABLE || e->type == RAY_LAMBDA) {
         if (!(e->attrs & ATTR_QUOTED)) s->ok = false;
-        return;
+        return NULL;
     }
-    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return;
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return NULL;
+    if (ray_stack_short()) return query_stack_error("update");
     ray_t** es = (ray_t**)ray_data(e);
     /* Every enclosing call must pass cells through. In particular, an
      * arithmetic subexpression under reverse, set or let stays whole. */
     bool args = elem && upd_gv_elementwise_head(es[0]);
-    upd_gv_walk(es[0], s, false);
-    for (int64_t i = 1; i < e->len; i++) upd_gv_walk(es[i], s, args);
+    for (int64_t i = 0; i < e->len && s->ok; i++) {
+        ray_t* err = upd_gv_walk(es[i], s, i != 0 && args);
+        if (err) return err;
+    }
+    return NULL;
 }
 
 /* Count potential names before allocating, then collect distinct names in
  * the same traversal. Check heads too: upd_gv_walk visits them to rule out
  * whole-value reads, even though a head is never a binding candidate. */
-static ray_t* upd_gv_names(ray_t* e, int64_t* out, size_t* n, bool head, int depth) {
-    if (!e) return NULL;
-    if (depth > 64) return ray_error("limit", "update: expression nested too deep for global vector binding");
-    if (e->attrs & ATTR_QUOTED) return NULL;
+static ray_t* upd_gv_names(ray_t* e, int64_t* out, size_t* n, bool head) {
+    if (!e || (e->attrs & ATTR_QUOTED)) return NULL;
     if (e->type == -RAY_SYM && !head) {
         if (out) {
             for (size_t i = 0; i < *n; i++) if (out[i] == e->i64) return NULL;
@@ -24632,9 +24635,10 @@ static ray_t* upd_gv_names(ray_t* e, int64_t* out, size_t* n, bool head, int dep
         }
         (*n)++;
     } else if (e->type == RAY_LIST) {
+        if (ray_stack_short()) return query_stack_error("update");
         ray_t** es = (ray_t**)ray_data(e);
         for (int64_t i = 0; i < e->len; i++) {
-            ray_t* err = upd_gv_names(es[i], out, n, head || i == 0, depth + 1);
+            ray_t* err = upd_gv_names(es[i], out, n, head || i == 0);
             if (err) return err;
         }
     }
@@ -24642,9 +24646,9 @@ static ray_t* upd_gv_names(ray_t* e, int64_t* out, size_t* n, bool head, int dep
 }
 
 /* Compact the distinct names in place to the vectors read row by row. */
-static size_t upd_gv_rows(ray_t* e, ray_t* tbl, int64_t nrows, int64_t* syms, size_t nn) {
+static ray_t* upd_gv_rows(ray_t* e, ray_t* tbl, int64_t nrows, int64_t* syms, size_t* nn) {
     size_t n = 0;
-    for (size_t i = 0; i < nn; i++) {
+    for (size_t i = 0; i < *nn; i++) {
         int64_t id = syms[i];
         ray_col_meta_t m;
         if (ray_table_col_meta(tbl, id, &m) || ray_sym_is_dotted(id) || ray_env_has_lexical_local(id)) continue;
@@ -24652,10 +24656,12 @@ static size_t upd_gv_rows(ray_t* e, ray_t* tbl, int64_t nrows, int64_t* syms, si
         if (!v || RAY_IS_ERR(v) || !ray_is_vec(v) || v->type == RAY_STR || v->type == RAY_SYM ||
             v->len != nrows) continue;
         upd_gv_scan_t s = { id, true };
-        upd_gv_walk(e, &s, true);
+        ray_t* err = upd_gv_walk(e, &s, true);
+        if (err) return err;
         if (s.ok) syms[n++] = id;
     }
-    return n;
+    *nn = n;
+    return NULL;
 }
 
 static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
@@ -24666,7 +24672,7 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
     if (ncols_max < 1) ncols_max = 1;
     size_t gv_max = 0;
     if (g_upd_row_tbl && tbl == g_upd_row_tbl && nrows > 0 && !query_expr_effect_free(expr)) {
-        ray_t* err = upd_gv_names(expr, NULL, &gv_max, false, 0);
+        ray_t* err = upd_gv_names(expr, NULL, &gv_max, false);
         if (err) return err;
     }
     /* Keep the global names in the same scratch block as the column refs,
@@ -24699,10 +24705,9 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
     int64_t* gv_syms = (int64_t*)(marked + ncols_max);
     size_t n_gv = 0;
     if (gv_max) {
-        size_t nn = 0;
-        ray_t* err = upd_gv_names(expr, gv_syms, &nn, false, 0);
+        ray_t* err = upd_gv_names(expr, gv_syms, &n_gv, false);
+        if (!err) err = upd_gv_rows(expr, tbl, nrows, gv_syms, &n_gv);
         if (err) { scratch_free(refs_hdr); return err; }
-        n_gv = upd_gv_rows(expr, tbl, nrows, gv_syms, nn);
     }
 
     if (ray_env_push_query_scope() != RAY_OK) { scratch_free(refs_hdr); return ray_env_scope_limit(); }
