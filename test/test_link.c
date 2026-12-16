@@ -43,6 +43,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <string.h>
+#include <errno.h>
 
 /* Tests run inside a runtime so the env is alive (link target lookup
  * needs that).  Use the same setup/teardown shape as test_lang.c. */
@@ -1267,7 +1268,505 @@ static test_result_t test_link_vm_eval_propagates_parted_error(void) {
     PASS();
 }
 
+/* ─── Long column paths: the .link sidecar at 1013..1020 bytes (#2945) ──
+ *
+ * A linked save of an L-byte column path creates `<col>.tmp` (L + 4 bytes)
+ * and `<col>.link.tmp` (L + 9), and leaves `<col>.link` (L + 5); the runtime
+ * refuses L > 1019 itself (its .tmp name).  Whether the scratch filesystem
+ * holds those names is not a property of the platform: it depends on how
+ * long the runner's scratch root ($TMPDIR) is, on the kernel's path limit
+ * (4096 bytes on Linux, 1024 with the NUL on macOS, MAX_PATH on Windows) and
+ * on the mount's name limit.  So each long case probes, under the actual
+ * scratch root, the names it needs, and then:
+ *  - every name fits: the linked column round-trips (load and mmap),
+ *  - the column and its .tmp fit but `.link.tmp` does not (L >= 1015 under a
+ *    1024-byte PATH_MAX): the linked save is refused with RAY_ERR_IO and the
+ *    existing column and sidecar are unchanged.  The link is never silently
+ *    dropped by writing the column without it,
+ *  - the column path itself cannot be made there: SKIP, naming the length,
+ *    the root and the reason.  Nothing else skips.
+ * The short-path controls (length 0 below) are mandatory: a probe or check
+ * that fails there fails the test. */
+
+#define TMP_LINK_LONG_ROOT "/tmp/rf_ll"     /* short: leaves the long cases room */
+
+/* What the scratch filesystem lets a column path have. */
+typedef struct {
+    bool tmp;        /* <col>.tmp: a save can stage the column        */
+    bool link;       /* <col>.link: a sidecar can be left and read    */
+    bool link_tmp;   /* <col>.link.tmp: a linked save can stage it     */
+} link_long_fit_t;
+
+/* out := a + b + c, false when it does not fit cap (no snprintf: the
+ * paths here are of runtime length). */
+static bool link_long_join(char* out, size_t cap, const char* a, const char* b, const char* c) {
+    size_t la = strlen(a), lb = strlen(b), lc = strlen(c);
+    if (la + lb + lc >= cap) return false;
+    memcpy(out, a, la);
+    memcpy(out + la, b, lb);
+    memcpy(out + la + lb, c, lc + 1);
+    return true;
+}
+
+/* buf := base extended by "/x..." components (each name under 255 bytes)
+ * to exactly n bytes.  False when n does not fit cap or is too short. */
+static bool link_long_dir(char* buf, size_t cap, const char* base, size_t n) {
+    size_t len = strlen(base);
+    if (n >= cap || n < len + 2) return false;
+    memcpy(buf, base, len);
+    size_t pos = len, rem = n - len;
+    while (rem > 0) {
+        /* A segment is "/" plus seg-1 name bytes; rem never becomes 1. */
+        size_t seg = rem > 202 ? 201 : rem;
+        buf[pos++] = '/';
+        memset(buf + pos, 'x', seg - 1);
+        pos += seg - 1;
+        rem -= seg;
+    }
+    buf[pos] = '\0';
+    return true;
+}
+
+static bool link_long_exists(const char* col, const char* sfx) {
+    char p[1100];
+    if (!link_long_join(p, sizeof p, col, sfx, "")) return false;
+    struct stat st;
+    return stat(p, &st) == 0;
+}
+
+/* Can the filesystem create the file col+sfx?  Creates and removes it. */
+static bool link_long_probe(const char* col, const char* sfx, int* err) {
+    char p[1100];
+    if (!link_long_join(p, sizeof p, col, sfx, "")) { *err = ENAMETOOLONG; return false; }
+    errno = 0;
+    FILE* f = fopen(p, "wb");
+    if (!f) { *err = errno; return false; }
+    fclose(f);
+    (void)remove(p);
+    return true;
+}
+
+/* The why of a case that cannot run, in ray_test_fail_buf (SKIP or FAIL). */
+static const char* link_long_why(size_t L, const char* what, int err) {
+    const char* root = ray_test_tmp_root();
+    snprintf(ray_test_fail_buf, sizeof ray_test_fail_buf,
+             "%zu-byte column path: %s (%s) under the %zu-byte scratch root %s",
+             L, what, err ? strerror(err) : "path limit", strlen(root), root);
+    return ray_test_fail_buf;
+}
+
+/* col := an L-byte column path <dir>/<leaf> under base, its directory
+ * created, and *fit what the filesystem holds beside it (probed).  L == 0
+ * is the short control path <base>/s/<leaf>.  False, with the reason in
+ * ray_test_fail_buf, when the column itself, or (need_tmp) its .tmp, cannot
+ * be made there; and for the short control when any of its names cannot. */
+static bool link_long_prepare(char* col, size_t cap, const char* base, size_t L,
+                              const char* leaf, bool need_tmp, link_long_fit_t* fit) {
+    char dir[1100];
+    *fit = (link_long_fit_t){ false, false, false };
+    if (L == 0) {
+        if (!link_long_join(dir, sizeof dir, base, "/s", "")) {
+            link_long_why(strlen(base) + 4, "the short control path does not fit 1100 bytes", ENAMETOOLONG);
+            return false;
+        }
+    } else {
+        size_t tail = 1 + strlen(leaf);
+        if (L < tail || !link_long_dir(dir, sizeof dir, base, L - tail)) {
+            link_long_why(L, "the scratch root leaves no room for it", ENAMETOOLONG);
+            return false;
+        }
+    }
+    errno = 0;
+    if (ray_test_mkdir_p(dir) != 0) {
+        link_long_why(L, "its directory cannot be created", errno);
+        return false;
+    }
+    if (!link_long_join(col, cap, dir, "/", leaf)) {
+        link_long_why(L, "the column path does not fit its buffer", ENAMETOOLONG);
+        return false;
+    }
+    if (L == 0 && strlen(col) > 1019) {   /* the runtime's own column path limit */
+        link_long_why(strlen(col), "the short control is past the 1019-byte column path limit", ENAMETOOLONG);
+        return false;
+    }
+    int err = 0;
+    if (!link_long_probe(col, "", &err)) {
+        link_long_why(L, "the column file cannot be created", err);
+        return false;
+    }
+    fit->tmp      = link_long_probe(col, ".tmp", &err);
+    if (need_tmp && !fit->tmp) {
+        link_long_why(L, "the column's .tmp cannot be created", err);
+        return false;
+    }
+    fit->link     = link_long_probe(col, ".link", &err);
+    fit->link_tmp = link_long_probe(col, ".link.tmp", &err);
+    if (L == 0 && !(fit->tmp && fit->link && fit->link_tmp)) {
+        link_long_why(strlen(col), "a short control name cannot be created", err);
+        return false;
+    }
+    return true;
+}
+
+/* A case that cannot run: the short control fails, a long length skips. */
+#define LINK_LONG_PREP(col, base, L, leaf, need_tmp, fit) do {                     \
+    if (!link_long_prepare((col), sizeof (col), (base), (L), (leaf), (need_tmp), &(fit))) { \
+        if ((L) == 0) return (test_result_t){ TEST_FAIL, ray_test_fail_buf };      \
+        SKIP(ray_test_fail_buf);                                                   \
+    }                                                                              \
+    if ((L) != 0) TEST_ASSERT_EQ_I(strlen(col), (L));                              \
+} while (0)
+
+static long link_long_slurp(const char* p, unsigned char* buf, size_t cap) {
+    FILE* f = fopen(p, "rb");
+    if (!f) return -1;
+    size_t n = fread(buf, 1, cap, f);
+    int eof = feof(f);
+    fclose(f);
+    return eof ? (long)n : -1;
+}
+
+static bool link_long_write(const char* p, const void* data, size_t n) {
+    FILE* f = fopen(p, "wb");
+    if (!f) return false;
+    size_t w = fwrite(data, 1, n, f);
+    return (fclose(f) == 0) && w == n;
+}
+
+/* The sidecar of col holds exactly `want` (the target sym name). */
+static bool link_long_sidecar_is(const char* col, const char* want) {
+    char lp[1100];
+    if (!link_long_join(lp, sizeof lp, col, ".link", "")) return false;
+    unsigned char b[64];
+    long n = link_long_slurp(lp, b, sizeof b);
+    return n >= 0 && (size_t)n == strlen(want) && memcmp(b, want, (size_t)n) == 0;
+}
+
+static bool link_long_name_is(ray_t* v, const char* name) {
+    if (!(v->attrs & RAY_ATTR_HAS_LINK)) return false;
+    ray_t* s = ray_sym_str(v->link_target);
+    return s && ray_str_len(s) == strlen(name) &&
+           memcmp(ray_str_ptr(s), name, strlen(name)) == 0;
+}
+
+static bool link_long_vec_is(ray_t* v, const int64_t* want, int64_t n) {
+    if (RAY_IS_ERR(v) || v->len != n) return false;
+    const int64_t* d = (const int64_t*)ray_data(v);
+    for (int64_t i = 0; i < n; i++) if (d[i] != want[i]) return false;
+    return true;
+}
+
+/* A fresh base directory and the "custs" target table bound. */
+static int64_t link_long_begin(const char* base) {
+    (void)ray_test_rm_rf(base);
+    ray_t* target = build_target_table("custs");
+    int64_t custs_sym = ray_sym_intern("custs", 5);
+    ray_env_set(custs_sym, target);
+    ray_release(target);
+    return custs_sym;
+}
+
+/* A linked I64 column saved, sidecar-checked and reloaded at length L (both
+ * load paths), and an unlinked control beside it at the same length.  Where
+ * the filesystem cannot hold `<col>.link.tmp`, the linked save is refused
+ * with RAY_ERR_IO and leaves nothing behind. */
+static test_result_t link_long_roundtrip_at(size_t L) {
+    const char* base = ray_test_tmp(TMP_LINK_LONG_ROOT "/rt");
+    int64_t custs_sym = link_long_begin(base);
+    int64_t rids[] = { 0, 1, 2 };
+    char col[1100], ucol[1100];
+    link_long_fit_t fit, ufit;
+    LINK_LONG_PREP(col, base, L, "c", true, fit);
+    LINK_LONG_PREP(ucol, base, L, "u", true, ufit);
+
+    ray_t* w = make_i64_vec(rids, 3);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(ray_link_attach(&w, custs_sym)));
+    if (fit.link_tmp) {
+        TEST_ASSERT_EQ_I(ray_col_save(w, col), RAY_OK);
+        TEST_ASSERT_TRUE(link_long_sidecar_is(col, "custs"));
+        TEST_ASSERT_FALSE(link_long_exists(col, ".tmp"));
+        TEST_ASSERT_FALSE(link_long_exists(col, ".link.tmp"));
+
+        ray_t* loaded = ray_col_load(col);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(loaded));
+        TEST_ASSERT_TRUE(link_long_name_is(loaded, "custs"));
+        TEST_ASSERT_EQ_I(loaded->link_target, custs_sym);
+        TEST_ASSERT_TRUE(link_long_vec_is(loaded, rids, 3));
+        ray_release(loaded);
+
+        ray_t* mapped = ray_col_mmap(col);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(mapped));
+        TEST_ASSERT_TRUE(link_long_name_is(mapped, "custs"));
+        TEST_ASSERT_EQ_I(mapped->link_target, custs_sym);
+        TEST_ASSERT_TRUE(link_long_vec_is(mapped, rids, 3));
+        ray_release(mapped);
+    } else {
+        /* The sidecar cannot be staged here: refused, not saved unlinked. */
+        TEST_ASSERT_EQ_I(ray_col_save(w, col), RAY_ERR_IO);
+        TEST_ASSERT_FALSE(link_long_exists(col, ""));
+        TEST_ASSERT_FALSE(link_long_exists(col, ".tmp"));
+        TEST_ASSERT_FALSE(link_long_exists(col, ".link"));
+    }
+    ray_release(w);
+
+    /* Unlinked control at the same length: plain read, no sidecar. */
+    ray_t* plain = make_i64_vec(rids, 3);
+    TEST_ASSERT_EQ_I(ray_col_save(plain, ucol), RAY_OK);
+    TEST_ASSERT_FALSE(link_long_exists(ucol, ".link"));
+    TEST_ASSERT_FALSE(link_long_exists(ucol, ".tmp"));
+    ray_t* uloaded = ray_col_load(ucol);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(uloaded));
+    TEST_ASSERT_FALSE(uloaded->attrs & RAY_ATTR_HAS_LINK);
+    TEST_ASSERT_TRUE(link_long_vec_is(uloaded, rids, 3));
+    ray_release(uloaded);
+    ray_release(plain);
+
+    (void)ray_test_rm_rf(base);
+    PASS();
+}
+
+/* An unlinked save over a linked column removes the stale sidecar, so the
+ * reload is unlinked.  The sidecar comes from a linked save where one can be
+ * staged, else (only `.link` fits) is written as a stale file by hand. */
+static test_result_t link_long_unlinked_clears_at(size_t L) {
+    const char* base = ray_test_tmp(TMP_LINK_LONG_ROOT "/st");
+    int64_t custs_sym = link_long_begin(base);
+    int64_t rids[] = { 0, 1, 2 };
+    char col[1100], lp[1100];
+    link_long_fit_t fit;
+    LINK_LONG_PREP(col, base, L, "c", true, fit);
+    TEST_ASSERT_TRUE(link_long_join(lp, sizeof lp, col, ".link", ""));
+
+    if (fit.link_tmp) {
+        ray_t* w = make_i64_vec(rids, 3);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(ray_link_attach(&w, custs_sym)));
+        TEST_ASSERT_EQ_I(ray_col_save(w, col), RAY_OK);
+        ray_release(w);
+    } else if (fit.link) {
+        TEST_ASSERT_TRUE(link_long_write(lp, "custs", 5));
+    }
+    if (fit.link) TEST_ASSERT_TRUE(link_long_sidecar_is(col, "custs"));
+
+    ray_t* plain = make_i64_vec(rids, 3);
+    TEST_ASSERT_EQ_I(ray_col_save(plain, col), RAY_OK);
+    TEST_ASSERT_FALSE(link_long_exists(col, ".link"));
+    ray_t* loaded = ray_col_load(col);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(loaded));
+    TEST_ASSERT_FALSE(loaded->attrs & RAY_ATTR_HAS_LINK);
+    TEST_ASSERT_TRUE(link_long_vec_is(loaded, rids, 3));
+    ray_release(loaded);
+    ray_release(plain);
+
+    (void)ray_test_rm_rf(base);
+    PASS();
+}
+
+/* A linked save that cannot stage its sidecar is refused before the column
+ * is replaced: the old column and sidecar keep their bytes and no .tmp is
+ * left.  Where `.link.tmp` fits, the test blocks it with a directory (which
+ * the save must leave alone); where it does not, the filesystem refuses it. */
+static test_result_t link_long_sidecar_refused_at(size_t L) {
+    const char* base = ray_test_tmp(TMP_LINK_LONG_ROOT "/rf");
+    int64_t custs_sym = link_long_begin(base);
+    int64_t rids[] = { 0, 1, 2 };
+    int64_t new_vals[] = { 7, 8, 9 };
+    char col[1100], blocker[1100], lp[1100];
+    link_long_fit_t fit;
+    LINK_LONG_PREP(col, base, L, "c", true, fit);
+    if (!fit.link) SKIP(link_long_why(L, "its .link cannot be created to hold the old sidecar", ENAMETOOLONG));
+    TEST_ASSERT_TRUE(link_long_join(blocker, sizeof blocker, col, ".link.tmp", ""));
+    TEST_ASSERT_TRUE(link_long_join(lp, sizeof lp, col, ".link", ""));
+
+    /* The existing linked column: saved, or (no .link.tmp here) by hand. */
+    ray_t* w = make_i64_vec(rids, 3);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(ray_link_attach(&w, custs_sym)));
+    if (fit.link_tmp) {
+        TEST_ASSERT_EQ_I(ray_col_save(w, col), RAY_OK);
+    } else {
+        static const unsigned char old[] = "existing column bytes";
+        TEST_ASSERT_TRUE(link_long_write(col, old, sizeof old - 1));
+        TEST_ASSERT_TRUE(link_long_write(lp, "custs", 5));
+    }
+    static unsigned char before[4096], after[4096];
+    long nb = link_long_slurp(col, before, sizeof before);
+    TEST_ASSERT_TRUE(nb > 0);
+
+    /* A directory where the sidecar's staging file goes: fopen cannot open it. */
+    if (fit.link_tmp) TEST_ASSERT_EQ_I(ray_test_mkdir_p(blocker), 0);
+
+    ray_t* w2 = make_i64_vec(new_vals, 3);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(ray_link_attach(&w2, custs_sym)));
+    TEST_ASSERT_EQ_I(ray_col_save(w2, col), RAY_ERR_IO);
+
+    long na = link_long_slurp(col, after, sizeof after);
+    TEST_ASSERT_EQ_I(na, nb);
+    TEST_ASSERT_MEM_EQ((size_t)nb, before, after);
+    TEST_ASSERT_TRUE(link_long_sidecar_is(col, "custs"));
+    TEST_ASSERT_FALSE(link_long_exists(col, ".tmp"));
+    if (fit.link_tmp) {
+        struct stat st;
+        TEST_ASSERT_EQ_I(stat(blocker, &st), 0);
+        TEST_ASSERT_TRUE(S_ISDIR(st.st_mode));
+        ray_t* loaded = ray_col_load(col);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(loaded));
+        TEST_ASSERT_TRUE(link_long_name_is(loaded, "custs"));
+        TEST_ASSERT_TRUE(link_long_vec_is(loaded, rids, 3));
+        ray_release(loaded);
+    }
+
+    ray_release(w2);
+    ray_release(w);
+    (void)ray_test_rm_rf(base);
+    PASS();
+}
+
+/* Block only the final rename: staging succeeds and the column is published.
+ * The empty directory is not a stale sidecar owned by the writer. */
+static test_result_t test_link_final_sidecar_directory(void) {
+    const char* base = ray_test_tmp(TMP_LINK_LONG_ROOT "/final");
+    int64_t custs_sym = link_long_begin(base);
+    char col[1100], blocker[1100];
+    TEST_ASSERT_TRUE(link_long_join(col, sizeof col, base, "/c", ""));
+    TEST_ASSERT_TRUE(link_long_join(blocker, sizeof blocker, col, ".link", ""));
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(blocker), 0);
+
+    int64_t rids[] = { 0, 1, 2 };
+    ray_t* w = make_i64_vec(rids, 3);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(ray_link_attach(&w, custs_sym)));
+    TEST_ASSERT_EQ_I(ray_col_save(w, col), RAY_ERR_IO);
+    ray_release(w);
+
+    struct stat st;
+    TEST_ASSERT_EQ_I(stat(blocker, &st), 0);
+    TEST_ASSERT_TRUE(S_ISDIR(st.st_mode));
+    TEST_ASSERT_TRUE(link_long_exists(col, ""));
+    TEST_ASSERT_FALSE(link_long_exists(col, ".tmp"));
+    TEST_ASSERT_FALSE(link_long_exists(col, ".link.tmp"));
+    (void)ray_test_rm_rf(base);
+    PASS();
+}
+
+/* Short-path controls: the same checks at a short path, mandatory. */
+static test_result_t test_link_long_path_short_control(void) {
+    test_result_t r = link_long_roundtrip_at(0);
+    if (r.status != TEST_PASS) return r;
+    r = link_long_unlinked_clears_at(0);
+    if (r.status != TEST_PASS) return r;
+    return link_long_sidecar_refused_at(0);
+}
+
+/* 1013 was saved and loaded with its link before #2945; 1014..1017 lost it
+ * on save, 1018..1019 on save and load. */
+#define LINK_LONG_RT(L) \
+    static test_result_t test_link_long_path_roundtrip_##L(void) { return link_long_roundtrip_at(L); }
+LINK_LONG_RT(1013)
+LINK_LONG_RT(1014)
+LINK_LONG_RT(1017)
+LINK_LONG_RT(1018)
+LINK_LONG_RT(1019)
+static test_result_t test_link_long_path_unlinked_clears_1014(void) { return link_long_unlinked_clears_at(1014); }
+static test_result_t test_link_long_path_unlinked_clears_1018(void) { return link_long_unlinked_clears_at(1018); }
+static test_result_t test_link_long_path_sidecar_refused_1018(void) { return link_long_sidecar_refused_at(1018); }
+
+/* A sidecar written in a short directory follows the directory when it is
+ * moved to a 1018-byte column path, and back: both loads see the target. */
+static test_result_t test_link_long_path_moved_directory(void) {
+    const char* base = ray_test_tmp(TMP_LINK_LONG_ROOT "/mv");
+    int64_t custs_sym = link_long_begin(base);
+    int64_t rids[] = { 0, 1, 2 };
+
+    /* The long destination, probed, then emptied for the rename. */
+    char longcol[1100], longdir[1100];
+    link_long_fit_t fit;
+    LINK_LONG_PREP(longcol, base, 1018, "c", false, fit);
+    if (!fit.link) SKIP(link_long_why(1018, "its .link cannot be created to carry the sidecar", ENAMETOOLONG));
+    TEST_ASSERT_TRUE(link_long_join(longdir, sizeof longdir, longcol, "", ""));
+    *strrchr(longdir, '/') = '\0';
+    TEST_ASSERT_EQ_I(rmdir(longdir), 0);
+
+    char shortdir[1100], shortcol[1100];
+    TEST_ASSERT_TRUE(link_long_join(shortdir, sizeof shortdir, base, "/src", ""));
+    TEST_ASSERT_TRUE(link_long_join(shortcol, sizeof shortcol, shortdir, "/c", ""));
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(shortdir), 0);
+
+    ray_t* w = make_i64_vec(rids, 3);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(ray_link_attach(&w, custs_sym)));
+    TEST_ASSERT_EQ_I(ray_col_save(w, shortcol), RAY_OK);
+
+    TEST_ASSERT_EQ_I(rename(shortdir, longdir), 0);
+    TEST_ASSERT_TRUE(link_long_sidecar_is(longcol, "custs"));
+
+    ray_t* moved = ray_col_load(longcol);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(moved));
+    TEST_ASSERT_TRUE(link_long_name_is(moved, "custs"));
+    TEST_ASSERT_EQ_I(moved->link_target, custs_sym);
+    TEST_ASSERT_TRUE(link_long_vec_is(moved, rids, 3));
+    ray_t* mapped = ray_col_mmap(longcol);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(mapped));
+    TEST_ASSERT_EQ_I(mapped->link_target, custs_sym);
+
+    /* And back to a short directory. */
+    char backdir[1100], backcol[1100];
+    TEST_ASSERT_TRUE(link_long_join(backdir, sizeof backdir, base, "/back", ""));
+    TEST_ASSERT_EQ_I(rename(longdir, backdir), 0);
+    TEST_ASSERT_TRUE(link_long_join(backcol, sizeof backcol, backdir, "/c", ""));
+    ray_t* back = ray_col_load(backcol);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(back));
+    TEST_ASSERT_TRUE(link_long_name_is(back, "custs"));
+
+    ray_release(back);
+    ray_release(mapped);
+    ray_release(moved);
+    ray_release(w);
+    (void)ray_test_rm_rf(base);
+    PASS();
+}
+
+/* A column path one byte past what the column's own .tmp allows (1020) is
+ * refused before anything is written: the existing column, and its sidecar
+ * where the filesystem holds one, are unchanged. */
+static test_result_t test_link_long_path_over_limit_refused(void) {
+    const char* base = ray_test_tmp(TMP_LINK_LONG_ROOT "/ov");
+    int64_t custs_sym = link_long_begin(base);
+    int64_t rids[] = { 0, 1, 2 };
+    char col[1100], lp[1100];
+    link_long_fit_t fit;
+    LINK_LONG_PREP(col, base, 1020, "c", false, fit);
+    TEST_ASSERT_TRUE(link_long_join(lp, sizeof lp, col, ".link", ""));
+
+    static const unsigned char old[] = "existing column bytes";
+    TEST_ASSERT_TRUE(link_long_write(col, old, sizeof old - 1));
+    if (fit.link) TEST_ASSERT_TRUE(link_long_write(lp, "custs", 5));
+
+    ray_t* w = make_i64_vec(rids, 3);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(ray_link_attach(&w, custs_sym)));
+    TEST_ASSERT_EQ_I(ray_col_save(w, col), RAY_ERR_IO);
+
+    static unsigned char after[256];
+    long na = link_long_slurp(col, after, sizeof after);
+    TEST_ASSERT_EQ_I(na, (long)(sizeof old - 1));
+    TEST_ASSERT_MEM_EQ(sizeof old - 1, old, after);
+    if (fit.link) TEST_ASSERT_TRUE(link_long_sidecar_is(col, "custs"));
+    TEST_ASSERT_FALSE(link_long_exists(col, ".tmp"));
+
+    ray_release(w);
+    (void)ray_test_rm_rf(base);
+    PASS();
+}
+
 const test_entry_t link_entries[] = {
+    { "link/final_sidecar_directory",       test_link_final_sidecar_directory,       link_setup, link_teardown },
+    { "link/long_path_short_control",       test_link_long_path_short_control,       link_setup, link_teardown },
+    { "link/long_path_roundtrip_1013",      test_link_long_path_roundtrip_1013,      link_setup, link_teardown },
+    { "link/long_path_roundtrip_1014",      test_link_long_path_roundtrip_1014,      link_setup, link_teardown },
+    { "link/long_path_roundtrip_1017",      test_link_long_path_roundtrip_1017,      link_setup, link_teardown },
+    { "link/long_path_roundtrip_1018",      test_link_long_path_roundtrip_1018,      link_setup, link_teardown },
+    { "link/long_path_roundtrip_1019",      test_link_long_path_roundtrip_1019,      link_setup, link_teardown },
+    { "link/long_path_moved_directory",     test_link_long_path_moved_directory,     link_setup, link_teardown },
+    { "link/long_path_unlinked_clears_1014", test_link_long_path_unlinked_clears_1014, link_setup, link_teardown },
+    { "link/long_path_unlinked_clears_1018", test_link_long_path_unlinked_clears_1018, link_setup, link_teardown },
+    { "link/long_path_sidecar_refused_1018", test_link_long_path_sidecar_refused_1018, link_setup, link_teardown },
+    { "link/long_path_over_limit_refused",  test_link_long_path_over_limit_refused,  link_setup, link_teardown },
     { "link/attach_basic",                   test_link_attach_basic,                  link_setup, link_teardown },
     { "link/reject_wrong_type",              test_link_reject_wrong_type,             link_setup, link_teardown },
     { "link/reject_unknown_target",          test_link_reject_unknown_target,         link_setup, link_teardown },
