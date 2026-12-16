@@ -120,7 +120,7 @@ Each thread caches at most 1024 partition tables, evicting the least recently mo
 
 Returns a single logical table assembled from every partition directory under `db_root/tbl_name/`. The result carries a virtual `MAPCOMMON` partition column derived from directory names, and every data column is a `RAY_PARTED_*` view over the segment files. Supported `select` shapes can prune partitions using literal bounds on the virtual column or on a date part of it (`(== (yyyy date) 2024)`), and on a data column whose partitions carry statistics (see below); see [Partition Pruning](../storage/index.md#partition-pruning) for admission limits and conservative declines.
 
-The directory names decide the key type and the partition order. `YYYY.MM.DD` names give a `date` column; `YYYY.MM.DD.HH.MM.SS` names (a real calendar date and a time of day, seconds precision, a year whose nanoseconds fit `int64` — about 1708 to 2292) give a `timestamp` `part` column, in chronological order; digit-only names give an `int64` `part` column and are ordered by value, so `1`, `2`, `10` load as `[1 2 10]` with no zero-padding; any other digit/dot names give a `sym` `part` column in name order. A set that mixes these forms, or holds an impossible date, time or year, is a `sym` set. A digit-only name that does not fit `int64` is rejected as `corrupt`, and the message names the directory.
+The directory names decide the key type and the partition order. `YYYY.MM.DD` names give a `date` column; `YYYY.MM.DD.HH.MM.SS` names (a real calendar date and a time of day, seconds precision, a year whose nanoseconds fit `int64` — about 1708 to 2292) give a `timestamp` `part` column, in chronological order; digit-only names give an `int64` `part` column and are ordered by value, so `1`, `2`, `10` load as `[1 2 10]` with no zero-padding; any other digit/dot names give a `sym` `part` column in name order. A set that mixes these forms, or holds an impossible date, time or year, is a `sym` set. In a set where every name is digit-only, a name that does not fit `int64` is rejected as `corrupt`, and the message names the directory; in a set that also has other names it is an ordinary `sym` key.
 
 !!! note "Compatibility"
     `YYYY.MM.DD.HH.MM.SS` names used to load as a `sym` `part` column; they now load as `timestamp`. Mixed sets are unchanged.
@@ -166,7 +166,7 @@ A refusal is a `corrupt` error that names the partition directory, for example `
 (try (.db.parted.get root 't) (fn [e] e))
 ```
 
-Errors: `domain` (arity != 2, `tbl_name` invalid, or the root empty or over 1023 bytes), `type` (root not a string or name not a sym), `name` (sym ID unknown), `corrupt` (a digit-only partition name that does not fit `int64`, or a partition whose columns do not match the first partition's, see [Partitions with different columns](#partitions-with-different-columns)).
+Errors: `domain` (arity != 2, `tbl_name` invalid, or the root empty or over 1023 bytes), `type` (root not a string or name not a sym), `name` (sym ID unknown), `corrupt` (an all-digit partition set with a name that does not fit `int64`, or a partition whose columns do not match the first partition's, see [Partitions with different columns](#partitions-with-different-columns)).
 
 ### Pruning by partition statistics
 
