@@ -32,8 +32,8 @@ A string column file written by the current engine stores the content hash of ev
 
 | Function | Description |
 |---|---|
-| `ray_col_save(vec, path)` | Write a vector to a column file. Handles slices, sentinel nulls, and string pools transparently. |
-| `ray_col_load(path)` | Read a column file into a heap-allocated vector. The file is read entirely into memory. |
+| `ray_col_save(vec, path)` | Write a vector to a column file. Handles slices, sentinel nulls, and string pools transparently. A linked column's `<path>.link` sidecar is written with it; if the sidecar cannot be staged the save fails and the existing column and sidecar are left unchanged. |
+| `ray_col_load(path)` | Read a column file into a heap-allocated vector. The file is read entirely into memory. A `<path>.link` sidecar re-attaches the link at any path length. |
 | `ray_col_mmap(path)` | Memory-map a column file. A generation-0 file is zero-copy: the returned vector points directly into the mapped file pages. Ideal for large datasets that exceed available RAM. A compressed (generation-2) file is mapped too, but the column decodes into heap memory the first time it is read. |
 
 ```c

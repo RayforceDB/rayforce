@@ -1258,7 +1258,8 @@ static test_result_t test_gen0_fallback(void) {
     ray_release(l);
 
     v = i64_ramp(100);
-    v->attrs |= RAY_ATTR_HAS_LINK;                       /* link bit only: ineligible */
+    v->attrs |= RAY_ATTR_HAS_LINK;                       /* link: ineligible */
+    v->link_target = ray_sym_intern("custs", 5);         /* a save must name its target (#2945) */
     e = ray_col_save_gen(v, ray_test_tmp(ENCFMT_TMP "/fk"), 2);
     TEST_ASSERT_EQ_I(e, ray_col_save(v, ray_test_tmp(ENCFMT_TMP "/fk0")));
     TEST_ASSERT_TRUE(files_equal(ray_test_tmp(ENCFMT_TMP "/fk"), ray_test_tmp(ENCFMT_TMP "/fk0")));   /* the gen-0 bytes */
