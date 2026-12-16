@@ -45692,13 +45692,14 @@ static bool walk_keeps_form(ray_t* h);
 static bool split_agg_one_value(ray_t* agg, ray_t* keys, ray_t* vals, int64_t before, ray_t* tbl, int depth);
 
 /* `e`, named in an aggregate of an earlier aggregate output, read for the
- * outputs it names: 1 when one names an earlier aggregate output read as
- * one value, 2 when one names an earlier output that is no
- * aggregate, 0 when none names an output, -1 when that is not known.  An
- * aggregate output known to be more than one value ({a: (first l)} over a
- * list column l, a vector) is -1: read over the one row it would be a cell
- * of that row, (count a) 1, never its length; left whole the select reads
- * it as before. */
+ * outputs it names: bit 1 when one names an earlier aggregate output read
+ * as one value, bit 2 when one names an earlier output that is no
+ * aggregate, bit 4 when one names an earlier aggregate output known to be
+ * more than one value ({a: (first l)} over a list column l, a vector); 0
+ * when none names an output, -1 when that is not known.  The split takes
+ * no bit 4: read over the one row such an output would be a cell of that
+ * row, (count a) 1, never its length; select_plan_vector_output_bind reads
+ * it as the value it is. */
 static int agg_arg_prior_output(ray_t* e, ray_t* keys, ray_t* vals, int64_t before, ray_t* tbl, int depth) {
     if (!e || depth > 32) return -1;
     if (e->type == -RAY_SYM) {
@@ -45714,7 +45715,7 @@ static int agg_arg_prior_output(ray_t* e, ray_t* keys, ray_t* vals, int64_t befo
             if (sym_cell_runtime_id(keys, j) == e->i64) {
                 ray_t* o = ((ray_t**)ray_data(vals))[j];
                 if (!is_agg_expr(o)) return 2;
-                return split_agg_one_value(o, keys, vals, j, tbl, depth + 1) ? 1 : -1;
+                return split_agg_one_value(o, keys, vals, j, tbl, depth + 1) ? 1 : 4;
             }
         return -1;
     }
@@ -45823,6 +45824,7 @@ static bool split_agg_one_value(ray_t* agg, ray_t* keys, ray_t* vals, int64_t be
     return true;
 }
 
+static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned plan);
 static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned plan) {
     if (dict_get(dict, "by") || dict_get(dict, "nearest")) return NULL;
     ray_t* keys = ray_dict_keys(dict);
@@ -45851,6 +45853,10 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
      * split (#2793); all_one: every other output read over the one row is
      * known to be one value there */
     bool forced = false, all_one = true;
+    /* an aggregate of an earlier aggregate output of more than one value:
+     * no split reads it, nor an inner select of the split, which would
+     * read a global of its name; select_plan_vector_output_bind binds it */
+    bool many = false;
     for (int64_t i = 0; i < nd && fits; i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (select_clause_key(rid, kid)) continue;
@@ -45875,6 +45881,7 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
             for (int64_t a = 1; a < ray_len(v) && prior >= 0; a++) {
                 int r = expr_contains_agg(ae[a]) || !expr_reads_no_column(ae[a], tbl)
                       ? -1 : agg_arg_prior_output(ae[a], keys, vals, i, tbl, 0);
+                if (r > 0 && (r & 4)) { many = true; r = -1; }
                 prior = r < 0 ? -1 : (prior | r);
             }
             if (prior > 0) {
@@ -45924,7 +45931,7 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
     ray_t* result = NULL;
     if (plain_free && n_rw > 0) any_free = true;
     if (forced && all_one) any_free = true;
-    if (!fits || !any_free || n_out == 0) goto done;
+    if (many || !fits || !any_free || n_out == 0) goto done;
     ray_t* w = dict_get(dict, "where");
     if (where_names_missing_col(w, tbl)) goto done;
     {
@@ -46019,6 +46026,145 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
 done:
     for (int i = 0; i < n_rw; i++) ray_release(rws[i]);
     scratch_free(rw_hdr);
+    return result;
+}
+
+/* A keyless select of aggregates alone, one of which reads an earlier
+ * aggregate output known to be more than one value: {a: (first l) r:
+ * (count a)} over a list column l.  Such an output is a value, the vector
+ * [1 2 3], and the aggregate reading it is that call of it, (count a) 3,
+ * (first a) 1, as with a row-reading output beside them (#2793); never a
+ * global of its name, nor a column read over the select's one row, whose
+ * count would be 1.  The aggregates that name no output run first as one
+ * select, which reads from: and where:; each one that names earlier
+ * outputs is then evaluated in turn with those outputs bound to their
+ * values, and the one row is taken by a select of the outputs in order,
+ * which applies take:, asc: and desc:.  NULL when the query is no such
+ * select; else its result, or an error. */
+static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned plan) {
+    if (dict_get(dict, "by") || dict_get(dict, "nearest")) return NULL;
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
+    const int64_t* rid = select_clause_ids();
+    int64_t nd = ray_dict_len(dict);
+    ray_t** vs = (ray_t**)ray_data(vals);
+    /* bound[i]: output i names earlier outputs and is evaluated here */
+    ray_t* b_hdr = NULL;
+    bool* bound = (bool*)scratch_alloc(&b_hdr, (size_t)(nd > 0 ? nd : 1) * sizeof(bool));
+    if (!bound) return ray_error("oom", NULL);
+    bool many = false, ok_shape = true;
+    int64_t n_out = 0;
+    for (int64_t i = 0; i < nd && ok_shape; i++) {
+        bound[i] = false;
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (select_clause_key(rid, kid)) continue;
+        ray_t* v = vs[i];
+        n_out++;
+        /* an output that is no aggregate reads the rows, and that route
+         * binds the earlier outputs itself */
+        if (!is_agg_expr(v)) { ok_shape = false; break; }
+        if (i > 0 && keyless_reads_dotted_output(v, keys, i, -1, false, 0)) { ok_shape = false; break; }
+        ray_t** ae = (ray_t**)ray_data(v);
+        int prior = 0;
+        for (int64_t a = 1; a < ray_len(v) && prior >= 0; a++) {
+            int r;
+            if (!expr_names_output(ae[a], keys, 0)) r = 0;
+            else if (expr_contains_agg(ae[a]) || !expr_reads_no_column(ae[a], tbl)) r = -1;
+            else r = agg_arg_prior_output(ae[a], keys, vals, i, tbl, 0);
+            prior = r < 0 ? -1 : (prior | r);
+        }
+        if (prior < 0 || (prior & 2)) { ok_shape = false; break; }
+        if (prior & 4) many = true;
+        bound[i] = prior != 0;
+    }
+    ray_t* result = NULL;
+    if (!ok_shape || !many || n_out == 0) goto out;
+    ray_t* w = dict_get(dict, "where");
+    if (where_names_missing_col(w, tbl)) goto out;
+    /* the aggregates that name no output: from: and where: read the rows */
+    ray_t* ik = ray_sym_vec_new(RAY_SYM_W64, nd);
+    ray_t* iv = ray_list_new((int32_t)nd);
+    ray_t* ok = ray_sym_vec_new(RAY_SYM_W64, nd + 1);
+    ray_t* ov = ray_list_new((int32_t)(nd + 1));
+    bool good = ik && !RAY_IS_ERR(ik) && iv && !RAY_IS_ERR(iv) &&
+                ok && !RAY_IS_ERR(ok) && ov && !RAY_IS_ERR(ov);
+    int64_t n_inner = 0, n_outer = 0;
+    for (int64_t i = 0; good && i < nd; i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (select_clause_key(rid, kid)) {
+            good = kid == rid[0] || kid == rid[1] ? split_push(ik, &iv, &n_inner, kid, vs[i])
+                                                  : split_push(ok, &ov, &n_outer, kid, vs[i]);
+            continue;
+        }
+        ray_t* nm = ray_sym(kid);
+        good = nm && !RAY_IS_ERR(nm) && split_push(ok, &ov, &n_outer, kid, nm) &&
+               (bound[i] || split_push(ik, &iv, &n_inner, kid, vs[i]));
+        if (nm && !RAY_IS_ERR(nm)) ray_release(nm); else if (nm) ray_error_free(nm);
+    }
+    ray_t* one = NULL;
+    if (good) {
+        ray_t* inner = ray_dict_new(ik, iv);   /* consumes both */
+        ik = iv = NULL;
+        if (!inner || RAY_IS_ERR(inner)) { result = inner; good = false; }
+        else {
+            one = ray_select_impl(&inner, 1, plan | SELECT_SCALAR_AGGS_SPLIT);
+            ray_release(inner);
+            if (one && !RAY_IS_ERR(one) && ray_is_lazy(one)) one = ray_lazy_materialize(one);
+            if (!one || RAY_IS_ERR(one)) { result = one; one = NULL; good = false; }
+            else if (one->type != RAY_TABLE || ray_table_nrows(one) != 1) {
+                result = ray_error("domain", "select: aggregate of an earlier output");
+                good = false;
+            }
+        }
+    }
+    /* each output naming earlier ones, in order, with those bound to the
+     * values they hold: the latest of a name is the one read */
+    if (good && ray_env_push_scope() != RAY_OK) { result = ray_env_scope_limit(); good = false; }
+    else if (good) {
+        for (int64_t i = 0; good && i < nd; i++) {
+            int64_t kid = sym_cell_runtime_id(keys, i);
+            if (select_clause_key(rid, kid)) continue;
+            ray_t* x = NULL;
+            int alloc = 0;
+            if (bound[i]) {
+                x = ray_eval(vs[i]);
+                if (x && !RAY_IS_ERR(x) && ray_is_lazy(x)) x = ray_lazy_materialize(x);
+                if (!x || RAY_IS_ERR(x)) { result = x ? x : ray_error("oom", NULL); good = false; break; }
+                ray_t* cell = x;
+                ray_t* col = ray_enlist_fn(&cell, 1);
+                if (!col || RAY_IS_ERR(col)) { ray_release(x); result = col ? col : ray_error("oom", NULL); good = false; break; }
+                one = ray_table_add_col(one, kid, col);   /* consumes one */
+                ray_release(col);
+                if (!one || RAY_IS_ERR(one)) { ray_release(x); result = one ? one : ray_error("oom", NULL); one = NULL; good = false; break; }
+                alloc = 1;
+            } else {
+                ray_t* col = ray_table_col(one, kid);
+                x = col && !RAY_IS_ERR(col) && ray_len(col) == 1 ? collection_elem(col, 0, &alloc) : NULL;
+                if (!x || RAY_IS_ERR(x)) { result = x ? x : ray_error("oom", NULL); good = false; break; }
+            }
+            if (ray_env_set_local(kid, x) != RAY_OK) { result = ray_error("oom", NULL); good = false; }
+            if (alloc) ray_release(x);
+        }
+        ray_env_pop_scope();
+    }
+    /* the outputs in order over the one row */
+    if (good) good = split_push(ok, &ov, &n_outer, rid[0], one);
+    if (good) {
+        ray_t* outer = ray_dict_new(ok, ov);
+        ok = ov = NULL;
+        result = outer && !RAY_IS_ERR(outer)
+               ? ray_select_impl(&outer, 1, plan | SELECT_SCALAR_AGGS_SPLIT) : outer;
+        if (outer && !RAY_IS_ERR(outer)) ray_release(outer);
+    }
+    if (one) ray_release(one);
+    if (ik && !RAY_IS_ERR(ik)) ray_release(ik);
+    if (iv && !RAY_IS_ERR(iv)) ray_release(iv);
+    if (ok && !RAY_IS_ERR(ok)) ray_release(ok);
+    if (ov && !RAY_IS_ERR(ov)) ray_release(ov);
+    if (!result) result = ray_error("oom", NULL);
+out:
+    scratch_free(b_hdr);
     return result;
 }
 
@@ -50399,6 +50545,7 @@ static ray_t* select_free_agg_passes(ray_t* dict, ray_t** tblp, unsigned plan) {
     split_given = &mine;
     ray_t* r = select_plan_scalar_agg_split(dict, tbl, plan);
     mine.n = 0;   /* the split declined: its names are free again */
+    if (!r) r = select_plan_vector_output_bind(dict, tbl, plan);
     if (!r) r = select_plan_scalar_agg_bind(dict, tbl, plan);
     split_query = sq;
     split_given = sg;
