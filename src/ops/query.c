@@ -45701,10 +45701,17 @@ split_aggs_read_free_vec(ray_t* dict, ray_t* tbl, ray_t** hexprs, int n_hidden,
  * one value, (til 3) three), which the select reads as it did.  -1 when it
  * also names a later output, holds a quoted symbol naming an output or a
  * form that binds names or keeps its text (a let, a do, a lambda): such an
- * argument keeps its route.  0 when it names none. */
+ * argument keeps its route.  0 when it names none.
+ *
+ * Every level is read, however deep: the route kept reads the global of
+ * the output's name, so a level not read is no answer.  The walk's frame is
+ * small, and query_enter keeps the room for the text's nesting; when the
+ * stack is short none the less, -1 here and the query raises limit
+ * (walk_short), never the global's value. */
 static bool walk_keeps_form(ray_t* h);
 static int agg_arg_prior_output(ray_t* e, ray_t* keys, ray_t* vals, int64_t before, int depth) {
-    if (!e || depth > 32) return -1;
+    if (!e) return -1;
+    if ((depth & 7) == 7 && walk_short()) return -1;
     if (e->type == -RAY_SYM) {
         bool out = false;
         for (int64_t i = 0; i < ray_len(keys) && !out; i++)
