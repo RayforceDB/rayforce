@@ -13103,6 +13103,101 @@ static bool expr_has_find_of_rows(ray_t* e, ray_t* tbl, int depth);
  * out of the way of the walk's own code. */
 static bool wv_lookup_reads_rows(ray_t* e, const ray_t* fn, ray_t* tbl, const wv_scope_t* sc);
 
+/* A helper's aggregate test can choose a vector of its own (#2335).
+ * Establish the shape without evaluating a condition or sampling an arm.
+ * Only follow one further lambda, with literal arguments. Its parameters
+ * shadow globals, including builtin heads, just as in the direct call. */
+typedef enum { WV_UNKNOWN, WV_SCALAR, WV_REDUCTION, WV_VECTOR } wv_shape_t;
+
+static wv_shape_t wv_arm_shape(ray_t* e, const wv_scope_t* sc, ray_t* params, ray_t** args, int depth);
+
+static wv_shape_t wv_arm_call(ray_t* e, const wv_scope_t* sc, int depth) {
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t *fv, *ps;
+    const wv_scope_t* lex;
+    ray_t* const* body;
+    int64_t n;
+    if (!wv_fn_of(es[0], sc->tbl, sc, &fv, &lex) || lex ||
+        !wv_lambda_value(fv, true, &ps, &body, &n) || n != 1 || !ps ||
+        ps->type != RAY_SYM || ps->len != e->len - 1 || ps->len > WV_MAX_NAMES)
+        return WV_UNKNOWN;
+    for (int64_t j = 1; j < e->len; j++)
+        if (!es[j] || (!ray_is_vec(es[j]) && !ray_is_atom(es[j])) || es[j]->type == -RAY_SYM)
+            return WV_UNKNOWN;
+    wv_scope_t inner;
+    wv_scope_begin(&inner, ps, sc->tbl, NULL, sc, fv);
+    return wv_arm_shape(body[0], &inner, ps, es + 1, depth + 1);
+}
+
+static wv_shape_t wv_arm_shape(ray_t* e, const wv_scope_t* sc, ray_t* params, ray_t** args, int depth) {
+    if (!e || depth > 24) return WV_UNKNOWN;
+    if (ray_is_vec(e)) return WV_VECTOR;
+    if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) {
+        for (int64_t j = 0; params && j < params->len; j++)
+            if (sym_cell_runtime_id(params, j) == e->i64)
+                return ray_is_vec(args[j]) ? WV_VECTOR : WV_SCALAR;
+        return WV_UNKNOWN;
+    }
+    if (ray_is_atom(e)) return WV_SCALAR;
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2) return WV_UNKNOWN;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || wv_bound(sc, h->i64) ||
+        query_head_col_hides_in(sc->tbl, h->i64, true)) return WV_UNKNOWN;
+    ray_t* fn = wv_head_value(h->i64, sc);
+    if (!fn) return WV_UNKNOWN;
+    if (!params && fn->type == RAY_LAMBDA) return wv_arm_call(e, sc, depth);
+    if (fn->type < RAY_UNARY || fn->type > RAY_VARY) return WV_UNKNOWN;
+    if (wv_head_is_own_agg(e, fn))
+        return !params && wv_derives(e, sc, 0) ? WV_REDUCTION : WV_SCALAR;
+    if ((const void*)(uintptr_t)fn->i64 == (const void*)ray_do_fn && !wv_do_has_let(e, sc))
+        return wv_arm_shape(es[e->len - 1], sc, params, args, depth + 1);
+    if (!(fn->attrs & RAY_FN_ATOMIC)) return WV_UNKNOWN;
+    wv_shape_t shape = WV_SCALAR;
+    for (int64_t j = 1; j < e->len; j++) {
+        wv_shape_t a = wv_arm_shape(es[j], sc, params, args, depth + 1);
+        if (a == WV_UNKNOWN) return WV_UNKNOWN;
+        if (a > shape) shape = a;   /* a vector dominates a scalar reduction */
+    }
+    return shape;
+}
+
+/* A standalone helper over source columns. Only a reduction
+ * can turn a row input into a scalar test here. A bare parameter, even
+ * alongside another test that reduces it, leaves the call per row. */
+static bool wv_aggregate_vector_if(ray_t* call, ray_t* tbl) {
+    if (call->type != RAY_LIST || call->len < 2 || (call->attrs & ATTR_QUOTED)) return false;
+    ray_t** args = (ray_t**)ray_data(call);
+    ray_t *fv, *ps;
+    const wv_scope_t* lex;
+    ray_t* const* body;
+    int64_t n;
+    if (!wv_fn_of(args[0], tbl, NULL, &fv, &lex) ||
+        !wv_lambda_value(fv, false, &ps, &body, &n) || n != 1 || !ps ||
+        ps->type != RAY_SYM || ps->len != call->len - 1) return false;
+    for (int64_t j = 1; j < call->len; j++)
+        if (!args[j] || args[j]->type != -RAY_SYM || (args[j]->attrs & ATTR_QUOTED) ||
+            !tbl_has_col(tbl, args[j]->i64)) return false;
+    ray_t* e = body[0];
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 3) return false;
+    wv_scope_t sc;
+    wv_scope_begin(&sc, ps, tbl, lex, NULL, fv);
+    sc.query_lex = fv->type == RAY_LIST;
+    ray_t** es = (ray_t**)ray_data(e);
+    const void* head = wv_head_native(es[0], &sc);
+    if (!head || !ray_is_cond_fn(head) || query_head_col_hides_in(tbl, es[0]->i64, true)) return false;
+    bool vector = false, aggregate = false;
+    for (int64_t j = 1; j < e->len; j++) {
+        wv_shape_t shape = wv_arm_shape(es[j], &sc, NULL, NULL, 0);
+        if (shape == WV_UNKNOWN) return false;
+        if ((j & 1) && j + 1 < e->len) {
+            if (shape == WV_VECTOR) return false;
+            aggregate |= shape == WV_REDUCTION;
+        } else if (shape == WV_VECTOR) vector = true;
+    }
+    return vector && aggregate;
+}
+
 /* `agg`: find, instead of a whole-column verb, an aggregate applied in a
  * helper's body to its argument (#1673); the query's own aggregates do not
  * count, they are classified as written. */
@@ -64995,7 +65090,17 @@ by_dict_done:
                         g_inline_alias = true;
                         bool was_pi = g_inline_prior_if;
                         g_inline_prior_if = true;
-                        expanded = !(reduced ? query_expr_has_helper(expr) : has_helper) || query_expr_effect_free_over(expr, g->table)
+                        /* Commit to the original call before any effects. Its
+                         * vector sets the output length, an atom gives one
+                         * row, and an error is final (#2335, #2342). */
+                        bool vector_if = has_helper && nc_max == 1 && !whole_verb && !reduced && !if_cell &&
+                                         wv_aggregate_vector_if(expr, tbl);
+                        if (vector_if) {
+                            whole_verb = 1;
+                            bcast_len = 1;
+                        }
+                        expanded = !vector_if && (!(reduced ? query_expr_has_helper(expr) : has_helper) ||
+                                                  query_expr_effect_free_over(expr, g->table))
                                  ? query_inline_walk(expr, g->table, NULL, 0, 0, &inline_budget, false, &scope)
                                  : NULL;
                         g_inline_prior_if = was_pi;

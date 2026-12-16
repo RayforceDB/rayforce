@@ -853,6 +853,26 @@ i)` is each group's `i` less that group's sum, as the helper by its name gives
 ([#2478](https://github.com/RayforceDB/rayforce/issues/2478),
 [#2449](https://github.com/RayforceDB/rayforce/issues/2449)).
 
+When a helper chooses a vector using an aggregate test, the kept rows
+decide which arm runs. For example, the sum below is 7 after filtering.
+The helper returns the whole vector and increments `n` once. The skipped
+arm allocates no `til` vector. If the chosen arm raises after an effect,
+the error propagates without repeating the call
+([#2335](https://github.com/RayforceDB/rayforce/issues/2335)).
+
+```lisp
+(set t (table [i] (list [3 1 4 1])))
+(set n 0)
+(set v (fn [i] (if (> (sum i) 5)
+                   (+ [1 2] (do (set n (+ n 1)) 1))
+                   (sum (til 128)))))
+(at (select {r: (v i) from: t where: (> i 1)}) 'r)  ;; [2 3]
+n  ;; 1
+```
+
+With `by:`, each group makes its own choice. A test on an individual
+cell, such as `(> i 2)`, still chooses an arm for each row.
+
 A helper with no parameters, `(fn [] (count i))`, is written in place as one
 with parameters is: written in place, `((fn [] (count i)))` over four rows is
 `[4]`, as `(count i)` is, under `where:` the count of the kept rows, and
