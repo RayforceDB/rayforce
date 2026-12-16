@@ -6004,7 +6004,7 @@ static test_result_t test_ipc_defer_cancel_in_hook_moved_link(void) {
 #endif
 }
 
-/* ---- a deferred reply stays first in line (#2334, review 774) -----------
+/* ---- a deferred reply stays first in line (#2334) -----------
  *
  * A raw client pipelines three sync requests on one connection: "slow",
  * "slow" and (+ 1 2).  The server's `.ipc.on.sync` defers each "slow" and

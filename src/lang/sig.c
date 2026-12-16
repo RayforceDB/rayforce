@@ -702,7 +702,7 @@ static const ray_sig_entry_t own_sigs[] = {
     {".ipc.transport", "(.ipc.transport [<policy: sym, 'auto, 'tcp, 'shm or 'rdma>])",
      "Read or set the transport policy, `'auto`, `'tcp`, `'shm` or `'rdma`: what this process offers as a server and asks for as a client"},
     {".ipc.defer", "(.ipc.defer [<timeout-ms: int>])",
-     "Inside `.ipc.on.sync`, defer the reply to the sync request being handled: returns its token, the hook's value is not sent, and reads on its connection pause until `.ipc.reply` or `.ipc.reply.err` answers the token, or a `limit` error is sent at the timeout (default 30000 ms, at most 86400000)"},
+     "Inside `.ipc.on.sync`, defer the reply to the sync request being handled: returns its token, the hook's value is not sent, and once the hook returns reads on its connection pause until `.ipc.reply` or `.ipc.reply.err` answers the token, or a `limit` error is sent at the timeout (default 30000 ms, at most 86400000)"},
     {".ipc.reply", "(.ipc.reply <token: i64> <value>)",
      "Send `value` as the reply to the deferred sync request `token` names, and resume reading its connection; returns `true`"},
     {".ipc.reply.err", "(.ipc.reply.err <token: i64> <message: str>)",
