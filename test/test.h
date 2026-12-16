@@ -54,7 +54,10 @@ int ray_test_mkdir_p(const char* path);   /* mkdir -p path */
  * host never share a file.  The argument may be a whole Rayfall source or
  * shell line: every "/tmp" path inside it moves.  The result is interned
  * and valid for the life of the process.  .rfl files get the same rewrite
- * when they are read.  Call it from the test thread only. */
+ * when they are read.  Call it from the test thread only.  The rewrite is
+ * plain text, so fixtures' unquoted shell lines need the root to be one shell
+ * word: a TMPDIR that is not (a blank, a quote, '%' ...) stops the runner
+ * at startup with status 2 (tmp_root_unsafe, test/main.c). */
 const char* ray_test_tmp(const char* s);
 /* Immutable startup snapshot; later fixture environment changes do not move it. */
 const char* ray_test_tmp_root(void);

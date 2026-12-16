@@ -211,6 +211,10 @@ same purpose. Prefer the shell-free helpers `ray_test_rm_rf` /
 
 The test driver puts its scratch files under the directory `TMPDIR` names, so set
 it to an existing disk-backed directory to keep them off a RAM-backed `/tmp`.
+Fixtures pass these paths unquoted to the shell (`rm -rf /tmp/x`), so `TMPDIR`
+may hold only letters, digits, non-ASCII bytes and `/ . _ - + , : @`, and must
+not start with `-`. Any other `TMPDIR` (a space, a quote, `$`, `%` ...) stops
+the driver with status 2 before any test runs.
 
 ### Windows
 
