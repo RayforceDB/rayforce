@@ -54153,6 +54153,34 @@ static bool if_twin_keep_scalar(ray_t* e, ray_t** taken, ray_t* tbl, ray_t** err
     return true;
 }
 
+/* Does the arm taken `t`, which reads no column, surely give a vector, from
+ * its text alone: a literal vector, [7 8], or an elementwise builtin handed
+ * one and otherwise literal atoms or such calls, (+ [1 2] 1)?  Written alone
+ * the select gives that whole vector, as the direct call does.  A name, an
+ * aggregate or any other call, (til 3), may give a scalar or spread over the
+ * rows, so it is not looked into. */
+static bool if_twin_vec_form(ray_t* t, ray_t* tbl, int depth) {
+    if (!t || depth > 24) return false;
+    if (ray_is_vec(t)) return true;
+    if (t->type != RAY_LIST || (t->attrs & ATTR_QUOTED) || t->len < 2 || is_agg_expr(t)) return false;
+    ray_t** el = (ray_t**)ray_data(t);
+    ray_t* fn = el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) && !tbl_has_col(tbl, el[0]->i64)
+                ? ray_env_get_head(el[0]->i64) : NULL;
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || !(fn->attrs & RAY_FN_ATOMIC)) return false;
+    bool vec = false;
+    for (int64_t i = 1; i < t->len; i++) {
+        ray_t* a = el[i];
+        if (!a) return false;
+        if (a->type == RAY_LIST || ray_is_vec(a)) {
+            if (!if_twin_vec_form(a, tbl, depth + 1)) return false;
+            vec = true;
+        } else if (a->type >= 0 || (a->type == -RAY_SYM && !(a->attrs & ATTR_QUOTED))) {
+            return false;   /* a name, a function, a dict or table */
+        }
+    }
+    return vec;
+}
+
 /* The form to write for `x` (consumed), or NULL to leave the output as it
  * was.  With no function under an aggregate it is x.  With one only in an
  * arm not taken it is the arm taken, or x when that reads no column.  When
@@ -54162,7 +54190,10 @@ static bool if_twin_keep_scalar(ray_t* e, ray_t** taken, ray_t* tbl, ray_t** err
  * never evaluated, by the look or by the written select (#2335).  A
  * scalar needs the if's aggregate conditions to keep its shape (#2342).
  * A literal vector taken, [7 8], is written alone: the if written in the
- * query gives that whole vector too.
+ * query gives that whole vector too.  So is one an elementwise builtin
+ * makes of literals, (+ [1 2] 1) (if_twin_vec_form): kept in the if, the
+ * written select may raise in an arm not taken, and the helper is then
+ * read row by row, where the direct call gives the vector.
  * When x itself is answered after its arms were looked at, *known is set
  * and *kept is if_twin_taken(x, .., keep = true, ..), owned or NULL, so a
  * retry after the written x raised does not probe the conditions again. */
@@ -54174,7 +54205,7 @@ static ray_t* if_twin_form(ray_t* x, ray_t* dict, ray_t* tbl, int64_t kid, unsig
         ray_t* t = if_twin_taken(x, dict, tbl, kid, plan, false, err);
         bool fit = t && !*err && !if_twin_agg_fn(t, tbl, true, 0, err) && !*err;
         bool col = fit && !expr_reads_no_column(t, tbl) && !select_fallback_has_agg(t);
-        bool vec = fit && ray_is_vec(t);
+        bool vec = fit && if_twin_vec_form(t, tbl, 0);
         /* before if_twin_keep_scalar, which may edit t and still fail */
         ray_t* k = t && !*err && !col && !vec ? if_twin_kept_of(x, t, err) : NULL;
         if (col || vec || (fit && !*err && if_twin_keep_scalar(x, &t, tbl, err))) {

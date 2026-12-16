@@ -43,3 +43,53 @@
 (value (select {a: i r: ((fn [i s] (if (> (sum i) 50) [7 8] (sum (til 4)))) i s) from: T})) -- (list [3 1 4 1] [6 6 6 6])
 (at (select {r: (g i s) from: T by: s}) 'r) -- (list [7 8] 6)
 (at (select {r: (if (> (sum i) 5) [7 8] (sum (til 4))) from: T by: s}) 'r) -- (list [7 8] 6)
+
+;; A vector an elementwise builtin makes of literals, (+ [1 2] 1), is one too:
+;; the select gives it whole, as the direct call does, and not the helper
+;; read row by row after its if, written in the query, raised in the arm it
+;; does not take, (sum s) of symbols.  Only the text is looked at: no arm is
+;; run to see what it gives.
+(set va (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] 1) 0)))
+(va [3 1 4 1] ['p 'q 'p 'q]) -- [2 3]
+(at (select {r: (va i s) from: T}) 'r) -- [2 3]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ 1 (* 2 [1 2])) 0)) i s) from: T}) 'r) -- [3 5]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 0N] 1) 0)) i s) from: T}) 'r) -- [2 0N]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] 1.5) 0)) i s) from: T}) 'r) -- [2.5 3.5]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [9223372036854775806 2] 1) 0)) i s) from: T}) 'r) -- [9223372036854775807 3]
+(at (select {r: (va i s) from: T by: s}) 'r) -- (list [2 3] 0)
+;; of the rows' length it stands beside them
+(value (select {a: i r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2 3 4] 1) 0)) i s) from: T})) -- (list [3 1 4 1] [2 3 4 5])
+;; the arm not taken, which reads no column, is never built
+(set va16 (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 16))) (> (sum i) 5) (+ [1 2] 1) 0)))
+(set va128 (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] 1) 0)))
+(set _a (.mem.ts (select {r: (va16 i s) from: T})))
+(set _b (.mem.ts (select {r: (va128 i s) from: T})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+
+;; controls, as before: an arm that does not raise in the written if, a call
+;; that is not elementwise, (til 3), and an arm not taken but unused
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (sum (til 128)) (> (sum i) 5) (+ [1 2] 1) 0)) i s) from: T}) 'r) -- [2 3]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (sum s) (> (sum i) 5) (+ [1 2] 1) 0)) i s) from: T}) 'r) -- [2 3]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (til 3) 0)) i s) from: T}) 'r) -- [0 1 2]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (til 4) 0)) i s) from: T}) 'r) -- [0 1 2 3]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (til 5) 0)) i s) from: T}) 'r) -- [0 1 2 3 4]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) [2 3] 0)) i s) from: T}) 'r) -- [2 3]
+
+;; an arm with an effect, or a call bound to a function of the user's, is
+;; not one by the text alone: nothing runs it ahead to see what it gives, so
+;; its effect runs at most as often as in the direct call
+(set n 0)
+(set ve (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] (do (set n (+ n 1)) 1)) 0)))
+(set _r (select {r: (ve i s) from: T}))
+(<= n 1) -- true
+(set n 0)
+(ve [3 1 4 1] ['p 'q 'p 'q]) -- [2 3]
+n -- 1
+(set addv (fn [x y] (do (set n (+ n 1)) (+ x y))))
+(set vb (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (addv [1 2] 1) 0)))
+(set n 0)
+(set _r (select {r: (vb i s) from: T}))
+(<= n 1) -- true
+(set n 0)
+(vb [3 1 4 1] ['p 'q 'p 'q]) -- [2 3]
+n -- 1
