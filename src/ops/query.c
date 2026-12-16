@@ -4798,7 +4798,7 @@ static bool query_local_helper(ray_t* lv) {
     int64_t weight = 0;
     ray_t* m = ray_closure_mentioned_syms(LAMBDA_BODY(lv), &dynamic, &weight);
     if (!m) return false;
-    bool unread = !dynamic;
+    bool unread = !dynamic && !(lv->attrs & RAY_FN_CAPALL);
     const int64_t* ms = (const int64_t*)ray_data(m);
     for (int64_t i = 0; unread && i < keys->len; i++) {
         int64_t id = ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);

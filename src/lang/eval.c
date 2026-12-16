@@ -1353,6 +1353,96 @@ static inline bool vm_fn_reads_names(const ray_t* fn) {
     return fn->type == RAY_VARY && (void*)(uintptr_t)fn->i64 == (void*)ray_resolve_fn;
 }
 
+/* Does the value `v` a closure's call head reaches hold eval or resolve
+ * (#2785)?  A name held as a symbol ({e: eval}) is called by that name
+ * (#2026). */
+static __attribute__((noinline)) bool closure_value_reads_names(ray_t* v) {
+    if (!v || RAY_IS_ERR(v)) return false;
+    if (v->type == -RAY_SYM) {
+        if (v->i64 == ray_sym_intern("eval", 4) || v->i64 == ray_sym_intern("resolve", 7)) return true;
+        v = ray_env_get_global(v->i64);
+        if (!v || RAY_IS_ERR(v)) return false;
+    }
+    return vm_fn_reads_names(v);
+}
+
+/* Is the global of the plain name `sym` a builtin other than eval or
+ * resolve?  It stays one, so need not be looked at again, while
+ * g_builtin_epoch stands: rebinding a global that holds a builtin moves
+ * it. */
+bool ray_closure_head_stable(int64_t sym) {
+    ray_t* v = ray_env_get_global(sym);
+    return v && !RAY_IS_ERR(v) && (v->type == RAY_UNARY || v->type == RAY_BINARY || v->type == RAY_VARY) &&
+           !vm_fn_reads_names(v);
+}
+
+/* Does the name `sym` a closure's body calls hold eval or resolve as the
+ * closure is made (#2785)?  `local` is the local of that name (of its first
+ * segment, for a dotted name: `flags` RAY_CLO_HEAD_DOTTED) the closure can
+ * see then, NULL for none: the name is then a global, passed over when it
+ * is a builtin that stays one (RAY_CLO_HEAD_STABLE, `stable`).  A closure
+ * made beside such a name keeps every local it can see, as eval by its own
+ * name makes it do. */
+static inline bool closure_head_reads_names(ray_t* local, int64_t sym, int64_t flags, bool stable) {
+    if (!(flags & RAY_CLO_HEAD_DOTTED)) {
+        if (local) return closure_value_reads_names(local);
+        if (stable && (flags & RAY_CLO_HEAD_STABLE)) return false;
+        ray_t* v = ray_env_get_global(sym);
+        /* only a builtin or a name can be eval or resolve */
+        return v && (v->type == RAY_UNARY || v->type == RAY_VARY || v->type == -RAY_SYM) &&
+               closure_value_reads_names(v);
+    }
+    const int64_t* segs = NULL;
+    int nseg = ray_sym_segs(sym, &segs);
+    ray_t* v;
+    if (!local) v = ray_env_global_path(sym);
+    else {
+        v = local;
+        for (int i = 1; v && i < nseg; i++) {
+            ray_t* next = ray_container_probe_sym(v, segs[i]);
+            if (next && RAY_IS_ERR(next)) { ray_error_free(next); return false; }
+            v = next;
+        }
+    }
+    return closure_value_reads_names(v);
+}
+
+/* The names a closure's body calls (`heads`, I64), as the table
+ * closure_calls_reader reads (RAY_CLO_HEAD_STABLE), its slots -1.
+ * NULL on allocation failure. */
+static ray_t* closure_heads_table(ray_t* heads) {
+    ray_t* t = ray_vec_new(RAY_I64, 2 + heads->len * 3);
+    if (!t || RAY_IS_ERR(t)) { ray_error_free(t); return NULL; }   /* its error, ours */
+    int64_t* o = (int64_t*)ray_data(t);
+    o[0] = (int64_t)atomic_load_explicit(&g_builtin_epoch, memory_order_acquire);
+    o[1] = 0;
+    const int64_t* hs = (const int64_t*)ray_data(heads);
+    for (int64_t i = 0; i < heads->len; i++) {
+        int64_t h = hs[i];
+        const int64_t* segs = NULL;
+        bool dotted = ray_sym_is_dotted(h) && ray_sym_segs(h, &segs) > 1;
+        int64_t fl = dotted ? RAY_CLO_HEAD_DOTTED : ray_closure_head_stable(h) ? RAY_CLO_HEAD_STABLE : 0;
+        o[2 + i * 3] = -1;
+        o[3 + i * 3] = h;
+        o[4 + i * 3] = fl;
+        o[1] += fl != RAY_CLO_HEAD_STABLE;
+    }
+    t->len = 2 + heads->len * 3;
+    return t;
+}
+
+/* A head table (RAY_CLO_HEAD_STABLE) whose epoch `now` has moved past and
+ * whose heads hold no eval or resolve: stamped `now` again when every head
+ * it marks a builtin still is one, so the next closure need not look.  The
+ * table may be a constant shared by threads: the stamp is written
+ * atomically, and a lost write only costs a later closure another look. */
+static __attribute__((noinline, cold)) void closure_heads_restamp(ray_t* heads, int64_t now) {
+    int64_t* hs = (int64_t*)ray_data(heads);
+    for (int64_t i = 2; i + 2 < heads->len; i += 3)
+        if (hs[i + 2] == RAY_CLO_HEAD_STABLE && !ray_closure_head_stable(hs[i + 1])) return;
+    __atomic_store_n(&hs[0], now, __ATOMIC_RELAXED);
+}
+
 /* The window (a constant of `fn`) the call opcode at `at` recorded for eval
  * or resolve reached through a name (compile.c win_append), or NULL. */
 static __attribute__((noinline, cold)) ray_t* vm_call_window(ray_t* fn, int32_t at, ray_t** cpool) {
@@ -5922,7 +6012,7 @@ static void lambda_set_nfo(ray_t* lambda, ray_t* nfo) {
 
 /* Does `closure`'s capture set, filtered by the entry's mentioned symbols,
  * spell the entry's names?  Walks the dict keys once, allocating nothing. */
-static bool closure_entry_names_match(const closure_tmpl_t* e, ray_t* closure) {
+static bool closure_entry_names_match(const closure_tmpl_t* e, ray_t* closure, bool capall) {
     int64_t want = e->names ? e->names->len : 0;
     if (!closure) return want == 0;
     ray_t* keys = ray_dict_keys(closure);
@@ -5933,7 +6023,7 @@ static bool closure_entry_names_match(const closure_tmpl_t* e, ray_t* closure) {
     for (int64_t i = 0; i < keys->len; i++) {
         int64_t id = ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);
         if (id == g_call_self_sym) continue;
-        bool counts = e->dynamic;
+        bool counts = e->dynamic || capall;
         for (int64_t k = 0; !counts && k < nment; k++) counts = ment[k] == id;
         if (!counts) continue;
         if (at >= want || ray_read_sym(ray_data(e->names), at, RAY_SYM, e->names->attrs) != id) return false;
@@ -5974,12 +6064,14 @@ static void closure_share_template(ray_t* lambda) {
      * in its entries, so the capture names cost a pass over the dict keys
      * rather than a walk of the body. */
     if (g_call_self_sym < 0) g_call_self_sym = ray_sym_intern("self", 4);
+    /* a closure keeping every capture binds every one (#2785) */
+    bool capall = (lambda->attrs & RAY_FN_CAPALL) != 0;
     for (int i = 0; i < CLOSURE_TMPL_SLOTS; i++) {
         closure_tmpl_t* e = &g_closure_tmpl[i];
         if ((!e->tmpl && !e->failed) || e->deps || e->params != params || e->nbody != body->len) continue;
         bool same = true;
         for (int64_t k = 0; k < body->len && same; k++) same = e->body[k] == bn[k];
-        if (same && closure_entry_names_match(e, LAMBDA_CLOSURE(lambda))) {
+        if (same && closure_entry_names_match(e, LAMBDA_CLOSURE(lambda), capall)) {
             if (e->failed) LAMBDA_NLOCALS(lambda) = -1;   /* known not to compile */
             else closure_share_from(lambda, e->tmpl);
             return;
@@ -5996,6 +6088,7 @@ static void closure_share_template(ray_t* lambda) {
         ray_release(mentioned);
         return;
     }
+    dynamic = dynamic || capall;
     ray_t* names = ray_closure_names_from(LAMBDA_CLOSURE(lambda), mentioned, dynamic);
     ray_t* tmpl = ray_alloc(LAMBDA_SLOTS * sizeof(ray_t*));
     if (!tmpl || RAY_IS_ERR(tmpl)) { if (names) ray_release(names); ray_release(mentioned); return; }
@@ -6124,6 +6217,7 @@ typedef struct {
     ray_t*   body[CLOSURE_PRUNE_MAX_BODY];
     int64_t  nbody;
     ray_t*   mentioned;
+    ray_t*   heads;      /* the names it calls (I64), or NULL for none */
     bool     dynamic;
     uint64_t epoch;
 } closure_prune_memo_t;
@@ -6136,6 +6230,7 @@ static void closure_prune_memo_drop(closure_prune_memo_t* e) {
     if (e->mentioned && e->epoch == ray_sym_epoch()) {
         for (int64_t i = 0; i < e->nbody; i++) if (e->body[i]) ray_release(e->body[i]);
         ray_release(e->mentioned);
+        if (e->heads) ray_release(e->heads);
     }
     memset(e, 0, sizeof *e);
 }
@@ -6155,11 +6250,13 @@ static void closure_prune_sweep(void) {
     }
 }
 
-/* The mentioned symbols of the literal whose statements are `body`, borrowed
- * from the memo (*owned false) or owned by the caller (*owned true); NULL when
- * the walk fails. */
-static ray_t* closure_prune_mentioned(ray_t* body, bool* dynamic, bool* owned) {
+/* The mentioned symbols of the literal whose statements are `body`, and in
+ * *heads the names it calls (NULL for none), both borrowed from the memo
+ * (*owned false) or owned by the caller (*owned true); NULL when the walk
+ * fails. */
+static ray_t* closure_prune_mentioned(ray_t* body, bool* dynamic, ray_t** heads, bool* owned) {
     *owned = false;
+    *heads = NULL;
     ray_t** bn = (ray_t**)ray_data(body);
     uint64_t epoch = ray_sym_epoch();
     bool keep = body->len >= 1 && body->len <= CLOSURE_PRUNE_MAX_BODY;
@@ -6167,30 +6264,81 @@ static ray_t* closure_prune_mentioned(ray_t* body, bool* dynamic, bool* owned) {
     if (e && e->mentioned && e->epoch == epoch && e->nbody == body->len) {
         bool same = true;
         for (int64_t k = 0; k < body->len && same; k++) same = e->body[k] == bn[k];
-        if (same) { *dynamic = e->dynamic; return e->mentioned; }
+        if (same) { *dynamic = e->dynamic; *heads = e->heads; return e->mentioned; }
     }
     int64_t weight = 0;
-    ray_t* m = ray_closure_mentioned_syms(body, dynamic, &weight);
+    ray_t* raw = NULL;
+    ray_t* m = ray_closure_mentioned_heads(body, dynamic, &weight, &raw);
     if (!m) return NULL;
+    if (raw) {
+        *heads = closure_heads_table(raw);
+        ray_release(raw);
+        if (!*heads) { ray_release(m); return NULL; }
+    }
     if (!e || weight > RAY_CLOSURE_TMPL_MAX_BYTES) { *owned = true; return m; }
     closure_prune_memo_drop(e);
     for (int64_t k = 0; k < body->len; k++) { ray_retain(bn[k]); e->body[k] = bn[k]; }
     e->nbody = body->len;
     e->mentioned = m;
+    e->heads = *heads;
     e->dynamic = *dynamic;
     e->epoch = epoch;
     g_closure_prune_made = true;
     return m;
 }
 
-static ray_t* closure_prune_unread(ray_t* closure, ray_t** caprows, ray_t* body) {
+/* Is `id` one of the parameters `params` (a SYM vector or a list of
+ * symbols) names? */
+static bool params_name(ray_t* params, int64_t id) {
+    if (!params) return false;
+    if (params->type == RAY_SYM) {
+        for (int64_t i = 0; i < params->len; i++)
+            if (ray_read_sym(ray_data(params), i, RAY_SYM, params->attrs) == id) return true;
+    } else if (params->type == RAY_LIST) {
+        ray_t** pe = (ray_t**)ray_data(params);
+        for (int64_t i = 0; i < params->len; i++)
+            if (pe[i] && pe[i]->type == -RAY_SYM && pe[i]->i64 == id) return true;
+    }
+    return false;
+}
+
+/* Does a name the body calls (`heads`, a closure_heads_table), other
+ * than its own parameters, hold eval or resolve now, as the closure
+ * capturing `keys` / `vals` (the locals it can see) is made (#2785)? */
+static bool closure_calls_reader(ray_t* keys, ray_t* vals, ray_t* heads, ray_t* params) {
+    const int64_t* hs = (const int64_t*)ray_data(heads);
+    ray_t** vs = (ray_t**)ray_data(vals);
+    /* the captures' keys are W64 (ray_env_capture_locals_rows) */
+    const int64_t* ks = (keys->attrs & RAY_SYM_W_MASK) == RAY_SYM_W64 ? (const int64_t*)ray_data(keys) : NULL;
+    int64_t now = (int64_t)atomic_load_explicit(&g_builtin_epoch, memory_order_acquire);
+    bool stable = __atomic_load_n(&hs[0], __ATOMIC_RELAXED) == now;
+    for (int64_t i = 2; i + 2 < heads->len; i += 3) {
+        int64_t h = hs[i + 1], fl = hs[i + 2];
+        int64_t base = h;
+        const int64_t* segs = NULL;
+        if ((fl & RAY_CLO_HEAD_DOTTED) && ray_sym_segs(h, &segs) > 1) base = segs[0];
+        ray_t* local = NULL;
+        for (int64_t k = keys->len - 1; k >= 0 && !local; k--)
+            if ((ks ? ks[k] : ray_read_sym(ray_data(keys), k, RAY_SYM, keys->attrs)) == base) local = vs[k];
+        if (closure_head_reads_names(local, h, fl, stable) && !params_name(params, h)) return true;
+    }
+    if (!stable) closure_heads_restamp(heads, now);
+    return false;
+}
+
+/* *capall is set when the closure keeps every capture because a name its
+ * body calls holds eval or resolve as it is made (#2785). */
+static ray_t* closure_prune_unread(ray_t* closure, ray_t** caprows, ray_t* body, ray_t* params, bool* capall) {
     ray_t* keys = ray_dict_keys(closure);
     ray_t* vals = ray_dict_vals(closure);
     if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST || keys->len != vals->len) return closure;
     bool dynamic = false, owned = false;
-    ray_t* m = closure_prune_mentioned(body, &dynamic, &owned);
+    ray_t* heads = NULL;
+    ray_t* m = closure_prune_mentioned(body, &dynamic, &heads, &owned);
     if (!m) return closure;
-    if (dynamic) { if (owned) ray_release(m); return closure; }
+    if (!dynamic && heads && closure_calls_reader(keys, vals, heads, params)) *capall = true;
+    if (owned && heads) ray_release(heads);
+    if (dynamic || *capall) { if (owned) ray_release(m); return closure; }
     const int64_t* ms = (const int64_t*)ray_data(m);
     int64_t n = keys->len, kept = 0, nm = m->len;
     uint8_t keep[256];
@@ -6351,7 +6499,9 @@ ray_t* ray_fn(ray_t** args, int64_t n) {
      * or resolve in it, is no capture, and a lambda that reaches none is no
      * closure, as the same literal compiled is (#2750).  A lambda made in
      * a query is query text, read by the query's rules: as it was. */
-    if (closure && !capq) closure = closure_prune_unread(closure, &LAMBDA_CAPROWS(lambda), body);
+    bool capall = false;
+    if (closure && !capq) closure = closure_prune_unread(closure, &LAMBDA_CAPROWS(lambda), body, params_list, &capall);
+    if (capall) lambda->attrs |= RAY_FN_CAPALL;
     LAMBDA_CLOSURE(lambda) = closure;
     if (closure) ray_closure_note();
     else if (!capq) ray_closure_note_text(body);
@@ -6362,6 +6512,86 @@ ray_t* ray_fn(ray_t** args, int64_t n) {
         closure_share_template(lambda);
 
     return lambda;
+}
+
+/* OP_MKCLOSURE's choice, *tmpl a LIST [template, every name, every slot,
+ * heads, template binding every local] (compile_fn_template_at), *names
+ * and *slots the closure's own captures, `locals` the frame's n_locals
+ * slots.  *tmpl becomes the
+ * template, borrowed from the choice the caller still holds, and when a
+ * head holds eval or resolve now (its local, else its global), *names and
+ * *slots every local's, and true is returned.  The names and slots popped
+ * are the caller's, as are those put in their place. */
+static __attribute__((noinline, cold)) bool vm_mkclosure_pick(ray_t** tmpl, ray_t** names, ray_t** slots,
+                                                             ray_t** locals, int32_t n_locals) {
+    ray_t* pick = *tmpl;
+    if (pick->len != 5) return false;   /* refused by the caller's check */
+    ray_t** pe = (ray_t**)ray_data(pick);
+    ray_t* heads = pe[3];
+    bool reads = false;
+    if (heads && heads->type == RAY_I64 && heads->len >= 2) {
+        int64_t* hs = (int64_t*)ray_data(heads);
+        int64_t now = (int64_t)atomic_load_explicit(&g_builtin_epoch, memory_order_acquire);
+        bool stable = __atomic_load_n(&hs[0], __ATOMIC_RELAXED) == now;
+        /* every head a global builtin that stays one: nothing to look at */
+        for (int64_t i = 2; i + 2 < heads->len && !reads && !(stable && hs[1] == 0); i += 3) {
+            int64_t at = hs[i];
+            if (stable && at < 0 && hs[i + 2] == RAY_CLO_HEAD_STABLE) continue;
+            ray_t* local = at >= 0 && at < n_locals ? locals[at] : NULL;
+            if (local && ray_is_lazy(local)) local = NULL;   /* data, never a function */
+            reads = closure_head_reads_names(local, hs[i + 1], hs[i + 2], stable);
+        }
+        if (!stable && !reads) closure_heads_restamp(heads, now);
+    }
+    ray_t* t = pe[0];
+    if (reads && pe[1] && pe[2]) {
+        ray_retain(pe[1]); ray_retain(pe[2]);
+        ray_release(*names); ray_release(*slots);
+        *names = pe[1]; *slots = pe[2];
+    }
+    *tmpl = t;
+    return reads && t;
+}
+
+/* A closure OP_MKCLOSURE made keeping every local (vm_mkclosure_pick)
+ * from the choice `pick`: born compiled, binding every local, sharing the
+ * template the choice keeps for that, compiled by the first such closure
+ * (on any thread: one is kept, as for a lazily compiled lambda).  When it
+ * does not compile, the closure compiles as one the tree walker makes. */
+static __attribute__((noinline, cold)) void vm_mkclosure_compile(ray_t* lam, ray_t* pick) {
+    ray_t** pe = (ray_t**)ray_data(pick);
+    ray_t* all = __atomic_load_n(&pe[4], __ATOMIC_ACQUIRE);
+    if (!all && pe[1] && pe[1]->type == RAY_SYM) {
+        ray_t* t = ray_alloc(LAMBDA_SLOTS * sizeof(ray_t*));
+        if (t && !RAY_IS_ERR(t)) {
+            t->type = RAY_LAMBDA;
+            t->attrs = 0;
+            t->len = 0;
+            memset(ray_data(t), 0, LAMBDA_SLOTS * sizeof(ray_t*));
+            ray_retain(LAMBDA_PARAMS(lam)); LAMBDA_PARAMS(t) = LAMBDA_PARAMS(lam);
+            ray_retain(LAMBDA_BODY(lam));   LAMBDA_BODY(t)   = LAMBDA_BODY(lam);
+            if (LAMBDA_NFO(lam)) { ray_retain(LAMBDA_NFO(lam)); LAMBDA_NFO(t) = LAMBDA_NFO(lam); }
+            if (ray_compile_with_captures(t, pe[1]->len ? pe[1] : NULL, true)) {
+                ray_t* none = NULL;
+                if (__atomic_compare_exchange_n(&pe[4], &none, t, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) all = t;
+                else { ray_release(t); all = none; }
+            } else {
+                ray_release(t);
+            }
+        } else if (t) {
+            ray_error_free(t);
+        }
+    }
+    if (all) {
+        if (LAMBDA_BC(all))     { ray_retain(LAMBDA_BC(all));     LAMBDA_BC(lam)     = LAMBDA_BC(all); }
+        if (LAMBDA_CONSTS(all)) { ray_retain(LAMBDA_CONSTS(all)); LAMBDA_CONSTS(lam) = LAMBDA_CONSTS(all); }
+        if (LAMBDA_DBG(all))    { ray_retain(LAMBDA_DBG(all));    LAMBDA_DBG(lam)    = LAMBDA_DBG(all); }
+        LAMBDA_NLOCALS(lam) = LAMBDA_NLOCALS(all);
+        lam->attrs |= RAY_FN_COMPILED;
+        return;
+    }
+    if (ray_closure_shape_ok(LAMBDA_CLOSURE(lam))) closure_share_template(lam);
+    if (!LAMBDA_IS_COMPILED(lam) && LAMBDA_NLOCALS(lam) != -1) ray_compile(lam);
 }
 
 /* A frame element that failed to allocate is left out (NULL), and its
@@ -8309,9 +8539,26 @@ op_mkclosure: {
     ray_t *slots = POP();
     ray_t *names = POP();
     ray_t *tmpl  = POP();
+    /* A choice (compile_fn_template_at): when a name the body calls holds
+     * eval or resolve now, the closure keeps every local, as eval by its
+     * own name makes it (#2785), and binds them all (RAY_FN_CAPALL). */
+    bool capall = false;
+    ray_t *tmpl_ref = tmpl;   /* the reference popped: the choice's, if one */
+    if (tmpl && tmpl->type == RAY_LIST) {
+        /* every head a global builtin that stays one: the template, no look */
+        ray_t **pe = (ray_t **)ray_data(tmpl);
+        ray_t *hd = tmpl->len == 5 ? pe[3] : NULL;
+        const int64_t *hs = hd && hd->type == RAY_I64 && hd->len >= 2 ? (const int64_t *)ray_data(hd) : NULL;
+        if (hs && hs[1] == 0 &&
+            __atomic_load_n(&hs[0], __ATOMIC_RELAXED) ==
+                (int64_t)atomic_load_explicit(&g_builtin_epoch, memory_order_acquire))
+            tmpl = pe[0];
+        else
+            capall = vm_mkclosure_pick(&tmpl, &names, &slots, &LOCAL(0), n_locals);
+    }
     if (!tmpl || tmpl->type != RAY_LAMBDA || !names || names->type != RAY_SYM ||
         !slots || slots->type != RAY_I64 || names->len != slots->len) {
-        ray_release(slots); ray_release(names); ray_release(tmpl);
+        ray_release(slots); ray_release(names); ray_release(tmpl_ref);
         goto vm_error;
     }
     int64_t ncap = names->len;
@@ -8324,7 +8571,7 @@ op_mkclosure: {
         if (vals && RAY_IS_ERR(vals)) ray_error_free(vals); else if (vals) ray_release(vals);
         if (flags && RAY_IS_ERR(flags)) ray_error_free(flags); else if (flags) ray_release(flags);
         if (lam && RAY_IS_ERR(lam)) ray_error_free(lam); else if (lam) { lam->type = -RAY_I64; ray_release(lam); }
-        ray_release(slots); ray_release(names); ray_release(tmpl);
+        ray_release(slots); ray_release(names); ray_release(tmpl_ref);
         vm_err_obj = ray_error("oom", NULL);
         goto vm_error;
     }
@@ -8341,7 +8588,7 @@ op_mkclosure: {
             if (!v || RAY_IS_ERR(v)) {
                 ray_release(keys); ray_release(vals); ray_release(flags);
                 lam->type = -RAY_I64; ray_release(lam);
-                ray_release(slots); ray_release(names); ray_release(tmpl);
+                ray_release(slots); ray_release(names); ray_release(tmpl_ref);
                 vm_err_obj = v ? v : ray_error("type", "lambda: a captured local answered no value");
                 goto vm_error;
             }
@@ -8353,22 +8600,24 @@ op_mkclosure: {
         if (r) any_flag = true;
     }
     lam->type = RAY_LAMBDA;
-    lam->attrs = tmpl->attrs;
+    lam->attrs = capall ? RAY_FN_CAPALL : tmpl->attrs;
     lam->len = 0;
     memset(ray_data(lam), 0, LAMBDA_SLOTS * sizeof(ray_t*));
     ray_retain(LAMBDA_PARAMS(tmpl)); LAMBDA_PARAMS(lam) = LAMBDA_PARAMS(tmpl);
     ray_retain(LAMBDA_BODY(tmpl));   LAMBDA_BODY(lam)   = LAMBDA_BODY(tmpl);
-    if (LAMBDA_BC(tmpl))     { ray_retain(LAMBDA_BC(tmpl));     LAMBDA_BC(lam)     = LAMBDA_BC(tmpl); }
-    if (LAMBDA_CONSTS(tmpl)) { ray_retain(LAMBDA_CONSTS(tmpl)); LAMBDA_CONSTS(lam) = LAMBDA_CONSTS(tmpl); }
     if (LAMBDA_NFO(tmpl))    { ray_retain(LAMBDA_NFO(tmpl));    LAMBDA_NFO(lam)    = LAMBDA_NFO(tmpl); }
-    if (LAMBDA_DBG(tmpl))    { ray_retain(LAMBDA_DBG(tmpl));    LAMBDA_DBG(lam)    = LAMBDA_DBG(tmpl); }
-    LAMBDA_NLOCALS(lam) = LAMBDA_NLOCALS(tmpl);
+    if (!capall) {
+        if (LAMBDA_BC(tmpl))     { ray_retain(LAMBDA_BC(tmpl));     LAMBDA_BC(lam)     = LAMBDA_BC(tmpl); }
+        if (LAMBDA_CONSTS(tmpl)) { ray_retain(LAMBDA_CONSTS(tmpl)); LAMBDA_CONSTS(lam) = LAMBDA_CONSTS(tmpl); }
+        if (LAMBDA_DBG(tmpl))    { ray_retain(LAMBDA_DBG(tmpl));    LAMBDA_DBG(lam)    = LAMBDA_DBG(tmpl); }
+        LAMBDA_NLOCALS(lam) = LAMBDA_NLOCALS(tmpl);
+    }
     if (keys->len > 0) {
         LAMBDA_CLOSURE(lam) = ray_dict_new(keys, vals);   /* consumes both */
         if (!LAMBDA_CLOSURE(lam) || RAY_IS_ERR(LAMBDA_CLOSURE(lam))) {
             ray_t* cerr = LAMBDA_CLOSURE(lam);   /* its error, ours */
             LAMBDA_CLOSURE(lam) = NULL; ray_release(flags); ray_release(lam);
-            ray_release(slots); ray_release(names); ray_release(tmpl);
+            ray_release(slots); ray_release(names); ray_release(tmpl_ref);
             vm_err_obj = cerr ? cerr : ray_error("oom", NULL);
             goto vm_error;
         }
@@ -8376,7 +8625,10 @@ op_mkclosure: {
     } else { ray_release(keys); ray_release(vals); }
     if (any_flag) { LAMBDA_CAPROWS(lam) = flags; LAMBDA_CAPQ(lam) = ray_env_query_serial(); }
     else ray_release(flags);
-    ray_release(slots); ray_release(names); ray_release(tmpl);
+    /* Every capture bound: the choice's template for that, born compiled
+     * as the template's closures are */
+    if (capall) vm_mkclosure_compile(lam, tmpl_ref);
+    ray_release(slots); ray_release(names); ray_release(tmpl_ref);
     PUSHR(lam, 0);
     DISPATCH();
 }

@@ -116,7 +116,12 @@ enum {
     OP_LOADSELF,      /* push the running lambda (bare `self` as a value) */
     OP_MKCLOSURE,     /* pop slots (I64), names (SYM), template (LAMBDA):
                        * push a closure sharing the template's bytecode,
-                       * capturing the current frame's named slots */
+                       * capturing the current frame's named slots.  The
+                       * template may be a LIST [template, every name,
+                       * every slot, heads, the template binding every
+                       * name, made on first use]: when a head holds eval or
+                       * resolve, every local is captured (#2785; heads
+                       * as RAY_CLO_HEAD_* describes) */
     OP_LOADENVG,      /* push local slot (1 byte) or, when the slot is still
                        * empty (a `let` that has not run), the global named
                        * by cpool[2-byte index], as the tree walker would */
@@ -240,6 +245,11 @@ enum { PATHGETB_MAX = 16 };
 #define LAMBDA_SLOT_TRUSTED   10
 
 #define RAY_FN_COMPILED  0x40   /* lambda has been compiled to bytecode */
+/* A closure that keeps every local it could see where it was made, not only
+ * those its body names: a name its body calls held eval or resolve then
+ * (#2785).  Its compiled body binds every capture, as a body that calls
+ * eval by its own name does. */
+#define RAY_FN_CAPALL    0x01
 
 #define LAMBDA_PARAMS(lam)    (((ray_t**)ray_data(lam))[0])
 #define LAMBDA_BODY(lam)      (((ray_t**)ray_data(lam))[1])   /* not-a-table */
@@ -345,6 +355,16 @@ bool ray_compile_definition(ray_t* lambda, ray_t** deps);
  * mentions; all of them under eval/resolve), as a SYM vector or NULL. */
 ray_t* ray_closure_capture_names(ray_t* lambda);
 ray_t* ray_closure_mentioned_syms(ray_t* body, bool* dynamic, int64_t* weight);
+ray_t* ray_closure_mentioned_heads(ray_t* body, bool* dynamic, int64_t* weight, ray_t** heads);
+/* A closure's call heads (#2785) are kept as I64 tables [g_builtin_epoch,
+ * count, (slot or -1, name, flags)...]: flags mark a dotted name, and a
+ * plain name whose global was a builtin other than eval or resolve
+ * (ray_closure_head_stable) when the table was made, which need not be
+ * looked at again while the epoch stands; count is how many heads are not
+ * so marked alone. */
+#define RAY_CLO_HEAD_DOTTED 1
+#define RAY_CLO_HEAD_STABLE 2
+bool   ray_closure_head_stable(int64_t sym);
 ray_t* ray_closure_names_from(ray_t* closure, ray_t* mentioned, bool dynamic);
 /* The closure dict shape the compiled capture binding assumes: NULL, or SYM
  * keys with a LIST of values of the same length. */
