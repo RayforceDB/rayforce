@@ -1,6 +1,6 @@
 ;; #2793 follow-up: the earlier-output binding of a keyless aggregate
-;; (keyless_scalar_output_agg_2793.rfl) holds however deep the output's name
-;; sits in the argument.  The walk that finds the name stopped at 32 levels
+;; (keyless_scalar_output_agg_2793.rfl) through nested additions in the
+;; argument.  The walk that finds the name stopped at 32 levels
 ;; and gave up, and the select then read the global of that name: with
 ;; my: (sum v) = 2100 and a global my of 5, (first ...) of the name under 33
 ;; wrappers was 5 and (count ...) 6.  Generated: 32, 33, 64 and 512 levels

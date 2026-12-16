@@ -1,6 +1,6 @@
 ;; #2793 follow-up: the earlier-output binding of a keyless aggregate
-;; (keyless_scalar_output_agg_2793.rfl) holds however many outputs the select
-;; has.  The split kept the rewrites of at most 64 outputs; past that an
+;; (keyless_scalar_output_agg_2793.rfl) past 64 direct outputs (not hidden
+;; aggregates).  The split kept the rewrites of at most 64 outputs; past that an
 ;; aggregate of an earlier aggregate output fell into the aggregate select,
 ;; which read the global of the output's name, or raised "column 'a' not
 ;; found" with no global: with a: (sum v) = 10 and a global a of [10 20 30],

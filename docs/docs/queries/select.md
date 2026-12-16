@@ -122,25 +122,30 @@ report thread stack bounds, if the binding walk detects too little stack
 space, `select` raises `limit` with the message
 `select: expression nested too deep for this thread's stack`.
 
-The rule has no limit on the number of outputs. With `my: (sum v)`
-followed by 65 or more separately named `(first my)` or `(count my)`
-outputs, every one of them reads the sum, never a global `my`.
+The planner sizes its output arrays to the select. Tests cover up to 130
+outputs, with `my: (sum v)` followed by separately named `(first my)` and
+`(count my)` outputs. These direct outputs do not consume hidden aggregate
+slots. The plans described here still allow only 64 hidden aggregates for
+arithmetic such as `(+ (sum v) 1)`. If more slots are needed the planner
+falls back; for example, a vector from `first` can then spread over
+multiple rows rather than stay in one cell, or a filtered query can raise
+`length`. One output can require more than one hidden slot.
 
-**Vector results can give incorrect answers.** When `first` or `last`
-selects a vector from a list column, avoid aggregating that output in
-the same select. Here the result column `a` has one row containing a
-three-element vector. Extract the vector before counting its elements.
+When `first` or `last` selects a vector from a list column, a later aggregate
+can read the vector itself. Independent scalar aggregate arithmetic keeps
+that vector in one cell; arithmetic on the vector can produce rows instead.
 
 ```lisp
 (set tl (table [l] (list (list [1 2 3] [4 5]))))
-(first (at (select {a: (first l) from: tl}) 'a))         ; [1 2 3]
-(count (first (at (select {a: (first l) from: tl}) 'a))) ; 3
-(at (select {a: (first l) r: (count a) from: tl}) 'r)    ; [1] (incorrect)
-(select {a: (first l) r: (first a) from: tl})            ; domain (ragged columns)
+(at (select {a: (first l) r: (count a) from: tl}) 'a) ; (list [1 2 3])
+(at (select {a: (first l) r: (count a) from: tl}) 'r) ; [3]
+(at (select {a: (first l) r: (first a) from: tl}) 'r) ; [1]
+(at (select {a: (last l) r: (count a) from: tl}) 'r)  ; [2]
 ```
 
-With `a: (last l)`, the vector is `[4 5]`. The same queries can return
-`[1]` instead of `[2]` for the count and raise `domain` for `(first a)`.
+The deep arithmetic example above is specific to scalar aliases. A vector
+alias more than 32 levels inside an aggregate argument raises a `name`
+error, as can a scalar alias under non-elementwise calls such as `reverse`.
 
 The scalar aggregate rule does not cover an intermediate expression
 such as `k: (+ a 1)`. Its shape matters, as these examples with `t` show.
