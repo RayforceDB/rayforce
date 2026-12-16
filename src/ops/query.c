@@ -59203,6 +59203,78 @@ static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan) {
     return r;
 }
 
+/* Is the latest earlier output of the name `id` an aggregate expression? */
+static bool select_prior_output_is_agg(ray_t* keys, ray_t* vals, int64_t before, int64_t id) {
+    for (int64_t j = before - 1; j >= 0; j--)
+        if (sym_cell_runtime_id(keys, j) == id) return is_agg_expr(((ray_t**)ray_data(vals))[j]);
+    return false;
+}
+
+/* Does `e`, an output's expression (or part of it), read the name of an
+ * earlier aggregate output of its select more than 32 levels below the
+ * nearest aggregate that holds it?  Those are the depths the aggregate
+ * bindings (agg_arg_prior_output, split_arg_many) follow: past them they
+ * give up, and the read reaches a global of the name (#2793).  `ad` is the
+ * depth below that aggregate's argument, which is at 0; `in_agg` says one
+ * holds `e`.  A read outside any aggregate, or of an output that is no
+ * aggregate, is bound by the rows and is not walked here.  The walk is the
+ * expression's own tree, cut at QUERY_MAX_NEST levels: it stops at a quoted
+ * symbol or list, at a head (a function's name), and at a name that is a
+ * lexical local or a column of the table, which read as before.  *name is
+ * the earlier output's name. */
+static bool select_deep_prior_read(ray_t* e, ray_t* keys, ray_t* vals, int64_t before,
+                                   ray_t* tbl, bool in_agg, int ad, int depth, int64_t* name) {
+    if (!e || depth > QUERY_MAX_NEST || (e->attrs & ATTR_QUOTED)) return false;
+    if (e->type == -RAY_SYM) {
+        if (!in_agg || ad <= 32) return false;
+        int64_t id = e->i64;
+        const int64_t* segs;
+        int ns = ray_sym_is_dotted(id) ? ray_sym_segs(id, &segs) : 0;
+        int64_t root = ns >= 2 ? segs[0] : id;
+        if (!select_has_prior_output(keys, before, root) ||
+            !select_prior_output_is_agg(keys, vals, before, root) ||
+            ray_env_has_lexical_local(root) ||
+            (tbl && tbl->type == RAY_TABLE && ray_table_has_col(tbl, root)))
+            return false;
+        *name = root;
+        return true;
+    }
+    if (e->type != RAY_LIST) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    bool agg = is_agg_expr(e);
+    for (int64_t i = 1; i < e->len; i++) {
+        bool ok = agg ? select_deep_prior_read(es[i], keys, vals, before, tbl, true, 0, depth + 1, name)
+                      : select_deep_prior_read(es[i], keys, vals, before, tbl, in_agg,
+                                               in_agg ? ad + 1 : 0, depth + 1, name);
+        if (ok) return true;
+    }
+    return false;
+}
+
+/* A keyless select whose aggregate reads an earlier aggregate output past
+ * the depth the bindings follow is an error, as is that name when no
+ * earlier output holds it: "'a' undefined", never the global of the name.
+ * NULL when no output reads so; else the error. */
+static ray_t* select_deep_prior_output(ray_t* dict, ray_t* tbl) {
+    if (dict_get(dict, "by") || dict_get(dict, "nearest")) return NULL;
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
+    const int64_t* rid = select_clause_ids();
+    int64_t nd = ray_dict_len(dict);
+    for (int64_t i = 1; i < nd; i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (select_clause_key(rid, kid)) continue;
+        int64_t name = 0;
+        if (!select_deep_prior_read(((ray_t**)ray_data(vals))[i], keys, vals, i, tbl, false, 0, 0, &name))
+            continue;
+        ray_t* s = ray_sym_str(name);   /* borrowed */
+        if (!s) return ray_error("name", "name: undefined name with no text (symbol %lld)", (long long)name);
+        return ray_error("name", "'%.*s' undefined", (int)ray_str_len(s), ray_str_ptr(s));
+    }
+    return NULL;
+}
+
 static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
                               select_owned_t* own) {
     if (n < 1) return ray_error("arity", "select: expects a query dict, got %lld args", (long long)n);
@@ -59284,6 +59356,10 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
         if (RAY_IS_ERR(tbl)) return tbl;
     }
     if (tbl->type != RAY_TABLE) { int8_t tbl_t = tbl->type; ray_release(tbl); return ray_error("type", "select: `from:` must evaluate to a table, got %s", ray_type_name(tbl_t)); }
+    {
+        ray_t* deep = select_deep_prior_output(dict, tbl);
+        if (deep) { ray_release(tbl); return deep; }
+    }
     /* A cast of a literal as a comparison's bound is the atom it denotes,
      * for every route below (#1745). */
     if (!(plan & SELECT_CAST_BOUNDS_FOLDED) && where_expr) {

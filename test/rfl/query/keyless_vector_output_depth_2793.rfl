@@ -1,10 +1,11 @@
-;; #2793 follow-up (review 1053): in a keyless select an aggregate reads an
-;; earlier output (a: (first l)) of a list column's first row, the vector
-;; [1 2 3], as more than one value, however deep the aggregate's argument
-;; nests.  (count (reverse^k a)) is 3 for every k, and (first (reverse^k a))
+;; #2793 follow-up: in a keyless select an aggregate reads an earlier output
+;; (a: (first l)) of a list column's first row, the vector [1 2 3], as more
+;; than one value, with the aggregate's argument nested up to 32 levels (the
+;; bound: deeper reads are an error, see keyless_vector_output_deep_2793.rfl).
+;; (count (reverse^k a)) is 3 for every k, and (first (reverse^k a))
 ;; is 1 for even k, 3 for odd k.  Read as one value, a was 1 at k = 31.
 (set tl (table [v l] (list (til 3) (list [1 2 3] [4 5 6] [7 8 9]))))
-;; depth 33 is past the guard: an error, as before, never a silent value
+;; depth 33 is past the bound: with no global a, an error; with one, the same error
 (select {a: (first l) r: (count (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse a)))))))))))))))))))))))))))))))))) from: tl}) !- name
 (select {a: (first l) r: (first (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse (reverse a)))))))))))))))))))))))))))))))))) from: tl}) !- name
 ;; depth 29
