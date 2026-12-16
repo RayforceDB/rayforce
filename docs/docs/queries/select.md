@@ -2134,7 +2134,16 @@ inside arithmetic or an `if` too, and beside outputs that read the rows
 bound to `2` over three rows, `(* (sum c) 2)` is one row, `12` (`0` over no
 row), as an aggregate of the rows inside arithmetic is; `{a: (sum c) r: (* a
 2)}` is `6` and `12`; `(+ (sum c) n)` adds `6` to each row's `n`, and under
-a `where:` keeping two rows adds `4`. Beside outputs that read the rows, an
+a `where:` keeping two rows adds `4`. An aggregate an `if` reaches only
+past its first test, in an arm or a later test, raises only when the `if`
+gets to it, as in the direct call: with `i` = `[3 1 4 1]` and `s` a SYM
+column, `(if (> (sum i) 50) (+ (sum s) (sum [1 2])) (+ [1 2] 1))` is
+`[2 3]`, with or without a `where:`, and with the test `(> (sum i) 8)` it
+raises `type`; before, the select without a `where:` raised `type` either
+way ([#2971](https://github.com/RayforceDB/rayforce/issues/2971)). A select
+that answers answers as before, the arms' types together: `(if (> (sum i)
+5) 7 (avg [1 2]))` is `[7.0]`. A select whose outputs or `where:` have an
+effect still computes every such aggregate, so that no effect runs twice. Beside outputs that read the rows, an
 output holding such an aggregate keeps the shape any output holding an
 aggregate has ([#2045](https://github.com/RayforceDB/rayforce/issues/2045)):
 when the evaluator assembles it, a vector as long as the kept rows is its
