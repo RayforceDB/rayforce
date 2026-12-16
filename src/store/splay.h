@@ -90,8 +90,10 @@ bool ray_splay_has_schema(const char* dir);
 ray_err_t ray_splay_probe_schema(const char* dir, bool* has);
 /* Is the schema (.d) of dir's selected generation readable as a load reads
  * it: a string vector of readable, safe column names?  Reads no column.
- * NULL when it is, else the owned error a load would answer for it. */
-ray_t* ray_splay_check_schema(const char* dir);
+ * NULL when it is, else the owned error a load would answer for it.  A
+ * non-NULL `out` receives the schema read (an owned RAY_STR vector) when it
+ * is readable, NULL otherwise. */
+ray_t* ray_splay_check_schema(const char* dir, ray_t** out);
 
 /* Removes the directory tree `path`, best effort: a link is removed, never
  * what it points to.  Whether it went is the caller's to check. */

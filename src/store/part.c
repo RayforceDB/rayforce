@@ -1576,7 +1576,10 @@ ray_t* ray_parted_fill(const char* db_root) {
  * `.parted.lock`, which every call holds from its first read of the root to
  * its publication, so two appends to one root never interleave.  Writers
  * that do not take it (.db.splayed.set on a partition, a copy) are not
- * serialized with it.
+ * serialized with it.  That includes the table's columns: the first
+ * partition's .d defines them, and every other partition (each earlier one
+ * by its .d alone, the last as loaded) must have them in that order or a
+ * leading run of them, as .db.parted.get mounts them (pa_schema_fits).
  *
  * Publication is one rename or one `.current` switch:
  *   - the last partition, holding the table: .db.splayed.append on it (a new
@@ -1973,6 +1976,40 @@ static ray_t* pa_rows_like(ray_t* rows, ray_t* tmpl, const char* key_col) {
     return out;
 }
 
+/* Does a partition's column list fit the one partition `p0` gives the
+ * table, as .db.parted.get requires: no more columns, and each column the
+ * partition has named as p0 names the column at its index (a partition may
+ * lack a tail of p0's columns; they mount as nulls).  `first` is p0's .d;
+ * a partition's names come from its .d (`sch`) or, for the last partition,
+ * from the table loaded from it (`tbl`).  Owned error, or NULL. */
+static ray_t* pa_schema_fits(ray_t* first, const char* p0, ray_t* sch, ray_t* tbl,
+                             const char* part, const char* tname) {
+    int64_t n0 = first->len;
+    int64_t n = sch ? sch->len : ray_table_ncols(tbl);
+    if (n > n0)
+        return ray_error("corrupt", ".db.parted.append: table %s in partition %s has %lld columns, more than the %lld "
+                         "of partition %s, the first, which defines the table's columns; nothing was written",
+                         EPATH(tname), part, (long long)n, (long long)n0, p0);
+    for (int64_t c = 0; c < n; c++) {
+        size_t l0 = 0, l = 0;
+        const char* a = ray_str_vec_get(first, c, &l0);
+        const char* b = NULL;
+        if (sch) {
+            b = ray_str_vec_get(sch, c, &l);
+        } else {
+            ray_t* na = ray_sym_str(ray_table_col_name(tbl, c));
+            if (na) { b = ray_str_ptr(na); l = ray_str_len(na); }
+        }
+        if (a && b && l0 == l && memcmp(a, b, l) == 0) continue;
+        return ray_error("corrupt", ".db.parted.append: column %lld of table %s in partition %s is '%.*s', "
+                         "partition %s (the first, which defines the table's columns) has '%.*s' there "
+                         "(a renamed or reordered column); nothing was written",
+                         (long long)c, EPATH(tname), part, b ? (int)(l > 64 ? 64 : l) : 1, b ? b : "?",
+                         p0, a ? (int)(l0 > 64 ? 64 : l0) : 1, a ? a : "?");
+    }
+    return NULL;
+}
+
 /* Write tbl into the fresh directory dir, as a first save writes it. */
 static ray_err_t pa_write(ray_t* tbl, const char* dir, const char* sym_path,
                           ray_index_opt_t index, bool durable) {
@@ -2138,6 +2175,7 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
     char** others = NULL;          /* the other tables of the last partition */
     int64_t nothers = 0;
     ray_t* tmpl = NULL;
+    ray_t* first = NULL;           /* the first partition's .d: the table's columns */
     ray_t* ordered = NULL;
     ray_t* err = NULL;
     bool published = false;
@@ -2267,14 +2305,28 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
             goto done;
         }
         /* The last table is loaded below. Check earlier schemas before
-         * publication without loading their column data. */
+         * publication without loading their column data: each .d (of the
+         * generation its .current selects) is read once, must be readable,
+         * and must fit the first partition's, which defines the table's
+         * columns as a mount takes them (pa_schema_fits).  Column types are
+         * not compared here: that would read every earlier column file;
+         * the last partition's types are checked against the rows. */
         for (int64_t p = 0; p + 1 < np; p++) {
             if (!pa_path(path, "%s/%s/%s", root, parts[p], table_name)) {   /* checked above */
                 err = ray_error("domain", ".db.parted.append: a table path is too long");
                 goto done;
             }
-            ray_t* se = ray_splay_check_schema(path);
-            if (se) {
+            ray_t* sch = NULL;
+            ray_t* se = ray_splay_check_schema(path, &sch);
+            if (!se && !sch) se = ray_error("io", NULL);
+            if (!se) {
+                if (p == 0) { first = sch; continue; }
+                err = pa_schema_fits(first, parts[0], sch, NULL, parts[p], table_name);
+                ray_release(sch);
+                if (err) goto done;
+                continue;
+            }
+            {
                 const char* code = ray_err_code(se);
                 const char* detail = ray_err_msg(se);
                 char why[256];  /* ray_error reuses the thread's message buffer */
@@ -2305,6 +2357,11 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
             err = tmpl ? tmpl : ray_error("io", NULL);
             tmpl = NULL;
             goto done;
+        }
+        /* the last partition, as loaded, against the first's .d */
+        if (first) {
+            err = pa_schema_fits(first, parts[0], NULL, tmpl, parts[np - 1], table_name);
+            if (err) goto done;
         }
     }
     ordered = pa_rows_like(rows, tmpl, key_col);   /* np > 0: mc == want */
@@ -2509,6 +2566,7 @@ done:
     for (int64_t p = 0; p < np; p++) ray_free_raw(parts[p]);
     ray_free_raw(parts);
     if (tmpl) ray_release(tmpl);
+    if (first) ray_release(first);
     if (ordered) ray_release(ordered);
     if (lock != RAY_FD_INVALID) pa_unlock(lock);
     return err;

@@ -2411,8 +2411,10 @@ ray_err_t ray_splay_probe_schema(const char* dir, bool* has) {
  * The .d is read (a string vector, each entry a readable, safe column name);
  * no column is.  NULL when it is, else the owned error a load would answer.
  * A publish that replaces the generation meanwhile is read again, as the
- * loaders do. */
-ray_t* ray_splay_check_schema(const char* dir) {
+ * loaders do.  With `out`, a readable schema is handed over (owned) there,
+ * so a caller compares the names it read instead of reading them again. */
+ray_t* ray_splay_check_schema(const char* dir, ray_t** out) {
+    if (out) *out = NULL;
     char resolved[1024];
     int64_t t0 = ray_profile_now_ns();
     for (int attempt = 1;; attempt++) {
@@ -2434,6 +2436,7 @@ ray_t* ray_splay_check_schema(const char* dir) {
                     err = ray_error("corrupt", "splayed %s: invalid column name in .d entry %lld",
                                     resolved, (long long)c);
             }
+            if (!err && out) { *out = schema; return NULL; }
             ray_release(schema);
             if (!err) return NULL;
         }
