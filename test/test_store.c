@@ -21,6 +21,9 @@
  *   SOFTWARE.
  */
 
+#if !defined(_WIN32) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700
+#endif
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -68,6 +71,8 @@
 #include <stdatomic.h>
 #include <string.h>
 #include <math.h>
+#include <limits.h>
+#include <errno.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <stdlib.h>
@@ -2087,16 +2092,9 @@ static test_result_t test_parted_append_durable(void) {
     PASS();
 }
 
-/* A root literal, written under "/tmp" as the tests write them, that
- * ray_test_tmp rewrites to exactly `want` bytes: the literal is padded with
- * 'a' names of at most 200 bytes.  False when TMPDIR is too long for it (the
- * rewritten base alone is over `want`, or the literal would not fit `cap`),
- * so the caller skips instead of running on a root of another length. */
-static bool parted_root_padded(const char* base, size_t want, char* root, size_t cap) {
+static bool pad_root_bytes(const char* base, size_t lit, char* root, size_t cap) {
     size_t bl = strlen(base);
-    size_t tl = strlen(ray_test_tmp(base));
-    if (tl > want || want - tl + bl >= cap) return false;
-    size_t lit = bl + want - tl;
+    if (bl > lit || lit >= cap) return false;
     memcpy(root, base, bl);
     size_t len = bl;
     while (len < lit) {
@@ -2109,6 +2107,18 @@ static bool parted_root_padded(const char* base, size_t want, char* root, size_t
     }
     root[len] = '\0';
     return true;
+}
+
+/* A root literal, written under "/tmp" as the tests write them, that
+ * ray_test_tmp rewrites to exactly `want` bytes: the literal is padded with
+ * 'a' names of at most 200 bytes.  False when TMPDIR is too long for it (the
+ * rewritten base alone is over `want`, or the literal would not fit `cap`),
+ * so the caller skips instead of running on a root of another length. */
+static bool parted_root_padded(const char* base, size_t want, char* root, size_t cap) {
+    size_t bl = strlen(base);
+    size_t tl = strlen(ray_test_tmp(base));
+    if (tl > want || want - tl + bl >= cap) return false;
+    return pad_root_bytes(base, bl + want - tl, root, cap);
 }
 
 /* .db.parted.append (#2797): a first append that fails after it took the
@@ -2604,6 +2614,9 @@ static test_result_t kid_ok(const char* q) {
 #define KID_SAME(R) "(.sys.exec (format \"ls -laR %/ | grep -v '^total' | grep -v ' \\\\.\\\\.\\\\?$' " \
                     "| awk '{print $NF, $5}' | diff - %/../before && " \
                     "[ -z \\\"$(ls -A % | grep parted-append)\\\" ]\" " R " " R " " R "))"
+#ifndef RAY_OS_WINDOWS
+static test_result_t fin_probe(const char* scratch);
+#endif
 static test_result_t test_parted_append_staged_children(void) {
     char root[1024], q[4096];
     if (!parted_root_padded(KID "/1", 750, root, sizeof(root)))
@@ -2637,6 +2650,16 @@ static test_result_t test_parted_append_staged_children(void) {
     tr = kid_refused(q);
     if (tr.status != TEST_PASS) return tr;
     TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"[ ! -e % ]\" R1))"), 0);
+#ifndef RAY_OS_WINDOWS
+    /* The exact-fit writes below reopen 1023-byte paths, which some mounts
+     * refuse (a capability, not arithmetic): probe the same mount first.
+     * The refusals above ran without it. */
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(ray_test_tmp(KID)), 0);
+    char kid_scratch[PATH_MAX];
+    TEST_ASSERT_TRUE(realpath(ray_test_tmp(KID), kid_scratch) != NULL);
+    tr = fin_probe(kid_scratch);
+    if (tr.status != TEST_PASS) return tr;
+#endif
     /* at the limit: written and published */
     tp = 1023 - (kid_stage_len(rl) + 3) - 12;
     TEST_PATHF(q, "(.db.parted.append R1 (as 'SYM (take \"x\" %zu)) 2024.01.15 (table [v] (list [1])))", tp);
@@ -2740,14 +2763,18 @@ static test_result_t test_parted_append_staged_children(void) {
  * other table is copied empty into the new partition; FIN3 a table new to
  * the root, its empty copy in an earlier, longer partition; FIN4 a grow of
  * the last partition refused after the splayed writer began (a 100-byte
- * column's generation files, or a 245-byte column's over NAME_MAX), which
- * leaves no .generations behind. */
+ * column's generation files), which leaves no .generations behind. */
+#ifdef RAY_OS_WINDOWS
+static test_result_t test_parted_append_late_cleanup(void) { SKIP("POSIX directory snapshots"); }
+static test_result_t test_parted_append_final_path(void) { SKIP("POSIX directory snapshots"); }
+static test_result_t test_parted_append_stream_component(void) { SKIP("POSIX NAME_MAX"); }
+static test_result_t test_parted_append_stage_component(void) { SKIP("POSIX NAME_MAX"); }
+#else
 #define FIN "/tmp/rf_parted_append_fin"
-#define FIN_SNAP(R) "(.sys.exec (format \"ls -laR %/ | grep -v '^total' | grep -v ' \\\\.\\\\.\\\\?$' " \
-                    "| awk '{print $NF, $5}' > %/../before\" " R " " R "))"
-#define FIN_SAME(R) "(.sys.exec (format \"ls -laR %/ | grep -v '^total' | grep -v ' \\\\.\\\\.\\\\?$' " \
-                    "| awk '{print $NF, $5}' | diff - %/../before && " \
-                    "[ -z \\\"$(ls -A % | grep parted-append)\\\" ]\" " R " " R " " R "))"
+#define FIN_LIST "cd \\\"%\\\" && LC_ALL=C ls -laR . > ../raw && " \
+                 "awk '!/^total/ && $NF != \\\".\\\" && $NF != \\\"..\\\" {print $NF, $5}' ../raw"
+#define FIN_SNAP(R) "(.sys.exec (format \"" FIN_LIST " > ../before && test -s ../before\" " R "))"
+#define FIN_SAME(R) "(.sys.exec (format \"" FIN_LIST " > ../after && diff ../before ../after\" " R "))"
 static test_result_t fin_refused(const char* q, const char* name) {
     ray_t* r = append_eval(q);
     TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
@@ -2764,24 +2791,63 @@ static test_result_t fin_ok(const char* q) {
     PASS();
 }
 /* sets `var` to a root of `len` bytes under FIN/<sub> */
-static bool fin_root(const char* sub, size_t len, const char* var) {
-    char base[256], root[1024], q[2048];
-    snprintf(base, sizeof(base), FIN "/%s", sub);
-    if (!parted_root_padded(base, len, root, sizeof(root))) return false;
-    if (strlen(ray_test_tmp(root)) != len) return false;
+static bool fin_root(const char* scratch, const char* sub, size_t len, const char* var) {
+    char base[1024], root[1024], q[2048];
+    TEST_PATHF(base, "%s/%s", scratch, sub);
+    if (!pad_root_bytes(base, len, root, sizeof(root))) return false;
     TEST_PATHF(q, "(do (set %s \"%s\") 0)", var, root);
-    return parted_append_count(q) == 0;
+    /* Already canonical, so bypass append_eval's /tmp substitution. */
+    ray_t* r = ray_eval_str(q);
+    if (!r) return false;
+    if (RAY_IS_ERR(r)) { ray_error_free(r); return false; }
+    ray_release(r);
+    return true;
 }
+/* Probe the mount independently of Rayforce. Some mounts accept a
+ * rename but reject reopening the resulting 1023-byte filename. Use the
+ * same 255-byte directory component as the exact-fit fixtures. */
+static test_result_t fin_probe(const char* scratch) {
+    char base[1024], path[1024];
+    TEST_PATHF(base, "%s/probe", scratch);
+    TEST_ASSERT_TRUE(pad_root_bytes(base, 734, path, sizeof(path)));
+    path[734] = '/';
+    memset(path + 735, 'k', 255);
+    memcpy(path + 990, "/t/", 3);
+    memset(path + 993, 'c', 30);
+    path[1023] = '\0';
+    for (char* p = path + strlen(scratch) + 1; (p = strchr(p, '/')); p++) {
+        *p = '\0';
+        int rc = mkdir(path, 0700);
+        if (rc < 0 && errno == ENAMETOOLONG) SKIP("mount rejects exact-fit directory");
+        TEST_ASSERT_EQ_I(rc, 0);
+        *p = '/';
+    }
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0 && errno == ENAMETOOLONG) SKIP("mount rejects 1023-byte file creation");
+    TEST_ASSERT_TRUE(fd >= 0);
+    TEST_ASSERT_EQ_I(close(fd), 0);
+    fd = open(path, O_RDONLY);
+    if (fd < 0 && errno == ENAMETOOLONG) SKIP("mount rejects reopening a 1023-byte path");
+    TEST_ASSERT_TRUE(fd >= 0);
+    TEST_ASSERT_EQ_I(close(fd), 0);
+    TEST_ASSERT_EQ_I(unlink(path), 0);
+    PASS();
+}
+
 static test_result_t test_parted_append_final_path(void) {
     TEST_ASSERT_EQ_I(parted_append_count("(do (.sys.exec \"rm -rf " FIN "\") "
                                          "(set K (as 'SYM (format \"%1\" (take \"1.\" 254)))) "
                                          "(count (as 'STR K)))"), 255);
     /* <root>/<K>/t is the root's length + 258; with /.current, + 267 */
-    if (!fin_root("1", 757, "A")) SKIP("TMPDIR too long for a 757-byte root");
-    test_result_t tr;
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(ray_test_tmp(FIN)), 0);
+    char scratch[PATH_MAX];
+    TEST_ASSERT_TRUE(realpath(ray_test_tmp(FIN), scratch) != NULL);
+    if (strlen(scratch) + strlen("/probe") > 734) SKIP("TMPDIR too long for a 734-byte root");
+    test_result_t tr = fin_probe(scratch);
+    if (tr.status != TEST_PASS) return tr;
 
     /* FIN1, a new root.  757: <root>/<K>/t is 1015 bytes, /.current 1024 */
-    TEST_ASSERT_TRUE(fin_root("1", 757, "A"));
+    TEST_ASSERT_TRUE(fin_root(scratch, "1", 757, "A"));
     tr = fin_refused("(.db.parted.append A 't K (table [v] (list [1 2 3])))", "partition 1.1.1");
     if (tr.status != TEST_PASS) return tr;
     TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"[ ! -e % ]\" A))"), 0);
@@ -2790,7 +2856,7 @@ static test_result_t test_parted_append_final_path(void) {
     if (tr.status != TEST_PASS) return tr;
     TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"[ ! -e % ]\" A))"), 0);
     /* 756: an exact fit, published and read back */
-    TEST_ASSERT_TRUE(fin_root("1", 756, "A"));
+    TEST_ASSERT_TRUE(fin_root(scratch, "1", 756, "A"));
     tr = fin_ok("(.db.parted.append A 't K (table [v] (list [1 2 3])))");
     if (tr.status != TEST_PASS) return tr;
     TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get A 't))"), 3);
@@ -2807,12 +2873,12 @@ static test_result_t test_parted_append_final_path(void) {
     TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get A 't) 'v))"), 6);
 
     /* the longest column decides: a 30-byte column's /<column> is 31 bytes */
-    TEST_ASSERT_TRUE(fin_root("1c", 735, "C"));
+    TEST_ASSERT_TRUE(fin_root(scratch, "1c", 735, "C"));
     tr = fin_refused("(.db.parted.append C 't K (table (list (as 'SYM (take \"c\" 30))) (list [5])))",
                      "partition 1.1.1");
     if (tr.status != TEST_PASS) return tr;
     TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"[ ! -e % ]\" C))"), 0);
-    TEST_ASSERT_TRUE(fin_root("1c", 734, "C"));
+    TEST_ASSERT_TRUE(fin_root(scratch, "1c", 734, "C"));
     tr = fin_ok("(.db.parted.append C 't K (table (list (as 'SYM (take \"c\" 30))) (list [5 6])))");
     if (tr.status != TEST_PASS) return tr;
     TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get C 't) (as 'SYM (take \"c\" 30))))"), 11);
@@ -2821,7 +2887,7 @@ static test_result_t test_parted_append_final_path(void) {
      * column.  The rows' path fits at 735; u's empty copy in the new
      * partition does not (1024), at 734 it does */
     for (int i = 0; i < 2; i++) {
-        TEST_ASSERT_TRUE(fin_root(i ? "2b" : "2a", i ? 734 : 735, "E"));
+        TEST_ASSERT_TRUE(fin_root(scratch, i ? "2b" : "2a", i ? 734 : 735, "E"));
         tr = fin_ok("(.db.parted.append E 't '0.1 (table [v] (list [1])))");
         if (tr.status == TEST_PASS)
             tr = fin_ok("(.db.parted.append E 'u '0.1 (table (list (as 'SYM (take \"c\" 30))) (list [7])))");
@@ -2841,7 +2907,7 @@ static test_result_t test_parted_append_final_path(void) {
         }
     }
     /* an existing root, the rows' own path: 757 as in FIN1 */
-    TEST_ASSERT_TRUE(fin_root("2c", 757, "F"));
+    TEST_ASSERT_TRUE(fin_root(scratch, "2c", 757, "F"));
     tr = fin_ok("(.db.parted.append F 't '0.1 (table [v] (list [1])))");
     if (tr.status != TEST_PASS) return tr;
     TEST_ASSERT_EQ_I(parted_append_count(FIN_SNAP("F")), 0);
@@ -2853,7 +2919,7 @@ static test_result_t test_parted_append_final_path(void) {
      * its empty copy goes to the earlier partition K, the longer one.  At
      * 756 <root>/<K>/u fits (1014) and <root>/<K>/tt does not (1015) */
     for (int i = 0; i < 2; i++) {
-        TEST_ASSERT_TRUE(fin_root(i ? "3b" : "3a", i ? 755 : 756, "G"));
+        TEST_ASSERT_TRUE(fin_root(scratch, i ? "3b" : "3a", i ? 755 : 756, "G"));
         tr = fin_ok("(.db.parted.append G 'u K (table [v] (list [1])))");
         if (tr.status == TEST_PASS) tr = fin_ok("(.db.parted.append G 'u '2.0 (table [v] (list [2])))");
         if (tr.status != TEST_PASS) return tr;
@@ -2871,50 +2937,125 @@ static test_result_t test_parted_append_final_path(void) {
         TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get G 'u) 'v))"), 3);
     }
 
-    /* FIN4, a grow refused after the splayed writer began: the table's
-     * first generation (.generations/g-<time>-<pid>-<n>, at most 40 bytes)
-     * fits with its /.current.tmp, its 100-byte column's streamed files do
-     * not.  The table had no .generations, and has none after */
-    TEST_ASSERT_TRUE(fin_root("4", 880, "H"));
-    tr = fin_ok("(.db.parted.append H 't '0.1 (table (list (as 'SYM (take \"d\" 100))) (list [1 2])))");
-    if (tr.status != TEST_PASS) return tr;
-    TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"[ ! -e %/0.1/t/.generations ]\" H))"), 0);
-    TEST_ASSERT_EQ_I(parted_append_count(FIN_SNAP("H")), 0);
-    r = append_eval("(.db.parted.append H 't '0.1 (table (list (as 'SYM (take \"d\" 100))) (list [3])))");
-    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
-    TEST_ASSERT_STR_EQ(ray_err_code(r), "range");
-    TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), "the write failed"));
-    ray_error_free(r);
-    TEST_ASSERT_EQ_I(parted_append_count(FIN_SAME("H")), 0);
-    TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get H 't) (as 'SYM (take \"d\" 100))))"), 3);
-#ifndef RAY_OS_WINDOWS
-    /* the same cleanup where one name of the path, not its length, is too
-     * long: a 245-byte column is saved (its .tmp is 249 bytes), but the
-     * generation's .stream-<column>.col is 257, over NAME_MAX (255) on a
-     * short root.  The grow fails late (io, not measured before the write
-     * begins) and leaves no .generations either */
-    TEST_ASSERT_EQ_I(parted_append_count("(do (set J \"" FIN "/5\") "
-                                         "(.db.parted.append J 't '0.1 (table (list (as 'SYM (take \"e\" 245))) (list [1 2]))) 0)"), 0);
-    TEST_ASSERT_EQ_I(parted_append_count(FIN_SNAP("J")), 0);
-    r = append_eval("(.db.parted.append J 't '0.1 (table (list (as 'SYM (take \"e\" 245))) (list [3])))");
-    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
-    TEST_ASSERT_TRUE(!strstr(ray_err_msg(r) ? ray_err_msg(r) : "", "published"));
-    ray_error_free(r);
-    TEST_ASSERT_EQ_I(parted_append_count(FIN_SAME("J")), 0);
-    TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get J 't) (as 'SYM (take \"e\" 245))))"), 3);
-    /* a .generations that was there before the write is not the write's:
-     * the same refusal keeps it, empty as it was */
-    TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"mkdir %/0.1/t/.generations\" J))"), 0);
-    TEST_ASSERT_EQ_I(parted_append_count(FIN_SNAP("J")), 0);
-    r = append_eval("(.db.parted.append J 't '0.1 (table (list (as 'SYM (take \"e\" 245))) (list [3])))");
-    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
-    ray_error_free(r);
-    TEST_ASSERT_EQ_I(parted_append_count(FIN_SAME("J")), 0);
-    TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"[ -d %/0.1/t/.generations ]\" J))"), 0);
-    TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get J 't) (as 'SYM (take \"e\" 245))))"), 3);
-#endif
     PASS();
 }
+
+/* Independent of exact-fit mount support. The generation directory fits,
+ * but the 100-byte column's full streamed path fails after write_begin. */
+static test_result_t test_parted_append_late_cleanup(void) {
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(ray_test_tmp(FIN)), 0);
+    char scratch[PATH_MAX];
+    TEST_ASSERT_TRUE(realpath(ray_test_tmp(FIN), scratch) != NULL);
+    if (strlen(scratch) + 2 > 880) SKIP("TMPDIR too long for an 880-byte root");
+    TEST_ASSERT_TRUE(fin_root(scratch, "4", 880, "H"));
+    test_result_t tr = fin_ok("(.db.parted.append H 't '0.1 (table (list (as 'SYM (take \"d\" 100))) (list [1 2])))");
+    if (tr.status != TEST_PASS) return tr;
+    for (int existing = 0; existing < 2; existing++) {
+        TEST_ASSERT_EQ_I(parted_append_count(existing ?
+            "(.sys.exec (format \"mkdir %/0.1/t/.generations\" H))" :
+            "(.sys.exec (format \"test ! -e %/0.1/t/.generations\" H))"), 0);
+        TEST_ASSERT_EQ_I(parted_append_count(FIN_SNAP("H")), 0);
+        ray_t* r = append_eval("(.db.parted.append H 't '0.1 (table (list (as 'SYM (take \"d\" 100))) (list [3])))");
+        TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+        TEST_ASSERT_STR_EQ(ray_err_code(r), "range");
+        TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), "the write failed"));
+        ray_error_free(r);
+        TEST_ASSERT_EQ_I(parted_append_count(FIN_SAME("H")), 0);
+        TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get H 't) (as 'SYM (take \"d\" 100))))"), 3);
+    }
+    PASS();
+}
+
+static test_result_t fin_component(bool grow) {
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(ray_test_tmp(FIN)), 0);
+    if (pathconf(ray_test_tmp(FIN), _PC_NAME_MAX) != 255) SKIP("requires 255-byte names");
+    /* The equivalence pass retains compressed columns (.col.g2). */
+    int boundary = grow ? (ray_test_equiv_pass() ? 240 : 243) : 251;
+    for (int utf = 0; utf <= 1; utf++) {
+        char q[512];
+        /* One two-byte character replaces two ASCII bytes. */
+        TEST_PATHF(q, "(do (set J \"" FIN "/%d\") (set N (as 'SYM (format \"%s%%\" (take \"x\" %d)))) "
+                      "(set L (as 'SYM (format \"%%y\" N))) 0)",
+                   utf, utf ? "λ" : "", boundary - 2 * utf);
+        TEST_ASSERT_EQ_I(parted_append_count(q), 0);
+        if (!grow) {
+            ray_t* first = append_eval("(.db.parted.append J 'u 1 (table (list L) (list [6])))");
+            TEST_ASSERT_TRUE(first && RAY_IS_ERR(first));
+            TEST_ASSERT_STR_EQ(ray_err_code(first), "domain");
+            ray_error_free(first);
+            TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"test ! -e %\" J))"), 0);
+        }
+        TEST_ASSERT_EQ_I(parted_append_count("(do (.db.parted.append J 't 1 (table (list N) (list [1 2]))) 0)"), 0);
+        if (grow) {
+            TEST_ASSERT_EQ_I(parted_append_count("(do (.db.parted.append J 't 1 (table (list N) (list [3]))) 0)"), 0);
+            TEST_ASSERT_EQ_I(parted_append_count("(do (.db.parted.append J 'u 1 (table (list L) (list [4 5]))) 0)"), 0);
+        }
+        if (grow && utf)
+            TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"mkdir %/1/u/.generations\" J))"), 0);
+        TEST_ASSERT_EQ_I(parted_append_count(FIN_SNAP("J")), 0);
+        ray_t* r = append_eval("(.db.parted.append J 'u 1 (table (list L) (list [6])))");
+        TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+        TEST_ASSERT_STR_EQ(ray_err_code(r), "domain");
+        /* the message names the file the writer would have opened: the
+         * compressed .col.g2 in the equivalence pass, else .col */
+        const char* shape = grow ? (ray_test_equiv_pass() ? ".stream-<column>.col.g2" : ".stream-<column>.col")
+                                 : "<column>.tmp";
+        TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), shape) &&
+                         strstr(ray_err_msg(r), "255") && !strstr(ray_err_msg(r), "published"));
+        ray_error_free(r);
+        TEST_ASSERT_EQ_I(parted_append_count(FIN_SAME("J")), 0);
+        /* remount: the values below are read from disk, not the cache */
+        ray_parted_cache_clear();
+        TEST_ASSERT_EQ_I(parted_append_count(grow ?
+            "(if (all (== (get (.db.parted.get J 't) N) [1 2 3])) 1 0)" :
+            "(if (all (== (get (.db.parted.get J 't) N) [1 2])) 1 0)"), 1);
+        if (grow)
+            TEST_ASSERT_EQ_I(parted_append_count("(if (all (== (get (.db.parted.get J 'u) L) [4 5])) 1 0)"), 1);
+    }
+    if (!grow) {
+        /* Inspect the physical partition. A parted read of the values
+         * alone cannot establish that the .link sidecar survived. */
+        TEST_ASSERT_EQ_I(parted_append_count("(do (set custs (table [v] (list [7 8]))) "
+            "(set K (as 'SYM (take \"k\" 246))) (set V (.col.link 'custs [0 1])) "
+            "(.db.parted.append J 'l 1 (table (list K) (list V))) 0)"), 0);
+        TEST_ASSERT_EQ_I(parted_append_count(FIN_SNAP("J")), 0);
+        ray_t* r = append_eval("(.db.parted.append J 'm 1 (table (list (as 'SYM (take \"k\" 247))) (list V)))");
+        TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+        TEST_ASSERT_STR_EQ(ray_err_code(r), "domain");
+        TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), ".link.tmp"));
+        ray_error_free(r);
+        TEST_ASSERT_EQ_I(parted_append_count(FIN_SAME("J")), 0);
+        TEST_ASSERT_EQ_I(parted_append_count("(if (== (.col.target (get (.db.splayed.get "
+                                             "(format \"%/1/l\" J)) K)) 'custs) 1 0)"), 1);
+    }
+    if (grow && !ray_test_equiv_pass()) {
+        /* At 243 bytes an inline string with indexing off needs only
+         * .col. A pooled value or a dictionary needs another file. */
+        TEST_ASSERT_EQ_I(parted_append_count("(do (set B (table (list N) (list (as 'STR [\"a\" \"b\"])))) "
+                                             "(.db.parted.append J 's 1 B {index: false}) "
+                                             "(.db.parted.append J 's 1 B {index: false}) 0)"), 0);
+        TEST_ASSERT_EQ_I(parted_append_count(FIN_SNAP("J")), 0);
+        const char* queries[] = {
+            "(.db.parted.append J 's 1 B)",
+            "(.db.parted.append J 's 1 (table (list N) (list (as 'STR [\"a long pooled string\"]))) {index: false})"
+        };
+        for (int i = 0; i < 2; i++) {
+            ray_t* r = append_eval(queries[i]);
+            TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+            TEST_ASSERT_STR_EQ(ray_err_code(r), "domain");
+            TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), i ? ".pool" : ".codes"));
+            ray_error_free(r);
+            TEST_ASSERT_EQ_I(parted_append_count(FIN_SAME("J")), 0);
+            ray_parted_cache_clear();   /* remount, as above */
+            TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get J 's))"), 4);
+        }
+    }
+    PASS();
+}
+static test_result_t test_parted_append_stream_component(void) { return fin_component(true); }
+static test_result_t test_parted_append_stage_component(void) { return fin_component(false); }
+#undef FIN_LIST
+#endif
 #undef FIN_SNAP
 #undef FIN_SAME
 #undef FIN
@@ -10572,6 +10713,9 @@ const test_entry_t store_entries[] = {
     { "store/parted_append_target_unreadable", test_parted_append_target_unreadable, append_setup, parted_append_teardown },
     { "store/parted_append_name_too_long",  test_parted_append_name_too_long,  append_setup, parted_append_teardown },
     { "store/parted_append_staged_children", test_parted_append_staged_children, append_setup, parted_append_teardown },
+    { "store/parted_append_stream_component", test_parted_append_stream_component, append_setup, parted_append_teardown },
+    { "store/parted_append_stage_component", test_parted_append_stage_component, append_setup, parted_append_teardown },
+    { "store/parted_append_late_cleanup", test_parted_append_late_cleanup, append_setup, parted_append_teardown },
     { "store/parted_append_final_path",     test_parted_append_final_path,     append_setup, parted_append_teardown },
     { "store/parted_append_case_alias",     test_parted_append_case_alias,     append_setup, parted_append_teardown },
     { "store/parted_append_lock_churn",     test_parted_append_lock_churn,     append_setup, parted_append_teardown },

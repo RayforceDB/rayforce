@@ -234,4 +234,16 @@
 (get (.db.parted.get R10 't) 'v) -- [1]
 (.sys.exec (format "[ -z \"$(ls -A % | grep -v -e '^\\.parted.lock$' -e '^2024.02.01$')\" ]" R10)) -- 0
 
+;; A 244-byte name fits a fresh save and an empty copy. An empty
+;; batch opens no stream, and a later key needs only fresh filenames.
+(set R11 "/tmp/rf_parted_append/names")
+(set C11 (as 'SYM (take "x" 244)))
+(set B11 (table (list C11) (list [1 2])))
+(.db.parted.append R11 't 1 B11)
+(.db.parted.append R11 't 1 (take B11 0))
+(.db.parted.append R11 'u 2 (table [v] (list [5])))
+(get (.db.parted.get R11 't) C11) -- [1 2]
+(.db.parted.append R11 't 3 B11)
+(get (.db.parted.get R11 't) C11) -- [1 2 1 2]
+
 (.sys.exec "rm -rf /tmp/rf_parted_append") -- 0

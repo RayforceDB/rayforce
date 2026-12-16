@@ -46,7 +46,7 @@ typedef struct {
     char created[1024];     /* shallowest directory of root begin created */
     char dir[1024];
     char generation[256];
-    bool made_generations;  /* begin made the .generations directory: a failure removes it while empty */
+    bool made_generations;  /* begin created .generations; a failure removes it while empty, best effort: a secondary filesystem failure during removal is not reported */
     ray_compress_t mode;    /* the call's tri-state compress option */
     char cur[1024];         /* destination's current generation dir, "" when none (under the lock) */
     ray_err_t cur_err;      /* resolving cur failed: only an inheriting column fails on it */

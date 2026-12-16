@@ -38,6 +38,8 @@
 #include "ops/ops.h"
 #include "ops/hash.h"     /* ray_hash_bytes — the partition cache's key index */
 #include "store/splay.h"
+#include "store/col.h"
+#include "vec/str.h"
 #include "table/sym.h"
 #include "table/domain.h"
 #include "lang/cal.h"   /* MONTHDAYS, date_leap_year — calendar-date validation */
@@ -1974,6 +1976,69 @@ static ray_t* pa_rows_like(ray_t* rows, ray_t* tmpl, const char* key_col) {
     return out;
 }
 
+/* NAME_MAX belongs to the directory containing the file. Windows limits
+ * components in native characters, not bytes. Leave indeterminate limits
+ * to the filesystem too, rather than imposing a guessed byte ceiling. */
+static long pa_name_limit(const char* dir) {
+#if !defined(RAY_OS_WINDOWS) && defined(_PC_NAME_MAX)
+    return pathconf(dir, _PC_NAME_MAX);
+#else
+    (void)dir;
+    return -1;
+#endif
+}
+
+/* splay_feed passes a flat STR pool through, but splay_feed_ranges
+ * repacks a slice. Only long strings in the slice need a pool. */
+static bool pa_stream_pool(ray_t* col) {
+    if (!col->len) return false;
+    if (!(col->attrs & RAY_ATTR_SLICE)) return col->str_pool && col->str_pool->len;
+    const ray_str_t* cells = ray_data(col);
+    for (int64_t i = 0; i < col->len; i++)
+        if (!ray_str_is_inline(&cells[i])) return true;
+    return false;
+}
+
+/* A fresh save writes flat columns. Only a grow streams the old and new
+ * segments together, retaining each old column's encoding. Count names
+ * actually opened, not every scratch path formatted into a buffer. */
+static ray_t* pa_column_names(ray_t* rows, ray_t* old, ray_index_opt_t index, long limit) {
+    if (limit < 0) return NULL;
+    int64_t nc = ray_table_ncols(rows);
+    for (int64_t c = 0; c < nc; c++) {
+        ray_t* na = ray_sym_str(ray_table_col_name(rows, c));
+        if (!na) continue;
+        size_t len = ray_str_len(na);
+        /* Even the longest suffix fits. Avoid inspecting string data. */
+        if (len + sizeof(".stream-.col.codes") - 1 <= (size_t)limit) continue;
+        const char* prefix = old ? ".stream-" : "";
+        const char* suffix = old ? ".col" : ".tmp";
+        ray_t* col = ray_table_slot_idx(rows, c);
+        if (!old) {
+            if (col && !RAY_IS_ERR(col) && (col->type == RAY_I32 || col->type == RAY_I64) &&
+                (col->attrs & RAY_ATTR_HAS_LINK)) suffix = ".link.tmp";
+        } else {
+            bool encoded = ray_table_get_col_enc_idx(old, c) != NULL;
+            if (encoded) suffix = ".col.g2";
+            if (col && !RAY_IS_ERR(col) && col->type == RAY_STR) {
+                int64_t n = ray_table_nrows(old);
+                if (index != RAY_INDEX_OFF && (!encoded || (col->len <= INT64_MAX - n &&
+                    ray_col_dict_wanted(RAY_STR, n + col->len))))
+                    suffix = ".col.codes";
+                else if (!encoded && len + sizeof(".stream-.pool") - 1 > (size_t)limit &&
+                         (pa_stream_pool(ray_table_slot_idx(old, c)) || pa_stream_pool(col)))
+                    suffix = ".pool";
+            }
+        }
+        size_t need = strlen(prefix) + len + strlen(suffix);
+        if (need > (size_t)limit)
+            return ray_error("domain", ".db.parted.append: filename %s<column>%s needs %zu bytes "
+                             "(filesystem limit %ld bytes); shorten column %.*s",
+                             prefix, suffix, need, limit, (int)len, ray_str_ptr(na));
+    }
+    return NULL;
+}
+
 /* Write tbl into the fresh directory dir, as a first save writes it. */
 static ray_err_t pa_write(ray_t* tbl, const char* dir, const char* sym_path,
                           ray_index_opt_t index, bool durable) {
@@ -2170,6 +2235,15 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
     ray_err_t sym_e = RAY_OK;  /* the look at the .sym under the lock */
     if (!empty_rows) {
         had = pa_existing_prefix(root, rl);
+        /* A missing root can only receive a fresh save. Check before
+         * pa_lock creates it or any missing parents. */
+        if (had < rl) {
+            char parent[PA_PATH_CAP];
+            if (had) snprintf(parent, sizeof(parent), "%.*s", (int)had, root);
+            else strcpy(parent, root[0] == '/' ? "/" : ".");
+            e = pa_column_names(rows, NULL, index, pa_name_limit(parent));
+            if (e) return e;
+        }
         bool churn = false;
         ray_err_t le = pa_lock(root, &lock, &created, &churn);
         if (le != RAY_OK) {
@@ -2366,6 +2440,11 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
             err = ray_error("domain", ".db.parted.append: a table path is too long");
             goto done;
         }
+        char gens[PA_PATH_CAP];
+        long limit = pa_path(gens, "%s/.generations", path) ? pa_name_limit(gens) : -1;
+        if (limit < 0) limit = pa_name_limit(path);
+        err = pa_column_names(ordered, tmpl, index, limit);
+        if (err) goto done;
         err = ray_splay_append_ex(ordered, path, sym_path, false, index, durable, &published);
         if (err && published) {
             ray_error_free(err);
@@ -2462,6 +2541,13 @@ ray_t* ray_parted_append(const char* db_root, const char* table_name, ray_t* key
             goto done;
         }
     }
+
+    long limit = pa_name_limit(root);
+    err = pa_column_names(ordered, NULL, index, limit);
+    for (int64_t i = 0; !err && i < nothers; i++)
+        if (oempty[i]) err = pa_column_names(oempty[i], NULL, index, limit);
+    if (!err && newempty) err = pa_column_names(newempty, NULL, index, limit);
+    if (err) goto done;
 
     /* Everything else is built in a dot directory of the root, which no
      * reader lists, and renamed into place. */
