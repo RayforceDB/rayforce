@@ -23,12 +23,17 @@
 ;; the update and by: answer so already
 (at (update {r: (hn v) from: t}) 'r) -- [0 1 2 3 4]
 (at (select {r: (hn v) from: t by: k}) 'r) -- (list (hn [1 4 11]) 0)
-;; a statement before the value: under where:, where the form written in
-;; place reads the whole table and the direct call the kept rows, under by:
-;; and in an update with where:, the call keeps its route and its effect
-;; count, as before
-(at (select {r: (hs v) from: t where: (> v 1)}) 'r) -- [0 0 0 0]
-(at (select {r: ((fn [x] (set Q 1) (if (> (count x) 2) (prior - x) 0)) v) from: t where: (> v 1)}) 'r) -- [0 0 0 0]
+;; a statement before the value (an effect, so never written in place):
+;; under where:, the direct call over the kept rows, once, as its if's
+;; condition is one value of them (#2335); under by: and in an update with
+;; where:, the call keeps its route and its effect count, as before
+(at (select {r: (hs v) from: t where: (> v 1)}) 'r) -- (hs [2 4 7 11])
+(at (select {r: (hs v) from: t where: (> v 1)}) 'r) -- [0 2 3 4]
+(at (select {r: ((fn [x] (set Q 1) (if (> (count x) 2) (prior - x) 0)) v) from: t where: (> v 1)}) 'r) -- [0 2 3 4]
+(set C 0)
+(set hw (fn [x] (set C (+ C 1)) (if (> (count x) 2) (prior - x) 0)))
+(at (select {r: (hw v) from: t where: (> v 1)}) 'r) -- [0 2 3 4]
+C -- 1
 (at (select {r: (hs v) from: t by: k}) 'r) -- (list [0 3 7] 0)
 (at (update {r: ((fn [x] (set Q 1) (if (> (count x) 2) (prior - x) 0)) v) from: t where: (> v 1)}) 'r) -- [0Nl 0 2 3 4]
 (set C 0)
@@ -41,7 +46,10 @@ C -- 2
 (hl2 V) -- [0 1 2 3 4]
 (at (select {r: (hl2 v) from: t}) 'r) -- [0 1 2 3 4]
 (at (select {r: ((fn [x] (let y 0) (if (> (count x) 2) (prior - x) y)) v) from: t}) 'r) -- [0 1 2 3 4]
-(at (select {r: ((fn [x] (let y 0) (if (> (count x) 2) (prior - x) y)) v) from: t where: (> v 1)}) 'r) -- [0 0 0 0]
+;; under where:, the lambda is left as written: its if's condition, an
+;; aggregate of the rows, makes it the direct call over the kept rows (#2335)
+(at (select {r: ((fn [x] (let y 0) (if (> (count x) 2) (prior - x) y)) v) from: t where: (> v 1)}) 'r) -- (hl2 [2 4 7 11])
+(at (select {r: ((fn [x] (let y 0) (if (> (count x) 2) (prior - x) y)) v) from: t where: (> v 1)}) 'r) -- [0 2 3 4]
 (at (select {r: (hl2 v) from: t by: k}) 'r) -- (list [0 3 7] 0)
 (at (update {r: (hl2 v) from: t where: (> v 1)}) 'r) -- [0Nl 0 2 3 4]
 ;; over two rows the value is the let's atom, spread over the rows
@@ -91,7 +99,10 @@ C -- 1
 (at (select {r: (hlk v) from: t}) 'r) -- [1 1 1 1 1]
 (at (select {r: ((fn [ha x] (ha x)) count v) from: t}) 'r) -- [1 1 1 1 1]
 (at (select {r: ((fn [x] (let ha count) (ha x)) v) from: t}) 'r) -- [1 1 1 1 1]
-;; a parameter named prior is no prior
+;; a parameter named prior is no prior: given count, the direct call is
+;; (count x) over the column, 5, which its if's aggregate condition takes
+;; once and spreads over the rows, as beside an arm of the rows (#2335)
 (set hpr (fn [prior x] (if (> (count x) 2) (prior x) 0)))
-(at (select {r: (hpr count v) from: t}) 'r) -- [0 0 0 0 0]
-(at (select {r: ((fn [prior x] (if (> (count x) 2) (prior x) 0)) count v) from: t}) 'r) -- [0 0 0 0 0]
+(hpr count V) -- 5
+(at (select {r: (hpr count v) from: t}) 'r) -- [5 5 5 5 5]
+(at (select {r: ((fn [prior x] (if (> (count x) 2) (prior x) 0)) count v) from: t}) 'r) -- [5 5 5 5 5]

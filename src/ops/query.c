@@ -13103,6 +13103,93 @@ static bool expr_has_find_of_rows(ray_t* e, ray_t* tbl, int depth);
  * out of the way of the walk's own code. */
 static bool wv_lookup_reads_rows(ray_t* e, const ray_t* fn, ray_t* tbl, const wv_scope_t* sc);
 
+/* Does the query's output `e` keep a helper call as written when the
+ * keyless select writes its helpers in place (as it does, with aliases and
+ * a prior under an if): one with an effect is never written, and one whose
+ * frame binds a builtin's name, (let + f) or a parameter +, or calls a
+ * parameter, is left as written too?  Such a call is evaluated as written.
+ * Cold: only when wv_if_whole_cond asks. */
+static __attribute__((noinline, cold)) bool query_out_keeps_helper(ray_t* e, ray_t* tbl) {
+    if (!query_expr_has_helper(e)) return false;
+    if (!query_expr_effect_free_over(e, tbl)) return true;
+    uint32_t reads = g_form_reads;
+    bool was_alias = g_inline_alias, was_pi = g_inline_prior_if;
+    g_inline_alias = true;
+    g_inline_prior_if = true;
+    int budget = 1024;
+    form_reads_begin();
+    ray_t* x = query_inline_walk(e, tbl, NULL, 0, 0, &budget, false, NULL);
+    g_inline_prior_if = was_pi;
+    g_inline_alias = was_alias;
+    g_form_reads = reads;
+    /* out of memory or past the budget: as written */
+    bool kept = !x || RAY_IS_ERR(x) || query_expr_has_helper(x);
+    if (x && RAY_IS_ERR(x)) ray_error_free(x);
+    else if (x) ray_release(x);
+    return kept;
+}
+
+/* The query's output expr_nests_helper_agg_sj walks, and whether it keeps a
+ * helper call as written (query_out_keeps_helper; -1 not yet asked): see
+ * wv_if_whole_cond. */
+static _Thread_local ray_t* g_wv_agg_top;
+static _Thread_local ray_t* g_wv_agg_tbl;
+static _Thread_local int g_wv_agg_fx;
+/* Set when wv_if_whole_cond answered yes, and _rows when an arm of that if
+ * reads the rows (wv_arm_rows); their reader clears them first */
+static _Thread_local bool g_wv_if_whole;
+static _Thread_local bool g_wv_if_rows;
+
+/* Does the arm `e` of an if in a helper's body read the rows elementwise:
+ * a name holding them (wv_name_derived_as, a free source column too), or a
+ * call over one that is no aggregate, (prior - x), (+ x 1)?  A call whose
+ * head the body binds, (f x), may be anything: it counts.  An aggregate,
+ * (sum x) or (top x 2), one value of the rows as written in the query, a
+ * literal, [1 2], or a call of neither, (+ [1 2] 1), does not. */
+static bool wv_arm_rows(ray_t* e, const wv_scope_t* sc, int depth) {
+    if (!e || depth > WV_MAX_DEPTH) return true;
+    if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) return wv_name_derived_as(sc, e->i64, true);
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    const void* nat = wv_head_native(h, sc);
+    if (nat == (const void*)ray_quote_fn || nat == (const void*)ray_fn) return false;
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && !wv_bound(sc, h->i64)) {
+        ray_t* fn = wv_head_value(h->i64, sc);
+        if (fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY && wv_head_is_own_agg(e, fn)) return false;
+    }
+    for (int64_t i = 1; i < e->len; i++)
+        if (wv_arm_rows(es[i], sc, depth + 1)) return true;
+    return false;
+}
+
+/* In the aggregate walk of a helper's body, the `if` `e`, whose conditions
+ * are not all the same for every row: does its first condition, always
+ * evaluated, reach an aggregate of the argument, (if (> (sum i) 5) a b)?
+ * The direct call reads that aggregate over the whole (kept) column and so
+ * decides its arms, so the call is that column's, not one per row, where
+ * each row's cell is aggregated alone (#2335), as for any aggregate on the
+ * paths a body always evaluates (#1673).  A first condition that reads the
+ * rows but no aggregate of them, (> i 2), is the same per row as over the
+ * column, and keeps its route.  Only when the query's output keeps the
+ * helper call as written (query_out_keeps_helper: an effect, a frame that
+ * binds +): a helper written in place has its if read where it is written
+ * (if_twin_form, if_taken_arm), and its route is kept.  A call kept as
+ * written was read per row: each row took the arm its cell gave, and an
+ * effect there ran in each row that took it, or in none. */
+static bool wv_if_whole_cond(ray_t* e, ray_t* tbl, int depth, const wv_scope_t* sc) {
+    ray_t* first = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+    if (!expr_nests_whole_verb_in(first, tbl, depth + 1, sc, true)) return false;
+    if (!g_wv_agg_top) return false;
+    if (g_wv_agg_fx < 0) g_wv_agg_fx = query_out_keeps_helper(g_wv_agg_top, g_wv_agg_tbl);
+    if (g_wv_agg_fx <= 0) return false;
+    g_wv_if_whole = true;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 2; i < e->len && !g_wv_if_rows; i++)
+        if ((i == e->len - 1 || !(i & 1)) && wv_arm_rows(es[i], sc, 0)) g_wv_if_rows = true;
+    return true;
+}
+
 /* `agg`: find, instead of a whole-column verb, an aggregate applied in a
  * helper's body to its argument (#1673); the query's own aggregates do not
  * count, they are classified as written. */
@@ -13195,7 +13282,9 @@ static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_s
             for (int64_t i = 1; i + 1 < e->len; i += 2)
                 if (!wv_rowfree(es[i], sc, 0)) {
                     if (agg) g_wv_sj_maybe = true;   /* its arms may join a column (#2168) */
-                    return false;
+                    /* one arm for the whole call, decided by an aggregate
+                     * of the argument (wv_if_whole_cond) */
+                    return agg && wv_if_whole_cond(e, tbl, depth, sc);
                 }
             for (int64_t i = 2; i < e->len; i++)
                 if ((i == e->len - 1 || !(i & 1)) &&
@@ -13286,8 +13375,13 @@ static bool select_out_has_str_join(ray_t* e, ray_t* tbl);
 static bool select_out_helper_str_join(ray_t* e, ray_t* tbl, int helper);
 /* `helper`: query_expr_has_helper of `e` when the caller has it, else -1 */
 static inline __attribute__((always_inline)) int expr_nests_helper_agg_sj(ray_t* e, ray_t* tbl, int helper) {
+    ray_t* top = g_wv_agg_top;
+    ray_t* top_tbl = g_wv_agg_tbl;
+    int top_fx = g_wv_agg_fx;
+    g_wv_agg_top = e; g_wv_agg_tbl = tbl; g_wv_agg_fx = -1;
     /* false on entry: only this walk sets it, and it is reset here */
     int r = expr_nests_whole_verb_in(e, tbl, 0, NULL, true);
+    g_wv_agg_top = top; g_wv_agg_tbl = top_tbl; g_wv_agg_fx = top_fx;
     if (RAY_UNLIKELY(r | g_wv_sj_maybe)) {
         g_wv_sj_maybe = false;
         if (select_out_has_str_join(e, tbl)) r |= 2;
@@ -54158,11 +54252,15 @@ static bool if_twin_keep_scalar(ray_t* e, ray_t** taken, ray_t* tbl, ray_t** err
 }
 
 /* Does the arm taken `t`, which reads no column, surely give a vector, from
- * its text alone: a literal vector, [7 8], or an elementwise builtin handed
- * one and otherwise literal atoms or such calls, (+ [1 2] 1)?  Written alone
- * the select gives that whole vector, as the direct call does.  A name, an
- * aggregate or any other call, (til 3), may give a scalar or spread over the
- * rows, so it is not looked into. */
+ * its text alone: a literal vector, [7 8], or an elementwise builtin (the
+ * builtin its head names where the query runs, so a local + holding a
+ * lambda is no such builtin) handed at least one such vector or such call
+ * and otherwise literal atoms, (+ [1 2] 1), (+ 1 (* 2 [1 2]))?  Written
+ * alone the select gives that whole vector, as the direct call does.  A
+ * call among its arguments must be such a call itself, so
+ * (+ [1 2] (+ 1 2)) is not looked into, and nor is a name, an aggregate,
+ * any other call, (til 3), which may give a scalar or spread over the rows,
+ * or a form nested past 24 calls: each keeps the route it had. */
 static bool if_twin_vec_form(ray_t* t, ray_t* tbl, int depth) {
     if (!t || depth > 24) return false;
     if (ray_is_vec(t)) return true;
@@ -58679,6 +58777,13 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
     return mapped;
 }
 
+/* Set by select_fallback_row_proj for an output whose shape only its value
+ * tells: the keyless select's first pass places it by value; 2 when it is
+ * an if with an arm that reads the rows, whose one value no row keeps when
+ * a where: kept none (as for that if written in the query, #2134).  Its
+ * reader clears it first. */
+static _Thread_local int g_rowproj_by_value;
+
 /* Does the output `e`, at `i` of dict_elems, of a keyless select flow a row column of `tbl`
  * through (the eval fallback's first pass)?  `scalars`: the ns outputs
  * before it known to be one value.  *any_agg is set when it is one value of
@@ -58686,10 +58791,14 @@ static ray_t* keyless_alias_paths(ray_t* e, void* ctx) {
 static inline __attribute__((always_inline))
 int select_fallback_row_proj(ray_t* e, ray_t* tbl, ray_t** dict_elems, int64_t i,
                              const int64_t* scalars, int64_t n_scalars, int* any_agg, bool* one) {
+    g_wv_if_whole = g_wv_if_rows = false;
     int nests = expr_nests_helper_agg_sj(e, tbl, -1);
     /* a helper's str-join: the output written in place */
     ray_t* e_in = RAY_UNLIKELY(nests & 4) ? select_out_sj_inlined(e, tbl, tbl, &nests) : NULL;
     if (e_in) e = e_in;
+    bool if_rows = g_wv_if_rows;
+    bool by_if = g_wv_if_whole && (!if_rows || ray_table_nrows(tbl) == 0);
+    g_wv_if_whole = g_wv_if_rows = false;
     bool nests_agg = nests & 1, has_sj = nests & 2;
     int has_agg = select_fallback_has_agg_bound(e) || has_sj;
     /* fold over a column, at of one at a one-value index:
@@ -58699,6 +58808,24 @@ int select_fallback_row_proj(ray_t* e, ray_t* tbl, ray_t** dict_elems, int64_t i
      * ends in one value: an aggregate, as written
      * inline (#1673) */
     bool helper_one = nests_agg && helper_one_decided(e, tbl);
+    /* a helper kept as written whose if's first condition aggregates its
+     * argument (wv_if_whole_cond), its value one value or not by the arm
+     * taken, (if (> (sum i) 5) [2 3] 0): evaluated once, as its direct
+     * call, and placed by its value (g_rowproj_by_value).  Its one value is
+     * one row, as an aggregate's, and as the if written in the query gives
+     * it; a column of the rows overrides that, as any does.  With an arm
+     * that reads the rows (wv_arm_rows), (prior - x), that if spreads its
+     * one value over the rows, as beside a valid arm: the output then
+     * keeps the rows, and is still the call over the whole column.  Over
+     * no rows such an if's one value is one row, or none when a where:
+     * kept none (#2134): placed by value, as 2 */
+    if (RAY_UNLIKELY(by_if && nests_agg && !helper_one)) {
+        g_rowproj_by_value = if_rows ? 2 : 1;
+        *one = false;
+        *any_agg = 1;
+        if (e_in) ray_release(e_in);
+        return 0;
+    }
     /* a helper whose body is a whole enlist of aggregates:
      * one value, as written alone (#2166) */
     bool helper_enlist = !helper_one && (nests_agg || query_expr_has_helper(e)) && helper_whole_enlist(e, tbl, dict_elems, i);
@@ -64694,6 +64821,7 @@ by_dict_done:
                 int64_t n_scalars = 0;
                 uint64_t helper_one_mask = 0;   /* outputs found one value */
                 uint64_t by_value_mask = 0;     /* ... only by a helper's fold: placed by value */
+                uint64_t by_rows_mask = 0;      /* ... an if with an arm of the rows (g_rowproj_by_value) */
                 int64_t first_row_i = -1;       /* the first output that keeps the rows */
                 for (int64_t i = 0; i + 1 < dict_n && !any_row_proj; i += 2) {
                     int64_t kid = dict_elems[i]->i64;
@@ -64719,11 +64847,14 @@ by_dict_done:
                     }
                     bool helper_one = false;
                     g_one_by_fold = false;
+                    g_rowproj_by_value = 0;
                     any_row_proj = !keyless_dict_alias(e, tbl, dict_elems, i, dict_n, NULL, NULL, alias_syms, scalars, n_scalars) &&
                         select_fallback_row_proj(e, tbl, dict_elems, i, scalars, n_scalars, &any_agg, &helper_one);
                     if (helper_one && i / 2 < 64) helper_one_mask |= 1ull << (i / 2);
-                    if (g_one_by_fold && !any_row_proj && i / 2 < 64) by_value_mask |= 1ull << (i / 2);
+                    if ((g_one_by_fold || g_rowproj_by_value) && !any_row_proj && i / 2 < 64) by_value_mask |= 1ull << (i / 2);
+                    if (g_rowproj_by_value == 2 && !any_row_proj && i / 2 < 64) by_rows_mask |= 1ull << (i / 2);
                     g_one_by_fold = false;
+                    g_rowproj_by_value = 0;
                     if (any_row_proj) first_row_i = i;
                     if (!any_row_proj) scalars[n_scalars++] = kid;
                 }
@@ -64803,9 +64934,11 @@ by_dict_done:
                             scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return err;
                         }
                     }
-                    /* one value only by a fold in a helper's body: evaluated
+                    /* one value only by a fold in a helper's body (#2497),
+                     * or a helper kept as written whose if's first condition
+                     * aggregates its argument (#2335, g_rowproj_by_value): evaluated
                      * once, as its direct call, and placed by its value, one
-                     * value or the rows (#2497) */
+                     * value or the rows */
                     if (RAY_UNLIKELY(!marked && i / 2 < 64 && (by_value_mask >> (i / 2) & 1))) {
                         marked = expr;
                         expr = RAY_NULL_OBJ;
@@ -64856,7 +64989,12 @@ by_dict_done:
                     /* does it call a helper: read once, for the walk and
                      * for the evaluation below */
                     bool has_helper = query_expr_has_helper(expr);
+                    g_wv_if_whole = g_wv_if_rows = false;
                     int nests = expr_nests_helper_agg_sj(expr, tbl, has_helper);
+                    /* a helper kept as written, called once by its if's
+                     * aggregate condition (wv_if_whole_cond, #2335) */
+                    bool if_whole = g_wv_if_whole;
+                    g_wv_if_whole = g_wv_if_rows = false;
                     /* a helper's str-join: the output written in place,
                      * read from the source columns as the evaluation below
                      * writes it */
@@ -64984,6 +65122,13 @@ by_dict_done:
                         col = reduced;
                     } else if (RAY_UNLIKELY(marked != NULL)) {
                         col = select_closure_place(closure_out_eval(marked, tbl, result, scalar_cols, once ? bcast_len : 0), nrows, &scalar_col, once);
+                        /* an if with an arm of the rows, its one value
+                         * over a where: that kept none: no row (#2134) */
+                        if (RAY_UNLIKELY(nrows == 0 && rowif_pre_rows > 0 && scalar_col && i / 2 < 64 &&
+                                         (by_rows_mask >> (i / 2) & 1))) {
+                            col = select_fallback_broadcast(col, 0);
+                            scalar_col = false;
+                        }
                     } else {
                         /* Expand after aggregate classification: a helper's
                          * own reduction retains its row-local scope. Use the
@@ -65180,6 +65325,13 @@ by_dict_done:
                                  * column is an atom: that value for every
                                  * row, as its body written in place (#2236) */
                                 if (prior_whole && col && !RAY_IS_ERR(col) && ray_is_atom(col)) whole_atom = true;
+                                /* a helper called once by its if's aggregate
+                                 * condition whose value is a vector of one,
+                                 * [7]: in every row, as the if written in the
+                                 * query gives it (#2335) */
+                                if (RAY_UNLIKELY(if_whole) && helper_agg && nrows != 1 && col && !RAY_IS_ERR(col) &&
+                                    ray_is_vec(col) && ray_len(col) == 1)
+                                    whole_atom = true;
                                 if (whole_atom) one_value = 1;
                                 /* an aggregate whose one value is a collection
                                  * (top, bot): one cell, as the planned route

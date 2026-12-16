@@ -47,6 +47,9 @@ N -- 3
 N -- 1
 (at (select {r: (+ (do (set N (+ N 1)) 1) (neg (if (> (count i) 99) (at i "zq9") 1.5))) from: TE}) 'r) -- [-0.5]
 N -- 2
-;; two such arguments in one call answer as before and run nothing
-(at (select {r: (+ (H2 i) (neg (if (> (count i) 99) (at i "zq9") 1.5))) from: TE}) 'r) -- ()
-N -- 2
+;; two such arguments in one call: the direct call too, H2's effect once
+;; (#2335)
+(+ (H2 (at TE 'i)) (neg (if (> (count (at TE 'i)) 99) (at (at TE 'i) "zq9") 1.5))) -- 0.0
+N -- 3
+(at (select {r: (+ (H2 i) (neg (if (> (count i) 99) (at i "zq9") 1.5))) from: TE}) 'r) -- [0.0]
+N -- 4

@@ -68,12 +68,15 @@ N -- 2
 (at (select {r: (H5 i) from: TE}) 'r) -- ()
 ;; a named helper whose body reads a free name that is also a column of the
 ;; table is not written in place over no rows: the name is the column in the
-;; query and the global in the direct call.  It reads no row and runs nothing.
+;; query and the global in the direct call.  Its condition is one value of
+;; the rows, so it is called once, as H2 is (#2335), and its free y reads
+;; the column, here empty, as a helper called over the column reads it
+;; (#2047)
 (set N 0)
 (set y 1.5)
 (set H6 (fn [x] (if (> (count x) 99) (at x "zq9") (do (set N (+ N 1)) y))))
-(at (select {r: (H6 i) from: TE}) 'r) -- ()
-N -- 0
+(at (select {r: (H6 i) from: TE}) 'r) -- (at TE 'y)
+N -- 1
 ;; deeper spellings answer the same (#2242)
 (at (select {r: (+ 1 (neg (if (> (count i) 99) (at i "zq9") 1.5))) from: TE}) 'r) -- [-0.5]
 (at (select {r: (+ 1 (H2 i)) from: TE}) 'r) -- [2.5]
