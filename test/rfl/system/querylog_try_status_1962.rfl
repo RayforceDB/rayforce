@@ -1,0 +1,69 @@
+;; @requires: posix  (servers are started through a POSIX shell via .sys.exec)
+;; #1962: on a -U server the query log's status is the request's final
+;; outcome.  A refusal caught by `try` (also inside another `try`) ends `ok`;
+;; a handler that raises in turn ends with the handler's kind; an async
+;; request's domain error keeps `domain`, with or without an `.ipc.on.async`
+;; hook.  Each request's own row is checked by its query text, status and
+;; result-rows, not only the answer on the wire.  Fixtures use the
+;; rf_test_qlt1962 prefix.
+(.sys.exec "rm -rf rf_test_qlt1962; mkdir -p rf_test_qlt1962") -- 0
+(write "rf_test_qlt1962/boot.rfl" "(set .ipc.on.async (fn [p] (eval (parse p))))\n")
+
+;; ── restricted, no hook: sync requests ──────────────────────────────
+(.sys.exec "test/serve.sh --listen rf_test_qlt1962/a -U pw -Q 1") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "rf_test_qlt1962/a/port")) ":u:pw"))))
+;; the stats query is logged under the seq it answers; the rows after it
+(set s0 (+ 1 (at (.ipc.send h "(.sys.querylog.stats)") 'next)))
+;; caught: a handler function, then a plain fallback value
+(.ipc.send h "(try (set x 1) (fn [e] 0))") -- 0
+(.ipc.send h "(try (set x 1) 0)") -- 0
+;; the handler sees the refusal's kind; the request still ends ok
+(.ipc.send h "(try (set x 1) (fn [e] (at e 'code)))") -- 'access
+;; nested: the inner handler is refused too, the outer one catches that
+(.ipc.send h "(try (try (set x 1) (fn [e] (set z 2))) (fn [e] 7))") -- 7
+(.ipc.send h "(try (try (+ 1 'a) (fn [e] (set z 2))) (fn [e] 5))") -- 5
+;; escaping: the handler raises, and the request ends with its kind
+(.ipc.send h "(try (set x 1) (fn [e] (+ 1 'a)))") !- type
+(.ipc.send h "(try (set x 1) (fn [e] (set z 2)))") !- access
+(.ipc.send h "(try (+ 1 'a) (fn [e] (set z 2)))") !- access
+;; async: a domain error, uncaught, caught, and raised by a handler
+(.ipc.post h "(.sys.querylog -1)")
+(.ipc.post h "(try (.sys.querylog -1) 0)")
+(.ipc.post h "(try (set x 1) (fn [e] (.sys.querylog -1)))")
+(set Q (.ipc.send h (format "(.sys.querylog %)" s0)))
+(at Q 'query) -- (list "(try (set x 1) (fn [e] 0))" "(try (set x 1) 0)" "(try (set x 1) (fn [e] (at e 'code)))" "(try (try (set x 1) (fn [e] (set z 2))) (fn [e] 7))" "(try (try (+ 1 'a) (fn [e] (set z 2))) (fn [e] 5))" "(try (set x 1) (fn [e] (+ 1 'a)))" "(try (set x 1) (fn [e] (set z 2)))" "(try (+ 1 'a) (fn [e] (set z 2)))" "(.sys.querylog -1)" "(try (.sys.querylog -1) 0)" "(try (set x 1) (fn [e] (.sys.querylog -1)))")
+(at Q 'status) -- ['ok 'ok 'ok 'ok 'ok 'type 'access 'access 'domain 'ok 'domain]
+;; an ok row counts its atom; a failed row counts none
+(at Q 'result-rows) -- [1 1 1 1 1 0 0 0 0 1 0]
+;; one row per request, numbered one apart, and the log keeps its columns
+(at Q 'seq) -- (+ s0 (til 11))
+(key Q) -- ['seq 'time 'duration-ms 'result-rows 'memory-kib 'workers 'parallelism 'status 'query]
+;; nothing was bound by the refused or caught requests
+(.ipc.send h "(+ 2 2)") -- 4
+(.ipc.close h)
+
+;; ── restricted, with an async hook that evaluates the request ───────
+(.sys.exec "test/serve.sh --listen rf_test_qlt1962/b -U pw -Q 1 rf_test_qlt1962/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "rf_test_qlt1962/b/port")) ":u:pw"))))
+(set s0 (+ 1 (at (.ipc.send h "(.sys.querylog.stats)") 'next)))
+;; the hook's dropped domain error keeps its kind
+(.ipc.post h "(.sys.querylog -1)")
+;; caught inside the request: ok, plain and nested
+(.ipc.post h "(try (.sys.querylog -1) 0)")
+(.ipc.post h "(try (set x 1) 0)")
+(.ipc.post h "(try (try (set x 1) (fn [e] (set z 2))) (fn [e] 7))")
+;; escaping the handler: the handler's kind, though the hook drops it
+(.ipc.post h "(try (set x 1) (fn [e] (.sys.querylog -1)))")
+(.ipc.post h "(try (.sys.querylog -1) (fn [e] (set z 2)))")
+(set Q (.ipc.send h (format "(.sys.querylog %)" s0)))
+(at Q 'query) -- (list "(.sys.querylog -1)" "(try (.sys.querylog -1) 0)" "(try (set x 1) 0)" "(try (try (set x 1) (fn [e] (set z 2))) (fn [e] 7))" "(try (set x 1) (fn [e] (.sys.querylog -1)))" "(try (.sys.querylog -1) (fn [e] (set z 2)))")
+(at Q 'status) -- ['domain 'ok 'ok 'ok 'domain 'access]
+(at Q 'result-rows) -- [0 1 1 1 0 0]
+(at Q 'seq) -- (+ s0 (til 6))
+;; the connection still works after the dropped errors
+(.ipc.send h "(+ 3 3)") -- 6
+(.ipc.close h)
+
+(.sys.exec "test/serve.sh --stop rf_test_qlt1962/a") -- 0
+(.sys.exec "test/serve.sh --stop rf_test_qlt1962/b") -- 0
+(.sys.exec "rm -rf rf_test_qlt1962; true") -- 0
