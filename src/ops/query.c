@@ -10470,7 +10470,7 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
         /* In bound arithmetic an alias reduction reads the actual value
          * in the output scope. Only its independent siblings read rows. */
         if (bound_keys && (expr_names_output(expr, bound_keys, QUERY_NAMES_DEPTH) ||
-                           (ray_len(expr) == 2 && agg_arg_text_atom(((ray_t**)ray_data(expr))[1], tbl)))) {
+                           (ray_len(expr) == 2 && agg_arg_text_atom(((ray_t**)ray_data(expr))[1], tbl)))) { /* not-a-table */
             ray_retain(expr);
             return expr;
         }
