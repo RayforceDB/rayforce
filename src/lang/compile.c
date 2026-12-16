@@ -1791,8 +1791,8 @@ static bool closure_shape_ok(ray_t *closure) {
  * dicts), appended to the I64 vector *out without duplicates.  *dynamic is
  * set when the text mentions `eval` / `resolve`, or a mutator with a
  * computed target, which can reach a name that is not spelled out. */
-static bool ast_collect_syms_at(ray_t *ast, ray_t **out, bool *dynamic, int depth, int64_t *weight,
-                                bool stop, int64_t *nodes);
+static bool ast_collect_syms_at(ray_t *ast, ray_t **out, bool *dynamic, ray_t **heads, int depth,
+                                int64_t *weight, bool stop, int64_t *nodes);
 /* May the head of a call with `len` elements be insert or alter when it
  * is compiled?  The literal names, and a global bound to either at compile
  * time (an alias such as (set ins insert), which compile_call resolves by
@@ -1815,7 +1815,7 @@ enum { AST_NAME_NODES = 1 << 16 };
 /* Every name `ast` mentions, for a closure's capture set. */
 static bool ast_collect_syms(ray_t *ast, ray_t **out, bool *dynamic) {
     int64_t weight = 0, nodes = AST_NAME_NODES;
-    return ast_collect_syms_at(ast, out, dynamic, 0, &weight, false, &nodes);
+    return ast_collect_syms_at(ast, out, dynamic, NULL, 0, &weight, false, &nodes);
 }
 
 /* The bytes a value spliced into text holds whole: a table's columns, a
@@ -1878,8 +1878,29 @@ static int64_t ast_node_bytes(ray_t *v, int64_t cap) {
  * on (the literal then has no template and compiles when called). */
 /* `stop`: the walk serves only the template table, which will not keep a
  * literal past its bound, so it gives up (false) once the weight passes it. */
-static bool ast_collect_syms_at(ray_t *ast, ray_t **out, bool *dynamic, int depth, int64_t *weight,
-                                bool stop, int64_t *nodes) {
+/* A call of one argument or more whose head is a name, not eval or
+ * resolve by its own name: what that name holds when a closure is made
+ * decides whether the closure keeps every local it can see, as eval by its
+ * own name does (#2785).  Appended to the I64 vector *heads without
+ * duplicates; false on allocation failure. */
+static bool ast_note_head(ray_t *call, ray_t **heads) {
+    if (call->len < 2) return true;
+    ray_t *h = ((ray_t**)ray_data(call))[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return true;
+    int64_t id = h->i64;
+    if (id == sf_eval || id == sf_resolve || id == sf_self) return true;
+    const int64_t *have = (const int64_t*)ray_data(*heads);
+    for (int64_t i = 0; i < (*heads)->len; i++) if (have[i] == id) return true;
+    ray_t *grown = ray_vec_append(*heads, &id);   /* *heads stays alive on failure */
+    if (!grown || RAY_IS_ERR(grown)) { if (grown) ray_error_free(grown); return false; }
+    *heads = grown;
+    return true;
+}
+
+/* `heads`, when given, collects the names in call position (see
+ * ast_note_head). */
+static bool ast_collect_syms_at(ray_t *ast, ray_t **out, bool *dynamic, ray_t **heads, int depth,
+                                int64_t *weight, bool stop, int64_t *nodes) {
     if (!ast || !*out) return false;
     if (depth > 1024 || ray_stack_short()) return false;
     if (nodes && --*nodes < 0) return false;
@@ -1926,14 +1947,15 @@ static bool ast_collect_syms_at(ray_t *ast, ray_t **out, bool *dynamic, int dept
             !(elems[1] && elems[1]->type == -RAY_SYM &&
               (elems[1]->attrs & ATTR_QUOTED)))
             *dynamic = true;
+        if (heads && !ast_note_head(ast, heads)) return false;
         for (int64_t i = 0; i < ast->len; i++)
-            if (!ast_collect_syms_at(elems[i], out, dynamic, depth + 1, weight, stop, nodes)) return false;
+            if (!ast_collect_syms_at(elems[i], out, dynamic, heads, depth + 1, weight, stop, nodes)) return false;
         return true;
     }
     if (ast->type == RAY_DICT) {
         ray_t **slots = (ray_t**)ray_data(ast);
-        return ast_collect_syms_at(slots[0], out, dynamic, depth + 1, weight, stop, nodes) &&
-               ast_collect_syms_at(slots[1], out, dynamic, depth + 1, weight, stop, nodes);   /* not-a-table */
+        return ast_collect_syms_at(slots[0], out, dynamic, heads, depth + 1, weight, stop, nodes) &&
+               ast_collect_syms_at(slots[1], out, dynamic, heads, depth + 1, weight, stop, nodes);   /* not-a-table */
     }
     return true;
 }
@@ -1969,6 +1991,8 @@ static ray_t *closure_capture_names(ray_t *lambda, bool *failed) {
     ray_t *mentioned = ray_vec_new(RAY_I64, 16);
     if (!mentioned || RAY_IS_ERR(mentioned)) { *failed = true; return NULL; }
     bool dynamic = false;
+    /* a closure kept every capture: a name it calls held eval (#2785) */
+    bool capall = (lambda->attrs & RAY_FN_CAPALL) != 0;
     bool ok = ast_collect_syms(LAMBDA_BODY(lambda), &mentioned, &dynamic);
     ray_t *names = ok ? ray_sym_vec_new(RAY_SYM_W64, keys->len) : NULL;
     if (!names || RAY_IS_ERR(names)) *failed = true;
@@ -1978,7 +2002,7 @@ static ray_t *closure_capture_names(ray_t *lambda, bool *failed) {
         for (int64_t i = 0; i < keys->len; i++) {
             int64_t id = ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);
             if (id == sf_self) continue;
-            if (dynamic || syms_contain(mentioned, id)) out[names->len++] = id;
+            if (dynamic || capall || syms_contain(mentioned, id)) out[names->len++] = id;
         }
     }
     if (mentioned) ray_release(mentioned);
@@ -2066,18 +2090,37 @@ static bool compile_fn_template_at(compiler_t *c, ray_t *ast) {
 
     ray_t *mentioned = ray_vec_new(RAY_I64, 16);
     if (!mentioned || RAY_IS_ERR(mentioned)) { ray_error_free(mentioned); if (own_params) ray_release(params); return false; }
+    ray_t *heads = ray_vec_new(RAY_I64, 4);
+    if (!heads || RAY_IS_ERR(heads)) { ray_error_free(heads); ray_release(mentioned); if (own_params) ray_release(params); return false; }
     bool dynamic = false, ok = true;
     int64_t tweight = 0, tnodes = AST_NAME_NODES;
     for (int64_t i = 2; i < n && ok; i++)
-        ok = ast_collect_syms_at(elems[i], &mentioned, &dynamic, 0, &tweight, false, &tnodes);
-    if (ok && reads_spill(c, params, mentioned, dynamic)) ok = false;
-    if (!ok) { ray_release(mentioned); if (own_params) ray_release(params); return false; }
+        ok = ast_collect_syms_at(elems[i], &mentioned, &dynamic, &heads, 0, &tweight, false, &tnodes);
+    /* A head that is one of the literal's own parameters holds what the
+     * closure is called with, never anything seen where it is made. */
+    if (ok && !dynamic) {
+        int64_t *hs = (int64_t*)ray_data(heads), kept = 0;
+        for (int64_t i = 0; i < heads->len; i++) {
+            bool param = false;
+            for (int64_t k = 0; k < params->len && !param; k++)
+                param = ray_read_sym(ray_data(params), k, RAY_SYM, params->attrs) == hs[i];
+            if (!param) hs[kept++] = hs[i];
+        }
+        heads->len = kept;
+    }
+    /* Calling a name, the closure keeps every local when that name holds
+     * eval or resolve as it is made (OP_MKCLOSURE, #2785): those it does
+     * not name too, so it needs what a dynamic body needs. */
+    bool choice = ok && !dynamic && heads->len > 0;
+    if (ok && reads_spill(c, params, mentioned, dynamic || choice)) ok = false;
+    if (!ok) { ray_release(mentioned); ray_release(heads); if (own_params) ray_release(params); return false; }
 
-    /* Capture names and the enclosing slots they come from, in slot order. */
+    /* Capture names and the enclosing slots they come from, in slot order:
+     * with a choice to make, every local's, the closure's own a subset. */
     ray_t *names = ray_sym_vec_new(RAY_SYM_W64, c->n_locals > 0 ? c->n_locals : 1);
     ray_t *slots = ray_vec_new(RAY_I64, c->n_locals > 0 ? c->n_locals : 1);
     if (!names || RAY_IS_ERR(names) || !slots || RAY_IS_ERR(slots)) {
-        ray_release(mentioned);
+        ray_release(mentioned); ray_release(heads);
         if (names && RAY_IS_ERR(names)) ray_error_free(names); else if (names) ray_release(names);
         if (slots && RAY_IS_ERR(slots)) ray_error_free(slots); else if (slots) ray_release(slots);
         if (own_params) ray_release(params);
@@ -2087,7 +2130,7 @@ static bool compile_fn_template_at(compiler_t *c, ray_t *ast) {
     for (int32_t i = 0; i < c->n_locals; i++) {
         int64_t id = c->locals[i].sym_id;
         if (id < 0 || id == sf_self) continue;
-        if (!dynamic && !syms_contain(mentioned, id)) continue;
+        if (!dynamic && !choice && !syms_contain(mentioned, id)) continue;
         bool dup = false;   /* a name rebound to a later slot: keep the latest */
         for (int64_t k = 0; k < names->len; k++)
             if (((int64_t*)ray_data(names))[k] == id) { ((int64_t*)ray_data(slots))[k] = c->locals[i].slot; dup = true; break; }
@@ -2095,7 +2138,6 @@ static bool compile_fn_template_at(compiler_t *c, ray_t *ast) {
         ((int64_t*)ray_data(names))[names->len++] = id;
         ((int64_t*)ray_data(slots))[slots->len++] = c->locals[i].slot;
     }
-    ray_release(mentioned);
     /* A name a nested `do`'s `let` hides (#2060) is captured from the
      * first of its slots that is bound, innermost first, read into a
      * private slot: the outer one while the inner `let` has not run. */
@@ -2111,11 +2153,68 @@ static bool compile_fn_template_at(compiler_t *c, ray_t *ast) {
         emit(c, (uint8_t)tmp);
         ((int64_t*)ray_data(slots))[k] = tmp;
     }
+    /* The choice (see OP_MKCLOSURE): every local's names and slots, and
+     * the heads (RAY_CLO_HEAD_STABLE: each with its slot, -1 for a
+     * global); the closure's own captures are those its body names.  No
+     * choice when it names every local already. */
+    ray_t *all_names = NULL, *all_slots = NULL, *head_at = NULL;
+    if (choice && !c->error) {
+        ray_t *own_names = ray_sym_vec_new(RAY_SYM_W64, names->len > 0 ? names->len : 1);
+        ray_t *own_slots = ray_vec_new(RAY_I64, names->len > 0 ? names->len : 1);
+        head_at = ray_vec_new(RAY_I64, 2 + heads->len * 3);
+        if (!own_names || RAY_IS_ERR(own_names) || !own_slots || RAY_IS_ERR(own_slots) ||
+            !head_at || RAY_IS_ERR(head_at)) {
+            if (own_names && RAY_IS_ERR(own_names)) ray_error_free(own_names); else if (own_names) ray_release(own_names);
+            if (own_slots && RAY_IS_ERR(own_slots)) ray_error_free(own_slots); else if (own_slots) ray_release(own_slots);
+            if (head_at && RAY_IS_ERR(head_at)) ray_error_free(head_at); else if (head_at) ray_release(head_at);
+            ray_release(mentioned); ray_release(heads); ray_release(names); ray_release(slots);
+            if (own_params) ray_release(params);
+            return false;
+        }
+        own_names->len = 0; own_slots->len = 0; head_at->len = 0;
+        /* the epoch before the globals are read (RAY_CLO_HEAD_STABLE) */
+        int64_t epoch = (int64_t)atomic_load_explicit(&g_builtin_epoch, memory_order_acquire);
+        ((int64_t*)ray_data(head_at))[head_at->len++] = epoch;
+        ((int64_t*)ray_data(head_at))[head_at->len++] = 0;   /* heads to look at */
+        for (int64_t k = 0; k < names->len; k++) {
+            int64_t id = ((int64_t*)ray_data(names))[k];
+            if (!syms_contain(mentioned, id)) continue;
+            ((int64_t*)ray_data(own_names))[own_names->len++] = id;
+            ((int64_t*)ray_data(own_slots))[own_slots->len++] = ((int64_t*)ray_data(slots))[k];
+        }
+        const int64_t *hs = (const int64_t*)ray_data(heads);
+        for (int64_t i = 0; i < heads->len; i++) {
+            /* a dotted head is reached through its first segment */
+            int64_t base = hs[i];
+            const int64_t *segs = NULL;
+            bool dotted = ray_sym_is_dotted(base) && ray_sym_segs(base, &segs) > 1;
+            if (dotted) base = segs[0];
+            int64_t at = -1;
+            for (int64_t k = 0; k < names->len && at < 0; k++)
+                if (((int64_t*)ray_data(names))[k] == base) at = ((int64_t*)ray_data(slots))[k];
+            int64_t fl = dotted ? RAY_CLO_HEAD_DOTTED : ray_closure_head_stable(hs[i]) ? RAY_CLO_HEAD_STABLE : 0;
+            ((int64_t*)ray_data(head_at))[head_at->len++] = at;
+            ((int64_t*)ray_data(head_at))[head_at->len++] = hs[i];
+            ((int64_t*)ray_data(head_at))[head_at->len++] = fl;
+            /* a local, or a name not known to stay a builtin */
+            ((int64_t*)ray_data(head_at))[1] += at >= 0 || fl != RAY_CLO_HEAD_STABLE;
+        }
+        if (own_names->len == names->len) {
+            ray_release(own_names); ray_release(own_slots); ray_release(head_at);
+            head_at = NULL;
+        } else {
+            all_names = names; all_slots = slots;
+            names = own_names; slots = own_slots;
+        }
+    }
+    ray_release(mentioned);
+    ray_release(heads);
 
     ray_t *body = ray_alloc((size_t)(n - 2) * sizeof(ray_t*));
     ray_t *tmpl = ray_alloc(LAMBDA_SLOTS * sizeof(ray_t*));
     if (!body || RAY_IS_ERR(body) || !tmpl || RAY_IS_ERR(tmpl)) {
         ray_release(names); ray_release(slots);
+        if (head_at) { ray_release(all_names); ray_release(all_slots); ray_release(head_at); }
         if (own_params) ray_release(params);
         if (body && !RAY_IS_ERR(body)) { body->type = RAY_LIST; body->len = 0; ray_release(body); }
         else ray_error_free(body);
@@ -2137,7 +2236,26 @@ static bool compile_fn_template_at(compiler_t *c, ray_t *ast) {
 
     if (!compile_lambda(tmpl, names->len ? names : NULL, true)) {
         ray_release(tmpl); ray_release(names); ray_release(slots);
+        if (head_at) { ray_release(all_names); ray_release(all_slots); ray_release(head_at); }
         return false;
+    }
+    if (head_at) {
+        /* [template, every name, every slot, heads, NULL] in the template's
+         * place: the last the template binding every local, compiled when a
+         * closure first needs it (OP_MKCLOSURE) */
+        ray_t *pick = ray_list_new(5);
+        if (pick && !RAY_IS_ERR(pick)) pick = ray_list_append_take(pick, tmpl);
+        if (pick && !RAY_IS_ERR(pick)) pick = ray_list_append_take(pick, all_names);
+        if (pick && !RAY_IS_ERR(pick)) pick = ray_list_append_take(pick, all_slots);
+        if (pick && !RAY_IS_ERR(pick)) pick = ray_list_append_take(pick, head_at);
+        if (pick && !RAY_IS_ERR(pick)) pick = ray_list_append_take(pick, NULL);
+        ray_release(tmpl); ray_release(all_names); ray_release(all_slots); ray_release(head_at);
+        if (!pick || RAY_IS_ERR(pick)) {
+            if (pick) ray_error_free(pick);
+            ray_release(names); ray_release(slots);
+            return false;
+        }
+        tmpl = pick;
     }
     int32_t tidx = add_constant(c, tmpl);
     int32_t nidx = add_constant(c, names);
@@ -2158,12 +2276,31 @@ ray_t *ray_closure_capture_names(ray_t *lambda) { bool failed; return closure_ca
  * walk's guard, or a weight past RAY_CLOSURE_TMPL_MAX_BYTES (the walk
  * stops there: the template table would not keep the literal). */
 ray_t *ray_closure_mentioned_syms(ray_t *body, bool *dynamic, int64_t *weight) {
+    return ray_closure_mentioned_heads(body, dynamic, weight, NULL);
+}
+
+/* ray_closure_mentioned_syms, and, when `heads` is given, the names the body
+ * calls (ast_note_head) in *heads, an I64 vector the caller releases, or
+ * NULL for none. */
+ray_t *ray_closure_mentioned_heads(ray_t *body, bool *dynamic, int64_t *weight, ray_t **heads) {
     init_sf_syms();
+    if (heads) *heads = NULL;
     ray_t *mentioned = ray_vec_new(RAY_I64, 16);
     if (!mentioned || RAY_IS_ERR(mentioned)) { ray_error_free(mentioned); return NULL; }   /* NULL is the failure; its error is ours */
+    ray_t *hs = NULL;
+    if (heads) {
+        hs = ray_vec_new(RAY_I64, 4);
+        if (!hs || RAY_IS_ERR(hs)) { ray_error_free(hs); ray_release(mentioned); return NULL; }
+    }
     *dynamic = false;
     *weight = 0;
-    if (!ast_collect_syms_at(body, &mentioned, dynamic, 0, weight, true, NULL)) { if (mentioned) ray_release(mentioned); return NULL; }
+    if (!ast_collect_syms_at(body, &mentioned, dynamic, hs ? &hs : NULL, 0, weight, true, NULL)) {
+        if (mentioned && !RAY_IS_ERR(mentioned)) ray_release(mentioned);
+        if (hs && !RAY_IS_ERR(hs)) ray_release(hs);
+        return NULL;
+    }
+    if (hs && hs->len == 0) { ray_release(hs); hs = NULL; }
+    if (heads) *heads = hs;
     return mentioned;
 }
 

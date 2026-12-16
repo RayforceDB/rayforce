@@ -2,7 +2,8 @@
 ;; #2785: eval reached through an alias in a compiled function sees its
 ;; locals and runs the text through the evaluator's call path: on a
 ;; restricted server a local holding .sys.exec, called by that text, is
-;; refused and runs nothing.  Fixtures use the rf_test_ea2785 prefix.
+;; refused and runs nothing, as it is in a closure that keeps the local
+;; because a name it calls holds eval.  Fixtures use the rf_test_ea2785 prefix.
 (.sys.exec "rm -rf rf_test_ea2785; mkdir -p rf_test_ea2785") -- 0
 (write "rf_test_ea2785/boot.rfl" "(set E eval)\n(set A1 99)\n")
 (.sys.exec "test/serve.sh rf_test_ea2785/s -U pw rf_test_ea2785/boot.rfl") -- 0
@@ -11,6 +12,8 @@
 (ask "((fn [A1] (E (parse \"(+ A1 1)\"))) 5)") -- 6
 (ask "((fn [x] (E (parse \"(x \\\"touch rf_test_ea2785/ran\\\")\"))) .sys.exec)") -- 'access
 (ask "((fn [x K] (K (parse \"(x \\\"touch rf_test_ea2785/ran\\\")\"))) .sys.exec eval)") -- 'access
+(ask "(((fn [] (let A1 5) (fn [] (E (parse \"(+ A1 1)\"))))))") -- 6
+(ask "(((fn [x] (let A1 5) (fn [] (E (parse \"(x \\\"touch rf_test_ea2785/ran\\\")\")))) .sys.exec))") -- 'access
 (ask "((fn [A1] (at (select {r: ((fn [y] (E (parse \"A1\"))) a) from: (table [a] (list [1 2 3]))}) 'r)) 5)") -- [99 99 99]
 (.sys.exec "test ! -e rf_test_ea2785/ran") -- 0
 (.ipc.close h)

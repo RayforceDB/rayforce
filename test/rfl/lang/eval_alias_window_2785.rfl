@@ -35,11 +35,104 @@
 ((fn [A1] (at (select {r: ((fn [y] (eval P2785)) a) from: tq2785}) 'r)) 5) -- [5 5 5 5 5]
 ;; the window's names come back to the frame, as eval by its own name's do
 ((fn [A1] (E2785 (parse "(let A1 7)")) A1) 5) -- ((fn [A1] (eval (parse "(let A1 7)")) A1) 5)
-;; a closure sees, through another name, only what it captured: the
-;; locals its body names (eval by its own name captures them all)
+;; a closure made beside a name it calls that holds eval or resolve then
+;; keeps every local it can see, as eval by its own name makes it: through
+;; any name it reads the local it was made beside
 (set clo2785 (fn [] (let A1 6) (fn [] (E2785 P2785))))
-((clo2785)) -- 99
+((clo2785)) -- 6
 (set cloown2785 (fn [] (let A1 6) (fn [] (eval P2785))))
 ((cloown2785)) -- 6
 (set clonamed2785 (fn [] (let A1 6) (fn [] A1 (E2785 P2785))))
 ((clonamed2785)) -- 6
+;; ... made at the top level, through a global alias or a let holding eval
+(set f1c2785 (do (let A1 5) (fn [] (eval P2785))))
+(set f2c2785 (do (let A1 5) (fn [] (E2785 P2785))))
+(set f4c2785 (do (let A1 5) (let K eval) (fn [] (K P2785))))
+(list (f1c2785) (f2c2785) (f4c2785)) -- [5 5 5]
+;; ... in a compiled function, a parameter or a let holding eval
+(((fn [K] (let A1 6) (fn [] (K P2785))) eval)) -- 6
+(((fn [] (let A1 6) (let K eval) (fn [] (K P2785))))) -- 6
+;; ... a dotted name, and resolve through an alias, a computed name too
+(((fn [] (let A1 6) (fn [] (ns2785.e P2785))))) -- 6
+((do (let A1 5) (fn [] (ns2785.e P2785)))) -- 5
+(((fn [] (let A1 6) (fn [] (RS2785 (as 'SYM "A1")))))) -- 6
+((do (let A1 5) (fn [] (RS2785 (as 'SYM "A1"))))) -- 5
+;; ... a name with no global: the local, and with no local either, name
+(((fn [] (let ZZ2785 6) (fn [] (E2785 (parse "ZZ2785")))))) -- 6
+(((fn [] (let Q 6) (fn [] (E2785 (parse "ZZ2785")))))) !- name
+;; nested closures: the alias two levels down keeps the outer locals
+((((fn [] (let A1 7) (fn [] (fn [] (E2785 P2785))))))) -- 7
+(((do (let A1 8) (fn [] (fn [] (E2785 P2785)))))) -- 8
+;; what the name holds as the closure is made decides: a local of that
+;; name shadows the global alias, and a global bound to eval later reads
+;; the global, as do the closure's own parameter and arguments
+(set G22785 neg)
+(set late22785 ((fn [] (let A1 6) (fn [] (G22785 P2785)))))
+(set G22785 eval)
+(late22785) -- 99
+(((fn [] (let A1 6) (fn [] (G22785 P2785))))) -- 6
+(set G22785 neg)
+(((fn [] (let A1 6) (let E2785 neg) (fn [] (E2785 P2785))))) !- type
+(((fn [] (let A1 6) (fn [K] (K P2785)))) eval) -- 99
+;; a global that held a builtin and holds eval now, rebound after the
+;; function compiled: the closure made then keeps the local
+(set B2785 neg)
+(set mkb2785 (fn [] (let A1 6) (fn [] (B2785 P2785))))
+((mkb2785)) !- type
+(set B2785 eval)
+((mkb2785)) -- 6
+(set B2785 neg)
+((mkb2785)) !- type
+((mkb2785)) !- type
+(set B2785 eval)
+((mkb2785)) -- 6
+(set B2785 neg)
+;; a local whose let has not run when the closure is made is not kept,
+;; as by eval's own name; the same literal made again keeps it once bound
+(set mk2785 (fn [b] (if b (let A1 6) 0) (fn [] (E2785 P2785))))
+(set mko2785 (fn [b] (if b (let A1 6) 0) (fn [] (eval P2785))))
+(list ((mk2785 true)) ((mk2785 false)) ((mk2785 true))) -- (list ((mko2785 true)) ((mko2785 false)) ((mko2785 true)))
+(list ((mk2785 true)) ((mk2785 false))) -- [6 99]
+;; a let the eval text makes lands in the closure's own frame
+(((fn [] (let A1 6) (fn [] (E2785 (parse "(let A1 9)")) A1)))) -- 9
+;; a closure keeps no local it does not name when no name it calls holds
+;; eval or resolve, as on dev
+(set bigdb2785 (at (.sys.mem) 'direct-bytes))
+(set bigc2785 ((fn [f] (let big (til 10000000)) (let small 1) (fn [x] (f x))) neg))
+(< (- (at (.sys.mem) 'direct-bytes) bigdb2785) 1000000) -- true
+(bigc2785 3) -- -3
+(set bigd2785 ((do (let big (til 10000000)) (fn [] (fn [x] (neg x))))))
+(< (- (at (.sys.mem) 'direct-bytes) bigdb2785) 1000000) -- true
+(bigd2785 3) -- -3
+;; one compiled factory making closures in turn with an ordinary helper,
+;; eval, then the helper again: each is decided as it is made, the shared
+;; template carries no choice into the next, and only the closure made
+;; beside eval keeps the local it does not name
+(set hlp2785 (fn [x] (count x)))
+(set fac2785 (fn [K] (let A1 6) (let big (til 10000000)) (fn [] (K P2785))))
+(set facdb2785 (at (.sys.mem) 'direct-bytes))
+(set fc12785 (fac2785 hlp2785))
+(< (- (at (.sys.mem) 'direct-bytes) facdb2785) 1000000) -- true
+(set fc22785 (fac2785 eval))
+(> (- (at (.sys.mem) 'direct-bytes) facdb2785) 50000000) -- true
+(set fc22785 0)
+(set fc32785 (fac2785 hlp2785))
+(< (- (at (.sys.mem) 'direct-bytes) facdb2785) 1000000) -- true
+(list (fc12785) ((fac2785 eval)) (fc32785)) -- [3 6 3]
+;; ... and the same text made into closures on the tree walker, with a
+;; global the closure calls bound in turn to the helper, eval, the helper
+(set form2785 (parse "(do (let A1 6) (let big (til 10000000)) (fn [] (KT2785 P2785)))"))
+(set KT2785 hlp2785)
+(set tw12785 (eval form2785))
+(< (- (at (.sys.mem) 'direct-bytes) facdb2785) 1000000) -- true
+(set KT2785 eval)
+(set tw22785 (eval form2785))
+(> (- (at (.sys.mem) 'direct-bytes) facdb2785) 50000000) -- true
+(tw22785) -- 6
+(set tw22785 0)
+(set KT2785 hlp2785)
+(set tw32785 (eval form2785))
+(< (- (at (.sys.mem) 'direct-bytes) facdb2785) 1000000) -- true
+(list (tw12785) (tw32785)) -- [3 3]
+;; through serialization the closure keeps reading the local
+((de (ser ((fn [] (let A1 6) (fn [] (E2785 P2785))))))) -- 6
