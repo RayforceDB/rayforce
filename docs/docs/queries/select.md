@@ -103,9 +103,17 @@ then `0` and `(count my)` is still `1`. The name may also sit inside
 arithmetic on that value, as in `(count (+ my 0))`.
 
 This rule is limited to scalar-valued aggregates; the tested ones are
-`sum`, `count`, `min` and `avg` of a numeric column. It says nothing about an
-aggregate that can give a vector, such as `first` or `last` of a list
-column; do not rely on how a later aggregate reads such an output.
+`sum`, `count`, `min` and `avg` of a numeric column.
+
+Known gap: `first` or `last` of a list column gives a vector, but a later
+aggregate of such an output can still read it as one value, which is wrong.
+Over a list column `l` holding `([1 2 3] [4 5])`, with `a: (first l)` the
+output `a` is `[1 2 3]`, yet in
+`(select {a: (first l) r: (count a) from: t})` `(count a)` can give `1`
+instead of `3`, and `(select {a: (first l) r: (first a) from: t})` can
+raise `domain` (ragged columns). The rule above does not cover this case
+and these results are not the intended ones; do not use an aggregate of
+such an output until the gap is fixed.
 
 An earlier output that is not an aggregate is not covered by the rule
 either. The tested examples: with `a: (sum v) k: (+ a 1)`, `(first k)` is
