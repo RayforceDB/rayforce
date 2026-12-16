@@ -26651,8 +26651,12 @@ static __attribute__((noinline, cold)) ray_t* select_if_one_whole(ray_t* expr, r
     return one ? if_one_spread(v, nrows) : v;
 }
 
+static bool if_twin_vec_form(ray_t* t, ray_t* tbl, int depth);
+
 /* Is `e` an `if` one of whose arms, or an arm of an `if` in an arm, is a
- * whole-column projection (is_whole_column_projection)?  Read before any
+ * whole-column projection (is_whole_column_projection), or, with `vec`, a
+ * vector by its text alone (if_twin_vec_form): a literal one, [7 8], or an
+ * elementwise builtin's of literals, (+ [1 2] 1) (#2335)?  Read before any
  * condition, so an `if` with no such arm runs none of them twice. */
 static bool if_has_whole_arm(ray_t* e, ray_t* tbl, bool vec, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 3 || depth > 32) return false;
@@ -26661,7 +26665,7 @@ static bool if_has_whole_arm(ray_t* e, ray_t* tbl, bool vec, int depth) {
     if (!f || !ray_is_cond_fn(f) || query_head_col_hides(tbl, es[0]->i64)) return false;
     for (int64_t j = 2; j <= e->len; j += 2) {
         ray_t* a = es[j < e->len ? j : e->len - 1];
-        if (a && ((vec && ray_is_vec(a)) ||
+        if (a && ((vec && if_twin_vec_form(a, tbl, 0)) ||
                   (a->type == RAY_LIST && (is_whole_column_projection(a, tbl) || if_has_whole_arm(a, tbl, vec, depth + 1)))))
             return true;
         if (j >= e->len) break;
@@ -65054,10 +65058,13 @@ by_dict_done:
                                  * is such a projection: that arm (#2522).
                                  * Only on this keyless route: a select with
                                  * by: reads its outputs per group elsewhere
-                                 * and never reaches here.  A literal vector arm of a
-                                 * helper written in place too (#2335) */
+                                 * and never reaches here.  A vector arm of a helper
+                                 * written in place too, a literal one or one an
+                                 * elementwise builtin makes of literals, (+ [1 2] 1):
+                                 * the direct call on the kept rows gives it whole
+                                 * (#2335) */
                                 ray_t* arm = !whole_verb && expr->type == RAY_LIST ? if_taken_arm(expr, dict_elems[i + 1], kid, eval_tbl, via_helper) : NULL;
-                                if (arm && ((via_helper && ray_is_vec(arm)) || is_whole_column_projection(arm, eval_tbl))) { expr = arm; whole_verb = 1; }
+                                if (arm && ((via_helper && if_twin_vec_form(arm, eval_tbl, 0)) || is_whole_column_projection(arm, eval_tbl))) { expr = arm; whole_verb = 1; }
                             }
                             /* a collection made of operands that read no row,
                              * (except [7 7 3] [7 1]): once, as the direct call
