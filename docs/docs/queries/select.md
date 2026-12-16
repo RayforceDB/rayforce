@@ -101,26 +101,27 @@ With `my: (sum v)`, `(count my)` is `1` and `(first my)` is the sum. That is
 also the case when `where:` keeps no rows or the source is empty: the sum is
 then `0` and `(count my)` is still `1`. The name may also sit inside
 arithmetic on that value, as in `(count (+ my 0))`. The binding follows that
-arithmetic through nested levels for as long as the thread's stack has room
-for the walk. As a tested example, `my` under 64 levels of `(+ _ 0)` reads the
-sum, never the global; that depth is an example, not a threshold. When the
-stack runs out during the binding walk, the query raises `limit` ("expression
-nested too deep for this thread's stack") instead of reading the global of
-that name. This does not guarantee that arbitrary nesting depths will parse or
-bind.
+arithmetic through nested levels for as long as the thread's stack has room.
+As a tested example, `my` under 64 levels of `(+ _ 0)` reads the sum, never
+the global; that depth is an example, not a limit, and no stack size or
+nesting depth is guaranteed. When the stack runs out while the query reads the
+expression, the query raises `limit` ("value nested too deep for this
+thread's stack") instead of reading the global of that name. This does not
+guarantee that arbitrary nesting depths will parse or bind.
 
-This rule is limited to scalar-valued aggregates; the tested ones are
-`sum`, `count`, `min` and `avg` of a numeric column.
+The rule is limited to scalar-valued aggregates; the tested ones are `sum`,
+`count`, `min` and `avg` of a numeric column. The dotted-name form, such as
+`my.X`, is covered by the tests for
+[#2793](https://github.com/RayforceDB/rayforce/issues/2793).
 
-Known gap: `first` or `last` of a list column gives a vector, but a later
-aggregate of such an output can still read it as one value, which is wrong.
-Over a list column `l` holding `([1 2 3] [4 5])`, with `a: (first l)` the
-output `a` is `[1 2 3]`, yet in
+Known limitation: `first` or `last` of a list column gives a vector, but a
+later aggregate of such an output can still read it as one value, which gives
+wrong results. Over a list column `l` holding `([1 2 3] [4 5])`, with
+`a: (first l)` the output `a` is `[1 2 3]`, yet in
 `(select {a: (first l) r: (count a) from: t})` `(count a)` can give `1`
-instead of `3`, and `(select {a: (first l) r: (first a) from: t})` can
-raise `domain` (ragged columns). The rule above does not cover this case
-and these results are not the intended ones; do not use an aggregate of
-such an output until the gap is fixed.
+instead of `3`, and `(select {a: (first l) r: (first a) from: t})` can raise
+`domain` (ragged columns). The rule above does not cover this case, and these
+results are not the intended ones. Do not aggregate such an output.
 
 An earlier output that is not an aggregate is not covered by the rule
 either. The tested examples: with `a: (sum v) k: (+ a 1)`, `(first k)` is
@@ -1845,7 +1846,7 @@ a column of indexes), and an aggregate inside a call such as
   The dotted name is that `at` for the helper's value too, so its column is
   placed as the column beside any other output, one with an effect such as
   `(set n 1)` among them ([#2591](https://github.com/RayforceDB/rayforce/issues/2591)).
-  The walk of a dotted name reads the container's member first and calls
+  A dotted name reads the container's member first and calls
   a function of that name only when there is no such member, so `P.count`
   over a table with a `count` column is that column.  Such a helper is
   called once too: `(fn [x] (+ x P.count))`, and one whose member is
@@ -2264,7 +2265,7 @@ as a row output a vector of another length than the table is the
 through a table's column, an accessor (`d.dd`) or a call (`gp.read`), and
 a dict read by key (`(at my 'U)`), read as before. An earlier output named
 like the path's first segment hides the global, under `by:` as without it:
-the path walks the output's value, its member when the output is a dict
+the path reads the output's value, its member when the output is a dict
 (`(+ (sum v) my.X)` beside `my: (dict ['X] (list 5))` is each group's sum
 plus 5, as `(at my 'X)` reads it). If `my: (sum v)` supplies a number
 instead, `(count my.X)` raises `domain` with `by:` and `name` without it
