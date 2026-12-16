@@ -24484,7 +24484,7 @@ static ray_t* rw_if_cells_check(ray_t* expr, ray_t* tbl, ray_t* res) {
  * builtin calls as rw_has_if reaches it, is run per row by itself.  An
  * error, a mix among them, is the query's; NULL when none is found. */
 static ray_t* eval_expr_per_row_impl(ray_t* expr, ray_t* tbl, int64_t nrows);
-static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows);
+static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows, bool update);
 static int64_t query_count_running(ray_t* e, ray_t* tbl, bool grouped, int depth);
 static bool expr_one_value(ray_t* e, ray_t* tbl, int depth);
 static bool expr_reads_no_column(ray_t* expr, ray_t* tbl);
@@ -24509,7 +24509,7 @@ static ray_t* rw_inner_ifs_check(ray_t* e, ray_t* tbl, int64_t nrows, int depth,
         if (query_count_running(e, tbl, false, 0) > 0) return NULL;
         /* the cells only: an arm of the wrong length is the pass's to
          * raise, after an error of the call around it (#1991) */
-        ray_t* v = eval_expr_per_row_core(e, tbl, nrows);
+        ray_t* v = eval_expr_per_row_core(e, tbl, nrows, false);
         ray_iter_views_drop();
         if (v && RAY_IS_ERR(v)) return v;
         if (v) ray_release(v);
@@ -24571,14 +24571,13 @@ static int collect_quoted_col_refs(ray_t* expr, ray_t* tbl, int64_t* out_syms, i
  * vector and the update answered a list of vectors.  Such a global the
  * expression reads only in elementwise positions is bound one cell per row
  * too.  The effects run as before: the same arms, once per row taking them.
- * The table is the one the update's per-row pass runs over (g_upd_row_tbl),
- * so a nested query's table is not bound, and a vector is bound only when
- * as long as that table.  (Under by:, the route that runs the per-row pass
+ * Only the update's own pass opts in: a nested select may run on the very
+ * same table without inheriting the update's vector binding policy.
+ * (Under by:, the route that runs the per-row pass
  * over a group's rows binds the group's own cells, as the pure update does
  * for a vector of the group's length; other by: routes are unchanged.)
  * A name a column, a lexical local, a string or symbol vector, or one read
  * whole by any other call (count, sum, reverse, ...) keeps its whole value. */
-static _Thread_local ray_t* g_upd_row_tbl;   /* the table of the update whose per-row pass runs */
 
 /* a builtin read elementwise by its operands: `if` and `do` pass the cells
  * of their arms through, and the clo_row_ops calls take each row's cell */
@@ -24664,14 +24663,14 @@ static ray_t* upd_gv_rows(ray_t* e, ray_t* tbl, int64_t nrows, int64_t* syms, si
     return NULL;
 }
 
-static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows) {
+static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows, bool update) {
     /* Exact-size carve, mirrors nonagg_eval_per_group_core: ncols(tbl) is
      * a hard upper bound for collect_col_refs's deduplicated table-column
      * output — no silent truncation past the former [16] cap. */
     int64_t ncols_max = ray_table_ncols(tbl);
     if (ncols_max < 1) ncols_max = 1;
     size_t gv_max = 0;
-    if (g_upd_row_tbl && tbl == g_upd_row_tbl && nrows > 0 && !query_expr_effect_free(expr)) {
+    if (update && nrows > 0 && !query_expr_effect_free(expr)) {
         ray_t* err = upd_gv_names(expr, NULL, &gv_max, false);
         if (err) return err;
     }
@@ -25279,7 +25278,7 @@ static __attribute__((noinline, cold)) ray_t* per_row_clock_check(ray_t* expr, r
 
 /* The per-row pass.  The views of its cells that map and its kin made go
  * with it (ray_iter_views_drop, #2031). */
-static ray_t* eval_expr_per_row_impl(ray_t* expr, ray_t* tbl, int64_t nrows) {
+static ray_t* eval_expr_per_row_pass(ray_t* expr, ray_t* tbl, int64_t nrows, bool update) {
     if (RAY_UNLIKELY(nrows > 0 && tbl && tbl->type == RAY_TABLE && expr_calls_clock_fn(expr, 0))) {
         ray_t* e = per_row_clock_check(expr, tbl);
         if (e) return e;
@@ -25289,7 +25288,7 @@ static ray_t* eval_expr_per_row_impl(ray_t* expr, ray_t* tbl, int64_t nrows) {
     if (tbl && tbl->type == RAY_TABLE) rowif_collect(expr, tbl, nrows, found, &nf, 0);
     /* over no row nothing runs the `if`, so nothing reads the arm */
     if (nf == 0 || nrows == 0) {
-        ray_t* r = eval_expr_per_row_core(expr, tbl, nrows);
+        ray_t* r = eval_expr_per_row_core(expr, tbl, nrows, update);
         ray_iter_views_drop();
         return r;
     }
@@ -25303,7 +25302,7 @@ static ray_t* eval_expr_per_row_impl(ray_t* expr, ray_t* tbl, int64_t nrows) {
     g_rowif_n = nf; g_rowif_mode = 1; g_rowif_rows = nrows; g_rowif_tbl = tbl;
     ray_rowif_active = 1;
     ray_cond_rowif_hook(true);
-    ray_t* r = eval_expr_per_row_core(expr, tbl, nrows);
+    ray_t* r = eval_expr_per_row_core(expr, tbl, nrows, update);
     if (r && !RAY_IS_ERR(r)) {
         /* a needed `if` no try is around: its error, from the values the
          * pass computed; one a try is around: the pass runs again with it
@@ -25322,7 +25321,7 @@ static ray_t* eval_expr_per_row_impl(ray_t* expr, ray_t* tbl, int64_t nrows) {
         } else if (rerun) {
             ray_release(r);
             g_rowif_mode = 2;
-            r = eval_expr_per_row_core(expr, tbl, nrows);
+            r = eval_expr_per_row_core(expr, tbl, nrows, update);
         }
     }
     ray_cond_rowif_hook(false);
@@ -25331,6 +25330,10 @@ static ray_t* eval_expr_per_row_impl(ray_t* expr, ray_t* tbl, int64_t nrows) {
     g_rowif_tbl = saved_tbl; ray_rowif_active = saved_active;
     ray_iter_views_drop();
     return r;
+}
+
+static ray_t* eval_expr_per_row_impl(ray_t* expr, ray_t* tbl, int64_t nrows) {
+    return eval_expr_per_row_pass(expr, tbl, nrows, false);
 }
 
 static ray_t* eval_expr_per_row(ray_t* expr, ray_t* tbl, int64_t nrows) {
@@ -68693,13 +68696,11 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
         } else {
             ray_t* kept0 = g_rw_kept;
             ray_t* kept_tbl0 = g_rw_kept_tbl;
-            ray_t* upd_tbl0 = g_upd_row_tbl;
             g_rw_kept = mask && mask->type == RAY_BOOL ? mask : NULL;
             g_rw_kept_tbl = sub;
-            g_upd_row_tbl = sub;   /* its global vectors of the rows' length (#2970) */
-            out = expand ? eval_expr_per_row(expr, sub, nrows)
-                         : eval_expr_per_row_impl(expr, sub, nrows);
-            g_upd_row_tbl = upd_tbl0;
+            ray_t* x = expand ? query_inline_helpers(expr, sub) : expr;
+            out = eval_expr_per_row_pass(x, sub, nrows, true);
+            if (expand) ray_release(x);
             g_rw_kept = kept0;
             g_rw_kept_tbl = kept_tbl0;
         }
