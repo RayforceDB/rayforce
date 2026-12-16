@@ -3749,6 +3749,10 @@ size_t ray_ipc_handle_threshold(int64_t handle)
     return conn_threshold(sel);
 }
 
+/* Writes with no deadline: the drain and the write below wait for the peer
+ * to take the bytes (deadline -1), as rayforce.h documents.  Only a
+ * connection closing without by_us (anything but ray_ipc_close or poll
+ * shutdown, local failures included) fails at once (deadline 0). */
 ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg)
 {
     bool owned = false;
@@ -3764,8 +3768,10 @@ ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg)
     }
     ray_poll_t* poll;
     ray_selector_t* sel = conn_resolve(&poll, handle);
-    /* In the close hook of a connection that ends over what its peer did (it
-     * went, or let its queue fill), nothing waits for that peer to read:
+    /* In the close hook of a connection closed other than by ray_ipc_close or
+     * poll shutdown (the peer went, its queue filled, or a local failure such
+     * as sync_expire, a refused cancel or a failed write), nothing waits for
+     * that peer to read:
      * what does not go out at once is an error, and nothing may follow a
      * message cut short. */
     bool now = sel && sel->closing && !sel->by_us;
