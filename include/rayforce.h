@@ -1457,9 +1457,14 @@ void      ray_ipc_close(int64_t handle);
  * sends answer an owned reply, or an owned error (a closed connection, a
  * timeout, or the server's error, its frames in ray_err_trace). */
 ray_t*    ray_ipc_send(int64_t handle, ray_t* msg);
-/* As ray_ipc_send, bounded: timeout_ms > 0 caps the whole round trip.
- * On expiry the connection is closed (on.close fires) and an `io` error
- * is returned; timeout_ms <= 0 waits indefinitely, like ray_ipc_send. */
+/* As ray_ipc_send, with a deadline: timeout_ms > 0 bounds writing the
+ * request (after bytes already queued on the connection) and waiting for
+ * the reply.  It is checked between turns of the wait, so a message from
+ * the peer being evaluated meanwhile is not interrupted and the call can
+ * return later than timeout_ms (with the reply, if it arrived meanwhile).
+ * On expiry the peer is sent a best-effort cancel, the connection is
+ * closed (on.close fires) and an `io` error is returned; timeout_ms <= 0
+ * waits indefinitely, like ray_ipc_send. */
 ray_t*    ray_ipc_send_timeout(int64_t handle, ray_t* msg, int64_t timeout_ms);
 ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg);   /* borrows msg; nothing to free */
 /* As ray_ipc_send; the owned reply is a two-element list: the text the

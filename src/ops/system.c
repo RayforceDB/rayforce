@@ -2312,10 +2312,12 @@ ray_t* ray_hclose_fn(ray_t* x) {
 
 /* (.ipc.send handle msg [timeout-ms]) → result
  *
- * The optional timeout bounds the whole round trip (#589).  On expiry the
- * connection is closed — a late reply would otherwise answer the next
- * send — and an `io` error is returned.  0N means no deadline, as if the
- * argument were absent. */
+ * The optional timeout bounds writing the request and waiting for the
+ * reply (#589); it does not interrupt a message from the peer evaluated
+ * during the wait, so the call can return later than the timeout.  On
+ * expiry the connection is closed — a late reply would otherwise answer
+ * the next send — and an `io` error is returned.  0N means no deadline,
+ * as if the argument were absent. */
 ray_t* ray_hsend_fn(ray_t** args, int64_t n) {
     if (n < 2 || n > 3)
         return ray_error("rank", ".ipc.send expects 2 or 3 arguments: handle msg [timeout-ms]");
