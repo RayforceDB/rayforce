@@ -1,0 +1,10 @@
+;; #2793: a vector binding must not hide a scalar alias under 33 additions.
+(set t (table [x l] (list [10 20 30] (list [1 2 3] [4 5] [6 7 8]))))
+(set b 999)
+;; Scalar-only control, then the same read alongside a vector in one cell.
+(value (select {b: (sum x) c: (first (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ b 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0)) from: t})) -- (list [60] [60])
+(value (select {a: (first l) r: (count a) b: (sum x) c: (first (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ b 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0)) from: t})) -- (list (list [1 2 3]) [3] [60] [60])
+(value (select {a: (first l) r: (count a) b: (sum x) c: (first (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ b 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0)) from: t where: (> x 10)})) -- (list (list [4 5]) [2] [50] [50])
+;; A vector alias at that depth is still an error, even with a global.
+(set a 999)
+(select {a: (first l) r: (count a) b: (sum x) c: (first (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ a 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0)) from: t}) !- name

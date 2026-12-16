@@ -46034,6 +46034,9 @@ done:
     return result;
 }
 
+/* Start expr_names_output here to scan the full query nesting limit. */
+enum { QUERY_NAMES_DEPTH = 32 - QUERY_MAX_NEST };
+
 /* Count the slots agg_arith_rewrite(any_agg=true) will write. Stop at
  * each reduction, including repeated calls; its arguments aren't slots.
  * Only called on arithmetic already checked by split_output_one_value. */
@@ -46108,7 +46111,9 @@ static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned p
         int prior = 0;
         for (int64_t a = 1; a < ray_len(v) && prior >= 0; a++) {
             int r;
-            if (!expr_names_output(ae[a], keys, 0)) r = 0;
+            /* A deep scalar alias must reach agg_arg_prior_output even
+             * when a vector sibling selects this plan (#2793). */
+            if (!expr_names_output(ae[a], keys, QUERY_NAMES_DEPTH)) r = 0;
             else if (expr_contains_agg(ae[a]) || !expr_reads_no_column(ae[a], tbl)) r = -1;
             else r = agg_arg_prior_output(ae[a], keys, vals, i, tbl, 0);
             prior = r < 0 ? -1 : (prior | r);
@@ -46230,9 +46235,6 @@ out:
     return result;
 }
 
-/* Where a membership starts expr_names_output, to read as deep as a query
- * nests. */
-enum { IN_NAMES_DEPTH = 32 - QUERY_MAX_NEST };
 /* Does `e` name, as a name or a quoted symbol, one of the select's output
  * keys `outs`?  Such a name is the output (an alias), which reads the
  * rows, not a global of its name. */
@@ -47600,7 +47602,7 @@ static bool in_atom_list_col(in_atom_ctx_t* x, ray_t* c) {
  * membership itself over a select of `c`.  NULL when `c` names an output
  * of an update; else the boolean atom, or an error. */
 static ray_t* in_atom_member(in_atom_ctx_t* x, ray_t* (*mf)(ray_t*, ray_t*), ray_t* v, ray_t* c, int64_t upto) {
-    bool alias = expr_names_output(c, x->keys, IN_NAMES_DEPTH);
+    bool alias = expr_names_output(c, x->keys, QUERY_NAMES_DEPTH);
     if (alias && x->update) return NULL;
     /* in a query, a null atom is a member of no column, nor its negation,
      * but a LIST column's, whose cells are values; a string's "" is decided
@@ -47880,10 +47882,10 @@ static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int d
         /* a plain update answers through a local as the own name already,
          * on its row route, which costs it less (#2723) */
         bool member = !(x->update && !x->where && ray_env_has_lexical_local(h->i64)) &&
-            (collect_col_refs_walk(el[2], x->tbl, &ref, 1, 0, true) > 0 || (!x->update && expr_names_output(el[2], x->keys, IN_NAMES_DEPTH)));
+            (collect_col_refs_walk(el[2], x->tbl, &ref, 1, 0, true) > 0 || (!x->update && expr_names_output(el[2], x->keys, QUERY_NAMES_DEPTH)));
         bool reads = member && in_big_reads(a, x->tbl);
         if (g_in_oom) { g_in_oom = false; return ray_error("oom", NULL); }
-        bool ready = member && !reads && !expr_names_output(a, x->keys, IN_NAMES_DEPTH) && in_atom_prepare(x);
+        bool ready = member && !reads && !expr_names_output(a, x->keys, QUERY_NAMES_DEPTH) && in_atom_prepare(x);
         if (RAY_UNLIKELY(x->oom)) return ray_error("oom", NULL);   /* before the query runs (#2301) */
         if (ready) {
             ray_t* v = in_big_value(x, a, at);
@@ -47916,8 +47918,8 @@ static ray_t* in_atom_walk(in_atom_ctx_t* x, ray_t* e, int64_t at, int* n, int d
     bool deep = false;   /* taken past the limits there were */
     if (a && !(x->update && !x->where && ray_env_has_lexical_local(h->i64)) &&
         (depth <= IN_OLD_WALK || !expr_holds_running(el[2], x->tbl)) &&
-        (collect_col_refs_walk(el[2], x->tbl, &ref, 1, 0, true) > 0 || (!x->update && expr_names_output(el[2], x->keys, IN_NAMES_DEPTH))) &&
-        !expr_names_output(a, x->keys, IN_NAMES_DEPTH) &&
+        (collect_col_refs_walk(el[2], x->tbl, &ref, 1, 0, true) > 0 || (!x->update && expr_names_output(el[2], x->keys, QUERY_NAMES_DEPTH))) &&
+        !expr_names_output(a, x->keys, QUERY_NAMES_DEPTH) &&
         /* past those limits only one with no effect is taken, its effect
          * running no more often than it did, and no running call */
         ((depth <= IN_OLD_WALK && in_by_atom(a, x->tbl)) ||
