@@ -10323,8 +10323,8 @@ static bool expr_holds_sym(ray_t* e, int64_t id, int depth) {
     return false;
 }
 enum { SPLIT_HIDDEN_HA = 0, SPLIT_HIDDEN_HB = 1 };
-static int64_t split_hidden_id(ray_t* tbl, int kind, int64_t k) {
-    for (int64_t j = k;; j += 64) {
+static int64_t split_hidden_id_step(ray_t* tbl, int kind, int64_t k, int step) {
+    for (int64_t j = k;; j += step) {
         char buf[32];
         int bn = snprintf(buf, sizeof buf, kind == SPLIT_HIDDEN_HA ? "__ha %lld" : "__hb %lld", (long long)j);
         int64_t id = plan_name_intern(buf, bn);
@@ -10337,6 +10337,9 @@ static int64_t split_hidden_id(ray_t* tbl, int kind, int64_t k) {
         if (split_given && split_given->n < SPLIT_GIVEN_CAP) split_given->ids[split_given->n++] = id;
         return id;
     }
+}
+static int64_t split_hidden_id(ray_t* tbl, int kind, int64_t k) {
+    return split_hidden_id_step(tbl, kind, k, 64);
 }
 
 static const void* walk_head_form(ray_t* h);
@@ -10466,7 +10469,8 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
         if (*n_hidden >= cap) { *ok = 0; return NULL; }
         /* a hidden name, "__ha <k>" (split_hidden_id): no column of the
          * table and no name the query holds */
-        int64_t hn = split_hidden_id(tbl, SPLIT_HIDDEN_HA, *n_hidden);
+        /* Keep collision probes disjoint even beyond split_given's cache. */
+        int64_t hn = split_hidden_id_step(tbl, SPLIT_HIDDEN_HA, *n_hidden, cap);
         hexprs[*n_hidden] = expr;      /* borrowed from the query dict */
         hnames[*n_hidden] = hn;
         (*n_hidden)++;
@@ -46030,6 +46034,22 @@ done:
     return result;
 }
 
+/* Count the slots agg_arith_rewrite(any_agg=true) will write. Stop at
+ * each reduction, including repeated calls; its arguments aren't slots.
+ * Only called on arithmetic already checked by split_output_one_value. */
+static bool vector_bind_count_hidden(ray_t* e, int* count, int limit) {
+    if (!e || e->type != RAY_LIST) return true;
+    if (is_agg_expr(e)) {
+        if (*count >= limit) return false;
+        (*count)++;
+        return true;
+    }
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < ray_len(e); i++)
+        if (!vector_bind_count_hidden(es[i], count, limit)) return false;
+    return true;
+}
+
 /* A keyless select of aggregates and scalar arithmetic, with an earlier
  * aggregate output known to be more than one value: {a: (first l) r:
  * (count a)} over a list column l.  Such an output is a value, the vector
@@ -46052,16 +46072,17 @@ static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned p
     ray_t** vs = (ray_t**)ray_data(vals);
     /* bound[i] reads earlier outputs here; rw[i] reads hidden aggregate
      * columns in the outer select. Neither adds rows to the inner select. */
-    enum { CAP = 64 };
-    ray_t* hexprs[CAP];
-    int64_t hnames[CAP];
-    int n_hidden = 0;
+    if (nd <= 0) return NULL;
+    const size_t per_output = sizeof(ray_t*) + sizeof(bool);
+    if (nd >= INT32_MAX || (uint64_t)nd > SIZE_MAX / per_output) return ray_error("oom", NULL);
+    int hidden_cap = 0, n_hidden = 0;
     ray_t* b_hdr = NULL;
-    int64_t ncap = nd > 0 ? nd : 1;
-    ray_t** rw = (ray_t**)scratch_alloc(&b_hdr, (size_t)ncap * (sizeof(ray_t*) + sizeof(bool)));
+    ray_t* h_hdr = NULL;
+    ray_t* result = NULL;
+    ray_t** rw = (ray_t**)scratch_alloc(&b_hdr, (size_t)nd * per_output);
     if (!rw) return ray_error("oom", NULL);
-    memset(rw, 0, (size_t)ncap * sizeof(ray_t*));
-    bool* bound = (bool*)(rw + ncap);
+    memset(rw, 0, (size_t)nd * sizeof(ray_t*));
+    bool* bound = (bool*)(rw + nd);
     bool many = false, ok_shape = true;
     int64_t n_out = 0;
     for (int64_t i = 0; i < nd && ok_shape; i++) {
@@ -46076,8 +46097,11 @@ static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned p
              * (+ a 1) of a vector, nor a call reading rows outside a reduction. */
             if (!v || v->type != RAY_LIST || !expr_contains_agg(v) || expr_names_output(v, keys, 0) ||
                 !split_output_one_value(v, keys, vals, i, tbl, 0)) { ok_shape = false; break; }
-            rw[i] = agg_arith_decompose(v, tbl, hexprs, hnames, &n_hidden, CAP, true);
-            ok_shape = rw[i] && expr_reads_no_column(rw[i], tbl);
+            /* The inner list takes nd + n_hidden, the outer nd + 1. */
+            if (!vector_bind_count_hidden(v, &hidden_cap, (int)(INT32_MAX - nd))) {
+                result = ray_error("oom", NULL);
+                goto out;
+            }
             continue;
         }
         ray_t** ae = (ray_t**)ray_data(v);
@@ -46093,8 +46117,21 @@ static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned p
         if (prior & 4) many = true;
         bound[i] = prior != 0;
     }
-    ray_t* result = NULL;
     if (!ok_shape || !many || n_out == 0) goto out;
+    ray_t** hexprs = NULL;
+    int64_t* hnames = NULL;
+    if (hidden_cap) {
+        const size_t per_slot = sizeof(int64_t) + sizeof(ray_t*);
+        if ((size_t)hidden_cap > SIZE_MAX / per_slot) { result = ray_error("oom", NULL); goto out; }
+        hnames = (int64_t*)scratch_alloc(&h_hdr, (size_t)hidden_cap * per_slot);
+        if (!hnames) { result = ray_error("oom", NULL); goto out; }
+        hexprs = (ray_t**)(hnames + hidden_cap);
+        for (int64_t i = 0; i < nd; i++) {
+            if (select_clause_key(rid, sym_cell_runtime_id(keys, i)) || is_agg_expr(vs[i])) continue;
+            rw[i] = agg_arith_decompose(vs[i], tbl, hexprs, hnames, &n_hidden, hidden_cap, true);
+            if (!rw[i] || !expr_reads_no_column(rw[i], tbl)) goto out;
+        }
+    }
     ray_t* w = dict_get(dict, "where");
     if (where_names_missing_col(w, tbl)) goto out;
     /* the aggregates that name no output: from: and where: read the rows */
@@ -46108,8 +46145,10 @@ static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned p
     for (int64_t i = 0; good && i < nd; i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (select_clause_key(rid, kid)) {
-            good = kid == rid[0] || kid == rid[1] ? split_push(ik, &iv, &n_inner, kid, vs[i])
-                                                  : split_push(ok, &ov, &n_outer, kid, vs[i]);
+            /* from: has already run; pass its value, not its expression. */
+            good = kid == rid[0] ? split_push(ik, &iv, &n_inner, kid, tbl)
+                 : kid == rid[1] ? split_push(ik, &iv, &n_inner, kid, vs[i])
+                                 : split_push(ok, &ov, &n_outer, kid, vs[i]);
             continue;
         }
         if (rw[i]) {
@@ -46186,6 +46225,7 @@ static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned p
     if (!result) result = ray_error("oom", NULL);
 out:
     for (int64_t i = 0; i < nd; i++) if (rw[i]) ray_release(rw[i]);
+    scratch_free(h_hdr);   /* hexprs borrows the query's reductions */
     scratch_free(b_hdr);
     return result;
 }

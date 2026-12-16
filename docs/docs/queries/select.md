@@ -125,11 +125,11 @@ space, `select` raises `limit` with the message
 The planner sizes its output arrays to the select. Tests cover up to 130
 outputs, with `my: (sum v)` followed by separately named `(first my)` and
 `(count my)` outputs. These direct outputs do not consume hidden aggregate
-slots. The plans described here still allow only 64 hidden aggregates for
-arithmetic such as `(+ (sum v) 1)`. If more slots are needed the planner
-falls back; for example, a vector from `first` can then spread over
-multiple rows rather than stay in one cell, or a filtered query can raise
-`length`. One output can require more than one hidden slot.
+slots. The scalar aggregate split still has a 64-slot limit for hidden
+aggregates in arithmetic. The vector binding case below sizes storage by
+the reductions in independent scalar arithmetic instead: `(+ (sum x) 1)`
+uses one slot, `(+ (sum x) (max x))` two. Even 33 such pairs leave the
+vector in one cell, with or without a `where:` keeping rows.
 
 When `first` or `last` selects a vector from a list column, a later aggregate
 can read the vector itself. Independent scalar aggregate arithmetic keeps
