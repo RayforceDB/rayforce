@@ -24611,7 +24611,9 @@ static void upd_gv_walk(ray_t* e, upd_gv_scan_t* s, bool elem, int depth) {
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return;
     ray_t** es = (ray_t**)ray_data(e);
-    bool args = upd_gv_elementwise_head(es[0]);
+    /* Every enclosing call must pass cells through. In particular, an
+     * arithmetic subexpression under reverse, set or let stays whole. */
+    bool args = elem && upd_gv_elementwise_head(es[0]);
     upd_gv_walk(es[0], s, false, depth + 1);
     for (int64_t i = 1; i < e->len; i++) upd_gv_walk(es[i], s, args, depth + 1);
 }
@@ -24644,7 +24646,7 @@ static int upd_gv_rows(ray_t* e, ray_t* tbl, int64_t nrows, int64_t* syms) {
         if (!v || RAY_IS_ERR(v) || !ray_is_vec(v) || v->type == RAY_STR || v->type == RAY_SYM ||
             v->len != nrows) continue;
         upd_gv_scan_t s = { id, true };
-        upd_gv_walk(e, &s, false, 0);
+        upd_gv_walk(e, &s, true, 0);
         if (s.ok) syms[n++] = id;
     }
     return n;
