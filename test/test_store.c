@@ -2527,14 +2527,30 @@ static test_result_t test_parted_append_name_too_long(void) {
      * before any partition is looked at (armed, a lookup would say
      * otherwise); the last partition's table still grows in place.  Its
      * final path, <D>/2024.01.16/<255 bytes> with /.current, fits (1016):
-     * the staged path is the one refused */
-    r = append_eval("(do (set P (format \"" NLG "/%/%\" (take \"a\" 240) (take \"b\" 240))) "
-                    "(set L (format \"%/%\" P (take \"c\" (- 740 (+ (count P) 4))))) "
-                    "(.sys.exec (format \"mkdir -p %\" L)) (set D (format \"%/db\" L)) "
-                    "(.db.parted.append D 't 2024.01.15 (table [v] (list [1]))) (count D))");
-    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
-    TEST_ASSERT_EQ_I(r->i64, 740);
-    ray_release(r);
+     * the staged path is the one refused.  The depth left for D's parent
+     * is measured from the scratch directory as written (what the writer
+     * measures off macOS) and checked before it is padded, so a long
+     * TMPDIR either fits exactly or skips here, never runs short. */
+    {
+        char dir[1024], q[2048];
+        const char* base = ray_test_tmp(NLG);
+        size_t want = 740 - strlen("/db");
+        /* only when <NLG>/db is itself over 740 bytes can it not fit (a
+         * one-byte remainder lengthens the last name, as everywhere) */
+        if (strlen(base) > want) SKIP("TMPDIR too long for a 740-byte root");
+        TEST_ASSERT_TRUE(pad_root_bytes(base, want, dir, sizeof(dir)));
+        /* D afresh: with that one-byte remainder it lies beside NLG, which
+         * the rm -rf above does not reach on a rerun */
+        TEST_PATHF(q, "%s/db", dir);
+        TEST_ASSERT_EQ_I(ray_test_rm_rf(q), 0);
+        TEST_ASSERT_EQ_I(ray_test_mkdir_p(dir), 0);
+        TEST_PATHF(q, "(do (set D \"%s/db\") (.db.parted.append D 't 2024.01.15 (table [v] (list [1]))) "
+                      "(count D))", dir);
+        r = ray_eval_str(q);   /* already under TMPDIR: no /tmp rewrite */
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+        TEST_ASSERT_EQ_I(r->i64, 740);
+        ray_release(r);
+    }
     ray_parted_test_fault(RAY_PA_FAULT_NAME_LONG);
     tr = nlg_refused("(.db.parted.append D (as 'SYM (take \"u\" 255)) 2024.01.16 (table [v] (list [2])))",
                      "staged path");
@@ -2616,6 +2632,8 @@ static test_result_t kid_ok(const char* q) {
                     "[ -z \\\"$(ls -A % | grep parted-append)\\\" ]\" " R " " R " " R "))"
 #ifndef RAY_OS_WINDOWS
 static test_result_t fin_probe(const char* scratch);
+static bool fin_measured(const char* lit, char* out, size_t cap);
+static test_result_t fin_setup(const char* q, size_t root_len);
 #endif
 static test_result_t test_parted_append_staged_children(void) {
     char root[1024], q[4096];
@@ -2653,10 +2671,11 @@ static test_result_t test_parted_append_staged_children(void) {
 #ifndef RAY_OS_WINDOWS
     /* The exact-fit writes below reopen 1023-byte paths, which some mounts
      * refuse (a capability, not arithmetic): probe the same mount first.
-     * The refusals above ran without it. */
-    TEST_ASSERT_EQ_I(ray_test_mkdir_p(ray_test_tmp(KID)), 0);
+     * The refusals above ran without it.  The probe's directory is
+     * measured as the writer measures the roots (fin_measured): a short
+     * TMPDIR may be a symlink to a long directory. */
     char kid_scratch[PATH_MAX];
-    TEST_ASSERT_TRUE(realpath(ray_test_tmp(KID), kid_scratch) != NULL);
+    TEST_ASSERT_TRUE(fin_measured(ray_test_tmp(KID), kid_scratch, sizeof(kid_scratch)));
     tr = fin_probe(kid_scratch);
     if (tr.status != TEST_PASS) return tr;
 #endif
@@ -2767,6 +2786,7 @@ static test_result_t test_parted_append_staged_children(void) {
 #ifdef RAY_OS_WINDOWS
 static test_result_t test_parted_append_late_cleanup(void) { SKIP("POSIX directory snapshots"); }
 static test_result_t test_parted_append_final_path(void) { SKIP("POSIX directory snapshots"); }
+static test_result_t test_parted_append_probe_controls(void) { SKIP("POSIX mount probe"); }
 static test_result_t test_parted_append_stream_component(void) { SKIP("POSIX NAME_MAX"); }
 static test_result_t test_parted_append_stage_component(void) { SKIP("POSIX NAME_MAX"); }
 #else
@@ -2790,73 +2810,143 @@ static test_result_t fin_ok(const char* q) {
     if (r) ray_release(r);
     PASS();
 }
-/* sets `var` to a root of `len` bytes under FIN/<sub> */
-static bool fin_root(const char* scratch, const char* sub, size_t len, const char* var) {
-    char base[1024], root[1024], q[2048];
-    TEST_PATHF(base, "%s/%s", scratch, sub);
-    if (!pad_root_bytes(base, len, root, sizeof(root))) return false;
-    TEST_PATHF(q, "(do (set %s \"%s\") 0)", var, root);
-    /* Already canonical, so bypass append_eval's /tmp substitution. */
-    ray_t* r = ray_eval_str(q);
-    if (!r) return false;
-    if (RAY_IS_ERR(r)) { ray_error_free(r); return false; }
-    ray_release(r);
+/* A scratch directory `lit` (created) as the writer measures a path under
+ * it: as written, except on macOS, where splay_path_extra adds what
+ * realpath resolves (/tmp and TMPDIR are symlinks there).  On Linux a short
+ * TMPDIR linked to a long directory so keeps the fixtures' coverage. */
+static bool fin_measured(const char* lit, char* out, size_t cap) {
+    if (ray_test_mkdir_p(lit) != 0) return false;
+#ifdef __APPLE__
+    if (cap < PATH_MAX) return false;
+    return realpath(lit, out) != NULL;
+#else
+    size_t n = strlen(lit);
+    if (n >= cap) return false;
+    memcpy(out, lit, n + 1);
     return true;
+#endif
 }
-/* Probe the mount independently of Rayforce. Some mounts accept a
- * rename but reject reopening the resulting 1023-byte filename. Use the
- * same 255-byte directory component as the exact-fit fixtures. */
-static test_result_t fin_probe(const char* scratch) {
-    char base[1024], path[1024];
-    TEST_PATHF(base, "%s/probe", scratch);
-    TEST_ASSERT_TRUE(pad_root_bytes(base, 734, path, sizeof(path)));
-    path[734] = '/';
-    memset(path + 735, 'k', 255);
-    memcpy(path + 990, "/t/", 3);
-    memset(path + 993, 'c', 30);
+#define fin_scratch(out, cap) fin_measured(ray_test_tmp(FIN), (out), (cap))
+/* Sets `var` to a root of `len` bytes under <scratch>/<sub>.  SKIP when the
+ * scratch directory (TMPDIR) is too long to lay that root out, so a fixture
+ * that cannot be built here is reported, not failed; FAIL on any other
+ * setup error. */
+static test_result_t fin_root(const char* scratch, const char* sub, size_t len, const char* var) {
+    char base[1024], root[1024], q[2048];
+    if (strlen(scratch) + 1 + strlen(sub) > len || len >= sizeof(root))
+        SKIP("TMPDIR too long for a fixture root");
+    TEST_PATHF(base, "%s/%s", scratch, sub);
+    TEST_ASSERT_TRUE(pad_root_bytes(base, len, root, sizeof(root)));
+    TEST_PATHF(q, "(do (set %s \"%s\") 0)", var, root);
+    /* Already under TMPDIR, so bypass append_eval's /tmp substitution. */
+    ray_t* r = ray_eval_str(q);
+    TEST_ASSERT_TRUE(r != NULL);
+    if (RAY_IS_ERR(r)) {
+        ray_error_free(r);
+        FAILF("fin_root: setting %s failed", var);
+    }
+    ray_release(r);
+    PASS();
+}
+#define FIN_ROOT(scratch, sub, len, var) do {                         \
+    test_result_t _fr = fin_root((scratch), (sub), (len), (var));     \
+    if (_fr.status != TEST_PASS) return _fr;                         \
+} while (0)
+
+/* Probe the mount independently of Rayforce.  Some mounts accept a rename
+ * but reject reopening the resulting 1023-byte filename.  The probe runs in
+ * a fresh private directory under `scratch`, removed afterwards whatever
+ * the outcome, and builds a 1023-byte file path with the same 255-byte
+ * directory component as the exact-fit fixtures: below a 734-byte base (the
+ * fixtures' deepest root) when the directory fits under it, else directly
+ * below the directory, so a scratch that still fits a fixture root also
+ * fits the probe.  Three outcomes: PASS supported; SKIP unsupported (the
+ * mount refuses with ENAMETOOLONG, or TMPDIR is too long to build the path
+ * at all); FAIL any other setup error, never taken for a missing
+ * capability. */
+#define FIN_PROBE_ROOT 734
+#define FIN_PROBE_MAX_BASE (1023 - 1 - 255 - 2)   /* "/<255 bytes>/c" still fits */
+#define FIN_PROBE_DIR "/pXXXXXX"
+static int fin_probe_fake_errno;   /* the controls' stand-in for a mkdir error */
+static int fin_refusals_before_probe;   /* final_path: refusals passed before its probe */
+static test_result_t fin_probe_in(const char* base) {
+    char path[1024];
+    size_t bl = strlen(base);
+    /* pad_root_bytes adds whole "/a..." components only when two or more
+     * bytes are left; with one it would lengthen the base's own name */
+    size_t pl = bl + 2 <= FIN_PROBE_ROOT ? FIN_PROBE_ROOT : bl;
+    TEST_ASSERT_TRUE(pl <= FIN_PROBE_MAX_BASE);
+    TEST_ASSERT_TRUE(pad_root_bytes(base, pl, path, sizeof(path)));
+    path[pl] = '/';
+    memset(path + pl + 1, 'k', 255);
+    size_t at = pl + 256, rest = 1023 - at;   /* rest >= 2 */
+    if (rest > 3) {
+        memcpy(path + at, "/t/", 3);
+        memset(path + at + 3, 'c', rest - 3);
+    } else {
+        path[at] = '/';
+        memset(path + at + 1, 'c', rest - 1);
+    }
     path[1023] = '\0';
-    for (char* p = path + strlen(scratch) + 1; (p = strchr(p, '/')); p++) {
+    TEST_ASSERT_EQ_I((int64_t)strlen(path), 1023);
+    for (char* p = path + bl + 1; (p = strchr(p, '/')); p++) {
         *p = '\0';
         int rc = mkdir(path, 0700);
+        if (rc == 0 && fin_probe_fake_errno) { rc = -1; errno = fin_probe_fake_errno; }
         if (rc < 0 && errno == ENAMETOOLONG) SKIP("mount rejects exact-fit directory");
-        TEST_ASSERT_EQ_I(rc, 0);
+        if (rc < 0) FAILF("mount probe: mkdir (%zu bytes): %s", strlen(path), strerror(errno));
         *p = '/';
     }
     int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
     if (fd < 0 && errno == ENAMETOOLONG) SKIP("mount rejects 1023-byte file creation");
-    TEST_ASSERT_TRUE(fd >= 0);
+    if (fd < 0) FAILF("mount probe: create: %s", strerror(errno));
     TEST_ASSERT_EQ_I(close(fd), 0);
     fd = open(path, O_RDONLY);
     if (fd < 0 && errno == ENAMETOOLONG) SKIP("mount rejects reopening a 1023-byte path");
-    TEST_ASSERT_TRUE(fd >= 0);
+    if (fd < 0) FAILF("mount probe: reopen: %s", strerror(errno));
     TEST_ASSERT_EQ_I(close(fd), 0);
-    TEST_ASSERT_EQ_I(unlink(path), 0);
     PASS();
+}
+static test_result_t fin_probe(const char* scratch) {
+    char base[1024];
+    if (strlen(scratch) + strlen(FIN_PROBE_DIR) > FIN_PROBE_MAX_BASE)
+        SKIP("TMPDIR too long for the mount probe");
+    TEST_PATHF(base, "%s" FIN_PROBE_DIR, scratch);
+    if (!mkdtemp(base)) FAILF("mount probe: mkdtemp under %s: %s", scratch, strerror(errno));
+    test_result_t tr = fin_probe_in(base);
+    int rm = ray_test_rm_rf(base);
+    if (tr.status != TEST_FAIL && (rm != 0 || access(base, F_OK) == 0))
+        FAILF("mount probe: cannot remove %s", base);
+    return tr;
 }
 
 static test_result_t test_parted_append_final_path(void) {
+    fin_refusals_before_probe = 0;
     TEST_ASSERT_EQ_I(parted_append_count("(do (.sys.exec \"rm -rf " FIN "\") "
                                          "(set K (as 'SYM (format \"%1\" (take \"1.\" 254)))) "
                                          "(count (as 'STR K)))"), 255);
     /* <root>/<K>/t is the root's length + 258; with /.current, + 267 */
     TEST_ASSERT_EQ_I(ray_test_mkdir_p(ray_test_tmp(FIN)), 0);
     char scratch[PATH_MAX];
-    TEST_ASSERT_TRUE(realpath(ray_test_tmp(FIN), scratch) != NULL);
-    if (strlen(scratch) + strlen("/probe") > 734) SKIP("TMPDIR too long for a 734-byte root");
-    test_result_t tr = fin_probe(scratch);
-    if (tr.status != TEST_PASS) return tr;
+    TEST_ASSERT_TRUE(fin_scratch(scratch, sizeof(scratch)));
 
-    /* FIN1, a new root.  757: <root>/<K>/t is 1015 bytes, /.current 1024 */
-    TEST_ASSERT_TRUE(fin_root(scratch, "1", 757, "A"));
-    tr = fin_refused("(.db.parted.append A 't K (table [v] (list [1 2 3])))", "partition 1.1.1");
+    /* FIN1, a new root.  757: <root>/<K>/t is 1015 bytes, /.current 1024.
+     * These refusals write nothing, so they run whether or not the mount
+     * supports the exact fits below. */
+    FIN_ROOT(scratch, "1", 757, "A");
+    test_result_t tr = fin_refused("(.db.parted.append A 't K (table [v] (list [1 2 3])))", "partition 1.1.1");
     if (tr.status != TEST_PASS) return tr;
     TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"[ ! -e % ]\" A))"), 0);
     /* an empty batch is measured as one with rows */
     tr = fin_refused("(.db.parted.append A 't K (table [v] (list (take [1] 0))))", "partition 1.1.1");
     if (tr.status != TEST_PASS) return tr;
     TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"[ ! -e % ]\" A))"), 0);
+    fin_refusals_before_probe = 2;
+    /* The exact fits from here on reopen 1023-byte paths: probe the mount */
+    tr = fin_probe(scratch);
+    if (tr.status != TEST_PASS) return tr;
     /* 756: an exact fit, published and read back */
-    TEST_ASSERT_TRUE(fin_root(scratch, "1", 756, "A"));
+    FIN_ROOT(scratch, "1", 756, "A");
     tr = fin_ok("(.db.parted.append A 't K (table [v] (list [1 2 3])))");
     if (tr.status != TEST_PASS) return tr;
     TEST_ASSERT_EQ_I(parted_append_count("(count (.db.parted.get A 't))"), 3);
@@ -2873,12 +2963,12 @@ static test_result_t test_parted_append_final_path(void) {
     TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get A 't) 'v))"), 6);
 
     /* the longest column decides: a 30-byte column's /<column> is 31 bytes */
-    TEST_ASSERT_TRUE(fin_root(scratch, "1c", 735, "C"));
+    FIN_ROOT(scratch, "1c", 735, "C");
     tr = fin_refused("(.db.parted.append C 't K (table (list (as 'SYM (take \"c\" 30))) (list [5])))",
                      "partition 1.1.1");
     if (tr.status != TEST_PASS) return tr;
     TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"[ ! -e % ]\" C))"), 0);
-    TEST_ASSERT_TRUE(fin_root(scratch, "1c", 734, "C"));
+    FIN_ROOT(scratch, "1c", 734, "C");
     tr = fin_ok("(.db.parted.append C 't K (table (list (as 'SYM (take \"c\" 30))) (list [5 6])))");
     if (tr.status != TEST_PASS) return tr;
     TEST_ASSERT_EQ_I(parted_append_count("(sum (get (.db.parted.get C 't) (as 'SYM (take \"c\" 30))))"), 11);
@@ -2887,7 +2977,7 @@ static test_result_t test_parted_append_final_path(void) {
      * column.  The rows' path fits at 735; u's empty copy in the new
      * partition does not (1024), at 734 it does */
     for (int i = 0; i < 2; i++) {
-        TEST_ASSERT_TRUE(fin_root(scratch, i ? "2b" : "2a", i ? 734 : 735, "E"));
+        FIN_ROOT(scratch, i ? "2b" : "2a", i ? 734 : 735, "E");
         tr = fin_ok("(.db.parted.append E 't '0.1 (table [v] (list [1])))");
         if (tr.status == TEST_PASS)
             tr = fin_ok("(.db.parted.append E 'u '0.1 (table (list (as 'SYM (take \"c\" 30))) (list [7])))");
@@ -2907,7 +2997,7 @@ static test_result_t test_parted_append_final_path(void) {
         }
     }
     /* an existing root, the rows' own path: 757 as in FIN1 */
-    TEST_ASSERT_TRUE(fin_root(scratch, "2c", 757, "F"));
+    FIN_ROOT(scratch, "2c", 757, "F");
     tr = fin_ok("(.db.parted.append F 't '0.1 (table [v] (list [1])))");
     if (tr.status != TEST_PASS) return tr;
     TEST_ASSERT_EQ_I(parted_append_count(FIN_SNAP("F")), 0);
@@ -2919,7 +3009,7 @@ static test_result_t test_parted_append_final_path(void) {
      * its empty copy goes to the earlier partition K, the longer one.  At
      * 756 <root>/<K>/u fits (1014) and <root>/<K>/tt does not (1015) */
     for (int i = 0; i < 2; i++) {
-        TEST_ASSERT_TRUE(fin_root(scratch, i ? "3b" : "3a", i ? 755 : 756, "G"));
+        FIN_ROOT(scratch, i ? "3b" : "3a", i ? 755 : 756, "G");
         tr = fin_ok("(.db.parted.append G 'u K (table [v] (list [1])))");
         if (tr.status == TEST_PASS) tr = fin_ok("(.db.parted.append G 'u '2.0 (table [v] (list [2])))");
         if (tr.status != TEST_PASS) return tr;
@@ -2945,9 +3035,8 @@ static test_result_t test_parted_append_final_path(void) {
 static test_result_t test_parted_append_late_cleanup(void) {
     TEST_ASSERT_EQ_I(ray_test_mkdir_p(ray_test_tmp(FIN)), 0);
     char scratch[PATH_MAX];
-    TEST_ASSERT_TRUE(realpath(ray_test_tmp(FIN), scratch) != NULL);
-    if (strlen(scratch) + 2 > 880) SKIP("TMPDIR too long for an 880-byte root");
-    TEST_ASSERT_TRUE(fin_root(scratch, "4", 880, "H"));
+    TEST_ASSERT_TRUE(fin_scratch(scratch, sizeof(scratch)));
+    FIN_ROOT(scratch, "4", 880, "H");
     test_result_t tr = fin_ok("(.db.parted.append H 't '0.1 (table (list (as 'SYM (take \"d\" 100))) (list [1 2])))");
     if (tr.status != TEST_PASS) return tr;
     for (int existing = 0; existing < 2; existing++) {
@@ -2965,6 +3054,200 @@ static test_result_t test_parted_append_late_cleanup(void) {
     }
     PASS();
 }
+
+/* Controls for the fixture helpers above, each in a fresh private scratch
+ * directory.  A scratch directory of a given length is laid out under it,
+ * so long-TMPDIR cases run whatever TMPDIR is. */
+static int fin_entries(const char* dir) {
+    DIR* d = opendir(dir);
+    if (!d) return -1;
+    int n = 0;
+    struct dirent* e;
+    while ((e = readdir(d)))
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) n++;
+    closedir(d);
+    return n;
+}
+/* a canonical directory of exactly `len` bytes under `priv`, or false */
+static bool fin_scratch_of(const char* priv, size_t len, char* out, size_t cap) {
+    char want[1024];
+    if (strlen(priv) + 2 > len || len >= sizeof(want)) return false;
+    if (!pad_root_bytes(priv, len, want, sizeof(want))) return false;
+    if (ray_test_mkdir_p(want) != 0) return false;
+    if (!realpath(want, out) || strlen(out) != len || len >= cap) return false;
+    return true;
+}
+static test_result_t fin_probe_with(const char* scratch, int fake) {
+    fin_probe_fake_errno = fake;
+    test_result_t tr = fin_probe(scratch);
+    fin_probe_fake_errno = 0;
+    return tr;
+}
+static test_result_t test_parted_append_probe_controls(void) {
+    char tmpl[PATH_MAX], priv[PATH_MAX], s[PATH_MAX], f[PATH_MAX];
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(ray_test_tmp("/tmp")), 0);
+    TEST_PATHF(tmpl, "%s/rf_pa_probe_XXXXXX", ray_test_tmp("/tmp"));
+    TEST_ASSERT_TRUE(mkdtemp(tmpl) != NULL);
+    TEST_ASSERT_TRUE(realpath(tmpl, priv) != NULL);
+    int ran = 0;
+    test_result_t tr;
+
+    /* audit case: a 730-byte scratch fits the deepest fixture root (734
+     * under "/1c"), so it fits the probe too: never "TMPDIR too long" */
+    if (fin_scratch_of(priv, 730, s, sizeof(s))) {
+        tr = fin_root(s, "1c", 734, "C");
+        TEST_ASSERT_EQ_I(tr.status, TEST_PASS);
+        tr = fin_probe(s);
+        TEST_ASSERT_TRUE(tr.status == TEST_PASS ||
+                         (tr.status == TEST_SKIP && strstr(tr.msg, "mount rejects")));
+        TEST_ASSERT_EQ_I(fin_entries(s), 0);   /* the probe's directory went */
+        ran++;
+    }
+    /* the longest scratch the probe still builds in, and one byte over:
+     * SKIP before anything is created; fixture roots that do not fit SKIP */
+    size_t top = FIN_PROBE_MAX_BASE - strlen(FIN_PROBE_DIR);
+    if (fin_scratch_of(priv, top, s, sizeof(s))) {
+        tr = fin_probe(s);
+        TEST_ASSERT_TRUE(tr.status == TEST_PASS ||
+                         (tr.status == TEST_SKIP && strstr(tr.msg, "mount rejects")));
+        TEST_ASSERT_EQ_I(fin_entries(s), 0);
+        ran++;
+    }
+    if (fin_scratch_of(priv, top + 1, s, sizeof(s))) {
+        tr = fin_probe(s);
+        TEST_ASSERT_EQ_I(tr.status, TEST_SKIP);
+        TEST_ASSERT_STR_EQ(tr.msg, "TMPDIR too long for the mount probe");
+        TEST_ASSERT_EQ_I(fin_entries(s), 0);
+        tr = fin_root(s, "1", 757, "Z");
+        TEST_ASSERT_EQ_I(tr.status, TEST_SKIP);
+        TEST_ASSERT_STR_EQ(tr.msg, "TMPDIR too long for a fixture root");
+        /* a short symlink to that directory: the probe measures it as
+         * written (fin_measured does so off macOS), so it builds and runs */
+        char ln[PATH_MAX];
+        TEST_PATHF(ln, "%s/L", priv);
+        TEST_ASSERT_EQ_I(symlink(s, ln), 0);
+        if (strlen(ln) + strlen(FIN_PROBE_DIR) <= FIN_PROBE_MAX_BASE) {
+            tr = fin_probe(ln);
+            TEST_ASSERT_TRUE(tr.status == TEST_PASS ||
+                             (tr.status == TEST_SKIP && strstr(tr.msg, "mount rejects")));
+            TEST_ASSERT_EQ_I(fin_entries(s), 0);
+            ran++;
+        }
+        TEST_ASSERT_EQ_I(unlink(ln), 0);
+        ran++;
+    }
+
+    /* unsupported vs an unexpected setup error, in the private scratch
+     * itself (".../file" is the longest name it takes) */
+    if (strlen(priv) + strlen("/file") + strlen(FIN_PROBE_DIR) <= FIN_PROBE_MAX_BASE) {
+        tr = fin_probe_with(priv, ENAMETOOLONG);
+        TEST_ASSERT_EQ_I(tr.status, TEST_SKIP);
+        TEST_ASSERT_STR_EQ(tr.msg, "mount rejects exact-fit directory");
+        tr = fin_probe_with(priv, EACCES);
+        TEST_ASSERT_EQ_I(tr.status, TEST_FAIL);
+        TEST_ASSERT_TRUE(tr.msg && strstr(tr.msg, "mount probe: mkdir"));
+        /* not a directory, or gone: a setup error, not a capability */
+        TEST_PATHF(f, "%s/file", priv);
+        FILE* fp = fopen(f, "w");
+        TEST_ASSERT_TRUE(fp != NULL);
+        TEST_ASSERT_EQ_I(fclose(fp), 0);
+        tr = fin_probe(f);
+        TEST_ASSERT_EQ_I(tr.status, TEST_FAIL);
+        TEST_ASSERT_TRUE(tr.msg && strstr(tr.msg, "mkdtemp"));
+        TEST_ASSERT_EQ_I(unlink(f), 0);
+        TEST_PATHF(f, "%s/gone", priv);
+        tr = fin_probe(f);
+        TEST_ASSERT_EQ_I(tr.status, TEST_FAIL);
+        TEST_ASSERT_TRUE(tr.msg && strstr(tr.msg, "mkdtemp"));
+        ran++;
+    }
+    /* every probe above removed its own directory, failed or not: only
+     * the padded scratch trees ("a..." components) remain */
+    DIR* d = opendir(priv);
+    TEST_ASSERT_TRUE(d != NULL);
+    struct dirent* e;
+    bool stray = false;
+    while ((e = readdir(d)))
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..") && e->d_name[0] != 'a') stray = true;
+    closedir(d);
+    TEST_ASSERT_FALSE(stray);
+
+    /* final_path's first over-limit and empty-batch refusals run, and
+     * pass, before its probe, whatever the probe says; unsupported (SKIP)
+     * and an unexpected error (FAIL) are told apart.  Needs final_path's
+     * own scratch to take its first (757-byte) root. */
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(ray_test_tmp(FIN)), 0);
+    TEST_ASSERT_TRUE(fin_scratch(s, sizeof(s)));
+    if (strlen(s) + 2 <= 757) {
+        fin_probe_fake_errno = ENAMETOOLONG;
+        tr = test_parted_append_final_path();
+        fin_probe_fake_errno = 0;
+        TEST_ASSERT_EQ_I(fin_refusals_before_probe, 2);
+        TEST_ASSERT_EQ_I(tr.status, TEST_SKIP);
+        TEST_ASSERT_STR_EQ(tr.msg, "mount rejects exact-fit directory");
+        fin_probe_fake_errno = EACCES;
+        tr = test_parted_append_final_path();
+        fin_probe_fake_errno = 0;
+        TEST_ASSERT_EQ_I(fin_refusals_before_probe, 2);
+        TEST_ASSERT_EQ_I(tr.status, TEST_FAIL);
+        TEST_ASSERT_TRUE(tr.msg && strstr(tr.msg, "mount probe: mkdir"));
+        ran++;
+    }
+
+    /* fin_component's setup: a writer length refusal under a long root is
+     * an unsupported length (SKIP); the same refusal under a root too
+     * short for it, or any other error, is FAIL */
+    TEST_PATHF(f, "%s/ctl", s);
+    if (strlen(f) + 2 <= 900) {
+        tr = fin_root(f, "r", 900, "CTL");   /* set directly: no /tmp rewrite */
+        TEST_ASSERT_EQ_I(tr.status, TEST_PASS);
+        const char* q = "(.db.parted.append CTL (as 'SYM (take \"t\" 200)) 1 (table [v] (list [1])))";
+        tr = fin_setup(q, 900);
+        TEST_ASSERT_EQ_I(tr.status, TEST_SKIP);
+        TEST_ASSERT_STR_EQ(tr.msg, "TMPDIR too long for the component fixture");
+        tr = fin_setup(q, 100);
+        TEST_ASSERT_EQ_I(tr.status, TEST_FAIL);
+        TEST_ASSERT_TRUE(tr.msg && strstr(tr.msg, "longer than 1023 bytes"));
+        ran++;
+    }
+    tr = fin_setup("(.db.parted.append 42 't 1 (table [v] (list [1])))", 900);
+    TEST_ASSERT_EQ_I(tr.status, TEST_FAIL);
+    TEST_ASSERT_TRUE(tr.msg && strstr(tr.msg, "component setup failed"));
+
+    TEST_ASSERT_EQ_I(ray_test_rm_rf(priv), 0);
+    if (ran < 7) SKIP("TMPDIR too long for some probe controls");
+    PASS();
+}
+
+/* A component fixture's setup append, which must succeed.  Its paths run
+ * past each 255-byte name, so a long TMPDIR can push them over 1023 bytes:
+ * the writer then refuses them for length (a domain refusal of the staged
+ * or the final path, or the splayed writer's own, which
+ * ray_splay_path_over reports).  That is SKIP, an unsupported length, but
+ * only under a root long enough for it (two 255-byte names short of the
+ * limit); any other error, or a length refusal under a short root, is
+ * FAIL. */
+static test_result_t fin_setup(const char* q, size_t root_len) {
+    int which;
+    int64_t over;
+    (void)ray_splay_path_over(&which, &over);   /* clear a stale note */
+    ray_t* r = append_eval(q);
+    if (r && !RAY_IS_ERR(r)) { ray_release(r); PASS(); }
+    if (!r) FAIL("component setup: no result");
+    bool spl = ray_splay_path_over(&which, &over);
+    char code[32], msg[256];
+    snprintf(code, sizeof(code), "%s", ray_err_code(r));
+    snprintf(msg, sizeof(msg), "%s", ray_err_msg(r) ? ray_err_msg(r) : "");
+    ray_error_free(r);
+    bool refused = !strcmp(code, "domain") && strstr(msg, "longer than 1023 bytes");
+    if ((spl || refused) && root_len > 1023 - 2 * 255)
+        SKIP("TMPDIR too long for the component fixture");
+    FAILF("component setup failed (%s): %s", code, msg);
+}
+#define FIN_SETUP(q) do {                                              \
+    test_result_t _fs = fin_setup((q), strlen(ray_test_tmp(FIN)) + 2); \
+    if (_fs.status != TEST_PASS) return _fs;                           \
+} while (0)
 
 static test_result_t fin_component(bool grow) {
     TEST_ASSERT_EQ_I(ray_test_mkdir_p(ray_test_tmp(FIN)), 0);
@@ -2985,10 +3268,10 @@ static test_result_t fin_component(bool grow) {
             ray_error_free(first);
             TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"test ! -e %\" J))"), 0);
         }
-        TEST_ASSERT_EQ_I(parted_append_count("(do (.db.parted.append J 't 1 (table (list N) (list [1 2]))) 0)"), 0);
+        FIN_SETUP("(do (.db.parted.append J 't 1 (table (list N) (list [1 2]))) 0)");
         if (grow) {
-            TEST_ASSERT_EQ_I(parted_append_count("(do (.db.parted.append J 't 1 (table (list N) (list [3]))) 0)"), 0);
-            TEST_ASSERT_EQ_I(parted_append_count("(do (.db.parted.append J 'u 1 (table (list L) (list [4 5]))) 0)"), 0);
+            FIN_SETUP("(do (.db.parted.append J 't 1 (table (list N) (list [3]))) 0)");
+            FIN_SETUP("(do (.db.parted.append J 'u 1 (table (list L) (list [4 5]))) 0)");
         }
         if (grow && utf)
             TEST_ASSERT_EQ_I(parted_append_count("(.sys.exec (format \"mkdir %/1/u/.generations\" J))"), 0);
@@ -3015,9 +3298,9 @@ static test_result_t fin_component(bool grow) {
     if (!grow) {
         /* Inspect the physical partition. A parted read of the values
          * alone cannot establish that the .link sidecar survived. */
-        TEST_ASSERT_EQ_I(parted_append_count("(do (set custs (table [v] (list [7 8]))) "
-            "(set K (as 'SYM (take \"k\" 246))) (set V (.col.link 'custs [0 1])) "
-            "(.db.parted.append J 'l 1 (table (list K) (list V))) 0)"), 0);
+        FIN_SETUP("(do (set custs (table [v] (list [7 8]))) "
+                  "(set K (as 'SYM (take \"k\" 246))) (set V (.col.link 'custs [0 1])) "
+                  "(.db.parted.append J 'l 1 (table (list K) (list V))) 0)");
         TEST_ASSERT_EQ_I(parted_append_count(FIN_SNAP("J")), 0);
         ray_t* r = append_eval("(.db.parted.append J 'm 1 (table (list (as 'SYM (take \"k\" 247))) (list V)))");
         TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
@@ -3031,9 +3314,9 @@ static test_result_t fin_component(bool grow) {
     if (grow && !ray_test_equiv_pass()) {
         /* At 243 bytes an inline string with indexing off needs only
          * .col. A pooled value or a dictionary needs another file. */
-        TEST_ASSERT_EQ_I(parted_append_count("(do (set B (table (list N) (list (as 'STR [\"a\" \"b\"])))) "
-                                             "(.db.parted.append J 's 1 B {index: false}) "
-                                             "(.db.parted.append J 's 1 B {index: false}) 0)"), 0);
+        FIN_SETUP("(do (set B (table (list N) (list (as 'STR [\"a\" \"b\"])))) "
+                  "(.db.parted.append J 's 1 B {index: false}) "
+                  "(.db.parted.append J 's 1 B {index: false}) 0)");
         TEST_ASSERT_EQ_I(parted_append_count(FIN_SNAP("J")), 0);
         const char* queries[] = {
             "(.db.parted.append J 's 1 B)",
@@ -10717,6 +11000,7 @@ const test_entry_t store_entries[] = {
     { "store/parted_append_stage_component", test_parted_append_stage_component, append_setup, parted_append_teardown },
     { "store/parted_append_late_cleanup", test_parted_append_late_cleanup, append_setup, parted_append_teardown },
     { "store/parted_append_final_path",     test_parted_append_final_path,     append_setup, parted_append_teardown },
+    { "store/parted_append_probe_controls", test_parted_append_probe_controls, append_setup, parted_append_teardown },
     { "store/parted_append_case_alias",     test_parted_append_case_alias,     append_setup, parted_append_teardown },
     { "store/parted_append_lock_churn",     test_parted_append_lock_churn,     append_setup, parted_append_teardown },
     { "store/parted_append_placed_rollback", test_parted_append_placed_rollback, append_setup, parted_append_teardown },
