@@ -5502,13 +5502,15 @@ static bool cd_step_faults_ok(cd_step_t s, long max, long* faults, long* excused
  * where: keeping 2,000 of 400,000 rows stays on the slices.  Without the
  * where: the gate decides over all the rows (the kernel at 4 workers when
  * the heap has room).  The min beside it keeps the count distinct off the
- * grouping itself, on the per-group route.  Each of the 4 groups holds 250
+ * grouping itself, on the per-group route, and an F32 value, which the
+ * bounded kernel does not read, keeps it off the group map
+ * (cd_scatter_by_map), on the row map.  Each of the 4 groups holds 250
  * distinct values either way: v = i mod 1000 over the rows i = g mod 4. */
 static test_result_t test_cd_few_groups_kept_rows(void) {
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
     ray_t* init = ray_eval_str(
-        "(set cdk (table [g v w u] (list (% (til 400000) 4) (% (til 400000) 1000) (til 400000)"
+        "(set cdk (table [g v w u] (list (% (til 400000) 4) (as 'F32 (% (til 400000) 1000)) (til 400000)"
         " (as 'SYM (as 'STR (% (til 400000) 977))))))");
     TEST_ASSERT_NOT_NULL(init); TEST_ASSERT_FALSE(RAY_IS_ERR(init)); ray_release(init);
     static const struct { const char* q; int64_t rows; } cases[] = {
@@ -6346,8 +6348,10 @@ static int cdb_ticks(const char* msg) {
 /* A selective where: over a composite key counted by the bounded kernel
  * keeps a row map of the kept rows only (one id for each, not one for every
  * row of the table), whatever the selection holds: whole segments, mixed
- * ones, none.  The counts equal a group by [k s v] counted beforehand, at a
- * watermark a few MB above what is committed. */
+ * ones, none — under 65536 kept rows; from there the kernel reads each
+ * row's group from the dense map of [k s] (cd_scatter_by_map) and no row
+ * map is built.  The counts equal a group by [k s v] counted beforehand, at
+ * a watermark a few MB above what is committed. */
 static test_result_t test_cd_bounded_filtered(void) {
     ray_t* setup = ray_eval_str(
         "(do (set i (til 300000))"
@@ -6356,10 +6360,11 @@ static test_result_t test_cd_bounded_filtered(void) {
     TEST_ASSERT_TRUE(setup && !RAY_IS_ERR(setup)); ray_release(setup);
     static const char* wh[] = {
         "(== (% (* i 13) 11) 3)",            /* mixed segments */
-        "(< i 100000)",                      /* whole segments and a mixed one */
+        "(< i 100000)",                      /* whole segments and a mixed one: the group map */
         "(> i 290000)",                      /* none in most segments */
         "(== (% i 9973) 5)",                 /* a few rows */
     };
+    static const bool by_map[] = { false, true, false, false };
     for (size_t w = 0; w < sizeof(wh) / sizeof(wh[0]); w++) {
         char qs[512], os[512];
         snprintf(qs, sizeof(qs),
@@ -6374,12 +6379,14 @@ static test_result_t test_cd_bounded_filtered(void) {
         g_ray_profile.active = true;
         ray_t* got = ray_eval_str(qs);
         int maps = cdb_ticks("count-distinct: row map over the kept rows");
+        int dense = cdb_ticks("count-distinct: dense group map");
         int rounds = cdb_rounds();
         g_ray_profile.active = false;
         g_ray_profile.n = 0;
         ray_heap_set_anon_watermark(watermark);
         TEST_ASSERT_FMT(got && !RAY_IS_ERR(got) && got->type == RAY_I64, "query %zu", w);
-        TEST_ASSERT_FMT(maps == 1 && rounds >= 1, "query %zu: %d kept-row maps, %d rounds", w, maps, rounds);
+        TEST_ASSERT_FMT(maps == (by_map[w] ? 0 : 1) && dense == (by_map[w] ? 1 : 0) && rounds >= 1,
+                        "query %zu: %d kept-row maps, %d dense group maps, %d rounds", w, maps, dense, rounds);
         TEST_ASSERT_EQ_I(got->len, want->len);
         for (int64_t g = 0; g < got->len; g++)
             TEST_ASSERT_FMT(((int64_t*)ray_data(got))[g] == ((int64_t*)ray_data(want))[g],
