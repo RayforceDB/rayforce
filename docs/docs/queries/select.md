@@ -103,10 +103,11 @@ then `0` and `(count my)` is still `1`. The name may also sit inside
 arithmetic on that value, as in `(count (+ my 0))`. The binding follows that
 arithmetic through nested levels for as long as the thread's stack has room
 for the walk. As a tested example, `my` under 64 levels of `(+ _ 0)` reads the
-sum, never the global, on a release build with an 8 MB stack and with a
-512 KB one. This is not a promise of any depth: when the stack runs short, the
-query raises `limit` ("expression nested too deep for this thread's stack")
-instead of reading the global of that name.
+sum, never the global; that depth is an example, not a threshold. When the
+stack runs out during the binding walk, the query raises `limit` ("expression
+nested too deep for this thread's stack") instead of reading the global of
+that name. This does not guarantee that arbitrary nesting depths will parse or
+bind.
 
 This rule is limited to scalar-valued aggregates; the tested ones are
 `sum`, `count`, `min` and `avg` of a numeric column.
