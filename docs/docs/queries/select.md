@@ -100,9 +100,13 @@ earlier output that is itself an aggregate giving one scalar value, such as
 With `my: (sum v)`, `(count my)` is `1` and `(first my)` is the sum. That is
 also the case when `where:` keeps no rows or the source is empty: the sum is
 then `0` and `(count my)` is still `1`. The name may also sit inside
-arithmetic on that value, as in `(count (+ my 0))`, however deeply that
-arithmetic is nested: `my` under 64 levels of `(+ _ 0)` still reads the
-sum, never the global.
+arithmetic on that value, as in `(count (+ my 0))`. The binding follows that
+arithmetic through nested levels for as long as the thread's stack has room
+for the walk. As a tested example, `my` under 64 levels of `(+ _ 0)` reads the
+sum, never the global, on a release build with an 8 MB stack and with a
+512 KB one. This is not a promise of any depth: when the stack runs short, the
+query raises `limit` ("expression nested too deep for this thread's stack")
+instead of reading the global of that name.
 
 This rule is limited to scalar-valued aggregates; the tested ones are
 `sum`, `count`, `min` and `avg` of a numeric column.
