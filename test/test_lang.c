@@ -11825,6 +11825,104 @@ static test_result_t test_query_time_pool(void) {
     PASS();
 }
 
+/* The milliseconds and the limit a limit error names: true when its
+ * message reads "query time N ms exceeds --query-time L ms". */
+static bool qt_limit_msg(ray_t* err, long long* ms, long long* lim) {
+    if (!err || !RAY_IS_ERR(err) || strcmp(ray_err_code(err), "limit") != 0) return false;
+    const char* m = ray_err_msg(err);
+    const char* p = m ? strstr(m, "query time ") : NULL;
+    return p && sscanf(p, "query time %lld ms exceeds --query-time %lld ms", ms, lim) == 2;
+}
+
+/* A nested request returns the outer one to its own clock: its start, its
+ * absolute deadline, the time it had run when found past, and a first
+ * interpreter checkpoint back that reads the clock (the sparse ones read
+ * it every QT_SPARSE-th visit only).  The outer request runs 20 ms past a
+ * 1 ms limit before the inner one begins; the inner one runs interpreter
+ * checkpoints under a budget of its own, or none (journaled).  Back in the
+ * outer request, its first evaluation is cancelled, and its limit error
+ * names at least the 20 ms it ran before the inner request and its own
+ * limit.  Both with the outer deadline found past before the inner request
+ * began, and not yet looked at. */
+static test_result_t test_query_time_nested_outer_clock(void) {
+    for (int found = 0; found < 2; found++) {
+        for (int inner_limited = 0; inner_limited < 2; inner_limited++) {
+            ray_query_time_set_limit(1);
+            ray_query_time_save_t outer, inner;
+            ray_query_time_begin(&outer, true);
+            qt_spin_ms(20);
+            if (found) TEST_ASSERT_TRUE(ray_query_time_expired());
+            ray_query_time_set_limit(60000);
+            ray_query_time_begin(&inner, inner_limited);
+            for (int i = 0; i < 3; i++) {
+                ray_t* v = ray_eval_str("(+ 1 2)");
+                TEST_ASSERT_FMT(v && !RAY_IS_ERR(v) && v->i64 == 3,
+                                "the inner request was stopped (found %d, limited %d)",
+                                found, inner_limited);
+                ray_release(v);
+            }
+            ray_t* ir = ray_query_time_end(&inner, qt_ok());
+            TEST_ASSERT_FMT(ir && !RAY_IS_ERR(ir), "the inner request was refused");
+            ray_release(ir);
+            /* the first interpreter checkpoint back stops the outer request */
+            ray_t* c = ray_eval_str("(+ 1 2)");
+            TEST_ASSERT_FMT(c && RAY_IS_ERR(c),
+                            "the outer request evaluated past its deadline (found %d, limited %d)",
+                            found, inner_limited);
+            TEST_ASSERT_STR_EQ(ray_err_code(c), "cancel");
+            ray_t* r = ray_query_time_end(&outer, c);
+            long long ms = -1, lim = -1;
+            TEST_ASSERT_FMT(qt_limit_msg(r, &ms, &lim), "no limit error from the outer request");
+            ray_error_free(r);
+            TEST_ASSERT_FMT(lim == 1, "the outer request reports limit %lld, not its own 1", lim);
+            TEST_ASSERT_FMT(ms >= 20,
+                            "the outer request reports %lld ms run, under the 20 ms it ran "
+                            "before the inner one (found %d, limited %d)",
+                            ms, found, inner_limited);
+            TEST_ASSERT_FALSE(ray_interrupted());
+        }
+    }
+    ray_query_time_set_limit(0);
+    PASS();
+}
+
+/* The request after one stopped at its limit starts clean: its first
+ * interpreter checkpoint reads the clock, and its limit error names its
+ * own limit and its own time run, not the 30 ms the stopped one ran. */
+static test_result_t test_query_time_next_after_limit(void) {
+    ray_query_time_set_limit(1);
+    ray_query_time_save_t s;
+    ray_query_time_begin(&s, true);
+    qt_spin_ms(30);
+    ray_t* c = ray_eval_str("(+ 1 2)");
+    TEST_ASSERT_FMT(c && RAY_IS_ERR(c), "evaluated past the deadline");
+    ray_t* r = ray_query_time_end(&s, c);
+    long long ms = -1, lim = -1;
+    TEST_ASSERT_FMT(qt_limit_msg(r, &ms, &lim), "no limit error from the first request");
+    ray_error_free(r);
+    TEST_ASSERT_FMT(ms >= 30 && lim == 1, "first request: %lld ms, limit %lld", ms, lim);
+
+    ray_query_time_set_limit(2);
+    int64_t t0 = ray_time_now_ns();
+    ray_query_time_begin(&s, true);
+    qt_spin_ms(4);
+    c = ray_eval_str("(+ 1 2)");
+    TEST_ASSERT_FMT(c && RAY_IS_ERR(c), "the next request's first checkpoint skipped the clock");
+    TEST_ASSERT_STR_EQ(ray_err_code(c), "cancel");
+    r = ray_query_time_end(&s, c);
+    int64_t ran_ms = (ray_time_now_ns() - t0) / 1000000;
+    ms = lim = -1;
+    TEST_ASSERT_FMT(qt_limit_msg(r, &ms, &lim), "no limit error from the next request");
+    ray_error_free(r);
+    TEST_ASSERT_FMT(lim == 2, "the next request reports limit %lld, not its own 2", lim);
+    TEST_ASSERT_FMT(ms >= 4 && ms <= ran_ms,
+                    "the next request reports %lld ms run; it ran %lld ms (4 ms or more)",
+                    ms, (long long)ran_ms);
+    TEST_ASSERT_FALSE(ray_interrupted());
+    ray_query_time_set_limit(0);
+    PASS();
+}
+
 /* --- NFO get/set --- */
 static test_result_t test_eval_nfo_getset(void) {
     ray_t* old_nfo = ray_eval_get_nfo();
@@ -20040,6 +20138,8 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/query_time_with_cancels", test_query_time_with_cancels, lang_setup, qt_teardown },
     { "lang/eval/query_time_huge_limit", test_query_time_huge_limit, lang_setup, qt_teardown },
     { "lang/eval/query_time_pool", test_query_time_pool, lang_setup, qt_teardown },
+    { "lang/eval/query_time_nested_outer_clock", test_query_time_nested_outer_clock, lang_setup, qt_teardown },
+    { "lang/eval/query_time_next_after_limit", test_query_time_next_after_limit, lang_setup, qt_teardown },
     { "lang/eval/nfo_getset", test_eval_nfo_getset, lang_setup, lang_teardown },
     { "lang/eval/restricted_set_get", test_eval_restricted_set_get, lang_setup, lang_teardown },
     { "lang/eval/try_handler_error", test_eval_try_handler_error, lang_setup, lang_teardown },
