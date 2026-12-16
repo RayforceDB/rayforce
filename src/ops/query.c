@@ -45780,10 +45780,12 @@ static bool split_flat_type(int t) {
 /* Does `e`, an aggregate's argument, read what is known to hold more than
  * atoms: a column of no flat type (a list column l), a global list, a list
  * written in place, or an earlier aggregate output known to be more than
- * one value?  What is not known is not: as before, such an argument is read
- * as atoms. */
+ * one value?  A NULL argument, or one nested past the depth bound, is not
+ * known to be atoms and answers true, so the aggregate reading it is not
+ * taken as one value (split_agg_one_value); the other leaves are as before. */
 static bool split_arg_many(ray_t* e, ray_t* keys, ray_t* vals, int64_t before, ray_t* tbl, int depth) {
-    if (!e || depth > 32) return false;
+    if (!e) return true;                 /* not known to be atoms */
+    if (depth > 32) return true;         /* past the bound: not known to be atoms */
     if (e->type == -RAY_SYM) {
         if ((e->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(e->i64)) return false;
         ray_col_meta_t m;
