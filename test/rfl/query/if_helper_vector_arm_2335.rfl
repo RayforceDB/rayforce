@@ -118,6 +118,20 @@
 ;; its effect runs at most as often as in the direct call.  Keyless, with
 ;; or without where:, the value is not asserted here: it is not yet the
 ;; direct call's [2 3], which is tracked apart from this case.
+;;
+;; KNOWN LIMITATION, same at d33569a11 (the base of #2956), not fixed here:
+;; for ve and vb below, the keyless select gives [0 0 0 0] unfiltered and
+;; [0 0] under where: with 0 effects, where the direct call on the kept
+;; columns gives [2 3] with 1 effect.  The planner keeps a helper whose
+;; shape it cannot read per row (helper_result_one_value, g_hr_unsure): a
+;; (do ...) arm is not classified by its text, so there is no whole-column
+;; route.  Making it one needs a shape rule for effectful forms and a route
+;; that does not fall back per row after effects: planner widening, so the
+;; cases below keep only their <= 1 bound.  Likewise, when a non-vector arm
+;; wins under the direct call but the effectful arm is reached per row, the
+;; effect repeats: (if (> (sum i) 5) 0 (> (sum i) 1) (+ [1 2] (do ...)) 9)
+;; unfiltered over i = 3 1 4 1 gives 2 effects, the rows of 3 and 4, where
+;; the direct call on the columns gives 0 effects.  Not asserted either way.
 (set n 0)
 (set ve (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] (do (set n (+ n 1)) 1)) 0)))
 (set _r (select {r: (ve i s) from: T}))
@@ -139,6 +153,33 @@ n -- 1
 (set n 0)
 (set _r (select {r: (vb i s) from: T where: (> i 1)}))
 (<= n 1) -- true
+
+;; helper-local shadow control: + is bound in the helper's own frame to a
+;; lambda with an effect, so the arm's + is that lambda, not the builtin
+;; (if_twin_vec_form must not read it as the vector form).  The direct call
+;; and the select, unfiltered and under where:, give [2 3] with one effect
+(set vsc (fn [i s] ((fn [+] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] 1) 0)) (fn [x y] (do (set n (+ n 1)) (+ x y))))))
+(set n 0)
+(vsc [3 1 4 1] ['p 'q 'p 'q]) -- [2 3]
+n -- 1
+(set n 0)
+(at (select {r: (vsc i s) from: T}) 'r) -- [2 3]
+n -- 1
+(set n 0)
+(at (select {r: (vsc i s) from: T where: (> i 1)}) 'r) -- [2 3]
+n -- 1
+
+;; negative control: a non-vector arm wins for the kept rows, and the
+;; effectful vector arm is not reached in them: no effect, direct or select,
+;; under where:.  Unfiltered, the rows that reach that arm are not asserted
+;; here (see the limitation above)
+(set vz (fn [i s] (if (> (sum i) 1) 0 (+ [1 2] (do (set n (+ n 1)) 1)))))
+(set n 0)
+(vz [3 4] ['p 'p]) -- 0
+n -- 0
+(set n 0)
+(set _r (select {r: (vz i s) from: T where: (> i 2)}))
+n -- 0
 
 ;; by: s, each group's call is the direct call on that group's rows: the
 ;; same value, and the effect once, in the group that takes the arm
