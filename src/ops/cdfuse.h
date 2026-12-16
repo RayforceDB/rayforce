@@ -104,11 +104,13 @@ ray_t* ray_cd_bounded(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
  * from its own key columns to the n_groups result groups): called by the
  * kernel's tasks, concurrently, once per vector of rows, it writes to
  * out[j] the group of row r0 + (idx ? idx[j] : j) for j < n, or -1 when the
- * row is in no group.  No row map is built.  `sel`, `val_col`, `nrows` and
- * the result are ray_cd_bounded's. */
+ * row is in no group.  No row map is built.  `keys` are the nkeys flat
+ * columns the map reads, asked for ahead of the scan as the value column
+ * is.  `sel`, `val_col`, `nrows` and the result are ray_cd_bounded's. */
 typedef void (*ray_cd_gid_fn)(const void* ctx, int64_t r0, const uint16_t* idx,
                               int64_t n, int64_t* out);
 ray_t* ray_cd_bounded_gid(ray_t* tbl, ray_cd_gid_fn gid_fn, const void* gid_ctx,
+                          ray_t* const* keys, int nkeys,
                           int64_t n_groups, ray_t* val_col, ray_t* sel, int64_t nrows);
 
 /* The count of distinct values of val_col's first nrows rows, in bounded

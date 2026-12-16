@@ -1129,6 +1129,8 @@ typedef struct {
     const int64_t*  row_gid;
     ray_cd_gid_fn   gid_fn;     /* the caller's row -> group map (no key column) */
     const void*     gid_ctx;
+    cdb_col_t*      gkeys;      /* [ngkeys] the columns gid_fn reads, asked for ahead */
+    int             ngkeys;
     const int64_t*  kkeys;      /* key -> group + 1 */
     const uint32_t* ktag;
     uint64_t        kmask;
@@ -1313,6 +1315,24 @@ static int cdb_col_open(cdb_col_t* c, ray_t* col, ray_t* tbl, bool is_val, ray_t
     return 1;
 }
 
+/* A flat column the caller's group map reads, one segment, for the
+ * read-ahead only (cdb_want): any fixed-width cells, STR descriptors too.
+ * False when memory ran out. */
+static bool cdb_col_flat(cdb_col_t* c, ray_t* col) {
+    memset(c, 0, sizeof(*c));
+    c->seg = (cdb_seg_t*)ray_calloc_raw(sizeof(cdb_seg_t));
+    if (!c->seg) return false;
+    c->nseg = 1;
+    c->seg[0].data = col->len > 0 ? ray_data(col) : NULL;
+    c->seg[0].n = col->len;
+    c->seg[0].type = col->type;
+    c->seg[0].attrs = col->attrs;
+    c->seg[0].esz = ray_sym_elem_size(col->type, col->attrs);
+    c->seg[0].cold = c->seg[0].data && ray_col_cold(col);
+    c->rows = col->len;
+    return true;
+}
+
 bool ray_cd_bounded_col_ok(ray_t* col, bool is_val) {
     if (!col || RAY_IS_ERR(col)) return false;
     if (col->type == RAY_ENCCOL) {   /* from metadata: a single-file encoded column */
@@ -1415,6 +1435,7 @@ static void cdb_want(const cdb_col_t* c, int64_t r0, int64_t r1) {
 static void cdb_want_rows(const cdb_ctx_t* c, int64_t r0, int64_t r1) {
     if (!c->sel_flg) {
         if (!c->row_gid && !c->one_group && !c->gid_fn) cdb_want(&c->key, r0, r1);
+        for (int k = 0; k < c->ngkeys; k++) cdb_want(&c->gkeys[k], r0, r1);
         cdb_want(&c->val, r0, r1);
         return;
     }
@@ -1427,6 +1448,7 @@ static void cdb_want_rows(const cdb_ctx_t* c, int64_t r0, int64_t r1) {
             int64_t a = run * RAY_MORSEL_ELEMS > r0 ? run * RAY_MORSEL_ELEMS : r0;
             int64_t b = m * RAY_MORSEL_ELEMS < r1 ? m * RAY_MORSEL_ELEMS : r1;
             if (!c->row_gid && !c->one_group && !c->gid_fn) cdb_want(&c->key, a, b);
+            for (int k = 0; k < c->ngkeys; k++) cdb_want(&c->gkeys[k], a, b);
             cdb_want(&c->val, a, b);
         }
     }
@@ -1868,21 +1890,23 @@ static uint64_t cdb_want_pairs(const cdb_set_t* s, int64_t expect) {
 /* ray_cd_bounded's body; one_group: no key, every row is group 0 of 1. */
 static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
                         const int64_t* row_gid, ray_cd_gid_fn gid_fn, const void* gid_ctx,
+                        ray_t* const* keys, int nkeys,
                         int64_t n_groups, ray_t* val_col, ray_t* sel, int64_t nrows, bool one_group);
 
 ray_t* ray_cd_bounded(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
                       const int64_t* row_gid, int64_t n_groups,
                       ray_t* val_col, ray_t* sel, int64_t nrows) {
-    return cdb_bounded_run(tbl, key_col, grp_keys, row_gid, NULL, NULL, n_groups, val_col, sel, nrows, false);
+    return cdb_bounded_run(tbl, key_col, grp_keys, row_gid, NULL, NULL, NULL, 0, n_groups, val_col, sel, nrows, false);
 }
 
 ray_t* ray_cd_bounded_gid(ray_t* tbl, ray_cd_gid_fn gid_fn, const void* gid_ctx,
+                          ray_t* const* keys, int nkeys,
                           int64_t n_groups, ray_t* val_col, ray_t* sel, int64_t nrows) {
-    return cdb_bounded_run(tbl, NULL, NULL, NULL, gid_fn, gid_ctx, n_groups, val_col, sel, nrows, false);
+    return cdb_bounded_run(tbl, NULL, NULL, NULL, gid_fn, gid_ctx, keys, nkeys, n_groups, val_col, sel, nrows, false);
 }
 
 ray_t* ray_cd_bounded_all(ray_t* val_col, int64_t nrows) {
-    ray_t* r = cdb_bounded_run(NULL, NULL, NULL, NULL, NULL, NULL, 1, val_col, NULL, nrows, true);
+    ray_t* r = cdb_bounded_run(NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 1, val_col, NULL, nrows, true);
     if (!r || RAY_IS_ERR(r)) return r;
     int64_t cnt = r->len > 0 ? ((const int64_t*)ray_data(r))[0] : 0;
     ray_release(r);
@@ -1891,6 +1915,7 @@ ray_t* ray_cd_bounded_all(ray_t* val_col, int64_t nrows) {
 
 static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
                         const int64_t* row_gid, ray_cd_gid_fn gid_fn, const void* gid_ctx,
+                        ray_t* const* keys, int nkeys,
                         int64_t n_groups, ray_t* val_col, ray_t* sel, int64_t nrows, bool one_group) {
     if (n_groups < 0 || nrows < 0) return NULL;
     if (n_groups >= (int64_t)UINT32_MAX - 1) return NULL;
@@ -2037,6 +2062,13 @@ static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
         c.kkeys = kk;
         c.ktag = kt;
         c.kmask = kmask;
+    }
+
+    if (nkeys > 0) {   /* the map's key columns, for the read-ahead */
+        c.gkeys = (cdb_col_t*)ray_calloc_raw((size_t)nkeys * sizeof(cdb_col_t));
+        if (!c.gkeys) { err = ray_error("oom", NULL); goto done; }
+        for (; c.ngkeys < nkeys; c.ngkeys++)
+            if (!cdb_col_flat(&c.gkeys[c.ngkeys], keys[c.ngkeys])) { err = ray_error("oom", NULL); goto done; }
     }
 
     int64_t overhead = (int64_t)chunk_rows * (int64_t)sizeof(cdb_rec_t) +
@@ -2202,6 +2234,8 @@ done:
     ray_free_raw(khdr);
     cdb_col_close(&c.key);
     cdb_col_close(&c.val);
+    for (int k = 0; k < c.ngkeys; k++) cdb_col_close(&c.gkeys[k]);
+    ray_free_raw(c.gkeys);
     if (err) { ray_release(out); return err; }
     return out;
 }

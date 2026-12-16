@@ -30430,7 +30430,7 @@ static bool cdg_dense_build(cdg_map_t* map, const rgid_mk_t* m, int64_t n_groups
     if (limit < 4096) limit = 4096;
     for (int k = 0; k < nk; k++) {
         int rd = cdg_dense_read(m->ktype[k], m->kattr[k]);
-        if (rd < 0 || cdg_dense_read(m->grp[k]->type, m->grp[k]->attrs) < 0) return false;
+        if (rd < 0) return false;
         const void* gd = ray_data(m->grp[k]);
         int64_t lo = INT64_MAX, hi = INT64_MIN;
         for (int64_t gi = 0; gi < n_groups; gi++) {
@@ -30484,20 +30484,32 @@ static bool cd_map_scatter_ok(ray_t** nonagg_exprs, int64_t n_nonaggs, ray_t* tb
 }
 
 /* Count every non-agg (cd_map_scatter_ok) per group of `result` without a
- * row map: the columns appended to *result, true; false when the map does
- * not serve the keys (a single STR key: the caller's routes take it) with
- * nothing changed; an error in *err. */
+ * row map: the columns appended to *result, true; false when the keys or a
+ * value are not served (a single STR key, a type the maps or the kernel do
+ * not read: the caller's routes take them) with nothing changed; an error
+ * in *err. */
 static bool cd_scatter_by_map(ray_t* tbl, ray_t** result, const int64_t* ids, int nk,
                               ray_t** nonagg_exprs, int64_t* nonagg_names, int64_t n_nonaggs,
                               ray_t* sel, int64_t nrows, int64_t n_groups, ray_t** err) {
     *err = NULL;
-    /* keys the maps read (KEY_READ's types, STR); others keep their routes */
+    /* keys the maps read (KEY_READ's types, STR in a composite); others
+     * keep their routes, before any column is opened */
     for (int k = 0; k < nk; k++) {
         ray_col_meta_t km;
         if (!ray_table_col_meta(tbl, ids[k], &km) || km.type == RAY_MAPCOMMON) return false;
         int8_t bt = RAY_IS_PARTED(km.type) ? (int8_t)RAY_PARTED_BASETYPE(km.type) : km.type;
-        if (!rgid_mk_key_type_ok(bt)) return false;
+        if (!rgid_mk_key_type_ok(bt) || (nk == 1 && bt == RAY_STR)) return false;
     }
+    /* A lone key of at most 50 000 groups keeps the route gate's choice of
+     * the per-group slices (ray_cd_bounded_preferred declined the bounded
+     * kernel before this, in cd_bounded_scatter_ok): over even groups of
+     * nearly distinct values the slices dedup each group in cache (100 M
+     * rows, 9000 groups, 100 M pairs, 16 workers: 890 ms, the map 1100).
+     * The map keeps the few-group shapes the row-map kernel would take
+     * (8 groups there: 2560 ms, the map 1180) and the many-group ones. */
+    if (nk == 1 && n_groups <= 50000 &&
+        !ray_cd_few_groups_kernel_ok(sel ? ray_rowsel_meta(sel)->total_pass : nrows, n_groups))
+        return false;
     rgid_mk_t m;
     ray_t* e = rgid_mk_open(&m, tbl, *result, ids, nk, nrows, n_groups);
     if (e) { *err = e; return false; }   /* the query's error, as the row map's */
@@ -30508,16 +30520,13 @@ static bool cd_scatter_by_map(ray_t* tbl, ray_t** result, const int64_t* ids, in
     if (cdg_dense_build(&map, &m, n_groups, nrows, &tab_hdr)) {
         fn = cdg_dense_gid_fn;
         ray_profile_tick("count-distinct: dense group map");
-    } else if (nk > 1 || m.ktype[0] != RAY_STR) {
+    } else {
         e = rgid_mk_hash(&m, n_groups);
         if (e) { rgid_mk_close(&m); *err = e; return false; }
         map.mk = &m.ctx;
         for (int k = 0; k < nk; k++) if (m.ktype[k] == RAY_STR) map.str_key = true;
         fn = cdg_hash_gid_fn;
         ray_profile_tick("count-distinct: hashed group map");
-    } else {
-        rgid_mk_close(&m);
-        return false;
     }
     ray_t* cols_hdr = NULL;
     ray_t** cols = (ray_t**)scratch_calloc(&cols_hdr, (size_t)n_nonaggs * sizeof(ray_t*));
@@ -30527,7 +30536,7 @@ static bool cd_scatter_by_map(ray_t* tbl, ray_t** result, const int64_t* ids, in
         ray_t* in = match_count_distinct(nonagg_exprs[ni], tbl);
         ray_t* src = cd_bounded_src_col(tbl, in);
         if (src && RAY_IS_ERR(src)) { *err = src; done = false; break; }
-        ray_t* col = ray_cd_bounded_gid(tbl, fn, &map, n_groups, src, sel, nrows);
+        ray_t* col = ray_cd_bounded_gid(tbl, fn, &map, m.scan, nk, n_groups, src, sel, nrows);
         if (!col) { done = false; break; }     /* not served: the caller's routes */
         if (RAY_IS_ERR(col)) { *err = col; done = false; break; }
         cols[ni] = col;
@@ -67227,6 +67236,7 @@ by_dict_done:
                      okt == RAY_I16  || okt == RAY_I32  || okt == RAY_I64 ||
                      okt == RAY_F32  || okt == RAY_F64  ||
                      okt == RAY_DATE || okt == RAY_TIME || okt == RAY_TIMESTAMP ||
+                     okt == RAY_TIMESPAN ||
                      okt == RAY_SYM  || okt == RAY_STR);
                 if (!key_supported) {
                     RELEASE_SCAN_KEY();

@@ -689,3 +689,41 @@
 (at Mn3 'u) -- (at On3 'u)
 (set Mn4 (xasc (select {from: Tn by: [c d] n: (count v) u: (count (distinct v))}) [c d]))
 (at Mn4 'u) -- (map (fn [g] (count (distinct (at vm (where (and (== (% rm 3) (div g 4)) (== (% rm 4) (% g 4)))))))) (til 12))
+;; a lone key that is not dense, of more than 50000 groups, takes the tuple
+;; table too: an F64 key, and an I64 key with a null whose values lie far
+;; apart.  (Up to 50000 groups a lone key keeps the scatter's routes unless
+;; the few-groups kernel would take it.)
+(set Tl (table [e f v] (list (as 'F64 (% rm 60000)) (if (== (% rm 13) 0) 0N (* (% rm 60000) 1000000007)) vm)))
+(set Ml1 (xasc (select {from: Tl by: e n: (count v) u: (count (distinct v))}) 'e))
+(set Ol1 (xasc (select {from: (distinct (select {from: Tl e: e v: v})) by: e u: (count v)}) 'e))
+(count Ml1) -- 60000
+(at Ml1 'u) -- (at Ol1 'u)
+(set Ml2 (xasc (select {from: Tl by: f n: (count v) u: (count (distinct v))}) 'f))
+(set Ol2 (xasc (select {from: (distinct (select {from: Tl f: f v: v})) by: f u: (count v)}) 'f))
+(count Ml2) -- 60001
+(at Ml2 'u) -- (at Ol2 'u)
+(at Ml2 'n) -- (at (xasc (select {from: Tl by: f n: (count v)}) 'f) 'n)
+;; a TIMESPAN key: counted on either side of the map's 65536 rows
+(set Ts1 (table [k v] (list (as 'TIMESPAN (% (til 1000) 7)) (% (til 1000) 13))))
+(at (xasc (select {from: Ts1 by: k u: (count (distinct v)) n: (count v)}) 'k) 'u) -- [13 13 13 13 13 13 13]
+(set Ts2 (table [k j v] (list (as 'TIMESPAN (% rm 7)) jm vm)))
+(at (xasc (select {from: Ts2 by: k u: (count (distinct v)) n: (count v)}) 'k) 'u) -- (map (fn [g] (count (distinct (at vm (where (== (% rm 7) g)))))) (til 7))
+(set Mts (xasc (select {from: Ts2 by: [k j] u: (count (distinct v)) n: (count v)}) [k j]))
+(set Ots (xasc (select {from: (distinct (select {from: Ts2 k: k j: j v: v})) by: [k j] u: (count v)}) [k j]))
+(count Mts) -- 28
+(at Mts 'u) -- (at Ots 'u)
+;; the groups in the grouping's own order, each count beside its key: a
+;; dense map and a tuple table, unsorted, against the plain grouping and the
+;; oracle joined by key
+(set Mo1 (select {from: Tm by: [k j] n: (count v) u: (count (distinct v))}))
+(at Mo1 'k) -- (at (select {from: Tm by: [k j] n: (count v)}) 'k)
+(at Mo1 'j) -- (at (select {from: Tm by: [k j] n: (count v)}) 'j)
+(set Jo1 (left-join [k j] Mo1 (select {from: (distinct (select {from: Tm k: k j: j v: v})) by: [k j] w: (count v)})))
+(at Jo1 'k) -- (at Mo1 'k)
+(at Jo1 'u) -- (at Jo1 'w)
+(set Mo2 (select {from: Tn by: [c d] n: (count v) u: (count (distinct v))}))
+(at Mo2 'c) -- (at (select {from: Tn by: [c d] n: (count v)}) 'c)
+(at Mo2 'd) -- (at (select {from: Tn by: [c d] n: (count v)}) 'd)
+(set Jo2 (left-join [c d] Mo2 (select {from: (distinct (select {from: Tn c: c d: d v: v})) by: [c d] w: (count v)})))
+(at Jo2 'c) -- (at Mo2 'c)
+(at Jo2 'u) -- (at Jo2 'w)

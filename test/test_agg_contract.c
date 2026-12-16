@@ -6396,6 +6396,54 @@ static test_result_t test_cd_bounded_filtered(void) {
     PASS();
 }
 
+/* Every non-agg a count(distinct col) over 65536 kept rows or more: the
+ * scatter counts through a group map (cd_scatter_by_map) — the dense cell
+ * table for integer keys that span few cells together, else the tuple
+ * table, composite or a lone key of more than 50 000 groups (an F64 key, an
+ * I64 key whose values and null lie far apart; a lone key hashes by its own
+ * formula, rgid_insert_hash).
+ * Each query ticks the map it took once, and its counts equal the distinct
+ * (key, value) rows counted per key. */
+static test_result_t test_cd_group_map_routes(void) {
+    ray_t* setup = ray_eval_str(
+        "(do (set i (til 200000))"
+        " (set GM (table [a b c d e f v] (list (as 'I16 (if (== (% i 11) 0) 0N (% i 5)))"
+        "   (if (== (% i 13) 0) 0N (* (% i 5) 1000000007)) (as 'F64 (% i 3)) (% i 4) (as 'F64 (% i 60000))"
+        "   (if (== (% i 13) 0) 0N (* (% i 60000) 1000000007))"
+        "   (if (== (% i 97) 0) 0N (% (* i 7919) 50021))))) 0)");
+    TEST_ASSERT_TRUE(setup && !RAY_IS_ERR(setup)); ray_release(setup);
+    static const struct { const char* by; const char* sort; const char* proj; const char* where; bool hashed; } q[] = {
+        { "[a d]", "[a d]", "a: a d: d", "", false },  /* I16 with a null x I64: dense */
+        { "[b a]", "[b a]", "b: b a: a", "", true },   /* far-apart I64 with a null */
+        { "[b c]", "[b c]", "b: b c: c", " where: (> v 100)", true },
+        { "[c d]", "[c d]", "c: c d: d", "", true },   /* an F64 key */
+        { "e", "'e", "e: e", "", true },               /* a lone F64 key */
+        { "f", "'f", "f: f", "", true },               /* a lone wide I64 key with a null */
+    };
+    for (size_t k = 0; k < sizeof(q) / sizeof(q[0]); k++) {
+        char qs[256], os[512];
+        snprintf(qs, sizeof(qs), "(set GMr (select {from: GM by: %s n: (count v) u: (count (distinct v))%s}))",
+                 q[k].by, q[k].where);
+        g_ray_profile.active = true;
+        ray_t* got = ray_eval_str(qs);
+        int dense = cdb_ticks("count-distinct: dense group map");
+        int hashed = cdb_ticks("count-distinct: hashed group map");
+        g_ray_profile.active = false;
+        g_ray_profile.n = 0;
+        TEST_ASSERT_FMT(got && !RAY_IS_ERR(got) && got->type == RAY_TABLE, "query %zu", k);
+        ray_release(got);
+        TEST_ASSERT_FMT(hashed == (q[k].hashed ? 1 : 0) && dense == (q[k].hashed ? 0 : 1),
+                        "query %zu: %d dense, %d hashed group maps", k, dense, hashed);
+        snprintf(os, sizeof(os),
+                 "(all (== (at (xasc GMr %s) 'u) (at (xasc (select {from: (distinct (select {from: GM %s v: v%s})) by: %s u: (count v)}) %s) 'u)))",
+                 q[k].sort, q[k].proj, q[k].where, q[k].by, q[k].sort);
+        ray_t* eq = ray_eval_str(os);
+        TEST_ASSERT_FMT(eq && !RAY_IS_ERR(eq) && eq->type == -RAY_BOOL && eq->b8, "query %zu: counts differ", k);
+        ray_release(eq);
+    }
+    PASS();
+}
+
 /* (div (til n) m) as an I64 vector filled directly: the sorted 10 M-row
  * keys below, which the integer `div` over 10 M rows made in half a second
  * each.  cdr_same checks a fill against its Rayfall form over the first
@@ -8381,6 +8429,7 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/cd_bounded_hot_partition", test_cd_bounded_hot_partition, contract_setup, contract_teardown },
     { "agg_contract/cd_bounded_select", test_cd_bounded_select, contract_setup, contract_teardown },
     { "agg_contract/cd_bounded_filtered", test_cd_bounded_filtered, contract_setup, contract_teardown },
+    { "agg_contract/cd_group_map_routes", test_cd_group_map_routes, contract_setup, contract_teardown },
     { "agg_contract/empty_inference_errors", test_empty_inference_errors, contract_setup, contract_teardown },
     { "agg_contract/empty_group_restricted_probe", test_empty_group_restricted_probe, contract_setup, contract_teardown },
     { "agg_contract/nth_bounds", test_nth_bounds, contract_setup, contract_teardown },
