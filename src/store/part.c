@@ -820,6 +820,80 @@ void ray_parted_cache_clear(void) {
     part_cache_drop(part_keep_none, NULL);
 }
 
+/* Does the .d schema of `dir` name column `name`?  Read only after a
+ * column file the loaded schema left out was found in `dir`. */
+static bool part_schema_names(const char* dir, const char* name, size_t len) {
+    char path[1100];
+    int n = snprintf(path, sizeof(path), "%s/.d", dir);
+    if (n < 0 || (size_t)n >= sizeof(path)) return false;
+    ray_t* schema = ray_col_load(path);
+    if (!schema || RAY_IS_ERR(schema)) {
+        if (schema) ray_error_free(schema);
+        return false;
+    }
+    bool named = false;
+    if (schema->type == RAY_STR)
+        for (int64_t c = 0; !named && c < schema->len; c++) {
+            size_t l = 0;
+            const char* s = ray_str_vec_get(schema, c, &l);
+            named = s && l == len && memcmp(s, name, len) == 0;
+        }
+    ray_release(schema);
+    return named;
+}
+
+/* Partition `path` (a table directory) loaded with fewer columns than the
+ * first partition, `first`: columns [have, want) of `first` read as nulls.
+ * That is a table written with fewer columns, whose directory holds none of
+ * those columns, or a schema that lost columns the directory still holds (a
+ * .d replaced by a narrower one: its rows would vanish from the mount).  The
+ * second is refused as corrupt.  Only the missing columns' own names are
+ * looked up, in the directory the loader resolves (the generation .current
+ * names, or the table directory): column names never start with '.', so
+ * locks, schemas, symfiles and generations never match, and a directory
+ * is not a column file.  A file is confirmed against that directory's .d
+ * before the refusal, so a generation published between the load and this
+ * check (its .d names the column) is not taken for corruption.  A name that
+ * is absent (ENOENT, ENOTDIR, a dangling link) is a column not written; any
+ * other stat failure (a link loop, EIO) is an io error, since whether rows
+ * were lost cannot be told.  Nothing is written.  NULL: consistent. */
+static ray_t* part_ragged_check(const char* db_root, const char* part_dir,
+                                const char* table_name, const char* path,
+                                ray_t* first, const char* first_dir,
+                                int64_t have, int64_t want) {
+    char dir[1024];
+    if (ray_splay_resolve_dir(path, dir, sizeof(dir)) != RAY_OK)
+        return NULL;   /* the loader already read it; a later mount reports it */
+    for (int64_t c = have; c < want; c++) {
+        ray_t* na = ray_sym_str(ray_table_col_name(first, c));
+        if (!na) continue;
+        const char* name = ray_str_ptr(na);
+        size_t len = ray_str_len(na);
+        char file[1100];
+        int n = snprintf(file, sizeof(file), "%s/%.*s", dir, (int)len, name);
+        if (n < 0 || (size_t)n >= sizeof(file)) continue;
+        struct stat st;
+        if (stat(file, &st) != 0) {
+            /* Absent (a dangling link too): the column was not written. */
+            if (errno == ENOENT || errno == ENOTDIR) continue;
+            /* Anything else leaves it unknown whether rows are lost. */
+            return ray_error("io",
+                "parted %s: partition %s/%s lacks column %lld ('%.*s') of %s, "
+                "and its file there cannot be examined: %s",
+                db_root, part_dir, table_name, (long long)c, (int)len, name,
+                first_dir, strerror(errno));
+        }
+        if (!S_ISREG(st.st_mode)) continue;
+        if (part_schema_names(dir, name, len)) continue;
+        return ray_error("corrupt",
+            "parted %s: partition %s/%s has %lld columns, but holds the file of "
+            "column %lld ('%.*s') of %s, which its .d schema does not name",
+            db_root, part_dir, table_name, (long long)have, (long long)c,
+            (int)len, name, first_dir);
+    }
+    return NULL;
+}
+
 /* --------------------------------------------------------------------------
  * ray_read_parted — zero-copy open of a partitioned table
  *
@@ -992,6 +1066,17 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
                     na ? (int)ray_str_len(na) : 1,
                     na ? ray_str_ptr(na) : "?", part_dirs[0]);
                 goto fail_tables;
+            }
+        }
+        /* Fewer columns: written so, or a schema that lost columns whose
+         * files are still there (refused).  Full partitions are not looked
+         * at. */
+        if (ncols_p < ncols) {
+            int pn = snprintf(path, sizeof(path), "%s/%s/%s", db_root, part_dirs[p], table_name);
+            if (pn > 0 && (size_t)pn < sizeof(path)) {
+                part_err = part_ragged_check(db_root, part_dirs[p], table_name, path,
+                                             part_tables[0], part_dirs[0], ncols_p, ncols);
+                if (part_err) goto fail_tables;
             }
         }
     }
