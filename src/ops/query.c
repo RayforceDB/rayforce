@@ -13112,6 +13112,7 @@ static bool wv_lookup_reads_rows(ray_t* e, const ray_t* fn, ray_t* tbl, const wv
  * count it) but read at its head as a top-level expression is: a verb, a
  * `let` or a `do` that is itself the condition keeps the rows' reading
  * (#2052); only what nests below the head counts (#2858). */
+static bool wv_if_conds_whole(ray_t* e, ray_t* tbl, int depth, bool checked);
 static bool wv_nests_at(ray_t* e, ray_t* tbl, int depth, const wv_scope_t* sc, bool agg, bool cond_head) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > WV_MAX_DEPTH) return false;
     if ((depth & 3) == 3 && walk_short()) return false;
@@ -13218,12 +13219,8 @@ static bool wv_nests_at(ray_t* e, ray_t* tbl, int depth, const wv_scope_t* sc, b
          * effects: an arm stays lazy, as written; a verb that is itself
          * the condition, (if (distinct i) ..), keeps the rows' reading
          * (#2052) */
-        if (!sc && !agg && ray_is_cond_fn((const void*)(uintptr_t)fn->i64)) {
-            for (int64_t i = 1; i + 1 < e->len; i += 2)
-                if (query_expr_effect_free(es[i]) && wv_nests_at(es[i], tbl, depth + 1, sc, agg, true))
-                    return true;
-            return false;
-        }
+        if (!sc && !agg && ray_is_cond_fn((const void*)(uintptr_t)fn->i64))
+            return wv_if_conds_whole(e, tbl, depth, cond_head);
         if ((const void*)(uintptr_t)fn->i64 != (const void*)ray_do_fn) return false;
         /* in a body, a `do`'s forms as statements: a `let` in it reaches
          * the forms after it (#2047) */
@@ -13295,6 +13292,46 @@ static bool wv_nests_at(ray_t* e, ray_t* tbl, int depth, const wv_scope_t* sc, b
 
 static bool expr_nests_whole_verb_in(ray_t* e, ray_t* tbl, int depth, const wv_scope_t* sc, bool agg) {
     return wv_nests_at(e, tbl, depth, sc, agg, false);
+}
+
+/* Is `e`, in the query's own expression, an `if` of one condition,
+ * (if X a) or (if X a b)?  Its head read as wv_nests_at reads a head
+ * outside a body: a column of the name hides the builtin. */
+static bool wv_query_if1(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 3 || e->len > 4) return false;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides_in(tbl, h->i64, false))
+        return false;
+    ray_t* v = wv_head_value(h->i64, NULL);
+    return v && v->type >= RAY_UNARY && v->type <= RAY_VARY && (v->attrs & RAY_FN_SPECIAL_FORM) &&
+           ray_is_cond_fn((const void*)(uintptr_t)v->i64);
+}
+
+/* Does the `if` `e`, in the query's own expression at `depth`, have a
+ * condition that reads a whole-column verb below its head,
+ * (if (> (reverse n) 2) ..)?  Row by row the verb sees one cell, or a
+ * vector per row, where the direct call and the planner's `if` choose per
+ * element of the whole vector (#2858).  Only the conditions, each free of
+ * effects (`checked`: `e` is itself within a condition found free of
+ * them, so is each of its parts); an arm is not entered, it stays lazy, as
+ * written.  A verb that is itself the condition, (if (distinct i) ..),
+ * keeps the rows' reading (#2052), and so does one that is the condition
+ * of a condition, (if (if (distinct i) a b) ..).
+ *
+ * A condition that is itself an `if` of one condition decides by its own
+ * condition alone: that chain, (if (if (if X ..) ..) ..), is followed in a
+ * loop, at the outer `if`'s depth, so wrappers cost neither the walk's
+ * bound nor stack.  Effects are judged once, over the outermost condition,
+ * as the query's text (query_text_effect_free), whatever its nesting. */
+static bool wv_if_conds_whole(ray_t* e, ray_t* tbl, int depth, bool checked) {
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i + 1 < e->len; i += 2) {
+        ray_t* c = es[i];
+        if (!checked && !query_text_effect_free(c)) continue;
+        while (wv_query_if1(c, tbl)) c = ((ray_t**)ray_data(c))[1];   /* not-a-table */
+        if (wv_nests_at(c, tbl, depth + 1, NULL, false, true)) return true;
+    }
+    return false;
 }
 
 static bool expr_nests_whole_verb(ray_t* e, ray_t* tbl, int depth) {
@@ -67942,19 +67979,15 @@ static bool update_if_reads_row(ray_t* e, ray_t* tbl, int depth) {
 /* Does `e` hold an `if` whose condition reads a whole-column verb below
  * its head, (if (> (reverse n) 2) ..)?  Row by row the verb sees one
  * cell, or a whole vector per row; the direct call and a select choose
- * per element of the verb's whole value (#2858).  As in a select
- * (wv_nests_at): a verb that is itself the condition, (if (distinct i)
- * ..), keeps the rows' reading (#2052); each condition is walked at its
- * own depth, under the select's bound; an arm is not entered, it stays
- * lazy per row, as written and as the select reads it. */
+ * per element of the verb's whole value (#2858).  Each `if` found is
+ * read as the select reads it (wv_if_conds_whole): a verb that is itself
+ * the condition, (if (distinct i) ..), keeps the rows' reading (#2052);
+ * a chain of conditions that are `if`s costs no depth; an arm is not
+ * entered, it stays lazy per row, as written. */
 static bool update_if_cond_whole(ray_t* e, ray_t* tbl, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > WV_MAX_DEPTH) return false;
     ray_t** es = (ray_t**)ray_data(e);
-    if (e->len >= 3 && select_head_is_builtin(es[0], "if")) {
-        for (int64_t i = 1; i < e->len - 1; i += 2)
-            if (wv_nests_at(es[i], tbl, depth + 1, NULL, false, true)) return true;
-        return false;
-    }
+    if (e->len >= 3 && select_head_is_builtin(es[0], "if")) return wv_if_conds_whole(e, tbl, depth, false);
     for (int64_t i = 0; i < e->len; i++)
         if (update_if_cond_whole(es[i], tbl, depth + 1)) return true;
     return false;
@@ -68457,8 +68490,15 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
          * column, as written alone: the if then chooses per row over its
          * arms' whole values (query_eval_rowwise_if), as in a select (#2118) */
         if (per_row && query_count_running(expr, sub, false, 0) > 0) per_row = 0;
-        /* so does a whole-column verb in an if's condition (#2858) */
-        if (per_row && update_if_cond_whole(expr, sub, 0) && rw_pure(expr, sub, 0)) per_row = 0;
+        /* so does a whole-column verb in an if's condition (#2858).  An
+         * expression of the query's own text, no helper in it, has its
+         * effects judged as text too (query_text_effect_free): a condition
+         * nested past rw_pure's bound is read as a shallow one is, as the
+         * select reads it.  One that calls a helper keeps rw_pure alone
+         * (a helper inlined in part, past its limit, #2176) */
+        if (per_row && update_if_cond_whole(expr, sub, 0) &&
+            (rw_pure(expr, sub, 0) || (!query_expr_has_helper(expr) && query_text_effect_free(expr))))
+            per_row = 0;
         /* str-join of a column in an arm joins the rows, as in a select;
          * row by row it joined each row's own cell (#2168) */
         if (per_row && nrows > 0 && RAY_UNLIKELY(update_helper_or_str_join(expr)) &&
