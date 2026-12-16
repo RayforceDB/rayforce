@@ -2026,12 +2026,14 @@ ray_t* ray_ipc_defer(int64_t timeout_ms)
     if (cd->defer)   /* Nested case: a callback wait made before this hook's own
                       * `.ipc.defer` read a pipelined request, and that request's hook
                       * deferred it.  Its reads pause when that hook returns, so the
-                      * callback's response is never read: the wait times out (or is
-                      * interrupted) and closes the connection, and the record goes
-                      * with it.  Observed: this hook's `.ipc.defer` then fails at the
-                      * connection check above, "connection is closed".  This check is
-                      * the backstop for a connection that is still open with a
-                      * deferral outstanding. */
+                      * callback's response is never read.  A callback with no deadline
+                      * keeps waiting: a cancel is forwarded to the peer, but forwarding
+                      * it does not end the wait.  The wait ends at its deadline (which
+                      * closes the connection) or when the connection closes, and the
+                      * record goes with it.  Observed: this hook's `.ipc.defer` then
+                      * fails at the connection check above, "connection is closed".
+                      * This check is the backstop for a connection that is still
+                      * open with a deferral outstanding. */
         return ray_error("domain", ".ipc.defer: a deferred request is already outstanding on this connection");
 
     ipc_defer_t* d = (ipc_defer_t*)ray_sys_alloc(sizeof(*d));
