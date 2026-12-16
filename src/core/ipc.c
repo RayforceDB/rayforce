@@ -2026,12 +2026,15 @@ ray_t* ray_ipc_defer(int64_t timeout_ms)
     if (cd->defer)   /* Nested case: a callback wait made before this hook's own
                       * `.ipc.defer` read a pipelined request, and that request's hook
                       * deferred it.  Its reads pause when that hook returns, so the
-                      * callback's response is never read, and neither is the peer's
-                      * close: the paused rx is not served, so the hangup is never
-                      * seen.  A callback with no deadline keeps waiting: a cancel is
-                      * forwarded to the peer, but forwarding it does not end the wait,
-                      * nor does the peer closing.  The wait ends only at its deadline,
-                      * which closes the connection, and the record goes with it.
+                      * callback's response is never read.  On TCP the peer's close is
+                      * not acted on either: the paused rx is not served, and the wait
+                      * does not end on it.  A callback with no deadline keeps waiting:
+                      * a cancel is forwarded to the peer, but forwarding it does not
+                      * end the wait, nor does a TCP peer closing.  On a connection
+                      * moved to shared memory the wait also polls the socket, so the
+                      * peer's close ends it when no frame waits in the ring.  The
+                      * deadline is the only bound that holds on every transport: it
+                      * closes the connection, and the record goes with it.
                       * Observed with a deadline: this hook's `.ipc.defer` then
                       * fails at the connection check above, "connection is closed".
                       * This check is the backstop for a connection that is still
