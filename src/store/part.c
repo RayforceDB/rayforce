@@ -947,8 +947,14 @@ static ray_t* part_ragged_check(const char* db_root, const char* part_dir,
  * is an mmap'd vector from ray_read_splayed. Also builds a MAPCOMMON column
  * with partition key names and row counts.  No segment is missing: a
  * partition lacking a tail column gets a segment of nulls of its row count
- * (missing_seg: a lazy all-null encoded segment, O(chunks) bytes at open),
- * so every column's segment p has MAPCOMMON row count p.
+ * (missing_seg: a lazy all-null encoded segment, O(chunks) bytes at open;
+ * BOOL and U8, which have no null, read as false and 0), so every column's
+ * segment p has MAPCOMMON row count p.  That fill is reached only after
+ * part_ragged_check has found every missing column absent from the
+ * partition's selected generation: a regular file for one that the .d omits
+ * refuses the mount as corrupt, and a lookup that cannot be completed
+ * refuses it as io.  The first partition is the schema reference, so a root
+ * narrowed the same way in every partition mounts with the narrower schema.
  * -------------------------------------------------------------------------- */
 
 ray_t* ray_read_parted(const char* db_root, const char* table_name) {
@@ -1080,10 +1086,19 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
     /* Cross-partition schema validation: column association is by INDEX
      * (see the data-column loop below), so every column a partition has
      * must match the first partition's name and type at the same index.
-     * A partition MAY have fewer columns — the missing tail reads as
-     * segments of nulls (supported ragged mode, missing_seg) — but
-     * never more, and never a
-     * renamed/retyped column (silent mis-association otherwise).  SYM
+     * A partition MAY have fewer columns — a prefix of the first one's —
+     * but never more, and never a renamed/retyped column (silent
+     * mis-association otherwise).  The prefix is not accepted on its
+     * names and types alone: part_ragged_check below looks for each
+     * missing column in the partition's selected generation (.current's
+     * target, or the table directory).  Only when none is there as a
+     * regular file the .d omits, and every lookup completes, does the
+     * missing tail read as segments of nulls (supported ragged mode,
+     * missing_seg; false for BOOL, 0 for U8).  Such a file is corrupt (a
+     * .d that lost columns); a lookup that fails other than as absent
+     * (ENOENT/ENOTDIR, a dangling link) is io.  The first partition is
+     * the reference, so it must hold the full schema: narrowing every
+     * partition the same way is not detected.  SYM
      * index width (attrs) may legally differ per partition — partitions
      * written at different dictionary sizes carry different index
      * widths; compare types only. */
@@ -1245,9 +1260,11 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
                 segs[p] = seg;
                 continue;
             }
-            /* Ragged: partition p lacks this tail column.  Its rows read
-             * as the column's nulls, so the column has the MAPCOMMON row
-             * count of every partition. */
+            /* Ragged: partition p lacks this tail column, and
+             * part_ragged_check found no regular file of it in the
+             * selected generation that the .d omits.  Its rows read as the
+             * column's nulls (false for BOOL, 0 for U8), so the column has
+             * the MAPCOMMON row count of every partition. */
             if (!seg) {
                 char what[1200];
                 ray_t* na = ray_sym_str(name_id);
