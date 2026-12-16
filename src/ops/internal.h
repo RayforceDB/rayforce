@@ -1821,6 +1821,10 @@ void ray_query_test_cd_route(int route);
  * answers while the pool's dispatches were cancelled answers `cancel`), so a
  * test pins each stage's own check.  Disarmed by ray_test_hooks_off. */
 void ray_query_test_cancel_net_off(bool off);
+/* query.c test hook: the keyless bind (#2984) fails the nth growth of its
+ * aggregate arrays from now, past their first 64 (0 = off).  Disarmed by
+ * ray_test_hooks_off. */
+void ray_query_test_fail_bind_grow(int64_t nth);
 /* query.c test hook: the largest unordered take the rewrite's first-N pick
  * serves from its small set (CD_FIRSTN_SET_MAX); past it, every group's
  * first row is found.  Negative restores the default; disarmed by
