@@ -2023,7 +2023,10 @@ ray_t* ray_ipc_defer(int64_t timeout_ms)
     ray_selector_t* sel = ray_poll_still(s->poll, s->id, s->serial);
     ray_ipc_conn_data_t* cd = sel ? (ray_ipc_conn_data_t*)sel->data : NULL;
     if (!cd) return ray_error("io", ".ipc.defer: the connection is closed");
-    if (cd->defer)   /* cannot happen: reads are paused while one is outstanding */
+    if (cd->defer)   /* reads are paused while one is outstanding, and a sync send on
+                      * the handle is refused once it is (sync_send_wait); only a
+                      * request read and deferred by a callback wait made *before*
+                      * this hook's own `.ipc.defer` gets here */
         return ray_error("domain", ".ipc.defer: a deferred request is already outstanding on this connection");
 
     ipc_defer_t* d = (ipc_defer_t*)ray_sys_alloc(sizeof(*d));
@@ -3946,8 +3949,14 @@ static ray_t* sync_send_wait(int64_t handle, ray_t* msg, uint8_t extra_flags,
         return ray_error("io", "nested sync send on busy handle");
     }
     if (cd->defer) {
-        /* Reads are paused until the deferred reply goes out. Waiting
-         * for a callback response would block the loop that resumes them. */
+        /* A deferred reply is outstanding on this handle: refused before
+         * anything is written, from the hook that deferred as from any
+         * later code.  Once the hook returns, reads are paused, and waiting
+         * for a callback response would block the loop that resumes them.
+         * Before that (still inside the deferring hook), this wait would
+         * read the client's next pipelined request and dispatch it, so its
+         * reply (or a second `.ipc.defer`) would come ahead of the
+         * deferred one: replies must go out in request order. */
         if (owned) ray_release(msg);
         return ray_error("io", "sync send on handle with deferred reply");
     }
