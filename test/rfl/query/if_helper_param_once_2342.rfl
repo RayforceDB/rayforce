@@ -14,14 +14,19 @@
 (select {r: ((fn [i s] (if (> (sum i) 8) (+ (sum s) 1) 7)) i s) from: T}) !- type
 ;; with where: the taken arm is the other one, as the direct call over [3 4]
 (at (select {r: (d8 i s) from: T where: (> i 1)}) 'r) -- [7]
+;; over no rows a helper with parameters keeps its route, as before: it is
+;; not written as its if, and answers as it did (the maintainers' decision
+;; on #2342: an empty filter keeps the empty table it gave)
 (at (select {r: (d8 i s) from: T where: (> i 100)}) 'r) -- [0]
+(count (at (select {r: ((fn [i s] (if (> (sum i) 8) (+ (sum s) 1) (sum s))) i s) from: T where: (> i 100)}) 'r)) -- 0
 ;; a raise in the arm taken is the select's error
 (set E (fn [e] e))
 (set hm (fn [i] (if (> (sum i) 5) (raise "mid") 0)))
 (try (hm [3 1 4 1]) E) -- "mid"
 (try (select {r: (hm i) from: T}) E) -- "mid"
 (try (select {r: ((fn [i] (if (> (sum i) 5) (raise "mid") 0)) i) from: T}) E) -- "mid"
-(at (select {r: (hm i) from: T where: (> i 100)}) 'r) -- [0]
+;; over no rows hm is not called: its raise does not run, its column empty
+(count (at (select {r: (hm i) from: T where: (> i 100)}) 'r)) -- 0
 ;; an effect in the arm taken runs once, and the arm's value is the answer
 (set cnt 0)
 (set e1 (fn [i] (if (> (sum i) 5) (do (set cnt (+ cnt 1)) 7) 0)))

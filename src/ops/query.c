@@ -55006,10 +55006,40 @@ static ray_t* if_once_subst(ray_t* e, ray_t* ps, ray_t** args, int depth) {
     return out;
 }
 
+/* The rows a keyless select reads, asked once when a helper with
+ * parameters may be written as its if (if_once_write_if): `rows` is -1
+ * until asked, then 1 when the select reads a row and 0 when it reads none
+ * or its where: has an effect, which no other run may repeat. */
+typedef struct { ray_t* dict; ray_t* tbl; unsigned plan; int rows; } if_once_rows_t;
+
+static bool if_once_some_rows(if_once_rows_t* q) {
+    if (q->rows >= 0) return q->rows > 0;
+    ray_t* where = dict_get(q->dict, "where");
+    ray_t* keys = ray_dict_keys(q->dict);
+    q->rows = 0;
+    if (!where) q->rows = ray_table_nrows(q->tbl) > 0;
+    else if (query_expr_effect_free(where) && ray_table_ncols(q->tbl) > 0) {
+        /* the select's where: with the first column alone as an output */
+        const int64_t* rid = select_clause_ids();
+        int64_t kid = -1;
+        for (int64_t i = 0; i < ray_dict_len(q->dict) && kid < 0; i++) {
+            int64_t k = sym_cell_runtime_id(keys, i);
+            if (k != rid[0] && !select_clause_key(rid, k)) kid = k;
+        }
+        ray_t* c = kid >= 0 ? ray_sym(ray_table_col_name(q->tbl, 0)) : NULL;
+        ray_t* t = c && !RAY_IS_ERR(c) ? if_twin_alone(q->dict, q->tbl, kid, c, false, q->plan) : NULL;
+        if (c && !RAY_IS_ERR(c)) ray_release(c);
+        if (t && !RAY_IS_ERR(t)) q->rows = ray_table_nrows(t) > 0;
+        if (t && RAY_IS_ERR(t)) ray_error_free(t);
+        else if (t) ray_release(t);
+    }
+    return q->rows > 0;
+}
+
 /* The call `e` of a helper whose one statement `st` is an if, written as
  * that if with each argument in its parameter's place (if_once_write), or
  * NULL when it cannot be written so.  Owned. */
-static ray_t* if_once_write_if(ray_t* e, ray_t* st, ray_t* ps, ray_t* tbl) {
+static ray_t* if_once_write_if(ray_t* e, ray_t* st, ray_t* ps, ray_t* tbl, if_once_rows_t* q) {
     ray_t** el = (ray_t**)ray_data(e);
     ray_t* h = el[0];
     /* each parameter is handed a name or an atom, read where it is
@@ -55035,6 +55065,10 @@ static ray_t* if_once_write_if(ray_t* e, ray_t* st, ray_t* ps, ray_t* tbl) {
     bool one = w && select_fallback_has_agg(we[1]) && !expr_refs_row_column(we[1], tbl);
     for (int64_t j = 2; one && np && j < w->len; j++)
         if ((j == w->len - 1 || !(j & 1)) && (!we[j] || ray_is_vec(we[j]) || expr_refs_row_column(we[j], tbl))) one = false;
+    /* over no rows a helper with parameters is not called: its column is
+     * empty, as the rows it is handed are, where the if written so would
+     * answer or raise as the direct call over empty columns (#2342) */
+    if (w && one && np && !if_once_some_rows(q)) one = false;
     if (w && !one) { ray_release(w); w = NULL; }
     return w;
 }
@@ -55045,7 +55079,7 @@ static ray_t* if_once_write_if(ray_t* e, ray_t* st, ray_t* ps, ray_t* tbl) {
  * effects and raises are the if's, which the select runs as written.  Its
  * arguments are names or atoms, read where its parameters are.  Owned; NULL
  * when `e` holds no such call or one cannot be written. */
-static ray_t* if_once_write(ray_t* e, ray_t* tbl, const if_twin_frames_t* fr, int depth, bool* any) {
+static ray_t* if_once_write(ray_t* e, ray_t* tbl, const if_twin_frames_t* fr, int depth, bool* any, if_once_rows_t* q) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) { if (e) ray_retain(e); return e; }
     if (depth > 24) return NULL;
     ray_t** el = (ray_t**)ray_data(e);
@@ -55062,13 +55096,13 @@ static ray_t* if_once_write(ray_t* e, ray_t* tbl, const if_twin_frames_t* fr, in
          * (#2223) */
         bool agg_if = select_fallback_has_agg(((ray_t**)ray_data(st))[1] /* not-a-table */) &&
                       !expr_refs_row_column(((ray_t**)ray_data(st))[1] /* not-a-table */, tbl);
-        ray_t* w = if_once_write_if(e, st, ps, tbl);
+        ray_t* w = if_once_write_if(e, st, ps, tbl, q);
         if (w) { *any = true; return w; }
         if (agg_if) return NULL;
     }
     ray_t* out = ray_list_new((int32_t)e->len);
     for (int64_t i = 0; i < e->len && out && !RAY_IS_ERR(out); i++) {
-        ray_t* c = i == 0 ? (ray_retain(el[0]), el[0]) : if_once_write(el[i], tbl, fr, depth + 1, any);
+        ray_t* c = i == 0 ? (ray_retain(el[0]), el[0]) : if_once_write(el[i], tbl, fr, depth + 1, any, q);
         if (!c) { ray_release(out); return NULL; }
         out = ray_list_append_take(out, c);
         ray_release(c);
@@ -55137,11 +55171,12 @@ static ray_t* if_once_select(ray_t* dict, ray_t* tbl, ray_t** xs, bool fx, bool 
     }
     /* the select runs once whatever else in it has an effect: its own
      * outputs and clauses run once in that run, as they would row by row */
+    if_once_rows_t q = {dict, tbl, plan, -1};
     for (int64_t i = 0; i < nd; i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (kid == rid[0] || select_clause_key(rid, kid)) continue;
         bool any = false;
-        ray_t* w = vs[i] && vs[i]->type == RAY_LIST ? if_once_write(vs[i], tbl, &f1, 0, &any) : NULL;
+        ray_t* w = vs[i] && vs[i]->type == RAY_LIST ? if_once_write(vs[i], tbl, &f1, 0, &any, &q) : NULL;
         if (w && any && !if_twin_captured(w, keys, vs, i, rid, 0)) {
             xs[i] = w;
             some = true;
