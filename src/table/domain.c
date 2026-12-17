@@ -2454,7 +2454,7 @@ ray_sym_domain_t* ray_sym_domain_open_or_create(const char* path) {
     return dom_open_impl(path, true);
 }
 
-ray_sym_domain_t* ray_sym_domain_create_import(const char* path) {
+ray_sym_domain_t* ray_sym_domain_create_import(const char* path, int64_t bytes) {
     if (!path) return NULL;
     ray_sym_domain_t* d = (ray_sym_domain_t*)ray_sys_alloc(sizeof(*d));
     if (!d) return NULL;
@@ -2464,7 +2464,7 @@ ray_sym_domain_t* ray_sym_domain_create_import(const char* path) {
     size_t pl = strlen(path);
     d->path = (char*)ray_sys_alloc(pl + 1);
     if (d->path) memcpy(d->path, path, pl + 1);
-    if (d->path) d->imp = ray_symimp_create(path, &d->count);
+    if (d->path) d->imp = ray_symimp_create(path, &d->count, bytes);
     if (!d->imp) { ray_sys_free(d->path); ray_sys_free(d); return NULL; }
     return d;
 }

@@ -44,8 +44,12 @@
 typedef struct ray_symimp_s ray_symimp_t;
 
 /* Create (truncating) the symbol file at `path`.  `count` receives the
- * number of entries as they are added. */
-ray_symimp_t* ray_symimp_create(const char* path, _Atomic(int64_t)* count);
+ * number of entries as they are added.  `bytes`: an upper bound on the
+ * file's bytes, which its first mapping covers (at least 1 MiB); 0 when
+ * none is known, then 1 GiB.  A file that outgrows its mapping is mapped
+ * again, 4 times as large, so a bound that falls short (an input's sizes
+ * that were wrong) costs a mapping, not the import. */
+ray_symimp_t* ray_symimp_create(const char* path, _Atomic(int64_t)* count, int64_t bytes);
 /* Position of each string, adding the new ones; thread-safe.  hashes[i] is
  * ray_hash_bytes of strs[i], all 64 bits (shard, home slot and tag come
  * from separate bits).  False on allocation or file growth failure. */

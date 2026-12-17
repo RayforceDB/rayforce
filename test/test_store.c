@@ -2319,7 +2319,7 @@ static test_result_t test_stream_sym_from_str(void) {
     ray_sym_domain_t* dom[2] = {NULL, NULL};
     for (int k = 0; k < 2; k++) {
         snprintf(sp, sizeof(sp), "%s/.sym%d", dir, k);
-        dom[k] = k ? ray_sym_domain_create_import(sp) : ray_sym_domain_open_or_create(sp);
+        dom[k] = k ? ray_sym_domain_create_import(sp, 0) : ray_sym_domain_open_or_create(sp);
         if (!dom[k]) { TEST_ASSERT_EQ_I(k, 1); break; }   /* no import dictionary here */
         TEST_ASSERT_EQ_I(ray_sym_domain_intern(dom[k], "", 0), 0);
         ray_col_stream_t w;

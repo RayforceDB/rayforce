@@ -4139,6 +4139,47 @@ static void pq_vocab_bounds(ray_parquet_t* r, const int64_t* order, int64_t from
         }
     ray_free_raw(cols);
 }
+/* An upper bound on the bytes of a symbol column's symbol file, from the
+ * footer: 12 of header and 4 of "" (position 0), then a record (4 bytes of
+ * length and the string) a distinct string, summed over the row groups
+ * with rows.  A dictionary page decodes to exactly such records (its
+ * header's uncompressed size) and holds a chunk's distinct strings; data
+ * pages count only when they may hold the values themselves (as in
+ * pq_chunk_vocab): PLAIN takes 4 + len a value, DELTA_LENGTH_BYTE_ARRAY
+ * less, so their uncompressed bytes and 4 a value bound them.  -1, no
+ * bound: a chunk naming DELTA_BYTE_ARRAY (a value's prefix is the previous
+ * value's, so its bytes can pass the pages'), a chunk of no size, or an
+ * `encodings` list that cannot be read.  The symbol file's mapping takes
+ * it (ray_sym_domain_create_import); one that falls short, for sizes the
+ * file got wrong, only maps the file again. */
+static void pq_symfile_bounds(ray_parquet_t* r, int64_t* bound) {
+    for (int64_t c = 0; c < r->ncols; c++) bound[c] = r->schema[c].native_symbol ? 16 : 0;
+    pq_span* cols = ray_calloc_raw((size_t)r->ncols*sizeof(*cols));
+    for (int64_t g = 0; g < r->ngroups; g++) {
+        int64_t rows = 0;
+        bool ok = cols && pq_group_columns(r,g,cols,&rows,NULL);
+        if (ok && rows == 0) continue;   /* nothing decoded (pq_start_group) */
+        for (int64_t c = 0; c < r->ncols; c++) {
+            if (!r->schema[c].native_symbol || bound[c] < 0) continue;
+            pq_span mf[17]; pq_cur ep; uint64_t ne;
+            if (!ok || !pq_fields(cols[c],mf,17) || !pq_meta_encodings(cols[c],&ep,&ne) || pq_meta_names(cols[c],7)) {
+                bound[c] = -1; continue;
+            }
+            int64_t raw = pq_get(mf[6],-1), values = pq_get(mf[5],-1);
+            int64_t data = pq_get(mf[9],-1), dict = pq_get(mf[11],-1), draw = 0, entries = 0;
+            if (raw <= 0) { bound[c] = -1; continue; }
+            if (values < 0 || values > raw) values = raw;
+            int64_t rest = raw, b = 0;
+            if (dict > 0 && dict < data && pq_dict_header(r,dict,&draw,&entries)) {
+                b = draw;
+                rest = pq_value_pages(mf[13]) == 0 ? 0 : raw > draw ? raw - draw : raw;
+            }
+            if (rest) b = pq_sat_add(b,pq_sat_add(rest,pq_sat_mul(4,values)));
+            bound[c] = pq_sat_add(bound[c],b);
+        }
+    }
+    ray_free_raw(cols);
+}
 /* A direct column of a grouped import: the dictionary pages of its chunks
  * interned in row-group order before its pass (its chunks are dictionary
  * pages and ids only, pq_vocab_bounds' dict_only), so the parallel pass
@@ -6087,6 +6128,7 @@ ray_t* ray_parquet_splayed_typed(const char* path, const char* dir, ray_t* types
     ray_col_stream_t* writers = NULL; int64_t opened = 0, parts = 0;
     ray_err_t e = RAY_OK; ray_sym_domain_t* domain = NULL;
     ray_sym_domain_t** cdoms = NULL;   /* symfile 'column: column c's own domain, or NULL */
+    int64_t* sbound = NULL;            /* each symbol column's bound on its symbol file's bytes */
     bool staged = false;   /* this import made `staging` */
     int64_t wb_errs = ray_file_writeback_errors();   /* the write-behinds' failures before */
     err = pq_import_types(r,types);
@@ -6108,6 +6150,15 @@ ray_t* ray_parquet_splayed_typed(const char* path, const char* dir, ray_t* types
     bool str_cols = false;
     for (int64_t k = 0; k < r->ncols; k++)
         if (!r->schema[k].native_symbol && r->schema[k].type == RAY_STR) str_cols = true;
+    /* each symbol file's bound on its bytes, for its mapping: the column's,
+     * or under 'shared the sum of every symbol column's (0: none) */
+    sbound = str_cols ? NULL : ray_calloc_raw((size_t)(r->ncols > 0 ? r->ncols : 1)*sizeof(*sbound));
+    int64_t sall = 0;
+    if (sbound) {
+        pq_symfile_bounds(r,sbound);
+        for (int64_t c = 0; c < r->ncols && sall >= 0; c++)
+            if (r->schema[c].native_symbol) sall = sbound[c] < 0 ? -1 : pq_sat_add(sall,sbound[c]);
+    }
     for (int64_t c = 0; c < r->ncols; c++) if (r->schema[c].native_symbol && (cdoms || !domain)) {
         /* shared: one symbol file, `.sym`; symfile 'column: each symbol
          * column's own, `.<col>.sym` (ray_splay_col_sym_path) */
@@ -6116,7 +6167,12 @@ ray_t* ray_parquet_splayed_typed(const char* path, const char* dir, ray_t* types
         else if (!nm || !ray_splay_col_sym_path(file,sizeof(file),staging,ray_str_ptr(nm),ray_str_len(nm))) {
             err = pq_error("symbol file path is too long"); goto done;
         }
-        ray_sym_domain_t* d = str_cols ? NULL : ray_sym_domain_create_import(file);
+        int64_t sb = !sbound ? 0 : cdoms ? sbound[c] : sall;
+        if (sb < 0) sb = 0;
+        if (sbound && ray_env_flag("RAY_CSV_TRACE"))
+            ray_esc_fprintf(stderr,"parquet symfile: col=%.*s bound=%lld\n",cdoms && nm ? (int)ray_str_len(nm) : 4,
+                            cdoms && nm ? ray_str_ptr(nm) : ".sym",(long long)sb);
+        ray_sym_domain_t* d = str_cols ? NULL : ray_sym_domain_create_import(file,sb);
         if (!d) d = ray_sym_domain_open_or_create(file);
         if (!d) { err = ray_error("oom",NULL); goto done; }
         if (cdoms) cdoms[c] = d; else domain = d;
@@ -6234,7 +6290,7 @@ io_fail:
     err = ray_error(ray_err_code_str(e),"parquet: splayed write failed");
 done:
     for (int64_t c = 0; c < opened; c++) ray_col_stream_abort(&writers[c]);
-    ray_free_raw(writers); if (domain) ray_sym_domain_release(domain);
+    ray_free_raw(writers); ray_free_raw(sbound); if (domain) ray_sym_domain_release(domain);
     pq_release_doms(cdoms,r ? r->ncols : 0); ray_parquet_close(r);
     if (err && RAY_IS_ERR(err) && staged) err = pq_unstage(err,staging);
     return err;

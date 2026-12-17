@@ -112,7 +112,7 @@ ray_sym_domain_t* ray_sym_domain_open_or_create(const char* path);
  * writeback; durable: cut and sync) and release only.  Not cached by path.
  * NULL where unsupported or on failure; the caller then uses
  * ray_sym_domain_open_or_create. */
-ray_sym_domain_t* ray_sym_domain_create_import(const char* path);
+ray_sym_domain_t* ray_sym_domain_create_import(const char* path, int64_t bytes);   /* bytes: ray_symimp_create */
 /* Such a domain's interning counts (RAY_CSV_TRACE), as ray_symimp_stats
  * gives them (table/symimp.h).  False for any other domain. */
 struct ray_symimp_stats_s;

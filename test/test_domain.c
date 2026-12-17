@@ -3841,7 +3841,10 @@ static test_result_t test_domain_find_few_passes(void) {
  * grow past their first size.  A string gets one position whoever adds it,
  * "" is position 0, the count is the distinct strings plus one, and after
  * the durable flush the file reopens as an ordinary domain with every
- * string at its position. */
+ * string at its position.  Run twice: with no bound on the file (its 1 GiB
+ * first mapping), and with a 1 MiB bound that falls short, so the file is
+ * mapped again, 4 times larger, three times while the lookups and appends
+ * run. */
 #define IMP_SHARED 100000
 #define IMP_OWN    800000
 #define IMP_N      (IMP_SHARED + IMP_OWN)
@@ -3872,13 +3875,13 @@ static void imp_task(void* raw, uint32_t wid, int64_t start, int64_t end) {
     int64_t per = IMP_OWN / IMP_TASKS;
     imp_range(c, IMP_SHARED + start * per, IMP_SHARED + (start + 1) * per);
 }
-static test_result_t test_domain_import_dict(void) {
+static test_result_t import_dict_run(int64_t bytes) {
     const char* p = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_imp");
     unlink(p);
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(8), RAY_OK);
     ray_pool_t* pool = ray_pool_get();
-    ray_sym_domain_t* dom = ray_sym_domain_create_import(p);
+    ray_sym_domain_t* dom = ray_sym_domain_create_import(p, bytes);
     if (!dom) { ray_pool_destroy(); SKIP("import dictionary unsupported here"); }
     TEST_ASSERT_EQ_I(ray_sym_domain_count(dom), 1);
     TEST_ASSERT_EQ_I(ray_sym_domain_intern(dom, "", 0), 0);
@@ -3917,6 +3920,10 @@ static test_result_t test_domain_import_dict(void) {
     unlink(ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_imp.lk"));
     PASS();
 }
+static test_result_t test_domain_import_dict(void) {
+    test_result_t r = import_dict_run(0);
+    return r.status != TEST_PASS ? r : import_dict_run((int64_t)1 << 20);
+}
 /* An import holds one import dictionary a symbol column (.parquet.splayed's
  * per-column symbol files): none keeps a descriptor open, so a wide import
  * needs no more descriptors than its column writers.  16 dictionaries, each
@@ -3935,7 +3942,7 @@ static test_result_t test_domain_import_dict_fds(void) {
     for (int k = 0; k < K; k++) {
         TEST_PATHF(path[k], "%s%d", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_impfd"), k);
         unlink(path[k]);
-        d[k] = ray_sym_domain_create_import(path[k]);
+        d[k] = ray_sym_domain_create_import(path[k], 4096);
         if (!d[k]) { for (int j = 0; j < k; j++) ray_sym_domain_release(d[j]); SKIP("import dictionary unsupported here"); }
     }
     TEST_ASSERT_EQ_I(imp_open_fds(), fds);
@@ -3960,6 +3967,49 @@ static test_result_t test_domain_import_dict_fds(void) {
         TEST_PATHF(side, "%s.ix", path[k]); unlink(side);
         TEST_PATHF(side, "%s.ixh", path[k]); unlink(side);
     }
+    PASS();
+}
+/* A wide import: 200 import dictionaries open at once, one a symbol column,
+ * each mapping the address space its file's bound asks (4 KiB here, so the
+ * 1 MiB least).  A terabyte each would pass the 128 TiB a process can map
+ * after some 120 of them, and then their mappings and the heap's fail.  Every one interns and flushes, and every
+ * file reopens with its string. */
+static test_result_t test_domain_import_dict_many(void) {
+    enum { K = 200 };
+    char (*path)[256] = (char (*)[256])ray_sys_alloc((size_t)K * 256);
+    ray_sym_domain_t** d = (ray_sym_domain_t**)ray_sys_alloc((size_t)K * sizeof(*d));
+    TEST_ASSERT_TRUE(path && d);
+    int made = 0, bad = 0;
+    for (int k = 0; k < K; k++) {
+        TEST_PATHF(path[k], "%s%d", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_impmany"), k);
+        unlink(path[k]);
+        d[k] = ray_sym_domain_create_import(path[k], 4096);
+        if (!d[k]) break;
+        made++;
+    }
+    char buf[32];
+    for (int k = 0; k < made; k++) {
+        int l = snprintf(buf, sizeof(buf), "column-%d", k);
+        if (ray_sym_domain_intern(d[k], buf, (size_t)l) != 1 ||
+            ray_sym_domain_flush_append(d[k], true) != RAY_OK) bad++;
+    }
+    for (int k = 0; k < made; k++) ray_sym_domain_release(d[k]);
+    for (int k = 0; k < made; k++) {
+        ray_sym_domain_t* re = ray_sym_domain_open(path[k]);
+        int l = snprintf(buf, sizeof(buf), "column-%d", k);
+        if (!re || ray_sym_domain_count(re) != 2 || ray_sym_domain_find(re, buf, (size_t)l) != 1) bad++;
+        if (re) ray_sym_domain_release(re);
+        char side[300];
+        unlink(path[k]);
+        TEST_PATHF(side, "%s.lk", path[k]); unlink(side);
+        TEST_PATHF(side, "%s.ix", path[k]); unlink(side);
+        TEST_PATHF(side, "%s.ixh", path[k]); unlink(side);
+    }
+    ray_sys_free(path);
+    ray_sys_free(d);
+    if (made == 0) SKIP("import dictionary unsupported here");
+    TEST_ASSERT_EQ_I(made, K);
+    TEST_ASSERT_EQ_I(bad, 0);
     PASS();
 }
 /* The import dictionary frees a shard table it replaced once no lookup can
@@ -3989,7 +4039,7 @@ static bool imp_intern_serial(ray_sym_domain_t* dom, int64_t lo, int64_t hi) {
 static test_result_t test_domain_import_dict_reclaim(void) {
     const char* p = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_impr");
     unlink(p);
-    ray_sym_domain_t* dom = ray_sym_domain_create_import(p);
+    ray_sym_domain_t* dom = ray_sym_domain_create_import(p, 0);
     if (!dom) SKIP("import dictionary unsupported here");
     TEST_ASSERT_TRUE(imp_intern_serial(dom, 0, 300000));
     /* one more new string: the last batch's replaced tables are freed by
@@ -4033,7 +4083,7 @@ static test_result_t test_domain_import_dict_tags(void) {
     const char* p = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_impt");
     unlink(p);
     imp_trace_env(true);
-    ray_sym_domain_t* dom = ray_sym_domain_create_import(p);
+    ray_sym_domain_t* dom = ray_sym_domain_create_import(p, 0);
     imp_trace_env(false);
     if (!dom) SKIP("import dictionary unsupported here");
     enum { N = IMP_SPREAD + IMP_SAME };
@@ -4080,7 +4130,7 @@ static test_result_t test_domain_import_dict_tags(void) {
     unlink(p);
     unlink(ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_impt.lk"));
     /* made without the trace: the same positions, no counts */
-    dom = ray_sym_domain_create_import(p);
+    dom = ray_sym_domain_create_import(p, 0);
     TEST_ASSERT_NOT_NULL(dom);
     TEST_ASSERT_TRUE(ray_sym_domain_intern_batch64(dom, IMP_SPREAD, strs, lens, hs, again));
     for (int i = IMP_SPREAD; i < N; i++)
@@ -4172,7 +4222,7 @@ static test_result_t test_domain_import_dict_reserve(void) {
     int timeouts = 0, bad = 0;
     for (int round = 0; round <= 16; round++) {
         unlink(p);
-        ray_sym_domain_t* dom = ray_sym_domain_create_import(p);
+        ray_sym_domain_t* dom = ray_sym_domain_create_import(p, 0);
         if (!dom) {
             ray_sys_free(bufs); ray_sys_free(strs); ray_sys_free(lens); ray_sys_free(hs); ray_sys_free(want);
             ray_sys_free(outs); ray_sys_free(fbuf); ray_sys_free(fs); ray_sys_free(fl); ray_sys_free(fh);
@@ -4249,7 +4299,7 @@ static test_result_t test_domain_import_dict_reserve(void) {
 static test_result_t test_domain_import_write_past_size(void) {
     const char* p = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_impw");
     unlink(p);
-    ray_sym_domain_t* dom = ray_sym_domain_create_import(p);
+    ray_sym_domain_t* dom = ray_sym_domain_create_import(p, 0);
     if (!dom) SKIP("import dictionary unsupported here");
     ray_symimp_t* imp = ray_sym_domain_import(dom);
     TEST_ASSERT_NOT_NULL(imp);
@@ -4300,7 +4350,7 @@ static test_result_t test_domain_sk4_reserve_kept_freed(void) {
     for (int round = 0; round < 17; round++) {
         unlink(p);
         int64_t c0 = ray_heap_anon_committed();
-        ray_sym_domain_t* dom = ray_sym_domain_create_import(p);
+        ray_sym_domain_t* dom = ray_sym_domain_create_import(p, 0);
         if (!dom) {
             ray_sys_free(bufs); ray_sys_free(strs); ray_sys_free(lens); ray_sys_free(hs); ray_sys_free(want); ray_sys_free(outs);
             SKIP("import dictionary unsupported here");
@@ -4960,7 +5010,7 @@ static test_result_t test_domain_index_writers(void) {
     TEST_PATHF(pix, "%s.ix", p);
     unlink(p);
     unlink(pix);
-    dom = ray_sym_domain_create_import(p);
+    dom = ray_sym_domain_create_import(p, 0);
     if (dom) {
         for (int64_t i = 1; i < N; i++)
             TEST_ASSERT_EQ_I(ray_sym_domain_intern(dom, ix_va.s[i], ix_va.l[i]), i);
@@ -5065,7 +5115,7 @@ static test_result_t test_domain_index_new_file_removes(void) {
                                     : ray_sym_domain_flush_append(dom, false), RAY_OK);
             ray_sym_domain_release(dom);
         } else if (w == 2) {
-            ray_sym_domain_t* dom = ray_sym_domain_create_import(TMP_DOM_SYM_PATH);
+            ray_sym_domain_t* dom = ray_sym_domain_create_import(TMP_DOM_SYM_PATH, 0);
             if (!dom) continue;
             ray_sym_domain_release(dom);
         } else {
@@ -5836,6 +5886,7 @@ const test_entry_t domain_entries[] = {
     { "domain/append_failed", test_domain_append_failed, domain_setup, domain_teardown },
     { "domain/import_dict", test_domain_import_dict, domain_setup, domain_teardown },
     { "domain/import_dict_fds", test_domain_import_dict_fds, domain_setup, domain_teardown },
+    { "domain/import_dict_many", test_domain_import_dict_many, domain_setup, domain_teardown },
     { "domain/import_dict_reclaim", test_domain_import_dict_reclaim, domain_setup, domain_teardown },
     { "domain/import_dict_tags", test_domain_import_dict_tags, domain_setup, domain_teardown },
     { "domain/import_dict_reserve", test_domain_import_dict_reserve, domain_setup, domain_teardown },
