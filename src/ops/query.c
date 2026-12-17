@@ -60980,7 +60980,11 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
             for (int64_t j = 0; j < i && !duplicate_key; j++)
                 if (d_elems[j * 2]->i64 == k->i64) duplicate_key = true;
             if (duplicate_key) {
-                fail_err = ray_error("domain", "by-dict has duplicate key");
+                ray_t* nm = ray_sym_str(k->i64);
+                fail_err = nm ? ray_error("domain", "select: duplicate by: key `%.*s`",
+                                          (int)ray_str_len(nm), ray_str_ptr(nm))
+                              : ray_error("domain", "select: duplicate by: key");
+                if (nm) ray_release(nm);
                 failed = true; break;
             }
             /* Collision check: if the dict key already exists in the
@@ -70740,7 +70744,8 @@ static ray_t* restricted_named_target(const char* form) {
 
 /* An update output named twice adds two columns of that name when the
  * table holds none (#2607): that error, else NULL.  One the table holds is
- * written by the first, as before. */
+ * written by the first, as before, except under by:, whose grouped path
+ * appended the second as another column of that name (#3000): refused. */
 static ray_t* update_new_output_twice(ray_t* dict, ray_t* tbl) {
     ray_t* keys = ray_dict_slots(dict)[0];
     if (!keys || keys->type != RAY_SYM || keys->len < 2) return NULL;
@@ -70748,13 +70753,16 @@ static ray_t* update_new_output_twice(ray_t* dict, ray_t* tbl) {
     int64_t where_id = ray_sym_intern("where", 5);
     int64_t by_id    = ray_sym_intern("by",    2);
     const void* kd = ray_data(keys);
+    bool grouped = false;
+    for (int64_t i = 0; i < keys->len; i++)
+        if (ray_read_sym(kd, i, RAY_SYM, keys->attrs) == by_id) { grouped = true; break; }
     for (int64_t i = 1; i < keys->len; i++) {
         int64_t id = ray_read_sym(kd, i, RAY_SYM, keys->attrs);
         if (id == from_id || id == where_id || id == by_id) continue;
         for (int64_t j = 0; j < i; j++) {
             if (ray_read_sym(kd, j, RAY_SYM, keys->attrs) != id) continue;
             ray_col_meta_t m;
-            if (ray_table_col_meta(tbl, id, &m)) break;
+            if (!grouped && ray_table_col_meta(tbl, id, &m)) break;
             ray_t* nm = ray_sym_str(id);
             ray_t* e = nm ? ray_error("domain", "update: duplicate column name `%.*s`",
                                       (int)ray_str_len(nm), ray_str_ptr(nm))
