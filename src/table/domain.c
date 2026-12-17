@@ -239,7 +239,7 @@ typedef struct dom_blk_s {
      * allocation's own (computed from the records); NULL when none */
     const uint64_t* bh;
     uint64_t*      own_bh;
-    /* bh is the mapped sidecar's (its slots summed to its header at open).  A
+    /* bh is the mapped sidecar's (its header read at open, no slot).  A
      * writer appends to that file in place, so of its slots only those of
      * the blocks before the last one are this image's for good; the last
      * block's hash and the sum of them all are the header's as it was
@@ -1277,10 +1277,11 @@ static dom_blk_t* dom_ix_load(const char* path, const uint8_t* map, size_t size,
  * reader that keeps it mapped sees later appends, and holds to what cannot
  * change under an append: the slots of the blocks before its image's last
  * one.  The last block's hash, which an append replaces, is in the header,
- * with the sum of all the hashes: an open sums the slots against it and
- * keeps both; a remount sums them again (dom_blk_bh_usable), so a mismatch
- * there is a write over the file since the open.  The slot of the last
- * block is never read.
+ * with the sum of all the hashes: an open keeps both and reads no slot (a
+ * table's open stays at the header's page); a remount sums the slots
+ * against them (dom_blk_bh_usable), so a mismatch there is a write over
+ * the file since the open, or a sidecar left damaged: refused whole.  The
+ * slot of the last block is never read.
  *
  * A process that dies between the slots and the header leaves the header
  * of the image before: stale for the file, which has its new count by then,
@@ -1343,9 +1344,9 @@ int64_t ray_sym_domain_test_ixh_written(void) { return atomic_load(&g_ixh_writte
 /* The hashes the sidecar of `path` holds for the image of `count` entries
  * and identity `id` (whose size is the records' end): the mapped sidecar's
  * slots (*m / *msz, for the caller to keep while the hashes are used) and
- * its header (*x: the last block's hash and the sum), or NULL.  The slots
- * are held to the header's sum here: a sidecar that does not sum when it
- * is opened is not this image's, and the records are hashed anew. */
+ * its header (*x: the last block's hash and the sum), or NULL.  Only the
+ * header is read: the slots are paged in when a remount compares them
+ * (dom_blk_bh_usable sums them against the header kept here). */
 static const uint64_t* dom_ixh_load(const char* path, int64_t count, const ray_file_id_t* id,
                                     void** m, size_t* msz,
                                     ray_file_id_t* hid_out, dom_ixhh_t* x) {
@@ -1363,7 +1364,6 @@ static const uint64_t* dom_ixh_load(const char* path, int64_t count, const ray_f
               x->stamp == dom_id_stamp(id) && x->cap >= (uint64_t)n &&
               (sz - DOM_IXH_HDR) / sizeof(uint64_t) >= x->cap;
     const uint64_t* bh = (const uint64_t*)(map + DOM_IXH_HDR);
-    if (ok) ok = dom_ixh_sum(bh, n, x->last) == x->sum;
     if (!ok) { ray_vm_unmap_file(map, sz); return NULL; }
     if (hid_out) *hid_out = hid;
     *m = map; *msz = sz;
