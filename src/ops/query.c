@@ -21369,7 +21369,7 @@ static ray_t* ifc_eval_conds(ray_t* et, int64_t m, ray_t** conds, int k, const i
  * rank, into out[used].  1 when served, 0 when the conditions are no such
  * program, -1 cancelled. */
 static int ifc_conds_by_code(ray_t* tbl, ray_t* C, int64_t col, ray_t** conds, int k, const int64_t* names,
-                             ray_t* const* exprs, int n_al, uint32_t used_al, const uint64_t* bits,
+                             ray_t* const* exprs, int n_al, uint32_t used_al, int64_t dn, const uint64_t* bits,
                              const uint32_t* prefix, int64_t used, const uint8_t* val, uint8_t* out) {
     ray_graph_t* g = ray_graph_new(tbl);
     if (!g) return 0;
@@ -21400,7 +21400,7 @@ static int ifc_conds_by_code(ray_t* tbl, ray_t* C, int64_t col, ray_t** conds, i
     int rc = 0;
     if (ok && !g->compile_err) {
         for (int i = 0; i < k; i++) cops[i] = &g->nodes[c_ids[i]];
-        rc = ray_str_code_chain(g, cops, k, col, C, bits, prefix, used, val, out);
+        rc = ray_str_code_chain(g, cops, k, col, C, dn, bits, prefix, used, val, out);
     }
     ray_graph_free(g);
     return rc;
@@ -21479,7 +21479,7 @@ static ray_t* select_if_coded(ray_t* v, ray_t* tbl, const int64_t* names, ray_t*
         if (used > 0) {
             arm = (uint8_t*)scratch_alloc(&arm_hdr, (size_t)used + (size_t)dn);
             if (arm && ifc_conds_by_code(tbl, C, rd.cols[0], conds, k, names, exprs, n_al, rd.used,
-                                         bits, prefix, used, c.val, arm) <= 0) {
+                                         dn, bits, prefix, used, c.val, arm) <= 0) {
                 scratch_free(arm_hdr);
                 arm_hdr = NULL;
                 arm = NULL;

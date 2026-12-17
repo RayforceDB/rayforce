@@ -304,7 +304,7 @@
 ;; operators answer (a bitmap of it would outweigh the rows).
 (set scr (fn [] (at (.sys.mem) 'str-code-runs)))
 (set same (fn [a b] (and (== (type a) (type b)) (and (== (count a) (count b)) (all (== a b))))))
-(count ['TM 'A 'B 'NS 'NT 'NF 'GS 'GT 'KS 'KT 'f 'np 'k 'c 'd 'n 'b 'kind 'lb 'sc 'hq 'al 'hh 'm 'TF 'PS 'PT 'TP 'c0 'm0]) -- 30
+(count ['TM 'A 'B 'NS 'NT 'NF 'GS 'GT 'KS 'KT 'f 'np 'k 'c 'd 'n 'b 'kind 'lb 'sc 'hq 'al 'hh 'm 'TF 'PS 'PT 'TP 'TQ 'c0 'm0]) -- 31
 (set qt (fn [j] (if (== 0 (% j 11)) "" (concat (format "%://Host%.Org/P%" (if (== 0 (% j 3)) "HTTPS" "http") (% j 13) j) (at [".HTML" ".php" "/" ".Asp?x=1" "?a=1&b=2" "?a=1&b=2&c=3&d"] (% j 6))))))
 (set ut (map (fn [k] (qt (% (* 7 k) 1500))) i))
 (set TM (table [u v] (list (as 'SYM ut) i)))
@@ -394,6 +394,13 @@
 (set c0 (scr))
 (same (at (select {from: TP n: (strlen u)}) 'n) (at (select {from: TT n: (strlen u)}) 'n)) -- true
 (same (at (select {from: TP b: (like (lower u) "*.html")}) 'b) (at (select {from: TT b: (like (lower u) "*.html")}) 'b)) -- true
+(>= (- (scr) c0) 2) -- true
+;; one partition: the where:'s rows of its one segment only
+(.db.splayed.set "/tmp/rf_test_strcode/q/1/t/" (table [u v] (list (as 'SYM ut) i)))
+(set TQ (.db.parted.get "/tmp/rf_test_strcode/q/" 't))
+(set c0 (scr))
+(same (at (select {from: TQ np: (+ (- (strlen u) (strlen (replace u "&" ""))) 1) v: v where: (not (nil? (str-find u "?")))}) 'np) (at NT 'np)) -- true
+(same (at (select {from: TQ k: (if (like (lower u) "*.html") 1 (like u "*/") 2 3) v: v where: (> v 3000)}) 'k) (at (select {from: TT k: (if (like (lower u) "*.html") 1 (like u "*/") 2 3) v: v where: (> v 3000)}) 'k)) -- true
 (>= (- (scr) c0) 2) -- true
 (.sys.exec "rm -rf /tmp/rf_test_strcode") -- 0
 

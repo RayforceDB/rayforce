@@ -19,6 +19,7 @@
 #include "lang/internal.h"
 #include "lang/env.h"
 #include "table/sym.h"
+#include "table/domain.h"   /* ray_sym_domain_compress: a compressed symfile */
 #include "store/enccol.h"   /* ray_enccol_of: decoded bytes of a generation-2 column */
 #include "store/col.h"      /* ray_col_save_gen */
 #include <math.h>
@@ -1165,18 +1166,46 @@ static test_result_t test_text_projection_add_col_fails(void) {
  * the rows use (ray_str_code_exec): each value, as a projection, under a
  * where:, as a by-dict key and as an aggregate's input, is the value the
  * row-wise operators give over the same SYM column (the path off), byte for
- * byte; the path ran (str-code-runs) where it is to, and not for a bare
- * like or comparison of the column, nor for a value of two columns.  With
- * a cap of 4096 codes a round a value over the 5455 codes the rows use
- * takes two rounds, the values the same. */
+ * byte — over the global table's symbols, a FILE domain and a compressed
+ * (FSST) one; values a byte, two bytes or eight a code, negatives, and a
+ * plan of shared nodes (30 nested lets, 30 nested calls of a helper: once
+ * an entry each, not 2^30 times).  The path ran (str-code-runs) where it
+ * is to, and not for a bare like or comparison of the column, nor for a
+ * value of two columns.  With a cap of 4096 codes a round a value over the
+ * 5455 codes the rows use takes two rounds, the values the same. */
 static test_result_t test_str_code_route(void) {
     static const char* const setup =
         "(set N 30000) (set i (til N)) (set j (% (* 7 i) 6000)) "
         "(set qt (fn [k] (if (== 0 (% k 11)) \"\" (concat (format \"%://Host%.Org/P%\" (if (== 0 (% k 3)) \"HTTPS\" \"http\") (% k 13) k) "
         "(at [\".HTML\" \".php\" \"/\" \".Asp?x=1\" \"?a=1&b=2\" \"?a=1&b=2&c=3&d\"] (% k 6)))))) "
-        "(set T (table [u w v] (list (as 'SYM (map qt j)) (% i 5) i))) 0";
+        "(set T0 (table [u w v] (list (as 'SYM (map qt j)) (% i 5) i))) "
+        "(set dbl (fn [x] (+ x x))) "
+        "(.sys.exec \"rm -rf /tmp/rf_test_strcode_c\") "
+        "(.db.splayed.set \"/tmp/rf_test_strcode_c/f/\" T0 \"/tmp/rf_test_strcode_c/f.sym\") "
+        "(.db.splayed.set \"/tmp/rf_test_strcode_c/z/\" T0 \"/tmp/rf_test_strcode_c/z.sym\") 0";
     ray_t* r = ray_eval_str(setup);
     TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(ray_sym_domain_compress("/tmp/rf_test_strcode_c/z.sym"), RAY_OK);
+    r = ray_eval_str("(do (set TF (.db.splayed.get \"/tmp/rf_test_strcode_c/f/\" \"/tmp/rf_test_strcode_c/f.sym\")) "
+                     "(set TZ (.db.splayed.get \"/tmp/rf_test_strcode_c/z/\" \"/tmp/rf_test_strcode_c/z.sym\")) 0)");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    /* the shared plans: a0 = strlen, a(i+1) = a(i) + a(i), thirty deep */
+    static char lets[2048], calls[1024];
+    {
+        int l = snprintf(lets, sizeof lets, "(select {from: T n: (let a0 (strlen u) ");
+        for (int k = 1; k < 30; k++) l += snprintf(lets + l, sizeof lets - (size_t)l, "(let a%d (+ a%d a%d) ", k, k - 1, k - 1);
+        l += snprintf(lets + l, sizeof lets - (size_t)l, "(+ a29 a29)");
+        for (int k = 0; k < 30; k++) l += snprintf(lets + l, sizeof lets - (size_t)l, ")");
+        snprintf(lets + l, sizeof lets - (size_t)l, "})");
+        int o = snprintf(calls, sizeof calls, "(select {from: T n: ");
+        for (int k = 0; k < 30; k++) o += snprintf(calls + o, sizeof calls - (size_t)o, "(dbl ");
+        o += snprintf(calls + o, sizeof calls - (size_t)o, "(strlen u)");
+        for (int k = 0; k < 30; k++) o += snprintf(calls + o, sizeof calls - (size_t)o, ")");
+        snprintf(calls + o, sizeof calls - (size_t)o, "})");
+    }
+    /* runs: the count expected (over the FILE domains; the global table's
+     * may hold more than 64 symbols a row by now, its count not asserted),
+     * -1: at least one, -2: not asserted */
     const struct { const char* q; int runs; } cases[] = {
         { "(select {from: T n: (strlen u)})", 1 },
         { "(select {from: T f: (str-find u \"?\") b: (not (nil? (str-find u \"?\")))})", 2 },
@@ -1184,38 +1213,50 @@ static test_result_t test_str_code_route(void) {
         { "(select {from: T np: (+ (- (strlen u) (strlen (replace u \"&\" \"\"))) 1) v: v where: (not (nil? (str-find u \"?\")))})", -1 },
         { "(select {from: T b: (like (lower u) \"*.html\") c: (if (like (upper u) \"*/P1*\") 1 0) v: v where: (> v 9000)})", 2 },
         { "(select {from: T x: (if (>= (strlen u) 30) 10 (div (strlen u) 5)) y: (* 3 (strlen (trim u))) v: v})", -1 },
+        { "(select {from: T a: (* (strlen u) 1000) b: (* (strlen u) 1000000000) c: (- 0 (strlen u))})", 3 },
+        { "(select {from: T e: (== (lower u) \"http://host1.org/p1.php\") t: (strlen (trim u)) r: (strlen (replace u \"&\" \"<amp>\"))})", 3 },
         { "(select {from: T by: {k: (if (== u \"\") 1 (like u \"*=*\") 3 (like (lower u) \"https://*\") 4 2) w: w} c: (count v) asc: [k w]})", 1 },
         { "(select {from: T by: {k: (if (nil? (str-find u \"?\")) 0 1)} n: (count v) a: (avg (strlen u)) h: (sum (if (like (lower u) \"*.html*\") 1 0)) where: (!= u \"\") asc: k})", -1 },
         { "(select {from: T m: (like u \"*.php\") e: (== u \"\") ne: (!= u \"\")})", 0 },
         { "(select {from: T m: (if (like u \"*.php\") w 0)})", 0 },
+        { lets, 1 },
+        { calls, -2 },
     };
-    char q[1024];
-    for (int capped = 0; capped < 2; capped++) {
-        ray_str_code_round_ranks_set_for_test(capped ? 4096 : 0);
-        for (size_t c = 0; c < sizeof(cases)/sizeof(cases[0]); c++) {
-            ray_str_code_off_for_test(true);
-            snprintf(q, sizeof q, "(set O %s)", cases[c].q);
-            r = ray_eval_str(q);
-            ray_str_code_off_for_test(false);
-            TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
-            int64_t runs0 = ray_string_str_code_runs(), rounds0 = ray_string_str_code_rounds();
-            snprintf(q, sizeof q, "(set R %s)", cases[c].q);
-            r = ray_eval_str(q);
-            TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
-            int64_t runs = ray_string_str_code_runs() - runs0, rounds = ray_string_str_code_rounds() - rounds0;
-            if (cases[c].runs >= 0)
-                TEST_ASSERT_FMT(runs == cases[c].runs, "%s: %lld runs", cases[c].q, (long long)runs);
-            else
-                TEST_ASSERT_FMT(runs >= 1, "%s: %lld runs", cases[c].q, (long long)runs);
-            if (capped && runs > 0)
-                TEST_ASSERT_FMT(rounds > runs, "%s: %lld rounds of %lld runs", cases[c].q, (long long)rounds, (long long)runs);
-            r = ray_eval_str("(and (all (== (cols R) (cols O))) (all (map (fn [c] (and (== (type (at R c)) (type (at O c))) (all (== (at R c) (at O c))))) (cols R))))");
-            TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-            TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "%s (capped %d): the row-wise values", cases[c].q, capped);
-            ray_release(r);
+    static const char* const tables[] = { "T0", "TF", "TZ" };
+    char q[4096];
+    for (int tb = 0; tb < 3; tb++) {
+        snprintf(q, sizeof q, "(do (set T %s) 0)", tables[tb]);
+        r = ray_eval_str(q);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+        for (int capped = 0; capped < 2; capped++) {
+            ray_str_code_round_ranks_set_for_test(capped ? 4096 : 0);
+            for (size_t c = 0; c < sizeof(cases)/sizeof(cases[0]); c++) {
+                ray_str_code_off_for_test(true);
+                snprintf(q, sizeof q, "(set O %s)", cases[c].q);
+                r = ray_eval_str(q);
+                ray_str_code_off_for_test(false);
+                TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+                int64_t runs0 = ray_string_str_code_runs(), rounds0 = ray_string_str_code_rounds();
+                snprintf(q, sizeof q, "(set R %s)", cases[c].q);
+                r = ray_eval_str(q);
+                TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+                int64_t runs = ray_string_str_code_runs() - runs0, rounds = ray_string_str_code_rounds() - rounds0;
+                if (tb > 0 && cases[c].runs >= 0)
+                    TEST_ASSERT_FMT(runs == cases[c].runs, "%s over %s: %lld runs", cases[c].q, tables[tb], (long long)runs);
+                else if (tb > 0 && cases[c].runs == -1)
+                    TEST_ASSERT_FMT(runs >= 1, "%s over %s: %lld runs", cases[c].q, tables[tb], (long long)runs);
+                if (capped && runs > 0 && cases[c].runs != 0)
+                    TEST_ASSERT_FMT(rounds > runs, "%s over %s: %lld rounds of %lld runs", cases[c].q, tables[tb], (long long)rounds, (long long)runs);
+                r = ray_eval_str("(and (all (== (cols R) (cols O))) (all (map (fn [c] (and (== (type (at R c)) (type (at O c))) (all (== (at R c) (at O c))))) (cols R))))");
+                TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+                TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "%s over %s (capped %d): the row-wise values", cases[c].q, tables[tb], capped);
+                ray_release(r);
+            }
         }
     }
     ray_str_code_round_ranks_set_for_test(0);
+    r = ray_eval_str("(do (set T 0) (set TF 0) (set TZ 0) (set R 0) (set O 0) (.sys.exec \"rm -rf /tmp/rf_test_strcode_c\"))");
+    if (r) ray_release(r);
     PASS();
 }
 

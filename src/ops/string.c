@@ -2555,9 +2555,9 @@ static void sc_reset(sc_prog_t* p) {
 
 /* The values an I64 node can take when they are its constants' (an `if`
  * of constant arms): their least and greatest, or false. */
-static bool sc_const_range(const sc_prog_t* p, int i, int64_t* lo, int64_t* hi, int depth) {
+static bool sc_const_range(const sc_prog_t* p, int i, int64_t* lo, int64_t* hi, int* left) {
     const sc_node_t* t = &p->n[i];
-    if (depth > 64) return false;
+    if (--*left < 0) return false;   /* a plan of shared nodes: its tree is not walked whole */
     if (t->kind == SCK_CONST) {
         if (t->k == NULL_I64) return false;
         *lo = *hi = t->k;
@@ -2565,7 +2565,7 @@ static bool sc_const_range(const sc_prog_t* p, int i, int64_t* lo, int64_t* hi, 
     }
     if (t->kind != SCK_IF) return false;
     int64_t l1, h1, l2, h2;
-    if (!sc_const_range(p, t->b, &l1, &h1, depth + 1) || !sc_const_range(p, t->c, &l2, &h2, depth + 1)) return false;
+    if (!sc_const_range(p, t->b, &l1, &h1, left) || !sc_const_range(p, t->c, &l2, &h2, left)) return false;
     *lo = l1 < l2 ? l1 : l2;
     *hi = h1 > h2 ? h1 : h2;
     return true;
@@ -2602,7 +2602,7 @@ static bool sc_compile_value(sc_prog_t* p, ray_graph_t* g, ray_op_t* op) {
     p->roots[0] = (int16_t)r;
     p->nroots = 1;
     int64_t lo, hi;
-    if (t->cls == SC_INT && sc_const_range(p, r, &lo, &hi, 0) && (uint64_t)hi - (uint64_t)lo < 255) {
+    if (t->cls == SC_INT && sc_const_range(p, r, &lo, &hi, &(int){ SC_MAX_NODES }) && (uint64_t)hi - (uint64_t)lo < 255) {
         p->small = true;
         p->smin = lo;
     }
@@ -2626,6 +2626,11 @@ typedef struct {
     size_t                   cap[SC_MAX_NODES];
     size_t                   ml[SC_MAX_NODES];
     uint32_t                 mep[SC_MAX_NODES];
+    /* a node's BOOL or I64 value for this entry (vep == epoch): a node the
+     * plan shares (a let, an inlined helper) is evaluated once an entry,
+     * as its operator runs once, however many nodes read it */
+    int64_t                  v[SC_MAX_NODES];
+    uint32_t                 vep[SC_MAX_NODES];
     bool                     oom;
     const uint8_t*           fold;        /* [2][256]: tolower, toupper of each byte */
     /* a plain file's record cursor: the sweep reads its codes in ascending
@@ -2728,7 +2733,24 @@ static void sc_text(sc_eval_t* e, int i, const char** sp, size_t* sl) {
 
 static bool sc_bool(sc_eval_t* e, int i);
 
+static int64_t sc_int_of(sc_eval_t* e, int i);
+static bool sc_bool_of(sc_eval_t* e, int i);
+
 static int64_t sc_int(sc_eval_t* e, int i) {
+    const sc_node_t* t = &e->p->n[i];
+    if (t->kind == SCK_CONST) return t->k;
+    if (e->vep[i] != e->epoch) { e->v[i] = sc_int_of(e, i); e->vep[i] = e->epoch; }
+    return e->v[i];
+}
+
+static bool sc_bool(sc_eval_t* e, int i) {
+    const sc_node_t* t = &e->p->n[i];
+    if (t->kind == SCK_CONST) return t->k != 0;
+    if (e->vep[i] != e->epoch) { e->v[i] = sc_bool_of(e, i); e->vep[i] = e->epoch; }
+    return e->v[i] != 0;
+}
+
+static int64_t sc_int_of(sc_eval_t* e, int i) {
     const sc_node_t* t = &e->p->n[i];
     switch (t->kind) {
     case SCK_CONST: return t->k;
@@ -2788,7 +2810,7 @@ static inline bool sc_contains(const char* s, size_t n, const char* lit, size_t 
     return false;
 }
 
-static bool sc_bool(sc_eval_t* e, int i) {
+static bool sc_bool_of(sc_eval_t* e, int i) {
     const sc_node_t* t = &e->p->n[i];
     switch (t->kind) {
     case SCK_CONST: return t->k != 0;
@@ -2942,7 +2964,7 @@ static void sc_sweep_fn(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
     int64_t mn = INT64_MAX, mx = INT64_MIN;
     bool any_null = false;
     for (int64_t w = w_lo; w < w_hi; w++) {
-        if (((w - w_lo) & 255) == 0 && pool_cancelled(c->pool)) break;
+        if (((w - w_lo) & 63) == 0 && pool_cancelled(c->pool)) break;
         uint64_t bits = c->bits[w];
         if (!bits) continue;
         int64_t k = (int64_t)c->prefix[w] - c->r0;
@@ -3278,23 +3300,33 @@ bool ray_str_code_ok(ray_graph_t* g, ray_op_t* op) {
     sc_prog_t* p = (sc_prog_t*)scratch_alloc(&hdr, sizeof *p);
     if (!p) return false;
     bool ok = sc_compile_value(p, g, op);
+    if (ok) {
+        /* the column read, and not a few rows of a large dictionary (sc_run
+         * leaves those to the operators) */
+        ray_t* col = NULL; sc_seg_t* segs = NULL; int nseg = 0; ray_t* seg_hdr = NULL;
+        struct ray_sym_domain_s* dom = NULL;
+        int64_t n = 0;
+        ok = sc_column(g, p, &col, &segs, &nseg, &seg_hdr, &dom, &n) &&
+             ((ray_sym_domain_count(dom) + 63) >> 6) <= n;
+        if (seg_hdr) scratch_free(seg_hdr);
+    }
     scratch_free(hdr);
     return ok;
 }
 
 /* The conditions conds[0..k) of an if chain (select_if_coded), each a
  * predicate of the one SYM column `col` (named col_sym in the table the
- * plan reads), over the codes bits/prefix mark (`used` of them):
+ * plan reads), over the codes bits/prefix mark (`used` of them, over the
+ * dn positions of the domain they were sized by):
  * for each, by rank, the index of the first condition that holds (k when
  * none) into out[used].  1 when served, 0 when not (the caller evaluates
  * the conditions as before), -1 cancelled. */
 int ray_str_code_chain(ray_graph_t* g, ray_op_t* const* conds, int k, int64_t col_sym, ray_t* col,
-                       const uint64_t* bits, const uint32_t* prefix, int64_t used,
+                       int64_t dn, const uint64_t* bits, const uint32_t* prefix, int64_t used,
                        const uint8_t* map, uint8_t* out) {
 #ifdef DEBUG
     if (g_str_code_off_test) return 0;
 #endif
-    if (k <= 0 || k > SC_CHAIN_MAX || k > 254 || !col || col->type != RAY_SYM) return 0;
     ray_t* hdr = NULL;
     sc_prog_t* p = (sc_prog_t*)scratch_alloc(&hdr, sizeof *p);
     if (!p) return 0;
@@ -3309,7 +3341,7 @@ int ray_str_code_chain(ray_graph_t* g, ray_op_t* const* conds, int k, int64_t co
     p->nroots = k;
     p->chain = true;
     p->chain_map = map;
-    if (!p->have_col || p->col_sym != col_sym || p->tbl_id != 0) goto done;
+    if (!p->have_col || p->col_sym != col_sym) goto done;
     {
         struct ray_sym_domain_s* dom = ray_sym_vec_domain(col);
         sc_run_t c;
@@ -3317,7 +3349,7 @@ int ray_str_code_chain(ray_graph_t* g, ray_op_t* const* conds, int k, int64_t co
         c.p = p;
         sc_fold_init(c.fold);
         c.pool = ray_pool_get();
-        c.dn = ray_sym_domain_count(dom);
+        c.dn = dn;   /* what bits and prefix were sized by (the domain may have grown since) */
         c.bits = (uint64_t*)bits;
         c.prefix = (uint32_t*)prefix;
         c.vw = 1;

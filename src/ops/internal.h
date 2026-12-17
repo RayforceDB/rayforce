@@ -2184,7 +2184,7 @@ int64_t ray_string_sym_map_same_runs(void);
 ray_t*  ray_str_code_exec(ray_graph_t* g, ray_op_t* op);
 bool    ray_str_code_ok(ray_graph_t* g, ray_op_t* op);
 int     ray_str_code_chain(ray_graph_t* g, ray_op_t* const* conds, int k, int64_t col_sym, ray_t* col,
-                           const uint64_t* bits, const uint32_t* prefix, int64_t used,
+                           int64_t dn, const uint64_t* bits, const uint32_t* prefix, int64_t used,
                            const uint8_t* map, uint8_t* out);
 int64_t ray_string_str_code_runs(void);
 int64_t ray_string_str_code_rounds(void);
