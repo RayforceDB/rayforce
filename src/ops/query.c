@@ -30508,9 +30508,9 @@ static bool cd_scatter_by_map(ray_t* tbl, ray_t** result, const int64_t* ids, in
         if (!rgid_mk_key_type_ok(bt) || (nk == 1 && bt == RAY_STR)) return false;
     }
     /* A lone key keeps the scatter's routes where they fit in memory
-     * (ray_cd_bounded_preferred's memory clause, which alone runs with no
-     * value column given — the key, its slot as stored, adds the 8 B a row
-     * they spend flattening a parted or decoding an encoded one) and the
+     * (ray_cd_slices_fit: their row buffers, and 8 B a row for each of the
+     * key and the first count's value column, as stored, that they flatten
+     * from parts or decode, where the map reads both by range) and the
      * measurements favour them (one key, 16 workers unless noted):
      *  - up to 50 000 groups, the per-group slices, unless the few-groups
      *    row-map kernel would take the shape (the map beats it: 100 M rows,
@@ -30531,15 +30531,12 @@ static bool cd_scatter_by_map(ray_t* tbl, ray_t** result, const int64_t* ids, in
             kc = ray_table_col(tbl, ids[0]);
             if (kc && RAY_IS_ERR(kc)) { *err = kc; return false; }   /* the query's error */
         }
-        if (!ray_cd_bounded_preferred(tbl, kc, NULL, NULL, nrows, n_groups)) {
-            bool by_map;
-            if (n_groups <= 50000) {
-                by_map = ray_cd_few_groups_kernel_ok(sel ? ray_rowsel_meta(sel)->total_pass : nrows, n_groups);
-            } else {
-                ray_t* src = cd_bounded_src_col(tbl, match_count_distinct(nonagg_exprs[0], tbl));
-                if (src && RAY_IS_ERR(src)) { *err = src; return false; }
-                by_map = ray_cd_map_preferred(kc, src, sel, nrows, n_groups);
-            }
+        ray_t* src = cd_bounded_src_col(tbl, match_count_distinct(nonagg_exprs[0], tbl));
+        if (src && RAY_IS_ERR(src)) { *err = src; return false; }
+        if (ray_cd_slices_fit(kc, src, nrows, n_groups)) {
+            bool by_map = n_groups <= 50000
+                ? ray_cd_few_groups_kernel_ok(sel ? ray_rowsel_meta(sel)->total_pass : nrows, n_groups)
+                : ray_cd_map_preferred(kc, src, sel, nrows, n_groups);
             if (!by_map) {
                 ray_profile_tick("count-distinct: lone key on the scatter's routes");
                 return false;

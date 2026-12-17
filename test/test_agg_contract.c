@@ -6401,7 +6401,7 @@ static test_result_t test_cd_bounded_filtered(void) {
  * table for integer keys that span few cells together, else the tuple
  * table, composite or a lone key under memory pressure (a lone key hashes
  * by its own formula, rgid_insert_hash).  A lone key of more than 50 000
- * groups over fewer than 8 M rows, where the slices and row map fit, keeps
+ * groups over fewer than 16 M kept rows, where the slices and row map fit, keeps
  * the row map and its kernel (ray_cd_map_preferred): an F64 key, an I64 key
  * whose values and null lie far apart, and a million rows of 100 000 F64
  * keys beside a count.
@@ -6500,6 +6500,81 @@ static test_result_t test_cd_group_map_routes(void) {
     for (int64_t g = 0; g < got->len; g++)
         TEST_ASSERT_FMT(((int64_t*)ray_data(got))[g] == ((int64_t*)ray_data(want))[g], "group %lld", (long long)g);
     ray_release(got); ray_release(want);
+    PASS();
+}
+
+/* A lone key past 50 000 groups takes the group map where the row map and
+ * its kernel would not fit (a watermark a few MB above what is committed):
+ * 60 000 F64 keys over 300 000 rows, the tuple table.  And the bounded
+ * kernel's chunks: they start at two tasks a worker of 32 K rows and turn to
+ * the full chunk once the sets head past cache size — 4 M rows of distinct
+ * pairs by [k j] at 4 workers turn after the second chunk.  Each ticks its
+ * route once, and the counts equal the distinct (key, value) rows counted
+ * per key.  Run at 4 workers; the pool is put back before any assert. */
+static test_result_t test_cd_group_map_lone_chunks(void) {
+    int64_t cores = ray_pool_get() ? (int64_t)ray_pool_total_workers(ray_pool_get()) : 1;
+    ray_pool_destroy();
+    bool pool_ok = ray_pool_init_total(4) == RAY_OK;
+    ray_t* setup = pool_ok ? ray_eval_str(
+        "(do (set i (til 300000)) (set LM (table [e v] (list (as 'F64 (% (* i 7) 60000))"
+        " (if (== (% i 97) 0) 0N (% (* i 7919) 50021)))))"
+        " (set i (til 4000000)) (set CK (table [k j v] (list (% i 1000) (% i 7) (% (* i 7919) 1000003))))"
+        " (set i 0) 0)") : NULL;
+    bool setup_ok = setup && !RAY_IS_ERR(setup);
+    if (setup && RAY_IS_ERR(setup)) ray_error_free(setup); else if (setup) ray_release(setup);
+    /* the lone key, under pressure */
+    ray_t* want = setup_ok ? ray_eval_str("(at (xasc (select {from: (distinct (select {from: LM e: e v: v})) by: e u: (count v)}) 'e) 'u)") : NULL;
+    bool want_ok = want && !RAY_IS_ERR(want) && want->type == RAY_I64;
+    int lone_hashed = -1, lone_rowmap = -1;
+    ray_t* got = NULL;
+    if (want_ok) {
+        int64_t watermark = ray_heap_anon_watermark();
+        ray_heap_set_anon_watermark(ray_heap_anon_committed() - ray_heap_anon_reusable() + (INT64_C(4) << 20));
+        g_ray_profile.active = true;
+        got = ray_eval_str("(at (xasc (select {from: LM by: e n: (count v) u: (count (distinct v))}) 'e) 'u)");
+        lone_hashed = cdb_ticks("count-distinct: hashed group map");
+        lone_rowmap = cdb_ticks("count-distinct: lone key on the scatter's routes");
+        g_ray_profile.active = false;
+        g_ray_profile.n = 0;
+        ray_heap_set_anon_watermark(watermark);
+    }
+    bool lone_eq = want_ok && got && !RAY_IS_ERR(got) && got->type == RAY_I64 && got->len == want->len &&
+                   got->len == 60000 &&
+                   memcmp(ray_data(got), ray_data(want), (size_t)got->len * sizeof(int64_t)) == 0;
+    if (got && RAY_IS_ERR(got)) ray_error_free(got); else if (got) ray_release(got);
+    if (want && RAY_IS_ERR(want)) ray_error_free(want); else if (want) ray_release(want);
+    /* the chunks */
+    ray_t* cwant = setup_ok ? ray_eval_str("(at (xasc (select {from: (distinct (select {from: CK k: k j: j v: v})) by: [k j] u: (count v)}) [k j]) 'u)") : NULL;
+    bool cwant_ok = cwant && !RAY_IS_ERR(cwant) && cwant->type == RAY_I64;
+    int full = -1, cdense = -1;
+    ray_t* cgot = NULL;
+    if (cwant_ok) {
+        g_ray_profile.active = true;
+        cgot = ray_eval_str("(at (xasc (select {from: CK by: [k j] n: (count v) u: (count (distinct v))}) [k j]) 'u)");
+        full = cdb_ticks("count-distinct: full chunks");
+        cdense = cdb_ticks("count-distinct: dense group map");
+        g_ray_profile.active = false;
+        g_ray_profile.n = 0;
+    }
+    bool chunk_eq = cwant_ok && cgot && !RAY_IS_ERR(cgot) && cgot->type == RAY_I64 && cgot->len == cwant->len &&
+                    cgot->len == 7000 &&
+                    memcmp(ray_data(cgot), ray_data(cwant), (size_t)cgot->len * sizeof(int64_t)) == 0;
+    if (cgot && RAY_IS_ERR(cgot)) ray_error_free(cgot); else if (cgot) ray_release(cgot);
+    if (cwant && RAY_IS_ERR(cwant)) ray_error_free(cwant); else if (cwant) ray_release(cwant);
+    ray_t* rm = ray_eval_str("(do (set LM 0) (set CK 0) 0)");
+    if (rm && RAY_IS_ERR(rm)) ray_error_free(rm); else if (rm) ray_release(rm);
+    ray_error_clear();
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total((uint32_t)cores), RAY_OK);
+    TEST_ASSERT_TRUE(pool_ok);
+    TEST_ASSERT_TRUE(setup_ok);
+    TEST_ASSERT_TRUE(want_ok);
+    TEST_ASSERT_FMT(lone_hashed == 1 && lone_rowmap == 0, "lone key under pressure: %d hashed maps, %d row maps",
+                    lone_hashed, lone_rowmap);
+    TEST_ASSERT_TRUE(lone_eq);
+    TEST_ASSERT_TRUE(cwant_ok);
+    TEST_ASSERT_FMT(full == 1 && cdense == 1, "chunks: %d full-chunk switches, %d dense maps", full, cdense);
+    TEST_ASSERT_TRUE(chunk_eq);
     PASS();
 }
 
@@ -8489,6 +8564,7 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/cd_bounded_select", test_cd_bounded_select, contract_setup, contract_teardown },
     { "agg_contract/cd_bounded_filtered", test_cd_bounded_filtered, contract_setup, contract_teardown },
     { "agg_contract/cd_group_map_routes", test_cd_group_map_routes, contract_setup, contract_teardown },
+    { "agg_contract/cd_group_map_lone_chunks", test_cd_group_map_lone_chunks, contract_setup, contract_teardown },
     { "agg_contract/empty_inference_errors", test_empty_inference_errors, contract_setup, contract_teardown },
     { "agg_contract/empty_group_restricted_probe", test_empty_group_restricted_probe, contract_setup, contract_teardown },
     { "agg_contract/nth_bounds", test_nth_bounds, contract_setup, contract_teardown },

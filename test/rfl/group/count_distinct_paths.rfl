@@ -691,7 +691,7 @@
 (at Mn4 'u) -- (map (fn [g] (count (distinct (at vm (where (and (== (% rm 3) (div g 4)) (== (% rm 4) (% g 4)))))))) (til 12))
 ;; a lone key that is not dense, of more than 50000 groups: an F64 key, and
 ;; an I64 key with a null whose values lie far apart (over these 200000
-;; rows the row map and its kernel count them; past 8 M rows the group
+;; rows the row map and its kernel count them; past 16 M kept rows the group
 ;; map's tuple table can)
 (set Tl (table [e f v] (list (as 'F64 (% rm 60000)) (if (== (% rm 13) 0) 0N (* (% rm 60000) 1000000007)) vm)))
 (set Ml1 (xasc (select {from: Tl by: e n: (count v) u: (count (distinct v))}) 'e))

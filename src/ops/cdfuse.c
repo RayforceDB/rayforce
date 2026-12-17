@@ -1846,26 +1846,34 @@ static int cdb_route_sample(ray_t* key, ray_t* val, ray_t* sel, int64_t nrows, i
     return 1;
 }
 
-bool ray_cd_bounded_preferred(ray_t* tbl, ray_t* key, ray_t* val, ray_t* sel,
-                              int64_t nrows, int64_t n_groups) {
-    if (nrows <= 0 || n_groups <= 0) return false;
+/* Whether the slices' row buffers — row map and index, 16 B a row, or row
+ * map and scattered pairs past 50 K groups, 24 — and the flat copies they
+ * make of parted or encoded columns, 8 B a row each, pass half of the room
+ * under the anon watermark.  Past it they spill, and the gathers over them
+ * and the inputs turn into rewrites of the spill files. */
+static bool cdb_slices_short(ray_t* key, ray_t* val, int64_t nrows, int64_t n_groups) {
     bool kp = key && (RAY_IS_PARTED(key->type) || key->type == RAY_MAPCOMMON);
     bool vp = val && (RAY_IS_PARTED(val->type) || val->type == RAY_MAPCOMMON);
     bool ke = key && key->type == RAY_ENCCOL, ve = val && val->type == RAY_ENCCOL;   /* decoded whole by the slices */
-    /* Memory first: the slices' row buffers — row map and index, 16 B a
-     * row, or row map and scattered pairs past 50 K groups, 24 — and the
-     * flat copies they make of parted columns, 8 B a row each, against half
-     * of the room under the anon watermark.  Past it they spill, and the
-     * gathers over them and the inputs turn into rewrites of the spill
-     * files: the bounded kernel, whatever the data. */
     int64_t wm = ray_heap_anon_watermark();
-    if (wm > 0) {
-        double need = (double)nrows * ((n_groups <= 50000 ? 16.0 : 24.0) + (kp || ke ? 8 : 0) + (vp || ve ? 8 : 0));
-        /* the reusable blocks (a freelist walk) only when the room without
-         * them is short */
-        if (need > (double)(wm - ray_heap_anon_committed()) / 2 &&
-            need > (double)cdb_room() / 2) return true;
-    }
+    if (wm <= 0) return false;
+    double need = (double)nrows * ((n_groups <= 50000 ? 16.0 : 24.0) + (kp || ke ? 8 : 0) + (vp || ve ? 8 : 0));
+    /* the reusable blocks (a freelist walk) only when the room without
+     * them is short */
+    return need > (double)(wm - ray_heap_anon_committed()) / 2 &&
+           need > (double)cdb_room() / 2;
+}
+
+bool ray_cd_slices_fit(ray_t* key, ray_t* val, int64_t nrows, int64_t n_groups) {
+    return !cdb_slices_short(key, val, nrows, n_groups);
+}
+
+bool ray_cd_bounded_preferred(ray_t* tbl, ray_t* key, ray_t* val, ray_t* sel,
+                              int64_t nrows, int64_t n_groups) {
+    if (nrows <= 0 || n_groups <= 0) return false;
+    /* Memory first: past the room the slices spill, the bounded kernel
+     * whatever the data. */
+    if (cdb_slices_short(key, val, nrows, n_groups)) return true;
     if (n_groups > 50000 || nrows < CDB_MIN_ROWS || !key || !val) return false;
     /* In memory both fit; the slices dedup each group in cache but serially
      * over a group, the bounded kernel spreads every pair over the workers
@@ -1896,7 +1904,7 @@ bool ray_cd_map_preferred(ray_t* key, ray_t* val, ray_t* sel, int64_t nrows, int
     if (rows / n_groups >= CDB_MAP_GROUP_ROWS) return true;
     if (!key || !val) return false;
     int64_t kmax = 0, pairs = 0;
-    int sr = cdb_route_sample(key, val, sel, nrows, CDB_SAMPLE_ROWS, &kmax, &pairs, &rows);
+    int sr = cdb_route_sample(key, val, sel, nrows, CDB_MAP_ROWS, &kmax, &pairs, &rows);
     return sr == 2 || (sr == 1 && pairs <= rows / 2);
 }
 
@@ -2260,6 +2268,7 @@ static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
                 if (((double)live + ahead * per_pair) / (double)(c.hi - lo) > (double)CDB_SET_HOT) {
                     cur_rows = chunk_rows;
                     cur_S = S;
+                    ray_profile_tick("count-distinct: full chunks");
                 }
             }
         }

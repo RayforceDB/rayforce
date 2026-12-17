@@ -121,8 +121,16 @@ ray_t* ray_cd_bounded_gid(ray_t* tbl, ray_cd_gid_fn gid_fn, const void* gid_ctx,
  * (key, value) pairs dedup to half the rows or fewer (the map's records
  * shrink, the row map's do not; by UserID over the hits rows the sample
  * estimates 28 M pairs over 100 M rows, over 10 rows a group of distinct
- * values all of them) or a column is not in memory as values. */
+ * values all of them) or a column is not in memory as values.  The sample
+ * runs from CDB_MAP_ROWS: 5-8 ms, against 32 M rows of 4 M groups whose
+ * pairs dedup to a quarter, 419 ms on the row map and 262 on the map. */
 bool ray_cd_map_preferred(ray_t* key, ray_t* val, ray_t* sel, int64_t nrows, int64_t n_groups);
+
+/* Whether the per-group slices (n_groups <= 50 000) or the row map and its
+ * kernel (more groups) fit in memory beside the flat copies they make of a
+ * parted or encoded key and value column (the slots as stored): the memory
+ * clause of ray_cd_bounded_preferred. */
+bool ray_cd_slices_fit(ray_t* key, ray_t* val, int64_t nrows, int64_t n_groups);
 
 /* The count of distinct values of val_col's first nrows rows, in bounded
  * memory: ray_cd_bounded over one group (every row in it).  An I64 atom, an
