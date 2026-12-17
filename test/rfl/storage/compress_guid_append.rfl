@@ -65,7 +65,9 @@
 (set R (.db.splayed.get A))
 (identical (get R 'g) (concat want (get t3 'g))) -- true
 (where (nil? (get R 'g))) -- (concat nulls (+ 5120 (til 6)))
-(at (.idx.info R 'g) 'enc) -- {raw:2 const:4}
+;; vector 4 (6 rows of K and nulls, then 1018 of B) holds three distinct
+;; values: it is GUID_DICT (#2207, test/rfl/storage/compress_guid_v2.rfl)
+(at (.idx.info R 'g) 'enc) -- {raw:1 const:4 guid_dict:1}
 (identical (get R 'g) (concat (get t3 'g) want)) -- false
 (set R 0)
 

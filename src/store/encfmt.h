@@ -47,7 +47,14 @@
 #define RAY_ENC_XENC            0x434E4558u   /* aux bytes 0..3 "XENC" */
 #define RAY_ENC_XIDX            0x58444958u   /* generation-0 "XIDX" index marker */
 #define RAY_ENC_RENC            0x434E4552u   /* enc header magic "RENC" */
+/* header_version: 1 for every column whose vectors use encodings 0..9;
+ * 2 for a column with at least one GUID_DICT vector (#2207), which readers
+ * of version 1 only refuse ("version") instead of misreading.  A reader
+ * reads every version up to RAY_ENC_HDR_VERSION_MAX; a writer writes the
+ * lowest version its vectors need. */
 #define RAY_ENC_HDR_VERSION     1
+#define RAY_ENC_HDR_VERSION_GUID_DICT 2
+#define RAY_ENC_HDR_VERSION_MAX 2
 #define RAY_ENC_HDR_OFF         32
 #define RAY_ENC_DIR_OFF         96
 #define RAY_ENC_VECS_PER_CHUNK  64

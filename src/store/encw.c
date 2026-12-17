@@ -249,7 +249,17 @@ static ray_err_t encw_float(int8_t type, const void* data, int64_t start, int n,
     return RAY_OK;
 }
 
-/* ---- GUID: RAW or CONST; 16 zero bytes are the in-band null ---- */
+/* ---- GUID: RAW, CONST or GUID_DICT; 16 zero bytes are the in-band null ----
+ * CONST when every row is equal (or null); otherwise GUID_DICT, a table of
+ * the vector's distinct values and a code per row, when its body is at most
+ * 7/8 of RAW's (the 1/8 minimum gain) and the vector has at least
+ * RAY_ENCW_GUID_DICT_MIN_ROWS rows; RAW else.  The null GUID is an entry
+ * like any other, so nulls need no bitmap. */
+typedef struct {
+    uint8_t  entries[RAY_ENC_VEC * 16];
+    uint64_t codes[RAY_ENC_VEC];
+} encw_guid_scratch_t;
+
 static ray_err_t encw_guid(const void* data, int64_t start, int n, ray_encw_vec_t* o) {
     static const uint8_t zero[16];
     const uint8_t* p = (const uint8_t*)data + (size_t)start * 16;
@@ -259,19 +269,39 @@ static ray_err_t encw_guid(const void* data, int64_t start, int n, ray_encw_vec_
         if (i && memcmp(p + (size_t)i * 16, p, 16) != 0) eq = false;
     }
     uint64_t raw = (uint64_t)n * 16;
-    ray_err_t err;
     int forced = atomic_load(&g_encw_force);
-    if (o->n_nulls < n && forced >= 0 && forced != RAY_ENC_RAW && !(forced == RAY_ENC_CONST && eq))
+    if (o->n_nulls < n && forced >= 0 && forced != RAY_ENC_RAW && forced != RAY_ENC_GUID_DICT &&
+        !(forced == RAY_ENC_CONST && eq))
         return RAY_ERR_NYI;
+    o->desc.flags |= RAY_ENC_STAT_ABSENT;
     if (o->n_nulls == n || (forced == RAY_ENC_CONST) || (forced < 0 && eq && 16 * 8 <= raw * 7)) {
         o->desc.encoding = RAY_ENC_CONST;
-        err = put(o, o->n_nulls == n ? zero : p, 16);
-    } else {
-        o->desc.encoding = RAY_ENC_RAW;
-        err = put(o, p, (size_t)raw);
+        return put(o, o->n_nulls == n ? zero : p, 16);
     }
-    o->desc.flags |= RAY_ENC_STAT_ABSENT;
-    return err;
+    if (forced == RAY_ENC_GUID_DICT || (forced < 0 && n >= RAY_ENCW_GUID_DICT_MIN_ROWS)) {
+        /* Selection stops counting distinct values once the table alone,
+         * with the 8-byte header and the smallest codes child (8 bytes),
+         * passes 7/8 of RAW: such a vector stays RAW at the cost of one pass. */
+        uint64_t cap = raw * 7 / 8;
+        uint32_t max_e = forced == RAY_ENC_GUID_DICT ? (uint32_t)n
+                       : cap > 16 ? (uint32_t)((cap - 16) / 16) : 0;
+        if (max_e > (uint32_t)n) max_e = (uint32_t)n;
+        encw_guid_scratch_t* sc = max_e ? ray_alloc_raw(sizeof *sc) : NULL;
+        if (max_e && !sc) return RAY_ERR_OOM;
+        int ne = sc ? ray_enc_guiddict_build(p, n, max_e, sc->entries, sc->codes) : -1;
+        if (ne > 0 && (forced == RAY_ENC_GUID_DICT ||
+                       (uint64_t)ray_enc_guiddict_size((uint32_t)ne, sc->codes, n) * 8 <= raw * 7)) {
+            bool ok = ray_enc_guiddict_write(sc->entries, (uint32_t)ne, sc->codes, n, &o->payload);
+            ray_free_raw(sc);
+            if (!ok) return o->payload.oom ? RAY_ERR_OOM : RAY_ERR_RANGE;
+            o->desc.encoding = RAY_ENC_GUID_DICT;
+            return RAY_OK;
+        }
+        ray_free_raw(sc);
+        if (forced == RAY_ENC_GUID_DICT) return RAY_ERR_NYI;
+    }
+    o->desc.encoding = RAY_ENC_RAW;
+    return put(o, p, (size_t)raw);
 }
 
 /* ---- STR: RAW (wire descriptors + vector pool), CONST, STR_DICT, FSST; "" is the null ---- */
@@ -893,6 +923,7 @@ static ray_err_t encw_chunk_body(ray_encw_t* w, const void* data, const char* st
         if (!ray_enc_buf_put(&w->chunk, w->vec.payload.p, w->vec.payload.len)) return RAY_ERR_OOM;
         memcpy(w->chunk.p + j * sizeof(ray_enc_desc_t), &desc, sizeof desc);
         if (desc.encoding == RAY_ENC_DICT) w->dict_used = true;
+        if (desc.encoding == RAY_ENC_GUID_DICT) w->guid_dict_used = true;
         de->null_count += (uint32_t)w->vec.n_nulls;
         if (w->vec.n_nulls > 0 && ray_enc_has_bitmap(w->type)) w->any_bitmap_null = true;
         if (w->vec.fsst_used) w->fsst_used = true;
@@ -1017,6 +1048,7 @@ ray_err_t ray_encw_chunks(ray_encw_t* w, const void* data, size_t esz, const cha
             slot[i].w = *w;
             slot[i].w.chunk = chunk; slot[i].w.vec = vec;
             slot[i].w.dict_used = slot[i].w.any_bitmap_null = slot[i].w.fsst_used = false;
+            slot[i].w.guid_dict_used = false;
             slot[i].w.str_occ_bytes = slot[i].w.str_pool_bytes = 0;
             slot[i].err = RAY_ERR_CANCEL;           /* a task a cancel skips keeps it */
         }
@@ -1027,6 +1059,7 @@ ray_err_t ray_encw_chunks(ray_encw_t* w, const void* data, size_t esz, const cha
             const ray_encw_t* s = &slot[i].w;
             if ((err = slot[i].err) != RAY_OK) break;
             w->dict_used |= s->dict_used;
+            w->guid_dict_used |= s->guid_dict_used;
             w->any_bitmap_null |= s->any_bitmap_null;
             w->fsst_used |= s->fsst_used;
             w->str_occ_bytes += s->str_occ_bytes;
@@ -1065,7 +1098,7 @@ ray_err_t ray_encw_encode(const ray_encw_t* w, int64_t c, const void* data, ray_
     ray_encw_vec_t vec = p->w.vec;
     p->w = *w;
     p->w.chunk = chunk; p->w.vec = vec;
-    p->w.dict_used = p->w.any_bitmap_null = false;
+    p->w.dict_used = p->w.any_bitmap_null = p->w.guid_dict_used = false;
     p->c = c;
     return encw_chunk_body(&p->w, data, NULL, n, &p->de);
 }
@@ -1073,6 +1106,7 @@ ray_err_t ray_encw_encode(const ray_encw_t* w, int64_t c, const void* data, ray_
 ray_err_t ray_encw_put(ray_encw_t* w, ray_encw_part_t* p) {
     if (p->c != w->chunk_i || w->chunk_i >= w->n_chunks) return RAY_ERR_RANGE;
     w->dict_used |= p->w.dict_used;
+    w->guid_dict_used |= p->w.guid_dict_used;
     w->any_bitmap_null |= p->w.any_bitmap_null;
     ray_enc_dirent_t* de = &w->dir[w->chunk_i];
     *de = p->de;
@@ -1098,7 +1132,9 @@ static void encw_headers(const ray_encw_t* w, uint64_t side_off, uint64_t side_l
                          uint64_t index_off, ray_t* hdr, ray_enc_hdr_t* eh) {
     memset(eh, 0, sizeof *eh);
     memcpy(eh->magic, "RENC", 4);
-    eh->header_version = RAY_ENC_HDR_VERSION;
+    /* version 2 only when a vector needs it (GUID_DICT): every other
+     * column stays readable by version-1 readers */
+    eh->header_version = w->guid_dict_used ? RAY_ENC_HDR_VERSION_GUID_DICT : RAY_ENC_HDR_VERSION;
     eh->index_kind = w->index_kind;
     eh->col_flags = w->col_flags;
     eh->side_off = side_off; eh->side_len = side_len;

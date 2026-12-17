@@ -370,7 +370,7 @@ static ray_t* enc_parse_load(ray_enccol_t* e, uint32_t* saved_sym) {
     e->type = h.type; e->attrs = h.attrs; e->len = h.len;
     ray_enc_hdr_t* eh = &e->hdr;
     memcpy(eh, b + RAY_ENC_HDR_OFF, sizeof *eh);
-    if (eh->header_version != RAY_ENC_HDR_VERSION)
+    if (eh->header_version < RAY_ENC_HDR_VERSION || eh->header_version > RAY_ENC_HDR_VERSION_MAX)
         return ray_error("version", "column %s: generation-2 header version %u", EPATH(e->path), eh->header_version);
     if (eh->end_off != size)
         ENC_CORRUPT("column %s: end offset %llu, file is %llu bytes (truncated?)", EPATH(e->path),
@@ -838,12 +838,31 @@ static ray_t* dec_floats(ray_enccol_t* e, const ray_enc_desc_t* d, int vlen,
     return NULL;
 }
 
-static void dec_guid(const ray_enc_desc_t* d, int vlen, const uint8_t* p, void* out) {
-    if (d->encoding == RAY_ENC_CONST) {
+/* GUID vectors: RAW (16 bytes a row), CONST (one value) or GUID_DICT, the
+ * last in a version-2 file only.  The body is checked against the payload
+ * before a byte is read: GUID_DICT is the column's only encoding with
+ * counts and codes, and a GUID vector of any other code, or one shorter
+ * than its encoding needs, fails as corrupt rather than read past it. */
+static ray_t* dec_guid(ray_enccol_t* e, const ray_enc_desc_t* d, int vlen, const uint8_t* p,
+                       uint64_t avail, void* out) {
+    switch (d->encoding) {
+    case RAY_ENC_CONST:
+        if (avail < 16) break;
         for (int i = 0; i < vlen; i++) memcpy((uint8_t*)out + i * 16, p, 16);
-    } else {
+        return NULL;
+    case RAY_ENC_RAW:
+        if (avail < (uint64_t)vlen * 16) break;
         memcpy(out, p, (size_t)vlen * 16);
+        return NULL;
+    case RAY_ENC_GUID_DICT:
+        if (e->hdr.header_version < RAY_ENC_HDR_VERSION_GUID_DICT ||
+            !ray_enc_guiddict_read(p, avail, vlen, (uint8_t*)out)) break;
+        return NULL;
+    default:
+        ENC_CORRUPT("column %s: GUID vector with encoding %u", EPATH(e->path), d->encoding);
     }
+    ENC_CORRUPT("column %s: GUID vector encoding %u, payload of %llu bytes for %d rows (header version %u)",
+                EPATH(e->path), d->encoding, (unsigned long long)avail, vlen, e->hdr.header_version);
 }
 
 /* STR vectors: the RAW / CONST grammar (spec "STR RAW"), STR_DICT codes
@@ -1427,7 +1446,7 @@ static ray_t* dec_ref(ray_enccol_t* e, const ray_enc_desc_t* d, int vlen,
                       const uint8_t* body, uint64_t avail, const uint8_t* bm, void* out) {
     switch (e->type) {
     case RAY_F32: case RAY_F64: return dec_floats(e, d, vlen, body, avail, bm, out);
-    case RAY_GUID:              dec_guid(d, vlen, body, out); return NULL;
+    case RAY_GUID:              return dec_guid(e, d, vlen, body, avail, out);
     default:                    return dec_ints(e, d, vlen, body, avail, bm, out);
     }
 }
@@ -3012,7 +3031,7 @@ ray_t* ray_enccol_info(ray_t* encv, ray_enccol_info_t* out) {
                 memset(&si, 0, sizeof si);
                 si.encoded_bytes = si.raw_bytes = ray_enccol_plain_bytes(s);
             }
-            for (int k = 0; k < 10; k++) out->vectors[k] += si.vectors[k];
+            for (int k = 0; k < RAY_ENC_N_CODES; k++) out->vectors[k] += si.vectors[k];
             out->encoded_bytes += si.encoded_bytes;
             out->raw_bytes += si.raw_bytes;
             out->materialized |= si.materialized;
@@ -3026,7 +3045,7 @@ ray_t* ray_enccol_info(ray_t* encv, ray_enccol_info_t* out) {
         const ray_enc_desc_t* d = ray_enccol_descs(e, c);
         int64_t rows = e->len - c * RAY_ENC_CHUNK;
         int nv = (int)(((rows > RAY_ENC_CHUNK ? RAY_ENC_CHUNK : rows) + RAY_ENC_VEC - 1) / RAY_ENC_VEC);
-        for (int j = 0; j < nv; j++) if (d[j].encoding < 10) out->vectors[d[j].encoding]++;
+        for (int j = 0; j < nv; j++) if (d[j].encoding < RAY_ENC_N_CODES) out->vectors[d[j].encoding]++;
     }
     out->encoded_bytes = out->synthetic ? 0 : e->hdr.end_off;
     /* the materialized column's bytes: for STR, str_pool_bytes is the

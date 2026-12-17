@@ -616,6 +616,43 @@ generation-2 storage, or save the column without its index
 append extended, keep the format older readers read. Existing column
 tags and format generations retain their meanings.
 
+## Compressed GUID columns
+
+`{compress: true}` stores each 1024-row vector of a GUID column in one of
+three encodings, which `.idx.info` reports under `enc`:
+
+- `const`: every row holds the same value, or every row is null.
+- `guid_dict`: a table of the vector's distinct GUIDs, in the order they
+  first occur, and a code per row into it ([#2207](https://github.com/RayforceDB/rayforce/issues/2207)).
+  The null GUID is an entry like any other value. The codes are stored
+  raw, bit-packed or as runs, whichever is smallest. A vector uses this
+  encoding when it is at most 7/8 of `raw` (the gain every encoding needs)
+  and has at least 64 rows; a shorter vector, only ever a column's last,
+  stays `raw` or `const`.
+- `raw`: 16 bytes a row.
+
+A column of ids that repeat, such as order ids on the rows of each order,
+therefore shrinks with its repeats: 102 400 rows with 10 rows per id take
+about a seventh of the plain column in runs of 10, and about a quarter
+interleaved. Random, unique GUIDs stay `raw` and vectors of one value stay
+`const`, at the same size as before.
+
+The format of a column file says which readers can read it. A GUID column
+with at least one `guid_dict` vector is written with header version 2.
+Every other compressed column is written with version 1, byte for byte as
+before. This build reads both versions. Readers built before `guid_dict`
+read only version 1. They refuse a table with a version-2 column with
+`version`, naming the column (`column 'g' failed to load: generation-2
+header version 2`), instead of returning wrong GUIDs. An append encodes
+the column again, so appending repeated GUIDs to a version-1 column can
+make it version 2. Upgrade readers before writing such columns to shared
+storage, or save the table with `{compress: false}`.
+
+A GUID vector stored with an encoding other than these three, or with a
+body shorter than its encoding needs, fails with `corrupt`, naming the
+column, and returns no data. The same applies to a `guid_dict` vector in a
+version-1 file.
+
 ## Float infinity compatibility
 
 An F64 or F32 infinity now becomes the null where float data enters the
