@@ -2165,6 +2165,78 @@ static test_result_t test_radix_matches_sequential_reference(void) {
     return res;
 }
 
+/* The legacy radix grouping numbers its groups by first row over the pool
+ * (group_order_dense_par) when they are many against the rows: 1.2 M rows
+ * in 400 000 groups of a sparse I64 key, with and without a selection, at
+ * 4 workers.  Keys in first-seen order and the I64 sum, count and min equal
+ * the sequential reference (the legacy engine's F64 sum adds its terms per
+ * partition, not in row order), and the order took the pool once. */
+static test_result_t rx_expect_order_ints(ray_t* out, const rx_ref_t* ref, int64_t ng) {
+    TEST_ASSERT_FMT(out && !RAY_IS_ERR(out), "legacy group failed");
+    TEST_ASSERT_FMT(ray_table_nrows(out) == ng, "groups %lld != reference %lld",
+                    (long long)ray_table_nrows(out), (long long)ng);
+    ray_t* key = ray_table_get_col_idx(out, 0);
+    const int64_t* sum = ray_data(ray_table_get_col_idx(out, 1));
+    const int64_t* cnt = ray_data(ray_table_get_col_idx(out, 2));
+    const int64_t* mn  = ray_data(ray_table_get_col_idx(out, 3));
+    for (int64_t r = 0; r < ng; r++) {
+        TEST_ASSERT_FMT(col_read_i64(key, r) == ref[r].k[0], "row %lld key out of first-seen order", (long long)r);
+        TEST_ASSERT_FMT(sum[r] == ref[r].sum && cnt[r] == ref[r].cnt && mn[r] == ref[r].min,
+                        "row %lld sum/count/min", (long long)r);
+    }
+    PASS();
+}
+
+static int rx_profile_ticks(const char* msg) {
+    int n = 0;
+    for (int32_t i = 0; i < g_ray_profile.n; i++)
+        if (g_ray_profile.spans[i].msg && !strcmp(g_ray_profile.spans[i].msg, msg)) n++;
+    return n;
+}
+
+static test_result_t test_legacy_radix_order_pool(void) {
+    ray_heap_init(); (void)ray_sym_init();
+    ray_pool_destroy();
+    ray_pool_init_total(4);
+    const int64_t n = 1200000;
+    ray_t* tbl = rx_make_table(n);
+    ray_t* mask_hdr = ray_alloc((size_t)n);
+    uint8_t* mask = (uint8_t*)ray_data(mask_hdr);
+    for (int64_t i = 0; i < n; i++) mask[i] = (i % 5) != 2 && (i / 4096) % 7 != 3;
+    test_result_t res = (test_result_t){ TEST_PASS, NULL };
+    for (int selected = 0; selected < 2 && res.status == TEST_PASS; selected++) {
+        rx_ref_t* ref = NULL;
+        int64_t ng = rx_reference(tbl, "a", NULL, selected ? mask : NULL, &ref);
+        g_ray_profile.active = true;
+        ray_t* out;
+        if (selected) {
+            out = run_group_with_sel(tbl, gb_rx_a, mask, n, false);
+        } else {
+            ray_agg_engine_v2 = false;
+            ray_graph_t* g = ray_graph_new(tbl);
+            out = ray_execute(g, gb_rx_a(g));
+            if (out && ray_is_lazy(out)) out = ray_lazy_materialize(out);
+            ray_graph_free(g);
+        }
+        ray_agg_engine_v2 = true;
+        int pooled = rx_profile_ticks("group: first-seen order over the pool");
+        g_ray_profile.active = false;
+        g_ray_profile.n = 0;
+        if (pooled != 1)
+            res = (test_result_t){ TEST_FAIL, "the group order did not take the pool" };
+        else
+            res = rx_expect_order_ints(out, ref, ng);
+        if (out) ray_release(out);
+        free(ref);
+    }
+    ray_free(mask_hdr);
+    ray_release(tbl);
+    ray_pool_destroy();
+    ray_pool_init(0);
+    ray_sym_destroy(); ray_heap_destroy();
+    return res;
+}
+
 /* ══════════════════════════════════════════════════════════════════════
  * PEARSON r-vs-r² DISCOVERY + v2/old differential.
  *
@@ -3123,6 +3195,7 @@ const test_entry_t agg_engine_entries[] = {
     { "diff_group_radix_top2",       test_diff_group_radix_top2,       NULL, NULL },
     { "diff_group_determinism_workers", test_diff_group_determinism_workers, NULL, NULL },
     { "radix_matches_sequential_reference", test_radix_matches_sequential_reference, NULL, NULL },
+    { "legacy_radix_order_pool", test_legacy_radix_order_pool, NULL, NULL },
     { "sel_i64_sum",                 test_sel_i64_sum,                 NULL, NULL },
     { "sel_i64_count",               test_sel_i64_count,               NULL, NULL },
     { "sel_i64_four",                test_sel_i64_four,                NULL, NULL },
