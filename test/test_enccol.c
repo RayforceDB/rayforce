@@ -99,7 +99,9 @@ static test_result_t test_open_returns_enccol(void) {
     TEST_ASSERT_EQ_I(e->kind, RAY_ENCCOL_SINGLE);
     TEST_ASSERT_EQ_I(e->type, RAY_I32);
     TEST_ASSERT_EQ_I(e->n_chunks, 2);
-    TEST_ASSERT_EQ_I(e->null_count, 0);
+    TEST_ASSERT_EQ_I(atomic_load(&e->null_count), -1);   /* not summed at open */
+    TEST_ASSERT_EQ_I(ray_enccol_null_count(e), 0);
+    TEST_ASSERT_EQ_I(atomic_load(&e->null_count), 0);
     ray_t* copy = ray_alloc_copy(c);                 /* header copy shares the payload */
     TEST_ASSERT_TRUE(copy && !RAY_IS_ERR(copy));
     TEST_ASSERT_EQ_PTR(ray_enccol_of(copy), e);
