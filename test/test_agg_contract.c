@@ -1481,6 +1481,76 @@ static test_result_t test_count_runs_route(void) {
     PASS();
 }
 
+/* A full grouping emits its groups in first-seen order: the partitions'
+ * groups, each list built in first-row order, are merged straight into the
+ * output columns, or (fewer groups than a parallel emit wants) into an
+ * order array that the emit reads (a list out of first-row order, the table
+ * stack's, is placed through the map of every input position:
+ * tablestack_routes).  Over 1.2M rows whose first
+ * 300007 rows hold every key once (each key's first row; later rows repeat
+ * keys at random), the keys come back as those rows, in that order, with
+ * the counts and sums a C oracle gives; the runs route over a where: gives
+ * its keys in row order. */
+static test_result_t test_first_seen_merge_order(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    enum { N = 1200000, G = 300007, Q = 40009 };
+    ray_t* r = ray_eval_str(
+        "(set fi (concat (til 300007) (% (* (+ 300007 (til 899993)) 2654435761) 300007)))"
+        "(set FS (table [k q v w r] (list (* (% (* fi 7919) 300007) 7919000003) (* (% fi 40009) 7919000003)"
+        " (% fi 1000) (% (til 1200000) 12) (* (div (til 1200000) 4) 7919000003))))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    ray_t* hdr = NULL;
+    int64_t* cnt = (int64_t*)scratch_calloc(&hdr, ((size_t)G + Q) * sizeof(int64_t));
+    TEST_ASSERT_NOT_NULL(cnt);
+    int64_t* cq = cnt + G;
+    /* the oracle: rows per key index (key index i: row i, then the repeats) */
+    for (int64_t i = 0; i < N; i++) cnt[i < G ? i : (i * 2654435761LL) % G]++;
+    for (int64_t i = 0; i < G; i++) cq[i % Q] += cnt[i];
+    static const struct { const char* q; agg_route_t route; int order; int64_t groups; } cases[] = {
+        { "(select {from:FS by:k c:(count k) s:(sum v)})", AGG_ROUTE_V2_RADIX,
+          AGG_ORDER_MERGE_EMIT, G },
+        { "(select {from:FS by:q c:(count q)})", AGG_ROUTE_V2_RADIX, AGG_ORDER_MERGE, Q },
+        { "(select {from:FS by:r c:(count r) where:(!= w 1)})", AGG_ROUTE_V2_RUNS,
+          AGG_ORDER_MERGE_EMIT, N / 4 },
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        agg_route_reset();
+        ray_t* got = ray_eval_str(cases[c].q);
+        agg_route_stats_t st = agg_route_stats();
+        TEST_ASSERT_NOT_NULL(got); TEST_ASSERT_FALSE(RAY_IS_ERR(got));
+        TEST_ASSERT_FMT(st.routes[cases[c].route] == 1 &&
+                        st.emit_order == cases[c].order,
+                        "case %zu: route %d order %d", c, (int)st.routes[cases[c].route], (int)st.emit_order);
+        int64_t gn = cases[c].groups;
+        TEST_ASSERT_FMT(ray_table_nrows(got) == gn, "case %zu: %lld groups", c, (long long)ray_table_nrows(got));
+        const int64_t* gk = ray_data(ray_table_get_col_idx(got, 0));
+        const int64_t* gc = ray_data(ray_table_get_col_idx(got, 1));
+        const int64_t* gs = ray_table_ncols(got) > 2 ? ray_data(ray_table_get_col_idx(got, 2)) : NULL;
+        for (int64_t g = 0; g < gn; g++) {
+            int64_t want_k, want_c;
+            if (c == 2) {              /* r: a key every 4 rows, w drops rows i % 12 == 1 */
+                want_k = g * 7919000003LL; want_c = 0;
+                for (int64_t i = 4 * g; i < 4 * g + 4; i++) want_c += i % 12 != 1;
+            } else if (gn == Q) {
+                want_k = g * 7919000003LL; want_c = cq[g];
+            } else {
+                want_k = ((g * 7919) % G) * 7919000003LL; want_c = cnt[g];
+            }
+            TEST_ASSERT_FMT(gk[g] == want_k && gc[g] == want_c,
+                            "case %zu group %lld: key %lld count %lld (want %lld %lld)", c, (long long)g,
+                            (long long)gk[g], (long long)gc[g], (long long)want_k, (long long)want_c);
+            if (gs) TEST_ASSERT_FMT(gs[g] == want_c * (g % 1000), "case %zu group %lld: sum %lld",
+                                    c, (long long)g, (long long)gs[g]);
+        }
+        ray_release(got);
+    }
+    scratch_free(hdr);
+    r = ray_eval_str("(set FS 0) (set fi 0)");
+    if (r) ray_release(r);
+    PASS();
+}
+
 /* The runs route's dispatches and the shared emit's (the top-N selection,
  * the first-seen order, the finalize): a cancel landing before any of them,
  * as a cancel request or the pool's flag alone, answers `cancel` over
@@ -3975,6 +4045,10 @@ static test_result_t test_tablestack_routes(void) {
                             "case %zu scatter tasks %u", c, stats.ts_scatter_tasks);
             TEST_ASSERT_FMT(stats.ts_tables == stats.ts_tasks + (uint64_t)cases[c].extra_tables,
                             "case %zu tables %llu", c, (unsigned long long)stats.ts_tables);
+            /* the table stack's partitions are not in first-row order: past
+             * the groups a sort orders, the map orders them */
+            if (cases[c].groups > 16384)
+                TEST_ASSERT_FMT(stats.emit_order == AGG_ORDER_MAP, "case %zu order %d", c, (int)stats.emit_order);
         } else {
             TEST_ASSERT_EQ_I(stats.routes[AGG_ROUTE_V2_TABLESTACK], 0);
         }
@@ -8414,6 +8488,7 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/sym_distinct_cancel_at_dispatch", test_sym_distinct_cancel_at_dispatch, contract_setup, contract_teardown },
     { "agg_contract/count_runs_route", test_count_runs_route, contract_setup, contract_teardown },
     { "agg_contract/count_runs_cancel_at_dispatch", test_count_runs_cancel_at_dispatch, contract_setup, contract_teardown },
+    { "agg_contract/first_seen_merge_order", test_first_seen_merge_order, contract_setup, contract_teardown },
     { "agg_contract/narrow_extrema_limits", test_narrow_extrema_limits, contract_setup, contract_teardown },
     { "agg_contract/dense_partition_order", test_dense_partition_order, contract_setup, contract_teardown },
     { "agg_contract/dense_strategies", test_dense_strategies, contract_setup, contract_teardown },

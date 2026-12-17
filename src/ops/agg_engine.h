@@ -153,7 +153,13 @@ typedef struct {
     bool dense_count32;             /* last shared dense run: the slab held u32 counters (count only) */
     uint64_t dense_emit_slots;      /* last dense finish: slot entries its emit allocated */
     uint8_t radix_phase1;           /* last radix run's phase 1: AGG_RADIX_P1_* */
+    uint8_t emit_order;             /* last partition emit's first-seen order: AGG_ORDER_* */
 } agg_route_stats_t;
+/* How a partition emit (radix, runs, table stack) put its full result in
+ * first-seen order: no full order (a top-N or bounded emit), sorting few
+ * groups, the map of every input position, merging the partitions' lists
+ * into an order array, or merging them straight into the output columns. */
+enum { AGG_ORDER_NONE = 0, AGG_ORDER_SORT, AGG_ORDER_MAP, AGG_ORDER_MERGE, AGG_ORDER_MERGE_EMIT };
 /* Phase 1 of a radix run: plain or staged two passes, the fused pass
  * staging whole records (sel mode), or the fused pass staging only the
  * sources it decodes (plain columns read in place by its scatter). */

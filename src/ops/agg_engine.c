@@ -6435,9 +6435,32 @@ typedef struct {
  * this loop touches out->attrs or any other shared header field.  The nulls
  * flag is not derived per row at all: it is copied wholesale from src_col by
  * agg_unpack_key_col_new before the dispatch, so no attrs fold is needed. */
+/* The groups of an order array lie in many partitions: their key and state
+ * reads are prefetched this many groups ahead. */
+#define AGG_EMIT_AHEAD 16
+
 RAY_INLINE void agg_key_emit_range(const agg_key_emit_ctx_t* c,
                                    int64_t start, int64_t end) {
     uint32_t n_keys = c->n_keys;
+    if (n_keys <= 4) {
+        /* a group's keys are adjacent: one pass reads each group once */
+        void* dst[4]; int8_t type[4]; uint8_t attrs[4];
+        for (uint32_t k = 0; k < n_keys; k++) {
+            dst[k] = ray_data(c->outs[k]);
+            type[k] = c->key_cols[k]->type; attrs[k] = c->key_cols[k]->attrs;
+        }
+        for (int64_t i = start; i < end; i++) {
+            if (i + AGG_EMIT_AHEAD < end) {
+                int64_t q = c->pairs[i + AGG_EMIT_AHEAD].idx;
+                __builtin_prefetch(c->parts[(uint32_t)(q >> 32)].keys + (size_t)(uint32_t)q * n_keys);
+            }
+            uint32_t p  = (uint32_t)(c->pairs[i].idx >> 32);
+            uint32_t gg = (uint32_t)c->pairs[i].idx;
+            const int64_t* kp = c->parts[p].keys + (size_t)gg * n_keys;
+            for (uint32_t k = 0; k < n_keys; k++) write_col_i64(dst[k], i, kp[k], type[k], attrs[k]);
+        }
+        return;
+    }
     for (uint32_t k = 0; k < n_keys; k++) {
         ray_t* out = c->outs[k];
         void* dst = ray_data(out);
@@ -8079,6 +8102,10 @@ static void agg_radix_finalize_fn(void* vctx, uint32_t wid, int64_t start, int64
         int64_t kparam = c->agg_k ? c->agg_k[a] : 0;
         bool any_null = false;
         for (int64_t i = start; i < end; i++) {
+            if (i + AGG_EMIT_AHEAD < end) {
+                int64_t q = c->pairs[i + AGG_EMIT_AHEAD].idx;
+                __builtin_prefetch(c->parts[(uint32_t)(q >> 32)].states + (size_t)(uint32_t)q * c->block + c->off[a]);
+            }
             uint32_t p  = (uint32_t)(c->pairs[i].idx >> 32);
             uint32_t gg = (uint32_t)(c->pairs[i].idx & 0xffffffffu);
             const void* state = c->parts[p].states + (size_t)gg * c->block + c->off[a];
@@ -8428,6 +8455,268 @@ static void __attribute__((noinline)) agg_free_input_sized(ray_pool_t* pool, voi
     ray_free_raw(p);
 }
 
+/* First-seen order by merging the partitions (agg_ord_merge).  Every route
+ * but the table stack and a spilled radix wave builds a partition's groups
+ * in ascending order of their first rows, so the first-seen order is the
+ * merge of the partitions' lists.  Tasks own equal ranges of input
+ * positions; a task places each partition's groups of the next `span`
+ * positions into a window of that many slots (the size of a few cache
+ * lines per partition, so it stays in cache), then writes the occupied
+ * slots out in order, at the task's rank: the groups of every partition
+ * whose first rows precede the task's range.  The same order as the map of
+ * every input position below, which writes and reads an input-sized array
+ * three times. */
+#define AGG_ORD_EMIT_KEYS 8
+typedef struct {
+    const agg_radix_part_t* parts;
+    uint32_t                n_parts;
+    uint32_t                n_tasks;
+    int64_t                 input_count;
+    int64_t                 task_rows;   /* input positions a task owns */
+    int64_t                 span;        /* window slots */
+    uint32_t*               cur;         /* [n_tasks * n_parts]: a partition's first group at or past the task's range */
+    agg_radix_order_t*      pairs;       /* [ng] out (not emit) */
+    _Atomic(int)            unsorted;
+    _Atomic(int)            oom;
+    /* emit: the window stages each group's keys and state, read in
+     * partition order, and its scan writes the key columns and the
+     * finalized aggregates at the output rows (streaming aggregates with
+     * scalar outputs only), so no group is read out of order. */
+    bool                    emit;
+    uint32_t                n_keys, n_aggs;
+    void*                   kdst[AGG_ORD_EMIT_KEYS];
+    int8_t                  ktype[AGG_ORD_EMIT_KEYS];
+    uint8_t                 kattrs[AGG_ORD_EMIT_KEYS];
+    const agg_vtable_t**    vts;
+    const size_t*           off;
+    size_t                  block;
+    const int64_t*          kparam;      /* [n_aggs] */
+    ray_t**                 outs;        /* [n_aggs] */
+    uint8_t*                saw_null;    /* [nw * n_aggs] */
+} agg_ord_merge_ctx_t;
+
+/* One pass over each partition's first rows: their order checked, and the
+ * index at each task boundary recorded. */
+static void agg_ord_bounds_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    agg_ord_merge_ctx_t* c = raw;
+    for (int64_t p = start; p < end; p++) {
+        const int64_t* fr = c->parts[p].first_row;
+        int64_t ng = c->parts[p].ng, j = 0, prev = -1;
+        for (uint32_t t = 0; t < c->n_tasks; t++) {
+            int64_t lo = (int64_t)t * c->task_rows;
+            for (; j < ng && fr[j] < lo; j++) {
+                if (fr[j] <= prev) { atomic_store_explicit(&c->unsorted, 1, memory_order_relaxed); return; }
+                prev = fr[j];
+            }
+            c->cur[(size_t)t * c->n_parts + p] = (uint32_t)j;
+        }
+        for (; j < ng; j++) {
+            if (fr[j] <= prev || fr[j] >= c->input_count) {
+                atomic_store_explicit(&c->unsorted, 1, memory_order_relaxed); return;
+            }
+            prev = fr[j];
+        }
+    }
+}
+
+/* The emit form of agg_ord_merge_fn: a window's groups are staged in
+ * partition order (keys and state copied as their lists are read) and the
+ * window slot holds the stage index. */
+static void agg_ord_emit_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    agg_ord_merge_ctx_t* c = raw;
+    const uint32_t P = c->n_parts, nk = c->n_keys, na = c->n_aggs;
+    const size_t blk = c->block, kb = (size_t)nk * sizeof(int64_t);
+    ray_t* hdr = NULL;
+    size_t win_b = ((size_t)c->span * sizeof(uint32_t) + 63) & ~(size_t)63;
+    char* mem = (char*)scratch_alloc(&hdr, win_b + (size_t)c->span * (kb + blk));
+    if (!mem) { atomic_store_explicit(&c->oom, 1, memory_order_relaxed); return; }
+    uint32_t* win = (uint32_t*)mem;
+    int64_t* sk = (int64_t*)(mem + win_b);
+    char* ss = (char*)(sk + (size_t)c->span * nk);
+    uint8_t* saw = c->saw_null + (size_t)wid * na;
+    for (int64_t t = start; t < end; t++) {
+        uint32_t* cur = c->cur + (size_t)t * P;
+        int64_t o = 0;
+        for (uint32_t p = 0; p < P; p++) o += cur[p];
+        int64_t lo = t * c->task_rows, hi = lo + c->task_rows;
+        if (hi > c->input_count) hi = c->input_count;
+        for (int64_t w0 = lo; w0 < hi; w0 += c->span) {
+            int64_t w1 = w0 + c->span < hi ? w0 + c->span : hi;
+            memset(win, 0xFF, (size_t)(w1 - w0) * sizeof(uint32_t));
+            uint32_t ne = 0;
+            for (uint32_t p = 0; p < P; p++) {
+                const agg_radix_part_t* pr = &c->parts[p];
+                const int64_t* fr = pr->first_row;
+                int64_t ng = pr->ng;
+                uint32_t j = cur[p];
+                for (; j < ng && fr[j] < w1; j++, ne++) {
+                    win[fr[j] - w0] = ne;
+                    memcpy(sk + (size_t)ne * nk, pr->keys + (size_t)j * nk, kb);
+                    memcpy(ss + (size_t)ne * blk, pr->states + (size_t)j * blk, blk);
+                }
+                cur[p] = j;
+            }
+            for (int64_t i = 0; i < w1 - w0 && ne; i++) {
+                uint32_t e = win[i];
+                if (e == UINT32_MAX) continue;
+                const int64_t* kp = sk + (size_t)e * nk;
+                for (uint32_t k = 0; k < nk; k++) write_col_i64(c->kdst[k], o, kp[k], c->ktype[k], c->kattrs[k]);
+                const char* st = ss + (size_t)e * blk;
+                for (uint32_t a = 0; a < na; a++)
+                    if (agg_finalize_value(c->vts[a], st + c->off[a], c->outs[a], o, c->kparam[a])) saw[a] = 1;
+                o++;
+            }
+        }
+    }
+    scratch_free(hdr);
+}
+
+static void agg_ord_merge_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    agg_ord_merge_ctx_t* c = raw;
+    const uint32_t P = c->n_parts;
+    ray_t* win_hdr = NULL;
+    int64_t* win = (int64_t*)scratch_alloc(&win_hdr, (size_t)c->span * sizeof(int64_t));
+    if (!win) { atomic_store_explicit(&c->oom, 1, memory_order_relaxed); return; }
+    for (int64_t t = start; t < end; t++) {
+        uint32_t* cur = c->cur + (size_t)t * P;
+        int64_t rank = 0;
+        for (uint32_t p = 0; p < P; p++) rank += cur[p];
+        agg_radix_order_t* out = c->pairs + rank;
+        int64_t lo = t * c->task_rows, hi = lo + c->task_rows;
+        if (hi > c->input_count) hi = c->input_count;
+        for (int64_t w0 = lo; w0 < hi; w0 += c->span) {
+            int64_t w1 = w0 + c->span < hi ? w0 + c->span : hi;
+            memset(win, 0xFF, (size_t)(w1 - w0) * sizeof(int64_t));
+            for (uint32_t p = 0; p < P; p++) {
+                const int64_t* fr = c->parts[p].first_row;
+                int64_t ng = c->parts[p].ng;
+                uint32_t j = cur[p];
+                for (; j < ng && fr[j] < w1; j++) win[fr[j] - w0] = ((int64_t)p << 32) | j;
+                cur[p] = j;
+            }
+            for (int64_t i = 0; i < w1 - w0; i++)
+                if (win[i] != -1) (out++)->idx = win[i];
+        }
+    }
+    scratch_free(win_hdr);
+}
+
+/* Merge c's partitions (c->parts, n_parts; c->emit and its outputs set by
+ * the caller) in first-seen order: the [ng] order array into c->pairs, or
+ * (emit) the output columns written.  0 done; -1 when a partition's
+ * groups are not in first-row order (use the map); 1 OOM; 3 a cancel. */
+static int __attribute__((noinline))
+agg_ord_merge(ray_pool_t* pool, uint32_t nw, agg_ord_merge_ctx_t* c, int64_t input_count, int64_t ng) {
+    if (ng > UINT32_MAX) return -1;
+    for (uint32_t p = 0; p < c->n_parts; p++) if (c->parts[p].ng > UINT32_MAX) return -1;
+    /* a window's sweep of the partitions costs about its groups */
+    int64_t span = (int64_t)c->n_parts * (c->emit ? 8 : 16);
+    if (span < ((int64_t)1 << 15)) span = (int64_t)1 << 15;
+    int64_t want = (int64_t)nw * 4;
+    if (want > input_count / span) want = input_count / span;
+    if (want < 1) want = 1;
+    c->n_tasks = (uint32_t)want;
+    c->input_count = input_count;
+    c->task_rows = (input_count + want - 1) / want;
+    c->span = span;
+    atomic_init(&c->unsorted, 0);
+    atomic_init(&c->oom, 0);
+    ray_t* cur_hdr = NULL;
+    c->cur = (uint32_t*)scratch_alloc(&cur_hdr, (size_t)c->n_tasks * c->n_parts * sizeof(uint32_t));
+    c->pairs = c->cur && !c->emit ? ray_alloc_raw((size_t)(ng > 0 ? ng : 1) * sizeof(agg_radix_order_t)) : NULL;
+    if (!c->cur || (!c->emit && !c->pairs)) { scratch_free(cur_hdr); ray_free_raw(c->pairs); c->pairs = NULL; return 1; }
+    ray_pool_dispatch_n(pool, agg_ord_bounds_fn, c, c->n_parts);
+    bool cancel = pool_cancelled(pool);
+    if (!cancel && !atomic_load_explicit(&c->unsorted, memory_order_relaxed)) {
+        ray_pool_dispatch_n(pool, c->emit ? agg_ord_emit_fn : agg_ord_merge_fn, c, c->n_tasks);
+        cancel = pool_cancelled(pool);
+    }
+    scratch_free(cur_hdr);
+    c->cur = NULL;
+    int rc = cancel ? 3 : atomic_load_explicit(&c->oom, memory_order_relaxed) ? 1
+           : atomic_load_explicit(&c->unsorted, memory_order_relaxed) ? -1 : 0;
+    if (rc) { ray_free_raw(c->pairs); c->pairs = NULL; }
+    return rc;
+}
+
+/* agg_parts_emit's full first-seen result through the emit merge: every
+ * group's keys and finalized aggregates written in one pass.  NULL when it
+ * does not apply, parts and d untouched: *rc -1 for the shape (the order
+ * merge may still), -2 when the partitions are not in first-row order (the
+ * map orders them); else the result or an error, parts and d consumed. */
+static ray_t* __attribute__((noinline))
+agg_parts_emit_merged(ray_op_ext_t* ext, agg_desc_t* d, agg_radix_part_t* parts, uint32_t n_parts,
+                      ray_pool_t* pool, uint32_t nw, ray_t** key_cols, int64_t* key_syms,
+                      const agg_vtable_t** vts, const size_t* off, size_t block,
+                      int64_t input_count, int64_t ng, int* rc) {
+    uint32_t n_keys = ext->n_keys, n_aggs = ext->n_aggs;
+    *rc = -1;
+    if (n_keys > AGG_ORD_EMIT_KEYS || ng < RAY_PARALLEL_THRESHOLD) return NULL;
+    for (uint32_t a = 0; a < n_aggs; a++)
+        if (vts[a]->out_type == RAY_LIST || vts[a]->kind != ACC_STREAMING) return NULL;
+    ray_t* hdr = NULL;
+    ray_t** cols = (ray_t**)scratch_calloc(&hdr, ((size_t)n_keys + n_aggs) * sizeof(ray_t*) +
+                                           (size_t)(n_aggs ? n_aggs : 1) * sizeof(int64_t));
+    uint8_t* saw_null = cols ? ray_calloc_raw((size_t)nw * (n_aggs ? n_aggs : 1)) : NULL;
+    ray_t* err = cols && saw_null ? NULL : ray_error("oom", NULL);
+    int64_t* kparams = cols ? (int64_t*)(cols + n_keys + n_aggs) : NULL;
+    agg_ord_merge_ctx_t c = { .parts = parts, .n_parts = n_parts, .emit = true,
+                              .n_keys = n_keys, .n_aggs = n_aggs, .vts = vts, .off = off,
+                              .block = block, .kparam = kparams, .outs = cols ? cols + n_keys : NULL,
+                              .saw_null = saw_null };
+    for (uint32_t k = 0; !err && k < n_keys; k++) {
+        ray_t* kc = agg_unpack_key_col_new(key_cols[k], ng);
+        if (!kc || RAY_IS_ERR(kc)) { err = kc ? kc : ray_error("oom", NULL); break; }
+        cols[k] = kc;
+        c.kdst[k] = ray_data(kc);
+        c.ktype[k] = key_cols[k]->type; c.kattrs[k] = key_cols[k]->attrs;
+    }
+    for (uint32_t a = 0; !err && a < n_aggs; a++) {
+        ray_t* out = ray_vec_new(vts[a]->out_type, ng);
+        if (!out || RAY_IS_ERR(out)) { err = out ? out : ray_error("oom", NULL); break; }
+        out->len = ng;
+        cols[n_keys + a] = out;
+        kparams[a] = ext->agg_k ? ext->agg_k[a] : 0;
+    }
+    int mrc = err ? 1 : agg_ord_merge(pool, nw, &c, input_count, ng);
+    if (err || mrc) {
+        if (cols) for (uint32_t i = 0; i < n_keys + n_aggs; i++) if (cols[i]) ray_release(cols[i]);
+        scratch_free(hdr); ray_free_raw(saw_null);
+        if (mrc == -1 && !err) { *rc = -2; return NULL; }   /* not in first-row order */
+        if (!err) err = ray_error(mrc == 1 ? "oom" : "cancel", NULL);
+        *rc = mrc == 3 ? 3 : 1;
+        agg_radix_parts_destroy(parts, n_parts, vts, off, block, n_aggs);
+        ray_free_raw(parts);
+        agg_desc_free(d);
+        return err;
+    }
+    *rc = 0;
+    route_stats.emit_order = AGG_ORDER_MERGE_EMIT;
+    ray_profile_tick("radix: ordered groups");
+    for (uint32_t a = 0; a < n_aggs; a++)
+        for (uint32_t w = 0; w < nw; w++)
+            if (saw_null[(size_t)w * n_aggs + a]) { cols[n_keys + a]->attrs |= RAY_ATTR_HAS_NULLS; break; }
+    ray_free_raw(saw_null);
+    ray_t* result = ray_table_new(n_keys + n_aggs);
+    for (uint32_t k = 0; k < n_keys; k++) {
+        ray_group_key_settle_nulls(cols[k]);
+        if (result && !RAY_IS_ERR(result)) result = ray_table_add_col(result, key_syms[k], cols[k]);
+        ray_release(cols[k]);
+    }
+    for (uint32_t a = 0; a < n_aggs; a++) {
+        if (result && !RAY_IS_ERR(result))
+            result = ray_table_add_col(result, agg_result_col_name(d->agg_syms[a], ext->agg_ops[a]), cols[n_keys + a]);
+        ray_release(cols[n_keys + a]);
+    }
+    scratch_free(hdr);
+    agg_radix_parts_destroy(parts, n_parts, vts, off, block, n_aggs);
+    ray_free_raw(parts);
+    agg_desc_free(d);
+    return result ? result : ray_error("oom", NULL);
+}
+
 /* Largest group count whose first-seen order is restored by sorting the
  * groups rather than by the input-sized order map (see agg_parts_emit). */
 #define AGG_ORDER_SORT_MAX_GROUPS 16384
@@ -8461,6 +8750,10 @@ static ray_t* agg_parts_emit(ray_op_ext_t* ext, agg_desc_t* d,
      * emitted prefix is byte-identical to trimming the full result to N. */
     int64_t n_emit = ng;
     agg_radix_order_t* pairs = NULL;
+    int ord_rc = 0;
+    route_stats.emit_order = AGG_ORDER_NONE;
+    ray_t* mres = NULL;
+    agg_ord_merge_ctx_t mc = { .parts = parts, .n_parts = n_parts };
     if (efp && group_limit == 0) {
         int rc = 0;
         int64_t kept = 0;
@@ -8521,7 +8814,21 @@ static ray_t* agg_parts_emit(ray_op_ext_t* ext, agg_desc_t* d,
             }
         agg_sort_pairs_by_key(pairs, skeys, ng);
         scratch_free(sk_hdr);
+        route_stats.emit_order = AGG_ORDER_SORT;
+    } else if (pool && nw > 1 && input_count >= (1 << 20) &&
+               ((mres = agg_parts_emit_merged(ext, d, parts, n_parts, pool, nw, key_cols, key_syms,
+                                              vts, off, block, input_count, ng, &ord_rc)) != NULL ||
+                (ord_rc == -1 && (ord_rc = agg_ord_merge(pool, nw, &mc, input_count, ng)) == 0))) {
+        if (mres) return mres;        /* emitted (or failed: parts and d consumed) */
+        pairs = mc.pairs;             /* merged in first-seen order */
+        route_stats.emit_order = AGG_ORDER_MERGE;
+    } else if (ord_rc > 0) {
+        agg_radix_parts_destroy(parts, n_parts, vts, off, block, n_aggs);
+        ray_free_raw(parts);
+        agg_desc_free(d);
+        return ray_error(ord_rc == 1 ? "oom" : "cancel", NULL);
     } else {
+    route_stats.emit_order = AGG_ORDER_MAP;
     pairs = ray_alloc_raw(
         (size_t)(input_count > 0 ? input_count : 1) * sizeof(agg_radix_order_t));
     if (!pairs) {
