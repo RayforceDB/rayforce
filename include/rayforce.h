@@ -343,7 +343,9 @@ void ray_error_free(ray_t* err);
 /* Thread-local message of the last error made on this thread (NULL when
  * empty), and clearing it.  NUL-terminated, valid until the next error is
  * made or the message cleared on this thread.  For an error object at hand,
- * ray_err_msg(err) is its own message, whatever was raised since. */
+ * ray_err_msg(err) is its own message, whatever was raised since.  Both
+ * hold at most 255 bytes: a longer message is cut there, or before a UTF-8
+ * character the cut would split, so valid UTF-8 stays valid. */
 const char* ray_error_msg(void);
 /* The call shape of the builtin the thread's last error was raised against, NULL when
  * it was not a bad call of a builtin.  A separate field of the error, next to the message:

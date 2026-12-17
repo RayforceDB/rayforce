@@ -242,6 +242,116 @@ static test_result_t test_error_code_threads(void) {
     PASS();
 }
 
+/* A message cut at the 255-byte cap does not end inside a UTF-8 character
+ * (#3002).  Each case is `pre` ASCII bytes, the character `ch`, then `post`
+ * ASCII bytes, raised as ray_error("io", "%s", ...); both accessors must
+ * answer the first `want` bytes of it, NUL-terminated, with the code kept. */
+static int utf8_valid(const unsigned char* s, size_t n) {
+    for (size_t i = 0; i < n; ) {
+        unsigned char c = s[i];
+        size_t k = c < 0x80 ? 0 : (c & 0xE0) == 0xC0 ? 1
+                 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : 4;
+        if (k == 4 || i + k >= n) return 0;   /* stray byte or cut short */
+        for (size_t j = 1; j <= k; j++)
+            if ((s[i + j] & 0xC0) != 0x80) return 0;
+        i += k + 1;
+    }
+    return 1;
+}
+
+static const char* err_cut_case(size_t pre, const char* ch, size_t post,
+                                size_t want, int want_valid) {
+    static char in[400];
+    size_t cl = strlen(ch), n = pre + cl + post;
+    if (n >= sizeof in) return "case too long";
+    memset(in, 'a', pre);
+    memcpy(in + pre, ch, cl);
+    memset(in + pre + cl, 'b', post);
+    in[n] = '\0';
+    ray_t* err = ray_error("io", "%s", in);
+    if (!err || !RAY_IS_ERR(err) || err == RAY_OOM_OBJ) return "no error object";
+    const char* t = ray_error_msg();
+    const char* o = ray_err_msg(err);
+    const char* bad = NULL;
+    if (!t || !o)                                  bad = "missing message";
+    else if (strlen(t) != want)                    bad = "thread message length";
+    else if (strlen(o) != want)                    bad = "object message length";
+    else if (err->err_msg_len != want)             bad = "err_msg_len";
+    else if (memcmp(t, in, want) != 0)             bad = "thread message bytes";
+    else if (memcmp(o, in, want) != 0)             bad = "object message bytes";
+    else if (want_valid && !utf8_valid((const unsigned char*)t, want))
+                                                   bad = "message is not valid UTF-8";
+    else if (strcmp(ray_err_code(err), "io") != 0) bad = "error code";
+    ray_error_free(err);
+    return bad;
+}
+
+#define ERR_CUT(pre, ch, post, want, valid) do {                       \
+    const char* why_ = err_cut_case((pre), (ch), (post), (want), (valid)); \
+    if (why_) FAILF("pre=%d ch=%s post=%d: %s", (int)(pre), #ch,       \
+                    (int)(post), why_);                                \
+} while (0)
+
+#define U2 "\xC3\xA9"           /* é */
+#define U3 "\xE2\x82\xAC"       /* € */
+#define U4 "\xF0\x9F\x98\x80"   /* 😀 */
+
+static test_result_t test_error_msg_utf8_split(void) {
+    /* A character the cap cuts is dropped whole. */
+    ERR_CUT(254, U2, 2, 254, 1);
+    ERR_CUT(254, U2, 0, 254, 1);    /* formatted output exactly 256 bytes */
+    ERR_CUT(253, U3, 0, 253, 1);
+    ERR_CUT(254, U3, 1, 254, 1);
+    ERR_CUT(252, U4, 0, 252, 1);
+    ERR_CUT(253, U4, 3, 253, 1);
+    ERR_CUT(254, U4, 9, 254, 1);
+    /* The issue's shape: a run of 2-byte characters past the cap. */
+    {
+        char in[320]; size_t n = 0;
+        memcpy(in, "x/", 2); n = 2;
+        while (n + 2 < sizeof in - 1) { memcpy(in + n, U2, 2); n += 2; }
+        in[n] = '\0';
+        ray_t* err = ray_error("io", "%s", in);
+        const char* t = ray_error_msg();
+        const char* o = ray_err_msg(err);
+        TEST_ASSERT_NOT_NULL(t);
+        TEST_ASSERT_NOT_NULL(o);
+        TEST_ASSERT_EQ_U(strlen(t), 254);
+        TEST_ASSERT_STR_EQ(t, o);
+        TEST_ASSERT_TRUE(utf8_valid((const unsigned char*)t, strlen(t)));
+        ray_error_free(err);
+    }
+    PASS();
+}
+
+static test_result_t test_error_msg_utf8_boundary(void) {
+    /* A character that ends exactly at byte 255 is kept. */
+    ERR_CUT(253, U2, 0, 255, 1);
+    ERR_CUT(253, U2, 5, 255, 1);
+    ERR_CUT(252, U3, 0, 255, 1);
+    ERR_CUT(252, U3, 5, 255, 1);
+    ERR_CUT(251, U4, 0, 255, 1);
+    ERR_CUT(251, U4, 5, 255, 1);
+    /* ASCII still fills the cap. */
+    ERR_CUT(255, "", 0, 255, 1);
+    ERR_CUT(300, "", 0, 255, 1);
+    ERR_CUT(254, "", 0, 254, 1);
+    PASS();
+}
+
+static test_result_t test_error_msg_utf8_untouched(void) {
+    /* Short messages are what they were, invalid bytes included. */
+    ERR_CUT(3, "\xC3\xA9", 0, 5, 1);                 /* "aaaé" */
+    ERR_CUT(100, "\xC3", 100, 201, 0);               /* lone lead byte */
+    ERR_CUT(254, "\xC3", 0, 255, 0);                 /* 255 bytes: not cut */
+    /* Bytes that were not valid UTF-8 at the cut are not repaired. */
+    ERR_CUT(254, "\x80", 10, 255, 0);                /* stray continuation */
+    ERR_CUT(251, "\x80\x80\x80\x80\x80", 10, 255, 0);
+    ERR_CUT(252, "\xC3\x80\x80\x80", 10, 255, 0);    /* too many continuations */
+    ERR_CUT(254, "\xFF", 10, 255, 0);
+    PASS();
+}
+
 const test_entry_t err_entries[] = {
     { "err/basic",              test_error_basic,              err_setup, err_teardown },
     { "err/with_message",       test_error_with_message,       err_setup, err_teardown },
@@ -255,5 +365,8 @@ const test_entry_t err_entries[] = {
     { "err/code_threads",       test_error_code_threads,       err_setup, err_teardown },
     { "err/code_many",          test_error_code_many,          err_setup, err_teardown },
     { "err/code_race",          test_error_code_race,          err_setup, err_teardown },
+    { "err/msg_utf8_split",     test_error_msg_utf8_split,     err_setup, err_teardown },
+    { "err/msg_utf8_boundary",  test_error_msg_utf8_boundary,  err_setup, err_teardown },
+    { "err/msg_utf8_untouched", test_error_msg_utf8_untouched, err_setup, err_teardown },
     { NULL, NULL, NULL, NULL },
 };
