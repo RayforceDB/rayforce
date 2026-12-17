@@ -1,0 +1,21 @@
+;; @requires: posix
+;; A broken historical schema must stop append before partition 3 appears.
+(set R "/tmp/rf_append_history")
+(.sys.exec (format "rm -rf %" R)) -- 0
+(.db.parted.append R 't 1 (table [v] (list [10])))
+(.db.parted.append R 't 2 (table [v] (list [20])))
+(.sys.exec (format "cd %/1/t && mv .d saved && : > .d" R)) -- 0
+(.db.parted.append R 't 3 (table [v] (list [30]))) !- io
+(.sys.exec (format "test ! -e %/3" R)) -- 0
+
+;; Restoring only the metadata makes the same append succeed.
+(.sys.exec (format "cd %/1/t && mv saved .d" R)) -- 0
+(get (.db.parted.get R 't) 'v) -- [10 20]
+(.db.parted.append R 't 3 (table [v] (list [30])))
+(get (.db.parted.get R 't) 'v) -- [10 20 30]
+;; Historical column data is outside the schema check.
+(.sys.exec (format "cd %/1/t && mv v saved" R)) -- 0
+(.db.parted.append R 't 4 (table [v] (list [40])))
+(.sys.exec (format "cd %/1/t && mv saved v" R)) -- 0
+(get (.db.parted.get R 't) 'v) -- [10 20 30 40]
+(.sys.exec (format "rm -rf %" R)) -- 0
