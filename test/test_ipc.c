@@ -3959,21 +3959,26 @@ static int script_peer_add(script_peer_t* p, uint8_t msgtype, ray_t* obj) {
     return 0;
 }
 
-/* A reply already received wins over the deadline (#2334).
- * The peer answers a sync send with timeout 200 ms by first posting the
- * client a message whose evaluation takes 1000 ms, then the reply 42.  The
- * client evaluates the post while it waits (nothing preempts it), so the
- * deadline passes inside that evaluation; the reply is behind it, already
- * read, and is returned: not the io error of a silent peer
- * (ipc/send_deadline/expires), and the connection stays open. */
-static test_result_t test_ipc_send_deadline_reply_after_long_dispatch(void) {
+/* The peer answers a sync send with timeout 200 ms by first posting the
+ * client a message whose evaluation takes 1000 ms, then (with `reply`) the
+ * reply 42.  The client evaluates the post while it waits (nothing preempts
+ * it), so the deadline passes inside that evaluation.
+ *
+ * reply: the reply is behind the post, already read, and wins over the
+ * deadline (#2334): it is returned, not the io error of a silent peer
+ * (ipc/send_deadline/expires), and the connection stays open.
+ *
+ * !reply: nothing follows the post, so once its evaluation ends the expired
+ * deadline is an io error, the connection is closed and on.close fires once,
+ * as for a silent peer; the send still waited out the post. */
+static test_result_t send_deadline_long_dispatch(bool reply) {
     script_peer_t* peer = (script_peer_t*)calloc(1, sizeof(script_peer_t));
     TEST_ASSERT_NOT_NULL(peer);
     const char* post = "(do (.time.sleep 1000) (set _dl_post_ran 1))";
     ray_t* pmsg = ray_str(post, strlen(post));
     ray_t* ans  = ray_i64(42);
     int built = script_peer_add(peer, RAY_IPC_MSG_ASYNC, pmsg) == 0 &&
-                script_peer_add(peer, RAY_IPC_MSG_RESP, ans) == 0;
+                (!reply || script_peer_add(peer, RAY_IPC_MSG_RESP, ans) == 0);
     ray_release(pmsg);
     ray_release(ans);
     if (!built) { free(peer); FAIL("script frames"); }
@@ -4006,10 +4011,10 @@ static test_result_t test_ipc_send_deadline_reply_after_long_dispatch(void) {
         r = ray_eval_str("_dl_post_ran");
         if (r && !RAY_IS_ERR(r)) ran = r->i64;
         if (r) ray_release(r);
-        r = ray_eval_str("_dl_fired");          /* the reply did not close it */
+        r = ray_eval_str("_dl_fired");          /* a reply does not close it */
         if (r && !RAY_IS_ERR(r)) fired_open = r->i64;
         if (r) ray_release(r);
-        ray_ipc_close(h);
+        if (reply) ray_ipc_close(h);            /* an expiry already did */
         r = ray_eval_str("_dl_fired");
         if (r && !RAY_IS_ERR(r)) fired_closed = r->i64;
         if (r) ray_release(r);
@@ -4036,6 +4041,18 @@ static test_result_t test_ipc_send_deadline_reply_after_long_dispatch(void) {
     TEST_ASSERT(hooked, "install hook");
     TEST_ASSERT((h) >= (0), "connect");
     TEST_ASSERT(got_sync && sent, "the peer read a SYNC request and wrote its script");
+    if (!reply) {
+        TEST_ASSERT_FMT(is_err, "no reply was sent, yet the send returned type %d", (int)type);
+        TEST_ASSERT_EQ_I(code, RAY_ERR_IO);
+        TEST_ASSERT_EQ_I(ran, 1);
+        TEST_ASSERT_FMT(took >= 1000 && took < 3000,
+                        "returned after %lld ms, not when the post's evaluation ended",
+                        (long long)took);
+        TEST_ASSERT_EQ_I(fired_open, 1);        /* closed by the expiry */
+        TEST_ASSERT_EQ_I(fired_closed, 1);
+        TEST_ASSERT_EQ_I(saw_eof, 1);           /* our end really closed */
+        PASS();
+    }
     TEST_ASSERT_FMT(!is_err, "reply lost to the deadline: error %d after %lld ms",
                     (int)code, (long long)took);
     TEST_ASSERT_EQ_I(type, -RAY_I64);
@@ -4048,6 +4065,14 @@ static test_result_t test_ipc_send_deadline_reply_after_long_dispatch(void) {
     TEST_ASSERT_EQ_I(fired_closed, 1);
     TEST_ASSERT_EQ_I(saw_eof, 1);
     PASS();
+}
+
+static test_result_t test_ipc_send_deadline_reply_after_long_dispatch(void) {
+    return send_deadline_long_dispatch(true);
+}
+
+static test_result_t test_ipc_send_deadline_expires_during_dispatch(void) {
+    return send_deadline_long_dispatch(false);
 }
 #endif
 
@@ -8131,6 +8156,7 @@ const test_entry_t ipc_entries[] = {
     { "ipc/send_deadline/covers_write_alloc_fail", test_ipc_send_deadline_covers_write_alloc_fail, ipc_setup, ipc_teardown },
 #endif
     { "ipc/send_deadline/reply_after_long_dispatch", test_ipc_send_deadline_reply_after_long_dispatch, ipc_setup, ipc_teardown },
+    { "ipc/send_deadline/expires_during_dispatch",   test_ipc_send_deadline_expires_during_dispatch,   ipc_setup, ipc_teardown },
     { "ipc/error_list_own_messages",       test_ipc_error_list_own_messages,        ipc_setup, ipc_teardown },
 #endif
     { "ipc/send_deadline/met",             test_ipc_send_deadline_met,              ipc_setup, ipc_teardown },
