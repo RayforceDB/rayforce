@@ -599,7 +599,7 @@ not collide between two processes writing into the same table, use `guid`.
 | `read-bytes` | unary | Read file contents as a `U8` byte vector, to EOF | `(read-bytes "file.bin")` |
 | `write` | binary | Write a string to a file | `(write "file.txt" "content")` |
 | `write-bytes` | binary | Write a `U8` byte vector to a file | `(write-bytes "file.bin" bytes)` |
-| `load` | unary | Load and evaluate a Rayfall script file. A relative path is tried against the working directory, then below `RAYFORCE_HOME` when set; absolute paths are used as given; a failure names every path tried | `(load "lib.rfl")` |
+| `load` | unary | Load and evaluate a Rayfall script file and answer its last value. A relative path is tried against the working directory, then below `RAYFORCE_HOME` when set, then below each directory of `RAYFORCE_PATH` in order (`:`-separated, `;` on Windows; empty entries skipped); the first that exists is evaluated, and a failure other than a missing file stops the search; absolute paths are used as given; a failure names the paths tried, in order, counting those past the message's 255 bytes as `and N more` | `(load "lib.rfl")` |
 
 `read` and `read-bytes` read until EOF rather than to the size the file
 reports. That matters for anything whose reported size is not its content

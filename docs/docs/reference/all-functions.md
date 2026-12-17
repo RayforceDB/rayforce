@@ -128,7 +128,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `inv` | Inverse of a square matrix |
 | `key` | Get column names (table) or keys (dict) |
 | `last` | Last element of a vector |
-| `load` | Load and evaluate a Rayfall script file. A relative path is tried against the working directory, then below `RAYFORCE_HOME` when set; absolute paths are used as given; a failure names every path tried |
+| `load` | Load and evaluate a Rayfall script file and answer its last value. A relative path is tried against the working directory, then below `RAYFORCE_HOME` when set, then below each directory of `RAYFORCE_PATH` in order (`:`-separated, `;` on Windows; empty entries skipped); the first that exists is evaluated, and a failure other than a missing file stops the search; absolute paths are used as given; a failure names the paths tried, in order, counting those past the message's 255 bytes as `and N more` |
 | `log` | Natural logarithm |
 | `lower` | Lowercase string or symbol atoms/vectors |
 | `max` | Reduce one vector, or choose the element-wise maximum of two values, in their promoted type (null lowest); f32 input answers f32 |
@@ -1075,7 +1075,7 @@ Printing, file I/O, CSV loading, and script execution.
 | `read-bytes` | unary | restricted | Read file contents as a `U8` byte vector, to EOF | `(read-bytes "file.bin")` |
 | `write` | binary | restricted | Write a string to a file | `(write "file.txt" "content")` |
 | `write-bytes` | binary | restricted | Write a `U8` byte vector to a file | `(write-bytes "file.bin" bytes)` |
-| `load` | unary | restricted | Load and evaluate a Rayfall script file. A relative path is tried against the working directory, then below `RAYFORCE_HOME` when set; absolute paths are used as given; a failure names every path tried | `(load "lib.rfl")` |
+| `load` | unary | restricted | Load and evaluate a Rayfall script file and answer its last value. A relative path is tried against the working directory, then below `RAYFORCE_HOME` when set, then below each directory of `RAYFORCE_PATH` in order (`:`-separated, `;` on Windows; empty entries skipped); the first that exists is evaluated, and a failure other than a missing file stops the search; absolute paths are used as given; a failure names the paths tried, in order, counting those past the message's 255 bytes as `and N more` | `(load "lib.rfl")` |
 | `exit` | unary | restricted | Exit the process with status code | `(exit 0)` |
 | `resolve` | variadic | special | Resolve a symbol in the current scope | `(resolve 'x)` |
 | `timeit` | variadic | special | Evaluate an expression and return the elapsed time in milliseconds | `(timeit (sum (til 1000000)))` |
