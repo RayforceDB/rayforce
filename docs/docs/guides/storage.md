@@ -490,6 +490,15 @@ and rejected on retry. Imports into an existing CSV root retain the existing
 per-partition update behavior. CSV bulk writes require an external file and
 directory sync before they can be considered durable.
 
+### Parquet output
+
+`.parquet.write table path` writes an `I64`/`F64`/`STR` table as a flat,
+uncompressed Parquet file (`INT64`, `DOUBLE`, `BYTE_ARRAY` labelled `STRING`
+only when every cell is valid UTF-8), with the same null semantics as above
+in the other direction: `0Nl`, NaN and empty strings are written as Parquet
+nulls. Other column types are refused, naming the column. See
+[`.parquet.write`](../namespaces/parquet.md#parquet-write).
+
 ### ClickBench development checks
 
 The ClickBench Athena `hits.parquet` footer inspected on 2026-09-30 contains

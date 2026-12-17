@@ -1,0 +1,152 @@
+;; @requires: posix  (temp files are checked through a POSIX shell via .sys.exec)
+;; .parquet.write (#1954): a flat, uncompressed DATA_PAGE V1 writer of I64,
+;; F64 and STR columns, read back by .parquet.read.  The independent
+;; DuckDB / arrow-rs checks are scripts/parquet-writer-interop.py (opt-in).
+(.sys.exec "rm -rf rf_test_pqw_*") -- 0
+
+;; Mixed nulls: INT64_MIN, NaN and "" are written as Parquet nulls and come
+;; back as nulls at the same rows; names, order and types are kept.
+(set t (table [i f s] (list [0Nl 1 2 0Nl 4 5 0Nl] [0.5 0Nf 0Nf 3.5 4.5 5.5 6.5] ["a" "b" "c" "d" "e" "" "g"])))
+(.parquet.write t "rf_test_pqw_mixed.parquet") -- 7
+(set r (.parquet.read "rf_test_pqw_mixed.parquet"))
+(key r) -- [i f s]
+(map (fn [c] (type (at r c))) (key r)) -- (list 'I64 'F64 'STR)
+(where (nil? (at r 'i))) -- [0 3 6]
+(where (nil? (at r 'f))) -- [1 2]
+(where (nil? (at r 's))) -- [5]
+(at r 'i) -- [0Nl 1 2 0Nl 4 5 0Nl]
+(at r 'f) -- [0.5 0Nf 0Nf 3.5 4.5 5.5 6.5]
+(at r 's) -- ["a" "b" "c" "d" "e" "" "g"]
+;; real Parquet nulls, not in-band values: strict mode has nothing to refuse
+(at (.parquet.read {strict: true} "rf_test_pqw_mixed.parquet") 's) -- ["a" "b" "c" "d" "e" "" "g"]
+;; one row group, one chunk per column, no statistics or indexes
+(count (.parquet.meta "rf_test_pqw_mixed.parquet")) -- 3
+(at (.parquet.meta "rf_test_pqw_mixed.parquet") 'codec) -- [0 0 0]
+(at (.parquet.meta "rf_test_pqw_mixed.parquet") 'physical_type) -- [2 5 6]
+(at (.parquet.meta "rf_test_pqw_mixed.parquet") 'statistics) -- [0 0 0]
+(at (.parquet.meta "rf_test_pqw_mixed.parquet") 'page_index) -- [0 0 0]
+(at (.parquet.meta "rf_test_pqw_mixed.parquet") 'bloom_filter) -- [0 0 0]
+
+;; Zero rows: the columns and their types survive with no row group.
+(set z (table [i f s] (list (take [1] 0) (take [1.0] 0) (take ["a"] 0))))
+(.parquet.write z "rf_test_pqw_zero.parquet") -- 0
+(set rz (.parquet.read "rf_test_pqw_zero.parquet"))
+(count rz) -- 0
+(key rz) -- [i f s]
+(map (fn [c] (type (at rz c))) (key rz)) -- (list 'I64 'F64 'STR)
+(count (.parquet.meta "rf_test_pqw_zero.parquet")) -- 0
+
+;; All-null columns keep their declared types.
+(set n (table [i f s] (list [0Nl 0Nl 0Nl 0Nl 0Nl] [0Nf 0Nf 0Nf 0Nf 0Nf] ["" "" "" "" ""])))
+(.parquet.write n "rf_test_pqw_null.parquet") -- 5
+(set rn (.parquet.read "rf_test_pqw_null.parquet"))
+(map (fn [c] (type (at rn c))) (key rn)) -- (list 'I64 'F64 'STR)
+(map (fn [c] (where (nil? (at rn c)))) (key rn)) -- (list [0 1 2 3 4] [0 1 2 3 4] [0 1 2 3 4])
+(at (.parquet.meta "rf_test_pqw_null.parquet") 'physical_type) -- [2 5 6]
+
+;; Null beside empty bytes: an empty STR is the null, there is no other one.
+(.parquet.write (table [s] (list ["a" "" "b" ""])) "rf_test_pqw_empty.parquet") -- 4
+(where (nil? (at (.parquet.read "rf_test_pqw_empty.parquet") 's))) -- [1 3]
+
+;; Integer extremes: INT64_MIN is the I64 null; the rest come back exactly.
+(.parquet.write (table [i] (list [0Nl -9223372036854775807 -1 0 1 9223372036854775807])) "rf_test_pqw_ext.parquet") -- 6
+(at (.parquet.read "rf_test_pqw_ext.parquet") 'i) -- [0Nl -9223372036854775807 -1 0 1 9223372036854775807]
+(where (nil? (at (.parquet.read "rf_test_pqw_ext.parquet") 'i))) -- [0]
+
+;; I64 that looks like time stays I64, with no epoch shift.
+(.parquet.write (table [i] (list [0 946684800000000000])) "rf_test_pqw_time.parquet") -- 2
+(at (.parquet.read "rf_test_pqw_time.parquet") 'i) -- [0 946684800000000000]
+
+;; Unicode reads back byte for byte; bytes that are not UTF-8 are written
+;; unlabelled, so the strict reader (which refuses invalid UTF-8 in a column
+;; labelled STRING) accepts them.  \xf4\x90\x80\x80 is above U+10FFFF.
+(set bad (de [0xfa 0xde 0xfa 0xce 0x04 0x00 0x00 0x00 0x16 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x0d 0x00 0x01 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x04 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0xf4 0x90 0x80 0x80]))
+(count (at bad 0)) -- 4
+(set u (table [ok raw] (list ["hello" "¢€🌍" "é"] (concat ["hello" "¢€🌍"] bad))))
+(.parquet.write u "rf_test_pqw_utf8.parquet") -- 3
+(set ru (.parquet.read {strict: true} "rf_test_pqw_utf8.parquet"))
+(at ru 'ok) -- ["hello" "¢€🌍" "é"]
+(== (at ru 'raw) (concat ["hello" "¢€🌍"] bad)) -- [true true true]
+(count (at (at ru 'raw) 2)) -- 4
+
+;; Row-group and page boundaries: n = R*k-1, R*k, R*k+1 rows with R = 6 and
+;; pages of 3 rows; nulls on both sides of every boundary (rows r with
+;; r % 3 in {0, 2}).  Order and null rows are kept; the groups add up.
+(set mk (fn [n] (table [i f s] (list (map (fn [r] (if (== (% r 3) 1) (* r 10) 0Nl)) (til n)) (map (fn [r] (if (== (% r 3) 1) (+ r 0.25) 0Nf)) (til n)) (map (fn [r] (if (== (% r 3) 1) (as 'STR r) "")) (til n))))))
+(set rt (fn [n] (do (.parquet.write (mk n) "rf_test_pqw_bound.parquet" {rows: 6 page: 3}) (set b (.parquet.read "rf_test_pqw_bound.parquet")) (set m (.parquet.meta "rf_test_pqw_bound.parquet")) (list (count b) (== (at b 'i) (at (mk n) 'i)) (where (nil? (at b 'f))) (at b 's) (count (distinct (at m 'row_group))) (sum (at m 'rows))))))
+(at (rt 17) 0) -- 17
+(all (at (rt 17) 1)) -- true
+(at (rt 17) 2) -- [0 2 3 5 6 8 9 11 12 14 15]
+(at (rt 17) 3) -- ["" "1" "" "" "4" "" "" "7" "" "" "10" "" "" "13" "" "" "16"]
+(at (rt 17) 4) -- 3
+(at (rt 17) 5) -- 51
+(at (rt 18) 0) -- 18
+(all (at (rt 18) 1)) -- true
+(at (rt 18) 2) -- [0 2 3 5 6 8 9 11 12 14 15 17]
+(at (rt 18) 4) -- 3
+(at (rt 18) 5) -- 54
+(at (rt 19) 0) -- 19
+(all (at (rt 19) 1)) -- true
+(at (rt 19) 2) -- [0 2 3 5 6 8 9 11 12 14 15 17 18]
+(at (rt 19) 3) -- ["" "1" "" "" "4" "" "" "7" "" "" "10" "" "" "13" "" "" "16" "" ""]
+(at (rt 19) 4) -- 4
+(at (rt 19) 5) -- 57
+
+;; Refusals name the column, leave an existing destination byte for byte,
+;; and leave no temp file.  Nothing is cast.
+(.parquet.write (table [i] (list [1 2])) "rf_test_pqw_keep.parquet") -- 2
+(set before (read-bytes "rf_test_pqw_keep.parquet"))
+(set refuse (fn [col] (at (try (.parquet.write (table [ok bad] (list [1 2] col)) "rf_test_pqw_keep.parquet") (fn [e] e)) 'msg)))
+(refuse ['a 'b]) -- ".parquet.write: column 'bad' is SYM; only I64, F64 and STR columns can be written"
+(refuse [2000.01.01 2000.01.02]) -- ".parquet.write: column 'bad' is DATE; only I64, F64 and STR columns can be written"
+(refuse (as 'TIME [1 2])) -- ".parquet.write: column 'bad' is TIME; only I64, F64 and STR columns can be written"
+(refuse (as 'TIMESTAMP [1 2])) -- ".parquet.write: column 'bad' is TIMESTAMP; only I64, F64 and STR columns can be written"
+(refuse (as 'TIMESPAN [1 2])) -- ".parquet.write: column 'bad' is TIMESPAN; only I64, F64 and STR columns can be written"
+(refuse (guid 2)) -- ".parquet.write: column 'bad' is GUID; only I64, F64 and STR columns can be written"
+(refuse [true false]) -- ".parquet.write: column 'bad' is B8; only I64, F64 and STR columns can be written"
+(refuse (as 'U8 [1 2])) -- ".parquet.write: column 'bad' is U8; only I64, F64 and STR columns can be written"
+(refuse (as 'I16 [1 2])) -- ".parquet.write: column 'bad' is I16; only I64, F64 and STR columns can be written"
+(refuse (as 'I32 [1 2])) -- ".parquet.write: column 'bad' is I32; only I64, F64 and STR columns can be written"
+(refuse (as 'F32 [1.0 2.0])) -- ".parquet.write: column 'bad' is F32; only I64, F64 and STR columns can be written"
+(refuse (list [1] [2 3])) -- ".parquet.write: column 'bad' is LIST; only I64, F64 and STR columns can be written"
+(.parquet.write (table [ok bad] (list [1 2] ['a 'b])) "rf_test_pqw_keep.parquet") !- type
+(set after (read-bytes "rf_test_pqw_keep.parquet"))
+(count after) -- (count before)
+(all (== after before)) -- true
+(.sys.exec "ls rf_test_pqw_keep.parquet*.tmp >/dev/null 2>&1") -- 2
+(at (.parquet.read "rf_test_pqw_keep.parquet") 'i) -- [1 2]
+
+;; The temp file is the writer's own, created exclusively: a user's file at
+;; <path>.tmp is neither overwritten nor removed, by a write that succeeds or
+;; one that is refused, and no other temp file is left behind.
+(.sys.exec "printf 'precious user data' > rf_test_pqw_keep.parquet.tmp") -- 0
+(.parquet.write (table [i] (list [3 4 5])) "rf_test_pqw_keep.parquet") -- 3
+(.parquet.write (table [ok bad] (list [1 2] ['a 'b])) "rf_test_pqw_keep.parquet") !- type
+(.sys.exec "test \"$(cat rf_test_pqw_keep.parquet.tmp)\" = 'precious user data'") -- 0
+(.sys.exec "test $(ls rf_test_pqw_keep.parquet*.tmp | wc -l) -eq 1") -- 0
+(at (.parquet.read "rf_test_pqw_keep.parquet") 'i) -- [3 4 5]
+
+;; A partitioned table is refused at its virtual partition column.
+(.db.splayed.set "rf_test_pqw_parted/2024.01.01/t/" (table [i] (list [1 2])) "rf_test_pqw_parted/.sym")
+(.db.splayed.set "rf_test_pqw_parted/2024.01.02/t/" (table [i] (list [3])) "rf_test_pqw_parted/.sym")
+(.parquet.write (.db.parted.get "rf_test_pqw_parted" 't) "rf_test_pqw_x.parquet") !- type
+(at (try (.parquet.write (.db.parted.get "rf_test_pqw_parted" 't) "rf_test_pqw_x.parquet") (fn [e] e)) 'msg) -- ".parquet.write: column 'date' is MAPCOMMON; only I64, F64 and STR columns can be written"
+
+;; Argument checks.
+(.parquet.write (table [i] (list [1])) "") !- type
+(.parquet.write [1 2] "rf_test_pqw_x.parquet") !- type
+(.parquet.write (table [i] (list [1])) "rf_test_pqw_x.parquet" {rows: 0}) !- domain
+(.parquet.write (table [i] (list [1])) "rf_test_pqw_x.parquet" {page: 0}) !- domain
+(.parquet.write (table [i] (list [1])) "rf_test_pqw_x.parquet" {pages: 2}) !- domain
+(.parquet.write (table [i] (list [1]))) !- arity
+(.parquet.write (table [i] (list [1])) "rf_test_pqw_nodir/x.parquet") !- io
+(.sys.exec "test -e rf_test_pqw_x.parquet") -- 1
+
+;; A slice and an on-disk (compressed) splayed table are written like any table.
+(.parquet.write (take (table [i s] (list [1 2 3 4] ["a" "" "c" "d"])) -3) "rf_test_pqw_slice.parquet") -- 3
+(at (.parquet.read "rf_test_pqw_slice.parquet") 's) -- ["" "c" "d"]
+(.db.splayed.set "rf_test_pqw_splay/" (table [i s] (list [1 0Nl 3] ["a" "" "c"])) {compress: true})
+(.parquet.write (.db.splayed.get "rf_test_pqw_splay/") "rf_test_pqw_splay.parquet") -- 3
+(at (.parquet.read "rf_test_pqw_splay.parquet") 'i) -- [1 0Nl 3]
+
+(.sys.exec "rm -rf rf_test_pqw_*") -- 0

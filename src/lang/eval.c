@@ -9333,6 +9333,7 @@ static void ray_register_builtins(void) {
     register_unary(".parquet.meta",    RAY_FN_RESTRICTED, ray_parquet_metadata_fn);
     register_vary(".parquet.read",     RAY_FN_RESTRICTED, ray_parquet_read_fn);
     register_vary(".parquet.each",     RAY_FN_RESTRICTED, ray_parquet_each_fn);
+    register_vary(".parquet.write",    RAY_FN_RESTRICTED, ray_parquet_write_fn);
     register_vary(".parquet.splayed",  RAY_FN_RESTRICTED, ray_parquet_splayed_fn);
     register_vary(".parquet.parted",   RAY_FN_RESTRICTED, ray_parquet_parted_fn);
     register_binary("as",       RAY_REG_ROWWISE, ray_cast_fn);

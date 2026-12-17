@@ -21,6 +21,7 @@
 #include "core/profile.h"   /* ray_profile_now_ns: pq_pool's bounded wait */
 #include "core/crc32.h"     /* ray_crc32: page checksums of the made files */
 #include <dirent.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8702,6 +8703,251 @@ static test_result_t test_pq_delta_reproducible_seed(void) {
     ray_pool_destroy();
     PASS();
 }
+/* ===== .parquet.write (#1954) ===== */
+
+static ray_t* pqw_f64(const uint64_t* bits, int64_t n) {
+    ray_t* v = ray_vec_new(RAY_F64, n);
+    if (!v || RAY_IS_ERR(v)) return NULL;
+    memcpy(ray_data(v), bits, (size_t)n * 8); v->len = n;   /* raw bits; no HAS_NULLS */
+    return v;
+}
+static ray_t* pqw_i64(const int64_t* x, int64_t n) {
+    ray_t* v = ray_vec_new(RAY_I64, n);
+    if (!v || RAY_IS_ERR(v)) return NULL;
+    memcpy(ray_data(v), x, (size_t)n * 8); v->len = n;
+    return v;
+}
+static ray_t* pqw_str(const char* const* s, const size_t* len, int64_t n) {
+    ray_t* v = ray_vec_new(RAY_STR, n);
+    for (int64_t i = 0; v && !RAY_IS_ERR(v) && i < n; i++) v = ray_str_vec_append(v, s[i], len[i]);
+    return v && !RAY_IS_ERR(v) ? v : NULL;
+}
+static ray_t* pqw_table1(const char* name, ray_t* col) {
+    ray_t* t = ray_table_new(1);
+    t = ray_table_add_col(t, ray_sym_intern(name, strlen(name)), col);
+    ray_release(col);
+    return t;
+}
+static uint8_t* pqw_slurp(const char* path, size_t* n) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    uint8_t* b = malloc(sz > 0 ? (size_t)sz : 1);
+    *n = b ? fread(b, 1, (size_t)sz, f) : 0;
+    fclose(f);
+    return b;
+}
+
+/* -0.0, subnormals, DBL_MAX and every INT64 but INT64_MIN read back
+ * bit-exact; NaN in any bit pattern (and an infinity) is a null at its row,
+ * whether or not the vector says it has nulls.  Several row groups and pages. */
+static test_result_t test_pqw_bits(void) {
+    const char* path = ray_test_tmp("/tmp/rayforce-pqw-bits.parquet");
+    uint64_t fb[] = {
+        0x8000000000000000ull, 0, 1, 0x0010000000000000ull, 0x7fefffffffffffffull,
+        0xffefffffffffffffull, 0x3fd5555555555555ull,
+        0x7ff8000000000000ull, 0xfff8000000000000ull, 0x7ff8000000000123ull, 0x7ff0000000000001ull,
+        0x7ff4000000000000ull, 0x7fffffffffffffffull, 0xfff0000000000001ull, 0xffffffffffffffffull,
+        0x7ff0000000000000ull, 0xfff0000000000000ull, 0x4022000000000000ull };
+    enum { N = sizeof(fb) / sizeof(fb[0]) };
+    int64_t ib[N];
+    for (int64_t i = 0; i < N; i++) ib[i] = i % 4 == 0 ? INT64_MIN : i % 4 == 1 ? INT64_MIN + 1 + i : i % 4 == 2 ? INT64_MAX - i : -i;
+    ray_t* t = ray_table_new(2);
+    ray_t* fc = pqw_f64(fb, N); ray_t* ic = pqw_i64(ib, N);
+    TEST_ASSERT_TRUE(fc && ic);
+    TEST_ASSERT_TRUE(!(fc->attrs & RAY_ATTR_HAS_NULLS));
+    t = ray_table_add_col(t, ray_sym_intern("f", 1), fc); ray_release(fc);
+    t = ray_table_add_col(t, ray_sym_intern("i", 1), ic); ray_release(ic);
+    ray_t* w = ray_parquet_write(t, path, 5, 2);
+    TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w) && w->i64 == N);
+    ray_release(w); ray_release(t);
+    /* strict: a NaN or INT64_MIN stored as a value (not as a null) would
+     * fail the read, so this tells a written null from a written NaN */
+    ray_t* opts = pq_strict_options();
+    ray_t* r = ray_parquet_read(path, opts);
+    ray_release(opts);
+    TEST_ASSERT_FMT(r && !RAY_IS_ERR(r) && ray_table_nrows(r) == N, "%s", r && RAY_IS_ERR(r) ? ray_err_msg(r) : "");
+    ray_t* rf = ray_table_col_idx(r, 0); ray_t* ri = ray_table_col_idx(r, 1);
+    TEST_ASSERT_TRUE(rf && rf->type == RAY_F64 && ri && ri->type == RAY_I64);
+    const uint64_t* gf = ray_data(rf); const int64_t* gi = ray_data(ri);
+    for (int64_t i = 0; i < N; i++) {
+        double x; memcpy(&x, &fb[i], 8);
+        bool null = x != x || isinf(x);
+        double g; memcpy(&g, &gf[i], 8);
+        TEST_ASSERT_FMT(null ? g != g : gf[i] == fb[i], "f row %lld: %016llx", (long long)i, (unsigned long long)gf[i]);
+        TEST_ASSERT_FMT(gi[i] == ib[i], "i row %lld", (long long)i);   /* INT64_MIN reads as NULL_I64 */
+    }
+    ray_t* m = ray_parquet_metadata(path);
+    TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m) && ray_table_nrows(m) == 8);   /* 4 groups x 2 columns */
+    ray_release(m); ray_release(r);
+    unlink(path);
+    PASS();
+}
+
+/* STRING/UTF8 is in the footer only when every cell is valid UTF-8; an
+ * all-null or empty column is labelled.  The schema element of an
+ * unlabelled column ends right after its name; a labelled one carries
+ * converted_type UTF8 (field 6) and logicalType {STRING} (field 10). */
+static test_result_t test_pqw_utf8_label(void) {
+    const char* path = ray_test_tmp("/tmp/rayforce-pqw-utf8.parquet");
+    static const char* bad[] = {"\x80", "\xc0\x80", "\xe0\x80\x80", "\xed\xa0\x80", "\xf4\x90\x80\x80",
+                                "\xf5\x80\x80\x80", "\xe2\x82", "\xe2x\x80"};
+    static const uint8_t label[] = {0x25, 0x00, 0x4c, 0x1c, 0x00, 0x00, 0x00};
+    for (int k = -2; k < 8; k++) {
+        /* k = -2: valid (with U+10FFFF and a NUL byte); -1: all null; 0..7: one invalid cell */
+        const char* cells[4] = {"ok", "a\0b", "\xf4\x8f\xbf\xbf", k == -1 ? "" : k >= 0 ? bad[k] : "\xc2\xa2"};
+        size_t lens[4] = {2, 3, 4, strlen(cells[3])};
+        if (k == -1) { cells[0] = cells[1] = cells[2] = ""; lens[0] = lens[1] = lens[2] = 0; }
+        ray_t* t = pqw_table1("sname", pqw_str(cells, lens, 4));
+        TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+        ray_t* w = ray_parquet_write(t, path, 1048576, 65536);
+        TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w));
+        ray_release(w);
+        size_t n = 0; uint8_t* b = pqw_slurp(path, &n);
+        TEST_ASSERT_TRUE(b && n > 12);
+        uint32_t flen = (uint32_t)b[n-8] | (uint32_t)b[n-7] << 8 | (uint32_t)b[n-6] << 16 | (uint32_t)b[n-5] << 24;
+        const uint8_t* foot = b + n - 8 - flen;
+        const uint8_t* at = NULL;
+        for (size_t i = 0; i + 6 <= flen; i++) if (!memcmp(foot + i, "\x05sname", 6)) { at = foot + i + 6; break; }
+        TEST_ASSERT_TRUE(at != NULL);
+        bool labelled = (size_t)(foot + flen - at) >= sizeof(label) && !memcmp(at, label, sizeof(label));
+        TEST_ASSERT_FMT(labelled == (k < 0), "case %d: labelled=%d", k, (int)labelled);
+        if (!labelled) TEST_ASSERT_FMT(at[0] == 0, "case %d: unexpected field after the name", k);
+        free(b);
+        /* the bytes come back unchanged */
+        ray_t* r = ray_parquet_read(path, NULL);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_table_nrows(r) == 4);
+        ray_t* c = ray_table_col_idx(r, 0);
+        for (int64_t i = 0; i < 4; i++) {
+            size_t gl = 0; const char* g = ray_str_vec_get(c, i, &gl);
+            TEST_ASSERT_FMT(gl == lens[i] && (!gl || !memcmp(g, cells[i], gl)), "case %d row %lld", k, (long long)i);
+        }
+        ray_release(r); ray_release(t);
+    }
+    unlink(path);
+    PASS();
+}
+
+/* The names in dir other than "." and "..": how many, and whether any ends
+ * in ".tmp" other than `keep`. */
+static int pqw_dir_entries(const char* dir, const char* keep, bool* stray_tmp) {
+    DIR* d = opendir(dir);
+    if (!d) return -1;
+    int n = 0; *stray_tmp = false;
+    for (struct dirent* e; (e = readdir(d));) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        n++;
+        size_t l = strlen(e->d_name);
+        if (l >= 4 && !strcmp(e->d_name + l - 4, ".tmp") && strcmp(e->d_name, keep)) *stray_tmp = true;
+    }
+    closedir(d);
+    return n;
+}
+
+/* A failure at any write of the export (the seam fails the nth) leaves the
+ * existing destination byte for byte and removes its own temp file, and only
+ * that: a file of the user's at `<path>.tmp` is never opened or removed. */
+static test_result_t test_pqw_fail_midway(void) {
+#if !defined(DEBUG)
+    SKIP("failure injection is a debug-build knob");
+#else
+    char dir[512], path[600], tmp[700];
+    TEST_PATHF(dir, "%s-%d", ray_test_tmp("/tmp/rayforce-pqw-fail"), (int)getpid());
+    TEST_ASSERT_TRUE(mkdir(dir, 0755) == 0 || errno == EEXIST);
+    TEST_PATHF(path, "%s/out.parquet", dir);
+    TEST_PATHF(tmp, "%s.tmp", path);
+    static const char precious[] = "precious user data";
+    { FILE* f = fopen(tmp, "wb"); TEST_ASSERT_TRUE(f != NULL); fwrite(precious, 1, sizeof precious - 1, f); fclose(f); }
+    int64_t one = 7;
+    ray_t* old = pqw_table1("old", pqw_i64(&one, 1));
+    ray_t* w = ray_parquet_write(old, path, 1048576, 65536);
+    TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w)); ray_release(w); ray_release(old);
+    size_t n0 = 0; uint8_t* before = pqw_slurp(path, &n0);
+    TEST_ASSERT_TRUE(before && n0 > 0);
+    enum { N = 40 };
+    int64_t iv[N]; const char* sv[N]; size_t sl[N];
+    for (int64_t i = 0; i < N; i++) { iv[i] = i % 5 ? i : INT64_MIN; sv[i] = i % 3 ? "row" : ""; sl[i] = strlen(sv[i]); }
+    ray_t* t = ray_table_new(2);
+    ray_t* a = pqw_i64(iv, N); ray_t* s = pqw_str(sv, sl, N);
+    t = ray_table_add_col(t, ray_sym_intern("i", 1), a); ray_release(a);
+    t = ray_table_add_col(t, ray_sym_intern("s", 1), s); ray_release(s);
+    int64_t failures = 0;
+    for (int64_t nth = 1; nth < 1000; nth++) {
+        ray_parquet_test_write_fail_after(nth);
+        ray_t* res = ray_parquet_write(t, path, 16, 5);
+        ray_parquet_test_write_fail_after(0);
+        if (res && !RAY_IS_ERR(res)) { ray_release(res); break; }   /* nth is past the last write */
+        failures++;
+        TEST_ASSERT_FMT(res && !strcmp(ray_err_code(res), "io"), "write %lld: %s", (long long)nth, res ? ray_err_code(res) : "null");
+        ray_error_free(res);
+        bool stray = false;
+        TEST_ASSERT_FMT(pqw_dir_entries(dir, "out.parquet.tmp", &stray) == 2 && !stray, "write %lld: temp file left", (long long)nth);
+        size_t n1 = 0; uint8_t* after = pqw_slurp(path, &n1);
+        TEST_ASSERT_FMT(after && n1 == n0 && !memcmp(after, before, n0), "write %lld: destination changed", (long long)nth);
+        free(after);
+    }
+    TEST_ASSERT_TRUE(failures > 20);   /* 3 groups x 2 columns x pages, each a header and a body */
+    ray_t* r = ray_parquet_read(path, NULL);   /* the run past the last write published */
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_table_nrows(r) == N);
+    ray_release(r); ray_release(t); free(before);
+    /* the user's <path>.tmp went through every write untouched */
+    size_t np = 0; uint8_t* kept = pqw_slurp(tmp, &np);
+    TEST_ASSERT_TRUE(kept && np == sizeof precious - 1 && !memcmp(kept, precious, np));
+    free(kept);
+    bool stray = false;
+    TEST_ASSERT_TRUE(pqw_dir_entries(dir, "out.parquet.tmp", &stray) == 2 && !stray);
+    unlink(tmp); unlink(path); rmdir(dir);
+    PASS();
+#endif
+}
+
+/* The default bounds: 2^20 + 1 rows make two row groups; STR pages are cut
+ * by bytes as well as rows, and long values come back whole. */
+static test_result_t test_pqw_bounds(void) {
+    const char* path = ray_test_tmp("/tmp/rayforce-pqw-bounds.parquet");
+    int64_t n = 1048577;
+    ray_t* v = ray_vec_new(RAY_I64, n);
+    TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
+    int64_t* d = ray_data(v);
+    for (int64_t i = 0; i < n; i++) d[i] = i % 1000 ? i : INT64_MIN;
+    v->len = n;
+    ray_t* t = pqw_table1("i", v);
+    ray_t* w = ray_parquet_write(t, path, 1048576, 65536);
+    TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w) && w->i64 == n);
+    ray_release(w);
+    ray_t* m = ray_parquet_metadata(path);
+    TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m) && ray_table_nrows(m) == 2);
+    ray_release(m);
+    ray_t* r = ray_parquet_read(path, NULL);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_table_nrows(r) == n);
+    const int64_t* g = ray_data(ray_table_col_idx(r, 0));
+    TEST_ASSERT_TRUE(!memcmp(g, d, (size_t)n * 8));
+    ray_release(r); ray_release(t);
+
+    size_t big = 700000;
+    char* blob = malloc(big);
+    TEST_ASSERT_TRUE(blob != NULL);
+    const char* cells[5]; size_t lens[5];
+    for (int i = 0; i < 5; i++) { memset(blob, 'a' + i, big); cells[i] = blob; lens[i] = big - (size_t)i; }
+    ray_t* sv = ray_vec_new(RAY_STR, 5);
+    for (int i = 0; i < 5; i++) { memset(blob, 'a' + i, big); sv = ray_str_vec_append(sv, blob, lens[i]); }
+    TEST_ASSERT_TRUE(sv && !RAY_IS_ERR(sv));
+    t = pqw_table1("s", sv);
+    w = ray_parquet_write(t, path, 1048576, 65536);
+    TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w) && w->i64 == 5);
+    ray_release(w);
+    r = ray_parquet_read(path, NULL);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_table_nrows(r) == 5);
+    ray_t* c = ray_table_col_idx(r, 0);
+    for (int i = 0; i < 5; i++) {
+        size_t gl = 0; const char* gs = ray_str_vec_get(c, i, &gl);
+        TEST_ASSERT_TRUE(gl == lens[i] && gs[0] == 'a' + i && gs[gl-1] == 'a' + i);
+    }
+    ray_release(r); ray_release(t); free(blob);
+    unlink(path);
+    PASS();
+}
+
 const test_entry_t parquet_entries[] = {
     {"parquet/delta_binary_packed",test_pq_delta_binary_packed,pq_setup,pq_teardown},
     {"parquet/delta_dpb_width",test_pq_delta_dpb_width,pq_setup,pq_teardown},
@@ -8805,5 +9051,9 @@ const test_entry_t parquet_entries[] = {
     {"parquet/parallel",test_pq_parallel,pq_setup,pq_teardown},
     {"parquet/range",test_pq_range,pq_setup,pq_teardown},
     {"parquet/delta_reproducible_seed",test_pq_delta_reproducible_seed,pq_setup,pq_teardown},
+    {"parquet/write_bits",test_pqw_bits,pq_setup,pq_teardown},
+    {"parquet/write_utf8_label",test_pqw_utf8_label,pq_setup,pq_teardown},
+    {"parquet/write_fail_midway",test_pqw_fail_midway,pq_setup,pq_teardown},
+    {"parquet/write_bounds",test_pqw_bounds,pq_setup,pq_teardown},
     {NULL,NULL,NULL,NULL}
 };
