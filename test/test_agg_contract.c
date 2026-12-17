@@ -6518,7 +6518,7 @@ static test_result_t test_cd_group_map_lone_chunks(void) {
     ray_t* setup = pool_ok ? ray_eval_str(
         "(do (set i (til 300000)) (set LM (table [e v] (list (as 'F64 (% (* i 7) 60000))"
         " (if (== (% i 97) 0) 0N (% (* i 7919) 50021)))))"
-        " (set i (til 4000000)) (set CK (table [k j v] (list (% i 1000) (% i 7) (% (* i 7919) 1000003))))"
+        " (set i (til 4000000)) (set CK (table [k j v w] (list (% i 1000) (% i 7) (% (* i 7919) 1000003) (% (* i 13) 32))))"
         " (set i 0) 0)") : NULL;
     bool setup_ok = setup && !RAY_IS_ERR(setup);
     if (setup && RAY_IS_ERR(setup)) ray_error_free(setup); else if (setup) ray_release(setup);
@@ -6543,24 +6543,45 @@ static test_result_t test_cd_group_map_lone_chunks(void) {
                    memcmp(ray_data(got), ray_data(want), (size_t)got->len * sizeof(int64_t)) == 0;
     if (got && RAY_IS_ERR(got)) ray_error_free(got); else if (got) ray_release(got);
     if (want && RAY_IS_ERR(want)) ray_error_free(want); else if (want) ray_release(want);
-    /* the chunks */
-    ray_t* cwant = setup_ok ? ray_eval_str("(at (xasc (select {from: (distinct (select {from: CK k: k j: j v: v})) by: [k j] u: (count v)}) [k j]) 'u)") : NULL;
-    bool cwant_ok = cwant && !RAY_IS_ERR(cwant) && cwant->type == RAY_I64;
-    int full = -1, cdense = -1;
-    ray_t* cgot = NULL;
-    if (cwant_ok) {
-        g_ray_profile.active = true;
-        cgot = ray_eval_str("(at (xasc (select {from: CK by: [k j] n: (count v) u: (count (distinct v))}) [k j]) 'u)");
-        full = cdb_ticks("count-distinct: full chunks");
-        cdense = cdb_ticks("count-distinct: dense group map");
-        g_ray_profile.active = false;
-        g_ray_profile.n = 0;
+    /* the chunks, at a watermark 2 GB above what is committed (a host
+     * short of room would shrink the tasks, and the full chunk with them,
+     * under the small start's 32 MB): every row, small chunks then the full
+     * one; a where: keeping a quarter, small chunks (their rows scaled up
+     * fourfold, to the full chunk's task rows at most) whose sets stay
+     * small; one keeping a 32nd, whose small chunk would hold a full
+     * chunk's rows, the full chunk at once */
+    static const struct { const char* where; int small, full; int64_t groups; } cq[] = {
+        { "", 1, 1, 7000 },
+        { " where: (< w 8)", 1, 0, 7000 },
+        { " where: (== w 0)", 0, 0, 875 },        /* rows i of 32 i: k of 8 k */
+    };
+    int csmall[3] = { -1, -1, -1 }, cfull[3] = { -1, -1, -1 }, cdense[3] = { -1, -1, -1 };
+    bool chunk_eq[3] = { false, false, false };
+    for (int q = 0; q < 3 && setup_ok; q++) {
+        char ws[512], gs[512];
+        snprintf(ws, sizeof(ws), "(at (xasc (select {from: (distinct (select {from: CK k: k j: j v: v%s})) by: [k j] u: (count v)}) [k j]) 'u)", cq[q].where);
+        snprintf(gs, sizeof(gs), "(at (xasc (select {from: CK by: [k j] n: (count v) u: (count (distinct v))%s}) [k j]) 'u)", cq[q].where);
+        ray_t* cwant = ray_eval_str(ws);
+        bool cwant_ok = cwant && !RAY_IS_ERR(cwant) && cwant->type == RAY_I64;
+        ray_t* cgot = NULL;
+        if (cwant_ok) {
+            int64_t watermark = ray_heap_anon_watermark();
+            ray_heap_set_anon_watermark(ray_heap_anon_committed() - ray_heap_anon_reusable() + (INT64_C(2) << 30));
+            g_ray_profile.active = true;
+            cgot = ray_eval_str(gs);
+            csmall[q] = cdb_ticks("count-distinct: small chunks");
+            cfull[q] = cdb_ticks("count-distinct: full chunks");
+            cdense[q] = cdb_ticks("count-distinct: dense group map");
+            g_ray_profile.active = false;
+            g_ray_profile.n = 0;
+            ray_heap_set_anon_watermark(watermark);
+        }
+        chunk_eq[q] = cwant_ok && cgot && !RAY_IS_ERR(cgot) && cgot->type == RAY_I64 && cgot->len == cwant->len &&
+                      cgot->len == cq[q].groups &&
+                      memcmp(ray_data(cgot), ray_data(cwant), (size_t)cgot->len * sizeof(int64_t)) == 0;
+        if (cgot && RAY_IS_ERR(cgot)) ray_error_free(cgot); else if (cgot) ray_release(cgot);
+        if (cwant && RAY_IS_ERR(cwant)) ray_error_free(cwant); else if (cwant) ray_release(cwant);
     }
-    bool chunk_eq = cwant_ok && cgot && !RAY_IS_ERR(cgot) && cgot->type == RAY_I64 && cgot->len == cwant->len &&
-                    cgot->len == 7000 &&
-                    memcmp(ray_data(cgot), ray_data(cwant), (size_t)cgot->len * sizeof(int64_t)) == 0;
-    if (cgot && RAY_IS_ERR(cgot)) ray_error_free(cgot); else if (cgot) ray_release(cgot);
-    if (cwant && RAY_IS_ERR(cwant)) ray_error_free(cwant); else if (cwant) ray_release(cwant);
     ray_t* rm = ray_eval_str("(do (set LM 0) (set CK 0) 0)");
     if (rm && RAY_IS_ERR(rm)) ray_error_free(rm); else if (rm) ray_release(rm);
     ray_error_clear();
@@ -6572,9 +6593,12 @@ static test_result_t test_cd_group_map_lone_chunks(void) {
     TEST_ASSERT_FMT(lone_hashed == 1 && lone_rowmap == 0, "lone key under pressure: %d hashed maps, %d row maps",
                     lone_hashed, lone_rowmap);
     TEST_ASSERT_TRUE(lone_eq);
-    TEST_ASSERT_TRUE(cwant_ok);
-    TEST_ASSERT_FMT(full == 1 && cdense == 1, "chunks: %d full-chunk switches, %d dense maps", full, cdense);
-    TEST_ASSERT_TRUE(chunk_eq);
+    for (int q = 0; q < 3; q++) {
+        TEST_ASSERT_FMT(csmall[q] == cq[q].small && cfull[q] == cq[q].full && cdense[q] == 1,
+                        "chunks%s: %d small starts, %d full-chunk switches, %d dense maps",
+                        cq[q].where, csmall[q], cfull[q], cdense[q]);
+        TEST_ASSERT_FMT(chunk_eq[q], "chunks%s: counts", cq[q].where);
+    }
     PASS();
 }
 

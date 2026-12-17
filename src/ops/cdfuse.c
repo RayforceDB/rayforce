@@ -2156,6 +2156,7 @@ static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
         if (per > cur_S) cur_S = (per + CDB_TASK_ROWS - 1) / CDB_TASK_ROWS * CDB_TASK_ROWS;
         if (cur_S > S) cur_S = S;
         cur_rows = (int64_t)T_s * cur_S;
+        ray_profile_tick("count-distinct: small chunks");
     }
     uint32_t lo = 0, hi = P;
     int64_t expect = 0;   /* pairs a partition ended the last round with */
