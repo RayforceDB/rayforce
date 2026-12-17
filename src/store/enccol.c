@@ -2747,7 +2747,7 @@ ray_t* ray_enccol_parted_new(ray_t* wrapper) {
         /* an encoded segment: its directory's null count (in-band text nulls
          * included); a plain one: the exact check, which scans a SYM/STR
          * payload (text nulls set no flag) */
-        bool nulls = m.null_count >= 0 ? m.null_count > 0
+        bool nulls = ray_col_meta_nulls(&m) >= 0 ? ray_col_meta_nulls(&m) > 0
                    : !m.enc && (m.type == RAY_SYM || m.type == RAY_STR) ? ray_vec_has_nulls(segs[i])
                    : (m.attrs & RAY_ATTR_HAS_NULLS) != 0;
         if (nulls) e->attrs |= RAY_ATTR_HAS_NULLS;      /* OR across every segment; width and
@@ -2970,7 +2970,8 @@ void ray_enccol_meta(ray_t* encv, ray_col_meta_t* m) {
     m->attrs = e->attrs;
     m->index_kind = e->hdr.index_kind;
     m->unique = (e->hdr.col_flags & RAY_ENC_FLAG_UNIQUE) != 0;
-    m->null_count = ray_enccol_null_count(e);
+    int64_t nc = atomic_load_explicit(&e->null_count, memory_order_relaxed);
+    m->null_count = nc >= 0 ? nc : RAY_COL_NULLS_LAZY;
 }
 
 /* Generation-0 payload bytes of a plain vector (STR: its pool too). */

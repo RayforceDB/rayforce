@@ -104,7 +104,8 @@ static struct ray_sym_domain_s* sym_domain_of(ray_t* obj) {
 static bool may_null_of(ray_t* obj) {
     ray_col_meta_t m;
     ray_col_meta_of(obj, &m);
-    if (m.null_count >= 0) return m.null_count > 0;
+    int64_t nc = ray_col_meta_nulls(&m);
+    if (nc >= 0) return nc > 0;
     if (RAY_IS_PARTED(m.type)) {
         ray_t* w = obj->type == RAY_ENCCOL ? ray_enccol_of(obj)->wrapper : obj;
         ray_t** segs = (ray_t**)ray_data(w);

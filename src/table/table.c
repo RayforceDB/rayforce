@@ -266,6 +266,12 @@ static ray_t* tbl_slot_by_idx(ray_t* tbl, int64_t idx) {
     return ((ray_t**)ray_data(cols))[idx];
 }
 
+int64_t ray_col_meta_nulls(const ray_col_meta_t* m) {
+    if (m->null_count != RAY_COL_NULLS_LAZY) return m->null_count;
+    ray_enccol_t* e = m->enc ? ray_enccol_of(m->enc) : NULL;
+    return e ? ray_enccol_null_count(e) : -1;
+}
+
 bool ray_col_meta_of(ray_t* c, ray_col_meta_t* m) {
     memset(m, 0, sizeof *m);
     if (!c || RAY_IS_ERR(c)) return false;
@@ -359,7 +365,8 @@ bool ray_table_col_has_nulls(ray_t* tbl, int64_t name_id) {
     if (!c) return false;
     ray_col_meta_t m;
     ray_col_meta_of(c, &m);
-    if (m.null_count >= 0) return m.null_count > 0;          /* generation 2: directory */
+    int64_t nc = ray_col_meta_nulls(&m);
+    if (nc >= 0) return nc > 0;                              /* generation 2: directory */
     if (m.enc) return (m.attrs & RAY_ATTR_HAS_NULLS) != 0;
     if (RAY_IS_PARTED(c->type)) {             /* the wrapper carries no flag: ask each segment */
         /* A text wrapper caches its answer in aux[0] (PARTED_TEXT_NULLS_*):
@@ -381,7 +388,8 @@ bool ray_table_col_has_nulls(ray_t* tbl, int64_t name_id) {
             ray_col_meta_t sm;
             if (!ray_col_meta_of(segs[i], &sm)) continue;
             bool text = !sm.enc && (sm.type == RAY_SYM || sm.type == RAY_STR);
-            bool nulls = sm.null_count >= 0 ? sm.null_count > 0   /* an encoded segment's directory */
+            int64_t snc = ray_col_meta_nulls(&sm);
+            bool nulls = snc >= 0 ? snc > 0                      /* an encoded segment's directory */
                        /* a plain text segment: the exact check, which scans
                         * the payload (text nulls are in-band, no flag) */
                        : text ? ray_vec_has_nulls(segs[i])
