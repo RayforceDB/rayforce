@@ -113,6 +113,17 @@ ray_t* ray_cd_bounded_gid(ray_t* tbl, ray_cd_gid_fn gid_fn, const void* gid_ctx,
                           ray_t* const* keys, int nkeys,
                           int64_t n_groups, ray_t* val_col, ray_t* sel, int64_t nrows);
 
+/* For a lone key of more than 50 000 groups, whose rows the caller can map
+ * to groups (ray_cd_bounded_gid): whether that beats the row map and its
+ * kernel (ray_count_distinct_per_group) when both fit.  The row map is
+ * cheaper below CDB_MAP_ROWS kept rows; from there the map wins at
+ * CDB_MAP_GROUP_ROWS rows a group and up, and else where the sampled
+ * (key, value) pairs dedup to half the rows or fewer (the map's records
+ * shrink, the row map's do not; by UserID over the hits rows the sample
+ * estimates 28 M pairs over 100 M rows, over 10 rows a group of distinct
+ * values all of them) or a column is not in memory as values. */
+bool ray_cd_map_preferred(ray_t* key, ray_t* val, ray_t* sel, int64_t nrows, int64_t n_groups);
+
 /* The count of distinct values of val_col's first nrows rows, in bounded
  * memory: ray_cd_bounded over one group (every row in it).  An I64 atom, an
  * error, or NULL when the column is not served. */

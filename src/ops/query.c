@@ -29610,6 +29610,18 @@ static inline int64_t key_read_i64(const void* d, int64_t idx,
     }
 }
 
+/* The slot hash of a single key's cell (the table rgid_insert_fn builds and
+ * rgid_probe_fn / rgid_probe_serial / the group map probe).  Mixed twice:
+ * a multiply alone leaves the low bits of a cell with zero low bits (an
+ * F64 key's bits: 3.0 is 0x4008000000000000) at zero, and the slots of a
+ * small table then fall a hundred apart in long chains. */
+static inline uint64_t rgid_key_hash(int64_t v) {
+    uint64_t h = (uint64_t)v * 0x9E3779B97F4A7C15ULL;
+    h ^= h >> 32;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    return h ^ (h >> 29);
+}
+
 /* Parallel row→gid probe.  Hash table is read-only by the time the probe
  * runs (the insert phase that built it is single-threaded), so each
  * worker can process its row range independently with no synchronisation.
@@ -29676,8 +29688,7 @@ static void rgid_probe_fn(void* ctx_, uint32_t worker_id,
             if (f == RAY_SEL_ALL) {
                 for (int64_t r = s_lo; r < s_hi; r++) {
                     int64_t rv = key_read_i64(x->orig_key_data, r, x->okt, x->okt_attrs);
-                    uint64_t h = (uint64_t)rv * 0x9E3779B97F4A7C15ULL;
-                    h ^= h >> 33;
+                    uint64_t h = rgid_key_hash(rv);
                     uint64_t sl = h & mask;
                     int64_t found = -1;
                     for (;;) {
@@ -29707,8 +29718,7 @@ static void rgid_probe_fn(void* ctx_, uint32_t worker_id,
                     continue;
                 }
                 int64_t rv = key_read_i64(x->orig_key_data, r, x->okt, x->okt_attrs);
-                uint64_t h = (uint64_t)rv * 0x9E3779B97F4A7C15ULL;
-                h ^= h >> 33;
+                uint64_t h = rgid_key_hash(rv);
                 uint64_t sl = h & mask;
                 int64_t found = -1;
                 for (;;) {
@@ -29726,8 +29736,7 @@ static void rgid_probe_fn(void* ctx_, uint32_t worker_id,
 
     for (int64_t r = start; r < end; r++) {
         int64_t rv = key_read_i64(x->orig_key_data, r, x->okt, x->okt_attrs);
-        uint64_t h = (uint64_t)rv * 0x9E3779B97F4A7C15ULL;
-        h ^= h >> 33;
+        uint64_t h = rgid_key_hash(rv);
         uint64_t s = h & mask;
         int64_t found = -1;
         for (;;) {
@@ -29747,8 +29756,7 @@ static __attribute__((noinline)) void rgid_probe_serial(const void* key, int8_t 
                                                         int64_t* row_gid) {
     for (int64_t r = 0; r < n; r++) {
         int64_t rv = key_read_i64(key, r, kt, attrs);
-        uint64_t h = (uint64_t)rv * 0x9E3779B97F4A7C15ULL;
-        h ^= h >> 33;
+        uint64_t h = rgid_key_hash(rv);
         uint64_t s = h & mask;
         int64_t found = -1;
         for (;;) {
@@ -29904,8 +29912,7 @@ static void rgid_gk_fill_fn(void* ctx_, uint32_t wid, int64_t start, int64_t end
  * rgid_mk_probe_row's for a tuple */
 static inline uint64_t rgid_insert_hash(const int64_t* t, int nk) {
     if (nk == 1) {
-        uint64_t h = (uint64_t)t[0] * 0x9E3779B97F4A7C15ULL;
-        return h ^ (h >> 33);
+        return rgid_key_hash(t[0]);
     }
     uint64_t h = 0x9E3779B97F4A7C15ULL;
     for (int k = 0; k < nk; k++) h = rgid_mk_hash_step(h, t[k]);
@@ -30500,26 +30507,44 @@ static bool cd_scatter_by_map(ray_t* tbl, ray_t** result, const int64_t* ids, in
         int8_t bt = RAY_IS_PARTED(km.type) ? (int8_t)RAY_PARTED_BASETYPE(km.type) : km.type;
         if (!rgid_mk_key_type_ok(bt) || (nk == 1 && bt == RAY_STR)) return false;
     }
-    /* A lone key of at most 50 000 groups keeps the per-group slices where
-     * they fit in memory (ray_cd_bounded_preferred's memory clause, which
-     * alone runs with no value column given — the key, its slot as stored,
-     * adds the 8 B a row the slices spend flattening a parted or decoding
-     * an encoded one; its sampled choice, when the key is one the bounded
-     * kernel reads, declined that kernel before this, in
-     * cd_bounded_scatter_ok): over even groups of nearly distinct values
-     * the slices dedup each group in cache (100 M rows, 9000 groups, 100 M
-     * pairs, 16 workers: 890 ms, the map 1100).  The map keeps the
-     * few-group shapes the row-map kernel would take (8 groups there:
-     * 2560 ms, the map 1180), the many-group ones, and every shape whose
-     * slices would not fit (8 B a row of row map and 8 of index). */
-    if (nk == 1 && n_groups <= 50000 &&
-        !ray_cd_few_groups_kernel_ok(sel ? ray_rowsel_meta(sel)->total_pass : nrows, n_groups)) {
+    /* A lone key keeps the scatter's routes where they fit in memory
+     * (ray_cd_bounded_preferred's memory clause, which alone runs with no
+     * value column given — the key, its slot as stored, adds the 8 B a row
+     * they spend flattening a parted or decoding an encoded one) and the
+     * measurements favour them (one key, 16 workers unless noted):
+     *  - up to 50 000 groups, the per-group slices, unless the few-groups
+     *    row-map kernel would take the shape (the map beats it: 100 M rows,
+     *    8 groups, 2560 ms against 1180).  Over even groups of nearly
+     *    distinct values the slices dedup each group in cache (100 M rows,
+     *    9000 groups: 890 ms, the map 1100); the route gate sampled that
+     *    choice before this (cd_bounded_scatter_ok) for the keys the
+     *    bounded kernel reads.
+     *  - more groups, the row map and its kernel, unless ray_cd_map_preferred
+     *    (1 M rows, 100 000 groups: 10.8 ms against the map's 16.7, 2
+     *    workers 32 against 43; 10 M rows: within 10% either way; 100 M
+     *    rows, 1 M groups: 2184 against 1541; 10 rows a group of nearly
+     *    distinct values over 100 M rows: 3249 against 3531; by UserID over
+     *    the hits rows, pairs a fifth of the rows: the map 750 ms faster). */
+    if (nk == 1) {
         ray_t* kc = cd_enc_slot(tbl, ids[0]);
         if (!kc) {
             kc = ray_table_col(tbl, ids[0]);
             if (kc && RAY_IS_ERR(kc)) { *err = kc; return false; }   /* the query's error */
         }
-        if (!ray_cd_bounded_preferred(tbl, kc, NULL, NULL, nrows, n_groups)) return false;
+        if (!ray_cd_bounded_preferred(tbl, kc, NULL, NULL, nrows, n_groups)) {
+            bool by_map;
+            if (n_groups <= 50000) {
+                by_map = ray_cd_few_groups_kernel_ok(sel ? ray_rowsel_meta(sel)->total_pass : nrows, n_groups);
+            } else {
+                ray_t* src = cd_bounded_src_col(tbl, match_count_distinct(nonagg_exprs[0], tbl));
+                if (src && RAY_IS_ERR(src)) { *err = src; return false; }
+                by_map = ray_cd_map_preferred(kc, src, sel, nrows, n_groups);
+            }
+            if (!by_map) {
+                ray_profile_tick("count-distinct: lone key on the scatter's routes");
+                return false;
+            }
+        }
     }
     rgid_mk_t m;
     ray_t* e = rgid_mk_open(&m, tbl, *result, ids, nk, nrows, n_groups);

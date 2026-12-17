@@ -6399,11 +6399,13 @@ static test_result_t test_cd_bounded_filtered(void) {
 /* Every non-agg a count(distinct col) over 65536 kept rows or more: the
  * scatter counts through a group map (cd_scatter_by_map) — the dense cell
  * table for integer keys that span few cells together, else the tuple
- * table, composite or a lone key of more than 50 000 groups (an F64 key, an
- * I64 key whose values and null lie far apart; a lone key hashes by its own
- * formula, rgid_insert_hash) and a lone one of few groups under memory
- * pressure.
- * Each query ticks the map it took once, and its counts equal the distinct
+ * table, composite or a lone key under memory pressure (a lone key hashes
+ * by its own formula, rgid_insert_hash).  A lone key of more than 50 000
+ * groups over fewer than 8 M rows, where the slices and row map fit, keeps
+ * the row map and its kernel (ray_cd_map_preferred): an F64 key, an I64 key
+ * whose values and null lie far apart, and a million rows of 100 000 F64
+ * keys beside a count.
+ * Each query ticks the route it took once, and its counts equal the distinct
  * (key, value) rows counted per key. */
 static test_result_t test_cd_group_map_routes(void) {
     ray_t* setup = ray_eval_str(
@@ -6413,28 +6415,35 @@ static test_result_t test_cd_group_map_routes(void) {
         "   (if (== (% i 13) 0) 0N (* (% i 60000) 1000000007))"
         "   (if (== (% i 97) 0) 0N (% (* i 7919) 50021))))) 0)");
     TEST_ASSERT_TRUE(setup && !RAY_IS_ERR(setup)); ray_release(setup);
-    static const struct { const char* by; const char* sort; const char* proj; const char* where; bool hashed; } q[] = {
-        { "[a d]", "[a d]", "a: a d: d", "", false },  /* I16 with a null x I64: dense */
-        { "[b a]", "[b a]", "b: b a: a", "", true },   /* far-apart I64 with a null */
-        { "[b c]", "[b c]", "b: b c: c", " where: (> v 100)", true },
-        { "[c d]", "[c d]", "c: c d: d", "", true },   /* an F64 key */
-        { "e", "'e", "e: e", "", true },               /* a lone F64 key */
-        { "f", "'f", "f: f", "", true },               /* a lone wide I64 key with a null */
+    enum { R_DENSE, R_HASHED, R_ROW_MAP };
+    static const struct { const char* by; const char* sort; const char* proj; const char* where; int route; } q[] = {
+        { "[a d]", "[a d]", "a: a d: d", "", R_DENSE },  /* I16 with a null x I64 */
+        { "[b a]", "[b a]", "b: b a: a", "", R_HASHED }, /* far-apart I64 with a null */
+        { "[b c]", "[b c]", "b: b c: c", " where: (> v 100)", R_HASHED },
+        { "[c d]", "[c d]", "c: c d: d", "", R_HASHED }, /* an F64 key */
+        { "e", "'e", "e: e", "", R_ROW_MAP },            /* a lone F64 key */
+        { "f", "'f", "f: f", "", R_ROW_MAP },            /* a lone wide I64 key with a null */
     };
     for (size_t k = 0; k < sizeof(q) / sizeof(q[0]); k++) {
         char qs[256], os[512];
         snprintf(qs, sizeof(qs), "(set GMr (select {from: GM by: %s n: (count v) u: (count (distinct v))%s}))",
                  q[k].by, q[k].where);
         g_ray_profile.active = true;
+        agg_route_reset();
         ray_t* got = ray_eval_str(qs);
+        agg_route_stats_t st = agg_route_stats();
         int dense = cdb_ticks("count-distinct: dense group map");
         int hashed = cdb_ticks("count-distinct: hashed group map");
+        int lone = cdb_ticks("count-distinct: lone key on the scatter's routes");
         g_ray_profile.active = false;
         g_ray_profile.n = 0;
         TEST_ASSERT_FMT(got && !RAY_IS_ERR(got) && got->type == RAY_TABLE, "query %zu", k);
         ray_release(got);
-        TEST_ASSERT_FMT(hashed == (q[k].hashed ? 1 : 0) && dense == (q[k].hashed ? 0 : 1),
-                        "query %zu: %d dense, %d hashed group maps", k, dense, hashed);
+        TEST_ASSERT_FMT(dense == (q[k].route == R_DENSE) && hashed == (q[k].route == R_HASHED) &&
+                        lone == (q[k].route == R_ROW_MAP) &&
+                        st.cd_row_map == (q[k].route == R_ROW_MAP ? 1u : 0u),
+                        "query %zu: %d dense, %d hashed group maps, %d lone, %llu row-map kernels",
+                        k, dense, hashed, lone, (unsigned long long)st.cd_row_map);
         snprintf(os, sizeof(os),
                  "(all (== (at (xasc GMr %s) 'u) (at (xasc (select {from: (distinct (select {from: GM %s v: v%s})) by: %s u: (count v)}) %s) 'u)))",
                  q[k].sort, q[k].proj, q[k].where, q[k].by, q[k].sort);
@@ -6442,6 +6451,27 @@ static test_result_t test_cd_group_map_routes(void) {
         TEST_ASSERT_FMT(eq && !RAY_IS_ERR(eq) && eq->type == -RAY_BOOL && eq->b8, "query %zu: counts differ", k);
         ray_release(eq);
     }
+    /* The reviewer's shape (#2999): a million rows, 100 000 F64 keys, a count
+     * beside the count distinct — the row map and its kernel, 1.5x the map
+     * there (10.8 ms against 16.7 at 16 workers, 32 against 43 at 2). */
+    ray_t* rv = ray_eval_str("(do (set i (til 1000000)) (set RV (table [gf vl] (list (as 'F64 (% (* i 13) 100000))"
+                             " (if (== (% i 97) 0) 0N (% (* i 7919) 211))))) 0)");
+    TEST_ASSERT_TRUE(rv && !RAY_IS_ERR(rv)); ray_release(rv);
+    g_ray_profile.active = true;
+    agg_route_reset();
+    ray_t* rg = ray_eval_str("(set RVr (select {from: RV by: gf n: (count vl) u: (count (distinct vl))}))");
+    agg_route_stats_t rst = agg_route_stats();
+    int rmaps = cdb_ticks("count-distinct: dense group map") + cdb_ticks("count-distinct: hashed group map");
+    int rlone = cdb_ticks("count-distinct: lone key on the scatter's routes");
+    g_ray_profile.active = false;
+    g_ray_profile.n = 0;
+    TEST_ASSERT_TRUE(rg && !RAY_IS_ERR(rg)); ray_release(rg);
+    TEST_ASSERT_FMT(rmaps == 0 && rlone == 1 && rst.cd_row_map == 1,
+                    "reviewer shape: %d maps, %d lone, %llu row-map kernels", rmaps, rlone,
+                    (unsigned long long)rst.cd_row_map);
+    ray_t* req = ray_eval_str("(all (== (at (xasc RVr 'gf) 'u) (at (xasc (select {from: (distinct (select {from: RV gf: gf vl: vl})) by: gf u: (count vl)}) 'gf) 'u)))");
+    TEST_ASSERT_TRUE(req && !RAY_IS_ERR(req) && req->type == -RAY_BOOL && req->b8);
+    ray_release(req);
     /* A lone key of 1000 groups, which the per-group slices take while they
      * fit (an F64 key: no sampled gate ran before the map), stays on the map
      * when the slices' 16 B a row would not fit: at a watermark a few MB
