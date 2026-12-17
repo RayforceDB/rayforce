@@ -9115,6 +9115,13 @@ typedef struct {
     uint8_t         attrs[AGG_RUN_MAX_KEYS];
     uint32_t        n_keys;
     int64_t         nrows, grain, ntasks;
+    /* A pushed where: tasks cut the selected rows' ordinals [0, n_in)
+     * (sel_prefix: agg_sel_build_prefix), a run is equal keys on
+     * consecutive selected rows and its first row an ordinal, as the radix
+     * scatter records it; without one n_in is nrows. */
+    ray_t*          sel;
+    const int64_t*  sel_prefix;
+    int64_t         n_in;
     uint32_t        nw, n_parts;
     uint64_t**      scratch;      /* [nw]: a worker's runs of one task (grain records) */
     ray_t**         scratch_hdr;
@@ -9154,6 +9161,26 @@ static bool agg_run_views(const agg_run_ctx_t* c, int64_t r, int64_t hi, ray_col
     return true;
 }
 
+/* Keys of ORIGINAL row r, rows ascending from call to call, through the
+ * views held in rd (refreshed once r leaves them); false on a range error. */
+typedef struct {
+    const void* data[AGG_RUN_MAX_KEYS];
+    int8_t      ty[AGG_RUN_MAX_KEYS];
+    uint8_t     at[AGG_RUN_MAX_KEYS];
+    int64_t     i0[AGG_RUN_MAX_KEYS];
+    int64_t     vr, vn;               /* the views hold rows [vr, vr + vn) */
+} agg_run_rd_t;
+RAY_INLINE bool agg_run_keys_at(const agg_run_ctx_t* c, agg_run_rd_t* rd, ray_col_scratch_t* scr,
+                                int64_t r, uint64_t* kv, const uint32_t nk) {
+    if (r - rd->vr >= rd->vn) {
+        if (!agg_run_views(c, r, c->nrows, scr, rd->data, rd->ty, rd->at, rd->i0, &rd->vn)) return false;
+        rd->vr = r;
+    }
+    for (uint32_t k = 0; k < nk; k++)
+        kv[k] = (uint64_t)agg_read_key_i64_raw(rd->ty[k], rd->at[k], rd->data[k], rd->i0[k] + (r - rd->vr));
+    return true;
+}
+
 /* Phase 1: tasks [start, end), each `grain` rows: its runs collapsed into
  * the worker's scratch, then laid out by partition in an array of the
  * task's own (one allocation a task, written once). */
@@ -9170,7 +9197,7 @@ RAY_INLINE void agg_run_collect_body(agg_run_ctx_t* c, uint32_t wid, int64_t sta
     uint32_t hist[AGG_RUN_PARTS + 1];
     for (int64_t t = start; t < end; t++) {
         int64_t lo = t * c->grain, hi = lo + c->grain;
-        if (hi > c->nrows) hi = c->nrows;
+        if (hi > c->n_in) hi = c->n_in;
         uint32_t* off = c->toff + (size_t)t * (P + 1);
         if (lo >= hi) { memset(off, 0, (size_t)(P + 1) * sizeof(uint32_t)); continue; }
         int64_t n_runs = 0;
@@ -9185,7 +9212,24 @@ RAY_INLINE void agg_run_collect_body(agg_run_ctx_t* c, uint32_t wid, int64_t sta
             for (uint32_t k_ = 0; k_ < nk; k_++) o_[k_] = cur[k_];                 \
             o_[nk] = (uint64_t)(first - lo) << 32 | w;                             \
         } while (0)
-        for (int64_t r = lo; r < hi; ) {
+        if (c->sel) {
+            /* the selected rows' ordinals [lo, hi), read where they lie */
+            agg_sel_cursor_t cu;
+            agg_sel_cursor_init(&cu, c->sel, c->sel_prefix, lo, hi);
+            agg_run_rd_t rd = { .vr = 0, .vn = 0 };
+            int64_t rows[AGG_SEL_CHUNK], pos = lo, cn;
+            while (!failed && (cn = agg_sel_cursor_next(&cu, rows)) > 0)
+                for (int64_t i = 0; i < cn; i++, pos++) {
+                    if (!agg_run_keys_at(c, &rd, scr, rows[i], kv, nk)) { failed = true; break; }
+                    bool same = have;
+                    for (uint32_t k = 0; k < nk; k++) same = same && kv[k] == cur[k];
+                    if (same) { w++; continue; }
+                    if (have) AGG_RUN_EMIT();
+                    have = true; first = pos; w = 1;
+                    for (uint32_t k = 0; k < nk; k++) cur[k] = kv[k];
+                }
+        }
+        for (int64_t r = c->sel ? hi : lo; r < hi; ) {
             const void* data[AGG_RUN_MAX_KEYS]; int8_t ty[AGG_RUN_MAX_KEYS]; uint8_t at[AGG_RUN_MAX_KEYS];
             int64_t i0[AGG_RUN_MAX_KEYS], n;
             if (!agg_run_views(c, r, hi, scr, data, ty, at, i0, &n)) { failed = true; break; }
@@ -9326,10 +9370,26 @@ static double agg_run_sample(const agg_run_ctx_t* c) {
     for (uint32_t k = 0; k < nk; k++) ray_col_scratch_init(&scr[k]);
     bool ok = true;
     for (int s = 0; s < AGG_RUN_SAMPLE && ok; s++) {
-        int64_t lo = c->nrows / AGG_RUN_SAMPLE * s, hi = lo + AGG_RUN_SAMPLE_ROWS;
-        if (hi > c->nrows) hi = c->nrows;
+        int64_t lo = c->n_in / AGG_RUN_SAMPLE * s, hi = lo + AGG_RUN_SAMPLE_ROWS;
+        if (hi > c->n_in) hi = c->n_in;
         uint64_t prev[AGG_RUN_MAX_KEYS] = { 0 };
         bool have = false;
+        if (c->sel) {             /* the window's selected rows */
+            agg_sel_cursor_t cu;
+            agg_sel_cursor_init(&cu, c->sel, c->sel_prefix, lo, hi);
+            agg_run_rd_t rd = { .vr = 0, .vn = 0 };
+            int64_t sr[AGG_SEL_CHUNK], cn;
+            uint64_t kv[AGG_RUN_MAX_KEYS];
+            while (ok && (cn = agg_sel_cursor_next(&cu, sr)) > 0)
+                for (int64_t i = 0; i < cn; i++) {
+                    if (!agg_run_keys_at(c, &rd, scr, sr[i], kv, nk)) { ok = false; break; }
+                    bool same = have;
+                    for (uint32_t k = 0; k < nk; k++) { same = same && kv[k] == prev[k]; prev[k] = kv[k]; }
+                    if (!same) runs++;
+                    have = true; rows++;
+                }
+            continue;
+        }
         for (int64_t r = lo; r < hi; ) {
             const void* data[AGG_RUN_MAX_KEYS]; int8_t ty[AGG_RUN_MAX_KEYS]; uint8_t at[AGG_RUN_MAX_KEYS];
             int64_t i0[AGG_RUN_MAX_KEYS], n;
@@ -9355,22 +9415,25 @@ static ray_t* exec_group_v2_count_runs(
         ray_graph_t* g, ray_op_t* op, ray_t* tbl, int64_t nrows,
         ray_t** key_cols, int64_t* key_syms,
         const agg_vtable_t** vts, const size_t* off, size_t block,
-        ray_t* sel, int64_t group_limit, const ray_group_emit_filter_t* efp) {
+        ray_t* sel, const int64_t* sel_prefix, int64_t n_sel,
+        int64_t group_limit, const ray_group_emit_filter_t* efp) {
     ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext || ext->n_keys == 0 || ext->n_keys > AGG_RUN_MAX_KEYS || ext->n_aggs == 0 || sel ||
-        nrows < AGG_RUN_MIN_ROWS) return NULL;
+    int64_t n_in = sel ? n_sel : nrows;
+    if (!ext || ext->n_keys == 0 || ext->n_keys > AGG_RUN_MAX_KEYS || ext->n_aggs == 0 ||
+        n_in < AGG_RUN_MIN_ROWS || (sel && !sel_prefix)) return NULL;
     const agg_vtable_t* cntvt = agg_resolve(OP_COUNT, RAY_I64);
     for (uint32_t a = 0; a < ext->n_aggs; a++)
         if (ext->agg_ops[a] != OP_COUNT || vts[a] != cntvt) return NULL;
     ray_pool_t* pool = ray_pool_get();
-    if (!ray_pool_par_dispatch_ok(pool, nrows, AGG_RUN_MIN_ROWS)) return NULL;
+    if (!ray_pool_par_dispatch_ok(pool, n_in, AGG_RUN_MIN_ROWS)) return NULL;
     agg_desc_t d;
     ray_t* derr = NULL;
     if (!agg_desc_init(&d, g, ext, tbl, key_cols, &derr)) return derr;
     uint32_t nw = ray_pool_total_workers(pool);
     agg_run_ctx_t c = {
         .n_keys = ext->n_keys,
-        .nrows = nrows, .nw = nw, .n_parts = AGG_RUN_PARTS,
+        .nrows = nrows, .sel = sel, .sel_prefix = sel_prefix, .n_in = n_in,
+        .nw = nw, .n_parts = AGG_RUN_PARTS,
         .off = off, .block = block, .n_aggs = ext->n_aggs, .oom = 0, .fail = NULL,
     };
     for (uint32_t k = 0; k < ext->n_keys; k++) {
@@ -9386,10 +9449,10 @@ static ray_t* exec_group_v2_count_runs(
     if (avg < (ext->n_keys == 1 ? AGG_RUN_MIN_LEN_1 : AGG_RUN_MIN_LEN_N)) { agg_desc_free(&d); return NULL; }
     c.fail = &d.fail;
     int64_t ntasks = (int64_t)nw * 8;
-    c.grain = (nrows + ntasks - 1) / ntasks;
+    c.grain = (n_in + ntasks - 1) / ntasks;
     c.grain = (c.grain + RAY_ENC_VEC - 1) / RAY_ENC_VEC * RAY_ENC_VEC;     /* whole vectors */
     if (c.grain > ((int64_t)1 << 31)) c.grain = (int64_t)1 << 31;         /* a run's offset word */
-    c.ntasks = (nrows + c.grain - 1) / c.grain;
+    c.ntasks = (n_in + c.grain - 1) / c.grain;
     ray_t *ptr_hdr = NULL, *toff_hdr = NULL;
     void** ptrs = (void**)scratch_calloc(&ptr_hdr, ((size_t)nw * 2 + (size_t)c.ntasks * 2) * sizeof(void*));
     c.toff = (uint32_t*)scratch_alloc(&toff_hdr, (size_t)c.ntasks * (c.n_parts + 1) * sizeof(uint32_t));
@@ -9416,7 +9479,7 @@ static ray_t* exec_group_v2_count_runs(
     ray_profile_tick("runs: grouped partitions");
     scratch_free(toff_hdr); scratch_free(ptr_hdr);
     return agg_parts_emit(ext, &d, c.parts, c.n_parts, pool, nw, key_cols, key_syms,
-                          vts, off, block, nrows, group_limit, efp);
+                          vts, off, block, n_in, group_limit, efp);
 out:
     if (ptrs) {
         for (uint32_t w = 0; w < nw; w++) scratch_free(c.scratch_hdr[w]);
@@ -13684,7 +13747,7 @@ static ray_t* exec_group_v2_run_keys(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                 : NULL;
             if (!r)     /* runs of equal keys, every aggregate a COUNT */
                 r = exec_group_v2_count_runs(g, op, tbl, nrows, key_cols, key_syms,
-                                             vts, off, block, sel, group_limit, efp);
+                                             vts, off, block, sel, sel_prefix, n_sel, group_limit, efp);
             if (!r) {   /* declined by its sample gate (or disabled) */
                 agg_route_record(AGG_ROUTE_V2_RADIX);
                 r = exec_group_v2_parallel_radix(g, op, tbl, nrows,

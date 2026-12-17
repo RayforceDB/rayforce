@@ -1378,7 +1378,10 @@ static test_result_t test_sym_distinct_cancel_at_dispatch(void) {
  * top N), over runs of 5 that cross the 1024-row vectors and the tasks,
  * keys seen again in later runs, nulls among the keys, one to three keys
  * (a SYM one, a computed one), each read in place and by range from a
- * compressed file.  Keys without runs keep the radix route. */
+ * compressed file.  Keys without runs keep the radix route.  Under a
+ * where: the runs are those of the selected rows (u < 950000000 keeps
+ * rows at random, never splitting a run but shortening it): the counts sum
+ * to the selected rows (groups -1 below). */
 #define CRUN_DIR "/tmp/rayforce_test_count_runs/t/"
 static test_result_t test_count_runs_route(void) {
     ray_pool_destroy();
@@ -1425,7 +1428,17 @@ static test_result_t test_count_runs_route(void) {
           "(select {from:X by:{h: h s: s m: (div k 3)} c:(count h) zz:(sum z) asc:c take:6})", AGG_ROUTE_V2_RUNS, 0 },
         { "(select {from:X by:u c:(count u) desc:c take:10})",
           "(select {from:X by:u c:(count u) zz:(sum z) desc:c take:10})", AGG_ROUTE_V2_RADIX, 0 },
+        { "(select {from:X by:k c:(count k) where:(< u 950000000)})",
+          "(select {from:X by:k c:(count k) zz:(sum z) where:(< u 950000000)})", AGG_ROUTE_V2_RUNS, -1 },
+        { "(select {from:X by:[k s] c:(count k) where:(< u 950000000)})",
+          "(select {from:X by:[k s] c:(count k) zz:(sum z) where:(< u 950000000)})", AGG_ROUTE_V2_RUNS, -1 },
+        { "(select {from:X by:n c:(count n) where:(< u 950000000) desc:c take:10})",
+          "(select {from:X by:n c:(count n) zz:(sum z) where:(< u 950000000) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
+        { "(select {from:X by:u c:(count u) where:(< u 950000000) desc:c take:10})",
+          "(select {from:X by:u c:(count u) zz:(sum z) where:(< u 950000000) desc:c take:10})", AGG_ROUTE_V2_RADIX, 0 },
     };
+    int64_t kept = 0;              /* the rows u < 950000000 keeps */
+    for (int64_t i = 0; i < 1200000; i++) kept += (i * 2654435761LL) % 1000000007LL < 950000000LL;
     for (int src = 0; src < 2; src++)
         for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
             const char* tn = src ? "CM" : "CR";
@@ -1452,9 +1465,10 @@ static test_result_t test_count_runs_route(void) {
                 " (sum (as 'I64 (list (and (== (count (key rb)) (+ 1 (count (key ra)))) (all (== (key ra) (take (key rb) (count (key ra))))))"
                 "    (all (map (fn [x] (all (== (at ra x) (at rb x)))) (key ra)))"
                 "    (all (== (at ra 'c) (at rb 'c)))"
-                "    (or (== %lld 0) (== (sum (at ra 'c)) 1200000))"
-                "    (or (== %lld 0) (== (count ra) %lld))))))", qa, qb,
-                (long long)cases[c].groups, (long long)cases[c].groups, (long long)cases[c].groups);
+                "    (or (== %lld 0) (== (sum (at ra 'c)) %lld))"
+                "    (or (<= %lld 0) (== (count ra) %lld))))))", qa, qb,
+                (long long)cases[c].groups, (long long)(cases[c].groups < 0 ? kept : 1200000),
+                (long long)cases[c].groups, (long long)cases[c].groups);
             ray_t* chk = ray_eval_str(qc);
             TEST_ASSERT_NOT_NULL(chk); TEST_ASSERT_FALSE(RAY_IS_ERR(chk));
             TEST_ASSERT_FMT(chk->type == -RAY_I64 && chk->i64 == 5, "%s case %zu: %lld of 5 checks hold", tn, c,
