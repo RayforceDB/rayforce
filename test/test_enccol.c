@@ -189,6 +189,56 @@ static test_result_t test_no_mapping_leak(void) {
     PASS();
 }
 
+/* ray_col_warm (the splayed open's read-ahead of its column files) takes
+ * any file, missing, empty, short, of either generation, or with a header
+ * whose length or side table points past the file, without a descriptor
+ * or mapping left behind; the opens after it read what they read without
+ * it. */
+static test_result_t test_col_warm_any_file(void) {
+    const char* p = ray_test_tmp(ENCCOL_TMP "/wm");
+    ray_mem_stats_t m0, m1; ray_mem_stats(&m0);
+    int fd0 = open("/dev/null", O_RDONLY);
+    TEST_ASSERT_TRUE(fd0 >= 0);
+    close(fd0);
+    unlink(p);
+    ray_col_warm(p);                                   /* missing */
+    ray_col_warm(NULL);
+    FILE* f = fopen(p, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    fclose(f);
+    ray_col_warm(p);                                   /* empty */
+    TEST_ASSERT_EQ_I(save_i32_rows(p, 70000), RAY_OK);
+    ray_col_warm(p);                                   /* generation 2, two chunks */
+    ray_t* c = ray_col_mmap(p);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->len == 70000);
+    ray_release(c);
+    int64_t big = INT64_MAX;
+    uint64_t far = UINT64_MAX - 7;
+    patch(p, (long)offsetof(ray_t, len), &big, 8);     /* the length: a directory past the end */
+    patch(p, 32 + 16, &far, 8);                        /* the side table past the end */
+    ray_col_warm(p);
+    ray_t* r = ray_col_mmap(p);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "corrupt");
+    ray_error_free(r);
+    ray_t* v = ray_vec_new(RAY_I64, 5); v->len = 5;
+    for (int64_t i = 0; i < 5; i++) ((int64_t*)ray_data(v))[i] = i * 3;
+    TEST_ASSERT_EQ_I(ray_col_save_gen(v, p, 0), RAY_OK);   /* generation 0 */
+    ray_release(v);
+    ray_col_warm(p);
+    c = ray_col_mmap(p);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->len == 5 && ((int64_t*)ray_data(c))[4] == 12);
+    ray_release(c);
+    TEST_ASSERT_EQ_I(truncate(p, 20), 0);
+    ray_col_warm(p);                                   /* shorter than a header */
+    int fd1 = open("/dev/null", O_RDONLY);
+    TEST_ASSERT_EQ_I(fd1, fd0);                        /* no descriptor left open */
+    close(fd1);
+    ray_mem_stats(&m1);
+    TEST_ASSERT_EQ_U(m1.sys_mapped, m0.sys_mapped);
+    PASS();
+}
+
 /* A truncated file (a partial copy, a full disk elsewhere) fails whole at
  * open, `corrupt`, naming the file, at any cut: inside the headers, the
  * directory, a chunk or the side data; and leaves nothing mapped. */
@@ -2813,6 +2863,7 @@ const test_entry_t enccol_entries[] = {
     { "enccol/unique_flag",           test_unique_flag,           enccol_setup, enccol_teardown },
     { "enccol/attach_refused",        test_attach_refused,        enccol_setup, enccol_teardown },
     { "enccol/synth_matches_gen0",    test_synth_matches_gen0,    enccol_setup, enccol_teardown },
+    { "enccol/col_warm_any_file",     test_col_warm_any_file,     enccol_setup, enccol_teardown },
     { "enccol/table_core",            test_table_core_enccol,     enccol_setup, enccol_teardown },
     { "enccol/table_col_nrows_shapes", test_table_col_nrows_shapes, enccol_setup, enccol_teardown },
     { "enccol/parted_mixed_load",             test_parted_mixed_load,             enccol_setup, enccol_teardown },
