@@ -1,0 +1,65 @@
+;; @requires: posix  (fixtures/checks run through a POSIX shell via .sys.exec)
+;; load_reason.rfl — a load path too long for the 255-byte message keeps
+;; its start, cut at a UTF-8 character boundary and marked "..." inside its
+;; quotes, so the reason the file could not be opened is never lost (#3004).
+;; A message that fits is unchanged (load_path.rfl, load_home.rfl).
+;;
+;; Layout under /tmp/rfl_lr:
+;;   e.sh      defines `e N`, N copies of "é" (2 bytes each), and `m`, the
+;;             error line the subprocess prints, without its "error: io: "
+;;   empty/    the working directory of every case
+;;   empty/x/  an empty directory (the issue's case)
+;;   a/        an empty directory, named as an entry or the home
+;;   nd        a file, named as a directory
+;;   empty/d/  made by the directory case: a directory at a long path
+;; Each case writes the load into a script and runs it from empty/, with
+;; both variables set or unset explicitly, and compares the whole message.
+(.sys.exec "rm -rf /tmp/rfl_lr && mkdir -p /tmp/rfl_lr/empty/x /tmp/rfl_lr/a && : > /tmp/rfl_lr/nd && : > /tmp/rfl_lr/empty/nd")
+(.sys.exec "printf '%s\n' 'C=$(printf \"\\303\\251\")' 'e() { printf \"%0${1}d\" 0 | LC_ALL=C sed \"s/0/$C/g\"; }' 'm() { printf \"(load \\\"%s\\\")\\n\" \"$1\" > /tmp/rfl_lr/t.rfl; R=$(cd /tmp/rfl_lr/empty && $BIN ../t.rfl </dev/null 2>&1); printf \"%s\" \"${R#error: io: }\"; }' > /tmp/rfl_lr/e.sh")
+;; the helper itself: 3 copies are 6 bytes
+(.sys.exec ". /tmp/rfl_lr/e.sh && [ $(e 3 | wc -c) -eq 6 ]") -- 0
+
+;; the issue: x/<150 é>/<150 é>.rfl with a search path, whose second
+;; component is too long for the filesystem.  "File name too long" stays;
+;; the path keeps "x/" and 111 é (the cut at 225 bytes would split one)
+(.sys.exec "unset RAYFORCE_HOME; export RAYFORCE_PATH=../a BIN=$PWD/rayforce; . /tmp/rfl_lr/e.sh && E=$(e 150) && [ \"$(m x/$E/$E.rfl)\" = \"load \\\"x/$(e 111)...\\\": File name too long\" ]") -- 0
+
+;; a direct failure other than a missing file: nd is a file.  Each
+;; component is 240 bytes, under the 255-byte name limit, so the failure is
+;; "Not a directory" on every POSIX kernel whatever it checks first; the
+;; path (488 bytes) is still far over the budget.  254 bytes
+(.sys.exec "unset RAYFORCE_HOME RAYFORCE_PATH; export BIN=$PWD/rayforce; . /tmp/rfl_lr/e.sh && E=$(e 120) && M=$(m nd/$E/$E.rfl) && [ \"$M\" = \"load \\\"nd/$(e 112)...\\\": Not a directory\" ] && [ $(printf '%s' \"$M\" | wc -c) -eq 254 ]") -- 0
+
+;; an absolute missing path: the home and the entries are not consulted,
+;; the reason stays whole (components of 200 bytes, so it is "missing",
+;; not "too long").  The scratch root's length varies, so the kept
+;; part is 218 bytes, less one when byte 218 is inside a character
+(.sys.exec "export RAYFORCE_HOME=../a RAYFORCE_PATH=../a BIN=$PWD/rayforce; . /tmp/rfl_lr/e.sh && D=/tmp/rfl_lr/ && L=$(printf '%s' $D | wc -c) && E=$(e 100) && M=$(m $D$E/$E.rfl) && [ \"$M\" = \"load \\\"$D$(e $(( (218 - L) / 2 )))...\\\": No such file or directory\" ] && [ $(printf '%s' \"$M\" | wc -c) -le 255 ]") -- 0
+
+;; a RAYFORCE_PATH candidate that fails other than "missing" stops the
+;; search and is named from its start, entry included (components of 240
+;; bytes, as above)
+(.sys.exec "unset RAYFORCE_HOME; export RAYFORCE_PATH=../nd BIN=$PWD/rayforce; . /tmp/rfl_lr/e.sh && E=$(e 120) && [ \"$(m q/$E/$E.rfl)\" = \"load \\\"../nd/q/$(e 110)...\\\": Not a directory\" ]") -- 0
+
+;; the home alone: the argument is cut so its reason fits whole; what is
+;; said of the home after it is cut at 255 bytes, as before (here: all)
+(.sys.exec "unset RAYFORCE_PATH; export RAYFORCE_HOME=../a BIN=$PWD/rayforce; . /tmp/rfl_lr/e.sh && E=$(e 120) && [ \"$(m q/$E/$E.rfl)\" = \"load \\\"q/$(e 108)...\\\": No such file or directory\" ]") -- 0
+;; ... and with neither variable set, the same message
+(.sys.exec "unset RAYFORCE_HOME RAYFORCE_PATH; export BIN=$PWD/rayforce; . /tmp/rfl_lr/e.sh && E=$(e 120) && [ \"$(m q/$E/$E.rfl)\" = \"load \\\"q/$(e 108)...\\\": No such file or directory\" ]") -- 0
+
+;; a directory at a long path: it opens, and the check after the open
+;; fails; that reason stays whole too (components of 240 bytes).  The path
+;; keeps "d/" and 113 é, 254 bytes in all
+(.sys.exec "unset RAYFORCE_HOME RAYFORCE_PATH; export BIN=$PWD/rayforce; . /tmp/rfl_lr/e.sh && E=$(e 120) && mkdir -p /tmp/rfl_lr/empty/d/$E/$E.rfl && M=$(m d/$E/$E.rfl) && [ \"$M\" = \"load \\\"d/$(e 113)...\\\": is a directory\" ] && [ $(printf '%s' \"$M\" | wc -c) -eq 254 ]") -- 0
+
+;; the boundary, `load "<path>": No such file or directory` with no home
+;; and no entries: at 254 and 255 bytes the message is as it always was
+(.sys.exec "unset RAYFORCE_HOME RAYFORCE_PATH; export BIN=$PWD/rayforce; . /tmp/rfl_lr/e.sh && P=xyz/$(e 106).rfl && M=$(m $P) && [ \"$M\" = \"load \\\"$P\\\": No such file or directory\" ] && [ $(printf '%s' \"$M\" | wc -c) -eq 254 ]") -- 0
+(.sys.exec "unset RAYFORCE_HOME RAYFORCE_PATH; export BIN=$PWD/rayforce; . /tmp/rfl_lr/e.sh && P=xy/$(e 107).rfl && M=$(m $P) && [ \"$M\" = \"load \\\"$P\\\": No such file or directory\" ] && [ $(printf '%s' \"$M\" | wc -c) -eq 255 ]") -- 0
+;; at 256 the path is cut: 218 bytes are kept when that ends a character
+;; (255 bytes in all) ...
+(.sys.exec "unset RAYFORCE_HOME RAYFORCE_PATH; export BIN=$PWD/rayforce; . /tmp/rfl_lr/e.sh && M=$(m xyz/$(e 107).rfl) && [ \"$M\" = \"load \\\"xyz/$(e 107)...\\\": No such file or directory\" ] && [ $(printf '%s' \"$M\" | wc -c) -eq 255 ]") -- 0
+;; ... and 217 when byte 218 is inside one (254 bytes in all)
+(.sys.exec "unset RAYFORCE_HOME RAYFORCE_PATH; export BIN=$PWD/rayforce; . /tmp/rfl_lr/e.sh && M=$(m xy/$(e 108)abc) && [ \"$M\" = \"load \\\"xy/$(e 107)...\\\": No such file or directory\" ] && [ $(printf '%s' \"$M\" | wc -c) -eq 254 ]") -- 0
+
+(.sys.exec "rm -rf /tmp/rfl_lr")
