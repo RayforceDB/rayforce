@@ -20,3 +20,9 @@ python3 scripts/parquet-writer-interop.py \
 
 A reader that is not installed is reported `UNAVAILABLE`, never as a pass;
 `--require-all` turns that into exit status 2.
+
+Checked with DuckDB CLI v1.4.3 and v2.0.1 and the `parquet` crate 60.2.0
+(arrow-rs). DuckDB's `-json` output differs between those versions (an empty
+`MAP` is `"{}"` in 1.4.x and `{}` in 2.0.x; a `UBIGINT` is a number in 1.4.x
+and a string in 2.0.x), so the script counts map entries in SQL rather than
+testing the rendered value.

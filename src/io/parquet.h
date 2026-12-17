@@ -49,9 +49,10 @@ ray_t* ray_parquet_parted(const char* path, const char* root, const char* table)
  * to `path` as OPTIONAL INT64/DOUBLE/BYTE_ARRAY columns, uncompressed
  * DATA_PAGE V1 pages with PLAIN values and RLE definition levels, row groups
  * of at most group_rows rows and pages of at most page_rows rows. Borrows
- * table; answers an owned row-count atom or error. The file is published
- * by rename from `<path>.tmp`: a failure leaves an existing path as it was
- * and removes the temp file. INT64_MIN, F64 NaN/infinity and empty STR cells
+ * table; answers an owned row-count atom or error. The file is written to
+ * its own temp file `<path>.<pid>.<seq>.tmp` (created with O_EXCL) and
+ * published by rename: a failure leaves an existing path as it was and
+ * removes only that temp file. INT64_MIN, F64 NaN/infinity and empty STR cells
  * are written as nulls. */
 ray_t* ray_parquet_write(ray_t* table, const char* path, int64_t group_rows, int64_t page_rows);
 ray_t* ray_parquet_write_fn(ray_t** args, int64_t n);
@@ -87,9 +88,12 @@ void    ray_parquet_test_unstage_keep(bool keep);
 /* Test seam: on, a publication fails its destination's directory sync after
  * the rename, so the import answers an error with its output in place. */
 void    ray_parquet_test_publish_sync_fail(bool fail);
-/* Test seam: the nth write call of the next .parquet.write fails with EIO
- * (0 = off); the seam disarms once it fires. */
+/* Test seam: the nth I/O step of the next .parquet.write (each write, then
+ * flush, close, sync re-open, fsync, rename) fails with EIO (0 = off); the
+ * seam disarms once it fires, and _site names the step it fired at
+ * ("write", "flush", "close", "open", "sync", "rename"; NULL if it did not). */
 void    ray_parquet_test_write_fail_after(int64_t nth);
+const char* ray_parquet_test_write_fail_site(void);
 #endif
 
 /* Returns NULL for a non-Parquet source; otherwise an owned table/error.

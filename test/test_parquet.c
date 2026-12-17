@@ -6786,7 +6786,7 @@ static bool pq_delta_string_check(const char* fixture, int col, const char* pref
                 ok = false;
                 fprintf(stderr, "  delta %s col %d: %sanchors first exceeds the 31-byte token; use anchor_suffix\n", fixture, col, pfx);
             } else {
-                for (int i = 0; i < PQ_ANCHOR && i < (int)nrefs; i++) snprintf(got[ng++], 32, "%s", af[i]);
+                for (int i = 0; i < PQ_ANCHOR && i < (int)nrefs; i++) snprintf(got[ng++], 32, "%.31s", af[i]);
                 ok = pq_tokens_equal(a, got, ng);
                 if (!ok) fprintf(stderr, "  delta %s col %d: %sanchor values (first)\n", fixture, col, pfx);
             }
@@ -6801,7 +6801,7 @@ static bool pq_delta_string_check(const char* fixture, int col, const char* pref
             int start = nrefs >= 4 ? (int)((nrefs + 1) & 3) : 0;
             for (int k = 0; k < 4; k++) {
                 int idx = (start + k) & 3;
-                if (al[idx][0]) snprintf(got[ng++], 32, "%s", al[idx]);
+                if (al[idx][0]) snprintf(got[ng++], 32, "%.31s", al[idx]);
             }
             ok = pq_tokens_equal(a, got, ng);
             if (!ok) fprintf(stderr, "  delta %s col %d: %sanchor values (last)\n", fixture, col, pfx);
@@ -6813,7 +6813,7 @@ static bool pq_delta_string_check(const char* fixture, int col, const char* pref
         if (a) {
             char got[PQ_ANCHOR][32];
             int ng = 0;
-            for (int i = 0; i < PQ_ANCHOR && i < (int)nrefs; i++) snprintf(got[ng++], 32, "%s", sf_first[i]);
+            for (int i = 0; i < PQ_ANCHOR && i < (int)nrefs; i++) snprintf(got[ng++], 32, "%.31s", sf_first[i]);
             ok = pq_tokens_equal(a, got, ng);
             if (!ok) fprintf(stderr, "  delta %s col %d: %sanchor suffix values (first)\n", fixture, col, pfx);
         }
@@ -6827,7 +6827,7 @@ static bool pq_delta_string_check(const char* fixture, int col, const char* pref
             int start = nrefs >= 4 ? (int)((nrefs + 1) & 3) : 0;
             for (int k = 0; k < 4; k++) {
                 int idx = (start + k) & 3;
-                if (sf_last[idx][0]) snprintf(got[ng++], 32, "%s", sf_last[idx]);
+                if (sf_last[idx][0]) snprintf(got[ng++], 32, "%.31s", sf_last[idx]);
             }
             ok = pq_tokens_equal(a, got, ng);
             if (!ok) fprintf(stderr, "  delta %s col %d: %sanchor suffix values (last)\n", fixture, col, pfx);
@@ -8872,21 +8872,30 @@ static test_result_t test_pqw_fail_midway(void) {
     t = ray_table_add_col(t, ray_sym_intern("i", 1), a); ray_release(a);
     t = ray_table_add_col(t, ray_sym_intern("s", 1), s); ray_release(s);
     int64_t failures = 0;
+    /* every I/O step fails in turn: each write, then flush, close, the sync
+     * re-open, fsync and rename */
+    static const char* const sites[] = {"write", "flush", "close", "open", "sync", "rename"};
+    bool seen[sizeof sites / sizeof *sites] = {0};
     for (int64_t nth = 1; nth < 1000; nth++) {
         ray_parquet_test_write_fail_after(nth);
         ray_t* res = ray_parquet_write(t, path, 16, 5);
+        const char* site = ray_parquet_test_write_fail_site();
         ray_parquet_test_write_fail_after(0);
-        if (res && !RAY_IS_ERR(res)) { ray_release(res); break; }   /* nth is past the last write */
+        if (res && !RAY_IS_ERR(res)) { TEST_ASSERT_TRUE(site == NULL); ray_release(res); break; }   /* nth is past the last step */
+        TEST_ASSERT_FMT(site != NULL, "step %lld failed without the seam firing", (long long)nth);
+        for (size_t k = 0; k < sizeof sites / sizeof *sites; k++) if (!strcmp(site, sites[k])) seen[k] = true;
         failures++;
-        TEST_ASSERT_FMT(res && !strcmp(ray_err_code(res), "io"), "write %lld: %s", (long long)nth, res ? ray_err_code(res) : "null");
+        TEST_ASSERT_FMT(res && !strcmp(ray_err_code(res), "io"), "step %lld (%s): %s", (long long)nth, site, res ? ray_err_code(res) : "null");
         ray_error_free(res);
         bool stray = false;
-        TEST_ASSERT_FMT(pqw_dir_entries(dir, "out.parquet.tmp", &stray) == 2 && !stray, "write %lld: temp file left", (long long)nth);
+        TEST_ASSERT_FMT(pqw_dir_entries(dir, "out.parquet.tmp", &stray) == 2 && !stray, "step %lld (%s): temp file left", (long long)nth, site);
         size_t n1 = 0; uint8_t* after = pqw_slurp(path, &n1);
-        TEST_ASSERT_FMT(after && n1 == n0 && !memcmp(after, before, n0), "write %lld: destination changed", (long long)nth);
+        TEST_ASSERT_FMT(after && n1 == n0 && !memcmp(after, before, n0), "step %lld (%s): destination changed", (long long)nth, site);
         free(after);
     }
     TEST_ASSERT_TRUE(failures > 20);   /* 3 groups x 2 columns x pages, each a header and a body */
+    for (size_t k = 0; k < sizeof sites / sizeof *sites; k++)
+        TEST_ASSERT_FMT(seen[k], "no failure was injected at %s", sites[k]);
     ray_t* r = ray_parquet_read(path, NULL);   /* the run past the last write published */
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_table_nrows(r) == N);
     ray_release(r); ray_release(t); free(before);
@@ -8927,8 +8936,8 @@ static test_result_t test_pqw_bounds(void) {
     size_t big = 700000;
     char* blob = malloc(big);
     TEST_ASSERT_TRUE(blob != NULL);
-    const char* cells[5]; size_t lens[5];
-    for (int i = 0; i < 5; i++) { memset(blob, 'a' + i, big); cells[i] = blob; lens[i] = big - (size_t)i; }
+    size_t lens[5];
+    for (int i = 0; i < 5; i++) lens[i] = big - (size_t)i;
     ray_t* sv = ray_vec_new(RAY_STR, 5);
     for (int i = 0; i < 5; i++) { memset(blob, 'a' + i, big); sv = ray_str_vec_append(sv, blob, lens[i]); }
     TEST_ASSERT_TRUE(sv && !RAY_IS_ERR(sv));

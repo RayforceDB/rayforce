@@ -165,16 +165,25 @@ static void tc_end(pw_thrift* t) { pw_byte(t->b, 0); if (t->depth > 0) t->depth-
 
 typedef struct { FILE* fp; int64_t off; int err; } pw_out;
 
+/* Failure seam: every I/O step of a write (each fwrite, then the flush,
+ * close, sync re-open, fsync and rename) counts one; the nth fails with EIO
+ * and its name is kept for tests to see which step they reached. */
 #if defined(DEBUG)
-static int64_t pw_fail_after = 0;   /* 0 = off; n = the nth write fails */
-void ray_parquet_test_write_fail_after(int64_t nth) { pw_fail_after = nth; }
+static int64_t pw_fail_after = 0;   /* 0 = off; n = the nth step fails */
+static const char* pw_fail_site = NULL;
+void ray_parquet_test_write_fail_after(int64_t nth) { pw_fail_after = nth; pw_fail_site = NULL; }
+const char* ray_parquet_test_write_fail_site(void) { return pw_fail_site; }
+static bool pw_inject(const char* site) {
+    if (pw_fail_after > 0 && --pw_fail_after == 0) { pw_fail_site = site; return true; }
+    return false;
+}
+#else
+#define pw_inject(site) false
 #endif
 
 static void pw_write(pw_out* o, const void* p, size_t n) {
     if (o->err || !n) return;
-#if defined(DEBUG)
-    if (pw_fail_after > 0 && --pw_fail_after == 0) { o->err = EIO; return; }
-#endif
+    if (pw_inject("write")) { o->err = EIO; return; }
     errno = 0;
     if (fwrite(p, 1, n, o->fp) != n) { o->err = errno ? errno : EIO; return; }
     o->off += (int64_t)n;
@@ -188,6 +197,7 @@ typedef struct {
     int8_t      type;
     int32_t     physical;
     bool        utf8;      /* every non-null cell so far is valid UTF-8 */
+    bool        too_long;  /* a cell does not fit a 4-byte BYTE_ARRAY length */
 } pw_col;
 
 typedef struct { int64_t offset, size, values; } pw_chunk;   /* per row group and column */
@@ -277,7 +287,7 @@ static void pw_page_body(pw_col* c, int64_t r0, int64_t r1, pw_buf* body, int64_
         } else {
             size_t len; const char* s = pw_str_cell(c->col, i, &len);
             if (!len) continue;
-            if (len > UINT32_MAX) { body->oom = true; return; }
+            if (len > UINT32_MAX) { c->too_long = true; return; }
             if (c->utf8 && !ray_parquet_utf8_valid((const uint8_t*)s, len)) c->utf8 = false;
             pw_le32(body, (uint32_t)len); pw_put(body, s, len);
         }
@@ -463,6 +473,7 @@ ray_t* ray_parquet_write(ray_t* table, const char* path, int64_t group_rows, int
             for (int64_t r = g0; r < g1 && !o.err && !fail;) {
                 int64_t r1 = pw_page_end(&cols[c], r, g1, page_rows), nnull = 0;
                 pw_page_body(&cols[c], r, r1, &body, &nnull);
+                if (cols[c].too_long) { fail = "a STR cell is longer than 4 GiB"; break; }
                 if (!body.oom && body.len > INT32_MAX) { fail = "a page is larger than 2 GiB"; break; }
                 pw_page_header(&hdr, (int32_t)body.len, (int32_t)(r1 - r));
                 if (body.oom || hdr.oom) { fail = "out of memory"; break; }
@@ -489,8 +500,10 @@ ray_t* ray_parquet_write(ray_t* table, const char* path, int64_t group_rows, int
 
     errno = 0;
     if (fflush(o.fp) != 0 && !o.err) o.err = errno ? errno : EIO;
+    if (!o.err && !fail && pw_inject("flush")) o.err = EIO;
     errno = 0;
     if (fclose(o.fp) != 0 && !o.err) o.err = errno ? errno : EIO;
+    if (!o.err && !fail && pw_inject("close")) o.err = EIO;
     ray_t* res = NULL;
     if (o.err || fail) {
         res = fail ? pw_err_path(strcmp(fail, "out of memory") ? "limit" : "oom", path, fail)
@@ -498,15 +511,17 @@ ray_t* ray_parquet_write(ray_t* table, const char* path, int64_t group_rows, int
         goto drop;
     }
     errno = 0;
-    ray_fd_t fd = ray_file_open(tmp, RAY_OPEN_READ | RAY_OPEN_WRITE);
+    ray_fd_t fd = pw_inject("open") ? (errno = EIO, RAY_FD_INVALID)
+                                    : ray_file_open(tmp, RAY_OPEN_READ | RAY_OPEN_WRITE);
     if (fd == RAY_FD_INVALID) { int e = errno; res = pw_err_path("io", path, strerror(e ? e : EIO)); goto drop; }
     errno = 0;
     ray_err_t se = ray_file_sync(fd);
     int sync_errno = errno;
+    if (se == RAY_OK && pw_inject("sync")) { se = RAY_ERR_IO; sync_errno = EIO; }
     ray_file_close(fd);
     if (se != RAY_OK) { res = pw_err_path("io", path, strerror(sync_errno ? sync_errno : EIO)); goto drop; }
     errno = 0;
-    if (ray_file_rename(tmp, path) != RAY_OK) {
+    if (pw_inject("rename") ? (errno = EIO, true) : ray_file_rename(tmp, path) != RAY_OK) {
         int e = errno;
         res = pw_err_path("io", path, strerror(e ? e : EIO));
         goto drop;

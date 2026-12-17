@@ -324,7 +324,12 @@ def check_duckdb(exe, f, opts, cols):
                 elif kind == 'f64': got.append(bits(float(row['v'])))
                 else: got.append(bytes.fromhex(row['v']))
             errs += compare(c, got, expected(kind, cells))
-        meta = duck(exe, f'SELECT * FROM parquet_metadata({q})')
+        # key_value_metadata is a MAP(BLOB, BLOB); DuckDB's JSON output renders
+        # an empty map as the string "{}" in some versions (1.4.x), which is
+        # truthy in Python. Count the entries in SQL instead (cast to BIGINT:
+        # 2.0.x renders the UBIGINT cardinality as a JSON string).
+        meta = duck(exe, f'SELECT *, CAST(cardinality(key_value_metadata) AS BIGINT) AS kv_entries '
+                         f'FROM parquet_metadata({q})')
         fm = duck(exe, f'SELECT * FROM parquet_file_metadata({q})')[0]
         kv = duck(exe, f'SELECT * FROM parquet_kv_metadata({q})')
         if kv: errs.append(f'key_value_metadata {kv}')
@@ -340,7 +345,7 @@ def check_duckdb(exe, f, opts, cols):
                       'column_index_offset', 'offset_index_offset', 'stats_min', 'stats_max',
                       'stats_null_count', 'stats_distinct_count', 'stats_min_value', 'stats_max_value'):
                 if m.get(k) is not None: errs.append(f'{where}: {k} {m[k]}')
-            if m.get('key_value_metadata'): errs.append(f'{where}: key_value_metadata {m["key_value_metadata"]}')
+            if int(m['kv_entries']) != 0: errs.append(f'{where}: key_value_metadata {m["key_value_metadata"]}')
             if m['num_values'] != m['row_group_num_rows']:
                 errs.append(f'{where}: num_values {m["num_values"]}')
         g = [groups[k] for k in sorted(groups)]
