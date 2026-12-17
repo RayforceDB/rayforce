@@ -239,6 +239,41 @@ static test_result_t test_col_warm_any_file(void) {
     PASS();
 }
 
+/* The warm brings a column's header page into the page cache and reads
+ * no further than it asks (no readahead window past it): after the file's
+ * pages are dropped, the header page is resident and a page 64 KB in is
+ * not.  Skipped where the pages cannot be dropped (a tmpfs keeps them). */
+static test_result_t test_col_warm_reads_header(void) {
+#if defined(RAY_OS_LINUX)
+    const char* p = ray_test_tmp(ENCCOL_TMP "/wr");
+    enum { N = 200000 };
+    ray_t* v = ray_vec_new(RAY_I64, N); v->len = N;
+    for (int64_t i = 0; i < N; i++) ((int64_t*)ray_data(v))[i] = (int64_t)((uint64_t)i * 0x9E3779B97F4A7C15ull);
+    TEST_ASSERT_EQ_I(ray_col_save_gen(v, p, 2), RAY_OK);
+    ray_release(v);
+    int fd = open(p, O_RDONLY);
+    TEST_ASSERT_TRUE(fd >= 0);
+    TEST_ASSERT_EQ_I(fsync(fd), 0);
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    close(fd);
+    size_t sz = 0;
+    uint8_t* m = ray_vm_map_file(p, &sz);
+    TEST_ASSERT_TRUE(m && sz >= 256 * 1024);
+    if (ray_vm_resident(m, 4096) || ray_vm_resident(m + 64 * 1024, 4096)) {
+        ray_vm_unmap_file(m, sz);
+        SKIP("the file's pages stay cached here");
+    }
+    ray_col_warm(p);
+    bool head = ray_vm_resident(m, 4096), past = ray_vm_resident(m + 64 * 1024, 4096);
+    ray_vm_unmap_file(m, sz);
+    TEST_ASSERT(head, "the header page was not read");
+    TEST_ASSERT(!past, "the warm read past what the open reads");
+    PASS();
+#else
+    SKIP("Linux only");
+#endif
+}
+
 /* A truncated file (a partial copy, a full disk elsewhere) fails whole at
  * open, `corrupt`, naming the file, at any cut: inside the headers, the
  * directory, a chunk or the side data; and leaves nothing mapped. */
@@ -2864,6 +2899,7 @@ const test_entry_t enccol_entries[] = {
     { "enccol/attach_refused",        test_attach_refused,        enccol_setup, enccol_teardown },
     { "enccol/synth_matches_gen0",    test_synth_matches_gen0,    enccol_setup, enccol_teardown },
     { "enccol/col_warm_any_file",     test_col_warm_any_file,     enccol_setup, enccol_teardown },
+    { "enccol/col_warm_reads_header", test_col_warm_reads_header, enccol_setup, enccol_teardown },
     { "enccol/table_core",            test_table_core_enccol,     enccol_setup, enccol_teardown },
     { "enccol/table_col_nrows_shapes", test_table_col_nrows_shapes, enccol_setup, enccol_teardown },
     { "enccol/parted_mixed_load",             test_parted_mixed_load,             enccol_setup, enccol_teardown },
