@@ -5354,6 +5354,7 @@ static void pq_sym_grouped(pq_direct_work* dw, ray_symgrp_t* g, ray_symimp_t* im
     /* the verdicts, group by group */
     if (pq_g_inject("p2") || !ray_symgrp_resolve(g,par)) {
         dw->errors[0] = ray_pool_skipped(pool,skips) ? ray_error("cancel","parquet conversion interrupted")
+                      : ray_symimp_io_failed(imp) ? ray_error("io","parquet: symbol file growth failed")
                       : pq_g_error(dw->parent,"symbol dictionary allocation or file growth failed",-1);
         goto out;
     }
@@ -5379,7 +5380,11 @@ static void pq_sym_grouped(pq_direct_work* dw, ray_symgrp_t* g, ray_symimp_t* im
         if (ray_pool_skipped(pool,skips) || ray_interrupted()) { dw->errors[ta] = ray_error("cancel","parquet conversion interrupted"); goto out; }
         int64_t* redo = NULL; int64_t nredo = 0;
         pq_tio_t sa = pq_tio_now(trace);
-        if (pq_g_inject("settle") || !ray_symgrp_settle(g,&redo,&nredo)) { dw->errors[ta] = pq_g_error(dw->parent,"symbol comparison failed",-1); goto out; }
+        if (pq_g_inject("settle") || !ray_symgrp_settle(g,&redo,&nredo)) {
+            dw->errors[ta] = ray_symimp_io_failed(imp) ? ray_error("io","parquet: symbol file growth failed")
+                                                       : pq_g_error(dw->parent,"symbol comparison failed",-1);
+            goto out;
+        }
         pq_tio_add(&w,PQ_GS_SETTLE,sa,pq_tio_now(trace));
         /* the tasks whose deferred candidates did not match: their codes again */
         w.redo = true;

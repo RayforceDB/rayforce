@@ -3875,6 +3875,27 @@ static void imp_task(void* raw, uint32_t wid, int64_t start, int64_t end) {
     int64_t per = IMP_OWN / IMP_TASKS;
     imp_range(c, IMP_SHARED + start * per, IMP_SHARED + (start + 1) * per);
 }
+/* The mappings of file `path` the process holds (Linux: /proc/self/maps;
+ * -1 elsewhere). */
+static int imp_file_maps(const char* path) {
+#if defined(__linux__)
+    FILE* f = fopen("/proc/self/maps", "r");
+    if (!f) return -1;
+    char line[4352];
+    size_t pl = strlen(path);
+    int n = 0;
+    while (fgets(line, sizeof(line), f)) {
+        size_t l = strlen(line);
+        while (l && (line[l - 1] == '\n' || line[l - 1] == ' ')) line[--l] = 0;
+        if (l >= pl && !strcmp(line + l - pl, path) && (l == pl || line[l - pl - 1] == ' ')) n++;
+    }
+    fclose(f);
+    return n;
+#else
+    (void)path;
+    return -1;
+#endif
+}
 static test_result_t import_dict_run(int64_t bytes) {
     const char* p = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_imp");
     unlink(p);
@@ -3897,6 +3918,10 @@ static test_result_t import_dict_run(int64_t bytes) {
     TEST_ASSERT_EQ_I(z, IMP_N + 1);
     TEST_ASSERT_EQ_I(ray_sym_domain_intern(dom, "late-one", 8), z);
     TEST_ASSERT_EQ_I(ray_sym_domain_flush(dom, true), RAY_OK);
+    /* a file past its bound mapped again: the first mapping and the later
+     * (none found: the maps name it by another path) */
+    int maps = imp_file_maps(p);
+    if (bytes > 0 && maps > 0) TEST_ASSERT_TRUE(maps >= 2);
     ray_sym_domain_release(dom);
 
     ray_sym_domain_t* re = ray_sym_domain_open(p);

@@ -118,6 +118,8 @@ struct ray_symimp_s {
     _Atomic(int64_t)  active[2];
     si_tab_t*        retired[2];  /* under alock, by the parity retired in */
     uint64_t* offc[SI_OFF_CHUNKS]; /* record offset of each position */
+    _Atomic(bool) io_failed;       /* opening, growing or mapping the file failed
+                                    * (ray_symimp_io_failed) */
     _Atomic(bool) reserved;        /* ray_symimp_reserve used: the shard
                                     * tables no longer cover every record.
                                     * Set under alock before active[] is
@@ -195,8 +197,21 @@ static void si_put(si_tab_t* t, uint64_t e) {
     atomic_store_explicit(&t->e[slot], e, memory_order_release);
 }
 
+/* The file's failures are its caller's to tell from an allocation's. */
+static bool si_io_fail(const ray_symimp_t* m) {
+    atomic_store_explicit(&((ray_symimp_t*)m)->io_failed, true, memory_order_relaxed);
+    return false;
+}
+
 static int si_open(const ray_symimp_t* m) {
-    return open(m->path, O_RDWR | O_CLOEXEC);
+    int fd;
+    do fd = open(m->path, O_RDWR | O_CLOEXEC); while (fd < 0 && errno == EINTR);
+    if (fd < 0) (void)si_io_fail(m);
+    return fd;
+}
+
+bool ray_symimp_io_failed(const ray_symimp_t* m) {
+    return m && atomic_load_explicit(&m->io_failed, memory_order_relaxed);
 }
 
 /* Under alock: the file mapped over at least `need` bytes, a new mapping 4
@@ -213,7 +228,7 @@ static bool si_remap(ray_symimp_t* m, int64_t need) {
     if (fd < 0) return false;
     void* p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
-    if (p == MAP_FAILED) return false;
+    if (p == MAP_FAILED) return si_io_fail(m);
     m->maps[m->nmaps] = si_map(m);
     m->map_size[m->nmaps++] = m->reserve;
     atomic_store_explicit(&m->map, (uint8_t*)p, memory_order_release);
@@ -230,11 +245,11 @@ static bool si_grow(ray_symimp_t* m, int64_t want) {
     bool ok = false;
 #if defined(__linux__)
     ok = fallocate(fd, 0, (off_t)m->fsize, (off_t)(want - m->fsize)) == 0;
-    if (!ok && errno != EOPNOTSUPP) { close(fd); return false; }
+    if (!ok && errno != EOPNOTSUPP) { close(fd); return si_io_fail(m); }
 #endif
     if (!ok) ok = ftruncate(fd, (off_t)want) == 0;
     close(fd);
-    return ok;
+    return ok || si_io_fail(m);
 }
 
 /* Room for `bytes` more record bytes: the next position and its offset.
@@ -545,7 +560,7 @@ bool ray_symimp_write(ray_symimp_t* m, int64_t off, const void* buf, size_t n) {
         p += w; off += w; n -= (size_t)w;
     }
     close(fd);
-    return n == 0;
+    return n == 0 || si_io_fail(m);
 }
 
 void ray_symimp_writeback(ray_symimp_t* m, int64_t off, int64_t len) {
@@ -699,6 +714,12 @@ ray_symimp_t* ray_symimp_create(const char* path, _Atomic(int64_t)* count, int64
      * ftruncate into it (si_remap past it) */
     m->reserve = bytes <= 0 ? SI_MAP0 : bytes < SI_GROW_MIN ? (size_t)SI_GROW_MIN : (size_t)bytes;
     void* p0 = mmap(NULL, m->reserve, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p0 == MAP_FAILED && m->reserve > SI_MAP0) {
+        /* no room for the bound (RLIMIT_AS, a crowded address space): a
+         * smaller first mapping, which si_remap grows as the file needs */
+        m->reserve = SI_MAP0;
+        p0 = mmap(NULL, m->reserve, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    }
     close(fd);   /* the mapping keeps the file */
     if (p0 == MAP_FAILED) goto fail;
     atomic_init(&m->map, (uint8_t*)p0);
@@ -884,6 +905,7 @@ bool ray_symimp_write(ray_symimp_t* m, int64_t off, const void* buf, size_t n) {
 void ray_symimp_writeback(ray_symimp_t* m, int64_t off, int64_t len) { (void)m; (void)off; (void)len; }
 void ray_symimp_final(ray_symimp_t* m, int64_t lo, int64_t hi) { (void)m; (void)lo; (void)hi; }
 int64_t ray_symimp_count(const ray_symimp_t* m) { (void)m; return 0; }
+bool ray_symimp_io_failed(const ray_symimp_t* m) { (void)m; return false; }
 int64_t ray_symimp_offset(const ray_symimp_t* m, int64_t pos) { (void)m; (void)pos; return -1; }
 const char* ray_symimp_get(const ray_symimp_t* m, int64_t pos, uint32_t* len) { (void)m; (void)pos; *len = 0; return NULL; }
 void ray_symimp_willneed(const ray_symimp_t* m, int64_t off, int64_t len) { (void)m; (void)off; (void)len; }

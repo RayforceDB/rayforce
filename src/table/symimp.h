@@ -50,6 +50,10 @@ typedef struct ray_symimp_s ray_symimp_t;
  * again, 4 times as large, so a bound that falls short (an input's sizes
  * that were wrong) costs a mapping, not the import. */
 ray_symimp_t* ray_symimp_create(const char* path, _Atomic(int64_t)* count, int64_t bytes);
+/* Whether opening, growing or mapping the file has failed: a failed
+ * intern, add or reservation was then the file's (an `io` error), not an
+ * allocation's. */
+bool ray_symimp_io_failed(const ray_symimp_t* m);
 /* Position of each string, adding the new ones; thread-safe.  hashes[i] is
  * ray_hash_bytes of strs[i], all 64 bits (shard, home slot and tag come
  * from separate bits).  False on allocation or file growth failure. */
