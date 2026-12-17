@@ -9477,6 +9477,14 @@ static void ray_register_builtins(void) {
     register_vary(  ".ipc.handle", RAY_FN_NONE,       ray_ipc_handle_fn);
     /* Every open connection as a table: read-only, so allowed under -U. */
     register_vary(  ".ipc.handles", RAY_FN_NONE,      ray_ipc_handles_fn);
+    /* Deferred sync replies (#2334): defer the reply of the request
+     * `.ipc.on.sync` handles, answer it later.  Privileged, as .ipc.send is:
+     * a reply speaks for the server on another client's connection. */
+    register_vary(  ".ipc.defer",  RAY_FN_RESTRICTED, ray_ipc_defer_fn);
+    register_binary(".ipc.reply",  RAY_FN_RESTRICTED, ray_ipc_reply_fn);
+    register_binary(".ipc.reply.err", RAY_FN_RESTRICTED, ray_ipc_reply_err_fn);
+    /* How many are outstanding: read-only, allowed under -U. */
+    register_vary(  ".ipc.deferred", RAY_FN_NONE,     ray_ipc_deferred_fn);
     /* True while evaluating inside an auto-journaled IPC request, where
      * the request itself is the journal entry and `.log.write` refuses. */
     register_vary(  ".ipc.auto_journal_eval", RAY_FN_NONE, ray_ipc_auto_journal_eval_fn);

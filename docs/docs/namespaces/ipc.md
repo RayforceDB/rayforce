@@ -6,7 +6,7 @@ Connect to a Rayforce server (`./rayforce -p <port>`) and exchange messages. A c
     A handle is a handle, whichever side of the wire you are on: the `i64` returned by `.ipc.open` and the `h` a server-side hook receives (or reads via `.ipc.handle`) name connections in the same namespace, and `.ipc.send`, `.ipc.post`, and `.ipc.close` accept either. A server can therefore push messages back through the handle its hooks were given — from inside the hook or any time later. Handles are only meaningful inside the process that owns the connection; they are not stable identifiers across processes or reconnects.
 
 !!! note "Restricted under `-U`"
-    `.ipc.open`, `.ipc.close`, `.ipc.send`, and `.ipc.post` are `RAY_FN_RESTRICTED` — IPC chaining is blocked on a `-U` server (a peer cannot dial outward to a third server). `.ipc.handle` and `.ipc.handles` are always available: hooks read the current connection ID, and a client of a `-U` server can list its connections.
+    `.ipc.open`, `.ipc.close`, `.ipc.send`, and `.ipc.post` are `RAY_FN_RESTRICTED` — IPC chaining is blocked on a `-U` server (a peer cannot dial outward to a third server). `.ipc.defer`, `.ipc.reply`, and `.ipc.reply.err` are restricted too: a deferred reply speaks for the server on another client's connection. `.ipc.handle`, `.ipc.handles` and `.ipc.deferred` are always available: hooks read the current connection ID, a client of a `-U` server can list its connections, and it can count its deferred requests.
 
 ## Reference
 
@@ -19,6 +19,10 @@ Connect to a Rayforce server (`./rayforce -p <port>`) and exchange messages. A c
 | [`.ipc.handle`](#ipc-handle) | variadic | — | Current connection handle inside any `.ipc.on.*` hook, `-1` outside |
 | [`.ipc.handles`](#ipc-handles) | variadic | — | Every open IPC connection of this process as a table, one row per connection in handle order: the columns of `(.ipc.handle h)` and `opened`, when it was accepted or opened. Allowed under `-U` |
 | [`.ipc.transport`](#ipc-transport) | variadic | restricted | Read or set the transport policy, `'auto`, `'tcp`, `'shm` or `'rdma`: what this process offers as a server and asks for as a client |
+| [`.ipc.defer`](#deferred-sync-replies) | variadic | restricted | Inside `.ipc.on.sync`, defer the reply to the sync request being handled: returns its token, the hook's value is not sent, and reads on its connection pause until `.ipc.reply` or `.ipc.reply.err` answers the token, or a `limit` error is sent at the timeout (default 30000 ms, at most 86400000) |
+| [`.ipc.reply`](#deferred-sync-replies) | binary | restricted | Send `value` as the reply to the deferred sync request `token` names, and resume reading its connection; returns `true` |
+| [`.ipc.reply.err`](#deferred-sync-replies) | binary | restricted | Answer the deferred sync request `token` names with an error carrying `message`, and resume reading its connection; returns `true` |
+| [`.ipc.deferred`](#deferred-sync-replies) | variadic | — | How many deferred sync requests are outstanding on the calling thread (its poll loop). Allowed under `-U` |
 | [`.ipc.rxtime`](#ipc-rxtime) | variadic | restricted | Read or set receive timing (Linux, plain TCP, off by default): inbound requests carry the kernel's receive time of their final byte, read by `.ipc.arrived` and `.sys.querylog.timing`; returns the setting in force |
 | [`.ipc.arrived`](#ipc-arrived) | variadic | — | When the IPC request being served arrived, as a timestamp (the kernel's receive time of its final byte, with `.ipc.rxtime` on); null outside a request or when not known |
 
@@ -216,6 +220,58 @@ A connection that has already moved keeps its transport when the policy changes.
 (.ipc.transport 'tcp)    ;; => tcp — from now on nothing moves off TCP
 (.ipc.transport 'bogus)  ;; domain error
 ```
+
+## Deferred sync replies { #deferred-sync-replies }
+
+A `.ipc.on.sync` hook can answer a sync request after it returns. Inside the hook, `(.ipc.defer [timeout-ms])` defers the request being handled and returns its token, an `i64`. The hook's value is then not sent, and reads on that connection pause: the client's next frame waits in its socket until the reply goes out. The server keeps serving every other connection, its timers and its async messages meanwhile. Nothing runs in the background and no loop is nested. The reply is sent by whatever code calls `.ipc.reply`: another connection's request, a timer, and so on.
+
+```lisp
+(set .ipc.on.sync (fn [m]
+  (if (== m "slow")
+      (do (set tok (.ipc.defer 5000)) 0)   ;; the 0 is not sent
+      (eval (parse m)))))
+;; later, on another connection's request:
+(.ipc.reply tok 42)             ;; => true; the slow client's send returns 42
+(.ipc.reply.err tok "not now")  ;; or an error: the client gets domain, "not now"
+```
+
+A deferred request ends once, in the first of these ways:
+
+| Ends with | The client receives |
+|---|---|
+| `(.ipc.reply token value)` | `value` |
+| `(.ipc.reply.err token message)` | an error, code `domain`, carrying `message` |
+| the timeout (default 30000 ms; 1 to 86400000) | an error, code `limit` |
+| the hook raising an error after `.ipc.defer` | that error |
+| the request having gone past `--query-time` or `--query-mem` by the time the hook returns, even when the hook caught that error and returned a value | an error, code `limit`, sent when the hook returns |
+| a cancel from the client (Ctrl-C, or its send deadline) that arrives while the hook is still running after `.ipc.defer`, and the hook returns without raising | an error, code `cancel`, sent when the hook returns |
+| the connection closing (when the server notices a half-close or a reset depends on the platform's poll backend, see Limits) | nothing is sent; the close hook fires once, as usual |
+
+Each of the first six unlinks the deferral, deletes its timer, and resumes reads on the connection. A token is unique to the process and never reused: once it has ended, `.ipc.reply` and `.ipc.reply.err` refuse it with a `domain` error.
+
+Deferrals are kept per thread: the thread whose poll loop served the request (in the `rayforce` binary, its one serving thread). `(.ipc.deferred)` is how many requests are outstanding on the calling thread, and `.ipc.reply` and `.ipc.reply.err` find only a token deferred on that thread; a token from another thread is refused with the same `domain` error as an ended one. Only an embedder that runs `ray_poll_run` on several threads sees the difference.
+
+What bounds a deferred request:
+
+- **Before it is deferred, and until the hook returns:** the hook is an ordinary request. `--query-time` and `--query-mem` (see [the REPL page](../language/repl.md)) bound it from when it starts evaluating until the hook returns, and are checked against the request's final result: a request that went past either one, after `.ipc.defer` too, answers their `limit` error as the reply when the hook returns, even when the hook caught that error and returned a value. The deferral then ends at once.
+- **After the hook returns:** neither limit applies. The time the request waits for `.ipc.reply` is not counted against `--query-time`, and what the code that later calls `.ipc.reply` evaluates is counted against that code's own request, not against the deferred one.
+- **The deferral timeout** (`.ipc.defer`'s argument) is its own one-shot timer, one per deferral, separate from `--query-time`. It counts from the call to `.ipc.defer`, not from the start of the request. It sits on the poll loop's timer heap, the one `.time.timer.set` uses, so it fires only when the loop is back in its poll: while another request or a timer callback runs, an expired deferral is answered late, when that one returns. Its id comes from the same sequence as `.time.timer.set` ids and is not returned, so the ids `.time.timer.set` gives may skip numbers. `.time.timer.del` given that id deletes it, and the deferral then has no deadline of its own (another deferral's timer that fires still answers every expired one).
+
+Limits:
+
+- `.ipc.defer` works only inside `.ipc.on.sync` while it handles a sync request, and only once per request. Outside that it raises a `domain` error. A second `.ipc.defer` in the same request raises one too, which the hook then sends as its error.
+- One deferred request per connection: the connection reads nothing else until it is answered. A client that pipelines requests waits for the first reply before the second is read.
+- The reply is an ordinary `RAY_IPC_MSG_RESP` frame. Nothing changes on the wire, for the client or for a non-Rayforce peer.
+- Sending the reply may block the caller. `.ipc.reply` and `.ipc.reply.err` write the reply before they return, with the same blocking write a synchronous reply uses: whatever was queued for that connection is flushed first, then the frame is written in full. The code that called them (another connection's hook, a timer callback) and the whole poll loop wait meanwhile; no other connection is served. A deferred client that does not read its socket can hold the loop there, as it can for any reply today, and so can the timeout's `limit` reply, which is written the same way from the loop's timer. A large `value` takes as long to send as it would as a synchronous reply.
+- A cancel the client sent while its request waited is delivered as that request's reply, an error with code `cancel`, so it does not cancel the client's next request. A cancel that arrives while the hook still runs ends the request when the hook returns; one that arrives after that is answered when the reply or the timeout is due. On a connection moved to shared memory the cancel names its request: a late cancel for an earlier request is dropped, and the next reply confirms it to the client either way.
+- A graceful half-close (a FIN: the client calls `shutdown(SHUT_WR)`, as `nc -N` does) is not the same as a reset (an RST, or a socket error). On Linux (epoll) and macOS (kqueue), a client that half-closes after a deferred request still gets the reply, as it would for a synchronous request: the reply is written in full, then the connection closes. On those backends a FIN that arrives while the request is deferred is not acted on until the reply is sent or the deadline passes, so a client that has gone away keeps its deferral open until then, for up to the timeout (30 s by default). On Windows (WSAPoll) a FIN may instead close the connection at once, before the reply is sent (see below).
+- When a reset (or socket error) ends a deferral depends on the platform's poll backend. No backend promises prompt cleanup; the timeout is the only bound that holds everywhere.
+  - Linux (epoll): as soon as epoll reports it (`EPOLLERR`/`EPOLLHUP`), which it does even while reads are paused.
+  - macOS (kqueue): reads are disabled, not removed, while a request is deferred. A FIN or reset reported together with the request itself is sorted then (a FIN keeps the connection for its reply, a reset closes it); one that comes later is seen only when the deferral ends, at the reply or at the timeout. The close hook then fires.
+  - Windows (WSAPoll): any `POLLHUP`, `POLLERR` or `POLLNVAL` that WSAPoll reports while the request is deferred closes the connection when that poll pass handles it, with nothing sent. This backend does not tell a half-close from a reset. If WSAPoll reports a FIN as a hangup, a half-closed client loses its deferred reply. If it reports neither a FIN nor a reset, the deferral lasts until the reply or the timeout. The test suite does not cover the half-close or reset cases on Windows.
+- If the hook raises after `.ipc.reply` or `.ipc.reply.err` has already answered its request, there is no reply left to carry the error. The server logs it to stderr and does not send it; this holds for a request sent with the verbose flag too.
+- `.ipc.defer`, `.ipc.reply` and `.ipc.reply.err` are restricted: a `-U` server refuses them to a restricted peer. `.ipc.deferred` is allowed.
+- Not covered: a non-blocking outbound request (`.ipc.send` on a deadline still blocks the caller), and fan-out to several upstreams. The deferred reply lets one server hold a slow request while it serves others; it does not make outbound sends asynchronous.
 
 ## `.ipc.rxtime` { #ipc-rxtime }
 

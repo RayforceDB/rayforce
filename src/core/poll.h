@@ -192,6 +192,20 @@ struct ray_selector {
     bool             peer_gone;        /* a write on its socket found the peer gone: the loop gets the hangup */
     bool             by_us;            /* closed by this side's own choice, not over what the peer did */
     bool             rx_cut;           /* its last turn ended before its input did */
+    /* Reads stopped by its owner (core/ipc.c: a deferred sync reply is
+     * outstanding): the loop asks for none of its input until resumed, and
+     * the rx pump reads nothing.  A peer's half-close (SHUT_WR, a FIN with
+     * no socket error) is not a hangup: its reply can still be written
+     * (ray_poll_hangup_spared).  What each backend sees while paused:
+     *   epoll   a reset or socket error (EPOLLERR/EPOLLHUP) at once;
+     *   kqueue  a FIN or reset reported in the same event as the request
+     *           that paused it, sorted by the event's error (fflags); after
+     *           that the read filter is disabled, so a later FIN or reset
+     *           is seen only when reads resume (the reply or the deadline);
+     *   WSAPoll whatever it reports as POLLHUP/POLLERR ends the connection
+     *           at once: a half-close is not told apart from a reset there.
+     * Every case is bounded by the deferral's deadline. */
+    bool             rx_paused;
     uint64_t         round;            /* poll->round when it was registered */
     uint64_t         serial;           /* this selector's alone, 1.. : its id and its memory are used again */
     uint64_t         xport_serial;     /* of the selector at xport_id */
@@ -315,6 +329,15 @@ void              ray_poll_frame_release(ray_poll_frame_t* f);
 ray_poll_buf_t*   ray_poll_buf_from_frame(ray_poll_frame_t* f); /* node holding a new ref */
 void            ray_poll_tx_request(ray_poll_t* poll, ray_selector_t* sel);
 void            ray_poll_tx_cancel(ray_poll_t* poll, ray_selector_t* sel);
+/* Stop (paused) or resume reading the selector: sets `rx_paused` and
+ * tells the backend.  Bytes the peer sends meanwhile wait in its socket. */
+void            ray_poll_rx_pause(ray_poll_t* poll, ray_selector_t* sel, bool paused);
+/* A hangup reported for `sel`: true when it ends nothing because reads are
+ * paused (a deferred reply is outstanding) and `fault` -- the backend's
+ * reset or socket-error indication -- is clear, i.e. the peer only
+ * half-closed and may still read its reply.  Shared by the epoll and kqueue
+ * backends so the rule is one, and testable on any host. */
+bool            ray_poll_hangup_spared(const ray_selector_t* sel, bool fault);
 int             ray_poll_tx_flush(ray_poll_t* poll, ray_selector_t* sel);
 /* Unlink and free the head of the transmit queue (which must not be
  * empty); whatever of it was not written leaves the queue's totals with it. */

@@ -411,6 +411,29 @@ static test_result_t test_ipc_listen_ipv6_overlap(void) {
 #endif
 }
 
+/* ---- test_ipc_hangup_spared --------------------------------------------- */
+/*
+ * The rule the epoll and kqueue backends share for a hangup reported on a
+ * connection whose reads are paused (a deferred sync reply is outstanding):
+ * a half-close with no fault ends nothing, a reset or socket error does, and
+ * a selector that is not paused is never spared.  The backends map their own
+ * flags onto `fault` (epoll: EPOLLERR|EPOLLHUP; kqueue: EV_ERROR or an errno
+ * in fflags); this checks the rule itself on any host.
+ */
+static test_result_t test_ipc_hangup_spared(void) {
+    ray_selector_t s;
+    memset(&s, 0, sizeof s);
+    TEST_ASSERT_FALSE(ray_poll_hangup_spared(NULL, false));
+    TEST_ASSERT_FALSE(ray_poll_hangup_spared(NULL, true));
+    s.rx_paused = false;
+    TEST_ASSERT_FALSE(ray_poll_hangup_spared(&s, false));   /* not deferred: a FIN ends it */
+    TEST_ASSERT_FALSE(ray_poll_hangup_spared(&s, true));
+    s.rx_paused = true;
+    TEST_ASSERT_TRUE(ray_poll_hangup_spared(&s, false));    /* deferred, half-closed: kept */
+    TEST_ASSERT_FALSE(ray_poll_hangup_spared(&s, true));    /* deferred, reset: ends */
+    PASS();
+}
+
 /* ---- test_ipc_send_verbose ----------------------------------------------- */
 /*
  * Exercise ray_ipc_send_verbose — covers the entire function (lines 1212-1274)
@@ -5790,6 +5813,197 @@ static test_result_t test_ipc_time_sleep_cancel_urg_blocked(void) {
 #endif
 }
 
+/* ---- a cancel that comes while a deferring hook still runs (#2334) ------
+ *
+ * `.ipc.on.sync` defers its request and runs on: a shell command that marks
+ * the hook as running (the file `in`) and waits for the file `go`.  The
+ * helper thread waits for `in`, cancels, waits a little and writes `go`, so
+ * the cancel lands while the hook runs, after `.ipc.defer`, whatever the
+ * machine's speed; one that landed later still ends the same way, at the
+ * reply.  The hook then returns without looking at the cancel.
+ *   "dc"  a Ctrl-C (the client's own cancel for this request): the reply is
+ *         `cancel` at once, not the deadline's `limit` 8 s later, and on a
+ *         moved connection the reply confirms the numbered byte;
+ *   "do"  the same, but the hook looks (.time.sleep raises `cancel` after
+ *         deferring): the hook's error is the reply, as before;
+ *   "dp"  no cancel: the deferral ends at its 300 ms deadline, `limit`;
+ *   "dm"  (moved only) a byte naming an earlier request (a late cancel, held
+ *         up and then delivered): it cancels nothing, the deferral runs to
+ *         its 1500 ms deadline, and the reply confirms that byte, which
+ *         otherwise stayed unconfirmed for good.
+ * After each, the connection answers its next request. */
+#if !defined(RAY_OS_WINDOWS)
+typedef struct { pthread_t to; const char* in; const char* go; int fd; int byte; } defer_cancel_t;
+static void* defer_cancel_fn(void* arg) {
+    defer_cancel_t* c = (defer_cancel_t*)arg;
+    for (int i = 0; i < 3000 && access(c->in, F_OK) != 0; i++) sleep_ms(5);
+    if (c->byte < 0) {
+        pthread_kill(c->to, SIGUSR2);
+        /* the wait consumes the interrupt, then writes its byte */
+        for (int i = 0; i < 3000 && ray_interrupt_pending(); i++) sleep_ms(5);
+    } else {
+        (void)ray_sock_send_oob((ray_sock_t)c->fd, (char)c->byte);
+    }
+    sleep_ms(200);
+    FILE* f = fopen(c->go, "w");
+    if (f) fclose(f);
+    return NULL;
+}
+
+typedef struct { char got[96]; char code[16]; int64_t ms; int unconfirmed; bool next_ok; } defer_cancel_out_t;
+
+/* Send `msg` on h; byte -1 sends a Ctrl-C, >= 0 that raw cancel byte, -2
+ * nothing.  Records the outcome, the handle's unconfirmed cancel after it,
+ * and whether the next request is answered. */
+static void defer_cancel_case(int64_t h, const char* msg, const char* in, const char* go,
+                              int byte, defer_cancel_out_t* o) {
+    unlink(in);
+    unlink(go);
+    defer_cancel_t c;
+    memset(&c, 0, sizeof c);
+    c.to = pthread_self();
+    c.in = in;
+    c.go = go;
+    c.byte = byte;
+    ray_selector_t* sel = ray_poll_get((ray_poll_t*)ray_runtime_get_poll(), h);
+    c.fd = sel ? (int)sel->fd : -1;
+    pthread_t tid;
+    bool helper = byte != -2 && pthread_create(&tid, NULL, defer_cancel_fn, &c) == 0;
+    int64_t t0 = ray_time_now_ms();
+    ray_t* r = send_str(h, msg);
+    o->ms = ray_time_now_ms() - t0;
+    if (helper) pthread_join(tid, NULL);
+    ray_clear_interrupt();
+    if (!r) {
+        snprintf(o->code, sizeof o->code, "none");
+        snprintf(o->got, sizeof o->got, "no result");
+    } else if (RAY_IS_ERR(r)) {
+        snprintf(o->code, sizeof o->code, "%s", ray_err_code(r));
+        snprintf(o->got, sizeof o->got, "error %s: %s", ray_err_code(r), ray_err_msg(r));
+    } else {
+        snprintf(o->code, sizeof o->code, "value");
+        snprintf(o->got, sizeof o->got, "a value of type %d", (int)r->type);
+    }
+    drop(r);
+    o->unconfirmed = ray_ipc_cancel_unconfirmed_for_test(h);
+    o->next_ok = send_i64(h, "(+ 1 2)") == 3;
+    unlink(in);
+    unlink(go);
+}
+
+static test_result_t defer_cancel_run(const char* dir, bool tcp) {
+    if (access("./rayforce", X_OK) != 0) SKIP("needs the ./rayforce binary");
+    uint16_t port = serve_server(dir);
+    if (!port) serve_stop(dir);
+    TEST_ASSERT(port, "server started");
+    char buf[2048];
+    snprintf(buf, sizeof buf, "%s_in", dir);
+    const char* in = ray_test_tmp(buf);
+    snprintf(buf, sizeof buf, "%s_go", dir);
+    const char* go = ray_test_tmp(buf);
+    char wait_sh[384];
+    snprintf(wait_sh, sizeof wait_sh,
+             "touch %s_in; i=0; while [ ! -f %s_go ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done; true",
+             dir, dir);
+    int n = snprintf(buf, sizeof buf,
+        "(do (set .ipc.on.sync (fn [m]"
+        " (if (== m \"dc\") (do (.ipc.defer 8000) (.sys.exec \"%s\"))"
+        " (if (== m \"do\") (do (.ipc.defer 8000) (.sys.exec \"%s\") (.time.sleep 1))"
+        " (if (== m \"dm\") (do (.ipc.defer 1500) (.sys.exec \"%s\"))"
+        " (if (== m \"dp\") (do (.ipc.defer 300) 0)"
+        " (eval (parse m)))))))) 1)", wait_sh, wait_sh, wait_sh);
+    const char* hook = ray_test_tmp(buf);
+    int64_t hc = connect_retry(port);
+    ray_ipc_xport_policy_set(tcp ? RAY_IPC_XPORT_TCP : RAY_IPC_XPORT_AUTO);
+    int64_t h = connect_retry(port);
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_AUTO);
+    ray_selector_t* sel = h >= 0 ? ray_poll_get((ray_poll_t*)ray_runtime_get_poll(), h) : NULL;
+    bool moved = sel && sel->xport;
+    bool setup = (size_t)n < sizeof buf && hc >= 0 && h >= 0 && moved == !tcp &&
+                 send_i64(hc, hook) == 1;
+    if (!setup) {
+        if (hc >= 0) ray_ipc_close(hc);
+        if (h >= 0) ray_ipc_close(h);
+        serve_stop(dir);
+        if (!tcp && h >= 0 && !moved) SKIP("the connection did not move to shared memory here");
+        TEST_ASSERT(setup, "server set up");
+    }
+
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = ctrl_c_handler;   /* no SA_RESTART: the wait must wake */
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGUSR2, &sa, &old);
+    defer_cancel_out_t dc, dob, dp, dm;
+    memset(&dm, 0, sizeof dm);
+    defer_cancel_case(h, "dc", in, go, -1, &dc);
+    defer_cancel_case(h, "do", in, go, -1, &dob);
+    defer_cancel_case(h, "dp", in, go, -2, &dp);
+    int tag = -1, held = -1;
+    if (!tcp) {
+        /* A cancel for the request just answered, held back: marked sent and
+         * unconfirmed, its byte written only while "dm" runs. */
+        drop(send_str(h, "0"));
+        ray_ipc_hold_cancel_for_test(true);
+        held = ray_ipc_send_cancel(h);
+        tag = ray_ipc_cancel_unconfirmed_for_test(h);
+        ray_ipc_hold_cancel_for_test(false);
+        if (held == 0 && tag >= 0) defer_cancel_case(h, "dm", in, go, tag, &dm);
+    }
+    sigaction(SIGUSR2, &old, NULL);
+    bool deferred_none = send_i64(hc, "(.ipc.deferred)") == 0;
+    ray_ipc_close(h);
+    ray_ipc_close(hc);
+    serve_stop(dir);
+
+    TEST_ASSERT_FMT(strcmp(dc.code, "cancel") == 0,
+                    "a cancel while the hook ran on after deferring is the reply: got %s after %lld ms",
+                    dc.got, (long long)dc.ms);
+    TEST_ASSERT_FMT(dc.ms < 5000, "the cancel ended the request at once, not at its deadline: %lld ms",
+                    (long long)dc.ms);
+    TEST_ASSERT(dc.next_ok, "the connection answers after the cancelled deferral");
+    TEST_ASSERT_FMT(strcmp(dob.code, "cancel") == 0,
+                    "a hook that sees the cancel after deferring sends it: got %s", dob.got);
+    TEST_ASSERT_FMT(dob.ms < 5000, "the hook's cancel came at once: %lld ms", (long long)dob.ms);
+    TEST_ASSERT(dob.next_ok, "the connection answers after the hook's cancel");
+    TEST_ASSERT_FMT(strcmp(dp.code, "limit") == 0,
+                    "an uncancelled deferral ends at its deadline: got %s", dp.got);
+    TEST_ASSERT(dp.next_ok, "the connection answers after the deadline");
+    TEST_ASSERT(deferred_none, "no deferral is left outstanding");
+    if (!tcp) {
+        TEST_ASSERT_EQ_I(dc.unconfirmed, -1);   /* the cancel reply confirmed its byte */
+        TEST_ASSERT_EQ_I(dob.unconfirmed, -1);
+        TEST_ASSERT_EQ_I(dp.unconfirmed, -1);
+        TEST_ASSERT_EQ_I(held, 0);
+        TEST_ASSERT((tag) >= (0), "the held cancel is unconfirmed");
+        TEST_ASSERT_FMT(strcmp(dm.code, "limit") == 0,
+                        "a byte for another request cancels nothing: got %s", dm.got);
+        TEST_ASSERT_FMT(dm.ms >= 1000, "the deferral ran to its deadline: %lld ms", (long long)dm.ms);
+        TEST_ASSERT_FMT(dm.unconfirmed == -1,
+                        "the deferred reply confirms the byte taken while the hook ran: %d unconfirmed",
+                        dm.unconfirmed);
+        TEST_ASSERT(dm.next_ok, "the connection answers after it");
+    }
+    PASS();
+}
+#endif
+
+static test_result_t test_ipc_defer_cancel_in_hook_tcp(void) {
+#if !defined(RAY_OS_WINDOWS)
+    return defer_cancel_run("/tmp/ipc_dcancel_tcp", true);
+#else
+    SKIP("out-of-band cancel is POSIX-only");
+#endif
+}
+
+static test_result_t test_ipc_defer_cancel_in_hook_moved_link(void) {
+#if defined(__linux__)
+    return defer_cancel_run("/tmp/ipc_dcancel_shm", false);
+#else
+    SKIP("moved connections are Linux-only");
+#endif
+}
+
 /* ---- #1623: a cancel is the request's or the client's it was meant for ---
  * One process that is both an IPC server (S, on a thread of its own) and
  * a client (this thread, waiting on a sync request to another server P,
@@ -7854,6 +8068,8 @@ const test_entry_t ipc_entries[] = {
     { "ipc/cancel_seen_nested_moved_link", test_ipc_cancel_seen_nested_moved_link, ipc_setup, ipc_teardown },
     { "ipc/time_sleep_cancel",          test_ipc_time_sleep_cancel,              ipc_setup, ipc_teardown },
     { "ipc/time_sleep_cancel_urg_blocked", test_ipc_time_sleep_cancel_urg_blocked, ipc_setup, ipc_teardown },
+    { "ipc/defer_cancel_in_hook_tcp",   test_ipc_defer_cancel_in_hook_tcp,       ipc_setup, ipc_teardown },
+    { "ipc/defer_cancel_in_hook_moved_link", test_ipc_defer_cancel_in_hook_moved_link, ipc_setup, ipc_teardown },
     { "ipc/cancel_scoped_server_request", test_ipc_cancel_scoped_server_request, ipc_setup, ipc_teardown },
     { "ipc/cancel_scoped_client_ctrl_c",  test_ipc_cancel_scoped_client_ctrl_c,  ipc_setup, ipc_teardown },
     { "ipc/sigurg_keeps_errno",         test_ipc_sigurg_keeps_errno,             ipc_setup, ipc_teardown },
@@ -7862,6 +8078,7 @@ const test_entry_t ipc_entries[] = {
     { "ipc/listener_port_close",        test_ipc_listener_port_close,            ipc_setup, ipc_teardown },
     { "ipc/listen_ipv6",                test_ipc_listen_ipv6,                    ipc_setup, ipc_teardown },
     { "ipc/listen_ipv6_overlap",        test_ipc_listen_ipv6_overlap,            ipc_setup, ipc_teardown },
+    { "ipc/hangup_spared",              test_ipc_hangup_spared,                  NULL,      NULL },
     { "ipc/send_verbose",               test_ipc_send_verbose,                   ipc_setup, ipc_teardown },
     { "ipc/send_verbose_captures",      test_ipc_send_verbose_captures_output,   ipc_setup, ipc_teardown },
     { "ipc/eval_non_string_msg",        test_ipc_eval_non_string_msg,            ipc_setup, ipc_teardown },

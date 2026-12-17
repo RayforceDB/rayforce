@@ -1,0 +1,319 @@
+;; @requires: posix
+;; Deferred sync replies (#2334), the cases ipc_defer.rfl does not reach: the
+;; close hook of a connection whose request waits, the server closing that
+;; connection from another one, a reply sent from inside the hook that
+;; deferred it, a large (compressed) reply, two deferrals timing out apart,
+;; and argument checks.  The server is test/serve.sh's, on a port of its own;
+;; the "/tmp" paths here move under this test's scratch root.
+
+;; ── argument checks, outside any request ───────────────────────────
+(try (.ipc.defer "x") (fn [e] (get e 'code))) -- 'type
+(try (.ipc.defer 1.5) (fn [e] (get e 'code))) -- 'type
+(try (.ipc.defer 1 2) (fn [e] (get e 'code))) -- 'rank
+(try (.ipc.reply "x" 1) (fn [e] (get e 'code))) -- 'type
+(try (.ipc.reply.err 1 5) (fn [e] (get e 'code))) -- 'type
+(try (.ipc.reply.err "x" "m") (fn [e] (get e 'code))) -- 'type
+(.ipc.deferred) -- 0
+
+(.sys.exec "rm -rf /tmp/rftest_dfx_srv /tmp/rftest_dfx && mkdir -p /tmp/rftest_dfx")
+(.sys.exec "test/serve.sh /tmp/rftest_dfx_srv") -- 0
+(set dfx_h (.ipc.open (format "127.0.0.1:%" (trim (read "/tmp/rftest_dfx_srv/port")))))
+
+;; The hook: "slow" defers for 20 s, keeping its token in dfx_tok and its
+;; server-side handle in dfx_hs; "self" defers and answers at once, from
+;; inside the hook; "big" defers for 20 s, keeping its token in dfx_big;
+;; "fast" defers for 300 ms; anything else is evaluated as usual.  The close
+;; hook counts the connections that close.
+(.ipc.send dfx_h "(set dfx_closes 0)")
+(.ipc.send dfx_h "(set .ipc.on.close (fn [h] (set dfx_closes (+ dfx_closes 1))))")
+(.ipc.send dfx_h "(set .ipc.on.sync (fn [m] (if (== m \"slow\") (do (set dfx_tok (.ipc.defer 20000)) (set dfx_hs (.ipc.handle)) 0) (if (== m \"self\") (.ipc.reply (.ipc.defer 5000) 5) (if (== m \"big\") (do (set dfx_big (.ipc.defer 20000)) 0) (if (== m \"fast\") (do (.ipc.defer 300) 0) (eval (parse m))))))))")
+
+;; The clients: one sends $DFX_MSG and writes its outcome to $DFX_OUT (a
+;; limit error reads as `limit`, any other error as its code), the other
+;; sends "big" and writes the sum of the reply.
+(write "/tmp/rftest_dfx/client.rfl" "(set addr (format \"127.0.0.1:%\" (trim (read \"/tmp/rftest_dfx_srv/port\")))) (set h (.ipc.open addr)) (write (.os.getenv \"DFX_OUT\") (format \"%\" (try (.ipc.send h (.os.getenv \"DFX_MSG\")) (fn [e] (if (== (get e 'code) 'limit) 'limit (get e 'code))))))")
+(write "/tmp/rftest_dfx/client_big.rfl" "(set addr (format \"127.0.0.1:%\" (trim (read \"/tmp/rftest_dfx_srv/port\")))) (set h (.ipc.open addr)) (write (.os.getenv \"DFX_OUT\") (format \"%\" (sum (.ipc.send h \"big\"))))")
+
+(set dfx_until (fn [n] (do (set dfx_i 0) (while (and (!= (.ipc.send dfx_h "(.ipc.deferred)") n) (< dfx_i 200)) (do (.sys.exec "sleep 0.05") (set dfx_i (+ dfx_i 1)))) (.ipc.send dfx_h "(.ipc.deferred)"))))
+(set dfx_file (fn [p] (.sys.exec (format "for i in $(seq 100); do [ -s % ] && exit 0; sleep 0.05; done; exit 1" p))))
+
+;; ── a clean disconnect while the request waits: noticed when the reply
+;; goes out, not before (no FIN-only detection while deferred).  The reply
+;; goes nowhere, the close hook fires once, and the deferral ends.
+(.sys.exec "DFX_MSG=slow DFX_OUT=/tmp/rftest_dfx/o1 ./rayforce -f /tmp/rftest_dfx/client.rfl >/dev/null 2>&1 & echo $! > /tmp/rftest_dfx/pid1")
+(dfx_until 1) -- 1
+(.ipc.send dfx_h "dfx_closes") -- 0
+(.sys.exec "kill -9 $(cat /tmp/rftest_dfx/pid1) 2>/dev/null; true")
+(.sys.exec "sleep 0.5") -- 0
+(.ipc.send dfx_h "dfx_closes") -- 0
+(.ipc.send dfx_h "(.ipc.reply dfx_tok 7)") -- true
+(dfx_until 0) -- 0
+(set dfx_wait_closes (fn [n] (do (set dfx_j 0) (while (and (!= (.ipc.send dfx_h "dfx_closes") n) (< dfx_j 200)) (do (.sys.exec "sleep 0.05") (set dfx_j (+ dfx_j 1)))) (.ipc.send dfx_h "dfx_closes"))))
+(dfx_wait_closes 1) -- 1
+
+;; ── the server closes that connection from another: nothing is sent ─
+(.sys.exec "DFX_MSG=slow DFX_OUT=/tmp/rftest_dfx/o2 ./rayforce -f /tmp/rftest_dfx/client.rfl >/dev/null 2>&1 & echo $! > /tmp/rftest_dfx/pid2")
+(dfx_until 1) -- 1
+(.ipc.send dfx_h "(.ipc.close dfx_hs)")
+(dfx_until 0) -- 0
+(try (.ipc.send dfx_h "(.ipc.reply dfx_tok 1)") (fn [e] (get e 'code))) -- 'domain
+;; the client's request was answered with an error, not with 1 or 0
+(.sys.exec "for i in $(seq 100); do [ -s /tmp/rftest_dfx/o2 ] && exit 0; sleep 0.05; done; exit 1") -- 0
+(read "/tmp/rftest_dfx/o2") -- "io"
+
+;; ── a reply sent from inside the hook that deferred it ──────────────
+(.ipc.send dfx_h "self") -- 5
+(.ipc.deferred) -- 0
+(.ipc.send dfx_h "(+ 1 2)") -- 3
+(.ipc.send dfx_h "(.ipc.deferred)") -- 0
+
+;; ── a large reply: it goes out compressed, and arrives whole ────────
+(.sys.exec "DFX_OUT=/tmp/rftest_dfx/o3 ./rayforce -f /tmp/rftest_dfx/client_big.rfl >/dev/null 2>&1 & echo $! > /tmp/rftest_dfx/pid3")
+(dfx_until 1) -- 1
+(.ipc.send dfx_h "(.ipc.reply dfx_big (til 200000))") -- true
+(dfx_file "/tmp/rftest_dfx/o3") -- 0
+(read "/tmp/rftest_dfx/o3") -- "19999900000"
+(dfx_until 0) -- 0
+
+;; ── two deferrals: one times out, the other is still outstanding ────
+(.sys.exec "DFX_MSG=slow DFX_OUT=/tmp/rftest_dfx/o4 ./rayforce -f /tmp/rftest_dfx/client.rfl >/dev/null 2>&1 & echo $! > /tmp/rftest_dfx/pid4")
+(dfx_until 1) -- 1
+(.sys.exec "DFX_MSG=fast DFX_OUT=/tmp/rftest_dfx/o5 ./rayforce -f /tmp/rftest_dfx/client.rfl >/dev/null 2>&1 & echo $! > /tmp/rftest_dfx/pid5")
+(dfx_file "/tmp/rftest_dfx/o5") -- 0
+(read "/tmp/rftest_dfx/o5") -- "limit"
+(.ipc.send dfx_h "(.ipc.deferred)") -- 1
+(.ipc.send dfx_h "(.ipc.reply dfx_tok 9)") -- true
+(dfx_file "/tmp/rftest_dfx/o4") -- 0
+(read "/tmp/rftest_dfx/o4") -- "9"
+(dfx_until 0) -- 0
+
+;; ── the hook of the cases below: "mid" defers for 1 s, "selfraise"
+;; answers from inside the hook and then raises ────────────────────
+(.ipc.send dfx_h "(set .ipc.on.sync (fn [m] (if (== m \"mid\") (do (.ipc.defer 1000) 0) (if (== m \"selfraise\") (do (.ipc.reply (.ipc.defer 5000) 5) (raise \"late\")) (if (== m \"slow\") (do (set dfx_tok (.ipc.defer 20000)) 0) (if (== m \"big\") (do (set dfx_big (.ipc.defer 20000)) 0) (eval (parse m))))))))")
+
+;; ── a clean disconnect is bounded by the deadline: the request is ended
+;; at 1 s with nothing it can deliver, its timer goes with it, the close
+;; hook fires once, and the server goes on (a timer left behind would fire
+;; on freed memory)
+(set dfx_cm (.ipc.send dfx_h "dfx_closes"))
+(.sys.exec "DFX_MSG=mid DFX_OUT=/tmp/rftest_dfx/o6 ./rayforce -f /tmp/rftest_dfx/client.rfl >/dev/null 2>&1 & echo $! > /tmp/rftest_dfx/pid6")
+(dfx_until 1) -- 1
+(.sys.exec "kill -9 $(cat /tmp/rftest_dfx/pid6) 2>/dev/null; true")
+(dfx_until 0) -- 0
+(== (dfx_wait_closes (+ dfx_cm 1)) (+ dfx_cm 1)) -- true
+(.sys.exec "sleep 1.3") -- 0
+(.ipc.send dfx_h "(+ 1 2)") -- 3
+(.ipc.send dfx_h "(.ipc.deferred)") -- 0
+(== (.ipc.send dfx_h "dfx_closes") (+ dfx_cm 1)) -- true
+
+;; ── a reply sent from the hook; the raise after it does not replace it
+(.ipc.send dfx_h "selfraise") -- 5
+(.ipc.send dfx_h "(.ipc.deferred)") -- 0
+;; the error the reply did not carry is logged, not dropped
+(.sys.exec "for i in $(seq 100); do grep -q 'raised after its deferred reply' /tmp/rftest_dfx_srv/server.log && exit 0; sleep 0.05; done; exit 1") -- 0
+(.ipc.send dfx_h "(+ 1 2)") -- 3
+
+;; ── the same with the verbose flag: the request's result is then the
+;; [captured, result] list, not the error, and the error is logged all the
+;; same (one line more).  A hook that defers and then raises without having
+;; answered sends that error as the reply and logs nothing, verbose or not.
+;; The client is perl: it sends $msg with flags $flags (4: verbose) and
+;; prints "<checksum> <length> <1 when 'own' is in the reply, else 0>".
+(.ipc.send dfx_h "(set .ipc.on.sync (fn [m] (if (== m \"selfraise\") (do (.ipc.reply (.ipc.defer 5000) 5) (raise \"late\")) (if (== m \"deferraise\") (do (.ipc.defer 5000) (raise \"own\")) (if (== m \"mid\") (do (.ipc.defer 1000) 0) (if (== m \"wait\") (do (.ipc.defer dfx_wms) 0) (if (== m \"slow\") (do (set dfx_tok (.ipc.defer 20000)) 0) (if (== m \"big\") (do (set dfx_big (.ipc.defer 20000)) 0) (eval (parse m))))))))))")
+(write "/tmp/rftest_dfx/vb.pl" "use IO::Socket::INET; use IO::Select; my ($port, $msg, $flags) = @ARGV; my $c = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp') or die 'connect'; binmode $c; syswrite($c, pack('C2', 4, 48)); my $r = ''; while (length($r) < 2) { my $n = sysread($c, my $b, 2 - length($r)); die 'no handshake' unless $n; $r .= $b; } my $payload = pack('C2', 243, 0) . pack('Q<', length($msg)) . $msg; syswrite($c, pack('C4', 250, 222, 250, 206) . pack('C4', 4, $flags, 0, 1) . pack('Q<', length($payload)) . $payload); $c->shutdown(1); my $got = ''; my $sel = IO::Select->new($c); my $t0 = time; while (time - $t0 < 10) { next unless $sel->can_read(0.5); my $n = sysread($c, my $b, 65536); last unless $n; $got .= $b; } print unpack('%32C*', $got), ' ', length($got), ' ', (index($got, 'own') >= 0 ? 1 : 0);")
+(set dfx_vport (trim (read "/tmp/rftest_dfx_srv/port")))
+(set dfx_logn (fn [] (do (.sys.exec "grep -c 'raised after its deferred reply' /tmp/rftest_dfx_srv/server.log > /tmp/rftest_dfx/logn; true") (as 'i64 (trim (read "/tmp/rftest_dfx/logn"))))))
+(set dfx_n0 (dfx_logn))
+(> dfx_n0 0) -- true
+;; verbose, answered inside the hook, then raised: a reply, and one log line
+(.sys.exec (format "perl /tmp/rftest_dfx/vb.pl % selfraise 4 > /tmp/rftest_dfx/vb1" dfx_vport))
+(dfx_file "/tmp/rftest_dfx/vb1") -- 0
+(> (as 'i64 (first (split (read "/tmp/rftest_dfx/vb1") " "))) 0) -- true
+(.sys.exec (format "for i in $(seq 100); do [ $(grep -c 'raised after its deferred reply' /tmp/rftest_dfx_srv/server.log) -gt % ] && exit 0; sleep 0.05; done; exit 1" dfx_n0)) -- 0
+(== (dfx_logn) (+ dfx_n0 1)) -- true
+(.ipc.send dfx_h "(.ipc.deferred)") -- 0
+;; deferred, then raised, not answered: the error is the reply (verbose and
+;; not), the deferral ends, and nothing more is logged
+(.sys.exec (format "perl /tmp/rftest_dfx/vb.pl % deferraise 4 > /tmp/rftest_dfx/vb2" dfx_vport))
+(.sys.exec (format "perl /tmp/rftest_dfx/vb.pl % deferraise 0 > /tmp/rftest_dfx/vb3" dfx_vport))
+(dfx_file "/tmp/rftest_dfx/vb2") -- 0
+(dfx_file "/tmp/rftest_dfx/vb3") -- 0
+(last (split (read "/tmp/rftest_dfx/vb2") " ")) -- "1"
+(last (split (read "/tmp/rftest_dfx/vb3") " ")) -- "1"
+(.ipc.send dfx_h "(.ipc.deferred)") -- 0
+(.sys.exec "sleep 0.3") -- 0
+(== (dfx_logn) (+ dfx_n0 1)) -- true
+(.ipc.send dfx_h "(+ 1 2)") -- 3
+
+;; ── a client that half-closes (SHUT_WR) after its request: a deferred
+;; reply still reaches it, as a synchronous reply does, and the connection
+;; closes once after it.  "rst" resets the connection instead, once the
+;; test says the request waits: that ends the deferral at once.  The client
+;; is perl (IO::Socket): it builds the frame for a message, the same bytes a
+;; rayforce client sends.  Output: the checksum and length of what it read.
+(write "/tmp/rftest_dfx/half.pl" "use IO::Socket::INET; use IO::Select; use Socket; my ($port, $msg, $mode, $gate) = @ARGV; my $c = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp') or die 'connect'; binmode $c; syswrite($c, pack('C2', 4, 48)); my $r = ''; while (length($r) < 2) { my $n = sysread($c, my $b, 2 - length($r)); die 'no handshake' unless $n; $r .= $b; } my $payload = pack('C2', 243, 0) . pack('Q<', length($msg)) . $msg; syswrite($c, pack('C4', 250, 222, 250, 206) . pack('C4', 4, 0, 0, 1) . pack('Q<', length($payload)) . $payload); if ($mode eq 'rst') { for (1 .. 400) { last if -e $gate; select(undef, undef, undef, 0.05); } setsockopt($c, SOL_SOCKET, SO_LINGER, pack('ii', 1, 0)); close $c; exit 0; } $c->shutdown(1); my $got = ''; my $sel = IO::Select->new($c); my $t0 = time; while (time - $t0 < 10) { next unless $sel->can_read(0.5); my $n = sysread($c, my $b, 65536); last unless $n; $got .= $b; } print unpack('%32C*', $got), ' ', length($got);")
+(set dfx_port (trim (read "/tmp/rftest_dfx_srv/port")))
+;; the synchronous baselines: a small and a large reply, half-closed
+(.sys.exec (format "perl /tmp/rftest_dfx/half.pl % '(+ 1 2)' half /tmp/rftest_dfx/none > /tmp/rftest_dfx/hs1" dfx_port))
+(.sys.exec (format "perl /tmp/rftest_dfx/half.pl % '(til 200000)' half /tmp/rftest_dfx/none > /tmp/rftest_dfx/hs2" dfx_port))
+(.sys.exec "test -s /tmp/rftest_dfx/hs1 && test -s /tmp/rftest_dfx/hs2") -- 0
+;; a small deferred reply, half-closed: the same bytes as the sync one
+(set dfx_c0 (.ipc.send dfx_h "dfx_closes"))
+(.sys.exec (format "perl /tmp/rftest_dfx/half.pl % slow half /tmp/rftest_dfx/none > /tmp/rftest_dfx/hd1 &" dfx_port))
+(dfx_until 1) -- 1
+(.ipc.send dfx_h "(.ipc.reply dfx_tok 3)") -- true
+(dfx_file "/tmp/rftest_dfx/hd1") -- 0
+(== (read "/tmp/rftest_dfx/hd1") (read "/tmp/rftest_dfx/hs1")) -- true
+(== (dfx_wait_closes (+ dfx_c0 1)) (+ dfx_c0 1)) -- true
+(dfx_until 0) -- 0
+;; a large deferred reply, half-closed: whole, and the same bytes as sync
+(.sys.exec (format "perl /tmp/rftest_dfx/half.pl % big half /tmp/rftest_dfx/none > /tmp/rftest_dfx/hd2 &" dfx_port))
+(dfx_until 1) -- 1
+(.ipc.send dfx_h "(.ipc.reply dfx_big (til 200000))") -- true
+(dfx_file "/tmp/rftest_dfx/hd2") -- 0
+(== (read "/tmp/rftest_dfx/hd2") (read "/tmp/rftest_dfx/hs2")) -- true
+(dfx_until 0) -- 0
+;; a reset while the request waits (it comes after the request, once the
+;; read filter of a kqueue server is disabled): the deferral ends and the
+;; close hook fires once.  One run per platform; "wait" defers for dfx_wms
+;; ms.  On Linux (epoll) the reset ends it at once: a 20 s deferral is gone
+;; well inside the 10 s dfx_until waits, which only the reset can do.
+;; kqueue sees that reset only at the deadline, so elsewhere the deferral is
+;; 3 s: still outstanding once the reset is released (the reset lands while
+;; it waits, not after a deadline it already passed) and gone by that
+;; deadline.
+(set dfx_linux (== 0 (.sys.exec "test \"$(uname -s)\" = Linux")))
+(.ipc.send dfx_h (format "(set dfx_wms %)" (if dfx_linux 20000 3000)))
+(set dfx_c0 (.ipc.send dfx_h "dfx_closes"))
+(.sys.exec "rm -f /tmp/rftest_dfx/rstgo")
+(.sys.exec (format "perl /tmp/rftest_dfx/half.pl % wait rst /tmp/rftest_dfx/rstgo > /dev/null 2>&1 &" dfx_port))
+(dfx_until 1) -- 1
+;; before the reset: the request waits on an open connection
+(== (.ipc.send dfx_h "dfx_closes") dfx_c0) -- true
+(.sys.exec "touch /tmp/rftest_dfx/rstgo") -- 0
+(if dfx_linux true (== (.ipc.send dfx_h "(.ipc.deferred)") 1)) -- true
+(dfx_until 0) -- 0
+(== (dfx_wait_closes (+ dfx_c0 1)) (+ dfx_c0 1)) -- true
+;; no busy loop while a half-closed request waits: under 1 s of server CPU
+;; in 1.5 s (on Linux; elsewhere /proc is absent and the check is skipped)
+(.sys.exec (format "perl /tmp/rftest_dfx/half.pl % slow half /tmp/rftest_dfx/none > /tmp/rftest_dfx/hb1 &" dfx_port))
+(dfx_until 1) -- 1
+(.sys.exec "P=$(cat /tmp/rftest_dfx_srv/pid); a=$(awk '{print $14+$15}' /proc/$P/stat 2>/dev/null || echo 0); sleep 1.5; b=$(awk '{print $14+$15}' /proc/$P/stat 2>/dev/null || echo 0); [ $((b-a)) -lt 100 ]") -- 0
+(.ipc.send dfx_h "(.ipc.reply dfx_tok 3)") -- true
+(dfx_file "/tmp/rftest_dfx/hb1") -- 0
+(== (read "/tmp/rftest_dfx/hb1") (read "/tmp/rftest_dfx/hs1")) -- true
+
+;; ── a cancel the client sent while its request waited: the reply is the
+;; cancel error, and the client's next request is not cancelled.  Without
+;; the byte the reply is the one sent.  The client is a raw socket (perl),
+;; since a rayforce client cannot send its cancel while it waits.  It sends
+;; the cancel byte only once the test has seen the request deferred and
+;; created the gate file (it gives up after 20 s without one), so the byte
+;; cannot reach the server before the request it cancels is deferred.
+(write "/tmp/rftest_dfx/cancel.pl" "use IO::Socket::INET; use IO::Select; use Socket; my ($port, $hex, $oob, $sent, $gate) = @ARGV; my $all = pack('H*', $hex); my $hs = substr($all, 0, 2); my $frames = substr($all, 2); my $c = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp') or die 'connect'; binmode $c; syswrite($c, $hs); my $r = ''; while (length($r) < 2) { my $n = sysread($c, my $b, 2 - length($r)); die 'no handshake' unless $n; $r .= $b; } syswrite($c, $frames); if ($oob eq 'oob') { my $open = 0; for (1 .. 400) { if (-e $gate) { $open = 1; last; } select(undef, undef, undef, 0.05); } die 'no gate' unless $open; send($c, 'x', MSG_OOB) or die 'oob'; } open my $sf, '>', $sent or die; print $sf 'sent'; close $sf; sub reply { my $got = ''; my $sel = IO::Select->new($c); my $t0 = time; while (time - $t0 < 6) { next unless $sel->can_read(0.5); my $n = sysread($c, my $b, 65536); last unless $n; $got .= $b; last if length($got) > 0; } return length($got) ? (index($got, 'cancel') >= 0 ? 'cancel' : 'value') : 'none'; } my $first = reply(); my $plus = substr(pack('H*', '0430fadeface040000011100000000000000f3000700000000000000282b2031203229'), 2); syswrite($c, $plus); my $second = reply(); print \"$first $second\";")
+(.sys.exec (format "perl /tmp/rftest_dfx/cancel.pl % 0430fadeface040000010e00000000000000f3000400000000000000736c6f77 oob /tmp/rftest_dfx/cc1sent /tmp/rftest_dfx/cc1gate > /tmp/rftest_dfx/cc1 &" dfx_port))
+(dfx_until 1) -- 1
+(.sys.exec "test -e /tmp/rftest_dfx/cc1sent") -- 1
+(.sys.exec "touch /tmp/rftest_dfx/cc1gate") -- 0
+(dfx_file "/tmp/rftest_dfx/cc1sent") -- 0
+(.ipc.send dfx_h "(.ipc.reply dfx_tok 42)") -- true
+(dfx_file "/tmp/rftest_dfx/cc1") -- 0
+(read "/tmp/rftest_dfx/cc1") -- "cancel value"
+(dfx_until 0) -- 0
+(.sys.exec (format "perl /tmp/rftest_dfx/cancel.pl % 0430fadeface040000010e00000000000000f3000400000000000000736c6f77 none /tmp/rftest_dfx/cc2sent > /tmp/rftest_dfx/cc2 &" dfx_port))
+(dfx_until 1) -- 1
+(dfx_file "/tmp/rftest_dfx/cc2sent") -- 0
+(.ipc.send dfx_h "(.ipc.reply dfx_tok 42)") -- true
+(dfx_file "/tmp/rftest_dfx/cc2") -- 0
+(read "/tmp/rftest_dfx/cc2") -- "value value"
+(dfx_until 0) -- 0
+
+(.ipc.close dfx_h)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_dfx_srv") -- 0
+
+;; ── --query-mem and a hook that defers: the request is refused with the
+;; limit when it went past it, even if the hook caught the limit error and
+;; returned a value.  The limit is then the reply, once and at once: the
+;; deferral ends, no deadline error follows it, and the connection's next
+;; request is served.  A server of its own, limited to 256 KiB; "qlim"
+;; takes about 1 MiB.  The deadlines are short, so a request left deferred
+;; answers with the deadline error rather than hang the test.
+(.sys.exec "rm -rf /tmp/rftest_dfq_srv")
+(.sys.exec "test/serve.sh /tmp/rftest_dfq_srv --query-mem 256K") -- 0
+(set dfq_addr (format "127.0.0.1:%" (trim (read "/tmp/rftest_dfq_srv/port"))))
+(set dfq_h (.ipc.open dfq_addr))
+(.ipc.send dfq_h "(set .ipc.on.sync (fn [m] (if (== m \"qlim\") (do (.ipc.defer 1000) (try (set dfq_v (til 100000)) (fn [e] 0)) 1) (if (== m \"qok\") (do (.ipc.defer 300) (set dfq_w (til 10)) 1) (if (== m \"qself\") (do (.ipc.reply (.ipc.defer 5000) 5) (try (set dfq_v (til 100000)) (fn [e] 0)) 1) (eval (parse m)))))))")
+(set dfq_c (.ipc.open dfq_addr))
+(set dfq_msg (fn [x] (try (.ipc.send dfq_c x) (fn [e] (format "% %" (get e 'code) (get e 'msg))))))
+;; the baseline: a request past the limit, no deferral
+(like (dfq_msg "(count (til 100000))") "limit query memory * exceeds --query-mem 262144") -- true
+;; deferred, then past the limit with the error caught: the limit at once
+(like (dfq_msg "qlim") "limit query memory * exceeds --query-mem 262144") -- true
+(.ipc.send dfq_h "(.ipc.deferred)") -- 0
+(dfq_msg "(+ 1 2)") -- 3
+;; past the 1 s deadline: no second reply was left to arrive
+(.sys.exec "sleep 1.3") -- 0
+(dfq_msg "(+ 2 3)") -- 5
+(.ipc.send dfq_h "(.ipc.deferred)") -- 0
+;; under the limit, a deferring hook that returns a value still defers:
+;; nothing answers it, so its deadline does
+(like (dfq_msg "qok") "limit deferred sync reply not sent in time*") -- true
+(dfq_msg "(+ 1 2)") -- 3
+;; answered inside the hook, then past the limit: the reply stands, the
+;; limit has no reply to carry it and is logged
+(dfq_msg "qself") -- 5
+(.ipc.send dfq_h "(.ipc.deferred)") -- 0
+(.sys.exec "for i in $(seq 100); do grep -q 'raised after its deferred reply' /tmp/rftest_dfq_srv/server.log && exit 0; sleep 0.05; done; exit 1") -- 0
+(dfq_msg "(+ 1 2)") -- 3
+(.ipc.close dfq_c)
+(.ipc.close dfq_h)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_dfq_srv") -- 0
+
+;; ── --query-time and a hook that defers: as with --query-mem, a request
+;; whose hook ran past the deadline is refused with the time limit, even if
+;; the hook caught the cancel and returned a value.  The limit is the reply,
+;; once and before the deferral's own deadline: the deferral ends, no
+;; deadline error follows it, and the connection's next request is served.
+;; The time a request waits deferred, after its hook returned, is not hook
+;; time: a deferral longer than --query-time ends with its own deadline
+;; error, not the limit.  A server of its own, limited to 200 ms; "tlim"
+;; and "tself" loop until the deadline stops them.
+(.sys.exec "rm -rf /tmp/rftest_dft_srv")
+(.sys.exec "test/serve.sh /tmp/rftest_dft_srv --query-time 200") -- 0
+(set dft_addr (format "127.0.0.1:%" (trim (read "/tmp/rftest_dft_srv/port"))))
+(set dft_h (.ipc.open dft_addr))
+(.ipc.send dft_h "(set dft_spin (fn [] (try (do (set dft_i 0) (while 1 (set dft_i (+ dft_i 1)))) (fn [e] 0))))")
+(.ipc.send dft_h "(set .ipc.on.sync (fn [m] (if (== m \"tlim\") (do (.ipc.defer 3000) (dft_spin) 1) (if (== m \"tok\") (do (.ipc.defer 400) 1) (if (== m \"tself\") (do (.ipc.reply (.ipc.defer 5000) 5) (dft_spin) 1) (eval (parse m)))))))")
+(set dft_c (.ipc.open dft_addr))
+(set dft_msg (fn [x] (try (.ipc.send dft_c x) (fn [e] (format "% %" (get e 'code) (get e 'msg))))))
+;; the baseline: a request past the deadline, no deferral
+(like (dft_msg "(do (set dft_i 0) (while 1 (set dft_i (+ dft_i 1))))") "limit query time * ms exceeds --query-time 200 ms") -- true
+;; deferred for 3 s, then past the deadline with the cancel caught: the
+;; limit, well before the deferral's deadline, and not the deferral's error
+(set dft_ms (timeit (set dft_r (dft_msg "tlim"))))
+(like dft_r "limit query time * ms exceeds --query-time 200 ms") -- true
+(like dft_r "*deferred sync reply*") -- false
+(> dft_ms 150) -- true
+(< dft_ms 2000) -- true
+(.ipc.send dft_h "(.ipc.deferred)") -- 0
+(dft_msg "(+ 1 2)") -- 3
+;; past the 3 s deferral deadline: no second reply was left to arrive
+(.sys.exec "sleep 3.2") -- 0
+(dft_msg "(+ 2 3)") -- 5
+(.ipc.send dft_h "(.ipc.deferred)") -- 0
+;; a deferral of 400 ms, longer than the 200 ms limit, whose hook returned
+;; at once: its own deadline answers it, not --query-time
+(set dft_r (dft_msg "tok"))
+(like dft_r "limit deferred sync reply not sent in time*") -- true
+(like dft_r "*--query-time*") -- false
+(.ipc.send dft_h "(.ipc.deferred)") -- 0
+(dft_msg "(+ 1 2)") -- 3
+;; answered inside the hook, then past the deadline: the reply stands, the
+;; limit has no reply to carry it and is logged
+(dft_msg "tself") -- 5
+(.ipc.send dft_h "(.ipc.deferred)") -- 0
+(.sys.exec "for i in $(seq 100); do grep -q 'raised after its deferred reply' /tmp/rftest_dft_srv/server.log && exit 0; sleep 0.05; done; exit 1") -- 0
+(dft_msg "(+ 1 2)") -- 3
+(.ipc.close dft_c)
+(.ipc.close dft_h)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_dft_srv") -- 0
