@@ -64,6 +64,7 @@ typedef struct ray_enccol_s {
     uint64_t        size;
     ray_enc_hdr_t   hdr;            /* the header's copy */
     int64_t         n_chunks;
+    _Atomic(int8_t)  parted_nulls;  /* parted: a segment holds a null (enc_parted_nulls) */
     _Atomic(int64_t) null_count;    /* sum of the directory null counts, -1 until summed
                                      * (ray_enccol_null_count) */
     struct ray_sym_domain_s* dom;   /* SYM: the domain ids resolve over (retained unless runtime) */

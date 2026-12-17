@@ -352,7 +352,8 @@ static ray_t* enc_parse_side_table(ray_enccol_t* e) {
 
 /* The headers, the chunk count and the side table.  Only the header
  * version selects a reader; the values are taken as written (files
- * rayforce wrote are trusted: a damaged one is for the offline check).
+ * rayforce wrote are trusted: a damaged one is for the offline check), but
+ * for the file's size against the end its header records.
  * The chunk directory is not read here: a query reads the entries of the
  * chunks it reads, and the null total is summed on first use
  * (ray_enccol_null_count). */
@@ -367,6 +368,11 @@ static ray_t* enc_parse_load(ray_enccol_t* e, uint32_t* saved_sym) {
     memcpy(eh, b + RAY_ENC_HDR_OFF, sizeof *eh);
     if (eh->header_version != RAY_ENC_HDR_VERSION)
         return ray_error("version", "column %s: generation-2 header version %u", EPATH(e->path), eh->header_version);
+    /* the one size check, free (the header is read): a file cut short would
+     * map zeros over its last sections (index, side data) */
+    if (eh->end_off != e->size)
+        ENC_CORRUPT("column %s: end offset %llu, file is %llu bytes (truncated?)", EPATH(e->path),
+                    (unsigned long long)eh->end_off, (unsigned long long)e->size);
     if (h.len < 0) ENC_CORRUPT("column %s: negative length %lld", EPATH(e->path), (long long)h.len);
     e->n_chunks = ray_enc_nchunks(h.len);
     atomic_store_explicit(&e->null_count, -1, memory_order_relaxed);
@@ -2739,20 +2745,7 @@ ray_t* ray_enccol_parted_new(ray_t* wrapper) {
     e->kind = RAY_ENCCOL_PARTED;
     e->type = (int8_t)RAY_PARTED_BASETYPE(wrapper->type);
     e->len = ray_parted_nrows(wrapper);
-    ray_t** segs = (ray_t**)ray_data(wrapper);
-    for (int64_t i = 0; i < wrapper->len; i++) {
-        if (!segs[i]) continue;
-        ray_col_meta_t m;
-        if (!ray_col_meta_of(segs[i], &m)) continue;
-        /* an encoded segment: its directory's null count (in-band text nulls
-         * included); a plain one: the exact check, which scans a SYM/STR
-         * payload (text nulls set no flag) */
-        bool nulls = ray_col_meta_nulls(&m) >= 0 ? ray_col_meta_nulls(&m) > 0
-                   : !m.enc && (m.type == RAY_SYM || m.type == RAY_STR) ? ray_vec_has_nulls(segs[i])
-                   : (m.attrs & RAY_ATTR_HAS_NULLS) != 0;
-        if (nulls) e->attrs |= RAY_ATTR_HAS_NULLS;      /* OR across every segment; width and
-                                                         * SORTED are per-segment properties */
-    }
+    /* whether a segment holds a null: on first ask (enc_parted_nulls) */
     /* Distinct from every segment's path: a segment-scoped failure (or test
      * hook) never matches the wrapper itself. */
     snprintf(e->path, sizeof e->path, "(parted)");
@@ -2954,6 +2947,29 @@ void ray_enccol_adopt_domain(ray_t* out, ray_t* encv) {
     if (e->dom_owned) ray_sym_domain_retain(e->dom);
 }
 
+/* Whether any segment of parted `e` holds a null, worked out on the first
+ * ask and kept (0 unknown, 1 none, 2 some): an encoded segment by its
+ * directory's null count (in-band text nulls included), a plain one by the
+ * exact check, which scans a SYM/STR payload (text nulls set no flag).
+ * Two threads asking at once work out the same answer. */
+static bool enc_parted_nulls(ray_enccol_t* e) {
+    int8_t s = atomic_load_explicit(&e->parted_nulls, memory_order_acquire);
+    if (s) return s == 2;
+    bool any = false;
+    ray_t** segs = e->wrapper ? (ray_t**)ray_data(e->wrapper) : NULL;
+    for (int64_t i = 0; segs && !any && i < e->wrapper->len; i++) {
+        if (!segs[i]) continue;
+        ray_col_meta_t m;
+        if (!ray_col_meta_of(segs[i], &m)) continue;
+        int64_t nc = ray_col_meta_nulls(&m);
+        any = nc >= 0 ? nc > 0
+            : !m.enc && (m.type == RAY_SYM || m.type == RAY_STR) ? ray_vec_has_nulls(segs[i])
+            : (m.attrs & RAY_ATTR_HAS_NULLS) != 0;
+    }
+    atomic_store_explicit(&e->parted_nulls, (int8_t)(any ? 2 : 1), memory_order_release);
+    return any;
+}
+
 void ray_enccol_meta(ray_t* encv, ray_col_meta_t* m) {
     ray_enccol_t* e = ray_enccol_of(encv);
     memset(m, 0, sizeof *m);
@@ -2961,7 +2977,7 @@ void ray_enccol_meta(ray_t* encv, ray_col_meta_t* m) {
     m->len = e->len;
     if (e->kind == RAY_ENCCOL_PARTED) {
         m->type = (int8_t)(RAY_PARTED_BASE + e->type);
-        m->attrs = e->attrs;
+        m->attrs = (uint8_t)(e->attrs | (enc_parted_nulls(e) ? RAY_ATTR_HAS_NULLS : 0));
         m->n_segs = e->wrapper ? e->wrapper->len : 0;
         m->null_count = -1;
         return;
