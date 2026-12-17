@@ -1233,9 +1233,10 @@ static void strlen_sym_task(void* vctx, uint32_t worker_id, int64_t lo, int64_t 
     const void* base = ray_data(input);
     bool any_null = false;
     for (int64_t i = lo; i < hi; i++) {
-        if (ray_vec_is_null(input, i)) { c->dst[i] = NULL_I64; any_null = true; continue; }
+        /* a SYM cell is null when its id is 0 (ray_vec_is_null) */
         int64_t sid = ray_read_sym(base, i, input->type, input->attrs);
-        if (c->raw_ok && sid >= 0 && sid < c->raw.count) {
+        if (sid == 0) { c->dst[i] = NULL_I64; any_null = true; continue; }
+        if (c->raw_ok && sid > 0 && sid < c->raw.count) {
             int64_t sl = ray_sym_domain_raw_len(&c->raw, sid);
             c->dst[i] = sl < 0 ? 0 : sl;
         } else {

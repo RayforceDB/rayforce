@@ -15431,6 +15431,75 @@ static bool derived_key_expr_ok(ray_t* e, ray_t* tbl, int64_t col_sym, int64_t* 
     return true;
 }
 
+/* Does `e` read the column `col_sym` only as the operand of `strlen`?
+ * Such a key needs no string of the column: each row's length is read
+ * from the domain's record index, which costs less than coding the rows
+ * by value (a hash probe a row) to evaluate the key once per value. */
+static bool derived_key_len_only(ray_t* e, int64_t col_sym, bool in_strlen) {
+    if (!e) return true;
+    if (e->type == -RAY_SYM) return (e->attrs & ATTR_QUOTED) || e->i64 != col_sym || in_strlen;
+    if (e->type != RAY_LIST) return true;
+    int64_t n = ray_len(e);
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* hs = n >= 1 && el[0]->type == -RAY_SYM ? ray_sym_str(el[0]->i64) : NULL;
+    bool is_strlen = hs && n == 2 && ray_str_len(hs) == 6 && memcmp(ray_str_ptr(hs), "strlen", 6) == 0;
+    for (int64_t i = 1; i < n; i++)
+        if (!derived_key_len_only(el[i], col_sym, is_strlen)) return false;
+    return true;
+}
+
+/* Is `e` the bare length of the column, `(strlen col)`? */
+static bool derived_key_len_bare(ray_t* e, int64_t col_sym) {
+    if (!e || e->type != RAY_LIST || ray_len(e) != 2) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* hs = el[0]->type == -RAY_SYM ? ray_sym_str(el[0]->i64) : NULL;
+    return hs && ray_str_len(hs) == 6 && memcmp(ray_str_ptr(hs), "strlen", 6) == 0 &&
+           el[1]->type == -RAY_SYM && !(el[1]->attrs & ATTR_QUOTED) && el[1]->i64 == col_sym;
+}
+
+/* Whether a SYM or STR vector holds an empty cell (a null length), in
+ * parallel, each task stopping once one is found. */
+typedef struct {
+    const void*      d;
+    int8_t           type;
+    uint8_t          attrs;
+    _Atomic(bool)    found;
+} dk_empty_ctx_t;
+static void dk_empty_fn(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
+    (void)wid;
+    dk_empty_ctx_t* c = (dk_empty_ctx_t*)vctx;
+    for (int64_t b = lo; b < hi; b += 4096) {
+        if (atomic_load_explicit(&c->found, memory_order_relaxed)) return;
+        int64_t e = b + 4096 < hi ? b + 4096 : hi;
+        bool any = false;
+        if (c->type == RAY_STR) {
+            const ray_str_t* el = (const ray_str_t*)c->d;
+            for (int64_t i = b; i < e; i++) any |= el[i].len == 0;
+        } else {
+            for (int64_t i = b; i < e; i++) any |= ray_read_sym(c->d, i, RAY_SYM, c->attrs) == 0;
+        }
+        if (any) { atomic_store_explicit(&c->found, true, memory_order_relaxed); return; }
+    }
+}
+static bool dk_has_empty(ray_t* C) {
+    dk_empty_ctx_t c = { .type = C->type, .attrs = C->attrs };
+    atomic_store_explicit(&c.found, false, memory_order_relaxed);
+    if (C->type == RAY_STR) {
+        const char* pool;
+        const ray_str_t* el;
+        str_resolve(C, &el, &pool);
+        c.d = el;
+    } else {
+        c.d = ray_data(C);
+    }
+    ray_pool_t* pool = ray_pool_get();
+    if (ray_pool_par_dispatch_ok(pool, C->len, RAY_PARALLEL_THRESHOLD))
+        ray_pool_dispatch(pool, dk_empty_fn, &c, C->len);
+    else
+        dk_empty_fn(&c, 0, 0, C->len);
+    return atomic_load_explicit(&c.found, memory_order_relaxed);
+}
+
 /* Name for a computed group key: the last bare (unquoted) symbol of the
  * form, else `key` — the rule the eval-level group path applies. */
 static int64_t derived_key_name(ray_t* by_expr) {
@@ -20822,6 +20891,14 @@ static ray_t* derived_key_over_values_al(ray_t* by_expr, ray_t* tbl, ray_t* col,
     ray_t* C = col ? col : tbl_col_or_null(tbl, ref_syms[0]);
     int64_t n = ray_table_nrows(tbl);
     if (!C || (C->type != RAY_STR && C->type != RAY_SYM) || !ray_is_vec(C) || C->len != n || n < 4096)
+        return NULL;
+    /* A key of the column's lengths alone runs row by row, each length
+     * read from the index: the bare length always, and arithmetic over it
+     * when no cell is empty.  An empty cell's length is null, and
+     * arithmetic over a vector holding nulls takes its slow path over
+     * every row, where once per value it runs over few. */
+    if (derived_key_len_only(by_expr, ref_syms[0], false) &&
+        (derived_key_len_bare(by_expr, ref_syms[0]) || !dk_has_empty(C)))
         return NULL;
     /* An inner select's text projection is of use to its caller only as a
      * text key: one the DAG types other than STR — SYM (every SYM op is
