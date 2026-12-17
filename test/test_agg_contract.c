@@ -1372,13 +1372,14 @@ static test_result_t test_sym_distinct_cancel_at_dispatch(void) {
 
 /* A grouping on integer or SYM keys whose aggregates are all COUNTs, over
  * keys held in runs of equal values, collapses each run into one record
- * (the runs route).  The same query with a SUM beside the counts takes the
+ * (the runs route).  The same query with a float SUM beside the counts takes the
  * radix route: its key and count columns must be the runs route's, in the
  * same order (first-seen for the whole group, count then first row for the
  * top N), over runs of 5 that cross the 1024-row vectors and the tasks,
  * keys seen again in later runs, nulls among the keys, one to three keys
  * (a SYM one, a computed one), each read in place and by range from a
- * compressed file.  Keys without runs keep the radix route.  Under a
+ * compressed file.  Integer sums, means and extrema ride in the runs as
+ * states.  Keys without runs keep the radix route.  Under a
  * where: the runs are those of the selected rows (u < 950000000 keeps
  * rows at random, never splitting a run but shortening it): the counts sum
  * to the selected rows (groups -1 below). */
@@ -1396,9 +1397,9 @@ static test_result_t test_count_runs_route(void) {
         "(set ci (til 1200000))"
         "(set cg (% (div ci 5) 60011))"
         "(set cy (as 'SYMBOL (map (fn [j] (if (== j 4) \"\" (format \"y%\" j))) (til 13))))"
-        "(set CR (table [k h z n s t u] (list (* cg 7919000003) (as 'I32 (* cg 35771))"
+        "(set CR (table [k h z n s t u f] (list (* cg 7919000003) (as 'I32 (* cg 35771))"
         " (* ci 0) (+ (* cg 7919000003) (at [0 0 0 0Nl 0 0 0] (% cg 7))) (at cy (% cg 13))"
-        " (% (div ci 7) 3) (% (* ci 2654435761) 1000000007))))"
+        " (% (div ci 7) 3) (% (* ci 2654435761) 1000000007) (as 'F64 (* ci 0)))))"
         "(.db.splayed.set \"" CRUN_DIR "\" CR {compress: true})"
         "(set CM (.db.splayed.get \"" CRUN_DIR "\"))"));
     TEST_ASSERT_NOT_NULL(r);
@@ -1407,35 +1408,44 @@ static test_result_t test_count_runs_route(void) {
     /* groups: the whole group's count (0: a top N) */
     static const struct { const char* runs; const char* radix; agg_route_t route; int64_t groups; } cases[] = {
         { "(select {from:X by:k c:(count k)})",
-          "(select {from:X by:k c:(count k) zz:(sum z)})", AGG_ROUTE_V2_RUNS, 60011 },
+          "(select {from:X by:k c:(count k) zz:(sum f)})", AGG_ROUTE_V2_RUNS, 60011 },
         { "(select {from:X by:k c:(count k) desc:c take:10})",
-          "(select {from:X by:k c:(count k) zz:(sum z) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
+          "(select {from:X by:k c:(count k) zz:(sum f) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
         { "(select {from:X by:k c:(count k) asc:c take:7})",
-          "(select {from:X by:k c:(count k) zz:(sum z) asc:c take:7})", AGG_ROUTE_V2_RUNS, 0 },
+          "(select {from:X by:k c:(count k) zz:(sum f) asc:c take:7})", AGG_ROUTE_V2_RUNS, 0 },
         { "(select {from:X by:h c:(count h) d:(count z) desc:c take:10})",
-          "(select {from:X by:h c:(count h) d:(count z) zz:(sum z) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
+          "(select {from:X by:h c:(count h) d:(count z) zz:(sum f) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
         { "(select {from:X by:n c:(count n) desc:c take:10})",
-          "(select {from:X by:n c:(count n) zz:(sum z) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
+          "(select {from:X by:n c:(count n) zz:(sum f) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
         { "(select {from:X by:[k s] c:(count k)})",
-          "(select {from:X by:[k s] c:(count k) zz:(sum z)})", AGG_ROUTE_V2_RUNS, 60011 },
+          "(select {from:X by:[k s] c:(count k) zz:(sum f)})", AGG_ROUTE_V2_RUNS, 60011 },
         { "(select {from:X by:[k t] c:(count k)})",
-          "(select {from:X by:[k t] c:(count k) zz:(sum z)})", AGG_ROUTE_V2_RUNS, 180033 },
+          "(select {from:X by:[k t] c:(count k) zz:(sum f)})", AGG_ROUTE_V2_RUNS, 180033 },
         { "(select {from:X by:[t k] c:(count t) desc:c take:10})",
-          "(select {from:X by:[t k] c:(count t) zz:(sum z) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
+          "(select {from:X by:[t k] c:(count t) zz:(sum f) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
         { "(select {from:X by:[s n] c:(count s) desc:c take:10})",
-          "(select {from:X by:[s n] c:(count s) zz:(sum z) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
+          "(select {from:X by:[s n] c:(count s) zz:(sum f) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
         { "(select {from:X by:{h: h s: s m: (div k 3)} c:(count h) asc:c take:6})",
-          "(select {from:X by:{h: h s: s m: (div k 3)} c:(count h) zz:(sum z) asc:c take:6})", AGG_ROUTE_V2_RUNS, 0 },
+          "(select {from:X by:{h: h s: s m: (div k 3)} c:(count h) zz:(sum f) asc:c take:6})", AGG_ROUTE_V2_RUNS, 0 },
         { "(select {from:X by:u c:(count u) desc:c take:10})",
-          "(select {from:X by:u c:(count u) zz:(sum z) desc:c take:10})", AGG_ROUTE_V2_RADIX, 0 },
+          "(select {from:X by:u c:(count u) zz:(sum f) desc:c take:10})", AGG_ROUTE_V2_RADIX, 0 },
         { "(select {from:X by:k c:(count k) where:(< u 950000000)})",
-          "(select {from:X by:k c:(count k) zz:(sum z) where:(< u 950000000)})", AGG_ROUTE_V2_RUNS, -1 },
+          "(select {from:X by:k c:(count k) zz:(sum f) where:(< u 950000000)})", AGG_ROUTE_V2_RUNS, -1 },
         { "(select {from:X by:[k s] c:(count k) where:(< u 950000000)})",
-          "(select {from:X by:[k s] c:(count k) zz:(sum z) where:(< u 950000000)})", AGG_ROUTE_V2_RUNS, -1 },
+          "(select {from:X by:[k s] c:(count k) zz:(sum f) where:(< u 950000000)})", AGG_ROUTE_V2_RUNS, -1 },
         { "(select {from:X by:n c:(count n) where:(< u 950000000) desc:c take:10})",
-          "(select {from:X by:n c:(count n) zz:(sum z) where:(< u 950000000) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
+          "(select {from:X by:n c:(count n) zz:(sum f) where:(< u 950000000) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
         { "(select {from:X by:u c:(count u) where:(< u 950000000) desc:c take:10})",
-          "(select {from:X by:u c:(count u) zz:(sum z) where:(< u 950000000) desc:c take:10})", AGG_ROUTE_V2_RADIX, 0 },
+          "(select {from:X by:u c:(count u) zz:(sum f) where:(< u 950000000) desc:c take:10})", AGG_ROUTE_V2_RADIX, 0 },
+        /* runs carrying states: integer sums, extrema (n's nulls), means */
+        { "(select {from:X by:k c:(count k) hs:(sum h) nx:(max n) nm:(min n)})",
+          "(select {from:X by:k c:(count k) hs:(sum h) nx:(max n) nm:(min n) zz:(sum f)})", AGG_ROUTE_V2_RUNS, 60011 },
+        { "(select {from:X by:[k s] c:(count k) ta:(avg t) tl:(min t) th:(max t)})",
+          "(select {from:X by:[k s] c:(count k) ta:(avg t) tl:(min t) th:(max t) zz:(sum f)})", AGG_ROUTE_V2_RUNS, 60011 },
+        { "(select {from:X by:k c:(count k) ts:(sum t) us:(sum u) where:(< u 950000000)})",
+          "(select {from:X by:k c:(count k) ts:(sum t) us:(sum u) zz:(sum f) where:(< u 950000000)})", AGG_ROUTE_V2_RUNS, -1 },
+        { "(select {from:X by:h c:(count h) hs:(sum h) desc:hs take:10})",
+          "(select {from:X by:h c:(count h) hs:(sum h) zz:(sum f) desc:hs take:10})", AGG_ROUTE_V2_RUNS, 0 },
     };
     int64_t kept = 0;              /* the rows u < 950000000 keeps */
     for (int64_t i = 0; i < 1200000; i++) kept += (i * 2654435761LL) % 1000000007LL < 950000000LL;
@@ -1563,7 +1573,7 @@ static test_result_t test_first_seen_merge_order(void) {
 static test_result_t test_count_runs_cancel_at_dispatch(void) {
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
-    ray_t* r = ray_eval_str("(set CC (table [k] (list (* (% (div (til 1200000) 5) 60011) 7919000003))))"
+    ray_t* r = ray_eval_str("(set CC (table [k f] (list (* (% (div (til 1200000) 5) 60011) 7919000003) (as 'F64 (til 1200000)))))"
                             "(set CS (table [k z] (list (* (div (til 300000) 5) 7919000003) (til 300000))))");
     TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
     /* the top 3 (counts 20 at the first keys), the whole group (60011 keys,
@@ -1571,6 +1581,9 @@ static test_result_t test_count_runs_cancel_at_dispatch(void) {
     static const struct { const char* q; int64_t want; } cases[] = {
         { "(do (set cr (select {from:CC by:k c:(count k) desc:c take:3})) (+ (sum (at cr 'c)) (first (at cr 'k))))", 60 },
         { "(do (set cr (select {from:CC by:k c:(count k)})) (+ (+ (sum (at cr 'c)) (count cr)) (at (at cr 'k) 7)))", 1260011 + 7 * 7919000003LL },
+        { "(do (set cr (select {from:CC by:k c:(count k) s:(sum f) desc:c take:3})) (+ (sum (at cr 'c)) (first (at cr 'k))))", 60 },
+        { "(do (set cr (select {from:CC by:k c:(count k) s:(sum f)})) (+ (+ (sum (at cr 'c)) (count cr)) (at (at cr 'k) 7)))", 1260011 + 7 * 7919000003LL },
+        /* runs carrying states (an integer sum) */
         { "(do (set cr (select {from:CC by:k c:(count k) s:(sum k) desc:c take:3})) (+ (sum (at cr 'c)) (first (at cr 'k))))", 60 },
         { "(do (set cr (select {from:CC by:k c:(count k) s:(sum k)})) (+ (+ (sum (at cr 'c)) (count cr)) (at (at cr 'k) 7)))", 1260011 + 7 * 7919000003LL },
         /* below the parallel order's floor: the first-seen map is filled on
@@ -4016,8 +4029,9 @@ static test_result_t test_tablestack_routes(void) {
         { "(select {from:tsk_ph by:[g p] c:(count v) where:(!= p 'q0)})", 73815, AGG_ROUTE_V2_RADIX, 0, 0, { "g", "p", "c" } },
         /* A key that repeats only in RUNS of consecutive rows (sorted
          * input): a sample of neighbouring rows would see repeats and
-         * admit 200k groups; single scattered rows see none and decline. */
-        { "(select {from:tsk_run by:k s:(sum v) c:(count v)})", 209716, AGG_ROUTE_V2_RADIX, 0, 0, { "k", "s", "c" } },
+         * admit 200k groups; single scattered rows see none and decline
+         * (the runs route then takes the runs). */
+        { "(select {from:tsk_run by:k s:(sum v) c:(count v)})", 209716, AGG_ROUTE_V2_RUNS, 0, 0, { "k", "s", "c" } },
         { "(select {from:tsk_run by:k s:(sum v) c:(count v) where:(< (% v 10) 3)})", 104858, AGG_ROUTE_V2_RADIX, 0, 0, { "k", "s", "c" } },
         /* 8 tasks of 131072 rows; the last one holds ~2010 keys in its
          * first half, grows to 32768 slots over the distinct second half,
@@ -4057,7 +4071,8 @@ static test_result_t test_tablestack_routes(void) {
         agg_route_reset();
         r = ray_eval_str(cases[c].q);
         TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-        TEST_ASSERT_EQ_I(agg_route_stats().routes[AGG_ROUTE_V2_RADIX], 1);
+        TEST_ASSERT_EQ_I(agg_route_stats().routes[cases[c].route == AGG_ROUTE_V2_TABLESTACK
+                                                  ? AGG_ROUTE_V2_RADIX : cases[c].route], 1);
         ray_env_set(ray_sym_intern("tsk_b", 5), r); ray_release(r);
         ray_agg_tablestack = true;
         /* Same groups in the same (first-seen) order with the same values. */

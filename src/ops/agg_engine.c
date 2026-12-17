@@ -9402,6 +9402,8 @@ static uint32_t agg_radix_spill_run(agg_radix_ctx_t* c, ray_pool_t* pool, uint32
  * on OOM (the radix path then runs). */
 #define AGG_RUN_PARTS      1024u
 #define AGG_RUN_MAX_KEYS   8
+#define AGG_RUN_MAX_AGGS   8       /* aggregates with states in the records */
+#define AGG_RUN_MAX_SRC    (AGG_RUN_MAX_KEYS + AGG_RUN_MAX_AGGS)
 #define AGG_RUN_MIN_ROWS   (1 << 20)
 #define AGG_RUN_SAMPLE     16      /* sample windows of AGG_RUN_SAMPLE_ROWS */
 #define AGG_RUN_SAMPLE_ROWS 4096
@@ -9414,13 +9416,24 @@ static uint32_t agg_radix_spill_run(agg_radix_ctx_t* c, ray_pool_t* pool, uint32
 
 /* A run is n_keys + 1 words: its keys, then its first row's offset in the
  * task (high half) with its length (low half); a task's rows number fewer
- * than 2^31. */
+ * than 2^31.  With aggregates other than COUNT the run also carries its
+ * own state block (sw words): the aggregates' states over the run's rows,
+ * folded into the group's with the aggregate's merge.  Only aggregates
+ * whose merge is exact take that form (agg_run_state_ok), so the values
+ * are the radix path's. */
 typedef struct {
-    ray_col_src_t*  src[AGG_RUN_MAX_KEYS];      /* a key read by range when staged */
-    const void*     plain[AGG_RUN_MAX_KEYS];    /* or in place */
-    int8_t          type[AGG_RUN_MAX_KEYS];
-    uint8_t         attrs[AGG_RUN_MAX_KEYS];
+    ray_col_src_t*  src[AGG_RUN_MAX_SRC];       /* a key or input read by range when staged */
+    const void*     plain[AGG_RUN_MAX_SRC];     /* or in place */
+    int8_t          type[AGG_RUN_MAX_SRC];
+    uint8_t         attrs[AGG_RUN_MAX_SRC];
     uint32_t        n_keys;
+    uint32_t        n_src;        /* the keys, then the inputs of the aggregates that read one */
+    uint32_t        sw;           /* state words a record (0: every aggregate a COUNT) */
+    const agg_vtable_t** vts;
+    int32_t         vsrc[AGG_RUN_MAX_AGGS];     /* aggregate a's input source, -1 for COUNT */
+    int8_t          vtype[AGG_RUN_MAX_AGGS];
+    uint8_t         vesz[AGG_RUN_MAX_AGGS];
+    bool            vnull[AGG_RUN_MAX_AGGS];
     int64_t         nrows, grain, ntasks;
     /* A pushed where: tasks cut the selected rows' ordinals [0, n_in)
      * (sel_prefix: agg_sel_build_prefix), a run is equal keys on
@@ -9450,12 +9463,12 @@ static inline uint64_t agg_run_hash(const uint64_t* k, uint32_t n_keys) {
 }
 static inline uint32_t agg_run_part(uint64_t h, uint32_t mask) { return (uint32_t)(h >> 40) & mask; }
 
-/* Views of every key at row r (*n: the rows all of them hold, at most
+/* Views of every source at row r (*n: the rows all of them hold, at most
  * hi - r): false on a range error (noted while scanning) or an empty view. */
 static bool agg_run_views(const agg_run_ctx_t* c, int64_t r, int64_t hi, ray_col_scratch_t* scr,
                           const void** data, int8_t* ty, uint8_t* at, int64_t* i0, int64_t* n) {
     *n = hi - r;
-    for (uint32_t k = 0; k < c->n_keys; k++) {
+    for (uint32_t k = 0; k < c->n_src; k++) {
         ty[k] = c->type[k]; at[k] = c->attrs[k];
         if (c->plain[k]) { data[k] = c->plain[k]; i0[k] = r; continue; }
         ray_col_range_t v;
@@ -9471,10 +9484,10 @@ static bool agg_run_views(const agg_run_ctx_t* c, int64_t r, int64_t hi, ray_col
 /* Keys of ORIGINAL row r, rows ascending from call to call, through the
  * views held in rd (refreshed once r leaves them); false on a range error. */
 typedef struct {
-    const void* data[AGG_RUN_MAX_KEYS];
-    int8_t      ty[AGG_RUN_MAX_KEYS];
-    uint8_t     at[AGG_RUN_MAX_KEYS];
-    int64_t     i0[AGG_RUN_MAX_KEYS];
+    const void* data[AGG_RUN_MAX_SRC];
+    int8_t      ty[AGG_RUN_MAX_SRC];
+    uint8_t     at[AGG_RUN_MAX_SRC];
+    int64_t     i0[AGG_RUN_MAX_SRC];
     int64_t     vr, vn;               /* the views hold rows [vr, vr + vn) */
 } agg_run_rd_t;
 RAY_INLINE bool agg_run_keys_at(const agg_run_ctx_t* c, agg_run_rd_t* rd, ray_col_scratch_t* scr,
@@ -9488,9 +9501,30 @@ RAY_INLINE bool agg_run_keys_at(const agg_run_ctx_t* c, agg_run_rd_t* rd, ray_co
     return true;
 }
 
+/* Task t's n_runs records (S words each) from the worker's scratch sc,
+ * laid out by partition in an array of the task's own (one allocation a
+ * task, written once), each partition's in run order; false on OOM. */
+static bool agg_run_layout(agg_run_ctx_t* c, int64_t t, const uint64_t* sc, int64_t n_runs,
+                           uint32_t S, uint32_t nk) {
+    const uint32_t P = c->n_parts, mask = P - 1;
+    uint32_t hist[AGG_RUN_PARTS + 1];
+    uint32_t* off = c->toff + (size_t)t * (P + 1);
+    memset(hist, 0, sizeof hist);
+    for (int64_t i = 0; i < n_runs; i++) hist[agg_run_part(agg_run_hash(sc + (size_t)i * S, nk), mask) + 1]++;
+    for (uint32_t p = 0; p < P; p++) hist[p + 1] += hist[p];
+    memcpy(off, hist, (size_t)(P + 1) * sizeof(uint32_t));
+    uint64_t* out = (uint64_t*)scratch_alloc(&c->trec_hdr[t], (size_t)(n_runs ? n_runs : 1) * S * sizeof(uint64_t));
+    if (!out) { atomic_store_explicit(&c->oom, 1, memory_order_relaxed); return false; }
+    c->trec[t] = out;
+    for (int64_t i = 0; i < n_runs; i++) {
+        const uint64_t* rec = sc + (size_t)i * S;
+        memcpy(out + (size_t)hist[agg_run_part(agg_run_hash(rec, nk), mask)]++ * S, rec, S * sizeof(uint64_t));
+    }
+    return true;
+}
+
 /* Phase 1: tasks [start, end), each `grain` rows: its runs collapsed into
- * the worker's scratch, then laid out by partition in an array of the
- * task's own (one allocation a task, written once). */
+ * the worker's scratch, then laid out by partition (agg_run_layout). */
 RAY_INLINE void agg_run_collect_body(agg_run_ctx_t* c, uint32_t wid, int64_t start, int64_t end,
                                      const uint32_t nk) {
     if (atomic_load_explicit(&c->oom, memory_order_relaxed)) return;
@@ -9500,8 +9534,7 @@ RAY_INLINE void agg_run_collect_body(agg_run_ctx_t* c, uint32_t wid, int64_t sta
         if (!c->scratch[wid]) { atomic_store_explicit(&c->oom, 1, memory_order_relaxed); return; }
     }
     uint64_t* sc = c->scratch[wid];
-    const uint32_t P = c->n_parts, mask = P - 1;
-    uint32_t hist[AGG_RUN_PARTS + 1];
+    const uint32_t P = c->n_parts;
     for (int64_t t = start; t < end; t++) {
         int64_t lo = t * c->grain, hi = lo + c->grain;
         if (hi > c->n_in) hi = c->n_in;
@@ -9577,24 +9610,112 @@ RAY_INLINE void agg_run_collect_body(agg_run_ctx_t* c, uint32_t wid, int64_t sta
         if (failed) { memset(off, 0, (size_t)(P + 1) * sizeof(uint32_t)); continue; }
         if (have) AGG_RUN_EMIT();
 #undef AGG_RUN_EMIT
-        memset(hist, 0, sizeof hist);
-        for (int64_t i = 0; i < n_runs; i++) hist[agg_run_part(agg_run_hash(sc + (size_t)i * S, nk), mask) + 1]++;
-        for (uint32_t p = 0; p < P; p++) hist[p + 1] += hist[p];
-        memcpy(off, hist, (size_t)(P + 1) * sizeof(uint32_t));
-        uint64_t* out = (uint64_t*)scratch_alloc(&c->trec_hdr[t], (size_t)(n_runs ? n_runs : 1) * S * sizeof(uint64_t));
-        if (!out) { atomic_store_explicit(&c->oom, 1, memory_order_relaxed); return; }
-        c->trec[t] = out;
-        for (int64_t i = 0; i < n_runs; i++) {
-            const uint64_t* rec = sc + (size_t)i * S;
-            memcpy(out + (size_t)hist[agg_run_part(agg_run_hash(rec, nk), mask)]++ * S, rec, S * sizeof(uint64_t));
-        }
+        if (!agg_run_layout(c, t, sc, n_runs, S, nk)) return;
     }
 }
+
+/* Phase 1 with states (c->sw): a run's record is opened at its first row,
+ * its state initialized, and the aggregates updated over a batch of rows at
+ * once (each row's gid its run's record); its keys and length are written
+ * when it ends.  Under a where: the batch is the cursor's selected rows,
+ * their inputs gathered. */
+static void agg_run_collect_states(agg_run_ctx_t* c, uint32_t wid, int64_t start, int64_t end) {
+    if (atomic_load_explicit(&c->oom, memory_order_relaxed)) return;
+    const uint32_t nk = c->n_keys, ns = c->n_src, na = c->n_aggs, S = nk + 1 + c->sw;
+    const size_t RB = (size_t)S * sizeof(uint64_t);
+    if (!c->scratch[wid]) {
+        c->scratch[wid] = (uint64_t*)scratch_alloc(&c->scratch_hdr[wid], (size_t)c->grain * RB);
+        if (!c->scratch[wid]) { atomic_store_explicit(&c->oom, 1, memory_order_relaxed); return; }
+    }
+    uint64_t* sc = c->scratch[wid];
+    char* const st0 = (char*)(sc + nk + 1);       /* record 0's state */
+    ray_t* gb_hdr = NULL;
+    uint32_t* gid = (uint32_t*)scratch_alloc(&gb_hdr, (size_t)AGG_SEL_CHUNK *
+                                             (sizeof(uint32_t) + (c->sel ? (size_t)na * 8 : 0)));
+    if (!gid) { atomic_store_explicit(&c->oom, 1, memory_order_relaxed); return; }
+    char* vbuf = (char*)(gid + AGG_SEL_CHUNK);    /* sel: [na][AGG_SEL_CHUNK] gathered inputs */
+    const uint32_t P = c->n_parts;
+    for (int64_t t = start; t < end; t++) {
+        int64_t lo = t * c->grain, hi = lo + c->grain;
+        if (hi > c->n_in) hi = c->n_in;
+        uint32_t* off = c->toff + (size_t)t * (P + 1);
+        if (lo >= hi) { memset(off, 0, (size_t)(P + 1) * sizeof(uint32_t)); continue; }
+        int64_t n_runs = 0;
+        bool have = false, failed = false;
+        uint64_t cur[AGG_RUN_MAX_KEYS] = {0}, kv[AGG_RUN_MAX_KEYS];
+        int64_t first = lo;
+        uint64_t w = 0;
+        ray_col_scratch_t scr[AGG_RUN_MAX_SRC];
+        for (uint32_t k = 0; k < ns; k++) ray_col_scratch_init(&scr[k]);
+        /* one row at position pos, its keys in kv: the run it extends or opens */
+#define AGG_RUN_STEP(POS, I) do {                                                                bool same_ = have;                                                                   for (uint32_t k_ = 0; k_ < nk; k_++) same_ = same_ && kv[k_] == cur[k_];             if (same_) w++;                                                                      else {                                                                                   if (have) {                                                                              uint64_t* o_ = sc + (size_t)n_runs++ * S;                                            for (uint32_t k_ = 0; k_ < nk; k_++) o_[k_] = cur[k_];                               o_[nk] = (uint64_t)(first - lo) << 32 | w;                                       }                                                                                    char* s_ = st0 + (size_t)n_runs * RB;                                                for (uint32_t a_ = 0; a_ < na; a_++) c->vts[a_]->init(s_ + c->off[a_]);                 have = true; first = (POS); w = 1;                                                   for (uint32_t k_ = 0; k_ < nk; k_++) cur[k_] = kv[k_];                           }                                                                                    gid[I] = (uint32_t)n_runs;                                                       } while (0)
+        if (c->sel) {
+            agg_sel_cursor_t cu;
+            agg_sel_cursor_init(&cu, c->sel, c->sel_prefix, lo, hi);
+            agg_run_rd_t rd = { .vr = 0, .vn = 0 };
+            int64_t rows[AGG_SEL_CHUNK], pos = lo, cn;
+            while (!failed && (cn = agg_sel_cursor_next(&cu, rows)) > 0) {
+                for (int64_t i = 0; i < cn; i++, pos++) {
+                    int64_t r = rows[i];
+                    if (!agg_run_keys_at(c, &rd, scr, r, kv, nk)) { failed = true; break; }
+                    for (uint32_t a = 0; a < na; a++) {
+                        int32_t vs = c->vsrc[a];
+                        if (vs < 0) continue;
+                        uint8_t ez = c->vesz[a];
+                        memcpy(vbuf + ((size_t)a * AGG_SEL_CHUNK + (size_t)i) * ez,
+                               (const char*)rd.data[vs] + (size_t)(rd.i0[vs] + (r - rd.vr)) * ez, ez);
+                    }
+                    AGG_RUN_STEP(pos, i);
+                }
+                if (failed) break;
+                for (uint32_t a = 0; a < na; a++) {
+                    const void* vals = c->vsrc[a] < 0 ? NULL : vbuf + (size_t)a * AGG_SEL_CHUNK * c->vesz[a];
+                    ray_valid_t valid = { vals, c->vtype[a], c->vnull[a] };
+                    c->vts[a]->update_batch(st0 + c->off[a], RB, gid, vals, &valid, cn, NULL);
+                }
+            }
+        } else {
+            for (int64_t r = lo; r < hi && !failed; ) {
+                const void* data[AGG_RUN_MAX_SRC]; int8_t ty[AGG_RUN_MAX_SRC]; uint8_t at[AGG_RUN_MAX_SRC];
+                int64_t i0[AGG_RUN_MAX_SRC], n;
+                if (!agg_run_views(c, r, hi, scr, data, ty, at, i0, &n)) { failed = true; break; }
+                for (int64_t b = 0; b < n; b += AGG_SEL_CHUNK) {
+                    int64_t m = n - b < AGG_SEL_CHUNK ? n - b : AGG_SEL_CHUNK;
+                    for (int64_t i = 0; i < m; i++) {
+                        for (uint32_t k = 0; k < nk; k++)
+                            kv[k] = (uint64_t)agg_read_key_i64_raw(ty[k], at[k], data[k], i0[k] + b + i);
+                        AGG_RUN_STEP(r + b + i, i);
+                    }
+                    for (uint32_t a = 0; a < na; a++) {
+                        int32_t vs = c->vsrc[a];
+                        const void* vals = vs < 0 ? NULL
+                            : (const char*)data[vs] + (size_t)(i0[vs] + b) * c->vesz[a];
+                        ray_valid_t valid = { vals, c->vtype[a], c->vnull[a] };
+                        c->vts[a]->update_batch(st0 + c->off[a], RB, gid, vals, &valid, m, NULL);
+                    }
+                }
+                r += n;
+            }
+        }
+#undef AGG_RUN_STEP
+        for (uint32_t k = 0; k < ns; k++) ray_col_scratch_free(&scr[k]);
+        if (failed) { memset(off, 0, (size_t)(P + 1) * sizeof(uint32_t)); continue; }
+        if (have) {
+            uint64_t* o = sc + (size_t)n_runs++ * S;
+            for (uint32_t k = 0; k < nk; k++) o[k] = cur[k];
+            o[nk] = (uint64_t)(first - lo) << 32 | w;
+        }
+        if (!agg_run_layout(c, t, sc, n_runs, S, nk)) break;
+    }
+    scratch_free(gb_hdr);
+}
+
 /* One key compiled apart (its records, hash and compares sized at build
  * time); more keys by count. */
 static void agg_run_collect_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
     agg_run_ctx_t* c = (agg_run_ctx_t*)raw;
-    if (c->n_keys == 1) agg_run_collect_body(c, wid, start, end, 1);
+    if (c->sw) agg_run_collect_states(c, wid, start, end);
+    else if (c->n_keys == 1) agg_run_collect_body(c, wid, start, end, 1);
     else agg_run_collect_body(c, wid, start, end, c->n_keys);
 }
 
@@ -9661,10 +9782,72 @@ RAY_INLINE void agg_run_group_body(agg_run_ctx_t* c, int64_t start, int64_t end,
         pr->states = states; pr->first_row = frow; pr->keys = keys; pr->ng = ng;
     }
 }
+/* Phase 2 with states: a group takes its first run's state and folds the
+ * later runs' into it (the aggregates' merge). */
+static void agg_run_group_states(agg_run_ctx_t* c, int64_t start, int64_t end) {
+    const uint32_t nk = c->n_keys, na = c->n_aggs, P1 = c->n_parts + 1, S = nk + 1 + c->sw;
+    const size_t blk = c->block;
+    for (int64_t p = start; p < end; p++) {
+        if (atomic_load_explicit(&c->oom, memory_order_relaxed)) return;
+        agg_radix_part_t* pr = &c->parts[p];
+        int64_t total = 0;
+        for (int64_t t = 0; t < c->ntasks; t++) {
+            const uint32_t* off = c->toff + (size_t)t * P1;
+            total += off[p + 1] - off[p];
+        }
+        if (total == 0) continue;
+        uint64_t cap = 16;
+        while (cap < (uint64_t)total * 2) cap <<= 1;
+        uint64_t mask = cap - 1;
+        int32_t* ht    = ray_alloc_raw((size_t)cap * sizeof(int32_t));
+        int64_t* keys  = ray_alloc_raw((size_t)total * nk * sizeof(int64_t));
+        int64_t* frow  = ray_alloc_raw((size_t)total * sizeof(int64_t));
+        char*    states = ray_alloc_raw((size_t)total * blk);
+        if (!ht || !keys || !frow || !states) {
+            ray_free_raw(ht); ray_free_raw(keys); ray_free_raw(frow); ray_free_raw(states);
+            atomic_store_explicit(&c->oom, 1, memory_order_relaxed); return;
+        }
+        memset(ht, 0xFF, (size_t)cap * sizeof(int32_t));
+        int64_t ng = 0;
+        for (int64_t t = 0; t < c->ntasks; t++) {
+            const uint32_t* off = c->toff + (size_t)t * P1;
+            const uint64_t* tr = c->trec[t];
+            const int64_t lo = t * c->grain;
+            for (uint32_t i = off[p]; i < off[p + 1]; i++) {
+                const uint64_t* rec = tr + (size_t)i * S;
+                const char* rst = (const char*)(rec + nk + 1);
+                int64_t row = lo + (int64_t)(rec[nk] >> 32);
+                uint64_t h = agg_run_hash(rec, nk) & mask;
+                for (;;) {
+                    int32_t gg = ht[h];
+                    if (gg < 0) {
+                        ht[h] = (int32_t)ng;
+                        memcpy(keys + (size_t)ng * nk, rec, nk * sizeof(int64_t));
+                        frow[ng] = row;
+                        memcpy(states + (size_t)ng * blk, rst, blk);
+                        ng++;
+                        break;
+                    }
+                    if (memcmp(keys + (size_t)gg * nk, rec, nk * sizeof(int64_t)) == 0) {
+                        char* gst = states + (size_t)gg * blk;
+                        for (uint32_t a = 0; a < na; a++) c->vts[a]->merge(gst + c->off[a], rst + c->off[a], NULL);
+                        if (row < frow[gg]) frow[gg] = row;
+                        break;
+                    }
+                    h = (h + 1) & mask;
+                }
+            }
+        }
+        ray_free_raw(ht);
+        pr->states = states; pr->first_row = frow; pr->keys = keys; pr->ng = ng;
+    }
+}
+
 static void agg_run_group_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
     (void)wid;
     agg_run_ctx_t* c = (agg_run_ctx_t*)raw;
-    if (c->n_keys == 1) agg_run_group_body(c, start, end, 1);
+    if (c->sw) agg_run_group_states(c, start, end);
+    else if (c->n_keys == 1) agg_run_group_body(c, start, end, 1);
     else agg_run_group_body(c, start, end, c->n_keys);
 }
 
@@ -9673,8 +9856,8 @@ static void agg_run_group_fn(void* raw, uint32_t wid, int64_t start, int64_t end
 static double agg_run_sample(const agg_run_ctx_t* c) {
     int64_t rows = 0, runs = 0;
     const uint32_t nk = c->n_keys;
-    ray_col_scratch_t scr[AGG_RUN_MAX_KEYS];
-    for (uint32_t k = 0; k < nk; k++) ray_col_scratch_init(&scr[k]);
+    ray_col_scratch_t scr[AGG_RUN_MAX_SRC];
+    for (uint32_t k = 0; k < c->n_src; k++) ray_col_scratch_init(&scr[k]);
     bool ok = true;
     for (int s = 0; s < AGG_RUN_SAMPLE && ok; s++) {
         int64_t lo = c->n_in / AGG_RUN_SAMPLE * s, hi = lo + AGG_RUN_SAMPLE_ROWS;
@@ -9698,8 +9881,8 @@ static double agg_run_sample(const agg_run_ctx_t* c) {
             continue;
         }
         for (int64_t r = lo; r < hi; ) {
-            const void* data[AGG_RUN_MAX_KEYS]; int8_t ty[AGG_RUN_MAX_KEYS]; uint8_t at[AGG_RUN_MAX_KEYS];
-            int64_t i0[AGG_RUN_MAX_KEYS], n;
+            const void* data[AGG_RUN_MAX_SRC]; int8_t ty[AGG_RUN_MAX_SRC]; uint8_t at[AGG_RUN_MAX_SRC];
+            int64_t i0[AGG_RUN_MAX_SRC], n;
             if (!agg_run_views(c, r, hi, scr, data, ty, at, i0, &n)) { ok = false; break; }
             for (int64_t i = 0; i < n; i++) {
                 bool same = have;
@@ -9714,8 +9897,24 @@ static double agg_run_sample(const agg_run_ctx_t* c) {
             r += n;
         }
     }
-    for (uint32_t k = 0; k < nk; k++) ray_col_scratch_free(&scr[k]);
+    for (uint32_t k = 0; k < c->n_src; k++) ray_col_scratch_free(&scr[k]);
     return ok && runs ? (double)rows / (double)runs : 0;
+}
+
+/* An aggregate a run may carry as a state (records with states): COUNT, or
+ * SUM, AVG, MIN or MAX over an integer or temporal column, whose merge of
+ * two runs' states is exact, so the value is the one the rows give in any
+ * order (floats are left to the radix path: their sums round by order, and
+ * their extrema's signed zeros and NaNs answer by order too). */
+static bool agg_run_state_ok(uint16_t op, int8_t in_type, const agg_vtable_t* vt) {
+    if (!vt || vt->kind != ACC_STREAMING || !vt->merge || vt->out_type == RAY_LIST) return false;
+    if (op == OP_COUNT) return true;
+    if (op != OP_SUM && op != OP_AVG && op != OP_MIN && op != OP_MAX) return false;
+    switch (in_type) {
+        case RAY_I64: case RAY_I32: case RAY_I16: case RAY_U8: case RAY_BOOL:
+        case RAY_DATE: case RAY_TIME: case RAY_TIMESTAMP: return true;
+        default: return false;
+    }
 }
 
 static ray_t* exec_group_v2_count_runs(
@@ -9729,8 +9928,13 @@ static ray_t* exec_group_v2_count_runs(
     if (!ext || ext->n_keys == 0 || ext->n_keys > AGG_RUN_MAX_KEYS || ext->n_aggs == 0 ||
         n_in < AGG_RUN_MIN_ROWS || (sel && !sel_prefix)) return NULL;
     const agg_vtable_t* cntvt = agg_resolve(OP_COUNT, RAY_I64);
+    bool counts = true;
     for (uint32_t a = 0; a < ext->n_aggs; a++)
-        if (ext->agg_ops[a] != OP_COUNT || vts[a] != cntvt) return NULL;
+        if (ext->agg_ops[a] != OP_COUNT || vts[a] != cntvt) counts = false;
+    if (!counts && ext->n_aggs > AGG_RUN_MAX_AGGS) return NULL;
+    /* the aggregates' kinds first, their input types once bound */
+    for (uint32_t a = 0; !counts && a < ext->n_aggs; a++)
+        if (!agg_run_state_ok(ext->agg_ops[a], RAY_I64, vts[a])) return NULL;
     ray_pool_t* pool = ray_pool_get();
     if (!ray_pool_par_dispatch_ok(pool, n_in, AGG_RUN_MIN_ROWS)) return NULL;
     agg_desc_t d;
@@ -9751,6 +9955,25 @@ static ray_t* exec_group_v2_count_runs(
         c.src[k] = c.plain[k] ? NULL : (d.key_srcs ? d.key_srcs[k] : NULL);
         if (!kok || (!c.plain[k] && !c.src[k])) { agg_desc_free(&d); return NULL; }
         c.type[k] = kt; c.attrs[k] = d.key_attrs[k];
+    }
+    c.n_src = ext->n_keys;
+    if (!counts) {
+        /* records with states: each aggregate's input a source of its own */
+        c.vts = vts;
+        c.sw = (uint32_t)((block + 7) / 8);
+        for (uint32_t a = 0; a < ext->n_aggs; a++) {
+            c.vsrc[a] = -1;
+            if (d.val2_id[a] || !agg_run_state_ok(ext->agg_ops[a], d.val_types[a], vts[a]) ||
+                (ext->agg_ops[a] != OP_COUNT && !d.val_id[a])) { agg_desc_free(&d); return NULL; }
+            if (ext->agg_ops[a] == OP_COUNT && !d.val_id[a]) continue;
+            uint32_t sidx = c.n_src++;
+            c.plain[sidx] = d.val_data[a];
+            c.src[sidx] = c.plain[sidx] ? NULL : (d.val_srcs ? d.val_srcs[a] : NULL);
+            if (!c.plain[sidx] && !c.src[sidx]) { agg_desc_free(&d); return NULL; }
+            c.type[sidx] = d.val_types[a]; c.attrs[sidx] = 0;
+            c.vsrc[a] = (int32_t)sidx;
+            c.vtype[a] = d.val_types[a]; c.vesz[a] = d.val_esz[a]; c.vnull[a] = d.val_hasnull[a];
+        }
     }
     double avg = agg_run_sample(&c);
     if (avg < (ext->n_keys == 1 ? AGG_RUN_MIN_LEN_1 : AGG_RUN_MIN_LEN_N)) { agg_desc_free(&d); return NULL; }
