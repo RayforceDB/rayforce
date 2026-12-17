@@ -5362,8 +5362,8 @@ static test_result_t test_domain_ixh_lazy(void) {
 #if defined(RAY_OS_MACOS)
             /* A private mapping is a copy-on-write snapshot on macOS of the
              * pages already read: the open read the header's page, and the
-             * slots of this two-block image share it (as do those of an
-             * image of up to about 500 blocks), so the holder still reads
+             * slots of this two-block image share it (as do any slots on
+             * the header's page), so the holder still reads
              * them as they were, the write cannot reach them, and the
              * records' append is taken against them; slots on later pages
              * are read only at the remount and show the file as it is
