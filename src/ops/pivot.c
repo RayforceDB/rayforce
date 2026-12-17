@@ -845,7 +845,9 @@ static bool if_sym_side_init(if_sym_side_t* side, ray_t* v, int64_t n) {
     side->dom = dom;
     side->dn = dn;
     side->raw_ok = ray_sym_domain_raw_pin(dom, &side->raw);
-    if (side->raw_ok) ray_sym_domain_raw_want(&side->raw, n);
+    /* most of the rows read: the entries they name ahead */
+    if (side->raw_ok && n >= v->len / 2) ray_sym_domain_raw_want_vec(&side->raw, v);
+    else if (side->raw_ok) ray_sym_domain_raw_want(&side->raw, n);
     return true;
 }
 
@@ -1567,7 +1569,8 @@ static bool if_txt_side_init(if_txt_side_t* s, ray_t* v, bool scalar, int64_t le
         return true;
     }
     if (!ray_sym_domain_raw_pin(dom, &s->raw)) return false;
-    ray_sym_domain_raw_want(&s->raw, len);
+    if (len >= v->len / 2) ray_sym_domain_raw_want_vec(&s->raw, v);
+    else ray_sym_domain_raw_want(&s->raw, len);
     s->dom = dom;
     s->kind = IF_TXT_SYM_FILE;
     return true;

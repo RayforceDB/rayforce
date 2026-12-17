@@ -18181,7 +18181,7 @@ static ray_t* derived_key_str_chunks(ray_t* by_expr, int64_t col_sym, ray_t* dom
     if (!dom || du <= 0) return NULL;
     if (!dk_key_is_sym(by_expr, col_sym, dom_vec)) return NULL;
     ray_sym_domain_raw_t raw = {0};
-    if (ray_sym_domain_raw_pin(dom, &raw)) ray_sym_domain_raw_want(&raw, du);
+    if (ray_sym_domain_raw_pin(dom, &raw)) ray_sym_domain_raw_want_vec(&raw, dom_vec);
     ray_t* out = NULL;
     ray_t* chdr = NULL;
     dkh_t* c = (dkh_t*)scratch_calloc(&chdr, sizeof(dkh_t));
@@ -19878,7 +19878,7 @@ static ray_t* derived_key_vocab_aggs(ray_t* tbl, ray_t* by_expr, ray_t* where_ex
         bool pack = ray_atomic_load(&H->rc) == 1 && ray_atomic_load(&Hn->rc) == 1 &&
                     !(Hn->attrs & (RAY_ATTR_SLICE | RAY_ATTR_ARENA));
         ray_sym_domain_raw_t raw = {0};
-        if (ray_sym_domain_raw_pin(dom, &raw)) ray_sym_domain_raw_want(&raw, du);
+        if (ray_sym_domain_raw_pin(dom, &raw)) ray_sym_domain_raw_want_vec(&raw, Hc);
         ray_t* O2 = dk2_run(by_expr, col, Hc, Hn, pack, dom, &raw, having, alias, kind, n_aggs);
         ray_sym_domain_raw_unpin(dom);
         ray_release(H);
@@ -19909,7 +19909,7 @@ static ray_t* derived_key_vocab_aggs(ray_t* tbl, ray_t* by_expr, ray_t* where_ex
     }
     if (!dk_key_is_sym(by_expr, col, Hc)) { ray_release(H); return NULL; }
     ray_sym_domain_raw_t raw = {0};
-    if (ray_sym_domain_raw_pin(dom, &raw)) ray_sym_domain_raw_want(&raw, du);
+    if (ray_sym_domain_raw_pin(dom, &raw)) ray_sym_domain_raw_want_vec(&raw, Hc);
     ray_t *chdr = NULL, *khdr = NULL, *mhdr = NULL;
     ray_t* O = NULL;
     dkh_t* c = (dkh_t*)scratch_calloc(&chdr, sizeof(dkh_t));

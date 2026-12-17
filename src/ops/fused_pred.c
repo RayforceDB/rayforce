@@ -921,6 +921,92 @@ static int fp_src_plain(ray_col_src_t* s, ray_t** col, ray_t** err) {
     return 0;
 }
 
+/* The codes an encoded SYM source's rows name, marked a bit a position
+ * below `count` (ray_sym_domain_raw_want_marked), a range read at a time
+ * on the pool. */
+typedef struct {
+    ray_col_src_t* src;
+    int64_t        count;
+    uint64_t*      bits;
+} fp_mark_ctx_t;
+
+static void fp_mark_fn(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
+    (void)wid;
+    fp_mark_ctx_t* x = (fp_mark_ctx_t*)vctx;
+    ray_col_scratch_t sc;
+    ray_col_fixed_t fixed;
+    ray_col_scratch_init(&sc);
+    ray_col_scratch_lend(&sc, &fixed);
+    for (int64_t r = lo; r < hi;) {
+        ray_col_range_t v;
+        ray_t* e = ray_col_range(x->src, r, hi - r, &sc, &v);
+        if (e) { ray_error_free(e); break; }   /* the rest is left to the reader */
+        if (v.n <= 0) break;
+        for (int64_t i = 0; i < v.n; i++) {
+            int64_t c = ray_read_sym(v.data, i, v.type, v.attrs);
+            if ((uint64_t)c >= (uint64_t)x->count) continue;
+            uint64_t* w = &x->bits[c >> 6];
+            uint64_t b = (uint64_t)1 << (c & 63);
+            if (!(__atomic_load_n(w, __ATOMIC_RELAXED) & b)) __atomic_fetch_or(w, b, __ATOMIC_RELAXED);
+        }
+        r += v.n;
+    }
+    ray_col_scratch_free(&sc);
+}
+
+/* Whether the entries an encoded SYM source's rows name are mostly not in
+ * the page cache: the codes of 64 rows spread over it, each decoded with
+ * its vector (ray_sym_domain_raw_cold_rows). */
+static bool fp_src_cold(ray_col_src_t* src, const ray_sym_domain_raw_t* raw) {
+    ray_t* sv = ray_sym_vec_new(RAY_SYM_W64, 64);
+    if (!sv || RAY_IS_ERR(sv)) return false;
+    int64_t* codes = (int64_t*)ray_data(sv);
+    ray_col_scratch_t sc;
+    ray_col_fixed_t fixed;
+    ray_col_scratch_init(&sc);
+    ray_col_scratch_lend(&sc, &fixed);
+    int64_t n = 0;
+    for (int64_t j = 0; j < 64; j++) {
+        ray_col_range_t v;
+        ray_t* e = ray_col_range(src, j * (src->len - 1) / 63, 1, &sc, &v);
+        if (e) { ray_error_free(e); break; }
+        if (v.n < 1) break;
+        codes[n++] = ray_read_sym(v.data, 0, v.type, v.attrs);
+    }
+    ray_col_scratch_free(&sc);
+    sv->len = n;
+    bool cold = ray_sym_domain_raw_cold_rows(raw, sv, NULL, n);
+    ray_release(sv);
+    return cold;
+}
+
+/* The entries a like over a SYM source reads, read ahead of it when its
+ * dictionary is cold: a plain column's codes, or an encoded one's decoded
+ * on the pool. */
+static void fp_like_want(ray_col_src_t* src, fp_cmp_t* out) {
+    ray_sym_domain_raw_t* raw = &out->like_raw;
+    if (out->col_obj && RAY_IS_SYM(out->col_obj->type)) {
+        ray_sym_domain_raw_want_vec(raw, out->col_obj);
+        return;
+    }
+    if (!out->enc) {
+        ray_sym_domain_raw_want(raw, src->len);
+        return;
+    }
+    if (src->len < RAY_SYM_WANT_MIN || !fp_src_cold(src, raw)) return;
+    ray_t* hdr = NULL;
+    uint64_t* bits = (uint64_t*)scratch_calloc(&hdr, (size_t)((raw->count + 63) >> 6) * sizeof(uint64_t));
+    if (!bits) return;
+    fp_mark_ctx_t x = { src, raw->count, bits };
+    ray_pool_t* pool = ray_pool_get();
+    if (ray_pool_par_dispatch_ok(pool, src->len, RAY_PARALLEL_THRESHOLD))
+        ray_pool_dispatch(pool, fp_mark_fn, &x, src->len);
+    else
+        fp_mark_fn(&x, 0, 0, src->len);
+    ray_sym_domain_raw_want_marked(raw, bits);
+    scratch_free(hdr);
+}
+
 /* The column fields of a compiled child: today's pointers for a ready
  * source; the source's metadata and no pointer for an encoded one (a view
  * is bound per morsel by fp_bind_view). */
@@ -1065,7 +1151,7 @@ static int fp_compile_cmp(ray_graph_t* g, ray_op_t* pred_op, ray_t* tbl,
                 out->like_lut_count = (uint32_t)dn;
                 out->like_sym_strings = NULL;  /* resolve via like_dom */
                 out->like_raw_ok = ray_sym_domain_raw_pin(out->like_dom, &out->like_raw) ? 1 : 0;
-                if (out->like_raw_ok) ray_sym_domain_raw_want(&out->like_raw, src->len);
+                if (out->like_raw_ok) fp_like_want(src, out);
             }
         }
         out->cval_in_dict = 1;

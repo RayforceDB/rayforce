@@ -20437,8 +20437,7 @@ da_path:;
                              * reads only the lengths of the index */
                             if (da_ctx.agg_raw_ok[a] &&
                                 (ext->agg_ops[a] == OP_MIN || ext->agg_ops[a] == OP_MAX))
-                                ray_sym_domain_raw_want(&da_ctx.agg_raw[a],
-                                    rowsel ? ray_rowsel_meta(rowsel)->total_pass : n_scan);
+                                ray_sym_domain_raw_want_vec(&da_ctx.agg_raw[a], da_agg_cols[a]);
                         }
                 }
             }

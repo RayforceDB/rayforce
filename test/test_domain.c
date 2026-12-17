@@ -3410,6 +3410,153 @@ static test_result_t dom_preload_parted_like(void) {
 }
 #endif
 
+/* A string function of the column over the rows a where: keeps
+ * (sym_map_by_code, string.c) reads, of the cold symfile, the pages of the
+ * entries those rows name (EV_NAMED) and no others; when they are most of
+ * the file, its whole read; once the file is resident, nothing. */
+#if defined(__linux__)
+static int g_named_ev;
+static void dom_named_hook(int ev, const char* path) {
+    (void)path;
+    if (ev == RAY_SYM_DOMAIN_EV_PRELOAD) g_preload_ev++;
+    if (ev == RAY_SYM_DOMAIN_EV_NAMED) g_named_ev++;
+}
+static bool dom_named_count(const char* q, int64_t want) {
+    ray_t* r = ray_eval_str(q);
+    bool ok = r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == want;
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    return ok;
+}
+#endif
+static test_result_t test_domain_preload_named(void) {
+#if defined(__linux__)
+    enum { N = 300000 };   /* ~11 MB of entries */
+    setenv("RAY_SYM_PRELOAD", "1", 1);
+    unsetenv("RAY_SYM_COLD");
+    ray_sym_domain_test_hook(dom_named_hook);
+    const char* dir = ray_test_tmp("/tmp/rayforce_test_domain_preload_named");
+    char sym[1100];
+    TEST_ASSERT_EQ_I(dom_preload_table(dir, sym, sizeof sym, N, "nm", 1), RAY_OK);
+    ray_t* t = ray_splay_load(dir, sym);
+    TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("pnm_t", 5), t), RAY_OK);
+    ray_sym_domain_raw_t raw;
+    TEST_ASSERT_TRUE(dom_preload_pin(t, &raw));
+    size_t sl = 0;
+    const char* far = ray_sym_domain_raw_str(&raw, raw.count - 1000, &sl);
+    TEST_ASSERT_TRUE(far != NULL);
+    /* rows g < 20000 name the entries of nm-0 .. nm-19999: their prefixes
+     * of 4 bytes are nm-0 .. nm-9 */
+    const char* few = "(count (select {from: pnm_t by: {p: (substr s 0 4)} c: (count s) where: (< g 20000)}))";
+    const char* most = "(count (select {from: pnm_t by: {p: (substr s 0 4)} c: (count s) where: (< g 290000)}))";
+    TEST_ASSERT_TRUE(dom_preload_evict(t, sym));
+    g_preload_ev = 0; g_named_ev = 0;
+    TEST_ASSERT_TRUE(dom_named_count(few, 10));
+    TEST_ASSERT_EQ_I(g_named_ev, 1);
+    TEST_ASSERT_EQ_I(g_preload_ev, 0);
+    TEST_ASSERT_FALSE(ray_vm_resident(far, 1));   /* an entry no row names: not read */
+    TEST_ASSERT_TRUE(dom_preload_evict(t, sym));
+    TEST_ASSERT_TRUE(dom_named_count(most, 10));
+    TEST_ASSERT_EQ_I(g_named_ev, 1);
+    TEST_ASSERT_EQ_I(g_preload_ev, 1);            /* most of the file: read whole */
+    TEST_ASSERT_TRUE(ray_vm_resident(far, 1));
+    TEST_ASSERT_TRUE(dom_named_count(few, 10));   /* resident: nothing to read */
+    TEST_ASSERT_EQ_I(g_named_ev, 1);
+    TEST_ASSERT_EQ_I(g_preload_ev, 1);
+    ray_sym_domain_raw_unpin(raw.dom);
+    ray_release(ray_eval_str("(set pnm_t 0)"));
+    ray_release(t);
+    unsetenv("RAY_SYM_PRELOAD");
+    ray_sym_domain_test_hook(NULL);
+    (void)ray_test_rm_rf(dir);
+#endif
+    PASS();
+}
+
+/* One symbol file under two columns, as a table's shared file holds every
+ * string column's strings: s (n strings "sa-...") then t (n others), and
+ * the row numbers g; saved with `mode` (under RAY_COMPRESS_ON, opened
+ * mapped: s encoded).  A like over s in a where: reads s's entries,
+ * about half the file: their pages (EV_NAMED), not the whole file, nor
+ * t's last entry; run again, finds them resident and reads nothing. */
+#if defined(__linux__)
+static ray_err_t dom_named_save2(const char* dir, const char* sym, int n, ray_compress_t mode) {
+    ray_t* v = ray_sym_vec_new(RAY_SYM_W32, n);
+    ray_t* w = ray_sym_vec_new(RAY_SYM_W32, n);
+    ray_t* gv = ray_vec_new(RAY_I64, n);
+    if (RAY_IS_ERR(v) || RAY_IS_ERR(w) || RAY_IS_ERR(gv)) return RAY_ERR_OOM;
+    v->len = w->len = gv->len = n;
+    char buf[64];
+    for (int i = 0; i < n; i++) {
+        int l = snprintf(buf, sizeof buf, "sa-%d-%08x", i, (unsigned)i * 2654435761u);
+        ((uint32_t*)ray_data(v))[i] = (uint32_t)ray_sym_intern(buf, (size_t)l);
+        ((int64_t*)ray_data(gv))[i] = i;
+    }
+    for (int i = 0; i < n; i++) {
+        int l = snprintf(buf, sizeof buf, "tb-%d-%08x", i, (unsigned)i * 40503u);
+        ((uint32_t*)ray_data(w))[i] = (uint32_t)ray_sym_intern(buf, (size_t)l);
+    }
+    ray_t* tb = ray_table_add_col(ray_table_new(3), ray_sym_intern("s", 1), v);
+    tb = ray_table_add_col(tb, ray_sym_intern("t", 1), w);
+    tb = ray_table_add_col(tb, ray_sym_intern("g", 1), gv);
+    ray_release(v); ray_release(w); ray_release(gv);
+    if (RAY_IS_ERR(tb)) return RAY_ERR_OOM;
+    ray_err_t err = ray_splay_save_mode(tb, dir, sym, mode);
+    ray_release(tb);
+    return err;
+}
+static test_result_t dom_named_shared(ray_compress_t mode) {
+    enum { N = 150000 };
+    const char* dir = ray_test_tmp(mode == RAY_COMPRESS_ON ? "/tmp/rayforce_test_domain_named_z"
+                                                           : "/tmp/rayforce_test_domain_named_p");
+    char sym[1100];
+    (void)ray_test_rm_rf(dir);
+    snprintf(sym, sizeof sym, "%s/.sym", dir);
+    TEST_ASSERT_EQ_I(dom_named_save2(dir, sym, N, mode), RAY_OK);
+    /* mapped: an encoded s stays encoded */
+    ray_t* t = mode == RAY_COMPRESS_ON ? ray_read_splayed(dir, sym) : ray_splay_load(dir, sym);
+    TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("pns_t", 5), t), RAY_OK);
+    ray_sym_domain_raw_t raw;
+    TEST_ASSERT_TRUE(dom_preload_pin(t, &raw));
+    size_t sl = 0;
+    const char* last = ray_sym_domain_raw_str(&raw, raw.count - 1, &sl);   /* t's last string */
+    TEST_ASSERT_TRUE(last != NULL && sl > 3 && memcmp(last, "tb-", 3) == 0);
+    TEST_ASSERT_TRUE(dom_preload_evict(t, sym));
+    g_preload_ev = 0; g_named_ev = 0;
+    /* the rows whose i has a 7 (sa-<i>-...), first five by g: 7 17 27 37 47 */
+    TEST_ASSERT_TRUE(dom_named_count("(sum (at (select {from: pns_t where: (like s \"sa-*7*-*\") asc: g take: 5}) 'g))", 135));
+    TEST_ASSERT_EQ_I(g_named_ev, 1);
+    TEST_ASSERT_EQ_I(g_preload_ev, 0);
+    TEST_ASSERT_FALSE(ray_vm_resident(last, 1));
+    /* again: s's entries are resident, though half the file is not --
+     * nothing is read */
+    TEST_ASSERT_TRUE(dom_named_count("(sum (at (select {from: pns_t where: (like s \"sa-*7*-*\") asc: g take: 5}) 'g))", 135));
+    TEST_ASSERT_EQ_I(g_named_ev, 1);
+    TEST_ASSERT_EQ_I(g_preload_ev, 0);
+    TEST_ASSERT_TRUE(ray_sym_domain_raw_cold(&raw));   /* the file as a whole: cold */
+    ray_sym_domain_raw_unpin(raw.dom);
+    ray_release(ray_eval_str("(set pns_t 0)"));
+    ray_release(t);
+    (void)ray_test_rm_rf(dir);
+    PASS();
+}
+#endif
+static test_result_t test_domain_preload_named_shared(void) {
+#if defined(__linux__)
+    setenv("RAY_SYM_PRELOAD", "1", 1);
+    unsetenv("RAY_SYM_COLD");
+    ray_sym_domain_test_hook(dom_named_hook);
+    test_result_t r = dom_named_shared(RAY_COMPRESS_OFF);
+    if (r.status == TEST_PASS) r = dom_named_shared(RAY_COMPRESS_ON);
+    unsetenv("RAY_SYM_PRELOAD");
+    ray_sym_domain_test_hook(NULL);
+    return r;
+#else
+    PASS();
+#endif
+}
+
 /* A cancel during the whole read: the chunks after it are left, the file
  * does not count as read, and the read stays due -- the query answers the
  * cancel, the next one reads the file again and answers the strings' own. */
@@ -5783,6 +5930,8 @@ const test_entry_t domain_entries[] = {
     { "domain/preload_on_need", test_domain_preload_on_need, domain_setup, domain_teardown },
     { "domain/preload_readers", test_domain_preload_readers, domain_rt_setup, domain_rt_teardown },
     { "domain/preload_cancel", test_domain_preload_cancel, domain_rt_setup, domain_rt_teardown },
+    { "domain/preload_named", test_domain_preload_named, domain_rt_setup, domain_rt_teardown },
+    { "domain/preload_named_shared", test_domain_preload_named_shared, domain_rt_setup, domain_rt_teardown },
     { "domain/compress_torn_tail", test_domain_compress_torn_tail, domain_setup, domain_teardown },
     { "domain/compress_cancel", test_domain_compress_cancel, domain_setup, domain_zc_teardown },
     { "domain/rt_asks_reset", test_domain_rt_asks_reset, domain_setup, domain_teardown },
