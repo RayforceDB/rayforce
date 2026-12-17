@@ -6578,6 +6578,49 @@ static test_result_t test_cd_group_map_lone_chunks(void) {
     PASS();
 }
 
+/* The lone-key gate weighs the value column the scatter's routes would
+ * flatten: over a parted table of two partitions, 60 000 F64 keys (no key
+ * the bounded kernel reads, so no earlier gate) and their value column, the
+ * row map and its kernel take 24 B a row and 8 more for each column they
+ * flatten from parts — 40 B a row here, the value's 8 counted.  At a room
+ * of 72 B a row half of it holds 36: the value's bytes do not fit, and the
+ * group map's tuple table counts the groups; without them (32) the row map
+ * would.  The counts equal the distinct (key, value) rows counted per key,
+ * over the table before it was stored. */
+static test_result_t test_cd_group_map_parted_value(void) {
+#ifndef RAY_OS_WINDOWS
+    enum { PV_ROWS = 2000000 };
+    ray_t* r = ray_eval_str(ray_test_tmp("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_cdpv\") (set i (til 2000000)) "
+                                  "(set PT (table [e v] (list (as 'F64 (% (* i 7) 60000)) (if (== (% i 97) 0) 0N (% (* i 7919) 50021))))) "
+                                  "(set i 0) "
+                                  "(.db.splayed.set \"/tmp/rf_agg_contract_cdpv/p/2024.01.01/t/\" (take PT 1000000) \"/tmp/rf_agg_contract_cdpv/p/.sym\") "
+                                  "(.db.splayed.set \"/tmp/rf_agg_contract_cdpv/p/2024.01.02/t/\" (take PT -1000000) \"/tmp/rf_agg_contract_cdpv/p/.sym\") "
+                                  "(set PP (.db.parted.get \"/tmp/rf_agg_contract_cdpv/p/\" 't)) 0)"));
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    ray_t* want = ray_eval_str("(at (xasc (select {from: (distinct (select {from: PT e: e v: v})) by: e u: (count v)}) 'e) 'u)");
+    TEST_ASSERT_TRUE(want && !RAY_IS_ERR(want) && want->type == RAY_I64);
+    int64_t watermark = ray_heap_anon_watermark();
+    ray_heap_set_anon_watermark(ray_heap_anon_committed() - ray_heap_anon_reusable() + (int64_t)PV_ROWS * 72);
+    g_ray_profile.active = true;
+    ray_t* got = ray_eval_str("(at (xasc (select {from: PP by: e n: (count v) u: (count (distinct v))}) 'e) 'u)");
+    int hashed = cdb_ticks("count-distinct: hashed group map");
+    int lone = cdb_ticks("count-distinct: lone key on the scatter's routes");
+    g_ray_profile.active = false;
+    g_ray_profile.n = 0;
+    ray_heap_set_anon_watermark(watermark);
+    TEST_ASSERT_TRUE(got && !RAY_IS_ERR(got) && got->type == RAY_I64);
+    TEST_ASSERT_FMT(hashed == 1 && lone == 0, "parted value: %d hashed group maps, %d scatter routes", hashed, lone);
+    TEST_ASSERT_EQ_I(got->len, 60000);
+    TEST_ASSERT_EQ_I(got->len, want->len);
+    for (int64_t g = 0; g < got->len; g++)
+        TEST_ASSERT_FMT(((int64_t*)ray_data(got))[g] == ((int64_t*)ray_data(want))[g], "group %lld", (long long)g);
+    ray_release(got); ray_release(want);
+    r = ray_eval_str(ray_test_tmp("(do (set PP 0) (set PT 0) (.sys.exec \"rm -rf /tmp/rf_agg_contract_cdpv\") 0)"));
+    if (r) ray_release(r);
+#endif
+    PASS();
+}
+
 /* (div (til n) m) as an I64 vector filled directly: the sorted 10 M-row
  * keys below, which the integer `div` over 10 M rows made in half a second
  * each.  cdr_same checks a fill against its Rayfall form over the first
@@ -8565,6 +8608,7 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/cd_bounded_filtered", test_cd_bounded_filtered, contract_setup, contract_teardown },
     { "agg_contract/cd_group_map_routes", test_cd_group_map_routes, contract_setup, contract_teardown },
     { "agg_contract/cd_group_map_lone_chunks", test_cd_group_map_lone_chunks, contract_setup, contract_teardown },
+    { "agg_contract/cd_group_map_parted_value", test_cd_group_map_parted_value, contract_setup, contract_teardown },
     { "agg_contract/empty_inference_errors", test_empty_inference_errors, contract_setup, contract_teardown },
     { "agg_contract/empty_group_restricted_probe", test_empty_group_restricted_probe, contract_setup, contract_teardown },
     { "agg_contract/nth_bounds", test_nth_bounds, contract_setup, contract_teardown },
