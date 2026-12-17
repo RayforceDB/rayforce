@@ -6665,6 +6665,57 @@ static test_result_t test_cd_group_map_parted_value(void) {
     PASS();
 }
 
+/* A group of most of the rows is counted over the whole pool
+ * (cd_big_group), the others one task per group: over 1.5 M rows in 5001
+ * groups, group 0 holds 1 M rows, more than twice a worker's share at 4
+ * workers.  The operands are expressions over the columns, which the
+ * per-group slices count (a plain column with one dominant group goes to
+ * the bounded kernel): wide values with nulls and a 0, values of seven
+ * codes, and the wide ones as F64.  Each count equals the distinct (k,
+ * value) rows counted per k, and took the large-group route once. */
+static test_result_t test_cd_large_group_pool(void) {
+    int64_t cores = ray_pool_get() ? (int64_t)ray_pool_total_workers(ray_pool_get()) : 1;
+    ray_pool_destroy();
+    bool pool_ok = ray_pool_init_total(4) == RAY_OK;
+    ray_t* r = pool_ok ? ray_eval_str("(do (set i (til 1500000)) "
+                                      "(set TB (table [k v w f] (list (if (< i 1000000) 0 (+ 1 (% i 5000))) "
+                                      "  (if (== (% i 89) 0) 0N (% (* i 7919) 600011)) (% i 7) "
+                                      "  (as 'F64 (if (== (% i 89) 0) 0N (% (* i 7919) 600011)))))) (set i 0) 0)") : NULL;
+    bool setup_ok = r && !RAY_IS_ERR(r);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    static const char* cols[] = { "(+ v 1)", "(* w 3)", "(* f 2.0)" };
+    bool eq[3] = { false, false, false };
+    int big[3] = { -1, -1, -1 };
+    for (int c = 0; c < 3 && setup_ok; c++) {
+        char q[256];
+        snprintf(q, sizeof(q), "(at (xasc (select {from: (distinct (select {from: TB k: k x: %s})) by: k u: (count x)}) 'k) 'u)", cols[c]);
+        ray_t* want = ray_eval_str(q);
+        snprintf(q, sizeof(q), "(at (xasc (select {from: TB by: k u: (count (distinct %s))}) 'k) 'u)", cols[c]);
+        g_ray_profile.active = true;
+        ray_t* got = ray_eval_str(q);
+        big[c] = cdb_ticks("count-distinct: large group over the pool");
+        g_ray_profile.active = false;
+        g_ray_profile.n = 0;
+        eq[c] = want && !RAY_IS_ERR(want) && want->type == RAY_I64 && want->len == 5001 &&
+                got && !RAY_IS_ERR(got) && got->type == RAY_I64 && got->len == want->len &&
+                memcmp(ray_data(got), ray_data(want), (size_t)got->len * sizeof(int64_t)) == 0;
+        if (got && RAY_IS_ERR(got)) ray_error_free(got); else if (got) ray_release(got);
+        if (want && RAY_IS_ERR(want)) ray_error_free(want); else if (want) ray_release(want);
+    }
+    r = ray_eval_str("(set TB 0)");
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_error_clear();
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total((uint32_t)cores), RAY_OK);
+    TEST_ASSERT_TRUE(pool_ok);
+    TEST_ASSERT_TRUE(setup_ok);
+    for (int c = 0; c < 3; c++) {
+        TEST_ASSERT_FMT(big[c] == 1, "%s: %d large-group counts", cols[c], big[c]);
+        TEST_ASSERT_FMT(eq[c], "%s: counts", cols[c]);
+    }
+    PASS();
+}
+
 /* (div (til n) m) as an I64 vector filled directly: the sorted 10 M-row
  * keys below, which the integer `div` over 10 M rows made in half a second
  * each.  cdr_same checks a fill against its Rayfall form over the first
@@ -8653,6 +8704,7 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/cd_group_map_routes", test_cd_group_map_routes, contract_setup, contract_teardown },
     { "agg_contract/cd_group_map_lone_chunks", test_cd_group_map_lone_chunks, contract_setup, contract_teardown },
     { "agg_contract/cd_group_map_parted_value", test_cd_group_map_parted_value, contract_setup, contract_teardown },
+    { "agg_contract/cd_large_group_pool", test_cd_large_group_pool, contract_setup, contract_teardown },
     { "agg_contract/empty_inference_errors", test_empty_inference_errors, contract_setup, contract_teardown },
     { "agg_contract/empty_group_restricted_probe", test_empty_group_restricted_probe, contract_setup, contract_teardown },
     { "agg_contract/nth_bounds", test_nth_bounds, contract_setup, contract_teardown },
