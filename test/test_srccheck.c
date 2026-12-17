@@ -32,6 +32,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/wait.h>
+#endif
 
 /* Line number of the first occurrence of any needle (0 if none). */
 static int first_hit(const char* path, const char* const* needles) {
@@ -187,6 +191,133 @@ static test_result_t test_tmp_paths_per_process(void) {
     struct stat st;
     TEST_ASSERT_TRUE(stat(root, &st) == 0 && S_ISDIR(st.st_mode));
     PASS();
+}
+
+#if !defined(_WIN32)
+/* Run this binary as a whole suite, TMPDIR=tmpdir, over the one fixture in
+ * rfl_root, with stdout and stderr in log; RF_TMPWORD_OUT names the file
+ * the fixture appends to.  The exit status, or -1. */
+static int tmpword_run(const char* tmpdir, const char* rfl_root, const char* out,
+                       const char* log, const char* jobs) {
+    const char* argv[] = { test_self_exe(), "--quick", "-f", "tmpword_probe", "-j", jobs, NULL };
+    fflush(stdout); fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0 || dup2(fd, 1) < 0 || dup2(fd, 2) < 0) _exit(126);
+        if (setenv("TMPDIR", tmpdir, 1) || setenv("RFL_ROOT", rfl_root, 1) ||
+            setenv("RF_TMPWORD_OUT", out, 1)) _exit(126);
+        execv(argv[0], (char* const*)argv);
+        _exit(127);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st)) return -1;
+    return WEXITSTATUS(st);
+}
+
+static bool tmpword_file_has(const char* path, const char* needle) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    char buf[8192];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    return strstr(buf, needle) != NULL;
+}
+
+static bool tmpword_dir_empty(const char* path) {
+    DIR* d = opendir(path);
+    if (!d) return false;
+    int n = 0;
+    for (struct dirent* e; (e = readdir(d)); )
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) n++;
+    closedir(d);
+    return n == 0;
+}
+#endif
+
+/* The root replaces "/tmp" in fixtures' unquoted shell lines, so a TMPDIR
+ * that is not one plain shell word (a blank, a quote, '%', a leading '-')
+ * stops the runner before any fixture runs, with status 2 and a message,
+ * and creates nothing (#2968).  The fixture here only prints its arguments.
+ * A short name runs it serially and in -j workers: the path is one
+ * argument under the worker's own root, and the root is gone at exit. */
+static test_result_t test_tmp_root_one_shell_word(void) {
+#if defined(_WIN32)
+    SKIP("spawns this binary under another TMPDIR: POSIX only");
+#else
+    char base[1024], rfl[1024], fx[1024], out[1024], log[1024], dir[1024], want[1024];
+    TEST_PATHF(base, "%s/tmpword", ray_test_tmp_root());
+    TEST_PATHF(rfl, "%s/rfl", base);
+    TEST_PATHF(out, "%s/argv.out", base);
+    TEST_PATHF(log, "%s/run.log", base);
+    (void)ray_test_rm_rf(base);
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(rfl), 0);
+    /* two fixtures, so -j 2 runs them in two workers */
+    for (int i = 0; i < 2; i++) {
+        TEST_PATHF(fx, "%s/tmpword_probe_%d.rfl", rfl, i);
+        FILE* f = fopen(fx, "wb");
+        TEST_ASSERT_TRUE(f != NULL);
+        fputs(";; @requires: posix\n"
+              "(.sys.exec \"printf '<%s>\\n' /tmp/rfl_tmpword >> \\\"$RF_TMPWORD_OUT\\\"\") -- 0\n", f);
+        fclose(f);
+    }
+
+    /* refused: nothing runs, nothing is made under TMPDIR */
+    const char* bad[] = { "has space", "q'uote", "pct%d", "path:~", NULL };
+    for (int i = 0; bad[i]; i++) {
+        TEST_PATHF(dir, "%s/%s", base, bad[i]);
+        TEST_ASSERT_EQ_I(ray_test_mkdir_p(dir), 0);
+        for (int j = 0; j < 2; j++) {
+            int rc = tmpword_run(dir, rfl, out, log, j ? "2" : "1");
+            TEST_ASSERT_FMT(rc == 2, "TMPDIR=\"%s\" -j %d: status %d, want 2", bad[i], j + 1, rc);
+            TEST_ASSERT_FMT(tmpword_file_has(log, "is not supported"),
+                            "TMPDIR=\"%s\": no refusal message", bad[i]);
+            TEST_ASSERT_FMT(access(out, F_OK) != 0, "TMPDIR=\"%s\": a fixture ran", bad[i]);
+            TEST_ASSERT_FMT(tmpword_dir_empty(dir), "TMPDIR=\"%s\": the runner created files", bad[i]);
+        }
+    }
+    /* a leading '-' would read as an option: refused before it is created */
+    int rc = tmpword_run("-tmpword", rfl, out, log, "1");
+    TEST_ASSERT_FMT(rc == 2, "TMPDIR=-tmpword: status %d, want 2", rc);
+    TEST_ASSERT_TRUE(access("-tmpword", F_OK) != 0 && access(out, F_OK) != 0);
+
+    /* A leading tilde can expand even without a colon. */
+    rc = tmpword_run("~", rfl, out, log, "1");
+    TEST_ASSERT_FMT(rc == 2, "TMPDIR=~: status %d, want 2", rc);
+    TEST_ASSERT_TRUE(tmpword_file_has(log, "is not supported"));
+    TEST_ASSERT_TRUE(access("~", F_OK) != 0 && access(out, F_OK) != 0);
+
+    /* A Windows short name (#2981), serial then two workers: each fixture prints one
+     * argument, under the root of the process that ran it */
+    TEST_PATHF(dir, "%s/RUNNER~1", base);
+    TEST_PATHF(want, "<%s/rayforce_t.", dir);
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(dir), 0);
+    for (int j = 0; j < 2; j++) {
+        rc = tmpword_run(dir, rfl, out, log, j ? "2" : "1");
+        TEST_ASSERT_FMT(rc == 0, "RUNNER~1 TMPDIR -j %d: status %d", j + 1, rc);
+        FILE* o = fopen(out, "rb");
+        TEST_ASSERT_TRUE(o != NULL);
+        char line[1100];
+        int n = 0;
+        while (fgets(line, sizeof line, o)) {
+            n++;
+            size_t wl = strlen(want), ll = strlen(line);
+            const char* tail = "/rfl_tmpword>\n";
+            bool ok = strncmp(line, want, wl) == 0 && ll > wl + strlen(tail) &&
+                      strcmp(line + ll - strlen(tail), tail) == 0;
+            for (size_t k = wl; ok && k < ll - strlen(tail); k++) ok = line[k] >= '0' && line[k] <= '9';
+            if (!ok) { fclose(o); TEST_ASSERT_FMT(false, "-j %d printed %s", j + 1, line); }
+        }
+        fclose(o);
+        TEST_ASSERT_FMT(n == 2, "-j %d: %d arguments printed, want 2", j + 1, n);
+        TEST_ASSERT_FMT(tmpword_dir_empty(dir), "-j %d: a scratch root was left behind", j + 1);
+        TEST_ASSERT_EQ_I(unlink(out), 0);
+    }
+    TEST_ASSERT_EQ_I(ray_test_rm_rf(base), 0);
+    PASS();
+#endif
 }
 
 /* P2: every request for a bound source's plain column is either guarded to
@@ -727,6 +858,7 @@ const test_entry_t srccheck_entries[] = {
     { "srccheck/materializer_attach", test_materializer_attach, NULL, NULL },
     { "srccheck/cols_inplace_plain", test_cols_inplace_plain, NULL, NULL },
     { "srccheck/tmp_paths_per_process", test_tmp_paths_per_process, NULL, NULL },
+    { "srccheck/tmp_root_one_shell_word", test_tmp_root_one_shell_word, NULL, NULL },
     { "srccheck/plain_requests_marked",      test_plain_requests_marked,      NULL, NULL },
     { "srccheck/plain_marker_forms",         test_plain_marker_forms,         NULL, NULL },
     { "srccheck/no_table_decode_or_return",  test_no_table_decode_or_return,  NULL, NULL },

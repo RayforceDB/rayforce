@@ -861,50 +861,103 @@ static ray_err_t col_save_table(ray_t* tbl, FILE* f) {
     return col_write_recursive(tbl, f);
 }
 
+/* `path` followed by `sfx` into out (cap bytes, NUL included).  False when
+ * it does not fit.  Sidecar names are built with this, never with a fixed
+ * snprintf: a column path is no bounded length on load. */
+static bool col_join_path(char* out, size_t cap, const char* path, const char* sfx) {
+    size_t pl = strlen(path), sl = strlen(sfx);
+    if (pl + sl >= cap) return false;
+    memcpy(out, path, pl);
+    memcpy(out + pl, sfx, sl + 1);
+    return true;
+}
+
+/* A stale sidecar would reattach the previous target.  Unlike remove(),
+ * unlink never removes an empty directory blocking the sidecar name. */
+static void col_unlink_sidecar(const char* path) {
+#ifdef RAY_OS_WINDOWS
+    (void)_unlink(path);
+#else
+    (void)unlink(path);
+#endif
+}
+
+/* Write vec's link sidecar text (the target table's sym name) to `tmp`,
+ * flushed when durable.  A missing name is refused, since the save would
+ * otherwise drop the link without saying so.  A tmp that cannot be created is
+ * not removed: it is not ours.  Any failure after creation removes it. */
+static ray_err_t col_stage_link(ray_t* vec, const char* tmp, bool durable) {
+    ray_t* sym_str = ray_sym_str(vec->link_target);
+    const char* sp = sym_str ? ray_str_ptr(sym_str) : NULL;
+    size_t slen = sym_str ? ray_str_len(sym_str) : 0;
+    if (!sp || slen == 0) return RAY_ERR_CORRUPT;
+    FILE* lf = fopen(tmp, "wb");
+    if (!lf) return RAY_ERR_IO;
+    size_t wrote = fwrite(sp, 1, slen, lf);
+    if (fclose(lf) != 0 || wrote != slen) { remove(tmp); return RAY_ERR_IO; }
+    if (durable) {
+        ray_fd_t fd = ray_file_open(tmp, RAY_OPEN_READ | RAY_OPEN_WRITE);
+        ray_err_t e = (fd == RAY_FD_INVALID) ? RAY_ERR_IO : ray_file_sync(fd);
+        if (fd != RAY_FD_INVALID) ray_file_close(fd);
+        if (e != RAY_OK) { remove(tmp); return e; }
+    }
+    return RAY_OK;
+}
+
 /* --------------------------------------------------------------------------
  * try_load_link_sidecar -- attach HAS_LINK to vec from `<path>.link`
  *
- * Best-effort: missing sidecar, unreadable file, or empty contents leave
- * vec as a plain int column.  Only RAY_I32 / RAY_I64 columns are eligible.
+ * Returns RAY_OK when vec is linked or has no link to attach (no sidecar,
+ * unreadable or empty contents: the plain int column of before).  RAY_ERR_OOM
+ * when an allocation for the sidecar fails: the caller must not hand out a
+ * column that would look unlinked, since a later save would then drop the
+ * link.  Only RAY_I32 / RAY_I64 columns are eligible.
  * The sidecar holds the target table sym name in plain text; we intern it
  * into the local sym table and write the resulting sym ID + HAS_LINK bit.
  * Used by both ray_col_load (buddy-copy path) and ray_col_mmap (zero-copy
  * path) so linked columns survive both load styles.
  * -------------------------------------------------------------------------- */
-static void try_load_link_sidecar(ray_t* vec, const char* path) {
-    if (!vec || (vec->type != RAY_I32 && vec->type != RAY_I64)) return;
-    char link_path[1024];
+static ray_err_t try_load_link_sidecar(ray_t* vec, const char* path) {
+    if (!vec || (vec->type != RAY_I32 && vec->type != RAY_I64)) return RAY_OK;
+    /* Sized to the path: a column loaded at any length keeps its link. */
     size_t plen = strlen(path);
-    if (plen + 6 >= sizeof(link_path)) return;
-    memcpy(link_path, path, plen);
-    memcpy(link_path + plen, ".link", 6);
+    char* link_path = (char*)ray_alloc_raw(plen + 6);
+    if (!link_path) return RAY_ERR_OOM;
+    (void)col_join_path(link_path, plen + 6, path, ".link");
     FILE* lf = fopen(link_path, "rb");
-    if (!lf) return;
+    ray_free_raw(link_path);
+    if (!lf) return RAY_OK;
     /* Read the whole sidecar.  The target sym name can be longer than any fixed
      * buffer, and a truncated read would intern a DIFFERENT symbol — silently
      * linking the column to the wrong table.  Size to the file, capped so a
      * corrupt/oversized sidecar can't force a huge allocation. */
-    if (fseek(lf, 0, SEEK_END) != 0) { fclose(lf); return; }
+    if (fseek(lf, 0, SEEK_END) != 0) { fclose(lf); return RAY_OK; }
     long fsz = ftell(lf);
-    if (fsz <= 0 || fsz > (1L << 20)) { fclose(lf); return; }
+    if (fsz <= 0 || fsz > (1L << 20)) { fclose(lf); return RAY_OK; }
     rewind(lf);
     char* buf = (char*)ray_alloc_raw((size_t)fsz);
-    if (!buf) { fclose(lf); return; }
+    if (!buf) { fclose(lf); return RAY_ERR_OOM; }
     size_t n = fread(buf, 1, (size_t)fsz, lf);
     fclose(lf);
     /* Reject a short read (I/O error, or the sidecar shrank after the size
      * check above): interning a partial name would link the WRONG symbol —
      * the very failure this reader guards against. */
-    if (n != (size_t)fsz) { ray_free_raw(buf); return; }
+    if (n != (size_t)fsz) { ray_free_raw(buf); return RAY_OK; }
     while (n > 0 && (buf[n-1] == '\n' || buf[n-1] == '\r'
                   || buf[n-1] == ' '  || buf[n-1] == '\t'
                   || buf[n-1] == '\0')) n--;
-    if (n == 0) { ray_free_raw(buf); return; }
+    if (n == 0) { ray_free_raw(buf); return RAY_OK; }
     int64_t target_sym = ray_sym_intern(buf, n);
+    bool has_nul = target_sym < 0 && ray_sym_has_nul(buf, n);
     ray_free_raw(buf);
-    if (target_sym < 0) return;
+    /* A name holding a NUL byte is refused by the intern, not out of memory;
+     * that case keeps its present (unlinked) outcome.  Any other refusal is
+     * the intern's allocation failing, the one the sym table reports as
+     * "oom" (ray_sym_intern_error). */
+    if (target_sym < 0) return has_nul ? RAY_OK : RAY_ERR_OOM;
     vec->link_target = target_sym;
     vec->attrs |= RAY_ATTR_HAS_LINK;
+    return RAY_OK;
 }
 
 /* --------------------------------------------------------------------------
@@ -1528,67 +1581,60 @@ static ray_err_t col_save_impl(ray_t* vec, const char* path, bool durable) {
     }
 
 fsync_and_rename:;
+    /* The column's sidecar `<path>.link` is staged beside the column's temp
+     * file before the column is replaced: a sidecar that cannot be written
+     * refuses the save with the existing column and sidecar untouched.  The
+     * .tmp check above bounds path to 1019 bytes, so these 1100-byte names
+     * always fit. */
+    const bool linked = (vec->attrs & RAY_ATTR_HAS_LINK) != 0;
+    char link_path[1100], link_tmp[1100];
     ray_err_t err = RAY_OK;
-    if (durable) {
+    bool staged = false;
+    if (!col_join_path(link_path, sizeof link_path, path, ".link") ||
+        !col_join_path(link_tmp, sizeof link_tmp, path, ".link.tmp"))
+        err = RAY_ERR_IO;
+    if (err == RAY_OK && linked) {
+        err = col_stage_link(vec, link_tmp, durable);
+        staged = (err == RAY_OK);
+    }
+    if (err == RAY_OK && durable) {
         /* Fsync temp file for durability */
         ray_fd_t tmp_fd = ray_file_open(tmp_path, RAY_OPEN_READ | RAY_OPEN_WRITE);
-        if (tmp_fd == RAY_FD_INVALID) { remove(tmp_path); return RAY_ERR_IO; }
-        err = ray_file_sync(tmp_fd);
-        ray_file_close(tmp_fd);
-        if (err != RAY_OK) { remove(tmp_path); return err; }
-    }
-
-    /* Atomic rename: tmp -> final path */
-    err = ray_file_rename(tmp_path, path);
-    if (err != RAY_OK) { remove(tmp_path); return err; }
-    /* Durable: fsync the parent dir so the rename (the new dir entry) is
-     * persisted, not just the file contents. */
-    if (durable) {
-        err = ray_file_sync_dir(path);
-        if (err != RAY_OK) return err;
-    }
-
-    /* Linked-column sidecar: write `<path>.link` containing the target
-     * table's sym name (text form) so it survives the per-process
-     * sym-ID re-assignment.  Remove any stale `.link` from a previous
-     * save when the current vec is unlinked. */
-    {
-        char link_path[1024];
-        size_t plen = strlen(path);
-        if (plen + 6 < sizeof(link_path)) {
-            memcpy(link_path, path, plen);
-            memcpy(link_path + plen, ".link", 6);
-            if (vec->attrs & RAY_ATTR_HAS_LINK) {
-                ray_t* sym_str = ray_sym_str(vec->link_target);
-                const char* sp = sym_str ? ray_str_ptr(sym_str) : NULL;
-                size_t slen = sym_str ? ray_str_len(sym_str) : 0;
-                if (sp && slen > 0) {
-                    char tmp_link[1024];
-                    memcpy(tmp_link, link_path, plen + 6);
-                    if (plen + 10 < sizeof(tmp_link)) {
-                        memcpy(tmp_link + plen + 5, ".tmp", 5);
-                        FILE* lf = fopen(tmp_link, "wb");
-                        if (lf) {
-                            size_t wrote = fwrite(sp, 1, slen, lf);
-                            fclose(lf);
-                            if (wrote == slen) {
-                                if (ray_file_rename(tmp_link, link_path) == RAY_OK
-                                    && durable)
-                                    (void)ray_file_sync_dir(link_path);
-                            } else {
-                                remove(tmp_link);
-                            }
-                        }
-                    }
-                }
-            } else {
-                /* No link on this column — clean stale sidecar if any. */
-                remove(link_path);
-            }
+        if (tmp_fd == RAY_FD_INVALID) err = RAY_ERR_IO;
+        else {
+            err = ray_file_sync(tmp_fd);
+            ray_file_close(tmp_fd);
         }
     }
+    /* Atomic rename: tmp -> final path */
+    if (err == RAY_OK) err = ray_file_rename(tmp_path, path);
+    if (err != RAY_OK) {
+        /* Nothing existing was replaced: drop what this save staged. */
+        remove(tmp_path);
+        if (staged) col_unlink_sidecar(link_tmp);
+        return err;
+    }
 
-    return RAY_OK;
+    /* The column is in place; its sidecar follows.  A linked column gets the
+     * staged name.  An unlinked one drops any sidecar an earlier save left,
+     * which would otherwise reattach an old target on the next load.  Durable:
+     * the dir entry of the column is persisted before its sidecar's. */
+    ray_err_t dir_err = RAY_OK;
+    if (durable) dir_err = ray_file_sync_dir(path);
+    if (linked) {
+        ray_err_t lerr = ray_file_rename(link_tmp, link_path);
+        if (lerr != RAY_OK) {
+            /* Best effort: the column has already been replaced. */
+            col_unlink_sidecar(link_tmp);
+            col_unlink_sidecar(link_path);
+            if (dir_err == RAY_OK) dir_err = lerr;
+        } else if (durable) {
+            (void)ray_file_sync_dir(link_path);
+        }
+    } else {
+        col_unlink_sidecar(link_path);
+    }
+    return dir_err;
 }
 
 ray_err_t ray_col_save(ray_t* vec, const char* path) {
@@ -1713,15 +1759,12 @@ ray_err_t ray_col_save_sym_encoded_n(ray_t* vec, const char* path,
         if (err != RAY_OK) return err;
     }
 
-    /* SYM columns never carry links — clean any stale sidecar. */
+    /* SYM columns never carry links — clean any stale sidecar.  The .tmp
+     * check above bounds path to 1019 bytes, so the name always fits. */
     {
-        char link_path[1024];
-        size_t plen = strlen(path);
-        if (plen + 6 < sizeof(link_path)) {
-            memcpy(link_path, path, plen);
-            memcpy(link_path + plen, ".link", 6);
-            remove(link_path);
-        }
+        char link_path[1100];
+        if (col_join_path(link_path, sizeof link_path, path, ".link"))
+            col_unlink_sidecar(link_path);
     }
     return RAY_OK;
 }
@@ -2144,7 +2187,12 @@ static ray_t* col_load_impl(const char* path, struct ray_sym_domain_s* dom,
         }
     }
 
-    try_load_link_sidecar(vec, path);
+    ray_err_t link_err = try_load_link_sidecar(vec, path);
+    if (link_err != RAY_OK) {
+        ray_release(vec);
+        return ray_error(ray_err_code_str(link_err),
+            "column \"%s\": cannot read its link sidecar (out of memory)", EPATH(path));
+    }
 
     return vec;
 }
@@ -2299,7 +2347,15 @@ static ray_t* col_mmap_impl(const char* path, struct ray_sym_domain_s* dom,
     /* Reattach link sidecar if present.  Without this, linked columns
      * round-tripped through splay-mmap (splay.c:184) lose HAS_LINK
      * even though ray_col_load restores it. */
-    try_load_link_sidecar(vec, path);
+    ray_err_t link_err = try_load_link_sidecar(vec, path);
+    if (link_err != RAY_OK) {
+        /* Nothing else holds this mapping yet (no pool, domain or index is
+         * attached to an integer column), so the whole region, index tail
+         * included, goes back here.  A release would unmap only the payload. */
+        ray_vm_unmap_file(cm.mapped, cm.mapped_size);
+        return ray_error(ray_err_code_str(link_err),
+            "column \"%s\": cannot read its link sidecar (out of memory)", EPATH(path));
+    }
 
     /* Attach the inline index region: mapped in place (zero-copy), patched to
      * absolute child pointers, and flagged RAY_MARK_MMAP so it rides the

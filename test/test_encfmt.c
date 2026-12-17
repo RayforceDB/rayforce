@@ -1258,7 +1258,8 @@ static test_result_t test_gen0_fallback(void) {
     ray_release(l);
 
     v = i64_ramp(100);
-    v->attrs |= RAY_ATTR_HAS_LINK;                       /* link bit only: ineligible */
+    v->attrs |= RAY_ATTR_HAS_LINK;                       /* link: ineligible */
+    v->link_target = ray_sym_intern("custs", 5);         /* a save must name its target (#2945) */
     e = ray_col_save_gen(v, ray_test_tmp(ENCFMT_TMP "/fk"), 2);
     TEST_ASSERT_EQ_I(e, ray_col_save(v, ray_test_tmp(ENCFMT_TMP "/fk0")));
     TEST_ASSERT_TRUE(files_equal(ray_test_tmp(ENCFMT_TMP "/fk"), ray_test_tmp(ENCFMT_TMP "/fk0")));   /* the gen-0 bytes */
@@ -1450,7 +1451,138 @@ static test_result_t test_chunks_cancelled(void) {
     PASS();
 }
 
+#ifdef DEBUG
+/* ─── A transient allocation failure in the link sidecar reader ─────────
+ * try_load_link_sidecar reads <column>.link.  An allocation failure there
+ * used to look exactly like a missing sidecar: the column loaded unlinked,
+ * and a later re-save removed the .link.  Each allocation of the load is
+ * failed in turn (the sidecar's own among them), on the plain and the mapped
+ * load.  A failure must surface as an owned "oom" error and leave the sidecar
+ * byte-identical with no heap bytes left behind; a column that loads must
+ * carry the link.  A retry then attaches the same target symbol id. */
+#define LK_OOM_NAME "lk_oom_target"
+#define LK_OOM_LEN  (sizeof LK_OOM_NAME - 1)
+
+static bool lk_read(const char* path, char* buf, size_t cap, size_t* n) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    *n = fread(buf, 1, cap, f);
+    bool ok = !ferror(f);
+    fclose(f);
+    return ok;
+}
+
+static test_result_t link_sidecar_alloc_sweep(bool mapped) {
+    char col[1024], lnk[1030];
+    TEST_PATHF(col, "%s", ray_test_tmp(ENCFMT_TMP "/lk"));
+    TEST_PATHF(lnk, "%s.link", col);
+    ray_t* v = i64_ramp(8);
+    TEST_ASSERT_EQ_I(ray_col_save(v, col), RAY_OK);
+    ray_release(v);
+    FILE* f = fopen(lnk, "wb");
+    TEST_ASSERT_TRUE(f != NULL);
+    TEST_ASSERT_EQ_U(fwrite(LK_OOM_NAME, 1, LK_OOM_LEN, f), LK_OOM_LEN);
+    fclose(f);
+    int64_t want = ray_sym_intern(LK_OOM_NAME, LK_OOM_LEN);
+    TEST_ASSERT_TRUE(want >= 0);
+
+    char before[64], after[64];
+    size_t nb = 0, na = 0;
+    TEST_ASSERT_TRUE(lk_read(lnk, before, sizeof before, &nb));
+    TEST_ASSERT_EQ_U(nb, LK_OOM_LEN);
+
+    ray_mem_stats_t s0;
+    ray_mem_stats(&s0);
+    int64_t failed = 0;
+    for (int64_t n = 1; n <= 64; n++) {
+        ray_mem_trace_t t;
+        TEST_ASSERT_TRUE(ray_mem_trace_begin());
+        ray_alloc_fail_set_for_test(n, 1);
+        ray_t* r = mapped ? ray_col_mmap(col) : ray_col_load(col);
+        bool fired = ray_alloc_fail_armed_for_test() == 0;
+        ray_alloc_fail_set_for_test(0, 0);
+        if (!fired) {                   /* past the load's last allocation */
+            if (r && !RAY_IS_ERR(r)) ray_release(r); else if (r) ray_error_free(r);
+            ray_mem_trace_end(&t);
+            break;
+        }
+        if (r && !RAY_IS_ERR(r)) {
+            /* Loaded despite the failure: it must still be linked. */
+            bool linked = (r->attrs & RAY_ATTR_HAS_LINK) && r->link_target == want;
+            ray_release(r);
+            ray_mem_trace_end(&t);
+            TEST_ASSERT_FMT(linked, "%s, allocation %lld failed: loaded unlinked",
+                            mapped ? "mmap" : "load", (long long)n);
+        } else {
+            bool is_oom = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "oom") == 0;
+            const char* got = !r ? "NULL" : RAY_IS_ERR(r) ? ray_err_code(r) : "a value";
+            if (r) ray_error_free(r);       /* r is an error here, or NULL */
+            ray_mem_trace_end(&t);
+            TEST_ASSERT_FMT(is_oom, "%s, allocation %lld failed: got %s",
+                            mapped ? "mmap" : "load", (long long)n, got);
+            TEST_ASSERT_FMT(t.net_bytes == 0, "%s, allocation %lld failed: %lld bytes leaked",
+                            mapped ? "mmap" : "load", (long long)n, (long long)t.net_bytes);
+            ray_mem_stats_t s1;
+            ray_mem_stats(&s1);
+            TEST_ASSERT_FMT(s1.sys_mapped == s0.sys_mapped,
+                            "%s, allocation %lld failed: %zu file bytes still mapped",
+                            mapped ? "mmap" : "load", (long long)n,
+                            s1.sys_mapped - s0.sys_mapped);
+            failed++;
+        }
+        TEST_ASSERT_TRUE(lk_read(lnk, after, sizeof after, &na));
+        TEST_ASSERT_EQ_U(na, nb);
+        TEST_ASSERT_TRUE(memcmp(before, after, nb) == 0);
+    }
+    TEST_ASSERT_TRUE(failed > 0);
+
+    /* Retry with no fault armed: linked, same symbol id, sidecar untouched. */
+    ray_t* r = mapped ? ray_col_mmap(col) : ray_col_load(col);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_TRUE(r->attrs & RAY_ATTR_HAS_LINK);
+    TEST_ASSERT_EQ_I(r->link_target, want);
+    TEST_ASSERT_EQ_I(r->len, 8);
+    ray_release(r);
+    TEST_ASSERT_TRUE(lk_read(lnk, after, sizeof after, &na));
+    TEST_ASSERT_EQ_U(na, nb);
+    TEST_ASSERT_TRUE(memcmp(before, after, nb) == 0);
+    (void)remove(lnk);
+    (void)remove(col);
+    PASS();
+}
+
+static test_result_t test_link_sidecar_alloc_load(void)  { return link_sidecar_alloc_sweep(false); }
+static test_result_t test_link_sidecar_alloc_mmap(void)  { return link_sidecar_alloc_sweep(true); }
+
+/* A column with no sidecar keeps the ordinary semantics: it loads plain,
+ * with no error, on both the buddy-copy and the mapped load. */
+static test_result_t test_link_sidecar_absent_is_plain(void) {
+    char col[1024], lnk[1030];
+    TEST_PATHF(col, "%s", ray_test_tmp(ENCFMT_TMP "/lkabs"));
+    TEST_PATHF(lnk, "%s.link", col);
+    ray_t* v = i64_ramp(4);
+    TEST_ASSERT_EQ_I(ray_col_save(v, col), RAY_OK);
+    ray_release(v);
+    (void)remove(lnk);
+    ray_t* r = ray_col_load(col);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_FALSE(r->attrs & RAY_ATTR_HAS_LINK);
+    ray_release(r);
+    ray_t* m = ray_col_mmap(col);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(m));
+    TEST_ASSERT_FALSE(m->attrs & RAY_ATTR_HAS_LINK);
+    ray_release(m);
+    (void)remove(col);
+    PASS();
+}
+#endif
+
 const test_entry_t encfmt_entries[] = {
+#ifdef DEBUG
+    { "encfmt/link_sidecar_alloc_load",   test_link_sidecar_alloc_load,   encfmt_setup, encfmt_teardown },
+    { "encfmt/link_sidecar_alloc_mmap",   test_link_sidecar_alloc_mmap,   encfmt_setup, encfmt_teardown },
+    { "encfmt/link_sidecar_absent_plain", test_link_sidecar_absent_is_plain, encfmt_setup, encfmt_teardown },
+#endif
     { "encfmt/discriminator_pairs",       test_discriminator_pairs,       encfmt_setup, encfmt_teardown },
     { "encfmt/discriminator_cross_pairs", test_discriminator_cross_pairs, encfmt_setup, encfmt_teardown },
     { "encfmt/gen0_writer_zeroes_aux",    test_gen0_writer_zeroes_aux,    encfmt_setup, encfmt_teardown },

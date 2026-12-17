@@ -3070,43 +3070,168 @@ static bool load_path_is_absolute(const char* p) {
     return false;
 }
 
-/* Where a relative load path is looked for after the working directory:
- * below $RAYFORCE_HOME, q's QHOME fallback (#506).  Fills `alt` with the
- * candidate and returns true when a home is set and the path is relative. */
-static bool load_home_candidate(const char* path, char* alt, size_t cap) {
-    if (load_path_is_absolute(path)) return false;
-    const char* home = getenv("RAYFORCE_HOME");
-    if (!home || !*home) return false;
-    size_t hl = strlen(home);
-    while (hl > 1 && (home[hl - 1] == '/' || home[hl - 1] == '\\')) hl--;
-    int n = snprintf(alt, cap, "%.*s/%s", (int)hl, home, path);
-    return n > 0 && (size_t)n < cap;
+#if defined(RAY_OS_WINDOWS)
+#define LOAD_PATH_SEP ';'
+typedef FILE* load_handle_t;
+static load_handle_t load_open(const char* p) { return fopen(p, "r"); }
+static bool load_opened(load_handle_t h) { return h != NULL; }
+#else
+#define LOAD_PATH_SEP ':'
+typedef int load_handle_t;
+static load_handle_t load_open(const char* p) { return open(p, O_RDONLY); }
+static bool load_opened(load_handle_t h) { return h >= 0; }
+#endif
+
+/* The directories a relative load path is looked for in after the working
+ * directory: $RAYFORCE_HOME, one literal directory, q's QHOME fallback
+ * (#506), then each entry of $RAYFORCE_PATH in order, split at ':' (';' on
+ * Windows) with empty entries skipped (#2089).  `*env` is NULL before the
+ * first call; each call yields the next directory as (dir, len) with its
+ * trailing separators dropped, and false when there is none left. */
+static bool load_next_dir(const char** env, const char** dir, size_t* len) {
+    if (!*env) {
+        *env = getenv("RAYFORCE_PATH");
+        if (!*env) *env = "";
+        const char* home = getenv("RAYFORCE_HOME");
+        if (home && *home) { *dir = home; *len = strlen(home); goto strip; }
+    }
+    while (**env == LOAD_PATH_SEP) (*env)++;
+    if (!**env) return false;
+    *dir = *env;
+    while (**env && **env != LOAD_PATH_SEP) (*env)++;
+    *len = (size_t)(*env - *dir);
+strip:
+    while (*len > 1 && ((*dir)[*len - 1] == '/' || (*dir)[*len - 1] == '\\')) (*len)--;
+    return true;
 }
 
-/* (load path) — read and evaluate a Rayfall script file via mmap.
- *
- * A relative path is resolved against the working directory first and,
- * when that does not exist and RAYFORCE_HOME is set, below the home;
- * an absolute path is used as given.  Nested loads follow the same rule
- * (relative to the working directory, not to the loading file, as q
- * does).  The path that was actually opened is what (.sys.args)
- * reports as `source` while the file runs. */
-ray_t* ray_load_file_fn(ray_t* path_obj) {
-    if (path_obj->type != -RAY_STR) return ray_error("type", "load: path must be str, got %s", ray_type_name(path_obj->type));
-    const char* path = ray_str_ptr(path_obj);
-    if (!path) return ray_error("domain", "load: empty path");
-    size_t path_len = ray_str_len(path_obj);
-    char alt[4096];
+/* Whether $RAYFORCE_PATH names at least one directory.  Without one the
+ * search is the working directory and the home only, and the message for a
+ * missing file is the one from before RAYFORCE_PATH (#506), byte for byte. */
+static bool load_path_has_entries(void) {
+    const char* p = getenv("RAYFORCE_PATH");
+    for (; p && *p; p++)
+        if (*p != LOAD_PATH_SEP) return true;
+    return false;
+}
 
+/* Candidates whose path is this long or longer are not opened, as the home
+ * was not before RAYFORCE_PATH. */
+#define LOAD_CAND_MAX 4096
+/* The most candidates the message can name: each takes at least 4 bytes. */
+#define LOAD_SHOWN_MAX 64
+
+/* Open `path` for load.  The working directory's is tried first; only when
+ * it does not exist (ENOENT) and the path is relative, the directories of
+ * load_next_dir in order, each again only after ENOENT.  Any other failure
+ * stops the search and names the path that failed; with the home alone, a
+ * failure there reads as before RAYFORCE_PATH (#506).  On success the answer is NULL, `*h` is
+ * open and `*found` is NULL (the path itself) or the candidate that was
+ * opened, which the caller frees with ray_free_raw.  On failure it is the
+ * error to raise.  When nothing exists it names the paths tried, in order:
+ * with RAYFORCE_PATH set, as many whole paths as the 255-byte message holds
+ * followed by the count of the rest, so the named ones and the count add up
+ * to every candidate, the home included. */
+static ray_t* load_open_search(const char* path, load_handle_t* h, char** found) {
+    *found = NULL;
+    *h = load_open(path);
+    if (load_opened(*h)) return NULL;
+    int e = errno;
+    if (e != ENOENT || load_path_is_absolute(path))
+        return ray_error("io", "load \"%s\": %s", path, strerror(e));
+
+    bool list = load_path_has_entries();
+    char* home_cand = NULL;         /* home only: the one candidate tried */
+    char tried[256];                /* list: the candidates named, quoted */
+    size_t ends[LOAD_SHOWN_MAX];    /* where each named one ends in tried */
+    size_t tl = 0;
+    int nshown = 0, ntotal = 0;
+    bool full = false;              /* a candidate did not fit: no more named */
+
+    size_t pl = strlen(path);
+    const char* env = NULL;
+    const char* dir;
+    size_t dl;
+    while (load_next_dir(&env, &dir, &dl)) {
+        if (dl + 1 + pl >= LOAD_CAND_MAX) {
+            if (list) { ntotal++; full = true; }
+            continue;
+        }
+        char* cand = (char*)ray_alloc_raw(dl + 1 + pl + 1);
+        if (!cand) { ray_free_raw(home_cand); return ray_error("oom", NULL); }
+        memcpy(cand, dir, dl);
+        cand[dl] = '/';
+        memcpy(cand + dl + 1, path, pl + 1);
+        *h = load_open(cand);
+        if (load_opened(*h)) { ray_free_raw(home_cand); *found = cand; return NULL; }
+        e = errno;
+        if (!list) { ntotal++; home_cand = cand; continue; }
+        if (e != ENOENT) {
+            ray_t* err = ray_error("io", "load \"%s\": %s", cand, strerror(e));
+            ray_free_raw(cand);
+            ray_free_raw(home_cand);
+            return err;
+        }
+        ntotal++;
+        size_t need = strlen(cand) + 2 + (nshown ? 2 : 0);
+        if (!full && nshown < LOAD_SHOWN_MAX && tl + need < sizeof(tried)) {
+            tl += (size_t)snprintf(tried + tl, sizeof(tried) - tl, "%s\"%s\"", nshown ? ", " : "", cand);
+            ends[nshown++] = tl;
+        } else {
+            full = true;
+        }
+        ray_free_raw(cand);
+    }
+
+    if (!list) {
+        if (!home_cand) return ray_error("io", "load \"%s\": %s", path, strerror(ENOENT));
+        ray_t* err = ray_error("io", "load \"%s\": %s (also tried \"%s\")", path, strerror(ENOENT), home_cand);
+        ray_free_raw(home_cand);
+        return err;
+    }
+
+    /* Name the longest run of candidates that fits with the count of the
+     * rest; when even the first does not, count them all. */
+    const size_t cap = sizeof(tried) - 1;
+    const size_t open_len = sizeof(" (also tried ") - 1;
+    char count[32];
+    int cn = snprintf(count, sizeof(count), "%d path%s)", ntotal, ntotal == 1 ? "" : "s");
+    size_t count_len = cn < 0 ? 0 : (size_t)cn;
+    /* The start of the message, `load "<path>": <cause>`, gets what is left
+     * once the opening and the complete count are reserved.  A path too
+     * long for that is cut and marked with "..." inside its quotes, at a
+     * UTF-8 character boundary, so the count is never lost to it. */
+    const char* cause = strerror(ENOENT);
+    const char* ell = "...";
+    size_t fixed = sizeof("load \"\": ") - 1 + strlen(cause);
+    size_t budget = cap - open_len - count_len;
+    size_t keep = pl;
+    if (fixed + pl > budget) {
+        keep = budget > fixed + 3 ? budget - fixed - 3 : 0;
+        while (keep > 0 && ((unsigned char)path[keep] & 0xC0) == 0x80) keep--;
+    } else {
+        ell = "";
+    }
+    char head[256];
+    int hn = snprintf(head, sizeof(head), "load \"%.*s%s\": %s", (int)keep, path, ell, cause);
+    size_t hl = hn < 0 ? 0 : (size_t)hn;
+    if (nshown == ntotal && hl + open_len + tl + 1 <= cap)
+        return ray_error("io", "%s (also tried %s)", head, tried);
+    for (int k = nshown < ntotal ? nshown : nshown - 1; k > 0; k--) {
+        char more[32];
+        int ml = snprintf(more, sizeof(more), " and %d more)", ntotal - k);
+        if (hl + open_len + ends[k - 1] + (size_t)ml <= cap)
+            return ray_error("io", "%s (also tried %.*s%s", head, (int)ends[k - 1], tried, more);
+    }
+    return ray_error("io", "%s (also tried %s", head, count);
+}
+
+/* Read and evaluate the script open as `h`; `path` is what (.sys.args)
+ * reports as `source` while it runs and what its errors name. */
+static ray_t* load_eval_opened(load_handle_t h, const char* path, size_t path_len) {
 #if defined(RAY_OS_WINDOWS)
     /* Windows: fall back to fread */
-    FILE* fp = fopen(path, "r");
-    if (!fp && errno == ENOENT && load_home_candidate(path, alt, sizeof(alt))) {
-        fp = fopen(alt, "r");
-        if (!fp) return ray_error("io", "load \"%s\": %s (also tried \"%s\")", path, strerror(ENOENT), alt);
-        path = alt; path_len = strlen(alt);
-    }
-    if (!fp) return ray_error("io", "load \"%s\": %s", path, strerror(errno));
+    FILE* fp = h;
     fseek(fp, 0, SEEK_END);
     long sz = ftell(fp);
     fseek(fp, 0, SEEK_SET);
@@ -3136,13 +3261,7 @@ ray_t* ray_load_file_fn(ray_t* path_obj) {
     /* Every failure names the file and the OS cause: a bare `io` from a
      * script's load is indistinguishable from an IPC, journal or storage
      * failure and sends diagnosis the wrong way (#505). */
-    int fd = open(path, O_RDONLY);
-    if (fd < 0 && errno == ENOENT && load_home_candidate(path, alt, sizeof(alt))) {
-        fd = open(alt, O_RDONLY);
-        if (fd < 0) return ray_error("io", "load \"%s\": %s (also tried \"%s\")", path, strerror(ENOENT), alt);
-        path = alt; path_len = strlen(alt);
-    }
-    if (fd < 0) return ray_error("io", "load \"%s\": %s", path, strerror(errno));
+    int fd = h;
     struct stat st;
     if (fstat(fd, &st) < 0 || st.st_size < 0) {
         int e = errno; close(fd);
@@ -3176,6 +3295,29 @@ ray_t* ray_load_file_fn(ray_t* path_obj) {
     ray_eval_request_end();   /* a no-op when loaded from a running request */
     return result;
 #endif
+}
+
+/* (load path) — read and evaluate a Rayfall script file via mmap.
+ *
+ * A relative path is resolved against the working directory first and,
+ * when that does not exist, below RAYFORCE_HOME and then below each
+ * RAYFORCE_PATH entry (load_open_search); an absolute path is used as
+ * given.  Nested loads follow the same rule (relative to the working
+ * directory, not to the loading file, as q does).  The path that was actually opened is what (.sys.args)
+ * reports as `source` while the file runs. */
+ray_t* ray_load_file_fn(ray_t* path_obj) {
+    if (path_obj->type != -RAY_STR) return ray_error("type", "load: path must be str, got %s", ray_type_name(path_obj->type));
+    const char* path = ray_str_ptr(path_obj);
+    if (!path) return ray_error("domain", "load: empty path");
+    size_t path_len = ray_str_len(path_obj);
+    char* found;
+    load_handle_t h;
+    ray_t* err = load_open_search(path, &h, &found);
+    if (err) return err;
+    if (found) { path = found; path_len = strlen(found); }
+    ray_t* result = load_eval_opened(h, path, path_len);
+    ray_free_raw(found);
+    return result;
 }
 
 static ray_t* write_file_data(ray_t* path_obj, const void* data, size_t len,

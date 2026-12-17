@@ -116,6 +116,8 @@ static inline bool ray_fn_query_rowwise(const ray_t* fn) {
 ray_err_t ray_env_init(void);
 void     ray_env_destroy(void);
 ray_t*    ray_env_get(int64_t sym_id);
+/* Borrowed flat lookup just below the current (topmost) query frame. */
+ray_t*    ray_env_get_before_query(int64_t sym_id);
 /* Borrowed flat global binding, ignoring local/query frames. */
 ray_t*    ray_env_get_global(int64_t sym_id);
 bool      ray_env_query_only_rowwise(int64_t sym_id);

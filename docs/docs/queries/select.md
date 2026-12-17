@@ -70,9 +70,16 @@ every projection after it:
 ;   840 841
 ```
 
-Inside an aggregate, `my.X` can read a dictionary produced by an earlier
-projection. The aggregate sees the member itself, not the global `my.X`
-and not a slice of the member indexed by the group's source rows:
+That applies to arithmetic on the alias, as `p2` above shows. Inside an
+aggregate in a select without `by:`, which of the two an alias that shadows
+a source column reads depends on the other outputs of the select, so do not
+rely on it; give the alias a name that is no source column. The next
+section has the examples.
+
+Inside an aggregate, `my.X` can read the `X` member of a dictionary produced
+by an earlier projection ([#2793](https://github.com/RayforceDB/rayforce/issues/2793)).
+The aggregate sees the entire member, even when the group has fewer rows
+or the global `my.X` holds a different vector.
 
 ```lisp
 (set t (table [v g] (list [1 2 3 4] [0 0 0 1])))
@@ -87,6 +94,115 @@ select, a visible `let` binding of `my` or `my.X` can also hide the alias. Witho
 reads that column rather than looking up `X` in the alias. As with other
 [column aggregates](../language/math.md#first-last-nulls), it skips nulls:
 `[0Nl 22 33 0Nl]` gives `22` for `first` and `33` for `last`.
+
+Without `by:`, a later aggregate can read the single value of an earlier
+scalar aggregate such as `sum`, `count`, `min` or `avg` of a numeric column.
+Give the output a name that differs from every source column. In the
+first two queries, the plain name `my` reads the sum, even inside arithmetic.
+Avoid mixing the alias and a source column in the same aggregate argument.
+In the third query, `(+ my v)` uses the global `5` and the first value
+`300`, giving `305`.
+
+```lisp
+(set t (table [v g] (list [300 100 200 400 500 600] [0 1 2 0 1 2])))
+(set my 5)
+(at (select {my: (sum v) r: (first my) from: t}) 'r)       ; [2100]
+(at (select {my: (sum v) r: (count (+ my 0)) from: t}) 'r) ; [1]
+(at (select {my: (sum v) r: (first (+ my v)) from: t}) 'r) ; [305]
+```
+
+If `where:` keeps no rows or the source is empty, the sum is still one
+value. In this example `(first my)` then gives `0` and `(count my)` gives `1`.
+
+In tests, `(first (+ my 0))` still returns the sum after 64 nested
+additions of zero. The available stack varies by build and thread, so
+no stack size or nesting depth is guaranteed. The parser separately
+limits nesting to 1024 levels. On platforms that
+report thread stack bounds, if the binding walk detects too little stack
+space, `select` raises `limit` with the message
+`select: expression nested too deep for this thread's stack`.
+
+The planner sizes its output arrays to the select. Tests cover up to 130
+outputs, with `my: (sum v)` followed by separately named `(first my)` and
+`(count my)` outputs. These direct outputs do not consume hidden aggregate
+slots. The scalar aggregate split still has a 64-slot limit for hidden
+aggregates in arithmetic. The vector binding case below sizes storage by
+the reductions in independent scalar arithmetic instead: `(+ (sum x) 1)`
+uses one slot, `(+ (sum x) (max x))` two. Even 33 such pairs leave the
+vector in one cell, with or without a `where:` keeping rows.
+
+When `first` or `last` selects a vector from a list column, a later aggregate
+can read the vector itself. Independent scalar aggregate arithmetic keeps
+that vector in one cell; arithmetic on the vector can produce rows instead.
+
+```lisp
+(set tl (table [l] (list (list [1 2 3] [4 5]))))
+(at (select {a: (first l) r: (count a) from: tl}) 'a) ; (list [1 2 3])
+(at (select {a: (first l) r: (count a) from: tl}) 'r) ; [3]
+(at (select {a: (first l) r: (first a) from: tl}) 'r) ; [1]
+(at (select {a: (last l) r: (count a) from: tl}) 'r)  ; [2]
+```
+
+The deep arithmetic example above is specific to scalar aliases. A vector
+alias more than 32 levels inside an aggregate argument raises a `name`
+error, as can a scalar alias under non-elementwise calls such as `reverse`.
+
+The scalar aggregate rule does not cover an intermediate expression
+such as `k: (+ a 1)`. Its shape matters, as these examples with `t` show.
+
+```lisp
+(at (select {a: (sum v) k: (+ a 1) r: (first k) from: t}) 'r)       ; [2101]
+(at (select {a: (sum v) k: (+ a 1) r: (count k) from: t}) 'r)       ; [1]
+(at (select {a: (sum v) k: (+ a [1 2 3]) r: (count k) from: t}) 'r) ; [3 3 3]
+```
+
+When the output reuses the name of a source column, as `v: (sum v)` does,
+arithmetic on `v` in a later output reads the sum:
+
+```lisp
+(set t (table [v g] (list [300 100 200 400 500 600] [0 1 2 0 1 2])))
+(at (select {v: (sum v) r: (+ v 1) from: t}) 'r)   ; [2101]
+```
+
+What an aggregate of `v` reads in that select is not settled, and is not a
+guarantee. The current behaviour, recorded only to describe it: with
+`{v: (sum v) r: (count v) from: t}`, where every output is an aggregate,
+`r` is `[6]`, the source rows. Adding `s: v`, `s: 7` or
+`s: (+ (sum g) 1)` changes `r` to `[1]`, the sum; adding another aggregate
+such as `s: (sum g)` does not. Either reading may change. Do not rely on
+either one in a select without `by:`; give the output a name that is no
+source column. With `w: (sum v)`, `(count v)` reads the source column and
+`(+ w 1)` reads the sum, beside the other outputs tested here:
+
+```lisp
+(at (select {w: (sum v) r: (count v) from: t}) 'r)                  ; [6]
+(at (select {w: (sum v) r: (count v) s: (+ (sum g) 1) from: t}) 'r) ; [6]
+(at (select {w: (sum v) r: (count v) s: (+ w 1) from: t}) 's)       ; [2101]
+```
+
+Only the plain, unquoted name binds this way:
+
+- `(count 'my)` is a quoted symbol, not the output, and still counts the
+  source rows.
+- A function parameter named `my` takes precedence over the output, and a
+  `let` of `my` written inside the argument reads its own value.
+- An output written after the aggregate does not bind the name, so the
+  aggregate reads the global `my`.
+- Under `by:` the same reference is the `domain` error of an aggregate of an
+  alias, as the rules below describe.
+
+```lisp
+(set t (table [v g] (list [300 100 200 400 500 600] [0 1 2 0 1 2])))
+(set my (dict ['X 'Y] (list [10 20 30] 7)))
+(at (select {my: (sum v) r: (count my) from: t}) 'r)    ; [1]
+(at (select {my: (sum v) r: (first my) from: t}) 'r)    ; [2100]
+(at (select {my: (sum v) r: (count (+ my 0)) from: t}) 'r) ; [1]
+(at (select {my: (sum v) r: (first my) from: t where: (> v 9999)}) 'r) ; [0]
+(at (select {my: (sum v) r: (count 'my) from: t}) 'r)   ; [6]
+(at (select {r: (count my) my: (sum v) from: t}) 'r)    ; [2]
+((fn [my] (at (select {my: (sum v) r: (count my) from: t}) 'r)) [1 2 3]) ; [3]
+(at (select {my: (sum v) r: (count (do (let my [1 2 3]) my)) from: t}) 'r) ; [3]
+```
 
 Only projections see aliases. `where:` and `by:` are evaluated against the
 source table, so `where: (> notional 100000)` raises `schema` — filter on
@@ -1757,7 +1873,7 @@ a column of indexes), and an aggregate inside a call such as
   The dotted name is that `at` for the helper's value too, so its column is
   placed as the column beside any other output, one with an effect such as
   `(set n 1)` among them ([#2591](https://github.com/RayforceDB/rayforce/issues/2591)).
-  The walk of a dotted name reads the container's member first and calls
+  A dotted name reads the container's member first and calls
   a function of that name only when there is no such member, so `P.count`
   over a table with a `count` column is that column.  Such a helper is
   called once too: `(fn [x] (+ x P.count))`, and one whose member is
@@ -2134,16 +2250,22 @@ inside arithmetic or an `if` too, and beside outputs that read the rows
 bound to `2` over three rows, `(* (sum c) 2)` is one row, `12` (`0` over no
 row), as an aggregate of the rows inside arithmetic is; `{a: (sum c) r: (* a
 2)}` is `6` and `12`; `(+ (sum c) n)` adds `6` to each row's `n`, and under
-a `where:` keeping two rows adds `4`. An aggregate an `if` reaches only
-past its first test, in an arm or a later test, raises only when the `if`
-gets to it, as in the direct call: with `i` = `[3 1 4 1]` and `s` a SYM
-column, `(if (> (sum i) 50) (+ (sum s) (sum [1 2])) (+ [1 2] 1))` is
-`[2 3]`, with or without a `where:`, and with the test `(> (sum i) 8)` it
+a `where:` keeping two rows adds `4`. For outputs that also read rows,
+each of 65 outputs `(+ (sum c) n)`, or of 33
+outputs `(+ (+ (sum c) (prod c)) n)`, answers as it does alone
+([#2984](https://github.com/RayforceDB/rayforce/issues/2984)). An aggregate
+an `if` reaches only past its first test, in an arm or a later test, raises
+only when the `if` gets to it, as in the direct call: with `i` = `[3 1 4 1]`
+and `s` a SYM column, `(if (> (sum i) 50) (+ (sum s) (sum [1 2])) (+ [1 2] 1))`
+is `[2 3]`, with or without a `where:`, and with the test `(> (sum i) 8)` it
 raises `type`; before, the select without a `where:` raised `type` either
 way ([#2971](https://github.com/RayforceDB/rayforce/issues/2971)). A select
 that answers answers as before, the arms' types together: `(if (> (sum i)
 5) 7 (avg [1 2]))` is `[7.0]`. A select whose outputs or `where:` have an
-effect still computes every such aggregate, so that no effect runs twice. Beside outputs that read the rows, an
+effect still computes every such aggregate, so that no effect runs twice.
+This holds for an `if` written in the output itself; an `if` inside a named
+helper the output calls is still read with every aggregate computed first
+(#2971 remains open for that case). Beside outputs that read the rows, an
 output holding such an aggregate keeps the shape any output holding an
 aggregate has ([#2045](https://github.com/RayforceDB/rayforce/issues/2045)):
 when the evaluator assembles it, a vector as long as the kept rows is its
@@ -2185,7 +2307,7 @@ as a row output a vector of another length than the table is the
 through a table's column, an accessor (`d.dd`) or a call (`gp.read`), and
 a dict read by key (`(at my 'U)`), read as before. An earlier output named
 like the path's first segment hides the global, under `by:` as without it:
-the path walks the output's value, its member when the output is a dict
+the path reads the output's value, its member when the output is a dict
 (`(+ (sum v) my.X)` beside `my: (dict ['X] (list 5))` is each group's sum
 plus 5, as `(at my 'X)` reads it). If `my: (sum v)` supplies a number
 instead, `(count my.X)` raises `domain` with `by:` and `name` without it

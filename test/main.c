@@ -955,6 +955,7 @@ void ray_test_hooks_off(void) {
     ray_group_test_route(0);
     ray_query_test_cd_route(0);
     ray_query_test_cancel_net_off(false);
+    ray_query_test_fail_bind_grow(0);
     ray_query_test_cd_firstn_set_max(-1);
     ray_group_test_fail_scalar_alloc(0);
     ray_group_test_scalar_grain(0);
@@ -1314,11 +1315,46 @@ static test_status_t run_job(const test_job_t* j, int* pass, int* fail, int* ski
     return *pass != p0 ? TEST_PASS : *skip != s0 ? TEST_SKIP : TEST_FAIL;
 }
 
+/* Whether the scratch root's directory can stand for "/tmp" in a fixture.
+ * The root replaces "/tmp" in Rayfall strings and in .sys.exec shell lines,
+ * most of them unquoted (rm -rf /tmp/x), so it must stay one shell word that
+ * the shell and the Rayfall reader leave as written: no blank (rm -rf "/a b/x"
+ * would remove /a and b/x), quote, backslash, $, `, glob, ;, & | < > ( ),
+ * '%' (a (format ...) placeholder), control character or leading '-'.  Bytes
+ * from 0x80 up (UTF-8 names) mean nothing to either.  Allow literal ~ in
+ * Windows short names (RUNNER~1), but not where shells can expand it: at
+ * the start of a word or after a colon in an assignment.  NULL when `dir` is
+ * fine, else the offending character's position. */
+static const char* tmp_root_unsafe(const char* dir) {
+    if (*dir == '-') return dir;
+    for (const char* p = dir; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '~' && p != dir && p[-1] != ':') continue;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c >= 0x80 || strchr("/._-+,:@", c)) continue;
+        return p;
+    }
+    return NULL;
+}
+
 /* Point this process's scratch root at /tmp/rayforce_t.<pid> and create it.
- * A forked worker calls it again so no two processes share a file. */
+ * A forked worker calls it again so no two processes share a file.  A TMPDIR
+ * the fixtures cannot name safely (tmp_root_unsafe) stops the run before
+ * anything is created, removed or run, with status 2. */
 static int tmp_root_init(void) {
     const char* test_tmp = getenv("TMPDIR");
     if (!test_tmp || !*test_tmp) test_tmp = "/tmp";
+    const char* bad = tmp_root_unsafe(test_tmp);
+    if (bad) {
+        unsigned char c = (unsigned char)*bad;
+        fprintf(stderr,
+                "TMPDIR \"%s\" is not supported: %s%c (0x%02x) at byte %d; test fixtures pass "
+                "scratch paths unquoted to the shell. Use a TMPDIR of letters, digits, "
+                "non-ASCII bytes and / . _ - + , : @ ~ only; no leading '-' or '~', and no ':~'.\n",
+                test_tmp, c == '-' ? "leading " : "", c >= 0x20 && c < 0x7f ? (char)c : '?', c,
+                (int)(bad - test_tmp));
+        return -1;
+    }
     int dir_len = (int)strlen(test_tmp);
     while (dir_len > 0 && test_tmp[dir_len - 1] == '/') dir_len--;   /* TMPDIR=/x/ names /x/rayforce_t.<pid>, not /x//... */
     int tmp_len = snprintf(g_tmp_root, sizeof g_tmp_root, "%.*s/rayforce_t.%ld", dir_len, test_tmp, (long)getpid());

@@ -32,9 +32,13 @@ A string column file written by the current engine stores the content hash of ev
 
 | Function | Description |
 |---|---|
-| `ray_col_save(vec, path)` | Write a vector to a column file. Handles slices, sentinel nulls, and string pools transparently. |
+| `ray_col_save(vec, path)` | Write a vector to a column file. Handles slices, sentinel nulls, and string pools transparently. A linked column's `<path>.link` sidecar is written with it, staged first as `<path>.link.tmp` (the path plus 9 bytes). If that name cannot be created, for instance because it is past the operating system's path limit (a column path of 1015 bytes or more where `PATH_MAX` is 1024, as on macOS), the save fails with `RAY_ERR_IO` and the existing column and sidecar are left unchanged. A path longer than 1019 bytes is refused the same way. |
 | `ray_col_load(path)` | Read a column file into a heap-allocated vector. The file is read entirely into memory. |
 | `ray_col_mmap(path)` | Memory-map a column file. A generation-0 file is zero-copy: the returned vector points directly into the mapped file pages. Ideal for large datasets that exceed available RAM. A compressed (generation-2) file is mapped too, but the column decodes into heap memory the first time it is read. |
+
+Staging a sidecar does not make the two renames atomic as a pair. The save replaces the column first. If the final rename to `<path>.link` fails, the save reports an error but does not roll back the new column. It tries to remove any stale sidecar file, so the new column may load without a link.
+
+Both `ray_col_load` and `ray_col_mmap` check `<path>.link` for I32 and I64 columns at any path length the filesystem can open. A missing or unreadable sidecar leaves the column unlinked. If there is not enough memory for the sidecar path, its contents, or the interned target name, the read fails with `RAY_ERR_OOM` instead: saving a seemingly unlinked column could otherwise erase its link.
 
 ```c
 // Save a vector

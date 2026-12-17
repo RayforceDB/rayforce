@@ -6392,7 +6392,10 @@ static test_result_t test_ipc_oversize_shared_value_refused(void) {
 /* Loopback replies are uncompressed here. The framing test separately
  * forces compression on the oversized logical value. */
 static test_result_t test_ipc_oversize_response_error(void) {
-    const char* expr = "(take (enlist (take 0x00 4194304)) 65)";
+    /* Tile a byte vector so take uses bulk copies. Filling 4 MiB one atom
+     * at a time can consume the request deadline under sanitizers. The
+     * 65 references still expand to 260 MiB on the wire. */
+    const char* expr = "(take (enlist (take [0x00] 4194304)) 65)";
     ray_t* local = ray_eval_str(expr);
     bool oversized = local && !RAY_IS_ERR(local) &&
                      ray_serde_size(local) > RAY_IPC_BODY_MAX_BYTES;
@@ -6407,6 +6410,7 @@ static test_result_t test_ipc_oversize_response_error(void) {
         ray_test_server_stop(&srv);
         TEST_ASSERT(false, "connect for oversized response");
     }
+    uint64_t serial = ray_ipc_handle_serial(h);
     ray_t* q = ray_str(expr, strlen(expr));
     if (!q || RAY_IS_ERR(q)) {
         if (RAY_IS_ERR(q)) ray_error_free(q);
@@ -6416,9 +6420,9 @@ static test_result_t test_ipc_oversize_response_error(void) {
     }
     ray_t* r = ray_ipc_send_timeout(h, q, 2000);
     ray_release(q);
-    /* The following same-handle request distinguishes a clean error reply
-     * from a peer rejecting an oversized frame and closing the stream. */
-    bool limit_error = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "io") == 0;
+    /* A timeout also returns io, but closes the connection. */
+    bool limit_error = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "io") == 0 &&
+                       ray_err_msg(r) && strstr(ray_err_msg(r), "decoded payload limit");
     if (RAY_IS_ERR(r)) ray_error_free(r);
     else if (r) ray_release(r);
 
@@ -6433,10 +6437,14 @@ static test_result_t test_ipc_oversize_response_error(void) {
         else if (r) ray_release(r);
         ray_release(q);
     } else if (RAY_IS_ERR(q)) ray_error_free(q);
+    bool same_connection = serial != 0 && ray_ipc_handle_serial(h) == serial;
     ray_ipc_close(h);
+    bool closed = ray_ipc_handle_serial(h) == 0;
     ray_test_server_stop(&srv);
     TEST_ASSERT_TRUE(limit_error);
     TEST_ASSERT_TRUE(healthy);
+    TEST_ASSERT_TRUE(same_connection);
+    TEST_ASSERT_TRUE(closed);
     PASS();
 }
 

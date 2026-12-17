@@ -2092,6 +2092,10 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
         ((ray_t**)ray_data(lambda))[0] = params;
         ((ray_t**)ray_data(lambda))[1] = body;   /* not-a-table */
         LAMBDA_CLOSURE(lambda) = closure;
+        /* The sender kept only the captures the closure can reach, every
+         * one when it may read names at run time (#2785): its body binds
+         * every capture it brings. */
+        if (closure) lambda->attrs |= RAY_FN_CAPALL;
         if (closure) ray_closure_note();
         else ray_closure_note_text(body);
         if (g_serde_keep_marks && (lam_attrs & RAY_SERDE_LAMBDA_TRUSTED)) {
