@@ -244,7 +244,7 @@ typedef struct dom_blk_s {
      * the blocks before the last one are this image's for good; the last
      * block's hash and the sum of them all are the header's as it was
      * read, kept here, and a remount holds the slots to that sum
-     * (dom_blk_bh_state).  Its inode and size tell a file cut or grown in
+     * (dom_blk_bh_usable).  Its inode and size tell a file cut or grown in
      * place, which no writer does. */
     bool           bh_mapped;
     uint64_t       bh_ino;
@@ -1279,11 +1279,9 @@ static dom_blk_t* dom_ix_load(const char* path, const uint8_t* map, size_t size,
  * one.  The last block's hash, which an append replaces, is in the header,
  * with the sum of all the hashes: an open keeps both and reads no slot (a
  * table's open stays at the header's page); a remount sums the slots
- * against them (dom_blk_bh_state): a mismatch there is a write over the
- * file since the open (the slots agree with the records the mapping shows:
- * refused), or a sidecar damaged before it (they do not: the records are
- * hashed and the sidecar written anew).  The slot of the last block is
- * read only then.
+ * against them (dom_blk_bh_usable), so a mismatch there is a write over
+ * the file since the open, or a sidecar left damaged: refused whole.  The
+ * slot of the last block is never read.
  *
  * A process that dies between the slots and the header leaves the header
  * of the image before: stale for the file, which has its new count by then,
@@ -1348,7 +1346,7 @@ int64_t ray_sym_domain_test_ixh_written(void) { return atomic_load(&g_ixh_writte
  * slots (*m / *msz, for the caller to keep while the hashes are used) and
  * its header (*x: the last block's hash and the sum), or NULL.  Only the
  * header is read: the slots are paged in when a remount compares them
- * (dom_blk_bh_state sums them against the header kept here). */
+ * (dom_blk_bh_usable sums them against the header kept here). */
 static const uint64_t* dom_ixh_load(const char* path, int64_t count, const ray_file_id_t* id,
                                     void** m, size_t* msz,
                                     ray_file_id_t* hid_out, dom_ixhh_t* x) {
@@ -1398,42 +1396,23 @@ static bool dom_ixh_last_matches(const dom_blk_t* b, const uint8_t* map, size_t 
 }
 
 /* Before a remount compares against the hashes of the image a domain
- * read: 1 when they are usable; 0 when the mapped sidecar's slots do not
- * sum to what its header said at open; -1 when the sidecar was cut or
- * grown under the mapping, told by its size before a slot past its end
- * could be read (refused: no writer does that).  An append leaves the
- * slots of the blocks before the image's last one as they were, so they
- * and the last block's hash still sum to the header kept at open.  When
- * they do not, the sidecar was written over since (a copy in place over
- * the root), or it was not this image's at open, which reads its header
- * only (a crash between an append's slots and its header: never synced);
- * dom_blk_bh_off_records tells the two apart.  Hashes of the domain's own
- * (a walk, or computed for want of a sidecar) are always usable. */
-static int dom_blk_bh_state(const char* path, const dom_blk_t* b) {
-    if (!b->bh_mapped) return 1;
+ * read: false when the sidecar the domain mapped was written over in place
+ * since it was opened, which no writer does: the remount is refused.  An
+ * append leaves the slots of the blocks before the image's last one as
+ * they were, so they and the last block's hash still sum to what the
+ * header said at open.  When they do not, the file was written over (a
+ * copy in place over the root; a damaged disk is no case of its own).  A
+ * file cut or grown under the mapping is that too, told by its size before
+ * a slot past its end could be read.  Hashes of the domain's own (a walk,
+ * or computed for want of a sidecar) are always usable. */
+static bool dom_blk_bh_usable(const char* path, const dom_blk_t* b) {
+    if (!b->bh_mapped) return true;
     char hp[PATH_MAX];
     struct stat st;
     if (dom_ix_name(hp, sizeof(hp), path, "h") && stat(hp, &st) == 0 &&
         (uint64_t)st.st_ino == b->bh_ino && (size_t)st.st_size != b->bh_msz)
-        return -1;
-    return dom_ixh_sum(b->bh, b->n, b->bh_last) == b->bh_sum ? 1 : 0;
-}
-
-/* For a mapped sidecar whose slots no longer sum (dom_blk_bh_state 0):
- * whether some slot (a block before the image's last one; the last
- * block's hash is the header's, kept and checked against its records at
- * open) differs from the hash of its block's records in the domain's
- * mapping `map`.  A sidecar copied in place with the records it
- * was written for agrees with them (the mapping shows the copy too): the
- * remount is refused.  One that disagrees holds no image's hashes: it is
- * damaged, and the remount hashes the records and writes it anew.  Reads
- * every record of the image: a repair, rare. */
-static bool dom_blk_bh_off_records(const dom_blk_t* b, const uint8_t* map) {
-    for (int64_t k = 0; k < b->n - 1; k++) {
-        uint64_t lo = b->ib[k].off, hi = dom_blk_lim(b, k);
-        if (lo > hi || dom_bh_of(map + lo, hi - lo) != b->bh[k]) return true;
-    }
-    return false;
+        return false;
+    return dom_ixh_sum(b->bh, b->n, b->bh_last) == b->bh_sum;
 }
 
 static bool dom_write_zeros(FILE* f, uint64_t bytes);
@@ -1916,12 +1895,8 @@ static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size) {
     dom_blk_t* ob = d->blk;
     const uint8_t* obase = (const uint8_t*)d->map;
     /* the hashes of the image read, or the sidecar written into since:
-     * refused (dom_blk_bh_state); a sidecar damaged before the open
-     * (ob_redo): the old image's hashes are taken from its records in the
-     * mapping, and the new image's from its records, written anew */
-    int ob_st = d->base_count <= 0 ? 1 : dom_blk_bh_state(d->path, ob);
-    bool ob_redo = ob_st == 0 && dom_blk_bh_off_records(ob, obase);
-    bool ob_bh = ob_st == 1 || ob_redo;
+     * refused (dom_blk_bh_usable) */
+    bool ob_bh = d->base_count <= 0 || dom_blk_bh_usable(d->path, ob);
     dom_dir_t* cur = atomic_load_explicit(&d->atoms, memory_order_relaxed);
     dom_blk_t* nb = NULL;
     bool from_ix = false;
@@ -1942,8 +1917,7 @@ static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size) {
             size_t hs = 0;
             ray_file_id_t hid;
             dom_ixhh_t hh;
-            const uint64_t* bh = ob_redo ? NULL
-                               : dom_ixh_load(d->path, fresh_count, &nid, &hm, &hs, &hid, &hh);
+            const uint64_t* bh = dom_ixh_load(d->path, fresh_count, &nid, &hm, &hs, &hid, &hh);
             if (bh && !dom_ixh_last_matches(nb, nbase, map_size, &hh)) {
                 ray_vm_unmap_file(hm, hs);
                 bh = NULL;
@@ -2000,14 +1974,10 @@ static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size) {
              * the old image held hashes the same in the new one, and the
              * old last, partial block's records hash as they did. */
             good = good && ob_bh && nb->bh;
-            for (int64_t k = 0; good && k < full; k++)
-                good = dom_blk_bh(nb, k) == (ob_redo ? dom_bh_of(obase + ob->ib[k].off,
-                                                                 dom_blk_lim(ob, k) - ob->ib[k].off)
-                                                     : dom_blk_bh(ob, k));
+            for (int64_t k = 0; good && k < full; k++) good = dom_blk_bh(nb, k) == dom_blk_bh(ob, k);
             if (good && full < ob->n) {
                 uint64_t lo = ob->ib[full].off;
-                good = dom_bh_of(nbase + lo, d->map_end - lo) ==
-                       (ob_redo ? dom_bh_of(obase + lo, d->map_end - lo) : dom_blk_bh(ob, full));
+                good = dom_bh_of(nbase + lo, d->map_end - lo) == dom_blk_bh(ob, full);
             }
         }
         /* the entries this process flushed past the mapping, in order */

@@ -5324,12 +5324,12 @@ static test_result_t test_domain_ixh_other_image(void) {
 }
 
 /* An open takes the sidecar by its header (it reads no slot, and of the
- * records only those of the image's last block); a remount that sees
- * growth sums the slots against that header:
- *  - a slot written over in place since the open, the size and header
- *    kept, under a real append: the slots no longer sum, and do not agree
- *    with the records either, so the sidecar is taken for damaged, the
- *    records hashed and the sidecar written anew, and the append taken;
+ * records only those of the image's last block, held to the header's last
+ * hash); a remount that sees growth sums the slots against that header:
+ *  - a sidecar written over in place since the open, at its size, with
+ *    slots that do not sum to what the open read (a half-copied one, or one
+ *    of another format): the remount is refused, though the file is no
+ *    sidecar by itself;
  *  - a sidecar written into since the open (a copy of a whole rebuilt root
  *    over the live one, `cp -r new/. root/`: no writer does that, they
  *    rename) refuses the remount, here on an old image that ends on a
@@ -5359,12 +5359,23 @@ static test_result_t test_domain_ixh_lazy(void) {
             TEST_ASSERT_TRUE(spit(hp, h, hl));
             free(h);
             TEST_ASSERT(ix_write_vocab(TMP_DOM_SYM_PATH, &ix_va, N + 3), "appended in place");
-            /* (where a private mapping keeps the slots as they were mapped,
-             * as macOS may, they still sum and the append is taken as is) */
+#if defined(RAY_OS_MACOS)
+            /* A private mapping is a copy-on-write snapshot on macOS of the
+             * pages already read: the open read the header's page, and the
+             * slots of this two-block image share it (as do those of an
+             * image of up to about 500 blocks), so the holder still reads
+             * them as they were, the write cannot reach them, and the
+             * records' append is taken against them; slots on later pages
+             * are read only at the remount and show the file as it is
+             * then.  Elsewhere the mapping shows the file as it is now: the
+             * slot written over refuses it. */
             ray_sym_domain_t* again = ray_sym_domain_open(TMP_DOM_SYM_PATH);
             TEST_ASSERT_TRUE(again == dom);
             TEST_ASSERT(ix_check_all(dom, &ix_va, N + 3), "appended read");
             ray_sym_domain_release(again);
+#else
+            TEST_ASSERT_NULL(ray_sym_domain_open(TMP_DOM_SYM_PATH));
+#endif
         } else {
             /* another root, of the same lengths, copied over this one in
              * place, its index and sidecar with it */
@@ -5530,9 +5541,10 @@ static test_result_t test_domain_ixh_append(void) {
  * header that claims the image:
  *  0 a slot that does not sum to the header (left so by a crash: the
  *    header reached the disk, the slot did not): the open reads the header
- *    only and hashes no record; a remount over a later append by another
- *    writer sums the slots, finds them off the records, hashes the records
- *    once and writes the sidecar anew, and is taken;
+ *    only and hashes no record, and nothing repairs the sidecar there (a
+ *    crash's damage is for the offline check and rebuild); a remount over a
+ *    later append by another writer sums the slots and is refused, the
+ *    damaged sidecar failing whole;
  *  1 a sidecar cut short of the room its header claims under the holder:
  *    the holder's append writes it whole (another file), not into it. */
 static test_result_t test_domain_ixh_stale_open(void) {
@@ -5564,18 +5576,8 @@ static test_result_t test_domain_ixh_stale_open(void) {
                             (long long)(ray_sym_domain_test_ixh_hashed() - c0));
             TEST_ASSERT(ix_check_all(dom, &ix_va, 56), "case 0: read");
             TEST_ASSERT(ix_write_vocab(TMP_DOM_SYM_PATH, &ix_va, 59), "another writer appends");
-            size_t ib = ix_make(ix_buf, ix_sym, ix_offs, 59, ix_strl(&ix_va, 59, ix_sym, ix_offs),
-                                TMP_DOM_SYM_PATH);
-            TEST_ASSERT(ix_write(TMP_IX_PATH, ix_buf, ib), "the writer's index");
-            /* taken only because the slots fail the sum and then the
-             * records: with the damaged slot compared, it would be refused */
             ray_sym_domain_t* again = ray_sym_domain_open(TMP_DOM_SYM_PATH);
-            TEST_ASSERT_FMT(again == dom, "case 0: the holder's remount was refused");
-            TEST_ASSERT_FMT(ray_sym_domain_test_ixh_hashed() == c0 + 1,
-                            "case 0: the remount hashed %lld times (its sum did not run?)",
-                            (long long)(ray_sym_domain_test_ixh_hashed() - c0));
-            TEST_ASSERT(ix_check_all(dom, &ix_va, 59), "case 0: appended read");
-            ray_sym_domain_release(again);
+            TEST_ASSERT_FMT(again == NULL, "case 0: a remount over a damaged sidecar was taken");
         } else {
             TEST_ASSERT(ixh_append(dom, &ix_va, 56, 60), "case 1: append");
             TEST_ASSERT_EQ_I(stat(hp, &st1), 0);
@@ -5583,7 +5585,6 @@ static test_result_t test_domain_ixh_stale_open(void) {
         }
         ray_sym_domain_release(dom);
         free(h);
-        if (v == 0) TEST_ASSERT(ixh_is_images(hp), "case 0: the sidecar was not written anew");
         if (v == 1) TEST_ASSERT(ixh_is_images(hp), "case 1: the sidecar written whole is not the records'");
     }
     unsetenv("RAY_SYM_INDEX_MIN");
