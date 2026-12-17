@@ -25,6 +25,14 @@
 ;; no rows
 (count (at (select {r: (+ n (if (> (reverse n) 2) (* (reverse n) 3) (+ (reverse n) 1))) from: E}) 'r)) -- 0
 (count (at (update {r: (+ n (if (> (reverse n) 2) (* (reverse n) 3) (+ (reverse n) 1))) from: E}) 'r)) -- 0
+;; typed as the direct call and the select: no rows read per row gave a list
+(set EF (table [n f] (list (take [1] 0) (take [1.5] 0))))
+(type (if (> (reverse (take [1] 0)) 2) (* (take [1.5] 0) 3.0) (+ (take [1.5] 0) 1.0))) -- 'F64
+(type (at (select {r: (if (> (reverse n) 2) (* f 3.0) (+ f 1.0)) from: EF}) 'r)) -- 'F64
+(type (at (update {r: (if (> (reverse n) 2) (* f 3.0) (+ f 1.0)) from: EF}) 'r)) -- 'F64
+(type (at (update {f: (if (> (reverse n) 2) (* f 3.0) (+ f 1.0)) from: EF}) 'f)) -- 'F64
+(type (at (select {r: (+ n (if (> (reverse n) 2) 1 0)) from: EF}) 'r)) -- 'I64
+(type (at (update {r: (+ n (if (> (reverse n) 2) 1 0)) from: EF}) 'r)) -- 'I64
 
 ;; grouped: per group, in the select and the update alike
 (at (select {r: (+ n (if (> (reverse n) 2) (* (reverse n) 3) (+ (reverse n) 1))) from: T by: k}) 'r) -- (list [4 4] [12])

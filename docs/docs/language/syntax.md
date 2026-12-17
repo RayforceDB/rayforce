@@ -286,7 +286,10 @@ Lists are heterogeneous collections of vectors. Created with the `list` function
     first (a small secondary thread, or a sanitizer build, whose frames are
     larger), the parse stops earlier with `parse: nesting too deep for this
     thread's stack`. A query whose expression is nested past what the thread's
-    stack holds raises `limit` in the same way. Real queries never approach this.
+    stack holds raises `limit` in the same way. A query with an effect (an
+    `insert`, a `set`, a helper that writes) raises it before any of the
+    query has run, so the effect has not happened. Real queries never
+    approach this.
 
 ## Tables
 

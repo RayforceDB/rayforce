@@ -37970,13 +37970,43 @@ static ray_t* select_check_key_named_outputs(ray_t* dict) {
  * engine's own functions, which nest to a fixed depth (about 200 KB in a
  * dense grouping, whose tables are on the stack), must fit below here. */
 #if defined(RAY_STACK_SANITIZED)
-enum { QUERY_WALK_FRAME = 4096, QUERY_ENGINE_ROOM = 384 << 10 };
+enum { QUERY_WALK_FRAME = 4096, QUERY_ENGINE_ROOM = 384 << 10, QUERY_PLAN_FRAME = 16 << 10 };
 #elif defined(__OPTIMIZE__)
-enum { QUERY_WALK_FRAME = 256, QUERY_ENGINE_ROOM = 192 << 10 };
+enum { QUERY_WALK_FRAME = 256, QUERY_ENGINE_ROOM = 192 << 10, QUERY_PLAN_FRAME = 4 << 10 };
 #else
-enum { QUERY_WALK_FRAME = 1024, QUERY_ENGINE_ROOM = 256 << 10 };
+enum { QUERY_WALK_FRAME = 1024, QUERY_ENGINE_ROOM = 256 << 10, QUERY_PLAN_FRAME = 8 << 10 };
 #endif
 enum { QUERY_NEST_FREE = 64 };   /* levels the reserve covers */
+/* Levels of planning between a query's start and its first expression:
+ * the verb's own frames down to the compiler's. */
+enum { QUERY_PLAN_LEAD = 4 };
+/* Does the query `args`, begun on a stack short of an ample reserve, nest
+ * deeper than planning it can reach, at QUERY_PLAN_FRAME a level (the
+ * compiler's: about 3.5 KB in an optimized build, 6 KB under ASan at -O0,
+ * with room to spare), and hold an effect?
+ * Its parts are not planned and run in turn: an update reads an output
+ * with an insert, a select hoists a `do` (query_hoist_do_dict), before the
+ * planner reaches a deep sibling and finds the stack spent.  A query with
+ * an effect is refused before any of it runs, so a limit never follows an
+ * effect; one with none runs on as before (#2858). */
+static __attribute__((noinline, cold)) bool query_plan_short(ray_t** args, int64_t n) {
+    size_t left = ray_stack_left(), fit = left / QUERY_PLAN_FRAME;
+    if (left == SIZE_MAX || fit >= QUERY_MAX_NEST) return false;
+    int64_t levels = fit > QUERY_PLAN_LEAD ? (int64_t)(fit - QUERY_PLAN_LEAD) : 0;
+    bool deep = false;
+    for (int64_t i = 0; !deep && i < n; i++) deep = ray_nests_deeper_than(args[i], levels);
+    if (!deep) return false;
+    for (int64_t i = 0; i < n; i++) {
+        ray_t* a = args[i];
+        if (a && a->type == RAY_DICT) {   /* its clauses */
+            ray_t* cv = ray_dict_vals(a);
+            if (!cv || cv->type != RAY_LIST) return true;
+            for (int64_t j = 0; j < cv->len; j++)
+                if (!query_text_effect_free(((ray_t**)ray_data(cv))[j])) return true;
+        } else if (!query_text_effect_free(a)) return true;
+    }
+    return false;
+}
 static __attribute__((noinline)) ray_t* query_enter(ray_t** args, int64_t n, const char* verb, size_t* kept) {
     int64_t deep = 0;
     for (int64_t i = 0; i < n; i++)
@@ -37987,6 +38017,10 @@ static __attribute__((noinline)) ray_t* query_enter(ray_t** args, int64_t n, con
     /* an ample reserve holds the engine's functions: nothing to ask or keep */
     if (deep == 0 && RAY_LIKELY(ray_stack_ample())) *kept = QUERY_KEPT_NONE;
     else if (!ray_stack_keep((size_t)deep * QUERY_WALK_FRAME, ray_stack_ample() ? 0 : QUERY_ENGINE_ROOM, kept)) return query_stack_error(verb);
+    if (RAY_UNLIKELY(!ray_stack_ample()) && query_plan_short(args, n)) {
+        ray_stack_unkeep(*kept);   /* not ample: kept by ray_stack_keep */
+        return query_stack_error(verb);
+    }
     if (g_query_under_way++ == 0) {
         /* only a text nested past QUERY_NEST_FREE (WV_MAX_DEPTH) reaches
          * the whole-verb walk's bound: it alone is read for effects */
