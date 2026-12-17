@@ -248,7 +248,11 @@ static test_result_t test_col_warm_reads_header(void) {
     const char* p = ray_test_tmp(ENCCOL_TMP "/wr");
     enum { N = 200000 };
     ray_t* v = ray_vec_new(RAY_I64, N); v->len = N;
-    for (int64_t i = 0; i < N; i++) ((int64_t*)ray_data(v))[i] = (int64_t)((uint64_t)i * 0x9E3779B97F4A7C15ull);
+    for (int64_t i = 0; i < N; i++) {   /* no run, delta or dictionary to code them by */
+        uint64_t x = (uint64_t)i * 0x9E3779B97F4A7C15ull;
+        x ^= x >> 31; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 29;
+        ((int64_t*)ray_data(v))[i] = (int64_t)x;
+    }
     TEST_ASSERT_EQ_I(ray_col_save_gen(v, p, 2), RAY_OK);
     ray_release(v);
     int fd = open(p, O_RDONLY);
