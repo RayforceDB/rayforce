@@ -1585,6 +1585,88 @@ static test_result_t test_compile_plan_depth_helpers(void) {
 }
 
 /* ════════════════════════════════════════════════════════════════════
+ * 29a. nested calls of a helper that reads its parameter several times,
+ *     over a free vector (#2729): the planner shares the argument the
+ *     inlined calls hold when every vector in the text is a global one of
+ *     one length, so a level adds a few nodes, not four times the plan
+ *     below it (6 levels over N held 9,556 nodes).  A column beside the vector,
+ *     (+ v N), is still copied: what it answers is not settled.
+ * ════════════════════════════════════════════════════════════════════ */
+#ifdef DEBUG
+/* The most nodes a plan of the query held; the query's answer is ignored. */
+static uint32_t nested_vec_plan_nodes(const char* query, const char* arg, int levels) {
+    char e[512], q[1024];
+    int n = 0;
+    for (int i = 0; i < levels; i++) n += snprintf(e + n, sizeof e - (size_t)n, "(nvG ");
+    n += snprintf(e + n, sizeof e - (size_t)n, "%s", arg);
+    for (int i = 0; i < levels; i++) n += snprintf(e + n, sizeof e - (size_t)n, ")");
+    snprintf(q, sizeof q, query, e);
+    ray_graph_nodes_peak_for_test = 0;
+    ray_t* r = ray_eval_str(q);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    return ray_graph_nodes_peak_for_test;
+}
+#endif
+static test_result_t test_compile_nested_helper_vector_plan_linear(void) {
+#ifdef DEBUG
+    EVAL_OK("(set nvU (table [v w k] (list [1 2 3] [10 20 30] [0 0 1])))");
+    EVAL_OK("(set nvN [4 5 6])");
+    EVAL_OK("(set nvG (fn [x] (if (> x 1) (+ x x) x)))");
+    static const char* const qs[] = {
+        "(update {r: %s from: nvU by: k})",
+        "(select {r: (sum %s) from: nvU by: k})",
+    };
+    for (size_t k = 0; k < sizeof qs / sizeof *qs; k++) {
+        uint32_t c[13] = {0};
+        for (int l = 5; l <= 12; l++) c[l] = nested_vec_plan_nodes(qs[k], "nvN", l);
+        /* a level adds a few nodes at most: dev 17bf53d6c held 2,388 at 5
+         * levels and four times as many each level on, 2,446,676 at 10
+         * (the update); the grouped select's plans hold about 1,300 to 1,650
+         * at 5 to 12 levels */
+        TEST_ASSERT_FMT(c[5] > 0 && c[5] < 2000, "query %zu: %u nodes at 5 levels", k, c[5]);
+        for (int l = 6; l <= 12; l++)
+            TEST_ASSERT_FMT(c[l] <= c[l - 1] + 256, "query %zu: %u nodes at %d levels, %u at %d", k, c[l], l, c[l - 1], l - 1);
+    }
+    PASS();
+#else
+    SKIP("requires the DEBUG plan-size seam");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 29a'. the same text where the update evaluates it for each group
+ *     (#2729): at 12 levels over N the update's length check sends it to
+ *     the select's per-group pass, which read the inlined text as a tree,
+ *     a helper's argument once per read at every level.  Its forms are
+ *     now evaluated once a group, and no form is reused across groups.
+ * ════════════════════════════════════════════════════════════════════ */
+static test_result_t test_compile_nested_helper_group_eval_linear(void) {
+#ifdef DEBUG
+    EVAL_OK("(set nvU (table [v w k] (list [1 2 3] [10 20 30] [0 0 1])))");
+    EVAL_OK("(set nvN [4 5 6])");
+    EVAL_OK("(set nvG (fn [x] (if (> x 1) (+ x x) x)))");
+    char e[512];
+    int n = 0;
+    for (int i = 0; i < 12; i++) n += snprintf(e + n, sizeof e - (size_t)n, "(nvG ");
+    n += snprintf(e + n, sizeof e - (size_t)n, "nvN");
+    for (int i = 0; i < 12; i++) n += snprintf(e + n, sizeof e - (size_t)n, ")");
+    char q[1024];
+    snprintf(q, sizeof q, "(update {r: %s from: nvU by: k})", e);
+    ray_eval_lists_for_test = 0;
+    ray_t* r = ray_eval_str(q);
+    uint64_t lists = ray_eval_lists_for_test;
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "length");
+    ray_error_free(r);
+    /* read as a tree, each group evaluated 4^12 calls */
+    TEST_ASSERT_FMT(lists < 100000, "%llu lists evaluated at 12 levels", (unsigned long long)lists);
+    PASS();
+#else
+    SKIP("requires the DEBUG evaluation counter");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
  * 29b. the scan for a window that may bind a name (#2081) holds the guard
  *     too: it walks the body before any of it compiles, through the forms
  *     in tail position and then into each, so on a 128 KB thread the
@@ -2243,6 +2325,8 @@ const test_entry_t compile_entries[] = {
     { "compile/plan_depth_small_stack", test_compile_plan_depth_small_stack, compile_setup, compile_teardown },
     { "compile/nest_walks_small_stack", test_compile_nest_walks_small_stack, compile_setup, compile_teardown },
     { "compile/plan_depth_helpers", test_compile_plan_depth_helpers, compile_setup, compile_teardown },
+    { "compile/nested_helper_vector_plan_linear", test_compile_nested_helper_vector_plan_linear, compile_setup, compile_teardown },
+    { "compile/nested_helper_group_eval_linear", test_compile_nested_helper_group_eval_linear, compile_setup, compile_teardown },
     { "compile/window_scan_small_stack", test_compile_window_scan_small_stack, compile_setup, compile_teardown },
     { "compile/window_spill_alloc_fail", test_compile_window_spill_alloc_fail, compile_setup, compile_teardown },
     { "compile/rebind_other_thread", test_compile_rebind_other_thread, compile_setup, compile_teardown },

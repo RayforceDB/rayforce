@@ -9764,7 +9764,76 @@ static inline void eval_span_payload(ray_prof_span_t* s, ray_t* result) {
  * evaluations (including special forms) enter through ray_eval as usual. */
 static ray_t* eval_impl(ray_t* obj, bool* summed);
 
+#ifdef DEBUG
+_Thread_local uint64_t ray_eval_lists_for_test;
+#endif
+struct ray_eval_share_s {
+    ray_walk_memo_t   m;      /* tag 0: a form given; 1: its value; 2: its rows */
+    int32_t           scope;  /* the scope depth of the begin */
+    ray_eval_share_t* up;
+};
+static _Thread_local ray_eval_share_t* g_eval_share;
+
+ray_eval_share_t* ray_eval_share_begin(void) {
+    if (!__VM) return NULL;
+    ray_eval_share_t* s = (ray_eval_share_t*)ray_calloc_raw(sizeof *s);
+    if (!s) return NULL;
+    s->m.active = true;
+    s->scope = ray_env_scope_depth();
+    s->up = g_eval_share;
+    g_eval_share = s;
+    return s;
+}
+bool ray_eval_share_form(ray_eval_share_t* s, ray_t* form) {
+    uint64_t v;
+    if (!s || !form || form->type != RAY_LIST || ray_wm_get(&s->m, form, NULL, 0, &v)) return false;
+    return ray_wm_put(&s->m, form, NULL, 0, 1);
+}
+void ray_eval_share_end(ray_eval_share_t* s) {
+    if (!s) return;
+    for (uint64_t i = 0; i < s->m.cap; i++)
+        if (s->m.slots[i].a && s->m.slots[i].tag == 1) ray_release((ray_t*)(uintptr_t)s->m.slots[i].val);
+    g_eval_share = s->up;
+    ray_wm_end(&s->m);
+    ray_free_raw(s);
+}
+static __attribute__((noinline)) ray_t* eval_share(ray_t* obj) {
+    ray_eval_share_t* s = g_eval_share;
+    uint64_t v, r;
+    /* a per-row pass's `if` notes the rows it meets (cond_rowif_fn) */
+    if (!obj || obj->type != RAY_LIST || ray_wm_rc(obj) <= 1 ||
+        s->scope != ray_env_scope_depth() || ray_rowif_active || g_ray_profile.active || ray_callprof_on() ||
+        __VM->eval_depth >= RAY_EVAL_MAX_DEPTH || !ray_wm_get(&s->m, obj, NULL, 0, &v))
+        return eval_impl(obj, NULL);
+    if (ray_wm_get(&s->m, obj, NULL, 1, &v) && ray_wm_get(&s->m, obj, NULL, 2, &r)) {
+        if (EVAL_INTERRUPTED()) return ray_error("cancel", "interrupted");
+#ifdef DEBUG
+        ray_eval_lists_for_test--;   /* counted by ray_eval, not evaluated */
+#endif
+        ray_retain((ray_t*)(uintptr_t)v);
+        g_eval_rows = (int8_t)r;
+        return (ray_t*)(uintptr_t)v;
+    }
+    ray_t* ret = eval_impl(obj, NULL);
+    int8_t rows = g_eval_rows;
+    if (ret && !RAY_IS_ERR(ret) && !ray_is_lazy(ret) &&
+        ray_wm_put(&s->m, obj, NULL, 2, (uint8_t)rows) && ray_wm_put(&s->m, obj, NULL, 1, (uintptr_t)ret))
+        ray_retain(ret);
+    g_eval_rows = rows;
+    return ret;
+}
+
+#ifdef DEBUG
+/* out of line: ray_eval's frame is one of every level of the evaluator */
+static __attribute__((noinline)) void eval_count_list(const ray_t* obj) {
+    if (obj && obj->type == RAY_LIST) ray_eval_lists_for_test++;
+}
+#endif
 ray_t* ray_eval(ray_t* obj) {
+#ifdef DEBUG
+    eval_count_list(obj);
+#endif
+    if (RAY_UNLIKELY(g_eval_share != NULL)) return eval_share(obj);
     return eval_impl(obj, NULL);
 }
 

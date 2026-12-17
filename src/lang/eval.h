@@ -407,6 +407,28 @@ int  ray_eval_depth(void);
  * what is left of it. */
 void ray_eval_refuse(bool on);
 
+/* One evaluation of a text whose forms are shared (#2729): a helper written
+ * in place holds its argument at every read of its parameter, one form, so
+ * nested helpers evaluated it once per read, at every level.  Between
+ * ray_eval_share_begin and ray_eval_share_end the forms given to
+ * ray_eval_share_form are evaluated once each: a second read answers the
+ * value, and the row provenance, of the first.  The caller gives only forms
+ * whose value hangs on nothing that may change under the evaluation (no
+ * effect is in the text it evaluates, and no name is bound again in it).
+ * A form is answered from the first read only at the scope depth of the
+ * begin, and only while no profiler counts calls; an error and a lazy value
+ * are not kept.  The values are released at the end. */
+typedef struct ray_eval_share_s ray_eval_share_t;
+ray_eval_share_t* ray_eval_share_begin(void);
+/* True when the form was not given before (and is now kept). */
+bool ray_eval_share_form(ray_eval_share_t* s, ray_t* form);
+void ray_eval_share_end(ray_eval_share_t* s);
+#ifdef DEBUG
+/* Test seam: the lists ray_eval evaluated on this thread since the test
+ * last set it to 0; a form a share answers is not counted (#2729). */
+extern _Thread_local uint64_t ray_eval_lists_for_test;
+#endif
+
 /* Return the current eval context's nfo (source location) object, or NULL. */
 /* A top-level request has ended and released its parsed text: sweep the
  * closure templates its literals made (a no-op inside an evaluation, or

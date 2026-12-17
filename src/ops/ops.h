@@ -1147,6 +1147,12 @@ ray_graph_t* ray_graph_new(ray_t* tbl);
  * once: at most 4,096 nodes, in a block of the heap. */
 ray_graph_t* ray_graph_new_small(ray_t* tbl);
 void        ray_graph_free(ray_graph_t* g);
+#ifdef DEBUG
+/* Test seam: the most nodes a graph of the calling thread held when an
+ * expression compile_expr_dag was given whole was compiled, since the test
+ * last set it to 0 (#2729). */
+extern _Thread_local uint32_t ray_graph_nodes_peak_for_test;
+#endif
 
 /* Source ops */
 ray_op_t* ray_scan(ray_graph_t* g, const char* col_name);
