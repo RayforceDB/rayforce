@@ -3917,6 +3917,51 @@ static test_result_t test_domain_import_dict(void) {
     unlink(ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_imp.lk"));
     PASS();
 }
+/* An import holds one import dictionary a symbol column (.parquet.splayed's
+ * per-column symbol files): none keeps a descriptor open, so a wide import
+ * needs no more descriptors than its column writers.  16 dictionaries, each
+ * interning and flushed durably, leave the process's open descriptors as
+ * they were, and every file reopens with its strings. */
+static int imp_open_fds(void) {
+    int n = 0;
+    for (int fd = 0; fd < 4096; fd++) if (fcntl(fd, F_GETFD) != -1) n++;
+    return n;
+}
+static test_result_t test_domain_import_dict_fds(void) {
+    enum { K = 16 };
+    char path[K][256];
+    ray_sym_domain_t* d[K];
+    int fds = imp_open_fds();
+    for (int k = 0; k < K; k++) {
+        TEST_PATHF(path[k], "%s%d", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_impfd"), k);
+        unlink(path[k]);
+        d[k] = ray_sym_domain_create_import(path[k]);
+        if (!d[k]) { for (int j = 0; j < k; j++) ray_sym_domain_release(d[j]); SKIP("import dictionary unsupported here"); }
+    }
+    TEST_ASSERT_EQ_I(imp_open_fds(), fds);
+    char buf[32];
+    for (int k = 0; k < K; k++) {
+        int l = snprintf(buf, sizeof(buf), "column-%d", k);
+        TEST_ASSERT_EQ_I(ray_sym_domain_intern(d[k], buf, (size_t)l), 1);
+        TEST_ASSERT_EQ_I(ray_sym_domain_flush_append(d[k], true), RAY_OK);
+    }
+    TEST_ASSERT_EQ_I(imp_open_fds(), fds);
+    for (int k = 0; k < K; k++) ray_sym_domain_release(d[k]);
+    for (int k = 0; k < K; k++) {
+        ray_sym_domain_t* re = ray_sym_domain_open(path[k]);
+        TEST_ASSERT_NOT_NULL(re);
+        int l = snprintf(buf, sizeof(buf), "column-%d", k);
+        TEST_ASSERT_EQ_I(ray_sym_domain_count(re), 2);
+        TEST_ASSERT_EQ_I(ray_sym_domain_find(re, buf, (size_t)l), 1);
+        ray_sym_domain_release(re);
+        char side[300];
+        unlink(path[k]);
+        TEST_PATHF(side, "%s.lk", path[k]); unlink(side);
+        TEST_PATHF(side, "%s.ix", path[k]); unlink(side);
+        TEST_PATHF(side, "%s.ixh", path[k]); unlink(side);
+    }
+    PASS();
+}
 /* The import dictionary frees a shard table it replaced once no lookup can
  * hold it.  Serially, 300K strings leave every one of the 1024 shard tables
  * at its first size, and 900K at twice that (a shard's share of 900K stays
@@ -5790,6 +5835,7 @@ const test_entry_t domain_entries[] = {
     { "domain/find_few_passes", test_domain_find_few_passes, domain_setup, domain_teardown },
     { "domain/append_failed", test_domain_append_failed, domain_setup, domain_teardown },
     { "domain/import_dict", test_domain_import_dict, domain_setup, domain_teardown },
+    { "domain/import_dict_fds", test_domain_import_dict_fds, domain_setup, domain_teardown },
     { "domain/import_dict_reclaim", test_domain_import_dict_reclaim, domain_setup, domain_teardown },
     { "domain/import_dict_tags", test_domain_import_dict_tags, domain_setup, domain_teardown },
     { "domain/import_dict_reserve", test_domain_import_dict_reserve, domain_setup, domain_teardown },

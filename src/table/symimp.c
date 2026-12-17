@@ -81,8 +81,10 @@ typedef struct {
 } si_shard_t;
 
 struct ray_symimp_s {
-    int      fd;
-    char*    path;
+    char*    path;                 /* the file, opened by each step that needs a
+                                    * descriptor (si_open): an import holds one
+                                    * dictionary a symbol column, and no
+                                    * descriptor stays open for one */
     uint8_t* map;                  /* the file, mapped over `reserve` bytes */
     size_t   reserve;
     pthread_mutex_t alock;         /* every change: positions, records, the file
@@ -177,15 +179,24 @@ static void si_put(si_tab_t* t, uint64_t e) {
     atomic_store_explicit(&t->e[slot], e, memory_order_release);
 }
 
+static int si_open(const ray_symimp_t* m) {
+    return open(m->path, O_RDWR | O_CLOEXEC);
+}
+
 /* The file grown to `want` bytes.  The blocks are allocated, where the
  * filesystem can, so a full disk fails here rather than as a fault on a
  * later write through the mapping. */
 static bool si_grow(ray_symimp_t* m, int64_t want) {
+    int fd = si_open(m);
+    if (fd < 0) return false;
+    bool ok = false;
 #if defined(__linux__)
-    if (fallocate(m->fd, 0, (off_t)m->fsize, (off_t)(want - m->fsize)) == 0) return true;
-    if (errno != EOPNOTSUPP) return false;
+    ok = fallocate(fd, 0, (off_t)m->fsize, (off_t)(want - m->fsize)) == 0;
+    if (!ok && errno != EOPNOTSUPP) { close(fd); return false; }
 #endif
-    return ftruncate(m->fd, (off_t)want) == 0;
+    if (!ok) ok = ftruncate(fd, (off_t)want) == 0;
+    close(fd);
+    return ok;
 }
 
 /* Room for `bytes` more record bytes: the next position and its offset.
@@ -483,18 +494,24 @@ bool ray_symimp_write(ray_symimp_t* m, int64_t off, const void* buf, size_t n) {
         memcpy(m->map + off, buf, n);
         return true;
     }
+    int fd = si_open(m);
+    if (fd < 0) return false;
     const char* p = (const char*)buf;
     while (n) {
-        ssize_t w = pwrite(m->fd, p, n, (off_t)off);
+        ssize_t w = pwrite(fd, p, n, (off_t)off);
         if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) return false;
+        if (w <= 0) break;
         p += w; off += w; n -= (size_t)w;
     }
-    return true;
+    close(fd);
+    return n == 0;
 }
 
 void ray_symimp_writeback(ray_symimp_t* m, int64_t off, int64_t len) {
-    ray_file_writeback_start(m->fd, off, len);
+    int fd = si_open(m);   /* the writeback takes a descriptor of its own */
+    if (fd < 0) return;
+    ray_file_writeback_start(fd, off, len);
+    close(fd);
 }
 
 /* Room for the hashes of blocks [0, nb): chunks, so that a hash is written
@@ -628,20 +645,21 @@ ray_symimp_t* ray_symimp_create(const char* path, _Atomic(int64_t)* count) {
     atomic_init(&m->reserved, false);
     for (int k = 0; k < SI_ST_N; k++) atomic_init(&m->st[k], 0);
     m->stats = ray_env_flag("RAY_CSV_TRACE");   /* the converters' trace: its only reader */
-    m->fd = -1;
     m->count_out = count;
+    int fd = -1;
     size_t pl = strlen(path);
     m->path = (char*)ray_sys_alloc(pl + 1);
     if (!m->path) goto fail;
     memcpy(m->path, path, pl + 1);
     ray_sym_domain_index_remove(path);   /* describes the file truncated here */
-    m->fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0666);
-    if (m->fd < 0) goto fail;
+    fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (fd < 0) goto fail;
     /* Address space for the whole file up front: it only grows by ftruncate. */
     for (m->reserve = (size_t)1 << 40; m->reserve >= ((size_t)1 << 30); m->reserve >>= 2) {
-        void* p = mmap(NULL, m->reserve, PROT_READ | PROT_WRITE, MAP_SHARED, m->fd, 0);
+        void* p = mmap(NULL, m->reserve, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (p != MAP_FAILED) { m->map = (uint8_t*)p; break; }
     }
+    close(fd);   /* the mapping keeps the file */
     if (!m->map) goto fail;
     if (pthread_mutex_init(&m->alock, NULL) != 0) goto fail;
     m->hlock_ok = pthread_mutex_init(&m->hlock, NULL) == 0;   /* without it: no hashes taken here */
@@ -668,7 +686,7 @@ ray_symimp_t* ray_symimp_create(const char* path, _Atomic(int64_t)* count) {
 fail:
     /* the caller falls back to the ordinary domain, which must not find
      * this file half made */
-    if (m->fd >= 0) unlink(m->path);
+    if (fd >= 0) unlink(m->path);
     ray_symimp_free(m);
     return NULL;
 }
@@ -707,15 +725,18 @@ ray_err_t ray_symimp_sync(ray_symimp_t* m, bool durable) {
     memcpy(m->map + 4, &count, 8);
     m->synced = tail;
     ray_err_t err = RAY_OK;
-    if (durable) {
-        if (ftruncate(m->fd, (off_t)tail) != 0) err = RAY_ERR_IO;
+    int fd = si_open(m);
+    if (fd < 0) err = RAY_ERR_IO;
+    else if (durable) {
+        if (ftruncate(fd, (off_t)tail) != 0) err = RAY_ERR_IO;
         else m->fsize = tail;
     }
     pthread_mutex_unlock(&m->alock);
-    if (err != RAY_OK) return err;
+    if (err != RAY_OK) { if (fd >= 0) close(fd); return err; }
     ray_symimp_final(m, 0, whole);
     if (!durable) {
-        ray_file_writeback_start(m->fd, from, tail - from);
+        ray_file_writeback_start(fd, from, tail - from);
+        close(fd);
         /* A lookup reads one record of the written part, anywhere in it:
          * no read-around there.  The tail being appended keeps the default,
          * so its new pages fault in by the window. */
@@ -723,8 +744,10 @@ ray_err_t ray_symimp_sync(ray_symimp_t* m, bool durable) {
         if (done_bytes) madvise(m->map, done_bytes, MADV_RANDOM);
         return RAY_OK;
     }
-    if (!ray_fsync_disabled() &&
-        (msync(m->map, (size_t)tail, MS_SYNC) != 0 || fsync(m->fd) != 0)) return RAY_ERR_IO;
+    bool synced = ray_fsync_disabled() ||
+                  (msync(m->map, (size_t)tail, MS_SYNC) == 0 && fsync(fd) == 0);
+    close(fd);
+    if (!synced) return RAY_ERR_IO;
     err = ray_file_sync_dir(m->path);
     /* The index claims the file's identity, which on macOS the unmap of a
      * written shared mapping still moves (its modification time): it is
@@ -780,7 +803,6 @@ void ray_symimp_free(ray_symimp_t* m) {
     for (int k = 0; k < 2; k++)
         for (si_tab_t* t = m->retired[k]; t;) { si_tab_t* nx = t->next; ray_sys_free(t); t = nx; }
     if (m->map) munmap(m->map, m->reserve);
-    if (m->fd >= 0) close(m->fd);
     if (m->ix_count > 0 && m->tail == m->ix_tail) si_save_index(m, m->ix_count, m->ix_tail);
     for (int c = 0; c < SI_OFF_CHUNKS; c++) ray_sys_free(m->offc[c]);
     for (int64_t c = 0; c < m->bchunks; c++) { ray_sys_free(m->bhc[c]); ray_sys_free(m->hbc[c]); }
