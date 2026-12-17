@@ -1081,6 +1081,7 @@ bool ray_cd_two_pass_preferred(ray_t** K_cols, int n_K, ray_t* X_col,
 #define CDB_MAX_TASKS   512     /* phase-A tasks of a chunk */
 #define CDB_CHUNK_ROWS  (INT64_C(1) << 26)  /* rows of a chunk at most (within the budget) */
 #define CDB_SET_HOT     (INT64_C(128) << 10) /* bytes a partition's set, past which chunks are full */
+#define CDB_SMALL_FROM  (INT64_C(32) << 20)  /* a full chunk's record bytes from which chunks start small */
 #define CDB_PART_ROWS   65536   /* rows of a full chunk a partition, past 256 partitions */
 #define CDB_LOCAL_CNT   (INT64_C(4) << 20)  /* per-worker count cells before atomics */
 #define CDB_MIN_BUDGET  (INT64_C(4) << 20)  /* and a sixteenth of the watermark */
@@ -2130,8 +2131,13 @@ static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
      * selection keeps: while the sets stay within cache a small chunk's
      * records stay there too, where a large one writes them out to memory
      * and reads them back (100 M rows, 1000 groups of 211 values: 560 ms in
-     * 1 M-row chunks, 627 in 64 M-row ones).  Sets heading past CDB_SET_HOT
-     * bytes a partition switch to the full chunk and its tasks; a selection
+     * 1 M-row chunks, 627 in 64 M-row ones), but only where a full chunk's
+     * records pass CDB_SMALL_FROM bytes: below that they stay in cache
+     * anyway, and the small chunks cost a round of dispatches each, and of
+     * set growth while the pairs keep coming (1 M rows, 7000 groups of a
+     * million pairs, 2 workers: 47.7 ms in small chunks, 43.3 in one).
+     * Sets heading past CDB_SET_HOT bytes a partition switch to the full
+     * chunk and its tasks; a selection
      * that keeps no more than a small chunk's records of a full one starts
      * there (one round over few kept rows, not a round a million rows). */
     uint32_t T_s = par ? (T < 2 * W ? T : 2 * W) : 1;
@@ -2141,6 +2147,7 @@ static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
     if (kept > 0 && kept < nrows)
         small_rows = (int64_t)((double)small_rows * (double)nrows / (double)kept);
     int64_t cur_rows;
+    if (chunk_rows * (int64_t)sizeof(cdb_rec_t) < CDB_SMALL_FROM) small_rows = chunk_rows;
     if (small_rows >= chunk_rows) {
         cur_rows = chunk_rows;
         cur_S = S;
