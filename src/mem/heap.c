@@ -4343,6 +4343,18 @@ static void heap_reclaim_oversized(ray_heap_t* h, void* ctx) {
     (void)heap_reclaim_empty_pools(h, RAY_RECLAIM_OVERSIZED);
 }
 
+static void heap_drain_foreign_each(ray_heap_t* h, void* ctx) {
+    (void)ctx;
+    heap_drain_foreign(h);
+}
+
+/* Registry slots of the quiescent heaps (heap_each_quiescent), by bit. */
+static void heap_mark_quiescent(ray_heap_t* h, void* ctx) {
+    uint64_t* q = (uint64_t*)ctx;
+    uint32_t i = h->id % RAY_HEAP_REGISTRY_SIZE;
+    q[i >> 6] |= (uint64_t)1 << (i & 63);
+}
+
 void ray_heap_gc(void) {
     ray_parted_cache_prune();
     ray_heap_t* h = ray_tl_heap;
@@ -4389,6 +4401,22 @@ void ray_heap_gc(void) {
          * still in it waits for a later pass. */
         heap_each_quiescent(heap_reclaim_oversized, NULL);
 
+        /* The blocks the parked workers own that other threads freed (the
+         * results of a parallel query, freed by the caller) wait on their
+         * foreign lists, where pass 5 does not see them: a worker drains
+         * its list only when it next needs memory, which a warm heap never
+         * does.  Taken onto the freelists (one exchange where empty). */
+        heap_each_quiescent(heap_drain_foreign_each, NULL);
+
+        /* The heaps pass 5 may walk: the same ones.  Any other registered
+         * heap's freelists are its owner's, which may be allocating from
+         * them right now (an IPC server's thread beside the thread of its
+         * client, in one process). */
+        uint64_t quiet[RAY_HEAP_REGISTRY_SIZE / 64] = {0};
+        heap_each_quiescent(heap_mark_quiescent, quiet);
+        int nquiet = 0;
+        for (int w = 0; w < RAY_HEAP_REGISTRY_SIZE / 64; w++) nquiet += __builtin_popcountll(quiet[w]);
+
         /* Pass 5: Release physical pages from free blocks in every
          * idle heap.  Pass 2 may have returned blocks to worker-owned
          * freelists; releasing only the caller heap leaves those worker
@@ -4428,10 +4456,16 @@ void ray_heap_gc(void) {
         static int s_p5_ord = RAY_RELEASE_MIN_ORDER;
         uint64_t large_orders_mask = ~((1ULL << 13) - 1);
         int64_t p5_visited = 0, p5_released = 0;
-        int p5_slots = RAY_HEAP_REGISTRY_SIZE * (RAY_HEAP_FL_SIZE - 13);
+        /* the slots of the quiescent heaps only: a cursor on another heap
+         * moves on to the next quiescent one */
+        int p5_slots = nquiet * (RAY_HEAP_FL_SIZE - 13);
         for (int step = 0; step < p5_slots; step++) {
             if (p5_visited >= RAY_P5_VISIT_BUDGET ||
                 p5_released >= RAY_P5_RELEASE_BUDGET) break;
+            while (!((quiet[s_p5_hid >> 6] >> (s_p5_hid & 63)) & 1)) {
+                s_p5_hid = (s_p5_hid + 1) % RAY_HEAP_REGISTRY_SIZE;
+                s_p5_ord = RAY_RELEASE_MIN_ORDER;
+            }
             int hid = s_p5_hid;
             int ord = s_p5_ord;
             if (++s_p5_ord >= RAY_HEAP_FL_SIZE) {
