@@ -308,13 +308,13 @@ void ray_enccol_head_refuse(ray_t* encv, int64_t n);
 /* Whether a whole decode of the column would stay cached from one
  * statement to the next: its generation-0 bytes (a STR column's pool with
  * its slots; a parted column's segments summed) fit the budget
- * ray_enccol_cache_trim keeps (a quarter of the anonymous watermark; no
+ * ray_enccol_cache_trim keeps (an eighth of the anonymous watermark; no
  * watermark keeps everything).  A consumer that can read the column by
  * range does so when it would not: such a decode takes the column's whole
  * size at once and is dropped at the statement's end, so every query pays
  * it again.  Metadata only. */
 bool   ray_enccol_decode_kept(ray_t* encv);
-/* Test hook: a positive budget replaces the quarter of the watermark in
+/* Test hook: a positive budget replaces the eighth of the watermark in
  * ray_enccol_decode_kept until reset to 0. */
 void   ray_enccol_test_kept_limit(int64_t bytes);
 /* Test hook: drop every kept decode, whatever holds it, before a test
@@ -323,7 +323,7 @@ void   ray_enccol_test_kept_limit(int64_t bytes);
 void   ray_enccol_test_cache_drop_all(void);
 
 /* At a statement boundary: drop the whole-column decodes, least recently
- * asked for first, until those still kept fit a quarter of the anonymous
+ * asked for first, until those still kept fit an eighth of the anonymous
  * watermark.  A decode counts with what it holds: a STR decode's pool, a
  * parted decode's segments.  A decode something else retains is neither
  * counted nor dropped (dropping it would free nothing and the next read

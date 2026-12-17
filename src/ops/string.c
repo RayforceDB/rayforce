@@ -737,7 +737,7 @@ static ray_t* exec_like_with(ray_graph_t* g, ray_t* input, ray_t* pat_v);
  * (or CONST) always, as that is cheaper than any decode.  The others (FSST
  * and RAW vectors, which a repeated query would decode again) are
  * materialized as before when their whole decode fits the decode cache's
- * budget (ray_enccol_cache_trim keeps a quarter of the anonymous
+ * budget (ray_enccol_cache_trim keeps an eighth of the anonymous
  * watermark), so a repeat reads them cached; only when it does not fit are
  * they read by vector, and nothing is decoded whole. */
 typedef struct {
