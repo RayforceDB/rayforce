@@ -354,3 +354,32 @@ n -- 1
 (set n 0)
 (at (select {r: (vb i s) from: T where: (< i 2) by: s}) 'r) -- (list 0)
 n -- 0
+
+;; a pure helper whose taken arm raises, (+ (sum s) 1) over a SYM column,
+;; raises in the select as the direct call does, alone and beside an
+;; aggregate, with its own parameter names or others: not the body read row
+;; by row, where each cell took the other arm, [6 6 6 6] or [0 0 0 0]
+(set gt (fn [i s] (if (> (sum i) 8) (+ (sum s) 1) 6)))
+(set gtr (fn [a b] (if (> (sum a) 8) (+ (sum b) 1) 6)))
+(set gtc (fn [a b] (if (> (sum a) 8) (+ (sum b) 1) (> (sum a) 5) 6 0)))
+(set gtv (fn [a b] (if (> (sum a) 8) (+ (sum b) 1) [7 8])))
+(gt (at T 'i) (at T 's)) !- type
+(gtr (at T 'i) (at T 's)) !- type
+(at (select {r: (gt i s) from: T}) 'r) !- type
+(at (select {a: (sum i) r: (gt i s) from: T}) 'r) !- type
+(at (select {r: (gtr i s) from: T}) 'r) !- type
+(at (select {a: (sum i) r: (gtr i s) from: T}) 'r) !- type
+(at (select {r: (gtc i s) from: T}) 'r) !- type
+(at (select {a: (sum i) r: (gtc i s) from: T}) 'r) !- type
+(at (select {r: (gtv i s) from: T}) 'r) !- type
+(at (select {a: (sum i) r: (gtv i s) from: T}) 'r) !- type
+;; the kept rows decide: under where: they take the other arm, as the
+;; direct call on them does, and over no row nothing raises
+(gtr [3 4] ['p 'p]) -- 6
+(at (select {r: (gtr i s) from: T where: (> i 1)}) 'r) -- [6]
+(at (select {r: (gtr i s) from: T where: (> i 0)}) 'r) !- type
+(at (select {r: (gtr i s) from: T where: (> i 9)}) 'r) -- [6]
+;; the arm that raises not taken: as before
+(set gu (fn [a b] (if (> (sum a) 50) (+ (sum b) 1) 6)))
+(at (select {r: (gu i s) from: T}) 'r) -- [6]
+(at (select {a: (sum i) r: (gu i s) from: T}) 'r) -- [6]

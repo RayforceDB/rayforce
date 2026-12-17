@@ -35117,6 +35117,7 @@ static ray_t* select_where_shield_alias_literals(ray_t* e, void* vctx) {
 typedef struct {
     ray_t* tbl;
     bool   taken;    /* select_prereduce_taken: an if's arm not taken stays as written */
+    bool   undecided;   /* with taken: an if whose condition chooses per row was reduced whole */
 } select_fallback_prereduce_ctx_t;
 
 static ray_t* query_value_literal(ray_t* v, ray_t* tbl, ray_t* outs);
@@ -35788,6 +35789,7 @@ static ray_t* prereduce_if_taken(ray_t* expr, select_fallback_prereduce_ctx_t* c
         if (taken) ray_release(arm);
         if (RAY_IS_ERR(out)) return out;
     }
+    if (!taken && j + 1 < n) c->undecided = true;
     if (!out) return NULL;
     for (; j < n; j++) {
         ray_t* x = taken ? el[j] : select_fallback_prereduce(el[j], c);
@@ -35849,6 +35851,27 @@ static ray_t* select_prereduce_taken(ray_t* expr, ray_t* tbl, ray_t* err) {
     if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
     ray_error_state_restore(&es);
     return err;
+}
+
+/* A helper's body written in place, `expr`, whose pre-reduce raised: when
+ * it is an if whose first condition is one value of the rows, the error
+ * the arm it takes raises, pre-reduced again with only that arm
+ * (prereduce_if_taken).  NULL when it is no such if, when that arm raises
+ * nothing, when an if on the way chooses per row (its arms all reduced,
+ * one maybe no row takes), or out of memory, which keeps its own route
+ * (#2330). */
+__attribute__((noinline, cold))
+static ray_t* select_taken_arm_err(ray_t* expr, ray_t* tbl) {
+    if (!expr || expr->type != RAY_LIST || (expr->attrs & ATTR_QUOTED) || expr->len < 3 ||
+        !ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(expr))[0]))) return NULL;
+    ray_error_state_t es;
+    ray_error_state_save(&es);
+    select_fallback_prereduce_ctx_t c = { .tbl = tbl, .taken = true };
+    ray_t* r = prereduce_if_taken(expr, &c);
+    if (r && RAY_IS_ERR(r) && !c.undecided && strcmp(ray_err_code(r), "oom") != 0 && strcmp(ray_err_code(r), "cancel") != 0) return r;
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_error_state_restore(&es);
+    return NULL;
 }
 
 typedef struct {
@@ -65106,6 +65129,7 @@ by_dict_done:
                     ray_t* col;
                     ray_t* expanded = NULL;
                     ray_t* expanded_src = NULL;   /* a helper's body in place, before its aggregates fold */
+                    ray_t* taken_err = NULL;      /* the error of that body's arm taken (select_taken_arm_err) */
                     bool prior_whole = false;      /* query_prior_under_if of that body (#2236) */
                     query_inline_scope_t scope = { .table = tbl };
                     /* A helper called from this output reads source columns,
@@ -65179,6 +65203,13 @@ by_dict_done:
                                 /* out of memory: the select raises oom, not
                                  * the unreduced body's answer (#2330) */
                                 if (!r2 || strcmp(ray_err_code(r2), "oom") == 0) g_plan_oom = true;
+                                /* the error of an arm the conditions take, the
+                                 * body pre-reduced again with only those arms:
+                                 * the direct call raises it, so the select
+                                 * does, not the body read row by row, where
+                                 * each cell took another arm (#2335) */
+                                else if (nrows > 0 && scope.table && !RAY_IS_ERR(scope.table) && query_expr_effect_free(expanded))
+                                    taken_err = select_taken_arm_err(expanded, scope.table);
                                 if (r2) ray_error_free(r2);
                             }
                         }
@@ -65190,6 +65221,7 @@ by_dict_done:
                         /* A helper may expose a collection concat that must
                          * consume its complete operands, just like inline. */
                         if (!eval_tbl || RAY_IS_ERR(eval_tbl)) {
+                            if (taken_err) ray_error_free(taken_err);
                             col = eval_tbl ? eval_tbl : ray_error("oom", NULL);
                             scope.owned = false;
                         } else {
@@ -65224,7 +65256,8 @@ by_dict_done:
                             /* a lambda written in place that the inliner wrote
                              * into the query, past the first output that keeps
                              * the rows: read as the named helper is (#2214) */
-                            col = RAY_UNLIKELY(has_helper && first_row_i >= 0 && i > first_row_i) && nrows > 0 &&
+                            col = RAY_UNLIKELY(taken_err != NULL) ? taken_err
+                                : RAY_UNLIKELY(has_helper && first_row_i >= 0 && i > first_row_i) && nrows > 0 &&
                                   (out_len < 0 || out_len == nrows) && !reduced && !expr_in && !if_cell && !expanded_src
                                 ? select_literal_col(user_fn ? closure_out(dict_elems[i + 1]) : NULL, dict_elems[i + 1], expanded,
                                                      tbl, g->table, eval_tbl, nrows)

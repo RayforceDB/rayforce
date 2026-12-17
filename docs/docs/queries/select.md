@@ -679,7 +679,10 @@ the direct call's. A helper written in place answers as its body written
 in the query: an arm it takes that is a written vector, `[7 8]`, or an
 elementwise builtin's call of written values, `(+ [1 2] 1)`, is that whole
 vector, as the direct call gives it, and an arm it does not take is not
-run. Under `by:` each group's call is the direct call on its rows, and a
+run; an arm it takes that raises, `(+ (sum s) 1)` over a symbol column,
+raises in the select as in the direct call, with any parameter names and
+beside an aggregate, not a value per row from the arm each cell took. Under
+`by:` each group's call is the direct call on its rows, and a
 first condition that reads the rows but no aggregate of them, `(> i 2)`,
 keeps the per-row call
 ([#2335](https://github.com/RayforceDB/rayforce/issues/2335)).
