@@ -875,7 +875,8 @@ struct ray_parquet {
     int64_t nexcluded, exclude_pos, group_rows, bloom_skipped, parallel_batches;
     bool failed, emitted, borrowed, filter_nulls;
     uint8_t compress;     /* the import's compress option (ray_compress_t; 0 = absent) */
-    bool symcol;          /* the import's symfile 'column option: a symbol file per column */
+    bool symcol;          /* a symbol file per column (symfile 'column) */
+    bool symfile;         /* the import gave a symfile option */
     bool reproducible;    /* the import's reproducible option: chunks with PLAIN pages seeded too (#1706) */
 };
 static bool pq_reserve(uint8_t** buf, size_t* cap, size_t n) {
@@ -2618,6 +2619,9 @@ static ray_t* pq_import_types(ray_parquet_t* r, ray_t* types) {
             ray_symfile_t layout;
             err = ray_symfile_opt_parse(types,&layout);
             if (!err) r->symcol = layout == RAY_SYMFILE_COLUMN;
+            ray_t* sf = err ? NULL : pq_option(types,"symfile");
+            if (sf && !RAY_IS_ERR(sf)) r->symfile = true;
+            pq_drop(sf);
         }
         ray_t* schema = pq_option(types,"types");
         if (schema && RAY_IS_ERR(schema)) {      /* the lookup itself failed */
@@ -6087,6 +6091,9 @@ ray_t* ray_parquet_splayed_typed(const char* path, const char* dir, ray_t* types
     int64_t wb_errs = ray_file_writeback_errors();   /* the write-behinds' failures before */
     err = pq_import_types(r,types);
     if (err) goto done;
+    /* a symbol file per column unless 'shared is asked: a scan of one
+     * column reads that column's strings, not every column's */
+    if (!r->symfile) r->symcol = true;
     err = pq_stage(r,dir,staging,sizeof(staging),false);
     if (err) goto done;
     staged = true;
@@ -6188,23 +6195,11 @@ finish_columns:
      * and dictionary indexes were built inline while streaming). Drop the
      * ingestion hash tables and string arena before the schema is written;
      * reopening needs only the file-backed vocabulary. */
-    bool zsym = cdoms && r->compress == RAY_COMPRESS_ON;
     if (domain || cdoms) {
         if (domain) { ray_sym_domain_release(domain); domain = NULL; }
         pq_release_doms(cdoms,r->ncols); cdoms = NULL;
         for (int64_t c = 0; c < opened; c++) writers[c].dom = NULL;
     }
-    /* symfile 'column under compress: each column's vocabulary, written
-     * whole, is coded (FSST) now that no domain holds it open */
-    for (int64_t c = 0; zsym && c < r->ncols; c++) if (r->schema[c].native_symbol) {
-        ray_t* nm = ray_sym_str(r->schema[c].name);
-        if (!nm || !ray_splay_col_sym_path(file,sizeof(file),staging,ray_str_ptr(nm),ray_str_len(nm))) {
-            err = pq_error("symbol file path is too long"); goto done;
-        }
-        e = ray_sym_domain_compress(file);
-        if (e != RAY_OK) goto io_fail;
-    }
-    if (trace && zsym) { fprintf(stderr,"parquet phase: sym compress=%.1fms\n",(double)(ray_profile_now_ns()-tp)/1e6); tp = ray_profile_now_ns(); }
     if (trace) { fprintf(stderr,"parquet phase: close=%.1fms\n",(double)(ray_profile_now_ns()-tp)/1e6); tp = ray_profile_now_ns(); }
     ray_t* schema = ray_vec_new(RAY_STR,r->ncols);
     if (!schema || RAY_IS_ERR(schema)) { err = schema ? schema : ray_error("oom",NULL); goto done; }

@@ -196,17 +196,19 @@ For example:
 (.parquet.parted {compress: true rows: 262144} "events.parquet" "/tmp/events-db" 'events)
 ```
 
-`.parquet.splayed` also takes `symfile`: `'shared` (the default) writes one
-`.sym` for every `SYM` column; `'column` gives each `SYM` column a symbol file
-of its own, `.<column>.sym` next to the column file, so a scan of one column
-(`like`, a grouping that resolves its strings) reads that column's strings
-only. A string that several columns hold is then stored once per column.
-`.db.splayed.get` finds the per-column files by themselves. Any other value is
-a `domain` error, and `.parquet.parted` refuses `'column`: every partition of a
-parted table resolves over the one root `.sym`.
+`.parquet.splayed` also takes `symfile`: `'column` (the default) gives each
+`SYM` column a symbol file of its own, `.<column>.sym` next to the column file,
+so a scan of one column (`like`, a grouping that resolves its strings) reads
+that column's strings only; `'shared` writes one `.sym` for every `SYM` column.
+A string that several columns hold is stored once per column under `'column`.
+Symbol files are written uncompressed under either layout, also with
+`compress: true`. `.db.splayed.get` finds the per-column files by themselves.
+Any other value is a `domain` error, and `.parquet.parted` refuses `'column`
+(its default is `'shared`): every partition of a parted table resolves over
+the one root `.sym`.
 
 ```lisp
-(.parquet.splayed {types: [I64 SYM SYM] symfile: 'column} "hits.parquet" "/tmp/hits")
+(.parquet.splayed {types: [I64 SYM SYM] symfile: 'shared} "hits.parquet" "/tmp/hits")
 ```
 
 When every `SYM` column chunk of the source holds its strings in a dictionary
