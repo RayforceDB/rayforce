@@ -43,6 +43,10 @@
 (try (select {x: a x: b from: t}) (fn [e] (at e 'msg))) -- "select: duplicate column name `x`"
 (try (select {x: (sum a) x: (sum b) from: t}) (fn [e] (at e 'msg))) -- "select: duplicate column name `x`"
 (try (select {s: (sum c) from: t by: [a a]}) (fn [e] (at e 'msg))) -- "select: duplicate column name `a`"
+(try (select {s: (sum c) from: t by: {g: a g: b}}) (fn [e] (at e 'msg))) -- "select: duplicate by: key `g`"
+(try (select {s: (sum c) from: t by: {a: a a: a}}) (fn [e] (at e 'msg))) -- "select: duplicate by: key `a`"
+(try (select {s: (sum c) from: t by: {g: a h: b g: c}}) (fn [e] (at e 'msg))) -- "select: duplicate by: key `g`"
+(try (select {s: (sum c) from: t by: {g: a g: b}}) (fn [e] (at e 'code))) -- 'domain
 (try (count (select {x: a x: b from: t})) (fn [e] (at e 'msg))) -- "select: duplicate column name `x`"
 (try (update {x: 1 x: 2 from: t}) (fn [e] (at e 'msg))) -- "update: duplicate column name `x`"
 ;; the query's clauses are not a dict built as a value: asc: and desc: may
@@ -54,6 +58,15 @@
 (at (select {s: (sum c) from: t by: a by: b}) 'a) -- [1 2]
 (count (select {s: (sum c) from: t by: a take: 1 take: 2})) -- 1
 (at (update {a: 7 a: 8 from: t}) 'a) -- [7 7]
+;; a grouped update has no first-wins: it added a second column of the name
+(set u (table [a b] (list [1 2] [3 4])))
+(try (update {a: (sum b) a: 0 from: u by: b}) (fn [e] (at e 'msg))) -- "update: duplicate column name `a`"
+(try (update {a: (sum b) a: 0 from: u by: b}) (fn [e] (at e 'code))) -- 'domain
+(try (update {a: 0 b: 1 a: (sum b) from: u by: a}) (fn [e] (at e 'msg))) -- "update: duplicate column name `a`"
+(try (update {a: 10 a: 20 from: u by: b}) (fn [e] (at e 'msg))) -- "update: duplicate column name `a`"
+(try (update {a: (sum b) a: 0 from: 'u by: b}) (fn [e] (at e 'msg))) -- "update: duplicate column name `a`"
+(cols u) -- [a b]
+(cols (update {a: (sum b) from: u by: b})) -- [a b]
 
 ;; ─────────────────────────── decoding ──────────────────────────────────────
 ;; a payload naming a key or a column twice: the last `c` made a `b`

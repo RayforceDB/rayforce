@@ -2091,11 +2091,14 @@ the result would otherwise have two columns of that name, and only the key
 could be reached by it. Give the output another name. A key computed without a
 name (`by: (+ a 1)`) does not clash: when an output takes the name it would get,
 the key is called `key`.
+A by-dict that names a key twice (`by: {g: a g: b}`) is a `domain` error that
+names the key, ``select: duplicate by: key `g` ``.
 
 ```lisp
 (select {from: trades by: sym sym: (count qty)})            ; error: domain, output `sym`
 (select {from: trades by: [sym side] side: (sum qty)})      ; error: domain, output `side`
 (select {from: trades by: {k: sym} k: (sum qty)})           ; error: domain, output `k`
+(select {from: trades by: {k: sym k: side} n: (count qty)}) ; error: domain, by: key `k`
 (select {from: trades by: sym n: (count qty)})              ; columns sym n
 ```
 
@@ -3106,7 +3109,9 @@ tab
 
 An update output named twice is a `domain` error when the table holds no
 column of that name, since it would add two columns of one name; when the
-table holds the column, the first writes it.
+table holds the column, the first writes it. A grouped update (`by:`) refuses
+any output named twice, ``update: duplicate column name `a` ``, the table's
+columns included.
 
 ### Conditional Update
 
