@@ -3121,6 +3121,37 @@ static bool load_path_has_entries(void) {
 /* The most candidates the message can name: each takes at least 4 bytes. */
 #define LOAD_SHOWN_MAX 64
 
+/* The most a message holds: the runtime keeps 255 bytes of it. */
+#define LOAD_MSG_CAP 255
+
+/* Format `load "<path>": <cause>` into `buf` so that it fits in `budget`
+ * bytes (at most sizeof buf - 1) with the cause whole (#3004).  A path too
+ * long for that keeps its start, cut at a UTF-8 character boundary, and is
+ * marked with "..." inside its quotes; one that fits is shown as it is, so
+ * a message that fits is unchanged.  Answers the length written. */
+static size_t load_fmt_head(char* buf, size_t bufsz, size_t budget, const char* path, const char* cause) {
+    size_t pl = strlen(path);
+    size_t fixed = sizeof("load \"\": ") - 1 + strlen(cause);
+    size_t keep = pl;
+    const char* ell = "";
+    if (fixed + pl > budget) {
+        ell = "...";
+        keep = budget > fixed + 3 ? budget - fixed - 3 : 0;
+        while (keep > 0 && ((unsigned char)path[keep] & 0xC0) == 0x80) keep--;
+    }
+    int n = snprintf(buf, bufsz, "load \"%.*s%s\": %s", (int)keep, path, ell, cause);
+    if (n < 0) { buf[0] = '\0'; return 0; }
+    return (size_t)n < bufsz ? (size_t)n : bufsz - 1;
+}
+
+/* The error for a load of `path` that failed with `cause`: the message as
+ * before when it fits, else with the path shortened so the cause stays. */
+static ray_t* load_open_error(const char* path, const char* cause) {
+    char head[LOAD_MSG_CAP + 1];
+    load_fmt_head(head, sizeof(head), LOAD_MSG_CAP, path, cause);
+    return ray_error("io", "%s", head);
+}
+
 /* Open `path` for load.  The working directory's is tried first; only when
  * it does not exist (ENOENT) and the path is relative, the directories of
  * load_next_dir in order, each again only after ENOENT.  Any other failure
@@ -3131,18 +3162,19 @@ static bool load_path_has_entries(void) {
  * error to raise.  When nothing exists it names the paths tried, in order:
  * with RAYFORCE_PATH set, as many whole paths as the 255-byte message holds
  * followed by the count of the rest, so the named ones and the count add up
- * to every candidate, the home included. */
+ * to every candidate, the home included.  Every message keeps the reason
+ * whole: a path too long for the 255 bytes is shortened (load_fmt_head). */
 static ray_t* load_open_search(const char* path, load_handle_t* h, char** found) {
     *found = NULL;
     *h = load_open(path);
     if (load_opened(*h)) return NULL;
     int e = errno;
     if (e != ENOENT || load_path_is_absolute(path))
-        return ray_error("io", "load \"%s\": %s", path, strerror(e));
+        return load_open_error(path, strerror(e));
 
     bool list = load_path_has_entries();
     char* home_cand = NULL;         /* home only: the one candidate tried */
-    char tried[256];                /* list: the candidates named, quoted */
+    char tried[LOAD_MSG_CAP + 1];   /* list: the candidates named, quoted */
     size_t ends[LOAD_SHOWN_MAX];    /* where each named one ends in tried */
     size_t tl = 0;
     int nshown = 0, ntotal = 0;
@@ -3167,7 +3199,7 @@ static ray_t* load_open_search(const char* path, load_handle_t* h, char** found)
         e = errno;
         if (!list) { ntotal++; home_cand = cand; continue; }
         if (e != ENOENT) {
-            ray_t* err = ray_error("io", "load \"%s\": %s", cand, strerror(e));
+            ray_t* err = load_open_error(cand, strerror(e));
             ray_free_raw(cand);
             ray_free_raw(home_cand);
             return err;
@@ -3184,37 +3216,28 @@ static ray_t* load_open_search(const char* path, load_handle_t* h, char** found)
     }
 
     if (!list) {
-        if (!home_cand) return ray_error("io", "load \"%s\": %s", path, strerror(ENOENT));
-        ray_t* err = ray_error("io", "load \"%s\": %s (also tried \"%s\")", path, strerror(ENOENT), home_cand);
+        if (!home_cand) return load_open_error(path, strerror(ENOENT));
+        /* The start keeps its cause whole; what is said of the home after
+         * it is cut at the cap, as before RAYFORCE_PATH. */
+        char head[LOAD_MSG_CAP + 1];
+        load_fmt_head(head, sizeof(head), LOAD_MSG_CAP, path, strerror(ENOENT));
+        ray_t* err = ray_error("io", "%s (also tried \"%s\")", head, home_cand);
         ray_free_raw(home_cand);
         return err;
     }
 
     /* Name the longest run of candidates that fits with the count of the
      * rest; when even the first does not, count them all. */
-    const size_t cap = sizeof(tried) - 1;
+    const size_t cap = LOAD_MSG_CAP;
     const size_t open_len = sizeof(" (also tried ") - 1;
     char count[32];
     int cn = snprintf(count, sizeof(count), "%d path%s)", ntotal, ntotal == 1 ? "" : "s");
     size_t count_len = cn < 0 ? 0 : (size_t)cn;
     /* The start of the message, `load "<path>": <cause>`, gets what is left
-     * once the opening and the complete count are reserved.  A path too
-     * long for that is cut and marked with "..." inside its quotes, at a
-     * UTF-8 character boundary, so the count is never lost to it. */
-    const char* cause = strerror(ENOENT);
-    const char* ell = "...";
-    size_t fixed = sizeof("load \"\": ") - 1 + strlen(cause);
-    size_t budget = cap - open_len - count_len;
-    size_t keep = pl;
-    if (fixed + pl > budget) {
-        keep = budget > fixed + 3 ? budget - fixed - 3 : 0;
-        while (keep > 0 && ((unsigned char)path[keep] & 0xC0) == 0x80) keep--;
-    } else {
-        ell = "";
-    }
-    char head[256];
-    int hn = snprintf(head, sizeof(head), "load \"%.*s%s\": %s", (int)keep, path, ell, cause);
-    size_t hl = hn < 0 ? 0 : (size_t)hn;
+     * once the opening and the complete count are reserved, so the count
+     * is never lost to a long path. */
+    char head[LOAD_MSG_CAP + 1];
+    size_t hl = load_fmt_head(head, sizeof(head), cap - open_len - count_len, path, strerror(ENOENT));
     if (nshown == ntotal && hl + open_len + tl + 1 <= cap)
         return ray_error("io", "%s (also tried %s)", head, tried);
     for (int k = nshown < ntotal ? nshown : nshown - 1; k > 0; k--) {
@@ -3235,7 +3258,12 @@ static ray_t* load_eval_opened(load_handle_t h, const char* path, size_t path_le
     fseek(fp, 0, SEEK_END);
     long sz = ftell(fp);
     fseek(fp, 0, SEEK_SET);
-    if (sz < 0) { int e = errno; fclose(fp); return ray_error("io", "load \"%s\": cannot determine size: %s", path, strerror(e)); }
+    if (sz < 0) {
+        int e = errno; fclose(fp);
+        char cause[128];
+        snprintf(cause, sizeof(cause), "cannot determine size: %s", strerror(e));
+        return load_open_error(path, cause);
+    }
     if (sz == 0) { fclose(fp); return ray_i64(0); }
     char* buf = (char*)ray_alloc_raw((size_t)sz + 1);
     if (!buf) { fclose(fp); return ray_error("oom", NULL); }
@@ -3265,14 +3293,20 @@ static ray_t* load_eval_opened(load_handle_t h, const char* path, size_t path_le
     struct stat st;
     if (fstat(fd, &st) < 0 || st.st_size < 0) {
         int e = errno; close(fd);
-        return ray_error("io", "load \"%s\": cannot stat: %s", path, strerror(e));
+        char cause[128];
+        snprintf(cause, sizeof(cause), "cannot stat: %s", strerror(e));
+        return load_open_error(path, cause);
     }
-    if (S_ISDIR(st.st_mode)) { close(fd); return ray_error("io", "load \"%s\": is a directory", path); }
+    if (S_ISDIR(st.st_mode)) { close(fd); return load_open_error(path, "is a directory"); }
     size_t sz = (size_t)st.st_size;
     if (sz == 0) { close(fd); return ray_i64(0); }
     char* map = (char*)ray_vm_map_fd_ro(fd, sz);
     { int e = errno; close(fd); errno = e; }
-    if (!map) return ray_error("io", "load \"%s\": cannot map %zu bytes: %s", path, sz, strerror(errno));
+    if (!map) {
+        char cause[128];
+        snprintf(cause, sizeof(cause), "cannot map %zu bytes: %s", sz, strerror(errno));
+        return load_open_error(path, cause);
+    }
     /* Copy to NUL-terminated buffer -- mmap region may not have a trailing NUL */
     char* buf = (char*)ray_alloc_raw(sz + 1);
     if (!buf) { ray_vm_unmap_file(map, sz); return ray_error("oom", NULL); }
