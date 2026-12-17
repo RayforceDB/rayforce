@@ -999,6 +999,19 @@ beside another such helper that answers, as both written in the query do:
 `{a: (g) r: (h)}` with `h` the helper raising `type` raises `type`, where
 it gave `g`'s value and `h`'s rows
 ([#2481](https://github.com/RayforceDB/rayforce/issues/2481)). A helper
+with parameters, each handed a column or an atom, answers so too when its
+`if` has a condition of aggregates that reads no row column and arms that
+read no row column and are no literal vector: `((fn [i s] (if (> (sum i) 8)
+(+ (sum s) 1) 7)) i s)` raises `type`, as its direct call does, where it gave
+`[7 7 7 7]`; `(fn [i] (if (> (sum i) 5) (raise "mid") 0))` raises `mid`; and
+`(fn [i] (if (> (sum i) 5) (do (set n (+ n 1)) 7) 0))` is `[7]` with `n`
+counted once, where it gave `[0 0 0 0]`. Over no rows, as with a `where:`
+that keeps none, such a helper keeps its route and answers as it did:
+`(fn [o] (if (> (sum i) 5) (sum i) (sum s)))` called as `(g1 i)` gives
+no rows, where the same `if` with no parameter raises `type`. A helper handed
+a call, or whose arm reads the rows, keeps its route, and is still called
+cell by cell
+([#2342](https://github.com/RayforceDB/rayforce/issues/2342)). A helper
 written in place reads the names its caller binds, as its direct call does,
 so a builtin it calls through a `let` or a parameter of that caller is that
 builtin there too: with `G` a `let` of `.sys.exec`, the taken arm
