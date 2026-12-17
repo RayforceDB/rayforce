@@ -55006,6 +55006,39 @@ static ray_t* if_once_subst(ray_t* e, ray_t* ps, ray_t** args, int depth) {
     return out;
 }
 
+/* The call `e` of a helper whose one statement `st` is an if, written as
+ * that if with each argument in its parameter's place (if_once_write), or
+ * NULL when it cannot be written so.  Owned. */
+static ray_t* if_once_write_if(ray_t* e, ray_t* st, ray_t* ps, ray_t* tbl) {
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* h = el[0];
+    /* each parameter is handed a name or an atom, read where it is
+     * written: the if written with the arguments in their places reads
+     * what the direct call is handed, the rows of a column whole (#2342).
+     * A call or a partial application keeps its route (#2198). */
+    int64_t np = ps ? ray_len(ps) : 0;
+    if (e->len - 1 != np) return NULL;
+    for (int64_t k = 1; k < e->len; k++)
+        if (!el[k] || el[k]->type >= 0) return NULL;
+    /* a named helper's body written into the query would read a local
+     * of the function the query runs in; one written in place reads
+     * the query's locals already, as its direct call does (#2496) */
+    if (!(h && h->type == RAY_LIST) && if_once_reads_local(st, 0)) return NULL;
+    ray_t* w = if_once_subst(st, np ? ps : NULL, np ? el + 1 : NULL, 0);
+    /* the first condition, as written, reads an aggregate and no row
+     * column: one value for the whole call.  With a parameter, each arm
+     * too reads no row column and is no literal vector: the if written
+     * so is one value, as the direct call's; an arm of the rows, (at x
+     * 0), or [7 8] keeps the route that gives the direct call's shape
+     * (#2198, #2335) */
+    ray_t** we = w ? (ray_t**)ray_data(w) : NULL;
+    bool one = w && select_fallback_has_agg(we[1]) && !expr_refs_row_column(we[1], tbl);
+    for (int64_t j = 2; one && np && j < w->len; j++)
+        if ((j == w->len - 1 || !(j & 1)) && (!we[j] || ray_is_vec(we[j]) || expr_refs_row_column(we[j], tbl))) one = false;
+    if (w && !one) { ray_release(w); w = NULL; }
+    return w;
+}
+
 /* The output `e` with each call of a helper, named or written in place,
  * whose one statement is an if whose first condition reads an aggregate
  * and no row column, written as that statement in its place (#2223): its
@@ -55020,20 +55053,18 @@ static ray_t* if_once_write(ray_t* e, ray_t* tbl, const if_twin_frames_t* fr, in
     ray_t* ps;
     ray_t* st = if_once_helper_stmt(h, tbl, fr, &ps);
     bool is_if = st && st->type == RAY_LIST && !(st->attrs & ATTR_QUOTED) && st->len >= 3 &&
-                 ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(st))[0])) &&
-                 select_fallback_has_agg(((ray_t**)ray_data(st))[1] /* not-a-table */) &&
-                 !expr_refs_row_column(((ray_t**)ray_data(st))[1] /* not-a-table */, tbl);
+                 ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(st))[0]));
     if (is_if) {
-        /* no parameter: a helper that takes one is called with the rows it
-         * is handed, as the direct call (#2198) */
-        if (e->len != 1 || (ps && ray_len(ps) != 0)) return NULL;
-        /* a named helper's body written into the query would read a local
-         * of the function the query runs in; one written in place reads
-         * the query's locals already, as its direct call does (#2496) */
-        if (!(h && h->type == RAY_LIST) && if_once_reads_local(st, 0)) return NULL;
-        ray_t* w = if_once_subst(st, NULL, NULL, 0);
-        if (w) *any = true;
-        return w;
+        /* the first condition as written reads an aggregate and no row
+         * column: a call that cannot be written keeps the route of the rows
+         * it is handed, as before (#2198).  Any other if that is not written
+         * is an ordinary call, whose arguments are written as any output's
+         * (#2223) */
+        bool agg_if = select_fallback_has_agg(((ray_t**)ray_data(st))[1] /* not-a-table */) &&
+                      !expr_refs_row_column(((ray_t**)ray_data(st))[1] /* not-a-table */, tbl);
+        ray_t* w = if_once_write_if(e, st, ps, tbl);
+        if (w) { *any = true; return w; }
+        if (agg_if) return NULL;
     }
     ray_t* out = ray_list_new((int32_t)e->len);
     for (int64_t i = 0; i < e->len && out && !RAY_IS_ERR(out); i++) {
@@ -55073,15 +55104,15 @@ static bool if_once_raises(ray_t* e, int depth) {
     return false;
 }
 
-/* Does `e` call a helper with no parameters, named or written in place,
+/* Does `e` call a helper, named or written in place, with an argument for each parameter,
  * whose one statement calls raise?  The text only, before anything is
  * written (if_once_select). */
 static bool if_once_helper_raises(ray_t* e, ray_t* tbl, const if_twin_frames_t* fr, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 24) return false;
     ray_t** el = (ray_t**)ray_data(e);
     ray_t* ps;
-    ray_t* st = e->len == 1 ? if_once_helper_stmt(el[0], tbl, fr, &ps) : NULL;
-    if (st && if_once_raises(st, 0)) return true;
+    ray_t* st = if_once_helper_stmt(el[0], tbl, fr, &ps);
+    if (st && e->len - 1 == (ps ? ray_len(ps) : 0) && if_once_raises(st, 0)) return true;
     for (int64_t i = 1; i < e->len; i++) if (if_once_helper_raises(el[i], tbl, fr, depth + 1)) return true;
     return false;
 }
