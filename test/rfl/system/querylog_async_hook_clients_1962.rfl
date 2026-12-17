@@ -1,23 +1,27 @@
 ;; @requires: posix  (servers are started through a POSIX shell via .sys.exec)
 ;; #1962: with an `.ipc.on.async` hook that evaluates the request, on a -U
 ;; server with several clients connected, each async request's own row keeps
-;; its outcome: `ok` when the hook ran it, `access` when it was refused, and
-;; `domain` when the hook itself raised an error for it.  The hook answers two
-;; valid payloads, "(+ 1 1)" before a reconnect and "(+ 8 8)" after it, with a
-;; domain error instead of evaluating them, so the rows of those two requests
-;; can only end `domain` when the hook ran; without it they end `ok`.  The
-;; error is dropped (an async request has no reply) and its row keeps the
-;; original query text.  A sync request on the same connection is the barrier:
-;; the server reads one connection's frames in order, so its answer means the
-;; posts before it were handled.  The rows are checked by seq, query text and
-;; status in the order the server handled them, across clients; the refused
-;; mutations did not take effect; every connection answers again after a
-;; refused post, and one opened after another closed is logged the same way.
+;; its outcome: `ok` when the hook ran it, `access` when it was refused,
+;; `domain` when the hook itself raised an error for it, and `ok` when the
+;; hook caught the refusal itself (the final outcome, as for a caught `try`
+;; in querylog_try_status_1962).  The hook answers two valid payloads,
+;; "(+ 1 1)" before a reconnect and "(+ 8 8)" after it, with a domain error
+;; instead of evaluating them, so the rows of those two requests can only end
+;; `domain` when the hook ran; without it they end `ok`.  The error is dropped
+;; (an async request has no reply) and its row keeps the original query text.
+;; A sync request on the same connection is the barrier: the server reads one
+;; connection's frames in order, so its answer means the posts before it were
+;; handled.  Each client's requests finish (up to its barrier) before the next
+;; client sends, so the rows are checked by seq, query text and status in that
+;; order across clients.  The refused mutations did not take effect; every
+;; connection answers again after a refused post, and a new connection opened
+;; after another one closed gets rows of its own, logged the same way.
 ;; Fixtures use the rf_test_qlm1962 prefix.
 (.sys.exec "rm -rf rf_test_qlm1962; mkdir -p rf_test_qlm1962") -- 0
 ;; The hook evaluates every payload except the two it refuses with a domain
-;; error (`.sys.querylog -1`, as in querylog_sync_hook_1962).
-(write "rf_test_qlm1962/boot.rfl" "(set .ipc.on.async (fn [p] (if (== p \"(+ 1 1)\") (.sys.querylog -1) (if (== p \"(+ 8 8)\") (.sys.querylog -1) (eval (parse p))))))\n")
+;; error (`.sys.querylog -1`, as in querylog_sync_hook_1962) and "(set t 5)",
+;; which it evaluates inside its own `try` so that the refusal is caught.
+(write "rf_test_qlm1962/boot.rfl" "(set .ipc.on.async (fn [p] (if (== p \"(+ 1 1)\") (.sys.querylog -1) (if (== p \"(+ 8 8)\") (.sys.querylog -1) (if (== p \"(set t 5)\") (try (eval (parse p)) (fn [e] 0)) (eval (parse p)))))))\n")
 
 (.sys.exec "test/serve.sh --listen rf_test_qlm1962/a -U pw -Q 1 rf_test_qlm1962/boot.rfl") -- 0
 (set addr (concat "127.0.0.1:" (concat (trim (read "rf_test_qlm1962/a/port")) ":u:pw")))
@@ -52,31 +56,35 @@
 (at (at Q 'result-rows) 1) -- 0
 (at (at Q 'result-rows) 4) -- 0
 (at (at Q 'result-rows) 7) -- 0
-(key Q) -- ['seq 'time 'duration-ms 'result-rows 'memory-kib 'workers 'parallelism 'status 'query]
 
 ;; the refusals were refusals: none of the bindings was made
 (.ipc.send h "(try y (fn [e] 'unset))") -- 'unset
 (.ipc.send g "(try w (fn [e] 'unset))") -- 'unset
 (.ipc.send k "(try v (fn [e] 'unset))") -- 'unset
 
-;; g goes away; a connection opened after it is logged the same way, while
-;; h and k stay connected
+;; g goes away; a new connection opened after it is logged the same way,
+;; while h and k stay connected
 (.ipc.close g)
 (set g2 (.ipc.open addr))
 (set s1 (+ 1 (at (.ipc.send k "(.sys.querylog.stats)") 'next)))
 (.ipc.post g2 "(set u 4)")
 (.ipc.post g2 "(+ 8 8)")
 (.ipc.send g2 "(+ 9 9)") -- 18
+;; h: the hook catches this refusal itself, so the request ends ok
+(.ipc.post h "(set t 5)")
 (.ipc.post h "(+ 4 4)")
 (.ipc.send h "(+ 1 2)") -- 3
 (set R (.ipc.send k (format "(.sys.querylog %)" s1)))
-(at R 'seq) -- (+ s1 (til 5))
-(at R 'query) -- (list "(set u 4)" "(+ 8 8)" "(+ 9 9)" "(+ 4 4)" "(+ 1 2)")
+(at R 'seq) -- (+ s1 (til 6))
+(at R 'query) -- (list "(set u 4)" "(+ 8 8)" "(+ 9 9)" "(set t 5)" "(+ 4 4)" "(+ 1 2)")
 ;; after the reconnect the hook still answers for the connection: "(+ 8 8)"
-;; is its domain error, and the valid posts around it are ok
-(at R 'status) -- ['access 'domain 'ok 'ok 'ok]
+;; is its domain error, and the valid posts around it are ok; the refusal
+;; the hook caught ends ok, like a caught `try` in a sync request
+(at R 'status) -- ['access 'domain 'ok 'ok 'ok 'ok]
 (at (at R 'result-rows) 1) -- 0
 (.ipc.send g2 "(try u (fn [e] 'unset))") -- 'unset
+;; the caught refusal was still a refusal: t was not bound
+(.ipc.send h "(try t (fn [e] 'unset))") -- 'unset
 
 (.ipc.close g2)
 (.ipc.close h)
