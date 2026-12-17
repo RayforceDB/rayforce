@@ -2189,7 +2189,10 @@ is the empty column of the type each group would give it, as for
 member. The argument is evaluated once for that type only when it reads no
 column and has no effect; otherwise the column stays an empty LIST, and an
 output with an effect is not run
-([#2793](https://github.com/RayforceDB/rayforce/issues/2793)).
+([#2793](https://github.com/RayforceDB/rayforce/issues/2793)). Arithmetic
+around the aggregate, as in `(+ 1 (count my.X))`, and an aggregate of two
+arguments such as `(wavg w my.X)` or `(wsum w my.X)` keep the empty LIST
+column, as their `at` spellings do.
 With or without `by:`, an output named like the first segment and written after
 the one reading the path is not computed yet: the path reads the global
 dict, as a plain name does, so `(+ v my.U)` beside a later `my:` is a

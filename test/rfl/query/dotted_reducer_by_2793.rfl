@@ -78,6 +78,40 @@ n2793 -- 0
 (at (select {my: (dict ['X] (list [1 2])) r: (count my.X) from: E2793}) 'r) -- [2]
 (at (select {my: (dict ['X] (list [1 2])) r: (first my.X) from: E2793}) 'r) -- [1]
 (at (select {my: (dict ['X] (list [1 2])) r: (first my.X) from: t where: (> v 1000)}) 'r) -- [1]
+;; arithmetic around the aggregate, and an aggregate of two arguments,
+;; keep the empty LIST column over no group, as the at spelling does
+(type (at (select {my: (dict ['X] (list [1 2])) r: (+ 1 (count my.X)) from: E2793 by: g}) 'r)) -- 'LIST
+(type (at (select {my: (dict ['X] (list [1 2])) r: (+ 1 (count (at my 'X))) from: E2793 by: g}) 'r)) -- 'LIST
+(type (at (select {my: (dict ['X] (list [1 2])) r: (+ 1 (count my.X)) from: t by: g where: (> v 1000)}) 'r)) -- 'LIST
+(at (select {my: (dict ['X] (list [1 2])) r: (+ 1 (count my.X)) from: t by: g}) 'r) -- [3 3 3]
+(set EW2793 (table [g w] (list (as 'I64 []) (as 'I64 []))))
+(type (at (select {my: (dict ['X] (list [1 3])) r: (wavg w my.X) from: EW2793 by: g}) 'r)) -- 'LIST
+(type (at (select {my: (dict ['X] (list [1 3])) r: (wavg w (at my 'X)) from: EW2793 by: g}) 'r)) -- 'LIST
+(type (at (select {my: (dict ['X] (list [1 3])) r: (wsum w my.X) from: EW2793 by: g}) 'r)) -- 'LIST
+(type (at (select {my: (dict ['X] (list [1 3])) r: (wsum w (at my 'X)) from: EW2793 by: g}) 'r)) -- 'LIST
+;; an output derived from rows is not read for a type, and the global my,
+;; an F64 member, does not stand in for it: the path raises as with rows
+(set mk2793 (fn [x] (dict ['X] (list x))))
+(select {my: (map mk2793 v) r: (first my.X) from: E2793 by: g}) !- name
+(select {my: (map mk2793 v) r: (first my.X) from: t by: g where: (> v 1000)}) !- name
+(select {my: (map mk2793 v) r: (first my.X) from: t by: g}) !- name
 (set E2793 0)
+(set EW2793 0)
+(set mk2793 0)
 (set n2793 0)
 (set f2793 0)
+;; An alias reduced beside another reduction is the same inline and named,
+;; whatever globals of the alias names hold (#2848 review).
+(set t (table [v k] (list [1 2 3 4 5] [10 20 15 20 25])))
+(set W [100 200])
+(set s 7)
+(at (select {W: (* v 2) r: (+ (sum W) (sum k)) from: t}) 'r) -- [120 120 120 120 120]
+(at (select {W: (* v 2) s: (sum W) r: (+ s (sum k)) from: t}) 'r) -- [120 120 120 120 120]
+(at (select {W: (* v 2) r: (+ (sum W) (sum k)) from: t where: (> v 2)}) 'r) -- [84 84 84]
+(at (select {W: (* v 2) s: (sum W) r: (+ s (sum k)) from: t where: (> v 2)}) 'r) -- [84 84 84]
+(count (select {W: (* v 2) r: (+ (sum W) (sum k)) from: t where: (> v 100)})) -- 0
+(count (select {W: (* v 2) s: (sum W) r: (+ s (sum k)) from: t where: (> v 100)})) -- 0
+(type (at (select {W: (* v 2) r: (+ (sum W) (sum k)) from: t where: (> v 100)}) 'r)) -- 'I64
+(type (at (select {W: (* v 2) s: (sum W) r: (+ s (sum k)) from: t where: (> v 100)}) 'r)) -- 'I64
+(set W 0)
+(set s 0)
