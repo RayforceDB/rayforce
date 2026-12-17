@@ -136,13 +136,18 @@ static void pw_free(pw_buf* b) { ray_free_raw(b->p); b->p = NULL; b->len = b->ca
 
 typedef struct { pw_buf* b; int16_t last[16]; int depth; } pw_thrift;
 
+/* ZigZag in unsigned arithmetic only: shifting a signed value by 63 bits is
+ * implementation-defined (right) or undefined (left, when negative). */
+static uint64_t tc_zz(int64_t v) {
+    uint64_t u = (uint64_t)v;
+    return (u << 1) ^ ((uint64_t)0 - (u >> 63));
+}
 static void tc_field(pw_thrift* t, int16_t id, uint8_t type) {
     int16_t delta = (int16_t)(id - t->last[t->depth]);
     if (delta > 0 && delta <= 15) pw_byte(t->b, (uint8_t)((delta << 4) | type));
-    else { pw_byte(t->b, type); pw_varint(t->b, (uint64_t)(((int64_t)id << 1) ^ ((int64_t)id >> 63))); }
+    else { pw_byte(t->b, type); pw_varint(t->b, tc_zz(id)); }
     t->last[t->depth] = id;
 }
-static uint64_t tc_zz(int64_t v) { return ((uint64_t)v << 1) ^ (uint64_t)(v >> 63); }
 static void tc_i32(pw_thrift* t, int16_t id, int32_t v) { tc_field(t, id, TC_I32); pw_varint(t->b, tc_zz(v)); }
 static void tc_i64(pw_thrift* t, int16_t id, int64_t v) { tc_field(t, id, TC_I64); pw_varint(t->b, tc_zz(v)); }
 static void tc_bin(pw_thrift* t, int16_t id, const char* s, size_t n) {

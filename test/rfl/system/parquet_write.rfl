@@ -113,7 +113,10 @@
 (set after (read-bytes "rf_test_pqw_keep.parquet"))
 (count after) -- (count before)
 (all (== after before)) -- true
-(.sys.exec "ls rf_test_pqw_keep.parquet*.tmp >/dev/null 2>&1") -- 2
+;; No temp file left: an unmatched glob stays literal and does not exist, so
+;; this is 0 only when no rf_test_pqw_keep.parquet*.tmp is present.  (The exit
+;; code of ls on a missing file is 2 on GNU but 1 on BSD/macOS.)
+(.sys.exec "for f in rf_test_pqw_keep.parquet*.tmp; do test ! -e \"$f\" || exit 1; done") -- 0
 (at (.parquet.read "rf_test_pqw_keep.parquet") 'i) -- [1 2]
 
 ;; The temp file is the writer's own, created exclusively: a user's file at
