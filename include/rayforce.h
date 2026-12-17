@@ -1028,11 +1028,17 @@ ray_err_t ray_env_set(int64_t sym_id, ray_t* val);
  *   ray_table_add_col                          -> typed "type" error
  *   ray_table_validate_rectangular             -> typed "type" error
  *
+ * except that NULL or an error given as tbl is not answered as a wrong tag by
+ * those two.  ray_table_add_col answers that same pointer: NULL, or the same
+ * error, freed once by the caller, so test its result for NULL as well as
+ * RAY_IS_ERR.  ray_table_validate_rectangular answers a "type" error for
+ * NULL, and for an error a new error carrying that error's code: free both.
+ *
  * ray_table_add_col consumes its `tbl` ref on every path, the error path
- * included, so a wrong tag releases the argument exactly as a bad column does,
- * and so does a failed copy: it is a consuming write, as the `_take` writes
- * are (#1864).  Its `col_vec` is retained: the caller keeps and releases its
- * own reference.
+ * included, so a wrong tag other than NULL or an error releases the argument
+ * exactly as a bad column does, and so does a failed copy: it is a consuming
+ * write, as the `_take` writes are (#1864).  Its `col_vec` is retained: the
+ * caller keeps and releases its own reference.
  *
  * ray_table_set_col_name and ray_table_set_col_idx write in place, without
  * copying the table: the caller holds its only reference.  set_col_idx
@@ -1047,7 +1053,7 @@ ray_err_t ray_env_set(int64_t sym_id, ray_t* val);
  */
 
 ray_t*       ray_table_new(int64_t ncols);   /* owned, no columns, or owned error */
-ray_t*       ray_table_add_col(ray_t* tbl, int64_t name_id, ray_t* col_vec);   /* consumes tbl; owned */
+ray_t*       ray_table_add_col(ray_t* tbl, int64_t name_id, ray_t* col_vec);   /* consumes tbl; owned, or tbl itself when it is NULL or an error */
 /* Borrows tbl: NULL when it is a well-formed table, else a new owned error
  * whose message starts with `context`.  For an error given as tbl the
  * answer is a new error with its code, not tbl: free both. */
