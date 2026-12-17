@@ -289,3 +289,125 @@
 (at RZ 1050000) -- 'Q0
 (at RZ 1054999) -- 'Q4999
 (count (distinct RZ)) -- 1055000
+
+;; ── a predicate or an integer of the column, once per code it uses ──
+;; A BOOL or I64 value computed from one SYM column's string alone (strlen,
+;; str-find, like of a lower, strlen of a replace, an if chain of such
+;; predicates with integer arms, arithmetic and comparisons with constants)
+;; is evaluated once per code the rows use, in dictionary order, the whole
+;; expression at once, nothing interned (ray_str_code_exec; (.sys.mem)'s
+;; str-code-runs, one per value).  Oracle: the same queries over a STR copy
+;; of the column, whose operators run row by row.  1500 distinct texts,
+;; four rows each, one in eleven empty (a null symbol), in a FILE domain (a
+;; splayed table and its symbol file): the global table holds far more
+;; than 64 symbols a row by now, and over such a domain the column's own
+;; operators answer (a bitmap of it would outweigh the rows).
+(set scr (fn [] (at (.sys.mem) 'str-code-runs)))
+(set same (fn [a b] (and (== (type a) (type b)) (and (== (count a) (count b)) (all (== a b))))))
+(count ['TM 'A 'B 'NS 'NT 'NF 'GS 'GT 'KS 'KT 'f 'np 'k 'c 'd 'n 'b 'kind 'lb 'sc 'hq 'al 'hh 'm 'TF 'PS 'PT 'TP 'c0 'm0]) -- 30
+(set qt (fn [j] (if (== 0 (% j 11)) "" (concat (format "%://Host%.Org/P%" (if (== 0 (% j 3)) "HTTPS" "http") (% j 13) j) (at [".HTML" ".php" "/" ".Asp?x=1" "?a=1&b=2" "?a=1&b=2&c=3&d"] (% j 6))))))
+(set ut (map (fn [k] (qt (% (* 7 k) 1500))) i))
+(set TM (table [u v] (list (as 'SYM ut) i)))
+(.sys.exec "rm -rf /tmp/rf_test_strcode") -- 0
+(.db.splayed.set "/tmp/rf_test_strcode/t/" TM "/tmp/rf_test_strcode/t.sym")
+(set TS (.db.splayed.get "/tmp/rf_test_strcode/t/" "/tmp/rf_test_strcode/t.sym"))
+(set TT (table [u v] (list (as 'STR ut) i)))
+(set jj (% (* 7 i) 1500))
+(type (at TT 'u)) -- 'STR
+(count (distinct (at TS 'u))) -- (+ 1 (sum (!= 0 (% (til 1500) 11))))
+
+;; strlen: an empty text a null length
+(set c0 (scr))
+(set A (at (select {from: TS n: (strlen u)}) 'n))
+(- (scr) c0) -- 1
+(same A (at (select {from: TT n: (strlen u)}) 'n)) -- true
+(sum (nil? A)) -- (sum (== 0 (% jj 11)))
+(at A 1) -- (count (at ut 1))
+;; str-find, nil? of it, and comparisons of it (a null below every value)
+(set c0 (scr))
+(same (at (select {from: TS f: (str-find u "?")}) 'f) (at (select {from: TT f: (str-find u "?")}) 'f)) -- true
+(same (at (select {from: TS b: (not (nil? (str-find u "?")))}) 'b) (at (select {from: TT b: (not (nil? (str-find u "?")))}) 'b)) -- true
+(same (at (select {from: TS b: (>= (str-find u "&") 20)}) 'b) (at (select {from: TT b: (>= (str-find u "&") 20)}) 'b)) -- true
+(same (at (select {from: TS b: (< (str-find u "?") (strlen u))}) 'b) (at (select {from: TT b: (< (str-find u "?") (strlen u))}) 'b)) -- true
+(same (at (select {from: TS b: (== (str-find u "/P") (- (strlen u) 9))}) 'b) (at (select {from: TT b: (== (str-find u "/P") (- (strlen u) 9))}) 'b)) -- true
+(- (scr) c0) -- 5
+;; the parameter count under a where: (the selected rows' codes only)
+(set c0 (scr))
+(set NS (select {from: TS np: (+ (- (strlen u) (strlen (replace u "&" ""))) 1) v: v where: (not (nil? (str-find u "?")))}))
+(>= (- (scr) c0) 1) -- true
+(set NT (select {from: TT np: (+ (- (strlen u) (strlen (replace u "&" ""))) 1) v: v where: (not (nil? (str-find u "?")))}))
+(same (at NS 'np) (at NT 'np)) -- true
+(same (at NS 'v) (at NT 'v)) -- true
+(count NS) -- (sum (and (in (% jj 6) [3 4 5]) (!= 0 (% jj 11))))
+(asc (distinct (at NS 'np))) -- [1 2 4]
+;; an if chain of predicates with integer arms as a group key, through lower
+(set c0 (scr))
+(set GS (select {from: TS by: {k: (if (== u "") 1 (like u "*=*") 3 (like (lower u) "https://*") 4 2)} c: (count v) asc: k}))
+(- (scr) c0) -- 1
+(set GT (select {from: TT by: {k: (if (== u "") 1 (like u "*=*") 3 (like (lower u) "https://*") 4 2)} c: (count v) asc: k}))
+(same (at GS 'k) (at GT 'k)) -- true
+(same (at GS 'c) (at GT 'c)) -- true
+(at GS 'k) -- [1 2 3 4]
+(sum (at GS 'c)) -- 6000
+;; a bucket of the length and keys with aggregates of the column's values
+(set KS (select {from: TS by: {lb: (if (>= (strlen u) 30) 10 (div (strlen u) 5)) sc: (if (like (lower u) "https://*") 1 (like u "http://*") 2 3) hq: (if (nil? (str-find u "?")) 0 1)} n: (count v) al: (avg (strlen u)) hh: (sum (if (like (lower u) "*.html*") 1 0)) where: (!= u "") asc: [lb sc hq]}))
+(set KT (select {from: TT by: {lb: (if (>= (strlen u) 30) 10 (div (strlen u) 5)) sc: (if (like (lower u) "https://*") 1 (like u "http://*") 2 3) hq: (if (nil? (str-find u "?")) 0 1)} n: (count v) al: (avg (strlen u)) hh: (sum (if (like (lower u) "*.html*") 1 0)) where: (!= u "") asc: [lb sc hq]}))
+(all (map (fn [c] (same (at KS c) (at KT c))) (cols KS))) -- true
+(sum (at KS 'n)) -- (- 6000 (sum (== 0 (% jj 11))))
+(sum (at KS 'hh)) -- (sum (and (== 0 (% jj 6)) (!= 0 (% jj 11))))
+;; an if over text literals whose conditions read the column through an
+;; alias: one program over the used codes, its conditions in turn (no
+;; lower interned: no sym-map run)
+(set c0 (scr))
+(set m0 (at (.sys.mem) 'sym-map-runs))
+(set PS (select {from: (select {from: TS lu: (lower u) kind: (if (like lu "*.htm*") "html" (like lu "*.php*") "php" (or (like lu "*.asp*") (like lu "*=*")) "query" (like u "*/") "dir" "other") v: v where: (!= u "")}) by: kind c: (count v) d: (count (distinct v)) asc: kind}))
+(- (scr) c0) -- 1
+(- (at (.sys.mem) 'sym-map-runs) m0) -- 0
+(set PT (select {from: (select {from: TT lu: (lower u) kind: (if (like lu "*.htm*") "html" (like lu "*.php*") "php" (or (like lu "*.asp*") (like lu "*=*")) "query" (like u "*/") "dir" "other") v: v where: (!= u "")}) by: kind c: (count v) d: (count (distinct v)) asc: kind}))
+(same (as 'STR (at PS 'kind)) (as 'STR (at PT 'kind))) -- true
+(same (at PS 'c) (at PT 'c)) -- true
+(same (at PS 'd) (at PT 'd)) -- true
+(as 'STR (at PS 'kind)) -- ["dir" "html" "php" "query"]
+;; a bare like, == or != of the column keeps its own per-code kernel
+(set c0 (scr))
+(sum (at (select {from: TS m: (like u "*.php")}) 'm)) -- (sum (at (select {from: TT m: (like u "*.php")}) 'm))
+(count (select {from: TS where: (!= u "")})) -- (- 6000 (sum (== 0 (% jj 11))))
+(- (scr) c0) -- 0
+;; run again (the names they make already made), none of it grows the
+;; global symbol table
+(set s0 (symc))
+(count (select {from: TS by: {k: (if (== u "") 1 (like u "*=*") 3 (like (lower u) "https://*") 4 2)} c: (count v) asc: k})) -- 4
+(count (select {from: TS np: (+ (- (strlen u) (strlen (replace u "&" ""))) 1) v: v where: (not (nil? (str-find u "?")))})) -- (count NT)
+(count (select {from: (select {from: TS lu: (lower u) kind: (if (like lu "*.htm*") "html" (like lu "*.php*") "php" (or (like lu "*.asp*") (like lu "*=*")) "query" (like u "*/") "dir" "other") v: v where: (!= u "")}) by: kind c: (count v) d: (count (distinct v)) asc: kind})) -- 4
+(- (symc) s0) -- 0
+
+;; the same over the in-memory column (the global table's symbols, over
+;; which the column's operators answer here), and over a parted table of
+;; two partitions sharing one FILE domain
+(same (at (select {from: TM n: (strlen u)}) 'n) (at (select {from: TT n: (strlen u)}) 'n)) -- true
+(same (at (select {from: TM by: {k: (if (== u "") 1 (like u "*=*") 3 (like (lower u) "https://*") 4 2)} c: (count v) asc: k}) 'c) (at GT 'c)) -- true
+(set NF (select {from: TM np: (+ (- (strlen u) (strlen (replace u "&" ""))) 1) v: v where: (not (nil? (str-find u "?")))}))
+(same (at NF 'np) (at NT 'np)) -- true
+(.db.splayed.set "/tmp/rf_test_strcode/p/1/t/" (table [u v] (list (as 'SYM (take ut 2500)) (take i 2500))))
+(.db.splayed.set "/tmp/rf_test_strcode/p/2/t/" (table [u v] (list (as 'SYM (drop ut 2500)) (drop i 2500))))
+(set TP (.db.parted.get "/tmp/rf_test_strcode/p/" 't))
+(set c0 (scr))
+(same (at (select {from: TP n: (strlen u)}) 'n) (at (select {from: TT n: (strlen u)}) 'n)) -- true
+(same (at (select {from: TP b: (like (lower u) "*.html")}) 'b) (at (select {from: TT b: (like (lower u) "*.html")}) 'b)) -- true
+(>= (- (scr) c0) 2) -- true
+(.sys.exec "rm -rf /tmp/rf_test_strcode") -- 0
+
+;; 140000 distinct long texts of a FILE domain.  Under a small memory budget
+;; (-m 2M: the values of the codes used would take more than an eighth of
+;; it) the codes are evaluated in rounds, the rows of each round filled in
+;; turn, and the values are the STR copy's.  Under a hard bound on a
+;; request's heap (--query-mem 8M) the per-code key answers, while building
+;; the lowered column whole — its texts interned into a dictionary of its
+;; own, some 20 MB — is refused.
+(.sys.exec "rm -rf /tmp/rf_test_strcode_m") -- 0
+(set bigu (as 'SYM (map (fn [k] (format "HTTP://Big%.Example.ORG/a/rather/long/path/to/make/the/dictionary/heavy/segment/%/and/more/of/it/item.%" (% k 97) k (at ["HTML" "php"] (% k 2)))) (til 140000))))
+(.db.splayed.set "/tmp/rf_test_strcode_m/t/" (table [u v] (list bigu (til 140000))) "/tmp/rf_test_strcode_m/t.sym")
+(.sys.exec "printf '%s\n' '(set T (.db.splayed.get \"/tmp/rf_test_strcode_m/t/\" \"/tmp/rf_test_strcode_m/t.sym\"))' '(set c0 (at (.sys.mem) (quote str-code-runs)))' '(set r0 (at (.sys.mem) (quote str-code-rounds)))' '(set A (at (select {from: T n: (+ (strlen u) (str-find u \"/item\"))}) (quote n)))' '(println (- (at (.sys.mem) (quote str-code-runs)) c0))' '(println (> (- (at (.sys.mem) (quote str-code-rounds)) r0) 1))' '(set S (as (quote STR) (at T (quote u))))' '(println (all (== A (+ (strlen S) (str-find S \"/item\")))))' > /tmp/rf_test_strcode_m/r.rfl") -- 0
+(.sys.exec "./rayforce -m 2M /tmp/rf_test_strcode_m/r.rfl </dev/null >/tmp/rf_test_strcode_m/r.out 2>&1; [ \"$(tr '\\n' ' ' < /tmp/rf_test_strcode_m/r.out)\" = '1 true true ' ]") -- 0
+(.sys.exec "printf '%s\n' '(set T (.db.splayed.get \"/tmp/rf_test_strcode_m/t/\" \"/tmp/rf_test_strcode_m/t.sym\"))' '(at (select {from: T by: {k: (if (like (lower u) \"*.html\") 1 0)} c: (count v) asc: k}) (quote c))' '(count (distinct (at (select {from: T l: (lower u)}) (quote l))))' | ./rayforce --query-mem 8M >/tmp/rf_test_strcode_m/q.out 2>&1; grep -q '^\\[70000 70000\\]$' /tmp/rf_test_strcode_m/q.out && [ $(grep -c 'exceeds --query-mem' /tmp/rf_test_strcode_m/q.out) -eq 1 ]") -- 0
+(.sys.exec "rm -rf /tmp/rf_test_strcode_m") -- 0

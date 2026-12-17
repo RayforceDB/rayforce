@@ -15334,8 +15334,21 @@ static ray_t* group_key_eval_x(ray_t* v, ray_t* tbl, bool text_syms) {
      * row (select_if_coded) */
     if (!col_vec && text_syms)
         col_vec = select_if_coded(v, tbl, NULL, NULL, 0);
+    /* a BOOL or I64 key of one SYM column's string is evaluated once per
+     * code the rows use by the plan below (ray_str_code_exec), whatever
+     * the column's distinct count: not grouped by value first */
+    bool str_code = false;
+    if (!col_vec) {
+        ray_graph_t* kg = ray_graph_new(tbl);
+        if (kg) {
+            kg->if_cell_catch = true;   /* compiled, never run: as an output's plan */
+            ray_op_t* ko = compile_expr_dag(kg, v);
+            str_code = ko && !kg->compile_err && ray_str_code_ok(kg, ko);
+            ray_graph_free(kg);
+        }
+    }
     /* a key over one SYM or STR column of few distinct values: once per value */
-    if (!col_vec)
+    if (!col_vec && !str_code)
         col_vec = derived_key_over_values_x(v, tbl, n_refs == 1 ? materialized_refs[0] : NULL, NULL, text_syms);
     if (!col_vec) {
         ray_graph_t* key_graph = ray_graph_new(tbl);
@@ -21349,6 +21362,50 @@ static ray_t* ifc_eval_conds(ray_t* et, int64_t m, ray_t** conds, int k, const i
     return res;
 }
 
+/* The conditions compiled over `tbl` (the outputs they read first, under
+ * their names, as ifc_eval_conds does) and evaluated as one program over
+ * the used symbols of its one SYM column C (named col): each used symbol's
+ * arm byte val[i] of its first condition that holds (val[k] when none), by
+ * rank, into out[used].  1 when served, 0 when the conditions are no such
+ * program, -1 cancelled. */
+static int ifc_conds_by_code(ray_t* tbl, ray_t* C, int64_t col, ray_t** conds, int k, const int64_t* names,
+                             ray_t* const* exprs, int n_al, uint32_t used_al, const uint64_t* bits,
+                             const uint32_t* prefix, int64_t used, const uint8_t* val, uint8_t* out) {
+    ray_graph_t* g = ray_graph_new(tbl);
+    if (!g) return 0;
+    int64_t  a_syms[32];
+    uint32_t a_ids[32];
+    ray_op_t* cops[IFC_MAX_ARMS - 1];
+    int na = 0;
+    bool ok = true;
+    g->sel_alias_syms = a_syms;
+    g->sel_alias_ids  = a_ids;
+    g->sel_alias_n    = 0;
+    for (int j = 0; j < n_al && ok; j++) {
+        if (!((used_al >> j) & 1)) continue;
+        ray_op_t* op = compile_expr_dag(g, exprs[j]);
+        if (!op) { ok = false; break; }
+        a_syms[na] = names[j]; a_ids[na] = op->id; na++;
+        g->sel_alias_n = na;
+    }
+    uint32_t c_ids[IFC_MAX_ARMS - 1];
+    for (int i = 0; i < k && ok; i++) {
+        ray_op_t* op = compile_expr_dag(g, conds[i]);
+        if (!op || op->out_type != RAY_BOOL) { ok = false; break; }
+        c_ids[i] = op->id;
+    }
+    g->sel_alias_syms = NULL;
+    g->sel_alias_ids  = NULL;
+    g->sel_alias_n    = 0;
+    int rc = 0;
+    if (ok && !g->compile_err) {
+        for (int i = 0; i < k; i++) cops[i] = &g->nodes[c_ids[i]];
+        rc = ray_str_code_chain(g, cops, k, col, C, bits, prefix, used, val, out);
+    }
+    ray_graph_free(g);
+    return rc;
+}
+
 /* The inner select's projection `v` (an output after names[0..n_al) ->
  * exprs) as a W8 SYM over a text domain of its arms, or NULL when it is no
  * constant-arm if over row-local conditions (the projection stays
@@ -21414,7 +21471,21 @@ static ray_t* select_if_coded(ray_t* v, ray_t* tbl, const int64_t* names, ray_t*
     if (dn > 0 && dn <= INT32_MAX) {
         ray_t* uh = NULL; uint64_t* bits = NULL; uint32_t* prefix = NULL;
         int64_t used = dk_used_vocab(C, n, dn, INT64_MAX - 1, pool, &uh, &bits, &prefix);
-        ray_t* U = used > 0 ? ray_sym_vec_new(ray_sym_dict_width(dn), used) : NULL;
+        /* The chain as one program over the used symbols, each read once,
+         * its byte written by rank (ray_str_code_chain): no table of the
+         * symbols, no column of a condition, nothing interned. */
+        ray_t* arm_hdr = NULL;
+        uint8_t* arm = NULL;
+        if (used > 0) {
+            arm = (uint8_t*)scratch_alloc(&arm_hdr, (size_t)used + (size_t)dn);
+            if (arm && ifc_conds_by_code(tbl, C, rd.cols[0], conds, k, names, exprs, n_al, rd.used,
+                                         bits, prefix, used, c.val, arm) <= 0) {
+                scratch_free(arm_hdr);
+                arm_hdr = NULL;
+                arm = NULL;
+            }
+        }
+        ray_t* U = used > 0 && !arm ? ray_sym_vec_new(ray_sym_dict_width(dn), used) : NULL;
         ray_t* mini = NULL;
         if (U && !RAY_IS_ERR(U)) {
             ray_sym_vec_adopt_domain(U, C);
@@ -21430,16 +21501,18 @@ static ray_t* select_if_coded(ray_t* v, ray_t* tbl, const int64_t* names, ray_t*
         } else if (U) ray_error_free(U);
         ray_t* res = mini ? ifc_eval_conds(mini, used, conds, k, names, exprs, n_al, rd.used) : NULL;
         if (mini) ray_release(mini);
-        ray_t* arm_hdr = NULL;
-        uint8_t* arm = res ? (uint8_t*)scratch_alloc(&arm_hdr, (size_t)used + (size_t)dn) : NULL;
-        if (arm) {
-            /* each used symbol's byte, by rank, then by id */
+        if (res) arm = (uint8_t*)scratch_alloc(&arm_hdr, (size_t)used + (size_t)dn);
+        if (arm && res) {
+            /* each used symbol's byte, by rank */
             ifc_ctx_t sc = c;
             for (int i = 0; i < k; i++) sc.cond[i] = (const uint8_t*)ray_data(ray_table_col_idx(res, i));
             sc.out = arm;
             sc.first = NULL;
             if (ray_pool_par_dispatch_ok(pool, used, RAY_PARALLEL_THRESHOLD)) ray_pool_dispatch(pool, ifc_code_fn, &sc, used);
             else ifc_code_fn(&sc, 0, 0, used);
+        }
+        if (arm) {
+            /* then by id */
             uint8_t* by_id = arm + used;
             int64_t j = 0, words = (dn + 63) / 64;
             for (int64_t w = 0; w < words; w++)

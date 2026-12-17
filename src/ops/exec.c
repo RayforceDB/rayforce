@@ -5277,6 +5277,13 @@ static ray_t* exec_keep_cols(ray_t* tbl, const int64_t* keep, int keep_n) {
 static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
     if (!op) return ray_error("nyi", "execute: no plan node");
 
+    /* a predicate or an integer of one SYM column's string: once per code
+     * the rows use (ops/string.c) */
+    if (ray_str_code_root(op->opcode)) {
+        ray_t* r = ray_str_code_exec(g, op);
+        if (r) return r;
+    }
+
     switch (op->opcode) {
         case OP_SCAN: {
             ray_op_ext_t* ext = find_ext(g, op->id);

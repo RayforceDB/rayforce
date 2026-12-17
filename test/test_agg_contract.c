@@ -40,6 +40,8 @@ static void contract_teardown(void) {
     ray_agg_radix_wave_bytes = 0;
     ray_agg_radix_spill = 0;
     ray_select_if_coded_off_for_test(false);
+    ray_str_code_off_for_test(false);
+    ray_str_code_round_ranks_set_for_test(0);
     ray_runtime_destroy(contract_runtime);
     if (ray_pool_total_workers(ray_pool_get()) != contract_cores) {
         ray_pool_destroy();
@@ -1159,6 +1161,64 @@ static test_result_t test_text_projection_add_col_fails(void) {
  * text arm, a numeric condition, a condition reading a global, a then arm
  * that is an if, a parted table.  Each answer against the materialized
  * inner select, exactly. */
+/* A BOOL or I64 value of one SYM column's string, evaluated once per code
+ * the rows use (ray_str_code_exec): each value, as a projection, under a
+ * where:, as a by-dict key and as an aggregate's input, is the value the
+ * row-wise operators give over the same SYM column (the path off), byte for
+ * byte; the path ran (str-code-runs) where it is to, and not for a bare
+ * like or comparison of the column, nor for a value of two columns.  With
+ * a cap of 4096 codes a round a value over the 5455 codes the rows use
+ * takes two rounds, the values the same. */
+static test_result_t test_str_code_route(void) {
+    static const char* const setup =
+        "(set N 30000) (set i (til N)) (set j (% (* 7 i) 6000)) "
+        "(set qt (fn [k] (if (== 0 (% k 11)) \"\" (concat (format \"%://Host%.Org/P%\" (if (== 0 (% k 3)) \"HTTPS\" \"http\") (% k 13) k) "
+        "(at [\".HTML\" \".php\" \"/\" \".Asp?x=1\" \"?a=1&b=2\" \"?a=1&b=2&c=3&d\"] (% k 6)))))) "
+        "(set T (table [u w v] (list (as 'SYM (map qt j)) (% i 5) i))) 0";
+    ray_t* r = ray_eval_str(setup);
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    const struct { const char* q; int runs; } cases[] = {
+        { "(select {from: T n: (strlen u)})", 1 },
+        { "(select {from: T f: (str-find u \"?\") b: (not (nil? (str-find u \"?\")))})", 2 },
+        { "(select {from: T b: (>= (str-find u \"&\") 20) c: (< (str-find u \"?\") (strlen u))})", 2 },
+        { "(select {from: T np: (+ (- (strlen u) (strlen (replace u \"&\" \"\"))) 1) v: v where: (not (nil? (str-find u \"?\")))})", -1 },
+        { "(select {from: T b: (like (lower u) \"*.html\") c: (if (like (upper u) \"*/P1*\") 1 0) v: v where: (> v 9000)})", 2 },
+        { "(select {from: T x: (if (>= (strlen u) 30) 10 (div (strlen u) 5)) y: (* 3 (strlen (trim u))) v: v})", -1 },
+        { "(select {from: T by: {k: (if (== u \"\") 1 (like u \"*=*\") 3 (like (lower u) \"https://*\") 4 2) w: w} c: (count v) asc: [k w]})", 1 },
+        { "(select {from: T by: {k: (if (nil? (str-find u \"?\")) 0 1)} n: (count v) a: (avg (strlen u)) h: (sum (if (like (lower u) \"*.html*\") 1 0)) where: (!= u \"\") asc: k})", -1 },
+        { "(select {from: T m: (like u \"*.php\") e: (== u \"\") ne: (!= u \"\")})", 0 },
+        { "(select {from: T m: (if (like u \"*.php\") w 0)})", 0 },
+    };
+    char q[1024];
+    for (int capped = 0; capped < 2; capped++) {
+        ray_str_code_round_ranks_set_for_test(capped ? 4096 : 0);
+        for (size_t c = 0; c < sizeof(cases)/sizeof(cases[0]); c++) {
+            ray_str_code_off_for_test(true);
+            snprintf(q, sizeof q, "(set O %s)", cases[c].q);
+            r = ray_eval_str(q);
+            ray_str_code_off_for_test(false);
+            TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+            int64_t runs0 = ray_string_str_code_runs(), rounds0 = ray_string_str_code_rounds();
+            snprintf(q, sizeof q, "(set R %s)", cases[c].q);
+            r = ray_eval_str(q);
+            TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+            int64_t runs = ray_string_str_code_runs() - runs0, rounds = ray_string_str_code_rounds() - rounds0;
+            if (cases[c].runs >= 0)
+                TEST_ASSERT_FMT(runs == cases[c].runs, "%s: %lld runs", cases[c].q, (long long)runs);
+            else
+                TEST_ASSERT_FMT(runs >= 1, "%s: %lld runs", cases[c].q, (long long)runs);
+            if (capped && runs > 0)
+                TEST_ASSERT_FMT(rounds > runs, "%s: %lld rounds of %lld runs", cases[c].q, (long long)rounds, (long long)runs);
+            r = ray_eval_str("(and (all (== (cols R) (cols O))) (all (map (fn [c] (and (== (type (at R c)) (type (at O c))) (all (== (at R c) (at O c))))) (cols R))))");
+            TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+            TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "%s (capped %d): the row-wise values", cases[c].q, capped);
+            ray_release(r);
+        }
+    }
+    ray_str_code_round_ranks_set_for_test(0);
+    PASS();
+}
+
 static test_result_t test_if_coded_route(void) {
     static const char* const setup =
         "(set N 72000) (set i (til N)) "
@@ -8393,6 +8453,7 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/text_projection_typed_rowwise", test_text_projection_typed_rowwise, contract_setup, contract_teardown },
     { "agg_contract/text_projection_group_order", test_text_projection_group_order, contract_setup, contract_teardown },
     { "agg_contract/if_coded_route", test_if_coded_route, contract_setup, contract_teardown },
+    { "agg_contract/str_code_route", test_str_code_route, contract_setup, contract_teardown },
     { "agg_contract/text_projection_add_col_fails", test_text_projection_add_col_fails, contract_setup, contract_teardown },
     { "agg_contract/derived_key_per_str_value_route", test_derived_key_per_str_value_route, contract_setup, contract_teardown },
     { "agg_contract/derived_key_cancel_at_dispatch", test_derived_key_cancel_at_dispatch, contract_setup, contract_teardown },
