@@ -56,7 +56,12 @@ static inline int64_t agg_read_key_i64_raw(int8_t type, uint8_t attrs, const voi
         case RAY_I16: return ((const int16_t*)data)[i];
         case RAY_U8:  case RAY_BOOL: return ((const uint8_t*)data)[i];
         case RAY_SYM: return (int64_t)ray_read_sym(data, i, RAY_SYM, attrs);
-        default: return 0;  /* gate guarantees only the above reach here */
+        default:
+            /* a float key's bits, where no -0.0 or NaN is among them (the
+             * parallel strategies' gate, agg_f64_key_bits): equal bits are
+             * equal values.  Tested here, off the switch's table. */
+            if (type == RAY_F64) { int64_t b; memcpy(&b, (const double*)data + i, sizeof b); return b; }
+            return 0;  /* gate guarantees only the above reach here */
     }
 }
 /* Read element `row` of an integer/temporal/SYM column widened to int64. */

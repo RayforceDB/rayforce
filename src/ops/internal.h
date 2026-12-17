@@ -375,7 +375,8 @@ static inline void write_col_i64(void* data, int64_t row, int64_t val,
     case RAY_F32: {
         uint32_t u = (uint32_t)val; memcpy((float*)data + row, &u, 4); return;
     }
-    default: /* RAY_BOOL, RAY_U8 */
+    default: /* RAY_BOOL, RAY_U8; a float key's bits (agg_f64_key_bits) */
+        if (type == RAY_F64) { memcpy((double*)data + row, &val, 8); return; }
         ((uint8_t*)data)[row] = (uint8_t)val; return;
     }
 }

@@ -1561,6 +1561,77 @@ static test_result_t test_first_seen_merge_order(void) {
     PASS();
 }
 
+/* A float key without a -0.0 or a NaN among its values groups by its bits on
+ * the integer strategies (the radix route here: 50021 keys, no runs) and
+ * gives the groups, counts and first-seen order a C oracle gives; one -0.0
+ * (grouped with 0.0) or one NaN keeps the key on the hash strategy (the
+ * indexed route), which groups them as before.  Twelve workers: on two to
+ * eight a float key leaves the parallel engine (agg_v2_parallel_wide). */
+static test_result_t test_f64_key_bits_route(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(12), RAY_OK);
+    enum { N = 1200000, G = 50021 };
+    ray_t* r = ray_eval_str(
+        "(set fk (/ (as 'F64 (% (* (til 1200000) 7919) 50021)) 8.0))"
+        "(set FK (table [k v] (list fk (% (til 1200000) 3))))"
+        "(set FZ (table [k] (list (concat [-0.0] (take fk 1199999)))))"
+        "(set FN (table [k] (list (concat [0Nf] (take fk 1199999)))))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    ray_t* hdr = NULL;
+    int64_t* cnt = (int64_t*)scratch_calloc(&hdr, (size_t)G * 2 * sizeof(int64_t));
+    TEST_ASSERT_NOT_NULL(cnt);
+    int64_t* order = cnt + G;          /* key indices in first-seen order */
+    int64_t ng = 0;
+    for (int64_t i = 0; i < N; i++) {
+        int64_t j = (i * 7919) % G;
+        if (!cnt[j]++) order[ng++] = j;
+    }
+    agg_route_reset();
+    ray_t* got = ray_eval_str("(select {from:FK by:k c:(count k) s:(sum v)})");
+    agg_route_stats_t st = agg_route_stats();
+    TEST_ASSERT_NOT_NULL(got); TEST_ASSERT_FALSE(RAY_IS_ERR(got));
+    TEST_ASSERT_FMT(st.routes[AGG_ROUTE_V2_RADIX] == 1 && st.routes[AGG_ROUTE_V2_INDEXED] == 0,
+                    "radix %d indexed %d", (int)st.routes[AGG_ROUTE_V2_RADIX], (int)st.routes[AGG_ROUTE_V2_INDEXED]);
+    TEST_ASSERT_FMT(ray_table_nrows(got) == ng, "%lld groups", (long long)ray_table_nrows(got));
+    ray_t* kcol = ray_table_get_col_idx(got, 0);
+    TEST_ASSERT_EQ_I(kcol->type, RAY_F64);
+    const double* gk = ray_data(kcol);
+    const int64_t* gc = ray_data(ray_table_get_col_idx(got, 1));
+    for (int64_t g = 0; g < ng; g++)
+        TEST_ASSERT_FMT(gk[g] == (double)order[g] / 8.0 && gc[g] == cnt[order[g]],
+                        "group %lld: key %g count %lld (want %g %lld)", (long long)g, gk[g], (long long)gc[g],
+                        (double)order[g] / 8.0, (long long)cnt[order[g]]);
+    ray_release(got);
+    /* -0.0 at row 0 joins the 0.0 group; a NaN at row 0 is the null group */
+    for (int t = 0; t < 2; t++) {
+        agg_route_reset();
+        got = ray_eval_str(t ? "(select {from:FN by:k c:(count k)})" : "(select {from:FZ by:k c:(count k)})");
+        st = agg_route_stats();
+        TEST_ASSERT_NOT_NULL(got); TEST_ASSERT_FALSE(RAY_IS_ERR(got));
+        TEST_ASSERT_FMT(st.routes[AGG_ROUTE_V2_RADIX] == 0 && st.routes[AGG_ROUTE_V2_INDEXED] == 1,
+                        "case %d: radix %d indexed %d", t, (int)st.routes[AGG_ROUTE_V2_RADIX],
+                        (int)st.routes[AGG_ROUTE_V2_INDEXED]);
+        /* row 0 replaces the last row (key index (N-1)*7919 % G) */
+        int64_t last = ((int64_t)(N - 1) * 7919) % G;
+        int64_t want_groups = ng + (t ? 1 : 0) - (cnt[last] == 1 ? 1 : 0);
+        TEST_ASSERT_FMT(ray_table_nrows(got) == want_groups, "case %d: %lld groups, want %lld", t,
+                        (long long)ray_table_nrows(got), (long long)want_groups);
+        const double* zk = ray_data(ray_table_get_col_idx(got, 0));
+        const int64_t* zc = ray_data(ray_table_get_col_idx(got, 1));
+        if (t == 0) {          /* the first group: -0.0, and every 0.0 */
+            TEST_ASSERT_FMT(zk[0] == 0 && zc[0] == cnt[0] + 1 - (last == 0),
+                            "zero group: key %g count %lld", zk[0], (long long)zc[0]);
+        } else {
+            TEST_ASSERT_FMT(zk[0] != zk[0] && zc[0] == 1, "null group: key %g count %lld", zk[0], (long long)zc[0]);
+        }
+        ray_release(got);
+    }
+    scratch_free(hdr);
+    r = ray_eval_str("(set FK 0) (set FZ 0) (set FN 0) (set fk 0)");
+    if (r) ray_release(r);
+    PASS();
+}
+
 /* The runs route's dispatches and the shared emit's (the top-N selection,
  * the first-seen order, the finalize): a cancel landing before any of them,
  * as a cancel request or the pool's flag alone, answers `cancel` over
@@ -8504,6 +8575,7 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/count_runs_route", test_count_runs_route, contract_setup, contract_teardown },
     { "agg_contract/count_runs_cancel_at_dispatch", test_count_runs_cancel_at_dispatch, contract_setup, contract_teardown },
     { "agg_contract/first_seen_merge_order", test_first_seen_merge_order, contract_setup, contract_teardown },
+    { "agg_contract/f64_key_bits_route", test_f64_key_bits_route, contract_setup, contract_teardown },
     { "agg_contract/narrow_extrema_limits", test_narrow_extrema_limits, contract_setup, contract_teardown },
     { "agg_contract/dense_partition_order", test_dense_partition_order, contract_setup, contract_teardown },
     { "agg_contract/dense_strategies", test_dense_strategies, contract_setup, contract_teardown },

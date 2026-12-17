@@ -88,6 +88,34 @@ void agg_route_reason(agg_v2_reason_t reason) {
 
 /* Read element `row` of an integer/temporal/SYM column widened to int64. */
 /* Dense direct-index serial grouping; defined below agg_run_one. */
+/* A float key groups as the hash strategy groups it: -0.0 with 0.0, and
+ * (in a column that may hold nulls) every NaN as the null.  Where none of
+ * its values is a -0.0 or a NaN, equal bits are exactly equal values, so
+ * the integer strategies group it by its bits and emit the first row's
+ * value (agg_f64_key_bits says so after one parallel pass). */
+typedef struct { const double* d; _Atomic(int) odd; } agg_f64_scan_t;
+static void agg_f64_scan_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    agg_f64_scan_t* c = raw;
+    if (atomic_load_explicit(&c->odd, memory_order_relaxed)) return;
+    bool odd = false;
+    for (int64_t i = start; i < end; i++) {
+        double v = c->d[i];
+        odd |= (v != v) | (v == 0 && signbit(v));
+    }
+    if (odd) atomic_store_explicit(&c->odd, 1, memory_order_relaxed);
+}
+static bool agg_f64_key_bits(ray_pool_t* pool, const double* d, int64_t n) {
+    agg_f64_scan_t c = { .d = d };
+    atomic_init(&c.odd, 0);
+    if (pool && n >= RAY_PARALLEL_THRESHOLD) {
+        ray_pool_dispatch(pool, agg_f64_scan_fn, &c, n);
+        if (pool_cancelled(pool)) return false;
+    } else {
+        agg_f64_scan_fn(&c, 0, 0, n);
+    }
+    return !atomic_load_explicit(&c.odd, memory_order_relaxed);
+}
 static int agg_group_keys_dense(ray_t** key_cols, int64_t nrows,
                                 const dense_plan_t* dp, agg_groups_t* out);
 /* 0, -1 on failure, AGG_KEYS_CANCELLED (agg_engine.h) on a cancel, or
@@ -6644,7 +6672,9 @@ RAY_INLINE int64_t agg_radix_key_at(const ray_t* col, const void* data, int64_t 
         case RAY_I16: return ((const int16_t*)data)[row];
         case RAY_U8:  case RAY_BOOL: return ((const uint8_t*)data)[row];
         case RAY_SYM: return (int64_t)ray_read_sym(data, row, RAY_SYM, col->attrs);
-        default: return 0;  /* the gate admits only the above */
+        default:  /* the gate admits only the above, and a float key's bits */
+            if (col->type == RAY_F64) { int64_t b; memcpy(&b, (const double*)data + row, sizeof b); return b; }
+            return 0;
     }
 }
 
@@ -9950,7 +9980,8 @@ static ray_t* exec_group_v2_count_runs(
     for (uint32_t k = 0; k < ext->n_keys; k++) {
         int8_t kt = d.key_types[k];
         bool kok = kt == RAY_I64 || kt == RAY_I32 || kt == RAY_I16 || kt == RAY_DATE || kt == RAY_TIME ||
-                   kt == RAY_TIMESTAMP || kt == RAY_TIMESPAN || kt == RAY_U8 || kt == RAY_SYM;
+                   kt == RAY_TIMESTAMP || kt == RAY_TIMESPAN || kt == RAY_U8 || kt == RAY_SYM ||
+                   kt == RAY_F64;     /* its bits (agg_f64_key_bits) */
         c.plain[k] = d.key_data[k];
         c.src[k] = c.plain[k] ? NULL : (d.key_srcs ? d.key_srcs[k] : NULL);
         if (!kok || (!c.plain[k] && !c.src[k])) { agg_desc_free(&d); return NULL; }
@@ -13902,9 +13933,16 @@ static ray_t* exec_group_v2_run_keys(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                                 int64_t group_limit,
                                 const ray_group_emit_filter_t* efp, ray_op_ext_t* ext,
                                 ray_t** key_cols, int64_t* key_syms, agg_keyset_t* ks) {
-    bool indexed = false;
+    bool indexed = false, f64_bits = false;
     for (uint32_t k = 0; k < ext->n_keys; k++) {
         int8_t t = key_cols[k]->type;
+        /* a float key read in place whose bits group as its values joins
+         * the integer strategies (agg_f64_key_bits) */
+        if (t == RAY_F64 && !indexed && !ks->srcs[k] && ks->plain[k] && key_cols[k]->len >= nrows &&
+                agg_f64_key_bits(ray_pool_get(), (const double*)ks->plain[k], nrows)) {
+            f64_bits = true;
+            continue;
+        }
         if (t == RAY_F32 || t == RAY_F64 || t == RAY_GUID || t == RAY_STR || t == RAY_LIST) indexed = true;
     }
     for (uint32_t a = 0; a < ext->n_aggs; a++) {
@@ -14227,6 +14265,7 @@ static ray_t* exec_group_v2_run_keys(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                 case RAY_I64: case RAY_I32: case RAY_I16: case RAY_U8:
                 case RAY_BOOL: case RAY_DATE: case RAY_TIME:
                 case RAY_TIMESTAMP: case RAY_TIMESPAN: case RAY_SYM: break;
+                case RAY_F64: keys_intsym = f64_bits; break;    /* its bits */
                 default: keys_intsym = false;
             }
             /* Signed null sentinels are distinct canonical radix keys. */
