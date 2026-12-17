@@ -508,7 +508,9 @@ ray_err_t ray_sym_domain_flush_append(ray_sym_domain_t* dom, bool durable);
  * (ray_sym_domain_raw_str), and the file and the memory it takes when read
  * shrink.  No domain may have the file open (RAY_ERR_DOMAIN).  A file with
  * no entries, one already compressed or one no table helps stays as it is
- * (RAY_OK). */
+ * (RAY_OK).  No writer codes symfiles now (the Parquet import writes them
+ * plain): this builds the coded files that earlier imports wrote, which
+ * still open and append, for the tests of those paths. */
 ray_err_t ray_sym_domain_compress(const char* path);
 
 /* RAY_SYM_AUDIT=1 support (cached at ray_sym_init): when set,

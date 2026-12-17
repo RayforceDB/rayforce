@@ -6240,6 +6240,15 @@ static test_result_t pq_symfile_column_run(void) {
                 if (!pa || !pb || !strstr(pa, "/.s.sym") || !strstr(pb, "/.t.sym")) bad++;
                 ray_release(t);
             } else { if (t) ray_error_free(t); bad++; }
+            /* data 1: every chunk of s a dictionary, so its own file is the
+             * same on one worker and on four (runs 2 and 3) */
+            char kept[200]; snprintf(kept, sizeof(kept), "%s-s.sym", dir);
+            snprintf(path, sizeof(path), "%s/.s.sym", dir);
+            if (data && run == 2 && rename(path, kept) != 0) bad++;
+            if (data && run == 3) {
+                if (!pq_same_file(path, kept)) { fprintf(stderr, "  %d/%d: s's file differs on four workers\n", data, run); bad++; }
+                unlink(kept);
+            }
             pq_remove_symcol(dir, names, 3);
         }
         pq_remove_native(ref, names, 3);
