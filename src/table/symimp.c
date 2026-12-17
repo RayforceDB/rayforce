@@ -197,7 +197,9 @@ static void si_put(si_tab_t* t, uint64_t e) {
     atomic_store_explicit(&t->e[slot], e, memory_order_release);
 }
 
-/* The file's failures are its caller's to tell from an allocation's. */
+/* A failure of the file that fails the caller, recorded so that it is told
+ * from an allocation's (ray_symimp_io_failed); a best-effort step that
+ * fails (a writeback, a remap with room left) records none. */
 static bool si_io_fail(const ray_symimp_t* m) {
     atomic_store_explicit(&((ray_symimp_t*)m)->io_failed, true, memory_order_relaxed);
     return false;
@@ -206,7 +208,6 @@ static bool si_io_fail(const ray_symimp_t* m) {
 static int si_open(const ray_symimp_t* m) {
     int fd;
     do fd = open(m->path, O_RDWR | O_CLOEXEC); while (fd < 0 && errno == EINTR);
-    if (fd < 0) (void)si_io_fail(m);
     return fd;
 }
 
@@ -228,7 +229,7 @@ static bool si_remap(ray_symimp_t* m, int64_t need) {
     if (fd < 0) return false;
     void* p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
-    if (p == MAP_FAILED) return si_io_fail(m);
+    if (p == MAP_FAILED) return false;
     m->maps[m->nmaps] = si_map(m);
     m->map_size[m->nmaps++] = m->reserve;
     atomic_store_explicit(&m->map, (uint8_t*)p, memory_order_release);
@@ -241,7 +242,7 @@ static bool si_remap(ray_symimp_t* m, int64_t need) {
  * later write through the mapping. */
 static bool si_grow(ray_symimp_t* m, int64_t want) {
     int fd = si_open(m);
-    if (fd < 0) return false;
+    if (fd < 0) return si_io_fail(m);
     bool ok = false;
 #if defined(__linux__)
     ok = fallocate(fd, 0, (off_t)m->fsize, (off_t)(want - m->fsize)) == 0;
@@ -267,7 +268,8 @@ static bool si_reserve(ray_symimp_t* m, size_t bytes, int64_t* pos, int64_t* off
         int64_t need = m->tail + (int64_t)bytes, want = need + grow;
         if ((size_t)want > m->reserve) (void)si_remap(m, want);
         if ((size_t)want > m->reserve) want = (int64_t)m->reserve;
-        if (want < need || !si_grow(m, want)) return false;
+        if (want < need) return si_io_fail(m);   /* not mapped again past the mapping */
+        if (!si_grow(m, want)) return false;
         m->fsize = want;
     }
     *pos = p; *off = m->tail;
@@ -484,7 +486,7 @@ bool ray_symimp_find_batch(ray_symimp_t* m, int64_t n, const char* const* strs,
 bool ray_symimp_reserve(ray_symimp_t* m, int64_t n, int64_t bytes, int64_t* pos0, int64_t* off0) {
     if (n < 0 || bytes < 0) return false;
     pthread_mutex_lock(&m->alock);
-    bool ok = m->count + n <= (int64_t)UINT32_MAX - 1 && si_remap(m, m->tail + bytes);
+    bool ok = m->count + n <= (int64_t)UINT32_MAX - 1 && (si_remap(m, m->tail + bytes) || si_io_fail(m));
     for (int64_t c = m->count >> SI_OFF_LOG; ok && n && c <= (m->count + n - 1) >> SI_OFF_LOG; c++)
         if (!m->offc[c]) {
             m->offc[c] = (uint64_t*)ray_sys_alloc(((size_t)1 << SI_OFF_LOG) * sizeof(uint64_t));
@@ -551,7 +553,7 @@ bool ray_symimp_write(ray_symimp_t* m, int64_t off, const void* buf, size_t n) {
         return true;
     }
     int fd = si_open(m);
-    if (fd < 0) return false;
+    if (fd < 0) return si_io_fail(m);
     const char* p = (const char*)buf;
     while (n) {
         ssize_t w = pwrite(fd, p, n, (off_t)off);
