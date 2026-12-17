@@ -229,9 +229,9 @@ ray_err_t ray_col_save_sym_encoded(ray_t* vec, const char* path,
 ray_t*    ray_col_load_dom(const char* path, struct ray_sym_domain_s* dom);
 ray_t*    ray_col_mmap_splayed_dom(const char* path, struct ray_sym_domain_s* dom);
 /* Bring what ray_col_mmap_splayed_dom reads of the file at `path` (its
- * header, a generation-2 file's directory and side table) into the page
- * cache, its reads requested without waiting for them past the header's.
- * Best effort, no error: for many files at once, ahead of their opens. */
+ * header, a generation-2 file's side table) into the page cache, the
+ * side table's read requested without waiting.  Best effort, no error:
+ * for many files at once, ahead of their opens. */
 void      ray_col_warm(const char* path);
 
 /* Scattered reads of a mapped column.  A sampler or a gather that reads

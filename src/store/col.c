@@ -2524,13 +2524,13 @@ ray_t* ray_col_mmap_splayed_dom(const char* path, struct ray_sym_domain_s* dom) 
 
 /* What an open of the column file at `path` reads (col_mmap_impl) brought
  * into the page cache: the header page by an explicit read, and for
- * generation 2 the chunk directory and the side table (ray_enccol_open)
- * requested from it.  The descriptor reads no further than asked (a page
- * fault of the mapping would read the device's readahead window around
- * it), and the requests do not wait.  Called for many files at once, one
- * pool task each, it keeps their reads in flight together where the opens,
- * one after another, would wait on each in turn.  Best effort: what is
- * wrong with a file is the open's to report. */
+ * generation 2 the side table (ray_enccol_open) requested from it.  The
+ * descriptor reads no further than asked (a page fault of the mapping
+ * would read the device's readahead window around it), and the request
+ * does not wait.  Called for many files at once, one pool task each, it
+ * keeps their reads in flight together where the opens, one after
+ * another, would wait on each in turn.  Best effort: what is wrong with a
+ * file is the open's to report. */
 void ray_col_warm(const char* path) {
 #if defined(RAY_OS_LINUX)
     int fd = path ? open(path, O_RDONLY | O_CLOEXEC) : -1;
@@ -2541,13 +2541,8 @@ void ray_col_warm(const char* path) {
     if (pread(fd, h, sizeof h, 0) == (ssize_t)sizeof h && fstat(fd, &st) == 0 &&
         ray_col_gen_of(h) == 2) {
         uint64_t size = (uint64_t)st.st_size;
-        int64_t len;
-        memcpy(&len, h + offsetof(ray_t, len), sizeof len);
         ray_enc_hdr_t eh;
         memcpy(&eh, h + RAY_ENC_HDR_OFF, sizeof eh);
-        uint64_t dir = len > 0 ? (uint64_t)ray_enc_nchunks(len) * sizeof(ray_enc_dirent_t) : 0;
-        if (dir > size - RAY_ENC_DIR_OFF) dir = size - RAY_ENC_DIR_OFF;
-        if (dir) (void)posix_fadvise(fd, RAY_ENC_DIR_OFF, (off_t)dir, POSIX_FADV_WILLNEED);
         if (eh.side_off && eh.side_off < size)
             (void)posix_fadvise(fd, (off_t)eh.side_off, 8 + 24 * 3, POSIX_FADV_WILLNEED);
     }

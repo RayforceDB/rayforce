@@ -64,7 +64,8 @@ typedef struct ray_enccol_s {
     uint64_t        size;
     ray_enc_hdr_t   hdr;            /* the header's copy */
     int64_t         n_chunks;
-    int64_t         null_count;     /* sum of the directory null counts */
+    _Atomic(int64_t) null_count;    /* sum of the directory null counts, -1 until summed
+                                     * (ray_enccol_null_count) */
     struct ray_sym_domain_s* dom;   /* SYM: the domain ids resolve over (retained unless runtime) */
     bool            dom_owned;
     bool            synthetic;      /* an in-memory stand-in (a ragged partition's absent
@@ -129,6 +130,8 @@ static inline void ray_enc_sdict_entry(const ray_enc_sdict_t* d, uint32_t k, con
 }
 
 ray_enccol_t* ray_enccol_of(ray_t* v);
+/* The column's null rows: the directory's null counts summed on first use. */
+int64_t ray_enccol_null_count(ray_enccol_t* e);
 ray_t*  ray_enccol_open(void* mapped, size_t size, const char* path,
                         struct ray_sym_domain_s* dom, bool require_dom);
 ray_t*  ray_enccol_wrap(ray_enccol_t* e);

@@ -3688,7 +3688,7 @@ static double enc_dbl(int64_t b) { double d; memcpy(&d, &b, 8); return d; }
 
 ray_zone_class_t ray_enc_zone_class(ray_t* encv, uint16_t cmp_op, int64_t key_i, double key_f) {
     ray_enccol_t* e = enc_zone_col(encv, RAY_IDX_ZONE);
-    if (!e || e->null_count != 0) return RAY_ZONE_UNKNOWN;       /* idx_fresh_nonull */
+    if (!e || ray_enccol_null_count(e) != 0) return RAY_ZONE_UNKNOWN;       /* idx_fresh_nonull */
     bool is_float = (e->type == RAY_F32 || e->type == RAY_F64);
     bool is_int   = !is_float && (numeric_elem_size(e->type) > 0);
     if (!is_float && !is_int) return RAY_ZONE_UNKNOWN;
