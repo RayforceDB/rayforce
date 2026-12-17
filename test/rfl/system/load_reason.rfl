@@ -19,10 +19,14 @@
 ;; the helper itself: 3 copies are 6 bytes
 (.sys.exec ". /tmp/rfl_lr/e.sh && [ $(e 3 | wc -c) -eq 6 ]") -- 0
 
-;; the issue: x/<150 é>/<150 é>.rfl with a search path, whose second
-;; component is too long for the filesystem.  "File name too long" stays;
-;; the path keeps "x/" and 111 é (the cut at 225 bytes would split one)
-(.sys.exec "unset RAYFORCE_HOME; export RAYFORCE_PATH=../a BIN=$PWD/rayforce; . /tmp/rfl_lr/e.sh && E=$(e 150) && [ \"$(m x/$E/$E.rfl)\" = \"load \\\"x/$(e 111)...\\\": File name too long\" ]") -- 0
+;; the issue: x/<256 é>/<150 é>.rfl with a search path, whose second
+;; component is too long for the filesystem.  256 é are 512 bytes and 256
+;; characters, over the 255 limit whether a filesystem counts bytes (Linux)
+;; or characters (APFS on macOS), so both say "File name too long", not
+;; "missing"; the whole path (819 bytes, 824 with "../a/") stays under
+;; PATH_MAX (1024 on macOS).  "File name too long" stays; the path keeps
+;; "x/" and 111 é (the cut at 225 bytes would split one)
+(.sys.exec "unset RAYFORCE_HOME; export RAYFORCE_PATH=../a BIN=$PWD/rayforce; . /tmp/rfl_lr/e.sh && [ \"$(m x/$(e 256)/$(e 150).rfl)\" = \"load \\\"x/$(e 111)...\\\": File name too long\" ]") -- 0
 
 ;; a direct failure other than a missing file: nd is a file.  Each
 ;; component is 240 bytes, under the 255-byte name limit, so the failure is
