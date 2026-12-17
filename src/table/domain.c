@@ -1420,16 +1420,18 @@ static int dom_blk_bh_state(const char* path, const dom_blk_t* b) {
 }
 
 /* For a mapped sidecar whose slots no longer sum (dom_blk_bh_state 0):
- * whether some block's hash differs from that of its records in the
- * domain's mapping `map`.  A sidecar copied in place with the records it
+ * whether some slot (a block before the image's last one; the last
+ * block's hash is the header's, kept and checked against its records at
+ * open) differs from the hash of its block's records in the domain's
+ * mapping `map`.  A sidecar copied in place with the records it
  * was written for agrees with them (the mapping shows the copy too): the
  * remount is refused.  One that disagrees holds no image's hashes: it is
  * damaged, and the remount hashes the records and writes it anew.  Reads
  * every record of the image: a repair, rare. */
 static bool dom_blk_bh_off_records(const dom_blk_t* b, const uint8_t* map) {
-    for (int64_t k = 0; k < b->n; k++) {
+    for (int64_t k = 0; k < b->n - 1; k++) {
         uint64_t lo = b->ib[k].off, hi = dom_blk_lim(b, k);
-        if (lo > hi || dom_bh_of(map + lo, hi - lo) != dom_blk_bh(b, k)) return true;
+        if (lo > hi || dom_bh_of(map + lo, hi - lo) != b->bh[k]) return true;
     }
     return false;
 }
