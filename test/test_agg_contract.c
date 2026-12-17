@@ -6583,40 +6583,60 @@ static test_result_t test_cd_group_map_lone_chunks(void) {
  * the bounded kernel reads, so no earlier gate) and their value column, the
  * row map and its kernel take 24 B a row and 8 more for each column they
  * flatten from parts — 40 B a row here, the value's 8 counted.  At a room
- * of 72 B a row half of it holds 36: the value's bytes do not fit, and the
+ * of 78 B a row half of it holds 39: the value's bytes do not fit, and the
  * group map's tuple table counts the groups; without them (32) the row map
  * would.  The counts equal the distinct (key, value) rows counted per key,
  * over the table before it was stored. */
 static test_result_t test_cd_group_map_parted_value(void) {
 #ifndef RAY_OS_WINDOWS
     enum { PV_ROWS = 2000000 };
-    ray_t* r = ray_eval_str(ray_test_tmp("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_cdpv\") (set i (til 2000000)) "
+    /* 4 workers: the bytes the grouping commits before the gate grow with
+     * the pool, and past 28 MB here they would make the slices short with
+     * or without the value's 8 B a row */
+    int64_t cores = ray_pool_get() ? (int64_t)ray_pool_total_workers(ray_pool_get()) : 1;
+    ray_pool_destroy();
+    bool pool_ok = ray_pool_init_total(4) == RAY_OK;
+    ray_t* r = pool_ok ? ray_eval_str(ray_test_tmp("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_cdpv\") (set i (til 2000000)) "
                                   "(set PT (table [e v] (list (as 'F64 (% (* i 7) 60000)) (if (== (% i 97) 0) 0N (% (* i 7919) 50021))))) "
                                   "(set i 0) "
                                   "(.db.splayed.set \"/tmp/rf_agg_contract_cdpv/p/2024.01.01/t/\" (take PT 1000000) \"/tmp/rf_agg_contract_cdpv/p/.sym\") "
                                   "(.db.splayed.set \"/tmp/rf_agg_contract_cdpv/p/2024.01.02/t/\" (take PT -1000000) \"/tmp/rf_agg_contract_cdpv/p/.sym\") "
-                                  "(set PP (.db.parted.get \"/tmp/rf_agg_contract_cdpv/p/\" 't)) 0)"));
-    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
-    ray_t* want = ray_eval_str("(at (xasc (select {from: (distinct (select {from: PT e: e v: v})) by: e u: (count v)}) 'e) 'u)");
-    TEST_ASSERT_TRUE(want && !RAY_IS_ERR(want) && want->type == RAY_I64);
-    int64_t watermark = ray_heap_anon_watermark();
-    ray_heap_set_anon_watermark(ray_heap_anon_committed() - ray_heap_anon_reusable() + (int64_t)PV_ROWS * 72);
-    g_ray_profile.active = true;
-    ray_t* got = ray_eval_str("(at (xasc (select {from: PP by: e n: (count v) u: (count (distinct v))}) 'e) 'u)");
-    int hashed = cdb_ticks("count-distinct: hashed group map");
-    int lone = cdb_ticks("count-distinct: lone key on the scatter's routes");
-    g_ray_profile.active = false;
-    g_ray_profile.n = 0;
-    ray_heap_set_anon_watermark(watermark);
-    TEST_ASSERT_TRUE(got && !RAY_IS_ERR(got) && got->type == RAY_I64);
-    TEST_ASSERT_FMT(hashed == 1 && lone == 0, "parted value: %d hashed group maps, %d scatter routes", hashed, lone);
-    TEST_ASSERT_EQ_I(got->len, 60000);
-    TEST_ASSERT_EQ_I(got->len, want->len);
-    for (int64_t g = 0; g < got->len; g++)
-        TEST_ASSERT_FMT(((int64_t*)ray_data(got))[g] == ((int64_t*)ray_data(want))[g], "group %lld", (long long)g);
-    ray_release(got); ray_release(want);
+                                  "(set PP (.db.parted.get \"/tmp/rf_agg_contract_cdpv/p/\" 't)) 0)")) : NULL;
+    bool setup_ok = r && !RAY_IS_ERR(r);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_t* want = setup_ok ? ray_eval_str("(at (xasc (select {from: (distinct (select {from: PT e: e v: v})) by: e u: (count v)}) 'e) 'u)") : NULL;
+    bool want_ok = want && !RAY_IS_ERR(want) && want->type == RAY_I64;
+    int hashed = -1, lone = -1;
+    ray_t* got = NULL;
+    if (want_ok) {
+        /* half the room 39 B a row: the row map's 24, the key's 8 and the
+         * value's 8 (40) do not fit; without the value's (32) they would */
+        int64_t watermark = ray_heap_anon_watermark();
+        ray_heap_set_anon_watermark(ray_heap_anon_committed() - ray_heap_anon_reusable() + (int64_t)PV_ROWS * 78);
+        g_ray_profile.active = true;
+        got = ray_eval_str("(at (xasc (select {from: PP by: e n: (count v) u: (count (distinct v))}) 'e) 'u)");
+        hashed = cdb_ticks("count-distinct: hashed group map");
+        lone = cdb_ticks("count-distinct: lone key on the scatter's routes");
+        g_ray_profile.active = false;
+        g_ray_profile.n = 0;
+        ray_heap_set_anon_watermark(watermark);
+    }
+    bool got_ok = got && !RAY_IS_ERR(got) && got->type == RAY_I64;
+    bool eq = want_ok && got_ok && got->len == 60000 && got->len == want->len &&
+              memcmp(ray_data(got), ray_data(want), (size_t)got->len * sizeof(int64_t)) == 0;
+    if (got && RAY_IS_ERR(got)) ray_error_free(got); else if (got) ray_release(got);
+    if (want && RAY_IS_ERR(want)) ray_error_free(want); else if (want) ray_release(want);
     r = ray_eval_str(ray_test_tmp("(do (set PP 0) (set PT 0) (.sys.exec \"rm -rf /tmp/rf_agg_contract_cdpv\") 0)"));
-    if (r) ray_release(r);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_error_clear();
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total((uint32_t)cores), RAY_OK);
+    TEST_ASSERT_TRUE(pool_ok);
+    TEST_ASSERT_TRUE(setup_ok);
+    TEST_ASSERT_TRUE(want_ok);
+    TEST_ASSERT_TRUE(got_ok);
+    TEST_ASSERT_FMT(hashed == 1 && lone == 0, "parted value: %d hashed group maps, %d scatter routes", hashed, lone);
+    TEST_ASSERT_TRUE(eq);
 #endif
     PASS();
 }
