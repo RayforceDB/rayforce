@@ -412,11 +412,14 @@ static test_result_t test_ipc_listen_ipv6_overlap(void) {
 }
 
 /* ---- a request is a heap statement boundary ------------------------------ */
-/* The server ages the free blocks a request leaves (ray_heap_gc after each
+/* The server ages the free blocks a request leaves (ray_heap_gc after a
  * request, as after a REPL statement): a block no later request takes again
- * gives its pages back a few requests on.  One request builds and drops
- * twelve 8 MB vectors (pool blocks); four tiny requests later the process
- * holds at least 64 MB less anonymous memory. */
+ * gives its pages back a few requests on.  Only requests that take a big
+ * block count (ray_heap_boundary_due): pings in between age nothing.  One
+ * request builds and drops twelve 8 MB vectors (pool blocks); four tiny
+ * requests later the process holds them still, four requests that each
+ * take a 1.6 MB vector later it holds at least 64 MB less anonymous
+ * memory. */
 #if defined(__linux__)
 static int64_t ipc_rss_anon_kb(void) {
     FILE* f = fopen("/proc/self/status", "r");
@@ -446,9 +449,13 @@ static test_result_t test_ipc_request_ages_free(void) {
     TEST_ASSERT_TRUE(ipc_send_ok(h, "(do (set big (map (fn [i] (+ i (til 1000000))) (til 12))) (set big 0) 0)"));
     int64_t before = ipc_rss_anon_kb();
     for (int i = 0; i < 4; i++) TEST_ASSERT_TRUE(ipc_send_ok(h, "(+ 1 2)"));
+    int64_t pinged = ipc_rss_anon_kb();
+    for (int i = 0; i < 4; i++) TEST_ASSERT_TRUE(ipc_send_ok(h, "(count (til 200000))"));
     int64_t after = ipc_rss_anon_kb();
-    TEST_ASSERT_TRUE(before > 0 && after > 0);
-    TEST_ASSERT_FMT(before - after >= 64 * 1024, "anon %lld kB -> %lld kB", (long long)before, (long long)after);
+    TEST_ASSERT_TRUE(before > 0 && pinged > 0 && after > 0);
+    TEST_ASSERT_FMT(before - pinged < 16 * 1024, "pings released: anon %lld kB -> %lld kB",
+                    (long long)before, (long long)pinged);
+    TEST_ASSERT_FMT(pinged - after >= 64 * 1024, "anon %lld kB -> %lld kB", (long long)pinged, (long long)after);
     ray_ipc_close(h);
     ray_test_server_stop(&srv);
 #endif

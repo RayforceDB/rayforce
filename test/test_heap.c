@@ -6886,7 +6886,7 @@ static test_result_t test_lock_back_in_service(void) {
 #endif
 }
 
-/* A direct block too large for the cache (more than a sixteenth of the
+/* A direct block too large for the cache (more than an eighth of the
  * budget: the path of the GB-scale scratch blocks) is unmapped when freed,
  * and comes off the locked bytes. */
 static test_result_t test_lock_big_direct(void) {

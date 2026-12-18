@@ -2004,7 +2004,17 @@ static inline void direct_cache_unlock(void) {
     atomic_store_explicit(&g_direct_cache_spin, 0, memory_order_release);
 }
 
+#ifdef DEBUG
+static _Atomic(int64_t) g_direct_cache_budget_test;   /* test seam: > 0 replaces the budget */
+void ray_heap_test_direct_cache_budget(int64_t bytes) {
+    atomic_store_explicit(&g_direct_cache_budget_test, bytes > 0 ? bytes : 0, memory_order_relaxed);
+}
+#endif
 static size_t direct_cache_budget(void) {
+#ifdef DEBUG
+    int64_t tb = atomic_load_explicit(&g_direct_cache_budget_test, memory_order_relaxed);
+    if (tb > 0) return (size_t)tb;
+#endif
     int64_t wm = ray_heap_mem_budget();
     size_t b = (wm > 0) ? (size_t)wm / 8 : 0;
     /* 1/8 of the memory budget is the sole bound (2GB on a 16GB box, 16GB
@@ -2455,6 +2465,7 @@ static ray_t* heap_alloc_impl(size_t data_size, bool* fresh) {
     }
 
     uint8_t order = ray_order_for_size(data_size);
+    if (order >= RAY_HEAP_BIG_ORDER) h->big_allocs++;
 
     /* Anything that would need a dedicated oversized pool goes direct — exact
      * size, no power-of-2 rounding, no order+1 pool.  This includes sizes
@@ -4344,6 +4355,36 @@ static void heap_each_quiescent(void (*fn)(ray_heap_t* h, void* ctx), void* ctx)
     ray_pool_each_worker_heap(fn, ctx);
 }
 
+static bool heap_make_room_workers_ok(void);
+
+/* The heaps the statement maintenance (ray_heap_gc) works on: this
+ * thread's, and the parked workers' only when they are this thread's to
+ * work on (heap_make_room_workers_ok: the runtime's main VM, no dispatch in
+ * flight).  An IPC server on a thread of its own, beside a client thread of
+ * the same process that dispatches (the IPC tests, an embedding), keeps to
+ * its own heap: a dispatch opened after its look at the flag would wake
+ * workers that allocate from the freelists it walks. */
+static void heap_each_owned(bool workers, void (*fn)(ray_heap_t* h, void* ctx), void* ctx) {
+    if (workers) heap_each_quiescent(fn, ctx);
+    else if (ray_tl_heap) fn(ray_tl_heap, ctx);
+}
+
+/* The big blocks (RAY_HEAP_BIG_ORDER and up) the heaps of a statement
+ * boundary have taken. */
+static void heap_sum_big(ray_heap_t* h, void* ctx) {
+    *(uint64_t*)ctx += h->big_allocs;
+}
+
+static RAY_TLS uint64_t t_boundary_big;   /* the sum at this thread's last boundary that counted */
+
+bool ray_heap_boundary_due(void) {
+    uint64_t big = 0;
+    heap_each_owned(heap_make_room_workers_ok(), heap_sum_big, &big);
+    if (big == t_boundary_big) return false;
+    t_boundary_big = big;
+    return true;
+}
+
 static void heap_reclaim_oversized(ray_heap_t* h, void* ctx) {
     (void)ctx;
     (void)heap_reclaim_empty_pools(h, RAY_RECLAIM_OVERSIZED);
@@ -4370,6 +4411,7 @@ void ray_heap_gc(void) {
 #endif
 
     bool safe = (atomic_load_explicit(&ray_parallel_flag, memory_order_relaxed) == 0);
+    bool workers = safe && heap_make_room_workers_ok();
 
     /* Pass 1: take back whatever other threads freed to us, and fold the
      * slab caches back into the freelists.  The drain needs no idle-worker
@@ -4402,24 +4444,25 @@ void ray_heap_gc(void) {
          * Emptiness is computed from the owning heap's freelists (see
          * heap_reclaim_empty_pools).  This avoids atomic live_count
          * operations on the alloc/free hot path.  Only our own heap and the
-         * parked workers' are visited (heap_each_quiescent); a worker's
+         * parked workers' are visited (heap_each_owned); a worker's
          * slab cache is not flushed here (pass 3), so a pool with a block
-         * still in it waits for a later pass. */
-        heap_each_quiescent(heap_reclaim_oversized, NULL);
-
-        /* The blocks the parked workers own that other threads freed (the
+         * still in it waits for a later pass.
+         *
+         * The blocks the parked workers own that other threads freed (the
          * results of a parallel query, freed by the caller) wait on their
-         * foreign lists, where pass 5 does not see them: a worker drains
-         * its list only when it next needs memory, which a warm heap never
-         * does.  Taken onto the freelists (one exchange where empty). */
-        heap_each_quiescent(heap_drain_foreign_each, NULL);
+         * foreign lists, where neither pass sees them: a worker drains its
+         * list only when it next needs memory, which a warm heap never
+         * does.  Taken onto the freelists first (one exchange where
+         * empty). */
+        heap_each_owned(workers, heap_drain_foreign_each, NULL);
+        heap_each_owned(workers, heap_reclaim_oversized, NULL);
 
         /* The heaps pass 5 may walk: the same ones.  Any other registered
          * heap's freelists are its owner's, which may be allocating from
          * them right now (an IPC server's thread beside the thread of its
          * client, in one process). */
         uint64_t quiet[RAY_HEAP_REGISTRY_SIZE / 64] = {0};
-        heap_each_quiescent(heap_mark_quiescent, quiet);
+        heap_each_owned(workers, heap_mark_quiescent, quiet);
         int nquiet = 0;
         for (int w = 0; w < RAY_HEAP_REGISTRY_SIZE / 64; w++) nquiet += __builtin_popcountll(quiet[w]);
 
