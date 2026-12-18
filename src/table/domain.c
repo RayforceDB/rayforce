@@ -1473,9 +1473,10 @@ static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size) {
     /* Append-only prefix check: every position we already published must be
      * the same between the old and the new file images, by their tables and
      * the bytes below (a file rewritten in place under the mapping, which
-     * shows the new image for the old, is for the offline check).  The new image's
-     * block table comes from the index the writer that grew the file left
-     * (when it is that file's, as at open) or from one walk.  The mapped
+     * shows the new image for the old, is not seen here: an unsupported
+     * use, as a damaged file is).  The new image's block table comes from
+     * the index the writer that grew the file left (when it is that file's,
+     * as at open) or from one walk.  The mapped
      * prefix [0, base_count) is compared by its table — the same checkpoints
      * and the same lengths, so the old image's records are not read —
      * and by the bytes of its first records and of its last, partial block.
