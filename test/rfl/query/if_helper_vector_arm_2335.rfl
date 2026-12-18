@@ -43,3 +43,475 @@
 (value (select {a: i r: ((fn [i s] (if (> (sum i) 50) [7 8] (sum (til 4)))) i s) from: T})) -- (list [3 1 4 1] [6 6 6 6])
 (at (select {r: (g i s) from: T by: s}) 'r) -- (list [7 8] 6)
 (at (select {r: (if (> (sum i) 5) [7 8] (sum (til 4))) from: T by: s}) 'r) -- (list [7 8] 6)
+
+;; A vector an elementwise builtin makes of literals, (+ [1 2] 1), is one too:
+;; the select gives it whole, as the direct call does, and not the helper
+;; read row by row after its if, written in the query, raised in the arm it
+;; does not take, (sum s) of symbols.  Only the text is looked at: no arm is
+;; run to see what it gives.
+(set va (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] 1) 0)))
+(va [3 1 4 1] ['p 'q 'p 'q]) -- [2 3]
+(at (select {r: (va i s) from: T}) 'r) -- [2 3]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ 1 (* 2 [1 2])) 0)) i s) from: T}) 'r) -- [3 5]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 0N] 1) 0)) i s) from: T}) 'r) -- [2 0N]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] 1.5) 0)) i s) from: T}) 'r) -- [2.5 3.5]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [9223372036854775806 2] 1) 0)) i s) from: T}) 'r) -- [9223372036854775807 3]
+(at (select {r: (va i s) from: T by: s}) 'r) -- (list [2 3] 0)
+;; of the rows' length it stands beside them
+(value (select {a: i r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2 3 4] 1) 0)) i s) from: T})) -- (list [3 1 4 1] [2 3 4 5])
+;; the arm not taken, (+ (sum s) (sum (til n))), is never built: its
+;; column-free aggregate costs the same bytes whatever n
+(set va16 (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 16))) (> (sum i) 5) (+ [1 2] 1) 0)))
+(set va128 (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] 1) 0)))
+(set _a (.mem.ts (select {r: (va16 i s) from: T})))
+(set _b (.mem.ts (select {r: (va128 i s) from: T})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+
+;; controls, as before: an arm that does not raise in the written if, a call
+;; that is not elementwise, (til 3), and an arm not taken but unused
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (sum (til 128)) (> (sum i) 5) (+ [1 2] 1) 0)) i s) from: T}) 'r) -- [2 3]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (sum s) (> (sum i) 5) (+ [1 2] 1) 0)) i s) from: T}) 'r) -- [2 3]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (til 3) 0)) i s) from: T}) 'r) -- [0 1 2]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (til 4) 0)) i s) from: T}) 'r) -- [0 1 2 3]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (til 5) 0)) i s) from: T}) 'r) -- [0 1 2 3 4]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) [2 3] 0)) i s) from: T}) 'r) -- [2 3]
+
+;; with where: keeping every row the same rows decide, the whole vector
+(at (select {r: (va i s) from: T where: (> i 0)}) 'r) -- [2 3]
+;; with where: dropping rows, the kept rows decide, as the direct call on
+;; them and the select from those rows filtered first: [2 3], not the helper
+;; read row by row, [0 0], after its arm not taken, (sum s), raised
+(va [3 4] ['p 'p]) -- [2 3]
+(at (select {r: (va i s) from: T where: (> i 1)}) 'r) -- [2 3]
+(at (select {r: (va i s) from: (select {from: T where: (> i 1)})}) 'r) -- [2 3]
+(at (select {r: (va i s) from: (table [i s] (list [3 4 1 1] ['p 'q 'p 'q])) where: (> i 1)}) 'r) -- [2 3]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 1))) (> (sum i) 5) (+ [1 2] 1) 0)) i s) from: T where: (> i 1)}) 'r) -- [2 3]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2 3] 1) 0)) i s) from: T where: (> i 1)}) 'r) -- [2 3 4]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ 1 (* 2 [1 2])) 0)) i s) from: T where: (> i 1)}) 'r) -- [3 5]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 0N] 1) 0)) i s) from: T where: (> i 1)}) 'r) -- [2 0N]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (* 1.5 [1 0N]) 0)) i s) from: T where: (> i 1)}) 'r) -- [1.5 0Nf]
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [9223372036854775806 2] 1) 0)) i s) from: T where: (> i 1)}) 'r) -- [9223372036854775807 3]
+;; an arm not taken that reads its column without raising: the same
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum i) (sum (til 1))) (> (sum i) 5) (+ [1 2] 1) 0)) i s) from: T where: (> i 1)}) 'r) -- [2 3]
+;; beside outputs of the kept rows, as from the rows filtered first
+(value (select {a: i r: (va i s) from: T where: (> i 1)})) -- (list [3 4] [2 3])
+(value (select {a: i r: (va i s) from: (select {from: T where: (> i 1)})})) -- (list [3 4] [2 3])
+(value (select {a: (sum i) r: (va i s) from: T where: (> i 1)})) -- (list [7 7] [2 3])
+;; kept rows that take another arm, or none kept: that arm, as before
+(at (select {r: (va i s) from: T where: (< i 2)}) 'r) -- [0]
+(at (select {r: (va i s) from: T where: (> i 9)}) 'r) -- [0]
+;; a call that is not elementwise, (til 2), keeps its route
+(at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 1))) (> (sum i) 5) (til 2) 0)) i s) from: T where: (> i 1)}) 'r) -- [0 1]
+;; nor is the arm not taken built under where:
+(set _a (.mem.ts (select {r: (va16 i s) from: T where: (> i 1)})))
+(set _b (.mem.ts (select {r: (va128 i s) from: T where: (> i 1)})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+;; with where: dropping rows, an arm not taken that does not raise: the kept
+;; rows decide, as the direct call on them
+(set vq (fn [i s] (if (> (sum i) 50) (sum (til 128)) (> (sum i) 5) (+ [1 2] 1) 0)))
+(vq [3 4] ['p 'p]) -- [2 3]
+(at (select {r: (vq i s) from: T where: (> i 1)}) 'r) -- [2 3]
+(at (select {r: (vq i s) from: T where: (> i 1) by: s}) 'r) -- (list [2 3])
+
+;; An arm with an effect, (do (set n ..) 1), or a call bound to a function
+;; of the user's, addv, is not one by the text alone, and a helper with an
+;; effect is never written in place.  Its if's first condition aggregates
+;; the argument, so the helper is called once, as the direct call, over the
+;; whole (kept) columns: the arm taken runs once, the arm not taken, which
+;; counts its runs in m, never, and the value is placed as an if's written
+;; in the query is (#2335).  Row by row each row's cell took the 0 arm.
+(set n 0)
+(set m 0)
+(set ve (fn [i s] (if (> (sum i) 50) (+ (sum s) (do (set m (+ m 1)) (sum (til 128)))) (> (sum i) 5) (+ [1 2] (do (set n (+ n 1)) 1)) 0)))
+(set addv (fn [x y] (do (set n (+ n 1)) (+ x y))))
+(set vb (fn [i s] (if (> (sum i) 50) (+ (sum s) (do (set m (+ m 1)) (sum (til 128)))) (> (sum i) 5) (addv [1 2] 1) 0)))
+(ve [3 1 4 1] ['p 'q 'p 'q]) -- [2 3]
+(list n m) -- (list 1 0)
+(set n 0)
+(at (select {r: (ve i s) from: T}) 'r) -- [2 3]
+(list n m) -- (list 1 0)
+(set n 0)
+(vb [3 1 4 1] ['p 'q 'p 'q]) -- [2 3]
+(list n m) -- (list 1 0)
+(set n 0)
+(at (select {r: (vb i s) from: T}) 'r) -- [2 3]
+(list n m) -- (list 1 0)
+;; under where:, the direct call on the kept rows, as from the rows filtered
+;; first
+(set n 0)
+(ve [3 4] ['p 'p]) -- [2 3]
+(list n m) -- (list 1 0)
+(set n 0)
+(at (select {r: (ve i s) from: T where: (> i 1)}) 'r) -- [2 3]
+(list n m) -- (list 1 0)
+(set n 0)
+(at (select {r: (ve i s) from: (select {from: T where: (> i 1)})}) 'r) -- [2 3]
+(list n m) -- (list 1 0)
+(set n 0)
+(at (select {r: (vb i s) from: T where: (> i 1)}) 'r) -- [2 3]
+(list n m) -- (list 1 0)
+(set n 0)
+(at (select {r: (vb i s) from: (select {from: T where: (> i 1)})}) 'r) -- [2 3]
+(list n m) -- (list 1 0)
+;; beside outputs of the kept rows, in either order, and beside one value
+(set n 0)
+(value (select {a: i r: (ve i s) from: T where: (> i 1)})) -- (list [3 4] [2 3])
+(value (select {r: (ve i s) a: i from: T where: (> i 1)})) -- (list [2 3] [3 4])
+(value (select {a: (sum i) r: (vb i s) from: T where: (> i 1)})) -- (list [7 7] [2 3])
+(value (select {r: (vb i s) a: (sum i) from: T where: (> i 1)})) -- (list [2 3] [7 7])
+(list n m) -- (list 4 0)
+;; unfiltered, beside the rows: ragged, as the literal vector arm; of the
+;; rows' length it stands beside them, in either order
+(set n 0)
+(select {a: i r: (ve i s) from: T}) !- length
+(select {r: (vb i s) a: i from: T}) !- length
+(list n m) -- (list 2 0)
+(set ve4 (fn [i s] (if (> (sum i) 50) (do (set m (+ m 1)) 0) (> (sum i) 5) (+ [1 2 3 4] (do (set n (+ n 1)) 1)) 0)))
+(set n 0)
+(value (select {a: i r: (ve4 i s) from: T})) -- (list [3 1 4 1] [2 3 4 5])
+(value (select {r: (ve4 i s) a: i from: T})) -- (list [2 3 4 5] [3 1 4 1])
+(list n m) -- (list 2 0)
+;; the kept rows take another arm, or none is kept: that arm's one value,
+;; as va gives it, and no effect
+(set n 0)
+(ve [1 1] ['q 'q]) -- 0
+(at (select {r: (ve i s) from: T where: (< i 2)}) 'r) -- [0]
+(at (select {r: (va i s) from: T where: (< i 2)}) 'r) -- [0]
+(at (select {r: (ve i s) from: T where: (> i 9)}) 'r) -- [0]
+(at (select {r: (vb i s) from: T where: (> i 9)}) 'r) -- [0]
+(at (select {r: (ve i s) from: (take T 0)}) 'r) -- [0]
+(list n m) -- (list 0 0)
+;; the arm taken first or last: the same
+(set vl (fn [i s] (if (< (sum i) 5) (do (set m (+ m 1)) 0) (+ [1 2] (do (set n (+ n 1)) 1)))))
+(set n 0)
+(vl [3 1 4 1] ['p 'q 'p 'q]) -- [2 3]
+(at (select {r: (vl i s) from: T}) 'r) -- [2 3]
+(at (select {r: (vl i s) from: T where: (> i 1)}) 'r) -- [2 3]
+(list n m) -- (list 3 0)
+;; an arm that raises raises once, as the direct call, and is not run again
+;; row by row; a condition that raises runs no arm
+(set vr (fn [i s] (if (> (sum i) 5) (+ [1 2] (do (set n (+ n 1)) 'a)) 0)))
+(set n 0)
+(vr [3 1 4 1] ['p 'q 'p 'q]) !- type
+n -- 1
+(select {r: (vr i s) from: T}) !- type
+n -- 2
+(select {r: (vr i s) from: T where: (> i 1)}) !- type
+n -- 3
+(set vc (fn [i s] (if (> (sum s) 5) (+ [1 2] (do (set n (+ n 1)) 1)) 0)))
+(set n 0)
+(select {r: (vc i s) from: T}) !- type
+n -- 0
+;; an arm that reads the rows: the column, its effect once
+(set vi (fn [i s] (if (> (sum i) 5) (+ i (do (set n (+ n 1)) 1)) 0)))
+(set n 0)
+(at (select {r: (vi i s) from: T}) 'r) -- [4 2 5 2]
+(value (select {a: i r: (vi i s) from: T})) -- (list [3 1 4 1] [4 2 5 2])
+n -- 2
+;; a later condition of the rows, reached when the first is false: the
+;; direct call reads it over the column too
+(set vm (fn [i s] (if (> (sum i) 50) (do (set m (+ m 1)) 0) (> i 2) (do (set n (+ n 1)) 1) 0)))
+(set n 0)
+(vm [3 1 4 1] ['p 'q 'p 'q]) -- [1 0 1 0]
+(at (select {r: (vm i s) from: T}) 'r) -- [1 0 1 0]
+(list n m) -- (list 2 0)
+;; genuine row dependence, a first condition of the rows with no aggregate,
+;; (> i 2): the same value row by row as over the column, its route kept
+(set vrow (fn [i s] (if (> i 2) (do (set n (+ n 1)) 1) 0)))
+(vrow [3 1 4 1] ['p 'q 'p 'q]) -- [1 0 1 0]
+(at (select {r: (vrow i s) from: T}) 'r) -- [1 0 1 0]
+;; the arm not taken is never built: the same bytes whatever its size
+(set ve16 (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 16))) (> (sum i) 5) (+ [1 2] (do (set n (+ n 1)) 1)) 0)))
+(set ve128 (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] (do (set n (+ n 1)) 1)) 0)))
+(set _a (.mem.ts (select {r: (ve16 i s) from: T})))
+(set _b (.mem.ts (select {r: (ve128 i s) from: T})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+(set _a (.mem.ts (select {r: (ve16 i s) from: T where: (> i 1)})))
+(set _b (.mem.ts (select {r: (ve128 i s) from: T where: (> i 1)})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+
+;; a non-vector arm wins for the whole column, (> (sum i) 1): the
+;; effectful arm is reached by no call, unfiltered or under where:.  Row by
+;; row the rows of 1 reached it, twice
+(set vz (fn [i s] (if (> (sum i) 1) 0 (+ [1 2] (do (set n (+ n 1)) 1)))))
+(set n 0)
+(vz [3 1 4 1] ['p 'q 'p 'q]) -- 0
+(at (select {r: (vz i s) from: T}) 'r) -- [0]
+(at (select {r: (vz i s) from: T where: (> i 2)}) 'r) -- [0]
+n -- 0
+(set vz2 (fn [i s] (if (> (sum i) 5) 0 (> (sum i) 1) (+ [1 2] (do (set n (+ n 1)) 1)) 9)))
+(at (select {r: (vz2 i s) from: T}) 'r) -- [0]
+n -- 0
+
+;; Shadowing.  + bound in the helper's own frame to a lambda with an
+;; effect, by a let, a parameter or an inner lambda's parameter: the arm's
+;; + is that lambda, not the builtin, in the direct call and in the select,
+;; unfiltered and under where:, once
+(set k42 (fn [x y] (do (set n (+ n 1)) 42)))
+(set vsl (fn [i s] (let + k42) (if (> (sum i) 50) (sum (til 128)) (> (sum i) 5) (+ [1 2] 1) 0)))
+(set vsp (fn [i s +] (if (> (sum i) 50) (sum (til 128)) (> (sum i) 5) (+ [1 2] 1) 0)))
+(set vsc (fn [i s] ((fn [+] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] 1) 0)) k42)))
+(set n 0)
+(list (vsl [3 1 4 1] 0) (vsp [3 1 4 1] 0 k42) (vsc [3 1 4 1] ['p 'q 'p 'q])) -- (list 42 42 42)
+n -- 3
+(set n 0)
+(at (select {r: (vsl i s) from: T}) 'r) -- [42]
+(at (select {r: (vsp i s k42) from: T}) 'r) -- [42]
+(at (select {r: (vsc i s) from: T}) 'r) -- [42]
+n -- 3
+(set n 0)
+(at (select {r: (vsl i s) from: T where: (> i 1)}) 'r) -- [42]
+(at (select {r: (vsp i s k42) from: T where: (> i 1)}) 'r) -- [42]
+(at (select {r: (vsc i s) from: T where: (> i 1)}) 'r) -- [42]
+n -- 3
+;; + a local of the select's caller: va's body reads the builtin +, as its
+;; direct call there does, and the if written in the query that local
+(set n 0)
+((fn [+] (va [3 1 4 1] ['p 'q 'p 'q])) k42) -- [2 3]
+((fn [+] (at (select {r: (va i s) from: T}) 'r)) k42) -- [2 3]
+((fn [+] (at (select {r: (va i s) from: T where: (> i 1)}) 'r)) k42) -- [2 3]
+n -- 0
+((fn [+] (at (select {r: (if (> (sum i) 5) (+ [1 2] 1) 0) from: T}) 'r)) k42) -- [42]
+n -- 1
+;; a condition's aggregate bound in the frame to no aggregate, sum the
+;; identity: the condition reads the rows, (> (+ i (count i)) 6), so the
+;; value is the column, as the direct call's, not one boxed value
+(set vsa (fn [i s] (let sum (fn [x] x)) (if (> (+ (sum i) (count i)) 6) (do (set n (+ n 1)) 7) 0)))
+(set n 0)
+(vsa [3 1 4 1] 0) -- [7 0 7 0]
+(at (select {r: (vsa i s) from: T}) 'r) -- [7 0 7 0]
+n -- 2
+;; a helper with no effect whose frame binds +, by a let or a parameter,
+;; or calls a parameter, is left as written too: the direct call, once
+(set p42 (fn [x y] 42))
+(set wl (fn [i s] (let + p42) (if (> (sum i) 5) (+ [1 2] 1) 0)))
+(set wp (fn [i s +] (if (> (sum i) 5) (+ [1 2] 1) 0)))
+(set wf (fn [i s f] (if (> (sum i) 5) (f [1 2] 1) 0)))
+(set w7 (fn [i s +] (if (> (sum i) 5) 7 0)))
+(list (wl [3 1 4 1] 0) (wp [3 1 4 1] 0 p42) (wf [3 1 4 1] 0 p42) (w7 [3 1 4 1] 0 p42)) -- (list 42 42 42 7)
+(at (select {r: (wl i s) from: T}) 'r) -- [42]
+(at (select {r: (wp i s p42) from: T}) 'r) -- [42]
+(at (select {r: (wf i s p42) from: T}) 'r) -- [42]
+(at (select {r: (w7 i s p42) from: T}) 'r) -- [7]
+(at (select {r: (wp i s p42) from: T where: (> i 1)}) 'r) -- [42]
+(at (select {r: (wp i s p42) from: T where: (< i 2)}) 'r) -- [0]
+(at (select {r: (wf i s +) from: T}) 'r) -- [2 3]
+
+;; the value's place, as the if written in the query gives it: a vector of
+;; one is in every row beside the rows, a top of the rows is one value, and
+;; with an arm of the rows, (+ i 1), one value is spread over the rows, one
+;; row over a table with none, and no row when a where: keeps none
+(set v1 (fn [i s] (if (> (sum i) 5) (+ [9] (do (set n (+ n 1)) 1)) 0)))
+(set n 0)
+(value (select {a: i r: (v1 i s) from: T})) -- (list [3 1 4 1] [10 10 10 10])
+(value (select {r: (v1 i s) a: i from: T where: (> i 1)})) -- (list [10 10] [3 4])
+(at (select {r: (v1 i s) from: T}) 'r) -- [10]
+n -- 3
+(set vt (fn [i s] (if (> (sum i) 5) (+ (top i 2) (do (set n (+ n 1)) 0)) 0)))
+(at (select {r: (vt i s) from: T}) 'r) -- [4 3]
+(at (select {r: (vt i s) from: T where: (< i 2)}) 'r) -- [0]
+(at (select {r: (if (> (sum i) 5) (top i 2) 0) from: T where: (< i 2)}) 'r) -- [0]
+(set n 0)
+(at (select {r: (vi i s) from: T where: (< i 2)}) 'r) -- [0 0]
+(at (select {r: (if (> (sum i) 5) (+ i 1) 0) from: T where: (< i 2)}) 'r) -- [0 0]
+(at (select {r: (vi i s) from: (take T 0)}) 'r) -- [0]
+(at (select {r: (if (> (sum i) 5) (+ i 1) 0) from: (take T 0)}) 'r) -- [0]
+(at (select {r: (vi i s) from: T where: (> i 9)}) 'r) -- (at (select {r: (if (> (sum i) 5) (+ i 1) 0) from: T where: (> i 9)}) 'r)
+(count (select {s2: (sum i) r: (vi i s) from: T where: (> i 9)})) -- 0
+n -- 0
+;; an arm through a parameter named like an aggregate, sum given the
+;; identity, reads the rows: one value is spread over them
+(set wa (fn [i s sum] (if (> (count i) 9) (sum i) (do (set n (+ n 1)) 0))))
+(set n 0)
+(wa [3 1 4 1] 0 (fn [x] x)) -- 0
+(at (select {r: (wa i s (fn [x] x)) from: T}) 'r) -- [0 0 0 0]
+(at (select {r: (if (> (count i) 9) i 0) from: T}) 'r) -- [0 0 0 0]
+n -- 2
+
+;; by: s, each group's call is the direct call on that group's rows: the
+;; same value, and the effect once, in the group that takes the arm
+(set n 0)
+(list (ve [3 4] ['p 'p]) (ve [1 1] ['q 'q])) -- (list [2 3] 0)
+n -- 1
+(set n 0)
+(at (select {r: (ve i s) from: T by: s}) 'r) -- (list [2 3] 0)
+n -- 1
+(set n 0)
+(at (select {r: (ve i s) from: T where: (> i 2) by: s}) 'r) -- (list [2 3])
+n -- 1
+(set n 0)
+(at (select {r: (ve i s) from: T where: (< i 2) by: s}) 'r) -- (list 0)
+n -- 0
+(set n 0)
+(list (vb [3 4] ['p 'p]) (vb [1 1] ['q 'q])) -- (list [2 3] 0)
+n -- 1
+(set n 0)
+(at (select {r: (vb i s) from: T by: s}) 'r) -- (list [2 3] 0)
+n -- 1
+(set n 0)
+(at (select {r: (vb i s) from: T where: (> i 2) by: s}) 'r) -- (list [2 3])
+n -- 1
+(set n 0)
+(at (select {r: (vb i s) from: T where: (< i 2) by: s}) 'r) -- (list 0)
+n -- 0
+
+;; The sum is 9 before filtering and 7 afterwards.  At threshold 8 the
+;; first arm, a sum of symbols, raises over the whole column, as the
+;; direct call does (#2342); under where: the vector arm is taken, once
+(set ve8 (fn [i s] (if (> (sum i) 8) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] (do (set n (+ n 1)) 1)) 0)))
+(set vb8 (fn [i s] (if (> (sum i) 8) (+ (sum s) (sum (til 128))) (> (sum i) 5) (addv [1 2] 1) 0)))
+(set n 0)
+(select {r: (ve8 i s) from: T}) !- type
+(select {r: (vb8 i s) from: T}) !- type
+n -- 0
+(at (select {r: (ve8 i s) from: T where: (> i 1)}) 'r) -- [2 3]
+n -- 1
+(at (select {r: (vb8 i s) from: T where: (> i 1)}) 'r) -- [2 3]
+n -- 2
+
+;; an error after an effect propagates without a retry row by row, and a
+;; later query in the same process sees the right rows and bindings
+(set failv (fn [i s] (if (> (sum i) 5) (+ [1 2] (do (set n (+ n 1)) (sum s))) 0)))
+(set n 0)
+(select {r: (failv i s) from: T where: (> i 1)}) !- type
+n -- 1
+(at (select {r: (ve i s) from: T}) 'r) -- [2 3]
+n -- 2
+
+;; a first condition of the current cell still chooses per row
+(set rowv (fn [i] (if (> i 2) (do (set n (+ n 1)) i) 0)))
+(set n 0)
+(at (select {r: (rowv i) from: T}) 'r) -- [3 0 4 0]
+n -- 2
+
+;; a later condition of the rows over the column, its vector arm of
+;; another length: the direct call raises length after its effect, once
+(set mixedv (fn [i] (if (> (sum i) 50) 0 (> i 2) (+ [1 2] (do (set n (+ n 1)) 1)) 9)))
+(set n 0)
+(mixedv [3 1 4 1]) !- length
+n -- 1
+(set n 0)
+(select {r: (mixedv i) from: T}) !- length
+n -- 1
+
+;; a middle arm through a user's function, reached by no call
+(set skipv (fn [i] (if (> (sum i) 5) 0 (> (sum i) 1) (addv [1 2] 1) 9)))
+(set n 0)
+(at (select {r: (skipv i) from: T}) 'r) -- [0]
+(at (select {r: (skipv i) from: T where: (> i 1)}) 'r) -- [0]
+n -- 0
+
+;; a helper with no effect, written in place: its if's aggregate first
+;; condition is read over the whole column as in the direct call, so the
+;; first arm raises at 8, not each row's cell taking 0, and the kept rows
+;; under where: take the vector arm, as at 50
+(set va8 (fn [i s] (if (> (sum i) 8) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] 1) 0)))
+(va8 [3 1 4 1] ['p 'q 'p 'q]) !- type
+(select {r: (va8 i s) from: T}) !- type
+(at (select {r: (va8 i s) from: T where: (> i 1)}) 'r) -- [2 3]
+
+;; a pure helper whose taken arm raises, (+ (sum s) 1) over a SYM column,
+;; raises in the select as the direct call does, alone and beside an
+;; aggregate, with its own parameter names or others: not the body read row
+;; by row, where each cell took the other arm, [6 6 6 6] or [0 0 0 0]
+(set gt (fn [i s] (if (> (sum i) 8) (+ (sum s) 1) 6)))
+(set gtr (fn [a b] (if (> (sum a) 8) (+ (sum b) 1) 6)))
+(set gtc (fn [a b] (if (> (sum a) 8) (+ (sum b) 1) (> (sum a) 5) 6 0)))
+(set gtv (fn [a b] (if (> (sum a) 8) (+ (sum b) 1) [7 8])))
+(gt (at T 'i) (at T 's)) !- type
+(gtr (at T 'i) (at T 's)) !- type
+(at (select {r: (gt i s) from: T}) 'r) !- type
+(at (select {a: (sum i) r: (gt i s) from: T}) 'r) !- type
+(at (select {r: (gtr i s) from: T}) 'r) !- type
+(at (select {a: (sum i) r: (gtr i s) from: T}) 'r) !- type
+(at (select {r: (gtc i s) from: T}) 'r) !- type
+(at (select {a: (sum i) r: (gtc i s) from: T}) 'r) !- type
+(at (select {r: (gtv i s) from: T}) 'r) !- type
+(at (select {a: (sum i) r: (gtv i s) from: T}) 'r) !- type
+;; the kept rows decide: under where: they take the other arm, as the
+;; direct call on them does, and over no row nothing raises
+(gtr [3 4] ['p 'p]) -- 6
+(at (select {r: (gtr i s) from: T where: (> i 1)}) 'r) -- [6]
+(at (select {r: (gtr i s) from: T where: (> i 0)}) 'r) !- type
+(at (select {r: (gtr i s) from: T where: (> i 9)}) 'r) -- [6]
+;; the arm that raises not taken: as before
+(set gu (fn [a b] (if (> (sum a) 50) (+ (sum b) 1) 6)))
+(at (select {r: (gu i s) from: T}) 'r) -- [6]
+(at (select {a: (sum i) r: (gu i s) from: T}) 'r) -- [6]
+
+;; an arm not taken that reads no column, (sum (til N)), is never run: vq
+;; over the whole column costs the same bytes for N of 16 and 100000
+(set vq16 (fn [i s] (if (> (sum i) 50) (sum (til 16)) (> (sum i) 5) (+ [1 2] 1) 0)))
+(set vqB (fn [i s] (if (> (sum i) 50) (sum (til 100000)) (> (sum i) 5) (+ [1 2] 1) 0)))
+(at (select {r: (vqB i s) from: T}) 'r) -- [2 3]
+(set _a (.mem.ts (select {r: (vq16 i s) from: T})))
+(set _b (.mem.ts (select {r: (vqB i s) from: T})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+;; kept rows that take the scalar arm beside a vector arm of three, or none
+;; kept: that one value, not spread to the vector arm's length
+(set va3 (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2 3] 1) 0)))
+(at (select {r: (va3 i s) from: T where: (> i 9)}) 'r) -- [0]
+(at (select {r: (va3 i s) from: T where: (< i 2)}) 'r) -- [0]
+(at (select {r: (va3 i s) from: T where: (> i 1)}) 'r) -- [2 3 4]
+
+;; merged with the #2342 route, which writes a helper with parameters as its
+;; if when that if is one value: a vector arm by its text, (+ [1 2] 1) or
+;; (+ [1 2] (do ..)), or a later condition of the rows, (> i 2), keeps the
+;; route above, whose arm taken runs once; an if that calls raise keeps the
+;; #2342 route, and over no rows is not called
+(set n 0)
+(set U2 (table [i s] (list [3 4] ['p 'p])))
+(at (select {r: (ve i s) from: U2}) 'r) -- [2 3]
+n -- 1
+(set n 0)
+(set vm2 (fn [i s] (if (> (sum i) 50) 0 (> i 2) (do (set n (+ n 1)) 1) 0)))
+(at (select {r: (vm2 i s) from: T}) 'r) -- [1 0 1 0]
+n -- 1
+(set hr (fn [i] (if (> (sum i) 5) (raise "mid") 3)))
+(count (at (select {r: (hr i) from: T where: (> i 100)}) 'r)) -- 0
+(try (select {r: (hr i) from: T}) (fn [e] e)) -- "mid"
+
+;; an if that calls raise in the arm not taken, beside a vector arm an
+;; elementwise builtin makes, (+ [1 2] 1): written as its if, the whole
+;; vector once, as the direct call, not a copy per row, nor of another
+;; length beside the same if written in the query; the raise taken still
+;; raises
+(set hr2 (fn [i s] (if (> (sum i) 50) (raise "mid") (+ [1 2] 1))))
+(hr2 [3 1 4 1] ['p 'q 'p 'q]) -- [2 3]
+(at (select {r: (hr2 i s) from: T}) 'r) -- [2 3]
+(at (select {r: (hr2 i s) from: T where: (> i 1)}) 'r) -- [2 3]
+(at (select {r: (hr2 i s) from: (select {from: T where: (> i 1)})}) 'r) -- [2 3]
+(value (select {r: (hr2 i s) q: (if (> (sum i) 50) (+ (sum i) 1) (+ [1 2] 1)) from: T})) -- (list [2 3] [2 3])
+(count (at (select {r: (hr2 i s) from: T where: (> i 100)}) 'r)) -- 0
+(set hr3 (fn [i s] (if (> (sum i) 5) (raise "mid") (+ [1 2] 1))))
+(try (select {r: (hr3 i s) from: T}) (fn [e] e)) -- "mid"
+(set n 0)
+(set hr4 (fn [i s] (if (> (sum i) 50) (raise "mid") (+ [1 2] (do (set n (+ n 1)) 1)))))
+(at (select {r: (hr4 i s) from: T}) 'r) -- [2 3]
+n -- 1
+
+;; under where:, such a helper with no raise beside an output [2 3], a
+;; written vector, an elementwise call of one or an if written in the
+;; query: each its value over the kept rows, as over those rows selected
+;; first, not that output copied per row
+(set hw (fn [i s] (if (> (sum i) 50) (+ (sum i) (sum (til 128))) (+ [1 2] 1))))
+(set P (select {from: T where: (> i 1)}))
+(value (select {h: (hw i s) q: [2 3] from: P})) -- (list [2 3] [2 3])
+(value (select {h: (hw i s) q: [2 3] from: T where: (> i 1)})) -- (list [2 3] [2 3])
+(value (select {q: [2 3] h: (hw i s) from: T where: (> i 1)})) -- (list [2 3] [2 3])
+(value (select {h: (hw i s) q: (+ [1 2] 1) from: P})) -- (list [2 3] [2 3])
+(value (select {h: (hw i s) q: (+ [1 2] 1) from: T where: (> i 1)})) -- (list [2 3] [2 3])
+(value (select {h: (hw i s) q: (if (> (sum i) 50) (+ (sum i) 1) (+ [1 2] 1)) from: P})) -- (list [2 3] [2 3])
+(value (select {h: (hw i s) q: (if (> (sum i) 50) (+ (sum i) 1) (+ [1 2] 1)) from: T where: (> i 1)})) -- (list [2 3] [2 3])
+;; so too when its arm not taken would raise, (sum s) over a SYM column,
+;; and beside an if written in the query whose arm not taken would
+(set hv (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (+ [1 2] 1))))
+(hv [3 4] ['p 'p]) -- [2 3]
+(value (select {h: (hv i s) q: [2 3] from: P})) -- (list [2 3] [2 3])
+(value (select {h: (hv i s) q: [2 3] from: T where: (> i 1)})) -- (list [2 3] [2 3])
+(value (select {h: (hv i s) q: (+ [1 2] 1) from: T where: (> i 1)})) -- (list [2 3] [2 3])
+(value (select {h: (hw i s) q: (if (> (sum i) 50) (+ (sum s) 1) (+ [1 2] 1)) from: P})) -- (list [2 3] [2 3])
+(value (select {h: (hw i s) q: (if (> (sum i) 50) (+ (sum s) 1) (+ [1 2] 1)) from: T where: (> i 1)})) -- (list [2 3] [2 3])
+;; beside a row output, and none of the rows kept: as before
+(value (select {a: i h: (hw i s) from: T where: (> i 1)})) -- (list [3 4] [2 3])
+(at (select {h: (hw i s) from: T where: (> i 100)}) 'h) -- [2 3]
