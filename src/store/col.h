@@ -228,6 +228,12 @@ ray_err_t ray_col_save_sym_encoded(ray_t* vec, const char* path,
  * resolvable symfile must never resolve against incidental state. */
 ray_t*    ray_col_load_dom(const char* path, struct ray_sym_domain_s* dom);
 ray_t*    ray_col_mmap_splayed_dom(const char* path, struct ray_sym_domain_s* dom);
+/* As ray_col_mmap_splayed_dom, and `cold(ctx)` called before the open
+ * reads what is not in the page cache (the header page, a generation-2
+ * file's directory end or side table), asked of the mapping: where a
+ * splayed open starts its warm-up (ray_col_warm) of the files left. */
+ray_t*    ray_col_mmap_splayed_cold(const char* path, struct ray_sym_domain_s* dom,
+                                    void (*cold)(void*), void* ctx);
 /* Bring what ray_col_mmap_splayed_dom reads of the file at `path` (its
  * header, a generation-2 file's directory and side table) into the page
  * cache, its reads requested without waiting for them past the header's.

@@ -1874,10 +1874,46 @@ static ray_err_t col_validate_str_region(ray_t* hdr, const void* ptr,
     return RAY_OK;
 }
 
-static ray_t* col_validate_mapped(const char* path, col_mapped_t* out) {
+/* What the open of a generation-2 file reads past its header (`h`, the
+ * first RAY_ENC_DIR_OFF bytes) in a file of `size` bytes: the chunk
+ * directory at RAY_ENC_DIR_OFF, `*dir` bytes (none from a length that
+ * names none, no further than the file), and the side table's head at
+ * `*side` (0: none, or one past the end). */
+static void col_warm_ranges(const uint8_t* h, uint64_t size, uint64_t* dir, uint64_t* side) {
+    int64_t len;
+    memcpy(&len, h + offsetof(ray_t, len), sizeof len);
+    ray_enc_hdr_t eh;
+    memcpy(&eh, h + RAY_ENC_HDR_OFF, sizeof eh);
+    *dir = len > 0 ? (uint64_t)ray_enc_nchunks(len) * sizeof(ray_enc_dirent_t) : 0;
+    if (*dir > size - RAY_ENC_DIR_OFF) *dir = size - RAY_ENC_DIR_OFF;
+    *side = eh.side_off < size ? eh.side_off : 0;
+}
+
+enum { COL_WARM_SIDE = 8 + 24 * 3 };   /* the side table's head an open reads */
+
+/* Whether the open of the file mapped at `p` (`size` bytes) would wait on
+ * the device: its header page, or for generation 2 the directory's last
+ * entry or the side table's head (what ray_col_warm brings in), not in the
+ * page cache.  Asked of the mapping (mincore), nothing read. */
+static bool col_map_cold(const uint8_t* p, size_t size) {
+    if (!ray_vm_resident(p, 1)) return true;
+    if (size < RAY_ENC_DIR_OFF || ray_col_gen_of(p) != 2) return false;
+    uint64_t dir, side;
+    col_warm_ranges(p, size, &dir, &side);
+    if (dir >= sizeof(ray_enc_dirent_t) &&
+        !ray_vm_resident(p + RAY_ENC_DIR_OFF + dir - sizeof(ray_enc_dirent_t), sizeof(ray_enc_dirent_t)))
+        return true;
+    return side && !ray_vm_resident(p + side, size - side < COL_WARM_SIDE ? size - side : COL_WARM_SIDE);
+}
+
+/* `cold`, when not NULL, is called with `ctx` before the file's first page
+ * is read when that read would wait on the device (col_map_cold). */
+static ray_t* col_validate_mapped(const char* path, col_mapped_t* out,
+                                  void (*cold)(void*), void* ctx) {
     size_t mapped_size = 0;
     void* ptr = ray_vm_map_file(path, &mapped_size);
     if (!ptr) return ray_error("io", "column \"%s\": cannot map the file: %s", EPATH(path), COL_MAP_REASON);
+    if (cold && col_map_cold(ptr, mapped_size)) cold(ctx);
 
     /* Reject extended-format files early.  STRV / STRL / LIST / TABLE
      * encode their payload and cannot satisfy the raw 32-byte ray_t
@@ -2017,7 +2053,7 @@ static ray_t* col_validate_mapped(const char* path, col_mapped_t* out) {
 ray_err_t ray_col_set_index_order(const char* path, int64_t code) {
     col_mapped_t cm;
     memset(&cm, 0, sizeof cm);
-    ray_t* verr = col_validate_mapped(path, &cm);
+    ray_t* verr = col_validate_mapped(path, &cm, NULL, NULL);
     if (verr) { ray_error_free(verr); return RAY_ERR_DOMAIN; }
     bool ok = !cm.gen2 && cm.has_index;
     size_t at = 0;
@@ -2087,7 +2123,7 @@ static ray_t* col_load_impl(const char* path, struct ray_sym_domain_s* dom,
     ray_vm_unmap_file(ptr, mapped_size);
 
     col_mapped_t cm = {0};
-    ray_t* err = col_validate_mapped(path, &cm);
+    ray_t* err = col_validate_mapped(path, &cm, NULL, NULL);
     if (err) return err;
     if (cm.gen2) {
         ray_t* enc = ray_enccol_open(cm.mapped, cm.mapped_size, path, dom, require_dom);
@@ -2215,11 +2251,11 @@ ray_t* ray_col_load_dom(const char* path, struct ray_sym_domain_s* dom) {
  * -------------------------------------------------------------------------- */
 
 static ray_t* col_mmap_impl(const char* path, struct ray_sym_domain_s* dom,
-                            bool require_dom) {
+                            bool require_dom, void (*cold)(void*), void* ctx) {
     if (!path) return ray_error("io", "column map: no path");
 
     col_mapped_t cm = {0};
-    ray_t* err = col_validate_mapped(path, &cm);
+    ray_t* err = col_validate_mapped(path, &cm, cold, ctx);
     if (err) return err;
     if (cm.gen2)
         return ray_enccol_open(cm.mapped, cm.mapped_size, path, dom, require_dom);
@@ -2397,7 +2433,7 @@ static ray_t* col_mmap_impl(const char* path, struct ray_sym_domain_s* dom,
 }
 
 ray_t* ray_col_mmap(const char* path) {
-    return col_mmap_impl(path, NULL, false);
+    return col_mmap_impl(path, NULL, false, NULL, NULL);
 }
 
 static size_t col_fixed_esz(const ray_t* col) {
@@ -2519,7 +2555,12 @@ void ray_col_want_rows(ray_t* col, const int64_t* idx, int64_t n) {
 }
 
 ray_t* ray_col_mmap_splayed_dom(const char* path, struct ray_sym_domain_s* dom) {
-    return col_mmap_impl(path, dom, true);
+    return col_mmap_impl(path, dom, true, NULL, NULL);
+}
+
+ray_t* ray_col_mmap_splayed_cold(const char* path, struct ray_sym_domain_s* dom,
+                                 void (*cold)(void*), void* ctx) {
+    return col_mmap_impl(path, dom, true, cold, ctx);
 }
 
 /* What an open of the column file at `path` reads (col_mmap_impl) brought
@@ -2540,16 +2581,10 @@ void ray_col_warm(const char* path) {
     struct stat st;
     if (pread(fd, h, sizeof h, 0) == (ssize_t)sizeof h && fstat(fd, &st) == 0 &&
         ray_col_gen_of(h) == 2) {
-        uint64_t size = (uint64_t)st.st_size;
-        int64_t len;
-        memcpy(&len, h + offsetof(ray_t, len), sizeof len);
-        ray_enc_hdr_t eh;
-        memcpy(&eh, h + RAY_ENC_HDR_OFF, sizeof eh);
-        uint64_t dir = len > 0 ? (uint64_t)ray_enc_nchunks(len) * sizeof(ray_enc_dirent_t) : 0;
-        if (dir > size - RAY_ENC_DIR_OFF) dir = size - RAY_ENC_DIR_OFF;
+        uint64_t dir, side;
+        col_warm_ranges(h, (uint64_t)st.st_size, &dir, &side);
         if (dir) (void)posix_fadvise(fd, RAY_ENC_DIR_OFF, (off_t)dir, POSIX_FADV_WILLNEED);
-        if (eh.side_off && eh.side_off < size)
-            (void)posix_fadvise(fd, (off_t)eh.side_off, 8 + 24 * 3, POSIX_FADV_WILLNEED);
+        if (side) (void)posix_fadvise(fd, (off_t)side, COL_WARM_SIDE, POSIX_FADV_WILLNEED);
     }
     close(fd);
 #else
