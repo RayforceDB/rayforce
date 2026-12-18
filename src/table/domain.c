@@ -1346,10 +1346,10 @@ static inline void dom_event(int ev, const char* path) {
  * it writes the count, so a mapping of the same inode taken after this
  * read covers the records of the count read here, where the count in the
  * mapped header may already be a later append's, over a mapping that stops
- * short of its records.  The caller parses by this count when the mapping
- * is of that inode (dom_map_count); a file renamed in between was written
- * whole, and its own header's count holds, as it does when this read
- * failed. */
+ * short of its records.  The open (dom_open_impl) and the extend
+ * (dom_extend_from_file_locked) parse by this count when the mapping is of
+ * that inode (dom_map_count); a file renamed in between was written whole,
+ * and its own header's count holds, as it does when this read failed. */
 static int64_t dom_header_count(const char* path, uint64_t* ino) {
     uint8_t h[12];
     *ino = 0;
@@ -1930,15 +1930,18 @@ static ray_sym_domain_t* dom_open_impl(const char* path, bool create) {
         /* Mapped, not read: the records are reached through checkpoints
          * (the sparse record index above), from the index file when it is
          * valid, so opening reads only the index and the records after it.
-         * The count is the mapped header's: a reader does not open a file
-         * another process is appending to. */
+         * The count is read before the map (dom_header_count): another
+         * process may be appending to the file. */
+        uint64_t hino;
+        int64_t hcount = dom_header_count(rpath, &hino);   /* before the map: see there */
+        dom_event(RAY_SYM_DOMAIN_EV_HEADER, rpath);
         d->map = ray_vm_map_file_id(rpath, &d->map_size, &d->map_id);
         d->disk_id = d->map_id;
         if (d->map) dom_event(RAY_SYM_DOMAIN_EV_MAPPED, rpath);
         int64_t count = -1;
         const uint8_t* m = (const uint8_t*)d->map;
         if (m && d->map_size >= 12 && dom_rd32(m) == DOMAIN_STRL_MAGIC)
-            count = dom_map_count(m, &d->map_id, -1, 0);
+            count = dom_map_count(m, &d->map_id, hcount, hino);
         if (m && d->map_size >= DOM_Z_REC0 && dom_rd32(m) == DOMAIN_STRZ_MAGIC) {
             /* a compressed file: its symbol table (and the encoder's index,
              * for appends) is copied out of the header */
@@ -1948,7 +1951,7 @@ static ray_sym_domain_t* dom_open_impl(const char* path, bool create) {
                 memcpy(d->z, m + 12, DOM_Z_TAB);
                 ray_fsst_index_build(d->z, d->zix);
                 d->rec0 = DOM_Z_REC0;
-                count = dom_map_count(m, &d->map_id, -1, 0);
+                count = dom_map_count(m, &d->map_id, hcount, hino);
             }
         }
         if (count < 0 || count > (int64_t)UINT32_MAX || !dom_index_image(d, count)) {

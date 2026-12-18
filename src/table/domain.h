@@ -440,7 +440,7 @@ enum {
     RAY_SYM_DOMAIN_EV_SYNC_FILE = 2,   /* the symfile is about to be synced to media */
     RAY_SYM_DOMAIN_EV_COUNT     = 3,   /* the header count of an append was just written */
     RAY_SYM_DOMAIN_EV_SYNC_DIR  = 4,   /* the symfile's directory is about to be synced */
-    RAY_SYM_DOMAIN_EV_HEADER    = 5,   /* a symfile's header count was just read, before it is mapped (reopen after growth) */
+    RAY_SYM_DOMAIN_EV_HEADER    = 5,   /* a symfile's header count was just read, before it is mapped */
     RAY_SYM_DOMAIN_EV_PRELOAD   = 6    /* a symfile is about to be read whole (ray_sym_domain_preload_arm) */
 };
 void ray_sym_domain_test_hook(void (*fn)(int event, const char* path));
