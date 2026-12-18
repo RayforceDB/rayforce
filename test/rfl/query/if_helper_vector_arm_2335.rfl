@@ -470,3 +470,48 @@ n -- 1
 (set hr (fn [i] (if (> (sum i) 5) (raise "mid") 3)))
 (count (at (select {r: (hr i) from: T where: (> i 100)}) 'r)) -- 0
 (try (select {r: (hr i) from: T}) (fn [e] e)) -- "mid"
+
+;; an if that calls raise in the arm not taken, beside a vector arm an
+;; elementwise builtin makes, (+ [1 2] 1): written as its if, the whole
+;; vector once, as the direct call, not a copy per row, nor of another
+;; length beside the same if written in the query; the raise taken still
+;; raises
+(set hr2 (fn [i s] (if (> (sum i) 50) (raise "mid") (+ [1 2] 1))))
+(hr2 [3 1 4 1] ['p 'q 'p 'q]) -- [2 3]
+(at (select {r: (hr2 i s) from: T}) 'r) -- [2 3]
+(at (select {r: (hr2 i s) from: T where: (> i 1)}) 'r) -- [2 3]
+(at (select {r: (hr2 i s) from: (select {from: T where: (> i 1)})}) 'r) -- [2 3]
+(value (select {r: (hr2 i s) q: (if (> (sum i) 50) (+ (sum i) 1) (+ [1 2] 1)) from: T})) -- (list [2 3] [2 3])
+(count (at (select {r: (hr2 i s) from: T where: (> i 100)}) 'r)) -- 0
+(set hr3 (fn [i s] (if (> (sum i) 5) (raise "mid") (+ [1 2] 1))))
+(try (select {r: (hr3 i s) from: T}) (fn [e] e)) -- "mid"
+(set n 0)
+(set hr4 (fn [i s] (if (> (sum i) 50) (raise "mid") (+ [1 2] (do (set n (+ n 1)) 1)))))
+(at (select {r: (hr4 i s) from: T}) 'r) -- [2 3]
+n -- 1
+
+;; under where:, such a helper with no raise beside an output [2 3], a
+;; written vector, an elementwise call of one or an if written in the
+;; query: each its value over the kept rows, as over those rows selected
+;; first, not that output copied per row
+(set hw (fn [i s] (if (> (sum i) 50) (+ (sum i) (sum (til 128))) (+ [1 2] 1))))
+(set P (select {from: T where: (> i 1)}))
+(value (select {h: (hw i s) q: [2 3] from: P})) -- (list [2 3] [2 3])
+(value (select {h: (hw i s) q: [2 3] from: T where: (> i 1)})) -- (list [2 3] [2 3])
+(value (select {q: [2 3] h: (hw i s) from: T where: (> i 1)})) -- (list [2 3] [2 3])
+(value (select {h: (hw i s) q: (+ [1 2] 1) from: P})) -- (list [2 3] [2 3])
+(value (select {h: (hw i s) q: (+ [1 2] 1) from: T where: (> i 1)})) -- (list [2 3] [2 3])
+(value (select {h: (hw i s) q: (if (> (sum i) 50) (+ (sum i) 1) (+ [1 2] 1)) from: P})) -- (list [2 3] [2 3])
+(value (select {h: (hw i s) q: (if (> (sum i) 50) (+ (sum i) 1) (+ [1 2] 1)) from: T where: (> i 1)})) -- (list [2 3] [2 3])
+;; so too when its arm not taken would raise, (sum s) over a SYM column,
+;; and beside an if written in the query whose arm not taken would
+(set hv (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (+ [1 2] 1))))
+(hv [3 4] ['p 'p]) -- [2 3]
+(value (select {h: (hv i s) q: [2 3] from: P})) -- (list [2 3] [2 3])
+(value (select {h: (hv i s) q: [2 3] from: T where: (> i 1)})) -- (list [2 3] [2 3])
+(value (select {h: (hv i s) q: (+ [1 2] 1) from: T where: (> i 1)})) -- (list [2 3] [2 3])
+(value (select {h: (hw i s) q: (if (> (sum i) 50) (+ (sum s) 1) (+ [1 2] 1)) from: P})) -- (list [2 3] [2 3])
+(value (select {h: (hw i s) q: (if (> (sum i) 50) (+ (sum s) 1) (+ [1 2] 1)) from: T where: (> i 1)})) -- (list [2 3] [2 3])
+;; beside a row output, and none of the rows kept: as before
+(value (select {a: i h: (hw i s) from: T where: (> i 1)})) -- (list [3 4] [2 3])
+(at (select {h: (hw i s) from: T where: (> i 100)}) 'h) -- [2 3]

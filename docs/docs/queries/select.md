@@ -1087,7 +1087,12 @@ cell by cell
 whose later condition reads the rows, `(> i 2)`, or whose arm is a vector by
 its text, `(+ [1 2] 1)` or `(addv [1 2] 1)`: it is called once over the
 whole (kept) columns, as its direct call is, and its taken arm runs
-once ([#2335](https://github.com/RayforceDB/rayforce/issues/2335)). A helper
+once ([#2335](https://github.com/RayforceDB/rayforce/issues/2335)). One whose
+`if` calls `raise` is still written as its `if`, a computed vector arm too:
+`(fn [i s] (if (> (sum i) 50) (raise "mid") (+ [1 2] 1)))` is `[2 3]` once,
+and under `where:` such a vector arm beside an output `[2 3]`, `(+ [1 2] 1)`
+or an `if` written in the query is the helper's value over the kept rows,
+each output as over those rows selected first, not a copy per row. A helper
 written in place reads the names its caller binds, as its direct call does,
 so a builtin it calls through a `let` or a parameter of that caller is that
 builtin there too: with `G` a `let` of `.sys.exec`, the taken arm

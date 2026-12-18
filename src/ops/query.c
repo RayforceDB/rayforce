@@ -55688,6 +55688,52 @@ static ray_t* if_twin_alone(ray_t* dict, ray_t* tbl, int64_t kid, ray_t* x, bool
     return r;
 }
 
+/* The select `dict` over `tbl` with each output `xs` holds written so, run
+ * over the rows its where: keeps, selected first, with no where: left: the
+ * select over those rows.  NULL when there is no where:, when no output
+ * written is a vector an elementwise builtin makes of literals,
+ * (+ [1 2] 1) (if_twin_vec_form), or when a run raises.  Written alone
+ * under the where:, such an arm taken is a collection read against the
+ * rows before it: beside another output, q: [2 3], that raises and the
+ * select then read the helper row by row, copying q per row, or beside an
+ * if written in the query that output is copied per row (#2335). */
+static ray_t* if_twin_kept_rows(ray_t* dict, ray_t* tbl, ray_t* keys, ray_t** xs, int64_t nd, unsigned plan) {
+    const int64_t* rid = select_clause_ids();
+    ray_t* where = dict_get(dict, "where");
+    bool vec = false;
+    for (int64_t i = 0; where && i < nd && !vec; i++)
+        vec = xs[i] && !ray_is_vec(xs[i]) && !if_twin_has_if(xs[i]) && if_twin_vec_form(xs[i], tbl, 0);
+    if (!vec) return NULL;
+    ray_t* kv = ray_sym_vec_new(RAY_SYM_W64, 2);
+    ray_t* vl = ray_list_new(2);
+    int64_t nk = 0;
+    bool good = kv && !RAY_IS_ERR(kv) && vl && !RAY_IS_ERR(vl) && split_push(kv, &vl, &nk, rid[0], tbl) &&
+                split_push(kv, &vl, &nk, rid[1], where);
+    if (!good) {
+        if (kv && RAY_IS_ERR(kv)) ray_error_free(kv); else if (kv) ray_release(kv);
+        if (vl && RAY_IS_ERR(vl)) ray_error_free(vl); else if (vl) ray_release(vl);
+        return ray_error("oom", NULL);
+    }
+    ray_t* d = ray_dict_new(kv, vl);
+    if (!d || RAY_IS_ERR(d)) return d ? d : ray_error("oom", NULL);
+    ray_t* kept = if_twin_run(d, plan);
+    ray_release(d);
+    if (!kept || RAY_IS_ERR(kept)) return kept;
+    ray_t* base = dict;
+    ray_retain(base);
+    ray_t* wk = ray_sym(rid[1]);
+    if (!wk || RAY_IS_ERR(wk)) { ray_release(base); ray_release(kept); return wk ? wk : ray_error("oom", NULL); }
+    base = ray_dict_remove(base, wk);
+    ray_release(wk);
+    if (!base) { ray_release(kept); return ray_error("oom", NULL); }
+    if (!RAY_IS_ERR(base)) base = if_twin_put(base, rid[0], kept);
+    ray_release(kept);
+    if (RAY_IS_ERR(base)) return base;
+    ray_t* r = if_twin_all(base, keys, xs, nd, plan);
+    ray_release(base);
+    return r;
+}
+
 /* The one statement of the helper the call headed `h` calls, a global
  * lambda by its name or a lambda written in place, and its parameters (*ps),
  * or NULL: a closure, a trusted lambda, a body of several statements, or a
@@ -55809,14 +55855,18 @@ static ray_t* if_once_write_if(ray_t* e, ray_t* st, ray_t* ps, ray_t* tbl, if_on
      * call's; an arm or a condition of the rows, (at x 0) or (> x 2), or a
      * vector arm, [7 8], (+ [1 2] 1) or (addv [1 2] 1) (wv_arm_shape),
      * keeps the route that gives the direct call's shape, its arm run once
-     * (#2198, #2335) */
+     * (#2198, #2335).  That route never takes an if that calls raise
+     * (wv_if_whole_cond): only a literal vector arm keeps such an if from
+     * here, and (+ [1 2] 1) is written so, one value, not read row by row */
     ray_t** we = w ? (ray_t**)ray_data(w) : NULL;
     bool one = w && select_fallback_has_agg(we[1]) && !expr_refs_row_column(we[1], tbl);
+    bool raises = one && np && if_once_raises(w, 0);
     wv_scope_t sc;
     if (one && np) wv_scope_begin(&sc, NULL, tbl, NULL, NULL, NULL);
     for (int64_t j = 2; one && np && j < w->len; j++)
         if (!we[j] || expr_refs_row_column(we[j], tbl) ||
-            ((j == w->len - 1 || !(j & 1)) && wv_arm_shape(we[j], &sc, NULL, NULL, 0) == WV_VECTOR)) one = false;
+            ((j == w->len - 1 || !(j & 1)) &&
+             (raises ? ray_is_vec(we[j]) : wv_arm_shape(we[j], &sc, NULL, NULL, 0) == WV_VECTOR))) one = false;
     /* over no rows a helper with parameters is not called: its column is
      * empty, as the rows it is handed are, where the if written so would
      * answer or raise as the direct call over empty columns (#2342) */
@@ -56011,7 +56061,8 @@ static ray_t* select_if_twins_run(ray_t* dict, ray_t* tbl, unsigned plan) {
     }
     if (RAY_IS_ERR(base)) { if (r) ray_error_free(base); else r = base; base = NULL; }
     if (nx && base && !r) {
-        r = if_twin_all(base, keys, xs, nd, plan);
+        r = if_twin_kept_rows(dict, tbl, keys, xs, nd, plan);
+        if (!r) r = if_twin_all(base, keys, xs, nd, plan);
         /* the written forms raised: an arm not taken may be what raised,
          * which the direct call never runs.  Each if whose taken arm is a
          * scalar is written once more with that arm in every arm, and run
