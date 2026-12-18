@@ -613,6 +613,9 @@ void ray_runtime_destroy(ray_runtime_t* rt) {
     ray_clear_interrupt();
     ray_repl_runtime_end();
     ray_idx_uses_reset();
+    /* The values `require` kept are heap objects: released before the
+     * globals and the heap go. */
+    ray_require_runtime_end();
 
     /* The lazy hash cache holds column references: release them while the
      * heap and the globals that share those columns are still alive. */

@@ -18500,7 +18500,7 @@ static const char* const k_rs_skip[] = {
     "xcols", "xgroup", "ungroup", "fkeys", "unify", "datoms", "assert-fact",
     "retract-fact", "scan-eav", "pull", "rule", "query", "dl-program", "dl-add-edb",
     "dl-stratify", "dl-eval", "dl-query", "dl-provenance", "dl-free", "println", "show",
-    "print", "read", "write", "read-bytes", "write-bytes", "load", "exit",
+    "print", "read", "write", "read-bytes", "write-bytes", "load", "require", "exit",
     "read-value", "read-limits", "eval", "parse", "resolve", "timeit",
     "env", "get", "del", "rc", "rand", "guid",
     ".emb.hnsw.build", ".emb.hnsw.free", ".emb.hnsw.set", ".emb.hnsw.get", ".emb.hnsw.info", ".emb.knn", ".emb.ann",
