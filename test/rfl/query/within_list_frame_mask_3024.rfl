@@ -1,0 +1,52 @@
+;; @requires: posix
+;; within's bounds `(list lo hi)` / `(enlist lo hi)` lower whenever no
+;; lexical local binds list / enlist (#3024).  A lambda's frame keeps its
+;; names in a 64-bit mask by `sym_id & 63`, so a parameter whose id shares
+;; list's or enlist's bit is a possible hit only, and the planner has to
+;; confirm it.  64 one-parameter lambdas over freshly interned names cover
+;; every bit, whatever ids the builtins hold, so one of them collides with
+;; list and one with enlist.  Each streams the desc/take per partition: 2
+;; runs per lambda, 128 in all.  A parameter really named list / enlist
+;; still holds the bounds and adds no per-partition runs (#2397).
+(.sys.exec "rm -rf /tmp/rfl_within_mask_3024") -- 0
+(.db.splayed.set "/tmp/rfl_within_mask_3024/2024.01.01/t/" (table [x y] (list [1 2 3] [10.0 0Nf 20.0])))
+(.db.splayed.set "/tmp/rfl_within_mask_3024/2024.01.02/t/" (table [x y] (list [4 5 6] [30.0 35.0 0Nf])))
+(set P (.db.parted.get "/tmp/rfl_within_mask_3024/" 't))
+(set F (select {from: P where: (> x 0)}))
+(set runs (fn [] (at (.sys.mem) 'sort-perpart-runs)))
+;; one lambda over a fresh parameter name, with `h` as the bounds constructor
+(set mk (fn [c i h] (eval (parse (format "(fn [q3024%_%] (select {x: x from: q3024%_% where: (within y (% x 100)) desc: x take: 2}))" c i c i h)))))
+
+;; list: every lambda streams per partition and answers as on the flat table
+(set L (map (fn [i] (mk "l" i "list")) (til 64)))
+(set B (runs))
+(set RL (map (fn [f] (at (f P) 'x)) L))
+(- (runs) B) -- 128
+(at RL 0) -- [5 4]
+RL -- (map (fn [f] (at (f F) 'x)) L)
+RL -- (map (fn [i] [5 4]) (til 64))
+
+;; enlist: the same
+(set E (map (fn [i] (mk "e" i "enlist")) (til 64)))
+(set B (runs))
+(set RE (map (fn [f] (at (f P) 'x)) E))
+(- (runs) B) -- 128
+RE -- (map (fn [f] (at (f F) 'x)) E)
+RE -- (map (fn [i] [5 4]) (til 64))
+
+;; a parameter really named list holds the bounds: no per-partition runs,
+;; and the answer is the one the flat table gives
+(set sh (fn [list t] (select {x: x from: t where: (within y (list x 100)) desc: x take: 2})))
+(set B (runs))
+(at (sh list P) 'x) -- (at (sh list F) 'x)
+(- (runs) B) -- 0
+(set B (runs))
+(at (sh (fn [a b] (enlist 0 20)) P) 'x) -- [3 1]
+(- (runs) B) -- 0
+(at (sh (fn [a b] (enlist 0 20)) F) 'x) -- [3 1]
+;; and so does a parameter named enlist
+(set she (fn [enlist t] (select {x: x from: t where: (within y (enlist x 100)) desc: x take: 2})))
+(set B (runs))
+(at (she (fn [a b] (list 0 20)) P) 'x) -- [3 1]
+(- (runs) B) -- 0
+(.sys.exec "rm -rf /tmp/rfl_within_mask_3024") -- 0
