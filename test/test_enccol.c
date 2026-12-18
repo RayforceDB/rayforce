@@ -194,6 +194,178 @@ static test_result_t test_no_mapping_leak(void) {
     PASS();
 }
 
+/* ray_col_warm (the splayed open's read-ahead of its column files) takes
+ * any file, missing, empty, short, of either generation, or with a header
+ * whose length or side table points past the file, without a descriptor
+ * or mapping left behind; the opens after it read what they read without
+ * it. */
+static test_result_t test_col_warm_any_file(void) {
+    const char* p = ray_test_tmp(ENCCOL_TMP "/wm");
+    ray_mem_stats_t m0, m1; ray_mem_stats(&m0);
+    int fd0 = open("/dev/null", O_RDONLY);
+    TEST_ASSERT_TRUE(fd0 >= 0);
+    close(fd0);
+    unlink(p);
+    ray_col_warm(p);                                   /* missing */
+    ray_col_warm(NULL);
+    FILE* f = fopen(p, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    fclose(f);
+    ray_col_warm(p);                                   /* empty */
+    TEST_ASSERT_EQ_I(save_i32_rows(p, 70000), RAY_OK);
+    ray_col_warm(p);                                   /* generation 2, two chunks */
+    ray_t* c = ray_col_mmap(p);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->len == 70000);
+    ray_release(c);
+    int64_t big = INT64_MAX;
+    uint64_t far = UINT64_MAX - 7;
+    patch(p, (long)offsetof(ray_t, len), &big, 8);     /* the length: a directory past the end */
+    patch(p, 32 + 16, &far, 8);                        /* the side table past the end */
+    ray_col_warm(p);
+    ray_t* r = ray_col_mmap(p);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "corrupt");
+    ray_error_free(r);
+    ray_t* v = ray_vec_new(RAY_I64, 5); v->len = 5;
+    for (int64_t i = 0; i < 5; i++) ((int64_t*)ray_data(v))[i] = i * 3;
+    TEST_ASSERT_EQ_I(ray_col_save_gen(v, p, 0), RAY_OK);   /* generation 0 */
+    ray_release(v);
+    ray_col_warm(p);
+    c = ray_col_mmap(p);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->len == 5 && ((int64_t*)ray_data(c))[4] == 12);
+    ray_release(c);
+    TEST_ASSERT_EQ_I(truncate(p, 20), 0);
+    ray_col_warm(p);                                   /* shorter than a header */
+    int fd1 = open("/dev/null", O_RDONLY);
+    TEST_ASSERT_EQ_I(fd1, fd0);                        /* no descriptor left open */
+    close(fd1);
+    ray_mem_stats(&m1);
+    TEST_ASSERT_EQ_U(m1.sys_mapped, m0.sys_mapped);
+    PASS();
+}
+
+#if defined(RAY_OS_LINUX)
+static void count_cold(void* ctx) { (*(int*)ctx)++; }
+#endif
+
+/* The warm brings a column's header page into the page cache and reads
+ * no further than it asks (no readahead window past it): after the file's
+ * pages are dropped, the header page is resident and the page after next
+ * is not (the smallest window a read of the first page brings is four
+ * pages).  The open that starts a splayed table's warm-up
+ * (ray_col_mmap_splayed_cold) calls its hook for a file so dropped, not
+ * for one just opened.  Skipped where the pages cannot be dropped (a tmpfs
+ * keeps them). */
+static test_result_t test_col_warm_reads_header(void) {
+#if defined(RAY_OS_LINUX)
+    const char* p = ray_test_tmp(ENCCOL_TMP "/wr");
+    enum { N = 200000 };
+    ray_t* v = ray_vec_new(RAY_I64, N); v->len = N;
+    for (int64_t i = 0; i < N; i++) {   /* no run, delta or dictionary to code them by */
+        uint64_t x = (uint64_t)i * 0x9E3779B97F4A7C15ull;
+        x ^= x >> 31; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 29;
+        ((int64_t*)ray_data(v))[i] = (int64_t)x;
+    }
+    TEST_ASSERT_EQ_I(ray_col_save_gen(v, p, 2), RAY_OK);
+    size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    int fd = open(p, O_RDONLY);
+    TEST_ASSERT_TRUE(fd >= 0);
+    TEST_ASSERT_EQ_I(fsync(fd), 0);
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    size_t sz = 0;
+    uint8_t* m = ray_vm_map_file(p, &sz);
+    TEST_ASSERT_TRUE(m && sz >= 256 * 1024);
+    if (ray_vm_resident(m, pg) || ray_vm_resident(m + 2 * pg, pg)) {
+        ray_vm_unmap_file(m, sz);
+        close(fd);
+        ray_release(v);
+        SKIP("the file's pages stay cached here");
+    }
+    ray_col_warm(p);
+    bool head = ray_vm_resident(m, pg), past = ray_vm_resident(m + 2 * pg, pg);
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    bool dropped = !ray_vm_resident(m, pg);
+    ray_vm_unmap_file(m, sz);
+    close(fd);
+    TEST_ASSERT(head, "the header page was not read");
+    TEST_ASSERT(!past, "the warm read past what the open reads");
+    int colds = 0;
+    ray_t* c = ray_col_mmap_splayed_cold(p, NULL, count_cold, &colds);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->len == N);
+    ray_release(c);
+    TEST_ASSERT(!dropped || colds == 1, "the open of a dropped file did not call its hook");
+    ray_release(v);
+    colds = 0;
+    c = ray_col_mmap_splayed_cold(p, NULL, count_cold, &colds);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->len == N);
+    ray_release(c);
+    TEST_ASSERT_EQ_I(colds, 0);                        /* just opened: cached */
+    PASS();
+#else
+    SKIP("Linux only");
+#endif
+}
+
+/* A splayed open whose first columns' headers are cached asks the last
+ * column's too (a scan keeps the first columns' first pages, which hold
+ * data, cached while the other headers leave): that one dropped, the
+ * columns not yet opened are warmed, so the last one's header page alone
+ * is read (ray_col_warm) where its open's page fault would have read a
+ * readahead window around it, and the question asked of it before
+ * (ray_col_file_cold) reads no further either.  Skipped where the pages
+ * cannot be dropped, where the filesystem cannot answer the question
+ * (ray_col_file_cold of the other dropped column says cached), or where
+ * there is no pool to warm over. */
+static test_result_t test_col_warm_last_column(void) {
+#if defined(RAY_OS_LINUX)
+    if (!ray_pool_par_dispatch_ok(ray_pool_get(), 2, 2)) SKIP("no pool to warm over");
+    const char* d = ray_test_tmp(ENCCOL_TMP "/wl");
+    enum { NC = 6, N = 100000 };
+    ray_t* t = ray_table_new(NC);
+    for (int k = 0; k < NC; k++) {
+        ray_t* v = ray_vec_new(RAY_I64, N); v->len = N;
+        for (int64_t i = 0; i < N; i++) ((int64_t*)ray_data(v))[i] = i * (k + 1);
+        char nm[4] = { 'c', (char)('0' + k), 0, 0 };
+        t = ray_table_add_col(t, ray_sym_intern(nm, 2), v);
+        ray_release(v);
+    }
+    TEST_ASSERT_EQ_I(ray_splay_save(t, d, NULL), RAY_OK);   /* generation 0 */
+    ray_release(t);
+    char p[1024], q[1024];
+    snprintf(p, sizeof p, "%s/c%d", d, NC - 1);
+    snprintf(q, sizeof q, "%s/c%d", d, NC - 2);
+    size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    for (int k = 0; k < 2; k++) {      /* the last two dropped: the one before asks the filesystem */
+        int fd = open(k ? q : p, O_RDONLY);
+        TEST_ASSERT_TRUE(fd >= 0);
+        TEST_ASSERT_EQ_I(fsync(fd), 0);
+        (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        close(fd);
+    }
+    size_t sz = 0;
+    uint8_t* m = ray_vm_map_file(p, &sz);
+    TEST_ASSERT_TRUE(m && sz >= 4 * pg);
+    if (ray_vm_resident(m, pg) || ray_vm_resident(m + 2 * pg, pg)) {
+        ray_vm_unmap_file(m, sz);
+        SKIP("the file's pages stay cached here");
+    }
+    if (!ray_col_file_cold(q)) {
+        ray_vm_unmap_file(m, sz);
+        SKIP("the filesystem cannot say what is cached without a read (RWF_NOWAIT)");
+    }
+    ray_t* r = ray_read_splayed(d, NULL);
+    bool head = ray_vm_resident(m, pg), past = ray_vm_resident(m + 2 * pg, pg);
+    ray_vm_unmap_file(m, sz);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_table_ncols(r) == NC);
+    ray_release(r);
+    TEST_ASSERT(head, "the last column's header was not read");
+    TEST_ASSERT(!past, "the last column's open read it cold: it was not warmed");
+    PASS();
+#else
+    SKIP("Linux only");
+#endif
+}
+
 /* A truncated file (a partial copy, a full disk elsewhere) fails whole at
  * open, `corrupt`, naming the file, at any cut: inside the headers, the
  * directory, a chunk or the side data; and leaves nothing mapped. */
@@ -3068,6 +3240,9 @@ const test_entry_t enccol_entries[] = {
     { "enccol/unique_flag",           test_unique_flag,           enccol_setup, enccol_teardown },
     { "enccol/attach_refused",        test_attach_refused,        enccol_setup, enccol_teardown },
     { "enccol/synth_matches_gen0",    test_synth_matches_gen0,    enccol_setup, enccol_teardown },
+    { "enccol/col_warm_any_file",     test_col_warm_any_file,     enccol_setup, enccol_teardown },
+    { "enccol/col_warm_reads_header", test_col_warm_reads_header, enccol_setup, enccol_teardown },
+    { "enccol/col_warm_last_column",  test_col_warm_last_column,  enccol_setup, enccol_teardown },
     { "enccol/table_core",            test_table_core_enccol,     enccol_setup, enccol_teardown },
     { "enccol/table_col_nrows_shapes", test_table_col_nrows_shapes, enccol_setup, enccol_teardown },
     { "enccol/parted_mixed_load",             test_parted_mixed_load,             enccol_setup, enccol_teardown },

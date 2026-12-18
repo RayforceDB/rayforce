@@ -2202,6 +2202,82 @@ static void splay_resolve_orders(ray_t* tbl) {
     }
 }
 
+/* The column files of a table to warm (ray_col_warm): paths [0, n), a
+ * pool task per `per` of them. */
+typedef struct { const char* const* paths; int64_t n, per; } splay_warm_ctx_t;
+
+static void splay_warm_task(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid; (void)end;
+    const splay_warm_ctx_t* c = raw;
+    int64_t a = start * c->per, b = a + c->per < c->n ? a + c->per : c->n;
+    for (int64_t i = a; i < b; i++) ray_col_warm(c->paths[i]);
+}
+
+/* What the opens of columns [from, len) of `schema` (the .d of `dir`)
+ * read, brought into the page cache over the pool's threads before they
+ * run: a file's open waits on a read or two of a cold device, and one
+ * after another the waits add up (tens of milliseconds for a hundred
+ * columns); requested together they overlap.  Only with a pool free to
+ * take tasks; the names are checked by the opens, here only skipped. */
+static void splay_warm_cols(const char* dir, ray_t* schema, int64_t from) {
+    int64_t n = schema->len - from;
+    ray_pool_t* pool = ray_pool_get();   /* asked only now: the first ask starts its threads */
+    if (!ray_pool_par_dispatch_ok(pool, n, 2)) return;
+    size_t dl = strlen(dir), bytes = (size_t)n * sizeof(char*);
+    for (int64_t c = from; c < schema->len; c++) {
+        size_t nl = 0;
+        if (ray_str_vec_get(schema, c, &nl)) bytes += dl + nl + 2;
+    }
+    char** paths = ray_alloc_raw(bytes);
+    if (!paths) return;
+    char* at = (char*)(paths + n);
+    int64_t k = 0;
+    for (int64_t c = from; c < schema->len; c++) {
+        size_t nl = 0;
+        const char* name = ray_str_vec_get(schema, c, &nl);
+        if (!name || !splay_col_name_safe(name, nl)) continue;
+        memcpy(at, dir, dl);
+        at[dl] = '/';
+        memcpy(at + dl + 1, name, nl);
+        at[dl + 1 + nl] = '\0';
+        paths[k++] = at;
+        at += dl + nl + 2;
+    }
+    if (k >= 2) {
+        int64_t tasks = k < (int64_t)RAY_POOL_INIT_TASKS ? k : (int64_t)RAY_POOL_INIT_TASKS;
+        splay_warm_ctx_t ctx = { (const char* const*)paths, k, (k + tasks - 1) / tasks };
+        ray_pool_dispatch_n(pool, splay_warm_task, &ctx, (uint32_t)tasks);
+    }
+    ray_free_raw(paths);
+}
+
+/* A splayed open's warm-up, started by the first column whose open would
+ * wait on the device (ray_col_mmap_splayed_cold), over that column and
+ * the ones after it.  The opens of the first SPLAY_WARM_ASK columns ask
+ * (a mincore each); those all cached, the last column is asked too
+ * (splay_last_cold), as a scan keeps the first columns' first pages, which
+ * hold data, cached while the other headers leave.  That one cached too,
+ * none is warmed. */
+enum { SPLAY_WARM_ASK = 3 };
+typedef struct { const char* dir; ray_t* schema; int64_t col; bool done; } splay_warm_t;
+
+static void splay_warm_rest(void* raw) {
+    splay_warm_t* w = raw;
+    w->done = true;
+    splay_warm_cols(w->dir, w->schema, w->col);
+}
+
+/* Whether the open of the last column of `schema` (the .d of `dir`) would
+ * wait on the device (ray_col_file_cold); a name the opens refuse, no. */
+static bool splay_last_cold(const char* dir, ray_t* schema) {
+    size_t nl = 0;
+    const char* name = ray_str_vec_get(schema, schema->len - 1, &nl);
+    char path[1024];
+    if (!name || !splay_col_name_safe(name, nl)) return false;
+    int pl = snprintf(path, sizeof(path), "%s/%.*s", dir, (int)nl, name);
+    return pl > 0 && (size_t)pl < sizeof(path) && ray_col_file_cold(path);
+}
+
 static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
                                   bool use_mmap, bool col_syms) {
     if (!dir) return ray_error("io", "splayed load: no directory");
@@ -2216,6 +2292,17 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
     int path_len;
 
     int64_t ncols = schema->len;
+    /* the warm-up (splay_warm_rest): Linux only, elsewhere ray_col_warm
+     * reads nothing */
+#if defined(RAY_OS_LINUX)
+    /* none where no warm-up could be dispatched: a pool without workers
+     * (-c 1), or this open inside a parallel region; a pool not started
+     * yet is started by the warm-up that needs it */
+    ray_pool_t* live = ray_pool_live();
+    splay_warm_t warm = { dir, schema, 0, live && !ray_pool_par_dispatch_ok(live, 2, 2) };
+#else
+    splay_warm_t warm = { dir, schema, 0, true };
+#endif
 
     ray_t* tbl = ray_table_new(ncols);
     if (!tbl || RAY_IS_ERR(tbl)) {
@@ -2298,8 +2385,17 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
          * table's symfile (dom); dom == NULL + SYM column is the loud
          * "sym" error from the col loader (spec: never silent
          * resolution against incidental state). */
-        ray_t* col = use_mmap ? ray_col_mmap_splayed_dom(path, udom)
+        warm.col = c;
+        ray_t* col = use_mmap ? ray_col_mmap_splayed_cold(path, udom,
+                                                          warm.done ? NULL : splay_warm_rest, &warm)
                               : ray_col_load_dom(path, udom);
+        if (c + 1 == SPLAY_WARM_ASK && !warm.done) {
+            warm.done = true;
+            if (ncols > SPLAY_WARM_ASK && splay_last_cold(dir, schema)) {
+                warm.col = c + 1;       /* the columns not yet opened */
+                splay_warm_rest(&warm);
+            }
+        }
         if (use_mmap && col && RAY_IS_ERR(col) &&
             strcmp(ray_err_code(col), "nyi") == 0 && ray_err_msg(col) == NULL) {
             /* Contract: the generation-0 mmap refusals that the plain loader
