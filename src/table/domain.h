@@ -299,6 +299,9 @@ void ray_sym_domain_index_remove(const char* path);
 /* Position of `str` in the domain, or -1 if absent.
  * FILE: builds the reverse index on first call (O(|vocabulary|)). */
 int64_t ray_sym_domain_find(ray_sym_domain_t* dom, const char* str, size_t len);
+/* Whether a find costs one probe now: the runtime domain, or a FILE
+ * domain whose reverse index is built (its first find builds it). */
+bool ray_sym_domain_find_ready(ray_sym_domain_t* dom);
 
 /* Positions of n strings in the domain (-1 for an absent one), for a
  * caller that resolves a few literals.  A FILE domain without its reverse
@@ -401,6 +404,13 @@ int64_t ray_sym_domain_runtime_id(ray_sym_domain_t* dom, int64_t pos);
  * on out of memory (`out` then incomplete). */
 bool ray_sym_domain_runtime_ids(ray_sym_domain_t* dom, const void* cells, uint8_t attrs,
                                 int64_t n, int64_t* out, int64_t* bad);
+/* The same for the cells of a few rows (the join's: at most
+ * RAY_SYM_LUT_SMALL of both sides together): never through a LUT not yet
+ * built, and not counted towards building one, so only the strings the
+ * cells name are read and interned, never the vocabulary.  Each cell is
+ * an intern; a memo of 256 recent positions skips some repeats. */
+bool ray_sym_domain_runtime_ids_rows(ray_sym_domain_t* dom, const void* cells, uint8_t attrs,
+                                     int64_t n, int64_t* out);
 
 /* Find-or-append.  RUNTIME: delegates to ray_sym_intern.  FILE:
  * append-only in-memory tail over the mmapped base; an empty domain is

@@ -2756,8 +2756,10 @@ int64_t ray_sym_domain_runtime_id(ray_sym_domain_t* dom, int64_t pos) {
     return id < 0 ? -1 : id;
 }
 
-bool ray_sym_domain_runtime_ids(ray_sym_domain_t* dom, const void* cells, uint8_t attrs,
-                                int64_t n, int64_t* out, int64_t* bad) {
+/* ray_sym_domain_runtime_ids; `lut_ok`: the cells may build the LUT
+ * (ray_sym_domain_runtime_ids_rows: they never do, nor count towards it). */
+static bool dom_runtime_ids(ray_sym_domain_t* dom, const void* cells, uint8_t attrs,
+                            int64_t n, int64_t* out, int64_t* bad, bool lut_ok) {
     if (bad) *bad = -1;
     if (!dom || dom->kind == DOM_RUNTIME) {
         for (int64_t i = 0; i < n; i++) out[i] = ray_read_sym(cells, i, RAY_SYM, attrs);
@@ -2770,7 +2772,8 @@ bool ray_sym_domain_runtime_ids(ray_sym_domain_t* dom, const void* cells, uint8_
     }
     int64_t count = atomic_load_explicit(&dom->count, memory_order_acquire);
     const int64_t* lut = atomic_load_explicit(&dom->runtime_lut, memory_order_acquire);
-    if (!lut && n > 0 && (n >= count / 2 || count <= RAY_SYM_LUT_SMALL || dom_rt_ask(dom, n, count)) &&
+    if (lut_ok && !lut && n > 0 &&
+        (n >= count / 2 || count <= RAY_SYM_LUT_SMALL || dom_rt_ask(dom, n, count)) &&
         !(lut = ray_sym_domain_runtime_lut(dom)))
         return false;
     if (lut) {
@@ -2805,6 +2808,25 @@ bool ray_sym_domain_runtime_ids(ray_sym_domain_t* dom, const void* cells, uint8_
         out[i] = id;
     }
     return true;
+}
+
+bool ray_sym_domain_runtime_ids(ray_sym_domain_t* dom, const void* cells, uint8_t attrs,
+                                int64_t n, int64_t* out, int64_t* bad) {
+    return dom_runtime_ids(dom, cells, attrs, n, out, bad, true);
+}
+
+bool ray_sym_domain_runtime_ids_rows(ray_sym_domain_t* dom, const void* cells, uint8_t attrs,
+                                     int64_t n, int64_t* out) {
+    return dom_runtime_ids(dom, cells, attrs, n, out, NULL, false);
+}
+
+bool ray_sym_domain_find_ready(ray_sym_domain_t* dom) {
+    if (!dom || dom->kind == DOM_RUNTIME) return true;
+    if (dom->kind != DOM_FILE) return false;
+    dom_lock();
+    bool built = dom->buckets != NULL;
+    dom_unlock();
+    return built;
 }
 
 /* (Re)build the reverse index over every published entry.  Called under

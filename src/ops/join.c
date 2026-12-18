@@ -348,7 +348,14 @@ static uint64_t hash_row_keys(ray_t** key_vecs, uint32_t n_keys, int64_t row,
  * more rows than the other side has rows plus the symfile has entries
  * (measured on 2M-row columns: translating the rows beat indexing the
  * vocabulary up to about 1:1).  A repeat of the same join is then a hash
- * lookup per distinct id and no string find. */
+ * lookup per distinct id and no string find.  Where the output does not
+ * depend on the ids (join_align_sym_keys' `any_ids`), a FILE target whose
+ * index a find already built costs its lookups only, and two FILE sides
+ * of JOIN_SYM_RT_ROWS rows together at most that are both small against
+ * their targets' vocabularies (two string columns of one table with
+ * per-column symbol files) are both re-expressed as runtime ids instead:
+ * each cell's string interned, the rows' strings only, so neither symbol
+ * file is read whole. */
 #define JOIN_KEYS_ARRAYS 4
 
 static inline ray_t** join_keys_orig(ray_t** key_vecs, size_t key_slots, int side) {
@@ -380,24 +387,59 @@ static ray_t* join_sym_xlat(ray_t* src, ray_t* dst) {
     return out;
 }
 
+/* Rows of both sides at most, for them to be re-expressed as runtime ids:
+ * the runtime table keeps what is interned for the life of the process,
+ * so a join adds at most this many strings to it, and its interns cost
+ * about what JOIN_SYM_XLAT_ROW lookups each do.  The same bound as
+ * RAY_SYM_LUT_SMALL, below which a dictionary's whole vocabulary is
+ * interned into the runtime table already (ray_sym_domain_runtime_id). */
+#define JOIN_SYM_RT_ROWS RAY_SYM_LUT_SMALL
+
+/* `src`'s cells as runtime ids (W64, the runtime domain): each cell's
+ * string interned, through the domain's LUT only when one is built
+ * (ray_sym_domain_runtime_ids_rows).  The null stays 0. */
+static ray_t* join_sym_runtime(ray_t* src) {
+    int64_t n = src->len;
+    ray_t* out = ray_sym_vec_new(RAY_SYM_W64, n);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    out->len = n;
+    if (!ray_sym_domain_runtime_ids_rows(ray_sym_vec_domain(src), ray_data(src), src->attrs, n,
+                                         (int64_t*)ray_data(out))) {
+        ray_release(out);
+        return ray_error("oom", NULL);
+    }
+    return out;
+}
+
 /* What translating `side` into `target`'s domain costs, in symfile
  * entries indexed: one lookup per row (memoized per distinct id) weighs
  * JOIN_SYM_XLAT_ROW of them, and a FILE target adds its entry count for
- * the reverse index the first find over it builds.  Measured on a 6M-entry
- * compressed symfile against 2M rows of distinct ids: the index 65 ns and
- * 130 B per entry, the lookups 150 ns per row. */
+ * the reverse index the first find over it builds -- unless `any_ids`
+ * and a find has built it already.  Measured on a 6M-entry compressed
+ * symfile against 2M rows of distinct ids: the index 65 ns and 130 B per
+ * entry, the lookups 150 ns per row. */
 #define JOIN_SYM_XLAT_ROW 2
-static int64_t join_sym_xlat_cost(ray_t* side, ray_t* target) {
+static int64_t join_sym_xlat_cost(ray_t* side, ray_t* target, bool any_ids) {
     struct ray_sym_domain_s* td = ray_sym_vec_domain(target);
-    return side->len * JOIN_SYM_XLAT_ROW +
-           (td == ray_sym_runtime_domain() ? 0 : ray_sym_domain_count(td));
+    bool built = td == ray_sym_runtime_domain() || (any_ids && ray_sym_domain_find_ready(td));
+    return side->len * JOIN_SYM_XLAT_ROW + (built ? 0 : ray_sym_domain_count(td));
 }
 
 /* Aligns every cross-domain SYM key pair (see above); on return each pair
  * the hash and compare read shares one domain.  Records the tables' own
  * columns in the orig arrays first, so join_keys_drop can tell a translated
- * copy from a borrowed column.  Returns an error atom on OOM, else NULL. */
-static ray_t* join_align_sym_keys(ray_t** key_vecs, size_t key_slots, uint32_t n_keys) {
+ * copy from a borrowed column.  Returns an error atom on OOM, else NULL.
+ *
+ * `any_ids`: the caller's output does not depend on the id space the keys
+ * are hashed in (a mask or anti-join keeps left rows in their order; the
+ * chained table lists each left row's matches in right row order, whatever
+ * the ids), so the two rules that choose by what a domain holds now -- an
+ * index already built, both sides into the runtime table -- may apply.
+ * The radix path's rows come out partition by partition, by the keys'
+ * hashes: for it the side is chosen as it always was, by row and entry
+ * counts only, and its rows keep their order. */
+static ray_t* join_align_sym_keys(ray_t** key_vecs, size_t key_slots, uint32_t n_keys,
+                                  bool any_ids) {
     ray_t** l = key_vecs;
     ray_t** r = key_vecs + key_slots;
     for (uint32_t k = 0; k < n_keys; k++) {
@@ -409,8 +451,27 @@ static ray_t* join_align_sym_keys(ray_t** key_vecs, size_t key_slots, uint32_t n
         ray_t* rc = r[k];
         if (!lc || !rc || lc->type != RAY_SYM || rc->type != RAY_SYM) continue;
         if (!ray_is_vec(lc) || !ray_is_vec(rc)) continue;
-        if (ray_sym_vec_domain(lc) == ray_sym_vec_domain(rc)) continue;
-        bool xl_left = join_sym_xlat_cost(lc, rc) <= join_sym_xlat_cost(rc, lc);
+        struct ray_sym_domain_s* ld = ray_sym_vec_domain(lc);
+        struct ray_sym_domain_s* rd = ray_sym_vec_domain(rc);
+        if (ld == rd) continue;
+        int64_t cl = join_sym_xlat_cost(lc, rc, any_ids), cr = join_sym_xlat_cost(rc, lc, any_ids);
+        /* neither side runtime and few rows: both rows into the runtime
+         * table, when that is cheaper than either side into the other's
+         * domain.  A row there is one intern (a small memo of recent
+         * positions skips some repeats, not every one), weighed as a
+         * lookup: within JOIN_SYM_RT_ROWS rows the difference is small. */
+        if (any_ids && ld != ray_sym_runtime_domain() && rd != ray_sym_runtime_domain() &&
+            lc->len + rc->len <= JOIN_SYM_RT_ROWS &&
+            (lc->len + rc->len) * JOIN_SYM_XLAT_ROW < (cl < cr ? cl : cr)) {
+            ray_t* xl = join_sym_runtime(lc);
+            if (RAY_IS_ERR(xl)) return xl;
+            ray_t* xr = join_sym_runtime(rc);
+            if (RAY_IS_ERR(xr)) { ray_release(xl); return xr; }
+            l[k] = xl;
+            r[k] = xr;
+            continue;
+        }
+        bool xl_left = cl <= cr;
         ray_t* x = xl_left ? join_sym_xlat(lc, rc) : join_sym_xlat(rc, lc);
         if (RAY_IS_ERR(x)) return x;
         if (xl_left) l[k] = x; else r[k] = x;
@@ -1958,9 +2019,11 @@ static ray_t* exec_join_flat(ray_graph_t* g, ray_op_t* op, ray_t* left_table, ra
     }
 
     /* Cross-domain SYM keys are aligned here, sequentially, BEFORE any
-     * dispatch (see join_align_sym_keys). */
+     * dispatch (see join_align_sym_keys); a right side of at most
+     * RAY_PARALLEL_THRESHOLD rows takes the chained table below. */
     {
-        ray_t* e = join_align_sym_keys(key_vecs, key_slots, n_keys);
+        ray_t* e = join_align_sym_keys(key_vecs, key_slots, n_keys,
+                                       right_rows <= RAY_PARALLEL_THRESHOLD);
         if (e) { join_keys_drop(key_vecs_hdr, key_slots); return e; }
     }
 
@@ -3005,7 +3068,7 @@ static ray_t* exec_antijoin_flat(ray_graph_t* g, ray_op_t* op,
 
     /* Cross-domain SYM keys aligned sequentially, BEFORE the build dispatch. */
     {
-        ray_t* e = join_align_sym_keys(key_vecs, key_slots, n_keys);
+        ray_t* e = join_align_sym_keys(key_vecs, key_slots, n_keys, true);
         if (e) { join_keys_drop(key_vecs_hdr, key_slots); return e; }
     }
 
@@ -3328,7 +3391,7 @@ static ray_t* join_mask_flat(ray_t* left_table, ray_t* right_table,
     int64_t* cand = NULL;
     int64_t n_cand = -1;
 
-    if ((err = join_align_sym_keys(key_vecs, key_slots, n_keys)) != NULL) goto out;
+    if ((err = join_align_sym_keys(key_vecs, key_slots, n_keys, true)) != NULL) goto out;
     bool keys_nullfree = join_keys_nullfree(l_key_vecs, r_key_vecs, n_keys);
     uint8_t keys_kf = join_key_flags(l_key_vecs, r_key_vecs, n_keys, keys_nullfree);
     if (keys_nullfree) ray_join_nullfree_keys++;
