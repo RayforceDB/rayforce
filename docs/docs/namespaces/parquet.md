@@ -203,6 +203,9 @@ For example:
 so a scan of one column (`like`, a grouping that resolves its strings) reads
 that column's strings only; `'shared` writes one `.sym` for every `SYM` column.
 A string that several columns hold is stored once per column under `'column`.
+A join on two such columns matches their strings: when the key rows of both
+sides are at most 4096 together, it can intern those rows' strings into the
+process's runtime symbol table, where they stay for the life of the process.
 Symbol files are written uncompressed under either layout, also with
 `compress: true`. `.db.splayed.get` finds the per-column files by themselves.
 Any other value is a `domain` error, and `.parquet.parted` refuses `'column`
