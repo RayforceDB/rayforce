@@ -2909,6 +2909,8 @@ ray_t* exec_ilike(ray_graph_t* g, ray_op_t* op);
 ray_t* exec_string_unary(ray_graph_t* g, ray_op_t* op);
 ray_t* exec_strlen(ray_graph_t* g, ray_op_t* op);
 void ray_sym_strlen_into(ray_t* input, ray_t* result);   /* string.c */
+/* The same into dst[0, input->len): whether a cell was null. */
+bool ray_sym_strlen_to(ray_t* input, int64_t* dst);   /* string.c */
 ray_t* exec_substr(ray_graph_t* g, ray_op_t* op);
 ray_t* exec_replace(ray_graph_t* g, ray_op_t* op);
 ray_t* exec_concat(ray_graph_t* g, ray_op_t* op);

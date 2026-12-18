@@ -134,11 +134,7 @@ static ray_t* strlen_parted(ray_t* x) {
         ray_t* seg = segs[s];
         if (!seg || RAY_IS_ERR(seg)) continue;
         if (seg->type == RAY_SYM) {
-            ray_t* sl = strlen_vec(seg);
-            if (!sl || RAY_IS_ERR(sl)) { ray_release(out); return sl ? sl : ray_error("oom", NULL); }
-            memcpy(dst + off, ray_data(sl), (size_t)seg->len * sizeof(int64_t));
-            if (sl->attrs & RAY_ATTR_HAS_NULLS) out->attrs |= RAY_ATTR_HAS_NULLS;
-            ray_release(sl);
+            if (ray_sym_strlen_to(seg, dst + off)) out->attrs |= RAY_ATTR_HAS_NULLS;
             off += seg->len;
             continue;
         }

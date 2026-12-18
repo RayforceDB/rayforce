@@ -234,6 +234,16 @@
 ;; a gather and the last rows of the column
 (strlen (at Fp (til 5002))) -- (at Oracle (til 5002))
 (strlen (take Fz -3000)) -- (take Oracle -3000)
+;; grouped by the length, the 70000-byte entry on 14 rows of a compressed
+;; file: its length read from its coded record, no string decoded
+(set Tz (.db.splayed.get "rf_test_strlen_file/z/"))
+(set Ts (table [s] (list (at Words Rows))))
+(set GZ (select {from: Tz by: {b: (strlen s)} c: (count s) asc: b}))
+(set GS (select {from: Ts by: {b: (strlen s)} c: (count s) asc: b}))
+(at GZ 'b) -- (at GS 'b)
+(at GZ 'c) -- (at GS 'c)
+(last (at GZ 'b)) -- 70000
+(last (at GZ 'c)) -- 14
 (.sys.exec "rm -rf rf_test_strlen_file")
 
 ;; ────────────── teardown ──────────────

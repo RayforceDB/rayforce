@@ -238,16 +238,24 @@ static inline const char* ray_sym_domain_raw_str(const ray_sym_domain_raw_t* r,
     *len = l;
     return (const char*)p + 4;
 }
+/* The length of a compressed file's entry `pos` of 65535 bytes or longer
+ * (below r->count): summed over its coded record's symbols, which are
+ * read, not decoded. */
+int64_t ray_sym_domain_raw_len_z(const ray_sym_domain_raw_t* r, int64_t pos);
 /* The length of entry `pos`'s string (-1 where ray_sym_domain_raw_str would
  * give NULL): from its length (2 bytes in the index), without reading the
- * record, unless the string is 65535 bytes or longer (the escape) — then
- * its record header (4 bytes).  For a function of a string's length per
- * symbol (strlen per code), so that a vocabulary's lengths are read and
- * not its strings. */
+ * record, unless the string is 65535 bytes or longer (the escape).  Then a
+ * plain file's record header says (4 bytes), and a compressed file's coded
+ * record is read through, its symbols' lengths summed
+ * (ray_sym_domain_raw_len_z): nothing is decoded, but that record is read
+ * whole, so a caller that asks for one such entry over many rows keeps its
+ * length.  For a function of a string's length per symbol (strlen per
+ * code), so that a vocabulary's lengths are read and not its strings. */
 static inline int64_t ray_sym_domain_raw_len(const ray_sym_domain_raw_t* r, int64_t pos) {
     if (pos < 0 || pos >= r->count || !r->ib) return -1;
     const uint16_t e = r->ib[pos / RAY_SYM_INDEX_STRIDE].len[pos % RAY_SYM_INDEX_STRIDE];
     if (e < 65535) return e;
+    if (r->z) return ray_sym_domain_raw_len_z(r, pos);
     size_t l = 0;
     (void)ray_sym_domain_raw_str(r, pos, &l);
     return (int64_t)l;
