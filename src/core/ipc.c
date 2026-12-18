@@ -3466,13 +3466,22 @@ void ray_ipc_drop(int64_t handle, uint64_t serial)
  * the peer gets evaluated and answered.  Full-duplex, either side of
  * the wire.
  *
- * timeout_ms > 0 bounds the whole round trip, write included (#589).
+ * timeout_ms > 0 bounds the transport side (#589): draining bytes already
+ * queued on the connection, writing the request, and waiting for the
+ * reply.  The writes are cut off at the deadline; the wait is not.  It
+ * does not preempt dispatch: the deadline is looked at only after a pump
+ * turn that found the stream empty, so a frame evaluated meanwhile runs to
+ * its end and the send can return past the deadline (with the reply, if
+ * it arrived meanwhile).  A turn cut at RAY_POLL_RX_TURN is followed by
+ * the next without a look, so a peer that keeps every turn full leaves no
+ * wall-clock bound.
  * On expiry the connection is closed — on.close fires — because a RESP
  * carries no request id: a reply that arrived later would be taken as
  * the answer to the NEXT send on the handle.  A write cut off by the
  * deadline has left a partial frame on the stream, which is unusable for
  * the same reason.  Before closing, the peer is sent the same urgent-data
- * cancel as Ctrl-C, so it stops evaluating a query nobody will read. */
+ * cancel as Ctrl-C, best-effort: a peer that does not check for it keeps
+ * evaluating a query nobody will read. */
 /* The cancel byte for the sync request outstanding on `sel`: '!' on
  * TCP, the request's number on a moved connection.
  *
@@ -3643,7 +3652,10 @@ static ray_t* sync_send_wait(int64_t handle, ray_t* msg, uint8_t extra_flags,
             return ray_error("io", "connection closed");
         /* All that has come is run first, however many turns it takes: what
          * is behind the reply before the send returns, and a reply behind
-         * other messages is found before the deadline is looked at. */
+         * other messages is found before the deadline is looked at.  So
+         * neither the reply, the deadline nor a cancel is looked at while
+         * turns keep being cut at RAY_POLL_RX_TURN: a peer that keeps the
+         * stream that full is not bounded by timeout_ms. */
         if (rc > 0) continue;
         if (cd->sync_ready) {
             ray_t* result = cd->sync_resp;
@@ -3737,6 +3749,10 @@ size_t ray_ipc_handle_threshold(int64_t handle)
     return conn_threshold(sel);
 }
 
+/* Writes with no deadline: the drain and the write below wait for the peer
+ * to take the bytes (deadline -1), as rayforce.h documents.  Only a
+ * connection closing without by_us (anything but ray_ipc_close or poll
+ * shutdown, local failures included) fails at once (deadline 0). */
 ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg)
 {
     bool owned = false;
@@ -3752,8 +3768,10 @@ ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg)
     }
     ray_poll_t* poll;
     ray_selector_t* sel = conn_resolve(&poll, handle);
-    /* In the close hook of a connection that ends over what its peer did (it
-     * went, or let its queue fill), nothing waits for that peer to read:
+    /* In the close hook of a connection closed other than by ray_ipc_close or
+     * poll shutdown (the peer went, its queue filled, or a local failure such
+     * as sync_expire, a refused cancel or a failed write), nothing waits for
+     * that peer to read:
      * what does not go out at once is an error, and nothing may follow a
      * message cut short. */
     bool now = sel && sel->closing && !sel->by_us;
