@@ -1465,7 +1465,12 @@ void      ray_ipc_close(int64_t handle);
  * caller releases it after the call, whatever the answer.  An error given
  * as msg is sent or refused like any value, never answered: free it too.  The synchronous
  * sends answer an owned reply, or an owned error (a closed connection, a
- * timeout, or the server's error, its frames in ray_err_trace). */
+ * timeout, or the server's error, its frames in ray_err_trace).  In the
+ * close hook of a connection this side is closing (ray_ipc_close), and on
+ * any connection of a poll being torn down (ray_poll_destroy,
+ * ray_runtime_destroy), a send without a time limit answers an `io` error,
+ * `connection closing`, with nothing written: a peer that never answered
+ * would hold the close forever.  One with a limit still waits up to it. */
 ray_t*    ray_ipc_send(int64_t handle, ray_t* msg);
 /* As ray_ipc_send, bounded: timeout_ms > 0 caps the whole round trip.
  * On expiry the connection is closed (on.close fires) and an `io` error

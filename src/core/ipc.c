@@ -3578,6 +3578,16 @@ static ray_t* sync_send_wait(int64_t handle, ray_t* msg, uint8_t extra_flags,
         if (owned) ray_release(msg);
         return ray_error("io", "nested sync send on busy handle");
     }
+    if (deadline < 0 && ((sel->closing && sel->by_us) || poll->emptying)) {
+        /* This side is closing the connection (.ipc.close, or the runtime
+         * tearing down, which closes every connection of the poll, those
+         * its close hooks reach before it does too): the peer is still
+         * there, so a send without a time limit could wait forever for a
+         * reply and hold the close up.  It is refused with nothing
+         * written; one with a limit is sent and waits up to it (#3000). */
+        if (owned) ray_release(msg);
+        return ray_error("io", "connection closing");
+    }
 
     /* Build the frame before anything is written: a message that cannot
      * be framed is refused with nothing on the wire and the connection
