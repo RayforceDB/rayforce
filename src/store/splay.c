@@ -2095,9 +2095,10 @@ static void splay_warm_cols(const char* dir, ray_t* schema, int64_t from) {
 /* A splayed open's warm-up, started by the first column whose open would
  * wait on the device (ray_col_mmap_splayed_cold), over that column and
  * the ones after it.  The opens of the first SPLAY_WARM_ASK columns ask
- * (a mincore each, no probe of its own); those all cached, the table's
- * headers, read together at every open, are taken as cached and none is
- * warmed. */
+ * (a mincore each); those all cached, the last column is asked too
+ * (splay_last_cold), as a scan keeps the first columns' first pages, which
+ * hold data, cached while the other headers leave.  That one cached too,
+ * none is warmed. */
 enum { SPLAY_WARM_ASK = 3 };
 typedef struct { const char* dir; ray_t* schema; int64_t col; bool done; } splay_warm_t;
 
@@ -2105,6 +2106,17 @@ static void splay_warm_rest(void* raw) {
     splay_warm_t* w = raw;
     w->done = true;
     splay_warm_cols(w->dir, w->schema, w->col);
+}
+
+/* Whether the open of the last column of `schema` (the .d of `dir`) would
+ * wait on the device (ray_col_file_cold); a name the opens refuse, no. */
+static bool splay_last_cold(const char* dir, ray_t* schema) {
+    size_t nl = 0;
+    const char* name = ray_str_vec_get(schema, schema->len - 1, &nl);
+    char path[1024];
+    if (!name || !splay_col_name_safe(name, nl)) return false;
+    int pl = snprintf(path, sizeof(path), "%s/%.*s", dir, (int)nl, name);
+    return pl > 0 && (size_t)pl < sizeof(path) && ray_col_file_cold(path);
 }
 
 static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
@@ -2238,7 +2250,13 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
         ray_t* col = use_mmap ? ray_col_mmap_splayed_cold(path, udom,
                                                           warm.done ? NULL : splay_warm_rest, &warm)
                               : ray_col_load_dom(path, udom);
-        if (c + 1 >= SPLAY_WARM_ASK) warm.done = true;
+        if (c + 1 == SPLAY_WARM_ASK && !warm.done) {
+            warm.done = true;
+            if (ncols > SPLAY_WARM_ASK && splay_last_cold(dir, schema)) {
+                warm.col = c + 1;       /* the columns not yet opened */
+                splay_warm_rest(&warm);
+            }
+        }
         if (use_mmap && col && RAY_IS_ERR(col) &&
             strcmp(ray_err_code(col), "nyi") == 0 && ray_err_msg(col) == NULL) {
             /* Contract: the generation-0 mmap refusals that the plain loader

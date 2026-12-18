@@ -71,6 +71,7 @@ _Static_assert(COL_DISK_ATTRS_MASK == (uint8_t)(RAY_SYM_W_MASK | RAY_ATTR_SORTED
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>    /* fstatfs: the filesystems it is built in place on */
+#include <sys/uio.h>    /* preadv2: ray_col_file_cold */
 #endif
 
 /* --------------------------------------------------------------------------
@@ -2561,6 +2562,51 @@ ray_t* ray_col_mmap_splayed_dom(const char* path, struct ray_sym_domain_s* dom) 
 ray_t* ray_col_mmap_splayed_cold(const char* path, struct ray_sym_domain_s* dom,
                                  void (*cold)(void*), void* ctx) {
     return col_mmap_impl(path, dom, true, cold, ctx);
+}
+
+#if defined(RAY_OS_LINUX)
+/* Whether `n` bytes at `at` of `fd` are in the page cache: a read that
+ * must not wait on the device (RWF_NOWAIT) fails or comes back short
+ * where a page is not.  -1 with EOPNOTSUPP: the filesystem cannot say. */
+static ssize_t col_nowait(int fd, void* buf, size_t n, uint64_t at) {
+    struct iovec v = { buf, n };
+    return preadv2(fd, &v, 1, (off_t)at, RWF_NOWAIT);
+}
+#endif
+
+/* On Linux asked by reads that must not wait, not by a mapping of its own:
+ * an unmap in a process whose pool threads ran costs a shootdown on each
+ * of their CPUs, more than the question.  Where the filesystem cannot
+ * answer those reads, and elsewhere, by a mapping (col_map_cold). */
+bool ray_col_file_cold(const char* path) {
+    if (!path) return false;
+#if defined(RAY_OS_LINUX)
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    uint8_t h[RAY_ENC_DIR_OFF], b[RAY_ENC_DIR_OFF];
+    ssize_t got = col_nowait(fd, h, sizeof h, 0);   /* in the first page: short only at the end */
+    if (got >= 0 || errno != EOPNOTSUPP) {
+        bool cold = got < 0;
+        struct stat st;
+        if (got == (ssize_t)sizeof h && ray_col_gen_of(h) == 2 && fstat(fd, &st) == 0) {
+            uint64_t size = (uint64_t)st.st_size, dir, side;
+            col_warm_ranges(h, size, &dir, &side);
+            size_t de = sizeof(ray_enc_dirent_t);
+            if (dir >= de) cold = col_nowait(fd, b, de, RAY_ENC_DIR_OFF + dir - de) != (ssize_t)de;
+            size_t sn = size - side < COL_WARM_SIDE ? (size_t)(size - side) : COL_WARM_SIDE;
+            if (!cold && side) cold = col_nowait(fd, b, sn, side) != (ssize_t)sn;
+        }
+        close(fd);
+        return cold;
+    }
+    close(fd);
+#endif
+    size_t size = 0;
+    uint8_t* p = ray_vm_map_file(path, &size);
+    if (!p) return false;
+    bool cold = col_map_cold(p, size);
+    ray_vm_unmap_file(p, size);
+    return cold;
 }
 
 /* What an open of the column file at `path` reads (col_mmap_impl) brought

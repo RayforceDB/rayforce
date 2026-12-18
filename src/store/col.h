@@ -234,6 +234,10 @@ ray_t*    ray_col_mmap_splayed_dom(const char* path, struct ray_sym_domain_s* do
  * splayed open starts its warm-up (ray_col_warm) of the files left. */
 ray_t*    ray_col_mmap_splayed_cold(const char* path, struct ray_sym_domain_s* dom,
                                     void (*cold)(void*), void* ctx);
+/* Whether that open of the file at `path` would call `cold`, asked
+ * without reading from the device; false for a file that cannot be
+ * opened or is empty. */
+bool      ray_col_file_cold(const char* path);
 /* Bring what ray_col_mmap_splayed_dom reads of the file at `path` (its
  * header, a generation-2 file's directory and side table) into the page
  * cache, its reads requested without waiting for them past the header's.
