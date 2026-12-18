@@ -330,17 +330,40 @@ static bool cancel_applies(unsigned w) { return cancel_applies_at(w, false); }
  * deadline is armed or a sync request's client is watched. */
 __attribute__((noinline, cold)) static bool cancel_applies_now(void) {
     unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
-    /* An armed deadline or a watched client and nothing else, the case of
-     * every checkpoint of a sync request: only every QT_SPARSE-th visit
-     * looks further. */
+    /* An armed deadline (and maybe a watched client) and nothing else, the
+     * case of every checkpoint of a limited request: only every
+     * QT_SPARSE-th visit looks further.  A watched client alone comes here
+     * already thinned (EVAL_INTERRUPTED_TICK) or from a sparse checkpoint. */
     bool watch_only = !(w & ~CANCEL_WATCH);
-    if (watch_only && (t_qt_skip++ % QT_SPARSE) != 0) return false;
+    if (watch_only && (w & CANCEL_ARMED) && (t_qt_skip++ % QT_SPARSE) != 0) return false;
     return cancel_applies_at(w, !watch_only);
 }
 
 /* The hot-path read: a plain load on every target, ordering nothing; a
- * checkpoint only needs to see the flag eventually. */
+ * checkpoint only needs to see the flag eventually.  It is blind to a
+ * watched client: this checkpoint is in every eval, a few per operation of
+ * an interpreted loop, and the slow path's call alone cost such a loop 7%.
+ * The client is looked at from the loop and call checkpoints below. */
 #define EVAL_INTERRUPTED() \
+    (RAY_UNLIKELY((atomic_load_explicit(&g_eval_interrupted, memory_order_relaxed) & ~CANCEL_PEER) != 0) && \
+     cancel_applies_now())
+
+/* The checkpoint of an interpreted loop's iteration (while, times, a
+ * backward jump) and of a compiled call: as EVAL_INTERRUPTED, and a watched
+ * client alone takes the slow path at every PEER_TICKS-th visit only, so
+ * it costs a thread-local increment.  The slow path reads the clock and
+ * polls at most every PEER_POLL_NS. */
+#define PEER_TICKS 4096u
+static _Thread_local uint32_t t_peer_tick;
+static inline bool eval_interrupted_tick(void) {
+    unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_relaxed);
+    if (RAY_LIKELY(w == 0)) return false;
+    if (w == CANCEL_PEER && (++t_peer_tick % PEER_TICKS) != 0) return false;
+    return cancel_applies_now();
+}
+#define EVAL_INTERRUPTED_TICK() eval_interrupted_tick()
+/* A checkpoint visited every 64K elements: it sees every bit at each visit. */
+#define EVAL_INTERRUPTED_SPARSE() \
     (RAY_UNLIKELY(atomic_load_explicit(&g_eval_interrupted, memory_order_relaxed) != 0) && \
      cancel_applies_now())
 
@@ -2493,7 +2516,7 @@ static ray_t* minmax_temporal_mix(bool is_min, ray_t* a, ray_t* b) {
     int8_t t = 0;
     bool one = true;
     for (int64_t i = 0; i < n; i++) {
-        if ((i & 0xFFFF) == 0xFFFF && EVAL_INTERRUPTED()) {
+        if ((i & 0xFFFF) == 0xFFFF && EVAL_INTERRUPTED_SPARSE()) {
             ray_release(list);
             return ray_error("cancel", "interrupted");
         }
@@ -4107,7 +4130,7 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
         store_typed_elem(vec, 0, e0);
 
         for (int64_t i = 1; i < len; i++) {
-            if ((i & 0xFFFF) == 0 && EVAL_INTERRUPTED()) { ray_release(vec); ray_release(e0); return ray_error("cancel", "interrupted"); }
+            if ((i & 0xFFFF) == 0 && EVAL_INTERRUPTED_SPARSE()) { ray_release(vec); ray_release(e0); return ray_error("cancel", "interrupted"); }
             int la = 0, ra = 0;
             ray_t* a = left_coll  ? collection_elem(left, i, &la)  : left;
             ray_t* b = right_coll ? collection_elem(right, i, &ra) : right;
@@ -4173,7 +4196,7 @@ boxed_cells:;
     out[0] = e0;  /* first element already computed */
 
     for (int64_t i = 1; i < len; i++) {
-        if ((i & 0xFFFF) == 0 && EVAL_INTERRUPTED()) {
+        if ((i & 0xFFFF) == 0 && EVAL_INTERRUPTED_SPARSE()) {
             result->len = i;                 /* the filled prefix only */
             ray_release(result);
             return ray_error("cancel", "interrupted");
@@ -5789,6 +5812,7 @@ ray_t* ray_do_fn(ray_t** args, int64_t n) {
 ray_t* ray_while_fn(ray_t** args, int64_t n) {
     if (n < 1) return ray_error("domain", "while: expected at least 1 arg (cond), got %lld", (long long)n);
     for (;;) {
+        if (EVAL_INTERRUPTED_TICK()) return ray_error("cancel", "interrupted");
         ray_t* cond = ray_eval(args[0]);
         if (RAY_IS_ERR(cond)) return cond;
         /* Materialize lazy handles before testing truthiness — the
@@ -5912,6 +5936,7 @@ ray_t* ray_times_fn(ray_t** args, int64_t n) {
     ray_release(cnt);
     if (bad) return err;
     for (int64_t r = 0; r < reps; r++) {
+        if (EVAL_INTERRUPTED_TICK()) return ray_error("cancel", "interrupted");
         if (name >= 0) {
             ray_t* idx = make_i64(r);
             if (RAY_IS_ERR(idx)) return idx;
@@ -7796,7 +7821,7 @@ op_jmp: {
     int16_t offset = (int16_t)((code[ip] << 8) | code[ip + 1]);
     ip += 2;
     ip += offset;
-    if (offset < 0 && EVAL_INTERRUPTED()) goto vm_error_cancel;
+    if (offset < 0 && EVAL_INTERRUPTED_TICK()) goto vm_error_cancel;
     DISPATCH();
 }
 
@@ -8232,7 +8257,7 @@ op_callf_n: {
                 ray_release(fn_args[i]);  /* excess args */
 
             /* Check for Ctrl-C interrupt on each compiled call */
-            if (EVAL_INTERRUPTED()) goto vm_error_cancel;
+            if (EVAL_INTERRUPTED_TICK()) goto vm_error_cancel;
 
             /* Switch to callee bytecode */
             code = (uint8_t *)ray_data(LAMBDA_BC(fn_obj));
