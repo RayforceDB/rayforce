@@ -2578,7 +2578,7 @@ static void expr_load_f64(double* dst, const void* data, int8_t col_type,
  *                  b==-1 && a==INT64_MIN → NULL_I64 (overflow guard → 0 → zero-divisor pass marks null)
  *   MIN2/MAX2 i64: null(a) || null(b)  → NULL_I64  (op_propagates_null=true for MIN2/MAX2)
  *   NEG/ABS i64:   null(a)             → NULL_I64
- *                  result==INT64_MIN   → NULL_I64  (overflow, handled by mark_i64_overflow_as_null)
+ *                  (a result of INT64_MIN comes only from an INT64_MIN input: the null)
  *
  * F64 MIN2/MAX2 null truth table (null = NaN, IEEE min/max does NOT propagate NaN):
  *   null(a) || null(b) → NaN (propagate_nulls_binary fires after the loop)
@@ -2894,8 +2894,8 @@ static void expr_exec_binary(uint8_t opcode, uint8_t null_aware, uint8_t u8_mod_
  * null_aware: when true, kernels check for the type-correct null sentinel
  * and propagate it.  For CAST: maps type-specific sentinels across the type
  * boundary (NULL_I32/NULL_I16 → NULL_I64, NULL_I64 → NULL_F64, etc.).
- * For I64 NEG/ABS: null(a) → NULL_I64; non-null overflow still handled by
- * the mark_i64_overflow_as_null post-pass (INT64_MIN result → null). */
+ * For I64 NEG/ABS: null(a) → NULL_I64; a result of INT64_MIN comes only
+ * from an INT64_MIN input, which is the null. */
 static void expr_exec_unary(uint8_t opcode, uint8_t null_aware, int8_t dt, void* dp,
                              int8_t t1, const void* ap, int64_t n) {
     /* A CAST to DATE / TIME / TIMESTAMP (xbar, temporal %) leaves a
@@ -2960,8 +2960,8 @@ static void expr_exec_unary(uint8_t opcode, uint8_t null_aware, int8_t dt, void*
         int64_t* d = (int64_t*)dp;
         if (t1 == RAY_I64) {
             const int64_t* a = (const int64_t*)ap;
-            /* Null-aware NEG/ABS: null(a) → NULL_I64.  Overflow (result==INT64_MIN)
-             * is handled by the mark_i64_overflow_as_null post-pass in expr_eval_full. */
+            /* Null-aware NEG/ABS: null(a) → NULL_I64.  A result of INT64_MIN
+             * comes only from an INT64_MIN input, which is the null. */
             if (null_aware) {
                 #define I64_ISN(x) ((x) == NULL_I64)
                 switch (opcode) {
@@ -4958,11 +4958,11 @@ static inline bool ew_morsel_next(ew_morsel_t* m) {
 /* ---- Null sentinels a block at a time ----
  * The element-wise kernels compute null rows as ordinary values; these
  * passes then put the null on them, as propagate_nulls,
- * fix_null_comparisons and the zero-divisor pass do with one ray_vec_is_null / ray_vec_set_null call per row.  Here
- * each pool task runs them over the rows it has just computed, through
- * typed loops on a per-block byte mask.  The answers are those passes'
- * own: the type's sentinel on every null row, HAS_NULLS when one was
- * written. */
+ * fix_null_comparisons and the zero-divisor pass do with one
+ * ray_vec_is_null / ray_vec_set_null call per row.  Here each pool task
+ * runs them over the rows it has just computed, through typed loops on a
+ * per-block byte mask.  The answers are those passes' own: the type's
+ * sentinel on every null row, HAS_NULLS when one was written. */
 #define EW_NB RAY_MORSEL_ELEMS
 
 /* The vector types whose null is an in-band numeric sentinel. */
