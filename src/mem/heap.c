@@ -2006,9 +2006,15 @@ static inline void direct_cache_unlock(void) {
 
 static size_t direct_cache_budget(void) {
     int64_t wm = ray_heap_mem_budget();
-    size_t b = (wm > 0) ? (size_t)wm / 16 : 0;
-    /* 1/16 of the memory budget is the sole bound (1GB on a 16GB box, ~8GB
-     * on 128GB).  Earlier absolute caps (512MB, then 4GB) each turned
+    size_t b = (wm > 0) ? (size_t)wm / 8 : 0;
+    /* 1/8 of the memory budget is the sole bound (2GB on a 16GB box, 16GB
+     * on 128GB).  A sixteenth was too little once the server's request
+     * boundary hands free pool pages back (ray_heap_gc after a request):
+     * on a 32 GB box a 30-query replay of analytical requests then spent
+     * 199 s of system CPU, 55M page faults, in unmapping and refaulting
+     * its large scratch; an eighth cut that to 160 s and 45M and the
+     * replay's wall by 3%, at 3 GB more resident at its end.  Earlier
+     * absolute caps (512MB, then 4GB) each turned
      * out to exclude exactly the blocks whose kernel re-zeroing cost the
      * most at the next data scale: a 100M-row group query cycles several
      * GB-scale scratch blocks (order map ~800MB, per-partition gather
