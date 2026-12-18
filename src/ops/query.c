@@ -31431,6 +31431,93 @@ static ray_t* grouped_agg_do_empty(ray_t* expr, ray_t* tbl) {
     return r;
 }
 
+/* The member of an earlier output that the walk select_alias_dotted_walk
+ * writes reads, (L E) with L the lambda (fn [my] my.X) as an object: E,
+ * the output's text, when `e` is such a walk.  NULL otherwise. */
+static ray_t* dotted_walk_output(ray_t* e) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2) return NULL;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* lam = es[0];
+    if (!lam || lam->type != RAY_LAMBDA) return NULL;
+    ray_t* ps = LAMBDA_PARAMS(lam);
+    ray_t* body = LAMBDA_BODY(lam);
+    if (!ps || ps->type != RAY_SYM || ps->len != 1 || !body || body->type != RAY_LIST || body->len != 1)
+        return NULL;
+    ray_t* path = ((ray_t**)ray_data(body))[0];
+    const int64_t* segs;
+    if (!path || path->type != -RAY_SYM || (path->attrs & ATTR_QUOTED) ||
+        ray_sym_segs(path->i64, &segs) < 2 ||
+        segs[0] != ray_read_sym(ray_data(ps), 0, RAY_SYM, ps->attrs)) return NULL;
+    return es[1];
+}
+
+/* `e` with each walk (L E) in it written as the output E it walks, which
+ * reads what the walk reads: L reads its parameter only.  *walks is set
+ * when it holds one.  Owned; NULL on oom or past the depth a query nests. */
+static ray_t* dotted_walks_unwrapped(ray_t* e, int depth, bool* walks) {
+    ray_t* out = dotted_walk_output(e);
+    if (out) { *walks = true; e = out; }
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) {
+        if (e) ray_retain(e);
+        return e;
+    }
+    if (depth > QUERY_MAX_NEST) return NULL;
+    ray_t* r = ray_list_new(e->len);
+    if (!r || RAY_IS_ERR(r)) { if (r) ray_error_free(r); return NULL; }
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++) {
+        ray_t* x = es[i] ? dotted_walks_unwrapped(es[i], depth + 1, walks) : NULL;
+        if (!x) { ray_release(r); return NULL; }
+        r = ray_list_append(r, x);   /* within the capacity it was made with */
+        ray_release(x);
+    }
+    return r;
+}
+
+/* A builtin aggregate of one argument that walks a dotted path through an
+ * earlier output, (count my.X) or (first (concat [3] my.X)) beside
+ * my: (dict ['X] (list [1 2])), over no group (#2793).  A group evaluates
+ * the argument as written; one that reads no column gives every group the
+ * same value, so the column has the type of the aggregate of that value,
+ * as (count (at my 'X)) gives it (select_plan_column_free_aggs).  The
+ * argument is evaluated only when, the walks read as their outputs, it
+ * has no effect and holds no aggregate.  NULL (a LIST column) when it has
+ * one, reads a column, raises, or gives no atom a typed column holds.  The
+ * access error when the connection may not call the aggregate. */
+static ray_t* grouped_dotted_agg_empty(ray_t* expr, ray_t* tbl) {
+    if (expr->len != 2) return NULL;
+    ray_t** es = (ray_t**)ray_data(expr);
+    if (!es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) ||
+        ray_env_has_lexical_local(es[0]->i64)) return NULL;
+    bool walks = false;
+    ray_t* text = dotted_walks_unwrapped(es[1], 0, &walks);
+    if (!text) return NULL;
+    bool once = walks && !expr_contains_agg(text) && expr_reads_no_column(text, tbl) &&
+                query_expr_effect_free(text);
+    ray_release(text);
+    if (!once) return NULL;
+    ray_t* fn = ray_env_get(es[0]->i64);
+    if (!fn || fn->type != RAY_UNARY) return NULL;
+    if (ray_fn_refused(fn)) return ray_error("access", "restricted");
+    /* an error is left to the route that raises it as before; out of
+     * memory is the query's */
+    ray_t* src = select_eval_over_table(es[1], tbl);
+    ray_t* v = src && !RAY_IS_ERR(src)
+             ? ray_sig_note(ray_fn_name(fn), ((ray_unary_fn)(uintptr_t)fn->i64)(src)) : src;
+    if (src && !RAY_IS_ERR(src)) ray_release(src);
+    if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+    if (!v) return ray_error("oom", NULL);
+    if (RAY_IS_ERR(v)) {
+        if (strcmp(ray_err_code(v), "oom") == 0) return v;
+        ray_error_free(v);
+        return NULL;
+    }
+    /* the value, not the text: a symbol atom is one, not a name */
+    ray_t* col = ray_is_atom(v) ? atom_broadcast_vec(v, 0) : NULL;
+    ray_release(v);
+    return col;
+}
+
 static ray_t* grouped_nonagg_empty(ray_t* result, ray_t* tbl, ray_t* const* exprs,
                                    const int64_t* names, int64_t n) {
     for (int64_t ni = 0; ni < n; ni++) {
@@ -31443,6 +31530,8 @@ static ray_t* grouped_nonagg_empty(ray_t* result, ray_t* tbl, ray_t* const* expr
             typed = nonagg_eval_per_group_buf(expr, tbl, NULL, NULL, NULL, 0);
         if (!typed && RAY_UNLIKELY(is_agg_expr(expr) && do_in_helper_arg(expr, 0, false)))
             typed = grouped_agg_do_empty(expr, tbl);
+        if (!typed && RAY_UNLIKELY(is_agg_expr(expr)))
+            typed = grouped_dotted_agg_empty(expr, tbl);
         ray_t* empty_list = typed ? typed : match_count_distinct(expr, tbl) ? ray_vec_new(RAY_I64, 0)
             : is_streaming_aggr_unary_call(expr, tbl) ? aggr_unary_per_group_buf(expr, tbl, NULL, NULL, NULL, 0)
             : can_atom_broadcast(expr) ? atom_broadcast_vec(expr, 0) : ray_list_new(0);

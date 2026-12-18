@@ -208,6 +208,12 @@ Only projections see aliases. `where:` and `by:` are evaluated against the
 source table, so `where: (> notional 100000)` raises `schema` — filter on
 the expression itself, or on a nested select.
 
+Without `by:`, arithmetic around a reduction of a vector alias has a
+[known limitation](https://github.com/RayforceDB/rayforce/issues/2793).
+If `a: (first l)` selects `[1 2]` from a list column, `r: (+ (sum a) 1)`
+or `r: (+ (count a) 1)` can spread `a` across two rows. With a `where:`
+that keeps three rows, these expressions can raise `length`.
+
 In a grouped select a later output may build on an earlier aggregate. An
 alias that is one value per group — an aggregate, or an output built on one
 — is read from the group result, so `nn` below is computed from the
@@ -2335,7 +2341,19 @@ the path reads the output's value, its member when the output is a dict
 (`(+ (sum v) my.X)` beside `my: (dict ['X] (list 5))` is each group's sum
 plus 5, as `(at my 'X)` reads it). If `my: (sum v)` supplies a number
 instead, `(count my.X)` raises `domain` with `by:` and `name` without it
-([#2790](https://github.com/RayforceDB/rayforce/issues/2790)).
+([#2790](https://github.com/RayforceDB/rayforce/issues/2790)). Over no
+group (an empty table, or a `where:` that keeps no row), an aggregate of
+such a path, alone or inside its argument as in `(count (concat [3] my.X))`,
+is the empty column of the type each group would give it, as for
+`(count (at my 'X))`: `I64` for `(count my.X)` and `(first my.X)` beside
+`my: (dict ['X] (list [1 2]))`, `F64` for `(first my.X)` over an `F64`
+member. The argument is evaluated once for that type only when it reads no
+column and has no effect; otherwise the column stays an empty LIST, and an
+output with an effect is not run
+([#2793](https://github.com/RayforceDB/rayforce/issues/2793)). Arithmetic
+around the aggregate, as in `(+ 1 (count my.X))`, and an aggregate of two
+arguments such as `(wavg w my.X)` or `(wsum w my.X)` keep the empty LIST
+column, as their `at` spellings do.
 With or without `by:`, an output named like the first segment and written after
 the one reading the path is not computed yet: the path reads the global
 dict, as a plain name does, so `(+ v my.U)` beside a later `my:` is a
