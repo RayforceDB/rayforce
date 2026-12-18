@@ -506,7 +506,7 @@ static bool dirent_at(const ray_enccol_t* e, int64_t c, ray_enc_dirent_t* de) {
 
 ray_t* ray_enccol_chunk_corrupt(const ray_enccol_t* e, int64_t c) {
     ray_enc_dirent_t de; (void)dirent_at(e, c, &de);
-    return ray_error("corrupt", "column %s: chunk %lld at %llu, %llu bytes, overruns the file", EPATH(e->path),
+    return ray_error("corrupt", "column %s: chunk %lld at %llu, %llu bytes, is not 8-aligned or overruns the file", EPATH(e->path),
                      (long long)c, (unsigned long long)de.offset, (unsigned long long)de.bytes);
 }
 
