@@ -249,9 +249,8 @@ static void count_cold(void* ctx) { (*(int*)ctx)++; }
  * is not (the smallest window a read of the first page brings is four
  * pages).  The open that starts a splayed table's warm-up
  * (ray_col_mmap_splayed_cold) calls its hook for a file so dropped, not
- * for one just opened, and again for one (a dictionary-coded column) whose
- * side table alone is dropped.  Skipped where the pages cannot be dropped
- * (a tmpfs keeps them). */
+ * for one just opened.  Skipped where the pages cannot be dropped (a tmpfs
+ * keeps them). */
 static test_result_t test_col_warm_reads_header(void) {
 #if defined(RAY_OS_LINUX)
     const char* p = ray_test_tmp(ENCCOL_TMP "/wr");
@@ -290,35 +289,12 @@ static test_result_t test_col_warm_reads_header(void) {
     TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->len == N);
     ray_release(c);
     TEST_ASSERT(!dropped || colds == 1, "the open of a dropped file did not call its hook");
-
-    for (int64_t i = 0; i < N; i++)     /* five values: coded by a dictionary in the side table */
-        ((int64_t*)ray_data(v))[i] = (int64_t)((uint64_t)(i % 5 + 1) * 0x9E3779B97F4A7C15ull);
-    TEST_ASSERT_EQ_I(ray_col_save_gen(v, p, 2), RAY_OK);
     ray_release(v);
     colds = 0;
     c = ray_col_mmap_splayed_cold(p, NULL, count_cold, &colds);
     TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->len == N);
     ray_release(c);
-    TEST_ASSERT_EQ_I(colds, 0);                        /* just written: cached */
-    fd = open(p, O_RDONLY);
-    TEST_ASSERT_TRUE(fd >= 0);
-    uint64_t side = 0;
-    TEST_ASSERT_EQ_I(pread(fd, &side, 8, RAY_ENC_HDR_OFF + 16), 8);
-    off_t fsz = lseek(fd, 0, SEEK_END);
-    TEST_ASSERT_TRUE(side >= pg && (off_t)side < fsz);   /* past the header's page */
-    off_t sp = (off_t)(side & ~(uint64_t)(pg - 1));
-    TEST_ASSERT_EQ_I(fsync(fd), 0);
-    (void)posix_fadvise(fd, sp, 0, POSIX_FADV_DONTNEED);
-    m = ray_vm_map_file(p, &sz);
-    TEST_ASSERT_NOT_NULL(m);
-    bool kept = ray_vm_resident(m + sp, pg), head2 = ray_vm_resident(m, pg);
-    ray_vm_unmap_file(m, sz);
-    close(fd);
-    TEST_ASSERT(head2, "dropping the side table dropped the header");
-    c = ray_col_mmap_splayed_cold(p, NULL, count_cold, &colds);
-    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->len == N);
-    ray_release(c);
-    TEST_ASSERT(kept || colds == 1, "the open of a file whose side table is dropped did not call its hook");
+    TEST_ASSERT_EQ_I(colds, 0);                        /* just opened: cached */
     PASS();
 #else
     SKIP("Linux only");
@@ -332,7 +308,9 @@ static test_result_t test_col_warm_reads_header(void) {
  * is read (ray_col_warm) where its open's page fault would have read a
  * readahead window around it, and the question asked of it before
  * (ray_col_file_cold) reads no further either.  Skipped where the pages
- * cannot be dropped or there is no pool to warm over. */
+ * cannot be dropped, where the filesystem cannot answer the question
+ * (ray_col_file_cold of the other dropped column says cached), or where
+ * there is no pool to warm over. */
 static test_result_t test_col_warm_last_column(void) {
 #if defined(RAY_OS_LINUX)
     if (!ray_pool_par_dispatch_ok(ray_pool_get(), 2, 2)) SKIP("no pool to warm over");
@@ -348,20 +326,27 @@ static test_result_t test_col_warm_last_column(void) {
     }
     TEST_ASSERT_EQ_I(ray_splay_save(t, d, NULL), RAY_OK);   /* generation 0 */
     ray_release(t);
-    char p[1024];
+    char p[1024], q[1024];
     snprintf(p, sizeof p, "%s/c%d", d, NC - 1);
+    snprintf(q, sizeof q, "%s/c%d", d, NC - 2);
     size_t pg = (size_t)sysconf(_SC_PAGESIZE);
-    int fd = open(p, O_RDONLY);
-    TEST_ASSERT_TRUE(fd >= 0);
-    TEST_ASSERT_EQ_I(fsync(fd), 0);
-    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-    close(fd);
+    for (int k = 0; k < 2; k++) {      /* the last two dropped: the one before asks the filesystem */
+        int fd = open(k ? q : p, O_RDONLY);
+        TEST_ASSERT_TRUE(fd >= 0);
+        TEST_ASSERT_EQ_I(fsync(fd), 0);
+        (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        close(fd);
+    }
     size_t sz = 0;
     uint8_t* m = ray_vm_map_file(p, &sz);
     TEST_ASSERT_TRUE(m && sz >= 4 * pg);
     if (ray_vm_resident(m, pg) || ray_vm_resident(m + 2 * pg, pg)) {
         ray_vm_unmap_file(m, sz);
         SKIP("the file's pages stay cached here");
+    }
+    if (!ray_col_file_cold(q)) {
+        ray_vm_unmap_file(m, sz);
+        SKIP("the filesystem cannot say what is cached without a read (RWF_NOWAIT)");
     }
     ray_t* r = ray_read_splayed(d, NULL);
     bool head = ray_vm_resident(m, pg), past = ray_vm_resident(m + 2 * pg, pg);

@@ -2160,7 +2160,11 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
     /* the warm-up (splay_warm_rest): Linux only, elsewhere ray_col_warm
      * reads nothing */
 #if defined(RAY_OS_LINUX)
-    splay_warm_t warm = { dir, schema, 0, false };
+    /* none where no warm-up could be dispatched: a pool without workers
+     * (-c 1), or this open inside a parallel region; a pool not started
+     * yet is started by the warm-up that needs it */
+    ray_pool_t* live = ray_pool_live();
+    splay_warm_t warm = { dir, schema, 0, live && !ray_pool_par_dispatch_ok(live, 2, 2) };
 #else
     splay_warm_t warm = { dir, schema, 0, true };
 #endif

@@ -1875,6 +1875,7 @@ static ray_err_t col_validate_str_region(ray_t* hdr, const void* ptr,
     return RAY_OK;
 }
 
+#if defined(RAY_OS_LINUX)
 /* What the open of a generation-2 file reads past its header (`h`, the
  * first RAY_ENC_DIR_OFF bytes) in a file of `size` bytes: the chunk
  * directory at RAY_ENC_DIR_OFF, `*dir` bytes (none from a length that
@@ -1891,20 +1892,15 @@ static void col_warm_ranges(const uint8_t* h, uint64_t size, uint64_t* dir, uint
 }
 
 enum { COL_WARM_SIDE = 8 + 24 * 3 };   /* the side table's head an open reads */
+#endif
 
-/* Whether the open of the file mapped at `p` (`size` bytes) would wait on
- * the device: its header page, or for generation 2 the directory's last
- * entry or the side table's head (what ray_col_warm brings in), not in the
- * page cache.  Asked of the mapping (mincore), nothing read. */
-static bool col_map_cold(const uint8_t* p, size_t size) {
-    if (!ray_vm_resident(p, 1)) return true;
-    if (size < RAY_ENC_DIR_OFF || ray_col_gen_of(p) != 2) return false;
-    uint64_t dir, side;
-    col_warm_ranges(p, size, &dir, &side);
-    if (dir >= sizeof(ray_enc_dirent_t) &&
-        !ray_vm_resident(p + RAY_ENC_DIR_OFF + dir - sizeof(ray_enc_dirent_t), sizeof(ray_enc_dirent_t)))
-        return true;
-    return side && !ray_vm_resident(p + side, size - side < COL_WARM_SIDE ? size - side : COL_WARM_SIDE);
+/* Whether the open of the file mapped at `p` would wait on the device for
+ * its header page, asked of the mapping (mincore), nothing read.  The
+ * header alone: a generation-2 file's directory and side table, read at
+ * the same opens, leave the page cache with it, and a question about
+ * each costs a cached open of a narrow table more than it saves. */
+static bool col_map_cold(const uint8_t* p) {
+    return !ray_vm_resident(p, 1);
 }
 
 /* `cold`, when not NULL, is called with `ctx` before the file's first page
@@ -1914,7 +1910,7 @@ static ray_t* col_validate_mapped(const char* path, col_mapped_t* out,
     size_t mapped_size = 0;
     void* ptr = ray_vm_map_file(path, &mapped_size);
     if (!ptr) return ray_error("io", "column \"%s\": cannot map the file: %s", EPATH(path), COL_MAP_REASON);
-    if (cold && col_map_cold(ptr, mapped_size)) cold(ctx);
+    if (cold && col_map_cold(ptr)) cold(ctx);
 
     /* Reject extended-format files early.  STRV / STRL / LIST / TABLE
      * encode their payload and cannot satisfy the raw 32-byte ray_t
@@ -2565,52 +2561,46 @@ ray_t* ray_col_mmap_splayed_cold(const char* path, struct ray_sym_domain_s* dom,
 }
 
 #if defined(RAY_OS_LINUX) && defined(RWF_NOWAIT)
-/* A read of `n` bytes at `at` of `fd` that does not wait on the device
- * (RWF_NOWAIT): it fails, or comes back short, where a page is not in the
- * page cache, and -1 with EOPNOTSUPP where the filesystem cannot tell.
- * Newer kernels (not 5.4) start readahead for the missing page before
- * failing it; the descriptor's POSIX_FADV_RANDOM keeps that to the page
- * asked for, one the warm-up reads in any case. */
-static ssize_t col_nowait(int fd, void* buf, size_t n, uint64_t at) {
-    struct iovec v = { buf, n };
-    return preadv2(fd, &v, 1, (off_t)at, RWF_NOWAIT);
-}
+/* Set by the first file whose filesystem cannot answer RWF_NOWAIT
+ * (EOPNOTSUPP: an overlayfs, a tmpfs): after it, no file is asked. */
+static atomic_bool g_col_nowait_off;
 #endif
 
 /* On Linux asked by reads that do not wait, not by a mapping of its own:
  * an unmap in a process whose pool threads ran costs a shootdown on each
  * of their CPUs, more than the question.  Where the filesystem cannot
- * answer those reads, and elsewhere, by a mapping (col_map_cold). */
+ * answer those reads, not asked at all from then on (false): the mapping
+ * a file would need instead costs every open more than the warm-up it
+ * might start saves.  Built without RWF_NOWAIT, and elsewhere, by a
+ * mapping (col_map_cold). */
 bool ray_col_file_cold(const char* path) {
     if (!path) return false;
 #if defined(RAY_OS_LINUX) && defined(RWF_NOWAIT)
+    if (atomic_load_explicit(&g_col_nowait_off, memory_order_relaxed)) return false;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     (void)posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
-    uint8_t h[RAY_ENC_DIR_OFF], b[RAY_ENC_DIR_OFF];
-    ssize_t got = col_nowait(fd, h, sizeof h, 0);   /* in the first page: short only at the end */
-    if (got >= 0 || errno != EOPNOTSUPP) {
-        bool cold = got < 0;
-        struct stat st;
-        if (got == (ssize_t)sizeof h && ray_col_gen_of(h) == 2 && fstat(fd, &st) == 0) {
-            uint64_t size = (uint64_t)st.st_size, dir, side;
-            col_warm_ranges(h, size, &dir, &side);
-            size_t de = sizeof(ray_enc_dirent_t);
-            if (dir >= de) cold = col_nowait(fd, b, de, RAY_ENC_DIR_OFF + dir - de) != (ssize_t)de;
-            size_t sn = size - side < COL_WARM_SIDE ? (size_t)(size - side) : COL_WARM_SIDE;
-            if (!cold && side) cold = col_nowait(fd, b, sn, side) != (ssize_t)sn;
-        }
-        close(fd);
-        return cold;
+    /* A read that does not wait on the device (RWF_NOWAIT) fails where the
+     * page is not in the page cache.  Newer kernels (not 5.4) start
+     * readahead for it first; POSIX_FADV_RANDOM keeps that to this one
+     * page, which the warm-up reads in any case. */
+    uint8_t h[RAY_ENC_DIR_OFF];
+    struct iovec v = { h, sizeof h };
+    bool cold = preadv2(fd, &v, 1, 0, RWF_NOWAIT) < 0;   /* in the first page: short only at the end */
+    if (cold && errno == EOPNOTSUPP) {
+        atomic_store_explicit(&g_col_nowait_off, true, memory_order_relaxed);
+        cold = false;
     }
     close(fd);
-#endif
+    return cold;
+#else
     size_t size = 0;
     uint8_t* p = ray_vm_map_file(path, &size);
     if (!p) return false;
-    bool cold = col_map_cold(p, size);
+    bool cold = col_map_cold(p);
     ray_vm_unmap_file(p, size);
     return cold;
+#endif
 }
 
 /* What an open of the column file at `path` reads (col_mmap_impl) brought

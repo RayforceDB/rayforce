@@ -229,15 +229,16 @@ ray_err_t ray_col_save_sym_encoded(ray_t* vec, const char* path,
 ray_t*    ray_col_load_dom(const char* path, struct ray_sym_domain_s* dom);
 ray_t*    ray_col_mmap_splayed_dom(const char* path, struct ray_sym_domain_s* dom);
 /* As ray_col_mmap_splayed_dom, and `cold(ctx)` called before the open
- * reads what is not in the page cache (the header page, a generation-2
- * file's directory end or side table), asked of the mapping: where a
- * splayed open starts its warm-up (ray_col_warm) of the files left. */
+ * reads its header page when that page is not in the page cache, asked of
+ * the mapping: where a splayed open starts its warm-up (ray_col_warm) of
+ * the files left. */
 ray_t*    ray_col_mmap_splayed_cold(const char* path, struct ray_sym_domain_s* dom,
                                     void (*cold)(void*), void* ctx);
 /* Whether that open of the file at `path` would call `cold`, asked with
  * reads that do not wait on the device (a newer kernel may still read the
  * one page asked about); false for a file that cannot be opened or is
- * empty. */
+ * empty, and on Linux, once a filesystem could not answer such a read,
+ * for every file after it. */
 bool      ray_col_file_cold(const char* path);
 /* Bring what ray_col_mmap_splayed_dom reads of the file at `path` (its
  * header, a generation-2 file's directory and side table) into the page
