@@ -2176,6 +2176,31 @@ int64_t ray_string_sym_map_runs(void);
  * the result): (.sys.mem)'s sym-map-row-runs and sym-map-same-runs. */
 int64_t ray_string_sym_map_row_runs(void);
 int64_t ray_string_sym_map_same_runs(void);
+/* A BOOL or I64 value of one SYM column's string evaluated once per code
+ * the rows use (ops/string.c): the plan hook (NULL: not such a value, its
+ * operators run), the same check with nothing run, and an if chain's
+ * conditions over the used codes of select_if_coded (1 served, 0 not, -1
+ * cancelled).  Runs that served and their rounds of codes: (.sys.mem)'s
+ * str-code-runs and str-code-rounds. */
+ray_t*  ray_str_code_exec(ray_graph_t* g, ray_op_t* op);
+bool    ray_str_code_ok(ray_graph_t* g, ray_op_t* op);
+int     ray_str_code_chain(ray_graph_t* g, ray_op_t* const* conds, int k, int64_t col_sym, ray_t* col,
+                           int64_t dn, const uint64_t* bits, const uint32_t* prefix, int64_t used,
+                           const uint8_t* map, uint8_t* out);
+int64_t ray_string_str_code_runs(void);
+int64_t ray_string_str_code_rounds(void);
+/* The opcodes a value of ray_str_code_exec can have at its root. */
+static inline bool ray_str_code_root(uint16_t opc) {
+    switch (opc) {
+    case OP_LIKE: case OP_STRLEN: case OP_STR_FIND: case OP_ISNULL: case OP_NOT:
+    case OP_AND: case OP_OR: case OP_EQ: case OP_NE: case OP_LT: case OP_LE:
+    case OP_GT: case OP_GE: case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
+    case OP_IDIV: case OP_MIN2: case OP_MAX2: case OP_IF:
+        return true;
+    default:
+        return false;
+    }
+}
 /* Serial grouping invocations that used exact boxed-I64 hashing. */
 int64_t ray_group_boxed_i64_runs(void);
 /* Monotonic count of exec_group_per_partition runs that returned their

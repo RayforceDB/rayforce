@@ -1660,6 +1660,10 @@ ray_t* ray_memstat_fn(ray_t** args, int64_t n) {
         { "sym-map-runs",        12, ray_string_sym_map_runs() },
         { "sym-map-row-runs",    16, ray_string_sym_map_row_runs() },
         { "sym-map-same-runs",   17, ray_string_sym_map_same_runs() },
+        /* the per-code evaluations of a string value of one SYM column and
+         * their rounds of codes (ops/string.c) */
+        { "str-code-runs",       13, ray_string_str_code_runs() },
+        { "str-code-rounds",     15, ray_string_str_code_rounds() },
         /* the global symbol table: entries and the bytes of their strings,
          * so a test can assert that a query leaves it where it found it */
         { "sym-count",        9, (int64_t)ray_sym_count()       },
