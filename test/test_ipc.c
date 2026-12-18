@@ -419,7 +419,11 @@ static test_result_t test_ipc_listen_ipv6_overlap(void) {
  * request builds and drops twelve 8 MB vectors (pool blocks); four tiny
  * requests later the process holds them still, four requests that each
  * take a 1.6 MB vector later it holds at least 64 MB less anonymous
- * memory. */
+ * memory.  The server keeps its heap after it has replied, so each reading
+ * follows one more ping: served in turn, it finds the request before done.
+ * The same big request runs first, once: its boundary takes what an
+ * earlier test left due (a spill's relief would hand back its blocks), and
+ * the measured one reuses its blocks. */
 #if defined(__linux__)
 static int64_t ipc_rss_anon_kb(void) {
     FILE* f = fopen("/proc/self/status", "r");
@@ -446,11 +450,17 @@ static test_result_t test_ipc_request_ages_free(void) {
     RAY_TEST_SERVER_START(srv);
     int64_t h = ray_ipc_connect("127.0.0.1", srv.port, NULL, NULL, 0);
     TEST_ASSERT(h >= 0, "h >= 0");
-    TEST_ASSERT_TRUE(ipc_send_ok(h, "(do (set big (map (fn [i] (+ i (til 1000000))) (til 12))) (set big 0) 0)"));
+    const char* big = "(do (set big (map (fn [i] (+ i (til 1000000))) (til 12))) (set big 0) 0)";
+    TEST_ASSERT_TRUE(ipc_send_ok(h, big));
+    TEST_ASSERT_TRUE(ipc_send_ok(h, "(+ 1 2)"));
+    TEST_ASSERT_TRUE(ipc_send_ok(h, big));
+    TEST_ASSERT_TRUE(ipc_send_ok(h, "(+ 1 2)"));
     int64_t before = ipc_rss_anon_kb();
     for (int i = 0; i < 4; i++) TEST_ASSERT_TRUE(ipc_send_ok(h, "(+ 1 2)"));
+    TEST_ASSERT_TRUE(ipc_send_ok(h, "(+ 1 2)"));
     int64_t pinged = ipc_rss_anon_kb();
     for (int i = 0; i < 4; i++) TEST_ASSERT_TRUE(ipc_send_ok(h, "(count (til 200000))"));
+    TEST_ASSERT_TRUE(ipc_send_ok(h, "(+ 1 2)"));
     int64_t after = ipc_rss_anon_kb();
     TEST_ASSERT_TRUE(before > 0 && pinged > 0 && after > 0);
     TEST_ASSERT_FMT(before - pinged < 16 * 1024, "pings released: anon %lld kB -> %lld kB",

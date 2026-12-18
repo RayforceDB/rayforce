@@ -3722,6 +3722,12 @@ static void relieve_env_end(relieve_env_t* e, ray_heap_t* h1, ray_heap_t* h2) {
     ray_heap_set_tl(e->base);
     relieve_cgroup_ok(e);
     relieve_cgroup_clean(e);
+    /* One boundary under the unbounded watermark, as relieve_env_begin
+     * starts: a spill of this test's is otherwise left for the next
+     * boundary anywhere in the process -- a later test's served request --
+     * which reads it as its own and relieves (ray_heap_relieve). */
+    ray_heap_set_anon_watermark(INT64_C(1) << 40);
+    ray_heap_relieve();
     ray_heap_set_anon_watermark(e->wm);
     __RUNTIME = e->rt;
 }
