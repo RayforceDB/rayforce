@@ -3955,6 +3955,9 @@ static test_result_t test_domain_import_dict(void) {
  * interning and flushed durably, leave the process's open descriptors as
  * they were, and every file reopens with its strings. */
 static int imp_open_fds(void) {
+    /* the write-behind thread closes the descriptors earlier writers
+     * handed it: waited for, so none of theirs is counted here */
+    (void)ray_file_writeback_errors();
     int n = 0;
     for (int fd = 0; fd < 4096; fd++) if (fcntl(fd, F_GETFD) != -1) n++;
     return n;
