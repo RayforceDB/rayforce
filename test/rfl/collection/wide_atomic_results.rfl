@@ -39,7 +39,7 @@
 ;; a long vector fills over the pool, each cell as the cell-wise if
 (set fw (if (== 0 (% (til 300000) 7)) 0Nl (til 300000)))
 (fill 5 fw) -- (if (nil? fw) 5 fw)
-(fill 5 (as 'I32 fw)) -- (as 'I32 (if (nil? fw) 5 fw))
+(fill (as 'I32 5) (as 'I32 fw)) -- (as 'I32 (if (nil? fw) 5 fw))
 (fill 2.5 (as 'F64 fw)) -- (if (nil? fw) 2.5 (as 'F64 fw))
 (sum (nil? (fill 5 fw))) -- 0
 ;; a null replacement, an empty vector, no nulls at all

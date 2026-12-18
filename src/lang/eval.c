@@ -2345,6 +2345,7 @@ static bool fastmap_run(ray_pool_fn fn, void* ctx, int64_t n) {
     ray_pool_t* pool = ray_pool_get();
     if (pool && n >= RAY_PARALLEL_THRESHOLD) {
         ray_pool_dispatch(pool, fn, ctx, n);
+        ray_profile_tick("eval: fill / min / max over the pool");
         return !(ray_interrupted() || atomic_load_explicit(&pool->cancelled, memory_order_relaxed));
     }
     fn(ctx, 0, 0, n);

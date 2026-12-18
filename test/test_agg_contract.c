@@ -6671,7 +6671,8 @@ static test_result_t test_cd_group_map_parted_value(void) {
  * workers.  The operands are expressions over the columns, which the
  * per-group slices count (a plain column with one dominant group goes to
  * the bounded kernel): wide values with nulls and a 0, values of seven
- * codes, and the wide ones as F64.  Each count equals the distinct (k,
+ * codes, and the wide ones as F64 with a -0.0 beside the 0.0 (one value,
+ * as the dedup's key folds them).  Each count equals the distinct (k,
  * value) rows counted per k, and took the large-group route once. */
 static test_result_t test_cd_large_group_pool(void) {
     int64_t cores = ray_pool_get() ? (int64_t)ray_pool_total_workers(ray_pool_get()) : 1;
@@ -6680,7 +6681,7 @@ static test_result_t test_cd_large_group_pool(void) {
     ray_t* r = pool_ok ? ray_eval_str("(do (set i (til 1500000)) "
                                       "(set TB (table [k v w f] (list (if (< i 1000000) 0 (+ 1 (% i 5000))) "
                                       "  (if (== (% i 89) 0) 0N (% (* i 7919) 600011)) (% i 7) "
-                                      "  (as 'F64 (if (== (% i 89) 0) 0N (% (* i 7919) 600011)))))) (set i 0) 0)") : NULL;
+                                      "  (if (== (% i 1013) 0) -0.0 (as 'F64 (if (== (% i 89) 0) 0N (% (* i 7919) 600011))))))) (set i 0) 0)") : NULL;
     bool setup_ok = r && !RAY_IS_ERR(r);
     if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
     static const char* cols[] = { "(+ v 1)", "(* w 3)", "(* f 2.0)" };
@@ -6713,6 +6714,50 @@ static test_result_t test_cd_large_group_pool(void) {
         TEST_ASSERT_FMT(big[c] == 1, "%s: %d large-group counts", cols[c], big[c]);
         TEST_ASSERT_FMT(eq[c], "%s: counts", cols[c]);
     }
+    PASS();
+}
+
+/* Cell-by-cell maps of long vectors run over the pool: fill (I64 and I32),
+ * min against an atom, and a unary kernel of the query engine (the floor in
+ * a derived group key over a text length, which exec_elementwise_unary
+ * evaluates as an unfused node).  Over 300 000
+ * rows with nulls each equals its cell-wise form, and each took the pool:
+ * the evaluator's maps once a call, the floor at least once. */
+static bool pool_vec_same(ray_t* a, ray_t* b) {
+    if (!a || !b || RAY_IS_ERR(a) || RAY_IS_ERR(b) || a->type != b->type || a->len != b->len) return false;
+    size_t esz = ray_sym_elem_size(a->type, a->attrs);
+    return esz && memcmp(ray_data(a), ray_data(b), (size_t)a->len * esz) == 0;
+}
+
+static test_result_t test_pool_elementwise_routes(void) {
+    ray_t* r = ray_eval_str("(do (set fw (if (== 0 (% (til 300000) 7)) 0Nl (til 300000))) "
+                            "(set FT (table [f s] (list (if (== 0 (% (til 300000) 9)) 0Nf (- (* 0.37 (til 300000)) 50000.0)) (as 'STR (til 300000))))) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
+    static const struct { const char* got; const char* want; const char* tick; } cs[] = {
+        { "(fill 5 fw)", "(if (nil? fw) 5 fw)", "eval: fill / min / max over the pool" },
+        { "(fill (as 'I32 5) (as 'I32 fw))", "(as 'I32 (if (nil? fw) 5 fw))", "eval: fill / min / max over the pool" },
+        { "(min fw 5)", "(if (nil? fw) 0Nl (if (< fw 5) fw 5))", "eval: fill / min / max over the pool" },
+        { "(at (xasc (select {from: FT by: {b: (* (floor (/ (strlen s) 2.0)) 2)} c: (count f)}) 'b) 'c)",
+          "(at (xasc (select {from: (table [b f] (list (* (floor (/ (strlen (at FT 's)) 2.0)) 2) (at FT 'f))) by: b c: (count f)}) 'b) 'c)",
+          "expr: unary kernels over the pool" },
+    };
+    for (size_t i = 0; i < sizeof(cs) / sizeof(cs[0]); i++) {
+        /* the operands first, so only the call under test is timed */
+        ray_t* want = ray_eval_str(cs[i].want);
+        g_ray_profile.active = true;
+        g_ray_profile.n = 0;
+        ray_t* got = ray_eval_str(cs[i].got);
+        int ticks = cdb_ticks(cs[i].tick);
+        g_ray_profile.active = false;
+        g_ray_profile.n = 0;
+        bool same = pool_vec_same(got, want);
+        if (got && RAY_IS_ERR(got)) ray_error_free(got); else if (got) ray_release(got);
+        if (want && RAY_IS_ERR(want)) ray_error_free(want); else if (want) ray_release(want);
+        TEST_ASSERT_FMT(same, "%s: values", cs[i].got);
+        TEST_ASSERT_FMT(i == 3 ? ticks >= 1 : ticks == 1, "%s: %d pooled maps", cs[i].got, ticks);
+    }
+    r = ray_eval_str("(do (set fw 0) (set FT 0) 0)");
+    if (r && !RAY_IS_ERR(r)) ray_release(r);
     PASS();
 }
 
@@ -8705,6 +8750,7 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/cd_group_map_lone_chunks", test_cd_group_map_lone_chunks, contract_setup, contract_teardown },
     { "agg_contract/cd_group_map_parted_value", test_cd_group_map_parted_value, contract_setup, contract_teardown },
     { "agg_contract/cd_large_group_pool", test_cd_large_group_pool, contract_setup, contract_teardown },
+    { "agg_contract/pool_elementwise_routes", test_pool_elementwise_routes, contract_setup, contract_teardown },
     { "agg_contract/empty_inference_errors", test_empty_inference_errors, contract_setup, contract_teardown },
     { "agg_contract/empty_group_restricted_probe", test_empty_group_restricted_probe, contract_setup, contract_teardown },
     { "agg_contract/nth_bounds", test_nth_bounds, contract_setup, contract_teardown },

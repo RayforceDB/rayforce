@@ -5554,6 +5554,7 @@ ray_t* exec_elementwise_unary(ray_graph_t* g, ray_op_t* op, ray_t* input) {
             ray_pool_t* upool = ray_pool_get();
             if (upool) {
                 ray_pool_dispatch(upool, ew_unary_fn, &uc, len);
+                ray_profile_tick("expr: unary kernels over the pool");
                 /* a cancel skips tasks: their cells are unwritten */
                 if (pool_cancelled(upool)) { ray_release(result); return ray_error("cancel", NULL); }
             } else {
