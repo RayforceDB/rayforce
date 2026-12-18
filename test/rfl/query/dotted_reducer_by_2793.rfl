@@ -107,8 +107,9 @@ n2793 -- 0
 (set mk2793 0)
 (set n2793 0)
 (set f2793 0)
-;; An alias reduced beside another reduction is the same inline and named,
-;; whatever globals of the alias names hold (#2848 review).
+;; Without by:, an alias reduced beside another reduction is the same
+;; inline and named, whatever globals of the alias names hold (asked in the
+;; #2848 review; not part of the grouped fix above).
 (set t (table [v k] (list [1 2 3 4 5] [10 20 15 20 25])))
 (set W [100 200])
 (set s 7)
@@ -122,3 +123,6 @@ n2793 -- 0
 (type (at (select {W: (* v 2) s: (sum W) r: (+ s (sum k)) from: t where: (> v 100)}) 'r)) -- 'I64
 (set W 0)
 (set s 0)
+(set t 0)
+(set u 0)
+(set my 0)
