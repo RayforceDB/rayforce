@@ -208,6 +208,12 @@ void ray_sym_domain_raw_unpin(ray_sym_domain_t* dom);
  * when it is cold.  Always false where residency cannot be asked.
  * RAY_SYM_COLD=1 / 0 (tests) answers cold / resident for every dictionary. */
 bool ray_sym_domain_raw_cold(const ray_sym_domain_raw_t* r);
+/* The same for the entries a SYM vector's rows name (the rows rows[0..nrows)
+ * of it, or its first nrows when rows is NULL): 64 rows spread over them,
+ * the page of each one's index block.  For one column of a file whose other
+ * columns' entries are cold, the column's own residency. */
+bool ray_sym_domain_raw_cold_rows(const ray_sym_domain_raw_t* r, const ray_t* v,
+                                  const int64_t* rows, int64_t nrows);
 /* A reader about to read the entries `n` rows name in a pinned FILE
  * dictionary: from RAY_SYM_WANT_MIN rows, and an eighth as many rows as
  * the dictionary has entries, a file mostly not in the page cache
@@ -216,6 +222,30 @@ bool ray_sym_domain_raw_cold(const ray_sym_domain_raw_t* r);
  * Where residency cannot be asked the read is taken. */
 #define RAY_SYM_WANT_MIN 65536
 void ray_sym_domain_raw_want(const ray_sym_domain_raw_t* r, int64_t n);
+/* A reader about to read the entries it names in a pinned FILE dictionary,
+ * which it knows: when they are mostly not in the page cache, the pages
+ * holding them are read now, in
+ * parallel, joined into large requests (domain.c, "reading the named
+ * entries"), and no others -- or the whole file, when they are most of it
+ * and its whole read is due (ray_sym_domain_preload_arm).  Named by a bit
+ * a position or a byte a position equal to `val` (n positions of the
+ * caller's buffer; past r->count, or past n, nothing is named), or as
+ * the codes of a SYM vector over the domain (from RAY_SYM_WANT_MIN cells,
+ * when ray_sym_domain_raw_cold_rows finds them cold; marked by the pool
+ * first).  Nothing is read when 64 of the named entries, spread over them,
+ * are mostly resident, nor when they would take more than half the memory
+ * the heap leaves.  RAY_SYM_PRELOAD=0 never reads them, =1 whatever the
+ * memory left; RAY_SYM_TRACE prints what was read. */
+void ray_sym_domain_raw_want_marked(const ray_sym_domain_raw_t* r, const uint64_t* bits, int64_t n);
+void ray_sym_domain_raw_want_lut(const ray_sym_domain_raw_t* r, const uint8_t* lut, uint8_t val,
+                                 int64_t n);
+void ray_sym_domain_raw_want_vec(const ray_sym_domain_raw_t* r, const ray_t* v);
+/* Where residency cannot be asked (off Linux) the readers above take the
+ * broad reader's whole read instead (ray_sym_domain_raw_want over the
+ * rows, or the entries named); this is that read for a reader that asked
+ * ray_sym_domain_raw_cold_rows and was answered "not cold" there.  Nothing
+ * on Linux. */
+void ray_sym_domain_raw_want_blind(const ray_sym_domain_raw_t* r, int64_t n);
 const char* ray_sym_domain_raw_str_z(const ray_sym_domain_raw_t* r, int64_t pos, size_t* len);
 /* Entry `pos` (below r->count) of a compressed file decoded into `out`, which
  * holds its length (ray_sym_domain_raw_len) and 8 bytes more: a caller that
@@ -465,7 +495,8 @@ enum {
     RAY_SYM_DOMAIN_EV_COUNT     = 3,   /* the header count of an append was just written */
     RAY_SYM_DOMAIN_EV_SYNC_DIR  = 4,   /* the symfile's directory is about to be synced */
     RAY_SYM_DOMAIN_EV_HEADER    = 5,   /* a symfile's header count was just read, before it is mapped */
-    RAY_SYM_DOMAIN_EV_PRELOAD   = 6    /* a symfile is about to be read whole (ray_sym_domain_preload_arm) */
+    RAY_SYM_DOMAIN_EV_PRELOAD   = 6,   /* a symfile is about to be read whole (ray_sym_domain_preload_arm) */
+    RAY_SYM_DOMAIN_EV_NAMED     = 7    /* the pages of entries a reader named are about to be read (ray_sym_domain_raw_want_marked) */
 };
 void ray_sym_domain_test_hook(void (*fn)(int event, const char* path));
 /* Test hook: domains detached from the cache because their file was

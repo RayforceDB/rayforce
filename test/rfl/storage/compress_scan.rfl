@@ -47,7 +47,7 @@
 (at (.idx.info A 'f) 'materialized) -- false
 (.sys.exec "rm -rf /tmp/rf_test_cscan") -- 0
 ;; A computed key or a count distinct over a compressed column whose whole
-;; decode would not stay cached (past a quarter of the anon watermark, as
+;; decode would not stay cached (past an eighth of the anon watermark, as
 ;; every 4- and 8-byte column here is under -m 2M) reads it by range: in a
 ;; child run under that watermark the by-dict minute key, the computed key
 ;; beside a distinct output, the global count distinct and the grouped ones

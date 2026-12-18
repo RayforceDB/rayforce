@@ -2543,7 +2543,7 @@ static test_result_t test_cache_trim_at_boundary(void) {
     TEST_ASSERT_EQ_PTR(ray_enccol_decoded_peek(a), ma2);
 
     /* a budget both fit keeps both; one that fits one keeps the later one */
-    int64_t roomy = 4 * (2 * one + 4096), tight = 4 * (one + 4096);
+    int64_t roomy = 8 * (2 * one + 4096), tight = 8 * (one + 4096);   /* an eighth kept */
     trim_with(roomy);                               /* A: this statement */
     ray_t* mb = ray_enccol_materialize(b);          /* B: the next one */
     TEST_ASSERT_TRUE(trim_same(mb, sb));
@@ -2597,12 +2597,12 @@ static test_result_t cache_trim_str_pool_body(ray_t* v, ray_t* c, int64_t n) {
     TEST_ASSERT_FALSE(ray_enccol_decode_kept(c));
     ray_enccol_test_kept_limit(0);
     /* a budget the slots fit but not the pool drops the decode */
-    trim_with(4 * (slots + 4096));
+    trim_with(8 * (slots + 4096));
     TEST_ASSERT_NULL(ray_enccol_decoded_peek(c));
     TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), 0);
     ray_t* m2 = ray_enccol_materialize(c);           /* decodes again, kept by a budget both fit */
     TEST_ASSERT_TRUE(m2 && !RAY_IS_ERR(m2) && m2->len == n);
-    trim_with(4 * (slots + pool + 4096));
+    trim_with(8 * (slots + pool + 4096));
     TEST_ASSERT_EQ_PTR(ray_enccol_decoded_peek(c), m2);
     TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), slots + pool);
     PASS();
@@ -2654,7 +2654,7 @@ static test_result_t cache_trim_parted_body(ray_t* t, ray_t* copy, int64_t n) {
     memcpy(ray_data(copy), ray_data(segs[0]), (size_t)n * 8);
 
     /* a budget one segment fits: the parted decode goes, then one segment */
-    trim_with(4 * (seg + 4096));
+    trim_with(8 * (seg + 4096));
     TEST_ASSERT_NULL(ray_enccol_decoded_peek(enc));
     TEST_ASSERT_TRUE((ray_enccol_decoded_peek(s0) != NULL) != (ray_enccol_decoded_peek(s2) != NULL));
     TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), seg);
@@ -2668,7 +2668,7 @@ static test_result_t cache_trim_parted_body(ray_t* t, ray_t* copy, int64_t n) {
     ray_t** segs2 = (ray_t**)ray_data(w2);
     TEST_ASSERT_TRUE(segs2[0] && segs2[0]->len == n && memcmp(ray_data(segs2[0]), ray_data(copy), (size_t)n * 8) == 0);
     TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), head + 2 * seg);
-    trim_with(4 * (head + 2 * seg + 4096));          /* a budget all fit keeps all */
+    trim_with(8 * (head + 2 * seg + 4096));          /* a budget all fit keeps all */
     TEST_ASSERT_EQ_PTR(ray_enccol_decoded_peek(enc), w2);
     TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), head + 2 * seg);
     PASS();
@@ -2732,7 +2732,7 @@ static test_result_t test_take_show_read_window(void) {
 }
 
 /* Whether a whole decode would stay cached (ray_enccol_decode_kept): its
- * generation-0 bytes against a quarter of the watermark, or the test
+ * generation-0 bytes against an eighth of the watermark, or the test
  * budget; metadata only. */
 static test_result_t test_decode_kept_budget(void) {
     const int64_t n = 70000;                          /* 560000 bytes decoded */
@@ -2742,9 +2742,9 @@ static test_result_t test_decode_kept_budget(void) {
     ray_t* c = ray_col_mmap(ray_test_tmp(ENCCOL_TMP "/kb"));
     TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->type == RAY_ENCCOL);
     int64_t prev = ray_heap_anon_watermark();
-    ray_heap_set_anon_watermark(4 * 560000);          /* a quarter holds it exactly */
+    ray_heap_set_anon_watermark(8 * 560000);          /* an eighth holds it exactly */
     TEST_ASSERT_TRUE(ray_enccol_decode_kept(c));
-    ray_heap_set_anon_watermark(4 * 560000 - 4);
+    ray_heap_set_anon_watermark(8 * 560000 - 8);
     TEST_ASSERT_FALSE(ray_enccol_decode_kept(c));
     ray_enccol_test_kept_limit(560000);               /* the test budget replaces it */
     TEST_ASSERT_TRUE(ray_enccol_decode_kept(c));

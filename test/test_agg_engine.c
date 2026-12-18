@@ -2913,8 +2913,9 @@ static int64_t ae_committed_outside_pools(void) {
  * are over the direct cache's budget has its workers drop their pages ahead
  * of the free (agg_free_input_sized) when the blocks are in small pages:
  * here with transparent huge pages on (a test seam) and no PMD pages free,
- * the shape of a fragmented box (a buddyinfo fixture).  On a 2 GB budget (a
- * 128 MB cache), taken for a big one by the test seam (48 GB and up
+ * the shape of a fragmented box (a buddyinfo fixture).  On a 2 GB budget with
+ * a 128 MB cache (a test seam: the blocks are just over it), taken for a big
+ * one by the test seam (48 GB and up
  * otherwise), 8M distinct keys take that path, and the answer is still
  * each row its own group, in first-seen order.  With PMD pages free the
  * blocks are advised for huge pages and go to the free alone.
@@ -2935,6 +2936,7 @@ static test_result_t test_group_radix_transient_release(void) {
     int64_t previous = ray_heap_anon_watermark();
     bool    was_lock = ray_heap_set_lock(false);   /* MADV_DONTNEED refuses a locked block */
     ray_heap_set_anon_watermark(INT64_C(2) << 30);
+    ray_heap_test_direct_cache_budget(INT64_C(128) << 20);
     ray_heap_test_direct_thp(1);
     /* a 2 GB budget leaves its blocks to the free... */
     int64_t t1 = ray_heap_direct_transient_count();
@@ -2965,6 +2967,7 @@ static test_result_t test_group_radix_transient_release(void) {
     int64_t committed_end = ae_committed_outside_pools();
     ray_vm_test_buddyinfo_path_set(NULL);
     ray_heap_test_direct_huge_min_budget(0);
+    ray_heap_test_direct_cache_budget(0);
     ray_heap_test_direct_thp(-1);
     ray_heap_set_lock(was_lock);
     ray_heap_set_anon_watermark(previous);

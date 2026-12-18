@@ -151,13 +151,21 @@ int64_t ray_enccol_cache_bytes(void) {
     return total;
 }
 
+/* The decodes kept from one statement to the next: an eighth of the
+ * anonymous watermark.  A quarter kept 6.2 GB of a 32 GB box's 24 GB
+ * watermark after a replay of analytical requests, beside the live data
+ * and the pages of the tables' files the next query reads; an eighth
+ * (3.1 GB) ran the replay and the 43 standard queries, hot and cold, as
+ * fast. */
+#define ENC_DEC_KEEP_DIV 8
+
 void ray_enccol_cache_trim(void) {
     uint64_t stmt = atomic_fetch_add_explicit(&g_dec_stmt, 1, memory_order_relaxed);
     int64_t wm = ray_heap_anon_watermark();
     if (wm <= 0) return;
     if (ray_eval_depth() > 0) return;     /* a statement is still on the stack */
     if (atomic_load_explicit(&ray_parallel_flag, memory_order_acquire) != 0) return;
-    int64_t cap = wm / 4;
+    int64_t cap = wm / ENC_DEC_KEEP_DIV;
     dec_lock();
     int64_t total = dec_total_locked();
     while (total > cap) {
@@ -2906,7 +2914,7 @@ ray_t* ray_enccol_materialize(ray_t* encv) {
     return r;
 }
 
-static _Atomic(int64_t) g_kept_limit_test;   /* test hook: the budget, 0 = a quarter of the watermark */
+static _Atomic(int64_t) g_kept_limit_test;   /* test hook: the budget, 0 = ray_enccol_cache_trim's */
 void ray_enccol_test_kept_limit(int64_t bytes) {
     atomic_store_explicit(&g_kept_limit_test, bytes > 0 ? bytes : 0, memory_order_relaxed);
 }
@@ -2974,7 +2982,7 @@ bool ray_enccol_decode_kept(ray_t* encv) {
     if (cap <= 0) {
         int64_t wm = ray_heap_anon_watermark();
         if (wm <= 0) return true;             /* no watermark keeps everything */
-        cap = wm / 4;                         /* ray_enccol_cache_trim's budget */
+        cap = wm / ENC_DEC_KEEP_DIV;          /* ray_enccol_cache_trim's budget */
     }
     return enc_decode_bytes(encv) <= (double)cap;
 }

@@ -38,7 +38,7 @@ taskset -c 0-11 rayforce -m 40G -p 5001 &
 taskset -c 12-23 rayforce -m 40G -p 5002 &
 ```
 
-`-m` also bounds the freed memory an idle instance keeps for reuse (a sixteenth of SIZE).
+`-m` also bounds the freed memory an idle instance keeps for reuse (an eighth of SIZE).
 
 Instances that read the same tables share the operating system's page cache, so the sum of their resident sizes overstates the memory in use.
 
