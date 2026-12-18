@@ -13288,6 +13288,8 @@ static test_result_t test_splayed_append_restricted(void) {
         "(.db.splayed.append \"/tmp/rf_append_restricted/t\" (table [a] (list [1])))")));
     TEST_ASSERT_TRUE(restricted_expr_returns_access(ray_test_tmp(
         "(.db.splayed.set \"/tmp/rf_append_restricted/t\" (table [a] (list [1])))")));
+    TEST_ASSERT_TRUE(restricted_expr_returns_access(ray_test_tmp(
+        "(.db.parted.append \"/tmp/rf_append_restricted\" 't 2024.01.15 (table [a] (list [1])))")));
     TEST_ASSERT_EQ_I(access(ray_test_tmp("/tmp/rf_append_restricted"), F_OK), -1);
     PASS();
 }

@@ -479,6 +479,69 @@ ray_t* ray_fill_parted_fn(ray_t** args, int64_t n) {
     return ray_parted_fill(root);
 }
 
+/* (.db.parted.append "root" 'table key rows), (... opts): rows appended to
+ * the partition `key` of a parted table on disk (#2797).  opts: index and
+ * durable, as .db.splayed.append takes them. */
+ray_t* ray_append_parted_fn(ray_t** args, int64_t n) {
+    if (n < 4 || n > 5)
+        return ray_error("domain", ".db.parted.append expects 4 or 5 arguments, got %lld", (long long)n);
+
+    char root[1024];
+    if (!str_to_cpath(args[0], root, sizeof(root)))
+        return path_arg_error(".db.parted.append", "a string db root path", args[0]);
+
+    if (!args[1] || args[1]->type != -RAY_SYM)
+        return ray_error("type", ".db.parted.append expects a sym table name, got %s",
+                         args[1] ? ray_type_name(args[1]->type) : "null");
+    ray_t* name_atom = ray_sym_str(args[1]->i64);
+    if (!name_atom) return ray_error("name", ".db.parted.append: the table name symbol has no text");
+    char name[256];
+    size_t nlen = ray_str_len(name_atom);
+    if (nlen == 0 || nlen >= sizeof(name))
+        return ray_error("domain", ".db.parted.append table name length out of range, got %lld", (long long)nlen);
+    memcpy(name, ray_str_ptr(name_atom), nlen);
+    name[nlen] = '\0';
+
+    ray_t* rows = args[3];
+    if (!rows || rows->type != RAY_TABLE)
+        return ray_error("type", ".db.parted.append expects a table of rows, got %s",
+                         rows ? ray_type_name(rows->type) : "null");
+
+    ray_t* opts = NULL;
+    if (n == 5) {
+        if (!args[4] || args[4]->type != RAY_DICT)
+            return ray_error("type", ".db.parted.append: argument 5 must be an options dict, got %s",
+                             args[4] ? ray_type_name(args[4]->type) : "null");
+        opts = args[4];
+    }
+    ray_t* okeys = opts ? ray_dict_keys(opts) : NULL;
+    /* Options are named by symbols; a nonempty dict keyed otherwise (e.g.
+     * (dict [1] [2])) names no option and is refused before any write.  An
+     * empty dict means no options, whatever its key type. */
+    if (okeys && okeys->type != RAY_SYM && okeys->len > 0)
+        return ray_error("domain", ".db.parted.append: option keys must be symbols (index and durable are accepted), got %s",
+                         ray_type_name(okeys->type));
+    for (int64_t i = 0; okeys && okeys->type == RAY_SYM && i < okeys->len; i++) {
+        ray_t* k = ray_sym_vec_cell(okeys, i);
+        bool known = k && ((ray_str_len(k) == 5 && memcmp(ray_str_ptr(k), "index", 5) == 0) ||
+                           (ray_str_len(k) == 7 && memcmp(ray_str_ptr(k), "durable", 7) == 0));
+        if (!known)
+            return ray_error("domain", "unknown option '%.*s' (index and durable are accepted)",
+                             k ? (int)ray_str_len(k) : 1, k ? ray_str_ptr(k) : "?");
+    }
+    ray_index_opt_t index;
+    ray_t* oerr = ray_splay_index_opt_parse(opts, &index);
+    if (oerr) return oerr;
+    bool durable;
+    oerr = ray_splay_durable_opt_parse(opts, &durable);
+    if (oerr) return oerr;
+
+    ray_t* err = ray_parted_append(root, name, args[2], rows, index, durable);
+    if (err) return err;
+    ray_retain(rows);
+    return rows;
+}
+
 /* stat/dirent used by the .fs.* filesystem metadata builtins below. */
 #include <sys/stat.h>
 #include <dirent.h>

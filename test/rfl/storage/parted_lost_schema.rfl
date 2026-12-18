@@ -1,0 +1,94 @@
+;; @requires: posix  (fixtures are built and checked through a POSIX shell via .sys.exec)
+;; A partition whose .d schema lost columns that its directory still holds.
+;;
+;; A partition with fewer columns than the first one reads the missing
+;; columns as nulls: it was written with fewer columns, and its directory
+;; holds none of them.  A .d replaced by a narrower one (here the .d of a
+;; table without columns, from .db.splayed.set) over a directory that still
+;; holds the column files is not that: the mount read the partition as 0
+;; rows and showed 4 of the 6 rows on disk.  It is refused as corrupt, and
+;; nothing on disk is changed: with the .d put back, the root mounts whole.
+;; Locks, metadata, unrelated files and directories are not column files.
+
+(.sys.exec "rm -rf /tmp/rfl_parted_lost_schema") -- 0
+(set R "/tmp/rfl_parted_lost_schema/db")
+(set S "/tmp/rfl_parted_lost_schema/db/.sym")
+(set E "/tmp/rfl_parted_lost_schema/empty/t")
+(.db.splayed.set (format "%/2024.01.01/t" R) (table [sym price qty] (list (as 'sym ["a" "b"]) [1.0 2.0] [1 2])) S)
+(.db.splayed.set (format "%/2024.01.02/t" R) (table [sym price qty] (list (as 'sym ["c" "d"]) [3.0 4.0] [3 4])) S)
+(.db.splayed.set (format "%/2024.01.03/t" R) (table [sym price qty] (list (as 'sym ["e" "f"]) [5.0 6.0] [5 6])) S)
+(.db.splayed.set E (table [] (list)))
+(count (.db.parted.get R 't)) -- 6
+
+;; The middle partition's .d replaced by the empty table's.
+(.sys.exec (format "cp %/2024.01.02/t/.d %/../d.saved && cp %/.d %/2024.01.02/t/.d" R R E R)) -- 0
+(.db.parted.get R 't) !- corrupt
+;; Refused again on a remount (the partition cache does not hide it).
+(.db.parted.get R 't) !- corrupt
+;; Nothing was written: the columns are there and the .d is the one put in.
+(.sys.exec (format "test -f %/2024.01.02/t/sym && test -f %/2024.01.02/t/price && test -f %/2024.01.02/t/qty" R R R)) -- 0
+(.sys.exec (format "cmp -s %/.d %/2024.01.02/t/.d" E R)) -- 0
+(.sys.exec (format "cp %/../d.saved %/2024.01.02/t/.d" R R)) -- 0
+(set T (.db.parted.get R 't))
+(count T) -- 6
+(sum (get T 'qty)) -- 21
+
+;; The last partition's .d replaced the same way.
+(.sys.exec (format "cp %/2024.01.03/t/.d %/../d.saved && cp %/.d %/2024.01.03/t/.d" R R E R)) -- 0
+(.db.parted.get R 't) !- corrupt
+(.sys.exec (format "cp %/../d.saved %/2024.01.03/t/.d" R R)) -- 0
+(count (.db.parted.get R 't)) -- 6
+
+;; A .d that keeps a prefix (sym) while price and qty are still there.
+(.sys.exec (format "rm -rf %/../p && mkdir -p %/../p" R R)) -- 0
+(.db.splayed.set (format "%/../p/t" R) (table [sym] (list (as 'sym ["c" "d"]))) S)
+(.sys.exec (format "cp %/2024.01.02/t/.d %/../d.saved && cp %/../p/t/.d %/2024.01.02/t/.d" R R R R)) -- 0
+(.db.parted.get R 't) !- corrupt
+(.sys.exec (format "cp %/../d.saved %/2024.01.02/t/.d" R R)) -- 0
+(count (.db.parted.get R 't)) -- 6
+
+;; In a published generation (.current): the generation's .d is the one read.
+(.db.splayed.set (format "%/2024.01.03/t" R) (table [sym price qty] (list (as 'sym ["e" "f"]) [5.0 6.0] [5 6])) S)
+(.sys.exec (format "test -f %/2024.01.03/t/.current" R)) -- 0
+(.sys.exec (format "cp %/.d %/2024.01.03/t/$(cat %/2024.01.03/t/.current)/.d" E R R)) -- 0
+(.db.parted.get R 't) !- corrupt
+(.db.splayed.set (format "%/2024.01.03/t" R) (table [sym price qty] (list (as 'sym ["e" "f"]) [5.0 6.0] [5 6])) S)
+(count (.db.parted.get R 't)) -- 6
+
+;; Still read, as before:
+;; a later table written without columns, beside its lock file, an
+;; unrelated file and a directory named like a column;
+(.db.splayed.set (format "%/2024.01.04/t" R) (table [] (list)) S)
+(.sys.exec (format "test -f %/2024.01.04/t/.write.lock && echo x > %/2024.01.04/t/notes && mkdir %/2024.01.04/t/price" R R R)) -- 0
+(count (.db.parted.get R 't)) -- 6
+;; a later table without columns published as a generation, whose table
+;; directory still holds a column file (the generation is what is read);
+(.db.splayed.set (format "%/2024.01.05/t" R) (table [] (list)) S)
+(.db.splayed.set (format "%/2024.01.05/t" R) (table [] (list)) S)
+(.sys.exec (format "test -f %/2024.01.05/t/.current && cp %/2024.01.01/t/qty %/2024.01.05/t/qty" R R R)) -- 0
+(count (.db.parted.get R 't)) -- 6
+;; zero rows with the whole schema;
+(.db.splayed.set (format "%/2024.01.06/t" R) (table [sym price qty] (list (as 'sym (list)) (as 'f64 (list)) (as 'i64 (list)))) S)
+(count (.db.parted.get R 't)) -- 6
+;; a nonempty prefix, the rest read as nulls.
+(.db.splayed.set (format "%/2024.01.07/t" R) (table [sym price] (list (as 'sym ["g"]) [7.0])) S)
+(set T (.db.parted.get R 't))
+(count T) -- 7
+(sum (get T 'price)) -- 28.0
+(sum (get T 'qty)) -- 21
+(count (select {qty: qty from: T where: (nil? qty)})) -- 1
+
+;; A missing column's name that cannot be examined: a dangling link is
+;; absent (still read); a link loop is an io error, not taken as absent.
+(.sys.exec (format "ln -s nowhere %/2024.01.07/t/qty" R)) -- 0
+(count (.db.parted.get R 't)) -- 7
+(.sys.exec (format "rm %/2024.01.07/t/qty && ln -s qty %/2024.01.07/t/qty" R R)) -- 0
+(.db.parted.get R 't) !- io
+(.sys.exec (format "rm %/2024.01.07/t/qty" R)) -- 0
+(count (.db.parted.get R 't)) -- 7
+
+;; A first partition without columns is refused, as before.
+(.db.splayed.set (format "%/2023.12.31/t" R) (table [] (list)) S)
+(.db.parted.get R 't) !- corrupt
+
+(.sys.exec "rm -rf /tmp/rfl_parted_lost_schema") -- 0
