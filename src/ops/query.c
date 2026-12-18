@@ -22223,7 +22223,7 @@ static bool empty_probe_reads_text_col(ray_t* e, ray_t* tbl) {
  * or name, and not `as` to a type, or `format` of a pattern, read from a
  * column of text. */
 static bool empty_probe_call_reads_plain(ray_t* f, ray_t** es, int64_t n, ray_t* tbl) {
-    static const char* const lookup[] = { "at", "get", "value", "eval", "resolve", "parse", "load" };
+    static const char* const lookup[] = { "at", "get", "value", "eval", "resolve", "parse", "load", "require" };
     const char* own = ray_fn_core_name(f);
     if (!own) return true;
     for (size_t i = 0; i < sizeof lookup / sizeof lookup[0]; i++)
@@ -43224,7 +43224,7 @@ static bool builtin_named(const ray_t* b, const char* const* names, size_t n) {
 /* A builtin that runs code its clause does not show: a lambda literal, or
  * text or a name evaluated at run time. */
 static bool builtin_runs_code(const ray_t* b) {
-    static const char* const code[] = { "fn", "eval", "parse", "resolve", "load", "value" };
+    static const char* const code[] = { "fn", "eval", "parse", "resolve", "load", "require", "value" };
     return builtin_named(b, code, sizeof code / sizeof code[0]);
 }
 

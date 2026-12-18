@@ -2323,6 +2323,8 @@ void ray_dict_cd_clear(void);
 /* Runtime teardown, before the heap goes: frees this thread's stash and
  * makes every other thread's stale (dropped, never freed: #865). */
 void ray_dict_cd_runtime_gone(void);
+/* Release what `require` kept (ops/builtins.c): its values and paths. */
+void ray_require_runtime_end(void);
 
 /* ── collection.c ── */
 ray_t* distinct_vec_eager(ray_t* x);

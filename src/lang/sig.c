@@ -662,6 +662,8 @@ static const ray_sig_entry_t own_sigs[] = {
      "Evaluate a parsed Rayfall expression"},
     {"load", "(load <path: str>)",
      "Load and evaluate a Rayfall script file and answer its last value. A relative path is tried against the working directory, then below `RAYFORCE_HOME` when set, then below each directory of `RAYFORCE_PATH` in order (`:`-separated, `;` on Windows; empty entries skipped); the first that exists is evaluated, and a failure other than a missing file stops the search; absolute paths are used as given; a failure names the paths tried, in order, counting those past the message's 255 bytes as `and N more`"},
+    {"require", "(require <path: str>)",
+     "Load a Rayfall script once: the file is found as `load` finds it, evaluated the first time, and every later `require` of the same file (by its real path, so a relative or absolute name or a symlink is one file) answers the first call's value without evaluating it again; a failed evaluation is not kept, so the next call evaluates the file again; a file required again while it is being evaluated is a `domain` error `require: circular` naming it"},
     {"rc", "(rc <x: any>)",
      "Get reference count of an object"},
     {".mem.objsize", "(.mem.objsize <x: any>)",

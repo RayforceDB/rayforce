@@ -24,6 +24,9 @@
 /**   I/O builtins, type casting, and misc builtins extracted from eval.c.
  */
 
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE   /* realpath, for require */
+#endif
 #include "core/termesc.h"   /* paths in traces printed escaped (#1935) */
 #include "table/dict.h"
 #include "table/domain.h"   /* symbols a print must resolve */
@@ -3351,6 +3354,148 @@ ray_t* ray_load_file_fn(ray_t* path_obj) {
     if (found) { path = found; path_len = strlen(found); }
     ray_t* result = load_eval_opened(h, path, path_len);
     ray_free_raw(found);
+    return result;
+}
+
+/* What `require` has evaluated in this runtime (#2089): one entry per real
+ * path (symlinks, `.` and `..` resolved), holding the value the file
+ * answered, or none yet while it is still being evaluated.  Only a
+ * successful evaluation stays; a failed one is taken out, so the next
+ * `require` of the file evaluates it again.  The table and its paths are
+ * ray_sys memory; the values are owned references, released when the
+ * runtime ends (ray_require_runtime_end).  The table takes no lock: like
+ * `load`, whose files set globals, `require` is for the evaluating thread. */
+typedef struct {
+    char*  real;     /* ray_sys_alloc'd, NUL-terminated */
+    ray_t* val;      /* owned; NULL while the file is being evaluated */
+    bool   loading;
+} require_entry_t;
+
+static require_entry_t* g_require = NULL;
+static int64_t g_require_n = 0, g_require_cap = 0;
+
+static int64_t require_find(const char* real) {
+    for (int64_t i = 0; i < g_require_n; i++)
+        if (strcmp(g_require[i].real, real) == 0) return i;
+    return -1;
+}
+
+/* Take entry i out, keeping the order of the rest. */
+static void require_drop(int64_t i) {
+    if (g_require[i].val) ray_release(g_require[i].val);
+    ray_sys_free(g_require[i].real);
+    memmove(&g_require[i], &g_require[i + 1], (size_t)(g_require_n - i - 1) * sizeof(*g_require));
+    g_require_n--;
+}
+
+void ray_require_runtime_end(void) {
+    while (g_require_n > 0) require_drop(g_require_n - 1);
+    ray_sys_free(g_require);
+    g_require = NULL;
+    g_require_cap = 0;
+}
+
+/* The real path of the file `path` names, as a ray_sys_alloc'd string, or
+ * NULL with errno set. */
+static char* require_realpath(const char* path) {
+#if defined(RAY_OS_WINDOWS)
+    char* r = _fullpath(NULL, path, 0);
+#else
+    char* r = realpath(path, NULL);
+#endif
+    if (!r) return NULL;
+    size_t n = strlen(r);
+    char* out = (char*)ray_sys_alloc(n + 1);
+    if (out) memcpy(out, r, n + 1);
+    else errno = ENOMEM;
+    free(r);
+    return out;
+}
+
+/* (require path) — `load`, once per real path in this runtime.  The file is
+ * found as `load` finds it (load_open_search, the same errors); the first
+ * successful evaluation's value is kept and answered by every later
+ * `require` of the same file, by whatever name, without evaluating it
+ * again.  A failed evaluation is not kept.  A file required again while it
+ * is being evaluated, directly or through other files, is a `domain` error
+ * `require: circular` naming its real path. */
+ray_t* ray_require_fn(ray_t* path_obj) {
+    if (path_obj->type != -RAY_STR) return ray_error("type", "require: path must be str, got %s", ray_type_name(path_obj->type));
+    const char* path = ray_str_ptr(path_obj);
+    if (!path) return ray_error("domain", "require: empty path");
+    size_t path_len = ray_str_len(path_obj);
+    char* found;
+    load_handle_t h;
+    ray_t* err = load_open_search(path, &h, &found);
+    if (err) return err;
+    if (found) { path = found; path_len = strlen(found); }
+
+    char* real = require_realpath(path);
+    if (!real) {
+        int e = errno;
+#if defined(RAY_OS_WINDOWS)
+        fclose(h);
+#else
+        close(h);
+#endif
+        err = e == ENOMEM ? ray_error("oom", NULL)
+                          : ray_error("io", "require \"%s\": cannot resolve: %s", path, strerror(e));
+        ray_free_raw(found);
+        return err;
+    }
+
+    int64_t i = require_find(real);
+    if (i >= 0) {
+#if defined(RAY_OS_WINDOWS)
+        fclose(h);
+#else
+        close(h);
+#endif
+        ray_free_raw(found);
+        if (g_require[i].loading) {
+            err = ray_error("domain", "require: circular \"%s\"", real);
+            ray_sys_free(real);
+            return err;
+        }
+        ray_sys_free(real);
+        ray_t* v = g_require[i].val;
+        ray_retain(v);
+        return v;
+    }
+
+    if (g_require_n == g_require_cap) {
+        int64_t cap = g_require_cap ? g_require_cap * 2 : 8;
+        require_entry_t* t = (require_entry_t*)ray_sys_realloc(g_require, (size_t)cap * sizeof(*t));
+        if (!t) {
+#if defined(RAY_OS_WINDOWS)
+            fclose(h);
+#else
+            close(h);
+#endif
+            ray_sys_free(real);
+            ray_free_raw(found);
+            return ray_error("oom", NULL);
+        }
+        g_require = t;
+        g_require_cap = cap;
+    }
+    g_require[g_require_n++] = (require_entry_t){ real, NULL, true };
+
+    ray_t* result = load_eval_opened(h, path, path_len);
+    ray_free_raw(found);
+
+    /* Nested requires may have added or taken out entries since: find this
+     * one again by its path. */
+    i = require_find(real);
+    if (!result || RAY_IS_ERR(result)) {
+        if (i >= 0) require_drop(i);
+        return result;
+    }
+    if (i >= 0) {
+        ray_retain(result);
+        g_require[i].val = result;
+        g_require[i].loading = false;
+    }
     return result;
 }
 

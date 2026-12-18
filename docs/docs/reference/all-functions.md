@@ -155,6 +155,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `read` | Read file contents as string, to EOF |
 | `read-bytes` | Read file contents as a `U8` byte vector, to EOF |
 | `reciprocal` | Reciprocal `1/x`; zero returns `0Nf` |
+| `require` | Load a Rayfall script once: the file is found as `load` finds it, evaluated the first time, and every later `require` of the same file (by its real path, so a relative or absolute name or a symlink is one file) answers the first call's value without evaluating it again; a failed evaluation is not kept, so the next call evaluates the file again; a file required again while it is being evaluated is a `domain` error `require: circular` naming it |
 | `reverse` | Reverse element order; a table reverses its rows (columns and types kept), a dictionary its entries (keys and values together) |
 | `round` | Round to nearest integer |
 | `ser` | Serialize any value to binary format (byte vector) |
@@ -1078,6 +1079,7 @@ Printing, file I/O, CSV loading, and script execution.
 | `write` | binary | restricted | Write a string to a file | `(write "file.txt" "content")` |
 | `write-bytes` | binary | restricted | Write a `U8` byte vector to a file | `(write-bytes "file.bin" bytes)` |
 | `load` | unary | restricted | Load and evaluate a Rayfall script file and answer its last value. A relative path is tried against the working directory, then below `RAYFORCE_HOME` when set, then below each directory of `RAYFORCE_PATH` in order (`:`-separated, `;` on Windows; empty entries skipped); the first that exists is evaluated, and a failure other than a missing file stops the search; absolute paths are used as given; a failure names the paths tried, in order, counting those past the message's 255 bytes as `and N more` | `(load "lib.rfl")` |
+| `require` | unary | restricted | Load a Rayfall script once: the file is found as `load` finds it, evaluated the first time, and every later `require` of the same file (by its real path, so a relative or absolute name or a symlink is one file) answers the first call's value without evaluating it again; a failed evaluation is not kept, so the next call evaluates the file again; a file required again while it is being evaluated is a `domain` error `require: circular` naming it | `(require "lib.rfl")` |
 | `exit` | unary | restricted | Exit the process with status code | `(exit 0)` |
 | `resolve` | variadic | special | Resolve a symbol in the current scope | `(resolve 'x)` |
 | `timeit` | variadic | special | Evaluate an expression and return the elapsed time in milliseconds | `(timeit (sum (til 1000000)))` |
