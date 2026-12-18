@@ -79,7 +79,9 @@ merge queue batches landings, so there are no roll-up pull requests.
 
 1. **On the pull request**, CI runs the cheap tier: the Linux gcc debug build
    with `make test`, the Linux gcc release build with the static and shared
-   libraries, and the docs (`mkdocs build --strict`, `make docs-check`). The
+   libraries, the macOS clang debug build with `make test`, and the docs
+   (`mkdocs build --strict`, `make docs-check`). A macOS-only failure shows
+   here, before the queue. The
    `rayforce-audit` check reviews the diff. Each push re-runs both.
 2. The branch does **not** need to be up to date with `dev`: do not merge
    `dev` into it or rebase it only to catch up. The queue tests it against the
@@ -96,15 +98,15 @@ merge queue batches landings, so there are no roll-up pull requests.
 4. **Queue it** once `rayforce-audit` and `ci-success` are green:
    `gh pr merge <n> --squash`, or the **Merge when ready** button.
 5. The queue builds it on top of the pull requests ahead of it and runs the
-   queue tier: the cheap tier plus macOS debug, `clang-current`, gcc 12,
+   queue tier: the cheap tier plus `clang-current`, gcc 12,
    ThreadSanitizer, a short fuzz smoke and the advisory cppcheck.
    `rayforce-audit` reports success there without auditing again, as it
    does on the release pull request from `dev` to `master`.
    GitHub's hosted macOS runners are sometimes all busy: when it gives the
    macOS debug leg no runner at all (it cancels the leg after about 15
    minutes without running a step and annotates it "The job was not
-   acquired by Runner"), `ci-success` lets the pull request land without
-   it, and says so in its log. It checks every attempt of the run, so a
+   acquired by Runner"), `ci-success` lets the pull request through without
+   it, on the pull request and in the queue, and says so in its log. It checks every attempt of the run, so a
    re-run does not forgive an earlier failure. A leg that ran and failed,
    or one cancelled while waiting, still fails the queue. macOS debug also
    runs on every push to `dev`, as its own check ("macOS on dev"), so such
