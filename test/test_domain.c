@@ -3480,16 +3480,25 @@ static test_result_t test_domain_preload_named(void) {
  * reader faults its entries (no EV_NAMED); with room, they are read.
  * RAY_SYM_PRELOAD=0 reads none, =1 reads them whatever the room. */
 #if defined(__linux__)
+/* The heap's own watermark setting: an explicit one reads back the same
+ * from both accessors; the default (0) leaves the budget at the RAM limit. */
+static int64_t dom_named_wm_setting(void) {
+    int64_t wm = ray_heap_anon_watermark();
+    return ray_heap_mem_budget() == wm ? wm : 0;
+}
+/* q run over the evicted file with the RAM limit lim and the watermark wm
+ * (0: left as they are), both put back after; the named reads it took
+ * must number want. */
 static bool dom_named_room_run(ray_t* t, const char* sym, const char* q, int64_t lim, int64_t wm,
                                int want) {
     if (!dom_preload_evict(t, sym)) return false;
-    int64_t lim0 = __RUNTIME->ram_limit, wm0 = ray_heap_anon_watermark();
+    int64_t lim0 = __RUNTIME->ram_limit, wm0 = dom_named_wm_setting();
     g_named_ev = 0;
     if (lim) __RUNTIME->ram_limit = lim;
     if (wm) ray_heap_set_anon_watermark(wm);
     bool ok = dom_named_count(q, 10);
     __RUNTIME->ram_limit = lim0;
-    ray_heap_set_anon_watermark(wm0);
+    if (wm) ray_heap_set_anon_watermark(wm0);
     return ok && g_named_ev == want;
 }
 #endif
@@ -3507,11 +3516,14 @@ static test_result_t test_domain_preload_named_room(void) {
     TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("pnr_t", 5), t), RAY_OK);
     const char* few = "(count (select {from: pnr_t by: {p: (substr s 0 4)} c: (count s) where: (< g 20000)}))";
     const int64_t little = (int64_t)256 << 10;   /* room under twice the named bytes */
-    bool by_lim = dom_named_room_run(t, sym, few, ray_heap_anon_committed() + little, 0, 0);
+    const int64_t high = INT64_C(1) << 40;       /* a watermark that bounds nothing */
+    /* the RAM limit's room alone: the default watermark would follow the
+     * lowered limit and bound it first */
+    bool by_lim = dom_named_room_run(t, sym, few, ray_heap_anon_committed() + little, high, 0);
     bool by_wm  = dom_named_room_run(t, sym, few, 0, ray_heap_anon_committed() + little, 0);
     bool room   = dom_named_room_run(t, sym, few, 0, 0, 1);
     setenv("RAY_SYM_PRELOAD", "1", 1);
-    bool always = dom_named_room_run(t, sym, few, ray_heap_anon_committed() + little, 0, 1);
+    bool always = dom_named_room_run(t, sym, few, ray_heap_anon_committed() + little, high, 1);
     setenv("RAY_SYM_PRELOAD", "0", 1);
     bool never  = dom_named_room_run(t, sym, few, 0, 0, 0);
     unsetenv("RAY_SYM_PRELOAD");
@@ -3519,6 +3531,13 @@ static test_result_t test_domain_preload_named_room(void) {
     ray_release(t);
     ray_sym_domain_test_hook(NULL);
     (void)ray_test_rm_rf(dir);
+    /* The queries under the lowered watermark spilled, and no boundary
+     * followed them: one under the unbounded watermark, as the heap tests
+     * end, so no relief is left due for a later test's boundary. */
+    int64_t wm0 = dom_named_wm_setting();
+    ray_heap_set_anon_watermark(high);
+    ray_heap_relieve();
+    ray_heap_set_anon_watermark(wm0);
     TEST_ASSERT(by_lim, "named entries read past half the room the RAM limit leaves");
     TEST_ASSERT(by_wm, "named entries read past half the room the watermark leaves");
     TEST_ASSERT(room, "named entries not read with room for them");
