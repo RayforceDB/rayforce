@@ -6501,13 +6501,19 @@ static void binary_range(ray_op_t* op, int8_t out_type,
                      * check, the whole range is recomputed by the exact int64
                      * kernel — the same all-or-nothing decision the pre-pass
                      * gate makes, without the extra streaming pass. */
+                    /* A null row of an operand that holds nulls passes the
+                     * gate: whatever lands on it, the caller's null pass
+                     * puts the null there (lx / rx: the sentinel, else 0,
+                     * which is in range anyway). */
                     int bad = 0;
+                    const int64_t lx = vec_may_have_nulls(lhs) ? NULL_I64 : 0;
                     if (rp_i64) {
                         const int64_t* lv = lp_i64; const int64_t* rv = rp_i64;
+                        const int64_t rx = vec_may_have_nulls(rhs) ? NULL_I64 : 0;
                         for (int64_t i=0;i<n;i++) {
                             int64_t li=lv[i], ri=rv[i];
-                            bad |= !i64_dbl_exact(li);
-                            bad |= !i64_dbl_exact(ri);
+                            bad |= !i64_dbl_exact(li) & (li != lx);
+                            bad |= !i64_dbl_exact(ri) & (ri != rx);
                             odst[i] = ri!=0 ? ray_cast_f64_to_i64_null(floor((double)li/(double)ri)) : 0;
                         }
                     } else {
@@ -6515,7 +6521,7 @@ static void binary_range(ray_op_t* op, int8_t out_type,
                         const int64_t* lv = lp_i64; double rd = (double)r_i64;
                         for (int64_t i=0;i<n;i++) {
                             int64_t li=lv[i];
-                            bad |= !i64_dbl_exact(li);
+                            bad |= !i64_dbl_exact(li) & (li != lx);
                             odst[i] = r_i64!=0 ? ray_cast_f64_to_i64_null(floor((double)li/rd)) : 0;
                         }
                     }
