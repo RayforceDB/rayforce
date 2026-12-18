@@ -2878,6 +2878,13 @@ static void dom_want_named(const ray_sym_domain_raw_t* r, const dom_nr_set_t* s)
     /* most of the file: its whole read when due (and the memory rule lets
      * it), which serves the later readers of its other entries too */
     if (bytes / 3 >= size / 4 && dom_preload_due(d) == 1) return;
+    /* Read ahead, the pages must still be in the page cache when the
+     * reader gets to them: not past half the memory the heap leaves.  On a
+     * 2 GB box a like over a 2 GB dictionary otherwise read it twice (the
+     * pages read ahead evicted again before the sweep reached them): there
+     * the reader's own order and read-ahead take them. */
+    int64_t lim = ray_sys_ram_limit();
+    if (lim > 0 && (int64_t)bytes > (lim - ray_heap_anon_committed()) / 2) return;
     bool trace = ray_env_flag("RAY_SYM_TRACE");
     int64_t t0 = trace ? ray_profile_now_ns() : 0;
     dom_nr_piece_t* pc = (dom_nr_piece_t*)ray_sys_alloc((size_t)np * sizeof(*pc));
