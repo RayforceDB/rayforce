@@ -6589,16 +6589,18 @@ static test_result_t close_in_hook_client(uint16_t port) {
     ray_ipc_close(a);
     TEST_ASSERT_EQ_I(HK_EVAL("C"), 2);
     TEST_ASSERT_TRUE(hk_closed(a) && hk_closed(b));
-    /* while the hook runs the handle still sends, posts and answers (.ipc.handle h),
-     * on the transport the connection has moved to as on TCP */
+    /* while the hook runs the handle still sends with a time limit, posts and
+     * answers (.ipc.handle h), on the transport the connection has moved to as
+     * on TCP; a send without a limit is refused with io, nothing written (#3000) */
     for (int tcp = 0; tcp < 2; tcp++) {
     ray_ipc_xport_policy_set(tcp ? RAY_IPC_XPORT_TCP : RAY_IPC_XPORT_AUTO);
     TEST_ASSERT_EQ_I(HK_EVAL("(do (set C 0) (set .ipc.on.close (fn [h] (.ipc.close h) (.ipc.post h \"(set P 5)\")"
-                             " (set C (+ (at (.ipc.handle h) 'handle) (* 100 (.ipc.send h \"P\")))))) 1)"), 1);
+                             " (set E (try (.ipc.send h \"(set P 9)\") (fn [e] (if (== (at e 'code) 'io) 7 8))))"
+                             " (set C (+ (* 10000 E) (+ (at (.ipc.handle h) 'handle) (* 100 (.ipc.send h \"P\" 5000))))))) 1)"), 1);
     a = connect_retry(port);
     TEST_ASSERT_EQ_I(HK_SEND(a, "(set P 0)"), 0);
     ray_ipc_close(a);
-    TEST_ASSERT_EQ_I(HK_EVAL("C"), 500 + a);
+    TEST_ASSERT_EQ_I(HK_EVAL("C"), 70000 + 500 + a);
     }
     /* on a handle closed here, a message larger than the peer's buffers waits for it */
     for (int tcp = 0; tcp < 2; tcp++) {
@@ -6827,6 +6829,130 @@ static test_result_t send_in_hook(uint16_t port) {
         TEST_ASSERT_EQ_I(HK_EVAL("C"), 1);
         TEST_ASSERT_EQ_I(HK_EVAL("(do (set .ipc.on.close (fn [h] 0)) 1)"), 1);
     }
+    PASS();
+}
+
+/* A peer that completes the handshake, then reads every byte and answers
+ * none, for 3 s at most (or hangs up at once with `hangup`). */
+typedef struct { ray_sock_t ls; int hangup; int64_t got; pthread_t tid; } mute_peer_t;
+static void* mute_peer_fn(void* arg) {
+    mute_peer_t* s = (mute_peer_t*)arg;
+    ray_sock_t c = ray_sock_accept(s->ls);
+    if (c == RAY_INVALID_SOCK) return NULL;
+    uint8_t hello[2] = { RAY_SERDE_WIRE_VERSION, 0 }, buf[4096];
+    if (ray_sock_recv(c, buf, 2) != 2 ||
+        ray_sock_send(c, hello, 2) != 2 || s->hangup) {
+        ray_sock_close(c);
+        return NULL;
+    }
+    int64_t end = ray_time_now_ms() + 3000, left;
+    while ((left = end - ray_time_now_ms()) > 0) {
+        struct pollfd pf = { .fd = (int)c, .events = POLLIN };
+        if (poll(&pf, 1, (int)left) <= 0) continue;
+        int64_t n = ray_sock_recv(c, buf, sizeof buf);
+        if (n <= 0) break;   /* closed by the client */
+        s->got += n;
+    }
+    ray_sock_close(c);
+    return NULL;
+}
+
+/* A close hook that sends without a time limit while this side closes the
+ * connection (#3000), the peer silent: the send is refused with io at once
+ * and nothing written, for .ipc.close and as the poll is destroyed.  One
+ * with a limit is still sent and waits up to it; a peer that hung up still
+ * gives `connection closed`; a hook that does not send closes at once. */
+static test_result_t send_in_hook_silent_peer(void) {
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_TCP);
+    static const char* hooks[] = {
+        "(.ipc.send h \"1\")", "(.ipc.send h \"1\")", "(.ipc.send h \"1\" 200)", "(.ipc.send h \"1\")", "1",
+    };
+    static const char* want[] = {
+        "connection closing", "connection closing", "ipc send timed out after 200 ms; connection closed",
+        "connection closed", "sent",
+    };
+    for (int k = 0; k < 5; k++) {
+        /* 0: .ipc.close; 1: the poll destroyed; 2: .ipc.close, with a
+         * limit; 3: the peer hung up; 4: the hook does not send */
+        mute_peer_t s = { .ls = ray_sock_listen(0), .hangup = k == 3 };
+        TEST_ASSERT_TRUE(s.ls != RAY_INVALID_SOCK);
+        pthread_create(&s.tid, NULL, mute_peer_fn, &s);
+        int64_t h = ray_ipc_connect("127.0.0.1", get_listen_port(s.ls), NULL, NULL, 1000);
+        TEST_ASSERT_TRUE(h >= 0);
+        char src[512];
+        snprintf(src, sizeof src, "(do (set C 0) (set R \"\") (set .ipc.on.close (fn [h] (set C (+ C 1))"
+                 " (set R (try (do %s \"sent\") (fn [e] (at e 'msg)))))) 1)", hooks[k]);
+        TEST_ASSERT_EQ_I(HK_EVAL(src), 1);
+        ray_poll_t* p = (ray_poll_t*)ray_runtime_get_poll();
+        int64_t t0 = ray_time_now_ms();
+        if (k == 1) {
+            ray_poll_destroy(p);
+            ray_runtime_set_poll(ray_poll_create());
+        } else if (k == 3) {
+            for (int i = 0; i < 300 && HK_EVAL("C") == 0; i++) ray_poll_run_for(p, 10);
+        } else {
+            ray_ipc_close(h);
+        }
+        int64_t took = ray_time_now_ms() - t0;
+        pthread_join(s.tid, NULL);
+        ray_sock_close(s.ls);
+        TEST_ASSERT_FMT(took < (k == 2 ? 1500 : k == 3 ? 3000 : 1000), "case %d: the close took %lld ms",
+                        k, (long long)took);
+        TEST_ASSERT_EQ_I(HK_EVAL("C"), 1);
+        ray_t* r = ray_eval_str("R");
+        bool same = r && r->type == -RAY_STR && ray_str_len(r) == strlen(want[k]) &&
+                    memcmp(ray_str_ptr(r), want[k], strlen(want[k])) == 0;
+        if (!same) fprintf(stderr, "case %d: R = %.*s\n", k, r && r->type == -RAY_STR ? (int)ray_str_len(r) : 0,
+                           r && r->type == -RAY_STR ? ray_str_ptr(r) : "");
+        drop(r);
+        TEST_ASSERT_FMT(same, "case %d: the hook's send gave another result", k);
+        /* nothing on the wire but the handshake, unless the send had a limit */
+        TEST_ASSERT_FMT(k == 2 ? s.got > 0 : s.got == 0, "case %d: the peer read %lld bytes", k, (long long)s.got);
+        TEST_ASSERT_EQ_I(HK_EVAL("(do (set .ipc.on.close (fn [h] 0)) 1)"), 1);
+    }
+    /* As the poll is destroyed, a close hook sends on another connection the
+     * teardown has not reached yet: without a limit it is refused too, with a
+     * limit it is sent and waits up to it.  Each hook sends on the other
+     * handle; the first finds it still open, the second finds it gone. */
+    for (int timed = 0; timed < 2; timed++) {
+        mute_peer_t s1 = { .ls = ray_sock_listen(0) }, s2 = { .ls = ray_sock_listen(0) };
+        TEST_ASSERT_TRUE(s1.ls != RAY_INVALID_SOCK && s2.ls != RAY_INVALID_SOCK);
+        pthread_create(&s1.tid, NULL, mute_peer_fn, &s1);
+        pthread_create(&s2.tid, NULL, mute_peer_fn, &s2);
+        int64_t h1 = ray_ipc_connect("127.0.0.1", get_listen_port(s1.ls), NULL, NULL, 1000);
+        int64_t h2 = ray_ipc_connect("127.0.0.1", get_listen_port(s2.ls), NULL, NULL, 1000);
+        TEST_ASSERT_TRUE(h1 >= 0 && h2 >= 0);
+        char src[512];
+        snprintf(src, sizeof src, "(do (set C 0) (set R \"\") (set H1 %lld) (set H2 %lld)"
+                 " (set .ipc.on.close (fn [h] (set C (+ C 1)) (if (== R \"\") (set R (try (do (.ipc.send"
+                 " (if (== h H1) H2 H1) \"1\"%s) \"sent\") (fn [e] (at e 'msg))))))) 1)",
+                 (long long)h1, (long long)h2, timed ? " 200" : "");
+        TEST_ASSERT_EQ_I(HK_EVAL(src), 1);
+        int64_t t0 = ray_time_now_ms();
+        ray_poll_destroy((ray_poll_t*)ray_runtime_get_poll());
+        ray_runtime_set_poll(ray_poll_create());
+        int64_t took = ray_time_now_ms() - t0;
+        pthread_join(s1.tid, NULL);
+        pthread_join(s2.tid, NULL);
+        ray_sock_close(s1.ls);
+        ray_sock_close(s2.ls);
+        TEST_ASSERT_FMT(took < (timed ? 1500 : 1000), "other handle, timed %d: the teardown took %lld ms",
+                        timed, (long long)took);
+        TEST_ASSERT_EQ_I(HK_EVAL("C"), 2);
+        const char* w = timed ? "ipc send timed out after 200 ms; connection closed" : "connection closing";
+        ray_t* r = ray_eval_str("R");
+        bool same = r && r->type == -RAY_STR && ray_str_len(r) == strlen(w) &&
+                    memcmp(ray_str_ptr(r), w, strlen(w)) == 0;
+        if (!same) fprintf(stderr, "other handle, timed %d: R = %.*s\n", timed,
+                           r && r->type == -RAY_STR ? (int)ray_str_len(r) : 0,
+                           r && r->type == -RAY_STR ? ray_str_ptr(r) : "");
+        drop(r);
+        TEST_ASSERT_FMT(same, "other handle, timed %d: the hook's send gave another result", timed);
+        TEST_ASSERT_FMT(timed ? s1.got + s2.got > 0 : s1.got + s2.got == 0,
+                        "other handle, timed %d: the peers read %lld bytes", timed, (long long)(s1.got + s2.got));
+        TEST_ASSERT_EQ_I(HK_EVAL("(do (set .ipc.on.close (fn [h] 0)) 1)"), 1);
+    }
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_AUTO);
     PASS();
 }
 
@@ -7108,6 +7234,7 @@ static test_result_t test_ipc_callbacks_close_open(void) {
         if (r.status == TEST_PASS) r = kept_handles(port, peer);
         if (r.status == TEST_PASS) r = send_after_expiry(port);
         if (r.status == TEST_PASS) r = send_in_hook(port);
+        if (r.status == TEST_PASS) r = send_in_hook_silent_peer();
         if (r.status == TEST_PASS) r = serve_rx_replaced();
         if (r.status == TEST_PASS) r = close_on_rings(port);
         if (r.status == TEST_PASS) r = reopen_at_destroy(port);

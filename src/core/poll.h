@@ -259,6 +259,8 @@ struct ray_poll {
     uint32_t         n_xport;          /* connections on a transport right now */
     uint64_t         round;            /* waits for events returned so far */
     bool             hooks_off;        /* ray_poll_empty: no close hook runs any more */
+    bool             emptying;         /* ray_poll_empty runs: every connection is being
+                                        * closed by this side, those not reached yet too */
 };
 
 /* ===== API ===== */
