@@ -330,8 +330,9 @@ static test_result_t test_col_warm_reads_header(void) {
  * data, cached while the other headers leave): that one dropped, the
  * columns not yet opened are warmed, so the last one's header page alone
  * is read (ray_col_warm) where its open's page fault would have read a
- * readahead window around it.  Skipped where the pages cannot be dropped
- * or there is no pool to warm over. */
+ * readahead window around it, and the question asked of it before
+ * (ray_col_file_cold) reads no further either.  Skipped where the pages
+ * cannot be dropped or there is no pool to warm over. */
 static test_result_t test_col_warm_last_column(void) {
 #if defined(RAY_OS_LINUX)
     if (!ray_pool_par_dispatch_ok(ray_pool_get(), 2, 2)) SKIP("no pool to warm over");

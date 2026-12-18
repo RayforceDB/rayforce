@@ -2564,25 +2564,29 @@ ray_t* ray_col_mmap_splayed_cold(const char* path, struct ray_sym_domain_s* dom,
     return col_mmap_impl(path, dom, true, cold, ctx);
 }
 
-#if defined(RAY_OS_LINUX)
-/* Whether `n` bytes at `at` of `fd` are in the page cache: a read that
- * must not wait on the device (RWF_NOWAIT) fails or comes back short
- * where a page is not.  -1 with EOPNOTSUPP: the filesystem cannot say. */
+#if defined(RAY_OS_LINUX) && defined(RWF_NOWAIT)
+/* A read of `n` bytes at `at` of `fd` that does not wait on the device
+ * (RWF_NOWAIT): it fails, or comes back short, where a page is not in the
+ * page cache, and -1 with EOPNOTSUPP where the filesystem cannot tell.
+ * Newer kernels (not 5.4) start readahead for the missing page before
+ * failing it; the descriptor's POSIX_FADV_RANDOM keeps that to the page
+ * asked for, one the warm-up reads in any case. */
 static ssize_t col_nowait(int fd, void* buf, size_t n, uint64_t at) {
     struct iovec v = { buf, n };
     return preadv2(fd, &v, 1, (off_t)at, RWF_NOWAIT);
 }
 #endif
 
-/* On Linux asked by reads that must not wait, not by a mapping of its own:
+/* On Linux asked by reads that do not wait, not by a mapping of its own:
  * an unmap in a process whose pool threads ran costs a shootdown on each
  * of their CPUs, more than the question.  Where the filesystem cannot
  * answer those reads, and elsewhere, by a mapping (col_map_cold). */
 bool ray_col_file_cold(const char* path) {
     if (!path) return false;
-#if defined(RAY_OS_LINUX)
+#if defined(RAY_OS_LINUX) && defined(RWF_NOWAIT)
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
     uint8_t h[RAY_ENC_DIR_OFF], b[RAY_ENC_DIR_OFF];
     ssize_t got = col_nowait(fd, h, sizeof h, 0);   /* in the first page: short only at the end */
     if (got >= 0 || errno != EOPNOTSUPP) {
