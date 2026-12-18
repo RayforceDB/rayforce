@@ -12,6 +12,7 @@
 #include "mem/heap.h"
 #include "table/sym.h"
 #include "table/domain.h"
+#include "table/symimp.h"   /* ray_symimp_io_failed: a failed intern that was the file's */
 #include "vec/str.h"
 #include "core/pool.h"
 #include "core/profile.h"
@@ -253,7 +254,8 @@ ray_err_t ray_col_stream_append(ray_col_stream_t* w,
             }
             /* The intern declines a cancelled batch as well as a failed
              * allocation; report the cancel as one. */
-            if (!ok) return ray_interrupted() ? RAY_ERR_CANCEL : RAY_ERR_OOM;
+            if (!ok) return ray_interrupted() ? RAY_ERR_CANCEL
+                          : ray_symimp_io_failed(ray_sym_domain_import(w->dom)) ? RAY_ERR_IO : RAY_ERR_OOM;
             for (int64_t i = 0; i < count; i++) {
                 if (ids[i] < 0 || (uint64_t)ids[i] >= UINT32_MAX) return RAY_ERR_RANGE;
                 u.pos[i] = (uint32_t)ids[i]; if (!ids[i]) w->had_nulls = true;

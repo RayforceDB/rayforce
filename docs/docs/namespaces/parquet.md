@@ -198,28 +198,38 @@ For example:
 (.parquet.parted {compress: true rows: 262144} "events.parquet" "/tmp/events-db" 'events)
 ```
 
-`.parquet.splayed` also takes `symfile`: `'shared` (the default) writes one
-`.sym` for every `SYM` column; `'column` gives each `SYM` column a symbol file
-of its own, `.<column>.sym` next to the column file, so a scan of one column
-(`like`, a grouping that resolves its strings) reads that column's strings
-only. A string that several columns hold is then stored once per column.
-`.db.splayed.get` finds the per-column files by themselves. Any other value is
-a `domain` error, and `.parquet.parted` refuses `'column`: every partition of a
-parted table resolves over the one root `.sym`.
+`.parquet.splayed` also takes `symfile`: `'column` (the default) gives each
+`SYM` column a symbol file of its own, `.<column>.sym` next to the column file,
+so a scan of one column (`like`, a grouping that resolves its strings) reads
+that column's strings only; `'shared` writes one `.sym` for every `SYM` column.
+A string that several columns hold is stored once per column under `'column`.
+A join on two such columns matches their strings: when the key rows of both
+sides are at most 4096 together, it can intern those rows' strings into the
+process's runtime symbol table, where they stay for the life of the process.
+Symbol files are written uncompressed under either layout, also with
+`compress: true`. `.db.splayed.get` finds the per-column files by themselves.
+Any other value is a `domain` error, and `.parquet.parted` refuses `'column`
+(its default is `'shared`): every partition of a parted table resolves over
+the one root `.sym`. A table imported with per-column files is appended to
+without a symbol-file path, `(.db.splayed.append "/tmp/hits" t)`: each new
+string goes into its column's own file. `(.db.splayed.append "/tmp/hits" t
+"/tmp/hits/.sym")` is a `domain` error for such a table.
 
 ```lisp
-(.parquet.splayed {types: [I64 SYM SYM] symfile: 'column} "hits.parquet" "/tmp/hits")
+(.parquet.splayed {types: [I64 SYM SYM] symfile: 'shared} "hits.parquet" "/tmp/hits")
 ```
 
 When every `SYM` column chunk of the source holds its strings in a dictionary
 page (the column chunk's encoding statistics say so), both conversions write
-the same files at any worker count: the symbol file takes the dictionaries'
-strings row group by row group in file order, and by column within a row group,
-as one worker reads them, and each partition's `SYM` columns record the symbol
-count one worker leaves after the partition's row groups. Only the symbol
-file's index (`.sym.ix`) and its hash sidecar (`.sym.ixh`) differ between two
-such imports: they record the identity of the symbol file they were written
-for. A chunk with strings outside
+the same files at any worker count: a symbol file takes the dictionaries'
+strings row group by row group in file order, as one worker reads them (the
+one `.sym` of `'shared` and of `.parquet.parted` by column within a row group;
+under `'column` each `.<column>.sym` its own column's, the same whenever that
+column's chunks are all dictionaries), and each partition's `SYM` columns
+record the symbol count one worker leaves after the partition's row groups.
+Only each symbol file's index (`.sym.ix`, `.<column>.sym.ix`) and hash sidecar
+(`.sym.ixh`, `.<column>.sym.ixh`) differ between two such imports: they record
+the identity of the symbol file they were written for. A chunk with strings outside
 its dictionary page (a writer's fallback to plain pages once a dictionary grows
 large, or a column written without one) takes its strings in the order the
 workers reach them, unless the import passes `reproducible: true`.
