@@ -6486,13 +6486,12 @@ static void binary_range(ray_op_t* op, int8_t out_type,
                 } else if (idiv_i64_inline_gate) {
                     /* Gate rides inside the divide loop: each element is read
                      * once, range-checked in-register, and divided by the
-                     * vectorizable double kernel.  If any element (or a null,
-                     * which is INT64_MIN and therefore out of range) failed the
-                     * check, the whole range is recomputed by the exact int64
-                     * kernel — the same all-or-nothing decision the pre-pass
-                     * gate makes, without the extra streaming pass. */
-                    /* A null row of an operand that holds nulls passes the
-                     * gate: whatever lands on it, the caller's null pass
+                     * vectorizable double kernel.  If any non-null element
+                     * fails the check, the whole range is recomputed by the
+                     * exact int64 kernel — the same all-or-nothing decision
+                     * the pre-pass gate makes, without the extra streaming
+                     * pass.  A null row of an operand that holds nulls passes
+                     * the gate: whatever lands on it, the caller's null pass
                      * puts the null there (lx / rx: the sentinel, else 0,
                      * which is in range anyway). */
                     int bad = 0;
