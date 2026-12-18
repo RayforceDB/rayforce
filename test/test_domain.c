@@ -40,6 +40,7 @@
 #include "app/repl.h"      /* ray_repl_run_file: the REPL display */
 #include <rayforce.h>
 #include "mem/heap.h"
+#include "core/runtime.h"   /* __RUNTIME->ram_limit: the memory the named reads leave */
 #include "table/sym.h"
 #include "table/domain.h"
 #include "table/symimp.h"   /* ray_symimp_stats_t: the import dictionary's counts */
@@ -3473,6 +3474,60 @@ static test_result_t test_domain_preload_named(void) {
     PASS();
 }
 
+/* The named read stays within half the memory the heap leaves: the RAM
+ * limit less the committed heap, or the anonymous watermark less it when
+ * that is less (an instance's -m share).  With less room than that the
+ * reader faults its entries (no EV_NAMED); with room, they are read.
+ * RAY_SYM_PRELOAD=0 reads none, =1 reads them whatever the room. */
+#if defined(__linux__)
+static bool dom_named_room_run(ray_t* t, const char* sym, const char* q, int64_t lim, int64_t wm,
+                               int want) {
+    if (!dom_preload_evict(t, sym)) return false;
+    int64_t lim0 = __RUNTIME->ram_limit, wm0 = ray_heap_anon_watermark();
+    g_named_ev = 0;
+    if (lim) __RUNTIME->ram_limit = lim;
+    if (wm) ray_heap_set_anon_watermark(wm);
+    bool ok = dom_named_count(q, 10);
+    __RUNTIME->ram_limit = lim0;
+    ray_heap_set_anon_watermark(wm0);
+    return ok && g_named_ev == want;
+}
+#endif
+static test_result_t test_domain_preload_named_room(void) {
+#if defined(__linux__)
+    enum { N = 300000 };   /* ~11 MB of entries; rows g < 20000 name ~0.7 MB of them */
+    unsetenv("RAY_SYM_PRELOAD");
+    unsetenv("RAY_SYM_COLD");
+    ray_sym_domain_test_hook(dom_named_hook);
+    const char* dir = ray_test_tmp("/tmp/rayforce_test_domain_named_room");
+    char sym[1100];
+    TEST_ASSERT_EQ_I(dom_preload_table(dir, sym, sizeof sym, N, "nr", 1), RAY_OK);
+    ray_t* t = ray_splay_load(dir, sym);
+    TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("pnr_t", 5), t), RAY_OK);
+    const char* few = "(count (select {from: pnr_t by: {p: (substr s 0 4)} c: (count s) where: (< g 20000)}))";
+    const int64_t little = (int64_t)256 << 10;   /* room under twice the named bytes */
+    bool by_lim = dom_named_room_run(t, sym, few, ray_heap_anon_committed() + little, 0, 0);
+    bool by_wm  = dom_named_room_run(t, sym, few, 0, ray_heap_anon_committed() + little, 0);
+    bool room   = dom_named_room_run(t, sym, few, 0, 0, 1);
+    setenv("RAY_SYM_PRELOAD", "1", 1);
+    bool always = dom_named_room_run(t, sym, few, ray_heap_anon_committed() + little, 0, 1);
+    setenv("RAY_SYM_PRELOAD", "0", 1);
+    bool never  = dom_named_room_run(t, sym, few, 0, 0, 0);
+    unsetenv("RAY_SYM_PRELOAD");
+    ray_release(ray_eval_str("(set pnr_t 0)"));
+    ray_release(t);
+    ray_sym_domain_test_hook(NULL);
+    (void)ray_test_rm_rf(dir);
+    TEST_ASSERT(by_lim, "named entries read past half the room the RAM limit leaves");
+    TEST_ASSERT(by_wm, "named entries read past half the room the watermark leaves");
+    TEST_ASSERT(room, "named entries not read with room for them");
+    TEST_ASSERT(always, "RAY_SYM_PRELOAD=1: named entries not read");
+    TEST_ASSERT(never, "RAY_SYM_PRELOAD=0: named entries read");
+#endif
+    PASS();
+}
+
 /* One symbol file under two columns, as a table's shared file holds every
  * string column's strings: s (n strings "sa-...") then t (n others), and
  * the row numbers g; saved with `mode` (under RAY_COMPRESS_ON, opened
@@ -5991,6 +6046,7 @@ const test_entry_t domain_entries[] = {
     { "domain/preload_readers", test_domain_preload_readers, domain_rt_setup, domain_rt_teardown },
     { "domain/preload_cancel", test_domain_preload_cancel, domain_rt_setup, domain_rt_teardown },
     { "domain/preload_named", test_domain_preload_named, domain_rt_setup, domain_rt_teardown },
+    { "domain/preload_named_room", test_domain_preload_named_room, domain_rt_setup, domain_rt_teardown },
     { "domain/preload_named_shared", test_domain_preload_named_shared, domain_rt_setup, domain_rt_teardown },
     { "domain/preload_named_fused", test_domain_preload_named_fused, domain_rt_setup, domain_rt_teardown },
     { "domain/compress_torn_tail", test_domain_compress_torn_tail, domain_setup, domain_teardown },

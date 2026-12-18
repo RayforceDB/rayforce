@@ -2134,6 +2134,13 @@ typedef struct {
 
 static void dom_preload_cancel_for_test(void);   /* the RAY_SYM_DOMAIN_CANCEL_PRELOAD phase */
 
+/* RAY_SYM_PRELOAD: -1 (unset) by the memory left; 0 never; 1 always.  It
+ * steers the whole read (dom_preload) and the named one (dom_want_named). */
+static int dom_preload_mode(void) {
+    const char* e = getenv("RAY_SYM_PRELOAD");
+    return (e && *e) ? atoi(e) : -1;
+}
+
 static void dom_preload_fn(void* raw, uint32_t wid, int64_t c0, int64_t c1) {
     (void)wid;
     const dom_pl_ctx_t* x = (const dom_pl_ctx_t*)raw;
@@ -2170,8 +2177,7 @@ static int dom_preload(ray_sym_domain_t* d, int64_t headroom) {
     bool mapped = d->map != NULL;
     dom_unlock();
     if (done || !mapped || size < DOM_PL_MIN) return -1;
-    const char* e = getenv("RAY_SYM_PRELOAD");
-    int mode = (e && *e) ? atoi(e) : -1;   /* -1: by the memory left; 0 never; 1 always */
+    int mode = dom_preload_mode();
     if (mode == 0) return 0;
     bool trace = ray_env_flag("RAY_SYM_TRACE");
     int64_t lim = ray_sys_ram_limit();
@@ -2859,6 +2865,8 @@ static int64_t dom_nr_count(const ray_sym_domain_raw_t* r, const dom_nr_set_t* s
  * entries"); the public entry points below. */
 static void dom_want_named(const ray_sym_domain_raw_t* r, const dom_nr_set_t* s) {
 #if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    int mode = dom_preload_mode();
+    if (mode == 0) return;   /* RAY_SYM_PRELOAD=0: no read ahead, the reader faults them */
     ray_sym_domain_t* d = r->dom;
     dom_lock();   /* an append may remap the file */
     size_t size = d->map_size;
@@ -2884,9 +2892,10 @@ static void dom_want_named(const ray_sym_domain_raw_t* r, const dom_nr_set_t* s)
      * pages read ahead evicted again before the sweep reached them): there
      * the reader's own order and read-ahead take them.  The memory left is
      * the RAM limit's, or the anonymous watermark's when that is less: an
-     * instance of several on one box (-m) has its share, not the box. */
+     * instance of several on one box (-m) has its share, not the box.
+     * RAY_SYM_PRELOAD=1 reads them whatever the memory left. */
     int64_t lim = ray_sys_ram_limit();
-    if (lim > 0) {
+    if (mode < 0 && lim > 0) {
         int64_t committed = ray_heap_anon_committed();
         int64_t wm = ray_heap_anon_watermark();
         int64_t room = lim - committed;

@@ -233,7 +233,9 @@ void ray_sym_domain_raw_want(const ray_sym_domain_raw_t* r, int64_t n);
  * the codes of a SYM vector over the domain (from RAY_SYM_WANT_MIN cells,
  * when ray_sym_domain_raw_cold_rows finds them cold; marked by the pool
  * first).  Nothing is read when 64 of the named entries, spread over them,
- * are mostly resident.  RAY_SYM_TRACE prints what was read. */
+ * are mostly resident, nor when they would take more than half the memory
+ * the heap leaves.  RAY_SYM_PRELOAD=0 never reads them, =1 whatever the
+ * memory left; RAY_SYM_TRACE prints what was read. */
 void ray_sym_domain_raw_want_marked(const ray_sym_domain_raw_t* r, const uint64_t* bits, int64_t n);
 void ray_sym_domain_raw_want_lut(const ray_sym_domain_raw_t* r, const uint8_t* lut, uint8_t val,
                                  int64_t n);
