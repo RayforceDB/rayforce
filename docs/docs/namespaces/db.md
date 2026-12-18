@@ -120,7 +120,9 @@ Each thread caches at most 1024 partition tables, evicting the least recently mo
 
 Returns a single logical table assembled from every partition directory under `db_root/tbl_name/`. The result carries a virtual `MAPCOMMON` partition column derived from directory names, and every data column is a `RAY_PARTED_*` view over the segment files. Supported `select` shapes can prune partitions using literal bounds on the virtual column or on a date part of it (`(== (yyyy date) 2024)`), and on a data column whose partitions carry statistics (see below); see [Partition Pruning](../storage/index.md#partition-pruning) for admission limits and conservative declines.
 
-The directory names decide the key type and the partition order. `YYYY.MM.DD` names give a `date` column; `YYYY.MM.DD.HH.MM.SS` names (a real calendar date and a time of day, seconds precision, a year whose nanoseconds fit `int64` — about 1708 to 2292) give a `timestamp` `part` column, in chronological order; digit-only names give an `int64` `part` column and are ordered by value, so `1`, `2`, `10` load as `[1 2 10]` with no zero-padding; any other digit/dot names give a `sym` `part` column in name order. A set that mixes these forms, or holds an impossible date, time or year, is a `sym` set. A digit-only name that does not fit `int64` is rejected as `corrupt`, and the message names the directory.
+The directory names decide the key type and the partition order. Only names made of digits and dots take part in key inference. A name that starts with `.`, or that has any other character (`abc`, `-7`, `2024-01-15`), is skipped: it adds no partition and does not change the key type, so `abc` beside `1`, `2`, `10` still gives `[1 2 10]`. A plain file whose name is digits and dots is not skipped; it is read as a partition, and the mount fails.
+
+Among the names that take part, `YYYY.MM.DD` names give a `date` column; `YYYY.MM.DD.HH.MM.SS` names (a real calendar date and a time of day, seconds precision, a year whose nanoseconds fit `int64` — about 1708 to 2292) give a `timestamp` `part` column, in chronological order; digit-only names give an `int64` `part` column and are ordered by value, so `1`, `2`, `10` load as `[1 2 10]` with no zero-padding; any other digit/dot names (such as `1.5`) give a `sym` `part` column in name order. A set that mixes these forms, or holds an impossible date, time or year (such as `2024.02.30`), is a `sym` set. In a set where every name that takes part is digit-only, a name that does not fit `int64` is rejected as `corrupt`, and the message names one such directory (which one, when there are several, is not specified). If another name that takes part is present (a dotted name or a date), the set is a `sym` set and the overflowing name is an ordinary `sym` key. The order in which the filesystem lists entries is not part of the behavior: partitions are always returned in the key order above.
 
 !!! note "Compatibility"
     `YYYY.MM.DD.HH.MM.SS` names used to load as a `sym` `part` column; they now load as `timestamp`. Mixed sets are unchanged.
@@ -140,7 +142,33 @@ The directory names decide the key type and the partition order. `YYYY.MM.DD` na
 (select {from: trades where: (== date 2024.01.15)})
 ```
 
-Errors: `domain` (arity != 2, `tbl_name` invalid, or the root empty or over 1023 bytes), `type` (root not a string or name not a sym), `name` (sym ID unknown).
+### Partitions with different columns
+
+The first partition in key order (the earliest date or the smallest number, as described above, not the one written first) defines the table's schema: its column names, their order and their types. Columns are matched by position, not by name. Each later partition is checked against it when the table is mounted:
+
+- A later partition whose columns are a **prefix** of the first partition's (the same names and types, in the same order, with columns missing only from the end) is accepted. Its missing trailing columns read as nulls for its rows (`false` / `0` for `BOOL` and `U8`). See [Partitions without a column (ragged tables)](../storage/index.md#partitions-without-a-column-ragged-tables).
+- A later partition with **more** columns than the first one is refused, even when it is the newest. A column added to newer partitions only is not visible as a widening of the table. Mounting fails.
+- A later partition whose column at some position has a **different name or type** is refused. That covers a renamed or retyped column, columns in another order, and a missing column that is not at the end: the columns after the gap move to earlier positions and no longer match.
+- `SYM` columns are compared by type only. Partitions written at different dictionary sizes may store different index widths.
+
+A refusal is a `corrupt` error that names the partition directory, for example `parted <root>: partition 2024.01.16/t has 4 columns, expected at most 3 (from 2024.01.15)` or `parted <root>: partition 2024.01.17/t column 1 ('qty') does not match partition 2024.01.15 (name/type mismatch)`. Nothing is mounted. A first partition with no columns is also `corrupt`.
+
+```lisp
+(set root "/tmp/rayforce-parted-ragged")
+(set symfile (format "%/.sym" root))
+(.db.splayed.set (format "%/2024.01.15/t" root)
+                 (table ['sym 'price 'qty] (list ['AAPL] [150.5] [100])) symfile)
+;; A prefix of the first partition's columns: accepted, qty reads as 0Nl here
+(.db.splayed.set (format "%/2024.01.16/t" root)
+                 (table ['sym 'price] (list ['MSFT] [410.0])) symfile)
+(.db.parted.get root 't)
+;; A missing middle column (sym qty): refused with corrupt
+(.db.splayed.set (format "%/2024.01.17/t" root)
+                 (table ['sym 'qty] (list ['IBM] [10])) symfile)
+(try (.db.parted.get root 't) (fn [e] e))
+```
+
+Errors: `domain` (arity != 2, `tbl_name` invalid, or the root empty or over 1023 bytes), `type` (root not a string or name not a sym), `name` (sym ID unknown), `corrupt` (an all-digit partition set with a name that does not fit `int64`, or a partition whose columns do not match the first partition's, see [Partitions with different columns](#partitions-with-different-columns)).
 
 ### Pruning by partition statistics
 
