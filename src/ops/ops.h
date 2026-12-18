@@ -1152,6 +1152,11 @@ void        ray_graph_free(ray_graph_t* g);
  * expression compile_expr_dag was given whole was compiled, since the test
  * last set it to 0 (#2729). */
 extern _Thread_local uint32_t ray_graph_nodes_peak_for_test;
+/* Test seam: the forms the filtered update's walk for vectors read as rows
+ * (row_globals_walk) visited, and the if arms it typed, since the test last
+ * set them to 0 (#2729). */
+extern _Thread_local uint64_t ray_row_globals_visits_for_test;
+extern _Thread_local uint64_t ray_row_globals_arm_types_for_test;
 #endif
 
 /* Source ops */
