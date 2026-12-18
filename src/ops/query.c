@@ -15481,6 +15481,17 @@ static void dk_empty_fn(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
         if (any) { atomic_store_explicit(&c->found, true, memory_order_relaxed); return; }
     }
 }
+/* Whether an encoded SYM column of `tbl` has no empty cell, from its
+ * directory: its null count (an empty cell is the null id 0, which the
+ * chunks' bounds leave out).  1 none, 0 one at least, -1 not known so (no
+ * such column, or no exact count): the column is read for it
+ * (dk_has_empty). */
+static int dk_no_empty_enc(ray_t* tbl, int64_t sym) {
+    ray_col_meta_t m;
+    if (!ray_table_col_meta(tbl, sym, &m) || m.type != RAY_SYM || !m.enc || m.null_count < 0)
+        return -1;
+    return m.null_count == 0 ? 1 : 0;
+}
 static bool dk_has_empty(ray_t* C) {
     dk_empty_ctx_t c = { .type = C->type, .attrs = C->attrs };
     atomic_store_explicit(&c.found, false, memory_order_relaxed);
@@ -18283,7 +18294,7 @@ static bool dkh_build(dkh_t* c) {
         }
         if (kc) ray_release(kc);
         if (!ok) return false;
-        ray_profile_tick("derived key: values grouped");
+        ray_profile_tick("derived key: values grouped by key");
     }
 
     /* ranks by first value */
@@ -20888,18 +20899,25 @@ static ray_t* derived_key_over_values_al(ray_t* by_expr, ray_t* tbl, ray_t* col,
     if (nref != 1) return NULL;
     int64_t bound[32];
     if (!derived_key_expr_ok(by_expr, tbl, ref_syms[0], bound, 0)) return NULL;
-    ray_t* C = col ? col : tbl_col_or_null(tbl, ref_syms[0]);
-    int64_t n = ray_table_nrows(tbl);
-    if (!C || (C->type != RAY_STR && C->type != RAY_SYM) || !ray_is_vec(C) || C->len != n || n < 4096)
-        return NULL;
     /* A key of the column's lengths alone runs row by row, each length
      * read from the index: the bare length always, and arithmetic over it
      * when no cell is empty.  An empty cell's length is null, and
      * arithmetic over a vector holding nulls takes its slow path over
-     * every row, where once per value it runs over few. */
-    if (derived_key_len_only(by_expr, ref_syms[0], false) &&
-        (derived_key_len_bare(by_expr, ref_syms[0]) || !dk_has_empty(C)))
+     * every row, where once per value it runs over few.  An encoded
+     * column's directory tells (dk_no_empty): it is not read for it. */
+    const bool len_only = derived_key_len_only(by_expr, ref_syms[0], false);
+    int no_empty = -1;
+    if (len_only && !col) no_empty = dk_no_empty_enc(tbl, ref_syms[0]);
+    if (len_only && no_empty == 1) {
+        ray_profile_tick("derived key: lengths row-wise, no empty cell by the directory");
         return NULL;
+    }
+    if (len_only && derived_key_len_bare(by_expr, ref_syms[0])) return NULL;
+    ray_t* C = col ? col : tbl_col_or_null(tbl, ref_syms[0]);
+    int64_t n = ray_table_nrows(tbl);
+    if (!C || (C->type != RAY_STR && C->type != RAY_SYM) || !ray_is_vec(C) || C->len != n || n < 4096)
+        return NULL;
+    if (len_only && no_empty < 0 && !dk_has_empty(C)) return NULL;
     /* An inner select's text projection is of use to its caller only as a
      * text key: one the DAG types other than STR — SYM (every SYM op is
      * per code already), BOOL or numeric — stays row-wise before any work. */
