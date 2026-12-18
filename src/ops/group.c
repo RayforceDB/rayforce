@@ -8108,6 +8108,107 @@ static int group_order_pair_cmp(const void* a, const void* b) {
     return (fa > fb) - (fa < fb);
 }
 
+/* The dense stable order over the pool (the v2 engine's agg_ord_* passes):
+ * the row map uint32[nrows] filled with UINT32_MAX by chunks, each
+ * partition's first rows scattered into it — a row is the first of one
+ * group only, so the writes are disjoint, and a duplicate (corrupt state)
+ * overwrites one entry and shows as a short count at the end, the error
+ * the serial check raised — then two passes over chunks of the map: count
+ * the groups each chunk holds, and after a prefix over the chunks number
+ * them in row order. */
+typedef struct {
+    uint32_t*         map;          /* [nrows] */
+    int64_t           nrows;
+    int64_t           chunk;
+    group_ht_t*       part_hts;
+    const uint32_t*   part_offsets;
+    uint32_t*         group_out;
+    int64_t*          counts;       /* [chunks]: counts, then their prefix */
+    _Atomic(int)      fail;
+} group_order_dense_t;
+
+static void group_order_fill_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    group_order_dense_t* c = raw;
+    for (int64_t ch = start; ch < end; ch++) {
+        int64_t lo = ch * c->chunk, hi = lo + c->chunk < c->nrows ? lo + c->chunk : c->nrows;
+        memset(c->map + lo, 0xff, (size_t)(hi - lo) * sizeof(uint32_t));
+    }
+}
+
+static void group_order_scatter_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    group_order_dense_t* c = raw;
+    for (int64_t p = start; p < end; p++) {
+        group_ht_t* ph = &c->part_hts[p];
+        for (uint32_t gi = 0; gi < ph->grp_count; gi++) {
+            int64_t first;
+            memcpy(&first, ph->rows + (size_t)gi * ph->layout.row_stride + ph->layout.off_group_first, 8);
+            if (first < 0 || first >= c->nrows) {
+                atomic_store_explicit(&c->fail, 1, memory_order_relaxed);
+                return;
+            }
+            c->map[first] = c->part_offsets[p] + gi;
+        }
+    }
+}
+
+static void group_order_count_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    group_order_dense_t* c = raw;
+    for (int64_t ch = start; ch < end; ch++) {
+        int64_t lo = ch * c->chunk, hi = lo + c->chunk < c->nrows ? lo + c->chunk : c->nrows;
+        int64_t n = 0;
+        for (int64_t r = lo; r < hi; r++) n += c->map[r] != UINT32_MAX;
+        c->counts[ch] = n;
+    }
+}
+
+static void group_order_number_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    group_order_dense_t* c = raw;
+    for (int64_t ch = start; ch < end; ch++) {
+        int64_t lo = ch * c->chunk, hi = lo + c->chunk < c->nrows ? lo + c->chunk : c->nrows;
+        uint32_t out = (uint32_t)c->counts[ch];
+        for (int64_t r = lo; r < hi; r++) {
+            uint32_t flat = c->map[r];
+            if (flat != UINT32_MAX) c->group_out[flat] = out++;
+        }
+    }
+}
+
+/* group_out[flat] = the rank of the group's first row, over the pool: true,
+ * or false when the pool cannot take it (the caller orders serially); a
+ * bad or duplicate first row sets *bad.  A cancel is the caller's to see. */
+static bool group_order_dense_par(ray_pool_t* pool, group_ht_t* part_hts, uint32_t n_parts,
+                                  const uint32_t* part_offsets, uint32_t total_grps,
+                                  int64_t nrows, uint32_t* group_out, bool* bad) {
+    *bad = false;
+    if (!ray_pool_par_dispatch_ok(pool, nrows, 1 << 20)) return false;
+    int64_t chunk = (nrows + 1023) / 1024;   /* at most 1024 tasks, of 64K rows or more */
+    if (chunk < 65536) chunk = 65536;
+    int64_t n_chunks = (nrows + chunk - 1) / chunk;
+    ray_t *map_hdr = NULL, *cnt_hdr = NULL;
+    group_order_dense_t c = { .nrows = nrows, .chunk = chunk, .part_hts = part_hts,
+                              .part_offsets = part_offsets, .group_out = group_out, .fail = 0 };
+    c.map = (uint32_t*)scratch_alloc(&map_hdr, (size_t)nrows * sizeof(uint32_t));
+    c.counts = (int64_t*)scratch_alloc(&cnt_hdr, (size_t)n_chunks * sizeof(int64_t));
+    if (!c.map || !c.counts) { scratch_free(map_hdr); scratch_free(cnt_hdr); return false; }
+    ray_pool_dispatch_n(pool, group_order_fill_fn, &c, (uint32_t)n_chunks);
+    if (!pool_cancelled(pool)) ray_pool_dispatch_n(pool, group_order_scatter_fn, &c, n_parts);
+    if (!pool_cancelled(pool) && !atomic_load_explicit(&c.fail, memory_order_relaxed))
+        ray_pool_dispatch_n(pool, group_order_count_fn, &c, (uint32_t)n_chunks);
+    if (!pool_cancelled(pool) && !atomic_load_explicit(&c.fail, memory_order_relaxed)) {
+        int64_t cum = 0;
+        for (int64_t ch = 0; ch < n_chunks; ch++) { int64_t k = c.counts[ch]; c.counts[ch] = cum; cum += k; }
+        if (cum != (int64_t)total_grps) c.fail = 1;
+        else ray_pool_dispatch_n(pool, group_order_number_fn, &c, (uint32_t)n_chunks);
+    }
+    *bad = atomic_load_explicit(&c.fail, memory_order_relaxed) != 0;
+    scratch_free(map_hdr); scratch_free(cnt_hdr);
+    return true;
+}
+
 /* Selection-aware group iteration gate.  When a WHERE leaves fewer than
  * nrows >> SEL_MATCH_GATE_SHIFT survivors, the high-card group build iterates
  * the survivor row list (match_idx) instead of scanning all nrows with a
@@ -22708,6 +22809,14 @@ v2_emit:;
                     goto cleanup;
                 }
             } else {
+            bool bad = false;
+            if (group_order_dense_par(pool, part_hts, radix_n_parts, part_offsets,
+                                      total_grps, nrows, group_out, &bad)) {
+                if (pool_cancelled(pool)) { result = ray_error("cancel", NULL); goto cleanup; }
+                if (bad) { result = ray_error("group", "failed to order all groups"); goto cleanup; }
+                ray_profile_tick("group: first-seen order over the pool");
+                goto group_order_done;
+            }
             ray_t* first_hdr = NULL;
             uint32_t* first_to_flat = (uint32_t*)scratch_alloc(
                 &first_hdr, (size_t)row_count * sizeof(uint32_t));
@@ -22746,6 +22855,7 @@ v2_emit:;
                 result = ray_error("group", "failed to order all groups");
                 goto cleanup;
             }
+            group_order_done:;
             }
         }
 

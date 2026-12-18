@@ -973,6 +973,53 @@ static inline bool bp_grow_bufs(join_radix_bp_ctx_t* c, uint32_t p,
  * PROBE/BUILD roles, not logical left/right.  Under the build-side swap the
  * physical right becomes the build side and physical left the probe side.
  * Logical left/right is restored at the consolidation remap in exec_join. */
+/* The partitions' pairs into the contiguous l_idx / r_idx (int32 widened),
+ * one task a partition at its offset in the output: the copy of a large
+ * join was a serial pass over every pair. */
+typedef struct {
+    int32_t* const* pp_l;
+    int32_t* const* pp_r;
+    const int64_t*  part_counts;
+    const int64_t*  part_off;
+    int64_t*        l_idx;
+    int64_t*        r_idx;
+    bool            swap;
+} join_consolidate_ctx_t;
+
+static void join_consolidate_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    join_consolidate_ctx_t* c = raw;
+    for (int64_t p = start; p < end; p++) {
+        int64_t cnt = c->part_counts[p];
+        if (cnt <= 0 || !c->pp_l[p] || !c->pp_r[p]) continue;
+        const int32_t* pl = c->pp_l[p];   /* PROBE side rows */
+        const int32_t* pr = c->pp_r[p];   /* BUILD side rows */
+        int64_t* lo = c->l_idx + c->part_off[p];
+        int64_t* ro = c->r_idx + c->part_off[p];
+        if (c->swap) for (int64_t j = 0; j < cnt; j++) { lo[j] = pr[j]; ro[j] = pl[j]; }
+        else         for (int64_t j = 0; j < cnt; j++) { lo[j] = pl[j]; ro[j] = pr[j]; }
+    }
+}
+
+/* l_idx[i] == i for every i < n, chunk by chunk over the pool. */
+typedef struct {
+    const int64_t* l_idx;
+    int64_t        n;
+    int64_t        chunk;
+    _Atomic(int)   differs;
+} join_identity_ctx_t;
+
+static void join_identity_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    join_identity_ctx_t* c = raw;
+    for (int64_t ch = start; ch < end; ch++) {
+        if (atomic_load_explicit(&c->differs, memory_order_relaxed)) return;
+        int64_t lo = ch * c->chunk, hi = lo + c->chunk < c->n ? lo + c->chunk : c->n;
+        for (int64_t i = lo; i < hi; i++)
+            if (c->l_idx[i] != i) { atomic_store_explicit(&c->differs, 1, memory_order_relaxed); return; }
+    }
+}
+
 static void join_radix_build_probe_fn(void* raw, uint32_t wid, int64_t task_start, int64_t task_end) {
     (void)wid; (void)task_end;
     join_radix_bp_ctx_t* c = (join_radix_bp_ctx_t*)raw;
@@ -2228,19 +2275,48 @@ static ray_t* exec_join_flat(ray_graph_t* g, ray_op_t* op, ray_t* left_table, ra
                 return ray_error("oom", NULL);
             }
 
-            /* Copy per-partition results into contiguous arrays (int32→int64 widen) */
+            /* Copy per-partition results into contiguous arrays (int32→int64
+             * widen), each partition at its prefix offset; over the pool
+             * when it is a large copy. */
             int64_t off = 0;
-            for (uint32_t rp2 = 0; rp2 < n_rparts; rp2++) {
-                int64_t cnt = part_counts[rp2];
-                if (cnt > 0 && pp_l[rp2] && pp_r[rp2]) {
-                    for (int64_t j = 0; j < cnt; j++) {
-                        int32_t probe_row = pp_l[rp2][j];   /* PROBE side row */
-                        int32_t build_row = pp_r[rp2][j];   /* BUILD side row */
-                        l_idx[off + j] = (int64_t)(swap ? build_row : probe_row);
-                        r_idx[off + j] = (int64_t)(swap ? probe_row : build_row);
-                    }
-                    off += cnt;
+            ray_t* poff_hdr = NULL;
+            int64_t* poff = n_rparts > 1 && ray_pool_par_dispatch_ok(pool, pair_count, 1 << 20)
+                          ? (int64_t*)scratch_alloc(&poff_hdr, (size_t)n_rparts * sizeof(int64_t)) : NULL;
+            bool cancel = false;
+            if (poff) {
+                for (uint32_t rp2 = 0; rp2 < n_rparts; rp2++) {
+                    poff[rp2] = off;
+                    if (part_counts[rp2] > 0 && pp_l[rp2] && pp_r[rp2]) off += part_counts[rp2];
                 }
+                join_consolidate_ctx_t cc = { .pp_l = pp_l, .pp_r = pp_r, .part_counts = part_counts,
+                                              .part_off = poff, .l_idx = l_idx, .r_idx = r_idx, .swap = swap };
+                ray_pool_dispatch_n(pool, join_consolidate_fn, &cc, n_rparts);
+                ray_profile_tick("join: consolidated pairs over the pool");
+                scratch_free(poff_hdr);
+                cancel = pool_cancelled(pool);   /* a skipped partition's pairs are unwritten */
+            } else {
+                /* a small copy, or no room for the offsets: one pass here */
+                join_consolidate_ctx_t cc = { .pp_l = pp_l, .pp_r = pp_r, .part_counts = part_counts,
+                                              .part_off = &off, .l_idx = l_idx, .r_idx = r_idx, .swap = swap };
+                for (uint32_t rp2 = 0; rp2 < n_rparts; rp2++) {
+                    cc.pp_l = pp_l + rp2; cc.pp_r = pp_r + rp2; cc.part_counts = part_counts + rp2;
+                    join_consolidate_fn(&cc, 0, 0, 1);
+                    if (part_counts[rp2] > 0 && pp_l[rp2] && pp_r[rp2]) off += part_counts[rp2];
+                }
+            }
+            if (cancel) {
+                scratch_free(l_idx_hdr); scratch_free(r_idx_hdr);
+                l_idx_hdr = NULL; r_idx_hdr = NULL;
+                for (uint32_t rp2 = 0; rp2 < n_rparts; rp2++) {
+                    if (pp_l_hdr[rp2]) scratch_free(pp_l_hdr[rp2]);
+                    if (pp_r_hdr[rp2]) scratch_free(pp_r_hdr[rp2]);
+                }
+                scratch_free(pp_meta_hdr);
+                scratch_free(pcounts_hdr);
+                if (matched_right_hdr) scratch_free(matched_right_hdr);
+                matched_right_hdr = NULL;
+                join_keys_drop(key_vecs_hdr, key_slots);
+                return ray_error("cancel", NULL);
             }
 
             /* FULL OUTER: append unmatched right rows */
@@ -2519,8 +2595,25 @@ join_gather:;
      * do not rewrite metadata on these shared objects below. */
     bool left_identity = join_type == 1 && pair_count == left_rows;
     if (left_identity) {
-        for (int64_t i = 0; i < pair_count; i++) {
+        /* the first rows answer a reordered join at once; past them the
+         * rest is checked over the pool */
+        int64_t head = pair_count < 65536 ? pair_count : 65536;
+        for (int64_t i = 0; i < head; i++)
             if (l_idx[i] != i) { left_identity = false; break; }
+        if (left_identity && head < pair_count) {
+            join_identity_ctx_t ic = { .l_idx = l_idx, .n = pair_count, .differs = 0 };
+            ic.chunk = (pair_count + 1023) / 1024;
+            if (ic.chunk < 65536) ic.chunk = 65536;
+            int64_t chunks = (pair_count + ic.chunk - 1) / ic.chunk;
+            if (ray_pool_par_dispatch_ok(pool, pair_count, 1 << 20)) {
+                ray_pool_dispatch_n(pool, join_identity_fn, &ic, (uint32_t)chunks);
+                ray_profile_tick("join: left identity checked over the pool");
+                /* a skipped chunk is unchecked: not shared */
+                if (pool_cancelled(pool)) ic.differs = 1;
+                else if (atomic_load_explicit(&ic.differs, memory_order_relaxed))
+                    ray_profile_tick("join: left identity differs past its first rows");
+            } else join_identity_fn(&ic, 0, 0, chunks);
+            left_identity = !atomic_load_explicit(&ic.differs, memory_order_relaxed);
         }
     }
     result = ray_table_new(left_ncols + right_ncols);

@@ -28127,6 +28127,7 @@ typedef struct {
     const int64_t*  grp_cnt;
     int64_t*        odata;
     int64_t         sym_cap_bound; /* SYM: cap per-group HT at 2*domain_count (else 0) */
+    int64_t         big_min;    /* groups of this many rows or more: cd_big_group's */
     _Atomic(int32_t) oom;
 } cdpg_buf_par_ctx_t;
 
@@ -28169,6 +28170,7 @@ static void cdpg_buf_par_fn(void* vctx, uint32_t worker_id,
     for (int64_t gi = start; gi < end; gi++) {
         int64_t cnt = ctx->grp_cnt[gi];
         if (cnt == 0) { ctx->odata[gi] = 0; continue; }
+        if (cnt >= ctx->big_min) continue;   /* counted over the pool after */
         const int64_t* idxs = &ctx->idx_buf[ctx->offsets[gi]];
 
         uint64_t cap = (uint64_t)cnt * 2;
@@ -28228,6 +28230,172 @@ static void cdpg_buf_par_fn(void* vctx, uint32_t worker_id,
     }
 }
 #undef CDPG_BUF_INSERT
+
+/* One group too large for a task of its own (a single group of most rows
+ * ran on one worker while the others idled): its values are partitioned by
+ * the top bits of their hash into P buckets — every copy of a value lands
+ * in one bucket, so the group's count is the sum of the buckets' — and the
+ * buckets are deduped by the pool, each table a few hundred KB.  Three
+ * dispatches: count each task's values per bucket, scatter them, dedup
+ * each bucket.  The tasks cut the group's rows into about eight per
+ * worker, so the histograms stay small whatever the group's size. */
+typedef struct {
+    const cdpg_buf_par_ctx_t* src;
+    const int64_t*  idxs;       /* the group's rows */
+    int64_t         cnt;
+    uint32_t        shift;      /* 64 - bucket bits */
+    int64_t         nb;         /* buckets */
+    int64_t         grain;      /* rows a task */
+    int64_t*        hist;       /* [tasks * nb]: counts, then cursors */
+    int64_t*        vals;       /* [cnt], by bucket */
+    int64_t*        boff;       /* [nb + 1] */
+    int64_t*        bcnt;       /* [nb]: distinct values of each bucket */
+    _Atomic(int32_t) oom;
+} cd_big_ctx_t;
+
+static inline int64_t cd_big_val(const cdpg_buf_par_ctx_t* c, int64_t r) {
+    if (c->is_f64) return canon_f64_key(((const double*)c->base)[r]);
+    switch (c->esz) {
+    case 1:  return (int64_t)((const uint8_t*)c->base)[r];
+    case 2:  return (int64_t)((const int16_t*)c->base)[r];
+    case 4:  return (int64_t)((const int32_t*)c->base)[r];
+    default: return ((const int64_t*)c->base)[r];
+    }
+}
+
+static inline uint64_t cd_big_hash(int64_t v) {
+    uint64_t h = (uint64_t)v * CDPG_BUF_HASH_K1;
+    return h ^ (h >> 33);
+}
+
+static void cd_big_hist_fn(void* vctx, uint32_t worker_id, int64_t start, int64_t end) {
+    (void)worker_id;
+    cd_big_ctx_t* c = (cd_big_ctx_t*)vctx;
+    int64_t* h = c->hist + (start / c->grain) * c->nb;
+    for (int64_t i = start; i < end; i++)
+        h[cd_big_hash(cd_big_val(c->src, c->idxs[i])) >> c->shift]++;
+}
+
+static void cd_big_scat_fn(void* vctx, uint32_t worker_id, int64_t start, int64_t end) {
+    (void)worker_id;
+    cd_big_ctx_t* c = (cd_big_ctx_t*)vctx;
+    int64_t* cur = c->hist + (start / c->grain) * c->nb;
+    for (int64_t i = start; i < end; i++) {
+        int64_t v = cd_big_val(c->src, c->idxs[i]);
+        c->vals[cur[cd_big_hash(v) >> c->shift]++] = v;
+    }
+}
+
+/* A bucket's table starts at CD_BIG_START slots on the stack and grows as
+ * the partitioned kernel's does (cdpg_dedup_fn): to its full size (twice
+ * the bucket's values) while most values so far were new, else four times
+ * over, so a bucket of few distinct values stays small. */
+#define CD_BIG_START 1024
+#define CD_BIG_MIN   (1 << 18)   /* rows: a smaller group keeps a task of its own */
+static void cd_big_dedup_fn(void* vctx, uint32_t worker_id, int64_t start, int64_t end) {
+    (void)worker_id;
+    cd_big_ctx_t* c = (cd_big_ctx_t*)vctx;
+    for (int64_t b = start; b < end; b++) {
+        const int64_t* vals = c->vals + c->boff[b];
+        int64_t n = c->boff[b + 1] - c->boff[b];
+        c->bcnt[b] = 0;
+        if (n == 0) continue;
+        uint64_t full = 32;
+        while (full < (uint64_t)n * 2) full <<= 1;
+        if (c->src->sym_cap_bound && full > (uint64_t)c->src->sym_cap_bound)
+            full = (uint64_t)c->src->sym_cap_bound;   /* SYM distinct <= domain_count */
+        uint64_t cap = full < CD_BIG_START ? full : CD_BIG_START;
+        int64_t first[CD_BIG_START];
+        memset(first, 0, (size_t)cap * sizeof(int64_t));
+        int64_t* set = first;
+        ray_t* hdr = NULL;
+        uint64_t mask = cap - 1;
+        int64_t distinct = 0;
+        int saw_zero = 0;
+        for (int64_t i = 0; i < n; i++) {
+            int64_t v = vals[i];
+            if (RAY_UNLIKELY(v == 0)) {
+                if (!saw_zero) { saw_zero = 1; distinct++; }
+                continue;
+            }
+            uint64_t slot = cd_big_hash(v) & mask;
+            for (;;) {
+                int64_t cur = set[slot];
+                if (cur == 0) { set[slot] = v; distinct++; break; }
+                if (cur == v) break;
+                slot = (slot + 1) & mask;
+            }
+            if (cap < full && (uint64_t)(distinct - saw_zero) * 2 > cap) {
+                uint64_t ncap = (uint64_t)(distinct - saw_zero) * 2 > (uint64_t)(i + 1) ? full : cap * 4;
+                if (ncap > full) ncap = full;
+                ray_t* nh = NULL;
+                int64_t* ns = (int64_t*)scratch_calloc(&nh, (size_t)ncap * sizeof(int64_t));
+                if (!ns) {
+                    if (hdr) scratch_free(hdr);
+                    atomic_store_explicit(&c->oom, 1, memory_order_relaxed);
+                    return;
+                }
+                uint64_t nmask = ncap - 1;
+                for (uint64_t k = 0; k < cap; k++) {
+                    if (set[k] == 0) continue;
+                    uint64_t q = cd_big_hash(set[k]) & nmask;
+                    while (ns[q] != 0) q = (q + 1) & nmask;
+                    ns[q] = set[k];
+                }
+                if (hdr) scratch_free(hdr);
+                hdr = nh; set = ns; cap = ncap; mask = nmask;
+            }
+        }
+        if (hdr) scratch_free(hdr);
+        c->bcnt[b] = distinct;
+    }
+}
+
+/* The distinct values of one group's cnt rows idxs, or -1 when its buffers
+ * cannot be had (the caller then counts the group in a task of its own). */
+static int64_t cd_big_group(const cdpg_buf_par_ctx_t* src, ray_pool_t* pool,
+                            const int64_t* idxs, int64_t cnt) {
+    uint32_t bits = 6;   /* about 32K values a bucket, 64 to 1024 buckets */
+    while (bits < 10 && (cnt >> bits) > (1 << 15)) bits++;
+    int64_t nb = (int64_t)1 << bits;
+    int64_t nw = ray_pool_total_workers(pool);
+    int64_t grain = (cnt + nw * 8 - 1) / (nw * 8);
+    grain = (grain + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS * RAY_MORSEL_ELEMS;
+    uint32_t tasks = 0;
+    ray_pool_dispatch_geometry(pool, cnt, grain, &tasks, &grain);
+    cd_big_ctx_t c = { .src = src, .idxs = idxs, .cnt = cnt, .shift = 64 - bits,
+                       .nb = nb, .grain = grain, .oom = 0 };
+    ray_t *h_hdr = NULL, *v_hdr = NULL, *o_hdr = NULL;
+    c.hist = (int64_t*)scratch_calloc(&h_hdr, (size_t)tasks * (size_t)nb * sizeof(int64_t));
+    c.vals = (int64_t*)scratch_alloc(&v_hdr, (size_t)cnt * sizeof(int64_t));
+    c.boff = (int64_t*)scratch_alloc(&o_hdr, (size_t)(2 * nb + 1) * sizeof(int64_t));
+    int64_t out = -1;
+    if (c.hist && c.vals && c.boff) {
+        c.bcnt = c.boff + nb + 1;
+        ray_pool_dispatch_grain(pool, cd_big_hist_fn, &c, cnt, grain);
+        if (!pool_cancelled(pool)) {
+            int64_t cum = 0;
+            for (int64_t b = 0; b < nb; b++) {
+                c.boff[b] = cum;
+                for (uint32_t t = 0; t < tasks; t++) {
+                    int64_t k = c.hist[(int64_t)t * nb + b];
+                    c.hist[(int64_t)t * nb + b] = cum;
+                    cum += k;
+                }
+            }
+            c.boff[nb] = cum;
+            ray_pool_dispatch_grain(pool, cd_big_scat_fn, &c, cnt, grain);
+        }
+        if (!pool_cancelled(pool)) ray_pool_dispatch_n(pool, cd_big_dedup_fn, &c, (uint32_t)nb);
+        /* a cancel: the caller answers it */
+        if (!pool_cancelled(pool) && !atomic_load_explicit(&c.oom, memory_order_relaxed)) {
+            out = 0;
+            for (int64_t b = 0; b < nb; b++) out += c.bcnt[b];
+        }
+    }
+    scratch_free(h_hdr); scratch_free(v_hdr); scratch_free(o_hdr);
+    return out;
+}
 
 /* Per-group row slices (grp_cnt / offsets / idx_buf) from row_gid, for
  * the per-group-slice consumers (count_distinct_per_group_buf,
@@ -29528,9 +29696,41 @@ static ray_t* count_distinct_per_group_buf(ray_t* inner_expr, ray_t* tbl,
                 .grp_cnt   = grp_cnt,
                 .odata     = odata,
                 .sym_cap_bound = sym_cap_bound,
+                .big_min   = INT64_MAX,
                 .oom       = 0,
             };
-            ray_group_dispatch(cdpg_buf_par_fn, &pctx, grp_cnt, n_groups);
+            /* A group of more than twice a worker's share of the rows, and
+             * at least CD_BIG_MIN of them, would hold the dispatch on one
+             * worker: such groups are counted one at a time over the whole
+             * pool (cd_big_group), the others one task per group as before,
+             * their cost to the dispatch without the large ones. */
+            int64_t total = 0, nw = ray_pool_total_workers(pool);
+            for (int64_t gi = 0; gi < n_groups; gi++) total += grp_cnt[gi];
+            int64_t big_min = total * 2 / nw + 1;
+            if (big_min < CD_BIG_MIN) big_min = CD_BIG_MIN;
+            int64_t n_big = 0;
+            if (ray_pool_par_dispatch_ok(pool, total, CD_BIG_MIN))
+                for (int64_t gi = 0; gi < n_groups; gi++) n_big += grp_cnt[gi] >= big_min;
+            ray_t* cost_hdr = NULL;
+            const int64_t* cost = grp_cnt;
+            if (n_big) {
+                int64_t* cc = (int64_t*)scratch_alloc(&cost_hdr, (size_t)n_groups * sizeof(int64_t));
+                if (cc) {
+                    for (int64_t gi = 0; gi < n_groups; gi++) cc[gi] = grp_cnt[gi] >= big_min ? 0 : grp_cnt[gi];
+                    cost = cc;
+                    pctx.big_min = big_min;
+                    ray_profile_tick("count-distinct: large group over the pool");
+                }
+            }
+            ray_group_dispatch(cdpg_buf_par_fn, &pctx, cost, n_groups);
+            scratch_free(cost_hdr);
+            for (int64_t gi = 0; gi < n_groups && pctx.big_min != INT64_MAX; gi++) {
+                if (grp_cnt[gi] < pctx.big_min) continue;
+                if (pool_cancelled(pool) || atomic_load_explicit(&pctx.oom, memory_order_relaxed)) break;
+                int64_t d = cd_big_group(&pctx, pool, &idx_buf[offsets[gi]], grp_cnt[gi]);
+                if (d < 0) atomic_store_explicit(&pctx.oom, 1, memory_order_relaxed);
+                else odata[gi] = d;
+            }
             /* a cancel skips the groups it lands before: their counts are
              * unwritten */
             if (pool_cancelled(pool)) {
@@ -29765,6 +29965,18 @@ static inline int64_t key_read_i64(const void* d, int64_t idx,
     }
 }
 
+/* The slot hash of a single key's cell (the table rgid_insert_fn builds and
+ * rgid_probe_fn / rgid_probe_serial / the group map probe).  Mixed twice:
+ * a multiply alone leaves the low bits of a cell with zero low bits (an
+ * F64 key's bits: 3.0 is 0x4008000000000000) at zero, and the slots of a
+ * small table then fall a hundred apart in long chains. */
+static inline uint64_t rgid_key_hash(int64_t v) {
+    uint64_t h = (uint64_t)v * 0x9E3779B97F4A7C15ULL;
+    h ^= h >> 32;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    return h ^ (h >> 29);
+}
+
 /* Parallel row→gid probe.  Hash table is read-only by the time the probe
  * runs (the insert phase that built it is single-threaded), so each
  * worker can process its row range independently with no synchronisation.
@@ -29831,8 +30043,7 @@ static void rgid_probe_fn(void* ctx_, uint32_t worker_id,
             if (f == RAY_SEL_ALL) {
                 for (int64_t r = s_lo; r < s_hi; r++) {
                     int64_t rv = key_read_i64(x->orig_key_data, r, x->okt, x->okt_attrs);
-                    uint64_t h = (uint64_t)rv * 0x9E3779B97F4A7C15ULL;
-                    h ^= h >> 33;
+                    uint64_t h = rgid_key_hash(rv);
                     uint64_t sl = h & mask;
                     int64_t found = -1;
                     for (;;) {
@@ -29862,8 +30073,7 @@ static void rgid_probe_fn(void* ctx_, uint32_t worker_id,
                     continue;
                 }
                 int64_t rv = key_read_i64(x->orig_key_data, r, x->okt, x->okt_attrs);
-                uint64_t h = (uint64_t)rv * 0x9E3779B97F4A7C15ULL;
-                h ^= h >> 33;
+                uint64_t h = rgid_key_hash(rv);
                 uint64_t sl = h & mask;
                 int64_t found = -1;
                 for (;;) {
@@ -29881,8 +30091,7 @@ static void rgid_probe_fn(void* ctx_, uint32_t worker_id,
 
     for (int64_t r = start; r < end; r++) {
         int64_t rv = key_read_i64(x->orig_key_data, r, x->okt, x->okt_attrs);
-        uint64_t h = (uint64_t)rv * 0x9E3779B97F4A7C15ULL;
-        h ^= h >> 33;
+        uint64_t h = rgid_key_hash(rv);
         uint64_t s = h & mask;
         int64_t found = -1;
         for (;;) {
@@ -29902,8 +30111,7 @@ static __attribute__((noinline)) void rgid_probe_serial(const void* key, int8_t 
                                                         int64_t* row_gid) {
     for (int64_t r = 0; r < n; r++) {
         int64_t rv = key_read_i64(key, r, kt, attrs);
-        uint64_t h = (uint64_t)rv * 0x9E3779B97F4A7C15ULL;
-        h ^= h >> 33;
+        uint64_t h = rgid_key_hash(rv);
         uint64_t s = h & mask;
         int64_t found = -1;
         for (;;) {
@@ -30059,8 +30267,7 @@ static void rgid_gk_fill_fn(void* ctx_, uint32_t wid, int64_t start, int64_t end
  * rgid_mk_probe_row's for a tuple */
 static inline uint64_t rgid_insert_hash(const int64_t* t, int nk) {
     if (nk == 1) {
-        uint64_t h = (uint64_t)t[0] * 0x9E3779B97F4A7C15ULL;
-        return h ^ (h >> 33);
+        return rgid_key_hash(t[0]);
     }
     uint64_t h = 0x9E3779B97F4A7C15ULL;
     for (int k = 0; k < nk; k++) h = rgid_mk_hash_step(h, t[k]);
@@ -30244,6 +30451,132 @@ static int multikey_scatter_keys_ok(ray_t* by_expr, ray_t* tbl) {
     return 1;
 }
 
+/* A composite key's columns, opened for the row -> group maps: the table's
+ * key columns (parted ones flattened, owned) beside the result's, with their
+ * data, types, attrs and STR descriptors (rgid_mk_open); then, for the hash
+ * map, the groups' key tuples and the tuple -> gid + 1 table that
+ * rgid_mk_probe_row reads (rgid_mk_hash).  rgid_mk_close frees it all. */
+typedef struct {
+    int               nk;
+    ray_t*            cols_hdr;
+    ray_t*            owned_hdr;
+    ray_t*            gk_hdr;
+    ray_t*            slot_hdr;
+    ray_t**           scan;    /* [nk] the table's key columns, flat */
+    ray_t**           grp;     /* [nk] the result's */
+    const void**      kdata;
+    const ray_str_t** sdesc;
+    const char**      spool;
+    const ray_str_t** gdesc;
+    const char**      gpool;
+    int8_t*           ktype;
+    uint8_t*          kattr;
+    uint8_t*          owned;
+    rgid_probe_mk_ctx_t ctx;   /* rgid_mk_hash's table, the probe's context */
+} rgid_mk_t;
+
+static void rgid_mk_close(rgid_mk_t* m) {
+    if (m->owned)
+        for (int k = 0; k < m->nk; k++) if (m->owned[k] && m->scan[k]) ray_release(m->scan[k]);
+    if (m->gk_hdr) scratch_free(m->gk_hdr);
+    if (m->slot_hdr) scratch_free(m->slot_hdr);
+    if (m->owned_hdr) scratch_free(m->owned_hdr);
+    if (m->cols_hdr) scratch_free(m->cols_hdr);
+    memset(m, 0, sizeof(*m));
+}
+
+/* Open the nk key columns `ids` of `tbl` and `result`.  NULL on success,
+ * else an owned error (m closed). */
+static ray_t* rgid_mk_open(rgid_mk_t* m, ray_t* tbl, ray_t* result, const int64_t* ids, int nk,
+                           int64_t nrows, int64_t n_groups) {
+    memset(m, 0, sizeof(*m));
+    m->nk = nk;
+    /* [nk] scan columns, [nk] group columns, [nk] data, [nk] STR descriptors
+     * and pools of both, [nk] types, [nk] attrs */
+    size_t cols_sz = (size_t)nk * (2 * sizeof(ray_t*) + 5 * sizeof(void*) + 2);
+    uint8_t* cols_mem = (uint8_t*)scratch_calloc(&m->cols_hdr, cols_sz);
+    if (!cols_mem) return ray_error("oom", NULL);
+    m->scan  = (ray_t**)cols_mem;
+    m->grp   = m->scan + nk;
+    m->kdata = (const void**)(m->grp + nk);
+    m->sdesc = (const ray_str_t**)(m->kdata + nk);
+    m->spool = (const char**)(m->sdesc + nk);
+    m->gdesc = (const ray_str_t**)(m->spool + nk);
+    m->gpool = (const char**)(m->gdesc + nk);
+    m->ktype = (int8_t*)(m->gpool + nk);
+    m->kattr = (uint8_t*)(m->ktype + nk);
+    m->owned = (uint8_t*)scratch_calloc(&m->owned_hdr, (size_t)nk);
+    if (!m->owned) { rgid_mk_close(m); return ray_error("oom", NULL); }
+
+    ray_t* err = NULL;
+    for (int k = 0; k < nk && !err; k++) {
+        ray_t* orig = ray_table_col(tbl, ids[k]);
+        if (orig && RAY_IS_ERR(orig)) { err = orig; break; }
+        ray_t* g    = ray_table_col(result, ids[k]);
+        if (g && RAY_IS_ERR(g)) { err = g; break; }
+        if (!orig || !g) { err = ray_error("domain", "select by: group key column not found"); break; }
+        ray_t* sc = orig;
+        if (RAY_IS_PARTED(sc->type) || sc->type == RAY_MAPCOMMON) {
+            sc = query_materialize_parted_col(sc, tbl);
+            if (!sc || RAY_IS_ERR(sc)) { err = sc ? sc : ray_error("oom", NULL); break; }
+            m->owned[k] = 1;
+        }
+        if (!rgid_mk_key_type_ok(sc->type) || g->type != sc->type ||
+            ray_len(sc) != nrows || ray_len(g) != n_groups) {
+            if (m->owned[k]) ray_release(sc);
+            m->owned[k] = 0;
+            err = ray_error("type", "group key type mismatch");
+            break;
+        }
+        m->scan[k] = sc; m->grp[k] = g;
+        m->kdata[k] = ray_data(sc); m->ktype[k] = sc->type; m->kattr[k] = sc->attrs;
+        if (sc->type == RAY_STR) {
+            str_resolve(sc, &m->sdesc[k], &m->spool[k]);
+            str_resolve(g, &m->gdesc[k], &m->gpool[k]);
+        }
+    }
+    if (err) rgid_mk_close(m);
+    return err;
+}
+
+/* The groups' key tuples and the tuple -> gid + 1 table, each built on the
+ * pool when there are enough groups (rgid_gk_fill_fn, rgid_insert_fn);
+ * m->ctx then probes rows (rgid_mk_probe_row).  NULL, or an owned error. */
+static ray_t* rgid_mk_hash(rgid_mk_t* m, int64_t n_groups) {
+    int nk = m->nk;
+    uint64_t cap = (uint64_t)n_groups * 2;
+    if (cap < 32) cap = 32;
+    uint64_t c = 1;
+    while (c && c < cap) c <<= 1;
+    if (!c) return ray_error("oom", NULL);
+    cap = c;
+    uint64_t mask = cap - 1;
+    int64_t* gk = (int64_t*)scratch_alloc(&m->gk_hdr, (size_t)n_groups * (size_t)nk * sizeof(int64_t));
+    int64_t* slot = (int64_t*)scratch_calloc(&m->slot_hdr, (size_t)cap * sizeof(int64_t));
+    if (!gk || !slot) return ray_error("oom", NULL);
+    rgid_gk_fill_ctx_t fctx = { .grp = m->grp, .nk = nk, .gk = gk,
+                                 .ktype = m->ktype, .gdesc = m->gdesc, .gpool = m->gpool };
+    ray_pool_t* fpool = ray_pool_get();
+    if (fpool && ray_pool_par_dispatch_ok(fpool, n_groups, RGID_PAR_GROUPS))
+        ray_pool_dispatch(fpool, rgid_gk_fill_fn, &fctx, n_groups);
+    else
+        rgid_gk_fill_fn(&fctx, 0, 0, n_groups);
+    rgid_insert_ctx_t ictx = {
+        .gk = gk, .nk = nk, .mask = mask,
+        .gid32 = NULL, .gid64 = slot, .keys = NULL,
+        .ktype = m->ktype, .gdesc = m->gdesc, .gpool = m->gpool,
+    };
+    rgid_insert_all(&ictx, n_groups);
+    rgid_probe_mk_ctx_t ctx = {
+        .nk = nk, .key_data = m->kdata, .key_type = m->ktype, .key_attrs = m->kattr,
+        .sdesc = m->sdesc, .spool = m->spool, .gdesc = m->gdesc, .gpool = m->gpool,
+        .gk = gk, .hk_gid_p1 = slot, .mask = mask, .row_gid = NULL,
+        .sel_flg = NULL, .sel_offs = NULL, .sel_idx = NULL, .sel_n_segs = 0,
+    };
+    m->ctx = ctx;
+    return NULL;
+}
+
 /* Build row_gid[nrows] for a composite key: one tuple per result group from
  * `result`'s key columns, hashed; then every row of `tbl`'s key columns is
  * probed (in parallel when the input is large).  Parted source keys are
@@ -30255,94 +30588,13 @@ static ray_t* rgid_build_multikey(ray_t* tbl, ray_t* result, ray_t* by_expr,
                                   ray_t* selection, int64_t* row_gid, bool compact) {
     int nk = (int)ray_len(by_expr);
     const int64_t* ids = (const int64_t*)ray_data(by_expr);
-    ray_t* err = NULL;
-    ray_t* cols_hdr = NULL;
-    ray_t* gk_hdr = NULL;
-    ray_t* slot_hdr = NULL;
-    /* [nk] scan columns, [nk] group columns, [nk] data, [nk] STR descriptors
-     * and pools of both, [nk] types, [nk] attrs */
-    size_t cols_sz = (size_t)nk * (2 * sizeof(ray_t*) + 5 * sizeof(void*) + 2);
-    uint8_t* cols_mem = (uint8_t*)scratch_calloc(&cols_hdr, cols_sz);
-    if (!cols_mem) return ray_error("oom", NULL);
-    ray_t**      scan  = (ray_t**)cols_mem;
-    ray_t**      grp   = scan + nk;
-    const void** kdata = (const void**)(grp + nk);
-    const ray_str_t** sdesc = (const ray_str_t**)(kdata + nk);
-    const char**      spool = (const char**)(sdesc + nk);
-    const ray_str_t** gdesc = (const ray_str_t**)(spool + nk);
-    const char**      gpool = (const char**)(gdesc + nk);
-    int8_t*      ktype = (int8_t*)(gpool + nk);
-    uint8_t*     kattr = (uint8_t*)(ktype + nk);
-    uint8_t*     owned = NULL;
-    ray_t* owned_hdr = NULL;
-    owned = (uint8_t*)scratch_calloc(&owned_hdr, (size_t)nk);
-    if (!owned) { scratch_free(cols_hdr); return ray_error("oom", NULL); }
-
-    for (int k = 0; k < nk && !err; k++) {
-        ray_t* orig = ray_table_col(tbl, ids[k]);
-        if (orig && RAY_IS_ERR(orig)) { err = orig; break; }
-        ray_t* g    = ray_table_col(result, ids[k]);
-        if (g && RAY_IS_ERR(g)) { err = g; break; }
-        if (!orig || !g) { err = ray_error("domain", "select by: group key column not found"); break; }
-        ray_t* sc = orig;
-        if (RAY_IS_PARTED(sc->type) || sc->type == RAY_MAPCOMMON) {
-            sc = query_materialize_parted_col(sc, tbl);
-            if (!sc || RAY_IS_ERR(sc)) { err = sc ? sc : ray_error("oom", NULL); break; }
-            owned[k] = 1;
-        }
-        if (!rgid_mk_key_type_ok(sc->type) || g->type != sc->type ||
-            ray_len(sc) != nrows || ray_len(g) != n_groups) {
-            if (owned[k]) ray_release(sc);
-            owned[k] = 0;
-            err = ray_error("type", "group key type mismatch");
-            break;
-        }
-        scan[k] = sc; grp[k] = g;
-        kdata[k] = ray_data(sc); ktype[k] = sc->type; kattr[k] = sc->attrs;
-        if (sc->type == RAY_STR) {
-            str_resolve(sc, &sdesc[k], &spool[k]);
-            str_resolve(g, &gdesc[k], &gpool[k]);
-        }
-    }
-
-    uint64_t cap = 0, mask = 0;
-    int64_t* gk = NULL;
-    int64_t* slot = NULL;
+    rgid_mk_t m;
+    ray_t* err = rgid_mk_open(&m, tbl, result, ids, nk, nrows, n_groups);
+    if (err) return err;
+    err = rgid_mk_hash(&m, n_groups);
     if (!err) {
-        cap = (uint64_t)n_groups * 2;
-        if (cap < 32) cap = 32;
-        uint64_t c = 1;
-        while (c && c < cap) c <<= 1;
-        if (!c) err = ray_error("oom", NULL);
-        else {
-            cap = c; mask = cap - 1;
-            gk = (int64_t*)scratch_alloc(&gk_hdr, (size_t)n_groups * (size_t)nk * sizeof(int64_t));
-            slot = (int64_t*)scratch_calloc(&slot_hdr, (size_t)cap * sizeof(int64_t));
-            if (!gk || !slot) err = ray_error("oom", NULL);
-        }
-    }
-    if (!err) {
-        /* the tuples, then the table, each on the pool when there are
-         * enough groups (rgid_gk_fill_fn, rgid_insert_fn) */
-        rgid_gk_fill_ctx_t fctx = { .grp = grp, .nk = nk, .gk = gk,
-                                     .ktype = ktype, .gdesc = gdesc, .gpool = gpool };
-        ray_pool_t* fpool = ray_pool_get();
-        if (fpool && ray_pool_par_dispatch_ok(fpool, n_groups, RGID_PAR_GROUPS))
-            ray_pool_dispatch(fpool, rgid_gk_fill_fn, &fctx, n_groups);
-        else
-            rgid_gk_fill_fn(&fctx, 0, 0, n_groups);
-        rgid_insert_ctx_t ictx = {
-            .gk = gk, .nk = nk, .mask = mask,
-            .gid32 = NULL, .gid64 = slot, .keys = NULL,
-            .ktype = ktype, .gdesc = gdesc, .gpool = gpool,
-        };
-        rgid_insert_all(&ictx, n_groups);
-        rgid_probe_mk_ctx_t ctx = {
-            .nk = nk, .key_data = kdata, .key_type = ktype, .key_attrs = kattr,
-            .sdesc = sdesc, .spool = spool, .gdesc = gdesc, .gpool = gpool,
-            .gk = gk, .hk_gid_p1 = slot, .mask = mask, .row_gid = row_gid,
-            .sel_flg = NULL, .sel_offs = NULL, .sel_idx = NULL, .sel_n_segs = 0,
-        };
+        rgid_probe_mk_ctx_t ctx = m.ctx;
+        ctx.row_gid = row_gid;
         if (selection) {
             ray_rowsel_t* sm = ray_rowsel_meta(selection);
             ctx.sel_flg    = ray_rowsel_flags(selection);
@@ -30382,13 +30634,313 @@ static ray_t* rgid_build_multikey(ray_t* tbl, ray_t* result, ray_t* by_expr,
         else
             rgid_probe_mk_fn(&ctx, 0, 0, nrows);
     }
-
-    for (int k = 0; k < nk; k++) if (owned[k] && scan[k]) ray_release(scan[k]);
-    if (gk_hdr) scratch_free(gk_hdr);
-    if (slot_hdr) scratch_free(slot_hdr);
-    scratch_free(owned_hdr);
-    scratch_free(cols_hdr);
+    rgid_mk_close(&m);
     return err;
+}
+
+/* ── Grouped count(distinct) without a row map ───────────────────────────
+ * The post-group scatter of a select whose every non-agg is a
+ * `(count (distinct col))` counts each one with the bounded kernel
+ * (ray_cd_bounded_gid), which asks this map for the group of each vector of
+ * rows it reads: no row_gid over the table, no per-group slices, and the
+ * (group, value) pairs spread over every worker by their hash, whatever the
+ * sizes of the groups.
+ *
+ * Integer keys (the SYM ids, dates, times included) whose result values
+ * span few cells together — the product of each key's max - min + 1 over
+ * the groups — map through a dense table: cell -> gid + 1, the cell of a
+ * row the sum of (key - min) * stride, a key outside its span (a row a
+ * where: dropped) in no group.  That is the grouping's own dense layout
+ * (the v2 dense route keys its slots the same way), so a row's group costs
+ * a few loads and multiplies, not a hash probe of a tuple.  Other keys
+ * probe the tuple table rgid_mk_hash builds, once a run of rows with one
+ * tuple (cdg_hash_gid_fn); a single STR key keeps the scatter's routes. */
+#define CDG_DENSE_CELLS (INT64_C(1) << 22)   /* 16 MB of cells at most */
+#define CDG_MIN_ROWS    (INT64_C(1) << 16)   /* fewer rows: the slices */
+
+typedef struct {
+    int             nk;
+    const void*     kdata[8];
+    uint8_t         kread[8];    /* CDG_R_*: how a key's cell is read */
+    int64_t         kmin[8];
+    uint64_t        kspan[8];
+    uint64_t        kstride[8];
+    uint64_t        ncells;
+    const int32_t*  cell;        /* dense: cell -> gid + 1, 0 = no group */
+    const rgid_probe_mk_ctx_t* mk;  /* else the composite probe */
+    bool            str_key;     /* the composite has a STR key */
+} cdg_map_t;
+
+enum { CDG_R_U8, CDG_R_I16, CDG_R_U16, CDG_R_I32, CDG_R_U32, CDG_R_I64 };
+
+/* The dense read of a key type: NO for a type the dense map does not take
+ * (floats: their bits do not span densely; STR). */
+static int cdg_dense_read(int8_t t, uint8_t attrs) {
+    switch (t) {
+    case RAY_BOOL: case RAY_U8: return CDG_R_U8;
+    case RAY_I16: return CDG_R_I16;
+    case RAY_I32: case RAY_DATE: case RAY_TIME: return CDG_R_I32;
+    case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP: return CDG_R_I64;
+    case RAY_SYM:
+        switch (attrs & RAY_SYM_W_MASK) {
+        case RAY_SYM_W8:  return CDG_R_U8;
+        case RAY_SYM_W16: return CDG_R_U16;
+        case RAY_SYM_W32: return CDG_R_U32;
+        default:          return CDG_R_I64;
+        }
+    default: return -1;
+    }
+}
+
+#define CDG_BAD (UINT64_C(1) << 62)   /* a cell no table has: a key out of its span */
+
+static void cdg_dense_gid_fn(const void* vctx, int64_t r0, const uint16_t* idx,
+                             int64_t n, int64_t* out) {
+    const cdg_map_t* m = (const cdg_map_t*)vctx;
+    uint64_t cell[RAY_MORSEL_ELEMS];
+    for (int64_t j = 0; j < n; j++) cell[j] = 0;
+    for (int k = 0; k < m->nk; k++) {
+        const int64_t mn = m->kmin[k];
+        const uint64_t sp = m->kspan[k], st = m->kstride[k];
+#define CDG_KEY_LOOP(T)                                                        \
+        do {                                                                   \
+            const T* d = (const T*)m->kdata[k] + r0;                           \
+            if (idx) {                                                         \
+                for (int64_t j = 0; j < n; j++) {                              \
+                    uint64_t dd = (uint64_t)((int64_t)d[idx[j]] - mn);         \
+                    cell[j] = dd < sp ? cell[j] + dd * st : CDG_BAD;           \
+                }                                                              \
+            } else {                                                           \
+                for (int64_t j = 0; j < n; j++) {                              \
+                    uint64_t dd = (uint64_t)((int64_t)d[j] - mn);              \
+                    cell[j] = dd < sp ? cell[j] + dd * st : CDG_BAD;           \
+                }                                                              \
+            }                                                                  \
+        } while (0)
+        switch (m->kread[k]) {
+        case CDG_R_U8:  CDG_KEY_LOOP(uint8_t);  break;
+        case CDG_R_I16: CDG_KEY_LOOP(int16_t);  break;
+        case CDG_R_U16: CDG_KEY_LOOP(uint16_t); break;
+        case CDG_R_I32: CDG_KEY_LOOP(int32_t);  break;
+        case CDG_R_U32: CDG_KEY_LOOP(uint32_t); break;
+        default:        CDG_KEY_LOOP(int64_t);  break;
+        }
+#undef CDG_KEY_LOOP
+    }
+    const int32_t* tab = m->cell;
+    const uint64_t nc = m->ncells;
+    for (int64_t j = 0; j < n; j++)
+        out[j] = cell[j] < nc ? (int64_t)tab[cell[j]] - 1 : -1;
+}
+
+/* A row's group by its key tuple t (no STR key): the walk of
+ * rgid_mk_probe_row, from the hash rgid_insert_fn placed the tuple by. */
+static inline int64_t cdg_probe_tuple(const rgid_probe_mk_ctx_t* x, const int64_t* t) {
+    uint64_t s = rgid_insert_hash(t, x->nk) & x->mask;
+    for (;;) {
+        int64_t g_p1 = x->hk_gid_p1[s];
+        if (g_p1 == 0) return -1;
+        const int64_t* u = x->gk + (g_p1 - 1) * x->nk;
+        int k = 0;
+        while (k < x->nk && u[k] == t[k]) k++;
+        if (k == x->nk) return g_p1 - 1;
+        s = (s + 1) & x->mask;
+    }
+}
+
+/* The tuple map: a row whose key tuple is the previous row's takes its
+ * group without a probe (rows of one group often run together, the table's
+ * sort order); a composite with a STR key probes every row (its cell is a
+ * hash of bytes).  A single key is never STR here. */
+static void cdg_hash_gid_fn(const void* vctx, int64_t r0, const uint16_t* idx,
+                            int64_t n, int64_t* out) {
+    const cdg_map_t* m = (const cdg_map_t*)vctx;
+    const rgid_probe_mk_ctx_t* x = m->mk;
+    if (m->str_key || x->nk > 8) {
+        if (idx) for (int64_t j = 0; j < n; j++) out[j] = rgid_mk_probe_row(x, r0 + idx[j]);
+        else     for (int64_t j = 0; j < n; j++) out[j] = rgid_mk_probe_row(x, r0 + j);
+        return;
+    }
+    int nk = x->nk;
+    int64_t last[8], t[8];
+    int64_t lg = 0;
+    bool have = false;
+    for (int64_t j = 0; j < n; j++) {
+        int64_t r = r0 + (idx ? idx[j] : j);
+        bool same = have;
+        for (int k = 0; k < nk; k++) {
+            t[k] = key_read_i64(x->key_data[k], r, x->key_type[k], x->key_attrs[k]);
+            same = same && t[k] == last[k];
+        }
+        if (!same) {
+            lg = cdg_probe_tuple(x, t);
+            for (int k = 0; k < nk; k++) last[k] = t[k];
+            have = true;
+        }
+        out[j] = lg;
+    }
+}
+
+/* The dense map of m's keys when they span at most CDG_DENSE_CELLS cells
+ * (and no more than the rows): true with map->cell set (*hdr owns it). */
+static bool cdg_dense_build(cdg_map_t* map, const rgid_mk_t* m, int64_t n_groups,
+                            int64_t nrows, ray_t** hdr) {
+    int nk = m->nk;
+    if (nk > 8) return false;
+    uint64_t cells = 1;
+    int64_t limit = nrows < CDG_DENSE_CELLS ? nrows : CDG_DENSE_CELLS;
+    if (limit < 4096) limit = 4096;
+    for (int k = 0; k < nk; k++) {
+        int rd = cdg_dense_read(m->ktype[k], m->kattr[k]);
+        if (rd < 0) return false;
+        const void* gd = ray_data(m->grp[k]);
+        int64_t lo = INT64_MAX, hi = INT64_MIN;
+        for (int64_t gi = 0; gi < n_groups; gi++) {
+            int64_t v = key_read_i64(gd, gi, m->grp[k]->type, m->grp[k]->attrs);
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+        /* the span in unsigned arithmetic: hi - lo overflows for I64 keys
+         * far apart, and such a key is no dense one */
+        uint64_t span = (uint64_t)hi - (uint64_t)lo + 1;
+        if (span == 0 || span > (uint64_t)limit || cells > (uint64_t)limit / span) return false;
+        map->kdata[k] = m->kdata[k];
+        map->kread[k] = (uint8_t)rd;
+        map->kmin[k] = lo;
+        map->kspan[k] = span;
+        map->kstride[k] = cells;
+        cells *= span;
+    }
+    int32_t* tab = (int32_t*)scratch_calloc(hdr, (size_t)cells * sizeof(int32_t));
+    if (!tab) return false;
+    for (int64_t gi = 0; gi < n_groups; gi++) {
+        uint64_t c = 0;
+        for (int k = 0; k < nk; k++) {
+            int64_t v = key_read_i64(ray_data(m->grp[k]), gi, m->grp[k]->type, m->grp[k]->attrs);
+            c += (uint64_t)(v - map->kmin[k]) * map->kstride[k];
+        }
+        if (!tab[c]) tab[c] = (int32_t)(gi + 1);   /* a repeat keeps the first */
+    }
+    map->nk = nk;
+    map->ncells = cells;
+    map->cell = tab;
+    return true;
+}
+
+/* Whether the scatter counts every non-agg through cd_scatter_by_map: each
+ * a (count (distinct col)) of a column of tbl the bounded kernel reads,
+ * over enough rows. */
+static bool cd_map_scatter_ok(ray_t** nonagg_exprs, int64_t n_nonaggs, ray_t* tbl,
+                              ray_t* sel, int64_t nrows, int64_t n_groups) {
+    if (n_nonaggs <= 0 || n_groups <= 0 || n_groups >= INT32_MAX) return false;
+    int64_t rows = sel ? ray_rowsel_meta(sel)->total_pass : nrows;
+    if (rows < CDG_MIN_ROWS) return false;
+    for (int64_t ni = 0; ni < n_nonaggs; ni++) {
+        ray_t* in = match_count_distinct(nonagg_exprs[ni], tbl);
+        if (!in || in->type != -RAY_SYM || (in->attrs & ATTR_QUOTED) ||
+            ray_env_get_lexical_local(in->i64) || !tbl_has_col(tbl, in->i64))
+            return false;
+        if (!cd_src_bounded_ok(tbl, in)) return false;
+    }
+    return true;
+}
+
+/* Count every non-agg (cd_map_scatter_ok) per group of `result` without a
+ * row map: the columns appended to *result, true; false when the keys or a
+ * value are not served (a single STR key, a type the maps or the kernel do
+ * not read: the caller's routes take them) with nothing changed; an error
+ * in *err. */
+static bool cd_scatter_by_map(ray_t* tbl, ray_t** result, const int64_t* ids, int nk,
+                              ray_t** nonagg_exprs, int64_t* nonagg_names, int64_t n_nonaggs,
+                              ray_t* sel, int64_t nrows, int64_t n_groups, ray_t** err) {
+    *err = NULL;
+    /* keys the maps read (KEY_READ's types, STR in a composite); others
+     * keep their routes, before any column is opened */
+    for (int k = 0; k < nk; k++) {
+        ray_col_meta_t km;
+        if (!ray_table_col_meta(tbl, ids[k], &km) || km.type == RAY_MAPCOMMON) return false;
+        int8_t bt = RAY_IS_PARTED(km.type) ? (int8_t)RAY_PARTED_BASETYPE(km.type) : km.type;
+        if (!rgid_mk_key_type_ok(bt) || (nk == 1 && bt == RAY_STR)) return false;
+    }
+    /* A lone key keeps the scatter's routes where they fit in memory
+     * (ray_cd_slices_fit: their row buffers, and 8 B a row for each of the
+     * key and the first count's value column, as stored, that they flatten
+     * from parts or decode, where the map reads both by range) and the
+     * measurements favour them (one key, 16 workers unless noted):
+     *  - up to 50 000 groups, the per-group slices, unless the few-groups
+     *    row-map kernel would take the shape (the map beats it: 100 M rows,
+     *    8 groups, 2560 ms against 1180).  Over even groups of nearly
+     *    distinct values the slices dedup each group in cache (100 M rows,
+     *    9000 groups: 890 ms, the map 1100); the route gate sampled that
+     *    choice before this (cd_bounded_scatter_ok) for the keys the
+     *    bounded kernel reads.
+     *  - more groups, the row map and its kernel, unless ray_cd_map_preferred
+     *    (1 M rows, 100 000 groups: 10.8 ms against the map's 16.7, 2
+     *    workers 32 against 43; 10 M rows: within 10% either way; 100 M
+     *    rows, 1 M groups: 2184 against 1541; 10 rows a group of nearly
+     *    distinct values over 100 M rows: 3249 against 3531; by UserID over
+     *    the hits rows, pairs a fifth of the rows: the map 750 ms faster). */
+    if (nk == 1) {
+        ray_t* kc = cd_enc_slot(tbl, ids[0]);
+        if (!kc) {
+            kc = ray_table_col(tbl, ids[0]);
+            if (kc && RAY_IS_ERR(kc)) { *err = kc; return false; }   /* the query's error */
+        }
+        ray_t* src = cd_bounded_src_col(tbl, match_count_distinct(nonagg_exprs[0], tbl));
+        if (src && RAY_IS_ERR(src)) { *err = src; return false; }
+        if (ray_cd_slices_fit(kc, src, nrows, n_groups)) {
+            bool by_map = n_groups <= 50000
+                ? ray_cd_few_groups_kernel_ok(sel ? ray_rowsel_meta(sel)->total_pass : nrows, n_groups)
+                : ray_cd_map_preferred(kc, src, sel, nrows, n_groups);
+            if (!by_map) {
+                ray_profile_tick("count-distinct: lone key on the scatter's routes");
+                return false;
+            }
+        }
+    }
+    rgid_mk_t m;
+    ray_t* e = rgid_mk_open(&m, tbl, *result, ids, nk, nrows, n_groups);
+    if (e) { *err = e; return false; }   /* the query's error, as the row map's */
+    cdg_map_t map;
+    memset(&map, 0, sizeof(map));
+    ray_t* tab_hdr = NULL;
+    ray_cd_gid_fn fn = NULL;
+    if (cdg_dense_build(&map, &m, n_groups, nrows, &tab_hdr)) {
+        fn = cdg_dense_gid_fn;
+        ray_profile_tick("count-distinct: dense group map");
+    } else {
+        e = rgid_mk_hash(&m, n_groups);
+        if (e) { rgid_mk_close(&m); *err = e; return false; }
+        map.mk = &m.ctx;
+        for (int k = 0; k < nk; k++) if (m.ktype[k] == RAY_STR) map.str_key = true;
+        fn = cdg_hash_gid_fn;
+        ray_profile_tick("count-distinct: hashed group map");
+    }
+    ray_t* cols_hdr = NULL;
+    ray_t** cols = (ray_t**)scratch_calloc(&cols_hdr, (size_t)n_nonaggs * sizeof(ray_t*));
+    bool done = cols != NULL;
+    if (!cols) *err = ray_error("oom", NULL);
+    for (int64_t ni = 0; ni < n_nonaggs && done; ni++) {
+        ray_t* in = match_count_distinct(nonagg_exprs[ni], tbl);
+        ray_t* src = cd_bounded_src_col(tbl, in);
+        if (src && RAY_IS_ERR(src)) { *err = src; done = false; break; }
+        ray_t* col = ray_cd_bounded_gid(tbl, fn, &map, m.scan, nk, n_groups, src, sel, nrows);
+        if (!col) { done = false; break; }     /* not served: the caller's routes */
+        if (RAY_IS_ERR(col)) { *err = col; done = false; break; }
+        cols[ni] = col;
+    }
+    if (tab_hdr) scratch_free(tab_hdr);
+    rgid_mk_close(&m);
+    for (int64_t ni = 0; ni < n_nonaggs && done; ni++) {
+        ray_t* r = ray_table_add_col(*result, nonagg_names[ni], cols[ni]);
+        if (RAY_IS_ERR(r)) { *err = r; *result = NULL; done = false; break; }
+        *result = r;
+    }
+    if (cols) {
+        for (int64_t ni = 0; ni < n_nonaggs; ni++) if (cols[ni]) ray_release(cols[ni]);
+        scratch_free(cols_hdr);
+    }
+    return done;
 }
 
 /* Forward declarations for eval-level groupby fallback */
@@ -67122,6 +67674,23 @@ by_dict_done:
                     }
                     goto nonagg_done;
                 }
+                /* Every non-agg a count(distinct col): counted per group
+                 * through a map of the key columns, no row map (dense
+                 * integer keys, or a composite key's tuple table). */
+                if (cd_map_scatter_ok(nonagg_exprs, n_nonaggs, tbl, saved_selection,
+                                      nrows, n_groups)) {
+                    ray_t* cd_err = NULL;
+                    bool counted = cd_scatter_by_map(tbl, &result,
+                        mk_nk > 1 ? (const int64_t*)ray_data(by_expr) : &ks,
+                        mk_nk > 1 ? (int)mk_nk : 1, nonagg_exprs, nonagg_names, n_nonaggs,
+                        saved_selection, nrows, n_groups, &cd_err);
+                    if (cd_err) {
+                        if (result) ray_release(result);
+                        ray_release(tbl);
+                        scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return cd_err;
+                    }
+                    if (counted) goto nonagg_done;
+                }
                 if (key_enc) {                   /* the slices read the key decoded */
                     orig_key = ray_table_col(tbl, ks);
                     if (!orig_key || RAY_IS_ERR(orig_key)) {
@@ -67202,6 +67771,7 @@ by_dict_done:
                      okt == RAY_I16  || okt == RAY_I32  || okt == RAY_I64 ||
                      okt == RAY_F32  || okt == RAY_F64  ||
                      okt == RAY_DATE || okt == RAY_TIME || okt == RAY_TIMESTAMP ||
+                     okt == RAY_TIMESPAN ||
                      okt == RAY_SYM  || okt == RAY_STR);
                 if (!key_supported) {
                     RELEASE_SCAN_KEY();

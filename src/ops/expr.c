@@ -4927,112 +4927,17 @@ static bool ew_unary_math_type_admitted(uint16_t opcode, int8_t t) {
            t == RAY_I32 || t == RAY_I64 || t == RAY_F32 || t == RAY_F64;
 }
 
-ray_t* exec_elementwise_unary(ray_graph_t* g, ray_op_t* op, ray_t* input) {
-    if (input && !RAY_IS_ERR(input) && (ray_has_timespan(input) || op->out_type == RAY_TIMESPAN)) {
-        /* The CAST of a lowered TIMESTAMP - TIMESTAMP (dag_temporal_diff,
-         * #1989) reads the subtraction's own vector: a TIMESPAN from
-         * ray_timespan_binary, or an I64 from the integer kernel beside a
-         * literal.  The cast copies its 8-byte values, carries its nulls and
-         * marks a NULL_I64 cell null (cast_vec_numeric); the vector does that
-         * in place when nothing else holds it, so the output peaks at one
-         * column, as the builtin's does.  A shared vector, a slice, or one
-         * with an index or a link is copied as before. */
-        if (op->opcode == OP_CAST && (op->flags & OP_FLAG_TEMPORAL_INT) &&
-            (input->type == RAY_TIMESPAN || input->type == RAY_I64) &&
-            ray_is_vec(input) && input->rc == 1 &&
-            !(input->attrs & (RAY_ATTR_SLICE | RAY_ATTR_HAS_INDEX | RAY_ATTR_HAS_LINK))) {
-            input->type = RAY_TIMESPAN;
-            input->attrs &= (uint8_t)~RAY_ATTR_SORTED;
-            const int64_t* d = (const int64_t*)ray_data(input);
-            for (int64_t i = 0; i < input->len; i++)
-                if (d[i] == NULL_I64) { input->attrs |= RAY_ATTR_HAS_NULLS; break; }
-            ray_retain(input);
-            return input;
-        }
-        if (op->opcode == OP_CAST) {
-            const char* name = ray_type_name(op->out_type);
-            ray_t* target = ray_sym(ray_sym_intern(name, strlen(name)));
-            if (RAY_IS_ERR(target)) return target;
-            ray_t* result = ray_cast_fn(target, input);
-            ray_release(target);
-            return result;
-        }
-        if (op->opcode == OP_NEG) return ray_neg_fn(input);
-        if (op->opcode == OP_ABS) return ray_abs_fn(input);
-        if (op->opcode == OP_NOT) return ray_not_fn(input);
-        if (op->opcode != OP_ISNULL) return ray_error("type", "unsupported duration unary operation");
-    }
-
-    (void)g;
-    if (!input || RAY_IS_ERR(input)) return input;
-    if (ray_is_atom(input)) {
-        /* A scalar operand (an F32 atom has no literal form, so it only
-         * arises from (as 'F32 x)) answers as the scalar builtin does. */
-        switch (op->opcode) {
-            case OP_CAST: {
-                const char* name = ray_type_name(op->out_type);
-                ray_t* target = ray_sym(ray_sym_intern(name, strlen(name)));
-                if (!target || RAY_IS_ERR(target)) return target ? target : ray_error("oom", NULL);
-                ray_t* result = ray_cast_fn(target, input);
-                ray_release(target);
-                return result;
-            }
-            case OP_NEG:        return ray_neg_fn(input);
-            case OP_ABS:        return ray_abs_fn(input);
-            case OP_NOT:        return ray_not_fn(input);
-            case OP_SQRT:       return ray_sqrt_fn(input);
-            case OP_LOG:        return ray_log_fn(input);
-            case OP_EXP:        return ray_exp_fn(input);
-            case OP_CEIL:       return ray_ceil_fn(input);
-            case OP_FLOOR:      return ray_floor_fn(input);
-            case OP_ROUND:      return ray_round_fn(input);
-            case OP_ISNULL:     return ray_nil_fn(input);
-            case OP_SIN:        return ray_sin_fn(input);
-            case OP_ASIN:       return ray_asin_fn(input);
-            case OP_COS:        return ray_cos_fn(input);
-            case OP_ACOS:       return ray_acos_fn(input);
-            case OP_TAN:        return ray_tan_fn(input);
-            case OP_ATAN:       return ray_atan_fn(input);
-            case OP_RECIPROCAL: return ray_reciprocal_fn(input);
-            case OP_SIGNUM:     return ray_signum_fn(input);
-            default: break;
-        }
-    }
-    if (!ray_is_vec(input)) return ray_error("type", "expr eval: unary op expects a vector, got %s", ray_type_name(input->type));
-    int64_t len = input->len;
-    int8_t in_type = input->type;
-    int8_t out_type = ew_runtime_out_type(op->out_type, in_type);
-    if (!ew_unary_math_type_admitted(op->opcode, in_type)) {
-        return ray_error("type", "%s: expects a numeric argument, got %s",
-                         ray_opcode_name(op->opcode), ray_type_name(input->type));
-    }
-
-    ray_t* result = ray_vec_new(out_type, len);
-    if (!result || RAY_IS_ERR(result)) return result;
-    result->len = len;
-
-    /* ISNULL is defined for every vector type, including the canonical
-     * empty/null STR and width-adaptive SYM representations.  Handle it
-     * before numeric opcode dispatch so unsupported input types cannot leave
-     * the BOOL result buffer unwritten. */
-    if (op->opcode == OP_ISNULL) {
-        uint8_t* dst = (uint8_t*)ray_data(result);
-        if (input->type != RAY_STR && input->type != RAY_SYM &&
-            !vec_may_have_nulls(input)) {
-            memset(dst, 0, (size_t)len);
-        } else {
-            for (int64_t i = 0; i < len; i++)
-                dst[i] = ray_vec_is_null(input, i) ? 1 : 0;
-        }
-        return result;
-    }
-
-    /* Hoist in_type, out_type, and opcode dispatch entirely outside the
-     * morsel loop so each inner loop is a tight, single-type kernel.
-     * This allows autovectorisation and eliminates per-element branch predict slots. */
+/* The typed kernels of exec_elementwise_unary over cells [start, end) of
+ * input into the same cells of result: NULL, or the error of an input no
+ * kernel takes (the same for every range, so the first range answers it).
+ * Hoist in_type, out_type, and opcode dispatch entirely outside the
+ * morsel loop so each inner loop is a tight, single-type kernel.
+ * This allows autovectorisation and eliminates per-element branch predict slots. */
+static ray_t* ew_unary_kernel(ray_op_t* op, ray_t* input, ray_t* result,
+                              int8_t in_type, int8_t out_type, int64_t start, int64_t end) {
     ray_morsel_t m;
-    ray_morsel_init(&m, input);
-    int64_t out_off = 0;
+    ray_morsel_init_range(&m, input, start, end);
+    int64_t out_off = start;
     uint16_t opc = op->opcode;
 
     if (opc == OP_CAST && out_type == RAY_F32) {
@@ -5043,7 +4948,6 @@ ray_t* exec_elementwise_unary(ray_graph_t* g, ray_op_t* op, ray_t* input) {
             in_type != RAY_I64 && in_type != RAY_TIMESTAMP &&
             in_type != RAY_I32 && in_type != RAY_DATE && in_type != RAY_TIME &&
             in_type != RAY_I16 && in_type != RAY_U8 && in_type != RAY_BOOL) {
-            ray_release(result);
             return ray_error("type", "cast: cannot convert %s to F32",
                              ray_type_name(in_type));
         }
@@ -5275,7 +5179,6 @@ ray_t* exec_elementwise_unary(ray_graph_t* g, ray_op_t* op, ray_t* input) {
         int8_t it = expr_cast_lane_type(in_type);
         if (it != RAY_F64 && it != RAY_F32 && it != RAY_I64 && it != RAY_I32 &&
             it != RAY_I16 && it != RAY_U8 && it != RAY_BOOL) {
-            ray_release(result);
             return ray_error("type", "not: expects a numeric argument, got %s",
                              ray_type_name(in_type));
         }
@@ -5515,10 +5418,151 @@ ray_t* exec_elementwise_unary(ray_graph_t* g, ray_op_t* op, ray_t* input) {
         /* No kernel for this input: the result was never written.  A value
          * of a type the node was not planned for (a text column where a
          * number was planned) raises as the builtin does. */
-        ray_release(result);
         return ray_error("type", "%s: expects a numeric argument, got %s",
                          ray_opcode_name(op->opcode), ray_type_name(input->type));
     }
+    return NULL;
+}
+
+typedef struct {
+    ray_op_t* op;
+    ray_t*    input;
+    ray_t*    result;
+    int8_t    in_type;
+    int8_t    out_type;
+    int64_t   from;       /* cells before it were written on the caller's thread */
+} ew_unary_ctx_t;
+
+static void ew_unary_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    ew_unary_ctx_t* c = raw;
+    if (end <= c->from) return;
+    if (start < c->from) start = c->from;
+    (void)ew_unary_kernel(c->op, c->input, c->result, c->in_type, c->out_type, start, end);
+}
+
+ray_t* exec_elementwise_unary(ray_graph_t* g, ray_op_t* op, ray_t* input) {
+    if (input && !RAY_IS_ERR(input) && (ray_has_timespan(input) || op->out_type == RAY_TIMESPAN)) {
+        /* The CAST of a lowered TIMESTAMP - TIMESTAMP (dag_temporal_diff,
+         * #1989) reads the subtraction's own vector: a TIMESPAN from
+         * ray_timespan_binary, or an I64 from the integer kernel beside a
+         * literal.  The cast copies its 8-byte values, carries its nulls and
+         * marks a NULL_I64 cell null (cast_vec_numeric); the vector does that
+         * in place when nothing else holds it, so the output peaks at one
+         * column, as the builtin's does.  A shared vector, a slice, or one
+         * with an index or a link is copied as before. */
+        if (op->opcode == OP_CAST && (op->flags & OP_FLAG_TEMPORAL_INT) &&
+            (input->type == RAY_TIMESPAN || input->type == RAY_I64) &&
+            ray_is_vec(input) && input->rc == 1 &&
+            !(input->attrs & (RAY_ATTR_SLICE | RAY_ATTR_HAS_INDEX | RAY_ATTR_HAS_LINK))) {
+            input->type = RAY_TIMESPAN;
+            input->attrs &= (uint8_t)~RAY_ATTR_SORTED;
+            const int64_t* d = (const int64_t*)ray_data(input);
+            for (int64_t i = 0; i < input->len; i++)
+                if (d[i] == NULL_I64) { input->attrs |= RAY_ATTR_HAS_NULLS; break; }
+            ray_retain(input);
+            return input;
+        }
+        if (op->opcode == OP_CAST) {
+            const char* name = ray_type_name(op->out_type);
+            ray_t* target = ray_sym(ray_sym_intern(name, strlen(name)));
+            if (RAY_IS_ERR(target)) return target;
+            ray_t* result = ray_cast_fn(target, input);
+            ray_release(target);
+            return result;
+        }
+        if (op->opcode == OP_NEG) return ray_neg_fn(input);
+        if (op->opcode == OP_ABS) return ray_abs_fn(input);
+        if (op->opcode == OP_NOT) return ray_not_fn(input);
+        if (op->opcode != OP_ISNULL) return ray_error("type", "unsupported duration unary operation");
+    }
+
+    (void)g;
+    if (!input || RAY_IS_ERR(input)) return input;
+    if (ray_is_atom(input)) {
+        /* A scalar operand (an F32 atom has no literal form, so it only
+         * arises from (as 'F32 x)) answers as the scalar builtin does. */
+        switch (op->opcode) {
+            case OP_CAST: {
+                const char* name = ray_type_name(op->out_type);
+                ray_t* target = ray_sym(ray_sym_intern(name, strlen(name)));
+                if (!target || RAY_IS_ERR(target)) return target ? target : ray_error("oom", NULL);
+                ray_t* result = ray_cast_fn(target, input);
+                ray_release(target);
+                return result;
+            }
+            case OP_NEG:        return ray_neg_fn(input);
+            case OP_ABS:        return ray_abs_fn(input);
+            case OP_NOT:        return ray_not_fn(input);
+            case OP_SQRT:       return ray_sqrt_fn(input);
+            case OP_LOG:        return ray_log_fn(input);
+            case OP_EXP:        return ray_exp_fn(input);
+            case OP_CEIL:       return ray_ceil_fn(input);
+            case OP_FLOOR:      return ray_floor_fn(input);
+            case OP_ROUND:      return ray_round_fn(input);
+            case OP_ISNULL:     return ray_nil_fn(input);
+            case OP_SIN:        return ray_sin_fn(input);
+            case OP_ASIN:       return ray_asin_fn(input);
+            case OP_COS:        return ray_cos_fn(input);
+            case OP_ACOS:       return ray_acos_fn(input);
+            case OP_TAN:        return ray_tan_fn(input);
+            case OP_ATAN:       return ray_atan_fn(input);
+            case OP_RECIPROCAL: return ray_reciprocal_fn(input);
+            case OP_SIGNUM:     return ray_signum_fn(input);
+            default: break;
+        }
+    }
+    if (!ray_is_vec(input)) return ray_error("type", "expr eval: unary op expects a vector, got %s", ray_type_name(input->type));
+    int64_t len = input->len;
+    int8_t in_type = input->type;
+    int8_t out_type = ew_runtime_out_type(op->out_type, in_type);
+    if (!ew_unary_math_type_admitted(op->opcode, in_type)) {
+        return ray_error("type", "%s: expects a numeric argument, got %s",
+                         ray_opcode_name(op->opcode), ray_type_name(input->type));
+    }
+
+    ray_t* result = ray_vec_new(out_type, len);
+    if (!result || RAY_IS_ERR(result)) return result;
+    result->len = len;
+
+    /* ISNULL is defined for every vector type, including the canonical
+     * empty/null STR and width-adaptive SYM representations.  Handle it
+     * before numeric opcode dispatch so unsupported input types cannot leave
+     * the BOOL result buffer unwritten. */
+    if (op->opcode == OP_ISNULL) {
+        uint8_t* dst = (uint8_t*)ray_data(result);
+        if (input->type != RAY_STR && input->type != RAY_SYM &&
+            !vec_may_have_nulls(input)) {
+            memset(dst, 0, (size_t)len);
+        } else {
+            for (int64_t i = 0; i < len; i++)
+                dst[i] = ray_vec_is_null(input, i) ? 1 : 0;
+        }
+        return result;
+    }
+
+    /* The first morsels on this thread: they answer an input no kernel
+     * takes, before the rest goes over the pool for a long vector. */
+    {
+        int64_t first = len < RAY_PARALLEL_THRESHOLD ? len : RAY_PARALLEL_THRESHOLD;
+        ray_t* kerr = ew_unary_kernel(op, input, result, in_type, out_type, 0, first);
+        if (kerr) { ray_release(result); return kerr; }
+        if (first < len) {
+            ew_unary_ctx_t uc = { .op = op, .input = input, .result = result,
+                                  .in_type = in_type, .out_type = out_type };
+            uc.from = first;
+            ray_pool_t* upool = ray_pool_get();
+            if (ray_pool_par_dispatch_ok(upool, len, RAY_PARALLEL_THRESHOLD)) {
+                ray_pool_dispatch(upool, ew_unary_fn, &uc, len);
+                ray_profile_tick("expr: unary kernels over the pool");
+                /* a cancel skips tasks: their cells are unwritten */
+                if (pool_cancelled(upool)) { ray_release(result); return ray_error("cancel", NULL); }
+            } else {
+                ew_unary_fn(&uc, 0, first, len);
+            }
+        }
+    }
+    uint16_t opc = op->opcode;
 
     /* Propagate null bitmap from input to result.  OP_ISNULL never reaches
      * here — it is handled and returned before the typed dispatch above. */

@@ -198,3 +198,12 @@
 (at (select {x: (round l) from: PI}) 'x) -- (concat (round (at NI 'l)) (round (at NI 'l)))
 (at (select {x: (sum (round i)) by: date from: PI}) 'x) -- [5.0 5.0]
 (.sys.exec "rm -rf /tmp/rfl_unary_arith_types")
+
+;; ─── a long column: the kernels run over the pool past the first morsels ───
+(set LU (table [f l h] (list (if (== 0 (% (til 300000) 9)) 0Nf (- (* 0.37 (til 300000)) 50000.0)) (if (== 0 (% (til 300000) 11)) 0Nl (- (til 300000) 150000)) (as 'I16 (- (% (til 300000) 2000) 1000)))))
+(at (select {x: (floor (/ f 25.0)) from: LU}) 'x) -- (floor (/ (at LU 'f) 25.0))
+(at (select {x: (neg l) from: LU}) 'x) -- (neg (at LU 'l))
+(at (select {x: (abs h) from: LU}) 'x) -- (abs (at LU 'h))
+(at (select {x: (sqrt f) from: LU}) 'x) -- (sqrt (at LU 'f))
+(set LUb (table [b] (list (floor (/ (at LU 'f) 25.0)))))
+(select {from: LU by: {b: (floor (/ f 25.0))} c: (count f) asc: b}) -- (select {from: (table [b f] (list (at LUb 'b) (at LU 'f))) by: b c: (count f) asc: b})

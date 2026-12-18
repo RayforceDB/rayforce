@@ -1039,15 +1039,17 @@ bool ray_cd_two_pass_preferred(ray_t** K_cols, int n_K, ray_t* X_col,
  * hash past 50 K groups scatters 16 B a row besides the row map.
  *
  * Here the K and X columns are read in order, a chunk at a time.  Phase A
- * (a task per run of CDB_TASK_ROWS rows) maps each row to its group, hashes
+ * (a task per run of a multiple of CDB_TASK_ROWS rows) maps each row to its
+ * group (through the key, a row map, or the caller's map), hashes
  * the (group, value) pair, drops a pair the task saw a moment ago and sorts
  * the rest by partition (the hash's top bits) into the chunk's record
  * buffer.  Phase B (a task per partition) adds the chunk's records of its
  * partition to that partition's set — open addressing over (value, group+1)
  * slots, 6 to 12 bytes each.  The sets hold each distinct pair once; the
- * record buffer, the staging and the per-worker counts are a few tens of MB
- * whatever the row count.  The input is read once, the sets are written in
- * place: no structure grows with the rows.
+ * record buffer and the staging hold a chunk — up to CDB_CHUNK_ROWS rows,
+ * 18 B a row, within a quarter of the budget — and the per-worker counts a
+ * few MB, whatever the row count.  The input is read once, the sets are
+ * written in place: no structure grows with the rows past a chunk.
  *
  * The sets are what grows with the distinct pairs.  A set grows when phase
  * B fills it to load 3/4 (its task stops there; the main thread gives it a
@@ -1076,11 +1078,18 @@ bool ray_cd_two_pass_preferred(ray_t** K_cols, int n_K, ray_t* X_col,
 #define CDB_CACHE       256     /* recent-pair cache entries per task */
 #define CDB_SET_MIN_BYTES 1024  /* first block of a partition set */
 #define CDB_MAX_PARTS   1024u
+#define CDB_MAX_TASKS   512     /* phase-A tasks of a chunk */
+#define CDB_CHUNK_ROWS  (INT64_C(1) << 26)  /* rows of a chunk at most (within the budget) */
+#define CDB_SET_HOT     (INT64_C(128) << 10) /* bytes a partition's set, past which chunks are full */
+#define CDB_SMALL_FROM  (INT64_C(32) << 20)  /* a full chunk's record bytes from which chunks start small */
+#define CDB_PART_ROWS   65536   /* rows of a full chunk a partition, past 256 partitions */
 #define CDB_LOCAL_CNT   (INT64_C(4) << 20)  /* per-worker count cells before atomics */
 #define CDB_MIN_BUDGET  (INT64_C(4) << 20)  /* and a sixteenth of the watermark */
 #define CDB_RA_BYTES    (INT64_C(48) << 20) /* input requested ahead of the scan */
 #define CDB_SKEW        4       /* workers' shares of the rows a dominant group holds */
 #define CDB_SAMPLE_ROWS (INT64_C(1) << 26) /* rows from which the route samples */
+#define CDB_MAP_ROWS    (INT64_C(1) << 24) /* kept rows from which a map may beat the row map */
+#define CDB_MAP_GROUP_ROWS 32               /* rows a group from which it does, whatever the pairs */
 
 typedef struct { int64_t x; uint32_t g; uint32_t h; } cdb_rec_t;
 typedef struct { int64_t x; uint64_t g; } cdb_recent_t;
@@ -1122,6 +1131,10 @@ typedef struct {
 typedef struct {
     cdb_col_t       key, val;
     const int64_t*  row_gid;
+    ray_cd_gid_fn   gid_fn;     /* the caller's row -> group map (no key column) */
+    const void*     gid_ctx;
+    cdb_col_t*      gkeys;      /* [ngkeys] the columns gid_fn reads, asked for ahead */
+    int             ngkeys;
     const int64_t*  kkeys;      /* key -> group + 1 */
     const uint32_t* ktag;
     uint64_t        kmask;
@@ -1306,6 +1319,24 @@ static int cdb_col_open(cdb_col_t* c, ray_t* col, ray_t* tbl, bool is_val, ray_t
     return 1;
 }
 
+/* A flat column the caller's group map reads, one segment, for the
+ * read-ahead only (cdb_want): any fixed-width cells, STR descriptors too.
+ * False when memory ran out. */
+static bool cdb_col_flat(cdb_col_t* c, ray_t* col) {
+    memset(c, 0, sizeof(*c));
+    c->seg = (cdb_seg_t*)ray_calloc_raw(sizeof(cdb_seg_t));
+    if (!c->seg) return false;
+    c->nseg = 1;
+    c->seg[0].data = col->len > 0 ? ray_data(col) : NULL;
+    c->seg[0].n = col->len;
+    c->seg[0].type = col->type;
+    c->seg[0].attrs = col->attrs;
+    c->seg[0].esz = ray_sym_elem_size(col->type, col->attrs);
+    c->seg[0].cold = c->seg[0].data && ray_col_cold(col);
+    c->rows = col->len;
+    return true;
+}
+
 bool ray_cd_bounded_col_ok(ray_t* col, bool is_val) {
     if (!col || RAY_IS_ERR(col)) return false;
     if (col->type == RAY_ENCCOL) {   /* from metadata: a single-file encoded column */
@@ -1407,7 +1438,8 @@ static void cdb_want(const cdb_col_t* c, int64_t r0, int64_t r1) {
  * selection, only the runs of morsels it keeps rows of. */
 static void cdb_want_rows(const cdb_ctx_t* c, int64_t r0, int64_t r1) {
     if (!c->sel_flg) {
-        if (!c->row_gid && !c->one_group) cdb_want(&c->key, r0, r1);
+        if (!c->row_gid && !c->one_group && !c->gid_fn) cdb_want(&c->key, r0, r1);
+        for (int k = 0; k < c->ngkeys; k++) cdb_want(&c->gkeys[k], r0, r1);
         cdb_want(&c->val, r0, r1);
         return;
     }
@@ -1419,7 +1451,8 @@ static void cdb_want_rows(const cdb_ctx_t* c, int64_t r0, int64_t r1) {
         if (m > run) {
             int64_t a = run * RAY_MORSEL_ELEMS > r0 ? run * RAY_MORSEL_ELEMS : r0;
             int64_t b = m * RAY_MORSEL_ELEMS < r1 ? m * RAY_MORSEL_ELEMS : r1;
-            if (!c->row_gid && !c->one_group) cdb_want(&c->key, a, b);
+            if (!c->row_gid && !c->one_group && !c->gid_fn) cdb_want(&c->key, a, b);
+            for (int k = 0; k < c->ngkeys; k++) cdb_want(&c->gkeys[k], a, b);
             cdb_want(&c->val, a, b);
         }
     }
@@ -1468,7 +1501,7 @@ static void cdb_scatter_fn(void* vctx, uint32_t wid, int64_t start, int64_t end)
         memset(hist, 0, (size_t)P * sizeof(uint32_t));
         memset(recent, 0, sizeof(recent));
         int64_t ns = 0;
-        int64_t ksi = c->row_gid || c->one_group ? 0 : cdb_seek(&c->key, r0);
+        int64_t ksi = c->row_gid || c->one_group || c->gid_fn ? 0 : cdb_seek(&c->key, r0);
         int64_t xsi = cdb_seek(&c->val, r0);
         int64_t klast = 0, glast = -2;
         for (int64_t m0 = r0; m0 < r1 && !rerr; m0 += RAY_MORSEL_ELEMS) {
@@ -1485,8 +1518,15 @@ static void cdb_scatter_fn(void* vctx, uint32_t wid, int64_t start, int64_t end)
                 }
             }
             const int64_t* gb;
+            /* gb is indexed by the kept row's rank in the vector (j) for a
+             * compact row map and the caller's map, else by its row (i) */
+            bool gb_rank = c->sel_pre != NULL;
             if (c->one_group) {
                 gb = zero_gid;
+            } else if (c->gid_fn) {
+                c->gid_fn(c->gid_ctx, m0, idx, ni, kbuf);
+                gb = kbuf;
+                gb_rank = true;
             } else if (c->row_gid) {
                 gb = c->sel_pre ? c->row_gid + c->sel_pre[m0 / RAY_MORSEL_ELEMS] : c->row_gid + m0;
             } else {
@@ -1501,7 +1541,7 @@ static void cdb_scatter_fn(void* vctx, uint32_t wid, int64_t start, int64_t end)
             if ((rerr = cdb_decode(&c->val, &xsi, m0, mn, xbuf, xenc ? &xcur : NULL)) != NULL) break;
             for (int64_t j = 0; j < ni; j++) {
                 int64_t i = idx ? idx[j] : j;
-                uint64_t g = (uint64_t)(c->sel_pre ? gb[j] : gb[i]);
+                uint64_t g = (uint64_t)(gb_rank ? gb[j] : gb[i]);
                 if (g >= ng) continue;             /* no group (negative too) */
                 g++;
                 int64_t x = (int64_t)((uint64_t)xbuf[i] & vmask);
@@ -1758,26 +1798,83 @@ static int64_t cdb_parted_rep(ray_t* key, ray_t* val) {
     return best;
 }
 
-bool ray_cd_bounded_preferred(ray_t* tbl, ray_t* key, ray_t* val, ray_t* sel,
-                              int64_t nrows, int64_t n_groups) {
-    if (nrows <= 0 || n_groups <= 0) return false;
+/* The route's sample of the (key, value) pairs (agg_group_card_sample):
+ * 1 with the largest group's rows in *kmax and the pairs in *pairs, over
+ * the *rows_out rows the selection keeps (all nrows without one); 2 when
+ * a column is not in memory as values — encoded, read by the bounded
+ * kernel in order a vector at a time where the other kernels decode it
+ * whole, or cold; 0 when nothing is sampled (below min_rows, a type the
+ * sample does not read, a parted pair it cannot read alike, memory). */
+static int cdb_route_sample(ray_t* key, ray_t* val, ray_t* sel, int64_t nrows, int64_t min_rows,
+                            int64_t* kmax, int64_t* pairs, int64_t* rows_out) {
+    bool kp = RAY_IS_PARTED(key->type) || key->type == RAY_MAPCOMMON;
+    bool vp = RAY_IS_PARTED(val->type) || val->type == RAY_MAPCOMMON;
+    ray_t* cols[2] = { key, val };
+    int64_t srows = nrows, scale_num = 1, scale_den = 1;
+    if (kp || vp) {
+        if (!(RAY_IS_PARTED(key->type) && RAY_IS_PARTED(val->type))) return 0;
+        int64_t r = cdb_parted_rep(key, val);
+        if (r < 0) return 0;
+        cols[0] = ((ray_t**)ray_data(key))[r];
+        cols[1] = ((ray_t**)ray_data(val))[r];
+        srows = cols[0]->len;
+        scale_num = nrows;
+        scale_den = srows > 0 ? srows : 1;
+        sel = NULL;   /* a selection is over the whole table's rows */
+    }
+    /* an encoded column is not in memory as values either: it is read in
+     * order, a vector at a time, where the slices would decode it whole */
+    if (cols[0]->type == RAY_ENCCOL || cols[1]->type == RAY_ENCCOL) return 2;
+    if (ray_col_cold(cols[0]) || ray_col_cold(cols[1])) return 2;
+    if (nrows < min_rows) return 0;
+    bool ok;
+    if (sel) {
+        int64_t cap = AGG_EST_SAMPLE_ROWS * 2, pop = 0;
+        int64_t* rows = (int64_t*)ray_alloc_raw((size_t)cap * sizeof(int64_t));
+        if (!rows) return 0;
+        int64_t n = cdb_sel_sample(sel, nrows, rows, cap, &pop);
+        ok = n > 0 && agg_group_card_sample(cols, 2, 1, rows, n, pop, NULL, NULL, kmax, pairs);
+        ray_free_raw(rows);
+        if (!ok) return 0;
+        *rows_out = pop;
+    } else {
+        ok = agg_group_card_sample(cols, 2, 1, NULL, srows, 0, NULL, NULL, kmax, pairs);
+        if (!ok) return 0;
+        *kmax = (int64_t)((double)*kmax * scale_num / scale_den);
+        *pairs = (int64_t)((double)*pairs * scale_num / scale_den);
+        *rows_out = nrows;
+    }
+    return 1;
+}
+
+/* Whether the slices' row buffers — row map and index, 16 B a row, or row
+ * map and scattered pairs past 50 K groups, 24 — and the flat copies they
+ * make of parted or encoded columns, 8 B a row each, pass half of the room
+ * under the anon watermark.  Past it they spill, and the gathers over them
+ * and the inputs turn into rewrites of the spill files. */
+static bool cdb_slices_short(ray_t* key, ray_t* val, int64_t nrows, int64_t n_groups) {
     bool kp = key && (RAY_IS_PARTED(key->type) || key->type == RAY_MAPCOMMON);
     bool vp = val && (RAY_IS_PARTED(val->type) || val->type == RAY_MAPCOMMON);
     bool ke = key && key->type == RAY_ENCCOL, ve = val && val->type == RAY_ENCCOL;   /* decoded whole by the slices */
-    /* Memory first: the slices' row buffers — row map and index, 16 B a
-     * row, or row map and scattered pairs past 50 K groups, 24 — and the
-     * flat copies they make of parted columns, 8 B a row each, against half
-     * of the room under the anon watermark.  Past it they spill, and the
-     * gathers over them and the inputs turn into rewrites of the spill
-     * files: the bounded kernel, whatever the data. */
     int64_t wm = ray_heap_anon_watermark();
-    if (wm > 0) {
-        double need = (double)nrows * ((n_groups <= 50000 ? 16.0 : 24.0) + (kp || ke ? 8 : 0) + (vp || ve ? 8 : 0));
-        /* the reusable blocks (a freelist walk) only when the room without
-         * them is short */
-        if (need > (double)(wm - ray_heap_anon_committed()) / 2 &&
-            need > (double)cdb_room() / 2) return true;
-    }
+    if (wm <= 0) return false;
+    double need = (double)nrows * ((n_groups <= 50000 ? 16.0 : 24.0) + (kp || ke ? 8 : 0) + (vp || ve ? 8 : 0));
+    /* the reusable blocks (a freelist walk) only when the room without
+     * them is short */
+    return need > (double)(wm - ray_heap_anon_committed()) / 2 &&
+           need > (double)cdb_room() / 2;
+}
+
+bool ray_cd_slices_fit(ray_t* key, ray_t* val, int64_t nrows, int64_t n_groups) {
+    return !cdb_slices_short(key, val, nrows, n_groups);
+}
+
+bool ray_cd_bounded_preferred(ray_t* tbl, ray_t* key, ray_t* val, ray_t* sel,
+                              int64_t nrows, int64_t n_groups) {
+    if (nrows <= 0 || n_groups <= 0) return false;
+    /* Memory first: past the room the slices spill, the bounded kernel
+     * whatever the data. */
+    if (cdb_slices_short(key, val, nrows, n_groups)) return true;
     if (n_groups > 50000 || nrows < CDB_MIN_ROWS || !key || !val) return false;
     /* In memory both fit; the slices dedup each group in cache but serially
      * over a group, the bounded kernel spreads every pair over the workers
@@ -1793,45 +1890,23 @@ bool ray_cd_bounded_preferred(ray_t* tbl, ray_t* key, ray_t* val, ray_t* sel,
      * one partition of a parted pair — from CDB_SAMPLE_ROWS rows: the
      * sample's scattered reads take some 6 ms, a quarter of a 10 M-row count
      * the slices finish in 25 ms. */
-    ray_t* cols[2] = { key, val };
-    int64_t srows = nrows, scale_num = 1, scale_den = 1;
-    if (kp || vp) {
-        if (!(RAY_IS_PARTED(key->type) && RAY_IS_PARTED(val->type))) return false;
-        int64_t r = cdb_parted_rep(key, val);
-        if (r < 0) return false;
-        cols[0] = ((ray_t**)ray_data(key))[r];
-        cols[1] = ((ray_t**)ray_data(val))[r];
-        srows = cols[0]->len;
-        scale_num = nrows;
-        scale_den = srows > 0 ? srows : 1;
-        sel = NULL;   /* a selection is over the whole table's rows */
-    }
-    /* an encoded column is not in memory as values either: it is read in
-     * order, a vector at a time, where the slices would decode it whole */
-    if (cols[0]->type == RAY_ENCCOL || cols[1]->type == RAY_ENCCOL) return true;
-    if (ray_col_cold(cols[0]) || ray_col_cold(cols[1])) return true;
-    if (nrows < CDB_SAMPLE_ROWS) return false;
     int64_t kmax = 0, pairs = 0;
-    bool ok;
-    if (sel) {
-        int64_t cap = AGG_EST_SAMPLE_ROWS * 2, pop = 0;
-        int64_t* rows = (int64_t*)ray_alloc_raw((size_t)cap * sizeof(int64_t));
-        if (!rows) return false;
-        int64_t n = cdb_sel_sample(sel, nrows, rows, cap, &pop);
-        ok = n > 0 && agg_group_card_sample(cols, 2, 1, rows, n, pop, NULL, NULL, &kmax, &pairs);
-        ray_free_raw(rows);
-        if (!ok) return false;
-        nrows = pop;
-    } else {
-        ok = agg_group_card_sample(cols, 2, 1, NULL, srows, 0, NULL, NULL, &kmax, &pairs);
-        if (!ok) return false;
-        kmax = (int64_t)((double)kmax * scale_num / scale_den);
-        pairs = (int64_t)((double)pairs * scale_num / scale_den);
-    }
+    int sr = cdb_route_sample(key, val, sel, nrows, CDB_SAMPLE_ROWS, &kmax, &pairs, &nrows);
+    if (sr != 1) return sr == 2;
     ray_pool_t* pool = ray_pool_get();
     int64_t workers = pool ? ray_pool_total_workers(pool) : 1;
     if (workers > 1 && kmax > nrows / workers * CDB_SKEW) return true;
     return pairs <= nrows / 4;
+}
+
+bool ray_cd_map_preferred(ray_t* key, ray_t* val, ray_t* sel, int64_t nrows, int64_t n_groups) {
+    int64_t rows = sel ? ray_rowsel_meta(sel)->total_pass : nrows;
+    if (rows < CDB_MAP_ROWS || n_groups <= 0) return false;
+    if (rows / n_groups >= CDB_MAP_GROUP_ROWS) return true;
+    if (!key || !val) return false;
+    int64_t kmax = 0, pairs = 0;
+    int sr = cdb_route_sample(key, val, sel, nrows, CDB_MAP_ROWS, &kmax, &pairs, &rows);
+    return sr == 2 || (sr == 1 && pairs <= rows / 2);
 }
 
 /* The bytes of the buddy block that holds `n` pairs at load 3/4: twice
@@ -1853,17 +1928,24 @@ static uint64_t cdb_want_pairs(const cdb_set_t* s, int64_t expect) {
 
 /* ray_cd_bounded's body; one_group: no key, every row is group 0 of 1. */
 static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
-                        const int64_t* row_gid, int64_t n_groups,
-                        ray_t* val_col, ray_t* sel, int64_t nrows, bool one_group);
+                        const int64_t* row_gid, ray_cd_gid_fn gid_fn, const void* gid_ctx,
+                        ray_t* const* keys, int nkeys,
+                        int64_t n_groups, ray_t* val_col, ray_t* sel, int64_t nrows, bool one_group);
 
 ray_t* ray_cd_bounded(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
                       const int64_t* row_gid, int64_t n_groups,
                       ray_t* val_col, ray_t* sel, int64_t nrows) {
-    return cdb_bounded_run(tbl, key_col, grp_keys, row_gid, n_groups, val_col, sel, nrows, false);
+    return cdb_bounded_run(tbl, key_col, grp_keys, row_gid, NULL, NULL, NULL, 0, n_groups, val_col, sel, nrows, false);
+}
+
+ray_t* ray_cd_bounded_gid(ray_t* tbl, ray_cd_gid_fn gid_fn, const void* gid_ctx,
+                          ray_t* const* keys, int nkeys,
+                          int64_t n_groups, ray_t* val_col, ray_t* sel, int64_t nrows) {
+    return cdb_bounded_run(tbl, NULL, NULL, NULL, gid_fn, gid_ctx, keys, nkeys, n_groups, val_col, sel, nrows, false);
 }
 
 ray_t* ray_cd_bounded_all(ray_t* val_col, int64_t nrows) {
-    ray_t* r = cdb_bounded_run(NULL, NULL, NULL, NULL, 1, val_col, NULL, nrows, true);
+    ray_t* r = cdb_bounded_run(NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 1, val_col, NULL, nrows, true);
     if (!r || RAY_IS_ERR(r)) return r;
     int64_t cnt = r->len > 0 ? ((const int64_t*)ray_data(r))[0] : 0;
     ray_release(r);
@@ -1871,11 +1953,12 @@ ray_t* ray_cd_bounded_all(ray_t* val_col, int64_t nrows) {
 }
 
 static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
-                        const int64_t* row_gid, int64_t n_groups,
-                        ray_t* val_col, ray_t* sel, int64_t nrows, bool one_group) {
+                        const int64_t* row_gid, ray_cd_gid_fn gid_fn, const void* gid_ctx,
+                        ray_t* const* keys, int nkeys,
+                        int64_t n_groups, ray_t* val_col, ray_t* sel, int64_t nrows, bool one_group) {
     if (n_groups < 0 || nrows < 0) return NULL;
     if (n_groups >= (int64_t)UINT32_MAX - 1) return NULL;
-    if (!row_gid && !one_group && (!grp_keys || RAY_IS_ERR(grp_keys) || !ray_is_vec(grp_keys) ||
+    if (!row_gid && !gid_fn && !one_group && (!grp_keys || RAY_IS_ERR(grp_keys) || !ray_is_vec(grp_keys) ||
                      !cdb_type_ok(grp_keys->type, false) || grp_keys->len < n_groups))
         return NULL;
 
@@ -1887,7 +1970,7 @@ static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
     int rc = cdb_col_open(&c.val, val_col, tbl, true, &oerr);
     if (rc <= 0) return oerr;
     if (c.val.rows < nrows) { cdb_col_close(&c.val); return NULL; }
-    if (!row_gid && !one_group) {
+    if (!row_gid && !gid_fn && !one_group) {
         rc = cdb_col_open(&c.key, key_col, tbl, false, &oerr);
         if (rc <= 0) { cdb_col_close(&c.val); return oerr; }
         if (c.key.rows < nrows) { cdb_col_close(&c.key); cdb_col_close(&c.val); return NULL; }
@@ -1909,21 +1992,41 @@ static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
     ray_pool_t* pool = ray_pool_get();
     bool par = ray_pool_par_dispatch_ok(pool, nrows, 2 * CDB_TASK_ROWS);
     uint32_t W = par ? ray_pool_total_workers(pool) : 1;
-    uint32_t P = 256;
-    while (P < CDB_MAX_PARTS && P < 8 * W) P <<= 1;
-    uint32_t T = par ? 2 * W : 1;
-    if (T > 512) T = 512;
+    /* Chunks of up to CDB_CHUNK_ROWS rows, the rows split evenly over them,
+     * in up to CDB_MAX_TASKS tasks of a multiple of CDB_TASK_ROWS rows.
+     * Phase B adds the records a chunk has for a partition at once, and the
+     * more of them, the more of them each line of the set it loads serves:
+     * the pairs are mostly new, so a small chunk pays a miss a record (100 M
+     * rows, 16 workers: phase B 190-350 ms over 1 M-row chunks, 55-95 ms
+     * over one of the whole table). */
+    int64_t nchunks = (nrows + CDB_CHUNK_ROWS - 1) / CDB_CHUNK_ROWS;
+    int64_t chunk_want = (nrows + nchunks - 1) / nchunks;
+    int64_t S = CDB_TASK_ROWS;
+    uint32_t T = 1;
+    if (par) {
+        int64_t per = (chunk_want + CDB_MAX_TASKS - 1) / CDB_MAX_TASKS;
+        S = (per + CDB_TASK_ROWS - 1) / CDB_TASK_ROWS * CDB_TASK_ROWS;
+        if (S < CDB_TASK_ROWS) S = CDB_TASK_ROWS;
+        T = (uint32_t)((chunk_want + S - 1) / S);
+    }
     /* The record buffer and the staging (18 B a row of a task, T and W
      * tasks' worth) within a quarter of the budget: shorter tasks, then
      * fewer of them, down to one a worker. */
     int64_t budget_cap = (int64_t)((double)(sel ? ray_rowsel_meta(sel)->total_pass : nrows) * (n_groups <= 50000 ? 16.0 : 24.0));
     int64_t budget = cdb_budget(budget_cap);
-    int64_t S = CDB_TASK_ROWS;
     while ((int64_t)(T + W) * S * 18 > budget / 4 && S > CDB_TASK_ROWS_MIN) S /= 2;
     while ((int64_t)(T + W) * S * 18 > budget / 4 && T > W) T--;
     int64_t chunk_rows = (int64_t)T * S;
+    /* Partitions: 8 a worker, and past 256 more as a chunk grows, so a
+     * partition's set stays near cache size over a large chunk (100 M rows,
+     * 1 M groups of distinct pairs: 1974 ms at 256, 1552 at 1024; 1000
+     * groups of 211 values, whose sets stay small: 560 and 588). */
+    uint32_t P = 256;
+    while (P < CDB_MAX_PARTS && (P < 8 * W || chunk_rows / P > CDB_PART_ROWS)) P <<= 1;
 
     c.row_gid = row_gid;
+    c.gid_fn = gid_fn;
+    c.gid_ctx = gid_ctx;
     c.n_groups = n_groups;
     c.nrows = nrows;
     c.vmask = c.val.narrow ? UINT32_MAX : UINT64_MAX;
@@ -1947,7 +2050,7 @@ static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
     uint32_t* plist = NULL;
     int64_t* selpre = NULL;
     uint64_t kcap = 16;
-    bool by_key = !row_gid && !one_group;   /* rows map to groups through the key table */
+    bool by_key = !row_gid && !gid_fn && !one_group;   /* rows map to groups through the key table */
     if (by_key) while (kcap < (uint64_t)n_groups * 2) kcap <<= 1;
     bool cnt_shared = (int64_t)W * n_groups > CDB_LOCAL_CNT;
     size_t cnt_cells = cnt_shared ? (size_t)n_groups : (size_t)W * (size_t)n_groups;
@@ -2001,6 +2104,13 @@ static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
         c.kmask = kmask;
     }
 
+    if (nkeys > 0) {   /* the map's key columns, for the read-ahead */
+        c.gkeys = (cdb_col_t*)ray_calloc_raw((size_t)nkeys * sizeof(cdb_col_t));
+        if (!c.gkeys) { err = ray_error("oom", NULL); goto done; }
+        for (; c.ngkeys < nkeys; c.ngkeys++)
+            if (!cdb_col_flat(&c.gkeys[c.ngkeys], keys[c.ngkeys])) { err = ray_error("oom", NULL); goto done; }
+    }
+
     int64_t overhead = (int64_t)chunk_rows * (int64_t)sizeof(cdb_rec_t) +
                        (int64_t)W * S * (int64_t)(sizeof(cdb_rec_t) + 2) +
                        (int64_t)cnt_cells * 8 + (int64_t)kcap * 12;
@@ -2016,6 +2126,38 @@ static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
     int64_t ra_rows = CDB_RA_BYTES / 12;
     if (ra_rows < 2 * chunk_rows) ra_rows = 2 * chunk_rows;
 
+    /* Chunks start small — two tasks a worker of CDB_TASK_ROWS kept rows,
+     * the chunk this kernel always took, its rows scaled by what a
+     * selection keeps: while the sets stay within cache a small chunk's
+     * records stay there too, where a large one writes them out to memory
+     * and reads them back (100 M rows, 1000 groups of 211 values: 560 ms in
+     * 1 M-row chunks, 627 in 64 M-row ones), but only where a full chunk's
+     * records pass CDB_SMALL_FROM bytes: below that they stay in cache
+     * anyway, and the small chunks cost a round of dispatches each, and of
+     * set growth while the pairs keep coming (1 M rows, 7000 groups of a
+     * million pairs, 2 workers: 47.7 ms in small chunks, 43.3 in one).
+     * Sets heading past CDB_SET_HOT bytes a partition switch to the full
+     * chunk and its tasks; a selection
+     * that keeps no more than a small chunk's records of a full one starts
+     * there (one round over few kept rows, not a round a million rows). */
+    uint32_t T_s = par ? (T < 2 * W ? T : 2 * W) : 1;
+    int64_t cur_S = S < CDB_TASK_ROWS ? S : CDB_TASK_ROWS;
+    int64_t small_rows = (int64_t)T_s * cur_S;
+    int64_t kept = sel ? ray_rowsel_meta(sel)->total_pass : nrows;
+    if (kept > 0 && kept < nrows)
+        small_rows = (int64_t)((double)small_rows * (double)nrows / (double)kept);
+    int64_t cur_rows;
+    if (chunk_rows * (int64_t)sizeof(cdb_rec_t) < CDB_SMALL_FROM) small_rows = chunk_rows;
+    if (small_rows >= chunk_rows) {
+        cur_rows = chunk_rows;
+        cur_S = S;
+    } else {
+        int64_t per = (small_rows + T_s - 1) / T_s;
+        if (per > cur_S) cur_S = (per + CDB_TASK_ROWS - 1) / CDB_TASK_ROWS * CDB_TASK_ROWS;
+        if (cur_S > S) cur_S = S;
+        cur_rows = (int64_t)T_s * cur_S;
+        ray_profile_tick("count-distinct: small chunks");
+    }
     uint32_t lo = 0, hi = P;
     int64_t expect = 0;   /* pairs a partition ended the last round with */
     while (lo < P) {
@@ -2023,8 +2165,8 @@ static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
         c.hi = hi;
         int64_t live = 0;     /* bytes of the round's set blocks */
         int64_t ra_hi = 0;
-        for (int64_t r0 = 0; r0 < nrows; r0 += chunk_rows) {
-            int64_t r1 = r0 + chunk_rows < nrows ? r0 + chunk_rows : nrows;
+        for (int64_t r0 = 0, r1 = 0; r0 < nrows; r0 = r1) {
+            r1 = r0 + cur_rows < nrows ? r0 + cur_rows : nrows;
             if (want) {
                 int64_t ra = r1 + ra_rows < nrows ? r1 + ra_rows : nrows;
                 if (ra > ra_hi) {
@@ -2033,7 +2175,8 @@ static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
                 }
             }
             c.chunk_r0 = r0;
-            c.T_c = (uint32_t)((r1 - r0 + S - 1) / S);
+            c.S = cur_S;
+            c.T_c = (uint32_t)((r1 - r0 + cur_S - 1) / cur_S);
             bool ran = cdb_run(pool, par, cdb_scatter_fn, &c, c.T_c);
             if (ray_scan_failed(&c.fail)) { err = ray_scan_fail_finish(&c.fail, NULL); goto done; }
             if (!ran) {
@@ -2122,6 +2265,20 @@ static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
                 np = k;
                 if (!ok) { err = ray_error("cancel", "interrupted"); goto done; }
             }
+            /* Sets heading past cache size, projected from the pairs the
+             * chunk added (from the second chunk on: the first adds every
+             * pair a few groups of few values have): the full chunks. */
+            if (cur_rows < chunk_rows && r0 > 0 && r1 < nrows) {
+                int64_t added = 0, held = 0;
+                for (uint32_t p = lo; p < c.hi; p++) { added += c.sets[p].added; held += c.sets[p].n; }
+                double per_pair = held > 0 ? (double)live / (double)held : (double)sb;
+                double ahead = (double)added * (double)(nrows - r1) / (double)(r1 - r0);
+                if (((double)live + ahead * per_pair) / (double)(c.hi - lo) > (double)CDB_SET_HOT) {
+                    cur_rows = chunk_rows;
+                    cur_S = S;
+                    ray_profile_tick("count-distinct: full chunks");
+                }
+            }
         }
         hi = c.hi;
         if (!cdb_run(pool, par, cdb_count_fn, &c, hi - lo)) {
@@ -2164,6 +2321,8 @@ done:
     ray_free_raw(khdr);
     cdb_col_close(&c.key);
     cdb_col_close(&c.val);
+    for (int k = 0; k < c.ngkeys; k++) cdb_col_close(&c.gkeys[k]);
+    ray_free_raw(c.gkeys);
     if (err) { ray_release(out); return err; }
     return out;
 }
