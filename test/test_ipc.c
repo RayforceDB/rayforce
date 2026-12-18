@@ -7050,6 +7050,7 @@ static test_result_t test_ipc_hangup_async_runs(void) {
 #endif
 }
 
+#if !defined(RAY_OS_WINDOWS)
 /* A gateway's request waits in a sync send on a backend when its client
  * hangs up.  No checkpoint runs in that wait, so the wait looks at the
  * client itself and passes the cancel on as for a Ctrl-C: the backend's
@@ -7109,6 +7110,7 @@ static test_result_t hangup_nested_run(void) {
                     (long long)ptook);
     PASS();
 }
+#endif
 
 static test_result_t test_ipc_hangup_client_stays(void) {
 #if !defined(RAY_OS_WINDOWS)
