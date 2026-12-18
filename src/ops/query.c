@@ -2227,7 +2227,9 @@ static bool dag_head_is_list_ctor(int64_t sym_id, ray_t* tbl) {
     if (!fn || fn->type != RAY_VARY) return false;
     const void* p = (const void*)(uintptr_t)fn->i64;
     if (p != (const void*)ray_list_fn && p != (const void*)ray_enlist_fn) return false;
-    if (framed) return false;   /* a parameter or let of the name holds the builtin elsewhere */
+    /* a frame hit is only possible (the names mask is per bit): a parameter
+     * or let of the name holds the builtin elsewhere only when one binds it */
+    if (framed && ray_env_has_lexical_local(sym_id)) return false;
     /* the builtin's own name wins over a column of that name (#2072); an
      * alias of another name is hidden by a column, as dag_head_lowers does */
     if (sym_id != ray_env_builtin_own_sym(fn) && member_col_hides(tbl, sym_id)) return false;
