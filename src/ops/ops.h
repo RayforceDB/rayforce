@@ -126,6 +126,12 @@ typedef struct {
 void     ray_query_time_begin(ray_query_time_save_t* save, bool limited);
 ray_t*   ray_query_time_end(const ray_query_time_save_t* save, ray_t* result);
 bool     ray_query_time_expired(void);
+/* The client of a sync request (watched from its checkpoints, see
+ * ray_cancel_request_begin): unwatch stops watching it for a journaled
+ * request; gone looks at it now and raises the request cancel when it has
+ * hung up, for a wait no checkpoint bounds. */
+void     ray_cancel_peer_unwatch(void);
+bool     ray_cancel_peer_gone(void);
 /* The calling thread is one of the pool's workers (src/core/pool.c). */
 bool     ray_pool_on_worker(void);
 /* Pool windows that woke a worker while counting was armed (a counter),

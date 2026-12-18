@@ -477,6 +477,24 @@ void ray_cancel_dispatch(bool open) {
     else if (w & ~CANCEL_WATCH) ray_cancel_reset();   /* an armed deadline or a watched client alone is no cancel */
 }
 
+/* The calling thread's request is journaled: its frame is in the log before
+ * it runs and replay runs it to its end, so stopping it live would leave a
+ * state recovery does not rebuild (as --query-time and --query-mem spare
+ * it).  Its client is no longer watched; the request's end gives the outer
+ * request's watch back. */
+void ray_cancel_peer_unwatch(void) {
+    atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_PEER, memory_order_release);
+}
+
+/* The client of the calling thread's sync request has hung up, the socket
+ * looked at now (at most once every PEER_POLL_NS), and the request cancel
+ * is raised: for a wait no checkpoint bounds, as a sync send's for its
+ * reply. */
+bool ray_cancel_peer_gone(void) {
+    unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
+    return (w & CANCEL_PEER) && peer_gone_due(w, false);
+}
+
 /* ── --query-time (#2505) ── */
 
 void ray_query_time_set_limit(int64_t ms) {

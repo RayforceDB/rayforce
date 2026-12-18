@@ -6883,9 +6883,13 @@ static test_result_t test_ipc_cancel_scoped_client_ctrl_c(void) {
  *     next client's own pmap is answered whole, so the pool is idle again;
  *   - ASYNC: an async message whose sender hangs up runs to its end: there
  *     is no reply to wait for, nothing to cancel;
- *   - STAYS: a sync client that stays gets its loop and pmap answered. */
+ *   - STAYS: a sync client that stays gets its loop and pmap answered;
+ *   - JOURNAL: a journaled sync request whose client hangs up runs to its
+ *     end: its frame is in the log before it runs, and replay runs it
+ *     whole, so stopping it live would leave a state recovery does not
+ *     rebuild. */
 #if !defined(RAY_OS_WINDOWS)
-enum { HANGUP_LOOP, HANGUP_POOL, HANGUP_ASYNC, HANGUP_STAYS };
+enum { HANGUP_LOOP, HANGUP_POOL, HANGUP_ASYNC, HANGUP_STAYS, HANGUP_JOURNAL };
 
 static bool hangup_pure(ray_t* fn) { (void)fn; return true; }
 
@@ -6914,9 +6918,17 @@ static test_result_t hangup_run(int mode) {
         ray_pool_t* pool = ray_pool_get();
         if (!pool || ray_pool_total_workers(pool) < 2) SKIP("needs pool workers");
     }
+    const char* jbase = ray_test_tmp("/tmp/rayforce_test_ipc_hangup_journal");
+    if (mode == HANGUP_JOURNAL) {
+        ipc_rm_journal(jbase);
+        TEST_ASSERT_EQ_I(ray_journal_open(jbase, RAY_JOURNAL_ASYNC), RAY_OK);
+    }
     ray_poll_t* poll; ray_vm_t* vm; uint16_t port; ray_thread_t tid;
     test_result_t sr = wire_start_server(&poll, &port, &vm, &tid);
-    if (sr.status != TEST_PASS) return sr;
+    if (sr.status != TEST_PASS) {
+        if (mode == HANGUP_JOURNAL) { ray_journal_close(); ipc_rm_journal(jbase); }
+        return sr;
+    }
     ray_pmap_test_pure(hangup_pure);
     char run[1024], q[2048];
     TEST_PATHF(run, "%s", ray_test_tmp("ipc_hangup_running"));
@@ -6925,12 +6937,12 @@ static test_result_t hangup_run(int mode) {
     bool up = a != RAY_INVALID_SOCK && b != RAY_INVALID_SOCK;
     char code[64] = "none";
     int64_t val = -1;
-    /* the async message's mark, cleared first: it is set when it ran whole */
-    if (up && mode == HANGUP_ASYNC)
+    /* the request's mark, cleared first: it is set when it ran whole */
+    if (up && (mode == HANGUP_ASYNC || mode == HANGUP_JOURNAL))
         up = hangup_send(b, "(set hangupasync 0)", true) &&
              strcmp(wire_reply_code(b, 10000, code, sizeof code, &val), "value") == 0;
     long long bound = (long long)ray_time_now_ms() +
-                      (mode == HANGUP_ASYNC || mode == HANGUP_STAYS ? 1500 : 30000);
+                      (mode == HANGUP_LOOP || mode == HANGUP_POOL ? 30000 : 1500);
     switch (mode) {
     case HANGUP_LOOP:
         snprintf(q, sizeof q, "(do (write \"%s\" \"1\") (while (< (.time.mono) %lld) 0) 7)", run, bound);
@@ -6945,6 +6957,7 @@ static test_result_t hangup_run(int mode) {
                  " (while (< (.time.mono) e) 0) x) hangupv)))", run, bound);
         break;
     case HANGUP_ASYNC:
+    case HANGUP_JOURNAL:
         snprintf(q, sizeof q,
                  "(do (write \"%s\" \"1\") (while (< (.time.mono) %lld) 0) (set hangupasync 1))", run, bound);
         break;
@@ -6970,7 +6983,7 @@ static test_result_t hangup_run(int mode) {
     } else if (up) {
         ray_sock_close(a);
         a = RAY_INVALID_SOCK;
-        const char* next = mode == HANGUP_ASYNC ? "hangupasync"
+        const char* next = mode == HANGUP_ASYNC || mode == HANGUP_JOURNAL ? "hangupasync"
                          : mode == HANGUP_POOL  ? HANGUP_PMAP_SHORT : "(+ 1 2)";
         if (hangup_send(b, next, true)) wire_reply_code(b, 20000, code, sizeof code, &val);
     }
@@ -6980,6 +6993,7 @@ static test_result_t hangup_run(int mode) {
     wire_stop_server(poll, port, vm, tid);
     ray_pmap_test_pure(NULL);
     unlink(run);
+    if (mode == HANGUP_JOURNAL) { ray_journal_close(); ipc_rm_journal(jbase); }
     TEST_ASSERT(up, mode == HANGUP_POOL ? "the server ran the request's dispatch"
                                         : "the server started the request");
     switch (mode) {
@@ -6996,6 +7010,11 @@ static test_result_t hangup_run(int mode) {
     case HANGUP_ASYNC:
         TEST_ASSERT_FMT(strcmp(code, "value") == 0 && val == 1,
                         "an async message runs to its end when its sender hangs up: got %s %lld",
+                        code, (long long)val);
+        break;
+    case HANGUP_JOURNAL:
+        TEST_ASSERT_FMT(strcmp(code, "value") == 0 && val == 1,
+                        "a journaled sync request runs to its end when its client hangs up: got %s %lld",
                         code, (long long)val);
         break;
     default:
@@ -7031,9 +7050,85 @@ static test_result_t test_ipc_hangup_async_runs(void) {
 #endif
 }
 
+/* A gateway's request waits in a sync send on a backend when its client
+ * hangs up.  No checkpoint runs in that wait, so the wait looks at the
+ * client itself and passes the cancel on as for a Ctrl-C: the backend's
+ * request stops too, and both servers are free at once.  S, the gateway,
+ * runs in this process; P, the backend, is ./rayforce, whose request
+ * sleeps 20 s once it has written its marker. */
+static test_result_t hangup_nested_run(void) {
+    if (access("./rayforce", X_OK) != 0) SKIP("needs the ./rayforce binary");
+    static const char dir[] = "/tmp/ipc_hangup_backend";
+    ray_poll_t* poll; ray_vm_t* vm; uint16_t sport; ray_thread_t tid;
+    test_result_t sr = wire_start_server(&poll, &sport, &vm, &tid);
+    if (sr.status != TEST_PASS) return sr;
+    uint16_t pport = serve_server(dir);
+    char prun[1024], q[2048];
+    TEST_PATHF(prun, "%s", ray_test_tmp("ipc_hangup_backend_running"));
+    unlink(prun);
+    ray_sock_t a = wire_connect(sport), b = wire_connect(sport);
+    bool up = pport && a != RAY_INVALID_SOCK && b != RAY_INVALID_SOCK;
+    snprintf(q, sizeof q,
+             "(do (set hangupgw (.ipc.open \"127.0.0.1:%u\"))"
+             " (.ipc.send hangupgw \"(do (write \\\"%s\\\" \\\"1\\\") (.time.sleep 20000) 1)\"))",
+             (unsigned)pport, prun);
+    if (up) up = hangup_send(a, q, true) && wait_file(prun, 10000);
+    int64_t t0 = ray_time_now_ms();
+    char code[64] = "none";
+    int64_t val = -1, took = -1, ptook = -1;
+    ray_t* pr = NULL;
+    if (up) {
+        ray_sock_close(a);
+        a = RAY_INVALID_SOCK;
+        if (hangup_send(b, "(+ 1 2)", true)) wire_reply_code(b, 15000, code, sizeof code, &val);
+        took = ray_time_now_ms() - t0;
+        /* P answers a new client at once only when its request stopped */
+        int64_t h = connect_retry(pport);
+        if (h >= 0) {
+            int64_t p0 = ray_time_now_ms();
+            ray_t* m = ray_str("(+ 2 3)", 7);
+            pr = ray_ipc_send_timeout(h, m, 15000);
+            ray_release(m);
+            ptook = ray_time_now_ms() - p0;
+            ray_ipc_close(h);
+        }
+    }
+    bool p_ok = pr && !RAY_IS_ERR(pr) && pr->type == -RAY_I64 && pr->i64 == 5;
+    drop(pr);
+    if (a != RAY_INVALID_SOCK) ray_sock_close(a);
+    if (b != RAY_INVALID_SOCK) ray_sock_close(b);
+    wire_stop_server(poll, sport, vm, tid);
+    serve_stop(dir);
+    unlink(prun);
+    TEST_ASSERT(up, "the gateway's request is waiting on the backend's");
+    TEST_ASSERT_FMT(strcmp(code, "value") == 0 && val == 3 && took < 10000,
+                    "the gateway answers the next client once the first hangs up: got %s %lld after %lld ms",
+                    code, (long long)val, (long long)took);
+    TEST_ASSERT_FMT(p_ok && ptook < 10000,
+                    "the backend's request is cancelled with it: a new client waited %lld ms",
+                    (long long)ptook);
+    PASS();
+}
+
 static test_result_t test_ipc_hangup_client_stays(void) {
 #if !defined(RAY_OS_WINDOWS)
     return hangup_run(HANGUP_STAYS);
+#else
+    SKIP("the wire helpers are POSIX-only");
+#endif
+}
+
+static test_result_t test_ipc_hangup_journaled_runs(void) {
+#if !defined(RAY_OS_WINDOWS)
+    return hangup_run(HANGUP_JOURNAL);
+#else
+    SKIP("the wire helpers are POSIX-only");
+#endif
+}
+
+static test_result_t test_ipc_hangup_nested_send(void) {
+#if !defined(RAY_OS_WINDOWS)
+    return hangup_nested_run();
 #else
     SKIP("the wire helpers are POSIX-only");
 #endif
@@ -9051,6 +9146,8 @@ const test_entry_t ipc_entries[] = {
     { "ipc/hangup/cancels_pool",          test_ipc_hangup_cancels_pool,            ipc_setup, ipc_teardown },
     { "ipc/hangup/async_runs",            test_ipc_hangup_async_runs,              ipc_setup, ipc_teardown },
     { "ipc/hangup/client_stays",          test_ipc_hangup_client_stays,            ipc_setup, ipc_teardown },
+    { "ipc/hangup/journaled_runs",        test_ipc_hangup_journaled_runs,          ipc_setup, ipc_teardown },
+    { "ipc/hangup/nested_send",           test_ipc_hangup_nested_send,             ipc_setup, ipc_teardown },
     { "ipc/cancel_scoped_client_ctrl_c",  test_ipc_cancel_scoped_client_ctrl_c,  ipc_setup, ipc_teardown },
     { "ipc/sigurg_keeps_errno",         test_ipc_sigurg_keeps_errno,             ipc_setup, ipc_teardown },
     { "ipc/cancel_outer_byte_at_nested_start", test_ipc_cancel_outer_byte_at_nested_start, ipc_setup, ipc_teardown },

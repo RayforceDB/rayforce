@@ -904,6 +904,7 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
      * stopping it live would leave the server in a state that recovery does
      * not rebuild.  Nor does --query-time, for the same reason. */
     if (!auto_journaled) ray_query_mem_begin();
+    else ray_cancel_peer_unwatch();   /* nor does its client hanging up */
     ray_query_time_save_t qtsave;
     ray_query_time_begin(&qtsave, !auto_journaled);
 
@@ -3715,9 +3716,12 @@ static ray_t* sync_send_wait(int64_t handle, ray_t* msg, uint8_t extra_flags,
          * A request of this thread past its --query-time deadline is passed
          * on the same way (#2505): no checkpoint runs while it waits here,
          * so the clock is read at each look; its server's cancel reply ends
-         * the wait, and the request answers limit. */
+         * the wait, and the request answers limit.  So is one whose own
+         * client has hung up (ray_cancel_peer_gone raises its cancel): the
+         * server this waits on stops too. */
         bool req_cancel = !req_cancel_sent &&
-                          (ray_request_cancelled() || ray_query_time_expired());
+                          (ray_request_cancelled() || ray_query_time_expired() ||
+                           ray_cancel_peer_gone());
         int w = (ray_interrupt_pending() || req_cancel) ? -2
                                                        : conn_wait_readable(sel, wait_ms);
         if (w == -3) {
