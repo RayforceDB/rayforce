@@ -21,6 +21,11 @@
  *   SOFTWARE.
  */
 
+/* On Darwin, _POSIX_C_SOURCE / _XOPEN_SOURCE hide mkdtemp (declared only at
+ * __DARWIN_C_FULL); _DARWIN_C_SOURCE restores the full set, as in splay.c. */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE   /* mkdtemp */
+#endif
 #if !defined(_WIN32) && !defined(_XOPEN_SOURCE)
 #define _XOPEN_SOURCE 700
 #endif
