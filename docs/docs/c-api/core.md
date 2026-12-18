@@ -213,6 +213,27 @@ ray_query_time_set_limit(2000);   /* as --query-time 2000 */
 ray_poll_run(poll);
 ```
 
+### ray_ipc_hangup_cancel_set / ray_ipc_hangup_cancel
+
+Whether a sync request served by `ray_poll_run` stops when its client hangs up, as Rayfall's [`.ipc.hangup`](../namespaces/ipc.md#ipc-hangup) sets it. **Off by default**, and back to off in a new runtime, so an embedding that does not call it serves exactly as before.
+
+```c
+void ray_ipc_hangup_cancel_set(bool on);
+bool ray_ipc_hangup_cancel(void);         /* the setting in force */
+```
+
+- **What stops:** with it on, a sync request whose client closed, reset or **half-closed** its connection stops at its next cancel checkpoint and answers `cancel`, `the client of this request hung up`; the query log records `cancel`. A sync send it waits in forwards a cancel to its server.
+- **Half-close:** a client that shuts down its sending side and still waits to read the answer is taken as gone, and gets the cancel. Leave the setting off for such clients.
+- **Never stopped by it:** async requests, REPL lines, the startup script, timers, `ray_eval_str` and journaled requests.
+- **Who looks:** only the thread evaluating the request, at its checkpoints, at most every 10 ms, with a peek that consumes nothing; never a pool worker. A request served while another waits in a sync send is watched for its own client, and the outer request's watch comes back after it.
+- **Off:** a request whose client hung up runs to its end or to `--query-time`. `.time.sleep` in a sync request ends on its client's hang-up in both settings, as it always has.
+- **When it applies:** the setting belongs to the process; set it from the evaluating thread, for example before `ray_poll_run`. It applies from the next request.
+
+```c
+ray_ipc_hangup_cancel_set(true);   /* as (.ipc.hangup 1) */
+ray_poll_run(poll);
+```
+
 ### ray_cow
 
 For a valid non-arena heap value, reuses a sole-owner header (`rc == 1`); otherwise copies its allocation and returns a header with `rc = 1`. A successful copy consumes one input reference; other owners retain the original. If allocation fails, the input reference remains owned by the caller. Arena headers retain their existing special lifetime policy.

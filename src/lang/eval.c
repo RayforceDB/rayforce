@@ -193,6 +193,13 @@ static void affine_sum_cache_clear(void) {
 #define CANCEL_ARMED   4u
 #define CANCEL_LIMIT   8u
 #define CANCEL_DEADLINE (CANCEL_ARMED | CANCEL_LIMIT)
+/* WATCH: a request whose client's hang-up stops it is running (#2505, off
+ * unless ray_ipc_hangup_cancel_set turned it on).  Like ARMED it is no
+ * cancel: it only sends the checkpoints to the slow path, where the
+ * thread evaluating that request looks at its client's socket now and
+ * then (see hangup_due). */
+#define CANCEL_WATCH  16u
+#define CANCEL_PASSIVE (CANCEL_ARMED | CANCEL_WATCH)
 static _Atomic unsigned g_eval_interrupted = 0;
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2,
                "the interrupt flag is set from signal handlers: it must be lock-free");
@@ -272,6 +279,42 @@ static bool query_time_due(unsigned w, bool sparse) {
     return true;
 }
 
+/* ── The hang-up watch (#2505, opt-in) ──
+ * While a sync IPC request runs with ray_ipc_hangup_cancel on, the thread
+ * evaluating it holds a probe (src/core/ipc.c) that answers whether that
+ * request's client has gone: it peeks at the socket published for the
+ * request, never reads from it.  All of it is the thread's own, so a pool
+ * worker, which never begins a watch, has none and never probes; neither
+ * does a client thread of the same process.  The probe runs at most once
+ * every HANGUP_PROBE_NS on a checkpoint (interpreter ones look at the
+ * clock every QT_SPARSE-th visit), and a hang-up found raises the request
+ * cancel, which stops the request and its dispatch as a client's cancel
+ * byte does.  Saved and given back around a nested request, as the
+ * request cancel is. */
+#define HANGUP_PROBE_NS (10 * 1000000LL)
+static _Thread_local bool    (*t_hu_probe)(void);   /* NULL: no watch */
+static _Thread_local bool    t_hu_fired;
+static _Thread_local int64_t t_hu_next_ns;
+static _Thread_local uint32_t t_hu_skip;
+
+static void hangup_fire(void) {
+    t_hu_fired = true;
+    ray_cancel_request();
+}
+
+/* The calling thread's watch found, or finds now, its client gone. */
+static bool hangup_due(unsigned w, bool sparse) {
+    if (!(w & CANCEL_WATCH) || !t_hu_probe || ray_pool_on_worker()) return false;
+    if (t_hu_fired) return true;
+    if (sparse && (t_hu_skip++ % QT_SPARSE) != 0) return false;
+    int64_t now = ray_time_now_ns();
+    if (now < t_hu_next_ns) return false;
+    t_hu_next_ns = now + HANGUP_PROBE_NS;
+    if (!t_hu_probe()) return false;
+    hangup_fire();
+    return true;
+}
+
 /* Whether the cancels pending in `w` are addressed to the calling thread.
  * `sparse`: an interpreter checkpoint, which reads the clock less often. */
 static bool cancel_applies_at(unsigned w, bool sparse) {
@@ -280,18 +323,21 @@ static bool cancel_applies_at(unsigned w, bool sparse) {
     if ((w & CANCEL_PROCESS) &&
         !(req && atomic_load_explicit(&g_cancel_waiters, memory_order_acquire) > 0))
         return true;
-    return query_time_due(w, sparse);
+    if (query_time_due(w, sparse)) return true;
+    return hangup_due(w, sparse);
 }
 static bool cancel_applies(unsigned w) { return cancel_applies_at(w, false); }
 
-/* The checkpoint's slow path, taken only while some cancel is pending or a
- * deadline is armed. */
+/* The checkpoint's slow path, taken only while some cancel is pending, a
+ * deadline is armed or a hang-up watched. */
 __attribute__((noinline, cold)) static bool cancel_applies_now(void) {
     unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
-    /* An armed deadline and nothing else, the case of every checkpoint of a
-     * limited request: only every QT_SPARSE-th visit looks further. */
-    if (w == CANCEL_ARMED && (t_qt_skip++ % QT_SPARSE) != 0) return false;
-    return cancel_applies_at(w, w != CANCEL_ARMED);
+    /* An armed deadline or a watch and nothing else, the case of every
+     * checkpoint of a limited or watched request: only every QT_SPARSE-th
+     * visit looks further. */
+    bool passive = !(w & ~CANCEL_PASSIVE);
+    if (passive && (t_qt_skip++ % QT_SPARSE) != 0) return false;
+    return cancel_applies_at(w, !passive);
 }
 
 /* The hot-path read: a plain load on every target, ordering nothing; a
@@ -420,7 +466,7 @@ void ray_cancel_dispatch(bool open) {
     unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
     if (!w) return;
     if (cancel_applies(w)) ray_cancel();
-    else if (w & ~CANCEL_ARMED) ray_cancel_reset();   /* an armed deadline alone is no cancel */
+    else if (w & ~CANCEL_PASSIVE) ray_cancel_reset();   /* a deadline or a watch alone is no cancel */
 }
 
 /* ── --query-time (#2505) ── */
@@ -505,14 +551,74 @@ bool ray_query_time_expired(void) {
     return (w & CANCEL_DEADLINE) && query_time_due(w, false);
 }
 
-/* Test hook: no request owner, no waiter, no cancel, no deadline. */
+/* ── The hang-up watch (#2505) ── */
+
+/* A request starts on the calling thread: it is watched with `probe`, or
+ * not at all with NULL.  The watch of an outer request it is nested in is
+ * saved whole (watched or not, and whether it found its client gone): the
+ * nested request neither inherits nor clears it. */
+void ray_hangup_watch_begin(ray_hangup_save_t* save, bool (*probe)(void)) {
+    save->probe   = t_hu_probe;
+    save->fired   = t_hu_fired;
+    t_hu_probe    = probe;
+    t_hu_fired    = false;
+    t_hu_next_ns  = 0;
+    t_hu_skip     = 0;
+    if (probe)
+        atomic_fetch_or_explicit(&g_eval_interrupted, CANCEL_WATCH, memory_order_release);
+    else if (save->probe)
+        atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_WATCH, memory_order_acq_rel);
+}
+
+/* The request being evaluated is no longer watched (a journaled one: replay
+ * runs it to its end).  Its begin's save still gives the outer watch back. */
+void ray_hangup_watch_stop(void) {
+    if (!t_hu_probe) return;
+    t_hu_probe = NULL;
+    atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_WATCH, memory_order_acq_rel);
+}
+
+/* The request has returned: its watch ends with it and an outer one comes
+ * back.  The outer one's first checkpoint back probes at once, so a client
+ * that left while the nested request ran stops it there. */
+void ray_hangup_watch_end(const ray_hangup_save_t* save) {
+    t_hu_probe   = save->probe;
+    t_hu_fired   = save->fired;
+    t_hu_next_ns = 0;
+    t_hu_skip    = 0;
+    if (save->probe)
+        atomic_fetch_or_explicit(&g_eval_interrupted, CANCEL_WATCH, memory_order_release);
+    else
+        atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_WATCH, memory_order_acq_rel);
+}
+
+/* The calling thread's request was stopped because its client hung up. */
+bool ray_hangup_fired(void) { return t_hu_fired; }
+
+/* For a wait no checkpoint bounds (a sync send's for its reply): probe now,
+ * whatever the time since the last probe, and raise the request cancel if
+ * the client has gone. */
+bool ray_hangup_check(void) {
+    if (!t_hu_probe || ray_pool_on_worker()) return false;
+    if (t_hu_fired) return true;
+    if (!t_hu_probe()) return false;
+    t_hu_next_ns = ray_time_now_ns() + HANGUP_PROBE_NS;
+    hangup_fire();
+    return true;
+}
+
+/* Test hook: no request owner, no waiter, no cancel, no deadline, no watch
+ * (on any thread: the calling thread's own is cleared). */
 void ray_cancel_state_reset_for_test(void) {
     atomic_store_explicit(&g_cancel_req_thread, NULL, memory_order_release);
     atomic_store_explicit(&g_cancel_dispatcher, NULL, memory_order_release);
     atomic_store_explicit(&g_cancel_waiters, 0, memory_order_release);
     atomic_store_explicit(&g_qt_thread, NULL, memory_order_release);
-    atomic_fetch_and_explicit(&g_eval_interrupted, ~(CANCEL_REQUEST | CANCEL_DEADLINE),
+    atomic_fetch_and_explicit(&g_eval_interrupted,
+                              ~(CANCEL_REQUEST | CANCEL_DEADLINE | CANCEL_WATCH),
                               memory_order_acq_rel);
+    t_hu_probe = NULL;
+    t_hu_fired = false;
 }
 
 /* Legacy internal names — thin wrappers kept for existing callers. */
@@ -9492,6 +9598,7 @@ static void ray_register_builtins(void) {
     /* Receive timing (#2810): privileged to set; the arrival of the request
      * being served is anyone's to read. */
     register_vary(  ".ipc.rxtime", RAY_FN_RESTRICTED, ray_ipc_rxtime_fn);
+    register_vary(  ".ipc.hangup", RAY_FN_RESTRICTED, ray_ipc_hangup_fn);
     register_vary(  ".ipc.arrived", RAY_FN_NONE, ray_ipc_arrived_fn);
 
     /* Multicast/pub-sub over IPC.  Subscriptions are allowed under

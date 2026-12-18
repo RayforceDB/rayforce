@@ -2651,6 +2651,21 @@ ray_t* ray_ipc_rxtime_fn(ray_t** args, int64_t n) {
     return make_i64(ray_ipc_rxtime_on() ? 1 : 0);
 }
 
+/* (.ipc.hangup [flag]) — stop a sync request whose client hung up (#2505):
+ * no arg reads it, 0 turns it off, non-zero on.  Answers the setting now
+ * in force as i64 (0/1).  Off by default (ray_ipc_hangup_cancel_set).
+ * Restricted: it changes how the server treats every client.  A journaled
+ * call keeps the live setting during replay, as .ipc.rxtime does. */
+ray_t* ray_ipc_hangup_fn(ray_t** args, int64_t n) {
+    if (n > 1) return ray_error("rank", ".ipc.hangup takes 0 or 1 argument, got %lld", (long long)n);
+    if (n == 1) {
+        if (args[0]->type != -RAY_I64)
+            return ray_error("type", ".ipc.hangup: flag must be i64, got %s", ray_type_name(args[0]->type));
+        if (!ray_journal_in_replay()) ray_ipc_hangup_cancel_set(args[0]->i64 != 0);
+    }
+    return make_i64(ray_ipc_hangup_cancel() ? 1 : 0);
+}
+
 /* (.ipc.arrived) — when the IPC request being served arrived: the kernel's
  * receive time of its final byte, as a timestamp (#2810).  Null outside a
  * request, and when it is not known (see .ipc.rxtime).  Inside a nested

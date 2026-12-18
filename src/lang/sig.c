@@ -710,6 +710,8 @@ static const ray_sig_entry_t own_sigs[] = {
      "Read or set the transport policy, `'auto`, `'tcp`, `'shm` or `'rdma`: what this process offers as a server and asks for as a client"},
     {".ipc.rxtime", "(.ipc.rxtime [<on: i64, 0 or 1>])",
      "Read or set receive timing (Linux, plain TCP, off by default): inbound requests carry the kernel's receive time of their final byte, read by `.ipc.arrived` and `.sys.querylog.timing`; returns the setting in force"},
+    {".ipc.hangup", "(.ipc.hangup [<on: i64, 0 or 1>])",
+     "Read or set whether a sync request whose client hung up (closed, reset or half-closed its connection) stops at its next checkpoint with a cancel error (off by default); returns the setting in force"},
     {".ipc.arrived", "(.ipc.arrived)",
      "When the IPC request being served arrived, as a timestamp (the kernel's receive time of its final byte, with `.ipc.rxtime` on); null outside a request or when not known"},
     {".mc.sub", "(.mc.sub <topic: sym or str> [<filter: null>])",
