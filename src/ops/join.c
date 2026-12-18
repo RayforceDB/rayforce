@@ -2610,6 +2610,8 @@ join_gather:;
                 ray_profile_tick("join: left identity checked over the pool");
                 /* a skipped chunk is unchecked: not shared */
                 if (pool_cancelled(pool)) ic.differs = 1;
+                else if (atomic_load_explicit(&ic.differs, memory_order_relaxed))
+                    ray_profile_tick("join: left identity differs past its first rows");
             } else join_identity_fn(&ic, 0, 0, chunks);
             left_identity = !atomic_load_explicit(&ic.differs, memory_order_relaxed);
         }

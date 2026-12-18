@@ -1322,6 +1322,57 @@ static test_result_t test_jb_pool_consolidate_identity(void) {
     return result;
 }
 
+/* The radix join keeps row order within a partition, so a left join whose
+ * left rows come in blocks of one key each lists the block of the lowest
+ * partition first: the identity over the first 65536 rows when that is the
+ * first block, and past them a different order when the later blocks'
+ * partitions are not in their row order.  Three blocks of 400000 rows
+ * against 100000 unique right keys, over key triples until both outcomes of
+ * the pooled check have been seen: each join's rows equal the forced-
+ * chained oracle's. */
+static test_result_t test_jb_pool_identity_differs(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    const int64_t n = 1200000, blk = 400000;
+    ray_t* lh = ray_alloc((size_t)n * sizeof(int64_t));
+    ray_t* rh = ray_alloc((size_t)100000 * sizeof(int64_t));
+    int64_t* lv = (int64_t*)ray_data(lh);
+    int64_t* rv = (int64_t*)ray_data(rh);
+    for (int64_t i = 0; i < 100000; i++) rv[i] = i;
+    ray_t* rt = jb_table1("rk", rv, 100000);
+    int same = 0, differs = 0;
+    test_result_t result = (test_result_t){ TEST_PASS, NULL };
+    for (int64_t t = 0; t < 48 && result.status == TEST_PASS && !(same && differs); t++) {
+        for (int64_t i = 0; i < n; i++) lv[i] = (t * 7919 + (i / blk) * 104729) % 100000;
+        ray_t* lt = jb_table1("lk", lv, n);
+        g_ray_profile.active = true;
+        g_ray_profile.n = 0;
+        ray_t* got = jb_join(lt, "lk", rt, "rk", 1);
+        int checked = jb_profile_ticks("join: left identity checked over the pool");
+        int diff = jb_profile_ticks("join: left identity differs past its first rows");
+        g_ray_profile.active = false;
+        g_ray_profile.n = 0;
+        ray_join_force_dup_fallback = true;
+        ray_t* oracle = jb_join(lt, "lk", rt, "rk", 1);
+        ray_join_force_dup_fallback = false;
+        if (!got || RAY_IS_ERR(got) || !oracle || RAY_IS_ERR(oracle))
+            result = (test_result_t){ TEST_FAIL, "join execution" };
+        else
+            result = jb_results_equal(got, oracle);
+        if (checked) { if (diff) differs++; else same++; }
+        if (got && !RAY_IS_ERR(got)) ray_release(got);
+        if (oracle && !RAY_IS_ERR(oracle)) ray_release(oracle);
+        ray_release(lt);
+    }
+    if (result.status == TEST_PASS && !(same && differs))
+        result = (test_result_t){ TEST_FAIL, "the pooled identity check did not see both outcomes" };
+    ray_release(rt);
+    ray_free(lh); ray_free(rh);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    return result;
+}
+
 /* Identity LEFT gathers must retain ownership and fall back on expansion. */
 static test_result_t test_jb_left_identity(void) {
     ray_heap_init();
@@ -1526,5 +1577,6 @@ const test_entry_t join_buildside_entries[] = {
     { "join_buildside/nf_i64_flag_decides", test_jb_nf_i64_flag_decides, NULL, NULL },
     { "join_buildside/nf_differential", test_jb_nf_differential, NULL, NULL },
     { "join_buildside/pool_consolidate_identity", test_jb_pool_consolidate_identity, NULL, NULL },
+    { "join_buildside/pool_identity_differs", test_jb_pool_identity_differs, NULL, NULL },
     { NULL, NULL, NULL, NULL },
 };
