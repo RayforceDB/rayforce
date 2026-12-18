@@ -13256,7 +13256,9 @@ static int agg_firstn_runview(const agg_rr_t* rr, uint32_t k, int64_t seg, int64
     /* a float view's run values are bit patterns: compared as integers they
      * would split -0.0 from +0.0, so a float key is read by its values */
     if (e->type == RAY_F32 || e->type == RAY_F64) return 0;
-    uint8_t enc = ray_enccol_descs(e, seg / RAY_ENC_VECS_PER_CHUNK)[seg % RAY_ENC_VECS_PER_CHUNK].encoding;
+    const ray_enc_desc_t* d = ray_enccol_descs(e, seg / RAY_ENC_VECS_PER_CHUNK);
+    if (!d) { *err = ray_enccol_chunk_corrupt(e, seg / RAY_ENC_VECS_PER_CHUNK); return -1; }
+    uint8_t enc = d[seg % RAY_ENC_VECS_PER_CHUNK].encoding;
     if (enc != RAY_ENC_RLE && enc != RAY_ENC_CONST) return 0;
     int r = ray_col_src_vview(src, seg, vv, err);
     if (r <= 0) return r;

@@ -284,16 +284,10 @@ bool ray_sym_domain_ix_info(ray_sym_domain_t* dom, ray_sym_domain_ix_info_t* out
  * entry k * RAY_SYM_INDEX_STRIDE, n = ceil(count / RAY_SYM_INDEX_STRIDE),
  * lens[i] the length of entry i's string (65535: 65535 or longer), the first
  * `count` records ending at byte `end`; best effort, and a no-op for a small
- * file.  `bh`: the n blocks' content hashes (ray_sym_domain_block_hash of
- * each block's record bytes), for the hash sidecar, from a writer that took
- * them as it wrote the records; NULL: the image is read once for them.
- * Remove: before a new file is made under the name. */
+ * file.  Remove: before a new file is made under the name (and a hash
+ * sidecar `<symfile>.ixh` an earlier binary left with it). */
 void ray_sym_domain_index_save(const char* path, const uint64_t* ckpt, int64_t n,
-                               const uint16_t* lens, int64_t count, uint64_t end,
-                               const uint64_t* bh);
-/* The content hash of one index block: of the bytes of its records
- * (length prefixes included), as they are in the file. */
-uint64_t ray_sym_domain_block_hash(const uint8_t* p, uint64_t len);
+                               const uint16_t* lens, int64_t count, uint64_t end);
 void ray_sym_domain_index_remove(const char* path);
 
 /* Position of `str` in the domain, or -1 if absent.
@@ -453,11 +447,6 @@ void ray_sym_domain_test_hook(void (*fn)(int event, const char* path));
 /* Test hook: domains detached from the cache because their file was
  * replaced at its path (#1497) and not yet freed. */
 int64_t ray_sym_domain_test_replaced_live(void);
-/* Test hook: images whose block hashes were computed from their records
- * for want of a sidecar (`<symfile>.ixh`) that is theirs (#1730). */
-int64_t ray_sym_domain_test_ixh_hashed(void);
-/* Test hook: bytes written to hash sidecars so far (whole writes and appends). */
-int64_t ray_sym_domain_test_ixh_written(void);
 /* The same with hashes[i] = ray_hash_bytes of strs[i], all 64 bits: the
  * import dictionary keys on them (the 32-bit entry point hashes its strings
  * again for it); the other domains take their low 32 bits. */

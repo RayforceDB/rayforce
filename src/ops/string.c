@@ -836,6 +836,7 @@ static bool like_enc_dict_only(const ray_enccol_t* e) {
         if (rows > RAY_ENC_CHUNK) rows = RAY_ENC_CHUNK;
         int nv = (int)((rows + RAY_ENC_VEC - 1) / RAY_ENC_VEC);
         const ray_enc_desc_t* d = ray_enccol_descs(e, c);
+        if (!d) return false;                       /* the vector read reports it */
         for (int j = 0; j < nv; j++)
             if (d[j].encoding != RAY_ENC_STR_DICT && d[j].encoding != RAY_ENC_CONST) return false;
     }
