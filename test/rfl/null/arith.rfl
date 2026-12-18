@@ -117,3 +117,60 @@
 (floor [0Nf 1.5 -1.5 0Nf]) -- [0Nf 1.0 -2.0 0Nf]
 (> [0N 2 3 0N] 2) -- [false false true false]
 (div [0N 7 8 0N] [1 0 3 0N]) -- [0Nl 0Nl 2 0Nl]
+
+;; F64 vector against vector, the null on the right only or on both sides
+(set D (/ (til N) 10.0))
+(set E (/ A 10.0))
+(set F (/ C 10.0))
+(sum (> D E)) -- 10
+(sum (>= D E)) -- 200000
+(sum (< D E)) -- 0
+(sum (<= D E)) -- 199990
+(sum (!= D E)) -- 10
+(sum (== D E)) -- 199990
+(sum (== E F)) -- 199989
+(sum (<= E F)) -- 199997
+(at (> D E) [0 1 1023 1024 2000 199999]) -- [true false true true false true]
+(at (!= D E) [0 1 1023 1024 2000 199999]) -- [true false true true false true]
+(at (== E F) [0 5 1023 1024 8192 100000 199998 199999]) -- [false false false true true false false false]
+
+;; An I64 vector against a narrower one with nulls: compared in int64, the
+;; I32 / I16 sentinel is not below -3000000000, so a null row answers as a
+;; null (the minimum) only through the null pass, on either side
+(set X (- (* (til N) 0) 3000000000))
+(set J (as 'I32 A))
+(set K (as 'I16 (% A 30000)))
+(sum (> X J)) -- 10
+(sum (>= X J)) -- 10
+(sum (!= X J)) -- 200000
+(sum (== X J)) -- 0
+(sum (< J X)) -- 10
+(sum (<= J X)) -- 10
+(sum (> X K)) -- 10
+(at (> X J) [0 1 1023 1024 8192 199998 199999]) -- [true false true true true false true]
+(at (< J X) [0 1 1023 1024 8192 199998 199999]) -- [true false true true true false true]
+
+;; Nulls on both sides in the same blocks (rows 1023, 1024, 8192, 199999),
+;; on the left only (5, 2000) and on the right only (0, 8191, ...)
+(set Y (- (* (til N) 0) 3000000000))
+(alter 'Y set [5 1023 1024 2000 8192 199999] 0N)
+(sum (> Y J)) -- 6
+(sum (< Y J)) -- 199990
+(sum (== Y J)) -- 4
+(sum (!= Y J)) -- 199996
+(sum (>= Y J)) -- 10
+(sum (<= Y J)) -- 199994
+(at (> Y J) [0 5 1023 1024 2000 8191 8192 199999]) -- [true false false false false true false false]
+(at (< Y J) [0 5 1023 1024 2000 8191 8192 199999]) -- [false true false false true false false false]
+(at (== Y J) [0 5 1023 1024 2000 8191 8192 199999]) -- [false false true true false false true true]
+
+;; I64 neg / abs over the pool: INT64_MIN, made by a wrap, is the null
+(set W (til 70000))
+(alter 'W set [3 69999] 9223372036854775807)
+(set W2 (- (- 0 W) 1))
+(at W2 [0 3 4 69999]) -- [-1 0Nl -5 0Nl]
+(at (neg W2) [0 3 4 69998 69999]) -- [1 0Nl 5 69999 0Nl]
+(at (abs W2) [0 3 4 69998 69999]) -- [1 0Nl 5 69999 0Nl]
+(sum (neg W2)) -- 2449964996
+(sum (abs W2)) -- 2449964996
+(sum (nil? (neg W2))) -- 2
