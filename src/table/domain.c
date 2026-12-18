@@ -742,6 +742,12 @@ void ray_sym_domain_raw_decode(const ray_sym_domain_raw_t* r, int64_t pos, char*
     ray_fsst_decode_fast((const ray_fsst_table_t*)r->z, rec, clen, (uint8_t*)out);
 }
 
+int64_t ray_sym_domain_raw_len_z(const ray_sym_domain_raw_t* r, int64_t pos) {
+    uint32_t clen;
+    const uint8_t* rec = dom_z_rec(r->map, r->ib, pos, &clen);
+    return (int64_t)dom_z_len((const ray_fsst_table_t*)r->z, r->ib, pos, rec, clen);
+}
+
 const char* ray_sym_domain_raw_str_z(const ray_sym_domain_raw_t* r, int64_t pos, size_t* len) {
     const ray_fsst_table_t* z = (const ray_fsst_table_t*)r->z;
     uint32_t clen;

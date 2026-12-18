@@ -15,8 +15,8 @@
 ;;
 ;; A PARTED column is the data column shape (RAY_PARTED_BASE + RAY_SYM
 ;; or + RAY_STR): one segment per partition, each segment a flat SYM /
-;; STR vector.  strlen_parted iterates segments and per-row reads each
-;; segment via strlen_vec_value.
+;; STR vector.  strlen_parted iterates segments: a SYM one's lengths come
+;; from its domain (strlen_vec, section 7), a STR one's row by row.
 ;;
 ;; Fixture dirs use the rf_test_* prefix so the Makefile's
 ;; `rm -f rf_test_*.csv` rule is consistent with the convention; the
@@ -204,6 +204,47 @@
 ;; PARTED I64 data column → strlen_parted type guard (line 119).
 (strlen (at Pb 'v))    !- type
 (.sys.exec "rm -rf rf_test_strlen_badtype")
+
+;; ════════════════════════════════════════════════════════════════
+;; 7. strlen of a SYM vector over a FILE domain (strlen_vec): each
+;;    row's length from the domain's record index, no string read.
+;;
+;; 70000 rows (past the parallel threshold) over 5002 strings: "" (a
+;; null cell, a null length), a 70000-byte one (past the index's
+;; 65535 escape: its record header says) and 5000 short ones, from a
+;; plain and a compressed symfile.  The oracle is the same rows as a
+;; STR vector, each length read row by row from its own cell.
+;; ════════════════════════════════════════════════════════════════
+(.sys.exec "rm -rf rf_test_strlen_file")
+(set LongS (take "b" 70000))
+(strlen LongS) -- 70000
+(set Words (concat [""] (concat (enlist LongS) (map (fn [x] (format "w%/%" (% x 97) (* x x))) (til 5000)))))
+(set Rows (% (* (til 70000) 7919) 5002))
+(set SymRows (at (as 'SYM Words) Rows))
+(set Oracle (strlen (at Words Rows)))
+(.db.splayed.set "rf_test_strlen_file/p/" (table [s] (list SymRows)) {symfile: 'column})
+(.db.splayed.set "rf_test_strlen_file/z/" (table [s] (list SymRows)) {symfile: 'column compress: true})
+(set Fp (at (.db.splayed.get "rf_test_strlen_file/p/") 's))
+(set Fz (at (.db.splayed.get "rf_test_strlen_file/z/") 's))
+(strlen Fp) -- Oracle
+(strlen Fz) -- Oracle
+(sum (nil? (strlen Fp))) -- 14
+(max (strlen Fz)) -- 70000
+(sum (strlen Fp)) -- (sum Oracle)
+;; a gather and the last rows of the column
+(strlen (at Fp (til 5002))) -- (at Oracle (til 5002))
+(strlen (take Fz -3000)) -- (take Oracle -3000)
+;; grouped by the length, the 70000-byte entry on 14 rows of a compressed
+;; file: its length read from its coded record, no string decoded
+(set Tz (.db.splayed.get "rf_test_strlen_file/z/"))
+(set Ts (table [s] (list (at Words Rows))))
+(set GZ (select {from: Tz by: {b: (strlen s)} c: (count s) asc: b}))
+(set GS (select {from: Ts by: {b: (strlen s)} c: (count s) asc: b}))
+(at GZ 'b) -- (at GS 'b)
+(at GZ 'c) -- (at GS 'c)
+(last (at GZ 'b)) -- 70000
+(last (at GZ 'c)) -- 14
+(.sys.exec "rm -rf rf_test_strlen_file")
 
 ;; ────────────── teardown ──────────────
 (.sys.exec "rm -rf rf_test_strlen_mc_sym rf_test_strlen_mc_long rf_test_strlen_parted_sym rf_test_strlen_parted_date rf_test_strlen_parted_int")

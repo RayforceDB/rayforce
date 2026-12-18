@@ -1232,12 +1232,22 @@ static void strlen_sym_task(void* vctx, uint32_t worker_id, int64_t lo, int64_t 
     ray_t* input = c->input;
     const void* base = ray_data(input);
     bool any_null = false;
+    /* the last entry of 65535 bytes or longer and its length: its record
+     * is read through once, not once a row */
+    int64_t long_sid = -1, long_len = 0;
     for (int64_t i = lo; i < hi; i++) {
-        if (ray_vec_is_null(input, i)) { c->dst[i] = NULL_I64; any_null = true; continue; }
+        /* a SYM cell is null when its id is 0 (ray_vec_is_null) */
         int64_t sid = ray_read_sym(base, i, input->type, input->attrs);
-        if (c->raw_ok && sid >= 0 && sid < c->raw.count) {
-            int64_t sl = ray_sym_domain_raw_len(&c->raw, sid);
-            c->dst[i] = sl < 0 ? 0 : sl;
+        if (sid == 0) { c->dst[i] = NULL_I64; any_null = true; continue; }
+        if (c->raw_ok && sid > 0 && sid < c->raw.count) {
+            uint16_t e = c->raw.ib[sid / RAY_SYM_INDEX_STRIDE].len[sid % RAY_SYM_INDEX_STRIDE];
+            if (e < 65535) { c->dst[i] = e; continue; }
+            if (sid != long_sid) {
+                int64_t sl = ray_sym_domain_raw_len(&c->raw, sid);
+                long_sid = sid;
+                long_len = sl < 0 ? 0 : sl;
+            }
+            c->dst[i] = long_len;
         } else {
             const char* sp; size_t sl;
             sym_elem(input, i, &sp, &sl);
@@ -1247,13 +1257,15 @@ static void strlen_sym_task(void* vctx, uint32_t worker_id, int64_t lo, int64_t 
     if (any_null) atomic_store_explicit(&c->any_null, 1, memory_order_relaxed);
 }
 /* Lengths of a SYM vector into a pre-sized I64 vector.  A FILE domain's
- * entries carry their length as a u32 prefix in the mapping — read that by
- * position, no atom, no lock, in parallel; anything else (runtime domain,
- * appended positions) resolves the way it always did.  A null cell (the
- * empty symbol) is a null length, as the vector op returns. */
-void ray_sym_strlen_into(ray_t* input, ray_t* result) {
+ * entries' lengths are read from its record index (two bytes an entry, no
+ * string, no atom, no lock), in parallel, an entry of 65535 bytes or
+ * longer from its record (ray_sym_domain_raw_len), once while a task's
+ * rows repeat it; anything else (runtime domain, appended positions)
+ * resolves the way it always did.  A null cell (the empty symbol) is a
+ * null length, as the vector op returns. */
+bool ray_sym_strlen_to(ray_t* input, int64_t* dst) {
     int64_t len = input->len;
-    strlen_sym_ctx_t c = { .input = input, .dst = (int64_t*)ray_data(result), .raw_ok = false };
+    strlen_sym_ctx_t c = { .input = input, .dst = dst, .raw_ok = false };
     c.dom = ray_sym_vec_domain(input);
     c.raw_ok = c.dom ? ray_sym_domain_raw_pin(c.dom, &c.raw) : false;
     atomic_store_explicit(&c.any_null, 0, memory_order_relaxed);
@@ -1263,7 +1275,10 @@ void ray_sym_strlen_into(ray_t* input, ray_t* result) {
     else
         strlen_sym_task(&c, 0, 0, len);
     if (c.raw_ok) ray_sym_domain_raw_unpin(c.dom);
-    if (atomic_load_explicit(&c.any_null, memory_order_relaxed))
+    return atomic_load_explicit(&c.any_null, memory_order_relaxed) != 0;
+}
+void ray_sym_strlen_into(ray_t* input, ray_t* result) {
+    if (ray_sym_strlen_to(input, (int64_t*)ray_data(result)))
         result->attrs |= RAY_ATTR_HAS_NULLS;
 }
 /* A vector that is neither STR nor SYM: the row loops of the unary string

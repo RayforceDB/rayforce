@@ -6745,6 +6745,109 @@ static test_result_t test_cd_bounded_filtered(void) {
     PASS();
 }
 
+/* A group key that reads its one SYM column only through strlen is
+ * evaluated row by row, each length from the column's domain, where the
+ * rows are not coded by value first (the derived key's per-value route,
+ * its tick "values grouped"): the bare length always, arithmetic over it
+ * when no row it reads is empty (an empty cell's length is null).  Over
+ * empty cells the arithmetic key keeps the per-value route, as does a key
+ * reading the strings themselves.  An encoded column's directory says
+ * whether a cell is empty.  Either way the groups are those of the key
+ * projected first. */
+static test_result_t test_len_key_rowwise(void) {
+    ray_t* setup = ray_eval_str(
+        "(do (set i (til 20000))"
+        " (set W (concat [\"\"] (map (fn [k] (format \"w%-%\" k (* k (* k k)))) (til 36))))"
+        " (set TL (table [s v] (list (as 'SYM (at W (% (* i 7) 37))) (% i 11)))) 0)");
+    TEST_ASSERT_FMT(setup && !RAY_IS_ERR(setup), "setup: %s", ray_error_msg());
+    ray_release(setup);
+    static const struct { const char* q; const char* o; bool per_value; } cs[] = {
+        /* arithmetic over the lengths, the empty rows filtered out */
+        { "(set R (select {from: TL by: {b: (* (floor (/ (strlen s) 5.0)) 5)} c: (count v) sv: (sum v)"
+          " where: (!= s \"\") asc: b}))",
+          "(set O (select {from: (select {from: TL b: (* (floor (/ (strlen s) 5.0)) 5) v: v where: (!= s \"\")})"
+          " by: b c: (count v) sv: (sum v) asc: b}))", false },
+        /* the bare length, empty rows included */
+        { "(set R (select {from: TL by: {b: (strlen s)} c: (count v) sv: (sum v) asc: b}))",
+          "(set O (select {from: (select {from: TL b: (strlen s) v: v}) by: b c: (count v) sv: (sum v) asc: b}))",
+          false },
+        /* arithmetic over the lengths, empty rows included */
+        { "(set R (select {from: TL by: {b: (- (strlen s) (% (strlen s) 3))} c: (count v) sv: (sum v) asc: b}))",
+          "(set O (select {from: (select {from: TL b: (- (strlen s) (% (strlen s) 3)) v: v})"
+          " by: b c: (count v) sv: (sum v) asc: b}))", true },
+    };
+    for (size_t q = 0; q < sizeof(cs) / sizeof(cs[0]); q++) {
+        g_ray_profile.n = 0;
+        g_ray_profile.active = true;
+        ray_t* got = ray_eval_str(cs[q].q);
+        int dk = cdb_ticks("derived key: values grouped");
+        g_ray_profile.active = false;
+        g_ray_profile.n = 0;
+        TEST_ASSERT_FMT(got && !RAY_IS_ERR(got), "query %zu", q);
+        ray_release(got);
+        TEST_ASSERT_FMT(cs[q].per_value ? dk == 1 : dk == 0, "query %zu: %d per-value groupings", q, dk);
+        ray_t* want = ray_eval_str(cs[q].o);
+        TEST_ASSERT_FMT(want && !RAY_IS_ERR(want), "oracle %zu", q);
+        ray_release(want);
+        ray_t* same = ray_eval_str("(and (> (count R) 1) (== (count R) (count O)) (all (== (at R 'b) (at O 'b)))"
+                                   " (all (== (at R 'c) (at O 'c))) (all (== (at R 'sv) (at O 'sv))))");
+        TEST_ASSERT_FMT(same && same->type == -RAY_BOOL && same->b8, "query %zu: groups differ", q);
+        ray_release(same);
+    }
+    /* the strings themselves: coded by value */
+    g_ray_profile.n = 0;
+    g_ray_profile.active = true;
+    ray_t* sub = ray_eval_str("(count (select {from: TL by: {p: (substr s 0 3)} c: (count v)}))");
+    int dk = cdb_ticks("derived key: values grouped");
+    g_ray_profile.active = false;
+    g_ray_profile.n = 0;
+    TEST_ASSERT_TRUE(sub && !RAY_IS_ERR(sub));
+    ray_release(sub);
+    TEST_ASSERT_EQ_I(dk, 1);
+    /* an encoded column: its directory tells whether a cell is empty (the
+     * count of its null ids, the empty string's), the column is not read for it */
+    ray_t* sv = ray_eval_str(ray_test_tmp(
+        "(do (.sys.exec \"rm -rf /tmp/rayforce_test_lenkey\")"
+        " (.db.splayed.set \"/tmp/rayforce_test_lenkey/\" (table [s f v] (list (at TL 's)"
+        " (as 'SYM (at (drop W 1) (% (* i 5) 36))) (at TL 'v))) {compress: true})"
+        " (set TE (.db.splayed.get \"/tmp/rayforce_test_lenkey/\")) 0)"));
+    TEST_ASSERT_FMT(sv && !RAY_IS_ERR(sv), "save: %s", ray_error_msg());
+    ray_release(sv);
+    static const struct { const char* q; const char* o; int dk, dir; } es[] = {
+        /* no empty cell (f): row-wise, by the directory */
+        { "(set R (select {from: TE by: {b: (- (strlen f) (% (strlen f) 3))} c: (count v) sv: (sum v) asc: b}))",
+          "(set O (select {from: (select {from: TE b: (- (strlen f) (% (strlen f) 3)) v: v})"
+          " by: b c: (count v) sv: (sum v) asc: b}))", 0, 1 },
+        /* empty cells (s): per value */
+        { "(set R (select {from: TE by: {b: (- (strlen s) (% (strlen s) 3))} c: (count v) sv: (sum v) asc: b}))",
+          "(set O (select {from: (select {from: TE b: (- (strlen s) (% (strlen s) 3)) v: v})"
+          " by: b c: (count v) sv: (sum v) asc: b}))", 1, 0 },
+    };
+    for (size_t q = 0; q < sizeof(es) / sizeof(es[0]); q++) {
+        g_ray_profile.n = 0;
+        g_ray_profile.active = true;
+        ray_t* got = ray_eval_str(es[q].q);
+        int pv = cdb_ticks("derived key: values grouped");
+        int dir = cdb_ticks("derived key: lengths row-wise, no empty cell by the directory");
+        g_ray_profile.active = false;
+        g_ray_profile.n = 0;
+        TEST_ASSERT_FMT(got && !RAY_IS_ERR(got), "encoded query %zu", q);
+        ray_release(got);
+        TEST_ASSERT_FMT(pv == es[q].dk && dir == es[q].dir, "encoded query %zu: %d per value, %d by the directory",
+                        q, pv, dir);
+        ray_t* want = ray_eval_str(es[q].o);
+        TEST_ASSERT_FMT(want && !RAY_IS_ERR(want), "encoded oracle %zu", q);
+        ray_release(want);
+        ray_t* same = ray_eval_str("(and (> (count R) 1) (== (count R) (count O)) (all (== (at R 'b) (at O 'b)))"
+                                   " (all (== (at R 'c) (at O 'c))) (all (== (at R 'sv) (at O 'sv))))");
+        TEST_ASSERT_FMT(same && same->type == -RAY_BOOL && same->b8, "encoded query %zu: groups differ", q);
+        ray_release(same);
+    }
+    ray_release(ray_eval_str(ray_test_tmp("(do (set TE 0) (.sys.exec \"rm -rf /tmp/rayforce_test_lenkey\"))")));
+    ray_release(ray_eval_str("(do (set TL 0) (set R 0) (set O 0) (set W 0) (set i 0))"));
+    PASS();
+}
+
 /* (div (til n) m) as an I64 vector filled directly: the sorted 10 M-row
  * keys below, which the integer `div` over 10 M rows made in half a second
  * each.  cdr_same checks a fill against its Rayfall form over the first
@@ -8730,6 +8833,7 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/cd_bounded_hot_partition", test_cd_bounded_hot_partition, contract_setup, contract_teardown },
     { "agg_contract/cd_bounded_select", test_cd_bounded_select, contract_setup, contract_teardown },
     { "agg_contract/cd_bounded_filtered", test_cd_bounded_filtered, contract_setup, contract_teardown },
+    { "agg_contract/len_key_rowwise", test_len_key_rowwise, contract_setup, contract_teardown },
     { "agg_contract/empty_inference_errors", test_empty_inference_errors, contract_setup, contract_teardown },
     { "agg_contract/empty_group_restricted_probe", test_empty_group_restricted_probe, contract_setup, contract_teardown },
     { "agg_contract/nth_bounds", test_nth_bounds, contract_setup, contract_teardown },
