@@ -236,9 +236,8 @@ ray_t*    ray_col_mmap_splayed_cold(const char* path, struct ray_sym_domain_s* d
                                     void (*cold)(void*), void* ctx);
 /* Whether that open of the file at `path` would call `cold`, asked with
  * reads that do not wait on the device (a newer kernel may still read the
- * one page asked about); false for a file that cannot be opened or is
- * empty, and on Linux, once a filesystem could not answer such a read,
- * for every file after it. */
+ * one page asked about); false for a file that cannot be opened, is
+ * empty, or (Linux) is on a filesystem that cannot answer such a read. */
 bool      ray_col_file_cold(const char* path);
 /* Bring what ray_col_mmap_splayed_dom reads of the file at `path` (its
  * header, a generation-2 file's directory and side table) into the page
