@@ -640,7 +640,7 @@ static const ray_sig_entry_t own_sigs[] = {
     {".parquet.scan", "(.parquet.scan [<options>] <path: nonempty str>)",
      "Reusable lazy `select` source over a Parquet file; optional options before the path"},
     {".parquet.splayed", "(.parquet.splayed [<types>] <path: nonempty str> <dir: str>)",
-     "Import a Parquet file as a splayed table; returns the row count; optional `{types: [...] strict: bool compress: bool symfile: 'shared/'column reproducible: bool}`"},
+     "Import a Parquet file as a splayed table; returns the row count; optional `{types: [...] strict: bool compress: bool symfile: 'column/'shared reproducible: bool}`"},
     {".parquet.parted", "(.parquet.parted [<types>] <paths: nonempty str, or a list of them> <root: str> <table: sym>)",
      "Import Parquet files into a partitioned table under a root; returns the row count; optional `{types: [...] rows: n strict: bool compress: bool reproducible: bool}`"},
     {".parquet.each", "(.parquet.each [<columns>] <path: nonempty str> <callback: fn>)",
