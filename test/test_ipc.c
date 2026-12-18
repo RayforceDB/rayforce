@@ -3754,7 +3754,7 @@ static test_result_t send_deadline_covers_write(bool fail_alloc) {
 
     int64_t h = ray_ipc_connect("127.0.0.1", peer.port, NULL, NULL, 2000);
     uint64_t serial = h >= 0 ? ray_ipc_handle_serial(h) : 0;
-    bool built = false, first_err = false, later_err = false;
+    bool built = false, first_err = false, later_err = false, closed = false;
     ray_err_t code = RAY_OK, alloc_code = RAY_OK;
     int64_t took = -1;
 
@@ -3784,6 +3784,9 @@ static test_result_t send_deadline_covers_write(bool fail_alloc) {
         first_err = r && RAY_IS_ERR(r);
         if (first_err) { code = ray_err_from_obj(r); ray_error_free(r); }
         else if (r) ray_release(r);
+        /* Closed by the expiry itself: looked at before the next send,
+         * whose own failure could close it too. */
+        closed = ray_ipc_handle_serial(h) != serial;
 
         ray_t* msg = ray_i64(1);
         r = ray_ipc_send(h, msg);                /* handle closed */
@@ -3812,6 +3815,7 @@ static test_result_t send_deadline_covers_write(bool fail_alloc) {
     TEST_ASSERT_TRUE(first_err);
     TEST_ASSERT_EQ_I(code, RAY_ERR_IO);
     TEST_ASSERT(took >= 300 && took < 1400, "write gave up on its deadline");
+    TEST_ASSERT(closed, "the write timeout closed the connection");
     TEST_ASSERT_TRUE(later_err);
     TEST_ASSERT_EQ_I(saw_eof, 1);
     PASS();
