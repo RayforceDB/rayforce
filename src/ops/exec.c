@@ -1969,6 +1969,7 @@ static bool str_seg_fill(const str_sel_ctx_t* x, str_seg_sel_t* s, ray_col_scrat
             if (decided) { memset(o, miss, (size_t)piece); at += piece; continue; }
             if (s->code >= -1) {
                 const ray_enc_desc_t* d = ray_enccol_descs(s->e, c);
+                if (!d) { ray_scan_fail_note(x->fail, key, ray_enccol_chunk_corrupt(s->e, c)); return false; }
                 if (d[j].encoding == RAY_ENC_STR_DICT) {
                     ray_enc_vview_t vv;                 /* on this task's stack */
                     int vr = ray_enccol_vview(s->e, v, &vv, &err);

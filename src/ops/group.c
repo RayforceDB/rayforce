@@ -11989,7 +11989,9 @@ static bool sc_vec_answer(const sc_chunk_ctx_t* cc, da_accum_t* acc, uint32_t a,
     if (cc->rule[a] == SC_RULE_SUM) {
         /* only the encodings with a sum rule build a view: a DICT view would
          * check every code against its dictionary and then decode as well */
-        const ray_enc_desc_t* d = &ray_enccol_descs(e, u->chunk)[j];
+        const ray_enc_desc_t* d = ray_enccol_descs(e, u->chunk);
+        if (!d) return false;                       /* the vector read reports it */
+        d += j;
         if (!(d->encoding == RAY_ENC_CONST || d->encoding == RAY_ENC_FOR_BP ||
               (d->encoding == RAY_ENC_RLE && d->n_nulls == 0))) return false;
         int rc = ray_col_src_vview(s, v, vv, &err);      /* 0 for a materialized column: read in place */

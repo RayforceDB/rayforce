@@ -185,6 +185,7 @@ static ray_t* range_enc(ray_enccol_t* e, int64_t start, int64_t n,
     int64_t c = vec / RAY_ENC_VECS_PER_CHUNK;
     int j = (int)(vec % RAY_ENC_VECS_PER_CHUNK);
     const ray_enc_desc_t* descs = ray_enccol_descs(e, c);
+    if (!descs) return ray_enccol_chunk_corrupt(e, c);
     ray_t* err;
     if (e->type != RAY_STR && e->type != RAY_GUID) {
         /* a RAW vector without nulls is its own decode: read it in place.
@@ -345,6 +346,7 @@ ray_t* ray_col_range_wide(ray_col_src_t* src, int64_t start, int64_t n, ray_col_
     if (n != ray_enc_vec_len(e->len, vec)) return NULL;
     int64_t c = vec / RAY_ENC_VECS_PER_CHUNK;
     const ray_enc_desc_t* descs = ray_enccol_descs(e, c);
+    if (!descs) return ray_enccol_chunk_corrupt(e, c);
     uint64_t nb = 0;
     if (ray_enccol_decode_wide(e, c, (int)(vec % RAY_ENC_VECS_PER_CHUNK), &descs[vec % RAY_ENC_VECS_PER_CHUNK],
                                wide, dst, &nb)) {
@@ -408,6 +410,7 @@ ray_t* ray_col_range_into(ray_col_src_t* src, int64_t start, int64_t n, ray_col_
     int64_t c = vec / RAY_ENC_VECS_PER_CHUNK;
     int j = (int)(vec % RAY_ENC_VECS_PER_CHUNK);
     const ray_enc_desc_t* descs = ray_enccol_descs(e, c);
+    if (!descs) return ray_enccol_chunk_corrupt(e, c);
     const size_t esz = ray_enccol_esz(e);
     const char* pv = ray_enccol_raw_view(e, c, j, &descs[j]);
     if (!pv) {
@@ -430,7 +433,7 @@ ray_t* ray_col_range_into(ray_col_src_t* src, int64_t start, int64_t n, ray_col_
         int64_t c2 = v2 / RAY_ENC_VECS_PER_CHUNK;
         int j2 = (int)(v2 % RAY_ENC_VECS_PER_CHUNK);
         const ray_enc_desc_t* d2 = ray_enccol_descs(e, c2);
-        if (ray_enccol_raw_view(e, c2, j2, &d2[j2]) != pv + (size_t)rows * esz) break;
+        if (!d2 || ray_enccol_raw_view(e, c2, j2, &d2[j2]) != pv + (size_t)rows * esz) break;
         rows += l2;
     }
     memcpy(dst, pv, (size_t)rows * esz);
@@ -718,7 +721,9 @@ bool ray_col_src_vec_stat(const ray_col_src_t* s, int64_t v, int64_t* min, int64
     if (!ray_col_src_encoded(s)) return false;
     ray_enccol_t* e = ray_enccol_of(s->obj);
     if (e->kind != RAY_ENCCOL_SINGLE || e->synthetic || e->type == RAY_STR || v < 0 || v * RAY_ENC_VEC >= e->len) return false;
-    const ray_enc_desc_t* d = &ray_enccol_descs(e, v / RAY_ENC_VECS_PER_CHUNK)[v % RAY_ENC_VECS_PER_CHUNK];
+    const ray_enc_desc_t* d = ray_enccol_descs(e, v / RAY_ENC_VECS_PER_CHUNK);
+    if (!d) return false;
+    d += v % RAY_ENC_VECS_PER_CHUNK;
     if (d->flags & RAY_ENC_STAT_ABSENT) return false;
     *min = d->min; *max = d->max; *n_nulls = d->n_nulls;
     return true;
@@ -875,7 +880,9 @@ int ray_col_src_runview(ray_col_src_t* s, int64_t row, ray_enc_vview_t* out, int
     const int j = (int)(vec % RAY_ENC_VECS_PER_CHUNK);
     *lo = s0 + vec * RAY_ENC_VEC;
     *hi = *lo + RAY_ENC_VEC < s1 ? *lo + RAY_ENC_VEC : s1;
-    const uint8_t enc = ray_enccol_descs(e, c)[j].encoding;
+    const ray_enc_desc_t* d = ray_enccol_descs(e, c);
+    if (!d) { *err = ray_enccol_chunk_corrupt(e, c); return -1; }
+    const uint8_t enc = d[j].encoding;
     if ((enc != RAY_ENC_RLE && enc != RAY_ENC_CONST) || e->type == RAY_F32 || e->type == RAY_F64)
         return 0;                                             /* no other codec builds a view */
     int r = ray_enccol_vview(e, vec, out, err);

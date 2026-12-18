@@ -143,8 +143,15 @@ size_t  ray_enccol_own_bytes(ray_t* v);
 int     ray_enccol_children(ray_t* v, ray_t* out[3]);
 
 /* Chunk c's 64 descriptors, in place in the mapping (valid while the
- * column is).  The file is ours: they are read as written. */
+ * column is).  The file is ours: they are read as written.  NULL when the
+ * chunk's directory entry places them outside the file or off 8-byte
+ * alignment (checked here, not at open): a reader with an error path
+ * fails with ray_enccol_chunk_corrupt, any other takes its general path,
+ * whose read fails. */
 const ray_enc_desc_t* ray_enccol_descs(const ray_enccol_t* e, int64_t c);
+/* The owned `corrupt` error for chunk c, whose directory entry
+ * ray_enccol_descs refused. */
+ray_t* ray_enccol_chunk_corrupt(const ray_enccol_t* e, int64_t c);
 /* Vector j of chunk c read in place: the mapped payload of a RAW vector
  * with no nulls and no trailer (F32, F64 and the integer types, SYM
  * included), whose bits equal its decode.  NULL: decode it instead. */
@@ -478,7 +485,8 @@ void ray_enccol_dir_totals(ray_enccol_t* e, ray_enc_col_totals_t* out);
 /* File byte range holding rows [lo, hi): from the first touched chunk's
  * descriptors to the end of the last touched chunk.  Precondition:
  * 0 <= lo < hi <= e->len (a row past the end would read a directory entry
- * past the last chunk). */
+ * past the last chunk).  An empty range when either entry lies outside the
+ * file (ray_enccol_descs). */
 void ray_enccol_byte_range(const ray_enccol_t* e, int64_t lo, int64_t hi,
                            uint64_t* off, uint64_t* len);
 
