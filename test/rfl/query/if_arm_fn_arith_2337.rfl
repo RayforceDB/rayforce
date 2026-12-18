@@ -1,0 +1,38 @@
+;; Arithmetic on a function in an `if` arm: the direct call with a
+;; boolean-vector condition evaluates both arms, so it raises type even when
+;; no cell takes the arm; a query leaves an arm no kept row takes unevaluated
+;; and raises only when a kept row takes it (#2337, as #2110 for symbols).
+(set T (table [g k x] (list ['a 'a 'b 'b] [1 2 3 4] [5 6 7 8])))
+(set q (fn [k x] (if (> k 2) (+ x +) x)))
+(set q9 (fn [k x] (if (> k 9) (+ x +) x)))
+
+;; the direct call is eager
+(q9 [1 2 3 4] [5 6 7 8]) !- type
+(q [1 2] [5 6]) !- type
+(q [1 2 3 4] [5 6 7 8]) !- type
+(if (> [1 2] 9) (+ [5 6] +) [5 6]) !- type
+
+;; a query: no row takes the arm, so it is not evaluated
+(at (select {r: (q9 k x) from: T}) 'r) -- [5 6 7 8]
+(at (update {r: (q9 k x) from: T}) 'r) -- [5 6 7 8]
+(at (select {r: (if (> k 9) (+ x +) x) from: T}) 'r) -- [5 6 7 8]
+(at (update {r: (if (> k 9) (+ x +) x) from: T}) 'r) -- [5 6 7 8]
+(at (select {r: (if (> k 9) (+ x +) x) from: T by: g}) 'r) -- (list [5 6] [7 8])
+(at (update {r: (q9 k x) from: T by: g}) 'r) -- [5 6 7 8]
+(at (update {r: (q9 k x) from: T where: (< k 3)}) 'r) -- [5 6 0Nl 0Nl]
+
+;; a select whose where: keeps no row that takes the arm
+(at (select {r: (q k x) from: T where: (< k 3)}) 'r) -- [5 6]
+(at (select {r: (if (> k 2) (+ x +) x) from: T where: (< k 3)}) 'r) -- [5 6]
+(at (select {r: (if (> k 2) (+ x +) x) from: T where: (< k 3) by: g}) 'r) -- (list [5 6])
+
+;; a kept row that takes the arm raises type, as the direct call does
+(select {r: (q k x) from: T}) !- type
+(update {r: (q k x) from: T}) !- type
+(select {r: (if (> k 2) (+ x +) x) from: T}) !- type
+(update {r: (if (> k 2) (+ x +) x) from: T}) !- type
+(select {r: (q k x) from: T by: g}) !- type
+(update {r: (q k x) from: T by: g}) !- type
+(select {r: (q k x) from: T where: (> k 2)}) !- type
+(update {r: (q k x) from: T where: (> k 2)}) !- type
+(try (select {r: (q k x) from: T}) (fn [e] (at e 'msg))) -- "cannot add i64 and BINARY"
