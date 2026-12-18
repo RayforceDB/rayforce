@@ -3557,6 +3557,66 @@ static test_result_t test_domain_preload_named_shared(void) {
 #endif
 }
 
+/* The fused like of a top-k's where: over an encoded SYM column (a table
+ * saved compressed and opened mapped, s generation 2 and not decoded): the
+ * codes its rows name, decoded on the pool (fused_pred.c, fp_mark_fn), name
+ * the pages read -- s's half of the file the two columns share, not t's,
+ * not the whole file. */
+static test_result_t test_domain_preload_named_fused(void) {
+#if defined(__linux__)
+    setenv("RAY_SYM_PRELOAD", "1", 1);
+    unsetenv("RAY_SYM_COLD");
+    ray_sym_domain_test_hook(dom_named_hook);
+    const char* dir = ray_test_tmp("/tmp/rayforce_test_domain_named_f");
+    (void)ray_test_rm_rf(dir);
+    char sym[1100], q[4096];
+    snprintf(sym, sizeof sym, "%s/c.sym", dir);
+    snprintf(q, sizeof q,
+             "(do (set n 150000)"
+             " (set T (table [s t g] (list (as 'SYMBOL (map (fn [i] (format \"sa-%%-x\" i)) (til n)))"
+             " (as 'SYMBOL (map (fn [i] (format \"tb-%%-y\" i)) (til n))) (til n))))"
+             " (.db.splayed.set \"%s/c/\" T \"%s\" {compress: true})"
+             " (set T 0) (set pnf_t (.db.splayed.get \"%s/c/\" \"%s\")) 0)", dir, sym, dir, sym);
+    ray_t* r = ray_eval_str(q);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    /* s is encoded and not decoded: the fused predicate reads it by range */
+    r = ray_eval_str("(and (== (at (.idx.info pnf_t 's) 'gen) 2) (not (at (.idx.info pnf_t 's) 'materialized)))");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == -RAY_BOOL && r->b8);
+    ray_release(r);
+    ray_sym_domain_t* dom = ray_sym_domain_open(sym);
+    TEST_ASSERT_TRUE(dom != NULL);
+    ray_sym_domain_raw_t raw;
+    TEST_ASSERT_TRUE(ray_sym_domain_raw_pin(dom, &raw) && raw.ib);
+    size_t sl = 0;
+    const char* last = ray_sym_domain_raw_str(&raw, raw.count - 1, &sl);   /* t's last string */
+    TEST_ASSERT_TRUE(last != NULL && sl > 3 && memcmp(last, "tb-", 3) == 0);
+    struct stat st;
+    TEST_ASSERT_EQ_I(stat(sym, &st), 0);
+    ray_vm_release((void*)raw.map, (size_t)st.st_size);
+    int fd = open(sym, O_RDONLY);
+    TEST_ASSERT_TRUE(fd >= 0 && fdatasync(fd) == 0 && posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0);
+    close(fd);
+    TEST_ASSERT_TRUE(ray_sym_domain_raw_cold(&raw));
+    g_preload_ev = 0; g_named_ev = 0;
+    /* i with a 7 (sa-<i>-x), first five by g: 7 17 27 37 47 */
+    TEST_ASSERT_TRUE(dom_named_count("(sum (at (select {from: pnf_t where: (like s \"sa-*7*-*\") asc: g take: 5}) 'g))", 135));
+    TEST_ASSERT_EQ_I(g_named_ev, 1);
+    TEST_ASSERT_EQ_I(g_preload_ev, 0);
+    TEST_ASSERT_FALSE(ray_vm_resident(last, 1));
+    r = ray_eval_str("(not (at (.idx.info pnf_t 's) 'materialized))");   /* still read by range */
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == -RAY_BOOL && r->b8);
+    ray_release(r);
+    ray_sym_domain_raw_unpin(dom);
+    ray_sym_domain_release(dom);
+    ray_release(ray_eval_str("(set pnf_t 0)"));
+    unsetenv("RAY_SYM_PRELOAD");
+    ray_sym_domain_test_hook(NULL);
+    (void)ray_test_rm_rf(dir);
+#endif
+    PASS();
+}
+
 /* A cancel during the whole read: the chunks after it are left, the file
  * does not count as read, and the read stays due -- the query answers the
  * cancel, the next one reads the file again and answers the strings' own. */
@@ -5932,6 +5992,7 @@ const test_entry_t domain_entries[] = {
     { "domain/preload_cancel", test_domain_preload_cancel, domain_rt_setup, domain_rt_teardown },
     { "domain/preload_named", test_domain_preload_named, domain_rt_setup, domain_rt_teardown },
     { "domain/preload_named_shared", test_domain_preload_named_shared, domain_rt_setup, domain_rt_teardown },
+    { "domain/preload_named_fused", test_domain_preload_named_fused, domain_rt_setup, domain_rt_teardown },
     { "domain/compress_torn_tail", test_domain_compress_torn_tail, domain_setup, domain_teardown },
     { "domain/compress_cancel", test_domain_compress_cancel, domain_setup, domain_zc_teardown },
     { "domain/rt_asks_reset", test_domain_rt_asks_reset, domain_setup, domain_teardown },
