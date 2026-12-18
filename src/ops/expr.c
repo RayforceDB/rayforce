@@ -4958,8 +4958,7 @@ static inline bool ew_morsel_next(ew_morsel_t* m) {
 /* ---- Null sentinels a block at a time ----
  * The element-wise kernels compute null rows as ordinary values; these
  * passes then put the null on them, as propagate_nulls,
- * fix_null_comparisons, mark_i64_overflow_as_null and the zero-divisor
- * pass do with one ray_vec_is_null / ray_vec_set_null call per row.  Here
+ * fix_null_comparisons and the zero-divisor pass do with one ray_vec_is_null / ray_vec_set_null call per row.  Here
  * each pool task runs them over the rows it has just computed, through
  * typed loops on a per-block byte mask.  The answers are those passes'
  * own: the type's sentinel on every null row, HAS_NULLS when one was
@@ -5092,8 +5091,7 @@ typedef struct {
     ray_t*        result;
     void*         rdata;   /* ray_data(result), resolved once by the dispatcher */
     ew_nullpass_t np;      /* EW_NP_PROP: the input's nulls onto the result */
-    bool          ovf;     /* i64 NEG / ABS: a row on INT64_MIN is null */
-    int           nulls;   /* a task wrote or found a null: HAS_NULLS */
+    int           nulls;   /* a task wrote a null: HAS_NULLS */
 } par_unary_ctx_t;
 
 /* ew_unary_range's answer: the kernel ran, or why none could. */
@@ -5107,14 +5105,8 @@ static void par_unary_fn(void* ctx, uint32_t worker_id, int64_t start, int64_t e
     for (int64_t b = start; b < end; b += EW_NB) {
         int64_t e = end - b < EW_NB ? end : b + EW_NB;
         ew_unary_range(c->opc, c->in_type, c->out_type, c->input, c->result, b, e);
-        bool hit = c->np.mode == EW_NP_PROP && ew_nullpass_range(&c->np, c->rdata, b, e);
-        if (c->ovf) {
-            const int64_t* d = (const int64_t*)c->rdata;
-            unsigned any = 0;
-            for (int64_t i = b; i < e; i++) any |= d[i] == NULL_I64;
-            hit |= any != 0;
-        }
-        if (hit) __atomic_store_n(&c->nulls, 1, __ATOMIC_RELAXED);
+        if (c->np.mode == EW_NP_PROP && ew_nullpass_range(&c->np, c->rdata, b, e))
+            __atomic_store_n(&c->nulls, 1, __ATOMIC_RELAXED);
     }
 }
 
@@ -5239,11 +5231,11 @@ ray_t* exec_elementwise_unary(ray_graph_t* g, ray_op_t* op, ray_t* input) {
     }
 
     /* Null rows: the input's nulls carry to the result (OP_ISNULL never
-     * reaches here — it is handled and returned above), and over i64 the
-     * NEG/ABS of INT64_MIN, which does not fit, wraps onto the sentinel
-     * and is a null by convention.  A numeric-sentinel input and result
-     * take both in the kernel's own tasks; any other keeps the per-row
-     * passes below. */
+     * reaches here — it is handled and returned above).  NEG / ABS land
+     * on a type's minimum, its null, only from that minimum, which is
+     * already a null of the input.  A numeric-sentinel input and result
+     * take this in the kernel's own tasks; any other keeps the per-row
+     * pass below. */
     bool prop = vec_may_have_nulls(input) &&
                 !(opc == OP_CAST && (out_type == RAY_BOOL || out_type == RAY_U8));
     bool prop_task = prop && ew_null_lane(in_type) &&
@@ -5253,8 +5245,6 @@ ray_t* exec_elementwise_unary(ray_graph_t* g, ray_op_t* op, ray_t* input) {
         .input = input, .result = result, .rdata = ray_data(result),
         .np = { .mode = (prop_task && ew_null_lane(out_type)) ? EW_NP_PROP : EW_NP_NONE,
                 .l = true, .lt = in_type, .lp = ray_data(input), .dt = out_type },
-        .ovf = out_type == RAY_I64 && in_type == RAY_I64 &&
-               (opc == OP_NEG || opc == OP_ABS),
         .nulls = 0,
     };
     if (input->mmod == 1)
