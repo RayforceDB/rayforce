@@ -98,10 +98,14 @@ static void agg_f64_scan_fn(void* raw, uint32_t wid, int64_t start, int64_t end)
     (void)wid;
     agg_f64_scan_t* c = raw;
     if (atomic_load_explicit(&c->odd, memory_order_relaxed)) return;
+    /* by the bits: release builds compile with -fno-signed-zeros, under
+     * which a sign test of a zero may be folded away */
     bool odd = false;
     for (int64_t i = start; i < end; i++) {
-        double v = c->d[i];
-        odd |= (v != v) | (v == 0 && signbit(v));
+        uint64_t u; memcpy(&u, c->d + i, sizeof u);
+        odd |= (u == UINT64_C(0x8000000000000000)) |                       /* -0.0 */
+               ((u & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000) &&
+                (u & UINT64_C(0x000fffffffffffff)) != 0);                    /* NaN */
     }
     if (odd) atomic_store_explicit(&c->odd, 1, memory_order_relaxed);
 }
@@ -10140,6 +10144,7 @@ static ray_t* exec_group_v2_parallel_radix(
                     default:          f->kind = AGG_CF_KEY_I64; break;
                 }
                 break;
+            case RAY_F64: f->kind = AGG_CF_KEY_I64; break;           /* its bits (agg_f64_key_bits) */
             default: compact = false; break;                         /* the gate admits only the above */
         }
     }
@@ -13934,21 +13939,23 @@ static ray_t* exec_group_v2_run_keys(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                                 const ray_group_emit_filter_t* efp, ray_op_ext_t* ext,
                                 ray_t** key_cols, int64_t* key_syms, agg_keyset_t* ks) {
     bool indexed = false, f64_bits = false;
-    for (uint32_t k = 0; k < ext->n_keys; k++) {
-        int8_t t = key_cols[k]->type;
-        /* a float key read in place whose bits group as its values joins
-         * the integer strategies (agg_f64_key_bits) */
-        if (t == RAY_F64 && !indexed && !ks->srcs[k] && ks->plain[k] && key_cols[k]->len >= nrows &&
-                agg_f64_key_bits(ray_pool_get(), (const double*)ks->plain[k], nrows)) {
-            f64_bits = true;
-            continue;
-        }
-        if (t == RAY_F32 || t == RAY_F64 || t == RAY_GUID || t == RAY_STR || t == RAY_LIST) indexed = true;
-    }
     for (uint32_t a = 0; a < ext->n_aggs; a++) {
         ray_op_ext_t* ie = find_ext(g, ext->agg_ins[a]);
         ray_col_meta_t cm;
         if (ie && agg_col_meta(g, tbl, ie->sym, &cm) && agg_indexed_supported(ext->agg_ops[a], cm.type)) indexed = true;
+    }
+    for (uint32_t k = 0; k < ext->n_keys && !indexed; k++) {
+        int8_t t = key_cols[k]->type;
+        if (t == RAY_F32 || t == RAY_GUID || t == RAY_STR || t == RAY_LIST) indexed = true;
+    }
+    /* a float key read in place whose bits group as its values joins the
+     * integer strategies (agg_f64_key_bits; scanned only when nothing else
+     * sends the group to the indexed strategy) */
+    for (uint32_t k = 0; k < ext->n_keys && !indexed; k++) {
+        if (key_cols[k]->type != RAY_F64) continue;
+        if (!ks->srcs[k] && ks->plain[k] && key_cols[k]->len >= nrows &&
+                agg_f64_key_bits(ray_pool_get(), (const double*)ks->plain[k], nrows)) f64_bits = true;
+        else indexed = true;
     }
     /* A deferred where: (#1695): the first-N route alone, testing it at the
      * rows it reads; any decline goes back to the HEAD(GROUP) arm, which

@@ -1565,8 +1565,16 @@ static test_result_t test_first_seen_merge_order(void) {
  * the integer strategies (the radix route here: 50021 keys, no runs) and
  * gives the groups, counts and first-seen order a C oracle gives; one -0.0
  * (grouped with 0.0) or one NaN keeps the key on the hash strategy (the
- * indexed route), which groups them as before.  Twelve workers: on two to
- * eight a float key leaves the parallel engine (agg_v2_parallel_wide). */
+ * indexed route), which groups them as before (release builds compile with
+ * -fno-signed-zeros: the scan reads the bits, and make test-release runs
+ * this too).  From a compressed splayed table the encoded float key takes
+ * the hash strategy, which decodes it whole; the next grouping reads that
+ * decode in place while the still encoded input stages its chunks: the
+ * compact fused pass reads the key as a 64-bit field (before, the key's
+ * field broke the compact layout and the record staging wrote it as 0),
+ * and under a where: the fused pass stages each selected row's bits.  Twelve workers: on two to eight a
+ * float key leaves the parallel engine (agg_v2_parallel_wide). */
+#define F64K_DIR "/tmp/rayforce_test_f64_key_bits/t/"
 static test_result_t test_f64_key_bits_route(void) {
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(12), RAY_OK);
@@ -1629,6 +1637,63 @@ static test_result_t test_f64_key_bits_route(void) {
     scratch_free(hdr);
     r = ray_eval_str("(set FK 0) (set FZ 0) (set FN 0) (set fk 0)");
     if (r) ray_release(r);
+
+    /* the compressed splayed table: 1M near-distinct float keys, an
+     * integer input of 1000 values */
+    enum { M = 1000003 };
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rayforce_test_f64_key_bits"));
+    r = ray_eval_str(ray_test_tmp(
+        "(set fi (% (* (til 1200000) 2654435761) 1000003))"
+        "(.db.splayed.set \"" F64K_DIR "\" (table [k v] (list (/ (as 'F64 fi) 7.0) (% (til 1200000) 1000))) {compress: true})"
+        "(set FC (.db.splayed.get \"" F64K_DIR "\"))"));
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    ray_t* mh = NULL;
+    int64_t* mc = (int64_t*)scratch_calloc(&mh, (size_t)M * 3 * sizeof(int64_t));
+    TEST_ASSERT_NOT_NULL(mc);
+    int64_t* ms = mc + M, *mo = mc + 2 * (size_t)M;
+    /* the first grouping reads the key alone: v stays encoded */
+    agg_route_reset();
+    got = ray_eval_str("(select {from:FC by:k c:(count k)})");
+    st = agg_route_stats();
+    TEST_ASSERT_NOT_NULL(got); TEST_ASSERT_FALSE(RAY_IS_ERR(got));
+    TEST_ASSERT_FMT(st.routes[AGG_ROUTE_V2_INDEXED] == 1, "first run: indexed %d", (int)st.routes[AGG_ROUTE_V2_INDEXED]);
+    ray_release(got);
+    /* the compact fused pass (the key a plain 64-bit field) and, under a
+     * where:, the fused pass staging the selected rows' records */
+    static const struct { const char* q; int lim; uint8_t p1; } fcases[] = {
+        { "(select {from:FC by:k s:(sum v) c:(count v)})", 1000, AGG_RADIX_P1_FUSED_COMPACT },
+        { "(select {from:FC by:k s:(sum v) c:(count v) where:(< v 500)})", 500, AGG_RADIX_P1_FUSED_RECORDS },
+    };
+    for (size_t fc = 0; fc < 2; fc++) {
+        memset(mc, 0, (size_t)M * 3 * sizeof(int64_t));
+        int64_t mn = 0;
+        for (int64_t i = 0; i < N; i++) {
+            if (i % 1000 >= fcases[fc].lim) continue;
+            int64_t j = (i * 2654435761LL) % M;
+            if (!mc[j]++) mo[mn++] = j;
+            ms[j] += i % 1000;
+        }
+        agg_route_reset();
+        got = ray_eval_str(fcases[fc].q);
+        st = agg_route_stats();
+        TEST_ASSERT_NOT_NULL(got); TEST_ASSERT_FALSE(RAY_IS_ERR(got));
+        TEST_ASSERT_FMT(st.routes[AGG_ROUTE_V2_RADIX] == 1 && st.radix_phase1 == fcases[fc].p1,
+                        "case %zu: radix %d phase1 %d", fc, (int)st.routes[AGG_ROUTE_V2_RADIX], (int)st.radix_phase1);
+        TEST_ASSERT_FMT(ray_table_nrows(got) == mn, "case %zu: %lld groups, want %lld", fc,
+                        (long long)ray_table_nrows(got), (long long)mn);
+        const double* ck = ray_data(ray_table_get_col_idx(got, 0));
+        const int64_t* cs = ray_data(ray_table_get_col_idx(got, 1));
+        const int64_t* cc = ray_data(ray_table_get_col_idx(got, 2));
+        for (int64_t g = 0; g < mn; g++)
+            TEST_ASSERT_FMT(ck[g] == (double)mo[g] / 7.0 && cs[g] == ms[mo[g]] && cc[g] == mc[mo[g]],
+                            "case %zu group %lld: key %g sum %lld count %lld", fc, (long long)g, ck[g],
+                            (long long)cs[g], (long long)cc[g]);
+        ray_release(got);
+    }
+    scratch_free(mh);
+    r = ray_eval_str("(set FC 0) (set fi 0)");
+    if (r) ray_release(r);
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rayforce_test_f64_key_bits"));
     PASS();
 }
 
