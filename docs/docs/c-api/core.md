@@ -596,7 +596,7 @@ Tables are the primary data structure: a list of named columns (vectors) with a 
 
 ### ray_table_new
 
-Creates an empty table with capacity for `ncols` columns. Columns are added with `ray_table_add_col()`.
+Creates an empty table with capacity for `ncols` columns. Columns are added with `ray_table_add_col()`. A negative `ncols` answers a `range` error.
 
 ```c
 ray_t* ray_table_new(int64_t ncols);
@@ -604,7 +604,7 @@ ray_t* ray_table_new(int64_t ncols);
 
 ### ray_table_add_col
 
-Adds a named column to the table. The `name_id` is a symbol ID (from `ray_sym_intern()`). The column vector is retained: the caller keeps and releases its own reference. The table is consumed on every path: on success the answer is the table or its copy, and on failure (a wrong type, a bad column, a failed copy) the input is released and an owned error answered.
+Adds a named column to the table. The `name_id` is a symbol ID (from `ray_sym_intern()`). The column vector is retained: the caller keeps and releases its own reference. The table is consumed on every path that holds one: on success the answer is the table or its copy, and on failure (a wrong type, a bad column, a failed copy) the input is released and an owned error answered. A `NULL` or error `tbl` is answered unchanged.
 
 ```c
 ray_t* ray_table_add_col(ray_t* tbl, int64_t name_id, ray_t* col_vec);
@@ -612,6 +612,14 @@ ray_t* ray_table_add_col(ray_t* tbl, int64_t name_id, ray_t* col_vec);
 int64_t name = ray_sym_intern("price", 5);
 tbl = ray_table_add_col(tbl, name, price_vec);
 ```
+
+Unlike Rayfall's `table`, which refuses a repeated or empty name and columns of
+different lengths with a `domain` error, this function checks neither: it allows
+duplicate or empty names and columns of different lengths. The caller must
+ensure distinct, nonempty names and equal row counts before using the finished
+table; see [Caller obligations](#caller-obligations). See
+[Column Name Management](../data-types/collections.md#column-name-management)
+for renaming and serialization.
 
 ### ray_table_get_col
 
@@ -631,7 +639,7 @@ int64_t ray_table_ncols(ray_t* tbl);
 
 ### ray_table_nrows
 
-Returns the number of rows (length of the first column). Returns 0 if the table has no columns.
+Returns the number of rows (length of the first column). Returns 0 if the table has no columns. It reads the first column only and does not compare the others; see [Caller obligations](#caller-obligations).
 
 ```c
 int64_t ray_table_nrows(ray_t* tbl);
@@ -639,35 +647,99 @@ int64_t ray_table_nrows(ray_t* tbl);
 
 #### Complete table example
 
+This standalone program uses only the public header. The three column names
+are distinct and nonempty by construction. For names supplied at runtime,
+see [Caller obligations](#caller-obligations).
+
 ```c
-ray_heap_init();
-ray_sym_init();
+#include <rayforce.h>
+#include <stdio.h>
 
-/* Create a 3-column table */
-ray_t* ids    = ray_vec_from_raw(RAY_I64, (int64_t[]){1, 2, 3}, 3);
-ray_t* prices = ray_vec_from_raw(RAY_F64, (double[]){9.99, 19.99, 29.99}, 3);
+int main(int argc, char** argv) {
+    ray_runtime_t* runtime = ray_runtime_create(argc, argv);
+    if (!runtime) return 1;
 
-ray_t* names = ray_vec_new(RAY_STR, 3);
-names = ray_str_vec_append(names, "Widget", 6);
-names = ray_str_vec_append(names, "Gadget", 6);
-names = ray_str_vec_append(names, "Doohickey", 9);
+    int status = 1;
+    const char* products[] = {"Widget", "Gadget", "Doohickey"};
+    const uint32_t lengths[] = {6, 6, 9};  /* bytes per string */
+    ray_t* columns[] = {
+        ray_vec_from_raw(RAY_I64, (int64_t[]){1, 2, 3}, 3),
+        ray_vec_from_raw(RAY_F64, (double[]){9.99, 19.99, 29.99}, 3),
+        ray_str_vec_from_parts(products, lengths, NULL, 3)
+    };
+    int64_t names[] = {
+        ray_sym_intern("id", 2),
+        ray_sym_intern("price", 5),
+        ray_sym_intern("name", 4)
+    };
 
-ray_t* tbl = ray_table_new(3);
-tbl = ray_table_add_col(tbl, ray_sym_intern("id", 2), ids);
-tbl = ray_table_add_col(tbl, ray_sym_intern("price", 5), prices);
-tbl = ray_table_add_col(tbl, ray_sym_intern("name", 4), names);
+    ray_t* tbl = ray_table_new(3);
+    if (!tbl || RAY_IS_ERR(tbl)) goto cleanup;
+    for (int i = 0; i < 3; i++) {
+        if (names[i] <= 0 || !columns[i] || RAY_IS_ERR(columns[i]))
+            goto cleanup;
+        /* Consumes tbl even on failure. We still own each column. */
+        tbl = ray_table_add_col(tbl, names[i], columns[i]);
+        if (!tbl || RAY_IS_ERR(tbl)) goto cleanup;
+    }
 
-printf("cols: %lld, rows: %lld\n",
-       ray_table_ncols(tbl), ray_table_nrows(tbl));
-/* Output: cols: 3, rows: 3 */
+    {   /* Scoped so no goto above jumps past its initialization. */
+        ray_t* err = ray_table_validate_rectangular(tbl, "build_table");
+        if (err) {
+            ray_error_free(err);
+            goto cleanup;
+        }
+    }
+    printf("cols: %lld, rows: %lld\n",
+           (long long)ray_table_ncols(tbl), (long long)ray_table_nrows(tbl));
+    /* Output: cols: 3, rows: 3 */
+    status = 0;
 
-ray_release(ids);
-ray_release(prices);
-ray_release(names);
-ray_release(tbl);
+cleanup:
+    for (int i = 0; i < 3; i++) {
+        if (RAY_IS_ERR(columns[i])) ray_error_free(columns[i]);
+        else ray_release(columns[i]);
+    }
+    if (RAY_IS_ERR(tbl)) ray_error_free(tbl);
+    else ray_release(tbl);
+    ray_runtime_destroy(runtime);
+    return status;
+}
+```
 
-ray_sym_destroy();
-ray_heap_destroy();
+### Caller obligations
+
+The C builder checks less than Rayfall's constructors. Before a table built in C is queried, saved or shared, the caller must check two things:
+
+- **Column names are distinct and nonempty.** Symbol ID `0` is the empty name: `ray_sym_intern("", 0)` returns `0`. A lookup (`ray_table_get_col`, `ray_table_col`) answers the first column with a given ID, so a repeated name hides the others. No public function checks names. Check them with `ray_table_col_name`, as in the example below.
+- **Every column has the same row count.** `ray_table_validate_rectangular(tbl, context)` checks that each column is list- or vector-like, that the schema and column counts agree, and that the row counts are equal. It does not check names. It borrows `tbl`. A `NULL` answer means the table is well formed. Otherwise the answer is a new owned error whose message begins with `context`; free it with `ray_error_free`. When memory runs short the answer may be `RAY_OOM_OBJ` (`ray_err_code` answers `"oom"`) or an error made without its message; either way `ray_err_msg` answers `NULL`, so fall back to `ray_err_code`.
+
+Rayfall's `table` refuses both cases with a `domain` error. `xcol`, `xcols` and `xkey` refuse a repeated or empty name among the names they are given, also with a `domain` error, but do not compare row counts; see [Tables](../data-types/collections.md#tables).
+
+```c
+/* 1 when every column name is distinct and nonempty, else 0. */
+static int table_names_ok(ray_t* tbl) {
+    int64_t n = ray_table_ncols(tbl);
+    for (int64_t i = 0; i < n; i++) {
+        int64_t id = ray_table_col_name(tbl, i);
+        if (id == 0) return 0;                  /* the empty name */
+        for (int64_t j = 0; j < i; j++)
+            if (ray_table_col_name(tbl, j) == id) return 0;
+    }
+    return 1;
+}
+
+/* Before the finished table is queried, saved or shared: */
+ray_t* err = ray_table_validate_rectangular(tbl, "build_table");
+if (err) {
+    /* ray_err_msg is NULL for an error with no message and for RAY_OOM_OBJ;
+     * ray_err_code is never NULL for an error. */
+    const char* msg = ray_err_msg(err);
+    fprintf(stderr, "%s\n", msg ? msg : ray_err_code(err));
+    ray_error_free(err);  /* msg points into err: use it before this */
+} else if (!table_names_ok(tbl)) {
+    /* rebuild the table with distinct, nonempty names */
+}
 ```
 
 ## Error Handling
