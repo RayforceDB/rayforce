@@ -1392,14 +1392,16 @@ static test_result_t test_count_runs_route(void) {
      * few keys in 3); k sparse 64-bit, h the same as I32, z zeros for the
      * radix twin, n a key with nulls, s a SYM of the key (the null symbol
      * among its 13 values), t a key of its own (3 values in runs of 7, so
-     * a run of k holds two of t and a k meets every t), u keys without runs */
+     * a run of k holds two of t and a k meets every t), u keys without runs,
+     * dt (DATE), sh (I16) and ub (U8) inputs of their own on every row */
     ray_t* r = ray_eval_str(ray_test_tmp(
         "(set ci (til 1200000))"
         "(set cg (% (div ci 5) 60011))"
         "(set cy (as 'SYMBOL (map (fn [j] (if (== j 4) \"\" (format \"y%\" j))) (til 13))))"
-        "(set CR (table [k h z n s t u f] (list (* cg 7919000003) (as 'I32 (* cg 35771))"
+        "(set CR (table [k h z n s t u f dt sh ub] (list (* cg 7919000003) (as 'I32 (* cg 35771))"
         " (* ci 0) (+ (* cg 7919000003) (at [0 0 0 0Nl 0 0 0] (% cg 7))) (at cy (% cg 13))"
-        " (% (div ci 7) 3) (% (* ci 2654435761) 1000000007) (as 'F64 (* ci 0)))))"
+        " (% (div ci 7) 3) (% (* ci 2654435761) 1000000007) (as 'F64 (* ci 0))"
+        " (as 'DATE (% ci 10007)) (as 'I16 (% ci 30011)) (as 'U8 (% ci 251)))))"
         "(.db.splayed.set \"" CRUN_DIR "\" CR {compress: true})"
         "(set CM (.db.splayed.get \"" CRUN_DIR "\"))"));
     TEST_ASSERT_NOT_NULL(r);
@@ -1446,13 +1448,27 @@ static test_result_t test_count_runs_route(void) {
           "(select {from:X by:k c:(count k) ts:(sum t) us:(sum u) zz:(sum f) where:(< u 950000000)})", AGG_ROUTE_V2_RUNS, -1 },
         { "(select {from:X by:h c:(count h) hs:(sum h) desc:hs take:10})",
           "(select {from:X by:h c:(count h) hs:(sum h) zz:(sum f) desc:hs take:10})", AGG_ROUTE_V2_RUNS, 0 },
+        /* inputs of mixed widths (8, 4, 2 and 1 bytes), both orders, with
+         * and without a where: (its gathered inputs one area each) */
+        { "(select {from:X by:k c:(count k) hs:(sum k) hh:(min h) where:(< u 950000000)})",
+          "(select {from:X by:k c:(count k) hs:(sum k) hh:(min h) zz:(sum f) where:(< u 950000000)})", AGG_ROUTE_V2_RUNS, -1 },
+        { "(select {from:X by:k c:(count k) hh:(min h) hs:(sum k) where:(< u 950000000)})",
+          "(select {from:X by:k c:(count k) hh:(min h) hs:(sum k) zz:(sum f) where:(< u 950000000)})", AGG_ROUTE_V2_RUNS, -1 },
+        { "(select {from:X by:k c:(count k) us:(sum u) dl:(min dt) dh:(max dt) ss:(sum sh) bs:(sum ub) where:(< u 950000000)})",
+          "(select {from:X by:k c:(count k) us:(sum u) dl:(min dt) dh:(max dt) ss:(sum sh) bs:(sum ub) zz:(sum f) where:(< u 950000000)})", AGG_ROUTE_V2_RUNS, -1 },
+        { "(select {from:X by:k c:(count k) bs:(sum ub) ss:(sum sh) dh:(max dt) dl:(min dt) us:(sum u) where:(< u 950000000)})",
+          "(select {from:X by:k c:(count k) bs:(sum ub) ss:(sum sh) dh:(max dt) dl:(min dt) us:(sum u) zz:(sum f) where:(< u 950000000)})", AGG_ROUTE_V2_RUNS, -1 },
+        { "(select {from:X by:k c:(count k) us:(sum u) dl:(min dt) dh:(max dt) ss:(sum sh) bs:(sum ub) hh:(min h)})",
+          "(select {from:X by:k c:(count k) us:(sum u) dl:(min dt) dh:(max dt) ss:(sum sh) bs:(sum ub) hh:(min h) zz:(sum f)})", AGG_ROUTE_V2_RUNS, 60011 },
+        { "(select {from:X by:k c:(count k) hh:(min h) bs:(sum ub) ss:(sum sh) dh:(max dt) dl:(min dt) us:(sum u)})",
+          "(select {from:X by:k c:(count k) hh:(min h) bs:(sum ub) ss:(sum sh) dh:(max dt) dl:(min dt) us:(sum u) zz:(sum f)})", AGG_ROUTE_V2_RUNS, 60011 },
     };
     int64_t kept = 0;              /* the rows u < 950000000 keeps */
     for (int64_t i = 0; i < 1200000; i++) kept += (i * 2654435761LL) % 1000000007LL < 950000000LL;
     for (int src = 0; src < 2; src++)
         for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
             const char* tn = src ? "CM" : "CR";
-            char qa[512], qb[512], qc[1400];
+            char qa[512], qb[512], qc[1600];
             const char* x = strstr(cases[c].runs, "X");
             snprintf(qa, sizeof qa, "%.*s%s%s", (int)(x - cases[c].runs), cases[c].runs, tn, x + 1);
             x = strstr(cases[c].radix, "X");

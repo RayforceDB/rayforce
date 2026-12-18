@@ -9694,7 +9694,9 @@ static void agg_run_collect_states(agg_run_ctx_t* c, uint32_t wid, int64_t start
     uint32_t* gid = (uint32_t*)scratch_alloc(&gb_hdr, (size_t)AGG_SEL_CHUNK *
                                              (sizeof(uint32_t) + (c->sel ? (size_t)na * 8 : 0)));
     if (!gid) { atomic_store_explicit(&c->oom, 1, memory_order_relaxed); return; }
-    char* vbuf = (char*)(gid + AGG_SEL_CHUNK);    /* sel: [na][AGG_SEL_CHUNK] gathered inputs */
+    /* sel: aggregate a's gathered inputs at a * AGG_SEL_CHUNK * 8, whatever
+     * its input's width */
+    char* vbuf = (char*)(gid + AGG_SEL_CHUNK);
     const uint32_t P = c->n_parts;
     for (int64_t t = start; t < end; t++) {
         int64_t lo = t * c->grain, hi = lo + c->grain;
@@ -9723,14 +9725,14 @@ static void agg_run_collect_states(agg_run_ctx_t* c, uint32_t wid, int64_t start
                         int32_t vs = c->vsrc[a];
                         if (vs < 0) continue;
                         uint8_t ez = c->vesz[a];
-                        memcpy(vbuf + ((size_t)a * AGG_SEL_CHUNK + (size_t)i) * ez,
+                        memcpy(vbuf + (size_t)a * AGG_SEL_CHUNK * 8 + (size_t)i * ez,
                                (const char*)rd.data[vs] + (size_t)(rd.i0[vs] + (r - rd.vr)) * ez, ez);
                     }
                     AGG_RUN_STEP(pos, i);
                 }
                 if (failed) break;
                 for (uint32_t a = 0; a < na; a++) {
-                    const void* vals = c->vsrc[a] < 0 ? NULL : vbuf + (size_t)a * AGG_SEL_CHUNK * c->vesz[a];
+                    const void* vals = c->vsrc[a] < 0 ? NULL : vbuf + (size_t)a * AGG_SEL_CHUNK * 8;
                     ray_valid_t valid = { vals, c->vtype[a], c->vnull[a] };
                     c->vts[a]->update_batch(st0 + c->off[a], RB, gid, vals, &valid, cn, NULL);
                 }
