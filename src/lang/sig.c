@@ -645,6 +645,8 @@ static const ray_sig_entry_t own_sigs[] = {
      "Import Parquet files into a partitioned table under a root; returns the row count; optional `{types: [...] rows: n strict: bool compress: bool reproducible: bool}`"},
     {".parquet.each", "(.parquet.each [<columns>] <path: nonempty str> <callback: fn>)",
      "Deliver a Parquet file to a callback in chunks; returns the number of rows delivered"},
+    {".parquet.write", "(.parquet.write <t: table> <path: nonempty str> [<options>])",
+     "Write an I64/F64/STR table to an uncompressed Parquet file; returns the row count; optional `{rows: n page: n}`"},
     {"let", "(let <name: sym> <value: any>)",
      "Bind value to local variable (lexical scope); at the top level it binds a global, refused for a restricted caller"},
     /* docs: . Returns the value it binds, as `set` does: sent through `.ipc.send`, that value is the reply (see [Remote assignments](../namespaces/ipc.md#remote-assignments)) */

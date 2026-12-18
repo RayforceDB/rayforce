@@ -339,6 +339,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.parquet.read` | Read a Parquet file into a table; optional projection or options before the path |
 | `.parquet.scan` | Reusable lazy `select` source over a Parquet file; optional options before the path |
 | `.parquet.splayed` | Import a Parquet file as a splayed table; returns the row count; optional `{types: [...] strict: bool compress: bool symfile: 'shared/'column reproducible: bool}` |
+| `.parquet.write` | Write an I64/F64/STR table to an uncompressed Parquet file; returns the row count; optional `{rows: n page: n}` |
 | `.repl.disconnect` | Detach and close the active remote session |
 | `.repl.inspect` | Kind, type and length of a named global or member path, with its dict member or table column names and types, read from headers only |
 | `.sys.args` | Application arguments as a typed dict; `user` subdict holds post-`--` args |
@@ -1191,6 +1192,7 @@ Persistent columnar storage — splayed (one file per column) and partitioned ta
 | `.parquet.each` | variadic | restricted | Deliver a Parquet file to a callback in chunks; returns the number of rows delivered | `(.parquet.each "t.parquet" (fn [chunk] ...))` |
 | `.parquet.splayed` | variadic | restricted | Import a Parquet file as a splayed table; returns the row count; optional `{types: [...] strict: bool compress: bool symfile: 'shared/'column reproducible: bool}` | `(.parquet.splayed "t.parquet" "db/t")` |
 | `.parquet.parted` | variadic | restricted | Import Parquet files into a partitioned table under a root; returns the row count; optional `{types: [...] rows: n strict: bool compress: bool reproducible: bool}` | `(.parquet.parted "t.parquet" "db" 'trades)` |
+| `.parquet.write` | variadic | restricted | Write an I64/F64/STR table to an uncompressed Parquet file; returns the row count; optional `{rows: n page: n}` | `(.parquet.write t "t.parquet")` |
 
 ```lisp
 ; Save and reload a splayed table

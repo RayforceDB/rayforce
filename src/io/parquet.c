@@ -902,6 +902,7 @@ static bool pq_utf8(const uint8_t* p, size_t n) {
     }
     return true;
 }
+bool ray_parquet_utf8_valid(const uint8_t* p, size_t n) { return pq_utf8(p,n); }
 /* Bytes of one PLAIN value of a fixed-width column (and of a dictionary entry). */
 /* A column read as strings (a byte-array DECIMAL is read as numbers). */
 #define PQ_STRCOL(s) ((s)->physical == 6 && (s)->type == RAY_STR)

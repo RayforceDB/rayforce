@@ -826,6 +826,7 @@ ray_t* ray_parquet_read_fn(ray_t** args, int64_t n);
 ray_t* ray_parquet_scan_fn(ray_t** args, int64_t n);
 ray_t* ray_parquet_metadata_fn(ray_t* path);
 ray_t* ray_parquet_each_fn(ray_t** args, int64_t n);
+ray_t* ray_parquet_write_fn(ray_t** args, int64_t n);
 ray_t* ray_parquet_splayed_fn(ray_t** args, int64_t n);
 ray_t* ray_parquet_parted_fn(ray_t** args, int64_t n);
 ray_t* ray_read_csv_parted_fn(ray_t** args, int64_t n);
