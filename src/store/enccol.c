@@ -2956,7 +2956,9 @@ bool ray_enccol_head_fits(ray_t* encv, int64_t n) {
     return enc_head_bytes(encv, n) + 64.0 <= (double)RAY_ENCCOL_HEAD_BYTES;
 }
 
-bool ray_enccol_decode_kept(ray_t* encv) {
+/* A whole decode of the column within `times` the budget of the kept
+ * decodes. */
+static bool enc_decode_within(ray_t* encv, int64_t times) {
     ray_enccol_t* e = ray_enccol_of(encv);
     if (!e) return true;
     int64_t cap = atomic_load_explicit(&g_kept_limit_test, memory_order_relaxed);
@@ -2965,7 +2967,15 @@ bool ray_enccol_decode_kept(ray_t* encv) {
         if (wm <= 0) return true;             /* no watermark keeps everything */
         cap = wm / ENC_DEC_KEEP_DIV;          /* ray_enccol_cache_trim's budget */
     }
-    return enc_decode_bytes(encv) <= (double)cap;
+    return enc_decode_bytes(encv) <= (double)cap * (double)times;
+}
+
+bool ray_enccol_decode_kept(ray_t* encv) {
+    return enc_decode_within(encv, 1);
+}
+
+bool ray_enccol_decode_fits_twice(ray_t* encv) {
+    return enc_decode_within(encv, 2);
 }
 
 void ray_enccol_adopt_domain(ray_t* out, ray_t* encv) {

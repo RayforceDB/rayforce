@@ -314,6 +314,13 @@ void ray_enccol_head_refuse(ray_t* encv, int64_t n);
  * size at once and is dropped at the statement's end, so every query pays
  * it again.  Metadata only. */
 bool   ray_enccol_decode_kept(ray_t* encv);
+/* The same for twice that budget (a quarter of the anonymous watermark):
+ * the bound up to which a key that reads a SYM column's strings decodes
+ * the column whole rather than by range (key_eval_by_range), the per-code
+ * paths then reading each entry the rows use once, in dictionary order,
+ * where each range would read its own entries again.  Past the kept
+ * budget that decode is dropped at the statement's end.  Metadata only. */
+bool   ray_enccol_decode_fits_twice(ray_t* encv);
 /* Test hook: a positive budget replaces the eighth of the watermark in
  * ray_enccol_decode_kept until reset to 0. */
 void   ray_enccol_test_kept_limit(int64_t bytes);

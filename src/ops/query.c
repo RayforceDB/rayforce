@@ -15427,7 +15427,22 @@ typedef struct {
     int64_t syms[KEY_RANGE_MAX_COLS];
     int     n_syms;
     bool    reads_enc;      /* a scanned column is encoded and not decoded */
+    bool    reads_text;     /* a string operator (key_range_op_text) */
+    bool    sym_twice;      /* a SYM column of those within twice the kept budget */
 } key_range_plan_t;
+
+/* The operators that read the strings of a SYM column, where the others
+ * read its codes. */
+static bool key_range_op_text(uint16_t opc) {
+    switch (opc) {
+    case OP_LIKE: case OP_ILIKE: case OP_UPPER: case OP_LOWER:
+    case OP_STRLEN: case OP_SUBSTR: case OP_REPLACE: case OP_TRIM:
+    case OP_CONCAT: case OP_STR_FIND:
+        return true;
+    default:
+        return false;
+    }
+}
 
 /* Every node under op row-wise, every constant one value, every scan a
  * column of the plan's table read in place or by range. */
@@ -15450,12 +15465,15 @@ static bool key_range_walk(ray_graph_t* g, ray_op_t* op, key_range_plan_t* p, in
         if (i == p->n_syms) {
             if (p->n_syms >= KEY_RANGE_MAX_COLS) return false;
             p->syms[p->n_syms++] = ext->sym;
-            if (m.enc && !ray_enccol_decoded_peek(m.enc) && !ray_enccol_decode_kept(m.enc))
+            if (m.enc && !ray_enccol_decoded_peek(m.enc) && !ray_enccol_decode_kept(m.enc)) {
                 p->reads_enc = true;
+                if (m.type == RAY_SYM && ray_enccol_decode_fits_twice(m.enc)) p->sym_twice = true;
+            }
         }
         return true;
     }
     if (!key_range_op_rowwise(opc)) return false;
+    if (key_range_op_text(opc)) p->reads_text = true;
     for (uint8_t i = 0; i < op->arity && i < 2; i++)
         if (op->in_id[i] != RAY_OP_NONE && !key_range_walk(g, op_child(g, op, i), p, depth + 1))
             return false;
@@ -15496,9 +15514,17 @@ static bool key_range_plan_ex(ray_t* v, ray_t* tbl, key_range_plan_t* p, bool ne
     return ok;
 }
 
-/* Whether key `v` over `tbl` is evaluated by range (key_eval_by_range). */
+/* Whether key `v` over `tbl` is evaluated by range (key_eval_by_range).
+ * Not one that reads the strings of a SYM column whose decode is within
+ * twice the kept budget (ray_enccol_decode_fits_twice): decoded whole, the
+ * column's strings are read once per entry the rows use, in dictionary
+ * order (select_if_coded, the per-value and per-code keys), where each
+ * range reads the entries of its own rows again, in row order -- an if
+ * over two likes of a 1B-row column with a 16.8 GB dictionary, its codes
+ * a sixth of a 24 GB watermark, took 313 s cold and 61 s hot by range
+ * instead of 87 and 9. */
 static bool key_range_plan(ray_t* v, ray_t* tbl, key_range_plan_t* p) {
-    return key_range_plan_ex(v, tbl, p, true);
+    return key_range_plan_ex(v, tbl, p, true) && !(p->reads_text && p->sym_twice);
 }
 
 /* The plan's columns bound for range reads: an encoded column not decoded
