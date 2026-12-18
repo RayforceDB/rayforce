@@ -364,6 +364,7 @@ static test_result_t test_extents_corrupt(void) {
     const struct { long off; const void* b; } at_open[] = {
         { (long)offsetof(ray_t, len), &big_len },                                  /* length */
         { RAY_ENC_HDR_OFF + (long)offsetof(ray_enc_hdr_t, side_off), &past },      /* side data */
+        { RAY_ENC_HDR_OFF + (long)offsetof(ray_enc_hdr_t, side_len), &size },      /* its length */
         { (long)side_off + 8 + 16, &over },                                       /* side entry 0's length */
         { RAY_ENC_HDR_OFF + (long)offsetof(ray_enc_hdr_t, index_off), &size },     /* index region */
     };
