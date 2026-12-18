@@ -266,7 +266,10 @@ static bool si_reserve(ray_symimp_t* m, size_t bytes, int64_t* pos, int64_t* off
     if (m->tail + (int64_t)bytes > m->fsize) {
         int64_t grow = m->fsize < SI_GROW_MIN ? SI_GROW_MIN : m->fsize > SI_GROW_MAX ? SI_GROW_MAX : m->fsize;
         int64_t need = m->tail + (int64_t)bytes, want = need + grow;
-        if ((size_t)want > m->reserve) (void)si_remap(m, want);
+        /* mapped again only for bytes past the mapping: the slack ahead
+         * of the tail stops at its end, so a file within the caller's
+         * bound keeps the one mapping */
+        if ((size_t)need > m->reserve) (void)si_remap(m, want);
         if ((size_t)want > m->reserve) want = (int64_t)m->reserve;
         if (want < need) return si_io_fail(m);   /* not mapped again past the mapping */
         if (!si_grow(m, want)) return false;
@@ -844,6 +847,8 @@ void ray_symimp_stats(ray_symimp_t* m, ray_symimp_stats_t* out) {
     }
     for (int c = 0; c < SI_OFF_CHUNKS; c++)
         if (m->offc[c]) out->off_bytes += (int64_t)(((size_t)1 << SI_OFF_LOG) * sizeof(uint64_t));
+    out->map_bytes = (int64_t)m->reserve;
+    for (int k = 0; k < m->nmaps; k++) out->map_bytes += (int64_t)m->map_size[k];
     pthread_mutex_unlock(&m->alock);
 }
 

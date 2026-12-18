@@ -4037,6 +4037,69 @@ static test_result_t test_domain_import_dict_many(void) {
     TEST_ASSERT_EQ_I(bad, 0);
     PASS();
 }
+/* The import dictionary maps the bytes its caller bounds once: the file
+ * grows ahead of its tail inside that mapping, and a second mapping (4
+ * times the first) is made only when the records themselves pass it.  With
+ * the bound of an import that wrote 1,397,136 bytes of records under a
+ * 1,573,692-byte bound, the growth slack past the bound once mapped the
+ * file again at 6,294,768 bytes.  Here the records fill the file to that
+ * size: one mapping of the bound; then records past the bound: the second,
+ * and every string reads back after a reopen. */
+#define IMPB_BOUND 1573692
+#define IMPB_N     21830    /* 64-byte records: 12 + 4 ("") + 21830 * 64 = 1397136 */
+#define IMPB_MORE  3000     /* then 192,000 bytes more: past the bound */
+static int imp_bound_str(int64_t i, char* buf) {
+    return snprintf(buf, 64, "bound-%054lld", (long long)i);   /* 60 bytes */
+}
+static bool imp_bound_intern(ray_sym_domain_t* dom, int64_t lo, int64_t hi) {
+    enum { B = 512 };
+    char bufs[B][64]; const char* strs[B]; size_t lens[B]; uint64_t hs[B]; int64_t out[B];
+    for (int64_t i = lo; i < hi; i += B) {
+        int64_t n = hi - i < B ? hi - i : B;
+        for (int64_t j = 0; j < n; j++) {
+            lens[j] = (size_t)imp_bound_str(i + j, bufs[j]); strs[j] = bufs[j];
+            hs[j] = ray_hash_bytes(strs[j], lens[j]);
+        }
+        if (!ray_sym_domain_intern_batch64(dom, n, strs, lens, hs, out)) return false;
+        for (int64_t j = 0; j < n; j++) if (out[j] != i + j + 1) return false;
+    }
+    return true;
+}
+static test_result_t test_domain_import_dict_bound_map(void) {
+    const char* p = ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_impb");
+    unlink(p);
+    ray_sym_domain_t* dom = ray_sym_domain_create_import(p, IMPB_BOUND);
+    if (!dom) SKIP("import dictionary unsupported here");
+    ray_symimp_stats_t st;
+    TEST_ASSERT_TRUE(ray_sym_domain_import_stats(dom, &st));
+    TEST_ASSERT_EQ_I(st.map_bytes, IMPB_BOUND);
+    TEST_ASSERT_TRUE(imp_bound_intern(dom, 0, IMPB_N));
+    TEST_ASSERT_TRUE(ray_sym_domain_import_stats(dom, &st));
+    TEST_ASSERT_EQ_I(st.count, IMPB_N + 1);
+    TEST_ASSERT_EQ_I(st.rec_bytes, 1397136);
+    TEST_ASSERT_EQ_I(st.map_bytes, IMPB_BOUND);   /* no second mapping */
+    TEST_ASSERT_TRUE(imp_bound_intern(dom, IMPB_N, IMPB_N + IMPB_MORE));
+    TEST_ASSERT_TRUE(ray_sym_domain_import_stats(dom, &st));
+    TEST_ASSERT_EQ_I(st.rec_bytes, 1397136 + (int64_t)IMPB_MORE * 64);
+    TEST_ASSERT_EQ_I(st.map_bytes, (int64_t)IMPB_BOUND * 5);   /* past it: one more, 4x */
+    TEST_ASSERT_EQ_I(ray_sym_domain_flush_append(dom, true), RAY_OK);
+    ray_sym_domain_release(dom);
+    ray_sym_domain_t* re = ray_sym_domain_open(p);
+    TEST_ASSERT_NOT_NULL(re);
+    TEST_ASSERT_EQ_I(ray_sym_domain_count(re), IMPB_N + IMPB_MORE + 1);
+    char buf[64];
+    for (int64_t i = 0; i < IMPB_N + IMPB_MORE; i += 997) {
+        int l = imp_bound_str(i, buf);
+        TEST_ASSERT_EQ_I(ray_sym_domain_find(re, buf, (size_t)l), i + 1);
+    }
+    ray_sym_domain_release(re);
+    char side[300];
+    unlink(p);
+    TEST_PATHF(side, "%s.lk", p); unlink(side);
+    TEST_PATHF(side, "%s.ix", p); unlink(side);
+    TEST_PATHF(side, "%s.ixh", p); unlink(side);
+    PASS();
+}
 /* The import dictionary frees a shard table it replaced once no lookup can
  * hold it.  Serially, 300K strings leave every one of the 1024 shard tables
  * at its first size, and 900K at twice that (a shard's share of 900K stays
@@ -5912,6 +5975,7 @@ const test_entry_t domain_entries[] = {
     { "domain/import_dict", test_domain_import_dict, domain_setup, domain_teardown },
     { "domain/import_dict_fds", test_domain_import_dict_fds, domain_setup, domain_teardown },
     { "domain/import_dict_many", test_domain_import_dict_many, domain_setup, domain_teardown },
+    { "domain/import_dict_bound_map", test_domain_import_dict_bound_map, domain_setup, domain_teardown },
     { "domain/import_dict_reclaim", test_domain_import_dict_reclaim, domain_setup, domain_teardown },
     { "domain/import_dict_tags", test_domain_import_dict_tags, domain_setup, domain_teardown },
     { "domain/import_dict_reserve", test_domain_import_dict_reserve, domain_setup, domain_teardown },

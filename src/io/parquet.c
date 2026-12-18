@@ -6067,12 +6067,13 @@ static ray_t* pq_write_direct(ray_parquet_t* r, ray_col_stream_t* writers) {
             if (symf.dom && ray_sym_domain_import_stats(symf.dom,&ist) && ist.strings)
                 fprintf(stderr,"parquet symimp: strings=%lld dedup=%lld probes=%lld hits=%lld added=%lld"
                         " slots=%lld false_tags=%lld grows=%lld grow_mb=%.1f"
-                        " entries=%lld rec_mb=%.1f tab_mb=%.1f offc_mb=%.1f\n",
+                        " entries=%lld rec_mb=%.1f tab_mb=%.1f offc_mb=%.1f map_mb=%.1f\n",
                         (long long)ist.strings,(long long)ist.dedup,(long long)ist.probes,
                         (long long)ist.hits,(long long)ist.added,(long long)ist.slots,
                         (long long)ist.false_tags,(long long)ist.grows,(double)ist.grow_bytes/1048576.0,
                         (long long)ist.count,(double)ist.rec_bytes/1048576.0,
-                        (double)ist.tab_bytes/1048576.0,(double)ist.off_bytes/1048576.0);
+                        (double)ist.tab_bytes/1048576.0,(double)ist.off_bytes/1048576.0,
+                        (double)ist.map_bytes/1048576.0);
         }
     }
     /* One pass: the columns finish side by side while the symbol file

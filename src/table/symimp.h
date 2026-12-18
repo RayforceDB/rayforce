@@ -95,6 +95,7 @@ typedef struct ray_symimp_stats_s {
     int64_t rec_bytes;   /* the file's records and header */
     int64_t tab_bytes;   /* the shard tables */
     int64_t off_bytes;   /* the record offsets */
+    int64_t map_bytes;   /* the file's mappings, the earlier ones kept included */
 } ray_symimp_stats_t;
 void ray_symimp_stats(ray_symimp_t* m, ray_symimp_stats_t* out);
 /* The shard tables' bytes now: none from the first ray_symimp_reserve on
