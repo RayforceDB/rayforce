@@ -1438,6 +1438,70 @@ static void nest_insert_check(int* wrong) {
         if (c && !RAY_IS_ERR(c)) ray_release(c);
     }
 }
+/* A deep `if` whose condition reads a column whole, beside a sibling clause
+ * hoisted with an insert, as a `select` and an `update`: on a short stack
+ * the condition walks reach their bound or the stack's end only after the
+ * insert ran.  The query then keeps its answer, the insert run once; a
+ * limit is raised only by a query that ran none of it (#2858). */
+static void nest_sibling_check(int* wrong) {
+    static const char* const heads[][2] = {
+        { "(select {a: (do (insert 'pdI (list 9 9)) 1) r: ", " from: pdI})" },
+        { "(update {a: (do (insert 'pdI (list 9 9)) 1) r: ", " from: pdI})" },
+    };
+    static const char wrap[] = "(+ 0 ", in[] = "(if (> (reverse n) 2) 1 0)";
+    static const int depths[] = { 5, 60, 61, 62, 63, 64, 66, 100, 150, 250 };
+    for (size_t h = 0; h < sizeof heads / sizeof *heads; h++)
+        for (size_t d = 0; d < sizeof depths / sizeof *depths; d++) {
+            int n = depths[d];
+            ray_t* s = ray_eval_str("(set pdI (table [n k] (list [1 2 3] [1 1 2])))");
+            if (s && !RAY_IS_ERR(s)) ray_release(s);
+            char* text = malloc(160 + (size_t)n * (sizeof wrap + 1));
+            if (!text) { *wrong = -1; return; }
+            char* p = text + snprintf(text, 80, "%s", heads[h][0]);
+            for (int i = 0; i < n; i++, p += sizeof wrap - 1) memcpy(p, wrap, sizeof wrap - 1);
+            p += snprintf(p, 40, "%s", in);
+            for (int i = 0; i < n; i++, p++) *p = ')';
+            snprintf(p, 40, "%s", heads[h][1]);
+            ray_t* r = ray_eval_str(text);
+            free(text);
+            bool limit = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "limit") == 0, answer = r && !RAY_IS_ERR(r);
+            if (r && RAY_IS_ERR(r)) { ray_error_free(r); ray_clear_error_trace(); } else if (r) ray_release(r);
+            ray_t* c = ray_eval_str("(count pdI)");
+            if (c && c->type == -RAY_I64 && ((limit && c->i64 != 3) || (answer && c->i64 != 4))) ++*wrong;
+            if (c && !RAY_IS_ERR(c)) ray_release(c);
+        }
+}
+/* The same with an effect the query does not hoist: an output that
+ * inserts, read before the deep sibling is planned.  A short stack refuses
+ * the query before the insert, or it answers with the insert run once. */
+static void nest_effect_check(int* wrong) {
+    static const char* const heads[][2] = {
+        { "(select {a: (count (insert 'pdI (list 9 9))) r: ", " from: pdI})" },
+        { "(update {a: (count (insert 'pdI (list 9 9))) r: ", " from: pdI})" },
+    };
+    static const char wrap[] = "(+ 0 ";
+    static const int depths[] = { 5, 40, 50, 55, 60, 100 };
+    for (size_t h = 0; h < sizeof heads / sizeof *heads; h++)
+        for (size_t d = 0; d < sizeof depths / sizeof *depths; d++) {
+            int n = depths[d];
+            ray_t* s = ray_eval_str("(set pdI (table [n k] (list [1 2 3] [1 1 2])))");
+            if (s && !RAY_IS_ERR(s)) ray_release(s);
+            char* text = malloc(160 + (size_t)n * (sizeof wrap + 1));
+            if (!text) { *wrong = -1; return; }
+            char* p = text + snprintf(text, 80, "%s", heads[h][0]);
+            for (int i = 0; i < n; i++, p += sizeof wrap - 1) memcpy(p, wrap, sizeof wrap - 1);
+            *p++ = 'n';
+            for (int i = 0; i < n; i++, p++) *p = ')';
+            snprintf(p, 40, "%s", heads[h][1]);
+            ray_t* r = ray_eval_str(text);
+            free(text);
+            bool limit = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "limit") == 0, answer = r && !RAY_IS_ERR(r);
+            if (r && RAY_IS_ERR(r)) { ray_error_free(r); ray_clear_error_trace(); } else if (r) ray_release(r);
+            ray_t* c = ray_eval_str("(count pdI)");
+            if (c && c->type == -RAY_I64 && ((limit && c->i64 != 3) || (answer && c->i64 != 4))) ++*wrong;
+            if (c && !RAY_IS_ERR(c)) ray_release(c);
+        }
+}
 static void* nest_walks_worker(void* out) {
     int* wrong = out;
     ray_vm_t* vm = malloc(sizeof *vm);
@@ -1463,6 +1527,8 @@ static void* nest_walks_worker(void* out) {
                 if (r && RAY_IS_ERR(r)) { ray_error_free(r); ray_clear_error_trace(); } else if (r) ray_release(r);
             }
     nest_insert_check(wrong);
+    nest_sibling_check(wrong);
+    nest_effect_check(wrong);
     for (int n = 4; n < 1000; n += n < 160 ? 1 : 60) {
         static const char* const ends[] = { "pdR", "pdRt", "pdRf" };
         char q[64];

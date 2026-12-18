@@ -286,7 +286,39 @@ Lists are heterogeneous collections of vectors. Created with the `list` function
     first (a small secondary thread, or a sanitizer build, whose frames are
     larger), the parse stops earlier with `parse: nesting too deep for this
     thread's stack`. A query whose expression is nested past what the thread's
-    stack holds raises `limit` in the same way. Real queries never approach this.
+    stack holds raises `limit` in the same way. Real queries never
+    approach this.
+
+    On a thread whose stack is under about 6 MB (3 MB in a sanitizer
+    build), a query with an effect (an `insert`, a `set`, a call of a
+    helper that writes) is checked before any of it runs. If its text nests
+    deeper than a cautious estimate of what the rest of the stack can plan,
+    it raises `limit` and its effect has not happened. The estimate errs
+    on the safe side, so such a query is refused at a shallower depth than
+    the same query without the effect, which runs on until the stack
+    actually runs out. In one optimized x86_64 build, a `select` with an
+    `insert` was refused past 14 levels on a 256 KB thread, where the
+    same `select` without it answered to 26 levels; on a 1 MB thread the
+    depths were 190 and 242. These figures change with the compiler, the
+    build flags and the architecture, so treat them as examples, not as
+    limits to rely on. The 8 MB main thread is not affected, and on a
+    platform that does not report a thread's stack bounds there is no
+    early check.
+
+    The check reads only the query's own text and the helpers it calls.
+    It does not cover a query that a helper runs: if an outer query has
+    already run an effect and then calls a helper whose `select` is nested
+    too deep for the stack that is left, that inner `select` raises `limit`
+    after the effect, and the effect stays. For example, with `h` a helper
+    that runs a deeply nested `select`,
+    `(update {a: (count (insert 'L (list 9 9))) b: (h 0) from: T})`
+    can fail with `limit` on a small stack after the row has been inserted
+    into `L`. On a small thread, keep deep queries out of helpers that
+    effectful queries call, or run the effect separately.
+
+    The early check is about the stack alone. On any stack, an expression
+    nested past the evaluator's own limit of 512 nested evaluations raises
+    `limit` while it runs, in a query or not, after whatever ran before it.
 
 ## Tables
 

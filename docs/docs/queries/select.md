@@ -682,6 +682,26 @@ through `eval`, and a lambda bound by a `let` in the
 projection and then called, `(do (let h (fn [x] (let y 1) (reverse x))) (h b))`
 ([#1654](https://github.com/RayforceDB/rayforce/issues/1654)).
 
+The query reads an output for such a verb, or an `if` whose condition holds
+one, 64 levels deep. Past that, a `select` whose output could read a column
+whole there (a whole-column verb, a lookup, `take`, `drop`, `substr`, a
+helper call, a `let`, a lambda run by `map` and its kin) raises
+`limit: select: expression nested too deep to plan (more than 64 levels)`,
+not an answer row by row; an `update`, which reads the whole columns
+otherwise, raises it for such an `if`, grouped by `by:` too. Under 63
+wrappers, `(+ 0 (+ 0 .. (if (> (reverse n) 2) 1 0)))` is refused, where 62
+answer as the direct call. Under `by:`, a `select` reads each group whole
+past that depth as well. An output past that depth that reads no column
+whole (elementwise calls, the query's own aggregates, an `if` whose
+condition reads only each row's own cell, an arm of an `if`) keeps its
+answer, however wide, up to 65,536 forms past that depth; more than that
+raises the same `limit`. A limit the evaluator raises on the way, such as
+`scopes: nested deeper than 64`, stays the answer. Only a query with no
+effect is refused so: one whose text or helpers write (an `insert`, a
+`set`, ...) keeps the reading it had, since a `do` in it may already have
+run, and a helper's body read past the depth keeps its per-row call
+([#2858](https://github.com/RayforceDB/rayforce/issues/2858)).
+
 A lookup of the rows counts as such a verb. In the body, an `in` or a
 `not-in` whose needle and set both hold the rows the helper is given
 (through `let`s and calls, as above) or a source column it reads by name,
