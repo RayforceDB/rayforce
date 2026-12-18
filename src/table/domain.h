@@ -228,14 +228,22 @@ void ray_sym_domain_raw_want(const ray_sym_domain_raw_t* r, int64_t n);
  * parallel, joined into large requests (domain.c, "reading the named
  * entries"), and no others -- or the whole file, when they are most of it
  * and its whole read is due (ray_sym_domain_preload_arm).  Named by a bit
- * a position (below r->count), by a byte a position equal to `val`, or as
+ * a position or a byte a position equal to `val` (n positions of the
+ * caller's buffer; past r->count, or past n, nothing is named), or as
  * the codes of a SYM vector over the domain (from RAY_SYM_WANT_MIN cells,
  * when ray_sym_domain_raw_cold_rows finds them cold; marked by the pool
  * first).  Nothing is read when 64 of the named entries, spread over them,
  * are mostly resident.  RAY_SYM_TRACE prints what was read. */
-void ray_sym_domain_raw_want_marked(const ray_sym_domain_raw_t* r, const uint64_t* bits);
-void ray_sym_domain_raw_want_lut(const ray_sym_domain_raw_t* r, const uint8_t* lut, uint8_t val);
+void ray_sym_domain_raw_want_marked(const ray_sym_domain_raw_t* r, const uint64_t* bits, int64_t n);
+void ray_sym_domain_raw_want_lut(const ray_sym_domain_raw_t* r, const uint8_t* lut, uint8_t val,
+                                 int64_t n);
 void ray_sym_domain_raw_want_vec(const ray_sym_domain_raw_t* r, const ray_t* v);
+/* Where residency cannot be asked (off Linux) the readers above take the
+ * broad reader's whole read instead (ray_sym_domain_raw_want over the
+ * rows, or the entries named); this is that read for a reader that asked
+ * ray_sym_domain_raw_cold_rows and was answered "not cold" there.  Nothing
+ * on Linux. */
+void ray_sym_domain_raw_want_blind(const ray_sym_domain_raw_t* r, int64_t n);
 const char* ray_sym_domain_raw_str_z(const ray_sym_domain_raw_t* r, int64_t pos, size_t* len);
 /* Entry `pos` (below r->count) of a compressed file decoded into `out`, which
  * holds its length (ray_sym_domain_raw_len) and 8 bytes more: a caller that

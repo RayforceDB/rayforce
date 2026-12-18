@@ -664,12 +664,13 @@ ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection) {
              * fill the rows from the table. */
             bool sweep = rctx.raw_ok && dict_n >= 65536 && work >= LIKE_SWEEP_MIN_ROWS &&
                          ray_sym_domain_raw_cold_rows(&rctx.raw, input, NULL, len);
+            if (rctx.raw_ok && !sweep) ray_sym_domain_raw_want_blind(&rctx.raw, work);
             if (sweep) {
                 rctx.mark = true;
                 if (par) ray_pool_dispatch(pool, like_rows_fn, &rctx, len);
                 else like_rows_fn(&rctx, 0, 0, len);
                 rctx.mark = false;
-                ray_sym_domain_raw_want_lut(&rctx.raw, lut, 3);
+                ray_sym_domain_raw_want_lut(&rctx.raw, lut, 3, (int64_t)dict_n);
                 /* Successive sweeps of one dictionary alternate direction: when
                  * the dictionary is larger than the page cache, the pages the
                  * last sweep read last are still cached when the next one
@@ -1898,7 +1899,7 @@ static int sym_map_by_code(ray_t* input, const sym_map_op_t* m, ray_t** out) {
         if (pool_cancelled(pool)) { rc = -1; goto out; }
         if (atomic_load_explicit(&c.bad, memory_order_relaxed)) goto out;
         /* the entries the passes below read, before they read them */
-        if (c.rd.raw_ok) ray_sym_domain_raw_want_marked(&c.rd.raw, c.bm);
+        if (c.rd.raw_ok) ray_sym_domain_raw_want_marked(&c.rd.raw, c.bm, c.dn);
         int32_t* base = (int32_t*)scratch_alloc(&base_hdr, (size_t)c.words * sizeof(int32_t));
         if (!base) goto out;
         K = 0;

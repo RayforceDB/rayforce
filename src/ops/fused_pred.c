@@ -993,7 +993,11 @@ static void fp_like_want(ray_col_src_t* src, fp_cmp_t* out) {
         ray_sym_domain_raw_want(raw, src->len);
         return;
     }
-    if (src->len < RAY_SYM_WANT_MIN || !fp_src_cold(src, raw)) return;
+    if (src->len < RAY_SYM_WANT_MIN) return;
+    if (!fp_src_cold(src, raw)) {
+        ray_sym_domain_raw_want_blind(raw, src->len);   /* residency unknown off Linux */
+        return;
+    }
     ray_t* hdr = NULL;
     uint64_t* bits = (uint64_t*)scratch_calloc(&hdr, (size_t)((raw->count + 63) >> 6) * sizeof(uint64_t));
     if (!bits) return;
@@ -1003,7 +1007,7 @@ static void fp_like_want(ray_col_src_t* src, fp_cmp_t* out) {
         ray_pool_dispatch(pool, fp_mark_fn, &x, src->len);
     else
         fp_mark_fn(&x, 0, 0, src->len);
-    ray_sym_domain_raw_want_marked(raw, bits);
+    ray_sym_domain_raw_want_marked(raw, bits, raw->count);
     scratch_free(hdr);
 }
 

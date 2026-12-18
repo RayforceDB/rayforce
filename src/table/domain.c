@@ -2328,22 +2328,25 @@ static inline bool dom_nr_block(const ray_sym_domain_raw_t* r, int64_t k, int64_
 }
 
 /* The entries a reader names: a bit a position, or a byte a position that
- * is `val` where named. */
+ * is `val` where named; `n` positions of each, the file's entries past them
+ * named by none (the caller's buffer may be sized by an older count). */
 typedef struct {
     const uint64_t* bits;
     const uint8_t*  lut;
     uint8_t         val;
+    int64_t         n;
 } dom_nr_set_t;
 
 /* The first block from k on that holds a named entry; nb when none. */
 static int64_t dom_nr_next(const ray_sym_domain_raw_t* r, const dom_nr_set_t* s, int64_t k, int64_t nb) {
+    const int64_t lim = s->n < r->count ? s->n : r->count;
     int64_t pos = k * RAY_SYM_INDEX_STRIDE;
-    if (pos >= r->count) return nb;
+    if (pos >= lim) return nb;
     if (s->lut) {
-        const uint8_t* q = memchr(s->lut + pos, s->val, (size_t)(r->count - pos));
+        const uint8_t* q = memchr(s->lut + pos, s->val, (size_t)(lim - pos));
         return q ? (int64_t)(q - s->lut) / RAY_SYM_INDEX_STRIDE : nb;
     }
-    const int64_t words = (r->count + 63) >> 6;
+    const int64_t words = (lim + 63) >> 6;
     int64_t w = pos >> 6;
     uint64_t m = s->bits[w] & (~(uint64_t)0 << (pos & 63));
     while (!m) {
@@ -2351,7 +2354,7 @@ static int64_t dom_nr_next(const ray_sym_domain_raw_t* r, const dom_nr_set_t* s,
         m = s->bits[w];
     }
     pos = (w << 6) + __builtin_ctzll(m);
-    return pos < r->count ? pos / RAY_SYM_INDEX_STRIDE : nb;
+    return pos < lim ? pos / RAY_SYM_INDEX_STRIDE : nb;
 }
 
 /* The pieces of the runs of the blocks with a named entry into pc (when
@@ -2836,6 +2839,22 @@ bool ray_sym_domain_raw_cold_rows(const ray_sym_domain_raw_t* r, const ray_t* v,
 #endif
 }
 
+void ray_sym_domain_raw_want_blind(const ray_sym_domain_raw_t* r, int64_t n) {
+#if defined(__linux__)
+    (void)r; (void)n;   /* residency is asked: the named reads decide */
+#else
+    ray_sym_domain_raw_want(r, n);
+#endif
+}
+
+/* The entries s names. */
+static int64_t dom_nr_count(const ray_sym_domain_raw_t* r, const dom_nr_set_t* s) {
+    int64_t used = 0;
+    for (int64_t i = 0; i < r->count && i < s->n; i++)
+        used += s->lut ? s->lut[i] == s->val : (int64_t)((s->bits[i >> 6] >> (i & 63)) & 1);
+    return used;
+}
+
 /* Reads the pages of the entries s names (domain.c, "reading the named
  * entries"); the public entry points below. */
 static void dom_want_named(const ray_sym_domain_raw_t* r, const dom_nr_set_t* s) {
@@ -2845,8 +2864,14 @@ static void dom_want_named(const ray_sym_domain_raw_t* r, const dom_nr_set_t* s)
     size_t size = d->map_size;
     dom_unlock();
     /* the named entries mostly in the page cache already (a warm reader
-     * of one column of a file most of which is cold): nothing to read */
-    if (!dom_nr_cold(r, s)) return;
+     * of one column of a file most of which is cold): nothing to read;
+     * where residency cannot be asked, a broad reader's whole read */
+    if (!dom_nr_cold(r, s)) {
+#if !defined(__linux__)
+        ray_sym_domain_raw_want_blind(r, dom_nr_count(r, s));
+#endif
+        return;
+    }
     uint64_t bytes = 0;
     int64_t np = dom_nr_pieces(r, s, NULL, &bytes);
     if (np == 0) return;
@@ -2876,9 +2901,7 @@ static void dom_want_named(const ray_sym_domain_raw_t* r, const dom_nr_set_t* s)
     close(fd);
     ray_sys_free(pc);
     if (trace) {
-        int64_t used = 0;
-        for (int64_t i = 0; i < r->count; i++)
-            used += s->lut ? s->lut[i] == s->val : (int64_t)((s->bits[i >> 6] >> (i & 63)) & 1);
+        int64_t used = dom_nr_count(r, s);
         ray_esc_fprintf(stderr, "sym read %s: %lld of %lld entries, %lld pieces, %llu B of %zu B, read %llu B in %.2f s\n",
                 d->path, (long long)used, (long long)r->count, (long long)np, (unsigned long long)bytes, size,
                 (unsigned long long)atomic_load_explicit(&x.bytes, memory_order_relaxed),
@@ -2901,15 +2924,16 @@ static bool dom_want_file(const ray_sym_domain_raw_t* r) {
     return size >= DOM_PL_MIN;
 }
 
-void ray_sym_domain_raw_want_marked(const ray_sym_domain_raw_t* r, const uint64_t* bits) {
-    if (!bits || !dom_want_file(r)) return;
-    dom_nr_set_t s = { .bits = bits };
+void ray_sym_domain_raw_want_marked(const ray_sym_domain_raw_t* r, const uint64_t* bits, int64_t n) {
+    if (!bits || n <= 0 || !dom_want_file(r)) return;
+    dom_nr_set_t s = { .bits = bits, .n = n };
     dom_want_named(r, &s);
 }
 
-void ray_sym_domain_raw_want_lut(const ray_sym_domain_raw_t* r, const uint8_t* lut, uint8_t val) {
-    if (!lut || !dom_want_file(r)) return;
-    dom_nr_set_t s = { .lut = lut, .val = val };
+void ray_sym_domain_raw_want_lut(const ray_sym_domain_raw_t* r, const uint8_t* lut, uint8_t val,
+                                 int64_t n) {
+    if (!lut || n <= 0 || !dom_want_file(r)) return;
+    dom_nr_set_t s = { .lut = lut, .val = val, .n = n };
     dom_want_named(r, &s);
 }
 
@@ -2934,8 +2958,11 @@ static void dom_mark_fn(void* raw, uint32_t wid, int64_t lo, int64_t hi) {
 }
 
 void ray_sym_domain_raw_want_vec(const ray_sym_domain_raw_t* r, const ray_t* v) {
-    if (!v || !RAY_IS_SYM(v->type) || v->len < RAY_SYM_WANT_MIN || !dom_want_file(r) ||
-        !ray_sym_domain_raw_cold_rows(r, v, NULL, v->len)) return;
+    if (!v || !RAY_IS_SYM(v->type) || v->len < RAY_SYM_WANT_MIN || !dom_want_file(r)) return;
+    if (!ray_sym_domain_raw_cold_rows(r, v, NULL, v->len)) {
+        ray_sym_domain_raw_want_blind(r, v->len);   /* residency unknown off Linux */
+        return;
+    }
     int64_t words = (r->count + 63) >> 6;
     uint64_t* bits = (uint64_t*)ray_sys_alloc((size_t)words * sizeof(uint64_t));
     if (!bits) return;
@@ -2947,7 +2974,7 @@ void ray_sym_domain_raw_want_vec(const ray_sym_domain_raw_t* r, const ray_t* v) 
     else
         dom_mark_fn(&x, 0, 0, v->len);
     /* a cancel skipped some rows: their entries are left to the reader */
-    dom_nr_set_t s = { .bits = bits };
+    dom_nr_set_t s = { .bits = bits, .n = r->count };
     dom_want_named(r, &s);
     ray_sys_free(bits);
 }

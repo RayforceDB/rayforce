@@ -11570,7 +11570,10 @@ static void agg_sym_rank_free(agg_sym_rank_t* r) {
 static bool agg_sym_rank_build(ray_t* src, const int64_t* rows, int64_t nrows, agg_sym_rank_t* out) {
     ray_sym_domain_raw_t raw;
     if (!ray_sym_domain_raw_pin(ray_sym_vec_domain(src), &raw) || !raw.ib) return false;
-    if (!ray_sym_domain_raw_cold_rows(&raw, src, rows, nrows)) return false;
+    if (!ray_sym_domain_raw_cold_rows(&raw, src, rows, nrows)) {
+        ray_sym_domain_raw_want_blind(&raw, nrows);   /* residency unknown off Linux */
+        return false;
+    }
     const void* data = ray_data(src);
     uint8_t* held = ray_calloc_raw((size_t)raw.count);
     if (!held) return false;
@@ -11580,7 +11583,7 @@ static bool agg_sym_rank_build(ray_t* src, const int64_t* rows, int64_t nrows, a
         if (c < 0 || c >= raw.count) { ray_free_raw(held); return false; }
         if (!held[c]) { held[c] = 1; n++; }
     }
-    ray_sym_domain_raw_want_lut(&raw, held, 1);   /* their entries, read ahead */
+    ray_sym_domain_raw_want_lut(&raw, held, 1, raw.count);   /* their entries, read ahead */
     agg_sym_rank_ent_t* ent = NULL;
     char* bytes = NULL;
     uint64_t blen = 0, bcap = 0;
