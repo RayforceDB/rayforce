@@ -80,10 +80,18 @@ try_n -- 3
 (require "/tmp/rfl_req/ca.rfl") -- 22
 (require "/tmp/rfl_req/cb.rfl") -- 22
 ;; the message names the file required again, by its real path
-(.sys.exec "printf '%s\n' '(require \"/tmp/rfl_req/self2.rfl\")' > /tmp/rfl_req/self2.rfl && cd /tmp/rfl_req && $OLDPWD/rayforce self2.rfl </dev/null 2>&1 | grep -qxF 'error: domain: require: circular \"/tmp/rfl_req/self2.rfl\"'") -- 0
+;; (the real path, as the shell's `pwd -P` spells it: the scratch directory
+;; may itself be below a symlink, as macOS's /var/folders is below /private)
+(.sys.exec "printf '%s\n' '(require \"/tmp/rfl_req/self2.rfl\")' > /tmp/rfl_req/self2.rfl && cd /tmp/rfl_req && printf 'error: domain: require: circular \"%s/self2.rfl\"\n' \"$(pwd -P)\" > want && $OLDPWD/rayforce self2.rfl </dev/null 2>&1 | grep -qxFf want") -- 0
 ;; (the script run is not itself required: cx.rfl requires cy.rfl, which
 ;; requires cx.rfl, which requires cy.rfl again through x/.. while it loads)
-(.sys.exec "printf '%s\n' '(require \"x/../cy.rfl\")' > /tmp/rfl_req/cx.rfl && printf '%s\n' '(require \"cx.rfl\")' > /tmp/rfl_req/cy.rfl && mkdir -p /tmp/rfl_req/x && cd /tmp/rfl_req && $OLDPWD/rayforce cx.rfl </dev/null 2>&1 | grep -qxF 'error: domain: require: circular \"/tmp/rfl_req/cy.rfl\"'") -- 0
+(.sys.exec "printf '%s\n' '(require \"x/../cy.rfl\")' > /tmp/rfl_req/cx.rfl && printf '%s\n' '(require \"cx.rfl\")' > /tmp/rfl_req/cy.rfl && mkdir -p /tmp/rfl_req/x && cd /tmp/rfl_req && printf 'error: domain: require: circular \"%s/cy.rfl\"\n' \"$(pwd -P)\" > want && $OLDPWD/rayforce cx.rfl </dev/null 2>&1 | grep -qxFf want") -- 0
+;; through a symlinked directory the message names the target's path, not
+;; the link's, and the check matches the whole message: not the link's name
+(.sys.exec "mkdir -p /tmp/rfl_req/rd && ln -s rd /tmp/rfl_req/ld && printf '%s\n' '(require \"/tmp/rfl_req/ld/self3.rfl\")' > /tmp/rfl_req/rd/self3.rfl") -- 0
+(.sys.exec "cd /tmp/rfl_req/ld && printf 'error: domain: require: circular \"%s/self3.rfl\"\n' \"$(cd ../rd && pwd -P)\" > ../want && $OLDPWD/rayforce self3.rfl </dev/null 2>&1 | grep -qxFf ../want") -- 0
+(.sys.exec "cd /tmp/rfl_req/ld && printf 'error: domain: require: circular \"%s/self3.rfl\"\n' \"$(pwd -L)\" > ../want && $OLDPWD/rayforce self3.rfl </dev/null 2>&1 | grep -qxFf ../want") -- 1
+(.sys.exec "cd /tmp/rfl_req/ld && printf 'error: domain: require: circular \"%s/self4.rfl\"\n' \"$(cd ../rd && pwd -P)\" > ../want && $OLDPWD/rayforce self3.rfl </dev/null 2>&1 | grep -qxFf ../want") -- 1
 
 ;; relative paths are found as load finds them, and a relative, an
 ;; absolute and a symlinked name are one file: from the directory itself ...
