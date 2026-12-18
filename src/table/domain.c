@@ -2882,9 +2882,17 @@ static void dom_want_named(const ray_sym_domain_raw_t* r, const dom_nr_set_t* s)
      * reader gets to them: not past half the memory the heap leaves.  On a
      * 2 GB box a like over a 2 GB dictionary otherwise read it twice (the
      * pages read ahead evicted again before the sweep reached them): there
-     * the reader's own order and read-ahead take them. */
+     * the reader's own order and read-ahead take them.  The memory left is
+     * the RAM limit's, or the anonymous watermark's when that is less: an
+     * instance of several on one box (-m) has its share, not the box. */
     int64_t lim = ray_sys_ram_limit();
-    if (lim > 0 && (int64_t)bytes > (lim - ray_heap_anon_committed()) / 2) return;
+    if (lim > 0) {
+        int64_t committed = ray_heap_anon_committed();
+        int64_t wm = ray_heap_anon_watermark();
+        int64_t room = lim - committed;
+        if (wm > 0 && wm - committed < room) room = wm - committed;
+        if ((int64_t)bytes > room / 2) return;
+    }
     bool trace = ray_env_flag("RAY_SYM_TRACE");
     int64_t t0 = trace ? ray_profile_now_ns() : 0;
     dom_nr_piece_t* pc = (dom_nr_piece_t*)ray_sys_alloc((size_t)np * sizeof(*pc));
