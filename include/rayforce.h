@@ -536,6 +536,26 @@ bool     ray_interrupted(void);
 void     ray_query_time_set_limit(int64_t ms);   /* < 0 is 0 */
 int64_t  ray_query_time_limit(void);
 
+/* Stop a sync IPC request whose client hung up (#2505): off by default,
+ * and back to off in a new runtime; Rayfall's .ipc.hangup sets it too.
+ * On, a sync request served by ray_poll_run (string or expression, its
+ * .ipc.on.sync hook included) whose client has closed its connection,
+ * reset it, or only shut down its sending side (a half-close: the client
+ * may still be reading, and is taken as gone all the same) stops at its
+ * next cancel checkpoint and answers a "cancel" error, "the client of
+ * this request hung up", which the query log records.  A sync send it
+ * waits in forwards a cancel to its server.  Only the thread evaluating
+ * the request looks, at most once every 10 ms and with a peek that reads
+ * nothing off the socket; pool workers never do, and stop through the
+ * request cancel.  An async request, a REPL line, the startup script,
+ * timers, ray_eval_str and a journaled request are never stopped by it.
+ * A request served while another waits in a sync send is watched on its
+ * own; the outer one's watch comes back after it.  It applies from the
+ * next request.  Off, .time.sleep still ends when the client of the sync
+ * request it runs in hangs up, as it always has. */
+void     ray_ipc_hangup_cancel_set(bool on);
+bool     ray_ipc_hangup_cancel(void);
+
 /* ===== Progress API =====
  * Pull-based, main-thread only. Worker threads never touch progress
  * state. The executor calls ray_progress_update() at natural sync
@@ -1144,7 +1164,7 @@ ray_t*  ray_dict_remove(ray_t* d, ray_t* key_atom);             /* COW; consumes
  * runtime owns their lifetime.
  *
  * What a builtin set ends with the runtime too: .ipc.txlimit,
- * .ipc.transport, .ipc.rxtime, .log.posts, .sys.join.par.min, .idx.uses, the
+ * .ipc.transport, .ipc.rxtime, .ipc.hangup, .log.posts, .sys.join.par.min, .idx.uses, the
  * query log and the profiler start from their defaults in the next runtime, which has
  * no journal open, no .repl.connect session and no interrupt pending.  These
  * belong to the process and carry over: rand's stream, guid's state and the
