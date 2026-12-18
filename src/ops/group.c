@@ -13708,7 +13708,8 @@ static void parted_seg_scan(ray_t* col, int64_t n_segs, uint8_t* width, bool* nu
         ray_col_meta_t sm;
         ray_col_meta_of(sg, &sm);
         if ((sm.attrs & RAY_SYM_W_MASK) > *width) *width = sm.attrs & RAY_SYM_W_MASK;
-        if (sg->type == RAY_ENCCOL ? (ray_col_meta_nulls(&sm) >= 0 ? ray_col_meta_nulls(&sm) > 0 : (sm.attrs & RAY_ATTR_HAS_NULLS) != 0)
+        int64_t nc = sg->type == RAY_ENCCOL ? ray_col_meta_nulls(&sm) : -1;
+        if (sg->type == RAY_ENCCOL ? (nc >= 0 ? nc > 0 : (sm.attrs & RAY_ATTR_HAS_NULLS) != 0)
                                    : (sg->attrs & RAY_ATTR_HAS_NULLS) != 0)
             *nulls = true;
     }
