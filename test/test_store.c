@@ -2128,6 +2128,36 @@ static bool parted_root_padded(const char* base, size_t want, char* root, size_t
     return pad_root_bytes(base, bl + want - tl, root, cap);
 }
 
+/* A scratch directory `lit` (created) as the writer measures a path under
+ * it: as written, except on macOS, where splay_path_extra adds what
+ * realpath resolves (/tmp and TMPDIR are symlinks there).  On Linux a short
+ * TMPDIR linked to a long directory so keeps the fixtures' coverage. */
+static bool fin_measured(const char* lit, char* out, size_t cap) {
+    if (ray_test_mkdir_p(lit) != 0) return false;
+#ifdef __APPLE__
+    if (cap < PATH_MAX) return false;
+    return realpath(lit, out) != NULL;
+#else
+    size_t n = strlen(lit);
+    if (n >= cap) return false;
+    memcpy(out, lit, n + 1);
+    return true;
+#endif
+}
+/* A root of exactly `want` bytes as the writer measures it, for fixtures
+ * that sit on a path-length boundary: laid out (padded as pad_root_bytes
+ * pads) in the scratch directory `lit` (a "/tmp" literal, created) as
+ * fin_measured gives it.  On macOS that is the resolved directory: TMPDIR
+ * (/var/folders/...) and /tmp resolve through /private, 8 bytes longer,
+ * and the writer measures what the kernel walks, so a root laid out as
+ * written would miss every boundary by those bytes.  1 laid out, 0 TMPDIR
+ * too long for it (the caller skips), -1 the scratch could not be made. */
+static int parted_root_measured(const char* lit, size_t want, char* root, size_t cap) {
+    char scratch[4096];
+    if (!fin_measured(ray_test_tmp(lit), scratch, sizeof(scratch))) return -1;
+    return pad_root_bytes(scratch, want, root, cap) ? 1 : 0;
+}
+
 /* .db.parted.append (#2797): a first append that fails after it took the
  * root's lock keeps the root when another writer committed to it meanwhile.
  * The root was missing at the call's first look, so the call's creation flag
@@ -2137,16 +2167,19 @@ static bool parted_root_padded(const char* base, size_t want, char* root, size_t
  * writer's entry is still there. */
 static test_result_t test_parted_append_keeps_shared_root(void) {
     const char* base = "/tmp/rf_parted_append_race";
-    /* The root is 765 bytes once "/tmp" is moved under the test root (the
-     * rewrite of the source below): the partition's path (765 + 1 + 10 + 1 +
+    /* The root is 765 bytes as the writer measures it (resolved on macOS,
+     * parted_root_measured): the partition's path (765 + 1 + 10 + 1 +
      * 230), with the /.current a reader opens in it, fits (1016), and the
      * staged one (the root, ".parted-append-<pid>-<n>", then 230 + 3, with
      * its /.write.lock) does not.  A longer name would be refused by the
      * first, before the lock, and the race below would not be met. */
     char root[1024];
-    if (!parted_root_padded(base, 765, root, sizeof(root)))
-        SKIP("TMPDIR too long for a 765-byte root");
-    TEST_ASSERT_EQ_I((int64_t)strlen(ray_test_tmp(root)), 765);
+    int laid = parted_root_measured(base, 765, root, sizeof(root));
+    TEST_ASSERT_TRUE(laid >= 0);
+    if (!laid) SKIP("TMPDIR too long for a 765-byte root");
+    /* already under the scratch directory: the /tmp rewrite leaves it */
+    TEST_ASSERT_STR_EQ(ray_test_tmp(root), root);
+    TEST_ASSERT_EQ_I((int64_t)strlen(root), 765);
 
     char q[4096];   /* three paths of up to 1023 bytes */
     TEST_PATHF(q, "(do (.sys.exec \"rm -rf %s\") (set R \"%s\") 0)", base, root);
@@ -2667,17 +2700,17 @@ static test_result_t test_parted_append_name_too_long(void) {
      * otherwise); the last partition's table still grows in place.  Its
      * final path, <D>/2024.01.16/<255 bytes> with /.current, fits (1016):
      * the staged path is the one refused.  The depth left for D's parent
-     * is measured from the scratch directory as written (what the writer
-     * measures off macOS) and checked before it is padded, so a long
-     * TMPDIR either fits exactly or skips here, never runs short. */
+     * is measured from the scratch directory as the writer measures it
+     * (resolved on macOS, parted_root_measured) and checked before it is
+     * padded, so a long TMPDIR either fits exactly or skips here, never
+     * runs short. */
     {
         char dir[1024], q[2048];
-        const char* base = ray_test_tmp(NLG);
-        size_t want = 740 - strlen("/db");
         /* only when <NLG>/db is itself over 740 bytes can it not fit (a
          * one-byte remainder lengthens the last name, as everywhere) */
-        if (strlen(base) > want) SKIP("TMPDIR too long for a 740-byte root");
-        TEST_ASSERT_TRUE(pad_root_bytes(base, want, dir, sizeof(dir)));
+        int laid = parted_root_measured(NLG, 740 - strlen("/db"), dir, sizeof(dir));
+        TEST_ASSERT_TRUE(laid >= 0);
+        if (!laid) SKIP("TMPDIR too long for a 740-byte root");
         /* D afresh: with that one-byte remainder it lies beside NLG, which
          * the rm -rf above does not reach on a rerun */
         TEST_PATHF(q, "%s/db", dir);
@@ -2772,21 +2805,25 @@ static test_result_t kid_ok(const char* q) {
                     "[ -z \\\"$(ls -A % | grep parted-append)\\\" ]\" " R " " R " " R "))"
 #ifndef RAY_OS_WINDOWS
 static test_result_t fin_probe(const char* scratch);
-static bool fin_measured(const char* lit, char* out, size_t cap);
 static test_result_t fin_setup(const char* q, size_t root_len);
 #endif
 static test_result_t test_parted_append_staged_children(void) {
+    /* Every boundary below is computed from rl, the roots' length as the
+     * writer measures it (resolved on macOS, parted_root_measured). */
     char root[1024], q[4096];
-    if (!parted_root_padded(KID "/1", 750, root, sizeof(root)))
-        SKIP("TMPDIR too long for a 750-byte root");
-    size_t rl = strlen(ray_test_tmp(root));
+    int laid = parted_root_measured(KID "/1", 750, root, sizeof(root));
+    TEST_ASSERT_TRUE(laid >= 0);
+    if (!laid) SKIP("TMPDIR too long for a 750-byte root");
+    /* already under the scratch directory: the /tmp rewrite leaves it */
+    TEST_ASSERT_STR_EQ(ray_test_tmp(root), root);
+    size_t rl = strlen(root);
     TEST_ASSERT_EQ_I((int64_t)rl, 750);
     TEST_PATHF(q, "(do (.sys.exec \"rm -rf %s\") (set R1 \"%s\") 0)", KID, root);
     ray_t* r = append_eval(q);
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
     char root2[1024], root3[1024];
-    TEST_ASSERT_TRUE(parted_root_padded(KID "/2", 750, root2, sizeof(root2)));
-    TEST_ASSERT_TRUE(parted_root_padded(KID "/3", 750, root3, sizeof(root3)));
+    TEST_ASSERT_EQ_I(parted_root_measured(KID "/2", 750, root2, sizeof(root2)), 1);
+    TEST_ASSERT_EQ_I(parted_root_measured(KID "/3", 750, root3, sizeof(root3)), 1);
     TEST_PATHF(q, "(do (set R2 \"%s\") (set R3 \"%s\") 0)", root2, root3);
     r = append_eval(q);
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r)); ray_release(r);
@@ -2949,22 +2986,6 @@ static test_result_t fin_ok(const char* q) {
     TEST_ASSERT_TRUE(!r || !RAY_IS_ERR(r));
     if (r) ray_release(r);
     PASS();
-}
-/* A scratch directory `lit` (created) as the writer measures a path under
- * it: as written, except on macOS, where splay_path_extra adds what
- * realpath resolves (/tmp and TMPDIR are symlinks there).  On Linux a short
- * TMPDIR linked to a long directory so keeps the fixtures' coverage. */
-static bool fin_measured(const char* lit, char* out, size_t cap) {
-    if (ray_test_mkdir_p(lit) != 0) return false;
-#ifdef __APPLE__
-    if (cap < PATH_MAX) return false;
-    return realpath(lit, out) != NULL;
-#else
-    size_t n = strlen(lit);
-    if (n >= cap) return false;
-    memcpy(out, lit, n + 1);
-    return true;
-#endif
 }
 #define fin_scratch(out, cap) fin_measured(ray_test_tmp(FIN), (out), (cap))
 /* Sets `var` to a root of `len` bytes under <scratch>/<sub>.  SKIP when the
