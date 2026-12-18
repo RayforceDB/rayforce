@@ -8509,6 +8509,7 @@ typedef struct {
     int64_t                 task_rows;   /* input positions a task owns */
     int64_t                 span;        /* window slots */
     uint32_t*               cur;         /* [n_tasks * n_parts]: a partition's first group at or past the task's range */
+    ray_t*                  cur_hdr;
     agg_radix_order_t*      pairs;       /* [ng] out (not emit) */
     _Atomic(int)            unsorted;
     _Atomic(int)            oom;
@@ -8637,17 +8638,30 @@ static void agg_ord_merge_fn(void* raw, uint32_t wid, int64_t start, int64_t end
     scratch_free(win_hdr);
 }
 
-/* Merge c's partitions (c->parts, n_parts; c->emit and its outputs set by
- * the caller) in first-seen order: the [ng] order array into c->pairs, or
- * (emit) the output columns written.  0 done; -1 when a partition's
- * groups are not in first-row order (use the map); 1 OOM; 3 a cancel. */
+/* Merge c's partitions (c->parts, n_parts; c->emit, n_keys and block set
+ * by the caller) in first-seen order, in two calls.  agg_ord_merge_begin
+ * sizes the tasks and windows and finds each partition's first group of
+ * each task, checking the lists' order: 0 ready (agg_ord_merge_run must
+ * follow), -1 when a list is not in first-row order (use the map), 1 OOM,
+ * 3 a cancel.  agg_ord_merge_run (the emit's outputs set by then) fills
+ * the [ng] order array c->pairs or (emit) writes the output columns: 0, 1
+ * OOM or 3 a cancel. */
+#define AGG_ORD_WINDOW_BYTES ((int64_t)4 << 20)   /* a task's emit window and stage */
 static int __attribute__((noinline))
-agg_ord_merge(ray_pool_t* pool, uint32_t nw, agg_ord_merge_ctx_t* c, int64_t input_count, int64_t ng) {
+agg_ord_merge_begin(ray_pool_t* pool, uint32_t nw, agg_ord_merge_ctx_t* c, int64_t input_count, int64_t ng) {
+    c->cur = NULL; c->cur_hdr = NULL; c->pairs = NULL;
     if (ng > UINT32_MAX) return -1;
     for (uint32_t p = 0; p < c->n_parts; p++) if (c->parts[p].ng > UINT32_MAX) return -1;
-    /* a window's sweep of the partitions costs about its groups */
+    /* a window's sweep of the partitions costs about its groups; an emit
+     * window's stage (a slot's keys and state) stays within a bound */
     int64_t span = (int64_t)c->n_parts * (c->emit ? 8 : 16);
     if (span < ((int64_t)1 << 15)) span = (int64_t)1 << 15;
+    if (c->emit) {
+        int64_t slot = (int64_t)(sizeof(uint32_t) + (size_t)c->n_keys * sizeof(int64_t) + c->block);
+        int64_t cap = AGG_ORD_WINDOW_BYTES / slot;
+        if (cap < 4096) cap = 4096;
+        if (span > cap) span = cap;
+    }
     int64_t want = (int64_t)nw * 4;
     if (want > input_count / span) want = input_count / span;
     if (want < 1) want = 1;
@@ -8657,20 +8671,23 @@ agg_ord_merge(ray_pool_t* pool, uint32_t nw, agg_ord_merge_ctx_t* c, int64_t inp
     c->span = span;
     atomic_init(&c->unsorted, 0);
     atomic_init(&c->oom, 0);
-    ray_t* cur_hdr = NULL;
-    c->cur = (uint32_t*)scratch_alloc(&cur_hdr, (size_t)c->n_tasks * c->n_parts * sizeof(uint32_t));
-    c->pairs = c->cur && !c->emit ? ray_alloc_raw((size_t)(ng > 0 ? ng : 1) * sizeof(agg_radix_order_t)) : NULL;
-    if (!c->cur || (!c->emit && !c->pairs)) { scratch_free(cur_hdr); ray_free_raw(c->pairs); c->pairs = NULL; return 1; }
+    c->cur = (uint32_t*)scratch_alloc(&c->cur_hdr, (size_t)c->n_tasks * c->n_parts * sizeof(uint32_t));
+    if (!c->cur) return 1;
     ray_pool_dispatch_n(pool, agg_ord_bounds_fn, c, c->n_parts);
-    bool cancel = pool_cancelled(pool);
-    if (!cancel && !atomic_load_explicit(&c->unsorted, memory_order_relaxed)) {
+    int rc = pool_cancelled(pool) ? 3 : atomic_load_explicit(&c->unsorted, memory_order_relaxed) ? -1 : 0;
+    if (rc) { scratch_free(c->cur_hdr); c->cur_hdr = NULL; c->cur = NULL; }
+    return rc;
+}
+
+static int __attribute__((noinline))
+agg_ord_merge_run(ray_pool_t* pool, agg_ord_merge_ctx_t* c, int64_t ng) {
+    if (!c->emit) c->pairs = ray_alloc_raw((size_t)(ng > 0 ? ng : 1) * sizeof(agg_radix_order_t));
+    int rc = 1;
+    if (c->emit || c->pairs) {
         ray_pool_dispatch_n(pool, c->emit ? agg_ord_emit_fn : agg_ord_merge_fn, c, c->n_tasks);
-        cancel = pool_cancelled(pool);
+        rc = pool_cancelled(pool) ? 3 : atomic_load_explicit(&c->oom, memory_order_relaxed) ? 1 : 0;
     }
-    scratch_free(cur_hdr);
-    c->cur = NULL;
-    int rc = cancel ? 3 : atomic_load_explicit(&c->oom, memory_order_relaxed) ? 1
-           : atomic_load_explicit(&c->unsorted, memory_order_relaxed) ? -1 : 0;
+    scratch_free(c->cur_hdr); c->cur_hdr = NULL; c->cur = NULL;
     if (rc) { ray_free_raw(c->pairs); c->pairs = NULL; }
     return rc;
 }
@@ -8690,16 +8707,25 @@ agg_parts_emit_merged(ray_op_ext_t* ext, agg_desc_t* d, agg_radix_part_t* parts,
     if (n_keys > AGG_ORD_EMIT_KEYS || ng < RAY_PARALLEL_THRESHOLD) return NULL;
     for (uint32_t a = 0; a < n_aggs; a++)
         if (vts[a]->out_type == RAY_LIST || vts[a]->kind != ACC_STREAMING) return NULL;
+    /* the lists' order first: no output is allocated for a map's run */
+    agg_ord_merge_ctx_t c = { .parts = parts, .n_parts = n_parts, .emit = true,
+                              .n_keys = n_keys, .n_aggs = n_aggs, .vts = vts, .off = off, .block = block };
+    int mrc = agg_ord_merge_begin(pool, nw, &c, input_count, ng);
+    if (mrc == -1) { *rc = -2; return NULL; }   /* not in first-row order */
+    if (mrc) {
+        *rc = mrc;
+        agg_radix_parts_destroy(parts, n_parts, vts, off, block, n_aggs);
+        ray_free_raw(parts);
+        agg_desc_free(d);
+        return ray_error(mrc == 1 ? "oom" : "cancel", NULL);
+    }
     ray_t* hdr = NULL;
     ray_t** cols = (ray_t**)scratch_calloc(&hdr, ((size_t)n_keys + n_aggs) * sizeof(ray_t*) +
                                            (size_t)(n_aggs ? n_aggs : 1) * sizeof(int64_t));
     uint8_t* saw_null = cols ? ray_calloc_raw((size_t)nw * (n_aggs ? n_aggs : 1)) : NULL;
     ray_t* err = cols && saw_null ? NULL : ray_error("oom", NULL);
     int64_t* kparams = cols ? (int64_t*)(cols + n_keys + n_aggs) : NULL;
-    agg_ord_merge_ctx_t c = { .parts = parts, .n_parts = n_parts, .emit = true,
-                              .n_keys = n_keys, .n_aggs = n_aggs, .vts = vts, .off = off,
-                              .block = block, .kparam = kparams, .outs = cols ? cols + n_keys : NULL,
-                              .saw_null = saw_null };
+    c.kparam = kparams; c.outs = cols ? cols + n_keys : NULL; c.saw_null = saw_null;
     for (uint32_t k = 0; !err && k < n_keys; k++) {
         ray_t* kc = agg_unpack_key_col_new(key_cols[k], ng);
         if (!kc || RAY_IS_ERR(kc)) { err = kc ? kc : ray_error("oom", NULL); break; }
@@ -8714,11 +8740,11 @@ agg_parts_emit_merged(ray_op_ext_t* ext, agg_desc_t* d, agg_radix_part_t* parts,
         cols[n_keys + a] = out;
         kparams[a] = ext->agg_k ? ext->agg_k[a] : 0;
     }
-    int mrc = err ? 1 : agg_ord_merge(pool, nw, &c, input_count, ng);
+    if (err) { scratch_free(c.cur_hdr); c.cur_hdr = NULL; mrc = 1; }
+    else mrc = agg_ord_merge_run(pool, &c, ng);
     if (err || mrc) {
         if (cols) for (uint32_t i = 0; i < n_keys + n_aggs; i++) if (cols[i]) ray_release(cols[i]);
         scratch_free(hdr); ray_free_raw(saw_null);
-        if (mrc == -1 && !err) { *rc = -2; return NULL; }   /* not in first-row order */
         if (!err) err = ray_error(mrc == 1 ? "oom" : "cancel", NULL);
         *rc = mrc == 3 ? 3 : 1;
         agg_radix_parts_destroy(parts, n_parts, vts, off, block, n_aggs);
@@ -8852,7 +8878,8 @@ static ray_t* agg_parts_emit(ray_op_ext_t* ext, agg_desc_t* d,
     } else if (pool && nw > 1 && input_count >= (1 << 20) &&
                ((mres = agg_parts_emit_merged(ext, d, parts, n_parts, pool, nw, key_cols, key_syms,
                                               vts, off, block, input_count, ng, &ord_rc)) != NULL ||
-                (ord_rc == -1 && (ord_rc = agg_ord_merge(pool, nw, &mc, input_count, ng)) == 0))) {
+                (ord_rc == -1 && (ord_rc = agg_ord_merge_begin(pool, nw, &mc, input_count, ng)) == 0 &&
+                 (ord_rc = agg_ord_merge_run(pool, &mc, ng)) == 0))) {
         if (mres) return mres;        /* emitted (or failed: parts and d consumed) */
         pairs = mc.pairs;             /* merged in first-seen order */
         route_stats.emit_order = AGG_ORDER_MERGE;
