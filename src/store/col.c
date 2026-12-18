@@ -2562,16 +2562,45 @@ ray_t* ray_col_mmap_splayed_cold(const char* path, struct ray_sym_domain_s* dom,
     return col_mmap_impl(path, dom, true, cold, ctx);
 }
 
+#if defined(RAY_OS_LINUX) && defined(RWF_NOWAIT)
+/* Filesystems (st_dev + 1; 0 an empty slot) seen to refuse RWF_NOWAIT:
+ * a file on one is not asked again.  A few slots, filled first come and
+ * never emptied; once they are full, a refusing filesystem not among
+ * them pays an open per file asked. */
+enum { COL_NOWAIT_REFUSED = 4 };
+static _Atomic uint64_t g_col_nowait_refused[COL_NOWAIT_REFUSED];
+
+static bool col_nowait_refused(uint64_t dev) {
+    for (int i = 0; i < COL_NOWAIT_REFUSED; i++)
+        if (atomic_load_explicit(&g_col_nowait_refused[i], memory_order_relaxed) == dev + 1)
+            return true;
+    return false;
+}
+
+static void col_nowait_refuse(uint64_t dev) {
+    for (int i = 0; i < COL_NOWAIT_REFUSED; i++) {
+        uint64_t seen = 0;
+        if (atomic_compare_exchange_strong_explicit(&g_col_nowait_refused[i], &seen, dev + 1,
+                                                    memory_order_relaxed, memory_order_relaxed) ||
+            seen == dev + 1)
+            return;
+    }
+}
+#endif
+
 /* On Linux asked by reads that do not wait, not by a mapping of its own:
  * an unmap in a process whose pool threads ran costs a shootdown on each
  * of their CPUs, more than the question.  A file whose filesystem cannot
  * answer those reads (EOPNOTSUPP: an overlayfs, a tmpfs) reads as cached:
  * the mapping it would need instead costs every open more than the
- * warm-up it might start saves.  Built without RWF_NOWAIT, and elsewhere,
- * by a mapping (col_map_cold). */
+ * warm-up it might start saves; that filesystem is remembered
+ * (col_nowait_refuse), and a file on it is not opened to be asked again.
+ * Built without RWF_NOWAIT, and elsewhere, by a mapping (col_map_cold). */
 bool ray_col_file_cold(const char* path) {
     if (!path) return false;
 #if defined(RAY_OS_LINUX) && defined(RWF_NOWAIT)
+    struct stat st;
+    if (stat(path, &st) != 0 || col_nowait_refused((uint64_t)st.st_dev)) return false;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     (void)posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
@@ -2581,8 +2610,11 @@ bool ray_col_file_cold(const char* path) {
      * page, which the warm-up reads in any case. */
     uint8_t h[RAY_ENC_DIR_OFF];
     struct iovec v = { h, sizeof h };
-    bool cold = preadv2(fd, &v, 1, 0, RWF_NOWAIT) < 0   /* in the first page: short only at the end */
-                && errno != EOPNOTSUPP;
+    bool cold = preadv2(fd, &v, 1, 0, RWF_NOWAIT) < 0;   /* in the first page: short only at the end */
+    if (cold && errno == EOPNOTSUPP) {
+        col_nowait_refuse((uint64_t)st.st_dev);
+        cold = false;
+    }
     close(fd);
     return cold;
 #else
