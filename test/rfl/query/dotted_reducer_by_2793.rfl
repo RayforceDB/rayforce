@@ -83,12 +83,19 @@ n2793 -- 0
 (type (at (select {my: (dict ['X] (list [1 2])) r: (+ 1 (count my.X)) from: E2793 by: g}) 'r)) -- 'LIST
 (type (at (select {my: (dict ['X] (list [1 2])) r: (+ 1 (count (at my 'X))) from: E2793 by: g}) 'r)) -- 'LIST
 (type (at (select {my: (dict ['X] (list [1 2])) r: (+ 1 (count my.X)) from: t by: g where: (> v 1000)}) 'r)) -- 'LIST
+(type (at (select {my: (dict ['X] (list [1 2])) r: (+ 1 (count (at my 'X))) from: t by: g where: (> v 1000)}) 'r)) -- 'LIST
 (at (select {my: (dict ['X] (list [1 2])) r: (+ 1 (count my.X)) from: t by: g}) 'r) -- [3 3 3]
 (set EW2793 (table [g w] (list (as 'I64 []) (as 'I64 []))))
 (type (at (select {my: (dict ['X] (list [1 3])) r: (wavg w my.X) from: EW2793 by: g}) 'r)) -- 'LIST
 (type (at (select {my: (dict ['X] (list [1 3])) r: (wavg w (at my 'X)) from: EW2793 by: g}) 'r)) -- 'LIST
 (type (at (select {my: (dict ['X] (list [1 3])) r: (wsum w my.X) from: EW2793 by: g}) 'r)) -- 'LIST
 (type (at (select {my: (dict ['X] (list [1 3])) r: (wsum w (at my 'X)) from: EW2793 by: g}) 'r)) -- 'LIST
+(set tw2793 (table [g w v] (list [0 0] [1 1] [100 200])))
+(type (at (select {my: (dict ['X] (list [1 3])) r: (wavg w my.X) from: tw2793 by: g where: (> v 1000)}) 'r)) -- 'LIST
+(type (at (select {my: (dict ['X] (list [1 3])) r: (wavg w (at my 'X)) from: tw2793 by: g where: (> v 1000)}) 'r)) -- 'LIST
+(type (at (select {my: (dict ['X] (list [1 3])) r: (wsum w my.X) from: tw2793 by: g where: (> v 1000)}) 'r)) -- 'LIST
+(type (at (select {my: (dict ['X] (list [1 3])) r: (wsum w (at my 'X)) from: tw2793 by: g where: (> v 1000)}) 'r)) -- 'LIST
+(set tw2793 0)
 ;; an output derived from rows is not read for a type, and the global my,
 ;; an F64 member, does not stand in for it: the path raises as with rows
 (set mk2793 (fn [x] (dict ['X] (list x))))

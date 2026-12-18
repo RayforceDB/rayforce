@@ -92,6 +92,12 @@ Only projections see aliases. `where:` and `by:` are evaluated against the
 source table, so `where: (> notional 100000)` raises `schema` — filter on
 the expression itself, or on a nested select.
 
+Without `by:`, arithmetic around a reduction of a vector alias has a
+[known limitation](https://github.com/RayforceDB/rayforce/issues/2793).
+If `a: (first l)` selects `[1 2]` from a list column, `r: (+ (sum a) 1)`
+or `r: (+ (count a) 1)` can spread `a` across two rows. With a `where:`
+that keeps three rows, these expressions can raise `length`.
+
 In a grouped select a later output may build on an earlier aggregate. An
 alias that is one value per group — an aggregate, or an output built on one
 — is read from the group result, so `nn` below is computed from the
