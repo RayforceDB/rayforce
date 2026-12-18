@@ -45538,8 +45538,15 @@ static bool row_globals_arm_rowwise(ray_t* a, ray_t* tbl, int depth) {
  * rows (#2443): an arm's type is taken only where it shows without running
  * the arm, a column's from the table; the query then runs each arm once. */
 static _Thread_local bool g_row_globals_static;
+#ifdef DEBUG
+_Thread_local uint64_t ray_row_globals_visits_for_test;
+_Thread_local uint64_t ray_row_globals_arm_types_for_test;
+#endif
 static int8_t row_globals_arm_type(ray_t* a, ray_t* tbl) {
     if (!a) return 0;
+#ifdef DEBUG
+    ray_row_globals_arm_types_for_test++;
+#endif
     ray_t* b = row_global_value(a, tbl);
     if (b) return b->type;
     if (a->type < 0 && a->type != -RAY_SYM) return (int8_t)-a->type;
@@ -45606,10 +45613,22 @@ static bool row_globals_if_arms_agree(ray_t* e, ray_t* tbl) {
  * `arms`: an if's operands are read elementwise too where its arms have
  * one type; where they have not, the select's if reads the arm it takes
  * whole, and every row global inside the arms is read another way
- * (`opaque`). */
+ * (`opaque`).
+ * `seen`, the walk's own notes (#2729): a helper written in place holds its
+ * argument at every read of the parameter, one form, so with helpers nested
+ * the walk met it 4^levels times, and typed the arms of each if met there
+ * as often (each a compile and a run).  A shared form met again with the
+ * same `opaque` adds nothing a first meeting did not (the sets only grow,
+ * and what a list adds does not hang on `elementwise`), so it is walked
+ * once.  Notes are taken from FORM_NOTES_PLAIN shared forms on, so a small
+ * text pays nothing; without room the walk goes on without them. */
 static void row_globals_walk(ray_t* e, ray_t* tbl, bool elementwise, bool arms, bool opaque,
-                             ray_t** elem, int* ne, ray_t** other, int* no, int cap) {
+                             ray_t** elem, int* ne, ray_t** other, int* no, int cap,
+                             form_notes_t* seen) {
     if (!e) return;
+#ifdef DEBUG
+    ray_row_globals_visits_for_test++;
+#endif
     ray_t* b = row_global_value(e, tbl);
     if (b) {
         if (opaque) elementwise = false;
@@ -45622,19 +45641,26 @@ static void row_globals_walk(ray_t* e, ray_t* tbl, bool elementwise, bool arms, 
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return;
     ray_t** el = (ray_t**)ray_data(e);
     if (select_alias_skip_form(el[0])) return;
+    if (__atomic_load_n(&e->rc, __ATOMIC_RELAXED) > 1) {
+        int64_t done;
+        if (form_note_get(seen, e, 0, opaque, &done)) return;
+        if (++seen->met > FORM_NOTES_PLAIN) form_note_put(seen, e, 0, opaque, 1);
+    }
     bool cond = arms && e->len == 4 && ray_is_cond_fn(walk_head_form(el[0]));
     bool agree = cond && row_globals_if_arms_agree(e, tbl);
     bool ew = head_reads_rows_elementwise(e) || agree;
     for (int64_t i = 1; i < e->len; i++)
         row_globals_walk(el[i], tbl, ew, arms, opaque || (cond && !agree && i >= 2),
-                         elem, ne, other, no, cap);
+                         elem, ne, other, no, cap, seen);
 }
 
 /* The row globals `e` reads only elementwise, into out[0..cap). */
 static int row_globals_of(ray_t* e, ray_t* tbl, ray_t** out, int cap, bool arms) {
     ray_t* other[16];
     int ne = 0, no = 0;
-    row_globals_walk(e, tbl, false, arms, false, out, &ne, other, &no, cap < 16 ? cap : 16);
+    form_notes_t seen = { 0 };
+    row_globals_walk(e, tbl, false, arms, false, out, &ne, other, &no, cap < 16 ? cap : 16, &seen);
+    form_notes_free(&seen);
     int n = 0;
     for (int i = 0; i < ne; i++) {
         bool clash = false;

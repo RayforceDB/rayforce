@@ -155,3 +155,24 @@ C -- 3
 (set C 0)
 (try (at (select {r: (g (g (g (g (g (g (g (g (g (g (g (g (do (set C (+ C 1)) v))))))))))))) from: u5 by: k}) 'r) E) -- (list [1 12288] [8192 16384] [20480])
 C -- 3
+
+;; update where: over (+ v N) at 9 to 14 levels.  From 12 levels the kept
+;; rows fail the length check and the update looks for the vectors the
+;; text reads as rows (row_globals_walk); it met the shared argument
+;; 4^levels times and typed the arms of each if met there as often, 3 s
+;; or more (#2729).  It now walks each shared form once.  The answers,
+;; and the effects counted, are dev's; h's arms have two types.
+(set h (fn [x] (if (> x 1) (+ x x) 0.5)))
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (+ v N)))))))))) from: u where: (> v 1)}) 'r) E) -- [0Nl 3584 4608]
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))) from: u where: (> v 1)}) 'r) E) -- [0Nl 7168 9216]
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (+ v N)))))))))))) from: u where: (> v 1)}) 'r) E) -- [0Nl 14336 18432]
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))))) from: u where: (> v 1)}) 'r) E) -- (list (quote length) "expr eval: binary op operand lengths must match, got 2 and 3")
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (+ v N)))))))))))))) from: u where: (> v 1)}) 'r) E) -- (list (quote length) "expr eval: binary op operand lengths must match, got 2 and 3")
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))))))) from: u where: (> v 1)}) 'r) E) -- (list (quote length) "expr eval: binary op operand lengths must match, got 2 and 3")
+(try (at (update {r: (h (h (h (h (h (h (h (h (h (+ v N)))))))))) from: u where: (> v 1)}) 'r) E) -- [0Nf 3584.0 4608.0]
+(try (at (update {r: (h (h (h (h (h (h (h (h (h (h (h (h (+ v N))))))))))))) from: u where: (> v 1)}) 'r) E) -- (list (quote length) "expr eval: binary op operand lengths must match, got 2 and 3")
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (+ w N))))))))))))) from: u where: (> v 1)}) 'r) E) -- (list (quote length) "expr eval: binary op operand lengths must match, got 2 and 3")
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g N))))))))))))) from: u where: (> v 1)}) 'r) E) -- (list 'length "update: expression yields 3 values for 2 matched rows")
+(set C 0)
+(try (at (update {a: (do (set C (+ C 1)) 1) r: (g (g (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))))) from: u where: (> v 1)}) 'r) E) -- (list (quote length) "expr eval: binary op operand lengths must match, got 2 and 3")
+C -- 1

@@ -1733,6 +1733,77 @@ static test_result_t test_compile_nested_helper_group_eval_linear(void) {
 }
 
 /* ════════════════════════════════════════════════════════════════════
+ * 29a''. the same text under where: (#2729): from 12 levels over (+ v N)
+ *     the kept rows fail the length check, and the update looks for the
+ *     vectors the text reads as rows (row_globals_walk).  It met the shared
+ *     argument once per read at every level and typed the arms of each if
+ *     met there as often (each a compile and a run): about 18 million
+ *     visits and 2.8 million arms at 12 to 14 levels, 3 s.  It walks each
+ *     shared form once now, a few more visits a level.
+ * ════════════════════════════════════════════════════════════════════ */
+#ifdef DEBUG
+/* The visits of row_globals_walk and the arms it typed in the update
+ * `query` of nvG nested `levels` deep over `arg`; its code into `code`. */
+static void nested_where_walk(const char* query, const char* arg, int levels,
+                              uint64_t* visits, uint64_t* arms, const char** code) {
+    char e[512], q[1024];
+    int n = 0;
+    for (int i = 0; i < levels; i++) n += snprintf(e + n, sizeof e - (size_t)n, "(nvG ");
+    n += snprintf(e + n, sizeof e - (size_t)n, "%s", arg);
+    for (int i = 0; i < levels; i++) n += snprintf(e + n, sizeof e - (size_t)n, ")");
+    snprintf(q, sizeof q, query, e);
+    ray_row_globals_visits_for_test = ray_row_globals_arm_types_for_test = 0;
+    ray_t* r = ray_eval_str(q);
+    *visits = ray_row_globals_visits_for_test;
+    *arms = ray_row_globals_arm_types_for_test;
+    *code = r && RAY_IS_ERR(r) && ray_err_code(r) && !strcmp(ray_err_code(r), "length") ? "length" : "other";
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+}
+#endif
+static test_result_t test_compile_nested_helper_where_walk_linear(void) {
+#ifdef DEBUG
+    EVAL_OK("(set nvU (table [v w k] (list [1 2 3] [10 20 30] [0 0 1])))");
+    EVAL_OK("(set nvN [4 5 6])");
+    EVAL_OK("(set nvG (fn [x] (if (> x 1) (+ x x) x)))");
+    /* a call the inliner leaves: the walk runs at every depth */
+    EVAL_OK("(set nvQ (fn [x] (first (enlist x))))");
+    uint64_t visits[15] = {0}, arms[15] = {0};
+    const char* code;
+    /* dev c49f7dfcb: 4,438 visits and 682 arms at 5 levels, four times as
+     * many each level on, 283,990 and 43,690 at 8 (and 4,543,830 and
+     * 699,050 at 10) */
+    for (int l = 5; l <= 8; l++) {
+        nested_where_walk("(update {r: (nvQ %s) from: nvU where: (> v 1)})", "(+ v nvN)", l,
+                          &visits[l], &arms[l], &code);
+        TEST_ASSERT_STR_EQ(code, "length");
+        TEST_ASSERT_FMT(visits[l] > 0, "no visit at %d levels", l);
+        if (l == 5) continue;
+        TEST_ASSERT_FMT(visits[l] <= visits[l - 1] + 256, "%llu visits at %d levels, %llu at %d",
+                        (unsigned long long)visits[l], l, (unsigned long long)visits[l - 1], l - 1);
+        TEST_ASSERT_FMT(arms[l] <= arms[l - 1] + 64, "%llu arms typed at %d levels, %llu at %d",
+                        (unsigned long long)arms[l], l, (unsigned long long)arms[l - 1], l - 1);
+    }
+    /* the issue's query: the walk runs from 12 levels, where dev made
+     * 18,175,317 visits and typed 2,796,202 arms (3 s), the same at 13 and
+     * 14 (the inliner writes 12 levels in place) */
+    for (int l = 10; l <= 14; l++) {
+        nested_where_walk("(update {r: %s from: nvU where: (> v 1)})", "(+ v nvN)", l,
+                          &visits[l], &arms[l], &code);
+        if (l >= 12) TEST_ASSERT_STR_EQ(code, "length");
+        TEST_ASSERT_FMT(visits[l] < 4096 && arms[l] < 1024, "%llu visits, %llu arms typed at %d levels",
+                        (unsigned long long)visits[l], (unsigned long long)arms[l], l);
+        if (l >= 13)
+            TEST_ASSERT_FMT(visits[l] <= visits[l - 1] + 256 && arms[l] <= arms[l - 1] + 64,
+                            "%llu visits at %d levels, %llu at %d", (unsigned long long)visits[l], l,
+                            (unsigned long long)visits[l - 1], l - 1);
+    }
+    PASS();
+#else
+    SKIP("requires the DEBUG walk counters");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
  * 29b. the scan for a window that may bind a name (#2081) holds the guard
  *     too: it walks the body before any of it compiles, through the forms
  *     in tail position and then into each, so on a 128 KB thread the
@@ -2393,6 +2464,7 @@ const test_entry_t compile_entries[] = {
     { "compile/plan_depth_helpers", test_compile_plan_depth_helpers, compile_setup, compile_teardown },
     { "compile/nested_helper_vector_plan_linear", test_compile_nested_helper_vector_plan_linear, compile_setup, compile_teardown },
     { "compile/nested_helper_group_eval_linear", test_compile_nested_helper_group_eval_linear, compile_setup, compile_teardown },
+    { "compile/nested_helper_where_walk_linear", test_compile_nested_helper_where_walk_linear, compile_setup, compile_teardown },
     { "compile/window_scan_small_stack", test_compile_window_scan_small_stack, compile_setup, compile_teardown },
     { "compile/window_spill_alloc_fail", test_compile_window_spill_alloc_fail, compile_setup, compile_teardown },
     { "compile/rebind_other_thread", test_compile_rebind_other_thread, compile_setup, compile_teardown },
