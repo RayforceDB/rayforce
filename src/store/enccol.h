@@ -432,11 +432,11 @@ void   ray_enccol_set_synthetic(ray_t* encv);
 bool   ray_enccol_is_synthetic(ray_t* encv);
 
 /* A column's format, for .idx.info: vectors per encoding code (RAW ..
- * FSST), file bytes, generation-0 bytes, whether the plain column exists.
+ * GUID_DICT), file bytes, generation-0 bytes, whether the plain column exists.
  * Reads descriptors only (statistics are reported, never trusted to size
  * memory) and never decodes a payload. */
 typedef struct {
-    int64_t  vectors[10];
+    int64_t  vectors[RAY_ENC_N_CODES];
     uint64_t encoded_bytes;   /* file bytes (end_off) of real encoded files; a plain parted segment
                                * counts its raw bytes, a synthetic stand-in counts 0 */
     uint64_t raw_bytes;       /* materialized payload: len * width (+ the decoded STR pool, which

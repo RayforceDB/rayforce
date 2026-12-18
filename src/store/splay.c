@@ -249,21 +249,22 @@ static ray_err_t splay_validate_persisted_names(ray_t* tbl) {
     return err;
 }
 
-/* Remove regular files in `dir` that are not part of the just-written
- * table: not a dotfile (".d", ".sym", ".sym.lk"), not a current column.
- * Runs after the .d commit so a stale wider-schema file can never shadow
- * a column (the historical "error: corrupt on re-set" bug).  The symfile
- * and its lock are dotfiles (".sym"/".sym.lk"), so the leading-'.' skip
- * already protects them — and a column legitimately named "sym" is now
- * swept like any other column when it leaves the schema. */
-static void splay_sweep_stale(ray_t* tbl, const char* dir) {
+/* Each regular file in `dir` that is not part of table `tbl`: not a
+ * dotfile (".d", ".sym", ".sym.lk", ".current", ...), not a column of
+ * `tbl`, not a column's `<col>.link` sidecar (store/col.c).  `visit` gets
+ * the file's path and name and answers whether to go on.  RAY_ERR_OOM
+ * when the names cannot be indexed, RAY_ERR_IO when `dir` cannot be
+ * listed; RAY_OK otherwise. */
+static ray_err_t splay_each_unlisted(ray_t* tbl, const char* dir,
+                                     bool (*visit)(const char* path, const char* name, void* ctx),
+                                     void* ctx) {
     splay_names_t s = {0};
     if (splay_names_build(tbl, &s, false) != RAY_OK) {
-        splay_names_free(&s);   /* out of memory: the stale files stay */
-        return;
+        splay_names_free(&s);
+        return RAY_ERR_OOM;
     }
     DIR* d = opendir(dir);
-    if (!d) { splay_names_free(&s); return; }
+    if (!d) { splay_names_free(&s); return RAY_ERR_IO; }
     struct dirent* ent;
     uint64_t at;
     while ((ent = readdir(d)) != NULL) {
@@ -271,9 +272,9 @@ static void splay_sweep_stale(ray_t* tbl, const char* dir) {
         if (n[0] == '.') continue; /* ".", "..", ".d", ".sym", ".sym.lk" */
         size_t nlen = strlen(n);
         if (splay_names_probe(&s, n, nlen, &at) >= 0) continue;
-        /* `<col>.link` sidecars (store/col.c) belong to their column: keep
-         * them while the column is current; ray_col_save already removes a
-         * stale sidecar when the column itself is rewritten without a link. */
+        /* `<col>.link` sidecars belong to their column while it is listed;
+         * ray_col_save already removes a stale sidecar when the column
+         * itself is rewritten without a link. */
         if (nlen > 5 && memcmp(n + nlen - 5, ".link", 5) == 0 &&
             splay_names_probe(&s, n, nlen - 5, &at) >= 0)
             continue;
@@ -282,10 +283,57 @@ static void splay_sweep_stale(ray_t* tbl, const char* dir) {
         if (pl <= 0 || (size_t)pl >= sizeof(p)) continue;
         struct stat st;
         if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        unlink(p);
+        if (!visit(p, n, ctx)) break;
     }
     closedir(d);
     splay_names_free(&s);
+    return RAY_OK;
+}
+
+static bool splay_unlink_visit(const char* path, const char* name, void* ctx) {
+    (void)name; (void)ctx;
+    unlink(path);
+    return true;
+}
+
+/* Remove regular files in `dir` that are not part of the just-written
+ * table (splay_each_unlisted).  Runs after the .d commit so a stale
+ * wider-schema file can never shadow a column (the historical "error:
+ * corrupt on re-set" bug).  The symfile and its lock are dotfiles
+ * (".sym"/".sym.lk"), so they are kept — and a column legitimately named
+ * "sym" is now swept like any other column when it leaves the schema.
+ * Out of memory or an unreadable directory: the stale files stay. */
+static void splay_sweep_stale(ray_t* tbl, const char* dir) {
+    (void)splay_each_unlisted(tbl, dir, splay_unlink_visit, NULL);
+}
+
+typedef struct { char name[256]; bool found; } splay_unlisted_t;
+
+static bool splay_first_unlisted_visit(const char* path, const char* name, void* ctx) {
+    (void)path;
+    splay_unlisted_t* u = ctx;
+    snprintf(u->name, sizeof(u->name), "%s", name);
+    u->found = true;
+    return false;
+}
+
+/* The table `tbl` read from the published directory `cur` (the generation
+ * .current selects, or the table directory itself) lists every column file
+ * there.  No write leaves a regular file its .d does not list (a save
+ * sweeps them, a generation is written fresh), so one is a .d shortened by
+ * hand: an append would take the short .d as the table, publish a
+ * generation without that column and prune the one that holds it.  NULL,
+ * or an owned `corrupt` error naming `what` and the column; `io`/`oom` when
+ * the directory cannot be checked. */
+ray_t* ray_splay_check_unlisted(ray_t* tbl, const char* cur, const char* what) {
+    splay_unlisted_t u = { .found = false };
+    ray_err_t err = splay_each_unlisted(tbl, cur, splay_first_unlisted_visit, &u);
+    if (err != RAY_OK)
+        return ray_error(ray_err_code_str(err), "%s: cannot list its column files (%s)",
+                         what, ray_err_code_str(err));
+    if (!u.found) return NULL;
+    return ray_error("corrupt", "%s: column '%.64s' has a file but is not in .d (edited by hand?); "
+                     "an append would lose its data; nothing was written", what, u.name);
 }
 
 /* A published splayed table may contain more than one physical generation.
@@ -1087,6 +1135,51 @@ static ray_err_t splay_check_path_lens(ray_t* tbl, const char* dir, const uint8_
     return RAY_OK;
 }
 
+ray_err_t ray_splay_fresh_path_over(ray_t* tbl, const char* dir, ray_compress_t mode,
+                                    bool sym_col, int64_t* over) {
+    *over = 0;
+    if (!tbl || RAY_IS_ERR(tbl) || tbl->type != RAY_TABLE || !dir) return RAY_ERR_TYPE;
+    /* /.write.lock (ray_splay_write_begin measures it first), longer than
+     * the schema's /.d.tmp (7); a fresh directory has no generation */
+    size_t need = 12;
+    int64_t nc = ray_table_ncols(tbl);
+    for (int64_t c = 0; c < nc; c++) {
+        ray_t* na = ray_sym_str(ray_table_col_name(tbl, c));
+        if (!na) continue;
+        ray_t* slot = splay_slot(tbl, c);
+        uint8_t g = 0;
+        ray_err_t e = ray_col_resolve_gen_err(mode, slot, NULL, ray_str_ptr(na),
+                                              ray_str_len(na), &g);
+        if (e != RAY_OK) return e;
+        size_t n = splay_col_path_need(slot, ray_str_len(na), g, sym_col);
+        if (n > need) need = n;
+    }
+    size_t len = strlen(dir);
+    while (len > 1 && dir[len - 1] == '/') len--;
+    *over = (int64_t)(len + need) + splay_path_extra(dir) - SPLAY_PATH_MAX;
+    return RAY_OK;
+}
+
+int64_t ray_splay_read_path_over(ray_t* tbl, const char* dir) {
+    size_t need = 9;   /* /.current, longer than /.d */
+    int64_t nc = tbl && !RAY_IS_ERR(tbl) && tbl->type == RAY_TABLE ? ray_table_ncols(tbl) : 0;
+    for (int64_t c = 0; c < nc; c++) {
+        ray_t* na = ray_sym_str(ray_table_col_name(tbl, c));
+        if (!na) continue;
+        size_t len = ray_str_len(na);
+        ray_t* slot = splay_slot(tbl, c);
+        /* the sidecar is read only while <column path>.link and its NUL
+         * leave a byte of the 1024-byte buffer free (store/col.c), and
+         * otherwise silently not: the column would load without its link */
+        size_t n = slot && !RAY_IS_ERR(slot) && (slot->type == RAY_I32 || slot->type == RAY_I64) &&
+                   (slot->attrs & RAY_ATTR_HAS_LINK) ? len + 7 : len + 1;
+        if (n > need) need = n;
+    }
+    size_t len = dir ? strlen(dir) : 0;
+    while (len > 1 && dir[len - 1] == '/') len--;
+    return (int64_t)(len + need) + (dir ? splay_path_extra(dir) : 0) - SPLAY_PATH_MAX;
+}
+
 /* write: the held lock's state (mode, current generation; receives the
  * resolved generations), or NULL for a private directory. */
 static ray_err_t splay_write_table_cols(ray_t* tbl, ray_t* gen_src, const char* dir,
@@ -1525,6 +1618,15 @@ ray_err_t ray_splay_write_finish(ray_splay_write_t* write, ray_err_t result,
         !splay_generation_is_current(write)) {
         splay_remove_tree_best_effort(write->dir);
     }
+    /* A .generations this write made (the table had none: its first
+     * generation) and did not publish into goes again, while empty: a write
+     * refused after begin (a column's path too long, say) leaves the table's
+     * directory as it found it. */
+    if (result != RAY_OK && write->made_generations && !splay_generation_is_current(write)) {
+        char gens[1100];
+        int n = snprintf(gens, sizeof(gens), "%s/.generations", write->root);
+        if (n > 0 && (size_t)n < sizeof(gens)) (void)rmdir(gens);
+    }
     /* The lock holder clears what it produced in the table directory;
      * without the lock only the empty directories begin created go.  The
      * schema check is repeated here, under the lock: `created` was recorded
@@ -1675,8 +1777,13 @@ ray_err_t ray_splay_write_begin(const char* dir, ray_splay_write_t* write) {
     n = snprintf(path, sizeof(path), "%s/.generations", write->root);
     if (n < 0 || (size_t)n >= sizeof(path))
         return ray_splay_write_finish(write, RAY_ERR_RANGE, false);
-    err = ray_mkdir_p(path);
-    if (err != RAY_OK) return ray_splay_write_finish(write, err, false);
+    {
+        struct stat gst;
+        bool absent = stat(path, &gst) != 0 && errno == ENOENT;
+        err = ray_mkdir_p(path);
+        if (err != RAY_OK) return ray_splay_write_finish(write, err, false);
+        write->made_generations = absent;
+    }
 
     for (;;) {
         unsigned long seq = atomic_fetch_add(&splay_generation_seq, 1);
@@ -1780,6 +1887,7 @@ int64_t ray_splay_test_link_syncs(void) { return atomic_load(&g_link_syncs); }
 /* An injected failure of the directory sync that follows the .current
  * rename (test hook): the commit point has passed when it fails. */
 void ray_splay_test_fail_publish_sync(bool on) { atomic_store(&g_fail_publish_sync, on); }
+bool ray_splay_test_publish_sync_fails(void) { return atomic_load(&g_fail_publish_sync); }
 
 /* `<from>/<name>.link` copied to `<to>/<name>.link` when it exists: the
  * link a column carries is the target's, whatever the new rows' column.
@@ -1834,11 +1942,51 @@ static const char* splay_col_reason(const char* m) {
     return m;
 }
 
+/* The .d schema of the generation directory `dir`: an owned string vector,
+ * or the error the loader answers for it.  Reads only the schema file. */
+static ray_t* splay_schema_load(const char* dir, bool trace) {
+    char path[1024];
+    int path_len = snprintf(path, sizeof(path), "%s/.d", dir);
+    if (path_len < 0 || (size_t)path_len >= sizeof(path))
+        return ray_error("range", "splayed %s: .d schema path exceeds %zu-byte buffer", dir, sizeof(path));
+    ray_t* schema = ray_col_load(path);
+    if (!schema || RAY_IS_ERR(schema)) {
+        if (trace)
+            ray_esc_fprintf(stderr, "splayed.get: schema load failed path=%s err=%s\n",
+                    path, schema && RAY_IS_ERR(schema) ? ray_err_code(schema) : "io");
+        /* the directory, then the loader's own reason (#1886) */
+        char codebuf[8];
+        const char* code = schema && RAY_IS_ERR(schema) ? ray_err_code(schema) : "io";
+        snprintf(codebuf, sizeof(codebuf), "%s", code);
+        char why[256];
+        const char* sm = schema && RAY_IS_ERR(schema) ? ray_err_msg(schema) : NULL;
+        snprintf(why, sizeof why, "%s", sm ? splay_col_reason(sm) : "");
+        ray_error_free(schema);
+        char dbuf[RAY_ERR_PATH_MAX + 1];
+        return why[0]
+            ? ray_error(codebuf, "splayed %s: cannot read .d schema: %s", ray_err_path_n(dir, dbuf, 72), why)
+            : ray_error(codebuf, "splayed %s: cannot read .d schema", ray_err_path(dir, dbuf));
+    }
+
+    if (schema->type != RAY_STR) {
+        ray_release(schema);
+        return ray_error("corrupt",
+            "splayed %s: .d is not a string vector (pre-cleanup format?)", dir);
+    }
+    return schema;
+}
+
 static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
                                   bool use_mmap, bool col_syms);
 
 ray_t* ray_splay_append(ray_t* tbl, const char* dir, const char* sym_path, bool sym_given,
                         ray_index_opt_t index, bool durable) {
+    return ray_splay_append_ex(tbl, dir, sym_path, sym_given, index, durable, NULL);
+}
+
+ray_t* ray_splay_append_ex(ray_t* tbl, const char* dir, const char* sym_path, bool sym_given,
+                           ray_index_opt_t index, bool durable, bool* published) {
+    if (published) *published = false;
     if (!tbl || RAY_IS_ERR(tbl) || tbl->type != RAY_TABLE)
         return ray_error("type", ".db.splayed.append expects a table");
     int64_t nc = ray_table_ncols(tbl);
@@ -1865,6 +2013,7 @@ ray_t* ray_splay_append(ray_t* tbl, const char* dir, const char* sym_path, bool 
         /* no table published there: the rows are the table, as a save writes it */
         err = ray_splay_write_table_ctx(tbl, &write, sym_path, durable);
         err = ray_splay_write_finish(&write, err, durable);
+        if (err == RAY_OK && published) *published = true;
         if (err == RAY_ERR_LIMIT) {
             const char* why = ray_col_limit_msg();
             if (why) return ray_error("limit", "%s", why);
@@ -1887,6 +2036,15 @@ ray_t* ray_splay_append(ray_t* tbl, const char* dir, const char* sym_path, bool 
     if (dom) ray_sym_domain_release(dom);
     if (!old || RAY_IS_ERR(old))
         return splay_append_err(&write, old ? ray_err_from_obj(old) : RAY_ERR_IO, old);
+    /* Under .write.lock, before any column or symbol is written: every
+     * column file of the published directory is one `old` lists. */
+    {
+        char what[RAY_ERR_PATH_MAX + 32];
+        char dbuf[RAY_ERR_PATH_MAX + 1];
+        snprintf(what, sizeof what, "splayed append \"%s\"", ray_err_path(dir, dbuf));
+        ray_t* uerr = ray_splay_check_unlisted(old, write.cur, what);
+        if (uerr) { ray_release(old); return splay_append_err(&write, ray_err_from_obj(uerr), uerr); }
+    }
 
     ray_t* comb = NULL;
     bool sym_col = false;
@@ -1922,7 +2080,8 @@ ray_t* ray_splay_append(ray_t* tbl, const char* dir, const char* sym_path, bool 
     err = ray_splay_write_finish(&write, err, durable);
     /* The commit point is the .current rename.  A failure after it (the
      * directory sync) leaves the rows published: say so, as a retry would
-     * append them twice. */
+     * append them twice; the caller is told which side it failed on. */
+    if (published && (err == RAY_OK || splay_generation_is_current(&write))) *published = true;
     if (err != RAY_OK && splay_generation_is_current(&write))
         return ray_error(ray_err_code_str(err), ".db.splayed.append: the rows were published, "
                          "but making the publication durable failed; reopen the table "
@@ -2051,34 +2210,10 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
         ray_esc_fprintf(stderr, "splayed.get: dir=%s mmap=%d\n", dir, use_mmap ? 1 : 0);
 
     /* Load .d schema */
+    ray_t* schema = splay_schema_load(dir, trace);
+    if (!schema || RAY_IS_ERR(schema)) return schema ? schema : ray_error("io", NULL);
     char path[1024];
-    int path_len = snprintf(path, sizeof(path), "%s/.d", dir);
-    if (path_len < 0 || (size_t)path_len >= sizeof(path))
-        return ray_error("range", "splayed %s: .d schema path exceeds %zu-byte buffer", dir, sizeof(path));
-    ray_t* schema = ray_col_load(path);
-    if (!schema || RAY_IS_ERR(schema)) {
-        if (trace)
-            ray_esc_fprintf(stderr, "splayed.get: schema load failed path=%s err=%s\n",
-                    path, schema && RAY_IS_ERR(schema) ? ray_err_code(schema) : "io");
-        /* the directory, then the loader's own reason (#1886) */
-        char codebuf[8];
-        const char* code = schema && RAY_IS_ERR(schema) ? ray_err_code(schema) : "io";
-        snprintf(codebuf, sizeof(codebuf), "%s", code);
-        char why[256];
-        const char* sm = schema && RAY_IS_ERR(schema) ? ray_err_msg(schema) : NULL;
-        snprintf(why, sizeof why, "%s", sm ? splay_col_reason(sm) : "");
-        ray_error_free(schema);
-        char dbuf[RAY_ERR_PATH_MAX + 1];
-        return why[0]
-            ? ray_error(codebuf, "splayed %s: cannot read .d schema: %s", ray_err_path_n(dir, dbuf, 72), why)
-            : ray_error(codebuf, "splayed %s: cannot read .d schema", ray_err_path(dir, dbuf));
-    }
-
-    if (schema->type != RAY_STR) {
-        ray_release(schema);
-        return ray_error("corrupt",
-            "splayed %s: .d is not a string vector (pre-cleanup format?)", dir);
-    }
+    int path_len;
 
     int64_t ncols = schema->len;
 
@@ -2349,6 +2484,83 @@ bool ray_splay_has_schema(const char* dir) {
         struct stat st;
         if (stat(schema, &st) == 0) return S_ISREG(st.st_mode);
         if (splay_retry(dir, resolved, attempt, t0) != 1) return false;
+    }
+}
+
+ray_err_t ray_splay_probe_schema(const char* dir, bool* has) {
+    char resolved[1024], schema[1100];
+    *has = false;
+    int64_t t0 = ray_profile_now_ns();
+    for (int attempt = 1;; attempt++) {
+        bool active;
+        ray_err_t err = splay_current_dir(dir, resolved, sizeof(resolved), &active);
+        /* a .current longer than the system resolves (macOS counts the
+         * target of a link in the path against its limit): a path that does
+         * not fit, as one too long for the buffer is, not an I/O fault */
+        if (err == RAY_ERR_IO && errno == ENAMETOOLONG) return RAY_ERR_RANGE;
+        if (err != RAY_OK) return err;   /* an unreadable or broken .current */
+        if (!active) {
+            int n = snprintf(resolved, sizeof(resolved), "%s", dir);
+            if (n < 0 || (size_t)n >= sizeof(resolved)) return RAY_ERR_RANGE;
+        }
+        int n = snprintf(schema, sizeof(schema), "%s/.d", resolved);
+        if (n < 0 || (size_t)n >= sizeof(schema)) return RAY_ERR_RANGE;
+        struct stat st;
+        if (stat(schema, &st) == 0) {
+            if (!S_ISREG(st.st_mode)) return RAY_ERR_CORRUPT;
+            *has = true;
+            return RAY_OK;
+        }
+        int e = errno;
+        int why = splay_retry(dir, resolved, attempt, t0);
+        if (why == 1) continue;                 /* a publish replaced it: again */
+        if (why < 0) return why == -1 ? RAY_ERR_CANCEL : RAY_ERR_IO;
+        if (e == ENAMETOOLONG) return RAY_ERR_RANGE;   /* as the .current above */
+        /* a directory with neither a manifest nor a schema is not a table; a
+         * manifest naming a generation without one is a broken table */
+        if (e != ENOENT) return RAY_ERR_IO;
+        return active ? RAY_ERR_CORRUPT : RAY_OK;
+    }
+}
+
+/* Is the schema of dir's selected generation readable, as a load reads it?
+ * The .d is read (a string vector, each entry a readable, safe column name);
+ * no column is.  NULL when it is, else the owned error a load would answer.
+ * A publish that replaces the generation meanwhile is read again, as the
+ * loaders do.  With `out`, a readable schema is handed over (owned) there,
+ * so a caller compares the names it read instead of reading them again. */
+ray_t* ray_splay_check_schema(const char* dir, ray_t** out) {
+    if (out) *out = NULL;
+    char resolved[1024];
+    int64_t t0 = ray_profile_now_ns();
+    for (int attempt = 1;; attempt++) {
+        resolved[0] = '\0';
+        ray_err_t re = ray_splay_resolve_dir(dir, resolved, sizeof(resolved));
+        if (re != RAY_OK)
+            return ray_error(ray_err_code_str(re), "cannot resolve splayed generation");
+        ray_t* err = splay_schema_load(resolved, false);
+        if (err && !RAY_IS_ERR(err)) {
+            ray_t* schema = err;
+            err = NULL;
+            for (int64_t c = 0; !err && c < schema->len; c++) {
+                size_t nl = 0;
+                const char* nm = ray_str_vec_get(schema, c, &nl);
+                if (!nm)
+                    err = ray_error("corrupt", "splayed %s: unreadable .d entry %lld",
+                                    resolved, (long long)c);
+                else if (!splay_col_name_safe(nm, nl))
+                    err = ray_error("corrupt", "splayed %s: invalid column name in .d entry %lld",
+                                    resolved, (long long)c);
+            }
+            if (!err && out) { *out = schema; return NULL; }
+            ray_release(schema);
+            if (!err) return NULL;
+        }
+        if (!err) err = ray_error("io", NULL);
+        int why = splay_retry(dir, resolved, attempt, t0);
+        if (why < 0) return splay_retry_error(why, dir, err);
+        if (!why) return err;
+        ray_error_free(err);
     }
 }
 

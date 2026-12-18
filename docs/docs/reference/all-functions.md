@@ -284,6 +284,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.csv.read` | Load CSV file into table (mmap, parallel parse) |
 | `.csv.splayed` | Stream a CSV directly into a splayed on-disk table; return it loaded |
 | `.csv.write` | Write table to CSV file |
+| `.db.parted.append` | Append a table's rows to one partition of a parted table on disk |
 | `.db.parted.fill` | Backfill missing tables across a parted db's partitions |
 | `.db.parted.get` | Load partitioned table from root directory |
 | `.db.parted.tables` | List table names under a parted root (from the most recent partition) |
@@ -339,6 +340,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.parquet.read` | Read a Parquet file into a table; optional projection or options before the path |
 | `.parquet.scan` | Reusable lazy `select` source over a Parquet file; optional options before the path |
 | `.parquet.splayed` | Import a Parquet file as a splayed table; returns the row count; optional `{types: [...] strict: bool compress: bool symfile: 'column/'shared reproducible: bool}` |
+| `.parquet.write` | Write an I64/F64/STR table to an uncompressed Parquet file; returns the row count; optional `{rows: n page: n}` |
 | `.repl.disconnect` | Detach and close the active remote session |
 | `.repl.inspect` | Kind, type and length of a named global or member path, with its dict member or table column names and types, read from headers only |
 | `.sys.args` | Application arguments as a typed dict; `user` subdict holds post-`--` args |
@@ -1185,12 +1187,14 @@ Persistent columnar storage — splayed (one file per column) and partitioned ta
 | `.db.parted.get` | variadic | — | Load partitioned table from root directory | `(.db.parted.get "db" 'trades)` |
 | `.db.parted.tables` | variadic | — | List table names under a parted root (from the most recent partition) | `(.db.parted.tables "db")` |
 | `.db.parted.fill` | variadic | restricted | Backfill missing tables across a parted db's partitions | `(.db.parted.fill "db")` |
+| `.db.parted.append` | variadic | restricted | Append a table's rows to one partition of a parted table on disk; the key is the last partition's (it grows) or later (a new partition); `rows` has the physical columns, no virtual key; optional `{index: bool, durable: bool}`; a table already mounted keeps its rows until the next `.db.parted.get` | `(.db.parted.append "db" 'trades 2024.01.16 new_trades)` |
 | `.parquet.meta` | unary | restricted | Column-chunk metadata table of a Parquet file; see [`.parquet.*`](../namespaces/parquet.md) | `(.parquet.meta "t.parquet")` |
 | `.parquet.read` | variadic | restricted | Read a Parquet file into a table; optional projection or options before the path | `(.parquet.read "t.parquet")` |
 | `.parquet.scan` | variadic | restricted | Reusable lazy `select` source over a Parquet file; optional options before the path | `(select {from: (.parquet.scan "t.parquet") where: (> x 0)})` |
 | `.parquet.each` | variadic | restricted | Deliver a Parquet file to a callback in chunks; returns the number of rows delivered | `(.parquet.each "t.parquet" (fn [chunk] ...))` |
 | `.parquet.splayed` | variadic | restricted | Import a Parquet file as a splayed table; returns the row count; optional `{types: [...] strict: bool compress: bool symfile: 'column/'shared reproducible: bool}` | `(.parquet.splayed "t.parquet" "db/t")` |
 | `.parquet.parted` | variadic | restricted | Import Parquet files into a partitioned table under a root; returns the row count; optional `{types: [...] rows: n strict: bool compress: bool reproducible: bool}` | `(.parquet.parted "t.parquet" "db" 'trades)` |
+| `.parquet.write` | variadic | restricted | Write an I64/F64/STR table to an uncompressed Parquet file; returns the row count; optional `{rows: n page: n}` | `(.parquet.write t "t.parquet")` |
 
 ```lisp
 ; Save and reload a splayed table

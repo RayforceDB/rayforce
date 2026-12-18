@@ -788,6 +788,7 @@ ray_t* ray_get_splayed_fn(ray_t** args, int64_t n);
 ray_t* ray_get_parted_fn(ray_t** args, int64_t n);
 ray_t* ray_get_parted_tables_fn(ray_t** args, int64_t n);
 ray_t* ray_fill_parted_fn(ray_t** args, int64_t n);
+ray_t* ray_append_parted_fn(ray_t** args, int64_t n);
 ray_t* ray_guid_fn(ray_t* n_arg);
 
 /* Transaction-log journaling (.log.*) — the -l/-L feature.
@@ -826,6 +827,7 @@ ray_t* ray_parquet_read_fn(ray_t** args, int64_t n);
 ray_t* ray_parquet_scan_fn(ray_t** args, int64_t n);
 ray_t* ray_parquet_metadata_fn(ray_t* path);
 ray_t* ray_parquet_each_fn(ray_t** args, int64_t n);
+ray_t* ray_parquet_write_fn(ray_t** args, int64_t n);
 ray_t* ray_parquet_splayed_fn(ray_t** args, int64_t n);
 ray_t* ray_parquet_parted_fn(ray_t** args, int64_t n);
 ray_t* ray_read_csv_parted_fn(ray_t** args, int64_t n);

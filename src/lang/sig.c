@@ -623,6 +623,9 @@ static const ray_sig_entry_t own_sigs[] = {
      "List table names under a parted root (from the most recent partition)"},
     {".db.parted.fill", "(.db.parted.fill <root: str>)",
      "Backfill missing tables across a parted db's partitions"},
+    {".db.parted.append", "(.db.parted.append <root: str> <table: sym> <key: atom> <rows: table> [<options>])",
+     "Append a table's rows to one partition of a parted table on disk"},
+    /* docs: ; the key is the last partition's (it grows) or later (a new partition); `rows` has the physical columns, no virtual key; optional `{index: bool, durable: bool}`; a table already mounted keeps its rows until the next `.db.parted.get` */
     {".db.splayed.get", "(.db.splayed.get <dir: str> [<options>])",
      "Load splayed table from a directory"},
     {".db.splayed.set", "(.db.splayed.set <dir: str> <table: table> [<options>...])",
@@ -645,6 +648,8 @@ static const ray_sig_entry_t own_sigs[] = {
      "Import Parquet files into a partitioned table under a root; returns the row count; optional `{types: [...] rows: n strict: bool compress: bool reproducible: bool}`"},
     {".parquet.each", "(.parquet.each [<columns>] <path: nonempty str> <callback: fn>)",
      "Deliver a Parquet file to a callback in chunks; returns the number of rows delivered"},
+    {".parquet.write", "(.parquet.write <t: table> <path: nonempty str> [<options>])",
+     "Write an I64/F64/STR table to an uncompressed Parquet file; returns the row count; optional `{rows: n page: n}`"},
     {"let", "(let <name: sym> <value: any>)",
      "Bind value to local variable (lexical scope); at the top level it binds a global, refused for a restricted caller"},
     /* docs: . Returns the value it binds, as `set` does: sent through `.ipc.send`, that value is the reply (see [Remote assignments](../namespaces/ipc.md#remote-assignments)) */

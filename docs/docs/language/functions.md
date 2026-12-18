@@ -394,7 +394,7 @@ A non-empty functional insert returns a new logical table view and always copies
 A same-key insert through a quoted symbol appends to the active segment in place when the binding is the only holder of the table: the symbol keeps the same table, and the cost follows the rows appended, not the rows the partition already holds. It copies the active segment and rebinds the symbol instead when the table or one of its columns is held elsewhere (a snapshot bound to another name, a query still running over it), and on the first insert after `.db.parted.get`, whose active segment is still the mapped file. The copy belongs to the binding alone, so the next insert appends in place again. A later key materializes a new tail. A failed insert leaves the table with the rows it had.
 
 !!! warning "Live-tail insert is not persistence"
-    Parted `insert` changes memory only. It does not modify partition directories, column files, `.d`, or `.sym`; process exit loses an unpersisted tail. Persist the completed physical partition explicitly at rollover, then reload the parted table if it should return to a fully mmap-backed view. See [`.db.parted.get`](../namespaces/db.md#db-parted-get) for the production pattern.
+    Parted `insert` changes memory only. It does not modify partition directories, column files, `.d`, or `.sym`; process exit loses an unpersisted tail. Persist the completed physical partition explicitly at rollover, then reload the parted table if it should return to a fully mmap-backed view. [`.db.parted.append`](../namespaces/db.md#db-parted-append) writes rows to their partition on disk. See [`.db.parted.get`](../namespaces/db.md#db-parted-get) for the production pattern.
 
 `upsert` is not supported on parted tables. Materialize a flat table or use an application-level update strategy when key-based replacement is required.
 
@@ -681,6 +681,7 @@ spills exactly as it did before.
 | `.db.parted.get` | variadic | Load partitioned table from root directory | `(.db.parted.get "db" 'trades)` |
 | `.db.parted.tables` | variadic | List table names under a parted root (from the most recent partition) | `(.db.parted.tables "db")` |
 | `.db.parted.fill` | variadic | Backfill missing tables across a parted db's partitions | `(.db.parted.fill "db")` |
+| `.db.parted.append` | variadic | Append a table's rows to one partition of a parted table on disk; the key is the last partition's (it grows) or later (a new partition); `rows` has the physical columns, no virtual key; optional `{index: bool, durable: bool}`; a table already mounted keeps its rows until the next `.db.parted.get` | `(.db.parted.append "db" 'trades 2024.01.16 new_trades)` |
 
 ## EAV (Entity-Attribute-Value)
 

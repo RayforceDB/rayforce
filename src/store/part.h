@@ -25,6 +25,7 @@
 #define RAY_PART_H
 
 #include <rayforce.h>
+#include "store/splay.h"   /* ray_index_opt_t */
 
 /* Partitioned table */
 ray_t*    ray_read_parted(const char* db_root, const char* table_name);
@@ -62,6 +63,52 @@ ray_t*    ray_parted_tables(const char* db_root);
  * sorted RAY_SYM vector of the partition names that were filled (empty when
  * nothing needed fixing), or an error. */
 ray_t*    ray_parted_fill(const char* db_root);
+
+/* Append `rows` (a table of the parted table's physical columns, the
+ * virtual key left out) to partition `key` of `table_name` under `db_root`
+ * (#2797): the key equals the last partition's (it grows) or is strictly
+ * later (a new partition, staged in a dot directory and renamed in, with an
+ * empty copy of the last partition's other tables); an earlier one is a
+ * domain error.  A root without the table gets it, an empty copy in every
+ * earlier partition.  Checked before anything is written, under the root's
+ * `.parted.lock`; rows without rows write nothing.  NULL on success, else an
+ * owned error; one raised after the rows were published says so. */
+ray_t*    ray_parted_append(const char* db_root, const char* table_name, ray_t* key,
+                            ray_t* rows, ray_index_opt_t index, bool durable);
+/* test hook: on, an append that finds its root missing creates a foreign
+ * entry in it just before taking the lock (another writer's commit) */
+void      ray_parted_test_race_root(bool on);
+/* test hook: the number the next staging directory of an append takes
+ * (<root>/.parted-append-<pid>-<n>), so a test can name its length */
+unsigned long ray_parted_test_stage_seq(void);
+/* test hook: on, the listing of the last partition an append copies fails
+ * part way, as a readdir error does */
+void      ray_parted_test_fail_list(bool on);
+/* test hook: faults an append meets, a mask; 0 disarms.  ROOT_LIST: the
+ * append's listing of the root's partitions fails part way (readers' own
+ * listings are untouched).  DROP_SCAN: the scan that decides whether a failed
+ * first append's root is empty fails part way.  STAGE_SYNC: the sync of a
+ * staged new partition fails, before its rename publishes it.  SYM_STAT: the
+ * stat of the root's .sym fails with EIO.  FOLD_CASE: the append looks a
+ * table up lower-cased, as a case-insensitive filesystem finds it (its
+ * listings stay exact). */
+#define RAY_PA_FAULT_ROOT_LIST  1u
+#define RAY_PA_FAULT_DROP_SCAN  2u
+#define RAY_PA_FAULT_STAGE_SYNC 4u
+#define RAY_PA_FAULT_SYM_STAT   8u
+#define RAY_PA_FAULT_FOLD_CASE  16u
+/* NAME_LONG: the append's stat of a table's path in a partition fails with
+ * ENAMETOOLONG, as macOS fails one whose path, its links resolved (/tmp is
+ * /private/tmp), passes the 1024-byte limit although its text fits */
+#define RAY_PA_FAULT_NAME_LONG  32u
+void      ray_parted_test_fault(unsigned mask);
+/* test hook: the next `replacements` lock attempts of an append find the
+ * root's lock file removed (the root too, when empty) just after taking it,
+ * as a failed first append's cleanup does; wait_ns > 0 bounds the retries in
+ * place of the 60 s default, 0 restores it.  lock_attempts: the attempts the
+ * last append's lock made. */
+void      ray_parted_test_lock_churn(int64_t replacements, int64_t wait_ns);
+int64_t   ray_parted_test_lock_attempts(void);
 
 /* `rows` cells of `type`'s null on the heap: the sentinel ray_vec_set_null
  * writes, HAS_NULLS set; the non-nullable BOOL / U8 read 0; STR cells are

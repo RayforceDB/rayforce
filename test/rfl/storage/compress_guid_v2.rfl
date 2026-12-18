@@ -1,0 +1,100 @@
+;; @requires: posix  (fixtures built and removed through .sys.exec)
+;; A compressed (generation 2) GUID column with repeated values stores its
+;; 1024-row vectors as GUID_DICT, a table of the vector's distinct GUIDs
+;; and a code per row, and its file says header_version 2 (#2207).  Unique
+;; GUIDs stay RAW, and vectors of one value or all null stay CONST, at the
+;; size they had before.  Values and nulls read back exactly after save,
+;; append and remount, also through a short last vector.
+(.sys.exec "rm -rf /tmp/rf_guid_v2") -- 0
+(set D "/tmp/rf_guid_v2")
+
+;; Deterministic GUIDs: U distinct, K and B repeated, N the null.
+(set N (as 'GUID 0N))
+(set K (as 'GUID "0000000a-1111-2222-3333-444455556666"))
+(set B (as 'GUID "fedcba98-7654-3210-0123-456789abcdef"))
+(set U (as 'GUID (map (fn [j] (format "%-0000-0000-0000-00000000c0de" (+ 10000000 j))) (til 10300))))
+(set size (fn [p] (.fs.size (format "%/%/g" D p))))
+;; header_version of table t's column g (u16 at byte 36 of the file, in the
+;; generation .current names once the table was appended to), as exit status
+(set hv (fn [t] (.sys.exec (format "d=%; [ -f $d/.current ] && d=$d/$(cat $d/.current); exit $(od -An -tu2 -j36 -N2 $d/g)" t))))
+
+;; ---- 102 400 rows, 10 rows per id: runs of 10, and interleaved ----
+(set runs (at U (div (til 102400) 10)))
+(set inter (at U (+ (* (div (til 102400) 1000) 100) (% (til 102400) 100))))
+(count (distinct runs)) -- 10240
+(count (distinct inter)) -- 10300
+(.db.splayed.set (format "%/runs_plain/" D) (table [g] (list runs)) {compress: false})
+(.db.splayed.set (format "%/runs/" D) (table [g] (list runs)) {compress: true})
+(.db.splayed.set (format "%/inter_plain/" D) (table [g] (list inter)) {compress: false})
+(.db.splayed.set (format "%/inter/" D) (table [g] (list inter)) {compress: true})
+(set Rr (.db.splayed.get (format "%/runs/" D)))
+(set Ri (.db.splayed.get (format "%/inter/" D)))
+(at (.idx.info Rr 'g) 'enc) -- {guid_dict:100}
+(at (.idx.info Ri 'g) 'enc) -- {guid_dict:100}
+;; a column with GUID_DICT vectors is header version 2
+(hv (format "%/runs" D)) -- 2
+(hv (format "%/inter" D)) -- 2
+;; at least 3x smaller than the plain column
+(<= (* 3 (size "runs")) (size "runs_plain")) -- true
+(<= (* 3 (size "inter")) (size "inter_plain")) -- true
+(identical (get Rr 'g) runs) -- true
+(identical (get Ri 'g) inter) -- true
+(count (select {from: Rr where: (== g (at U 77))})) -- 10
+(count (select {from: Ri where: (== g (at U 10299))})) -- 4
+(count (select {from: Ri where: (in g (at U [0 1 10299]))})) -- 24
+(count (distinct (get Ri 'g))) -- 10300
+(at (get Ri 'g) [0 99 100 1000 102399]) -- (at U [0 99 0 100 10299])
+
+;; ---- what stays RAW or CONST, at its earlier size ----
+;; unique GUIDs: RAW, 16 bytes a row plus the headers, as before #2207
+(.db.splayed.set (format "%/unique/" D) (table [g] (list (guid 102400))) {compress: true})
+(at (.idx.info (.db.splayed.get (format "%/unique/" D)) 'g) 'enc) -- {raw:100}
+(size "unique") -- 1644768
+(hv (format "%/unique" D)) -- 1
+;; vectors of one value or all null: CONST, as before #2207
+(set C (concat (take K 51200) (concat (take N 2048) (take K 49152))))
+(.db.splayed.set (format "%/const/" D) (table [g] (list C)) {compress: true})
+(set Rc (.db.splayed.get (format "%/const/" D)))
+(at (.idx.info Rc 'g) 'enc) -- {const:100}
+(size "const") -- 7968
+(hv (format "%/const" D)) -- 1
+(identical (get Rc 'g) C) -- true
+
+;; ---- save, append, remount: GUID_DICT vectors mixing values and nulls ----
+;; Saved: 1500 distinct rows with every 7th null, RAW only.
+(set mixed (fn [lo n] (map (fn [j] (if (== 0 (% j 7)) N (at U j))) (+ lo (til n)))))
+(set g1 (as 'GUID (mixed 0 1500)))
+;; Appended: rows 1500..5099 of ids repeated in runs of 9 with every 4th row
+;; null, then a 100-row tail of K, B and nulls interleaved (vector 4, short).
+(set reps (as 'GUID (map (fn [j] (if (== 0 (% j 4)) N (at U (+ 5000 (div j 9))))) (til 3600))))
+(set tail (as 'GUID (map (fn [j] (at (concat K (concat B N)) (% j 3))) (til 100))))
+(set g2 (concat reps tail))
+(count g2) -- 3700
+(set A (format "%/app/t" D))
+(.db.splayed.set A (table [i g] (list (til 1500) g1)) {compress: true})
+(at (.idx.info (.db.splayed.get A) 'g) 'enc) -- {raw:2}
+(hv A) -- 1
+(.db.splayed.append A (table [i g] (list (+ 1500 (til 3700)) g2))) -- (table [i g] (list (+ 1500 (til 3700)) g2))
+(set R (.db.splayed.get A))
+;; the append's first GUID_DICT vector makes the column version 2
+(hv A) -- 2
+(set want (concat g1 g2))
+(count R) -- 5200
+;; vector 0 stays RAW; vectors 2..5 (the appended repeats and the tail) are GUID_DICT
+(at (at (.idx.info R 'g) 'enc) 'raw) -- 1
+(>= (at (at (.idx.info R 'g) 'enc) 'guid_dict) 4) -- true
+(identical (get R 'g) want) -- true
+(where (nil? (get R 'g))) -- (where (nil? want))
+(at (get R 'g) [5100 5101 5102 5199]) -- (concat K (concat B (concat N K)))
+(count (select {from: R where: (== g K)})) -- 34
+(count (select {from: R where: (== g B)})) -- 33
+(count (select {from: R where: (nil? g)})) -- (count (where (nil? want)))
+(count (select {from: R where: (== g (at U 5001))})) -- (count (where (== want (at U 5001))))
+
+;; Released and remounted again: the same values.
+(set R 0)
+(set R (.db.splayed.get A))
+(identical (get R 'g) want) -- true
+(where (nil? (get R 'g))) -- (where (nil? want))
+
+(.sys.exec "rm -rf /tmp/rf_guid_v2") -- 0

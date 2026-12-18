@@ -1,11 +1,12 @@
-# `.parquet.*` — Parquet input and native conversion
+# `.parquet.*` — Parquet input, output and native conversion
 
-Read or query a local Parquet file, process it in batches, or convert it to
-Rayforce's native splayed or partitioned layout. The reader and the Snappy and LZ4
-decoders are implemented in C without third-party library dependencies.
+Read or query a local Parquet file, process it in batches, convert it to
+Rayforce's native splayed or partitioned layout, or write a table out as a
+flat Parquet file. The reader, the writer and the Snappy and LZ4 decoders are
+implemented in C without third-party library dependencies.
 
 !!! note "Restricted under `-U`"
-    All six functions are restricted for IPC peers under a `-U` server and
+    All seven functions are restricted for IPC peers under a `-U` server and
     return an `access` error. Querying a previously created lazy descriptor is
     also restricted. Local scripts and the REPL are unaffected.
 
@@ -19,6 +20,7 @@ decoders are implemented in C without third-party library dependencies.
 | [`.parquet.each`](#parquet-each) | optional projection/options, `path`, callback | Number of rows delivered |
 | [`.parquet.splayed`](#parquet-splayed) | optional types/options, `path`, destination | Imported row count |
 | [`.parquet.parted`](#parquet-parted) | optional types/options, `path`, root, table name | Imported row count |
+| [`.parquet.write`](#parquet-write) | table, `path`, optional options | Written row count |
 
 Paths are nonempty strings. Type overrides are positional SYM vectors covering
 the entire source schema. Supported formats, type conversions, strict fidelity
@@ -253,3 +255,64 @@ speed. Any other value is a `domain` error.
 (.parquet.parted {types: [I64 SYM SYM] reproducible: true} "events.parquet" "/tmp/events-db" 'events)
 (.parquet.splayed {types: [I64 SYM SYM] reproducible: true} "events.parquet" "/tmp/events")
 ```
+
+## `.parquet.write` { #parquet-write }
+
+Write a table to a flat Parquet file and return the number of rows written.
+The optional third argument is `{rows: n page: n}`: at most `rows` rows per
+row group (default 1,048,576, any positive count) and at most `page` rows per
+data page (default 65,536, 1 through 1,048,576; a page of byte arrays also
+ends after about 1 MiB of values).
+
+```lisp
+(set t (table [id price name] (list [1 2 0Nl] [9.5 0Nf 3.25] ["a" "" "¢€"])))
+(.parquet.write t "t.parquet")                       ;; 3
+(.parquet.write t "t.parquet" {rows: 100000 page: 8192})
+(.parquet.read "t.parquet")                          ;; the same table
+```
+
+Types. `I64` columns are written as `INT64`, `F64` as `DOUBLE` and `STR` as
+`BYTE_ARRAY`. A `STR` column carries the `STRING` logical type (and the `UTF8`
+converted type) only when every cell is valid UTF-8, as the reader's `strict`
+check defines it; a column holding any other bytes is written unlabelled, so
+other readers see binary, and its bytes are kept. A column with no non-null
+cell is labelled. Any other column type (`SYM`, `B8`, `U8`, `I16`, `I32`,
+`F32`, temporal types, `GUID`, lists) is refused with a `type` error naming the
+column, before anything is written: nothing is cast. Convert such a column
+first, for example `SYM` to `STR` with `(as 'STR x)`.
+A partitioned table is refused at its virtual partition column; select its
+rows into a table first.
+
+Nulls. Every column is `OPTIONAL`, whether or not it holds a null, and a null
+is written as a definition level with no value. What is null follows the
+engine's null semantics, tested on each value: `0Nl` (`INT64_MIN`), every
+`F64` NaN (and an infinity, which Rayforce reads as null) and the empty
+string. So the write is lossy for those values by design: a NaN, or an empty
+string, reads back as null in every Parquet reader.
+
+File shape. One schema level (no nesting or repetition levels), codec
+`UNCOMPRESSED`, `DATA_PAGE` (V1) pages only, `PLAIN` values and RLE /
+bit-packed definition levels, no dictionary page. The footer holds what a
+reader needs (names, types, repetition, row counts, chunk offsets, sizes,
+codec and encodings) and nothing else: no statistics, page or column indexes,
+Bloom filters or key-value metadata. A table of zero rows is written with its
+columns and no row group.
+
+Snapshot and failure. The table is the value passed in, read column by column
+a page at a time; an encoded column is decoded once, whole, when it is
+resolved, so its memory is the column's, not one page. The file is written to
+a temp file of the call's own beside `path`, `<path>.<pid>.<n>.tmp`, created
+only if no file of that name exists, so an existing file (a `<path>.tmp` of
+yours, or another writer's temp file) is never opened, overwritten or removed,
+and two writers of one `path` do not mix their bytes: the last rename wins
+with one complete file. The temp file is synced, renamed over `path`, and the
+directory is synced so the rename survives a crash. A refused column, an I/O
+error or a failed allocation before the rename leaves an existing `path` byte
+for byte and removes the call's temp file. A failed directory sync is reported
+as an `io` error, although the new file is then already in place. Duplicate or
+empty column names are refused. A `STR` cell longer than 4 GiB (Parquet's
+`BYTE_ARRAY` length is 32 bits) is refused with a `limit` error.
+
+The independent DuckDB and arrow-rs checks of the written files are an
+opt-in script, `scripts/parquet-writer-interop.py`; it is not part of the
+default build or CI.
