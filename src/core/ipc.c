@@ -1728,7 +1728,9 @@ static void ipc_request_enter(ipc_req_ctx_t* c, int fd, int seq, int kind)
     c->outer  = g_req_ctx;
     g_req_ctx = c;
     c->prev_taken = atomic_load(&g_ipc_oob_taken);
-    ray_cancel_request_begin(&c->csave);
+    /* A sync request's client is watched: one that hangs up cancels it
+     * (ray_ipc_request_peer_gone, from its checkpoints). */
+    ray_cancel_request_begin(&c->csave, kind == RAY_IPC_MSG_SYNC);
     c->prev_kind = g_ipc_active_kind;
     g_ipc_active_kind = kind;
     ipc_oob_cancel_unblock();

@@ -26,6 +26,8 @@
 #include "core/runtime.h"
 #include "core/platform.h"   /* ray_stack_short: the depth guard */
 #include "core/timer.h"      /* ray_time_now_ns: the --query-time deadline */
+#include "core/ipc.h"        /* ray_ipc_request_peer_gone: a sync client hanging up */
+#include <errno.h>
 #include "lang/internal.h"
 #include "app/repl.h"
 #include "lang/env.h"
@@ -188,12 +190,22 @@ static void affine_sum_cache_clear(void) {
  * has passed.  Both are for the thread evaluating that request and the
  * pool workers running its dispatch.  With no limit set neither bit is
  * ever set, so a checkpoint reads no clock; with one, the checkpoints take
- * the slow path, which reads the monotonic clock (see query_time_due). */
+ * the slow path, which reads the monotonic clock (see query_time_due).
+ *
+ * And PEER while a SYNC request runs: its client may hang up, and then
+ * nobody is left to read the answer.  The request's own thread looks at
+ * the socket now and then from its checkpoints (see peer_gone_due) and
+ * raises the request cancel when the client is gone; the pool workers
+ * running its dispatch see that cancel as any other. */
 #define CANCEL_PROCESS 1u
 #define CANCEL_REQUEST 2u
 #define CANCEL_ARMED   4u
 #define CANCEL_LIMIT   8u
+#define CANCEL_PEER    16u
 #define CANCEL_DEADLINE (CANCEL_ARMED | CANCEL_LIMIT)
+/* Bits that are no cancel by themselves: they only make the checkpoints
+ * look at a clock. */
+#define CANCEL_WATCH   (CANCEL_ARMED | CANCEL_PEER)
 static _Atomic unsigned g_eval_interrupted = 0;
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2,
                "the interrupt flag is set from signal handlers: it must be lock-free");
@@ -273,6 +285,35 @@ static bool query_time_due(unsigned w, bool sparse) {
     return true;
 }
 
+/* ── The client of a sync request hanging up ──
+ * The look at its socket is a poll(2), about a microsecond: the request's
+ * thread makes it at most once every PEER_POLL_NS, at a checkpoint that
+ * finds the monotonic clock past t_peer_next_ns (interpreter checkpoints
+ * read the clock at every QT_SPARSE-th visit only, as for the deadline).
+ * Only that thread looks: the connection is its own, and it is also worker
+ * 0 of every dispatch it makes, so it keeps looking while the pool runs.
+ * The first checkpoint of a request looks at once: a client that gave up
+ * while its request waited in line is found before any work is done. */
+#define PEER_POLL_NS (10 * 1000 * 1000)
+static _Thread_local int64_t  t_peer_next_ns;
+static _Thread_local uint32_t t_peer_skip;
+
+static bool peer_gone_due(unsigned w, bool sparse) {
+    if (!(w & CANCEL_PEER) ||
+        atomic_load_explicit(&g_cancel_req_thread, memory_order_acquire) != CANCEL_SELF())
+        return false;
+    if (sparse && (t_peer_skip++ % QT_SPARSE) != 0) return false;
+    int64_t now = ray_time_now_ns();
+    if (now < t_peer_next_ns) return false;
+    t_peer_next_ns = now + PEER_POLL_NS;
+    int saved_errno = errno;   /* a checkpoint may sit between a failed call and its errno read */
+    bool gone = ray_ipc_request_peer_gone();
+    errno = saved_errno;
+    if (!gone) return false;
+    ray_cancel_request();
+    return true;
+}
+
 /* Whether the cancels pending in `w` are addressed to the calling thread.
  * `sparse`: an interpreter checkpoint, which reads the clock less often. */
 static bool cancel_applies_at(unsigned w, bool sparse) {
@@ -281,18 +322,20 @@ static bool cancel_applies_at(unsigned w, bool sparse) {
     if ((w & CANCEL_PROCESS) &&
         !(req && atomic_load_explicit(&g_cancel_waiters, memory_order_acquire) > 0))
         return true;
-    return query_time_due(w, sparse);
+    return query_time_due(w, sparse) || peer_gone_due(w, sparse);
 }
 static bool cancel_applies(unsigned w) { return cancel_applies_at(w, false); }
 
-/* The checkpoint's slow path, taken only while some cancel is pending or a
- * deadline is armed. */
+/* The checkpoint's slow path, taken only while some cancel is pending, a
+ * deadline is armed or a sync request's client is watched. */
 __attribute__((noinline, cold)) static bool cancel_applies_now(void) {
     unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
-    /* An armed deadline and nothing else, the case of every checkpoint of a
-     * limited request: only every QT_SPARSE-th visit looks further. */
-    if (w == CANCEL_ARMED && (t_qt_skip++ % QT_SPARSE) != 0) return false;
-    return cancel_applies_at(w, w != CANCEL_ARMED);
+    /* An armed deadline or a watched client and nothing else, the case of
+     * every checkpoint of a sync request: only every QT_SPARSE-th visit
+     * looks further. */
+    bool watch_only = !(w & ~CANCEL_WATCH);
+    if (watch_only && (t_qt_skip++ % QT_SPARSE) != 0) return false;
+    return cancel_applies_at(w, !watch_only);
 }
 
 /* The hot-path read: a plain load on every target, ordering nothing; a
@@ -377,22 +420,32 @@ bool ray_request_cancelled(void) {
  * starts clear (a stale one would fail it spuriously), and so does the
  * pool's flag.  The process cancel is cleared too, as before, but only
  * while no sync send waits: a waiting client's Ctrl-C is not this
- * request's to erase.  *save keeps the cancel of an outer request this one
- * runs nested in. */
-void ray_cancel_request_begin(ray_cancel_save_t* save) {
+ * request's to erase.  watch_peer: its client is watched (a sync
+ * request), and a hang-up cancels it.  *save keeps the cancel of an outer
+ * request this one runs nested in, and whether its client was watched. */
+void ray_cancel_request_begin(ray_cancel_save_t* save, bool watch_peer) {
     save->thread = atomic_load_explicit(&g_cancel_req_thread, memory_order_acquire);
-    unsigned old = atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_REQUEST,
+    unsigned old = atomic_fetch_and_explicit(&g_eval_interrupted, ~(CANCEL_REQUEST | CANCEL_PEER),
                                              memory_order_acq_rel);
     save->cancelled = (old & CANCEL_REQUEST) != 0;
+    save->peer = (old & CANCEL_PEER) != 0;
     atomic_store_explicit(&g_cancel_req_thread, CANCEL_SELF(), memory_order_release);
     if (atomic_load_explicit(&g_cancel_waiters, memory_order_acquire) == 0)
         atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_PROCESS, memory_order_acq_rel);
     ray_cancel_reset();
+    t_peer_next_ns = 0;
+    if (watch_peer)
+        atomic_fetch_or_explicit(&g_eval_interrupted, CANCEL_PEER, memory_order_release);
 }
 /* The request has returned: its cancel ends with it, and an outer
  * request's comes back.  A pool flag the request cancel set is reset unless
  * a process cancel is pending, which may want it. */
 void ray_cancel_request_end(const ray_cancel_save_t* save) {
+    if (save->peer)
+        atomic_fetch_or_explicit(&g_eval_interrupted, CANCEL_PEER, memory_order_release);
+    else
+        atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_PEER, memory_order_release);
+    t_peer_next_ns = 0;   /* the outer request's first checkpoint back looks */
     unsigned old;
     if (save->cancelled)
         old = atomic_fetch_or_explicit(&g_eval_interrupted, CANCEL_REQUEST, memory_order_acq_rel);
@@ -421,7 +474,7 @@ void ray_cancel_dispatch(bool open) {
     unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
     if (!w) return;
     if (cancel_applies(w)) ray_cancel();
-    else if (w & ~CANCEL_ARMED) ray_cancel_reset();   /* an armed deadline alone is no cancel */
+    else if (w & ~CANCEL_WATCH) ray_cancel_reset();   /* an armed deadline or a watched client alone is no cancel */
 }
 
 /* ── --query-time (#2505) ── */
@@ -512,7 +565,7 @@ void ray_cancel_state_reset_for_test(void) {
     atomic_store_explicit(&g_cancel_dispatcher, NULL, memory_order_release);
     atomic_store_explicit(&g_cancel_waiters, 0, memory_order_release);
     atomic_store_explicit(&g_qt_thread, NULL, memory_order_release);
-    atomic_fetch_and_explicit(&g_eval_interrupted, ~(CANCEL_REQUEST | CANCEL_DEADLINE),
+    atomic_fetch_and_explicit(&g_eval_interrupted, ~(CANCEL_REQUEST | CANCEL_DEADLINE | CANCEL_PEER),
                               memory_order_acq_rel);
 }
 

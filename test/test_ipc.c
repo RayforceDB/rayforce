@@ -76,6 +76,7 @@
 #include "core/ipc.h"
 #include "core/sock.h"
 #include "core/platform.h"
+#include "core/pool.h"
 #include "core/runtime.h"
 #include "core/poll.h"
 #include "core/timer.h"
@@ -6864,6 +6865,180 @@ static test_result_t test_ipc_cancel_scoped_client_ctrl_c(void) {
 #endif
 }
 
+/* ---- a sync client that hangs up cancels its request -------------------
+ * Clients waiting in line on one server give up by being killed: no
+ * Ctrl-C, no cancel byte, the socket just closes.  The server must stop
+ * the abandoned query at its next checkpoint, as a cancel does, and serve
+ * the next client instead of running on for nobody.  Each long query is
+ * bounded by an absolute deadline on the clock .time.mono reads (the
+ * server runs in this process, so it is the same clock): a hang-up missed
+ * fails the test after the bound instead of hanging it.  The test syncs on
+ * state, the query's own marker file and, for the pool, the dispatch in
+ * flight (ray_parallel_flag: nothing else in this process dispatches
+ * meanwhile).  pmap takes its lambda as pure (ray_pmap_test_pure), so it
+ * runs over the workers whatever the proof says of the clock reads.
+ *   - LOOP: a sync interpreter loop, its client hangs up: the next client
+ *     is answered long before the bound;
+ *   - POOL: a sync pmap, its client hangs up while the workers run it: the
+ *     next client's own pmap is answered whole, so the pool is idle again;
+ *   - ASYNC: an async message whose sender hangs up runs to its end: there
+ *     is no reply to wait for, nothing to cancel;
+ *   - STAYS: a sync client that stays gets its loop and pmap answered. */
+#if !defined(RAY_OS_WINDOWS)
+enum { HANGUP_LOOP, HANGUP_POOL, HANGUP_ASYNC, HANGUP_STAYS };
+
+static bool hangup_pure(ray_t* fn) { (void)fn; return true; }
+
+/* `q` sent on `s`, sync or async. */
+static bool hangup_send(ray_sock_t s, const char* q, bool sync) {
+    ray_t* m = ray_str(q, strlen(q));
+    bool ok;
+    if (sync) {
+        size_t len = 0;
+        uint8_t* f = wire_frame(m, &len);
+        ok = f && ray_sock_send(s, f, len) == (int64_t)len;
+        free(f);
+    } else {
+        ok = wire_send(s, RAY_IPC_MSG_ASYNC, m) == 0;
+    }
+    ray_release(m);
+    return ok;
+}
+
+/* A pmap whose 400 calls take 2 ms each: 79800. */
+#define HANGUP_PMAP_SHORT \
+    "(sum (pmap (fn [x] (let e (+ (.time.mono) 2)) (while (< (.time.mono) e) 0) x) (til 400)))"
+
+static test_result_t hangup_run(int mode) {
+    if (mode == HANGUP_POOL || mode == HANGUP_STAYS) {
+        ray_pool_t* pool = ray_pool_get();
+        if (!pool || ray_pool_total_workers(pool) < 2) SKIP("needs pool workers");
+    }
+    ray_poll_t* poll; ray_vm_t* vm; uint16_t port; ray_thread_t tid;
+    test_result_t sr = wire_start_server(&poll, &port, &vm, &tid);
+    if (sr.status != TEST_PASS) return sr;
+    ray_pmap_test_pure(hangup_pure);
+    char run[1024], q[2048];
+    TEST_PATHF(run, "%s", ray_test_tmp("ipc_hangup_running"));
+    unlink(run);
+    ray_sock_t a = wire_connect(port), b = wire_connect(port);
+    bool up = a != RAY_INVALID_SOCK && b != RAY_INVALID_SOCK;
+    char code[64] = "none";
+    int64_t val = -1;
+    /* the async message's mark, cleared first: it is set when it ran whole */
+    if (up && mode == HANGUP_ASYNC)
+        up = hangup_send(b, "(set hangupasync 0)", true) &&
+             strcmp(wire_reply_code(b, 10000, code, sizeof code, &val), "value") == 0;
+    long long bound = (long long)ray_time_now_ms() +
+                      (mode == HANGUP_ASYNC || mode == HANGUP_STAYS ? 1500 : 30000);
+    switch (mode) {
+    case HANGUP_LOOP:
+        snprintf(q, sizeof q, "(do (write \"%s\" \"1\") (while (< (.time.mono) %lld) 0) 7)", run, bound);
+        break;
+    case HANGUP_POOL:
+        /* 20 ms a call until the bound: the probe takes the first few on
+         * this thread, the workers the rest.  The input is made before the
+         * marker, so the first dispatch after it is pmap's. */
+        snprintf(q, sizeof q,
+                 "(do (set hangupv (til 100000)) (write \"%s\" \"1\")"
+                 " (sum (pmap (fn [x] (let e (min %lld (+ (.time.mono) 20)))"
+                 " (while (< (.time.mono) e) 0) x) hangupv)))", run, bound);
+        break;
+    case HANGUP_ASYNC:
+        snprintf(q, sizeof q,
+                 "(do (write \"%s\" \"1\") (while (< (.time.mono) %lld) 0) (set hangupasync 1))", run, bound);
+        break;
+    default:
+        snprintf(q, sizeof q,
+                 "(do (write \"%s\" \"1\") (while (< (.time.mono) %lld) 0) " HANGUP_PMAP_SHORT ")", run, bound);
+        break;
+    }
+    if (up) up = hangup_send(a, q, mode != HANGUP_ASYNC) && wait_file(run, 10000);
+    bool dispatched = false;
+    if (up && mode == HANGUP_POOL) {
+        for (int i = 0; i < 2000 && !dispatched; i++) {
+            dispatched = atomic_load_explicit(&ray_parallel_flag, memory_order_acquire) != 0;
+            if (!dispatched) sleep_ms(5);
+        }
+        up = dispatched;
+    }
+    int64_t t0 = ray_time_now_ms();
+    snprintf(code, sizeof code, "none");
+    val = -1;
+    if (up && mode == HANGUP_STAYS) {
+        wire_reply_code(a, 20000, code, sizeof code, &val);
+    } else if (up) {
+        ray_sock_close(a);
+        a = RAY_INVALID_SOCK;
+        const char* next = mode == HANGUP_ASYNC ? "hangupasync"
+                         : mode == HANGUP_POOL  ? HANGUP_PMAP_SHORT : "(+ 1 2)";
+        if (hangup_send(b, next, true)) wire_reply_code(b, 20000, code, sizeof code, &val);
+    }
+    int64_t took = ray_time_now_ms() - t0;
+    if (a != RAY_INVALID_SOCK) ray_sock_close(a);
+    if (b != RAY_INVALID_SOCK) ray_sock_close(b);
+    wire_stop_server(poll, port, vm, tid);
+    ray_pmap_test_pure(NULL);
+    unlink(run);
+    TEST_ASSERT(up, mode == HANGUP_POOL ? "the server ran the request's dispatch"
+                                        : "the server started the request");
+    switch (mode) {
+    case HANGUP_LOOP:
+        TEST_ASSERT_FMT(strcmp(code, "value") == 0 && val == 3 && took < 10000,
+                        "the next client is answered once the first hangs up: got %s %lld after %lld ms",
+                        code, (long long)val, (long long)took);
+        break;
+    case HANGUP_POOL:
+        TEST_ASSERT_FMT(strcmp(code, "value") == 0 && val == 79800 && took < 10000,
+                        "the next client's pmap is answered whole once the first hangs up mid-dispatch:"
+                        " got %s %lld after %lld ms", code, (long long)val, (long long)took);
+        break;
+    case HANGUP_ASYNC:
+        TEST_ASSERT_FMT(strcmp(code, "value") == 0 && val == 1,
+                        "an async message runs to its end when its sender hangs up: got %s %lld",
+                        code, (long long)val);
+        break;
+    default:
+        TEST_ASSERT_FMT(strcmp(code, "value") == 0 && val == 79800,
+                        "a client that stays gets its answer: got %s %lld", code, (long long)val);
+        break;
+    }
+    PASS();
+}
+#endif
+
+static test_result_t test_ipc_hangup_cancels_loop(void) {
+#if !defined(RAY_OS_WINDOWS)
+    return hangup_run(HANGUP_LOOP);
+#else
+    SKIP("the wire helpers are POSIX-only");
+#endif
+}
+
+static test_result_t test_ipc_hangup_cancels_pool(void) {
+#if !defined(RAY_OS_WINDOWS)
+    return hangup_run(HANGUP_POOL);
+#else
+    SKIP("the wire helpers are POSIX-only");
+#endif
+}
+
+static test_result_t test_ipc_hangup_async_runs(void) {
+#if !defined(RAY_OS_WINDOWS)
+    return hangup_run(HANGUP_ASYNC);
+#else
+    SKIP("the wire helpers are POSIX-only");
+#endif
+}
+
+static test_result_t test_ipc_hangup_client_stays(void) {
+#if !defined(RAY_OS_WINDOWS)
+    return hangup_run(HANGUP_STAYS);
+#else
+    SKIP("the wire helpers are POSIX-only");
+#endif
+}
+
 /* ---- the SIGURG handler leaves errno as it found it ----------------------
  * The handler runs on whatever thread SIGURG lands on, between two of its
  * instructions.  Its recv(MSG_OOB) fails whenever there is no urgent byte
@@ -8872,6 +9047,10 @@ const test_entry_t ipc_entries[] = {
     { "ipc/time_sleep_cancel",          test_ipc_time_sleep_cancel,              ipc_setup, ipc_teardown },
     { "ipc/time_sleep_cancel_urg_blocked", test_ipc_time_sleep_cancel_urg_blocked, ipc_setup, ipc_teardown },
     { "ipc/cancel_scoped_server_request", test_ipc_cancel_scoped_server_request, ipc_setup, ipc_teardown },
+    { "ipc/hangup/cancels_loop",          test_ipc_hangup_cancels_loop,            ipc_setup, ipc_teardown },
+    { "ipc/hangup/cancels_pool",          test_ipc_hangup_cancels_pool,            ipc_setup, ipc_teardown },
+    { "ipc/hangup/async_runs",            test_ipc_hangup_async_runs,              ipc_setup, ipc_teardown },
+    { "ipc/hangup/client_stays",          test_ipc_hangup_client_stays,            ipc_setup, ipc_teardown },
     { "ipc/cancel_scoped_client_ctrl_c",  test_ipc_cancel_scoped_client_ctrl_c,  ipc_setup, ipc_teardown },
     { "ipc/sigurg_keeps_errno",         test_ipc_sigurg_keeps_errno,             ipc_setup, ipc_teardown },
     { "ipc/cancel_outer_byte_at_nested_start", test_ipc_cancel_outer_byte_at_nested_start, ipc_setup, ipc_teardown },
