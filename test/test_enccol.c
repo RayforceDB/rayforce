@@ -2391,6 +2391,47 @@ static test_result_t test_cache_trim_at_boundary(void) {
     PASS();
 }
 
+/* A SYM column a key reads the strings of (ray_enccol_note_text_key):
+ * its decode counts half its bytes, in the trim and in the keep decision,
+ * so a budget it is past but within twice keeps it from then on. */
+static test_result_t test_cache_trim_text_key(void) {
+    const int64_t n = 70000;
+    ray_t* v = ray_sym_vec_new(RAY_SYM_W16, n);
+    v->len = n;
+    for (int64_t i = 0; i < n; i++) ray_write_sym(ray_data(v), i, 1 + (i * 7919) % 4, RAY_SYM, v->attrs);
+    const char* p = ray_test_tmp(ENCCOL_TMP "/tk");
+    TEST_ASSERT_TRUE(ray_col_save_gen(v, p, 2) == RAY_OK);
+    ray_t* c = ray_col_mmap_splayed_dom(p, ray_sym_runtime_domain());
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->type == RAY_ENCCOL && ray_enccol_of(c)->type == RAY_SYM);
+    trim_with(1);
+    ray_t* m = ray_enccol_materialize(c);
+    TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m) && m->len == n);
+    TEST_ASSERT_TRUE(memcmp(ray_data(m), ray_data(v), (size_t)n * 2) == 0);
+    int64_t one = ray_enccol_cache_bytes();
+    TEST_ASSERT_TRUE(one >= n * 2);
+    /* the keep decision (its decode's n * 2 bytes) under a budget it is
+     * past but within twice; the trim (the decode's block) under one */
+    ray_enccol_test_kept_limit(n * 2 * 3 / 4);
+    TEST_ASSERT_FALSE(ray_enccol_decode_kept(c));
+    TEST_ASSERT_TRUE(ray_enccol_decode_fits_twice(c));
+    int64_t wm = 8 * (one * 3 / 4);                 /* an eighth kept */
+    trim_with(wm);
+    TEST_ASSERT_NULL(ray_enccol_decoded_peek(c));   /* dropped as before */
+    ray_enccol_note_text_key(c);
+    TEST_ASSERT_TRUE(ray_enccol_decode_kept(c));
+    ray_enccol_test_kept_limit(0);
+    ray_t* m2 = ray_enccol_materialize(c);
+    TEST_ASSERT_TRUE(m2 && !RAY_IS_ERR(m2) && memcmp(ray_data(m2), ray_data(v), (size_t)n * 2) == 0);
+    trim_with(wm);
+    TEST_ASSERT_EQ_PTR(ray_enccol_decoded_peek(c), m2);   /* kept: half its bytes count */
+    TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), one);      /* reported whole */
+    trim_with(4 * (one * 3 / 4));                   /* past twice: dropped */
+    TEST_ASSERT_NULL(ray_enccol_decoded_peek(c));
+    ray_release(c);
+    ray_release(v);
+    PASS();
+}
+
 /* A STR decode is kept with its pool: the cache counts both, the keep
  * decision takes both, and a budget that holds the slots alone drops it. */
 static test_result_t cache_trim_str_pool_body(ray_t* v, ray_t* c, int64_t n) {
@@ -2763,6 +2804,7 @@ const test_entry_t enccol_entries[] = {
     { "enccol/gather_span_bounded_read_window", test_gather_span_bounded_read_window, enccol_setup, enccol_teardown },
     { "enccol/gather_head_cap", test_gather_head_cap, enccol_setup, enccol_teardown },
     { "enccol/cache_trim_at_boundary", test_cache_trim_at_boundary, enccol_setup, enccol_teardown },
+    { "enccol/cache_trim_text_key", test_cache_trim_text_key, enccol_setup, enccol_teardown },
     { "enccol/cache_trim_str_pool",   test_cache_trim_str_pool,   enccol_setup, enccol_teardown },
     { "enccol/cache_trim_parted",     test_cache_trim_parted,     enccol_setup, enccol_teardown },
     { "enccol/point_raw",           test_point_raw,           enccol_setup, enccol_teardown },

@@ -144,6 +144,19 @@ static int64_t dec_total_locked(void) {
     return total;
 }
 
+/* What a decode counts against the kept budget: half its bytes for a
+ * column a key reads the strings of (ray_enccol_note_text_key). */
+static int64_t dec_weight(const ray_enccol_t* e) {
+    int64_t b = dec_bytes(e);
+    return atomic_load_explicit(&e->text_key, memory_order_relaxed) ? b / 2 : b;
+}
+
+static int64_t dec_weight_total_locked(void) {
+    int64_t total = 0;
+    for (ray_enccol_t* e = g_dec_head; e; e = e->dec_next) total += dec_weight(e);
+    return total;
+}
+
 int64_t ray_enccol_cache_bytes(void) {
     dec_lock();
     int64_t total = dec_total_locked();
@@ -167,12 +180,12 @@ void ray_enccol_cache_trim(void) {
     if (atomic_load_explicit(&ray_parallel_flag, memory_order_acquire) != 0) return;
     int64_t cap = wm / ENC_DEC_KEEP_DIV;
     dec_lock();
-    int64_t total = dec_total_locked();
+    int64_t total = dec_weight_total_locked();
     while (total > cap) {
         ray_enccol_t* v = NULL;
         uint64_t vu = 0; int64_t vb = 0;
         for (ray_enccol_t* e = g_dec_head; e; e = e->dec_next) {
-            int64_t  b = dec_bytes(e);
+            int64_t  b = dec_weight(e);
             if (b == 0) continue;
             uint64_t u = atomic_load_explicit(&e->dec_used, memory_order_relaxed);
             if (!v || u < vu || (u == vu && b > vb)) { v = e; vu = u; vb = b; }
@@ -192,7 +205,7 @@ void ray_enccol_cache_trim(void) {
         if (h) ray_release(h);
         /* Releasing a parted decode moves its segments' bytes to their own
          * entries: sum again then; otherwise the drop's bytes come off. */
-        total = parted ? dec_total_locked() : total - vb;
+        total = parted ? dec_weight_total_locked() : total - vb;
     }
     dec_unlock();
     (void)stmt;
@@ -2971,7 +2984,14 @@ static bool enc_decode_within(ray_t* encv, int64_t times) {
 }
 
 bool ray_enccol_decode_kept(ray_t* encv) {
-    return enc_decode_within(encv, 1);
+    ray_enccol_t* e = ray_enccol_of(encv);
+    return enc_decode_within(encv, e && atomic_load_explicit(&e->text_key, memory_order_relaxed) ? 2 : 1);
+}
+
+void ray_enccol_note_text_key(ray_t* encv) {
+    ray_enccol_t* e = ray_enccol_of(encv);
+    if (e && e->type == RAY_SYM && e->kind != RAY_ENCCOL_PARTED)
+        atomic_store_explicit(&e->text_key, true, memory_order_relaxed);
 }
 
 bool ray_enccol_decode_fits_twice(ray_t* encv) {

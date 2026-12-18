@@ -97,6 +97,7 @@ typedef struct ray_enccol_s {
     struct ray_enccol_s* dec_next;
     _Atomic(bool)   dec_listed;
     _Atomic(uint64_t) dec_used;     /* the statement that last asked for the decode */
+    _Atomic(bool)   text_key;       /* a key reads its strings (ray_enccol_note_text_key) */
     _Atomic(uint64_t) decoded_bytes;  /* bytes produced by this column's vector decodes */
     /* the first rows a take: read, whole vectors decoded (ray_enccol_head_put):
      * at most RAY_ENCCOL_HEAD_MAX rows and RAY_ENCCOL_HEAD_BYTES, under the
@@ -321,6 +322,13 @@ bool   ray_enccol_decode_kept(ray_t* encv);
  * where each range would read its own entries again.  Past the kept
  * budget that decode is dropped at the statement's end.  Metadata only. */
 bool   ray_enccol_decode_fits_twice(ray_t* encv);
+/* A SYM column a key reads the strings of, decoded whole for it rather
+ * than by range (key_range_plan): from now on its decode counts half its
+ * bytes against the kept budget, in ray_enccol_cache_trim and in
+ * ray_enccol_decode_kept, so that one within twice the budget stays from
+ * one statement to the next and the next such key reads it again from
+ * memory, its entries from the page cache. */
+void   ray_enccol_note_text_key(ray_t* encv);
 /* Test hook: a positive budget replaces the eighth of the watermark in
  * ray_enccol_decode_kept until reset to 0. */
 void   ray_enccol_test_kept_limit(int64_t bytes);

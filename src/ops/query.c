@@ -15428,7 +15428,8 @@ typedef struct {
     int     n_syms;
     bool    reads_enc;      /* a scanned column is encoded and not decoded */
     bool    reads_text;     /* a string operator (key_range_op_text) */
-    bool    sym_twice;      /* a SYM column of those within twice the kept budget */
+    ray_t*  sym_twice[KEY_RANGE_MAX_COLS];   /* SYM columns of those within twice the kept budget */
+    int     n_twice;
 } key_range_plan_t;
 
 /* The operators that read the strings of a SYM column, where the others
@@ -15467,7 +15468,7 @@ static bool key_range_walk(ray_graph_t* g, ray_op_t* op, key_range_plan_t* p, in
             p->syms[p->n_syms++] = ext->sym;
             if (m.enc && !ray_enccol_decoded_peek(m.enc) && !ray_enccol_decode_kept(m.enc)) {
                 p->reads_enc = true;
-                if (m.type == RAY_SYM && ray_enccol_decode_fits_twice(m.enc)) p->sym_twice = true;
+                if (m.type == RAY_SYM && ray_enccol_decode_fits_twice(m.enc)) p->sym_twice[p->n_twice++] = m.enc;
             }
         }
         return true;
@@ -15522,9 +15523,13 @@ static bool key_range_plan_ex(ray_t* v, ray_t* tbl, key_range_plan_t* p, bool ne
  * range reads the entries of its own rows again, in row order -- an if
  * over two likes of a 1B-row column with a 16.8 GB dictionary, its codes
  * a sixth of a 24 GB watermark, took 313 s cold and 61 s hot by range
- * instead of 87 and 9. */
+ * instead of 87 and 9.  The column is marked so (ray_enccol_note_text_key)
+ * that its decode stays for the next such key. */
 static bool key_range_plan(ray_t* v, ray_t* tbl, key_range_plan_t* p) {
-    return key_range_plan_ex(v, tbl, p, true) && !(p->reads_text && p->sym_twice);
+    if (!key_range_plan_ex(v, tbl, p, true)) return false;
+    if (!p->reads_text || p->n_twice == 0) return true;
+    for (int i = 0; i < p->n_twice; i++) ray_enccol_note_text_key(p->sym_twice[i]);
+    return false;
 }
 
 /* The plan's columns bound for range reads: an encoded column not decoded
