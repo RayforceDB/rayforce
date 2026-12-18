@@ -2340,10 +2340,11 @@ static void fastmap_fill_fn(void* raw, uint32_t wid, int64_t start, int64_t end)
 }
 
 /* fn over [0, n): over the pool from RAY_PARALLEL_THRESHOLD cells, else on
- * this thread.  False when a cancel skipped a task (the output is short). */
+ * this thread (and inside another dispatch, whose worker runs it whole).
+ * False when a cancel skipped a task (the output is short). */
 static bool fastmap_run(ray_pool_fn fn, void* ctx, int64_t n) {
     ray_pool_t* pool = ray_pool_get();
-    if (pool && n >= RAY_PARALLEL_THRESHOLD) {
+    if (ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD)) {
         ray_pool_dispatch(pool, fn, ctx, n);
         ray_profile_tick("eval: fill / min / max over the pool");
         return !(ray_interrupted() || atomic_load_explicit(&pool->cancelled, memory_order_relaxed));
