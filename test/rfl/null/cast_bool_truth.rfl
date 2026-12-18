@@ -1,0 +1,23 @@
+;; #3029: an explicit BOOL/B8 cast is a conversion, not a truth test.
+;; A numeric or temporal null casts to true, while not/if/and read it as false.
+(not 0Ni) -- true
+(not (as 'B8 0Ni)) -- false
+(if 0Ni 1 2) -- 2
+(if (as 'B8 0Ni) 1 2) -- 1
+(and true 0Ni) -- false
+(and true (as 'B8 0Ni)) -- true
+(or 0Ni false) -- false
+(not 0Nd) -- true
+(not (as 'B8 0Nd)) -- false
+;; The lowercase names cast the same way.
+(as 'bool 0Ni) -- true
+(as 'b8 0Ni) -- true
+(as 'bool [0Ni 1i 0i]) -- [true true false]
+;; A cast mask selects the null rows; a truth test or fill first does not.
+(where (as 'B8 [0Ni 1i])) -- [0 1]
+(where (as 'bool [0Ni 1i])) -- [0 1]
+(where (and [0Ni 1i] true)) -- [1]
+(as 'B8 (fill 0i [0Ni 1i 0i])) -- [false true false]
+(set T (table [x] (list [0Ni 1i 0i])))
+(count (select {from: T where: (as 'BOOL x)})) -- 2
+(count (select {from: T where: (and x true)})) -- 1

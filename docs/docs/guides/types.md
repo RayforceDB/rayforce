@@ -307,6 +307,32 @@ as `false`. Invalid numeric string parses raise a domain error.
 (nil? (as 'U8 0Nl))      ; false
 ```
 
+A cast is a conversion, not a truth test. `if`, `not`, `and` and `or` read a
+null as false (see [truth values](../language/math.md#logic)), but
+`(as 'B8 x)` turns the same null into `true`, so the two disagree on a null
+`x`. The lowercase names `'b8` and `'bool` behave the same way. A cast mask
+handed to `where` therefore selects the null rows:
+
+```lisp
+(not 0Ni)                       ; true:  a null is false
+(not (as 'B8 0Ni))              ; false: the cast made it true
+(if 0Ni 1 2)                    ; 2
+(if (as 'B8 0Ni) 1 2)           ; 1
+(where (as 'B8 [0Ni 1i]))       ; [0 1]: index 0 is the null
+```
+
+When a null should count as false, test the value instead of casting it, or
+replace the nulls before the cast:
+
+```lisp
+(and [0Ni 1i 0i] true)                 ; [false true false]
+(where (and [0Ni 1i] true))            ; [1]
+(as 'B8 (fill 0i [0Ni 1i 0i]))         ; [false true false]
+```
+
+In a query, `where: (and x true)` keeps only the rows where `x` is non-zero
+and not null, while `where: (as 'BOOL x)` keeps the null rows as well.
+
 A cast to I16, I32, DATE or TIME whose result is the target's minimum value
 gives that type's null, for an atom as for a vector, a list or a query column:
 the minimum is the null sentinel, never a value. This includes an integer that
