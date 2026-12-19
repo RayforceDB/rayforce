@@ -62294,11 +62294,12 @@ ray_t* select_cell_rows(ray_t* dict, ray_t* kept, const take_pre_t* tp, bool has
  * per-code value of constants within a byte (ray_str_code_narrow_set)?
  * When nothing reads it but the grouping and the order: no output, other
  * key or clause names it (asc: and desc: order a byte as its I64), and none
- * runs code that could read it unseen.  The answer gives it back as I64
+ * runs code that could read it unseen (from: is no reader: the table it
+ * named is evaluated already).  The answer gives it back as I64
  * (select_widen_keys). */
 static bool select_key_narrow_ok(ray_t** dict_elems, int64_t dict_n, ray_t** d_elems, int64_t nk,
-                                 int64_t i, int64_t k, int64_t by_id, int64_t asc_id, int64_t desc_id,
-                                 ray_t* tbl) {
+                                 int64_t i, int64_t k, int64_t from_id, int64_t by_id, int64_t asc_id,
+                                 int64_t desc_id, ray_t* tbl) {
     for (int64_t j = 0; j < nk; j++) {
         if (j == i) continue;
         ray_t* v = d_elems[j * 2 + 1];
@@ -62306,7 +62307,9 @@ static bool select_key_narrow_ok(ray_t** dict_elems, int64_t dict_n, ray_t** d_e
     }
     for (int64_t j = 0; j + 1 < dict_n; j += 2) {
         int64_t kid = dict_elems[j]->i64;
-        if (kid == by_id || kid == asc_id || kid == desc_id) continue;
+        /* from: is evaluated already: the table it named, not code the
+         * key's readers run */
+        if (kid == from_id || kid == by_id || kid == asc_id || kid == desc_id) continue;
         ray_t* v = dict_elems[j + 1];
         if (kid == k || clause_names_sym(v, k) || clause_runs_code_in(v, tbl, true)) return false;
     }
@@ -63912,7 +63915,7 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
             bool narrowed = false;
             if (!direct) {
                 g_key_narrow_ok = !per_row && own->n_narrowed < 8 &&
-                    select_key_narrow_ok(dict_elems, dict_n, d_elems, nk, i, k->i64, by_id, asc_id, desc_id, tbl);
+                    select_key_narrow_ok(dict_elems, dict_n, d_elems, nk, i, k->i64, from_id, by_id, asc_id, desc_id, tbl);
                 g_key_narrowed = false;
                 col_vec = per_row ? eval_expr_per_row(v, tbl, ray_table_nrows(tbl))
                                   : group_key_eval_bound_x(v, tbl, n_out > 0);
