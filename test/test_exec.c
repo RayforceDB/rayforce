@@ -10578,15 +10578,15 @@ static test_result_t test_expr_f64_to_narrow_cast(void) {
     ray_release(result);
     ray_graph_free(g);
 
-    /* F64→BOOL: only zero is false, so the NaN null sentinel is true.
-     * Input [1.7, 2.3, NaN, 4.9, 0.5] yields five true values. */
+    /* F64→BOOL: zero and the NaN null are false (#3029).
+     * Input [1.7, 2.3, NaN, 4.9, 0.5] yields four true values. */
     g = ray_graph_new(tbl);
     col = ray_scan(g, "v");
     ray_op_t* cbool = ray_cast(g, col, RAY_BOOL);
     s = ray_sum(g, cbool);
     result = ray_execute(g, s);
     TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    TEST_ASSERT_EQ_I(result->i64, 5);
+    TEST_ASSERT_EQ_I(result->i64, 4);
     ray_release(result);
     ray_graph_free(g);
 
@@ -12381,8 +12381,8 @@ static test_result_t test_expr_unary_i64_to_bool_cast(void) {
     ray_op_t* s   = ray_sum(g, ca);
     ray_t* result = ray_execute(g, s);
     TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    /* Only zero is false; the non-zero null sentinel also casts to true. */
-    TEST_ASSERT_EQ_I(result->i64, 3);
+    /* Zero and the null are false (#3029): only 5 and -3 are true. */
+    TEST_ASSERT_EQ_I(result->i64, 2);
     ray_release(result);
     ray_graph_free(g);
 
@@ -12403,8 +12403,9 @@ static test_result_t test_expr_typed_null_to_bool_cast(void) {
     const int64_t l[] = {NULL_I64, 0, -1};
     const float e[] = {NULL_F32, 0.0f, -1.0f};
     const double f[] = {NULL_F64, 0.0, -1.0};
-    const int8_t types[] = {RAY_I16, RAY_I32, RAY_I64, RAY_F32, RAY_F64};
-    const void* values[] = {h, i, l, e, f};
+    const int8_t types[] = {RAY_I16, RAY_I32, RAY_I64, RAY_F32, RAY_F64,
+                            RAY_DATE, RAY_TIME, RAY_TIMESTAMP};
+    const void* values[] = {h, i, l, e, f, i, i, l};
     ray_op_t op = {.opcode = OP_CAST, .out_type = RAY_BOOL};
 
     for (size_t k = 0; k < sizeof(types) / sizeof(types[0]); k++) {
@@ -12416,7 +12417,7 @@ static test_result_t test_expr_typed_null_to_bool_cast(void) {
         TEST_ASSERT_EQ_I(result->type, RAY_BOOL);
         TEST_ASSERT_EQ_I(result->len, 3);
         const uint8_t* data = (const uint8_t*)ray_data(result);
-        TEST_ASSERT_EQ_I(data[0], 1);
+        TEST_ASSERT_EQ_I(data[0], 0);   /* a null is not true (#3029) */
         TEST_ASSERT_EQ_I(data[1], 0);
         TEST_ASSERT_EQ_I(data[2], 1);
         TEST_ASSERT_FALSE(ray_vec_may_have_nulls(result));
