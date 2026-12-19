@@ -314,10 +314,21 @@ int64_t   ray_ipc_request_arrived(void);
 #ifdef DEBUG
 void     ray_ipc_rxtime_fault_for_test(int fault);
 #endif
-/* As ray_ipc_send, bounded: timeout_ms > 0 caps the whole round trip.
- * On expiry the connection is closed (on.close fires) and an `io` error
- * is returned; timeout_ms <= 0 waits indefinitely, like ray_ipc_send. */
+/* As ray_ipc_send, with a deadline: timeout_ms > 0 bounds writing the
+ * request (after bytes already queued on the connection), cut off at the
+ * deadline, and waiting for the reply, checked only after a receive turn
+ * finds the connection empty.  A message from the peer being evaluated
+ * meanwhile is not interrupted, so the call can return later than timeout_ms
+ * (with the reply, if it arrived meanwhile); a peer that keeps every turn
+ * full, reaching the turn's bound each time, leaves no wall-clock bound at
+ * all.  On expiry the peer is sent a best-effort cancel, the connection is
+ * closed (on.close fires) and an `io` error is returned; timeout_ms <= 0
+ * waits indefinitely, like ray_ipc_send. */
 ray_t*    ray_ipc_send_timeout(int64_t handle, ray_t* msg, int64_t timeout_ms);
+/* Blocks on its writes with no deadline, as the public ray_ipc_send_async
+ * documents.  The queueing variant, ray_ipc_try_send_async, does not wait on
+ * the socket: what it cannot write at once is queued, or refused if the
+ * backlog is full. */
 ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg);
 ray_err_t ray_ipc_try_send_async(int64_t handle, ray_t* msg);
 
