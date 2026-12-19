@@ -6971,9 +6971,14 @@ static test_result_t hangup_run(int mode) {
         snprintf(q, sizeof q, "(do (write \"%s\" \"1\") %s 7)", run, rec);
         break;
     case HANGUP_QLAMBDA:
+        /* The marker is written from inside the recursion (at depth 2), so
+         * the hang-up lands while the lambda runs, past the select's own
+         * checkpoints, which see a hang-up before the rows are taken. */
         snprintf(q, sizeof q,
-                 "(do (set hangupt (table [a] (list [1]))) (write \"%s\" \"1\")"
-                 " (select {v: %s from: hangupt}))", run, rec);
+                 "(do (set hangupt (table [a] (list [1])))"
+                 " (select {v: ((fn [n] (do (if (== n 58) (write \"%s\" \"1\") 0)"
+                 " (if (or (< n 1) (> (.time.mono) %lld)) 0 (+ (self (- n 1)) (self (- n 1)))))) 60)"
+                 " from: hangupt}))", run, bound);
         break;
     case HANGUP_TIMES:
         /* 400M calls of a builtin: tens of seconds uncancelled */
