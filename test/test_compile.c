@@ -1683,15 +1683,21 @@ static test_result_t test_compile_nested_helper_vector_plan_linear(void) {
         "(select {r: (sum %s) from: nvU by: k})",
     };
     for (size_t k = 0; k < sizeof qs / sizeof *qs; k++) {
-        uint32_t c[13] = {0};
-        for (int l = 5; l <= 12; l++) c[l] = nested_vec_plan_nodes(qs[k], "nvN", l);
+        uint32_t c[15] = {0};
+        for (int l = 5; l <= 14; l++) c[l] = nested_vec_plan_nodes(qs[k], "nvN", l);
         /* a level adds a few nodes at most: dev 17bf53d6c held 2,388 at 5
          * levels and four times as many each level on, 2,446,676 at 10
          * (the update); the grouped select's plans hold about 1,300 to 1,650
-         * at 5 to 12 levels */
+         * at 5 to 12 levels.  At 13 the inliner writes the inner 12 in place
+         * and leaves the outer call (its depth bound), and the plan, which
+         * did not share a text with a helper call in it, went past its
+         * 4,194,304-node limit; from 14 it writes none in place. */
         TEST_ASSERT_FMT(c[5] > 0 && c[5] < 2000, "query %zu: %u nodes at 5 levels", k, c[5]);
-        for (int l = 6; l <= 12; l++)
-            TEST_ASSERT_FMT(c[l] <= c[l - 1] + 256, "query %zu: %u nodes at %d levels, %u at %d", k, c[l], l, c[l - 1], l - 1);
+        for (int l = 6; l <= 14; l++) {
+            TEST_ASSERT_FMT(c[l] < 4096, "query %zu: %u nodes at %d levels", k, c[l], l);
+            if (l <= 13)
+                TEST_ASSERT_FMT(c[l] <= c[l - 1] + 256, "query %zu: %u nodes at %d levels, %u at %d", k, c[l], l, c[l - 1], l - 1);
+        }
     }
     PASS();
 #else
@@ -1711,21 +1717,26 @@ static test_result_t test_compile_nested_helper_group_eval_linear(void) {
     EVAL_OK("(set nvU (table [v w k] (list [1 2 3] [10 20 30] [0 0 1])))");
     EVAL_OK("(set nvN [4 5 6])");
     EVAL_OK("(set nvG (fn [x] (if (> x 1) (+ x x) x)))");
-    char e[512];
-    int n = 0;
-    for (int i = 0; i < 12; i++) n += snprintf(e + n, sizeof e - (size_t)n, "(nvG ");
-    n += snprintf(e + n, sizeof e - (size_t)n, "nvN");
-    for (int i = 0; i < 12; i++) n += snprintf(e + n, sizeof e - (size_t)n, ")");
-    char q[1024];
-    snprintf(q, sizeof q, "(update {r: %s from: nvU by: k})", e);
-    ray_eval_lists_for_test = 0;
-    ray_t* r = ray_eval_str(q);
-    uint64_t lists = ray_eval_lists_for_test;
-    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
-    TEST_ASSERT_STR_EQ(ray_err_code(r), "length");
-    ray_error_free(r);
-    /* read as a tree, each group evaluated 4^12 calls */
-    TEST_ASSERT_FMT(lists < 100000, "%llu lists evaluated at 12 levels", (unsigned long long)lists);
+    /* at 13 levels the outer call is left a call (the inliner's depth
+     * bound) over the 12 written in place, and the pass read the text as a
+     * tree: a text with a helper call in it was not given its shares */
+    for (int levels = 12; levels <= 13; levels++) {
+        char e[512];
+        int n = 0;
+        for (int i = 0; i < levels; i++) n += snprintf(e + n, sizeof e - (size_t)n, "(nvG ");
+        n += snprintf(e + n, sizeof e - (size_t)n, "nvN");
+        for (int i = 0; i < levels; i++) n += snprintf(e + n, sizeof e - (size_t)n, ")");
+        char q[1024];
+        snprintf(q, sizeof q, "(update {r: %s from: nvU by: k})", e);
+        ray_eval_lists_for_test = 0;
+        ray_t* r = ray_eval_str(q);
+        uint64_t lists = ray_eval_lists_for_test;
+        TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+        TEST_ASSERT_STR_EQ(ray_err_code(r), "length");
+        ray_error_free(r);
+        /* read as a tree, each group evaluated 4^levels calls */
+        TEST_ASSERT_FMT(lists < 100000, "%llu lists evaluated at %d levels", (unsigned long long)lists, levels);
+    }
     PASS();
 #else
     SKIP("requires the DEBUG evaluation counter");
