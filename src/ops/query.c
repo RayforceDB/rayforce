@@ -15997,9 +15997,16 @@ static ray_t* derived_key_over_values_x(ray_t* by_expr, ray_t* tbl, ray_t* col, 
 static ray_t* select_if_coded(ray_t* v, ray_t* tbl, const int64_t* names, ray_t* const* exprs, int n_al);
 static ray_t* group_key_eval_x(ray_t* v, ray_t* tbl, bool text_syms);
 static ray_t* group_key_eval(ray_t* v, ray_t* tbl) { return group_key_eval_x(v, tbl, false); }
+/* The key the by-dict loop evaluates next may come back as a U8
+ * (select_key_narrow_ok), and whether it did: read and cleared by the
+ * evaluation, so a key evaluated inside it never is. */
+static _Thread_local bool g_key_narrow_ok;
+static _Thread_local bool g_key_narrowed;
 /* `text_syms`: a STR key over the distinct values is kept as positions of a
  * text domain (derived_key_over_values_x). */
 static ray_t* group_key_eval_x(ray_t* v, ray_t* tbl, bool text_syms) {
+    bool narrow_ok = g_key_narrow_ok;
+    g_key_narrow_ok = false;
     /* Exact-size carve: collect_col_refs dedups against real table
      * columns, so ray_table_ncols(tbl) is a hard upper bound. */
     int64_t ncols_max = ray_table_ncols(tbl);
@@ -16053,7 +16060,11 @@ static ray_t* group_key_eval_x(ray_t* v, ray_t* tbl, bool text_syms) {
             ray_op_t* key_op = compile_expr_dag(key_graph, v);
             if (key_op) {
                 key_op = ray_optimize(key_graph, key_op);
+                /* a per-code value of constants within a byte: a U8 */
+                ray_str_code_narrow_set(narrow_ok && str_code ? key_op : NULL);
                 col_vec = ray_execute(key_graph, key_op);
+                g_key_narrowed = narrow_ok && str_code && ray_str_code_narrowed();
+                ray_str_code_narrow_set(NULL);
                 if (!col_vec) col_vec = ray_error("domain", "by-dict key execution failed");
             }
             ray_graph_free(key_graph);
@@ -16413,10 +16424,16 @@ static ray_t* bydict_enc_rename(ray_t* v, ray_t* tbl) {
  * range when key_eval_by_range takes it, else bound and evaluated.  The
  * caller has pushed the query scope. */
 static ray_t* group_key_eval_bound_x(ray_t* v, ray_t* tbl, bool text_syms) {
+    /* a U8 key is the whole evaluation's (group_key_eval_x), never a
+     * range's */
+    bool narrow_ok = g_key_narrow_ok;
+    g_key_narrow_ok = false;
     ray_t* r = key_eval_by_range(v, tbl);
     if (r) return r;
     r = bind_referenced_columns(tbl, &v, 1);
-    return r ? r : group_key_eval_x(v, tbl, text_syms);
+    if (r) return r;
+    g_key_narrow_ok = narrow_ok;
+    return group_key_eval_x(v, tbl, text_syms);
 }
 static ray_t* group_key_eval_bound(ray_t* v, ray_t* tbl) {
     return group_key_eval_bound_x(v, tbl, false);
@@ -60642,6 +60659,10 @@ typedef struct {
     ray_t*  deferred;   /* the query with its unreached and/or operands
                          * deferred, which the body reads (#2235) */
     int     prev_deferring;   /* g_refold_deferring before it was set */
+    /* by-dict keys evaluated as U8 (select_key_narrow_ok), given back as
+     * I64 in the answer (select_widen_keys) */
+    int64_t narrowed[8];
+    int     n_narrowed;
 } select_owned_t;
 
 /* own->rw, room for cap wrappers: NULL when it cannot be allocated. */
@@ -62268,6 +62289,54 @@ ray_t* select_cell_rows(ray_t* dict, ray_t* kept, const take_pre_t* tp, bool has
  * own.  The values themselves are evaluated as before, and take what the
  * sweep kept. */
 #define SCB_MAX 16
+
+/* May by-dict key `k` (pair i of d_elems) be evaluated as a U8 when it is a
+ * per-code value of constants within a byte (ray_str_code_narrow_set)?
+ * When nothing reads it but the grouping and the order: no output, other
+ * key or clause names it (asc: and desc: order a byte as its I64), and none
+ * runs code that could read it unseen.  The answer gives it back as I64
+ * (select_widen_keys). */
+static bool select_key_narrow_ok(ray_t** dict_elems, int64_t dict_n, ray_t** d_elems, int64_t nk,
+                                 int64_t i, int64_t k, int64_t by_id, int64_t asc_id, int64_t desc_id,
+                                 ray_t* tbl) {
+    for (int64_t j = 0; j < nk; j++) {
+        if (j == i) continue;
+        ray_t* v = d_elems[j * 2 + 1];
+        if (clause_names_sym(v, k) || clause_runs_code_in(v, tbl, true)) return false;
+    }
+    for (int64_t j = 0; j + 1 < dict_n; j += 2) {
+        int64_t kid = dict_elems[j]->i64;
+        if (kid == by_id || kid == asc_id || kid == desc_id) continue;
+        ray_t* v = dict_elems[j + 1];
+        if (kid == k || clause_names_sym(v, k) || clause_runs_code_in(v, tbl, true)) return false;
+    }
+    return true;
+}
+
+/* The keys the by-dict loop evaluated as U8, back as the I64 columns they
+ * are. */
+static ray_t* select_widen_keys(ray_t* r, const select_owned_t* own) {
+    if (!own->n_narrowed || !r || RAY_IS_ERR(r) || r->type != RAY_TABLE) return r;
+    int64_t nc = ray_table_ncols(r);
+    for (int64_t c = 0; c < nc; c++) {
+        ray_t* col = ray_table_col_idx(r, c);
+        if (!col || RAY_IS_ERR(col) || col->type != RAY_U8 || !ray_is_vec(col)) continue;
+        int64_t name = ray_table_col_name(r, c);
+        bool mine = false;
+        for (int j = 0; j < own->n_narrowed && !mine; j++) mine = own->narrowed[j] == name;
+        if (!mine) continue;
+        ray_t* w = ray_vec_new(RAY_I64, col->len);
+        if (!w || RAY_IS_ERR(w)) { ray_release(r); return w ? w : ray_error("oom", NULL); }
+        w->len = col->len;
+        const uint8_t* src = (const uint8_t*)ray_data(col);
+        int64_t* dst = (int64_t*)ray_data(w);
+        for (int64_t x = 0; x < col->len; x++) dst[x] = src[x];
+        ray_table_set_col_idx(r, c, w);
+        ray_release(w);
+    }
+    return r;
+}
+
 typedef struct {
     ray_t*        tbl;
     ray_graph_t*  gs[SCB_MAX];
@@ -62325,6 +62394,7 @@ static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan) {
     void* scb = ray_str_code_batch_open();   /* this select's batch, if it builds one */
     ray_t* r = if_cell_escaped(ray_select_body(args, n, plan, &own));
     ray_str_code_batch_close(scb);
+    r = select_widen_keys(r, &own);
     g_rowif_sel = outer_sel;
     select_fnlit_end(fnlit_was);
     if (RAY_UNLIKELY(own.deferred)) {
@@ -63836,9 +63906,18 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
             ray_opt_and_or_rows = true;
             ray_t* col_vec = per_row ? NULL : if_cell_key(v, tbl);
             bool direct = col_vec != NULL;
-            if (!direct)
+            bool narrowed = false;
+            if (!direct) {
+                g_key_narrow_ok = !per_row && own->n_narrowed < 8 &&
+                    select_key_narrow_ok(dict_elems, dict_n, d_elems, nk, i, k->i64, by_id, asc_id, desc_id, tbl);
+                g_key_narrowed = false;
                 col_vec = per_row ? eval_expr_per_row(v, tbl, ray_table_nrows(tbl))
                                   : group_key_eval_bound_x(v, tbl, n_out > 0);
+                narrowed = g_key_narrowed;
+                g_key_narrow_ok = g_key_narrowed = false;
+            }
+            if (narrowed && col_vec && !RAY_IS_ERR(col_vec) && col_vec->type == RAY_U8)
+                own->narrowed[own->n_narrowed++] = k->i64;
             ray_opt_and_or_rows = and_or_rows;
             g_active_query_table = aqt;
             if (col_vec && !RAY_IS_ERR(col_vec) && ray_is_lazy(col_vec)) col_vec = ray_lazy_materialize(col_vec);

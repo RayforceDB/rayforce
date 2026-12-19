@@ -18659,10 +18659,15 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             } else if (rerr) {
                 goto resolve_fail;
             }
-            /* Fallback: full recursive evaluation */
+            /* Fallback: full recursive evaluation.  A sum or a mean of a
+             * per-code value of constants within a byte reads it as a U8
+             * (a byte a row where an I64 takes eight; the same total, an
+             * I64 result) */
             ray_t* saved_table = g->table;
             g->table = tbl;
+            ray_str_code_narrow_set(agg_kind == OP_SUM || agg_kind == OP_AVG ? agg_input_op : NULL);
             ray_t* vec = exec_node(g, agg_input_op);
+            ray_str_code_narrow_set(NULL);
             g->table = saved_table;
             if (vec && RAY_IS_ERR(vec)) {
                 for (uint32_t i = 0; i < a; i++)

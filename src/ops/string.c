@@ -2426,7 +2426,7 @@ typedef struct {
     bool      chain;           /* the value: the index of the first root that holds */
     const uint8_t* chain_map;  /* ...or this byte of it */
     bool      small;           /* an I64 value of constants a byte spans: smin + a byte */
-    int64_t   smin;
+    int64_t   smin, smax;
 } sc_prog_t;
 
 static int sc_add(sc_prog_t* p, ray_graph_t* g, ray_op_t* op, int depth);
@@ -2575,7 +2575,7 @@ static void sc_reset(sc_prog_t* p) {
     p->nn = 0; p->nroots = 0;
     p->have_col = false; p->col_sym = 0; p->tbl_id = 0; p->scan_id = RAY_OP_NONE;
     p->reads_bytes = false; p->chain = false; p->chain_map = NULL;
-    p->small = false; p->smin = 0;
+    p->small = false; p->smin = 0; p->smax = 0;
 }
 
 /* The values an I64 node can take when they are its constants' (an `if`
@@ -2630,6 +2630,7 @@ static bool sc_compile_value(sc_prog_t* p, ray_graph_t* g, ray_op_t* op) {
     if (t->cls == SC_INT && sc_const_range(p, r, &lo, &hi, &(int){ SC_MAX_NODES }) && (uint64_t)hi - (uint64_t)lo < 255) {
         p->small = true;
         p->smin = lo;
+        p->smax = hi;
     }
     return true;
 }
@@ -3134,6 +3135,9 @@ static void sc_fill_fn(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
     int64_t o = c->seg->row0;
     int64_t p0 = c->w0 * 64, p1 = c->w1 * 64;
     bool i64 = c->out_type == RAY_I64;
+    /* a U8 (ray_str_code_narrow_set): a small value's byte is its offset
+     * from smin */
+    const uint8_t add = c->out_type == RAY_U8 ? (uint8_t)c->cmin : 0;
     if (c->sel_flg && !c->ranged) {
         if (i64) memset((int64_t*)c->out + o + lo, 0, (size_t)(hi - lo) * sizeof(int64_t));
         else     memset((uint8_t*)c->out + o + lo, 0, (size_t)(hi - lo));
@@ -3142,7 +3146,7 @@ static void sc_fill_fn(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
         int64_t pos_ = ray_read_sym(base, (r), RAY_SYM, attrs);                      \
         if (c->ranged && (pos_ < p0 || pos_ >= p1)) break;                           \
         int64_t k_ = sc_rank(c, pos_);                                               \
-        if (!i64) { ((uint8_t*)c->out)[o + (r)] = ((const uint8_t*)c->cvals)[k_]; break; } \
+        if (!i64) { ((uint8_t*)c->out)[o + (r)] = (uint8_t)(((const uint8_t*)c->cvals)[k_] + add); break; } \
         int64_t v_;                                                                  \
         if (c->cw == 8) v_ = ((const int64_t*)c->cvals)[k_];                         \
         else {                                                                       \
@@ -3557,7 +3561,7 @@ static ray_t* sc_run(ray_graph_t* g, const sc_prog_t* p, int8_t out_type) {
      * rows, which their operators read as before */
     if (words > (c.sel_flg ? ray_rowsel_meta(sel)->total_pass : n)) goto out;
     /* swept already by the select's batch: its codes and values */
-    const sc_bent_t* hit = sel ? NULL : sc_batch_find(p, out_type, col, n, c.dn);
+    const sc_bent_t* hit = sel ? NULL : sc_batch_find(p, out_type == RAY_U8 ? RAY_I64 : out_type, col, n, c.dn);
     uint64_t K = 0;
     if (hit) {
         c.bits = g_sc_batch->bits;
@@ -3666,6 +3670,13 @@ out:
     return res;
 }
 
+/* The value the caller takes as a U8 when it is a small one within a byte
+ * (ray_str_code_narrow_set), and whether one was. */
+static _Thread_local const ray_op_t* g_sc_narrow_op;
+static _Thread_local bool g_sc_narrowed;
+void ray_str_code_narrow_set(const ray_op_t* op) { g_sc_narrow_op = op; g_sc_narrowed = false; }
+bool ray_str_code_narrowed(void) { return g_sc_narrowed; }
+
 /* The plan hook (exec_node_inner): `op` per code when it is such a value
  * of one SYM column; NULL when not (its operators run). */
 ray_t* ray_str_code_exec(ray_graph_t* g, ray_op_t* op) {
@@ -3676,7 +3687,16 @@ ray_t* ray_str_code_exec(ray_graph_t* g, ray_op_t* op) {
     ray_t* hdr = NULL;
     sc_prog_t* p = (sc_prog_t*)scratch_alloc(&hdr, sizeof *p);
     if (!p) return NULL;
-    ray_t* r = sc_compile_value(p, g, op) ? sc_run(g, p, op->out_type) : NULL;
+    ray_t* r = NULL;
+    if (sc_compile_value(p, g, op)) {
+        /* not a node the plan shares: its value is kept for the other
+         * readers (exec_node's memo), which read an I64 */
+        bool shared = g->memo_uses && op->id < g->memo_n && g->memo_uses[op->id] > 1;
+        bool narrow = op == g_sc_narrow_op && !shared && op->out_type == RAY_I64 && p->small &&
+                      p->smin >= 0 && p->smax <= 255;
+        r = sc_run(g, p, narrow ? RAY_U8 : op->out_type);
+        if (narrow && r && !RAY_IS_ERR(r)) g_sc_narrowed = true;
+    }
     scratch_free(hdr);
     return r;
 }
