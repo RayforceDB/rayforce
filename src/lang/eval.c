@@ -8468,9 +8468,12 @@ op_calls: {
         vm.ps[vm.sp++] = NULL;
     }
 
-    /* A cancel's checkpoint, as on every compiled call: a self-recursive
-     * body may make no other (no loop, no call but to itself). */
-    if (EVAL_INTERRUPTED_TICK()) goto vm_error_cancel;
+    /* A cancel's checkpoint: a self-recursive body may make no other (no
+     * loop, no call but to itself).  Taken at every 8th level of depth
+     * only, which a recursion that runs long passes over and over: this
+     * call is the VM's leanest, and a check at each one cost a
+     * self-recursive fib about 1%. */
+    if (RAY_UNLIKELY((vm.rp & 7) == 0) && EVAL_INTERRUPTED_TICK()) goto vm_error_cancel;
 
     ip = 0;
     DISPATCH();
