@@ -2043,16 +2043,34 @@ static test_result_t test_gather_compact_group(void) {
 }
 
 /* (count x) under by: is the group's row count, nulls included, and never
- * reads x.  A computed by: key under a where: (here keeping 10% of the
- * rows, spread over every vector) first filters a table narrowed to the
- * columns the clauses name; x, a wide column without nulls, and xn, one
- * with nulls, named only by count, are left out of it and decode nothing.
- * An x another aggregate reads is still gathered.  Every answer is checked
- * against the selected rows counted per group over the whole table. */
+ * reads x.  A computed by: key under a where: (here keeping 10% or 20% of
+ * the rows, spread over every vector) first filters a table narrowed to
+ * the columns the clauses name; x, a wide column without nulls, and xn, one
+ * with nulls, named only by count, are left out of it and decode nothing:
+ * the count counts a kept fixed-width column instead (k or m; never u, a
+ * STR column).  Both are stored encoded, so a gather of either decodes and
+ * shows in its counter.  With no fixed-width column kept (the key and the
+ * where: read only u) x is gathered and counted as written; so is an x
+ * another aggregate reads.  Every answer is checked against an oracle with
+ * no where: over the selected rows, or the same query unrewritten, row
+ * order included. */
+static bool aw_true(const char* q) {
+    ray_t* v = aw_eval(q);
+    const bool ok = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL && v->b8;
+    if (v && RAY_IS_ERR(v)) fprintf(stderr, "aw_true: %s: %s\n", q, ray_error_msg());
+    if (v) { if (RAY_IS_ERR(v)) ray_error_free(v); else ray_release(v); }
+    return ok;
+}
 static test_result_t test_group_count_column_unread(void) {
-    aw_save("cu", "(table [k m v x xn] (list (til 200000) (% (* (til 200000) 7) 10) (% (til 200000) 97) "
+    aw_save("cu", "(table [k m v x xn u] (list (til 200000) (% (* (til 200000) 7) 10) (% (til 200000) 97) "
                   "(% (* (til 200000) 2654435761) 1000000007) "
-                  "(+ (til 200000) (at [0 0Nl] (as 'I64 (== 0 (% (til 200000) 13)))))))", -1);
+                  "(+ (til 200000) (at [0 0Nl] (as 'I64 (== 0 (% (til 200000) 13))))) "
+                  "(reverse (at (map (fn [j] (format \"%%\" (at \"abcde\" j) j)) (til 5)) (reverse (% (til 200000) 5))))))", -1);
+    for (int64_t vec = 0; vec < 4; vec++) {
+        TEST_ASSERT_FMT(aw_vec_enc("cu", "x", vec) > RAY_ENC_RAW && aw_vec_enc("cu", "xn", vec) > RAY_ENC_RAW,
+                        "vector %lld: x %d xn %d, not encoded", (long long)vec,
+                        aw_vec_enc("cu", "x", vec), aw_vec_enc("cu", "xn", vec));
+    }
     const char* qs[] = {
         "(select {c: (count x) from: T where: (== m 1) by: {g: (% k 7)}})",
         "(select {c: (count xn) from: T where: (== m 1) by: {g: (% k 7)}})",
@@ -2065,43 +2083,60 @@ static test_result_t test_group_count_column_unread(void) {
     }
     /* the counts: each group's selected rows, counted over the whole table */
     aw_eval_ok("(set R (select {n: (sum (== m 1)) s: (sum (* 2 (* v (== m 1)))) from: W by: {g: (% k 7)}}))");
-    ray_t* ok = aw_eval("(do (set A (select {c: (count x) d: (count xn) s: (sum (* v 2)) from: T where: (== m 1) "
-                        "by: {g: (% k 7)}})) (and (== (count A) 7) (all (== (at (xasc A 'g) 'c) (at (xasc R 'g) 'n))) "
-                        "(all (== (at (xasc A 'g) 'd) (at (xasc R 'g) 'n))) (all (== (at (xasc A 'g) 's) (at (xasc R 'g) 's)))))");
-    TEST_ASSERT_FMT(ok && !RAY_IS_ERR(ok) && ok->type == -RAY_BOOL && ok->b8, "counts differ from the selected rows: %s",
-                    ok && RAY_IS_ERR(ok) ? ray_error_msg() : "");
-    ray_release(ok);
+    TEST_ASSERT_FMT(aw_true("(do (set A (select {c: (count x) d: (count xn) s: (sum (* v 2)) from: T where: (== m 1) "
+                            "by: {g: (% k 7)}})) (and (== (count A) 7) (all (== (at (xasc A 'g) 'g) (at (xasc R 'g) 'g))) "
+                            "(all (== (at (xasc A 'g) 'c) (at (xasc R 'g) 'n))) "
+                            "(all (== (at (xasc A 'g) 'd) (at (xasc R 'g) 'n))) (all (== (at (xasc A 'g) 's) (at (xasc R 'g) 's)))))"),
+                    "%s", "counts differ from the selected rows");
+    /* the count of the where: column itself: kept, counted as written */
+    AW_SAME("cu", "(select {c: (count m) from: T where: (== m 1) by: {g: (% k 7)}})", 0);
+    TEST_ASSERT_TRUE(aw_true("(do (set A (xasc (select {c: (count m) from: T where: (== m 1) by: {g: (% k 7)}}) 'g)) "
+                             "(all (== (at A 'c) (at (xasc R 'g) 'n))))"));
     /* many groups and two keys, against the same grouping of the selected
-     * rows taken out first (F, no where: left) */
+     * rows taken out first (F, no where: left): every column, keys too */
     aw_eval_ok("(set F (select {from: W where: (== m 1)}))");
-    const char* mq[][2] = {
+    const char* mq[][3] = {
         { "(select {c: (count x) from: T where: (== m 1) by: {g: (% k 50000)}})",
-          "(select {c: (count k) from: F by: {g: (% k 50000)}})" },
+          "(select {c: (count k) from: F by: {g: (% k 50000)}})", "g c" },
         { "(select {c: (count xn) n: (count x) from: T where: (== m 1) by: {a: (% k 7) b: (% v 5)}})",
-          "(select {c: (count k) n: (count k) from: F by: {a: (% k 7) b: (% v 5)}})" },
+          "(select {c: (count k) n: (count k) from: F by: {a: (% k 7) b: (% v 5)}})", "a b c n" },
     };
     const char* ks[] = { "'g", "['a 'b]" };
     for (int i = 0; i < 2; i++) {
         AW_SAME("cu", mq[i][0], 0);
         TEST_ASSERT_FMT(aw_col_decoded("x") == 0 && aw_col_decoded("xn") == 0, "%s: x %llu xn %llu", mq[i][0],
                         (unsigned long long)aw_col_decoded("x"), (unsigned long long)aw_col_decoded("xn"));
-        char q[1024];
-        snprintf(q, sizeof q, "(do (set A (xasc %s %s)) (set B (xasc %s %s)) (and (== (count A) (count B)) "
-                 "(all (== (at A 'c) (at B 'c)))))", mq[i][0], ks[i], mq[i][1], ks[i]);
-        ok = aw_eval(q);
-        TEST_ASSERT_FMT(ok && !RAY_IS_ERR(ok) && ok->type == -RAY_BOOL && ok->b8, "%s: %s", mq[i][0],
-                        ok && RAY_IS_ERR(ok) ? ray_error_msg() : "differs");
-        ray_release(ok);
+        char q[2048];
+        int w = snprintf(q, sizeof q, "(do (set A (xasc %s %s)) (set B (xasc %s %s)) (and (== (count A) (count B))",
+                         mq[i][0], ks[i], mq[i][1], ks[i]);
+        for (const char* c = mq[i][2]; *c; c++)              /* one-letter column names */
+            if (*c != ' ') w += snprintf(q + w, sizeof q - (size_t)w, " (all (== (at A '%c) (at B '%c)))", *c, *c);
+        snprintf(q + w, sizeof q - (size_t)w, "))");
+        TEST_ASSERT_FMT(aw_true(q), "%s differs", mq[i][0]);
     }
+    /* a STR where: column first among the kept ones: the count takes k,
+     * the fixed-width one, and answers as the unrewritten query (x also
+     * read by max), row order included */
+    const char* sq = "(select {c: (count x) from: T where: (like u \"a*\") by: {g: (% k 7)}})";
+    AW_SAME("cu", sq, 0);
+    TEST_ASSERT_FMT(aw_col_decoded("x") == 0, "%s: x %llu", sq, (unsigned long long)aw_col_decoded("x"));
+    TEST_ASSERT_TRUE(aw_true("(do (set A (select {c: (count x) from: T where: (like u \"a*\") by: {g: (% k 7)}})) "
+                             "(set B (select {c: (count x) mx: (max x) from: T where: (like u \"a*\") by: {g: (% k 7)}})) "
+                             "(and (== (count A) 7) (all (== (at A 'g) (at B 'g))) (all (== (at A 'c) (at B 'c))) "
+                             "(== (sum (at A 'c)) 40000)))"));
+    /* no fixed-width column kept: x is gathered, the count as written */
+    const char* nq = "(select {c: (count x) from: T where: (like u \"a*\") by: {g: (strlen u)}})";
+    AW_SAME("cu", nq, 0);
+    TEST_ASSERT_FMT(aw_col_decoded("x") > 0, "%s: x not gathered", nq);
+    TEST_ASSERT_TRUE(aw_true("(do (set A (select {c: (count x) from: T where: (like u \"a*\") by: {g: (strlen u)}})) "
+                             "(and (== (count A) 1) (== (first (at A 'c)) 40000)))"));
     /* x read by sum beside its count: gathered, the same answer */
     AW_SAME("cu", "(select {c: (count x) s: (sum x) from: T where: (== m 1) by: {g: (% k 7)}})", 0);
     TEST_ASSERT_TRUE(aw_col_decoded("x") > 0);
-    ok = aw_eval("(do (set A (select {c: (count x) s: (sum x) from: T where: (== m 1) by: {g: (% k 7)}})) "
-                 "(set B (select {s: (sum x) from: (select {from: W where: (== m 1)}) by: {g: (% k 7)}})) "
-                 "(and (all (== (at (xasc A 'g) 'c) (at (xasc R 'g) 'n))) (all (== (at (xasc A 'g) 's) (at (xasc B 'g) 's)))))");
-    TEST_ASSERT_FMT(ok && !RAY_IS_ERR(ok) && ok->type == -RAY_BOOL && ok->b8, "count beside sum: %s",
-                    ok && RAY_IS_ERR(ok) ? ray_error_msg() : "");
-    ray_release(ok);
+    TEST_ASSERT_FMT(aw_true("(do (set A (select {c: (count x) s: (sum x) from: T where: (== m 1) by: {g: (% k 7)}})) "
+                            "(set B (select {s: (sum x) from: F by: {g: (% k 7)}})) "
+                            "(and (all (== (at (xasc A 'g) 'c) (at (xasc R 'g) 'n))) (all (== (at (xasc A 'g) 's) (at (xasc B 'g) 's)))))"),
+                    "%s", "count beside sum");
     PASS();
 }
 
