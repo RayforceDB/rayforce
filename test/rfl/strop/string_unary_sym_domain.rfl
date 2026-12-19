@@ -384,12 +384,15 @@
 ;; a key read by nothing but the grouping and the order, and a sum or a
 ;; mean of such a value, are made a byte a row (a U8 where an I64 takes
 ;; eight); the answer has its I64 keys.  A key another key reads stays I64.
+;; (The means read (lower u): an `if` of a bare like or str-find of the
+;; column is evaluated row-wise by the grouping's expression compiler, not
+;; per code, and so is never narrowed.)
 (type (at KS 'sc)) -- 'I64
 (type (at KS 'hh)) -- 'I64
 (set n0 (nw))
-(set QS (select {from: TS by: {sc: (if (like (lower u) "https://*") 1 (like u "http://*") 2 3)} n: (count v) a: (avg (if (like u "*.php*") 1 0)) asc: sc}))
+(set QS (select {from: TS by: {sc: (if (like (lower u) "https://*") 1 (like u "http://*") 2 3)} n: (count v) a: (avg (if (like (lower u) "*.php*") 1 0)) asc: sc}))
 (- (nw) n0) -- 2
-(set QT (select {from: TT by: {sc: (if (like (lower u) "https://*") 1 (like u "http://*") 2 3)} n: (count v) a: (avg (if (like u "*.php*") 1 0)) asc: sc}))
+(set QT (select {from: TT by: {sc: (if (like (lower u) "https://*") 1 (like u "http://*") 2 3)} n: (count v) a: (avg (if (like (lower u) "*.php*") 1 0)) asc: sc}))
 (all (map (fn [c] (same (at QS c) (at QT c))) (cols QS))) -- true
 (set n0 (nw))
 (set QS (select {from: TS by: {sc: (if (like (lower u) "https://*") 1 (like u "http://*") 2 3) s2: (* sc 100)} n: (count v) asc: s2}))
@@ -443,8 +446,8 @@
 (at (at DS 'n) 2) -- (sum (and (== 0 (% jj 3)) (!= 0 (% jj 11))))
 ;; a keyless sum and mean of such a value: the I64 and F64 the rows give
 (set n0 (nw))
-(set ZS (select {from: TS s: (sum (if (like (lower u) "*.html*") 1 0)) a: (avg (if (nil? (str-find u "?")) 0 1))}))
-(set ZT (select {from: TT s: (sum (if (like (lower u) "*.html*") 1 0)) a: (avg (if (nil? (str-find u "?")) 0 1))}))
+(set ZS (select {from: TS s: (sum (if (like (lower u) "*.html*") 1 0)) a: (avg (if (nil? (str-find (lower u) "?")) 0 1))}))
+(set ZT (select {from: TT s: (sum (if (like (lower u) "*.html*") 1 0)) a: (avg (if (nil? (str-find (lower u) "?")) 0 1))}))
 (- (nw) n0) -- 2
 (all (map (fn [c] (same (at ZS c) (at ZT c))) (cols ZS))) -- true
 (type (at ZS 's)) -- 'I64
