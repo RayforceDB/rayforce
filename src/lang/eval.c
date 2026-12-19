@@ -349,11 +349,13 @@ __attribute__((noinline, cold)) static bool cancel_applies_now(void) {
      cancel_applies_now())
 
 /* The checkpoint of an interpreted loop's iteration (while, times, a
- * backward jump) and of a compiled call: as EVAL_INTERRUPTED, and a watched
- * client alone takes the slow path at every PEER_TICKS-th visit only, so
- * it costs a thread-local increment.  The slow path reads the clock and
- * polls at most every PEER_POLL_NS. */
-#define PEER_TICKS 4096u
+ * backward jump) and of a call (compiled, self-recursive, tree-walked): as
+ * EVAL_INTERRUPTED, and a watched client alone takes the slow path at every
+ * PEER_TICKS-th visit only, so it costs a thread-local increment.  The
+ * stride is small, so an iteration or call that is itself long still gets
+ * there soon; the slow path reads the clock and polls at most every
+ * PEER_POLL_NS. */
+#define PEER_TICKS 256u
 static _Thread_local uint32_t t_peer_tick;
 static inline bool eval_interrupted_tick(void) {
     unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_relaxed);
@@ -457,6 +459,7 @@ void ray_cancel_request_begin(ray_cancel_save_t* save, bool watch_peer) {
         atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_PROCESS, memory_order_acq_rel);
     ray_cancel_reset();
     t_peer_next_ns = 0;
+    t_peer_tick = PEER_TICKS - 1;   /* the first tick looks: a client may have left in line */
     if (watch_peer)
         atomic_fetch_or_explicit(&g_eval_interrupted, CANCEL_PEER, memory_order_release);
 }
@@ -6880,7 +6883,10 @@ static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
         return result;
     }
 
-    /* Fallback: tree-walking interpreter */
+    /* Fallback: tree-walking interpreter.  A call's checkpoint, as a
+     * compiled call has: a lambda made in a query never compiles, and its
+     * recursion meets no other that sees a watched client. */
+    if (EVAL_INTERRUPTED_TICK()) return ray_error("cancel", "interrupted");
     ray_t* params_list = LAMBDA_PARAMS(lambda);
     ray_t* body = LAMBDA_BODY(lambda);
 
@@ -8461,6 +8467,10 @@ op_calls: {
         vm.rows[vm.sp] = 0;
         vm.ps[vm.sp++] = NULL;
     }
+
+    /* A cancel's checkpoint, as on every compiled call: a self-recursive
+     * body may make no other (no loop, no call but to itself). */
+    if (EVAL_INTERRUPTED_TICK()) goto vm_error_cancel;
 
     ip = 0;
     DISPATCH();

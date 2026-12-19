@@ -6887,9 +6887,14 @@ static test_result_t test_ipc_cancel_scoped_client_ctrl_c(void) {
  *   - JOURNAL: a journaled sync request whose client hangs up runs to its
  *     end: its frame is in the log before it runs, and replay runs it
  *     whole, so stopping it live would leave a state recovery does not
- *     rebuild. */
+ *     rebuild;
+ *   - SELF, QLAMBDA, TIMES: work with no loop of the interpreter's own,
+ *     where only one checkpoint sees the hang-up: a compiled lambda's self
+ *     recursion, a lambda made in a query (tree-walked) recursing, and
+ *     `times` over a builtin call. */
 #if !defined(RAY_OS_WINDOWS)
-enum { HANGUP_LOOP, HANGUP_POOL, HANGUP_ASYNC, HANGUP_STAYS, HANGUP_JOURNAL };
+enum { HANGUP_LOOP, HANGUP_POOL, HANGUP_ASYNC, HANGUP_STAYS, HANGUP_JOURNAL,
+       HANGUP_SELF, HANGUP_QLAMBDA, HANGUP_TIMES };
 
 static bool hangup_pure(ray_t* fn) { (void)fn; return true; }
 
@@ -6942,7 +6947,13 @@ static test_result_t hangup_run(int mode) {
         up = hangup_send(b, "(set hangupasync 0)", true) &&
              strcmp(wire_reply_code(b, 10000, code, sizeof code, &val), "value") == 0;
     long long bound = (long long)ray_time_now_ms() +
-                      (mode == HANGUP_LOOP || mode == HANGUP_POOL ? 30000 : 1500);
+                      (mode == HANGUP_LOOP || mode == HANGUP_POOL || mode == HANGUP_SELF ||
+                       mode == HANGUP_QLAMBDA ? 30000 : 1500);
+    /* A doubling recursion 60 deep, cut short once the bound has passed
+     * (then every call pending returns at once). */
+    char rec[256];
+    snprintf(rec, sizeof rec,
+             "((fn [n] (if (or (< n 1) (> (.time.mono) %lld)) 0 (+ (self (- n 1)) (self (- n 1))))) 60)", bound);
     switch (mode) {
     case HANGUP_LOOP:
         snprintf(q, sizeof q, "(do (write \"%s\" \"1\") (while (< (.time.mono) %lld) 0) 7)", run, bound);
@@ -6955,6 +6966,18 @@ static test_result_t hangup_run(int mode) {
                  "(do (set hangupv (til 100000)) (write \"%s\" \"1\")"
                  " (sum (pmap (fn [x] (let e (min %lld (+ (.time.mono) 20)))"
                  " (while (< (.time.mono) e) 0) x) hangupv)))", run, bound);
+        break;
+    case HANGUP_SELF:
+        snprintf(q, sizeof q, "(do (write \"%s\" \"1\") %s 7)", run, rec);
+        break;
+    case HANGUP_QLAMBDA:
+        snprintf(q, sizeof q,
+                 "(do (set hangupt (table [a] (list [1]))) (write \"%s\" \"1\")"
+                 " (select {v: %s from: hangupt}))", run, rec);
+        break;
+    case HANGUP_TIMES:
+        /* 400M calls of a builtin: tens of seconds uncancelled */
+        snprintf(q, sizeof q, "(do (write \"%s\" \"1\") (times 400000000 (.time.mono)) 7)", run);
         break;
     case HANGUP_ASYNC:
     case HANGUP_JOURNAL:
@@ -6998,6 +7021,9 @@ static test_result_t hangup_run(int mode) {
                                         : "the server started the request");
     switch (mode) {
     case HANGUP_LOOP:
+    case HANGUP_SELF:
+    case HANGUP_QLAMBDA:
+    case HANGUP_TIMES:
         TEST_ASSERT_FMT(strcmp(code, "value") == 0 && val == 3 && took < 10000,
                         "the next client is answered once the first hangs up: got %s %lld after %lld ms",
                         code, (long long)val, (long long)took);
@@ -7115,6 +7141,30 @@ static test_result_t hangup_nested_run(void) {
 static test_result_t test_ipc_hangup_client_stays(void) {
 #if !defined(RAY_OS_WINDOWS)
     return hangup_run(HANGUP_STAYS);
+#else
+    SKIP("the wire helpers are POSIX-only");
+#endif
+}
+
+static test_result_t test_ipc_hangup_cancels_self_recursion(void) {
+#if !defined(RAY_OS_WINDOWS)
+    return hangup_run(HANGUP_SELF);
+#else
+    SKIP("the wire helpers are POSIX-only");
+#endif
+}
+
+static test_result_t test_ipc_hangup_cancels_query_lambda(void) {
+#if !defined(RAY_OS_WINDOWS)
+    return hangup_run(HANGUP_QLAMBDA);
+#else
+    SKIP("the wire helpers are POSIX-only");
+#endif
+}
+
+static test_result_t test_ipc_hangup_cancels_times(void) {
+#if !defined(RAY_OS_WINDOWS)
+    return hangup_run(HANGUP_TIMES);
 #else
     SKIP("the wire helpers are POSIX-only");
 #endif
@@ -9149,6 +9199,9 @@ const test_entry_t ipc_entries[] = {
     { "ipc/hangup/async_runs",            test_ipc_hangup_async_runs,              ipc_setup, ipc_teardown },
     { "ipc/hangup/client_stays",          test_ipc_hangup_client_stays,            ipc_setup, ipc_teardown },
     { "ipc/hangup/journaled_runs",        test_ipc_hangup_journaled_runs,          ipc_setup, ipc_teardown },
+    { "ipc/hangup/cancels_self_recursion", test_ipc_hangup_cancels_self_recursion, ipc_setup, ipc_teardown },
+    { "ipc/hangup/cancels_query_lambda",  test_ipc_hangup_cancels_query_lambda,    ipc_setup, ipc_teardown },
+    { "ipc/hangup/cancels_times",         test_ipc_hangup_cancels_times,           ipc_setup, ipc_teardown },
     { "ipc/hangup/nested_send",           test_ipc_hangup_nested_send,             ipc_setup, ipc_teardown },
     { "ipc/cancel_scoped_client_ctrl_c",  test_ipc_cancel_scoped_client_ctrl_c,  ipc_setup, ipc_teardown },
     { "ipc/sigurg_keeps_errno",         test_ipc_sigurg_keeps_errno,             ipc_setup, ipc_teardown },
