@@ -304,7 +304,7 @@
 ;; operators answer (a bitmap of it would outweigh the rows).
 (set scr (fn [] (at (.sys.mem) 'str-code-runs)))
 (set same (fn [a b] (and (== (type a) (type b)) (and (== (count a) (count b)) (all (== a b))))))
-(count ['TM 'A 'B 'NS 'NT 'NF 'GS 'GT 'KS 'KT 'f 'np 'k 'c 'd 'n 'b 'kind 'lb 'sc 'hq 'al 'hh 'm 'TF 'PS 'PT 'TP 'TQ 'c0 'm0 'bh 'b0 'BS 'BT 'h1 'h2 'QS 'QT 'a 's2 'TU 'TUS 'TUT 'w8 'ek 'OS 'OT 'DS 'DT 'ZS 'ZT 's 'ur 'TR 'TRT 'RS 'RT]) -- 58
+(count ['TM 'A 'B 'NS 'NT 'NF 'GS 'GT 'KS 'KT 'f 'np 'k 'c 'd 'n 'b 'kind 'lb 'sc 'hq 'al 'hh 'm 'TF 'PS 'PT 'TP 'TQ 'c0 'm0 'bh 'b0 'BS 'BT 'h1 'h2 'QS 'QT 'a 's2 'TU 'TUS 'TUT 'w8 'ek 'OS 'OI 'OT 'x 'DS 'DT 'ZS 'ZT 's 'ur 'TR 'TRT 'RS 'RT]) -- 60
 (set qt (fn [j] (if (== 0 (% j 11)) "" (concat (format "%://Host%.Org/P%" (if (== 0 (% j 3)) "HTTPS" "http") (% j 13) j) (at [".HTML" ".php" "/" ".Asp?x=1" "?a=1&b=2" "?a=1&b=2&c=3&d"] (% j 6))))))
 (set ut (map (fn [k] (qt (% (* 7 k) 1500))) i))
 (set TM (table [u v] (list (as 'SYM ut) i)))
@@ -398,10 +398,16 @@
 (all (map (fn [c] (same (at OS c) (at OT c))) ['ek 'w8 'v])) -- true
 (type (at OS 'ek)) -- 'I64
 (type (at OS 'w8)) -- 'U8
-;; no asc: or desc:: the groups come in the order the I64 keys give them,
-;; keys whose first-seen order is not their ascending one
+;; no asc: or desc:: the groups come in the order the same keys give them
+;; as I64 (one arm past a byte: 500 for 5), keys whose first-seen order is
+;; not their ascending one; the values are the STR copy's
 (set OS (select {from: TS by: {ek: (if (== u "") 5 (like (lower u) "https*") 0 3) hq: (if (nil? (str-find u "?")) 0 1)} n: (count v) h: (sum (if (like (lower u) "*.php*") 1 0))}))
+(set OI (select {from: TS by: {ek: (if (== u "") 500 (like (lower u) "https*") 0 3) hq: (if (nil? (str-find u "?")) 0 1)} n: (count v) h: (sum (if (like (lower u) "*.php*") 1 0))}))
 (set OT (select {from: TT by: {ek: (if (== u "") 5 (like (lower u) "https*") 0 3) hq: (if (nil? (str-find u "?")) 0 1)} n: (count v) h: (sum (if (like (lower u) "*.php*") 1 0))}))
+(all (map (fn [c] (same (at OS c) (at OI c))) ['hq 'n 'h])) -- true
+(same (at OS 'ek) (at (select {from: OI x: (if (== ek 500) 5 ek)}) 'x)) -- true
+(set OS (select {from: OS asc: [ek hq]}))
+(set OT (select {from: OT asc: [ek hq]}))
 (all (map (fn [c] (same (at OS c) (at OT c))) (cols OS))) -- true
 (sum (at OS 'n)) -- 6000
 ;; desc: on a narrowed key
