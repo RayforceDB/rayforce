@@ -378,9 +378,10 @@
 (set BT (select {from: TT by: {hq: (not (nil? (str-find u "?")))} h1: (sum (if (like (lower u) "*.php*") 1 0)) h2: (max (if (like (lower u) "*.php*") 1 0)) n: (count v) asc: hq}))
 (all (map (fn [c] (same (at BS c) (at BT c))) (cols BS))) -- true
 (>= (- (bh) b0) 2) -- true
-;; a BOOL key, and a sum whose value a max reads too (one node of the
-;; plan, kept I64 for both): nothing narrowed
-(- (nw) n0) -- 0
+;; a BOOL key is not narrowed; the sum's input is, and the max of the same
+;; expression reads a node of its own, an I64 (the types above are the STR
+;; copy's)
+(- (nw) n0) -- 1
 ;; a key read by nothing but the grouping and the order, and a sum or a
 ;; mean of such a value, are made a byte a row (a U8 where an I64 takes
 ;; eight); the answer has its I64 keys.  A key another key reads stays I64.
