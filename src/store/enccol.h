@@ -97,7 +97,8 @@ typedef struct ray_enccol_s {
     struct ray_enccol_s* dec_next;
     _Atomic(bool)   dec_listed;
     _Atomic(uint64_t) dec_used;     /* the statement that last asked for the decode */
-    _Atomic(bool)   text_key;       /* a key reads its strings (ray_enccol_note_text_key) */
+    _Atomic(bool)   text_key;       /* a key reads its strings (ray_enccol_take_text_keys) */
+    uint64_t        text_stmt;      /* the statement its text keys last took it in, + 1 (under the lock) */
     _Atomic(uint64_t) decoded_bytes;  /* bytes produced by this column's vector decodes */
     /* the first rows a take: read, whole vectors decoded (ray_enccol_head_put):
      * at most RAY_ENCCOL_HEAD_MAX rows and RAY_ENCCOL_HEAD_BYTES, under the
@@ -315,20 +316,19 @@ void ray_enccol_head_refuse(ray_t* encv, int64_t n);
  * size at once and is dropped at the statement's end, so every query pays
  * it again.  Metadata only. */
 bool   ray_enccol_decode_kept(ray_t* encv);
-/* The same for twice that budget (a quarter of the anonymous watermark):
- * the bound up to which a key that reads a SYM column's strings decodes
- * the column whole rather than by range (key_eval_by_range), the per-code
- * paths then reading each entry the rows use once, in dictionary order,
- * where each range would read its own entries again.  Past the kept
- * budget that decode is dropped at the statement's end.  Metadata only. */
-bool   ray_enccol_decode_fits_twice(ray_t* encv);
-/* A SYM column a key reads the strings of, decoded whole for it rather
- * than by range (key_range_plan): from now on its decode counts half its
- * bytes against the kept budget, in ray_enccol_cache_trim and in
- * ray_enccol_decode_kept, so that one within twice the budget stays from
- * one statement to the next and the next such key reads it again from
- * memory, its entries from the page cache. */
-void   ray_enccol_note_text_key(ray_t* encv);
+/* The SYM columns n encs whose strings a key reads, each read by range
+ * otherwise (not decoded, past the kept budget): whether the key may
+ * decode them whole instead (key_range_plan), the per-code paths then
+ * reading each entry the rows use once, in dictionary order, where each
+ * range reads its own entries again.  Yes while the whole decodes the text
+ * keys of this statement took, these with them, stay within twice the kept
+ * budget (a quarter of the anonymous watermark): the trim that would drop
+ * them runs only at the statement's end.  Taken, each column is marked,
+ * and from then on ray_enccol_cache_trim counts its decode at half its
+ * bytes, so that one within twice the budget stays from one statement to
+ * the next and the next such key reads it from memory.  The other readers
+ * (ray_enccol_decode_kept) count it whole.  Metadata only. */
+bool   ray_enccol_take_text_keys(ray_t* const* encs, int n);
 /* Test hook: a positive budget replaces the eighth of the watermark in
  * ray_enccol_decode_kept until reset to 0. */
 void   ray_enccol_test_kept_limit(int64_t bytes);

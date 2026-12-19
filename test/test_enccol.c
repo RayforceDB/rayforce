@@ -2391,43 +2391,54 @@ static test_result_t test_cache_trim_at_boundary(void) {
     PASS();
 }
 
-/* A SYM column a key reads the strings of (ray_enccol_note_text_key):
- * its decode counts half its bytes, in the trim and in the keep decision,
- * so a budget it is past but within twice keeps it from then on. */
+/* SYM columns a key reads the strings of (ray_enccol_take_text_keys):
+ * whole decodes taken while those of one statement stay within twice the
+ * kept budget, a column taken again in it counted once, the budget anew
+ * after a boundary; a taken column's decode counts half its bytes in the
+ * trim, so a budget it is past but within twice keeps it.  The keep
+ * decision of the other readers counts it whole. */
+static ray_t* text_key_col(const char* name, ray_t* v) {
+    const char* p = ray_test_tmp(name);
+    if (ray_col_save_gen(v, p, 2) != RAY_OK) return NULL;
+    return ray_col_mmap_splayed_dom(p, ray_sym_runtime_domain());
+}
 static test_result_t test_cache_trim_text_key(void) {
     const int64_t n = 70000;
     ray_t* v = ray_sym_vec_new(RAY_SYM_W16, n);
     v->len = n;
     for (int64_t i = 0; i < n; i++) ray_write_sym(ray_data(v), i, 1 + (i * 7919) % 4, RAY_SYM, v->attrs);
-    const char* p = ray_test_tmp(ENCCOL_TMP "/tk");
-    TEST_ASSERT_TRUE(ray_col_save_gen(v, p, 2) == RAY_OK);
-    ray_t* c = ray_col_mmap_splayed_dom(p, ray_sym_runtime_domain());
+    ray_t* c = text_key_col(ENCCOL_TMP "/tk", v);
+    ray_t* d = text_key_col(ENCCOL_TMP "/tl", v);
     TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->type == RAY_ENCCOL && ray_enccol_of(c)->type == RAY_SYM);
-    trim_with(1);
+    TEST_ASSERT_TRUE(d && !RAY_IS_ERR(d) && d->type == RAY_ENCCOL);
+    trim_with(1);                                   /* a boundary: nothing taken, nothing kept */
+    /* a budget each decode (n * 2 bytes) is past, twice it one only */
+    ray_enccol_test_kept_limit(n * 2 * 3 / 4);
+    TEST_ASSERT_TRUE(ray_enccol_take_text_keys(&c, 1));
+    TEST_ASSERT_FALSE(ray_enccol_take_text_keys(&d, 1));   /* the two past twice */
+    TEST_ASSERT_TRUE(ray_enccol_take_text_keys(&c, 1));    /* taken: counted once */
+    ray_t* both[2] = { c, d };
+    TEST_ASSERT_FALSE(ray_enccol_take_text_keys(both, 2));
+    TEST_ASSERT_FALSE(ray_enccol_decode_kept(c));          /* the other readers: whole */
     ray_t* m = ray_enccol_materialize(c);
     TEST_ASSERT_TRUE(m && !RAY_IS_ERR(m) && m->len == n);
     TEST_ASSERT_TRUE(memcmp(ray_data(m), ray_data(v), (size_t)n * 2) == 0);
     int64_t one = ray_enccol_cache_bytes();
     TEST_ASSERT_TRUE(one >= n * 2);
-    /* the keep decision (its decode's n * 2 bytes) under a budget it is
-     * past but within twice; the trim (the decode's block) under one */
-    ray_enccol_test_kept_limit(n * 2 * 3 / 4);
-    TEST_ASSERT_FALSE(ray_enccol_decode_kept(c));
-    TEST_ASSERT_TRUE(ray_enccol_decode_fits_twice(c));
-    int64_t wm = 8 * (one * 3 / 4);                 /* an eighth kept */
+    ray_t* md = ray_enccol_materialize(d);
+    TEST_ASSERT_TRUE(md && !RAY_IS_ERR(md));
+    TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), 2 * one);
+    int64_t wm = 8 * (one * 3 / 4);                 /* an eighth: past one, within twice */
     trim_with(wm);
-    TEST_ASSERT_NULL(ray_enccol_decoded_peek(c));   /* dropped as before */
-    ray_enccol_note_text_key(c);
-    TEST_ASSERT_TRUE(ray_enccol_decode_kept(c));
-    ray_enccol_test_kept_limit(0);
-    ray_t* m2 = ray_enccol_materialize(c);
-    TEST_ASSERT_TRUE(m2 && !RAY_IS_ERR(m2) && memcmp(ray_data(m2), ray_data(v), (size_t)n * 2) == 0);
-    trim_with(wm);
-    TEST_ASSERT_EQ_PTR(ray_enccol_decoded_peek(c), m2);   /* kept: half its bytes count */
-    TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), one);      /* reported whole */
+    TEST_ASSERT_EQ_PTR(ray_enccol_decoded_peek(c), m);     /* taken: half its bytes count */
+    TEST_ASSERT_NULL(ray_enccol_decoded_peek(d));          /* not taken: dropped */
+    TEST_ASSERT_EQ_I(ray_enccol_cache_bytes(), one);       /* reported whole */
+    TEST_ASSERT_TRUE(ray_enccol_take_text_keys(&d, 1));    /* a new statement's budget */
     trim_with(4 * (one * 3 / 4));                   /* past twice: dropped */
     TEST_ASSERT_NULL(ray_enccol_decoded_peek(c));
+    ray_enccol_test_kept_limit(0);
     ray_release(c);
+    ray_release(d);
     ray_release(v);
     PASS();
 }

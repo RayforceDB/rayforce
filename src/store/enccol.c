@@ -145,7 +145,7 @@ static int64_t dec_total_locked(void) {
 }
 
 /* What a decode counts against the kept budget: half its bytes for a
- * column a key reads the strings of (ray_enccol_note_text_key). */
+ * column a key reads the strings of (ray_enccol_take_text_keys). */
 static int64_t dec_weight(const ray_enccol_t* e) {
     int64_t b = dec_bytes(e);
     return atomic_load_explicit(&e->text_key, memory_order_relaxed) ? b / 2 : b;
@@ -172,6 +172,13 @@ int64_t ray_enccol_cache_bytes(void) {
  * fast. */
 #define ENC_DEC_KEEP_DIV 8
 
+/* The trims that ran past their checks (a statement boundary with nothing
+ * on the stack), and the whole decodes the text keys took since the last
+ * (ray_enccol_take_text_keys), in bytes; under the decode list's lock. */
+static uint64_t g_dec_boundary;
+static uint64_t g_text_stmt;
+static double   g_text_sum;
+
 void ray_enccol_cache_trim(void) {
     uint64_t stmt = atomic_fetch_add_explicit(&g_dec_stmt, 1, memory_order_relaxed);
     int64_t wm = ray_heap_anon_watermark();
@@ -180,6 +187,7 @@ void ray_enccol_cache_trim(void) {
     if (atomic_load_explicit(&ray_parallel_flag, memory_order_acquire) != 0) return;
     int64_t cap = wm / ENC_DEC_KEEP_DIV;
     dec_lock();
+    g_dec_boundary++;                     /* a new budget for the text keys */
     int64_t total = dec_weight_total_locked();
     while (total > cap) {
         ray_enccol_t* v = NULL;
@@ -2969,33 +2977,48 @@ bool ray_enccol_head_fits(ray_t* encv, int64_t n) {
     return enc_head_bytes(encv, n) + 64.0 <= (double)RAY_ENCCOL_HEAD_BYTES;
 }
 
-/* A whole decode of the column within `times` the budget of the kept
- * decodes. */
-static bool enc_decode_within(ray_t* encv, int64_t times) {
-    ray_enccol_t* e = ray_enccol_of(encv);
-    if (!e) return true;
+/* The budget of the kept decodes: the test budget, or an eighth of the
+ * watermark; -1 without a watermark (everything is kept). */
+static int64_t enc_kept_cap(void) {
     int64_t cap = atomic_load_explicit(&g_kept_limit_test, memory_order_relaxed);
-    if (cap <= 0) {
-        int64_t wm = ray_heap_anon_watermark();
-        if (wm <= 0) return true;             /* no watermark keeps everything */
-        cap = wm / ENC_DEC_KEEP_DIV;          /* ray_enccol_cache_trim's budget */
-    }
-    return enc_decode_bytes(encv) <= (double)cap * (double)times;
+    if (cap > 0) return cap;
+    int64_t wm = ray_heap_anon_watermark();
+    return wm > 0 ? wm / ENC_DEC_KEEP_DIV : -1;   /* ray_enccol_cache_trim's budget */
 }
 
 bool ray_enccol_decode_kept(ray_t* encv) {
     ray_enccol_t* e = ray_enccol_of(encv);
-    return enc_decode_within(encv, e && atomic_load_explicit(&e->text_key, memory_order_relaxed) ? 2 : 1);
+    if (!e) return true;
+    int64_t cap = enc_kept_cap();
+    if (cap < 0) return true;                 /* no watermark keeps everything */
+    return enc_decode_bytes(encv) <= (double)cap;
 }
 
-void ray_enccol_note_text_key(ray_t* encv) {
-    ray_enccol_t* e = ray_enccol_of(encv);
-    if (e && e->type == RAY_SYM && e->kind != RAY_ENCCOL_PARTED)
-        atomic_store_explicit(&e->text_key, true, memory_order_relaxed);
-}
 
-bool ray_enccol_decode_fits_twice(ray_t* encv) {
-    return enc_decode_within(encv, 2);
+bool ray_enccol_take_text_keys(ray_t* const* encs, int n) {
+    int64_t cap = enc_kept_cap();
+    if (cap < 0) return true;
+    dec_lock();
+    uint64_t stmt = g_dec_boundary + 1;       /* 0: never taken */
+    if (g_text_stmt != stmt) { g_text_stmt = stmt; g_text_sum = 0; }
+    double add = 0;
+    bool ok = true;
+    for (int i = 0; i < n && ok; i++) {
+        ray_enccol_t* e = ray_enccol_of(encs[i]);
+        if (!e || e->type != RAY_SYM || e->kind == RAY_ENCCOL_PARTED) ok = false;
+        else if (e->text_stmt != stmt) add += enc_decode_bytes(encs[i]);   /* not taken yet */
+    }
+    ok = ok && g_text_sum + add <= 2.0 * (double)cap;
+    if (ok) {
+        g_text_sum += add;
+        for (int i = 0; i < n; i++) {
+            ray_enccol_t* e = ray_enccol_of(encs[i]);
+            e->text_stmt = stmt;
+            atomic_store_explicit(&e->text_key, true, memory_order_relaxed);
+        }
+    }
+    dec_unlock();
+    return ok;
 }
 
 void ray_enccol_adopt_domain(ray_t* out, ray_t* encv) {
