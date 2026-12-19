@@ -3674,6 +3674,10 @@ out:
  * (ray_str_code_narrow_set), and whether one was. */
 static _Thread_local const ray_op_t* g_sc_narrow_op;
 static _Thread_local bool g_sc_narrowed;
+static _Atomic(int64_t) ray_string_str_code_narrowed_ctr = 0;
+int64_t ray_string_str_code_narrowed(void) {
+    return atomic_load_explicit(&ray_string_str_code_narrowed_ctr, memory_order_relaxed);
+}
 void ray_str_code_narrow_set(const ray_op_t* op) { g_sc_narrow_op = op; g_sc_narrowed = false; }
 bool ray_str_code_narrowed(void) { return g_sc_narrowed; }
 
@@ -3695,7 +3699,10 @@ ray_t* ray_str_code_exec(ray_graph_t* g, ray_op_t* op) {
         bool narrow = op == g_sc_narrow_op && !shared && op->out_type == RAY_I64 && p->small &&
                       p->smin >= 0 && p->smax <= 255;
         r = sc_run(g, p, narrow ? RAY_U8 : op->out_type);
-        if (narrow && r && !RAY_IS_ERR(r)) g_sc_narrowed = true;
+        if (narrow && r && !RAY_IS_ERR(r)) {
+            g_sc_narrowed = true;
+            atomic_fetch_add_explicit(&ray_string_str_code_narrowed_ctr, 1, memory_order_relaxed);
+        }
     }
     scratch_free(hdr);
     return r;

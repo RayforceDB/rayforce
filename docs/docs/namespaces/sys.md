@@ -149,6 +149,7 @@ watermark, a few diagnostic counters and the symbol-table size, all `i64`:
 | `str-code-runs` | Diagnostic: BOOL or I64 values computed from one SYM column's string alone (`like` of a `lower`, `strlen`, `str-find`, `replace` inside `strlen`, an `if` chain of such predicates with integer arms, and arithmetic or comparisons of them with constants) that ran once per symbol the rows use, in dictionary order, with nothing interned — one per value, not per symbol. A bare `like`, `==` or `!=` of the column keeps its own per-symbol kernel and is not counted. |
 | `str-code-rounds` | Diagnostic: the rounds of symbols those runs evaluated: one per run, more when the values of the symbols used would take more than an eighth of the memory the query may plan for. |
 | `str-code-batch-hits` | Diagnostic: those runs that took their values from one sweep of the column's dictionary shared by a grouped select's keys and outputs that read the same column's strings, instead of a sweep of their own. |
+| `str-code-narrowed` | Diagnostic: those runs whose value, an `if` of integer constants within a byte, was made a byte a row because only its values are read: a grouped select's key that no other clause reads (answered as I64), or the input of a `sum` or `avg`. |
 | `sym-count` | Entries in the global symbol table. |
 | `sym-bytes` | Bytes held by the symbol table's string arena (every interned name). |
 
@@ -180,6 +181,7 @@ symbol table where it found it.
 ;;     window-perpart-runs: 0, join-perpart-runs: 0,
 ;;     sym-map-runs: 0, sym-map-row-runs: 0, sym-map-same-runs: 0,
 ;;     str-code-runs: 0, str-code-rounds: 0, str-code-batch-hits: 0,
+;;     str-code-narrowed: 0,
 ;;     sym-count: 424, sym-bytes: 30336}
 ```
 

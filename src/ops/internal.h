@@ -2217,6 +2217,8 @@ int64_t ray_string_str_code_batch_hits(void);
  * a sum or a mean); ray_str_code_narrowed: whether it was. */
 void    ray_str_code_narrow_set(const ray_op_t* op);
 bool    ray_str_code_narrowed(void);
+/* the values made so, over all queries: (.sys.mem)'s str-code-narrowed */
+int64_t ray_string_str_code_narrowed(void);
 /* The opcodes a value of ray_str_code_exec can have at its root. */
 static inline bool ray_str_code_root(uint16_t opc) {
     switch (opc) {
