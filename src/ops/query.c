@@ -60675,66 +60675,87 @@ static int64_t select_count_col(ray_t* val, ray_t* tbl) {
 }
 
 /* `dict` with every output select_count_col names, whose column is not
- * among keep[0..n_keep), counting the first kept column it takes the same
- * way instead; NULL when there is none (or no such kept column), an owned
- * error on oom. */
+ * among keep[0..n_keep), counting a kept column instead: the first of a
+ * fixed-width type (boolean, integer, float, temporal) the count takes as
+ * it takes c, so the counted input of the group stays a plain fixed-width
+ * column.  NULL when no output needs it or no kept column qualifies (the
+ * caller then keeps the counted columns), an owned error on oom. */
 static ray_t* select_count_kept(ray_t* dict, ray_t* tbl, const int64_t* keep, int n_keep) {
     ray_t* keys = ray_dict_keys(dict);
     ray_t* vals = ray_dict_vals(dict);
     if (n_keep <= 0 || !keys || !vals || vals->type != RAY_LIST) return NULL;
     int64_t nv = ray_len(vals);
     ray_t** vs = (ray_t**)ray_data(vals);
-    bool any = false;
-    for (int64_t i = 0; i < nv && !any; i++) {
+    int64_t head = -1;                        /* the head of one such output */
+    for (int64_t i = 0; i < nv && head < 0; i++) {
         int64_t c = select_count_col(vs[i], tbl);
         if (c < 0) continue;
-        any = true;
-        for (int j = 0; j < n_keep; j++) if (keep[j] == c) { any = false; break; }
+        bool kept = false;
+        for (int j = 0; j < n_keep && !kept; j++) kept = keep[j] == c;
+        if (!kept) head = i;
     }
-    if (!any) return NULL;
+    if (head < 0) return NULL;
+    /* the replacement, probed with the head of that output */
+    ray_t* probe = ray_list_new(2);
+    if (!probe || RAY_IS_ERR(probe)) return probe ? probe : ray_error("oom", NULL);
+    ray_t** pe = (ray_t**)ray_data(probe);
+    pe[0] = ((ray_t**)ray_data(vs[head]))[0];
+    ray_retain(pe[0]);
+    probe->len = 1;
+    int64_t rep = -1;
+    for (int j = 0; j < n_keep && rep < 0; j++) {
+        ray_col_meta_t m;
+        if (!ray_table_col_meta(tbl, keep[j], &m)) continue;
+        int8_t t = RAY_IS_PARTED(m.type) ? (int8_t)RAY_PARTED_BASETYPE(m.type) : m.type;
+        if (!(t == RAY_BOOL || t == RAY_U8 || t == RAY_I16 || t == RAY_I32 || t == RAY_I64 ||
+              t == RAY_F32 || t == RAY_F64 || t == RAY_DATE || t == RAY_TIME ||
+              t == RAY_TIMESTAMP || t == RAY_TIMESPAN)) continue;
+        ray_t* k = ray_sym(keep[j]);
+        if (!k || RAY_IS_ERR(k)) {
+            if (k) ray_error_free(k);
+            ray_release(probe);
+            return ray_error("oom", NULL);
+        }
+        pe[1] = k;
+        probe->len = 2;
+        if (select_count_col(probe, tbl) == keep[j]) rep = j;
+        else { ray_release(k); pe[1] = NULL; probe->len = 1; }
+    }
+    if (rep < 0) { ray_release(probe); return NULL; }
     ray_t* nl = ray_list_new((int32_t)nv);
-    if (!nl || RAY_IS_ERR(nl)) return nl ? nl : ray_error("oom", NULL);
+    if (!nl || RAY_IS_ERR(nl)) { ray_release(probe); return nl ? nl : ray_error("oom", NULL); }
     ray_t** out = (ray_t**)ray_data(nl);
     for (int64_t i = 0; i < nv; i++) {
         int64_t c = select_count_col(vs[i], tbl);
         bool kept = c < 0;
         for (int j = 0; j < n_keep && !kept; j++) kept = keep[j] == c;
-        ray_t* e = NULL;
-        if (!kept) {
-            /* the first kept column the count takes as plainly as c */
-            for (int j = 0; j < n_keep; j++) {
-                e = ray_list_new(2);
-                ray_t* k = e && !RAY_IS_ERR(e) ? ray_sym(keep[j]) : NULL;
-                if (!k || RAY_IS_ERR(k)) {
-                    if (e && !RAY_IS_ERR(e)) ray_release(e);
-                    if (k) ray_release(k);
-                    nl->len = i;
-                    ray_release(nl);
-                    return ray_error("oom", NULL);
-                }
-                ray_t** ee = (ray_t**)ray_data(e);
-                ee[0] = ((ray_t**)ray_data(vs[i]))[0];
-                ray_retain(ee[0]);
-                ee[1] = k;
-                e->len = 2;
-                if (select_count_col(e, tbl) == keep[j]) break;
-                ray_release(e);
-                e = NULL;
-            }
-            if (!e) {                   /* none: c stays, and is gathered */
+        ray_t* e = vs[i];
+        if (!kept && ((ray_t**)ray_data(vs[i]))[0] != pe[0]) {
+            /* another head naming count: its own (count <rep>) */
+            e = ray_list_new(2);
+            if (!e || RAY_IS_ERR(e)) {
                 nl->len = i;
                 ray_release(nl);
-                return NULL;
+                ray_release(probe);
+                if (e) ray_error_free(e);
+                return ray_error("oom", NULL);
             }
+            ray_t** ee = (ray_t**)ray_data(e);
+            ee[0] = ((ray_t**)ray_data(vs[i]))[0];
+            ee[1] = pe[1];
+            ray_retain(ee[0]);
+            ray_retain(ee[1]);
+            e->len = 2;
         } else {
-            e = vs[i];
+            if (!kept) e = probe;
             ray_retain(e);
         }
         out[i] = e;
     }
     nl->len = nv;
+    ray_release(probe);
     ray_retain(keys);
-    return ray_dict_new(keys, nl);
+    return ray_dict_new(keys, nl);   /* consumes keys and nl, on failure too */
 }
 
 /* ──────────────────────────────────────────────────────────────────────
