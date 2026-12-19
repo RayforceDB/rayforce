@@ -4206,12 +4206,31 @@ static test_result_t test_ipc_send_deadline_accept_race(void) {
     PASS();
 }
 
+/* The socket that holds refused_connect's port until just before the
+ * connect; -1 once released. */
+static int burst_reserved = -1;
+
+/* Starts the peer, then releases the reserved port.  burst_run calls it
+ * after its own listener holds a port (so that listener cannot take the
+ * reserved one) and right before the client connects. */
+static ray_err_t burst_start_release(ray_thread_t* t, ray_thread_fn fn, void* arg) {
+    ray_err_t err = ray_thread_create(t, fn, arg);
+    if (burst_reserved >= 0) {
+        ray_sock_close((ray_sock_t)burst_reserved);
+        burst_reserved = -1;
+    }
+    return err;
+}
+
 /* Negative control: the connect is refused (nothing listens on the port the
  * client dials).  The peer must not wait out its accept deadline: the join
  * returns at once, and the whole burst ends well inside a second. */
 static test_result_t test_ipc_send_deadline_refused_connect(void) {
-    /* Hold the port without listening so even the burst's own listener
-     * cannot claim it between selection and connect. */
+    /* Hold the port without listening, so the burst's own listener cannot
+     * claim it between selection and connect.  The hold is released before
+     * the connect: a SYN to a port bound but not listening is refused on
+     * Linux, but macOS (BSD) drops it, so the connect would run to its
+     * timeout instead of being refused. */
     int reserved = socket(AF_INET, SOCK_STREAM, 0);
     TEST_ASSERT(reserved >= 0, "create a reservation socket");
     struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
@@ -4219,11 +4238,14 @@ static test_result_t test_ipc_send_deadline_refused_connect(void) {
                     ? ray_test_listen_port(reserved) : 0;
     if (!dead) ray_sock_close(reserved);
     TEST_ASSERT(dead != 0, "reserve a loopback port");
+    burst_reserved = reserved;
     burst_out_t o;
     int64_t t0 = ray_time_now_ms();
-    burst_run(&o, 2, 100, 1000, dead, ray_thread_create);
+    burst_run(&o, 2, 100, 1000, dead, burst_start_release);
     int64_t took = ray_time_now_ms() - t0;
-    ray_sock_close(reserved);
+    /* Still held only when burst_run stopped before starting the peer. */
+    if (burst_reserved >= 0) ray_sock_close((ray_sock_t)burst_reserved);
+    burst_reserved = -1;
     TEST_ASSERT(o.setup && o.started, "frames built, listening, and the peer started");
     TEST_ASSERT_FMT(o.h < 0, "the connect to the reserved port succeeded (handle %lld)",
                     (long long)o.h);
