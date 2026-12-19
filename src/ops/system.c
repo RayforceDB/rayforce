@@ -1673,6 +1673,8 @@ ray_t* ray_memstat_fn(ray_t** args, int64_t n) {
          * their rounds of codes (ops/string.c) */
         { "str-code-runs",       13, ray_string_str_code_runs() },
         { "str-code-rounds",     15, ray_string_str_code_rounds() },
+        /* ...and those served by their select's batch sweep */
+        { "str-code-batch-hits", 19, ray_string_str_code_batch_hits() },
         /* the global symbol table: entries and the bytes of their strings,
          * so a test can assert that a query leaves it where it found it */
         { "sym-count",        9, (int64_t)ray_sym_count()       },

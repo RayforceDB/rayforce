@@ -62257,6 +62257,53 @@ ray_t* select_cell_rows(ray_t* dict, ray_t* kept, const take_pre_t* tp, bool has
     return r;
 }
 
+/* ---- a select's string values of one SYM column, swept together ----
+ *
+ * The values the by-dict select below evaluates over `tbl` (its keys, and
+ * the outputs with the values inside them): each largest one that is a
+ * BOOL or I64 of one SYM column's string per code (ray_str_code_batch_candidate) is
+ * compiled, as the key's evaluation and the grouping compile it, and the
+ * plans go to ray_str_code_batch_build — one sweep of the dictionary for
+ * those that read its strings, where each would otherwise sweep it on its
+ * own.  The values themselves are evaluated as before, and take what the
+ * sweep kept. */
+#define SCB_MAX 16
+typedef struct {
+    ray_t*        tbl;
+    ray_graph_t*  gs[SCB_MAX];
+    ray_op_t*     ops[SCB_MAX];
+    int           n;
+} scb_ctx_t;
+
+static void scb_walk(scb_ctx_t* x, ray_t* v, int depth) {
+    if (!v || v->type != RAY_LIST || ray_len(v) < 2 || depth > 8 || x->n >= SCB_MAX) return;
+    ray_graph_t* g = ray_graph_new(x->tbl);
+    if (!g) return;
+    g->if_cell_catch = true;   /* compiled, run later by the select */
+    ray_op_t* op = compile_expr_dag(g, v);
+    if (op && !g->compile_err) op = ray_optimize(g, op);
+    if (op && !g->compile_err && ray_str_code_batch_candidate(g, op)) {
+        x->gs[x->n] = g;
+        x->ops[x->n] = op;
+        x->n++;
+        return;
+    }
+    ray_graph_free(g);
+    ray_t** el = (ray_t**)ray_data(v);
+    for (int64_t i = 1; i < ray_len(v); i++) scb_walk(x, el[i], depth + 1);
+}
+
+static void select_str_code_batch(ray_t* tbl, ray_t* const* vals, int64_t nv) {
+    scb_ctx_t x;
+    memset(&x, 0, sizeof x);
+    x.tbl = tbl;
+    /* a value that runs code (a helper) is left to its own evaluation */
+    for (int64_t i = 0; i < nv; i++)
+        if (!clause_runs_code_in(vals[i], tbl, true)) scb_walk(&x, vals[i], 0);
+    if (x.n >= 2) ray_str_code_batch_build(x.gs, x.ops, x.n);
+    for (int i = 0; i < x.n; i++) ray_graph_free(x.gs[i]);
+}
+
 /* exec_if's signal for a cell of a LIST column is made only in a plan
  * whose caller reads it (if_cell_catch), each inside a select or an
  * update; should one get past them it is a type error, never the
@@ -62275,7 +62322,9 @@ static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan) {
      * own projection loop. It must not read the outer filter's rows. */
     ray_t* outer_sel = g_rowif_sel;
     g_rowif_sel = NULL;
+    void* scb = ray_str_code_batch_open();   /* this select's batch, if it builds one */
     ray_t* r = if_cell_escaped(ray_select_body(args, n, plan, &own));
+    ray_str_code_batch_close(scb);
     g_rowif_sel = outer_sel;
     select_fnlit_end(fnlit_was);
     if (RAY_UNLIKELY(own.deferred)) {
@@ -63674,6 +63723,28 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
                 ray_release(tbl);
                 DICT_VIEW_CLOSE(dv); DICT_VIEW_CLOSE(byv); return berr;
             }
+        }
+        /* The keys and the outputs, over the rows the where: kept (none
+         * left to select): their string values of one SYM column swept
+         * together (select_str_code_batch) */
+        if (!where_expr && n_out > 0) {
+            ray_t* sv_hdr = NULL;
+            ray_t** svals = (ray_t**)scratch_alloc(&sv_hdr, (size_t)(nk + dict_n) * sizeof(ray_t*));
+            int64_t n_sv = 0;
+            /* a key evaluated a range of rows at a time reads no whole column */
+            for (int64_t i = 0; svals && i < nk; i++) {
+                ray_t* v = d_elems[i * 2 + 1];
+                key_range_plan_t kp;
+                if (!bydict_enc_rename(v, tbl) && !key_range_plan(v, tbl, &kp)) svals[n_sv++] = v;
+            }
+            for (int64_t i = 0; svals && i + 1 < dict_n; i += 2) {
+                int64_t kid = dict_elems[i]->i64;
+                if (kid == from_id || kid == where_id || kid == by_id || kid == take_id ||
+                    kid == asc_id || kid == desc_id || kid == nearest_id) continue;
+                svals[n_sv++] = dict_elems[i + 1];
+            }
+            if (svals) select_str_code_batch(tbl, svals, n_sv);
+            if (sv_hdr) scratch_free(sv_hdr);
         }
 
         by_sym_vec_owned = ray_vec_new(RAY_SYM, nk);
