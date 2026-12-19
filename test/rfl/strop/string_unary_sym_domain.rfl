@@ -304,7 +304,7 @@
 ;; operators answer (a bitmap of it would outweigh the rows).
 (set scr (fn [] (at (.sys.mem) 'str-code-runs)))
 (set same (fn [a b] (and (== (type a) (type b)) (and (== (count a) (count b)) (all (== a b))))))
-(count ['TM 'A 'B 'NS 'NT 'NF 'GS 'GT 'KS 'KT 'f 'np 'k 'c 'd 'n 'b 'kind 'lb 'sc 'hq 'al 'hh 'm 'TF 'PS 'PT 'TP 'TQ 'c0 'm0 'bh 'b0 'BS 'BT 'h1 'h2 'QS 'QT 'a 's2]) -- 41
+(count ['TM 'A 'B 'NS 'NT 'NF 'GS 'GT 'KS 'KT 'f 'np 'k 'c 'd 'n 'b 'kind 'lb 'sc 'hq 'al 'hh 'm 'TF 'PS 'PT 'TP 'TQ 'c0 'm0 'bh 'b0 'BS 'BT 'h1 'h2 'QS 'QT 'a 's2 'TU 'TUS 'TUT 'w8 'ek 'OS 'OT 'DS 'DT 'ZS 'ZT 's 'ur 'TR 'TRT 'RS 'RT]) -- 58
 (set qt (fn [j] (if (== 0 (% j 11)) "" (concat (format "%://Host%.Org/P%" (if (== 0 (% j 3)) "HTTPS" "http") (% j 13) j) (at [".HTML" ".php" "/" ".Asp?x=1" "?a=1&b=2" "?a=1&b=2&c=3&d"] (% j 6))))))
 (set ut (map (fn [k] (qt (% (* 7 k) 1500))) i))
 (set TM (table [u v] (list (as 'SYM ut) i)))
@@ -384,6 +384,53 @@
 (set QT (select {from: TT by: {sc: (if (like (lower u) "https://*") 1 (like u "http://*") 2 3) s2: (* sc 100)} n: (count v) asc: s2}))
 (all (map (fn [c] (same (at QS c) (at QT c))) (cols QS))) -- true
 (at QS 's2) -- [100 200 300]
+;; a by-dict alias of a column the table has is refused before any key is
+;; evaluated, so a narrowed key never shares its name with a real column
+(set TU (table [u w8 v] (list (as 'SYM ut) (as 'U8 (% i 7)) i)))
+(select {from: TU by: {w8: (if (like u "x*") 1 0)}}) !- domain
+;; a select of keys alone over a table with a real U8 column: the narrowed
+;; key comes back I64, the U8 column stays U8, the rows as the STR copy's
+(.db.splayed.set "/tmp/rf_test_strcode/tu/" TU "/tmp/rf_test_strcode/tu.sym")
+(set TUS (.db.splayed.get "/tmp/rf_test_strcode/tu/" "/tmp/rf_test_strcode/tu.sym"))
+(set TUT (table [u w8 v] (list (as 'STR ut) (as 'U8 (% i 7)) i)))
+(set OS (select {from: TUS by: {ek: (if (== u "") 5 (like (lower u) "https*") 0 3)}}))
+(set OT (select {from: TUT by: {ek: (if (== u "") 5 (like (lower u) "https*") 0 3)}}))
+(all (map (fn [c] (same (at OS c) (at OT c))) ['ek 'w8 'v])) -- true
+(type (at OS 'ek)) -- 'I64
+(type (at OS 'w8)) -- 'U8
+;; no asc: or desc:: the groups come in the order the I64 keys give them,
+;; keys whose first-seen order is not their ascending one
+(set OS (select {from: TS by: {ek: (if (== u "") 5 (like (lower u) "https*") 0 3) hq: (if (nil? (str-find u "?")) 0 1)} n: (count v) h: (sum (if (like (lower u) "*.php*") 1 0))}))
+(set OT (select {from: TT by: {ek: (if (== u "") 5 (like (lower u) "https*") 0 3) hq: (if (nil? (str-find u "?")) 0 1)} n: (count v) h: (sum (if (like (lower u) "*.php*") 1 0))}))
+(all (map (fn [c] (same (at OS c) (at OT c))) (cols OS))) -- true
+(sum (at OS 'n)) -- 6000
+;; desc: on a narrowed key
+(set DS (select {from: TS by: {sc: (if (like (lower u) "https://*") 1 (like u "http://*") 2 3)} n: (count v) desc: sc}))
+(set DT (select {from: TT by: {sc: (if (like (lower u) "https://*") 1 (like u "http://*") 2 3)} n: (count v) desc: sc}))
+(all (map (fn [c] (same (at DS c) (at DT c))) (cols DS))) -- true
+(at DS 'sc) -- [3 2 1]
+(at (at DS 'n) 0) -- (sum (== 0 (% jj 11)))
+(at (at DS 'n) 1) -- (sum (and (!= 0 (% jj 3)) (!= 0 (% jj 11))))
+(at (at DS 'n) 2) -- (sum (and (== 0 (% jj 3)) (!= 0 (% jj 11))))
+;; a keyless sum and mean of such a value: the I64 and F64 the rows give
+(set ZS (select {from: TS s: (sum (if (like (lower u) "*.html*") 1 0)) a: (avg (if (nil? (str-find u "?")) 0 1))}))
+(set ZT (select {from: TT s: (sum (if (like (lower u) "*.html*") 1 0)) a: (avg (if (nil? (str-find u "?")) 0 1))}))
+(all (map (fn [c] (same (at ZS c) (at ZT c))) (cols ZS))) -- true
+(type (at ZS 's)) -- 'I64
+(type (at ZS 'a)) -- 'F64
+(first (at ZS 's)) -- (sum (and (== 0 (% jj 6)) (!= 0 (% jj 11))))
+(first (at ZS 'a)) -- (/ (sum (and (in (% jj 6) [3 4 5]) (!= 0 (% jj 11)))) 6000.0)
+;; the batch over an in-memory column of the global table's symbols
+;; (60000 rows: enough rows for the per-code path over that domain)
+(set ur (at ut (% (til 60000) 6000)))
+(set TR (table [u v] (list (as 'SYM ur) (til 60000))))
+(set TRT (table [u v] (list (as 'STR ur) (til 60000))))
+(set b0 (bh))
+(set RS (select {from: TR by: {sc: (if (like (lower u) "https://*") 1 (like u "http://*") 2 3) hq: (if (nil? (str-find u "?")) 0 1)} n: (count v) hh: (sum (if (like (lower u) "*.html*") 1 0)) where: (!= u "") asc: [sc hq]}))
+(- (bh) b0) -- 3
+(set RT (select {from: TRT by: {sc: (if (like (lower u) "https://*") 1 (like u "http://*") 2 3) hq: (if (nil? (str-find u "?")) 0 1)} n: (count v) hh: (sum (if (like (lower u) "*.html*") 1 0)) where: (!= u "") asc: [sc hq]}))
+(all (map (fn [c] (same (at RS c) (at RT c))) (cols RS))) -- true
+(sum (at RS 'hh)) -- (* 10 (sum (and (== 0 (% jj 6)) (!= 0 (% jj 11)))))
 ;; an if over text literals whose conditions read the column through an
 ;; alias: one program over the used codes, its conditions in turn (no
 ;; lower interned: no sym-map run)

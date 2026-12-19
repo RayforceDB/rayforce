@@ -62331,8 +62331,11 @@ static ray_t* select_widen_keys(ray_t* r, const select_owned_t* own) {
         const uint8_t* src = (const uint8_t*)ray_data(col);
         int64_t* dst = (int64_t*)ray_data(w);
         for (int64_t x = 0; x < col->len; x++) dst[x] = src[x];
-        ray_table_set_col_idx(r, c, w);
+        ray_err_t e = ray_table_set_col_idx(r, c, w);
         ray_release(w);
+        /* a column list it could not copy: the answer's failure, never a
+         * U8 key left in it */
+        if (e != RAY_OK) { ray_release(r); return ray_error(ray_err_code_str(e), NULL); }
     }
     return r;
 }
