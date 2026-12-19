@@ -413,6 +413,12 @@ void ray_eval_refuse(bool on);
  * when the request made none).  Every entry point that parses and
  * evaluates text, or evaluates a received object, calls it. */
 void   ray_eval_request_end(void);
+/* The top-level forms of a script file: `list`, when it is the `do` the
+ * parser wraps them in, has the decode cache trimmed between its forms as
+ * a REPL line has after each (ray_enccol_cache_trim_form); NULL clears it.
+ * A file is otherwise one statement, so the kept decodes and the text
+ * keys' budget (ray_enccol_take_text_keys) would span all of it. */
+void   ray_eval_statement_forms(ray_t* list);
 /* End a request's --query-mem scope (ray_query_mem_begin).  When the request
  * crossed the limit, the interrupt that stopped it is cleared and its result,
  * whatever it is, is released and a limit error returned; else `result`. */

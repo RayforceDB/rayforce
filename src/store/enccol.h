@@ -327,7 +327,15 @@ bool   ray_enccol_decode_kept(ray_t* encv);
  * and from then on ray_enccol_cache_trim counts its decode at half its
  * bytes, so that one within twice the budget stays from one statement to
  * the next and the next such key reads it from memory.  The other readers
- * (ray_enccol_decode_kept) count it whole.  Metadata only. */
+ * (ray_enccol_decode_kept) count it whole.  Metadata only.
+ *
+ * The peak, in real bytes: the kept decodes the trim left, up to twice the
+ * budget when all are text keys' (each counted at half), and the whole
+ * decodes this statement's text keys take, up to twice the budget again --
+ * four times the budget, half the anonymous watermark.  On a 32 GB box
+ * (24 GB watermark, a 3 GB budget) 12 GB of decodes, which leaves 12 GB
+ * under the watermark to the statement's other memory.  The 1B-row query
+ * this was made for holds one 4 GB decode. */
 bool   ray_enccol_take_text_keys(ray_t* const* encs, int n);
 /* Test hook: a positive budget replaces the eighth of the watermark in
  * ray_enccol_decode_kept until reset to 0. */
@@ -346,6 +354,11 @@ void   ray_enccol_test_cache_drop_all(void);
  * (a request served from inside a statement's sync send) or a dispatch is in
  * flight, and without a watermark. */
 void   ray_enccol_cache_trim(void);
+/* The same between two top-level forms of a script file, which runs as
+ * one `do` (ray_eval_statement_forms): the form before has returned, and
+ * the `do`'s own frame is the only evaluation on the stack.  What its
+ * locals hold is not the cache's alone and is not dropped. */
+void   ray_enccol_cache_trim_form(void);
 /* At ray_runtime_destroy, before the heap goes: no column the host did not
  * release stays on the trim's list. */
 void   ray_enccol_runtime_end(void);

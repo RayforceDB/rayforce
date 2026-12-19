@@ -179,11 +179,11 @@ static uint64_t g_dec_boundary;
 static uint64_t g_text_stmt;
 static double   g_text_sum;
 
-void ray_enccol_cache_trim(void) {
+static void enc_cache_trim(bool form) {
     uint64_t stmt = atomic_fetch_add_explicit(&g_dec_stmt, 1, memory_order_relaxed);
     int64_t wm = ray_heap_anon_watermark();
     if (wm <= 0) return;
-    if (ray_eval_depth() > 0) return;     /* a statement is still on the stack */
+    if (!form && ray_eval_depth() > 0) return;   /* a statement is still on the stack */
     if (atomic_load_explicit(&ray_parallel_flag, memory_order_acquire) != 0) return;
     int64_t cap = wm / ENC_DEC_KEEP_DIV;
     dec_lock();
@@ -217,6 +217,14 @@ void ray_enccol_cache_trim(void) {
     }
     dec_unlock();
     (void)stmt;
+}
+
+void ray_enccol_cache_trim(void) {
+    enc_cache_trim(false);
+}
+
+void ray_enccol_cache_trim_form(void) {
+    enc_cache_trim(true);
 }
 
 void ray_enccol_test_cache_drop_all(void) {
