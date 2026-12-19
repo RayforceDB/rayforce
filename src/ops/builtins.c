@@ -1561,13 +1561,14 @@ static bool cast_range_worker(const void* _src_p, void* _dst_p,
         }
         break;
     case RAY_BOOL:
+        /* A null sentinel is not true, as in the atom cast (#3029). */
         switch (in_type) {
         case RAY_U8:    CL(uint8_t,  uint8_t, _v != 0 ? 1 : 0);
-        case RAY_I16:   CL(int16_t,  uint8_t, _v != 0 ? 1 : 0);
+        case RAY_I16:   CL(int16_t,  uint8_t, _v != 0 && _v != NULL_I16);
         case RAY_I32: case RAY_DATE: case RAY_TIME:
-                        CL(int32_t,  uint8_t, _v != 0 ? 1 : 0);
+                        CL(int32_t,  uint8_t, _v != 0 && _v != NULL_I32);
         case RAY_TIMESPAN: case RAY_I64: case RAY_TIMESTAMP:
-                        CL(int64_t,  uint8_t, _v != 0 ? 1 : 0);
+                        CL(int64_t,  uint8_t, _v != 0 && _v != NULL_I64);
         case RAY_F64:   CL(double,   uint8_t, ray_cast_f64_to_bool_null(_v));
         case RAY_F32:   CL(float,    uint8_t, ray_cast_f64_to_bool_null((double)_v));
         }
@@ -2119,12 +2120,9 @@ ray_t* ray_cast_fn(ray_t* type_sym, ray_t* val) {
         }
         ray_release(s2);
         if (tt == -RAY_U8) return ray_u8(0);
-        if (tt == -RAY_BOOL) {
-            /* Numeric and temporal null sentinels are non-zero. Empty
-             * text and zero-payload internal nulls convert to false. */
-            return make_bool((val->type <= -RAY_I16 && val->type >= -RAY_TIMESTAMP) ||
-                             val->type == -RAY_TIMESPAN);
-        }
+        /* BOOL has no null: a null is not true, as `if`, `not` and
+         * `where` read it (#3029). */
+        if (tt == -RAY_BOOL) return make_bool(0);
         if (tt) return ray_typed_null(tt);
         return ray_error("domain", "as: unknown target type name");
     }
