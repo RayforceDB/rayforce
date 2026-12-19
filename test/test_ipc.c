@@ -6888,13 +6888,14 @@ static test_result_t test_ipc_cancel_scoped_client_ctrl_c(void) {
  *     end: its frame is in the log before it runs, and replay runs it
  *     whole, so stopping it live would leave a state recovery does not
  *     rebuild;
- *   - SELF, QLAMBDA, TIMES: work with no loop of the interpreter's own,
- *     where only one checkpoint sees the hang-up: a compiled lambda's self
- *     recursion, a lambda made in a query (tree-walked) recursing, and
- *     `times` over a builtin call. */
+ *   - SELF, QLAMBDA, TIMES, CLOOP, CCALL: work where only one checkpoint
+ *     sees the hang-up: a compiled lambda's self recursion, a lambda made
+ *     in a query (tree-walked) recursing, `times` over a builtin call, a
+ *     compiled lambda's `while` over builtin calls (its backward jump), and
+ *     two compiled lambdas calling each other. */
 #if !defined(RAY_OS_WINDOWS)
 enum { HANGUP_LOOP, HANGUP_POOL, HANGUP_ASYNC, HANGUP_STAYS, HANGUP_JOURNAL,
-       HANGUP_SELF, HANGUP_QLAMBDA, HANGUP_TIMES };
+       HANGUP_SELF, HANGUP_QLAMBDA, HANGUP_TIMES, HANGUP_CLOOP, HANGUP_CCALL };
 
 static bool hangup_pure(ray_t* fn) { (void)fn; return true; }
 
@@ -6948,7 +6949,8 @@ static test_result_t hangup_run(int mode) {
              strcmp(wire_reply_code(b, 10000, code, sizeof code, &val), "value") == 0;
     long long bound = (long long)ray_time_now_ms() +
                       (mode == HANGUP_LOOP || mode == HANGUP_POOL || mode == HANGUP_SELF ||
-                       mode == HANGUP_QLAMBDA ? 30000 : 1500);
+                       mode == HANGUP_QLAMBDA || mode == HANGUP_CLOOP || mode == HANGUP_CCALL
+                       ? 30000 : 1500);
     /* A doubling recursion 60 deep, cut short once the bound has passed
      * (then every call pending returns at once). */
     char rec[256];
@@ -6971,14 +6973,28 @@ static test_result_t hangup_run(int mode) {
         snprintf(q, sizeof q, "(do (write \"%s\" \"1\") %s 7)", run, rec);
         break;
     case HANGUP_QLAMBDA:
-        /* The marker is written from inside the recursion (at depth 2), so
-         * the hang-up lands while the lambda runs, past the select's own
-         * checkpoints, which see a hang-up before the rows are taken. */
+        /* Four-way, 14 deep: a tree-walked call takes a few scopes, and
+         * they nest at most 64 deep.  The marker is written from inside
+         * the recursion, so the hang-up lands while the lambda runs, past
+         * the select's own checkpoints. */
         snprintf(q, sizeof q,
                  "(do (set hangupt (table [a] (list [1])))"
-                 " (select {v: ((fn [n] (do (if (== n 58) (write \"%s\" \"1\") 0)"
-                 " (if (or (< n 1) (> (.time.mono) %lld)) 0 (+ (self (- n 1)) (self (- n 1)))))) 60)"
+                 " (select {v: ((fn [n] (do (if (== n 13) (write \"%s\" \"1\") 0)"
+                 " (if (or (< n 1) (> (.time.mono) %lld)) 0"
+                 " (+ (+ (self (- n 1)) (self (- n 1))) (+ (self (- n 1)) (self (- n 1))))))) 14)"
                  " from: hangupt}))", run, bound);
+        break;
+    case HANGUP_CLOOP:
+        snprintf(q, sizeof q,
+                 "(do (write \"%s\" \"1\") ((fn [t] (while (< (.time.mono) t) 0) 7) %lld))", run, bound);
+        break;
+    case HANGUP_CCALL:
+        snprintf(q, sizeof q,
+                 "(do (set hangupf (fn [n] (if (or (< n 1) (> (.time.mono) %lld)) 0"
+                 " (+ (hangupg (- n 1)) (hangupg (- n 1))))))"
+                 " (set hangupg (fn [n] (if (or (< n 1) (> (.time.mono) %lld)) 0"
+                 " (+ (hangupf (- n 1)) (hangupf (- n 1))))))"
+                 " (write \"%s\" \"1\") (hangupf 40) 7)", bound, bound, run);
         break;
     case HANGUP_TIMES:
         /* 400M calls of a builtin: tens of seconds uncancelled */
@@ -7029,6 +7045,8 @@ static test_result_t hangup_run(int mode) {
     case HANGUP_SELF:
     case HANGUP_QLAMBDA:
     case HANGUP_TIMES:
+    case HANGUP_CLOOP:
+    case HANGUP_CCALL:
         TEST_ASSERT_FMT(strcmp(code, "value") == 0 && val == 3 && took < 10000,
                         "the next client is answered once the first hangs up: got %s %lld after %lld ms",
                         code, (long long)val, (long long)took);
@@ -7170,6 +7188,22 @@ static test_result_t test_ipc_hangup_cancels_query_lambda(void) {
 static test_result_t test_ipc_hangup_cancels_times(void) {
 #if !defined(RAY_OS_WINDOWS)
     return hangup_run(HANGUP_TIMES);
+#else
+    SKIP("the wire helpers are POSIX-only");
+#endif
+}
+
+static test_result_t test_ipc_hangup_cancels_compiled_loop(void) {
+#if !defined(RAY_OS_WINDOWS)
+    return hangup_run(HANGUP_CLOOP);
+#else
+    SKIP("the wire helpers are POSIX-only");
+#endif
+}
+
+static test_result_t test_ipc_hangup_cancels_compiled_calls(void) {
+#if !defined(RAY_OS_WINDOWS)
+    return hangup_run(HANGUP_CCALL);
 #else
     SKIP("the wire helpers are POSIX-only");
 #endif
@@ -9207,6 +9241,8 @@ const test_entry_t ipc_entries[] = {
     { "ipc/hangup/cancels_self_recursion", test_ipc_hangup_cancels_self_recursion, ipc_setup, ipc_teardown },
     { "ipc/hangup/cancels_query_lambda",  test_ipc_hangup_cancels_query_lambda,    ipc_setup, ipc_teardown },
     { "ipc/hangup/cancels_times",         test_ipc_hangup_cancels_times,           ipc_setup, ipc_teardown },
+    { "ipc/hangup/cancels_compiled_loop", test_ipc_hangup_cancels_compiled_loop,   ipc_setup, ipc_teardown },
+    { "ipc/hangup/cancels_compiled_calls", test_ipc_hangup_cancels_compiled_calls, ipc_setup, ipc_teardown },
     { "ipc/hangup/nested_send",           test_ipc_hangup_nested_send,             ipc_setup, ipc_teardown },
     { "ipc/cancel_scoped_client_ctrl_c",  test_ipc_cancel_scoped_client_ctrl_c,  ipc_setup, ipc_teardown },
     { "ipc/sigurg_keeps_errno",         test_ipc_sigurg_keeps_errno,             ipc_setup, ipc_teardown },
