@@ -4667,60 +4667,114 @@ static int64_t compile_class_join(int64_t a, int64_t b) {
     if (!a || !b) return 0;
     return a == PLAIN_ONE ? b : b == PLAIN_ONE || a == b ? a : 0;
 }
+/* A helper called by its name, as compile_text_plain reads one: bound to
+ * itself, its one body read with its parameters, `at` helpers deep around
+ * the call.  Its parameters, or NULL. */
+static ray_t* compile_helper_params(ray_t* e, int64_t at) {
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* f = ray_env_get_head(es[0]->i64);
+    if (!f || f->type != RAY_LAMBDA || f != ray_env_get_compiled(es[0]->i64) || LAMBDA_CLOSURE(f) || LAMBDA_TRUSTED(f) || at >= 4)
+        return NULL;
+    ray_t* ps = LAMBDA_PARAMS(f);
+    ray_t* body = QBODY(f);
+    if (!ps || ps->type != RAY_SYM || ps->len != e->len - 1 || ps->len > 8 || !body || body->type != RAY_LIST || body->len != 1)
+        return NULL;
+    return ps;
+}
+/* The text's walk (params NULL) or a helper's body read with its
+ * parameters, each of the class of its argument (#2729).  A body form is
+ * not noted: under other arguments it is of another class. */
+typedef struct { ray_t* tbl; ray_t* params; const int64_t* pcls; int64_t at; } compile_class_t;
 static int64_t compile_text_class_walk(ray_t* e, int64_t at, void* arg);
-static int64_t compile_text_class(ray_t* e, ray_t* tbl) {
+static int64_t compile_class_of(ray_t* e, compile_class_t* c) {
     if (!e) return 0;
     if (e->type < 0 && e->type != -RAY_SYM) return compile_type_plain((int8_t)-e->type) ? PLAIN_ONE : 0;
     if (e->type == -RAY_SYM) {
-        if ((e->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(e->i64)) return 0;
+        if (e->attrs & ATTR_QUOTED) return 0;
+        for (int64_t i = 0; c->params && i < c->params->len; i++)
+            if (sym_cell_runtime_id(c->params, i) == e->i64) return c->pcls[i];
+        if (ray_env_has_lexical_local(e->i64)) return 0;
         ray_col_meta_t m;
-        if (ray_table_col_meta(tbl, e->i64, &m)) return compile_type_plain(m.type) ? PLAIN_ROWS : 0;
+        if (ray_table_col_meta(c->tbl, e->i64, &m)) return compile_type_plain(m.type) ? PLAIN_ROWS : 0;
         ray_t* v = ray_env_get_global(e->i64);
         if (!v) return 0;
         if (v->type < 0) return compile_type_plain((int8_t)-v->type) ? PLAIN_ONE : 0;
         return compile_type_plain(v->type) && v->len >= 2 ? PLAIN_LEN(v->len) : 0;
     }
-    return form_shared(e) ? form_once(e, tbl, 0, compile_text_class_walk, tbl) : compile_text_class_walk(e, 0, tbl);
+    return !c->params && form_shared(e) ? form_once(e, c->tbl, 0, compile_text_class_walk, c) : compile_text_class_walk(e, c->at, c);
+}
+static int64_t compile_text_class(ray_t* e, ray_t* tbl) {
+    compile_class_t c = { tbl, NULL, NULL, 0 };
+    return compile_class_of(e, &c);
 }
 static int64_t compile_text_class_walk(ray_t* e, int64_t at, void* arg) {
-    ray_t* tbl = (ray_t*)arg;
+    compile_class_t* cc = (compile_class_t*)arg;
+    ray_t* tbl = cc->tbl;
     bool member = false, agg = false;
-    (void)at;
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || ray_stack_short()) return 0;
     ray_t** es = (ray_t**)ray_data(e);
     if (!es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) || tbl_has_col(tbl, es[0]->i64) ||
-        ray_env_has_lexical_local(es[0]->i64) || !compile_head_plain(es[0]->i64, &member, &agg)) return 0;
-    int64_t c = compile_text_class(es[1], tbl);
+        ray_env_has_lexical_local(es[0]->i64)) return 0;
+    for (int64_t i = 0; cc->params && i < cc->params->len; i++)
+        if (sym_cell_runtime_id(cc->params, i) == es[0]->i64) return 0;
+    if (!compile_head_plain(es[0]->i64, &member, &agg)) {
+        /* a helper's call: the class of its body, each parameter of its
+         * argument's, as the call written in place would be */
+        ray_t* ps = compile_helper_params(e, at);
+        if (!ps) return 0;
+        int64_t pcls[8];
+        for (int64_t i = 1; i < e->len; i++)
+            if (!(pcls[i - 1] = compile_class_of(es[i], cc))) return 0;
+        compile_class_t in = { tbl, ps, pcls, at + 1 };
+        return compile_class_of(((ray_t**)ray_data(QBODY(ray_env_get_head(es[0]->i64))))[0], &in);
+    }
+    int64_t c = compile_class_of(es[1], cc);
     if (member) {
-        if (e->len != 3 || (!(es[2] && ray_is_vec(es[2]) && compile_type_plain(es[2]->type)) && !compile_text_class(es[2], tbl)))
+        if (e->len != 3 || (!(es[2] && ray_is_vec(es[2]) && compile_type_plain(es[2]->type)) && !compile_class_of(es[2], cc)))
             return 0;
         return c;
     }
-    for (int64_t i = 2; c && i < e->len; i++) c = compile_class_join(c, compile_text_class(es[i], tbl));
+    for (int64_t i = 2; c && i < e->len; i++) c = compile_class_join(c, compile_class_of(es[i], cc));
     if (agg) return c == PLAIN_ONE ? PLAIN_ONE : 0;
     return c;
 }
 /* A text the evaluator runs again for each group (#2729), its helpers
  * written in place: does it call nothing but the builtins compile_head_plain
- * names, still bound to themselves?  Then nothing in it has an effect or
- * binds a name, and while one group's evaluation runs, a form of it has
- * one value however often it is read (ray_eval_share_begin).  A name, a
- * constant and quoted data are read as they are. */
+ * names, still bound to themselves, and helpers whose body does the same
+ * (compile_helper_params)?  Then nothing in it has an effect or binds a
+ * name the text reads, and while one group's evaluation runs, a form of it
+ * has one value however often it is read (ray_eval_share_begin; a helper's
+ * body runs in a scope of its own, which the share does not answer in).  A
+ * name, a constant and quoted data are read as they are.  `params`: those
+ * of the helper whose body is read, which no head there may name. */
+typedef struct { ray_t* tbl; ray_t* params; int64_t at; } eval_pure_t;
 static int64_t eval_text_pure_walk(ray_t* e, int64_t at, void* arg);
-static bool eval_text_pure(ray_t* e, ray_t* tbl) {
+static bool eval_pure_of(ray_t* e, eval_pure_t* p) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return true;
     if (ray_stack_short()) return false;
-    return form_shared(e) ? form_once(e, tbl, 0, eval_text_pure_walk, tbl) != 0 : eval_text_pure_walk(e, 0, tbl) != 0;
+    return !p->params && form_shared(e) ? form_once(e, p->tbl, 0, eval_text_pure_walk, p) != 0
+                                        : eval_text_pure_walk(e, p->at, p) != 0;
+}
+static bool eval_text_pure(ray_t* e, ray_t* tbl) {
+    eval_pure_t p = { tbl, NULL, 0 };
+    return eval_pure_of(e, &p);
 }
 static int64_t eval_text_pure_walk(ray_t* e, int64_t at, void* arg) {
-    ray_t* tbl = (ray_t*)arg;
+    eval_pure_t* p = (eval_pure_t*)arg;
     bool member = false, agg = false;
-    (void)at;
     ray_t** es = (ray_t**)ray_data(e);
-    if (!es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) || tbl_has_col(tbl, es[0]->i64) ||
-        ray_env_has_lexical_local(es[0]->i64) || !compile_head_plain(es[0]->i64, &member, &agg)) return 0;
+    if (!es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) || tbl_has_col(p->tbl, es[0]->i64) ||
+        ray_env_has_lexical_local(es[0]->i64)) return 0;
+    for (int64_t i = 0; p->params && i < p->params->len; i++)
+        if (sym_cell_runtime_id(p->params, i) == es[0]->i64) return 0;
+    if (!compile_head_plain(es[0]->i64, &member, &agg)) {
+        ray_t* ps = compile_helper_params(e, at);
+        if (!ps) return 0;
+        eval_pure_t in = { p->tbl, ps, at + 1 };
+        if (!eval_pure_of(((ray_t**)ray_data(QBODY(ray_env_get_head(es[0]->i64))))[0], &in)) return 0;
+    }
     for (int64_t i = 1; i < e->len; i++)
-        if (!eval_text_pure(es[i], tbl)) return 0;
+        if (!eval_pure_of(es[i], p)) return 0;
     return 1;
 }
 /* The forms of `e` read more than once, each given once. */
@@ -4796,15 +4850,16 @@ ray_op_t* compile_expr_dag(ray_graph_t* g, ray_t* expr) {
     if (RAY_UNLIKELY((++g->cexpr_depth & 3) == 0 && ray_stack_short())) { g->cexpr_depth--; return compile_expr_too_deep(g); }
     ray_op_t* r = compile_expr_dag_node(g, expr);
     g->cexpr_depth--;
+#ifdef DEBUG
+    /* a plan given up (past its node limit) counts too */
+    if (g->cexpr_depth == 0 && g->node_count > ray_graph_nodes_peak_for_test) ray_graph_nodes_peak_for_test = g->node_count;
+#endif
     if (!r) return r;
     if (g->temporal_int_nodes) {
         if (!dag_temporal_int_readers_ok(g, base)) return NULL;
         r = &g->nodes[r->id];
     }
     if (RAY_UNLIKELY(shared && g->cexpr_shared > FORM_NOTES_PLAIN)) compile_share(g, expr, r);
-#ifdef DEBUG
-    if (g->cexpr_depth == 0 && g->node_count > ray_graph_nodes_peak_for_test) ray_graph_nodes_peak_for_test = g->node_count;
-#endif
     return r;
 }
 
