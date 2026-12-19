@@ -2042,6 +2042,69 @@ static test_result_t test_gather_compact_group(void) {
     PASS();
 }
 
+/* (count x) under by: is the group's row count, nulls included, and never
+ * reads x.  A computed by: key under a where: (here keeping 10% of the
+ * rows, spread over every vector) first filters a table narrowed to the
+ * columns the clauses name; x, a wide column without nulls, and xn, one
+ * with nulls, named only by count, are left out of it and decode nothing.
+ * An x another aggregate reads is still gathered.  Every answer is checked
+ * against the selected rows counted per group over the whole table. */
+static test_result_t test_group_count_column_unread(void) {
+    aw_save("cu", "(table [k m v x xn] (list (til 200000) (% (* (til 200000) 7) 10) (% (til 200000) 97) "
+                  "(% (* (til 200000) 2654435761) 1000000007) "
+                  "(+ (til 200000) (at [0 0Nl] (as 'I64 (== 0 (% (til 200000) 13)))))))", -1);
+    const char* qs[] = {
+        "(select {c: (count x) from: T where: (== m 1) by: {g: (% k 7)}})",
+        "(select {c: (count xn) from: T where: (== m 1) by: {g: (% k 7)}})",
+        "(select {c: (count x) d: (count xn) s: (sum (* v 2)) from: T where: (== m 1) by: {g: (% k 7)}})",
+    };
+    for (int i = 0; i < 3; i++) {
+        AW_SAME("cu", qs[i], 0);
+        TEST_ASSERT_FMT(aw_col_decoded("x") == 0 && aw_col_decoded("xn") == 0, "%s: x %llu xn %llu", qs[i],
+                        (unsigned long long)aw_col_decoded("x"), (unsigned long long)aw_col_decoded("xn"));
+    }
+    /* the counts: each group's selected rows, counted over the whole table */
+    aw_eval_ok("(set R (select {n: (sum (== m 1)) s: (sum (* 2 (* v (== m 1)))) from: W by: {g: (% k 7)}}))");
+    ray_t* ok = aw_eval("(do (set A (select {c: (count x) d: (count xn) s: (sum (* v 2)) from: T where: (== m 1) "
+                        "by: {g: (% k 7)}})) (and (== (count A) 7) (all (== (at (xasc A 'g) 'c) (at (xasc R 'g) 'n))) "
+                        "(all (== (at (xasc A 'g) 'd) (at (xasc R 'g) 'n))) (all (== (at (xasc A 'g) 's) (at (xasc R 'g) 's)))))");
+    TEST_ASSERT_FMT(ok && !RAY_IS_ERR(ok) && ok->type == -RAY_BOOL && ok->b8, "counts differ from the selected rows: %s",
+                    ok && RAY_IS_ERR(ok) ? ray_error_msg() : "");
+    ray_release(ok);
+    /* many groups and two keys, against the same grouping of the selected
+     * rows taken out first (F, no where: left) */
+    aw_eval_ok("(set F (select {from: W where: (== m 1)}))");
+    const char* mq[][2] = {
+        { "(select {c: (count x) from: T where: (== m 1) by: {g: (% k 50000)}})",
+          "(select {c: (count k) from: F by: {g: (% k 50000)}})" },
+        { "(select {c: (count xn) n: (count x) from: T where: (== m 1) by: {a: (% k 7) b: (% v 5)}})",
+          "(select {c: (count k) n: (count k) from: F by: {a: (% k 7) b: (% v 5)}})" },
+    };
+    const char* ks[] = { "'g", "['a 'b]" };
+    for (int i = 0; i < 2; i++) {
+        AW_SAME("cu", mq[i][0], 0);
+        TEST_ASSERT_FMT(aw_col_decoded("x") == 0 && aw_col_decoded("xn") == 0, "%s: x %llu xn %llu", mq[i][0],
+                        (unsigned long long)aw_col_decoded("x"), (unsigned long long)aw_col_decoded("xn"));
+        char q[1024];
+        snprintf(q, sizeof q, "(do (set A (xasc %s %s)) (set B (xasc %s %s)) (and (== (count A) (count B)) "
+                 "(all (== (at A 'c) (at B 'c)))))", mq[i][0], ks[i], mq[i][1], ks[i]);
+        ok = aw_eval(q);
+        TEST_ASSERT_FMT(ok && !RAY_IS_ERR(ok) && ok->type == -RAY_BOOL && ok->b8, "%s: %s", mq[i][0],
+                        ok && RAY_IS_ERR(ok) ? ray_error_msg() : "differs");
+        ray_release(ok);
+    }
+    /* x read by sum beside its count: gathered, the same answer */
+    AW_SAME("cu", "(select {c: (count x) s: (sum x) from: T where: (== m 1) by: {g: (% k 7)}})", 0);
+    TEST_ASSERT_TRUE(aw_col_decoded("x") > 0);
+    ok = aw_eval("(do (set A (select {c: (count x) s: (sum x) from: T where: (== m 1) by: {g: (% k 7)}})) "
+                 "(set B (select {s: (sum x) from: (select {from: W where: (== m 1)}) by: {g: (% k 7)}})) "
+                 "(and (all (== (at (xasc A 'g) 'c) (at (xasc R 'g) 'n))) (all (== (at (xasc A 'g) 's) (at (xasc B 'g) 's)))))");
+    TEST_ASSERT_FMT(ok && !RAY_IS_ERR(ok) && ok->type == -RAY_BOOL && ok->b8, "count beside sum: %s",
+                    ok && RAY_IS_ERR(ok) ? ray_error_msg() : "");
+    ray_release(ok);
+    PASS();
+}
+
 /* q39's shape: a conjunction whose first conjunct passes <= 25% of the
  * rows; the later conjuncts refine its selection, compacting their
  * predicate columns (sel_compact). */
@@ -7931,6 +7994,7 @@ const test_entry_t aware_entries[] = {
     { "aware/gather_index_rows", test_gather_index_rows, aw_setup, aw_teardown },
     { "aware/gather_list_cells", test_gather_list_cells, aw_setup, aw_teardown },
     { "aware/gather_compact_group", test_gather_compact_group, aw_setup, aw_teardown },
+    { "aware/group_count_column_unread", test_group_count_column_unread, aw_setup, aw_teardown },
     { "aware/gather_refine",     test_gather_refine,     aw_setup, aw_teardown },
     { "aware/gather_parted_sym", test_gather_parted_sym, aw_setup, aw_teardown },
     { "aware/gather_filter_ops", test_gather_filter_ops, aw_setup, aw_teardown },
