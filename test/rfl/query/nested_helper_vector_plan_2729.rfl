@@ -213,3 +213,56 @@ C -- 1
 (try ((fn [] (let g (fn [x] (+ x 1))) (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g N))))))))))))) from: u by: k}) 'r))) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
 (try (at (update {a: (do (set g (fn [x] (+ x 1))) 1) r: (g (g (g (g (g (g (g (g (g (g (g (g (g N))))))))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
 (set g (fn [x] (if (> x 1) (+ x x) x)))
+
+;; update by: over (+ v N), a group's two rows beside N's three values,
+;; at 8, 11 and 14 levels: (+ v N) is the test of the innermost if, which every
+;; reader runs, so each copy raises that operand mismatch before an arm
+;; runs.  The plan copied the text, four times the nodes a level, and the
+;; per-row pass then read it as a tree on each row before it raised the same
+;; error: 0.2 s at 8 levels, 7.5 s at 11 to 14 (#2729).  The plan shares it
+;; now and its error stands without the pass.  The answers, and the effects
+;; counted, are dev's (e89f2f3d0): the error, a try's handler, an aggregate
+;; around the read, an outer +, a select, an effect beside or in a helper.
+(set Q [7 8 9 10])
+(set gs (fn [x] (if (> x 100) (do (set C (+ C 1)) x) (+ x 1))))
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (+ v N)))))))))))) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))))))) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
+(try (at (update {r: (g (g (g (g (g (g (g (g (+ N v))))))))) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 3 and 2")
+(try (at (update {r: (h (h (h (h (h (h (h (h (+ v N))))))))) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
+(try (at (update {r: (g (g (g (g (g (g (g (g (- (+ v N) (+ v N)))))))))) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
+(try (at (update {r: (g (g (g (g (g (g (g (g (+ v Q))))))))) from: u5 by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 4")
+(try (at (update {r: (try (g (g (g (g (g (g (g (g (+ v N))))))))) (fn [e] -1)) from: u by: k}) 'r) E) -- [-1 -1 -1]
+(try (at (update {r: (g (g (g (g (g (g (g (g (sum (+ v N)))))))))) from: u by: k}) 'r) E) -- [3072 3072 2304]
+(try (at (update {r: (g (g (g (g (in (+ v N) [5 6]))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 1")
+(try (at (update {r: (+ (g (g (g (g v)))) N) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 1")
+(try (at (select {r: (g (g (g (g (g (g (g (g (+ v N))))))))) from: u by: k}) 'r) E) -- (list [1280 1792] [2304])
+(set C 0)
+(try (at (update {a: (do (set C (+ C 1)) 1) r: (g (g (g (g (g (g (g (g (+ v N))))))))) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
+C -- 1
+(set C 0)
+(try (at (update {r: (ge (ge (ge (ge (ge (ge (ge (ge (+ v N))))))))) from: u by: k}) 'r) E) -- (list 'length "ADD: operand lengths must match, got 2 and 3")
+C -- 0
+(try (at (update {r: (gs (gs (gs (gs (gs (gs (gs (gs (+ v N))))))))) from: u by: k}) 'r) E) -- (list 'length "ADD: operand lengths must match, got 2 and 3")
+C -- 0
+
+;; the same test beside an arm of yet another length, (+ v Q), four values
+;; beside the rows, in either arm: each copy of the if may raise that arm's
+;; mismatch, so the text is not shared (an arm must join the test's class)
+;; and the answers stay dev's (e89f2f3d0), the call's usage with them, and
+;; the limit at 11 levels.  Grouped over u, keyless over five rows.
+(set u5k (table [v] (list [1 2 3 4 5])))
+(set UE (fn [e] (list (at e 'code) (at e 'msg) (at e 'usage))))
+(try (at (update {r: (if (> (+ v N) 1) (+ v Q) v) from: u by: k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
+(try (at (update {r: (if (> (+ v N) 1) v (+ v Q)) from: u by: k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
+(try (at (update {r: (g (g (g (g (if (> (+ v N) 1) (+ v Q) v))))) from: u by: k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
+(try (at (update {r: (g (g (g (g (if (> (+ v N) 1) v (+ v Q)))))) from: u by: k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
+(try (at (update {r: (if (> (+ v N) 1) (+ v Q) v) from: u5k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 5 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
+(try (at (update {r: (if (> (+ v N) 1) v (+ v Q)) from: u5k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 5 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
+(try (at (update {r: (g (g (g (g (g (g (g (g (if (> (+ v N) 1) (+ v Q) v))))))))) from: u5k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 5 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
+(try (at (update {r: (g (g (g (g (g (g (g (g (if (> (+ v N) 1) v (+ v Q)))))))))) from: u5k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 5 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (if (> (+ v N) 1) (+ v Q) v)))))))))))) from: u by: k}) 'r) UE) -- (list 'limit "query plan holds more than 4194304 nodes" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (if (> (+ v N) 1) v (+ v Q))))))))))))) from: u by: k}) 'r) UE) -- (list 'limit "query plan holds more than 4194304 nodes" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
+;; an arm that joins the test (one value, the rows, N again) still shares,
+;; with dev's error and no usage
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (if (> (+ v N) 1) N 0)))))))))))) from: u by: k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3" 0Nl)
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (if (> (+ v N) 1) v (+ v N))))))))))))) from: u by: k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3" 0Nl)
