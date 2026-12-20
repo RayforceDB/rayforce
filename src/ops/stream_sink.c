@@ -37,6 +37,7 @@
 #include <string.h>
 #include "rayforce.h"
 #include "core/block.h"
+#include "core/platform.h"
 #include "core/pool.h"
 #include "mem/heap.h"
 #include "ops/internal.h"
@@ -56,12 +57,15 @@
 
 static int64_t g_ss_chunk_rows;         /* ray_stream_test_chunk_rows */
 static int64_t g_ss_max_groups;         /* ray_stream_test_max_groups */
+static int64_t g_ss_sink_room;          /* ray_stream_test_sink_room */
 static _Atomic(uint64_t) g_ss_runs;
 
 void ray_stream_test_chunk_rows(int64_t rows) { g_ss_chunk_rows = rows > 0 ? rows : 0; }
 int64_t ray_stream_test_chunk_rows_get(void) { return g_ss_chunk_rows; }
 void ray_stream_test_max_groups(int64_t groups) { g_ss_max_groups = groups > 0 ? groups : 0; }
 int64_t ray_stream_test_max_groups_get(void) { return g_ss_max_groups; }
+void ray_stream_test_sink_room(int64_t bytes) { g_ss_sink_room = bytes > 0 ? bytes : 0; }
+int64_t ray_stream_test_sink_room_get(void) { return g_ss_sink_room; }
 uint64_t ray_stream_test_runs(void) { return atomic_load_explicit(&g_ss_runs, memory_order_relaxed); }
 void ray_stream_test_note_run(void) { atomic_fetch_add_explicit(&g_ss_runs, 1, memory_order_relaxed); }
 
@@ -547,19 +551,25 @@ static void ss_update_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
         int64_t nl = c->nloc[t];
         const int32_t* fr = c->first + r0;
         for (int i = 0; i < c->s->na; i++) {
-            ss_agg_t* a = &c->s->aggs[i];
-            const agg_vtable_t* vt = a->vt;
+            const agg_vtable_t* vt = c->s->aggs[i].vt;
             if (!vt) continue;
             size_t sz = vt->state_size;
             char* st = c->slab[i] + (size_t)wid * (size_t)c->lmax * sz;
             for (int64_t l = 0; l < nl; l++) vt->init(st + (size_t)l * sz);
             const char* v = c->vals[i] ? (const char*)c->vals[i] + (size_t)r0 * c->esz[i] : NULL;
-            ray_valid_t valid = { .base = v, .type = a->type, .has_nulls = c->nulls[i] };
+            ray_valid_t valid = { .base = v, .type = c->s->aggs[i].type, .has_nulls = c->nulls[i] };
             vt->update_batch(st, sz, c->gid + r0, v, &valid, r1 - r0, NULL);
-            while (atomic_flag_test_and_set_explicit(&c->lock, memory_order_acquire)) {}
-            for (int64_t l = 0; l < nl; l++) vt->merge(a->st + (size_t)fr[l] * sz, st + (size_t)l * sz, NULL);
-            atomic_flag_clear_explicit(&c->lock, memory_order_release);
         }
+        /* the task's states of every aggregate into the sink's, at once */
+        while (atomic_flag_test_and_set_explicit(&c->lock, memory_order_acquire)) RAY_CPU_RELAX();
+        for (int i = 0; i < c->s->na; i++) {
+            ss_agg_t* a = &c->s->aggs[i];
+            if (!a->vt) continue;
+            size_t sz = a->vt->state_size;
+            const char* st = c->slab[i] + (size_t)wid * (size_t)c->lmax * sz;
+            for (int64_t l = 0; l < nl; l++) a->vt->merge(a->st + (size_t)fr[l] * sz, st + (size_t)l * sz, NULL);
+        }
+        atomic_flag_clear_explicit(&c->lock, memory_order_release);
     }
 }
 

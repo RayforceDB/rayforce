@@ -76,6 +76,10 @@ int64_t ray_stream_test_chunk_rows_get(void);
  * written (0: the default). */
 void ray_stream_test_max_groups(int64_t groups);
 int64_t ray_stream_test_max_groups_get(void);
+/* Test hook: the bytes the sink of a streamed select may hold before the
+ * select runs as written (0: half the room under the watermark). */
+void ray_stream_test_sink_room(int64_t bytes);
+int64_t ray_stream_test_sink_room_get(void);
 /* Test hook: the selects that streamed so far (counted at success). */
 uint64_t ray_stream_test_runs(void);
 void ray_stream_test_note_run(void);

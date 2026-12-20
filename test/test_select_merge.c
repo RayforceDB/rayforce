@@ -221,6 +221,7 @@ static test_result_t test_select_merge_review(void) {
 static void stream_teardown(void) {
     ray_stream_test_chunk_rows(0);
     ray_stream_test_max_groups(0);
+    ray_stream_test_sink_room(0);
     teardown();
 }
 
@@ -344,13 +345,14 @@ static test_result_t test_select_stream_group(void) {
         /* not taken: an outer where:, an aggregate of an expression */
         "{from: (select {from: G k: k u: u}) where: (> u 3) by: k c: (count u) asc: k}",
         "{from: (select {from: G k: k u: u}) by: k c: (sum (* u 2)) asc: k}",
-        /* nor outputs that read no column (a value, not a column per chunk) */
+        /* nor outputs none of which reads a column (values, one row a chunk);
+         * a constant beside a column is spread over the rows: taken */
         "{from: (select {from: G k: 1 u: 2 where: (> i 5)}) by: k c: (count u) asc: k}",
-        "{from: (select {from: G k: (+ 1 2) u: u where: (> i 5)}) by: k c: (count u) d: (count (distinct u)) asc: k}",
+        "{from: (select {from: G k: (+ k 0) one: 1 u: 2 where: (> i 5)}) by: k c: (count u) s: (sum one) d: (count (distinct u)) asc: k}",
     };
     static const bool streams[] = {
         true, true, false, false, true, true, true, true, true, false, false, true, true, true, true, true,
-        true, true, true, false, false, false, false, false,
+        true, true, true, false, false, false, false, true,
     };
     _Static_assert(sizeof(queries) / sizeof(queries[0]) == sizeof(streams) / sizeof(streams[0]), "cases");
     test_result_t res = stream_cases(queries, streams, sizeof(queries) / sizeof(queries[0]));
@@ -425,6 +427,16 @@ static test_result_t test_select_stream_group(void) {
         res = stream_cases(refused2, refused_streams, 1);
     }
     ray_stream_test_max_groups(0);
+    if (res.status != TEST_PASS) return res;
+    /* refused when the sink would hold more than its room */
+    ray_stream_test_sink_room(1);
+    {
+        static const char* const roomy[] = {
+            "{from: (select {from: G k: (+ k 0) u: u}) by: k c: (count u) d: (count (distinct u)) asc: k}",
+        };
+        res = stream_cases(roomy, refused_streams, 1);
+    }
+    ray_stream_test_sink_room(0);
     if (res.status != TEST_PASS) return res;
     PASS();
 }

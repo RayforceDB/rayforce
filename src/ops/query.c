@@ -42945,9 +42945,10 @@ static bool sg_reads_big_sym(ray_t* e, ray_t* tbl, const int64_t* outs, ray_t* c
 }
 
 /* Does `e` read a column of `tbl`, itself or through an earlier inner
- * output (outs/oexprs[0, nouts))?  An output that reads none is a value,
- * not a column: over a chunk it is one row where the whole select gives
- * its own length. */
+ * output (outs/oexprs[0, nouts))?  A select whose outputs all read none
+ * gives values, not columns: over a chunk one row where the whole select
+ * gives its own count (with one output that reads a column, the select
+ * spreads the values over its rows, per chunk as over the whole). */
 static bool sg_reads_col(ray_t* e, ray_t* tbl, const int64_t* outs, ray_t* const* oexprs, int nouts, int depth) {
     if (!e || depth > 32) return false;
     if (e->type == -RAY_SYM) {
@@ -43192,13 +43193,15 @@ static ray_t* select_stream_group(ray_t* dict) {
     if (where && !sg_row_local(where, tbl, in_name, in_expr, 0, 0, &calls)) return NULL;
     {
         int64_t pos = 0;
+        bool any_col = nin == 0;   /* no outputs: the source's columns */
         for (int64_t i = 0; i < ik->len; i++) {
             int64_t k = sym_cell_runtime_id(ik, i);
             if (select_clause_key(cid, k)) continue;
-            if (!sg_row_local(iv[i], tbl, in_name, in_expr, (int)pos, 0, &calls) ||
-                !sg_reads_col(iv[i], tbl, in_name, in_expr, (int)pos, 0)) return NULL;
+            if (!sg_row_local(iv[i], tbl, in_name, in_expr, (int)pos, 0, &calls)) return NULL;
+            any_col |= sg_reads_col(iv[i], tbl, in_name, in_expr, (int)pos, 0);
             pos++;
         }
+        if (!any_col) return NULL;
     }
     /* a name the outer select reads: an inner output, or with no outputs
      * a source column */
@@ -43227,7 +43230,6 @@ static ray_t* select_stream_group(ray_t* dict) {
                 /* an extra inner output of the key's name */
                 if (nin == 0 || SG_INNER_HAS(name) || tbl_has_col(tbl, name) ||
                     !sg_row_local(e, tbl, in_name, in_expr, nin, 0, &calls) ||
-                    !sg_reads_col(e, tbl, in_name, in_expr, nin, 0) ||
                     !sg_key_names_ok(e, tbl, in_name, in_expr, nin, 0)) return NULL;
                 key_in[nk] = name;
                 key_expr[nk] = e;
@@ -43342,7 +43344,7 @@ static ray_t* select_stream_group(ray_t* dict) {
      * and its whole holding is checked after each chunk */
     int ncd = 0;
     for (int i = 0; i < nout; i++) ncd += ops[i] == RAY_STREAM_CD;
-    int64_t sink_room = room / 2;
+    int64_t sink_room = ray_stream_test_sink_room_get() > 0 ? ray_stream_test_sink_room_get() : room / 2;
     int64_t max_groups = ray_stream_test_max_groups_get() > 0 ? ray_stream_test_max_groups_get() : SG_MAX_GROUPS;
     ray_stream_sink_t* sink = ray_stream_sink_open(nk, key_in, nout, ops, agg_in, max_groups,
                                                    sink_room / (ncd > 0 ? ncd : 1));
