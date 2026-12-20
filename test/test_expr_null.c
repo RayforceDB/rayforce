@@ -1721,11 +1721,14 @@ static test_result_t test_sym_ordered_domains_widths(void) {
 }
 
 /* == and != of two SYM vectors: a null is id 0, null == null and null != x.
- * The comparison's null pass reads each operand's id-0 null in the kernel's
- * own tasks.  Every width on either side, a serial and a parallel length,
- * slices at different offsets, one shared and two private dictionaries, and
- * nulls on both sides, one side or none; fused and fallback answers against
- * the names each row holds. */
+ * Every answer is checked against the names each row holds, on the fused and
+ * the fallback route: every width on either side, a serial and a parallel
+ * length, slices at different offsets, one shared and two private
+ * dictionaries, and nulls on both sides, one side or none.  Last, a
+ * nullable I32 against a nullable I64 that holds a real INT32_MIN where only
+ * the I32 is null: the value compare alone answers those rows (and the rows
+ * null on both sides) wrongly, so these keep the null pass SYM operands
+ * skip. */
 static const char* sym_eqnull_name(int pat, int64_t i) {
     static const char* nl[] = {"a", "", "b", "c", "", "a", "b"};
     static const char* nr[] = {"a", "b", "", "c", "", "b", "a", "", "c", "a", "b"};
@@ -1812,6 +1815,42 @@ static test_result_t test_sym_eq_ne_nulls_widths(void) {
             ray_graph_free(g);
         }
         ray_release(lv); ray_release(rv); ray_release(l); ray_release(r);
+    }
+    for (int nk = 0; nk < 2; nk++) {
+        int64_t n = lens[nk];
+        ray_t* x = ray_vec_new(RAY_I32, n);
+        ray_t* y = ray_vec_new(RAY_I64, n);
+        TEST_ASSERT(x && y && !RAY_IS_ERR(x) && !RAY_IS_ERR(y), "integer vectors");
+        x->len = n; y->len = n;
+        for (int64_t i = 0; i < n; i++) {
+            ((int32_t*)ray_data(x))[i] = (int32_t)(i % 5);
+            /* a real INT32_MIN where only x is null: its widened sentinel */
+            ((int64_t*)ray_data(y))[i] = i % 3 == 0 ? (int64_t)INT32_MIN : i % 7;
+            if (i % 3 == 0) ray_vec_set_null(x, i, true);
+            if (i % 4 == 0) ray_vec_set_null(y, i, true);
+        }
+        for (int ne = 0; ne < 2; ne++)
+        for (int fb = 0; fb < 2; fb++) {
+            ray_expr_disable = fb != 0;
+            ray_graph_t* g = ray_graph_new(NULL);
+            ray_op_t* lop = ray_const_vec(g, x);
+            ray_op_t* rop = ray_const_vec(g, y);
+            ray_t* out = ray_execute(g, ne ? ray_ne(g, lop, rop) : ray_eq(g, lop, rop));
+            ray_expr_disable = false;
+            TEST_ASSERT(out && !RAY_IS_ERR(out), "integer comparison");
+            TEST_ASSERT_EQ_I(out->type, RAY_BOOL);
+            TEST_ASSERT_EQ_I(out->len, n);
+            const uint8_t* o = (const uint8_t*)ray_data(out);
+            for (int64_t i = 0; i < n; i++) {
+                bool xn = i % 3 == 0, yn = i % 4 == 0;
+                int eq = xn || yn ? xn && yn : i % 5 == i % 7;
+                TEST_ASSERT_FMT(o[i] == (eq != ne), "i32/i64 n=%lld op=%s fallback=%d row=%lld",
+                                (long long)n, ne ? "!=" : "==", fb, (long long)i);
+            }
+            ray_release(out);
+            ray_graph_free(g);
+        }
+        ray_release(x); ray_release(y);
     }
     ray_sym_domain_release(d1); ray_sym_domain_release(d2);
     ray_sym_destroy(); ray_heap_destroy();
