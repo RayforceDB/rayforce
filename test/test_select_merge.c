@@ -270,9 +270,14 @@ static test_result_t stream_cases(const char* const* queries, const bool* stream
                             (gc->attrs & ~RAY_ATTR_SLICE) == (wc->attrs & ~RAY_ATTR_SLICE),
                             "stream column %lld case %zu: type %d/%d attrs %02x/%02x", (long long)c, i,
                             gc->type, wc->type, gc->attrs, wc->attrs);
-            if (gc->type == RAY_SYM)
-                TEST_ASSERT_FMT(ray_sym_vec_domain(gc) == ray_sym_vec_domain(wc),
+            if (gc->type == RAY_SYM) {
+                /* the same vocabulary, or (a vocabulary each run makes of
+                 * its own) one of the same size, neither the runtime's */
+                struct ray_sym_domain_s *gd = ray_sym_vec_domain(gc), *wd = ray_sym_vec_domain(wc),
+                                        *rt = ray_sym_runtime_domain();
+                TEST_ASSERT_FMT(gd == wd || (gd != rt && wd != rt && ray_sym_domain_count(gd) == ray_sym_domain_count(wd)),
                                 "stream column %lld case %zu: SYM vocabulary", (long long)c, i);
+            }
         }
         drop(got); drop(want);
     }
