@@ -2047,8 +2047,8 @@ static test_result_t test_gather_compact_group(void) {
  * the rows, spread over every vector) first filters a table narrowed to
  * the columns the clauses name; x, a wide column without nulls, and xn, one
  * with nulls, named only by count, are left out of it and decode nothing:
- * the count counts a kept fixed-width column instead (k or m; never u, a
- * STR column).  Both are stored encoded, so a gather of either decodes and
+ * the count counts a kept fixed-width column instead (m, k or xn, which
+ * holds nulls; never u, a STR column).  Both are stored encoded, so a gather of either decodes and
  * shows in its counter.  With no fixed-width column kept (the key and the
  * where: read only u) x is gathered and counted as written; so is an x
  * another aggregate reads.  Every answer is checked against an oracle with
@@ -2088,7 +2088,8 @@ static test_result_t test_group_count_column_unread(void) {
                             "(all (== (at (xasc A 'g) 'c) (at (xasc R 'g) 'n))) "
                             "(all (== (at (xasc A 'g) 'd) (at (xasc R 'g) 'n))) (all (== (at (xasc A 'g) 's) (at (xasc R 'g) 's)))))"),
                     "%s", "counts differ from the selected rows");
-    /* the count of the where: column itself: kept, counted as written */
+    /* sanity: the count of the where: column itself.  m is kept, so this
+     * never reaches the rewrite (no fallback coverage): counted as written */
     AW_SAME("cu", "(select {c: (count m) from: T where: (== m 1) by: {g: (% k 7)}})", 0);
     TEST_ASSERT_TRUE(aw_true("(do (set A (xasc (select {c: (count m) from: T where: (== m 1) by: {g: (% k 7)}}) 'g)) "
                              "(all (== (at A 'c) (at (xasc R 'g) 'n))))"));
@@ -2115,15 +2116,32 @@ static test_result_t test_group_count_column_unread(void) {
         TEST_ASSERT_FMT(aw_true(q), "%s differs", mq[i][0]);
     }
     /* a STR where: column first among the kept ones: the count takes k,
-     * the fixed-width one, and answers as the unrewritten query (x also
-     * read by max), row order included */
-    const char* sq = "(select {c: (count x) from: T where: (like u \"a*\") by: {g: (% k 7)}})";
+     * the fixed-width one, though counting u gives this same answer and
+     * row order (checked: the answer cannot tell which it counts).  The
+     * key's first-seen order (3 4 5 6 0 1 2) is not its ascending one; the
+     * answer is compared with the unrewritten query (x also read by max),
+     * row order included, and with an oracle over the selected rows taken
+     * out first (Fu).  The no-fixed-width case below is the one where
+     * counting u instead would show: x would not be gathered. */
+    aw_eval_ok("(set Fu (select {from: W where: (like u \"a*\")}))");
+    const char* sq = "(select {c: (count x) from: T where: (like u \"a*\") by: {g: (% (+ k 3) 7)}})";
     AW_SAME("cu", sq, 0);
     TEST_ASSERT_FMT(aw_col_decoded("x") == 0, "%s: x %llu", sq, (unsigned long long)aw_col_decoded("x"));
-    TEST_ASSERT_TRUE(aw_true("(do (set A (select {c: (count x) from: T where: (like u \"a*\") by: {g: (% k 7)}})) "
-                             "(set B (select {c: (count x) mx: (max x) from: T where: (like u \"a*\") by: {g: (% k 7)}})) "
+    TEST_ASSERT_TRUE(aw_true("(do (set A (select {c: (count x) from: T where: (like u \"a*\") by: {g: (% (+ k 3) 7)}})) "
+                             "(set B (select {c: (count x) mx: (max x) from: T where: (like u \"a*\") by: {g: (% (+ k 3) 7)}})) "
+                             "(set O (xasc (select {c: (count k) from: Fu by: {g: (% (+ k 3) 7)}}) 'g)) "
                              "(and (== (count A) 7) (all (== (at A 'g) (at B 'g))) (all (== (at A 'c) (at B 'c))) "
-                             "(== (sum (at A 'c)) 40000)))"));
+                             "(all (== (at (xasc A 'g) 'g) (at O 'g))) (all (== (at (xasc A 'g) 'c) (at O 'c)))))"));
+    /* the kept column the count takes holds nulls at kept rows (xn, kept by
+     * the where:): its count still counts them, and x decodes nothing */
+    aw_eval_ok("(set Fn (select {from: W where: (or (nil? xn) (== m 1))}))");
+    const char* zq = "(select {c: (count x) from: T where: (or (nil? xn) (== m 1)) by: {g: (% k 7)}})";
+    AW_SAME("cu", zq, 0);
+    TEST_ASSERT_FMT(aw_col_decoded("x") == 0, "%s: x %llu", zq, (unsigned long long)aw_col_decoded("x"));
+    TEST_ASSERT_TRUE(aw_true("(do (set A (xasc (select {c: (count x) from: T where: (or (nil? xn) (== m 1)) by: {g: (% k 7)}}) 'g)) "
+                             "(set O (xasc (select {c: (count k) from: Fn by: {g: (% k 7)}}) 'g)) "
+                             "(and (== (count A) (count O)) (> (sum (nil? (at Fn 'xn))) 0) "
+                             "(all (== (at A 'g) (at O 'g))) (all (== (at A 'c) (at O 'c)))))"));
     /* no fixed-width column kept: x is gathered, the count as written */
     const char* nq = "(select {c: (count x) from: T where: (like u \"a*\") by: {g: (strlen u)}})";
     AW_SAME("cu", nq, 0);
