@@ -3693,10 +3693,7 @@ ray_t* ray_str_code_exec(ray_graph_t* g, ray_op_t* op) {
     if (!p) return NULL;
     ray_t* r = NULL;
     if (sc_compile_value(p, g, op)) {
-        /* not a node the plan shares: its value is kept for the other
-         * readers (exec_node's memo), which read an I64 */
-        bool shared = g->memo_uses && op->id < g->memo_n && g->memo_uses[op->id] > 1;
-        bool narrow = op == g_sc_narrow_op && !shared && op->out_type == RAY_I64 && p->small &&
+        bool narrow = op == g_sc_narrow_op && op->out_type == RAY_I64 && p->small &&
                       p->smin >= 0 && p->smax <= 255;
         r = sc_run(g, p, narrow ? RAY_U8 : op->out_type);
         if (narrow && r && !RAY_IS_ERR(r)) {
