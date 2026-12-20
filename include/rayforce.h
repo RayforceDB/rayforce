@@ -1472,11 +1472,28 @@ void      ray_ipc_close(int64_t handle);
  * `connection closing`, with nothing written: a peer that never answered
  * would hold the close forever.  One with a limit still waits up to it. */
 ray_t*    ray_ipc_send(int64_t handle, ray_t* msg);
-/* As ray_ipc_send, bounded: timeout_ms > 0 caps the whole round trip.
- * On expiry the connection is closed (on.close fires) and an `io` error
- * is returned; timeout_ms <= 0 waits indefinitely, like ray_ipc_send. */
+/* As ray_ipc_send, with a deadline: timeout_ms > 0 bounds writing the
+ * request (after bytes already queued on the connection), cut off at the
+ * deadline, and waiting for the reply, checked only after a receive turn
+ * finds the connection empty.  A message from the peer being evaluated
+ * meanwhile is not interrupted, so the call can return later than timeout_ms
+ * (with the reply, if it arrived meanwhile); a peer that keeps every turn
+ * full, reaching the turn's bound each time, leaves no wall-clock bound at
+ * all.  On expiry the peer is sent a best-effort cancel, the connection is
+ * closed (on.close fires) and an `io` error is returned; timeout_ms <= 0
+ * waits indefinitely, like ray_ipc_send. */
 ray_t*    ray_ipc_send_timeout(int64_t handle, ray_t* msg, int64_t timeout_ms);
-ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg);   /* borrows msg; nothing to free */
+/* Fire-and-forget: borrows msg, nothing to free.  RAY_ERR_IO when the handle
+ * names no open connection, the message cannot be framed, or the write fails
+ * (a lazy msg that fails to materialise answers its own code).  It has no
+ * deadline: after the bytes already queued on the connection, it blocks until
+ * the socket (or ring) takes the message, however long the peer takes to
+ * read.  Only in the close hook of a connection closed by anything other than
+ * ray_ipc_close or runtime shutdown (the peer, a full queue, or a local
+ * failure such as an expired deadline, a refused cancel or a failed write)
+ * does it return RAY_ERR_IO instead of waiting, when bytes are still queued
+ * or the message cannot go out at once. */
+ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg);
 /* As ray_ipc_send; the owned reply is a two-element list: the text the
  * server's evaluation printed, and its result (an error object when the
  * evaluation failed).  A server out of memory for the list answers the bare
