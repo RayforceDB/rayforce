@@ -4999,6 +4999,24 @@ static bool ew_null_mask(int8_t t, const void* p, int64_t off, int64_t n, uint8_
     return any != 0;
 }
 
+/* m[i] |= row off+i of the SYM cells p (width w, RAY_SYM_W*) is null: id 0,
+ * as ray_vec_is_null reads it; true if any is.  Comparisons only: a SYM
+ * result has no sentinel for EW_NP_PROP to write. */
+static bool ew_sym_null_mask(uint8_t w, const void* p, int64_t off, int64_t n, uint8_t* m) {
+    unsigned any = 0;
+#define EW_SYM0(T) do { const T* s = (const T*)p + off;                        \
+        for (int64_t i = 0; i < n; i++) {                                       \
+            uint8_t b = (uint8_t)(s[i] == 0); m[i] |= b; any |= b; } } while (0)
+    switch (w) {
+        case RAY_SYM_W8:  EW_SYM0(uint8_t);  break;
+        case RAY_SYM_W16: EW_SYM0(uint16_t); break;
+        case RAY_SYM_W32: EW_SYM0(uint32_t); break;
+        default:          EW_SYM0(int64_t);  break;
+    }
+#undef EW_SYM0
+    return any != 0;
+}
+
 /* m[i] |= row off+i of the divisor p is zero, read as the zero-divisor
  * pass of exec_elementwise_binary reads it (EW_ZDIV_*). */
 enum { EW_ZDIV_NONE, EW_ZDIV_I64, EW_ZDIV_I32, EW_ZDIV_I16, EW_ZDIV_U8, EW_ZDIV_F64, EW_ZDIV_F32 };
@@ -5045,6 +5063,7 @@ typedef struct {
     uint8_t     zdiv;          /* EW_ZDIV_*: rows of a zero vector divisor become null */
     bool        l, r;          /* which vector operand holds nulls */
     int8_t      lt, rt, dt;
+    uint8_t     lw, rw;        /* SYM operand widths (RAY_SYM_W*), EW_NP_CMP only */
     const void* lp;
     const void* rp;
     uint8_t     fl, fr, fb;    /* comparison answer: left null, right null, both */
@@ -5059,8 +5078,16 @@ static bool ew_nullpass_range(const ew_nullpass_t* np, void* dp, int64_t start, 
         int64_t n = end - b < EW_NB ? end - b : EW_NB;
         if (np->mode == EW_NP_CMP) {
             bool la = false, ra = false;
-            if (np->l) { memset(lm, 0, (size_t)n); la = ew_null_mask(np->lt, np->lp, b, n, lm); }
-            if (np->r) { memset(rm, 0, (size_t)n); ra = ew_null_mask(np->rt, np->rp, b, n, rm); }
+            if (np->l) {
+                memset(lm, 0, (size_t)n);
+                la = np->lt == RAY_SYM ? ew_sym_null_mask(np->lw, np->lp, b, n, lm)
+                                       : ew_null_mask(np->lt, np->lp, b, n, lm);
+            }
+            if (np->r) {
+                memset(rm, 0, (size_t)n);
+                ra = np->rt == RAY_SYM ? ew_sym_null_mask(np->rw, np->rp, b, n, rm)
+                                       : ew_null_mask(np->rt, np->rp, b, n, rm);
+            }
             uint8_t* o = (uint8_t*)dp + b;
             uint8_t fl = np->fl, fr = np->fr, fb = np->fb;
             if (la && ra)
@@ -7124,12 +7151,15 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
     /* The null step and the zero-divisor step below, run by the kernel's
      * own tasks over the rows each computed (ew_nullpass_range) when the
      * shape allows: no null scalar, and every operand that holds nulls, and
-     * the result, of a numeric-sentinel type.  A step left unsettled here
+     * the result, of a numeric-sentinel type (a comparison also reads a SYM
+     * operand's id-0 null).  A step left unsettled here
      * runs as the per-row pass below. */
     uint16_t opc = op->opcode;
     ew_nullpass_t np = {
         .mode = EW_NP_NONE, .zdiv = EW_ZDIV_NONE,
         .lt = lhs->type, .rt = rhs->type, .dt = result->type,
+        .lw = (uint8_t)(lhs->attrs & RAY_SYM_W_MASK),
+        .rw = (uint8_t)(rhs->attrs & RAY_SYM_W_MASK),
         .lp = l_scalar ? NULL : ray_data(lhs),
         .rp = r_scalar ? NULL : ray_data(rhs),
     };
@@ -7141,14 +7171,18 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
         np.r = !r_scalar && vec_may_have_nulls(rhs);
         if (!ln_s && !rn_s && !np.l && !np.r) {
             nulls_done = true;   /* no null row anywhere */
-        } else if (!ln_s && !rn_s &&
-                   (!np.l || ew_null_lane(lhs->type)) && (!np.r || ew_null_lane(rhs->type))) {
-            if (op_propagates_null(opc)) {
+        } else if (!ln_s && !rn_s) {
+            /* A SYM operand's null (id 0) is read by the comparison pass
+             * only; propagation keeps to the numeric sentinel lanes. */
+            bool prop = op_propagates_null(opc);
+            bool lanes = (!np.l || ew_null_lane(lhs->type) || (!prop && lhs->type == RAY_SYM)) &&
+                         (!np.r || ew_null_lane(rhs->type) || (!prop && rhs->type == RAY_SYM));
+            if (lanes && prop) {
                 if (ew_null_lane(result->type)) np.mode = EW_NP_PROP;
                 /* a BOOL / U8 result has no null to write */
                 nulls_done = np.mode == EW_NP_PROP ||
                              result->type == RAY_BOOL || result->type == RAY_U8;
-            } else if (ray_elem_size(result->type) == 1) {
+            } else if (lanes && ray_elem_size(result->type) == 1) {
                 /* null as the minimum, as fix_null_comparisons answers */
                 np.mode = EW_NP_CMP;
                 np.fl = opc == OP_LT || opc == OP_LE || opc == OP_NE;

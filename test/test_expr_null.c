@@ -1720,6 +1720,104 @@ static test_result_t test_sym_ordered_domains_widths(void) {
     PASS();
 }
 
+/* == and != of two SYM vectors: a null is id 0, null == null and null != x.
+ * The comparison's null pass reads each operand's id-0 null in the kernel's
+ * own tasks.  Every width on either side, a serial and a parallel length,
+ * slices at different offsets, one shared and two private dictionaries, and
+ * nulls on both sides, one side or none; fused and fallback answers against
+ * the names each row holds. */
+static const char* sym_eqnull_name(int pat, int64_t i) {
+    static const char* nl[] = {"a", "", "b", "c", "", "a", "b"};
+    static const char* nr[] = {"a", "b", "", "c", "", "b", "a", "", "c", "a", "b"};
+    static const char* nn[] = {"c", "a", "b", "b", "a"};
+    return pat == 0 ? nl[i % 7] : pat == 1 ? nr[i % 11] : nn[i % 5];
+}
+
+static ray_t* sym_eqnull_vec(ray_sym_domain_t* dom, uint8_t width, int pat, int64_t n) {
+    ray_t* v = ray_sym_vec_new(width, n);
+    if (!v || RAY_IS_ERR(v)) return v;
+    ray_sym_domain_retain(dom);
+    v->sym_domain = dom;
+    v->len = n;
+    int64_t ids[11];
+    for (int k = 0; k < 11; k++) {
+        const char* s = sym_eqnull_name(pat, k);
+        ids[k] = ray_sym_domain_find(dom, s, strlen(s));
+    }
+    int period = pat == 0 ? 7 : pat == 1 ? 11 : 5;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t id = ids[i % period];
+        ray_write_sym(ray_data(v), i, (uint64_t)id, RAY_SYM, width);
+        if (id == 0) ray_vec_set_null(v, i, true);
+    }
+    return v;
+}
+
+static test_result_t test_sym_eq_ne_nulls_widths(void) {
+    ray_heap_init(); (void)ray_sym_init();
+    ray_sym_domain_t* d1 = ray_sym_domain_new();
+    ray_sym_domain_t* d2 = ray_sym_domain_new();
+    TEST_ASSERT(d1 && d2, "private domains");
+    const char* a[] = {"a", "b", "c"};
+    const char* b[] = {"c", "a", "b"};
+    for (int i = 0; i < 3; i++) {
+        TEST_ASSERT(ray_sym_intern(a[i], 1) > 0 && ray_sym_intern(a[i], 1) < 256, "runtime intern");
+        TEST_ASSERT(ray_sym_domain_intern(d1, a[i], 1) > 0, "left intern");
+        TEST_ASSERT(ray_sym_domain_intern(d2, b[i], 1) > 0, "right intern");
+    }
+    const int pats[3][2] = { {0, 1}, {0, 2}, {2, 1} };
+    const int64_t lens[2] = { 9, RAY_PARALLEL_THRESHOLD + 4099 };
+    for (int domains = 0; domains < 3; domains++)
+    for (uint8_t lw = RAY_SYM_W8; lw <= RAY_SYM_W64; lw++)
+    for (int rk = 0; rk < 2; rk++)
+    for (int pk = 0; pk < 3; pk++)
+    for (int nk = 0; nk < 2; nk++)
+    for (int sliced = 0; sliced < 2; sliced++) {
+        /* the parallel length: nulls on both sides, sliced, every width
+         * on each side; the serial one takes every shape */
+        if (nk && (pk || rk || !sliced)) continue;
+        uint8_t rw = rk ? lw : (uint8_t)((lw + 1) & 3);
+        ray_sym_domain_t* ld = domains == 0 ? ray_sym_runtime_domain() : d1;
+        ray_sym_domain_t* rd = domains == 2 ? d2 : ld;
+        int64_t n = lens[nk];
+        int64_t lo = sliced ? 3 : 0, ro = sliced ? 5 : 0;
+        ray_t* l = sym_eqnull_vec(ld, lw, pats[pk][0], n + lo);
+        ray_t* r = sym_eqnull_vec(rd, rw, pats[pk][1], n + ro);
+        TEST_ASSERT(l && r && !RAY_IS_ERR(l) && !RAY_IS_ERR(r), "symbol vectors");
+        ray_t* lv = sliced ? ray_vec_slice(l, lo, n) : (ray_retain(l), l);
+        ray_t* rv = sliced ? ray_vec_slice(r, ro, n) : (ray_retain(r), r);
+        TEST_ASSERT(lv && rv && !RAY_IS_ERR(lv) && !RAY_IS_ERR(rv), "operands");
+        for (int ne = 0; ne < 2; ne++)
+        for (int fb = 0; fb < 2; fb++) {
+            ray_expr_disable = fb != 0;
+            ray_graph_t* g = ray_graph_new(NULL);
+            ray_op_t* lop = ray_const_vec(g, lv);
+            ray_op_t* rop = ray_const_vec(g, rv);
+            ray_t* out = ray_execute(g, ne ? ray_ne(g, lop, rop) : ray_eq(g, lop, rop));
+            ray_expr_disable = false;
+            TEST_ASSERT(out && !RAY_IS_ERR(out), "comparison result");
+            TEST_ASSERT_EQ_I(out->type, RAY_BOOL);
+            TEST_ASSERT_EQ_I(out->len, n);
+            const uint8_t* o = (const uint8_t*)ray_data(out);
+            for (int64_t i = 0; i < n; i++) {
+                const char* x = sym_eqnull_name(pats[pk][0], i + lo);
+                const char* y = sym_eqnull_name(pats[pk][1], i + ro);
+                int want = (x[0] == y[0]) != ne;
+                TEST_ASSERT_FMT(o[i] == want,
+                    "domains=%d lw=%u rw=%u pat=%d n=%lld sliced=%d op=%s fallback=%d row=%lld",
+                    domains, lw, rw, pk, (long long)n, sliced, ne ? "!=" : "==", fb,
+                    (long long)i);
+            }
+            ray_release(out);
+            ray_graph_free(g);
+        }
+        ray_release(lv); ray_release(rv); ray_release(l); ray_release(r);
+    }
+    ray_sym_domain_release(d1); ray_sym_domain_release(d2);
+    ray_sym_destroy(); ray_heap_destroy();
+    PASS();
+}
+
 /* Ordered partition keys must not prune segments by raw intern id. Also
  * exercise a parted SYM data column with a different width per segment. */
 static test_result_t test_sym_ordered_partitions(void) {
@@ -1981,6 +2079,7 @@ const test_entry_t expr_null_entries[] = {
     { "expr_null/sym_ordered_sparse_no_intern", test_sym_ordered_sparse_no_intern, NULL, NULL },
     { "expr_null/sym_ordered_partitions", test_sym_ordered_partitions, NULL, NULL },
     { "expr_null/sym_ordered_domains_widths", test_sym_ordered_domains_widths, NULL, NULL },
+    { "expr_null/sym_eq_ne_nulls_widths", test_sym_eq_ne_nulls_widths, NULL, NULL },
     { "expr_null/bail_counter",            test_expr_bail_counter_nulls,          NULL, NULL },
     { "expr_null/nullfree_i64_producer",     test_nullfree_i64_producer,        NULL, NULL },
     { "expr_null/diff_i64_add",            test_diff_i64_add_nullable_prelanding, NULL, NULL },
