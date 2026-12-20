@@ -861,9 +861,12 @@ ray_t* ray_vec_insert_at(ray_t* vec, int64_t idx, const void* elem);   /* growin
 ray_t* ray_vec_insert_vec_at(ray_t* vec, int64_t idx, ray_t* src);
 ray_t* ray_vec_insert_many(ray_t* vec, ray_t* idxs, ray_t* vals);
 
-/* Null bitmap ops.  The setters write vec in place, without a copy: the
+/* Null operations.  The setters below write vec in place, without a copy: the
  * caller holds its only reference.  A slice is refused: the checked form
- * answers RAY_ERR_TYPE, the void form does nothing. */
+ * answers RAY_ERR_TYPE, the void form does nothing.
+ * For a shared vector or a slice, use ray_vec_set(v, i, &cell) with the
+ * vector type's null sentinel, or ray_str_vec_set(v, i, "", 0) for STR.
+ * Both follow the growing write ownership rules above. */
 void     ray_vec_set_null(ray_t* vec, int64_t idx, bool is_null);
 ray_err_t ray_vec_set_null_checked(ray_t* vec, int64_t idx, bool is_null);
 bool     ray_vec_is_null(ray_t* vec, int64_t idx);   /* borrows vec */

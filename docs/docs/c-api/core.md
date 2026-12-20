@@ -478,7 +478,7 @@ int64_t vals[] = {10, 20, 30};
 ray_t* v = ray_vec_from_raw(RAY_I64, vals, 3);
 ```
 
-#### Null bitmap operations
+#### Null operations
 
 ```c
 /* Set element at index 5 as null */
@@ -492,6 +492,90 @@ ray_err_t err = ray_vec_set_null_checked(vec, idx, true);
 ```
 
 The setters write the vector in place, without a copy: the caller holds its only reference. A slice is refused. `ray_vec_set_null_checked` answers `RAY_ERR_TYPE` for one, and `ray_vec_set_null` does nothing.
+
+For a **shared vector or a slice**, use a copy-on-write setter. Pass the
+address of a cell of the correct width to `ray_vec_set(v, i, &cell)`.
+For STR, use `ray_str_vec_set(v, i, "", 0)` instead. The empty string is
+the STR null. Calling `ray_vec_set` on STR returns a `type` error.
+
+| Vector type | C cell | Null value |
+|---|---|---|
+| I16 | `int16_t` | `NULL_I16` |
+| I32, DATE, TIME | `int32_t` | `NULL_I32` |
+| I64, TIMESTAMP, TIMESPAN | `int64_t` | `NULL_I64` |
+| F32 | `float` | `NULL_F32` |
+| F64 | `double` | `NULL_F64` |
+| GUID | `uint8_t[16]` | All zero bytes |
+| SYM | Match the vector's index width (8, 16, 32 or 64 bits) | Symbol ID 0 |
+| STR | `const char*` and `size_t` length | `""`, length 0 |
+
+BOOL and U8 vectors have no null. The checked null setter returns
+`RAY_ERR_TYPE` for them, and writing zero stores an ordinary zero.
+
+Use a setter to keep null metadata current. A store through `ray_data`
+can leave a null undetected. **Before casting**, test the source with
+`ray_vec_is_null(v, i)` for a vector cell or `RAY_ATOM_IS_NULL(x)` for an
+atom. A BOOL conversion cannot tell you whether the source was null.
+
+Both copying setters follow the growing write rules. On success, replace
+the input with the returned vector and release it once when finished.
+On error, free the error with `ray_error_free`. You still own the unchanged
+input. This example retries a failed write on a shared I64 vector and
+writes a null into a slice of a STR vector.
+
+```c
+#include <rayforce.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void check(int ok) {
+    if (!ok) abort();
+}
+
+int main(void) {
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    check(rt != NULL);
+    int64_t values[] = {10, 20};
+    int64_t missing = NULL_I64;
+    ray_t* original = ray_vec_from_raw(RAY_I64, values, 2);
+    check(!RAY_IS_ERR(original));
+    ray_t* v = original;
+    ray_retain(v);
+
+    ray_t* next = ray_vec_set(v, 2, &missing);
+    check(RAY_IS_ERR(next) && strcmp(ray_err_code(next), "range") == 0);
+    ray_error_free(next);
+    check(*(int64_t*)ray_vec_get(v, 1) == 20);
+
+    next = ray_vec_set(v, 1, &missing);
+    check(!RAY_IS_ERR(next));
+    v = next;
+    check(ray_vec_is_null(v, 1));
+    check(*(int64_t*)ray_vec_get(original, 1) == 20);
+    ray_release(v);
+    ray_release(original);
+
+    ray_t* parent = ray_vec_new(RAY_STR, 2);
+    check(!RAY_IS_ERR(parent));
+    parent = ray_str_vec_append_take(parent, "a", 1);
+    check(!RAY_IS_ERR(parent));
+    parent = ray_str_vec_append_take(parent, "b", 1);
+    check(!RAY_IS_ERR(parent));
+    ray_t* slice = ray_vec_slice(parent, 1, 1);
+    check(!RAY_IS_ERR(slice));
+    next = ray_str_vec_set(slice, 0, "", 0);
+    check(!RAY_IS_ERR(next));
+    slice = next;
+    check(ray_vec_is_null(slice, 0));
+    size_t len;
+    const char* str = ray_str_vec_get(parent, 1, &len);
+    check(len == 1 && str[0] == 'b');
+    ray_release(slice);
+    ray_release(parent);
+    ray_runtime_destroy(rt);
+    return 0;
+}
+```
 
 ## String Vector API
 
