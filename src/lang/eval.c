@@ -5683,7 +5683,13 @@ ray_t* ray_do_fn(ray_t** args, int64_t n) {
             ray_env_pop_scope();
             return result;
         }
-        if (RAY_UNLIKELY(args == g_stmt_forms) && i + 1 < n) ray_enccol_cache_trim_form();
+        if (RAY_UNLIKELY(args == g_stmt_forms) && i + 1 < n) {
+            /* the inputs the affine sums kept for this form's root, which
+             * a REPL line's next root would release, before the trim: a
+             * decoded column among them is then the cache's alone */
+            affine_sum_cache_clear();
+            ray_enccol_cache_trim_form();
+        }
     }
     g_tw_dos -= tw;
     ray_env_pop_scope();
