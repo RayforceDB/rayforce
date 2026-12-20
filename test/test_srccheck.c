@@ -235,6 +235,40 @@ static bool tmpword_dir_empty(const char* path) {
     closedir(d);
     return n == 0;
 }
+
+/* Run this binary with --replay file, TMPDIR=tmpdir, over the fixtures in
+ * rfl_root, with stdout and stderr each in a file of its own.  The exit
+ * status, or -1. */
+static int replay_run(const char* tmpdir, const char* rfl_root, const char* file,
+                      const char* out, const char* err) {
+    const char* argv[] = { test_self_exe(), "--replay", file, NULL };
+    fflush(stdout); fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        int o = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        int e = open(err, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (o < 0 || e < 0 || dup2(o, 1) < 0 || dup2(e, 2) < 0) _exit(126);
+        if (setenv("TMPDIR", tmpdir, 1) || setenv("RFL_ROOT", rfl_root, 1)) _exit(126);
+        execv(argv[0], (char* const*)argv);
+        _exit(127);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st)) return -1;
+    return WEXITSTATUS(st);
+}
+
+/* The fixtures that ran, in order, one letter each: the result lines
+ * "  rfl/replay_<letter> ..." of a run's stdout. */
+static void replay_ran(const char* out, char* ran, size_t cap) {
+    size_t n = 0;
+    char line[1024];
+    FILE* f = fopen(out, "rb");
+    while (f && fgets(line, sizeof line, f))
+        if (strncmp(line, "  rfl/replay_", 13) == 0 && n + 1 < cap) ran[n++] = line[13];
+    if (f) fclose(f);
+    ran[n] = '\0';
+}
 #endif
 
 /* The root replaces "/tmp" in fixtures' unquoted shell lines, so a TMPDIR
@@ -315,6 +349,94 @@ static test_result_t test_tmp_root_one_shell_word(void) {
         TEST_ASSERT_FMT(tmpword_dir_empty(dir), "-j %d: a scratch root was left behind", j + 1);
         TEST_ASSERT_EQ_I(unlink(out), 0);
     }
+    TEST_ASSERT_EQ_I(ray_test_rm_rf(base), 0);
+    PASS();
+#endif
+}
+
+/* --replay runs the known names in file order.  A name that matches no test
+ * is printed, makes the replay incomplete and the status 2, unless a test
+ * failed: then 1 (#3052).  The scratch root is gone after every run. */
+static test_result_t test_replay_missing_names(void) {
+#if defined(_WIN32)
+    SKIP("spawns this binary under another TMPDIR: POSIX only");
+#else
+    static const struct {
+        const char* what; const char* names;
+        int rc; const char* ran; const char* missing[3];
+    } cases[] = {
+        { "missing only",        "rfl/gone_1\nrfl/gone_2\n", 2, "", { "rfl/gone_1", "rfl/gone_2" } },
+        { "missing first",       "rfl/gone_1\nrfl/replay_b\nrfl/replay_a\n", 2, "ba", { "rfl/gone_1" } },
+        { "missing middle",      "rfl/replay_b\nrfl/gone_1\nrfl/replay_a\n", 2, "ba", { "rfl/gone_1" } },
+        { "missing last",        "rfl/replay_b\nrfl/replay_a\nrfl/gone_1\n", 2, "ba", { "rfl/gone_1" } },
+        { "missing last, no newline", "rfl/replay_b\nrfl/replay_a\nrfl/gone_1", 2, "ba", { "rfl/gone_1" } },
+        { "failing and missing", "rfl/replay_f\nrfl/replay_a\nrfl/gone_1\n", 1, "fa", { "rfl/gone_1" } },
+        { "failing",             "rfl/replay_f\nrfl/replay_a\n", 1, "fa", { NULL } },
+        { "empty",               "", 0, "", { NULL } },
+        { "blank lines",         "\n\r\n", 0, "", { NULL } },
+        { "valid",               "rfl/replay_b\nrfl/replay_a\n", 0, "ba", { NULL } },
+        { "valid, CRLF",         "rfl/replay_b\r\nrfl/replay_a\r\n", 0, "ba", { NULL } },
+        { "valid, repeated",     "rfl/replay_b\nrfl/replay_a\nrfl/replay_b\n", 0, "bab", { NULL } },
+    };
+    static const struct { const char* name; const char* body; } fixtures[] = {
+        { "replay_a", "(+ 1 1) -- 2\n" },
+        { "replay_b", "(+ 1 2) -- 3\n" },
+        { "replay_f", "(+ 1 2) -- 4\n" },
+    };
+    char base[1024], rfl[1024], dir[1024], file[1024], out[1024], err[1024], want[128], ran[16];
+    TEST_PATHF(base, "%s/replay_missing", ray_test_tmp_root());
+    TEST_PATHF(rfl, "%s/rfl", base);
+    TEST_PATHF(dir, "%s/tmp", base);
+    TEST_PATHF(file, "%s/names", base);
+    TEST_PATHF(out, "%s/out.log", base);
+    TEST_PATHF(err, "%s/err.log", base);
+    (void)ray_test_rm_rf(base);
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(rfl), 0);
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(dir), 0);
+    for (size_t i = 0; i < sizeof fixtures / sizeof fixtures[0]; i++) {
+        char fx[1024];
+        TEST_PATHF(fx, "%s/%s.rfl", rfl, fixtures[i].name);
+        FILE* f = fopen(fx, "wb");
+        TEST_ASSERT_TRUE(f != NULL);
+        fputs(fixtures[i].body, f);
+        fclose(f);
+    }
+
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const char* what = cases[i].what;
+        FILE* f = fopen(file, "wb");
+        TEST_ASSERT_TRUE(f != NULL);
+        fputs(cases[i].names, f);
+        fclose(f);
+        int rc = replay_run(dir, rfl, file, out, err);
+        TEST_ASSERT_FMT(rc == cases[i].rc, "%s: status %d, want %d", what, rc, cases[i].rc);
+        replay_ran(out, ran, sizeof ran);
+        TEST_ASSERT_FMT(strcmp(ran, cases[i].ran) == 0, "%s: ran \"%s\", want \"%s\"", what, ran, cases[i].ran);
+        for (int k = 0; cases[i].missing[k]; k++) {
+            snprintf(want, sizeof want, "replay: no test named %s\n", cases[i].missing[k]);
+            TEST_ASSERT_FMT(tmpword_file_has(err, want), "%s: %s not reported", what, cases[i].missing[k]);
+        }
+        TEST_ASSERT_FMT(tmpword_file_has(err, "replay: incomplete") == (cases[i].missing[0] != NULL),
+                        "%s: incomplete replay reported wrongly", what);
+        if (cases[i].rc == 1)
+            TEST_ASSERT_FMT(tmpword_file_has(out, "FAIL") && tmpword_file_has(out, "replay_f.rfl:1"),
+                            "%s: the failure is not shown", what);
+        TEST_ASSERT_FMT(tmpword_dir_empty(dir), "%s: a scratch root was left behind", what);
+    }
+
+    /* A missing name after more known ones than the suite has tests, where
+     * the selection is full, is still found. */
+    FILE* f = fopen(file, "wb");
+    TEST_ASSERT_TRUE(f != NULL);
+    for (int i = 0; i < 20000; i++) fputs("srccheck/plain_marker_forms\n", f);
+    fputs("rfl/gone_1\n", f);
+    fclose(f);
+    int rc = replay_run(dir, rfl, file, out, err);
+    TEST_ASSERT_FMT(rc == 2, "missing after a full selection: status %d, want 2", rc);
+    TEST_ASSERT_TRUE(tmpword_file_has(err, "replay: no test named rfl/gone_1\n"));
+    TEST_ASSERT_TRUE(tmpword_file_has(err, "replay: incomplete"));
+    TEST_ASSERT_TRUE(tmpword_dir_empty(dir));
+
     TEST_ASSERT_EQ_I(ray_test_rm_rf(base), 0);
     PASS();
 #endif
@@ -859,6 +981,7 @@ const test_entry_t srccheck_entries[] = {
     { "srccheck/cols_inplace_plain", test_cols_inplace_plain, NULL, NULL },
     { "srccheck/tmp_paths_per_process", test_tmp_paths_per_process, NULL, NULL },
     { "srccheck/tmp_root_one_shell_word", test_tmp_root_one_shell_word, NULL, NULL },
+    { "srccheck/replay_missing_names", test_replay_missing_names, NULL, NULL },
     { "srccheck/plain_requests_marked",      test_plain_requests_marked,      NULL, NULL },
     { "srccheck/plain_marker_forms",         test_plain_marker_forms,         NULL, NULL },
     { "srccheck/no_table_decode_or_return",  test_no_table_decode_or_return,  NULL, NULL },

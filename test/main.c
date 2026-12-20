@@ -1278,7 +1278,8 @@ static void collect_jobs(const char* filter, bool quick) {
     }
 }
 
-/* Keep only the jobs named in `path`, in the file's order. */
+/* Keep only the jobs named in `path`, in the file's order.  Returns how many
+ * of its names match no test (each is printed), or -1. */
 static int replay_select(const char* path) {
     FILE* f = fopen(path, "r");
     if (!f) { fprintf(stderr, "cannot open %s\n", path); return -1; }
@@ -1286,22 +1287,22 @@ static int replay_select(const char* path) {
      * list stays reachable, it owns the equiv/ names (tmp_strdup) */
     test_job_t* out = (test_job_t*)malloc((size_t)(g_njobs > 0 ? 2 * g_njobs : 1) * sizeof *out);
     if (!out) { fclose(f); return -1; }
-    int n = 0;
+    int n = 0, missing = 0;
     char line[700];
-    while (fgets(line, sizeof line, f) && n < g_njobs) {
+    while (fgets(line, sizeof line, f)) {
         line[strcspn(line, "\r\n")] = '\0';
         if (!*line) continue;
         int i = 0;
         while (i < g_njobs && strcmp(g_jobs[i].e.name, line) != 0) i++;
-        if (i == g_njobs) { fprintf(stderr, "replay: no test named %s\n", line); continue; }
-        out[n++] = g_jobs[i];
+        if (i == g_njobs) { fprintf(stderr, "replay: no test named %s\n", line); missing++; continue; }
+        if (n < g_njobs) out[n++] = g_jobs[i];
     }
     fclose(f);
     memcpy(out + n, g_jobs, (size_t)g_njobs * sizeof *out);
     int total = g_njobs;
     free(g_jobs);
     g_jobs = out; g_njobs = n; g_jobs_cap = n + total;
-    return 0;
+    return missing;
 }
 
 /* Runs one job in this process; returns its status. */
@@ -1984,6 +1985,7 @@ int main(int argc, char** argv) {
             printf("                        listed in quick_skip (test/main.c).\n");
             printf("  --replay FILE         Run the tests named in FILE (one a line), in that order,\n");
             printf("                        in one process: what -j prints for a failure.\n");
+            printf("                        Status 2 if a name matches no test and none failed.\n");
             printf("  --census PATH         Record .rfl lines whose grouping ran on the legacy ladder.\n");
             return 0;
         } else {
@@ -2004,7 +2006,8 @@ int main(int argc, char** argv) {
     if (rfl_scan(rfl_root) < 0) return 2;
 
     collect_jobs(replay ? NULL : filter, replay ? false : quick);
-    if (replay && replay_select(replay) != 0) return 2;
+    int missing = replay ? replay_select(replay) : 0;
+    if (missing < 0) return 2;
     if (replay) jobs = 1;
 
     int pass = 0, fail = 0, skip = 0, total = g_njobs;
@@ -2049,8 +2052,14 @@ int main(int argc, char** argv) {
     (void)ray_test_rm_rf(g_tmp_root);
 
     printf("\n%s=== %d of %d passed (%d skipped, %d failed) in %.1f s ===%s\n",
-           fail ? C_RED : (skip ? C_YELLOW : C_GREEN),
+           fail ? C_RED : (skip || missing ? C_YELLOW : C_GREEN),
            pass, total, skip, fail, (now_wall_ms() - t0) / 1e3, C_RESET);
 
-    return fail ? 1 : 0;
+    if (missing) {
+        fflush(stdout);   /* the summary first when both go to one file */
+        fprintf(stderr, "replay: incomplete, %d name%s in %s matched no test\n",
+                missing, missing == 1 ? "" : "s", replay);
+    }
+
+    return fail ? 1 : missing ? 2 : 0;
 }
