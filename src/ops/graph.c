@@ -371,6 +371,11 @@ ray_op_t* ray_scan_sym(ray_graph_t* g, int64_t sym_id) {
     return &g->nodes[ext->base.id];
 }
 
+#ifdef DEBUG
+_Thread_local const ray_graph_t* g_zero_lit_fail_graph;
+_Thread_local bool g_zero_lit_fail_fired;
+#endif
+
 /* The ext stays tracked for graph_free, but must never own an error as
  * a literal or publish a successful OP_CONST with a missing value. */
 static bool graph_literal_ok(ray_graph_t* g, ray_op_ext_t* ext) {
@@ -402,7 +407,21 @@ ray_op_t* ray_const_i64(ray_graph_t* g, int64_t val) {
     ext->base.opcode = OP_CONST;
     ext->base.arity = 0;
     ext->base.out_type = RAY_I64;
+#ifdef DEBUG
+    /* the seam of internal.h: this graph's next zero literal fails */
+    bool inject = val == 0 && g_zero_lit_fail_graph == g;
+    if (inject) {
+        g_zero_lit_fail_graph = NULL;
+        ray_alloc_fail_set_for_test(1, 1);
+    }
+#endif
     ext->literal = ray_i64(val);
+#ifdef DEBUG
+    if (inject) {
+        g_zero_lit_fail_fired = ray_alloc_fail_armed_for_test() == 0;
+        ray_alloc_fail_set_for_test(0, 0);
+    }
+#endif
     if (!graph_literal_ok(g, ext)) return NULL;
 
     g->nodes[ext->base.id] = ext->base;

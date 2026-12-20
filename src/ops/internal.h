@@ -96,6 +96,17 @@ extern int64_t ray_in_by_where_rows_for_test;   /* the rows those masks read */
 /* Test seam (query.c): the if conditions a keyless select asked over its
  * rows, a run each, to find the arm a helper's if takes (#2342). */
 extern _Thread_local int64_t ray_if_twin_probes_for_test;
+/* Test seam (query.c, graph.c): the next graph an update output compiles
+ * (update_eval_on_impl) fails the allocation of its next integer zero
+ * literal (ray_const_i64), once; fired says whether it was reached.  The
+ * graph is g_zero_lit_fail_graph while it compiles. */
+void ray_update_zero_lit_fail_for_test(bool on);
+bool ray_update_zero_lit_fail_fired_for_test(void);
+extern _Thread_local const ray_graph_t* g_zero_lit_fail_graph;
+extern _Thread_local bool g_zero_lit_fail_fired;
+/* Test seam (query.c): the update outputs whose plan did not compile and
+ * went to the evaluator (update_eval_on_impl). */
+extern _Thread_local int64_t ray_update_compile_declines_for_test;
 #endif
 
 /* Test seam (DEBUG): a holistic aggregate's per-group buffers fail their
