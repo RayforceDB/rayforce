@@ -1511,6 +1511,9 @@ ray_t* ray_time_timer_del_fn(ray_t* id) {
  *     every long-running builtin polls it): a "cancel" error;
  *   - on a server running a SYNC request, whether its client has hung up:
  *     a "cancel" error nobody receives, since nobody waits for the answer.
+ *     Not for a journaled request: replay runs it to its end, so it runs
+ *     to its end live too (ray_cancel_peer_gone answers only for a request
+ *     whose client is watched).
  * An ASYNC message's sleep runs its full time even after its sender has
  * gone: the sender may have queued work behind it that relies on the delay,
  * and only a server-side interrupt ends it.  Nothing on the client side
@@ -1552,7 +1555,9 @@ ray_t* ray_time_sleep_fn(ray_t* x) {
         int64_t left_ms = (end - now + 999999) / 1000000;
         ray_sleep_ms(left_ms < TIME_SLEEP_SLICE_MS ? (int)left_ms : TIME_SLEEP_SLICE_MS);
         if (ray_interrupted()) return ray_error("cancel", "interrupted");
-        if (ray_ipc_request_peer_gone())
+        /* the client of a watched request (sync, not journaled) is looked
+         * at each slice, ray_interrupted looks only now and then */
+        if (ray_cancel_peer_gone())
             return ray_error("cancel", "the client of this request hung up");
         now = ray_time_now_ns();
     }

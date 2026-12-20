@@ -391,9 +391,17 @@ void ray_clear_interrupt(void) {
                                              memory_order_acq_rel);
     if (!(old & (CANCEL_REQUEST | CANCEL_LIMIT))) ray_cancel_reset();
 }
+/* A watched client alone is looked at from every PEER_RD_TICKS-th call
+ * only: some callers poll per item (a leapfrog match, a pmap element), and
+ * the look reads the clock.  Waits that must see a hang-up at once ask
+ * ray_cancel_peer_gone themselves. */
+#define PEER_RD_TICKS 64u
+static _Thread_local uint32_t t_peer_rd;
 bool ray_interrupted(void) {
     unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
-    return w && cancel_applies(w);
+    if (!w) return false;
+    if (w == CANCEL_PEER && (++t_peer_rd % PEER_RD_TICKS) != 0) return false;
+    return cancel_applies(w);
 }
 #ifdef DEBUG
 /* The block poll of serial row loops (ops/internal.h) with its test seam:

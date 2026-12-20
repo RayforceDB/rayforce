@@ -6892,10 +6892,13 @@ static test_result_t test_ipc_cancel_scoped_client_ctrl_c(void) {
  *     sees the hang-up: a compiled lambda's self recursion, a lambda made
  *     in a query (tree-walked) recursing, `times` over a builtin call, a
  *     compiled lambda's `while` over builtin calls (its backward jump), and
- *     two compiled lambdas calling each other. */
+ *     two compiled lambdas calling each other;
+ *   - JSLEEP: a journaled sync request sleeping when its client hangs up
+ *     sleeps its full time and runs on, as replay will. */
 #if !defined(RAY_OS_WINDOWS)
 enum { HANGUP_LOOP, HANGUP_POOL, HANGUP_ASYNC, HANGUP_STAYS, HANGUP_JOURNAL,
-       HANGUP_SELF, HANGUP_QLAMBDA, HANGUP_TIMES, HANGUP_CLOOP, HANGUP_CCALL };
+       HANGUP_SELF, HANGUP_QLAMBDA, HANGUP_TIMES, HANGUP_CLOOP, HANGUP_CCALL,
+       HANGUP_JSLEEP };
 
 static bool hangup_pure(ray_t* fn) { (void)fn; return true; }
 
@@ -6925,14 +6928,15 @@ static test_result_t hangup_run(int mode) {
         if (!pool || ray_pool_total_workers(pool) < 2) SKIP("needs pool workers");
     }
     const char* jbase = ray_test_tmp("/tmp/rayforce_test_ipc_hangup_journal");
-    if (mode == HANGUP_JOURNAL) {
+    bool journaled = mode == HANGUP_JOURNAL || mode == HANGUP_JSLEEP;
+    if (journaled) {
         ipc_rm_journal(jbase);
         TEST_ASSERT_EQ_I(ray_journal_open(jbase, RAY_JOURNAL_ASYNC), RAY_OK);
     }
     ray_poll_t* poll; ray_vm_t* vm; uint16_t port; ray_thread_t tid;
     test_result_t sr = wire_start_server(&poll, &port, &vm, &tid);
     if (sr.status != TEST_PASS) {
-        if (mode == HANGUP_JOURNAL) { ray_journal_close(); ipc_rm_journal(jbase); }
+        if (journaled) { ray_journal_close(); ipc_rm_journal(jbase); }
         return sr;
     }
     ray_pmap_test_pure(hangup_pure);
@@ -6944,13 +6948,13 @@ static test_result_t hangup_run(int mode) {
     char code[64] = "none";
     int64_t val = -1;
     /* the request's mark, cleared first: it is set when it ran whole */
-    if (up && (mode == HANGUP_ASYNC || mode == HANGUP_JOURNAL))
+    if (up && (mode == HANGUP_ASYNC || journaled))
         up = hangup_send(b, "(set hangupasync 0)", true) &&
              strcmp(wire_reply_code(b, 10000, code, sizeof code, &val), "value") == 0;
     long long bound = (long long)ray_time_now_ms() +
                       (mode == HANGUP_LOOP || mode == HANGUP_POOL || mode == HANGUP_SELF ||
-                       mode == HANGUP_QLAMBDA || mode == HANGUP_CLOOP || mode == HANGUP_CCALL
-                       ? 30000 : 1500);
+                       mode == HANGUP_QLAMBDA || mode == HANGUP_CLOOP || mode == HANGUP_CCALL ||
+                       mode == HANGUP_TIMES ? 30000 : 1500);
     /* A doubling recursion 60 deep, cut short once the bound has passed
      * (then every call pending returns at once). */
     char rec[256];
@@ -6997,8 +7001,13 @@ static test_result_t hangup_run(int mode) {
                  " (write \"%s\" \"1\") (hangupf 40) 7)", bound, bound, run);
         break;
     case HANGUP_TIMES:
-        /* 400M calls of a builtin: tens of seconds uncancelled */
-        snprintf(q, sizeof q, "(do (write \"%s\" \"1\") (times 400000000 (.time.mono)) 7)", run);
+        /* builtin calls only, until the bound raises out of the loop */
+        snprintf(q, sizeof q,
+                 "(do (write \"%s\" \"1\")"
+                 " (times 1000000000000 (if (> (.time.mono) %lld) (raise \"bound\") 0)) 7)", run, bound);
+        break;
+    case HANGUP_JSLEEP:
+        snprintf(q, sizeof q, "(do (write \"%s\" \"1\") (.time.sleep 1500) (set hangupasync 1))", run);
         break;
     case HANGUP_ASYNC:
     case HANGUP_JOURNAL:
@@ -7027,7 +7036,7 @@ static test_result_t hangup_run(int mode) {
     } else if (up) {
         ray_sock_close(a);
         a = RAY_INVALID_SOCK;
-        const char* next = mode == HANGUP_ASYNC || mode == HANGUP_JOURNAL ? "hangupasync"
+        const char* next = mode == HANGUP_ASYNC || journaled ? "hangupasync"
                          : mode == HANGUP_POOL  ? HANGUP_PMAP_SHORT : "(+ 1 2)";
         if (hangup_send(b, next, true)) wire_reply_code(b, 20000, code, sizeof code, &val);
     }
@@ -7037,7 +7046,7 @@ static test_result_t hangup_run(int mode) {
     wire_stop_server(poll, port, vm, tid);
     ray_pmap_test_pure(NULL);
     unlink(run);
-    if (mode == HANGUP_JOURNAL) { ray_journal_close(); ipc_rm_journal(jbase); }
+    if (journaled) { ray_journal_close(); ipc_rm_journal(jbase); }
     TEST_ASSERT(up, mode == HANGUP_POOL ? "the server ran the request's dispatch"
                                         : "the server started the request");
     switch (mode) {
@@ -7062,6 +7071,7 @@ static test_result_t hangup_run(int mode) {
                         code, (long long)val);
         break;
     case HANGUP_JOURNAL:
+    case HANGUP_JSLEEP:
         TEST_ASSERT_FMT(strcmp(code, "value") == 0 && val == 1,
                         "a journaled sync request runs to its end when its client hangs up: got %s %lld",
                         code, (long long)val);
@@ -7204,6 +7214,14 @@ static test_result_t test_ipc_hangup_cancels_compiled_loop(void) {
 static test_result_t test_ipc_hangup_cancels_compiled_calls(void) {
 #if !defined(RAY_OS_WINDOWS)
     return hangup_run(HANGUP_CCALL);
+#else
+    SKIP("the wire helpers are POSIX-only");
+#endif
+}
+
+static test_result_t test_ipc_hangup_journaled_sleep_runs(void) {
+#if !defined(RAY_OS_WINDOWS)
+    return hangup_run(HANGUP_JSLEEP);
 #else
     SKIP("the wire helpers are POSIX-only");
 #endif
@@ -9238,6 +9256,7 @@ const test_entry_t ipc_entries[] = {
     { "ipc/hangup/async_runs",            test_ipc_hangup_async_runs,              ipc_setup, ipc_teardown },
     { "ipc/hangup/client_stays",          test_ipc_hangup_client_stays,            ipc_setup, ipc_teardown },
     { "ipc/hangup/journaled_runs",        test_ipc_hangup_journaled_runs,          ipc_setup, ipc_teardown },
+    { "ipc/hangup/journaled_sleep_runs",  test_ipc_hangup_journaled_sleep_runs,    ipc_setup, ipc_teardown },
     { "ipc/hangup/cancels_self_recursion", test_ipc_hangup_cancels_self_recursion, ipc_setup, ipc_teardown },
     { "ipc/hangup/cancels_query_lambda",  test_ipc_hangup_cancels_query_lambda,    ipc_setup, ipc_teardown },
     { "ipc/hangup/cancels_times",         test_ipc_hangup_cancels_times,           ipc_setup, ipc_teardown },
