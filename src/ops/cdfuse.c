@@ -2253,9 +2253,9 @@ ray_t* ray_cd_stream_push(ray_cd_stream_t* s, const int64_t* row_gid, int64_t n_
     cdb_ctx_t* c = &s->c;
     int64_t nrows = val_col->len;
     if (nrows == 0) return NULL;
-    /* a flat vector of a type the open took: served, or out of memory */
     ray_t* oerr = NULL;
-    if (cdb_col_open(&c->val, val_col, NULL, true, &oerr) <= 0) return oerr;
+    if (cdb_col_open(&c->val, val_col, NULL, true, &oerr) <= 0)
+        return oerr ? oerr : ray_error("type", "count distinct: a value type the kernel does not read");
     ray_pool_t* pool = s->pool;
     bool par = ray_pool_par_dispatch_ok(pool, nrows, 2 * CDB_TASK_ROWS);
     uint32_t* plist = (uint32_t*)c->plist;

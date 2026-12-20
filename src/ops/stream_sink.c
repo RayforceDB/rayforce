@@ -521,39 +521,44 @@ static void ss_remap_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
 /* ---- the aggregates' update ---- */
 
 /* Each task's states are over its own local groups (at most a task's
- * rows of them), updated by the rows' local ids before the sink numbers
- * the groups, and merged into the sink's states after: no slab grows with
- * the sink's groups. */
+ * rows of them), in a slab of its worker's sized for the most any task
+ * has, updated by the rows' local ids and merged into the sink's states
+ * through the groups the sink gave them (one task's merge at a time):
+ * no slab grows with the sink's groups or the rows. */
 typedef struct {
     ray_stream_sink_t* s;
     int64_t            n;
     const uint32_t*    gid;      /* local ids */
+    const int32_t*     first;    /* task t's local ids at t*SS_TASK_ROWS: their groups */
     const int64_t*     nloc;
     const void*        vals[RAY_STREAM_MAX_AGGS];
     uint8_t            esz[RAY_STREAM_MAX_AGGS];
     bool               nulls[RAY_STREAM_MAX_AGGS];
-    char**             slab[RAY_STREAM_MAX_AGGS];   /* [ntask] */
-    _Atomic(bool)      oom;
+    char*              slab[RAY_STREAM_MAX_AGGS];   /* [W * lmax * state] */
+    int64_t            lmax;
+    atomic_flag        lock;     /* the sink's states */
 } ss_upd_ctx_t;
 
 static void ss_update_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
-    (void)wid;
     ss_upd_ctx_t* c = (ss_upd_ctx_t*)raw;
     for (int64_t t = start; t < end; t++) {
         int64_t r0 = t * SS_TASK_ROWS;
         int64_t r1 = r0 + SS_TASK_ROWS < c->n ? r0 + SS_TASK_ROWS : c->n;
         int64_t nl = c->nloc[t];
+        const int32_t* fr = c->first + r0;
         for (int i = 0; i < c->s->na; i++) {
-            const agg_vtable_t* vt = c->s->aggs[i].vt;
+            ss_agg_t* a = &c->s->aggs[i];
+            const agg_vtable_t* vt = a->vt;
             if (!vt) continue;
             size_t sz = vt->state_size;
-            char* st = (char*)ray_alloc_raw((size_t)nl * sz);
-            if (!st) { atomic_store_explicit(&c->oom, true, memory_order_relaxed); return; }
+            char* st = c->slab[i] + (size_t)wid * (size_t)c->lmax * sz;
             for (int64_t l = 0; l < nl; l++) vt->init(st + (size_t)l * sz);
-            c->slab[i][t] = st;
             const char* v = c->vals[i] ? (const char*)c->vals[i] + (size_t)r0 * c->esz[i] : NULL;
-            ray_valid_t valid = { .base = v, .type = c->s->aggs[i].type, .has_nulls = c->nulls[i] };
+            ray_valid_t valid = { .base = v, .type = a->type, .has_nulls = c->nulls[i] };
             vt->update_batch(st, sz, c->gid + r0, v, &valid, r1 - r0, NULL);
+            while (atomic_flag_test_and_set_explicit(&c->lock, memory_order_acquire)) {}
+            for (int64_t l = 0; l < nl; l++) vt->merge(a->st + (size_t)fr[l] * sz, st + (size_t)l * sz, NULL);
+            atomic_flag_clear_explicit(&c->lock, memory_order_release);
         }
     }
 }
@@ -670,20 +675,6 @@ int ray_stream_sink_push(ray_stream_sink_t* s, ray_t* tbl, ray_t** err) {
     else ss_local_fn(&c, 0, 0, c.ntask);
     if (atomic_load_explicit(&c.oom, memory_order_relaxed)) { *err = ray_error("oom", NULL); rc = -1; goto done; }
     if (ray_interrupted() || (pool && pool_cancelled(pool))) { *err = ray_error("cancel", "interrupted"); rc = -1; goto done; }
-    if (any_vt) {
-        u.n = n;
-        u.gid = c.gid;
-        u.nloc = c.nloc;
-        for (int i = 0; i < na; i++)
-            if (s->aggs[i].vt) {
-                u.slab[i] = (char**)ray_calloc_raw((size_t)c.ntask * sizeof(char*));
-                if (!u.slab[i]) { *err = ray_error("oom", NULL); rc = -1; goto done; }
-            }
-        if (par) ray_pool_dispatch_n(pool, ss_update_fn, &u, (uint32_t)c.ntask);
-        else ss_update_fn(&u, 0, 0, c.ntask);
-        if (atomic_load_explicit(&u.oom, memory_order_relaxed)) { *err = ray_error("oom", NULL); rc = -1; goto done; }
-        if (ray_interrupted() || (pool && pool_cancelled(pool))) { *err = ray_error("cancel", "interrupted"); rc = -1; goto done; }
-    }
     /* the tasks' tuples, in the order of their first rows, into the map */
     {
         int64_t k[RAY_STREAM_MAX_KEYS];
@@ -700,16 +691,21 @@ int ray_stream_sink_push(ray_stream_sink_t* s, ray_t* tbl, ray_t** err) {
             }
         }
     }
-    /* each task's states into its groups' */
-    for (int i = 0; any_vt && i < na; i++) {
-        ss_agg_t* a = &s->aggs[i];
-        if (!a->vt) continue;
-        size_t sz = a->vt->state_size;
-        for (int64_t t = 0; t < c.ntask; t++) {
-            const int32_t* fr = c.first + t * SS_TASK_ROWS;
-            const char* st = u.slab[i][t];
-            for (int64_t l = 0; l < c.nloc[t]; l++) a->vt->merge(a->st + (size_t)fr[l] * sz, st + (size_t)l * sz, NULL);
-        }
+    if (any_vt) {
+        u.n = n;
+        u.gid = c.gid;
+        u.first = c.first;
+        u.nloc = c.nloc;
+        atomic_flag_clear(&u.lock);
+        for (int64_t t = 0; t < c.ntask; t++) if (c.nloc[t] > u.lmax) u.lmax = c.nloc[t];
+        for (int i = 0; i < na; i++)
+            if (s->aggs[i].vt) {
+                u.slab[i] = (char*)ray_alloc_raw((size_t)W * (size_t)u.lmax * s->aggs[i].vt->state_size);
+                if (!u.slab[i]) { *err = ray_error("oom", NULL); rc = -1; goto done; }
+            }
+        if (par) ray_pool_dispatch_n(pool, ss_update_fn, &u, (uint32_t)c.ntask);
+        else ss_update_fn(&u, 0, 0, c.ntask);
+        if (ray_interrupted() || (pool && pool_cancelled(pool))) { *err = ray_error("cancel", "interrupted"); rc = -1; goto done; }
     }
     if (any_cd) {
         if (par) ray_pool_dispatch_n(pool, ss_remap_fn, &c, (uint32_t)c.ntask);
@@ -724,11 +720,7 @@ int ray_stream_sink_push(ray_stream_sink_t* s, ray_t* tbl, ray_t** err) {
     }
     rc = 1;
 done:
-    for (int i = 0; i < na; i++) {
-        if (!u.slab[i]) continue;
-        for (int64_t t = 0; t < c.ntask; t++) ray_free_raw(u.slab[i][t]);
-        ray_free_raw(u.slab[i]);
-    }
+    for (int i = 0; i < na; i++) ray_free_raw(u.slab[i]);
     if (c.maps) for (uint32_t w = 0; w < W; w++) { ray_free_raw(c.maps[w].lh); ray_free_raw(c.maps[w].tag); }
     ray_free_raw(c.maps);
     ray_free_raw(c.nloc);

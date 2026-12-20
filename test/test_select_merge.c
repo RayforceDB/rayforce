@@ -344,10 +344,13 @@ static test_result_t test_select_stream_group(void) {
         /* not taken: an outer where:, an aggregate of an expression */
         "{from: (select {from: G k: k u: u}) where: (> u 3) by: k c: (count u) asc: k}",
         "{from: (select {from: G k: k u: u}) by: k c: (sum (* u 2)) asc: k}",
+        /* nor outputs that read no column (a value, not a column per chunk) */
+        "{from: (select {from: G k: 1 u: 2 where: (> i 5)}) by: k c: (count u) asc: k}",
+        "{from: (select {from: G k: (+ 1 2) u: u where: (> i 5)}) by: k c: (count u) d: (count (distinct u)) asc: k}",
     };
     static const bool streams[] = {
         true, true, false, false, true, true, true, true, true, false, false, true, true, true, true, true,
-        true, true, true, false, false, false,
+        true, true, true, false, false, false, false, false,
     };
     _Static_assert(sizeof(queries) / sizeof(queries[0]) == sizeof(streams) / sizeof(streams[0]), "cases");
     test_result_t res = stream_cases(queries, streams, sizeof(queries) / sizeof(queries[0]));

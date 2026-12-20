@@ -42910,6 +42910,10 @@ static ray_t* select_sort_take_pushdown(ray_t* dict, int depth, bool* plain) {
  * group-by, and a key that many groups early is likely to pass
  * SG_MAX_GROUPS later, after most of a pass. */
 #define SG_FIRST_GROUPS (INT64_C(1) << 16)
+/* The fewest rows of a last chunk: a string function maps a piece of
+ * fewer rows (SYM_MAP_MIN_ROWS, string.c) row by row, interning its
+ * strings into the runtime table. */
+#define SG_TAIL_MIN   4096
 
 /* A SYM source column of more strings than SG_BIG_DOMAIN. */
 static bool sg_big_sym_col(ray_t* tbl, int64_t id) {
@@ -42937,6 +42941,25 @@ static bool sg_reads_big_sym(ray_t* e, ray_t* tbl, const int64_t* outs, ray_t* c
     ray_t** es = (ray_t**)ray_data(e);
     for (int64_t i = 1; i < e->len; i++)
         if (sg_reads_big_sym(es[i], tbl, outs, oexprs, nouts, depth + 1)) return true;
+    return false;
+}
+
+/* Does `e` read a column of `tbl`, itself or through an earlier inner
+ * output (outs/oexprs[0, nouts))?  An output that reads none is a value,
+ * not a column: over a chunk it is one row where the whole select gives
+ * its own length. */
+static bool sg_reads_col(ray_t* e, ray_t* tbl, const int64_t* outs, ray_t* const* oexprs, int nouts, int depth) {
+    if (!e || depth > 32) return false;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return false;
+        for (int i = nouts - 1; i >= 0; i--)
+            if (outs[i] == e->i64) return sg_reads_col(oexprs[i], tbl, outs, oexprs, i, depth + 1);
+        return tbl_has_col(tbl, e->i64);
+    }
+    if (e->type != RAY_LIST) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i < e->len; i++)
+        if (sg_reads_col(es[i], tbl, outs, oexprs, nouts, depth + 1)) return true;
     return false;
 }
 
@@ -43172,7 +43195,8 @@ static ray_t* select_stream_group(ray_t* dict) {
         for (int64_t i = 0; i < ik->len; i++) {
             int64_t k = sym_cell_runtime_id(ik, i);
             if (select_clause_key(cid, k)) continue;
-            if (!sg_row_local(iv[i], tbl, in_name, in_expr, (int)pos, 0, &calls)) return NULL;
+            if (!sg_row_local(iv[i], tbl, in_name, in_expr, (int)pos, 0, &calls) ||
+                !sg_reads_col(iv[i], tbl, in_name, in_expr, (int)pos, 0)) return NULL;
             pos++;
         }
     }
@@ -43203,6 +43227,7 @@ static ray_t* select_stream_group(ray_t* dict) {
                 /* an extra inner output of the key's name */
                 if (nin == 0 || SG_INNER_HAS(name) || tbl_has_col(tbl, name) ||
                     !sg_row_local(e, tbl, in_name, in_expr, nin, 0, &calls) ||
+                    !sg_reads_col(e, tbl, in_name, in_expr, nin, 0) ||
                     !sg_key_names_ok(e, tbl, in_name, in_expr, nin, 0)) return NULL;
                 key_in[nk] = name;
                 key_expr[nk] = e;
@@ -43302,9 +43327,16 @@ static ray_t* select_stream_group(ray_t* dict) {
         chunk = room / 8 / (row_bytes > 0 ? row_bytes : 1);
         if (chunk < SG_MIN_CHUNK) chunk = SG_MIN_CHUNK;
         if (chunk > SG_MAX_CHUNK) chunk = SG_MAX_CHUNK;
-        if (nrows <= chunk) return NULL;
     }
-    chunk = (chunk + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS * RAY_MORSEL_ELEMS;
+    /* the rows split evenly over the chunks that size allows, a tail of
+     * fewer than SG_TAIL_MIN rows joined to the last; one chunk is the
+     * select as written with a sink on top: not streamed */
+    {
+        chunk = (chunk + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS * RAY_MORSEL_ELEMS;
+        int64_t nch = (nrows + chunk - 1) / chunk;
+        chunk = ((nrows + nch - 1) / nch + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS * RAY_MORSEL_ELEMS;
+        if (nrows - chunk < SG_TAIL_MIN) return NULL;
+    }
 
     /* the sink within half the room: its count distincts' buffers share it,
      * and its whole holding is checked after each chunk */
@@ -43326,10 +43358,7 @@ static ray_t* select_stream_group(ray_t* dict) {
     ray_t* result = NULL;
     bool decline = false, pushed = false;
     for (int64_t lo = 0, hi = 0; lo < nrows && !decline && !result; lo = hi) {
-        /* a short tail joins the chunk before it: a string function maps
-         * a piece of fewer than SYM_MAP_MIN_ROWS rows row by row,
-         * interning its strings */
-        hi = nrows - lo < 2 * chunk ? nrows : lo + chunk;
+        hi = nrows - (lo + chunk) < SG_TAIL_MIN ? nrows : lo + chunk;
         if (ray_interrupted()) { result = ray_error("cancel", "interrupted"); break; }
         ray_t* ct = sg_chunk(tbl, cols, nc, lo, hi);
         if (!ct || RAY_IS_ERR(ct)) {
