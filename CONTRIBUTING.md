@@ -69,6 +69,11 @@ merge queue batches landings, so there are no roll-up pull requests.
    ./rayforce.test.fast --replay /tmp/rayforce_replay.<pid>.<n>
    ```
 
+   Replay runs every known name in file order, including repetitions. An empty
+   file succeeds. Missing names are reported and give exit status 2 unless a
+   test fails, in which case the status is 1. If the runner cannot open or
+   read the file or allocate the selection, it exits 2 before running any test.
+
 4. Open the PR against **`dev`**. It lands through the merge queue; see
    [How a pull request lands on dev](#how-a-pull-request-lands-on-dev).
 

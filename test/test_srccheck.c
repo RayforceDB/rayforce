@@ -424,19 +424,63 @@ static test_result_t test_replay_missing_names(void) {
         TEST_ASSERT_FMT(tmpword_dir_empty(dir), "%s: a scratch root was left behind", what);
     }
 
-    /* A missing name after more known ones than the suite has tests, where
-     * the selection is full, is still found. */
+    /* More repetitions than registered jobs, then both kinds of failure. */
     FILE* f = fopen(file, "wb");
     TEST_ASSERT_TRUE(f != NULL);
     for (int i = 0; i < 20000; i++) fputs("srccheck/plain_marker_forms\n", f);
-    fputs("rfl/gone_1\n", f);
+    fputs("rfl/gone_1\nrfl/replay_f\n", f);
     fclose(f);
     int rc = replay_run(dir, rfl, file, out, err);
-    TEST_ASSERT_FMT(rc == 2, "missing after a full selection: status %d, want 2", rc);
+    TEST_ASSERT_FMT(rc == 1, "long replay: status %d, want 1", rc);
     TEST_ASSERT_TRUE(tmpword_file_has(err, "replay: no test named rfl/gone_1\n"));
     TEST_ASSERT_TRUE(tmpword_file_has(err, "replay: incomplete"));
+    /* The failure and summary are well beyond tmpword_file_has's buffer. */
+    f = fopen(out, "rb");
+    TEST_ASSERT_TRUE(f != NULL);
+    int passes = 0, before_failure = -1;
+    bool summary = false;
+    char line[1024];
+    while (fgets(line, sizeof line, f)) {
+        if (strstr(line, "srccheck/plain_marker_forms")) passes++;
+        if (strstr(line, "replay_f.rfl:1")) before_failure = passes;
+        if (strstr(line, "20000 of 20001 passed")) summary = true;
+    }
+    fclose(f);
+    TEST_ASSERT_EQ_I(before_failure, 20000);
+    TEST_ASSERT_TRUE(summary);
     TEST_ASSERT_TRUE(tmpword_dir_empty(dir));
 
+    TEST_ASSERT_EQ_I(ray_test_rm_rf(base), 0);
+    PASS();
+#endif
+}
+
+static test_result_t test_replay_file_errors(void) {
+#if defined(_WIN32)
+    SKIP("spawns this binary under another TMPDIR: POSIX only");
+#else
+    char base[1024], dir[1024], file[1024], out[1024], err[1024], want[1100];
+    TEST_PATHF(base, "%s/replay_errors", ray_test_tmp_root());
+    TEST_PATHF(dir, "%s/tmp", base);
+    TEST_PATHF(file, "%s/missing", base);
+    TEST_PATHF(out, "%s/out.log", base);
+    TEST_PATHF(err, "%s/err.log", base);
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(dir), 0);
+    char fixture[1024];
+    TEST_PATHF(fixture, "%s/pass.rfl", base);
+    FILE* f = fopen(fixture, "wb");
+    TEST_ASSERT_TRUE(f != NULL);
+    fputs("(+ 1 1) -- 2\n", f);
+    TEST_ASSERT_EQ_I(fclose(f), 0);
+    for (int i = 0; i < 2; i++) {
+        const char* path = i ? file : base;
+        int rc = replay_run(dir, base, path, out, err);
+        TEST_ASSERT_FMT(rc == 2, "%s: status %d, want 2", path, rc);
+        snprintf(want, sizeof want, "cannot %s %s", i ? "open" : "read", path);
+        TEST_ASSERT_TRUE(tmpword_file_has(err, want));
+        TEST_ASSERT_TRUE(!tmpword_file_has(out, " passed"));
+        TEST_ASSERT_TRUE(tmpword_dir_empty(dir));
+    }
     TEST_ASSERT_EQ_I(ray_test_rm_rf(base), 0);
     PASS();
 #endif
@@ -981,6 +1025,7 @@ const test_entry_t srccheck_entries[] = {
     { "srccheck/cols_inplace_plain", test_cols_inplace_plain, NULL, NULL },
     { "srccheck/tmp_paths_per_process", test_tmp_paths_per_process, NULL, NULL },
     { "srccheck/tmp_root_one_shell_word", test_tmp_root_one_shell_word, NULL, NULL },
+    { "srccheck/replay_file_errors", test_replay_file_errors, NULL, NULL },
     { "srccheck/replay_missing_names", test_replay_missing_names, NULL, NULL },
     { "srccheck/plain_requests_marked",      test_plain_requests_marked,      NULL, NULL },
     { "srccheck/plain_marker_forms",         test_plain_marker_forms,         NULL, NULL },
