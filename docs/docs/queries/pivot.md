@@ -186,6 +186,24 @@ current row:
 Use `frame: 'running` for an unbounded cumulative frame and omit `frame:` (or
 use `frame: 'whole`) to aggregate over the whole partition.
 
+The result keeps every input column and adds the `funcs:` outputs after them,
+in the order written. Give each output a name of its own, one the input table
+does not have. An output named like an input column, or like another output, is
+a `domain` error that names the column, raised before `frame:` or any function
+is read. Earlier releases returned a table with two columns of that name; to
+migrate such a query, rename the output:
+
+```lisp
+(set t (table [a b] (list [1 2] [3 4])))
+(window {from: t asc: 'a funcs: {b: (sum a)}})
+; error: domain: window: duplicate column name `b`
+(window {from: t asc: 'a funcs: {sum_a: (sum a)}})
+; a b sum_a
+; ---------
+; 1 3 3
+; 2 4 3
+```
+
 `asc:` and `desc:` name the sort columns, as they do in a `select`: the
 clauses are read in the order written, `asc:` sorting ascending and `desc:`
 descending:

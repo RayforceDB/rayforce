@@ -32401,6 +32401,26 @@ static __attribute__((noinline)) ray_t* win_shift_rows(ray_t* e, const char* nam
     return err;
 }
 
+/* A window output named like a column of `tbl`, all of which the result
+ * keeps, or like an earlier output makes two columns of that name (#3045):
+ * that error, else NULL.  `fv` is the n_funcs (name, call) pairs of funcs:;
+ * only the names are read. */
+static ray_t* window_output_twice(ray_t* tbl, ray_t** fv, int n_funcs) {
+    for (int i = 0; i < n_funcs; i++) {
+        int64_t id = fv[i * 2]->i64;
+        bool dup = tbl_has_col(tbl, id);
+        for (int j = 0; j < i && !dup; j++) dup = fv[j * 2]->i64 == id;
+        if (!dup) continue;
+        ray_t* nm = ray_sym_str(id);
+        ray_t* e = nm ? ray_error("domain", "window: duplicate column name `%.*s`",
+                                  (int)ray_str_len(nm), ray_str_ptr(nm))
+                      : ray_error("domain", "window: duplicate column name");
+        if (nm) ray_release(nm);
+        return e;
+    }
+    return NULL;
+}
+
 /*
  * (window {from: T part: [col …] asc: [col …] desc: [col …]
  *          frame: 'whole|'running|N funcs: {outname: (fn inputcol) …}})
@@ -32458,6 +32478,11 @@ static __attribute__((noinline)) ray_t* window_run(ray_t** args, int64_t n) {
         DICT_VIEW_CLOSE(fv); ray_release(tbl);
         return ray_error("domain", "window: `funcs:` must have at least 1 entry, got %d", n_funcs);
     }
+    /* every name before the frame or any call is read: a lag's row count
+     * may have side effects */
+    ray_t* twice = window_output_twice(tbl, fv, n_funcs);
+    if (twice) { DICT_VIEW_CLOSE(fv); ray_release(tbl); return twice; }
+
     /* ── frame: ── */
     ray_t* frame_expr = dict_get(dict, "frame");
     uint8_t frame_start = RAY_BOUND_UNBOUNDED_PRECEDING;
