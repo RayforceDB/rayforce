@@ -49,6 +49,7 @@
 #include "ops/fused_topk.h"
 #include "ops/hll.h"
 #include "ops/cdfuse.h"       /* ray_cd_fused — fused grouped count-distinct */
+#include "ops/stream_sink.h"  /* ray_stream_sink_* — a group-by over a select, chunk by chunk */
 #include "ops/colgather.h"    /* ray_col_gather_span — a key evaluated piece by piece */
 #include "ops/temporal.h"
 #include "core/profile.h"
@@ -42873,6 +42874,507 @@ static ray_t* select_sort_take_pushdown(ray_t* dict, int depth, bool* plain) {
     return r;
 }
 
+/* ── A group-by over a row-local select, streamed chunk by chunk ──────────────
+ *
+ * `(select {from: (select {from: T o1: e1 … where: p}) by: [k …] a1: (agg x) …
+ * asc: … desc: … take: n})` materialised the inner select whole — a row per
+ * row of T that the where: keeps, every output a full column — before the
+ * outer select grouped it.  When every inner output and the where: are
+ * row-local (a column, a constant, or element-wise builtins and `if` over
+ * such values), the inner result of a run of T's rows is the run's own
+ * rows of it, so the inner select runs over T a chunk of rows at a time and
+ * each chunk's rows go into a group-by sink that keeps the groups and their
+ * aggregates' states across chunks (stream_sink.c): the inner result never
+ * exists whole.  The sink's groups, as a table, are then sorted and taken
+ * by the outer select's own clauses.
+ *
+ * Admitted: keys that are inner outputs (or, under a by: dict, row-local
+ * expressions of them, run as extra inner outputs); aggregates count, sum,
+ * min, max, avg and count distinct of an inner output, of the types the
+ * sink reads; an asc:/desc: that orders the groups totally (every key among
+ * the sort names), so the groups' order is the sort's and not a strategy's;
+ * no outer where: or nearest:.  The chunk is sized from the room under the
+ * memory watermark; only a source whose inner result would take more than
+ * a quarter of that room streams.  Any chunk the sink cannot take (a type
+ * that changed between chunks, a SYM column of another id space, too many
+ * groups), an inner error, or no rows at all: the query runs as written. */
+
+#define SG_MAX_OUTS   64
+#define SG_MAX_COLS   128
+#define SG_MAX_GROUPS (INT64_C(1) << 20)
+#define SG_MIN_CHUNK  (INT64_C(1) << 20)
+#define SG_MAX_CHUNK  (INT64_C(1) << 26)
+#define SG_BIG_DOMAIN (INT64_C(1) << 20)
+
+/* A SYM source column of more strings than SG_BIG_DOMAIN. */
+static bool sg_big_sym_col(ray_t* tbl, int64_t id) {
+    ray_col_meta_t m;
+    if (!ray_table_col_meta(tbl, id, &m) || m.type != RAY_SYM) return false;
+    ray_col_src_t cs;
+    ray_t* err = ray_table_col_src(tbl, id, &cs);
+    if (err) { ray_error_free(err); return true; }
+    bool big = cs.dom && cs.dom != ray_sym_runtime_domain() && ray_sym_domain_count(cs.dom) > SG_BIG_DOMAIN;
+    ray_col_src_release(&cs);
+    return big;
+}
+
+/* Does `e` read a large SYM source column, itself or through an earlier
+ * inner output (outs/oexprs[0, nouts))? */
+static bool sg_reads_big_sym(ray_t* e, ray_t* tbl, const int64_t* outs, ray_t* const* oexprs, int nouts, int depth) {
+    if (!e || depth > 32) return true;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return false;
+        for (int i = nouts - 1; i >= 0; i--)
+            if (outs[i] == e->i64) return sg_reads_big_sym(oexprs[i], tbl, outs, oexprs, i, depth + 1);
+        return sg_big_sym_col(tbl, e->i64);
+    }
+    if (e->type != RAY_LIST) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i < e->len; i++)
+        if (sg_reads_big_sym(es[i], tbl, outs, oexprs, nouts, depth + 1)) return true;
+    return false;
+}
+
+/* Is `e` row-local over the source `tbl` and the earlier inner outputs
+ * outs[0, nouts) (their expressions oexprs)?  *calls counts the calls
+ * (each a chunk-long transient).  A lower or upper of a large SYM column
+ * is not taken: each chunk transforms again the codes it meets and
+ * interns them in a vocabulary of its own, which over a column of tens of
+ * millions of strings costs more than the materialised select it saves
+ * (measured 146 -> 178 s on a 1 B-row select of lower URL and six likes);
+ * a vocabulary shared by the chunks is the next step. */
+static bool sg_row_local(ray_t* e, ray_t* tbl, const int64_t* outs, ray_t* const* oexprs, int nouts, int depth, int* calls) {
+    if (!e || depth > 32) return false;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return true;
+        if (ray_env_has_lexical_local(e->i64)) return false;
+        for (int i = 0; i < nouts; i++) if (outs[i] == e->i64) return true;
+        if (tbl_has_col(tbl, e->i64)) return true;
+        ray_t* v = query_bound_value(e->i64);
+        return v && ray_is_atom(v) && v->type != -RAY_SYM;
+    }
+    if (e->type < 0) return true;
+    if (e->type != RAY_LIST || e->len < 2 || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(h->i64) ||
+        query_head_col_hides(tbl, h->i64)) return false;
+    for (int i = 0; i < nouts; i++) if (outs[i] == h->i64) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || (fn->attrs & RAY_FN_AGGR)) return false;
+    static const char* const names[] = {
+        "if", "and", "or", "not", "nil?", "lower", "upper", "like", "strlen", "replace",
+        "str-find", "trim", "substr", "neg", "abs", "div",
+    };
+    const char* nm = ray_fn_core_name(fn);
+    bool ok = (fn->attrs & RAY_FN_ATOMIC) && !(fn->attrs & RAY_FN_SPECIAL_FORM);
+    for (size_t i = 0; !ok && i < sizeof names / sizeof names[0]; i++) ok = strcmp(nm, names[i]) == 0;
+    if (!ok) return false;
+    if ((strcmp(nm, "lower") == 0 || strcmp(nm, "upper") == 0) &&
+        sg_reads_big_sym(e, tbl, outs, oexprs, nouts, 0)) return false;
+    (*calls)++;
+    for (int64_t i = 1; i < e->len; i++)
+        if (!sg_row_local(es[i], tbl, outs, oexprs, nouts, depth + 1, calls)) return false;
+    return true;
+}
+
+/* The source column `id`, added to cols[0, *n) once; false past SG_MAX_COLS. */
+static bool sg_add_col(ray_t* tbl, int64_t id, int64_t* cols, int* n) {
+    if (!tbl_has_col(tbl, id)) return true;
+    for (int i = 0; i < *n; i++) if (cols[i] == id) return true;
+    if (*n >= SG_MAX_COLS) return false;
+    cols[(*n)++] = id;
+    return true;
+}
+
+/* The source columns `e` names, added to cols[0, *n) once each. */
+static bool sg_cols(ray_t* e, ray_t* tbl, int64_t* cols, int* n, int depth) {
+    if (!e || depth > 32) return true;
+    if (e->type == -RAY_SYM) return sg_add_col(tbl, e->i64, cols, n);
+    if (e->type != RAY_LIST) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i < e->len; i++) if (!sg_cols(es[i], tbl, cols, n, depth + 1)) return false;
+    return true;
+}
+
+/* The names a computed key reads, as the outer select reads them over the
+ * inner result: inner outputs.  Run as an extra inner output instead, a
+ * name of a source column would read the source column: only where the
+ * output of that name is the column itself. */
+static bool sg_key_names_ok(ray_t* e, ray_t* tbl, const int64_t* names, ray_t* const* exprs, int n, int depth) {
+    if (!e || depth > 32) return false;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return true;
+        for (int i = 0; i < n; i++) {
+            if (names[i] != e->i64) continue;
+            return !tbl_has_col(tbl, e->i64) ||
+                   (exprs[i]->type == -RAY_SYM && !(exprs[i]->attrs & ATTR_QUOTED) && exprs[i]->i64 == e->i64);
+        }
+        return !tbl_has_col(tbl, e->i64);
+    }
+    if (e->type != RAY_LIST) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i < e->len; i++)
+        if (!sg_key_names_ok(es[i], tbl, names, exprs, n, depth + 1)) return false;
+    return true;
+}
+
+/* Does the inner select give the name `id`: one of its outputs
+ * names[0, n), or with no outputs a source column? */
+static bool sg_inner_has(const int64_t* names, int n, ray_t* tbl, int64_t id) {
+    for (int i = 0; i < n; i++) if (names[i] == id) return true;
+    return n == 0 && tbl_has_col(tbl, id);
+}
+
+static ray_t* sg_put(ray_t* d, int64_t id, ray_t* v) {
+    ray_t* k = ray_sym(id);
+    if (!k || RAY_IS_ERR(k)) { if (k) ray_error_free(k); ray_release(d); return NULL; }
+    ray_t* r = ray_dict_upsert(d, k, v);
+    ray_release(k);
+    if (r && RAY_IS_ERR(r)) { ray_error_free(r); return NULL; }
+    return r;
+}
+
+static ray_t* sg_dict_new(void) {
+    ray_t* d = ray_dict_new(ray_vec_new(RAY_SYM, 0), ray_list_new(0));
+    if (d && RAY_IS_ERR(d)) { ray_error_free(d); return NULL; }
+    return d;
+}
+
+/* A dict's pairs with no name twice. */
+static bool sg_dict_ok(ray_t* d) {
+    if (!d || d->type != RAY_DICT) return false;
+    ray_t* k = ray_dict_keys(d), *v = ray_dict_vals(d);
+    if (!k || k->type != RAY_SYM || !v || v->type != RAY_LIST || k->len != v->len) return false;
+    for (int64_t i = 0; i < k->len; i++)
+        for (int64_t j = 0; j < i; j++)
+            if (sym_cell_runtime_id(k, i) == sym_cell_runtime_id(k, j)) return false;
+    return true;
+}
+
+/* The names of an asc:/desc: (a name or a SYM vector), added to names. */
+static bool sg_sort_names(ray_t* v, int64_t* names, int* n) {
+    if (v && v->type == -RAY_SYM && !(v->attrs & ATTR_QUOTED)) {
+        if (*n >= SG_MAX_OUTS) return false;
+        names[(*n)++] = v->i64;
+        return true;
+    }
+    if (!v || v->type != RAY_SYM || !ray_is_vec(v) || v->len < 1) return false;
+    for (int64_t i = 0; i < v->len; i++) {
+        if (*n >= SG_MAX_OUTS) return false;
+        names[(*n)++] = sym_cell_runtime_id(v, i);
+    }
+    return true;
+}
+
+/* Rows [lo, hi) of the source columns cols[0, nc) as a table of plain
+ * columns: a plain column sliced, an encoded one decoded by range. */
+static ray_t* sg_chunk(ray_t* src, const int64_t* cols, int nc, int64_t lo, int64_t hi) {
+    ray_t* t = ray_table_new(nc);
+    for (int i = 0; i < nc && t && !RAY_IS_ERR(t); i++) {
+        ray_col_meta_t m;
+        if (!ray_table_col_meta(src, cols[i], &m)) { ray_release(t); return ray_error("domain", "stream: a column went away"); }
+        ray_t* c = NULL;
+        if (m.enc) {
+            ray_col_src_t cs;
+            ray_t* err = ray_col_src_bind(m.enc, &cs);
+            if (!err) { err = ray_col_gather_span(&cs, lo, hi, &c); ray_col_src_release(&cs); }
+            if (err) { ray_release(t); return err; }
+        } else {
+            ray_t* whole = ray_table_col(src, cols[i]);
+            if (!whole || RAY_IS_ERR(whole)) { ray_release(t); return whole ? whole : ray_error("domain", NULL); }
+            c = ray_vec_slice(whole, lo, hi - lo);
+            if (!c || RAY_IS_ERR(c)) { ray_release(t); return c ? c : ray_error("oom", NULL); }
+        }
+        t = ray_table_add_col(t, cols[i], c);
+        ray_release(c);
+    }
+    return t ? t : ray_error("oom", NULL);
+}
+
+static ray_t* select_stream_group(ray_t* dict) {
+    if (!dict || dict->type != RAY_DICT) return NULL;
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST || keys->len != vals->len) return NULL;
+    const int64_t* cid = select_clause_ids();   /* from where by take asc desc nearest */
+    ray_t** vs = (ray_t**)ray_data(vals);
+    int64_t nd = keys->len;
+    {
+        /* the cheap tests first: every select passes here */
+        bool has_by = false;
+        ray_t* fe = NULL;
+        for (int64_t i = 0; i < nd; i++) {
+            int64_t k = sym_cell_runtime_id(keys, i);
+            if (k == cid[2]) has_by = true;
+            else if (k == cid[0]) fe = vs[i];
+            else if (k == cid[1] || k == cid[6]) return NULL;
+        }
+        if (!has_by || !fe || !sp_select_form_dict(fe) || !sg_dict_ok(dict)) return NULL;
+    }
+    ray_t *from = NULL, *by = NULL;
+    int64_t out_name[SG_MAX_OUTS];
+    ray_t* out_expr[SG_MAX_OUTS];
+    int nout = 0;
+    int64_t sort_names[SG_MAX_OUTS];
+    int nsort = 0;
+    for (int64_t i = 0; i < nd; i++) {
+        int64_t k = sym_cell_runtime_id(keys, i);
+        if (k == cid[0]) from = vs[i];
+        else if (k == cid[2]) by = vs[i];
+        else if (k == cid[1] || k == cid[6]) return NULL;
+        else if (k == cid[3]) {
+            if (vs[i]->type != -RAY_I64 || RAY_ATOM_IS_NULL(vs[i])) return NULL;
+        } else if (k == cid[4] || k == cid[5]) {
+            if (!sg_sort_names(vs[i], sort_names, &nsort)) return NULL;
+        } else {
+            if (nout >= SG_MAX_OUTS) return NULL;
+            out_name[nout] = k; out_expr[nout] = vs[i]; nout++;
+        }
+    }
+    if (!from || !by || nout == 0 || nout > RAY_STREAM_MAX_AGGS || nsort == 0) return NULL;
+    ray_t* inner = sp_select_form_dict(from);
+    if (!sg_dict_ok(inner)) return NULL;
+    /* the inner select: a source table, a where:, row-local outputs */
+    ray_t* ik = ray_dict_keys(inner);
+    ray_t** iv = (ray_t**)ray_data(ray_dict_vals(inner));
+    ray_t *base = NULL, *where = NULL;
+    int64_t in_name[SG_MAX_OUTS];
+    ray_t* in_expr[SG_MAX_OUTS];
+    int nin = 0;
+    for (int64_t i = 0; i < ik->len; i++) {
+        int64_t k = sym_cell_runtime_id(ik, i);
+        if (k == cid[0]) base = iv[i];
+        else if (k == cid[1]) where = iv[i];
+        else if (k == cid[2] || k == cid[3] || k == cid[4] || k == cid[5] || k == cid[6]) return NULL;
+        else { if (nin >= SG_MAX_OUTS) return NULL; in_expr[nin] = iv[i]; in_name[nin++] = k; }
+    }
+    if (!base || base->type != -RAY_SYM || (base->attrs & ATTR_QUOTED) || ray_sym_is_dotted(base->i64) ||
+        ray_env_has_lexical_local(base->i64)) return NULL;
+    ray_t* tbl = query_bound_value(base->i64);
+    if (!tbl || tbl->type != RAY_TABLE) return NULL;
+    int64_t nrows = ray_table_nrows(tbl);
+    int64_t test_rows = ray_stream_test_chunk_rows_get();
+    if (nrows < (test_rows > 0 ? 2 : 2 * SG_MIN_CHUNK)) return NULL;
+    for (int64_t i = 0; i < ray_table_ncols(tbl); i++) {
+        ray_col_meta_t m;   /* metadata: an encoded column stays encoded */
+        if (!ray_table_col_meta_idx(tbl, i, &m) || m.type <= 0 || m.type > RAY_STR || m.len != nrows) return NULL;
+    }
+    int calls = 0;
+    if (where && !sg_row_local(where, tbl, in_name, in_expr, 0, 0, &calls)) return NULL;
+    {
+        int64_t pos = 0;
+        for (int64_t i = 0; i < ik->len; i++) {
+            int64_t k = sym_cell_runtime_id(ik, i);
+            if (select_clause_key(cid, k)) continue;
+            if (!sg_row_local(iv[i], tbl, in_name, in_expr, (int)pos, 0, &calls)) return NULL;
+            pos++;
+        }
+    }
+    /* a name the outer select reads: an inner output, or with no outputs
+     * a source column */
+#define SG_INNER_HAS(nm) sg_inner_has(in_name, nin, tbl, (nm))
+    /* the keys: names, or under a by: dict, names and row-local expressions
+     * of the inner outputs (run as extra inner outputs) */
+    int64_t key_out[RAY_STREAM_MAX_KEYS], key_in[RAY_STREAM_MAX_KEYS];
+    ray_t* key_expr[RAY_STREAM_MAX_KEYS] = {0};
+    int nk = 0;
+    if (by->type == -RAY_SYM && !(by->attrs & ATTR_QUOTED)) {
+        key_out[0] = key_in[0] = by->i64; nk = 1;
+    } else if (by->type == RAY_SYM && ray_is_vec(by)) {
+        if (by->len < 1 || by->len > RAY_STREAM_MAX_KEYS) return NULL;
+        for (int64_t j = 0; j < by->len; j++) key_out[nk] = key_in[nk] = sym_cell_runtime_id(by, j), nk++;
+    } else if (by->type == RAY_DICT && sg_dict_ok(by)) {
+        ray_t* bk = ray_dict_keys(by);
+        ray_t** bv = (ray_t**)ray_data(ray_dict_vals(by));
+        if (bk->len < 1 || bk->len > RAY_STREAM_MAX_KEYS) return NULL;
+        for (int64_t j = 0; j < bk->len; j++) {
+            int64_t name = sym_cell_runtime_id(bk, j);
+            ray_t* e = bv[j];
+            key_out[nk] = name;
+            if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) {
+                key_in[nk] = e->i64;
+            } else {
+                /* an extra inner output of the key's name */
+                if (nin == 0 || SG_INNER_HAS(name) || tbl_has_col(tbl, name) ||
+                    !sg_row_local(e, tbl, in_name, in_expr, nin, 0, &calls) ||
+                    !sg_key_names_ok(e, tbl, in_name, in_expr, nin, 0)) return NULL;
+                key_in[nk] = name;
+                key_expr[nk] = e;
+            }
+            nk++;
+        }
+    } else return NULL;
+    for (int j = 0; j < nk; j++) {
+        if (!key_expr[j] && !SG_INNER_HAS(key_in[j])) return NULL;
+        for (int q = 0; q < j; q++) if (key_out[q] == key_out[j]) return NULL;
+    }
+    /* the aggregates */
+    uint16_t ops[RAY_STREAM_MAX_AGGS];
+    int64_t agg_in[RAY_STREAM_MAX_AGGS];
+    for (int i = 0; i < nout; i++) {
+        ray_t* e = out_expr[i];
+        for (int j = 0; j < nk; j++) if (key_out[j] == out_name[i]) return NULL;
+        if (e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return NULL;
+        ray_t** es = (ray_t**)ray_data(e);
+        ray_t* h = es[0];
+        ray_t* arg = es[1];
+        if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(h->i64) ||
+            SG_INNER_HAS(h->i64) || tbl_has_col(tbl, h->i64)) return NULL;
+        ray_t* fn = ray_env_get(h->i64);
+        if (!fn || fn->type != RAY_UNARY) return NULL;
+        ray_unary_fn f = (ray_unary_fn)(uintptr_t)fn->i64;
+        uint16_t op = f == ray_count_fn ? OP_COUNT : f == ray_sum_fn ? OP_SUM : f == ray_min_fn ? OP_MIN :
+                      f == ray_max_fn ? OP_MAX : f == ray_avg_fn ? OP_AVG : 0;
+        if (!op) return NULL;
+        if (op == OP_COUNT && arg && arg->type == RAY_LIST && arg->len == 2 && !(arg->attrs & ATTR_QUOTED)) {
+            /* (count (distinct x)) */
+            ray_t** as = (ray_t**)ray_data(arg);
+            ray_t* dh = as[0];
+            if (!dh || dh->type != -RAY_SYM || (dh->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(dh->i64) ||
+                SG_INNER_HAS(dh->i64) || tbl_has_col(tbl, dh->i64)) return NULL;
+            ray_t* df = ray_env_get(dh->i64);
+            if (!df || df->type != RAY_UNARY || (ray_unary_fn)(uintptr_t)df->i64 != ray_distinct_fn) return NULL;
+            op = RAY_STREAM_CD;
+            arg = as[1];
+        }
+        if (!arg || arg->type != -RAY_SYM || (arg->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(arg->i64))
+            return NULL;
+        bool is_key = false;
+        for (int j = 0; j < nk; j++) is_key |= key_expr[j] && key_in[j] == arg->i64;
+        if (!is_key && !SG_INNER_HAS(arg->i64)) return NULL;
+        ops[i] = op;
+        agg_in[i] = arg->i64;
+    }
+    /* the sort orders the groups totally */
+    for (int j = 0; j < nk; j++) {
+        bool in = false;
+        for (int q = 0; q < nsort; q++) in |= sort_names[q] == key_out[j];
+        if (!in) return NULL;
+    }
+    for (int q = 0; q < nsort; q++) {
+        bool known = false;
+        for (int j = 0; j < nk; j++) known |= sort_names[q] == key_out[j];
+        for (int i = 0; i < nout; i++) known |= sort_names[q] == out_name[i];
+        if (!known) return NULL;
+    }
+#undef SG_INNER_HAS
+    /* the source columns the inner select reads */
+    int64_t cols[SG_MAX_COLS];
+    int nc = 0;
+    if (where && !sg_cols(where, tbl, cols, &nc, 0)) return NULL;
+    for (int64_t i = 0; i < ik->len; i++) {
+        if (select_clause_key(cid, sym_cell_runtime_id(ik, i))) continue;
+        if (!sg_cols(iv[i], tbl, cols, &nc, 0)) return NULL;
+    }
+    for (int j = 0; j < nk; j++) {
+        if (key_expr[j] && !sg_cols(key_expr[j], tbl, cols, &nc, 0)) return NULL;
+        if (nin == 0 && !key_expr[j] && !sg_add_col(tbl, key_in[j], cols, &nc)) return NULL;
+    }
+    for (int i = 0; nin == 0 && i < nout; i++) if (!sg_add_col(tbl, agg_in[i], cols, &nc)) return NULL;
+    if (nc == 0) return NULL;
+    /* the chunk: within an eighth of the room under the watermark at the
+     * bytes a row of it takes (its columns, a transient a call, an output) */
+    int64_t wm = ray_heap_anon_watermark();
+    int64_t room = wm > 0 ? wm - ray_heap_anon_committed() + ray_heap_anon_reusable() : (INT64_C(1) << 40);
+    if (room < (INT64_C(256) << 20)) room = INT64_C(256) << 20;
+    int64_t row_bytes = 0, out_bytes = 0;
+    for (int i = 0; i < nc; i++) {
+        ray_col_meta_t m;
+        ray_table_col_meta(tbl, cols[i], &m);
+        int64_t w = m.type == RAY_STR ? 16 : ray_sym_elem_size(m.type, m.attrs);
+        row_bytes += w;
+    }
+    out_bytes = 8 * (int64_t)(nin ? nin : nc) + 8 * nk;
+    row_bytes += 16 * (int64_t)calls + out_bytes;
+    int64_t chunk = test_rows;
+    if (chunk <= 0) {
+        /* streaming pays where the inner result would crowd the room */
+        if ((double)nrows * (double)out_bytes <= (double)room / 4) return NULL;
+        chunk = room / 8 / (row_bytes > 0 ? row_bytes : 1);
+        if (chunk < SG_MIN_CHUNK) chunk = SG_MIN_CHUNK;
+        if (chunk > SG_MAX_CHUNK) chunk = SG_MAX_CHUNK;
+        if (nrows <= chunk) return NULL;
+    }
+    chunk = (chunk + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS * RAY_MORSEL_ELEMS;
+
+    ray_stream_sink_t* sink = ray_stream_sink_open(nk, key_in, nout, ops, agg_in, SG_MAX_GROUPS, room / 2);
+    if (!sink) return NULL;
+    ray_t* result = NULL;
+    bool decline = false;
+    for (int64_t lo = 0; lo < nrows && !decline && !result; lo += chunk) {
+        int64_t hi = lo + chunk < nrows ? lo + chunk : nrows;
+        if (ray_interrupted()) { result = ray_error("cancel", "interrupted"); break; }
+        ray_t* ct = sg_chunk(tbl, cols, nc, lo, hi);
+        if (!ct || RAY_IS_ERR(ct)) {
+            if (ct && strcmp(ray_err_code(ct), "cancel") == 0) result = ct;
+            else { if (ct) ray_error_free(ct); decline = true; }
+            break;
+        }
+        /* the inner select over the chunk: its clauses and outputs, the
+         * keys' extra outputs */
+        ray_t* d = sg_dict_new();
+        for (int64_t i = 0; d && i < ik->len; i++) {
+            int64_t k = sym_cell_runtime_id(ik, i);
+            d = sg_put(d, k, k == cid[0] ? ct : iv[i]);
+        }
+        for (int j = 0; d && j < nk; j++) if (key_expr[j]) d = sg_put(d, key_in[j], key_expr[j]);
+        ray_release(ct);
+        if (!d) { decline = true; break; }
+        ray_t* r = ray_select(&d, 1);
+        ray_release(d);
+        if (!r || RAY_IS_ERR(r)) {
+            if (r && strcmp(ray_err_code(r), "cancel") == 0) result = r;
+            else { if (r) ray_error_free(r); decline = true; }
+            break;
+        }
+        if (r->type != RAY_TABLE) { ray_release(r); decline = true; break; }
+        int64_t got = ray_table_nrows(r);
+        if (got > 0) {
+            ray_t* err = NULL;
+            int rc = ray_stream_sink_push(sink, r, &err);
+            if (rc < 0) {
+                if (strcmp(ray_err_code(err), "cancel") == 0) result = err;
+                else { ray_error_free(err); decline = true; }
+            } else if (rc == 0) decline = true;
+        }
+        ray_release(r);
+        ray_profile_tick("select: streamed chunk");
+    }
+    if (!result && !decline && ray_stream_sink_groups(sink) > 0) {
+        int64_t names[RAY_STREAM_MAX_KEYS + RAY_STREAM_MAX_AGGS];
+        for (int j = 0; j < nk; j++) names[j] = key_out[j];
+        for (int i = 0; i < nout; i++) names[nk + i] = out_name[i];
+        ray_t* groups = ray_stream_sink_finish(sink, names);
+        if (!groups || RAY_IS_ERR(groups)) {
+            if (groups && strcmp(ray_err_code(groups), "cancel") == 0) result = groups;
+            else { if (groups) ray_error_free(groups); decline = true; }
+        } else {
+            /* the outer select's sort and take over the groups */
+            ray_t* d = sg_dict_new();
+            d = d ? sg_put(d, cid[0], groups) : NULL;
+            for (int64_t i = 0; d && i < nd; i++) {
+                int64_t k = sym_cell_runtime_id(keys, i);
+                if (k == cid[3] || k == cid[4] || k == cid[5]) d = sg_put(d, k, vs[i]);
+            }
+            ray_release(groups);
+            if (!d) decline = true;
+            else {
+                result = ray_select(&d, 1);
+                ray_release(d);
+                if (result && RAY_IS_ERR(result) && strcmp(ray_err_code(result), "cancel") != 0) {
+                    ray_error_free(result);
+                    result = NULL;
+                    decline = true;
+                }
+            }
+        }
+    }
+    ray_stream_sink_free(sink);
+    if (result && !RAY_IS_ERR(result)) ray_stream_test_note_run();
+    return decline ? NULL : result;
+}
+
 /* The select `query` whose answer `r` (owned) has `rows` rows, at most one,
  * over the table `from` its from: gave: over no rows, the error it raises
  * over rows (#2052), from: none, or a where: that kept none of them, which
@@ -42906,6 +43408,10 @@ static ray_t* ray_select_lowered_in(ray_t** args, int64_t n, unsigned plan) {
     if (pushed) return pushed;
     ray_t* merged = n > 0 ? ray_select_merge_plan(args[0]) : NULL;
     if (merged) args = &merged;
+    if (!merged && n == 1) {
+        ray_t* streamed = select_stream_group(args[0]);
+        if (streamed) return streamed;
+    }
     ray_t* user = n > 0 ? args[0] : NULL;
     ray_t* folded = n == 1 && user && user->type == RAY_DICT
         ? select_strip_key_projections(user) : NULL;

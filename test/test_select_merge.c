@@ -5,6 +5,7 @@
 #include "ops/internal.h"
 #include "store/serde.h"
 #include "core/runtime.h"
+#include "ops/stream_sink.h"
 
 extern ray_runtime_t* __RUNTIME;
 static void setup(void) { ray_runtime_create(0, NULL); }
@@ -211,9 +212,137 @@ static test_result_t test_select_merge_review(void) {
     PASS();
 }
 
+/* A group-by over a row-local select streamed chunk by chunk
+ * (select_stream_group): the answer is the materialised one, byte for
+ * byte (serialized: values, types, null flags), over chunks of 2048 rows,
+ * and the shapes it does not take run as written. */
+static void stream_teardown(void) {
+    ray_stream_test_chunk_rows(0);
+    teardown();
+}
+
+static test_result_t stream_cases(const char* const* queries, const bool* streams, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        char source[4096], reference[8192];
+        snprintf(source, sizeof(source), "(select %s)", queries[i]);
+        materialized(source, reference);
+        uint64_t runs0 = ray_stream_test_runs();
+        ray_t* got = ray_eval_str(source);
+        uint64_t runs1 = ray_stream_test_runs();
+        ray_t* want = ray_eval_str(reference);
+        uint64_t runs2 = ray_stream_test_runs();
+        TEST_ASSERT_FMT((runs1 - runs0 == 1) == streams[i], "stream admission case %zu: %s", i, queries[i]);
+        TEST_ASSERT_FMT(runs2 == runs1, "the reference runs as written, case %zu", i);
+        TEST_ASSERT_FMT(got && want && !RAY_IS_ERR(got) && !RAY_IS_ERR(want), "stream query case %zu: %s", i,
+                        got && RAY_IS_ERR(got) ? ray_error_msg() : "");
+        ray_t* a = ray_ser(got), *b = ray_ser(want);
+        TEST_ASSERT(a && b && !RAY_IS_ERR(a) && !RAY_IS_ERR(b), "stream serialization");
+        TEST_ASSERT_FMT(a->len == b->len && !memcmp(ray_data(a), ray_data(b), a->len),
+                        "stream result case %zu: %s", i, queries[i]);
+        drop(a); drop(b); drop(got); drop(want);
+    }
+    PASS();
+}
+
+static test_result_t test_select_stream_group(void) {
+    ray_t* r = ray_eval_str(
+        "(do (set i (til 20000))"
+        " (set G (table [i k h s s2 u v w t d lk]"
+        "  (list i (% i 5) (as 'I16 (% i 3))"
+        "   (as 'SYM (take [\"p\" \"\" \"Q\" \"r\" \"P\" \"q\" \"x\"] 20000))"
+        "   (as 'SYM (take [\"P\" \"q\" \"\" \"R\" \"p\" \"x\" \"Q\" \"y\" \"r\"] 20000))"
+        "   (map (fn [j] (if (== 0 (% j 11)) 0Nl (% (* j 31) 1009))) i)"
+        "   (as 'I32 (map (fn [j] (if (== 0 (% j 13)) 0N (% j 97))) i))"
+        "   (as 'I16 (map (fn [j] (if (== 0 (% j 17)) 0N (% (* j 7) 23))) i))"
+        "   (as 'SYMBOL (map (fn [j] (format \"Ab%\" (% (* j 7919) 600))) i))"
+        "   (as 'DATE (% i 30))"
+        "   (map (fn [j] (if (> j 17000) 9 (% j 2))) i)))) 0)");
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "stream fixture"); drop(r);
+    /* small sources never stream by size */
+    {
+        uint64_t runs0 = ray_stream_test_runs();
+        ray_t* g = ray_eval_str("(select {from: (select {from: G k: k u: u}) by: k c: (count u) asc: k})");
+        TEST_ASSERT(g && !RAY_IS_ERR(g) && ray_stream_test_runs() == runs0, "a small source runs as written");
+        drop(g);
+    }
+    ray_stream_test_chunk_rows(2048);
+    static const char* const queries[] = {
+        /* the shape: keys from row-local outputs, counts and count distincts */
+        "{from: (select {from: G m: (if (== (lower s) (lower s2)) 1 0) h: h u: u us: (upper s2) where: (and (!= s \"\") (!= s2 \"\"))}) by: [m h] c: (count u) users: (count (distinct u)) cs: (count (distinct us)) asc: [m h]}",
+        "{from: (select {from: G m: (if (== (lower s) (lower s2)) 1 0) h: h u: u us: (upper s2) where: (and (!= s \"\") (!= s2 \"\"))}) by: [m h] c: (count u) users: (count (distinct u)) cs: (count (distinct us)) desc: [h m]}",
+        /* no sort over every key: the groups' order is a strategy's, as written */
+        "{from: (select {from: G m: (if (== (lower s) (lower s2)) 1 0) h: h u: u where: (!= s \"\")}) by: [m h] c: (count u) users: (count (distinct u))}",
+        "{from: (select {from: G m: (if (== (lower s) (lower s2)) 1 0) h: h u: u where: (!= s \"\")}) by: [m h] c: (count u) asc: m}",
+        /* SYM keys with a null, nullable sums, extremes and means */
+        "{from: (select {from: G s: s v: v u: u w: w}) by: s sv: (sum v) mn: (min u) mx: (max w) av: (avg v) aw: (avg w) su: (sum u) c: (count u) asc: s}",
+        "{from: (select {from: G s2: s2 h: h u: u t: t}) by: [s2 h] c: (count t) ds: (count (distinct t)) du: (count (distinct u)) mh: (max h) asc: [h s2]}",
+        /* a by: dict: a rename and a computed key */
+        "{from: (select {from: G np: (+ k 1) u: u}) by: {b: (if (>= np 4) 4 np)} c: (count u) d: (count (distinct u)) asc: b}",
+        "{from: (select {from: G kk: k u: u}) by: {key: kk} c: (count u) d: (count (distinct u)) asc: key}",
+        /* a group first seen in a late chunk, chunks the where: keeps none of */
+        "{from: (select {from: G lk: (if (> i 19000) 7 lk) u: u where: (or (< i 3000) (> i 15000))}) by: lk c: (count u) mn: (min u) asc: lk}",
+        /* the same with nothing but columns: the merged select (select_merge.c) takes it */
+        "{from: (select {from: G lk: lk u: u where: (or (< i 3000) (> i 15000))}) by: lk c: (count u) mn: (min u) asc: lk}",
+        /* a where: that keeps no row: run as written */
+        "{from: (select {from: G u: u k: k where: (> i 1000000)}) by: k c: (count u) asc: k}",
+        /* sorted by an aggregate first, then taken */
+        "{from: (select {from: G k: k u: u}) by: k c: (count u) d: (count (distinct u)) desc: d asc: k take: 3}",
+        /* the inner select without outputs: every column it keeps */
+        "{from: (select {from: G where: (> k 1)}) by: [k h] c: (count u) d: (count (distinct s)) e: (count (distinct t)) asc: [k h]}",
+        /* a DATE key, a count distinct of an upper of 600 strings */
+        "{from: (select {from: G d: d ut: (upper t) v: v}) by: d c: (count v) n: (count (distinct ut)) sv: (sum v) asc: d}",
+        /* STR keys from an `if` of literals, the "" one among them */
+        "{from: (select {from: G pt: (if (like t \"Ab1*\") \"one\" (== s \"p\") \"pee\" (== s \"\") \"\" \"other\") u: u h: h}) by: [pt h] c: (count u) d: (count (distinct u)) desc: c asc: [pt h]}",
+        "{from: (select {from: G pt: (if (== s2 \"\") \"none\" \"some\") k: k v: v}) by: pt c: (count v) av: (avg v) asc: pt}",
+        /* not taken: an outer where:, an aggregate of an expression */
+        "{from: (select {from: G k: k u: u}) where: (> u 3) by: k c: (count u) asc: k}",
+        "{from: (select {from: G k: k u: u}) by: k c: (sum (* u 2)) asc: k}",
+    };
+    static const bool streams[] = {
+        true, true, false, false, true, true, true, true, true, false, false, true, true, true, true, true, false, false,
+    };
+    _Static_assert(sizeof(queries) / sizeof(queries[0]) == sizeof(streams) / sizeof(streams[0]), "cases");
+    test_result_t res = stream_cases(queries, streams, sizeof(queries) / sizeof(queries[0]));
+    if (res.status != TEST_PASS) return res;
+    /* chunks of many tasks: the sink's and the count distinct's parallel
+     * passes */
+    r = ray_eval_str("(set B (take G 300000))");
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "large fixture"); drop(r);
+    ray_stream_test_chunk_rows(140000);
+    static const char* const large[] = {
+        "{from: (select {from: B m: (if (== (lower s) (lower s2)) 1 0) h: h u: u us: (upper s2) where: (and (!= s \"\") (!= s2 \"\"))}) by: [m h] c: (count u) users: (count (distinct u)) cs: (count (distinct us)) asc: [m h]}",
+        "{from: (select {from: B pt: (if (like t \"Ab1*\") \"one\" (== s \"\") \"\" \"other\") u: u h: h v: v}) by: [pt h] c: (count u) d: (count (distinct u)) sv: (sum v) av: (avg v) desc: c asc: [pt h]}",
+        "{from: (select {from: B ut: (upper t) d: d u: u}) by: [ut d] c: (count u) du: (count (distinct u)) mn: (min u) asc: [ut d]}",
+    };
+    static const bool large_streams[] = { true, true, true };
+    res = stream_cases(large, large_streams, sizeof(large) / sizeof(large[0]));
+    if (res.status != TEST_PASS) return res;
+    ray_stream_test_chunk_rows(2048);
+#if !defined(_WIN32)
+    /* the same over a compressed splayed copy: encoded columns read by
+     * range, SYM columns of their own file domains */
+    r = ray_eval_str("(do (.sys.exec \"rm -rf /tmp/rf_test_stream_sel\")"
+                     " (.db.splayed.set \"/tmp/rf_test_stream_sel/g2/\" G {compress: true})"
+                     " (set H (.db.splayed.get \"/tmp/rf_test_stream_sel/g2/\")) 0)");
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "splayed fixture"); drop(r);
+    static const char* const splayed[] = {
+        "{from: (select {from: H m: (if (== (lower s) (lower s2)) 1 0) h: h u: u us: (upper s2) where: (and (!= s \"\") (!= s2 \"\"))}) by: [m h] c: (count u) users: (count (distinct u)) cs: (count (distinct us)) asc: [m h]}",
+        "{from: (select {from: H s: s v: v u: u w: w t: t}) by: s sv: (sum v) mn: (min u) mx: (max w) av: (avg v) c: (count u) d: (count (distinct t)) asc: s}",
+        "{from: (select {from: H d: d t: t u: u}) by: [d t] c: (count u) du: (count (distinct u)) asc: [t d]}",
+    };
+    static const bool splayed_streams[] = { true, true, true };
+    res = stream_cases(splayed, splayed_streams, sizeof(splayed) / sizeof(splayed[0]));
+    r = ray_eval_str("(.sys.exec \"rm -rf /tmp/rf_test_stream_sel\")");
+    drop(r);
+    if (res.status != TEST_PASS) return res;
+#endif
+    PASS();
+}
+
 const test_entry_t select_merge_entries[] = {
     {"select_merge/cases", test_select_merge_cases, setup, teardown},
     {"select_merge/scopes", test_select_merge_scopes, setup, teardown},
     {"select_merge/review", test_select_merge_review, setup, teardown},
+    {"select_merge/stream_group", test_select_stream_group, setup, stream_teardown},
     {NULL, NULL, NULL, NULL},
 };
