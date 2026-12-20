@@ -32,7 +32,6 @@
 #include "core/timer.h"
 #include "mem/sys.h"
 #include "mem/heap.h"   /* idle decay: bound the wait, sweep after wakeup */
-#include "store/enccol.h"  /* ray_enccol_cache_trim after fired timers */
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -405,7 +404,6 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
              * boundary relief as after an IPC request applies. */
             if (ray_timers_fire_expired((ray_timers_t*)poll->timers) > 0) {
                 ray_heap_note_activity();
-                ray_enccol_cache_trim();   /* a statement boundary, as after a request */
                 ray_heap_relieve();
             }
         }
