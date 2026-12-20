@@ -43325,8 +43325,11 @@ static ray_t* select_stream_group(ray_t* dict) {
     if (raise0) ray_retain(raise0);
     ray_t* result = NULL;
     bool decline = false, pushed = false;
-    for (int64_t lo = 0; lo < nrows && !decline && !result; lo += chunk) {
-        int64_t hi = lo + chunk < nrows ? lo + chunk : nrows;
+    for (int64_t lo = 0, hi = 0; lo < nrows && !decline && !result; lo = hi) {
+        /* a short tail joins the chunk before it: a string function maps
+         * a piece of fewer than SYM_MAP_MIN_ROWS rows row by row,
+         * interning its strings */
+        hi = nrows - lo < 2 * chunk ? nrows : lo + chunk;
         if (ray_interrupted()) { result = ray_error("cancel", "interrupted"); break; }
         ray_t* ct = sg_chunk(tbl, cols, nc, lo, hi);
         if (!ct || RAY_IS_ERR(ct)) {
