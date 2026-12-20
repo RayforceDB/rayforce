@@ -10646,6 +10646,19 @@ static _Thread_local bool g_arith_verb;
 
 /* The output agg_arith_decompose rewrites calls a named helper. */
 static _Thread_local bool g_agg_calls_helper;
+
+/* The keyless split (any_agg) computes its hidden aggregates before the
+ * arithmetic over their row picks an if's arm.  One the if reaches only
+ * past its first test, in an arm or a later test, has its bit in
+ * g_agg_deferred: when the split raises, it is read again with that if
+ * decided, as the direct call runs only the arm taken (#2971,
+ * split_retry_decided).  g_agg_defer: the rewrite is under such an
+ * operand. */
+static _Thread_local int g_agg_defer;
+static _Thread_local uint64_t g_agg_deferred;
+/* Only the split (split_run) marks such slots: other any_agg rewrites,
+ * select_plan_vector_output_bind's, read their aggregates as before. */
+static _Thread_local bool g_agg_defer_on;
 static bool qt_dotted_reads_row(int64_t id, ray_t* tbl);
 static bool expr_names_output(ray_t* e, ray_t* outs, int depth);
 /* Start expr_names_output here to scan the full query nesting limit. */
@@ -10666,11 +10679,18 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
         ray_t** el = (ray_t**)ray_data(expr);
         for (int64_t a = 1; a < ray_len(expr); a++)
             if (expr_contains_agg(el[a]) || (!bound_keys && agg_arg_is_text(el[a]))) { *ok = 0; return NULL; }
-        if (*n_hidden >= cap) { *ok = 0; return NULL; }
+        /* one an arm reads that is computed anyway, (sum c) of
+         * (if (> (sum c) 1) (sum c) 0), is that slot: no second pass */
+        if (g_agg_defer > 0 && query_inline_pure(expr, 0))
+            for (int j = 0; j < *n_hidden && j < 64; j++)
+                if (!(g_agg_deferred >> j & 1) && query_expr_same(hexprs[j], expr, 0))
+                    return ray_sym(hnames[j]);
+        if (*n_hidden >= cap || (g_agg_defer > 0 && *n_hidden >= 64)) { *ok = 0; return NULL; }
         /* a hidden name, "__ha <k>" (split_hidden_id): no column of the
          * table and no name the query holds */
         /* Keep collision probes disjoint even beyond split_given's cache. */
         int64_t hn = split_hidden_id_step(tbl, SPLIT_HIDDEN_HA, *n_hidden, cap);
+        if (g_agg_defer > 0) g_agg_deferred |= 1ull << *n_hidden;
         hexprs[*n_hidden] = expr;      /* borrowed from the query dict */
         hnames[*n_hidden] = hn;
         (*n_hidden)++;
@@ -10752,6 +10772,10 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
             g_agg_calls_helper = true;
         }
     }
+    /* an if's operands past its first test run only as the if gets to
+     * them (g_agg_defer) */
+    bool cond = any_agg && g_agg_defer_on && n > 2 && el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) &&
+                ray_is_cond_fn(walk_head_form(el[0]));
     ray_t* out = ray_list_new(0);
     if (!out || RAY_IS_ERR(out)) { ray_error_free(out); g_plan_oom = true; *ok = 0; return NULL; }   /* NULL: ineligible, the error is not returned */
     for (int64_t i = 0; i < n && *ok; i++) {
@@ -10759,8 +10783,11 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
         ray_t* rep = NULL;
         int rep_owned = 0;
         if (child && child->type == RAY_LIST) {
+            bool defer = cond && i >= 2;
+            g_agg_defer += defer;
             rep = agg_arith_rewrite(child, tbl, hexprs, hnames,
                                     n_hidden, cap, ok, any_agg, bound_keys);
+            g_agg_defer -= defer;
             rep_owned = 1;
             /* a hidden name that failed to allocate: ineligible, never an
              * element of the rewrite */
@@ -11060,6 +11087,7 @@ static ray_t* agg_arith_decompose(ray_t* val_expr, ray_t* tbl,
     if (RAY_UNLIKELY(g_agg_calls_helper) && ok && rw && !any_agg &&   /* #2111 */
         agg_helper_reads_whole(rw, tbl, hexprs + saved, hnames + saved, *n_hidden - saved)) ok = 0;
     if (!ok || !rw || (!bound_keys && *n_hidden == saved)) {
+        if (saved < 64) g_agg_deferred &= (1ull << saved) - 1;   /* its slots are free again */
         *n_hidden = saved;
         if (rw) ray_release(rw);
         return NULL;
@@ -46312,7 +46340,12 @@ static bool parted_clauses_plain(ray_t* dict, ray_t* tbl);
  * once, over the partitions it keeps, as the select alone runs it;
  * without it, the columns the select's where: reads too.  NULL when that
  * select fails: the select then raises in its own words. */
+static ray_t* parted_kept_rows_in(ray_t* dict, ray_t* tbl, ray_t* where, bool rows_only, bool* oom);
 static ray_t* parted_kept_rows(ray_t* dict, ray_t* tbl, ray_t* where, bool rows_only) {
+    return parted_kept_rows_in(dict, tbl, where, rows_only, NULL);
+}
+/* *oom (when given): the select failed for lack of memory */
+static ray_t* parted_kept_rows_in(ray_t* dict, ray_t* tbl, ray_t* where, bool rows_only, bool* oom) {
     int64_t nc = ray_table_ncols(tbl);
     ray_t* keys = ray_dict_keys(dict);
     ray_t* vals = ray_dict_vals(dict);
@@ -46362,15 +46395,17 @@ static ray_t* parted_kept_rows(ray_t* dict, ray_t* tbl, ray_t* where, bool rows_
         taken++;
     }
     if (!good || taken == 0) {
-        if (pk && !RAY_IS_ERR(pk)) ray_release(pk);
-        if (pv && !RAY_IS_ERR(pv)) ray_release(pv);
+        if (oom && !good) *oom = true;
+        if (pk && !RAY_IS_ERR(pk)) ray_release(pk); else if (pk) ray_error_free(pk);
+        if (pv && !RAY_IS_ERR(pv)) ray_release(pv); else if (pv) ray_error_free(pv);
         return NULL;
     }
     ray_t* q = ray_dict_new(pk, pv);   /* consumes both */
-    if (!q || RAY_IS_ERR(q)) { if (q) ray_error_free(q); return NULL; }
+    if (!q || RAY_IS_ERR(q)) { if (q) ray_error_free(q); if (oom) *oom = true; return NULL; }
     ray_t* r = ray_select_impl(&q, 1, SELECT_COUNT_ATOMS | SELECT_SCALAR_AGGS_SPLIT);
     ray_release(q);
     if (r && !RAY_IS_ERR(r) && ray_is_lazy(r)) r = ray_lazy_materialize(r);
+    if (oom && (!r || (RAY_IS_ERR(r) && strcmp(ray_err_code(r), "oom") == 0))) *oom = true;
     if (!r || RAY_IS_ERR(r) || r->type != RAY_TABLE || table_has_parted_columns(r)) {
         if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
         return NULL;
@@ -46552,6 +46587,284 @@ split_aggs_read_free_vec(ray_t* tbl, ray_t** hexprs, int n_hidden, ray_t** aggs,
     return false;
 }
 
+/* ---- an if's arm the keyless split reads only when taken (#2971) ----
+ * The split computes its hidden aggregates in one pass before the
+ * arithmetic over their row picks an arm, so an aggregate an if reaches
+ * only past its first test (an arm, a later test) runs though the if
+ * never takes it, and its error was the select's, where the direct call
+ * and the filtered select run only the arm taken.  When the split raises,
+ * such an if is decided (split_retry_decided): its test, run over the rows
+ * the select reads, picks the operand written in its place, and the split
+ * runs again with it.  An aggregate the split computes anyway, the test's
+ * own (sum c) of (if (> (sum c) 1) (sum c) 0), is no reason to.
+ * Only an if written in the output is seen: one inside a named helper the
+ * output calls is still read with every aggregate computed first (the
+ * helper route, select_if_twins_run, is not covered here; #2971 open). */
+
+static ray_t* split_run(ray_t* dict, ray_t* tbl, unsigned plan, bool decided);
+static bool expr_one_value(ray_t* e, ray_t* tbl, int depth);
+static _Thread_local bool g_one_by_fold;
+
+/* Is `e` an if, as agg_arith_rewrite reads one? */
+static bool split_if_head(ray_t* e) {
+    ray_t* h = e->len > 2 ? ((ray_t**)ray_data(e))[0] : NULL;
+    return h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && ray_is_cond_fn(walk_head_form(h));
+}
+
+/* Does `e` hold an aggregate that is no slot the split computes anyway
+ * (bit h of `deferred` clear in the first n_hidden of hexprs)? */
+static bool split_agg_deferred(ray_t* e, ray_t** hexprs, int n_hidden, uint64_t deferred, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 256) return false;
+    if (is_agg_expr(e)) {
+        bool pure = query_inline_pure(e, 0);
+        for (int j = 0; pure && j < n_hidden && j < 64; j++)
+            if (!(deferred >> j & 1) && query_expr_same(hexprs[j], e, 0)) return false;
+        return true;
+    }
+    ray_t** el = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++)
+        if (split_agg_deferred(el[i], hexprs, n_hidden, deferred, depth + 1)) return true;
+    return false;
+}
+
+/* The outermost if in `e` with such an aggregate past its first test,
+ * whose own test has none; NULL when there is none. */
+static ray_t* split_deferred_if(ray_t* e, ray_t** hexprs, int n_hidden, uint64_t deferred, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 256 ||
+        select_lambda_form(e) || is_agg_expr(e)) return NULL;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (split_if_head(e)) {
+        ray_t* t = split_deferred_if(el[1], hexprs, n_hidden, deferred, depth + 1);
+        if (t) return t;
+        for (int64_t i = 2; i < e->len; i++)
+            if (split_agg_deferred(el[i], hexprs, n_hidden, deferred, 0)) return e;
+        return NULL;
+    }
+    for (int64_t i = 1; i < e->len; i++) {
+        ray_t* t = split_deferred_if(el[i], hexprs, n_hidden, deferred, depth + 1);
+        if (t) return t;
+    }
+    return NULL;
+}
+
+/* `e` with the form `target` (by identity) written as `with`; a new
+ * reference, NULL on oom. */
+static ray_t* split_form_replace(ray_t* e, ray_t* target, ray_t* with, int depth) {
+    if (e == target) { ray_retain(with); return with; }
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || depth > 256) { if (e) ray_retain(e); return e; }
+    ray_t* out = ray_list_new((int32_t)e->len);
+    if (!out || RAY_IS_ERR(out)) { if (out) ray_error_free(out); return NULL; }
+    for (int64_t i = 0; i < e->len; i++) {
+        ray_t* x = ((ray_t**)ray_data(e))[i];
+        ray_t* c = x ? split_form_replace(x, target, with, depth + 1) : NULL;
+        ray_t* grown = c || !x ? ray_list_append(out, c) : NULL;
+        if (c) ray_release(c);
+        if (!grown || RAY_IS_ERR(grown)) { if (grown) ray_error_free(grown); ray_release(out); return NULL; }
+        out = grown;
+    }
+    return out;
+}
+
+/* What the if `t` gives once its first test reads `truthy`: its arm, the
+ * rest of its chain, or 0 when it has no else arm (cond_body).  A new
+ * reference, NULL on oom. */
+static ray_t* split_if_pick(ray_t* t, bool truthy) {
+    ray_t** el = (ray_t**)ray_data(t);
+    if (truthy) { ray_retain(el[2]); return el[2]; }
+    int64_t rest = t->len - 3;
+    if (rest == 0) return make_i64(0);
+    if (rest == 1) { ray_retain(el[3]); return el[3]; }
+    ray_t* out = ray_list_new((int32_t)(rest + 1));
+    for (int64_t i = 0; out && !RAY_IS_ERR(out) && i < t->len; i++) {
+        if (i == 1 || i == 2) continue;
+        ray_t* grown = ray_list_append(out, el[i]);
+        if (!grown || RAY_IS_ERR(grown)) { if (grown) ray_error_free(grown); ray_release(out); return NULL; }
+        out = grown;
+    }
+    if (out && RAY_IS_ERR(out)) { ray_error_free(out); return NULL; }
+    return out;
+}
+
+/* The value of the if test `test` of the output at `at` of the keyless
+ * select `dict` over `tbl`, run once over `src`, the rows the select
+ * reads: one atom, an error the test raised, or NULL when it is not one
+ * value (g_plan_oom set when out of memory). */
+static ray_t* split_test_value(ray_t* dict, ray_t* tbl, ray_t* src, ray_t* test, int64_t at, unsigned plan) {
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    const int64_t* rid = select_clause_ids();
+    /* a test that names an output reads it: the outputs before it run
+     * with the test (the select has no effect, split_retry_decided) */
+    bool outs = expr_names_output(test, keys, 0);
+    ray_t* cv = NULL;
+    if (!outs && !expr_contains_agg(test) && expr_reads_no_column(test, tbl)) {
+        cv = ray_eval(test);
+    } else {
+        int64_t cn = split_hidden_id(tbl, SPLIT_HIDDEN_HB, 0);
+        ray_t* ck = cn >= 0 ? ray_sym_vec_new(RAY_SYM_W64, at + 2) : NULL;
+        ray_t* cl = ck && !RAY_IS_ERR(ck) ? ray_list_new((int32_t)(at + 2)) : NULL;
+        int64_t nk = 0;
+        bool good = cl && !RAY_IS_ERR(cl) && split_push(ck, &cl, &nk, rid[0], src);
+        for (int64_t i = 0; good && outs && i < at; i++) {
+            int64_t kid = sym_cell_runtime_id(keys, i);
+            if (!select_clause_key(rid, kid)) good = split_push(ck, &cl, &nk, kid, ((ray_t**)ray_data(vals))[i]);
+        }
+        good = good && split_push(ck, &cl, &nk, cn, test);
+        ray_t* q = good ? ray_dict_new(ck, cl) : NULL;   /* consumes both */
+        if (!good || !q || RAY_IS_ERR(q)) g_plan_oom = true;
+        if (!good) {
+            if (ck && !RAY_IS_ERR(ck)) ray_release(ck); else if (ck) ray_error_free(ck);
+            if (cl && !RAY_IS_ERR(cl)) ray_release(cl); else if (cl) ray_error_free(cl);
+        }
+        /* read as the split reads it, as the select as written did */
+        ray_t* r = q && !RAY_IS_ERR(q) ? split_run(q, src, plan, true) : NULL;
+        if (!r && q && !RAY_IS_ERR(q)) r = ray_select_impl(&q, 1, plan);
+        if (q && !RAY_IS_ERR(q)) ray_release(q); else if (q) ray_error_free(q);
+        if (r && !RAY_IS_ERR(r) && ray_is_lazy(r)) r = ray_lazy_materialize(r);
+        if (r && !RAY_IS_ERR(r)) {
+            ray_t* col = r->type == RAY_TABLE ? ray_table_col(r, cn) : NULL;
+            if (col && RAY_IS_ERR(col)) { ray_error_free(col); col = NULL; }
+            int alloc = 0;
+            cv = col && ray_len(col) == 1 ? collection_elem(col, 0, &alloc) : NULL;
+            if (cv && RAY_IS_ERR(cv)) {
+                if (strcmp(ray_err_code(cv), "oom") == 0) g_plan_oom = true;
+                ray_error_free(cv);
+                cv = NULL;
+            }
+            else if (alloc && !cv) g_plan_oom = true;
+            else if (cv && !alloc) ray_retain(cv);
+            ray_release(r);
+        } else cv = r;
+    }
+    if (cv && !RAY_IS_ERR(cv) && (!ray_is_atom(cv) || ray_is_lazy(cv))) { ray_release(cv); cv = NULL; }
+    return cv;
+}
+
+/* The keyless select `dict` over `tbl` with the first such if decided,
+ * into *nq: the if written as what it gives, from: the rows the select
+ * reads, the where: run (*nq NULL: none decided, as when its test is not
+ * one value, and the split computes every aggregate as before).  What it
+ * gives is decided in turn while that is an if again, the rest of its
+ * chain or an if in the arm taken, whose test is one value of the rows,
+ * as the direct call runs it: a split of (if (> (sum c) 5) [1 2] 0) would
+ * stretch the 0 to the [1 2] (#2971).  A test that reads a row stops
+ * there.  Returns an error a test or the where: raised, else NULL. */
+static __attribute__((noinline)) ray_t*
+split_decide_if(ray_t* dict, ray_t* tbl, ray_t* w, ray_t** hexprs, int n_hidden, uint64_t deferred,
+                unsigned plan, ray_t** nq_out) {
+    *nq_out = NULL;
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    const int64_t* rid = select_clause_ids();
+    int64_t nd = ray_dict_len(dict);
+    ray_t* t = NULL;
+    int64_t at = -1;
+    for (int64_t i = 0; i < nd && !t; i++) {
+        if (select_clause_key(rid, sym_cell_runtime_id(keys, i))) continue;
+        t = split_deferred_if(((ray_t**)ray_data(vals))[i], hexprs, n_hidden, deferred, 0);
+        at = i;
+    }
+    if (!t) return NULL;
+    /* the rows the select reads; its where: runs once, here */
+    ray_t* src = tbl;
+    ray_t* kept = NULL;
+    if (w) {
+        bool oom = false;
+        kept = parted_kept_rows_in(dict, tbl, w, false, &oom);
+        if (!kept) { if (oom) g_plan_oom = true; return NULL; }
+        src = kept;
+    }
+    /* the first test, once: one value, from the rows or none */
+    ray_t* cv = split_test_value(dict, tbl, src, ((ray_t**)ray_data(t))[1] /* not-a-table */, at, plan);
+    if (!cv) { if (kept) ray_release(kept); return NULL; }
+    if (RAY_IS_ERR(cv)) { if (kept) ray_release(kept); return cv; }   /* as the if itself raises it */
+    ray_t* pick = split_if_pick(t, is_truthy(cv));
+    ray_release(cv);
+    /* what it gives, decided again while an if of a test of one value */
+    while (pick && pick->type == RAY_LIST && !(pick->attrs & ATTR_QUOTED) && split_if_head(pick)) {
+        ray_t* test = ((ray_t**)ray_data(pick))[1];   /* not-a-table */
+        bool fold = g_one_by_fold;
+        bool one = expr_one_value(test, tbl, 0) && !expr_names_output(test, keys, 0);
+        g_one_by_fold = fold;
+        if (!one) break;
+        cv = split_test_value(dict, tbl, src, test, at, plan);
+        if (!cv) break;
+        if (RAY_IS_ERR(cv)) { ray_release(pick); if (kept) ray_release(kept); return cv; }
+        ray_t* next = split_if_pick(pick, is_truthy(cv));
+        ray_release(cv);
+        ray_release(pick);
+        pick = next;
+    }
+    if (g_plan_oom) { if (pick) ray_release(pick); if (kept) ray_release(kept); return NULL; }
+    /* the select again, the if written as what it gives, over those rows */
+    ray_t* ov = pick ? split_form_replace(((ray_t**)ray_data(vals))[at], t, pick, 0) : NULL;
+    if (pick) ray_release(pick);
+    ray_t* nk = ov ? ray_sym_vec_new(RAY_SYM_W64, nd) : NULL;
+    ray_t* nl = nk && !RAY_IS_ERR(nk) ? ray_list_new((int32_t)nd) : NULL;
+    int64_t nn = 0;
+    bool good = nl && !RAY_IS_ERR(nl);
+    for (int64_t i = 0; good && i < nd; i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (kid == rid[1] && kept) continue;   /* the kept rows are filtered */
+        ray_t* v = i == at ? ov : kid == rid[0] ? src : ((ray_t**)ray_data(vals))[i];
+        good = split_push(nk, &nl, &nn, kid, v);
+    }
+    if (ov) ray_release(ov);
+    if (kept) ray_release(kept);
+    ray_t* nq = good ? ray_dict_new(nk, nl) : NULL;   /* consumes both */
+    if (!good) {
+        if (nk && !RAY_IS_ERR(nk)) ray_release(nk); else if (nk) ray_error_free(nk);
+        if (nl && !RAY_IS_ERR(nl)) ray_release(nl); else if (nl) ray_error_free(nl);
+        g_plan_oom = true;
+        return NULL;
+    }
+    if (!nq || RAY_IS_ERR(nq)) { if (nq) ray_error_free(nq); g_plan_oom = true; return NULL; }
+    *nq_out = nq;
+    return NULL;
+}
+
+/* May the split's error `err` come of an aggregate an if does not reach:
+ * one of a value, not of the system (oom, cancel, a limit, io)? */
+static bool split_retry_code(ray_t* err) {
+    const char* c = ray_err_code(err);
+    char word[32];
+    int n = c ? snprintf(word, sizeof word, " %s ", c) : -1;
+    return n > 2 && n < (int)sizeof word &&
+           strstr(" type domain length rank nyi range arity value name schema sym group ", word) != NULL;
+}
+
+/* The keyless select `dict`, whose split computed every aggregate at once
+ * and raised `err`, read again with the first if that reaches an aggregate
+ * only past its first test decided (split_decide_if), as the direct call
+ * reads it (#2971): its answer, or the error of the arms the ifs take.
+ * Only after an error, so a select that answers keeps its answer, its
+ * types the arms' together as before (an arm not taken of (avg (til 16))
+ * makes 7 the F64 7.0, #2335); and only for a select with no effect, which
+ * so runs no effect twice.  `err` is consumed. */
+static __attribute__((noinline)) ray_t*
+split_retry_decided(ray_t* dict, ray_t* tbl, ray_t* w, ray_t** hexprs, int n_hidden, uint64_t deferred,
+                    unsigned plan, ray_t* err) {
+    if (g_plan_oom || !split_retry_code(err)) return err;
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    const int64_t* rid = select_clause_ids();
+    for (int64_t i = 0; i < ray_dict_len(dict); i++)
+        if (sym_cell_runtime_id(keys, i) != rid[0] && !query_expr_effect_free(((ray_t**)ray_data(vals))[i]))
+            return err;
+    ray_t* nq = NULL;
+    ray_t* e2 = split_decide_if(dict, tbl, w, hexprs, n_hidden, deferred, plan, &nq);
+    if (e2) { ray_error_free(err); return e2; }   /* the if's test raised */
+    /* out of memory on the way: oom, never the error of the arm not taken */
+    if (g_plan_oom) { if (nq) ray_release(nq); ray_error_free(err); return ray_error("oom", NULL); }
+    if (!nq) return err;
+    ray_t* r = split_run(nq, dict_get(nq, "from"), plan, true);
+    /* never the select as first written: its if is decided */
+    if (!r && !g_plan_oom) r = ray_select_impl(&nq, 1, plan | SELECT_SCALAR_AGGS_SPLIT);
+    ray_release(nq);
+    ray_error_free(err);
+    return r ? r : ray_error("oom", NULL);
+}
+
 static bool walk_keeps_form(ray_t* h);
 static bool split_agg_one_value(ray_t* agg, ray_t* keys, ray_t* vals, int64_t before, ray_t* tbl, int depth);
 
@@ -46698,6 +47011,12 @@ static bool split_agg_one_value(ray_t* agg, ray_t* keys, ray_t* vals, int64_t be
 
 static ray_t* select_plan_vector_output_bind(ray_t* dict, ray_t* tbl, unsigned plan);
 static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned plan) {
+    return split_run(dict, tbl, plan, false);
+}
+
+/* `decided`: an if of the select was decided (split_decide_if), which so
+ * reads its aggregates from the one row, as the select as written did. */
+static ray_t* split_run(ray_t* dict, ray_t* tbl, unsigned plan, bool decided) {
     if (dict_get(dict, "by") || dict_get(dict, "nearest")) return NULL;
     ray_t* keys = ray_dict_keys(dict);
     ray_t* vals = ray_dict_vals(dict);
@@ -46722,6 +47041,8 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
     int n_out = 0;
     int n_agg = 0;
     bool any_free = false, fits = true, plain_free = false;
+    g_agg_deferred = 0;
+    g_agg_defer_on = true;
     /* forced: an aggregate of an earlier aggregate output asks for the
      * split (#2793); all_one: every other output read over the one row is
      * known to be one value there */
@@ -46799,12 +47120,16 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
             any_free = any_free || free_arg;
         }
     }
+    /* the slots an if reads only past its first test (#2971) */
+    uint64_t deferred = g_agg_deferred;
+    g_agg_deferred = 0;
+    g_agg_defer_on = false;
     for (int h = 0; fits && h < n_hidden; h++)
         if (tbl_has_col(tbl, hnames[h])) fits = false;
     ray_t* result = NULL;
     if (plain_free && n_rw > 0) any_free = true;
     if (forced && all_one) any_free = true;
-    if (many || !fits || !any_free || n_out == 0) goto done;
+    if (many || !fits || (!any_free && !decided) || n_out == 0) goto done;
     ray_t* w = dict_get(dict, "where");
     if (where_names_missing_col(w, tbl)) goto done;
     {
@@ -46865,14 +47190,32 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
         }
         for (int h = 0; good && h < n_hidden; h++)
             good = split_push(ik, &iv, &n_inner, hnames[h], hexprs[h]);
+        /* no aggregate left once an if is decided, (if (> (sum c) 9) (sum
+         * c) 5) giving 5: the one row, of no column the outputs read */
+        bool none = true;
+        for (int64_t j = 0; good && none && j < n_inner; j++) {
+            int64_t id = ((int64_t*)ray_data(ik))[j];
+            none = id == rid[0] || id == rid[1];
+        }
         ray_t* inner = NULL;
-        if (good) {
+        ray_t* one = NULL;
+        if (good && none) {
+            int64_t on = split_hidden_id(tbl, SPLIT_HIDDEN_HB, 1);
+            ray_t* oc = on >= 0 ? ray_vec_new(RAY_BOOL, 1) : NULL;
+            one = oc && !RAY_IS_ERR(oc) ? ray_table_new(1) : NULL;
+            if (one && !RAY_IS_ERR(one)) {
+                ((uint8_t*)ray_data(oc))[0] = 1;
+                oc->len = 1;
+                one = ray_table_add_col(one, on, oc);
+            }
+            if (oc && !RAY_IS_ERR(oc)) ray_release(oc); else if (oc) ray_error_free(oc);
+            if (!one || RAY_IS_ERR(one)) { if (one) ray_error_free(one); one = NULL; good = false; }
+        } else if (good) {
             inner = ray_dict_new(ik, iv);   /* consumes both */
             ik = iv = NULL;
             good = inner && !RAY_IS_ERR(inner);
         }
-        ray_t* one = NULL;
-        if (good) {
+        if (good && !one) {
             one = ray_select_impl(&inner, 1, plan | SELECT_SCALAR_AGGS_SPLIT);
             if (one && !RAY_IS_ERR(one) && ray_is_lazy(one)) one = ray_lazy_materialize(one);
             if (!one || RAY_IS_ERR(one)) { result = one; one = NULL; good = false; }
@@ -46896,6 +47239,8 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
             else if (parts[p]) ray_release(parts[p]);
         if (kept) ray_release(kept);
         if (!result) result = ray_error("oom", NULL);
+        if (RAY_UNLIKELY(deferred) && RAY_IS_ERR(result))
+            result = split_retry_decided(dict, tbl, w, hexprs, n_hidden, deferred, plan, result);
     }
 done:
     for (int i = 0; i < n_rw; i++) ray_release(rws[i]);

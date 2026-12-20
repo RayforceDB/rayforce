@@ -2289,7 +2289,23 @@ row), as an aggregate of the rows inside arithmetic is; `{a: (sum c) r: (* a
 a `where:` keeping two rows adds `4`. For outputs that also read rows,
 each of 65 outputs `(+ (sum c) n)`, or of 33
 outputs `(+ (+ (sum c) (prod c)) n)`, answers as it does alone
-([#2984](https://github.com/RayforceDB/rayforce/issues/2984)). Beside outputs that read the rows, an
+([#2984](https://github.com/RayforceDB/rayforce/issues/2984)). An aggregate
+an `if` reaches only past its first test, in an arm or a later test, raises
+only when the `if` gets to it, as in the direct call: with `i` = `[3 1 4 1]`
+and `s` a SYM column, `(if (> (sum i) 50) (+ (sum s) (sum [1 2])) (+ [1 2] 1))`
+is `[2 3]`, with or without a `where:`, and with the test `(> (sum i) 8)` it
+raises `type`; before, the select without a `where:` raised `type` either
+way ([#2971](https://github.com/RayforceDB/rayforce/issues/2971)). The rest
+of a chain, or an `if` in the arm taken, whose test is one value is decided
+the same way, so the scalar arm it reaches stays one value: `(if (> (sum i)
+50) (+ (sum s) 1) (> (sum i) 5) (+ [1 2] 1) 0)` with `where: (< i 2)` is
+`[0]`; a test that reads a row is still read per row. A select
+that answers answers as before, the arms' types together: `(if (> (sum i)
+5) 7 (avg [1 2]))` is `[7.0]`. A select whose outputs or `where:` have an
+effect still computes every such aggregate, so that no effect runs twice.
+This holds for an `if` written in the output itself; an `if` inside a named
+helper the output calls is still read with every aggregate computed first
+(#2971 remains open for that case). Beside outputs that read the rows, an
 output holding such an aggregate keeps the shape any output holding an
 aggregate has ([#2045](https://github.com/RayforceDB/rayforce/issues/2045)):
 when the evaluator assembles it, a vector as long as the kept rows is its
