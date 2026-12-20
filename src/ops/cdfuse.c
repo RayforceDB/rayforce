@@ -2167,3 +2167,191 @@ done:
     if (err) { ray_release(out); return err; }
     return out;
 }
+
+/* ---- Resumable grouped count-distinct: open / push / finish -------------
+ *
+ * The bounded kernel's sets kept across calls, for a caller that has the
+ * rows a piece at a time and never all at once (a select streamed chunk by
+ * chunk, stream_sink.c).  Each push runs phases A and B of cdb_bounded_run
+ * over the piece's rows with the caller's row -> group map; the sets of all
+ * partitions stay live (no rounds: the input is not there to read again)
+ * and grow as cdb_bounded_run grows them.  Finish counts each set's pairs
+ * per group.  The value cells are read as the kernel reads them, so every
+ * piece must give the same value in the same cell (the caller keeps one SYM
+ * id space). */
+struct ray_cd_stream_s {
+    cdb_ctx_t   c;
+    ray_pool_t* pool;
+    uint32_t    W;
+    size_t      sb;       /* bytes a slot */
+    int64_t     live;     /* bytes of the sets' blocks */
+    int64_t     chunk_rows;
+    bool        narrow;
+};
+
+ray_cd_stream_t* ray_cd_stream_open(int8_t val_type, int64_t budget) {
+    if (!cdb_type_ok(val_type, true) || val_type == RAY_F64) return NULL;
+    ray_cd_stream_t* s = (ray_cd_stream_t*)ray_calloc_raw(sizeof(ray_cd_stream_t));
+    if (!s) return NULL;
+    cdb_ctx_t* c = &s->c;
+    s->pool = ray_pool_get();
+    s->W = s->pool ? ray_pool_total_workers(s->pool) : 1;
+    /* the low 32 bits identify a cell of the signed narrow family and of
+     * BOOL/U8; SYM ids are kept whole (a piece's width is its own) */
+    s->narrow = val_type == RAY_I16 || val_type == RAY_I32 || val_type == RAY_DATE ||
+                val_type == RAY_TIME || val_type == RAY_BOOL || val_type == RAY_U8;
+    uint32_t W = s->W;
+    uint32_t T = 2 * W;
+    if (T > 512) T = 512;
+    int64_t S = CDB_TASK_ROWS;
+    if (budget <= 0) budget = CDB_MIN_BUDGET;
+    while ((int64_t)(T + W) * S * 18 > budget / 4 && S > CDB_TASK_ROWS_MIN) S /= 2;
+    while ((int64_t)(T + W) * S * 18 > budget / 4 && T > W) T--;
+    s->chunk_rows = (int64_t)T * S;
+    /* every pair of the whole stream lands in these sets: the most
+     * partitions, so each stays near cache size */
+    uint32_t P = CDB_MAX_PARTS;
+    c->P = P;
+    c->pshift = 64 - (uint32_t)__builtin_ctz(P);
+    c->T = T;
+    c->S = S;
+    c->vmask = s->narrow ? UINT32_MAX : UINT64_MAX;
+    c->var = s->narrow ? 2 : 0;          /* 4-byte tags: the groups grow */
+    s->sb = (s->narrow ? 4 : 8) + 4;
+    c->recs  = (cdb_rec_t*)ray_alloc_raw((size_t)s->chunk_rows * sizeof(cdb_rec_t));
+    c->stage = (cdb_rec_t*)ray_alloc_raw((size_t)W * (size_t)S * sizeof(cdb_rec_t));
+    c->spart = (uint16_t*)ray_alloc_raw((size_t)W * (size_t)S * sizeof(uint16_t));
+    c->toff  = (int64_t*)ray_alloc_raw((size_t)T * (P + 1) * sizeof(int64_t));
+    c->sets  = (cdb_set_t*)ray_calloc_raw((size_t)P * sizeof(cdb_set_t));
+    c->plist = (const uint32_t*)ray_alloc_raw((size_t)P * sizeof(uint32_t));
+    if (!c->recs || !c->stage || !c->spart || !c->toff || !c->sets || !c->plist) {
+        ray_cd_stream_close(s);
+        return NULL;
+    }
+    return s;
+}
+
+void ray_cd_stream_close(ray_cd_stream_t* s) {
+    if (!s) return;
+    cdb_ctx_t* c = &s->c;
+    if (c->sets) for (uint32_t p = 0; p < c->P; p++) cdb_free_set(&c->sets[p]);
+    ray_free_raw(c->sets);
+    ray_free_raw(c->recs);
+    ray_free_raw(c->stage);
+    ray_free_raw(c->spart);
+    ray_free_raw(c->toff);
+    ray_free_raw((void*)c->plist);
+    ray_free_raw(c->cnt);
+    cdb_col_close(&c->val);
+    ray_free_raw(s);
+}
+
+int64_t ray_cd_stream_bytes(const ray_cd_stream_t* s) {
+    return s ? s->live : 0;
+}
+
+ray_t* ray_cd_stream_push(ray_cd_stream_t* s, const int64_t* row_gid, int64_t n_groups, ray_t* val_col) {
+    cdb_ctx_t* c = &s->c;
+    if (!val_col || RAY_IS_ERR(val_col) || !ray_is_vec(val_col)) return ray_error("type", "count distinct: a piece without its values");
+    int64_t nrows = val_col->len;
+    if (nrows == 0 || n_groups == 0) return NULL;
+    if (n_groups >= (int64_t)UINT32_MAX - 1) return ray_error("limit", "count distinct: too many groups");
+    ray_t* oerr = NULL;
+    int rc = cdb_col_open(&c->val, val_col, NULL, true, &oerr);
+    if (rc <= 0) return oerr ? oerr : ray_error("type", "count distinct: a value type the kernel does not read");
+    ray_pool_t* pool = s->pool;
+    bool par = ray_pool_par_dispatch_ok(pool, nrows, 2 * CDB_TASK_ROWS);
+    uint32_t* plist = (uint32_t*)c->plist;
+    const uint32_t P = c->P;
+    c->row_gid = row_gid;
+    c->n_groups = n_groups;
+    c->nrows = nrows;
+    c->lo = 0;
+    c->hi = P;
+    ray_t* err = NULL;
+    for (int64_t r0 = 0; r0 < nrows; r0 += s->chunk_rows) {
+        int64_t r1 = r0 + s->chunk_rows < nrows ? r0 + s->chunk_rows : nrows;
+        c->chunk_r0 = r0;
+        c->T_c = (uint32_t)((r1 - r0 + c->S - 1) / c->S);
+        if (!cdb_run(pool, par, cdb_scatter_fn, c, c->T_c)) { err = ray_error("cancel", "interrupted"); break; }
+        uint32_t np = 0;
+        for (uint32_t p = 0; p < P; p++) {
+            cdb_set_t* st = &c->sets[p];
+            int64_t inc = 0;
+            for (uint32_t t = 0; t < c->T_c; t++) {
+                const int64_t* to = c->toff + (size_t)t * (P + 1);
+                inc += to[p + 1] - to[p];
+            }
+            st->inc = inc; st->seen = st->added = 0; st->rt = 0; st->ri = 0;
+            st->full = inc > 0 && !st->blk;
+            if (inc > 0) plist[np++] = p;
+        }
+        /* phase B; a set that fills grows (twice its block at least, to
+         * the pairs its records so far promise) and goes on */
+        while (np > 0 && !err) {
+            for (uint32_t i = 0; i < np; i++) {
+                cdb_set_t* st = &c->sets[plist[i]];
+                if (!st->full) continue;
+                uint64_t nb = cdb_block_for(st->bytes, cdb_want_pairs(st, 0), s->sb);
+                uint64_t nc = (nb - 32) / s->sb;
+                void* blk = nc <= UINT32_MAX ? ray_alloc_raw((size_t)(nb - 32)) : NULL;
+                if (!blk) { err = ray_error("oom", NULL); break; }
+                st->old = st->blk; st->ocap = st->cap; st->obytes = st->bytes;
+                st->blk = blk; st->cap = nc; st->bytes = nb;
+                st->fresh = true;
+                s->live += (int64_t)nb;
+            }
+            if (err) break;
+            bool ok = cdb_run(pool, par, cdb_insert_fn, c, np);
+            uint32_t k = 0;
+            for (uint32_t i = 0; i < np; i++) {
+                cdb_set_t* st = &c->sets[plist[i]];
+                if (st->old) {
+                    ray_free_raw(st->old);
+                    s->live -= (int64_t)st->obytes;
+                    st->old = NULL; st->ocap = 0; st->obytes = 0;
+                }
+                if (st->full) plist[k++] = plist[i];
+            }
+            np = k;
+            if (!ok) err = ray_error("cancel", "interrupted");
+        }
+        if (err) break;
+    }
+    cdb_col_close(&c->val);
+    c->row_gid = NULL;
+    return err;
+}
+
+ray_t* ray_cd_stream_finish(ray_cd_stream_t* s, int64_t n_groups) {
+    cdb_ctx_t* c = &s->c;
+    ray_t* out = ray_vec_new(RAY_I64, n_groups);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    out->len = n_groups;
+    int64_t* odata = (int64_t*)ray_data(out);
+    if (n_groups == 0) return out;
+    memset(odata, 0, (size_t)n_groups * sizeof(int64_t));
+    ray_pool_t* pool = s->pool;
+    bool par = ray_pool_par_dispatch_ok(pool, (int64_t)c->P, 2);
+    uint32_t W = par ? s->W : 1;
+    bool shared = (int64_t)W * n_groups > CDB_LOCAL_CNT;
+    size_t cells = shared ? (size_t)n_groups : (size_t)W * (size_t)n_groups;
+    c->cnt = (int64_t*)ray_calloc_raw(cells * sizeof(int64_t));
+    if (!c->cnt) { ray_release(out); return ray_error("oom", NULL); }
+    c->cnt_shared = shared;
+    c->n_groups = n_groups;
+    c->lo = 0;
+    if (!cdb_run(pool, par, cdb_count_fn, c, c->P)) {
+        ray_release(out);
+        return ray_error("cancel", "interrupted");
+    }
+    if (shared) {
+        memcpy(odata, c->cnt, (size_t)n_groups * sizeof(int64_t));
+    } else {
+        for (uint32_t w = 0; w < W; w++) {
+            const int64_t* wc = c->cnt + (size_t)w * (size_t)n_groups;
+            for (int64_t g = 0; g < n_groups; g++) odata[g] += wc[g];
+        }
+    }
+    return out;
+}
