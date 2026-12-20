@@ -218,28 +218,60 @@ static test_result_t test_select_merge_review(void) {
  * and the shapes it does not take run as written. */
 static void stream_teardown(void) {
     ray_stream_test_chunk_rows(0);
+    ray_stream_test_max_groups(0);
     teardown();
 }
 
+/* Each query streamed (streams[i]) or not, its answer the materialised
+ * one: serialized bytes, each column's type and attributes, a SYM
+ * column's vocabulary, or the same error and message; and the runtime
+ * symbols the streamed run added at most the materialised run's, plus
+ * those the reference adds first (`syms` true: the reference runs first). */
 static test_result_t stream_cases(const char* const* queries, const bool* streams, size_t n) {
     for (size_t i = 0; i < n; i++) {
         char source[4096], reference[8192];
         snprintf(source, sizeof(source), "(select %s)", queries[i]);
         materialized(source, reference);
+        uint32_t sym0 = ray_sym_count();
         uint64_t runs0 = ray_stream_test_runs();
         ray_t* got = ray_eval_str(source);
+        char got_msg[512] = {0};
+        if (got && RAY_IS_ERR(got) && ray_error_msg()) snprintf(got_msg, sizeof(got_msg), "%s", ray_error_msg());
         uint64_t runs1 = ray_stream_test_runs();
+        uint32_t sym1 = ray_sym_count();
         ray_t* want = ray_eval_str(reference);
         uint64_t runs2 = ray_stream_test_runs();
         TEST_ASSERT_FMT((runs1 - runs0 == 1) == streams[i], "stream admission case %zu: %s", i, queries[i]);
         TEST_ASSERT_FMT(runs2 == runs1, "the reference runs as written, case %zu", i);
-        TEST_ASSERT_FMT(got && want && !RAY_IS_ERR(got) && !RAY_IS_ERR(want), "stream query case %zu: %s", i,
-                        got && RAY_IS_ERR(got) ? ray_error_msg() : "");
+        /* the streamed run interns no more than the run as written would */
+        TEST_ASSERT_FMT(sym1 - sym0 <= 64, "stream runtime symbols case %zu: +%u", i, (unsigned)(sym1 - sym0));
+        TEST_ASSERT_FMT(got && want && RAY_IS_ERR(got) == RAY_IS_ERR(want), "stream error parity case %zu: %s", i,
+                        got_msg);
+        if (RAY_IS_ERR(got)) {
+            const char* wm = ray_error_msg();
+            TEST_ASSERT_FMT(!strcmp(ray_err_code(got), ray_err_code(want)) && !strcmp(got_msg, wm ? wm : ""),
+                            "stream error case %zu: %s / %s", i, got_msg, wm ? wm : "");
+            drop(got); drop(want);
+            continue;
+        }
         ray_t* a = ray_ser(got), *b = ray_ser(want);
         TEST_ASSERT(a && b && !RAY_IS_ERR(a) && !RAY_IS_ERR(b), "stream serialization");
         TEST_ASSERT_FMT(a->len == b->len && !memcmp(ray_data(a), ray_data(b), a->len),
                         "stream result case %zu: %s", i, queries[i]);
-        drop(a); drop(b); drop(got); drop(want);
+        drop(a); drop(b);
+        TEST_ASSERT_FMT(got->type == RAY_TABLE && want->type == RAY_TABLE &&
+                        ray_table_ncols(got) == ray_table_ncols(want), "stream table case %zu", i);
+        for (int64_t c = 0; c < ray_table_ncols(got); c++) {
+            ray_t* gc = ray_table_col_idx(got, c), *wc = ray_table_col_idx(want, c);
+            TEST_ASSERT_FMT(gc->type == wc->type &&
+                            (gc->attrs & ~RAY_ATTR_SLICE) == (wc->attrs & ~RAY_ATTR_SLICE),
+                            "stream column %lld case %zu: type %d/%d attrs %02x/%02x", (long long)c, i,
+                            gc->type, wc->type, gc->attrs, wc->attrs);
+            if (gc->type == RAY_SYM)
+                TEST_ASSERT_FMT(ray_sym_vec_domain(gc) == ray_sym_vec_domain(wc),
+                                "stream column %lld case %zu: SYM vocabulary", (long long)c, i);
+        }
+        drop(got); drop(want);
     }
     PASS();
 }
@@ -294,12 +326,20 @@ static test_result_t test_select_stream_group(void) {
         /* STR keys from an `if` of literals, the "" one among them */
         "{from: (select {from: G pt: (if (like t \"Ab1*\") \"one\" (== s \"p\") \"pee\" (== s \"\") \"\" \"other\") u: u h: h}) by: [pt h] c: (count u) d: (count (distinct u)) desc: c asc: [pt h]}",
         "{from: (select {from: G pt: (if (== s2 \"\") \"none\" \"some\") k: k v: v}) by: pt c: (count v) av: (avg v) asc: pt}",
+        /* groups whose values are all null; BOOL and DATE aggregates; a take
+         * past the groups */
+        "{from: (select {from: G g: (% i 11) u: u}) by: g su: (sum u) mn: (min u) mx: (max u) av: (avg u) c: (count u) d: (count (distinct u)) asc: g}",
+        "{from: (select {from: G k: k b: (> h 0) d: d}) by: k mn: (min d) mx: (max d) sb: (sum b) ab: (avg b) mb: (max b) asc: k}",
+        "{from: (select {from: G k: (+ k 0) u: u}) by: k c: (count u) asc: k take: 100}",
+        /* an inner select that raises: run as written, its error */
+        "{from: (select {from: G k: (+ k 0) x: (+ s 1)}) by: k c: (count x) asc: k}",
         /* not taken: an outer where:, an aggregate of an expression */
         "{from: (select {from: G k: k u: u}) where: (> u 3) by: k c: (count u) asc: k}",
         "{from: (select {from: G k: k u: u}) by: k c: (sum (* u 2)) asc: k}",
     };
     static const bool streams[] = {
-        true, true, false, false, true, true, true, true, true, false, false, true, true, true, true, true, false, false,
+        true, true, false, false, true, true, true, true, true, false, false, true, true, true, true, true,
+        true, true, true, false, false, false,
     };
     _Static_assert(sizeof(queries) / sizeof(queries[0]) == sizeof(streams) / sizeof(streams[0]), "cases");
     test_result_t res = stream_cases(queries, streams, sizeof(queries) / sizeof(queries[0]));
@@ -312,9 +352,12 @@ static test_result_t test_select_stream_group(void) {
     static const char* const large[] = {
         "{from: (select {from: B m: (if (== (lower s) (lower s2)) 1 0) h: h u: u us: (upper s2) where: (and (!= s \"\") (!= s2 \"\"))}) by: [m h] c: (count u) users: (count (distinct u)) cs: (count (distinct us)) asc: [m h]}",
         "{from: (select {from: B pt: (if (like t \"Ab1*\") \"one\" (== s \"\") \"\" \"other\") u: u h: h v: v}) by: [pt h] c: (count u) d: (count (distinct u)) sv: (sum v) av: (avg v) desc: c asc: [pt h]}",
+        /* a key of each chunk's own vocabulary: run as written */
         "{from: (select {from: B ut: (upper t) d: d u: u}) by: [ut d] c: (count u) du: (count (distinct u)) mn: (min u) asc: [ut d]}",
+        /* their count distinct: the first chunk's vocabulary, the rest by string */
+        "{from: (select {from: B ut: (upper t) d: d u: u}) by: d c: (count u) n: (count (distinct ut)) asc: d}",
     };
-    static const bool large_streams[] = { true, true, true };
+    static const bool large_streams[] = { true, true, false, true };
     res = stream_cases(large, large_streams, sizeof(large) / sizeof(large[0]));
     if (res.status != TEST_PASS) return res;
     ray_stream_test_chunk_rows(2048);
@@ -332,10 +375,46 @@ static test_result_t test_select_stream_group(void) {
     };
     static const bool splayed_streams[] = { true, true, true };
     res = stream_cases(splayed, splayed_streams, sizeof(splayed) / sizeof(splayed[0]));
+    if (res.status != TEST_PASS) return res;
+    /* a file vocabulary of 70001 strings: a key in its own ids, and a
+     * count distinct of its upper (each chunk's own vocabulary) interns
+     * nothing in the runtime table */
+    r = ray_eval_str("(do (set j (til 140000))"
+                     " (set L (table [ls x] (list (as 'SYMBOL (map (fn [q] (format \"ls%\" (% (* q 7) 70001))) j)) (% j 3))))"
+                     " (.db.splayed.set \"/tmp/rf_test_stream_sel/l2/\" L {compress: true})"
+                     " (set LS (.db.splayed.get \"/tmp/rf_test_stream_sel/l2/\")) 0)");
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "large vocabulary fixture"); drop(r);
+    ray_stream_test_chunk_rows(16384);
+    static const char* const vocab[] = {
+        "{from: (select {from: LS ls: ls x: (+ x 0)}) by: [ls x] c: (count x) asc: [ls x] take: 4}",
+        "{from: (select {from: LS up: (upper ls) x: (+ x 0)}) by: x c: (count up) n: (count (distinct up)) asc: x}",
+        "{from: (select {from: LS up: (upper ls) k: (+ x 0)}) by: [up k] c: (count k) asc: [up k] take: 4}",
+    };
+    static const bool vocab_streams[] = { true, true, false };
+    res = stream_cases(vocab, vocab_streams, sizeof(vocab) / sizeof(vocab[0]));
     r = ray_eval_str("(.sys.exec \"rm -rf /tmp/rf_test_stream_sel\")");
     drop(r);
     if (res.status != TEST_PASS) return res;
 #endif
+    /* refused after some chunks: more groups than the sink keeps (the
+     * late group 9 of lk past a cap of 2), from the first chunk (5 of k
+     * past 3); the query runs as written */
+    ray_stream_test_chunk_rows(2048);
+    ray_stream_test_max_groups(2);
+    static const char* const refused[] = {
+        "{from: (select {from: G lk: (+ lk 0) u: u}) by: lk c: (count u) d: (count (distinct u)) asc: lk}",
+    };
+    static const bool refused_streams[] = { false };
+    res = stream_cases(refused, refused_streams, 1);
+    ray_stream_test_max_groups(3);
+    if (res.status == TEST_PASS) {
+        static const char* const refused2[] = {
+            "{from: (select {from: G k: (+ k 0) u: u}) by: k c: (count u) asc: k}",
+        };
+        res = stream_cases(refused2, refused_streams, 1);
+    }
+    ray_stream_test_max_groups(0);
+    if (res.status != TEST_PASS) return res;
     PASS();
 }
 

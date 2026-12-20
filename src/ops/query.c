@@ -42905,6 +42905,11 @@ static ray_t* select_sort_take_pushdown(ray_t* dict, int depth, bool* plain) {
 #define SG_MIN_CHUNK  (INT64_C(1) << 20)
 #define SG_MAX_CHUNK  (INT64_C(1) << 26)
 #define SG_BIG_DOMAIN (INT64_C(1) << 20)
+/* Groups after the first chunk past which the query runs as written: the
+ * sink numbers new groups on one thread, so many of them make it a serial
+ * group-by, and a key that many groups early is likely to pass
+ * SG_MAX_GROUPS later, after most of a pass. */
+#define SG_FIRST_GROUPS (INT64_C(1) << 16)
 
 /* A SYM source column of more strings than SG_BIG_DOMAIN. */
 static bool sg_big_sym_col(ray_t* tbl, int64_t id) {
@@ -43073,7 +43078,7 @@ static ray_t* sg_chunk(ray_t* src, const int64_t* cols, int nc, int64_t lo, int6
     ray_t* t = ray_table_new(nc);
     for (int i = 0; i < nc && t && !RAY_IS_ERR(t); i++) {
         ray_col_meta_t m;
-        if (!ray_table_col_meta(src, cols[i], &m)) { ray_release(t); return ray_error("domain", "stream: a column went away"); }
+        ray_table_col_meta(src, cols[i], &m);   /* a column admission found */
         ray_t* c = NULL;
         if (m.enc) {
             ray_col_src_t cs;
@@ -43243,6 +43248,9 @@ static ray_t* select_stream_group(ray_t* dict) {
         bool is_key = false;
         for (int j = 0; j < nk; j++) is_key |= key_expr[j] && key_in[j] == arg->i64;
         if (!is_key && !SG_INNER_HAS(arg->i64)) return NULL;
+        /* the integer mean's state counts rows in 32 bits (the grouping
+         * engine keeps such tables off it too) */
+        if (op == OP_AVG && nrows >= (int64_t)UINT32_MAX) return NULL;
         ops[i] = op;
         agg_in[i] = arg->i64;
     }
@@ -43298,10 +43306,25 @@ static ray_t* select_stream_group(ray_t* dict) {
     }
     chunk = (chunk + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS * RAY_MORSEL_ELEMS;
 
-    ray_stream_sink_t* sink = ray_stream_sink_open(nk, key_in, nout, ops, agg_in, SG_MAX_GROUPS, room / 2);
+    /* the sink within half the room: its count distincts' buffers share it,
+     * and its whole holding is checked after each chunk */
+    int ncd = 0;
+    for (int i = 0; i < nout; i++) ncd += ops[i] == RAY_STREAM_CD;
+    int64_t sink_room = room / 2;
+    int64_t max_groups = ray_stream_test_max_groups_get() > 0 ? ray_stream_test_max_groups_get() : SG_MAX_GROUPS;
+    ray_stream_sink_t* sink = ray_stream_sink_open(nk, key_in, nout, ops, agg_in, max_groups,
+                                                   sink_room / (ncd > 0 ? ncd : 1));
     if (!sink) return NULL;
+    /* a run that gives up leaves no trace of the errors it dropped: the
+     * thread's last error and the VM's trace and pending raise go back */
+    ray_error_state_t es;
+    ray_error_state_save(&es);
+    ray_t* trace0 = __VM ? __VM->trace : NULL;
+    ray_t* raise0 = __VM ? __VM->raise_val : NULL;
+    if (trace0) ray_retain(trace0);
+    if (raise0) ray_retain(raise0);
     ray_t* result = NULL;
-    bool decline = false;
+    bool decline = false, pushed = false;
     for (int64_t lo = 0; lo < nrows && !decline && !result; lo += chunk) {
         int64_t hi = lo + chunk < nrows ? lo + chunk : nrows;
         if (ray_interrupted()) { result = ray_error("cancel", "interrupted"); break; }
@@ -43328,7 +43351,6 @@ static ray_t* select_stream_group(ray_t* dict) {
             else { if (r) ray_error_free(r); decline = true; }
             break;
         }
-        if (r->type != RAY_TABLE) { ray_release(r); decline = true; break; }
         int64_t got = ray_table_nrows(r);
         if (got > 0) {
             ray_t* err = NULL;
@@ -43337,6 +43359,17 @@ static ray_t* select_stream_group(ray_t* dict) {
                 if (strcmp(ray_err_code(err), "cancel") == 0) result = err;
                 else { ray_error_free(err); decline = true; }
             } else if (rc == 0) decline = true;
+            else {
+                /* many groups from the first rows, or a sink heading past
+                 * its room (from a quarter of the rows on, at the rate so
+                 * far): run as written now rather than after the pass */
+                int64_t bytes = ray_stream_sink_bytes(sink);
+                if (!pushed && ray_stream_sink_groups(sink) > SG_FIRST_GROUPS) decline = true;
+                if (bytes > sink_room) decline = true;
+                if (hi >= nrows / 4 && (double)bytes * ((double)nrows / (double)hi) > (double)sink_room)
+                    decline = true;
+                pushed = true;
+            }
         }
         ray_release(r);
         ray_profile_tick("select: streamed chunk");
@@ -43371,6 +43404,21 @@ static ray_t* select_stream_group(ray_t* dict) {
         }
     }
     ray_stream_sink_free(sink);
+    if (decline) {
+        ray_error_state_restore(&es);
+        if (__VM && __VM->trace != trace0) {
+            if (__VM->trace) ray_release(__VM->trace);
+            __VM->trace = trace0;
+            trace0 = NULL;
+        }
+        if (__VM && __VM->raise_val != raise0) {
+            if (__VM->raise_val) ray_release(__VM->raise_val);
+            __VM->raise_val = raise0;
+            raise0 = NULL;
+        }
+    }
+    if (trace0) ray_release(trace0);
+    if (raise0) ray_release(raise0);
     if (result && !RAY_IS_ERR(result)) ray_stream_test_note_run();
     return decline ? NULL : result;
 }
