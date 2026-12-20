@@ -17117,14 +17117,11 @@ static ray_t* exec_group_v2_exprs_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         if (in->opcode == OP_SCAN) continue;
         if (in->opcode == OP_CONST && !group_const_input_spreads(g, in, nrows)) continue;
         if (grp_synth_name(tbl, "_e", a, names[a], sizeof(names[a])) < 0) { ok = false; break; }
-        /* the input of a sum or a mean that no other aggregate or key
-         * reads: a per-code value of constants within a byte as a U8, as
-         * the legacy path takes it (ray_str_code_narrow_set) */
+        /* the input of a sum or a mean: a per-code value of constants
+         * within a byte as a U8, as the legacy path takes it
+         * (ray_str_code_narrow_set) */
         uint16_t ak = ext->agg_ops[a];
-        bool solo = ak == OP_SUM || ak == OP_AVG;
-        for (uint32_t b = 0; b < na && solo; b++) solo = b == a || ext->agg_ins[b] != ext->agg_ins[a];
-        for (uint32_t k = 0; k < nkk && solo; k++) solo = ext->keys[k] != ext->agg_ins[a];
-        ray_str_code_narrow_set(solo ? in : NULL);
+        ray_str_code_narrow_set(ak == OP_SUM || ak == OP_AVG ? in : NULL);
         ok = grp_expr_materialize(g, tbl, in, nrows, false, &synth[a], &cerr);
         ray_str_code_narrow_set(NULL);
     }
