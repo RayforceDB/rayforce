@@ -241,6 +241,11 @@ ray_selector_t* ray_poll_still(ray_poll_t* poll, int64_t id, uint64_t serial)
     return sel && sel->serial == serial ? sel : NULL;
 }
 
+bool ray_poll_hangup_spared(const ray_selector_t* sel, bool fault)
+{
+    return sel && sel->rx_paused && !fault;
+}
+
 uint64_t ray_poll_next_serial(void)
 {
     static _Atomic uint64_t last;
@@ -441,6 +446,9 @@ int ray_poll_serve_rx(ray_poll_t* poll, int64_t id)
     const uint64_t serial = sel->serial;
     sel->rx_cut = false;
     for (int turn = 0;; turn++) {
+        /* Paused (a deferred reply is outstanding, ray_poll_rx_pause): its
+         * next frame waits in the socket until the owner resumes it. */
+        if (sel->rx_paused) return 0;
         if (turn >= RAY_POLL_RX_TURN) { sel->rx_cut = true; return 1; }
         if (sel->rx.buf && (sel->rx.recv_fn || sel->xport)) {
             while (sel->rx.buf->offset < sel->rx.buf->size) {
