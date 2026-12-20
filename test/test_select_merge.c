@@ -224,33 +224,34 @@ static void stream_teardown(void) {
 
 /* Each query streamed (streams[i]) or not, its answer the materialised
  * one: serialized bytes, each column's type and attributes, a SYM
- * column's vocabulary, or the same error and message; and the runtime
- * symbols the streamed run added at most the materialised run's, plus
- * those the reference adds first (`syms` true: the reference runs first). */
+ * column's vocabulary, or the same error and message; and, the reference
+ * having run first, next to no runtime symbols added by the streamed run. */
 static test_result_t stream_cases(const char* const* queries, const bool* streams, size_t n) {
     for (size_t i = 0; i < n; i++) {
         char source[4096], reference[8192];
         snprintf(source, sizeof(source), "(select %s)", queries[i]);
         materialized(source, reference);
-        uint32_t sym0 = ray_sym_count();
+        /* the reference first: what it interns is there before the
+         * streamed run, which then interns next to nothing */
         uint64_t runs0 = ray_stream_test_runs();
+        ray_t* want = ray_eval_str(reference);
+        char want_msg[512] = {0};
+        if (want && RAY_IS_ERR(want) && ray_error_msg()) snprintf(want_msg, sizeof(want_msg), "%s", ray_error_msg());
+        uint64_t runs1 = ray_stream_test_runs();
+        uint32_t sym0 = ray_sym_count();
         ray_t* got = ray_eval_str(source);
         char got_msg[512] = {0};
         if (got && RAY_IS_ERR(got) && ray_error_msg()) snprintf(got_msg, sizeof(got_msg), "%s", ray_error_msg());
-        uint64_t runs1 = ray_stream_test_runs();
         uint32_t sym1 = ray_sym_count();
-        ray_t* want = ray_eval_str(reference);
         uint64_t runs2 = ray_stream_test_runs();
-        TEST_ASSERT_FMT((runs1 - runs0 == 1) == streams[i], "stream admission case %zu: %s", i, queries[i]);
-        TEST_ASSERT_FMT(runs2 == runs1, "the reference runs as written, case %zu", i);
-        /* the streamed run interns no more than the run as written would */
+        TEST_ASSERT_FMT(runs1 == runs0, "the reference runs as written, case %zu", i);
+        TEST_ASSERT_FMT((runs2 - runs1 == 1) == streams[i], "stream admission case %zu: %s", i, queries[i]);
         TEST_ASSERT_FMT(sym1 - sym0 <= 64, "stream runtime symbols case %zu: +%u", i, (unsigned)(sym1 - sym0));
         TEST_ASSERT_FMT(got && want && RAY_IS_ERR(got) == RAY_IS_ERR(want), "stream error parity case %zu: %s", i,
                         got_msg);
         if (RAY_IS_ERR(got)) {
-            const char* wm = ray_error_msg();
-            TEST_ASSERT_FMT(!strcmp(ray_err_code(got), ray_err_code(want)) && !strcmp(got_msg, wm ? wm : ""),
-                            "stream error case %zu: %s / %s", i, got_msg, wm ? wm : "");
+            TEST_ASSERT_FMT(!strcmp(ray_err_code(got), ray_err_code(want)) && !strcmp(got_msg, want_msg),
+                            "stream error case %zu: %s / %s", i, got_msg, want_msg);
             drop(got); drop(want);
             continue;
         }
