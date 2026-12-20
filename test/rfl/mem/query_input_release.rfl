@@ -129,6 +129,9 @@
 (probe (fn [p] (count (window {from: (mk p) part: [instrument] asc: [rid] frame: 'running funcs: {s: (sum v)}}))) 5 60) -- true
 ;; a where: on the window input (from: is materialised before the window)
 (probe (fn [p] (count (window {from: (select {from: (mk p) where: (> rid 3)}) part: [instrument] asc: [rid] funcs: {n: (count v)}}))) 5 60) -- true
+;; a window refused for an output's name gives back its input too (#3045)
+(probe (fn [p] (try (window {from: (mk p) funcs: {v: (count v)}}) (fn [e] (at e 'code)))) 5 60) -- true
+(probe (fn [p] (try (window {from: (mk p) funcs: {n: (count v) n: (sum v)}}) (fn [e] (at e 'code)))) 5 60) -- true
 ;; the same guard sat under sort and limit: a sorted or limited select over
 ;; a table built for the call leaked it the same way
 (probe (fn [p] (count (select {from: (mk p) asc: rid}))) 5 60) -- true
