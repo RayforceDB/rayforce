@@ -3182,6 +3182,13 @@ Set a column to a constant for matching rows:
 (update {price: 0 from: 'tab where: (== volume 901)})
 ```
 
+If an update calls a closure that captured a native function supplied by
+an embedder, the native can read any column of the matching rows through
+`ray_env_get`. A column takes precedence over a global of the same name,
+even after the global that held the native is rebound. When only some rows
+match, this can require gathering every column, including strings and lists,
+even if the native only uses its argument.
+
 An aggregate in an update with `where:` is computed over the rows the
 `where:` keeps, as in a `select` with the same `where:`, whether it stands
 alone, inside a larger expression or inside a helper. Running functions
