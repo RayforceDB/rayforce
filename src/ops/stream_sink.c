@@ -36,6 +36,7 @@
 #include <stdatomic.h>
 #include <string.h>
 #include "rayforce.h"
+#include "core/block.h"
 #include "core/pool.h"
 #include "mem/heap.h"
 #include "ops/internal.h"
@@ -50,30 +51,40 @@
 #include "vec/str.h"
 
 #define SS_TASK_ROWS   65536            /* rows a task of a push (a multiple of RAY_MORSEL_ELEMS) */
-#define SS_SMALL_DOM   65536            /* SYM domains read through their runtime lookup */
+#define SS_EXTRA       (INT64_C(1) << 40) /* first sink-local id of a count distinct's strings */
 #define SS_LMAP_MIN    64               /* first slots of a task's map */
 
 static int64_t g_ss_chunk_rows;         /* ray_stream_test_chunk_rows */
+static int64_t g_ss_max_groups;         /* ray_stream_test_max_groups */
 static _Atomic(uint64_t) g_ss_runs;
 
 void ray_stream_test_chunk_rows(int64_t rows) { g_ss_chunk_rows = rows > 0 ? rows : 0; }
 int64_t ray_stream_test_chunk_rows_get(void) { return g_ss_chunk_rows; }
+void ray_stream_test_max_groups(int64_t groups) { g_ss_max_groups = groups > 0 ? groups : 0; }
+int64_t ray_stream_test_max_groups_get(void) { return g_ss_max_groups; }
 uint64_t ray_stream_test_runs(void) { return atomic_load_explicit(&g_ss_runs, memory_order_relaxed); }
 void ray_stream_test_note_run(void) { atomic_fetch_add_explicit(&g_ss_runs, 1, memory_order_relaxed); }
 
-/* The id space of a SYM column across pushes: the runtime table (dom NULL),
- * which a small domain reaches through its lookup, or one large domain's
- * own ids. */
+/* Strings a count distinct met that its first push's vocabulary lacks,
+ * numbered from SS_EXTRA: the sink's own, so no string is interned into a
+ * vocabulary that outlives the query. */
 typedef struct {
-    bool              set;
-    ray_sym_domain_t* dom;   /* retained */
-} ss_space_t;
+    char*     bytes;
+    size_t    blen, bcap;
+    int64_t*  off;          /* [cap] */
+    uint32_t* len;          /* [cap] */
+    uint64_t* hash;         /* [cap] */
+    int64_t   n, cap;
+    uint32_t* slot;         /* [mcap] id + 1 */
+    uint64_t  mcap;
+} ss_dict_t;
 
 typedef struct {
-    int64_t    name;
-    int8_t     type;          /* 0 before the first push */
-    ss_space_t sp;
-    ray_t*     strs;          /* STR: each group's string, in group order */
+    int64_t           name;
+    int8_t            type;   /* 0 before the first push */
+    uint8_t           width;  /* SYM: the widest a push gave */
+    ray_sym_domain_t* dom;    /* SYM: the vocabulary of every push, retained */
+    ray_t*            strs;   /* STR: each group's string, in group order */
 } ss_key_t;
 
 typedef struct {
@@ -83,7 +94,8 @@ typedef struct {
     const agg_vtable_t* vt;    /* the streaming aggregates */
     char*               st;    /* [cap_g * vt->state_size] */
     ray_cd_stream_t*    cd;    /* count distinct */
-    ss_space_t          sp;
+    ray_sym_domain_t*   dom;   /* count distinct of SYM: its first push's vocabulary, retained */
+    ss_dict_t           extra; /* and the strings that vocabulary lacks */
 } ss_agg_t;
 
 struct ray_stream_sink_s {
@@ -111,13 +123,12 @@ static inline uint64_t ss_hash(const int64_t* k, int nk) {
 }
 
 /* A column's cells as the sink keys them: integers widened with their
- * sign (BOOL/U8 and SYM ids without), a SYM id through its lookup, a
- * string by the hash of its bytes (its equality by the bytes). */
+ * sign (BOOL/U8 and SYM ids without), a string by the hash of its bytes
+ * (its equality by the bytes). */
 typedef struct {
     const void*    data;
     int8_t         type;
     uint8_t        attrs;
-    const int64_t* lut;
     const char*    pool;      /* STR */
 } ss_col_t;
 
@@ -126,8 +137,7 @@ static inline int64_t ss_cell(const ss_col_t* c, int64_t r) {
         const ray_str_t* e = (const ray_str_t*)c->data + r;
         return (int64_t)ray_hash_bytes(ray_str_t_ptr(e, c->pool), e->len);
     }
-    int64_t v = read_col_i64(c->data, r, c->type, c->attrs);
-    return c->lut ? c->lut[v] : v;
+    return read_col_i64(c->data, r, c->type, c->attrs);
 }
 
 /* The string pool of a STR vector (its owner's, for a slice). */
@@ -146,25 +156,108 @@ static bool ss_key_type_ok(int8_t t) {
     }
 }
 
-/* The id space of the SYM column `col` against the space the earlier pushes
- * fixed: *lut the lookup to the runtime table (NULL when the ids are read as
- * they are).  False when the column's ids are of another space. */
-static bool ss_sym_space(ss_space_t* sp, ray_t* col, const int64_t** lut) {
-    ray_sym_domain_t* d = ray_sym_vec_domain(col);
-    ray_sym_domain_t* rt = ray_sym_runtime_domain();
-    *lut = NULL;
-    if (!sp->set) {
-        sp->set = true;
-        if (d != rt && ray_sym_domain_count(d) > SS_SMALL_DOM) {
-            ray_sym_domain_retain(d);
-            sp->dom = d;
+/* The id of the string p[0, l) in d, added when new; -1 when memory ran out. */
+static int64_t ss_dict_id(ss_dict_t* d, const char* p, size_t l) {
+    uint64_t h = ray_hash_bytes(p, l);
+    if (d->mcap) {
+        for (uint64_t i = h & (d->mcap - 1);; i = (i + 1) & (d->mcap - 1)) {
+            uint32_t t = d->slot[i];
+            if (!t) break;
+            int64_t q = (int64_t)t - 1;
+            if (d->hash[q] == h && d->len[q] == l && !memcmp(d->bytes + d->off[q], p, l)) return q;
         }
     }
-    if (sp->dom) return d == sp->dom;
-    if (d == rt) return true;
-    if (ray_sym_domain_count(d) > SS_SMALL_DOM) return false;
-    *lut = ray_sym_domain_runtime_lut(d);
-    return *lut != NULL;
+    if ((d->n + 1) * 2 > (int64_t)d->mcap) {
+        uint64_t nc = d->mcap ? d->mcap * 2 : 64;
+        uint32_t* ns = (uint32_t*)ray_calloc_raw(nc * sizeof(uint32_t));
+        if (!ns) return -1;
+        for (int64_t q = 0; q < d->n; q++) {
+            uint64_t j = d->hash[q] & (nc - 1);
+            while (ns[j]) j = (j + 1) & (nc - 1);
+            ns[j] = (uint32_t)(q + 1);
+        }
+        ray_free_raw(d->slot);
+        d->slot = ns;
+        d->mcap = nc;
+    }
+    if (d->n == d->cap) {
+        int64_t nc = d->cap ? d->cap * 2 : 64;
+        int64_t* off = (int64_t*)ray_alloc_raw((size_t)nc * sizeof(int64_t));
+        uint32_t* len = (uint32_t*)ray_alloc_raw((size_t)nc * sizeof(uint32_t));
+        uint64_t* hash = (uint64_t*)ray_alloc_raw((size_t)nc * sizeof(uint64_t));
+        if (!off || !len || !hash) { ray_free_raw(off); ray_free_raw(len); ray_free_raw(hash); return -1; }
+        if (d->n) {
+            memcpy(off, d->off, (size_t)d->n * sizeof(int64_t));
+            memcpy(len, d->len, (size_t)d->n * sizeof(uint32_t));
+            memcpy(hash, d->hash, (size_t)d->n * sizeof(uint64_t));
+        }
+        ray_free_raw(d->off); ray_free_raw(d->len); ray_free_raw(d->hash);
+        d->off = off; d->len = len; d->hash = hash; d->cap = nc;
+    }
+    if (d->blen + l > d->bcap) {
+        size_t nb = d->bcap ? d->bcap * 2 : 4096;
+        while (nb < d->blen + l) nb *= 2;
+        char* bytes = (char*)ray_alloc_raw(nb);
+        if (!bytes) return -1;
+        if (d->blen) memcpy(bytes, d->bytes, d->blen);
+        ray_free_raw(d->bytes);
+        d->bytes = bytes; d->bcap = nb;
+    }
+    memcpy(d->bytes + d->blen, p, l);
+    int64_t q = d->n++;
+    d->off[q] = (int64_t)d->blen; d->len[q] = (uint32_t)l; d->hash[q] = h;
+    d->blen += l;
+    uint64_t j = h & (d->mcap - 1);
+    while (d->slot[j]) j = (j + 1) & (d->mcap - 1);
+    d->slot[j] = (uint32_t)(q + 1);
+    return q;
+}
+
+static void ss_dict_free(ss_dict_t* d) {
+    ray_free_raw(d->bytes); ray_free_raw(d->off); ray_free_raw(d->len);
+    ray_free_raw(d->hash); ray_free_raw(d->slot);
+}
+
+/* The values of a count distinct of a SYM column whose vocabulary is not
+ * the first push's: each id read as the first push's id of its string,
+ * else as the sink's own (SS_EXTRA + its dict id), the null as the null.
+ * An owned I64 vector; NULL with *rc 0 for a vocabulary far larger than
+ * the rows (its id table would outweigh them), -1 when memory ran out. */
+static ray_t* ss_cd_translate(ss_agg_t* a, ray_t* col, int* rc) {
+    ray_sym_domain_t* d = ray_sym_vec_domain(col);
+    int64_t n = col->len, cnt = ray_sym_domain_count(d);
+    *rc = 0;
+    if (cnt > 4 * n + 1024) return NULL;
+    *rc = -1;
+    int64_t* xl = (int64_t*)ray_alloc_raw((size_t)(cnt > 0 ? cnt : 1) * sizeof(int64_t));
+    ray_t* out = xl ? ray_vec_new(RAY_I64, n) : NULL;
+    if (!out || RAY_IS_ERR(out)) { if (out) ray_error_free(out); ray_free_raw(xl); return NULL; }
+    out->len = n;
+    for (int64_t q = 0; q < cnt; q++) xl[q] = INT64_MIN;
+    int64_t* o = (int64_t*)ray_data(out);
+    const void* src = ray_data(col);
+    for (int64_t r = 0; r < n; r++) {
+        int64_t id = read_col_i64(src, r, RAY_SYM, col->attrs);
+        if (xl[id] == INT64_MIN) {
+            if (id == 0) xl[id] = 0;
+            else {
+                ray_t* str = ray_sym_domain_str(d, id);
+                const char* p = ray_str_ptr(str);
+                size_t l = ray_str_len(str);
+                int64_t pos = ray_sym_domain_find(a->dom, p, l);
+                if (pos < 0) {
+                    int64_t k = ss_dict_id(&a->extra, p, l);
+                    if (k < 0) { ray_release(out); ray_free_raw(xl); return NULL; }
+                    pos = SS_EXTRA + k;
+                }
+                xl[id] = pos;
+            }
+        }
+        o[r] = xl[id];
+    }
+    ray_free_raw(xl);
+    *rc = 1;
+    return out;
 }
 
 ray_stream_sink_t* ray_stream_sink_open(int nk, const int64_t* key_names, int na, const uint16_t* ops,
@@ -187,12 +280,13 @@ ray_stream_sink_t* ray_stream_sink_open(int nk, const int64_t* key_names, int na
 void ray_stream_sink_free(ray_stream_sink_t* s) {
     if (!s) return;
     for (int j = 0; j < s->nk; j++) {
-        if (s->keys[j].sp.dom) ray_sym_domain_release(s->keys[j].sp.dom);
+        if (s->keys[j].dom) ray_sym_domain_release(s->keys[j].dom);
         if (s->keys[j].strs) ray_release(s->keys[j].strs);
     }
     for (int i = 0; i < s->na; i++) {
         ss_agg_t* a = &s->aggs[i];
-        if (a->sp.dom) ray_sym_domain_release(a->sp.dom);
+        if (a->dom) ray_sym_domain_release(a->dom);
+        ss_dict_free(&a->extra);
         ray_free_raw(a->st);
         ray_cd_stream_close(a->cd);
     }
@@ -203,6 +297,18 @@ void ray_stream_sink_free(ray_stream_sink_t* s) {
 }
 
 int64_t ray_stream_sink_groups(const ray_stream_sink_t* s) { return s ? s->G : 0; }
+
+int64_t ray_stream_sink_bytes(const ray_stream_sink_t* s) {
+    int64_t b = (int64_t)s->mcap * 4 + s->cap_g * (8 * s->nk + 8);
+    for (int j = 0; j < s->nk; j++) if (s->keys[j].strs) b += (int64_t)ray_block_size(s->keys[j].strs);
+    for (int i = 0; i < s->na; i++) {
+        const ss_agg_t* a = &s->aggs[i];
+        if (a->vt) b += s->cap_g * a->vt->state_size;
+        if (a->cd) b += ray_cd_stream_bytes(a->cd);
+        b += (int64_t)a->extra.bcap + a->extra.cap * 20 + (int64_t)a->extra.mcap * 4;
+    }
+    return b;
+}
 
 /* Room for `want` groups: key cells, hashes and every aggregate's states
  * (the new ones initialised). */
@@ -414,43 +520,46 @@ static void ss_remap_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
 
 /* ---- the aggregates' update ---- */
 
+/* Each task's states are over its own local groups (at most a task's
+ * rows of them), updated by the rows' local ids before the sink numbers
+ * the groups, and merged into the sink's states after: no slab grows with
+ * the sink's groups. */
 typedef struct {
     ray_stream_sink_t* s;
-    int64_t            n, ntask, G;
-    const uint32_t*    gid;
+    int64_t            n;
+    const uint32_t*    gid;      /* local ids */
+    const int64_t*     nloc;
     const void*        vals[RAY_STREAM_MAX_AGGS];
     uint8_t            esz[RAY_STREAM_MAX_AGGS];
     bool               nulls[RAY_STREAM_MAX_AGGS];
-    char*              ws[RAY_STREAM_MAX_AGGS];   /* [W * G * state] */
+    char**             slab[RAY_STREAM_MAX_AGGS];   /* [ntask] */
+    _Atomic(bool)      oom;
 } ss_upd_ctx_t;
 
 static void ss_update_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
     ss_upd_ctx_t* c = (ss_upd_ctx_t*)raw;
     for (int64_t t = start; t < end; t++) {
         int64_t r0 = t * SS_TASK_ROWS;
         int64_t r1 = r0 + SS_TASK_ROWS < c->n ? r0 + SS_TASK_ROWS : c->n;
+        int64_t nl = c->nloc[t];
         for (int i = 0; i < c->s->na; i++) {
             const agg_vtable_t* vt = c->s->aggs[i].vt;
             if (!vt) continue;
             size_t sz = vt->state_size;
+            char* st = (char*)ray_alloc_raw((size_t)nl * sz);
+            if (!st) { atomic_store_explicit(&c->oom, true, memory_order_relaxed); return; }
+            for (int64_t l = 0; l < nl; l++) vt->init(st + (size_t)l * sz);
+            c->slab[i][t] = st;
             const char* v = c->vals[i] ? (const char*)c->vals[i] + (size_t)r0 * c->esz[i] : NULL;
             ray_valid_t valid = { .base = v, .type = c->s->aggs[i].type, .has_nulls = c->nulls[i] };
-            vt->update_batch(c->ws[i] + (size_t)wid * (size_t)c->G * sz, sz, c->gid + r0, v, &valid,
-                             r1 - r0, NULL);
+            vt->update_batch(st, sz, c->gid + r0, v, &valid, r1 - r0, NULL);
         }
     }
 }
 
-/* The column `name` of a pushed table, a flat vector, or NULL. */
-static ray_t* ss_col(ray_t* tbl, int64_t name) {
-    ray_t* col = ray_table_col(tbl, name);
-    if (!col || RAY_IS_ERR(col) || !ray_is_vec(col) || col->type <= 0 || RAY_IS_PARTED(col->type)) return NULL;
-    return col;
-}
-
 int ray_stream_sink_push(ray_stream_sink_t* s, ray_t* tbl, ray_t** err) {
     *err = NULL;
-    if (!tbl || tbl->type != RAY_TABLE) return 0;
     int64_t n = ray_table_nrows(tbl);
     const int nk = s->nk, na = s->na;
     ss_gid_ctx_t c;
@@ -458,13 +567,22 @@ int ray_stream_sink_push(ray_stream_sink_t* s, ray_t* tbl, ray_t** err) {
     c.nk = nk;
     for (int j = 0; j < nk; j++) {
         ss_key_t* key = &s->keys[j];
-        ray_t* col = ss_col(tbl, key->name);
-        if (!col || col->len != n || !(ss_key_type_ok(col->type) || col->type == RAY_STR)) return 0;
+        ray_t* col = ray_table_col(tbl, key->name);   /* an inner output: a plain column */
+        if (!(ss_key_type_ok(col->type) || col->type == RAY_STR)) return 0;
         if (key->type && key->type != col->type) return 0;
         key->type = col->type;
         c.kc[j] = (ss_col_t){ .data = n > 0 ? ray_data(col) : NULL, .type = col->type, .attrs = col->attrs };
         if (col->type == RAY_STR) { c.kc[j].pool = ss_str_pool(col); c.has_str = true; }
-        if (col->type == RAY_SYM && !ss_sym_space(&key->sp, col, &c.kc[j].lut)) return 0;
+        if (col->type == RAY_SYM) {
+            /* the key's ids as they are: one vocabulary over every push,
+             * its column as the materialised select's (its width the
+             * widest a push gave) */
+            ray_sym_domain_t* d = ray_sym_vec_domain(col);
+            uint8_t w = col->attrs & RAY_SYM_W_MASK;
+            if (!key->dom) { ray_sym_domain_retain(d); key->dom = d; key->width = w; }
+            else if (key->dom != d) return 0;
+            if (w > key->width) key->width = w;
+        }
     }
     ray_t* cdv[RAY_STREAM_MAX_AGGS] = {0};   /* each count distinct's values, owned when translated */
     bool cdown[RAY_STREAM_MAX_AGGS] = {0};
@@ -478,14 +596,13 @@ int ray_stream_sink_push(ray_stream_sink_t* s, ray_t* tbl, ray_t** err) {
     bool par = false;
     for (int i = 0; i < na; i++) {
         ss_agg_t* a = &s->aggs[i];
-        ray_t* col = ss_col(tbl, a->name);
-        if (!col || col->len != n) goto out;
+        ray_t* col = ray_table_col(tbl, a->name);   /* an inner output: a plain column */
         if (a->type && a->type != col->type) goto out;
         if (!a->type) {
             if (a->op == RAY_STREAM_CD) {
                 if (!ss_key_type_ok(col->type)) goto out;
                 a->cd = ray_cd_stream_open(col->type, s->budget);
-                if (!a->cd) goto out;
+                if (!a->cd) { *err = ray_error("oom", NULL); rc = -1; goto out; }
             } else {
                 /* floats: the merge order would change the sums; min/max
                  * would pick between the zeros by order */
@@ -506,15 +623,17 @@ int ray_stream_sink_push(ray_stream_sink_t* s, ray_t* tbl, ray_t** err) {
             any_cd = true;
             cdv[i] = col;
             if (col->type == RAY_SYM) {
-                const int64_t* lut = NULL;
-                if (!ss_sym_space(&a->sp, col, &lut)) goto out;
-                if (lut && n > 0) {
-                    ray_t* tv = ray_vec_new(RAY_I64, n);
-                    if (!tv || RAY_IS_ERR(tv)) { *err = tv ? tv : ray_error("oom", NULL); rc = -1; goto out; }
-                    tv->len = n;
-                    int64_t* d = (int64_t*)ray_data(tv);
-                    const void* src = ray_data(col);
-                    for (int64_t r = 0; r < n; r++) d[r] = lut[read_col_i64(src, r, RAY_SYM, col->attrs)];
+                /* ids of the first push's vocabulary; another push's ids
+                 * read as the ids of their strings in it */
+                ray_sym_domain_t* d = ray_sym_vec_domain(col);
+                if (!a->dom) { ray_sym_domain_retain(d); a->dom = d; }
+                else if (a->dom != d && n > 0) {
+                    int trc;
+                    ray_t* tv = ss_cd_translate(a, col, &trc);
+                    if (!tv) {
+                        if (trc < 0) { *err = ray_error("oom", NULL); rc = -1; }
+                        goto out;
+                    }
                     cdv[i] = tv;
                     cdown[i] = true;
                 }
@@ -551,6 +670,20 @@ int ray_stream_sink_push(ray_stream_sink_t* s, ray_t* tbl, ray_t** err) {
     else ss_local_fn(&c, 0, 0, c.ntask);
     if (atomic_load_explicit(&c.oom, memory_order_relaxed)) { *err = ray_error("oom", NULL); rc = -1; goto done; }
     if (ray_interrupted() || (pool && pool_cancelled(pool))) { *err = ray_error("cancel", "interrupted"); rc = -1; goto done; }
+    if (any_vt) {
+        u.n = n;
+        u.gid = c.gid;
+        u.nloc = c.nloc;
+        for (int i = 0; i < na; i++)
+            if (s->aggs[i].vt) {
+                u.slab[i] = (char**)ray_calloc_raw((size_t)c.ntask * sizeof(char*));
+                if (!u.slab[i]) { *err = ray_error("oom", NULL); rc = -1; goto done; }
+            }
+        if (par) ray_pool_dispatch_n(pool, ss_update_fn, &u, (uint32_t)c.ntask);
+        else ss_update_fn(&u, 0, 0, c.ntask);
+        if (atomic_load_explicit(&u.oom, memory_order_relaxed)) { *err = ray_error("oom", NULL); rc = -1; goto done; }
+        if (ray_interrupted() || (pool && pool_cancelled(pool))) { *err = ray_error("cancel", "interrupted"); rc = -1; goto done; }
+    }
     /* the tasks' tuples, in the order of their first rows, into the map */
     {
         int64_t k[RAY_STREAM_MAX_KEYS];
@@ -567,36 +700,21 @@ int ray_stream_sink_push(ray_stream_sink_t* s, ray_t* tbl, ray_t** err) {
             }
         }
     }
-    if (par) ray_pool_dispatch_n(pool, ss_remap_fn, &c, (uint32_t)c.ntask);
-    else ss_remap_fn(&c, 0, 0, c.ntask);
-    if (ray_interrupted() || (pool && pool_cancelled(pool))) { *err = ray_error("cancel", "interrupted"); rc = -1; goto done; }
-
-    if (any_vt) {
-        u.n = n;
-        u.ntask = c.ntask;
-        u.G = s->G;
-        u.gid = c.gid;
-        for (int i = 0; i < na; i++) {
-            const agg_vtable_t* vt = s->aggs[i].vt;
-            if (!vt) continue;
-            size_t sz = vt->state_size;
-            size_t cnt = (size_t)W * (size_t)s->G;
-            u.ws[i] = (char*)ray_alloc_raw(cnt * sz);
-            if (!u.ws[i]) { *err = ray_error("oom", NULL); rc = -1; goto done; }
-            for (size_t q = 0; q < cnt; q++) vt->init(u.ws[i] + q * sz);
+    /* each task's states into its groups' */
+    for (int i = 0; any_vt && i < na; i++) {
+        ss_agg_t* a = &s->aggs[i];
+        if (!a->vt) continue;
+        size_t sz = a->vt->state_size;
+        for (int64_t t = 0; t < c.ntask; t++) {
+            const int32_t* fr = c.first + t * SS_TASK_ROWS;
+            const char* st = u.slab[i][t];
+            for (int64_t l = 0; l < c.nloc[t]; l++) a->vt->merge(a->st + (size_t)fr[l] * sz, st + (size_t)l * sz, NULL);
         }
-        if (par) ray_pool_dispatch_n(pool, ss_update_fn, &u, (uint32_t)c.ntask);
-        else ss_update_fn(&u, 0, 0, c.ntask);
+    }
+    if (any_cd) {
+        if (par) ray_pool_dispatch_n(pool, ss_remap_fn, &c, (uint32_t)c.ntask);
+        else ss_remap_fn(&c, 0, 0, c.ntask);
         if (ray_interrupted() || (pool && pool_cancelled(pool))) { *err = ray_error("cancel", "interrupted"); rc = -1; goto done; }
-        for (int i = 0; i < na; i++) {
-            ss_agg_t* a = &s->aggs[i];
-            if (!a->vt) continue;
-            size_t sz = a->vt->state_size;
-            for (uint32_t w = 0; w < W; w++) {
-                const char* ws = u.ws[i] + (size_t)w * (size_t)s->G * sz;
-                for (int64_t g = 0; g < s->G; g++) a->vt->merge(a->st + (size_t)g * sz, ws + (size_t)g * sz, NULL);
-            }
-        }
     }
     for (int i = 0; i < na; i++) {
         ss_agg_t* a = &s->aggs[i];
@@ -606,7 +724,11 @@ int ray_stream_sink_push(ray_stream_sink_t* s, ray_t* tbl, ray_t** err) {
     }
     rc = 1;
 done:
-    for (int i = 0; i < na; i++) ray_free_raw(u.ws[i]);
+    for (int i = 0; i < na; i++) {
+        if (!u.slab[i]) continue;
+        for (int64_t t = 0; t < c.ntask; t++) ray_free_raw(u.slab[i][t]);
+        ray_free_raw(u.slab[i]);
+    }
     if (c.maps) for (uint32_t w = 0; w < W; w++) { ray_free_raw(c.maps[w].lh); ray_free_raw(c.maps[w].tag); }
     ray_free_raw(c.maps);
     ray_free_raw(c.nloc);
@@ -626,20 +748,18 @@ static ray_t* ss_key_col(ray_stream_sink_t* s, int j) {
     ray_t* v;
     if (key->type == RAY_STR) {
         v = key->strs;   /* the sink's, handed over */
-        if (!v) return ray_error("type", "stream: no strings");
         key->strs = NULL;
         for (int64_t g = 0; g < G; g++)
             if (((const ray_str_t*)ray_data(v))[g].len == 0) ray_vec_set_null(v, g, true);
         return v;
     }
     if (key->type == RAY_SYM) {
-        uint8_t w = key->sp.dom ? ray_sym_dict_width(ray_sym_domain_count(key->sp.dom)) : RAY_SYM_W64;
-        v = ray_sym_vec_new(w, G);
+        v = ray_sym_vec_new(key->width, G);
         if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
-        if (key->sp.dom && v->sym_domain != key->sp.dom) {
-            ray_sym_domain_retain(key->sp.dom);
+        if (v->sym_domain != key->dom) {
+            ray_sym_domain_retain(key->dom);
             ray_sym_domain_release(v->sym_domain);
-            v->sym_domain = key->sp.dom;
+            v->sym_domain = key->dom;
         }
     } else {
         v = ray_vec_new(key->type, G);
@@ -687,7 +807,7 @@ ray_t* ray_stream_sink_finish(ray_stream_sink_t* s, const int64_t* out_names) {
         ss_agg_t* a = &s->aggs[i];
         ray_t* v;
         if (a->op == RAY_STREAM_CD) {
-            v = a->cd ? ray_cd_stream_finish(a->cd, G) : ray_error("type", "count distinct: no values");
+            v = ray_cd_stream_finish(a->cd, G);
         } else {
             v = ray_vec_new(a->vt->out_type, G);
             if (v && !RAY_IS_ERR(v)) {

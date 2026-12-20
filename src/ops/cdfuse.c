@@ -2190,7 +2190,6 @@ struct ray_cd_stream_s {
 };
 
 ray_cd_stream_t* ray_cd_stream_open(int8_t val_type, int64_t budget) {
-    if (!cdb_type_ok(val_type, true) || val_type == RAY_F64) return NULL;
     ray_cd_stream_t* s = (ray_cd_stream_t*)ray_calloc_raw(sizeof(ray_cd_stream_t));
     if (!s) return NULL;
     cdb_ctx_t* c = &s->c;
@@ -2252,13 +2251,11 @@ int64_t ray_cd_stream_bytes(const ray_cd_stream_t* s) {
 
 ray_t* ray_cd_stream_push(ray_cd_stream_t* s, const int64_t* row_gid, int64_t n_groups, ray_t* val_col) {
     cdb_ctx_t* c = &s->c;
-    if (!val_col || RAY_IS_ERR(val_col) || !ray_is_vec(val_col)) return ray_error("type", "count distinct: a piece without its values");
     int64_t nrows = val_col->len;
-    if (nrows == 0 || n_groups == 0) return NULL;
-    if (n_groups >= (int64_t)UINT32_MAX - 1) return ray_error("limit", "count distinct: too many groups");
+    if (nrows == 0) return NULL;
+    /* a flat vector of a type the open took: served, or out of memory */
     ray_t* oerr = NULL;
-    int rc = cdb_col_open(&c->val, val_col, NULL, true, &oerr);
-    if (rc <= 0) return oerr ? oerr : ray_error("type", "count distinct: a value type the kernel does not read");
+    if (cdb_col_open(&c->val, val_col, NULL, true, &oerr) <= 0) return oerr;
     ray_pool_t* pool = s->pool;
     bool par = ray_pool_par_dispatch_ok(pool, nrows, 2 * CDB_TASK_ROWS);
     uint32_t* plist = (uint32_t*)c->plist;
@@ -2329,7 +2326,6 @@ ray_t* ray_cd_stream_finish(ray_cd_stream_t* s, int64_t n_groups) {
     if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
     out->len = n_groups;
     int64_t* odata = (int64_t*)ray_data(out);
-    if (n_groups == 0) return out;
     memset(odata, 0, (size_t)n_groups * sizeof(int64_t));
     ray_pool_t* pool = s->pool;
     bool par = ray_pool_par_dispatch_ok(pool, (int64_t)c->P, 2);

@@ -125,14 +125,14 @@ bool ray_cd_bounded_preferred(ray_t* tbl, ray_t* key, ray_t* val, ray_t* sel,
 
 /* Resumable grouped count-distinct (the bounded kernel's sets kept across
  * calls): for rows that arrive a piece at a time.  open: for values of
- * val_type (the kernel's key types; not F64), its record buffers sized
- * within a quarter of `budget` bytes; NULL for a type it does not read or
- * when memory ran out.  push: the piece's rows, row i in group row_gid[i]
- * (of n_groups so far; a negative id skips the row), values val_col (a
- * flat vector of the open's type family; the same value must read as the
- * same cell in every piece); NULL or an owned error.  finish: an I64
- * vector of the distinct values of each of n_groups groups, or an error.
- * bytes: what the sets hold now.  close frees all. */
+ * val_type (one of the kernel's key types: BOOL U8 I16 I32 I64 DATE TIME
+ * TIMESTAMP SYM), its record buffers sized within a quarter of `budget`
+ * bytes; NULL when memory ran out.  push: the piece's rows, row i in group
+ * row_gid[i] (of n_groups so far, at least one; a negative id skips the
+ * row), values val_col (a flat vector of the open's type family; the same
+ * value must read as the same cell in every piece); NULL or an owned error.
+ * finish: an I64 vector of the distinct values of each of n_groups (> 0)
+ * groups, or an error.  bytes: what the sets hold now.  close frees all. */
 typedef struct ray_cd_stream_s ray_cd_stream_t;
 ray_cd_stream_t* ray_cd_stream_open(int8_t val_type, int64_t budget);
 ray_t*  ray_cd_stream_push(ray_cd_stream_t* s, const int64_t* row_gid, int64_t n_groups, ray_t* val_col);

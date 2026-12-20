@@ -33,8 +33,10 @@
  * (agg_vtable_t), count distinct through the resumable bounded kernel
  * (ray_cd_stream_*).  Groups are numbered in the order their first row
  * arrives.  The pushed tables' columns must keep their types from push to
- * push; a SYM column its id space (one domain, or ids that translate to
- * the runtime table through a small domain's lookup). */
+ * push; a SYM key its vocabulary.  A count distinct of SYM reads the ids
+ * of another push's vocabulary as those of the same strings in the first
+ * push's, strings it lacks numbered by the sink itself: nothing is
+ * interned into a vocabulary that outlives the query. */
 
 #define RAY_STREAM_MAX_KEYS 8
 #define RAY_STREAM_MAX_AGGS 32
@@ -46,7 +48,8 @@ typedef struct ray_stream_sink_s ray_stream_sink_t;
 
 /* Keys key_names[0, nk) and aggregates ops[i] of the columns in_names[i];
  * at most max_groups groups (a push past them declines); `budget`: the
- * bytes the sink may plan its buffers for.  NULL when memory ran out. */
+ * bytes each count distinct may plan its buffers for.  NULL when memory
+ * ran out. */
 ray_stream_sink_t* ray_stream_sink_open(int nk, const int64_t* key_names, int na, const uint16_t* ops,
                                         const int64_t* in_names, int64_t max_groups, int64_t budget);
 /* Add the rows of `tbl`.  1 when added; 0 when the sink cannot take them
@@ -54,8 +57,9 @@ ray_stream_sink_t* ray_stream_sink_open(int nk, const int64_t* key_names, int na
  * aggregate does not read, too many groups): the caller drops the sink
  * and answers another way; -1 with *err an owned error (oom, cancel). */
 int ray_stream_sink_push(ray_stream_sink_t* s, ray_t* tbl, ray_t** err);
-/* Groups so far. */
+/* Groups so far; bytes the sink holds (map, states, count distinct sets). */
 int64_t ray_stream_sink_groups(const ray_stream_sink_t* s);
+int64_t ray_stream_sink_bytes(const ray_stream_sink_t* s);
 /* The groups as a table: the key columns named out_names[0, nk), then one
  * column for each aggregate named out_names[nk + i], a row a group in the
  * order the groups were first seen.  An owned table or error. */
@@ -68,6 +72,10 @@ void ray_stream_sink_free(ray_stream_sink_t* s);
  * a morsel). */
 void ray_stream_test_chunk_rows(int64_t rows);
 int64_t ray_stream_test_chunk_rows_get(void);
+/* Test hook: the most groups a streamed select keeps before it runs as
+ * written (0: the default). */
+void ray_stream_test_max_groups(int64_t groups);
+int64_t ray_stream_test_max_groups_get(void);
 /* Test hook: the selects that streamed so far (counted at success). */
 uint64_t ray_stream_test_runs(void);
 void ray_stream_test_note_run(void);
