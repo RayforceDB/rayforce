@@ -70,9 +70,20 @@ merge queue batches landings, so there are no roll-up pull requests.
    ```
 
    Replay runs every known name in file order, including repetitions. An empty
-   file succeeds. Missing names are reported and give exit status 2 unless a
-   test fails, in which case the status is 1. If the runner cannot open or
-   read the file or allocate the selection, it exits 2 before running any test.
+   file succeeds. Each line is one name (LF or CRLF ended); a name longer
+   than 699 bytes (the line ending not counted), or holding a NUL or a CR
+   that does not end the line, is reported as malformed and skipped whole,
+   like a missing name. Missing names are reported and give
+   exit status 2 unless a test fails, in which case the status is 1. If the
+   runner cannot open or read the file or allocate the selection, it exits 2
+   before running any test.
+
+   Tests under `large/` need several GiB of RAM and disk, so they run only
+   when asked for: `-f large/...`, or `--allow-large --replay FILE`, which
+   adds the `large/` tests the file names (and no others). The reproduce
+   line includes `--allow-large` only when the failing worker ran one; check
+   the machine has the room before running it. A plain `--replay` reports a
+   `large/` name as missing.
 
 4. Open the PR against **`dev`**. It lands through the merge queue; see
    [How a pull request lands on dev](#how-a-pull-request-lands-on-dev).
