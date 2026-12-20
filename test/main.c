@@ -40,6 +40,8 @@
 #include "mem/heap.h"          /* ray_alloc_fail_set_for_test */
 #include "test_rfl.h"
 
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1285,24 +1287,59 @@ static int replay_select(const char* path) {
     if (!f) { fprintf(stderr, "cannot open %s\n", path); return -1; }
     /* the selection, then every job behind it (past g_njobs): the full
      * list stays reachable, it owns the equiv/ names (tmp_strdup) */
-    test_job_t* out = (test_job_t*)malloc((size_t)(g_njobs > 0 ? 2 * g_njobs : 1) * sizeof *out);
-    if (!out) { fclose(f); return -1; }
-    int n = 0, missing = 0;
+    const size_t total = (size_t)g_njobs;
+    size_t limit = SIZE_MAX / sizeof(test_job_t);
+    if (limit > INT_MAX) limit = INT_MAX;
+    test_job_t* out = NULL;
+    size_t n = 0, cap = 0;
+    int missing = 0;
     char line[700];
     while (fgets(line, sizeof line, f)) {
         line[strcspn(line, "\r\n")] = '\0';
         if (!*line) continue;
         int i = 0;
         while (i < g_njobs && strcmp(g_jobs[i].e.name, line) != 0) i++;
-        if (i == g_njobs) { fprintf(stderr, "replay: no test named %s\n", line); missing++; continue; }
-        if (n < g_njobs) out[n++] = g_jobs[i];
+        if (i == g_njobs) {
+            fprintf(stderr, "replay: no test named %s\n", line);
+            if (missing == INT_MAX) goto too_many;
+            missing++;
+            continue;
+        }
+        if (n == cap) {
+            if (total >= limit || cap == limit - total) goto too_many;
+            size_t max_cap = limit - total;
+            size_t next = cap ? cap : 32;
+            next = next > max_cap / 2 ? max_cap : next * 2;
+            test_job_t* grown = realloc(out, (next + total) * sizeof *out);
+            if (!grown) {
+                fprintf(stderr, "replay: cannot allocate jobs for %s\n", path);
+                goto fail;
+            }
+            out = grown;
+            cap = next;
+        }
+        out[n++] = g_jobs[i];
+    }
+    if (ferror(f)) {
+        fprintf(stderr, "cannot read %s\n", path);
+        goto fail;
     }
     fclose(f);
-    memcpy(out + n, g_jobs, (size_t)g_njobs * sizeof *out);
-    int total = g_njobs;
-    free(g_jobs);
-    g_jobs = out; g_njobs = n; g_jobs_cap = n + total;
+    if (out) {
+        memcpy(out + n, g_jobs, total * sizeof *out);
+        free(g_jobs);
+        g_jobs = out;
+        g_jobs_cap = (int)(cap + total);
+    }
+    g_njobs = (int)n;
     return missing;
+
+too_many:
+    fprintf(stderr, "replay: too many entries in %s\n", path);
+fail:
+    free(out);
+    fclose(f);
+    return -1;
 }
 
 /* Runs one job in this process; returns its status. */
@@ -2007,7 +2044,10 @@ int main(int argc, char** argv) {
 
     collect_jobs(replay ? NULL : filter, replay ? false : quick);
     int missing = replay ? replay_select(replay) : 0;
-    if (missing < 0) return 2;
+    if (missing < 0) {
+        (void)ray_test_rm_rf(g_tmp_root);
+        return 2;
+    }
     if (replay) jobs = 1;
 
     int pass = 0, fail = 0, skip = 0, total = g_njobs;
