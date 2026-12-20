@@ -70962,9 +70962,11 @@ static void closure_cols(ray_t* e, closure_cols_t* c, int depth) {
         closure_cols(QBODY(e), c, depth + 1);
         if (LAMBDA_CLOSURE(e)) closure_cols(LAMBDA_CLOSURE(e), c, depth + 1);
     } else if (clo_is_fn(e)) {
-        int64_t own = ray_env_builtin_sym(e);
-        if ((builtin_runs_code(e) && (void*)(uintptr_t)e->i64 != (void*)ray_fn) ||
-            (own >= 0 && key_impure_builtin(e, own) && !(e->attrs & RAY_FN_SPECIAL_FORM))) c->all = true;
+        /* An embedder native can read any column, even as a special form
+         * or after the last global holding it is rebound (#3044). */
+        int64_t own = ray_fn_own_sym(e);
+        if (own < 0 || (builtin_runs_code(e) && (void*)(uintptr_t)e->i64 != (void*)ray_fn) ||
+            (key_impure_builtin(e, own) && !(e->attrs & RAY_FN_SPECIAL_FORM))) c->all = true;
     } else if (e->type == -RAY_SYM) {
         for (int64_t i = 0; i < ray_table_ncols(c->tbl); i++) if (ray_table_col_name(c->tbl, i) == e->i64) c->want[i] = 1;
         if (ray_sym_is_dotted(e->i64)) { c->all = true; return; }
