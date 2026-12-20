@@ -1815,6 +1815,61 @@ static test_result_t test_compile_nested_helper_where_walk_linear(void) {
 }
 
 /* ════════════════════════════════════════════════════════════════════
+ * 29a'''. update by: over (+ v N), a group's two rows beside three values
+ *     (#2729): every reader runs (+ v N), the test of the innermost if,
+ *     which raises length before an arm does.  The plan copied the text,
+ *     four times the nodes a level (4,436 at 5 levels), and the per-row
+ *     pass read the inlined text as a tree on each row before it raised the
+ *     same error: 0.8 s at 8 levels, 15 s or more at 11 to 14.  The plan
+ *     shares it now, and its error stands without the pass.
+ * ════════════════════════════════════════════════════════════════════ */
+static test_result_t test_compile_nested_helper_mixed_vector_linear(void) {
+#ifdef DEBUG
+    EVAL_OK("(set nvU (table [v w k] (list [1 2 3] [10 20 30] [0 0 1])))");
+    EVAL_OK("(set nvN [4 5 6])");
+    EVAL_OK("(set nvG (fn [x] (if (> x 1) (+ x x) x)))");
+    uint32_t c[15] = {0};
+    for (int l = 5; l <= 14; l++) {
+        ray_eval_lists_for_test = 0;
+        c[l] = nested_vec_plan_nodes("(update {r: %s from: nvU by: k})", "(+ v nvN)", l);
+        uint64_t lists = ray_eval_lists_for_test;
+        TEST_ASSERT_FMT(c[l] > 0 && c[l] < 4096, "%u nodes at %d levels", c[l], l);
+        if (l > 5 && l <= 13)
+            TEST_ASSERT_FMT(c[l] <= c[l - 1] + 256, "%u nodes at %d levels, %u at %d", c[l], l, c[l - 1], l - 1);
+        /* the pass evaluated 3^levels forms a row */
+        TEST_ASSERT_FMT(lists < 4096, "%llu lists evaluated at %d levels", (unsigned long long)lists, l);
+    }
+    /* an arm that joins the test, the rows or nvN again, in either arm,
+     * shares as well; an arm of yet another length (nvQ, four values) does
+     * not: its copies may raise that arm's mismatch (the if's usage with
+     * it), so the plan copies the text as dev did, four times a level */
+    EVAL_OK("(set nvQ [7 8 9 10])");
+    static const char* const joins[] = { "(if (> (+ v nvN) 1) v (+ v nvN))", "(if (> (+ v nvN) 1) (+ v nvN) v)" };
+    static const char* const others[] = { "(if (> (+ v nvN) 1) v (+ v nvQ))", "(if (> (+ v nvN) 1) (+ v nvQ) v)" };
+    for (int k = 0; k < 2; k++) {
+        uint32_t j[11] = {0};
+        for (int l = 5; l <= 10; l++) {
+            j[l] = nested_vec_plan_nodes("(update {r: %s from: nvU by: k})", joins[k], l);
+            TEST_ASSERT_FMT(j[l] > 0 && j[l] < 4096, "%u nodes at %d levels", j[l], l);
+            if (l > 5) TEST_ASSERT_FMT(j[l] <= j[l - 1] + 256, "%u nodes at %d levels, %u at %d", j[l], l, j[l - 1], l - 1);
+        }
+        uint32_t o5 = nested_vec_plan_nodes("(update {r: %s from: nvU by: k})", others[k], 5);
+        uint32_t o6 = nested_vec_plan_nodes("(update {r: %s from: nvU by: k})", others[k], 6);
+        TEST_ASSERT_FMT(o5 > 1024 && o6 >= 3 * o5, "%u nodes at 5 levels, %u at 6, arm of another length", o5, o6);
+    }
+    /* the error, as before */
+    ray_t* r = ray_eval_str("(update {r: (nvG (nvG (nvG (nvG (nvG (nvG (nvG (nvG (+ v nvN))))))))) from: nvU by: k})");
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "length");
+    TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), "operand lengths must match, got 2 and 3"));
+    ray_error_free(r);
+    PASS();
+#else
+    SKIP("requires the DEBUG plan-size seam");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
  * 29b. the scan for a window that may bind a name (#2081) holds the guard
  *     too: it walks the body before any of it compiles, through the forms
  *     in tail position and then into each, so on a 128 KB thread the
@@ -2483,6 +2538,7 @@ const test_entry_t compile_entries[] = {
     { "compile/nested_helper_vector_plan_linear", test_compile_nested_helper_vector_plan_linear, compile_setup, compile_teardown },
     { "compile/nested_helper_group_eval_linear", test_compile_nested_helper_group_eval_linear, compile_setup, compile_teardown },
     { "compile/nested_helper_where_walk_linear", test_compile_nested_helper_where_walk_linear, compile_setup, compile_teardown },
+    { "compile/nested_helper_mixed_vector_linear", test_compile_nested_helper_mixed_vector_linear, compile_setup, compile_teardown },
     { "compile/window_scan_small_stack", test_compile_window_scan_small_stack, compile_setup, compile_teardown },
     { "compile/window_spill_alloc_fail", test_compile_window_spill_alloc_fail, compile_setup, compile_teardown },
     { "compile/rebind_other_thread", test_compile_rebind_other_thread, compile_setup, compile_teardown },

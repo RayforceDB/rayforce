@@ -4582,8 +4582,8 @@ static inline ray_t* query_depth_end(ray_t* r, const char* verb, size_t kept) {
 static bool compile_type_plain(int8_t t) {
     return t == RAY_BOOL || t == RAY_U8 || t == RAY_I16 || t == RAY_I32 || t == RAY_I64 || t == RAY_F32 || t == RAY_F64;
 }
-/* member: in or not-in; agg: an aggregate, sum to last */
-static bool compile_head_plain(int64_t id, bool* member, bool* agg) {
+/* member: in or not-in; agg: an aggregate, sum to last; cond: if, and, or */
+static bool compile_head_plain(int64_t id, bool* member, bool* agg, bool* cond) {
     static const char* const names[] = {
         "in", "not-in", "if", "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "and", "or", "not",
         "neg", "abs", "floor", "ceil", "round", "sqrt", "nil?", "sum", "min", "max", "count", "avg", "first", "last",
@@ -4600,6 +4600,7 @@ static bool compile_head_plain(int64_t id, bool* member, bool* agg) {
         if (ids[i] != id) continue;
         *member = i < 2;
         *agg = i >= 24;
+        *cond = i == 2 || i == 14 || i == 15;
         ray_t* fn = ray_env_get_head(id);
         if (fn != ray_env_get_compiled(id)) return false;   /* as a helper's body finds it */
         return fn && fn->type >= RAY_UNARY && fn->type <= RAY_VARY && ray_env_builtin_own_sym(fn) == id;
@@ -4626,14 +4627,14 @@ static bool compile_text_plain(ray_t* e, int64_t at, compile_plain_t* c) {
 }
 static int64_t compile_text_plain_walk(ray_t* e, int64_t at, void* arg) {
     compile_plain_t* c = (compile_plain_t*)arg;
-    bool member = false, agg = false;
+    bool member = false, agg = false, cond = false;
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || ray_stack_short()) return false;
     ray_t** es = (ray_t**)ray_data(e);
     if (!es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) || tbl_has_col(c->tbl, es[0]->i64) ||
         ray_env_has_lexical_local(es[0]->i64)) return false;
     for (int64_t i = 0; c->params && i < c->params->len; i++)
         if (sym_cell_runtime_id(c->params, i) == es[0]->i64) return false;
-    if (!compile_head_plain(es[0]->i64, &member, &agg)) {
+    if (!compile_head_plain(es[0]->i64, &member, &agg, &cond)) {
         ray_t* f = ray_env_get_head(es[0]->i64);
         if (!f || f->type != RAY_LAMBDA || f != ray_env_get_compiled(es[0]->i64) || LAMBDA_CLOSURE(f) || LAMBDA_TRUSTED(f) || at >= 4) return false;
         ray_t* ps = LAMBDA_PARAMS(f);
@@ -4659,13 +4660,35 @@ static int64_t compile_text_plain_walk(ray_t* e, int64_t at, void* arg) {
  * for rows its reader does not need (#1991), and whose plan's answer is
  * not settled (#2729).  So no form of an admitted text has another length
  * than its if's test: a shared if is judged by the rows of every reader
- * alike, and raises what each copy would. */
+ * alike, and raises what each copy would.
+ *
+ * One exception, given the rows of an update without a where: (`rows`, 0
+ * when not known): PLAIN_BAD(n), a column's rows (two or more) beside a
+ * global vector of n values, n not the rows, read where every reader runs
+ * it: an elementwise builtin's operands, and the test of an if, and or (the
+ * first operand, which runs before the others; one in a later operand gives
+ * 0).  Every copy raises that same operand mismatch before any arm runs,
+ * so the text may share its forms: the plan stays small and raises it as
+ * before (#2729).  Vectors of two other lengths give 0, and so does an if
+ * of such a test with an arm that does not join it (a vector of another
+ * length, or PLAIN_BAD(m), m not n): its copies may raise another error. */
 #define PLAIN_ONE     1
 #define PLAIN_ROWS    2
 #define PLAIN_LEN(n)  (((int64_t)(n) << 2) | 1)
-static int64_t compile_class_join(int64_t a, int64_t b) {
+#define PLAIN_BAD(n)  (((int64_t)(n) << 2) | 3)
+#define PLAIN_IS_BAD(c) (((c) & 3) == 3)
+static int64_t compile_class_join(int64_t a, int64_t b, int64_t rows) {
     if (!a || !b) return 0;
-    return a == PLAIN_ONE ? b : b == PLAIN_ONE || a == b ? a : 0;
+    if (a == PLAIN_ONE || a == b) return b;
+    if (b == PLAIN_ONE) return a;
+    if (rows < 2) return 0;
+    if (b == PLAIN_ROWS) { int64_t t = a; a = b; b = t; }
+    /* the rows beside a vector of another length, or that mismatch beside
+     * the rows or the same vector again */
+    if (a == PLAIN_ROWS && (b & 3) == 1 && (b >> 2) != rows) return PLAIN_BAD(b >> 2);
+    if (PLAIN_IS_BAD(b)) { int64_t t = a; a = b; b = t; }
+    if (PLAIN_IS_BAD(a) && (b == PLAIN_ROWS || b == PLAIN_LEN(a >> 2))) return a;
+    return 0;
 }
 /* A helper called by its name, as compile_text_plain reads one: bound to
  * itself, its one body read with its parameters, `at` helpers deep around
@@ -4684,7 +4707,7 @@ static ray_t* compile_helper_params(ray_t* e, int64_t at) {
 /* The text's walk (params NULL) or a helper's body read with its
  * parameters, each of the class of its argument (#2729).  A body form is
  * not noted: under other arguments it is of another class. */
-typedef struct { ray_t* tbl; ray_t* params; const int64_t* pcls; int64_t at; } compile_class_t;
+typedef struct { ray_t* tbl; ray_t* params; const int64_t* pcls; int64_t at; int64_t rows; } compile_class_t;
 static int64_t compile_text_class_walk(ray_t* e, int64_t at, void* arg);
 static int64_t compile_class_of(ray_t* e, compile_class_t* c) {
     if (!e) return 0;
@@ -4703,21 +4726,21 @@ static int64_t compile_class_of(ray_t* e, compile_class_t* c) {
     }
     return !c->params && form_shared(e) ? form_once(e, c->tbl, 0, compile_text_class_walk, c) : compile_text_class_walk(e, c->at, c);
 }
-static int64_t compile_text_class(ray_t* e, ray_t* tbl) {
-    compile_class_t c = { tbl, NULL, NULL, 0 };
+static int64_t compile_text_class(ray_t* e, ray_t* tbl, int64_t rows) {
+    compile_class_t c = { tbl, NULL, NULL, 0, rows };
     return compile_class_of(e, &c);
 }
 static int64_t compile_text_class_walk(ray_t* e, int64_t at, void* arg) {
     compile_class_t* cc = (compile_class_t*)arg;
     ray_t* tbl = cc->tbl;
-    bool member = false, agg = false;
+    bool member = false, agg = false, cond = false;
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || ray_stack_short()) return 0;
     ray_t** es = (ray_t**)ray_data(e);
     if (!es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) || tbl_has_col(tbl, es[0]->i64) ||
         ray_env_has_lexical_local(es[0]->i64)) return 0;
     for (int64_t i = 0; cc->params && i < cc->params->len; i++)
         if (sym_cell_runtime_id(cc->params, i) == es[0]->i64) return 0;
-    if (!compile_head_plain(es[0]->i64, &member, &agg)) {
+    if (!compile_head_plain(es[0]->i64, &member, &agg, &cond)) {
         /* a helper's call: the class of its body, each parameter of its
          * argument's, as the call written in place would be */
         ray_t* ps = compile_helper_params(e, at);
@@ -4725,16 +4748,32 @@ static int64_t compile_text_class_walk(ray_t* e, int64_t at, void* arg) {
         int64_t pcls[8];
         for (int64_t i = 1; i < e->len; i++)
             if (!(pcls[i - 1] = compile_class_of(es[i], cc))) return 0;
-        compile_class_t in = { tbl, ps, pcls, at + 1 };
+        compile_class_t in = { tbl, ps, pcls, at + 1, cc->rows };
         return compile_class_of(((ray_t**)ray_data(QBODY(ray_env_get_head(es[0]->i64))))[0], &in);
     }
     int64_t c = compile_class_of(es[1], cc);
     if (member) {
-        if (e->len != 3 || (!(es[2] && ray_is_vec(es[2]) && compile_type_plain(es[2]->type)) && !compile_class_of(es[2], cc)))
+        if (PLAIN_IS_BAD(c) || e->len != 3 ||
+            (!(es[2] && ray_is_vec(es[2]) && compile_type_plain(es[2]->type)) && !compile_class_of(es[2], cc)))
             return 0;
         return c;
     }
-    for (int64_t i = 2; c && i < e->len; i++) c = compile_class_join(c, compile_class_of(es[i], cc));
+    /* a test that raises: the arms never run, but each must still agree
+     * with it (one value, the rows, or that same vector or mismatch): an
+     * arm of another length, or another mismatch, gives 0, as the copied
+     * plan and the per-row pass raise what the shared one would not */
+    if (cond && PLAIN_IS_BAD(c)) {
+        for (int64_t i = 2; i < e->len; i++)
+            if (compile_class_join(c, compile_class_of(es[i], cc), cc->rows) != c) return 0;
+        return c;
+    }
+    /* an if's arm, or a later operand of and / or, may not run: a
+     * mismatch there, or one between it and the test, gives 0 (#1991) */
+    for (int64_t i = 2; c && i < e->len; i++) {
+        int64_t o = compile_class_of(es[i], cc);
+        int64_t j = compile_class_join(c, o, cc->rows);
+        c = cond && (PLAIN_IS_BAD(o) || PLAIN_IS_BAD(j)) ? 0 : j;
+    }
     if (agg) return c == PLAIN_ONE ? PLAIN_ONE : 0;
     return c;
 }
@@ -4761,13 +4800,13 @@ static bool eval_text_pure(ray_t* e, ray_t* tbl) {
 }
 static int64_t eval_text_pure_walk(ray_t* e, int64_t at, void* arg) {
     eval_pure_t* p = (eval_pure_t*)arg;
-    bool member = false, agg = false;
+    bool member = false, agg = false, cond = false;
     ray_t** es = (ray_t**)ray_data(e);
     if (!es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) || tbl_has_col(p->tbl, es[0]->i64) ||
         ray_env_has_lexical_local(es[0]->i64)) return 0;
     for (int64_t i = 0; p->params && i < p->params->len; i++)
         if (sym_cell_runtime_id(p->params, i) == es[0]->i64) return 0;
-    if (!compile_head_plain(es[0]->i64, &member, &agg)) {
+    if (!compile_head_plain(es[0]->i64, &member, &agg, &cond)) {
         ray_t* ps = compile_helper_params(e, at);
         if (!ps) return 0;
         eval_pure_t in = { p->tbl, ps, at + 1 };
@@ -4800,7 +4839,7 @@ static bool compile_shares(ray_graph_t* g, const ray_t* e) {
     if (g->cexpr_plain < 0) {
         compile_plain_t c = { g->table, NULL };
         g->cexpr_plain = g->table && g->table->type == RAY_TABLE &&
-                         (compile_text_plain(g->cexpr_root, 0, &c) || compile_text_class(g->cexpr_root, g->table) != 0);
+                         (compile_text_plain(g->cexpr_root, 0, &c) || compile_text_class(g->cexpr_root, g->table, g->cexpr_rows) != 0);
     }
     return g->cexpr_plain > 0;
 }
@@ -25810,9 +25849,27 @@ static ray_t* rowif_mix_err(ray_t* e, ray_t* tbl, bool filtered, int depth) {
     return (e->len & 1) ? NULL : rowif_mix_err(es[e->len - 1], tbl, filtered, depth + 1);
 }
 
+/* A form the text shares is walked once at each depth (form_once): met
+ * again at that depth it registers nothing the first walk did not, so a
+ * text of helpers written in place is not walked once per read of their
+ * parameters (#2729). */
+typedef struct { ray_t* tbl; int64_t nrows; bool reads; rowif_bad_t* out; int* n; } rowif_collect_t;
+static int64_t rowif_collect_walk(ray_t* e, int64_t depth, void* arg);
 static void rowif_collect(ray_t* e, ray_t* tbl, int64_t nrows, bool reads, rowif_bad_t* out, int* n,
                           int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || depth > 32 || *n >= ROWIF_MAX) return;
+    rowif_collect_t c = { tbl, nrows, reads, out, n };
+    if (form_shared(e)) form_once(e, tbl, depth, rowif_collect_walk, &c);
+    else rowif_collect_walk(e, depth, &c);
+}
+static int64_t rowif_collect_walk(ray_t* e, int64_t at, void* arg) {
+    rowif_collect_t* c = (rowif_collect_t*)arg;
+    ray_t* tbl = c->tbl;
+    int64_t nrows = c->nrows;
+    bool reads = c->reads;
+    rowif_bad_t* out = c->out;
+    int* n = c->n;
+    int depth = (int)at;
     ray_t** es = (ray_t**)ray_data(e);
     if (rw_if_chain_kind(e, tbl) && e->len <= 64) {
         bool row_cond = false;
@@ -25839,6 +25896,7 @@ static void rowif_collect(ray_t* e, ray_t* tbl, int64_t nrows, bool reads, rowif
         }
     }
     for (int64_t i = 0; i < e->len; i++) rowif_collect(es[i], tbl, nrows, reads, out, n, depth + 1);
+    return 0;
 }
 
 /* (try expr handler): the `if`s rowif_collect found in expr are the try's
@@ -25902,6 +25960,55 @@ static ray_t* rowif_error(rowif_bad_t* b) {
     return ray_error("length", "if: condition has %lld rows, %s arm has %lld",
                      (long long)g_rowif_rows, b->is_else ? "else" : "then",
                      (long long)b->len);
+}
+
+/* Does every evaluation of `e` enter the `if` whose arguments are `args`?
+ * Followed through the operands of a builtin compile_head_plain names and
+ * the arguments of a helper call, which run before the call, and the test
+ * of an if, and or, which runs before the rest. */
+typedef struct { ray_t** args; } rowif_runs_t;
+static int64_t rowif_runs_walk(ray_t* e, int64_t at, void* arg);
+static bool rowif_runs(ray_t* e, rowif_runs_t* r) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2) return false;
+    return form_shared(e) ? form_once(e, r->args, 0, rowif_runs_walk, r) != 0 : rowif_runs_walk(e, 0, r) != 0;
+}
+static int64_t rowif_runs_walk(ray_t* e, int64_t at, void* arg) {
+    rowif_runs_t* r = (rowif_runs_t*)arg;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (es + 1 == r->args) return 1;
+    ray_t* h = es[0];
+    if (ray_stack_short() || !h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(h->i64))
+        return 0;
+    bool member = false, agg = false, cond = false;
+    if (compile_head_plain(h->i64, &member, &agg, &cond)) {
+        if (cond) return rowif_runs(es[1], r);
+    } else if (!compile_helper_params(e, 0)) {
+        return 0;
+    }
+    for (int64_t i = 1; i < e->len; i++)
+        if (rowif_runs(es[i], r)) return 1;
+    return 0;
+}
+
+/* An update's output without a where: over `nrows` rows whose plan raised
+ * an operand mismatch (#2729): is the per-row pass certain to fail too?
+ * So when the text is of the class PLAIN_BAD (compile_text_class: plain
+ * builtins and helpers over numbers, with no effect and no try, a column
+ * meeting a global vector of another length where every reader runs it)
+ * and an `if` the pass registers for its test reading such a vector
+ * (rowif_collect) is entered by every evaluation of it (rowif_runs): each
+ * row then needs that `if`, and the pass ends in its error.  The plan's
+ * error, which the update answers after the pass, stands without it. */
+static bool update_rowif_certain(ray_t* x, ray_t* tbl, int64_t nrows) {
+    if (nrows < 2 || !tbl || tbl->type != RAY_TABLE || !PLAIN_IS_BAD(compile_text_class(x, tbl, nrows))) return false;
+    rowif_bad_t found[ROWIF_MAX];
+    int nf = 0;
+    rowif_collect(x, tbl, nrows, true, found, &nf, 0);
+    for (int k = 0; k < nf; k++) {
+        rowif_runs_t r = { found[k].args };
+        if ((found[k].bad & 1) && rowif_runs(x, &r)) return true;
+    }
+    return false;
 }
 
 ray_t* ray_query_rowif_check(ray_t** args, int64_t slot) {
@@ -70400,6 +70507,7 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
     if (!g && !declined) return ray_error("oom", NULL);
     if (g) {
         g->if_cell_catch = true;   /* read below (update_eval_cell_again) */
+        if (!mask) g->cexpr_rows = ray_table_nrows(sub);
         const ray_graph_t* dg0 = g_upd_dag_syms;
         g_upd_dag_syms = g;
         ray_op_t* op = compile_expr_dag(g, expr);
@@ -70591,6 +70699,15 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
             g_rw_kept = mask && mask->type == RAY_BOOL ? mask : NULL;
             g_rw_kept_tbl = sub;
             ray_t* x = expand ? query_inline_helpers(expr, sub) : expr;
+            /* the plan's operand mismatch, which the per-row pass would
+             * end in too (update_rowif_certain): it stands without the
+             * pass, which read the text once per row (#2729) */
+            if (!mask && cerr && !strcmp(ray_err_code(cerr), "length") && update_rowif_certain(x, sub, nrows)) {
+                if (expand) ray_release(x);
+                g_rw_kept = kept0;
+                g_rw_kept_tbl = kept_tbl0;
+                return cerr;
+            }
             g_rowif_read_raised = false;
             out = eval_expr_per_row_pass(x, sub, nrows, true);
             read_raised = g_rowif_read_raised;
@@ -70652,9 +70769,15 @@ static ray_t* update_eval_where(ray_t* tbl, ray_t* expr, ray_t* mask) {
  * head serves both, and the expression with its helpers inlined is then
  * judged (expr_has_str_join_call), which reads heads as a call of the
  * query does: this walk's lookup only admits the expression to it. */
+/* A form the text shares is walked once (form_once, #2729). */
+static int64_t update_helper_or_str_join_walk(ray_t* expr, int64_t at, void* arg);
 static bool update_helper_or_str_join(ray_t* expr) {
     if (!expr || expr->type != RAY_LIST || (expr->attrs & ATTR_QUOTED) || !expr->len)
         return false;
+    return form_shared(expr) ? form_once(expr, NULL, 0, update_helper_or_str_join_walk, NULL) != 0
+                             : update_helper_or_str_join_walk(expr, 0, NULL) != 0;
+}
+static int64_t update_helper_or_str_join_walk(ray_t* expr, int64_t at, void* arg) {
     ray_t** es = ray_data(expr);
     if (es[0]->type == RAY_LIST) return true;
     if (es[0]->type == -RAY_SYM) {

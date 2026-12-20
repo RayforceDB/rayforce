@@ -877,6 +877,10 @@ typedef struct ray_graph {
     uint32_t        cexpr_shared;  /* shared forms met */
     ray_t*          cexpr_root;    /* the outermost expression being compiled */
     int8_t          cexpr_plain;   /* may its forms share nodes (compile_text_plain): 1, 0, or -1 not asked */
+    /* The rows an update without a where: plans over, or 0: a text whose
+     * column meets a global vector of another length where every reader
+     * runs it shares its forms too (compile_class_join, #2729) */
+    int64_t         cexpr_rows;
     bool            count_args_run;   /* exec_group ran the arguments of its counts (#2250) */
 
     /* Output aliases of the select being compiled (src/ops/query.c):
