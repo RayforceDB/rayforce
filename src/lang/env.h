@@ -246,9 +246,10 @@ int32_t ray_env_list_user(int64_t* sym_ids, ray_t** vals, int32_t max_entries);
 int32_t ray_env_global_count(void);
 
 /* Reverse-map a builtin function object to the sym_id it is bound under in the
- * global env, or -1 if it is not a registered global builtin.  Serialization
- * uses this to recover a builtin's full name, which the object only inlines to
- * 13 bytes (ray_fn_name). */
+ * global env (the first global holding it), or -1 if no global holds it.  A
+ * builtin's full name, which the object only inlines to 13 bytes
+ * (ray_fn_name), is its own registered one (ray_env_builtin_own_sym);
+ * serialization uses ray_env_fn_wire_sym. */
 int64_t ray_env_builtin_sym(const ray_t* fn);
 
 /* A builtin's own registered name, read from the function object: after
@@ -259,6 +260,30 @@ int64_t ray_env_builtin_sym(const ray_t* fn);
  * name, as an embedder's native is, whatever name it carries (#2580). */
 #define RAY_FN_NAME_INLINE 13
 int64_t ray_env_builtin_own_sym(const ray_t* fn);
+
+/* The builtin registered under `sym_id` (borrowed): the object builtin
+ * registration bound to the name it registered it as, whatever a global of
+ * that name holds now; NULL when no builtin was registered under it.  It
+ * is what a serialized builtin names (#3043). */
+ray_t* ray_env_registered_builtin(int64_t sym_id);
+
+/* The name a function object is serialized under, or -1 when it has none
+ * a receiver can resolve to it.  A builtin (or a copy of one with the same
+ * function) goes by its registered name, however it is bound.  Any other
+ * function goes by a global holding it whose name is no builtin's and has
+ * no NUL byte, else by the name it carries when that name, no builtin's,
+ * reaches it among the globals (a native at a dotted path).  Locals never
+ * count.  An unbound or local-only native, one bound only under a
+ * builtin's name or a name with a NUL byte, or an object the core made for
+ * its own use labelled as a builtin whose function it does not have, even
+ * under a global alias, has none. */
+int64_t ray_env_fn_wire_sym(ray_t* fn);
+
+#ifdef DEBUG
+/* Test seam: every growth of the registered-builtin table fails as out of
+ * memory while on (builtin registration then aborts). */
+void ray_env_reg_fail_for_test(bool on);
+#endif
 
 /* Local scope stack for lexical binding (let, do, lambda).  A push fails
  * only when the RAY_SCOPE_CAP scopes are in use: RAY_ERR_LIMIT, raised as
