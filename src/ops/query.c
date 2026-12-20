@@ -70491,6 +70491,17 @@ static ray_t* update_eval_bound(ray_t* expr, ray_t* tbl) {
     return result;
 }
 
+#ifdef DEBUG
+static _Thread_local bool g_update_zero_lit_fail;
+void ray_update_zero_lit_fail_for_test(bool on) {
+    g_update_zero_lit_fail = on;
+    g_zero_lit_fail_graph = NULL;
+    g_zero_lit_fail_fired = false;
+}
+bool ray_update_zero_lit_fail_fired_for_test(void) { return g_zero_lit_fail_fired; }
+_Thread_local int64_t ray_update_compile_declines_for_test;
+#endif
+
 static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_decl_t* dag_declined,
                                   ray_t* mask) {
     ray_t* out = closure_out(expr);
@@ -70510,7 +70521,16 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
         if (!mask) g->cexpr_rows = ray_table_nrows(sub);
         const ray_graph_t* dg0 = g_upd_dag_syms;
         g_upd_dag_syms = g;
+#ifdef DEBUG
+        if (g_update_zero_lit_fail) {   /* the seam of internal.h */
+            g_update_zero_lit_fail = false;
+            g_zero_lit_fail_graph = g;
+        }
+#endif
         ray_op_t* op = compile_expr_dag(g, expr);
+#ifdef DEBUG
+        g_zero_lit_fail_graph = NULL;
+#endif
         g_upd_dag_syms = dg0;
         if (op) {
             op = ray_optimize(g, op);
@@ -70540,6 +70560,17 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
             }
         } else {
             cerr = graph_take_compile_err(g);
+            /* A plan that failed to allocate is the failure, not the
+             * planner declining (#3063): recorded as a decline, the later
+             * groups skipped the plan and the evaluator's answer, row by
+             * row, stood in for the plan's */
+            if (cerr && !strcmp(ray_err_code(cerr), "oom")) {
+                ray_graph_free(g);
+                return cerr;
+            }
+#ifdef DEBUG
+            ray_update_compile_declines_for_test++;
+#endif
             mix_one = g->if_mix_one;   /* an `if` left to the evaluator ends the compile */
             cell = g->if_cell;
             if (dag_declined) {
