@@ -251,7 +251,8 @@ static _Atomic int64_t      g_qt_elapsed_ns   = 0;
  * every few nanoseconds: they read the clock at every QT_SPARSE-th visit
  * only (the #2505 benchmark: about 0.3 ns a call, against about 11 ns for
  * a read at each).  Row-block and worker checkpoints (ray_interrupted)
- * read it at each visit. */
+ * read it at each visit; per-item polls (ray_interrupted_item: a pmap
+ * element, a leapfrog match) at every PEER_RD_TICKS-th. */
 #define QT_SPARSE 64u
 static _Thread_local uint32_t t_qt_skip;
 
