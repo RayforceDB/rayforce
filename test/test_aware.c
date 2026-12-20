@@ -2048,8 +2048,8 @@ static test_result_t test_gather_compact_group(void) {
  * the columns the clauses name; x, a wide column without nulls, and xn, one
  * with nulls, named only by count, are left out of it and decode nothing:
  * the count counts a kept fixed-width column instead (m, k or xn, which
- * holds nulls; never u, a STR column).  Both are stored encoded, so a gather of either decodes and
- * shows in its counter.  With no fixed-width column kept (the key and the
+ * holds nulls; never u, a STR column).  x and xn are stored encoded, so a
+ * gather of either decodes and shows in its counter.  With no fixed-width column kept (the key and the
  * where: read only u) x is gathered and counted as written; so is an x
  * another aggregate reads.  Every answer is checked against an oracle with
  * no where: over the selected rows, or the same query unrewritten, row
@@ -2118,7 +2118,8 @@ static test_result_t test_group_count_column_unread(void) {
     /* a STR where: column first among the kept ones: the count takes k,
      * the fixed-width one, though counting u gives this same answer and
      * row order (checked: the answer cannot tell which it counts).  The
-     * key's first-seen order (3 4 5 6 0 1 2) is not its ascending one; the
+     * key's first-seen order over the selected rows (k a multiple of 5:
+     * 3 1 6 4 2 0 5) is not its ascending one; the
      * answer is compared with the unrewritten query (x also read by max),
      * row order included, and with an oracle over the selected rows taken
      * out first (Fu).  The no-fixed-width case below is the one where
@@ -2132,8 +2133,10 @@ static test_result_t test_group_count_column_unread(void) {
                              "(set O (xasc (select {c: (count k) from: Fu by: {g: (% (+ k 3) 7)}}) 'g)) "
                              "(and (== (count A) 7) (all (== (at A 'g) (at B 'g))) (all (== (at A 'c) (at B 'c))) "
                              "(all (== (at (xasc A 'g) 'g) (at O 'g))) (all (== (at (xasc A 'g) 'c) (at O 'c)))))"));
-    /* the kept column the count takes holds nulls at kept rows (xn, kept by
-     * the where:): its count still counts them, and x decodes nothing */
+    /* the kept column the count takes holds nulls at kept rows: xn, the
+     * first fixed-width column among the where:'s, kept by it.  Its count
+     * still counts them, and x decodes nothing.  The answer cannot tell xn
+     * from m or k as the counted column: the where: reads xn anyway. */
     aw_eval_ok("(set Fn (select {from: W where: (or (nil? xn) (== m 1))}))");
     const char* zq = "(select {c: (count x) from: T where: (or (nil? xn) (== m 1)) by: {g: (% k 7)}})";
     AW_SAME("cu", zq, 0);
