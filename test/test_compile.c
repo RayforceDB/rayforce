@@ -1849,7 +1849,14 @@ static test_result_t test_compile_window_scan_small_stack(void) {
               "(enlist (concat (take (parse \"(if false 0)\") 2) (list deepS (parse \"x\")))))))");
     pthread_attr_t attr; pthread_t worker; int64_t got = -2;
     TEST_ASSERT_EQ_I(pthread_attr_init(&attr), 0);
-    int rc = pthread_attr_setstacksize(&attr, 128 * 1024);
+#if defined(RAY_OS_LINUX) && defined(RAY_STACK_SANITIZED)
+    /* Linux thread-local storage and sanitizer frames leave too little
+     * of 128 KiB for evaluation. At 256 KiB the scan still hits the guard. */
+    const size_t stack_kb = 256;
+#else
+    const size_t stack_kb = 128;
+#endif
+    int rc = pthread_attr_setstacksize(&attr, stack_kb * 1024);
     if (!rc) rc = pthread_create(&worker, &attr, scan_small_stack_worker, &got);
     pthread_attr_destroy(&attr);
     TEST_ASSERT_EQ_I(rc, 0);
