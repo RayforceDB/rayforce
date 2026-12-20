@@ -354,6 +354,45 @@ static test_result_t test_tmp_root_one_shell_word(void) {
 #endif
 }
 
+/* Discovery fails after scratch initialization, before any test runs (#3055). */
+static test_result_t test_rfl_root_cleanup(void) {
+#if defined(_WIN32)
+    SKIP("spawns this binary under another RFL_ROOT: POSIX only");
+#else
+    char base[1024], dir[1024], missing[1024], file[1024], empty[1024], log[1024], out[1024];
+    TEST_PATHF(base, "%s/rfl_root_cleanup", ray_test_tmp_root());
+    TEST_PATHF(dir, "%s/tmp", base);
+    TEST_PATHF(log, "%s/run.log", base);
+    TEST_PATHF(out, "%s/probe.out", base);
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(dir), 0);
+    TEST_PATHF(missing, "%s/missing", base);
+    TEST_PATHF(file, "%s/file", base);
+    TEST_PATHF(empty, "%s/empty", base);
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(empty), 0);
+    FILE* f = fopen(file, "w");
+    TEST_ASSERT_TRUE(f != NULL);
+    fclose(f);
+
+    const struct { const char* root; const char* error; } cases[] = {
+        { missing, "does not exist or cannot be stat'd" },
+        { file, "is not a directory" },
+        { empty, "contains zero .rfl files" },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const char* root = cases[i].root;
+        for (int j = 0; j < 2; j++) {
+            int rc = tmpword_run(dir, root, out, log, j ? "2" : "1");
+            TEST_ASSERT_FMT(rc == 2, "%s -j %d: status %d, want 2", root, j + 1, rc);
+            TEST_ASSERT_TRUE(tmpword_file_has(log, cases[i].error));
+            TEST_ASSERT_TRUE(!tmpword_file_has(log, " passed"));
+            TEST_ASSERT_FMT(tmpword_dir_empty(dir), "%s -j %d: scratch left behind", root, j + 1);
+        }
+    }
+    TEST_ASSERT_EQ_I(ray_test_rm_rf(base), 0);
+    PASS();
+#endif
+}
+
 /* --replay runs the known names in file order.  A name that matches no test
  * is printed, makes the replay incomplete and the status 2, unless a test
  * failed: then 1 (#3052).  The scratch root is gone after every run. */
@@ -1025,6 +1064,7 @@ const test_entry_t srccheck_entries[] = {
     { "srccheck/cols_inplace_plain", test_cols_inplace_plain, NULL, NULL },
     { "srccheck/tmp_paths_per_process", test_tmp_paths_per_process, NULL, NULL },
     { "srccheck/tmp_root_one_shell_word", test_tmp_root_one_shell_word, NULL, NULL },
+    { "srccheck/rfl_root_cleanup", test_rfl_root_cleanup, NULL, NULL },
     { "srccheck/replay_file_errors", test_replay_file_errors, NULL, NULL },
     { "srccheck/replay_missing_names", test_replay_missing_names, NULL, NULL },
     { "srccheck/plain_requests_marked",      test_plain_requests_marked,      NULL, NULL },

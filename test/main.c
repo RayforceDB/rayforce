@@ -2040,7 +2040,10 @@ int main(int argc, char** argv) {
     if (tmp_root_init() != 0) return 2;
     const char* rfl_root = getenv("RFL_ROOT");
     if (!rfl_root || !*rfl_root) rfl_root = "test/rfl";
-    if (rfl_scan(rfl_root) < 0) return 2;
+    if (rfl_scan(rfl_root) < 0) {
+        (void)ray_test_rm_rf(g_tmp_root);
+        return 2;
+    }
 
     collect_jobs(replay ? NULL : filter, replay ? false : quick);
     int missing = replay ? replay_select(replay) : 0;
