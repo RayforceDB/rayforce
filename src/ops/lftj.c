@@ -255,7 +255,7 @@ void lftj_enumerate(lftj_enum_ctx_t* ctx, uint8_t depth) {
     int64_t val;
     while (leapfrog_search(iter_ptrs, vp->n_bindings, &val)) {
         /* Cancellation checkpoint (per intersect match — the body recurses). */
-        if (ray_interrupted()) { ctx->cancelled = true; return; }
+        if (ray_interrupted_item()) { ctx->cancelled = true; return; }
         ctx->bound[depth] = val;
         lftj_enumerate(ctx, depth + 1);
         if (ctx->oom || ctx->cancelled) return;

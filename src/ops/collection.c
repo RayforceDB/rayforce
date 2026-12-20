@@ -1926,7 +1926,7 @@ static void pmap_task(void* raw, uint32_t wid, int64_t t0, int64_t t1) {
         int64_t hi = lo + c->chunk < c->len ? lo + c->chunk : c->len;
         bool stop = false;
         for (int64_t i = lo; i < hi; i++) {
-            if (i > atomic_load_explicit(&c->stop, memory_order_relaxed) || ray_interrupted()) {
+            if (i > atomic_load_explicit(&c->stop, memory_order_relaxed) || ray_interrupted_item()) {
                 stop = true;
                 break;
             }

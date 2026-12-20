@@ -132,6 +132,9 @@ bool     ray_query_time_expired(void);
  * hung up, for a wait no checkpoint bounds. */
 void     ray_cancel_peer_unwatch(void);
 bool     ray_cancel_peer_gone(void);
+/* ray_interrupted for a per-item poll: a watched client or an armed
+ * deadline alone is looked at from every 64th call only. */
+bool     ray_interrupted_item(void);
 /* The calling thread is one of the pool's workers (src/core/pool.c). */
 bool     ray_pool_on_worker(void);
 /* Pool windows that woke a worker while counting was armed (a counter),
