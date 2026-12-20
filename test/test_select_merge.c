@@ -214,8 +214,10 @@ static test_result_t test_select_merge_review(void) {
 
 /* A group-by over a row-local select streamed chunk by chunk
  * (select_stream_group): the answer is the materialised one, byte for
- * byte (serialized: values, types, null flags), over chunks of 2048 rows,
- * and the shapes it does not take run as written. */
+ * byte (serialized: values, types, null flags), over chunks of 4096 rows
+ * (the least a string function maps by code: below it the row loop
+ * interns its strings, chunk or not), and the shapes it does not take run
+ * as written. */
 static void stream_teardown(void) {
     ray_stream_test_chunk_rows(0);
     ray_stream_test_max_groups(0);
@@ -298,7 +300,7 @@ static test_result_t test_select_stream_group(void) {
         TEST_ASSERT(g && !RAY_IS_ERR(g) && ray_stream_test_runs() == runs0, "a small source runs as written");
         drop(g);
     }
-    ray_stream_test_chunk_rows(2048);
+    ray_stream_test_chunk_rows(4096);
     static const char* const queries[] = {
         /* the shape: keys from row-local outputs, counts and count distincts */
         "{from: (select {from: G m: (if (== (lower s) (lower s2)) 1 0) h: h u: u us: (upper s2) where: (and (!= s \"\") (!= s2 \"\"))}) by: [m h] c: (count u) users: (count (distinct u)) cs: (count (distinct us)) asc: [m h]}",
@@ -361,7 +363,7 @@ static test_result_t test_select_stream_group(void) {
     static const bool large_streams[] = { true, true, false, true };
     res = stream_cases(large, large_streams, sizeof(large) / sizeof(large[0]));
     if (res.status != TEST_PASS) return res;
-    ray_stream_test_chunk_rows(2048);
+    ray_stream_test_chunk_rows(4096);
 #if !defined(_WIN32)
     /* the same over a compressed splayed copy: encoded columns read by
      * range, SYM columns of their own file domains */
@@ -400,7 +402,7 @@ static test_result_t test_select_stream_group(void) {
     /* refused after some chunks: more groups than the sink keeps (the
      * late group 9 of lk past a cap of 2), from the first chunk (5 of k
      * past 3); the query runs as written */
-    ray_stream_test_chunk_rows(2048);
+    ray_stream_test_chunk_rows(4096);
     ray_stream_test_max_groups(2);
     static const char* const refused[] = {
         "{from: (select {from: G lk: (+ lk 0) u: u}) by: lk c: (count u) d: (count (distinct u)) asc: lk}",
