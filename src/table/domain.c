@@ -2272,6 +2272,7 @@ static int dom_preload_due(ray_sym_domain_t* d) {
  * their bytes take, and the memory they take is the reader's own.  A piece
  * already in the page cache is not read again. */
 #define DOM_NR_GAP ((uint64_t)64 << 10)
+#define DOM_NR_ASK ((uint64_t)128 << 10)   /* the kernel's default read-ahead */
 
 typedef struct {
     uint64_t off, len;
@@ -2294,6 +2295,16 @@ static void dom_nr_fn(void* raw, uint32_t wid, int64_t c0, int64_t c1) {
         const dom_nr_piece_t* p = &x->pc[c];
         if (ray_vm_resident(x->map + p->off, (size_t)p->len)) continue;
         if (!buf && !(buf = (uint8_t*)ray_sys_alloc(DOM_PL_CHUNK))) return;   /* lazy */
+#if defined(__linux__)
+        /* the descriptor reads without read-ahead (dom_want_named): the
+         * piece's pages are asked for at once, DOM_NR_ASK a call (a call
+         * starts at most the device's read-ahead or request size), so its
+         * requests overlap as the read-ahead's would */
+        for (uint64_t o = 0; o < p->len; o += DOM_NR_ASK)
+            (void)posix_fadvise(x->fd, (off_t)(p->off + o),
+                                (off_t)(p->len - o < DOM_NR_ASK ? p->len - o : DOM_NR_ASK),
+                                POSIX_FADV_WILLNEED);
+#endif
         uint64_t got = 0;
         while (got < p->len) {
             ssize_t r = pread(x->fd, buf + got, (size_t)(p->len - got), (off_t)(p->off + got));
