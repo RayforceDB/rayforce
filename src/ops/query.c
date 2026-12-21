@@ -2525,11 +2525,14 @@ enum { QH_DO = 1, QH_RUN, QH_IFCOL, QH_HA, QH_BY_KEY,
        QH_GM = 10,
        /* an output renamed so an earlier output does not read it: outputs
         * bind in written order (query_outputs_in_order, #2804) */
-       QH_ORD = 11, QH_LATE_DO = 12 };
+       QH_ORD = 11, QH_LATE_DO = 12,
+       /* the value of an `if` over the rows given to a helper in an update
+        * (arg_ifs_walk, #3079) */
+       QH_ARG_IF = 13 };
 #define QH_SPAN ((int64_t)1 << 24)
-_Static_assert((QH_LATE_DO + 1) * QH_SPAN <= RAY_SYM_PRIVATE_HI - RAY_SYM_PRIVATE_LO,
+_Static_assert((QH_ARG_IF + 1) * QH_SPAN <= RAY_SYM_PRIVATE_HI - RAY_SYM_PRIVATE_LO,
                "the hidden kinds' ranges stay inside the private ids");
-_Static_assert((QH_LATE_DO + 1) * QH_SPAN <= RAY_FIRST_HEAD_SLOT,
+_Static_assert((QH_ARG_IF + 1) * QH_SPAN <= RAY_FIRST_HEAD_SLOT,
                "the hidden kinds' ranges stay below first's private name (RAY_FIRST_HEAD_ID, #2718)");
 static inline int64_t query_hidden_id(int kind, int64_t k) {
     return ray_sym_private((int64_t)kind * QH_SPAN + (k & (QH_SPAN - 1)));
@@ -26572,6 +26575,17 @@ static bool rw_has_if(ray_t* e, ray_t* tbl, int depth) {
     return false;
 }
 
+/* Is `h` the head of a helper's call: a name that holds a lambda, no column
+ * of `tbl` hiding it, or a lambda written in place?  A head only its run
+ * shows, ((at fs 0) x), is not. */
+static bool helper_call_head(ray_t* h, ray_t* tbl) {
+    if (!h || (h->attrs & ATTR_QUOTED)) return false;
+    if (h->type == RAY_LIST) return h->len >= 3 && walk_head_form(((ray_t**)ray_data(h))[0]) == (const void*)ray_fn;
+    if (h->type != -RAY_SYM || query_head_col_hides(tbl, h->i64)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    return fn && fn->type == RAY_LAMBDA;
+}
+
 typedef struct {
     ray_t*  tbl;
     int64_t nrows;
@@ -27263,15 +27277,168 @@ static ray_t* query_eval_rowwise_if(ray_t* e, ray_t* tbl) {
     return v;
 }
 
+static bool update_if_reads_row(ray_t* e, ray_t* tbl, int depth);
+/* One output of an update by: over its groups (update_eval_on_impl):
+ * `declined`, the planner declined it for a group, and so would for the
+ * next; `cell`, what it declined was an `if` with an arm that gives a cell
+ * of a LIST column (ray_if, #2264), with `text` the text type the planner
+ * gave that `if` from its other arm (RAY_SYM, RAY_STR), else 0; `one`,
+ * the cell the plan met is one value of a type the plan does not hold
+ * (ray_if_cell_one), which the evaluator reads whole, as the plan would. */
+typedef struct { bool declined; bool cell; bool one; int8_t text; } update_decl_t;
+static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_decl_t* dag_declined, ray_t* mask);
+static bool update_expr_effect_free(ray_t* expr);
+static inline bool update_spread_head(const ray_t* h);
+static bool row_globals_if_rowwise(ray_t* e, ray_t* tbl, int depth);
+
+/* ---- An `if` over the rows given to a helper (#3079) ----
+ * A helper no planner opens, (h (if (> v 1) (+ v V) 0)), takes its
+ * argument's value, as in the direct call and as when handed (+ v V).  An
+ * update ran the whole call once per row for the `if`: an aggregate in the
+ * helper's body reduced one cell, and a global vector as long as the table
+ * was each row's whole vector.  Evaluated over whole columns, the call ran
+ * the evaluator's `if`, which evaluates an arm no row takes: its raise was
+ * the query's, where the same `if` beside a builtin skips it.  So each such
+ * `if` is evaluated first, one arm per row and an arm no row takes not run,
+ * and the call reads its value: under a hidden name of the innermost scope,
+ * or, in an update, as a hidden column of the table. */
+typedef struct {
+    ray_t*  tbl;    /* the table; an update's with the columns added, owned */
+    bool    update;
+    ray_t*  mask;   /* the where: mask of update_eval_on_impl, or NULL */
+    int64_t next;   /* the next hidden name to try (QH_ARG_IF) */
+    ray_t*  oom;    /* set beside the NULL arg_ifs_walk gives */
+} arg_ifs_t;
+
+/* The value of the `if` `e` when it is a typed vector, one value per row;
+ * else NULL: an error, or anything else, a list among them.  An update
+ * evaluates one as an output of its own, so an arm that is a whole vector
+ * in each row, (reverse V), stays that.  One whose arms are read row by row
+ * (row_globals_if_rowwise) is evaluated over the whole columns, as is one
+ * whose conditions are all one value, (if (> (count v) 1) (if (> v 1) v 0)
+ * 0): it is the arm it takes, an atom left one. */
+static ray_t* arg_if_value(ray_t* e, arg_ifs_t* c) {
+    ray_t* v;
+    if (!c->update) {
+        v = query_eval_rowwise_if(e, c->tbl);
+        if (!v) return NULL;
+        v = rw_force(v);
+    } else {
+        ray_t** es = (ray_t**)ray_data(e);
+        bool rows = false;
+        for (int64_t i = 1; i < e->len - 1 && !rows; i += 2) rows = !expr_one_value(es[i], c->tbl, 0);
+        v = rows && !row_globals_if_rowwise(e, c->tbl, 0) ? update_eval_on_impl(c->tbl, e, true, NULL, c->mask)
+                                                          : eval_expr_whole_column_impl(e, c->tbl);
+    }
+    if (v && !RAY_IS_ERR(v) && ray_is_vec(v) && v->type != RAY_LIST && v->len == ray_table_nrows(c->tbl)) return v;
+    if (!v || (RAY_IS_ERR(v) && strcmp(ray_err_code(v), "oom") == 0)) c->oom = v ? v : ray_error("oom", NULL);
+    else if (RAY_IS_ERR(v)) rw_swallow(v);
+    else ray_release(v);
+    return NULL;
+}
+
+/* The hidden name that reads `v` (owned): a column of an update's table, a
+ * local marked as the rows' value else.  NULL sets c->oom. */
+static ray_t* arg_if_name(ray_t* v, arg_ifs_t* c) {
+    while (tbl_has_col(c->tbl, query_hidden_id(QH_ARG_IF, c->next)) ||
+           (!c->update && ray_env_get_local(query_hidden_id(QH_ARG_IF, c->next)))) c->next++;
+    int64_t id = query_hidden_id(QH_ARG_IF, c->next++);
+    ray_t* err = NULL;
+    if (c->update) {
+        ray_t* t = ray_table_add_col(c->tbl, id, v);
+        c->tbl = t && !RAY_IS_ERR(t) ? t : NULL;
+        if (!c->tbl) err = t ? t : ray_error("oom", NULL);
+    } else if (ray_env_set_local_rows(id, v, 1) != RAY_OK) {
+        err = ray_error("oom", NULL);
+    }
+    ray_release(v);
+    ray_t* name = err ? err : ray_sym(id);
+    if (name && !RAY_IS_ERR(name)) return name;
+    c->oom = name ? name : ray_error("oom", NULL);
+    return NULL;
+}
+
+/* `e` with each `if` over the rows in a helper's argument (`in_arg`)
+ * replaced by the hidden name of its value; `e` itself, retained, when it
+ * holds none; NULL when one has no such value (arg_if_value), or c->oom.
+ * Only forms always evaluated are entered: the arguments of a call, the
+ * statements of a `do`, the expression of a `try`, the first operand of
+ * `and` and `or`, the first condition of an `if`.  An arm is not: a call in
+ * it stays lazy.  Without `c` nothing is evaluated: NULL at the first such
+ * `if`. */
+static ray_t* arg_ifs_walk(ray_t* e, ray_t* tbl, arg_ifs_t* c, bool in_arg, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 32) {
+        if (e) ray_retain(e);
+        return e;
+    }
+    ray_t** es = (ray_t**)ray_data(e);
+    int64_t end = e->len;
+    if (rw_if_kind(e, tbl)) {
+        if (in_arg && update_if_reads_row(e, tbl, 0)) {
+            ray_t* v = c ? arg_if_value(e, c) : NULL;
+            return v ? arg_if_name(v, c) : NULL;
+        }
+        end = 2;
+    } else if (helper_call_head(es[0], tbl)) {
+        in_arg = true;
+    } else if (!update_spread_head(es[0])) {
+        int kind = rw_call_kind(e, tbl);
+        if (kind == RW_CALL_NONE || kind == RW_CALL_LET) { ray_retain(e); return e; }
+        if (kind == RW_CALL_LOGIC || kind == RW_CALL_TRY) end = 2;
+    }
+    ray_t* out = NULL;
+    for (int64_t i = 1; i < end; i++) {
+        ray_t* x = arg_ifs_walk(es[i], tbl, c, in_arg, depth + 1);
+        if (!x) { if (out) ray_release(out); return NULL; }
+        if (x != es[i] && !out) {
+            out = ray_list_new((int32_t)e->len);
+            for (int64_t j = 0; j < e->len && out && !RAY_IS_ERR(out); j++) out = ray_list_append_take(out, es[j]);
+            if (!out || RAY_IS_ERR(out)) {
+                ray_release(x);
+                c->oom = out ? out : ray_error("oom", NULL);
+                return NULL;
+            }
+            out->attrs = e->attrs;
+        }
+        if (out) { ray_t** os = (ray_t**)ray_data(out); ray_release(os[i]); os[i] = x; }
+        else ray_release(x);
+    }
+    if (!out) { ray_retain(e); return e; }
+    return out;
+}
+
+/* Does `e` give a helper such an `if`, and may the `if` be evaluated ahead
+ * of the call: no effect in `e`, and no name it binds that the `if` reads? */
+static bool arg_ifs_any(ray_t* e, ray_t* tbl) {
+    if (!tbl || tbl->type != RAY_TABLE || ray_table_nrows(tbl) < 1 || !query_expr_has_helper(e)) return false;
+    ray_t* x = arg_ifs_walk(e, tbl, NULL, false, 0);
+    if (x) { ray_release(x); return false; }
+    return !query_text_lets(e, 0) && update_expr_effect_free(e);
+}
+
+static ray_t* query_eval_bound_ifs(ray_t* e, ray_t* tbl) {
+    ray_t* v = query_eval_rowwise_if(e, tbl);
+    return v ? v : ray_eval(e);
+}
+
 /* ray_eval of a query expression with its columns bound: an `if` over a
- * column chooses per row (query_eval_rowwise_if).  The value is the
+ * column chooses per row (query_eval_rowwise_if), one given to a helper
+ * before the call (arg_ifs_walk).  The value is the
  * query's data, so a lazy one is materialized here: a grouped select
  * broadcast a lazy local as its handle into every group's cell, and one
  * that fails to materialize answered cells of it where the same query
  * without by: raised its error (#1881). */
 static ray_t* query_eval_bound(ray_t* e, ray_t* tbl) {
-    ray_t* v = query_eval_rowwise_if(e, tbl);
-    if (!v) v = ray_eval(e);
+    ray_t* v = NULL;
+    if (arg_ifs_any(e, tbl)) {
+        if (ray_env_push_scope() != RAY_OK) return ray_env_scope_limit();
+        arg_ifs_t c = { .tbl = tbl };
+        ray_t* x = arg_ifs_walk(e, tbl, &c, false, 0);
+        v = x ? rw_force(query_eval_bound_ifs(x, tbl)) : c.oom;
+        if (x) ray_release(x);
+        ray_env_pop_scope();
+    }
+    if (!v) v = query_eval_bound_ifs(e, tbl);
     if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);   /* consumes v */
     return v;
 }
@@ -27515,18 +27682,6 @@ static void zero_row_col_names(ray_t* e, ray_t* tbl, int64_t* syms, int* n, int 
     ray_t** es = (ray_t**)ray_data(e);
     for (int64_t i = 0; i < e->len; i++) zero_row_col_names(es[i], tbl, syms, n, cap, depth + 1);
 }
-
-
-static bool update_if_reads_row(ray_t* e, ray_t* tbl, int depth);
-/* One output of an update by: over its groups (update_eval_on_impl):
- * `declined`, the planner declined it for a group, and so would for the
- * next; `cell`, what it declined was an `if` with an arm that gives a cell
- * of a LIST column (ray_if, #2264), with `text` the text type the planner
- * gave that `if` from its other arm (RAY_SYM, RAY_STR), else 0; `one`,
- * the cell the plan met is one value of a type the plan does not hold
- * (ray_if_cell_one), which the evaluator reads whole, as the plan would. */
-typedef struct { bool declined; bool cell; bool one; int8_t text; } update_decl_t;
-static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_decl_t* dag_declined, ray_t* mask);
 
 /* Does an `if` in `e` have a condition naming a column of `tbl`, in it or
  * in a call in it, outside a quoted form?  With the output's aggregates
@@ -47015,12 +47170,36 @@ static bool row_globals_if_arms_agree(ray_t* e, ray_t* tbl) {
     return t2 != 0 && t2 == t3;
 }
 
+/* Is `a` a call of raise, no column of `tbl` hiding the name? */
+static bool arm_is_raise(ray_t* a, ray_t* tbl) {
+    if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len != 2) return false;
+    ray_t* fn = fv_head_builtin(a, tbl);
+    return fn && fn->type == RAY_UNARY && (ray_unary_fn)(uintptr_t)fn->i64 == ray_raise_fn;
+}
+
+/* Is `e` an if each of whose arms the select's if reads row by row
+ * (row_globals_arm_rowwise), or is such an if itself, or a raise, which
+ * gives no value?  Told from the text: no arm runs. */
+static bool row_globals_if_rowwise(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || depth > 16 || !rw_if_kind(e, tbl)) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    for (int64_t i = 2; i < e->len; i += i + 2 < e->len ? 2 : 1)
+        if (!row_globals_arm_rowwise(el[i], tbl, 0) && !row_globals_if_rowwise(el[i], tbl, depth + 1) &&
+            !arm_is_raise(el[i], tbl)) return false;
+    return true;
+}
+
 /* Collects into elem[] the row globals `e` reads elementwise, into other[]
  * those it reads any other way.  A lambda or let body is not descended.
  * `arms`: an if's operands are read elementwise too where its arms have
  * one type; where they have not, the select's if reads the arm it takes
  * whole, and every row global inside the arms is read another way
  * (`opaque`).
+ * `helpers`: ROW_ARG_CALLS, a helper `e` calls takes its argument whole, so
+ * an if given to it, (h (if (> v 1) (+ v V) 0)), is one value per row to be
+ * lined up before the call, whatever types its arms have, where each arm is
+ * read row by row (row_globals_if_rowwise, #3079); ROW_ARG_IN, `e` is in
+ * such an argument; 0, helpers are not looked at.
  * `seen`, the walk's own notes (#2729): a helper written in place holds its
  * argument at every read of the parameter, one form, so with helpers nested
  * the walk met it 4^levels times, and typed the arms of each if met there
@@ -47029,7 +47208,8 @@ static bool row_globals_if_arms_agree(ray_t* e, ray_t* tbl) {
  * and what a list adds does not hang on `elementwise`), so it is walked
  * once.  Notes are taken from FORM_NOTES_PLAIN shared forms on, so a small
  * text pays nothing; without room the walk goes on without them. */
-static void row_globals_walk(ray_t* e, ray_t* tbl, bool elementwise, bool arms, bool opaque,
+enum { ROW_ARG_NONE, ROW_ARG_CALLS, ROW_ARG_IN };
+static void row_globals_walk(ray_t* e, ray_t* tbl, bool elementwise, bool arms, bool opaque, int helpers,
                              ray_t** elem, int* ne, ray_t** other, int* no, int cap,
                              form_notes_t* seen) {
     if (!e) return;
@@ -47050,14 +47230,17 @@ static void row_globals_walk(ray_t* e, ray_t* tbl, bool elementwise, bool arms, 
     if (select_alias_skip_form(el[0])) return;
     if (__atomic_load_n(&e->rc, __ATOMIC_RELAXED) > 1) {
         int64_t done;
-        if (form_note_get(seen, e, 0, opaque, &done)) return;
-        if (++seen->met > FORM_NOTES_PLAIN) form_note_put(seen, e, 0, opaque, 1);
+        int64_t at = (int64_t)opaque | (int64_t)helpers << 1;
+        if (form_note_get(seen, e, 0, at, &done)) return;
+        if (++seen->met > FORM_NOTES_PLAIN) form_note_put(seen, e, 0, at, 1);
     }
-    bool cond = arms && e->len == 4 && ray_is_cond_fn(walk_head_form(el[0]));
-    bool agree = cond && row_globals_if_arms_agree(e, tbl);
+    if (helpers == ROW_ARG_CALLS && helper_call_head(el[0], tbl)) helpers = ROW_ARG_IN;
+    bool in_arg = helpers == ROW_ARG_IN && row_globals_if_rowwise(e, tbl, 0);
+    bool cond = arms && !in_arg && e->len == 4 && ray_is_cond_fn(walk_head_form(el[0]));
+    bool agree = in_arg || (cond && row_globals_if_arms_agree(e, tbl));
     bool ew = head_reads_rows_elementwise(e) || agree;
     for (int64_t i = 1; i < e->len; i++)
-        row_globals_walk(el[i], tbl, ew, arms, opaque || (cond && !agree && i >= 2),
+        row_globals_walk(el[i], tbl, ew, arms, opaque || (cond && !agree && i >= 2), helpers,
                          elem, ne, other, no, cap, seen);
 }
 
@@ -47066,7 +47249,8 @@ static int row_globals_of(ray_t* e, ray_t* tbl, ray_t** out, int cap, bool arms)
     ray_t* other[16];
     int ne = 0, no = 0;
     form_notes_t seen = { 0 };
-    row_globals_walk(e, tbl, false, arms, false, out, &ne, other, &no, cap < 16 ? cap : 16, &seen);
+    int helpers = arms && query_expr_has_helper(e) && query_expr_effect_free(e) ? ROW_ARG_CALLS : ROW_ARG_NONE;
+    row_globals_walk(e, tbl, false, arms, false, helpers, out, &ne, other, &no, cap < 16 ? cap : 16, &seen);
     form_notes_free(&seen);
     int n = 0;
     for (int i = 0; i < ne; i++) {
@@ -71605,6 +71789,35 @@ bool ray_update_zero_lit_fail_fired_for_test(void) { return g_zero_lit_fail_fire
 _Thread_local int64_t ray_update_compile_declines_for_test;
 #endif
 
+/* The update value `expr` over `sub` with each `if` over the rows that a
+ * helper in it is given evaluated first (arg_ifs_walk); NULL when there is
+ * none, or when `expr` keeps the pass row by row: such an `if` has no value
+ * per row of one type, or the call over it fails or gives neither one value
+ * nor one per row.  The length error of the call is the answer: over a
+ * column, the direct call's. */
+static __attribute__((noinline)) ray_t* update_helper_arg_ifs(ray_t* sub, ray_t* expr, bool expand, ray_t* mask) {
+    if (table_has_parted_columns(sub) || !arg_ifs_any(expr, sub)) return NULL;
+    int64_t nrows = ray_table_nrows(sub);
+    arg_ifs_t c = { .tbl = sub, .update = true, .mask = mask };
+    ray_retain(sub);
+    ray_t* x = arg_ifs_walk(expr, sub, &c, false, 0);
+    ray_t* r = c.oom;
+    if (x) {
+        r = update_eval_on_impl(c.tbl, x, expand, NULL, mask);
+        const char* code = r && RAY_IS_ERR(r) ? ray_err_code(r) : NULL;
+        if (code && strcmp(code, "oom") != 0 && strcmp(code, "length") != 0) {
+            rw_swallow(r);
+            r = NULL;
+        } else if (r && !code && !ray_is_atom(r) && (!ray_is_vec(r) || ray_len(r) != nrows)) {
+            ray_release(r);
+            r = NULL;
+        }
+        ray_release(x);
+    }
+    if (c.tbl) ray_release(c.tbl);
+    return r;
+}
+
 static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_decl_t* dag_declined,
                                   ray_t* mask) {
     ray_t* out = closure_out(expr);
@@ -71765,6 +71978,12 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
             }
             if (stripped) return stripped;
             return ray_error("nyi", "update: an if over a column that also aggregates is not supported without the planner");
+        }
+        /* an if over the rows a helper is given: its value first, then the
+         * call over it (#3079) */
+        if (per_row && !cerr) {
+            ray_t* r = update_helper_arg_ifs(sub, expr, expand, mask);
+            if (r) return r;
         }
         if (!per_row) {
             if (ray_env_push_query_scope() != RAY_OK) {
