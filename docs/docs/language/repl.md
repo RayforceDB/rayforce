@@ -93,7 +93,7 @@ All commands start with `:` and are handled before expression evaluation.
 | `:q` | `:quit` | Exit the REPL. |
 | `:ns` |  | List all namespaces with descriptions. `:ns .sys` lists members with FQN, args, and summaries. |
 | `:example NAME` |  | Show practical usage examples for a builtin. |
-| `:syntax [TOPIC]` |  | Syntax reference: `set`, `fn`, `if`, `do`, `types`, `table`, `select`, `update`, `query`. |
+| `:syntax [TOPIC]` |  | Syntax reference: `set`, `fn`, `if`, `do`, `types`, `table`, `select`, `update`, `query`, `semantics`. |
 | `:howto [TOPIC]` |  | Task-oriented recipes: `join`, `csv`, `filter`, `aggregate`, `dml`, `persist`, `function`, `files`, `temporal`. |
 | `:tutorial` |  | Interactive guided tour for beginners. |
 | `:related NAME` |  | Show related functions to explore next. |

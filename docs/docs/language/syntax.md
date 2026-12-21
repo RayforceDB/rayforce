@@ -2,6 +2,8 @@
 
 Rayfall is a Lisp-like query language with prefix notation, rich scalar types, columnar vectors, and first-class tables. The parser produces `ray_t` objects directly with no separate AST.
 
+Runtime semantics that are not literal syntax — evaluation of vector literals, scoping (`set` vs `let`), null comparison rules, and the f64 print paths — are summarized in the REPL with `:syntax semantics`.
+
 ## Atoms
 
 Atoms are scalar values. Rayfall supports a wide range of types, each with a distinct literal syntax.
