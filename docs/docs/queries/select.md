@@ -787,6 +787,16 @@ row, one applied to a constant or a global, or passed in as an argument, and
 one nested more than 64 forms deep in the body keep the per-row call
 ([#1673](https://github.com/RayforceDB/rayforce/issues/1673)).
 
+An `if` over the rows given to such a helper is one value per row before the
+helper is called, in a `select` and an `update` alike: with `N` a global vector
+as long as the table and `A` bound to `(fn [x] (let y (+ x x)) (sum y))`,
+`(A (if (> v 1) (+ v N) 0))` sums the values the rows take, those `where:` keeps
+or each group's, as `(A (+ v N))` does, and an arm no row takes is not run. An
+`update` called the helper once per row, reading `N` whole in each. In an
+`update` with an effect, or with an arm that is itself a whole vector in each
+row, `(reverse N)`, the helper is still called per row
+([#3079](https://github.com/RayforceDB/rayforce/issues/3079)).
+
 ```lisp
 (set t (table [g h] (list [0 1 0 1 0 1] [0N 2 3 0N 5 6])))
 (set H (fn [x] (let q 1) (first x)))
