@@ -134,6 +134,11 @@ bool ray_serde_holds_handle(ray_t* obj);
  * them.  Off by default, per thread; returns the previous setting. */
 bool ray_serde_error_trace(bool on);
 
+/* How many error records with a message this thread has read so far.  The
+ * REPL compares it around a statement: an error that came from a server
+ * names the server's bindings, not this process's. */
+uint64_t ray_serde_errors_read(void);
+
 /* Whether the server-internal marks are written and read, on this thread:
  * a lambda's .sys.trust mark, and a list's literal-fallback mark (a request
  * argument a handler stored, which evaluates to itself).  Off by default, so

@@ -133,6 +133,26 @@ nosuch: not defined
 
 Bare `:?`, `:help` and `:h` list the commands. Scripts and editors ask `.repl.signature` itself, which returns the same facts as a dict.
 
+## Hints for undefined names { #name-hints }
+
+At the prompt, the error for an undefined name is followed by the builtin you may have meant:
+
+```
+‣ mean
+error: name: 'mean' undefined
+hint: did you mean 'avg'?
+‣ join
+error: name: 'join' undefined
+hint: did you mean one of these?
+  left-join: Left join — all left rows, unmatched filled with null
+  inner-join: Inner join — only matching rows from both sides
+```
+
+- **Names from other tools:** `cor` (`pearson_corr`), `mean` (`avg`), `shift` (`lag`), `keys` (`key`), `join` (`left-join` or `inner-join`) and `index` (`at` or `find`). Where two are listed, they do different things.
+- **Typos:** a name of 3 to 32 bytes that is one typo away from exactly one builtin: a character added, dropped or replaced, or two neighbours swapped. When several builtins are that close, there is no hint.
+
+Only builtins are suggested, never your own names, nor a builtin whose name you have bound to something else. The hint is printed only when the REPL reads from and prints to a terminal: scripts, pipes, remote sessions and errors sent back by a server have none, and the error that `try` hands to its handler is unchanged.
+
 ## Profiling with :t
 
 Toggle profiling with `:t`. When active, every evaluation emits a nested span tree showing where time was spent:
