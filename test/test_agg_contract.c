@@ -7135,30 +7135,35 @@ static test_result_t test_len_key_rowwise(void) {
  *     same as F64 with a -0.0 beside the 0.0 (one value, as the dedup's key
  *     folds them); a SYM of 5000 symbols, whose domain is small enough that
  *     the bucket tables are capped at twice it (sym_cap_bound);
- *   few: seven codes; a SYM of seven symbols; a BOOL; a U8 with a 0.
+ *   few: seven codes; a SYM of seven symbols; a BOOL; a U8 with a 0;
+ *   few, then buckets: 30000 values in the group's first rows, 0 after —
+ *     the sample sees a few hundred, a task's table fills and the group
+ *     goes to the buckets.
  * Each count equals the distinct (k, value) rows counted per k, and took
- * its form once. */
+ * its forms once. */
 static test_result_t test_cd_large_group_pool(void) {
-    static const struct { const char* x; bool wide; } cs[] = {
-        { "(* v 2)", true }, { "(* f 2.0)", true }, { "(if (> w 3) s s2)", true },
-        { "(* w 3)", false }, { "(if (> w 3) a b)", false }, { "(> v 300000)", false },
-        { "(as 'U8 (* w 40))", false },
+    /* the ticks of each form: buckets, per-task tables, per-task tables
+     * passed to buckets */
+    static const struct { const char* x; int big, few, fb; } cs[] = {
+        { "(* v 2)", 1, 0, 0 }, { "(* f 2.0)", 1, 0, 0 }, { "(if (> w 3) s s2)", 1, 0, 0 },
+        { "(* w 3)", 0, 1, 0 }, { "(if (> w 3) a b)", 0, 1, 0 }, { "(> v 300000)", 0, 1, 0 },
+        { "(as 'U8 (* w 40))", 0, 1, 0 }, { "(if (< r 30000) r 0)", 1, 0, 1 },
     };
     enum { NC = sizeof(cs) / sizeof(cs[0]) };
     bool eq[NC] = { false };
-    int big[NC], few[NC];
-    for (int c = 0; c < NC; c++) big[c] = few[c] = -1;
+    int big[NC], few[NC], fb[NC];
+    for (int c = 0; c < NC; c++) big[c] = few[c] = fb[c] = -1;
     int64_t cores = ray_pool_get() ? (int64_t)ray_pool_total_workers(ray_pool_get()) : 1;
     ray_pool_destroy();
     bool pool_ok = ray_pool_init_total(4) == RAY_OK;
     ray_t* r = pool_ok ? ray_eval_str(
         "(do (set i (til 1500000)) "
         "(set W (map (fn [x] (format \"s%\" x)) (til 5000))) "
-        "(set TB (table [k v w f s s2 a b] (list (if (< i 1000000) 0 (+ 1 (% i 5000))) "
+        "(set TB (table [k v w f s s2 a b r] (list (if (< i 1000000) 0 (+ 1 (% i 5000))) "
         "  (if (== (% i 89) 0) 0N (% (* i 7919) 600011)) (% i 7) "
         "  (if (== (% i 1013) 0) -0.0 (as 'F64 (if (== (% i 89) 0) 0N (% (* i 7919) 600011)))) "
         "  (as 'SYM (at W (% (* i 7919) 5000))) (as 'SYM (at W (% (* i 104729) 5000))) "
-        "  (as 'SYM (at W (% i 7))) (as 'SYM (at W (+ 7 (% i 5))))))) (set i 0) (set W 0) 0)") : NULL;
+        "  (as 'SYM (at W (% i 7))) (as 'SYM (at W (+ 7 (% i 5)))) i))) (set i 0) (set W 0) 0)") : NULL;
     bool setup_ok = r && !RAY_IS_ERR(r);
     if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
     /* the SYM operand's domain: small enough for the bucket tables' cap */
@@ -7175,6 +7180,7 @@ static test_result_t test_cd_large_group_pool(void) {
         ray_t* got = ray_eval_str(q);
         big[c] = cdb_ticks("count-distinct: large group over the pool");
         few[c] = cdb_ticks("count-distinct: large group of few values over the pool");
+        fb[c] = cdb_ticks("count-distinct: large group of few values passed to buckets");
         g_ray_profile.active = false;
         g_ray_profile.n = 0;
         eq[c] = want && !RAY_IS_ERR(want) && want->type == RAY_I64 && want->len == 5001 &&
@@ -7192,8 +7198,8 @@ static test_result_t test_cd_large_group_pool(void) {
     TEST_ASSERT_TRUE(setup_ok);
     TEST_ASSERT_FMT(sym_dc >= 5000 && sym_dc <= 65536, "SYM operand domain %lld", (long long)sym_dc);
     for (int c = 0; c < NC; c++) {
-        TEST_ASSERT_FMT(big[c] == (cs[c].wide ? 1 : 0) && few[c] == (cs[c].wide ? 0 : 1),
-                        "%s: %d bucket, %d per-task counts", cs[c].x, big[c], few[c]);
+        TEST_ASSERT_FMT(big[c] == cs[c].big && few[c] == cs[c].few && fb[c] == cs[c].fb,
+                        "%s: %d bucket, %d per-task, %d passed-on counts", cs[c].x, big[c], few[c], fb[c]);
         TEST_ASSERT_FMT(eq[c], "%s: counts", cs[c].x);
     }
     PASS();

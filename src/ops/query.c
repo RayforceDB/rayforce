@@ -29213,29 +29213,26 @@ static bool cd_big_wide(const cdpg_buf_par_ctx_t* src, const int64_t* idxs, int6
     return distinct >= CD_BIG_WIDE;
 }
 
-/* A large group of few values: each task dedups its stretch of the
- * group's rows into a table of its own, CD_FEW_CAP slots (64 KB, in
- * cache), and the tables are merged after, so no row is copied and the
+/* A large group of few values: each worker dedups the stretches of the
+ * group's rows it runs into a table of its own, CD_FEW_CAP slots (64 KB,
+ * in cache), and the tables are merged after, so no row is copied and the
  * memory is the tables' whatever the group's size (cd_big_group scatters
- * 8 B a row).  A task whose values pass half its table sets `over` and the
- * others stop: the group has more values than the sample saw. */
+ * 8 B a row).  A worker whose values pass half its table sets `over` and
+ * the others stop: the group has more values than the sample saw. */
 #define CD_FEW_CAP 8192
 typedef struct {
     const cdpg_buf_par_ctx_t* src;
     const int64_t*  idxs;
-    int64_t         grain;
-    int64_t*        sets;       /* [tasks * CD_FEW_CAP] */
-    int64_t*        ns;         /* [tasks * 2]: values, then whether a 0 */
+    int64_t*        sets;       /* [workers * CD_FEW_CAP] */
+    int64_t*        ns;         /* [workers * 2]: values, then whether a 0 */
     _Atomic(int32_t) over;
 } cd_few_ctx_t;
 
 static void cd_few_fn(void* vctx, uint32_t worker_id, int64_t start, int64_t end) {
-    (void)worker_id;
     cd_few_ctx_t* c = (cd_few_ctx_t*)vctx;
-    int64_t t = start / c->grain;
-    int64_t* set = c->sets + t * CD_FEW_CAP;
+    int64_t* set = c->sets + (int64_t)worker_id * CD_FEW_CAP;
     const uint64_t mask = CD_FEW_CAP - 1;
-    int64_t n = 0, zero = 0;
+    int64_t n = c->ns[2 * worker_id], zero = c->ns[2 * worker_id + 1];
     for (int64_t i = start; i < end; i++) {
         if (((i - start) & 65535) == 0 && atomic_load_explicit(&c->over, memory_order_relaxed)) return;
         int64_t v = cd_big_val(c->src, c->idxs[i]);
@@ -29252,24 +29249,22 @@ static void cd_few_fn(void* vctx, uint32_t worker_id, int64_t start, int64_t end
             return;
         }
     }
-    c->ns[2 * t] = n;
-    c->ns[2 * t + 1] = zero;
+    c->ns[2 * worker_id] = n;
+    c->ns[2 * worker_id + 1] = zero;
 }
 
 /* The distinct values of one group's cnt rows idxs by cd_few_fn: -1 when
- * its buffers cannot be had, -2 when a task's table filled (the caller
+ * its buffers cannot be had, -2 when a worker's table filled (the caller
  * then counts the group by cd_big_group). */
 static int64_t cd_big_few(const cdpg_buf_par_ctx_t* src, ray_pool_t* pool,
                           const int64_t* idxs, int64_t cnt) {
     int64_t nw = ray_pool_total_workers(pool);
     int64_t grain = (cnt + nw * 8 - 1) / (nw * 8);
     grain = (grain + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS * RAY_MORSEL_ELEMS;
-    uint32_t tasks = 0;
-    ray_pool_dispatch_geometry(pool, cnt, grain, &tasks, &grain);
-    cd_few_ctx_t c = { .src = src, .idxs = idxs, .grain = grain, .over = 0 };
+    cd_few_ctx_t c = { .src = src, .idxs = idxs, .over = 0 };
     ray_t *s_hdr = NULL, *n_hdr = NULL, *m_hdr = NULL;
-    c.sets = (int64_t*)scratch_calloc(&s_hdr, (size_t)tasks * CD_FEW_CAP * sizeof(int64_t));
-    c.ns = (int64_t*)scratch_alloc(&n_hdr, (size_t)tasks * 2 * sizeof(int64_t));
+    c.sets = (int64_t*)scratch_calloc(&s_hdr, (size_t)nw * CD_FEW_CAP * sizeof(int64_t));
+    c.ns = (int64_t*)scratch_calloc(&n_hdr, (size_t)nw * 2 * sizeof(int64_t));
     int64_t out = -1;
     if (c.sets && c.ns) {
         ray_pool_dispatch_grain(pool, cd_few_fn, &c, cnt, grain);
@@ -29277,14 +29272,14 @@ static int64_t cd_big_few(const cdpg_buf_par_ctx_t* src, ray_pool_t* pool,
         if (atomic_load_explicit(&c.over, memory_order_relaxed)) out = -2;
         else if (!pool_cancelled(pool)) {
             int64_t sum = 0, zero = 0;
-            for (uint32_t t = 0; t < tasks; t++) { sum += c.ns[2 * t]; zero |= c.ns[2 * t + 1]; }
+            for (int64_t w = 0; w < nw; w++) { sum += c.ns[2 * w]; zero |= c.ns[2 * w + 1]; }
             uint64_t cap = 32;
             while (cap < (uint64_t)sum * 2) cap <<= 1;
             int64_t* m = (int64_t*)scratch_calloc(&m_hdr, (size_t)cap * sizeof(int64_t));
             if (m) {
                 uint64_t mask = cap - 1;
                 out = zero;
-                for (uint64_t k = 0; k < (uint64_t)tasks * CD_FEW_CAP; k++) {
+                for (uint64_t k = 0; k < (uint64_t)nw * CD_FEW_CAP; k++) {
                     int64_t v = c.sets[k];
                     if (v == 0) continue;
                     uint64_t slot = cd_big_hash(v) & mask;
@@ -30683,12 +30678,15 @@ static ray_t* count_distinct_per_group_buf(ray_t* inner_expr, ray_t* tbl,
                 if (grp_cnt[gi] == 0 || cc[gi] != 0) continue;
                 if (pool_cancelled(pool) || atomic_load_explicit(&pctx.oom, memory_order_relaxed)) break;
                 const int64_t* gidx = &idx_buf[offsets[gi]];
-                int64_t d = wide[gi] ? -2 : cd_big_few(&pctx, pool, gidx, grp_cnt[gi]);
+                int64_t d = -2;
+                if (!wide[gi]) {
+                    d = cd_big_few(&pctx, pool, gidx, grp_cnt[gi]);
+                    ray_profile_tick(d == -2 ? "count-distinct: large group of few values passed to buckets"
+                                             : "count-distinct: large group of few values over the pool");
+                }
                 if (d == -2) {
                     d = cd_big_group(&pctx, pool, gidx, grp_cnt[gi]);
                     ray_profile_tick("count-distinct: large group over the pool");
-                } else {
-                    ray_profile_tick("count-distinct: large group of few values over the pool");
                 }
                 if (d < 0) atomic_store_explicit(&pctx.oom, 1, memory_order_relaxed);
                 else odata[gi] = d;
