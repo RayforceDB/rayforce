@@ -49,6 +49,7 @@
 #include "store/splay.h"   /* a table open leaves the symbol file unread */
 #include "store/part.h"    /* ray_read_parted: like over a parted column */
 #include "ops/agg_engine.h"  /* ray_agg_engine_v2: the grouping that takes the dense-array path */
+#include "ops/fused_topk.h"   /* ray_fused_topk_counters: the query took the fused top-k */
 #include "core/pool.h"   /* the batch intern probes on the pool */
 #include "core/platform.h"   /* ray_thread_create: lookups against a reservation */
 #include "core/profile.h"    /* ray_profile_now_ns: their bounded wait */
@@ -3647,12 +3648,16 @@ static test_result_t test_domain_preload_named_fused(void) {
     (void)ray_test_rm_rf(dir);
     char sym[1100], q[4096];
     snprintf(sym, sizeof sym, "%s/c.sym", dir);
+    /* u, after t, puts the file's last entry ~10 MB past s's: beyond any
+     * read-ahead or read-around window of s's faults */
+    const char* pad = "0123456789012345678901234567890123456789012345678901234567890123";
     snprintf(q, sizeof q,
              "(do (set n 150000)"
-             " (set T (table [s t g] (list (as 'SYMBOL (map (fn [i] (format \"sa-%%-x\" i)) (til n)))"
-             " (as 'SYMBOL (map (fn [i] (format \"tb-%%-y\" i)) (til n))) (til n))))"
+             " (set T (table [s t u g] (list (as 'SYMBOL (map (fn [i] (format \"sa-%%-x\" i)) (til n)))"
+             " (as 'SYMBOL (map (fn [i] (format \"tb-%%-y\" i)) (til n)))"
+             " (as 'SYMBOL (map (fn [i] (format \"uc-%%-%s\" i)) (til n))) (til n))))"
              " (.db.splayed.set \"%s/c/\" T \"%s\" {compress: true})"
-             " (set T 0) (set pnf_t (.db.splayed.get \"%s/c/\" \"%s\")) 0)", dir, sym, dir, sym);
+             " (set T 0) (set pnf_t (.db.splayed.get \"%s/c/\" \"%s\")) 0)", pad, dir, sym, dir, sym);
     ray_t* r = ray_eval_str(q);
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
     ray_release(r);
@@ -3665,8 +3670,8 @@ static test_result_t test_domain_preload_named_fused(void) {
     ray_sym_domain_raw_t raw;
     TEST_ASSERT_TRUE(ray_sym_domain_raw_pin(dom, &raw) && raw.ib);
     size_t sl = 0;
-    const char* last = ray_sym_domain_raw_str(&raw, raw.count - 1, &sl);   /* t's last string */
-    TEST_ASSERT_TRUE(last != NULL && sl > 3 && memcmp(last, "tb-", 3) == 0);
+    const char* last = ray_sym_domain_raw_str(&raw, raw.count - 1, &sl);   /* u's last string */
+    TEST_ASSERT_TRUE(last != NULL && sl > 3 && memcmp(last, "uc-", 3) == 0);
     struct stat st;
     TEST_ASSERT_EQ_I(stat(sym, &st), 0);
     ray_vm_release((void*)raw.map, (size_t)st.st_size);
@@ -3675,16 +3680,25 @@ static test_result_t test_domain_preload_named_fused(void) {
     close(fd);
     TEST_ASSERT_TRUE(ray_sym_domain_raw_cold(&raw));
     g_preload_ev = 0; g_named_ev = 0;
+    uint64_t ran = 0, declined = 0;
+    ray_fused_topk_counters_reset();
     /* i with a 7 (sa-<i>-x), first five by g: 7 17 27 37 47 */
     TEST_ASSERT_TRUE(dom_named_count("(sum (at (select {from: pnf_t where: (like s \"sa-*7*-*\") asc: g take: 5}) 'g))", 135));
+    ray_fused_topk_counters(&ran, &declined);
+    TEST_ASSERT_EQ_I(ran, 1);
+    TEST_ASSERT_EQ_I(declined, 0);
     TEST_ASSERT_EQ_I(g_named_ev, 0);
     TEST_ASSERT_EQ_I(g_preload_ev, 0);
     TEST_ASSERT_FALSE(ray_vm_resident(last, 1));
     TEST_ASSERT_TRUE(ray_sym_domain_raw_cold(&raw));
     /* no row passes: the heaps never fill, nothing is pruned and the like
      * runs over every row of s, faulting s's entries as it goes -- still
-     * nothing read ahead, t's entries left cold */
+     * nothing read ahead, u's entries left cold */
+    ray_fused_topk_counters_reset();
     TEST_ASSERT_TRUE(dom_named_count("(count (select {from: pnf_t where: (like s \"sa-*nosuch*\") asc: g take: 5}))", 0));
+    ray_fused_topk_counters(&ran, &declined);
+    TEST_ASSERT_EQ_I(ran, 1);
+    TEST_ASSERT_EQ_I(declined, 0);
     TEST_ASSERT_EQ_I(g_named_ev, 0);
     TEST_ASSERT_EQ_I(g_preload_ev, 0);
     TEST_ASSERT_FALSE(ray_vm_resident(last, 1));
