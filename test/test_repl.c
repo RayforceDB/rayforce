@@ -756,7 +756,7 @@ static test_result_t test_repl_create_inherits_profile(void) {
  * ray_repl_t* has term==NULL and ray_repl_run picks the run_piped
  * branch.  This is the only seam through which piped semantics are
  * unit-testable without a child process. */
-static int run_piped_with_input(const char* script) {
+static int run_piped_impl(const char* script, bool mute) {
     int p[2];
     if (pipe(p) != 0) return -1;
 
@@ -776,13 +776,13 @@ static int run_piped_with_input(const char* script) {
     clearerr(stdin);
 
     mute_state_t m;
-    begin_mute(&m);
+    if (mute) begin_mute(&m);
     ray_repl_t* repl = ray_repl_create(NULL);
     if (repl) {
         ray_repl_run(repl);
         ray_repl_destroy(repl);
     }
-    end_mute(&m);
+    if (mute) end_mute(&m);
 
     /* Restore stdin. */
     fflush(stdin);
@@ -790,6 +790,10 @@ static int run_piped_with_input(const char* script) {
     close(saved_in);
     clearerr(stdin);
     return repl ? 0 : -1;
+}
+
+static int run_piped_with_input(const char* script) {
+    return run_piped_impl(script, true);
 }
 
 /* ─── REPL children: a fresh process, never a forked copy ─────────── */
@@ -1974,6 +1978,15 @@ static test_result_t test_repl_syntax(void) {
     if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
     cap_end(saved, path, buf, sizeof buf);
     TEST_ASSERT_FMT(strstr(buf, "Lisp-like") != NULL, "no overview in bare :syntax");
+    TEST_ASSERT_FMT(strstr(buf, "semantics") != NULL, "overview does not list the semantics topic");
+
+    /* :syntax fn — multi-expression example uses let, not set (#3086) */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("syntax fn", strlen("syntax fn"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "(let y (* x 2))") != NULL, "fn example does not use let");
+    TEST_ASSERT_FMT(strstr(buf, "(set y (* x 2))") == NULL, "fn example still uses set");
 
     /* :syntax select — query DSL */
     saved = cap_begin(path, sizeof path);
@@ -1991,6 +2004,16 @@ static test_result_t test_repl_syntax(void) {
     TEST_ASSERT_FMT(strstr(buf, "Vector:") != NULL, "no Vector: in :syntax types");
     TEST_ASSERT_FMT(strstr(buf, "Dict:") != NULL, "no Dict: in :syntax types");
 
+    /* :syntax semantics — evaluation, scoping, nulls, output (#3086) */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("syntax semantics", strlen("syntax semantics"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "six significant digits") != NULL, "no println precision in :syntax semantics");
+    TEST_ASSERT_FMT(strstr(buf, "→ LIST") != NULL, "no vector/list contrast in :syntax semantics");
+    TEST_ASSERT_FMT(strstr(buf, "let did not leak") != NULL, "no let scoping demo in :syntax semantics");
+    TEST_ASSERT_FMT(strstr(buf, "→ i32") != NULL, "no temporal type in :syntax semantics");
+
     /* :syntax unknown — lists available topics */
     saved = cap_begin(path, sizeof path);
     r = ray_syscmd_dispatch("syntax zznope", strlen("syntax zznope"), &ctx, false);
@@ -1999,6 +2022,133 @@ static test_result_t test_repl_syntax(void) {
     TEST_ASSERT_FMT(strstr(buf, "unknown topic") != NULL, "no error for unknown syntax topic");
 
     ray_repl_destroy(repl);
+    PASS();
+}
+
+/* `:syntax semantics` — behavioral coverage (#3086 review): the documented
+ * expressions evaluate to the documented results. Assertions are boolean
+ * evals, so they check values rather than wording. Global names are unique
+ * because tests share a worker process. */
+static bool sem_eval_true(const char* expr) {
+    ray_t* r = ray_eval_str(expr);
+    bool ok = r && !RAY_IS_ERR(r) && r->type == -RAY_BOOL && r->b8;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    return ok;
+}
+
+static test_result_t test_repl_syntax_semantics_eval(void) {
+    ray_t* r;
+
+    /* (list ...) answers a LIST; as converts it to a typed vector */
+    TEST_ASSERT_FMT(sem_eval_true("(== (type (list 5 1)) 'LIST)"), "list is not LIST");
+    TEST_ASSERT_FMT(sem_eval_true("(== (type (as 'I64 (list 5 1))) 'I64)"), "as I64 did not convert");
+
+    /* vector if keeps the type; a scalar if inside map with a generic null does not */
+    TEST_ASSERT_FMT(sem_eval_true("(== (type (if [true false] [1.0 2.0] null)) 'F64)"), "vector if is not F64");
+    TEST_ASSERT_FMT(sem_eval_true("(== (type (map (fn [v] (if (> v 1.0) v null)) [1.0 2.0])) 'LIST)"), "map null if is not LIST");
+    TEST_ASSERT_FMT(sem_eval_true("(== (type (map (fn [v] (if (> v 1.0) v 0Nf)) [1.0 2.0])) 'F64)"), "map 0Nf if is not F64");
+
+    /* batched dict lookup answers LIST; as converts it; a scalar missing key is null */
+    TEST_ASSERT_FMT(sem_eval_true("(== (type (at (dict [a b] [1.5 2.5]) [a b])) 'LIST)"), "batched lookup is not LIST");
+    TEST_ASSERT_FMT(sem_eval_true("(== (type (as 'F64 (at (dict [a b] [1.5 2.5]) [a b]))) 'F64)"), "as on lookup is not F64");
+    TEST_ASSERT_FMT(sem_eval_true("(nil? (at (dict [a b] [1.5 2.5]) 'c))"), "missing key is not null");
+
+    /* nulls: typed nulls rank lowest, equality accepts the generic null,
+     * == does not vectorize, nil? does */
+    TEST_ASSERT_FMT(sem_eval_true("(< 0Nf 1)"), "typed null did not rank lowest");
+    TEST_ASSERT_FMT(sem_eval_true("(not (== 1 null))"), "equality with null gave true");
+    TEST_ASSERT_FMT(sem_eval_true("(not (== (lag [1.0 2.0]) null))"), "== vectorized");
+    TEST_ASSERT_FMT(sem_eval_true("(== (at (nil? (lag [1.0 2.0])) 0) true)"), "nil? did not vectorize");
+
+    /* date subtraction answers i32 days */
+    TEST_ASSERT_FMT(sem_eval_true("(== (type (- 2025.01.20 2025.01.15)) 'i32)"), "date diff is not i32");
+
+    /* scoping: let does not leak, parameters shadow, globals are preserved */
+    r = ray_eval_str("(set _sem_y 7)");
+    TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "set _sem_y failed");
+    ray_release(r);
+    r = ray_eval_str("(set _sem_g (fn [a] (let _sem_y 99) (+ a _sem_y)))");
+    TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "set _sem_g failed");
+    ray_release(r);
+    TEST_ASSERT_FMT(sem_eval_true("(== (_sem_g 1) 100)"), "let fn gave a wrong result");
+    TEST_ASSERT_FMT(sem_eval_true("(== _sem_y 7)"), "let leaked into the global");
+    TEST_ASSERT_FMT(sem_eval_true("(== ((fn [_sem_y] (+ _sem_y 1)) 5) 6)"), "parameter shadowing failed");
+    TEST_ASSERT_FMT(sem_eval_true("(== _sem_y 7)"), "parameter leaked into the global");
+
+    /* intentional errors, tested separately from the runnable examples */
+    r = ray_eval_str("(>= null 2025.01.01)");
+    TEST_ASSERT_FMT(r && RAY_IS_ERR(r), "generic null ordering comparison did not error");
+    if (r) ray_error_free(r);
+    r = ray_eval_str("[(+ 1 2)]");
+    TEST_ASSERT_FMT(r && RAY_IS_ERR(r), "call inside a vector literal did not error");
+    if (r) ray_error_free(r);
+
+    PASS();
+}
+
+/* `:syntax semantics` paste regression (#3086 review, second round): render
+ * the topic, feed its indented lines UNCHANGED through the piped REPL, and
+ * compare the printed answers with the trailing "; → X" / "; prints X"
+ * annotations as one contiguous block. Dropping the ";" from an annotation
+ * breaks both the parse and this comparison; a runnable line without an
+ * annotation fails the extraction. Intentional errors live in prose, not in
+ * the pasted lines. */
+static test_result_t test_repl_syntax_semantics_paste(void) {
+    /* Render the topic. */
+    ray_repl_t* repl = ray_repl_create(NULL);
+    TEST_ASSERT_NOT_NULL(repl);
+    ray_syscmd_ctx_t ctx = { repl, false };
+    char path[256];
+    static char topic[8192];
+    int saved = cap_begin(path, sizeof path);
+    ray_t* r = ray_syscmd_dispatch("syntax semantics", strlen("syntax semantics"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, topic, sizeof topic);
+    ray_repl_destroy(repl);
+
+    /* Collect the runnable lines (indented, non-blank) unchanged, plus their
+     * annotated expectations; every runnable line must carry one. */
+    static char input[8192];
+    static char expected[64][128];
+    static char block[8192];
+    size_t in_len = 0, block_len = 0;
+    int n = 0;
+    for (char* p = topic; *p; ) {
+        char* nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        if (p[0] == ' ' && p[1] == ' ' && p[2] != '\0') {
+            char* mark = strstr(p, "; → ");
+            size_t mark_len = strlen("; → ");
+            if (!mark) { mark = strstr(p, "; prints "); mark_len = strlen("; prints "); }
+            TEST_ASSERT_FMT(mark != NULL, "runnable line without annotation: %.64s", p);
+            const char* exp = mark + mark_len;
+            TEST_ASSERT_FMT(n < 64 && strlen(exp) < 128, "too many or long annotations");
+            strcpy(expected[n], exp);
+            size_t el = strlen(expected[n]);
+            while (el > 0 && (expected[n][el-1] == ' ' || expected[n][el-1] == '\r' || expected[n][el-1] == '\t'))
+                expected[n][--el] = '\0';
+            int w = snprintf(input + in_len, sizeof input - in_len, "%s\n", p);
+            TEST_ASSERT_FMT(w > 0 && in_len + (size_t)w < sizeof input, "input overflow");
+            in_len += (size_t)w;
+            w = snprintf(block + block_len, sizeof block - block_len, "%s\n", expected[n]);
+            TEST_ASSERT_FMT(w > 0 && block_len + (size_t)w < sizeof block, "block overflow");
+            block_len += (size_t)w;
+            n++;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    TEST_ASSERT_FMT(n >= 40, "too few runnable lines extracted: %d", n);
+
+    /* Feed the lines unchanged through the piped REPL, capturing stdout. */
+    static char out[8192];
+    saved = cap_begin(path, sizeof path);
+    int rc = run_piped_impl(input, false);
+    cap_end(saved, path, out, sizeof out);
+    TEST_ASSERT_EQ_I(rc, 0);
+
+    /* The printed answers must appear as one contiguous block, in order. */
+    TEST_ASSERT_FMT(strstr(out, block) != NULL, "pasted output does not match the annotations");
     PASS();
 }
 
@@ -4176,6 +4326,8 @@ const test_entry_t repl_entries[] = {
     { "repl/ns",                        test_repl_ns,                            repl_setup, repl_teardown },
     { "repl/example",                   test_repl_example,                       repl_setup, repl_teardown },
     { "repl/syntax",                    test_repl_syntax,                        repl_setup, repl_teardown },
+    { "repl/syntax_semantics_eval",     test_repl_syntax_semantics_eval,         repl_setup, repl_teardown },
+    { "repl/syntax_semantics_paste",    test_repl_syntax_semantics_paste,        repl_setup, repl_teardown },
     { "repl/howto",                     test_repl_howto,                         repl_setup, repl_teardown },
     { "repl/tutorial_related",          test_repl_tutorial_related,              repl_setup, repl_teardown },
     { "repl/inspect/str_vector_opts",   test_repl_inspect_str_vector_opts,       repl_setup, repl_teardown },
