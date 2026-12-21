@@ -244,8 +244,34 @@ Supported *keys* shapes:
 
 Supported *vals* shapes:
 
-- A typed vector when every value shares one atom type (the form `group` emits — its index columns happen to all be `RAY_I64` vectors held inside a `RAY_LIST`; see below).
-- A `RAY_LIST` when values are heterogeneous, are themselves containers (vectors / dicts / tables / functions), or need to stay unevaluated.  Dict literals always use this shape because the parser leaves expression values unevaluated until probed.
+- A typed vector when every value shares one atom type.  `ray_dict_new` keeps a typed vals vector it is given, `(read-limits)` returns its `I64` limits this way, and `ser` / `de` keep the shape.  Upserting a key, or removing a key that is present, stores the vals as a `RAY_LIST`; removing a missing key leaves the dict unchanged.
+
+  ```lisp
+  ray> (type (value (read-limits)))
+  I64
+  ray> (type (value (de (ser (read-limits)))))
+  I64
+  ray> (type (value (remove (read-limits) 'alloc)))
+  LIST
+  ```
+- A `RAY_LIST` when values are heterogeneous, are themselves containers (vectors / dicts / tables / functions), or need to stay unevaluated.  Dict literals always use this shape because the parser leaves expression values unevaluated until probed.  `(dict keys vals)` also always stores a `RAY_LIST`, even for a typed `vals` vector.  `group` returns this shape too: a `RAY_LIST` whose items are `RAY_I64` index vectors, one per distinct key.
+
+The outer values of a `group` result are a `LIST`; each item is an `I64` vector.  A numeric function that wants one vector of numbers rejects the outer list, so apply it to each item:
+
+```lisp
+ray> (group [1 1 2])
+{1:[0 1] 2:[2]}
+ray> (type (value (group [1 1 2])))
+LIST
+ray> (type (at (value (group [1 1 2])) 0))
+I64
+ray> (map count (value (group [1 1 2])))
+[2 1]
+ray> (sum (value (group [1 1 2])))
+error: type: sum: list elements must be numeric, got I64; usage: (sum <x: num, atom, vector or list>)
+ray> (type (value (dict ['a 'b] [1 2])))
+LIST
+```
 
 The `{…}` literal is the convenient surface but is narrower than the API.  The parser only emits two key shapes:
 
