@@ -510,11 +510,13 @@ static const char* ns_desc(const char* name, size_t len) {
 }
 
 /* Print one level of a namespace: leaf functions with FQN + args + summary,
- * sub-namespaces with a member count and drill-down hint. No recursion. */
-static void print_ns_flat(const char* ns_path, size_t ns_len,
+ * sub-namespaces with a member count and drill-down hint. No recursion.
+ * Returns the number of entries actually printed (excludes skipped long names). */
+static int64_t print_ns_flat(const char* ns_path, size_t ns_len,
                            ray_t* keys, bool color) {
-    if (!keys || RAY_IS_ERR(keys) || keys->type != RAY_SYM || keys->len == 0) return;
+    if (!keys || RAY_IS_ERR(keys) || keys->type != RAY_SYM || keys->len == 0) return 0;
 
+    int64_t printed = 0;
     for (int64_t i = 0; i < keys->len; i++) {
         int64_t kid = ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);
         ray_t* kstr = ray_sym_str(kid);
@@ -562,6 +564,7 @@ static void print_ns_flat(const char* ns_path, size_t ns_len,
             if (desc) fprintf(stdout, "      %s\n", desc);
             if (color) fprintf(stdout, "\033[0m");
             if (val) ray_release(val);
+            printed++;
             continue;
         }
 
@@ -619,7 +622,9 @@ static void print_ns_flat(const char* ns_path, size_t ns_len,
         if (s) { if (RAY_IS_ERR(s)) ray_error_free(s); else ray_release(s); }
         if (sig) { if (RAY_IS_ERR(sig)) ray_error_free(sig); else ray_release(sig); }
         if (val) ray_release(val);
+        printed++;
     }
+    return printed;
 }
 
 static ray_t* h_ns(ray_t* arg, ray_syscmd_ctx_t* ctx) {
@@ -752,8 +757,8 @@ static ray_t* h_ns(ray_t* arg, ray_syscmd_ctx_t* ctx) {
     fprintf(stdout, ": %s\n", k);
 
     if (keys && !RAY_IS_ERR(keys) && keys->type == RAY_SYM && keys->len > 0) {
-        print_ns_flat(lookup, lookup_len, keys, color);
-        fprintf(stdout, "(%lld names)\n", (long long)keys->len);
+        int64_t printed = print_ns_flat(lookup, lookup_len, keys, color);
+        fprintf(stdout, "(%lld names)\n", (long long)printed);
     } else {
         fprintf(stdout, "  (empty)\n");
     }
