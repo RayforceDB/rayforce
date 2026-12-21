@@ -1870,6 +1870,207 @@ static test_result_t test_compile_nested_helper_mixed_vector_linear(void) {
 }
 
 /* ════════════════════════════════════════════════════════════════════
+ * 29a''''. update by: over (+ v N) where a group's rows match N's three
+ *     values (#2729): the update asks whether an if's condition reads a
+ *     whole-column verb (update_cond_whole), and the purity walk of that
+ *     condition met the shared argument once per read at every level.
+ * ════════════════════════════════════════════════════════════════════ */
+#ifdef DEBUG
+typedef struct { uint64_t visits, names, notes; ray_t* r; } cond_walk_t;
+/* The purity walk of the update `query` of `helper` nested `levels` deep
+ * over `arg`, with the notes on or off; its answer formatted, owned. */
+static cond_walk_t nested_cond_walk(const char* query, const char* helper, const char* arg, int levels, bool notes) {
+    char e[1024], t[1536], q[2048];
+    int n = 0;
+    for (int i = 0; i < levels; i++) n += snprintf(e + n, sizeof e - (size_t)n, "(%s ", helper);
+    n += snprintf(e + n, sizeof e - (size_t)n, "%s", arg);
+    for (int i = 0; i < levels; i++) n += snprintf(e + n, sizeof e - (size_t)n, ")");
+    snprintf(t, sizeof t, query, e);
+    snprintf(q, sizeof q, "(try (at %s 'r) (fn [e] (list (at e 'code) (at e 'msg) (at e 'usage))))", t);
+    ray_key_pure_cond_visits_for_test = ray_key_pure_cond_names_for_test = ray_key_pure_cond_notes_for_test = 0;
+    ray_key_pure_notes_off_for_test = !notes;
+    ray_t* r = ray_eval_str(q);
+    ray_key_pure_notes_off_for_test = false;
+    cond_walk_t w = { ray_key_pure_cond_visits_for_test, ray_key_pure_cond_names_for_test,
+                      ray_key_pure_cond_notes_for_test, NULL };
+    w.r = r && !RAY_IS_ERR(r) ? ray_fmt(r, 1) : NULL;
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    return w;
+}
+static bool cond_walk_same(const cond_walk_t* a, const cond_walk_t* b) {
+    return a->r && b->r && ray_str_len(a->r) == ray_str_len(b->r) &&
+           !memcmp(ray_str_ptr(a->r), ray_str_ptr(b->r), ray_str_len(a->r));
+}
+static void cond_walk_free(cond_walk_t* w) { if (w->r) ray_release(w->r); w->r = NULL; }
+#endif
+static test_result_t test_compile_nested_helper_cond_walk_noted(void) {
+#ifdef DEBUG
+    EVAL_OK("(set nvU (table [v w k] (list [1 2 3] [10 20 30] [0 0 1])))");
+    EVAL_OK("(set nvU3 (table [v w k] (list [1 2 3] [10 20 30] [0 0 0])))");
+    EVAL_OK("(set nvN [4 5 6])");
+    EVAL_OK("(set nvG (fn [x] (if (> x 1) (+ x x) x)))");
+    EVAL_OK("(set nvT (fn [x] (if (> x 1) (+ x 1) x)))");
+    /* the fixture: nvT reads its parameter three times, 8 levels.  Without
+     * notes the walk met the leaves of (+ v nvN) 3^8 - 1 times, 6,560
+     * names in 18,036 visits; with them a few a level */
+    cond_walk_t on = nested_cond_walk("(update {r: %s from: nvU by: k})", "nvT", "(+ v nvN)", 8, true);
+    cond_walk_t off = nested_cond_walk("(update {r: %s from: nvU by: k})", "nvT", "(+ v nvN)", 8, false);
+    TEST_ASSERT_FMT(off.names == 6560, "%llu names met without notes", (unsigned long long)off.names);
+    TEST_ASSERT_FMT(on.names <= 4 * 8 && on.visits * 16 < off.visits && on.notes > 0,
+                    "%llu names, %llu visits, %llu notes with notes; %llu visits without",
+                    (unsigned long long)on.names, (unsigned long long)on.visits, (unsigned long long)on.notes,
+                    (unsigned long long)off.visits);
+    TEST_ASSERT_TRUE(cond_walk_same(&on, &off));
+    TEST_ASSERT_STR_EQ(ray_str_ptr(on.r), "(length \"expr eval: binary op operand lengths must match, got 2 and 3\" 0Nl)");
+    cond_walk_free(&on); cond_walk_free(&off);
+    /* no note kept (no room for them): the walk as without notes */
+    ray_key_pure_notes_fail_for_test = true;
+    on = nested_cond_walk("(update {r: %s from: nvU by: k})", "nvT", "(+ v nvN)", 8, true);
+    ray_key_pure_notes_fail_for_test = false;
+    TEST_ASSERT_FMT(on.names == 6560 && on.notes == 0, "%llu names, %llu notes kept", (unsigned long long)on.names,
+                    (unsigned long long)on.notes);
+    TEST_ASSERT_STR_EQ(ray_str_ptr(on.r), "(length \"expr eval: binary op operand lengths must match, got 2 and 3\" 0Nl)");
+    cond_walk_free(&on);
+    /* from 2 to 10 levels, both helpers, the same answers as the walk
+     * without notes.  A text with fewer than 16 calls written in place
+     * (FORM_READS: nvT to 5 levels, nvG to 3) takes no note and is walked
+     * as before; from there a level adds four names.  Over nvU3 the
+     * group's three rows match nvN: the update reaches the walk from 10
+     * levels */
+    static const char* const hs[] = { "nvT", "nvG" };
+    for (int h = 0; h < 2; h++) {
+        int from = h ? 4 : 6;
+        for (int l = 2; l <= 10; l++) {
+            on = nested_cond_walk("(update {r: %s from: nvU by: k})", hs[h], "(+ v nvN)", l, true);
+            off = nested_cond_walk("(update {r: %s from: nvU by: k})", hs[h], "(+ v nvN)", l, false);
+            TEST_ASSERT_FMT(cond_walk_same(&on, &off), "%s at %d levels: %s, without notes %s", hs[h], l,
+                            on.r ? ray_str_ptr(on.r) : "?", off.r ? ray_str_ptr(off.r) : "?");
+            if (l < from)
+                TEST_ASSERT_FMT(on.notes == 0 && on.visits == off.visits && on.names == off.names,
+                                "%s at %d levels: %llu notes, %llu visits, %llu without notes", hs[h], l,
+                                (unsigned long long)on.notes, (unsigned long long)on.visits, (unsigned long long)off.visits);
+            else
+                TEST_ASSERT_FMT(on.notes > 0 && on.names <= 4 * (uint64_t)l && on.visits < 1024,
+                                "%s: %llu names, %llu visits, %llu notes at %d levels", hs[h], (unsigned long long)on.names,
+                                (unsigned long long)on.visits, (unsigned long long)on.notes, l);
+            cond_walk_free(&on); cond_walk_free(&off);
+        }
+        for (int l = 10; h == 1 && l <= 11; l++) {
+            on = nested_cond_walk("(update {r: %s from: nvU3 by: k})", hs[h], "(+ v nvN)", l, true);
+            off = nested_cond_walk("(update {r: %s from: nvU3 by: k})", hs[h], "(+ v nvN)", l, false);
+            TEST_ASSERT_FMT(cond_walk_same(&on, &off) && on.r && ray_str_ptr(on.r)[0] == '[',
+                            "%s at %d levels over matching rows: %s, without notes %s", hs[h], l,
+                            on.r ? ray_str_ptr(on.r) : "?", off.r ? ray_str_ptr(off.r) : "?");
+            TEST_ASSERT_FMT(off.names >= 59048 && on.names <= 4 * (uint64_t)l, "%s at %d levels: %llu names, %llu without notes",
+                            hs[h], l, (unsigned long long)on.names, (unsigned long long)off.names);
+            cond_walk_free(&on); cond_walk_free(&off);
+        }
+    }
+    /* What a note may not cover.  A plain form 15 deep is pure read from
+     * depth 0, but not two levels further down, where its leaves pass the
+     * walk's bound of 16: met again there, it is walked again.  Nor is a
+     * form met after a `let` bound a name: (+ v 1) after
+     * (let + (fn [a b] (println a))) calls println.  Nor are forms holding
+     * try, a vector literal or an effect noted; each answer is that of the
+     * walk without notes. */
+    char deep[256];
+    int n = 0;
+    for (int i = 0; i < 14; i++) n += snprintf(deep + n, sizeof deep - (size_t)n, "(+ ");
+    n += snprintf(deep + n, sizeof deep - (size_t)n, "v");
+    for (int i = 0; i < 14; i++) n += snprintf(deep + n, sizeof deep - (size_t)n, " 1)");
+    ray_t* d = ray_parse(deep);
+    ray_t* s = ray_parse("(+ v 1)");
+    ray_t* plus = ray_parse("+");
+    ray_t* dosym = ray_parse("do");
+    ray_t* let = ray_parse("(let + (fn [a b] (println a)))");
+    TEST_ASSERT_TRUE(d && !RAY_IS_ERR(d) && s && !RAY_IS_ERR(s) && plus && plus->type == -RAY_SYM &&
+                     dosym && dosym->type == -RAY_SYM && let && !RAY_IS_ERR(let));
+    ray_t* one = ray_i64(1);
+    ray_t* d1 = ray_list_append_take(ray_list_append_take(ray_list_append_take(ray_list_new(3), plus), d), one);
+    ray_t* d2 = ray_list_append_take(ray_list_append_take(ray_list_append_take(ray_list_new(3), plus), d1), one);
+    ray_t* d3 = ray_list_append_take(ray_list_append_take(ray_list_append_take(ray_list_new(3), plus), d2), one);
+    ray_t* bound = ray_list_new(4);
+    ray_t* parts[] = { dosym, s, let, s };
+    for (int i = 0; i < 4; i++) bound = ray_list_append_take(bound, parts[i]);
+    ray_t* trys = ray_parse("(+ (try (+ v 1) 0) (try (+ v 1) 0))");
+    ray_t* lits = ray_parse("(+ (+ v [7 8 9]) (+ v [7 8 9]))");
+    ray_t* fx = ray_parse("(+ (+ v (println 1)) (+ v (println 1)))");
+    TEST_ASSERT_TRUE(!RAY_IS_ERR(d3) && !RAY_IS_ERR(bound) && trys && !RAY_IS_ERR(trys) && lits && !RAY_IS_ERR(lits) &&
+                     fx && !RAY_IS_ERR(fx));
+    /* walked as an expression: d1 (d at 1, its leaves at 15), then d3 (d
+     * at 3, its leaves at 17) */
+    ray_t* es[] = { d1, d3, s, bound, trys, lits, fx };
+    bool text[] = { false, false, false, false, false, false, false };
+    bool want[] = { true, false, true, false, true, true, false };
+    bool pure[7], plain[7];
+    ray_key_pure_notes_off_for_test = true;
+    ray_key_pure_noted_for_test(es, text, 7, plain);
+    ray_key_pure_notes_off_for_test = false;
+    for (int i = 0; i < 7; i++) TEST_ASSERT_FMT(plain[i] == want[i], "expression %d without notes: %d", i, plain[i]);
+    ray_key_pure_cond_notes_for_test = 0;
+    ray_key_pure_noted_for_test(es, text, 7, pure);
+    for (int i = 0; i < 7; i++) TEST_ASSERT_FMT(pure[i] == want[i], "expression %d with notes: %d", i, pure[i]);
+    TEST_ASSERT_TRUE(ray_key_pure_cond_notes_for_test > 0);
+    /* each alone: a try is not noted, nor the form over it (only the plain
+     * (+ v 1) in each body is), nor a form over a literal vector or an
+     * effect */
+    static const uint64_t want_notes[] = { 2, 0, 0 };
+    for (int i = 4; i < 7; i++) {
+        ray_key_pure_cond_notes_for_test = 0;
+        ray_key_pure_noted_for_test(&es[i], &text[i], 1, &pure[i]);
+        TEST_ASSERT_FMT(pure[i] == want[i] && ray_key_pure_cond_notes_for_test == want_notes[i - 4],
+                        "expression %d: %d, %llu notes", i, pure[i], (unsigned long long)ray_key_pure_cond_notes_for_test);
+    }
+    ray_release(d3); ray_release(bound); ray_release(trys); ray_release(lits); ray_release(fx);
+    PASS();
+#else
+    SKIP("requires the DEBUG walk counters");
+#endif
+}
+
+/* The same walk with each allocation of the query failed in turn: the
+ * answer is the length error or oom, never another, and the notes are
+ * dropped on every path (the sanitizer build sees a leak). */
+static test_result_t test_compile_nested_helper_cond_walk_oom(void) {
+#ifdef DEBUG
+    EVAL_OK("(set nvU (table [v w k] (list [1 2 3] [10 20 30] [0 0 1])))");
+    EVAL_OK("(set nvN [4 5 6])");
+    EVAL_OK("(set nvT (fn [x] (if (> x 1) (+ x 1) x)))");
+    const char* src = "(update {r: (nvT (nvT (nvT (nvT (nvT (nvT (+ v nvN))))))) from: nvU by: k})";
+    const char* msg = "expr eval: binary op operand lengths must match, got 2 and 3";
+    ray_mem_trace_t tr;
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    ray_key_pure_cond_notes_for_test = 0;
+    ray_t* r = ray_eval_str(src);
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r) && !strcmp(ray_err_code(r), "length") && !strcmp(ray_err_msg(r), msg));
+    ray_error_free(r);
+    TEST_ASSERT_TRUE(ray_key_pure_cond_notes_for_test > 32);   /* the notes grew their table */
+    int64_t failed = 0;
+    for (int64_t nth = 1; nth <= (int64_t)tr.alloc_count + 4; nth++) {
+        ray_alloc_fail_set_for_test(nth, 1);
+        r = ray_eval_str(src);
+        ray_alloc_fail_set_for_test(0, 0);
+        TEST_ASSERT_FMT(r && RAY_IS_ERR(r), "allocation %lld: no error", (long long)nth);
+        const char* code = ray_err_code(r);
+        if (!strcmp(code, "oom")) failed++;
+        /* the length error, its message too unless its own allocation failed */
+        else TEST_ASSERT_FMT(!strcmp(code, "length") && (!ray_err_msg(r) || !strcmp(ray_err_msg(r), msg)), "allocation %lld: %s %s",
+                             (long long)nth, code, ray_err_msg(r) ? ray_err_msg(r) : "");
+        ray_error_free(r);
+        ray_error_clear();
+    }
+    TEST_ASSERT_TRUE(failed > 0);
+    r = ray_eval_str(src);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r) && !strcmp(ray_err_code(r), "length") && !strcmp(ray_err_msg(r), msg));
+    ray_error_free(r);
+    PASS();
+#else
+    SKIP("requires the allocation test seam (DEBUG)");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
  * 29b. the scan for a window that may bind a name (#2081) holds the guard
  *     too: it walks the body before any of it compiles, through the forms
  *     in tail position and then into each, so on a 128 KB thread the
@@ -2539,6 +2740,8 @@ const test_entry_t compile_entries[] = {
     { "compile/nested_helper_group_eval_linear", test_compile_nested_helper_group_eval_linear, compile_setup, compile_teardown },
     { "compile/nested_helper_where_walk_linear", test_compile_nested_helper_where_walk_linear, compile_setup, compile_teardown },
     { "compile/nested_helper_mixed_vector_linear", test_compile_nested_helper_mixed_vector_linear, compile_setup, compile_teardown },
+    { "compile/nested_helper_cond_walk_noted", test_compile_nested_helper_cond_walk_noted, compile_setup, compile_teardown },
+    { "compile/nested_helper_cond_walk_oom", test_compile_nested_helper_cond_walk_oom, compile_setup, compile_teardown },
     { "compile/window_scan_small_stack", test_compile_window_scan_small_stack, compile_setup, compile_teardown },
     { "compile/window_spill_alloc_fail", test_compile_window_spill_alloc_fail, compile_setup, compile_teardown },
     { "compile/rebind_other_thread", test_compile_rebind_other_thread, compile_setup, compile_teardown },

@@ -8396,10 +8396,100 @@ static bool registered_builtin_head(const ray_t* h) {
     return false;
 }
 
+/* ---- the purity of one update condition's shared forms (#2729) ----------
+ * A helper written in place holds its argument at every read of the
+ * parameter, so with helpers nested in one another the walk below meets
+ * the innermost argument once per read at every level.  While an update
+ * judges one condition (update_cond_whole), the walk notes each form it
+ * found pure and answers from the note when it meets that form again.
+ * Only a form with nothing in it a binding, a capture or a probe changes:
+ * the walk binds nothing and is in no lambda's body, and the form is the
+ * `if` or a call of a global builtin with no effect that calls no
+ * function, neither bound by a frame, over numeric atoms, names bound by
+ * no frame and holding no function, and forms noted already.  No let,
+ * try, loop, literal vector, helper call or effect is noted.  A note is
+ * found by the form, the depth the walk met it at (its answer depends on
+ * it, as below 16 levels) and the walk's mode; it holds only a walk that
+ * ended pure.  The notes are the condition's own, dropped after it; as
+ * form_once's, none is taken until FORM_READS calls were written in place
+ * of parameters, and when there is no room for them the walk goes on
+ * without. */
+static _Thread_local form_notes_t* g_key_pure_notes;
+#ifdef DEBUG
+_Thread_local uint64_t ray_key_pure_cond_visits_for_test;
+_Thread_local uint64_t ray_key_pure_cond_names_for_test;
+_Thread_local uint64_t ray_key_pure_cond_notes_for_test;
+_Thread_local bool ray_key_pure_notes_off_for_test;
+_Thread_local bool ray_key_pure_notes_fail_for_test;
+#endif
+
+/* The mode a note of a form met under `ctx` is found by, or 0 when the
+ * walk takes none there. */
+static uintptr_t key_note_mode(const key_pure_ctx_t* ctx) {
+#ifdef DEBUG
+    if (ray_key_pure_notes_off_for_test) return 0;
+#endif
+    if (g_form_reads < FORM_READS || ctx->n || ctx->closure || g_probe_body || g_key_hidden_tbl ||
+        g_key_unbound_call_pure) return 0;
+    return (uintptr_t)g_key_col_tbl | 1u | (ctx->clo ? 2u : 0u) | (ctx->top ? 4u : 0u);
+}
+
+/* Whether `id`, a name the walk read pure, is one a note may cover: bound
+ * by no frame, and holding no function. */
+static bool key_note_name(int64_t id, const key_pure_ctx_t* ctx) {
+    if (key_name_bound(id, ctx)) return false;
+    ray_t* v = ray_env_get_global(id);
+    return !v || v->type < RAY_LAMBDA || v->type > RAY_VARY;
+}
+
+/* Note `expr`, which the walk under `mode` found pure at `depth`, when it
+ * is a form a note may cover (above). */
+static __attribute__((noinline)) void key_note_put(ray_t* expr, int depth, uintptr_t mode, const key_pure_ctx_t* ctx) {
+    form_notes_t* f = g_key_pure_notes;
+    ray_t** es = ray_data(expr);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || key_name_bound(h->i64, ctx)) return;
+    if (h->i64 != lead_form_ids()[LF_IF]) {
+        if (key_pure_form(h->i64)) return;
+        ray_t* fn = ray_env_get_global(h->i64);
+        if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || key_impure_builtin(fn, h->i64) ||
+            key_hof_builtin(fn)) return;
+    }
+    for (int64_t i = 1; i < expr->len; i++) {
+        ray_t* a = es[i];
+        int64_t v;
+        if (!a) return;
+        if (a->type == RAY_LIST) {
+            if ((a->attrs & ATTR_QUOTED) || !form_note_get(f, a, mode, depth + 1, &v)) return;
+        } else if (a->type == -RAY_SYM) {
+            if ((a->attrs & ATTR_QUOTED) || !key_note_name(a->i64, ctx)) return;
+        } else if (a->type < -RAY_F64 || a->type > -RAY_BOOL) return;   /* a numeric atom */
+    }
+#ifdef DEBUG
+    if (ray_key_pure_notes_fail_for_test) return;   /* as when there is no room */
+    uint32_t n0 = f->n;
+#endif
+    form_note_put(f, expr, mode, depth, 1);
+#ifdef DEBUG
+    ray_key_pure_cond_notes_for_test += f->n - n0;
+#endif
+}
+
 static bool key_expr_pure(ray_t* expr, int depth, key_pure_ctx_t* ctx) {
     if (!expr) return true;
     if (depth > 16) return false;
     if ((depth & 7) == 0 && walk_short()) return false;
+    uintptr_t note = 0;
+    if (RAY_UNLIKELY(g_key_pure_notes != NULL)) {
+#ifdef DEBUG
+        ray_key_pure_cond_visits_for_test++;
+        if (expr->type == -RAY_SYM) ray_key_pure_cond_names_for_test++;
+#endif
+        if (expr->type == RAY_LIST && expr->len && !(expr->attrs & ATTR_QUOTED) && (note = key_note_mode(ctx))) {
+            int64_t v;
+            if (form_note_get(g_key_pure_notes, expr, note, depth, &v)) return true;
+        }
+    }
     if (expr->type == -RAY_SYM) {
         if (expr->attrs & ATTR_QUOTED) return true;
         return key_name_pure(expr->i64, NULL, 0, depth, ctx);
@@ -8504,6 +8594,7 @@ static bool key_expr_pure(ray_t* expr, int depth, key_pure_ctx_t* ctx) {
         if (!ok) { if (in_cond) ctx->cond--; return false; }
     }
     if (in_cond) ctx->cond--;
+    if (RAY_UNLIKELY(note) && !ctx->n) key_note_put(expr, depth, note, ctx);
     return true;
 }
 
@@ -9802,6 +9893,23 @@ static bool query_text_effect_free(ray_t* expr) {
     key_pure_ctx_t ctx = { NULL, binds, 0, 0, false, false };
     return key_expr_pure(expr, -QUERY_MAX_NEST, &ctx);
 }
+
+#ifdef DEBUG
+/* Test seam (ops.h): the purity of each of `n` expressions in turn, as the
+ * query's text (text[i]) or as an expression, under one condition's notes
+ * (update_cond_whole) of a text past FORM_READS, into pure[i] (#2729). */
+void ray_key_pure_noted_for_test(ray_t* const* es, const bool* text, int n, bool* pure) {
+    form_notes_t notes = { 0 };
+    form_notes_t* up = g_key_pure_notes;
+    uint32_t reads = g_form_reads;
+    g_key_pure_notes = &notes;
+    g_form_reads = FORM_READS;
+    for (int i = 0; i < n; i++) pure[i] = text[i] ? query_text_effect_free(es[i]) : query_expr_effect_free(es[i]);
+    g_form_reads = reads;
+    g_key_pure_notes = up;
+    form_notes_free(&notes);
+}
+#endif
 
 /* An expression with an effect is written in place only when every effect
  * is in the statements before a helper's value (#2074): written with
@@ -70108,6 +70216,25 @@ static bool update_if_cond_whole(ray_t* e, ray_t* tbl, int depth) {
     return false;
 }
 
+/* Is `expr`, an output of an update over `tbl`, read whole for a
+ * whole-column verb in an if's condition (#2858)?  An expression of the
+ * query's own text, no helper in it, has its effects judged as text too
+ * (query_text_effect_free): a condition nested past rw_pure's bound is read
+ * as a shallow one is, as the select reads it.  One that calls a helper
+ * keeps rw_pure alone (a helper inlined in part, past its limit, #2176).
+ * Under by: the purity walks of this one condition note the shared forms
+ * they found pure (g_key_pure_notes), dropped when it is answered (#2729). */
+static bool update_cond_whole(ray_t* expr, ray_t* tbl) {
+    form_notes_t notes = { 0 };
+    form_notes_t* up = g_key_pure_notes;
+    if (g_if_mix.by) g_key_pure_notes = &notes;
+    bool whole = update_if_cond_whole(expr, tbl, 0) &&
+                 (rw_pure(expr, tbl, 0) || (!query_expr_has_helper(expr) && query_text_effect_free(expr)));
+    g_key_pure_notes = up;
+    form_notes_free(&notes);
+    return whole;
+}
+
 /* `expr`, the whole output of an update without by: that the evaluator
  * reads, with its argument spread over the rows (update_spread_fn) when it
  * is an aggregate of an `if` with an effect (#2144): the if's one value
@@ -70637,15 +70764,8 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
          * column, as written alone: the if then chooses per row over its
          * arms' whole values (query_eval_rowwise_if), as in a select (#2118) */
         if (per_row && query_count_running(expr, sub, false, 0) > 0) per_row = 0;
-        /* so does a whole-column verb in an if's condition (#2858).  An
-         * expression of the query's own text, no helper in it, has its
-         * effects judged as text too (query_text_effect_free): a condition
-         * nested past rw_pure's bound is read as a shallow one is, as the
-         * select reads it.  One that calls a helper keeps rw_pure alone
-         * (a helper inlined in part, past its limit, #2176) */
-        if (per_row && update_if_cond_whole(expr, sub, 0) &&
-            (rw_pure(expr, sub, 0) || (!query_expr_has_helper(expr) && query_text_effect_free(expr))))
-            per_row = 0;
+        /* so does a whole-column verb in an if's condition (#2858) */
+        if (per_row && update_cond_whole(expr, sub)) per_row = 0;
         /* str-join of a column in an arm joins the rows, as in a select;
          * row by row it joined each row's own cell (#2168) */
         if (per_row && nrows > 0 && RAY_UNLIKELY(update_helper_or_str_join(expr)) &&
