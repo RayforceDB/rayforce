@@ -2914,6 +2914,13 @@ static void dom_want_named(const ray_sym_domain_raw_t* r, const dom_nr_set_t* s)
     (void)dom_nr_pieces(r, s, pc, &bytes);
     int fd = open(d->path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) { ray_sys_free(pc); return; }
+#if defined(__linux__)
+    /* the pieces are the pages wanted, read as they are: a piece longer
+     * than the device's read-ahead window otherwise starts a sequential
+     * read-ahead that runs up to a window past its end, into the entries
+     * the named read exists to leave cold (2 MB past it on a 2 MB window) */
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
     dom_event(RAY_SYM_DOMAIN_EV_NAMED, d->path);
     dom_nr_ctx_t x = { .fd = fd, .map = r->map, .pc = pc };
     atomic_init(&x.bytes, 0);
