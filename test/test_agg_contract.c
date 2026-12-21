@@ -7128,7 +7128,7 @@ static test_result_t test_len_key_rowwise(void) {
  * one task per group: over 1.5 M rows in 5001 groups, group 0 holds 1 M
  * rows, more than twice a worker's share at 4 workers.  A sample of the
  * group's values picks the form: thousands of values go to value buckets
- * (cd_big_group), a few to per-task tables (cd_big_few).  The operands are
+ * (cd_big_group), a few to per-worker tables (cd_big_few).  The operands are
  * expressions over the columns, which the per-group slices count (a plain
  * column with one dominant group goes to the bounded kernel):
  *   buckets: wide values with nulls and a 0 (v is 0 at row 600011); the
@@ -7137,12 +7137,12 @@ static test_result_t test_len_key_rowwise(void) {
  *     the bucket tables are capped at twice it (sym_cap_bound);
  *   few: seven codes; a SYM of seven symbols; a BOOL; a U8 with a 0;
  *   few, then buckets: 30000 values in the group's first rows, 0 after —
- *     the sample sees a few hundred, a task's table fills and the group
+ *     the sample sees a few hundred, a worker's table fills and the group
  *     goes to the buckets.
  * Each count equals the distinct (k, value) rows counted per k, and took
  * its forms once. */
 static test_result_t test_cd_large_group_pool(void) {
-    /* the ticks of each form: buckets, per-task tables, per-task tables
+    /* the ticks of each form: buckets, per-worker tables, per-worker tables
      * passed to buckets */
     static const struct { const char* x; int big, few, fb; } cs[] = {
         { "(* v 2)", 1, 0, 0 }, { "(* f 2.0)", 1, 0, 0 }, { "(if (> w 3) s s2)", 1, 0, 0 },
@@ -7199,7 +7199,7 @@ static test_result_t test_cd_large_group_pool(void) {
     TEST_ASSERT_FMT(sym_dc >= 5000 && sym_dc <= 65536, "SYM operand domain %lld", (long long)sym_dc);
     for (int c = 0; c < NC; c++) {
         TEST_ASSERT_FMT(big[c] == cs[c].big && few[c] == cs[c].few && fb[c] == cs[c].fb,
-                        "%s: %d bucket, %d per-task, %d passed-on counts", cs[c].x, big[c], few[c], fb[c]);
+                        "%s: %d bucket, %d per-worker, %d passed-on counts", cs[c].x, big[c], few[c], fb[c]);
         TEST_ASSERT_FMT(eq[c], "%s: counts", cs[c].x);
     }
     PASS();

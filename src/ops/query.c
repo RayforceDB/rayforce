@@ -29179,12 +29179,12 @@ static void cd_big_dedup_fn(void* vctx, uint32_t worker_id, int64_t start, int64
  * goes to cd_big_group.  CD_BIG_SAMPLE rows of the group, one at a hashed
  * spot of each stretch (a periodic column does not alias the stride), are
  * deduped until CD_BIG_WIDE distinct values are seen: some 2100 values
- * over the group.  Below that the per-task tables win at any worker count
+ * over the group.  Below that the per-worker tables win at any worker count
  * (16 M rows, 4 workers: 44 ms at 50 values, 55 at 2000, against 125 by
  * buckets and 85 to 330 by one task; 16 workers: 20 and 26 against 47),
- * and they hold the values of one task with room to spare (CD_FEW_CAP / 2
+ * and they hold the values of one worker with room to spare (CD_FEW_CAP / 2
  * each).  A sample that undercounts (a group of mostly one value) sends
- * the group to cd_big_few, which passes it on when a task's table fills. */
+ * the group to cd_big_few, which passes it on when a worker's table fills. */
 #define CD_BIG_SAMPLE 8192
 #define CD_BIG_WIDE   2048
 static bool cd_big_wide(const cdpg_buf_par_ctx_t* src, const int64_t* idxs, int64_t cnt) {
@@ -30649,7 +30649,7 @@ static ray_t* count_distinct_per_group_buf(ray_t* inner_expr, ray_t* tbl,
             /* A group of more than twice a worker's share of the rows, and
              * at least CD_BIG_MIN of them, would hold the dispatch on one
              * worker: such a group is counted over the whole pool after the
-             * dispatch, at a cost of 0 to it — by per-task tables when a
+             * dispatch, at a cost of 0 to it — by per-worker tables when a
              * sample shows few values (cd_big_few), else by value buckets
              * (cd_big_group) — the others one task per group as before. */
             int64_t total = 0, nw = ray_pool_total_workers(pool);
