@@ -26,6 +26,10 @@
 (.sys.exec "out=$(printf '(+ 100 1)\\n' | ./rayforce -f /tmp/rfl_cim/s.rfl 2>&1) || exit 99; [ \"$out\" = 7 ]") -- 0
 ;; one result per balanced submission: two forms on one line print only 7
 (.sys.exec "out=$(printf '(+ 1 2) (+ 3 4)\\n' | ./rayforce 2>&1) || exit 99; [ \"$out\" = 7 ]") -- 0
+;; neither prints the terminal banner or its pointer to the : commands
+;; (#3096): stdout is the results alone and stderr is empty
+(.sys.exec "printf '(+ 1 2)\\n(+ 3 4)\\n' | ./rayforce >/tmp/rfl_cim/out 2>/tmp/rfl_cim/err || exit 99; [ \"$(cat /tmp/rfl_cim/out)\" = \"$(printf '3\\n7')\" ] || exit 98; [ ! -s /tmp/rfl_cim/err ]") -- 0
+(.sys.exec "./rayforce /tmp/rfl_cim/s.rfl </dev/null >/tmp/rfl_cim/out 2>/tmp/rfl_cim/err || exit 99; [ \"$(cat /tmp/rfl_cim/out)\" = 7 ] || exit 98; [ ! -s /tmp/rfl_cim/err ]") -- 0
 ;; a failing script exits 1, its error on stderr
 (.sys.exec "printf '(+ 1 `a)\\n7\\n' > /tmp/rfl_cim/e.rfl; ./rayforce /tmp/rfl_cim/e.rfl </dev/null >/tmp/rfl_cim/out 2>/tmp/rfl_cim/err; [ $? -eq 1 ] || exit 99; [ ! -s /tmp/rfl_cim/out ] || exit 98; grep -q 'Error: parse' /tmp/rfl_cim/err") -- 0
 
