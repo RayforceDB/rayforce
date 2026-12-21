@@ -3681,6 +3681,13 @@ static test_result_t test_domain_preload_named_fused(void) {
     TEST_ASSERT_EQ_I(g_preload_ev, 0);
     TEST_ASSERT_FALSE(ray_vm_resident(last, 1));
     TEST_ASSERT_TRUE(ray_sym_domain_raw_cold(&raw));
+    /* no row passes: the heaps never fill, nothing is pruned and the like
+     * runs over every row of s, faulting s's entries as it goes -- still
+     * nothing read ahead, t's entries left cold */
+    TEST_ASSERT_TRUE(dom_named_count("(count (select {from: pnf_t where: (like s \"sa-*nosuch*\") asc: g take: 5}))", 0));
+    TEST_ASSERT_EQ_I(g_named_ev, 0);
+    TEST_ASSERT_EQ_I(g_preload_ev, 0);
+    TEST_ASSERT_FALSE(ray_vm_resident(last, 1));
     r = ray_eval_str("(not (at (.idx.info pnf_t 's) 'materialized))");   /* still read by range */
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == -RAY_BOOL && r->b8);
     ray_release(r);
