@@ -27,7 +27,20 @@ Start Rayforce as an IPC server with the `-p` flag:
 ./rayforce -p 5000 -U mypassword
 ```
 
-The server runs in the same thread as the REPL. IPC connections are processed between REPL inputs. When piped input is exhausted, the server continues running until interrupted.
+The server runs in the same thread as the REPL. IPC connections are processed between REPL inputs. Which REPL runs, if any, depends on stdin and stdout (see [Starting the REPL](../language/repl.md#starting-the-repl)):
+
+| `-p` with | What happens to stdin |
+|---|---|
+| no script, no `-i`, stdin **and** stdout both not terminals | **Server-only mode.** Prints `no terminal — running in server-only mode` on stderr and runs only the IPC poll loop; stdin is never read or evaluated. This is the shape for systemd `Type=simple`, Docker without `-it`, or `nohup ... > log 2>&1 &`. |
+| stdin a terminal (after the script, if one succeeded or `-i` is given) | The interactive REPL, serving IPC between inputs. Ctrl-D exits the process and the listener closes with it. |
+| stdin not a terminal, and stdout a terminal, or `-i`, or a script that succeeded | The [pipe-mode](../language/repl.md#pipe-mode) line REPL: each balanced submission is evaluated and its one result printed, errors go to stdout. At EOF the server keeps running until stopped. |
+
+Stdin alone picks the interactive or the pipe-mode REPL; stdout is looked at only to choose server-only mode. Non-terminal stdio alone does not select server-only mode: without `-p` there is no listener, and piped stdin (with no script, or after one with `-i`) is read by the pipe-mode REPL, which exits 0 at EOF. A script run without `-p` or `-i` prints only its last value and exits, with code 1 if it fails, and ignores other piped stdin. With `-p` and a script but no `-i`, a script that fails to parse or evaluate is fatal: the listener closes and the process exits non-zero.
+
+```bash
+# Server-only: the notice on stderr, stdin not evaluated
+printf '(println "never")\n' | ./rayforce -p 5000 > server.log 2>&1 &
+```
 
 ## Handshake
 
