@@ -3480,6 +3480,125 @@ static bool pty_write_all(int fd, const void* data, size_t len, int timeout_ms) 
     return true;
 }
 
+/* The editor's prompts, as term.c writes them on POSIX. */
+#define PTY_PROMPT "\033[32m\xe2\x80\xa3\033[0m "
+#define PTY_CONT   "\033[90m\xe2\x80\xa6\033[0m "
+
+/* Submit `line` and read (10 s at most) until the REPL prompts again.
+ * Returns what it printed after the Enter, that prompt included: the
+ * editor's echo of the line ends at the first CRLF.  NULL on a timeout. */
+static const char* pty_submit(int fd, const char* line, char* out, size_t cap) {
+    size_t pos = 0;
+    if (!pty_write_all(fd, line, strlen(line), 1000) ||
+        !pty_write_all(fd, "\r", 1, 1000)) return NULL;
+    for (int waited = 0; waited < 10000 && pos + 1 < cap; ) {
+        ssize_t n = read(fd, out + pos, cap - 1 - pos);
+        if (n <= 0) {
+            if (n < 0 && errno != EAGAIN && errno != EINTR) return NULL;
+            usleep(10 * 1000);
+            waited += 10;
+            continue;
+        }
+        pos += (size_t)n;
+        out[pos] = '\0';
+        const char* reply = strstr(out, "\r\n");
+        if (!reply) continue;
+        reply += 2;
+        size_t rlen = strlen(reply), plen = strlen(PTY_PROMPT);
+        if (rlen >= plen && (strcmp(reply + rlen - plen, PTY_PROMPT) == 0 ||
+                             strcmp(reply + rlen - plen, PTY_CONT) == 0))
+            return reply;
+    }
+    return NULL;
+}
+
+/* Fork a REPL on a pty and read its banner up to the first prompt. */
+static pid_t pty_start_repl(const char* variant, int* fd, char* out, size_t cap) {
+    pid_t pid = forkpty(fd, NULL, NULL, NULL);
+    if (pid < 0) return -1;
+    if (pid == 0) repl_exec_child(variant);
+    int flags = fcntl(*fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(*fd, F_SETFL, flags | O_NONBLOCK);
+    size_t pos = 0;
+    if (pty_read_until(*fd, PTY_PROMPT, 10000, out, cap, &pos)) return pid;
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    close(*fd);
+    return -1;
+}
+
+static void pty_stop_repl(pid_t pid, int fd) {
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    close(fd);
+}
+
+/* A submission of whitespace and comments only is an empty one: the next
+ * thing printed is the prompt (#3073).  Everything else still evaluates. */
+static test_result_t check_pty_comment_only(const char* variant) {
+    static const struct { const char* line; const char* reply; } exact[] = {
+        { "",                      PTY_PROMPT },
+        { "   ",                   PTY_PROMPT },
+        { ";",                     PTY_PROMPT },
+        { "; hello",               PTY_PROMPT },
+        { "  ; hello",             PTY_PROMPT },
+        { ";; (+ 1 \"open",        PTY_PROMPT },
+        { "(+ 1 2)",               "3\r\n" PTY_PROMPT },
+        { "(+ 2 3) ; tail",        "5\r\n" PTY_PROMPT },
+        { "(+ 3",                  PTY_CONT },
+        { "; middle",              PTY_CONT },
+        { "4)",                    "7\r\n" PTY_PROMPT },
+        { "\";hello\"",            "\";hello\"\r\n" PTY_PROMPT },
+    };
+    char out[16384];
+    int fd = -1;
+    pid_t pid = pty_start_repl(variant, &fd, out, sizeof(out));
+    TEST_ASSERT_FMT(pid > 0, "%s: no prompt", variant);
+
+    for (size_t i = 0; i < sizeof(exact) / sizeof(exact[0]); i++) {
+        const char* reply = pty_submit(fd, exact[i].line, out, sizeof(out));
+        if (!reply || strcmp(reply, exact[i].reply) != 0) {
+            pty_stop_repl(pid, fd);
+            FAILF("%s: `%s` printed: %s", variant, exact[i].line,
+                  reply ? reply : "(no prompt)");
+        }
+    }
+    const char* reply = pty_submit(fd, ")", out, sizeof(out));
+    bool diagnosed = reply && strstr(reply, "Error: parse") &&
+                     strstr(reply, "unexpected ')' with no list open");
+    pty_stop_repl(pid, fd);
+    TEST_ASSERT_FMT(diagnosed, "%s: `)` was not diagnosed", variant);
+    PASS();
+}
+
+/* A paste mixing comments and forms runs each form once, in order. */
+static test_result_t check_pty_comment_paste(const char* variant) {
+    const char* paste =
+        "\033[200~; first\r(+ 1 2)\r\r  ; second\r(+ 3\r; middle\r4)\r"
+        "(+ 5 6) ; tail\r; last\r\033[201~(+ 40 2)\r";
+    static const char* const values[] = { "\r\n3\r\n", "\r\n7\r\n", "\r\n11\r\n", "\r\n42\r\n" };
+    char out[32768];
+    int fd = -1;
+    pid_t pid = pty_start_repl(variant, &fd, out, sizeof(out));
+    TEST_ASSERT_FMT(pid > 0, "%s: no prompt", variant);
+
+    size_t pos = 0;
+    bool done = pty_write_all(fd, paste, strlen(paste), 1000) &&
+                pty_read_until(fd, "\r\n42\r\n", 10000, out, sizeof(out) - 1, &pos);
+    out[pos] = '\0';
+    pty_stop_repl(pid, fd);
+    TEST_ASSERT_FMT(done, "%s: the form after the paste did not run", variant);
+    TEST_ASSERT_FMT(!strstr(out, "Error"), "%s: the paste printed an error", variant);
+    const char* at = out;
+    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        at = strstr(at, values[i]);
+        TEST_ASSERT_FMT(at, "%s: value %zu missing or out of order", variant, i);
+        at += strlen(values[i]);
+        TEST_ASSERT_FMT(!strstr(at, values[i]), "%s: value %zu printed twice", variant, i);
+    }
+    PASS();
+}
+
 /* A literal Ctrl-C keypress must interrupt lazy/DAG materialization, not sit
  * in raw input until after the result prints. */
 static int run_pty_ctrl_c_during_lazy_materialize(void) {
@@ -3618,6 +3737,38 @@ static test_result_t test_repl_pty_ctrl_c_during_lazy_materialize(void) {
     TEST_ASSERT_FMT(rc == 0, "lazy materialize Ctrl-C failed: %d", rc);
 #endif
     PASS();
+}
+
+static test_result_t test_repl_pty_comment_only(void) {
+#ifndef RAY_OS_WINDOWS
+    return check_pty_comment_only("poll");
+#else
+    PASS();
+#endif
+}
+
+static test_result_t test_repl_pty_no_poll_comment_only(void) {
+#ifndef RAY_OS_WINDOWS
+    return check_pty_comment_only("nopoll");
+#else
+    PASS();
+#endif
+}
+
+static test_result_t test_repl_pty_comment_paste(void) {
+#ifndef RAY_OS_WINDOWS
+    return check_pty_comment_paste("poll");
+#else
+    PASS();
+#endif
+}
+
+static test_result_t test_repl_pty_no_poll_comment_paste(void) {
+#ifndef RAY_OS_WINDOWS
+    return check_pty_comment_paste("nopoll");
+#else
+    PASS();
+#endif
 }
 
 #if defined(__linux__)
@@ -3883,6 +4034,10 @@ const test_entry_t repl_entries[] = {
     { "repl/pty/nopoll_master_close",       test_repl_pty_nopoll_master_close,       repl_setup, repl_teardown },
     { "repl/pty/sigint_during_eval",        test_repl_pty_sigint_during_eval,        repl_setup, repl_teardown },
     { "repl/pty/ctrl_c_during_lazy_materialize", test_repl_pty_ctrl_c_during_lazy_materialize, repl_setup, repl_teardown },
+    { "repl/pty/comment_only",               test_repl_pty_comment_only,              repl_setup, repl_teardown },
+    { "repl/pty/no_poll_comment_only",       test_repl_pty_no_poll_comment_only,      repl_setup, repl_teardown },
+    { "repl/pty/comment_paste",              test_repl_pty_comment_paste,             repl_setup, repl_teardown },
+    { "repl/pty/no_poll_comment_paste",      test_repl_pty_no_poll_comment_paste,     repl_setup, repl_teardown },
     { "repl/run/piped/with_poll_listen",    test_repl_run_piped_with_poll_listen,    repl_setup, repl_teardown },
     { "repl/help_restricted_named",          test_repl_help_restricted_named,          repl_setup, repl_teardown },
 
