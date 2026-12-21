@@ -92,6 +92,7 @@ static const char* const k_known_flags[] = {
     "-i", "--interactive", "-p", "--port", "-c", "--cores",
     "-t", "--timeit", "-Q", "--querylog", "-f", "--file",
     "-u", "-U", "-l", "-L", "--log-posts", "-m", "--mem", "--query-mem", "--query-time", "-h", "--help",
+    "--version",
     "--",   /* the app-args terminator is not a value either */
     NULL
 };
@@ -161,6 +162,7 @@ int main(int argc, char** argv) {
      *   -l BASE / -L BASE  journal (append / fsync per write)
      *   --log-posts N    journal async requests too (N != 0 turns on)
      *   -h               help
+     *   --version        print the build version (as in .sys.build), exit
      */
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-i") == 0 || strcmp(argv[i], "--interactive") == 0)
@@ -349,6 +351,8 @@ int main(int argc, char** argv) {
                 "                      ends with a limit error.  The startup script and\n"
                 "                      journaled requests are not limited (default: none)\n"
                 "  -h, --help          show this message\n"
+                "      --version       print the build version, as (.sys.build)\n"
+                "                      reports it, and exit\n"
                 "  --                  pass following args to the app; read\n"
                 "                      them in Rayfall via (.sys.args)\n"
                 "\nFor a remote REPL, start rayforce locally and call\n"
@@ -392,6 +396,14 @@ int main(int argc, char** argv) {
                 "  evaluate is fatal: the listener closes and the process\n"
                 "  exits non-zero (with -i the REPL stays up instead).\n",
                 argv[0]);
+            ray_runtime_destroy(rt);
+            return 0;
+        }
+        else if (strcmp(argv[i], "--version") == 0) {
+            /* The version alone, for scripts and bug reports: nothing is
+             * evaluated, listened on or read from stdin.  Long form only;
+             * -v and -V stay unknown options. */
+            fprintf(stdout, "%s\n", ray_build_version());
             ray_runtime_destroy(rt);
             return 0;
         }

@@ -1588,6 +1588,18 @@ ray_t* ray_env_fn(ray_t* x) {
     return out;
 }
 
+/* The full build version: what (.sys.build) reports as `version` and
+ * `rayforce --version` prints.  It keeps a packaged suffix
+ * (3.0.1.r1283.g8a6548a09), unlike ray_version_string(), which is built
+ * from the major/minor/patch numbers only. */
+const char* ray_build_version(void) {
+#ifdef RAYFORCE_VERSION
+    return RAYFORCE_VERSION;
+#else
+    return "unknown";
+#endif
+}
+
 /* (.sys.build) -- return dict with internal build information */
 ray_t* ray_internals_fn(ray_t** args, int64_t n) {
     (void)args;
@@ -1599,11 +1611,8 @@ ray_t* ray_internals_fn(ray_t** args, int64_t n) {
 
     int64_t ver_sym = ray_sym_intern("version", 7);
     keys = ray_vec_append_take(keys, &ver_sym);
-#ifdef RAYFORCE_VERSION
-    ray_t* v1 = ray_str(RAYFORCE_VERSION, strlen(RAYFORCE_VERSION));
-#else
-    ray_t* v1 = ray_str("unknown", 7);
-#endif
+    const char* ver = ray_build_version();
+    ray_t* v1 = ray_str(ver, strlen(ver));
     vals = ray_list_append_take(vals, v1); ray_release(v1);
 
     int64_t date_sym = ray_sym_intern("build-date", 10);
@@ -2127,7 +2136,8 @@ ray_t* ray_build_sys_args(int argc, char** argv) {
             i++;   /* likewise */
         else if (strcmp(argv[i], "--query-time") == 0 && i + 1 < argc)
             i++;   /* likewise */
-        else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { /* ignore */ }
+        else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0 ||
+                 strcmp(argv[i], "--version") == 0) { /* ignore */ }
         else file = argv[i];
     }
 
