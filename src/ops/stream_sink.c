@@ -459,7 +459,7 @@ static void ss_local_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
     ss_gid_ctx_t* c = (ss_gid_ctx_t*)raw;
     ss_lmap_t* m = &c->maps[wid];
     const int nk = c->nk;
-    int64_t k[RAY_STREAM_MAX_KEYS], last[RAY_STREAM_MAX_KEYS];
+    int64_t k[RAY_STREAM_MAX_KEYS], last[RAY_STREAM_MAX_KEYS] = {0};
     int64_t lastrow = 0;
     for (int64_t t = start; t < end; t++) {
         if (atomic_load_explicit(&c->oom, memory_order_relaxed)) return;
