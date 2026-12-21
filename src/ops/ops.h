@@ -1161,6 +1161,19 @@ extern _Thread_local uint32_t ray_graph_nodes_peak_for_test;
  * set them to 0 (#2729). */
 extern _Thread_local uint64_t ray_row_globals_visits_for_test;
 extern _Thread_local uint64_t ray_row_globals_arm_types_for_test;
+/* Test seam: the visits of the purity walk while a grouped update judges
+ * an output's if conditions (update_cond_whole), the names among them, and
+ * the forms it noted pure; with notes_off it takes no note (the walk as
+ * before), with notes_fail none is kept, as when there is no room (#2729). */
+extern _Thread_local uint64_t ray_key_pure_cond_visits_for_test;
+extern _Thread_local uint64_t ray_key_pure_cond_names_for_test;
+extern _Thread_local uint64_t ray_key_pure_cond_notes_for_test;
+extern _Thread_local bool ray_key_pure_notes_off_for_test;
+extern _Thread_local bool ray_key_pure_notes_fail_for_test;
+/* Test seam: the purity of each of `n` expressions in turn, as the query's
+ * text (text[i]) or as an expression, under one condition's notes, taken
+ * as for a text with FORM_READS calls written in place. */
+void ray_key_pure_noted_for_test(ray_t* const* es, const bool* text, int n, bool* pure);
 #endif
 
 /* Source ops */
