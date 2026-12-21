@@ -1794,13 +1794,14 @@ static test_result_t test_compile_nested_helper_where_walk_linear(void) {
         TEST_ASSERT_FMT(arms[l] <= arms[l - 1] + 64, "%llu arms typed at %d levels, %llu at %d",
                         (unsigned long long)arms[l], l, (unsigned long long)arms[l - 1], l - 1);
     }
-    /* the issue's query: the walk runs from 12 levels, where dev made
+    /* the issue's query: the walk ran from 12 levels, where dev made
      * 18,175,317 visits and typed 2,796,202 arms (3 s), the same at 13 and
-     * 14 (the inliner writes 12 levels in place) */
+     * 14 (the inliner wrote 12 levels in place).  The text is kept as
+     * written there now and answers as the helper called (#2729). */
     for (int l = 10; l <= 14; l++) {
         nested_where_walk("(update {r: %s from: nvU where: (> v 1)})", "(+ v nvN)", l,
                           &visits[l], &arms[l], &code);
-        if (l >= 12) TEST_ASSERT_STR_EQ(code, "length");
+        if (l >= 12) TEST_ASSERT_STR_EQ(code, "other");
         TEST_ASSERT_FMT(visits[l] < 4096 && arms[l] < 1024, "%llu visits, %llu arms typed at %d levels",
                         (unsigned long long)visits[l], (unsigned long long)arms[l], l);
         if (l >= 13)
