@@ -2796,13 +2796,16 @@ static int dom_cold_forced(void) {
     return -1;
 }
 
-/* More than an eighth of the probed blocks' first pages not resident. */
+#if defined(__linux__)
+/* More than an eighth of the probed blocks' first pages not resident; no
+ * probed block counts as resident. */
 static bool dom_probe_cold(const ray_sym_domain_raw_t* r, const int64_t* blk, int n) {
     int cold = 0;
     for (int i = 0; i < n; i++)
         if (!ray_vm_resident(r->map + r->ib[blk[i]].off, 1)) cold++;
     return n > 0 && cold * 8 > n;
 }
+#endif
 
 /* Whether the named entries are mostly not in the page cache: the first
  * named block of each of 64 equal spans of the positions. */
@@ -2817,6 +2820,7 @@ static bool dom_nr_cold(const ray_sym_domain_raw_t* r, const dom_nr_set_t* s) {
         int64_t k = dom_nr_next(r, s, (int64_t)i * nb / 64, nb);
         if (k < nb && (n == 0 || blk[n - 1] != k)) blk[n++] = k;
     }
+    // cppcheck-suppress uninitvar // the loop above fills every slot the count passed with it reads; with a zero count nothing is read
     return dom_probe_cold(r, blk, n);
 #else
     (void)r; (void)s;
@@ -2838,6 +2842,7 @@ bool ray_sym_domain_raw_cold_rows(const ray_sym_domain_raw_t* r, const ray_t* v,
         int64_t c = ray_read_sym(data, rows ? rows[j] : j, v->type, v->attrs);
         if ((uint64_t)c < (uint64_t)r->count) blk[n++] = c / RAY_SYM_INDEX_STRIDE;
     }
+    // cppcheck-suppress uninitvar // the loop above fills every slot the count passed with it reads; with a zero count nothing is read
     return dom_probe_cold(r, blk, n);
 #else
     (void)v; (void)rows; (void)nrows;
