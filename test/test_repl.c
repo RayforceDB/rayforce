@@ -1905,9 +1905,9 @@ static test_result_t test_repl_ns(void) {
         if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
         cap_end(saved, path, buf, sizeof buf);
         TEST_ASSERT_FMT(strstr(buf, "(name too long)") != NULL,
-                        "guard did not fire for long key, output:\n%.2000s", buf);
+                        "guard did not fire for long key, output:\n%.1000s", buf);
         TEST_ASSERT_FMT(strstr(buf, "zz_nstest.b") != NULL,
-                        "short key missing after long key, output:\n%.2000s", buf);
+                        "short key missing after long key, output:\n%.1000s", buf);
 
         /* cleanup */
         ray_t* del_r = ray_eval_str("(set zz_nstest null)");
