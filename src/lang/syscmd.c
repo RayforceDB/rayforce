@@ -33,6 +33,7 @@
 #include "core/profile.h"
 #include "core/platform.h"   /* RAY_OS_WINDOWS */
 #include "lang/env.h"
+#include "lang/sig.h"
 #include "lang/inspect.h"
 #include "mem/sys.h"
 #include "table/sym.h"
@@ -1262,6 +1263,29 @@ static ray_t* h_syntax(ray_t* arg, ray_syscmd_ctx_t* ctx) {
     return NULL;
 }
 
+void ray_syscmd_search_usage(void) {
+    fprintf(stdout, "Usage: :search <text> (1 to %d bytes)\n", RAY_SEARCH_MAX_BYTES);
+}
+
+static ray_t* h_search(ray_t* arg, ray_syscmd_ctx_t* ctx) {
+    (void)ctx;
+    const char* p = arg->type == -RAY_STR ? ray_str_ptr(arg) : "";
+    size_t len = arg->type == -RAY_STR ? ray_str_len(arg) : 0;
+    while (len && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
+    if (len && p[0] == '"') {
+        if (len < 2 || p[len - 1] != '"') len = 0;
+        else { p++; len -= 2; }
+    }
+    ray_search_hit_t hits[RAY_SEARCH_LIMIT];
+    int n = ray_sig_search(p, len, hits);
+    if (n < 0) ray_syscmd_search_usage();
+    if (n == 0) fprintf(stdout, "No matching builtins.\n");
+    for (int i = 0; i < n && i < RAY_SEARCH_LIMIT; i++)
+        fprintf(stdout, "%s — %s\n", hits[i].name, hits[i].summary);
+    if (n > RAY_SEARCH_LIMIT) fprintf(stdout, "... %d more\n", n - RAY_SEARCH_LIMIT);
+    return RAY_NULL_OBJ;
+}
+
 /* ══════════════════════════════════════════
  * :howto TOPIC — task-oriented help
  * ══════════════════════════════════════════ */
@@ -1555,6 +1579,7 @@ static const ray_syscmd_t TABLE[] = {
     { "example",NULL, h_example,RAY_SYSCMD_REPL_ONLY,            "Show usage examples: :example select"     },
     { "related",NULL, h_related,RAY_SYSCMD_REPL_ONLY,            "Show related functions: :related sum"     },
     { "tutorial",NULL,h_tutorial,RAY_SYSCMD_REPL_ONLY,           "Interactive guided tour of Rayfall"       },
+    { "search",  NULL, h_search, RAY_SYSCMD_REPL_ONLY,           "Find builtins: :search moving average"     },
     { "syntax",  NULL, h_syntax, RAY_SYSCMD_REPL_ONLY,           "Syntax reference: :syntax select"         },
     { "howto",   NULL, h_howto,  RAY_SYSCMD_REPL_ONLY,           "Task-oriented help: :howto join"          },
 };
@@ -1608,7 +1633,8 @@ ray_t* ray_syscmd_dispatch(const char* str, size_t len,
     size_t args_len = len - i;
 
     const ray_syscmd_t* e = ray_syscmd_lookup(str + name_start, name_len);
-    if (!e) {
+    /* :search must not shadow a shell command in .sys.cmd. */
+    if (!e || (e->fn == h_search && (!ctx || !ctx->repl))) {
 #ifdef RAY_FUZZING
         /* No shell escape under fuzzing. */
         return ray_error("restricted", "shell disabled under fuzzing");

@@ -1370,10 +1370,11 @@ static void run_interactive(ray_repl_t* repl) {
 
 /* ===== Piped mode ===== */
 
-/* Parse state for bracket_delta, preserved across chunk boundaries. */
+/* Parse state for bracket_delta, preserved across discarded lines. */
 typedef struct {
     int in_string;
     int in_comment;
+    bool escaped;
 } bracket_state_t;
 
 static int32_t bracket_delta_s(const char* s, size_t len,
@@ -1388,7 +1389,12 @@ static int32_t bracket_delta_s(const char* s, size_t len,
             continue;
         }
         if (in_string) {
-            if (c == '\\' && i + 1 < len) { i++; continue; }
+            if (state && state->escaped) { state->escaped = false; continue; }
+            if (c == '\\') {
+                if (i + 1 < len) i++;
+                else if (state) state->escaped = true;
+                continue;
+            }
             if (c == '"') in_string = 0;
             continue;
         }
@@ -1455,11 +1461,11 @@ static void piped_closed(ray_poll_t* poll, ray_selector_t* sel) {
     if (rd) rd->sel_id = -1;
 }
 
-/* fgets semantics over the reader: returns `line` holding up to size-1
- * bytes including a trailing newline when one was seen, or NULL at EOF
+/* Return the byte count (including embedded NULs), up to size-1
+ * bytes including a trailing newline when one was seen, or zero at EOF
  * with nothing left.  A line longer than size-1 comes back in pieces,
  * exactly as fgets hands it out. */
-static char* piped_fgets(pipe_rd_t* rd, char* line, size_t size) {
+static size_t piped_fgets(pipe_rd_t* rd, char* line, size_t size) {
     for (;;) {
         size_t avail = rd->tail - rd->head;
         size_t maxn  = size - 1 < avail ? size - 1 : avail;
@@ -1468,18 +1474,18 @@ static char* piped_fgets(pipe_rd_t* rd, char* line, size_t size) {
             size_t n = (size_t)(nl - (rd->buf + rd->head)) + 1;
             memcpy(line, rd->buf + rd->head, n); line[n] = '\0';
             rd->head += n;
-            return line;
+            return n;
         }
         if (avail >= size - 1) {
             memcpy(line, rd->buf + rd->head, size - 1); line[size - 1] = '\0';
             rd->head += size - 1;
-            return line;
+            return size - 1;
         }
         if (rd->eof) {
-            if (avail == 0) return NULL;
+            if (avail == 0) return 0;
             memcpy(line, rd->buf + rd->head, avail); line[avail] = '\0';
             rd->head = rd->tail;
-            return line;
+            return avail;
         }
         if (rd->head > 0) {                      /* compact, then refill */
             memmove(rd->buf, rd->buf + rd->head, avail);
@@ -1501,11 +1507,65 @@ static char* piped_fgets(pipe_rd_t* rd, char* line, size_t size) {
     }
 }
 
+/* Drain a rejected line through LF or EOF. Keep only the command prefix
+ * needed for the search usage diagnostic, even across chunks of padding. */
+static bool piped_drain_command(pipe_rd_t* rd, char* line, size_t size, size_t len,
+                                bool newline) {
+    char name[8] = {0};
+    size_t used = 0;
+    const char* p = line + 1;
+    for (;;) {
+        if (used < sizeof(name) - 1) {
+            if (!used) p += strspn(p, " \t");
+            size_t n = strlen(p);
+            if (n > sizeof(name) - 1 - used) n = sizeof(name) - 1 - used;
+            memcpy(name + used, p, n);
+            used += n;
+        }
+        if (newline || len < size - 1) break;
+        len = piped_fgets(rd, line, size);
+        if (!len) break;
+        newline = line[len - 1] == '\n';
+        if (newline) line[--len] = '\0';
+        p = line;
+    }
+    return strncmp(name, "search", 6) == 0 && strchr(" \t\r", name[6]);
+}
+
+/* Recover at a physical line boundary, even when the closing line spans
+ * several chunks. Preserve string escapes and comments across chunks. */
+static void piped_discard_expr(pipe_rd_t* rd, const char* accum, size_t accum_len,
+                               char* line, size_t size, size_t len, bool newline) {
+    bracket_state_t bs = {0};
+    int64_t depth = bracket_delta_s(accum, accum_len, &bs);
+    bs.in_comment = bs.escaped = false;
+    bool ignore_suffix = false;
+    for (;;) {
+        if (!ignore_suffix) {
+            const char* nul = memchr(line, 0, len);
+            size_t prefix = nul ? (size_t)(nul - line) : len;
+            depth += bracket_delta_s(line, prefix, &bs);
+            /* A NUL suffix can close an open submission but cannot start one. */
+            if (nul && depth > 0)
+                depth += bracket_delta_s(nul, len - prefix, &bs);
+            else if (nul)
+                ignore_suffix = true;
+        }
+        if (newline) {
+            if (depth <= 0) return;
+            bs.in_comment = bs.escaped = false;
+        }
+        len = piped_fgets(rd, line, size);
+        if (!len) return;
+        newline = line[len - 1] == '\n';
+    }
+}
+
 static void run_piped(ray_repl_t* repl) {
-    char line[PIPE_BUF_SIZE];
+    /* Leave room for CRLF after a maximum-sized line. */
+    char line[PIPE_BUF_SIZE + 2];
     char accum[PIPE_BUF_SIZE];
     size_t accum_len = 0;
-    bool mid_line = false;
 
     pipe_rd_t rd = { .repl = repl, .head = 0, .tail = 0, .eof = false, .sel_id = -1 };
     if (repl->poll) {
@@ -1520,19 +1580,35 @@ static void run_piped(ray_repl_t* repl) {
          * back to direct reads, exactly the old behaviour. */
     }
 
-    while (piped_fgets(&rd, line, PIPE_BUF_SIZE)) {
-        size_t len = strlen(line);
-        bool had_newline = (len > 0 && line[len - 1] == '\n');
-        if (had_newline) line[--len] = '\0';
+    size_t len;
+    while ((len = piped_fgets(&rd, line, sizeof(line))) != 0) {
+        bool command = !accum_len && line[0] == ':';
+        bool newline = line[len - 1] == '\n';
+        if (newline) line[--len] = '\0';
+        if (command && newline && line[len - 1] == '\r') line[--len] = '\0';
 
-        /* Skip empty lines when no accumulation in progress */
-        if (len == 0 && accum_len == 0 && !mid_line)
+        bool oversized = accum_len + len + (accum_len > 0) >= PIPE_BUF_SIZE;
+        const char* nul = memchr(line, 0, len);
+        if (oversized || nul) {
+            if (command && piped_drain_command(&rd, line, sizeof(line), len, newline)) {
+                ray_syscmd_search_usage();
+                fflush(stdout);
+            } else if (oversized)
+                fprintf(stderr, "error: input too large (max %d bytes)\n", PIPE_BUF_SIZE - 1);
+            else
+                fprintf(stderr, "error: NUL in input\n");
+            if (command) continue;
+
+            piped_discard_expr(&rd, accum, accum_len, line, sizeof(line), len, newline);
+            accum_len = 0;
             continue;
+        }
 
-        if (accum_len == 0 && !mid_line) {
+        if (!accum_len) {
+            if (!len) continue;
             if (strcmp(line, "\\\\") == 0 || strcmp(line, "exit") == 0) break;
 
-            if (line[0] == ':') {
+            if (command) {
                 size_t clen = len - 1;
                 const char* cmd = line + 1;
                 if ((clen == 1 && cmd[0] == 'q') ||
@@ -1543,61 +1619,10 @@ static void run_piped(ray_repl_t* repl) {
             }
         }
 
-        /* Append chunk to accumulator */
-        size_t needed = accum_len + len + (accum_len > 0 && !mid_line ? 1 : 0);
-        if (needed < PIPE_BUF_SIZE) {
-            if (accum_len > 0 && !mid_line) accum[accum_len++] = '\n';
-            memcpy(accum + accum_len, line, len);
-            accum_len += len;
-            accum[accum_len] = '\0';
-        } else {
-            fprintf(stderr, "error: input too large (max %d bytes)\n",
-                    PIPE_BUF_SIZE - 1);
-            bracket_state_t bs = {0, 0};
-            int32_t depth = bracket_delta_s(accum, accum_len, &bs);
-            if (accum_len > 0 && !mid_line) bs.in_comment = 0;
-            depth += bracket_delta_s(line, len, &bs);
-            accum_len = 0;
-            mid_line = false;
-            while (!had_newline) {
-                if (!piped_fgets(&rd, line, PIPE_BUF_SIZE)) break;
-                len = strlen(line);
-                had_newline = (len > 0 && line[len - 1] == '\n');
-                if (had_newline) {
-                    line[--len] = '\0';
-                    bs.in_comment = 0;
-                }
-                depth += bracket_delta_s(line, len, &bs);
-            }
-            while (depth > 0) {
-                if (!piped_fgets(&rd, line, PIPE_BUF_SIZE)) break;
-                len = strlen(line);
-                had_newline = (len > 0 && line[len - 1] == '\n');
-                if (had_newline) {
-                    line[--len] = '\0';
-                    bs.in_comment = 0;
-                }
-                depth += bracket_delta_s(line, len, &bs);
-                while (!had_newline) {
-                    if (!piped_fgets(&rd, line, PIPE_BUF_SIZE)) break;
-                    len = strlen(line);
-                    had_newline = (len > 0 && line[len - 1] == '\n');
-                    if (had_newline) {
-                        line[--len] = '\0';
-                        bs.in_comment = 0;
-                    }
-                    depth += bracket_delta_s(line, len, &bs);
-                }
-            }
-            continue;
-        }
-
-        if (!had_newline) {
-            mid_line = true;
-            continue;
-        }
-        mid_line = false;
-
+        if (accum_len) accum[accum_len++] = '\n';
+        memcpy(accum + accum_len, line, len);
+        accum_len += len;
+        accum[accum_len] = '\0';
         if (count_unmatched(accum, accum_len) == 0) {
             eval_and_print(NULL, accum, false, repl->timeit);
             accum_len = 0;
