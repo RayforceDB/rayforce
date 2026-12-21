@@ -52,6 +52,7 @@
 #include "table/sym.h"
 #include "table/domain.h"   /* ray_sym_domain_xlat: SYM compare across domains */
 #include "store/col.h"    /* ray_col_want_rows — gather read-ahead */
+#include "store/enccol.h" /* ray_enccol_cache_trim_form between a script's forms */
 #include "mem/heap.h"
 #include "core/pool.h"
 #include "mem/sys.h"
@@ -5651,6 +5652,18 @@ void ray_cond_rowif_hook(bool on) {
     __atomic_store_n(&g_cond_hook_lock, 0, __ATOMIC_RELEASE);
 }
 
+/* The forms of a script file's `do` (ray_eval_statement_forms); main
+ * thread only, as a script runs there. */
+static ray_t** g_stmt_forms;
+
+void ray_eval_statement_forms(ray_t* list) {
+    g_stmt_forms = NULL;
+    if (!list || list->type != RAY_LIST || ray_len(list) < 3) return;
+    ray_t* head = ((ray_t**)ray_data(list))[0];
+    if (head && head->type == -RAY_SYM && head->i64 == ray_sym_intern("do", 2))
+        g_stmt_forms = (ray_t**)ray_data(list) + 1;
+}
+
 /* (do expr1 expr2 ...) — evaluate in sequence, return last. Pushes local scope. */
 ray_t* ray_do_fn(ray_t** args, int64_t n) {
     if (n == 0) return make_i64(0);
@@ -5669,6 +5682,13 @@ ray_t* ray_do_fn(ray_t** args, int64_t n) {
             g_tw_dos -= tw;
             ray_env_pop_scope();
             return result;
+        }
+        if (RAY_UNLIKELY(args == g_stmt_forms) && i + 1 < n) {
+            /* the inputs the affine sums kept for this form's root, which
+             * a REPL line's next root would release, before the trim: a
+             * decoded column among them is then the cache's alone */
+            affine_sum_cache_clear();
+            ray_enccol_cache_trim_form();
         }
     }
     g_tw_dos -= tw;

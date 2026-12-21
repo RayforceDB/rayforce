@@ -659,15 +659,18 @@ ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection) {
             ray_pool_t* pool = ray_pool_get();
             bool par = ray_pool_par_dispatch_ok(pool, len, LIKE_PAR_MIN_ROWS_SYM);
             if (par) { dpool = pool; skips = ray_pool_skips(pool); }
-            /* A big FILE dictionary: mark the codes the rows name, resolve
-             * them in dictionary order, then fill the rows from the table. */
-            if (rctx.raw_ok) ray_sym_domain_raw_want(&rctx.raw, work);
-            if (rctx.raw_ok && dict_n >= 65536 && work >= LIKE_SWEEP_MIN_ROWS &&
-                ray_sym_domain_raw_cold(&rctx.raw)) {
+            /* A big FILE dictionary: mark the codes the rows name, read
+             * their entries ahead, resolve them in dictionary order, then
+             * fill the rows from the table. */
+            bool sweep = rctx.raw_ok && dict_n >= 65536 && work >= LIKE_SWEEP_MIN_ROWS &&
+                         ray_sym_domain_raw_cold_rows(&rctx.raw, input, NULL, len);
+            if (rctx.raw_ok && !sweep) ray_sym_domain_raw_want_blind(&rctx.raw, work);
+            if (sweep) {
                 rctx.mark = true;
                 if (par) ray_pool_dispatch(pool, like_rows_fn, &rctx, len);
                 else like_rows_fn(&rctx, 0, 0, len);
                 rctx.mark = false;
+                ray_sym_domain_raw_want_lut(&rctx.raw, lut, 3, (int64_t)dict_n);
                 /* Successive sweeps of one dictionary alternate direction: when
                  * the dictionary is larger than the page cache, the pages the
                  * last sweep read last are still cached when the next one
@@ -735,7 +738,7 @@ static ray_t* exec_like_with(ray_graph_t* g, ray_t* input, ray_t* pat_v);
  * (or CONST) always, as that is cheaper than any decode.  The others (FSST
  * and RAW vectors, which a repeated query would decode again) are
  * materialized as before when their whole decode fits the decode cache's
- * budget (ray_enccol_cache_trim keeps a quarter of the anonymous
+ * budget (ray_enccol_cache_trim keeps an eighth of the anonymous
  * watermark), so a repeat reads them cached; only when it does not fit are
  * they read by vector, and nothing is decoded whole. */
 typedef struct {
@@ -1161,7 +1164,7 @@ ray_t* ray_ilike_fn(ray_t* input, ray_t* pat_v) {
         if (lut && seen) {
             ray_sym_domain_raw_t raw;
             bool raw_ok = ray_sym_domain_raw_pin(dom, &raw);
-            if (raw_ok) ray_sym_domain_raw_want(&raw, len);
+            if (raw_ok) ray_sym_domain_raw_want_vec(&raw, input);
             for (int64_t i = 0; i < len; i++) {
                 int64_t sid = ray_read_sym(base, i, in_type, input->attrs);
                 if ((uint64_t)sid >= (uint64_t)dict_n) { dst[i] = 0; continue; }
@@ -1365,11 +1368,14 @@ typedef struct {
     bool                     runtime;  /* the global table: its atoms are read in blocks, under one lock */
 } sym_reader_t;
 
-static void sym_reader_init(sym_reader_t* r, ray_t* v) {
+/* want: the entries the rows name are read ahead
+ * (ray_sym_domain_raw_want_vec); false: the caller marks them and asks
+ * for those itself (ray_sym_domain_raw_want_marked). */
+static void sym_reader_init(sym_reader_t* r, ray_t* v, bool want) {
     r->v = v;
     r->dom = ray_sym_vec_domain(v);
     r->raw_ok = r->dom ? ray_sym_domain_raw_pin(r->dom, &r->raw) : false;
-    if (r->raw_ok) ray_sym_domain_raw_want(&r->raw, v->len);
+    if (r->raw_ok && want) ray_sym_domain_raw_want_vec(&r->raw, v);
     r->runtime = !r->dom || r->dom == ray_sym_runtime_domain();
 }
 
@@ -1873,7 +1879,7 @@ static int sym_map_by_code(ray_t* input, const sym_map_op_t* m, ray_t** out) {
     ray_pool_t* pool = ray_pool_get();
     sym_map_ctx_t c;
     memset(&c, 0, sizeof c);
-    sym_reader_init(&c.rd, input);
+    sym_reader_init(&c.rd, input, false);
     c.m = m;
     int rc = 0;
     ray_t *bm_hdr = NULL, *base_hdr = NULL, *olen_hdr = NULL, *ids_hdr = NULL,
@@ -1898,6 +1904,7 @@ static int sym_map_by_code(ray_t* input, const sym_map_op_t* m, ray_t** out) {
     if (c.by_row) {
         K = units = nrows;
         if (K > INT32_MAX) goto out;
+        if (c.rd.raw_ok) ray_sym_domain_raw_want_vec(&c.rd.raw, input);
     } else {
         c.bm = (uint64_t*)scratch_calloc(&bm_hdr, (size_t)c.words * sizeof(uint64_t));
         if (!c.bm) goto out;
@@ -1906,6 +1913,8 @@ static int sym_map_by_code(ray_t* input, const sym_map_op_t* m, ray_t** out) {
         ray_profile_tick("sym map: codes marked");
         if (pool_cancelled(pool)) { rc = -1; goto out; }
         if (atomic_load_explicit(&c.bad, memory_order_relaxed)) goto out;
+        /* the entries the passes below read, before they read them */
+        if (c.rd.raw_ok) ray_sym_domain_raw_want_marked(&c.rd.raw, c.bm, c.dn);
         int32_t* base = (int32_t*)scratch_alloc(&base_hdr, (size_t)c.words * sizeof(int32_t));
         if (!base) goto out;
         K = 0;
@@ -2326,7 +2335,7 @@ ray_t* exec_str_find(ray_graph_t* g, ray_op_t* op) {
         ray_pool_t* pool = nrows >= RAY_PARALLEL_THRESHOLD ? ray_pool_get() : NULL;
         str_find_sym_ctx_t ctx = { .needle = pattern, .needle_len = pattern_len,
                                    .dst = dst, .pool = pool };
-        sym_reader_init(&ctx.rd, input);
+        sym_reader_init(&ctx.rd, input, true);
         atomic_init(&ctx.any_null, 0);
         if (pool && ray_pool_total_workers(pool) >= 2)
             ray_pool_dispatch(pool, str_find_sym_task, &ctx, nrows);

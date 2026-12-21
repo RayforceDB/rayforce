@@ -16133,7 +16133,38 @@ typedef struct {
     int64_t syms[KEY_RANGE_MAX_COLS];
     int     n_syms;
     bool    reads_enc;      /* a scanned column is encoded and not decoded */
+    /* the encoded columns read by range (reads_enc), and the columns whose
+     * strings a string operator reads (key_range_op_text: an operand that
+     * is the column itself) */
+    ray_t*  range_enc[KEY_RANGE_MAX_COLS];
+    int64_t range_sym[KEY_RANGE_MAX_COLS];
+    int8_t  range_type[KEY_RANGE_MAX_COLS];
+    int     n_range;
+    int64_t text_sym[KEY_RANGE_MAX_COLS];
+    int     n_text;
 } key_range_plan_t;
+
+/* The operators that read the strings of a SYM column, where the others
+ * read its codes. */
+static bool key_range_op_text(uint16_t opc) {
+    switch (opc) {
+    case OP_LIKE: case OP_ILIKE: case OP_UPPER: case OP_LOWER:
+    case OP_STRLEN: case OP_SUBSTR: case OP_REPLACE: case OP_TRIM:
+    case OP_CONCAT: case OP_STR_FIND:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* An operand of a string operator that is a column: its strings are read. */
+static void key_range_text_operand(ray_graph_t* g, ray_op_t* c, key_range_plan_t* p) {
+    if (!c || c->opcode != OP_SCAN) return;
+    ray_op_ext_t* ext = find_ext(g, c->id);
+    if (!ext) return;
+    for (int i = 0; i < p->n_text; i++) if (p->text_sym[i] == ext->sym) return;
+    if (p->n_text < KEY_RANGE_MAX_COLS) p->text_sym[p->n_text++] = ext->sym;
+}
 
 /* Every node under op row-wise, every constant one value, every scan a
  * column of the plan's table read in place or by range. */
@@ -16156,12 +16187,25 @@ static bool key_range_walk(ray_graph_t* g, ray_op_t* op, key_range_plan_t* p, in
         if (i == p->n_syms) {
             if (p->n_syms >= KEY_RANGE_MAX_COLS) return false;
             p->syms[p->n_syms++] = ext->sym;
-            if (m.enc && !ray_enccol_decoded_peek(m.enc) && !ray_enccol_decode_kept(m.enc))
+            if (m.enc && !ray_enccol_decoded_peek(m.enc) && !ray_enccol_decode_kept(m.enc)) {
                 p->reads_enc = true;
+                p->range_enc[p->n_range] = m.enc;
+                p->range_sym[p->n_range] = ext->sym;
+                p->range_type[p->n_range++] = m.type;
+            }
         }
         return true;
     }
     if (!key_range_op_rowwise(opc)) return false;
+    if (key_range_op_text(opc)) {
+        for (uint8_t i = 0; i < op->arity && i < 2; i++)
+            if (op->in_id[i] != RAY_OP_NONE) key_range_text_operand(g, op_child(g, op, i), p);
+        if (opc == OP_CONCAT && ext) {
+            int n_args = (int)ext->sym;
+            uint32_t* trail = (uint32_t*)((char*)(ext + 1));
+            for (int i = 2; i < n_args; i++) key_range_text_operand(g, op_node(g, trail[i - 2]), p);
+        }
+    }
     for (uint8_t i = 0; i < op->arity && i < 2; i++)
         if (op->in_id[i] != RAY_OP_NONE && !key_range_walk(g, op_child(g, op, i), p, depth + 1))
             return false;
@@ -16202,9 +16246,27 @@ static bool key_range_plan_ex(ray_t* v, ray_t* tbl, key_range_plan_t* p, bool ne
     return ok;
 }
 
-/* Whether key `v` over `tbl` is evaluated by range (key_eval_by_range). */
+/* Whether key `v` over `tbl` is evaluated by range (key_eval_by_range).
+ * Not one whose columns read by range are all SYM columns a string
+ * operator reads, when the text keys may decode them whole
+ * (ray_enccol_take_text_keys: within twice the kept budget, with the other
+ * text keys of the statement): decoded, a column's strings are read once
+ * per entry the rows use, in dictionary order (select_if_coded, the
+ * per-value and per-code keys), where each range reads the entries of its
+ * own rows again, in row order.  An if over two likes of a 1B-row column
+ * with a 16.8 GB dictionary, its codes a sixth of a 24 GB watermark, took
+ * 313 s cold and 61 s hot by range, 87 and 9 decoded.  A column read for
+ * its codes only (a comparison) stays by range, as does a key that reads
+ * another column by range. */
 static bool key_range_plan(ray_t* v, ray_t* tbl, key_range_plan_t* p) {
-    return key_range_plan_ex(v, tbl, p, true);
+    if (!key_range_plan_ex(v, tbl, p, true)) return false;
+    if (p->n_text == 0) return true;
+    for (int i = 0; i < p->n_range; i++) {
+        bool text = false;
+        for (int j = 0; j < p->n_text && !text; j++) text = p->text_sym[j] == p->range_sym[i];
+        if (!text || p->range_type[i] != RAY_SYM) return true;
+    }
+    return !ray_enccol_take_text_keys(p->range_enc, p->n_range);
 }
 
 /* The plan's columns bound for range reads: an encoded column not decoded
@@ -18887,7 +18949,7 @@ static ray_t* derived_key_str_chunks(ray_t* by_expr, int64_t col_sym, ray_t* dom
     if (!dom || du <= 0) return NULL;
     if (!dk_key_is_sym(by_expr, col_sym, dom_vec)) return NULL;
     ray_sym_domain_raw_t raw = {0};
-    if (ray_sym_domain_raw_pin(dom, &raw)) ray_sym_domain_raw_want(&raw, du);
+    if (ray_sym_domain_raw_pin(dom, &raw)) ray_sym_domain_raw_want_vec(&raw, dom_vec);
     ray_t* out = NULL;
     ray_t* chdr = NULL;
     dkh_t* c = (dkh_t*)scratch_calloc(&chdr, sizeof(dkh_t));
@@ -20584,7 +20646,7 @@ static ray_t* derived_key_vocab_aggs(ray_t* tbl, ray_t* by_expr, ray_t* where_ex
         bool pack = ray_atomic_load(&H->rc) == 1 && ray_atomic_load(&Hn->rc) == 1 &&
                     !(Hn->attrs & (RAY_ATTR_SLICE | RAY_ATTR_ARENA));
         ray_sym_domain_raw_t raw = {0};
-        if (ray_sym_domain_raw_pin(dom, &raw)) ray_sym_domain_raw_want(&raw, du);
+        if (ray_sym_domain_raw_pin(dom, &raw)) ray_sym_domain_raw_want_vec(&raw, Hc);
         ray_t* O2 = dk2_run(by_expr, col, Hc, Hn, pack, dom, &raw, having, alias, kind, n_aggs);
         ray_sym_domain_raw_unpin(dom);
         ray_release(H);
@@ -20615,7 +20677,7 @@ static ray_t* derived_key_vocab_aggs(ray_t* tbl, ray_t* by_expr, ray_t* where_ex
     }
     if (!dk_key_is_sym(by_expr, col, Hc)) { ray_release(H); return NULL; }
     ray_sym_domain_raw_t raw = {0};
-    if (ray_sym_domain_raw_pin(dom, &raw)) ray_sym_domain_raw_want(&raw, du);
+    if (ray_sym_domain_raw_pin(dom, &raw)) ray_sym_domain_raw_want_vec(&raw, Hc);
     ray_t *chdr = NULL, *khdr = NULL, *mhdr = NULL;
     ray_t* O = NULL;
     dkh_t* c = (dkh_t*)scratch_calloc(&chdr, sizeof(dkh_t));

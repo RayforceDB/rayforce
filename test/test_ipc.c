@@ -411,6 +411,67 @@ static test_result_t test_ipc_listen_ipv6_overlap(void) {
 #endif
 }
 
+/* ---- a request is a heap statement boundary ------------------------------ */
+/* The server ages the free blocks a request leaves (ray_heap_gc after a
+ * request, as after a REPL statement): a block no later request takes again
+ * gives its pages back a few requests on.  Only requests that take a big
+ * block count (ray_heap_boundary_due): pings in between age nothing.  One
+ * request builds and drops twelve 8 MB vectors (pool blocks); four tiny
+ * requests later the process holds them still, four requests that each
+ * take a 1.6 MB vector later it holds at least 64 MB less anonymous
+ * memory.  The server keeps its heap after it has replied, so each reading
+ * follows one more ping: served in turn, it finds the request before done.
+ * The same big request runs first, once: its boundary takes what an
+ * earlier test left due (a spill's relief would hand back its blocks), and
+ * the measured one reuses its blocks. */
+#if defined(__linux__)
+static int64_t ipc_rss_anon_kb(void) {
+    FILE* f = fopen("/proc/self/status", "r");
+    if (!f) return -1;
+    char line[256];
+    int64_t kb = -1;
+    while (fgets(line, sizeof line, f))
+        if (sscanf(line, "RssAnon: %lld kB", (long long*)&kb) == 1) break;
+    fclose(f);
+    return kb;
+}
+static bool ipc_send_ok(int64_t h, const char* expr) {
+    ray_t* msg = ray_str(expr, strlen(expr));
+    ray_t* r = ray_ipc_send(h, msg);
+    ray_release(msg);
+    bool ok = r && !RAY_IS_ERR(r);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    return ok;
+}
+#endif
+static test_result_t test_ipc_request_ages_free(void) {
+#if defined(__linux__)
+    ray_test_server_t srv;
+    RAY_TEST_SERVER_START(srv);
+    int64_t h = ray_ipc_connect("127.0.0.1", srv.port, NULL, NULL, 0);
+    TEST_ASSERT(h >= 0, "h >= 0");
+    const char* big = "(do (set big (map (fn [i] (+ i (til 1000000))) (til 12))) (set big 0) 0)";
+    TEST_ASSERT_TRUE(ipc_send_ok(h, big));
+    TEST_ASSERT_TRUE(ipc_send_ok(h, "(+ 1 2)"));
+    TEST_ASSERT_TRUE(ipc_send_ok(h, big));
+    TEST_ASSERT_TRUE(ipc_send_ok(h, "(+ 1 2)"));
+    int64_t before = ipc_rss_anon_kb();
+    for (int i = 0; i < 4; i++) TEST_ASSERT_TRUE(ipc_send_ok(h, "(+ 1 2)"));
+    TEST_ASSERT_TRUE(ipc_send_ok(h, "(+ 1 2)"));
+    int64_t pinged = ipc_rss_anon_kb();
+    for (int i = 0; i < 4; i++) TEST_ASSERT_TRUE(ipc_send_ok(h, "(count (til 200000))"));
+    TEST_ASSERT_TRUE(ipc_send_ok(h, "(+ 1 2)"));
+    int64_t after = ipc_rss_anon_kb();
+    TEST_ASSERT_TRUE(before > 0 && pinged > 0 && after > 0);
+    TEST_ASSERT_FMT(before - pinged < 16 * 1024, "pings released: anon %lld kB -> %lld kB",
+                    (long long)before, (long long)pinged);
+    TEST_ASSERT_FMT(pinged - after >= 64 * 1024, "anon %lld kB -> %lld kB", (long long)pinged, (long long)after);
+    ray_ipc_close(h);
+    ray_test_server_stop(&srv);
+#endif
+    PASS();
+}
+
 /* ---- test_ipc_send_verbose ----------------------------------------------- */
 /*
  * Exercise ray_ipc_send_verbose — covers the entire function (lines 1212-1274)
@@ -8774,6 +8835,7 @@ static test_result_t test_ipc_qlog_reuse_after_failure(void) {
 
 const test_entry_t ipc_entries[] = {
     { "ipc/turns",                       test_ipc_turns,                          ipc_setup, ipc_teardown },
+    { "ipc/request_ages_free",           test_ipc_request_ages_free,              ipc_setup, ipc_teardown },
     { "ipc/callbacks_close_open",        test_ipc_callbacks_close_open,           ipc_setup, ipc_teardown },
     { "ipc/read_before_close",           test_ipc_read_before_close,              ipc_setup, ipc_teardown },
     { "ipc/timer_fills_table",           test_ipc_timer_fills_table,              ipc_setup, ipc_teardown },

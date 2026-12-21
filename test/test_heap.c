@@ -603,7 +603,7 @@ static test_result_t test_release_now_drains_direct_cache(void) {
     ray_heap_direct_cache_drain();
     int64_t base = ray_heap_anon_committed();
     int64_t previous = ray_heap_anon_watermark();
-    ray_heap_set_anon_watermark((int64_t)big * 16 * 4);   /* a cache budget */
+    ray_heap_set_anon_watermark((int64_t)big * 8 * 4);    /* a cache budget of four */
     ray_t* v = ray_alloc(big);
     if (!v) { ray_heap_set_anon_watermark(previous); SKIP("64 MB block unavailable"); }
     int64_t map = (int64_t)ray_direct_map_size(v);
@@ -2803,7 +2803,7 @@ static test_result_t test_direct_cache_many_entries(void) {
     ray_heap_direct_cache_drain();
     int64_t base = ray_heap_anon_committed();
     int64_t previous = ray_heap_anon_watermark();
-    ray_heap_set_anon_watermark((int64_t)size * 16 * 32);
+    ray_heap_set_anon_watermark((int64_t)size * 8 * 32);   /* a cache of 32 */
     int64_t bytes = 0;
     bool ok = true;
     for (int i = 0; i < N; i++) {
@@ -2832,7 +2832,7 @@ static test_result_t test_direct_cache_replaces_old_blocks(void) {
     ray_heap_direct_cache_drain();
     int64_t base = ray_heap_anon_committed();
     int64_t previous = ray_heap_anon_watermark();
-    ray_heap_set_anon_watermark(INT64_C(96) * 1024 * 1024 * 16);
+    ray_heap_set_anon_watermark(INT64_C(96) * 1024 * 1024 * 8);   /* a 96 MB cache */
     ray_t* a = ray_alloc(small);
     ray_t* b = ray_alloc(small);
     ray_t* c = ray_alloc(large);
@@ -3059,7 +3059,7 @@ static test_result_t test_direct_huge_buddyinfo(void) {
 #else
     if (hb_pmd_order() < 0 || !hb_kernel_advises()) SKIP("this kernel has no transparent huge pages");
     const size_t pmd = ray_vm_pmd_size();
-    /* map = 4k PMD pages, over the 512 MB cache budget of an 8 GB budget:
+    /* map = 4k PMD pages, over the 512 MB cache budget of a 4 GB budget:
      * one node needs 6k PMD pages free for it, each of two nodes 3k. */
     long long k = (long long)(((size_t)600 << 20) + 4 * pmd - 1) / (long long)(4 * pmd);
     const size_t map = (size_t)(4 * k) * pmd;
@@ -3070,8 +3070,8 @@ static test_result_t test_direct_huge_buddyinfo(void) {
     ray_heap_direct_cache_drain();
     int64_t previous = ray_heap_anon_watermark();
     bool    was_lock = ray_heap_set_lock(false);
-    ray_heap_set_anon_watermark(INT64_C(8) << 30);
-    ray_heap_test_direct_huge_min_budget(INT64_C(8) << 30);
+    ray_heap_set_anon_watermark(INT64_C(4) << 30);
+    ray_heap_test_direct_huge_min_budget(INT64_C(4) << 30);
     ray_heap_test_direct_thp(1);   /* the kernel's mode as "madvise" */
     ray_vm_test_buddyinfo_path_set(path);
     int64_t o0 = ray_heap_direct_huge_outstanding();
@@ -3189,10 +3189,10 @@ static bool hb_sysfs_thp(void) {
  * fixture with room here); one the cache keeps is not.  A block in small
  * pages — transparent huge pages off — is transient (its pages may go
  * ahead of the free), unless it is locked; an advised one is not.  On a
- * memory budget under the gate (48 GB; 8 GB here by the test seam) no
+ * memory budget under the gate (48 GB; 4 GB here by the test seam) no
  * block is either, however large.  The gate itself: a 32 GB budget's block
- * over its 2 GB cache budget is a plain mapping, a 48 GB budget's over its
- * 3 GB cache budget takes huge pages. */
+ * over its 4 GB cache budget is a plain mapping, a 48 GB budget's over its
+ * 6 GB cache budget takes huge pages. */
 static test_result_t test_direct_huge_over_budget(void) {
 #if !defined(RAY_OS_LINUX) || !defined(DEBUG)
     SKIP("direct blocks take huge pages on Linux only; the seams are DEBUG");
@@ -3214,7 +3214,7 @@ static test_result_t test_direct_huge_over_budget(void) {
     int64_t previous = ray_heap_anon_watermark();
     bool    was_lock = ray_heap_set_lock(false);
     /* The gate as built: 32 GB is under it, 48 GB is not. */
-    const size_t g32 = (size_t)5 << 29, g48 = (size_t)7 << 29;   /* 2.5 and 3.5 GB */
+    const size_t g32 = (size_t)9 << 29, g48 = (size_t)13 << 29;   /* 4.5 and 6.5 GB */
     ray_heap_set_anon_watermark(INT64_C(32) << 30);
     int64_t gn0 = ray_heap_direct_huge_count();
     ray_t* gb = ray_alloc(g32);
@@ -3228,9 +3228,9 @@ static test_result_t test_direct_huge_over_budget(void) {
     bool    gc_anon = gc && !ray_direct_file_backed(gc);
     if (gc) ray_free(gc);
     ray_heap_direct_cache_drain();
-    ray_heap_test_direct_huge_min_budget(INT64_C(8) << 30);
-    /* An 8 GB budget: the cache keeps up to 512 MB, the big block is over it. */
-    ray_heap_set_anon_watermark(INT64_C(8) << 30);
+    ray_heap_test_direct_huge_min_budget(INT64_C(4) << 30);
+    /* A 4 GB budget: the cache keeps up to 512 MB, the big block is over it. */
+    ray_heap_set_anon_watermark(INT64_C(4) << 30);
     int64_t n0 = ray_heap_direct_huge_count();
     ray_t* s = ray_alloc(small);
     int64_t n1 = ray_heap_direct_huge_count();
@@ -3259,9 +3259,9 @@ static test_result_t test_direct_huge_over_budget(void) {
     if (l) ray_free(l);
     ray_heap_set_lock(false);
     ray_heap_test_direct_thp(1);
-    /* Under 8 GB the same over-budget block (cache budget 256 MB) is a plain
+    /* Under 4 GB the same over-budget block (cache budget 256 MB) is a plain
      * mapping, left to its free. */
-    ray_heap_set_anon_watermark(INT64_C(4) << 30);
+    ray_heap_set_anon_watermark(INT64_C(2) << 30);
     int64_t n4 = ray_heap_direct_huge_count();
     ray_t* c = ray_alloc(big);
     int64_t n5 = ray_heap_direct_huge_count();
@@ -3289,11 +3289,11 @@ static test_result_t test_direct_huge_over_budget(void) {
     TEST_ASSERT_EQ_I(n3 - n2, 0);
     TEST_ASSERT_EQ_I((int64_t)o_tr, (int64_t)o_data);
     if (l_locked) TEST_ASSERT_EQ_I((int64_t)l_tr, 0);
-    /* a 4 GB budget's block over its cache budget takes no huge pages and
+    /* a 2 GB budget's block over its cache budget takes no huge pages and
      * is left to its free */
     TEST_ASSERT_EQ_I(n5 - n4, 0);
     TEST_ASSERT_EQ_I((int64_t)c_tr, 0);
-    TEST_ASSERT(c_data > 0, "the 4 GB budget's block");
+    TEST_ASSERT(c_data > 0, "the 2 GB budget's block");
     PASS();
 #endif
 }
@@ -3318,11 +3318,11 @@ static test_result_t test_direct_huge_release(void) {
     bool w = hb_buddy_write(path, 1, plenty, false);
     ray_vm_test_buddyinfo_path_set(path);
     ray_heap_test_direct_thp(1);
-    ray_heap_test_direct_huge_min_budget(INT64_C(8) << 30);   /* 8 GB is a big budget */
+    ray_heap_test_direct_huge_min_budget(INT64_C(4) << 30);   /* 4 GB is a big budget */
     ray_heap_direct_cache_drain();
     int64_t previous = ray_heap_anon_watermark();
     bool    was_lock = ray_heap_set_lock(false);
-    ray_heap_set_anon_watermark(INT64_C(8) << 30);
+    ray_heap_set_anon_watermark(INT64_C(4) << 30);   /* a 512 MB cache: the blocks are over it */
     int64_t committed = ray_heap_anon_committed();
     /* the huge-page block: no slack */
     int64_t n0 = ray_heap_direct_huge_count();
@@ -3722,6 +3722,12 @@ static void relieve_env_end(relieve_env_t* e, ray_heap_t* h1, ray_heap_t* h2) {
     ray_heap_set_tl(e->base);
     relieve_cgroup_ok(e);
     relieve_cgroup_clean(e);
+    /* One boundary under the unbounded watermark, as relieve_env_begin
+     * starts: a spill of this test's is otherwise left for the next
+     * boundary anywhere in the process -- a later test's served request --
+     * which reads it as its own and relieves (ray_heap_relieve). */
+    ray_heap_set_anon_watermark(INT64_C(1) << 40);
+    ray_heap_relieve();
     ray_heap_set_anon_watermark(e->wm);
     __RUNTIME = e->rt;
 }
@@ -6368,7 +6374,7 @@ static void direct_cache_churn(void* raw, uint32_t wid, int64_t start, int64_t e
 static test_result_t test_direct_cache_concurrent_replacement(void) {
     ray_heap_direct_cache_drain();
     int64_t previous = ray_heap_anon_watermark();
-    ray_heap_set_anon_watermark(INT64_C(96) * 1024 * 1024 * 16);
+    ray_heap_set_anon_watermark(INT64_C(96) * 1024 * 1024 * 8);   /* a 96 MB cache */
     _Atomic(int) errors = 0;
     ray_pool_dispatch_n(ray_pool_get(), direct_cache_churn, &errors, 8);
     ray_heap_direct_cache_drain();
@@ -6886,7 +6892,7 @@ static test_result_t test_lock_back_in_service(void) {
 #endif
 }
 
-/* A direct block too large for the cache (more than a sixteenth of the
+/* A direct block too large for the cache (more than an eighth of the
  * budget: the path of the GB-scale scratch blocks) is unmapped when freed,
  * and comes off the locked bytes. */
 static test_result_t test_lock_big_direct(void) {
@@ -6898,14 +6904,14 @@ static test_result_t test_lock_big_direct(void) {
     relieve_env_t e;
     lock_env_begin(&e);
     ray_heap_direct_cache_drain();
-    /* The watermark past the block, its sixteenth (the cache's budget) short of it. */
+    /* The watermark past the block, its eighth (the cache's budget) short of it. */
     ray_heap_set_anon_watermark(ray_heap_anon_committed() + (INT64_C(3) << 30));
     lock_mark_t m0 = lock_mark();
     int64_t c0 = ray_heap_anon_committed();
     ray_t* d = ray_alloc(big);
     lock_mark_t m1 = lock_mark();
     int64_t dmap = d ? (int64_t)ray_direct_map_size(d) : 0;
-    bool fits = d && (int64_t)ray_direct_map_size(d) > ray_heap_anon_watermark() / 16;
+    bool fits = d && (int64_t)ray_direct_map_size(d) > ray_heap_anon_watermark() / 8;
     if (d) ray_free(d);
     lock_mark_t m2 = lock_mark();
     int64_t c2 = ray_heap_anon_committed();
@@ -7459,7 +7465,7 @@ static test_result_t test_alloc_zeroed_under_cancel(void) {
     const size_t n = (size_t)40 << 20;
     ray_heap_direct_cache_drain();
     int64_t previous = ray_heap_anon_watermark();
-    ray_heap_set_anon_watermark((int64_t)n * 16 * 32);
+    ray_heap_set_anon_watermark((int64_t)n * 8 * 32);   /* a cache of 32 */
     ray_t* v = ray_alloc_zeroed_query(n);
     TEST_ASSERT_NOT_NULL(v);
     int64_t committed = ray_heap_anon_committed();

@@ -359,6 +359,13 @@ void    ray_query_mem_begin(void);
 int64_t ray_query_mem_end(void);
 
 void ray_heap_gc(void);
+/* Whether a statement boundary is one for the aging of free blocks
+ * (ray_heap_gc's pass 5): the heaps it works on took a block of
+ * RAY_HEAP_BIG_ORDER or more since the last boundary that was.  A run of
+ * small requests (pings, a few rows inserted, a result fetched) then ages
+ * nothing, and a heavy query's scratch is not released before the next
+ * heavy query could take it again. */
+bool ray_heap_boundary_due(void);
 void ray_heap_release_pages(void);
 
 /* ===== Idle decay =====
@@ -440,6 +447,9 @@ int64_t ray_heap_direct_transient_count(void);
 /* The memory budget from which direct blocks take huge pages and an early
  * page release (48 GB; 0 restores it).  For tests. */
 void ray_heap_test_direct_huge_min_budget(int64_t bytes);
+/* The direct-block cache's budget, in bytes, in place of an eighth of the
+ * memory budget (0 restores it).  For tests. */
+void ray_heap_test_direct_cache_budget(int64_t bytes);
 /* Take transparent huge pages as on (1) or off (0) in the kernel, or ask
  * the kernel again (-1: ray_vm_thp_enabled).  For tests. */
 void ray_heap_test_direct_thp(int on);
@@ -769,6 +779,11 @@ typedef struct {
 /* --------------------------------------------------------------------------
  * Per-thread heap
  * -------------------------------------------------------------------------- */
+/* Blocks from 1 MB: what a statement takes that makes it one for the
+ * aging of free blocks (ray_heap_boundary_due); a parse, a small result
+ * and a message buffer take less (a request of one small expression takes
+ * blocks of 64 KB). */
+#define RAY_HEAP_BIG_ORDER 20
 typedef struct ray_heap {
     uint64_t        avail;                       /* bitmask: bit N set = freelist[N] non-empty */
     uint16_t        id;                          /* heap identity (for cross-thread free) */
@@ -791,6 +806,7 @@ typedef struct ray_heap {
     uint32_t        last_pool_idx;               /* MRU pool index for warm-first ray_free */
     uint32_t        parked;                      /* pools parked among them */
     uint32_t        spilled;                     /* a pool spilled since a boundary looked */
+    uint64_t        big_allocs;                  /* blocks of RAY_HEAP_BIG_ORDER or more taken (owner-written) */
     ray_pool_entry_t pools[RAY_MAX_POOLS];         /* pool tracking for destroy/merge */
     struct ray_heap* pending_next;                /* link for pending-merge LIFO queue */
     struct ray_heap* idle_next;                   /* link for the abandoned-heap LIFO */

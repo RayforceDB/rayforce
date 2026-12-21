@@ -1765,7 +1765,9 @@ int ray_repl_run_file(const char* path) {
     } else {
         ray_t* prev_nfo = ray_eval_get_nfo();
         ray_eval_set_nfo(nfo);
+        ray_eval_statement_forms(parsed);   /* a boundary between its forms */
         result = ray_eval(parsed);
+        ray_eval_statement_forms(NULL);
         ray_eval_set_nfo(prev_nfo);
         if (profiling) ray_profile_tick("eval");
         ray_release(parsed);
