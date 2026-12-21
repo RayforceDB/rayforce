@@ -81,6 +81,8 @@ Signature: `(.sys.build)`. Returns a dict with `version` (string) and `build-dat
 ;; => {version: "0.3.1", build-date: "2026-05-27"}
 ```
 
+From a shell, `rayforce --version` prints the same `version` string and a newline, then exits 0 without evaluating anything, opening a listener or reading stdin. A packaged build's full version, such as `3.0.1.r1283.g8a6548a09`, is printed whole; the REPL banner shows only its first three numbers.
+
 ## `.sys.info` { #sys-info }
 
 Signature: `(.sys.info)`. Returns `{cores: i64, page-size: i64, total-mem: i64, workers: i64, pid: i64, hostname: str}` on every platform (on Windows from `GetSystemInfo` / `GlobalMemoryStatusEx`).
