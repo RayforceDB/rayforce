@@ -4,7 +4,7 @@ Commands, profiling, keyboard shortcuts, and script mode for the Rayfall REPL.
 
 ## Starting the REPL
 
-The `rayforce` binary operates in three modes depending on how it is invoked:
+The `rayforce` binary picks its mode from the arguments and from whether stdin and stdout are terminals:
 
 ```bash
 # Interactive mode — full line editing, highlighting, completion
@@ -16,9 +16,31 @@ The `rayforce` binary operates in three modes depending on how it is invoked:
 # Run a script from stdin, a pipe or a FIFO
 generate_script | ./rayforce -
 
-# Pipe mode — reads from stdin, no colour output
+# Pipe mode — a line REPL on stdin, no colour output
 echo '(+ 1 2)' | ./rayforce
+
+# Server-only mode — -p, no script, no -i, stdin and stdout not terminals
+./rayforce -p 5000 < /dev/null > rayforce.log 2>&1
 ```
+
+Two separate checks decide what runs. First, the arguments decide whether a script runs and whether a REPL follows it:
+
+| Invocation | What runs |
+|---|---|
+| A script (`FILE`, `-f FILE`, `-f -`), no `-i`, no `-p` | [Script mode](#script-mode): the script runs as one program, only its last value is printed, then the process exits (1 if the script failed). Stdin is not read beyond the script: `-f -` reads the script from it, and with `-f FILE` any other piped input is ignored. |
+| A script with `-i` | The script, then the REPL (even when the script failed; the process then exits 1 when the REPL ends). |
+| A script with `-p`, no `-i` | The script, then the REPL if the script succeeded; a failing script closes the listener and exits non-zero. |
+| No script, `-p`, no `-i`, stdin **and** stdout not terminals | Server-only mode: prints `no terminal — running in server-only mode` on stderr and runs the IPC poll loop; stdin is never read. See [IPC Server Mode](../storage/ipc.md#server-mode). |
+| No script, any other case | The REPL. |
+
+Second, once the REPL starts, stdin alone picks which REPL it is; stdout is not looked at:
+
+| stdin | REPL | At EOF |
+|---|---|---|
+| A terminal | Interactive, with the line editor. | Ctrl-D exits, even with `-p`: the listener closes with the process. |
+| Not a terminal | [Pipe mode](#pipe-mode): a line REPL that prints one result per balanced submission. | Exits, unless a listener or connection is open (with `-p` it keeps serving until stopped) or timers are pending (it waits until they are spent). |
+
+Either REPL exits with code 0, or 1 when it follows a failed script (`-i`). Stdout matters only to the server-only check. Non-terminal stdio alone does not select server-only mode: without `-p` there is no listener and piped stdin goes to the pipe-mode REPL (when no script runs, or after one with `-i`), and with `-p` piped stdin is evaluated too when stdout is a terminal, or `-i` is given, or a script ran and succeeded.
 
 Interactive mode is detected automatically when stdin is a terminal. On startup the REPL prints a banner with the version, CPU, memory, logical CPU count, and worker count, then shows the `‣` prompt. By default the pool has one thread per logical CPU the process may use (see [Pool Size](#pool-size)). Use `-c N` to choose a total worker count explicitly: N must contain decimal digits only; `0` selects the automatic size, and `1..1023` sets the total count, including the main thread. Values outside this range are rejected before the pool starts. Individual operations may use fewer tasks when their workload or memory budget requires it. Use `-m SIZE` (`--mem`; a byte count or a `K`/`M`/`G`/`T` suffix) to set the RAM budget: anonymous memory past it spills to disk instead of risking the OOM killer. `(.sys.mem)` reports the effective value as [`anon-watermark`](../namespaces/sys.md#sys-mem). Use `--query-mem SIZE` (same size syntax) to bound one request: a REPL line or an IPC message whose heap allocations, less what it freed, grow past SIZE is stopped at its next cancel checkpoint and answers a `limit` error. A `limit` error is not a rollback: what the request had already bound stays bound, and a request that crossed SIZE without reaching a checkpoint runs to its end, keeps its writes and still answers `limit`, so retry it only from a known state. A request written to the journal (a sync request with `-l`/`-L` or [`.log.open`](../namespaces/log.md), an async one with the [posts switch](../namespaces/log.md#log-posts) on) is not limited: replay runs it to its end, and a limit live would leave the server in a state recovery does not rebuild. The startup script is not limited. No limit by default. Use `--query-time MS` to bound how long one request may evaluate, in milliseconds: a REPL line or an IPC message still running MS after it started evaluating (time queued behind other requests is not counted) is stopped at its next cancel checkpoint and answers a `limit` error naming the time it ran and the limit. A sync `.ipc.send` it is waiting in forwards a cancel to its server. As with `--query-mem`, it is not a rollback, journaled requests and the startup script are not limited, and there is no limit by default. Embedders set it with [`ray_query_time_set_limit`](../c-api/core.md#ray_query_time_set_limit-ray_query_time_limit).
 
@@ -258,6 +280,27 @@ Pass a `.rfl` file path to run it non-interactively:
 
 The entire file is read into memory and evaluated as a single Rayfall program via `ray_eval_str()`. The last expression's value is printed to stdout. If evaluation produces an error, it is printed to stderr and the process exits with code **1**; otherwise the exit code is **0**.
 
-The file does not have to be a regular file: a pipe, a FIFO or process substitution (`./rayforce <(generate_script)`) is read to EOF, and `-` as the file name reads stdin (`./rayforce /dev/stdin` does the same). A script read this way runs as a file does, and prints the value of its last expression. That differs from piping into the REPL with no file argument (`echo '(+ 1 2)' | ./rayforce`), which evaluates the input expression by expression and prints each value. A script is at most 256 MiB, the same for a file and a stream, and holds at most 256 top-level forms: wrap a longer sequence in `(do ...)`, or run it through the REPL pipe.
+The file does not have to be a regular file: a pipe, a FIFO or process substitution (`./rayforce <(generate_script)`) is read to EOF, and `-` as the file name reads stdin (`./rayforce /dev/stdin` does the same). A script read this way runs as a file does, and prints the value of its last expression. That differs from piping into the REPL with no file argument (`echo '(+ 1 2)' | ./rayforce`), which evaluates the input as it arrives and prints one result per balanced submission (see [Pipe Mode](#pipe-mode)). A script is at most 256 MiB, the same for a file and a stream, and holds at most 256 top-level forms: wrap a longer sequence in `(do ...)`, or run it through the REPL pipe.
 
-Pipe mode works the same way but reads from stdin line by line, evaluating each balanced expression as it arrives.
+## Pipe Mode { #pipe-mode }
+
+When the REPL starts (see [Starting the REPL](#starting-the-repl)) and stdin is not a terminal, it reads stdin line by line. Each time the brackets balance at the end of a line, the lines read since the last result are evaluated as one submission and its one result, the value of its last expression, is printed: `(+ 1 2) (+ 3 4)` on one line prints only `7`, while the same forms on two lines print `3` and `7`.
+
+- State is kept between submissions, and results are printed without a prompt.
+- Colon commands (`:h NAME`, `:t`, ...) work as in the interactive REPL; `:q`, `:quit`, `exit` and `\\` stop reading.
+- An error is printed to **stdout**, in line with the values, and reading goes on; it does not change the exit code.
+- At EOF the process exits with code **0** (1 when the REPL followed a failed script with `-i`), unless a listener or a connection is open (with `-p` it keeps serving IPC until stopped) or timers are pending (it waits until they are spent). This differs from the interactive REPL, where Ctrl-D exits even with a listener.
+
+```bash
+$ printf '(set x 5)\nx\n:h sum\n' | ./rayforce
+5
+5
+sum: builtin (unary), aggregate
+  (sum <x: num, atom, vector or list>)
+  Sum of all elements
+
+$ printf '(+ 1 2)\n(+ 3 4)\n' | ./rayforce -f -     # script mode: last value only
+7
+```
+
+Stdin that is empty or `/dev/null` gives no output and exit code 0.
